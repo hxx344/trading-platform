@@ -163,45 +163,45 @@ export function App() {
       else if (previous !== undefined && before?.revision !== after.revision) invalidateMonitorDisplay(market, null, true);
     }
     if (changed) setAppliedScopes(next);
-    if (previous !== undefined && changed) {
-      if (failure) invalidateTickerTapeDisplay(failure);
-      else invalidateTickerTapeDisplay(null, true);
-    }
     return previous !== undefined && changed;
   }, []);
-  useLayoutEffect(() => {
-    if (status === 'ready' && state) {
-      if (observeMonitor(state.monitor, null)) void revalidateMonitorState();
-    } else if (readAccessDenied(error)) observeMonitor(null, error);
-  }, [state, status, error, observeMonitor]);
   const lastRetainedModules = useRef<Partial<Record<typeof RETAINED_MODULES[number]['key'], { enabled: boolean; generation: number }>>>({});
   useLayoutEffect(() => {
     if (status === 'ready' && state) {
+      let reloadTicker = false;
+      if (observeMonitor(state.monitor, null)) {
+        void revalidateMonitorState();
+        reloadTicker = true;
+      }
       for (const mod of RETAINED_MODULES) {
         const enabled = Boolean(state.modules[mod.key]);
         const prev = lastRetainedModules.current[mod.key];
         if (!enabled) {
           if (prev?.enabled !== false) {
             mod.invalidate(new ApiError(mod.disabledMessage, 404));
-            if (prev !== undefined && (mod.key === 'varScreener' || mod.key === 'optionsIv')) invalidateTickerTapeDisplay(null, true);
+            if (prev !== undefined && (mod.key === 'varScreener' || mod.key === 'optionsIv')) reloadTicker = true;
           }
         } else if (prev !== undefined && (prev.generation !== state.generation || prev.enabled === false)) {
           mod.invalidate(null, true);
-          if (mod.key === 'varScreener' || mod.key === 'optionsIv') invalidateTickerTapeDisplay(null, true);
+          if (mod.key === 'varScreener' || mod.key === 'optionsIv') reloadTicker = true;
         }
         lastRetainedModules.current[mod.key] = { enabled, generation: state.generation };
       }
+      if (reloadTicker) invalidateTickerTapeDisplay(null, true);
     } else if (readAccessDenied(error)) {
+      observeMonitor(null, error);
       for (const mod of RETAINED_MODULES) mod.invalidate(error);
       invalidateTickerTapeDisplay(error);
       lastRetainedModules.current = {};
     }
-  }, [state, status, error]);
+  }, [state, status, error, observeMonitor]);
   const controlChanged = useCallback(async (market: string, control: MarketScope) => {
     const known = shellMarkets.find(item => item === market);
     const before = known && lastMonitor.current?.[known];
     if (known && before && (before.revision ?? 0) <= (control.revision ?? 0)) {
-      observeMonitor({ ...lastMonitor.current, [known]: control }, null);
+      if (observeMonitor({ ...lastMonitor.current, [known]: control }, null)) {
+        invalidateTickerTapeDisplay(null, true);
+      }
     }
     await Promise.all([revalidateMonitorState(), refresh()]);
   }, [observeMonitor, refresh]);

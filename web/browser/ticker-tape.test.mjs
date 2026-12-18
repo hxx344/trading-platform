@@ -184,14 +184,23 @@ describe('ticker tape', { concurrency: 2 }, () => {
     assert.ok(mobileMetrics.tapeBottom <= mobileMetrics.quickTop + 1, `移动端滚动条应在快捷导航之上：tapeBottom=${mobileMetrics.tapeBottom}, quickTop=${mobileMetrics.quickTop}`);
     assert.equal(mobileMetrics.venueDisplay, 'none');
 
-    // 短屏自动隐藏并清零底部占位
+    // 短屏自动隐藏并清零底部占位（展开态与收起态的 html scroll-padding-bottom 均应为 8px，P2-6）
     await page.setViewportSize({ width: 390, height: 420 });
     const shortScreen = await page.evaluate(() => ({
       tapeDisplay: getComputedStyle(document.querySelector('[data-ticker-tape]')).display,
       workspacePadBottom: getComputedStyle(document.querySelector('.app-shell > .workspace')).paddingBottom,
+      htmlScrollPadBottom: getComputedStyle(document.documentElement).scrollPaddingBottom,
     }));
     assert.equal(shortScreen.tapeDisplay, 'none');
     assert.equal(shortScreen.workspacePadBottom, '0px');
+    assert.equal(shortScreen.htmlScrollPadBottom, '8px');
+
+    await page.evaluate(() => { document.querySelector('.app-shell')?.classList.add('ticker-collapsed'); });
+    assert.equal(
+      await page.evaluate(() => getComputedStyle(document.documentElement).scrollPaddingBottom),
+      '8px',
+      '短屏收起态下 html scroll-padding-bottom 不应被 760px 规则覆盖',
+    );
   });
 
   test('故障与新鲜度：503 保留快照并可重试恢复、本地时钟判旧（L049）、隐藏页签暂停、401 会话失效与 404 自动隐藏', async t => {
@@ -222,13 +231,26 @@ describe('ticker tape', { concurrency: 2 }, () => {
     await recovered;
     await page.waitForFunction(() => document.querySelector('[data-ticker-tape]')?.getAttribute('data-tone') === 'live');
 
-    // 本地时钟推进超过 BTC 30s 有效期（服务端仍返回旧时间戳），本地判定陈旧
+    // 本地时钟推进超过 BTC 30s 有效期（服务端仍返回旧时间戳），本地判定陈旧；暂停态同步反映陈旧警告（P2-3）
     await page.clock.fastForward(36_000);
     await page.locator('[data-ticker-id="perp:BTC"].is-stale .ticker-stale-tag').waitFor();
+    await page.getByRole('button', { name: '暂停行情滚动' }).click();
+    assert.equal(await tape.getAttribute('data-tone'), 'warn');
+    assert.match(await page.locator('.ticker-status-text').innerText(), /暂停·部分旧/);
+    // 暂停态下空条目不显示指向隐藏按钮的矛盾文案
+    snapshot = { schemaVersion: 1, latestUpdatedAt: null, activeSources: ['perpetual'], liveCount: 0, staleCount: 0, items: [] };
+    await page.clock.fastForward(5_000);
+    await page.locator('.ticker-empty').waitFor();
+    assert.match(await page.locator('.ticker-empty').innerText(), /采集首轮数据/);
+    assert.equal(await page.getByRole('button', { name: '继续行情滚动' }).count(), 0);
+    snapshot = tickerSnapshot(start + 46_000);
+    await page.clock.fastForward(5_000);
+    await page.locator('[data-ticker-id="perp:BTC"]').waitFor();
+    await page.getByRole('button', { name: '继续行情滚动' }).click();
 
     // 隐藏页签暂停动画与轮询
     await hidden(page, true);
-    assert.equal(await tape.getAttribute('data-paused'), 'true');
+    await page.waitForFunction(() => document.querySelector('[data-ticker-tape]')?.getAttribute('data-paused') === 'true');
     let hiddenCalls = 0;
     const countTicker = req => { if (new URL(req.url()).pathname === '/api/ticker-tape') hiddenCalls++; };
     page.on('request', countTicker);

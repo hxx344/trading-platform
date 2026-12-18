@@ -107,5 +107,5 @@ html:has(.app-shell.ticker-collapsed){scroll-padding-bottom:calc(var(--status-he
 @media(max-width:760px) and (max-height:460px){
   .app-shell,.app-shell.sidebar-collapsed{--mobile-nav-height:0px;--ticker-height:0px}
   .mobile-quick{display:none}
-  html{scroll-padding-bottom:var(--space-sm)}
+  html,html:has(.app-shell.ticker-collapsed){scroll-padding-bottom:var(--space-sm)}
 }

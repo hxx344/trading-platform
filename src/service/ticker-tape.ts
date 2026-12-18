@@ -1,5 +1,6 @@
 // 工作台底部行情滚动条纯内存聚合器：同步读取已有采集器与目录缓存，零外网请求、零阻塞、零私有账户字段。
 import { VAR_DIRECTORY_TTL_MS } from '../market/observer-protocol.ts';
+import type { IvWindow } from '../options/iv-math.ts';
 import type { IvMonitorView } from '../options/iv-monitor.ts';
 import {
   TICKER_MAX_FUTURE_MS,
@@ -18,13 +19,13 @@ export const CORE_PERP_SYMBOLS = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'HY
 const PERP_VENUE_PRIORITY = ['binance', 'okx', 'bybit', 'hyperliquid', 'bitget', 'gate', 'aster', 'lighter', 'kraken'] as const;
 const PERP_VENUE_RANK = new Map<string, number>(PERP_VENUE_PRIORITY.map((venue, index) => [venue, index]));
 const EXCHANGE_NAMES = new Map<string, string>(EXCHANGES.map(item => [item.id, item.name]));
-const USD_QUOTES = new Set(['USD', 'USDT', 'USDC', 'USDG']);
+const QUOTE_PRIORITY = new Map<string, number>([['USDT', 0], ['USDC', 1], ['USD', 2], ['USDG', 3]]);
 const VAR_LIVE_STALE_MS = 120_000;
 const FLAT_EPSILON = 0.005;
 
 export interface TickerTapeSources {
   monitor?: () => MonitorRuntime | null | undefined;
-  optionsIv?: () => { view(currency: 'BTC' | 'ETH', window: '24h'): IvMonitorView } | null | undefined;
+  optionsIv?: () => { view(currency: 'BTC' | 'ETH', window: IvWindow): IvMonitorView } | null | undefined;
   varDirectory?: () => { fetchedAt: number; rows: readonly VarListingDetail[] } | null | undefined;
   now?: () => number;
 }
@@ -59,7 +60,7 @@ function perpPriceAndTime(quote: PerpetualQuote): { price: number; updatedAt: nu
     if (!validEpoch(updatedAt)) return null;
     return { price: quote.mark, updatedAt, hasMark: true };
   }
-  if (isPositive(quote.bid) && isPositive(quote.ask)) {
+  if (isPositive(quote.bid) && isPositive(quote.ask) && quote.ask >= quote.bid) {
     const updatedAt = validEpoch(quote.bidAskAt)
       ? quote.bidAskAt
       : (validEpoch(quote.sourceTime) ? quote.sourceTime : quote.receivedAt);
@@ -91,22 +92,25 @@ function collectPerpetualItems(monitor: MonitorRuntime, now: number): Map<string
     return result;
   }
   const allowed = new Set<string>(CORE_PERP_SYMBOLS);
-  const best = new Map<string, { quote: PerpetualQuote; price: number; updatedAt: number; hasMark: boolean; rank: number }>();
+  const best = new Map<string, { quote: PerpetualQuote; price: number; updatedAt: number; hasMark: boolean; rank: number; quoteRank: number }>();
 
   for (const quote of quotes) {
     if (quote.delisting || quote.comparable === false) continue;
     const base = quote.base.trim().toUpperCase();
     if (!allowed.has(base)) continue;
-    if (!USD_QUOTES.has(quote.quoteCurrency.trim().toUpperCase())) continue;
+    const quoteRank = QUOTE_PRIORITY.get(quote.quoteCurrency.trim().toUpperCase());
+    if (quoteRank === undefined) continue;
     const picked = perpPriceAndTime(quote);
     if (!picked) continue;
     const rank = PERP_VENUE_RANK.get(quote.exchange) ?? 999;
     const prev = best.get(base);
     const better = !prev
       || rank < prev.rank
-      || (rank === prev.rank && picked.hasMark && !prev.hasMark)
-      || (rank === prev.rank && picked.hasMark === prev.hasMark && picked.updatedAt > prev.updatedAt);
-    if (better) best.set(base, { quote, ...picked, rank });
+      || (rank === prev.rank && picked.hasMark !== prev.hasMark && picked.hasMark)
+      || (rank === prev.rank && picked.hasMark === prev.hasMark && quoteRank < prev.quoteRank)
+      || (rank === prev.rank && picked.hasMark === prev.hasMark && quoteRank === prev.quoteRank && picked.updatedAt > prev.updatedAt)
+      || (rank === prev.rank && picked.hasMark === prev.hasMark && quoteRank === prev.quoteRank && picked.updatedAt === prev.updatedAt && quote.symbol < prev.quote.symbol);
+    if (better) best.set(base, { quote, ...picked, rank, quoteRank });
   }
 
   for (const symbol of CORE_PERP_SYMBOLS) {
@@ -148,7 +152,7 @@ function collectVarFallbackItems(
     const symbol = row.listing.symbol.trim().toUpperCase();
     if (!wanted.has(symbol)) continue;
     if (row.listing.contractType !== 'perpetual') continue;
-    if (row.marketStatus !== 'open') continue;
+    if (row.marketStatus === 'closed') continue;
     if (!isPositive(row.listing.markPrice)) continue;
     if (!bySymbol.has(symbol)) bySymbol.set(symbol, row);
   }
@@ -389,7 +393,7 @@ export function createTickerTapeReader(sources: TickerTapeSources): () => Ticker
     const ivSource = sources.optionsIv?.() ?? null;
     if (ivSource) {
       activeSources.push('optionsIv');
-      try { ivView = ivSource.view('BTC', '24h'); } catch { ivView = null; }
+      try { ivView = ivSource.view('BTC', '7d'); } catch { ivView = null; }
     }
 
     let varDir: { fetchedAt: number; rows: readonly VarListingDetail[] } | null = null;

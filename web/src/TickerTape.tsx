@@ -31,9 +31,7 @@ function isTickerHardError(error: unknown): boolean {
 }
 
 interface TickerTapeProps {
-  supported: boolean;
   available: ReadonlySet<NavEntry>;
-  collapsed: boolean;
   onCollapse: () => void;
   onUnavailable: () => void;
   onExpired: () => void;
@@ -84,9 +82,7 @@ const TickerEntry = memo(function TickerEntry({ item, stale, href, clone, filler
  * - 零内联 style=，通过离散 data-speed 与 CSS @keyframes 实现无缝循环；页面隐藏/悬停/聚焦自动暂停。
  */
 export const TickerTape = memo(function TickerTape({
-  supported,
   available,
-  collapsed,
   onCollapse,
   onUnavailable,
   onExpired,
@@ -102,7 +98,7 @@ export const TickerTape = memo(function TickerTape({
     return () => document.removeEventListener('visibilitychange', sync);
   }, []);
 
-  const enabled = supported && !collapsed && !unavailable;
+  const enabled = !unavailable;
   const live = useLiveResource<TickerTapeView>(TICKER_TAPE_PATH, {
     intervalMs: TICKER_TAPE_REFRESH_MS,
     timeoutMs: TICKER_TAPE_TIMEOUT_MS,
@@ -141,7 +137,7 @@ export const TickerTape = memo(function TickerTape({
     [items, available],
   );
 
-  if (!supported || collapsed || unavailable || missing) return null;
+  if (unavailable || missing) return null;
 
   const hasItems = items.length > 0;
   const repeats = hasItems ? Math.max(1, Math.ceil(MIN_TRACK_ITEMS / items.length)) : 0;
@@ -168,10 +164,6 @@ export const TickerTape = memo(function TickerTape({
     tone = 'error';
     statusText = hasItems ? '陈旧' : '异常';
     statusTitle = `行情读取失败：${live.error?.message ?? '服务暂不可用'}${live.receivedAt ? `（停留在 ${clock(live.receivedAt)}）` : ''}`;
-  } else if (paused) {
-    tone = allStale || readStale ? 'warn' : hasItems ? 'live' : 'idle';
-    statusText = '已暂停';
-    statusTitle = '滚动已手动暂停，点击右侧按钮继续';
   } else if (!live.data) {
     tone = 'idle';
     statusText = '载入中';
@@ -182,6 +174,24 @@ export const TickerTape = memo(function TickerTape({
     statusTitle = live.data.activeSources.length > 0
       ? '已启用行情源正在采集首轮数据，就绪后自动滚动'
       : '当前未启用任何公开行情模块';
+  } else if (paused) {
+    if (readStale || allStale) {
+      tone = 'warn';
+      statusText = '暂停·陈旧';
+      statusTitle = live.data.latestUpdatedAt
+        ? `滚动已手动暂停，且行情数据已过期（最新来源 ${clock(live.data.latestUpdatedAt)}）`
+        : '滚动已手动暂停，且行情数据已过期';
+    } else if (someStale) {
+      tone = 'warn';
+      statusText = '暂停·部分旧';
+      statusTitle = live.data.latestUpdatedAt
+        ? `滚动已手动暂停，部分行情来源陈旧（最新来源 ${clock(live.data.latestUpdatedAt)}）`
+        : '滚动已手动暂停，部分行情来源陈旧';
+    } else {
+      tone = 'live';
+      statusText = '已暂停';
+      statusTitle = '滚动已手动暂停，点击右侧按钮继续';
+    }
   } else if (readStale || allStale) {
     tone = 'warn';
     statusText = '陈旧';

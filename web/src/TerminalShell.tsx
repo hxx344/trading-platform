@@ -282,14 +282,14 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
         </div>
       </header>
       {children}
-      <TickerTape
-        supported={tickerSupported}
-        available={available}
-        collapsed={tickerCollapsed}
-        onCollapse={collapseTicker}
-        onUnavailable={handleTickerUnavailable}
-        onExpired={onExpired}
-      />
+      {!tickerHidden ? (
+        <TickerTape
+          available={available}
+          onCollapse={collapseTicker}
+          onUnavailable={handleTickerUnavailable}
+          onExpired={onExpired}
+        />
+      ) : null}
     </div>
     <TerminalMobileQuick
       route={route} available={available} activeSection={activeSection}

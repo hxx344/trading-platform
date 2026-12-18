@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import { VAR_DIRECTORY_TTL_MS } from '../src/market/observer-protocol.ts';
-import type { IvMonitorView } from '../src/options/iv-monitor.ts';
+import { createOptionsIvMonitor, type DeribitIvSource, type IvMonitorView } from '../src/options/iv-monitor.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { READ_BASE, READ_CACHE, READ_VERSION, restoreView, versionLength } from '../src/read-view.ts';
 import type { MonitorRuntime } from '../src/service/monitor.ts';
@@ -44,7 +44,7 @@ function varRow(overrides: {
   symbol: string;
   markPrice?: number;
   contractType?: 'perpetual' | 'premarket' | 'dated';
-  marketStatus?: 'open' | 'closed';
+  marketStatus?: 'open' | 'closed' | 'unknown';
   fundingAnnualized?: number | null;
   quoteUpdatedAt?: number;
   liveState?: 'live' | 'idle' | 'stale';
@@ -133,11 +133,14 @@ test('createTickerTapeReader 按交易所优先级、回退顺序与统一口径
   const monitor = mockMonitor({
     quotes: [
       perpQuote({ exchange: 'okx', base: 'BTC', mark: 94_900, markAt: now - 500 }),
-      perpQuote({ exchange: 'binance', base: 'BTC', mark: 95_120.5, fundingRate: 0.0001, fundingIntervalHours: 8, markAt: now - 2_000 }),
-      // 退市与不可比合约、非 USD 报价与非核心币种都应过滤
+      // 同交易所同时存在 USDT 与更新的 USDC 合约，应稳定优先选择 USDT（P2-1）
+      perpQuote({ exchange: 'binance', base: 'BTC', symbol: 'BTCUSDC', quoteCurrency: 'USDC', mark: 95_200, markAt: now - 500 }),
+      perpQuote({ exchange: 'binance', base: 'BTC', symbol: 'BTCUSDT', quoteCurrency: 'USDT', mark: 95_120.5, fundingRate: 0.0001, fundingIntervalHours: 8, markAt: now - 2_000 }),
+      // 退市、不可比、交叉盘口、非 USD 报价与非核心币种都应过滤
       perpQuote({ exchange: 'binance', base: 'ETH', mark: 3_400, delisting: true }),
       perpQuote({ exchange: 'binance', base: 'ETH', mark: 3_410, comparable: false }),
       perpQuote({ exchange: 'binance', base: 'ETH', mark: 3_420, quoteCurrency: 'BTC' }),
+      perpQuote({ exchange: 'binance', base: 'ETH', mark: null, bid: 3_310, ask: 3_305, bidAskAt: now - 1_000 }),
       perpQuote({ exchange: 'bybit', base: 'ETH', mark: null, bid: 3_300, ask: 3_302, bidAskAt: now - 3_000, fundingRate: -0.00005, fundingIntervalHours: 8 }),
       perpQuote({ exchange: 'binance', base: 'PEPE', mark: 0.00001 }),
     ],
@@ -183,8 +186,8 @@ test('createTickerTapeReader 按交易所优先级、回退顺序与统一口径
         varRow({ symbol: 'BTC', markPrice: 90_000, liveState: 'live', liveMark: 90_100, liveAt: BASE_NOW - 1_000 }),
         // SOL 缺失，由 Var livePrice 补位（年化小数 0.15 => +15%）
         varRow({ symbol: 'SOL', markPrice: 205, fundingAnnualized: 0.15, liveState: 'live', liveMark: 210.5, liveAt: BASE_NOW - 2_000 }),
-        // BNB 由 Var listing.markPrice 补位，使用目录 TTL
-        varRow({ symbol: 'BNB', markPrice: 640.2, fundingAnnualized: -0.045, quoteUpdatedAt: BASE_NOW - 15_000 }),
+        // BNB 由 Var listing.markPrice 补位（兼容 WS 刚启动时的 unknown 市场状态，P2-2）
+        varRow({ symbol: 'BNB', markPrice: 640.2, marketStatus: 'unknown', fundingAnnualized: -0.045, quoteUpdatedAt: BASE_NOW - 15_000 }),
         // 非永续与休市不入选
         varRow({ symbol: 'DOGE', markPrice: 0.35, contractType: 'premarket' }),
         varRow({ symbol: 'XRP', markPrice: 2.1, marketStatus: 'closed' }),
@@ -377,4 +380,80 @@ test('HTTP GET /api/ticker-tape：仅会话可访问，拒绝只读令牌与查�
   const bareCookie = bareLogin.headers.get('set-cookie')!.split(';')[0]!;
   const notFound = await fetch(bareBase + TICKER_TAPE_PATH, { headers: { cookie: bareCookie } });
   assert.equal(notFound.status, 404);
+});
+
+test('createTickerTapeReader 与真实 createOptionsIvMonitor 集成（合法 7d 窗口，绝不静默抛错，P1-1）', async () => {
+  const now = BASE_NOW;
+  const source: DeribitIvSource = {
+    async dvol({ currency, resolution }) {
+      const base = currency === 'BTC' ? 54 : 62;
+      const step = resolution === '3600' ? 3_600_000 : 86_400_000;
+      return {
+        candles: [
+          { time: now - 25 * step, open: base - 2, high: base - 1, low: base - 3, close: base - 1.5 },
+          { time: now - step, open: base - 1, high: base + 1, low: base - 1, close: base },
+        ],
+        complete: true,
+        sourceAt: now - 2_000,
+        receivedAt: now - 1_000,
+      };
+    },
+    async rv() {
+      return { points: [{ time: now - 3_600_000, value: 48 }], sourceAt: now - 2_000, receivedAt: now - 1_000 };
+    },
+    async bookSummary(currency) {
+      const spot = currency === 'BTC' ? 95_200 : 3_340;
+      return {
+        rows: [{
+          instrumentName: `${currency}-27MAR26-100000-C`,
+          markIv: 55,
+          bidPrice: 0.05,
+          askPrice: 0.052,
+          midPrice: 0.051,
+          markPrice: 0.051,
+          underlyingPrice: spot,
+          underlyingIndex: `${currency.toLowerCase()}_usd`,
+          openInterest: 100,
+          volume: 10,
+          volumeUsd: 50_000,
+          creationTimestamp: now - 2_000,
+        }],
+        sourceAt: now - 2_000,
+        receivedAt: now - 1_000,
+      };
+    },
+    async instruments(currency) {
+      return {
+        rows: [{
+          instrumentName: `${currency}-27MAR26-100000-C`,
+          strike: currency === 'BTC' ? 100_000 : 3_500,
+          optionType: 'call',
+          expirationTimestamp: now + 30 * 86_400_000,
+          settlementPeriod: 'month',
+          isActive: true,
+          tickSize: 0.0005,
+          minTradeAmount: 0.1,
+        }],
+        sourceAt: now - 2_000,
+        receivedAt: now - 1_000,
+      };
+    },
+  };
+
+  const ivMonitor = createOptionsIvMonitor({ source, store: null, now: () => now, log() {} });
+  await ivMonitor.refreshOnce(new AbortController().signal);
+  const reader = createTickerTapeReader({
+    optionsIv: () => ivMonitor,
+    now: () => now,
+  });
+  const view = reader();
+  assert.deepEqual(parseTickerTapeView(view), view);
+  assert.deepEqual(view.activeSources, ['optionsIv']);
+  assert.deepEqual(view.items.map(item => item.id), ['spot:BTC', 'spot:ETH', 'iv:BTC', 'iv:ETH']);
+  assert.equal(view.items[0]!.value, 95_200);
+  assert.equal(view.items[2]!.symbol, 'BTC DVOL');
+  assert.equal(view.items[2]!.value, 54);
+  assert.equal(view.items[3]!.symbol, 'ETH DVOL');
+  assert.equal(view.items[3]!.value, 62);
+  assert.equal(view.staleCount, 0);
 });

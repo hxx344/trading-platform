@@ -51,6 +51,7 @@ export default function TickerTapeSettingsDialog({
   const savingRef = useRef(false);
   const mountedRef = useRef(true);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const requestGenRef = useRef(0);
   const draftRef = useRef<TickerTapeDraft | null>(null);
   const serverRef = useRef<TickerTapeConfigView | null>(null);
 
@@ -75,16 +76,18 @@ export default function TickerTapeSettingsDialog({
   }, [onClose]);
 
   const fetchConfig = useCallback(async (isRefresh: boolean) => {
+    if (isRefresh && savingRef.current) return;
     loadAbortRef.current?.abort();
     const ctrl = new AbortController();
     loadAbortRef.current = ctrl;
+    const gen = ++requestGenRef.current;
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
     setLoadError(null);
     setUnsupported(false);
     try {
       const raw = await api<unknown>(TICKER_TAPE_CONFIG_PATH, { signal: ctrl.signal, timeoutMs: 10_000 });
-      if (!mountedRef.current || ctrl.signal.aborted) return;
+      if (!mountedRef.current || ctrl.signal.aborted || gen !== requestGenRef.current || savingRef.current) return;
       const parsed = parseTickerTapeConfigView(raw);
       const prevServer = serverRef.current;
       const prevDraft = draftRef.current;
@@ -106,7 +109,7 @@ export default function TickerTapeSettingsDialog({
         } : parsed));
       }
     } catch (error) {
-      if (!mountedRef.current || ctrl.signal.aborted) return;
+      if (!mountedRef.current || ctrl.signal.aborted || gen !== requestGenRef.current || savingRef.current) return;
       if (error instanceof ApiError && error.status === 401) {
         onExpired();
         onClose();
@@ -119,7 +122,7 @@ export default function TickerTapeSettingsDialog({
       }
       setLoadError(error instanceof Error ? error.message : '读取底栏行情设置失败');
     } finally {
-      if (mountedRef.current && loadAbortRef.current === ctrl) {
+      if (mountedRef.current && loadAbortRef.current === ctrl && gen === requestGenRef.current) {
         setLoading(false);
         setRefreshing(false);
       }
@@ -186,6 +189,12 @@ export default function TickerTapeSettingsDialog({
 
   const handleSave = useCallback(async () => {
     if (!view || !draft || savingRef.current) return;
+    // L089：保存前中止在途刷新 GET 并递增代次，杜绝迟到 GET 覆写 409 冲突视图或污染错误提示。
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    requestGenRef.current += 1;
+    setRefreshing(false);
+    setLoadError(null);
     savingRef.current = true;
     setSaving(true);
     setSaveError(null);

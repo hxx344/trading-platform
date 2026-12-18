@@ -396,7 +396,7 @@ describe('ticker tape', { concurrency: 2 }, () => {
     // Escape 关闭并把焦点归还给设置按钮
     await page.keyboard.press('Escape');
     await dialog.waitFor({ state: 'detached' });
-    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '底栏行情设置');
+    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '底栏行情设置');
     assert.equal(await tape.getAttribute('data-paused'), 'false');
 
     // 再次打开：添加自选 HYPE、上移 HYPE、关闭原油板块、切换快速并保存，底栏应立即生效
@@ -416,12 +416,12 @@ describe('ticker tape', { concurrency: 2 }, () => {
     assert.equal(await page.locator('[data-ticker-id="oil:brent"]').count(), 0);
     assert.equal(await page.locator('.ticker-track').getAttribute('data-pace'), 'fast');
 
-    // 409 config_changed：保留用户未保存草稿，并提供「载入最新配置」恢复
+    // 409 config_changed + 在途刷新 GET 并发竞态（L089 / P1-2）：保存前中止旧刷新，迟到旧版响应绝不覆写 409 新版冲突视图
     await settingsBtn.click();
     await dialog.getByText('已识别可展示持仓（1）：').waitFor();
     await dialog.getByRole('button', { name: '慢速', exact: true }).click();
-    // 模拟另一窗口先提交更新（revision 1 -> 2）
-    const externalSave = service.saveConfig({
+    // 先由另一窗口写到 revision 2，点击刷新按钮挂起该旧 GET（携带 rev 2 响应），再推进服务端到 revision 3
+    const extRev2 = service.saveConfig({
       expectedRevision: 1,
       sections: { perpetual: true, oil: true, goldoil: false, hynix: false, anthropic: false, optionsIv: false },
       symbols: ['BTC', 'ETH'],
@@ -430,9 +430,29 @@ describe('ticker tape', { concurrency: 2 }, () => {
       markPositions: true,
       speed: 'normal',
     });
-    assert.equal(externalSave.conflict, false);
+    assert.equal(extRev2.conflict, false);
+    const staleRefreshSnapshot = service.configView();
+    const pendingRefresh = await nextRequest(page, '**/api/ticker-tape/config');
+    await dialog.getByRole('button', { name: '刷新持仓与候选品种' }).click();
+    const staleRefreshRoute = await pendingRefresh.taken;
+
+    const extRev3 = service.saveConfig({
+      expectedRevision: 2,
+      sections: { perpetual: true, oil: true, goldoil: false, hynix: false, anthropic: false, optionsIv: false },
+      symbols: ['BTC', 'ETH'],
+      autoImportPositions: true,
+      pinPositionsFirst: true,
+      markPositions: true,
+      speed: 'normal',
+    });
+    assert.equal(extRev3.conflict, false);
+
+    // 在刷新仍挂起时直接点击「保存设置」：应中止旧刷新，PUT 返回 409（版本 #3）
     await dialog.getByRole('button', { name: '保存设置' }).click();
-    await dialog.getByText(/底栏设置已在其他窗口更新（版本 #2）/).waitFor();
+    await dialog.getByText(/底栏设置已在其他窗口更新（版本 #3）/).waitFor();
+    // 即便旧刷新响应在之后才到达，也不得把版本 #3 覆写回版本 #2
+    await json(staleRefreshRoute, staleRefreshSnapshot, 200).catch(() => {});
+    await dialog.getByText(/底栏设置已在其他窗口更新（版本 #3）/).waitFor();
     assert.equal(await dialog.getByRole('button', { name: '慢速', exact: true }).getAttribute('aria-pressed'), 'true', '409 冲突后必须保留用户草稿');
     assert.equal(await dialog.getByRole('button', { name: '保存设置' }).isDisabled(), true);
     await dialog.getByRole('button', { name: '载入最新配置' }).click();

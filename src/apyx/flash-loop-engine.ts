@@ -863,6 +863,22 @@ export class ApyxFlashLoopEngine {
   private computeLiveBlockers(): string[] { return fn_computeLiveBlockers(this.eng); }
   stateView(): FlashLoopStateView { return fn_stateView(this.eng); }
   overviewState() { return fn_overviewState(this.eng); }
+  /** 供工作台底栏自动导入持仓使用的轻量只读摘要（单次活跃实盘持仓查询，零锚价/解锁/统计计算）。 */
+  heldPositionsSummary(): {
+    mode: FlashLoopMode;
+    activePositions: { mode: FlashLoopMode; status: FlashLoopPositionRecord['status']; hedgeSymbol: string; hedgeQty: string; unwoundHedgeQty: string }[];
+  } {
+    return {
+      mode: this.eng.mode,
+      activePositions: this.eng.store.listActivePositions('live').map(p => ({
+        mode: p.mode,
+        status: p.status,
+        hedgeSymbol: p.hedgeSymbol,
+        hedgeQty: p.hedgeQty,
+        unwoundHedgeQty: p.unwoundHedgeQty,
+      })),
+    };
+  }
   historyView(options: { before: PageCursor | null; limit: number; mode: FlashLoopMode | 'all' }): FlashLoopHistoryView { return fn_historyView(this.eng, options); }
   loop(context: FlashLoopLoopContext): Promise<void> { return fn_loop(this.eng, context); }
   private retryPendingHedgingPositions(signal: AbortSignal): Promise<void> { return fn_retryPendingHedgingPositions(this.eng, signal); }

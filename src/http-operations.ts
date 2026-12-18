@@ -418,6 +418,7 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
       } },
       { method: 'PUT', path: '/api/ticker-tape/config', async handle(request) {
         if (request.access !== 'session') return { status: 403, body: { code: 'read_only', message: '底栏行情设置仅对登录的页面会话开放' } };
+        if (request.url.search) return { status: 400, body: { code: 'invalid_query', message: '底栏行情设置不接受查询参数' } };
         if (!views?.tickerTapeConfig) return missing('本服务没有底栏行情设置');
         const saved = views.tickerTapeConfig.save(await request.readJson());
         if (saved.conflict) {

@@ -414,15 +414,15 @@ async function startWired(
         nativePortfolio: () => (executor.nativeConfigured() ? executor.nativePortfolioAccounts() : null),
         crossEx: () => domains.crossEx?.readonlyState() ?? null,
         cexWick: () => domains.cexWick.views.state(),
-        exdivArb: () => domains.exdivArb?.engine?.stateView({ readonly: true }) ?? null,
+        exdivArb: () => domains.exdivArb?.engine?.heldPositionsSummary() ?? null,
         options: () => (optionsSupervisor
           ? { running: () => optionsSupervisor.running(), state: () => optionsSupervisor.views.state() }
           : null),
         oilPositions: () => oil?.market.positionsView() ?? null,
         hynixPositions: () => oil?.hynix.positionsView() ?? null,
         goldoilPositions: () => oil?.goldoil.positionsView() ?? null,
-        apyxExec: () => domains.apyx?.views.exec?.stateView({ touch: false }) ?? null,
-        apyxFlashLoop: () => domains.apyx?.views.flashLoop?.stateView() ?? null,
+        apyxExec: () => domains.apyx?.views.exec?.heldPositionsSummary() ?? null,
+        apyxFlashLoop: () => domains.apyx?.views.flashLoop?.heldPositionsSummary() ?? null,
       },
     });
 

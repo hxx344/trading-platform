@@ -1,6 +1,7 @@
 // 工作台底部行情滚动条配置持久化存储：独立保存于 <dataDir>/ticker-tape-config.json，
 // 零 SQLite/config.json 迁移，原子落盘 + 乐观锁 revision（L089），回滚至 v0.322.0 完全无损。
-import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ContractError, exactKeys } from '../contracts.ts';
 import {
@@ -66,21 +67,55 @@ function errnoCode(error: unknown): string | undefined {
 }
 
 function loadFromDisk(filePath: string): { config: TickerTapeConfig; error: string | null } {
-  let stat;
+  let raw: string;
+  if (process.platform !== 'win32') {
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    let fd: number;
+    try {
+      fd = openSync(filePath, flags);
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code === 'ENOENT') return { config: defaultTickerTapeConfig(), error: null };
+      if (code === 'ELOOP') {
+        return { config: defaultTickerTapeConfig(), error: '底栏配置文件不是常规文件（已拒绝读取符号链接），当前已回退默认配置' };
+      }
+      return { config: defaultTickerTapeConfig(), error: `无法读取底栏配置文件：${error instanceof Error ? error.message : String(error)}` };
+    }
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) {
+        return { config: defaultTickerTapeConfig(), error: '底栏配置文件不是常规文件（已拒绝读取符号链接），当前已回退默认配置' };
+      }
+      if (stat.size > MAX_CONFIG_BYTES) {
+        return { config: defaultTickerTapeConfig(), error: '底栏配置文件超过大小限制（16 KiB），当前已回退默认配置' };
+      }
+      raw = readFileSync(fd, 'utf8');
+    } catch (error) {
+      return { config: defaultTickerTapeConfig(), error: `无法读取底栏配置文件：${error instanceof Error ? error.message : String(error)}` };
+    } finally {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  } else {
+    let stat;
+    try {
+      stat = lstatSync(filePath);
+    } catch (error) {
+      if (errnoCode(error) === 'ENOENT') return { config: defaultTickerTapeConfig(), error: null };
+      return { config: defaultTickerTapeConfig(), error: `无法读取底栏配置文件：${error instanceof Error ? error.message : String(error)}` };
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return { config: defaultTickerTapeConfig(), error: '底栏配置文件不是常规文件（已拒绝读取符号链接），当前已回退默认配置' };
+    }
+    if (stat.size > MAX_CONFIG_BYTES) {
+      return { config: defaultTickerTapeConfig(), error: '底栏配置文件超过大小限制（16 KiB），当前已回退默认配置' };
+    }
+    try {
+      raw = readFileSync(filePath, 'utf8');
+    } catch (error) {
+      return { config: defaultTickerTapeConfig(), error: `无法读取底栏配置文件：${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
   try {
-    stat = lstatSync(filePath);
-  } catch (error) {
-    if (errnoCode(error) === 'ENOENT') return { config: defaultTickerTapeConfig(), error: null };
-    return { config: defaultTickerTapeConfig(), error: `无法读取底栏配置文件：${error instanceof Error ? error.message : String(error)}` };
-  }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    return { config: defaultTickerTapeConfig(), error: '底栏配置文件不是常规文件（已拒绝读取符号链接），当前已回退默认配置' };
-  }
-  if (stat.size > MAX_CONFIG_BYTES) {
-    return { config: defaultTickerTapeConfig(), error: '底栏配置文件超过大小限制（16 KiB），当前已回退默认配置' };
-  }
-  try {
-    const raw = readFileSync(filePath, 'utf8');
     const parsed = parseTickerTapeConfig(JSON.parse(raw));
     return { config: parsed, error: null };
   } catch (error) {
@@ -173,9 +208,12 @@ function writeAtomic(filePath: string, text: string): void {
   let fd: number | null = null;
   try {
     mkdirSync(parent, { recursive: true });
-    tmpPath = join(parent, `.${TICKER_TAPE_CONFIG_FILE}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`);
+    tmpPath = join(parent, `.${TICKER_TAPE_CONFIG_FILE}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
     fd = openSync(tmpPath, 'wx', 0o600);
-    writeSync(fd, bytes);
+    let written = 0;
+    while (written < bytes.byteLength) {
+      written += writeSync(fd, bytes, written, bytes.byteLength - written);
+    }
     fsyncSync(fd);
     closeSync(fd);
     fd = null;

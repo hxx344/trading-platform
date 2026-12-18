@@ -28,7 +28,7 @@ import { readBinancePositions, readBybitPositions, readOkxPositions, readAsterPo
 import type { BinanceScope, BybitScope } from './positions-readers.ts';
 import { readVariationalPythonPositions } from './sources/variational-python.ts';
 import { VARIATIONAL_ERRORS } from './sources/variational-shared.ts';
-import type { AssetVariationalSession } from './types.ts';
+import type { AssetVariationalSession, AssetVariationalStatus } from './types.ts';
 import { readRhLighterPositions } from './sources/rh-lighter.ts';
 import { readHyperliquidPositions } from './sources/hyperliquid.ts';
 import { anySignal } from '../any-signal.mjs';
@@ -37,7 +37,14 @@ export type Database = Pick<AssetDb, 'prepare'>;
 /** The open asset.sqlite at the moment of the call; null before the first import. */
 export type DatabaseSource = () => Pick<AssetDb, 'prepare' | 'transaction'> | null;
 export type ConnectionRow = { exchange: string; encrypted: string };
-export type SourceAccount = { id: string; name: string; exchange: PositionsExchangeId; key: string; row?: ConnectionRow; sharedVar?: { revision: string; sessionRevision: number } };
+export type SourceAccount = {
+  id: string;
+  name: string;
+  exchange: PositionsExchangeId;
+  key: string;
+  row?: ConnectionRow;
+  sharedVar?: { revision: string; sessionRevision: number; status?: AssetVariationalStatus };
+};
 export type Unseal = (encrypted: string, name: string) => unknown;
 export type Fetcher = typeof fetch;
 type Read = (credentials: Credentials, scope: string, signal: AbortSignal) => Promise<Position[]>;
@@ -83,13 +90,14 @@ export function connectionRow(database: Database | SnapshotDb | null, key: strin
   return database ? withoutTable(() => database.prepare('SELECT encrypted FROM connections WHERE exchange = ?').bind(key).get<{ encrypted: string }>(), null) : null;
 }
 
-function sharedVarSlot(variationalSession?: AssetVariationalSession): { revision: string; sessionRevision: number } | null | undefined {
+function sharedVarSlot(variationalSession?: AssetVariationalSession): { revision: string; sessionRevision: number; status: AssetVariationalStatus } | null | undefined {
   if (!variationalSession) return undefined;
   const view = variationalSession.view();
   if (!view.configured) return null;
   return {
     revision: revisionOf(`shared-var:${view.credentialVersion}:${view.addressMasked ?? ''}`),
     sessionRevision: view.revision,
+    status: view.status,
   };
 }
 
@@ -524,6 +532,9 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       const currentNow = now();
       for (const account of sourceAccounts(database, variationalSession)) {
         if (!account.row && !account.sharedVar) continue;
+        if (account.sharedVar && (account.sharedVar.status === 'rejected' || account.sharedVar.status === 'expired')) {
+          continue;
+        }
         const revision = account.sharedVar ? account.sharedVar.revision : revisionOf(account.row!.encrypted);
         const catalog = POSITIONS_CATALOG.find(item => item.id === account.exchange)!;
         const inactive = inactiveScopes(account, catalog.scopes, revision);

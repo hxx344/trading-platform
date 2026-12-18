@@ -22,6 +22,7 @@ import {
 import { normalizeCryptoBase } from '../var-screener/external-funding.ts';
 import type { VarListingDetail } from '../var-screener/feed.ts';
 import { anthropicPremium } from '../vendor/anthropic-market.mjs';
+import { normalizeUnderlying } from '../vendor/perpetual-contracts.mjs';
 import { PERPETUAL_STALE_MS, type PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { EXCHANGES } from '../vendor/perpetual-venues.mjs';
 import type { MonitorRuntime } from './monitor.ts';
@@ -97,16 +98,21 @@ function normalizeQuoteTarget(quote: PerpetualQuote): { symbol: string; category
   return sym ? { symbol: sym, category: 'perp' } : null;
 }
 
-function normalizeVarTarget(row: VarListingDetail): { symbol: string; category: 'perp' | 'equity' } | null {
+function normalizeVarTarget(row: VarListingDetail): { symbol: string; category: 'perp' | 'equity'; multiplier: number } | null {
   if (row.listing.contractType !== 'perpetual') return null;
   if (row.marketStatus === 'closed') return null;
   if (!isPositive(row.listing.markPrice)) return null;
   const isEquity = row.listing.category === 'equity' || row.listing.category === 'etf';
   const raw = row.listing.symbol.trim();
   if (!raw) return null;
-  const canonical = isEquity ? raw : (normalizeCryptoBase(raw) || raw);
+  if (isEquity) {
+    const sym = normalizeTickerSymbolInput(raw);
+    return sym ? { symbol: sym, category: 'equity', multiplier: 1 } : null;
+  }
+  const { base, multiplier } = normalizeUnderlying(raw);
+  const canonical = multiplier > 1 ? base : (normalizeCryptoBase(base) || base);
   const sym = normalizeTickerSymbolInput(canonical);
-  return sym ? { symbol: sym, category: isEquity ? 'equity' : 'perp' } : null;
+  return sym ? { symbol: sym, category: 'perp', multiplier } : null;
 }
 
 function perpPriceAndTime(quote: PerpetualQuote): { price: number; updatedAt: number; hasMark: boolean } | null {
@@ -219,21 +225,24 @@ function collectVarFallbackItems(
   const wanted = new Set<string>(targetSymbols.filter(symbol => !existingSymbols.has(symbol)));
   if (wanted.size === 0) return result;
 
-  const bySymbol = new Map<string, { row: VarListingDetail; category: 'perp' | 'equity' }>();
+  const bySymbol = new Map<string, { row: VarListingDetail; category: 'perp' | 'equity'; multiplier: number }>();
   for (const row of directory.rows) {
     const target = normalizeVarTarget(row);
     if (!target || !wanted.has(target.symbol)) continue;
-    if (!bySymbol.has(target.symbol)) bySymbol.set(target.symbol, { row, category: target.category });
+    if (!bySymbol.has(target.symbol)) {
+      bySymbol.set(target.symbol, { row, category: target.category, multiplier: target.multiplier });
+    }
   }
 
   for (const symbol of targetSymbols) {
     const found = bySymbol.get(symbol);
     if (!found) continue;
-    const { row, category } = found;
+    const { row, category, multiplier } = found;
     const liveValid = row.livePrice.state === 'live'
       && isPositive(row.livePrice.markPrice)
       && validEpoch(row.livePrice.at);
-    const price = liveValid ? row.livePrice.markPrice! : row.listing.markPrice;
+    const rawPrice = liveValid ? row.livePrice.markPrice! : row.listing.markPrice;
+    const price = multiplier > 1 ? rawPrice / multiplier : rawPrice;
     const updatedAt = liveValid
       ? row.livePrice.at!
       : (validEpoch(row.listing.quoteUpdatedAt) ? row.listing.quoteUpdatedAt : directory.fetchedAt);

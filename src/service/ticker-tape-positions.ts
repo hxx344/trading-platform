@@ -12,7 +12,7 @@ const STABLECOIN_SYMBOLS = new Set([
   'USD', 'USDT', 'USDC', 'USDG', 'USD1', 'DAI', 'FDUSD', 'TUSD', 'USDE', 'USDS', 'BUSD', 'PYUSD', 'USDD', 'EURC', 'USDT0',
 ]);
 
-const OPTION_CONTRACT_RE = /^([A-Z0-9]+)-(?:\d{1,2}[A-Z]{3}\d{2}|\d{6})-\d+-[CP](?:-[A-Z]+)?$/i;
+const OPTION_CONTRACT_RE = /^([A-Z0-9]+)-(?:\d{1,2}[A-Z]{3}\d{2}|\d{6})-\d+(?:\.\d+)?-[CP](?:-[A-Z]+)?$/i;
 const QUOTE_DELIM_SUFFIX_RE = /[-_/](?:USDT|USDC|USDG|USD1|USD|PERP|SWAP|\d{6}).*$/i;
 const STOCK_USDT_SUFFIX_RE = /^([A-Z0-9.]+)STOCK(?:USDT|USDC|USDG|USD1|USD)$/i;
 const COMPACT_QUOTE_SUFFIX_RE = /(?:USD_PERP|USDT|USDC|USDG|USD1|PERP)$/i;
@@ -54,6 +54,7 @@ function safeSync<T>(fn: (() => T) | undefined): T | null {
 
 function mapAssetEquityExchange(exchange: string, scope?: string): string[] {
   const ex = exchange.trim().toLowerCase();
+  if (ex === 'hyperliquid-xyz') return ['hl-xyz', 'hyperliquid'];
   if (ex === 'hyperliquid') {
     if (scope === 'xyz') return ['hl-xyz', 'hyperliquid'];
     if (scope === 'io') return ['entropy', 'hyperliquid'];
@@ -109,9 +110,10 @@ export function normalizeHeldTickerSymbol(raw: string, exchange = '', scope = ''
     base = base.slice(0, -3);
   }
 
-  // 3. 加密乘数缩放与交易所别名归一（如 1000PEPE / kPEPE -> PEPE）
-  const cryptoInput = exLower === 'hyperliquid' && /^k[A-Z]/.test(token) ? token : base;
-  const canonical = normalizeCryptoBase(cryptoInput, exLower) || base;
+  // 3. 加密乘数缩放与交易所别名归一（如 1000PEPE / kPEPE / kPEPE-USDC -> PEPE）
+  const isHl = exLower === 'hyperliquid' || exLower === 'hyperliquid-xyz';
+  const cryptoInput = isHl && /^k[A-Z]/.test(token) && base.startsWith('K') ? `k${base.slice(1)}` : base;
+  const canonical = normalizeCryptoBase(cryptoInput, isHl ? 'hyperliquid' : exLower) || base;
   const finalSym = normalizeTickerSymbolInput(canonical);
   if (!finalSym || STABLECOIN_SYMBOLS.has(finalSym)) return null;
   return finalSym;
@@ -221,12 +223,12 @@ export function collectHeldTickerSymbols(
     }
   }
 
-  // 4. CEX 接针（排除 shadow 模拟仓与已平仓）
+  // 4. CEX 接针（排除 shadow 模拟仓与已平仓；仅实盘模式或实际提取到实盘持仓才计为就绪）
   const cexWickRaw = safeSync(sources.cexWick);
   if (isObj(cexWickRaw) && strOrNull(cexWickRaw.status)) {
     const topMode = strOrNull(cexWickRaw.mode) ?? 'shadow';
     if (cexWickRaw.observeOnly !== true) {
-      ready = true;
+      if (topMode === 'live') ready = true;
       const list = [
         ...(Array.isArray(cexWickRaw.positions) ? cexWickRaw.positions : []),
         ...(Array.isArray(cexWickRaw.attentionPositions) ? cexWickRaw.attentionPositions : []),
@@ -235,20 +237,30 @@ export function collectHeldTickerSymbols(
         if (!isObj(pos)) continue;
         const mode = strOrNull(pos.mode) ?? topMode;
         if (mode === 'shadow' || pos.status === 'closed') continue;
+        ready = true;
         add(strOrNull(pos.symbol), strOrNull(pos.venue) ?? '');
       }
     }
   }
 
-  // 5. 除息套利（排除 shadow 模拟仓，仅保留活动持仓）
+  // 5. 除息套利（排除 shadow 模拟仓与零仓腿；仅实盘账户已就绪或存在实盘活动持仓才计为就绪）
   const exdivRaw = safeSync(sources.exdivArb);
   if (isObj(exdivRaw) && Array.isArray(exdivRaw.positions)) {
-    ready = true;
+    const settingsObj = isObj(exdivRaw.settings) ? exdivRaw.settings : null;
+    const accountsObj = isObj(exdivRaw.accounts) ? exdivRaw.accounts : null;
+    const liveConfigured = exdivRaw.liveReady === true || (
+      settingsObj?.mode === 'live'
+      && (accountsObj?.activeBinanceReady === true || accountsObj?.activeHlReady === true)
+    );
+    if (liveConfigured) ready = true;
     for (const pos of exdivRaw.positions) {
       if (!isObj(pos) || pos.mode === 'shadow') continue;
       if (pos.status !== 'open' && pos.status !== 'attention' && pos.status !== 'closing') continue;
-      add(strOrNull(pos.leg1Symbol), strOrNull(pos.leg1Venue) ?? '');
-      add(strOrNull(pos.leg2Symbol), strOrNull(pos.leg2Venue) ?? '');
+      const leg1Active = pos.leg1Qty === undefined || isNonZeroAmount(pos.leg1Qty);
+      const leg2Active = pos.leg2Qty === undefined || isNonZeroAmount(pos.leg2Qty);
+      if (leg1Active || leg2Active) ready = true;
+      if (leg1Active) add(strOrNull(pos.leg1Symbol), strOrNull(pos.leg1Venue) ?? '');
+      if (leg2Active) add(strOrNull(pos.leg2Symbol), strOrNull(pos.leg2Venue) ?? '');
     }
   }
 

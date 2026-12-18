@@ -4236,9 +4236,29 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     }
   }
 
+  /** 供工作台底栏自动导入持仓使用的轻量只读摘要（零定价/任务计算、基于 listActivePositions 无 100 条截断）。 */
+  function heldPositionsSummary() {
+    const settings = store.getSettings();
+    const acc = accounts.view(settings.binanceSource);
+    return {
+      liveReady: settings.mode === 'live' && (acc.activeBinanceReady || acc.activeHlReady),
+      positions: store.listActivePositions().map(p => ({
+        mode: p.mode,
+        status: p.status,
+        leg1Venue: p.leg1Venue,
+        leg1Symbol: p.leg1Symbol,
+        leg1Qty: p.leg1Qty,
+        leg2Venue: p.leg2Venue,
+        leg2Symbol: p.leg2Symbol,
+        leg2Qty: p.leg2Qty,
+      })),
+    };
+  }
+
   return {
     stateView,
     overviewState,
+    heldPositionsSummary,
     refreshQuotes,
     refreshKoruHoldings,
     saveSettings,

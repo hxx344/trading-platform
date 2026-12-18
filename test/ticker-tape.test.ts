@@ -621,9 +621,21 @@ test('normalizeHeldTickerSymbol 与 collectHeldTickerSymbols 正确归一并过�
   assert.equal(normalizeHeldTickerSymbol('ETH-260327-3500-P', 'bybit'), 'ETH');
   assert.equal(normalizeHeldTickerSymbol('1000PEPEUSDT', 'binance'), 'PEPE');
   assert.equal(normalizeHeldTickerSymbol('kPEPE', 'hyperliquid'), 'PEPE');
+  assert.equal(normalizeHeldTickerSymbol('kPEPE-USDC', 'hyperliquid'), 'PEPE');
+  assert.equal(normalizeHeldTickerSymbol('kPEPEUSDT', 'hyperliquid'), 'PEPE');
+  assert.equal(normalizeHeldTickerSymbol('SOL-27MAR26-145.5-C-USDT', 'bybit'), 'SOL');
+  assert.equal(normalizeHeldTickerSymbol('xyz:NVDA', 'hyperliquid-xyz'), 'NVDA');
   assert.equal(normalizeHeldTickerSymbol('USDT', 'binance'), null);
   assert.equal(normalizeHeldTickerSymbol('USDCUSDT', 'binance'), null);
   assert.equal(normalizeHeldTickerSymbol('ASTER:AI:CONTRACT', 'aster'), null);
+
+  // 未配置实盘的常驻 exdivArb 与 shadow 模式 cexWick 不得误把 sourcesReady 置为 true（P1-3）
+  const notReady = collectHeldTickerSymbols({
+    asset: () => ({ ready: false, positions: [] }),
+    cexWick: () => ({ status: 'stopped', mode: 'shadow', observeOnly: false, positions: [], attentionPositions: [] }),
+    exdivArb: () => ({ liveReady: false, positions: [] }),
+  }, BASE_NOW);
+  assert.deepEqual(notReady, { symbols: [], ready: false });
 
   const now = BASE_NOW;
   const collected = collectHeldTickerSymbols({
@@ -677,10 +689,12 @@ test('normalizeHeldTickerSymbol 与 collectHeldTickerSymbols 正确归一并过�
       ],
     }),
     exdivArb: () => ({
+      liveReady: true,
       positions: [
-        { mode: 'live', status: 'open', leg1Venue: 'binance', leg1Symbol: 'TSLLUSDT', leg2Venue: 'hyperliquid', leg2Symbol: 'xyz:TSLA' },
-        { mode: 'shadow', status: 'open', leg1Venue: 'binance', leg1Symbol: 'FAKEUSDT', leg2Venue: 'hyperliquid', leg2Symbol: 'xyz:FAKE' },
-        { mode: 'live', status: 'closed', leg1Venue: 'binance', leg1Symbol: 'DONEUSDT', leg2Venue: 'hyperliquid', leg2Symbol: 'xyz:DONE' },
+        { mode: 'live', status: 'open', leg1Venue: 'binance', leg1Symbol: 'TSLLUSDT', leg1Qty: '10', leg2Venue: 'hyperliquid-xyz', leg2Symbol: 'xyz:TSLA', leg2Qty: '10' },
+        { mode: 'live', status: 'closing', leg1Venue: 'binance', leg1Symbol: 'ZEROLEGUSDT', leg1Qty: '0', leg2Venue: 'hyperliquid-xyz', leg2Symbol: 'xyz:NVDA', leg2Qty: '0' },
+        { mode: 'shadow', status: 'open', leg1Venue: 'binance', leg1Symbol: 'FAKEUSDT', leg1Qty: '5', leg2Venue: 'hyperliquid-xyz', leg2Symbol: 'xyz:FAKE', leg2Qty: '5' },
+        { mode: 'live', status: 'closed', leg1Venue: 'binance', leg1Symbol: 'DONEUSDT', leg1Qty: '5', leg2Venue: 'hyperliquid-xyz', leg2Symbol: 'xyz:DONE', leg2Qty: '5' },
       ],
     }),
     options: () => ({
@@ -779,6 +793,42 @@ test('Asset positionsService.peekHeld 仅返回纯公开标的引用并尊重权
   await service.read(() => db, unseal);
   await service.idle();
   assert.deepEqual(service.peekHeld(db), { ready: false, positions: [] });
+
+  // 共享 Variational 会话被吊销或过期时，peekHeld 必须立即排除（P1-4）
+  let varStatus: 'ready' | 'rejected' | 'expired' = 'ready';
+  const sharedVar = {
+    view: () => ({
+      available: true as const,
+      configured: true,
+      revision: 1,
+      expiresAt: null,
+      updatedAt: null,
+      status: varStatus,
+      error: '',
+      autoRefresh: { configured: false, status: 'idle', updatedAt: null, expiresAt: null, lastRefreshedAt: null, error: '' },
+      addressMasked: '0x1234...abcd',
+      credentialVersion: 1,
+      canRemove: true,
+    }),
+    current: () => ({ token: 'tok', revision: 1, status: varStatus }),
+  };
+  const emptyDb = openAssetDb(':memory:');
+  t.after(() => emptyDb.close());
+  const varService = createPositionsService({
+    now: () => clock,
+    variationalSession: sharedVar,
+    permission: async () => {},
+    read: async () => [position('HYPE-PERP', 'long', '4', 'HYPE')],
+  });
+  t.after(() => varService.close());
+  await varService.read(() => emptyDb, unseal);
+  await varService.idle();
+  assert.equal(varService.peekHeld(emptyDb).positions.length, 1);
+
+  varStatus = 'rejected';
+  assert.deepEqual(varService.peekHeld(emptyDb), { ready: false, positions: [] });
+  varStatus = 'expired';
+  assert.deepEqual(varService.peekHeld(emptyDb), { ready: false, positions: [] });
 });
 
 test('createTickerTapeService 持仓自动导入、置顶标注、板块优先级、配额防饿死与零隐私泄露', () => {
@@ -908,6 +958,28 @@ test('createTickerTapeService 持仓自动导入、置顶标注、板块优先�
   });
   assert.equal(save2.conflict, false);
   assert.deepEqual(service.view().items.map(item => item.id), ['perp:BTC', 'hynix:skh']);
+
+  // Variational 乘数缩放合约回退必须按乘数除回单币价，绝不放大 1000 倍（P1-1）
+  const varScaledService = createTickerTapeService({
+    monitor: () => mockMonitor({ enabled: { perpetual: false, oil: false, goldoil: false, hynix: false, anthropic: false } }),
+    varDirectory: () => ({
+      fetchedAt: now - 2_000,
+      rows: [
+        varRow({ symbol: '1000PEPE', markPrice: 0.018, liveState: 'live', liveMark: 0.0185, liveAt: now - 1_000 }),
+      ],
+    }),
+    heldPositions: {
+      asset: () => ({
+        ready: true,
+        positions: [{ exchange: 'binance', scope: 'um', symbol: '1000PEPE', instrumentId: '1000PEPEUSDT', fetchedAt: now - 1_000 }],
+      }),
+    },
+    now: () => now,
+  });
+  const scaledView = varScaledService.view();
+  const varPepe = scaledView.items.find(item => item.id === 'var:PEPE');
+  assert.ok(varPepe);
+  assert.ok(Math.abs(varPepe.value - 0.0000185) < 1e-10, `expected 0.0000185, got ${varPepe.value}`);
 });
 
 test('HTTP GET/PUT /api/ticker-tape/config 鉴权、CSRF、409 冲突与底栏立即刷新无陈旧 204', async t => {
@@ -958,8 +1030,15 @@ test('HTTP GET/PUT /api/ticker-tape/config 鉴权、CSRF、409 冲突与底栏�
   const login = await fetch(base + '/login?token=ticker-cfg-token', { redirect: 'manual' });
   const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
 
-  // 查询参数拒绝 400
+  // 查询参数拒绝 400（GET 与 PUT 均拒绝，P2-1）
   assert.equal((await fetch(base + TICKER_TAPE_CONFIG_PATH + '?a=1', { headers: { cookie } })).status, 400);
+  const badPutQuery = await fetch(base + TICKER_TAPE_CONFIG_PATH + '?a=1', {
+    method: 'PUT',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: '{}',
+  });
+  assert.equal(badPutQuery.status, 400);
+  assert.equal((await badPutQuery.json() as { code: string }).code, 'invalid_query');
 
   // 初始读取配置与底栏快照（记录 READ_VERSION）
   const cfgRes = await fetch(base + TICKER_TAPE_CONFIG_PATH, { headers: { cookie } });

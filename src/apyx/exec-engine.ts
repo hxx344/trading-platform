@@ -731,6 +731,21 @@ export class ApyxExecEngine {
   private computeLiveBlockers(): string[] { return fn_computeLiveBlockers(this.eng); }
   stateView(options?: { touch?: boolean }): ApyxExecStateView { return fn_stateView(this.eng, options); }
   overviewState() { return fn_overviewState(this.eng); }
+  /** 供工作台底栏自动导入持仓使用的轻量只读摘要（单次活跃实盘持仓查询，零定价/锚价/历史计算）。 */
+  heldPositionsSummary(): {
+    mode: ApyxExecMode;
+    activePositions: { mode: ApyxExecMode; status: ApyxPositionRecord['status']; hedgedStrcQty: string; unwoundStrcQty: string }[];
+  } {
+    return {
+      mode: this.eng.mode,
+      activePositions: this.eng.store.listActivePositions('live').map(p => ({
+        mode: p.mode,
+        status: p.status,
+        hedgedStrcQty: p.hedgedStrcQty,
+        unwoundStrcQty: p.unwoundStrcQty,
+      })),
+    };
+  }
   historyView(options: { before: PageCursor | null; limit: number; mode: ApyxExecMode | 'all' }): {
     items: (ApyxPositionRecord & { hedges: ApyxHedgeRecord[] })[];
     nextCursor: PageCursor | null;

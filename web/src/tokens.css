@@ -68,6 +68,7 @@
   --sidebar-width:264px;
   --sidebar-collapsed-width:76px;
   --status-height:34px;
+  --ticker-height:30px;
   --mobile-nav-height:calc(56px + env(safe-area-inset-bottom, 0px));
   --topbar-height:54px;
   --content-max-width:1920px;

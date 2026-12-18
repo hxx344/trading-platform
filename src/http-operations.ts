@@ -57,6 +57,8 @@ export interface OperationsViews {
     snapshot(): unknown;
     updateQuota(body: unknown): unknown;
   };
+  /** Read-only in-memory market ticker tape for the workbench footer; page sessions only, never a read-only token. */
+  tickerTape?(): import('./ticker-tape.ts').TickerTapeView;
 }
 
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
@@ -396,6 +398,12 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
       { method: 'POST', path: '/api/risk/l205/quotas', async handle(request) {
         if (request.access !== 'session') return { status: 403, body: { code: 'read_only', message: 'L205 配额管理仅对登录的页面会话开放' } };
         return views?.l205 ? ok(views.l205.updateQuota(await request.readJson())) : missing('本服务没有 L205 仲裁器');
+      } },
+      // 工作台底部行情滚动条只读聚合：仅页面登录会话开放，只读令牌一律 403，不接受查询参数。
+      { method: 'GET', path: '/api/ticker-tape', handle({ access, url }) {
+        if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '底部行情滚动条仅对登录的页面会话开放' } };
+        if (url.search) return { status: 400, body: { code: 'invalid_query', message: '底部行情滚动条不接受查询参数' } };
+        return views?.tickerTape ? ok(views.tickerTape()) : missing('本服务没有底部行情滚动条');
       } },
     ],
   };

@@ -22,6 +22,7 @@ const displayGets = [
   /^\/api\/fundingbook\/(?:state|round)$/,
   /^\/api\/cex-wick\/(?:telemetry|history)$/,
   /^\/api\/native-spread\/symbols$/,
+  /^\/api\/ticker-tape$/,
 ];
 const displayPost = /^\/api\/monitor\/perpetual\/(?:metrics|funding-history|scanner-data|quality)$/;
 

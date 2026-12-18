@@ -42,7 +42,7 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     '/api/varlighter/arb/history', '/api/varlighter/scalp/telemetry', '/api/varlighter/scalp/profit',
     '/api/fundingbook/state', '/api/fundingbook/round',
     '/api/cex-wick/telemetry', '/api/cex-wick/history',
-    '/api/native-spread/symbols']) {
+    '/api/native-spread/symbols', '/api/ticker-tape']) {
     assert.ok(isDisplayRead('GET', path), path);
     assert.equal(isDisplayRead('POST', path), false, path);
   }

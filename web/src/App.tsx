@@ -14,7 +14,7 @@ import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
 import {
   invalidateApyxDisplay, invalidateFundingArbDisplay, invalidateFundingBookDisplay, invalidateMonitorDisplay, invalidateNewsDisplay,
-  invalidateOptionsIvDisplay, invalidateTokenRegimeDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useCoarseNow, useLiveResource,
+  invalidateOptionsIvDisplay, invalidateTickerTapeDisplay, invalidateTokenRegimeDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useCoarseNow, useLiveResource,
 } from './use-live-resource.ts';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
@@ -163,6 +163,10 @@ export function App() {
       else if (previous !== undefined && before?.revision !== after.revision) invalidateMonitorDisplay(market, null, true);
     }
     if (changed) setAppliedScopes(next);
+    if (previous !== undefined && changed) {
+      if (failure) invalidateTickerTapeDisplay(failure);
+      else invalidateTickerTapeDisplay(null, true);
+    }
     return previous !== undefined && changed;
   }, []);
   useLayoutEffect(() => {
@@ -177,14 +181,19 @@ export function App() {
         const enabled = Boolean(state.modules[mod.key]);
         const prev = lastRetainedModules.current[mod.key];
         if (!enabled) {
-          if (prev?.enabled !== false) mod.invalidate(new ApiError(mod.disabledMessage, 404));
-        } else if (prev !== undefined && prev.generation !== state.generation) {
+          if (prev?.enabled !== false) {
+            mod.invalidate(new ApiError(mod.disabledMessage, 404));
+            if (prev !== undefined && (mod.key === 'varScreener' || mod.key === 'optionsIv')) invalidateTickerTapeDisplay(null, true);
+          }
+        } else if (prev !== undefined && (prev.generation !== state.generation || prev.enabled === false)) {
           mod.invalidate(null, true);
+          if (mod.key === 'varScreener' || mod.key === 'optionsIv') invalidateTickerTapeDisplay(null, true);
         }
         lastRetainedModules.current[mod.key] = { enabled, generation: state.generation };
       }
     } else if (readAccessDenied(error)) {
       for (const mod of RETAINED_MODULES) mod.invalidate(error);
+      invalidateTickerTapeDisplay(error);
       lastRetainedModules.current = {};
     }
   }, [state, status, error]);
@@ -293,7 +302,7 @@ export function App() {
     }
   }
 
-  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} statusBar={<>
+  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} tickerSupported={Boolean(state?.tickerTape)} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} statusBar={<>
       <details className={`connection-status service-status ${serviceTone}`} id="status">
         <summary aria-label={`交易服务状态：${serviceLabel}`}>
           <i className="service-dot" aria-hidden="true" />

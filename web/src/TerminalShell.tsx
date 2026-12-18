@@ -2,11 +2,12 @@ import {
   Activity, ArrowLeftRight, BarChart3, BellRing, CalendarClock, ChevronRight, Coins, Compass, Cpu, Crosshair, FileText,
   FlaskConical, Gauge, History, KeyRound, Landmark, Layers, LayoutGrid, Link2, Lock, Menu, Newspaper, OctagonAlert,
   PanelLeftClose, PanelLeftOpen, Percent, Plus, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma,
-  SlidersHorizontal, Wallet, Waves, X, Zap, type LucideIcon,
+  SlidersHorizontal, TrendingUp, Wallet, Waves, X, Zap, type LucideIcon,
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Route } from './route.ts';
 import { UpdateStatus } from './operations/UpdateStatus.tsx';
+import { TickerTape } from './TickerTape.tsx';
 import { navEntries, tabHref, workspaceGroups, workspaceLabels, type NavEntry, type WorkspaceId } from './workspace-nav.ts';
 
 const ICONS: Record<NavEntry, LucideIcon> = { overview: Gauge, analytics: BarChart3, 'native-spread': ArrowLeftRight, crossex: Layers, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, 'funding-arb': Scale, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'xyz-lab': FlaskConical, replay: History, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, audit: Lock, settings: Settings2 };
@@ -17,9 +18,13 @@ const RAIL: Record<WorkspaceId, [string, LucideIcon]> = {
   research: ['研究室', FlaskConical], system: ['系统', Settings2],
 };
 const SIDEBAR_KEY = 'tp:sidebar-collapsed:v1';
+const TICKER_COLLAPSED_KEY = 'tp:ticker-tape-collapsed:v1';
 const MOBILE = '(max-width: 760px)';
 function compactByDefault() {
   try { return localStorage.getItem(SIDEBAR_KEY) !== '0'; } catch { return true; }
+}
+function tickerCollapsedByDefault() {
+  try { return localStorage.getItem(TICKER_COLLAPSED_KEY) === '1'; } catch { return false; }
 }
 
 type DockProps = { route: Route; available: ReadonlySet<NavEntry> };
@@ -78,6 +83,7 @@ type Props = DockProps & {
   onExpired: () => void; tokenNotice: string | null;
   /** A pending AI proposal that differs from the options holdings (GET /api/options/ai/notice), or null. */
   optionsNotice?: string | null;
+  tickerSupported?: boolean;
   onOpenKillSwitch?: () => void;
   statusBar: ReactNode; children: ReactNode;
 };
@@ -196,9 +202,11 @@ const TerminalMobileQuick = memo(function TerminalMobileQuick({
   </nav>;
 });
 
-export function TerminalShell({ route, available, tokenNotice, optionsNotice = null, onExpired, onOpenKillSwitch, statusBar, children }: Props) {
+export function TerminalShell({ route, available, tokenNotice, optionsNotice = null, tickerSupported = false, onExpired, onOpenKillSwitch, statusBar, children }: Props) {
   const groups = useMemo(() => workspaceGroups(available), [available]);
   const [compact, setCompact] = useState(compactByDefault);
+  const [tickerCollapsed, setTickerCollapsed] = useState(tickerCollapsedByDefault);
+  const [tickerUnavailable, setTickerUnavailable] = useState(false);
   const [menu, setMenu] = useState<MenuSection | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   const menuRef = useRef<MenuSection | null>(null);
@@ -217,6 +225,15 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
       return next;
     });
   }, []);
+  const collapseTicker = useCallback(() => {
+    setTickerCollapsed(true);
+    try { localStorage.setItem(TICKER_COLLAPSED_KEY, '1'); } catch { /* unavailable storage */ }
+  }, []);
+  const expandTicker = useCallback(() => {
+    setTickerCollapsed(false);
+    try { localStorage.setItem(TICKER_COLLAPSED_KEY, '0'); } catch { /* unavailable storage */ }
+  }, []);
+  const handleTickerUnavailable = useCallback(() => { setTickerUnavailable(true); }, []);
   const show = useCallback((section: MenuSection, trigger: HTMLElement) => {
     if (menuRef.current === section) {
       setMenu(null);
@@ -232,7 +249,8 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
     if (menu && !activeSection) closeMenu();
   }, [menu, activeSection, closeMenu]);
 
-  return <div className={`app-shell${compact ? ' sidebar-collapsed' : ''}`}>
+  const tickerHidden = !tickerSupported || tickerCollapsed || tickerUnavailable;
+  return <div className={`app-shell${compact ? ' sidebar-collapsed' : ''}${tickerHidden ? ' ticker-collapsed' : ''}`}>
     {activeSection && <button className="nav-backdrop" type="button" tabIndex={-1} aria-label="关闭导航" onClick={closeMenu} />}
     <TerminalSidebar
       groups={groups} route={route} compact={compact} activeSection={activeSection}
@@ -253,9 +271,25 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
           aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><Plus size={18} /></button>}
         <a className="icon-button alert-shortcut" href="#/feishu-alerts" title="飞书告警" aria-label="飞书告警"><BellRing size={17} /></a>
         {onOpenKillSwitch && <button type="button" className="kill-switch-top" data-kill-switch-trigger="topbar" aria-label="全局急停" title="一键全局急停（暂停全部自动策略并撤销在途挂单）" onClick={onOpenKillSwitch}><OctagonAlert size={15} aria-hidden="true" /><span>急停</span></button>}
-        <div className="topbar-right">{statusBar}<span className="desk-context">{workspaceLabels[current.workspace]}<ChevronRight size={13} />{current.text}</span></div>
+        <div className="topbar-right">
+          {statusBar}
+          {tickerSupported && tickerCollapsed && !tickerUnavailable ? (
+            <button type="button" className="icon-button ticker-restore" aria-label="展开行情滚动条" title="展开行情滚动条" onClick={expandTicker}>
+              <TrendingUp size={15} aria-hidden="true" />
+            </button>
+          ) : null}
+          <span className="desk-context">{workspaceLabels[current.workspace]}<ChevronRight size={13} />{current.text}</span>
+        </div>
       </header>
       {children}
+      <TickerTape
+        supported={tickerSupported}
+        available={available}
+        collapsed={tickerCollapsed}
+        onCollapse={collapseTicker}
+        onUnavailable={handleTickerUnavailable}
+        onExpired={onExpired}
+      />
     </div>
     <TerminalMobileQuick
       route={route} available={available} activeSection={activeSection}

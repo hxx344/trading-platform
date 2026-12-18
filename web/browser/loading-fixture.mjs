@@ -158,7 +158,29 @@ export function homeViews(dataset, now = Date.UTC(2026, 10, 13, 8, 15)) {
     },
     alerts: [], writes: { failing: false, since: null, lastError: null },
   };
-  return { status: () => status, dependencyHistory: () => dependencies, metricsHistory: () => metrics };
+  const tickerTape = rows ? {
+    schemaVersion: 1,
+    latestUpdatedAt: now - 2_000,
+    activeSources: ['perpetual', 'oil', 'goldoil', 'optionsIv'],
+    liveCount: 6,
+    staleCount: 0,
+    items: [
+      { id: 'perp:BTC', symbol: 'BTC', category: 'perp', venue: 'Binance', source: 'perpetual', value: 92450.5, valueUnit: 'usd', secondary: { label: '年化', value: 10.95, unit: 'pct_annual', signed: true }, direction: 'up', updatedAt: now - 2_000, staleAfterMs: 30_000, stale: false, targetPage: 'monitor', href: '#/monitor' },
+      { id: 'perp:ETH', symbol: 'ETH', category: 'perp', venue: 'Binance', source: 'perpetual', value: 3320.4, valueUnit: 'usd', secondary: { label: '年化', value: 8.4, unit: 'pct_annual', signed: true }, direction: 'up', updatedAt: now - 2_000, staleAfterMs: 30_000, stale: false, targetPage: 'monitor', href: '#/monitor' },
+      { id: 'perp:SOL', symbol: 'SOL', category: 'perp', venue: 'OKX', source: 'perpetual', value: 215.18, valueUnit: 'usd', secondary: { label: '年化', value: -4.2, unit: 'pct_annual', signed: true }, direction: 'down', updatedAt: now - 2_000, staleAfterMs: 30_000, stale: false, targetPage: 'monitor', href: '#/monitor' },
+      { id: 'oil:brent', symbol: '原油 BZ', category: 'commodity', venue: 'Binance', source: 'oil', value: 74.35, valueUnit: 'usdt_bbl', secondary: { label: 'BZ-CL', value: 3.82, unit: 'usdt_bbl', signed: true }, direction: 'up', updatedAt: now - 2_000, staleAfterMs: 60_000, stale: false, targetPage: 'oil', href: '#/oil' },
+      { id: 'goldoil:xau', symbol: '黄金 XAU', category: 'commodity', venue: 'Binance', source: 'goldoil', value: 2648.5, valueUnit: 'usdt_oz', secondary: { label: '金油比', value: 37.55, unit: 'bbl_per_oz', signed: false }, direction: 'flat', updatedAt: now - 2_000, staleAfterMs: 60_000, stale: false, targetPage: 'goldoil', href: '#/goldoil' },
+      { id: 'iv:BTC', symbol: 'BTC DVOL', category: 'iv', venue: 'Deribit', source: 'optionsIv', value: 56.4, valueUnit: 'vol_pts', secondary: { label: '24h', value: 1.8, unit: 'pts', signed: true }, direction: 'up', updatedAt: now - 2_000, staleAfterMs: 180_000, stale: false, targetPage: 'options', href: '#/options/iv' },
+    ],
+  } : {
+    schemaVersion: 1,
+    latestUpdatedAt: null,
+    activeSources: [],
+    liveCount: 0,
+    staleCount: 0,
+    items: [],
+  };
+  return { status: () => status, dependencyHistory: () => dependencies, metricsHistory: () => metrics, tickerTape: () => tickerTape };
 }
 
 /** Marks `home-content` once the default page shows the overview cockpit (or status health when opened on #/status). */
@@ -196,7 +218,7 @@ export async function loadingSite(t, dataset, { publicToken = false } = {}) {
       news.items.push({ no: 1, time: now, zh: '固定快讯样本', coins: ['BTC'], channels: [], points: [], pushed: false });
     }
     const home = homeViews(dataset, now);
-    return { readTokens, views: { status: measure('status', home.status), dependencyHistory: measure('dependencies', home.dependencyHistory), metricsHistory: measure('metrics', home.metricsHistory) },
+    return { readTokens, views: { status: measure('status', home.status), dependencyHistory: measure('dependencies', home.dependencyHistory), metricsHistory: measure('metrics', home.metricsHistory), tickerTape: measure('tickerTape', home.tickerTape) },
       moduleHttp: registerModuleHttp([
         homeCockpitHttp(dataset, now, measure),
         newsHttp(() => ({ flash: measure('news', () => news), moves: measure('moves', () => moves) })),

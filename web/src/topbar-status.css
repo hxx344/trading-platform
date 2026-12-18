@@ -35,14 +35,16 @@
 .app-shell > .workspace > .topbar > .topbar-right .service-status.amber>summary{border-color:var(--warning-border);color:var(--warning)}
 .app-shell > .workspace > .topbar > .topbar-right .service-status.danger>summary{border-color:var(--error-border);color:var(--error)}
 .app-shell > .workspace > .topbar > .topbar-right .service-clock{font-family:var(--font-mono);color:var(--text-tertiary);font-variant-numeric:tabular-nums}
-.app-shell > .workspace > .topbar > .topbar-right .topbar-refresh{border-color:var(--surface-4);background:var(--surface-1)}
+.app-shell > .workspace > .topbar > .topbar-right .topbar-refresh,
+.app-shell > .workspace > .topbar > .topbar-right .ticker-restore{border-color:var(--surface-4);background:var(--surface-1)}
 @media(max-width:1100px){.app-shell > .workspace > .topbar > .topbar-right .connection-label,.app-shell > .workspace > .topbar > .topbar-right .service-clock{display:none}}
-/* 桌面把连接和采样时间留在底边，顶边只承载导航。手机显示紧凑状态。 */
+/* 桌面把连接和采样时间留在底边（贴在行情滚动条之上），顶边只承载导航。手机显示紧凑状态。 */
 @media(min-width:761px){
-  .app-shell>.workspace>.topbar>.topbar-right{position:fixed;inset:auto 0 0 var(--rail);height:var(--status-height);padding:0 var(--desk-pad);border-top:1px solid var(--surface-4);background:var(--surface-1);gap:var(--space-xs)}
+  .app-shell>.workspace>.topbar>.topbar-right{position:fixed;inset:auto 0 var(--ticker-height) var(--rail);height:var(--status-height);padding:0 var(--desk-pad);border-top:1px solid var(--surface-4);background:var(--surface-1);gap:var(--space-xs)}
   .app-shell>.workspace>.topbar>.topbar-right .connection-status summary{min-height:26px;border-color:transparent;background:transparent;border-radius:var(--radius-sm)}
   .app-shell>.workspace>.topbar>.topbar-right .connection-details{top:auto;bottom:calc(100% + var(--space-sm));left:0;right:auto}
-  .app-shell>.workspace>.topbar>.topbar-right .topbar-refresh{height:26px;width:28px;background:none;border-color:transparent}
+  .app-shell>.workspace>.topbar>.topbar-right .topbar-refresh,
+  .app-shell>.workspace>.topbar>.topbar-right .ticker-restore{height:26px;width:28px;background:none;border-color:transparent}
 }
 @media(min-width:761px) and (max-width:1140px){
   .app-shell>.workspace>.topbar>.topbar-right .host-metric,.app-shell>.workspace>.topbar>.topbar-right .desk-context{display:none}
@@ -57,6 +59,7 @@
   .app-shell > .workspace > .topbar > .topbar-right .connection-status summary:hover{background:var(--surface-3)}
   .app-shell > .workspace > .topbar > .topbar-right .connection-latency,.app-shell > .workspace > .topbar > .topbar-right .host-metric{display:none}
   .app-shell > .workspace > .topbar > .topbar-right .host-worst{display:inline}
+  .app-shell > .workspace > .topbar > .topbar-right .ticker-restore{width:28px;height:28px;background:transparent;border-color:transparent}
 }
 @media(max-width:440px){
   .app-shell>.workspace>.topbar>.topbar-right .service-status.mint summary>span{display:none}

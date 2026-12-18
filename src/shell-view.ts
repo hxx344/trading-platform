@@ -10,6 +10,7 @@ export interface ShellView {
   transport: 'simulated' | 'live';
   modules: Record<'oil' | 'options' | 'asset' | 'news' | 'varlighter' | 'mev' | 'fundingbook', boolean> & { nativeSpread?: boolean; varScreener?: boolean; cexWick?: boolean; optionsIv?: boolean; apyx?: boolean; capYt?: boolean; exdivArb?: boolean; crossExKoru?: boolean; tokenRegime?: boolean; fundingArb?: boolean; dailyReport?: boolean; analytics?: boolean; replay?: boolean };
   monitor: MonitorScopes | null;
+  tickerTape?: boolean;
 }
 
 export function monitorScopes(state: { markets: readonly string[]; controls?: Partial<Record<ShellMarket, { enabled: boolean; revision: number }>> } | undefined): MonitorScopes | null {

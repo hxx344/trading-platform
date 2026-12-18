@@ -11,7 +11,7 @@ let browser;
 before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 // The default page is 总览驾驶舱 (#/overview): its overview snapshot, besides the shell's reads.
-const homeApis = ['/api/host', '/api/read-token', '/api/risk/overview', '/api/shell', '/api/update'];
+const homeApis = ['/api/host', '/api/read-token', '/api/risk/overview', '/api/shell', '/api/ticker-tape', '/api/update'];
 const entryAsset = /^(?:index|OverviewPage|overview-model|vendor-react|vendor-icons|rolldown-runtime|api|request-ids)-[\w-]+\.(?:js|css)$/;
 const pathname = url => new URL(url).pathname + new URL(url).search;
 const unique = list => [...new Set(list)].sort();
@@ -177,7 +177,7 @@ test('#68 匿名访问、快讯轮询 200/204、回到默认页（总览驾驶�
   t.diagnostic(JSON.stringify({ dataset: 'nonempty', transport: 'session', windowMs: 6_000, samples, ...rates, views: site.views }));
   assert.deepEqual(statuses, [204, 200, 204], '快讯观察窗口内的全部应答');
   assert.ok(!requests.some(path => path.startsWith('/api/state')));
-  assert.deepEqual(unique(requests.filter(path => path.startsWith('/api/'))), ['/api/host', '/api/news', '/api/read-token', '/api/shell', '/api/update']);
+  assert.deepEqual(unique(requests.filter(path => path.startsWith('/api/'))), ['/api/host', '/api/news', '/api/read-token', '/api/shell', '/api/ticker-tape', '/api/update']);
   await page.clock.resume();
   await hash(page, '/');
   await page.locator('[data-overview-cockpit]').waitFor();

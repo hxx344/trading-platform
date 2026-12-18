@@ -832,6 +832,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         generation: executor.generation, retired: executor.retired, transport: executor.environment === 'mainnet' ? 'live' : 'simulated',
         modules: { ...defaults, ...mounted?.modules },
         monitor: mounted?.monitor ?? null,
+        ...(views?.tickerTape ? { tickerTape: true } : {}),
       } satisfies ShellView);
     }
     if (request.method === 'GET' && url.pathname === '/api/state') {

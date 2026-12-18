@@ -52,6 +52,7 @@ import { createRollbackPreviewView } from './rollback-preview.ts';
 import { buildServiceBackgroundTasks, buildServiceStatusView, detectInstallRestartSignal, type StartOptions } from './runtime-assembly.ts';
 import { createServiceLog, teeStream, type ServiceLog } from './service-log.ts';
 import { createSummary } from './summary.ts';
+import { createTickerTapeReader } from './ticker-tape.ts';
 import { legacyUpdateJob } from './update-legacy.ts';
 import type { Watch } from './watch.ts';
 import { createXyzLabReader } from './xyz-lab.ts';
@@ -446,6 +447,11 @@ async function startWired(
         }),
         ...(updates ? { update: updates } : {}),
         l205: l205.httpViews,
+        tickerTape: createTickerTapeReader({
+          monitor: () => domains.monitor,
+          optionsIv: () => domains.optionsIv?.monitor ?? null,
+          varDirectory: () => observation.varDirectory?.allDetails() ?? null,
+        }),
       },
       ...(importDir ? {
         imports: {

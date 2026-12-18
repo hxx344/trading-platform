@@ -47,6 +47,7 @@ export const isFundingArbKey = (key: string) =>
   || key.startsWith('/api/funding-arb/backfill?')
   || key === '/api/funding-arb/detail'
   || key.startsWith('/api/funding-arb/detail?');
+export const isTickerTapeKey = (key: string) => key === '/api/ticker-tape';
 
 const invalidator = (matches: (key: string) => boolean) => (error: Error | null, reload = false) => {
   store.invalidate(matches, error, reload);
@@ -59,6 +60,7 @@ export const invalidateNewsDisplay = invalidator(isNewsKey);
 export const invalidateFundingBookDisplay = invalidator(isFundingBookKey);
 export const invalidateTokenRegimeDisplay = invalidator(isTokenRegimeKey);
 export const invalidateFundingArbDisplay = invalidator(isFundingArbKey);
+export const invalidateTickerTapeDisplay = invalidator(isTickerTapeKey);
 
 export const MOVES_STALE_MS = 90_000;
 export const FUNDINGBOOK_STALE_MS = 30_000;

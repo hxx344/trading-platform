@@ -1,9 +1,12 @@
 // 总览 Gate 双池保证金展示与设置页「跨模块兼容 API 复用」双视口（1280×800 / 390×844）浏览器验收。
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
+import { ContractError } from '../../src/contracts.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
 import { cockpitHttp } from '../../src/service/cockpit-http.ts';
-import { createCredentialReuseManager } from '../../src/service/credential-reuse.ts';
+import { CREDENTIAL_REUSE_FILE, createCredentialReuseManager } from '../../src/service/credential-reuse.ts';
 import { collectGlobalRiskOverview } from '../../src/service/global-risk.ts';
 import { createKillSwitchController } from '../../src/service/kill-switch.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
@@ -27,8 +30,11 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
       const now = Date.UTC(2026, 11, 18, 15, 0, 0);
       const postedBodies = [];
       let denyRegular = false;
+      let failNextUpdate = false;
+      let dataDir = '';
 
       const site = await serve(t, h => {
+        dataDir = h.dir;
         const ks = createKillSwitchController({ dir: h.dir, now: () => now, targets: [], log() {} });
         const reuse = createCredentialReuseManager({
           dir: h.dir,
@@ -124,6 +130,10 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
             killSwitchHistory: limit => ks.history(limit),
             credentialReuseView: () => reuse.view(),
             credentialReuseUpdate: raw => {
+              if (failNextUpdate) {
+                failNextUpdate = false;
+                throw new ContractError(500, 'save_failed', '模拟保存失败');
+              }
               postedBodies.push(raw);
               return reuse.update(raw);
             },
@@ -150,11 +160,14 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
       await marginPanel.getByText(/Gate 常规账户与 CrossEx 属于独立清算池/).waitFor();
       await assertCleanLayout(page, `${label}-overview-dual-gate`);
 
-      // 2. 切换为权限不足状态，刷新总览核验「权限不足」标签与「调整复用」跳转链接
+      // 2. 切换为权限不足状态，刷新总览核验「权限不足」标签、「调整复用」跳转与顶部 KPI 摘要分离（FE-P1-3）
       denyRegular = true;
       await page.reload();
       await marginPanel.locator('[data-margin-venue="gate"]').getByText('权限不足').waitFor();
       await marginPanel.locator('[data-margin-venue="gate"]').getByRole('link', { name: '调整复用' }).waitFor();
+      const kpiGrid = page.locator('[data-overview-kpis]');
+      await kpiGrid.getByText(/最高保证金 gate-crossex 5\.0%/).waitFor();
+      await kpiGrid.getByText(/1 个保证金权限不足\/异常/).waitFor();
 
       // 3. 点击「跨模块复用」跳转至设置页，验证跨模块 API 复用面板
       await marginPanel.getByRole('link', { name: '跨模块复用' }).click();
@@ -189,9 +202,36 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
       });
 
       await reusePanel.locator('[data-reuse-consumer="asset:gate"]').getByText('已互通：CrossEx 专用 Gate API').waitFor();
-      await reusePanel.locator('[data-reuse-consumer="asset:hyperliquid"]').getByText('已互通：原生跨所 · Hyperliquid 主盘地址').waitFor();
+      await reusePanel.locator('[data-reuse-consumer="asset:hyperliquid"]').getByText('已互通：原生跨所 · Hyperliquid 交易地址').waitFor();
 
-      // 5. 展开内置共享链路说明并再次确认无横向溢出与内联样式
+      // 5. 保存失败保留草稿与错误提示
+      failNextUpdate = true;
+      await reusePanel.locator('[data-reuse-select="overview:gate"]').selectOption('off');
+      await reusePanel.locator('[data-reuse-save]').click();
+      await reusePanel.locator('[data-reuse-message]').getByText('模拟保存失败').waitFor();
+      assert.equal(await reusePanel.locator('[data-reuse-select="overview:gate"]').inputValue(), 'off', 'POST 失败应保留用户草稿');
+      await reusePanel.locator('[data-reuse-reset]').click();
+
+      // 6. FE-P1-1：配置文件损坏降级态下，空草稿也可点击「按当前配置恢复保存」全量以 off 重写恢复
+      writeFileSync(join(dataDir, CREDENTIAL_REUSE_FILE), '{ corrupt json', { mode: 0o600 });
+      await page.reload();
+      await reusePanel.waitFor();
+      await reusePanel.getByText(/复用配置文件异常/).waitFor();
+      const saveBtn = reusePanel.locator('[data-reuse-save]');
+      await saveBtn.getByText('按当前配置恢复保存').waitFor();
+      assert.equal(await saveBtn.isDisabled(), false, 'configError 降级态下空草稿必须可点击恢复保存');
+      await saveBtn.click();
+      await reusePanel.locator('[data-reuse-message]').getByText(/已保存跨模块 API 复用配置/).waitFor();
+      assert.deepEqual(postedBodies.at(-1), {
+        bindings: {
+          'overview:gate': 'off',
+          'overview:gate-crossex': 'off',
+          'asset:gate': 'off',
+          'asset:hyperliquid': 'off',
+        },
+      });
+
+      // 7. 展开内置共享链路说明并再次确认无横向溢出与内联样式
       await reusePanel.locator('.cr-static-details summary').click();
       await reusePanel.getByText('策略间下单交易密钥强制隔离').waitFor();
       await assertCleanLayout(page, `${label}-settings-reuse-expanded`);

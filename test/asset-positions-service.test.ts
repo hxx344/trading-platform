@@ -826,3 +826,58 @@ test('wait=true 超时与调用方 signal 中止均优雅返回且不中断后�
     await swapService.idle();
   }
 });
+
+test('跨模块复用 Hyperliquid 持仓回退：无独立连接时读复用地址、独立连接优先、撤销复用后即时回到 unconfigured', async t => {
+  const f = fixture();
+  t.after(() => f.database.close());
+  const reusedAddr = '0x' + '11'.repeat(20);
+  const ownAddr = '0x' + '22'.repeat(20);
+  let activeFallback: { walletAddress: string; sourceId: string; sourceLabel: string; revision: string } | null = {
+    walletAddress: reusedAddr,
+    sourceId: 'native-spread:hyperliquid',
+    sourceLabel: '原生跨所 · Hyperliquid 交易地址',
+    revision: 'hl-reuse-1',
+  };
+  const seenWallets: string[] = [];
+
+  const service = createPositionsService({
+    now: () => at,
+    cycle: null,
+    credentialFallback: {
+      gate: () => null,
+      hyperliquid: () => activeFallback,
+      revision: () => activeFallback?.revision ?? 'none',
+    },
+    read: async creds => {
+      if (creds.exchange === 'hyperliquid') {
+        seenWallets.push(creds.walletAddress);
+        return [position(creds.walletAddress === ownAddr ? 'ETH' : 'BTC', 'long', '1', 'USD')];
+      }
+      return [];
+    },
+  });
+  t.after(() => service.close());
+
+  // 1. 仅启用复用回退 -> 命中复用地址持仓
+  const r1 = await service.read(() => f.database, f.unseal, { exchange: 'hyperliquid', wait: true });
+  const perp1 = scope(r1, 'hyperliquid', 'default', 'xyz');
+  assert.equal(perp1.status, 'live');
+  assert.equal(perp1.positions[0]?.symbol, 'BTC');
+  assert.ok(seenWallets.includes(reusedAddr));
+
+  // 2. 保存独立 Hyperliquid 连接 -> 立即优先使用独立连接
+  await f.save('owner', 'hyperliquid', { exchange: 'hyperliquid', walletAddress: ownAddr });
+  const r2 = await service.read(() => f.database, f.unseal, { exchange: 'hyperliquid', wait: true });
+  const perp2 = scope(r2, 'hyperliquid', 'default', 'xyz');
+  assert.equal(perp2.status, 'live');
+  assert.equal(perp2.positions[0]?.symbol, 'ETH');
+  assert.equal(seenWallets.at(-1), ownAddr);
+
+  // 3. 删除独立连接并撤销复用 -> 立即回到 unconfigured 且不泄漏旧持仓
+  f.database.prepare("DELETE FROM connections WHERE exchange = 'hyperliquid'").run();
+  activeFallback = null;
+  const r3 = await service.read(() => f.database, f.unseal, { exchange: 'hyperliquid', wait: true });
+  const perp3 = scope(r3, 'hyperliquid', 'default', 'xyz');
+  assert.equal(perp3.status, 'unconfigured');
+  assert.deepEqual(perp3.positions, []);
+});

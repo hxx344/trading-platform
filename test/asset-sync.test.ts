@@ -579,7 +579,7 @@ test('跨模块凭据回退：仅动态生效不写入 connections 表、独立�
       hyperliquid: () => ({
         walletAddress: hlAddr,
         sourceId: 'native-spread:hyperliquid',
-        sourceLabel: '原生跨所 · Hyperliquid 主盘地址',
+        sourceLabel: '原生跨所 · Hyperliquid 交易地址',
         revision: hlRev,
       }),
       revision: () => `${gateRev}|${hlRev}`,
@@ -638,5 +638,85 @@ test('跨模块凭据回退：仅动态生效不写入 connections 表、独立�
     assert.equal(connected.ledger?.assets.find(a => a.mode === 'gate')?.value, 8_888);
   } finally {
     fallbackStore.close();
+  }
+});
+
+test('BE-P1-6 & BE-P2-1：首次复用 Hyperliquid 同步失败时不得静默蒸发同地址 dex-spread；断开复用时收敛残留错误', async t => {
+  const w = imported(t);
+  const sharedAddr = wallet('a9');
+  let clock = NOW + 60_000;
+  let enableHlReuse = false;
+  let enableGateReuse = true;
+  let failHl = false;
+  let failGate = false;
+
+  const store = createAssetStore(w.file, {
+    now: () => clock,
+    dexAccounts: async () => ({
+      accounts: { entropy: { address: sharedAddr } },
+      problem: null,
+    }),
+    credentialFallback: {
+      gate: () => enableGateReuse ? ({
+        apiKey: 'cx-gate-k1',
+        apiSecret: 'cx-gate-s1',
+        sourceId: 'crossex',
+        sourceLabel: 'CrossEx 专用 Gate API',
+        revision: 'crossex:r1',
+      }) : null,
+      hyperliquid: () => enableHlReuse ? ({
+        walletAddress: sharedAddr,
+        sourceId: 'native-spread:hyperliquid',
+        sourceLabel: '原生跨所 · Hyperliquid 交易地址',
+        revision: 'native-spread:hyperliquid:r1',
+      }) : null,
+      revision: () => `${enableGateReuse ? 'g1' : 'g0'}|${enableHlReuse ? 'h1' : 'h0'}`,
+    },
+    sources: {
+      async quotes() { const at = new Date(clock).toISOString(); return { VIRTUAL: { price: 1, at, source: 'test' }, USDC: { price: 1, at, source: 'test' } }; },
+      async yuanQuote() { return { rate: 7.25, status: { source: 'Frankfurter', fetchedAt: new Date(clock).toISOString(), rateDate: null, error: null } }; },
+      async syncGate() {
+        if (failGate) throw new Error('Gate 读取暂时失败（HTTP 503）');
+        return { total: 2_500, details: [], updatedAt: new Date(clock).toISOString() };
+      },
+      async syncHyperliquid() {
+        if (failHl) throw new Error('Hyperliquid 读取受到限流（HTTP 429）');
+        return { total: 7_700, details: [], updatedAt: new Date(clock).toISOString() };
+      },
+    },
+  });
+
+  try {
+    // 1. 先未开启 Hyperliquid 复用：dex-spread 正常入账 sharedAddr 的 7700，同时复用 Gate 正常入账 2500
+    const r1 = (await store.sync({})).ledger!;
+    assert.equal(r1.assets.find(a => a.mode === 'dex-spread')?.value, 7_700);
+    assert.equal(r1.assets.find(a => a.mode === 'hyperliquid'), undefined);
+    assert.equal(r1.assets.find(a => a.mode === 'gate')?.value, 2_500);
+
+    // 2. 开启 Hyperliquid 复用但本轮同步失败（账本尚无历史 hyperliquid 估值行）-> dex-spread 必须保留 7700 而非误去重蒸发
+    enableHlReuse = true;
+    failHl = true;
+    failGate = true;
+    clock += 35_000;
+    const r2 = (await store.sync({})).ledger!;
+    const dexAfterFail = r2.assets.find(a => a.mode === 'dex-spread');
+    assert.equal(dexAfterFail?.value, 7_700, '首次启用 Hyperliquid 复用同步失败时，dex-spread 不得静默剔除同地址估值');
+    const gateAfterFail = r2.assets.find(a => a.mode === 'gate')!;
+    assert.equal(gateAfterFail.status, '同步失败 · 保留旧值');
+    assert.ok(gateAfterFail.error);
+
+    // 3. 关闭 Gate 复用并恢复 Hyperliquid 同步 -> Gate 行应收敛为「已断开 · 保留旧值」且清空 error；Hyperliquid 首次成功后 dex-spread 正确去重
+    enableGateReuse = false;
+    failHl = false;
+    clock += 35_000;
+    const r3 = (await store.sync({})).ledger!;
+    const gateAfterOff = r3.assets.find(a => a.mode === 'gate')!;
+    assert.equal(gateAfterOff.value, 2_500);
+    assert.equal(gateAfterOff.status, '已断开 · 保留旧值');
+    assert.equal(gateAfterOff.error, undefined);
+    assert.equal(r3.assets.find(a => a.mode === 'hyperliquid')?.value, 7_700);
+    assert.equal(r3.assets.find(a => a.mode === 'dex-spread'), undefined, 'Hyperliquid 复用首次成功后 dex-spread 同地址正确去重');
+  } finally {
+    store.close();
   }
 });

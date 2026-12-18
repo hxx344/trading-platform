@@ -7,11 +7,15 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { ContractError } from '../src/contracts.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
+import { hashPassword, parsePasswordHash } from '../src/login-password.ts';
 import { createReadTokens } from '../src/read-token.ts';
+import { generateTotp } from '../src/security/totp.ts';
+import { STEP_UP_HEADER } from '../src/security/types.ts';
 import { cockpitHttp } from '../src/service/cockpit-http.ts';
 import { openCockpit } from '../src/service/cockpit-wiring.ts';
 import { createCredentialReuseManager, hashGateUid } from '../src/service/credential-reuse.ts';
 import { collectGlobalRiskOverview } from '../src/service/global-risk.ts';
+import { createSecurityRuntime } from '../src/service/security-wiring.ts';
 import {
   createKillSwitchController,
   KILL_SWITCH_CONFIRM_PHRASE,
@@ -1935,7 +1939,13 @@ test('全局风险总览：Gate 常规与 CrossEx 双池独立共存、同 UID �
         summary: { complete: true, balanceComplete: true },
         pairs: [],
         unmatched: [],
-        accounts: [{ venue: 'gate', equity: 10_000, available: 7_500, initialMargin: 2_500, maintenanceMargin: 500 }],
+        accounts: [{
+          venue: 'gate',
+          balance: {
+            data: { equity: 10_000, available: 7_500, initialMargin: 2_500, maintMargin: 500 },
+            receivedAt: now - 2_000,
+          },
+        }],
       },
     }),
     nativeGateUidHash: () => sameHash,
@@ -1985,11 +1995,13 @@ test('全局风险总览：Gate 常规与 CrossEx 双池独立共存、同 UID �
   const cxRowsA = ovSame.risk.venueMargins.filter(m => m.venue === 'gate-crossex');
   assert.equal(gateRowsA.length, 1, '同 UID 时 gate 常规池与 native-spread:gate 去重为 1 行');
   assert.equal(gateRowsA[0]!.source, 'native-spread');
+  assert.equal(gateRowsA[0]!.equityUsd, 10_000, '真实 balance.data 结构下应正确保留 native-spread:gate 权益与保证金率');
+  assert.equal(gateRowsA[0]!.maintMarginRatePct, 5);
   assert.equal(cxRowsA.length, 1, 'gate-crossex 独立清算池绝不与 native-spread:gate 去重');
   assert.equal(cxRowsA[0]!.accountMode, 'crossex');
   assert.equal('uidHash' in cxRowsA[0]!, false, 'uidHash 绝不可透出至 HTTP 响应');
 
-  // 场景 B：不同 UID 且 gate 常规池权限不足 -> 同时保留 native-spread:gate、gate（权限不足 warn）与 gate-crossex
+  // 场景 B：不同 UID 且 gate 常规池权限不足 -> 同时保留 native-spread:gate、gate（权限不足 danger）与 gate-crossex
   const ovDiff = await collectGlobalRiskOverview({
     now: () => now,
     nativeState: () => ({
@@ -1999,7 +2011,13 @@ test('全局风险总览：Gate 常规与 CrossEx 双池独立共存、同 UID �
         summary: { complete: true, balanceComplete: true },
         pairs: [],
         unmatched: [],
-        accounts: [{ venue: 'gate', equity: 5_000, available: 4_000 }],
+        accounts: [{
+          venue: 'gate',
+          balance: {
+            data: { equity: 5_000, available: 4_000, initialMargin: 1_000, maintMargin: 250 },
+            receivedAt: now - 2_000,
+          },
+        }],
       },
     }),
     nativeGateUidHash: () => sameHash,
@@ -2140,4 +2158,76 @@ test('HTTP /api/credential-reuse：匿名 401、只读令牌 403、缺 CSRF 403�
   const updated = await okRes.json() as { consumers: Array<{ id: string; selectedChoice: string; active: boolean }> };
   assert.equal(updated.consumers.find(c => c.id === 'asset:gate')?.active, true);
   assert.equal(changed, 1);
+});
+
+test('HTTP /api/credential-reuse Step-Up 2FA 拦截：启用 2FA 后缺令牌返回 403 step_up_required，带有效令牌放行', async t => {
+  const harness = createHarness();
+  let clock = 1_760_000_000_000;
+  const password = 'step-up-reuse-test-password-123';
+  const passwordHash = parsePasswordHash(await hashPassword(password));
+  const security = createSecurityRuntime({
+    dir: harness.dir,
+    password: passwordHash,
+    now: () => clock,
+    log() {},
+  });
+  const reuse = createCredentialReuseManager({
+    dir: harness.dir,
+    now: () => clock,
+    providers: {
+      crossex: () => ({ apiKey: 'cx-k', apiSecret: 'cx-s', uid: '12345678', revision: 'r1' }),
+    },
+  });
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'reuse-stepup-access-token',
+    password: passwordHash,
+    security: security.bridge,
+    moduleHttp: registerModuleHttp([cockpitHttp({
+      overview: async () => collectGlobalRiskOverview({}),
+      killSwitch: async () => { throw new Error('unused'); },
+      killSwitchHistory: () => ({ items: [], storeError: null }),
+      credentialReuseView: () => reuse.view(),
+      credentialReuseUpdate: raw => reuse.update(raw),
+    })]),
+    log() {},
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    const closed = once(server, 'close');
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    security.close();
+    harness.dispose();
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  const loginRes = await fetch(`${origin}/login?token=reuse-stepup-access-token`, { redirect: 'manual' });
+  const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]!;
+  const postJson = (path: string, body: unknown, extraHeaders: Record<string, string> = {}) =>
+    fetch(`${origin}${path}`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1', ...extraHeaders },
+      body: JSON.stringify(body),
+    });
+
+  // 启用 2FA
+  const setup = await (await postJson('/api/security/totp/setup', {})).json() as { secretBase32: string };
+  const confirm = await postJson('/api/security/totp/confirm', { code: generateTotp(setup.secretBase32, clock) });
+  assert.equal(confirm.status, 200);
+
+  // 未携带 Step-Up 令牌 -> 403 step_up_required
+  const blocked = await postJson('/api/credential-reuse', { bindings: { 'overview:gate': 'off' } });
+  assert.equal(blocked.status, 403);
+  assert.equal((await blocked.json() as { code: string }).code, 'step_up_required');
+
+  // 签发会话绑定 Step-Up 令牌并重试 -> 200
+  clock += 30_000;
+  const stepUp = await (await postJson('/api/security/step-up', { code: generateTotp(setup.secretBase32, clock) })).json() as { token: string };
+  const allowed = await postJson('/api/credential-reuse', { bindings: { 'overview:gate': 'off' } }, { [STEP_UP_HEADER]: stepUp.token });
+  assert.equal(allowed.status, 200);
 });

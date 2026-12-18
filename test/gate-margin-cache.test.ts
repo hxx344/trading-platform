@@ -406,3 +406,188 @@ test('L207 并发在途竞态与单飞去重：在途请求完成前若凭据被
   assert.equal(fetchCount, 2); // 1 次 unified_mode + 1 次 unified/accounts（单飞未发两套）
   assert.deepEqual(cache.snapshot().items, []);
 });
+
+test('BE-P1-1：gate-crossex 遭遇 L209 权限拒绝后，旧 CrossEx 实时快照不得覆盖清零态，仅严格更新的快照可恢复', async () => {
+  let clock = Date.UTC(2026, 11, 18, 16, 0, 0);
+  let liveSnap: CrossExLiveAccountSnapshot = {
+    bindingFingerprint: 'fp-deny',
+    updatedAt: clock - 2_000,
+    account: {
+      uid: '77665544',
+      at: clock - 2_000,
+      equity: '25000',
+      available: '20000',
+      initialMargin: '5000',
+      maintenanceMargin: '1250',
+      initialMarginRate: '5',
+      maintenanceMarginRate: '20',
+      leverage: { GATE: '1', BINANCE: '1', OKX: '1' },
+      positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+      openOrders: [],
+      risks: {},
+      openBlocked: null,
+    },
+  };
+  let httpCalls = 0;
+
+  const cache = createGateMarginCache({
+    now: () => clock,
+    resolveCandidates: id => (id === 'overview:gate-crossex' ? [cxCandidate('crossex:fp-deny', '77665544')] : []),
+    crossExLiveAccount: () => liveSnap,
+    fetchImpl: async () => {
+      httpCalls += 1;
+      return jsonRes({ label: 'FORBIDDEN' }, 403);
+    },
+  });
+
+  // 1. 先强制 HTTP 刷新拿到 403 权限拒绝（slot.updatedAt = clock）
+  await cache.refreshOnce(undefined, true);
+  assert.equal(httpCalls, 1);
+  const denied1 = cache.snapshot().items[0]!;
+  assert.equal(denied1.permissionDenied, true, '旧 liveSnap（updatedAt < 拒绝时间）绝不得覆盖 L209 清零态');
+  assert.equal(denied1.equityUsd, null);
+  assert.equal(denied1.maintMarginRatePct, null);
+
+  // 2. 即使把 liveSnap.updatedAt 拉到与 slot.updatedAt 相等，也仍不允许覆写拒绝态
+  liveSnap = { ...liveSnap, updatedAt: clock };
+  assert.equal(cache.snapshot().items[0]!.permissionDenied, true);
+  assert.equal(cache.snapshot().items[0]!.equityUsd, null);
+
+  // 3. 只有 CrossEx 在拒绝之后（updatedAt > slot.updatedAt）重新成功拉回新快照时，才允许恢复数值
+  clock += 5_000;
+  liveSnap = { ...liveSnap, updatedAt: clock - 1_000 };
+  const recovered = cache.snapshot().items[0]!;
+  assert.equal(recovered.permissionDenied, false);
+  assert.equal(recovered.equityUsd, 25_000);
+});
+
+test('BE-P1-2：auto 主候选 403 且回退候选 429 瞬态故障时，绝不得保留原主候选旧数值', async () => {
+  let clock = Date.UTC(2026, 11, 18, 17, 0, 0);
+  let phase: 'ok' | 'primary_denied_fallback_429' = 'ok';
+
+  const cache = createGateMarginCache({
+    now: () => clock,
+    resolveCandidates: id =>
+      id === 'overview:gate' ? [cxCandidate('crossex:p1'), assetCandidate('asset:gate:f1')] : [],
+    fetchImpl: async (url, init) => {
+      const path = new URL(url).pathname;
+      const key = (init.headers as Record<string, string>).KEY;
+      if (phase === 'primary_denied_fallback_429') {
+        if (key === 'cx-key') return jsonRes({ label: 'INVALID_KEY' }, 401);
+        return jsonRes({ label: 'TOO_MANY_REQUESTS' }, 429);
+      }
+      if (path === '/api/v4/unified/unified_mode') return jsonRes({ mode: 'multi_currency' });
+      return jsonRes({
+        user_id: 33445566,
+        total_margin_balance: '14000',
+        total_available_margin: '10000',
+        total_initial_margin: '2800',
+        total_maintenance_margin: '700',
+      });
+    },
+  });
+
+  await cache.refreshOnce(undefined, true);
+  assert.equal(cache.snapshot().items[0]!.equityUsd, 14_000);
+  assert.equal(cache.snapshot().items[0]!.reuseSource, 'crossex');
+
+  phase = 'primary_denied_fallback_429';
+  clock += 31_000;
+  await cache.refreshOnce(undefined, true);
+  const item = cache.snapshot().items[0]!;
+  assert.equal(item.permissionDenied, true);
+  assert.equal(item.equityUsd, null, '已被吊销的主候选旧数值 14000 绝不得借回退候选的 429 残留');
+  assert.equal(item.availableUsd, null);
+  assert.equal(item.marginUsagePct, null);
+  assert.equal(item.maintMarginRatePct, null);
+  assert.ok(item.error?.includes('凭据无效') && item.error?.includes('限流'));
+});
+
+test('BE-P1-3：single_currency 合约 400 USER_NOT_FOUND 后回退 /unified/accounts 遇 403 须触发 L209 并允许 auto 回退', async () => {
+  const clock = Date.UTC(2026, 11, 18, 18, 0, 0);
+  const cache = createGateMarginCache({
+    now: () => clock,
+    resolveCandidates: id =>
+      id === 'overview:gate' ? [cxCandidate('crossex:sc1'), assetCandidate('asset:gate:sc2')] : [],
+    fetchImpl: async (url, init) => {
+      const path = new URL(url).pathname;
+      const key = (init.headers as Record<string, string>).KEY;
+      if (path === '/api/v4/unified/unified_mode') return jsonRes({ mode: 'single_currency' });
+      if (path === '/api/v4/futures/usdt/accounts') return jsonRes({ label: 'USER_NOT_FOUND' }, 400);
+      if (path === '/api/v4/unified/accounts') {
+        if (key === 'cx-key') return jsonRes({ label: 'FORBIDDEN' }, 403);
+        return jsonRes({
+          user_id: 66778899,
+          total_margin_balance: '4200',
+          total_available_margin: '4200',
+          total_initial_margin: '0',
+          total_maintenance_margin: '0',
+        });
+      }
+      return jsonRes({}, 404);
+    },
+  });
+
+  await cache.refreshOnce(undefined, true);
+  const item = cache.snapshot().items[0]!;
+  assert.equal(item.reuseSource, 'asset:gate', '主候选回退 /unified/accounts 遇 403 须触发 GateAccessDeniedError 并自动切至次候选');
+  assert.equal(item.equityUsd, 4_200);
+  assert.equal(item.permissionDenied, false);
+});
+
+test('BE-P1-4：scheduleRefresh 切至新有效凭据时中断旧单飞并递增 epoch，旧慢请求返回或失败绝不覆盖新槽位与退避', async () => {
+  let clock = Date.UTC(2026, 11, 18, 19, 0, 0);
+  let candidates: GateMarginCandidate[] = [cxCandidate('crossex:epoch-A', '11112222')];
+  let releaseOld!: () => void;
+  const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+  let oldAborted = false;
+
+  const cache = createGateMarginCache({
+    now: () => clock,
+    resolveCandidates: id => (id === 'overview:gate' ? candidates : []),
+    fetchImpl: async (url, init) => {
+      const path = new URL(url).pathname;
+      const key = (init.headers as Record<string, string>).KEY;
+      if (key === 'cx-key') {
+        init.signal?.addEventListener('abort', () => { oldAborted = true; }, { once: true });
+        await oldGate;
+        // 即使旧请求最终抛 500 瞬态错误，也不得污染新 epoch 的槽位与退避计时
+        return jsonRes({ label: 'SERVER_ERROR' }, 500);
+      }
+      if (path === '/api/v4/unified/unified_mode') return jsonRes({ mode: 'multi_currency' });
+      return jsonRes({
+        user_id: 88990011,
+        total_margin_balance: '33000',
+        total_available_margin: '28000',
+        total_initial_margin: '6600',
+        total_maintenance_margin: '1650',
+      });
+    },
+  });
+
+  const slowOld = cache.refreshOnce(undefined, true);
+  // 切换至另一个有效凭据（asset:gate）并调用 scheduleRefresh()
+  candidates = [assetCandidate('asset:gate:epoch-B', '88990011')];
+  cache.scheduleRefresh();
+  assert.equal(oldAborted, true, 'scheduleRefresh 应中止旧在途请求');
+
+  // 新刷新不得被旧单飞锁阻塞，立刻采集到 B 的数值
+  await cache.refreshOnce(undefined, true);
+  const afterNew = cache.snapshot().items[0]!;
+  assert.equal(afterNew.reuseSource, 'asset:gate');
+  assert.equal(afterNew.equityUsd, 33_000);
+  assert.equal(afterNew.error, null);
+
+  // 释放旧请求使其返回 500：新槽位数据与错误状态必须纹丝不动
+  releaseOld();
+  await slowOld;
+  const finalItem = cache.snapshot().items[0]!;
+  assert.equal(finalItem.reuseSource, 'asset:gate');
+  assert.equal(finalItem.equityUsd, 33_000);
+  assert.equal(finalItem.error, null);
+
+  // 且旧失败未将 nextDueAt 推到 60s 退避：31s 后正常非 force 刷新能再次生效
+  clock += 31_000;
+  await cache.refreshOnce();
+  assert.equal(cache.snapshot().items[0]!.equityUsd, 33_000);
+});

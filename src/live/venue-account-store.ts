@@ -363,6 +363,10 @@ export function createVenueAccountStore<
 
   return {
     account,
-    currentState(): TSaved | null { refresh(); return state; },
+    currentState(): TSaved | null {
+      refresh();
+      if (saving && identityOf(file) !== seen) return null;
+      return state;
+    },
   };
 }

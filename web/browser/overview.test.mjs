@@ -342,7 +342,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
         const statusViews = homeViews('nonempty', now);
         return {
           views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory, metricsHistory: statusViews.metricsHistory },
-          shell: () => ({ modules: { asset: true, oil: true, crossex: true, nativeSpread: true, apyx: true, varlighter: true }, monitor: { perpetual: { enabled: true, revision: 1 } } }),
+          shell: () => ({ modules: { asset: true, oil: true, crossExKoru: true, nativeSpread: true, apyx: true, varlighter: true }, monitor: { perpetual: { enabled: true, revision: 1 } } }),
           moduleHttp: registerModuleHttp([cockpitHttp({
             overview: async () => buildCockpitOverview(now, ks.snapshot(10), { embeddedL205: true }),
             killSwitch: async (input, sessionId) => {

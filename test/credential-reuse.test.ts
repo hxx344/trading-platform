@@ -124,6 +124,10 @@ test('静态白名单与二次确认：拒绝非法目标/跨策略写密钥，a
     () => mgr.update({ bindings: { 'asset:hyperliquid': 'crossex' } }),
     (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_reuse_binding',
   );
+  assert.throws(
+    () => mgr.update({ bindings: { 'overview:gate': 'crossex' }, confirmTradeKeyRead: 'yes' as unknown as boolean }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_reuse_binding',
+  );
   assert.equal(changeCount, 0);
 
   // 2. asset:gate 未带 confirmTradeKeyRead -> 400 confirm_required
@@ -221,12 +225,29 @@ test('L207 磁盘损坏、篡改与删档：坏文件安全降级为全部 off�
   assert.equal(afterDelete.consumers.find(c => c.id === 'asset:gate')?.selectedChoice, 'off');
   assert.equal(mgr.resolveGateCandidates('overview:gate').length, 1);
 
-  // 从坏文件态直接重新保存 -> 覆盖恢复正常
+  // 从坏文件态部分保存 -> 合并基线必须为 SAFE_OFF_BINDINGS（绝不静默把 overview:gate-crossex 恢复为 auto）
   writeFileSync(filePath, 'not-json', { mode: 0o600 });
   assert.ok(mgr.view().configError);
-  const recovered = mgr.update({ bindings: { 'overview:gate': 'crossex' } });
-  assert.equal(recovered.configError, null);
-  assert.equal(recovered.consumers.find(c => c.id === 'overview:gate')?.selectedChoice, 'crossex');
+  const partialRecovered = mgr.update({ bindings: { 'overview:gate': 'crossex' } });
+  assert.equal(partialRecovered.configError, null);
+  assert.equal(partialRecovered.consumers.find(c => c.id === 'overview:gate')?.selectedChoice, 'crossex');
+  assert.equal(partialRecovered.consumers.find(c => c.id === 'overview:gate-crossex')?.selectedChoice, 'off');
+  assert.equal(partialRecovered.consumers.find(c => c.id === 'asset:gate')?.selectedChoice, 'off');
+  assert.equal(partialRecovered.consumers.find(c => c.id === 'asset:hyperliquid')?.selectedChoice, 'off');
+
+  // 从坏文件态全量以 off 重写恢复
+  writeFileSync(filePath, '{ broken', { mode: 0o600 });
+  assert.ok(mgr.view().configError);
+  const allOffRecovered = mgr.update({
+    bindings: {
+      'overview:gate': 'off',
+      'overview:gate-crossex': 'off',
+      'asset:gate': 'off',
+      'asset:hyperliquid': 'off',
+    },
+  });
+  assert.equal(allOffRecovered.configError, null);
+  assert.deepEqual(mgr.resolveGateCandidates('overview:gate'), []);
 });
 
 test('assetFallback：仅暴露允许字段（Hyperliquid 仅公开地址无私钥）且 revision 随开关与源版本实时变化', t => {

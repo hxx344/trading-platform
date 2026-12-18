@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   buildCredentialReusePatch,
+  canSaveCredentialReuse,
   consumerStatusSummary,
   effectiveChoiceOf,
   hasCredentialReuseChanges,
@@ -88,6 +89,30 @@ test('credential-reuse-form：草稿变更检测、交易密钥二次确认判�
   assert.deepEqual(buildCredentialReusePatch(view, tradeDraft, true), {
     bindings: { 'asset:gate': 'crossex' },
     confirmTradeKeyRead: true,
+  });
+
+  // asset:gate 在两个交易密钥之间切换须再次确认；从交易密钥切回 off 不须确认
+  const activeTradeView = {
+    ...view,
+    consumers: view.consumers.map(c => (c.id === 'asset:gate' ? { ...c, selectedChoice: 'crossex', active: true } : c)),
+  };
+  assert.equal(requiresTradeKeyConfirmation(activeTradeView, { 'asset:gate': 'native-spread:gate' }), true);
+  assert.equal(requiresTradeKeyConfirmation(activeTradeView, { 'asset:gate': 'off' }), false);
+
+  // FE-P1-1：configError 降级态下即使草稿为空也允许保存，且全量下发当前绑定以重写恢复
+  const brokenView = {
+    ...view,
+    configError: '配置文件 JSON 格式损坏',
+    consumers: view.consumers.map(c => ({ ...c, selectedChoice: 'off', active: false })),
+  };
+  assert.equal(hasCredentialReuseChanges(brokenView, {}), false);
+  assert.equal(canSaveCredentialReuse(brokenView, {}), true);
+  assert.deepEqual(buildCredentialReusePatch(brokenView, {}, false), {
+    bindings: {
+      'overview:gate': 'off',
+      'asset:gate': 'off',
+      'asset:hyperliquid': 'off',
+    },
   });
 
   // 状态摘要覆盖独立优先、已生效、已关闭与待源配置

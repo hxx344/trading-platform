@@ -308,6 +308,8 @@
 .asset-desk .connection-card-title { gap: 10px; margin-bottom: 8px }
 .asset-desk .connection-card-title h2 { font-size: 14px }
 .asset-desk .connection-card .help { font-size: 12px; line-height: 1.6 }
+.asset-desk .connection-card .help a { color: var(--primary); text-decoration: underline; text-underline-offset: 2px }
+.asset-desk .connection-card .help a:hover { color: var(--primary-hover) }
 .asset-desk .connection-card .sync-time { margin-top: 8px; color: var(--subtle-foreground) }
 .asset-desk .connection-card .form-actions { justify-content: flex-start }
 .asset-desk .aster-accounts-panel { grid-column: auto }

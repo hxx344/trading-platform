@@ -86,7 +86,7 @@
 
 ## 页面一览
 
-左侧栏按工作区分组（《导航按工作区组织》），工作区与页面顺序与 `web/src/workspace-nav.ts` 保持完全一致，共 **8 个工作区、33 个页面入口**（当前服务没有可用入口的工作区不显示）。
+左侧栏按工作区分组（《导航按工作区组织》），工作区与页面顺序与 `web/src/workspace-nav.ts` 保持完全一致，共 **8 个工作区、32 个页面入口**（当前服务没有可用入口的工作区不显示）。
 
 | 工作区 | 页面 | 地址 | 何时显示 | 本文小节 |
 | --- | --- | --- | --- | --- |
@@ -119,6 +119,7 @@
 | 系统 | 运行状态 | `#/status`（默认页：`#/`、空地址与未知地址，含已下线的 `#/pair/<配对>`、`#/aster-wick`，均落于此） | 总是显示 | F2、《日志页与定时摘要状态》、《ASTER 配对下线（v0.244.0）》 |
 | 系统 | 日志 | `#/logs` | 总是显示 | 《日志页与定时摘要状态》 |
 | 系统 | 拦截统计 | `#/crowdsec` | 总是显示 | [CrowdSec 拦截统计](crowdsec.md)（v0.273.0），常驻只读入口；v0.275.0 增加可筛选的封禁快照与告警，回滚至 v0.274.0 |
+| 系统 | 操作审计 | `#/audit` | 总是显示 | [安全加固与操作审计](security-audit.md) |
 | 系统 | 飞书告警 | `#/feishu-alerts` | 总是显示 | 《飞书告警页》，做法见 [feishu-alerts.md](feishu-alerts.md) |
 | 系统 | 设置 | `#/settings` | 总是显示 | F3、《定时摘要间隔在设置页修改》、《导入面板：行情监控与资产账本》、《设置页：模块开关》 |
 
@@ -1451,7 +1452,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **多所向导与页面结构（`web/src/CexWickPage.tsx` / `web/src/CexWickSetup.tsx` / `web/src/cex-wick-form.ts`）**：
   - 向导支持同时或单独启用 **Gate**（独立 APIv4 密钥）与 **Bitget**（可选复用平台 `bitget-account.json` 或独立 V2 密钥）作为接针腿，以及复用 `oil` 或独立子账户的 **Binance** 作为共享对冲腿，替换与移除由非隐私 SHA-256 摘要 `confirmToken` 守卫；
   - 4 个子页签：`#/cex-wick`（总览：独立 Gate / Bitget 场馆健康卡片与一键启停开关、实盘/模拟净盈亏 KPI、`75ms` 延时校准提示、`legacyAsterNotice` 旧库非阻塞提醒、待核对仓位与在途持仓/远档挂单网）、`#/cex-wick/universe`（双所选币池按场馆筛选、L205 隔离清单、自适应杠杆降档与预算状态）、`#/cex-wick/settings`（分场馆 Gate / Bitget 阈值与三档梯度、VIP0 费率百分比编辑、共享风控与 Day-1 模拟校准参数，带 L089 脏草稿保护及账户凭据管理卡）、`#/cex-wick/history`（按所/模式/时间窗筛选的多所 P50/P90 往返延时、逆向漂移 `avgAdverseSelectionBps`、累计净盈亏走势、平仓流水、逐仓单腿订单证据抽屉与模拟盘录制样本查询）。
-- **表单单测、预览与浏览器验收**：无 DOM 表单校验与往返逻辑位于 `web/src/cex-wick-form.ts`（`web/test/cex-wick-form.test.mjs`）；离线双所替身预览 `pnpm build:web; node scripts/dev-cex-wick.ts [--port 4739] [--setup]`（`--setup` 预览免 API 观察模式）。`web/browser/cex-wick.test.mjs` 已在真实无头 Chrome `1280×800` 与 `390×844` 双视口与生产严格 CSP 下实测通过（3/3：覆盖双所实盘总览、免 API 观察模式直进与热升级实盘、异常凭据向导恢复、选币筛选与 L205 隔离、参数保存、历史延时与逐笔订单证据抽屉及已下线 `#/aster-wick` 回落运行状态，零 `pageerror`/CSP 违例/非 tooltip 内联 `[style]`/横向溢出）。详细架构与回滚见 [cex-wick.md](cex-wick.md)。
+- **表单单测、预览与浏览器验收**：无 DOM 表单校验与往返逻辑位于 `web/src/cex-wick-form.ts`（`web/test/cex-wick-form.test.mjs`）；离线双所替身预览 `pnpm build:web; node scripts/dev-cex-wick.ts [--port 4739] [--setup]`（`--setup` 预览免 API 观察模式）。`web/browser/cex-wick.test.mjs` 已在真实无头 Chrome `1280×800` 与 `390×844` 双视口与生产严格 CSP 下实测通过（3/3：覆盖双所实盘总览、免 API 观察模式直进与热升级实盘、异常凭据向导恢复、选币筛选与 L205 隔离、参数保存、历史延时与逐笔订单证据抽屉及已下线 `#/aster-wick` 回落运行状态，零 `pageerror`/CSP 违例/非 tooltip 内联 `[style]`/横向溢出）。详细架构与回滚见 [cex-wick.md](archive/cex-wick.md)。
 
 ## 左侧导航栏两列排布（R2，回滚版本 v0.263.0）
 
@@ -1548,4 +1549,4 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - `#/overview`「跨所保证金水位与维持保证金率」同时展示 Gate 常规账户（统一多币种/组合/单币种或经典永续）与 `gate-crossex` 独立清算池两行，附账户模式徽章、复用来源徽章、脱敏 UID、陈旧与权限诊断提示及倒数口径换算说明，直达 `#/settings` 调整复用。
   - `#/settings`「跨模块兼容 API 复用」面板通过 `GET/POST /api/credential-reuse`（仅登录会话 + Step-Up 二次验证，拒绝只读令牌）展示可用来源状态与 4 个白名单消费端下拉绑定；启用「资产账本复用交易 API 只读」时经 `useDialogGuard().confirm` 显式二次确认并携带 `confirmTradeKeyRead: true`，另折叠展示系统内置共享链路与策略写密钥隔离边界。
   - `#/asset` 连接卡片在 Gate / Hyperliquid 走跨模块只读复用时显示「已互通」状态、来源提示与 `#/settings` 入口，操作按钮显示「配置独立连接」，未存独立连接时不展示断开按钮。
-- **验收与回滚**：纯表单单测 `web/test/credential-reuse-form.test.mjs`，后端单测 `test/credential-reuse.test.ts`、`test/gate-margin-cache.test.ts` 与 `test/global-risk.test.ts`、`test/asset.test.ts`、`test/read-token.test.ts`、`test/security-audit.test.ts`，无头 Chrome 验收 `web/browser/overview.test.mjs` 与 `web/browser/credential-reuse.test.mjs`（`1280×800` 与 `390×844`）。**回滚**：`sudo bash install.sh --version v0.321.1`（`credential-reuse.json` 留存数据目录无害，零 SQLite schema 变更）。
+- **验收与回滚**：纯表单单测 `web/test/credential-reuse-form.test.mjs`，后端单测 `test/credential-reuse.test.ts`、`test/gate-margin-cache.test.ts` 与 `test/global-risk.test.ts`、`test/asset-sync.test.ts`、`test/asset-positions-service.test.ts`、`test/read-token.test.ts`、`test/security-audit.test.ts`，无头 Chrome 验收 `web/browser/overview.test.mjs` 与 `web/browser/credential-reuse.test.mjs`（`1280×800` 与 `390×844`）。**回滚**：`sudo bash install.sh --version v0.321.1`（`credential-reuse.json` 留存数据目录无害，零 SQLite schema 变更）。

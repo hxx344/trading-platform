@@ -57,6 +57,15 @@ export function hasCredentialReuseChanges(
   });
 }
 
+/** configError 安全降级态下也允许直接保存以恢复受损配置文件（即便保持全 off）。 */
+export function canSaveCredentialReuse(
+  view: CredentialReuseView | null | undefined,
+  draft: CredentialReuseDraft,
+): boolean {
+  if (!view) return false;
+  return Boolean(view.configError) || hasCredentialReuseChanges(view, draft);
+}
+
 /** 仅当某消费端属于 readonly_over_trade_key 且本次拟变更为新的非 off 来源时，需要额外确认弹窗。 */
 export function requiresTradeKeyConfirmation(
   view: CredentialReuseView | null | undefined,
@@ -80,9 +89,13 @@ export function buildCredentialReusePatch(
 } | null {
   const bindings: Partial<Record<CredentialReuseConsumerId, CredentialReuseChoice>> = {};
   let changed = false;
+  const recovering = Boolean(view.configError);
   for (const consumer of view.consumers) {
-    const next = draft[consumer.id];
-    if (next !== undefined && next !== consumer.selectedChoice) {
+    const next = effectiveChoiceOf(consumer, draft);
+    if (recovering) {
+      bindings[consumer.id] = next;
+      changed = true;
+    } else if (draft[consumer.id] !== undefined && next !== consumer.selectedChoice) {
       bindings[consumer.id] = next;
       changed = true;
     }

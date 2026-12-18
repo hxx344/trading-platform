@@ -148,15 +148,15 @@
    - `GET /api/risk/overview` 仍严格保持 **0 外网阻塞请求**：`gate` / `gate-crossex` 保证金由 `cockpit` 后台只读缓存维护，CrossEx 页面活跃拉取时直接复用内存账户快照，避免重复轮询。
    - **IMR / MMR 统一换算口径**：Gate 统一账户与 CrossEx 原生返回倒数口径（`权益 / 保证金`，空仓时可能返回 `0`、`9999.9900` 或空串）；总览表统一换算为「保证金 / 权益 × 100%」（越接近 `100%` 越接近强平），与同表其他交易所一致，并在卡片旁明确标注口径差异；`#/crossex` 专属页保留 Gate 原生口径不变。
    - 展示复用来源（如「复用 CrossEx」或「复用资产只读」）、打码 UID 以及权限不足/异常诊断与 `#/settings` 跳转入口。
-2. **设置页（`#/settings`）新增「跨模块 API 复用与互通」配置面板**：
+2. **设置页（`#/settings`）新增「跨模块兼容 API 复用」配置面板**：
    - 仅当目标消费模块未配置独立 API 时，允许从后端静态白名单内的兼容源模块选择复用：
      - `overview:gate`（默认 `auto`：`crossex` → `asset:gate`，可选 `off` / `crossex` / `asset:gate`）
      - `overview:gate-crossex`（默认 `auto`：`crossex` → `asset:gate`，可选 `off` / `crossex` / `asset:gate`）
      - `asset:gate`（默认 `off`，可选 `off` / `crossex` / `native-spread:gate`，须弹窗二次风险确认 `confirmTradeKeyRead: true`；资产账本独立连接始终优先）
-     - `asset:hyperliquid`（默认 `off`，可选 `off` / `native-spread:hyperliquid` / `native-spread:hl-xyz`，仅读取公开 `0x` 主账户地址，绝不接触私钥；资产账本独立连接始终优先）
+     - `asset:hyperliquid`（默认 `off`，可选 `off` / `native-spread:hyperliquid` / `native-spread:hl-xyz`，仅读取公开 `0x` 交易账户地址，绝不接触私钥；资产账本独立连接始终优先）
    - 面板只读展示平台内置静态复用关系（原油配置共享、全局共享 Variational 会话）及策略间交易密钥隔离说明。
 3. **资产连接页（`#/asset`）提示互通状态**：
-   - 当 Gate 或 Hyperliquid 启用了跨模块复用且未保存独立连接时，连接卡片清晰标注「已互通（来源）」并隐藏无关的断开独立连接按钮，提供直达 `#/settings` 的调整链接；未连接时提供前往设置页配置复用的引导。
+   - 当 Gate 或 Hyperliquid 启用了跨模块复用且未保存独立连接时，连接卡片清晰标注「已互通」并在说明中标明复用来源，隐藏无关的断开独立连接按钮，提供直达 `#/settings` 的调整链接；未连接时提供前往设置页配置复用的引导。
 
 ### 6.2 影响面与待改文件
 - **后端新增**：
@@ -164,7 +164,7 @@
   - `src/service/gate-margin-cache.ts`：Gate 统一/经典账户与 CrossEx 双池后台低频只读缓存、倒数口径换算（`computeGateRiskPct`）、CrossEx 实时快照共享、L206/L207/L209 保护。
 - **后端修改**：
   - `src/crossex/service.ts`：缓存最近一次有效 `Account` 快照并暴露只读 `latestAccount()` 及按磁盘复检（L207）的 `readCredentialsForReuse()`。
-  - `src/live/hyperliquid-account.ts`：暴露只读 `publicAddress()`（仅返回公开 `0x` 主账户地址与版本，绝不暴露私钥）。
+  - `src/live/hyperliquid-account.ts`：暴露只读 `publicAddress()`（仅返回公开 `0x` 交易账户地址与版本，绝不暴露私钥）。
   - `src/asset/{types,ledger-read,sync,positions-service,store}.ts`：支持可选 `credentialFallback` 内存动态回退（零 `asset.sqlite` 写入或 DDL 变更），并暴露只读 `readGateCredentialForReuse()`（仅读资产自有连接，杜绝循环引用）。
   - `src/service/global-risk.ts`：`VenueMarginItem` 新增可选只读元字段（`accountMode`、`reuseSource`、`uidMasked`、`permissionDenied`），接入 `gateMargins` 并在内部仅按 `uidHash` 与 `native-spread:gate` 去重（绝不把 `uidHash` 输出到 HTTP）。
   - `src/service/cockpit-http.ts`、`src/service/cockpit-wiring.ts`、`src/service/module-registry.ts`、`src/service/domain-assembly.ts`、`src/security/step-up.ts`：挂载会话专属 `GET /api/credential-reuse` 与 `POST /api/credential-reuse`（纳入 `EXACT_WALLET_CREDENTIAL` 二次认证保护；只读令牌一律 `403`），升级 `cockpit` 模块声明为带 `run`/`beginStop` 的后台受管循环。
@@ -172,7 +172,7 @@
   - 新增 `web/src/settings/credential-reuse-form.ts`、`web/src/settings/CredentialReusePanel.tsx`、`web/src/settings/credential-reuse.css` 并挂载至 `web/src/settings/SettingsPage.tsx`。
   - 更新 `web/src/overview/{overview-model.ts,OverviewPage.tsx,overview.css}` 与 `web/src/asset/AssetConnections.tsx`。
 - **测试与文档**：
-  - 新增 `test/credential-reuse.test.ts`、`test/gate-margin-cache.test.ts`、`web/test/credential-reuse-form.test.mjs`，扩展 `test/global-risk.test.ts`、`test/read-token.test.ts`、`test/security-audit.test.ts`、`test/asset.test.ts`、`web/browser/overview.test.mjs`；同步更新 `docs/module-index.md` 与 `docs/frontend.md`。
+  - 新增 `test/credential-reuse.test.ts`、`test/gate-margin-cache.test.ts`、`web/test/credential-reuse-form.test.mjs`，扩展 `test/global-risk.test.ts`、`test/read-token.test.ts`、`test/security-audit.test.ts`、`test/asset-sync.test.ts`、`test/asset-positions-service.test.ts`、`web/browser/credential-reuse.test.mjs`；同步更新 `docs/module-index.md` 与 `docs/frontend.md`。
 
 ### 6.3 失败路径与回滚方案
 1. **超时与并发保护（L206）**：

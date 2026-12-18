@@ -3,7 +3,7 @@
 // - 后端强制维护静态白名单（拒绝任意策略间写密钥互通）；asset:gate 复用交易密钥只读须显式 confirmTradeKeyRead: true
 // - 遵守 L207：每次读取均核对文件身份（非符号链接、非越权、大小上限），文件被删除或外部替换时即时生效
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { AssetCredentialFallback } from '../asset/types.ts';
 import { ContractError, exactKeys } from '../contracts.ts';
@@ -169,19 +169,19 @@ const PROVIDER_SPECS: readonly ProviderMeta[] = [
   },
   {
     id: 'native-spread:hyperliquid',
-    label: '原生跨所 · Hyperliquid 主盘地址',
+    label: '原生跨所 · Hyperliquid 交易地址',
     exchange: 'hyperliquid',
     keyKind: 'public_address',
-    defaultAccountModeHint: '公开主账户地址',
-    scopeNote: '仅读取公开 0x 主账户地址调用官方只读 info 接口，绝不读取或暴露 API 钱包私钥',
+    defaultAccountModeHint: '公开交易账户地址',
+    scopeNote: '仅读取公开 0x 交易账户地址调用官方只读 info 接口，绝不读取或暴露 API 钱包私钥',
   },
   {
     id: 'native-spread:hl-xyz',
     label: '原生跨所 · Hyperliquid XYZ 地址',
     exchange: 'hyperliquid',
     keyKind: 'public_address',
-    defaultAccountModeHint: '公开主账户地址',
-    scopeNote: '仅读取公开 0x 主账户地址调用官方只读 info 接口，绝不读取或暴露 API 钱包私钥',
+    defaultAccountModeHint: '公开交易账户地址',
+    scopeNote: '仅读取公开 0x 交易账户地址调用官方只读 info 接口，绝不读取或暴露 API 钱包私钥',
   },
 ];
 
@@ -345,7 +345,7 @@ export function createCredentialReuseManager(options: CredentialReuseOptions) {
   function readCurrentState(): { bindings: StoredBindings; updatedAt: string | null; configError: string | null } {
     let stat: ReturnType<typeof lstatSync>;
     try {
-      stat = lstatSync(file);
+      stat = lstatSync(file, { bigint: true });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         cachedIdentity = 'missing';
@@ -357,11 +357,11 @@ export function createCredentialReuseManager(options: CredentialReuseOptions) {
       return cachedState;
     }
 
-    const identity = `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}:${stat.mode}`;
+    const identity = `${stat.dev}:${stat.ino}:${stat.uid}:${stat.gid}:${stat.mode}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}:${stat.nlink}`;
     if (cachedIdentity === identity) return cachedState;
 
-    const failSafe = (msg: string) => {
-      cachedIdentity = identity;
+    const failSafe = (msg: string, cacheId: string | null = identity) => {
+      cachedIdentity = cacheId;
       cachedState = { bindings: { ...SAFE_OFF_BINDINGS }, updatedAt: null, configError: msg };
       log?.(`跨模块 API 复用配置异常：${msg}`);
       return cachedState;
@@ -370,21 +370,65 @@ export function createCredentialReuseManager(options: CredentialReuseOptions) {
     if (stat.isSymbolicLink() || !stat.isFile()) {
       return failSafe('credential-reuse.json 须为普通文件（禁止符号链接），已安全降级为全部关闭');
     }
-    if (stat.size > MAX_FILE_BYTES) {
+    if (stat.size > BigInt(MAX_FILE_BYTES)) {
       return failSafe('credential-reuse.json 体积超限，已安全降级为全部关闭');
     }
     if (!IS_WIN) {
-      if ((stat.mode & 0o077) !== 0) {
+      if (stat.nlink !== 1n) {
+        return failSafe('credential-reuse.json 禁止硬链接，已安全降级为全部关闭');
+      }
+      if ((Number(stat.mode) & 0o077) !== 0) {
         return failSafe('credential-reuse.json 权限过宽（须为 0600），已安全降级为全部关闭');
       }
-      if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+      if (typeof process.getuid === 'function' && stat.uid !== BigInt(process.getuid())) {
         return failSafe('credential-reuse.json 属主与服务账户不符，已安全降级为全部关闭');
+      }
+    }
+
+    let rawText: string;
+    let fd: number | null = null;
+    try {
+      const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
+      fd = openSync(file, openFlags);
+      const fstat = fstatSync(fd, { bigint: true });
+      if (!fstat.isFile() || fstat.dev !== stat.dev || fstat.ino !== stat.ino) {
+        return failSafe('credential-reuse.json 读取期间文件身份变化，已安全降级为全部关闭', null);
+      }
+      if (fstat.size > BigInt(MAX_FILE_BYTES)) {
+        return failSafe('credential-reuse.json 体积超限，已安全降级为全部关闭', null);
+      }
+      if (!IS_WIN) {
+        if (fstat.nlink !== 1n) {
+          return failSafe('credential-reuse.json 禁止硬链接，已安全降级为全部关闭', null);
+        }
+        if ((Number(fstat.mode) & 0o077) !== 0) {
+          return failSafe('credential-reuse.json 权限过宽（须为 0600），已安全降级为全部关闭', null);
+        }
+        if (typeof process.getuid === 'function' && fstat.uid !== BigInt(process.getuid())) {
+          return failSafe('credential-reuse.json 属主与服务账户不符，已安全降级为全部关闭', null);
+        }
+      }
+      rawText = readFileSync(fd, 'utf8');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        cachedIdentity = 'missing';
+        cachedState = { bindings: { ...DEFAULT_BINDINGS }, updatedAt: null, configError: null };
+        return cachedState;
+      }
+      if (code === 'ELOOP') {
+        return failSafe('credential-reuse.json 须为普通文件（禁止符号链接），已安全降级为全部关闭', null);
+      }
+      return failSafe('无法安全读取 credential-reuse.json，已安全降级为全部关闭', null);
+    } finally {
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* ignore */ }
       }
     }
 
     let parsed: unknown;
     try {
-      parsed = JSON.parse(readFileSync(file, 'utf8'));
+      parsed = JSON.parse(rawText);
     } catch {
       return failSafe('credential-reuse.json 不是有效的 JSON，已安全降级为全部关闭');
     }
@@ -574,6 +618,9 @@ export function createCredentialReuseManager(options: CredentialReuseOptions) {
 
   function update(raw: unknown): CredentialReuseView {
     const body = exactKeys(raw, ['bindings'], ['confirmTradeKeyRead']);
+    if (body.confirmTradeKeyRead !== undefined && typeof body.confirmTradeKeyRead !== 'boolean') {
+      throw new ContractError(400, 'invalid_reuse_binding', 'confirmTradeKeyRead 须为布尔值');
+    }
     if (!isPlainObject(body.bindings)) {
       throw new ContractError(400, 'invalid_reuse_binding', 'bindings 须为键值对对象');
     }
@@ -583,7 +630,8 @@ export function createCredentialReuseManager(options: CredentialReuseOptions) {
     }
 
     const current = readCurrentState();
-    const nextBindings: StoredBindings = { ...(current.configError ? DEFAULT_BINDINGS : current.bindings) };
+    // 配置异常安全降级态下与 view() 展示保持一致（全 off 基底），避免单项保存静默切回 auto。
+    const nextBindings: StoredBindings = { ...(current.configError ? SAFE_OFF_BINDINGS : current.bindings) };
     let needsTradeKeyConfirm = false;
 
     for (const [key, value] of entries) {

@@ -220,11 +220,17 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         try {
           if (!binding && !readCredentials(dir)) return null;
           const api = client(), read = reads.begin(), watch = read?.watch;
+          const readBindingVersion = book.state.bindingVersion;
           try {
             const accountTask = api.account(watch).then(value => {
               if (value.uid === binding?.uid) {
                 rememberEvidence(watch, value.openOrders);
-                if (binding?.fingerprint) {
+                if (
+                  binding?.fingerprint
+                  && book.state.bindingVersion === readBindingVersion
+                  && book.state.binding?.fingerprint === binding.fingerprint
+                  && (!latestAccountCache || latestAccountCache.bindingFingerprint !== binding.fingerprint || value.at >= latestAccountCache.updatedAt)
+                ) {
                   latestAccountCache = { account: structuredClone(value), bindingFingerprint: binding.fingerprint, updatedAt: value.at };
                 }
               }
@@ -1043,7 +1049,11 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       latestAccountCache = null;
       return null;
     }
-    const creds = readCredentials(dir);
+    let creds: ReturnType<typeof readCredentials>;
+    try { creds = readCredentials(dir); } catch {
+      latestAccountCache = null;
+      return null;
+    }
     if (!creds || fingerprint(creds) !== binding.fingerprint) {
       latestAccountCache = null;
       return null;
@@ -1054,8 +1064,15 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   function readCredentialsForReuse(): { apiKey: string; apiSecret: string; uid: string; revision: string } | null {
     const binding = book.state.binding;
     if (!binding) return null;
-    const creds = readCredentials(dir);
-    if (!creds || fingerprint(creds) !== binding.fingerprint) return null;
+    let creds: ReturnType<typeof readCredentials>;
+    try { creds = readCredentials(dir); } catch {
+      latestAccountCache = null;
+      return null;
+    }
+    if (!creds || fingerprint(creds) !== binding.fingerprint) {
+      latestAccountCache = null;
+      return null;
+    }
     return { apiKey: creds.key, apiSecret: creds.secret, uid: binding.uid, revision: binding.fingerprint };
   }
   return {

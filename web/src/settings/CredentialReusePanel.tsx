@@ -1,7 +1,7 @@
 import './credential-reuse.css';
 import { Link2 } from 'lucide-react';
 import { memo, useRef, useState } from 'react';
-import { api } from '../api.ts';
+import { api, ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
 import { Callout } from '../StateViews.tsx';
@@ -9,6 +9,7 @@ import { useLiveResource } from '../use-live-resource.ts';
 import {
   BOUNDARY_LABELS,
   buildCredentialReusePatch,
+  canSaveCredentialReuse,
   consumerStatusSummary,
   CREDENTIAL_REUSE_PATH,
   CREDENTIAL_REUSE_REFRESH_MS,
@@ -38,7 +39,29 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
   const [message, setMessage] = useState<Message>(null);
 
   if (!view) {
-    if (resource.status === 'error') return null;
+    if (resource.status === 'error' && resource.error instanceof ApiError && resource.error.status === 404) {
+      return null;
+    }
+    if (resource.status === 'error' || resource.status === 'offline') {
+      return (
+        <section className="panel" aria-label="跨模块兼容 API 复用" data-credential-reuse-error="">
+          <div className="section-head">
+            <h2><Link2 size={15} aria-hidden="true" />跨模块兼容 API 复用</h2>
+            <span className="small-note">{resource.status === 'offline' ? '连接中断' : '读取失败'}</span>
+          </div>
+          <div className="execution-live-state cr-stack">
+            <Callout tone="error">
+              跨模块兼容 API 复用配置暂时无法读取：{resource.error?.message ?? '网络离线或服务未响应'}。
+            </Callout>
+            <div className="form-actions">
+              <button type="button" className="button secondary" data-slot="button" onClick={() => void resource.refresh()}>
+                重试读取
+              </button>
+            </div>
+          </div>
+        </section>
+      );
+    }
     return (
       <section className="panel" aria-label="跨模块兼容 API 复用" data-credential-reuse-loading="">
         <div className="section-head">
@@ -50,6 +73,8 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
   }
 
   const dirty = hasCredentialReuseChanges(view, draft);
+  const canSave = canSaveCredentialReuse(view, draft);
+  const pollDegraded = resource.status === 'error' || resource.status === 'offline';
   const availableProviders = view.providers.filter(p => p.available).length;
   const activeConsumers = view.consumers.filter(c => c.active).length;
 
@@ -67,37 +92,38 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
   };
 
   const save = async () => {
-    if (busyRef.current || !dirty) return;
+    if (busyRef.current || !canSave) return;
     const needsConfirm = requiresTradeKeyConfirmation(view, draft);
-    if (needsConfirm) {
-      const ok = await dialog.confirm(
-        '启用后，资产账本将在未配置独立只读连接时，借用所选交易模块的 Gate API 仅发送只读 GET 余额查询（绝不下单、划转或持久化密钥副本）。建议优先为资产账本配置独立只读 Key；是否仍要启用此复用？',
-        {
-          title: '确认资产账本复用交易 API（仅只读）',
-          confirmLabel: '确认只读复用',
-          tone: 'danger',
-        },
-      );
-      if (!ok || !dialog.isAlive()) return;
-    }
     const patch = buildCredentialReusePatch(view, draft, needsConfirm);
-    if (!patch || busyRef.current) return;
+    if (!patch) return;
     busyRef.current = true;
     setBusy(true);
     setMessage(null);
     try {
-      await api<CredentialReuseView>(CREDENTIAL_REUSE_PATH, { body: patch });
+      if (needsConfirm) {
+        const ok = await dialog.confirm(
+          '启用后，资产账本将在未配置独立只读连接时，借用所选交易模块的 Gate API 仅发送只读 GET 余额查询（绝不下单、划转或持久化密钥副本）。建议优先为资产账本配置独立只读 Key；是否仍要启用此复用？',
+          {
+            title: '确认资产账本复用交易 API（仅只读）',
+            confirmLabel: '确认只读复用',
+            tone: 'danger',
+          },
+        );
+        if (!ok || !dialog.isAlive()) return;
+      }
+      const updated = await api<CredentialReuseView>(CREDENTIAL_REUSE_PATH, { body: patch });
       if (!dialog.isAlive()) return;
+      resource.commit(updated);
       setDraft({});
       setMessage({ tone: 'ok', text: '已保存跨模块 API 复用配置，总览保证金缓存已安排即时刷新。' });
     } catch (error) {
-      if (dialog.isAlive()) setMessage({ tone: 'err', text: errorText(error) });
-    } finally {
-      busyRef.current = false;
       if (dialog.isAlive()) {
-        setBusy(false);
+        setMessage({ tone: 'err', text: errorText(error) });
         void resource.refresh();
       }
+    } finally {
+      busyRef.current = false;
+      if (dialog.isAlive()) setBusy(false);
     }
   };
 
@@ -120,7 +146,14 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
 
         {view.configError ? (
           <Callout tone="error">
-            复用配置文件异常，当前已按安全降级暂停复用：{view.configError}。重新保存一次配置即可恢复。
+            复用配置文件异常，当前已按安全降级暂停复用：{view.configError}。核对下方选项后直接点击「按当前配置恢复保存」即可按当前界面值重写恢复。
+          </Callout>
+        ) : null}
+
+        {pollDegraded ? (
+          <Callout tone="warning">
+            最近一次自动刷新失败，下方可能为陈旧快照（{resource.error?.message ?? '连接中断'}）。{' '}
+            <button type="button" className="cr-inline-retry" onClick={() => void resource.refresh()}>立即刷新</button>
           </Callout>
         ) : null}
 
@@ -212,9 +245,9 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
               className="button primary"
               data-slot="button"
               data-reuse-save=""
-              disabled={busy || !dirty}
+              disabled={busy || !canSave}
             >
-              {busy ? '保存中…' : '保存复用配置'}
+              {busy ? '保存中…' : view.configError && !dirty ? '按当前配置恢复保存' : '保存复用配置'}
             </button>
             {dirty ? (
               <button

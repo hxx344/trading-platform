@@ -104,6 +104,9 @@ interface SlotData {
 }
 
 interface SlotState {
+  epoch: number;
+  refreshEpoch: number;
+  refreshAbort: AbortController | null;
   activeRevision: string | null;
   data: SlotData | null;
   updatedAt: number | null;
@@ -193,6 +196,9 @@ function deniedDiagnostic(sourceId: 'crossex' | 'asset:gate', label: string | nu
 
 function createEmptySlot(): SlotState {
   return {
+    epoch: 0,
+    refreshEpoch: 0,
+    refreshAbort: null,
     activeRevision: null,
     data: null,
     updatedAt: null,
@@ -236,9 +242,26 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
     'gate-crossex': createEmptySlot(),
   };
 
-  // unified_mode 探测缓存，按 cred.revision 键控，凭据变化即时失效
+  // unified_mode 探测缓存，按 cred.revision 键控，凭据变化即时失效且受容量上限保护
+  const MAX_MODE_CACHE = 32;
   const modeCache = new Map<string, { mode: UnifiedMode; expiresAt: number }>();
 
+  function setModeCache(revision: string, mode: UnifiedMode): void {
+    const at = now();
+    if (modeCache.size >= MAX_MODE_CACHE) {
+      for (const [key, entry] of modeCache) {
+        if (entry.expiresAt <= at) modeCache.delete(key);
+      }
+      while (modeCache.size >= MAX_MODE_CACHE) {
+        const oldest = modeCache.keys().next().value;
+        if (oldest === undefined) break;
+        modeCache.delete(oldest);
+      }
+    }
+    modeCache.set(revision, { mode, expiresAt: at + MODE_CACHE_TTL_MS });
+  }
+
+  let closed = false;
   let stopping = false;
   let stopController = new AbortController();
   let wakeup: (() => void) | null = null;
@@ -252,10 +275,10 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
   async function signedGet(
     cred: GateMarginCandidate,
     path: string,
-    callerSignal?: AbortSignal,
+    extraSignals: readonly (AbortSignal | undefined)[] = [],
   ): Promise<{ status: number; data: unknown; label: string | null }> {
     const signals: AbortSignal[] = [stopController.signal];
-    if (callerSignal) signals.push(callerSignal);
+    for (const s of extraSignals) if (s) signals.push(s);
     const signal = anySignal(signals, timeoutMs);
     const timestamp = String(Math.floor(now() / 1000));
     const headers: Record<string, string> = {
@@ -311,11 +334,15 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
     return status === 401 || status === 403 || (label !== null && DENIED_LABELS.has(label));
   }
 
-  async function probeUnifiedMode(cred: GateMarginCandidate, signal?: AbortSignal): Promise<UnifiedMode> {
+  async function probeUnifiedMode(
+    cred: GateMarginCandidate,
+    signals: readonly (AbortSignal | undefined)[],
+    canCache: () => boolean,
+  ): Promise<UnifiedMode> {
     const cached = modeCache.get(cred.revision);
     if (cached && cached.expiresAt > now()) return cached.mode;
 
-    const reply = await signedGet(cred, '/api/v4/unified/unified_mode', signal);
+    const reply = await signedGet(cred, '/api/v4/unified/unified_mode', signals);
     if (reply.status === 200 && isObj(reply.data) && typeof reply.data.mode === 'string' && reply.data.mode.trim()) {
       const rawMode = reply.data.mode.trim();
       const mode: UnifiedMode = rawMode === 'classic'
@@ -325,11 +352,11 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
           : rawMode === 'portfolio'
             ? 'portfolio'
             : 'multi_currency';
-      modeCache.set(cred.revision, { mode, expiresAt: now() + MODE_CACHE_TTL_MS });
+      if (canCache()) setModeCache(cred.revision, mode);
       return mode;
     }
     if (reply.status === 404 || (reply.status === 400 && reply.label !== null && UNIFIED_NOT_OPENED_LABELS.has(reply.label))) {
-      modeCache.set(cred.revision, { mode: 'classic', expiresAt: now() + MODE_CACHE_TTL_MS });
+      if (canCache()) setModeCache(cred.revision, 'classic');
       return 'classic';
     }
     if (isDeniedResponse(reply.status, reply.label)) {
@@ -381,7 +408,7 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
     const maintMargin = parseGateNum(data.cross_maintenance_margin ?? data.maintenance_margin);
     let marginUsagePct = computeGateRiskPct(initialMargin, equity, null);
     if (marginUsagePct === null && equity !== null && equity > 0 && available !== null) {
-      marginUsagePct = round2(Math.max(0, ((equity - available) / equity) * 100));
+      marginUsagePct = round2(Math.min(999.99, Math.max(0, ((equity - available) / equity) * 100)));
     }
     const maintMarginRatePct = computeGateRiskPct(maintMargin, equity, null);
     const uid = parseUid(data.user) ?? cred.uidHint;
@@ -401,16 +428,20 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
     };
   }
 
-  async function fetchGateRegular(cred: GateMarginCandidate, signal?: AbortSignal): Promise<SlotData> {
+  async function fetchGateRegular(
+    cred: GateMarginCandidate,
+    signals: readonly (AbortSignal | undefined)[],
+    canCache: () => boolean,
+  ): Promise<SlotData> {
     let mode: UnifiedMode;
     try {
-      mode = await probeUnifiedMode(cred, signal);
+      mode = await probeUnifiedMode(cred, signals, canCache);
     } catch (error) {
       // 仅对 FORBIDDEN（可能缺少统一账户权限但具备经典合约只读权限）回退尝试一次经典合约接口；无效密钥/IP 白名单直接拒绝
       if (error instanceof GateAccessDeniedError && (error.label === 'FORBIDDEN' || (error.status === 403 && error.label === null))) {
-        const fut = await signedGet(cred, '/api/v4/futures/usdt/accounts', signal);
+        const fut = await signedGet(cred, '/api/v4/futures/usdt/accounts', signals);
         if (fut.status === 200 && isObj(fut.data)) {
-          modeCache.set(cred.revision, { mode: 'classic', expiresAt: now() + MODE_CACHE_TTL_MS });
+          if (canCache()) setModeCache(cred.revision, 'classic');
           return parseClassicFuturesAccount(cred, fut.data, 'classic');
         }
         if (isDeniedResponse(fut.status, fut.label)) {
@@ -422,7 +453,7 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
     }
 
     if (mode === 'multi_currency' || mode === 'portfolio') {
-      const reply = await signedGet(cred, '/api/v4/unified/accounts', signal);
+      const reply = await signedGet(cred, '/api/v4/unified/accounts', signals);
       if (reply.status === 200 && isObj(reply.data)) {
         return parseUnifiedAccount(cred, reply.data, mode === 'portfolio' ? 'unified-portfolio' : 'unified-multi');
       }
@@ -432,15 +463,19 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
       throw new GateTransientError(`Gate 统一账户保证金读取失败（HTTP ${reply.status}${reply.label ? ` · ${reply.label}` : ''}）`);
     }
 
-    const futReply = await signedGet(cred, '/api/v4/futures/usdt/accounts', signal);
+    const futReply = await signedGet(cred, '/api/v4/futures/usdt/accounts', signals);
     if (futReply.status === 200 && isObj(futReply.data)) {
       return parseClassicFuturesAccount(cred, futReply.data, mode === 'single_currency' ? 'unified-single' : 'classic');
     }
     if (mode === 'single_currency' && (futReply.status === 404 || (futReply.status === 400 && futReply.label === 'USER_NOT_FOUND'))) {
-      const uniReply = await signedGet(cred, '/api/v4/unified/accounts', signal);
+      const uniReply = await signedGet(cred, '/api/v4/unified/accounts', signals);
       if (uniReply.status === 200 && isObj(uniReply.data)) {
         return parseUnifiedAccount(cred, uniReply.data, 'unified-single');
       }
+      if (isDeniedResponse(uniReply.status, uniReply.label)) {
+        throw new GateAccessDeniedError(deniedDiagnostic(cred.sourceId, uniReply.label, uniReply.status), uniReply.status, uniReply.label);
+      }
+      throw new GateTransientError(`Gate 单币种统一账户保证金读取失败（HTTP ${uniReply.status}${uniReply.label ? ` · ${uniReply.label}` : ''}）`);
     }
     if (isDeniedResponse(futReply.status, futReply.label)) {
       throw new GateAccessDeniedError(deniedDiagnostic(cred.sourceId, futReply.label, futReply.status), futReply.status, futReply.label);
@@ -450,9 +485,9 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
 
   async function fetchGateCrossEx(
     cred: GateMarginCandidate,
-    signal?: AbortSignal,
+    signals: readonly (AbortSignal | undefined)[],
   ): Promise<{ kind: 'ok'; data: SlotData } | { kind: 'not_opened' }> {
-    const reply = await signedGet(cred, '/api/v4/crossex/accounts', signal);
+    const reply = await signedGet(cred, '/api/v4/crossex/accounts', signals);
     if (reply.status === 404 || (reply.label !== null && CROSSEX_NOT_OPENED_LABELS.has(reply.label))) {
       return { kind: 'not_opened' };
     }
@@ -544,7 +579,7 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
     optionsArg: { force?: boolean; signal?: AbortSignal } = {},
   ): Promise<void> {
     const slot = slots[slotKey];
-    if (slot.refreshing) return slot.refreshing;
+    if (slot.refreshing && slot.refreshEpoch === slot.epoch) return slot.refreshing;
 
     const consumerId = slotKey === 'gate' ? 'overview:gate' : 'overview:gate-crossex';
     const candidates = resolveCandidates(consumerId);
@@ -557,23 +592,33 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
       if (at < slot.nextDueAt) return;
       if (slotKey === 'gate-crossex') {
         const liveItem = syncCrossExLiveItem(candidates);
-        if (liveItem && liveItem.updatedAt !== null && at - liveItem.updatedAt < CROSSEX_LIVE_SKIP_MS) {
-          slot.nextDueAt = liveItem.updatedAt + pollMs;
+        const liveCanSkip = liveItem && liveItem.updatedAt !== null && at - liveItem.updatedAt < CROSSEX_LIVE_SKIP_MS
+          && (!slot.permissionDenied || (slot.updatedAt !== null && liveItem.updatedAt > slot.updatedAt));
+        if (liveCanSkip) {
+          slot.nextDueAt = liveItem.updatedAt! + pollMs;
           return;
         }
       }
     }
 
+    const runEpoch = slot.epoch;
+    const slotAbort = new AbortController();
+    const requestSignals: readonly (AbortSignal | undefined)[] = [slotAbort.signal, optionsArg.signal];
+    const isCurrentEpoch = () => !stopping && !closed && slot.epoch === runEpoch && !slotAbort.signal.aborted && !optionsArg.signal?.aborted;
+
     const work = (async () => {
       let lastDenied: { err: GateAccessDeniedError; cred: GateMarginCandidate } | null = null;
       let lastTransient: { err: Error; cred: GateMarginCandidate } | null = null;
       let sawNotOpened: GateMarginCandidate | null = null;
+      const deniedRevisions = new Set<string>();
+      const notOpenedRevisions = new Set<string>();
 
       for (const cred of candidates) {
-        if (stopping || optionsArg.signal?.aborted) return;
+        if (!isCurrentEpoch()) return;
         try {
           if (slotKey === 'gate') {
-            const data = await fetchGateRegular(cred, optionsArg.signal);
+            const data = await fetchGateRegular(cred, requestSignals, () => isCurrentEpoch() && resolveCandidates(consumerId).some(c => c.revision === cred.revision));
+            if (!isCurrentEpoch()) return;
             // L207: 再次核对当前候选集合仍包含此凭据版本，避免写入已吊销凭据的结果
             const currentCandidates = resolveCandidates(consumerId);
             if (!currentCandidates.some(c => c.revision === cred.revision)) {
@@ -593,7 +638,8 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
             return;
           }
 
-          const res = await fetchGateCrossEx(cred, optionsArg.signal);
+          const res = await fetchGateCrossEx(cred, requestSignals);
+          if (!isCurrentEpoch()) return;
           const currentCandidates = resolveCandidates(consumerId);
           if (!currentCandidates.some(c => c.revision === cred.revision)) {
             reconcileSlotRevision(slot, currentCandidates);
@@ -602,6 +648,7 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
           const doneAt = now();
           if (res.kind === 'not_opened') {
             sawNotOpened = cred;
+            notOpenedRevisions.add(cred.revision);
             continue;
           }
           slot.activeRevision = cred.revision;
@@ -615,9 +662,10 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
           slot.nextDueAt = doneAt + pollMs;
           return;
         } catch (error) {
-          if (stopping || optionsArg.signal?.aborted) return;
+          if (!isCurrentEpoch()) return;
           if (error instanceof GateAccessDeniedError) {
             lastDenied = { err: error, cred };
+            deniedRevisions.add(cred.revision);
             continue;
           }
           lastTransient = { err: error instanceof Error ? error : new GateTransientError('Gate 保证金查询异常'), cred };
@@ -626,13 +674,14 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
         }
       }
 
-      if (stopping || optionsArg.signal?.aborted) return;
+      if (!isCurrentEpoch()) return;
       const doneAt = now();
       const latestCandidates = resolveCandidates(consumerId);
       reconcileSlotRevision(slot, latestCandidates);
       if (latestCandidates.length === 0) return;
 
       if (sawNotOpened && !lastTransient) {
+        if (!latestCandidates.some(c => c.revision === sawNotOpened.revision)) return;
         slot.activeRevision = sawNotOpened.revision;
         slot.data = null;
         slot.updatedAt = doneAt;
@@ -646,6 +695,7 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
       }
 
       if (lastDenied && !lastTransient) {
+        if (!latestCandidates.some(c => c.revision === lastDenied.cred.revision)) return;
         // L209: 权限拒绝立即清零所有数值字段，严禁残留旧保证金读数
         slot.activeRevision = lastDenied.cred.revision;
         slot.data = {
@@ -671,14 +721,24 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
       }
 
       if (lastTransient) {
+        if (!latestCandidates.some(c => c.revision === lastTransient.cred.revision)) return;
         slot.consecutiveFailures += 1;
         const backoff = slot.consecutiveFailures >= 2 ? TRANSIENT_BACKOFF_MAX_MS : TRANSIENT_BACKOFF_FIRST_MS;
         slot.nextDueAt = doneAt + backoff;
-        if (slot.data && slot.activeRevision && latestCandidates.some(c => c.revision === slot.activeRevision)) {
-          // 保留上次同版本有效快照，附带错误摘要（超过 staleMs 标 stale）
+        // L209: 若上次缓存所属凭据在本轮已收到 401/403 拒绝或 not_opened，严禁因备选源 429/5xx 保留旧数值
+        const activeRev = slot.activeRevision;
+        const canRetainPrevious = Boolean(
+          slot.data
+          && activeRev
+          && latestCandidates.some(c => c.revision === activeRev)
+          && !deniedRevisions.has(activeRev)
+          && !notOpenedRevisions.has(activeRev),
+        );
+        if (canRetainPrevious) {
           slot.error = lastTransient.err.message;
           slot.permissionDenied = false;
         } else {
+          const primaryDenied = Boolean(activeRev && deniedRevisions.has(activeRev));
           slot.activeRevision = lastTransient.cred.revision;
           slot.data = {
             source: sourceTagOf(lastTransient.cred.sourceId),
@@ -693,16 +753,23 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
             uidMasked: lastTransient.cred.uidMasked,
             uidHash: hashGateUid(lastTransient.cred.uidHint),
           };
-          slot.updatedAt = null;
-          slot.error = lastTransient.err.message;
-          slot.permissionDenied = false;
+          slot.updatedAt = primaryDenied ? doneAt : null;
+          slot.error = primaryDenied && lastDenied
+            ? `${lastDenied.err.message}；备选源亦失败：${lastTransient.err.message}`
+            : lastTransient.err.message;
+          slot.permissionDenied = primaryDenied;
         }
         log?.(`Gate ${slotKey} 保证金缓存刷新失败：${lastTransient.err.message}`);
       }
     })().finally(() => {
-      slot.refreshing = null;
+      if (slot.refreshEpoch === runEpoch) {
+        slot.refreshing = null;
+        slot.refreshAbort = null;
+      }
     });
 
+    slot.refreshEpoch = runEpoch;
+    slot.refreshAbort = slotAbort;
     slot.refreshing = work;
     return work;
   }
@@ -727,7 +794,15 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
 
       if (slotKey === 'gate-crossex') {
         const liveItem = syncCrossExLiveItem(candidates);
-        if (liveItem && (slot.updatedAt === null || liveItem.updatedAt! >= slot.updatedAt || slot.permissionDenied)) {
+        // L209: 权限拒绝态仅允许严格晚于拒绝时刻的新来源证据恢复，绝不回退展示旧内存快照
+        const liveCanOverride = Boolean(
+          liveItem
+          && liveItem.updatedAt !== null
+          && (slot.permissionDenied
+            ? (slot.updatedAt !== null && liveItem.updatedAt > slot.updatedAt)
+            : (slot.updatedAt === null || liveItem.updatedAt >= slot.updatedAt)),
+        );
+        if (liveItem && liveCanOverride) {
           items.push(liveItem);
           continue;
         }
@@ -769,11 +844,17 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
   }
 
   function scheduleRefresh(): void {
-    // 配置变更后重置退避并立刻唤醒后台循环
-    slots.gate.nextDueAt = 0;
-    slots.gate.notOpenedUntil = 0;
-    slots['gate-crossex'].nextDueAt = 0;
-    slots['gate-crossex'].notOpenedUntil = 0;
+    // 配置变更后递增代次并中止旧在途请求（L089），重置退避并立刻唤醒后台循环
+    for (const slotKey of ['gate', 'gate-crossex'] as const) {
+      const slot = slots[slotKey];
+      slot.epoch += 1;
+      const prevAbort = slot.refreshAbort;
+      slot.refreshAbort = null;
+      slot.refreshing = null;
+      prevAbort?.abort();
+      slot.nextDueAt = 0;
+      slot.notOpenedUntil = 0;
+    }
     modeCache.clear();
     wake();
   }
@@ -784,6 +865,7 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
     for (const slotKey of ['gate', 'gate-crossex'] as const) {
       const consumerId = slotKey === 'gate' ? 'overview:gate' : 'overview:gate-crossex';
       const candidates = resolveCandidates(consumerId);
+      reconcileSlotRevision(slots[slotKey], candidates);
       if (candidates.length === 0) continue;
       const due = slots[slotKey].nextDueAt;
       if (due <= at) return 200;
@@ -793,15 +875,16 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
   }
 
   async function run(ctx: { stopped(): boolean; pause(ms: number): Promise<void> }): Promise<void> {
+    if (closed || ctx.stopped()) return;
     stopping = false;
     stopController = new AbortController();
-    while (!ctx.stopped() && !stopping) {
+    while (!ctx.stopped() && !stopping && !closed) {
       try {
         await refreshOnce(stopController.signal, false);
       } catch {
         // 单槽异常已在内部消化，绝不拖垮后台循环
       }
-      if (ctx.stopped() || stopping) break;
+      if (ctx.stopped() || stopping || closed) break;
       const delay = nextWaitMs();
       await Promise.race([
         ctx.pause(delay),
@@ -814,10 +897,18 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
   function beginStop(): void {
     stopping = true;
     stopController.abort();
+    for (const slotKey of ['gate', 'gate-crossex'] as const) {
+      const slot = slots[slotKey];
+      slot.epoch += 1;
+      const prevAbort = slot.refreshAbort;
+      slot.refreshAbort = null;
+      prevAbort?.abort();
+    }
     wake();
   }
 
   function close(): void {
+    closed = true;
     beginStop();
     clearSlot(slots.gate);
     clearSlot(slots['gate-crossex']);

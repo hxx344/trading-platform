@@ -115,10 +115,14 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
 
   const worstMargin = useMemo(() => {
     if (!data || data.risk.venueMargins.length === 0) return null;
+    const measurable = data.risk.venueMargins.filter(
+      m => m.maintMarginRatePct !== null || m.marginUsagePct !== null,
+    );
+    if (measurable.length === 0) return null;
     const rank = { normal: 0, warn: 1, danger: 2 };
-    let worst = data.risk.venueMargins[0]!;
-    for (let i = 1; i < data.risk.venueMargins.length; i++) {
-      const item = data.risk.venueMargins[i]!;
+    let worst = measurable[0]!;
+    for (let i = 1; i < measurable.length; i++) {
+      const item = measurable[i]!;
       const better =
         rank[item.level] - rank[worst.level]
         || (item.maintMarginRatePct ?? -1) - (worst.maintMarginRatePct ?? -1)
@@ -126,6 +130,13 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
       if (better > 0) worst = item;
     }
     return worst;
+  }, [data]);
+
+  const marginProblemCount = useMemo(() => {
+    if (!data) return 0;
+    return data.risk.venueMargins.filter(
+      m => m.permissionDenied || (Boolean(m.error) && m.maintMarginRatePct === null && m.marginUsagePct === null),
+    ).length;
   }, [data]);
 
   if (!data) {
@@ -266,6 +277,9 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
               <span className={worstMargin.level === 'danger' ? 'err-text' : worstMargin.level === 'warn' ? 'warn-text' : ''}>
                 · 最高保证金 {worstMargin.venue} {formatPct(worstMargin.maintMarginRatePct ?? worstMargin.marginUsagePct)}
               </span>
+            ) : null}
+            {marginProblemCount > 0 ? (
+              <span className="err-text">· {marginProblemCount} 个保证金权限不足/异常</span>
             ) : null}
             {worstDefi ? (
               <span className={worstDefi.level === 'danger' ? 'err-text' : worstDefi.level === 'warn' ? 'warn-text' : ''}>
@@ -424,11 +438,16 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
                             {m.uidMasked || m.stale || m.error ? (
                               <div className="ov-margin-sub">
                                 {m.uidMasked ? <span className="mono">UID {m.uidMasked}</span> : null}
-                                {m.stale && !m.error ? <span className="warn-text">快照陈旧</span> : null}
+                                {m.stale ? <span className="warn-text">快照陈旧</span> : null}
                                 {m.error ? (
                                   <span className="ov-margin-err">
-                                    {m.error}{' '}
-                                    <a className="ov-kpi-link" href="#/settings">调整复用</a>
+                                    {m.error}
+                                    {m.reuseSource || ((m.venue === 'gate' || m.venue === 'gate-crossex') && m.source !== 'native-spread') ? (
+                                      <>
+                                        {' '}
+                                        <a className="ov-kpi-link" href="#/settings">调整复用</a>
+                                      </>
+                                    ) : null}
                                   </span>
                                 ) : null}
                               </div>

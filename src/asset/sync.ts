@@ -863,9 +863,49 @@ export async function markSharedVariationalDisconnected(ctx: SyncContext): Promi
   await syncSharedVariationalSource(ctx, ledger, true);
 }
 
+function cleanupDisconnectedReusedSource(
+  ctx: SyncContext,
+  ledger: Ledger,
+  exchange: 'gate' | 'hyperliquid',
+): void {
+  const { database, lease } = ctx;
+  const statusKey = `${exchange}-status`;
+  const rawText = readStoredSetting(database, statusKey);
+  let rawStatus: { configured?: unknown; error?: unknown; reuseRevision?: unknown } | null = null;
+  if (rawText) {
+    try { rawStatus = JSON.parse(rawText) as { configured?: unknown; error?: unknown; reuseRevision?: unknown }; }
+    catch { rawStatus = null; }
+  }
+  const hasReuseMeta = Boolean(rawStatus && typeof rawStatus.reuseRevision === 'string' && rawStatus.reuseRevision);
+  if (!hasReuseMeta) return;
+  const shouldCleanRow = (row: Asset) => row.mode === exchange && (row.error !== undefined || row.status !== '已断开 · 保留旧值');
+  const hasRowUpdate = ledger.assets.some(shouldCleanRow);
+  const hasMetaUpdate = Boolean(rawStatus && (rawStatus.configured !== false || rawStatus.error !== null || hasReuseMeta));
+  if (!hasRowUpdate && !hasMetaUpdate) return;
+  const at = ctx.now();
+  lease.write(() => {
+    if (storedConnection(database, exchange)) return;
+    const activeFb = exchange === 'gate' ? ctx.credentialFallback?.gate() : ctx.credentialFallback?.hyperliquid();
+    if (activeFb) return;
+    const live = currentLedger(database, at, ctx.variationalSession?.view(), ctx.credentialFallback);
+    for (const a of live.assets.filter(shouldCleanRow)) {
+      assetStatement(database, { ...a, status: '已断开 · 保留旧值', error: undefined })();
+    }
+    settingStatement(database, statusKey, {
+      configured: false,
+      lastSync: live.connections[exchange].lastSync,
+      error: null,
+      scope: live.connections[exchange].scope,
+    })();
+  });
+}
+
 async function syncReusedGateSource(ctx: SyncContext, ledger: Ledger): Promise<void> {
   const startFb = ctx.credentialFallback?.gate() ?? null;
-  if (!startFb) return;
+  if (!startFb) {
+    cleanupDisconnectedReusedSource(ctx, ledger, 'gate');
+    return;
+  }
   const { database, lease, sources } = ctx;
   const writeReusedError = (err: string) => {
     const at = ctx.now();
@@ -947,8 +987,11 @@ async function syncReusedHyperliquidSource(
   ctx: SyncContext,
   ledger: Ledger,
   startFb: { walletAddress: string; revision: string } | null,
-): Promise<void> {
-  if (!startFb) return;
+): Promise<'ok' | 'failed' | 'none'> {
+  if (!startFb) {
+    cleanupDisconnectedReusedSource(ctx, ledger, 'hyperliquid');
+    return 'none';
+  }
   const { database, lease, sources } = ctx;
   const walletHash = hashAddress(startFb.walletAddress);
   const writeReusedError = (err: string) => {
@@ -972,12 +1015,13 @@ async function syncReusedHyperliquidSource(
   const matches = ledger.assets.filter(a => a.mode === 'hyperliquid' || (a.mode === 'manual' && isHyperliquidProject(a.project)));
   if (matches.length > 1) {
     writeReusedError('已有多条交易所资产，请先合并重复记录');
-    return;
+    return 'failed';
   }
   try {
     const result = await sources.syncHyperliquid({ walletAddress: startFb.walletAddress }, {});
-    if (ctx.signal?.aborted) return;
+    if (ctx.signal?.aborted) return 'failed';
     const at = ctx.now(), syncedAt = iso(at);
+    let wrote = false;
     lease.write(() => {
       if (storedConnection(database, 'hyperliquid')) return;
       const curFb = ctx.credentialFallback?.hyperliquid() ?? null;
@@ -1019,12 +1063,15 @@ async function syncReusedHyperliquidSource(
         reuseRevision: startFb.revision,
       })();
       updateDedupIdentity(database, 'hyperliquid', { walletHash });
+      wrote = true;
     });
+    return wrote ? 'ok' : 'failed';
   } catch (error) {
-    if (ctx.signal?.aborted) return;
+    if (ctx.signal?.aborted) return 'failed';
     const { prefix, hidden } = DATED.hyperliquid;
     const err = prefix && error instanceof Error && error.message.startsWith(prefix) ? error.message : hidden;
     writeReusedError(err);
+    return 'failed';
   }
 }
 
@@ -1055,6 +1102,12 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
     : reusedHl
       ? { status: 'ok' as const, walletHash: hashAddress(reusedHl.walletAddress) }
       : { status: 'none' as const };
+  const hlRetainedAtStart = ledger.assets.some(asset => asset.mode === 'hyperliquid' && knownAssetValue(asset) !== null);
+  const waitReusedHlForDedup = !hlConn && reusedHl !== null && !hlRetainedAtStart;
+  let resolveReusedHlRound: ((status: 'ok' | 'failed') => void) | null = null;
+  const reusedHlRoundPromise: Promise<'ok' | 'failed'> = waitReusedHlForDedup
+    ? new Promise<'ok' | 'failed'>(resolve => { resolveReusedHlRound = resolve; })
+    : Promise.resolve('ok');
   const rhIdentity = unsealWalletHash(rhConn, 'rh-lighter');
   type RhRoundInfo =
     | { status: 'none' }
@@ -1154,9 +1207,18 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
   () => dated('okx', c => sources.syncOkx(c)),
   () => gateConn ? dated('gate', c => sources.syncGate(c)) : syncReusedGateSource(ctx, ledger),
   () => ctx.variationalSession ? syncSharedVariationalSource(ctx, ledger, false) : dated('variational', c => sources.syncVariational(c, ctx.signal)),
-  () => hlConn
-    ? dated('hyperliquid', c => sources.syncHyperliquid(c, {}), hlIdentity.status === 'ok' ? [() => updateDedupIdentity(database, 'hyperliquid', { walletHash: hlIdentity.walletHash })] : [])
-    : syncReusedHyperliquidSource(ctx, ledger, reusedHl),
+  async () => {
+    if (hlConn) {
+      await dated('hyperliquid', c => sources.syncHyperliquid(c, {}), hlIdentity.status === 'ok' ? [() => updateDedupIdentity(database, 'hyperliquid', { walletHash: hlIdentity.walletHash })] : []);
+      return;
+    }
+    let res: 'ok' | 'failed' | 'none' = 'failed';
+    try {
+      res = await syncReusedHyperliquidSource(ctx, ledger, reusedHl);
+    } finally {
+      resolveReusedHlRound?.(res === 'ok' ? 'ok' : 'failed');
+    }
+  },
   async () => {
     if (rhIdentity.status !== 'ok') {
       await dated('rh-lighter', c => sources.syncRhLighter(c));
@@ -1236,9 +1298,11 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
     const rhRetained = ledger.assets.some(asset => asset.mode === 'rh-lighter' && knownAssetValue(asset) !== null);
     const prevState = readDexSpreadState(readStoredSetting(database, DEX_SPREAD_ACCOUNTS_KEY));
     const savedIdentities = readDedupIdentities(readStoredSetting(database, DEX_DEDUP_IDENTITIES_KEY));
+    // 复用 Hyperliquid 且账本尚无历史估值行时，须等待本轮复用同步结果；首次失败时不从 dex-spread 剔除同地址估值（防止静默蒸发）
+    const reusedHlStatus = waitReusedHlForDedup ? await reusedHlRoundPromise : 'ok';
     const hlDedup = hlIdentity.status === 'error'
       ? { kind: 'error' as const, reason: '无法核对与 Hyperliquid 连接是否重复' }
-      : hlIdentity.status === 'ok'
+      : hlIdentity.status === 'ok' && (!waitReusedHlForDedup || reusedHlStatus === 'ok')
         ? { kind: 'active' as const, walletHash: hlIdentity.walletHash }
         : hlRetained && savedIdentities.hyperliquid?.walletHash
           ? { kind: 'retained' as const, walletHash: savedIdentities.hyperliquid.walletHash }

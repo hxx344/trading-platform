@@ -6,7 +6,8 @@ import Decimal from '../vendor/decimal.mjs';
 import { gateAuthHeaders } from '../vendor/gate.mjs';
 import { validateCredentials } from './credentials.ts';
 import { parseTiers } from './market.ts';
-import { subscribePrivate } from './private-stream.ts';
+import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
+import { executionPrices } from './maker-market.ts';
 import { batchPrefix, incremental, iocBatch, isMakerTif, makerBatch } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, Intent, Observation, Order, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
@@ -306,6 +307,12 @@ function isTruncated(rawCount: number, headers: Headers, limit: number): boolean
   return false;
 }
 
+// Private metadata must not become part of the account view or the ledger.
+const makerBases = new WeakMap<Account, {
+  singleUsdt: boolean; positions: Partial<Record<Venue, [string, string]>>;
+}>();
+export const makerBase = (account: Account) => makerBases.get(account);
+
 function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
   open: unknown, leverage: unknown): Account {
   check(isRecord(account) && isRecord(leverage));
@@ -405,6 +412,13 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   if (Object.keys(identities).length) {
     result.positionVersion = createHash('sha256').update(JSON.stringify(VENUES.map(v => identities[v]))).digest('hex');
   }
+  const asset = Array.isArray(account.assets) && account.assets.length === 1 ? account.assets[0] : undefined;
+  const singleUsdt = isRecord(asset) && asset.coin === 'USDT' && asset.exchange_type === 'CROSSEX' &&
+    (asset.user_id == null || asset.user_id === user) && usable(() =>
+      amount(asset.price) === '1' && amount(asset.equity) === result.equity &&
+      amount(asset.futures_initial_margin) === initial && amount(asset.futures_maintenance_margin) === maintenance &&
+      [asset.borrowing_initial_margin, asset.borrowing_maintenance_margin, asset.liability].every(x => amount(x) === '0')) === true;
+  makerBases.set(result, { singleUsdt, positions: identities });
   return result;
 }
 
@@ -432,6 +446,14 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
     const diff = cmp(order.average, order.price);
     check(order.side === 'BUY' ? diff <= 0 : diff >= 0, 'CrossEx 回报均价越过委托限价');
   }
+  return order;
+}
+
+export function pushedOrder(raw: Row, watch: EvidenceWatch) {
+  check(raw.text === watch.intent.text && raw.exchange_type === watch.intent.venue &&
+    raw.business_type === 'FUTURE' && raw.attribute === 'COMMON' && watch.orderId);
+  const order = matchOrder(raw, watch.intent, watch.uid, watch.orderId);
+  check(!['NEW', 'OPEN'].includes(order.status) || order.filled === '0');
   return order;
 }
 
@@ -478,6 +500,7 @@ function paramConflict(row: Row, intent: Intent, trade: boolean) {
       (!absent(row.client_order_id) && row.client_order_id !== intent.text) ||
       (row.symbol != null && row.symbol !== symbol(intent.venue)) || (row.side != null && row.side !== intent.side) ||
       (row.exchange_type != null && row.exchange_type !== intent.venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
+      (incremental(intent.tif) && !absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
       (row.position_side != null && row.position_side !== 'NONE' && !(incremental(intent.tif) && trade && row.position_side === '')) ||
       (row.reduce_only != null && row.reduce_only !== String(intent.reduceOnly))) return true;
   if (trade) return false;
@@ -758,6 +781,46 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     return result;
   }
 
+  function command(ws: PrivateSocket | undefined, channel: 'place_order' | 'cancel_order',
+    payload: Row | string, watch?: EvidenceWatch) {
+    if (!ws) return;
+    check(ws.uid === uid && watch && watch.uid === uid && beforeSubmit);
+    const writing = ws.request(channel, payload, () => {
+      try { check(beforeSubmit() === undefined); }
+      catch { throw new OrderRejected('CrossEx 临发校验失效，委托未发送'); }
+    });
+    if (!writing) return;
+    return writing.then(reply => {
+      const result = reply.result, data = reply.payload;
+      check(isRecord(result));
+      const placing = channel === 'place_order';
+      if (isRecord(data) && typeof data.reduce_only === 'boolean') data.reduce_only = String(data.reduce_only);
+      if (data != null) {
+        // A correlated response has one owner. Do not ignore a contradictory
+        // identity even if neither its text nor its ID matches the request.
+        if ((!isRecord(data) && !(typeof data === 'string' && data === watch.orderId)) ||
+            (isRecord(data) && ((data.user_id != null && data.user_id !== uid) ||
+              paramConflict(data, watch.intent, false) || (!absent(data.order_id) &&
+              (!usable(() => id(data.order_id)) || (watch.orderId && watch.orderId !== data.order_id)))))) {
+          watch.record([{ conflict: true, identityConflict: true }]);
+          throw new OrderEvidence();
+        }
+        if (isRecord(data)) observe(watch, data, 'exact');
+      }
+      if (result.code !== '100000') {
+        if (placing && orderSignal(data)) {
+          watch.record([{ conflict: true }]);
+          throw new OrderEvidence();
+        }
+        if (placing && typeof result.label === 'string' && (REFUSED.has(result.label) || DENIED.has(result.label))) {
+          throw new OrderRejected(orderRefusal(result, watch.intent.tif)?.message ?? 'CrossEx 拒绝委托，请核对权限、规则与保证金');
+        }
+        throw new OrderEvidence();
+      }
+      return data;
+    });
+  }
+
   return {
     async account(watch) {
       bound(watch);
@@ -793,26 +856,35 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       return result;
     },
-    async place(intent, watch) {
+    async openMaker(notify, lost) {
+      const owner = id(uid);
+      const ws = await openPrivate({ key, secret }, owner, VENUES.map(symbol), notify, lost, socket);
+      return { ws, prices: executionPrices(socket) };
+    },
+    async place(intent, watch, ws) {
       try {
         validIntent(intent);
         if (incremental(intent.tif)) check(id(uid) && beforeSubmit);
       } catch { throw new OrderRejected('CrossEx 委托参数不合法，委托未发出'); }
       bound(watch, intent);
       const { side, qty, price, venue, text, reduceOnly } = intent;
-      const result = await post('orders', {
+      const payload = {
         symbol: symbol(venue), text, side, qty, price, type: 'LIMIT', time_in_force: intent.tif ?? 'FOK',
-        position_side: 'NONE', reduce_only: String(reduceOnly),
-      }, watch);
+        position_side: 'NONE', reduce_only: reduceOnly,
+      };
+      const sent = incremental(intent.tif) ? command(ws, 'place_order', payload, watch) : undefined;
+      const result = await (sent ?? post('orders', { ...payload, reduce_only: String(reduceOnly) }, watch));
       try {
         check(isRecord(result) && result.text === text);
         return id(result.order_id);
       } catch { throw new OrderEvidence(); }
     },
-    async cancel(intent, orderId, watch) {
+    async cancel(intent, orderId, watch, ws) {
       validIntent(intent);
       check(isMakerTif(intent.tif) && id(uid) && beforeSubmit, 'CrossEx 仅可撤销本任务的 Gate 挂单');
       bound(watch, intent, orderId);
+      const sent = command(ws, 'cancel_order', id(orderId), watch);
+      if (sent) { await sent; return; }
       // The caller binds this exchange ID to the exact intent before authorizing
       // DELETE. The acknowledgement alone never proves cancellation or zero fill.
       const { status, data } = await request('DELETE', 'orders/' + id(orderId), '', undefined, LIVE_LEG_TIMEOUT);

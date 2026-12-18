@@ -7,6 +7,7 @@ import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from '.
 import type { MarketFeed } from './market.ts';
 import { planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { executeMaker, recoverMaker } from './rpi.ts';
+import type { MakerLink } from './maker-state.ts';
 import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, Intent, Job, Order, PendingHedge, Venue } from './types.ts';
 
@@ -21,6 +22,8 @@ const BALANCE_REDUCE = /^koru-br-/;
 const BALANCE_HEDGE = /^koru-bh-/;
 
 export interface Runtime {
+  link?: MakerLink;
+  prepareMaker?: () => Promise<void>;
   book: Book;
   reads: ReturnType<typeof privateReads>;
   market: MarketFeed;
@@ -727,7 +730,13 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
   try {
     requireWindow();
     if (book.state.inBatch || job.pending || job.ioc) throw conflict('上批尚未结清');
-    const [snapshot, account] = await Promise.all([market.read(plan.short, true), client().account()]);
+    if (isMakerMode(plan.mode)) await runtime.prepareMaker?.();
+    if (!sameJob()) return {};
+    const link = isMakerMode(plan.mode) ? runtime.link : undefined;
+    const version = link?.version;
+    const [snapshot, account] = await Promise.all([
+      link ? link.prices.read(market, plan, true) : market.read(plan.short, true), client().account(),
+    ]);
     if (!sameJob()) return {};
     requireWindow();
     const base = job.startOwned ?? '0';
@@ -748,8 +757,9 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       const outcome = await executeMaker(runtime, price, () => {
         requireWindow();
         requirePlan(book.state, account, plan, now(), job.done, base);
+        if (link && (!link.ws.alive || link.version !== version)) throw conflict('挂单前专户状态有变化，请重新核对');
         if (!sameJob() || now() >= price.expiresAt) throw conflict(label + ' 发送条件失效');
-      });
+      }, account);
       book.update(s => {
         const current = s.job!;
         s.inBatch = false;

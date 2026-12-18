@@ -12,6 +12,7 @@ import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type
 import { createMarket, type MarketFeed } from './market.ts';
 import { leverageCheck, priceBalance, pricePlan } from './pricing.ts';
 import { matchesMaker, recoverMaker } from './rpi.ts';
+import { connectMaker } from './maker-state.ts';
 import { isFokMode, isMakerMode, isMakerTif } from './types.ts';
 import type { Account, BalancePreview, Credentials, Intent, Preview, Receipt, ShortVenue, State, Venue } from './types.ts';
 
@@ -107,6 +108,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
 
   let held: { uid: string; release(): void } | undefined;
   function release() {
+    runtime.link?.close();
+    runtime.link = undefined;
     held?.release();
     held = undefined;
   }
@@ -149,6 +152,19 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   const reads = privateReads(book);
   const runtime: Runtime = {
     book, market, client, now, reads,
+    async prepareMaker() {
+      const { job, bindingVersion } = book.state;
+      const current = runtime.link;
+      if (current?.ws.alive && current.job === job!.id && current.binding === bindingVersion) return;
+      current?.close();
+      runtime.link = undefined;
+      const api = client();
+      if (!api.openMaker) return;
+      runtime.link = await connectMaker(api.openMaker, job!.id, bindingVersion).catch(() => {
+        throw conflict('CrossEx 私有通道未就绪，请检查权限与连接，未挂单');
+      });
+      assertActive();
+    },
     pause: pause ?? (ms => context ? context.pause(ms) : new Promise(resolve => setTimeout(resolve, ms))),
     stopping: () => stopping || Boolean(context?.stopped()),
     ...(checkL205 ? { checkL205BeforeOpen: (plan, notionalUsd, reserve = true) => guardL205Open(plan.short, notionalUsd, reserve) } : {}),
@@ -169,9 +185,18 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       guard();
       const api = clientFactory(credentials, undefined, guard, uid);
       if (!api.cancel) throw conflict('当前连接无法撤销 Gate 挂单');
-      await api.cancel(intent, orderId, watchEvidence(book));
+      await api.cancel(intent, orderId, watchEvidence(book), runtime.link?.ws);
     },
   };
+
+  function retireIdleLink() {
+    const { job, bindingVersion } = book.state, link = runtime.link;
+    if (link && !working && (stopping || job?.status !== 'running' || job.id !== link.job ||
+        job.pendingHedge || bindingVersion !== link.binding || !link.ws.alive || blocked())) {
+      link.close();
+      runtime.link = undefined;
+    }
+  }
 
   async function state(short: ShortVenue, subject = '', opts: { history?: boolean } = {}, retry = true): Promise<State> {
     await ready;
@@ -804,7 +829,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       const message = error instanceof ContractError ? error.message : reason(error);
       if (!alreadyRecorded) book.refuse(cmd, message, now());
       throw conflict(message);
-    } finally { commanding = undefined; commandDone?.(); wake(); }
+    } finally { commanding = undefined; retireIdleLink(); commandDone?.(); wake(); }
   }
 
   async function tick() {
@@ -867,7 +892,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       // The scheduler must outlive a transient SQLite failure. Fence dispatch in memory
       // until the protective transition itself has committed successfully.
       halted = true;
-    } finally { working = false; }
+    } finally { working = false; retireIdleLink(); }
   }
   function needsRecovery() {
     const job = book.state.job;
@@ -1009,7 +1034,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         try { await recoverMaker(runtime); } catch { /* Original IDs survive into the next lease. */ }
       }
     },
-    beginStop() { stopping = true; runtime.stopMaker?.(); wake(); },
+    beginStop() { stopping = true; runtime.stopMaker?.(); retireIdleLink(); wake(); },
     close() { stopping = true; wake(); release(); book.close(); },
   };
 }

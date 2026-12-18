@@ -1,0 +1,546 @@
+import assert from 'node:assert/strict';
+import { createHmac, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createClient } from '../src/crossex/client.ts';
+import { D } from '../src/crossex/guards.ts';
+import { flat, venues, type Ledger } from '../src/crossex/ledger.ts';
+import { createMarket } from '../src/crossex/market.ts';
+import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
+import type { Plan, Venue } from '../src/crossex/types.ts';
+
+type Row = Record<string, string>;
+const uid = '42', credentials = { key: 'isolated-key', secret: 'fictional-secret' };
+const plan: Plan = {
+  mode: 'maker', action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 1,
+  spreadBps: '1', slippageBps: '5', capital: '100000', gateLeverage: '10', shortLeverage: '10', feeBps: '5', dividend: '0',
+};
+const symbol = (venue: Venue) => venue + '_FUTURE_KORU_USDT';
+const result = { code: '100000' };
+
+class Socket {
+  readyState = 1;
+  bufferedAmount = 0;
+  onmessage?: (event: { data: string }) => void;
+  onopen?: () => void;
+  onclose?: () => void;
+  send(_data: string) {}
+  push(row: object) { this.onmessage?.({ data: JSON.stringify({ result, time_ms: Date.now(), ...row }) }); }
+  close() { this.readyState = 3; this.onclose?.(); }
+}
+
+// Run the real service, signing client, parsers, market and FULL SQLite ledger.
+// Both network constructors terminate at these in-process exchange substitutes.
+async function exchange(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-ws-'));
+  let privateWs: Socket, publicWs: Socket, locked = false, firstFill = 0;
+  const created = String(Date.now() - 5000);
+  const qty = flat(), orders: Row[] = [], rest: string[] = [], dispatched: Row[] = [];
+  const elapsed: number[] = [], reads: string[][] = [];
+  const flags = {
+    login: 0, cancels: 0, writer: true, closing: false, lag: 0, missing: '', slow: false,
+    badAck: '', noAck: '', throwAfter: '', restIoc: false, denied: '', delayedAck: 0,
+    onMaker: (o: Row) => fill(o, o.qty), onIoc: (o: Row) => fill(o, o.qty), onCancel: (o: Row) => cancel(o),
+    asset: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false,
+  };
+  const position = (v: Venue) => ({
+    user_id: uid, symbol: symbol(v), position_id: String(10 + venues.indexOf(v)), position_side: 'NONE', position_qty: qty[v],
+    position_value: new D(qty[v]).times(10).abs().toFixed(), margin_mode: 'CROSS', isolated_margin: '0',
+    leverage: '10', max_leverage: '25', create_time: created, update_time: String(Date.now()),
+  });
+  const asset = () => ({
+    user_id: uid, coin: 'USDT', exchange_type: 'CROSSEX', price: '1', equity: '100000', futures_initial_margin: '0',
+    futures_maintenance_margin: '0', borrowing_initial_margin: '0', borrowing_maintenance_margin: '0',
+    available_balance: flags.asset, liability: '0',
+  });
+  const push = (channel: string, payload: object) => privateWs.push({ channel, event: 'subscribe', payload });
+  function depth(v: Venue) {
+    const [bid, ask] = v === 'GATE' ? ['9.99', '10'] : flags.closing ? ['9.97', '9.98'] : ['10.01', '10.02'];
+    return { bids: [[bid, flags.depth]], asks: [[ask, flags.depth]] };
+  }
+  function publish(v: Venue, at = Date.now()) {
+    const { bids, asks } = depth(v);
+    publicWs.push({ event: 'update', channel: v === 'OKX' ? 'order_book_5' : 'order_book_20',
+      result: { s: symbol(v), ts: at, b: bids, a: asks } });
+    publicWs.push({ event: 'update', channel: 'mark_price', time_ms: at, result: { s: symbol(v), mp: '10' } });
+  }
+  function fill(o: Row, filled: string, at = Date.now()) {
+    const v = o.exchange_type as Venue;
+    const change = new D(filled).minus(o.executed_qty).times(o.side === 'BUY' ? 1 : -1);
+    qty[v] = new D(qty[v]).plus(change).toFixed();
+    Object.assign(o, { state: filled === o.qty ? 'FILLED' : 'PARTIALLY_FILLED', executed_qty: filled,
+      executed_avg_price: o.price, update_time: String(at) });
+    if (v === 'GATE') {
+      if (flags.restIoc) privateWs.bufferedAmount = 1;
+      firstFill = performance.now();
+      reads.push([]);
+    }
+    const account = () => {
+      if (!flags.skipPosition) push('position', position(v));
+      if (!flags.skipAsset) push('asset', asset());
+    };
+    const delayed = flags.lag && v === 'GATE';
+    if (delayed) setTimeout(account, flags.lag);
+    if (flags.skipPush !== o.time_in_force) push('order', o);
+    else push('usertrades', { user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
+      transaction_id: o.order_id, price: o.price, qty: change.abs().toFixed(), create_time: o.update_time });
+    if (!delayed) account();
+  }
+  function cancel(o: Row) { o.state = 'CANCELLED'; o.update_time = String(Date.now()); push('order', o); }
+  const byId = (id: string) => orders.find(o => o.order_id === id || o.text === id)!;
+  function place(payload: Row, ws: boolean, start: number) {
+    const v = payload.symbol.split('_')[0] as Venue;
+    if (v !== 'GATE' && firstFill) {
+      if (ws) elapsed.push(start - firstFill);
+      firstFill = 0;
+    }
+    const o: Row = {
+      ...payload, reduce_only: String(payload.reduce_only), user_id: uid, exchange_type: v, business_type: 'FUTURE',
+      attribute: 'COMMON', order_id: String(100 + orders.length), executed_qty: '0', executed_avg_price: '0',
+      update_time: String(Date.now()), state: 'OPEN',
+    };
+    orders.push(o);
+    return o;
+  }
+  const errors: unknown[] = [];
+  function socket(url: string) {
+    const ws = new Socket();
+    const isPublic = url === 'wss://api.gateio.ws/ws/crossex/public';
+    if (isPublic) publicWs = ws;
+    else { assert.equal(url, 'wss://api.gateio.ws/ws/crossex'); privateWs = ws; }
+    ws.send = data => {
+      const start = performance.now();
+      if (data === 'ping') { ws.onmessage?.({ data: 'pong' }); return; }
+      const msg = JSON.parse(data);
+      const { event, channel, payload, request_id } = msg;
+      if (isPublic) {
+        if (channel === 'mark_price') for (const v of venues) publish(v);
+        return;
+      }
+      if (event === 'ping') { ws.push({ event, channel: 'crossex.pong' }); return; }
+      if (event === 'login') {
+        flags.login++;
+        const sign = createHmac('sha512', credentials.secret).update('channel=&event=login&time=' + msg.time).digest('hex');
+        if (payload.sign !== sign || payload.api_key !== credentials.key) errors.push('invalid login');
+        ws.push({ event, payload: { conn_id: 'test', user_id: uid } });
+        return;
+      }
+      if (event === 'subscribe') {
+        if (JSON.stringify(payload) !== JSON.stringify(channel === 'asset' ? ['!all'] : venues.map(symbol))) errors.push(channel);
+        ws.push({ event, channel, payload });
+        return;
+      }
+      if (!locked || !flags.writer || event !== 'api' || !request_id) errors.push('unauthorized write');
+      const ack = { event, channel, request_id };
+      if (channel === 'cancel_order') {
+        flags.cancels++;
+        flags.onCancel(byId(payload));
+        ws.push(ack);
+        return;
+      }
+      if (channel !== 'place_order' || typeof payload.reduce_only !== 'boolean' || payload.position_side !== 'NONE' ||
+          payload.type !== 'LIMIT') errors.push('wrong order');
+      dispatched.push(payload);
+      if (flags.denied === payload.time_in_force) {
+        ws.push({ ...ack, result: { code: '100002', label: 'TRADE_ORDER_TICK_SIZE_ERROR' } });
+        return;
+      }
+      const o = place(payload, true, start);
+      const acknowledge = () => ws.push({ ...ack, payload: { text: o.text, order_id: flags.badAck === o.time_in_force ? '9000' : o.order_id } });
+      if (flags.throwAfter === o.time_in_force) throw new Error('lost during write');
+      if (flags.noAck !== o.time_in_force) {
+        if (flags.delayedAck) setTimeout(acknowledge, flags.delayedAck);
+        else acknowledge();
+      }
+      if (o.time_in_force === 'IOC') flags.onIoc(o);
+      else flags.onMaker(o);
+    };
+    queueMicrotask(() => ws.onopen?.());
+    return ws as unknown as WebSocket;
+  }
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const path = url.pathname.replace('/api/v4/crossex/', ''), method = init?.method ?? 'GET';
+    rest.push(method + ' ' + path);
+    if (firstFill) reads.at(-1)!.push(path);
+    const now = Date.now(), json = Response.json;
+    if (path === 'rule/symbols') return json(venues.map(v => ({
+      exchange_type: v, symbol: symbol(v), business_type: 'FUTURE', state: 'live', support_rpi: true, support_cross: true,
+      delist_time: '0', lot_size: '0.1', tick_size: '0.001', min_size: '0.1', min_notional: '5',
+      max_limit_size: '50000', max_market_size: '1000', default_leverage: '10',
+    })));
+    if (path === 'rule/risk_limits') return json(venues.map(v => ({ symbol: symbol(v), tiers: [{
+      tier: '1', min_risk_limit_value: '0', max_risk_limit_value: '999999', leverage_max: '25', maintenance_rate: '0.01', quick_cal_amount: '0',
+    }] })));
+    if (path === 'rule/open_capacity') return json([]);
+    if (path.endsWith('/contracts/KORU_USDT')) return json({ name: 'KORU_USDT', type: 'direct', status: 'trading',
+      in_delisting: false, quanto_multiplier: '1', mark_price: '10' });
+    if (path.endsWith('/order_book')) return json({ ...depth('GATE'), update: now / 1000 });
+    if (path.endsWith('/depth')) {
+      if (firstFill && flags.slow) await delay(80);
+      return json({ ...depth('BINANCE'), T: now });
+    }
+    if (path.endsWith('/premiumIndex')) return json({ symbol: 'KORUUSDT', markPrice: '10', time: now });
+    if (path.startsWith('/api/v5/')) return json({ code: '0', data: [{ ...depth('OKX'), instId: 'KORU-USDT-SWAP',
+      ts: String(now), ctType: 'linear', ctValCcy: 'KORU', state: 'live', ctVal: '1', markPx: '10' }] });
+    if (url.origin !== 'https://api.gateio.ws' || !new Headers(init?.headers).has('SIGN')) errors.push(path);
+    if (path === 'accounts') {
+      if (firstFill && flags.slow) await delay(30);
+      return json({ user_id: uid, account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
+        maintenance_margin: '0', initial_margin: '0', initial_margin_rate: '0', maintenance_margin_rate: '0',
+        available_margin: flags.blocked ? '0' : '100000', margin_balance: '100000', assets: [asset()] });
+    }
+    if (path === 'positions') return json(venues.filter(v => qty[v] !== '0').map(position));
+    if (path === 'positions/leverage') return json(Object.fromEntries(venues.map(v => [symbol(v), '10'])));
+    if (path === 'open_orders') return json(orders.filter(o => o.state === 'OPEN' || o.state === 'PARTIALLY_FILLED'));
+    if (path === 'history_orders' || path === 'history_trades') return json([]);
+    if (path.startsWith('orders/')) {
+      const o = byId(path.slice(7));
+      if (firstFill && flags.slow) await delay(60);
+      if (!o || o.time_in_force === flags.missing) return json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
+      if (method === 'DELETE') flags.onCancel(o);
+      return json(o);
+    }
+    if (path === 'orders' && method === 'POST') {
+      const o = place(JSON.parse(String(init!.body)), false, performance.now());
+      if (o.time_in_force === 'IOC') flags.onIoc(o);
+      else flags.onMaker(o);
+      return json({ text: o.text, order_id: o.order_id });
+    }
+    errors.push(path);
+    throw new Error('unmocked exchange request');
+  };
+  const options: ServiceOptions = {
+    dir, market: createMarket(fetchImpl), clientFactory: (keys, _, guard, owner) => createClient(keys, fetchImpl, guard, owner, socket),
+    assertWriter() { if (!flags.writer) throw new Error('retired'); },
+    holdLocks: async () => { assert.ok(!locked); locked = true; return { release() { locked = false; } }; },
+  };
+  let service = openCrossEx(options);
+  t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); assert.deepEqual(errors, []); });
+  const command = (op: Operation, params: object) => service.command(op, { requestId: randomUUID(), confirm: true, ...params }, 'session');
+  const state = () => service.state('BINANCE');
+  await command('setup', { bindingVersion: (await state()).bindingVersion, credentials });
+  return {
+    flags, elapsed, reads, rest, orders, dispatched, qty, state, fill, push, cancel, publish,
+    get ws() { return privateWs; }, get prices() { return publicWs; }, get service() { return service; },
+    restart() { service.close(); flags.writer = true; service = openCrossEx(options); },
+    ledger() {
+      const db = new DatabaseSync(join(dir, 'crossex-koru.sqlite'), { readOnly: true });
+      try { return JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload)) as Ledger; }
+      finally { db.close(); }
+    },
+    async start(patch: Partial<Plan> = {}) {
+      flags.closing = patch.action === 'close';
+      const preview = await service.preview({ ...plan, ...patch }, 'session');
+      return (await command('start', { previewId: preview.previewId, mode: preview.plan.mode })).jobId!;
+    },
+    async tick() { await service.tick(); return state(); },
+    pause: (jobId: string) => command('control', { jobId, action: 'pause' }),
+  };
+}
+
+for (const mode of ['maker', 'rpi'] as const) for (const short of ['BINANCE', 'OKX'] as const) {
+  test(`CrossEx ${mode} WS open, add and reduce ${short} through the production service`, async t => {
+    const f = await exchange(t);
+    for (const action of ['open', 'open', 'close'] as const) {
+      await f.start({ mode, action, short });
+      const s = await f.tick();
+      assert.equal(s.job?.status, 'completed', s.job?.message);
+      assert.equal(s.job?.done, '10');
+      assert.equal(s.owned.GATE, action === 'close' ? '10' : String(10 * f.elapsed.length));
+      assert.deepEqual(s.owned, f.qty);
+    }
+    const tif = mode === 'maker' ? 'POC' : 'RPI';
+    assert.deepEqual(f.orders.map(o => [o.time_in_force, o.side, o.reduce_only, o.exchange_type]), [
+      [tif, 'BUY', 'false', 'GATE'], ['IOC', 'SELL', 'false', short],
+      [tif, 'BUY', 'false', 'GATE'], ['IOC', 'SELL', 'false', short],
+      [tif, 'SELL', 'true', 'GATE'], ['IOC', 'BUY', 'true', short],
+    ]);
+    assert.equal(f.dispatched.length, 6);
+    assert.deepEqual(f.reads, [[], [], []]);
+    assert.deepEqual(f.rest.filter(p => p.includes('orders/') || p.startsWith('POST')), []);
+  });
+}
+
+type Sim = Awaited<ReturnType<typeof exchange>>;
+function repeated(f: Sim, step: number) {
+  let gate: Row;
+  const advance = () => {
+    f.publish('BINANCE');
+    f.publish('GATE');
+    f.fill(gate, String(Number(gate.executed_qty) + step));
+  };
+  f.flags.onMaker = o => { gate = o; advance(); };
+  f.flags.onIoc = o => {
+    f.fill(o, o.qty);
+    if (gate.executed_qty !== gate.qty) setImmediate(advance);
+  };
+}
+
+test('CrossEx WS same batch drains sequential increments and retains the original intent through every send', async t => {
+  const f = await exchange(t);
+  repeated(f, 1);
+  const send = f.flags.onIoc;
+  const durable: Ledger[] = [];
+  f.flags.onIoc = o => { durable.push(f.ledger()); send(o); };
+  await f.start();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'completed', s.job?.message);
+  assert.equal(durable.length, 10);
+  for (const [i, l] of durable.entries()) {
+    assert.equal(l.job?.pending?.text, f.orders[0].text);
+    assert.equal(l.job?.makerFilled, String(i + 1));
+    assert.equal(l.job?.done, String(i));
+    assert.equal(l.job?.ioc?.text, f.orders[i + 1].text);
+    assert.equal(l.job?.ioc?.qty, '1');
+  }
+  assert.deepEqual(f.reads.flat(), []);
+});
+
+if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS receive to Binance send latency', async t => {
+  for (const lag of [0, 20, 40, -1]) {
+    const samples: number[] = [];
+    for (const mode of ['maker', 'rpi'] as const) {
+      const f = await exchange(t);
+      f.flags.lag = Math.max(0, lag);
+      if (lag < 0) {
+        f.flags.slow = true;
+        f.flags.skipPush = mode === 'maker' ? 'POC' : 'RPI';
+        f.flags.skipPosition = true;
+      }
+      const count = lag < 0 ? 1 : lag ? 10 : 20;
+      for (let i = 0; i < (lag ? 2 : 3); i++) {
+        for (const action of ['open', 'close'] as const) {
+          repeated(f, 1);
+          await f.start({ mode, action, qty: String(count), slice: String(count) });
+          const before = f.elapsed.length;
+          const s = await f.tick();
+          assert.equal(s.job?.status, 'completed', s.job?.message);
+          assert.equal(f.elapsed.length - before, count);
+          assert.deepEqual(s.owned, f.qty);
+        }
+      }
+      if (lag >= 0) assert.deepEqual(f.reads.flat(), []);
+      assert.equal(new Set(f.orders.map(o => o.text)).size, f.orders.length);
+      assert.equal(f.orders.filter(o => o.time_in_force === 'IOC' && o.qty === '1').length, f.elapsed.length);
+      samples.push(...f.elapsed);
+    }
+    samples.sort((a, b) => a - b);
+    const percentile = (p: number) => samples[Math.ceil(p * samples.length) - 1].toFixed(2);
+    t.diagnostic(JSON.stringify({ lag, samples: samples.length, p50: percentile(.5), p95: percentile(.95), max: percentile(1) }));
+  }
+});
+
+test('WS reuses login across time slices and replaces a lost connection with a new baseline', async t => {
+  const f = await exchange(t);
+  const texts: string[] = [];
+  f.flags.onMaker = o => { texts.push(o.text); f.fill(o, o.qty); };
+  await f.start({ qty: '15', slice: '5' });
+  assert.equal((await f.tick()).job?.done, '5');
+  await delay(1010);
+  f.publish('GATE'); f.publish('BINANCE');
+  assert.equal((await f.tick()).job?.done, '10');
+  assert.equal(f.flags.login, 1);
+  const old = f.ws;
+  old.close();
+  await delay(1010);
+  assert.equal((await f.tick()).job?.status, 'completed');
+  assert.equal(f.flags.login, 2);
+  assert.equal(new Set(texts).size, 3);
+  assert.deepEqual(f.reads, [[], [], []]);
+  assert.equal(f.ws.readyState, 3);
+});
+
+test('WS duplicate trades and same-ms final fill while the previous IOC is in flight cannot double credit', async t => {
+  const f = await exchange(t);
+  let maker!: Row, first!: Row;
+  f.flags.onMaker = o => {
+    maker = o;
+    f.fill(o, '6');
+    first = { ...o };
+    f.push('order', o);
+  };
+  f.flags.onIoc = o => {
+    if (o.qty === '6') {
+      const trade = { user_id: uid, text: maker.text, symbol: maker.symbol, side: maker.side, order_id: maker.order_id,
+        transaction_id: '777', qty: '4', price: maker.price, create_time: first.update_time };
+      f.push('usertrades', trade);
+      f.push('usertrades', trade);
+      f.fill(maker, '10', Number(first.update_time));
+      f.push('order', maker);
+    }
+    f.fill(o, o.qty);
+  };
+  await f.start({ mode: 'rpi' });
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'completed', s.job?.message);
+  assert.deepEqual(f.orders.map(o => o.qty), ['10', '6', '4']);
+  assert.deepEqual(s.owned, f.qty);
+  assert.deepEqual(f.reads, [[], []]);
+});
+
+for (const kind of ['stale', 'trade-only', 'unbound', 'no-position', 'no-asset', 'late-ack', 'disconnect'] as const) {
+  test(`CrossEx WS ${kind} uses only a verified original and never duplicates a hedge`, async t => {
+    const f = await exchange(t);
+    if (kind === 'trade-only') f.flags.skipPush = 'POC';
+    if (kind === 'no-position') f.flags.skipPosition = true;
+    if (kind === 'no-asset') f.flags.skipAsset = true;
+    if (kind === 'late-ack') f.flags.delayedAck = 30;
+    f.flags.onMaker = o => {
+      f.fill(o, o.qty);
+      if (kind === 'disconnect') f.ws.close();
+      if (kind === 'stale') f.push('order', { ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', update_time: String(Number(o.update_time) - 100) });
+      if (kind === 'unbound') f.push('order', { ...o, text: undefined, time_in_force: undefined });
+    };
+    await f.start();
+    const s = await f.tick();
+    assert.equal(s.job?.done, '10', s.job?.message);
+    assert.deepEqual(f.orders.map(o => o.time_in_force), ['POC', 'IOC']);
+    if (kind === 'disconnect') assert.equal(f.rest.filter(x => x === 'POST orders').length, 1);
+    else if (kind === 'no-position' || kind === 'no-asset') assert.ok(f.reads[0].includes('accounts'));
+    else if (kind !== 'late-ack') assert.ok(f.reads[0].includes('orders/100'));
+    assert.deepEqual(s.owned, f.qty);
+  });
+}
+
+test('WS cancel uses the exact ID, verifies REST after acknowledgement and hedges a fill racing cancellation', async t => {
+  const f = await exchange(t);
+  let opened!: () => void;
+  const ready = new Promise<void>(r => { opened = r; });
+  f.flags.onMaker = o => { f.push('order', o); opened(); };
+  f.flags.onCancel = o => { f.fill(o, '4'); f.cancel(o); };
+  const id = await f.start();
+  const tick = f.tick();
+  await ready;
+  await delay(10);
+  await f.pause(id);
+  const s = await tick;
+  assert.equal(s.job?.done, '4', s.job?.message);
+  assert.equal(f.flags.cancels, 1);
+  assert.deepEqual(f.orders.map(o => o.qty), ['10', '4']);
+  assert.equal(f.rest.filter(v => v.startsWith('DELETE')).length, 0);
+  assert.ok(f.rest.includes('GET orders/100'));
+});
+
+test('WS can fall back to REST if the writer has not entered send', async t => {
+  const f = await exchange(t);
+  f.flags.restIoc = true;
+  await f.start();
+  assert.equal((await f.tick()).job?.status, 'completed');
+  assert.equal(f.dispatched.length, 1);
+  assert.equal(f.rest.filter(v => v === 'POST orders').length, 1);
+  assert.equal(f.orders[1].time_in_force, 'IOC');
+});
+
+for (const kind of ['throw', 'timeout', 'bad-ack', 'wrong-side', 'bad-tif', 'bad-uid', 'other-order', 'short-depth',
+  'margin', 'partial', 'reject', 'low-max', 'external-position', 'trade-conflict'] as const) {
+  test(`CrossEx WS ${kind} preserves exposure, holds disputed evidence and never resends`, async t => {
+    const f = await exchange(t);
+    if (kind === 'throw') { f.flags.throwAfter = 'IOC'; f.flags.missing = 'IOC'; }
+    if (kind === 'timeout') { f.flags.noAck = 'IOC'; f.flags.missing = 'IOC'; }
+    if (kind === 'bad-ack') f.flags.badAck = 'IOC';
+    if (kind === 'margin') f.flags.asset = '0';
+    if (kind === 'reject') f.flags.denied = 'IOC';
+    if (kind === 'partial') f.flags.onIoc = o => { f.fill(o, '3'); f.cancel(o); };
+    f.flags.onMaker = o => {
+      if (kind === 'short-depth') { f.flags.depth = '0.1'; f.publish('BINANCE'); }
+      if (kind === 'bad-uid') { f.flags.missing = 'POC'; f.push('order', { ...o, user_id: '100' }); return; }
+      f.fill(o, '10');
+      if (kind === 'wrong-side') f.push('order', { ...o, side: 'SELL' });
+      if (kind === 'bad-tif') f.push('order', { ...o, time_in_force: 'RPI' });
+      if (kind === 'other-order') f.push('order', { ...o, order_id: '999', text: 'other', state: 'OPEN' });
+      if (kind === 'external-position') {
+        f.qty.OKX = '-5';
+        f.push('position', { user_id: uid, symbol: symbol('OKX'), position_qty: '-5' });
+      }
+      if (kind === 'low-max') {
+        f.push('position', { user_id: uid, symbol: symbol('BINANCE'), position_id: '11', create_time: String(Date.now()),
+          position_side: 'NONE', margin_mode: 'CROSS', isolated_margin: '0', position_qty: '0', position_value: '0',
+          max_leverage: '1', leverage: '10', update_time: String(Date.now()) });
+      }
+      if (kind === 'trade-conflict') for (const amount of ['4', '6']) f.push('usertrades', {
+        user_id: uid, text: o.text, symbol: o.symbol, order_id: o.order_id, transaction_id: '19', side: o.side, qty: amount,
+        price: o.price, create_time: o.update_time,
+      });
+    };
+    await f.start();
+    const state = await f.tick();
+    assert.equal(state.job?.status, 'review', state.job?.message);
+    assert.ok(state.job?.pending || state.job?.ioc || state.job?.pendingHedge || state.owned.GATE !== '0');
+    const ioc = ['throw', 'timeout', 'bad-ack', 'partial', 'reject'].includes(kind);
+    assert.equal(f.dispatched.length, ioc ? 2 : 1);
+    assert.equal(f.rest.filter(v => v === 'POST orders').length, 0);
+    if (kind === 'partial') {
+      assert.equal(state.job?.done, '3');
+      assert.equal(state.job?.pendingHedge?.gateFilled, '7');
+    }
+    if (kind === 'bad-ack' || kind === 'timeout' || kind === 'throw') {
+      const original = f.orders[1].text;
+      assert.equal(f.ledger().job?.ioc?.text, original);
+      f.restart();
+      await f.tick();
+      assert.equal(f.ledger().job?.ioc?.text, original);
+      assert.equal(f.dispatched.length, 2);
+      assert.equal(f.rest.filter(v => v === 'POST orders').length, 0);
+    }
+  });
+}
+
+test('a new margin restriction while REST depth is in flight vetoes the IOC', async t => {
+  const f = await exchange(t);
+  f.flags.slow = true;
+  f.flags.onMaker = o => {
+    f.prices.close();
+    f.fill(o, o.qty);
+    setTimeout(() => f.push('asset', { user_id: uid, exchange_type: 'CROSSEX', coin: 'USDT', price: '1', equity: '100',
+      futures_initial_margin: '0', futures_maintenance_margin: '0', borrowing_initial_margin: '0', borrowing_maintenance_margin: '0',
+      liability: '0', available_balance: '0' }), 10);
+  };
+  await f.start();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'review');
+  assert.ok(f.reads[0].some(p => p.endsWith('/depth')));
+  assert.equal(f.dispatched.length, 1);
+  assert.equal(s.job?.pendingHedge?.gateFilled, '10');
+});
+
+test('WS lost Gate acknowledgement is reconciled by exact lookup before REST hedging without reposting the maker', async t => {
+  const f = await exchange(t);
+  f.flags.noAck = 'POC';
+  await f.start();
+  const s = await f.tick();
+  assert.equal(s.job?.done, '10', s.job?.message);
+  assert.equal(f.dispatched.length, 1);
+  assert.deepEqual(f.orders.map(o => o.time_in_force), ['POC', 'IOC']);
+  assert.ok(f.reads[0].includes('orders/100'));
+  assert.deepEqual(s.owned, f.qty);
+});
+
+test('WS fill followed by loss of the writer lease survives restart with no automatic IOC', async t => {
+  const f = await exchange(t);
+  f.flags.onMaker = o => { f.fill(o, o.qty); f.flags.writer = false; };
+  await f.start();
+  await f.service.tick();
+  assert.equal(f.dispatched.length, 1);
+  assert.equal(f.ledger().pendingFill, '10');
+  f.restart();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'review');
+  assert.equal(f.dispatched.length, 1);
+  assert.deepEqual(s.owned, { GATE: '10', BINANCE: '0', OKX: '0' });
+});
+
+test('WS irrevocable Gate dust under IOC minimum remains available for manual handoff', async t => {
+  const f = await exchange(t);
+  f.flags.onMaker = o => { f.fill(o, '0.1'); f.cancel(o); };
+  await f.start();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'review');
+  assert.equal(s.owned.GATE, '0.1');
+  assert.equal(s.job?.pendingHedge?.gateFilled, '0.1');
+  assert.equal(f.dispatched.length, 1);
+});

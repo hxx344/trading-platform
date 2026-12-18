@@ -1,5 +1,7 @@
 import type { Market, Tier } from './market.ts';
 import type { Pricing } from './pricing.ts';
+import type { PrivatePush, PrivateSocket } from './private-stream.ts';
+import type { ExecutionPrices } from './maker-market.ts';
 
 export type Venue = 'GATE' | 'BINANCE' | 'OKX';
 export type ShortVenue = Exclude<Venue, 'GATE'>;
@@ -115,8 +117,9 @@ export interface CrossExClient {
     ordersTruncated?: boolean;
     tradesTruncated?: boolean;
   }>;
-  place(intent: Intent, watch?: EvidenceWatch): Promise<string>;
-  cancel?(intent: Intent, orderId: string, watch?: EvidenceWatch): Promise<void>;
+  place(intent: Intent, watch?: EvidenceWatch, ws?: PrivateSocket): Promise<string>;
+  cancel?(intent: Intent, orderId: string, watch?: EvidenceWatch, ws?: PrivateSocket): Promise<void>;
+  openMaker?(notify: PrivatePush, lost: () => void): Promise<{ ws: PrivateSocket; prices: ExecutionPrices }>;
   subscribe?(uid: string, notify: (data: unknown, trade: boolean) => void, lost: () => void): Promise<() => void>;
   lookup(intent: Intent, orderId?: string | null, watch?: EvidenceWatch): Promise<Order | null>;
   proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch): Promise<void>;

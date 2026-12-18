@@ -37,6 +37,7 @@ export interface Market { gate: Quote; short: Quote }
 export interface QuoteReadOptions { fresh?: boolean; capacity?: boolean; funding?: boolean }
 export interface MarketFeed {
   read(short: ShortVenue, fresh: boolean): Promise<Market>;
+  protection?(short: ShortVenue, opening: boolean): Promise<Market>;
   readQuote?(venue: Venue, opts?: QuoteReadOptions): Promise<Quote>;
   readRule?(venue: Venue, fresh: boolean): Promise<{ rule: Rule | null; ruleAt: number }>;
 }
@@ -283,6 +284,23 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     return q;
   }
   return {
+    async protection(short, opening) {
+      const [catalog, tiers, cap] = await Promise.all([
+        get(fetchImpl, `${GATE}/crossex/rule/symbols?symbols=${symbols}`),
+        get(fetchImpl, `${GATE}/crossex/rule/risk_limits?symbols=${symbols}`),
+        opening ? get(fetchImpl, `${GATE}/crossex/rule/open_capacity`) : null,
+      ]);
+      function base(venue: Venue): Quote {
+        const rule = parseRule(venue, catalog, tiers);
+        requireData(rule.rule);
+        return {
+          ...rule, venue, at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0,
+          funding: null, nextFunding: null, capacity: opening ? capacityOf(venue, cap?.data) : null,
+          capacityAt: cap?.at ?? 0, capacityError: null, error: null,
+        };
+      }
+      return { gate: base('GATE'), short: base(short) };
+    },
     async read(short, fresh) {
       const ttl = fresh ? 0 : 1000;
       const ruleTtl = fresh ? 0 : 15_000;

@@ -1,0 +1,111 @@
+// Dedicated CrossEx execution feed. CrossEx [price, qty] is in base units.
+// Never borrow a browser book, a native contract multiplier or a delta frame.
+import { isRecord } from '../live/http.ts';
+import { bookDepth, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
+import { freshHedgeQuote } from './pricing.ts';
+import type { Plan, Venue } from './types.ts';
+
+const endpoint = 'wss://api.gateio.ws/ws/crossex/public';
+const symbols = ['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT'];
+const byChannel = new Map([
+  ['mark_price', symbols], ['order_book_20', symbols.slice(0, 2)], ['order_book_5', symbols.slice(2)],
+]);
+export type ExecutionPrices = ReturnType<typeof executionPrices>;
+export function executionPrices(socket: (url: string) => WebSocket = url => new WebSocket(url)) {
+  const books = new Map<Venue, Book>(), marks = new Map<Venue, { mark: string; markAt: number }>();
+  let ws: WebSocket | undefined, heartbeat: ReturnType<typeof setInterval> | undefined;
+  let protection: Market | undefined;
+  let generation = 0;
+  let retry = 0, until = 0, closed = false;
+  function disconnect() {
+    const old = ws;
+    ws = undefined;
+    books.clear();
+    marks.clear();
+    clearInterval(heartbeat);
+    retry = Date.now() + 5000;
+    if (old) {
+      old.onopen = old.onclose = old.onmessage = old.onerror = null;
+      try { old.close(); } catch { /* already disconnected */ }
+    }
+  }
+  function connect() {
+    if (closed || ws || Date.now() < retry) return;
+    let current: WebSocket;
+    try { current = ws = socket(endpoint); } catch { disconnect(); return; }
+    until = Date.now() + 8000;
+    heartbeat = setInterval(() => {
+      if (Date.now() >= until) return disconnect();
+      try { current.send('ping'); } catch { disconnect(); }
+    }, 5000);
+    current.onclose = current.onerror = () => { if (current === ws) disconnect(); };
+    current.onopen = () => {
+      if (current !== ws) return;
+      try {
+        for (const [channel, payload] of byChannel) {
+          current.send(JSON.stringify({ time: Math.floor(Date.now() / 1000), channel, event: 'subscribe', payload }));
+        }
+      } catch { disconnect(); }
+    };
+    current.onmessage = event => {
+      if (current !== ws) return;
+      try {
+        if (event.data === 'pong') { until = Date.now() + 15_000; return; }
+        if (typeof event.data !== 'string' || event.data.length > 65536) return disconnect();
+        const msg: unknown = JSON.parse(event.data);
+        if (!isRecord(msg) || msg.error != null || typeof msg.channel !== 'string') return disconnect();
+        if (msg.event === 'subscribe') return;
+        const row = msg.result;
+        if (msg.event !== 'update' || !isRecord(row) || typeof row.s !== 'string' ||
+            !byChannel.get(msg.channel)?.includes(row.s)) return disconnect();
+        const venue = row.s.split('_')[0] as Venue;
+        const mark = msg.channel === 'mark_price';
+        const at = mark ? msg.time_ms : row.ts;
+        if (typeof at !== 'number' || !Number.isSafeInteger(at) || at > Date.now() + 1000) return disconnect();
+        until = Date.now() + 15_000;
+        if (mark) {
+          if (at < (marks.get(venue)?.markAt ?? 0)) return;
+          if (typeof row.mp !== 'string' || !/^\d{1,18}(?:\.\d{1,24})?$/.test(row.mp) || !(Number(row.mp) > 0)) return disconnect();
+          marks.set(venue, { mark: row.mp, markAt: at });
+        } else {
+          if (at < (books.get(venue)?.at ?? 0)) return;
+          const valid = (side: unknown) => Array.isArray(side) && side.length <= (venue === 'OKX' ? 5 : 20) &&
+            side.every(entry => Array.isArray(entry) && entry.length === 2 && entry.every(v => typeof v === 'string'));
+          if (!valid(row.b) || !valid(row.a)) return disconnect();
+          books.set(venue, { at, ...bookDepth(row.b, row.a, '1') });
+        }
+      } catch { disconnect(); }
+    };
+  }
+  function quote(q: Quote | undefined, opening: boolean): Quote | undefined {
+    if (!q || !q.rule || q.error) return;
+    const depth = books.get(q.venue), mark = marks.get(q.venue), now = Date.now();
+    if (!depth || !mark || now - depth.at >= 1000 || now - mark.markAt >= 12_000 ||
+        now - q.ruleAt >= 30_000 || (opening && (q.capacityError || now - q.capacityAt >= 6000))) return;
+    return { ...q, ...depth, ...mark, bid: depth.bids[0][0], ask: depth.asks[0][0] };
+  }
+  connect();
+  return {
+    close() { closed = true; disconnect(); },
+    async read(feed: MarketFeed, plan: Plan, initial = false): Promise<Market> {
+      const ticket = ++generation;
+      connect();
+      const opening = plan.action === 'open';
+      if (initial) protection = undefined;
+      if (feed.protection && (!protection || [protection.gate, protection.short].some(q =>
+        Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500)))) {
+        const next = await feed.protection(plan.short, opening).catch(() => undefined);
+        if (ticket === generation) protection = next;
+      }
+      const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
+      if (gate && short && short.venue === plan.short) return { gate, short };
+      const snapshot = await feed.read(plan.short, true);
+      if (ticket === generation) protection = snapshot;
+      return snapshot;
+    },
+    hedge(plan: Plan) {
+      const q = quote(protection?.short, plan.action === 'open');
+      return q && freshHedgeQuote(q, plan, Date.now()) ? q : undefined;
+    },
+  };
+}

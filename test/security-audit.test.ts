@@ -306,6 +306,8 @@ test('高危写接口分类器：覆盖全部 8 类高危路径与版本化写�
     '/api/four-leg/confirm',
     '/api/crossex/leverage',
     '/api/trade-requests/v1/write/crossex/leverage',
+    '/api/crossex/balance',
+    '/api/trade-requests/v1/write/crossex/balance',
     '/api/cex-wick/emergency-cancel',
     '/api/trade-requests/v1/write/cex-wick/emergency-cancel',
     '/api/cex-wick/positions/pos-1/unwind',
@@ -327,6 +329,8 @@ test('高危写接口分类器：覆盖全部 8 类高危路径与版本化写�
     assert.ok(classifyHighRiskWrite('POST', path) !== null, `应当识别为高危写接口：${path}`);
   }
   assert.equal(classifyHighRiskWrite('POST', '/api/risk/l205/quotas')?.category, 'risk_quota');
+  assert.equal(classifyHighRiskWrite('POST', '/api/crossex/balance')?.category, 'force_unwind');
+  assert.equal(classifyHighRiskWrite('POST', '/api/crossex/balance-preview'), null, '一键平衡只读预览不触发高危二次校验');
   assert.equal(classifyHighRiskWrite('GET', '/api/risk/l205/quotas'), null, 'GET 读取 L205 配额不触发高危二次校验');
   assert.equal(classifyHighRiskWrite('GET', '/api/confirm'), null, 'GET 不触发高危二次校验');
   assert.equal(classifyHighRiskWrite('POST', '/api/preview'), null, '只读预览不触发高危二次校验');

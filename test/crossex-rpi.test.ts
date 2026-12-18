@@ -76,7 +76,7 @@ async function fixture(t: TestContext) {
       },
       async place(intent) {
         guard!();
-        assert.ok(flags.locked && flags.connected);
+        assert.ok(flags.locked && (intent.tif === 'FOK' || flags.connected));
         if (flags.refuse) throw new OrderRejected('CrossEx 专户未获 RPI 做市权限');
         const o: Order = { ...intent, id: String(orders.length + 1), at: flags.now, status: 'NEW', terminal: false, filled: '0', average: null };
         orders.push(o);
@@ -628,4 +628,55 @@ test('已有归属配对持仓发起 RPI 继续开仓：1s 跟踪、增量对冲
   assert.equal(f.maker().terminal, true);
   assert.equal(f.maker().filled, '0');
   assert.deepEqual(withdrawn.owned, { GATE: '17', BINANCE: '-17', OKX: '0' });
+});
+
+test('RPI 残腿写入 pendingHedge 并支持 FOK 一键平衡，RPI 任务上的 FOK 失联委托走 FOK 核对而非 recoverRpi', async t => {
+  const f = await fixture(t);
+  // Gate RPI fills 4 shares, Binance IOC fills 0 (cancelled) => review with residual 4 shares + pendingHedge
+  f.flags.ioc = '0';
+  f.flags.placing = o => {
+    if (o.tif === 'RPI') f.fill(o, '4', true);
+  };
+  await f.start({ qty: '4', slice: '4', spreadBps: '-50' });
+  const review = await f.tick();
+  assert.equal(review.job!.status, 'review');
+  assert.deepEqual(review.owned, { GATE: '4', BINANCE: '0', OKX: '0' });
+  assert.ok(review.job!.pendingHedge);
+  assert.equal(review.job!.pendingHedge!.gateFilled, '4');
+
+  // Balance via reduce FOK disconnects on POST -> stays pending (tif=FOK) in review; tick() must NOT invoke recoverRpi/cancel!
+  const bp = await f.service.balancePreview({ strategy: 'reduce', slippageBps: '10' }, 'session');
+  assert.equal(bp.venue, 'GATE');
+  assert.equal(bp.side, 'SELL');
+  assert.equal(bp.qty, '4');
+  assert.equal(bp.reduceOnly, true);
+
+  let cancelCalled = 0;
+  f.flags.onCancel = () => { cancelCalled++; };
+  f.flags.placing = o => {
+    if (o.text.startsWith('koru-br-')) f.fill(o, '4', true);
+  };
+  f.flags.postLost = true;
+  f.flags.noDetail = true;
+  const receipt = await f.command('balance', { previewId: bp.previewId });
+  assert.match(receipt.message, /未确认|待核对/);
+  const stuck = await f.state();
+  assert.equal(stuck.job!.status, 'review');
+  assert.equal(stuck.job!.pending?.tif, 'FOK');
+  assert.ok(stuck.job!.pending?.text.startsWith('koru-br-'));
+
+  // Tick while FOK balance order is pending on an RPI job must NOT call cancelMaker / recoverRpi
+  await f.tick(30_000);
+  assert.equal(cancelCalled, 0);
+  assert.equal(f.canceled.length, 0);
+
+  // Restore lookup -> FOK reconcile settles the balance order cleanly to paused (flat)
+  f.flags.postLost = false;
+  f.flags.noDetail = false;
+  await f.control('reconcile');
+  const clean = await f.state();
+  assert.equal(clean.job!.pending, null);
+  assert.equal(clean.job!.pendingHedge, null);
+  assert.deepEqual(clean.owned, { GATE: '0', BINANCE: '0', OKX: '0' });
+  assert.equal(clean.job!.status, 'paused');
 });

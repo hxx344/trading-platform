@@ -65,8 +65,10 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
       clientFactory: (_credentials, _fetch, guard) => ({
         async account() {
           if (flags.accountOffline) throw new Error('offline');
-          return { at: Date.now(), uid: '31415', available: flags.available, initialMargin: flags.initialMargin, equity: '100000',
-            positionVersion: flags.positionVersion,
+          return { at: Date.now(), uid: '31415', available: flags.available, initialMargin: flags.initialMargin,
+            maintenanceMargin: flags.maintenanceMargin ?? '0', initialMarginRate: flags.initialMarginRate ?? '0',
+            maintenanceMarginRate: flags.maintenanceMarginRate ?? '0', equity: '100000',
+            positionVersion: flags.positionVersion, positionDetails: flags.positionDetails,
             leverage: { ...leverage }, positions: { ...positions }, risks: {}, openOrders: [], openBlocked: null };
         },
         async history() {
@@ -532,8 +534,12 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   flags.skipHedge = true;
   await service.tick();
   await refresh();
-  await page.getByText(/空头残腿 1000 股/).waitFor();
+  await page.locator('.cx-progress').getByText('待补对冲', { exact: true }).waitFor();
+  await page.getByText(/正在自动等待价差补对冲/).waitFor();
   assert.equal(positions.BINANCE, '-1000');
+  await click('停止任务');
+  await confirm('确认停止任务');
+  await page.getByText(/空头残腿 1000 股/).waitFor();
   assert.ok(await button('预览实盘平仓').isDisabled());
   for (const name of ['核对订单与持仓', '已在外部全平']) assert.ok(await button(name).isEnabled());
   const reviewOkxGate = Promise.withResolvers();
@@ -1302,4 +1308,86 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿
   await layout(page, '1280-add-open');
   await page.setViewportSize(mobile);
   await layout(page, '390-add-open');
+});
+
+test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一键平衡（默认只减/切补齐），1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, positions, flags } = await tradingSite(t);
+  const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'pos-bal');
+  await send('setup', {
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+    bindingVersion: (await service.state('BINANCE')).bindingVersion,
+  }, 'pos-bal-setup');
+
+  // 开仓 100 股但对冲腿首轮未成交 -> 进入待补对冲，暴露多头残腿 100 股
+  flags.skipHedge = true;
+  flags.initialMargin = '80';
+  flags.maintenanceMargin = '20';
+  flags.initialMarginRate = '1250';
+  flags.maintenanceMarginRate = '5000';
+  flags.positionDetails = {
+    GATE: { qty: '100', entryPrice: '10', markPrice: '10.02', notional: '1002', unrealizedPnl: '2', liqPrice: '7.5' },
+  };
+  const pv = await service.preview({
+    action: 'open', short: 'BINANCE', qty: '100', slice: '100', intervalSec: 60,
+    spreadBps: '-30', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
+  }, 'pos-bal');
+  await send('start', { previewId: pv.previewId }, 'pos-bal-start');
+  await service.tick();
+  assert.deepEqual(positions, { GATE: '100', BINANCE: '0', OKX: '0' });
+
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
+  const refresh = async () => {
+    const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
+    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await next;
+  };
+
+  // 1. 不展开「账户与杠杆」，页面直接展示常驻「当前持仓情况 · 跨所全仓统一账户」及残腿一键平衡面板
+  assert.equal(await page.locator('.cx-setup').count(), 0);
+  const posPanel = page.locator('.cx-positions-panel');
+  await posPanel.getByText('当前持仓情况 · 跨所全仓统一账户').waitFor();
+  await posPanel.getByText('残腿 100 股').waitFor();
+  await posPanel.getByText('+2 USDT').first().waitFor();
+  await posPanel.getByText('7.5').waitFor();
+  await page.locator('.cx-progress').getByText('待补对冲', { exact: true }).waitFor();
+  // 运行中时一键平衡禁用并提示先暂停
+  assert.ok(await button('预览一键平衡').isDisabled());
+  await posPanel.getByText(/请先暂停或停止当前任务后再一键平衡/).waitFor();
+  await layout(page, '1280-positions-balance');
+
+  // 2. 暂停后可切换「只减平掉多余腿（推荐）」/「补齐缺失腿（新开仓）」并执行一键平衡
+  await button('暂停').click();
+  await confirm('确认暂停');
+  await page.locator('.cx-progress').getByText('已暂停', { exact: true }).waitFor();
+  assert.ok(await button('继续等价差补对冲').isEnabled());
+  assert.ok(await button('预览一键平衡').isEnabled());
+
+  // 切到「补齐缺失腿」预览后再切回默认「只减平掉多余腿」执行平仓平衡
+  await button('补齐缺失腿（新开仓）').click();
+  await button('预览一键平衡').click();
+  await posPanel.locator('.cx-preview').getByText(/补齐缺失腿：Binance 卖 100 股/).waitFor();
+  await button('只减平掉多余腿（推荐）').click();
+  await posPanel.locator('.cx-preview').waitFor({ state: 'hidden' });
+  await page.getByLabel('平衡滑点上限').fill('15');
+  await button('预览一键平衡').click();
+  await posPanel.locator('.cx-preview').getByText(/只减平掉多余腿：Gate 卖 100 股（只减 · 限价 FOK）/).waitFor();
+
+  await page.setViewportSize(mobile);
+  await layout(page, '390-positions-balance');
+
+  flags.skipHedge = false;
+  flags.positionDetails = undefined;
+  await button('确认一键平衡').click();
+  await page.getByRole('dialog').getByRole('heading', { name: '确认双腿一键平衡' }).waitFor();
+  await confirm('确认发送一键平衡委托');
+  await refresh();
+  assert.deepEqual(positions, { GATE: '0', BINANCE: '0', OKX: '0' });
+  await posPanel.getByText('空仓（0 股）').waitFor();
+  assert.equal(await posPanel.locator('.cx-balance').count(), 0);
+  await layout(page, '390-positions-balanced');
 });

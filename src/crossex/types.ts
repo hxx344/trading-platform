@@ -31,14 +31,29 @@ export interface Trade {
   text?: string; orderId?: string;
   fee?: string; feeCoin?: string; feeRate?: string; role?: 'MAKER' | 'TAKER';
 }
+export interface PositionDetail {
+  qty: string;
+  entryPrice?: string;
+  markPrice?: string;
+  notional?: string;
+  unrealizedPnl?: string;
+  unrealizedPnlRate?: string;
+  initialMargin?: string;
+  maintenanceMargin?: string;
+  liqPrice?: string;
+}
 export interface Account {
   uid: string;
   at: number;
   equity: string;
   initialMargin: string;
+  maintenanceMargin?: string;
+  initialMarginRate?: string;
+  maintenanceMarginRate?: string;
   available: string;
   leverage: Record<Venue, string>;
   positions: Record<Venue, string>;
+  positionDetails?: Partial<Record<Venue, PositionDetail>>;
   positionVersion?: string;
   positionMaxLeverage?: Partial<Record<Venue, string | null>>;
   openOrders: Order[];
@@ -99,6 +114,39 @@ export interface Preview {
   pricing: Pricing;
   account: Account;
 }
+export interface PendingHedge {
+  batchId: string;
+  gateFilled: string;
+  gateAvgPrice: string;
+  hedgedQty: string;
+  startedAt: number;
+  attempts: number;
+  consecutiveRejects: number;
+  lastKind?: 'spread' | 'rejected' | 'partial' | 'local-veto';
+  lastReason?: string;
+}
+export type BalanceStrategy = 'reduce' | 'hedge';
+export interface BalancePreview {
+  previewId: string;
+  expiresAt: number;
+  revision: number;
+  strategy: BalanceStrategy;
+  venue: Venue;
+  side: 'BUY' | 'SELL';
+  qty: string;
+  reduceOnly: boolean;
+  tif: 'FOK';
+  limitPrice: string;
+  worstPrice: string;
+  slippageBps: string;
+  estimatedNotional: string;
+  requiredMargin: string | null;
+  residualSide: 'long' | 'short';
+  residualVenue: Venue;
+  shortVenue: ShortVenue;
+  residualQty: string;
+  account: Account;
+}
 export interface Job {
   id: string;
   plan: Plan;
@@ -112,6 +160,7 @@ export interface Job {
   validUntil: number;
   updatedAt: number;
   pending: Intent | null;
+  pendingHedge?: PendingHedge | null;
   ioc?: Intent | null;
   makerFilled?: string;
   stopRequested?: boolean;
@@ -148,4 +197,4 @@ export interface State {
   notice: string | null;
 }
 export interface Receipt { message: string; jobId?: string }
-export type Control = 'pause' | 'resume' | 'stop' | 'reconcile' | 'handoff' | 'archive-missing';
+export type Control = 'pause' | 'resume' | 'resume-hedge' | 'stop' | 'reconcile' | 'handoff' | 'archive-missing';

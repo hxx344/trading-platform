@@ -266,7 +266,7 @@ function matchSameQty(
   action: 'open' | 'close',
   gateLegs: InternalLeg[],
   shortLegs: InternalLeg[],
-  linked = false,
+  linked?: 'rpi' | 'fok',
 ): { pairs: PairedExecution[]; unmatched: LegExecution[] } {
   if (!gateLegs.length) return { pairs: [], unmatched: shortLegs.map(leg => toPublicLeg(leg, 'unpaired')) };
   if (!shortLegs.length) return { pairs: [], unmatched: gateLegs.map(leg => toPublicLeg(leg, 'unpaired')) };
@@ -346,7 +346,7 @@ function matchSameQty(
       : null;
 
     return {
-      ...(linked ? { mode: 'rpi' as const } : {}),
+      ...(linked === 'rpi' ? { mode: 'rpi' as const } : {}),
       id: `${action}:${gate.key}:${short.key}`,
       action,
       shortVenue: short.venue as ShortVenue,
@@ -405,32 +405,45 @@ function matchAction(
   return { pairs, unmatched };
 }
 
-// A maker and its increment hedges share an opaque batch id. Keep these rows out of
-// time-based pairing even when the bounded order history contains only one side.
-const rpiPrefix = /^koru-[ri]-/;
+// Linked batch orders (RPI + IOC and Dual-FOK first + delayed/sliced hedges) share an opaque batch id.
+// One-click balance orders (koru-br-/koru-bh-) are standalone repair legs excluded from time-based guess pairing.
+const linkedPrefix = /^koru-[rifh]-/;
+const balancePrefix = /^koru-b[rh]-/;
 function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<string>): PairedExecution | undefined {
   const makers = group.filter(l => l.venue === 'GATE');
   const hedges = group.filter(l => l.venue !== 'GATE');
   if (makers.length !== 1 || !hedges.length || group.some(l => l.incomplete || !l.orderId || live.has(l.orderId))) return;
   const gate = makers[0], first = hedges[0], closing = gate.side === 'SELL';
-  const id = gate.text?.match(/^koru-r-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/)?.[1];
-  if (!id || gate.reduceOnly !== closing || orders.get(gate.orderId!)?.tif !== 'RPI' ||
-      new Set(hedges.map(h => h.text)).size !== hedges.length ||
-      hedges.some(h => h.venue !== first.venue || h.side === gate.side || h.reduceOnly !== closing ||
-        orders.get(h.orderId!)?.tif !== 'IOC' || !h.text?.startsWith('koru-i-' + id + '-') ||
-        !/^[0-9a-f]{16}$/.test(h.text.slice(44)))) return;
+  const rpiId = gate.text?.match(/^koru-r-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/)?.[1];
+  const fokId = gate.text?.match(/^koru-f-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/)?.[1];
+  const id = rpiId ?? fokId;
+  const isRpi = Boolean(rpiId);
+  if (!id || gate.reduceOnly !== closing || new Set(hedges.map(h => h.text)).size !== hedges.length) return;
+  if (isRpi) {
+    if (orders.get(gate.orderId!)?.tif !== 'RPI' ||
+        hedges.some(h => h.venue !== first.venue || h.side === gate.side || h.reduceOnly !== closing ||
+          orders.get(h.orderId!)?.tif !== 'IOC' || !h.text?.startsWith('koru-i-' + id + '-') ||
+          !/^[0-9a-f]{16}$/.test(h.text.slice(44)))) return;
+  } else {
+    const gateTif = orders.get(gate.orderId!)?.tif ?? 'FOK';
+    if (gateTif !== 'FOK' ||
+        hedges.some(h => h.venue !== first.venue || h.side === gate.side || h.reduceOnly !== closing ||
+          (orders.get(h.orderId!)?.tif ?? 'FOK') !== 'FOK' || !h.text?.startsWith('koru-h-' + id + '-') ||
+          !/^[0-9a-f]{16}$/.test(h.text.slice(44)))) return;
+  }
   const qty = hedges.reduce((n, h) => n.plus(h.qtyDec), new D(0));
   if (!qty.eq(gate.qtyDec)) return;
   const value = hedges.reduce((n, h) => n.plus(h.notionalDec), new D(0));
+  const hedgePrefix = isRpi ? 'koru-i-' : 'koru-h-';
   const short: InternalLeg = hedges.length === 1 ? first : {
-    ...first, key: 'ioc:' + id, text: 'koru-i-' + id, orderId: undefined,
+    ...first, key: (isRpi ? 'ioc:' : 'hedge:') + id, text: hedgePrefix + id, orderId: undefined,
     qty: qty.toFixed(), qtyDec: qty, notional: value.toFixed(), notionalDec: value,
     vwap: value.div(qty).toDecimalPlaces(12).toFixed(), fee: combineFeeSummaries(hedges.map(h => h.fee)),
     fillCount: hedges.reduce((n, h) => n + h.fillCount, 0),
     at: Math.max(...hedges.map(h => h.at)), earliestAt: Math.min(...hedges.map(h => h.earliestAt)),
     source: hedges.every(h => h.source === 'trades') ? 'trades' : 'order',
   };
-  return matchSameQty(closing ? 'close' : 'open', [gate], [short], true).pairs[0];
+  return matchSameQty(closing ? 'close' : 'open', [gate], [short], isRpi ? 'rpi' : 'fok').pairs[0];
 }
 
 export function analyzeCrossExHistory(
@@ -498,7 +511,7 @@ export function analyzeCrossExHistory(
       orderFills.set(order.id, list);
       const filled = safeDec(order.filled);
       if (order.venue !== trade.venue || order.side !== trade.side || !filled || filled.lte(0) ||
-          (trade.text && trade.text !== order.text && (rpiPrefix.test(trade.text) || rpiPrefix.test(order.text)))) {
+          (trade.text && trade.text !== order.text && (linkedPrefix.test(trade.text) || linkedPrefix.test(order.text) || balancePrefix.test(trade.text) || balancePrefix.test(order.text)))) {
         orderInconsistent.add(order.id);
       }
       continue;
@@ -842,12 +855,12 @@ export function analyzeCrossExHistory(
   }
 
   const hasRpi = opts.rpiJob || [...uniqueOrders, ...opts.openOrders ?? []].some(o =>
-    o.tif === 'RPI' || o.tif === 'IOC' || rpiPrefix.test(o.text)) ||
-    uniqueTrades.some(t => rpiPrefix.test(t.text ?? ''));
+    o.tif === 'RPI' || o.tif === 'IOC' || linkedPrefix.test(o.text) || balancePrefix.test(o.text)) ||
+    uniqueTrades.some(t => linkedPrefix.test(t.text ?? '') || balancePrefix.test(t.text ?? ''));
   for (const [key, fills] of orphanGroups) {
     const first = fills[0];
     const uniform = fills.every(f => f.venue === first.venue && f.side === first.side &&
-      (!rpiPrefix.test(f.text ?? '') || f.text === first.text));
+      (!(linkedPrefix.test(f.text ?? '') || balancePrefix.test(f.text ?? '')) || f.text === first.text));
     const summed = sumFills(fills);
     if (!summed) continue;
     const rawFee = summarizeEntries(fills);
@@ -898,7 +911,11 @@ export function analyzeCrossExHistory(
 
   for (const leg of legs) {
     const tif = leg.orderId ? orderById.get(leg.orderId)?.tif : undefined;
-    if (rpiPrefix.test(leg.text ?? '') || tif === 'RPI' || tif === 'IOC') {
+    if (balancePrefix.test(leg.text ?? '')) {
+      unmatched.push(toPublicLeg(leg, leg.reason ?? 'unpaired'));
+      continue;
+    }
+    if (linkedPrefix.test(leg.text ?? '') || tif === 'RPI' || tif === 'IOC') {
       const key = leg.text?.slice(7, 43) ?? '';
       const group = groups.get(key) ?? [];
       group.push(leg);

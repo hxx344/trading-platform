@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import { RPI_DUST_MS, RPI_TTL_MS, type ShortVenue, type State } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
-import { Account, History, PendingLeverage, Progress } from './CrossExAccount.tsx';
+import { Account, History, PendingLeverage, Positions, Progress } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
 import { availableToClose, type Draft, num, previewLimits, summary, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
@@ -127,6 +127,7 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
     {state.accountError && <Callout tone="error">{state.accountError}</Callout>}
     <PendingLeverage vm={vm} state={state} />
     {state.job && <Progress vm={vm} job={state.job} state={state} />}
+    {state.configured && <Positions vm={vm} state={state} />}
     {settings && <Account key={state.sessionScope + ':' + state.bindingVersion} vm={vm} state={state} />}
     <div className="cx-grid">
       <Quotes key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}

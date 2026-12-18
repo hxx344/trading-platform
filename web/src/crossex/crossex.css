@@ -1,5 +1,5 @@
 /* CrossEx KORU，沿用平台分屏交易终端与共用面板，按需加载。 */
-.cx-desk,.cx-grid,.cx-desk fieldset,.cx-preview,.cx-config,.cx-metrics,.cx-positions,.cx-two{
+.cx-desk,.cx-grid,.cx-desk fieldset,.cx-preview,.cx-config,.cx-metrics,.cx-positions,.cx-two,.cx-balance,.cx-balance-form{
   display:grid;gap:var(--space-md);min-width:0
 }
 .cx-desk{grid-template-columns:minmax(0,1fr);overflow-wrap:anywhere}
@@ -23,7 +23,7 @@
 .cx-metric small{font-size:.6875rem;color:var(--text-secondary)}
 .cx-summary .cx-metric strong{font-size:1.125rem}
 .cx-history-trades{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-md);min-width:0}
-.cx-history-metrics{border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.cx-history-metrics,.cx-positions-metrics{border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
 .cx-subhead{margin-top:var(--space-xs)}
 .cx-cell-note{display:block;font-size:.6875rem;color:var(--text-secondary);font-weight:400}
 .cx-up,.cx-metric strong.cx-up,.cx-desk table.data td.cx-up{color:var(--emerald)}
@@ -68,6 +68,10 @@
 .cx-preview>b{color:var(--warning)}
 .cx-desk .data td{white-space:nowrap}
 .cx-desk .data td:last-child{white-space:normal;min-width:120px}
+.cx-desk .cx-pos-table td:last-child{white-space:nowrap;min-width:0}
+.cx-positions-panel .panel-body{display:grid;gap:var(--space-md);min-width:0}
+.cx-balance{padding:var(--space-md);border:1px solid var(--warning-border);border-radius:var(--radius-sm);background:var(--surface-1);scroll-margin-top:var(--topbar-height)}
+.cx-balance-form{grid-template-columns:minmax(0,220px) auto;align-items:end;justify-content:start}
 @media(max-width:1200px){
   .cx-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
   .cx-quotes>.cx-two{grid-template-columns:minmax(0,1fr)}
@@ -77,7 +81,7 @@
   .cx-quotes>.cx-two{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media(max-width:700px){
-  .cx-config,.cx-positions{grid-template-columns:minmax(0,1fr)}
+  .cx-config,.cx-positions,.cx-balance-form{grid-template-columns:minmax(0,1fr)}
   .cx-quotes>.cx-two{grid-template-columns:minmax(0,1fr)}
   .cx-desk input,.cx-desk select{font-size:1rem;height:40px}
   .cx-desk .button,.cx-seg button{min-height:38px}

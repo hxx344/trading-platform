@@ -4,7 +4,7 @@ import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { classify, createClient, evidenceRows, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
+import { classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { capturePush, privateReads, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
@@ -1083,4 +1083,71 @@ test('CrossEx credentials are isolated, bounded, atomically replaced, revocable 
   assert.throws(() => readCredentials(dir), (e: Error) => !e.message.includes(creds.secret));
   saveCredentials(dir, null);
   assert.equal(readCredentials(dir), null);
+});
+
+test('CrossEx FOK refusal whitelist classifies fatal vs liquidity rejections without leaking secrets, and parseAccount reads unified margin & fail-soft positionDetails', async () => {
+  const secretMsg = { label: 'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR', message: creds.secret };
+  await assert.rejects(
+    fixture({ orders: Response.json(secretMsg, { status: 422 }) }, () => {}, '19').client.place(intent),
+    (e: Error) => e instanceof OrderRejected && e.message.includes('可用保证金不足') && !e.message.includes(creds.secret),
+  );
+  const fokRow = {
+    ...order, state: 'REJECT', executed_qty: '0', executed_avg_price: '0',
+    reason: JSON.stringify({ label: 'TRADE_ORDER_FOK_NOT_FILLED', message: creds.secret }),
+  };
+  const parsedFok = await missingFixture({ [detailPath]: fokRow }).client.lookup(intent);
+  assert.equal(parsedFok?.rejection, '目标价位流动性不足，FOK/IOC 未成交');
+  assert.equal(isFatalOrderRejection(parsedFok?.rejection), false);
+  assert.equal(JSON.stringify(parsedFok).includes(creds.secret), false);
+
+  const fatalRow = {
+    ...order, state: 'FAIL', executed_qty: '0', executed_avg_price: '0',
+    reason: JSON.stringify({ label: 'TRADE_EXCEED_MAX_NOTIONAL', message: creds.secret }),
+  };
+  const parsedFatal = await missingFixture({ [detailPath]: fatalRow }).client.lookup(intent);
+  assert.equal(parsedFatal?.rejection, '超出合约名义额或风险档位上限，委托已拒绝');
+  assert.equal(isFatalOrderRejection(parsedFatal?.rejection), true);
+  assert.equal(isFatalOrderRejection(undefined), false);
+
+  const unknownRow = {
+    ...order, state: 'REJECT', executed_qty: '0', executed_avg_price: '0',
+    reason: 'RAW_UNKNOWN_' + creds.secret,
+  };
+  const parsedUnknown = await missingFixture({ [detailPath]: unknownRow }).client.lookup(intent);
+  assert.equal(parsedUnknown?.rejection, undefined);
+  assert.equal(JSON.stringify(parsedUnknown).includes(creds.secret), false);
+
+  // Unified cross-margin account fields + fail-soft positionDetails (good values parsed, bad/zero liq_price ignored)
+  const enrichedPositions = [
+    {
+      ...position,
+      entry_price: '6.237',
+      mark_price: '6.245',
+      position_value: '626.3735',
+      upnl: '0.8024',
+      upnl_rate: '0.032',
+      initial_margin: '25.0549',
+      maintenance_margin: '6.2637',
+      liq_price: '4.12',
+    },
+    {
+      symbol: binance, position_side: 'SHORT', position_qty: '100.3',
+      entry_price: '6.240', mark_price: '6.246', position_value: '-626.4738',
+      upnl: '-0.6018', liq_price: '0', initial_margin: 'not-a-number',
+    },
+  ];
+  const acct = await fixture({ positions: enrichedPositions, open_orders: [] }, undefined, '19').client.account();
+  assert.equal(acct.maintenanceMargin, '16250');
+  assert.equal(acct.initialMarginRate, '2.272727');
+  assert.equal(acct.maintenanceMarginRate, '6.15');
+  assert.deepEqual(acct.positionDetails?.GATE, {
+    qty: '100.3', entryPrice: '6.237', markPrice: '6.245', notional: '626.3735',
+    unrealizedPnl: '0.8024', unrealizedPnlRate: '0.032',
+    initialMargin: '25.0549', maintenanceMargin: '6.2637', liqPrice: '4.12',
+  });
+  assert.deepEqual(acct.positionDetails?.BINANCE, {
+    qty: '-100.3', entryPrice: '6.24', markPrice: '6.246', notional: '626.4738',
+    unrealizedPnl: '-0.6018',
+  });
+  assert.equal(acct.positionDetails?.OKX, undefined);
 });

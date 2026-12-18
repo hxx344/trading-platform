@@ -5,14 +5,14 @@ import { holdAccountLocks } from '../live/setup.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import { createClient, OrderRejected } from './client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
-import { absentAfter, executeBatch, markRestart, reconcile, transition, verifyHandoff, verifyMissing, verifyLeverage, verifyReconcile, type Runtime } from './execution.ts';
+import { absentAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyMissing, verifyLeverage, verifyReconcile, type Runtime } from './execution.ts';
 import { privateReads, rememberEvidence } from './evidence.ts';
-import { active, D, isFlat, matched, parsePlan, requireCurrent, requireLeverageReady, requirePlan } from './guards.ts';
-import { conflict, digest, openLedger, venues, type Command, type Ledger } from './ledger.ts';
+import { active, D, isFlat, matched, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
+import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
-import { leverageCheck, pricePlan } from './pricing.ts';
+import { leverageCheck, priceBalance, pricePlan } from './pricing.ts';
 import { recoverRpi } from './rpi.ts';
-import type { Account, Credentials, Preview, Receipt, ShortVenue, State, Venue } from './types.ts';
+import type { Account, BalancePreview, Credentials, Intent, Preview, Receipt, ShortVenue, State, Venue } from './types.ts';
 
 const fingerprint = ({ key, secret }: Credentials) => digest(JSON.stringify([key, secret]));
 const sessionScope = (subject: string) => digest('crossex:page:' + subject);
@@ -21,6 +21,7 @@ const reason = (error: unknown) => error instanceof Error && /^(CrossEx|请先�
 const options = {
   setup: ['credentials', 'bindingVersion'], leverage: ['venue', 'leverage', 'uid', 'expectedLeverage'],
   'settle-leverage': ['pendingRequestId', 'uid', 'observed'], start: ['previewId'], control: ['jobId', 'action'],
+  balance: ['previewId'],
 };
 export type Operation = keyof typeof options;
 export interface CrossExL205CheckInput {
@@ -85,9 +86,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   let stopping = false, working = false, commanding: Command | undefined, context: RunContext | undefined;
   let commandDone: (() => void) | undefined;
   const previews = new Map<string, { subject: string; revision: number; view: Preview }>();
+  const balancePreviews = new Map<string, { subject: string; revision: number; view: BalancePreview }>();
   let automaticCheck = book.state.inBatch, halted = false;
   const blocked = () => halted || book.blocked;
-  let nextCheck = 0;
+  let nextCheck = 0, nextHedgeAt = 0, consecutiveQuoteErrors = 0;
   type StateSnapshot = {
     quotes: State['market'];
     account: State['account'];
@@ -173,9 +175,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     await ready;
     const revision = book.revision;
     const { binding, bindingVersion } = book.state;
-    const mustHistory = Boolean(book.state.inBatch || book.state.job?.pending || book.state.job?.status === 'review');
+    const hasPendingOrder = Boolean(book.state.job?.pending || book.state.job?.ioc);
+    const mustHistory = Boolean(hasPendingOrder || book.state.job?.status === 'review');
     const loadHistory = (opts.history ?? true) || mustHistory;
-    const coalesce = !book.state.inBatch && !book.state.job?.pending;
+    const coalesce = !hasPendingOrder;
     async function fetchSnapshot(): Promise<StateSnapshot> {
       let accountError: string | null = null, historyError: string | null = null, historyLoaded = false;
       let orders: State['orders'] = [], trades: State['trades'] = [];
@@ -299,6 +302,72 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     return view;
   }
 
+  async function balancePreview(raw: unknown, subject: string): Promise<BalancePreview> {
+    await ready;
+    if (blocked() || commanding || working) throw conflict('请先等待当前操作或恢复账本');
+    const body = exactSecretKeys(raw, ['strategy', 'slippageBps'], ['short']);
+    const strategy = parseBalanceStrategy(body.strategy);
+    const slippageBps = parseSlippageBps(body.slippageBps);
+    const fallbackShort = body.short !== undefined ? parseShort(body.short) : undefined;
+    const revision = book.revision, s = book.state;
+    if (!s.job) throw conflict('未找到对应任务记录，请刷新核对');
+    if (s.job.status === 'running') throw conflict('任务正在运行中，请先暂停或停止后再一键平衡');
+    if (s.job.pending || s.job.ioc) throw conflict('存在未决委托，请先核对订单与持仓');
+    if (strategy === 'hedge' && s.leverage) throw conflict('杠杆变更结果待核对，暂不能开仓补齐');
+    const localInfo = residualInfo(s.owned, s.job.plan.short ?? fallbackShort);
+    if (localInfo.kind === 'abnormal') throw conflict(localInfo.reason);
+    if (localInfo.kind === 'matched') throw conflict('两腿持仓已平衡，无需操作');
+    const orderSpec = strategy === 'reduce' ? localInfo.reduceOrder : localInfo.hedgeOrder;
+    const readTarget = async () => {
+      if (market.readQuote) {
+        return await market.readQuote(orderSpec.venue, { fresh: true, capacity: !orderSpec.reduceOnly, funding: false });
+      }
+      const snap = await market.read(localInfo.shortVenue, true);
+      return orderSpec.venue === 'GATE' ? snap.gate : snap.short;
+    };
+    const [targetQuote, account] = await Promise.all([readTarget(), client().account()]);
+    if (book.revision !== revision || commanding || working) throw conflict('账户或任务有变更，请重新预览');
+    const info = requireBalanceReady(book.state, account, now(), strategy, fallbackShort);
+    const spec = strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
+    if (spec.venue !== orderSpec.venue) throw conflict('残腿方向已变化，请重新预览');
+    const bp = priceBalance(targetQuote, {
+      strategy, side: spec.side, reduceOnly: spec.reduceOnly, qty: info.residualQty,
+      slippageBps, feeBps: book.state.job!.plan.feeBps,
+    }, now(), account);
+    if (bp.errors.length || !bp.qty || !bp.limitPrice || !bp.worstPrice || !bp.estimatedNotional) {
+      throw conflict(bp.errors.join('；') || '无法生成一键平衡报价');
+    }
+    if (strategy === 'hedge') {
+      const est = Number(new D(bp.estimatedNotional).toFixed(2));
+      guardL205Open(info.shortVenue, Number.isFinite(est) && est > 0 ? est : null, false);
+    }
+    const view: BalancePreview = {
+      previewId: randomUUID(),
+      expiresAt: now() + 30_000,
+      revision,
+      strategy,
+      venue: spec.venue,
+      side: spec.side,
+      qty: bp.qty,
+      reduceOnly: spec.reduceOnly,
+      tif: 'FOK',
+      limitPrice: bp.limitPrice,
+      worstPrice: bp.worstPrice,
+      slippageBps,
+      estimatedNotional: bp.estimatedNotional,
+      requiredMargin: bp.requiredMargin,
+      residualSide: info.residualSide,
+      residualVenue: info.excessVenue,
+      shortVenue: info.shortVenue,
+      residualQty: info.residualQty,
+      account,
+    };
+    for (const [id, item] of balancePreviews) if (item.subject === subject || item.view.expiresAt <= now()) balancePreviews.delete(id);
+    if (balancePreviews.size >= 32) throw conflict('预览较多，请稍后重试');
+    balancePreviews.set(view.previewId, { subject, revision, view: structuredClone(view) });
+    return view;
+  }
+
   async function refreshLeverage() {
     const pending = book.state.leverage;
     if (!pending) return;
@@ -343,7 +412,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   async function command(operation: Operation, raw: unknown, subject: string): Promise<Receipt> {
     await ready;
     const action = operation === 'control' && (raw as { action?: unknown } | null)?.action;
-    const extra = action === 'archive-missing' ? ['pendingText'] : action === 'resume' ? ['uid', 'remaining', 'revision'] : [];
+    const extra = action === 'archive-missing' ? ['pendingText']
+      : action === 'resume' ? ['uid', 'remaining', 'revision']
+        : action === 'resume-hedge' ? ['uid', 'residualQty', 'revision'] : [];
     // Keep old, flat-only commands replayable with their original digest.
     const scope = operation === 'leverage' ? ['revision', 'expectedPosition', 'positionVersion']
       : operation === 'settle-leverage' ? ['revision', 'positionVersion'] : [];
@@ -423,6 +494,43 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           automaticCheck = false;
           return receipt;
         }
+        if (action === 'resume-hedge') {
+          if (working || job.pending || job.ioc || job.stopRequested || !['paused', 'review'].includes(job.status)) {
+            throw conflict('当前状态不能继续等价差补对冲');
+          }
+          const account = await client().account();
+          requireOwned(s, account, now());
+          const inferred = inferPendingHedge(s, now());
+          if (!inferred) throw conflict('未找到可续补对冲的残腿或首腿均价记录，请使用一键平衡处理');
+          const unhedged = new D(inferred.gateFilled).minus(inferred.hedgedQty).toFixed();
+          if (body.uid !== account.uid || body.residualQty !== unhedged) {
+            throw conflict('账户或未对冲残腿股数已变化，请重新核对');
+          }
+          if (body.revision !== book.revision) throw conflict('任务状态已变化，请重新确认继续补对冲');
+          if (job.plan.action === 'open') {
+            if (s.leverage) throw conflict('杠杆变更结果待核对');
+            if (account.openBlocked) throw conflict(account.openBlocked);
+            if (!new D(job.plan.shortLeverage).eq(account.leverage[job.plan.short])) {
+              throw conflict('空腿实际杠杆已变化，请先核对杠杆或改用一键平衡');
+            }
+            guardL205Open(job.plan.short, null, false);
+          }
+          const at = now();
+          const msg = '已恢复自动等待价差补对冲（待补 ' + unhedged + ' 股，Gate 均价 ' + inferred.gateAvgPrice + '）';
+          nextHedgeAt = 0;
+          consecutiveQuoteErrors = 0;
+          const receipt = accept({ message: msg, jobId: job.id }, draft => {
+            draft.inBatch = true;
+            draft.job!.pendingHedge = { ...inferred, consecutiveRejects: 0 };
+            draft.job!.status = 'running';
+            draft.job!.message = msg;
+            draft.job!.nextAt = at;
+            draft.job!.validUntil = at + 86_400_000;
+            draft.job!.updatedAt = at;
+          });
+          automaticCheck = false;
+          return receipt;
+        }
         const resume = action === 'resume';
         if (resume ? (working || s.inBatch || job.status !== 'paused' || job.stopRequested)
           : action === 'pause' ? job.status !== 'running'
@@ -437,8 +545,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           requirePlan(s, account, job.plan, now(), job.done, job.startOwned ?? '0');
           if (job.plan.action === 'open') guardL205Open(job.plan.short, null, false);
         }
-        const status = resume ? 'running' : action === 'pause' ? 'paused' : 'stopped';
-        const message = resume ? '已恢复，将重新检查两腿' : (action === 'pause' ? '已暂停' : '已停止') + '，在途批次仍须核对';
+        const waitingHedge = Boolean(job.pendingHedge);
+        const stopWhilePendingHedge = action === 'stop' && waitingHedge;
+        const status = resume ? 'running' : action === 'pause' ? 'paused' : stopWhilePendingHedge ? 'review' : 'stopped';
+        const message = resume
+          ? '已恢复，将重新检查两腿'
+          : action === 'pause'
+            ? (waitingHedge && !job.pending && !job.ioc ? '已暂停自动补对冲，仍有残腿，可继续等价差补对冲或使用一键平衡' : '已暂停，在途批次仍须核对')
+            : (stopWhilePendingHedge ? '已停止自动补对冲，仍有残腿，请使用一键平衡或核对后处理' : '已停止，在途批次仍须核对');
         const receipt = accept({ message, jobId: job.id }, draft => {
           if (action === 'stop') draft.job!.stopRequested = true;
           transition(draft, status, message, now());
@@ -471,6 +585,99 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           if (account.uid !== s.binding.uid) throw conflict('仅可更换同一 UID 的凭据');
         }
         return await bind(account.uid, credentials);
+      }
+      if (operation === 'balance') {
+        const item = typeof body.previewId === 'string' && balancePreviews.get(body.previewId);
+        if (!item || item.subject !== subject || item.revision !== book.revision || item.view.expiresAt <= now()) {
+          throw conflict('一键平衡预览失效，请重新预览');
+        }
+        const view = item.view;
+        connected();
+        const readTarget = async () => {
+          if (market.readQuote) {
+            return await market.readQuote(view.venue, { fresh: true, capacity: !view.reduceOnly, funding: false });
+          }
+          const snap = await market.read(view.shortVenue, true);
+          return view.venue === 'GATE' ? snap.gate : snap.short;
+        };
+        const [targetQuote, account] = await Promise.all([readTarget(), client().account()]);
+        if (book.revision !== item.revision) throw conflict('账户或任务已变化，请重新预览');
+        const info = requireBalanceReady(book.state, account, now(), view.strategy, view.shortVenue);
+        const spec = view.strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
+        if (spec.venue !== view.venue || spec.side !== view.side || spec.reduceOnly !== view.reduceOnly || info.residualQty !== view.residualQty) {
+          throw conflict('残腿持仓已变化，请重新预览一键平衡');
+        }
+        const freshPricing = priceBalance(targetQuote, {
+          strategy: view.strategy, side: view.side, reduceOnly: view.reduceOnly, qty: view.residualQty,
+          slippageBps: view.slippageBps, feeBps: book.state.job!.plan.feeBps,
+        }, now(), account);
+        if (freshPricing.errors.length || freshPricing.qty !== view.qty || !freshPricing.worstPrice) {
+          throw conflict(freshPricing.errors.join('；') || '盘口条件已变化，请重新预览一键平衡');
+        }
+        const priceExceeded = view.side === 'BUY'
+          ? new D(freshPricing.worstPrice).gt(view.limitPrice)
+          : new D(freshPricing.worstPrice).lt(view.limitPrice);
+        if (priceExceeded) throw conflict('最新盘口已超出预览保护价，请重新预览一键平衡');
+        let releaseL205Quota: (() => void) | undefined;
+        if (!view.reduceOnly) {
+          const est = Number(new D(view.qty).times(view.limitPrice).toFixed(2));
+          const releaseFn = guardL205Open(view.shortVenue, Number.isFinite(est) && est > 0 ? est : null, true);
+          if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
+        }
+        const jobId = book.state.job!.id;
+        const at = now();
+        const intent: Intent = {
+          tif: 'FOK',
+          venue: view.venue,
+          side: view.side,
+          qty: view.qty,
+          price: view.limitPrice,
+          reduceOnly: view.reduceOnly,
+          text: (view.strategy === 'reduce' ? 'koru-br-' : 'koru-bh-') + randomUUID(),
+        };
+        const beforeBalance = { ...book.state.owned };
+        balancePreviews.delete(view.previewId);
+        const pendingReceipt: Receipt = { message: '一键平衡委托已受理，结果待核对', jobId };
+        let acceptedBalance = false;
+        try {
+          accept(pendingReceipt, draft => {
+            draft.inBatch = true;
+            draft.job!.pending = intent;
+            draft.pendingAt = at;
+            Object.assign(draft, emptyEvidence());
+            draft.job!.message = '核对一键平衡 ' + intent.venue + ' 委托';
+            draft.job!.updatedAt = at;
+          });
+          acceptedBalance = true;
+          const guardDispatch = () => {
+            const cur = book.state.job;
+            if (!cur || cur.id !== jobId || cur.pending?.text !== intent.text || book.revision !== item.revision + 1) {
+              throw conflict('一键平衡状态已变化，拒绝重复发单');
+            }
+            requireOwned(book.state, account, now());
+          };
+          const outcome = await executeAcceptedBalance(runtime, view, intent, beforeBalance, guardDispatch);
+          if (outcome.status === 'rejected') {
+            book.rejectAccepted(cmd.requestId, outcome.message, draft => {
+              draft.job!.pending = null;
+              draft.pendingAt = null;
+              Object.assign(draft, emptyEvidence());
+              draft.job!.message = outcome.message;
+              draft.job!.updatedAt = now();
+            });
+            accepted = undefined;
+            alreadyRecorded = true;
+            throw conflict(outcome.message);
+          }
+          if (outcome.status === 'done' && outcome.matched) {
+            automaticCheck = false;
+          }
+          return { message: outcome.message, jobId };
+        } finally {
+          if (releaseL205Quota && (!acceptedBalance || !book.state.inBatch || alreadyRecorded)) {
+            try { releaseL205Quota(); } catch { /* best effort */ }
+          }
+        }
       }
       if (active(s)) throw conflict('请先处理当前任务');
       if (operation === 'settle-leverage') {
@@ -611,8 +818,34 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       } else if (leverage && !active(book.state) && now() >= nextCheck) {
         nextCheck = now() + 30_000;
         try { await refreshLeverage(); } catch { /* Only a matching read-back clears the hold. */ }
-      } else if (job?.status === 'running' && job.nextAt !== null && job.nextAt <= now()) {
-        await executeBatch(runtime);
+      } else if (job?.status === 'running' && job.pendingHedge && !job.pending && !job.ioc) {
+        const due = Math.max(job.nextAt ?? 0, nextHedgeAt);
+        if (due <= now()) {
+          const outcome = await executeHedgeTick(runtime);
+          if (outcome.transientQuoteError) {
+            consecutiveQuoteErrors++;
+            if (consecutiveQuoteErrors >= 10) {
+              consecutiveQuoteErrors = 0;
+              nextHedgeAt = 0;
+              book.update(s => {
+                if (s.job?.pendingHedge) {
+                  s.job.pendingHedge.lastKind = 'local-veto';
+                  s.job.pendingHedge.lastReason = outcome.transientQuoteError;
+                }
+                transition(s, 'review', '等待补对冲期间连续多次盘口不可用（' + outcome.transientQuoteError + '），已转入待核对，请恢复后继续或一键平衡', now());
+              });
+            } else {
+              nextHedgeAt = now() + (outcome.retryAfterMs ?? 2000);
+            }
+          } else {
+            consecutiveQuoteErrors = 0;
+            nextHedgeAt = outcome.retryAfterMs ? now() + outcome.retryAfterMs : 0;
+          }
+        }
+      } else if (job?.status === 'running' && !job.pendingHedge && job.nextAt !== null && job.nextAt <= now()) {
+        const outcome = await executeBatch(runtime);
+        consecutiveQuoteErrors = 0;
+        nextHedgeAt = outcome.retryAfterMs ? now() + outcome.retryAfterMs : 0;
       }
     } catch {
       // The scheduler must outlive a transient SQLite failure. Fence dispatch in memory
@@ -622,7 +855,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   }
   function needsRecovery() {
     const job = book.state.job;
-    return job?.status === 'review' && job.plan.mode === 'rpi' && (job.pending || job.ioc);
+    return job?.status === 'review' && job.plan.mode === 'rpi' && (job.pending?.tif === 'RPI' || Boolean(job.ioc));
   }
   // A retired writer may still be draining when this instance acquires its lease.
   // Only reacquire the persisted UID for recovery, never switch accounts or resume.
@@ -642,8 +875,13 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const { job, leverage } = book.state;
     if (automaticCheck && job?.status === 'review') return 0;
     let delay = 60_000;
-    if (job?.status === 'running' && job.nextAt !== null) {
-      delay = Math.min(delay, Math.max(0, job.nextAt - now()));
+    if (job?.status === 'running') {
+      if (job.pendingHedge && !job.pending && !job.ioc) {
+        const due = Math.max(job.nextAt ?? 0, nextHedgeAt);
+        delay = Math.min(delay, Math.max(0, due - now()));
+      } else if (job.nextAt !== null) {
+        delay = Math.min(delay, Math.max(0, job.nextAt - now()));
+      }
     }
     if ((leverage && !active(book.state)) || needsRecovery()) {
       delay = Math.min(delay, Math.max(0, nextCheck - now()));
@@ -720,7 +958,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     };
   }
   return {
-    state, readonlyState, l205Claims, preview, command, status, seal, tick,
+    state, readonlyState, l205Claims, preview, balancePreview, command, status, seal, tick,
     busy: () => blocked() || working || commanding || active(book.state) || book.state.leverage || !isFlat(book.state.owned)
       ? ['CrossEx 有计划、未核实操作或持仓'] : [],
     async run(ctx: RunContext) {

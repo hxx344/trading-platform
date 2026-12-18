@@ -1,16 +1,23 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { OrderEvidence, OrderRejected } from './client.ts';
-import { D, isFlat, matched, requireCurrent, requireLeverageReady, requireOwned, requirePlan } from './guards.ts';
+import { isFatalOrderRejection, OrderEvidence, OrderRejected } from './client.ts';
+import { D, isFlat, matched, requireCurrent, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
-import { checkHedge, pricePlan } from './pricing.ts';
+import { planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { executeRpi, recoverRpi } from './rpi.ts';
-import type { Account, CrossExClient, Intent, Job, Order, Venue } from './types.ts';
+import type { Account, BalancePreview, CrossExClient, Intent, Job, Order, PendingHedge, Venue } from './types.ts';
 
 const samePositions = (a: Record<Venue, string>, b: Record<Venue, string>) =>
   venues.every(v => new D(a[v]).eq(b[v]));
+
+const HEDGE_POLL_MS = 2000;
+const HEDGE_BACKOFF_MS = [2000, 4000, 8000, 15_000, 30_000] as const;
+const MAX_CONSECUTIVE_REJECTS = 10;
+const DUAL_FOK_FIRST = /^koru-f-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/;
+const BALANCE_REDUCE = /^koru-br-/;
+const BALANCE_HEDGE = /^koru-bh-/;
 
 export interface Runtime {
   book: Book;
@@ -39,6 +46,52 @@ export function markRestart(book: Book, now: number) {
   }
 }
 
+export function postMatchedStatus(job: Job, owned: Record<Venue, string>): 'completed' | 'paused' | 'stopped' {
+  if (new D(job.done).eq(job.plan.qty)) return 'completed';
+  if (job.stopRequested || job.status === 'stopped') return 'stopped';
+  if (job.plan.action === 'open') {
+    const expected = new D(job.startOwned ?? '0').plus(job.done);
+    return new D(job.done).lt(job.plan.qty) && new D(owned.GATE).eq(expected) ? 'paused' : 'stopped';
+  }
+  return new D(job.done).lt(job.plan.qty) && new D(job.plan.qty).minus(job.done).lte(owned.GATE) ? 'paused' : 'stopped';
+}
+
+export function inferPendingHedge(state: Ledger, now: number): PendingHedge | null {
+  const job = state.job;
+  if (!job || job.pending || job.ioc || job.stopRequested) return null;
+  const info = residualInfo(state.owned, job.plan.short);
+  if (info.kind !== 'residual') return null;
+  const expectedSide = job.plan.action === 'open' ? 'long' : 'short';
+  if (info.residualSide !== expectedSide || info.shortVenue !== job.plan.short) return null;
+  if (job.pendingHedge && new D(job.pendingHedge.gateAvgPrice).gt(0)) {
+    const existing = job.pendingHedge;
+    const unhedged = new D(existing.gateFilled).minus(existing.hedgedQty);
+    if (unhedged.eq(info.residualQty)) return existing;
+    return {
+      ...existing,
+      gateFilled: info.residualQty,
+      hedgedQty: '0',
+      consecutiveRejects: 0,
+    };
+  }
+  const wantSide = job.plan.action === 'open' ? 'BUY' : 'SELL';
+  const wantReduce = job.plan.action === 'close';
+  const gateOrder = job.lastOrders.find(o =>
+    o.venue === 'GATE' && o.side === wantSide && o.reduceOnly === wantReduce
+    && new D(o.filled).gt(0) && o.average !== null && new D(o.average).gt(0),
+  );
+  if (!gateOrder?.average) return null;
+  return {
+    batchId: randomUUID(),
+    gateFilled: info.residualQty,
+    gateAvgPrice: gateOrder.average,
+    hedgedQty: '0',
+    startedAt: now,
+    attempts: 0,
+    consecutiveRejects: 0,
+  };
+}
+
 function recordTerminal(book: Book, order: Order, now: number) {
   book.update(s => {
     const job = s.job!;
@@ -49,9 +102,62 @@ function recordTerminal(book: Book, order: Order, now: number) {
     s.pendingAt = null;
     job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
     job.updatedAt = now;
-    if (order.venue !== 'GATE' && filled.gt(0)) {
+    const isBalanceReduce = BALANCE_REDUCE.test(order.text);
+    const isBalanceHedge = BALANCE_HEDGE.test(order.text);
+    if (isBalanceReduce || isBalanceHedge) {
+      if (filled.gt(0)) {
+        const advancesOpen = job.plan.action === 'open' && isBalanceHedge && order.venue === job.plan.short;
+        const advancesClose = job.plan.action === 'close' && isBalanceReduce && order.venue === job.plan.short;
+        if (advancesOpen || advancesClose) {
+          const nextDone = filled.plus(job.done);
+          if (nextDone.lte(job.plan.qty)) job.done = nextDone.toFixed();
+          if (job.pendingHedge) {
+            const nextHedged = new D(job.pendingHedge.hedgedQty).plus(filled);
+            job.pendingHedge.hedgedQty = nextHedged.toFixed();
+            if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(s.owned, job.plan.short)) {
+              job.batches++;
+            }
+          }
+        } else if (job.pendingHedge) {
+          const nextGate = D.max(0, new D(job.pendingHedge.gateFilled).minus(filled));
+          job.pendingHedge.gateFilled = nextGate.toFixed();
+        }
+        if (matched(s.owned, job.plan.short)) job.pendingHedge = null;
+      }
+      return;
+    }
+    if (order.venue === 'GATE') {
+      if (filled.gt(0) && filled.eq(order.qty) && order.average !== null && new D(order.average).gt(0)) {
+        const batchId = order.text.match(DUAL_FOK_FIRST)?.[1] ?? randomUUID();
+        job.pendingHedge = {
+          batchId,
+          gateFilled: order.filled,
+          gateAvgPrice: order.average,
+          hedgedQty: '0',
+          startedAt: now,
+          attempts: 0,
+          consecutiveRejects: 0,
+        };
+      }
+      return;
+    }
+    if (filled.gt(0)) {
       job.done = filled.plus(job.done).toFixed();
-      job.batches++;
+      if (job.pendingHedge) {
+        const nextHedged = new D(job.pendingHedge.hedgedQty).plus(filled);
+        job.pendingHedge.hedgedQty = nextHedged.toFixed();
+        job.pendingHedge.attempts++;
+        job.pendingHedge.consecutiveRejects = 0;
+        if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(s.owned, job.plan.short)) {
+          job.pendingHedge = null;
+          job.batches++;
+        } else {
+          job.pendingHedge.lastKind = 'partial';
+          job.pendingHedge.lastReason = '已补对冲 ' + nextHedged.toFixed() + ' / ' + job.pendingHedge.gateFilled + ' 股，继续等待剩余对冲';
+        }
+      } else {
+        job.batches++;
+      }
     }
   }, undefined, order);
 }
@@ -126,19 +232,24 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
 export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => void> {
   const { book, now } = runtime;
   const client = runtime.client();
-  if (book.state.job?.plan.mode === 'rpi') await recoverRpi(runtime);
-  else if (book.state.job?.pending) await resolvePending(runtime, client);
+  if (book.state.job?.plan.mode === 'rpi' && (book.state.job.pending?.tif === 'RPI' || book.state.job.ioc)) {
+    await recoverRpi(runtime);
+  } else if (book.state.job?.pending) {
+    await resolvePending(runtime, client);
+  }
   // Read after lookup, never settle a pending order from a position delta alone.
   const account = await client.account();
   requireCurrent(account, now());
   if (account.uid !== book.state.binding?.uid) throw conflict('账户身份不符');
   requireOwned(book.state, account, now());
-  if (!matched(book.state.owned, book.state.job!.plan.short)) throw conflict('存在残腿，请在 CrossEx 核实并人工处理至空仓后再交接');
+  if (!matched(book.state.owned, book.state.job!.plan.short)) {
+    throw conflict('存在残腿，可使用一键平衡、继续等价差补对冲，或到 CrossEx 处理至空仓后交接');
+  }
   return (s: Ledger) => {
     s.inBatch = false;
+    if (s.job) s.job.pendingHedge = null;
     if (s.job!.status === 'review') {
-      const complete = new D(s.job!.done).eq(s.job!.plan.qty);
-      transition(s, complete ? 'completed' : s.job!.stopRequested ? 'stopped' : 'paused', '两腿与委托已核实，未追加委托', now());
+      transition(s, postMatchedStatus(s.job!, s.owned), '两腿与委托已核实，未追加委托', now());
     }
   };
 }
@@ -151,7 +262,9 @@ const SETTLEMENT_DELAY = 120_000;
 
 export function absentAfter(state: Ledger) {
   const at = state.pendingAt;
-  return state.job?.status === 'review' && state.job.plan.mode !== 'rpi' && state.inBatch && state.job.pending &&
+  const pending = state.job?.pending;
+  const fokPending = pending && (state.job?.plan.mode === 'rpi' ? pending.tif === 'FOK' : (!pending.tif || pending.tif === 'FOK'));
+  return state.job?.status === 'review' && !state.job.ioc && state.inBatch && fokPending &&
     !state.pendingId && state.pendingFill === '0' && state.orderEvidence === false &&
     at !== null && Number.isSafeInteger(at) ? at + SETTLEMENT_DELAY : null;
 }
@@ -256,6 +369,7 @@ export async function verifyHandoff({ book, now, client, pause }: Runtime) {
   return (s: Ledger) => {
     s.inBatch = false;
     s.owned = flat();
+    if (s.job) s.job.pendingHedge = null;
     transition(s, 'stopped', '已人工确认外部全平，空仓复核时间 ' + first + ' / ' + second, now());
   };
 }
@@ -289,7 +403,299 @@ async function waitOwned(
   return account;
 }
 
-export async function executeBatch(runtime: Runtime) {
+export interface HedgeTickOutcome {
+  retryAfterMs?: number;
+  transientQuoteError?: string;
+}
+
+export async function executeHedgeTick(
+  runtime: Runtime,
+  opts: { immediate?: boolean; beforeGate?: Record<Venue, string>; startedAt?: number } = {},
+): Promise<HedgeTickOutcome> {
+  const { book, market, client, now } = runtime;
+  const job = book.state.job;
+  if (!job || !job.pendingHedge || job.pending || job.ioc) return {};
+  const { plan } = job, closing = plan.action === 'close';
+  const immediate = Boolean(opts.immediate);
+  if (!immediate && (job.status !== 'running' || job.stopRequested)) return {};
+  const requireWindow = () => {
+    if (!Number.isSafeInteger(job.validUntil) || now() >= job.validUntil || now() < job.validUntil - 86_400_000) {
+      throw conflict('本次授权已满 24 小时或时钟异常，已停止自动补对冲。可点击「继续等价差补对冲」重新授权，或使用一键平衡');
+    }
+  };
+  let releaseL205Quota: (() => void) | undefined;
+  try {
+    if (!immediate) requireWindow();
+    const info = residualInfo(book.state.owned, plan.short);
+    if (info.kind === 'matched') {
+      book.update(s => {
+        s.inBatch = false;
+        s.job!.pendingHedge = null;
+        if (new D(s.job!.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());
+        else if (s.job!.status === 'running') transition(s, 'running', '本批已核对，等待下一批', now());
+        else transition(s, postMatchedStatus(s.job!, s.owned), '两腿已核对，不再追加委托', now());
+      });
+      return {};
+    }
+    if (info.kind === 'abnormal' || info.shortVenue !== plan.short || info.residualSide !== (closing ? 'short' : 'long')) {
+      throw conflict(info.kind === 'abnormal' ? info.reason : '残腿方向或场所与当前任务不符');
+    }
+    const unhedged = info.residualQty;
+    const readShort = () => market.readQuote
+      ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false })
+      : market.read(plan.short, true);
+    let fresh: Awaited<ReturnType<typeof readShort>>;
+    let updated: Account;
+    const recordSpreadWait = (targetPrice: string | null): HedgeTickOutcome => {
+      const currentJob = book.state.job!;
+      if (currentJob.status !== 'running' || currentJob.stopRequested) {
+        book.update(s => transition(s, 'review', '目标价差暂未满足，且任务已暂停或停止。可继续等价差补对冲或一键平衡', now()));
+        return {};
+      }
+      const dirText = closing ? '卖价 <= ' + (targetPrice ?? '—') : '买价 >= ' + (targetPrice ?? '—');
+      const msg = '待补对冲 ' + unhedged + ' 股（Gate 均价 ' + currentJob.pendingHedge!.gateAvgPrice
+        + '），等待 ' + plan.short + ' 价差达标（' + dirText + '）后自动补对冲';
+      if (currentJob.pendingHedge!.lastKind !== 'spread' || currentJob.message !== msg) {
+        book.update(s => {
+          const cur = s.job!;
+          if (cur.pendingHedge) {
+            cur.pendingHedge.lastKind = 'spread';
+            cur.pendingHedge.lastReason = '等待价差达标（' + dirText + '）';
+          }
+          cur.message = msg;
+          cur.nextAt = now() + HEDGE_POLL_MS;
+          cur.updatedAt = now();
+        });
+      }
+      return { retryAfterMs: HEDGE_POLL_MS };
+    };
+
+    if (immediate) {
+      const started = opts.startedAt ?? now();
+      const freshAt = now();
+      [fresh, updated] = await Promise.all([readShort(), client().account()]);
+      if (opts.beforeGate) {
+        updated = await waitOwned(
+          runtime, opts.beforeGate, updated, [250, 500, 750, 1000], started + 8500,
+          async () => { if (now() - freshAt > 2000) fresh = await readShort(); },
+        );
+      }
+      requireOwned(book.state, updated, now());
+      if (now() - started >= 10_000 || now() < started) throw conflict('首腿成交后已超过即时对冲窗口');
+    } else {
+      fresh = await readShort();
+      const pre = planHedgeSlice(fresh, plan, now(), unhedged, job.pendingHedge.gateAvgPrice);
+      if (pre.quoteTransient) return { retryAfterMs: HEDGE_POLL_MS, transientQuoteError: pre.errors[0] };
+      if (pre.belowMinOrder) throw conflict(pre.errors[0]);
+      if (pre.waitForSpread) return recordSpreadWait(pre.targetPrice);
+      if (pre.errors.length) throw conflict(pre.errors[0]);
+      updated = await client().account();
+      if (book.state.job?.id !== job.id || book.state.job.status !== 'running' || book.state.job.stopRequested || book.state.job.pending) {
+        return {};
+      }
+      requireOwned(book.state, updated, now());
+    }
+
+    const slice = planHedgeSlice(fresh, plan, now(), unhedged, book.state.job!.pendingHedge!.gateAvgPrice, updated);
+    if (!immediate && slice.quoteTransient) return { retryAfterMs: HEDGE_POLL_MS, transientQuoteError: slice.errors[0] };
+    if (slice.waitForSpread) return recordSpreadWait(slice.targetPrice);
+    if (slice.errors.length || !slice.qty || !slice.limit) throw conflict(slice.errors[0] ?? '对冲条件未满足');
+
+    if (!immediate && !closing && runtime.checkL205BeforeOpen) {
+      const est = Number(new D(slice.qty).times(slice.limit).toFixed(2));
+      const releaseFn = runtime.checkL205BeforeOpen(plan, Number.isFinite(est) && est > 0 ? est : null);
+      if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
+    }
+
+    const started = opts.startedAt ?? now();
+    const guardHedge = () => {
+      const cur = book.state.job;
+      if (!cur || cur.id !== job.id || !cur.pendingHedge) throw conflict('任务或待补状态已变化');
+      if (!immediate) {
+        requireWindow();
+        if (cur.status !== 'running' || cur.stopRequested) throw conflict('任务已暂停或停止，不再补对冲');
+      } else if (now() - started >= 10_000 || now() < started) {
+        throw conflict('首腿成交后已超过即时对冲窗口');
+      }
+      requireOwned(book.state, updated, now());
+      const check = planHedgeSlice(fresh, plan, now(), unhedged, cur.pendingHedge.gateAvgPrice, updated);
+      if (check.waitForSpread) throw conflict('对冲盘口价差已变化');
+      if (check.errors.length || check.qty !== slice.qty || check.limit !== slice.limit) {
+        throw conflict(check.errors[0] ?? '对冲条件已变化');
+      }
+    };
+    guardHedge();
+    const beforeHedge = { ...book.state.owned };
+    const batchId = book.state.job!.pendingHedge!.batchId;
+    const hedge = await submit(runtime, client(guardHedge), {
+      venue: plan.short,
+      tif: 'FOK',
+      side: closing ? 'BUY' : 'SELL',
+      qty: slice.qty,
+      price: slice.limit,
+      reduceOnly: closing,
+      text: 'koru-h-' + batchId + '-' + randomBytes(8).toString('hex'),
+    });
+
+    if (new D(hedge.filled).isZero()) {
+      if (isFatalOrderRejection(hedge.rejection)) throw conflict(hedge.rejection!);
+      const cur = book.state.job!;
+      if (cur.status !== 'running' || cur.stopRequested) {
+        throw conflict('对冲委托未成交（' + (hedge.rejection ?? hedge.status) + '），且任务已暂停或停止');
+      }
+      const nextRejects = (cur.pendingHedge?.consecutiveRejects ?? 0) + 1;
+      const nextAttempts = (cur.pendingHedge?.attempts ?? 0) + 1;
+      const reasonText = hedge.rejection ?? ('对冲委托 ' + hedge.status + ' 未成交，等待价差与深度恢复');
+      if (nextRejects >= MAX_CONSECUTIVE_REJECTS) {
+        book.update(s => {
+          if (s.job?.pendingHedge) {
+            s.job.pendingHedge.attempts = nextAttempts;
+            s.job.pendingHedge.consecutiveRejects = nextRejects;
+            s.job.pendingHedge.lastKind = 'rejected';
+            s.job.pendingHedge.lastReason = reasonText;
+          }
+          transition(s, 'review', '对冲委托连续 ' + MAX_CONSECUTIVE_REJECTS + ' 次未成交（' + reasonText + '），已停止自动重试，请核对后继续或一键平衡', now());
+        });
+        return {};
+      }
+      const backoff = HEDGE_BACKOFF_MS[Math.min(nextRejects - 1, HEDGE_BACKOFF_MS.length - 1)];
+      book.update(s => {
+        const current = s.job!;
+        if (current.pendingHedge) {
+          current.pendingHedge.attempts = nextAttempts;
+          current.pendingHedge.consecutiveRejects = nextRejects;
+          current.pendingHedge.lastKind = 'rejected';
+          current.pendingHedge.lastReason = reasonText;
+        }
+        current.message = '待补对冲 ' + unhedged + ' 股（第 ' + nextAttempts + ' 次未成交：' + reasonText + '），' + Math.round(backoff / 1000) + ' 秒后重试';
+        current.nextAt = now() + backoff;
+        current.updatedAt = now();
+      });
+      return { retryAfterMs: backoff };
+    }
+
+    const postHedge = await waitOwned(
+      runtime, beforeHedge, await client().account(), [250, 500, 750], now() + 3000,
+    );
+    requireOwned(book.state, postHedge, now());
+    if (matched(book.state.owned, plan.short)) {
+      book.update(s => {
+        s.inBatch = false;
+        s.job!.pendingHedge = null;
+        if (new D(s.job!.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());
+        else if (s.job!.status === 'running') transition(s, 'running', '本批已核对，等待下一批', now());
+        else transition(s, postMatchedStatus(s.job!, s.owned), '在途批次已核对，不再追加委托', now());
+      });
+      return {};
+    }
+    const cur = book.state.job!;
+    if (cur.status !== 'running' || cur.stopRequested) {
+      book.update(s => transition(s, 'review', '已部分补对冲，仍有剩余残腿且任务已暂停或停止，请一键平衡或核对', now()));
+      return {};
+    }
+    book.update(s => {
+      s.job!.nextAt = now() + HEDGE_POLL_MS;
+      s.job!.message = '已部分补对冲，继续等待剩余残腿价差达标';
+      s.job!.updatedAt = now();
+    });
+    return { retryAfterMs: HEDGE_POLL_MS };
+  } catch (error) {
+    const reason = error instanceof ContractError ? error.message : '账户、盘口或委托暂时无法核实';
+    if (!immediate && !(error instanceof ContractError) && !book.state.job?.pending) {
+      return { retryAfterMs: HEDGE_POLL_MS, transientQuoteError: reason };
+    }
+    if (book.state.inBatch) book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
+    return {};
+  } finally {
+    if (releaseL205Quota && !book.state.inBatch) {
+      try { releaseL205Quota(); } catch { /* best effort */ }
+    }
+  }
+}
+
+export async function executeAcceptedBalance(
+  runtime: Runtime,
+  preview: BalancePreview,
+  intent: Intent,
+  beforeBalance: Record<Venue, string>,
+  guardDispatch: () => void,
+): Promise<{ status: 'rejected'; message: string } | { status: 'pending'; message: string } | { status: 'done'; matched: boolean; message: string }> {
+  const { book, now } = runtime;
+  const watch = watchEvidence(book)!;
+  const api = runtime.client(guardDispatch);
+  let id: string | undefined;
+  try {
+    id = await api.place(intent, watch);
+  } catch (error) {
+    if (book.blocked || book.state.job?.pending?.text !== intent.text) {
+      return { status: 'pending', message: '一键平衡委托状态待核对，已保留原号' };
+    }
+    if (error instanceof OrderRejected) {
+      let rejected = false;
+      try {
+        await runtime.reads.settle(intent.text, () => {
+          if (book.state.orderEvidence || book.state.pendingId) throw conflict('委托拒绝与已见证据不符，保留原号');
+          rejected = true;
+        });
+      } catch {
+        book.update(s => transition(s, 'review', '一键平衡拒绝与已见证据不符，保留原号，请核对订单与持仓', now()));
+        return { status: 'pending', message: '一键平衡拒绝与已见证据不符，保留原号' };
+      }
+      if (rejected) return { status: 'rejected', message: error.message };
+    }
+    if (error instanceof OrderEvidence) {
+      if (!error.unrelated) watch.record([{}]);
+      book.update(s => transition(s, 'review', '一键平衡受理回执无法匹配，保留原号，请核对订单与持仓', now()));
+      return { status: 'pending', message: '一键平衡受理回执无法匹配，保留原号' };
+    }
+    // Disconnected POST: fall through to resolvePending with original text.
+  }
+  if (book.blocked || book.state.job?.pending?.text !== intent.text) {
+    return { status: 'pending', message: '一键平衡受理号与已见委托不符，保留原号' };
+  }
+  if (id && watch.orderId && watch.orderId !== id) {
+    watch.record([{ conflict: true }]);
+    book.update(s => transition(s, 'review', '一键平衡受理号与已见委托不符，保留原号，请核对订单与持仓', now()));
+    return { status: 'pending', message: '一键平衡受理号与已见委托不符，保留原号' };
+  }
+  if (id) watch.record([{ orderId: id }]);
+  let order: Order;
+  try {
+    order = await resolvePending(runtime, runtime.client());
+  } catch (error) {
+    const reason = error instanceof ContractError ? error.message : '一键平衡结果未确认，请按原编号核对，未重发';
+    book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
+    return { status: 'pending', message: reason };
+  }
+  if (new D(order.filled).isZero()) {
+    const msg = '一键平衡 FOK 未成交（' + (order.rejection ?? order.status) + '），仓位无变化，可刷新后重试或调高滑点';
+    book.update(s => transition(s, 'review', msg, now()));
+    return { status: 'done', matched: false, message: msg };
+  }
+  try {
+    const post = await waitOwned(runtime, beforeBalance, await runtime.client().account(), [250, 500, 750], now() + 3000);
+    requireOwned(book.state, post, now());
+  } catch (error) {
+    const reason = error instanceof ContractError ? error.message : '一键平衡成交后持仓暂未能核实';
+    book.update(s => transition(s, 'review', reason + '。请核对订单与持仓', now()));
+    return { status: 'pending', message: reason };
+  }
+  const actionLabel = preview.strategy === 'reduce' ? '只减平仓 ' : '补齐缺失腿 ';
+  if (matched(book.state.owned, preview.shortVenue)) {
+    const msg = '双腿已一键平衡并核实持仓（' + actionLabel + order.filled + ' 股）';
+    book.update(s => {
+      s.inBatch = false;
+      s.job!.pendingHedge = null;
+      transition(s, postMatchedStatus(s.job!, s.owned), msg, now());
+    });
+    return { status: 'done', matched: true, message: msg };
+  }
+  const msg = '已执行一键平衡（' + actionLabel + order.filled + ' 股），仍有剩余残腿，可继续一键平衡';
+  book.update(s => transition(s, 'review', msg, now()));
+  return { status: 'done', matched: false, message: msg };
+}
+
+export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> {
   const { book, market, client, now } = runtime;
   const job = book.state.job!;
   const { plan } = job, closing = plan.action === 'close';
@@ -304,14 +710,14 @@ export async function executeBatch(runtime: Runtime) {
     requireWindow();
     if (book.state.inBatch || job.pending) throw conflict('上批尚未结清');
     const [snapshot, account] = await Promise.all([market.read(plan.short, true), client().account()]);
-    if (!sameJob()) return;
+    if (!sameJob()) return {};
     requireWindow();
     const base = job.startOwned ?? '0';
     requirePlan(book.state, account, plan, now(), job.done, base);
     const price = pricePlan(snapshot, plan, now(), account, job.done, base);
     if (price.waitForSpread) {
       book.update(s => transition(s, 'running', '等待最低价差，下次按间隔复查', now()));
-      return;
+      return {};
     }
     if (price.errors.length || !price.gateLimit || !price.shortLimit) throw conflict(price.errors[0] ?? '本批未取得保护价');
     if (!closing && runtime.checkL205BeforeOpen) {
@@ -332,66 +738,40 @@ export async function executeBatch(runtime: Runtime) {
         else if (current.status !== 'running') transition(s, current.status, '余单与两腿已核实，不再追加委托', now());
         else transition(s, outcome.pause ? 'paused' : 'running', outcome.message, now());
       });
-      return;
+      return {};
     }
     const started = now(), qty = price.next;
-    const text = () => 'koru-' + randomUUID();
+    const batchId = randomUUID();
     const beforeGate = { ...book.state.owned };
     const gate = await submit(runtime, client(() => {
       requireWindow();
       requirePlan(book.state, account, plan, now(), job.done, base);
       if (!sameJob() || now() >= price.expiresAt) throw conflict('首腿发送条件失效');
-    }), { venue: 'GATE', side: closing ? 'SELL' : 'BUY', qty, price: price.gateLimit, reduceOnly: closing, text: text() });
+    }), { venue: 'GATE', side: closing ? 'SELL' : 'BUY', qty, price: price.gateLimit, reduceOnly: closing, text: 'koru-f-' + batchId });
     if (new D(gate.filled).isZero()) {
       book.update(s => {
         s.inBatch = false;
-        if (s.job!.status === 'running') transition(s, 'paused', 'Gate 限价全成或撤单未成交，已暂停', now());
+        if (s.job!.status === 'running') {
+          transition(s, 'paused', gate.rejection ? 'Gate 限价 FOK 被拒：' + gate.rejection + '，已暂停' : 'Gate 限价全成或撤单未成交，已暂停', now());
+        }
       });
-      return;
+      return {};
     }
     if (!new D(gate.filled).eq(qty)) throw conflict('Gate 全成或撤单异常部分成交，请核对残腿');
 
-    // No new batches after pause/stop. Finish only the exact hedge of this confirmed Gate fill.
-    const readShort = () => market.readQuote
-      ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false })
-      : market.read(plan.short, true);
-    const freshAt = now();
-    let [fresh, updated] = await Promise.all([readShort(), client().account()]);
-    updated = await waitOwned(
-      runtime, beforeGate, updated, [250, 500, 750, 1000], started + 8500,
-      async () => { if (now() - freshAt > 2000) fresh = await readShort(); },
-    );
-    const guardHedge = () => {
-      requireOwned(book.state, updated, now());
-      if (now() - started >= 10_000 || now() < started) throw conflict('首腿成交后已超过即时对冲窗口');
-      const errors = checkHedge(fresh, plan, now(), qty, price.shortLimit!, updated);
-      if (errors.length) throw conflict(errors[0]);
-      if (!closing) {
-        if (updated.openBlocked || !new D(updated.leverage[plan.short]).eq(plan.shortLeverage)) throw conflict('空腿账户风险或杠杆已变化');
-      }
-    };
-    guardHedge();
-    const beforeHedge = { ...book.state.owned };
-    const hedge = await submit(runtime, client(guardHedge),
-      { venue: plan.short, side: closing ? 'BUY' : 'SELL', qty, price: price.shortLimit, reduceOnly: closing, text: text() });
-    if (!new D(hedge.filled).eq(qty)) throw conflict('对冲腿未足额成交，请核对残腿');
-    const postHedge = await waitOwned(
-      runtime, beforeHedge, await client().account(), [250, 500, 750], now() + 3000,
-    );
-    requireOwned(book.state, postHedge, now());
-    book.update(s => {
-      s.inBatch = false;
-      if (new D(s.job!.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());
-      else if (s.job!.status === 'running') transition(s, 'running', '本批已核对，等待下一批', now());
-      else transition(s, s.job!.status, '在途批次已核对，不再追加委托', now());
-    });
+    // No new batches after pause/stop. Finish the exact hedge of this confirmed Gate fill,
+    // or enter persisted pendingHedge wait if spread/liquidity is temporarily insufficient.
+    return await executeHedgeTick(runtime, { immediate: true, beforeGate, startedAt: started });
   } catch (error) {
     const reason = error instanceof ContractError ? error.message : '账户、盘口或委托暂时无法核实';
     if (book.state.inBatch) book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
     else if (sameJob()) book.update(s => transition(s, 'paused', reason, now()));
+    return {};
   } finally {
     if (releaseL205Quota && !book.state.inBatch) {
       try { releaseL205Quota(); } catch { /* best effort */ }
     }
   }
 }
+
+export { priceBalance };

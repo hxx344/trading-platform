@@ -1,7 +1,7 @@
 // 仅做十进制计算，页面和执行进程共用。委托保护与数量判断都不依赖格式化后的展示值。
 import Decimal from '../vendor/decimal.mjs';
 import type { Book, Market, Quote, Rule, Tier } from './market.ts';
-import type { Account, Plan, Venue } from './types.ts';
+import type { Account, BalanceStrategy, Plan, Venue } from './types.ts';
 
 export interface Trade {
   gateVwap: string; shortVwap: string; spreadBps: string; gross: string; fee: string;
@@ -167,8 +167,15 @@ function limits(result: Pricing, plan: Plan, buy: Fill, sell: Fill, buyTick: str
     buyer = requiredBuy;
     seller = requiredSell;
   } else if (seller.lt(buyer.times(ratio))) {
-    seller = D.max(minSell, up(requiredSell.minus(slack.div(2)), sellTick));
-    buyer = D.min(maxBuy, down(seller.div(ratio), buyTick));
+    if (plan.action === 'open') {
+      // 开仓第二腿（空腿）为卖方，分配 75% 价差余量降低 FOK 拒单率。
+      seller = D.max(minSell, up(requiredSell.minus(slack.times('0.75')), sellTick));
+      buyer = ratio.gt(0) ? D.min(maxBuy, down(seller.div(ratio), buyTick)) : maxBuy;
+    } else {
+      // 平仓第二腿（空腿）为买方，分配 75% 价差余量降低 FOK 拒单率。
+      buyer = ratio.gt(0) ? D.min(maxBuy, down(requiredBuy.plus(slack.div(ratio).times('0.75')), buyTick)) : maxBuy;
+      seller = D.max(minSell, up(buyer.times(ratio), sellTick));
+    }
   }
   const [longLimit, shortLimit] = plan.action === 'open' ? [buyer, seller] : [seller, buyer];
   result.gateLimit = longLimit.toFixed();
@@ -539,4 +546,246 @@ export function checkHedge(market: Market | Quote, plan: Plan, now: number, qty:
     }
   }
   return errors;
+}
+
+export interface HedgeLimitResult {
+  limit: string | null;
+  targetPrice: string | null;
+  waitForSpread: boolean;
+  error: string | null;
+}
+
+// 按 Gate 实际成交均价与最新空腿盘口重算对冲保护价，把首腿价格改善完整传递给对冲腿。
+export function hedgeLimitForFill(q: Quote, plan: Plan, gateAvgPrice: string): HedgeLimitResult {
+  if (q.venue !== plan.short || !q.rule || !q.bid || !q.ask) {
+    return { limit: null, targetPrice: null, waitForSpread: false, error: '对冲盘口或规则缺失' };
+  }
+  const gate = new D(gateAvgPrice);
+  if (!gate.isFinite() || !gate.gt(0)) {
+    return { limit: null, targetPrice: null, waitForSpread: false, error: '首腿成交均价无效' };
+  }
+  const tick = q.rule.tick, ratio = spreadRatio(plan), slip = new D(plan.slippageBps).div(10000);
+  if (plan.action === 'open') {
+    const spreadFloor = ratio.gt(0) ? up(gate.times(ratio), tick) : new D(tick);
+    const slipFloor = up(new D(q.bid).times(new D(1).minus(slip)), tick);
+    const limit = D.max(spreadFloor, slipFloor);
+    const waitForSpread = new D(q.bid).lt(spreadFloor);
+    return {
+      limit: limit.gt(0) ? limit.toFixed() : null,
+      targetPrice: spreadFloor.toFixed(),
+      waitForSpread,
+      error: !waitForSpread && !limit.gt(0) ? '无法生成有效对冲限价' : null,
+    };
+  }
+  const slipCeiling = down(new D(q.ask).times(slip.plus(1)), tick);
+  const spreadCeiling = ratio.gt(0) ? down(gate.div(ratio), tick) : slipCeiling;
+  const limit = D.min(spreadCeiling, slipCeiling);
+  const waitForSpread = !spreadCeiling.gt(0) || new D(q.ask).gt(spreadCeiling);
+  return {
+    limit: limit.gt(0) ? limit.toFixed() : null,
+    targetPrice: spreadCeiling.gt(0) ? spreadCeiling.toFixed() : null,
+    waitForSpread,
+    error: !waitForSpread && !limit.gt(0) ? '无法生成有效对冲限价' : null,
+  };
+}
+
+export interface HedgeSlicePlan {
+  waitForSpread: boolean;
+  quoteTransient: boolean;
+  belowMinOrder: boolean;
+  limit: string | null;
+  targetPrice: string | null;
+  qty: string | null;
+  availableDepth: string;
+  minOrder: string | null;
+  errors: string[];
+}
+
+// 计算双 FOK 残腿补对冲分片（防零头 FOK）：盘口足够时一次全补；深度仅覆盖部分且余量仍 >= minOrder 时分批补；
+// 价差或深度暂不足时返回 waitForSpread，不触发停机；账户保证金/杠杆/风险档/起订量失败则立即报错。
+export function planHedgeSlice(
+  market: Market | Quote,
+  plan: Plan,
+  now: number,
+  unhedgedQty: string,
+  gateAvgPrice: string,
+  account?: Account,
+): HedgeSlicePlan {
+  const q = 'short' in market ? market.short : market;
+  const opening = plan.action === 'open';
+  const fail = (errors: string[], extra: Partial<HedgeSlicePlan> = {}): HedgeSlicePlan => ({
+    waitForSpread: false, quoteTransient: false, belowMinOrder: false,
+    limit: null, targetPrice: null, qty: null, availableDepth: '0', minOrder: null,
+    errors, ...extra,
+  });
+  if (q.venue !== plan.short) return fail(['对冲场所不匹配']);
+  const qErrors = quoteErrors(q, now, opening);
+  if (!q.rule || !q.mark || !q.bid || !q.ask || qErrors.length) {
+    return fail(qErrors.length ? qErrors : ['对冲盘口或规则缺失'], { quoteTransient: true });
+  }
+  const hl = hedgeLimitForFill(q, plan, gateAvgPrice);
+  if (hl.error) return fail([hl.error], { limit: hl.limit, targetPrice: hl.targetPrice });
+  const unhedged = new D(unhedgedQty);
+  if (!unhedged.isFinite() || !unhedged.gt(0) || !unhedged.mod(q.rule.step).isZero()) {
+    return fail(['未对冲股数不符合空腿步长'], { limit: hl.limit, targetPrice: hl.targetPrice });
+  }
+  const refPrice = new D(hl.limit ?? hl.targetPrice ?? q.mark);
+  const minOrder = up(minimum(q.rule, refPrice, opening), q.rule.step);
+  if (unhedged.lt(minOrder)) {
+    return fail(
+      ['未对冲残腿 ' + unhedged.toFixed() + ' 股低于空腿最小委托量 ' + minOrder.toFixed() + ' 股，请使用一键平衡减仓处理'],
+      { limit: hl.limit, targetPrice: hl.targetPrice, minOrder: minOrder.toFixed(), belowMinOrder: true },
+    );
+  }
+  if (hl.waitForSpread || !hl.limit) {
+    return {
+      waitForSpread: true, quoteTransient: false, belowMinOrder: false,
+      limit: hl.limit, targetPrice: hl.targetPrice, qty: null,
+      availableDepth: '0', minOrder: minOrder.toFixed(), errors: [],
+    };
+  }
+  const limitDec = new D(hl.limit);
+  let depth = new D(0);
+  for (const [price, shares] of (opening ? q.bids : q.asks)) {
+    const p = new D(price);
+    if (opening ? p.lt(limitDec) : p.gt(limitDec)) continue;
+    depth = depth.plus(shares);
+  }
+  const maxSingle = D.min(unhedged, q.rule.maxLimit);
+  let candidate = down(D.min(maxSingle, depth), q.rule.step);
+  if (candidate.lt(minOrder)) {
+    return {
+      waitForSpread: true, quoteTransient: false, belowMinOrder: false,
+      limit: hl.limit, targetPrice: hl.targetPrice, qty: null,
+      availableDepth: depth.toFixed(), minOrder: minOrder.toFixed(), errors: [],
+    };
+  }
+  if (candidate.lt(unhedged)) {
+    const rem = unhedged.minus(candidate);
+    if (rem.lt(minOrder)) {
+      candidate = down(unhedged.minus(minOrder), q.rule.step);
+      if (candidate.lt(minOrder)) {
+        return {
+          waitForSpread: true, quoteTransient: false, belowMinOrder: false,
+          limit: hl.limit, targetPrice: hl.targetPrice, qty: null,
+          availableDepth: depth.toFixed(), minOrder: minOrder.toFixed(), errors: [],
+        };
+      }
+    }
+  }
+  const errors = checkHedge(q, plan, now, candidate.toFixed(), hl.limit, account);
+  if (account) {
+    if (opening && (account.openBlocked || !new D(account.leverage[plan.short]).eq(plan.shortLeverage))) {
+      if (!errors.includes('空腿账户风险或杠杆已变化')) errors.push('空腿账户风险或杠杆已变化');
+    }
+    if (!opening && new D(account.positions[plan.short]).neg().lt(candidate)) {
+      if (!errors.includes('对冲数量超出实际可平空仓')) errors.push('对冲数量超出实际可平空仓');
+    }
+  }
+  if (errors.length) {
+    return fail(errors, { limit: hl.limit, targetPrice: hl.targetPrice, availableDepth: depth.toFixed(), minOrder: minOrder.toFixed() });
+  }
+  return {
+    waitForSpread: false, quoteTransient: false, belowMinOrder: false,
+    limit: hl.limit, targetPrice: hl.targetPrice, qty: candidate.toFixed(),
+    availableDepth: depth.toFixed(), minOrder: minOrder.toFixed(), errors: [],
+  };
+}
+
+export interface BalancePricing {
+  errors: string[];
+  qty: string | null;
+  limitPrice: string | null;
+  worstPrice: string | null;
+  estimatedNotional: string | null;
+  requiredMargin: string | null;
+}
+
+export function priceBalance(
+  q: Quote,
+  opts: { strategy: BalanceStrategy; side: 'BUY' | 'SELL'; reduceOnly: boolean; qty: string; slippageBps: string; feeBps: string },
+  now: number,
+  account: Account,
+): BalancePricing {
+  const opening = !opts.reduceOnly;
+  const errors = quoteErrors(q, now, opening);
+  if (account.at > now || stale(account.at, now, 6000)) errors.push('账户现场已过期');
+  if (account.openOrders.length) errors.push('KORU 仍有挂单，请先核对');
+  const empty = (): BalancePricing => ({
+    errors, qty: null, limitPrice: null, worstPrice: null, estimatedNotional: null, requiredMargin: opening ? null : '0',
+  });
+  if (!q.rule || !q.mark || !q.bid || !q.ask || errors.length) return empty();
+  const rawQty = new D(opts.qty);
+  if (!rawQty.isFinite() || !rawQty.gt(0) || !rawQty.mod(q.rule.step).isZero()) {
+    errors.push('残腿股数不符合合约步长');
+    return empty();
+  }
+  const buying = opts.side === 'BUY';
+  const slip = new D(opts.slippageBps).div(10000);
+  const slipLimit = buying
+    ? down(new D(q.ask).times(slip.plus(1)), q.rule.tick)
+    : up(new D(q.bid).times(new D(1).minus(slip)), q.rule.tick);
+  if (!slipLimit.gt(0)) {
+    errors.push('无法按当前滑点生成有效限价');
+    return empty();
+  }
+  const minOrder = up(minimum(q.rule, slipLimit, opening), q.rule.step);
+  let qty = rawQty;
+  if (rawQty.gt(q.rule.maxLimit)) {
+    qty = down(new D(q.rule.maxLimit), q.rule.step);
+    const rem = rawQty.minus(qty);
+    if (rem.gt(0) && rem.lt(minOrder)) qty = down(rawQty.minus(minOrder), q.rule.step);
+  }
+  if (qty.lt(minOrder)) {
+    errors.push(opening
+      ? '补齐股数低于最小委托量 ' + minOrder.toFixed() + ' 股（含最低名义额），请改用只减平仓模式'
+      : '残腿股数低于合约最小委托量 ' + minOrder.toFixed() + ' 股');
+    return empty();
+  }
+  const depth = fill(buying ? q.asks : q.bids, qty);
+  if (!depth) {
+    errors.push('目标方向盘口深度不足以覆盖平衡股数');
+    return empty();
+  }
+  const worst = buying ? up(depth.last, q.rule.tick) : down(depth.last, q.rule.tick);
+  if (buying ? worst.gt(slipLimit) : worst.lt(slipLimit)) {
+    errors.push('单腿滑点上限内的深度不足，可适当调高滑点后重试');
+    return empty();
+  }
+  let requiredMargin: string | null = '0';
+  if (opts.reduceOnly) {
+    const held = q.venue === 'GATE' ? new D(account.positions.GATE) : new D(account.positions[q.venue]).neg();
+    if (held.lt(qty)) errors.push('实际可平仓位不足');
+  } else {
+    if (account.openBlocked) errors.push(account.openBlocked);
+    const held = q.venue === 'GATE' ? new D(account.positions.GATE) : new D(account.positions[q.venue]).neg();
+    const multiple = new D(account.leverage[q.venue]);
+    const tiers = account.risks[q.venue] ?? q.rule.tiers;
+    const positionMax = !held.isZero() ? account.positionMaxLeverage?.[q.venue] : undefined;
+    const worstNotional = qty.times(D.max(q.mark, buying ? q.ask : q.bid, slipLimit));
+    if (q.capacity !== null && worstNotional.gt(q.capacity)) errors.push(q.venue + ' 剩余开仓容量不足');
+    const first = tierAt(tiers, held.plus(qty).times(q.mark));
+    const last = tierAt(tiers, held.times(q.mark).plus(worstNotional));
+    if (held.lt(0) || first < 0 || last < 0 || positionMax === null
+      || (positionMax && multiple.gt(positionMax))
+      || tiers.slice(first, last + 1).some(t => multiple.gt(t.leverage))) {
+      errors.push(q.venue + ' 杠杆或委托名义额超出风险档位上限');
+    }
+    const required = requiredForLeg(q, slipLimit, qty, held, multiple, tiers, opts.feeBps);
+    if (!required) {
+      errors.push('无法核实补齐所需保证金档位');
+      requiredMargin = null;
+    } else {
+      requiredMargin = required.toFixed();
+      if (new D(account.available).lt(required)) errors.push('可用保证金不足以补齐缺失腿，请改用只减平仓模式');
+    }
+  }
+  return {
+    errors,
+    qty: qty.toFixed(),
+    limitPrice: slipLimit.toFixed(),
+    worstPrice: worst.toFixed(),
+    estimatedNotional: qty.times(slipLimit).toFixed(),
+    requiredMargin,
+  };
 }

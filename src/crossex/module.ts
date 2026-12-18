@@ -7,7 +7,7 @@ import { parseShort } from './guards.ts';
 import { createBookStream } from './books.ts';
 import type { CrossExService, Operation } from './service.ts';
 
-const operations: Operation[] = ['setup', 'leverage', 'settle-leverage', 'start', 'control'];
+const operations: Operation[] = ['setup', 'leverage', 'settle-leverage', 'start', 'control', 'balance'];
 const path = (operation: Operation) => `/api/crossex/${operation}` as const;
 
 export function crossExTradeRequests(service?: CrossExService): TradeRequestStatusReader {
@@ -62,6 +62,17 @@ export function crossExModule(service?: CrossExService, books = createBookStream
           catch (error) {
             if (error instanceof ContractError) throw error;
             throw new ContractError(409, 'preview_failed', '无法核实 CrossEx 账户或市场数据，请检查页面状态');
+          }
+        },
+      },
+      {
+        method: 'POST', path: '/api/crossex/balance-preview', timeoutMs: 20_000,
+        async handle(request) {
+          const { service, subject } = session(request);
+          try { return { status: 200, body: await service.balancePreview(await request.readJson(), subject) }; }
+          catch (error) {
+            if (error instanceof ContractError) throw error;
+            throw new ContractError(409, 'balance_preview_failed', '无法核实 CrossEx 账户或盘口数据，请检查页面状态');
           }
         },
       },

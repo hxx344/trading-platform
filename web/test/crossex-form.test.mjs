@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import {
-  availableToClose, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
+  availableToClose, balanceBarrier, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
   confirmedRefusal, confirmMode, costTone, costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal,
-  formatFee, formatFeeSummary, leverageDraft, matchedBase, ownershipError, previewLimits, refusalHint, remainingMargin,
-  resumeScope, spreadTone, STATE_PATH, summary, toClose, toPlan,
+  formatFee, formatFeeSummary, inferGateAvgPrice, leverageDraft, matchedBase, ownershipError, positionMetrics,
+  previewLimits, refusalHint, remainingMargin, residualSummary, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH,
+  summary, toClose, toPlan,
 } from '../src/crossex/crossex-form.ts';
 
 const market = {
@@ -396,7 +397,68 @@ test('已有归属配对持仓继续开仓：matchedBase、ownershipError、带�
     '两腿持仓不匹配，请核对空腿场所及残腿',
     '实际持仓与本次开仓进度不一致',
     '持仓状态已变化，请重新预览',
+    '一键平衡预览失效，请重新预览',
+    '当前状态不能继续等价差补对冲',
   ]) {
     assert.ok(refusalHint(409, 'precondition_failed', text));
   }
+});
+
+test('残腿摘要、旧版 v0.313.1 现场推断 resumeHedgeScope、一键平衡门禁与统一账户持仓统计', () => {
+  const now = 1800000000000;
+  const legacyOwned = { GATE: '175.8', BINANCE: '-174.8', OKX: '0' };
+  const res = residualSummary(legacyOwned, 'BINANCE');
+  assert.equal(res.kind, 'residual');
+  assert.equal(res.pairedQty, '174.8');
+  assert.equal(res.residualQty, '1');
+  assert.equal(res.residualSide, 'long');
+  assert.equal(res.excessVenue, 'GATE');
+  assert.equal(res.missingVenue, 'BINANCE');
+
+  const legacyJob = {
+    id: '33a02615', status: 'review', done: '23', startOwned: '151.8', pending: null,
+    plan: { ...DEFAULT_DRAFT, action: 'open', short: 'BINANCE', qty: '1000', slice: '1', gateLeverage: '25', shortLeverage: '20' },
+    lastOrders: [
+      { id: '2', venue: 'BINANCE', side: 'SELL', reduceOnly: false, qty: '1', filled: '0', average: null, status: 'REJECT' },
+      { id: '1', venue: 'GATE', side: 'BUY', reduceOnly: false, qty: '1', filled: '1', average: '6.237', status: 'FILLED' },
+    ],
+  };
+  assert.equal(inferGateAvgPrice(legacyJob), '6.237');
+
+  const account = {
+    uid: '31415', at: now, equity: '10000', available: '8000',
+    initialMargin: '2000', maintenanceMargin: '500', initialMarginRate: '5', maintenanceMarginRate: '20',
+    leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, positions: legacyOwned, openOrders: [], risks: {}, openBlocked: null,
+    positionDetails: {
+      GATE: { qty: '175.8', entryPrice: '6.237', markPrice: '6.25', notional: '1098.75', unrealizedPnl: '2.2854' },
+      BINANCE: { qty: '-174.8', entryPrice: '6.240', markPrice: '6.25', notional: '1092.5', unrealizedPnl: '-1.748' },
+    },
+  };
+  const state = {
+    configured: true, revision: 9, owned: legacyOwned, account, accountError: null, job: legacyJob,
+    market: { gate: { venue: 'GATE', mark: '6.25' }, short: { venue: 'BINANCE', mark: '6.25' } },
+  };
+  assert.deepEqual(resumeHedgeScope(state, now), { uid: '31415', residualQty: '1', revision: 9, gateAvgPrice: '6.237' });
+  assert.equal(resumeHedgeScope({ ...state, job: { ...legacyJob, stopRequested: true } }, now), null);
+  assert.equal(balanceBarrier(state, now, 'reduce'), null);
+  assert.equal(balanceBarrier(state, now, 'hedge'), null);
+  assert.match(balanceBarrier({ ...state, account: { ...account, openBlocked: '禁止开仓' } }, now, 'hedge'), /禁止开仓/);
+  assert.equal(balanceBarrier({ ...state, account: { ...account, openBlocked: '禁止开仓' } }, now, 'reduce'), null);
+  assert.match(balanceBarrier({ ...state, job: { ...legacyJob, status: 'running' } }, now, 'reduce'), /暂停或停止/);
+
+  const pm = positionMetrics(state, 'BINANCE');
+  assert.equal(pm.hasMismatch, false);
+  assert.equal(pm.imrText, '500%');
+  assert.equal(pm.mmrText, '2,000%');
+  assert.equal(pm.totalUnrealizedPnl, '0.5374');
+  assert.equal(pm.totalNotional, '2191.25');
+
+  // RPI job with explicit FOK balance pending order CAN archive-missing; without explicit FOK cannot
+  const flatAccount = { ...account, positions: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  const rpiFokState = {
+    account: flatAccount, absentAfter: now, pendingFill: '0',
+    job: { status: 'review', plan: { mode: 'rpi' }, pending: { text: 'koru-br-1', tif: 'FOK' } },
+  };
+  assert.equal(canArchiveMissing(rpiFokState, now), true);
+  assert.equal(canArchiveMissing({ ...rpiFokState, job: { ...rpiFokState.job, pending: { text: 'koru-r-1', tif: 'RPI' } } }, now), false);
 });

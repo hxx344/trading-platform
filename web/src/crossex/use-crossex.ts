@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { Control, Credentials, Job, Preview, Receipt, State, Venue } from '../../../src/crossex/types.ts';
+import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, Preview, Receipt, State, Venue } from '../../../src/crossex/types.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
@@ -11,12 +11,13 @@ import {
 import { readAccessDenied } from '../live-resource.ts';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import {
-  canArchiveMissing, canSettleLeverage, confirmedRefusal, confirmMode, DEFAULT_DRAFT, type Draft, leverageDraft,
-  matchedBase, num, ownershipError, previewLimits, refusalHint, resumeScope, STATE_PATH, summary, toPlan, VENUE,
+  balanceBarrier, canArchiveMissing, canSettleLeverage, confirmedRefusal, confirmMode, DEFAULT_DRAFT, type Draft,
+  leverageDraft, matchedBase, num, ownershipError, previewLimits, refusalHint, resumeHedgeScope, resumeScope,
+  STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
 import type { CalloutTone } from '../StateViews.tsx';
 
-type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control';
+type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance';
 type Banner = { tone: CalloutTone; text: string; untilRevisionChanges?: number };
 const errorText = (e: unknown) => e instanceof Error ? e.message : '请求失败，请核对服务状态';
 const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 'review'].includes(job.status) || !!job.pending || !!job.ioc);
@@ -62,6 +63,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const sessionScope = state?.sessionScope;
   const unavailable = retired || status !== 'ready' || stale || !validSessionScope(sessionScope);
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [balancePreview, setBalancePreview] = useState<BalancePreview | null>(null);
   const previousScope = useRef(sessionScope);
   useLayoutEffect(() => {
     if (!sessionScope || sessionScope === previousScope.current) return;
@@ -69,9 +71,18 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     revision.current++;
     setBanner(null);
     setPreview(null);
+    setBalancePreview(null);
   }, [sessionScope]);
-  useEffect(() => { setPreview(null); }, [accountId, state?.bindingVersion, state?.pendingLeverage?.requestId, job?.id, state?.revision]);
-  useEffect(() => { if (unavailable && (!loadingHistory || stale)) setPreview(null); }, [unavailable, loadingHistory, stale]);
+  useEffect(() => {
+    setPreview(null);
+    setBalancePreview(null);
+  }, [accountId, state?.bindingVersion, state?.pendingLeverage?.requestId, job?.id, state?.revision]);
+  useEffect(() => {
+    if (unavailable && (!loadingHistory || stale)) {
+      setPreview(null);
+      setBalancePreview(null);
+    }
+  }, [unavailable, loadingHistory, stale]);
 
   function edit(patch: Partial<Draft>) {
     if (lock.current || stopLock.current) return;
@@ -82,6 +93,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   // A changing mark must not resize a plan that is already waiting for confirmation.
   const livePreview = preview?.account.uid === accountId && preview?.plan.short === draft.short &&
     preview.plan.action === draft.action && (preview.plan.mode ?? 'fok') === draft.mode ? preview : null;
+  const liveBalancePreview = balancePreview?.account.uid === accountId && balancePreview?.revision === state?.revision
+    ? balancePreview : null;
   const draftBase = !account || draft.action !== 'open' ? '0'
     : livePreview ? livePreview.account.positions.GATE
       : (matchedBase(state!.owned, draft.short) ?? '0');
@@ -114,8 +127,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
                 : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
                   : draft.action === 'open' && account.openBlocked ? account.openBlocked
                     : estimate?.error ?? (estimate?.pricing?.waitForSpread ? null : estimate?.pricing?.errors[0]) ?? null;
-  const latest = useRef({ state, deny, preview: livePreview, unavailable, now, serverNow });
-  latest.current = { state, deny, preview: livePreview, unavailable, now, serverNow };
+  const latest = useRef({ state, deny, preview: livePreview, balancePreview: liveBalancePreview, unavailable, now, serverNow });
+  latest.current = { state, deny, preview: livePreview, balancePreview: liveBalancePreview, unavailable, now, serverNow };
 
   // A delayed start/resume response must not block a known job's pause/stop or repaint its newer receipt.
   async function perform(work: () => Promise<void>, stopping = false) {
@@ -141,6 +154,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (!sessionScope || latest.current.state?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
     const token = revision.current;
     setPreview(null);
+    setBalancePreview(null);
     let sent = '', hint: string | undefined;
     const send = async (requestId: string) => {
       if (latest.current.state?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
@@ -208,6 +222,58 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       throw new Error('预览已失效或行情条件变化，请重新核对');
     }
     await write('start', { previewId, ...confirmMode(plan) });
+  });
+
+  const getBalancePreview = (strategy: BalanceStrategy, slippageBps: string) => perform(async () => {
+    if (!state || !account || unavailable) return;
+    const barrier = balanceBarrier(state, serverNow(), strategy, draft.short);
+    if (barrier) throw new Error(barrier);
+    const trimmed = slippageBps.trim();
+    if (!/^\d{1,4}(?:\.\d{1,8})?$/.test(trimmed) || new Decimal(trimmed).lt(0) || new Decimal(trimmed).gt(500)) {
+      throw new Error('平衡滑点上限须为 0 至 500 bp 的有效数值');
+    }
+    const token = revision.current;
+    const response = await api<BalancePreview>('/api/crossex/balance-preview', {
+      body: { strategy, slippageBps: new Decimal(trimmed).toFixed(), short: state.job?.plan.short ?? draft.short },
+      timeoutMs: 25000,
+    });
+    if (token !== revision.current) return;
+    if (!response?.previewId || response.account.uid !== latest.current.state?.account?.uid ||
+        response.revision !== latest.current.state?.revision || !Number.isFinite(response.expiresAt)) {
+      throw new Error('一键平衡预览与当前账户或任务版本不一致，请重新预览');
+    }
+    setBalancePreview(response);
+  });
+
+  const executeBalance = () => perform(async () => {
+    const bp = liveBalancePreview;
+    if (!bp || !state || !account || unavailable) return;
+    const barrier = balanceBarrier(state, serverNow(), bp.strategy, bp.shortVenue);
+    if (barrier) {
+      setBalancePreview(null);
+      throw new Error(barrier);
+    }
+    const modeText = bp.strategy === 'reduce'
+      ? '只减平掉多余腿（推荐，不占开仓保证金）'
+      : '补齐缺失腿（新开仓，受保证金与风险档位约束）';
+    const message = [
+      'CrossEx 账户 ' + bp.account.uid + ' · KORU/USDT 双腿一键平衡',
+      '平衡方式：' + modeText,
+      '残腿：' + (bp.residualSide === 'long' ? 'Gate 多头多余 ' : VENUE[bp.shortVenue] + ' 空头多余 ') + bp.residualQty + ' 股',
+      '本次委托：' + VENUE[bp.venue] + ' ' + (bp.side === 'BUY' ? '买入' : '卖出') + ' ' + bp.qty + ' 股' + (bp.reduceOnly ? '（只减）' : '（开仓）') + ' · 限价 FOK',
+      '保护限价 ' + bp.limitPrice + ' USDT（盘口最差价 ' + bp.worstPrice + ' USDT，滑点上限 ' + bp.slippageBps + ' bp）',
+      ...(bp.requiredMargin && bp.requiredMargin !== '0'
+        ? ['预计所需保证金 ' + num(bp.requiredMargin, 2) + ' USDT（可用 ' + num(bp.account.available, 2) + ' USDT）'] : []),
+      'FOK 未全额成交会自动撤单，不留部分成交零头。请核实后确认发送实盘平衡委托。',
+    ].join('\n');
+    if (!await dialog.confirm(message, { title: '确认双腿一键平衡', confirmLabel: '确认发送一键平衡委托', tone: 'danger' })) return;
+    const current = latest.current;
+    if (current.unavailable || !current.state || current.balancePreview?.previewId !== bp.previewId ||
+        bp.expiresAt <= current.serverNow() || current.state.revision !== bp.revision) {
+      setBalancePreview(null);
+      throw new Error('一键平衡预览已失效或状态已变化，请重新预览');
+    }
+    await write('balance', { previewId: bp.previewId });
   });
 
   const setup = (credentials: Credentials | null, bindingVersion: string) => perform(async () => {
@@ -314,17 +380,27 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     }
     const resume = action === 'resume' && state ? resumeScope(state, now) : null;
     if (action === 'resume' && !resume) throw new Error('请重新核实账户和剩余数量');
-    const body = { action, jobId: job.id, ...resume };
-    const label = { pause: '暂停', resume: '继续实盘', stop: '停止任务', reconcile: '核对订单与持仓', handoff: '确认外部全平' }[action];
+    const resumeHedge = action === 'resume-hedge' && state ? resumeHedgeScope(state, now) : null;
+    if (action === 'resume-hedge' && !resumeHedge) throw new Error('请重新核实账户、残腿股数与杠杆状态');
+    const body = resume
+      ? { action, jobId: job.id, ...resume }
+      : resumeHedge
+        ? { action, jobId: job.id, uid: resumeHedge.uid, residualQty: resumeHedge.residualQty, revision: resumeHedge.revision }
+        : { action, jobId: job.id };
+    const label = {
+      pause: '暂停', resume: '继续实盘', 'resume-hedge': '继续等价差补对冲',
+      stop: '停止任务', reconcile: '核对订单与持仓', handoff: '确认外部全平',
+    }[action];
     const rpi = job.plan.mode === 'rpi';
     const what = resume ? '账户 ' + resume.uid + ' · 每腿剩余 ' + resume.remaining + ' 股。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan)
-      : action === 'handoff' ? '仅在已人工平掉三个场所全部 KORU 仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
-        : action === 'reconcile' ? (rpi ? '如本任务仍有 RPI 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
-          : '停止追加新批次。' + (rpi ? '将尝试撤销 Gate RPI 余单，撤单期间仍可能成交并触发 IOC 对冲。' : '当前批次可能继续发出对冲腿。') +
-            '已有仓位不会自动平仓。' + (action === 'pause' ? '核实后可继续。' : '此任务不能恢复。');
+      : resumeHedge ? '账户 ' + resumeHedge.uid + ' · 未对冲残腿 ' + resumeHedge.residualQty + ' 股（参考 Gate 成交均价 ' + resumeHedge.gateAvgPrice + ' USDT）。\n恢复后将按每 2 秒自动巡检 ' + VENUE[job.plan.short] + ' 盘口，待价差与深度达标后自动补对冲，有效期重新计为 24 小时。在残腿完全配平前不会开启新批次。'
+        : action === 'handoff' ? '仅在已人工平掉三个场所全部 KORU 仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
+          : action === 'reconcile' ? (rpi ? '如本任务仍有 RPI 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
+            : '停止追加新批次。' + (rpi ? '将尝试撤销 Gate RPI 余单，撤单期间仍可能成交并触发 IOC 对冲。' : '当前批次可能继续发出对冲腿。') +
+              '已有仓位不会自动平仓。' + (action === 'pause' ? '核实后可继续。' : '此任务不能恢复。');
     const confirm = (original?: string) => dialog.confirm(scopedStopQuestion(original, '任务 ' + job.id + '\n' + what), {
       title: 'CrossEx · ' + label, confirmLabel: action === 'handoff' ? '确认已全平并交接' : '确认' + label,
-      tone: action === 'resume' || action === 'stop' || action === 'handoff' ? 'danger' : 'default',
+      tone: action === 'resume' || action === 'resume-hedge' || action === 'stop' || action === 'handoff' ? 'danger' : 'default',
     });
     const same = (current: State | null) => dialog.isAlive() && current?.job?.id === job.id && current.job.status === job.status;
     if (action === 'stop' || action === 'pause') {
@@ -342,12 +418,20 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
           throw new Error('账户、任务或剩余股数已变化，请重新核对');
         }
       }
+      if (resumeHedge) {
+        const fresh = resumeHedgeScope(current.state, current.now);
+        if (current.state.bindingVersion !== state?.bindingVersion || resumeHedge.uid !== fresh?.uid ||
+            resumeHedge.residualQty !== fresh?.residualQty || resumeHedge.revision !== fresh?.revision) {
+          throw new Error('账户、任务或残腿股数已变化，请重新核对');
+        }
+      }
       await write('control', body);
     }
   }, action === 'pause' || action === 'stop');
 
   return {
     draft, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, seal,
     banner: banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision ? banner : null,
   };

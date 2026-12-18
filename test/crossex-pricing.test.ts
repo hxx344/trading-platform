@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { parsePlan } from '../src/crossex/guards.ts';
 import { createMarket, parseTiers, type Market } from '../src/crossex/market.ts';
 import {
-  checkHedge, computePricing, evaluatePricing, hedgeSize, leverageCheck, pricePlan, qtyForAmount, rpiHedgeLimit, trackRpi,
+  checkHedge, computePricing, evaluatePricing, hedgeLimitForFill, hedgeSize, leverageCheck, planHedgeSlice, priceBalance,
+  pricePlan, qtyForAmount, rpiHedgeLimit, trackRpi,
 } from '../src/crossex/pricing.ts';
 import type { Account, Plan } from '../src/crossex/types.ts';
 
@@ -937,4 +938,123 @@ test('trackRpi 在已有归属配对持仓上继续开仓校验起仓基准、�
   // 已有持仓专属杠杆上限收紧时，Gate 或 Binance 均拦截
   assert.equal(track({ ...account, positionMaxLeverage: { GATE: '5' } }), false);
   assert.equal(track({ ...account, positionMaxLeverage: { BINANCE: '5' } }), false);
+});
+
+test('双 FOK 25/75 滑点偏向对冲腿，按首腿成交均价重算对冲保护价并防零头分片', async () => {
+  const { feed, now, account } = source();
+  const market = await feed.read('BINANCE', true);
+  // 25/75 slack allocation: open Gate ask=10, Binance bid=10.02, slippage=20bp, spread=0bp
+  market.gate.ask = market.gate.asks[0][0] = '10';
+  market.short.bid = market.short.bids[0][0] = '10.02';
+  const slackPlan: Plan = { ...plan, qty: '10', slice: '10', slippageBps: '20', spreadBps: '0' };
+  const priced = pricePlan(market, slackPlan, now, null);
+  assert.deepEqual(priced.errors, []);
+  // Gate slack <= Binance slack (75% given to second/hedge leg)
+  const gateSlack = Number(priced.gateLimit!) - 10;
+  const shortSlack = 10.02 - Number(priced.shortLimit!);
+  assert.ok(shortSlack > gateSlack, `expected shortSlack (${shortSlack}) > gateSlack (${gateSlack})`);
+
+  // hedgeLimitForFill & planHedgeSlice: open Gate filled at 6.237, spread=-10bp, slippage=10bp
+  market.short.mark = '6.24';
+  market.short.bid = '6.230';
+  market.short.ask = '6.232';
+  market.short.bids = [['6.230', '5'], ['6.225', '10']];
+  market.short.asks = [['6.232', '10']];
+  const koruPlan: Plan = { ...plan, qty: '10', slice: '1', spreadBps: '-10', slippageBps: '10', gateLeverage: '25', shortLeverage: '20' };
+  const hlWait = hedgeLimitForFill(market.short, koruPlan, '6.237');
+  assert.equal(hlWait.waitForSpread, true);
+  assert.equal(hlWait.targetPrice, '6.231');
+
+  // Spread recovers: bid=6.233 >= targetPrice 6.231 -> limit=6.231
+  market.short.bid = '6.233';
+  market.short.bids = [['6.233', '10']];
+  const hlReady = hedgeLimitForFill(market.short, koruPlan, '6.237');
+  assert.equal(hlReady.waitForSpread, false);
+  assert.equal(hlReady.limit, '6.231');
+
+  // Full slice when depth sufficient
+  account.positions = { GATE: '1', BINANCE: '0', OKX: '0' };
+  const full = planHedgeSlice(market, koruPlan, now, '1', '6.237', account);
+  assert.equal(full.waitForSpread, false);
+  assert.deepEqual(full.errors, []);
+  assert.equal(full.qty, '1');
+  assert.equal(full.limit, '6.231');
+
+  // Anti-dust partial slicing: unhedged=2, minOrder=0.81 (5 USDT / 6.231), depth at >=6.231 is 1.5 -> rem 0.5 < 0.81 => shrink to 2 - 0.81 = 1.19
+  account.positions = { GATE: '2', BINANCE: '0', OKX: '0' };
+  market.short.bids = [['6.233', '1.5'], ['6.200', '10']];
+  const antiDust = planHedgeSlice(market, koruPlan, now, '2', '6.237', account);
+  assert.equal(antiDust.waitForSpread, false);
+  assert.equal(antiDust.qty, '1.19');
+
+  // Unhedged below minOrder => belowMinOrder error (no infinite wait)
+  const dust = planHedgeSlice(market, koruPlan, now, '0.5', '6.237', account);
+  assert.equal(dust.belowMinOrder, true);
+  assert.match(dust.errors[0], /最小委托量/);
+
+  // Account margin/leverage failure => immediate veto (not waitForSpread)
+  account.openBlocked = '维持保证金率不高于 100%，禁止开仓';
+  const blocked = planHedgeSlice(market, koruPlan, now, '1', '6.237', account);
+  assert.equal(blocked.waitForSpread, false);
+  assert.ok(blocked.errors.length > 0);
+  account.openBlocked = null;
+
+  // Stale quote => quoteTransient
+  market.short.at = now - 9000;
+  const transient = planHedgeSlice(market, koruPlan, now, '1', '6.237');
+  assert.equal(transient.quoteTransient, true);
+});
+
+test('priceBalance 区分只减平仓（免开仓保证金与最小名义额）与补齐缺失腿（全量风控）', async () => {
+  const { feed, now, account } = source();
+  const market = await feed.read('BINANCE', true);
+  market.gate.mark = '6.24';
+  market.gate.bid = '6.236';
+  market.gate.ask = '6.238';
+  market.gate.bids = [['6.236', '100']];
+  market.gate.asks = [['6.238', '100']];
+  market.short.mark = '6.24';
+  market.short.bid = '6.235';
+  market.short.ask = '6.237';
+  market.short.bids = [['6.235', '100']];
+  market.short.asks = [['6.237', '100']];
+
+  // Live stuck 175.8 / -174.8 scenario with low available & openBlocked: reduce succeeds on GATE SELL 1 (even 0.2 shares < 5 USDT minNotional!)
+  account.positions = { GATE: '175.8', BINANCE: '-174.8', OKX: '0' };
+  account.available = '-100';
+  account.openBlocked = '禁止开仓';
+  const reduceOk = priceBalance(market.gate, {
+    strategy: 'reduce', side: 'SELL', reduceOnly: true, qty: '1', slippageBps: '10', feeBps: '5',
+  }, now, account);
+  assert.deepEqual(reduceOk.errors, []);
+  assert.equal(reduceOk.qty, '1');
+  assert.equal(reduceOk.requiredMargin, '0');
+  assert.equal(reduceOk.limitPrice, '6.23');
+
+  // Reduce ignores Binance minNotional (0.5 shares * 6.23 < 5 USDT)
+  const reduceSmall = priceBalance(market.short, {
+    strategy: 'reduce', side: 'BUY', reduceOnly: true, qty: '0.5', slippageBps: '10', feeBps: '5',
+  }, now, account);
+  assert.deepEqual(reduceSmall.errors, []);
+
+  // Hedge enforces openBlocked, available margin, and minNotional
+  const hedgeBlocked = priceBalance(market.short, {
+    strategy: 'hedge', side: 'SELL', reduceOnly: false, qty: '1', slippageBps: '10', feeBps: '5',
+  }, now, account);
+  assert.match(hedgeBlocked.errors.join(), /禁止开仓/);
+  assert.match(hedgeBlocked.errors.join(), /可用保证金不足/);
+
+  account.openBlocked = null;
+  account.available = '10000';
+  const hedgeDust = priceBalance(market.short, {
+    strategy: 'hedge', side: 'SELL', reduceOnly: false, qty: '0.5', slippageBps: '10', feeBps: '5',
+  }, now, account);
+  assert.match(hedgeDust.errors.join(), /最小委托量/);
+
+  const hedgeOk = priceBalance(market.short, {
+    strategy: 'hedge', side: 'SELL', reduceOnly: false, qty: '1', slippageBps: '10', feeBps: '5',
+  }, now, account);
+  assert.deepEqual(hedgeOk.errors, []);
+  assert.equal(hedgeOk.qty, '1');
+  assert.ok(Number(hedgeOk.requiredMargin) > 0);
 });

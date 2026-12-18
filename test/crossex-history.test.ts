@@ -515,3 +515,29 @@ test('同币种非 USDT 正负抵消归零、活动挂单禁配对、跨所交�
   assert.equal(mismatch.unmatched[0].reason, 'inconsistent');
   assert.equal(mismatch.orderFees.get('mm1')?.complete, false);
 });
+
+test('双 FOK 延迟/分片补对冲（koru-f-/koru-h-）跨分钟按批次精确配对，一键平衡腿（koru-br-/koru-bh-）不参与时间猜测误配', () => {
+  const batchId = '11111111-2222-3333-4444-555555555555';
+  const delayed = analyzeCrossExHistory([
+    makeOrder({ id: 'df-1', text: 'koru-f-' + batchId, venue: 'GATE', side: 'BUY', qty: '10', filled: '10', average: '6.237', fee: '0.03', feeCoin: 'USDT', at: T0 }),
+    makeOrder({ id: 'df-rej', text: 'koru-h-' + batchId + '-0000000000000001', venue: 'BINANCE', side: 'SELL', status: 'REJECT', qty: '10', filled: '0', average: null, at: T0 + 1_000 }),
+    // Delayed multi-slice hedges 10 minutes later (> 60s guess window)
+    makeOrder({ id: 'df-h1', text: 'koru-h-' + batchId + '-0000000000000002', venue: 'BINANCE', side: 'SELL', qty: '6', filled: '6', average: '6.240', fee: '0.018', feeCoin: 'USDT', at: T0 + 600_000 }),
+    makeOrder({ id: 'df-h2', text: 'koru-h-' + batchId + '-0000000000000003', venue: 'BINANCE', side: 'SELL', qty: '4', filled: '4', average: '6.245', fee: '0.012', feeCoin: 'USDT', at: T0 + 605_000 }),
+  ], []);
+  assert.equal(delayed.pairs.length, 1);
+  assert.equal(delayed.pairs[0].mode, undefined);
+  assert.equal(delayed.pairs[0].qty, '10');
+  assert.equal(delayed.pairs[0].gatePrice, '6.237');
+  assert.equal(delayed.pairs[0].shortPrice, '6.242');
+  assert.equal(delayed.unmatched.length, 0);
+
+  // One-click balance legs koru-br- / koru-bh- must not guess-pair with a nearby regular order
+  const withBalance = analyzeCrossExHistory([
+    makeOrder({ id: 'b-gate', text: 'koru-f-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', venue: 'GATE', side: 'BUY', qty: '1', filled: '1', average: '6.237', fee: '0.002', feeCoin: 'USDT', at: T0 }),
+    makeOrder({ id: 'b-red', text: 'koru-br-99999999-8888-7777-6666-555555555555', venue: 'GATE', side: 'SELL', reduceOnly: true, qty: '1', filled: '1', average: '6.236', fee: '0.002', feeCoin: 'USDT', at: T0 + 5_000 }),
+    makeOrder({ id: 'b-hdg', text: 'koru-bh-99999999-8888-7777-6666-555555555556', venue: 'BINANCE', side: 'SELL', qty: '1', filled: '1', average: '6.235', fee: '0.001', feeCoin: 'USDT', at: T0 + 6_000 }),
+  ], []);
+  assert.equal(withBalance.pairs.length, 0);
+  assert.equal(withBalance.unmatched.length, 3);
+});

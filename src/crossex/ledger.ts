@@ -251,7 +251,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         if (interrupted || !evidence || evidence.pendingReads > 0 || !evidence.pendingTrades) {
           update(draft => {
             const e = slot === 'ioc' ? draft.iocEvidence ??= emptyEvidence() : draft;
-            if (draft.job?.plan.mode === 'rpi' && (interrupted || !evidence?.pendingTrades)) {
+            if (draft.job?.plan.mode === 'rpi' && (draft.job[slot]?.tif === 'RPI' || draft.job[slot]?.tif === 'IOC')
+                && (interrupted || !evidence?.pendingTrades)) {
               e.pendingIdentityConflict = true;
             }
             e.pendingTrades ??= {};

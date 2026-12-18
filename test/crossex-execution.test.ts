@@ -210,13 +210,12 @@ test('CrossEx 首腿 POST 断开且查无时保锁，恢复只记确认成交，
   assert.equal(f.orders.length, 1);
 });
 
-test('CrossEx 首腿后的风险档变化、滞后空仓、保护价不足、明确拒绝、部分成交都留痕并停止后续批次', async t => {
-  for (const reason of ['tier', 'delay', 'price', 'refused', 'partial']) {
+test('CrossEx 首腿后的风险档变化、滞后空仓、明确拒绝、部分成交都留痕并停止后续批次；价差暂不足则进入待补对冲等待并禁止开新批', async t => {
+  for (const reason of ['tier', 'delay', 'refused', 'partial']) {
     const f = await fixture(t);
     f.flags.onPlace = async () => {
       if (reason === 'tier') f.a.risks.BINANCE = [{ min: '0', max: '1000000', leverage: '5', maintenance: '0.01', deduction: '0' }];
       if (reason === 'delay') f.flags.delayed = true;
-      if (reason === 'price') f.flags.shortBid = '8';
       if (reason === 'refused') f.flags.rejectHedge = true;
     };
     if (reason === 'partial') f.flags.gateFill = '3';
@@ -230,6 +229,26 @@ test('CrossEx 首腿后的风险档变化、滞后空仓、保护价不足、明
     assert.ok(f.service.busy().length);
     if (reason === 'delay') await assert.rejects(f.control('reconcile'), /实际持仓/);
   }
+  // 价差暂不足：保持 running + pendingHedge 等待，绝不开第二批；价差恢复后自动补对冲并继续
+  const fp = await fixture(t);
+  fp.flags.onPlace = async () => { if (fp.orders.length === 1) fp.flags.shortBid = '8'; };
+  await fp.start({ qty: '30', slice: '15' });
+  await fp.tick();
+  await fp.tick(16000);
+  const waiting = await fp.read();
+  assert.equal(fp.orders.length, 1);
+  assert.equal(waiting.owned.GATE, '15');
+  assert.equal(waiting.job!.status, 'running');
+  assert.ok(waiting.job!.pendingHedge);
+  assert.equal(waiting.job!.pendingHedge!.lastKind, 'spread');
+  fp.flags.shortBid = '10.01';
+  await fp.tick(2000);
+  const hedged = await fp.read();
+  assert.equal(fp.orders.length, 2);
+  assert.equal(hedged.owned.BINANCE, '-15');
+  assert.equal(hedged.job!.pendingHedge, null);
+  assert.equal(hedged.job!.done, '15');
+  assert.equal(hedged.job!.status, 'running');
 });
 
 test('CrossEx 先看到部分成交再收到零成交撤单时，重启也不能抛弃已有证据', async t => {
@@ -971,7 +990,7 @@ test('CrossEx 仅 GET /api/crossex/state 向只读令牌提供纯本地投影（
       assert.ok('status' in reply);
       assert.equal(reply.status, 200);
       assert.equal(f.service.status('start', 'unseen', subject).state, 'rejected');
-    } else if (route.method === 'POST' && !String(route.path).endsWith('/preview')) {
+    } else if (route.method === 'POST' && !String(route.path).endsWith('/preview') && !String(route.path).endsWith('/balance-preview')) {
       await assert.rejects(async () => route.handle({ access: 'session', sessionId: subject } as ModuleRequest), /原编号/);
     }
   }
@@ -2767,4 +2786,252 @@ test('CrossEx 已有持仓继续开仓拦截异空腿、外部仓、未决杠杆
   const doneLegacy = await legacy.read();
   assert.equal(doneLegacy.job?.status, 'completed');
   assert.deepEqual(doneLegacy.owned, { GATE: '30', BINANCE: '-30', OKX: '0' });
+});
+
+test('CrossEx 对冲 FOK 拒单与价差不足自动等待补对冲：退避、零私密轮询、10次封顶、致命拒单、暂停/停止/重启与 24h 超时边界', async t => {
+  // 1. 盘口价差暂不足期间：零 account() 私有查询、零 revision 写入；价差恢复后按 koru-h- 自动补单并跑完后续批次
+  const f = await fixture(t);
+  f.flags.onPlace = async () => { if (f.orders.length === 1) f.flags.shortBid = '9.0'; };
+  await f.start({ qty: '30', slice: '15', spreadBps: '-10', slippageBps: '10' });
+  await f.tick();
+  const s1 = await f.read();
+  assert.equal(s1.job!.status, 'running');
+  assert.ok(s1.job!.pendingHedge);
+  const seenBeforeWait = f.flags.seen;
+  const revBeforeWait = s1.revision;
+  for (let i = 0; i < 4; i++) await f.tick(2000);
+  assert.equal(f.flags.seen, seenBeforeWait, '价差不足等待期间不应查询私有账户');
+  assert.equal((await f.read()).revision, revBeforeWait, '稳态等待价差不应刷写账本 revision');
+  assert.equal(f.orders.length, 1);
+  // 价差回归但首次 FOK 0-fill REJECT（非致命）-> 指数退避后第二次自动成交
+  f.flags.shortBid = '10.01';
+  let hedgeTries = 0;
+  f.flags.lookup = order => {
+    if (order.venue === 'BINANCE' && hedgeTries === 0) {
+      hedgeTries++;
+      f.a.positions.BINANCE = '0';
+      return { ...order, filled: '0', average: null, status: 'REJECT', rejection: '目标价位流动性不足，FOK/IOC 未成交' };
+    }
+    return order;
+  };
+  await f.tick(2000);
+  const afterRej = await f.read();
+  assert.equal(afterRej.job!.status, 'running');
+  assert.equal(afterRej.job!.pendingHedge!.consecutiveRejects, 1);
+  assert.equal(afterRej.job!.pendingHedge!.attempts, 1);
+  // 退避 2s 内不发单，满 2s 后发新单成交并完成剩余第 2 批
+  await f.tick(1999);
+  assert.equal(f.orders.length, 2);
+  await f.tick(1);
+  assert.equal(f.orders.length, 3);
+  assert.match(f.orders[2].text, /^koru-h-[0-9a-f-]+-[0-9a-f]{16}$/);
+  assert.equal((await f.read()).job!.pendingHedge, null);
+  assert.equal((await f.read()).job!.done, '15');
+  await f.tick(15000);
+  const finished = await f.read();
+  assert.equal(finished.job!.status, 'completed');
+  assert.deepEqual(finished.owned, { GATE: '30', BINANCE: '-30', OKX: '0' });
+
+  // 2. 致命终态拒单（如保证金不足）立即转 review，不继续退避重试
+  const fFatal = await fixture(t);
+  fFatal.flags.lookup = order => order.venue === 'BINANCE'
+    ? { ...order, filled: '0', average: null, status: 'REJECT', rejection: '可用保证金不足，委托被拒' }
+    : order;
+  fFatal.flags.onPlace = async () => { if (fFatal.orders.length === 2) fFatal.a.positions.BINANCE = '0'; };
+  await fFatal.start({ qty: '15', slice: '15' });
+  await fFatal.tick();
+  const fatalState = await fFatal.read();
+  assert.equal(fatalState.job!.status, 'review');
+  assert.match(fatalState.job!.message, /可用保证金不足/);
+  assert.ok(fatalState.job!.pendingHedge);
+
+  // 3. 连续 10 次非致命 FOK 0-fill 后封顶转 review，防止死循环
+  const fCap = await fixture(t);
+  fCap.flags.lookup = order => order.venue === 'BINANCE'
+    ? { ...order, filled: '0', average: null, status: 'REJECT', rejection: '目标价位流动性不足，FOK/IOC 未成交' }
+    : order;
+  fCap.flags.onPlace = async () => { if (fCap.orders.length >= 2) fCap.a.positions.BINANCE = '0'; };
+  await fCap.start({ qty: '15', slice: '15' });
+  await fCap.tick(); // attempt 1
+  for (let i = 0; i < 9; i++) await fCap.tick(30_000);
+  const capped = await fCap.read();
+  assert.equal(capped.job!.status, 'review');
+  assert.equal(capped.job!.pendingHedge!.consecutiveRejects, 10);
+  assert.match(capped.job!.message, /连续 10 次/);
+
+  // 4. 24 小时授权到期转 review 保留 pendingHedge；暂停、重启不自动下单；停止转 review 且禁止 resume-hedge
+  const fCtrl = await fixture(t);
+  fCtrl.flags.onPlace = async () => { if (fCtrl.orders.length === 1) fCtrl.flags.shortBid = '9.0'; };
+  await fCtrl.start({ qty: '15', slice: '15' });
+  await fCtrl.tick();
+  await fCtrl.control('pause');
+  const paused = await fCtrl.read();
+  assert.equal(paused.job!.status, 'paused');
+  assert.ok(paused.job!.pendingHedge);
+  await fCtrl.tick(60_000);
+  assert.equal(fCtrl.orders.length, 1);
+  // 恢复补对冲后测试 24h 到期
+  await fCtrl.send('control', {
+    jobId: paused.job!.id, action: 'resume-hedge', uid: '42', residualQty: '15', revision: paused.revision,
+  });
+  await fCtrl.tick(86_400_001);
+  const expired = await fCtrl.read();
+  assert.equal(expired.job!.status, 'review');
+  assert.match(expired.job!.message, /24 小时/);
+  assert.ok(expired.job!.pendingHedge);
+  // 恢复后重启必须回到 review，绝不自动补单
+  await fCtrl.send('control', {
+    jobId: expired.job!.id, action: 'resume-hedge', uid: '42', residualQty: '15', revision: expired.revision,
+  });
+  fCtrl.restart();
+  fCtrl.flags.shortBid = '10.01';
+  await fCtrl.tick(10_000);
+  assert.equal((await fCtrl.read()).job!.status, 'review');
+  assert.equal(fCtrl.orders.length, 1);
+  // 恢复后再 stop：转 review 且 stopRequested=true，禁止再 resume-hedge
+  const beforeStop = await fCtrl.read();
+  await fCtrl.send('control', {
+    jobId: beforeStop.job!.id, action: 'resume-hedge', uid: '42', residualQty: '15', revision: beforeStop.revision,
+  });
+  await fCtrl.control('stop');
+  const stopped = await fCtrl.read();
+  assert.equal(stopped.job!.status, 'review');
+  assert.equal(stopped.job!.stopRequested, true);
+  await assert.rejects(
+    fCtrl.send('control', { jobId: stopped.job!.id, action: 'resume-hedge', uid: '42', residualQty: '15', revision: stopped.revision }),
+    /不能继续等价差补对冲/,
+  );
+});
+
+test('CrossEx 旧版 v0.313.1 残腿现场（175.8 / -174.8，无 pendingHedge）支持继续等价差补对冲与双腿一键平衡（reduce 与 hedge）', async t => {
+  const seedLegacyStuck = async (f: Awaited<ReturnType<typeof fixture>>) => {
+    await f.start({ qty: '100', slice: '1', spreadBps: '-10', slippageBps: '10' });
+    f.service.close();
+    const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+    try {
+      const saved = JSON.parse(String(db.prepare('SELECT payload FROM ledger WHERE id=1').get()!.payload));
+      saved.inBatch = true;
+      saved.owned = { GATE: '175.8', BINANCE: '-174.8', OKX: '0' };
+      saved.job.status = 'review';
+      saved.job.done = '23';
+      saved.job.startOwned = '151.8';
+      saved.job.batches = 23;
+      saved.job.pending = null;
+      delete saved.job.pendingHedge;
+      saved.job.lastOrders = [
+        { id: '2', text: 'koru-old-2', venue: 'BINANCE', side: 'SELL', qty: '1', price: '10.005', reduceOnly: false, status: 'REJECT', terminal: true, filled: '0', average: null, at: f.flags.now },
+        { id: '1', text: 'koru-old-1', venue: 'GATE', side: 'BUY', qty: '1', price: '10.000', reduceOnly: false, status: 'FILLED', terminal: true, filled: '1', average: '10.000', at: f.flags.now },
+      ];
+      db.prepare('UPDATE ledger SET payload=? WHERE id=1').run(JSON.stringify(saved));
+    } finally { db.close(); }
+    f.a.positions = { GATE: '175.8', BINANCE: '-174.8', OKX: '0' };
+    f.restart();
+  };
+
+  // A. 继续等价差补对冲（自动从 lastOrders 推断 Gate 均价 10.000）-> 补齐 1 股，done 23 -> 24 并续跑
+  const fResume = await fixture(t);
+  await seedLegacyStuck(fResume);
+  const stA = await fResume.read();
+  assert.equal(stA.job!.pendingHedge, undefined);
+  await fResume.send('control', {
+    jobId: stA.job!.id, action: 'resume-hedge', uid: '42', residualQty: '1', revision: stA.revision,
+  });
+  await fResume.tick();
+  const afterA = await fResume.read();
+  assert.deepEqual(afterA.owned, { GATE: '175.8', BINANCE: '-175.8', OKX: '0' });
+  assert.equal(afterA.job!.done, '24');
+  assert.equal(afterA.job!.batches, 24);
+  assert.equal(afterA.job!.pendingHedge, null);
+  assert.equal(afterA.job!.status, 'running');
+
+  // B. 一键平衡默认只减平仓（reduce：卖 Gate 1 股 reduceOnly=true，即使账户禁止开仓/可用为负也成功）-> 174.8/-174.8，paused 可继续
+  const fRed = await fixture(t);
+  await seedLegacyStuck(fRed);
+  fRed.a.openBlocked = '禁止开仓';
+  fRed.a.available = '-10';
+  const bpRed = await fRed.service.balancePreview({ strategy: 'reduce', slippageBps: '10' }, subject);
+  assert.equal(bpRed.venue, 'GATE');
+  assert.equal(bpRed.side, 'SELL');
+  assert.equal(bpRed.qty, '1');
+  assert.equal(bpRed.reduceOnly, true);
+  const resRed = await fRed.send('balance', { previewId: bpRed.previewId }, 'bal-red-1');
+  assert.match(resRed.message, /一键平衡并核实持仓/);
+  const afterRed = await fRed.read();
+  assert.deepEqual(afterRed.owned, { GATE: '174.8', BINANCE: '-174.8', OKX: '0' });
+  assert.equal(afterRed.job!.done, '23');
+  assert.equal(afterRed.job!.status, 'paused');
+  assert.match(fRed.orders[0].text, /^koru-br-/);
+  // 同请求号重放返回缓存受理回执且不重复下单
+  await fRed.send('balance', { previewId: bpRed.previewId }, 'bal-red-1');
+  assert.equal(fRed.orders.length, 1);
+
+  // C. 一键平衡补齐缺失腿（hedge：卖 Binance 1 股 reduceOnly=false）-> 175.8/-175.8，done 23 -> 24，paused 可继续
+  const fHdg = await fixture(t);
+  await seedLegacyStuck(fHdg);
+  const bpHdg = await fHdg.service.balancePreview({ strategy: 'hedge', slippageBps: '10' }, subject);
+  assert.equal(bpHdg.venue, 'BINANCE');
+  assert.equal(bpHdg.side, 'SELL');
+  assert.equal(bpHdg.qty, '1');
+  assert.equal(bpHdg.reduceOnly, false);
+  await fHdg.send('balance', { previewId: bpHdg.previewId }, 'bal-hdg-1');
+  const afterHdg = await fHdg.read();
+  assert.deepEqual(afterHdg.owned, { GATE: '175.8', BINANCE: '-175.8', OKX: '0' });
+  assert.equal(afterHdg.job!.done, '24');
+  assert.equal(afterHdg.job!.status, 'paused');
+  assert.match(fHdg.orders[0].text, /^koru-bh-/);
+});
+
+test('CrossEx 一键平衡边界：平仓残腿、FOK 0成交可重试、同步拒绝清除 pending、失联保留原号与价格漂移拦截', async t => {
+  // 1. 平仓任务残腿（Gate 已卖 10，Binance 仍空 10）-> reduce 买平 Binance 推进 done；同步拒绝经 rejectAccepted 清理 pending
+  const f = await fixture(t);
+  await f.start({ qty: '15', slice: '15' });
+  await f.tick();
+  await f.start({ action: 'close', qty: '15', slice: '15', spreadBps: '-50' });
+  f.flags.rejectHedge = true;
+  await f.tick();
+  assert.equal((await f.read()).job!.status, 'review');
+  assert.deepEqual((await f.read()).owned, { GATE: '0', BINANCE: '-15', OKX: '0' });
+
+  // 同步拒绝 -> rejectAccepted 清除 pending，不污染账本，可继续重试
+  const bp1 = await f.service.balancePreview({ strategy: 'reduce', slippageBps: '10' }, subject);
+  assert.equal(bp1.venue, 'BINANCE');
+  assert.equal(bp1.side, 'BUY');
+  assert.equal(bp1.reduceOnly, true);
+  await assert.rejects(f.send('balance', { previewId: bp1.previewId }, 'bal-sync-rej'), /交易所拒绝/);
+  assert.equal((await f.read()).job!.pending, null);
+  assert.equal(f.service.status('balance', 'bal-sync-rej', subject).state, 'rejected');
+
+  // FOK 0-fill -> 回到 review，仓位不变，可再次预览
+  f.flags.rejectHedge = false;
+  const bp2 = await f.service.balancePreview({ strategy: 'reduce', slippageBps: '10' }, subject);
+  let zeroOnce = true;
+  f.flags.lookup = order => {
+    if (zeroOnce && order.text.startsWith('koru-br-')) {
+      zeroOnce = false;
+      f.a.positions.BINANCE = '-15';
+      return { ...order, filled: '0', average: null, status: 'CANCELLED', rejection: '目标价位流动性不足，FOK/IOC 未成交' };
+    }
+    return order;
+  };
+  const zeroRes = await f.send('balance', { previewId: bp2.previewId }, 'bal-zero-1');
+  assert.match(zeroRes.message, /FOK 未成交/);
+  assert.equal((await f.read()).job!.pending, null);
+  assert.deepEqual((await f.read()).owned, { GATE: '0', BINANCE: '-15', OKX: '0' });
+
+  // 失联 POST -> 保留 pending 原号并在 review，reconcile 后结清完成（completed）
+  const bp3 = await f.service.balancePreview({ strategy: 'reduce', slippageBps: '10' }, subject);
+  f.flags.unknown = true;
+  f.flags.missing = true;
+  const lostRes = await f.send('balance', { previewId: bp3.previewId }, 'bal-lost-1');
+  assert.match(lostRes.message, /未确认|待核对/);
+  const lostState = await f.read();
+  assert.equal(lostState.job!.status, 'review');
+  assert.ok(lostState.job!.pending?.text.startsWith('koru-br-'));
+  f.flags.unknown = false;
+  f.flags.missing = false;
+  await f.control('reconcile');
+  const settled = await f.read();
+  assert.equal(settled.job!.status, 'completed');
+  assert.equal(settled.job!.done, '15');
+  assert.deepEqual(settled.owned, flat());
 });

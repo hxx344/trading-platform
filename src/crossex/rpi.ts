@@ -351,7 +351,25 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
       }
     }
     if (!final) throw conflict('RPI 回报频率异常，已停止挂单');
-    if (!matched(book.state.owned, plan.short)) throw conflict('存在未对冲零头或残腿，请到 CrossEx 处理后核对');
+    if (!matched(book.state.owned, plan.short)) {
+      const residual = gap(book.state);
+      if (residual.gt(0) && !book.state.job?.pending && !book.state.job?.ioc) {
+        book.update(s => {
+          s.job!.pendingHedge = {
+            batchId: batch,
+            gateFilled: residual.toFixed(),
+            gateAvgPrice: final!.average ?? maker.price,
+            hedgedQty: '0',
+            startedAt: now(),
+            attempts: 0,
+            consecutiveRejects: 0,
+            lastKind: 'partial',
+            lastReason: 'RPI 存在未对冲残腿，可一键平衡或继续等价差补对冲',
+          };
+        });
+      }
+      throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
+    }
     await confirmedAccount(rt, maker, previous);
     if (final.rejection || ['FAIL', 'REJECT'].includes(final.status)) {
       return { pause: true, message: final.rejection ?? 'Gate 拒绝 RPI 挂单，请核对做市权限，未切换模式' };
@@ -366,6 +384,26 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
       if (draining) throw conflict('Gate RPI 余单未核清，请立即到 CrossEx 按原号查撤');
       try { await finishOrder(rt, 'pending', !!cancellation); }
       catch { throw conflict('Gate RPI 余单未核清，请立即到 CrossEx 按原号查撤'); }
+    }
+    if (!book.state.job?.pending && !book.state.job?.ioc && !book.blocked && !matched(book.state.owned, plan.short)) {
+      const residual = gap(book.state);
+      if (residual.gt(0)) {
+        try {
+          book.update(s => {
+            s.job!.pendingHedge = {
+              batchId: batch,
+              gateFilled: residual.toFixed(),
+              gateAvgPrice: verified?.average ?? maker.price,
+              hedgedQty: '0',
+              startedAt: now(),
+              attempts: 0,
+              consecutiveRejects: 0,
+              lastKind: 'partial',
+              lastReason: 'RPI 对冲中止留下残腿，可一键平衡或继续等价差补对冲',
+            };
+          });
+        } catch { /* preserve original error */ }
+      }
     }
     throw error;
   } finally {

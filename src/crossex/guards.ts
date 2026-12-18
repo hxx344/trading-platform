@@ -1,7 +1,7 @@
 import { exactKeys } from '../contracts.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { conflict, venues, type Ledger } from './ledger.ts';
-import type { Account, Plan, ShortVenue, Venue } from './types.ts';
+import type { Account, BalanceStrategy, Plan, ShortVenue, Venue } from './types.ts';
 
 export const D = Decimal.clone({ precision: 64 });
 export const active = (s: Ledger) => s.inBatch || !!s.job?.pending || ['running', 'review', 'paused'].includes(s.job?.status ?? '');
@@ -48,6 +48,97 @@ export function requirePlan(state: Ledger, account: Account, plan: Plan, now: nu
       throw conflict('实际杠杆已变化，请重新预览');
     }
   } else if (new D(plan.qty).minus(done).gt(state.owned.GATE)) throw conflict('超出本模块可平股数');
+}
+
+export type ResidualState =
+  | { kind: 'matched'; pairedQty: string; shortVenue: ShortVenue | null }
+  | { kind: 'abnormal'; reason: string }
+  | {
+    kind: 'residual';
+    pairedQty: string;
+    residualQty: string;
+    residualSide: 'long' | 'short';
+    excessVenue: Venue;
+    missingVenue: Venue;
+    shortVenue: ShortVenue;
+    reduceOrder: { venue: Venue; side: 'BUY' | 'SELL'; reduceOnly: true };
+    hedgeOrder: { venue: Venue; side: 'BUY' | 'SELL'; reduceOnly: false };
+  };
+
+export function residualInfo(positions: Record<Venue, string>, fallbackShort?: ShortVenue): ResidualState {
+  const gate = new D(positions.GATE);
+  const bn = new D(positions.BINANCE);
+  const okx = new D(positions.OKX);
+  if (gate.lt(0) || bn.gt(0) || okx.gt(0)) {
+    return { kind: 'abnormal', reason: '持仓方向异常，请到 CrossEx 人工核查' };
+  }
+  if (!bn.isZero() && !okx.isZero()) {
+    return { kind: 'abnormal', reason: 'Binance 与 OKX 同时持有空仓，请到 CrossEx 人工核查' };
+  }
+  const shortVenue: ShortVenue | null = !bn.isZero() ? 'BINANCE' : !okx.isZero() ? 'OKX' : (fallbackShort ?? null);
+  if (!shortVenue) {
+    if (gate.isZero()) return { kind: 'matched', pairedQty: '0', shortVenue: null };
+    return { kind: 'abnormal', reason: '缺少目标空腿场所，请先核对计划' };
+  }
+  const shortAbs = new D(positions[shortVenue]).neg();
+  const diff = gate.minus(shortAbs);
+  if (diff.isZero()) {
+    return { kind: 'matched', pairedQty: gate.toFixed(), shortVenue: gate.gt(0) ? shortVenue : null };
+  }
+  if (diff.gt(0)) {
+    return {
+      kind: 'residual',
+      pairedQty: shortAbs.toFixed(),
+      residualQty: diff.toFixed(),
+      residualSide: 'long',
+      excessVenue: 'GATE',
+      missingVenue: shortVenue,
+      shortVenue,
+      reduceOrder: { venue: 'GATE', side: 'SELL', reduceOnly: true },
+      hedgeOrder: { venue: shortVenue, side: 'SELL', reduceOnly: false },
+    };
+  }
+  return {
+    kind: 'residual',
+    pairedQty: gate.toFixed(),
+    residualQty: diff.neg().toFixed(),
+    residualSide: 'short',
+    excessVenue: shortVenue,
+    missingVenue: 'GATE',
+    shortVenue,
+    reduceOrder: { venue: shortVenue, side: 'BUY', reduceOnly: true },
+    hedgeOrder: { venue: 'GATE', side: 'BUY', reduceOnly: false },
+  };
+}
+
+export function requireBalanceReady(
+  state: Ledger,
+  account: Account,
+  now: number,
+  strategy: BalanceStrategy,
+  fallbackShort?: ShortVenue,
+) {
+  if (!state.job) throw conflict('未找到对应任务记录，请刷新核对');
+  if (state.job.status === 'running') throw conflict('任务正在运行中，请先暂停或停止后再一键平衡');
+  if (state.job.pending || state.job.ioc) throw conflict('存在未决委托，请先核对订单与持仓');
+  if (strategy === 'hedge' && state.leverage) throw conflict('杠杆变更结果待核对，暂不能开仓补齐');
+  requireOwned(state, account, now);
+  const info = residualInfo(state.owned, state.job.plan.short ?? fallbackShort);
+  if (info.kind === 'abnormal') throw conflict(info.reason);
+  if (info.kind === 'matched') throw conflict('两腿持仓已平衡，无需操作');
+  return info;
+}
+
+export function parseBalanceStrategy(raw: unknown): BalanceStrategy {
+  if (raw !== 'reduce' && raw !== 'hedge') throw conflict('平衡模式仅支持只减平仓（reduce）或补齐缺失腿（hedge）');
+  return raw;
+}
+
+export function parseSlippageBps(raw: unknown): string {
+  if (typeof raw !== 'string' || !/^\d{1,4}(?:\.\d{1,8})?$/.test(raw) || new D(raw).lt(0) || new D(raw).gt(500)) {
+    throw conflict('滑点上限须为 0 至 500 bp 的有效数值');
+  }
+  return new D(raw).toFixed();
 }
 
 export function parseShort(raw: unknown): ShortVenue {

@@ -74,6 +74,7 @@ const EXACT_LEVERAGE = new Set<string>([
 
 const EXACT_FORCE_UNWIND = new Set<string>([
   '/api/apyx/flash-loop/deloop',
+  '/api/crossex/balance',
   '/api/exdiv-arb/close',
   '/api/varlighter/commands/v1/live-close',
   '/api/varlighter/live/close',

@@ -7,7 +7,7 @@ import { gateAuthHeaders } from '../vendor/gate.mjs';
 import { validateCredentials } from './credentials.ts';
 import { parseTiers } from './market.ts';
 import { subscribePrivate } from './private-stream.ts';
-import type { Account, Credentials, CrossExClient, EvidenceWatch, Intent, Observation, Order, ReadWatch, Trade, Venue } from './types.ts';
+import type { Account, Credentials, CrossExClient, EvidenceWatch, Intent, Observation, Order, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
 const PREFIX = '/api/v4/crossex/';
@@ -93,6 +93,24 @@ function optionalDecimal(value: unknown): string | undefined {
   }
 }
 
+function optionalPositiveDecimal(value: unknown): string | undefined {
+  const parsed = optionalDecimal(value);
+  if (parsed === undefined) return undefined;
+  return new Decimal(parsed).gt(0) ? parsed : undefined;
+}
+
+function optionalNonNegDecimal(value: unknown): string | undefined {
+  const parsed = optionalDecimal(value);
+  if (parsed === undefined) return undefined;
+  return new Decimal(parsed).gte(0) ? parsed : undefined;
+}
+
+function optionalAbsDecimal(value: unknown): string | undefined {
+  const parsed = optionalDecimal(value);
+  if (parsed === undefined) return undefined;
+  return new Decimal(parsed).abs().toFixed();
+}
+
 function optionalCoin(value: unknown): string | undefined {
   if (absent(value) || typeof value !== 'string') return undefined;
   const coin = value.trim().toUpperCase();
@@ -135,18 +153,55 @@ function koru(row: Row, uid: string | undefined): Venue | undefined {
 const EXECUTION_FIELDS = ['executed_amount', 'executed_avg_price', 'last_executed_qty',
   'last_executed_amount', 'last_executed_price', 'fee'];
 
+const NON_FATAL_REJECTION = '目标价位流动性不足，FOK/IOC 未成交';
+const LIQUIDITY_LABELS = new Set([
+  'TRADE_ORDER_FOK_FAILED', 'TRADE_ORDER_FOK_NOT_FILLED', 'FOK_NOT_FILLED', 'FOK_FAILED',
+  'IOC_CANCELLED', 'TRADE_ORDER_IOC_CANCELLED', 'ORDER_FOK_NOT_FILLED', 'INSUFFICIENT_LIQUIDITY',
+]);
+const MARGIN_LABELS = new Set(['TRADE_INSUFFICIENT_AVAILABLE_ERROR', 'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR']);
+const NOTIONAL_LABELS = new Set(['TRADE_EXCEED_MAX_NOTIONAL', 'TRADE_POSITION_EXCEED_MAX_NOTIONAL_LIMIT']);
+const RULE_LABELS = new Set([
+  'TRADE_ORDER_AMOUNT_MIN_ERROR', 'TRADE_ORDER_QUANTITY_MIN_ERROR', 'TRADE_ORDER_QUANTITY_MAX_ERROR',
+  'TRADE_ORDER_LOT_SIZE_ERROR', 'TRADE_ORDER_TICK_SIZE_ERROR', 'TRADE_INVALID_ORDER_QTY',
+  'TRADE_INVALID_LIMIT_PRICE',
+]);
+const REDUCE_ONLY_LABELS = new Set([
+  'TRADE_REDUCE_ONLY_POSITION_QTY_ERROR', 'TRADE_REDUCE_ONLY_SIDE_ERROR',
+  'TRADE_REDUCE_ONLY_CANNOT_PLACE_IN_THIS_PRICE',
+]);
+const RISK_FORBIDDEN_LABELS = new Set([
+  'TRADE_DELIST_OPEN_PROHIBITED_ERROR', 'TRADE_LEVERAGE_MARGIN_OPEN_ERROR',
+  'RISK_CHECK_MARKET_FORBIDDEN', 'TRADE_NOT_SUPPORT_SYMBOLS_ERROR',
+]);
+
 // Both a synchronous refusal and an accepted request that fails at the venue can
-// carry an RPI error. Never expose the exchange's raw reason or message.
-function rpiRefusal(reason: unknown): string | undefined {
+// carry a structured error label. Never expose the exchange's raw reason or message.
+function orderRefusal(reason: unknown, tif: unknown): { message: string; fatal: boolean } | undefined {
   if (typeof reason === 'string' && reason.length <= 4096 && reason.trimStart().startsWith('{')) {
     try { reason = JSON.parse(reason); } catch { return; }
   }
-  switch (isRecord(reason) ? reason.label : reason) {
-    case 'TRADE_RPI_USER_NOT_SUPPORT': return 'CrossEx 专户未获 RPI 做市权限，委托已拒绝，未切换模式';
-    case 'TRADE_RPI_EXCHANGE_NOT_SUPPORT':
-    case 'TRADE_RPI_SYMBOL_NOT_SUPPORT': return 'CrossEx 当前场所或合约不支持 RPI，未切换模式';
-    case 'TRADE_RPI_LIMIT_ORDER_REQUIRED': return 'CrossEx 仅接受 RPI 限价委托，未切换模式';
+  const label = isRecord(reason) ? reason.label : reason;
+  if (typeof label !== 'string') return;
+  if (tif === 'RPI') {
+    switch (label) {
+      case 'TRADE_RPI_USER_NOT_SUPPORT': return { message: 'CrossEx 专户未获 RPI 做市权限，委托已拒绝，未切换模式', fatal: true };
+      case 'TRADE_RPI_EXCHANGE_NOT_SUPPORT':
+      case 'TRADE_RPI_SYMBOL_NOT_SUPPORT': return { message: 'CrossEx 当前场所或合约不支持 RPI，未切换模式', fatal: true };
+      case 'TRADE_RPI_LIMIT_ORDER_REQUIRED': return { message: 'CrossEx 仅接受 RPI 限价委托，未切换模式', fatal: true };
+    }
   }
+  if (LIQUIDITY_LABELS.has(label)) return { message: NON_FATAL_REJECTION, fatal: false };
+  if (DENIED.has(label)) return { message: 'CrossEx 鉴权或账户权限受限，委托已拒绝', fatal: true };
+  if (MARGIN_LABELS.has(label)) return { message: '可用保证金不足，委托已拒绝', fatal: true };
+  if (NOTIONAL_LABELS.has(label)) return { message: '超出合约名义额或风险档位上限，委托已拒绝', fatal: true };
+  if (RULE_LABELS.has(label)) return { message: '委托价格或数量不符合合约规则，委托已拒绝', fatal: true };
+  if (REDUCE_ONLY_LABELS.has(label)) return { message: '只减平仓数量、方向或价格不符，委托已拒绝', fatal: true };
+  if (RISK_FORBIDDEN_LABELS.has(label)) return { message: '合约或账户风控禁止开仓，委托已拒绝', fatal: true };
+  if (REFUSED.has(label)) return { message: 'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金', fatal: true };
+}
+
+export function isFatalOrderRejection(rejection?: string): boolean {
+  return Boolean(rejection && rejection !== NON_FATAL_REJECTION);
 }
 
 function parseOrder(row: Row, venue: Venue): Order {
@@ -178,7 +233,7 @@ function parseOrder(row: Row, venue: Venue): Order {
     if (fee !== undefined) feeCoin = optionalCoin(row.fee_coin);
   }
   const tif = row.time_in_force;
-  const rejection = tif === 'RPI' && (state === 'FAIL' || state === 'REJECT') ? rpiRefusal(row.reason) : undefined;
+  const rejection = (state === 'FAIL' || state === 'REJECT') ? orderRefusal(row.reason, tif)?.message : undefined;
   return {
     venue, side, text, id: id(row.order_id), qty, filled, average,
     price: amount(row.price, 'nonnegative'), reduceOnly: reduce_only === 'true',
@@ -261,7 +316,9 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   const imRate = amount(account.initial_margin_rate);
   const mmRate = amount(account.maintenance_margin_rate);
   const result: Account = {
-    at, uid: user, equity: amount(account.margin_balance), initialMargin: initial, available: amount(account.available_margin),
+    at, uid: user, equity: amount(account.margin_balance), initialMargin: initial,
+    maintenanceMargin: maintenance, initialMarginRate: imRate, maintenanceMarginRate: mmRate,
+    available: amount(account.available_margin),
     leverage: {
       GATE: amount(leverage[symbol('GATE')], 'positive'),
       BINANCE: amount(leverage[symbol('BINANCE')], 'positive'),
@@ -288,8 +345,37 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     if (qty === '0' && !absent(row.position_value)) check(amount(row.position_value) === '0');
     const side = row.position_side;
     check(side === 'NONE' || side === 'SHORT' || (side === 'LONG' && !qty.startsWith('-')));
-    result.positions[venue] = side === 'SHORT' && !qty.startsWith('-') && qty !== '0' ? `-${qty}` : qty;
+    const signedQty = side === 'SHORT' && !qty.startsWith('-') && qty !== '0' ? `-${qty}` : qty;
+    result.positions[venue] = signedQty;
     if (qty !== '0') {
+      const first = (parse: (value: unknown) => string | undefined, ...keys: string[]) => {
+        for (const key of keys) {
+          const parsed = parse(row[key]);
+          if (parsed !== undefined) return parsed;
+        }
+        return undefined;
+      };
+      const entryPrice = first(optionalPositiveDecimal, 'entry_price', 'avg_open_price', 'avg_price', 'open_price');
+      const markPrice = first(optionalPositiveDecimal, 'mark_price');
+      const notional = first(optionalAbsDecimal, 'position_value', 'notional');
+      const unrealizedPnl = first(optionalDecimal, 'upnl', 'unrealized_pnl', 'unrealised_pnl', 'pnl');
+      const unrealizedPnlRate = first(optionalDecimal, 'upnl_rate', 'roe', 'unrealized_pnl_rate');
+      const initialMargin = first(optionalNonNegDecimal, 'initial_margin', 'position_initial_margin', 'im');
+      const maintenanceMargin = first(optionalNonNegDecimal, 'maintenance_margin', 'position_maintenance_margin', 'mm');
+      const liqPrice = first(optionalPositiveDecimal, 'liq_price', 'force_close_price', 'liquidation_price');
+      const detail: PositionDetail = {
+        qty: signedQty,
+        ...(entryPrice !== undefined ? { entryPrice } : {}),
+        ...(markPrice !== undefined ? { markPrice } : {}),
+        ...(notional !== undefined ? { notional } : {}),
+        ...(unrealizedPnl !== undefined ? { unrealizedPnl } : {}),
+        ...(unrealizedPnlRate !== undefined ? { unrealizedPnlRate } : {}),
+        ...(initialMargin !== undefined ? { initialMargin } : {}),
+        ...(maintenanceMargin !== undefined ? { maintenanceMargin } : {}),
+        ...(liqPrice !== undefined ? { liqPrice } : {}),
+      };
+      result.positionDetails ??= {};
+      result.positionDetails[venue] = detail;
       const ref = typeof row.position_id === 'string' ? row.position_id : '';
       const created = typeof row.create_time === 'string' ? row.create_time : '';
       if (ref || created) identities[venue] = [ref, created];
@@ -576,8 +662,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     if ([400, 401, 403, 422].includes(reply.status) && isRecord(error) && !('order_id' in error) &&
         typeof error.label === 'string') {
       if (DENIED.has(error.label)) throw new OrderRejected('CrossEx 拒绝授权，请检查密钥、交易权限与时间');
-      const refusal = payload.time_in_force === 'RPI' && rpiRefusal(error);
-      if (refusal) throw new OrderRejected(refusal);
+      if (path === 'orders') {
+        const refusal = orderRefusal(error, payload.time_in_force);
+        if (refusal) throw new OrderRejected(refusal.message);
+      }
       if (REFUSED.has(error.label)) throw new OrderRejected(path === 'orders'
         ? 'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金'
         : 'CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金');

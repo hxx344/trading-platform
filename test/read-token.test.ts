@@ -1771,14 +1771,18 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
     pendingPositive: false, pendingConflict: false, pendingTrades: ['trade-9911'],
     owned: { GATE: '0', BINANCE: '0', OKX: '0' },
     job: {
-      id: 'j1', status: 'done', message: null, done: 1, batches: 1,
+      id: 'j1', status: 'done', message: null, done: 1, startOwned: '151.8', batches: 1,
+      pendingHedge: {
+        batchId: 'batch-secret-9988', gateFilled: '1', gateAvgPrice: '6.237', hedgedQty: '0',
+        startedAt: 1, attempts: 2, consecutiveRejects: 1, lastKind: 'spread', lastReason: '等待价差达标',
+      },
       plan: { action: 'open', short: 'GATE', qty: '10', batches: 1, batchQty: '10', limit: '50' },
       pending: { text: 't-clord-7788', leg: 'short', venue: 'GATE', symbol: 'KORU', side: 'sell', qty: '10', limit: '50', reduceOnly: false, at: 1, orderId: 'ex-ord-7788' },
-      lastOrders: [{ id: 'ex-ord-1122', text: 't-clord-1122', venue: 'GATE', symbol: 'KORU', side: 'sell', qty: '10', filled: '10', avg: '50', status: 'filled', at: 1 }],
+      lastOrders: [{ id: 'ex-ord-1122', text: 't-clord-1122', venue: 'GATE', symbol: 'KORU', side: 'sell', qty: '10', filled: '10', avg: '50', status: 'filled', at: 1, rejection: 'FOK 未能全额成交，已自动撤单' }],
     } as never,
     notice: null,
     fingerprint: PRIVATE_SECRET,
-  } as never), ['uid-998877', 'gate-ord-555', 'trade-9911', 't-clord-7788', 'ex-ord-7788', 'ex-ord-1122', 't-clord-1122']);
+  } as never), ['uid-998877', 'gate-ord-555', 'trade-9911', 't-clord-7788', 'ex-ord-7788', 'ex-ord-1122', 't-clord-1122', 'batch-secret-9988']);
 
   // 3) ExDiv: raw labels/masks dropped, order IDs masked
   CHECK('exdiv', readTokenExDivStateView({

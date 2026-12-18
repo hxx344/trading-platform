@@ -1,11 +1,11 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { analyzeCrossExHistory, type FeeSummary } from '../../../src/crossex/history.ts';
-import type { Job, Order, State, Venue } from '../../../src/crossex/types.ts';
+import type { BalanceStrategy, Job, Order, State, Venue } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
-  availableToClose, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
+  availableToClose, balanceBarrier, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
   costTone, costUnavailableText, credentialsInputError, formatDecimal, formatFee, formatFeeSummary,
-  leverageBarrier, leverageDraft, num, resumeScope, spreadTone, summary, toClose, VENUE,
+  leverageBarrier, leverageDraft, num, positionMetrics, resumeHedgeScope, resumeScope, spreadTone, summary, toClose, VENUE,
 } from './crossex-form.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
 import { stamp } from '../labels.ts';
@@ -43,22 +43,35 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
   const rpi = plan.mode === 'rpi', unsettled = !!pending || !!job.ioc;
   const locked = vm.unavailable || vm.busy;
   const review = status === 'review';
+  const waitingHedge = status === 'running' && Boolean(job.pendingHedge) && !unsettled;
   const computedRemaining = useMemo(() => computeRemainingMargin(state), [state]);
   const remaining = vm.unavailable ? null : checkRemainingMargin(computedRemaining, state, vm.now);
   const residual = new Decimal(state.owned.GATE).plus(state.owned[plan.short]);
+  const canResume = status === 'paused' ? resumeScope(state, vm.now) : null;
+  const canResumeHedge = (status === 'paused' || review) && !unsettled && !residual.isZero()
+    ? resumeHedgeScope(state, vm.now) : null;
+  const showResumeHedge = (status === 'paused' || review) && !unsettled && !residual.isZero() && !job.stopRequested;
   const canClose = !vm.busyJob && availableToClose(state, plan.short);
+  const fokArchiveVisible = review && !!pending && !job.ioc &&
+    (rpi ? pending.tif === 'FOK' : (!pending.tif || pending.tif === 'FOK')) &&
+    !state.pendingPositive && !state.pendingConflict && state.absentAfter != null;
   function fillClose() {
     vm.edit({ ...toClose(state, plan.short), short: plan.short, timed: plan.qty !== plan.slice,
       slice: plan.slice, intervalSec: String(plan.intervalSec), spreadBps: '0', slippageBps: plan.slippageBps });
     document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
   }
+  function jumpBalance() {
+    document.querySelector('.cx-balance')?.scrollIntoView({ block: 'center' });
+  }
   return <section className="panel cx-progress">
     <div className="panel-heading">
-      <h2>{plan.action === 'open' ? '开仓' : '只减平仓'} · Gate / {VENUE[plan.short]} · {rpi ? 'RPI + IOC' : '双 FOK'} <span className={review ? 'err' : 'cx-warn'}>{STATUS[status]}</span></h2>
+      <h2>{plan.action === 'open' ? '开仓' : '只减平仓'} · Gate / {VENUE[plan.short]} · {rpi ? 'RPI + IOC' : '双 FOK'} <span className={review ? 'err' : 'cx-warn'}>{waitingHedge ? '待补对冲' : STATUS[status]}</span></h2>
       <div className="toolbar">
         {status === 'running' && <button className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}>暂停</button>}
-        {status === 'paused' && <button className="button primary" disabled={locked || !resumeScope(state, vm.now)} onClick={() => void vm.control('resume')}>继续执行</button>}
+        {status === 'paused' && !showResumeHedge && <button className="button primary" disabled={locked || !canResume} onClick={() => void vm.control('resume')}>继续执行</button>}
+        {showResumeHedge && <button className="button primary" disabled={locked || !canResumeHedge} onClick={() => void vm.control('resume-hedge')}>继续等价差补对冲</button>}
         {(status === 'running' || status === 'paused') && <button className="button danger" disabled={vm.stopBusy} onClick={() => void vm.control('stop')}>停止任务</button>}
+        {status !== 'running' && !unsettled && !residual.isZero() && <button className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
         {(review || (!vm.busyJob && hasOwned(state))) && <button className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
         {status !== 'running' && !unsettled && hasOwned(state) && <button className="button danger" disabled={locked} onClick={() => void vm.control('handoff')}>已在外部全平</button>}
         {canClose && <button className="button primary" disabled={locked} onClick={fillClose}>填入平仓计划</button>}
@@ -72,16 +85,21 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
       <progress aria-label="双腿成交进度" value={Number(job.done)} max={Number(plan.qty)} />
       {remaining && <p>本任务剩余 {remaining.qty} 股，含缓冲所需保证金 {num(remaining.margin, 2)} USDT。</p>}
       <p className={review ? 'err' : ''} role="status">{job.message}</p>
-      {status === 'paused' && !resumeScope(state, vm.now) && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
-      {review && !unsettled && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。请先核对原委托与实际仓位，再到 CrossEx 人工处理风险。确认三腿均已空仓后，选择「已在外部全平」。</Callout>}
-      {rpi ? <RpiProgress job={job} state={state} /> : pending && <Callout tone={state.pendingConflict ? 'error' : 'warning'}>
+      {waitingHedge && job.pendingHedge && <Callout tone="warning">
+        <p>正在自动等待价差补对冲：Gate 已成 {job.pendingHedge.gateFilled} 股（均价 {job.pendingHedge.gateAvgPrice} USDT），已补 {job.pendingHedge.hedgedQty} 股，待补 {residual.abs().toFixed()} 股。未配平前不会开启下一批。</p>
+        <p>已尝试 {job.pendingHedge.attempts} 次{job.pendingHedge.lastReason ? ' · ' + job.pendingHedge.lastReason : ''}。可随时暂停，并在下方「当前持仓情况」使用双腿一键平衡。</p>
+      </Callout>}
+      {status === 'paused' && !canResume && !canResumeHedge && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
+      {status === 'paused' && canResumeHedge && <Callout tone="warning">已暂停自动补对冲，当前仍有未对冲残腿 {canResumeHedge.residualQty} 股。可点击「继续等价差补对冲」，或在下方「当前持仓情况」使用一键平衡。</Callout>}
+      {review && !unsettled && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。可点击「继续等价差补对冲」等待价差恢复，或在下方「当前持仓情况」使用「双腿一键平衡」立即拉平；如已在 CrossEx 人工全平三腿，确认后选择「已在外部全平」。</Callout>}
+      {rpi && (pending?.tif === 'RPI' || !!job.ioc) ? <RpiProgress job={job} state={state} /> : pending && <Callout tone={state.pendingConflict ? 'error' : 'warning'}>
         <p>待查 {VENUE[pending.venue]} {side[pending.side]} {pending.qty} 股，限价 {pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
         <p>{state.pendingConflict ? '委托或成交回报冲突，无法确认成交数量，不能结清，请到 CrossEx 核实'
           : state.pendingPositive && state.pendingFill === '0' ? '有成交迹象，数量待核'
             : '已知成交下限 ' + state.pendingFill + ' 股'}。此委托未计入本模块已确认持仓。净敞口待核，核对前请勿重复发送。</p>
       </Callout>}
-      {!rpi && review && pending && !state.pendingPositive && !state.pendingConflict && state.absentAfter != null && <div className="cx-line">
-        <span>{stamp(state.absentAfter)} 起可尝试归档。须在委托发出 24 小时内核实从未创建、三腿全空且无挂单。</span>
+      {fokArchiveVisible && <div className="cx-line">
+        <span>{stamp(state.absentAfter!)} 起可尝试归档。须在委托发出 24 小时内核实从未创建、三腿全空且无挂单。</span>
         <button className="button danger" disabled={locked || !canArchiveMissing(state, vm.now)}
           onClick={() => void vm.control('archive-missing')}>归档查无委托</button>
       </div>}
@@ -90,6 +108,140 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
         <p className="cx-pre">{summary(plan)}</p>
         <OrderRows rows={job.lastOrders} />
       </details>
+    </div>
+  </section>;
+}
+
+export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
+  const [strategy, setStrategy] = useState<BalanceStrategy>('reduce');
+  const [slippageBps, setSlippageBps] = useState('10');
+  const { account } = state;
+  const metrics = useMemo(() => positionMetrics(state, vm.draft.short), [state, vm.draft.short]);
+  const { residual, accountResidual, hasMismatch, totalUnrealizedPnl, pnlPartial, totalNotional, imrText, mmrText } = metrics;
+  const barrier = balanceBarrier(state, vm.now, strategy, vm.draft.short);
+  const bp = vm.balancePreview;
+  const bpRemaining = bp ? Math.min(30, Math.ceil((bp.expiresAt - vm.now) / 1000)) : 0;
+  const showBalance = residual.kind === 'residual' || accountResidual?.kind === 'residual';
+  const pairedShort = residual.kind === 'matched' ? residual.shortVenue : null;
+  const canFillClose = !state.job && !vm.busyJob && pairedShort !== null && Boolean(availableToClose(state, pairedShort));
+  function fillClose() {
+    if (!pairedShort) return;
+    vm.edit({ ...toClose(state, pairedShort), short: pairedShort });
+    document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
+  }
+  const pairTitle = residual.kind === 'matched'
+    ? (new Decimal(residual.pairedQty).isZero() ? '空仓（0 股）' : '已配对 ' + formatDecimal(residual.pairedQty, 6) + ' 股')
+    : residual.kind === 'residual'
+      ? '残腿 ' + formatDecimal(residual.residualQty, 6) + ' 股'
+      : '持仓异常';
+  const pairNote = residual.kind === 'matched'
+    ? (residual.shortVenue ? '多 Gate / 空 ' + VENUE[residual.shortVenue] : '三腿均已空仓')
+    : residual.kind === 'residual'
+      ? (residual.residualSide === 'long' ? 'Gate 多头多余' : VENUE[residual.shortVenue] + ' 空头多余') + ' · 已配对 ' + formatDecimal(residual.pairedQty, 6) + ' 股'
+      : residual.reason;
+  const pairTone: 'up' | 'down' | 'warn' | undefined = residual.kind === 'residual'
+    ? 'warn' : residual.kind === 'abnormal' ? 'down' : residual.shortVenue ? 'up' : undefined;
+  return <section className="panel cx-positions-panel">
+    <div className="panel-heading">
+      <h2>当前持仓情况 · 跨所全仓统一账户</h2>
+      <div className="toolbar">
+        <small className="muted">
+          {account ? 'UID ' + account.uid + ' · 读数 ' + stamp(account.at) : '等待账户快照'}
+        </small>
+        {canFillClose && <button className="button primary" disabled={vm.busy || vm.unavailable} onClick={fillClose}>填入平仓计划</button>}
+      </div>
+    </div>
+    <div className="panel-body">
+      {account ? <>
+        <div className="cx-metrics cx-positions-metrics">
+          <HistoryMetric
+            name="账户净值 / 可用保证金"
+            value={num(account.equity, 2) + ' USDT'}
+            note={'可用 ' + num(account.available, 2) + ' USDT'}
+          />
+          <HistoryMetric
+            name="初始 / 维持保证金"
+            value={num(account.initialMargin, 2) + ' / ' + num(account.maintenanceMargin, 2) + ' USDT'}
+            tone={account.openBlocked ? 'warn' : undefined}
+            note={'IMR ' + imrText + ' · MMR ' + mmrText}
+          />
+          <HistoryMetric
+            name="双腿配对与残腿"
+            value={pairTitle}
+            tone={pairTone}
+            note={pairNote}
+          />
+          <HistoryMetric
+            name="未实现盈亏"
+            value={totalUnrealizedPnl !== null ? formatDecimal(totalUnrealizedPnl, 4, { signed: true }) + ' USDT' : '—'}
+            tone={spreadTone(totalUnrealizedPnl)}
+            note={'名义 ' + (totalNotional !== null ? num(totalNotional, 2) + ' USDT' : '—') + (pnlPartial ? '（部分腿缺浮盈）' : '') + (hasMismatch ? ' · 实仓与本模块有差异' : '')}
+          />
+        </div>
+        <div className="table-wrap"><table className="data cx-pos-table">
+          <thead><tr><th>场所</th><th>杠杆</th><th>实仓 / 本模块（股）</th><th>开仓均价</th><th>标记价</th><th>名义价值</th><th>未实现盈亏</th><th>强平价</th></tr></thead>
+          <tbody>{VENUES.map(v => {
+            const posQty = account.positions[v], ownedQty = state.owned[v];
+            const mismatch = !new Decimal(posQty).eq(ownedQty);
+            const detail = account.positionDetails?.[v];
+            const mark = detail?.markPrice ?? (v === 'GATE' ? state.market.gate.mark : v === state.market.short.venue ? state.market.short.mark : null);
+            const notional = detail?.notional ?? (!new Decimal(posQty).isZero() && mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);
+            const uTone = spreadTone(detail?.unrealizedPnl);
+            return <tr key={v}>
+              <td><b>{VENUE[v]}</b></td>
+              <td>{account.leverage[v]}×</td>
+              <td className={mismatch ? 'cx-warn' : undefined}>
+                {posQty} / {ownedQty}
+                {mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}
+              </td>
+              <td>{detail?.entryPrice ? formatDecimal(detail.entryPrice, 6) : '—'}</td>
+              <td>{mark ? formatDecimal(mark, 6) : '—'}</td>
+              <td>{notional !== null ? num(notional, 2) + ' USDT' : '—'}</td>
+              <td className={uTone && 'cx-' + uTone}>{detail?.unrealizedPnl !== undefined ? formatDecimal(detail.unrealizedPnl, 4, { signed: true }) + ' USDT' : '—'}</td>
+              <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, 6) : '—'}</td>
+            </tr>;
+          })}</tbody>
+        </table></div>
+      </> : <div className="cx-line">
+        {VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> 股</span>)}
+      </div>}
+      {showBalance && <div className="cx-balance">
+        <div className="cx-line">
+          <b>双腿一键平衡</b>
+          <span>
+            {residual.kind === 'residual'
+              ? (residual.residualSide === 'long' ? 'Gate 多头多余 ' : VENUE[residual.shortVenue] + ' 空头多余 ') + residual.residualQty + ' 股 · 支持立即单腿 FOK 拉平'
+              : '检测到实仓存在残腿，请先核对订单与持仓'}
+          </span>
+        </div>
+        <div className="cx-seg" role="group" aria-label="平衡方式">
+          <button aria-pressed={strategy === 'reduce'} disabled={vm.busy}
+            onClick={() => { setStrategy('reduce'); vm.clearBalancePreview(); }}>只减平掉多余腿（推荐）</button>
+          <button aria-pressed={strategy === 'hedge'} disabled={vm.busy}
+            onClick={() => { setStrategy('hedge'); vm.clearBalancePreview(); }}>补齐缺失腿（新开仓）</button>
+        </div>
+        <div className="cx-balance-form">
+          <label>平衡滑点上限<span className="cx-control">
+            <input maxLength={12} inputMode="decimal" disabled={vm.busy} value={slippageBps}
+              onChange={e => { setSlippageBps(e.target.value); vm.clearBalancePreview(); }} />
+            <span>bp</span>
+          </span></label>
+          <button className="button primary" disabled={vm.busy || vm.unavailable || !!barrier}
+            onClick={() => void vm.getBalancePreview(strategy, slippageBps)}>预览一键平衡</button>
+        </div>
+        {barrier && <small className="cx-warn" role="status">{barrier}</small>}
+        {bp && <div className="cx-preview">
+          <b>一键平衡预览 · {bpRemaining > 0 ? '剩余 ' + bpRemaining + ' 秒' : '已失效，请重新预览'}</b>
+          <p>{bp.strategy === 'reduce' ? '只减平掉多余腿' : '补齐缺失腿'}：{VENUE[bp.venue]} {side[bp.side]} {bp.qty} 股（{bp.reduceOnly ? '只减' : '开仓'} · 限价 FOK）</p>
+          <p>保护限价 {bp.limitPrice} USDT · 盘口最差价 {bp.worstPrice} USDT · 预估名义 {num(bp.estimatedNotional, 2)} USDT（滑点上限 {bp.slippageBps} bp）</p>
+          {bp.requiredMargin && bp.requiredMargin !== '0' && <p>预计所需保证金 {num(bp.requiredMargin, 2)} USDT（可用 {num(bp.account.available, 2)} USDT）</p>}
+          <div className="toolbar">
+            <button className="button secondary" disabled={vm.busy} onClick={vm.clearBalancePreview}>返回修改</button>
+            <button className="button danger" disabled={vm.busy || vm.unavailable || !!barrier || bpRemaining <= 0}
+              onClick={() => void vm.executeBalance()}>确认一键平衡</button>
+          </div>
+        </div>}
+      </div>}
     </div>
   </section>;
 }
@@ -103,7 +255,7 @@ function OrderRows({ rows, fees }: { rows: Order[]; fees?: ReadonlyMap<string, F
       const feeText = resolved ? formatFeeSummary(resolved) : o.filled === '0' ? '—' : formatFee(o.fee, o.feeCoin);
       return <tr key={o.venue + o.id}>
         <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}</td><td>{side[o.side]}{o.reduceOnly ? ' · 只减' : ''}{o.tif && ' · ' + o.tif}</td>
-        <td>{o.qty} / {o.filled}</td><td>{o.price} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}</td><td>{o.id} / {o.text}</td>
+        <td>{o.qty} / {o.filled}</td><td>{o.price} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}{o.rejection ? <small className="cx-cell-note">{o.rejection}</small> : null}</td><td>{o.id} / {o.text}</td>
       </tr>;
     })}</tbody>
   </table></div>;

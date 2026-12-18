@@ -1,4 +1,4 @@
-import type { Account, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import type { Account, BalanceStrategy, Job, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary } from '../../../src/crossex/history.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type PricingBase } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -27,6 +27,20 @@ const refusalHints = new Map([
   ['尚未核实三个合约全部平仓', '请核实三个合约是否已全部平仓。'],
   ['无法完整证明原委托未创建，请保留原号并继续核对', '委托查无证据不足，请继续核对原号。'],
   ['委托结果未确认，请按原编号核对，未重发', '委托结果仍未确认，请继续核对原号。'],
+  ['一键平衡预览失效，请重新预览', '一键平衡预览已失效，请重新预览。'],
+  ['残腿持仓已变化，请重新预览一键平衡', '残腿持仓已变化，请重新预览。'],
+  ['盘口条件已变化，请重新预览一键平衡', '盘口条件已变化，请重新预览。'],
+  ['最新盘口已超出预览保护价，请重新预览一键平衡', '盘口已超出预览保护价，请重新预览。'],
+  ['任务正在运行中，请先暂停或停止后再一键平衡', '请先暂停或停止任务后再一键平衡。'],
+  ['存在未决委托，请先核对订单与持仓', '存在未决委托，请先核对订单与持仓。'],
+  ['两腿持仓已平衡，无需操作', '两腿持仓已平衡，无需操作。'],
+  ['杠杆变更结果待核对，暂不能开仓补齐', '杠杆变更结果待核对，暂不能开仓补齐。'],
+  ['当前状态不能继续等价差补对冲', '当前状态无法继续补对冲，请刷新核对。'],
+  ['未找到可续补对冲的残腿或首腿均价记录，请使用一键平衡处理', '未找到可续补对冲的残腿记录，请使用一键平衡。'],
+  ['账户或未对冲残腿股数已变化，请重新核对', '账户或残腿股数已变，请刷新核对。'],
+  ['任务状态已变化，请重新确认继续补对冲', '任务状态已更新，请重新确认继续补对冲。'],
+  ['空腿实际杠杆已变化，请先核对杠杆或改用一键平衡', '空腿杠杆已变化，请先核对杠杆或改用一键平衡。'],
+  ['存在残腿，可使用一键平衡、继续等价差补对冲，或到 CrossEx 处理至空仓后交接', '存在残腿，可使用一键平衡或继续等价差补对冲。'],
 ]);
 for (const message of [
   '账户、任务或持仓已变化，请重新确认杠杆', '请先切换到目标合约对应的空腿行情', '账户现场已过期，请重新核对',
@@ -130,12 +144,175 @@ export function canSettleLeverage(state: State, now: number) {
 
 export function canArchiveMissing(state: State, now: number) {
   const { job, account, absentAfter } = state;
-  return job?.status === 'review' && job.plan?.mode !== 'rpi' && !job.ioc && !!job.pending &&
-    (!job.pending.tif || job.pending.tif === 'FOK') && Number.isFinite(absentAfter) && absentAfter !== null &&
+  const pending = job?.pending;
+  const fokPending = !!pending && (job?.plan?.mode === 'rpi' ? pending.tif === 'FOK' : (!pending.tif || pending.tif === 'FOK'));
+  return job?.status === 'review' && !job.ioc && fokPending &&
+    Number.isFinite(absentAfter) && absentAfter !== null &&
     !state.pendingId && !state.pendingPositive && !state.pendingConflict && state.pendingFill === '0' &&
     now >= absentAfter && now < absentAfter - 120000 + 86400000 &&
     !!account && !state.accountError && now >= account.at && now < account.at + 6000 && account.openOrders.length === 0 &&
     (Object.keys(VENUE) as Venue[]).every(v => new Decimal(account.positions[v]).isZero());
+}
+
+export type ResidualSummary =
+  | { kind: 'matched'; pairedQty: string; shortVenue: ShortVenue | null }
+  | { kind: 'abnormal'; reason: string }
+  | {
+    kind: 'residual';
+    pairedQty: string;
+    residualQty: string;
+    residualSide: 'long' | 'short';
+    excessVenue: Venue;
+    missingVenue: Venue;
+    shortVenue: ShortVenue;
+  };
+
+export function residualSummary(positions: Record<Venue, string>, fallbackShort?: ShortVenue): ResidualSummary {
+  const gate = new Decimal(positions.GATE);
+  const bn = new Decimal(positions.BINANCE);
+  const okx = new Decimal(positions.OKX);
+  if (gate.lt(0) || bn.gt(0) || okx.gt(0)) {
+    return { kind: 'abnormal', reason: '持仓方向异常，请到 CrossEx 人工核查' };
+  }
+  if (!bn.isZero() && !okx.isZero()) {
+    return { kind: 'abnormal', reason: 'Binance 与 OKX 同时持有空仓，请到 CrossEx 人工核查' };
+  }
+  const shortVenue: ShortVenue | null = !bn.isZero() ? 'BINANCE' : !okx.isZero() ? 'OKX' : (fallbackShort ?? null);
+  if (!shortVenue) {
+    if (gate.isZero()) return { kind: 'matched', pairedQty: '0', shortVenue: null };
+    return { kind: 'abnormal', reason: '缺少目标空腿场所，请先核对计划' };
+  }
+  const shortAbs = new Decimal(positions[shortVenue]).negated();
+  const diff = gate.minus(shortAbs);
+  if (diff.isZero()) {
+    return { kind: 'matched', pairedQty: gate.toFixed(), shortVenue: gate.gt(0) ? shortVenue : null };
+  }
+  if (diff.gt(0)) {
+    return {
+      kind: 'residual',
+      pairedQty: shortAbs.toFixed(),
+      residualQty: diff.toFixed(),
+      residualSide: 'long',
+      excessVenue: 'GATE',
+      missingVenue: shortVenue,
+      shortVenue,
+    };
+  }
+  return {
+    kind: 'residual',
+    pairedQty: gate.toFixed(),
+    residualQty: diff.negated().toFixed(),
+    residualSide: 'short',
+    excessVenue: shortVenue,
+    missingVenue: 'GATE',
+    shortVenue,
+  };
+}
+
+export function inferGateAvgPrice(job: Job): string | null {
+  if (job.pendingHedge && new Decimal(job.pendingHedge.gateAvgPrice).gt(0)) {
+    return job.pendingHedge.gateAvgPrice;
+  }
+  const wantSide = job.plan.action === 'open' ? 'BUY' : 'SELL';
+  const wantReduce = job.plan.action === 'close';
+  const gateOrder = (job.lastOrders ?? []).find(o =>
+    o.venue === 'GATE' && o.side === wantSide && o.reduceOnly === wantReduce &&
+    new Decimal(o.filled).gt(0) && o.average !== null && new Decimal(o.average).gt(0),
+  );
+  return gateOrder?.average ?? null;
+}
+
+export function resumeHedgeScope(state: State, now: number) {
+  const { job, account } = state;
+  if (!job || !['paused', 'review'].includes(job.status) || job.pending || job.ioc || job.stopRequested ||
+      !account?.uid || state.accountError || !Number.isSafeInteger(state.revision) || state.revision < 0 ||
+      !Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000 ||
+      account.openOrders.length) return null;
+  for (const v of Object.keys(VENUE) as Venue[]) {
+    if (!new Decimal(account.positions[v]).eq(state.owned[v])) return null;
+  }
+  const res = residualSummary(state.owned, job.plan.short);
+  const expectedSide = job.plan.action === 'open' ? 'long' : 'short';
+  if (res.kind !== 'residual' || res.shortVenue !== job.plan.short || res.residualSide !== expectedSide) return null;
+  const gateAvgPrice = inferGateAvgPrice(job);
+  if (!gateAvgPrice) return null;
+  if (job.plan.action === 'open') {
+    if (state.pendingLeverage || account.openBlocked) return null;
+    if (!new Decimal(account.leverage[job.plan.short]).eq(job.plan.shortLeverage)) return null;
+  }
+  return { uid: account.uid, residualQty: res.residualQty, revision: state.revision, gateAvgPrice };
+}
+
+export function balanceBarrier(state: State, now: number, strategy: BalanceStrategy, fallbackShort?: ShortVenue): string | null {
+  if (!state.configured) return '请先连接专用 CrossEx 账户';
+  const { account, job } = state;
+  if (!account || state.accountError) return '等待有效的账户快照';
+  if (!Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000) return '账户现场已过期，请刷新';
+  if (account.openOrders.length > 0) return 'KORU 仍有挂单，请先核对';
+  if (!job) return '未找到对应任务记录，请刷新核对';
+  if (job.status === 'running') return '请先暂停或停止当前任务后再一键平衡';
+  if (job.pending || job.ioc) return '存在未决委托，请先核对订单与持仓';
+  for (const v of Object.keys(VENUE) as Venue[]) {
+    if (!new Decimal(account.positions[v]).eq(state.owned[v])) return '实仓与本模块持仓不符，请先核对';
+  }
+  if (strategy === 'hedge' && state.pendingLeverage) return '杠杆变更结果待核对，暂不能补齐缺失腿';
+  if (strategy === 'hedge' && account.openBlocked) return account.openBlocked;
+  const res = residualSummary(state.owned, job.plan.short ?? fallbackShort);
+  if (res.kind === 'abnormal') return res.reason;
+  if (res.kind === 'matched') return '两腿持仓已平衡，无需操作';
+  return null;
+}
+
+export function formatMarginRate(rate?: string | null, margin?: string | null): string {
+  if (!rate || !margin) return '—';
+  try {
+    const m = new Decimal(margin), r = new Decimal(rate);
+    if (!m.isFinite() || m.lte(0) || !r.isFinite() || r.lte(0)) return '—';
+    return formatDecimal(r.times(100).toFixed(), 1) + '%';
+  } catch { return '—'; }
+}
+
+export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
+  const { account, owned, market, job } = state;
+  const shortHint = job?.plan.short ?? fallbackShort;
+  const residual = residualSummary(owned, shortHint);
+  const accountResidual = account ? residualSummary(account.positions, shortHint) : null;
+  const venuesList: Venue[] = ['GATE', 'BINANCE', 'OKX'];
+  const hasMismatch = Boolean(account && venuesList.some(v => !new Decimal(account.positions[v]).eq(owned[v])));
+  let pnlSum = new Decimal(0), pnlCount = 0, activeCount = 0;
+  let notionalSum = new Decimal(0), notionalCount = 0;
+  for (const v of venuesList) {
+    const qty = new Decimal(account ? account.positions[v] : owned[v]);
+    if (qty.isZero()) continue;
+    activeCount++;
+    const detail = account?.positionDetails?.[v];
+    if (detail?.unrealizedPnl !== undefined) {
+      try {
+        const u = new Decimal(detail.unrealizedPnl);
+        if (u.isFinite()) { pnlSum = pnlSum.plus(u); pnlCount++; }
+      } catch { /* ignore */ }
+    }
+    const mark = detail?.markPrice ?? (v === 'GATE' ? market.gate.mark : v === market.short.venue ? market.short.mark : null);
+    const legNotional = detail?.notional ?? (mark ? qty.abs().times(mark).toFixed() : null);
+    if (legNotional !== null) {
+      try {
+        const n = new Decimal(legNotional);
+        if (n.isFinite()) { notionalSum = notionalSum.plus(n); notionalCount++; }
+      } catch { /* ignore */ }
+    }
+  }
+  const totalUnrealizedPnl = activeCount === 0 ? '0' : pnlCount > 0 ? pnlSum.toFixed() : null;
+  const totalNotional = activeCount === 0 ? '0' : notionalCount > 0 ? notionalSum.toFixed() : null;
+  return {
+    residual,
+    accountResidual,
+    hasMismatch,
+    totalUnrealizedPnl,
+    pnlPartial: activeCount > 0 && pnlCount > 0 && pnlCount < activeCount,
+    totalNotional,
+    imrText: formatMarginRate(account?.initialMarginRate, account?.initialMargin),
+    mmrText: formatMarginRate(account?.maintenanceMarginRate, account?.maintenanceMargin),
+  };
 }
 
 /** Only a synchronized, reconciled pair can describe the next batch of this exact job. */

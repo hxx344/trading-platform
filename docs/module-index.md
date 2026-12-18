@@ -1,0 +1,83 @@
+# 模块文档与经验索引
+
+先按模块名称查文档，再按改动涉及的操作找经验条目。跨模块改动取各部分的并集。例如修改 CrossEx 对冲逻辑，除 CrossEx 专项外，还须查下单、撤单、盘口、恢复和账户归属等相关场景。新增模块在此登记，历史说明留在对应模块文档。
+
+## 开发前必读
+
+| 改动涉及 | 先读 |
+| --- | --- |
+| 任何页面（新模块页面、已有页面改版） | [docs/frontend.md](frontend.md)《页面开发规则》 |
+| 新模块接入、范围与决策 | [docs/plan.md](plan.md) |
+| 执行器语义 | [docs/executor.md](executor.md) |
+| ASTER 配对整体下线（v0.244.0：划转、ADL、拆单、导入与配置兼容、回滚；原说明归档） | [docs/pair-removal.md](pair-removal.md)，归档 [docs/archive/aster-pairs.md](archive/aster-pairs.md)、[docs/archive/aster-unwind.md](archive/aster-unwind.md) |
+| CrossEx 跨所全仓 KORU 分时开平仓、专用账户、同 UID 锁、双 FOK、RPI 挂单与 IOC 对冲、残腿交接 | [docs/crossex.md](crossex.md) |
+| CEX 接针（Gate + Bitget 并行远档挂单接针 + Binance 同步对冲、L205 隔离、Day-1 真实模拟盘；原 `aster-wick` 已下线归档至 [docs/archive/aster-wick.md](archive/aster-wick.md)） | [docs/cex-wick.md](cex-wick.md) |
+| 除息套利（路径 A 杠杆 ETF+正股、路径 B 站内多空双空、路径 C Hyperliquid `xyz:`+Binance 1:1；监控、模拟盘、双腿实盘与自动规则） | [docs/exdiv-arb.md](exdiv-arb.md) |
+| 原油双腿 | [docs/oil.md](oil.md) |
+| 海力士双腿交易 | [docs/hynix.md](hynix.md) |
+| 金油双腿交易（XAU 对 CL / BZ） | [docs/goldoil.md](goldoil.md) |
+| 合约价差原生跨所套利（手动、自动规则与持仓归属） | [docs/native-spread.md](native-spread.md) |
+| 期权 Greeks | [docs/options.md](options.md) |
+| Var / Lighter 价差回归（Lighter RH 与主网，采集、基线、回测、模拟盘、实盘准备） | [docs/varlighter.md](varlighter.md) |
+| 通用 DEX 价差（Var/Lighter 推广为任意两腿、Entropy 等新场所、自定义配对与乘数） | [docs/dexspread.md](dexspread.md)、[docs/varlighter.md](varlighter.md) |
+| MEV 套利（Base 同链 DEX 原子套利：执行合约、热钱包、发送与结清、页面启用与 `--set-mev`） | [docs/mev.md](mev.md) |
+| 资金费组合（多所多账户资金费套利：采集、求解、路径规划、模拟盘） | [docs/fundingbook.md](fundingbook.md) |
+| 跨所资金费套利监控（全市场 12 所任意两腿稳定度、回本天数、开平仓基差、自选跟踪与飞书告警） | [docs/funding-arb.md](funding-arb.md) |
+| 行情监控（含海力士溢价监控与告警） | [docs/monitor.md](monitor.md) |
+| Apyx 监控与 CoW Swap 实盘执行（`apxUSD`/`apyUSD` 监控、24/7 理论 CR、以太坊主网 CoW 限价单与 Binance `STRCUSDT` 对冲） | [docs/apyx.md](apyx.md) |
+| Cap Pendle `YT-stcUSD` 监控（复用资产 EVM 地址、官方累计 `$CAP`、到期稀释测算、对冲覆盖与资金费率） | [docs/cap-yt.md](cap-yt.md) |
+| 链上折价套利（链上买入对 Gate 现货或永续） | [docs/chain-arb.md](chain-arb.md) |
+| EQN 快讯、行情监控「异动行情」页签 | [docs/news.md](news.md) |
+| Var 标的筛选（OI 与点差双低扫描、WS 实时状态与标记价） | [docs/var-screener.md](var-screener.md) |
+| 币种阶段与见顶见底研判（初筛雷达、四维持续追踪、6 阶段可解释状态机、三联同步叠图与飞书异动告警） | [docs/token-regime.md](token-regime.md) |
+| 资产账本 | [docs/asset.md](asset.md) |
+| 页面在线更新（系统更新）、`trading-platform-update.*` 单元、`update-helper.ts` | [docs/update.md](update.md) |
+| 只读 MCP 接入、只读接口令牌 | [docs/mcp.md](mcp.md) |
+| AI 每日汇报（复用无头 `agy`、独立飞书日报机器人、资产净值日变动与飞书卡片） | [docs/daily-report.md](daily-report.md) |
+| 副服务器巡检（main-watch）、心跳推送、`install-watch.sh` | [docs/watch.md](watch.md) |
+| 崩溃兜底、依赖巡检与运维告警、服务器状态 `/api/host`、读索引 | [docs/observability.md](observability.md) |
+| CrowdSec 拦截统计、只读采集单元与 `GET /api/crowdsec` | [docs/crowdsec.md](crowdsec.md) |
+| 真实账户上已核实与待实测的事项 | [docs/live-results.md](live-results.md)、[docs/plan.md](plan.md) 第 6 节 |
+| 新模块的启用与数据迁移（一律做进设置页「从工作台导入」面板及其命令行，不要求用户手改 `config.json`） | [docs/module-import.md](module-import.md) |
+| 设置页「模块开关」（开启、关闭已配置的模块，`disabledModules`，正忙时拒绝关闭） | [docs/module-switch.md](module-switch.md) |
+
+## 按改动取用经验
+
+涉及同账户持仓、CrossEx 增量对冲或 Apyx 共用账户时，先查 [账户归属与未决恢复](../AGENTS.md#账户归属与未决恢复)，再查下表的通用操作。表内编号对应 [经验索引](../LESSONS.md#索引)。根据具体场景定位条目并核对现行实现。更新条目时按 [记录规则](../LESSONS.md#记录规则) 同步维护映射。
+
+| 改动涉及 | 条目 |
+| --- | --- |
+| 下单、平仓、对冲、执行状态机 | L039 L054 L084 L091 L092 L093 L095 L100 L110 L212 |
+| 调度、轮询、恢复、页面读写竞争与空闲 WAL 检查点 | L049 L089 L091 L202 |
+| 撤单、改挂和订单链路延时统计 | L203 |
+| 行情、盘口新鲜度、价差保护、链上与交易所数量步长 | L100 L208 |
+| 按金额或数量阈值分档取价（报价档、深度档） | L210 |
+| 外部接口的历史读取与分页、“查无”判定 | L039 L093 L212 |
+| 行情录制重启续写、来源时间与增量读取游标 | L214 |
+| 从工作台导入、读别的进程的 SQLite、备份 | L063 |
+| root 运行的安装脚本与助手、服务可写的交接目录 | L201 |
+| 跨进程转发交易写入、更新后核对在途请求 | L204 |
+| 中止信号组合、长驻进程的请求超时 | L206 |
+| 交易所只读凭据、权限撤销后的缓存与恢复 | L209 |
+| 只读令牌等靠删除文件吊销的凭据、root 脚本删除服务在写的文件 | L201 L207 |
+| 只读令牌导出交易所订单、成交和流水中的私有引用 | L215 |
+| 经环境变量、命令行或文件把凭据交给服务，同账户子进程的隔离 | L207 L211 |
+| MEV 回执、重组、连续回滚和跨日结算 | L213 |
+| Apyx 金库部署、EOA 授权与 Operator 跨操作共用 nonce | L207 L213 |
+| Apyx 通用金库代码哈希核验、冷钱包与 Safe 签名、订单授权与迁移 | L216 |
+| 用现价对参考价的涨跌外推更新较慢的值（Apyx 实时理论 CR、定价锚） | L217 |
+| 浏览器直连外部只读源、纯 Safe 只读 RPC 与生产 CSP | L218 |
+| 抵押借贷休市/预警降杠杆 LTV 求解与行情断源区分 | L219 |
+| 多 RPC / 多节点故障转移广播的结果聚合与在途收敛 | L213 L220 |
+| Morpho 原子循环贷单例余额、折价判档、计息后合仓额度与减仓路由精确输入 | L221 |
+| 链上双轨 RBF 按 (operator, nonce) 分组、死 nonce 阻断与良性重组收敛 | L213 L222 |
+| 多 RPC/WS 高水位防毒化三层同步自愈与无时间戳锚点保护 | L208 L213 L223 |
+| Kyber 碎单合仓、双资产账本、整仓对冲与重组回滚 | L093 L213 L224 |
+| CoW 终局盈余、Morpho 本金及撤押净售出、直接还款与链重组核账 | L213 L225 |
+| 多所并行接针（Gate/Bitget -> Binance）、平台 Bitget 复用与不可原地改单 | L205 L207 L226 |
+| 双腿分档开平仓、最小量拆分、按委托数量询价 | L100 L227 |
+| 保证金守卫迟滞、远端心跳与快照时效、滚动告警缺口 | L228 |
+| 人工强平、急停与撤单并发，未受理请求的状态与原号重试 | L229 |
+| 跨所资金费已结算历史、换腿比较与告警恢复 | L228 L230 |
+| 资金费规则的费率连接、结算切换与原请求重试 | L231 |
+| 全市场历史资金费归档、空窗复查、旧档与近期缺口并存 | L232 |

@@ -19,7 +19,7 @@ disable-model-invocation: true
 - **R3 四项**：要改变的用户可见行为、影响面（列到文件）、失败时会怎样与怎么回滚、本次不做而需要单独登记的事项。
 - **默认开关**：默认开启还是要导入后才启用；关闭方式。
 - **对照的工作台页面**：工作台（project-aggregation）里同功能的页面组件、样式与提交号；没有就写明，并写骨架照哪个已有页面。
-- **回滚版本**：当前已发布的最新版本（`git describe --tags --abbrev=0 origin/main`），以及回滚后本模块留下的数据会怎样。
+- **回滚版本**：核对最近成功发布且数据兼容的正式版及附件，写清回滚后如何处理本模块数据。仅有标签不能证明版本可用。
 - **数据**：自己的库（如 `<模块>.sqlite`）和表；与其他模块的库不共享写入。
 
 写完先给用户过一遍范围和等级。R3 必须等用户确认再写代码；R1、R2 说明一句后继续。
@@ -27,7 +27,7 @@ disable-model-invocation: true
 ## 2. 后端
 
 - 代码放 `src/<模块>/`，接进服务放 `src/service/<模块>.ts`，接口加在 `src/http.ts` 的 `/api/<模块>/*`。
-- 动手前按 AGENTS.md《按改动取用经验》读相关的 LESSONS.md 条目，并核对当前源码，不凭记忆套用。
+- 动手前按 [场景和经验编号](../../../docs/module-index.md#按改动取用经验) 读相关的 `LESSONS.md` 条目，并核对当前源码，不凭记忆套用。
 - 读外部接口：超时、重试、总时限有界（L039、L093）；调度扣除请求耗时（L049）；写操作让在途读取失效（L089）。
 
 ## 3. 页面
@@ -47,9 +47,9 @@ disable-model-invocation: true
 ## 5. 测试与登记
 
 - 测试文件放在 `scripts/test.ts` 的 `patterns` 已覆盖的目录；新目录要加进 `patterns`。
-- 在 AGENTS.md「开发前必读」表里加一行，指向 `docs/<模块>.md`。
+- 在 [模块索引](../../../docs/module-index.md#开发前必读) 加一行，指向 `docs/<模块>.md`。
 - 在 frontend.md 末尾加本模块页面一节（对照页面与提交、复制了哪些样式、回滚版本）。
-- 本地：`pnpm check`、`pnpm build:web`，浏览器在替身后端上按 frontend.md 第 7 条验证 1280 与 390 两种宽度。测试在 CI 上跑（本机是 Windows 时不跑 `pnpm test`）：推分支后 `gh workflow run ci.yml --ref <分支>`。
+- 本地：`pnpm check`、`pnpm build:web`，浏览器在替身后端上按 frontend.md 第 7 条验证 1280 与 390 两种宽度。Windows 原生跑定向测试，全套测试交给 CI。确需合入前预验时，按 [发布流程](../../../docs/release.md#合入前预验) 使用独立非主线分支。
 
 ## 6. 审查与回填
 

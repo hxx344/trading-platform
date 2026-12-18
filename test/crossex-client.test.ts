@@ -1429,7 +1429,7 @@ test('CrossEx historyPage 按场所与页码拉取、统计异场所/非 KORU �
       (err: unknown) => err instanceof ReadFailure && err.auth === true,
     );
   }
-  // 500 plain-text on historyPage throws non-auth ReadFailure with query error message
+  // 502 plain-text on historyPage throws non-auth ReadFailure with query error message
   await assert.rejects(
     fixture({ history_trades: new Response('<html>502</html>', { status: 502 }) }, undefined, '19').client.historyPage!('trades', 'GATE', 1),
     (err: unknown) => err instanceof ReadFailure && err.auth === false && err.message === 'CrossEx 查询失败，请检查账户与权限',

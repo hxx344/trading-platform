@@ -3579,6 +3579,32 @@ test('CrossEx history 多页编排：批次上限续拉、跨页重叠去重、�
   assert.ok(capRes.totalItems <= 10_000);
   assert.ok(capRes.streams.some(s => s.kind === 'trades' && s.truncatedReason === 'memory-cap'));
 
+  // Zero-request loadMore settling to memory-cap when two streams reach 10,000 and third previously errored must NOT throw 502
+  let okxCapCalls = 0;
+  f.flags.reads.historyPage = (async (kind: 'orders' | 'trades', venue: Venue, page: number) => {
+    if (kind !== 'trades') return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    if (venue === 'OKX') {
+      okxCapCalls++;
+      throw new Error('CrossEx 读取超时或连接异常');
+    }
+    const rows = Array.from({ length: 100 }, (_, i) => tradeRow(venue, `mc2-${page}-${i}`, baseAt - (page * 100 + i)));
+    return { rows, rawCount: 100, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  }) as CrossExClient['historyPage'];
+  let capErrRes = await f.service.history({ refresh: true }, subject);
+  for (let i = 0; i < 12 && capErrRes.totalItems < 10_000; i++) {
+    capErrRes = await f.service.history({ loadMore: true }, subject);
+  }
+  assert.equal(capErrRes.totalItems, 10_000);
+  assert.equal(capErrRes.streams.find(s => s.venue === 'OKX' && s.kind === 'trades')!.truncatedReason, 'error');
+  assert.equal(capErrRes.canLoadMore, true);
+  okxCapCalls = 0;
+  const settledCapRes = await f.service.history({ loadMore: true }, subject);
+  assert.equal(okxCapCalls, 0);
+  assert.equal(settledCapRes.canLoadMore, false);
+  const okxSettled = settledCapRes.streams.find(s => s.venue === 'OKX' && s.kind === 'trades')!;
+  assert.equal(okxSettled.hasMore, false);
+  assert.equal(okxSettled.truncatedReason, 'memory-cap');
+
   // Non-blocking isolation: browsing history while a pending order is unresolved must NOT mutate pending evidence
   f.flags.unknown = true;
   f.flags.missing = true;

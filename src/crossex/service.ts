@@ -1491,7 +1491,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         if (refresh && totalSuccessPages === 0 && cached) {
           throw new ContractError(502, 'history_refresh_failed', firstNonAuthError ?? 'CrossEx 历史记录刷新失败，已保留旧快照');
         }
-        if (loadMore && baseCache && totalSuccessPages === 0 && tasks.length > 0) {
+        if (loadMore && baseCache && totalSuccessPages === 0 && tasks.length > 0 && (firstNonAuthError !== null || tasks.every(s => s.hasMore))) {
           throw new ContractError(502, 'history_load_more_failed', firstNonAuthError ?? 'CrossEx 继续加载失败，已保留原记录');
         }
         if (!baseCache && totalSuccessPages === 0 && tasks.length > 0) {

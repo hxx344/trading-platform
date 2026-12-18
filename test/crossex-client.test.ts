@@ -1491,16 +1491,20 @@ test('CrossEx Post-Only refusal labels, prefix matching, and safe rejectionCode 
   assert.equal(fokPoc?.rejection, undefined);
   assert.equal(fokPoc?.rejectionCode, 'ORDER_POC_IMMEDIATE');
 
-  // Unrecognized safe enum label is preserved strictly in rejectionCode (never in rejection or raw message).
-  const safeUnknown = await missingFixture({ [detailPoc]: { ...pocBase, reason: JSON.stringify({ label: 'TRADE_NEW_ERROR', message: creds.secret }) } }).client.lookup(poc);
-  assert.equal(safeUnknown?.rejection, undefined);
-  assert.equal(safeUnknown?.rejectionCode, 'TRADE_NEW_ERROR');
-  assert.equal(JSON.stringify(safeUnknown).includes(creds.secret), false);
+  // Unrecognized safe enum label is preserved strictly in rejectionCode on both REJECT and FAIL.
+  for (const state of ['REJECT', 'FAIL'] as const) {
+    const safeUnknown = await missingFixture({ [detailPoc]: { ...pocBase, state, reason: JSON.stringify({ label: 'TRADE_NEW_ERROR', message: creds.secret }) } }).client.lookup(poc);
+    assert.equal(safeUnknown?.rejection, undefined);
+    assert.equal(safeUnknown?.rejectionCode, 'TRADE_NEW_ERROR');
+    assert.equal(JSON.stringify(safeUnknown).includes(creds.secret), false);
+  }
 
-  // Unsafe, numeric, underscore-free, prefixed-unknown, or malformed reason values never leak into rejectionCode.
+  // Unsafe, numeric, underscore-free, oversized (>64), >8 segments, prefixed-unknown, or malformed values never leak.
   for (const reason of [
     JSON.stringify({ label: 'API_KEY_123456', message: creds.secret }),
     'SOMESECRET',
+    'A_'.repeat(33) + 'B',
+    'A_B_C_D_E_F_G_H_I',
     'TRADE_BAD_CODE: ' + creds.secret,
     'RAW_UNKNOWN_' + creds.secret,
     '{bad-json',
@@ -1512,7 +1516,8 @@ test('CrossEx Post-Only refusal labels, prefix matching, and safe rejectionCode 
     assert.equal(JSON.stringify(parsed).includes(creds.secret), false);
   }
 
-  // Sync HTTP 422 Post-Only refusal on POC rejects clearly without retry flag (fatal=true) or secret leak; FOK stays ambiguous.
+  // Sync HTTP 422 Post-Only refusal on POC rejects clearly without retry flag (fatal=true) or secret leak;
+  // FOK and prefixed liquidity labels on sync write paths stay ambiguous (no prefix matching outside parseOrder).
   const pocDenial = { label: 'ORDER_POC_IMMEDIATE', message: creds.secret };
   await assert.rejects(
     fixture({ orders: Response.json(pocDenial, { status: 422 }) }, () => {}, '19').client.place(poc),
@@ -1522,9 +1527,15 @@ test('CrossEx Post-Only refusal labels, prefix matching, and safe rejectionCode 
     fixture({ orders: Response.json(pocDenial, { status: 422 }) }, () => {}, '19').client.place(intent),
     (e: Error) => !(e instanceof OrderRejected),
   );
+  await assert.rejects(
+    fixture({ orders: Response.json({ label: 'TRADE_ORDER_FOK_NOT_FILLED: extra', message: creds.secret }, { status: 422 }) }, () => {}, '19').client.place(intent),
+    (e: Error) => !(e instanceof OrderRejected),
+  );
 
-  // Sync WS place_order refusal with explicit error code classifies RPI Post-Only refusal without leaking secret.
+  // Sync WS place_order refusal with explicit error code classifies RPI Post-Only refusal without leaking secret,
+  // while IOC/MARKET or ambiguous codes (100004/100007) stay OrderEvidence.
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Number(stamp) });
+  let wsCode = '100001';
   const ws = {
     readyState: 1,
     bufferedAmount: 0,
@@ -1539,7 +1550,7 @@ test('CrossEx Post-Only refusal labels, prefix matching, and safe rejectionCode 
         } else if (msg.event === 'subscribe') {
           this.onmessage?.({ data: JSON.stringify({ event: 'subscribe', channel: msg.channel, payload: msg.payload, result: { code: '100000' } }) });
         } else if (msg.channel === 'place_order') {
-          this.onmessage?.({ data: JSON.stringify({ event: 'api', channel: 'place_order', request_id: msg.request_id, result: { code: '100001', label: 'ORDER_POC_IMMEDIATE', message: creds.secret }, payload: {} }) });
+          this.onmessage?.({ data: JSON.stringify({ event: 'api', channel: 'place_order', request_id: msg.request_id, result: { code: wsCode, label: 'ORDER_POC_IMMEDIATE', message: creds.secret }, payload: {} }) });
         }
       });
     },
@@ -1560,6 +1571,15 @@ test('CrossEx Post-Only refusal labels, prefix matching, and safe rejectionCode 
       wsClient.place(maker, watch, socket),
       (e: Error) => e instanceof OrderRejected && e.fatal && e.message === POST_ONLY_REJECTION && !e.message.includes(creds.secret),
     );
+    const iocHedge: Intent = { ...hedge, venue: 'OKX', text: 'koru-i-11111111-1111-1111-1111-111111111111-0123456789abcdef' };
+    const marketHedge: Intent = { venue: 'BINANCE', orderType: 'MARKET', tif: 'IOC', side: 'SELL', qty: '0.1', price: '', reduceOnly: false, text: 'koru-i-22222222-2222-2222-2222-222222222222-0123456789abcdef' };
+    for (const nonMaker of [iocHedge, marketHedge]) {
+      await assert.rejects(wsClient.place(nonMaker, { ...tracker().watch, intent: nonMaker }, socket), OrderEvidence);
+    }
+    for (const code of ['100004', '100007']) {
+      wsCode = code;
+      await assert.rejects(wsClient.place(maker, watch, socket), OrderEvidence);
+    }
   } finally {
     socket.close();
   }

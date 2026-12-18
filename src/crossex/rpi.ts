@@ -1659,7 +1659,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
 
       if (!withdrawing && new D(final.filled).lt(nextPricing!.next)) {
-        const entryBounce = !hadFill && now() - placedAt <= MAKER_POST_ONLY_BOUNCE_WINDOW_MS &&
+        const elapsed = now() - placedAt;
+        const entryBounce = !hadFill && elapsed >= 0 && elapsed <= MAKER_POST_ONLY_BOUNCE_WINDOW_MS &&
           ((final.status === 'CANCELLED' && !final.rejection) || postOnlyBounce);
         if (entryBounce && entryBounces < MAKER_MAX_ENTRY_BOUNCES) {
           entryBounces++;

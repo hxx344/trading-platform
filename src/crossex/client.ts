@@ -241,11 +241,12 @@ function classifyLabel(label: string, tif: unknown): { message: string; fatal: b
   if (REFUSED.has(label)) return { message: 'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金', fatal: true, code: label };
 }
 
-function orderRefusal(reason: unknown, tif: unknown): { message: string; fatal: boolean; code: string } | undefined {
+function orderRefusal(reason: unknown, tif: unknown, allowPrefix = false): { message: string; fatal: boolean; code: string } | undefined {
   const label = extractReasonLabel(reason);
   if (!label) return;
   const direct = classifyLabel(label, tif);
   if (direct) return direct;
+  if (!allowPrefix) return;
   const prefix = label.match(/^([A-Z][A-Z0-9_]{1,63})(?:[:\s])/)?.[1];
   return prefix ? classifyLabel(prefix, tif) : undefined;
 }
@@ -297,7 +298,7 @@ function parseOrder(row: Row, venue: Venue): Order {
   const verifiedLimit = incremental(tif) && row.type === 'LIMIT' && common;
   const verifiedMarket = market && isMarketTif(tif) && common;
   const failedOrder = state === 'FAIL' || state === 'REJECT';
-  const refusal = failedOrder ? orderRefusal(row.reason, market ? undefined : tif) : undefined;
+  const refusal = failedOrder ? orderRefusal(row.reason, market ? undefined : tif, true) : undefined;
   const rejection = refusal?.message;
   const rejectionCode = failedOrder ? (refusal?.code ?? safeRejectionCode(row.reason)) : undefined;
   return {

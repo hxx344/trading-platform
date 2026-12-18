@@ -2473,4 +2473,46 @@ test('Post-Only 明确触价拒单最多有界重试 3 次，FAIL/未知拒单/�
     assert.match(s.job!.message, expected);
     assert.equal(attempts, 1);
   }
+
+  // 6) CANCELLED 与 Post-Only REJECT 混合反弹共享 3 次上限：2 次 CANCELLED + 1 次 REJECT 后第 4 次成交；
+  //    2 次 CANCELLED + 2 次 REJECT 则在第 4 次触发连续触价拒单暂停。
+  for (const fillFourth of [true, false]) {
+    const f = await fixture(t);
+    f.flags.supportRpi = false;
+    let attempts = 0;
+    f.flags.placing = o => {
+      if (o.venue !== 'GATE') return;
+      attempts++;
+      if (attempts <= 2) Object.assign(o, { terminal: true, status: 'CANCELLED' });
+      else if (attempts === 3 || !fillFourth) {
+        Object.assign(o, { terminal: true, status: 'REJECT', rejection: POST_ONLY_REJECTION, rejectionCode: 'ORDER_POC_IMMEDIATE' });
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(attempts, 4);
+    assert.equal(s.job!.status, fillFourth ? 'completed' : 'paused', s.job!.message);
+    if (!fillFourth) assert.match(s.job!.message, /连续触价拒单（代码：ORDER_POC_IMMEDIATE）/);
+  }
+
+  // 7) withdrawing 期间收到 Post-Only REJECT 必须 0 重试立即暂停。
+  {
+    const f = await fixture(t);
+    f.flags.supportRpi = false;
+    f.flags.ackOnly = true;
+    let attempts = 0;
+    f.flags.placing = o => { if (o.venue === 'GATE') attempts++; };
+    f.flags.onSleep = async () => { f.flags.bid = '9.98'; };
+    f.flags.onCancel = () => {
+      const o = f.maker();
+      Object.assign(o, { terminal: true, status: 'REJECT', rejection: POST_ONLY_REJECTION, rejectionCode: 'ORDER_POC_IMMEDIATE' });
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job!.status, 'paused', s.job!.message);
+    assert.equal(s.job!.message, POST_ONLY_REJECTION + '（代码：ORDER_POC_IMMEDIATE）');
+    assert.equal(attempts, 1);
+  }
 });

@@ -1,5 +1,6 @@
-import { ChevronDown, Pause, Play, RefreshCw } from 'lucide-react';
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { ChevronDown, Pause, Play, RefreshCw, SlidersHorizontal } from 'lucide-react';
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   TICKER_TAPE_PATH,
   TICKER_TAPE_REFRESH_MS,
@@ -16,8 +17,11 @@ import {
 } from '../../src/ticker-tape.ts';
 import { ApiError } from './api.ts';
 import { clock } from './labels.ts';
-import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
+import { LazyBoundary } from './LazyBoundary.tsx';
+import { invalidateTickerTapeDisplay, useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import type { NavEntry } from './workspace-nav.ts';
+
+const TickerTapeSettingsDialog = lazy(() => import('./TickerTapeSettingsDialog.tsx'));
 
 const PAUSED_STORAGE_KEY = 'tp:ticker-tape-paused:v1';
 const MIN_TRACK_ITEMS = 6;
@@ -49,15 +53,16 @@ const TickerEntry = memo(function TickerEntry({ item, stale, href, clone, filler
   const valueText = formatTickerValue(item.value, item.valueUnit);
   const secondaryText = formatTickerSecondary(item.secondary);
   const unitLabel = tickerValueUnitLabel(item.valueUnit);
-  const title = `${item.symbol} · ${item.venue} · ${valueText} (${unitLabel})${secondaryText ? ` · ${secondaryText}` : ''} · 更新 ${clock(item.updatedAt)}${stale ? '（陈旧）' : ''}`;
+  const title = `${item.symbol} · ${item.venue} · ${valueText} (${unitLabel})${secondaryText ? ` · ${secondaryText}` : ''}${item.fromPosition ? ' · 持仓关注' : ''} · 更新 ${clock(item.updatedAt)}${stale ? '（陈旧）' : ''}`;
   const content = <>
+    {item.fromPosition ? <span className="ticker-pos-tag">持</span> : null}
     <span className="ticker-symbol">{item.symbol}</span>
     <span className="ticker-venue">{item.venue}</span>
     <span className="ticker-value">{valueText}</span>
     {secondaryText ? <span className={`ticker-secondary ${item.direction}`}>{secondaryText}</span> : null}
     {stale ? <span className="ticker-stale-tag">旧</span> : null}
   </>;
-  const itemClass = `ticker-item${stale ? ' is-stale' : ''}${filler ? ' ticker-filler' : ''}`;
+  const itemClass = `ticker-item${stale ? ' is-stale' : ''}${item.fromPosition ? ' is-held' : ''}${filler ? ' ticker-filler' : ''}`;
   const hiddenFromAT = clone || filler;
   return <li className={itemClass} aria-hidden={hiddenFromAT || undefined} data-ticker-id={clone || filler ? undefined : item.id}>
     {href ? (
@@ -90,6 +95,19 @@ export const TickerTape = memo(function TickerTape({
   const [paused, setPaused] = useState(readPausedPreference);
   const [unavailable, setUnavailable] = useState(false);
   const [docHidden, setDocHidden] = useState(() => typeof document !== 'undefined' && document.hidden);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsBtnRef = useRef<HTMLButtonElement>(null);
+
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => settingsBtnRef.current?.focus());
+    }
+  }, []);
+
+  const handleSettingsSaved = useCallback(() => {
+    invalidateTickerTapeDisplay(null, true);
+  }, []);
 
   useEffect(() => {
     if (typeof document === 'undefined') return undefined;
@@ -170,10 +188,10 @@ export const TickerTape = memo(function TickerTape({
     statusTitle = '正在载入工作台行情滚动条';
   } else if (!hasItems) {
     tone = 'idle';
-    statusText = live.data.activeSources.length > 0 ? '采集中' : '无行情源';
+    statusText = live.data.activeSources.length > 0 ? '采集中' : '未选行情';
     statusTitle = live.data.activeSources.length > 0
       ? '已启用行情源正在采集首轮数据，就绪后自动滚动'
-      : '当前未启用任何公开行情模块';
+      : '当前未启用任何公开行情板块，点击右侧设置调整';
   } else if (paused) {
     if (readStale || allStale) {
       tone = 'warn';
@@ -212,7 +230,8 @@ export const TickerTape = memo(function TickerTape({
       : '实时行情';
   }
 
-  const effectivePaused = paused || docHidden;
+  const effectivePaused = paused || docHidden || settingsOpen;
+  const pace = live.data?.speed ?? 'normal';
   const renderGroup = (clone: boolean) => {
     const nodes = [];
     for (let round = 0; round < repeats; round++) {
@@ -249,7 +268,7 @@ export const TickerTape = memo(function TickerTape({
     </div>
     <div className="ticker-viewport">
       {hasItems ? (
-        <div className="ticker-track" data-speed={speed}>
+        <div className="ticker-track" data-speed={speed} data-pace={pace}>
           {renderGroup(false)}
           {renderGroup(true)}
         </div>
@@ -282,6 +301,18 @@ export const TickerTape = memo(function TickerTape({
         </button>
       ) : null}
       <button
+        ref={settingsBtnRef}
+        type="button"
+        className="ticker-btn"
+        aria-label="底栏行情设置"
+        aria-haspopup="dialog"
+        aria-expanded={settingsOpen}
+        title="设置显示板块、自选与持仓自动导入"
+        onClick={() => setSettingsOpen(true)}
+      >
+        <SlidersHorizontal size={13} aria-hidden="true" />
+      </button>
+      <button
         type="button"
         className="ticker-btn"
         aria-label="收起行情滚动条"
@@ -291,5 +322,17 @@ export const TickerTape = memo(function TickerTape({
         <ChevronDown size={14} aria-hidden="true" />
       </button>
     </div>
+    {settingsOpen && typeof document !== 'undefined' ? createPortal(
+      <LazyBoundary what="底栏行情设置" className="ticker-settings-fallback" onDismiss={closeSettings} dismissLabel="关闭">
+        <Suspense fallback={null}>
+          <TickerTapeSettingsDialog
+            onClose={closeSettings}
+            onSaved={handleSettingsSaved}
+            onExpired={onExpired}
+          />
+        </Suspense>
+      </LazyBoundary>,
+      document.body,
+    ) : null}
   </section>;
 });

@@ -1,13 +1,35 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { openAssetDb } from '../src/asset/db.ts';
+import { createPositionsService } from '../src/asset/positions-service.ts';
+import { position, PositionsPermissionError } from '../src/asset/positions-values.ts';
+import { ContractError } from '../src/contracts.ts';
+import type { NativePortfolioAccountsSnapshot } from '../src/dual-leg/native-portfolio.ts';
 import { VAR_DIRECTORY_TTL_MS } from '../src/market/observer-protocol.ts';
 import { createOptionsIvMonitor, type DeribitIvSource, type IvMonitorView } from '../src/options/iv-monitor.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { READ_BASE, READ_CACHE, READ_VERSION, restoreView, versionLength } from '../src/read-view.ts';
 import type { MonitorRuntime } from '../src/service/monitor.ts';
-import { createTickerTapeReader } from '../src/service/ticker-tape.ts';
-import { parseTickerTapeView, TICKER_TAPE_PATH } from '../src/ticker-tape.ts';
+import { createTickerTapeConfigStore, TICKER_TAPE_CONFIG_FILE } from '../src/service/ticker-tape-config.ts';
+import {
+  collectHeldTickerSymbols,
+  normalizeHeldTickerSymbol,
+  POSITION_SNAPSHOT_MAX_AGE_MS,
+} from '../src/service/ticker-tape-positions.ts';
+import { createTickerTapeReader, createTickerTapeService } from '../src/service/ticker-tape.ts';
+import {
+  DEFAULT_TICKER_SYMBOLS,
+  MAX_AUTO_POSITION_SYMBOLS,
+  MAX_CUSTOM_TICKER_SYMBOLS,
+  TICKER_TAPE_CONFIG_PATH,
+  TICKER_TAPE_PATH,
+  parseTickerTapeConfigView,
+  parseTickerTapeView,
+} from '../src/ticker-tape.ts';
 import type { VarListingDetail } from '../src/var-screener/feed.ts';
 import { PERPETUAL_STALE_MS, type PerpetualQuote } from '../src/vendor/perpetual-stream.mjs';
 import { createExecutorServer } from './executor-http-fixture.ts';
@@ -456,4 +478,558 @@ test('createTickerTapeReader 与真实 createOptionsIvMonitor 集成（合法 7d
   assert.equal(view.items[3]!.symbol, 'ETH DVOL');
   assert.equal(view.items[3]!.value, 62);
   assert.equal(view.staleCount, 0);
+});
+
+test('createTickerTapeConfigStore 持久化、乐观锁冲突、坏文件回退与异常写入保护', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-ticker-cfg-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let now = BASE_NOW;
+
+  // 缺省文件返回默认配置
+  const store1 = createTickerTapeConfigStore({ dir, now: () => now });
+  const initCfg = store1.getConfig();
+  assert.equal(initCfg.revision, 0);
+  assert.equal(initCfg.autoImportPositions, true);
+  assert.equal(initCfg.pinPositionsFirst, true);
+  assert.equal(initCfg.markPositions, true);
+  assert.equal(initCfg.speed, 'normal');
+  assert.deepEqual(initCfg.symbols, [...DEFAULT_TICKER_SYMBOLS]);
+  assert.equal(store1.storageError(), null);
+
+  // 正常原子写入并可由新实例重载
+  const saved = store1.save({
+    expectedRevision: 0,
+    sections: { perpetual: true, oil: false, goldoil: true, hynix: true, anthropic: false, optionsIv: true },
+    symbols: ['hype', 'BTC', 'btc', 'NVDA'],
+    autoImportPositions: true,
+    pinPositionsFirst: false,
+    markPositions: true,
+    speed: 'fast',
+  });
+  assert.equal(saved.ok, true);
+  if (saved.ok) {
+    assert.equal(saved.config.revision, 1);
+    assert.equal(saved.config.updatedAt, BASE_NOW);
+    assert.deepEqual(saved.config.symbols, ['HYPE', 'BTC', 'NVDA']);
+    assert.equal(saved.config.sections.oil, false);
+    assert.equal(saved.config.speed, 'fast');
+  }
+
+  const reloaded = createTickerTapeConfigStore({ dir, now: () => now });
+  assert.equal(reloaded.storageError(), null);
+  assert.deepEqual(reloaded.getConfig(), store1.getConfig());
+
+  // 过期 expectedRevision 返回冲突且不修改状态
+  const conflict = reloaded.save({
+    expectedRevision: 0,
+    sections: { perpetual: true, oil: true, goldoil: true, hynix: true, anthropic: true, optionsIv: true },
+    symbols: ['BTC'],
+    autoImportPositions: false,
+    pinPositionsFirst: true,
+    markPositions: true,
+    speed: 'slow',
+  });
+  assert.equal(conflict.ok, false);
+  if (!conflict.ok) {
+    assert.equal(conflict.reason, 'conflict');
+    assert.equal(conflict.current.revision, 1);
+  }
+  assert.equal(reloaded.getConfig().revision, 1);
+
+  // 非法参数抛 ContractError(400)
+  const validBase = {
+    expectedRevision: 1,
+    sections: { perpetual: true, oil: true, goldoil: true, hynix: true, anthropic: true, optionsIv: true },
+    symbols: ['BTC'],
+    autoImportPositions: true,
+    pinPositionsFirst: true,
+    markPositions: true,
+    speed: 'normal',
+  };
+  for (const bad of [
+    { ...validBase, extraKey: 1 },
+    { ...validBase, expectedRevision: -1 },
+    { ...validBase, sections: { perpetual: true } },
+    { ...validBase, symbols: ['bad sym!'] },
+    { ...validBase, symbols: Array.from({ length: MAX_CUSTOM_TICKER_SYMBOLS + 1 }, (_, i) => `T${i}`) },
+    { ...validBase, speed: 'turbo' },
+    { ...validBase, autoImportPositions: 'yes' },
+  ]) {
+    assert.throws(
+      () => reloaded.save(bad),
+      err => err instanceof ContractError && err.status === 400 && err.code === 'invalid_ticker_tape_config',
+    );
+  }
+
+  // 损坏 JSON 与超 16 KiB 文件均回退默认并上报 storageError；重新保存可恢复
+  const filePath = join(dir, TICKER_TAPE_CONFIG_FILE);
+  writeFileSync(filePath, '{bad json', 'utf8');
+  const corruptStore = createTickerTapeConfigStore({ dir, now: () => now });
+  assert.equal(corruptStore.getConfig().revision, 0);
+  assert.ok(corruptStore.storageError()?.includes('损坏'));
+  const recovered = corruptStore.save({ ...validBase, expectedRevision: 0 });
+  assert.equal(recovered.ok, true);
+  assert.equal(corruptStore.storageError(), null);
+
+  writeFileSync(filePath, ' '.repeat(17 * 1024), 'utf8');
+  const hugeStore = createTickerTapeConfigStore({ dir, now: () => now });
+  assert.equal(hugeStore.getConfig().revision, 0);
+  assert.ok(hugeStore.storageError()?.includes('16 KiB'));
+
+  // 目标路径为非常规文件（目录）时读回退默认、写抛 503 且不篡改内存状态
+  const badDir = mkdtempSync(join(tmpdir(), 'tp-ticker-dir-'));
+  t.after(() => rmSync(badDir, { recursive: true, force: true }));
+  mkdirSync(join(badDir, TICKER_TAPE_CONFIG_FILE));
+  const dirStore = createTickerTapeConfigStore({ dir: badDir, now: () => now });
+  assert.equal(dirStore.getConfig().revision, 0);
+  assert.ok(dirStore.storageError()?.includes('非常规文件') || dirStore.storageError()?.includes('不是常规文件'));
+  assert.throws(
+    () => dirStore.save({ ...validBase, expectedRevision: 0 }),
+    err => err instanceof ContractError && err.status === 503 && err.code === 'ticker_tape_config_storage',
+  );
+  assert.equal(dirStore.getConfig().revision, 0);
+
+  // 若环境允许创建符号链接，额外核验符号链接拒绝读写
+  const symDir = mkdtempSync(join(tmpdir(), 'tp-ticker-sym-'));
+  t.after(() => rmSync(symDir, { recursive: true, force: true }));
+  const targetFile = join(symDir, 'real.json');
+  writeFileSync(targetFile, JSON.stringify(initCfg), 'utf8');
+  let symlinkCreated = false;
+  try {
+    symlinkSync(targetFile, join(symDir, TICKER_TAPE_CONFIG_FILE));
+    symlinkCreated = true;
+  } catch {
+    // 非管理员 Windows 可能禁止创建符号链接；上述目录路径已覆盖非正则文件分支
+  }
+  if (symlinkCreated) {
+    const symStore = createTickerTapeConfigStore({ dir: symDir, now: () => now });
+    assert.ok(symStore.storageError()?.includes('符号链接'));
+    assert.throws(
+      () => symStore.save({ ...validBase, expectedRevision: 0 }),
+      err => err instanceof ContractError && err.status === 503,
+    );
+  }
+});
+
+test('normalizeHeldTickerSymbol 与 collectHeldTickerSymbols 正确归一并过滤模拟/零仓/过期快照', () => {
+  // 股票永续、期权、乘数缩放加密与稳定币过滤
+  assert.equal(normalizeHeldTickerSymbol('AMDSTOCKUSDT', 'binance'), 'AMD');
+  assert.equal(normalizeHeldTickerSymbol('BRKBUSDT', 'binance'), 'BRK.B');
+  assert.equal(normalizeHeldTickerSymbol('xyz:NVDA', 'hyperliquid', 'xyz'), 'NVDA');
+  assert.equal(normalizeHeldTickerSymbol('io:MU', 'hyperliquid', 'io'), 'MU');
+  assert.equal(normalizeHeldTickerSymbol('BTC-27MAR26-90000-C', 'bybit'), 'BTC');
+  assert.equal(normalizeHeldTickerSymbol('ETH-260327-3500-P', 'bybit'), 'ETH');
+  assert.equal(normalizeHeldTickerSymbol('1000PEPEUSDT', 'binance'), 'PEPE');
+  assert.equal(normalizeHeldTickerSymbol('kPEPE', 'hyperliquid'), 'PEPE');
+  assert.equal(normalizeHeldTickerSymbol('USDT', 'binance'), null);
+  assert.equal(normalizeHeldTickerSymbol('USDCUSDT', 'binance'), null);
+  assert.equal(normalizeHeldTickerSymbol('ASTER:AI:CONTRACT', 'aster'), null);
+
+  const now = BASE_NOW;
+  const collected = collectHeldTickerSymbols({
+    asset: () => ({
+      ready: true,
+      positions: [
+        // 同一股票合约重复出现且带未去后缀 symbol，不应把 AMDSTOCK 泄漏进结果
+        { exchange: 'binance', scope: 'um', symbol: 'AMDSTOCK', instrumentId: 'AMDSTOCKUSDT', fetchedAt: now - 5_000 },
+        { exchange: 'binance', scope: 'um', symbol: 'AMDSTOCK', instrumentId: 'AMDSTOCKUSDT', fetchedAt: now - 4_000 },
+        { exchange: 'hyperliquid', scope: 'xyz', symbol: 'NVDA', instrumentId: 'xyz:NVDA', fetchedAt: now - 10_000 },
+        // 超过 30 分钟与未来 10 秒快照应被过滤
+        { exchange: 'binance', scope: 'um', symbol: 'OLD', instrumentId: 'OLDUSDT', fetchedAt: now - POSITION_SNAPSHOT_MAX_AGE_MS - 1 },
+        { exchange: 'binance', scope: 'um', symbol: 'FUT', instrumentId: 'FUTUSDT', fetchedAt: now + 10_000 },
+      ],
+    }),
+    nativePortfolio: () => ({
+      accounts: [
+        {
+          venue: 'binance',
+          accountId: 'masked',
+          positions: {
+            receivedAt: now - 5_000,
+            data: [
+              { symbol: 'HYPE', venueSymbol: 'HYPEUSDT', quantity: '12.5' },
+              { symbol: 'ZERO', venueSymbol: 'ZEROUSDT', quantity: '0' },
+            ],
+          },
+        },
+        {
+          venue: 'okx',
+          accountId: 'masked',
+          positions: {
+            receivedAt: now - POSITION_SNAPSHOT_MAX_AGE_MS - 1_000,
+            data: [{ symbol: 'STALE', venueSymbol: 'STALE-USDT-SWAP', quantity: '5' }],
+          },
+        },
+      ],
+    } as unknown as NativePortfolioAccountsSnapshot),
+    crossEx: () => ({ configured: true, owned: { GATE: '10', BINANCE: '-10', OKX: '0' } }),
+    cexWick: () => ({
+      status: 'running',
+      mode: 'live',
+      observeOnly: false,
+      positions: [
+        { symbol: 'WIFUSDT', venue: 'gate', mode: 'live', status: 'open' },
+        { symbol: 'SHADOWUSDT', venue: 'gate', mode: 'shadow', status: 'open' },
+        { symbol: 'CLOSEDUSDT', venue: 'gate', mode: 'live', status: 'closed' },
+      ],
+      attentionPositions: [
+        { symbol: 'SUIUSDT', venue: 'bitget', mode: 'live', status: 'attention' },
+      ],
+    }),
+    exdivArb: () => ({
+      positions: [
+        { mode: 'live', status: 'open', leg1Venue: 'binance', leg1Symbol: 'TSLLUSDT', leg2Venue: 'hyperliquid', leg2Symbol: 'xyz:TSLA' },
+        { mode: 'shadow', status: 'open', leg1Venue: 'binance', leg1Symbol: 'FAKEUSDT', leg2Venue: 'hyperliquid', leg2Symbol: 'xyz:FAKE' },
+        { mode: 'live', status: 'closed', leg1Venue: 'binance', leg1Symbol: 'DONEUSDT', leg2Venue: 'hyperliquid', leg2Symbol: 'xyz:DONE' },
+      ],
+    }),
+    options: () => ({
+      running: () => ({ runtime: {}, engine: {} }),
+      state: () => ({
+        positions: {
+          at: now - 3_000,
+          rows: [
+            { symbol: 'BTC-27MAR26-90000-C', size: '0.5' },
+            { symbol: 'ETH-27MAR26-3000-P', size: '0' },
+          ],
+        },
+      }),
+    }),
+    oilPositions: () => ({
+      accounts: [{ venue: 'binance', receivedAt: now - 2_000, long: { CLUSDT: '2' }, short: { BZUSDT: '0' } }],
+    }),
+    apyxExec: () => ({
+      mode: 'live',
+      activePositions: [
+        { mode: 'live', status: 'hedged', hedgedStrcQty: '5', unwoundStrcQty: '1' },
+        { mode: 'live', status: 'hedged', hedgedStrcQty: '5', unwoundStrcQty: '5' },
+        { mode: 'shadow', status: 'hedged', hedgedStrcQty: '5', unwoundStrcQty: '0' },
+      ],
+    }),
+    apyxFlashLoop: () => ({
+      mode: 'live',
+      activePositions: [
+        { mode: 'live', status: 'active', hedgeSymbol: 'MSTRUSDT', hedgeQty: '3', unwoundHedgeQty: '0' },
+      ],
+    }),
+  }, now);
+
+  assert.equal(collected.ready, true);
+  assert.deepEqual(collected.symbols, ['AMD', 'NVDA', 'HYPE', 'KORU', 'WIF', 'SUI', 'TSLL', 'TSLA', 'BTC', 'CL', 'STRC', 'MSTR']);
+  assert.ok(!collected.symbols.includes('AMDSTOCK'));
+});
+
+test('Asset positionsService.peekHeld 仅返回纯公开标的引用并尊重权限吊销与零仓过滤', async t => {
+  const db = openAssetDb(':memory:');
+  t.after(() => db.close());
+  const credentials = new Map<string, unknown>();
+  let rev = 0;
+  const saveConn = (key: string, value: unknown) => {
+    const encrypted = `enc-${++rev}`;
+    credentials.set(encrypted, value);
+    db.prepare('INSERT INTO connections(exchange,encrypted,updated_at) VALUES(?,?,?) ON CONFLICT(exchange) DO UPDATE SET encrypted=excluded.encrypted')
+      .bind(key, encrypted, new Date(BASE_NOW).toISOString()).run();
+  };
+  saveConn('binance', { exchange: 'binance', apiKey: 'synthetic-key', apiSecret: 'synthetic-secret' });
+  const unseal = (v: string) => credentials.get(v);
+
+  let clock = BASE_NOW;
+  let allowPerm = true;
+  const service = createPositionsService({
+    now: () => clock,
+    permission: async () => {
+      if (!allowPerm) throw new PositionsPermissionError();
+    },
+    read: async (_credentials, scopeId) => (
+      scopeId === 'um'
+        ? [
+            { ...position('NVDASTOCKUSDT', 'long', '12.5', 'NVDA'), unrealizedPnl: '999.99' },
+            position('ZEROUSDT', 'long', '0', 'ZERO'),
+          ]
+        : []
+    ),
+  });
+  t.after(() => service.close());
+
+  // 尚未读取前无缓存
+  assert.deepEqual(service.peekHeld(db), { ready: false, positions: [] });
+
+  await service.read(() => db, unseal);
+  await service.idle();
+  const snap = service.peekHeld(db);
+  assert.equal(snap.ready, true);
+  assert.equal(snap.positions.length, 1);
+  assert.deepEqual(Object.keys(snap.positions[0]!).sort(), ['exchange', 'fetchedAt', 'instrumentId', 'scope', 'symbol']);
+  assert.equal(snap.positions[0]!.instrumentId, 'NVDASTOCKUSDT');
+  assert.ok(!JSON.stringify(snap).includes('999.99'));
+  assert.ok(!JSON.stringify(snap).includes('12.5'));
+
+  // 超过 30 分钟后忽略过期快照
+  clock += POSITION_SNAPSHOT_MAX_AGE_MS + 1_000;
+  assert.deepEqual(service.peekHeld(db), { ready: false, positions: [] });
+
+  // 凭据被吊销后 peekHeld 必须立即排除
+  clock = BASE_NOW + 120_000;
+  await service.read(() => db, unseal);
+  await service.idle();
+  assert.equal(service.peekHeld(db).positions.length, 1);
+
+  allowPerm = false;
+  clock += 120_000;
+  await service.read(() => db, unseal);
+  await service.idle();
+  assert.deepEqual(service.peekHeld(db), { ready: false, positions: [] });
+});
+
+test('createTickerTapeService 持仓自动导入、置顶标注、板块优先级、配额防饿死与零隐私泄露', () => {
+  const now = BASE_NOW;
+  const extraQuotes = Array.from({ length: 18 }, (_, i) => perpQuote({
+    exchange: 'binance',
+    base: `COIN${i}`,
+    symbol: `COIN${i}USDT`,
+    mark: 10 + i,
+    markAt: now - 1_000,
+  }));
+  const monitor = mockMonitor({
+    quotes: [
+      perpQuote({ exchange: 'binance', base: 'BTC', symbol: 'BTCUSDT', mark: 95_000, markAt: now - 1_000 }),
+      perpQuote({ exchange: 'hl-xyz', base: 'EQUITY:NVDA', symbol: 'xyz:NVDA', quoteCurrency: 'USDC', mark: 142.5, markAt: now - 1_000 }),
+      // 乘数合约 quote.mark 已在流层除回单币价，直接采用不二次缩放
+      perpQuote({ exchange: 'binance', base: '1000PEPE', symbol: '1000PEPEUSDT', mark: 0.000018, markAt: now - 1_000 }),
+      perpQuote({ exchange: 'binance', base: 'CL', symbol: 'CLUSDT', mark: 71.2, markAt: now - 1_000 }),
+      ...extraQuotes,
+    ],
+    oil: {
+      source: 'Binance',
+      status: 'live',
+      fetchedAt: new Date(now - 2_000).toISOString(),
+      staleAfterMs: 60_000,
+      brent: { markPx: 74.8 },
+      wti: { markPx: 71.2 },
+    },
+    hynix: {
+      source: 'Binance',
+      status: 'live',
+      fetchedAt: new Date(now - 2_000).toISOString(),
+      staleAfterMs: 60_000,
+      adr: 145.6,
+      premium: 1.25,
+    },
+  });
+
+  // 20 个无报价现货币在前，后面跟着有报价的 NVDA、PEPE 与 18 个有报价币；验证不会饿死 16 个自动导入配额
+  const unmappedHeld = Array.from({ length: 20 }, (_, i) => ({
+    exchange: 'binance' as const,
+    scope: 'spot',
+    symbol: `UNMAPPED${i}`,
+    instrumentId: `UNMAPPED${i}USDT`,
+    fetchedAt: now - 2_000,
+  }));
+  const service = createTickerTapeService({
+    monitor: () => monitor,
+    heldPositions: {
+      asset: () => ({
+        ready: true,
+        positions: [
+          ...unmappedHeld,
+          { exchange: 'hyperliquid', scope: 'xyz', symbol: 'NVDA', instrumentId: 'xyz:NVDA', fetchedAt: now - 2_000 },
+          { exchange: 'binance', scope: 'um', symbol: '1000PEPE', instrumentId: '1000PEPEUSDT', fetchedAt: now - 2_000 },
+          { exchange: 'binance', scope: 'um', symbol: 'CL', instrumentId: 'CLUSDT', fetchedAt: now - 2_000 },
+          ...Array.from({ length: 18 }, (_, i) => ({
+            exchange: 'binance' as const,
+            scope: 'um',
+            symbol: `COIN${i}`,
+            instrumentId: `COIN${i}USDT`,
+            fetchedAt: now - 2_000,
+          })),
+        ],
+      }),
+    },
+    now: () => now,
+  });
+
+  const view1 = service.view();
+  assert.deepEqual(parseTickerTapeView(view1), view1);
+  // 持仓置顶且标注 fromPosition；CL 由 oil:brent 专项卡去重承载，不重复出现 perp:CL
+  assert.equal(view1.items[0]!.id, 'perp:NVDA');
+  assert.equal(view1.items[0]!.category, 'equity');
+  assert.equal(view1.items[0]!.fromPosition, true);
+  const pepe = view1.items.find(item => item.id === 'perp:PEPE');
+  assert.ok(pepe);
+  assert.equal(pepe.value, 0.000018);
+  assert.equal(pepe.fromPosition, true);
+  assert.equal(view1.items.some(item => item.id === 'perp:CL'), false, '原油专项启用时不得重复生成 perp:CL');
+  const oilCard = view1.items.find(item => item.id === 'oil:brent');
+  assert.ok(oilCard && oilCard.fromPosition === true);
+  // 非自选额外持仓受 MAX_AUTO_POSITION_SYMBOLS（16）限制：NVDA + PEPE + COIN0..COIN13 共 16 个
+  const extraHeldPerps = view1.items.filter(item => item.id.startsWith('perp:') && !DEFAULT_TICKER_SYMBOLS.includes(item.symbol as typeof DEFAULT_TICKER_SYMBOLS[number]));
+  assert.equal(extraHeldPerps.length, MAX_AUTO_POSITION_SYMBOLS);
+
+  // configView 上报可匹配持仓与 unmappedCount，且 JSON 中绝不含私有字段
+  const cfg1 = service.configView();
+  assert.deepEqual(parseTickerTapeConfigView(cfg1), cfg1);
+  assert.equal(cfg1.detectedPositions.sourcesReady, true);
+  assert.equal(cfg1.detectedPositions.unmappedCount, 20);
+  assert.ok(cfg1.detectedPositions.symbols.includes('NVDA'));
+  assert.ok(cfg1.detectedPositions.symbols.includes('PEPE'));
+  assert.ok(cfg1.detectedPositions.symbols.includes('CL'));
+  const serialized = JSON.stringify({ view1, cfg1 });
+  for (const forbidden of ['quantity', 'notional', 'unrealizedPnl', 'accountName', 'accountId', 'uid', 'walletAddress']) {
+    assert.ok(!serialized.includes(`"${forbidden}"`), `响应不得泄露私有字段 ${forbidden}`);
+  }
+
+  // 关闭原油板块后，即使持有 CL 也不得通过永续把 CL 拉回；同时关闭置顶和徽章
+  const save1 = service.saveConfig({
+    expectedRevision: 0,
+    sections: { perpetual: true, oil: false, goldoil: true, hynix: true, anthropic: true, optionsIv: true },
+    symbols: ['BTC'],
+    autoImportPositions: true,
+    pinPositionsFirst: false,
+    markPositions: false,
+    speed: 'slow',
+  });
+  assert.equal(save1.conflict, false);
+  const view2 = service.view();
+  assert.equal(view2.speed, 'slow');
+  assert.equal(view2.configRevision, 1);
+  assert.equal(view2.items[0]!.id, 'perp:BTC', '关闭置顶时保留自选优先顺序');
+  assert.equal(view2.items.some(item => item.id === 'oil:brent' || item.id === 'perp:CL'), false, '关闭原油板块后持仓不得绕过开关');
+  assert.equal(view2.items.some(item => item.fromPosition), false, '关闭徽章时不得输出 fromPosition');
+
+  // 关闭自动导入持仓后仅展示自选与启用板块
+  const save2 = service.saveConfig({
+    expectedRevision: 1,
+    sections: { perpetual: true, oil: false, goldoil: false, hynix: true, anthropic: false, optionsIv: false },
+    symbols: ['BTC'],
+    autoImportPositions: false,
+    pinPositionsFirst: true,
+    markPositions: true,
+    speed: 'normal',
+  });
+  assert.equal(save2.conflict, false);
+  assert.deepEqual(service.view().items.map(item => item.id), ['perp:BTC', 'hynix:skh']);
+});
+
+test('HTTP GET/PUT /api/ticker-tape/config 鉴权、CSRF、409 冲突与底栏立即刷新无陈旧 204', async t => {
+  const harness = createHarness();
+  const readTokens = createReadTokens({ dir: harness.dir, log() {} });
+  const publicToken = readTokens.generate({ name: 'readonly-cfg', scopes: ['public'] }).token;
+  const service = createTickerTapeService({
+    dir: harness.dir,
+    monitor: () => mockMonitor({
+      enabled: { perpetual: true, oil: true, goldoil: false, hynix: false, anthropic: false },
+      quotes: [
+        perpQuote({ base: 'BTC', symbol: 'BTCUSDT', mark: 95_000, markAt: BASE_NOW - 1_000 }),
+        perpQuote({ base: 'HYPE', symbol: 'HYPEUSDT', mark: 24.5, markAt: BASE_NOW - 1_000 }),
+      ],
+      oil: {
+        source: 'Binance',
+        status: 'live',
+        fetchedAt: new Date(BASE_NOW - 1_000).toISOString(),
+        staleAfterMs: 60_000,
+        brent: { markPx: 75 },
+        wti: { markPx: 71 },
+      },
+    }),
+    now: () => BASE_NOW,
+  });
+
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'ticker-cfg-token',
+    readTokens,
+    views: { tickerTape: service.view, tickerTapeConfig: { view: service.configView, save: service.saveConfig } },
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    harness.dispose();
+  });
+
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  assert.equal((await fetch(base + TICKER_TAPE_CONFIG_PATH)).status, 401);
+  assert.equal((await fetch(base + TICKER_TAPE_CONFIG_PATH, { headers: { authorization: 'Bearer ' + publicToken } })).status, 403);
+  assert.equal((await fetch(base + TICKER_TAPE_CONFIG_PATH, {
+    method: 'PUT',
+    headers: { authorization: 'Bearer ' + publicToken, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: '{}',
+  })).status, 403);
+
+  const login = await fetch(base + '/login?token=ticker-cfg-token', { redirect: 'manual' });
+  const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+
+  // 查询参数拒绝 400
+  assert.equal((await fetch(base + TICKER_TAPE_CONFIG_PATH + '?a=1', { headers: { cookie } })).status, 400);
+
+  // 初始读取配置与底栏快照（记录 READ_VERSION）
+  const cfgRes = await fetch(base + TICKER_TAPE_CONFIG_PATH, { headers: { cookie } });
+  assert.equal(cfgRes.status, 200);
+  const cfg0 = parseTickerTapeConfigView(await cfgRes.json());
+  assert.equal(cfg0.config.revision, 0);
+
+  const tape0 = await fetch(base + TICKER_TAPE_PATH, { headers: { cookie, [READ_CACHE]: '1' } });
+  assert.equal(tape0.status, 200);
+  const ver0 = tape0.headers.get(READ_VERSION)!;
+  assert.ok(ver0);
+
+  // 缺少 x-pa-executor CSRF 头应被拒绝
+  const noCsrf = await fetch(base + TICKER_TAPE_CONFIG_PATH, {
+    method: 'PUT',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ ...cfg0.config, expectedRevision: 0 }),
+  });
+  assert.equal(noCsrf.status, 403);
+
+  // 合法 PUT 更新配置，紧接着带旧 READ_VERSION 请求 /api/ticker-tape 必须立刻返回 200 新配置
+  const nextPayload = {
+    expectedRevision: 0,
+    sections: { perpetual: true, oil: false, goldoil: false, hynix: false, anthropic: false, optionsIv: false },
+    symbols: ['HYPE', 'BTC'],
+    autoImportPositions: false,
+    pinPositionsFirst: true,
+    markPositions: true,
+    speed: 'fast',
+  };
+  const put1 = await fetch(base + TICKER_TAPE_CONFIG_PATH, {
+    method: 'PUT',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify(nextPayload),
+  });
+  assert.equal(put1.status, 200);
+  const cfg1 = parseTickerTapeConfigView(await put1.json());
+  assert.equal(cfg1.config.revision, 1);
+  assert.deepEqual(cfg1.config.symbols, ['HYPE', 'BTC']);
+
+  const tape1 = await fetch(base + TICKER_TAPE_PATH, { headers: { cookie, [READ_CACHE]: ver0 } });
+  assert.equal(tape1.status, 200, '配置变更后不应返回旧 204');
+  const rawTape0 = await tape0.text();
+  const rawTape1 = await tape1.text();
+  const ver1 = tape1.headers.get(READ_VERSION)!;
+  const decoded1 = tape1.headers.get(READ_BASE) === ver0
+    ? restoreView(rawTape0, JSON.parse(rawTape1), versionLength(ver1))
+    : rawTape1;
+  const view1 = parseTickerTapeView(JSON.parse(decoded1));
+  assert.equal(view1.configRevision, 1);
+  assert.equal(view1.speed, 'fast');
+  assert.deepEqual(view1.items.map(i => i.id), ['perp:HYPE', 'perp:BTC']);
+
+  // 过期 expectedRevision 返回 409 config_changed 与最新 current 视图
+  const putConflict = await fetch(base + TICKER_TAPE_CONFIG_PATH, {
+    method: 'PUT',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify(nextPayload),
+  });
+  assert.equal(putConflict.status, 409);
+  const conflictBody = await putConflict.json() as { code: string; current: unknown };
+  assert.equal(conflictBody.code, 'config_changed');
+  assert.equal(parseTickerTapeConfigView(conflictBody.current).config.revision, 1);
+
+  // 未装配 views.tickerTapeConfig 时返回 404
+  const bareServer = createExecutorServer({ executor: harness.ex, accessToken: 'bare-cfg' });
+  await new Promise<void>(resolve => bareServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => bareServer.close(() => resolve())));
+  const bareBase = 'http://127.0.0.1:' + (bareServer.address() as AddressInfo).port;
+  const bareLogin = await fetch(bareBase + '/login?token=bare-cfg', { redirect: 'manual' });
+  const bareCookie = bareLogin.headers.get('set-cookie')!.split(';')[0]!;
+  assert.equal((await fetch(bareBase + TICKER_TAPE_CONFIG_PATH, { headers: { cookie: bareCookie } })).status, 404);
 });

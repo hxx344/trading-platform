@@ -513,6 +513,47 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       }
       return scopes;
     },
+    /** Pure in-memory held symbol refs for public market ticker display (zero account/size/PnL fields, zero disk/network I/O). */
+    peekHeld(database: Database | null, maxAgeMs = 30 * 60_000): {
+      ready: boolean;
+      positions: { exchange: PositionsExchangeId; scope: string; symbol: string; instrumentId: string; fetchedAt: number }[];
+    } {
+      selectFile(database);
+      let ready = false;
+      const positions: { exchange: PositionsExchangeId; scope: string; symbol: string; instrumentId: string; fetchedAt: number }[] = [];
+      const currentNow = now();
+      for (const account of sourceAccounts(database, variationalSession)) {
+        if (!account.row && !account.sharedVar) continue;
+        const revision = account.sharedVar ? account.sharedVar.revision : revisionOf(account.row!.encrypted);
+        const catalog = POSITIONS_CATALOG.find(item => item.id === account.exchange)!;
+        const inactive = inactiveScopes(account, catalog.scopes, revision);
+        for (const definition of catalog.scopes) {
+          if (definition.unsupported || inactive.has(definition.id)) continue;
+          const cached = entries.get(cacheKey(account.key, definition.id));
+          const entry = cached?.revision === revision ? cached : undefined;
+          if (entry) checkRestored(entry);
+          const authorized = entry?.positionGeneration?.permissionCurrent() ?? true;
+          const rawFetchedAt = entry?.scope.fetchedAt;
+          if (!entry || !authorized || !rawFetchedAt) continue;
+          const fetchedAt = Date.parse(rawFetchedAt);
+          if (!Number.isFinite(fetchedAt) || fetchedAt <= 0 || currentNow - fetchedAt > maxAgeMs || fetchedAt > currentNow + 5_000) {
+            continue;
+          }
+          ready = true;
+          for (const item of entry.scope.positions) {
+            if (!/[1-9]/.test(item.quantity)) continue;
+            positions.push({
+              exchange: account.exchange,
+              scope: definition.id,
+              symbol: item.symbol,
+              instrumentId: item.instrumentId,
+              fetchedAt,
+            });
+          }
+        }
+      }
+      return { ready, positions };
+    },
     async idle() {
       while ([...entries.values()].some(entry => entry.pending || entry.cycleJob)) await Promise.allSettled([...entries.values()].flatMap(entry => [entry.pending, entry.cycleJob]));
     },

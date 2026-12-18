@@ -46,9 +46,11 @@ export function invalidateMutationReads(path: string, finished: boolean): void {
     return;
   }
   const monitor = /^\/api\/monitor\/(oil|goldoil|hynix|anthropic|perpetual)\//.exec(path);
-  const prefix = path.startsWith('/api/asset/') ? '/api/asset/' : path.startsWith('/api/cap-yt/') ? '/api/cap-yt' : monitor?.[0] ?? '/api/';
-  const changesScope = /^\/api\/(?:asset\/(?:connections|aster-accounts|evm-wallets|import)(?:\/|$)|cap-yt\/(?:cost-basis|hedges\/)|import$)/.test(path) ||
-    Boolean(monitor && /\/control$/.test(path));
+  const tickerConfig = path === '/api/ticker-tape/config';
+  const prefix = tickerConfig ? '/api/ticker-tape' : path.startsWith('/api/asset/') ? '/api/asset/' : path.startsWith('/api/cap-yt/') ? '/api/cap-yt' : monitor?.[0] ?? '/api/';
+  const changesScope = tickerConfig
+    || /^\/api\/(?:asset\/(?:connections|aster-accounts|evm-wallets|import)(?:\/|$)|cap-yt\/(?:cost-basis|hedges\/)|import$)/.test(path)
+    || Boolean(monitor && /\/control$/.test(path));
   if (changesScope) {
     views.deletePrefix(prefix);
     if (path.startsWith('/api/asset/')) views.deletePrefix('/api/cap-yt');

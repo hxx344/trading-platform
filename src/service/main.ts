@@ -52,7 +52,7 @@ import { createRollbackPreviewView } from './rollback-preview.ts';
 import { buildServiceBackgroundTasks, buildServiceStatusView, detectInstallRestartSignal, type StartOptions } from './runtime-assembly.ts';
 import { createServiceLog, teeStream, type ServiceLog } from './service-log.ts';
 import { createSummary } from './summary.ts';
-import { createTickerTapeReader } from './ticker-tape.ts';
+import { createTickerTapeService } from './ticker-tape.ts';
 import { legacyUpdateJob } from './update-legacy.ts';
 import type { Watch } from './watch.ts';
 import { createXyzLabReader } from './xyz-lab.ts';
@@ -404,6 +404,27 @@ async function startWired(
       nativeSpreadExecution, verifyNativeSpreadExecution, assetModule,
     });
     const boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
+    const tickerTapeService = createTickerTapeService({
+      dir,
+      monitor: () => domains.monitor,
+      optionsIv: () => domains.optionsIv?.monitor ?? null,
+      varDirectory: () => observation.varDirectory?.allDetails() ?? null,
+      heldPositions: {
+        asset: () => domains.asset?.cachedHeldPositions?.() ?? null,
+        nativePortfolio: () => (executor.nativeConfigured() ? executor.nativePortfolioAccounts() : null),
+        crossEx: () => domains.crossEx?.readonlyState() ?? null,
+        cexWick: () => domains.cexWick.views.state(),
+        exdivArb: () => domains.exdivArb?.engine?.stateView({ readonly: true }) ?? null,
+        options: () => (optionsSupervisor
+          ? { running: () => optionsSupervisor.running(), state: () => optionsSupervisor.views.state() }
+          : null),
+        oilPositions: () => oil?.market.positionsView() ?? null,
+        hynixPositions: () => oil?.hynix.positionsView() ?? null,
+        goldoilPositions: () => oil?.goldoil.positionsView() ?? null,
+        apyxExec: () => domains.apyx?.views.exec?.stateView({ touch: false }) ?? null,
+        apyxFlashLoop: () => domains.apyx?.views.flashLoop?.stateView() ?? null,
+      },
+    });
 
     return runExecutor({
       executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions,
@@ -447,11 +468,11 @@ async function startWired(
         }),
         ...(updates ? { update: updates } : {}),
         l205: l205.httpViews,
-        tickerTape: createTickerTapeReader({
-          monitor: () => domains.monitor,
-          optionsIv: () => domains.optionsIv?.monitor ?? null,
-          varDirectory: () => observation.varDirectory?.allDetails() ?? null,
-        }),
+        tickerTape: tickerTapeService.view,
+        tickerTapeConfig: {
+          view: tickerTapeService.configView,
+          save: tickerTapeService.saveConfig,
+        },
       },
       ...(importDir ? {
         imports: {

@@ -1,16 +1,35 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_TICKER_SYMBOLS,
+  MAX_CUSTOM_TICKER_SYMBOLS,
   TICKER_MAX_FUTURE_MS,
+  TICKER_TAPE_CONFIG_PATH,
   TICKER_TAPE_PATH,
+  defaultTickerTapeConfig,
+  defaultTickerTapeConfigFields,
   formatTickerSecondary,
   formatTickerValue,
   isTickerItemStale,
+  normalizeTickerSymbolInput,
+  parseTickerSymbolList,
+  parseTickerTapeConfig,
+  parseTickerTapeConfigView,
   parseTickerTapeView,
   resolveTickerHref,
   tickerSpeedBand,
   tickerValueUnitLabel,
 } from '../../src/ticker-tape.ts';
+import {
+  addDraftSymbol,
+  buildSavePayload,
+  draftFromConfig,
+  filterAvailableSymbols,
+  isDraftDirty,
+  moveDraftSymbol,
+  removeDraftSymbol,
+  toggleDraftSection,
+} from '../src/ticker-tape-form.ts';
 import { isTickerTapeKey } from '../src/use-live-resource.ts';
 
 function sampleItem(overrides = {}) {
@@ -142,4 +161,95 @@ test('tickerSpeedBand、resolveTickerHref 与 isTickerTapeKey', () => {
   assert.equal(isTickerTapeKey(TICKER_TAPE_PATH), true);
   assert.equal(isTickerTapeKey('/api/ticker-tape?a=1'), false);
   assert.equal(isTickerTapeKey('/api/shell'), false);
+  assert.equal(TICKER_TAPE_CONFIG_PATH, '/api/ticker-tape/config');
+});
+
+test('parseTickerTapeView 扩展字段与 parseTickerTapeConfigView 严格校验', () => {
+  const extended = parseTickerTapeView(sampleView({
+    speed: 'fast',
+    configRevision: 3,
+    items: [sampleItem({ fromPosition: true })],
+  }));
+  assert.equal(extended.speed, 'fast');
+  assert.equal(extended.configRevision, 3);
+  assert.equal(extended.items[0].fromPosition, true);
+
+  for (const bad of [
+    sampleView({ speed: 'turbo' }),
+    sampleView({ configRevision: -1 }),
+    sampleView({ configRevision: 1.5 }),
+    sampleView({ items: [sampleItem({ fromPosition: 'yes' })] }),
+  ]) {
+    assert.throws(() => parseTickerTapeView(bad));
+  }
+
+  assert.equal(normalizeTickerSymbolInput('  brk.b '), 'BRK.B');
+  assert.equal(normalizeTickerSymbolInput('bad sym!'), null);
+  assert.deepEqual(parseTickerSymbolList(['btc', 'ETH', 'btc']), ['BTC', 'ETH']);
+  assert.throws(() => parseTickerSymbolList(['BAD!']));
+
+  const cfg = defaultTickerTapeConfig();
+  assert.deepEqual(parseTickerTapeConfig(cfg), cfg);
+
+  const view = {
+    schemaVersion: 1,
+    config: cfg,
+    defaults: defaultTickerTapeConfigFields(),
+    sectionsAvailable: { perpetual: true, oil: true, goldoil: false, hynix: false, anthropic: false, optionsIv: true },
+    detectedPositions: { symbols: ['NVDA', 'BTC'], unmappedCount: 1, sourcesReady: true },
+    availableSymbols: [
+      { symbol: 'BTC', category: 'perp', venueCount: 6 },
+      { symbol: 'NVDA', category: 'equity', venueCount: 2 },
+    ],
+    storageError: null,
+  };
+  assert.deepEqual(parseTickerTapeConfigView(view), view);
+  assert.throws(() => parseTickerTapeConfigView({ ...view, detectedPositions: { symbols: ['BAD!'], unmappedCount: 0, sourcesReady: true } }));
+  assert.throws(() => parseTickerTapeConfigView({ ...view, availableSymbols: [{ symbol: 'BTC', category: 'spot', venueCount: 1 }] }));
+});
+
+test('ticker-tape-form 纯草稿逻辑：脏检查、板块切换、增删排序、筛选与提交载荷', () => {
+  const baseCfg = defaultTickerTapeConfig();
+  const d0 = draftFromConfig(baseCfg);
+  assert.equal(isDraftDirty(d0, baseCfg), false);
+
+  const d1 = toggleDraftSection(d0, 'oil');
+  assert.equal(d1.sections.oil, false);
+  assert.equal(isDraftDirty(d1, baseCfg), true);
+
+  const badAdd = addDraftSymbol(d1, 'bad symbol');
+  assert.ok(badAdd.error);
+  assert.deepEqual(badAdd.draft.symbols, d1.symbols);
+
+  const dupAdd = addDraftSymbol(d1, 'btc');
+  assert.ok(dupAdd.error?.includes('BTC'));
+
+  const okAdd = addDraftSymbol(d1, ' nvda ');
+  assert.equal(okAdd.error, null);
+  assert.equal(okAdd.draft.symbols.at(-1), 'NVDA');
+
+  const movedUp = moveDraftSymbol(okAdd.draft, okAdd.draft.symbols.length - 1, -1);
+  assert.equal(movedUp.symbols.at(-2), 'NVDA');
+  assert.deepEqual(moveDraftSymbol(movedUp, 0, -1).symbols, movedUp.symbols);
+
+  const removed = removeDraftSymbol(movedUp, 'NVDA');
+  assert.ok(!removed.symbols.includes('NVDA'));
+
+  // 达到 24 个上限拒绝继续添加
+  const fullDraft = { ...d0, symbols: Array.from({ length: MAX_CUSTOM_TICKER_SYMBOLS }, (_, i) => `S${i}`) };
+  assert.ok(addDraftSymbol(fullDraft, 'EXTRA').error?.includes(String(MAX_CUSTOM_TICKER_SYMBOLS)));
+
+  const catalog = [
+    { symbol: 'BTC', category: 'perp', venueCount: 8 },
+    { symbol: 'HYPE', category: 'perp', venueCount: 4 },
+    { symbol: 'NVDA', category: 'equity', venueCount: 2 },
+    { symbol: 'NVDL', category: 'equity', venueCount: 1 },
+  ];
+  assert.deepEqual(filterAvailableSymbols(catalog, 'nv', ['BTC'], 10).map(i => i.symbol), ['NVDA', 'NVDL']);
+  assert.deepEqual(filterAvailableSymbols(catalog, '', ['BTC', 'HYPE'], 1).map(i => i.symbol), ['NVDA']);
+
+  const payload = buildSavePayload(okAdd.draft, 5);
+  assert.equal(payload.expectedRevision, 5);
+  assert.equal(payload.sections.oil, false);
+  assert.equal(payload.symbols.at(-1), 'NVDA');
 });

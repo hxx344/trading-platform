@@ -1,6 +1,7 @@
 // 工作台底部行情滚动条（桌面 1280×800、移动 390×844、短屏、动画与暂停、收起恢复、导航回退、陈旧/异常/401/404）浏览器验收。
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
+import { createTickerTapeService } from '../../src/service/ticker-tape.ts';
 import { freeze, hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 import { homeViews } from './loading-fixture.mjs';
 
@@ -291,5 +292,198 @@ describe('ticker tape', { concurrency: 2 }, () => {
     await degradedPage.waitForFunction(() => document.querySelector('.app-shell')?.classList.contains('ticker-collapsed') && document.querySelectorAll('[data-ticker-tape]').length === 0);
     assert.equal(await degradedPage.getByRole('button', { name: '展开行情滚动条' }).count(), 0);
     assert.equal(degradedCalls, 1);
+  });
+
+  test('设置面板（1280×800 与 390×844）：持仓自动导入、增删排序、变速即时生效、409 冲突保草稿、全关可恢复与焦点回归', async t => {
+    const quoteOf = (exchange, base, symbol, mark, quoteCurrency = 'USDT') => ({
+      exchange,
+      base,
+      symbol,
+      quoteCurrency,
+      contractUnit: 'base',
+      mark,
+      bid: mark * 0.999,
+      ask: mark * 1.001,
+      last: mark,
+      fundingRate: 0.0001,
+      fundingIntervalHours: 8,
+      nextFundingAt: Date.now() + 3_600_000,
+      markAt: Date.now() - 1_000,
+      bidAskAt: Date.now() - 1_000,
+      sourceTime: Date.now() - 1_000,
+      receivedAt: Date.now() - 1_000,
+      comparable: true,
+      delisting: false,
+      transport: 'ws',
+    });
+
+    let service;
+    const site = await serve(t, harness => {
+      service = createTickerTapeService({
+        dir: harness.dir,
+        monitor: () => ({
+          config: {},
+          control: { enabled: m => m === 'perpetual' || m === 'oil' },
+          perpetual: {
+            liveQuotes: () => [
+              quoteOf('binance', 'BTC', 'BTCUSDT', 95_120.5),
+              quoteOf('bybit', 'ETH', 'ETHUSDT', 3_320.4),
+              quoteOf('binance', 'HYPE', 'HYPEUSDT', 24.85),
+              quoteOf('hl-xyz', 'EQUITY:NVDA', 'xyz:NVDA', 142.6, 'USDC'),
+            ],
+          },
+          oil: {
+            quote: () => ({
+              source: 'Binance',
+              status: 'live',
+              fetchedAt: new Date(Date.now() - 1_000).toISOString(),
+              staleAfterMs: 60_000,
+              brent: { markPx: 74.35 },
+              wti: { markPx: 70.53 },
+            }),
+          },
+          goldoil: { quote: () => null },
+          hynix: { quote: () => null },
+          anthropic: { quote: () => null },
+        }),
+        heldPositions: {
+          asset: () => ({
+            ready: true,
+            positions: [
+              { exchange: 'hyperliquid', scope: 'xyz', symbol: 'NVDA', instrumentId: 'xyz:NVDA', fetchedAt: Date.now() - 2_000 },
+              { exchange: 'binance', scope: 'spot', symbol: 'UNMAPPEDCOIN', instrumentId: 'UNMAPPEDCOINUSDT', fetchedAt: Date.now() - 2_000 },
+            ],
+          }),
+        },
+      });
+      return {
+        views: {
+          ...homeViews('nonempty', Date.now()),
+          tickerTape: service.view,
+          tickerTapeConfig: { view: service.configView, save: service.saveConfig },
+        },
+        shell: () => ({
+          modules: { oil: true },
+          monitor: { perpetual: { enabled: true, revision: 1 }, oil: { enabled: true, revision: 1 } },
+        }),
+      };
+    });
+
+    const page = await openPage(t, browser, site, viewport);
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await page.goto(site.origin + '/#/logs');
+    const tape = page.locator('[data-ticker-tape]');
+    await page.locator('[data-ticker-id="perp:NVDA"] .ticker-pos-tag').waitFor();
+    // 持仓 NVDA 默认自动导入、置顶并标注「持」
+    const firstId = await page.locator('.ticker-group:not(.ticker-group-clone) [data-ticker-id]').first().getAttribute('data-ticker-id');
+    assert.equal(firstId, 'perp:NVDA');
+
+    // 打开设置弹窗：滚动自动暂停、零内联样式与溢出、展示已识别持仓及跳过计数
+    const settingsBtn = page.getByRole('button', { name: '底栏行情设置' });
+    await settingsBtn.click();
+    const dialog = page.locator('[data-ticker-settings-dialog]');
+    await dialog.waitFor();
+    await dialog.getByText('已识别可展示持仓（1）：').waitFor();
+    await dialog.getByText(/另有 1 个持仓标的暂无公开行情源/).waitFor();
+    assert.equal(await tape.getAttribute('data-paused'), 'true');
+    const dlgCheck = await page.evaluate(() => ({
+      inlineStyles: document.querySelector('[data-ticker-settings-dialog]').querySelectorAll('[style]').length,
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+    }));
+    assert.equal(dlgCheck.inlineStyles, 0, '设置弹窗内不得存在内联 style=');
+    assert.equal(dlgCheck.overflowX, 0, '桌面打开设置弹窗不得横向溢出');
+
+    // Escape 关闭并把焦点归还给设置按钮
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '底栏行情设置');
+    assert.equal(await tape.getAttribute('data-paused'), 'false');
+
+    // 再次打开：添加自选 HYPE、上移 HYPE、关闭原油板块、切换快速并保存，底栏应立即生效
+    await settingsBtn.click();
+    await dialog.getByText('已识别可展示持仓（1）：').waitFor();
+    await dialog.getByLabel('搜索或输入品种代码').fill('HYPE');
+    await dialog.getByRole('button', { name: '添加', exact: true }).click();
+    await dialog.locator('[data-selected-symbol="HYPE"]').waitFor();
+    await dialog.getByRole('button', { name: '上移 HYPE' }).click();
+    await dialog.locator('label.ticker-section-card', { hasText: '原油 BZ' }).click();
+    await dialog.getByRole('button', { name: '快速', exact: true }).click();
+    const tapeRefreshed = page.waitForResponse(res => new URL(res.url()).pathname === '/api/ticker-tape' && res.status() === 200);
+    await dialog.getByRole('button', { name: '保存设置' }).click();
+    await dialog.waitFor({ state: 'detached' });
+    await tapeRefreshed;
+    await page.locator('[data-ticker-id="perp:HYPE"]').waitFor();
+    assert.equal(await page.locator('[data-ticker-id="oil:brent"]').count(), 0);
+    assert.equal(await page.locator('.ticker-track').getAttribute('data-pace'), 'fast');
+
+    // 409 config_changed：保留用户未保存草稿，并提供「载入最新配置」恢复
+    await settingsBtn.click();
+    await dialog.getByText('已识别可展示持仓（1）：').waitFor();
+    await dialog.getByRole('button', { name: '慢速', exact: true }).click();
+    // 模拟另一窗口先提交更新（revision 1 -> 2）
+    const externalSave = service.saveConfig({
+      expectedRevision: 1,
+      sections: { perpetual: true, oil: true, goldoil: false, hynix: false, anthropic: false, optionsIv: false },
+      symbols: ['BTC', 'ETH'],
+      autoImportPositions: true,
+      pinPositionsFirst: true,
+      markPositions: true,
+      speed: 'normal',
+    });
+    assert.equal(externalSave.conflict, false);
+    await dialog.getByRole('button', { name: '保存设置' }).click();
+    await dialog.getByText(/底栏设置已在其他窗口更新（版本 #2）/).waitFor();
+    assert.equal(await dialog.getByRole('button', { name: '慢速', exact: true }).getAttribute('aria-pressed'), 'true', '409 冲突后必须保留用户草稿');
+    assert.equal(await dialog.getByRole('button', { name: '保存设置' }).isDisabled(), true);
+    await dialog.getByRole('button', { name: '载入最新配置' }).click();
+    assert.equal(await dialog.getByRole('button', { name: '标准', exact: true }).getAttribute('aria-pressed'), 'true');
+    assert.equal(await dialog.getByText(/底栏设置已在其他窗口更新/).count(), 0);
+
+    // 关闭全部板块后底栏显示「未选行情」且仍保留设置按钮可重新开启
+    for (const label of ['永续 / 股票合约', '原油 BZ']) {
+      await dialog.locator('label.ticker-section-card', { hasText: label }).click();
+    }
+    await dialog.getByText(/所有行情板块均已关闭/).waitFor();
+    const emptyRefresh = page.waitForResponse(res => new URL(res.url()).pathname === '/api/ticker-tape' && res.status() === 200);
+    await dialog.getByRole('button', { name: '保存设置' }).click();
+    await dialog.waitFor({ state: 'detached' });
+    await emptyRefresh;
+    await page.locator('.ticker-empty').waitFor();
+    assert.match(await page.locator('.ticker-status-text').innerText(), /未选行情/);
+    assert.equal(await settingsBtn.isVisible(), true);
+    await settingsBtn.click();
+    await dialog.waitFor();
+    await dialog.locator('label.ticker-section-card', { hasText: '永续 / 股票合约' }).click();
+    await dialog.getByRole('button', { name: '保存设置' }).click();
+    await dialog.waitFor({ state: 'detached' });
+    await page.locator('[data-ticker-id="perp:BTC"]').waitFor();
+
+    // 移动端 390×844 打开设置弹窗无横向溢出、无内联样式且底部操作区完整可见
+    const mobilePage = await openPage(t, browser, site, mobile);
+    await mobilePage.goto(site.origin + '/#/logs');
+    await mobilePage.getByRole('button', { name: '底栏行情设置' }).click();
+    const mDialog = mobilePage.locator('[data-ticker-settings-dialog]');
+    await mDialog.waitFor();
+    await mDialog.getByText('已识别可展示持仓（1）：').waitFor();
+    const mMetrics = await mobilePage.evaluate(() => {
+      const el = document.querySelector('[data-ticker-settings-dialog]');
+      const saveBtn = el.querySelector('.ticker-settings-foot .button.primary');
+      const rect = el.getBoundingClientRect();
+      const saveRect = saveBtn.getBoundingClientRect();
+      return {
+        inlineStyles: el.querySelectorAll('[style]').length,
+        overflowX: document.documentElement.scrollWidth - window.innerWidth,
+        dialogWidth: Math.round(rect.width),
+        viewportWidth: window.innerWidth,
+        saveBottom: Math.round(saveRect.bottom),
+        viewportHeight: window.innerHeight,
+      };
+    });
+    assert.equal(mMetrics.inlineStyles, 0);
+    assert.equal(mMetrics.overflowX, 0);
+    assert.ok(mMetrics.dialogWidth <= mMetrics.viewportWidth);
+    assert.ok(mMetrics.saveBottom <= mMetrics.viewportHeight);
+    await mDialog.getByRole('button', { name: '取消' }).click();
+    await mDialog.waitFor({ state: 'detached' });
   });
 });

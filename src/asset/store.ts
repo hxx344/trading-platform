@@ -106,6 +106,17 @@ export interface AssetEvmWalletsResult {
   imported: boolean;
   wallets: AssetEvmWalletRef[];
 }
+export interface CachedHeldPositionRef {
+  exchange: string;
+  scope: string;
+  symbol: string;
+  instrumentId: string;
+  fetchedAt: number;
+}
+export interface CachedHeldPositionsSnapshot {
+  ready: boolean;
+  positions: CachedHeldPositionRef[];
+}
 export interface AssetStore extends OkxDirectorySource, GateDepositSource, BinanceDepositSource, BitgetDepositSource {
   state(): Promise<AssetState>;
   ledger(): Promise<AssetLedgerView>;
@@ -161,6 +172,8 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
   cachedOverviewPositions?(): Promise<HubPositions>;
   /** 仅供进程内公开行情调度。只读已有的有效持仓缓存，不打开账本或访问账户。 */
   cachedFundingContracts(): ReadonlySet<string>;
+  /** 仅供底栏行情导入公开标的代码。纯内存同步读取已验证持仓缓存，绝不返回数量/金额/盈亏/账户信息。 */
+  cachedHeldPositions?(): CachedHeldPositionsSnapshot;
   fills(market: FillMarket): Promise<HubFills>;
   /** 仅限服务端内部使用：在快照事务中解出已配置 EVM 钱包地址，绝不直接序列化到对外视图。 */
   evmWalletAddresses(): Promise<AssetEvmWalletsResult>;
@@ -577,6 +590,10 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
         for (const { instrumentId } of positions) keys.add(`${venue}:${instrumentId}`);
       }
       return keys;
+    },
+    cachedHeldPositions(): CachedHeldPositionsSnapshot {
+      if (!handle || identity() !== opened) return { ready: false, positions: [] };
+      return positionsService.peekHeld(handle);
     },
     async fills(market) { return fillsService.read(await source(), vault.unseal, market); },
     async evmWalletAddresses(): Promise<AssetEvmWalletsResult> {

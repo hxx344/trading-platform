@@ -1045,7 +1045,7 @@ for (const [field, lag, code, reason] of [
   ['receivedAt', quoteWindowMs + 1, 'quote_window', /两腿盘口时间相差超过/],
   ['connectionGeneration', 1, 'quote_incomplete', /行情连接已切换/],
 ] as const) {
-  test(`Var 双腿报价仍拒绝 ${field} 的 ${code} 且不调用下单`, t => variationalPairFixture(async (h, variational) => {
+  test(`Var 双腿报价遇到 ${field} 的 ${code} 时不发送也不调用下单`, t => variationalPairFixture(async (h, variational) => {
     const plan = await h.ex.nativePreview(mixedPairTicket, SESSION);
     const cex: VenueConnector = h.binance;
     cex.quoteCurrent = book => book.connectionGeneration === h.binance.connectionGeneration;
@@ -1064,12 +1064,13 @@ for (const [field, lag, code, reason] of [
   }));
 }
 
-test('Var 双腿报价过期时不发送、期限内重新取价，恢复后照常发送，到期仍过期才结束', t => variationalPairFixture(async (h, variational) => {
-  const quote = h.binance.quote.bind(h.binance);
+for (const lagging of ['binance', 'variational'] as const) test(`Var 双腿报价（${lagging} 滞后）过期时不发送、期限内重新取价，恢复后照常发送，到期仍过期才结束`, t => variationalPairFixture(async (h, variational) => {
+  const venue = lagging === 'binance' ? h.binance : variational;
+  const quote = venue.quote.bind(venue);
   let lag = DEFAULT_BUDGETS.sendQuoteMaxAgeMs + 1_681;
-  t.mock.method(h.binance, 'quote', async (...args: Parameters<typeof quote>) => {
+  t.mock.method(venue, 'quote', async (...args: Parameters<typeof quote>) => {
     const book = await quote(...args);
-    return { ...book, sourceTime: book.sourceTime! - lag };
+    return { ...book, sourceTime: (book.sourceTime ?? book.receivedAt) - lag };
   });
   for (const recover of [true, false]) {
     lag = 0;

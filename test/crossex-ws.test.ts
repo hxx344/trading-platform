@@ -35,12 +35,14 @@ class Socket {
 
 // Run the real service, signing client, parsers, market and FULL SQLite ledger.
 // Both network constructors terminate at these in-process exchange substitutes.
-async function exchange(t: TestContext) {
+async function exchange(t: TestContext, commits?: number[]) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-ws-'));
   let privateWs: Socket, publicWs: Socket, locked = false, firstFill = 0;
   const created = String(Date.now() - 5000);
   const qty = flat(), orders: Row[] = [], rest: string[] = [], dispatched: Row[] = [];
   const elapsed: number[] = [], reads: string[][] = [];
+  const writeTimes: number[] = [], writeCounts: number[] = [];
+  let firstCommit = 0;
   const delayedFrames = new Set<ReturnType<typeof setTimeout>>();
   const flags = {
     login: 0, cancels: 0, writer: true, closing: false, lag: 0, missing: '', slow: false, trackRisk: '', gateTier: false,
@@ -99,7 +101,10 @@ async function exchange(t: TestContext) {
       const timer = setTimeout(() => { delayedFrames.delete(timer); account(); }, flags.lag);
       delayedFrames.add(timer);
     }
-    if (v === 'GATE') firstFill = performance.now();
+    if (v === 'GATE') {
+      firstCommit = commits?.length ?? 0;
+      firstFill = performance.now();
+    }
     if (flags.skipPush !== o.time_in_force) push('order', o);
     else push('usertrades', { user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
       transaction_id: o.order_id, price: fillPrice, qty: change.abs().toFixed(), create_time: o.update_time });
@@ -111,6 +116,11 @@ async function exchange(t: TestContext) {
     const v = payload.symbol.split('_')[0] as Venue;
     if (v !== 'GATE' && firstFill) {
       if (ws) elapsed.push(start - firstFill);
+      if (ws && commits) {
+        const writes = commits.slice(firstCommit);
+        writeTimes.push(writes.reduce((a, b) => a + b, 0));
+        writeCounts.push(writes.length);
+      }
       firstFill = 0;
     }
     const o: Row = {
@@ -268,7 +278,7 @@ async function exchange(t: TestContext) {
   const state = () => service.state('BINANCE');
   await command('setup', { bindingVersion: (await state()).bindingVersion, credentials });
   return {
-    flags, hooks, ids, asset, position, elapsed, reads, rest, orders, dispatched, qty, state, fill, push, cancel, publish,
+    flags, hooks, ids, asset, position, elapsed, writeTimes, writeCounts, reads, rest, orders, dispatched, qty, state, fill, push, cancel, publish,
     get ws() { return privateWs; }, get prices() { return publicWs; }, get service() { return service; },
     restart() { service.close(); flags.writer = true; service = openCrossEx(options); },
     ledger() {
@@ -347,10 +357,22 @@ test('CrossEx WS same batch drains sequential increments and retains the origina
 });
 
 if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS receive to Binance send latency', async t => {
+  const commits: number[] | undefined = process.env.CROSSEX_WS_PROFILE === '1' ? [] : undefined;
+  if (commits) {
+    // Test-local observation only. Execute every real FULL commit and record
+    // its wall time without changing the synchronization or transaction mode.
+    const exec = DatabaseSync.prototype.exec;
+    t.mock.method(DatabaseSync.prototype, 'exec', function (this: DatabaseSync, sql: string) {
+      if (sql !== 'COMMIT') return exec.call(this, sql);
+      const from = performance.now();
+      try { return exec.call(this, sql); }
+      finally { commits.push(performance.now() - from); }
+    });
+  }
   for (const lag of [0, 20, 40, -1, -2]) {
-    const samples: number[] = [];
+    const samples: number[] = [], writes: number[] = [], counts: number[] = [];
     for (const mode of ['maker', 'rpi'] as const) {
-      const f = await exchange(t);
+      const f = await exchange(t, commits);
       f.flags.lag = Math.max(0, lag);
       if (lag === -1) {
         f.flags.slow = true;
@@ -358,7 +380,7 @@ if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS receive to Binance se
         f.flags.skipPosition = true;
       }
       const count = lag < 0 ? 1 : lag ? 10 : 20;
-      for (let i = 0; i < (lag ? 2 : 3); i++) {
+      for (let i = 0; i < (lag ? 2 : 3) * (commits ? 3 : 1); i++) {
         for (const action of ['open', 'close'] as const) {
           repeated(f, 1);
           if (lag === -1) f.flags.onMaker = o => { f.prices.close(); f.fill(o, o.qty); };
@@ -387,11 +409,24 @@ if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS receive to Binance se
       if (lag !== -1) assert.deepEqual(f.reads.flat(), []);
       else for (const paths of f.reads) {
         assert.ok(paths.some(p => p.startsWith('orders/')));
-        if (lag === -1) assert.ok(paths.includes('accounts') && paths.some(p => p.endsWith('/depth')));
+        assert.ok(paths.includes('accounts') && paths.some(p => p.endsWith('/depth')));
       }
       assert.equal(new Set(f.orders.map(o => o.text)).size, f.orders.length);
       assert.equal(f.orders.filter(o => o.time_in_force === 'IOC' && o.qty === '1').length, f.elapsed.length);
       samples.push(...f.elapsed);
+      writes.push(...f.writeTimes);
+      counts.push(...f.writeCounts);
+    }
+    if (commits) {
+      assert.equal(writes.length, samples.length);
+      const tail = samples.indexOf(Math.max(...samples));
+      const other = samples.map((v, i) => v - writes[i]);
+      const stats = (values: number[]) => {
+        const sorted = [...values].sort((a, b) => a - b);
+        return [.5, .95].map(p => sorted[Math.ceil(p * sorted.length) - 1].toFixed(2));
+      };
+      t.diagnostic(JSON.stringify({ lag, commits: stats(counts), commitMs: stats(writes),
+        otherMs: stats(other), slowestCommitMs: writes[tail].toFixed(2) }));
     }
     samples.sort((a, b) => a - b);
     const percentile = (p: number) => samples[Math.ceil(p * samples.length) - 1].toFixed(2);

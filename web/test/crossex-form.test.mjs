@@ -6,10 +6,10 @@ import {
   allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRemainingMargin, classifyRiskLevel, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
-  formatMarginRate, gateRiskPct, historyModeLabel, inferGateAvgPrice, legFundingInfo, leverageDraft, matchedBase, modeLabel,
+  formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, matchedBase, modeLabel,
   ownershipError, positionMetrics, positionRiskThermometer, previewLimits, refusalHint, remainingMargin, residualSummary,
   resolveConflictTarget, resolveConflictTargets, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summarizeLegFunding,
-  summary, toClose, toPlan,
+  summary, toClose, toPlan, truncatedReasonText, unmatchedReasonText,
 } from '../src/crossex/crossex-form.ts';
 
 const market = {
@@ -852,4 +852,32 @@ test('资费明细与汇总：正收负付符号、倒计时、过期/结算中/
     assert.equal(partial.summary.kind, 'partial');
     assert.equal(partial.summary.netFee, null);
   }
+});
+
+test('historyPagePath、truncatedReasonText 与 unmatchedReasonText 输出准确且参数规范', () => {
+  assert.equal(
+    historyPagePath({ view: 'trades', venue: 'ALL', page: 2, pageSize: 50 }),
+    '/api/crossex/history?view=trades&venue=ALL&page=2&pageSize=50',
+  );
+  assert.equal(
+    historyPagePath({ view: 'pairs', venue: 'OKX', page: 1, pageSize: 20, refresh: true, bindingVersion: 'v1' }),
+    '/api/crossex/history?view=pairs&venue=OKX&page=1&pageSize=20&refresh=1&bindingVersion=v1',
+  );
+  assert.equal(
+    historyPagePath({ view: 'unmatched', venue: 'GATE', page: 3, pageSize: 100, loadMore: true }),
+    '/api/crossex/history?view=unmatched&venue=GATE&page=3&pageSize=100&loadMore=1',
+  );
+  assert.match(truncatedReasonText('page-limit', true), /5 页/);
+  assert.match(truncatedReasonText('page-limit', false), /50 页/);
+  assert.match(truncatedReasonText('time-budget', true), /时限/);
+  assert.match(truncatedReasonText('memory-cap', false), /10,000/);
+  assert.match(truncatedReasonText('filter-mismatch', false), /未按合约过滤/);
+  assert.match(truncatedReasonText('pagination-mismatch', false), /分页响应头/);
+  assert.match(truncatedReasonText('no-progress', false), /无新增/);
+  assert.match(truncatedReasonText('error', true), /重试/);
+  assert.equal(unmatchedReasonText('truncated-boundary'), '截断尾部边界');
+  assert.equal(unmatchedReasonText('non-terminal'), '未终态 / 挂单关联');
+  assert.equal(unmatchedReasonText('inconsistent'), '记录字段不一致');
+  assert.equal(unmatchedReasonText('direction-mismatch'), '方向或只减不匹配');
+  assert.equal(unmatchedReasonText(undefined), '未配对单腿');
 });

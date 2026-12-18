@@ -2,6 +2,7 @@ import type { Market, Tier } from './market.ts';
 import type { Pricing } from './pricing.ts';
 import type { PrivatePush, PrivateSocket } from './private-stream.ts';
 import type { ExecutionPrices } from './maker-market.ts';
+import type { HistorySummary, LegExecution, PairedExecution } from './history.ts';
 
 export type Venue = 'GATE' | 'BINANCE' | 'OKX';
 export type ShortVenue = Exclude<Venue, 'GATE'>;
@@ -122,6 +123,74 @@ export interface ReadBatch {
   openOrdersDone(): void;
 }
 export type ReadWatch = EvidenceWatch | ReadBatch;
+export type HistoryKind = 'orders' | 'trades';
+export type HistoryView = 'trades' | 'pairs' | 'unmatched';
+export type HistoryVenueFilter = 'ALL' | Venue;
+export type HistoryTruncatedReason =
+  | 'page-limit'
+  | 'time-budget'
+  | 'memory-cap'
+  | 'filter-mismatch'
+  | 'pagination-mismatch'
+  | 'no-progress'
+  | 'error';
+export interface HistoryPageHeaders {
+  total: number | null;
+  offset: number | null;
+  limit: number | null;
+  headerInvalid: boolean;
+  hasContentRange: boolean;
+}
+export interface HistoryPageReply<T extends Order | Trade = Order | Trade> {
+  rows: T[];
+  rawCount: number;
+  foreignVenueCount: number;
+  nonKoruCount: number;
+  headers: HistoryPageHeaders;
+}
+export interface HistoryStreamStatus {
+  venue: Venue;
+  kind: HistoryKind;
+  loadedPages: number;
+  loadedRows: number;
+  complete: boolean;
+  hasMore: boolean;
+  truncatedReason: HistoryTruncatedReason | null;
+  error: string | null;
+  overlapDetected: boolean;
+  reportedTotal: number | null;
+}
+export interface HistoryQuery {
+  view?: HistoryView;
+  venue?: HistoryVenueFilter;
+  page?: number;
+  pageSize?: 20 | 50 | 100;
+  refresh?: boolean;
+  loadMore?: boolean;
+  bindingVersion?: string;
+}
+export interface CrossExHistoryPage {
+  bindingVersion: string;
+  loadedAt: number;
+  stale: boolean;
+  resetFromStart: boolean;
+  openOrdersIncluded: boolean;
+  view: HistoryView;
+  venue: HistoryVenueFilter;
+  page: number;
+  pageSize: 20 | 50 | 100;
+  totalItems: number;
+  totalPages: number;
+  counts: { trades: number; pairs: number; unmatched: number };
+  summary: HistorySummary;
+  streams: HistoryStreamStatus[];
+  complete: boolean;
+  canLoadMore: boolean;
+  overlapDetected: boolean;
+  trades: Trade[];
+  pairs: PairedExecution[];
+  unmatched: LegExecution[];
+}
 export interface CrossExClient {
   account(watch?: ReadWatch): Promise<Account>;
   history(watch?: ReadWatch): Promise<{
@@ -130,6 +199,11 @@ export interface CrossExClient {
     ordersTruncated?: boolean;
     tradesTruncated?: boolean;
   }>;
+  historyPage?<K extends HistoryKind>(
+    kind: K,
+    venue: Venue,
+    page: number,
+  ): Promise<HistoryPageReply<K extends 'orders' ? Order : Trade>>;
   place(intent: Intent, watch?: EvidenceWatch, ws?: PrivateSocket): Promise<string>;
   cancel?(intent: Intent, orderId: string, watch?: EvidenceWatch, ws?: PrivateSocket): Promise<void>;
   openMaker?(notify: PrivatePush, lost: () => void): Promise<{ ws: PrivateSocket; prices: ExecutionPrices }>;

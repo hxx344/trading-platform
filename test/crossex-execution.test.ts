@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
-import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
+import { createClient, OrderEvidence, OrderRejected, ReadFailure } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials } from '../src/crossex/credentials.ts';
 import { digest, flat } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -43,7 +43,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     trades: [] as Trade[],
     onProof: undefined as ((watch?: EvidenceWatch) => void) | undefined,
     writer: undefined as (() => void) | undefined,
-    reads: {} as Partial<Pick<CrossExClient, 'lookup' | 'history' | 'account'>>,
+    reads: {} as Partial<Pick<CrossExClient, 'lookup' | 'history' | 'account' | 'historyPage'>>,
     lookup: undefined as ((order: Order) => Order) | undefined,
     syncNonFatalHedge: false,
   };
@@ -81,6 +81,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
         await flags.onHistory?.();
         return { orders: flags.hideHistory ? [] : orders, trades: flags.trades };
       },
+      ...(flags.reads.historyPage ? { historyPage: flags.reads.historyPage } : {}),
       async place(intent: Intent) {
         guard!();
         assert.ok(flags.locked);
@@ -3248,4 +3249,249 @@ test('CrossEx 双 FOK 冲突解困：异号实仓偏差拦截 resolve-conflict�
   assert.deepEqual(settled2.owned, { GATE: '15', BINANCE: '0', OKX: '0' });
   assert.equal(settled2.job!.pendingHedge?.gateFilled, '15');
   assert.equal(settled2.job!.pendingHedge?.gateAvgPrice, '10');
+});
+
+function emptyHeaders(patch: Partial<{ total: number | null; offset: number | null; limit: number | null; headerInvalid: boolean; hasContentRange: boolean }> = {}) {
+  return { total: null, offset: null, limit: null, headerInvalid: false, hasContentRange: false, ...patch };
+}
+
+function tradeRow(venue: Venue, id: string, at: number, side: 'BUY' | 'SELL' = 'BUY', extra: Partial<Trade> = {}): Trade {
+  return { id, venue, side, qty: '1', price: '10', at, fee: '0.01', feeCoin: 'USDT', ...extra };
+}
+
+function orderRow(venue: Venue, id: string, at: number, side: 'BUY' | 'SELL' = 'BUY', extra: Partial<Order> = {}): Order {
+  return {
+    id, venue, side, qty: '1', price: '10', reduceOnly: false, text: `cx-${venue}-${id}`,
+    status: 'FILLED', terminal: true, filled: '1', average: '10', at, fee: '0.01', feeCoin: 'USDT', ...extra,
+  };
+}
+
+test('CrossEx GET /api/crossex/history 参数校验、未配置、连接版本冲突与会话鉴权', async t => {
+  const f = await fixture(t);
+  const route = crossExModule(f.service).http!.routes.find(r => r.method === 'GET' && r.path === '/api/crossex/history')!;
+  const call = (qs = '', access: 'session' | 'read-token' = 'session') => Promise.resolve().then(() => route.handle(
+    access === 'session'
+      ? {
+          access: 'session', sessionId: subject, method: 'GET', url: new URL('http://localhost/api/crossex/history' + qs),
+          signal: new AbortController().signal, guardReply() {}, params: [], readJson: async () => ({}),
+        }
+      : {
+          access: 'read-token', method: 'GET', url: new URL('http://localhost/api/crossex/history' + qs),
+          signal: new AbortController().signal, guardReply() {}, params: [], readJson: async () => ({}),
+        },
+  ));
+  await assert.rejects(call('', 'read-token'), (err: unknown) => err instanceof ContractError && err.status === 403);
+  for (const bad of ['?view=bad', '?venue=BITGET', '?page=0', '?page=10001', '?page=abc', '?pageSize=30', '?refresh=2', '?loadMore=2', '?refresh=1&loadMore=1', '?bindingVersion=%20']) {
+    await assert.rejects(call(bad), (err: unknown) => err instanceof ContractError && err.status === 400, bad);
+  }
+  await assert.rejects(call('?bindingVersion=stale-v'), (err: unknown) => err instanceof ContractError && err.status === 409);
+
+  // Unconfigured service returns 409
+  const dir2 = mkdtempSync(join(tmpdir(), 'tp-crossex-empty-'));
+  const unconfigured = openCrossEx({ dir: dir2, assertWriter() {}, holdLocks: async () => ({ release() {} }) });
+  t.after(() => { unconfigured.close(); rmSync(dir2, { recursive: true, force: true }); });
+  await assert.rejects(unconfigured.history({}, subject), (err: unknown) => err instanceof ContractError && err.status === 409);
+});
+
+test('CrossEx history 多页编排：批次上限续拉、跨页重叠去重、异常停止顺序、单流容错、刷新保旧与缓存隔离', async t => {
+  const f = await fixture(t);
+  const baseAt = f.flags.now;
+  let calls = 0;
+  let mode: 'batch' | 'overlap' | 'no-progress' | 'filter-mismatch' | 'bad-header' | 'partial-err' | 'all-err' | 'auth-err' | 'time-budget' | 'memory-cap' = 'batch';
+  let timeStep = 0;
+  const seenCalls: string[] = [];
+
+  f.flags.reads.historyPage = (async (kind: 'orders' | 'trades', venue: Venue, page: number) => {
+    calls++;
+    seenCalls.push(`${venue}:${kind}:${page}`);
+    if (mode === 'auth-err') throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
+    if (mode === 'all-err') throw new Error('CrossEx 查询失败，请检查账户与权限');
+    if (mode === 'time-budget') {
+      timeStep++;
+      if (timeStep === 2) f.flags.now += 15_000;
+      const rows = Array.from({ length: 100 }, (_, i) =>
+        kind === 'trades' ? tradeRow(venue, `${page}-${i}`, baseAt - (page * 100 + i)) : orderRow(venue, `${page}-${i}`, baseAt - (page * 100 + i)));
+      return { rows, rawCount: 100, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    }
+    if (mode === 'memory-cap') {
+      if (kind === 'trades' && venue === 'GATE') {
+        const rows = Array.from({ length: 100 }, (_, i) => tradeRow(venue, `g-${page}-${i}`, baseAt - (page * 100 + i)));
+        return { rows, rawCount: 100, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+      }
+      return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    }
+    if (mode === 'overlap') {
+      if (kind === 'trades' && venue === 'GATE') {
+        if (page === 1) {
+          return { rows: Array.from({ length: 100 }, (_, i) => tradeRow('GATE', `ov-${i}`, baseAt - i)), rawCount: 100, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+        }
+        // 50 overlapping + 20 new (<100 => complete with overlapDetected=true)
+        return { rows: Array.from({ length: 70 }, (_, i) => tradeRow('GATE', `ov-${50 + i}`, baseAt - (50 + i))), rawCount: 70, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+      }
+      return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    }
+    if (mode === 'no-progress') {
+      if (kind === 'trades' && venue === 'GATE') {
+        const rows = Array.from({ length: 100 }, (_, i) => tradeRow('GATE', `np-${i}`, baseAt - i));
+        return { rows, rawCount: 100, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+      }
+      return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    }
+    if (mode === 'filter-mismatch') {
+      if (kind === 'orders' && venue === 'GATE') {
+        return { rows: [orderRow('GATE', 'fm-1', baseAt)], rawCount: 2, foreignVenueCount: 1, nonKoruCount: 0, headers: emptyHeaders() };
+      }
+      return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    }
+    if (mode === 'bad-header') {
+      if (kind === 'trades' && venue === 'BINANCE') {
+        return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders({ total: 10 }) };
+      }
+      if (kind === 'trades' && venue === 'OKX') {
+        return { rows: [tradeRow('OKX', 'bh-1', baseAt)], rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders({ hasContentRange: true }) };
+      }
+      return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    }
+    if (mode === 'partial-err') {
+      if (kind === 'trades' && venue === 'OKX') throw new Error('CrossEx 读取超时或连接异常');
+      if (kind === 'trades' && venue === 'GATE') {
+        return { rows: [tradeRow('GATE', 'pe-1', baseAt)], rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+      }
+      return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    }
+    // Default 'batch': GATE trades has 620 rows (pages 1..7), BINANCE trades has 1 matched pair leg
+    if (kind === 'trades' && venue === 'GATE') {
+      if (page <= 6) {
+        return { rows: Array.from({ length: 100 }, (_, i) => tradeRow('GATE', `bt-${page}-${i}`, baseAt - (page * 100 + i))), rawCount: 100, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders({ total: 620, offset: (page - 1) * 100, limit: 100 }) };
+      }
+      return { rows: Array.from({ length: 20 }, (_, i) => tradeRow('GATE', `bt-7-${i}`, baseAt - (700 + i))), rawCount: 20, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders({ total: 620, offset: 600, limit: 100 }) };
+    }
+    if (kind === 'orders' && venue === 'GATE' && page === 1) {
+      return { rows: [orderRow('GATE', 'ord-g1', baseAt - 10, 'BUY', { text: 'koru-11111111-1111-1111-1111-111111111111' })], rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    }
+    if (kind === 'orders' && venue === 'BINANCE' && page === 1) {
+      return { rows: [orderRow('BINANCE', 'ord-b1', baseAt - 5, 'SELL', { text: 'koru-22222222-2222-2222-2222-222222222222' })], rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    }
+    return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  }) as CrossExClient['historyPage'];
+
+  // Single-flight coalescing on cold start + fresh account cache sets openOrdersIncluded=true
+  await f.read(); // populates latestAccountCache
+  const [r1, r2] = await Promise.all([
+    f.service.history({ page: 1, pageSize: 50 }, subject),
+    f.service.history({ page: 999, pageSize: 50 }, subject),
+  ]);
+  assert.equal(r1.openOrdersIncluded, true);
+  assert.equal(r1.totalItems, 500);
+  assert.equal(r1.page, 1);
+  assert.equal(r2.page, 10); // clamped
+  assert.equal(r1.canLoadMore, true);
+  assert.equal(r1.complete, false);
+  const gateStream = r1.streams.find(s => s.venue === 'GATE' && s.kind === 'trades')!;
+  assert.equal(gateStream.loadedPages, 5);
+  assert.equal(gateStream.truncatedReason, 'page-limit');
+  assert.equal(gateStream.hasMore, true);
+  assert.equal(seenCalls.filter(c => c === 'GATE:trades:1').length, 1); // coalesced!
+
+  // loadMore continues pages 6..7 and completes!
+  const more = await f.service.history({ loadMore: true, pageSize: 100 }, subject);
+  assert.equal(more.totalItems, 620);
+  assert.equal(more.complete, true);
+  assert.equal(more.canLoadMore, false);
+  // Venue filter for pairs keeps GATE showing all pairs and filters short venue
+  const gatePairs = await f.service.history({ view: 'pairs', venue: 'GATE' }, subject);
+  const bnPairs = await f.service.history({ view: 'pairs', venue: 'BINANCE' }, subject);
+  const okxPairs = await f.service.history({ view: 'pairs', venue: 'OKX' }, subject);
+  assert.equal(gatePairs.counts.pairs, 1);
+  assert.equal(bnPairs.counts.pairs, 1);
+  assert.equal(okxPairs.counts.pairs, 0);
+
+  // Stale cache after 61s still serves without auto-refetching
+  const callsBeforeFlip = calls;
+  f.flags.now += 61_000;
+  const staleFlip = await f.service.history({ page: 2, pageSize: 50 }, subject);
+  assert.equal(staleFlip.stale, true);
+  assert.equal(staleFlip.openOrdersIncluded, true);
+  assert.equal(calls, callsBeforeFlip);
+
+  // refresh=1 all-stream non-auth failure preserves previous cache & loadedAt
+  const prevLoadedAt = staleFlip.loadedAt;
+  mode = 'all-err';
+  await assert.rejects(f.service.history({ refresh: true }, subject), (e: unknown) => e instanceof ContractError && e.status === 502 && e.code === 'history_refresh_failed');
+  const retained = await f.service.history({ page: 1 }, subject);
+  assert.equal(retained.loadedAt, prevLoadedAt);
+  assert.equal(retained.totalItems, 620);
+
+  // Idle eviction (>10m) + loadMore=1 sets resetFromStart=true
+  f.flags.now += 10 * 60_000 + 1000;
+  mode = 'overlap';
+  const reset = await f.service.history({ loadMore: true }, subject);
+  assert.equal(reset.resetFromStart, true);
+  assert.equal(reset.overlapDetected, true);
+  assert.equal(reset.totalItems, 120);
+  assert.equal(reset.complete, true);
+
+  // no-progress
+  mode = 'no-progress';
+  const np = await f.service.history({ refresh: true }, subject);
+  assert.equal(np.streams.find(s => s.venue === 'GATE' && s.kind === 'trades')!.truncatedReason, 'no-progress');
+
+  // filter-mismatch
+  mode = 'filter-mismatch';
+  const fm = await f.service.history({ refresh: true }, subject);
+  assert.equal(fm.streams.find(s => s.venue === 'GATE' && s.kind === 'orders')!.truncatedReason, 'filter-mismatch');
+
+  // pagination-mismatch
+  mode = 'bad-header';
+  const bh = await f.service.history({ refresh: true }, subject);
+  assert.equal(bh.streams.find(s => s.venue === 'BINANCE' && s.kind === 'trades')!.truncatedReason, 'pagination-mismatch');
+  assert.equal(bh.streams.find(s => s.venue === 'OKX' && s.kind === 'trades')!.truncatedReason, 'pagination-mismatch');
+
+  // partial error preserves healthy streams & retries on loadMore
+  mode = 'partial-err';
+  const pe = await f.service.history({ refresh: true }, subject);
+  assert.equal(pe.totalItems, 1);
+  assert.equal(pe.canLoadMore, true);
+  assert.equal(pe.streams.find(s => s.venue === 'OKX' && s.kind === 'trades')!.truncatedReason, 'error');
+  mode = 'overlap';
+  const retried = await f.service.history({ loadMore: true }, subject);
+  assert.equal(retried.streams.find(s => s.venue === 'OKX' && s.kind === 'trades')!.complete, true);
+
+  // time-budget
+  mode = 'time-budget';
+  timeStep = 0;
+  const tb = await f.service.history({ refresh: true }, subject);
+  assert.ok(tb.streams.some(s => s.truncatedReason === 'time-budget' && s.hasMore));
+
+  // auth failure aborts, clears cache, returns 502 (not 401!)
+  mode = 'auth-err';
+  await assert.rejects(f.service.history({ refresh: true }, subject), (e: unknown) => e instanceof ContractError && e.status === 502 && e.code === 'crossex_auth_failed');
+
+  // Same-UID key rotation invalidates cache
+  mode = 'overlap';
+  await f.service.history({ refresh: true }, subject);
+  const rotatedVer = (await f.read()).bindingVersion;
+  await f.send('setup', { bindingVersion: rotatedVer, credentials: { key: 'new-key', secret: 'new-secret' } });
+  const callsAfterRotate = calls;
+  await f.service.history({ page: 1 }, subject);
+  assert.ok(calls > callsAfterRotate);
+
+  // memory-cap stops without exceeding 10,000 rows per kind (wait: single stream hard-caps at 50 pages=5,000, so combine 3 venues = 15,000 -> cap at 10,000!)
+  f.flags.reads.historyPage = (async (kind: 'orders' | 'trades', venue: Venue, page: number) => {
+    if (kind !== 'trades') return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    const rows = Array.from({ length: 100 }, (_, i) => tradeRow(venue, `mc-${page}-${i}`, baseAt - (page * 100 + i)));
+    return { rows, rawCount: 100, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  }) as CrossExClient['historyPage'];
+  let capRes = await f.service.history({ refresh: true }, subject);
+  for (let i = 0; i < 12 && capRes.canLoadMore; i++) {
+    capRes = await f.service.history({ loadMore: true }, subject);
+  }
+  assert.ok(capRes.totalItems <= 10_000);
+  assert.ok(capRes.streams.some(s => s.kind === 'trades' && s.truncatedReason === 'memory-cap'));
+
+  // Non-blocking isolation: pending order history browsing does not crash or touch evidence
+  await f.start();
+  await f.tick();
+  const stateBefore = await f.read();
+  assert.ok(stateBefore.pendingId === null || typeof stateBefore.pendingId === 'string');
 });

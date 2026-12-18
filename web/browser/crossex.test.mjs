@@ -1422,6 +1422,159 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   assert.match(emptyOrderText, /暂无委托记录/);
 });
 
+test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继续加载与失败保旧，1280 / 390', { timeout: 30000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const now = Date.now();
+  let batchMode = 'initial';
+  let historyCalls = 0;
+  const gateTradesPage = page => {
+    const start = (page - 1) * 100;
+    const total = 620;
+    const count = Math.min(100, Math.max(0, total - start));
+    return Array.from({ length: count }, (_, i) => ({
+      id: `gt-${start + i + 1}`, venue: 'GATE', side: 'BUY', qty: '1', price: '10',
+      at: now - (start + i + 1) * 1000, fee: '0.01', feeCoin: 'USDT', role: 'TAKER', orderId: `go-${start + i + 1}`,
+    }));
+  };
+  let service;
+  const site = await serve(t, h => {
+    service = openCrossEx({
+      dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
+      now: () => now,
+      market: { read: async short => ({ gate: quote('GATE', now), short: quote(short, now) }) },
+      clientFactory: () => ({
+        async account() {
+          return {
+            at: now, uid: '8899', available: '100000', initialMargin: '0', equity: '100000',
+            leverage: { GATE: '25', BINANCE: '20', OKX: '12' },
+            positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+            risks: {}, openOrders: [], openBlocked: null,
+          };
+        },
+        async history() {
+          return { orders: [], trades: [], ordersTruncated: false, tradesTruncated: false };
+        },
+        async historyPage(kind, venue, page) {
+          historyCalls++;
+          if (batchMode === 'refresh-err') throw new Error('CrossEx 读取超时或连接异常');
+          if (batchMode === 'auth-err') {
+            const { ReadFailure } = await import('../../src/crossex/client.ts');
+            throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
+          }
+          if (kind === 'trades' && venue === 'GATE') {
+            const rows = gateTradesPage(page);
+            return { rows, rawCount: rows.length, foreignVenueCount: 0, nonKoruCount: 0, headers: { total: 620, offset: (page - 1) * 100, limit: 100, headerInvalid: false, hasContentRange: false } };
+          }
+          if (kind === 'trades' && venue === 'BINANCE' && page === 1) {
+            return {
+              rows: [{ id: 'bt-1', venue: 'BINANCE', side: 'SELL', qty: '10', price: '10.05', at: now - 500, fee: '0.02', feeCoin: 'USDT', orderId: 'bo-1' }],
+              rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0,
+              headers: { total: 1, offset: 0, limit: 100, headerInvalid: false, hasContentRange: false },
+            };
+          }
+          if (kind === 'orders' && venue === 'GATE' && page === 1) {
+            return {
+              rows: [{ id: 'go-p', venue: 'GATE', side: 'BUY', qty: '10', price: '10', reduceOnly: false, text: 'koru-11111111-1111-1111-1111-111111111111', status: 'FILLED', terminal: true, filled: '10', average: '10', at: now - 600, fee: '0.02', feeCoin: 'USDT' }],
+              rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0,
+              headers: { total: 1, offset: 0, limit: 100, headerInvalid: false, hasContentRange: false },
+            };
+          }
+          if (kind === 'orders' && venue === 'BINANCE' && page === 1) {
+            return {
+              rows: [{ id: 'bo-1', venue: 'BINANCE', side: 'SELL', qty: '10', price: '10.05', reduceOnly: false, text: 'koru-22222222-2222-2222-2222-222222222222', status: 'FILLED', terminal: true, filled: '10', average: '10.05', at: now - 500, fee: '0.02', feeCoin: 'USDT' }],
+              rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0,
+              headers: { total: 1, offset: 0, limit: 100, headerInvalid: false, hasContentRange: false },
+            };
+          }
+          return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: { total: 0, offset: (page - 1) * 100, limit: 100, headerInvalid: false, hasContentRange: false } };
+        },
+        async setLeverage() {},
+        async place() { throw new Error('unused'); },
+        async lookup() { return null; },
+        async proveMissing() {},
+      }),
+    });
+    t.after(() => service.close());
+    return {
+      shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
+      moduleHttp: registerModuleHttp([crossExModule(service, mockBooks()).http]),
+      tradeRequests: { crossex: crossExTradeRequests(service) },
+    };
+  });
+  await service.command('setup', {
+    confirm: true, requestId: 'all-setup',
+    bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'all-session');
+
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  await page.locator('.cx-history > summary').click();
+  await page.getByRole('button', { name: '近期委托', exact: true }).click();
+  await page.getByRole('button', { name: '近期成交', exact: true }).click();
+  assert.equal(historyCalls, 0); // zero /api/crossex/history calls before clicking 全部成交
+
+  await page.getByRole('button', { name: '全部成交', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 501 条 · 第 1 / 11 页').waitFor();
+  assert.match(await page.locator('.cx-history').innerText(), /本批已达 5 页上限，可继续加载/);
+
+  // Pagination: next, last, prev, first
+  await page.getByRole('button', { name: '下一页', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 501 条 · 第 2 / 11 页').waitFor();
+  await page.getByRole('button', { name: '末页', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 501 条 · 第 11 / 11 页').waitFor();
+  await page.getByRole('button', { name: '上一页', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 501 条 · 第 10 / 11 页').waitFor();
+  await page.getByRole('button', { name: '首页', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 501 条 · 第 1 / 11 页').waitFor();
+
+  // Page size change
+  await page.getByLabel('每页条数').selectOption('100');
+  await page.locator('.cx-pagination').getByText('共 501 条 · 第 1 / 6 页').waitFor();
+
+  // Venue filter
+  await page.getByRole('group', { name: '场所筛选' }).getByRole('button', { name: 'Binance', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 1 条 · 第 1 / 1 页').waitFor();
+  assert.match(await page.locator('.cx-history').innerText(), /汇总指标覆盖已加载的全部场所/);
+  await page.getByRole('group', { name: '场所筛选' }).getByRole('button', { name: '全部', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 501 条 · 第 1 / 6 页').waitFor();
+
+  // Sub-views
+  await page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /双腿配对明细/ }).click();
+  await page.locator('.cx-history table.cx-pairs tbody tr').waitFor();
+  assert.equal(await page.locator('.cx-history table.cx-pairs tbody tr').count(), 1);
+  await page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /未配对单腿/ }).click();
+  await page.locator('.cx-history table.cx-unmatched tbody tr').first().waitFor();
+  assert.equal(await page.locator('.cx-history table.cx-unmatched tbody tr').count(), 100);
+  await page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /逐笔成交明细/ }).click();
+  await page.locator('.cx-pagination').getByText('共 501 条 · 第 1 / 6 页').waitFor();
+
+  // Load more pages 6..7 -> complete
+  batchMode = 'more';
+  await page.getByRole('button', { name: '继续加载更早记录', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 621 条 · 第 1 / 7 页').waitFor();
+  assert.match(await page.locator('.cx-history').innerText(), /全部 6 条流已完整加载/);
+
+  // 1280 & 390 layout check
+  await layout(page, '1280-all-trades');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-all-trades');
+
+  // Refresh non-auth failure retains previous snapshot + error banner
+  await page.setViewportSize(viewport);
+  batchMode = 'refresh-err';
+  await page.getByRole('button', { name: '刷新最新', exact: true }).click();
+  await page.locator('.cx-history').getByText(/保留上次已加载快照/).waitFor();
+  await page.locator('.cx-pagination').getByText('共 621 条 · 第 1 / 7 页').waitFor();
+
+  // Auth error clears snapshot and shows error
+  batchMode = 'auth-err';
+  await page.getByRole('button', { name: '刷新最新', exact: true }).click();
+  await page.locator('.cx-history').getByText(/CrossEx 鉴权失败/).waitFor();
+  assert.equal(await page.locator('.cx-pagination').count(), 0);
+});
+
 test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿拦截与合并档位提示，1280 / 390', { timeout: 30000 }, async t => {
   const { site, service, positions } = await tradingSite(t);
   const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'add-open');

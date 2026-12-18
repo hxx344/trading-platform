@@ -4,7 +4,7 @@ import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { alreadyCaptured, classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected, TerminalOpenOrdersError } from '../src/crossex/client.ts';
+import { alreadyCaptured, classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected, ReadFailure, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { capturePush, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
@@ -1382,4 +1382,51 @@ test('CrossEx open_orders 返回终态委托时抛出 TerminalOpenOrdersError �
 
   const synthetic = new TerminalOpenOrdersError('19', [{ ...caught.openOrders[0] }]);
   assert.equal(alreadyCaptured(watch, synthetic.openOrders), false);
+});
+
+test('CrossEx historyPage 按场所与页码拉取、统计异场所/非 KORU 行、解析分页头并区分 401/403 鉴权失败', async () => {
+  const { client, calls } = fixture({
+    history_orders: Response.json([order, { ...order, order_id: '2', symbol: binance }, { ...order, order_id: '3', symbol: 'GATE_FUTURE_ETH_USDT' }], {
+      headers: { 'X-Pagination-Total': '250', 'X-Pagination-Offset': '100', 'X-Pagination-Limit': '100' },
+    }),
+    history_trades: Response.json([{ ...fixtures.history_trades[0], transaction_id: '9001', symbol: okx }], {
+      headers: { 'X-Pagination-Total': 'abc', 'Content-Range': 'items 0-0/1' },
+    }),
+  }, undefined, '19');
+
+  const ordersPage = await client.historyPage!('orders', 'GATE', 2);
+  assert.equal(calls[0].path, 'history_orders');
+  assert.equal(calls[0].query, 'symbol=GATE_FUTURE_KORU_USDT&page=2&limit=100');
+  assert.equal(ordersPage.rows.length, 1);
+  assert.equal(ordersPage.rows[0].venue, 'GATE');
+  assert.equal(ordersPage.rawCount, 3);
+  assert.equal(ordersPage.foreignVenueCount, 1);
+  assert.equal(ordersPage.nonKoruCount, 1);
+  assert.deepEqual(ordersPage.headers, { total: 250, offset: 100, limit: 100, headerInvalid: false, hasContentRange: false });
+
+  const tradesPage = await client.historyPage!('trades', 'OKX', 1);
+  assert.equal(calls[1].path, 'history_trades');
+  assert.equal(calls[1].query, 'symbol=OKX_FUTURE_KORU_USDT&page=1&limit=100');
+  assert.equal(tradesPage.rows.length, 1);
+  assert.equal(tradesPage.rows[0].id, '9001');
+  assert.deepEqual(tradesPage.headers, { total: null, offset: null, limit: null, headerInvalid: true, hasContentRange: true });
+
+  // UID mismatch still throws immediately
+  await assert.rejects(
+    fixture({ history_trades: [{ ...fixtures.history_trades[0], user_id: '999' }] }, undefined, '19').client.historyPage!('trades', 'GATE', 1),
+    /账户与请求不一致/,
+  );
+
+  // Invalid page parameter rejected client-side without issuing HTTP calls
+  const badParams = fixture({}, undefined, '19');
+  await assert.rejects(badParams.client.historyPage!('trades', 'GATE', 0), /分页参数无效/);
+  assert.equal(badParams.calls.length, 0);
+
+  // 401 and 403 throw ReadFailure with auth=true
+  for (const status of [401, 403]) {
+    await assert.rejects(
+      fixture({ history_trades: new Response('denied', { status }) }, undefined, '19').client.historyPage!('trades', 'GATE', 1),
+      (err: unknown) => err instanceof ReadFailure && err.auth === true,
+    );
+  }
 });

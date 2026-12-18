@@ -9,7 +9,7 @@ import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
 import { batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, makerBatch } from './types.ts';
-import type { Account, Credentials, CrossExClient, EvidenceWatch, Intent, Observation, Order, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
+import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, Observation, Order, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
 const PREFIX = '/api/v4/crossex/';
@@ -43,7 +43,13 @@ export class OrderRejected extends Error {
     this.fatal = fatal;
   }
 }
-class ReadFailure extends Error {}
+export class ReadFailure extends Error {
+  readonly auth: boolean;
+  constructor(message: string, auth = false) {
+    super(message);
+    this.auth = auth;
+  }
+}
 /** Even an inconsistent order response bars an operator from later declaring it absent. */
 export class OrderEvidence extends Error {
   readonly unrelated: boolean;
@@ -311,6 +317,51 @@ function readRows<T extends Order | Trade>(rawRows: readonly Row[], uid: string 
     records.push(record);
   }
   return records.sort((a, b) => b.at - a.at);
+}
+
+function readVenueRows<T extends Order | Trade>(rawRows: readonly Row[], uid: string | undefined,
+  targetVenue: Venue, parse: (row: Row, venue: Venue) => T): { rows: T[]; foreignVenueCount: number; nonKoruCount: number } {
+  const records: T[] = [];
+  const seen = new Set<string>();
+  let foreignVenueCount = 0;
+  let nonKoruCount = 0;
+  for (const row of rawRows) {
+    const venue = koru(row, uid);
+    if (!venue) {
+      nonKoruCount++;
+      continue;
+    }
+    if (venue !== targetVenue) {
+      foreignVenueCount++;
+      continue;
+    }
+    const record = parse(row, venue);
+    check(!seen.has(record.id));
+    seen.add(record.id);
+    records.push(record);
+  }
+  return { rows: records, foreignVenueCount, nonKoruCount };
+}
+
+function parseIntHeader(value: string | null, positive: boolean): number | null | 'invalid' {
+  if (value === null) return null;
+  const re = positive ? /^[1-9]\d*$/ : /^\d+$/;
+  if (!re.test(value)) return 'invalid';
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : 'invalid';
+}
+
+function parsePageHeaders(headers: Headers): HistoryPageHeaders {
+  const total = parseIntHeader(headers.get('x-pagination-total'), false);
+  const offset = parseIntHeader(headers.get('x-pagination-offset'), false);
+  const limit = parseIntHeader(headers.get('x-pagination-limit'), true);
+  return {
+    total: total === 'invalid' ? null : total,
+    offset: offset === 'invalid' ? null : offset,
+    limit: limit === 'invalid' ? null : limit,
+    headerInvalid: total === 'invalid' || offset === 'invalid' || limit === 'invalid',
+    hasContentRange: headers.has('content-range'),
+  };
 }
 
 function readList<T extends Order | Trade>(raw: unknown, uid: string | undefined, max: number,
@@ -714,6 +765,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }, timeoutMs, {
         url: HOST + PREFIX + path + (query ? '?' + query : ''), method, body,
         headers: { ...signed, Accept: 'application/json', 'Content-Type': 'application/json' },
+        ...(write ? {} : { allowUnparsed: true }),
       }, {
         signal: new AbortController().signal,
         beforeSend: write ? () => {
@@ -735,9 +787,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   }
 
   function dataOf({ data, status }: HttpReply, write = false): unknown {
+    if (!write && (status === 401 || status === 403)) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
+    if (!write && data === undefined) throw new ReadFailure('CrossEx 读取超时或连接异常');
     if (status === 200 || (write && status === 202)) return data;
     if (write) throw new Error('CrossEx 写入结果未知，请按原请求核对');
-    if (status === 401 || status === 403) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单');
     throw new ReadFailure('CrossEx 查询失败，请检查账户与权限');
   }
   const get = async (path: string, query?: string) => dataOf(await request('GET', path, query));
@@ -927,6 +980,23 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         capturedLists.set(result.trades, watch);
       }
       return result;
+    },
+    async historyPage<K extends HistoryKind>(kind: K, venue: Venue, page: number) {
+      check(kind === 'orders' || kind === 'trades', 'CrossEx 历史类型无效');
+      check(VENUES.includes(venue), 'CrossEx 场所参数无效');
+      check(Number.isInteger(page) && page >= 1 && page <= 10_000, 'CrossEx 分页参数无效');
+      // Never attach watch here so paginated browsing cannot block settlement or overflow MAX_ALIASES.
+      const path = kind === 'orders' ? 'history_orders' : 'history_trades';
+      const query = `symbol=${symbol(venue)}&page=${page}&limit=${HISTORY_LIMIT}`;
+      const reply = await listReply(path, query, undefined, 4000);
+      const rawRows = rows(reply.data, HISTORY_LIMIT);
+      const headers = parsePageHeaders(reply.headers);
+      if (kind === 'orders') {
+        const parsed = readVenueRows(rawRows, uid, venue, parseOrder);
+        return { ...parsed, rawCount: rawRows.length, headers } as HistoryPageReply<K extends 'orders' ? Order : Trade>;
+      }
+      const parsed = readVenueRows(rawRows, uid, venue, parseTrade);
+      return { ...parsed, rawCount: rawRows.length, headers } as HistoryPageReply<K extends 'orders' ? Order : Trade>;
     },
     async openMaker(notify, lost) {
       const owner = id(uid);

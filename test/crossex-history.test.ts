@@ -671,3 +671,25 @@ test('Binance 普通 Maker / RPI 关联市价对冲按原号汇总，区分市�
     assert.equal(analyzeCrossExHistory(bad, []).pairs.length, 0);
   }
 });
+
+test('truncatedTailByVenue 按场所独立保护截断尾部，避免已完结场所掩盖未完结场所尾单', () => {
+  const bnOld = makeTrade({ id: 'bn-old', venue: 'BINANCE', side: 'SELL', at: T0 - 10_000_000, text: 'cx-bn-old' });
+  const gateTail = makeTrade({ id: 'g-tail', venue: 'GATE', side: 'BUY', at: T0, text: 'cx-g-tail' });
+  const gateNew = makeTrade({ id: 'g-new', venue: 'GATE', side: 'BUY', at: T0 + 20_000, text: 'cx-g-new' });
+
+  const perVenue = analyzeCrossExHistory([], [bnOld, gateTail, gateNew], {
+    tradesTruncated: true,
+    truncatedTailByVenue: { GATE: T0 },
+  });
+  const byId = new Map(perVenue.unmatched.map(u => [u.text, u.reason]));
+  assert.equal(byId.get('cx-bn-old'), 'unpaired');
+  assert.equal(byId.get('cx-g-tail'), 'truncated-boundary');
+  assert.equal(byId.get('cx-g-new'), 'unpaired');
+
+  // Legacy global fallback keeps minKoruTradeAt behavior when truncatedTailByVenue is omitted
+  const legacy = analyzeCrossExHistory([], [bnOld, gateTail, gateNew], { tradesTruncated: true });
+  const legacyById = new Map(legacy.unmatched.map(u => [u.text, u.reason]));
+  assert.equal(legacyById.get('cx-bn-old'), 'truncated-boundary');
+  assert.equal(legacyById.get('cx-g-tail'), 'unpaired');
+  assert.equal(legacyById.get('cx-g-new'), 'unpaired');
+});

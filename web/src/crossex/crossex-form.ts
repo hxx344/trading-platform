@@ -1,7 +1,7 @@
-import type { Account, BalanceStrategy, Job, OrderType, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, OrderType, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
-import type { CostUnavailableReason, FeeSummary } from '../../../src/crossex/history.ts';
+import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type PricingBase } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 
@@ -903,6 +903,45 @@ export function formatFeeSummary(fee: FeeSummary, emptyZero = true): string {
       : (item.negative ? ' - ' : ' + ') + item.text,
   ).join('');
   return joined + (fee.complete ? '' : '（部分缺费）');
+}
+
+export function historyPagePath(params: {
+  view: HistoryView;
+  venue: HistoryVenueFilter;
+  page: number;
+  pageSize: 20 | 50 | 100;
+  refresh?: boolean;
+  loadMore?: boolean;
+  bindingVersion?: string;
+}): string {
+  const qs = new URLSearchParams();
+  qs.set('view', params.view);
+  qs.set('venue', params.venue);
+  qs.set('page', String(params.page));
+  qs.set('pageSize', String(params.pageSize));
+  if (params.refresh) qs.set('refresh', '1');
+  if (params.loadMore) qs.set('loadMore', '1');
+  if (params.bindingVersion) qs.set('bindingVersion', params.bindingVersion);
+  return `/api/crossex/history?${qs.toString()}`;
+}
+
+export function truncatedReasonText(reason: HistoryTruncatedReason | null, hasMore: boolean): string {
+  if (reason === 'page-limit') return hasMore ? '本批已达 5 页上限，可继续加载' : '已达单流 50 页硬上限';
+  if (reason === 'time-budget') return hasMore ? '本批已达查询时限，可继续加载' : '查询超时已停止';
+  if (reason === 'memory-cap') return '已达内存缓存上限（10,000 条/类）';
+  if (reason === 'filter-mismatch') return '接口未按合约过滤，已停止翻页';
+  if (reason === 'pagination-mismatch') return '分页响应头异常，已停止翻页';
+  if (reason === 'no-progress') return '翻页无新增记录，已停止翻页';
+  if (reason === 'error') return hasMore ? '本页请求失败，可继续加载重试' : '请求失败已停止';
+  return '未完整加载';
+}
+
+export function unmatchedReasonText(reason: UnmatchedReason | undefined): string {
+  if (reason === 'truncated-boundary') return '截断尾部边界';
+  if (reason === 'non-terminal') return '未终态 / 挂单关联';
+  if (reason === 'inconsistent') return '记录字段不一致';
+  if (reason === 'direction-mismatch') return '方向或只减不匹配';
+  return '未配对单腿';
 }
 
 export function costUnavailableText(reason: CostUnavailableReason | null): string | null {

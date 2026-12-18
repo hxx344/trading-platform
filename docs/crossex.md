@@ -124,6 +124,13 @@
 
 历史以 `koru-r-<批次 UUID>` 对应 `koru-i-<批次 UUID>-<随机后缀>`。仅在同批有一笔 Gate 及同一场所的 IOC 终态、方向、只减、股数均匹配时，按成交金额汇总加权均价与各币种手续费。关联不全时保留单腿明细，不参与按时间猜配。
 
+## 全部成交与翻页（2026-12-19，R3，回滚 v0.327.0）
+
+- **行为**　在「账户记录 · KORU」新增第 4 个标签「全部成交」，按需拉取（不接入 2 秒状态轮询）。首次点击后按 Gate / Binance / OKX × 委托 / 成交共 6 条流独立分页请求（`symbol=<VENUE>_FUTURE_KORU_USDT&page=<1..N>&limit=100`），每批每条流最多加载 5 页并设总时长与总行数上限；提供「刷新最新」「继续加载更早记录」、子视图切换（逐笔成交明细 / 双腿配对明细 / 未配对单腿）、场所筛选（全部 / Gate / Binance / OKX）、每页条数（20 / 50 / 100）及翻页（首页 / 上一页 / 下一页 / 末页）。顶部 4 项汇总基于已加载全部场所记录，并按流显式展示未完整原因、跨页重叠、缓存过期或 `openOrders` 未纳入提示；原有「当前挂单」「近期委托」「近期成交」行为不变，仅在「近期成交」页脚追加跳转提示。
+- **影响面与待改文件**　`src/crossex/{types,client,history,service,module}.ts` 新增 `historyPage`、按场所截断尾部选项 `truncatedTailByVenue`、有界多页编排与单槽会话级缓存，以及仅限登录会话的 `GET /api/crossex/history`（不加入 `src/read-token.ts` 只读令牌投影）；`web/src/crossex/{CrossExAllTrades.tsx,CrossExAccount.tsx,CrossExPage.tsx,crossex-form.ts,crossex.css}` 新增按需加载的「全部成交」组件与样式；补齐 `test/crossex-{client,history,execution}.test.ts`、`web/test/crossex-form.test.mjs` 与 `web/browser/crossex.test.mjs`。不改动 `parseOrder` / `parseTrade` / `koru` / `lookup` / `proveMissing` / `client.history()` / `execution.ts` / `rpi.ts` / `evidence.ts` / `ledger.ts`、2 秒 `/api/crossex/state` 轮询或 SQLite 表结构。
+- **失败路径与回滚**　`historyPage` 经受锁 `client()` 构造以保留 UID 锁与凭据指纹核验，但不传入 `watch`（不进入 `privateReads` 队列，不占用 `MAX_ALIASES`）；每次缓存命中均实时复检磁盘凭据指纹与 `bindingVersion`，在 `setup`（含同 UID 换钥与解绑）、`beginStop`、`close`、空闲 10 分钟驱逐或 CrossEx 鉴权失败时清空缓存并推进 `historyEpoch` 丢弃在途结果。Gate 鉴权失败（401/403）中止全部流、清空缓存并返回 HTTP 502（`crossex_auth_failed`），避免前端误判平台会话过期；单流超时、限流、5xx 或解析异常保留已拉取页与健康流，标记该流 `truncatedReason: 'error'` 且支持继续加载重试；`refresh=1` 全流失败时保留旧缓存与原 `loadedAt`。分页停止按严格顺序校验：过滤不符（`filter-mismatch`）→ 分页头异常（`pagination-mismatch`）→ 空页核对 `total` → 跨页去重无进展（`no-progress`）→ 不满百条核对 `total` → 满百条受批次/上限/时限约束（`page-limit` / `time-budget` / `memory-cap`）。跨场所截断不全时按场所独立应用 5 秒截断尾部保护，避免已完结场所掩盖未完结场所尾单。无 DDL 与配置迁移，停任务并核清在途与未决后可直接退回 `v0.327.0`。
+- **范围外与待实测边界**　不改 `history.ts` 原有按裸 `order.id`/`trade.id` 建表配对逻辑（跨所 ID 是否全局唯一待真实账户验证）；不传入含义存在歧义的 `from`/`to` 参数，也不在未经实测前把 `limit` 放大到 1000；不覆盖资金费率、股息或跨日账户净值盈亏。真实 Gate CrossEx `history_orders?symbol=...&page=2&limit=100` 的过滤生效情况、排序方向、分页响应头及最长留存周期均待实盘核验。
+
 ## 成交历史手续费与差价损失（2026-12-18，R3，回滚 v0.305.0）
 
 - **行为**　在「账户记录 · KORU → 近期成交」新增配对执行成本汇总条（已配对批数与股数、差价损失与加权实际价差、分币种实收手续费、合计执行成本）、双腿配对明细表（每笔等股开/平配对的双腿均价、实际价差 bp、差价损失、两腿手续费与合计成本），并保留逐笔成交明细表补充手续费、费率、Maker/Taker 角色与关联订单号。挂单、近期委托及任务详情的委托表同步新增手续费列。

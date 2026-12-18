@@ -3,18 +3,91 @@ import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { holdAccountLocks } from '../live/setup.ts';
 import { validTradeRequestId } from '../trade-request.ts';
-import { createClient, OrderRejected } from './client.ts';
+import { createClient, OrderRejected, ReadFailure } from './client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
 import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { active, D, isFlat, matched, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
+import { analyzeCrossExHistory, type HistoryAnalysis } from './history.ts';
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
 import { leverageCheck, priceBalance, pricePlan } from './pricing.ts';
 import { matchesMaker, recoverMaker } from './rpi.ts';
 import { connectMaker } from './maker-state.ts';
 import { isFokMode, isMakerMode, isMakerTif } from './types.ts';
-import type { Account, BalancePreview, Credentials, Intent, Order, Preview, Receipt, ShortVenue, State, Venue } from './types.ts';
+import type { Account, BalancePreview, Credentials, CrossExHistoryPage, HistoryKind, HistoryQuery, HistoryStreamStatus, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Intent, Order, Preview, Receipt, ShortVenue, State, Trade, Venue } from './types.ts';
+
+const HISTORY_PAGE_SIZE = 100;
+const HISTORY_BATCH_PAGES = 5;
+const HISTORY_BATCH_DEADLINE_MS = 12_000;
+const HISTORY_MAX_CONCURRENCY = 3;
+const HISTORY_MAX_PAGES_PER_STREAM = 50;
+const HISTORY_MAX_ROWS_PER_KIND = 10_000;
+const HISTORY_STALE_MS = 60_000;
+const HISTORY_EVICT_MS = 10 * 60_000;
+const ACCOUNT_OPEN_ORDERS_MAX_AGE_MS = 6_000;
+const HISTORY_VIEWS = new Set<HistoryView>(['trades', 'pairs', 'unmatched']);
+const HISTORY_VENUE_FILTERS = new Set<HistoryVenueFilter>(['ALL', 'GATE', 'BINANCE', 'OKX']);
+const HISTORY_PAGE_SIZES = new Set<number>([20, 50, 100]);
+
+interface HistoryStreamCache<T extends Order | Trade> {
+  venue: Venue;
+  kind: HistoryKind;
+  rows: Map<string, T>;
+  loadedPages: number;
+  nextPage: number;
+  complete: boolean;
+  hasMore: boolean;
+  truncatedReason: HistoryTruncatedReason | null;
+  error: string | null;
+  overlapDetected: boolean;
+  reportedTotal: number | null;
+}
+
+interface HistoryCache {
+  bindingVersion: string;
+  uid: string;
+  bindingFingerprint: string;
+  loadedAt: number;
+  lastAccessAt: number;
+  orderStreams: Record<Venue, HistoryStreamCache<Order>>;
+  tradeStreams: Record<Venue, HistoryStreamCache<Trade>>;
+  mergedOrders: Order[];
+  mergedTrades: Trade[];
+  openOrdersIncluded: boolean;
+  analysis: HistoryAnalysis;
+}
+
+function emptyStream<T extends Order | Trade>(venue: Venue, kind: HistoryKind): HistoryStreamCache<T> {
+  return {
+    venue, kind, rows: new Map<string, T>(), loadedPages: 0, nextPage: 1,
+    complete: false, hasMore: true, truncatedReason: null, error: null,
+    overlapDetected: false, reportedTotal: null,
+  };
+}
+
+function cloneStream<T extends Order | Trade>(source: HistoryStreamCache<T>): HistoryStreamCache<T> {
+  return { ...source, rows: new Map(source.rows) };
+}
+
+function toStreamStatus<T extends Order | Trade>(stream: HistoryStreamCache<T>): HistoryStreamStatus {
+  return {
+    venue: stream.venue,
+    kind: stream.kind,
+    loadedPages: stream.loadedPages,
+    loadedRows: stream.rows.size,
+    complete: stream.complete,
+    hasMore: stream.hasMore,
+    truncatedReason: stream.truncatedReason,
+    error: stream.error,
+    overlapDetected: stream.overlapDetected,
+    reportedTotal: stream.reportedTotal,
+  };
+}
+
+function compareDesc<T extends { at: number; id: string; venue: Venue }>(a: T, b: T) {
+  return b.at - a.at || b.id.localeCompare(a.id) || a.venue.localeCompare(b.venue);
+}
 
 const fingerprint = ({ key, secret }: Credentials) => digest(JSON.stringify([key, secret]));
 const sessionScope = (subject: string) => digest('crossex:page:' + subject);
@@ -110,6 +183,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   };
   const inflightStates = new Map<string, Promise<StateSnapshot>>();
   let latestAccountCache: { account: Account; bindingFingerprint: string; updatedAt: number } | null = null;
+  let historyEpoch = 0;
+  let historyCache: HistoryCache | null = null;
+  let historyInflight: { bindingVersion: string; epoch: number; promise: Promise<HistoryCache> } | null = null;
+  function clearHistoryCache() {
+    historyEpoch++;
+    historyCache = null;
+    historyInflight = null;
+  }
   try { markRestart(book, now()); } catch (error) { book.close(); throw error; }
 
   let held: { uid: string; release(): void } | undefined;
@@ -506,6 +587,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     // A crash in the gap leaves a fingerprint mismatch, never an active unrecorded key.
     const bind = async (uid: string, credentials: Credentials) => {
       await acquire(uid);
+      clearHistoryCache();
+      latestAccountCache = null;
       const receipt = accept({ message: '已核实账户并受理连接变更，请以最新账户读数为准' }, draft => {
         draft.bindingVersion = randomUUID();
         draft.binding = { uid, fingerprint: fingerprint(credentials) };
@@ -795,6 +878,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         if (!isFlat(s.owned)) throw conflict('仍有归属持仓，不能移除连接或变更账户');
         if (body.credentials === null) {
           latestAccountCache = null;
+          clearHistoryCache();
           const receipt = accept({ message: '已停用专用连接' }, draft => {
             draft.bindingVersion = randomUUID();
             draft.binding = null; draft.job = null; draft.notice = null;
@@ -1075,8 +1159,392 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     }
     return { apiKey: creds.key, apiSecret: creds.secret, uid: binding.uid, revision: binding.fingerprint };
   }
+  function readValidHistoryCache(binding: NonNullable<Ledger['binding']>, currentBindingVersion: string): HistoryCache | null {
+    if (!historyCache) return null;
+    const at = now();
+    if (historyCache.bindingVersion !== currentBindingVersion
+      || historyCache.uid !== binding.uid
+      || historyCache.bindingFingerprint !== binding.fingerprint
+      || at - historyCache.lastAccessAt >= HISTORY_EVICT_MS) {
+      clearHistoryCache();
+      return null;
+    }
+    let creds: ReturnType<typeof readCredentials>;
+    try { creds = readCredentials(dir); } catch {
+      clearHistoryCache();
+      throw conflict('请重新核对 CrossEx 专用凭据，连接已失效');
+    }
+    if (!creds || fingerprint(creds) !== binding.fingerprint) {
+      clearHistoryCache();
+      throw conflict('请重新核对 CrossEx 专用凭据，连接已失效');
+    }
+    return historyCache;
+  }
+
+  function sliceHistoryCache(
+    cache: HistoryCache,
+    view: HistoryView,
+    venue: HistoryVenueFilter,
+    page: number,
+    pageSize: 20 | 50 | 100,
+    resetFromStart: boolean,
+  ): CrossExHistoryPage {
+    const filteredTrades = venue === 'ALL' ? cache.mergedTrades : cache.mergedTrades.filter(t => t.venue === venue);
+    const filteredPairs = venue === 'ALL' || venue === 'GATE'
+      ? cache.analysis.pairs
+      : cache.analysis.pairs.filter(p => p.shortVenue === venue);
+    const filteredUnmatched = venue === 'ALL'
+      ? cache.analysis.unmatched
+      : cache.analysis.unmatched.filter(u => u.venue === venue);
+    const counts = {
+      trades: filteredTrades.length,
+      pairs: filteredPairs.length,
+      unmatched: filteredUnmatched.length,
+    };
+    const totalItems = counts[view];
+    const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+    const safePage = Math.min(Math.max(1, page), totalPages);
+    const start = (safePage - 1) * pageSize;
+    const end = start + pageSize;
+    const streams = [
+      ...venues.map(v => toStreamStatus(cache.orderStreams[v])),
+      ...venues.map(v => toStreamStatus(cache.tradeStreams[v])),
+    ];
+    return {
+      bindingVersion: cache.bindingVersion,
+      loadedAt: cache.loadedAt,
+      stale: now() - cache.loadedAt >= HISTORY_STALE_MS,
+      resetFromStart,
+      openOrdersIncluded: cache.openOrdersIncluded,
+      view,
+      venue,
+      page: safePage,
+      pageSize,
+      totalItems,
+      totalPages,
+      counts,
+      summary: cache.analysis.summary,
+      streams,
+      complete: streams.every(s => s.complete),
+      canLoadMore: streams.some(s => s.hasMore),
+      overlapDetected: streams.some(s => s.overlapDetected),
+      trades: view === 'trades' ? filteredTrades.slice(start, end) : [],
+      pairs: view === 'pairs' ? filteredPairs.slice(start, end) : [],
+      unmatched: view === 'unmatched' ? filteredUnmatched.slice(start, end) : [],
+    };
+  }
+
+  async function history(rawQuery: HistoryQuery = {}, _subject = ''): Promise<CrossExHistoryPage> {
+    await ready;
+    const view = rawQuery.view ?? 'trades';
+    const venue = rawQuery.venue ?? 'ALL';
+    const page = rawQuery.page ?? 1;
+    const pageSize = rawQuery.pageSize ?? 50;
+    const refresh = Boolean(rawQuery.refresh);
+    const loadMore = Boolean(rawQuery.loadMore);
+    if (!HISTORY_VIEWS.has(view)) throw new ContractError(400, 'invalid_param', 'view 仅支持 trades、pairs 或 unmatched');
+    if (!HISTORY_VENUE_FILTERS.has(venue)) throw new ContractError(400, 'invalid_param', 'venue 仅支持 ALL、GATE、BINANCE 或 OKX');
+    if (!Number.isInteger(page) || page < 1 || page > 10_000) throw new ContractError(400, 'invalid_param', 'page 须为 1 至 10000 的整数');
+    if (!HISTORY_PAGE_SIZES.has(pageSize)) throw new ContractError(400, 'invalid_param', 'pageSize 仅支持 20、50 或 100');
+    if (refresh && loadMore) throw new ContractError(400, 'invalid_param', 'refresh 与 loadMore 不能同时开启');
+    const binding = book.state.binding;
+    const currentBindingVersion = book.state.bindingVersion;
+    if (rawQuery.bindingVersion !== undefined && rawQuery.bindingVersion !== currentBindingVersion) {
+      throw conflict('账户连接已变化，请刷新后重试');
+    }
+    if (!binding) throw conflict('尚未连接专用 Gate CrossEx 账户');
+    const cached = readValidHistoryCache(binding, currentBindingVersion);
+    if (cached && !refresh && !loadMore) {
+      cached.lastAccessAt = now();
+      return sliceHistoryCache(cached, view, venue, page, pageSize, false);
+    }
+    const resetFromStart = loadMore && !cached;
+    if (loadMore && cached) {
+      const hasAnyMore = venues.some(v => cached.orderStreams[v].hasMore || cached.tradeStreams[v].hasMore);
+      if (!hasAnyMore) {
+        cached.lastAccessAt = now();
+        return sliceHistoryCache(cached, view, venue, page, pageSize, false);
+      }
+    }
+    const epoch = historyEpoch;
+    let activeFlight = historyInflight;
+    if (!activeFlight || activeFlight.bindingVersion !== currentBindingVersion || activeFlight.epoch !== epoch) {
+      const baseCache = refresh ? null : cached;
+      const promise = (async (): Promise<HistoryCache> => {
+        assertActive();
+        const api = client();
+        if (!api.historyPage) throw conflict('当前连接不支持分页查询历史记录');
+        const orderStreams: Record<Venue, HistoryStreamCache<Order>> = {
+          GATE: baseCache ? cloneStream(baseCache.orderStreams.GATE) : emptyStream<Order>('GATE', 'orders'),
+          BINANCE: baseCache ? cloneStream(baseCache.orderStreams.BINANCE) : emptyStream<Order>('BINANCE', 'orders'),
+          OKX: baseCache ? cloneStream(baseCache.orderStreams.OKX) : emptyStream<Order>('OKX', 'orders'),
+        };
+        const tradeStreams: Record<Venue, HistoryStreamCache<Trade>> = {
+          GATE: baseCache ? cloneStream(baseCache.tradeStreams.GATE) : emptyStream<Trade>('GATE', 'trades'),
+          BINANCE: baseCache ? cloneStream(baseCache.tradeStreams.BINANCE) : emptyStream<Trade>('BINANCE', 'trades'),
+          OKX: baseCache ? cloneStream(baseCache.tradeStreams.OKX) : emptyStream<Trade>('OKX', 'trades'),
+        };
+        const countKindRows = (kind: HistoryKind) => {
+          const map = kind === 'orders' ? orderStreams : tradeStreams;
+          return map.GATE.rows.size + map.BINANCE.rows.size + map.OKX.rows.size;
+        };
+        const tasks: Array<HistoryStreamCache<Order> | HistoryStreamCache<Trade>> = [
+          ...venues.map(v => orderStreams[v]),
+          ...venues.map(v => tradeStreams[v]),
+        ].filter(s => s.hasMore);
+        const deadline = now() + HISTORY_BATCH_DEADLINE_MS;
+        let abortAll = false;
+        let authError: ReadFailure | null = null;
+        let totalSuccessPages = 0;
+        let firstNonAuthError: string | null = null;
+        const staleRun = () =>
+          abortAll || stopping || Boolean(context?.stopped()) || epoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion;
+        let cursor = 0;
+        const runStream = async (stream: HistoryStreamCache<Order> | HistoryStreamCache<Trade>) => {
+          for (let step = 0; step < HISTORY_BATCH_PAGES; step++) {
+            if (staleRun()) return;
+            if (countKindRows(stream.kind) >= HISTORY_MAX_ROWS_PER_KIND) {
+              stream.complete = false;
+              stream.hasMore = false;
+              stream.truncatedReason = 'memory-cap';
+              return;
+            }
+            if (stream.loadedPages >= HISTORY_MAX_PAGES_PER_STREAM) {
+              stream.complete = false;
+              stream.hasMore = false;
+              stream.truncatedReason = 'page-limit';
+              return;
+            }
+            if (now() >= deadline) {
+              stream.complete = false;
+              stream.hasMore = true;
+              stream.truncatedReason = 'time-budget';
+              return;
+            }
+            const pageNum = stream.nextPage;
+            let reply;
+            try {
+              reply = await api.historyPage!(stream.kind, stream.venue, pageNum);
+            } catch (error) {
+              if (staleRun()) return;
+              if (error instanceof ReadFailure && error.auth) {
+                authError = error;
+                abortAll = true;
+                return;
+              }
+              const msg = reason(error);
+              if (!firstNonAuthError) firstNonAuthError = msg;
+              stream.complete = false;
+              stream.hasMore = true;
+              stream.truncatedReason = 'error';
+              stream.error = msg;
+              return;
+            }
+            if (staleRun()) return;
+            totalSuccessPages++;
+            stream.error = null;
+            const { rawCount, foreignVenueCount, nonKoruCount, headers } = reply;
+            const rowsMap = stream.rows as Map<string, Order | Trade>;
+            const insertUpToCap = (items: readonly (Order | Trade)[]) => {
+              let hitCap = false;
+              for (const item of items) {
+                const key = `${stream.venue}:${item.id}`;
+                if (rowsMap.has(key)) continue;
+                if (countKindRows(stream.kind) >= HISTORY_MAX_ROWS_PER_KIND) {
+                  hitCap = true;
+                  break;
+                }
+                rowsMap.set(key, item);
+              }
+              return hitCap;
+            };
+            // L093: strict stop/completeness order for page >= 1.
+            if (foreignVenueCount > 0 || nonKoruCount > 0) {
+              insertUpToCap(reply.rows);
+              stream.loadedPages = Math.max(stream.loadedPages, pageNum);
+              stream.nextPage = pageNum + 1;
+              stream.complete = false;
+              stream.hasMore = false;
+              stream.truncatedReason = 'filter-mismatch';
+              return;
+            }
+            const expectedOffset = (pageNum - 1) * HISTORY_PAGE_SIZE;
+            const badOffset = headers.offset !== null && headers.offset !== expectedOffset;
+            const badLimit = headers.limit !== null && (headers.limit < rawCount || (rawCount < HISTORY_PAGE_SIZE && headers.limit <= rawCount));
+            const totalTooSmall = headers.total !== null && headers.total < expectedOffset + rawCount;
+            if (headers.headerInvalid || headers.hasContentRange || badOffset || badLimit || totalTooSmall) {
+              insertUpToCap(reply.rows);
+              stream.loadedPages = Math.max(stream.loadedPages, pageNum);
+              stream.nextPage = pageNum + 1;
+              stream.complete = false;
+              stream.hasMore = false;
+              stream.truncatedReason = 'pagination-mismatch';
+              return;
+            }
+            if (headers.total !== null) stream.reportedTotal = headers.total;
+            if (rawCount === 0) {
+              stream.loadedPages = Math.max(stream.loadedPages, pageNum);
+              stream.nextPage = pageNum + 1;
+              if (headers.total === null || headers.total <= expectedOffset) {
+                stream.complete = true;
+                stream.hasMore = false;
+                stream.truncatedReason = null;
+              } else {
+                stream.complete = false;
+                stream.hasMore = false;
+                stream.truncatedReason = 'pagination-mismatch';
+              }
+              return;
+            }
+            const newItems: (Order | Trade)[] = [];
+            let overlapped = 0;
+            for (const item of reply.rows) {
+              if (rowsMap.has(`${stream.venue}:${item.id}`)) overlapped++;
+              else newItems.push(item);
+            }
+            if (newItems.length === 0) {
+              stream.overlapDetected = true;
+              stream.loadedPages = Math.max(stream.loadedPages, pageNum);
+              stream.nextPage = pageNum + 1;
+              stream.complete = false;
+              stream.hasMore = false;
+              stream.truncatedReason = 'no-progress';
+              return;
+            }
+            if (overlapped > 0) stream.overlapDetected = true;
+            if (countKindRows(stream.kind) + newItems.length > HISTORY_MAX_ROWS_PER_KIND) {
+              stream.complete = false;
+              stream.hasMore = false;
+              stream.truncatedReason = 'memory-cap';
+              return;
+            }
+            for (const item of newItems) {
+              rowsMap.set(`${stream.venue}:${item.id}`, item);
+            }
+            stream.loadedPages = Math.max(stream.loadedPages, pageNum);
+            stream.nextPage = pageNum + 1;
+            if (rawCount < HISTORY_PAGE_SIZE) {
+              if (headers.total === null || headers.total <= expectedOffset + rawCount) {
+                stream.complete = true;
+                stream.hasMore = false;
+                stream.truncatedReason = null;
+              } else {
+                stream.complete = false;
+                stream.hasMore = false;
+                stream.truncatedReason = 'pagination-mismatch';
+              }
+              return;
+            }
+            if (stream.loadedPages >= HISTORY_MAX_PAGES_PER_STREAM) {
+              stream.complete = false;
+              stream.hasMore = false;
+              stream.truncatedReason = 'page-limit';
+              return;
+            }
+            if (now() >= deadline) {
+              stream.complete = false;
+              stream.hasMore = true;
+              stream.truncatedReason = 'time-budget';
+              return;
+            }
+            if (step === HISTORY_BATCH_PAGES - 1) {
+              stream.complete = false;
+              stream.hasMore = true;
+              stream.truncatedReason = 'page-limit';
+              return;
+            }
+          }
+        };
+        const worker = async () => {
+          while (!abortAll && !staleRun()) {
+            const idx = cursor++;
+            if (idx >= tasks.length) return;
+            await runStream(tasks[idx]);
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(HISTORY_MAX_CONCURRENCY, tasks.length) }, worker));
+        if (authError) {
+          clearHistoryCache();
+          throw new ContractError(502, 'crossex_auth_failed', (authError as ReadFailure).message);
+        }
+        if (stopping || context?.stopped() || epoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion) {
+          throw conflict('账户连接或服务状态已变化，请重试');
+        }
+        let creds: ReturnType<typeof readCredentials>;
+        try { creds = readCredentials(dir); } catch {
+          clearHistoryCache();
+          throw conflict('请重新核对 CrossEx 专用凭据，连接已失效');
+        }
+        if (!creds || fingerprint(creds) !== binding.fingerprint) {
+          clearHistoryCache();
+          throw conflict('请重新核对 CrossEx 专用凭据，连接已失效');
+        }
+        if (refresh && totalSuccessPages === 0 && cached) {
+          throw new ContractError(502, 'history_refresh_failed', firstNonAuthError ?? 'CrossEx 历史记录刷新失败，已保留旧快照');
+        }
+        if (!baseCache && totalSuccessPages === 0 && tasks.length > 0) {
+          throw new ContractError(502, 'history_load_failed', firstNonAuthError ?? 'CrossEx 历史记录读取失败，请稍后重试');
+        }
+        const mergedOrders = venues.flatMap(v => [...orderStreams[v].rows.values()]).sort(compareDesc);
+        const mergedTrades = venues.flatMap(v => [...tradeStreams[v].rows.values()]).sort(compareDesc);
+        const ordersTruncated = venues.some(v => !orderStreams[v].complete);
+        const tradesTruncated = venues.some(v => !tradeStreams[v].complete);
+        const truncatedTailByVenue: Partial<Record<Venue, number>> = {};
+        for (const v of venues) {
+          if (!tradeStreams[v].complete && tradeStreams[v].rows.size > 0) {
+            let minAt = Infinity;
+            for (const trade of tradeStreams[v].rows.values()) {
+              if (trade.at < minAt) minAt = trade.at;
+            }
+            if (Number.isFinite(minAt)) truncatedTailByVenue[v] = minAt;
+          }
+        }
+        const acct = latestAccount();
+        const loadedAt = now();
+        const openOrdersIncluded = Boolean(acct && acct.updatedAt <= loadedAt && loadedAt - acct.updatedAt < ACCOUNT_OPEN_ORDERS_MAX_AGE_MS);
+        const openOrders = openOrdersIncluded && acct ? acct.account.openOrders : [];
+        const analysis = analyzeCrossExHistory(mergedOrders, mergedTrades, {
+          ordersTruncated,
+          tradesTruncated,
+          truncatedTailByVenue,
+          openOrders,
+          makerJob: isMakerMode(book.state.job?.plan.mode),
+        });
+        const nextCache: HistoryCache = {
+          bindingVersion: currentBindingVersion,
+          uid: binding.uid,
+          bindingFingerprint: binding.fingerprint,
+          loadedAt,
+          lastAccessAt: loadedAt,
+          orderStreams,
+          tradeStreams,
+          mergedOrders,
+          mergedTrades,
+          openOrdersIncluded,
+          analysis,
+        };
+        if (epoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion || stopping) {
+          throw conflict('账户连接或服务状态已变化，请重试');
+        }
+        historyCache = nextCache;
+        return nextCache;
+      })().finally(() => {
+        if (historyInflight?.promise === promise) historyInflight = null;
+      });
+      activeFlight = { bindingVersion: currentBindingVersion, epoch, promise };
+      historyInflight = activeFlight;
+    }
+    const result = await activeFlight.promise;
+    if (epoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion || stopping) {
+      throw conflict('账户连接或服务状态已变化，请重试');
+    }
+    const activeCache = readValidHistoryCache(binding, currentBindingVersion) ?? result;
+    activeCache.lastAccessAt = now();
+    return sliceHistoryCache(activeCache, view, venue, page, pageSize, resetFromStart);
+  }
+
   return {
-    state, readonlyState, latestAccount, readCredentialsForReuse, l205Claims, preview, balancePreview, command, status, seal, tick,
+    state, history, readonlyState, latestAccount, readCredentialsForReuse, l205Claims, preview, balancePreview, command, status, seal, tick,
     busy: () => blocked() || working || commanding || active(book.state) || book.state.leverage || !isFlat(book.state.owned)
       ? ['CrossEx 有计划、未核实操作或持仓'] : [],
     async run(ctx: RunContext) {
@@ -1111,8 +1579,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         try { await recoverMaker(runtime); } catch { /* Original IDs survive into the next lease. */ }
       }
     },
-    beginStop() { stopping = true; runtime.stopMaker?.(); retireIdleLink(); wake(); },
-    close() { stopping = true; wake(); release(); book.close(); },
+    beginStop() { stopping = true; clearHistoryCache(); runtime.stopMaker?.(); retireIdleLink(); wake(); },
+    close() { stopping = true; clearHistoryCache(); wake(); release(); book.close(); },
   };
 }
 export type CrossExService = ReturnType<typeof openCrossEx>;

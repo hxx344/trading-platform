@@ -13,6 +13,7 @@ import {
 } from './crossex-form.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
 import { clock, stamp } from '../labels.ts';
+import { CrossExAllTrades } from './CrossExAllTrades.tsx';
 import { Metric } from './CrossExMarket.tsx';
 import type { CrossExVM } from './use-crossex.ts';
 
@@ -483,7 +484,7 @@ function OrderRows({ rows, fees }: { rows: Order[]; fees?: ReadonlyMap<string, F
   </table></div>;
 }
 
-function HistoryMetric({ name, value, note, tone }: { name: string; value: ReactNode; note?: ReactNode; tone?: 'up' | 'down' | 'warn' }) {
+export function HistoryMetric({ name, value, note, tone }: { name: string; value: ReactNode; note?: ReactNode; tone?: 'up' | 'down' | 'warn' }) {
   return <div className="cx-metric">
     <span>{name}</span>
     <strong className={tone && 'cx-' + tone}>{value}</strong>
@@ -586,9 +587,9 @@ export function Account({ vm, state }: { vm: CrossExVM; state: State }) {
   </section>;
 }
 
-export function History({ state, open, onToggle }: { state: State; open: boolean; onToggle: (open: boolean) => void }) {
-  const [tab, setTab] = useState<'open' | 'orders' | 'trades'>('open');
-  const labels = { open: '当前挂单', orders: '近期委托', trades: '近期成交' };
+export function History({ state, open, onToggle, onExpired }: { state: State; open: boolean; onToggle: (open: boolean) => void; onExpired: () => void }) {
+  const [tab, setTab] = useState<'open' | 'orders' | 'trades' | 'all'>('open');
+  const labels = { open: '当前挂单', orders: '近期委托', trades: '近期成交', all: '全部成交' };
   const openCount = state.account ? String(state.account.openOrders.length) : '—';
   const unloaded = state.historyLoaded === false;
   const hasCachedHistory = Boolean(state.historyError && (state.orders.length || state.trades.length));
@@ -625,8 +626,11 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
       </small>
     </summary>
     <div className="panel-body">
-      <div className="cx-seg">{(['open', 'orders', 'trades'] as const).map(key =>
+      <div className="cx-seg cx-seg-wrap">{(['open', 'orders', 'trades', 'all'] as const).map(key =>
         <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>{labels[key]}</button>)}</div>
+      {tab === 'all'
+        ? (open ? <CrossExAllTrades key={`${state.sessionScope}:${state.bindingVersion}`} bindingVersion={state.bindingVersion} onExpired={onExpired} /> : null)
+        : <>
       {state.historyError && <Callout tone="error">{state.historyError}</Callout>}
       {tab === 'open' ? state.account ? <OrderRows rows={state.account.openOrders} /> : <TableEmpty>挂单读取失败</TableEmpty>
         : state.historyError && rowsEmpty ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
@@ -712,7 +716,7 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
                     <td>{row.orderId ? `${row.id} / ${row.orderId}` : row.id}</td>
                   </tr>)}</tbody>
                 </table></div>}
-                <small className="muted">仅统计最近 100 条委托与成交。普通 Maker、RPI 挂单与关联对冲（Binance 市价 / OKX IOC）按原号汇总，终态或等股数量不全时不配对。差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入。手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。</small>
+                <small className="muted">仅统计最近 100 条委托与成交。普通 Maker、RPI 挂单与关联对冲（Binance 市价 / OKX IOC）按原号汇总，终态或等股数量不全时不配对。差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入。手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。如需跨页查看全部历史，请切换至「全部成交」标签。</small>
               </div> : state.historyError ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
                 : truncatedList ? <div className="cx-history-trades">
                   <Callout tone="warning">
@@ -720,6 +724,7 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
                   </Callout>
                   <TableEmpty>暂无成交记录</TableEmpty>
                 </div> : <TableEmpty>暂无成交记录</TableEmpty>}
+        </>}
     </div>
   </details>;
 }

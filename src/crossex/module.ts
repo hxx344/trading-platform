@@ -6,6 +6,7 @@ import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { parseShort } from './guards.ts';
 import { createBookStream } from './books.ts';
 import type { CrossExService, Operation } from './service.ts';
+import type { HistoryVenueFilter, HistoryView } from './types.ts';
 
 const operations: Operation[] = ['setup', 'leverage', 'settle-leverage', 'start', 'control', 'balance'];
 const path = (operation: Operation) => `/api/crossex/${operation}` as const;
@@ -51,6 +52,56 @@ export function crossExModule(service?: CrossExService, books = createBookStream
             throw new ContractError(400, 'invalid_param', 'history 仅支持 0 或 1');
           }
           return { status: 200, body: await active.state(short, subject, { history: rawHistory !== '0' }) };
+        },
+      },
+      {
+        method: 'GET', path: '/api/crossex/history', timeoutMs: 25_000,
+        async handle(request) {
+          const { service: active, subject } = session(request);
+          const params = request.url.searchParams;
+          const rawView = params.get('view') ?? 'trades';
+          if (rawView !== 'trades' && rawView !== 'pairs' && rawView !== 'unmatched') {
+            throw new ContractError(400, 'invalid_param', 'view 仅支持 trades、pairs 或 unmatched');
+          }
+          const rawVenue = params.get('venue') ?? 'ALL';
+          if (rawVenue !== 'ALL' && rawVenue !== 'GATE' && rawVenue !== 'BINANCE' && rawVenue !== 'OKX') {
+            throw new ContractError(400, 'invalid_param', 'venue 仅支持 ALL、GATE、BINANCE 或 OKX');
+          }
+          const rawPage = params.get('page') ?? '1';
+          if (!/^[1-9]\d{0,4}$/.test(rawPage) || Number(rawPage) > 10_000) {
+            throw new ContractError(400, 'invalid_param', 'page 须为 1 至 10000 的整数');
+          }
+          const rawPageSize = params.get('pageSize') ?? '50';
+          if (rawPageSize !== '20' && rawPageSize !== '50' && rawPageSize !== '100') {
+            throw new ContractError(400, 'invalid_param', 'pageSize 仅支持 20、50 或 100');
+          }
+          const rawRefresh = params.get('refresh') ?? '0';
+          if (rawRefresh !== '0' && rawRefresh !== '1') {
+            throw new ContractError(400, 'invalid_param', 'refresh 仅支持 0 或 1');
+          }
+          const rawLoadMore = params.get('loadMore') ?? '0';
+          if (rawLoadMore !== '0' && rawLoadMore !== '1') {
+            throw new ContractError(400, 'invalid_param', 'loadMore 仅支持 0 或 1');
+          }
+          if (rawRefresh === '1' && rawLoadMore === '1') {
+            throw new ContractError(400, 'invalid_param', 'refresh 与 loadMore 不能同时开启');
+          }
+          const bindingVersion = params.get('bindingVersion');
+          if (bindingVersion !== null && !bindingVersion.trim()) {
+            throw new ContractError(400, 'invalid_param', 'bindingVersion 无效');
+          }
+          return {
+            status: 200,
+            body: await active.history({
+              view: rawView as HistoryView,
+              venue: rawVenue as HistoryVenueFilter,
+              page: Number(rawPage),
+              pageSize: Number(rawPageSize) as 20 | 50 | 100,
+              refresh: rawRefresh === '1',
+              loadMore: rawLoadMore === '1',
+              ...(bindingVersion !== null ? { bindingVersion } : {}),
+            }, subject),
+          };
         },
       },
       {

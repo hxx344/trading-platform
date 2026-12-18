@@ -98,6 +98,7 @@ export interface AnalyzeOptions {
   makerJob?: boolean;
   ordersTruncated?: boolean;
   tradesTruncated?: boolean;
+  truncatedTailByVenue?: Partial<Record<Venue, number>>;
   openOrders?: readonly Order[];
 }
 
@@ -892,8 +893,13 @@ export function analyzeCrossExHistory(
       || (!f.orderId && Boolean(f.text) && openOrdersByVenueSideText.has(`${f.venue}:${f.side}:${f.text}`))
       || (!f.orderId && !f.text && openFilledVenueSides.has(`${f.venue}:${f.side}`)),
     );
+    const venueTruncatedTail = opts.truncatedTailByVenue?.[first.venue];
     const truncatedBoundary = Boolean(
-      !fromOpenOrder && tradesTruncated && minKoruTradeAt !== null && summed.earliestAt <= minKoruTradeAt + TRUNCATED_TAIL_GUARD_MS,
+      !fromOpenOrder && (
+        opts.truncatedTailByVenue
+          ? venueTruncatedTail !== undefined && summed.earliestAt <= venueTruncatedTail + TRUNCATED_TAIL_GUARD_MS
+          : tradesTruncated && minKoruTradeAt !== null && summed.earliestAt <= minKoruTradeAt + TRUNCATED_TAIL_GUARD_MS
+      ),
     );
     const ambiguous = fills.some(f => !f.text && (ordersTruncated || hasMaker || f.role === 'MAKER'));
     const incomplete = !uniform || fromOpenOrder || truncatedBoundary || ambiguous;

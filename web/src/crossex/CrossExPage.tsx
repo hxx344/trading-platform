@@ -138,6 +138,6 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
       <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} />
       <Dividend pricing={pricing} />
     </div>
-    {state.configured && <History state={state} open={historyOpen} onToggle={setHistoryOpen} />}
+    {state.configured && <History state={state} open={historyOpen} onToggle={setHistoryOpen} onExpired={onExpired} />}
   </div>;
 }

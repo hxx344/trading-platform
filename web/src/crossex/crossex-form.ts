@@ -1,4 +1,5 @@
 import type { Account, BalanceStrategy, Job, OrderType, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary } from '../../../src/crossex/history.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type PricingBase } from '../../../src/crossex/pricing.ts';
@@ -383,6 +384,292 @@ export function formatMarginRate(rate?: string | null, margin?: string | null): 
     if (!m.isFinite() || m.lte(0) || !r.isFinite()) return '—';
     return formatDecimal(r.times(100).toFixed(), 1) + '%';
   } catch { return '—'; }
+}
+
+export type RiskLevel = 'normal' | 'warn' | 'danger' | 'unknown';
+
+export interface RiskTrack {
+  pct: number | null;
+  level: RiskLevel;
+  label: string;
+  atLimit: boolean;
+  exceeded: boolean;
+  warnAt: number;
+  dangerAt: number;
+}
+
+export interface RiskThermometerView {
+  mmr: RiskTrack;
+  imr: RiskTrack;
+  overall: RiskLevel;
+  openBlocked: string | null;
+}
+
+const RISK_LEVEL_RANK: Record<RiskLevel, number> = {
+  normal: 0,
+  unknown: 1,
+  warn: 2,
+  danger: 3,
+};
+
+/**
+ * 将 Gate CrossEx 倒数口径（权益 / 保证金）换算为风险占用百分比（保证金 / 权益 × 100%）。
+ * - 保证金缺失、非有限或为负时返回 null，避免脏数据误显 0% 安全。
+ * - 空仓（margin === 0）直接返回 0，避免 Gate 占位值（0、9999.99、空串）误报高危。
+ * - 有保证金但权益缺失、非有限或 <= 0 时保守返回 100%。
+ * - 同时取直接比值与倒数换算的较大值（保守口径），ROUND_HALF_UP 保留 2 位小数，封顶 999.99%。
+ */
+export function gateRiskPct(
+  margin?: string | null,
+  equity?: string | null,
+  reciprocalRate?: string | null,
+): number | null {
+  if (margin == null || margin.trim() === '') return null;
+  let m: InstanceType<typeof Decimal>;
+  try { m = new Decimal(margin); } catch { return null; }
+  if (!m.isFinite() || m.lt(0)) return null;
+  if (m.isZero()) return 0;
+
+  if (equity == null || equity.trim() === '') return 100;
+  let e: InstanceType<typeof Decimal>;
+  try { e = new Decimal(equity); } catch { return 100; }
+  if (!e.isFinite() || e.lte(0)) return 100;
+
+  const direct = m.div(e).times(100);
+  let inv: InstanceType<typeof Decimal> | null = null;
+  if (reciprocalRate != null && reciprocalRate.trim() !== '') {
+    try {
+      const r = new Decimal(reciprocalRate);
+      if (r.isFinite()) inv = r.lte(0) ? new Decimal(100) : new Decimal(100).div(r);
+    } catch { /* ignore malformed reciprocalRate and fall back to direct ratio */ }
+  }
+  const combined = inv ? Decimal.max(direct, inv) : direct;
+  return Decimal.min(999.99, Decimal.max(0, combined)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
+}
+
+export function classifyRiskLevel(pct: number | null, warnAt: number, dangerAt: number): RiskLevel {
+  if (pct === null || !Number.isFinite(pct)) return 'unknown';
+  if (pct >= dangerAt) return 'danger';
+  if (pct >= warnAt) return 'warn';
+  return 'normal';
+}
+
+function buildRiskTrack(
+  pct: number | null,
+  warnAt: number,
+  dangerAt: number,
+  labels: { normal: string; warn: string; danger: string; limit: string; unknown: string },
+): RiskTrack {
+  const level = classifyRiskLevel(pct, warnAt, dangerAt);
+  const atLimit = pct !== null && pct >= 100;
+  const exceeded = pct !== null && pct > 100;
+  const label = atLimit ? labels.limit : labels[level];
+  return { pct, level, label, atLimit, exceeded, warnAt, dangerAt };
+}
+
+export function positionRiskThermometer(account: Pick<
+  Account,
+  'equity' | 'initialMargin' | 'maintenanceMargin' | 'initialMarginRate' | 'maintenanceMarginRate' | 'openBlocked'
+>): RiskThermometerView {
+  const mmrPct = gateRiskPct(account.maintenanceMargin, account.equity, account.maintenanceMarginRate);
+  const imrPct = gateRiskPct(account.initialMargin, account.equity, account.initialMarginRate);
+  const mmr = buildRiskTrack(mmrPct, 55, 75, {
+    normal: '安全',
+    warn: '注意',
+    danger: '高危',
+    limit: '强平线',
+    unknown: '待核实',
+  });
+  const imr = buildRiskTrack(imrPct, 70, 85, {
+    normal: '充裕',
+    warn: '偏高',
+    danger: '紧张',
+    limit: '已满',
+    unknown: '待核实',
+  });
+  let overall: RiskLevel = RISK_LEVEL_RANK[mmr.level] >= RISK_LEVEL_RANK[imr.level] ? mmr.level : imr.level;
+  const openBlocked = account.openBlocked?.trim() || null;
+  if (openBlocked) {
+    if (mmr.atLimit || imr.atLimit) overall = 'danger';
+    else if (RISK_LEVEL_RANK[overall] < RISK_LEVEL_RANK.warn) overall = 'warn';
+  }
+  return { mmr, imr, overall, openBlocked };
+}
+
+export type LegFundingStatus = 'ok' | 'unselected' | 'stale' | 'missing' | 'settling';
+
+export interface LegFundingInfo {
+  venue: Venue;
+  status: LegFundingStatus;
+  rate: string | null;
+  rateText: string;
+  nextFunding: number | null;
+  countdown: string | null;
+  estimatedFee: string | null;
+  tone: 'up' | 'down' | undefined;
+  note: string | null;
+}
+
+export function formatFundingCountdown(nextFunding: number, now: number): string {
+  const totalSec = Math.floor(Math.max(0, nextFunding - now) / 1000);
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const hh = String(hours).padStart(2, '0');
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  return days > 0 ? `${days}天 ${hh}:${mm}:${ss}` : `${hh}:${mm}:${ss}`;
+}
+
+export function legFundingInfo(
+  venue: Venue,
+  signedQty: string,
+  detailMark: string | undefined,
+  quote: Pick<Quote, 'mark' | 'markAt' | 'funding' | 'nextFunding'> | null,
+  now: number,
+): LegFundingInfo {
+  if (!quote) {
+    return {
+      venue, status: 'unselected', rate: null, rateText: '—', nextFunding: null, countdown: null,
+      estimatedFee: null, tone: undefined, note: '切至 ' + VENUE[venue] + ' 查看',
+    };
+  }
+  if (!Number.isFinite(quote.markAt) || quote.markAt <= 0 || quote.markAt > now + 1000 || now - quote.markAt >= 12000) {
+    return {
+      venue, status: 'stale', rate: null, rateText: '—', nextFunding: null, countdown: null,
+      estimatedFee: null, tone: undefined, note: '行情过期',
+    };
+  }
+  if (quote.funding === null || quote.nextFunding === null || !Number.isFinite(quote.nextFunding)) {
+    return {
+      venue, status: 'missing', rate: null, rateText: '—', nextFunding: null, countdown: null,
+      estimatedFee: null, tone: undefined, note: '待刷新',
+    };
+  }
+  let rate: InstanceType<typeof Decimal>;
+  try { rate = new Decimal(quote.funding); } catch {
+    return {
+      venue, status: 'missing', rate: null, rateText: '—', nextFunding: null, countdown: null,
+      estimatedFee: null, tone: undefined, note: '待刷新',
+    };
+  }
+  if (!rate.isFinite()) {
+    return {
+      venue, status: 'missing', rate: null, rateText: '—', nextFunding: null, countdown: null,
+      estimatedFee: null, tone: undefined, note: '待刷新',
+    };
+  }
+  if (quote.nextFunding <= now) {
+    return {
+      venue, status: 'settling', rate: null, rateText: '—', nextFunding: null, countdown: null,
+      estimatedFee: null, tone: undefined, note: '结算中',
+    };
+  }
+  const rateText = formatDecimal(rate.times(100).toFixed(), 6, { signed: true }) + '%';
+  const countdown = formatFundingCountdown(quote.nextFunding, now);
+  let qty: InstanceType<typeof Decimal>;
+  try { qty = new Decimal(signedQty); } catch {
+    return {
+      venue, status: 'ok', rate: rate.toFixed(), rateText, nextFunding: quote.nextFunding, countdown,
+      estimatedFee: null, tone: undefined, note: '持仓无效',
+    };
+  }
+  if (!qty.isFinite()) {
+    return {
+      venue, status: 'ok', rate: rate.toFixed(), rateText, nextFunding: quote.nextFunding, countdown,
+      estimatedFee: null, tone: undefined, note: '持仓无效',
+    };
+  }
+  if (qty.isZero()) {
+    return {
+      venue, status: 'ok', rate: rate.toFixed(), rateText, nextFunding: quote.nextFunding, countdown,
+      estimatedFee: null, tone: undefined, note: '空仓',
+    };
+  }
+  const rawMark = detailMark ?? quote.mark;
+  if (!rawMark) {
+    return {
+      venue, status: 'ok', rate: rate.toFixed(), rateText, nextFunding: quote.nextFunding, countdown,
+      estimatedFee: null, tone: undefined, note: '缺标记价',
+    };
+  }
+  let mark: InstanceType<typeof Decimal>;
+  try { mark = new Decimal(rawMark); } catch {
+    return {
+      venue, status: 'ok', rate: rate.toFixed(), rateText, nextFunding: quote.nextFunding, countdown,
+      estimatedFee: null, tone: undefined, note: '缺标记价',
+    };
+  }
+  if (!mark.isFinite() || mark.lte(0)) {
+    return {
+      venue, status: 'ok', rate: rate.toFixed(), rateText, nextFunding: quote.nextFunding, countdown,
+      estimatedFee: null, tone: undefined, note: '缺标记价',
+    };
+  }
+  // 正收负付：多仓正费率付资费（负），空仓正费率收资费（正）
+  const cashflow = qty.negated().times(mark).times(rate).toFixed();
+  return {
+    venue, status: 'ok', rate: rate.toFixed(), rateText, nextFunding: quote.nextFunding, countdown,
+    estimatedFee: cashflow, tone: spreadTone(cashflow), note: null,
+  };
+}
+
+export interface FundingSummary {
+  kind: 'flat' | 'same-window' | 'diff-window' | 'unselected' | 'partial';
+  netFee: string | null;
+  tone: 'up' | 'down' | undefined;
+  unselectedVenue: Venue | null;
+}
+
+export function summarizeLegFunding(
+  legs: readonly LegFundingInfo[],
+  positions: Record<Venue, string>,
+  hasMismatch: boolean,
+): { summary: FundingSummary; note: string } {
+  const activeLegs = legs.filter(leg => {
+    try {
+      const q = new Decimal(positions[leg.venue]);
+      return q.isFinite() && !q.isZero();
+    } catch { return false; }
+  });
+  const suffix = [
+    hasMismatch ? '当前实仓与本模块有差异，资费按实仓估算' : null,
+    '周期未拉取，不折算年化；已结累计资金费暂未接入',
+  ].filter(Boolean).join(' · ');
+  if (activeLegs.length === 0) {
+    return {
+      summary: { kind: 'flat', netFee: null, tone: undefined, unselectedVenue: null },
+      note: '当前空仓，表内仅列已选场所实时资金费率 · ' + suffix,
+    };
+  }
+  const unselected = activeLegs.find(leg => leg.status === 'unselected') ?? null;
+  if (unselected) {
+    return {
+      summary: { kind: 'unselected', netFee: null, tone: undefined, unselectedVenue: unselected.venue },
+      note: VENUE[unselected.venue] + ' 资费未加载，切至该空腿查看 · ' + suffix,
+    };
+  }
+  if (activeLegs.length === 2) {
+    const [a, b] = activeLegs;
+    if (a.estimatedFee !== null && b.estimatedFee !== null && a.nextFunding !== null && b.nextFunding !== null) {
+      if (Math.abs(a.nextFunding - b.nextFunding) <= 60_000) {
+        const netFee = new Decimal(a.estimatedFee).plus(b.estimatedFee).toFixed();
+        return {
+          summary: { kind: 'same-window', netFee, tone: spreadTone(netFee), unselectedVenue: null },
+          note: '正收负付（按实仓 × 标记价 × 当前单期费率，仅代表最近同窗结算）· ' + suffix,
+        };
+      }
+      return {
+        summary: { kind: 'diff-window', netFee: null, tone: undefined, unselectedVenue: null },
+        note: '两腿结算时间不同，按各腿单期分别估算 · ' + suffix,
+      };
+    }
+  }
+  return {
+    summary: { kind: 'partial', netFee: null, tone: undefined, unselectedVenue: null },
+    note: '正收负付（按实仓 × 标记价 × 当前单期费率估算）· ' + suffix,
+  };
 }
 
 export function positionMetrics(state: State, fallbackShort?: ShortVenue) {

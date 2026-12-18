@@ -59,19 +59,31 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
     service = openCrossEx({
       dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
       market: { read: async (short, fresh) => {
-        const gate = quote('GATE', Date.now());
+        const at = Date.now();
+        const applyFunding = q => {
+          const override = flags.funding?.[q.venue];
+          if (!override) return q;
+          return {
+            ...q,
+            ...(override.mark !== undefined ? { mark: override.mark } : {}),
+            ...(override.markAt !== undefined ? { markAt: override.markAt } : {}),
+            ...(override.funding !== undefined ? { funding: override.funding } : {}),
+            ...(override.nextFunding !== undefined ? { nextFunding: override.nextFunding } : {}),
+          };
+        };
+        const gate = applyFunding(quote('GATE', at));
         gate.rule.supportRpi = flags.supportRpi === true;
         if (fresh && flags.previewAsk) gate.ask = gate.asks[0][0] = flags.previewAsk;
-        return { gate, short: quote(short, Date.now() - (flags.stale ? 8000 : 0)) };
+        return { gate, short: applyFunding(quote(short, at - (flags.stale ? 8000 : 0))) };
       } },
       clientFactory: (_credentials, _fetch, guard) => ({
         async account() {
           if (flags.accountOffline) throw new Error('offline');
           return { at: Date.now(), uid: '31415', available: flags.available, initialMargin: flags.initialMargin,
             maintenanceMargin: flags.maintenanceMargin ?? '0', initialMarginRate: flags.initialMarginRate ?? '0',
-            maintenanceMarginRate: flags.maintenanceMarginRate ?? '0', equity: '100000',
+            maintenanceMarginRate: flags.maintenanceMarginRate ?? '0', equity: flags.equity ?? '100000',
             positionVersion: flags.positionVersion, positionDetails: flags.positionDetails,
-            leverage: { ...leverage }, positions: { ...positions }, risks: {}, openOrders: flags.openOrders ?? [], openBlocked: null };
+            leverage: { ...leverage }, positions: { ...positions }, risks: {}, openOrders: flags.openOrders ?? [], openBlocked: flags.openBlocked ?? null };
         },
         async history() {
           flags.historyReads++;
@@ -1756,4 +1768,100 @@ test('CrossEx 冲突死循环解困：实盘升级态隐藏普通核对、409 �
   await page.locator('.callout-body').getByText(/已人工确认冲突委托/).waitFor();
   await page.locator('.cx-positions-panel').getByText('空仓（0 股）').waitFor();
   await layout(page, '390-conflict-stopped');
+});
+
+test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费明细（同窗/错窗/负费率/未选中腿），1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, positions, flags } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'thermo-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const nextSame = Math.floor((Date.now() + 3_600_000) / 1000) * 1000;
+  positions.GATE = '615.8';
+  positions.BINANCE = '-615.8';
+  flags.equity = '901.61';
+  flags.available = '530.78';
+  flags.initialMargin = '370.84';
+  flags.maintenanceMargin = '127.96';
+  flags.initialMarginRate = '2.431';
+  flags.maintenanceMarginRate = '7.046';
+  flags.positionDetails = {
+    GATE: { qty: '615.8', entryPrice: '6.454713', markPrice: '6.547', notional: '4031.64', unrealizedPnl: '56.8302' },
+    BINANCE: { qty: '-615.8', entryPrice: '6.451644', markPrice: '6.548303', notional: '4032.44', unrealizedPnl: '-59.5226' },
+  };
+  flags.funding = {
+    GATE: { mark: '6.547', funding: '0.0001', nextFunding: nextSame },
+    BINANCE: { mark: '6.548303', funding: '0.0002', nextFunding: nextSame },
+  };
+
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  const posPanel = page.locator('.cx-positions-panel');
+  const thermo = posPanel.locator('.cx-risk-thermo');
+  const refresh = async () => {
+    const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
+    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await next;
+  };
+
+  // 1. 安全态（截图真实数值：MMR 14.19%、IM 41.14%，保留原生倒数口径，同窗净资费 +0.4033 USDT）
+  await thermo.getByText('统一账户风险温度计').waitFor();
+  await thermo.getByText('整体安全').waitFor();
+  await thermo.getByText('14.19%').waitFor();
+  await thermo.getByText('41.14%').waitFor();
+  await posPanel.getByText('IMR 243.1% · MMR 704.6%').waitFor();
+  await thermo.getByText('+0.4033 USDT').waitFor();
+  await posPanel.locator('.cx-pos-table tbody tr').nth(0).getByText('-0.4032 USDT').waitFor();
+  await posPanel.locator('.cx-pos-table tbody tr').nth(1).getByText('+0.8065 USDT').waitFor();
+  await posPanel.locator('.cx-pos-table tbody tr').nth(2).getByText('切至 OKX 查看').first().waitFor();
+  assert.equal(await posPanel.locator('.cx-pos-table tbody tr').nth(2).getByText('切至 OKX 查看').count(), 1);
+  assert.equal(await posPanel.locator('.cx-scroll-hint').isVisible(), false);
+  await layout(page, '1280-positions-thermo-normal');
+
+  await page.setViewportSize(mobile);
+  assert.equal(await posPanel.locator('.cx-scroll-hint').isVisible(), true);
+  await layout(page, '390-positions-thermo-normal');
+
+  // 2. 注意态 + 错窗结算 + 负费率方向翻转（Gate 多负费率收钱，Binance 空负费率付钱）
+  flags.equity = '1000';
+  flags.available = '280';
+  flags.initialMargin = '720';
+  flags.maintenanceMargin = '600';
+  flags.initialMarginRate = '1.38';
+  flags.maintenanceMarginRate = '1.66';
+  flags.funding = {
+    GATE: { mark: '6.547', funding: '-0.0001', nextFunding: nextSame },
+    BINANCE: { mark: '6.548303', funding: '-0.0002', nextFunding: nextSame + 3_600_000 },
+  };
+  await page.setViewportSize(viewport);
+  await refresh();
+  await thermo.getByText('风险注意').waitFor();
+  await thermo.getByText('60.24%').waitFor();
+  await thermo.getByText('72.46%').waitFor();
+  await thermo.getByText(/两腿结算时间不同/).waitFor();
+  assert.equal(await thermo.locator('.cx-funding-net').count(), 0);
+  await posPanel.locator('.cx-pos-table tbody tr').nth(0).locator('td.cx-up').filter({ hasText: '+0.4032 USDT' }).waitFor();
+  await posPanel.locator('.cx-pos-table tbody tr').nth(1).locator('td.cx-down').filter({ hasText: '-0.8065 USDT' }).waitFor();
+  await layout(page, '1280-positions-thermo-warn');
+
+  // 3. 高危 / 超过 100% + openBlocked 告警 + 未选中持仓空腿提示
+  flags.initialMargin = '900';
+  flags.maintenanceMargin = '1050';
+  flags.initialMarginRate = '1.11';
+  flags.maintenanceMarginRate = '0.95';
+  flags.openBlocked = '维持保证金率不高于 100%，禁止开仓';
+  positions.BINANCE = '0';
+  positions.OKX = '-10';
+  await refresh();
+  await thermo.getByText('风险高危').waitFor();
+  await thermo.getByText('强平线').waitFor();
+  await thermo.getByText('105.26%').waitFor();
+  await thermo.getByText('已超过 100%').waitFor();
+  await thermo.getByText(/禁开仓保护：维持保证金率不高于 100%，禁止开仓（此处指 Gate 原生倒数口径）/).waitFor();
+  await thermo.getByText(/OKX 资费未加载，切至该空腿查看/).waitFor();
+  await layout(page, '1280-positions-thermo-danger');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-positions-thermo-danger');
 });

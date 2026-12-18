@@ -4,11 +4,12 @@ import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import {
   allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
-  checkRemainingMargin, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
-  costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal, formatFee, formatFeeSummary, formatMarginRate,
-  historyModeLabel, inferGateAvgPrice, leverageDraft, matchedBase, modeLabel, ownershipError, positionMetrics,
-  previewLimits, refusalHint, remainingMargin, residualSummary, resolveConflictTarget, resolveConflictTargets,
-  resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summary, toClose, toPlan,
+  checkRemainingMargin, classifyRiskLevel, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
+  costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
+  formatMarginRate, gateRiskPct, historyModeLabel, inferGateAvgPrice, legFundingInfo, leverageDraft, matchedBase, modeLabel,
+  ownershipError, positionMetrics, positionRiskThermometer, previewLimits, refusalHint, remainingMargin, residualSummary,
+  resolveConflictTarget, resolveConflictTargets, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summarizeLegFunding,
+  summary, toClose, toPlan,
 } from '../src/crossex/crossex-form.ts';
 
 const market = {
@@ -645,4 +646,176 @@ test('冲突解困门禁、双未决顺序与冲突类 409 白名单提示', () 
   ]) {
     assert.ok(refusalHint(409, 'precondition_failed', msg), msg);
   }
+});
+
+test('统一账户风险温度计：截图口径、空仓占位、负权益、保守取大、超过 100%、脏值与 openBlocked', () => {
+  // 截图真实数值验证：901.61 / 370.84 / 127.96 (IMR 2.431, MMR 7.046) -> 保守取大 MMR 14.19%, IMR 41.14%
+  const shot = positionRiskThermometer({
+    equity: '901.61',
+    initialMargin: '370.84',
+    maintenanceMargin: '127.96',
+    initialMarginRate: '2.431',
+    maintenanceMarginRate: '7.046',
+    openBlocked: null,
+  });
+  assert.equal(shot.mmr.pct, 14.19);
+  assert.equal(shot.mmr.level, 'normal');
+  assert.equal(shot.mmr.label, '安全');
+  assert.equal(shot.mmr.atLimit, false);
+  assert.equal(shot.imr.pct, 41.14);
+  assert.equal(shot.imr.level, 'normal');
+  assert.equal(shot.imr.label, '充裕');
+  assert.equal(shot.overall, 'normal');
+  assert.equal(shot.openBlocked, null);
+
+  // 空仓占位值（9999.99 / 0 / 空串）直接返回 0%，不误报高危
+  for (const rate of ['9999.99', '0', '', null, undefined, '-1']) {
+    assert.equal(gateRiskPct('0', '1000', rate), 0);
+  }
+  assert.equal(gateRiskPct('0', '0', '0'), 0);
+
+  // 保证金缺失、空串、畸形或负数返回 null，不显示 0% 假安全
+  for (const bad of [undefined, null, '', '   ', '-0.01', 'NaN', 'abc', 'Infinity']) {
+    assert.equal(gateRiskPct(bad, '1000', '2'), null);
+  }
+  const missingMmr = positionRiskThermometer({
+    equity: '1000', initialMargin: '400', initialMarginRate: '2.5',
+    maintenanceMargin: undefined, maintenanceMarginRate: undefined, openBlocked: null,
+  });
+  assert.equal(missingMmr.mmr.pct, null);
+  assert.equal(missingMmr.mmr.level, 'unknown');
+  assert.equal(missingMmr.overall, 'unknown');
+
+  // 有保证金但 equity <= 0 / 缺失 / 非法时保守返回 100%
+  for (const badEq of [undefined, null, '', '0', '-50', 'bad']) {
+    assert.equal(gateRiskPct('10', badEq, '10'), 100);
+  }
+
+  // 直接比值与倒数口径保守取大；倒数非法时回退直接比值；倒数 <= 0 返回至少 100%
+  assert.equal(gateRiskPct('600', '1000', '1.25'), 80);
+  assert.equal(gateRiskPct('800', '1000', '2'), 80);
+  assert.equal(gateRiskPct('500', '1000', 'bad'), 50);
+  assert.equal(gateRiskPct('500', '1000', ''), 50);
+  assert.equal(gateRiskPct('500', '1000', '0'), 100);
+  assert.equal(gateRiskPct('500', '1000', '-0.5'), 100);
+  // 封顶 999.99% 与 ROUND_HALF_UP
+  assert.equal(gateRiskPct('2000', '100', '0.01'), 999.99);
+  assert.equal(gateRiskPct('1.005', '100', null), 1.01);
+
+  // 分段阈值边界：MMR 55 / 75 / 100，IMR 70 / 85 / 100
+  assert.equal(classifyRiskLevel(54.99, 55, 75), 'normal');
+  assert.equal(classifyRiskLevel(55, 55, 75), 'warn');
+  assert.equal(classifyRiskLevel(74.99, 55, 75), 'warn');
+  assert.equal(classifyRiskLevel(75, 55, 75), 'danger');
+  assert.equal(classifyRiskLevel(69.99, 70, 85), 'normal');
+  assert.equal(classifyRiskLevel(70, 70, 85), 'warn');
+  assert.equal(classifyRiskLevel(84.99, 70, 85), 'warn');
+  assert.equal(classifyRiskLevel(85, 70, 85), 'danger');
+  assert.equal(classifyRiskLevel(null, 55, 75), 'unknown');
+
+  // openBlocked 在低比率时至少升至 warn，触及 100% 时为 danger
+  const blockedLow = positionRiskThermometer({
+    equity: '1000', initialMargin: '100', maintenanceMargin: '50',
+    initialMarginRate: '10', maintenanceMarginRate: '20', openBlocked: '风控限制',
+  });
+  assert.equal(blockedLow.overall, 'warn');
+  assert.equal(blockedLow.openBlocked, '风控限制');
+
+  const blockedLimit = positionRiskThermometer({
+    equity: '1000', initialMargin: '900', maintenanceMargin: '1050',
+    initialMarginRate: '1.11', maintenanceMarginRate: '0.95', openBlocked: '维持保证金率不高于 100%，禁止开仓',
+  });
+  assert.equal(blockedLimit.mmr.atLimit, true);
+  assert.equal(blockedLimit.mmr.exceeded, true);
+  assert.equal(blockedLimit.mmr.label, '强平线');
+  assert.equal(blockedLimit.imr.label, '紧张');
+  assert.equal(blockedLimit.overall, 'danger');
+});
+
+test('资费明细与汇总：正收负付符号、倒计时、过期/结算中/缺字段/空仓/未选中空腿/错窗与差异提示', () => {
+  const now = 1800000000000;
+  const next = now + 3_723_000; // 1h 2m 3s
+  assert.equal(formatFundingCountdown(next, now), '01:02:03');
+  assert.equal(formatFundingCountdown(now - 500, now), '00:00:00');
+  assert.equal(formatFundingCountdown(now + 90_061_000, now), '1天 01:01:01');
+
+  const gateQ = { mark: '6.547', markAt: now, funding: '0.0001', nextFunding: next };
+  const bnQ = { mark: '6.548303', markAt: now, funding: '0.0002', nextFunding: next };
+
+  // 正费率：Gate 多付（负/down），Binance 空收（正/up）
+  const gateLong = legFundingInfo('GATE', '615.8', '6.547', gateQ, now);
+  assert.equal(gateLong.status, 'ok');
+  assert.equal(gateLong.rateText, '+0.01%');
+  assert.equal(gateLong.countdown, '01:02:03');
+  assert.equal(gateLong.tone, 'down');
+  assert.equal(formatDecimal(gateLong.estimatedFee, 4, { signed: true }), '-0.4032');
+
+  const bnShort = legFundingInfo('BINANCE', '-615.8', '6.548303', bnQ, now);
+  assert.equal(bnShort.status, 'ok');
+  assert.equal(bnShort.rateText, '+0.02%');
+  assert.equal(bnShort.tone, 'up');
+  assert.equal(formatDecimal(bnShort.estimatedFee, 4, { signed: true }), '+0.8065');
+
+  // 负费率反向：多收（正/up），空付（负/down）
+  const gateNeg = legFundingInfo('GATE', '100', '10', { ...gateQ, funding: '-0.0003' }, now);
+  assert.equal(gateNeg.rateText, '-0.03%');
+  assert.equal(gateNeg.estimatedFee, '0.3');
+  assert.equal(gateNeg.tone, 'up');
+  const bnNeg = legFundingInfo('BINANCE', '-100', '10', { ...bnQ, funding: '-0.0003' }, now);
+  assert.equal(bnNeg.estimatedFee, '-0.3');
+  assert.equal(bnNeg.tone, 'down');
+
+  // 零费率无红绿
+  const zeroRate = legFundingInfo('GATE', '100', '10', { ...gateQ, funding: '0' }, now);
+  assert.equal(zeroRate.rateText, '0%');
+  assert.equal(zeroRate.estimatedFee, '0');
+  assert.equal(zeroRate.tone, undefined);
+
+  // 空仓腿仍显示市场费率与倒计时，预估资费为 null / 空仓
+  const flatOkx = legFundingInfo('OKX', '0', undefined, gateQ, now);
+  assert.equal(flatOkx.status, 'ok');
+  assert.equal(flatOkx.rateText, '+0.01%');
+  assert.equal(flatOkx.estimatedFee, null);
+  assert.equal(flatOkx.note, '空仓');
+
+  // 异常状态：未选中、过期、超前、缺失、畸形、结算中、缺标记价、持仓无效
+  const unsel = legFundingInfo('OKX', '-10', undefined, null, now);
+  assert.equal(unsel.status, 'unselected');
+  assert.equal(unsel.note, '切至 OKX 查看');
+  assert.equal(legFundingInfo('GATE', '10', '10', { ...gateQ, markAt: now - 12000 }, now).status, 'stale');
+  assert.equal(legFundingInfo('GATE', '10', '10', { ...gateQ, markAt: now + 1001 }, now).status, 'stale');
+  assert.equal(legFundingInfo('GATE', '10', '10', { ...gateQ, funding: null }, now).status, 'missing');
+  assert.equal(legFundingInfo('GATE', '10', '10', { ...gateQ, funding: 'bad' }, now).status, 'missing');
+  assert.equal(legFundingInfo('GATE', '10', '10', { ...gateQ, nextFunding: null }, now).status, 'missing');
+  assert.equal(legFundingInfo('GATE', '10', '10', { ...gateQ, nextFunding: now }, now).status, 'settling');
+  const noMark = legFundingInfo('GATE', '10', undefined, { ...gateQ, mark: null }, now);
+  assert.equal(noMark.status, 'ok');
+  assert.equal(noMark.estimatedFee, null);
+  assert.equal(noMark.note, '缺标记价');
+  const badQty = legFundingInfo('GATE', 'bad', '10', gateQ, now);
+  assert.equal(badQty.estimatedFee, null);
+  assert.equal(badQty.note, '持仓无效');
+
+  // 汇总逻辑：同窗净额、错窗不相加、空仓、未选中空腿、实仓差异提示
+  const posMatched = { GATE: '615.8', BINANCE: '-615.8', OKX: '0' };
+  const same = summarizeLegFunding([gateLong, bnShort, unsel], posMatched, false);
+  assert.equal(same.summary.kind, 'same-window');
+  assert.equal(same.summary.tone, 'up');
+  assert.equal(formatDecimal(same.summary.netFee, 4, { signed: true }), '+0.4033');
+  assert.match(same.note, /已结累计资金费暂未接入/);
+
+  const diffBn = legFundingInfo('BINANCE', '-615.8', '6.548303', { ...bnQ, nextFunding: next + 120_000 }, now);
+  const diff = summarizeLegFunding([gateLong, diffBn, unsel], posMatched, true);
+  assert.equal(diff.summary.kind, 'diff-window');
+  assert.equal(diff.summary.netFee, null);
+  assert.match(diff.note, /结算时间不同/);
+  assert.match(diff.note, /实仓与本模块有差异/);
+
+  const flatSum = summarizeLegFunding([flatOkx], { GATE: '0', BINANCE: '0', OKX: '0' }, false);
+  assert.equal(flatSum.summary.kind, 'flat');
+
+  const unselSum = summarizeLegFunding([gateLong, unsel], { GATE: '10', BINANCE: '0', OKX: '-10' }, false);
+  assert.equal(unselSum.summary.kind, 'unselected');
+  assert.equal(unselSum.summary.unselectedVenue, 'OKX');
+  assert.match(unselSum.note, /OKX 资费未加载/);
 });

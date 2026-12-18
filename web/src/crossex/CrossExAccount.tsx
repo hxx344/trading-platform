@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useId, useMemo, useState, type ReactNode } from 'react';
 import { analyzeCrossExHistory, type FeeSummary } from '../../../src/crossex/history.ts';
 import type { BalanceStrategy, Job, Order, State, Venue } from '../../../src/crossex/types.ts';
 import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
@@ -6,12 +6,13 @@ import Decimal from '../../../src/vendor/decimal.mjs';
 import {
   allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRemainingMargin, computeRemainingMargin, conflictResolveBarrier, costTone, costUnavailableText, credentialsInputError,
-  formatDecimal, formatFee, formatFeeSummary, historyModeLabel, inferGateAvgPrice, leverageBarrier, leverageDraft, modeLabel,
-  num, positionMetrics, residualSummary, resumeHedgeScope, resumeScope, spreadTone, summary, toClose, VENUE,
-  type ConflictSlot, type ResidualSummary,
+  formatDecimal, formatFee, formatFeeSummary, historyModeLabel, inferGateAvgPrice, legFundingInfo, leverageBarrier,
+  leverageDraft, modeLabel, num, positionMetrics, positionRiskThermometer, residualSummary, resumeHedgeScope,
+  resumeScope, spreadTone, summarizeLegFunding, summary, toClose, VENUE,
+  type ConflictSlot, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
 } from './crossex-form.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
-import { stamp } from '../labels.ts';
+import { clock, stamp } from '../labels.ts';
 import { Metric } from './CrossExMarket.tsx';
 import type { CrossExVM } from './use-crossex.ts';
 
@@ -195,10 +196,160 @@ function BalanceBox({ vm, state, residual }: { vm: CrossExVM; state: State; resi
   </div>;
 }
 
+const OVERALL_RISK_LABEL: Record<RiskLevel, string> = {
+  normal: '整体安全',
+  warn: '风险注意',
+  danger: '风险高危',
+  unknown: '待核实',
+};
+
+function RiskMeterTrack({
+  kind,
+  title,
+  hint,
+  track,
+}: {
+  kind: 'mmr' | 'imr';
+  title: string;
+  hint: string;
+  track: RiskTrack;
+}) {
+  const uid = useId().replace(/:/g, '');
+  const gradId = `cx-thermo-${kind}-${uid}`;
+  const warnX = track.warnAt * 4;
+  const dangerX = track.dangerAt * 4;
+  const fillWidth = track.pct === null || track.pct <= 0
+    ? 0
+    : Math.min(400, Math.max(4, track.pct * 4));
+  const cursorX = Math.min(397, Math.max(0, fillWidth - 2));
+  const pctText = track.pct !== null ? track.pct.toFixed(2) + '%' : '—';
+  const ariaValueText = track.pct !== null
+    ? `${pctText}，${track.label}${track.exceeded ? '（已超过 100%）' : ''}`
+    : '待核实';
+  return <div className={`cx-thermo-item cx-thermo-${track.level}`}>
+    <div className="cx-thermo-head">
+      <div className="cx-thermo-title">
+        <span>{title}</span>
+        <small>{hint}</small>
+      </div>
+      <div className="cx-thermo-reading">
+        <strong className={`cx-thermo-pct cx-thermo-text-${track.level}`}>{pctText}</strong>
+        <span className={`cx-thermo-pill cx-thermo-pill-${track.level}`}>{track.label}</span>
+      </div>
+    </div>
+    <div
+      className="cx-thermo-track"
+      role="meter"
+      aria-label={title}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={track.pct !== null ? Math.min(100, track.pct) : undefined}
+      aria-valuetext={ariaValueText}
+    >
+      <svg className="cx-thermo-svg" viewBox="0 0 400 12" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id={gradId} gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="400" y2="0">
+            {kind === 'mmr' ? <>
+              <stop offset="0%" className="cx-thermo-stop-low" />
+              <stop offset="45%" className="cx-thermo-stop-low" />
+              <stop offset="62%" className="cx-thermo-stop-mid" />
+              <stop offset="82%" className="cx-thermo-stop-high" />
+              <stop offset="100%" className="cx-thermo-stop-high" />
+            </> : <>
+              <stop offset="0%" className="cx-thermo-stop-low" />
+              <stop offset="60%" className="cx-thermo-stop-low" />
+              <stop offset="77%" className="cx-thermo-stop-mid" />
+              <stop offset="92%" className="cx-thermo-stop-high" />
+              <stop offset="100%" className="cx-thermo-stop-high" />
+            </>}
+          </linearGradient>
+        </defs>
+        <rect x={0} y={0} width={400} height={12} rx={3} className="cx-thermo-bg" />
+        <rect x={warnX} y={0} width={dangerX - warnX} height={12} className="cx-thermo-zone-warn" />
+        <rect x={dangerX} y={0} width={400 - dangerX} height={12} className="cx-thermo-zone-danger" />
+        {fillWidth > 0 && <rect x={0} y={0} width={fillWidth} height={12} rx={3} fill={`url(#${gradId})`} />}
+        {fillWidth > 0 && <rect x={cursorX} y={0} width={3} height={12} rx={1} className={`cx-thermo-cursor cx-thermo-cursor-${track.level}`} />}
+        <line x1={warnX} y1={0} x2={warnX} y2={12} className="cx-thermo-tick" />
+        <line x1={dangerX} y1={0} x2={dangerX} y2={12} className="cx-thermo-tick" />
+        <line x1={399.5} y1={0} x2={399.5} y2={12} className="cx-thermo-tick-max" />
+      </svg>
+    </div>
+    <div className="cx-thermo-ticks" aria-hidden="true">
+      <span className="cx-tick-0">0%</span>
+      {kind === 'mmr' ? <>
+        <span className="cx-tick-55">55%</span>
+        <span className="cx-tick-75">75%</span>
+      </> : <>
+        <span className="cx-tick-70">70%</span>
+        <span className="cx-tick-85">85%</span>
+      </>}
+      <span className="cx-tick-100">100%</span>
+    </div>
+    {track.exceeded && <small className="cx-thermo-over">已超过 100%（按实际与倒数口径保守取大）</small>}
+  </div>;
+}
+
+function RiskThermometer({
+  thermo,
+  imrText,
+  mmrText,
+  fundingSummary,
+}: {
+  thermo: RiskThermometerView;
+  imrText: string;
+  mmrText: string;
+  fundingSummary: ReturnType<typeof summarizeLegFunding>;
+}) {
+  const { summary: fs, note } = fundingSummary;
+  return <div className="cx-risk-thermo">
+    <div className="cx-thermo-bar-head">
+      <div className="cx-thermo-bar-title">
+        <b>统一账户风险温度计</b>
+        <span className={`cx-thermo-pill cx-thermo-pill-${thermo.overall}`}>{OVERALL_RISK_LABEL[thermo.overall]}</span>
+      </div>
+      <small className="muted">越接近 100% 风险越高（与上方原生倒数 IMR/MMR 互为倒数）</small>
+    </div>
+    <div className="cx-thermo-grid">
+      <RiskMeterTrack
+        kind="mmr"
+        title="维持保证金率 · 强平风险"
+        hint={'MM / 净值 · 原生 MMR ' + mmrText}
+        track={thermo.mmr}
+      />
+      <RiskMeterTrack
+        kind="imr"
+        title="初始保证金占用率 · 满仓风险"
+        hint={'IM / 净值 · 原生 IMR ' + imrText}
+        track={thermo.imr}
+      />
+    </div>
+    {thermo.openBlocked && <div className="cx-thermo-blocked" role="status">
+      禁开仓保护：{thermo.openBlocked}{thermo.openBlocked.includes('保证金率') ? '（此处指 Gate 原生倒数口径）' : ''}
+    </div>}
+    <div className="cx-funding-strip">
+      {fs.kind === 'same-window' && fs.netFee !== null ? <span className="cx-funding-net">
+        同窗单期净预估 <b className={fs.tone && 'cx-' + fs.tone}>{formatDecimal(fs.netFee, 4, { signed: true })} USDT</b>
+      </span> : <b>资费口径</b>}
+      <small className="muted">{note}</small>
+    </div>
+  </div>;
+}
+
 export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
   const { account } = state;
   const metrics = useMemo(() => positionMetrics(state, vm.draft.short), [state, vm.draft.short]);
+  const thermo = useMemo(() => account ? positionRiskThermometer(account) : null, [account]);
   const { residual, accountResidual, hasMismatch, totalUnrealizedPnl, pnlPartial, totalNotional, notionalPartial, imrText, mmrText } = metrics;
+  const legFundings = account
+    ? VENUES.map(v => {
+      const detail = account.positionDetails?.[v];
+      const quote = v === 'GATE' ? state.market.gate : v === state.market.short.venue ? state.market.short : null;
+      return legFundingInfo(v, account.positions[v], detail?.markPrice, quote, vm.now);
+    })
+    : [];
+  const fundingSummary = account
+    ? summarizeLegFunding(legFundings, account.positions, hasMismatch)
+    : null;
   const showBalance = residual.kind === 'residual' || accountResidual?.kind === 'residual';
   const pairedShort = !hasMismatch && residual.kind === 'matched' ? residual.shortVenue : null;
   const canFillClose = !state.job && !vm.busyJob && pairedShort !== null && Boolean(availableToClose(state, pairedShort));
@@ -270,15 +421,21 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
             note={'名义 ' + (totalNotional !== null ? num(totalNotional, 2) + ' USDT' : '—') + (notionalPartial ? '（部分腿缺名义）' : '') + (pnlPartial ? '（部分腿缺浮盈）' : '') + (hasMismatch ? ' · 实仓与本模块有差异' : '')}
           />
         </div>
+        {thermo && fundingSummary && <RiskThermometer thermo={thermo} imrText={imrText} mmrText={mmrText} fundingSummary={fundingSummary} />}
+        <div className="cx-scroll-hint muted">左右滑动查看完整持仓与资费列</div>
         <div className="table-wrap"><table className="data cx-pos-table">
-          <thead><tr><th>场所</th><th>杠杆</th><th>实仓 / 本模块（股）</th><th>开仓均价</th><th>标记价</th><th>名义价值</th><th>未实现盈亏</th><th>强平价</th></tr></thead>
-          <tbody>{VENUES.map(v => {
+          <thead><tr><th>场所</th><th>杠杆</th><th>实仓 / 本模块（股）</th><th>开仓均价</th><th>标记价</th><th>名义价值</th><th>未实现盈亏</th><th>强平价</th><th>资金费率 / 下次结算</th><th>单期预估资费</th></tr></thead>
+          <tbody>{VENUES.map((v, idx) => {
             const posQty = account.positions[v], ownedQty = state.owned[v];
             const mismatch = !new Decimal(posQty).eq(ownedQty);
             const detail = account.positionDetails?.[v];
             const mark = detail?.markPrice ?? (v === 'GATE' ? state.market.gate.mark : v === state.market.short.venue ? state.market.short.mark : null);
             const notional = detail?.notional ?? (!new Decimal(posQty).isZero() && mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);
             const uTone = spreadTone(detail?.unrealizedPnl);
+            const fund = legFundings[idx];
+            const settleText = fund.status === 'ok' && fund.nextFunding !== null && fund.countdown !== null
+              ? (fund.nextFunding - vm.now >= 86_400_000 ? stamp(fund.nextFunding) : clock(fund.nextFunding)) + ' · ' + fund.countdown
+              : fund.note;
             return <tr key={v}>
               <td><b>{VENUE[v]}</b></td>
               <td>{account.leverage[v]}×</td>
@@ -291,6 +448,14 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
               <td>{notional !== null ? num(notional, 2) + ' USDT' : '—'}</td>
               <td className={uTone && 'cx-' + uTone}>{detail?.unrealizedPnl !== undefined ? formatDecimal(detail.unrealizedPnl, 4, { signed: true }) + ' USDT' : '—'}</td>
               <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, 6) : '—'}</td>
+              <td>
+                {fund.rateText}
+                {settleText ? <small className="cx-cell-note">{settleText}</small> : null}
+              </td>
+              <td className={fund.tone && 'cx-' + fund.tone}>
+                {fund.estimatedFee !== null ? formatDecimal(fund.estimatedFee, 4, { signed: true }) + ' USDT' : '—'}
+                {fund.estimatedFee === null && fund.status === 'ok' && fund.note ? <small className="cx-cell-note">{fund.note}</small> : null}
+              </td>
             </tr>;
           })}</tbody>
         </table></div>

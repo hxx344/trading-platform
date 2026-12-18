@@ -45,7 +45,7 @@ async function exchange(t: TestContext) {
     login: 0, cancels: 0, writer: true, closing: false, lag: 0, missing: '', slow: false,
     badAck: '', noAck: '', throwAfter: '', restIoc: false, denied: '', delayedAck: 0,
     onMaker: (o: Row) => fill(o, o.qty), onIoc: (o: Row) => fill(o, o.qty), onCancel: (o: Row) => cancel(o),
-    asset: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '',
+    asset: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '', maxMarket: '1000',
   };
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
@@ -183,7 +183,7 @@ async function exchange(t: TestContext) {
     if (path === 'rule/symbols') return json(venues.map(v => ({
       exchange_type: v, symbol: symbol(v), business_type: 'FUTURE', state: 'live', support_rpi: true, support_cross: true,
       delist_time: '0', lot_size: '0.1', tick_size: '0.001', min_size: '0.1', min_notional: '5',
-      max_limit_size: '50000', max_market_size: '1000', default_leverage: '10',
+      max_limit_size: '50000', max_market_size: v === 'BINANCE' ? flags.maxMarket : '1000', default_leverage: '10',
     })));
     if (path === 'rule/risk_limits') return json(venues.map(v => ({ symbol: symbol(v), tiers: [{
       tier: '1', min_risk_limit_value: '0', max_risk_limit_value: '999999', leverage_max: '25', maintenance_rate: '0.01', quick_cal_amount: '0',
@@ -1053,3 +1053,36 @@ test('CrossEx WS Binance MARKET hedge enforces cumulative batch open capacity ac
   assert.equal(s.job?.done, '6');
   assert.equal(s.job?.pendingHedge?.gateFilled, '4');
 });
+
+for (const depth of ['10', '8'] as const) {
+  test(`CrossEx WS dynamic maxMarket shrink splits Binance MARKET hedge on same frame depth=${depth}`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      setTimeout(() => {
+        f.flags.maxMarket = '6';
+        f.flags.depth = depth;
+        t.mock.timers.tick(2600);
+        f.publish('GATE');
+        f.publish('BINANCE');
+      }, 20);
+    };
+    f.flags.onCancel = o => f.fill(o, '10');
+    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+    const s = await f.tick();
+    if (depth === '10') {
+      assert.equal(s.job?.status, 'completed', s.job?.message);
+      assert.deepEqual(f.orders.map(o => [o.type, o.qty]), [['LIMIT', '10'], ['MARKET', '6'], ['MARKET', '4']]);
+      assert.equal(f.dispatched.length, 3);
+      assert.equal(f.rest.filter(v => v.startsWith('POST')).length, 0);
+      assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    } else {
+      assert.equal(s.job?.status, 'review', s.job?.message);
+      assert.deepEqual(f.orders.map(o => [o.type, o.qty]), [['LIMIT', '10'], ['MARKET', '6']]);
+      assert.equal(f.dispatched.length, 2);
+      assert.equal(s.job?.done, '6');
+      assert.equal(s.job?.pendingHedge?.gateFilled, '4');
+    }
+  });
+}

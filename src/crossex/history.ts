@@ -48,6 +48,7 @@ export interface LegExecution {
 
 export interface PairedExecution {
   mode?: MakerMode | 'fok';
+  fokRepair?: 'full' | 'partial';
   id: string;
   action: 'open' | 'close';
   shortVenue: ShortVenue;
@@ -434,16 +435,20 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   const qty = hedges.reduce((n, h) => n.plus(h.qtyDec), new D(0));
   if (!qty.eq(gate.qtyDec)) return;
   const value = hedges.reduce((n, h) => n.plus(h.notionalDec), new D(0));
-  const hedgePrefix = maker ? 'koru-i-' : 'koru-h-';
   const short: InternalLeg = hedges.length === 1 ? first : {
-    ...first, key: (maker ? 'ioc:' : 'hedge:') + id, text: hedgePrefix + id, orderId: undefined,
+    ...first, key: 'hedge:' + id, text: undefined, orderId: undefined,
     qty: qty.toFixed(), qtyDec: qty, notional: value.toFixed(), notionalDec: value,
     vwap: value.div(qty).toDecimalPlaces(12).toFixed(), fee: combineFeeSummaries(hedges.map(h => h.fee)),
     fillCount: hedges.reduce((n, h) => n + h.fillCount, 0),
     at: Math.max(...hedges.map(h => h.at)), earliestAt: Math.min(...hedges.map(h => h.earliestAt)),
     source: hedges.every(h => h.source === 'trades') ? 'trades' : 'order',
   };
-  return matchSameQty(closing ? 'close' : 'open', [gate], [short], mode).pairs[0];
+  const pair = matchSameQty(closing ? 'close' : 'open', [gate], [short], mode).pairs[0];
+  if (pair && maker) {
+    const repairs = hedges.filter(h => h.text?.startsWith('koru-h-')).length;
+    if (repairs) pair.fokRepair = repairs === hedges.length ? 'full' : 'partial';
+  }
+  return pair;
 }
 
 export function analyzeCrossExHistory(

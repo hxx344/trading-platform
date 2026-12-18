@@ -84,10 +84,11 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         async place(intent) {
           guard();
           const id = String(orders.length + 1);
-          const filled = flags.skipHedge && intent.venue !== 'GATE' ? '0' : intent.qty;
+          const filled = flags.skipHedge && intent.venue !== 'GATE' ? '0' :
+            intent.tif === 'IOC' && flags.iocFill ? flags.iocFill : intent.qty;
           positions[intent.venue] = String(Number(positions[intent.venue]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
           orders.push({ ...intent, id, filled, average: filled === '0' ? null : intent.price, at: Date.now(),
-            status: filled === '0' ? 'CANCELLED' : 'FILLED', terminal: true });
+            status: filled !== intent.qty ? 'CANCELLED' : 'FILLED', terminal: true });
           return id;
         },
         async lookup(intent) { return orders.find(o => o.text === intent.text); },
@@ -290,6 +291,39 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
   await pairs.nth(3).waitFor();
   assert.equal(await pairs.count(), 4);
   await layout(page, '390-maker-history');
+});
+
+test('CrossEx 普通 Maker 部成后手工授权补对冲，待补目标与 Gate 已成量分开，历史标注实际 FOK', async t => {
+  const { site, service, flags, orders, positions } = await tradingSite(t);
+  const send = (op, data) => service.command(op, { confirm: true, requestId: 'maker-partial-' + op, ...data }, 'fixture');
+  await send('setup', { bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' } });
+  flags.iocFill = '4';
+  const preview = await service.preview({ mode: 'maker', action: 'open', short: 'BINANCE', qty: '10', slice: '10',
+    intervalSec: 60, spreadBps: '-30', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20',
+    feeBps: '7.5', dividend: '0' }, 'fixture');
+  await send('start', { previewId: preview.previewId, mode: 'maker' });
+  await service.tick();
+  assert.deepEqual(positions, { GATE: '10', BINANCE: '-4', OKX: '0' });
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, mobile);
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  const progress = page.locator('.cx-progress');
+  await page.goto(site.origin + '/#/crossex');
+  await click('继续等价差补对冲');
+  await click('确认继续等价差补对冲');
+  await progress.getByText('待补对冲', { exact: true }).waitFor();
+  assert.match(await progress.innerText(), /本轮目标 6 股.*本轮已补 0 股，当前待补 6 股/);
+  assert.doesNotMatch(await progress.innerText(), /Gate 已成 6 股/);
+  await service.tick();
+  assert.deepEqual(orders.map(o => [o.tif, o.filled]), [['POC', '10'], ['IOC', '4'], ['FOK', '6']]);
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await progress.getByText('已完成', { exact: true }).waitFor();
+  await page.locator('.cx-history > summary').click();
+  await click('近期成交');
+  await page.locator('.cx-pairs').getByText('普通 Maker + IOC · 含 FOK 补对冲').waitFor();
+  await layout(page, '390-maker-repair');
 });
 
 test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平与双未决提示，1280 / 390', async t => {

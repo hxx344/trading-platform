@@ -591,8 +591,18 @@ test('双 FOK 延迟/分片补对冲（koru-f-/koru-h-）跨分钟按批次精�
   assert.equal(ordinary.pairs[0].mode, 'maker');
   assert.equal(ordinary.pairs[0].qty, '10');
   assert.equal(ordinary.pairs[0].shortPrice, '6.246');
+  assert.equal(ordinary.pairs[0].fokRepair, 'partial');
+  assert.equal(ordinary.pairs[0].short.key, 'hedge:' + rpiBatchId);
+  assert.equal(ordinary.pairs[0].short.text, undefined);
+  assert.equal(ordinary.pairs[0].short.orderId, undefined);
+  const onlyFok = analyzeCrossExHistory(linkedOrders.map(o => o.tif !== 'IOC' ? o :
+    { ...o, tif: 'FOK', text: o.text.replace('koru-i-', 'koru-h-') }), [], { makerJob: true });
+  assert.equal(onlyFok.pairs[0].fokRepair, 'full');
+  assert.equal(onlyFok.pairs[0].short.text, undefined);
+  assert.equal(onlyFok.pairs[0].shortPrice, '6.246');
   assert.equal(rpiDelayed.pairs.length, 1);
   assert.equal(rpiDelayed.pairs[0].mode, 'rpi');
+  assert.equal(rpiDelayed.pairs[0].fokRepair, 'partial');
   assert.equal(rpiDelayed.pairs[0].qty, '10');
   assert.equal(rpiDelayed.pairs[0].shortPrice, '6.246');
   assert.equal(rpiDelayed.unmatched.length, 0);

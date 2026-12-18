@@ -431,12 +431,17 @@ test('普通 Maker 只按专户 POC 原单采证和撤单，RPI 或异号回报�
   assert.deepEqual((await client.history()).orders, [partial]);
   await client.cancel!(ordinary, ack.order_id);
   assert.deepEqual(calls.at(-1), { method: 'DELETE', path: byId, query: '', body: '' });
-  for (const bad of [{ time_in_force: 'RPI' }, { text: maker.text }, { user_id: '20' }]) {
+  for (const bad of [{ time_in_force: 'RPI' }, { text: maker.text }, { order_id: '999' }, { user_id: '20' }]) {
     const f = fixture({ [byId]: { ...row, ...bad } }, () => {}, '19');
     await assert.rejects(f.client.lookup(ordinary, ack.order_id, watch), OrderEvidence);
-    await assert.rejects(f.client.cancel!(ordinary, ack.order_id), OrderEvidence);
+    seen.length = 0;
+    await assert.rejects(f.client.cancel!(ordinary, ack.order_id, watch), OrderEvidence);
+    if ('user_id' in bad) assert.deepEqual(seen, []);
+    else assert.ok(seen.some(o => o.identityConflict));
   }
-  assert.ok(seen.some(o => o.identityConflict));
+  const refused = fixture({ [byId]: Response.json({ label: 'ORDER_NOT_FOUND' }, { status: 404 }) }, () => {}, '19');
+  await assert.rejects(refused.client.cancel!(ordinary, ack.order_id, watch), OrderEvidence);
+  assert.deepEqual(seen, []);
   for (const f of [fixture({}, () => {}, undefined), fixture({}, undefined, '19')]) {
     await assert.rejects(f.client.place(ordinary), OrderRejected);
     await assert.rejects(f.client.cancel!(ordinary, ack.order_id));

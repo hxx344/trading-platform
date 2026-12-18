@@ -1784,7 +1784,7 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
       pending: { text: 't-clord-7788', tif: 'POC', venue: 'GATE', side: 'BUY', qty: '10', price: '50', reduceOnly: false, orderId: 'ex-ord-7788' },
       ioc: { text: 'koru-i-secret-8899', orderType: 'MARKET', tif: 'IOC', venue: 'BINANCE', side: 'SELL', qty: '2', price: '', reduceOnly: false },
       lastOrders: [
-        { id: 'ex-ord-1122', text: 't-clord-1122', tif: 'POC', venue: 'GATE', side: 'BUY', qty: '10', price: '50', reduceOnly: false, filled: '10', average: '50', status: 'FILLED', terminal: true, at: 1, rejection: 'FOK 未能全额成交，已自动撤单' },
+        { id: 'ex-ord-1122', text: 't-clord-1122', tif: 'POC', venue: 'GATE', side: 'BUY', qty: '10', price: '50', reduceOnly: false, filled: '10', average: '50', status: 'FILLED', terminal: true, at: 1, rejection: 'FOK 未能全额成交，已自动撤单', rejectionCode: 'ORDER_POC_IMMEDIATE' },
         { id: 'ex-ord-3344', text: 'koru-i-secret-3344', orderType: 'MARKET', tif: 'IOC', venue: 'BINANCE', side: 'SELL', qty: '2', price: '', reduceOnly: false, filled: '2', average: '50.1', status: 'FILLED', terminal: true, at: 2 },
       ],
     } as never,
@@ -1801,7 +1801,7 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
       plan: { mode?: string };
       pending: { tif?: string };
       ioc: { orderType?: string; tif?: string; price: string; clientOrderId: string };
-      lastOrders: Array<{ orderType?: string; tif?: string }>;
+      lastOrders: Array<{ orderType?: string; tif?: string; rejectionCode?: string }>;
     };
   };
   assert.equal(crossexOut.conflictHandoffAfter, 123456);
@@ -1815,6 +1815,7 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
   assert.equal(crossexOut.iocFill, '2');
   assert.equal(crossexOut.iocPositive, true);
   assert.equal(crossexOut.iocConflict, false);
+  assert.equal(crossexOut.job.lastOrders[0].rejectionCode, 'ORDER_POC_IMMEDIATE');
   assert.equal(crossexOut.job.lastOrders[1].orderType, 'MARKET');
   assert.equal(crossexOut.job.lastOrders[1].tif, 'IOC');
 

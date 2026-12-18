@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { OrderEvidence, OrderRejected, TerminalOpenOrdersError } from './client.ts';
+import { OrderEvidence, OrderRejected, POST_ONLY_REJECTION, TerminalOpenOrdersError } from './client.ts';
 import { capturePush, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
@@ -1627,10 +1627,19 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       lastWithdrawReason = withdrawReason;
       lastWasEntryBounce = false;
 
-      if (final.rejection || ['FAIL', 'REJECT'].includes(final.status)) {
+      const codeNote = final.rejectionCode ? '（代码：' + final.rejectionCode + '）' : '';
+      const postOnlyBounce = !withdrawing && final.status === 'REJECT' && !hadFill &&
+        final.rejection === POST_ONLY_REJECTION && isMakerTif(tif);
+      if (!postOnlyBounce && (final.rejection || ['FAIL', 'REJECT'].includes(final.status))) {
         await settleAccountBeforeExit(false);
-        return { pause: true, message: final.rejection ?? (tif === 'RPI'
-          ? 'Gate 拒绝 RPI 挂单，请核对做市权限，未切换模式' : 'Gate 拒绝普通 Maker 挂单，请核对原单，未切换模式') };
+        return {
+          pause: true,
+          message: final.rejection
+            ? final.rejection + codeNote
+            : (tif === 'RPI'
+              ? 'Gate 拒绝 RPI 挂单' + codeNote + '，请核对做市权限，未切换模式'
+              : 'Gate 拒绝普通 Maker 挂单' + codeNote + '，请核对原单，未切换模式'),
+        };
       }
       if (disconnected || rt.stopping()) {
         await settleAccountBeforeExit(false);
@@ -1650,8 +1659,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
 
       if (!withdrawing && new D(final.filled).lt(nextPricing!.next)) {
-        const entryBounce = final.status === 'CANCELLED' && !hadFill && !final.rejection &&
-          now() - placedAt <= MAKER_POST_ONLY_BOUNCE_WINDOW_MS;
+        const entryBounce = !hadFill && now() - placedAt <= MAKER_POST_ONLY_BOUNCE_WINDOW_MS &&
+          ((final.status === 'CANCELLED' && !final.rejection) || postOnlyBounce);
         if (entryBounce && entryBounces < MAKER_MAX_ENTRY_BOUNCES) {
           entryBounces++;
           lastWasEntryBounce = true;
@@ -1661,8 +1670,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         return {
           pause: true,
           message: entryBounce
-            ? 'Gate ' + label + ' 连续触价撤单，已核对并暂停，请检查盘口'
-            : 'Gate ' + label + ' 提前结束，已核对成交，请检查原单',
+            ? (postOnlyBounce
+              ? 'Gate ' + label + ' 连续触价拒单' + codeNote + '，已核对并暂停，请检查盘口'
+              : 'Gate ' + label + ' 连续触价撤单，已核对并暂停，请检查盘口')
+            : (postOnlyBounce
+              ? final.rejection! + codeNote
+              : 'Gate ' + label + ' 提前结束，已核对成交，请检查原单'),
         };
       }
 

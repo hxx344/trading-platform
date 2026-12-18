@@ -10,7 +10,7 @@
 | 新模块接入、范围与决策 | [docs/plan.md](plan.md) |
 | 执行器语义 | [docs/executor.md](executor.md) |
 | ASTER 配对整体下线（v0.244.0：划转、ADL、拆单、导入与配置兼容、回滚；原说明归档） | [docs/pair-removal.md](pair-removal.md)，归档 [docs/archive/aster-pairs.md](archive/aster-pairs.md)、[docs/archive/aster-unwind.md](archive/aster-unwind.md) |
-| CrossEx 跨所全仓 KORU 分时开平仓、专用账户、同 UID 锁、双 FOK、普通 Maker 与 RPI 常驻 WS 挂撤及批内自动追价、Gate 成交触发 Binance 市价对冲（含参考价回显兼容）、异步核仓、已结清委托 `open_orders` 滞留识别与有界重试、OKX 限价 IOC、REST 核对、冲突委托人工结清与外部全平交接、补对冲、一键平衡与残腿交接 | [docs/crossex.md](crossex.md) |
+| CrossEx 跨所全仓 KORU 分时开平仓、专用账户、同 UID 锁、双 FOK、普通 Maker 与 RPI 常驻 WS 挂撤及批内自动追价、Post-Only 拒单识别与有界入场重挂、Gate 成交触发 Binance 市价对冲（含参考价回显兼容）、异步核仓、已结清委托 `open_orders` 滞留识别与有界重试、OKX 限价 IOC、REST 核对、冲突委托人工结清与外部全平交接、补对冲、一键平衡与残腿交接 | [docs/crossex.md](crossex.md) |
 | CEX 接针（已下线归档，旧配置与历史库静默兼容；原 `aster-wick` 一并归档） | 归档 [docs/archive/cex-wick.md](archive/cex-wick.md)、[docs/archive/cex-wick-recording.md](archive/cex-wick-recording.md)、[docs/archive/aster-wick.md](archive/aster-wick.md) |
 | 除息套利（路径 A 杠杆 ETF+正股、路径 B 站内多空双空、路径 C Hyperliquid `xyz:`+Binance 1:1；监控、模拟盘、双腿实盘与自动规则） | [docs/exdiv-arb.md](exdiv-arb.md) |
 | 原油双腿 | [docs/oil.md](oil.md) |

@@ -4,7 +4,7 @@ import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { alreadyCaptured, classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected, ReadFailure, TerminalOpenOrdersError } from '../src/crossex/client.ts';
+import { alreadyCaptured, classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { capturePush, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
@@ -1454,5 +1454,113 @@ test('CrossEx historyPage 按场所与页码拉取、统计异场所/非 KORU �
     );
   } finally {
     Date.now = nowSpy;
+  }
+});
+
+test('CrossEx Post-Only refusal labels, prefix matching, and safe rejectionCode avoid secret leaks and leave FOK/MARKET fail-closed', async t => {
+  const poc: Intent = { venue: 'GATE', tif: 'POC', side: 'BUY', qty: '10', price: '6.547', reduceOnly: false, text: 'koru-m-11111111-1111-1111-1111-111111111111' };
+  const pocBase = { ...order, text: poc.text, time_in_force: 'POC', qty: '10', price: '6.547', state: 'REJECT', executed_qty: '0', executed_avg_price: '0' };
+  const rpiBase = { ...makerRow, state: 'REJECT', executed_qty: '0', executed_avg_price: '0' };
+  const detailPoc = 'orders/' + poc.text;
+
+  for (const reason of [
+    JSON.stringify({ label: 'ORDER_POC_IMMEDIATE', message: creds.secret }),
+    'ORDER_POC_IMMEDIATE',
+    'ORDER_POC_IMMEDIATE: crossed book ' + creds.secret,
+    'TRADE_ORDER_POC_FAILED ' + creds.secret,
+    'POST_ONLY_REJECT',
+    'ORDER_WOULD_TAKE',
+    'POC_FILL',
+  ]) {
+    const expectedCode = reason.startsWith('{') ? 'ORDER_POC_IMMEDIATE' : reason.match(/^([A-Z_]+)/)![1];
+    const parsed = await missingFixture({ [detailPoc]: { ...pocBase, reason } }).client.lookup(poc);
+    assert.equal(parsed?.rejection, POST_ONLY_REJECTION);
+    assert.equal(parsed?.rejectionCode, expectedCode);
+    assert.equal(isFatalOrderRejection(parsed?.rejection), true);
+    assert.equal(JSON.stringify(parsed).includes(creds.secret), false);
+  }
+
+  const parsedRpi = await missingFixture({ [byId]: { ...rpiBase, reason: JSON.stringify({ label: 'ORDER_WOULD_TAKE', message: creds.secret }) } })
+    .client.lookup(maker, ack.order_id);
+  assert.equal(parsedRpi?.rejection, POST_ONLY_REJECTION);
+  assert.equal(parsedRpi?.rejectionCode, 'ORDER_WOULD_TAKE');
+  assert.equal(JSON.stringify(parsedRpi).includes(creds.secret), false);
+
+  // Non-maker TIF must not classify Post-Only labels as Post-Only bounce.
+  const fokPoc = await missingFixture({ [detailPath]: { ...order, state: 'REJECT', executed_qty: '0', executed_avg_price: '0', reason: 'ORDER_POC_IMMEDIATE' } }).client.lookup(intent);
+  assert.equal(fokPoc?.rejection, undefined);
+  assert.equal(fokPoc?.rejectionCode, 'ORDER_POC_IMMEDIATE');
+
+  // Unrecognized safe enum label is preserved strictly in rejectionCode (never in rejection or raw message).
+  const safeUnknown = await missingFixture({ [detailPoc]: { ...pocBase, reason: JSON.stringify({ label: 'TRADE_NEW_ERROR', message: creds.secret }) } }).client.lookup(poc);
+  assert.equal(safeUnknown?.rejection, undefined);
+  assert.equal(safeUnknown?.rejectionCode, 'TRADE_NEW_ERROR');
+  assert.equal(JSON.stringify(safeUnknown).includes(creds.secret), false);
+
+  // Unsafe, numeric, underscore-free, prefixed-unknown, or malformed reason values never leak into rejectionCode.
+  for (const reason of [
+    JSON.stringify({ label: 'API_KEY_123456', message: creds.secret }),
+    'SOMESECRET',
+    'TRADE_BAD_CODE: ' + creds.secret,
+    'RAW_UNKNOWN_' + creds.secret,
+    '{bad-json',
+    '',
+  ]) {
+    const parsed = await missingFixture({ [detailPoc]: { ...pocBase, reason } }).client.lookup(poc);
+    assert.equal(parsed?.rejection, undefined);
+    assert.equal(parsed?.rejectionCode, undefined);
+    assert.equal(JSON.stringify(parsed).includes(creds.secret), false);
+  }
+
+  // Sync HTTP 422 Post-Only refusal on POC rejects clearly without retry flag (fatal=true) or secret leak; FOK stays ambiguous.
+  const pocDenial = { label: 'ORDER_POC_IMMEDIATE', message: creds.secret };
+  await assert.rejects(
+    fixture({ orders: Response.json(pocDenial, { status: 422 }) }, () => {}, '19').client.place(poc),
+    (e: Error) => e instanceof OrderRejected && e.fatal && e.message === POST_ONLY_REJECTION && !e.message.includes(creds.secret),
+  );
+  await assert.rejects(
+    fixture({ orders: Response.json(pocDenial, { status: 422 }) }, () => {}, '19').client.place(intent),
+    (e: Error) => !(e instanceof OrderRejected),
+  );
+
+  // Sync WS place_order refusal with explicit error code classifies RPI Post-Only refusal without leaking secret.
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Number(stamp) });
+  const ws = {
+    readyState: 1,
+    bufferedAmount: 0,
+    onopen: null as (() => void) | null,
+    onclose: null as (() => void) | null,
+    onmessage: null as ((e: { data: string }) => void) | null,
+    send(data: string) {
+      const msg = JSON.parse(data) as { event: string; channel?: string; request_id?: string; payload?: unknown };
+      queueMicrotask(() => {
+        if (msg.event === 'login') {
+          this.onmessage?.({ data: JSON.stringify({ event: 'login', payload: { conn_id: 'c1', user_id: '19' }, result: { code: '100000' } }) });
+        } else if (msg.event === 'subscribe') {
+          this.onmessage?.({ data: JSON.stringify({ event: 'subscribe', channel: msg.channel, payload: msg.payload, result: { code: '100000' } }) });
+        } else if (msg.channel === 'place_order') {
+          this.onmessage?.({ data: JSON.stringify({ event: 'api', channel: 'place_order', request_id: msg.request_id, result: { code: '100001', label: 'ORDER_POC_IMMEDIATE', message: creds.secret }, payload: {} }) });
+        }
+      });
+    },
+    close() { this.readyState = 3; },
+  };
+  let sockets = 0;
+  const wsClient = createClient(creds, undefined, () => {}, '19', () => {
+    sockets++;
+    if (sockets === 1) return ws as unknown as WebSocket;
+    return { readyState: 1, bufferedAmount: 0, onopen: null, onclose: null, onerror: null, onmessage: null, send() {}, close() {} } as unknown as WebSocket;
+  });
+  const ready = wsClient.openMaker!(() => {}, () => {});
+  queueMicrotask(() => ws.onopen?.());
+  const { ws: socket } = await ready;
+  try {
+    const watch = { ...tracker().watch, intent: maker };
+    await assert.rejects(
+      wsClient.place(maker, watch, socket),
+      (e: Error) => e instanceof OrderRejected && e.fatal && e.message === POST_ONLY_REJECTION && !e.message.includes(creds.secret),
+    );
+  } finally {
+    socket.close();
   }
 });

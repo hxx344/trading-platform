@@ -177,6 +177,13 @@ const EXECUTION_FIELDS = ['executed_amount', 'executed_avg_price', 'last_execute
   'last_executed_amount', 'last_executed_price', 'fee'];
 
 const NON_FATAL_REJECTION = '目标价位流动性不足，FOK/IOC 未成交';
+export const POST_ONLY_REJECTION = '触及盘口对侧，Post-Only 挂单未挂出';
+const POST_ONLY_LABELS = new Set([
+  'ORDER_POC_IMMEDIATE', 'POC_FILL', 'POST_ONLY_REJECT', 'ORDER_WOULD_TAKE',
+  'TRADE_ORDER_POC_FAILED', 'TRADE_ORDER_POC_IMMEDIATE', 'TRADE_ORDER_POC_REJECT',
+  'TRADE_ORDER_POC_CANCELLED', 'TRADE_POST_ONLY_REJECT',
+]);
+const SAFE_REJECTION_CODE = /^[A-Z]+(?:_[A-Z]+){1,7}$/;
 const LIQUIDITY_LABELS = new Set([
   'TRADE_ORDER_FOK_FAILED', 'TRADE_ORDER_FOK_NOT_FILLED', 'FOK_NOT_FILLED', 'FOK_FAILED',
   'IOC_CANCELLED', 'TRADE_ORDER_IOC_CANCELLED', 'ORDER_FOK_NOT_FILLED', 'INSUFFICIENT_LIQUIDITY',
@@ -199,28 +206,48 @@ const RISK_FORBIDDEN_LABELS = new Set([
 
 // Both a synchronous refusal and an accepted request that fails at the venue can
 // carry a structured error label. Never expose the exchange's raw reason or message.
-function orderRefusal(reason: unknown, tif: unknown): { message: string; fatal: boolean } | undefined {
+function extractReasonLabel(reason: unknown): string | undefined {
   if (typeof reason === 'string' && reason.length <= 4096 && reason.trimStart().startsWith('{')) {
     try { reason = JSON.parse(reason); } catch { return; }
   }
   const label = isRecord(reason) ? reason.label : reason;
   if (typeof label !== 'string') return;
+  const trimmed = label.trim();
+  return trimmed || undefined;
+}
+
+function safeRejectionCode(reason: unknown): string | undefined {
+  const label = extractReasonLabel(reason);
+  return label && label.length <= 64 && SAFE_REJECTION_CODE.test(label) ? label : undefined;
+}
+
+function classifyLabel(label: string, tif: unknown): { message: string; fatal: boolean; code: string } | undefined {
   if (tif === 'RPI') {
     switch (label) {
-      case 'TRADE_RPI_USER_NOT_SUPPORT': return { message: 'CrossEx 专户未获 RPI 做市权限，委托已拒绝，未切换模式', fatal: true };
+      case 'TRADE_RPI_USER_NOT_SUPPORT': return { message: 'CrossEx 专户未获 RPI 做市权限，委托已拒绝，未切换模式', fatal: true, code: label };
       case 'TRADE_RPI_EXCHANGE_NOT_SUPPORT':
-      case 'TRADE_RPI_SYMBOL_NOT_SUPPORT': return { message: 'CrossEx 当前场所或合约不支持 RPI，未切换模式', fatal: true };
-      case 'TRADE_RPI_LIMIT_ORDER_REQUIRED': return { message: 'CrossEx 仅接受 RPI 限价委托，未切换模式', fatal: true };
+      case 'TRADE_RPI_SYMBOL_NOT_SUPPORT': return { message: 'CrossEx 当前场所或合约不支持 RPI，未切换模式', fatal: true, code: label };
+      case 'TRADE_RPI_LIMIT_ORDER_REQUIRED': return { message: 'CrossEx 仅接受 RPI 限价委托，未切换模式', fatal: true, code: label };
     }
   }
-  if (LIQUIDITY_LABELS.has(label)) return { message: NON_FATAL_REJECTION, fatal: false };
-  if (DENIED.has(label)) return { message: 'CrossEx 鉴权或账户权限受限，委托已拒绝', fatal: true };
-  if (MARGIN_LABELS.has(label)) return { message: '可用保证金不足，委托已拒绝', fatal: true };
-  if (NOTIONAL_LABELS.has(label)) return { message: '超出合约名义额或风险档位上限，委托已拒绝', fatal: true };
-  if (RULE_LABELS.has(label)) return { message: '委托价格或数量不符合合约规则，委托已拒绝', fatal: true };
-  if (REDUCE_ONLY_LABELS.has(label)) return { message: '只减平仓数量、方向或价格不符，委托已拒绝', fatal: true };
-  if (RISK_FORBIDDEN_LABELS.has(label)) return { message: '合约或账户风控禁止开仓，委托已拒绝', fatal: true };
-  if (REFUSED.has(label)) return { message: 'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金', fatal: true };
+  if (isMakerTif(tif) && POST_ONLY_LABELS.has(label)) return { message: POST_ONLY_REJECTION, fatal: true, code: label };
+  if (LIQUIDITY_LABELS.has(label)) return { message: NON_FATAL_REJECTION, fatal: false, code: label };
+  if (DENIED.has(label)) return { message: 'CrossEx 鉴权或账户权限受限，委托已拒绝', fatal: true, code: label };
+  if (MARGIN_LABELS.has(label)) return { message: '可用保证金不足，委托已拒绝', fatal: true, code: label };
+  if (NOTIONAL_LABELS.has(label)) return { message: '超出合约名义额或风险档位上限，委托已拒绝', fatal: true, code: label };
+  if (RULE_LABELS.has(label)) return { message: '委托价格或数量不符合合约规则，委托已拒绝', fatal: true, code: label };
+  if (REDUCE_ONLY_LABELS.has(label)) return { message: '只减平仓数量、方向或价格不符，委托已拒绝', fatal: true, code: label };
+  if (RISK_FORBIDDEN_LABELS.has(label)) return { message: '合约或账户风控禁止开仓，委托已拒绝', fatal: true, code: label };
+  if (REFUSED.has(label)) return { message: 'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金', fatal: true, code: label };
+}
+
+function orderRefusal(reason: unknown, tif: unknown): { message: string; fatal: boolean; code: string } | undefined {
+  const label = extractReasonLabel(reason);
+  if (!label) return;
+  const direct = classifyLabel(label, tif);
+  if (direct) return direct;
+  const prefix = label.match(/^([A-Z][A-Z0-9_]{1,63})(?:[:\s])/)?.[1];
+  return prefix ? classifyLabel(prefix, tif) : undefined;
 }
 
 export function isFatalOrderRejection(rejection?: string): boolean {
@@ -269,7 +296,10 @@ function parseOrder(row: Row, venue: Venue): Order {
   const common = row.position_side === 'NONE' && (row.attribute == null || row.attribute === 'COMMON') && row.user_id != null;
   const verifiedLimit = incremental(tif) && row.type === 'LIMIT' && common;
   const verifiedMarket = market && isMarketTif(tif) && common;
-  const rejection = (state === 'FAIL' || state === 'REJECT') ? orderRefusal(row.reason, tif)?.message : undefined;
+  const failedOrder = state === 'FAIL' || state === 'REJECT';
+  const refusal = failedOrder ? orderRefusal(row.reason, market ? undefined : tif) : undefined;
+  const rejection = refusal?.message;
+  const rejectionCode = failedOrder ? (refusal?.code ?? safeRejectionCode(row.reason)) : undefined;
   return {
     venue, side, text, id: id(row.order_id), qty, filled, average,
     price, reduceOnly: reduce_only === 'true',
@@ -277,6 +307,7 @@ function parseOrder(row: Row, venue: Venue): Order {
     ...(market ? { orderType: 'MARKET' as const } : {}),
     ...(verifiedLimit ? { tif } : verifiedMarket ? { tif: 'IOC' as const } : {}),
     ...(rejection ? { rejection } : {}),
+    ...(rejectionCode ? { rejectionCode } : {}),
     ...(executedAmount !== undefined ? { executedAmount } : {}),
     ...(fee !== undefined ? { fee } : {}),
     ...(feeCoin !== undefined ? { feeCoin } : {}),
@@ -804,7 +835,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         typeof error.label === 'string') {
       if (DENIED.has(error.label)) throw new OrderRejected('CrossEx 拒绝授权，请检查密钥、交易权限与时间');
       if (path === 'orders') {
-        const refusal = orderRefusal(error, payload.time_in_force);
+        const refusal = orderRefusal(error, payload.type === 'MARKET' ? undefined : payload.time_in_force);
         if (refusal) throw new OrderRejected(refusal.message, refusal.fatal);
       }
       if (REFUSED.has(error.label)) throw new OrderRejected(path === 'orders'
@@ -928,7 +959,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         }
         // 100004 (timeout) and 100007 (network error) are ambiguous even
         // when accompanied by a recognizable exchange error label.
-        const refusal = orderRefusal(result, watch.intent.tif);
+        const refusal = orderRefusal(result, watch.intent.orderType === 'MARKET' ? undefined : watch.intent.tif);
         if (placing && refusal && typeof result.code === 'string' &&
             ['100001', '100002', '100005', '100006'].includes(result.code) &&
             (data == null || (isRecord(data) && !Object.keys(data).length))) {

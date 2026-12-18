@@ -476,9 +476,10 @@ function OrderRows({ rows, fees }: { rows: Order[]; fees?: ReadonlyMap<string, F
       const resolved = fees?.get(o.id);
       const feeText = resolved ? formatFeeSummary(resolved) : o.filled === '0' ? '—' : formatFee(o.fee, o.feeCoin);
       const market = isMarketOrder(o);
+      const note = [o.rejection, o.rejectionCode ? '代码：' + o.rejectionCode : ''].filter(Boolean).join(' · ');
       return <tr key={o.venue + o.id}>
         <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}</td><td>{side[o.side]}{o.reduceOnly ? ' · 只减' : ''}{market ? ' · 市价' : o.tif && ' · ' + o.tif}</td>
-        <td>{o.qty} / {o.filled}</td><td>{market ? '市价' : (o.price || '—')} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}{o.rejection ? <small className="cx-cell-note">{o.rejection}</small> : null}</td><td>{o.id} / {o.text}</td>
+        <td>{o.qty} / {o.filled}</td><td>{market ? '市价' : (o.price || '—')} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}{note ? <small className="cx-cell-note">{note}</small> : null}</td><td>{o.id} / {o.text}</td>
       </tr>;
     })}</tbody>
   </table></div>;

@@ -62,6 +62,7 @@ export interface Intent {
 }
 export interface Order extends Intent {
   rejection?: string;
+  rejectionCode?: string;
   id: string;
   status: string;
   terminal: boolean;

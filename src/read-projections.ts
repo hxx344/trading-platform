@@ -208,6 +208,7 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
         ...(o.fee !== undefined ? { fee: o.fee } : {}),
         ...(o.feeCoin !== undefined ? { feeCoin: o.feeCoin } : {}),
         ...(o.rejection !== undefined ? { rejection: o.rejection } : {}),
+        ...(o.rejectionCode !== undefined ? { rejectionCode: o.rejectionCode } : {}),
       })),
     },
     notice: snap.notice,

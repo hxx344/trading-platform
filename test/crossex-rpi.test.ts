@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
-import { collectEvidence, evidenceRows, OrderEvidence, OrderRejected, TerminalOpenOrdersError } from '../src/crossex/client.ts';
+import { collectEvidence, evidenceRows, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
 import { digest, flat } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -2374,5 +2374,103 @@ test('批内间隙 readIdleAccount 遇滞留重读收敛、多活单共存零重
     };
     await assert.rejects(f.control('reconcile'), /已结清委托仍滞留在 CrossEx 挂单列表，请核对挂单与持仓/);
     assert.equal(postRecoverReads, 1);
+  }
+});
+
+test('Post-Only 明确触价拒单最多有界重试 3 次，FAIL/未知拒单/超时拒单/致命拒单立即暂停且透出安全代码', async t => {
+  // 1) POC 连续 3 次明确 Post-Only REJECT 后第 4 次成交，全程保持 POC 不切换模式
+  {
+    const f = await fixture(t);
+    f.flags.supportRpi = false;
+    let attempts = 0;
+    f.flags.placing = o => {
+      if (o.venue !== 'GATE') return;
+      attempts++;
+      if (attempts <= 3) {
+        Object.assign(o, { terminal: true, status: 'REJECT', rejection: POST_ONLY_REJECTION, rejectionCode: 'ORDER_POC_IMMEDIATE' });
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job!.status, 'completed', s.job!.message);
+    assert.equal(attempts, 4);
+    assert.deepEqual(f.orders.filter(o => o.venue === 'GATE').map(o => o.tif), ['POC', 'POC', 'POC', 'POC']);
+  }
+
+  // 2) POC 连续 4 次明确 Post-Only REJECT -> paused（连续触价拒单 + 安全代码，不进入 review）
+  {
+    const f = await fixture(t);
+    f.flags.supportRpi = false;
+    let attempts = 0;
+    f.flags.placing = o => {
+      if (o.venue !== 'GATE') return;
+      attempts++;
+      Object.assign(o, { terminal: true, status: 'REJECT', rejection: POST_ONLY_REJECTION, rejectionCode: 'ORDER_POC_IMMEDIATE' });
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job!.status, 'paused', s.job!.message);
+    assert.match(s.job!.message, /连续触价拒单（代码：ORDER_POC_IMMEDIATE）/);
+    assert.equal(attempts, 4);
+  }
+
+  // 3) RPI 明确 Post-Only REJECT 同样复用有界入场重挂
+  {
+    const f = await fixture(t);
+    let attempts = 0;
+    f.flags.placing = o => {
+      if (o.venue !== 'GATE') return;
+      attempts++;
+      if (attempts === 1) {
+        Object.assign(o, { terminal: true, status: 'REJECT', rejection: POST_ONLY_REJECTION, rejectionCode: 'ORDER_WOULD_TAKE' });
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    await f.start({ mode: 'rpi', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job!.status, 'completed', s.job!.message);
+    assert.equal(attempts, 2);
+  }
+
+  // 4) 超过 2 秒反弹窗口的 Post-Only REJECT 立即暂停，给出明确原因与代码
+  {
+    const f = await fixture(t);
+    f.flags.supportRpi = false;
+    let attempts = 0;
+    f.flags.placing = o => {
+      if (o.venue !== 'GATE') return;
+      attempts++;
+      f.flags.now += 2500;
+      Object.assign(o, { terminal: true, status: 'REJECT', at: f.flags.now, rejection: POST_ONLY_REJECTION, rejectionCode: 'ORDER_POC_IMMEDIATE' });
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job!.status, 'paused', s.job!.message);
+    assert.equal(s.job!.message, POST_ONLY_REJECTION + '（代码：ORDER_POC_IMMEDIATE）');
+    assert.equal(attempts, 1);
+  }
+
+  // 5) FAIL（即使附带 Post-Only 标签）、未知 REJECT（仅安全代码）、致命 REJECT 均 0 重试立即暂停
+  for (const [patch, expected] of [
+    [{ status: 'FAIL', rejection: POST_ONLY_REJECTION, rejectionCode: 'ORDER_POC_IMMEDIATE' }, /^触及盘口对侧，Post-Only 挂单未挂出（代码：ORDER_POC_IMMEDIATE）$/],
+    [{ status: 'REJECT', rejection: undefined, rejectionCode: 'TRADE_TEMP_DENY' }, /普通 Maker 挂单（代码：TRADE_TEMP_DENY）.*未切换/],
+    [{ status: 'REJECT', rejection: '可用保证金不足，委托已拒绝', rejectionCode: 'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR' }, /可用保证金不足.*TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR/],
+  ] as const) {
+    const f = await fixture(t);
+    f.flags.supportRpi = false;
+    let attempts = 0;
+    f.flags.placing = o => {
+      if (o.venue !== 'GATE') return;
+      attempts++;
+      Object.assign(o, { terminal: true, ...patch });
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job!.status, 'paused', s.job!.message);
+    assert.match(s.job!.message, expected);
+    assert.equal(attempts, 1);
   }
 });

@@ -33,30 +33,39 @@ function buildMetricsView(range) {
   const spans = { '1h': 3_600_000, '6h': 6 * 3_600_000, '24h': 24 * 3_600_000, '7d': 7 * 24 * 3_600_000 };
   const span = spans[range] ?? spans['24h'];
   const from = NOW - span;
-  const count = 12;
-  const step = Math.floor(span / (count - 1));
-  const points = Array.from({ length: count }, (_, i) => ({
-    ts: from + i * step,
-    cpuPct: 18 + i * 2.1,
-    memUsedPct: 42 + i * 0.8,
-    diskUsedPct: 39,
-    execRssBytes: (range === '1h' ? 350 : 210 + i * 14) * MiB,
-    execHeapBytes: (85 + i * 3) * MiB,
-    execLoopP99Ms: 14 + i * 4.5,
-    marketRssBytes: (130 + i * 6) * MiB,
-    marketHeapBytes: (48 + i * 2) * MiB,
-    marketLoopP99Ms: 11 + i * 2.2,
-    dexRssBytes: (220 + i * 5) * MiB,
-    dexHeapBytes: (90 + i * 2) * MiB,
-    dexLoopP99Ms: 16 + i * 1.5,
-    rest429: i >= 9 ? 3 : i % 4 === 0 ? 1 : 0,
-    rest403: i === 11 ? 2 : 0,
-    restErrors: i === 10 ? 1 : 0,
-    wsReconnects: i >= 10 ? 2 : 0,
-    wsLiveVenues: 10,
-    wsTotalVenues: 11,
-    sqliteTotalBytes: (38 + i * 4.2) * MiB,
-  }));
+  const bucketMs = Math.max(60_000, span / 240);
+  const count = Math.min(240, span / bucketMs + 1);
+  const points = Array.from({ length: count }, (_, index) => {
+    const i = index * 11 / (count - 1);
+    return {
+      ts: from + Math.round(span * index / (count - 1)),
+      cpuPct: 18 + i * 2.1,
+      memUsedPct: 42 + i * 0.8,
+      diskUsedPct: 39,
+      execRssBytes: (range === '1h' ? 581.2 : 210 + i * 14) * MiB,
+      execHeapBytes: (85 + i * 3) * MiB,
+      execLoopP99Ms: 14 + i * 4.5,
+      marketRssBytes: (130 + i * 6) * MiB,
+      marketHeapBytes: (48 + i * 2) * MiB,
+      marketLoopP99Ms: 11 + i * 2.2,
+      dexRssBytes: range === '7d' ? null : (220 + i * 5) * MiB,
+      dexHeapBytes: range === '7d' ? null : (90 + i * 2) * MiB,
+      dexLoopP99Ms: 16 + i * 1.5,
+      rest429: index >= count - 3 ? 3 : index % 4 === 0 ? 1 : 0,
+      rest403: i === 11 ? 2 : 0,
+      restErrors: index === count - 2 ? 1 : 0,
+      wsReconnects: index >= count - 2 ? 2 : 0,
+      wsLiveVenues: 10,
+      wsTotalVenues: 11,
+      sqliteTotalBytes: (38 + i * 4.2) * MiB,
+    };
+  });
+  const files = [
+    { name: 'monitor.sqlite', startBytes: 30 * MiB, endBytes: 42 * MiB, growthBytes: 12 * MiB },
+    { name: 'logs.sqlite', startBytes: 2 * MiB, endBytes: 32 * MiB, growthBytes: 30 * MiB },
+    { name: 'metrics-history.sqlite', startBytes: 6 * MiB, endBytes: 5 * MiB, growthBytes: -MiB },
+    { name: 'perpetual-cache.sqlite', startBytes: 0, endBytes: 5.2 * MiB, growthBytes: 5.2 * MiB },
+  ];
   return {
     available: true,
     error: null,
@@ -66,23 +75,26 @@ function buildMetricsView(range) {
     to: NOW,
     sampleIntervalMs: 60_000,
     retentionMs: spans['7d'],
-    bucketMs: step,
+    bucketMs,
     points,
     latest: {
       ts: NOW,
+      memAvailBytes: range === '7d' ? null : 4 * 1024 * MiB,
+      memUsedPct: 50,
       sqliteTotalBytes: points.at(-1).sqliteTotalBytes,
-      sqliteTop: [
-        { name: 'monitor.sqlite', bytes: 42 * MiB },
-        { name: 'logs.sqlite', bytes: 18 * MiB },
-        { name: 'metrics-history.sqlite', bytes: 6 * MiB },
-      ],
+      sqliteTop: files.map(f => ({ name: f.name, bytes: f.endBytes })),
+      sqliteByFile: range === '6h' ? undefined : {
+        from, to: NOW,
+        coverage: range === '7d' ? 'partial' : 'complete',
+        rows: range === '7d' ? files.map(f => ({ ...f, startBytes: null, growthBytes: null })) : files,
+      },
       restByVenue: [
         { venue: 'binance', r429: 7, r403: 2, errors: 1 },
         { venue: 'gate', r429: 2, r403: 0, errors: 0 },
       ],
     },
     summary: {
-      sampleCount: count,
+      sampleCount: span / 60_000 + 1,
       maxExecRssBytes: Math.max(...points.map(p => p.execRssBytes)),
       maxMarketRssBytes: Math.max(...points.map(p => p.marketRssBytes)),
       maxDexRssBytes: Math.max(...points.map(p => p.dexRssBytes)),
@@ -108,11 +120,11 @@ function buildMetricsView(range) {
       ...(range === '1h' ? [{
         id: 'rss-executor',
         metric: 'rss',
-        severity: 'critical',
-        title: '执行器 内存 RSS 偏高',
-        detail: '近 5 分钟中位 350.0 MiB，高于警戒线',
-        value: 350 * MiB,
-        threshold: 320 * MiB,
+        severity: 'warn',
+        title: '执行器 RSS 偏高',
+        detail: '近 5 分钟有 5 次达到 450 MiB，中位 581.2 MiB，5 次余量充足，按警告提示',
+        value: 581.2 * MiB,
+        threshold: 450 * MiB,
       }] : []),
     ],
     writes: { failing: false, since: null, lastError: null },
@@ -203,16 +215,61 @@ for (const size of [viewport, mobile]) {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, '状态页不得横向溢出');
     assert.equal(await trend.locator('[style]').count(), 0, '趋势面板严禁出现任何内联 style 属性');
 
+    const memory = trend.locator('[data-metrics-chart="rss"]');
+    const files = trend.locator('[data-sqlite-files]');
+    const rows = files.locator('tbody tr');
+    await memory.locator('path[data-series="exec-heap"]').waitFor();
+    assert.equal(await memory.locator('path.metrics-line').count(), 2);
+    await memory.getByText('118.0 MiB', { exact: true }).waitFor();
+    await trend.getByText('可用 50.0%').waitFor();
+    assert.match(await rows.first().innerText(), /logs\.sqlite[\s\S]*\+30\.0 MiB/);
+    await files.getByText('-1.0 MiB', { exact: true }).waitFor();
+    await files.getByRole('button', { name: /最新占用/ }).click();
+    assert.match(await rows.first().innerText(), /monitor\.sqlite/);
+    await memory.getByRole('button', { name: '行情' }).click();
+    await memory.locator('path[data-series="market-heap"]').waitFor();
+    await memory.getByText('70.0 MiB', { exact: true }).waitFor();
+    await memory.getByRole('button', { name: '全部 RSS' }).click();
+    assert.equal(await memory.locator('path.metrics-line').count(), 3);
+    await memory.getByRole('button', { name: 'DEX' }).click();
+    await memory.locator('path[data-series="dex-heap"]').waitFor();
+    await trend.locator('[data-metrics-range="7d"]').click();
+    await memory.getByText('所选区间暂无有效采样').waitFor();
+    await files.getByText(/历史清单不完整/).waitFor();
+    await trend.getByText(/本次服务器可用内存未知/).waitFor();
+    assert.equal(await rows.first().locator('td').last().innerText(), '—');
+    await trend.locator('[data-metrics-range="6h"]').click();
+    await files.getByText(/旧版采样/).waitFor();
+    await memory.getByRole('button', { name: '执行器' }).click();
+
     // 切换 1h 范围并验证数据更新
     await trend.locator('[data-metrics-range="1h"]').click();
-    await trend.getByText('执行器 内存 RSS 偏高').waitFor();
-    await trend.locator('[data-metrics-chart="rss"] svg').focus();
-    await trend.locator('[data-metrics-chart="rss"] svg').press('ArrowLeft');
+    await trend.getByText('执行器 RSS 偏高').waitFor();
+    await memory.locator('svg').focus();
+    await memory.locator('svg').press('Home');
+    await memory.getByText('85.0 MiB', { exact: true }).waitFor();
+    await memory.locator('svg').press('ArrowRight');
+    await memory.getByText('85.5 MiB', { exact: true }).waitFor();
+    await memory.locator('svg').press('Escape');
+    await memory.getByText('118.0 MiB', { exact: true }).waitFor();
+    if (size.width === 390) {
+      const svg = memory.locator('svg');
+      const bounds = await svg.boundingBox();
+      await svg.dispatchEvent('pointerdown', { pointerType: 'touch', clientX: bounds.x + 1 });
+      await memory.getByText('85.0 MiB', { exact: true }).waitFor();
+      await svg.dispatchEvent('pointerdown', { pointerType: 'touch', clientX: bounds.x + bounds.width - 1 });
+      await memory.getByText('118.0 MiB', { exact: true }).waitFor();
+    }
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, '切换对照图及分库统计后不得横向溢出');
     assert.equal(await trend.locator('[style]').count(), 0, '交互悬停/聚焦后仍必须 0 内联 style');
 
-    if (size.width === 1280 && process.env.TP_OBS_STATUS_SHOT) {
-      await trend.scrollIntoViewIfNeeded();
-      await page.screenshot({ path: process.env.TP_OBS_STATUS_SHOT });
+    const shot = size.width === 1280 ? process.env.TP_OBS_STATUS_SHOT : process.env.TP_OBS_MOBILE_SHOT;
+    if (shot) {
+      // Fit the full panel between the real sticky toolbar and footer for the review image.
+      await page.setViewportSize({ ...size, height: Math.ceil((await trend.boundingBox()).height) + 200 });
+      await trend.evaluate(panel => panel.scrollIntoView({ block: 'center' }));
+      await trend.screenshot({ path: shot });
+      await page.setViewportSize(size);
     }
 
     // 2. 日志页：经真实拆分控制面拉取 /api/logs/control，校验来源连通、筛选、跨 4 进程 Trace 与 CSV/JSON 导出

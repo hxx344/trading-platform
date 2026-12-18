@@ -29,17 +29,24 @@ export interface MetricsPointView {
   wsReconnects: number;
   wsLiveVenues: number | null;
   wsTotalVenues: number | null;
-  sqliteTotalBytes: number;
+  sqliteTotalBytes: number | null;
 }
 
 export interface MetricsTrendAlertView {
   id: string;
-  metric: 'rss' | 'sqlite' | 'loop_delay' | 'rate_limit' | 'ws_reconnect';
+  metric: 'rss' | 'host_memory' | 'sqlite' | 'loop_delay' | 'rate_limit' | 'ws_reconnect';
   severity: 'warn' | 'critical';
   title: string;
   detail: string;
   value: number;
   threshold: number;
+}
+
+export interface SqliteFileChange {
+  name: string;
+  startBytes: number | null;
+  endBytes: number | null;
+  growthBytes: number | null;
 }
 
 export interface MetricsHistoryPayload {
@@ -55,8 +62,16 @@ export interface MetricsHistoryPayload {
   points: MetricsPointView[];
   latest: {
     ts: number;
-    sqliteTotalBytes: number;
+    memAvailBytes?: number | null;
+    memUsedPct?: number | null;
+    sqliteTotalBytes: number | null;
     sqliteTop: { name: string; bytes: number }[];
+    sqliteByFile?: {
+      from: number;
+      to: number;
+      coverage: 'complete' | 'partial' | 'unavailable';
+      rows: SqliteFileChange[];
+    };
     restByVenue: { venue: string; r429: number; r403: number; errors: number }[];
   } | null;
   summary: {
@@ -85,6 +100,8 @@ const GiB = 1024 * MiB;
 export function formatMib(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return '—';
   if (Math.abs(bytes) >= GiB) return `${(bytes / GiB).toFixed(2)} GiB`;
+  if (bytes !== 0 && Math.abs(bytes) < 1024) return `${bytes} B`;
+  if (bytes !== 0 && Math.abs(bytes) < MiB) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / MiB).toFixed(1)} MiB`;
 }
 
@@ -116,6 +133,32 @@ export interface SeriesDescriptor {
   format: (value: number) => string;
 }
 
+export const MEMORY_VIEWS = [
+  ['exec', '执行器'], ['market', '行情'], ['dex', 'DEX'], ['all', '全部 RSS'],
+] as const;
+export type MemoryView = typeof MEMORY_VIEWS[number][0];
+
+type MemoryField = `${Exclude<MemoryView, 'all'>}${'Rss' | 'Heap'}Bytes`;
+function memoryLine(id: string, label: string, toneClass: string, field: MemoryField): SeriesDescriptor {
+  return {
+    id, label, toneClass,
+    valueOf: p => p[field] == null ? null : p[field] / MiB,
+    format: value => `${value.toFixed(1)} MiB`,
+  };
+}
+
+export function memorySeries(view: MemoryView): SeriesDescriptor[] {
+  if (view === 'all') return [
+    memoryLine('exec', '执行器', 'series-1', 'execRssBytes'),
+    memoryLine('market', '行情', 'series-2', 'marketRssBytes'),
+    memoryLine('dex', 'DEX', 'series-3', 'dexRssBytes'),
+  ];
+  return [
+    memoryLine(`${view}-rss`, 'RSS', 'series-1', `${view}RssBytes`),
+    memoryLine(`${view}-heap`, 'JS 堆', 'series-2 heap', `${view}HeapBytes`),
+  ];
+}
+
 export interface ChartGeometry {
   width: number;
   height: number;
@@ -132,11 +175,11 @@ export interface ChartGeometry {
 }
 
 export const CHART_W = 560;
-export const CHART_H = 152;
-const PAD_LEFT = 46;
+export const CHART_H = 180;
+const PAD_LEFT = 60;
 const PAD_RIGHT = 12;
 const PAD_TOP = 12;
-const PAD_BOTTOM = 24;
+const PAD_BOTTOM = 30;
 
 function niceCeil(rawMax: number, minFloor: number): number {
   const target = Math.max(minFloor, rawMax * 1.12);
@@ -153,6 +196,7 @@ export function buildChartGeometry(
   from: number,
   to: number,
   minYFloor: number,
+  bucketMs = 60_000,
 ): ChartGeometry {
   let maxVal = 0;
   for (const pt of points) {
@@ -176,8 +220,8 @@ export function buildChartGeometry(
     return Math.round((PAD_TOP + (1 - ratio) * plotH) * 10) / 10;
   };
 
-  // Break the line across large sampling gaps (> 4x typical spacing, minimum 6 minutes).
-  const gapBreakMs = Math.max(6 * 60_000, Math.round(span / 20));
+  // Long ranges must not bridge downtime just because the selected span is large.
+  const gapBreakMs = bucketMs * 2;
   const seriesPaths = series.map(s => {
     const segments: string[] = [];
     let prevTs: number | null = null;

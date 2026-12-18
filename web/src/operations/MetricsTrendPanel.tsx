@@ -1,31 +1,29 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import { LineChart, ShieldCheck, TriangleAlert } from 'lucide-react';
 import { StatePanel, TableEmpty } from '../StateViews.tsx';
 import { stamp } from '../labels.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 import {
+  MEMORY_VIEWS,
   METRICS_RANGE_OPTIONS,
   buildChartGeometry,
   formatMib,
   formatMs,
   formatSignedMib,
+  memorySeries,
   metricsHistoryPath,
   nearestPointIndex,
+  type MemoryView,
   type MetricsHistoryPayload,
   type MetricsPointView,
   type MetricsRange,
   type SeriesDescriptor,
+  type SqliteFileChange,
 } from './metrics-trend-model.ts';
 import './metrics-trend.css';
 
 const REFRESH_MS = 60_000;
 const MiB = 1024 * 1024;
-
-const RSS_SERIES: readonly SeriesDescriptor[] = [
-  { id: 'exec', label: '执行器', toneClass: 'series-1', valueOf: p => p.execRssBytes === null ? null : p.execRssBytes / MiB, format: v => `${v.toFixed(1)} MiB` },
-  { id: 'market', label: '行情', toneClass: 'series-2', valueOf: p => p.marketRssBytes === null ? null : p.marketRssBytes / MiB, format: v => `${v.toFixed(1)} MiB` },
-  { id: 'dex', label: 'DEX', toneClass: 'series-3', valueOf: p => p.dexRssBytes === null ? null : p.dexRssBytes / MiB, format: v => `${v.toFixed(1)} MiB` },
-];
 
 const LOOP_SERIES: readonly SeriesDescriptor[] = [
   { id: 'exec', label: '执行器', toneClass: 'series-1', valueOf: p => p.execLoopP99Ms, format: v => `${v.toFixed(1)} ms` },
@@ -40,7 +38,7 @@ const LIMIT_WS_SERIES: readonly SeriesDescriptor[] = [
 ];
 
 const SQLITE_SERIES: readonly SeriesDescriptor[] = [
-  { id: 'sqlite', label: 'SQLite 总大小', toneClass: 'series-ok', valueOf: p => p.sqliteTotalBytes / MiB, format: v => `${v.toFixed(1)} MiB` },
+  { id: 'sqlite', label: 'SQLite 总大小', toneClass: 'series-ok', valueOf: p => p.sqliteTotalBytes === null ? null : p.sqliteTotalBytes / MiB, format: v => `${v.toFixed(1)} MiB` },
 ];
 
 const TrendCard = memo(function TrendCard({
@@ -50,6 +48,9 @@ const TrendCard = memo(function TrendCard({
   series,
   from,
   to,
+  bucketMs,
+  controls,
+  note,
   minFloor,
   testId,
 }: {
@@ -59,13 +60,17 @@ const TrendCard = memo(function TrendCard({
   series: readonly SeriesDescriptor[];
   from: number;
   to: number;
+  bucketMs: number;
+  controls?: ReactNode;
+  note?: string;
   minFloor: number;
   testId: string;
 }) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const geom = useMemo(() => buildChartGeometry(points, series, from, to, minFloor), [points, series, from, to, minFloor]);
-  const activeIdx = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < points.length ? hoverIdx : points.length ? points.length - 1 : -1;
+  const [selectedTs, setSelectedTs] = useState<number | null>(null);
+  const geom = useMemo(() => buildChartGeometry(points, series, from, to, minFloor, bucketMs), [points, series, from, to, minFloor, bucketMs]);
+  const activeIdx = selectedTs === null ? points.length - 1 : nearestPointIndex(points, selectedTs);
   const activePoint = activeIdx >= 0 ? points[activeIdx]! : null;
+  const setHoverIdx = (idx: number | null) => setSelectedTs(idx === null ? null : points[idx]?.ts ?? null);
 
   const pickByPointer = (event: React.PointerEvent<SVGSVGElement>) => {
     if (!points.length) return;
@@ -103,7 +108,7 @@ const TrendCard = memo(function TrendCard({
   return <article className="metrics-chart-card" data-metrics-chart={testId}>
     <div className="metrics-chart-head">
       <h3>{title}</h3>
-      <span className="muted">{unit}</span>
+      {controls ?? <span className="muted">{unit}</span>}
     </div>
     <div className="metrics-chart-legend">
       {series.map(s => {
@@ -116,7 +121,7 @@ const TrendCard = memo(function TrendCard({
       })}
       {activePoint ? <span className="metrics-legend-time mono">{stamp(activePoint.ts)}</span> : null}
     </div>
-    <svg
+    {geom.seriesPaths.some(s => s.path) ? <svg
       className="metrics-svg"
       viewBox={`0 0 ${geom.width} ${geom.height}`}
       role="img"
@@ -159,15 +164,86 @@ const TrendCard = memo(function TrendCard({
           return <circle key={s.id} className={`metrics-point ${s.toneClass}`} cx={cursorX} cy={geom.yOf(val)} r={3.5} />;
         })}
       </g> : null}
-    </svg>
+    </svg> : <div className="metrics-chart-empty">所选区间暂无有效采样</div>}
+    {note && <p className="metrics-caption">{note}</p>}
   </article>;
 });
 
+type Latest = NonNullable<MetricsHistoryPayload['latest']>;
+
+function SqliteFiles({ latest }: { latest: Latest }) {
+  const report = latest.sqliteByFile;
+  const [sort, setSort] = useState<'growthBytes' | 'endBytes'>('growthBytes');
+  const rows = useMemo(() => {
+    const entries: SqliteFileChange[] = report?.rows ?? latest.sqliteTop.map(file => ({
+      name: file.name, startBytes: null, endBytes: file.bytes, growthBytes: null,
+    }));
+    return [...entries].sort((a, b) =>
+      (b[sort] ?? -Infinity) - (a[sort] ?? -Infinity)
+      || (b.endBytes ?? -1) - (a.endBytes ?? -1) || a.name.localeCompare(b.name));
+  }, [report, latest.sqliteTop, sort]);
+  const hint = !report ? '旧版采样仅提供当前前五名'
+    : report.coverage === 'unavailable' ? '首尾扫描不完整，无法计算区间净增'
+      : report.from === report.to ? '仅有一次采样，等待下一次采样'
+        : report.coverage === 'partial' ? '历史清单不完整，缺少基线或末值的库以 — 标记'
+          : null;
+  return <section className="metrics-detail-box metrics-files" data-sqlite-files>
+    <div className="metrics-chart-head">
+      <h3>SQLite 分库统计</h3>
+      <span className="metrics-caption">含 WAL 和 SHM</span>
+    </div>
+    {hint && <p className="metrics-caption">{hint}</p>}
+    {rows.length > 0 ? <div className="table-wrap">
+      <table className="data metrics-mini-table" aria-label="SQLite 各库占用和净增">
+        <thead><tr>
+          <th>库文件</th>
+          <th className="num metrics-start">起始</th>
+          {(['endBytes', 'growthBytes'] as const).map(key => (
+            <th className="num" key={key} aria-sort={sort === key ? 'descending' : 'none'}>
+              <button type="button" onClick={() => setSort(key)}>
+                {key === 'endBytes' ? '最新占用' : '区间净增'}{sort === key ? ' ↓' : ''}
+              </button>
+            </th>
+          ))}
+        </tr></thead>
+        <tbody>
+          {rows.map(file => (
+            <tr key={file.name}>
+              <td className="mono">{file.name}<small className="muted">起始 {formatMib(file.startBytes)}</small></td>
+              <td className="num metrics-start">{formatMib(file.startBytes)}</td>
+              <td className="num">{formatMib(file.endBytes)}</td>
+              <td className={`num ${file.growthBytes == null || file.growthBytes === 0 ? 'muted' : file.growthBytes > 0 ? 'increase' : 'decrease'}`}>{formatSignedMib(file.growthBytes)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div> : !hint && <p className="metrics-caption">未发现 SQLite 文件</p>}
+  </section>;
+}
+
+function SampleStatus({ data }: { data: MetricsHistoryPayload }) {
+  const { latest, summary, bucketMs } = data;
+  if (!latest) return null;
+  const first = latest.sqliteByFile?.from;
+  const delayed = data.now - latest.ts > 2 * data.sampleIntervalMs;
+  return <div className="metrics-sampling">
+    <span>{first != null && first !== latest.ts ? `${stamp(first)} – ` : '最近采样 '}{stamp(latest.ts)} · {summary.sampleCount} 次采样</span>
+    <span>{bucketMs > data.sampleIntervalMs
+      ? `每 ${+(bucketMs / 60_000).toFixed(2)} 分钟各线独立取峰值，次数累加` : '每分钟采样'}</span>
+    {delayed && <strong className="amber">采样已延迟，显示历史结果</strong>}
+    {latest.memAvailBytes == null && <strong className="amber">本次服务器可用内存未知</strong>}
+  </div>;
+}
+
 export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
   const [range, setRange] = useState<MetricsRange>('24h');
+  const [memory, setMemory] = useState<MemoryView>('exec');
+  const series = useMemo(() => memorySeries(memory), [memory]);
   const path = metricsHistoryPath(range);
   const live = useLiveResource<MetricsHistoryPayload>(path, { intervalMs: REFRESH_MS, onExpired });
   const data = live.data;
+  const chart = data && { points: data.points, from: data.from, to: data.to, bucketMs: data.bucketMs };
+  const stale = live.error || data?.writes.failing || !data?.latest || data.now - data.latest.ts > 2 * data.sampleIntervalMs;
 
   return <section className="panel metrics-trend-panel" aria-label="时序指标趋势" data-metrics-trend>
     <div className="section-head">
@@ -193,7 +269,7 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
     {data?.writes.failing ? <p className="panel-note err">指标采样落盘失败（自 {stamp(data.writes.since)}）：{data.writes.lastError ?? '未知原因'}</p> : null}
     {live.error && data ? <p className="panel-note err">刷新失败：{live.error.message}（显示的是上次结果）</p> : null}
 
-    {!data
+    {!data || !chart
       ? live.status === 'error' || live.status === 'offline'
         ? <StatePanel kind="error" title="读取时序指标失败" detail={live.error?.message ?? '网络离线'} />
         : <StatePanel kind="loading" title="读取时序指标…" />
@@ -202,6 +278,7 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
         : !data.points.length
           ? <TableEmpty>所选区间暂无采样点（每 60 秒自动采样落盘，保留 7 天）</TableEmpty>
           : <div className="metrics-body">
+              <SampleStatus data={data} />
               {data.alerts.length > 0 ? (
                 <div className="metrics-alerts" role="status" data-metrics-alerts>
                   {data.alerts.map(alert => (
@@ -214,10 +291,10 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
                     </div>
                   ))}
                 </div>
-              ) : (
+              ) : !stale && data.latest?.memAvailBytes != null && data.latest.sqliteTotalBytes !== null && (
                 <div className="metrics-healthy-bar" data-metrics-healthy>
                   <ShieldCheck size={14} />
-                  <span>当前窗口共 {data.summary.sampleCount} 次采样，RSS / 事件循环 / 限流 / SQLite 趋势平稳</span>
+                  <span>当前未触发趋势告警</span>
                 </div>
               )}
 
@@ -225,6 +302,12 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
                 <div className="metrics-kpi">
                   <span className="muted">执行器 RSS 峰值</span>
                   <strong className="mono">{formatMib(data.summary.maxExecRssBytes)}</strong>
+                </div>
+                <div className="metrics-kpi">
+                  <span className="muted">服务器可用内存</span>
+                  <strong className="mono">{formatMib(data.latest?.memAvailBytes)}
+                    {data.latest?.memAvailBytes != null && data.latest.memUsedPct != null && <small className="muted">可用 {(100 - data.latest.memUsedPct).toFixed(1)}%</small>}
+                  </strong>
                 </div>
                 <div className="metrics-kpi">
                   <span className="muted">事件循环 p99 峰值</span>
@@ -249,30 +332,23 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
                 </div>
               </div>
 
-              <div className="metrics-charts-grid">
-                <TrendCard title="进程内存 RSS" unit="MiB" points={data.points} series={RSS_SERIES} from={data.from} to={data.to} minFloor={64} testId="rss" />
-                <TrendCard title="事件循环 p99 延迟" unit="ms" points={data.points} series={LOOP_SERIES} from={data.from} to={data.to} minFloor={20} testId="loop" />
-                <TrendCard title="REST 限流与 WS 重连" unit="次/窗" points={data.points} series={LIMIT_WS_SERIES} from={data.from} to={data.to} minFloor={4} testId="limits-ws" />
-                <TrendCard title="数据目录 SQLite 体积" unit="MiB" points={data.points} series={SQLITE_SERIES} from={data.from} to={data.to} minFloor={16} testId="sqlite" />
+              <div className="metrics-charts-grid" key={data.range}>
+                <TrendCard title="进程内存" unit="MiB" {...chart} series={series} minFloor={64} testId="rss"
+                  controls={<div className="account-controls" role="group" aria-label="内存对照进程">
+                    {MEMORY_VIEWS.map(([key, label]) => (
+                      <button className="button secondary" key={key} type="button" aria-pressed={memory === key} onClick={() => setMemory(key)}>{label}</button>
+                    ))}
+                  </div>}
+                  note={memory === 'all' ? '各进程常驻内存，选择单个进程可对照 JS 堆。' : 'RSS 包含工作线程，虚线为主线程已用 JS 堆。'}
+                />
+                <TrendCard title="事件循环 p99 延迟" unit="ms" {...chart} series={LOOP_SERIES} minFloor={20} testId="loop" />
+                <TrendCard title="REST 限流与 WS 重连" unit="次/窗" {...chart} series={LIMIT_WS_SERIES} minFloor={4} testId="limits-ws" />
+                <TrendCard title="数据目录 SQLite 体积" unit="MiB" {...chart} series={SQLITE_SERIES} minFloor={16} testId="sqlite" />
               </div>
 
-              {(data.latest?.sqliteTop.length || data.latest?.restByVenue.length) ? (
+              {data.latest && (
                 <div className="metrics-detail-grid">
-                  {data.latest?.sqliteTop.length ? (
-                    <div className="metrics-detail-box">
-                      <h3>Top SQLite 文件</h3>
-                      <div className="table-wrap">
-                        <table className="data metrics-mini-table">
-                          <thead><tr><th>文件</th><th>大小</th></tr></thead>
-                          <tbody>
-                            {data.latest.sqliteTop.map(file => (
-                              <tr key={file.name}><td className="mono">{file.name}</td><td className="num">{formatMib(file.bytes)}</td></tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  ) : null}
+                  <SqliteFiles latest={data.latest} />
                   {data.latest?.restByVenue.length ? (
                     <div className="metrics-detail-box">
                       <h3>交易所 REST 限流与错误（区间汇总）</h3>
@@ -294,7 +370,7 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
                     </div>
                   ) : null}
                 </div>
-              ) : null}
+              )}
             </div>}
   </section>;
 }

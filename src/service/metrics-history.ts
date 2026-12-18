@@ -1,13 +1,15 @@
 // Persistent 60s time-series operational metrics and trend warnings (docs/observability.md).
 // Stored in an independent database `metrics-history.sqlite` (`CREATE TABLE IF NOT EXISTS`, WAL, bounded size/retention)
 // so rolling back to v0.307.1 is completely lossless. Never returns absolute paths, hostnames, PIDs, or credentials.
-import { readdir, stat } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname } from 'node:path';
 import type { StatementSync } from 'node:sqlite';
 import { openManagedSqlite } from '../core/sqlite-base.ts';
 import type { HostStatus } from '../host-status.ts';
 import type { PerpetualStatusView } from '../monitor/perpetual.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
+import { compareSqliteFiles, encodeSqliteFiles, scanSqliteFootprint, sqliteSnapshot, type SqliteFileSize } from './metrics-sqlite.ts';
+
+export { scanSqliteFootprint };
 
 export const METRICS_HISTORY_FILE = 'metrics-history.sqlite';
 export const METRICS_SAMPLE_MS = 60_000;
@@ -16,8 +18,6 @@ export const METRICS_MAX_ROWS = 12_000;
 export const METRICS_MAX_POINTS = 240;
 const PRUNE_EVERY_MS = 3_600_000;
 const BUSY_TIMEOUT_MS = 200;
-const MAX_SQLITE_SCAN_ENTRIES = 512;
-const MAX_TOP_SQLITE_FILES = 5;
 const MAX_REST_VENUES = 16;
 
 export const METRICS_RANGES = Object.freeze({
@@ -67,14 +67,16 @@ export interface MetricsSampleInput {
   wsReconnectTotal: number;
   wsLiveVenues: number | null;
   wsTotalVenues: number | null;
-  sqliteTotalBytes: number;
-  sqliteTop: readonly { name: string; bytes: number }[];
+  sqliteTotalBytes: number | null;
+  sqliteTop: readonly SqliteFileSize[];
+  sqliteFiles?: readonly SqliteFileSize[];
 }
 
 export interface MetricsPoint {
   ts: number;
   cpuPct: number | null;
   memUsedPct: number | null;
+  memAvailBytes: number | null;
   diskUsedPct: number | null;
   execRssBytes: number | null;
   execHeapBytes: number | null;
@@ -91,12 +93,12 @@ export interface MetricsPoint {
   wsReconnects: number;
   wsLiveVenues: number | null;
   wsTotalVenues: number | null;
-  sqliteTotalBytes: number;
+  sqliteTotalBytes: number | null;
 }
 
 export interface MetricsTrendAlert {
   id: string;
-  metric: 'rss' | 'sqlite' | 'loop_delay' | 'rate_limit' | 'ws_reconnect';
+  metric: 'rss' | 'host_memory' | 'sqlite' | 'loop_delay' | 'rate_limit' | 'ws_reconnect';
   severity: 'warn' | 'critical';
   title: string;
   detail: string;
@@ -117,8 +119,11 @@ export interface MetricsHistoryView {
   points: MetricsPoint[];
   latest: {
     ts: number;
-    sqliteTotalBytes: number;
-    sqliteTop: { name: string; bytes: number }[];
+    memAvailBytes: number | null;
+    memUsedPct: number | null;
+    sqliteTotalBytes: number | null;
+    sqliteTop: SqliteFileSize[];
+    sqliteByFile: ReturnType<typeof compareSqliteFiles>;
     restByVenue: { venue: string; r429: number; r403: number; errors: number }[];
   } | null;
   summary: {
@@ -162,8 +167,7 @@ interface StoredRow {
   wsReconnectTotal: number;
   wsLiveVenues: number | null;
   wsTotalVenues: number | null;
-  sqliteTotalBytes: number;
-  sqliteTopJson: string | null;
+  sqliteTotalBytes: number | null;
 }
 
 const KNOWN_VENUES = [
@@ -183,17 +187,10 @@ const KNOWN_VENUES = [
 ] as const;
 
 const SAFE_VENUE_RE = /^[a-z0-9_-]{1,24}$/;
-const SAFE_SQLITE_NAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
 
 function cleanVenue(raw: string): string {
   const lowered = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '');
   return SAFE_VENUE_RE.test(lowered) ? lowered : 'other';
-}
-
-function cleanSqliteName(raw: string): string | null {
-  const base = basename(raw);
-  if (!SAFE_SQLITE_NAME_RE.test(base)) return null;
-  return base;
 }
 
 function numOrNull(value: unknown): number | null {
@@ -282,42 +279,6 @@ export function createRestTelemetryTracker() {
 }
 export type RestTelemetryTracker = ReturnType<typeof createRestTelemetryTracker>;
 
-/** Scans dataDir non-recursively for SQLite database files (folding -wal/-shm into each base .sqlite). */
-export async function scanSqliteFootprint(dataDir: string): Promise<{ totalBytes: number; top: { name: string; bytes: number }[] }> {
-  try {
-    const entries = await readdir(dataDir, { withFileTypes: true });
-    const totals = new Map<string, number>();
-    let totalBytes = 0;
-    let scanned = 0;
-    for (const entry of entries) {
-      if (scanned >= MAX_SQLITE_SCAN_ENTRIES) break;
-      if (!entry.isFile()) continue;
-      const name = entry.name;
-      const match = /^(.+\.sqlite)(?:-(?:wal|shm))?$/i.exec(name);
-      if (!match?.[1]) continue;
-      scanned += 1;
-      const baseName = cleanSqliteName(match[1]);
-      if (!baseName) continue;
-      try {
-        const info = await stat(join(dataDir, name));
-        if (!info.isFile()) continue;
-        const size = Math.max(0, info.size);
-        totalBytes += size;
-        totals.set(baseName, (totals.get(baseName) ?? 0) + size);
-      } catch {
-        /* transient -wal/-shm file disappeared mid-scan */
-      }
-    }
-    const top = [...totals.entries()]
-      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
-      .slice(0, MAX_TOP_SQLITE_FILES)
-      .map(([name, bytes]) => ({ name, bytes }));
-    return { totalBytes, top };
-  } catch {
-    return { totalBytes: 0, top: [] };
-  }
-}
-
 const MiB = 1024 * 1024;
 const RSS_WARN: Record<'executor' | 'market' | 'dex', number> = {
   executor: 320 * MiB,
@@ -329,6 +290,11 @@ const RSS_CRIT: Record<'executor' | 'market' | 'dex', number> = {
   market: 450 * MiB,
   dex: 560 * MiB,
 };
+const HOST_LOW_BYTES = 512 * MiB;
+const HOST_CRIT_BYTES = 256 * MiB;
+const HOST_LOW_PCT = 10;
+const HOST_LOW_PCT_CAP = 2048 * MiB;
+const MEMORY_MIN_SAMPLES = 3;
 const LOOP_WARN_MS = 50;
 const LOOP_CRIT_MS = 120;
 const SQLITE_GROWTH_WARN_BYTES = 128 * MiB;
@@ -344,6 +310,70 @@ function tailMedian(values: readonly number[]): number | null {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+function memoryPressure(p: MetricsPoint): 'critical' | 'low' | 'ample' | 'unknown' {
+  const bytes = p.memAvailBytes;
+  if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return 'unknown';
+  if (bytes <= HOST_CRIT_BYTES) return 'critical';
+  if (bytes <= HOST_LOW_BYTES) return 'low';
+  if (bytes > HOST_LOW_PCT_CAP) return 'ample';
+  if (p.memUsedPct === null || !Number.isFinite(p.memUsedPct)) return 'unknown';
+  return p.memUsedPct >= 100 - HOST_LOW_PCT ? 'low' : 'ample';
+}
+
+function memoryAlerts(tail: readonly MetricsPoint[]): MetricsTrendAlert[] {
+  const alerts: MetricsTrendAlert[] = [];
+  const samples = tail.map(point => ({ point, pressure: memoryPressure(point) }));
+  const low = samples.filter(s => s.pressure === 'critical' || s.pressure === 'low');
+  if (low.length >= MEMORY_MIN_SAMPLES) {
+    const severe = low.filter(s => s.pressure === 'critical');
+    const critical = severe.length >= MEMORY_MIN_SAMPLES;
+    const hits = critical ? severe : low;
+    const available = tailMedian(hits.map(s => s.point.memAvailBytes!))!;
+    const relative = hits.some(s => s.point.memAvailBytes! > HOST_LOW_BYTES);
+    const threshold = critical ? HOST_CRIT_BYTES : relative ? HOST_LOW_PCT_CAP : HOST_LOW_BYTES;
+    const rule = relative ? '可用 ≤ 512 MiB 或可用 ≤ 10% 且 ≤ 2 GiB' : `可用 ≤ ${threshold / MiB} MiB`;
+    alerts.push({
+      id: 'host-memory', metric: 'host_memory', severity: critical ? 'critical' : 'warn',
+      title: critical ? '服务器可用内存严重不足' : '服务器可用内存偏低',
+      detail: `近 5 分钟有 ${hits.length} 次触发（${rule}），这些样本中位 ${(available / MiB).toFixed(1)} MiB`,
+      value: Math.round(available), threshold,
+    });
+  }
+
+  const checkRss = (key: 'executor' | 'market' | 'dex', label: string, pick: (p: MetricsPoint) => number | null) => {
+    // Match RSS and host pressure on the same raw sample. Missing host data cannot lower a warning.
+    const elevated = samples.flatMap(({ point, pressure }) => {
+      const rss = pick(point);
+      if (rss === null || rss < RSS_WARN[key] || (pressure === 'ample' && rss < RSS_CRIT[key])) return [];
+      return [{ rss, pressure }];
+    });
+    if (elevated.length < MEMORY_MIN_SAMPLES) return;
+    const severe = elevated.filter(s => s.rss >= RSS_CRIT[key] && s.pressure !== 'ample');
+    const critical = severe.length >= MEMORY_MIN_SAMPLES;
+    const hits = critical ? severe : elevated;
+    const med = tailMedian(hits.map(s => s.rss))!;
+    const unknown = hits.filter(s => s.pressure === 'unknown').length;
+    const ample = hits.filter(s => s.pressure === 'ample').length;
+    const tight = hits.length - unknown - ample;
+    const threshold = critical || ample === hits.length ? RSS_CRIT[key] : RSS_WARN[key];
+    const evidence = [
+      ample ? `${ample} 次余量充足，按警告提示` : '',
+      tight ? `${tight} 次服务器余量偏低` : '',
+      unknown ? `${unknown} 次可用内存信息不足，按 RSS 判定` : '',
+    ].filter(Boolean);
+    alerts.push({
+      id: `rss-${key}`, metric: 'rss', severity: critical ? 'critical' : 'warn',
+      title: `${label} RSS ${critical ? '持续高水位' : '偏高'}`,
+      detail: `近 5 分钟有 ${hits.length} 次达到 ${threshold / MiB} MiB，中位 ${(med / MiB).toFixed(1)} MiB，${evidence.join('，')}`,
+      value: Math.round(med), threshold,
+    });
+  };
+  checkRss('executor', '执行器', p => p.execRssBytes);
+  checkRss('market', '行情服务', p => p.marketRssBytes);
+  checkRss('dex', 'DEX 价差', p => p.dexRssBytes);
+  return alerts;
 }
 
 const RECENT_METRICS_WINDOW_MS = 5 * 60_000;
@@ -367,37 +397,7 @@ export function computeMetricsAlerts(
   const recent10m = points.filter(p => p.ts >= anchorTs - RECENT_WS_WINDOW_MS && p.ts <= anchorTs);
   const wsTail = recent10m.length > 10 ? recent10m.slice(recent10m.length - 10) : recent10m;
 
-  const checkRss = (key: 'executor' | 'market' | 'dex', label: string, pick: (p: MetricsPoint) => number | null) => {
-    const vals = tail.map(pick).filter((v): v is number => v !== null);
-    if (!vals.length) return;
-    const med = tailMedian(vals)!;
-    const sustainedWarn = vals.length >= 3 ? vals.filter(v => v >= RSS_WARN[key]).length >= 3 : med >= RSS_WARN[key];
-    const sustainedCrit = vals.length >= 3 ? vals.filter(v => v >= RSS_CRIT[key]).length >= 3 : med >= RSS_CRIT[key];
-    if (sustainedCrit) {
-      alerts.push({
-        id: `rss-${key}`,
-        metric: 'rss',
-        severity: 'critical',
-        title: `${label} 内存 RSS 持续高水位`,
-        detail: `近 5 分钟中位 ${(med / MiB).toFixed(1)} MiB，已超过 ${(RSS_CRIT[key] / MiB).toFixed(0)} MiB 危险阈值`,
-        value: Math.round(med),
-        threshold: RSS_CRIT[key],
-      });
-    } else if (sustainedWarn) {
-      alerts.push({
-        id: `rss-${key}`,
-        metric: 'rss',
-        severity: 'warn',
-        title: `${label} 内存 RSS 偏高`,
-        detail: `近 5 分钟中位 ${(med / MiB).toFixed(1)} MiB，持续高于 ${(RSS_WARN[key] / MiB).toFixed(0)} MiB 警戒线`,
-        value: Math.round(med),
-        threshold: RSS_WARN[key],
-      });
-    }
-  };
-  checkRss('executor', '执行器', p => p.execRssBytes);
-  checkRss('market', '行情服务', p => p.marketRssBytes);
-  checkRss('dex', 'DEX 价差', p => p.dexRssBytes);
+  alerts.push(...memoryAlerts(tail));
 
   const checkLoop = (key: 'executor' | 'market' | 'dex', label: string, pick: (p: MetricsPoint) => number | null) => {
     const vals = tail.map(pick).filter((v): v is number => v !== null);
@@ -435,28 +435,29 @@ export function computeMetricsAlerts(
 
   const firstSqlite = points[0]!.sqliteTotalBytes;
   const lastSqlite = points[points.length - 1]!.sqliteTotalBytes;
-  const sqliteGrowth = points.length >= 2 ? lastSqlite - firstSqlite : 0;
-  const sqliteGrowthPct = firstSqlite > 0 ? sqliteGrowth / firstSqlite : 0;
-  if (lastSqlite >= SQLITE_TOTAL_CRIT_BYTES || sqliteGrowth >= SQLITE_GROWTH_CRIT_BYTES) {
+  if (lastSqlite !== null && lastSqlite >= SQLITE_TOTAL_CRIT_BYTES) {
     alerts.push({
-      id: 'sqlite-growth',
-      metric: 'sqlite',
-      severity: 'critical',
-      title: 'SQLite 数据体积异常增长',
-      detail: `当前总计 ${(lastSqlite / MiB).toFixed(1)} MiB，区间净增 ${(sqliteGrowth / MiB).toFixed(1)} MiB`,
-      value: sqliteGrowth >= SQLITE_GROWTH_CRIT_BYTES ? sqliteGrowth : lastSqlite,
-      threshold: sqliteGrowth >= SQLITE_GROWTH_CRIT_BYTES ? SQLITE_GROWTH_CRIT_BYTES : SQLITE_TOTAL_CRIT_BYTES,
+      id: 'sqlite-total', metric: 'sqlite', severity: 'critical',
+      title: 'SQLite 总占用达到容量阈值',
+      detail: `最近采样总计 ${(lastSqlite / MiB).toFixed(1)} MiB，容量阈值 ${SQLITE_TOTAL_CRIT_BYTES / MiB} MiB（含 WAL 和 SHM）`,
+      value: lastSqlite, threshold: SQLITE_TOTAL_CRIT_BYTES,
     });
-  } else if (sqliteGrowth >= SQLITE_GROWTH_WARN_BYTES || (sqliteGrowth >= 32 * MiB && sqliteGrowthPct >= 0.3)) {
-    alerts.push({
-      id: 'sqlite-growth',
-      metric: 'sqlite',
-      severity: 'warn',
-      title: 'SQLite 体积增长较快',
-      detail: `当前总计 ${(lastSqlite / MiB).toFixed(1)} MiB，区间净增 ${(sqliteGrowth / MiB).toFixed(1)} MiB`,
-      value: sqliteGrowth,
-      threshold: SQLITE_GROWTH_WARN_BYTES,
-    });
+  }
+  if (points.length >= 2 && firstSqlite !== null && lastSqlite !== null) {
+    const growth = lastSqlite - firstSqlite;
+    const relative = firstSqlite > 0 && growth >= 32 * MiB && growth / firstSqlite >= 0.3;
+    if (growth >= SQLITE_GROWTH_WARN_BYTES || relative) {
+      const critical = growth >= SQLITE_GROWTH_CRIT_BYTES;
+      const threshold = critical ? SQLITE_GROWTH_CRIT_BYTES : growth >= SQLITE_GROWTH_WARN_BYTES
+        ? SQLITE_GROWTH_WARN_BYTES : Math.max(32 * MiB, Math.ceil(firstSqlite * 0.3));
+      const pct = firstSqlite > 0 ? `（+${(100 * growth / firstSqlite).toFixed(1)}%）` : '';
+      alerts.push({
+        id: 'sqlite-growth', metric: 'sqlite', severity: critical ? 'critical' : 'warn',
+        title: critical ? 'SQLite 区间增长过快' : 'SQLite 区间增长较快',
+        detail: `区间净增 ${(growth / MiB).toFixed(1)} MiB${pct}，可在分库统计中查看来源`,
+        value: growth, threshold,
+      });
+    }
   }
 
   const recent429 = tail.reduce((s, p) => s + p.rest429, 0);
@@ -554,8 +555,7 @@ function toStoredRow(raw: Record<string, unknown>): StoredRow {
     wsReconnectTotal: intOrZero(raw.ws_reconnect_total),
     wsLiveVenues: numOrNull(raw.ws_live_venues),
     wsTotalVenues: numOrNull(raw.ws_total_venues),
-    sqliteTotalBytes: intOrZero(raw.sqlite_total_bytes),
-    sqliteTopJson: typeof raw.sqlite_top_json === 'string' ? raw.sqlite_top_json : null,
+    sqliteTotalBytes: numOrNull(raw.sqlite_total_bytes),
   };
 }
 
@@ -564,6 +564,7 @@ function toPoint(row: StoredRow): MetricsPoint {
     ts: row.ts,
     cpuPct: round1(row.cpuPct),
     memUsedPct: round1(row.memUsedPct),
+    memAvailBytes: row.memAvailBytes,
     diskUsedPct: round1(row.diskUsedPct),
     execRssBytes: row.execRssBytes,
     execHeapBytes: row.execHeapBytes,
@@ -602,6 +603,7 @@ function downsamplePoints(rows: readonly StoredRow[], from: number, to: number):
     prev.ts = Math.max(prev.ts, row.ts);
     prev.cpuPct = round1(maxNullable(prev.cpuPct, row.cpuPct));
     prev.memUsedPct = round1(maxNullable(prev.memUsedPct, row.memUsedPct));
+    if (row.memAvailBytes !== null) prev.memAvailBytes = Math.min(prev.memAvailBytes ?? Infinity, row.memAvailBytes);
     prev.diskUsedPct = round1(maxNullable(prev.diskUsedPct, row.diskUsedPct));
     prev.execRssBytes = maxNullable(prev.execRssBytes, row.execRssBytes);
     prev.execHeapBytes = maxNullable(prev.execHeapBytes, row.execHeapBytes);
@@ -618,32 +620,12 @@ function downsamplePoints(rows: readonly StoredRow[], from: number, to: number):
     prev.wsReconnects += row.wsReconnectDelta;
     prev.wsLiveVenues = row.wsLiveVenues ?? prev.wsLiveVenues;
     prev.wsTotalVenues = row.wsTotalVenues ?? prev.wsTotalVenues;
-    prev.sqliteTotalBytes = Math.max(prev.sqliteTotalBytes, row.sqliteTotalBytes);
+    prev.sqliteTotalBytes = maxNullable(prev.sqliteTotalBytes, row.sqliteTotalBytes);
   }
   return {
     points: [...buckets.entries()].sort((a, b) => a[0] - b[0]).map(([, pt]) => pt),
     bucketMs,
   };
-}
-
-function parseSqliteTop(raw: string | null): { name: string; bytes: number }[] {
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const out: { name: string; bytes: number }[] = [];
-    for (const item of parsed) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as { name?: unknown; bytes?: unknown };
-      const name = typeof rec.name === 'string' ? cleanSqliteName(rec.name) : null;
-      const bytes = typeof rec.bytes === 'number' && Number.isFinite(rec.bytes) && rec.bytes >= 0 ? Math.trunc(rec.bytes) : null;
-      if (name && bytes !== null) out.push({ name, bytes });
-      if (out.length >= MAX_TOP_SQLITE_FILES) break;
-    }
-    return out;
-  } catch {
-    return [];
-  }
 }
 
 function aggregateRestByVenue(rows: readonly StoredRow[]): { venue: string; r429: number; r403: number; errors: number }[] {
@@ -782,7 +764,19 @@ export function openMetricsHistory({
       rest_429_delta = excluded.rest_429_delta, rest_403_delta = excluded.rest_403_delta, rest_error_delta = excluded.rest_error_delta, rest_by_venue_json = excluded.rest_by_venue_json,
       ws_reconnect_delta = excluded.ws_reconnect_delta, ws_reconnect_total = excluded.ws_reconnect_total, ws_live_venues = excluded.ws_live_venues, ws_total_venues = excluded.ws_total_venues,
       sqlite_total_bytes = excluded.sqlite_total_bytes, sqlite_top_json = excluded.sqlite_top_json`);
-  const selectRangeStmt: StatementSync = db.prepare(`SELECT * FROM metrics_samples WHERE ts >= ? AND ts <= ? ORDER BY ts ASC LIMIT ?`);
+  // Keep large inventories out of the seven-day read. Zero with no inventory is a failed scan
+  // (including older samplers). A successful empty directory is encoded as [] instead.
+  const selectRangeStmt = db.prepare(`SELECT
+      ts, cpu_pct, mem_used_pct, mem_avail_bytes, disk_used_pct,
+      exec_rss_bytes, exec_heap_bytes, exec_loop_p99_ms,
+      market_rss_bytes, market_heap_bytes, market_loop_p99_ms,
+      dex_rss_bytes, dex_heap_bytes, dex_loop_p99_ms,
+      rest_429_delta, rest_403_delta, rest_error_delta, rest_by_venue_json,
+      ws_reconnect_delta, ws_reconnect_total, ws_live_venues, ws_total_venues,
+      CASE WHEN sqlite_total_bytes = 0 AND sqlite_top_json IS NULL THEN NULL ELSE sqlite_total_bytes END AS sqlite_total_bytes
+    FROM metrics_samples WHERE ts >= ? AND ts <= ? ORDER BY ts ASC LIMIT ?`);
+  const selectFiles = db.prepare('SELECT sqlite_top_json FROM metrics_samples WHERE ts = ?');
+  const readFiles = (row: StoredRow) => sqliteSnapshot(row.ts, row.sqliteTotalBytes, selectFiles.get(row.ts)?.sqlite_top_json);
   const deleteExpiredStmt: StatementSync = db.prepare('DELETE FROM metrics_samples WHERE ts < ?');
   const countStmt: StatementSync = db.prepare('SELECT COUNT(*) AS n FROM metrics_samples');
   const deleteOverflowStmt: StatementSync = db.prepare('DELETE FROM metrics_samples WHERE ts IN (SELECT ts FROM metrics_samples ORDER BY ts ASC LIMIT ?)');
@@ -806,10 +800,6 @@ export function openMetricsHistory({
   function record(sample: MetricsSampleInput): boolean {
     if (closed) return false;
     const ts = typeof sample.ts === 'number' && Number.isFinite(sample.ts) && sample.ts >= 0 ? Math.trunc(sample.ts) : now();
-    const safeTop = sample.sqliteTop
-      .slice(0, MAX_TOP_SQLITE_FILES)
-      .map(item => ({ name: cleanSqliteName(item.name), bytes: Math.max(0, Math.trunc(item.bytes)) }))
-      .filter((item): item is { name: string; bytes: number } => item.name !== null);
     const cleanRest: Record<string, VenueRestCounts> = {};
     if (sample.restByVenue) {
       let count = 0;
@@ -826,7 +816,7 @@ export function openMetricsHistory({
       }
     }
     const restJson = Object.keys(cleanRest).length ? JSON.stringify(cleanRest) : null;
-    const topJson = safeTop.length ? JSON.stringify(safeTop) : null;
+    const topJson = sample.sqliteTotalBytes === null ? null : encodeSqliteFiles(sample.sqliteFiles ?? sample.sqliteTop);
     try {
       managed.withImmediateTransaction(() => {
         upsertStmt.run(
@@ -911,9 +901,10 @@ export function openMetricsHistory({
         totalWsReconnects += row.wsReconnectDelta;
       }
 
-      const sqliteGrowthBytes = firstRow && lastRow && stored.length >= 2
-        ? lastRow.sqliteTotalBytes - firstRow.sqliteTotalBytes
-        : null;
+      const first = firstRow && readFiles(firstRow);
+      const last = lastRow === firstRow ? first : lastRow && readFiles(lastRow);
+      const sqliteGrowthBytes = first && last && first.ts !== last.ts && first.total !== null && last.total !== null
+        ? last.total - first.total : null;
 
       return {
         available: true,
@@ -926,10 +917,13 @@ export function openMetricsHistory({
         retentionMs: METRICS_RETENTION_MS,
         bucketMs,
         points,
-        latest: lastRow ? {
+        latest: lastRow && first && last ? {
           ts: lastRow.ts,
+          memAvailBytes: lastRow.memAvailBytes,
+          memUsedPct: lastRow.memUsedPct,
           sqliteTotalBytes: lastRow.sqliteTotalBytes,
-          sqliteTop: parseSqliteTop(lastRow.sqliteTopJson),
+          sqliteTop: last.files.slice(0, 5),
+          sqliteByFile: compareSqliteFiles(first, last),
           restByVenue: aggregateRestByVenue(stored),
         } : null,
         summary: {
@@ -992,10 +986,12 @@ export function createMetricsSampler(history: MetricsHistory, sources: MetricsCo
   const now = sources.now ?? Date.now;
 
   async function sampleOnce(): Promise<MetricsSampleInput> {
-    const [host, sqlite] = await Promise.all([
+    const [hostRead, sqlite] = await Promise.all([
       sources.readHost().catch(() => null),
       scanSqliteFootprint(sources.dataDir),
     ]);
+    const ts = now();
+    const host = hostRead && hostRead.generatedAt <= ts && ts - hostRead.generatedAt < METRICS_SAMPLE_MS ? hostRead : null;
     const market = sources.readMarketProcess?.() ?? null;
     const dex = sources.readDexProcess?.() ?? null;
     const perp = sources.readPerpetual?.() ?? null;
@@ -1022,7 +1018,7 @@ export function createMetricsSampler(history: MetricsHistory, sources: MetricsCo
       : null;
 
     const snapshot: MetricsSampleInput = {
-      ts: now(),
+      ts,
       cpuPct: host?.cpu.usagePercent ?? null,
       memUsedPct: host?.memory.usedPercent ?? null,
       memAvailBytes: host?.memory.availableBytes ?? null,
@@ -1046,6 +1042,7 @@ export function createMetricsSampler(history: MetricsHistory, sources: MetricsCo
       wsTotalVenues,
       sqliteTotalBytes: sqlite.totalBytes,
       sqliteTop: sqlite.top,
+      sqliteFiles: sqlite.files,
     };
     history.record(snapshot);
     return snapshot;

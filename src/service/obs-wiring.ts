@@ -7,7 +7,7 @@ import { dexLogs } from '../dex/ipc.ts';
 import type { HostStatus } from '../host-status.ts';
 import { marketLogs } from '../market/ipc.ts';
 import type { PerpetualStatusView } from '../monitor/perpetual.ts';
-import type { HealthWatch } from './health-watch.ts';
+import type { HealthWatch, ProcessHealth } from './health-watch.ts';
 import {
   createLogAggregator,
   projectReadTokenLogs,
@@ -86,12 +86,19 @@ export function createObservabilityWiring({
     log(`时序指标历史库无法打开，趋势图不可用（监控与交易照常）：${metricsError}`);
   }
 
+  // Failed probes can retain a previous process snapshot for diagnostics. Never resample it as live.
+  function freshProcess(probe: ProcessHealth | null | undefined) {
+    if (!probe?.ok || probe.checkedAt === null) return null;
+    const age = now() - probe.checkedAt;
+    return age >= 0 && age < METRICS_SAMPLE_MS ? probe.process : null;
+  }
+
   const sampler = metricsHistory
     ? createMetricsSampler(metricsHistory, {
         dataDir,
         readHost,
-        readMarketProcess: () => health.view().market?.process ?? null,
-        readDexProcess: () => health.view().dex?.process ?? null,
+        readMarketProcess: () => freshProcess(health.view().market),
+        readDexProcess: () => freshProcess(health.view().dex),
         readPerpetual: perpetual,
         restTracker,
         now,

@@ -1,0 +1,97 @@
+import { readdir, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+
+const MAX_SCAN_ENTRIES = 512;
+const SAFE_NAME = /^[A-Za-z0-9._-]{1,120}$/;
+const isDatabase = (name: unknown): name is string =>
+  typeof name === 'string' && SAFE_NAME.test(name) && /\.sqlite$/i.test(name);
+
+export interface SqliteFileSize {
+  name: string;
+  bytes: number;
+}
+
+const bySize = (a: SqliteFileSize, b: SqliteFileSize) =>
+  b.bytes - a.bytes || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
+/** A partial scan must never become a zero baseline or a spurious jump after recovery. */
+export async function scanSqliteFootprint(dataDir: string) {
+  const unavailable = { totalBytes: null, files: [], top: [] };
+  try {
+    const entries = await readdir(dataDir, { withFileTypes: true });
+    const totals = new Map<string, number>();
+    let totalBytes = 0;
+    let scanned = 0;
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const base = entry.name.replace(/-(wal|shm)$/i, '');
+      if (!isDatabase(base)) continue;
+      if (++scanned > MAX_SCAN_ENTRIES) return unavailable;
+      const info = await stat(join(dataDir, entry.name));
+      if (!info.isFile()) return unavailable;
+      totalBytes += info.size;
+      totals.set(base, (totals.get(base) ?? 0) + info.size);
+    }
+    const files = [...totals].map(([name, bytes]) => ({ name, bytes })).sort(bySize);
+    return { totalBytes, files, top: files.slice(0, 5) };
+  } catch {
+    // Includes a WAL disappearing between readdir and stat. Other metrics still get sampled.
+    return unavailable;
+  }
+}
+
+function validFiles(items: readonly unknown[]): SqliteFileSize[] {
+  const files: SqliteFileSize[] = [];
+  const seen = new Set<string>();
+  for (const item of items.slice(0, MAX_SCAN_ENTRIES)) {
+    if (!item || typeof item !== 'object') continue;
+    const { name, bytes } = item as Partial<SqliteFileSize>;
+    if (!isDatabase(name) || seen.has(name) || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) continue;
+    seen.add(name);
+    files.push({ name, bytes });
+  }
+  return files.sort(bySize);
+}
+
+/** Keep the existing array layout so older readers can still take the first five entries. */
+export function encodeSqliteFiles(files: readonly SqliteFileSize[]): string {
+  return JSON.stringify(validFiles(files));
+}
+
+export function sqliteSnapshot(ts: number, total: number | null, raw: unknown) {
+  let files: SqliteFileSize[] = [];
+  let complete = false;
+  if (total !== null && typeof raw === 'string') {
+    try {
+      const items: unknown = JSON.parse(raw);
+      if (Array.isArray(items)) {
+        files = validFiles(items);
+        // Legacy rows only included the largest five. Omitted bytes cannot be attributed.
+        complete = files.length === items.length && files.reduce((sum, file) => sum + file.bytes, 0) === total;
+      }
+    } catch { /* malformed historical inventory, keep the independent total */ }
+  }
+  return { ts, total, files, complete };
+}
+
+type Snapshot = ReturnType<typeof sqliteSnapshot>;
+
+export function compareSqliteFiles(first: Snapshot, last: Snapshot) {
+  const start = new Map(first.files.map(f => [f.name, f.bytes]));
+  const end = new Map(last.files.map(f => [f.name, f.bytes]));
+  const names = new Set([...start.keys(), ...end.keys()]);
+  const rows = [...names].map(name => {
+    const startBytes = start.get(name) ?? (first.complete ? 0 : null);
+    const endBytes = end.get(name) ?? (last.complete ? 0 : null);
+    const growthBytes = first.ts !== last.ts && startBytes !== null && endBytes !== null
+      ? endBytes - startBytes : null;
+    return { name, startBytes, endBytes, growthBytes };
+  });
+  return {
+    from: first.ts,
+    to: last.ts,
+    coverage: first.total === null || last.total === null ? 'unavailable' as const
+      : first.complete && last.complete ? 'complete' as const : 'partial' as const,
+    rows,
+  };
+}

@@ -45,7 +45,7 @@ import {
 } from '../src/service/metrics-history.ts';
 import { createObservabilityWiring } from '../src/service/obs-wiring.ts';
 import { createServiceLog } from '../src/service/service-log.ts';
-import { buildChartGeometry, metricsHistoryPath } from '../web/src/operations/metrics-trend-model.ts';
+import { buildChartGeometry, formatSignedMib, memorySeries, metricsHistoryPath } from '../web/src/operations/metrics-trend-model.ts';
 import {
   buildLogsUrl,
   buildTraceTimeline,
@@ -151,6 +151,8 @@ test('时序指标：采样落盘、SQLite PRAGMA 护栏、7 天裁剪与降采�
     assert.equal(view.points[0]!.wsLiveVenues, 1);
     assert.equal(view.points[0]!.wsTotalVenues, 1);
     assert.ok(view.latest);
+    assert.equal(view.latest.memAvailBytes, 5 * 1024 * MiB);
+    assert.equal(view.points[0]?.marketHeapBytes, 50 * MiB);
     // executor-live.sqlite (120k + 30k wal) 应合并展示且仅返回文件名，不含路径
     const topExec = view.latest.sqliteTop.find(f => f.name === 'executor-live.sqlite');
     assert.equal(topExec?.bytes, 150_000);
@@ -174,7 +176,7 @@ test('时序指标：采样落盘、SQLite PRAGMA 护栏、7 天裁剪与降采�
         memAvailBytes: 4 * 1024 * MiB,
         diskUsedPct: 45,
         execRssBytes: i === 200 ? 310 * MiB : 150 * MiB,
-        execHeapBytes: 70 * MiB,
+        execHeapBytes: (i === 201 ? 140 : 70) * MiB,
         execLoopP99Ms: i === 200 ? 88 : 10,
         marketRssBytes: null,
         marketHeapBytes: null,
@@ -197,10 +199,11 @@ test('时序指标：采样落盘、SQLite PRAGMA 护栏、7 天裁剪与降采�
     assert.ok(downsampled.points.length <= METRICS_MAX_POINTS);
     assert.equal(downsampled.summary.totalRest429, 400);
     assert.ok(downsampled.points.some(pt => pt.execRssBytes === 310 * MiB), '降采样须保留 RSS 峰值');
+    assert.ok(downsampled.points.some(pt => pt.execHeapBytes === 140 * MiB), 'JS 堆单独保峰');
     assert.ok(downsampled.points.some(pt => pt.execLoopP99Ms === 88), '降采样须保留事件循环 p99 峰值');
 
     const footprint = await scanSqliteFootprint(dir);
-    assert.ok(footprint.totalBytes >= 195_000);
+    assert.ok(footprint.totalBytes !== null && footprint.totalBytes >= 195_000);
     assert.ok(footprint.top.every(item => !item.name.includes('/') && !item.name.includes('\\')));
   } finally {
     history.close();
@@ -208,11 +211,12 @@ test('时序指标：采样落盘、SQLite PRAGMA 护栏、7 天裁剪与降采�
   }
 });
 
-test('时序指标：趋势预警识别高水位 RSS、SQLite 急增、事件循环 p99 偏高、429/403 突增与 WS 重连风暴', () => {
-  const healthy: MetricsPoint[] = Array.from({ length: 6 }, (_, i) => ({
+function healthyPoints(): MetricsPoint[] {
+  return Array.from({ length: 6 }, (_, i) => ({
     ts: START + i * 60_000,
     cpuPct: 12,
     memUsedPct: 35,
+    memAvailBytes: 3000 * MiB,
     diskUsedPct: 40,
     execRssBytes: 180 * MiB,
     execHeapBytes: 70 * MiB,
@@ -231,10 +235,16 @@ test('时序指标：趋势预警识别高水位 RSS、SQLite 急增、事件循
     wsTotalVenues: 11,
     sqliteTotalBytes: 40 * MiB + i * MiB,
   }));
+}
+
+test('时序指标：趋势预警识别高水位 RSS、SQLite 急增、事件循环 p99 偏高、429/403 突增与 WS 重连风暴', () => {
+  const healthy = healthyPoints();
   assert.deepEqual(computeMetricsAlerts(healthy), []);
 
   const degraded: MetricsPoint[] = healthy.map((pt, i) => ({
     ...pt,
+    memAvailBytes: 400 * MiB,
+    memUsedPct: 95,
     execRssBytes: 460 * MiB,
     marketLoopP99Ms: 135,
     rest429: i >= 3 ? 6 : 0,
@@ -249,6 +259,158 @@ test('时序指标：趋势预警识别高水位 RSS、SQLite 急增、事件循
   assert.equal(byMetric.get('rate_limit')?.severity, 'critical');
   assert.equal(byMetric.get('ws_reconnect')?.severity, 'critical');
   assert.equal(byMetric.get('sqlite')?.severity, 'critical');
+});
+
+test('内存预警只使用同点余量和 RSS，区分余量充足、相对紧张、未知与短暂尖峰', () => {
+  const high = healthyPoints().map(p => ({ ...p, execRssBytes: 581 * MiB, marketRssBytes: 448 * MiB, dexRssBytes: 560 * MiB }));
+  const levels = (points: MetricsPoint[]) => computeMetricsAlerts(points).map(a => [a.id, a.severity]);
+  assert.deepEqual(levels(high), [['rss-executor', 'warn'], ['rss-dex', 'warn']]);
+  const low = high.map(p => ({ ...p, memAvailBytes: 512 * MiB, memUsedPct: 94 }));
+  assert.deepEqual(levels(low), [
+    ['host-memory', 'warn'], ['rss-executor', 'critical'], ['rss-market', 'warn'], ['rss-dex', 'critical'],
+  ]);
+  assert.deepEqual(levels(high.map(p => ({ ...p, memAvailBytes: 1024 * MiB, memUsedPct: 90 }))), levels(low));
+  assert.deepEqual(levels(high.map(p => ({ ...p, memAvailBytes: 3072 * MiB, memUsedPct: 93 }))), levels(high));
+  assert.deepEqual(levels(healthyPoints().map(p => ({ ...p, memAvailBytes: 256 * MiB }))), [['host-memory', 'critical']]);
+  assert.deepEqual(levels(low.slice(0, 2)), [], '两个点不宣称持续超线');
+  assert.deepEqual(levels(low.map((p, i) => i < 3 ? { ...p, execRssBytes: 0, marketRssBytes: 0, dexRssBytes: 0 } : high[i]!)), levels(high));
+  const unknown = computeMetricsAlerts(high.map(p => ({ ...p, memAvailBytes: null })));
+  assert.equal(unknown[0]?.severity, 'critical');
+  assert.match(unknown[0]!.detail, /可用内存信息不足/);
+  assert.deepEqual(levels(high.map(p => ({ ...p, memAvailBytes: 600 * MiB, memUsedPct: null }))), levels(high.map(p => ({ ...p, memAvailBytes: null }))));
+  assert.deepEqual(computeMetricsAlerts(low, { recentAnchorTs: START + 11 * 60_000 }), []);
+});
+
+test('SQLite 总量与增长独立触发，缺测不计作 0', () => {
+  const points = healthyPoints();
+  const alerts = (start: number | null, end: number | null) => computeMetricsAlerts([
+    { ...points[0]!, sqliteTotalBytes: start === null ? null : Math.round(start * MiB) },
+    { ...points[1]!, sqliteTotalBytes: end === null ? null : Math.round(end * MiB) },
+  ]).map(a => [a.id, a.severity, a.threshold / MiB]);
+  const total = ['sqlite-total', 'critical', 2048];
+  assert.deepEqual(alerts(2716.3, 2800.4), [total]);
+  assert.deepEqual(alerts(2800, 2800), [total]);
+  assert.deepEqual(alerts(3000, 2048), [total]);
+  assert.deepEqual(alerts(1536, 2048), [total, ['sqlite-growth', 'critical', 512]]);
+  assert.deepEqual(alerts(1920, 2048), [total, ['sqlite-growth', 'warn', 128]]);
+  assert.deepEqual(alerts(100, 132), [['sqlite-growth', 'warn', 32]]);
+  assert.deepEqual(alerts(200, 260), [['sqlite-growth', 'warn', 60]]);
+  assert.deepEqual(alerts(200, 259), []);
+  assert.deepEqual(alerts(100, null), []);
+  assert.deepEqual(alerts(null, 1000), []);
+  assert.deepEqual(alerts(null, 2100), [total]);
+});
+
+test('SQLite 分库按真实首尾计算，覆盖前五之外、合并 WAL/SHM、增减、旧榜单和失败恢复', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-metrics-files-'));
+  const dataDir = join(dir, 'files');
+  const file = join(dir, METRICS_HISTORY_FILE);
+  let now = START;
+  const history = openMetricsHistory({ file, now: () => now, log() {} });
+  const db = new DatabaseSync(file);
+  t.after(() => { db.close(); history.close(); rmSync(dir, { recursive: true, force: true }); });
+  const sampler = createMetricsSampler(history, {
+    dataDir, readHost: async () => makeHostStatus(now), restTracker: createRestTelemetryTracker(), now: () => now,
+  });
+  mkdirSync(dataDir);
+  for (let i = 0; i < 5; i++) writeFileSync(join(dataDir, `big${i}.sqlite`), Buffer.alloc(10_000));
+  const put = (name: string, bytes: number) => writeFileSync(join(dataDir, name), Buffer.alloc(bytes));
+  put('small.sqlite', 100);
+  put('small.sqlite-wal', 30);
+  put('small.sqlite-shm', 20);
+  put('removed.sqlite', 2000);
+  await sampler.sampleOnce();
+  const query = () => history.query({ range: '1h' });
+  assert.equal(query().latest!.sqliteByFile.rows.length, 7);
+  assert.ok(query().latest!.sqliteByFile.rows.every(f => f.growthBytes === null));
+  const raw = db.prepare('SELECT sqlite_top_json FROM metrics_samples WHERE ts = ?').get(START)!;
+  const saved = JSON.parse(String(raw.sqlite_top_json));
+  assert.equal(saved.length, 7);
+  assert.deepEqual(saved.slice(0, 5), query().latest!.sqliteTop, '旧版仍能按原格式取前五');
+  now += 60_000;
+  put('small.sqlite-wal', 9900);
+  await sampler.sampleOnce();
+  now += 60_000;
+  put('small.sqlite-wal', 430);
+  put('big1.sqlite', 9000);
+  put('new.sqlite', 200);
+  rmSync(join(dataDir, 'removed.sqlite'));
+  await sampler.sampleOnce();
+  const view = query();
+  const report = view.latest!.sqliteByFile;
+  assert.equal(report.from, START);
+  assert.equal(report.to, now);
+  assert.equal(report.coverage, 'complete');
+  assert.equal(view.latest!.sqliteTop.length, 5);
+  const row = (name: string) => report.rows.find(f => f.name === name);
+  assert.deepEqual(row('small.sqlite'), { name: 'small.sqlite', startBytes: 150, endBytes: 550, growthBytes: 400 });
+  assert.equal(row('new.sqlite')?.growthBytes, 200);
+  assert.equal(row('removed.sqlite')?.growthBytes, -2000);
+  assert.equal(row('big1.sqlite')?.growthBytes, -1000);
+  assert.equal(report.rows.reduce((n, f) => n + f.growthBytes!, 0), view.summary.sqliteGrowthBytes);
+
+  const replaceFirst = db.prepare('UPDATE metrics_samples SET sqlite_top_json = ? WHERE ts = ?');
+  replaceFirst.run(JSON.stringify(saved.slice(0, 5)), START);
+  const legacy = query().latest!.sqliteByFile;
+  assert.equal(legacy.coverage, 'partial');
+  assert.equal(legacy.rows.find(f => f.name === 'small.sqlite')?.growthBytes, null);
+  assert.equal(legacy.rows.find(f => f.name === 'big1.sqlite')?.growthBytes, -1000);
+  replaceFirst.run(JSON.stringify([{ name: '../private.sqlite', bytes: 9000 }]), START);
+  assert.ok(!JSON.stringify(query()).includes('private.sqlite'));
+  replaceFirst.run('broken', START);
+  assert.ok(query().latest!.sqliteByFile.rows.every(f => f.growthBytes === null));
+  now += 60_000;
+  rmSync(dataDir, { recursive: true });
+  await sampler.sampleOnce();
+  assert.equal(query().latest!.sqliteByFile.coverage, 'unavailable');
+  assert.equal(query().points.at(-1)!.sqliteTotalBytes, null);
+  assert.equal(query().summary.sqliteGrowthBytes, null);
+  now += 60_000;
+  mkdirSync(dataDir);
+  put('recovered.sqlite', 4096);
+  await sampler.sampleOnce();
+  now = START + 3600_000 + 3 * 60_000;
+  assert.equal(query().summary.sqliteGrowthBytes, null, '区间起点为失败扫描，恢复不能报成从零增长');
+  assert.equal(query().latest!.sqliteByFile.rows[0]?.startBytes, null);
+});
+
+test('进程堆与 RSS 对照跳过失败、过期和未来快照，缺口断线', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tp-metrics-fresh-'));
+  let now = START;
+  const probe = { ok: true, checkedAt: START, lastOkAt: START, restarts: 0, error: null, process: { rss: 410 * MiB, heapUsed: 80 * MiB, loopDelayMs: 10 } };
+  const obs = createObservabilityWiring({
+    dataDir, now: () => now, readHost: async () => makeHostStatus(START),
+    health: { view: () => ({ control: null, market: probe, dex: probe, incidents: [] }) }, log() {},
+  });
+  t.after(() => { obs.close(); rmSync(dataDir, { recursive: true, force: true }); });
+  await obs.sampler!.sampleOnce();
+  now += 60_000;
+  await obs.sampler!.sampleOnce();
+  now += 60_000;
+  probe.checkedAt = now;
+  probe.ok = false;
+  await obs.sampler!.sampleOnce();
+  now += 60_000;
+  probe.ok = true;
+  probe.checkedAt = now + 1;
+  await obs.sampler!.sampleOnce();
+  now += 60_000;
+  probe.checkedAt = now;
+  await obs.sampler!.sampleOnce();
+  const view = obs.metricsHistory('1h');
+  assert.equal(view.latest!.memAvailBytes, null);
+  assert.equal(view.latest!.memUsedPct, null);
+  assert.equal(view.points.at(-1)!.execHeapBytes, null);
+  assert.deepEqual(view.points.map(p => p.marketRssBytes), [410 * MiB, null, null, null, 410 * MiB]);
+  assert.deepEqual(view.points.map(p => p.dexHeapBytes), [80 * MiB, null, null, null, 80 * MiB]);
+  const geom = buildChartGeometry(view.points, memorySeries('market'), view.from, view.to, 64);
+  assert.equal(geom.seriesPaths.length, 2);
+  assert.ok(geom.seriesPaths.every(s => /^M[\d.]+ [\d.]+ M[\d.]+ [\d.]+$/.test(s.path)));
+  const gap = buildChartGeometry([view.points[0]!, view.points.at(-1)!], memorySeries('dex'), START - METRICS_RETENTION_MS, now, 64);
+  assert.ok(gap.seriesPaths.every(s => s.path.split('M').length === 3), '7 天视图里仅有两次原始采样时，不得连接缺失的分钟');
+  assert.equal(formatSignedMib(4096), '+4.0 KiB');
+  assert.equal(formatSignedMib(-4096), '-4.0 KiB');
+  assert.equal(formatSignedMib(null), '—');
 });
 
 test('时序指标：坏库降级、写库失败恢复与诊断脱敏不泄露路径', async () => {
@@ -912,8 +1074,8 @@ test('P1-2 长窗口降采样预警口径回归：7d 降采样不得放大低频
         history2.record({
           ts: endTs + m * 60_000,
           cpuPct: 40,
-          memUsedPct: 60,
-          memAvailBytes: 3 * 1024 * MiB,
+          memUsedPct: 94,
+          memAvailBytes: 480 * MiB,
           diskUsedPct: 42,
           execRssBytes: 460 * MiB,
           execHeapBytes: 180 * MiB,

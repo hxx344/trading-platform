@@ -100,9 +100,24 @@ CI 从 `deploy/install.sh` 读取固定 Node，由 `scripts/ci-signal-plan.mjs` 
   - `executor`、`market`、`dex` 进程常驻内存 RSS、堆内存与事件循环 p99 延迟（分别取自本机 `host-status` 与 `health-watch` 探测快照）；
   - 交易所 REST 429/403 限流与错误增量计数（`createRestTelemetryTracker` 监听运行日志与显式计数，按场所枚举聚合，不存原文或 URL）；
   - 永续行情 WS 断线重连增量与在线交易所数（取自 `perpetual.status()`，重启归零时单调保护不出现负增量）；
-  - 数据目录 SQLite 文件总大小与 Top 5 文件大小（异步非递归扫描，将 `-wal`/`-shm` 归并到主 `.sqlite` 文件名下，仅返回纯文件名）。
+  - 数据目录 SQLite 总占用和各库大小。异步只扫目录第一层，将 `-wal` 和 `-shm` 归入同名主库，只返回文件名。
 - **趋势预警与接口**：按原始 1 分钟样本的固定近期窗（RSS / 事件循环 p99 / 429 与 403 取近 5 分钟，永续 WS 重连取近 10 分钟，仅 SQLite 净增长按查询区间首尾计算）生成确定性预警，确保切至 `24h`/`7d` 降采样大窗口时口径一致、不因降采样桶放大导致误报；`GET /api/metrics/history?range=1h|6h|24h|7d` 仅对登录页面会话开放（不在 `READ_TOKEN_ROUTES`，路由再次校验 `access === 'session'`，只读令牌一律 403），图表曲线按最多 240 桶保峰降采样（水位取 `max`、计数增量取 `sum`），防 OOM 且不抹平毛刺。
-- **运行状态页趋势面板（`web/src/MetricsTrendPanel.tsx`、`web/src/metrics-trend.css`）**：嵌入 `#/status` 页，支持 `1h/6h/24h/7d` 切换与 4 张纯响应式 SVG 曲线图（0 外部图表库、0 内联 `style=`、遵守 CSP 与 `tokens.css` 视觉令牌），支持指针悬停与方向键查看各时点读数。
+- **运行状态页趋势面板**位于 `web/src/operations/MetricsTrendPanel.tsx` 和 `web/src/operations/metrics-trend.css`。在 `#/status` 选择 1 小时、6 小时、24 小时或 7 天查看四张 SVG 图。指针、触摸或方向键可以读取图例数值。
+
+#### 内存对照与分库增长（R2，回滚版本 `v0.318.2`）
+
+进程内存图默认显示执行器，可切换至行情、DEX 或全部进程的 RSS。单进程实线为 RSS，虚线为主线程已用 JS 堆，单位 MiB。RSS 覆盖进程内所有线程，两条线的差值也包含其他线程的堆。长区间两条线各自取桶内峰值，峰值时刻可能不同。服务器可用内存卡取最后一次原始采样。面板标出实际采样起止时间、样本数和聚合间隔，最新采样超过两个采样周期时提示延迟。
+
+`src/service/obs-wiring.ts` 和 `src/service/metrics-history.ts` 仅记录成功且时间在最近 60 秒内的主机、行情和 DEX 快照。未来时间或过期读数留空。内存告警只看近 5 分钟末尾最多 5 个原始样本，逐点匹配主机余量和进程 RSS，至少 3 次符合对应条件才触发。
+
+- 可用内存 ≤512 MiB，或可用比例 ≤10% 且可用内存 ≤2 GiB，判为余量偏低。服务器独立告警，≤256 MiB 触发严重告警。
+- 执行器、行情进程的 RSS 警告线和严重线为 320/450 MiB，DEX 为 440/560 MiB。服务器余量偏低时按原线分级，余量充足时仅达到严重线才提示警告。缺少可用内存或无法判断余量时仍按原线分级，并在提示里说明。
+
+`src/service/metrics-sqlite.ts` 在原有 `sqlite_top_json` 数组中按大小记录所有支持的库，最多扫描 512 个匹配的常规文件（含 WAL、SHM），主文件名限 120 个字母、数字、点、下划线或连字符。扫描失败或超过上限时本轮 SQLite 指标记为未知，其他进程指标照常写入。查询不批量载入所有清单，只读取实际首尾两次采样的明细，保留旧接口 `latest.sqliteTop` 前五名。
+
+- `latest.sqliteByFile` 按同名库列出起始、最新占用与净增，默认按净增降序，可按最新占用排序。文件清单完整时新库从零计算，消失的库末值为零。旧版仅记录前五名，清单合计小于总量时只比较两端都能确认的值。缺测或只有一次采样时净增显示为“—”。占用含日志文件波动。
+- `sqlite-total` 只看末次总占用，达到 2 GiB 触发严重告警。`sqlite-growth` 只看区间净增，达到 128 MiB 或至少 32 MiB 且增长 ≥30% 时警告，达到 512 MiB 时严重。两项可以同时出现。
+- 无表结构和配置迁移，回滚至 `v0.318.2` 可继续读取、写入原指标库，恢复为每次只保留前五名。观测调整不改变服务启动参数、执行逻辑、巡检通知或登录权限。
 
 ### 7.2 跨四服务日志检索与 Trace 链路串联（`src/core/log-ring.ts`、`src/service/service-log.ts`、`src/service/log-aggregator.ts`、`src/service/obs-wiring.ts`）
 

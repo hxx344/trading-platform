@@ -384,19 +384,22 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let activeWithdraw: ((kind?: WithdrawKind) => void) | undefined;
   let activeEvaluate: (() => void) | undefined;
   let activeClearChase: (() => void) | undefined;
-  let wakeBatchWait: (() => void) | undefined;
+  let wakeStopWait: (() => void) | undefined;
+  let wakeBookWait: (() => void) | undefined;
 
   const batchLost = () => {
     disconnected = true;
     activeWithdraw?.('disconnect');
-    wakeBatchWait?.();
+    wakeStopWait?.();
+    wakeBookWait?.();
   };
 
   let fast: ReturnType<typeof makerState> | undefined;
   if (link) {
     fast = makerState(link, book, initialBase, () => {
       activeFastSignal?.();
-      wakeBatchWait?.();
+      if (fast && !fast.streamHealthy) wakeStopWait?.();
+      wakeBookWait?.();
     }, batchLost);
   }
   const disconnect = fast ? fast.close : await api.subscribe!(book.state.binding!.uid, (data, trade) => {
@@ -410,23 +413,24 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     if (closed) return;
     if (event === 'disconnect') {
       activeClearChase?.();
-      wakeBatchWait?.();
+      wakeBookWait?.();
       return;
     }
     if (event === 'GATE' || event === plan.short) {
       activeEvaluate?.();
-      wakeBatchWait?.();
+      wakeBookWait?.();
     }
   });
 
   rt.stopMaker = () => {
     stopBatch = true;
     activeWithdraw?.('stop');
-    wakeBatchWait?.();
+    wakeStopWait?.();
+    wakeBookWait?.();
   };
 
   async function sleepBatch(ms: number) {
-    if (ms <= 0 || stopBatch || disconnected || rt.stopping() || book.state.job?.status !== 'running') return;
+    if (ms <= 0 || stopBatch || disconnected || rt.stopping() || book.state.job?.status !== 'running' || (fast && !fast.streamHealthy)) return;
     if (!link) {
       await rt.pause(ms);
       return;
@@ -434,13 +438,13 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await new Promise<void>(resolve => {
-        const done = () => { clearTimeout(timer); wakeBatchWait = undefined; resolve(); };
-        wakeBatchWait = done;
+        const done = () => { clearTimeout(timer); wakeStopWait = undefined; resolve(); };
+        wakeStopWait = done;
         timer = setTimeout(done, ms);
       });
     } finally {
       clearTimeout(timer);
-      wakeBatchWait = undefined;
+      wakeStopWait = undefined;
     }
   }
 
@@ -453,13 +457,13 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await new Promise<void>(resolve => {
-        const done = () => { clearTimeout(timer); wakeBatchWait = undefined; resolve(); };
-        wakeBatchWait = done;
+        const done = () => { clearTimeout(timer); wakeBookWait = undefined; resolve(); };
+        wakeBookWait = done;
         timer = setTimeout(done, ms);
       });
     } finally {
       clearTimeout(timer);
-      wakeBatchWait = undefined;
+      wakeBookWait = undefined;
     }
   }
 
@@ -625,11 +629,6 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         return;
       }
       if (decision.action === 'withdraw') {
-        if (decision.reason === 'spread-or-depth' && link?.prices.needsProtection(plan)) {
-          nextTrack = now();
-          wake?.();
-          return;
-        }
         withdraw(decision.reason === 'risk' ? 'risk' : 'adverse');
         return;
       }
@@ -745,7 +744,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               return await Promise.race([early.quote, expiry]);
             } finally { clearTimeout(timer); }
           }
-          const ready = link?.prices.hedge(plan);
+          let ready = link?.prices.hedge(plan);
+          // 深度已不足覆盖整笔待对冲量且保护信息（maxMarket/开仓容量）到达刷新窗时，先刷新最新保护规则再拆单。
+          if (marketHedge && ready && link?.prices.needsProtection(plan)) {
+            const probeQty = marketHedgeSize(ready, plan, delta.toFixed());
+            if (probeQty === '0' || new D(probeQty).lt(delta) || checkMarketHedge(ready, plan, now(), probeQty).length > 0) {
+              const refreshed = await link.prices.read(market, plan).catch(() => undefined);
+              if (more()) return;
+              if (refreshed) ready = link.prices.hedge(plan) ?? refreshed.short;
+            }
+          }
           const readAccount = () => readPositions(observeAccount);
           const reserved = marketHedge && ready && !fast?.account() ? fast?.dispatch() : undefined;
           const snapshot = () => fast ? fast.waitAccount(more).then(a => a || more() ? undefined : readAccount()) : readAccount();
@@ -1118,7 +1126,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     while (true) {
       const continuingBatch = ordersPlaced > 0;
       if (continuingBatch) {
-        if (disconnected || rt.stopping()) {
+        if (disconnected || rt.stopping() || (link && !fast?.streamHealthy)) {
           await settleAccountBeforeExit(false);
           return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
         }
@@ -1150,7 +1158,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         const paceMs = Math.max(minGapWait, windowWait, bounceWait);
         if (paceMs > 0) {
           await sleepBatch(paceMs);
-          if (disconnected || rt.stopping()) {
+          if (disconnected || rt.stopping() || (link && !fast?.streamHealthy)) {
             await settleAccountBeforeExit(false);
             return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
           }
@@ -1173,24 +1181,33 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         }
         fast?.guard();
 
-        const readFreshMarket = async (): Promise<Market> => {
+        const readFreshMarket = async (allowRest = true): Promise<{ snapshot: Market | undefined; usedRest: boolean }> => {
           if (link) {
-            if (link.prices.needsProtection(plan)) return link.prices.read(market, plan);
-            const snap = link.prices.snapshot(plan, 750);
-            if (snap) return snap;
-            return link.prices.read(market, plan);
+            if (!link.prices.needsProtection(plan)) {
+              const snap = link.prices.snapshot(plan, 750);
+              if (snap) return { snapshot: snap, usedRest: false };
+            }
+            if (!allowRest) return { snapshot: undefined, usedRest: false };
+            return { snapshot: await link.prices.read(market, plan), usedRest: true };
           }
-          return market.read(plan.short, true);
+          if (!allowRest) return { snapshot: undefined, usedRest: false };
+          return { snapshot: await market.read(plan.short, true), usedRest: true };
         };
 
-        let snapshot = await readFreshMarket();
+        let fetchedMarket = await readFreshMarket(true);
+        let snapshot = fetchedMarket.snapshot!;
+        let lastWaitMarketRestAt = fetchedMarket.usedRest ? now() : 0;
+        let lastWaitAccountRestAt = reusedBase ? 0 : now();
         let priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
         // 若复用的基线在有挂单冻结 IM 时采样导致假保证金不足，补 1 次 REST 核实无挂单可用额。
         if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase) {
           const fresh = await readIdleAccount(book.state.owned);
           reusedBase = false;
           account = fast.restrict(fresh.a);
-          snapshot = await readFreshMarket();
+          lastWaitAccountRestAt = now();
+          fetchedMarket = await readFreshMarket(true);
+          snapshot = fetchedMarket.snapshot!;
+          if (fetchedMarket.usedRest) lastWaitMarketRestAt = now();
           priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
         }
 
@@ -1201,27 +1218,37 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             s.job!.message = label + ' 等待盘口深度或价差恢复后自动重挂（' + waitReason + '）';
             s.job!.updatedAt = now();
           });
-          while (priced.kind === 'wait-market' && now() < waitUntil && !stopBatch && !disconnected && !rt.stopping() && book.state.job?.status === 'running') {
-            await waitBookEvent(500);
-            if (stopBatch || disconnected || rt.stopping() || book.state.job?.status !== 'running') break;
+          while (priced.kind === 'wait-market' && now() < waitUntil && !stopBatch && !disconnected && !rt.stopping() &&
+              book.state.job?.status === 'running' && (!link || fast?.streamHealthy)) {
+            await waitBookEvent(Math.min(500, Math.max(1, waitUntil - now())));
+            if (stopBatch || disconnected || rt.stopping() || book.state.job?.status !== 'running' || (link && !fast?.streamHealthy)) break;
             fast?.guard();
-            if (!fast?.canReuseBase(now(), MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
+            const t = now();
+            if (fast?.canReuseBase(t, MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
+              account = fast.currentBase();
+            } else if (!link || t - lastWaitAccountRestAt >= 500) {
               const fresh = await readIdleAccount(book.state.owned);
               reusedBase = false;
               account = fast?.restrict(fresh.a) ?? fresh.a;
-            } else {
-              account = fast.currentBase();
+              lastWaitAccountRestAt = now();
+            } else if (t - account.at >= 6000) {
+              continue;
             }
-            snapshot = await readFreshMarket();
+            const allowMarketRest = !link || now() - lastWaitMarketRestAt >= 500;
+            const nextMarket = await readFreshMarket(allowMarketRest);
+            if (!nextMarket.snapshot) continue;
+            if (nextMarket.usedRest) lastWaitMarketRestAt = now();
+            snapshot = nextMarket.snapshot;
             priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
-            if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase) {
+            if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase && (!link || now() - lastWaitAccountRestAt >= 500)) {
               const fresh = await readIdleAccount(book.state.owned);
               reusedBase = false;
               account = fast.restrict(fresh.a);
+              lastWaitAccountRestAt = now();
               priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
             }
           }
-          if (disconnected || rt.stopping()) {
+          if (disconnected || rt.stopping() || (link && !fast?.streamHealthy)) {
             await settleAccountBeforeExit(false);
             return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
           }
@@ -1279,14 +1306,24 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             throw error;
           }
           const currentAccount = fast ? fast.restrict(readyAccount) : readyAccount;
+          const t = now();
+          if (currentAccount.at > t) {
+            const msg = '账户现场时钟异常，已暂停';
+            guardState.cause = { kind: 'pause', message: msg };
+            throw new PauseMaker(msg);
+          }
+          if (t >= readyPricing.expiresAt || t - currentAccount.at >= 6000) {
+            guardState.cause = { kind: 'reprice' };
+            throw new PauseMaker(label + ' 报价或账户快照已过期');
+          }
           try {
-            requireOwned(book.state, currentAccount, now());
+            requireOwned(book.state, currentAccount, t);
           } catch (error) {
             guardState.cause = { kind: 'conflict', error };
             throw error;
           }
           try {
-            requirePlan(book.state, currentAccount, plan, now(), book.state.job!.done, job.startOwned ?? '0');
+            requirePlan(book.state, currentAccount, plan, t, book.state.job!.done, job.startOwned ?? '0');
           } catch (error) {
             const msg = error instanceof ContractError ? error.message : '账户或计划状态已变化，已暂停';
             guardState.cause = { kind: 'pause', message: msg };
@@ -1304,7 +1341,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             throw new PauseMaker('挂单前盘口已更新，已暂停');
           }
           if (fast && readyRevision !== undefined && fast.revision !== readyRevision) {
-            const recheck = priceMakerOrder(readySnapshot, plan, now(), currentAccount, book.state.job!.done, job.startOwned ?? '0', readyBatchLeft);
+            const recheck = priceMakerOrder(readySnapshot, plan, t, currentAccount, book.state.job!.done, job.startOwned ?? '0', readyBatchLeft);
             if (recheck.kind === 'error') {
               guardState.cause = { kind: 'pause', message: recheck.error };
               throw new PauseMaker(recheck.error);
@@ -1319,10 +1356,6 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             const msg = label + ' 发送条件失效';
             guardState.cause = { kind: 'pause', message: msg };
             throw new PauseMaker(msg);
-          }
-          if (now() >= readyPricing.expiresAt) {
-            guardState.cause = { kind: 'reprice' };
-            throw new PauseMaker(label + ' 发送条件失效');
           }
         };
       }

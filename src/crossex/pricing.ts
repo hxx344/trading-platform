@@ -552,9 +552,11 @@ export type MakerDecision =
   | { action: 'chase'; targetPrice: string; shortEstimate: string };
 
 function classifyHedgeErrors(errors: string[]): MakerWithdrawReason {
-  if (errors.some(e => e.includes('深度'))) return 'spread-or-depth';
-  if (errors.some(e => e.includes('过期') || e.includes('缺失'))) return 'stale';
-  return 'risk';
+  const isDepth = (e: string) => e === '原保护价内对冲深度不足' || e === '对冲盘口深度不足以覆盖市价对冲';
+  const isStale = (e: string) => e.includes('过期') || e.includes('缺失') || e === '对冲盘口或标记价无效';
+  if (errors.some(e => !isDepth(e) && !isStale(e))) return 'risk';
+  if (errors.some(isStale)) return 'stale';
+  return 'spread-or-depth';
 }
 
 // 账户已核对归属且只移除了本张挂单。remaining 包括未对冲的增量，故 Gate 只需检查尚未成交部分。
@@ -587,7 +589,7 @@ export function evaluateMaker(market: Market, plan: Plan, now: number, account: 
   let hedgeAccount = account;
   if (opening) {
     const errors: string[] = [];
-    if (held.plus(outstanding).gt(prior.plus(plan.qty)) || !new D(account.leverage.GATE).eq(plan.gateLeverage)
+    if (account.openBlocked || held.plus(outstanding).gt(prior.plus(plan.qty)) || !new D(account.leverage.GATE).eq(plan.gateLeverage)
         || !margin(gate, makerPrice, plan, account, outstanding, errors, prior) || errors.length) {
       return withdraw('risk');
     }
@@ -856,6 +858,18 @@ export function checkHedge(market: Market | Quote, plan: Plan, now: number, qty:
 
 // A reservation cannot satisfy requireOwned or settle a batch.
 export type MarketHedgeRisk = Pick<Account, 'openBlocked' | 'leverage' | 'positions' | 'risks' | 'positionMaxLeverage' | 'available'>;
+
+export function makerOrderIM(qty: string, price: string, leverage: string): string {
+  return orderIM(new D(qty).times(price), new D(leverage)).toFixed();
+}
+
+export function makerFilledGateCost(gate: Quote, plan: Plan, account: Account, price: string, filledQty: string): string | null {
+  if (plan.action === 'close') return '0';
+  if (gate.venue !== 'GATE' || !gate.rule || !gate.mark) return null;
+  const shares = new D(filledQty), held = new D(account.positions.GATE), leverage = new D(account.leverage.GATE);
+  const tiers = account.risks.GATE ?? gate.rule.tiers;
+  return requiredForLeg(gate, new D(price), shares, held, leverage, tiers, plan.feeBps)?.toFixed() ?? null;
+}
 
 export function makerReservation(gate: Quote, plan: Plan, account: Account, limit: string, remaining: string) {
   if (plan.action === 'close') return '0';

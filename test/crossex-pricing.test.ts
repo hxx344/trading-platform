@@ -1322,3 +1322,50 @@ test('priceMakerOrder 批内剩余量、尾片防残、深度等待与硬风控�
   assert.equal(marginAndBlocked.kind, 'error');
   assert.equal(Boolean(marginAndBlocked.marginOnly), false);
 });
+
+test('evaluateMaker 并发深度不足与硬风控时优先归类为 risk，不被 spread-or-depth 掩盖', async () => {
+  const { feed, now, account } = source();
+  const bn = await feed.read('BINANCE', true);
+  bn.gate.bids = [['9.98', '1000']];
+  bn.gate.asks = [['10.05', '1000']];
+  bn.gate.bid = '9.98';
+  bn.gate.ask = '10.05';
+  bn.short.bids = [['10', '1000']];
+  bn.short.asks = [['10.02', '1000']];
+  bn.short.bid = '10';
+  bn.short.ask = '10.02';
+
+  const openPlan: Plan = { ...maker, mode: 'maker', action: 'open', qty: '10', slice: '10', spreadBps: '10', slippageBps: '20' };
+  const p0 = pricePlan(bn, openPlan, now, account);
+  assert.deepEqual(p0.errors, []);
+  const resting = p0.gateLimit!;
+
+  // 深度刚好覆盖挂单（10 股），但可用保证金不足 -> risk
+  const lowMargin = evaluateMaker(bn, openPlan, now, { ...account, available: '1' }, resting, null, '10');
+  assert.equal(lowMargin.action, 'withdraw');
+  assert.equal(lowMargin.reason, 'risk');
+
+  // 模拟空腿深度略薄同时触发硬风控（例如市价单 maxMarket 缩紧到 5 且保证金不足）-> 必须归类为 risk
+  bn.short.rule!.maxMarket = '5';
+  const bothRiskAndDepth = evaluateMaker(bn, openPlan, now, { ...account, available: '1' }, resting, null, '10');
+  assert.equal(bothRiskAndDepth.action, 'withdraw');
+  assert.equal(bothRiskAndDepth.reason, 'risk');
+
+  // OKX 限价对冲同样验证：空腿保护价内深度不足与保证金不足并发 -> 必须归类为 risk
+  const ok = await feed.read('OKX', true);
+  ok.gate.bids = [['9.98', '1000']];
+  ok.gate.asks = [['10.05', '1000']];
+  ok.gate.bid = '9.98';
+  ok.gate.ask = '10.05';
+  ok.short.bids = [['10', '1000']];
+  ok.short.asks = [['10.02', '1000']];
+  ok.short.bid = '10';
+  ok.short.ask = '10.02';
+  const okPlan: Plan = { ...openPlan, short: 'OKX', shortLeverage: '12' };
+  const ok0 = pricePlan(ok, okPlan, now, account);
+  assert.deepEqual(ok0.errors, []);
+  // originalLimit 设为 10.01 高于当前空腿买一 10.00，使 checkHedge 同时产生「原保护价内对冲深度不足」与「对冲腿可用保证金不足」
+  const okDepthPlusRisk = evaluateMaker(ok, okPlan, now, { ...account, available: '1' }, ok0.gateLimit!, '10.01', '10');
+  assert.equal(okDepthPlusRisk.action, 'withdraw');
+  assert.equal(okDepthPlusRisk.reason, 'risk');
+});

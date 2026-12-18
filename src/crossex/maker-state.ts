@@ -3,7 +3,7 @@ import { capturePush, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
 import type { Market, Quote } from './market.ts';
-import { makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
+import { makerFilledGateCost, makerOrderIM, makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
 import type { PrivatePush } from './private-stream.ts';
 import { usesMarketHedge, type Account, type CrossExClient, type Intent, type Order, type Venue } from './types.ts';
 
@@ -111,26 +111,30 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   };
   const waiters = new Set<() => void>();
   let funds: Margin | undefined, streamDisabled = false, orderDisabled = false, external = false, revision = 0;
+  let orderStartRevision = 0;
   let gateAt = 0, shortAt = 0;
   // Positive proof must agree with the latest REST baseline. Restrictions have
   // their own source clock: a poll must neither erase them nor renew their TTL.
   const recent = (t: number) => Number.isSafeInteger(t) && t > 0 && t <= Date.now() + 1000 && Date.now() - t < 6000;
   const fresh = (t: number) => recent(t) && t >= base.at - 1000;
   type Limit = Venue | 'available';
-  const limits = new Map<Limit, { newest: number; values: Map<number, string> }>();
+  const limits = new Map<Limit, { newest: number; values: Map<number, { value: string; rev: number }> }>();
   const available = () => link.ws.alive && !streamDisabled && !orderDisabled;
   function observeLimit(key: Limit, at: number, value: string, accept: () => void) {
     if (!recent(at)) throw new Error();
     const prior = limits.get(key);
-    const values = prior?.values ?? new Map<number, string>();
+    const values = prior?.values ?? new Map<number, { value: string; rev: number }>();
     // Record a possible veto first. Only a strictly newer, fully accepted
     // snapshot on a healthy stream can retire the previous restrictions.
-    values.set(at, D.min(value, values.get(at) ?? value).toFixed());
+    const existing = values.get(at);
+    const nextValue = existing ? D.min(value, existing.value).toFixed() : value;
+    const nextRev = existing && new D(existing.value).lte(value) ? existing.rev : revision;
+    values.set(at, { value: nextValue, rev: nextRev });
     limits.set(key, { newest: Math.max(at, prior?.newest ?? 0), values });
     accept();
     if (prior && at > prior.newest && available()) {
       values.clear();
-      values.set(at, value);
+      values.set(at, { value, rev: revision });
     }
   }
   function invalidate(permanent = false) {
@@ -377,10 +381,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     if (blockedByRead) return { ...a, openBlocked: '专户保证金、杠杆或专属档位已变化' };
     let availableAmt = D.min(a.available, readLimit ?? a.available);
     for (const [key, samples] of limits) {
-      for (const [at, value] of samples.values) {
+      for (const [at, entry] of samples.values) {
         if (!recent(at)) continue;
-        if (key === 'available') availableAmt = D.min(availableAmt, value);
-        else if (new D(value).lt(a.leverage[key])) return { ...a, openBlocked: '推送的实时杠杆上限不足' };
+        if (key === 'available') availableAmt = D.min(availableAmt, entry.value);
+        else if (new D(entry.value).lt(a.leverage[key])) return { ...a, openBlocked: '推送的实时杠杆上限不足' };
       }
     }
     return { ...a, available: availableAmt.toFixed() };
@@ -410,6 +414,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   function beginOrder(maker: Intent, nextBasis: Market, freshBase?: Account, before?: number) {
     if (freshBase) resetBase(freshBase, false, before);
     currentMaker = maker;
+    orderStartRevision = revision;
     initial = base;
     startDone = book.state.job!.done;
     basis = nextBasis;
@@ -448,11 +453,58 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const wsAcc = account();
     if (wsAcc) return restrict(wsAcc);
     if (base.at > now || now - base.at >= 6000) return undefined;
-    const r = restrict(base);
-    const avail = !closing && debits.length > baseDebitCount
-      ? debits.slice(baseDebitCount).reduce((n, d) => n.minus(d.cost), new D(r.available)).toFixed()
-      : r.available;
-    return { ...r, positions: { ...book.state.owned }, available: avail, openOrders: [] };
+    if (closing) return { ...base, positions: { ...book.state.owned }, openOrders: [] };
+    if (blockedByRead) {
+      return { ...base, positions: { ...book.state.owned }, openOrders: [], openBlocked: '专户保证金、杠杆或专属档位已变化' };
+    }
+    // 当基线采集时本张挂单尚未冻结（!baseHasOpenOrder），须扣除未成交挂单 IM 及已成交腿占用，
+    // 确保传入 evaluateMaker 时与交易所已冻结挂单 IM 的口径严格一致，既不虚增也不双扣。
+    let gateDeduct = new D(0);
+    let okxFilledDeduct = new D(0);
+    if (!baseHasOpenOrder) {
+      const filled = new D(book.state.job!.makerFilled ?? '0');
+      const unfilled = D.max(0, new D(currentMaker.qty).minus(filled));
+      const unfilledIM = unfilled.gt(0) ? new D(makerOrderIM(unfilled.toFixed(), currentMaker.price, base.leverage.GATE)) : new D(0);
+      let filledGate = new D(0);
+      if (filled.gt(0)) {
+        const cost = basis ? makerFilledGateCost(basis.gate, plan, initial, currentMaker.price, filled.toFixed()) : null;
+        if (cost === null) {
+          return { ...base, positions: { ...book.state.owned }, openOrders: [], openBlocked: '无法核实挂单已成交保证金占用' };
+        }
+        filledGate = new D(cost);
+        if (!direct) {
+          const shortPx = basis?.short.bid ?? currentMaker.price;
+          okxFilledDeduct = new D(makerOrderIM(filled.toFixed(), shortPx, base.leverage[plan.short]));
+        }
+      }
+      gateDeduct = unfilledIM.plus(filledGate);
+    }
+    let avail = new D(base.available).minus(gateDeduct).minus(okxFilledDeduct);
+    if (debits.length > baseDebitCount) {
+      avail = debits.slice(baseDebitCount).reduce((n, d) => n.minus(d.cost), avail);
+    }
+    if (readLimit !== undefined) avail = D.min(avail, readLimit);
+    let openBlocked = base.openBlocked;
+    for (const [key, samples] of limits) {
+      for (const [at, entry] of samples.values) {
+        if (!recent(at)) continue;
+        if (key === 'available') {
+          const sample = !baseHasOpenOrder && entry.rev < orderStartRevision
+            ? new D(entry.value).minus(gateDeduct).minus(okxFilledDeduct)
+            : new D(entry.value);
+          avail = D.min(avail, sample);
+        } else if (new D(entry.value).lt(base.leverage[key])) {
+          openBlocked = '推送的实时杠杆上限不足';
+        }
+      }
+    }
+    return {
+      ...base,
+      positions: { ...book.state.owned },
+      available: D.max(0, avail).toFixed(),
+      openBlocked,
+      openOrders: [],
+    };
   }
   async function wait<T>(read: () => T | undefined, ms: number, superseded?: () => boolean) {
     const now = read();
@@ -472,6 +524,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     beginOrder, endOrder, resetBase, canReuseBase, trackingAccount, available,
     currentBase: () => restrict(base),
     get hasOpenOrderBase() { return baseHasOpenOrder; },
+    get streamHealthy() { return link.ws.alive && !streamDisabled; },
     get debitCount() { return debits.length; },
     audit(a: Account) {
       if (closing) return;
@@ -486,10 +539,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (cost === null) { reserved = null; blockedByRead = true; return; }
       debits.push({ at: result.at, cost });
       const caps = limits.get('available')?.values;
-      if (caps) for (const [at, value] of caps) {
+      if (caps) for (const [at, entry] of caps) {
         // Only a newer balance seen after the fill can include this debit.
         if (at > result.at && assetRevision > fillRevision && at === funds?.at) continue;
-        caps.set(at, new D(value).minus(cost).toFixed());
+        caps.set(at, { value: new D(entry.value).minus(cost).toFixed(), rev: entry.rev });
       }
       if (q.mark && lowShort) lowShort = D.min(q.mark, lowShort).toFixed();
       if (readLimit !== undefined) readLimit = new D(readLimit).minus(cost).toFixed();

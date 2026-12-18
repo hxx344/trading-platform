@@ -2032,6 +2032,315 @@ test('CrossEx WS sub-order pre-send book tick seamlessly reprices in-batch and g
   }
 });
 
+test('CrossEx WS tight margin 0-2s deducts unfrozen Gate orderIM: 0ms risk cancel on mark jump & chase downgrade to hold', async t => {
+  // 1. 路径 A：挂单前 available=21.5（扣掉 Gate orderIM≈10.15 后真实剩余≈11.35）；0-2s 内空腿 mark 跳至 10.8 需≈18.9，
+  //    处于 (11.35, 21.5) 区间：若不扣冻结 IM 会误判 hold；修正后必须 0ms 立即撤单并暂停
+  {
+    const f = await exchange(t);
+    f.flags.margin = '21.5';
+    f.flags.asset = '21.5';
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.01';
+    let jumpAt = 0, cancelAt = 0;
+    f.hooks.onCancelSend = at => { if (jumpAt && !cancelAt) cancelAt = at; };
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      setTimeout(() => {
+        jumpAt = performance.now();
+        f.prices.push({ event: 'update', channel: 'mark_price', time_ms: Date.now(), result: { s: symbol('BINANCE'), mp: '10.8' } });
+      }, 20);
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', spreadBps: '10', slippageBps: '5', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'paused', s.job?.message);
+    assert.ok(cancelAt > 0 && cancelAt - jumpAt < 150, `expected 0ms risk cancel, got ${cancelAt - jumpAt}ms`);
+    assert.equal(f.flags.cancels, 1);
+  }
+  // 2. 路径 B：available=21.0（扣掉 orderIM≈10.15 后≈10.85），t=320ms 空腿买一抬至 10.20 使追价增量需求≈12.43 ∈ (10.85, 21.0)；
+  //    必须安全降级为 hold 不撤安全挂单，并在随后成交完成
+  {
+    const f = await exchange(t);
+    f.flags.margin = '21.0';
+    f.flags.asset = '21.0';
+    f.flags.gateAsk = '10.30';
+    f.flags.shortBid = '10.01';
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      setTimeout(() => {
+        f.flags.shortBid = '10.20';
+        f.publish('BINANCE');
+      }, 320);
+      setTimeout(() => {
+        assert.equal(f.flags.cancels, 0, 'tight-margin chase should downgrade to hold instead of cancelling');
+        f.fill(o, o.qty);
+      }, 600);
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', spreadBps: '10', slippageBps: '5', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(f.flags.cancels, 0);
+    assert.equal(f.orders.filter(o => o.exchange_type === 'GATE').length, 1);
+  }
+});
+
+test('CrossEx WS high-frequency public WS pushes do not short-circuit sleepBatch 250ms repost throttle', async t => {
+  const f = await exchange(t);
+  f.flags.gateAsk = '10.10';
+  f.flags.shortBid = '10.05';
+  const gateSendTimes: number[] = [];
+  f.hooks.onPlaceSend = (payload, at) => {
+    if (payload.symbol.startsWith('GATE_')) gateSendTimes.push(at);
+  };
+  let flood: ReturnType<typeof setInterval> | undefined;
+  t.after(() => { if (flood) clearInterval(flood); });
+  let gateCount = 0;
+  f.flags.onMaker = o => {
+    gateCount++;
+    if (gateCount === 1) {
+      f.push('order', o);
+      setTimeout(() => {
+        f.flags.shortBid = '10.01';
+        f.publish('BINANCE');
+        // 撤单后持续每 15ms 推送公网盘口，验证 sleepBatch 不会被行情帧提前唤醒
+        flood = setInterval(() => { f.publish('BINANCE'); f.publish('GATE'); }, 15);
+      }, 20);
+    } else {
+      if (flood) { clearInterval(flood); flood = undefined; }
+      f.fill(o, o.qty);
+    }
+  };
+  await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'completed', s.job?.message);
+  assert.equal(gateSendTimes.length, 2);
+  assert.ok(gateSendTimes[1] - gateSendTimes[0] >= 220, `repost gap was ${gateSendTimes[1] - gateSendTimes[0]}ms (<250ms throttle)`);
+});
+
+test('CrossEx WS spread-or-depth withdraws in 0ms even when needsProtection is true', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  f.flags.gateAsk = '10.10';
+  f.flags.shortBid = '10.05';
+  let dropAt = 0, cancelAt = 0;
+  f.hooks.onCancelSend = at => { if (dropAt && !cancelAt) cancelAt = at; };
+  f.flags.onMaker = o => {
+    f.push('order', o);
+    setTimeout(() => {
+      // 推进时间超过 2500ms 使 needsProtection(plan) 为 true，并拉长后续 REST 账户读取确保撤单未等 REST
+      t.mock.timers.tick(2600);
+      f.hooks.beforeAccount = () => delay(250);
+      f.flags.depth = '0.1';
+      dropAt = performance.now();
+      f.publish('GATE');
+      f.publish('BINANCE');
+      setTimeout(() => {
+        f.flags.depth = '10000';
+        f.publish('BINANCE');
+      }, 120);
+    }, 20);
+  };
+  let filled = false;
+  const origOnMaker = f.flags.onMaker;
+  f.flags.onMaker = o => {
+    if (!filled && f.orders.filter(x => x.exchange_type === 'GATE').length === 1) origOnMaker(o);
+    else { filled = true; f.fill(o, o.qty); }
+  };
+  await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'completed', s.job?.message);
+  assert.ok(cancelAt > 0 && cancelAt - dropAt < 80, `expected 0ms depth withdraw, got ${cancelAt - dropAt}ms`);
+});
+
+test('CrossEx WS waitForRequote throttles REST fallback on single-leg WS flood and exits fast on streamDisabled', async t => {
+  // 1. 单腿高频推送 + 另一腿超过 750ms 未推：waitForRequote 不得产生 REST 风暴，盘口恢复后正常完成
+  {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let restDuringWait = 0;
+    let counting = false;
+    let gateCount = 0;
+    let flood: ReturnType<typeof setInterval> | undefined;
+    t.after(() => { if (flood) clearInterval(flood); });
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        f.push('order', o);
+        setTimeout(() => {
+          f.flags.depth = '0.1';
+          f.publish('BINANCE');
+          // 推进 850ms 让 GATE snapshot 超过 750ms 阈值，同时高频推送 BINANCE（每 20ms 一帧，共 ~12 帧）
+          setTimeout(() => {
+            t.mock.timers.tick(850);
+            const startRest = f.rest.length;
+            counting = true;
+            let ticks = 0;
+            flood = setInterval(() => {
+              ticks++;
+              f.publish('BINANCE');
+              if (ticks >= 10) {
+                clearInterval(flood!);
+                flood = undefined;
+                if (counting) { restDuringWait = f.rest.length - startRest; counting = false; }
+                f.flags.depth = '10000';
+                f.publish('GATE');
+                f.publish('BINANCE');
+              }
+            }, 20);
+          }, 300);
+        }, 20);
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.ok(restDuringWait <= 6, `expected bounded REST calls during single-leg flood, got ${restDuringWait}`);
+  }
+  // 2. waitForRequote 期间私有流遇到非冲突解析失败（streamDisabled=true，socket 未断）：应立即退出暂停，不等 15s
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let disabledAt = 0;
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      setTimeout(() => {
+        f.flags.depth = '0.1';
+        f.publish('BINANCE');
+        setTimeout(() => {
+          disabledAt = performance.now();
+          // 非 USDT 币种触发 margin() 解析失败 -> invalidate(true) 置 streamDisabled=true 但不触发 lost()
+          f.ws.push({ channel: 'asset', event: 'subscribe', time_ms: Date.now(), payload: { ...f.asset(), coin: 'BTC' } });
+        }, 320);
+      }, 20);
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    const exitMs = performance.now() - disabledAt;
+    assert.equal(s.job?.status, 'paused', s.job?.message);
+    assert.ok(disabledAt > 0 && exitMs < 1000, `expected fast exit on streamDisabled, took ${exitMs}ms`);
+  }
+});
+
+test('CrossEx WS nextGuard account snapshot expiry reprices cleanly instead of review', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let l205Calls = 0;
+  let fRef: Awaited<ReturnType<typeof exchange>> | undefined;
+  const f = await exchange(t, undefined, {
+    checkL205: input => {
+      if (!input.reserve) return;
+      l205Calls++;
+      // 子单 #2 临发前推进时钟 6500ms 使 readyAccount.at 过期（无持仓冲突）
+      if (l205Calls === 2 && fRef) {
+        t.mock.timers.tick(6500);
+        fRef.publish('GATE');
+        fRef.publish('BINANCE');
+      }
+      return () => {};
+    },
+  });
+  fRef = f;
+  f.flags.gateAsk = '10.10';
+  f.flags.shortBid = '10.05';
+  let gateCount = 0;
+  f.flags.onMaker = o => {
+    gateCount++;
+    if (gateCount === 1) {
+      f.push('order', o);
+      setTimeout(() => {
+        f.flags.shortBid = '10.01';
+        f.publish('BINANCE');
+      }, 20);
+    } else {
+      f.fill(o, o.qty);
+    }
+  };
+  await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+  const s = await f.tick();
+  assert.notEqual(s.job?.status, 'review', s.job?.message);
+  assert.equal(s.job?.status, 'completed', s.job?.message);
+  assert.equal(gateCount, 2);
+});
+
+test('CrossEx WS in-batch auto-chasing covers OKX IOC short leg and close-direction chasing', async t => {
+  // 1. OKX 限价 IOC 空腿：部分成交对冲后有利追价并完成剩余量
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.01';
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        f.fill(o, '4');
+        setTimeout(() => {
+          f.flags.shortBid = '10.06';
+          f.publish('OKX');
+        }, 340);
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    await f.start({ mode: 'maker', short: 'OKX', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(gateCount, 2);
+    const gateOrders = f.orders.filter(o => o.exchange_type === 'GATE');
+    assert.equal(gateOrders[1].qty, '6');
+    assert.ok(Number(gateOrders[1].price) > Number(gateOrders[0].price));
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '0', OKX: '-10' });
+  }
+  // 2. 平仓方向（action: close）：先建 10 股对冲仓，再平仓批内不利 0ms 撤单 + 有利追价 + 部分成交续追平齐
+  {
+    const f = await exchange(t);
+    await f.start({ mode: 'maker', action: 'open', qty: '10', slice: '10', intervalSec: 60 });
+    const opened = await f.tick();
+    assert.equal(opened.job?.status, 'completed', opened.job?.message);
+    assert.deepEqual(opened.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+
+    f.flags.gateBid = '9.90';
+    f.flags.gateAsk = '9.91';
+    f.flags.shortBid = '9.98';
+    f.flags.shortAsk = '10.00';
+    let closeGateCount = 0;
+    f.flags.onMaker = o => {
+      closeGateCount++;
+      if (closeGateCount === 1) {
+        f.push('order', o);
+        // 平仓不利方向：空腿卖一上涨 -> 0ms 立即撤单
+        setTimeout(() => {
+          f.flags.shortBid = '10.03';
+          f.flags.shortAsk = '10.05';
+          f.publish('BINANCE');
+        }, 20);
+      } else if (closeGateCount === 2) {
+        f.fill(o, '4');
+        // 平仓有利方向：空腿卖一下跌 -> 过 300ms 驻留后追价下移卖单
+        setTimeout(() => {
+          f.flags.shortBid = '9.94';
+          f.flags.shortAsk = '9.96';
+          f.publish('BINANCE');
+        }, 340);
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    await f.start({ mode: 'maker', action: 'close', qty: '10', slice: '10', intervalSec: 60 });
+    const closed = await f.tick();
+    assert.equal(closed.job?.status, 'completed', closed.job?.message);
+    assert.equal(closeGateCount, 3);
+    const closeGates = f.orders.filter(o => o.exchange_type === 'GATE' && o.side === 'SELL');
+    assert.equal(closeGates.length, 3);
+    assert.ok(Number(closeGates[1].price) > Number(closeGates[0].price), 'adverse repost should move sell price higher');
+    assert.ok(Number(closeGates[2].price) < Number(closeGates[1].price), 'favorable close chase should move sell price lower');
+    assert.equal(closeGates[2].qty, '6');
+    assert.deepEqual(closed.owned, { GATE: '0', BINANCE: '0', OKX: '0' });
+  }
+});
+
 if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS auto-chasing adverse cancel & repost latency benchmark', async t => {
   const cancelLatencies: number[] = [], repostLatencies: number[] = [];
   const f = await exchange(t);

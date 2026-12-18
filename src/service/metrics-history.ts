@@ -7,7 +7,7 @@ import { openManagedSqlite } from '../core/sqlite-base.ts';
 import type { HostStatus } from '../host-status.ts';
 import type { PerpetualStatusView } from '../monitor/perpetual.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
-import { compareSqliteFiles, encodeSqliteFiles, scanSqliteFootprint, sqliteSnapshot, type SqliteFileSize } from './metrics-sqlite.ts';
+import { SQLITE_TOP_LIMIT, compareSqliteFiles, encodeSqliteFiles, scanSqliteFootprint, sqliteSnapshot, type SqliteFileSize } from './metrics-sqlite.ts';
 
 export { scanSqliteFootprint };
 
@@ -743,7 +743,16 @@ export function openMetricsHistory({
         ws_total_venues INTEGER,
         sqlite_total_bytes INTEGER NOT NULL DEFAULT 0,
         sqlite_top_json TEXT
-      );`,
+      );
+      CREATE TABLE IF NOT EXISTS metrics_sqlite_extra (
+        ts INTEGER PRIMARY KEY REFERENCES metrics_samples(ts) ON DELETE CASCADE,
+        files_json TEXT NOT NULL
+      );
+      -- Replacing the same timestamp (including from a rolled-back writer) invalidates its old file list.
+      CREATE TRIGGER IF NOT EXISTS metrics_replace_inventory AFTER UPDATE OF sqlite_top_json ON metrics_samples
+      BEGIN
+        DELETE FROM metrics_sqlite_extra WHERE ts = OLD.ts;
+      END;`,
   });
   const db = managed.db;
 
@@ -775,8 +784,13 @@ export function openMetricsHistory({
       ws_reconnect_delta, ws_reconnect_total, ws_live_venues, ws_total_venues,
       CASE WHEN sqlite_total_bytes = 0 AND sqlite_top_json IS NULL THEN NULL ELSE sqlite_total_bytes END AS sqlite_total_bytes
     FROM metrics_samples WHERE ts >= ? AND ts <= ? ORDER BY ts ASC LIMIT ?`);
-  const selectFiles = db.prepare('SELECT sqlite_top_json FROM metrics_samples WHERE ts = ?');
-  const readFiles = (row: StoredRow) => sqliteSnapshot(row.ts, row.sqliteTotalBytes, selectFiles.get(row.ts)?.sqlite_top_json);
+  const insertExtra = db.prepare('INSERT INTO metrics_sqlite_extra (ts, files_json) VALUES (?, ?)');
+  const selectFiles = db.prepare(`SELECT sqlite_top_json, files_json
+    FROM metrics_samples LEFT JOIN metrics_sqlite_extra USING (ts) WHERE ts = ?`);
+  function readFiles(row: StoredRow) {
+    const files = selectFiles.get(row.ts);
+    return sqliteSnapshot(row.ts, row.sqliteTotalBytes, files?.sqlite_top_json, files?.files_json);
+  }
   const deleteExpiredStmt: StatementSync = db.prepare('DELETE FROM metrics_samples WHERE ts < ?');
   const countStmt: StatementSync = db.prepare('SELECT COUNT(*) AS n FROM metrics_samples');
   const deleteOverflowStmt: StatementSync = db.prepare('DELETE FROM metrics_samples WHERE ts IN (SELECT ts FROM metrics_samples ORDER BY ts ASC LIMIT ?)');
@@ -816,7 +830,7 @@ export function openMetricsHistory({
       }
     }
     const restJson = Object.keys(cleanRest).length ? JSON.stringify(cleanRest) : null;
-    const topJson = sample.sqliteTotalBytes === null ? null : encodeSqliteFiles(sample.sqliteFiles ?? sample.sqliteTop);
+    const inventory = sample.sqliteTotalBytes === null ? null : encodeSqliteFiles(sample.sqliteFiles ?? sample.sqliteTop);
     try {
       managed.withImmediateTransaction(() => {
         upsertStmt.run(
@@ -843,8 +857,9 @@ export function openMetricsHistory({
           numOrNull(sample.wsLiveVenues),
           numOrNull(sample.wsTotalVenues),
           intOrZero(sample.sqliteTotalBytes),
-          topJson,
+          inventory?.top ?? null,
         );
+        if (inventory?.extra) insertExtra.run(ts, inventory.extra);
         if (ts < prunedAt || ts - prunedAt >= PRUNE_EVERY_MS) prune(ts);
       });
       if (failingSince !== null) {
@@ -922,7 +937,7 @@ export function openMetricsHistory({
           memAvailBytes: lastRow.memAvailBytes,
           memUsedPct: lastRow.memUsedPct,
           sqliteTotalBytes: lastRow.sqliteTotalBytes,
-          sqliteTop: last.files.slice(0, 5),
+          sqliteTop: last.files.slice(0, SQLITE_TOP_LIMIT),
           sqliteByFile: compareSqliteFiles(first, last),
           restByVenue: aggregateRestByVenue(stored),
         } : null,

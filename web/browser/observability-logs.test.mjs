@@ -12,7 +12,7 @@ import { createLogAggregator } from '../../src/service/log-aggregator.ts';
 import { createServiceLog } from '../../src/service/service-log.ts';
 import { createExecutorServer } from '../../test/executor-http-fixture.ts';
 import { createHarness } from '../../test/harness.ts';
-import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
+import { hidden, json, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
 import { homeViews } from './loading-fixture.mjs';
 
 let browser;
@@ -199,6 +199,42 @@ async function serveSplitControl(t, traceId) {
   }
   return { origin, login };
 }
+
+test('采样跨期、离线与等待恢复响应时不显示当前健康，缺口间的单点可见', async t => {
+  const site = await serveSplitControl(t, 'req-obs-recovery');
+  const page = await openPage(t, browser, site, viewport);
+  await page.clock.install({ time: new Date(NOW - 60_000) });
+  await page.clock.pauseAt(new Date(NOW));
+  const pattern = '**/api/metrics/history*';
+  const fresh = { ...buildMetricsView('24h'), alerts: [] };
+  fresh.points = fresh.points.map((p, i) => i === 7 ? p : { ...p, execHeapBytes: null, execRssBytes: null });
+  await page.route(pattern, route => json(route, { ...fresh, now: NOW + 115_000 }));
+  await page.goto(site.origin + '/#/status');
+  const trend = page.locator('[data-metrics-trend]');
+  const healthy = trend.locator('[data-metrics-healthy]');
+  await healthy.waitFor();
+  await trend.locator('circle[data-isolated="exec-heap"]').waitFor();
+  await trend.locator('circle[data-isolated="exec-rss"]').waitFor();
+  await page.clock.fastForward(10_000);
+  await trend.getByText('采样已延迟，显示历史结果').waitFor();
+  assert.equal(await healthy.count(), 0);
+
+  const restore = async (action, label) => {
+    await action(true);
+    await trend.getByText(label).waitFor();
+    assert.equal(await healthy.count(), 0);
+    const request = await nextRequest(page, pattern);
+    await action(false);
+    const held = await request.taken;
+    await trend.getByText('正在刷新，显示上次结果').waitFor();
+    assert.equal(await healthy.count(), 0);
+    await json(held, fresh);
+    await healthy.waitFor();
+    assert.equal(await trend.getByText(/显示上次结果/).count(), 0);
+  };
+  await restore(value => hidden(page, value), '刷新暂停，显示上次结果');
+  await restore(value => page.context().setOffline(value), '网络离线，显示上次结果');
+});
 
 for (const size of [viewport, mobile]) {
   test(`运行状态时序趋势图与跨四服务日志检索/Trace/导出验收 ${size.width}px`, async t => {

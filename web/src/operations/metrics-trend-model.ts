@@ -169,7 +169,7 @@ export interface ChartGeometry {
   yMax: number;
   yTicks: number[];
   xAxis: { x: number; label: string }[];
-  seriesPaths: { id: string; toneClass: string; path: string; lastPoint: { x: number; y: number } | null }[];
+  seriesPaths: { id: string; toneClass: string; path: string; isolated: { x: number; y: number }[] }[];
   xOf: (ts: number) => number;
   yOf: (val: number) => number;
 }
@@ -225,7 +225,8 @@ export function buildChartGeometry(
   const seriesPaths = series.map(s => {
     const segments: string[] = [];
     let prevTs: number | null = null;
-    let lastPoint: { x: number; y: number } | null = null;
+    const isolated: { x: number; y: number }[] = [];
+    let single: { x: number; y: number } | null = null;
     for (const pt of points) {
       const val = s.valueOf(pt);
       if (val === null || !Number.isFinite(val)) {
@@ -235,11 +236,14 @@ export function buildChartGeometry(
       const x = xOf(pt.ts);
       const y = yOf(val);
       const cmd = prevTs === null || pt.ts - prevTs > gapBreakMs ? 'M' : 'L';
+      // An SVG move without a following line has no ink. Retain it as a separate marker.
+      if (cmd === 'M' && single) isolated.push(single);
+      single = cmd === 'M' ? { x, y } : null;
       segments.push(`${cmd}${x} ${y}`);
       prevTs = pt.ts;
-      lastPoint = { x, y };
     }
-    return { id: s.id, toneClass: s.toneClass, path: segments.join(' '), lastPoint };
+    if (single) isolated.push(single);
+    return { id: s.id, toneClass: s.toneClass, path: segments.join(' '), isolated };
   });
 
   const xAxis = [

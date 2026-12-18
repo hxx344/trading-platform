@@ -2,6 +2,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const MAX_SCAN_ENTRIES = 512;
+export const SQLITE_TOP_LIMIT = 5;
 const SAFE_NAME = /^[A-Za-z0-9._-]{1,120}$/;
 const isDatabase = (name: unknown): name is string =>
   typeof name === 'string' && SAFE_NAME.test(name) && /\.sqlite$/i.test(name);
@@ -33,7 +34,7 @@ export async function scanSqliteFootprint(dataDir: string) {
       totals.set(base, (totals.get(base) ?? 0) + info.size);
     }
     const files = [...totals].map(([name, bytes]) => ({ name, bytes })).sort(bySize);
-    return { totalBytes, files, top: files.slice(0, 5) };
+    return { totalBytes, files, top: files.slice(0, SQLITE_TOP_LIMIT) };
   } catch {
     // Includes a WAL disappearing between readdir and stat. Other metrics still get sampled.
     return unavailable;
@@ -53,18 +54,24 @@ function validFiles(items: readonly unknown[]): SqliteFileSize[] {
   return files.sort(bySize);
 }
 
-/** Keep the existing array layout so older readers can still take the first five entries. */
-export function encodeSqliteFiles(files: readonly SqliteFileSize[]): string {
-  return JSON.stringify(validFiles(files));
+/** Older releases load the entire metrics_samples row for each minute, including the top five. */
+export function encodeSqliteFiles(files: readonly SqliteFileSize[]) {
+  const sorted = validFiles(files);
+  return {
+    top: JSON.stringify(sorted.slice(0, SQLITE_TOP_LIMIT)),
+    extra: sorted.length > SQLITE_TOP_LIMIT ? JSON.stringify(sorted.slice(SQLITE_TOP_LIMIT)) : null,
+  };
 }
 
-export function sqliteSnapshot(ts: number, total: number | null, raw: unknown) {
+export function sqliteSnapshot(ts: number, total: number | null, raw: unknown, extra: unknown) {
   let files: SqliteFileSize[] = [];
   let complete = false;
   if (total !== null && typeof raw === 'string') {
     try {
-      const items: unknown = JSON.parse(raw);
-      if (Array.isArray(items)) {
+      const top: unknown = JSON.parse(raw);
+      const more: unknown = typeof extra === 'string' ? JSON.parse(extra) : [];
+      if (Array.isArray(top) && Array.isArray(more)) {
+        const items = [...top, ...more];
         files = validFiles(items);
         // Legacy rows only included the largest five. Omitted bytes cannot be attributed.
         complete = files.length === items.length && files.reduce((sum, file) => sum + file.bytes, 0) === total;

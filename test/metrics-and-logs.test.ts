@@ -325,8 +325,12 @@ test('SQLite 分库按真实首尾计算，覆盖前五之外、合并 WAL/SHM�
   assert.ok(query().latest!.sqliteByFile.rows.every(f => f.growthBytes === null));
   const raw = db.prepare('SELECT sqlite_top_json FROM metrics_samples WHERE ts = ?').get(START)!;
   const saved = JSON.parse(String(raw.sqlite_top_json));
-  assert.equal(saved.length, 7);
-  assert.deepEqual(saved.slice(0, 5), query().latest!.sqliteTop, '旧版仍能按原格式取前五');
+  assert.equal(saved.length, 5);
+  assert.deepEqual(saved, query().latest!.sqliteTop, '旧版 SELECT * 只读取前五名');
+  const extra = db.prepare('SELECT files_json FROM metrics_sqlite_extra WHERE ts = ?');
+  assert.equal(JSON.parse(String(extra.get(START)!.files_json)).length, 2);
+  await sampler.sampleOnce();
+  assert.equal(query().latest!.sqliteByFile.rows.length, 7, '同一时间重新写入不重复或丢失明细');
   now += 60_000;
   put('small.sqlite-wal', 9900);
   await sampler.sampleOnce();
@@ -350,7 +354,8 @@ test('SQLite 分库按真实首尾计算，覆盖前五之外、合并 WAL/SHM�
   assert.equal(report.rows.reduce((n, f) => n + f.growthBytes!, 0), view.summary.sqliteGrowthBytes);
 
   const replaceFirst = db.prepare('UPDATE metrics_samples SET sqlite_top_json = ? WHERE ts = ?');
-  replaceFirst.run(JSON.stringify(saved.slice(0, 5)), START);
+  replaceFirst.run(JSON.stringify(saved), START);
+  assert.equal(extra.get(START), undefined, '回滚后同一时刻改写旧列使原清单失效');
   const legacy = query().latest!.sqliteByFile;
   assert.equal(legacy.coverage, 'partial');
   assert.equal(legacy.rows.find(f => f.name === 'small.sqlite')?.growthBytes, null);
@@ -372,6 +377,33 @@ test('SQLite 分库按真实首尾计算，覆盖前五之外、合并 WAL/SHM�
   now = START + 3600_000 + 3 * 60_000;
   assert.equal(query().summary.sqliteGrowthBytes, null, '区间起点为失败扫描，恢复不能报成从零增长');
   assert.equal(query().latest!.sqliteByFile.rows[0]?.startBytes, null);
+  assert.ok(extra.get(START + 60_000));
+  history.prune(now + METRICS_RETENTION_MS);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM metrics_sqlite_extra').get()!.n, 0);
+});
+
+test('大量分库明细不进入旧版全量读取的列，附表写入失败时不留下半条采样', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-metrics-extra-'));
+  const file = join(dir, METRICS_HISTORY_FILE);
+  const history = openMetricsHistory({ file, now: () => START, log() {} });
+  const admin = new DatabaseSync(file);
+  t.after(() => { admin.close(); history.close(); rmSync(dir, { recursive: true, force: true }); });
+  const sampler = createMetricsSampler(history, {
+    dataDir: dir, now: () => START, readHost: async () => makeHostStatus(START), restTracker: createRestTelemetryTracker(),
+  });
+  const initial = await sampler.sampleOnce();
+  const files = Array.from({ length: 512 }, (_, i) => ({ name: String(i).padStart(113, 'x') + '.sqlite', bytes: 4096 }));
+  const sample = { ...initial, sqliteFiles: files, sqliteTotalBytes: 512 * 4096 };
+  admin.exec("CREATE TRIGGER fail_extra BEFORE INSERT ON metrics_sqlite_extra BEGIN SELECT RAISE(ABORT, 'full'); END");
+  assert.equal(history.record(sample), false);
+  assert.equal(history.query().latest!.sqliteTotalBytes, initial.sqliteTotalBytes);
+  assert.equal(history.query().writes.failing, true);
+  admin.exec('DROP TRIGGER fail_extra');
+  assert.equal(history.record(sample), true);
+  assert.equal(history.query().latest!.sqliteByFile.rows.length, 512);
+  const row = admin.prepare('SELECT * FROM metrics_samples').get()!;
+  assert.ok(String(row.sqlite_top_json).length < 1024);
+  assert.equal(JSON.parse(String(row.sqlite_top_json)).length, 5);
 });
 
 test('进程堆与 RSS 对照跳过失败、过期和未来快照，缺口断线', async t => {
@@ -406,6 +438,10 @@ test('进程堆与 RSS 对照跳过失败、过期和未来快照，缺口断线
   const geom = buildChartGeometry(view.points, memorySeries('market'), view.from, view.to, 64);
   assert.equal(geom.seriesPaths.length, 2);
   assert.ok(geom.seriesPaths.every(s => /^M[\d.]+ [\d.]+ M[\d.]+ [\d.]+$/.test(s.path)));
+  assert.ok(geom.seriesPaths.every(s => s.isolated.length === 2));
+  const lone = buildChartGeometry([view.points[1]!, view.points[0]!, view.points[1]!].map((p, index) =>
+    ({ ...p, ts: START + index * 60_000 })), memorySeries('market'), START, now, 64);
+  assert.ok(lone.seriesPaths.every(s => s.isolated.length === 1 && s.isolated[0]!.x === lone.xOf(START + 60_000)));
   const gap = buildChartGeometry([view.points[0]!, view.points.at(-1)!], memorySeries('dex'), START - METRICS_RETENTION_MS, now, 64);
   assert.ok(gap.seriesPaths.every(s => s.path.split('M').length === 3), '7 天视图里仅有两次原始采样时，不得连接缺失的分钟');
   assert.equal(formatSignedMib(4096), '+4.0 KiB');
@@ -829,6 +865,7 @@ test('前端纯模型函数：SVG 曲线几何、URL 构建与 Trace 时间线�
     64,
   );
   assert.equal(geom.seriesPaths.length, 1);
+  assert.deepEqual(geom.seriesPaths[0]!.isolated, []);
   assert.match(geom.seriesPaths[0]!.path, /^M[\d.]+ [\d.]+ L[\d.]+ [\d.]+$/);
 
   assert.equal(buildLogsUrl({ filter: 'all', source: 'all', q: '', traceId: '', fromMs: null, toMs: null }), '/api/logs');

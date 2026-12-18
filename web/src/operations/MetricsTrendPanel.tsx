@@ -2,7 +2,7 @@ import { memo, useMemo, useState, type ReactNode } from 'react';
 import { LineChart, ShieldCheck, TriangleAlert } from 'lucide-react';
 import { StatePanel, TableEmpty } from '../StateViews.tsx';
 import { stamp } from '../labels.ts';
-import { useLiveResource } from '../use-live-resource.ts';
+import { useCoarseNow, useLiveResource, type LiveResource } from '../use-live-resource.ts';
 import {
   MEMORY_VIEWS,
   METRICS_RANGE_OPTIONS,
@@ -154,7 +154,12 @@ const TrendCard = memo(function TrendCard({
         </text>
       ))}
       {geom.seriesPaths.map(item => (
-        item.path ? <path key={item.id} className={`metrics-line ${item.toneClass}`} d={item.path} data-series={item.id} /> : null
+        item.path ? <g key={item.id}>
+          <path className={`metrics-line ${item.toneClass}`} d={item.path} data-series={item.id} />
+          {item.isolated.map((point, i) => (
+            <circle key={i} className={`metrics-point ${item.toneClass}`} cx={point.x} cy={point.y} r={4} data-isolated={item.id} />
+          ))}
+        </g> : null
       ))}
       {cursorX !== null && activePoint ? <g aria-hidden="true">
         <line className="metrics-cursor" x1={cursorX} x2={cursorX} y1={geom.padTop} y2={geom.height - geom.padBottom} />
@@ -221,18 +226,34 @@ function SqliteFiles({ latest }: { latest: Latest }) {
   </section>;
 }
 
-function SampleStatus({ data }: { data: MetricsHistoryPayload }) {
+function SampleStatus({ live }: { live: LiveResource<MetricsHistoryPayload> }) {
+  const local = useCoarseNow(5_000, live.receivedAt);
+  const { data } = live;
+  if (!data?.latest) return null;
   const { latest, summary, bucketMs } = data;
-  if (!latest) return null;
   const first = latest.sqliteByFile?.from;
-  const delayed = data.now - latest.ts > 2 * data.sampleIntervalMs;
-  return <div className="metrics-sampling">
-    <span>{first != null && first !== latest.ts ? `${stamp(first)} – ` : '最近采样 '}{stamp(latest.ts)} · {summary.sampleCount} 次采样</span>
-    <span>{bucketMs > data.sampleIntervalMs
-      ? `每 ${+(bucketMs / 60_000).toFixed(2)} 分钟各线独立取峰值，次数累加` : '每分钟采样'}</span>
-    {delayed && <strong className="amber">采样已延迟，显示历史结果</strong>}
-    {latest.memAvailBytes == null && <strong className="amber">本次服务器可用内存未知</strong>}
-  </div>;
+  // The server and browser clocks can differ. Advance the age at query time by local elapsed time only.
+  const elapsed = Math.max(0, local - (live.receivedAt ?? local));
+  const delayed = data.now - latest.ts + elapsed > 2 * data.sampleIntervalMs;
+  const retained = live.status === 'offline' ? '网络离线' : live.status === 'paused' ? '刷新暂停'
+    : live.status === 'loading' ? '正在刷新' : null;
+  const current = live.status === 'ready' && live.receivedAt !== null && !live.error && !data.writes.failing && !delayed;
+  return <>
+    <div className="metrics-sampling">
+      <span>{first != null && first !== latest.ts ? `${stamp(first)} – ` : '最近采样 '}{stamp(latest.ts)} · {summary.sampleCount} 次采样</span>
+      <span>{bucketMs > data.sampleIntervalMs
+        ? `每 ${+(bucketMs / 60_000).toFixed(2)} 分钟各线独立取峰值，次数累加` : '每分钟采样'}</span>
+      {retained ? <strong role="status">{retained}，显示上次结果</strong>
+        : delayed && <strong role="status">采样已延迟，显示历史结果</strong>}
+      {latest.memAvailBytes == null && <strong>本次服务器可用内存未知</strong>}
+    </div>
+    {current && !data.alerts.length && latest.memAvailBytes != null && latest.sqliteTotalBytes !== null && (
+      <div className="metrics-healthy-bar" data-metrics-healthy>
+        <ShieldCheck size={14} />
+        <span>当前未触发趋势告警</span>
+      </div>
+    )}
+  </>;
 }
 
 export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
@@ -243,7 +264,6 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
   const live = useLiveResource<MetricsHistoryPayload>(path, { intervalMs: REFRESH_MS, onExpired });
   const data = live.data;
   const chart = data && { points: data.points, from: data.from, to: data.to, bucketMs: data.bucketMs };
-  const stale = live.error || data?.writes.failing || !data?.latest || data.now - data.latest.ts > 2 * data.sampleIntervalMs;
 
   return <section className="panel metrics-trend-panel" aria-label="时序指标趋势" data-metrics-trend>
     <div className="section-head">
@@ -278,8 +298,8 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
         : !data.points.length
           ? <TableEmpty>所选区间暂无采样点（每 60 秒自动采样落盘，保留 7 天）</TableEmpty>
           : <div className="metrics-body">
-              <SampleStatus data={data} />
-              {data.alerts.length > 0 ? (
+              <SampleStatus live={live} />
+              {data.alerts.length > 0 && (
                 <div className="metrics-alerts" role="status" data-metrics-alerts>
                   {data.alerts.map(alert => (
                     <div key={alert.id} className={`metrics-alert-item ${alert.severity}`} data-alert-severity={alert.severity}>
@@ -290,11 +310,6 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
                       </div>
                     </div>
                   ))}
-                </div>
-              ) : !stale && data.latest?.memAvailBytes != null && data.latest.sqliteTotalBytes !== null && (
-                <div className="metrics-healthy-bar" data-metrics-healthy>
-                  <ShieldCheck size={14} />
-                  <span>当前未触发趋势告警</span>
                 </div>
               )}
 

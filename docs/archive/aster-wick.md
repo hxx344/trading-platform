@@ -1,6 +1,6 @@
 # `aster-wick`：Aster 挂单接针 + Binance 同步对冲模块（已于 v0.259.0 下线归档）
 
-> **归档说明**：Aster 接针模块（`aster-wick`）已于 `v0.259.0` 整体下线并由 Gate + Bitget 并行接针模块 `cex-wick` 替换（详见 [docs/archive/cex-wick.md](cex-wick.md)，`cex-wick` 亦已于 `v0.322.0` 下线归档）。本文档仅作为历史记录与兼容回滚依据保留。
+> **归档说明**：Aster 接针模块（`aster-wick`）已于 `v0.259.0` 整体下线并由 Gate + Bitget 并行接针模块 `cex-wick` 替换（详见 [docs/archive/cex-wick.md](cex-wick.md)，`cex-wick` 亦已于 `v0.326.0` 下线归档）。本文档仅作为历史记录与兼容回滚依据保留。
 
 ### 接针原单状态与来源时间（R3，回滚基线 `v0.195.0`）
 

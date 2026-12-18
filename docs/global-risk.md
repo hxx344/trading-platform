@@ -137,12 +137,12 @@
 
 ---
 
-## 6. Gate 双池保证金展示与跨模块 API 互通复用（R3 · `v0.322.0`）
+## 7. Gate 双池保证金展示与跨模块 API 互通复用（R3 · `v0.326.0`）
 
 - **风险等级**：R3（涉及跨模块凭据引用边界、2FA / Step-Up 敏感配置接口、Gate 统一/经典账户与 CrossEx 双池维持保证金率倒数换算，以及后台只读轮询与 L207/L209 缓存失效）
-- **回滚基线**：`v0.321.1`（新增独立引用文件 `<dataDir>/credential-reuse.json`，不修改 `asset.sqlite`、`executor-live.sqlite` 或任何既有库表结构，回退至 `v0.321.1` 零迁移、无损）
+- **回滚基线**：`v0.325.0`（新增独立引用文件 `<dataDir>/credential-reuse.json`，不修改 `asset.sqlite`、`executor-live.sqlite` 或任何既有库表结构，回退至 `v0.325.0` 零迁移、无损）
 
-### 6.1 要改变的用户可见行为
+### 7.1 要改变的用户可见行为
 1. **总览驾驶舱（`#/overview`）「跨所保证金水位与维持保证金率」新增 Gate 双池展示**：
    - 同时独立展示 **Gate 常规保证金**（`venue: 'gate'`，自动识别统一账户多币种/组合保证金或经典 USDT 永续合约账户并标出模式）与 **Gate CrossEx 保证金**（`venue: 'gate-crossex'`，独立清算池，绝不与 `gate` 互相去重）。
    - `GET /api/risk/overview` 仍严格保持 **0 外网阻塞请求**：`gate` / `gate-crossex` 保证金由 `cockpit` 后台只读缓存维护，CrossEx 页面活跃拉取时直接复用内存账户快照，避免重复轮询。
@@ -158,7 +158,7 @@
 3. **资产连接页（`#/asset`）提示互通状态**：
    - 当 Gate 或 Hyperliquid 启用了跨模块复用且未保存独立连接时，连接卡片清晰标注「已互通」并在说明中标明复用来源，隐藏无关的断开独立连接按钮，提供直达 `#/settings` 的调整链接；未连接时提供前往设置页配置复用的引导。
 
-### 6.2 影响面与待改文件
+### 7.2 影响面与待改文件
 - **后端新增**：
   - `src/service/credential-reuse.ts`：静态白名单校验、`<dataDir>/credential-reuse.json`（`0o600` 原子写、仅存模块 ID 引用、零密钥零完整 UID 落盘、L207 文件身份校验）及动态只读解析器。
   - `src/service/gate-margin-cache.ts`：Gate 统一/经典账户与 CrossEx 双池后台低频只读缓存、倒数口径换算（`computeGateRiskPct`）、CrossEx 实时快照共享、L206/L207/L209 保护。
@@ -174,7 +174,7 @@
 - **测试与文档**：
   - 新增 `test/credential-reuse.test.ts`、`test/gate-margin-cache.test.ts`、`web/test/credential-reuse-form.test.mjs`，扩展 `test/global-risk.test.ts`、`test/read-token.test.ts`、`test/security-audit.test.ts`、`test/asset-sync.test.ts`、`test/asset-positions-service.test.ts`、`web/browser/credential-reuse.test.mjs`；同步更新 `docs/module-index.md` 与 `docs/frontend.md`。
 
-### 6.3 失败路径与回滚方案
+### 7.3 失败路径与回滚方案
 1. **超时与并发保护（L206）**：
    - 所有 Gate 外部只读请求均使用 `src/any-signal.mjs` 的 `anySignal([stopSignal], 8_000)` 组合取消与 8 秒超时，严禁 `AbortSignal.any()`；每槽位维护单飞锁防止重复并发。
 2. **凭据吊销与轮换（L207）**：
@@ -187,10 +187,10 @@
 5. **非白名单绑定与风险确认拦截**：
    - 任意未知消费端、非法源或禁止的策略交易写复用均返回 `400 invalid_reuse_binding`；`asset:gate` 启用交易密钥只读缺少 `confirmTradeKeyRead: true` 返回 `400 confirm_required`；只读令牌访问 `/api/credential-reuse` 一律 `403 read_only`。
    - 若 `<dataDir>/credential-reuse.json` 损坏、超限或为符号链接，安全降级为全部可选复用关闭（`off`）并在设置页暴露异常提示，不阻塞服务启动。
-6. **无损回滚至 `v0.321.1`**：
-   - 直接切换回 `v0.321.1` 即可；数据目录中残留的 `credential-reuse.json` 不被旧版本读取，既无库表迁移也不影响任何已有配置或密钥。
+6. **无损回滚至 `v0.325.0`**：
+   - 直接切换回 `v0.325.0` 即可；数据目录中残留的 `credential-reuse.json` 不被旧版本读取，既无库表迁移也不影响任何已有配置或密钥。
 
-### 6.4 范围外事项
+### 7.4 范围外事项
 - 不支持任意策略间自动共享下单交易密钥（例如 CrossEx、原生跨所、除息套利之间严禁自动互通写密钥，避免账户模式冲突、API 钱包 nonce 冲突与 L205 持仓归属混淆）。
 - 不修改 `asset.sqlite` 数据库结构，动态复用绝不向 `connections` 表写入任何明文或密文凭据。
 - 不向只读令牌开放 `/api/credential-reuse`（GET/POST 均返回 `403`）。

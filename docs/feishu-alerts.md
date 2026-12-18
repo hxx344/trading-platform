@@ -4,7 +4,7 @@
 
 v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「ASTER 配对」组的七类（`transfer-fault`、`transfer-audit`、`margin`、`adl-fault`、`adl-done`、`unwind-fault`、`unwind-progress`）一起去掉；`notify.sqlite` 里这些类别的旧开关行保留并被忽略，回退到下线前的版本时原开关仍然生效。
 
-v0.322.0 起 CEX 接针彻底下线并归档至 [archive/cex-wick.md](archive/cex-wick.md)，「CEX 接针」组的两类（`cex-wick-fault`、`cex-wick-progress`）一起移除；`notify.sqlite` 里的旧开关行同样保留并被忽略。
+v0.326.0 起 CEX 接针彻底下线并归档至 [archive/cex-wick.md](archive/cex-wick.md)，「CEX 接针」组的两类（`cex-wick-fault`、`cex-wick-progress`）一起移除；`notify.sqlite` 里的旧开关行同样保留并被忽略。
 
 ## 0 值班治理与备用通道升级（R3，回滚版本 `v0.306.0`）
 

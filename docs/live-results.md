@@ -76,7 +76,7 @@
 | --- | --- | --- |
 | ASTER 双边挂单平仓（3 项） | `v0.131.0` GTX 拆单、`v0.132.0` WS 盘口+HIDDEN 隐藏单、`v0.135.0` 100ms 合并流与防毒流 | `v0.244.0` 随 ASTER 配对整体下线（[pair-removal.md](pair-removal.md)、[archive/aster-unwind.md](archive/aster-unwind.md)） |
 | Aster 接针（6 项） | `v0.180.0–v0.246.0` 主清单、`v0.239.0` 原生改单、`v0.240.0` Binance 3 路竞速、`v0.241.0` 工作线程、`v0.245.0` 预算铺网与杠杆降档、`v0.246.0` 复用原油 L205 裁决 | `v0.259.0` 整体下线（[archive/aster-wick.md](archive/aster-wick.md)） |
-| CEX 接针（1 项） | `v0.259.0` Gate + Bitget -> Binance 接针（原第 53 项） | `v0.322.0` 彻底下线归档（[archive/cex-wick.md](archive/cex-wick.md)、[archive/cex-wick-recording.md](archive/cex-wick-recording.md)） |
+| CEX 接针（1 项） | `v0.259.0` Gate + Bitget -> Binance 接针（原第 53 项） | `v0.326.0` 彻底下线归档（[archive/cex-wick.md](archive/cex-wick.md)、[archive/cex-wick-recording.md](archive/cex-wick-recording.md)） |
 
 ---
 
@@ -664,9 +664,9 @@ v0.271.0 的金额梯度已完成模拟验证。实盘仍待核实不同委托�
 - **平仓留利与超时占比**：对比优化前基线（开仓平均 `+3.00 bps`、平仓吐回 `-2.35 bps`、毛利 `+0.65 bps`），核实平仓回吐是否明显收窄，且 `max_hold` 强平占比与平均持仓时长未失控抬升。
 - **改挂打穿占比与小时净利**：核实 `filled_during_cancel` 占比是否较优化前（`29%`）下降，以及返佣前/后每小时净盈亏是否同步放大。
 
-## 待实测：CEX 接针（已于 v0.322.0 下线归档，[archive/cex-wick.md](archive/cex-wick.md)）
+## 待实测：CEX 接针（已于 v0.326.0 下线归档，[archive/cex-wick.md](archive/cex-wick.md)）
 
-> 该模块已于 `v0.322.0` 彻底下线归档，本节仅保留供历史回滚参照，不再执行。
+> 该模块已于 `v0.326.0` 彻底下线归档，本节仅保留供历史回滚参照，不再执行。
 
 只在替身 Gate APIv4 / Bitget V2 / Binance 连接器、本地双所预览服务 `scripts/dev-cex-wick.ts` 与自动化单元测试上验证过，尚未连过真实 Gate / Bitget / Binance 实盘资金账户。上线后先开模拟盘并再小额单档实盘核对，结果回填本节与 [cex-wick.md](cex-wick.md)：
 

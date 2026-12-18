@@ -319,3 +319,49 @@ test('资产总览快速快照：overviewSnapshot 缓存复用、口径与 ledge
     w.done();
   }
 });
+
+test('资产总览快速快照：overviewSnapshot 透传 credentialFallback 且复用版本变化立刻失效缓存', async () => {
+  const w = workspace();
+  let enabled = false;
+  let rev = 'v0';
+  const store = createAssetStore(join(w.dataDir, ASSET_DB_FILE), {
+    now: () => NOW,
+    credentialFallback: {
+      gate: () => (enabled ? {
+        apiKey: 'cx-key',
+        apiSecret: 'cx-secret',
+        sourceId: 'crossex',
+        sourceLabel: 'CrossEx',
+        revision: rev,
+      } : null),
+      hyperliquid: () => null,
+      revision: () => rev,
+    },
+  });
+  try {
+    w.load();
+    const sOff = await store.overviewSnapshot!();
+    const gateOff = sOff.ledger.ledger?.connections.gate;
+    assert.equal(gateOff?.configured, false);
+    assert.equal(gateOff?.reusedFrom, undefined);
+
+    enabled = true;
+    rev = 'v1';
+    const sOn = await store.overviewSnapshot!();
+    assert.notEqual(sOn, sOff, 'credentialFallback 版本变化后 overviewSnapshot 必须立即失效缓存');
+    const gateOn = sOn.ledger.ledger?.connections.gate;
+    assert.equal(gateOn?.configured, true);
+    assert.equal(gateOn?.reusedFrom, 'crossex');
+    assert.equal(gateOn?.reusedFromLabel, 'CrossEx');
+
+    enabled = false;
+    rev = 'v2';
+    const sBack = await store.overviewSnapshot!();
+    assert.notEqual(sBack, sOn);
+    const gateBack = sBack.ledger.ledger?.connections.gate;
+    assert.equal(gateBack?.configured, false);
+  } finally {
+    store.close();
+    w.done();
+  }
+});

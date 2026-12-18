@@ -1444,9 +1444,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **回滚**：`sudo bash install.sh --version v0.256.0`（不修改 `config.json`、`secrets.json` 与 `executor-live.sqlite`；独立库 `exdiv-arb.sqlite` 与 600 凭据文件留存磁盘且旧版不读）。
 - **KORU 实物穿透监控与 EWY 实盘单腿调仓（R3，回滚版本 v0.301.0）**：在「机会榜与日历」页签顶部的「KORU 实物穿透监控（2026-12-29）」卡片中展示 4 格响应式指标（`1040px` 转 2 列、`640px` 转 1 列，样式收敛在 `exdiv-arb.css` `.exdiv-koru-*`，零内联 `style=`）与自动调仓状态条（开/关、今日结果、实仓交叉核对摘要）；提供「预览 EWY 调仓」（仅实盘模式单笔持仓可用，20 秒本地倒计时确认框展示双腿指数价、本地/币安实仓、可用保证金、拆单计划与护栏截断/警示，预览 30s / 提交 60s 独立超时并在设置、配置或持仓修订变化及失败时自动作废）与折叠式「自动调仓设置」（含 L089 `commit` 单调修订防倒灌、保存期编辑保护与 `expectedRevision` 冲突重载）；「双腿预览与自动规则」页签补充「分批冷却（秒）」字段；「持仓、任务与核对」页签执行流水标题为「最近执行流水」且合并全部在途/异常任务，区分「EWY 调仓」，并为无未决异常任务的实盘待核对持仓提供「按币安实仓同步并恢复」操作。离线替身 `scripts/dev-exdiv-arb.ts` 预置 `KORU.csv`、币安实仓/余额替身与 live KORU/EWY 样例持仓。详见 [exdiv-arb.md](exdiv-arb.md)。
 
-## CEX 接针页（`#/cex-wick`，v0.259.0，R3，已于 v0.322.0 下线归档）
+## CEX 接针页（`#/cex-wick`，v0.259.0，R3，已于 v0.326.0 下线归档）
 
-> `v0.322.0` 起已彻底下线并归档至 [docs/archive/cex-wick.md](archive/cex-wick.md)，旧 `#/cex-wick*` 路由回落至默认总览驾驶舱页；以下为历史记录。
+> `v0.326.0` 起已彻底下线并归档至 [docs/archive/cex-wick.md](archive/cex-wick.md)，旧 `#/cex-wick*` 路由回落至默认总览驾驶舱页；以下为历史记录。
 
 - **对照与定位**：工作台无同功能页面；替代原 `#/aster-wick` 页面，沿用 `.vl-page`、`.vl-tabs`、`.panel`、`StateViews.tsx`、`use-live-resource.ts`、`DomainTradeRecovery.tsx`、`EquityChart`（`SvgPlot`）与设计令牌，专属样式位于 `web/src/styles.css` 中的 `.cw-*` 小节（1080px 与 640px 响应式断点，宽表 `.table-wrap` 内部横向滚动），零内联 `style=` 与 `<script>`。归属左侧栏「交易中心」工作区，总是显示；未配置账户时渲染多所接入向导（`web/src/CexWickSetup.tsx`），激活后即时切换 4 页签控制台。
 - **多所向导与页面结构（`web/src/CexWickPage.tsx` / `web/src/CexWickSetup.tsx` / `web/src/cex-wick-form.ts`）**：
@@ -1542,11 +1542,11 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **交互、隔离与新鲜度**：`web/src/TickerTape.tsx` 经 `memo` 与独立 `useLiveResource`（5 秒轮询）隔离，避免触发 `App` 或主内容区重渲染；支持离散 `data-speed`（`xs`–`xl`）× `data-pace`（`slow`/`normal`/`fast`）无缝 CSS 循环滚动、悬停/聚焦/页面隐藏/打开设置弹窗/手动暂停（`tp:ticker-tape-paused:v1`）、`prefers-reduced-motion: reduce` 降级为单组横向可滚静态带、收起与底栏恢复（`tp:ticker-tape-collapsed:v1`，收起时停止轮询）；设置弹窗支持板块开关、自选品种搜索/手动输入/上下排序/移除/恢复默认品种、自动导入持仓开关与预览（含跳过无公开行情计数与手动刷新）、三档滚动速度、保存即时失效并重拉 `/api/ticker-tape`，以及 `409 config_changed` 下保留未保存草稿并提供「载入最新配置」（L089）；所有板块关闭后仍保留底栏设置按钮供随时重新开启，关闭弹窗自动归还焦点。条目点击按会话可用入口跳转，前端经 `parseTickerTapeView` / `parseTickerTapeConfigView` 强校验载荷并通过本地时钟二次复核新鲜度（L049）。
 - **验收与回滚**：覆盖 `test/ticker-tape.test.ts`、`web/test/ticker-tape.test.mjs`、`test/asset-positions-service.test.ts`、`test/read-view.test.ts`、`test/architecture.test.ts`、`test/web-css.test.ts`、`web/browser/ticker-tape.test.mjs`、`web/browser/loading.test.mjs`（首屏预算、零新增首轮 API、设置分块按需懒加载）与外壳回归测试；基础版审查见 [2026-12-18-ticker-tape.md](reviews/2026-12-18-ticker-tape.md)，设置面板与持仓导入审查见 [2026-12-18-ticker-tape-settings.md](reviews/2026-12-18-ticker-tape-settings.md)。回滚至 `v0.322.2`（`e2c0dab4`）完全无损（残留的 `ticker-tape-config.json` 会被旧版安全忽略）。
 
-## 总览 Gate 双池保证金与跨模块 API 复用（`#/overview`、`#/settings`、`#/asset`，R3，回滚版本 `v0.321.1`）
+## 总览 Gate 双池保证金与跨模块 API 复用（`#/overview`、`#/settings`、`#/asset`，R3，回滚版本 `v0.325.0`）
 
 - **对照与定位**：工作台无同功能面板；复用总览驾驶舱（`web/src/overview/`）、设置页（`web/src/settings/`）与资产连接页（`web/src/asset/AssetConnections.tsx`）既有设计令牌，新增独立懒加载样式 `web/src/settings/credential-reuse.css`、纯表单模块 `web/src/settings/credential-reuse-form.ts` 与面板组件 `web/src/settings/CredentialReusePanel.tsx`，零内联 `style=`、零 `<script>`、不改动 `styles.css` 与首屏分块。
 - **页面行为**：
   - `#/overview`「跨所保证金水位与维持保证金率」同时展示 Gate 常规账户（统一多币种/组合/单币种或经典永续）与 `gate-crossex` 独立清算池两行，附账户模式徽章、复用来源徽章、脱敏 UID、陈旧与权限诊断提示及倒数口径换算说明，直达 `#/settings` 调整复用。
   - `#/settings`「跨模块兼容 API 复用」面板通过 `GET/POST /api/credential-reuse`（仅登录会话 + Step-Up 二次验证，拒绝只读令牌）展示可用来源状态与 4 个白名单消费端下拉绑定；启用「资产账本复用交易 API 只读」时经 `useDialogGuard().confirm` 显式二次确认并携带 `confirmTradeKeyRead: true`，另折叠展示系统内置共享链路与策略写密钥隔离边界。
   - `#/asset` 连接卡片在 Gate / Hyperliquid 走跨模块只读复用时显示「已互通」状态、来源提示与 `#/settings` 入口，操作按钮显示「配置独立连接」，未存独立连接时不展示断开按钮。
-- **验收与回滚**：纯表单单测 `web/test/credential-reuse-form.test.mjs`，后端单测 `test/credential-reuse.test.ts`、`test/gate-margin-cache.test.ts` 与 `test/global-risk.test.ts`、`test/asset-sync.test.ts`、`test/asset-positions-service.test.ts`、`test/read-token.test.ts`、`test/security-audit.test.ts`，无头 Chrome 验收 `web/browser/overview.test.mjs` 与 `web/browser/credential-reuse.test.mjs`（`1280×800` 与 `390×844`）。**回滚**：`sudo bash install.sh --version v0.321.1`（`credential-reuse.json` 留存数据目录无害，零 SQLite schema 变更）。
+- **验收与回滚**：纯表单单测 `web/test/credential-reuse-form.test.mjs`，后端单测 `test/credential-reuse.test.ts`、`test/gate-margin-cache.test.ts` 与 `test/global-risk.test.ts`、`test/asset-sync.test.ts`、`test/asset-positions-service.test.ts`、`test/read-token.test.ts`、`test/security-audit.test.ts`，无头 Chrome 验收 `web/browser/overview.test.mjs` 与 `web/browser/credential-reuse.test.mjs`（`1280×800` 与 `390×844`）。**回滚**：`sudo bash install.sh --version v0.325.0`（`credential-reuse.json` 留存数据目录无害，零 SQLite schema 变更）。

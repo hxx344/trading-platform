@@ -422,9 +422,9 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       const at = now();
       const day = chinaDay(new Date(at));
       const sv = sharedVarView();
-      const found = await cachedSnapshot('overview', `${day}|${sharedVarKeyOf(sv)}`, async (database, info) => {
+      const found = await cachedSnapshot('overview', `${day}|${sharedVarKeyOf(sv)}|${fallbackKeyOf()}`, async (database, info) => {
         const [ledgerData, dailyData] = await Promise.all([
-          readLedger(database, false, at, sv),
+          readLedger(database, false, at, sv, credentialFallback),
           readLatestDailyChange(database, at),
         ]);
         const meta = stamp(info);

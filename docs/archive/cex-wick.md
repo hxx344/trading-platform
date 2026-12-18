@@ -1,6 +1,6 @@
 # CEX 接针（`cex-wick`，Gate + Bitget 双所并行接针 / Binance 对冲）
 
-> **归档说明（2026-12-18）**：CEX 接针（`cex-wick`）模块已彻底下线并从运行时、前端与接口移除（回滚基线 `v0.321.1`）。旧服务器 `config.json` 中的 `cexWick`、`disabledModules` 中的 `cexWick`/`cex-wick`、`secrets.json` 中的 `cexWickGate`/`cexWickBitget`/`cexWickBinance` 以及数据目录中的 `cex-wick*.sqlite`、`cex-wick-credentials.json`、`cex-wick-account.json` 均宽容保留不阻断升级；如需核对旧账本或紧急恢复可回退至 `v0.321.1`。本文仅作历史归档与回滚依据保留。
+> **归档说明（2026-12-18）**：CEX 接针（`cex-wick`）模块已于 `v0.326.0` 彻底下线并从运行时、前端与接口移除（回滚基线 `v0.325.0`）。旧服务器 `config.json` 中的 `cexWick`、`disabledModules` 中的 `cexWick`/`cex-wick`、`secrets.json` 中的 `cexWickGate`/`cexWickBitget`/`cexWickBinance` 以及数据目录中的 `cex-wick*.sqlite`、`cex-wick-credentials.json`、`cex-wick-account.json` 均宽容保留不阻断升级；如需核对旧账本或紧急恢复可回退至 `v0.325.0`。本文仅作历史归档与回滚依据保留。
 
 ## 2026-12-18 常驻 Worker 等待与内存（R3）
 

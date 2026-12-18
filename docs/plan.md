@@ -48,8 +48,8 @@
 | 可观测性与服务器状态 | 无（内建） | v0.75.0 | 四进程崩溃兜底与 `last-crash.json` 报告、依赖巡检、`GET /api/host` 负载/事件循环延迟与读索引 | [observability.md](observability.md) |
 | 从工作台导入与模块开关 | `disabledModules`（模块开关） | 导入 v0.2.0/v0.3.0；开关 v0.155.0 | 设置页经 root 导入助手导入原油、期权、行情监控与资产账本，并在模块不忙时动态开关已配置模块（配对导入已于 v0.244.0 移除） | [module-import.md](module-import.md)、[module-switch.md](module-switch.md) |
 | ASTER 保证金平衡、ADL 与双边拆单（已下线） | `pairs`（已下线，平滑忽略） | v0.1.0 | 已于 v0.244.0 整体下线，双边 GTX 拆单一并下线；`pairs`、`budget.adlReserve` 与三账户凭据平滑忽略，旧库表与 `aster-unwind.sqlite`/`samples.sqlite` 保留不读，回退版本 v0.243.1 | [pair-removal.md](pair-removal.md)、[archive/aster-pairs.md](archive/aster-pairs.md)、[archive/aster-unwind.md](archive/aster-unwind.md) |
-| CEX 接针（已下线） | `cexWick`（已下线，平滑忽略） | v0.259.0 | 已于 v0.322.0 彻底移除（旧 `config.json`/`secrets.json`/历史库平滑忽略，路由 `#/cex-wick*` 回落总览页，回退版本 v0.321.1） | [archive/cex-wick.md](archive/cex-wick.md)、[archive/cex-wick-recording.md](archive/cex-wick-recording.md) |
-| Aster 接针（已下线） | `asterWick`（已下线） | v0.180.0 | 已于 v0.259.0 下线，原替代模块 `cex-wick` 亦已于 v0.322.0 下线 | [archive/aster-wick.md](archive/aster-wick.md)、[archive/cex-wick.md](archive/cex-wick.md) |
+| CEX 接针（已下线） | `cexWick`（已下线，平滑忽略） | v0.259.0 | 已于 v0.326.0 彻底移除（旧 `config.json`/`secrets.json`/历史库平滑忽略，路由 `#/cex-wick*` 回落总览页，回退版本 v0.325.0） | [archive/cex-wick.md](archive/cex-wick.md)、[archive/cex-wick-recording.md](archive/cex-wick-recording.md) |
+| Aster 接针（已下线） | `asterWick`（已下线） | v0.180.0 | 已于 v0.259.0 下线，原替代模块 `cex-wick` 亦已于 v0.326.0 下线 | [archive/aster-wick.md](archive/aster-wick.md)、[archive/cex-wick.md](archive/cex-wick.md) |
 | Ondo 挂单奖励（已移除） | `ondo`（已移除，平滑忽略） | v0.60.0 | 已于 v0.212.0 移除（旧 `config.json`/`secrets.json`/`disabledModules` 残留键平滑忽略，回退版本 v0.211.1） | 已移除 |
 
 页面与地址见 [frontend.md](frontend.md)《页面一览》；回退到旧版本前要做的事见 [README](../README.md)《回退到旧版本》。下面第 1–7 节是第一阶段（ASTER）的方案与记录（第 3 节的目录树已含后续模块）；配对下线后其中关于配对的内容只作历史记录，项目形态、运行形态、导入助手与页面会话等条目仍适用于整个服务。

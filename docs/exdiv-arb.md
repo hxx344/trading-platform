@@ -6,6 +6,22 @@
 
 ---
 
+## 行情真实采样时效与告警可靠交接修复（#239、#240，R3，回滚版本 v0.326.1）
+
+- **要改变的用户可见行为**：
+  - **严格保留盘口与指数真实采样/来源时间（#239）**：`market-feed.ts` 并行请求 Binance `depth`、`premiumIndex` 与可选 `ticker/24hr` 时，按各必需响应各自的发起/到达时刻与交易所来源时间（`depth.E`/`depth.T`、`premiumIndex.time`、Hyperliquid `l2Book.time` 与 `metaAndAssetCtxs` 采样时间）取保守最早值写入 `receivedAt` 及分项时间戳（`bookReceivedAt` / `indexReceivedAt` / `bookSourceTimeMs` / `indexSourceTimeMs`）；可选 `ticker/24hr` 延迟或失败绝不再重写、延后盘口或指数的 `receivedAt`，且交易所领先本机时钟的来源时间不能延长 TTL。所有调仓、开仓预览、确认、拆单刷新及 `beforeSend` 门禁统一按该保守时间判龄，在 `maxQuoteAgeMs=3000` 等合法配置下，任一延迟或过期样本均 fail-closed 零发单。
+  - **跨库告警持久交接与幂等去重（#240）**：KORU 监控（含 30 天阶梯稀释封存）、机会提醒及调仓护栏告警改为两阶段交接：先在 `exdiv-arb.sqlite` 的 `meta.pending_alert_handoffs` 落盘带稳定 `deliveryKey` 的待交接记录，再通过 `notifier.notifyOnce(deliveryKey, text, category)` 与通知库 `outbox`/`once` 同事务幂等入队，确认不抛错后再在同一事务内写 `alert_dedup` 冷却并清除待交接项。明确关闭/无机器人策略：模块内 `alertOpportunityEnabled=false` 或过切价活动结束（`now >= cutoffUtcMs`）时丢弃未交接的机会/监控待发项且零入队；平台飞书类别关闭或未配置机器人时由 `notifyOnce` 幂等记日志/抑制后按已交接封存冷却，避免每轮无限重试。
+- **影响面与待改文件**：
+  - 后端与接线：`src/exdiv-arb/{types,market-feed,pricing,koru-monitor,store,executor}.ts`、`src/service/exdiv-arb.ts`、`src/service/domain-assembly.ts`（零 DDL 变更，保持 `EXDIV_SCHEMA_VERSION = 1`，复用既有 `meta` 表与 `notifier.notifyOnce`，不修改 `src/service/feishu.ts`）。
+  - 测试与文档：`test/exdiv-arb-rebalance.test.ts`、`test/exdiv-arb-koru-monitor.test.ts` 及本文档。
+- **失败路径与回滚至 `v0.326.1`**：
+  - 必需响应延迟、源时间过期或时间戳畸形 → 判陈旧或报错拒单，自动与手动调仓及后续拆单均零发单。
+  - 通知库 `outbox` 写入失败 → `notifyOnce` 回滚且不写 `alert_dedup`，保留待交接记录，恢复或重启后以同 `deliveryKey` 补交；`outbox` 入队成功后但 `alert_dedup` 写入失败或崩溃 → 重启重放同 `deliveryKey` 命中 `once` 幂等去重（`outbox` 严格仅 1 条）并补写冷却。
+  - **回滚步骤**：停用自动规则与调仓，确认无在途任务后执行 `sudo bash install.sh --version v0.326.1`；`EXDIV_SCHEMA_VERSION` 保持 `1`，旧版自动忽略 `meta.pending_alert_handoffs` 与新增可选时间戳字段，无需数据迁移。
+- **明确不做**：不改动 `src/service/feishu.ts` 公共契约（留给独立任务）、不扩大默认 `maxQuoteAgeMs`、不更改前端布局或发单状态机。
+
+---
+
 ## KORU/EWY 仅 EWY 侧实盘自动调仓与开仓口径修正（R3，回滚版本 v0.301.0）
 
 - **要改变的用户可见行为**：

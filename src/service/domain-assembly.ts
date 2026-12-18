@@ -399,6 +399,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       checkL205Quota: l205.exdivQuotaCheck,
       log,
       notify: (category, text) => notifier.notify(text, category),
+      notifyOnce: (deliveryKey, category, text) => notifier.notifyOnce(deliveryKey, text, category),
       ...exdivArbOptions,
     })
     : undefined;

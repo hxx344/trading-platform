@@ -16,10 +16,23 @@ import {
 const HOUR = 3_600_000;
 const HEAD_FRESH_MS = 5 * 60_000;
 
-// 失败时从 120 块逐级降至 40、10、3。恢复时对 3 块和 10 块两档都先增加
-// 同跨度分片数量，再尝试更大的单片。避免单片限幅的节点每次成功后紧接着失败。
+// 失败时从 120 块逐级降至 40、10、3。恢复时对 3 块和 10 块两档都先增加同跨度分片数量至上限（9 块 / 30 块），
+// 再向更大单片（10 块 / 40 块）探测；若探测失败则直接回到已验证上限并对下次探测做指数退避（4→8→16 轮），
+// 避免持续小跨度限幅节点反复回落最低档导致追块净吞吐低于出块速度（#203）。
 const MIN_BATCH = TOKEN_REGIME_LOG_OVERLAP_BLOCKS + 1;
 const REDUCED_BATCH = Math.floor(TOKEN_REGIME_LOG_CHUNK_BLOCKS / 4);
+const MIN_CEILING = MIN_BATCH * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL;
+const REDUCED_CEILING = REDUCED_BATCH * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL;
+const PROBE_ACTIVE = -1;
+const PROBE_BACKOFF_INITIAL = 4;
+const PROBE_BACKOFF_MAX = 16;
+
+export interface RetryBudgetState {
+  retryBlocks: number | null;
+  retryProbeWait: number | null;
+  retryProbeBackoff: number | null;
+}
+
 export function logScanPlan(retryBlocks?: number | null) {
   const maxBlocks = TOKEN_REGIME_LOG_CHUNK_BLOCKS * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL;
   const budget = Math.max(MIN_BATCH, Math.min(retryBlocks ?? maxBlocks, maxBlocks));
@@ -28,15 +41,107 @@ export function logScanPlan(retryBlocks?: number | null) {
   return { budget, chunkBlocks };
 }
 
-function nextRetryBlocks(current: number | null | undefined, ok: boolean): number | null {
-  if (!ok) {
-    if (!current) return TOKEN_REGIME_LOG_CHUNK_BLOCKS;
-    return current > REDUCED_BATCH ? REDUCED_BATCH : MIN_BATCH;
+function nextRetryState(
+  prev: Pick<OnchainScanCursor, 'retryBlocks' | 'retryProbeWait' | 'retryProbeBackoff'>,
+  outcome: { ok: false } | { ok: true; truncated: boolean; coveredSpan: number },
+): RetryBudgetState {
+  const current = prev.retryBlocks ?? null;
+  const wait = prev.retryProbeWait ?? 0;
+  const backoff = prev.retryProbeBackoff && prev.retryProbeBackoff > 0 ? prev.retryProbeBackoff : 0;
+
+  if (!outcome.ok) {
+    if (wait === PROBE_ACTIVE && (current === REDUCED_BATCH || current === TOKEN_REGIME_LOG_CHUNK_BLOCKS)) {
+      const nextBackoff = backoff > 0
+        ? Math.min(PROBE_BACKOFF_MAX, backoff * 2)
+        : PROBE_BACKOFF_INITIAL;
+      return {
+        retryBlocks: current === REDUCED_BATCH ? MIN_CEILING : REDUCED_CEILING,
+        retryProbeWait: nextBackoff,
+        retryProbeBackoff: nextBackoff,
+      };
+    }
+    const nextBlocks = !current
+      ? TOKEN_REGIME_LOG_CHUNK_BLOCKS
+      : current > REDUCED_BATCH
+        ? REDUCED_BATCH
+        : MIN_BATCH;
+    return {
+      retryBlocks: nextBlocks,
+      retryProbeWait: 0,
+      retryProbeBackoff: backoff > 0 && nextBlocks <= MIN_CEILING ? backoff : null,
+    };
   }
-  if (!current || current >= TOKEN_REGIME_LOG_CHUNK_BLOCKS) return null;
-  if (current < REDUCED_BATCH) return Math.min(REDUCED_BATCH, current + MIN_BATCH);
-  if (current < REDUCED_BATCH * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL) return current + REDUCED_BATCH;
-  return TOKEN_REGIME_LOG_CHUNK_BLOCKS;
+
+  const plan = logScanPlan(current);
+  const actualMaxSpan = Math.min(plan.chunkBlocks, Math.max(0, outcome.coveredSpan));
+
+  if (wait === PROBE_ACTIVE && (current === REDUCED_BATCH || current === TOKEN_REGIME_LOG_CHUNK_BLOCKS)) {
+    const provenChunk = current === REDUCED_BATCH ? MIN_BATCH : REDUCED_BATCH;
+    const provenCeiling = current === REDUCED_BATCH ? MIN_CEILING : REDUCED_CEILING;
+    if (actualMaxSpan <= provenChunk) {
+      // 链头静止或增量太小，本次探测未真正验证更大单片跨度：退回已验证上限且不误解除退避。
+      return {
+        retryBlocks: provenCeiling,
+        retryProbeWait: backoff > 0 ? backoff : 0,
+        retryProbeBackoff: backoff > 0 ? backoff : null,
+      };
+    }
+    if (!outcome.truncated) {
+      return { retryBlocks: null, retryProbeWait: null, retryProbeBackoff: null };
+    }
+    if (current === REDUCED_BATCH) {
+      return { retryBlocks: current + REDUCED_BATCH, retryProbeWait: 0, retryProbeBackoff: null };
+    }
+    return { retryBlocks: null, retryProbeWait: null, retryProbeBackoff: null };
+  }
+
+  if (!outcome.truncated) {
+    if (backoff === 0) {
+      return { retryBlocks: null, retryProbeWait: null, retryProbeBackoff: null };
+    }
+    // 已知节点存在持续单片限幅：追上链头后保留当前已验证上限档，避免下一轮增块立刻触发 120 块失败。
+    const atMinTier = current !== null && current <= MIN_CEILING;
+    const ceiling = atMinTier ? MIN_CEILING : REDUCED_CEILING;
+    const tierChunk = atMinTier ? MIN_BATCH : REDUCED_BATCH;
+    const probeTarget = atMinTier ? REDUCED_BATCH : TOKEN_REGIME_LOG_CHUNK_BLOCKS;
+    if (outcome.coveredSpan <= tierChunk) {
+      return { retryBlocks: ceiling, retryProbeWait: Math.max(0, wait), retryProbeBackoff: backoff };
+    }
+    if (wait > 0) {
+      return { retryBlocks: ceiling, retryProbeWait: wait - 1, retryProbeBackoff: backoff };
+    }
+    return { retryBlocks: probeTarget, retryProbeWait: PROBE_ACTIVE, retryProbeBackoff: backoff };
+  }
+
+  if (!current || current >= TOKEN_REGIME_LOG_CHUNK_BLOCKS) {
+    return { retryBlocks: null, retryProbeWait: null, retryProbeBackoff: null };
+  }
+  if (current < MIN_CEILING) {
+    const nextBlocks = Math.min(MIN_CEILING, current + MIN_BATCH);
+    return {
+      retryBlocks: nextBlocks,
+      retryProbeWait: nextBlocks === MIN_CEILING && backoff > 0 ? backoff : 0,
+      retryProbeBackoff: backoff > 0 ? backoff : null,
+    };
+  }
+  if (current === MIN_CEILING) {
+    if (wait > 0) {
+      return { retryBlocks: MIN_CEILING, retryProbeWait: wait - 1, retryProbeBackoff: backoff };
+    }
+    return { retryBlocks: REDUCED_BATCH, retryProbeWait: PROBE_ACTIVE, retryProbeBackoff: backoff > 0 ? backoff : null };
+  }
+  if (current < REDUCED_CEILING) {
+    const nextBlocks = Math.min(REDUCED_CEILING, current + REDUCED_BATCH);
+    return {
+      retryBlocks: nextBlocks,
+      retryProbeWait: nextBlocks === REDUCED_CEILING && backoff > 0 ? backoff : 0,
+      retryProbeBackoff: backoff > 0 ? backoff : null,
+    };
+  }
+  if (wait > 0) {
+    return { retryBlocks: REDUCED_CEILING, retryProbeWait: wait - 1, retryProbeBackoff: backoff };
+  }
+  return { retryBlocks: TOKEN_REGIME_LOG_CHUNK_BLOCKS, retryProbeWait: PROBE_ACTIVE, retryProbeBackoff: backoff > 0 ? backoff : null };
 }
 
 export function transferTags(tags: ReadonlyMap<string, AddressTagRecord>, tx: Pick<OnchainTransferRecord, 'chainId' | 'fromAddress' | 'toAddress'>) {
@@ -100,6 +205,8 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
       if (cursor.coveredTo && lastBlockAt && lastBlockAt < cursor.coveredTo && !output.reorgDetected) {
         throw new Error('链上来源时间倒退');
       }
+      const coveredSpan = firstBlock !== undefined ? Math.max(0, lastBlock - firstBlock + 1) : 0;
+      const retryState = nextRetryState(cursor, { ok: true, truncated: output.truncated, coveredSpan });
       const next: OnchainScanCursor = {
         ...cursor, lastBlock, lastBlockHash: output.lastBlockHash, lastScanAt: now(),
         firstBlock: cursor.coveredFrom && cursor.firstBlock && firstBlock
@@ -109,7 +216,9 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
           : null,
         coveredTo: lastBlockAt ?? null,
         truncated: output.truncated,
-        retryBlocks: output.truncated ? nextRetryBlocks(cursor.retryBlocks, true) : null,
+        retryBlocks: retryState.retryBlocks,
+        retryProbeWait: retryState.retryProbeWait,
+        retryProbeBackoff: retryState.retryProbeBackoff,
         endpointLabel: output.endpointLabel,
         lastError: null,
       };
@@ -133,8 +242,8 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
       if (interrupted()) return;
       const lastError = sanitizeTokenRegimeError(error, '链上扫描失败');
       try {
-        const retryBlocks = nextRetryBlocks(cursor.retryBlocks, false);
-        store.upsertOnchainCursor({ ...cursor, lastError, retryBlocks });
+        const retryState = nextRetryState(cursor, { ok: false });
+        store.upsertOnchainCursor({ ...cursor, lastError, ...retryState });
       } catch {
         writeFailures.set(key, lastError);
       }

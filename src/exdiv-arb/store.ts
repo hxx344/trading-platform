@@ -8,13 +8,15 @@ import {
 } from './calendar.ts';
 import type {
   ExDivAutoRule, ExDivEvent, ExDivJob, ExDivJobLeg, ExDivPath, ExDivPosition, ExDivSettings,
-  ExDivSide, ExDivVenue, KoruRebalanceConfig, KoruRebalanceState,
+  ExDivSide, ExDivVenue, KoruRebalanceConfig, KoruRebalanceState, PendingExDivAlertHandoff,
 } from './types.ts';
 
 export const EXDIV_DB_FILE = 'exdiv-arb.sqlite';
 export const EXDIV_SCHEMA_VERSION = 1;
 export const KORU_REBALANCE_CONFIG_META_KEY = 'koru_rebalance_config';
 export const KORU_REBALANCE_STATE_META_KEY = 'koru_rebalance_state';
+export const PENDING_ALERT_HANDOFFS_META_KEY = 'pending_alert_handoffs';
+const MAX_PENDING_ALERT_HANDOFFS = 64;
 
 export interface ExDivMergeMatch {
   eventId: string;
@@ -137,6 +139,10 @@ export interface ExDivStore {
   finishJobRequest(job: ExDivJob, position: ExDivPosition | null): void;
   wasAlertSentRecently(key: string, cooldownMs: number, nowMs: number): boolean;
   markAlertSent(key: string, nowMs: number): void;
+  listPendingAlertHandoffs(): PendingExDivAlertHandoff[];
+  stagePendingAlertHandoff(item: PendingExDivAlertHandoff): { record: PendingExDivAlertHandoff; created: boolean };
+  acknowledgeAlertHandoff(deliveryKey: string, alertKeys: readonly string[], sentAt: number): void;
+  discardPendingAlertHandoffs(deliveryKeys: readonly string[]): void;
   close(): void;
 }
 
@@ -446,6 +452,58 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
     }
   }
 
+  function parsePendingAlertHandoffs(raw: string | null): PendingExDivAlertHandoff[] {
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const out: PendingExDivAlertHandoff[] = [];
+      for (const item of parsed) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const obj = item as Partial<PendingExDivAlertHandoff>;
+        if (typeof obj.deliveryKey !== 'string' || !obj.deliveryKey) continue;
+        if (obj.category !== 'exdiv-arb-fault' && obj.category !== 'exdiv-arb-progress') continue;
+        if (typeof obj.key !== 'string' || !obj.key) continue;
+        if (typeof obj.text !== 'string' || !obj.text) continue;
+        if (typeof obj.createdAt !== 'number' || !Number.isFinite(obj.createdAt) || obj.createdAt <= 0) continue;
+        if (typeof obj.expiresAt !== 'number' || !Number.isFinite(obj.expiresAt) || obj.expiresAt <= 0) continue;
+        if (typeof obj.opportunityGated !== 'boolean') continue;
+        const extraKeys = Array.isArray(obj.extraKeys)
+          ? [...new Set(obj.extraKeys.filter((k): k is string => typeof k === 'string' && k.length > 0 && k !== obj.key))]
+          : [];
+        out.push({
+          deliveryKey: obj.deliveryKey,
+          category: obj.category,
+          key: obj.key,
+          extraKeys,
+          text: obj.text,
+          createdAt: obj.createdAt,
+          expiresAt: obj.expiresAt,
+          opportunityGated: obj.opportunityGated,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  function readPendingAlertHandoffs(): PendingExDivAlertHandoff[] {
+    const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(PENDING_ALERT_HANDOFFS_META_KEY) as { value?: unknown } | undefined;
+    return parsePendingAlertHandoffs(typeof row?.value === 'string' ? row.value : null);
+  }
+
+  function writePendingAlertHandoffs(items: readonly PendingExDivAlertHandoff[]): void {
+    if (items.length === 0) {
+      db.prepare('DELETE FROM meta WHERE key = ?').run(PENDING_ALERT_HANDOFFS_META_KEY);
+      return;
+    }
+    db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(
+      PENDING_ALERT_HANDOFFS_META_KEY,
+      JSON.stringify(items),
+    );
+  }
+
   return {
     db,
     transaction,
@@ -722,6 +780,48 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
     },
     markAlertSent(key, nowMs) {
       db.prepare('INSERT OR REPLACE INTO alert_dedup (key, sent_at) VALUES (?, ?)').run(key, nowMs);
+    },
+    listPendingAlertHandoffs() {
+      return readPendingAlertHandoffs();
+    },
+    stagePendingAlertHandoff(item) {
+      return transaction(() => {
+        const list = readPendingAlertHandoffs();
+        const existing = list.find(rec => rec.key === item.key || rec.extraKeys.includes(item.key));
+        if (existing) {
+          return { record: existing, created: false };
+        }
+        const next = [...list, item];
+        while (next.length > MAX_PENDING_ALERT_HANDOFFS) {
+          next.shift();
+        }
+        writePendingAlertHandoffs(next);
+        return { record: item, created: true };
+      });
+    },
+    acknowledgeAlertHandoff(deliveryKey, alertKeys, sentAt) {
+      transaction(() => {
+        const upsert = db.prepare('INSERT OR REPLACE INTO alert_dedup (key, sent_at) VALUES (?, ?)');
+        for (const k of alertKeys) {
+          if (k) upsert.run(k, sentAt);
+        }
+        const list = readPendingAlertHandoffs();
+        const remaining = list.filter(rec => rec.deliveryKey !== deliveryKey);
+        if (remaining.length !== list.length) {
+          writePendingAlertHandoffs(remaining);
+        }
+      });
+    },
+    discardPendingAlertHandoffs(deliveryKeys) {
+      if (deliveryKeys.length === 0) return;
+      const drop = new Set(deliveryKeys);
+      transaction(() => {
+        const list = readPendingAlertHandoffs();
+        const remaining = list.filter(rec => !drop.has(rec.deliveryKey));
+        if (remaining.length !== list.length) {
+          writePendingAlertHandoffs(remaining);
+        }
+      });
     },
     close() {
       db.close();

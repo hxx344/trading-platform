@@ -952,6 +952,25 @@ cp -- "$fixture/modern-dex.service" "$source/deploy/$dex.service"
 install_release 13
 cmp -s "$dex_conf/keys.env" <(tr '\0' '\n' <"/proc/$(pid "$dex")/environ" | grep '^TP_DEX_KEYS=')
 bash "$source/deploy/install.sh" --package "$fixture/release-13" --unset-dex-keys >"$fixture/out" 2>&1
+echo 'Config-only runs refuse a stale current link and leave running systemd services untouched'
+rel_b=$(cat "$app/.deployment/current")
+[[ "$rel_b" != "$first_market" && -d "$first_market" ]]
+exec_pid_b=$(pid "$service"); ctrl_pid_b=$(pid "$control"); mkt_pid_b=$(pid "$market"); dex_pid_b=$(pid "$dex")
+ln -sfn "$first_market" "$app/current"
+if TP_RELEASE_BASE=https://127.0.0.1:9/none bash "$source/deploy/install.sh" --watch-off >"$fixture/out" 2>&1; then
+  echo 'Stale current accepted by --watch-off' >&2; exit 1
+fi
+grep -Fq '不一致' "$fixture/out"
+if printf 'stale-pw-check\n' | TP_RELEASE_BASE=https://127.0.0.1:9/none bash "$source/deploy/install.sh" --set-password --password-stdin >"$fixture/out" 2>&1; then
+  echo 'Stale current accepted by --set-password' >&2; exit 1
+fi
+if printf '1234567\n\n\n' | TP_RELEASE_BASE=https://127.0.0.1:9/none bash "$source/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1; then
+  echo 'Stale current accepted by --set-dex-keys' >&2; exit 1
+fi
+[[ $(cat "$app/.deployment/current") == "$rel_b" && $(readlink "$app/market") == "$rel_b" && ! -e "$dex_conf/keys.env" ]]
+[[ $(pid "$service") == "$exec_pid_b" && $(pid "$control") == "$ctrl_pid_b" && $(pid "$market") == "$mkt_pid_b" && $(pid "$dex") == "$dex_pid_b" ]]
+market_probe "$app/market"
+ln -sfn "$rel_b" "$app/current"
 fi
 
 if runs execution; then

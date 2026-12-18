@@ -103,6 +103,8 @@ function decodeOnchainCursor(row: SqliteRow): OnchainScanCursor {
     coveredTo: expectSqliteNullableNumber(row, 'coveredTo'),
     truncated: Boolean(expectSqliteNullableNumber(row, 'truncated')),
     retryBlocks: expectSqliteNullableNumber(row, 'retryBlocks'),
+    retryProbeWait: expectSqliteNullableNumber(row, 'retryProbeWait'),
+    retryProbeBackoff: expectSqliteNullableNumber(row, 'retryProbeBackoff'),
     endpointLabel: expectSqliteNullableString(row, 'endpointLabel'),
   };
 }
@@ -164,6 +166,8 @@ export interface OnchainScanCursor {
   coveredTo?: number | null;
   truncated?: boolean;
   retryBlocks?: number | null;
+  retryProbeWait?: number | null;
+  retryProbeBackoff?: number | null;
   endpointLabel?: string | null;
 }
 
@@ -535,6 +539,8 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       { name: 'covered_to', definition: 'INTEGER' },
       { name: 'truncated', definition: 'INTEGER' },
       { name: 'retry_blocks', definition: 'INTEGER' },
+      { name: 'retry_probe_wait', definition: 'INTEGER' },
+      { name: 'retry_probe_backoff', definition: 'INTEGER' },
       { name: 'token_id', definition: 'TEXT' },
       { name: 'endpoint_label', definition: 'TEXT' },
     ]);
@@ -1148,7 +1154,9 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
           `SELECT chain_id AS chainId, token_address AS tokenAddress, token_id AS tokenId, decimals,
                   last_block AS lastBlock, last_block_hash AS lastBlockHash, last_scan_at AS lastScanAt,
                   last_error AS lastError, first_block AS firstBlock, covered_from AS coveredFrom,
-                  covered_to AS coveredTo, truncated, retry_blocks AS retryBlocks, endpoint_label AS endpointLabel
+                  covered_to AS coveredTo, truncated, retry_blocks AS retryBlocks,
+                  retry_probe_wait AS retryProbeWait, retry_probe_backoff AS retryProbeBackoff,
+                  endpoint_label AS endpointLabel
              FROM onchain_scan_cursors WHERE chain_id = ? AND token_address = ?`,
         ),
         decodeOnchainCursor,
@@ -1185,13 +1193,15 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       requireDb().prepare(
         `INSERT OR REPLACE INTO onchain_scan_cursors
            (chain_id, token_address, last_block, last_block_hash, last_scan_at, last_error, token_id,
-            decimals, first_block, covered_from, covered_to, truncated, retry_blocks, endpoint_label)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            decimals, first_block, covered_from, covered_to, truncated, retry_blocks,
+            retry_probe_wait, retry_probe_backoff, endpoint_label)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         cursor.chainId, normalizeEvmAddress(cursor.tokenAddress), cursor.lastBlock, cursor.lastBlockHash,
         cursor.lastScanAt, cursor.lastError, cursor.tokenId ?? null, cursor.decimals ?? null,
         cursor.firstBlock ?? null, cursor.coveredFrom ?? null, cursor.coveredTo ?? null,
-        cursor.truncated ? 1 : 0, cursor.retryBlocks ?? null, cursor.endpointLabel ?? null,
+        cursor.truncated ? 1 : 0, cursor.retryBlocks ?? null,
+        cursor.retryProbeWait ?? null, cursor.retryProbeBackoff ?? null, cursor.endpointLabel ?? null,
       );
     },
 

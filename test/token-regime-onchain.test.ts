@@ -486,3 +486,183 @@ test('同一窗口超过 400 个大额候选，重启后不会重复通知', asy
     }
   });
 });
+
+test('#203: 持续 3 块限幅下无空闲追块（单轮 44s）经真实 loop() 退避试探收敛，跨重启、静止链头与限幅放宽均正常', async () => {
+  await withTempDir('regime-203-', async dir => {
+    const { state, newClient, when } = chainFixture();
+    state.maxSpan = 3;
+    state.tip = 1250;
+    let clock = when(state.tip);
+    let pollDurationMs = 44_000; // activePollMs=60s -> waitMs=16s < 17s，无法进入 catchUpBetweenPolls
+
+    const open = () => {
+      const store = createTokenRegimeStore({ dir });
+      const rawClients = newClient();
+      const origBulk = rawClients.fetchBulkPerpMarkets;
+      rawClients.fetchBulkPerpMarkets = async signal => {
+        const res = await origBulk(signal);
+        clock += pollDurationMs;
+        return res;
+      };
+      const feed = createTokenRegimeFeed({
+        store,
+        clients: rawClients,
+        now: () => clock,
+        activePollMs: 60_000,
+        idlePollMs: 60_000,
+        activeViewerTtlMs: 120_000,
+      });
+      return { store, feed };
+    };
+
+    let { store, feed } = open();
+    try {
+      feed.saveWatchedToken(token);
+      store.upsertOnchainCursor({
+        chainId: 1,
+        tokenAddress: address,
+        lastBlock: 1200,
+        lastBlockHash: hash(1200),
+        lastScanAt: when(1200),
+        lastError: null,
+      });
+
+      let last = 1200;
+      let rounds = 0;
+      let probeFailures = 0;
+      let caughtUpAtRound = -1;
+      let sawUnknownWhileBehind = false;
+      const pauseDurations: number[] = [];
+
+      // 1. 真实 feed.loop() 驱动：每轮耗时 44s（waitMs=16s < 17s，不触发空闲追块），每轮链头 +5 块，maxSpan=3
+      await feed.loop({
+        stopped: () => caughtUpAtRound >= 0 || rounds >= 80,
+        pause: async ms => {
+          pauseDurations.push(ms);
+          clock += ms;
+          state.tip += 5;
+          rounds++;
+          const cur = store.getOnchainCursor(1, address)!;
+          if (cur.lastError) probeFailures++;
+          assert.ok(state.spans.length >= 1 && state.spans.length <= 3, `单轮分片不得超 3：${state.spans.length}`);
+          let next = last - 1;
+          for (const [lo, hi] of state.spans) {
+            assert.equal(lo, next, '扫描区间必须连续且保留重叠');
+            next = hi + 1;
+          }
+          if (!cur.lastError) {
+            assert.equal(cur.lastBlock, next - 1);
+            assert.ok(cur.lastBlock! > last);
+            last = cur.lastBlock!;
+          } else {
+            assert.equal(cur.lastBlock, last, '失败不得越过未扫区块');
+          }
+          if (cur.truncated) {
+            const view = feed.detailView('cap', '24h', '1h', { touch: true });
+            assert.equal(view.token.cexNetInflow24hUsd, null);
+            sawUnknownWhileBehind = true;
+          } else if (!cur.lastError && cur.lastBlock === state.tip - 5) {
+            caughtUpAtRound = rounds;
+          }
+          state.spans.length = 0;
+        },
+      });
+      assert.ok(pauseDurations.every(ms => ms <= 16_000), '本场景须确保始终未触发 17s 空闲追块');
+      assert.ok(caughtUpAtRound > 0 && caughtUpAtRound < 75, `持续 3 块限幅应收敛追上链头，实际 rounds=${rounds}`);
+      assert.ok(sawUnknownWhileBehind, '追块未追平时流量必须保持未知');
+      assert.ok(probeFailures <= 8, `探测失败次数须受退避收敛，实际 ${probeFailures}`);
+      assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(tr => tr.blockNumber), [1249, 1236]);
+
+      // 2. 强制触发一次向上探测失败并立即重启：重启后保持已验证 9 块上限与退避计数，不回退到 3 块
+      state.tip = last;
+      store.upsertOnchainCursor({
+        ...store.getOnchainCursor(1, address)!,
+        retryBlocks: 10,
+        retryProbeWait: -1,
+        retryProbeBackoff: 8,
+      });
+      state.tip += 5;
+      state.spans.length = 0;
+      await feed.pollOnce();
+      const afterProbeFail = store.getOnchainCursor(1, address)!;
+      assert.ok(afterProbeFail.lastError);
+      assert.equal(afterProbeFail.retryBlocks, 9, '向上探测失败必须直接回退到 9 块上限而非 3 块');
+      assert.equal(afterProbeFail.retryProbeBackoff, 16);
+      assert.equal(afterProbeFail.retryProbeWait, 16);
+
+      feed.close();
+      ({ store, feed } = open());
+      const afterRestart = store.getOnchainCursor(1, address)!;
+      assert.equal(afterRestart.retryBlocks, 9);
+      assert.equal(afterRestart.retryProbeWait, 16);
+      assert.equal(afterRestart.retryProbeBackoff, 16);
+
+      // 重启后下一轮立即按 9 块（3×3）追平，不报错
+      state.spans.length = 0;
+      await feed.pollOnce();
+      const afterRecover = store.getOnchainCursor(1, address)!;
+      assert.equal(afterRecover.lastError, null);
+      assert.equal(afterRecover.lastBlock, state.tip);
+      assert.equal(afterRecover.truncated, false);
+      assert.equal(afterRecover.retryBlocks, 9, '追上链头后保留 9 块上限，避免持续 3 块限幅节点立即再次失败');
+
+      // 3. 静止链头 20 轮：不误升档、零失败
+      for (let i = 0; i < 20; i++) {
+        state.spans.length = 0;
+        await feed.pollOnce();
+        const cur = store.getOnchainCursor(1, address)!;
+        assert.equal(cur.lastError, null);
+        assert.equal(cur.retryBlocks, 9);
+        assert.equal(cur.retryProbeBackoff, 16);
+      }
+
+      // 4. 节点放宽限幅到 10 块后，随真实出块耗尽退避并成功探测升级；放宽到 Infinity 后恢复 40/120 块预算
+      state.maxSpan = 10;
+      let reachedTenTier = false;
+      for (let i = 0; i < 25; i++) {
+        state.tip += 5;
+        state.spans.length = 0;
+        await feed.pollOnce();
+        const cur = store.getOnchainCursor(1, address)!;
+        assert.equal(cur.lastError, null);
+        if (state.spans.some(([lo, hi]) => hi - lo + 1 > 3)) {
+          reachedTenTier = true;
+          assert.equal(cur.retryProbeBackoff, null);
+          break;
+        }
+      }
+      assert.ok(reachedTenTier, '节点放宽至 10 块后必须通过真实大跨度探测解除 3 块退避');
+
+      state.maxSpan = Infinity;
+      state.tip += 100;
+      state.spans.length = 0;
+      await feed.pollOnce();
+      assert.ok(state.spans.some(([lo, hi]) => hi - lo + 1 >= 40), '解除退避后应恢复 40 块单片与 120 块预算');
+      assert.equal(store.getOnchainCursor(1, address)!.retryBlocks, null);
+
+      // 5. 空闲时间充足（pollDurationMs=1s -> waitMs=59s >= 17s）：真实 loop() 启用空闲追块加速收敛且不重抓雷达
+      state.maxSpan = 3;
+      pollDurationMs = 1_000;
+      const readsBeforeIdle = state.marketReads;
+      state.tip += 40;
+      let idleCaught = false;
+      let idlePauses = 0;
+      let sawIdleCatchupPause = false;
+      await feed.loop({
+        stopped: () => idleCaught || idlePauses >= 20,
+        pause: async ms => {
+          idlePauses++;
+          if (ms === 15_000) sawIdleCatchupPause = true;
+          clock += ms;
+          const cur = store.getOnchainCursor(1, address)!;
+          if (!cur.truncated && !cur.lastError && cur.lastBlock === state.tip) idleCaught = true;
+        },
+      });
+      assert.ok(sawIdleCatchupPause, '空闲窗口充足时应进入 15s 空闲追块');
+      assert.ok(idleCaught, '空闲窗口充足时 loop() 应通过空闲追块快速收敛');
+      assert.ok(state.marketReads - readsBeforeIdle <= 6, '空闲追块不应按步重抓全市场雷达');
+    } finally {
+      feed.close();
+    }
+  });
+});

@@ -1,8 +1,8 @@
 // 除息套利净收益定价引擎（纯函数，覆盖路径 A / B / C；docs/exdiv-arb.md）。
 import { computeNyCutoffUtcMs, isNyStandardTime } from './calendar.ts';
-import type {
-  DepthLevel, ExDivEvent, ExDivEventQuote, ExDivLegQuote, ExDivPricing,
-  ExDivSide, ExDivWarningCode,
+import {
+  effectiveLegQuoteAt, type DepthLevel, type ExDivEvent, type ExDivEventQuote, type ExDivLegQuote, type ExDivPricing,
+  type ExDivSide, type ExDivWarningCode,
 } from './types.ts';
 
 export interface PricingOptions {
@@ -205,8 +205,8 @@ export function computeEventPricing(
 
   const leg1Q = quote.leg1;
   const leg2Q = quote.leg2;
-  const age1 = nowMs - leg1Q.receivedAt;
-  const age2 = nowMs - leg2Q.receivedAt;
+  const age1 = nowMs - effectiveLegQuoteAt(leg1Q);
+  const age2 = nowMs - effectiveLegQuoteAt(leg2Q);
   if (quote.stale || age1 > maxQuoteAgeMs || age2 > maxQuoteAgeMs) {
     warnings.push('quote_stale');
     blockReasons.push('双腿盘口行情已过期');

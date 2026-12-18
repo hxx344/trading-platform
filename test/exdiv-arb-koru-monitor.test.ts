@@ -1,19 +1,27 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { createExDivAccounts } from '../src/exdiv-arb/accounts.ts';
 import {
   buildSeedEvents, computeNyCutoffUtcMs, isNyseTradingDay, NYSE_EARLY_CLOSES,
   nyDateYmd, nyseMarketCloseInfo,
 } from '../src/exdiv-arb/calendar.ts';
+import { createExDivEngine, type ExDivEngine } from '../src/exdiv-arb/executor.ts';
+import type { HlXyzClient } from '../src/exdiv-arb/hl-xyz-client.ts';
 import {
   computeKoruMonitorView, createKoruHoldingsFetcher, evaluateKoruMonitorAlerts,
   EWY_EXDIV_PER_SHARE_USD, KORU_ALERT_THRESHOLDS, KORU_BASELINE_EWY_SHARES,
   KORU_BASELINE_SHARES, KORU_EVENT_ID, KORU_EXPENSE_DEFICIT_BP, KORU_LOCKED_DIVIDEND_POOL_USD,
   KORU_PESSIMISTIC_DEFICIT_BP, MAX_KORU_CSV_BYTES, parseKoruHoldingsCsv,
 } from '../src/exdiv-arb/koru-monitor.ts';
-import { createExDivMarketFeed } from '../src/exdiv-arb/market-feed.ts';
+import { createExDivMarketFeed, type ExDivMarketFeed } from '../src/exdiv-arb/market-feed.ts';
 import { createExDivScheduler } from '../src/exdiv-arb/scheduler.ts';
-import type { ExDivEngine } from '../src/exdiv-arb/executor.ts';
+import { openExDivStore } from '../src/exdiv-arb/store.ts';
 import type { ExDivLegQuote, ExDivPosition, KoruHoldingsSnapshot, KoruRebalanceConfig } from '../src/exdiv-arb/types.ts';
+import { createNotifier } from '../src/service/feishu.ts';
 
 const SAMPLE_CSV = [
   '\uFEFFAccount,KORU',
@@ -926,4 +934,243 @@ test('computeKoruMonitorView 传入 rebalanceConfig 覆写收盘窗口与死区�
   // 触发 forceDeltaUsd 突破 minDriftPct（minDriftPct=10%, forceDeltaUsd=250 < $300）
   const forceView = computeKoruMonitorView({ ...common, rebalanceConfig: { ...customCfg, minDriftPct: 10, forceDeltaUsd: 250 } });
   assert.equal(forceView.rebalance.action, 'add_long_ewy');
+});
+
+test('#240: 双真实 SQLite（exdiv-arb.sqlite + notify.sqlite）可靠告警交接覆盖入队失败、跨重启补发、冷却落盘失败幂等与停用/结束策略', t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tp-exdiv-240-'));
+  const notifyFile = join(dataDir, 'notify.sqlite');
+  let clock = Date.UTC(2026, 11, 16, 18, 0, 0);
+  const now = () => clock;
+
+  const makeCsvForDilutionPct = (pct: number) => {
+    const shares = Math.round(KORU_BASELINE_SHARES * (1 + pct / 100));
+    return [
+      'Account,KORU',
+      `Shares Outstanding,${shares}`,
+      'TradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,Price,MarketValue,Cusip,HoldingsPercent',
+      '12/16/2026,KORU,EWY,"ISHARES MSCI SOUTH KOREA ETF","3,122,750",120.80,"$377,228,200.00",464286772,55.12%',
+    ].join('\n');
+  };
+
+  let currentDilutionPct = 22; // 跨越 10/15/20 档
+  const fakeHl: HlXyzClient = {
+    async info() { return {}; },
+    async placeIocOrder() { return { outcome: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'unused' }; },
+    async reconcileOrder() { return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'unused' }; },
+    async cancelByCloid() { return false; },
+    async readClearinghouse() { return { accountValueUsd: 0, withdrawableUsd: 0, positions: [] }; },
+  };
+  const makeFeed = (): ExDivMarketFeed => ({
+    getCachedQuote: () => null,
+    getCachedBinanceQuote: sym => makeQuote({ symbol: sym, mid: sym === 'KORUUSDT' ? 5.84 : 120.80, indexPrice: sym === 'KORUUSDT' ? 5.84 : 120.80, receivedAt: clock - 1_000 }),
+    fetchEventQuote: async ev => ({ eventId: ev.id, leg1: null, leg2: null, fetchedAt: clock, stale: true, error: null }),
+    refreshEvents: async () => new Map(),
+    resolveHlXyzAsset: async () => ({ assetId: 110_001, szDecimals: 2 }),
+    resolveBinanceRule: async () => ({ stepSize: '0.1', tickSize: '0.001', minQty: '0.1', minNotional: 5 }),
+  });
+
+  const openPair = (opts: { feishu?: { webhook: string; secret: string } | null; alertEnabled?: (cat: string) => boolean } = {}) => {
+    const store = openExDivStore(dataDir, now);
+    const notifier = createNotifier({
+      file: notifyFile,
+      events: () => [],
+      latestSeq: () => 0,
+      job: () => null,
+      feishu: opts.feishu === undefined ? { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/offline-240', secret: 'offline-240-secret' } : opts.feishu,
+      ...(opts.alertEnabled ? { alertEnabled: opts.alertEnabled } : {}),
+      now,
+      log: () => {},
+    });
+    const accounts = createExDivAccounts({ dataDir, hlClient: fakeHl });
+    const engine = createExDivEngine({
+      store,
+      feed: makeFeed(),
+      accounts,
+      hlClient: fakeHl,
+      now,
+      fetchImpl: async () => new Response(makeCsvForDilutionPct(currentDilutionPct), { status: 200 }),
+      notify: (cat, text) => notifier.notify(text, cat),
+      notifyOnce: (key, cat, text) => notifier.notifyOnce(key, text, cat),
+      log: () => {},
+    });
+    return {
+      store,
+      notifier,
+      engine,
+      close() {
+        try { store.close(); } catch { /* closed */ }
+        try { notifier.close(); } catch { /* closed */ }
+      },
+    };
+  };
+
+  const inspectNotifyDb = () => {
+    const db = new DatabaseSync(notifyFile);
+    try {
+      const rows = db.prepare('SELECT id, text FROM outbox ORDER BY id ASC').all() as { id: number; text: string }[];
+      const onceCount = (db.prepare('SELECT COUNT(*) AS n FROM once').get() as { n: number }).n;
+      return { rows, onceCount };
+    } finally {
+      db.close();
+    }
+  };
+  const execNotifySql = (sql: string) => {
+    const db = new DatabaseSync(notifyFile);
+    try { db.exec(sql); } finally { db.close(); }
+  };
+
+  let pair = openPair();
+  t.after(() => {
+    pair.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  // 写入 22% 稀释快照到缓存并重开引擎，确保 koruFetcher 装载最新快照
+  const seedHoldings = (pct: number) => {
+    const snap = parseKoruHoldingsCsv(makeCsvForDilutionPct(pct), clock);
+    pair.store.setMeta('koru_holdings_cache', JSON.stringify(snap));
+  };
+  seedHoldings(22);
+  pair.close();
+  pair = openPair();
+
+  // 1. 注入 outbox INSERT 失败：不得持久化 alert_dedup 冷却，保留 pending_alert_handoffs，不漏报
+  execNotifySql(`CREATE TRIGGER fail_outbox_240 BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'injected_outbox_fail'); END;`);
+  pair.engine.evaluateKoruAlerts();
+  assert.equal(inspectNotifyDb().rows.length, 0);
+  assert.equal(inspectNotifyDb().onceCount, 0, 'notifyOnce 事务必须回滚 once 与 outbox');
+  assert.equal(pair.store.wasAlertSentRecently('koru:dilution:2026-12-29:tier:20', 30 * 86_400_000, clock), false);
+  assert.equal(pair.store.wasAlertSentRecently('koru:dilution:2026-12-29:tier:15', 30 * 86_400_000, clock), false);
+  assert.equal(pair.store.wasAlertSentRecently('koru:dilution:2026-12-29:tier:10', 30 * 86_400_000, clock), false);
+  assert.equal(pair.store.listPendingAlertHandoffs().length, 1);
+
+  // 连续再次失败也不得膨胀 pending 列表
+  clock += 5_000;
+  pair.engine.evaluateKoruAlerts();
+  assert.equal(pair.store.listPendingAlertHandoffs().length, 1);
+  assert.equal(inspectNotifyDb().rows.length, 0);
+
+  // 2. 跨进程重启后解除 outbox 故障：恢复补发且严格入队 1 条，并封存 10/15/20 档冷却
+  pair.close();
+  execNotifySql('DROP TRIGGER fail_outbox_240;');
+  clock += 10_000;
+  pair = openPair();
+  pair.engine.evaluateKoruAlerts();
+  const afterRecover = inspectNotifyDb();
+  assert.equal(afterRecover.rows.length, 1);
+  assert.match(afterRecover.rows[0]!.text, /稀释预警 ≥20%/);
+  assert.equal(pair.store.listPendingAlertHandoffs().length, 0);
+  assert.equal(pair.store.wasAlertSentRecently('koru:dilution:2026-12-29:tier:20', 30 * 86_400_000, clock), true);
+  assert.equal(pair.store.wasAlertSentRecently('koru:dilution:2026-12-29:tier:15', 30 * 86_400_000, clock), true);
+  assert.equal(pair.store.wasAlertSentRecently('koru:dilution:2026-12-29:tier:10', 30 * 86_400_000, clock), true);
+
+  // 回落至 15% 不得误报
+  clock += 60_000;
+  seedHoldings(16);
+  pair.close();
+  pair = openPair();
+  pair.engine.evaluateKoruAlerts();
+  assert.equal(inspectNotifyDb().rows.length, 1);
+
+  // 3. outbox 入队成功但 alert_dedup 落盘失败（模拟两阶段间崩溃）：重启恢复重放同一 deliveryKey，outbox 严格只新增 1 条（总计 2 条）
+  clock += 60_000;
+  currentDilutionPct = 32; // 触发 tier:30
+  seedHoldings(32);
+  pair.close();
+  pair = openPair();
+  pair.store.db.exec(`CREATE TRIGGER fail_dedup_240 BEFORE INSERT ON alert_dedup BEGIN SELECT RAISE(ABORT, 'injected_dedup_fail'); END;`);
+  pair.engine.evaluateKoruAlerts();
+  assert.equal(inspectNotifyDb().rows.length, 2, 'outbox 必须已收到 tier:30');
+  assert.equal(pair.store.wasAlertSentRecently('koru:dilution:2026-12-29:tier:30', 30 * 86_400_000, clock), false);
+  assert.equal(pair.store.listPendingAlertHandoffs().length, 1, '冷却未落盘时必须保留原 deliveryKey 待确认');
+
+  // 模拟进程重启并移除 alert_dedup 故障：重放同一 deliveryKey，notify.sqlite once 表幂等去重 → outbox 仍为 2 条，且补齐 tier:30 冷却
+  pair.store.db.exec('DROP TRIGGER fail_dedup_240;');
+  pair.close();
+  clock += 10_000;
+  pair = openPair();
+  pair.engine.evaluateKoruAlerts();
+  assert.equal(inspectNotifyDb().rows.length, 2, '崩溃重启重放同一 deliveryKey 严禁重复写入 outbox');
+  assert.equal(pair.store.listPendingAlertHandoffs().length, 0);
+  assert.equal(pair.store.wasAlertSentRecently('koru:dilution:2026-12-29:tier:30', 30 * 86_400_000, clock), true);
+
+  // 4. 明确停用（alertOpportunityEnabled = false）丢弃待交接机会提醒且不写 outbox
+  clock += 60_000;
+  currentDilutionPct = 55; // 触发 tier:50
+  seedHoldings(55);
+  pair.close();
+  pair = openPair();
+  execNotifySql(`CREATE TRIGGER fail_outbox_240b BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'injected_outbox_fail'); END;`);
+  pair.engine.evaluateKoruAlerts();
+  assert.equal(pair.store.listPendingAlertHandoffs().length, 1);
+  execNotifySql('DROP TRIGGER fail_outbox_240b;');
+  pair.engine.saveSettings(
+    { expectedRevision: pair.store.getSettings().revision, settings: { alertOpportunityEnabled: false } },
+    'disable-alerts-240', 's1',
+  );
+  pair.engine.evaluateKoruAlerts();
+  assert.equal(pair.store.listPendingAlertHandoffs().length, 0, '停用机会提醒后必须清理待交接，不再补发');
+  assert.equal(inspectNotifyDb().rows.length, 2);
+
+  // 5. 活动结束（now >= cutoffUtcMs）丢弃待交接提醒且不写 outbox
+  pair.engine.saveSettings(
+    { expectedRevision: pair.store.getSettings().revision, settings: { alertOpportunityEnabled: true } },
+    'reenable-alerts-240', 's1',
+  );
+  execNotifySql(`CREATE TRIGGER fail_outbox_240c BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'injected_outbox_fail'); END;`);
+  pair.engine.evaluateKoruAlerts();
+  assert.equal(pair.store.listPendingAlertHandoffs().length, 1);
+  execNotifySql('DROP TRIGGER fail_outbox_240c;');
+  clock = computeNyCutoffUtcMs('2026-12-29') + 1_000;
+  pair.engine.evaluateKoruAlerts();
+  assert.equal(pair.store.listPendingAlertHandoffs().length, 0, '活动结束后必须丢弃过期提醒');
+  assert.equal(inspectNotifyDb().rows.length, 2);
+
+  // 6. 飞书分类开关关闭与无机器人（feishu: null）场景：按策略静默并收口，不死循环、不多写 outbox
+  clock = Date.UTC(2026, 11, 17, 18, 0, 0);
+  seedHoldings(55);
+  pair.close();
+  pair = openPair({ alertEnabled: () => false });
+  pair.engine.evaluateKoruAlerts();
+  assert.equal(pair.store.listPendingAlertHandoffs().length, 0);
+  assert.equal(inspectNotifyDb().rows.length, 2);
+
+  // 无机器人（feishu: null）：触发一条新告警（如 funding-spike），不死循环且 outbox 零新增
+  pair.close();
+  const noBotDir = mkdtempSync(join(tmpdir(), 'tp-exdiv-240-nobot-'));
+  t.after(() => rmSync(noBotDir, { recursive: true, force: true }));
+  const noBotNotify = join(noBotDir, 'notify.sqlite');
+  const noBotStore = openExDivStore(noBotDir, now);
+  const noBotNotifier = createNotifier({
+    file: noBotNotify,
+    events: () => [],
+    latestSeq: () => 0,
+    job: () => null,
+    feishu: null,
+    now,
+    log: () => {},
+  });
+  noBotStore.setMeta('koru_holdings_cache', JSON.stringify(parseKoruHoldingsCsv(makeCsvForDilutionPct(22), clock)));
+  const noBotEngine = createExDivEngine({
+    store: noBotStore,
+    feed: makeFeed(),
+    accounts: createExDivAccounts({ dataDir: noBotDir, hlClient: fakeHl }),
+    hlClient: fakeHl,
+    now,
+    notify: (cat, text) => noBotNotifier.notify(text, cat),
+    notifyOnce: (key, cat, text) => noBotNotifier.notifyOnce(key, text, cat),
+    log: () => {},
+  });
+  noBotEngine.evaluateKoruAlerts();
+  assert.equal(noBotStore.listPendingAlertHandoffs().length, 0);
+  assert.equal(noBotStore.wasAlertSentRecently('koru:dilution:2026-12-29:tier:20', 30 * 86_400_000, clock), true);
+  noBotStore.close();
+  noBotNotifier.close();
+  const noBotDb = new DatabaseSync(noBotNotify);
+  try {
+    const count = (noBotDb.prepare('SELECT COUNT(*) AS n FROM outbox').get() as { n: number }).n;
+    assert.equal(count, 0, '无机器人时不得写入 outbox');
+  } finally {
+    noBotDb.close();
+  }
 });

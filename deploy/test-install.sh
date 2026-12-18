@@ -118,6 +118,8 @@ if part_is 1 || part_is 5 || part_is 6; then
 # A second package with different contents, for the upgrade; part 1 derives the release without the update helper from it.
 copy_source_tree "$tmp/src-b" v9999.0.2
 printf '\n升级测试\n' >>"$tmp/src-b/README.md"
+printf '\n// upgrade-fixture-b\n' >>"$tmp/src-b/src/service/main.ts"
+printf '\n// upgrade-fixture-b\n' >>"$tmp/src-b/src/dex/main.ts"
 fast_gzip "$tmp/src-b"
 bash "$tmp/src-b/deploy/package.sh" "$tmp/b" >/dev/null
 ci_sign_release "$tmp/b" v9999.0.2
@@ -474,7 +476,25 @@ check '修复安装缺失 current 仍使用持久部署记录防降级' '[[ $sta
 ln -s "$first" "$TP_APP_DIR/current"
 run_release "$tmp/a" --latest-version "$original_tag" && status=0 || status=$?
 check '过时的 current 不能覆盖更新的部署记录' '[[ $status -ne 0 && "$(cat "$TP_APP_DIR/.deployment/current")" == "$second" ]] && grep -q "低于已装版本" "$tmp/out"'
+# #237: Stale current pointing at A while .deployment/current is B (with distinct component digests) must fail closed on config-only runs.
+check '升级包 B 与 A 具有不同的组件摘要' '! cmp -s "$first/.executor-sha256" "$second/.executor-sha256" && ! cmp -s "$first/.dex-sha256" "$second/.dex-sha256"'
+cp -- "$TP_CONF_DIR/config.json" "$tmp/config.before-stale"
+cp -- "$TP_UNIT_FILE" "$tmp/unit.before-stale"
+TP_RELEASE_BASE=https://127.0.0.1:9/none run --watch-off && status=0 || status=$?
+check '过时 current 下 --watch-off 拒绝仅改配置且不降级组件与部署记录' '[[ $status -ne 0 && "$(cat "$TP_APP_DIR/.deployment/current")" == "$second" && "$(readlink -f "$TP_APP_DIR/executor")" == "$second" && "$(readlink -f "$TP_APP_DIR/dex")" == "$second" ]] && cmp -s "$tmp/config.before-stale" "$TP_CONF_DIR/config.json" && cmp -s "$tmp/unit.before-stale" "$TP_UNIT_FILE" && grep -q "不一致" "$tmp/out"'
+printf 'stale-current-pw\n' | TP_RELEASE_BASE=https://127.0.0.1:9/none run --set-password --password-stdin && status=0 || status=$?
+check '过时 current 下 --set-password 拒绝执行且不写密码不降级' '[[ $status -ne 0 && ! -e "$TP_CONF_DIR/login-password" && "$(cat "$TP_APP_DIR/.deployment/current")" == "$second" && "$(readlink -f "$TP_APP_DIR/executor")" == "$second" ]] && grep -q "不一致" "$tmp/out"'
+printf '%s\n\n%s\n' "$dex_account" "$dex_address" | TP_RELEASE_BASE=https://127.0.0.1:9/none run --set-dex-keys --dex-keys-stdin && status=0 || status=$?
+check '过时 current 下 --set-dex-keys 拒绝执行且不写账户不降级' '[[ $status -ne 0 && ! -e "$TP_DEX_CONF_DIR/keys.env" && "$(cat "$TP_APP_DIR/.deployment/current")" == "$second" && "$(readlink -f "$TP_APP_DIR/dex")" == "$second" ]] && grep -q "不一致" "$tmp/out"'
+TP_RELEASE_BASE=https://127.0.0.1:9/none run --unset-dex-keys && status=0 || status=$?
+check '过时 current 下 --unset-dex-keys 拒绝执行且保留部署记录' '[[ $status -ne 0 && "$(cat "$TP_APP_DIR/.deployment/current")" == "$second" && "$(readlink -f "$TP_APP_DIR/dex")" == "$second" ]] && grep -q "不一致" "$tmp/out"'
 mv -Tf "$TP_APP_DIR/current.saved" "$TP_APP_DIR/current"
+mv -- "$TP_APP_DIR/.deployment/current" "$tmp/dep-current.saved"
+TP_RELEASE_BASE=https://127.0.0.1:9/none run --watch-off && status=0 || status=$?
+mv -- "$tmp/dep-current.saved" "$TP_APP_DIR/.deployment/current"
+check '部署记录 .deployment/current 缺失时仅改配置 fail-closed' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/executor")" == "$second" ]] && grep -q "无法核对部署记录" "$tmp/out"'
+TP_RELEASE_BASE=https://127.0.0.1:9/none run --watch-off && status=0 || status=$?
+check '健康状态下 --watch-off 仍可离线仅改配置且保持在版本 B' '[[ $status -eq 0 && "$(cat "$TP_APP_DIR/.deployment/current")" == "$second" && "$(readlink -f "$TP_APP_DIR/current")" == "$second" && "$(readlink -f "$TP_APP_DIR/executor")" == "$second" ]]'
 mv "$second/VERSION" "$second/VERSION.saved"
 run_release "$tmp/b" --latest-version v9999.0.2 && status=0 || status=$?
 mv "$second/VERSION.saved" "$second/VERSION"

@@ -20,11 +20,11 @@ import type { ExDivMarketFeed } from './market-feed.ts';
 import { binanceDividendWindow, computeEventPricing, openBlockReason } from './pricing.ts';
 import type { ExDivStore, TradeRequestRecord } from './store.ts';
 import {
-  sanitizeErrorText, type ExDivAutoRule, type ExDivEvent, type ExDivEventQuote, type ExDivEventRowView,
+  effectiveLegQuoteAt, sanitizeErrorText, type ExDivAutoRule, type ExDivEvent, type ExDivEventQuote, type ExDivEventRowView,
   type ExDivJob, type ExDivJobLeg, type ExDivLegQuote, type ExDivMode, type ExDivPosition,
   type ExDivPreview, type ExDivRebalancePreview, type ExDivSettings, type ExDivSide, type ExDivStateView,
   type ExDivVenue, type KoruHoldingsSnapshot, type KoruMonitorView, type KoruPositionCheck,
-  type KoruRebalanceConfig, type KoruRebalanceOutcome,
+  type KoruRebalanceConfig, type KoruRebalanceOutcome, type PendingExDivAlertHandoff,
 } from './types.ts';
 
 const KORU_HOLDINGS_META_KEY = 'koru_holdings_cache';
@@ -272,6 +272,8 @@ export interface ExDivEngineOptions {
   /** 远端 Binance L205 冲突检查（检查账户远端持仓与挂单，排除本模块自有在持合约；读取失败时返回阻塞原因 fail-closed）。 */
   remoteOilConflicts?: (symbols: readonly string[], ownLiveSymbols: ReadonlySet<string>, signal: AbortSignal) => Promise<string[]>;
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
+  /** 可选按稳定 deliveryKey 幂等入队（对接 Feishu notifier.notifyOnce，用于可靠告警交接）。 */
+  notifyOnce?: (deliveryKey: string, category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => boolean | void;
   log?: (line: string) => void;
 }
 
@@ -1521,7 +1523,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const { stepSize, tickSize, bid, ask } = quote.leg2;
     return {
       preview, event, accounts: accountKeys, positionHash: position ? hashPayload(position) : null,
-      quoteValidUntil: Math.min(quote.leg1.receivedAt, quote.leg2.receivedAt) + settings.maxQuoteAgeMs,
+      quoteValidUntil: Math.min(effectiveLegQuoteAt(quote.leg1), effectiveLegQuoteAt(quote.leg2)) + settings.maxQuoteAgeMs,
       settingsRevision: settings.revision, ...(params.autoOpen ? { autoQuote: quote } : {}),
       leg2Quote: { stepSize, tickSize, bid, ask },
       ...(usePathAIndexRatio ? { leg1IndexPrice, leg2IndexPrice } : {}),
@@ -2662,7 +2664,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             break;
           }
           const curSettings = store.getSettings();
-          sliceQuoteValidUntil = currentEwyQuote.receivedAt + curSettings.maxQuoteAgeMs;
+          sliceQuoteValidUntil = effectiveLegQuoteAt(currentEwyQuote) + curSettings.maxQuoteAgeMs;
           if (now() > sliceQuoteValidUntil || !(currentEwyQuote.bid > 0) || !(currentEwyQuote.ask > 0)) {
             stoppedReason = `第 ${slice} 笔 EWYUSDT 盘口已过期或缺失，停止后续拆单`;
             break;
@@ -2841,11 +2843,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         if (outcome === 'partial_capped' && source === 'auto') {
           const capKey = `koru:rebalance-blocked:${nyDate}:partial_capped`;
           if (!store.wasAlertSentRecently(capKey, 24 * 3_600_000, t)) {
-            store.markAlertSent(capKey, t);
-            notify(
-              'exdiv-arb-fault',
-              `【KORU/EWY 自动加多已触顶 · ${nyDate}】EWYUSDT 已受名义上限 $${cappedAtUsd!.toFixed(2)} 截断（剩余偏离 ${remainDriftPct >= 0 ? '+' : ''}${remainDriftPct.toFixed(2)}%）；如需继续对冲，请补充保证金/调高 EWY 上限，或手动减空/止盈 KORUUSDT。`,
-            );
+            handoffDedupAlert({
+              category: 'exdiv-arb-fault',
+              key: capKey,
+              text: `【KORU/EWY 自动加多已触顶 · ${nyDate}】EWYUSDT 已受名义上限 $${cappedAtUsd!.toFixed(2)} 截断（剩余偏离 ${remainDriftPct >= 0 ? '+' : ''}${remainDriftPct.toFixed(2)}%）；如需继续对冲，请补充保证金/调高 EWY 上限，或手动减空/止盈 KORUUSDT。`,
+              nowMs: t,
+              expiresAt: t + 24 * 3_600_000,
+              opportunityGated: false,
+            });
           }
         }
         return { job, position: finalPos, outcome };
@@ -2928,7 +2933,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const ewyIdx = ewyQ && typeof ewyQ.indexPrice === 'number' && Number.isFinite(ewyQ.indexPrice) && ewyQ.indexPrice > 0
       ? ewyQ.indexPrice : null;
     if (!koruQ || !ewyQ || koruQ.symbol !== 'KORUUSDT' || ewyQ.symbol !== 'EWYUSDT'
-      || quote.stale || t - koruQ.receivedAt > settings.maxQuoteAgeMs || t - ewyQ.receivedAt > settings.maxQuoteAgeMs
+      || quote.stale
+      || t - effectiveLegQuoteAt(koruQ) > settings.maxQuoteAgeMs
+      || t - effectiveLegQuoteAt(ewyQ) > settings.maxQuoteAgeMs
       || koruIdx === null || ewyIdx === null || !(ewyQ.bid > 0) || !(ewyQ.ask > 0)) {
       throw new ContractError(409, 'index_unavailable', '缺少双腿新鲜币安指数价或 EWYUSDT 盘口，按严格指数价规则拒绝调仓');
     }
@@ -3074,7 +3081,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       createdAt,
       expiresAt: createdAt + PREVIEW_TTL_MS,
     };
-    const quoteValidUntil = Math.min(koruQ.receivedAt, ewyQ.receivedAt) + settings.maxQuoteAgeMs;
+    const quoteValidUntil = Math.min(effectiveLegQuoteAt(koruQ), effectiveLegQuoteAt(ewyQ)) + settings.maxQuoteAgeMs;
+    if (createdAt > quoteValidUntil) {
+      throw new ContractError(409, 'index_unavailable', '缺少双腿新鲜币安指数价或 EWYUSDT 盘口，按严格指数价规则拒绝调仓');
+    }
     rebalancePreviews.set(preview.previewId, {
       preview,
       event,
@@ -3241,6 +3251,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       return await trackExecuting((async (): Promise<{ outcome: KoruRebalanceOutcome | 'skipped'; job?: ExDivJob; position?: ExDivPosition; message?: string }> => {
         recoverInFlight(false);
         const settings = store.getSettings();
+        const failedAlertKeys = flushPendingAlertHandoffs(now(), settings.alertOpportunityEnabled);
         const config = store.getKoruRebalanceConfig();
         if (!config.enabled || settings.mode !== 'live') {
           return { outcome: 'skipped', message: 'disabled_or_not_live' };
@@ -3335,7 +3346,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         const ewyIdx = ewyQ && typeof ewyQ.indexPrice === 'number' && Number.isFinite(ewyQ.indexPrice) && ewyQ.indexPrice > 0
           ? ewyQ.indexPrice : null;
         if (!koruQ || !ewyQ || koruQ.symbol !== 'KORUUSDT' || ewyQ.symbol !== 'EWYUSDT'
-          || quote.stale || qt - koruQ.receivedAt > settings.maxQuoteAgeMs || qt - ewyQ.receivedAt > settings.maxQuoteAgeMs
+          || quote.stale
+          || qt - effectiveLegQuoteAt(koruQ) > settings.maxQuoteAgeMs
+          || qt - effectiveLegQuoteAt(ewyQ) > settings.maxQuoteAgeMs
           || koruIdx === null || ewyIdx === null || !(ewyQ.bid > 0) || !(ewyQ.ask > 0)) {
           const msg = '缺少双腿新鲜币安指数价或 EWYUSDT 盘口，本轮跳过自动调仓';
           store.saveKoruRebalanceState({ ...store.getKoruRebalanceState(), lastAutoOutcome: 'skipped_index', lastAutoAt: qt, lastAutoMessage: msg });
@@ -3359,7 +3372,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
         // 发单前强制币安实仓交叉核对（先记录仓位哈希防并发修改误标 attention）
         const expectedPosHash = hashPayload(pos);
-        const quoteValidUntil = Math.min(koruQ.receivedAt, ewyQ.receivedAt) + settings.maxQuoteAgeMs;
+        const quoteValidUntil = Math.min(effectiveLegQuoteAt(koruQ), effectiveLegQuoteAt(ewyQ)) + settings.maxQuoteAgeMs;
         const remoteCheck = await checkBinanceRemotePosition({
           pos,
           tolPct: config.positionMismatchTolerancePct,
@@ -3405,11 +3418,15 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           });
           const dedupKey = `koru:rebalance-blocked:${nyDate}:${outcome}`;
           if (!store.wasAlertSentRecently(dedupKey, 24 * 3_600_000, bt)) {
-            store.markAlertSent(dedupKey, bt);
-            notify(
-              'exdiv-arb-fault',
-              `【KORU/EWY 自动加多护栏拦截 · ${nyDate}】${msg}；本次未发单且不锁仓，请视情况补充保证金、调高 EWY 上限，或手动减空/止盈 KORUUSDT。`,
-            );
+            handoffDedupAlert({
+              category: 'exdiv-arb-fault',
+              key: dedupKey,
+              text: `【KORU/EWY 自动加多护栏拦截 · ${nyDate}】${msg}；本次未发单且不锁仓，请视情况补充保证金、调高 EWY 上限，或手动减空/止盈 KORUUSDT。`,
+              nowMs: bt,
+              expiresAt: bt + 24 * 3_600_000,
+              opportunityGated: false,
+              failedInCurrentTick: failedAlertKeys,
+            });
           }
           return { outcome, message: msg };
         };
@@ -4163,28 +4180,122 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     }
   }
 
+  function deliverPendingHandoff(rec: PendingExDivAlertHandoff, nowMs: number): boolean {
+    try {
+      if (options.notifyOnce) {
+        options.notifyOnce(rec.deliveryKey, rec.category, rec.text);
+      } else {
+        notify(rec.category, rec.text);
+      }
+    } catch (err) {
+      log(`除息套利告警入队失败（保留待交接，未写冷却 ${rec.key}）：${sanitizeErrorText(err)}`);
+      return false;
+    }
+    try {
+      store.acknowledgeAlertHandoff(rec.deliveryKey, [rec.key, ...rec.extraKeys], nowMs);
+      return true;
+    } catch (err) {
+      log(`除息套利告警冷却落盘失败（保留待交接以便幂等确认 ${rec.key}）：${sanitizeErrorText(err)}`);
+      return false;
+    }
+  }
+
+  function flushPendingAlertHandoffs(nowMs: number, alertOpportunityEnabled: boolean): Set<string> {
+    const failedKeys = new Set<string>();
+    let pending: PendingExDivAlertHandoff[];
+    try {
+      pending = store.listPendingAlertHandoffs();
+    } catch (err) {
+      log(`读取除息套利待交接告警失败：${sanitizeErrorText(err)}`);
+      return failedKeys;
+    }
+    if (pending.length === 0) return failedKeys;
+    const discardKeys: string[] = [];
+    const active: PendingExDivAlertHandoff[] = [];
+    for (const rec of pending) {
+      if (nowMs >= rec.expiresAt || (rec.opportunityGated && !alertOpportunityEnabled)) {
+        discardKeys.push(rec.deliveryKey);
+      } else {
+        active.push(rec);
+      }
+    }
+    if (discardKeys.length > 0) {
+      try {
+        store.discardPendingAlertHandoffs(discardKeys);
+      } catch (err) {
+        log(`清理失效除息套利待交接告警失败：${sanitizeErrorText(err)}`);
+      }
+    }
+    for (const rec of active) {
+      if (!deliverPendingHandoff(rec, nowMs)) {
+        failedKeys.add(rec.deliveryKey);
+      }
+    }
+    return failedKeys;
+  }
+
+  function handoffDedupAlert(params: {
+    category: 'exdiv-arb-fault' | 'exdiv-arb-progress';
+    key: string;
+    extraKeys?: readonly string[];
+    text: string;
+    nowMs: number;
+    expiresAt: number;
+    opportunityGated: boolean;
+    failedInCurrentTick?: ReadonlySet<string>;
+  }): boolean {
+    const extraKeys = [...new Set((params.extraKeys ?? []).filter(k => k && k !== params.key))];
+    const candidate: PendingExDivAlertHandoff = {
+      deliveryKey: `exdiv:${params.key}:${params.nowMs}:${randomUUID().slice(0, 8)}`,
+      category: params.category,
+      key: params.key,
+      extraKeys,
+      text: params.text,
+      createdAt: params.nowMs,
+      expiresAt: params.expiresAt,
+      opportunityGated: params.opportunityGated,
+    };
+    let staged: { record: PendingExDivAlertHandoff; created: boolean };
+    try {
+      staged = store.stagePendingAlertHandoff(candidate);
+    } catch (err) {
+      log(`除息套利告警待交接落盘失败（跳过发送 ${params.key}）：${sanitizeErrorText(err)}`);
+      return false;
+    }
+    if (!staged.created && params.failedInCurrentTick?.has(staged.record.deliveryKey)) {
+      return false;
+    }
+    return deliverPendingHandoff(staged.record, params.nowMs);
+  }
+
   function evaluateOpportunityAlerts(): void {
     const settings = store.getSettings();
-    if (!settings.alertOpportunityEnabled) return;
     const t = now();
+    const failedKeys = flushPendingAlertHandoffs(t, settings.alertOpportunityEnabled);
+    if (!settings.alertOpportunityEnabled) return;
     for (const row of computeRows()) {
       if (!row.event.enabled || !row.pricing.executable) continue;
       if (row.pricing.msToCutoff <= 0 || row.pricing.msToCutoff > 48 * 3_600_000) continue;
       if (row.pricing.netYieldLeg1Bp < settings.alertMinNetYieldBp) continue;
       const dedupKey = `opp:${row.event.id}:${row.event.exDate}`;
       if (store.wasAlertSentRecently(dedupKey, 4 * 3_600_000, t)) continue;
-      store.markAlertSent(dedupKey, t);
       const hrs = (row.pricing.msToCutoff / 3_600_000).toFixed(1);
-      notify(
-        'exdiv-arb-progress',
-        `【除息套利机会 · 路径 ${row.event.path}】${row.event.name}（除息日 ${row.event.exDate}，距切价 ${hrs}h）：预估净收益 +${row.pricing.netYieldLeg1Bp.toFixed(1)} bp（参考 $${row.pricing.notionalLeg1Usd} 约 +$${row.pricing.expectedPnlUsd.toFixed(2)}）${row.event.exemptionStatus === 'unverified' ? ' [注意：豁免未核实]' : ''}`,
-      );
+      handoffDedupAlert({
+        category: 'exdiv-arb-progress',
+        key: dedupKey,
+        text: `【除息套利机会 · 路径 ${row.event.path}】${row.event.name}（除息日 ${row.event.exDate}，距切价 ${hrs}h）：预估净收益 +${row.pricing.netYieldLeg1Bp.toFixed(1)} bp（参考 $${row.pricing.notionalLeg1Usd} 约 +$${row.pricing.expectedPnlUsd.toFixed(2)}）${row.event.exemptionStatus === 'unverified' ? ' [注意：豁免未核实]' : ''}`,
+        nowMs: t,
+        expiresAt: row.event.cutoffUtcMs,
+        opportunityGated: true,
+        failedInCurrentTick: failedKeys,
+      });
     }
   }
 
   function evaluateKoruAlerts(): void {
     const settings = store.getSettings();
     const t = now();
+    const failedKeys = flushPendingAlertHandoffs(t, settings.alertOpportunityEnabled);
     const view = buildKoruMonitorView(settings, store.listActivePositions(), t);
     evaluateKoruMonitorAlerts({
       view,
@@ -4194,6 +4305,16 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       wasAlertSentRecently: (key, cooldownMs, ts) => store.wasAlertSentRecently(key, cooldownMs, ts),
       markAlertSent: (key, ts) => store.markAlertSent(key, ts),
       notify,
+      emitAlert: alert => handoffDedupAlert({
+        category: alert.category,
+        key: alert.key,
+        extraKeys: alert.extraKeys,
+        text: alert.text,
+        nowMs: t,
+        expiresAt: alert.expiresAt,
+        opportunityGated: true,
+        failedInCurrentTick: failedKeys,
+      }),
     });
   }
 

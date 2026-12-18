@@ -4,6 +4,7 @@ import { anySignal } from '../any-signal.mjs';
 import type { FetchLike } from '../live/http.ts';
 import { computeNyCutoffUtcMs, nyseMarketCloseInfo } from './calendar.ts';
 import {
+  effectiveLegQuoteAt,
   sanitizeErrorText,
   type ExDivLegQuote,
   type ExDivMode,
@@ -524,8 +525,10 @@ export function computeKoruMonitorView(params: ComputeKoruMonitorViewParams): Ko
   const ewyMid = validPositive(ewyQuote?.mid);
   const ewyIndexPrice = validPositive(ewyQuote?.indexPrice);
 
-  const koruFresh = koruQuote !== null && koruMid !== null && nowMs - koruQuote.receivedAt <= maxQuoteAgeMs;
-  const ewyFresh = ewyQuote !== null && ewyMid !== null && nowMs - ewyQuote.receivedAt <= maxQuoteAgeMs;
+  const koruAt = koruQuote ? effectiveLegQuoteAt(koruQuote) : null;
+  const ewyAt = ewyQuote ? effectiveLegQuoteAt(ewyQuote) : null;
+  const koruFresh = koruAt !== null && koruMid !== null && nowMs - koruAt <= maxQuoteAgeMs;
+  const ewyFresh = ewyAt !== null && ewyMid !== null && nowMs - ewyAt <= maxQuoteAgeMs;
   const quoteFresh = koruFresh && ewyFresh;
 
   // 1. 穿透估值（优先使用新鲜币安 KORU 指数价，缺席时回退 CSV 隐含净值）
@@ -598,9 +601,9 @@ export function computeKoruMonitorView(params: ComputeKoruMonitorViewParams): Ko
     )
     : null;
 
-  const quoteReceivedAt = koruQuote && ewyQuote
-    ? Math.min(koruQuote.receivedAt, ewyQuote.receivedAt)
-    : koruQuote?.receivedAt ?? ewyQuote?.receivedAt ?? null;
+  const quoteReceivedAt = koruAt !== null && ewyAt !== null
+    ? Math.min(koruAt, ewyAt)
+    : koruAt ?? ewyAt ?? null;
 
   const market: KoruMarketMetrics = {
     quoteFresh,
@@ -735,6 +738,15 @@ export interface KoruAlertEmitted {
   text: string;
 }
 
+export interface KoruAlertCandidate {
+  category: 'exdiv-arb-fault' | 'exdiv-arb-progress';
+  key: string;
+  extraKeys: readonly string[];
+  cooldownMs: number;
+  text: string;
+  expiresAt: number;
+}
+
 export interface EvaluateKoruMonitorAlertsParams {
   view: KoruMonitorView;
   alertOpportunityEnabled: boolean;
@@ -743,6 +755,8 @@ export interface EvaluateKoruMonitorAlertsParams {
   wasAlertSentRecently: (key: string, cooldownMs: number, nowMs: number) => boolean;
   markAlertSent: (key: string, nowMs: number) => void;
   notify: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
+  /** 可选可靠交接回调（#240）：持久待交接 -> notifyOnce -> 成功后再写冷却。返回是否已成功交接。 */
+  emitAlert?: (alert: KoruAlertCandidate) => boolean;
 }
 
 export function evaluateKoruMonitorAlerts(params: EvaluateKoruMonitorAlertsParams): KoruAlertEmitted[] {
@@ -754,16 +768,29 @@ export function evaluateKoruMonitorAlerts(params: EvaluateKoruMonitorAlertsParam
     wasAlertSentRecently,
     markAlertSent,
     notify,
+    emitAlert,
   } = params;
 
   if (!alertOpportunityEnabled || nowMs >= view.cutoffUtcMs) return [];
 
   const emitted: KoruAlertEmitted[] = [];
   const { market, valuation, rebalance, holdings, holdingsStale } = view;
-  const emit = (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', key: string, text: string, extraKeys: readonly string[] = []) => {
+  const emit = (
+    category: 'exdiv-arb-fault' | 'exdiv-arb-progress',
+    key: string,
+    text: string,
+    cooldownMs: number,
+    extraKeys: readonly string[] = [],
+  ) => {
+    if (emitAlert) {
+      if (emitAlert({ category, key, extraKeys, cooldownMs, text, expiresAt: view.cutoffUtcMs })) {
+        emitted.push({ category, key, text });
+      }
+      return;
+    }
+    notify(category, text);
     markAlertSent(key, nowMs);
     for (const k of extraKeys) markAlertSent(k, nowMs);
-    notify(category, text);
     emitted.push({ category, key, text });
   };
 
@@ -788,6 +815,7 @@ export function evaluateKoruMonitorAlerts(params: EvaluateKoruMonitorAlertsParam
         'exdiv-arb-progress',
         key,
         `【KORU 贴水起跑观察 · ${view.exDate}】KORUUSDT 相对指数价贴水 ${market.koruBasisBp.toFixed(1)} bp（已兑现保守估值 ${(market.discountRealizedPct ?? 0).toFixed(1)}%）；实物穿透保守估值 $${valuation.conservativeLowPerShareUsd.toFixed(4)}–$${valuation.conservativePerShareUsd.toFixed(4)}/股（+${valuation.conservativeLowYieldBp.toFixed(0)}–${valuation.conservativeYieldBp.toFixed(0)} bp，较 12/14 稀释 ${valuation.dilutionPct >= 0 ? '+' : ''}${valuation.dilutionPct.toFixed(2)}%）${fundingText}。仅供人工决策，不自动开仓。`,
+        ALERT_COOLDOWN_4H_MS,
       );
     }
   }
@@ -807,6 +835,7 @@ export function evaluateKoruMonitorAlerts(params: EvaluateKoruMonitorAlertsParam
         'exdiv-arb-progress',
         key,
         `【KORU 贴水吃满止盈观察 · ${view.exDate}】KORUUSDT 盘口贴水 ${market.koruBasisBp !== null ? market.koruBasisBp.toFixed(1) : '—'} bp，已兑现保守穿透估值 ${market.discountRealizedPct.toFixed(1)}%（阈值 ≥${KORU_ALERT_THRESHOLDS.takeProfitRealizedPct}%，保守收益率 +${valuation.conservativeYieldBp.toFixed(0)} bp），可结合仓位考虑分批止盈平仓。`,
+        ALERT_COOLDOWN_4H_MS,
       );
     }
   }
@@ -827,6 +856,7 @@ export function evaluateKoruMonitorAlerts(params: EvaluateKoruMonitorAlertsParam
         'exdiv-arb-fault',
         key,
         `【KORU/EWY 合成资金费飙升 · ${view.exDate}】空 1x KORU + 多 3x EWY 单期净付 ${market.syntheticFundingCostBp !== null ? market.syntheticFundingCostBp.toFixed(1) : '—'} bp（日化净付 ${market.dailySyntheticFundingCostBp !== null ? market.dailySyntheticFundingCostBp.toFixed(1) : '—'} bp）；当前 KORU 费率 ${koruBp} bp/${market.koruFundingIntervalHours ?? '?'}h，EWY 费率 ${ewyBp} bp/${market.ewyFundingIntervalHours ?? '?'}h，请注意持仓成本侵蚀。`,
+        ALERT_COOLDOWN_4H_MS,
       );
     }
   }
@@ -847,6 +877,7 @@ export function evaluateKoruMonitorAlerts(params: EvaluateKoruMonitorAlertsParam
         'exdiv-arb-progress',
         mainKey,
         `【KORU 份额稀释预警 ≥${maxNewTier}% · ${holdings.tradeDate}】流通股数增至 ${Math.round(holdings.sharesOutstanding).toLocaleString('en-US')}（较 12/14 稀释 +${valuation.dilutionPct.toFixed(2)}%）；锁定 EWY 股息池毛穿透降至 $${valuation.grossPerShareUsd.toFixed(4)}/股，扣 60–100 bp 保守估值 $${valuation.conservativeLowPerShareUsd.toFixed(4)}–$${valuation.conservativePerShareUsd.toFixed(4)}/股（+${valuation.conservativeLowYieldBp.toFixed(0)}–${valuation.conservativeYieldBp.toFixed(0)} bp）。`,
+        ALERT_COOLDOWN_30D_MS,
         lowerKeys,
       );
     }
@@ -873,6 +904,7 @@ export function evaluateKoruMonitorAlerts(params: EvaluateKoruMonitorAlertsParam
         'exdiv-arb-progress',
         key,
         `【KORU/EWY 收盘前调仓建议 · ${rebalance.nyDate}】模式：${modeText}（${rebalance.positionCount} 笔活跃仓位），距美股收盘约 ${minsLeft} 分钟${earlyText}；按双腿币安指数价核算，建议${dirText} EWYUSDT $${Math.abs(rebalance.deltaEwyUsd).toFixed(2)}（约 ${Math.abs(rebalance.deltaEwyShares).toFixed(4)} 股，敞口偏离 ${rebalance.driftPct >= 0 ? '+' : ''}${rebalance.driftPct.toFixed(2)}%）。`,
+        ALERT_COOLDOWN_24H_MS,
       );
     }
   }

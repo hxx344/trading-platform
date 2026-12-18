@@ -105,7 +105,43 @@ export interface ExDivLegQuote {
   minNotional: number | null;
   szDecimals: number | null;
   hlAssetId: number | null;
+  /** 各必需数据（盘口、指数/标记/资金费）最早有效采样/来源时间（ms），用于保守判龄。 */
   receivedAt: number;
+  /** 盘口（depth / l2Book）实际采样/来源有效时间（ms）。 */
+  bookReceivedAt?: number;
+  /** 指数/标记/资金费（premiumIndex / metaAndAssetCtxs）实际采样/来源有效时间（ms）。 */
+  indexReceivedAt?: number;
+  /** 交易所返回的盘口来源时间（ms，如 Binance depth.E/T、HL l2Book.time）。 */
+  bookSourceTimeMs?: number | null;
+  /** 交易所返回的指数/资金费来源时间（ms，如 Binance premiumIndex.time）。 */
+  indexSourceTimeMs?: number | null;
+}
+
+/**
+ * 返回单腿行情用于新鲜度判龄的最早保守有效时间（ms）：
+ * 取 receivedAt 与已记录的分项采样/来源时间的最小值，防止慢响应或可选请求延后盘口/指数 TTL。
+ */
+export function effectiveLegQuoteAt(
+  quote: Pick<ExDivLegQuote, 'receivedAt' | 'bookReceivedAt' | 'indexReceivedAt' | 'bookSourceTimeMs' | 'indexSourceTimeMs'>,
+): number {
+  let earliest = quote.receivedAt;
+  for (const candidate of [quote.bookReceivedAt, quote.indexReceivedAt, quote.bookSourceTimeMs, quote.indexSourceTimeMs]) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0 && candidate < earliest) {
+      earliest = candidate;
+    }
+  }
+  return earliest;
+}
+
+export interface PendingExDivAlertHandoff {
+  deliveryKey: string;
+  category: 'exdiv-arb-fault' | 'exdiv-arb-progress';
+  key: string;
+  extraKeys: string[];
+  text: string;
+  createdAt: number;
+  expiresAt: number;
+  opportunityGated: boolean;
 }
 
 export interface ExDivEventQuote {

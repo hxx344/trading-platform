@@ -32,6 +32,8 @@ export interface ExDivArbServiceOptions {
   /** 是否在复用 oil Binance 实盘开仓前执行远端 Binance 持仓与挂单 L205 检查（默认 true；离线预览可设 false）。 */
   checkRemoteBinanceL205?: boolean;
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
+  /** 可选按稳定 deliveryKey 幂等入队（对接 Feishu notifier.notifyOnce，用于跨库两阶段可靠告警交接）。 */
+  notifyOnce?: (deliveryKey: string, category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => boolean | void;
   log?: (line: string) => void;
 }
 
@@ -164,6 +166,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
     ...(options.checkL205Quota ? { checkL205Quota: options.checkL205Quota } : {}),
     ...(remoteOilConflicts ? { remoteOilConflicts } : {}),
     ...(options.notify ? { notify: options.notify } : {}),
+    ...(options.notifyOnce ? { notifyOnce: options.notifyOnce } : {}),
     log,
   });
   engineRef = engine;

@@ -632,6 +632,19 @@ in_legacy_update_unit() {
   done </proc/self/cgroup
   return 1
 }
+validate_installed_release_dir() { # dir, label
+  local dir=$1 label=$2 tag sha
+  [[ "$dir" == "$APP_DIR/releases/"* && -d "$dir" && ! -L "$dir" && "$(readlink -f -- "$dir")" == "$dir" ]] ||
+    fail "${label}指向的程序目录不可用，请核对后显式指定 --version 或 --package"
+  if [[ ! -f "$dir/VERSION" || -L "$dir/VERSION" ]] || ! read -r tag _ <"$dir/VERSION"; then
+    fail "${label}缺少有效的 VERSION 文件，请核对后显式指定 --version 或 --package"
+  fi
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "${label}中的版本格式无效，请核对后显式指定 --version 或 --package"
+  if [[ ! -f "$dir/.package-sha256" || -L "$dir/.package-sha256" ]] || ! read -r sha _ <"$dir/.package-sha256"; then
+    fail "${label}缺少有效的程序包摘要，请核对后显式指定 --version 或 --package"
+  fi
+  [[ "$sha" =~ ^[a-f0-9]{64}$ ]] || fail "${label}中的程序包摘要格式无效，请核对后显式指定 --version 或 --package"
+}
 page_upgrade=0
 if [[ -n "$upgrade_from" ]] || { [[ -n "$version" ]] && in_legacy_update_unit; }; then
   page_upgrade=1
@@ -639,8 +652,21 @@ if [[ -n "$upgrade_from" ]] || { [[ -n "$version" ]] && in_legacy_update_unit; }
     fail '无法确认页面更新的程序目录，已停止更新'
   fi
   lock_install
+  if [[ -e "$APP_DIR/.deployment" || -L "$APP_DIR/.deployment" ]]; then
+    [[ -d "$APP_DIR/.deployment" ]] || fail '部署记录目录异常，页面更新已停止'
+    page_record="$APP_DIR/.deployment/current"
+    if [[ ! -f "$page_record" || -L "$page_record" ]] || ! read -r page_recorded_root <"$page_record"; then
+      fail '安装锁内无法核对部署记录，页面更新已停止'
+    fi
+    validate_installed_release_dir "$page_recorded_root" '部署记录 .deployment/current'
+    [[ -L "$APP_DIR/current" ]] || fail '当前程序链接缺失或异常，页面更新已停止'
+    page_current_root=$(readlink -- "$APP_DIR/current") || fail '无法读取当前程序链接，页面更新已停止'
+    validate_installed_release_dir "$page_current_root" '当前程序链接 current'
+    [[ "$page_current_root" == "$page_recorded_root" ]] ||
+      fail '部署记录与当前程序链接不一致，页面更新已停止。请核对部署后从命令行显式指定 --version 或 --package'
+  fi
   locked_version=''
-  if [[ -f "$APP_DIR/current/VERSION" ]]; then read -r locked_version _ <"$APP_DIR/current/VERSION" || true; fi
+  if [[ -f "$APP_DIR/current/VERSION" && ! -L "$APP_DIR/current/VERSION" ]]; then read -r locked_version _ <"$APP_DIR/current/VERSION" || true; fi
   [[ "$locked_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '安装锁内无法确认当前版本，页面更新已停止'
   [[ -z "$upgrade_from" || "$locked_version" == "$upgrade_from" ]] || fail "确认更新时为 $upgrade_from，当前版本为 $locked_version，请重新确认"
   printf '%s\n' "$locked_version" "$version" | LC_ALL=C sort -V -C -u || fail "页面更新的目标 $version 须高于已装版本 $locked_version"
@@ -785,20 +811,74 @@ verify_release_manifest() { # 私有临时目录，是否显式在线回退到�
 
 # Changing only the password or the heartbeat keeps the installed release: nothing is downloaded and the program does
 # not change. An installed release from before the heartbeat existed cannot switch it, so that case takes the latest.
-installed_root="$APP_DIR/current"
-if ((dex_keys_change)) && [[ -z "$version$package_dir" && ! -f "$CONF_DIR/config.json" && ! -d "$installed_root" && -f "$APP_DIR/.deployment/current" ]]; then
-  installed_root=$(cat -- "$APP_DIR/.deployment/current") || fail '无法读取已部署的程序目录'
-  [[ "$installed_root" == "$APP_DIR/releases/"* && -d "$installed_root" && "$(readlink -f -- "$installed_root")" == "$installed_root" ]] || fail '部署记录中的程序目录不可用，已保留原配置与数据'
-fi
-installed_sha=$(cat "$installed_root/.package-sha256" 2>/dev/null || true)
+# Reconcile .deployment/current and current before accepting any config-only run so a stale current link can never
+# silently downgrade components or deployment state.
+resolve_installed_root() {
+  installed_root="$APP_DIR/current"
+  installed_sha=''
+  local config_only=0
+  if [[ -z "$version$package_dir" ]] && ((!import_workbench)) &&
+     ((set_password || token_revocation_pending || watch_change || mev_change || dex_keys_change || backup_change)); then
+    config_only=1
+  fi
+  if ((!config_only)); then
+    return 0
+  fi
+  local has_deployment=0 has_current=0 recorded_root='' current_root='' has_split=0 unconfigured_dex=0
+  if ((dex_keys_change)) && ((!set_password && !token_revocation_pending && !watch_change && !mev_change && !backup_change)) &&
+     [[ ! -e "$CONF_DIR/config.json" && ! -L "$CONF_DIR/config.json" ]]; then
+    unconfigured_dex=1
+  fi
+  if [[ -L "$APP_DIR/executor" || -L "$APP_DIR/control" || -L "$APP_DIR/market" || -L "$APP_DIR/dex" ]]; then
+    has_split=1
+  fi
+  if [[ -e "$APP_DIR/.deployment" || -L "$APP_DIR/.deployment" ]]; then
+    has_deployment=1
+    [[ -d "$APP_DIR/.deployment" ]] || fail '部署记录目录异常，请核对后显式指定 --version 或 --package'
+    local record="$APP_DIR/.deployment/current"
+    if [[ ! -f "$record" || -L "$record" ]] || ! read -r recorded_root <"$record"; then
+      fail '无法核对部署记录，请核对后显式指定 --version 或 --package'
+    fi
+    validate_installed_release_dir "$recorded_root" '部署记录 .deployment/current'
+  fi
+  if [[ -e "$APP_DIR/current" || -L "$APP_DIR/current" ]]; then
+    has_current=1
+    [[ -L "$APP_DIR/current" ]] || fail '当前程序路径 current 不是符号链接，请核对后显式指定 --version 或 --package'
+    current_root=$(readlink -- "$APP_DIR/current") || fail '无法读取当前程序链接，请核对后显式指定 --version 或 --package'
+    validate_installed_release_dir "$current_root" '当前程序链接 current'
+  fi
+  if ((has_deployment && has_current)); then
+    [[ "$current_root" == "$recorded_root" ]] ||
+      fail '当前程序链接 current 与部署记录 .deployment/current 不一致，已停止仅改配置以防误切版本；请核对后显式指定 --version 或 --package'
+    installed_root=$recorded_root
+  elif ((has_deployment)); then
+    if ((unconfigured_dex)); then
+      installed_root=$recorded_root
+    else
+      fail '当前程序链接 current 缺失但存在部署记录，已停止仅改配置；请核对后显式指定 --version 或 --package'
+    fi
+  elif ((has_current)); then
+    if ((has_split && !unconfigured_dex)); then
+      fail '已装拆分组件缺少部署记录 .deployment，已停止仅改配置；请核对后显式指定 --version 或 --package'
+    fi
+    installed_root=$current_root
+  else
+    if ((has_split)); then
+      fail '已装拆分组件缺少 current 与部署记录 .deployment，已停止仅改配置；请核对后显式指定 --version 或 --package'
+    fi
+    return 0
+  fi
+  read -r installed_sha _ <"$installed_root/.package-sha256" || fail '无法读取已装版本的程序包摘要'
+}
+resolve_installed_root
 keep_installed=0
 if [[ -z "$version$package_dir" && "$installed_sha" =~ ^[a-f0-9]{64}$ ]]; then
   if ((set_password || token_revocation_pending || watch_change || mev_change || dex_keys_change || backup_change)); then keep_installed=1; fi
   # Monotonic downgrade: any requested feature missing from the installed release (or an import) forces an upgrade.
   if ((import_workbench)); then keep_installed=0; fi
-  if ((watch_change)) && [[ ! -f "$APP_DIR/current/src/service/watch-config.ts" ]]; then keep_installed=0; fi
-  if ((set_mev)) && [[ ! -f "$APP_DIR/current/src/service/mev-setup.ts" ]]; then keep_installed=0; fi
-  if ((set_mev_remote)) && ! grep -q -- '--worker-url' "$APP_DIR/current/src/service/mev-setup.ts" 2>/dev/null; then keep_installed=0; fi
+  if ((watch_change)) && [[ ! -f "$installed_root/src/service/watch-config.ts" ]]; then keep_installed=0; fi
+  if ((set_mev)) && [[ ! -f "$installed_root/src/service/mev-setup.ts" ]]; then keep_installed=0; fi
+  if ((set_mev_remote)) && ! grep -q -- '--worker-url' "$installed_root/src/service/mev-setup.ts" 2>/dev/null; then keep_installed=0; fi
   if ((set_dex_keys)) && [[ ! -f "$installed_root/src/dex/keys-setup.ts" ]]; then keep_installed=0; fi
   if ((enable_backup)) && [[ ! -f "$installed_root/deploy/backup.sh" || ! -f "$installed_root/deploy/$SERVICE-backup.service" || ! -f "$installed_root/deploy/$SERVICE-backup.timer" ]]; then keep_installed=0; fi
 fi

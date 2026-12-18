@@ -4,7 +4,7 @@ import { anySignal } from '../any-signal.mjs';
 import { hip3Asset } from '../live/hyperliquid-signing.ts';
 import type { FetchLike } from '../live/http.ts';
 import {
-  sanitizeErrorText, type DepthLevel, type ExDivEvent, type ExDivEventQuote, type ExDivLegQuote,
+  effectiveLegQuoteAt, sanitizeErrorText, type DepthLevel, type ExDivEvent, type ExDivEventQuote, type ExDivLegQuote,
 } from './types.ts';
 
 const BN_FAPI = 'https://fapi.binance.com';
@@ -56,6 +56,28 @@ export interface ExDivMarketFeedOptions {
 function asNumber(value: unknown): number | null {
   const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
   return Number.isFinite(n) ? n : null;
+}
+
+function parseOptionalSourceTimeMs(value: unknown, label: string): number | null {
+  if (value === undefined || value === null) return null;
+  const n = asNumber(value);
+  if (n === null || !(n > 0) || !Number.isSafeInteger(Math.trunc(n))) {
+    throw new Error(`${label} 时间戳无效`);
+  }
+  return Math.trunc(n);
+}
+
+/**
+ * 保守计算单次必需接口的有效采样时间（ms）：
+ * 取请求发起时刻、响应到达时刻与交易所来源时间（若有）的最小值；
+ * 既防止慢响应完成后用完成时刻覆盖采样时间（L049），也防止交易所时钟略领先本机时延长 TTL（L100）。
+ */
+function conservativeSampleAt(startedAt: number, receivedAt: number, sourceTimeMs: number | null): number {
+  let ts = Math.min(startedAt, receivedAt);
+  if (sourceTimeMs !== null && sourceTimeMs < ts) {
+    ts = sourceTimeMs;
+  }
+  return ts;
 }
 
 async function fetchJson(
@@ -137,6 +159,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       hlDexIndexCache = { dexIndex, fetchedAt: now() };
     }
 
+    const metaStartedAt = now();
     const raw = await fetchJson(
       fetchImpl,
       HL_INFO,
@@ -144,6 +167,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       signal,
       timeoutMs,
     );
+    const metaReceivedAt = now();
     if (!Array.isArray(raw) || raw.length < 2) throw new Error('Hyperliquid xyz metaAndAssetCtxs 格式无效');
     const meta = raw[0] as { universe?: Record<string, unknown>[] };
     const ctxs = Array.isArray(raw[1]) ? (raw[1] as Record<string, unknown>[]) : [];
@@ -171,7 +195,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
         openInterestUsd,
       });
     }
-    return { dexIndex, byCoin, fetchedAt: now() };
+    return { dexIndex, byCoin, fetchedAt: Math.min(metaStartedAt, metaReceivedAt) };
   }
 
   async function fetchBinanceLegQuote(
@@ -180,24 +204,36 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     signal: AbortSignal,
   ): Promise<ExDivLegQuote> {
     const q = encodeURIComponent(symbol);
-    const [depthRaw, premRaw, tickerRaw] = await Promise.all([
-      fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/depth?symbol=${q}&limit=20`, { method: 'GET' }, signal, timeoutMs),
-      fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/premiumIndex?symbol=${q}`, { method: 'GET' }, signal, timeoutMs),
-      fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/ticker/24hr?symbol=${q}`, { method: 'GET' }, signal, timeoutMs).catch(() => null),
-    ]);
-    const depth = depthRaw as { bids?: unknown[]; asks?: unknown[] };
+    const depthStartedAt = now();
+    const depthPromise = fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/depth?symbol=${q}&limit=20`, { method: 'GET' }, signal, timeoutMs)
+      .then(data => ({ data, startedAt: depthStartedAt, receivedAt: now() }));
+    const premStartedAt = now();
+    const premPromise = fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/premiumIndex?symbol=${q}`, { method: 'GET' }, signal, timeoutMs)
+      .then(data => ({ data, startedAt: premStartedAt, receivedAt: now() }));
+    const tickerPromise = fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/ticker/24hr?symbol=${q}`, { method: 'GET' }, signal, timeoutMs)
+      .catch(() => null);
+
+    const [depthRes, premRes, tickerRaw] = await Promise.all([depthPromise, premPromise, tickerPromise]);
+    const depth = depthRes.data as { bids?: unknown[]; asks?: unknown[]; E?: unknown; T?: unknown };
     const parseLevels = (rows: unknown[] | undefined): DepthLevel[] => (Array.isArray(rows) ? rows : [])
       .map(r => Array.isArray(r) ? { price: Number(r[0]), size: Number(r[1]) } : { price: NaN, size: NaN })
       .filter(l => Number.isFinite(l.price) && l.price > 0 && Number.isFinite(l.size) && l.size > 0);
     const bids = parseLevels(depth?.bids);
     const asks = parseLevels(depth?.asks);
-    const prem = premRaw as Record<string, unknown>;
+    const prem = premRes.data as Record<string, unknown>;
     const markPrice = asNumber(prem?.markPrice) ?? 0;
     const rawIndex = asNumber(prem?.indexPrice);
     const indexPrice = rawIndex !== null && rawIndex > 0 ? rawIndex : null;
     const bid = bids[0]?.price ?? 0;
     const ask = asks[0]?.price ?? 0;
     if (!(bid > 0) || !(ask > 0)) throw new Error(`Binance ${symbol} L2 盘口缺失`);
+    const bookSourceTimeMs = depth?.E !== undefined && depth?.E !== null
+      ? parseOptionalSourceTimeMs(depth.E, `Binance ${symbol} depth.E`)
+      : parseOptionalSourceTimeMs(depth?.T, `Binance ${symbol} depth.T`);
+    const indexSourceTimeMs = parseOptionalSourceTimeMs(prem?.time, `Binance ${symbol} premiumIndex.time`);
+    const bookReceivedAt = conservativeSampleAt(depthRes.startedAt, depthRes.receivedAt, bookSourceTimeMs);
+    const indexReceivedAt = conservativeSampleAt(premRes.startedAt, premRes.receivedAt, indexSourceTimeMs);
+    const receivedAt = Math.min(bookReceivedAt, indexReceivedAt);
     const mid = (bid + ask) / 2;
     const fundingRate = asNumber(prem?.lastFundingRate) ?? 0;
     const nextFundingTimeMs = asNumber(prem?.nextFundingTime);
@@ -225,9 +261,16 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       minNotional: rule?.minNotional ?? null,
       szDecimals: null,
       hlAssetId: null,
-      receivedAt: now(),
+      receivedAt,
+      bookReceivedAt,
+      indexReceivedAt,
+      bookSourceTimeMs,
+      indexSourceTimeMs,
     };
-    bnSymbolCache.set(symbol, quote);
+    const prevCached = bnSymbolCache.get(symbol);
+    if (!prevCached || effectiveLegQuoteAt(quote) >= effectiveLegQuoteAt(prevCached)) {
+      bnSymbolCache.set(symbol, quote);
+    }
     return quote;
   }
 
@@ -238,13 +281,15 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
   ): Promise<ExDivLegQuote> {
     const info = meta.byCoin.get(coin);
     if (!info) throw new Error(`Hyperliquid xyz 未找到合约 ${coin}`);
+    const bookStartedAt = now();
     const bookRaw = await fetchJson(
       fetchImpl,
       HL_INFO,
       { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'l2Book', coin }) },
       signal,
       timeoutMs,
-    ) as { levels?: [Record<string, unknown>[], Record<string, unknown>[]] };
+    ) as { levels?: [Record<string, unknown>[], Record<string, unknown>[]]; time?: unknown };
+    const bookArrivedAt = now();
     const parseSide = (rows: Record<string, unknown>[] | undefined): DepthLevel[] => (Array.isArray(rows) ? rows : [])
       .map(r => ({ price: Number(r.px), size: Number(r.sz) }))
       .filter(l => Number.isFinite(l.price) && l.price > 0 && Number.isFinite(l.size) && l.size > 0);
@@ -253,6 +298,10 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     const bid = bids[0]?.price ?? 0;
     const ask = asks[0]?.price ?? 0;
     if (!(bid > 0) || !(ask > 0)) throw new Error(`Hyperliquid ${coin} L2 盘口缺失`);
+    const bookSourceTimeMs = parseOptionalSourceTimeMs(bookRaw?.time, `Hyperliquid ${coin} l2Book.time`);
+    const bookReceivedAt = conservativeSampleAt(bookStartedAt, bookArrivedAt, bookSourceTimeMs);
+    const indexReceivedAt = meta.fetchedAt;
+    const receivedAt = Math.min(bookReceivedAt, indexReceivedAt);
     const mid = (bid + ask) / 2;
     const nextHour = Math.floor(now() / 3_600_000) * 3_600_000 + 3_600_000;
     return {
@@ -275,7 +324,11 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       minNotional: 10,
       szDecimals: info.szDecimals,
       hlAssetId: info.assetId,
-      receivedAt: now(),
+      receivedAt,
+      bookReceivedAt,
+      indexReceivedAt,
+      bookSourceTimeMs,
+      indexSourceTimeMs: null,
     };
   }
 
@@ -306,36 +359,43 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
 
     const bnLegQuotes = new Map<string, ExDivLegQuote>();
     const bnErrors = new Map<string, string>();
-    if (catalogRes.status === 'fulfilled') {
-      await Promise.all([...bnSymbols].map(async sym => {
-        try {
-          bnLegQuotes.set(sym, await fetchBinanceLegQuote(sym, catalogRes.value, signal));
-        } catch (err) {
-          bnErrors.set(sym, sanitizeErrorText(err));
-        }
-      }));
-    } else {
-      const msg = sanitizeErrorText(catalogRes.reason);
-      for (const sym of bnSymbols) bnErrors.set(sym, msg);
-    }
-
     const hlLegQuotes = new Map<string, ExDivLegQuote>();
     const hlErrors = new Map<string, string>();
-    if (hlMetaRes.status === 'fulfilled' && hlMetaRes.value) {
-      const meta = hlMetaRes.value;
-      await Promise.all([...hlCoins].map(async coin => {
-        try {
-          hlLegQuotes.set(coin, await fetchHlXyzLegQuote(coin, meta, signal));
-        } catch (err) {
-          hlErrors.set(coin, sanitizeErrorText(err));
-        }
-      }));
-    } else if (hlMetaRes.status === 'rejected') {
-      const msg = sanitizeErrorText(hlMetaRes.reason);
-      for (const coin of hlCoins) hlErrors.set(coin, msg);
-    }
 
-    const fetchedAt = now();
+    const fetchBnTask = async () => {
+      if (catalogRes.status === 'fulfilled') {
+        await Promise.all([...bnSymbols].map(async sym => {
+          try {
+            bnLegQuotes.set(sym, await fetchBinanceLegQuote(sym, catalogRes.value, signal));
+          } catch (err) {
+            bnErrors.set(sym, sanitizeErrorText(err));
+          }
+        }));
+      } else {
+        const msg = sanitizeErrorText(catalogRes.reason);
+        for (const sym of bnSymbols) bnErrors.set(sym, msg);
+      }
+    };
+
+    const fetchHlTask = async () => {
+      if (hlMetaRes.status === 'fulfilled' && hlMetaRes.value) {
+        const meta = hlMetaRes.value;
+        await Promise.all([...hlCoins].map(async coin => {
+          try {
+            hlLegQuotes.set(coin, await fetchHlXyzLegQuote(coin, meta, signal));
+          } catch (err) {
+            hlErrors.set(coin, sanitizeErrorText(err));
+          }
+        }));
+      } else if (hlMetaRes.status === 'rejected') {
+        const msg = sanitizeErrorText(hlMetaRes.reason);
+        for (const coin of hlCoins) hlErrors.set(coin, msg);
+      }
+    };
+
+    await Promise.all([fetchBnTask(), fetchHlTask()]);
+
+    const fallbackAt = now();
     const out = new Map<string, ExDivEventQuote>();
     for (const evt of active) {
       const leg1 = evt.leg1.venue === 'binance' ? (bnLegQuotes.get(evt.leg1.symbol) ?? null) : (hlLegQuotes.get(evt.leg1.symbol) ?? null);
@@ -343,8 +403,18 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       const err1 = evt.leg1.venue === 'binance' ? bnErrors.get(evt.leg1.symbol) : hlErrors.get(evt.leg1.symbol);
       const err2 = evt.leg2.venue === 'binance' ? bnErrors.get(evt.leg2.symbol) : hlErrors.get(evt.leg2.symbol);
       const err = [err1, err2].filter(Boolean).join('；') || null;
+      const fetchedAt = leg1 && leg2
+        ? Math.min(effectiveLegQuoteAt(leg1), effectiveLegQuoteAt(leg2))
+        : leg1
+          ? effectiveLegQuoteAt(leg1)
+          : leg2
+            ? effectiveLegQuoteAt(leg2)
+            : fallbackAt;
       const item: ExDivEventQuote = { eventId: evt.id, leg1, leg2, fetchedAt, stale: false, error: err };
-      quoteCache.set(evt.id, item);
+      const prev = quoteCache.get(evt.id);
+      if (!prev || prev.error !== null || err !== null || !prev.leg1 || !prev.leg2 || fetchedAt >= prev.fetchedAt) {
+        quoteCache.set(evt.id, item);
+      }
       out.set(evt.id, item);
     }
     return out;

@@ -14,10 +14,11 @@ import {
 import type { HlXyzClient } from '../src/exdiv-arb/hl-xyz-client.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
 import { KORU_BASELINE_SHARES, KORU_EVENT_ID } from '../src/exdiv-arb/koru-monitor.ts';
-import type { ExDivMarketFeed } from '../src/exdiv-arb/market-feed.ts';
+import { createExDivMarketFeed, type ExDivMarketFeed } from '../src/exdiv-arb/market-feed.ts';
 import { openExDivStore } from '../src/exdiv-arb/store.ts';
-import type {
-  ExDivEvent, ExDivEventQuote, ExDivJob, ExDivLegQuote, ExDivPosition, KoruRebalanceConfig,
+import {
+  effectiveLegQuoteAt,
+  type ExDivEvent, type ExDivEventQuote, type ExDivJob, type ExDivLegQuote, type ExDivPosition, type KoruRebalanceConfig,
 } from '../src/exdiv-arb/types.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
 
@@ -1581,4 +1582,356 @@ test('B-P2-5: saveKoruRebalanceConfig 范围校验、窗口约束、revision_con
     () => h.engine.saveKoruRebalanceConfig({ expectedRevision: rev0, config: { enabled: false } }, 'cfg-idem-1', 's1'),
     (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'request_reused',
   );
+});
+
+test('#239: 真实 MarketFeed 慢响应/过期源时间不重标报价年龄，自动与人工 EWY 调仓及拆单严格零发单', async t => {
+  const initNow = Date.UTC(2026, 11, 16, 20, 40, 0);
+  let clock = initNow;
+  const now = () => clock;
+  const dataDir = mkdtempSync(join(tmpdir(), 'tp-exdiv-239-'));
+  const store = openExDivStore(dataDir, now);
+  t.after(() => {
+    try { store.close(); } catch { /* closed */ }
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const hlClient = makeFakeHlClient();
+  const credentials = { apiKey: 'koru-239-key-1234567890', apiSecret: 'koru-239-sec-1234567890' };
+  const accounts = createExDivAccounts({
+    dataDir,
+    oilBinanceBinding: OIL_BINDING,
+    oilBinanceCredentials: credentials,
+    hlClient,
+  });
+
+  type Scenario = {
+    tickerAdvanceMs?: number;
+    tickerFail?: boolean;
+    depthAdvanceMs?: number;
+    premiumAdvanceMs?: number;
+    depthSourceOffsetMs?: number | null;
+    premiumSourceOffsetMs?: number | null;
+    hlBookSourceOffsetMs?: number | null;
+    onTickerCall?: () => void;
+  };
+  let scenario: Scenario = {};
+
+  const jsonRes = (data: unknown) => new Response(JSON.stringify(data), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+
+  const feed = createExDivMarketFeed({
+    now,
+    fetchImpl: async (url, init) => {
+      if (url.includes('api.hyperliquid.xyz/info')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+        if (body.type === 'perpDexs') return jsonRes([null, { name: 'xyz' }]);
+        if (body.type === 'metaAndAssetCtxs') {
+          return jsonRes([
+            { universe: [{ name: 'xyz:URNM', szDecimals: 2 }] },
+            [{ markPx: '50.00', funding: '0.0001', dayNtlVlm: '1000000', openInterest: '1000' }],
+          ]);
+        }
+        if (body.type === 'l2Book') {
+          const time = scenario.hlBookSourceOffsetMs === null
+            ? undefined
+            : clock + (scenario.hlBookSourceOffsetMs ?? 0);
+          return jsonRes({
+            ...(time !== undefined ? { time } : {}),
+            levels: [[{ px: '49.95', sz: '100' }], [{ px: '50.05', sz: '100' }]],
+          });
+        }
+      }
+      if (url.includes('/fapi/v1/exchangeInfo')) {
+        return jsonRes({
+          symbols: ['KORUUSDT', 'EWYUSDT', 'URNMUSDT'].map(symbol => ({
+            symbol,
+            filters: [
+              { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
+              { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+              { filterType: 'MIN_NOTIONAL', notional: '5' },
+            ],
+          })),
+        });
+      }
+      if (url.includes('/fapi/v1/fundingInfo')) {
+        return jsonRes([{ symbol: 'KORUUSDT', fundingIntervalHours: 8 }]);
+      }
+      const sym = new URL(url).searchParams.get('symbol') ?? '';
+      if (url.includes('/fapi/v1/depth')) {
+        const started = clock;
+        if (scenario.depthAdvanceMs) {
+          await Promise.resolve();
+          clock += scenario.depthAdvanceMs;
+        }
+        const px = sym === 'KORUUSDT' ? 5.98 : sym === 'EWYUSDT' ? 120.0 : 50.0;
+        const sourceTime = scenario.depthSourceOffsetMs === null
+          ? undefined
+          : started + (scenario.depthSourceOffsetMs ?? 0);
+        return jsonRes({
+          ...(sourceTime !== undefined ? { E: sourceTime, T: sourceTime } : {}),
+          bids: [[String(px - 0.02), '1000']],
+          asks: [[String(px + 0.02), '1000']],
+        });
+      }
+      if (url.includes('/fapi/v1/premiumIndex')) {
+        const started = clock;
+        if (scenario.premiumAdvanceMs) {
+          await Promise.resolve();
+          clock += scenario.premiumAdvanceMs;
+        }
+        const idx = sym === 'KORUUSDT' ? '6.00' : sym === 'EWYUSDT' ? '120.00' : '50.00';
+        const sourceTime = scenario.premiumSourceOffsetMs === null
+          ? undefined
+          : started + (scenario.premiumSourceOffsetMs ?? 0);
+        return jsonRes({
+          symbol: sym,
+          markPrice: idx,
+          indexPrice: idx,
+          lastFundingRate: '0',
+          nextFundingTime: clock + 3_600_000,
+          ...(sourceTime !== undefined ? { time: sourceTime } : {}),
+        });
+      }
+      if (url.includes('/fapi/v1/ticker/24hr')) {
+        scenario.onTickerCall?.();
+        if (scenario.tickerAdvanceMs) {
+          await Promise.resolve();
+          clock += scenario.tickerAdvanceMs;
+        }
+        if (scenario.tickerFail) {
+          return new Response('upstream error', { status: 500 });
+        }
+        return jsonRes({ quoteVolume: '100000000' });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  const placed: Array<{ symbol: string; quantity: string }> = [];
+  let remoteKoruShort = 1000;
+  let remoteEwyLong = 140;
+  const binanceAdapter: ExDivBinanceAdapter = {
+    async placeIoc(p) {
+      p.beforeSend();
+      placed.push({ symbol: p.symbol, quantity: p.quantity });
+      remoteEwyLong += Number(p.quantity);
+      return { status: 'filled', filledQty: p.quantity, avgPrice: '120', remoteOrderId: `bn-239-${placed.length}`, error: null };
+    },
+    async queryOrder() {
+      return { status: 'canceled', filledQty: '0', avgPrice: null, remoteOrderId: null, error: null };
+    },
+    async readAccountSnapshot(p): Promise<AccountSnapshot> {
+      return {
+        venue: 'binance',
+        accountId: p.binding.accountId,
+        positionModes: Object.fromEntries(p.symbols.map(s => [s, 'one-way' as const])),
+        positions: [
+          { symbol: 'KORUUSDT', side: 'short', quantity: String(remoteKoruShort) },
+          { symbol: 'EWYUSDT', side: 'long', quantity: String(remoteEwyLong) },
+        ],
+        openOrders: [],
+        receivedAt: clock,
+      };
+    },
+    async readAccountBalance(): Promise<AccountBalanceSnapshot> {
+      return {
+        venue: 'binance',
+        accountId: OIL_BINDING.accountId,
+        currency: 'USDT',
+        equity: '60000',
+        available: '50000',
+        walletBalance: '60000',
+        unrealizedPnl: '0',
+        initialMargin: '2000',
+        maintMargin: '200',
+        usdt: null,
+        receivedAt: clock,
+      };
+    },
+  };
+
+  const engine = createExDivEngine({
+    store,
+    feed,
+    accounts,
+    hlClient,
+    binanceAdapter,
+    now,
+    log: () => {},
+  });
+
+  // 将 maxQuoteAgeMs 设为 3 秒、开启实盘与自动调仓
+  engine.saveSettings(
+    { expectedRevision: store.getSettings().revision, settings: { mode: 'live', binanceSource: 'oil', maxQuoteAgeMs: 3_000 } },
+    'set-239-init', 's1',
+  );
+  engine.saveKoruRebalanceConfig(
+    { expectedRevision: store.getKoruRebalanceConfig().revision, config: { enabled: true, maxOrderNotionalUsd: 2_000, maxSlicesPerRound: 5 } },
+    'cfg-239-init', 's1',
+  );
+
+  // target = 3 * 1000 * 6 = 18000, current = 140 * 120 = 16800 → delta = +1200 (10 股)
+  const pos: ExDivPosition = {
+    id: 'exp-koru-239',
+    eventId: KORU_EVENT_ID,
+    eventName: 'KORU 3x 多韩国 / EWY 对冲',
+    path: 'A',
+    mode: 'live',
+    status: 'open',
+    leg1Venue: 'binance',
+    leg1Symbol: 'KORUUSDT',
+    leg1Side: 'short',
+    leg1Qty: '1000',
+    leg1EntryPrice: 6,
+    leg1ClosePrice: null,
+    leg2Venue: 'binance',
+    leg2Symbol: 'EWYUSDT',
+    leg2Side: 'long',
+    leg2Qty: '140',
+    leg2EntryPrice: 120,
+    leg2ClosePrice: null,
+    notionalLeg1Usd: 6000,
+    initialLeg2NotionalUsd: 18_000,
+    estimatedPnlUsd: 0,
+    realizedPnlUsd: null,
+    attentionReason: null,
+    openedAt: initNow - 3_600_000,
+    closedAt: null,
+    updatedAt: initNow - 3_600_000,
+  };
+  store.upsertPosition(pos);
+  const bnKey = createHash('sha256')
+    .update(JSON.stringify(['oil', OIL_BINDING.accountId, OIL_BINDING.accountMode, OIL_BINDING.environment, credentials.apiKey]))
+    .digest('hex')
+    .slice(0, 32);
+  store.saveAccountKey('binance', bnKey);
+
+  // 1. 3 秒期限下 ticker/24hr 延迟 6 秒：receivedAt 保持采样起点，自动与人工均零发单
+  const tTickerStart = clock;
+  scenario = { tickerAdvanceMs: 6_000 };
+  const slowTickerQuote = await feed.fetchBinanceQuote!('EWYUSDT', signal);
+  assert.equal(slowTickerQuote.receivedAt, tTickerStart);
+  assert.equal(slowTickerQuote.bookReceivedAt, tTickerStart);
+  assert.equal(slowTickerQuote.indexReceivedAt, tTickerStart);
+  assert.equal(effectiveLegQuoteAt(slowTickerQuote), tTickerStart);
+  assert.equal(clock - slowTickerQuote.receivedAt, 6_000);
+
+  const autoTicker = await engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(autoTicker.outcome, 'skipped_index');
+  assert.equal(placed.length, 0);
+  await assert.rejects(
+    engine.previewRebalance({}, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'index_unavailable',
+  );
+  assert.equal(placed.length, 0);
+
+  // 2. depth 延迟 6 秒（premiumIndex 已早到）→ 两者均零发单
+  scenario = { depthAdvanceMs: 6_000 };
+  const autoDepth = await engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(autoDepth.outcome, 'skipped_index');
+  await assert.rejects(
+    engine.previewRebalance({}, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'index_unavailable',
+  );
+  assert.equal(placed.length, 0);
+
+  // 3. premiumIndex 延迟 6 秒（depth 已早到）→ 两者均零发单
+  scenario = { premiumAdvanceMs: 6_000 };
+  const autoPrem = await engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(autoPrem.outcome, 'skipped_index');
+  await assert.rejects(
+    engine.previewRebalance({}, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'index_unavailable',
+  );
+  assert.equal(placed.length, 0);
+
+  // 4. 可选 ticker/24hr 慢失败（延迟 6 秒后返回 HTTP 500）→ 仍判定过期零发单
+  scenario = { tickerAdvanceMs: 6_000, tickerFail: true };
+  assert.equal((await engine.evaluateKoruAutoRebalance(signal)).outcome, 'skipped_index');
+  await assert.rejects(
+    engine.previewRebalance({}, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'index_unavailable',
+  );
+  assert.equal(placed.length, 0);
+
+  // 5. 交易所源时间过期（depth.E/T 落后 4 秒，或 premiumIndex.time 落后 4 秒）即便 HTTP 瞬时返回也拒绝
+  scenario = { depthSourceOffsetMs: -4_000 };
+  const staleBookQ = await feed.fetchBinanceQuote!('EWYUSDT', signal);
+  assert.equal(staleBookQ.bookSourceTimeMs, clock - 4_000);
+  assert.equal(effectiveLegQuoteAt(staleBookQ), clock - 4_000);
+  assert.equal((await engine.evaluateKoruAutoRebalance(signal)).outcome, 'skipped_index');
+  await assert.rejects(
+    engine.previewRebalance({}, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'index_unavailable',
+  );
+
+  scenario = { premiumSourceOffsetMs: -4_000 };
+  const staleIdxQ = await feed.fetchBinanceQuote!('EWYUSDT', signal);
+  assert.equal(staleIdxQ.indexSourceTimeMs, clock - 4_000);
+  assert.equal(effectiveLegQuoteAt(staleIdxQ), clock - 4_000);
+  assert.equal((await engine.evaluateKoruAutoRebalance(signal)).outcome, 'skipped_index');
+  assert.equal(placed.length, 0);
+
+  // 6. 未来源时间（交易所时钟超前 +60s）绝不能延后本地有效期
+  const tFuture = clock;
+  scenario = { depthSourceOffsetMs: 60_000, premiumSourceOffsetMs: 60_000 };
+  const futureQ = await feed.fetchBinanceQuote!('EWYUSDT', signal);
+  assert.equal(futureQ.receivedAt, tFuture);
+  assert.equal(effectiveLegQuoteAt(futureQ), tFuture);
+
+  // 7. HL xyz 盘口源时间过期（l2Book.time 落后 4s）在 fetchEventQuote 保守保留真实采样时间
+  const hlEvent: ExDivEvent = {
+    id: 'ev-hl-239',
+    path: 'C',
+    name: 'URNM 跨所',
+    issuer: 'test',
+    exDate: '2026-12-29',
+    cutoffUtcMs: computeNyCutoffUtcMs('2026-12-29'),
+    leg1: { venue: 'hyperliquid-xyz', symbol: 'xyz:URNM', openSide: 'short', dividendUsd: 1, notionalRatio: 1 },
+    leg2: { venue: 'binance', symbol: 'URNMUSDT', openSide: 'long', dividendUsd: 0, notionalRatio: 1 },
+    exemptionStatus: 'not_applicable',
+    notes: '',
+    builtin: false,
+    enabled: true,
+    createdAt: clock,
+    updatedAt: clock,
+  };
+  scenario = { hlBookSourceOffsetMs: -4_000 };
+  const hlEq = await feed.fetchEventQuote(hlEvent, signal);
+  assert.ok(hlEq.leg1);
+  assert.equal(hlEq.leg1.bookSourceTimeMs, clock - 4_000);
+  assert.equal(effectiveLegQuoteAt(hlEq.leg1), clock - 4_000);
+
+  // 8. 可选 ticker/24hr 立即失败（无延迟）不影响新鲜样本预览，但在确认前过期仍被 beforeSend 门禁拦截
+  scenario = { tickerFail: true };
+  const freshPrv = await engine.previewRebalance({}, signal);
+  assert.equal(freshPrv.plannedQty, '10');
+  clock += 3_500; // 越过 maxQuoteAgeMs=3000ms
+  await assert.rejects(
+    engine.executeRebalance({ requestId: 'req-239-exp', previewId: freshPrv.previewId }, 'req-239-exp', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'quote_stale',
+  );
+  assert.equal(placed.length, 0);
+
+  // 9. 多笔拆单：第 1 笔新鲜成交，第 2 笔刷新遇到慢 ticker（+6s）立即停单且第 2 笔零发单
+  engine.saveKoruRebalanceConfig(
+    { expectedRevision: store.getKoruRebalanceConfig().revision, config: { maxOrderNotionalUsd: 600, maxSlicesPerRound: 5 } },
+    'cfg-239-slice', 's1',
+  );
+  let tickerCalls = 0;
+  scenario = {
+    onTickerCall: () => {
+      tickerCalls++;
+      // 前 2 次（KORU + EWY 初始抓取）快速完成，第 3 次（第 2 笔拆单刷新 EWY）延迟 6s
+      if (tickerCalls >= 3) {
+        scenario.tickerAdvanceMs = 6_000;
+      }
+    },
+  };
+  const sliceRes = await engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(sliceRes.outcome, 'partial_stopped');
+  assert.equal(placed.length, 1);
+  assert.match(sliceRes.job?.message ?? '', /第 2 笔 EWYUSDT 盘口已过期/);
 });

@@ -519,3 +519,8 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - **动机**：日报采集此前依次分别调用 `state()`、`ledger()`、`dailyChanges()`，在并发替换导入换代期间可能把两代账本混入同一份日报净值事实。
 - **实现（`src/asset/store.ts`、`src/service/domain-assembly.ts`、`src/service/daily-report-wiring.ts`）**：`AssetStore` 新增 `dailyReportSnapshot()`，通过 `cachedSnapshot('dailyReport', ...)` 在单次同步 SQLite 只读事务（`BEGIN` ... `COMMIT`）内一次性读取 `{ state, ledger, dailyChanges }`，保证三份视图严格归属同一账本代际（`imported`、`generation`、`importedAt`）；任意导入、替换、同步或手动写入均按既有机制作废缓存。日报侧同步保留 `verifyAssetSnapshotIdentity` 强校验与旧三接口回退时的 3 次有界重读（详见 [daily-report.md](daily-report.md) 第 10 节）。
 - **测试与回滚**：见 `test/asset-store.test.ts`、`test/daily-report-collector.test.ts`、`test/daily-report-service.test.ts`。不改动表结构与配置，可无损回滚至 `v0.326.0`（基线 `302113eb`；合并到 `v0.326.1` 后亦可直接回滚至 `v0.326.1`）。
+
+### Lighter RH 共享读取中止防 `unhandledRejection`（2026-12-19，R2）
+
+- **问题与修复（`src/asset/sources/rh-lighter.ts`）**：`readRhLighterSnapshot` 在启动共享 `load()` 前先检查 `signal?.aborted`（已中止则立即拒绝、不发请求），并为共享 `current.pending` 挂载 `.catch(() => {})`，确保单个调用方在途取消后若后台共享读取失败，绝不触发未捕获拒绝（`unhandledRejection`）导致进程异常退出。
+- **测试与回滚**：见 `test/asset-sources-rh-lighter.test.ts`（预中止零请求与在途取消后台 503 零 `unhandledRejection` 及后续恢复回归）。无库表或配置迁移，可无损回滚至 `v0.327.0` / `v0.326.1`。

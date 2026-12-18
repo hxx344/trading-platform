@@ -775,4 +775,87 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
       `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`,
     );
   });
+
+  test('Cap YT 写操作同步 useRef 防重入（L089）：同帧双击保存成本、新增/删除手动对冲均只发 1 次请求不重复建单', async t => {
+    const { page, consoleErrors, failedUrls } = await startCapYtPage(t, viewport, {
+      initialClock: Date.UTC(2026, 10, 21, 8, 0, 0),
+    });
+
+    let costPosts = 0;
+    let hedgeSavePosts = 0;
+    let hedgeDeletePosts = 0;
+    let releaseCost;
+    let releaseSave;
+    let releaseDelete;
+    const costGate = new Promise(resolve => { releaseCost = resolve; });
+    const saveGate = new Promise(resolve => { releaseSave = resolve; });
+    const deleteGate = new Promise(resolve => { releaseDelete = resolve; });
+
+    await page.route('**/api/cap-yt/cost-basis', async route => {
+      costPosts += 1;
+      await costGate;
+      await route.continue();
+    });
+    await page.route('**/api/cap-yt/hedges/save', async route => {
+      hedgeSavePosts += 1;
+      await saveGate;
+      await route.continue();
+    });
+    await page.route('**/api/cap-yt/hedges/delete', async route => {
+      hedgeDeletePosts += 1;
+      await deleteGate;
+      await route.continue();
+    });
+
+    // 1) 同帧双击保存投入成本 -> 仅发 1 次 POST
+    const costInput = page.locator('.capyt-inline-edit input').first();
+    await costInput.fill('43000');
+    await page.evaluate(() => {
+      const btn = document.querySelector('.capyt-inline-edit button');
+      btn?.click();
+      btn?.click();
+    });
+    await page.waitForTimeout(80);
+    assert.equal(costPosts, 1, '同帧双击保存投入成本只能发出 1 次 POST');
+    releaseCost();
+    await page.getByText('已录入 + 现值折算 $49,675.00').waitFor();
+
+    // 2) 切入 hedge，同帧双次提交新建手动对冲 -> 仅发 1 次 POST，不重复建两条空单
+    await page.getByRole('navigation', { name: 'Cap YT 分区导航' }).getByRole('link', { name: /对冲方案与空单/ }).click();
+    const hedgeSection = page.getByRole('region', { name: 'CAP 空单对冲明细' });
+    await hedgeSection.getByRole('button', { name: '登记手动对冲' }).click();
+    const hedgeForm = hedgeSection.locator('.capyt-hedge-form');
+    await hedgeForm.waitFor();
+    await hedgeForm.getByLabel('交易所').fill('Gate');
+    await hedgeForm.getByLabel('做空 CAP 数量').fill('50000');
+    await hedgeForm.getByLabel('开仓均价 USD（选填）').fill('0.045');
+    await hedgeForm.getByLabel('备注（选填）').fill('防重入测试单');
+    await page.evaluate(() => {
+      const form = document.querySelector('#capyt-hedge-form');
+      const btn = form?.querySelector('button[type="submit"]');
+      btn?.click();
+      btn?.click();
+      form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await page.waitForTimeout(80);
+    assert.equal(hedgeSavePosts, 1, '同帧多次提交新建手动对冲只能发出 1 次 POST');
+    releaseSave();
+    await hedgeSection.getByText('防重入测试单').waitFor();
+    await hedgeSection.locator('tfoot').getByText('2 笔').waitFor();
+
+    // 3) 同帧双击删除手动对冲 -> 仅发 1 次 POST
+    await page.evaluate(() => {
+      const btns = [...document.querySelectorAll('.capyt-hedge-ops button')].filter(b => b.textContent?.trim() === '删除');
+      btns[0]?.click();
+      btns[0]?.click();
+    });
+    await page.waitForTimeout(80);
+    assert.equal(hedgeDeletePosts, 1, '同帧双击删除手动对冲只能发出 1 次 POST');
+    releaseDelete();
+    await page.waitForFunction(() => !document.body.innerText.includes('防重入测试单'));
+    await hedgeSection.locator('tfoot').getByText('1 笔').waitFor();
+
+    assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `零非预期失败请求（failedUrls=${JSON.stringify(failedUrls)}）`);
+    assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
+  });
 });

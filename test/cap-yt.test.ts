@@ -17,15 +17,17 @@ import {
   buildCapYtSnapshot,
   CAP_YT_OI_MAX_AGE_MS,
   CAP_YT_PRICE_MAX_AGE_MS,
+  capYtSourcesAt,
   capYtVenueAt,
   computeYtExpectedCashYieldUsd,
   extractCapShortHedgesFromAsset,
   type CapYtCampaignInput,
   type CapYtFundingVenueView,
   type CapYtMarketInput,
+  type CapYtMorphoMarketInput,
 } from '../src/cap-yt/model.ts';
 import { CAP_YT_MAX_MANUAL_HEDGES, createCapYtStore } from '../src/cap-yt/store.ts';
-import { createCapYtFeed } from '../src/cap-yt/feed.ts';
+import { CAP_YT_IDLE_POLL_MS, CAP_YT_STALE_AFTER_MS, createCapYtFeed } from '../src/cap-yt/feed.ts';
 import { createCapYtClients, type CapPerpetualQuoteInput, type CapYtClients } from '../src/cap-yt/clients.ts';
 import { capYtHttp } from '../src/cap-yt/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
@@ -1698,4 +1700,232 @@ test('CAP 未平仓量独立时效与单调恢复（#235）：价格/费率刷�
       feed.close();
     }
   });
+});
+
+test('Cap YT 二批 P1 回归：空闲轮询<=150s、Morpho 降级留错与双失败/badBlock 保护、采样 COALESCE 与 Pendle 失效清空、Gate/Lighter 周期口径', async () => {
+  const baseAt = Date.UTC(2026, 11, 18, 8, 0, 0);
+
+  // 1) P1-13: 空闲轮询周期 <= 150s 且严格小于 180s 陈旧阈值，loop() 扣除本轮耗时后不会触发周期性过期
+  assert.ok(CAP_YT_IDLE_POLL_MS <= 150_000 && CAP_YT_IDLE_POLL_MS < CAP_YT_STALE_AFTER_MS);
+  await withTempDir('tp-capyt-idle-loop-', async dir => {
+    let clock = baseAt;
+    const paused: number[] = [];
+    const feed = createCapYtFeed({
+      dir,
+      now: () => clock,
+      clients: {
+        fetchOnchainYt: async () => {
+          clock += 12_000; // 模拟本轮耗时 12s
+          return { endpointLabel: 'mock', totalSupply: 18_000_000, balances: new Map(), blockNumber: 100, blockTimestamp: clock };
+        },
+        fetchCapCampaign: async () => ({ asOf: new Date(clock).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 15_000_000, holders: 100, cumulativeCapAllocated: 1_000_000 }),
+        fetchCapAccount: async () => ({ asOf: new Date(clock).toISOString(), ytBalance: 0, ytTotal: 15_000_000, allocatedShare: 0, cumulativeCapAllocated: 0 }),
+        fetchCapTimeseries: async () => [],
+        fetchPendleMarket: async () => ({ ytPriceUsd: 0.04, ptPriceUsd: 0.96, syPriceUsd: 1, impliedApy: 0.1, underlyingApy: 0.05, liquidityUsd: 1e6, volume24hUsd: 1e5, totalTvlUsd: 2e6 }),
+        fetchCapPriceAndFunding: async () => ({ capPriceUsd: 0.05, capPriceSource: 'Gate', capPriceAt: clock, funding: [], errors: [] }),
+      },
+    });
+    let stopped = false;
+    try {
+      await feed.loop({
+        stopped: () => stopped,
+        async pause(ms) {
+          paused.push(ms);
+          clock += ms;
+          // 到达下轮开始前，快照仍未过期
+          assert.equal(feed.view({ touch: false }).stale, false, '空闲周期结束前快照绝不可过期');
+          stopped = true;
+        },
+      });
+      assert.equal(paused.length, 1);
+      assert.equal(paused[0], CAP_YT_IDLE_POLL_MS - 12_000, '空闲休眠须扣除本轮耗时');
+    } finally {
+      feed.close();
+    }
+  });
+
+  // 2) P1-14 + P1-15: capYtSourcesAt 补齐 pendle/morpho 过期校验；badBlock 拒收 onchainMorphoCore；GraphQL 降级留错且不覆盖多池；双失败不标 ok:true；
+  //    cap_yt_samples 同桶失败传 null 并 COALESCE 保留有效价，pendle 失败清空旧 ytPriceUsd / underlyingApy
+  const expiredSources = capYtSourcesAt({
+    rpc: { ok: true, at: baseAt, error: null },
+    cap: { ok: true, at: baseAt, error: null },
+    pendle: { ok: true, at: baseAt, error: null },
+    price: { ok: true, at: baseAt, error: null },
+    asset: { ok: true, at: baseAt, error: null },
+    morpho: { ok: true, at: baseAt, error: null },
+  }, baseAt + 180_001, 180_000);
+  assert.equal(expiredSources.pendle.ok, false, 'capYtSourcesAt 必须使过期的 pendle 失效');
+  assert.equal(expiredSources.morpho.ok, false, 'capYtSourcesAt 必须使过期的 morpho 失效');
+
+  await withTempDir('tp-capyt-morpho-samples-', async dir => {
+    const coreId = '0x' + '11'.repeat(32);
+    const secondId = '0x' + '22'.repeat(32);
+    const makePool = (marketId: string, isCore: boolean, supplyUsd: number, source: CapYtMorphoMarketInput['source']): CapYtMorphoMarketInput => ({
+      marketId,
+      label: isCore ? 'PT-stcUSD / USDC' : 'PT-stcUSD / USDT',
+      isCore,
+      listed: true,
+      source,
+      collateralSymbol: 'PT-stcUSD',
+      loanSymbol: isCore ? 'USDC' : 'USDT',
+      lltv: 0.915,
+      supplyAssets: supplyUsd,
+      borrowAssets: 0,
+      liquidityAssets: supplyUsd,
+      supplyUsd,
+      borrowUsd: 0,
+      liquidityUsd: supplyUsd,
+      utilization: 0,
+      borrowApy: 0.05,
+      supplyApy: 0.02,
+      oracle: null,
+    });
+    let clock = baseAt;
+    let rpcMode: 'ok' | 'badBlock' | 'fail' = 'ok';
+    let morphoMode: 'ok' | 'degraded' | 'throw' = 'ok';
+    let pendleOk = true;
+    let priceOk = true;
+    const feed = createCapYtFeed({
+      dir,
+      now: () => clock,
+      morphoGraphqlMinIntervalMs: 1_000,
+      clients: {
+        fetchOnchainYt: async () => {
+          if (rpcMode === 'fail') throw new Error('rpc down');
+          return {
+            endpointLabel: 'mock-rpc',
+            totalSupply: 18_000_000,
+            balances: new Map(),
+            blockNumber: 100,
+            blockTimestamp: rpcMode === 'badBlock' ? clock - 999_999 : clock,
+            morphoCore: makePool(coreId, true, rpcMode === 'badBlock' ? 9_999_999 : 300_000, 'onchain'),
+          };
+        },
+        fetchCapCampaign: async () => ({ asOf: new Date(clock - 1_000).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 15_000_000, holders: 100, cumulativeCapAllocated: 1_000_000 }),
+        fetchCapAccount: async () => ({ asOf: new Date(clock - 1_000).toISOString(), ytBalance: 0, ytTotal: 15_000_000, allocatedShare: 0, cumulativeCapAllocated: 0 }),
+        fetchCapTimeseries: async () => [],
+        fetchPendleMarket: async () => {
+          if (!pendleOk) throw new Error('pendle offline');
+          return { ytPriceUsd: 0.042, ptPriceUsd: 0.958, syPriceUsd: 1, impliedApy: 0.12, underlyingApy: 0.06, liquidityUsd: 1e6, volume24hUsd: 1e5, totalTvlUsd: 2e6 };
+        },
+        fetchCapPriceAndFunding: async () => ({
+          capPriceUsd: priceOk ? 0.055 : null,
+          capPriceSource: priceOk ? 'Gate' : null,
+          capPriceAt: priceOk ? clock : null,
+          funding: [],
+          errors: [],
+        }),
+        fetchMorphoMarkets: async onchainCore => {
+          if (morphoMode === 'throw') throw new Error('graphql exploded');
+          if (morphoMode === 'degraded') {
+            return {
+              ok: Boolean(onchainCore),
+              graphqlOk: false,
+              markets: onchainCore ? [onchainCore] : [],
+              detail: onchainCore ? '链上核心池 1 池（GraphQL 降级）' : 'GraphQL 500',
+              error: 'Morpho GraphQL 500',
+            };
+          }
+          return {
+            ok: true,
+            graphqlOk: true,
+            markets: [
+              makePool(coreId, true, onchainCore?.supplyUsd ?? 250_000, 'onchain_graphql'),
+              makePool(secondId, false, 120_000, 'graphql'),
+            ],
+            detail: '链上 + GraphQL 2 池',
+            error: null,
+          };
+        },
+      },
+    });
+    try {
+      // Poll 1: 全正常 -> 2 个 Morpho 池入缓存，同桶采样含 ytPriceUsd=0.042, capPriceUsd=0.055
+      const s1 = await feed.pollOnce();
+      assert.equal(s1.morpho.markets.length, 2);
+      assert.equal(s1.sources.morpho.ok, true);
+      assert.equal(s1.sources.morpho.error, null);
+      assert.equal(s1.market.ytPriceUsd, 0.042);
+      assert.equal(s1.market.underlyingApyPct, 6);
+
+      // Poll 2（同 5 分钟桶内）：price 瞬断 + GraphQL 降级（RPC 正常）
+      // -> 同桶 cap_price_usd 经 COALESCE 保留 0.055 不被 NULL 擦空；Morpho 仍保留 2 池且留存降级错误
+      clock = baseAt + 30_000;
+      priceOk = false;
+      morphoMode = 'degraded';
+      const s2 = await feed.pollOnce();
+      assert.equal(s2.morpho.markets.length, 2, 'GraphQL 降级不得以单池覆盖既有 2 池');
+      assert.equal(s2.sources.morpho.ok, true);
+      assert.match(s2.sources.morpho.error ?? '', /GraphQL 500/, 'GraphQL 降级必须保留错误文本');
+      const histSameBucket = await feed.history('7d', undefined, { noFetch: true });
+      assert.equal(histSameBucket.localSamples.length, 1);
+      assert.equal(histSameBucket.localSamples[0]?.capPriceUsd, 0.055, '同桶价格瞬断不得把已有 cap_price_usd 擦为 null');
+
+      // Poll 3（跨到下一个 5 分钟桶）：badBlock=true + GraphQL throw + Pendle 失败
+      // -> badBlock 拒收 9_999_999 核心池，双失败下 morpho.ok=false 且 at 不推进；
+      //    pendle 失败后 snapshot.market.ytPriceUsd / underlyingApyPct 同步清空，且新桶 ytPriceUsd=null
+      const atBeforeDualFail = s2.sources.morpho.at;
+      clock = baseAt + 6 * 60_000;
+      rpcMode = 'badBlock';
+      morphoMode = 'throw';
+      pendleOk = false;
+      const s3 = await feed.pollOnce();
+      assert.equal(s3.sources.rpc.ok, false);
+      assert.equal(s3.sources.morpho.ok, false, 'Morpho 双失败绝不得把旧缓存标为 ok:true');
+      assert.equal(s3.sources.morpho.at, atBeforeDualFail, 'Morpho 双失败不得推进 at 时间戳');
+      assert.equal(s3.morpho.markets.find(m => m.isCore)?.supplyUsd, 300_000, 'badBlock 的异常链上核心池数据不得混入');
+      assert.equal(s3.sources.pendle.ok, false);
+      assert.equal(s3.market.ytPriceUsd, null, 'Pendle 失败必须清空旧 ytPriceUsd');
+      assert.equal(s3.market.underlyingApyPct, null, 'Pendle 失败必须清空旧 underlyingApyPct');
+      const histNewBucket = await feed.history('7d', undefined, { noFetch: true });
+      assert.equal(histNewBucket.localSamples.length, 2);
+      assert.equal(histNewBucket.localSamples[1]?.ytPriceUsd, null, '新桶中失败的 Pendle 不得写入旧 ytPriceUsd');
+      assert.equal(histNewBucket.localSamples[1]?.capPriceUsd, null, '新桶中失败的价格不得写入旧 capPriceUsd');
+    } finally {
+      feed.close();
+    }
+  });
+
+  // 3) P1-16: Gate 合约规格接口失败时 intervalHours 必须为 null（不猜 4h）；
+  //    Lighter 平台有 1h 费率但缺周期、公开接口给 8h 费率时，mergePublicVenue 必须同源原子择优（禁止 0.0001 × 8h 错算 8×）
+  const clients = createCapYtClients({
+    now: () => baseAt,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('llama.fi')) return new Response(JSON.stringify({ coins: {} }), { status: 200 });
+      if (url.includes('gateio.ws') && url.includes('tickers')) {
+        return new Response(JSON.stringify([{ contract: 'CAP_USDT', mark_price: '0.04', funding_rate: '0.0002', total_size: '100' }]), { status: 200 });
+      }
+      if (url.includes('gateio.ws') && url.includes('contracts')) {
+        return new Response('server error', { status: 500 });
+      }
+      if (url.includes('zklighter') && url.includes('funding-rates')) {
+        return new Response(JSON.stringify({ funding_rates: [{ exchange: 'lighter', symbol: 'CAP', rate: 0.0008 }] }), { status: 200 });
+      }
+      if (url.includes('zklighter') && url.includes('orderBookDetails')) {
+        return new Response(JSON.stringify({ order_book_details: [{ symbol: 'CAP', last_trade_price: '0.041', open_interest: '50000' }] }), { status: 200 });
+      }
+      if (url.includes('variational.io')) return new Response(JSON.stringify({ listings: [] }), { status: 200 });
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch,
+  });
+  const merged = await clients.fetchCapPriceAndFunding([
+    {
+      exchange: 'lighter', base: 'CAP', symbol: 'CAP',
+      mark: 0.04, markAt: baseAt, bid: null, ask: null, last: null,
+      fundingAt: baseAt, fundingRate: 0.0001, fundingIntervalHours: null, receivedAt: baseAt,
+    },
+  ]);
+  const gate = merged.funding.find(r => r.venue === 'Gate');
+  assert.ok(gate);
+  assert.equal(gate.fundingRatePeriod, 0.0002);
+  assert.equal(gate.intervalHours, null, 'Gate 合约接口失败时不得硬猜 4h 周期');
+  assert.equal(gate.fundingAnnualizedPct, null, 'Gate 缺周期时年化必须为 null');
+
+  const lighter = merged.funding.find(r => r.venue === 'Lighter');
+  assert.ok(lighter);
+  assert.equal(lighter.markPriceUsd, 0.04, '平台有效标记价保持不变');
+  assert.equal(lighter.fundingRatePeriod, 0.0008, '同源原子择优采用公开 8h 完整费率，而非把平台 1h 费率 0.0001 与公开 8h 周期混拼');
+  assert.equal(lighter.intervalHours, 8);
+  assert.equal(lighter.fundingAnnualizedPct, 87.6, '0.0008 * (8760/8) * 100 = 87.6%，绝非错算 8× 的 10.95%');
 });

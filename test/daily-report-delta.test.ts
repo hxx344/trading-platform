@@ -94,7 +94,7 @@ function makeCollected(reportDate: string, overrides: {
       sources,
     },
     payload: {
-      assetPositions: overrides.assetPositions ?? { totalPositions: 4, crossVenueHedged: [{ base: 'BTC' }], staleOrErrorScopes: 0, unsupportedScopes: 2 },
+      assetPositions: overrides.assetPositions === undefined ? { totalPositions: 4, crossVenueHedged: [{ base: 'BTC' }], staleOrErrorScopes: 0, unsupportedScopes: 2 } : overrides.assetPositions,
       system: overrides.system === undefined ? { openDependencyIncidents: 0, failingLoops: [], badConnections: [], feishuOutbox: { retrying: 0 } } : overrides.system,
       problemLogs: [],
       strategies: overrides.strategies ?? {},
@@ -1247,4 +1247,119 @@ test('Deribit IV 365D 极值机会完整度与时效门控离线集成（#230）
   }).prompt;
   assert.ok(promptText.includes('受限/不满足条件的极值读数'));
   assert.ok(promptText.includes('BTC DVOL 31.0% 处于 365D 低波极值'));
+});
+
+test('增量引擎二批 P1 回归：CrossEx iocConflict 跟踪恢复、native 截断/失败不伪造 0、system/asset 业务告警不阻塞独立消项', () => {
+  const baseSources = [
+    { id: 'asset', label: '资产账本与净值日变动', status: 'ok' as const, note: null },
+    { id: 'system', label: '系统与健康状态', status: 'ok' as const, note: null },
+    { id: 'dualLeg', label: '双腿与原生跨所', status: 'ok' as const, note: null },
+    { id: 'crossEx', label: 'CrossEx KORU', status: 'ok' as const, note: null },
+  ];
+
+  // Day 1: CrossEx 仅 iocConflict=true（pendingConflict=false）、system 同时有两个子告警、pos 有 stale scope、native 有 12 对全量浮盈 600
+  const day1 = makeCollected('2026-12-08', {
+    sources: [
+      { id: 'asset', label: '资产账本与净值日变动', status: 'ok' as const, note: null },
+      { id: 'system', label: '系统与健康状态', status: 'degraded' as const, note: '连线异常；飞书重试中' },
+      { id: 'dualLeg', label: '双腿与原生跨所', status: 'ok' as const, note: null },
+      { id: 'crossEx', label: 'CrossEx KORU', status: 'ok' as const, note: null },
+    ],
+    system: {
+      retired: false,
+      openDependencyIncidents: 0,
+      dependencyEvents24h: { events24h: 0, ongoing: 0, alerted24h: 0 },
+      failingLoops: [],
+      badConnections: [{ id: 'market', state: 'down', detail: 'timeout' }],
+      feishuOutbox: { pending: 1, retrying: 2, lastError: '502' },
+    },
+    assetPositions: { totalPositions: 2, staleOrErrorScopes: 1, loadingScopes: 0, exchanges: [] },
+    strategies: {
+      crossEx: { configured: true, status: 'paused', residualShares: 0, pendingConflict: false, iocConflict: true, ledgerBlocked: false, leverageBlocked: null },
+      dualLeg: {
+        native: {
+          portfolio: {
+            complete: true,
+            pairCount: 12,
+            totalUnrealizedPnlUsd: 600,
+            pairs: Array.from({ length: 10 }, () => ({ unrealizedPnl: 10 })),
+          },
+        },
+      },
+    },
+  });
+  const d1 = computeDailyDelta(day1, emptyDailyReportMemory());
+  assert.ok(d1.newIssues.some(i => i.key === 'crossex:conflict' && i.metric === 'iocConflict'), '仅 iocConflict=true 也必须触发 crossex:conflict');
+  assert.ok(d1.newIssues.some(i => i.key === 'sys:bad_connections'));
+  assert.ok(d1.newIssues.some(i => i.key === 'sys:feishu_retrying'));
+  assert.ok(d1.newIssues.some(i => i.key === 'pos:stale_scopes'));
+  assert.equal(d1.currentSnapshot.dualLeg?.nativeUnrealizedPnlUsd, 600, '应采用截断前全量浮盈 600');
+  const mem1 = updateMemoryWithReport(emptyDailyReportMemory(), makeRecord('2026-12-08', day1, { overallStatus: 'warning' }), day1, Date.UTC(2026, 11, 8, 4));
+
+  // Day 2:
+  // - CrossEx iocConflict 缺失（null）不得清除 crossex:conflict
+  // - system 仍因 badConnections 处于 degraded，但 feishuOutbox.retrying 明确恢复为 0 -> sys:feishu_retrying 必须独立消项
+  // - asset 快照 partial 处于 degraded，但 assetPositions 独立恢复 staleOrErrorScopes=0 -> pos:stale_scopes 必须独立消项
+  // - native 失败 complete=false 且 pairs=[] -> nativeUnrealizedPnlUsd 必须为 null（绝不输出 -600 USD 假暴跌）
+  const day2 = makeCollected('2026-12-09', {
+    sources: [
+      { id: 'asset', label: '资产账本与净值日变动', status: 'degraded' as const, note: '含缺失估值项' },
+      { id: 'system', label: '系统与健康状态', status: 'degraded' as const, note: '连线异常 1 项' },
+      { id: 'dualLeg', label: '双腿与原生跨所', status: 'ok' as const, note: null },
+      { id: 'crossEx', label: 'CrossEx KORU', status: 'ok' as const, note: null },
+    ],
+    system: {
+      retired: false,
+      openDependencyIncidents: 0,
+      dependencyEvents24h: { events24h: 0, ongoing: 0, alerted24h: 0 },
+      failingLoops: [],
+      badConnections: [{ id: 'market', state: 'down', detail: 'timeout' }],
+      feishuOutbox: { pending: 0, retrying: 0, lastError: null },
+    },
+    assetPositions: { totalPositions: 2, staleOrErrorScopes: 0, loadingScopes: 0, exchanges: [] },
+    strategies: {
+      crossEx: { configured: true, status: 'paused', residualShares: 0, pendingConflict: false, iocConflict: null, ledgerBlocked: false, leverageBlocked: null },
+      dualLeg: {
+        native: {
+          portfolio: { complete: false, pairCount: 0, pairs: [] },
+        },
+      },
+    },
+  });
+  const d2 = computeDailyDelta(day2, mem1);
+  assert.ok(d2.resolvedIssues.some(i => i.key === 'sys:feishu_retrying'), 'system 因另一子告警 degraded 时，已明确恢复的 sys:feishu_retrying 必须消项');
+  assert.ok(d2.resolvedIssues.some(i => i.key === 'pos:stale_scopes'), 'asset 净值快照 partial 时，已明确恢复的 pos:stale_scopes 必须消项');
+  assert.ok(d2.ongoingStableIssues.some(i => i.issue.key === 'sys:bad_connections'), '未恢复的 sys:bad_connections 保持活跃');
+  assert.ok(d2.unconfirmedIssues.some(i => i.key === 'crossex:conflict'), '缺少 iocConflict 明确 false 证据时不得消除 crossex:conflict');
+  assert.equal(d2.currentSnapshot.dualLeg?.nativeUnrealizedPnlUsd, null, 'native complete=false 时不得把空列表当 0');
+  assert.equal(d2.metricChanges.some(m => m.label === '原生跨所浮盈亏'), false, 'native complete=false 不得产出假跨日浮盈暴跌');
+
+  // Day 2b: system 通道 unavailable 且 assetPositions=null 时，两者均不得消项
+  const day2Unavailable = makeCollected('2026-12-09', {
+    sources: [
+      { id: 'asset', label: '资产账本与净值日变动', status: 'unavailable' as const, note: '超时' },
+      { id: 'system', label: '系统与健康状态', status: 'unavailable' as const, note: '超时' },
+      { id: 'crossEx', label: 'CrossEx KORU', status: 'ok' as const, note: null },
+    ],
+    system: { retired: false, openDependencyIncidents: 0, failingLoops: [], badConnections: [], feishuOutbox: { retrying: 0 } },
+    assetPositions: null,
+    strategies: {
+      crossEx: { configured: true, status: 'idle', residualShares: 0, pendingConflict: false, iocConflict: false, ledgerBlocked: false, leverageBlocked: null },
+    },
+  });
+  const d2Unavail = computeDailyDelta(day2Unavailable, mem1);
+  assert.equal(d2Unavail.resolvedIssues.some(i => i.key.startsWith('sys:')), false, 'system 通道 unavailable 时不得消项任何 sys:*');
+  assert.equal(d2Unavail.resolvedIssues.some(i => i.key === 'pos:stale_scopes'), false, 'assetPositions 缺失时不得消项 pos:stale_scopes');
+  assert.ok(d2Unavail.resolvedIssues.some(i => i.key === 'crossex:conflict'), 'pendingConflict===false && iocConflict===false 明确恢复 crossex:conflict');
+
+  // 边界：旧形态 stub 缺 totalUnrealizedPnlUsd 且 pairs 被截断（10 < 12）时，nativeUnrealizedPnlUsd 置 null
+  const truncatedStub = makeCollected('2026-12-09', {
+    sources: baseSources,
+    strategies: {
+      dualLeg: {
+        native: { portfolio: { complete: true, pairCount: 12, pairs: Array.from({ length: 10 }, () => ({ unrealizedPnl: 10 })) } },
+      },
+    },
+  });
+  assert.equal(extractMetricsSnapshot(truncatedStub).dualLeg?.nativeUnrealizedPnlUsd, null, '缺 totalUnrealizedPnlUsd 且 pairs 被截断时不得按前 10 条汇总');
 });

@@ -1554,8 +1554,8 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       const cooldownMs = cfg.cooldownMinutes * 60_000;
       const hyst = cfg.hysteresisPct;
 
-      // 1a. Morpho 新借贷池（GraphQL 发现路径，补充链上 CreateMarket）
-      if (cfg.morphoNewMarketEnabled && knownMorphoMeta.initialized) {
+      // 1a. Morpho 新借贷池（GraphQL 发现路径，补充链上 CreateMarket；源失效时不凭旧缓存误报）
+      if (cfg.morphoNewMarketEnabled && knownMorphoMeta.initialized && snapshot.sources.morpho.ok) {
         for (const m of morphoMarkets) {
           const idLower = m.marketId.toLowerCase();
           if (knownMorphoSet.has(idLower) || pendingNewMarketRetries.has(idLower)) continue;
@@ -1570,11 +1570,13 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         }
       }
 
-      // 1b. Morpho 借贷池流动性激活（总存款 USD 达标）
-      if (cfg.morphoSupplyMinUsd !== null) {
+      // 1b. Morpho 借贷池流动性激活（总存款 USD 达标；仅当 Morpho 数据源有效时评估，GraphQL 降级时仅评估链上实时核心池）
+      if (cfg.morphoSupplyMinUsd !== null && snapshot.sources.morpho.ok) {
+        const graphqlFresh = morphoGraphqlOk || !snapshot.sources.morpho.error;
         const threshold = cfg.morphoSupplyMinUsd;
         const rearm = hyst > 0 ? threshold * (1 - Math.min(50, hyst) / 100) : threshold - 0.01;
         for (const m of morphoMarkets) {
+          if (!graphqlFresh && (!m.isCore || !snapshot.sources.rpc.ok)) continue;
           if (m.supplyUsd === null || !Number.isFinite(m.supplyUsd)) continue;
           const idShort = shortHex(m.marketId, 6, 4);
           const lltvText = m.lltv !== null ? `${(m.lltv * 100).toFixed(0)}%` : '--';

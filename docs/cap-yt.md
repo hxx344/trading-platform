@@ -214,3 +214,12 @@
 - **验证与回滚**：
   - 覆盖 `test/cap-yt.test.ts`、`web/test/cap-yt-form.test.mjs` 与无头 Chrome `web/browser/cap-yt.test.mjs`（验证 `200 → 503 失败横幅 → 超过 300 秒旧 OI 淘汰与覆盖/合计撤下 → 200 恢复`）。
   - 无表结构、配置或既有接口破坏性变更，可无损回滚至 `v0.326.0`（基线 `302113eb`；合并到 `v0.326.1` 后亦可直接回滚至 `v0.326.1`）。
+
+## 审计二批 P1 轮询时效、Morpho/采样一致性与前端防重入修复（2026-12-19，R2）
+
+- **空闲轮询周期收紧（`src/cap-yt/feed.ts`）**：`CAP_YT_IDLE_POLL_MS` 由 `300_000` 调整为 `150_000`（严格小于 `180_000` 陈旧阈值并在 `loop()` 中扣除本轮耗时），消除无人查看页面时每 5 分钟稳定 120 秒过期导致 `capRewards()` 返回 `null` 漏更资产的缺口。
+- **Morpho 源健康与告警守卫（`src/cap-yt/{feed,clients,alerts,model}.ts`）**：`onchainMorphoCore` 补 `!badBlock` 门控；GraphQL 降级/冷却时在 `clients.ts` 与 `feed.ts` 保留错误文本且以 `overlayOnchainCore` 保留既有已发现多池（不以单池覆写多池）；RPC 与 GraphQL 双失败时严格置 `ok: false` 且不推进 `at`；`capYtSourcesAt` 补齐 `pendle` 与 `morpho` 过期判定；`alerts.ts` 为 `morpho_new_market` 与 `morpho_liquidity_active` 补齐源健康守卫（GraphQL 降级时仅评估链上实时核心池）。
+- **采样防覆盖与 Pendle 失效清空（`src/cap-yt/{feed,store,model}.ts`、`web/src/cap-yt/cap-yt-form.ts`）**：`feed.ts` 对本轮失败的数据源向 `cap_yt_samples` 传 `null`，`store.ts` 改用 `COALESCE(excluded.*, cap_yt_samples.*)` 防止同 5 分钟桶内瞬断擦空已有有效价；`model.ts` 与 `capYtDisplayAt` 按 `sources.pendle.ok` 同步清空失效的 `ytPriceUsd`、`underlyingApy` 及依赖估值。
+- **永续资金费周期与同源择优（`src/cap-yt/clients.ts`）**：Gate 合约规格拉取失败时 `intervalHours` 与年化保持 `null`（不再硬猜 `4h`）；`mergePublicVenue` 对 `(fundingRatePeriod, intervalHours, fundingAnnualizedPct, fundingAt)` 同源原子择优，禁止将平台 1h 费率与公开 8h 周期混拼导致 8× 偏差。
+- **前端写操作同步防重入（`web/src/cap-yt/CapYtPage.tsx`）**：为 `handleRefresh`、`handleSaveCost`、`handleSaveHedge`、`handleDeleteHedge` 补齐同步 `useRef` 锁（含保存/删除互斥），阻止同帧双击并发新建重复手动空单。
+- **验证与回滚**：覆盖 `test/cap-yt.test.ts`、`test/cap-yt-alerts.test.ts`、`web/test/cap-yt-form.test.mjs` 与无头 Chrome `web/browser/cap-yt.test.mjs`。无库表或配置迁移，可无损回滚至 `v0.327.0` / `v0.326.1`。

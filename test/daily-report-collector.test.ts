@@ -1495,3 +1495,214 @@ test('资产账本代际一致性（#210）：真实 AssetStore 接线单事务�
     assert.equal(bad.facts.sources.find(s => s.id === 'asset')?.status, 'unavailable');
   }
 });
+
+test('日报二批 P1 回归：CrossEx 失败单与 iocConflict、fundingbook 扣费、持仓仅 live/稳币/dex: 前缀、原生跨所全量与除息去重', async () => {
+  // 1) CrossEx FAIL/REJECT/CANCELLED + iocConflict + pending 标志（零私有编号泄露）
+  // 2) fundingbook realized + funding - fees 且缺项不补 0
+  // 3) exdivArb 不将静态 estimatedPnlUsd 充当浮盈重复累加
+  // 4) native 12 对在截断 top-10 前全量计算 totalUnrealizedPnlUsd，complete=false 不伪造 0
+  // 5) assetPositions：stale 旧仓不抵消实仓、缺浮盈不按 0 求和、非 USD 稳币不归并、xyz:TSLA 正确去前缀为 TSLA
+  const twelvePairs = Array.from({ length: 12 }, (_, idx) => ({
+    symbol: `PAIR${idx}USDT`,
+    base: `PAIR${idx}`,
+    longVenue: 'binance',
+    shortVenue: 'okx',
+    rulePhase: 'holding',
+    notional: 1000,
+    quoteCurrency: 'USDT',
+    unrealizedPnl: idx < 10 ? 10 : 250, // 前 10 对合计 100，后 2 对合计 500 -> 全量 600
+  }));
+  const wired = buildDailyReportCollectors({
+    host: async () => ({ cpu: { usagePercent: 10 }, memory: { usedPercent: 30 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 3 } }, connections: [{ id: 'market', state: 'ok' }] }),
+    status: () => ({ health: { walBytes: 1024, loops: [{ name: 'main', failures: 0, lastOkAt: NOW - 1000 }] }, dependencies: { incidents: [] }, feishu: { pending: 0, retrying: 0, lastError: null } }),
+    asset: {
+      state: async () => ({ ...STUB_ASSET_META, snapshots: { count: 2, first: '2026-12-07', last: '2026-12-08', archived: 0 } }),
+      ledger: async () => ({ ...STUB_ASSET_META, summary: { valuation: { total: 100_000, missingValues: 0, partial: false }, measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 } } }),
+      dailyChanges: async () => ({ ...STUB_ASSET_META, today: '2026-12-08', days: [] }),
+      positions: async () => ({
+        exchanges: [
+          {
+            id: 'binance',
+            name: 'Binance',
+            accounts: [{
+              configured: true,
+              scopes: [{
+                id: 'pm-um',
+                label: 'USD-M',
+                status: 'live',
+                positions: [
+                  // 实仓多单 + 对手所 stale 空单 -> 不得被旧仓抵消隐藏
+                  { symbol: 'SOLUSDT', side: 'long', quantity: '100', quantityUnit: 'SOL', contractSize: '1', notional: '15000', unrealizedPnl: '120', notionalCurrency: 'USDT', pnlCurrency: 'USDT' },
+                  // 实仓空单 + Hyperliquid xyz:TSLA 实仓多单 -> 去 dex: 前缀归并 TSLA，且一条腿缺浮盈时 netPnlUsd=null
+                  { symbol: 'TSLAUSDT', side: 'short', quantity: '10', quantityUnit: 'TSLA', contractSize: '1', notional: '3600', unrealizedPnl: '80', notionalCurrency: 'USDT', pnlCurrency: 'USDT' },
+                  // 币本位/非稳币名义币种 -> 不得按 USD 归并
+                  { symbol: 'DOGEUSDT', side: 'short', quantity: '1000', quantityUnit: 'DOGE', contractSize: '1', notional: '200', unrealizedPnl: '10', notionalCurrency: 'USDT', pnlCurrency: 'USDT' },
+                ],
+              }],
+            }],
+          },
+          {
+            id: 'hyperliquid',
+            name: 'Hyperliquid',
+            accounts: [{
+              configured: true,
+              scopes: [
+                {
+                  id: 'perp-xyz',
+                  label: 'HIP-3 xyz',
+                  status: 'live',
+                  positions: [
+                    { symbol: 'xyz:TSLA', side: 'long', quantity: '10', quantityUnit: '标的', contractSize: '1', notional: '3590', unrealizedPnl: null, notionalCurrency: 'USDC', pnlCurrency: 'USDC' },
+                    { symbol: 'xyz:DOGE', side: 'long', quantity: '1000', quantityUnit: '标的', contractSize: '1', notional: '200', unrealizedPnl: '-5', notionalCurrency: 'HYPE', pnlCurrency: 'HYPE' },
+                  ],
+                },
+                {
+                  id: 'perp-main',
+                  label: '主站',
+                  status: 'stale',
+                  error: '超时保留旧仓',
+                  positions: [
+                    { symbol: 'SOL', side: 'short', quantity: '100', quantityUnit: 'SOL', contractSize: '1', notional: '15000', unrealizedPnl: '-120', notionalCurrency: 'USDC', pnlCurrency: 'USDC' },
+                  ],
+                },
+              ],
+            }],
+          },
+        ],
+      }),
+    },
+    crossEx: {
+      state: () => ({
+        configured: true,
+        working: false,
+        inBatch: false,
+        ledgerBlocked: false,
+        leverageBlocked: null,
+        pendingConflict: false,
+        iocConflict: true,
+        pendingPositive: false,
+        pendingFill: null,
+        pendingId: null,
+        iocId: 'SECRET-IOC-ORD-999',
+        pendingLeverage: { venue: 'BINANCE', target: 5 },
+        owned: { GATE: '0', BINANCE: '0', OKX: '0' },
+        job: {
+          status: 'paused',
+          plan: { action: 'open', short: 'BINANCE', qty: '10' },
+          done: '2',
+          batches: 1,
+          message: '对冲腿冲突',
+          pendingHedge: { gateFilled: '2', hedgedQty: '0' },
+          lastOrders: [
+            { status: 'FAIL', qty: '2', filled: '0' },
+            { status: 'REJECT', qty: '2', filled: '0' },
+            { status: 'CANCELLED', qty: '2', filled: '0' },
+            { status: 'CANCELLED', qty: '2', filled: '1' },
+          ],
+        },
+        notice: null,
+      }),
+    },
+    nativeState: () => ({
+      transport: 'live',
+      error: null,
+      venues: ['binance', 'okx'],
+      rules: [],
+      jobs: [],
+      portfolio: {
+        readAt: NOW,
+        summary: { configuredAccounts: 2, complete: true, balanceComplete: true, pairCount: 12, legCount: 24, unmatchedCount: 0 },
+        pairs: twelvePairs,
+        unmatched: [],
+        accounts: [],
+      },
+    }),
+    exdivArb: {
+      state: () => ({
+        accounts: { activeBinanceReady: true, activeHlReady: true },
+        positions: [
+          { status: 'open', realizedPnlUsd: 120, estimatedPnlUsd: 200 },
+        ],
+        recentJobs: [],
+        events: [],
+        attentionCount: 0,
+        busySymbols: [],
+        lastRefreshError: null,
+      }),
+    },
+    fundingbook: {
+      state: () => ({
+        running: true,
+        settings: { enabled: true },
+        solving: false,
+        roundError: null,
+        lastRoundAt: NOW,
+        round: { at: NOW, capital: 10_000, gross: 50, stepCount: 2, expectedApr: 0.12, optimisticApr: 0.15, bases: [], applied: true },
+        book: { initialCapital: 10_000, equity: 10_170, funding: 140, fees: 20, realized: 50, accounts: [] },
+      }),
+    },
+  });
+
+  const col = await collectDailyReportContext(wired, { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+
+  // #51 P1-9: CrossEx
+  const cx = col.payload.strategies.crossEx as {
+    iocConflict?: boolean; hasPendingOrder?: boolean; hasPendingHedge?: boolean; hasPendingLeverage?: boolean;
+    job?: { failedOrders?: number; partialOrders?: number };
+  };
+  assert.equal(cx.iocConflict, true);
+  assert.equal(cx.hasPendingOrder, true);
+  assert.equal(cx.hasPendingHedge, true);
+  assert.equal(cx.hasPendingLeverage, true);
+  assert.equal(cx.job?.failedOrders, 3, 'FAIL/REJECT/CANCELLED(0成交) 均须计入 failedOrders');
+  assert.equal(cx.job?.partialOrders, 1, '部分成交撤单计入 partialOrders');
+  assert.equal(JSON.stringify(cx).includes('SECRET-IOC-ORD-999'), false, '私有 iocId 不得泄露');
+  assert.ok(col.facts.executionReview?.some(i => i.module === 'crossEx' && i.kind === 'residual_leg' && i.summary.includes('IOC')));
+  assert.ok(col.facts.executionReview?.some(i => i.module === 'crossEx' && i.kind === 'abnormal_fill' && i.count === 4));
+  assert.equal(col.facts.strategyOverview?.find(s => s.id === 'crossEx')?.status, 'warning');
+
+  // #77 §六 P1-8: fundingbook realized + funding - fees
+  const fbRow = col.facts.pnlAttribution?.find(r => r.module === 'fundingbook');
+  assert.ok(fbRow);
+  assert.equal(fbRow.netUsd, 170, '50 + 140 - 20 = 170，绝非 +fees 得到的 210');
+  assert.match(fbRow.note ?? '', /已扣费用 20\.00 USD/);
+
+  // #77 §六 P1-11: exdivArb 移出 estimatedPnlUsd 累加
+  const exdivRow = col.facts.pnlAttribution?.find(r => r.module === 'exdivArb');
+  assert.ok(exdivRow);
+  assert.equal(exdivRow.realizedUsd, 120);
+  assert.equal(exdivRow.unrealizedUsd, null);
+  assert.equal(exdivRow.netUsd, 120, '不得把静态 estimatedPnlUsd=200 与 realized=120 重复累加为 320');
+
+  // #77 §六 P1-10: native 12 对在截断 top-10 前全量求和
+  const nativeRow = col.facts.pnlAttribution?.find(r => r.module === 'native');
+  assert.ok(nativeRow);
+  assert.equal(nativeRow.unrealizedUsd, 600, '须包含被截断的第 11、12 对浮盈');
+  assert.equal(nativeRow.note, '12 个活跃配对');
+
+  // #77 §六 P1-9: summarizeAssetPositions
+  const posSummary = col.payload.assetPositions as {
+    crossVenueHedged?: { asset: string; netPnlUsd: number | null }[];
+  };
+  assert.deepEqual(posSummary.crossVenueHedged?.map(h => h.asset), ['TSLA'], '仅双 live 且 USD 稳币对齐的 TSLA（去 xyz: 前缀）归并；stale SOL 与 HYPE 计价 DOGE 均不得归并');
+  assert.equal(posSummary.crossVenueHedged?.[0]?.netPnlUsd, null, '任一条腿缺浮盈时净浮盈必须为 null，不得按 0 求和');
+
+  // 边界补充：fundingbook 缺 fees、exdivArb 仅开仓未实现、native complete=false 均不伪造净额
+  const edgeCol = await collectDailyReportContext(buildDailyReportCollectors({
+    host: async () => ({}),
+    status: () => ({}),
+    nativeState: () => ({
+      transport: 'live', error: null, venues: ['binance'], rules: [], jobs: [],
+      portfolio: { readAt: NOW, summary: { configuredAccounts: 2, complete: false, balanceComplete: true, pairCount: 0, legCount: 0, unmatchedCount: 0 }, pairs: [], unmatched: [], accounts: [] },
+    }),
+    exdivArb: {
+      state: () => ({ accounts: {}, positions: [{ status: 'open', realizedPnlUsd: null, estimatedPnlUsd: 200 }], recentJobs: [], events: [], attentionCount: 0, busySymbols: [], lastRefreshError: null }),
+    },
+    fundingbook: {
+      state: () => ({ running: true, settings: { enabled: true }, solving: false, roundError: null, lastRoundAt: NOW, round: null, book: { initialCapital: 10_000, equity: 10_000, funding: 140, fees: null, realized: 50, accounts: [] } }),
+    },
+  }), { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+  assert.equal(edgeCol.facts.pnlAttribution?.find(r => r.module === 'fundingbook')?.netUsd, null, '缺 fees 时 fundingbook 净额必须为 null');
+  assert.equal(edgeCol.facts.pnlAttribution?.some(r => r.module === 'exdivArb'), false, '仅有开仓静态预期无已实现时不得伪造 exdivArb 净盈亏');
+  assert.equal(edgeCol.facts.pnlAttribution?.some(r => r.module === 'native'), false, 'native complete=false 不得输出伪造 0 浮盈');
+});

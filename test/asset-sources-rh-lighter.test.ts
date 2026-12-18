@@ -198,3 +198,41 @@ test('positions skip closed markets, map sign, margin mode, leverage and missing
   ]);
   assert.deepEqual(positions.map(p => p.id), [positionId('rh-lighter', '5', '120', 'short'), positionId('rh-lighter', '6', '1', 'long')]);
 });
+
+test('aborted signal skips starting a fetch and an orphaned shared read rejection never triggers unhandledRejection', async t => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => { process.off('unhandledRejection', onUnhandled); });
+
+  // 1) Already-aborted signal rejects before starting load() and issues zero requests
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const f1 = fixture(() => Promise.reject(new Error('should never be called')));
+  await assert.rejects(readRhLighterSnapshot(ADDRESS, f1.fetcher, preAborted.signal), { message: RH_LIGHTER_ERRORS.network });
+  assert.equal(f1.urls.length, 0, '预中止信号不得启动共享读取');
+
+  // 2) Sole caller aborts mid-flight while the shared load() later rejects with 503 -> zero unhandledRejection and slot recovers
+  let failGate!: () => void;
+  let shouldFail = true;
+  const f2 = fixture(async () => {
+    if (shouldFail) {
+      await new Promise<void>(resolve => { failGate = resolve; });
+      return new Response('upstream error', { status: 503 });
+    }
+    return page([account(1, { positions: [long] })]);
+  });
+  const midAbort = new AbortController();
+  const p = readRhLighterSnapshot(ADDRESS, f2.fetcher, midAbort.signal);
+  midAbort.abort();
+  await assert.rejects(p, { message: RH_LIGHTER_ERRORS.network });
+  failGate();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(unhandled.length, 0, '后台共享读取失败绝不得触发 unhandledRejection');
+
+  // 3) Next caller after orphaned rejection recovers cleanly
+  shouldFail = false;
+  const recovered = await readRhLighterSnapshot(ADDRESS, f2.fetcher);
+  assert.equal(recovered.accounts.length, 1);
+  assert.equal(f2.urls.length, 2);
+});

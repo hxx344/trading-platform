@@ -40,10 +40,12 @@ export function capYtSourcesAt(sources: CollectedSources, now: number, staleAfte
     ...sources,
     cap: check(sources.cap, '活动快照'),
     rpc: check(sources.rpc, '区块'),
+    pendle: check(sources.pendle, 'Pendle 市场'),
     asset: check(sources.asset, '钱包'),
     price: check(sources.price, 'CAP 价格', Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS)),
     funding: check(sources.funding, '资金费率', CAP_YT_FUNDING_MAX_AGE_MS),
     positions: check(sources.positions, '自动持仓', Math.min(staleAfterMs, POSITIONS_STALE_MS - 1)),
+    morpho: check(sources.morpho, 'Morpho 市场'),
   };
 }
 
@@ -569,10 +571,17 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     : null;
   const capPerMillionYtPerDay = ytTotal !== null && ytTotal > 0 ? dailyEmissionCap * (1_000_000 / ytTotal) : null;
 
-  const ytPriceUsd = finiteNonNeg(market.ytPriceUsd);
   const sources = capYtSourcesAt(input.sources, now, staleAfterMs);
+  const pendleOk = sources.pendle.ok;
+  const ytPriceUsd = pendleOk ? finiteNonNeg(market.ytPriceUsd) : null;
+  const ptPriceUsd = pendleOk ? finiteNonNeg(market.ptPriceUsd) : null;
+  const syPriceUsd = pendleOk ? finiteNonNeg(market.syPriceUsd) : null;
+  const impliedApy = pendleOk && market.impliedApy !== null && Number.isFinite(market.impliedApy) ? market.impliedApy : null;
   const capPriceUsd = sources.price.ok ? finiteNonNeg(market.capPriceUsd) : null;
-  const underlyingApy = finiteNum(market.underlyingApy);
+  const underlyingApy = pendleOk ? finiteNum(market.underlyingApy) : null;
+  const liquidityUsd = pendleOk ? finiteNonNeg(market.liquidityUsd) : null;
+  const volume24hUsd = pendleOk ? finiteNonNeg(market.volume24hUsd) : null;
+  const totalTvlUsd = pendleOk ? finiteNonNeg(market.totalTvlUsd) : null;
 
   const stale = !sources.cap.ok;
   const epoch = Date.parse(campaign.asOf ?? '');
@@ -871,7 +880,6 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     scanOk: true,
     lastAlertAt: null,
   };
-  const morphoHealth: CapYtSourceHealth = input.sources.morpho ?? { ok: false, at: null, error: null };
 
   return {
     generatedAt: now,
@@ -907,13 +915,13 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     },
     market: {
       ytPriceUsd: roundNum(ytPriceUsd, 5),
-      ptPriceUsd: roundNum(finiteNonNeg(market.ptPriceUsd), 5),
-      syPriceUsd: roundNum(finiteNonNeg(market.syPriceUsd), 5),
-      impliedApyPct: market.impliedApy !== null && Number.isFinite(market.impliedApy) ? roundNum(market.impliedApy * 100, 2) : null,
+      ptPriceUsd: roundNum(ptPriceUsd, 5),
+      syPriceUsd: roundNum(syPriceUsd, 5),
+      impliedApyPct: impliedApy !== null ? roundNum(impliedApy * 100, 2) : null,
       underlyingApyPct: underlyingApy !== null ? roundNum(underlyingApy * 100, 2) : null,
-      liquidityUsd: roundNum(finiteNonNeg(market.liquidityUsd), 2),
-      volume24hUsd: roundNum(finiteNonNeg(market.volume24hUsd), 2),
-      totalTvlUsd: roundNum(finiteNonNeg(market.totalTvlUsd), 2),
+      liquidityUsd: roundNum(liquidityUsd, 2),
+      volume24hUsd: roundNum(volume24hUsd, 2),
+      totalTvlUsd: roundNum(totalTvlUsd, 2),
       capPriceUsd: roundNum(capPriceUsd, 5),
       capPriceSource: capPriceUsd !== null ? market.capPriceSource : null,
     },
@@ -956,10 +964,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     funding: input.funding.map(row => capYtVenueAt(row, now, staleAfterMs)),
     morpho: morphoSummary,
     alertsSummary,
-    sources: {
-      ...sources,
-      morpho: morphoHealth,
-    },
+    sources,
     storage: input.storage,
     contracts: CAP_YT_CONTRACTS,
   };

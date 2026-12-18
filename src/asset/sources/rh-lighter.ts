@@ -208,6 +208,7 @@ function waitFor<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
  */
 export async function readRhLighterSnapshot(walletAddress: unknown, fetcher: Fetcher = fetch, signal?: AbortSignal): Promise<RhLighterSnapshot> {
   const user = address(walletAddress), state = stateOf(fetcher), now = Date.now();
+  if (signal?.aborted) fail(RH_LIGHTER_ERRORS.network);
   let slot = state.slots.get(user);
   if (slot && fresh(slot.value, now)) return slot.value!;
   if (!slot?.pending) {
@@ -216,7 +217,10 @@ export async function readRhLighterSnapshot(walletAddress: unknown, fetcher: Fet
     if (state.slots.size >= MAX_SLOTS) for (const [key, item] of state.slots) if (!item.pending && !fresh(item.value, now)) state.slots.delete(key);
     if (!slot) { slot = {}; state.slots.set(user, slot); }
     const current = slot;
-    current.pending = load(user, fetcher, state).then(value => { current.value = value; return value; }).finally(() => { current.pending = undefined; });
+    const pending = load(user, fetcher, state).then(value => { current.value = value; return value; }).finally(() => { current.pending = undefined; });
+    // Shared reads outlive an individual caller's abort; mark handled so background failures never trigger unhandledRejection.
+    pending.catch(() => {});
+    current.pending = pending;
   }
   return waitFor(slot.pending!, signal);
 }

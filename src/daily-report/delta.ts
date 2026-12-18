@@ -230,9 +230,24 @@ export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyR
     const native = isObj(dualLeg.native) ? dualLeg.native : null;
     const nativePf = native && isObj(native.portfolio) ? native.portfolio : null;
     const nativePairs = nativePf && Array.isArray(nativePf.pairs) ? nativePf.pairs.filter(isObj) : null;
-    const nativeUnrealizedPnlUsd = nativePairs && nativePairs.length > 0
-      ? sumFinite(nativePairs.map(p => num(p.unrealizedPnl)))
-      : (nativePairs ? 0 : null);
+    const nativePairCount = nativePf ? num(nativePf.pairCount) : null;
+    let nativeUnrealizedPnlUsd: number | null = null;
+    if (nativePf && nativePf.complete !== false) {
+      if (Object.hasOwn(nativePf, 'totalUnrealizedPnlUsd')) {
+        nativeUnrealizedPnlUsd = round(num(nativePf.totalUnrealizedPnlUsd), 2);
+      } else if (nativePairs !== null) {
+        if (nativePairs.length === 0) {
+          if (nativePf.complete === true && (nativePairCount === null || nativePairCount === 0)) {
+            nativeUnrealizedPnlUsd = 0;
+          }
+        } else if (nativePairCount === null || nativePairs.length >= nativePairCount) {
+          const vals = nativePairs.map(p => num(p.unrealizedPnl));
+          if (vals.every((v): v is number => v !== null)) {
+            nativeUnrealizedPnlUsd = round(vals.reduce((a, b) => a + b, 0), 2);
+          }
+        }
+      }
+    }
 
     snapshot.dualLeg = {
       oilHeldCount: oilPos ? num(oilPos.heldCount) : null,
@@ -385,6 +400,7 @@ export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyR
       status: str(crossEx.status),
       residualShares: round(num(crossEx.residualShares), 4),
       pendingConflict: typeof crossEx.pendingConflict === 'boolean' ? crossEx.pendingConflict : null,
+      ...(typeof crossEx.iocConflict === 'boolean' ? { iocConflict: crossEx.iocConflict } : {}),
       ledgerBlocked: typeof crossEx.ledgerBlocked === 'boolean' ? crossEx.ledgerBlocked : null,
     };
   }
@@ -455,9 +471,16 @@ function scanIssues(collected: CollectedDailyContext) {
   const issues: CurrentDetectedIssue[] = [];
   const cleared = new Set<string>();
   const successTimes = new Map<string, number | null>();
+  const sourceStatusById = new Map(collected.facts.sources.map(s => [s.id, s.status]));
   const healthySources = new Set(collected.facts.sources.filter(s => s.status === 'ok').map(s => s.id));
+  const systemStatus = sourceStatusById.get('system');
+  // system 的 degraded 来自业务子告警本身，不代表采集通道失败；各子告警按自身完整字段独立消项。
+  const systemChannelReadable = systemStatus === 'ok' || systemStatus === 'degraded';
   const clear = (source: string, key: string, confirmed: boolean) => {
     if (confirmed && healthySources.has(source)) cleared.add(key);
+  };
+  const clearSystem = (key: string, confirmed: boolean) => {
+    if (confirmed && systemChannelReadable) cleared.add(key);
   };
   const push = (issue: CurrentDetectedIssue) => {
     if (issues.some(item => item.key === issue.key)) return;
@@ -500,29 +523,29 @@ function scanIssues(collected: CollectedDailyContext) {
 
   const sys = collected.payload.system;
   if (isObj(sys)) {
-    clear('system', 'sys:retired', sys.retired === false);
+    clearSystem('sys:retired', sys.retired === false);
     if (sys.retired === true) {
       push({ key: 'sys:retired', title: '执行器已失去写入权', severity: 'high', metric: 'retired=true', magnitude: 1 });
     }
     const depEvents = isObj(sys.dependencyEvents24h) ? sys.dependencyEvents24h : null;
-    clear('system', 'sys:dep_incidents', num(sys.openDependencyIncidents) === 0
+    clearSystem('sys:dep_incidents', num(sys.openDependencyIncidents) === 0
       && num(depEvents?.ongoing) === 0 && depEvents?.incomplete !== true);
     const ongoingDep = Math.max(num(sys.openDependencyIncidents) ?? 0, num(depEvents?.ongoing) ?? 0);
     if (ongoingDep > 0) {
       push({ key: 'sys:dep_incidents', title: '存在未恢复依赖告警', severity: 'high', metric: `${ongoingDep} 项`, magnitude: ongoingDep });
     }
     const failingLoops = Array.isArray(sys.failingLoops) ? sys.failingLoops.filter(isObj) : [];
-    clear('system', 'sys:failing_loops', Array.isArray(sys.failingLoops) && sys.failingLoops.length === 0);
+    clearSystem('sys:failing_loops', Array.isArray(sys.failingLoops) && sys.failingLoops.length === 0);
     if (failingLoops.length > 0) {
       push({ key: 'sys:failing_loops', title: '后台任务循环连续失败', severity: 'high', metric: `${failingLoops.length} 个`, magnitude: failingLoops.length });
     }
     const badConns = Array.isArray(sys.badConnections) ? sys.badConnections.filter(isObj) : [];
-    clear('system', 'sys:bad_connections', Array.isArray(sys.badConnections) && sys.badConnections.length === 0);
+    clearSystem('sys:bad_connections', Array.isArray(sys.badConnections) && sys.badConnections.length === 0);
     if (badConns.length > 0) {
       push({ key: 'sys:bad_connections', title: '服务间连线异常', severity: 'medium', metric: `${badConns.length} 项`, magnitude: badConns.length });
     }
     const feishu = isObj(sys.feishuOutbox) ? sys.feishuOutbox : null;
-    clear('system', 'sys:feishu_retrying', num(feishu?.retrying) === 0);
+    clearSystem('sys:feishu_retrying', num(feishu?.retrying) === 0);
     const retrying = num(feishu?.retrying) ?? 0;
     if (retrying > 0) {
       push({ key: 'sys:feishu_retrying', title: '飞书告警发件箱存在重试积压', severity: 'medium', metric: `${retrying} 条`, magnitude: retrying });
@@ -531,7 +554,10 @@ function scanIssues(collected: CollectedDailyContext) {
 
   const pos = collected.payload.assetPositions;
   if (isObj(pos)) {
-    clear('asset', 'pos:stale_scopes', num(pos.staleOrErrorScopes) === 0 && (pos.loadingScopes === undefined || pos.loadingScopes === 0));
+    // 跨所持仓采集通道独立于资产净值快照（partial/staleSnapshot 不得阻塞已恢复的持仓作用域消项）。
+    if (sourceStatusById.get('asset') !== 'disabled' && num(pos.staleOrErrorScopes) === 0 && (pos.loadingScopes === undefined || pos.loadingScopes === 0)) {
+      cleared.add('pos:stale_scopes');
+    }
     const staleScopes = num(pos.staleOrErrorScopes) ?? 0;
     if (staleScopes > 0) {
       push({ key: 'pos:stale_scopes', title: '跨所持仓存在异常或陈旧作用域', severity: 'medium', metric: `${staleScopes} 个`, magnitude: staleScopes });
@@ -692,9 +718,15 @@ function scanIssues(collected: CollectedDailyContext) {
     if (st === 'review') {
       push({ key: 'crossex:review', title: 'CrossEx KORU 任务待人工核对', severity: 'high', metric: 'review', magnitude: 1 });
     }
-    clear('crossEx', 'crossex:conflict', crossEx.pendingConflict === false);
-    if (crossEx.pendingConflict === true) {
-      push({ key: 'crossex:conflict', title: 'CrossEx KORU 存在未决委托冲突', severity: 'high', metric: 'pendingConflict', magnitude: 1 });
+    const hasConflict = crossEx.pendingConflict === true || crossEx.iocConflict === true;
+    clear('crossEx', 'crossex:conflict', crossEx.pendingConflict === false && crossEx.iocConflict === false);
+    if (hasConflict) {
+      const metric = crossEx.pendingConflict === true && crossEx.iocConflict === true
+        ? 'pendingConflict+iocConflict'
+        : crossEx.iocConflict === true
+          ? 'iocConflict'
+          : 'pendingConflict';
+      push({ key: 'crossex:conflict', title: 'CrossEx KORU 存在未决委托冲突', severity: 'high', metric, magnitude: 1 });
     }
     clear('crossEx', 'crossex:ledger_blocked', crossEx.ledgerBlocked === false);
     if (crossEx.ledgerBlocked === true) {

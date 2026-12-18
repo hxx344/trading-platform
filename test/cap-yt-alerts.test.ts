@@ -1370,3 +1370,69 @@ test('createCapYtClients：Multicall3 解码、Morpho GraphQL 正常/429 降级�
   assert.equal(createScan.events[0]!.lltv, 0.915);
   assert.equal(createScan.events[0]!.oracle, NEW_ORACLE);
 });
+
+test('morpho_liquidity_active 源健康守卫：Morpho 断源/过期不触发也不误报恢复，GraphQL 降级时仅评估链上实时核心池', async () => {
+  await withTempDir('tp-capyt-morpho-guard-', dir => {
+    const t0 = CAP_YT_CAMPAIGN.startMs + 20 * 86_400_000;
+    const notifications: string[] = [];
+    const store = createCapYtStore({ dir });
+    try {
+      const engine = createCapYtAlertEngine({
+        store,
+        robotName: 'capyt-bot',
+        notify: text => { notifications.push(text); return true; },
+        now: () => t0,
+      });
+      engine.save({
+        expectedRevision: 0,
+        config: {
+          ...DEFAULT_CAP_YT_ALERT_CONFIG,
+          enabled: true,
+          morphoNewMarketEnabled: false,
+          morphoSupplyMinUsd: 100_000,
+          ptBuyTxMinPt: null,
+          ptBuy5mMinPt: null,
+          impliedApyHighPct: null,
+          impliedApyLowPct: null,
+          underlyingApyHighPct: null,
+          underlyingApyLowPct: null,
+          cooldownMinutes: 5,
+          hysteresisPct: 10,
+        },
+      });
+
+      const coreLow = makeMorphoMarket({ marketId: CAP_YT_MORPHO_CORE_MARKET.marketId, isCore: true, supplyUsd: 20_000 });
+      const coreHigh = makeMorphoMarket({ marketId: CAP_YT_MORPHO_CORE_MARKET.marketId, isCore: true, supplyUsd: 200_000 });
+      const extraId = '0x' + 'ab'.repeat(32);
+      const extraHigh = makeMorphoMarket({ marketId: extraId, isCore: false, source: 'graphql', label: 'PT-stcUSD / USDT', supplyUsd: 250_000 });
+
+      // 1) sources.morpho.ok === false 时即使缓存列表达标也严禁触发告警
+      const deadSnap = makeSnapshot({ now: t0, morphoMarkets: [coreHigh, extraHigh] });
+      deadSnap.sources.morpho = { ok: false, at: t0 - 300_000, error: 'Morpho 双失败' };
+      engine.beginPollBatch();
+      engine.evaluateSnapshot(deadSnap, [coreHigh, extraHigh], false, t0);
+      engine.flushPollBatch(deadSnap, t0);
+      assert.equal(notifications.length, 0, 'Morpho 源失效时不得触发 morpho_liquidity_active');
+
+      // 2) GraphQL 降级（morpho.ok=true 但 error 非空、morphoGraphqlOk=false）：仅评估链上实时核心池，跳过旧非核心池
+      const degradedSnap = makeSnapshot({ now: t0 + 10_000, morphoMarkets: [coreHigh, extraHigh] });
+      degradedSnap.sources.morpho = { ok: true, at: t0 + 10_000, error: 'Morpho GraphQL 500' };
+      engine.beginPollBatch();
+      engine.evaluateSnapshot(degradedSnap, [coreHigh, extraHigh], false, t0 + 10_000);
+      engine.flushPollBatch(degradedSnap, t0 + 10_000);
+      assert.equal(notifications.length, 1, '仅链上核心池触发告警，缓存非核心池必须被跳过');
+      assert.ok(notifications[0]!.includes('PT-stcUSD / USDC'));
+      assert.equal(notifications[0]!.includes('PT-stcUSD / USDT'), false);
+
+      // 3) 随后 Morpho 源完全失效且核心池呈低值 -> 不得误发恢复通知
+      const deadLowSnap = makeSnapshot({ now: t0 + 20_000, morphoMarkets: [coreLow] });
+      deadLowSnap.sources.morpho = { ok: false, at: t0 + 10_000, error: 'Morpho 过期' };
+      engine.beginPollBatch();
+      engine.evaluateSnapshot(deadLowSnap, [coreLow], false, t0 + 20_000);
+      engine.flushPollBatch(deadLowSnap, t0 + 20_000);
+      assert.equal(notifications.length, 1, 'Morpho 断源时不得误发恢复通知');
+    } finally {
+      store.close();
+    }
+  });
+});

@@ -349,6 +349,7 @@ export interface DailyReportMetricsSnapshot {
     status: string | null;
     residualShares: number | null;
     pendingConflict: boolean | null;
+    iocConflict?: boolean | null;
     ledgerBlocked: boolean | null;
   };
   exdivArb?: {

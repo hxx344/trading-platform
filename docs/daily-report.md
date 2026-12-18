@@ -134,3 +134,16 @@
 - **验证与回滚**：
   - 覆盖 `test/asset-store.test.ts`、`test/daily-report-collector.test.ts`、`test/daily-report-service.test.ts` 与 `test/daily-report-delta.test.ts`（含真实 `AssetStore`、`createOilPnl` 与 `createOptionsIvMonitor` 离线集成测试）。
   - 无表结构或配置迁移，记忆与事实结构仅新增向后兼容的可选字段，可无损回滚至 `v0.326.0`（基线 `302113eb`；合并到 `v0.326.1` 后亦可直接回滚至 `v0.326.1`）。
+
+## 11 审计二批 P1 契约与归因修复（2026-12-19，R2）
+
+- **CrossEx 状态契约与对冲冲突追踪（`src/service/daily-report-wiring.ts`、`src/daily-report/{schema,collector,delta}.ts`）**：
+  - `projectCrossEx` 兼容匹配实际状态 `'fail' | 'reject' | 'cancelled'` 及原别名，避免 `failedOrders` 恒为 0；补充脱敏布尔态 `iocConflict`、`hasPendingOrder`、`hasPendingHedge`、`hasPendingLeverage`（不透传原始委托编号）；`collector.ts` 与 `delta.ts` 统一按 `pendingConflict || iocConflict` 识别未决冲突，仅在 `pendingConflict === false && iocConflict === false` 时结案 `crossex:conflict`。
+- **分策略盈亏归因与跨所持仓归并准确性（`src/service/daily-report-wiring.ts`、`src/daily-report/{collector,delta}.ts`）**：
+  - `fundingbook` 净额改按 `realized + funding - fees` 扣减非负手续费，任一分项缺失时置 `null` 不补 0。
+  - `exdivArb` 移出开仓静态 `estimatedPnlUsd` 累加，仅汇报累计已实现盈亏（静态预期仅作未计入净额的备注参考），杜绝部分平仓重复计入。
+  - `native` 跨所浮盈在 `projectNativeState` 截断前 10 条 `pairs` 之前按 `complete === true` 与全量配对计算 `totalUnrealizedPnlUsd`；`complete !== true`、列表截断或任一配对缺浮盈时置 `null`，不再把失败空列表当 `0` 制造假跨日暴跌。
+  - `summarizeAssetPositions` 仅对 `status === 'live'` 作用域进行跨所多空抵消归并，要求全员具备 USD 稳定币计价与有限浮盈才输出 `netPnlUsd`，并剥离 `dex:` 前缀（如 `xyz:TSLA` → `TSLA`），避免陈旧仓位或前缀拼接隐藏真实裸敞口。
+- **跨日消项通道解耦（`src/daily-report/delta.ts`）**：
+  - `scanIssues` 区分采集通道完整与业务子告警：`system` 因某一子告警处于 `degraded` 时，仍允许其他具备完整观测且明确恢复的 `sys:*` 子告警独立消项（`unavailable` 通道仍严格拦截）；`pos:stale_scopes` 独立依据 `assetPositions` 通道判定，不再被净值快照 `partial`/`staleSnapshot` 阻塞消项。
+- **验证与回滚**：覆盖 `test/daily-report-collector.test.ts` 与 `test/daily-report-delta.test.ts` 新增回归用例。无库表或配置迁移，可无损回滚至 `v0.327.0` / `v0.326.1`。

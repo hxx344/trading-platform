@@ -209,13 +209,13 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
           `INSERT INTO cap_yt_samples (bucket_at, yt_total, holders, cumulative_cap, yt_price_usd, cap_price_usd, my_effective_yt, my_accrued_cap)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(bucket_at) DO UPDATE SET
-             yt_total = excluded.yt_total,
-             holders = excluded.holders,
-             cumulative_cap = excluded.cumulative_cap,
-             yt_price_usd = excluded.yt_price_usd,
-             cap_price_usd = excluded.cap_price_usd,
-             my_effective_yt = excluded.my_effective_yt,
-             my_accrued_cap = excluded.my_accrued_cap`,
+             yt_total = COALESCE(excluded.yt_total, cap_yt_samples.yt_total),
+             holders = COALESCE(excluded.holders, cap_yt_samples.holders),
+             cumulative_cap = COALESCE(excluded.cumulative_cap, cap_yt_samples.cumulative_cap),
+             yt_price_usd = COALESCE(excluded.yt_price_usd, cap_yt_samples.yt_price_usd),
+             cap_price_usd = COALESCE(excluded.cap_price_usd, cap_yt_samples.cap_price_usd),
+             my_effective_yt = COALESCE(excluded.my_effective_yt, cap_yt_samples.my_effective_yt),
+             my_accrued_cap = COALESCE(excluded.my_accrued_cap, cap_yt_samples.my_accrued_cap)`,
         ).run(
           bucketAt,
           point.ytTotal,

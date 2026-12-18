@@ -103,36 +103,79 @@ export function createCapYtSnapshotReceiver(clock: () => number = Date.now) {
   };
 }
 
-/** 两次读取间价格也会过期。保留不依赖 CAP 现价的保本价、YT 估值与交易所自身的浮盈亏。 */
+/** 两次读取间价格或 Pendle 市场也会过期。保留不依赖失效源的字段，避免在浏览器端继续展示旧价估值。 */
 export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
   const sources = capYtSourcesAt(data.sources, at, data.staleAfterMs);
   const funding = data.funding.map(row => capYtVenueAt(row, at, data.staleAfterMs));
-  if (sources.price.ok) return { ...data, sources, funding };
-  const positions = data.hedge.positions.map(row => row.source === 'manual'
-    ? {
-      ...row,
-      markPriceUsd: null,
-      unrealizedPnlUsd: null,
-      ...(typeof row.qty === 'number'
-        ? { notionalUsd: row.entryPriceUsd != null ? Math.round(row.qty * row.entryPriceUsd * 100) / 100 : null }
-        : {}),
-    }
-    : row);
+  const priceOk = sources.price.ok;
+  const pendleExpired = data.sources.pendle !== undefined && !sources.pendle.ok;
+  if (priceOk && !pendleExpired) return { ...data, sources, funding };
+  const positions = priceOk
+    ? data.hedge.positions
+    : data.hedge.positions.map(row => row.source === 'manual'
+      ? {
+        ...row,
+        markPriceUsd: null,
+        unrealizedPnlUsd: null,
+        ...(typeof row.qty === 'number'
+          ? { notionalUsd: row.entryPriceUsd != null ? Math.round(row.qty * row.entryPriceUsd * 100) / 100 : null }
+          : {}),
+      }
+      : row);
   const hasManual = positions.some(row => row.source === 'manual');
   const hasMissingEntry = positions.some(row => row.entryPriceUsd == null);
+  const basisNeedsMark = pendleExpired && data.position.basisMode !== 'cost';
   return {
-    ...data, sources, funding,
-    market: { ...data.market, capPriceUsd: null, capPriceSource: null },
-    position: { ...data.position, dailyAccrualUsdNow: null, expectedCapValueUsd: null, netPnlUsd: null, roiPct: null },
-    scenarios: data.scenarios.map(row => ({
-      ...row, expectedCapValueUsd: null, expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, hedgedNetPnlUsd: null,
-    })),
-    hedge: {
-      ...data.hedge,
-      hedgedUnrealizedPnlUsd: hasManual ? null : data.hedge.hedgedUnrealizedPnlUsd,
-      lockedCapValueUsd: hasMissingEntry ? null : data.hedge.lockedCapValueUsd,
-      positions,
+    ...data,
+    sources,
+    funding,
+    market: {
+      ...data.market,
+      ...(pendleExpired ? {
+        ytPriceUsd: null,
+        ptPriceUsd: null,
+        syPriceUsd: null,
+        impliedApyPct: null,
+        underlyingApyPct: null,
+        liquidityUsd: null,
+        volume24hUsd: null,
+        totalTvlUsd: null,
+      } : {}),
+      ...(!priceOk ? { capPriceUsd: null, capPriceSource: null } : {}),
     },
+    position: {
+      ...data.position,
+      ...(pendleExpired ? {
+        currentValueUsd: null,
+        expectedYieldUsd: null,
+        netBurnUsd: null,
+        netPnlUsd: null,
+        roiPct: null,
+        breakevenCapPriceUsd: null,
+        ...(basisNeedsMark ? { basisUsd: null, basisMode: 'none' as const } : {}),
+      } : {}),
+      ...(!priceOk ? { dailyAccrualUsdNow: null, expectedCapValueUsd: null, netPnlUsd: null, roiPct: null } : {}),
+    },
+    ...(Array.isArray(data.wallets)
+      ? {
+          wallets: pendleExpired
+            ? data.wallets.map(w => ({ ...w, currentValueUsd: null, expectedYieldUsd: null }))
+            : data.wallets,
+        }
+      : {}),
+    scenarios: data.scenarios.map(row => ({
+      ...row,
+      ...(pendleExpired ? { expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, breakevenCapPriceUsd: null, hedgedNetPnlUsd: null } : {}),
+      ...(!priceOk ? { expectedCapValueUsd: null, expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, hedgedNetPnlUsd: null } : {}),
+    })),
+    hedge: priceOk
+      ? data.hedge
+      : {
+        ...data.hedge,
+        hedgedUnrealizedPnlUsd: hasManual ? null : data.hedge.hedgedUnrealizedPnlUsd,
+        lockedCapValueUsd: hasMissingEntry ? null : data.hedge.lockedCapValueUsd,
+        positions,
+      },
   };
 }
 

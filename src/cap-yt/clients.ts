@@ -870,22 +870,29 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         venuesByKey.set(key, pub);
         return;
       }
-      const mergedRate = existing.fundingRatePeriod ?? pub.fundingRatePeriod;
-      const mergedInterval = existing.intervalHours ?? pub.intervalHours;
-      const mergedAnn = existing.fundingAnnualizedPct
-        ?? (mergedRate !== null && mergedInterval !== null ? roundNum(mergedRate * ((365 * 24) / mergedInterval) * 100, 2) : pub.fundingAnnualizedPct);
+      // 费率、结算周期与年化必须同源原子择优，禁止把平台 1h 费率与公开 8h 周期混拼（D1）。
+      const existingFundingComplete = existing.fundingRatePeriod !== null && existing.intervalHours !== null;
+      const pubFundingComplete = pub.fundingRatePeriod !== null && pub.intervalHours !== null;
+      const usePubFunding = !existingFundingComplete && (
+        pubFundingComplete
+        || (existing.fundingRatePeriod === null && pub.fundingRatePeriod !== null)
+      );
+      const fundingSource = usePubFunding ? pub : existing;
+      const usePubMark = existing.markPriceUsd === null && pub.markPriceUsd !== null;
       const takePubOi = existing.openInterestUsd === null && pub.openInterestUsd !== null;
       venuesByKey.set(key, {
         ...existing,
-        markPriceUsd: existing.markPriceUsd ?? pub.markPriceUsd,
-        fundingRatePeriod: mergedRate,
-        intervalHours: mergedInterval,
-        fundingAnnualizedPct: mergedAnn,
+        markPriceUsd: usePubMark ? pub.markPriceUsd : existing.markPriceUsd,
+        fundingRatePeriod: fundingSource.fundingRatePeriod,
+        intervalHours: fundingSource.intervalHours,
+        fundingAnnualizedPct: fundingSource.fundingAnnualizedPct,
+        fundingAt: fundingSource.fundingAt,
         openInterestUsd: takePubOi ? pub.openInterestUsd : existing.openInterestUsd,
         openInterestAt: takePubOi ? (pub.openInterestAt ?? null) : (existing.openInterestAt ?? null),
-        updatedAt: existing.markPriceUsd === null && pub.markPriceUsd !== null ? pub.updatedAt : existing.updatedAt,
-        source: existing.markPriceUsd === null && pub.markPriceUsd !== null ? pub.source : existing.source,
-        fundingAt: existing.fundingRatePeriod === null ? pub.fundingAt : existing.fundingAt,
+        updatedAt: usePubMark
+          ? pub.updatedAt
+          : (existing.markPriceUsd !== null ? existing.updatedAt : (usePubFunding ? pub.updatedAt : existing.updatedAt)),
+        source: usePubMark ? pub.source : existing.source,
       });
     };
 
@@ -957,8 +964,8 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         const mark = toPos(ticker.mark_price) ?? toPos(ticker.last);
         const rate = toFinite(ticker.funding_rate);
         const intervalSec = gateSpec?.fundingIntervalSec ?? (isRecord(contractRaw) ? toPos(contractRaw.funding_interval) : null);
-        const intervalHours = intervalSec ? Math.max(1, Math.round(intervalSec / 3600)) : 4;
-        const annPct = rate !== null ? rate * ((365 * 24) / intervalHours) * 100 : null;
+        const intervalHours = intervalSec ? Math.max(1, Math.round(intervalSec / 3600)) : null;
+        const annPct = rate !== null && intervalHours !== null ? rate * ((365 * 24) / intervalHours) * 100 : null;
         const totalSize = toNonNeg(ticker.total_size);
         const mult = gateSpec?.quantoMultiplier ?? toPos(ticker.quanto_multiplier);
         if (totalSize !== null && mult !== null) openInterest.set('gate', { qty: totalSize * mult, at: tNow });
@@ -1133,7 +1140,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         graphqlOk: false,
         markets: coreFallback,
         detail: coreFallback.length > 0 ? `链上核心池 ${coreFallback.length} 池（GraphQL 冷却中）` : 'Morpho GraphQL 冷却中',
-        error: coreFallback.length > 0 ? null : 'Morpho GraphQL 冷却中',
+        error: 'Morpho GraphQL 冷却中',
       };
     }
 
@@ -1247,7 +1254,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         graphqlOk: false,
         markets: coreFallback,
         detail: coreFallback.length > 0 ? `链上核心池 ${coreFallback.length} 池（GraphQL 降级）` : errText,
-        error: coreFallback.length > 0 ? null : errText,
+        error: errText,
       };
     }
   }

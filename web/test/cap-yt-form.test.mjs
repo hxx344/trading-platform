@@ -487,4 +487,25 @@ test('capYtDisplayAt 与 summarizeCapYtFundingOi 按独立 openInterestAt 淘汰
   assert.deepEqual(summarizeCapYtFundingOi(missingAtDisplay.funding, missingAtSnap.funding), {
     validCount: 0, totalCount: 1, expiredCount: 1, totalOpenInterestUsd: null,
   });
+
+  // 5) Pendle / Morpho 随浏览器时钟过期：sources.pendle/morpho 同步转 false，并清空旧 ytPriceUsd / underlyingApyPct / 估值
+  const pendleSnap = {
+    ...snap,
+    sources: {
+      ...snap.sources,
+      morpho: { ok: true, at: t0, error: null },
+    },
+    market: { ...snap.market, ytPriceUsd: 0.042, ptPriceUsd: 0.958, impliedApyPct: 12, underlyingApyPct: 5.5 },
+    position: { ...snap.position, basisMode: 'mark', basisUsd: 4200, currentValueUsd: 4200, expectedYieldUsd: 100, netBurnUsd: 4100 },
+    wallets: [{ walletId: 'w1', currentValueUsd: 4200, expectedYieldUsd: 100 }],
+  };
+  const pendleExpired = capYtDisplayAt(pendleSnap, t0 + 180_001);
+  assert.equal(pendleExpired.sources.pendle.ok, false);
+  assert.equal(pendleExpired.sources.morpho.ok, false);
+  assert.equal(pendleExpired.market.ytPriceUsd, null);
+  assert.equal(pendleExpired.market.underlyingApyPct, null);
+  assert.equal(pendleExpired.position.currentValueUsd, null);
+  assert.equal(pendleExpired.position.expectedYieldUsd, null);
+  assert.equal(pendleExpired.position.basisUsd, null);
+  assert.equal(pendleExpired.wallets[0].currentValueUsd, null);
 });

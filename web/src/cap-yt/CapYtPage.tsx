@@ -154,11 +154,13 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNote, setRefreshNote] = useState<string | null>(null);
   const [healthOpen, setHealthOpen] = useState(false);
+  const refreshingRef = useRef(false);
   const refreshAbortRef = useRef<AbortController | null>(null);
 
   // 每钱包投入成本草稿与提交态
   const [costDrafts, setCostDrafts] = useState<Record<string, string>>({});
   const [savingWalletId, setSavingWalletId] = useState<string | null>(null);
+  const savingWalletRef = useRef<string | null>(null);
   const [costError, setCostError] = useState<string | null>(null);
 
   // 手动 CAP 对冲折叠抽屉、草稿与提交态
@@ -167,7 +169,9 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   const editingHedgeIdRef = useRef<string | null>(null);
   editingHedgeIdRef.current = hedgeDraft.id ?? null;
   const [savingHedge, setSavingHedge] = useState(false);
+  const savingHedgeRef = useRef(false);
   const [deletingHedgeId, setDeletingHedgeId] = useState<string | null>(null);
+  const deletingHedgeRef = useRef<string | null>(null);
   const [hedgeError, setHedgeError] = useState<string | null>(null);
 
   // 提升对冲测算草稿，确保 KPI #4、对冲页签徽标与对冲面板严格同源且切页不丢失输入
@@ -324,7 +328,8 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   const hedgeAction = useMemo(() => summarizeCapYtHedgeAction(hedgePlan), [hedgePlan]);
 
   const handleRefresh = useCallback(async () => {
-    if (refreshing) return;
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
     refreshAbortRef.current?.abort();
     const ctrl = new AbortController();
     refreshAbortRef.current = ctrl;
@@ -353,18 +358,21 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       }
       setRefreshNote(error instanceof Error ? error.message : '手动刷新失败');
     } finally {
+      refreshingRef.current = false;
       if (refreshAbortRef.current === ctrl) refreshAbortRef.current = null;
       if (mounted.current) setRefreshing(false);
     }
-  }, [refreshing, publish, histRes, tab, onExpired]);
+  }, [publish, histRes, tab, onExpired]);
 
   const handleSaveCost = useCallback(async (walletId: string, fallbackCost: number | null) => {
+    if (savingWalletRef.current !== null) return;
     const raw = costDrafts[walletId] ?? (fallbackCost !== null ? String(fallbackCost) : '');
     const parsed = parseCostBasisDraft(raw);
     if (!parsed.ok) {
       setCostError(parsed.error);
       return;
     }
+    savingWalletRef.current = walletId;
     setSavingWalletId(walletId);
     setCostError(null);
     try {
@@ -386,17 +394,20 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       }
       setCostError(error instanceof Error ? error.message : '保存投入成本失败');
     } finally {
+      savingWalletRef.current = null;
       if (mounted.current) setSavingWalletId(null);
     }
   }, [costDrafts, publish, onExpired]);
 
   const handleSaveHedge = useCallback(async (event: React.FormEvent) => {
     event.preventDefault();
+    if (savingHedgeRef.current || deletingHedgeRef.current !== null) return;
     const parsed = parseManualHedgeDraft(hedgeDraft);
     if (!parsed.ok) {
       setHedgeError(parsed.error);
       return;
     }
+    savingHedgeRef.current = true;
     setSavingHedge(true);
     setHedgeError(null);
     try {
@@ -415,11 +426,14 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       }
       setHedgeError(error instanceof Error ? error.message : '保存手动对冲失败');
     } finally {
+      savingHedgeRef.current = false;
       if (mounted.current) setSavingHedge(false);
     }
   }, [hedgeDraft, publish, onExpired]);
 
   const handleDeleteHedge = useCallback(async (id: string) => {
+    if (deletingHedgeRef.current !== null || savingHedgeRef.current) return;
+    deletingHedgeRef.current = id;
     setDeletingHedgeId(id);
     setHedgeError(null);
     try {
@@ -440,6 +454,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       }
       setHedgeError(error instanceof Error ? error.message : '删除手动对冲失败');
     } finally {
+      deletingHedgeRef.current = null;
       if (mounted.current) setDeletingHedgeId(null);
     }
   }, [publish, onExpired]);
@@ -970,13 +985,13 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                           aria-label={`${w.name} 投入成本 USDC`}
                           placeholder="留空按现值"
                           value={draftVal}
-                          disabled={storage.degraded || savingWalletId === w.walletId}
+                          disabled={storage.degraded || savingWalletId !== null}
                           onChange={e => setCostDrafts(prev => ({ ...prev, [w.walletId]: e.target.value }))}
                         />
                         <button
                           type="button"
                           className="button secondary xs"
-                          disabled={storage.degraded || savingWalletId === w.walletId || (!dirty && w.costUsd === null && !draftVal)}
+                          disabled={storage.degraded || savingWalletId !== null || (!dirty && w.costUsd === null && !draftVal)}
                           onClick={() => void handleSaveCost(w.walletId, w.costUsd)}
                         >
                           {savingWalletId === w.walletId ? '保存中' : '保存'}
@@ -1097,7 +1112,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                 </label>
               </div>
               <div className="capyt-form-actions">
-                <button type="submit" className="button primary sm" disabled={storage.degraded || savingHedge}>
+                <button type="submit" className="button primary sm" disabled={storage.degraded || savingHedge || deletingHedgeId !== null}>
                   {savingHedge ? '保存中…' : hedgeDraft.id ? '更新手动对冲' : '保存手动对冲'}
                 </button>
                 <button
@@ -1169,7 +1184,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                               <button
                                 type="button"
                                 className="button secondary xs"
-                                disabled={storage.degraded || deletingHedgeId === pos.id}
+                                disabled={storage.degraded || deletingHedgeId !== null || savingHedge}
                                 onClick={() => void handleDeleteHedge(pos.id)}
                               >
                                 {deletingHedgeId === pos.id ? '删除中' : '删除'}

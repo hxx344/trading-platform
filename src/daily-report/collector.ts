@@ -354,8 +354,15 @@ function buildNetWorthFact(
 }
 
 const OPTION_SYMBOL_RE = /-(?:\d{6}|\d{1,2}[A-Z]{3}\d{2})-\d+(?:\.\d+)?-[CP](?:-[A-Z]+)?$/i;
-const LINEAR_QUOTE_SUFFIX_RE = /(?:[-_/]?(?:USDT|USDC|USD1|FDUSD|BUSD|USD|PERP))+$/i;
+const LINEAR_QUOTE_SUFFIX_RE = /(?:[-_/]?(?:USDT0|USDT|USDC|USDG|USDH|USD1|FDUSD|BUSD|USD|PERP))+$/i;
 const NON_LINEAR_SCOPE_RE = /(?:option|inverse|(?:^|[-_])cm$)/i;
+const DEX_PREFIX_RE = /^[a-z0-9_-]+:/i;
+const USD_STABLE_CURRENCIES = new Set(['USD', 'USDT', 'USDC', 'USDG', 'USDH', 'USD1', 'USDT0', 'FDUSD', 'BUSD', 'USDE', 'DAI']);
+
+function isUsdStableCurrency(raw: unknown, allowAbsent: boolean): boolean {
+  if (raw === null || raw === undefined || raw === '') return allowAbsent;
+  return typeof raw === 'string' && USD_STABLE_CURRENCIES.has(raw.trim().toUpperCase());
+}
 
 function isOptionPosition(pos: Json, scopeId: string): boolean {
   if (/option/i.test(scopeId)) return true;
@@ -370,18 +377,19 @@ function isLinearCoinPosition(pos: Json, scopeId: string): boolean {
   if (isOptionPosition(pos, scopeId)) return false;
   if (NON_LINEAR_SCOPE_RE.test(scopeId)) return false;
   const unit = typeof pos.quantityUnit === 'string' ? pos.quantityUnit.trim() : '';
-  if (unit && (/^张/.test(unit) || /contracts?/i.test(unit) || /^(?:usdt|usdc|usd|usd1)$/i.test(unit))) return false;
+  if (unit && (/^张/.test(unit) || /contracts?/i.test(unit) || USD_STABLE_CURRENCIES.has(unit.toUpperCase()))) return false;
   const contractSize = parseNum(pos.contractSize);
   if (contractSize !== null && Math.abs(contractSize - 1) > 1e-9) return false;
   return true;
 }
 
 function normalizeLinearAsset(pos: Json): string | null {
-  const unit = typeof pos.quantityUnit === 'string' ? pos.quantityUnit.trim() : '';
-  if (unit && /^[A-Za-z0-9._-]{1,24}$/.test(unit) && !/^(?:contracts?|usdt|usdc|usd|usd1)$/i.test(unit)) {
+  const stripDexPrefix = (raw: string): string => raw.replace(DEX_PREFIX_RE, '');
+  const unit = typeof pos.quantityUnit === 'string' ? stripDexPrefix(pos.quantityUnit.trim()) : '';
+  if (unit && /^[A-Za-z0-9._-]{1,24}$/.test(unit) && !/^contracts?$/i.test(unit) && !USD_STABLE_CURRENCIES.has(unit.toUpperCase())) {
     return unit.toUpperCase();
   }
-  const sym = typeof pos.symbol === 'string' ? pos.symbol.trim() : '';
+  const sym = typeof pos.symbol === 'string' ? stripDexPrefix(pos.symbol.trim()) : '';
   if (!sym) return null;
   const base = sym.replace(LINEAR_QUOTE_SUFFIX_RE, '').replace(/[^A-Za-z0-9._-]/g, '').toUpperCase();
   return base || sym.toUpperCase();
@@ -436,23 +444,27 @@ function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
         const positions = Array.isArray(scope.positions) ? scope.positions.filter(isObj) : [];
         totalPositions += positions.length;
 
-        for (const pos of positions) {
-          if (!isLinearCoinPosition(pos, scopeId)) continue;
-          const side = pos.side === 'long' || pos.side === 'short' ? pos.side : null;
-          const qty = parseNum(pos.quantity);
-          const asset = normalizeLinearAsset(pos);
-          if (!side || qty === null || !(Math.abs(qty) > 0) || !asset) continue;
-          const list = linearByAsset.get(asset) ?? [];
-          list.push({
-            exchange: exName,
-            scopeId,
-            symbol: String(pos.symbol ?? pos.instrumentId ?? asset),
-            side,
-            qty: Math.abs(qty),
-            notional: parseNum(pos.notional ?? pos.notionalUsd),
-            unrealizedPnl: parseNum(pos.unrealizedPnl ?? pos.unrealizedPnlUsd),
-          });
-          linearByAsset.set(asset, list);
+        if (status === 'live') {
+          for (const pos of positions) {
+            if (!isLinearCoinPosition(pos, scopeId)) continue;
+            const side = pos.side === 'long' || pos.side === 'short' ? pos.side : null;
+            const qty = parseNum(pos.quantity);
+            const asset = normalizeLinearAsset(pos);
+            if (!side || qty === null || !(Math.abs(qty) > 0) || !asset) continue;
+            const notionalUsdOk = isUsdStableCurrency(pos.notionalCurrency, pos.notionalUsd !== undefined);
+            const pnlUsdOk = isUsdStableCurrency(pos.pnlCurrency, pos.unrealizedPnlUsd !== undefined);
+            const list = linearByAsset.get(asset) ?? [];
+            list.push({
+              exchange: exName,
+              scopeId,
+              symbol: String(pos.symbol ?? pos.instrumentId ?? asset),
+              side,
+              qty: Math.abs(qty),
+              notional: notionalUsdOk ? parseNum(pos.notional ?? pos.notionalUsd) : null,
+              unrealizedPnl: pnlUsdOk ? parseNum(pos.unrealizedPnl ?? pos.unrealizedPnlUsd) : null,
+            });
+            linearByAsset.set(asset, list);
+          }
         }
 
         if (positions.length > 0 || status !== 'live') {
@@ -510,17 +522,17 @@ function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
         asset,
         netQty: round(netQty, 6),
         notionalUsd: round(maxNotional, 2),
-        netPnlUsd: pnlCount > 0 ? round(netPnl, 2) : null,
+        netPnlUsd: pnlCount === legs.length ? round(netPnl, 2) : null,
         legs: legs.map(leg => `${leg.exchange} ${leg.side} ${round(leg.qty, 6)} (${fmtPnl(leg.unrealizedPnl)})`).join(' / '),
       });
     }
   }
   crossVenueHedged.sort((a, b) => Math.abs(Number(b.notionalUsd ?? 0)) - Math.abs(Number(a.notionalUsd ?? 0)));
 
-  const positionSortWeight = (pos: Json, scopeId: string): number => {
+  const positionSortWeight = (pos: Json, scopeId: string, scopeStatus: string): number => {
     const notional = Math.abs(parseNum(pos.notional ?? pos.notionalUsd) ?? 0);
     const pnl = Math.abs(parseNum(pos.unrealizedPnl ?? pos.unrealizedPnlUsd) ?? 0);
-    const linear = isLinearCoinPosition(pos, scopeId);
+    const linear = scopeStatus === 'live' && isLinearCoinPosition(pos, scopeId);
     const asset = linear ? normalizeLinearAsset(pos) : null;
     const unhedgedBonus = !asset || !hedgedAssets.has(asset) ? 1_000_000_000 : 0;
     return unhedgedBonus + Math.max(notional, pnl * 5);
@@ -530,10 +542,10 @@ function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
     exchangeEntries.map(exEntry => ({
       exchange: exEntry.exchange,
       scopes: exEntry.scopes.map(scope => {
-        const sorted = [...scope.positions].sort((a, b) => positionSortWeight(b, scope.scopeId) - positionSortWeight(a, scope.scopeId));
+        const sorted = [...scope.positions].sort((a, b) => positionSortWeight(b, scope.scopeId, scope.status) - positionSortWeight(a, scope.scopeId, scope.status));
         const filtered = dropHedgedLegs
           ? sorted.filter(pos => {
-              const asset = isLinearCoinPosition(pos, scope.scopeId) ? normalizeLinearAsset(pos) : null;
+              const asset = scope.status === 'live' && isLinearCoinPosition(pos, scope.scopeId) ? normalizeLinearAsset(pos) : null;
               return !(asset && hedgedAssets.has(asset));
             })
           : sorted;
@@ -544,7 +556,7 @@ function summarizeAssetPositions(raw: unknown): Record<string, unknown> | null {
           positionCount: scope.positions.length,
           ...(dropHedgedLegs && filtered.length < scope.positions.length ? { hedgedLegsOmitted: scope.positions.length - filtered.length } : {}),
           topPositions: filtered.slice(0, topLimit).map(pos => {
-            const asset = isLinearCoinPosition(pos, scope.scopeId) ? normalizeLinearAsset(pos) : null;
+            const asset = scope.status === 'live' && isLinearCoinPosition(pos, scope.scopeId) ? normalizeLinearAsset(pos) : null;
             const qty = parseNum(pos.quantity);
             return {
               symbol: pos.symbol ?? pos.instrumentId ?? '?',
@@ -924,15 +936,21 @@ function buildExecutionReview(strategies: Record<string, Record<string, unknown>
   if (cx) {
     const job = isObj(cx.job) ? cx.job : null;
     const residual = parseNum(cx.residualShares) ?? 0;
-    if (cx.status === 'review' || cx.pendingConflict === true) {
+    const hasConflict = cx.pendingConflict === true || cx.iocConflict === true;
+    if (cx.status === 'review' || hasConflict) {
+      const conflictSummary = cx.iocConflict === true && cx.pendingConflict === true
+        ? '存在未决委托与对冲腿 IOC 双重冲突，请核对委托与残腿'
+        : cx.iocConflict === true
+          ? '存在对冲腿 IOC 未决委托冲突，请核对委托与残腿'
+          : '存在未决委托证据冲突，请核对委托与残腿';
       push({
         module: 'crossEx',
         label: 'CrossEx KORU',
         kind: 'residual_leg',
         severity: 'high',
         count: 1,
-        summary: cx.pendingConflict === true
-          ? '存在未决委托证据冲突，请核对委托与残腿'
+        summary: hasConflict
+          ? conflictSummary
           : `任务处于待核对（${typeof job?.message === 'string' && job.message ? job.message : '请核对委托与残腿'}）`,
       });
     } else if (Math.abs(residual) > 1e-6 && cx.inBatch === false) {
@@ -1066,9 +1084,22 @@ function buildPnlAttribution(strategies: Record<string, Record<string, unknown>>
     }
     const native = isObj(dual.native) ? dual.native : null;
     const nativePf = isObj(native?.portfolio) ? native.portfolio : null;
+    const pairCount = parseNum(nativePf?.pairCount);
     const pairs = Array.isArray(nativePf?.pairs) ? nativePf.pairs.filter(isObj) : [];
-    const nativeUnreal = pairs.length > 0 ? sumNullable(pairs.map(p => parseNum(p.unrealizedPnl))) : null;
-    if (nativeUnreal !== null) {
+    const nativeComplete = nativePf?.complete !== false;
+    let nativeUnreal: number | null = null;
+    if (nativePf && nativeComplete) {
+      if (Object.hasOwn(nativePf, 'totalUnrealizedPnlUsd')) {
+        nativeUnreal = round(parseNum(nativePf.totalUnrealizedPnlUsd), 2);
+      } else if (pairs.length > 0 && (pairCount === null || pairs.length >= pairCount)) {
+        const vals = pairs.map(p => parseNum(p.unrealizedPnl));
+        if (vals.every((v): v is number => v !== null)) {
+          nativeUnreal = round(vals.reduce((a, b) => a + b, 0), 2);
+        }
+      }
+    }
+    const displayPairCount = pairCount ?? pairs.length;
+    if (nativeUnreal !== null && displayPairCount > 0) {
       rows.push({
         module: 'native',
         label: '原生跨所',
@@ -1077,7 +1108,7 @@ function buildPnlAttribution(strategies: Record<string, Record<string, unknown>>
         unrealizedUsd: nativeUnreal,
         fundingUsd: null,
         netUsd: nativeUnreal,
-        note: `${pairs.length} 个活跃配对`,
+        note: `${displayPairCount} 个活跃配对`,
       });
     }
   }
@@ -1086,16 +1117,16 @@ function buildPnlAttribution(strategies: Record<string, Record<string, unknown>>
   if (exdiv) {
     const realized = round(parseNum(exdiv.realizedPnlUsd), 2);
     const est = round(parseNum(exdiv.estimatedPnlUsd), 2);
-    const net = sumNullable([realized, est]);
-    if (net !== null) {
+    if (realized !== null) {
       rows.push({
         module: 'exdivArb',
         label: '除息套利',
-        window: '已实现+估算浮盈',
+        window: '累计已实现',
         realizedUsd: realized,
-        unrealizedUsd: est,
+        unrealizedUsd: null,
         fundingUsd: null,
-        netUsd: net,
+        netUsd: realized,
+        note: est !== null ? `在持开仓静态预期 ${est >= 0 ? '+' : ''}${est.toFixed(2)} USD（未计入净额）` : null,
       });
     }
   }
@@ -1190,8 +1221,10 @@ function buildPnlAttribution(strategies: Record<string, Record<string, unknown>>
     const realized = round(parseNum(fb.book.realized), 2);
     const funding = round(parseNum(fb.book.funding), 2);
     const fees = round(parseNum(fb.book.fees), 2);
-    const net = sumNullable([realized, funding, fees]);
-    if (net !== null) {
+    const net = realized !== null && funding !== null && fees !== null
+      ? round(realized + funding - fees, 2)
+      : null;
+    if (net !== null || realized !== null || funding !== null || fees !== null) {
       rows.push({
         module: 'fundingbook',
         label: '资金费组合（模拟盘）',
@@ -1200,7 +1233,7 @@ function buildPnlAttribution(strategies: Record<string, Record<string, unknown>>
         unrealizedUsd: null,
         fundingUsd: funding,
         netUsd: net,
-        note: fees !== null ? `含费用 ${fees.toFixed(2)} USD` : null,
+        note: fees !== null ? `已扣费用 ${fees.toFixed(2)} USD` : '费用缺失，净额未汇总',
       });
     }
   }
@@ -1261,7 +1294,15 @@ function buildStrategyOverview(
       const res = parseNum(data.residualShares) ?? 0;
       activeCount = st === 'running' || st === 'paused' || st === 'review' ? 1 : 0;
       summary = `状态 ${st}，本地残腿 ${round(res, 4)} 股`;
-      if (st === 'review' || data.pendingConflict === true || data.ledgerBlocked === true || data.leverageBlocked) hasWarning = true;
+      if (
+        st === 'review'
+        || data.pendingConflict === true
+        || data.iocConflict === true
+        || data.hasPendingLeverage === true
+        || (st !== 'running' && (data.hasPendingOrder === true || data.hasPendingHedge === true))
+        || data.ledgerBlocked === true
+        || data.leverageBlocked
+      ) hasWarning = true;
     } else if (src.id === 'exdivArb') {
       activeCount = parseNum(data.activePositionCount) ?? 0;
       const exAttn = parseNum(data.attentionCount) ?? 0;

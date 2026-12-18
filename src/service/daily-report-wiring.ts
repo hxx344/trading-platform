@@ -420,6 +420,27 @@ function projectNativeState(raw: unknown): Record<string, unknown> | null {
     if (balErr) accountErrors.push(`${venue} balance: ${balErr}`);
     if (posErr) accountErrors.push(`${venue} positions: ${posErr}`);
   }
+  const usdStables = new Set(['USD', 'USDT', 'USDC', 'USDG', 'USD1', 'FDUSD', 'BUSD', 'USDE', 'DAI', 'USDH', 'USDT0']);
+  const pairCount = summary ? (numOrNull(summary.pairCount) ?? pairs.length) : null;
+  let totalUnrealizedPnlUsd: number | null = null;
+  if (summary && boolOrNull(summary.complete) === true && Array.isArray(portfolio?.pairs) && pairs.length === pairCount) {
+    if (pairs.length === 0) {
+      totalUnrealizedPnlUsd = 0;
+    } else {
+      let sum = 0;
+      let allValid = true;
+      for (const p of pairs) {
+        const u = numOrNull(p.unrealizedPnl);
+        const qc = strOrNull(p.quoteCurrency);
+        if (u === null || (qc !== null && !usdStables.has(qc.toUpperCase()))) {
+          allValid = false;
+          break;
+        }
+        sum += u;
+      }
+      if (allValid) totalUnrealizedPnlUsd = Math.round(sum * 100) / 100;
+    }
+  }
   return {
     transport: strOrNull(raw.transport),
     error: cleanText(raw.error),
@@ -432,9 +453,10 @@ function projectNativeState(raw: unknown): Record<string, unknown> | null {
       configuredAccounts: numOrNull(summary.configuredAccounts),
       complete: boolOrNull(summary.complete),
       balanceComplete: boolOrNull(summary.balanceComplete),
-      pairCount: numOrNull(summary.pairCount) ?? pairs.length,
+      pairCount,
       legCount: numOrNull(summary.legCount),
       unmatchedCount: numOrNull(summary.unmatchedCount) ?? (Array.isArray(portfolio?.unmatched) ? unmatched.filter(u => u.manual !== true).length : null),
+      totalUnrealizedPnlUsd,
       accountErrors: Array.isArray(portfolio?.accounts) ? accountErrors.slice(0, 6) : null,
       pairs: pairs.slice(0, 10).map(p => ({
         symbol: strOrNull(p.symbol) ?? strOrNull(p.base),
@@ -714,9 +736,23 @@ function projectCrossEx(raw: unknown): Record<string, unknown> | null {
     const st = String(o.status ?? '').toLowerCase();
     const filled = numOrNull(o.filled) ?? 0;
     const qty = numOrNull(o.qty) ?? 0;
-    if (st === 'rejected' || st === 'failed' || st === 'expired' || (st === 'canceled' && filled === 0)) failedOrders += 1;
+    if (
+      st === 'fail'
+      || st === 'failed'
+      || st === 'reject'
+      || st === 'rejected'
+      || st === 'expired'
+      || ((st === 'canceled' || st === 'cancelled') && filled === 0)
+    ) failedOrders += 1;
     else if (qty > 0 && filled > 0 && filled < qty * 0.999) partialOrders += 1;
   }
+  const hasPendingOrder = Boolean(
+    strOrNull(raw.pendingId)
+    || strOrNull(raw.iocId)
+    || (job && (isObj(job.pending) || isObj(job.ioc))),
+  );
+  const hasPendingHedge = Boolean(job && isObj(job.pendingHedge));
+  const hasPendingLeverage = Boolean(isObj(raw.pendingLeverage));
   return {
     configured: raw.configured === true,
     working: boolOrNull(raw.working),
@@ -724,8 +760,12 @@ function projectCrossEx(raw: unknown): Record<string, unknown> | null {
     ledgerBlocked: boolOrNull(raw.ledgerBlocked),
     leverageBlocked: faultText(raw.leverageBlocked),
     pendingConflict: boolOrNull(raw.pendingConflict),
+    iocConflict: boolOrNull(raw.iocConflict),
     pendingPositive: boolOrNull(raw.pendingPositive),
     pendingFill: strOrNull(raw.pendingFill),
+    hasPendingOrder,
+    hasPendingHedge,
+    hasPendingLeverage,
     owned: owned ? { GATE: gate, BINANCE: binance, OKX: okx } : null,
     residualShares,
     status: job ? strOrNull(job.status) : 'idle',

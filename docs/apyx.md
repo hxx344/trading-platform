@@ -1158,3 +1158,22 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 - **手动开仓**　同源的新鲜报价也可能改变可借额度。签名前用最新锚、汇率、预言机价、档位和 LTV 上限核对原预检依据，任一变化或投影 LTV 达到休市开仓上限就放弃原交易，须重新规划。手动仍可在低于首档折价时按首档执行，沿用原有净期望收益豁免。
 - **影响面与文件**　`src/apyx/flash-loop-engine.ts`、`test/apyx-flash-loop-engine.test.ts` 及本文。保留原有净值、折价、额度、配置与收益门槛及手动触发豁免。无需 STRC 的 apyUSD/apxUSD 市场、平仓与减险沿用原规则，不改金库、数据库和行情采集。
 - **失败与回滚**　报价过期、断源或基准不适配时放弃本轮，不签名、不新增在途记录、不广播，下一轮重新评估。回退前暂停自动开仓，核清在途交易及对冲，保留账本后恢复 `v0.287.0`。旧版在日盘可能只靠官方 CR 继续开仓。
+
+## 28 Wave 4 结构拆分：循环贷引擎、CoW/Kyber 执行引擎与金库操作台（R3，零交易语义变更，回滚版本 `v0.312.0`）
+
+### 28.1 R3 四项声明
+
+- **行为不变性（100% 零交易语义变更）**：本轮为纯结构拆分重构，不改变任何交易决策、风控门禁、定价锚、状态机流转、nonce/RBF/重组恢复（L213/L222/L223/L225）、Morpho 折价/计息/合仓（L221）、Kyber/CoW 终局盈余与对冲（L224/L225）、L205 共用账户隔离、SQLite 表结构（`APYX_EXEC_SCHEMA_VERSION = 2`、`FLASH_LOOP_SCHEMA_VERSION = 1`）、错误码、HTTP 路由、钱包文件格式、合约字节码或页面交互/样式。三个入口文件（`src/apyx/flash-loop-engine.ts`、`src/apyx/exec-engine.ts`、`web/src/ApyxLoopVaultPanel.tsx`）100% 保留原有全部外部导出符号与类型签名；顺手消除 `verifyWsMainnetChainId` 中 1 处遗留 `as unknown as`（改为 `isWebSocketConstructor(Reflect.get(globalThis, 'WebSocket'))` 运行时函数守卫）。
+- **影响面**：仅限 `src/apyx/flash-loop-engine.ts`、`src/apyx/flash-loop/*.ts`、`src/apyx/exec-engine.ts`、`src/apyx/exec/*.ts`、`web/src/ApyxLoopVaultPanel.tsx`、`web/src/apyx-loop/*.{ts,tsx}`、`test/apyx-{flash-loop-infra,flash-loop-page,vault-deploy}.test.ts` 与本文。**严格不触碰** `src/service/**`、`scripts/lint-ts.mjs`、`web/src/styles.css`、非 Apyx 前端文件、数据库结构、合约及安装脚本；`web/src/ApyxLoopVaultPanel.tsx` 保持静态导入 `web/src/apyx-loop/*`，维持原 `lazy()` 分块边界，`index.css` 0 增长，`web/dist/assets` 总数不变（193 <= 256）。
+- **失败与回滚**：若拆分引入意外编译、导入或运行时异常，因为零数据库迁移、零配置键变化、零合约变更，停盘核清在途单后直接按 `sudo bash install.sh --version v0.312.0`（基线提交 `2686ae21`）原样回退，无需数据转换。
+- **本次不做**：不修改策略参数与交易逻辑，不调整 `scripts/lint-ts.mjs` 基线表（后续由专项收敛收紧 `src/apyx/flash-loop-engine.ts` 基线 `1 -> 0`），不触碰其他模块。
+
+### 28.2 结构拆分映射表（严格三层无环 DAG）
+
+所有后端子模块遵守严格无环依赖层级：**底层纯常量/类型/解析（`types.ts`、`receipt-events.ts`）→ 宿主契约纯类型（`context.ts`，仅 `import type`）与各高内聚业务子模块 → 顶层编排门面（`flash-loop-engine.ts`、`exec-engine.ts`）**；子模块互不形成运行时循环依赖。
+
+| 拆分对象 | 拆分前 | 拆分后入口 | 拆分后子模块与职责 |
+| --- | ---: | ---: | --- |
+| `src/apyx/flash-loop-engine.ts` | 13,583 行 | 871 行 | `src/apyx/flash-loop/types.ts`（900 行，常量/类型/纯工具与 `isWebSocketConstructor`）、`receipt-events.ts`（243 行，Morpho 回执事件解码与结算纯函数）、`hedger.ts`（1,667 行，`FlashLoopStrcHedger`）、`context.ts`（409 行，`FlashLoopEngineHost` 纯类型契约）、`wallet-rpc.ts`（1,386 行，热钱包/金库 RPC/WS 链校验/区块监听/MEV-Share/L205/解锁凭证）、`pricing-gates.ts`（968 行，STRC 采样/实时锚/基本面/开仓门禁/预演）、`open-loop.ts`（1,267 行，块头/Swap 日志/MEV-Share 触发与原子开仓）、`exit-keeper.ts`（1,687 行，退出评估/紧急降杠杆/健康因子 Keeper/减仓与直还执行）、`reconcile-tx.ts`（1,999 行，在途对账/无截止块 RBF/最终性推进/良性与恶性重组处理）、`settlement.ts`（1,136 行，链上守恒核对/回执入账/卖押平空追踪/启动恢复）、`lifecycle.ts`（1,319 行，生命周期/幂等指令/人工操作/主循环）、`views-resume.ts`（756 行，重启安全自动恢复/阻塞检查/状态与历史视图） |
+| `src/apyx/exec-engine.ts` | 9,649 行 | 738 行 | `src/apyx/exec/types.ts`（660 行，常量/类型/买单档位预算纯函数）、`context.ts`（320 行，`ExecEngineHost` 纯类型契约）、`wallet-ops.ts`（814 行，热钱包管理/RPC 池/链上读取/授权）、`vault-tx.ts`（1,350 行，代理金库 Operator 链上交易/Kyber 适配/应急放行/回执对账）、`recovery-risk.ts`（1,422 行，冷启动恢复/孤儿与归档复核/STRC 采样/风控熔断/L205）、`cow-reconcile.ts`（1,062 行，CoW 跟踪/预对冲与重组回滚/终局证明/对冲协调）、`cow-orders.ts`（1,863 行，买单阶梯同步/退出卖单构建/批量撤单）、`lifecycle.ts`（1,096 行，生命周期/幂等指令/人工控制/主轮询循环）、`views-resume.ts`（1,038 行，重启自动恢复/实盘阻塞检查/状态与历史视图） |
+| `web/src/ApyxLoopVaultPanel.tsx` | 3,976 行 | 100 行 | `web/src/apyx-loop/shared.tsx`（187 行，共享类型/预演格式化/预言机底线计算/`DeLoopSimulationNotice`/`GuardFieldsGrid`）、`FlashLoopBindSection.tsx`（627 行，未配置态一键部署与 `profile.json`/手工 5 元组绑定）、`useFlashLoopConsole.ts`（1,888 行，Owner 操作台状态/独立只读 RPC 核验/防盲签与交易编排 Hook）、`PinIdentitySection.tsx`（80 行，本机 5 元组身份核对与应急恢复绑定卡片）、`QuickOpsSection.tsx`（548 行，6 张高频冷钱包快捷操作卡与离线 Safe 导出抽屉）、`AdvancedOwnerSection.tsx`（492 行，20 项高级 Owner 工具/静态护栏编辑器/RPC 更新与解绑）、`FlashLoopOwnerConsole.tsx`（410 行，已配置态主容器与金库身份网格） |

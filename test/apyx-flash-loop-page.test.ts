@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { globSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Interface } from 'ethers/abi';
@@ -872,10 +872,15 @@ test('实盘启动预检、3 步清单、二次确认文案、UnlockReceipt 3–
   assert.equal(formatHealthFactor1e4('0'), '—');
   assert.equal(computeRouteSlippageBps('10000', '9920'), 80);
 
-  // 严格 CSP 与零泄露静态门禁：所有循环贷前端文件零内联 style=、零 <script、零 <img、零旧合约名
+  // 严格 CSP 与零泄露静态门禁：所有循环贷前端文件（含 web/src/apyx-loop/** 子模块）零内联 style=、零 <script、零 <img、零旧合约名
+  const apyxLoopPanelFiles = [
+    'web/src/ApyxLoopVaultPanel.tsx',
+    ...globSync('web/src/apyx-loop/*.{ts,tsx}', { cwd: process.cwd() }).map(f => f.replaceAll('\\', '/')).sort(),
+  ];
+  assert.ok(apyxLoopPanelFiles.length >= 8, 'ApyxLoopVaultPanel 拆分后须覆盖入口与全部 web/src/apyx-loop 子模块');
   for (const rel of [
     'web/src/ApyxFlashLoopTab.tsx',
-    'web/src/ApyxLoopVaultPanel.tsx',
+    ...apyxLoopPanelFiles,
     'web/src/apyx-flash-loop-form.ts',
     'web/src/apyx-flash-loop-binding.ts',
     'web/src/apyx-flash-loop-intent.ts',
@@ -2425,8 +2430,12 @@ test('Apyx v0.206.0 R3 独立审查整改回归：低底线复位/L054块高水�
     { showCheckbox: true, effectiveAllow: true, shouldReset: false },
   );
 
-  // 静态核对 ApyxLoopVaultPanel.tsx：两处「带入全仓」、快照变更、金库/绑定/action/vaultAddress 切换与 exportPreview 均不存在隐式绕过
-  const panelSrc = readFileSync(join(process.cwd(), 'web/src/ApyxLoopVaultPanel.tsx'), 'utf8');
+  // 静态核对 ApyxLoopVaultPanel 及其 web/src/apyx-loop/** 子模块：两处「带入全仓」、快照变更、金库/绑定/action/vaultAddress 切换与 exportPreview 均不存在隐式绕过
+  const panelFiles = [
+    'web/src/ApyxLoopVaultPanel.tsx',
+    ...globSync('web/src/apyx-loop/*.{ts,tsx}', { cwd: process.cwd() }).map(f => f.replaceAll('\\', '/')).sort(),
+  ];
+  const panelSrc = panelFiles.map(rel => readFileSync(join(process.cwd(), rel), 'utf8')).join('\n');
   assert.match(panelSrc, /resolveOwnerDeLoopLowFloorAck/);
   assert.equal(
     panelSrc.includes('allowLowOracleFloor || Boolean(preview.verifyOpts?.allowLowOracleFloor)'),
@@ -2961,7 +2970,10 @@ test('轨道 D 审查回归（P1-18/19/20 + P2-1/2/3/4 + P3）：循环贷应急
     assert.equal(parseFlashLoopProfileJson(badProfile).ok, false);
   }
 
-  const loopPanelSrc = readFileSync(join(process.cwd(), 'web/src/ApyxLoopVaultPanel.tsx'), 'utf8');
+  const loopPanelSrc = [
+    'web/src/ApyxLoopVaultPanel.tsx',
+    ...globSync('web/src/apyx-loop/*.{ts,tsx}', { cwd: process.cwd() }).map(f => f.replaceAll('\\', '/')).sort(),
+  ].map(rel => readFileSync(join(process.cwd(), rel), 'utf8')).join('\n');
   const loopTabSrc = readFileSync(join(process.cwd(), 'web/src/ApyxFlashLoopTab.tsx'), 'utf8');
   assert.equal(loopPanelSrc.includes('25_000_000'), false, 'P2-2：禁止硬编码 25_000_000 默认 deadlineBlock');
   assert.match(loopPanelSrc, /!indepState\.stale \? indepState\.snapshot : null/);
@@ -3232,9 +3244,12 @@ test('R3 前端与冷钱包防盲签第 3 组回归（循环贷金库）：提�
     /routerData 编码输入量.*与独立节点实测全仓抵押.*不一致/,
   );
 
-  // 7) 静态防线核对：ApyxFlashLoopTab、ApyxLoopVaultPanel 与 apyx-flash-loop-intent.ts
+  // 7) 静态防线核对：ApyxFlashLoopTab、ApyxLoopVaultPanel（含 web/src/apyx-loop/**）与 apyx-flash-loop-intent.ts
   const loopTabSrc = readFileSync(join(process.cwd(), 'web/src/ApyxFlashLoopTab.tsx'), 'utf8');
-  const loopPanelSrc = readFileSync(join(process.cwd(), 'web/src/ApyxLoopVaultPanel.tsx'), 'utf8');
+  const loopPanelSrc = [
+    'web/src/ApyxLoopVaultPanel.tsx',
+    ...globSync('web/src/apyx-loop/*.{ts,tsx}', { cwd: process.cwd() }).map(f => f.replaceAll('\\', '/')).sort(),
+  ].map(rel => readFileSync(join(process.cwd(), rel), 'utf8')).join('\n');
   const loopIntentSrc = readFileSync(join(process.cwd(), 'web/src/apyx-flash-loop-intent.ts'), 'utf8');
   assert.match(loopTabSrc, /const \[forceOfflineConsole, setForceOfflineConsole\] = useState\(false\)/);
   assert.match(loopTabSrc, /options\?: \{ offlineEmergency\?: boolean \}/);
@@ -3434,8 +3449,11 @@ test('R3 Round-2 前端与冷钱包安全复审回归（循环贷金库）：own
   assert.equal(normOffline.wallet.operatorAddress, null);
   assert.equal(normOffline.wallet.pendingFinalityTxCount, 0);
 
-  // 4) P1 / P2 / P3 静态防线核对：ApyxLoopVaultPanel
-  const loopPanelSrc = readFileSync(join(process.cwd(), 'web/src/ApyxLoopVaultPanel.tsx'), 'utf8');
+  // 4) P1 / P2 / P3 静态防线核对：ApyxLoopVaultPanel（含 web/src/apyx-loop/** 子模块）
+  const loopPanelSrc = [
+    'web/src/ApyxLoopVaultPanel.tsx',
+    ...globSync('web/src/apyx-loop/*.{ts,tsx}', { cwd: process.cwd() }).map(f => f.replaceAll('\\', '/')).sort(),
+  ].map(rel => readFileSync(join(process.cwd(), rel), 'utf8')).join('\n');
   // P2：离线态屏蔽 latestQuote 传参 + 切入离线态清空后端伪造 deadlineBlock
   assert.match(loopPanelSrc, /latestQuote=\{effectiveOffline \? null : latestQuote\}/);
   assert.match(loopPanelSrc, /if \(effectiveOffline\) \{[\s\S]*?setEscapeDeadlineBlock\(cleanDeadline\);[\s\S]*?deadlineBlock: cleanDeadline/);
@@ -3614,9 +3632,12 @@ test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、
   assert.equal(normOffline.anchor.vaultMaxLtvClamped, false);
   assert.equal(normOffline.anchor.activeLadderRungIndex, null);
 
-  // 5) 静态防线：ApyxFlashLoopTab 与 ApyxLoopVaultPanel 透传 strategyConfig、显示告警且零内联 style=
+  // 5) 静态防线：ApyxFlashLoopTab 与 ApyxLoopVaultPanel（含 web/src/apyx-loop/**）透传 strategyConfig、显示告警且零内联 style=
   const flTabSrc = readFileSync(join(process.cwd(), 'web/src/ApyxFlashLoopTab.tsx'), 'utf8');
-  const flPanelSrc = readFileSync(join(process.cwd(), 'web/src/ApyxLoopVaultPanel.tsx'), 'utf8');
+  const flPanelSrc = [
+    'web/src/ApyxLoopVaultPanel.tsx',
+    ...globSync('web/src/apyx-loop/*.{ts,tsx}', { cwd: process.cwd() }).map(f => f.replaceAll('\\', '/')).sort(),
+  ].map(rel => readFileSync(join(process.cwd(), rel), 'utf8')).join('\n');
   assert.match(flTabSrc, /applyFlashLoopDiscountLadderPresetToDraft/);
   assert.match(flTabSrc, /state\.anchor\.vaultMaxLtvClamped/);
   assert.doesNotMatch(flTabSrc, /style=\{\{/, 'ApyxFlashLoopTab 不得使用内联 style');

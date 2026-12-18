@@ -1,7 +1,7 @@
 // 页面一键部署金库（docs/apyx.md §14）：产物校验、构造参数编码、地址预测、在途记录与创建交易发送。
 // 只用合成的假产物，不含任何真实合约字节码。
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { globSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { AbiCoder, Interface } from 'ethers/abi';
@@ -642,7 +642,9 @@ test('部署面板静态门禁：严守 CSP、零字节码、零旧合约名，�
   const panel = readFileSync(join(process.cwd(), 'web/src/ApyxVaultDeployPanel.tsx'), 'utf8');
   assert.equal(/api\(|fetch\(/.test(panel), false, '部署面板不得请求服务端');
   assert.equal(/operatorPrivateKey[^\n]*(setItem|save|JSON\.stringify)/.test(panel), false, '部署面板不得保存 Operator 私钥');
-  for (const rel of ['web/src/ApyxWalletTab.tsx', 'web/src/ApyxLoopVaultPanel.tsx']) {
+  const loopPanelSubfiles = globSync('web/src/apyx-loop/*.{ts,tsx}', { cwd: process.cwd() }).map(f => f.replaceAll('\\', '/')).sort();
+  assert.ok(loopPanelSubfiles.length >= 7, 'web/src/apyx-loop 子模块须纳入静态私钥防泄露扫描');
+  for (const rel of ['web/src/ApyxWalletTab.tsx', 'web/src/ApyxLoopVaultPanel.tsx', ...loopPanelSubfiles]) {
     const raw = readFileSync(join(process.cwd(), rel), 'utf8');
     assert.equal(/(deployOperatorKey|operatorPrivateKey)[^\n]*(localStorage|sessionStorage|setItem|savePendingVaultDeploy|downloadJsonFile)/.test(raw), false, `${rel} 不得将热私钥持久化或写入下载文件`);
   }

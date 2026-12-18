@@ -1,6 +1,6 @@
 // Apyx apyUSD 单块循环贷低延迟基础设施单元测试（R3，零联网离线验证，含 ethers 逐字节对照与 L206/L208 边界检查）。
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { globSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -2044,7 +2044,7 @@ test('buildFlashLoopOwnerCalldata：全部 MorphoLoopVault 冷钱包管理/逃�
   assert.equal(buildFlashLoopOwnerCalldata({ action: 'emergencyPause' }, ctx).data, iface.encodeFunctionData('emergencyPause').toLowerCase());
 });
 
-test('L206 静态门禁：所有 flash-loop 与 mev-share 源码禁止直接调用 AbortSignal.any', () => {
+test('L206 静态门禁：所有 flash-loop、exec 子模块与 mev-share 源码禁止直接调用 AbortSignal.any', () => {
   const root = process.cwd();
   const files = [
     'src/apyx/flash-loop-codec.ts',
@@ -2057,7 +2057,12 @@ test('L206 静态门禁：所有 flash-loop 与 mev-share 源码禁止直接调�
     'src/apyx/mev-share.ts',
     'src/apyx/flash-loop-engine.ts',
     'src/apyx/flash-loop-store.ts',
+    'src/apyx/exec-engine.ts',
+    ...globSync('src/apyx/flash-loop/*.ts', { cwd: root }).map(f => f.replaceAll('\\', '/')).sort(),
+    ...globSync('src/apyx/exec/*.ts', { cwd: root }).map(f => f.replaceAll('\\', '/')).sort(),
   ];
+  assert.ok(files.some(f => f.startsWith('src/apyx/flash-loop/')), '应扫描 src/apyx/flash-loop/*.ts');
+  assert.ok(files.some(f => f.startsWith('src/apyx/exec/')), '应扫描 src/apyx/exec/*.ts');
   for (const rel of files) {
     const content = readFileSync(join(root, rel), 'utf8');
     assert.equal(/\bAbortSignal\.any\s*\(/.test(content), false, `${rel} 严禁调用 AbortSignal.any（须用 anySignal）`);
@@ -5551,4 +5556,64 @@ test('F10 & F11 回归：ownerDeLoop 拒收 max 与伪造 routerData，HTTP/WS �
   } finally {
     hbProbeWatcher.stop();
   }
+});
+
+test('Wave 4 结构拆分守护：门面行数、零 as unknown as、零循环依赖与外部运行时导出 100% 等价', async () => {
+  const root = process.cwd();
+  const countLines = (rel: string): number => readFileSync(join(root, rel), 'utf8').split(/\r?\n/).length;
+
+  assert.ok(countLines('src/apyx/flash-loop-engine.ts') < 1_200, 'flash-loop-engine.ts 门面应 < 1200 行');
+  assert.ok(countLines('src/apyx/exec-engine.ts') < 1_200, 'exec-engine.ts 门面应 < 1200 行');
+  assert.ok(countLines('web/src/ApyxLoopVaultPanel.tsx') < 300, 'ApyxLoopVaultPanel.tsx 入口应 < 300 行');
+
+  const splitFiles = [
+    'src/apyx/flash-loop-engine.ts',
+    'src/apyx/exec-engine.ts',
+    'web/src/ApyxLoopVaultPanel.tsx',
+    ...globSync('src/apyx/flash-loop/*.ts', { cwd: root }),
+    ...globSync('src/apyx/exec/*.ts', { cwd: root }),
+    ...globSync('web/src/apyx-loop/*.{ts,tsx}', { cwd: root }),
+  ].map(f => f.replaceAll('\\', '/')).sort();
+
+  assert.ok(splitFiles.filter(f => f.startsWith('src/apyx/flash-loop/')).length >= 10);
+  assert.ok(splitFiles.filter(f => f.startsWith('src/apyx/exec/')).length >= 7);
+  assert.ok(splitFiles.filter(f => f.startsWith('web/src/apyx-loop/')).length >= 7);
+
+  for (const rel of splitFiles) {
+    const content = readFileSync(join(root, rel), 'utf8');
+    assert.equal(content.includes('as unknown as'), false, `${rel} 严禁出现 as unknown as`);
+    assert.equal(/\bas\s+any\b/.test(content), false, `${rel} 严禁出现 as any`);
+    assert.equal(/@ts-(?:ignore|expect-error|nocheck)\b/.test(content), false, `${rel} 严禁出现 @ts-* 抑制指令`);
+  }
+
+  // 核对运行时导出符号与拆分前完全一致
+  const flashLoopMod = await import('../src/apyx/flash-loop-engine.ts');
+  assert.deepEqual(Object.keys(flashLoopMod).sort(), [
+    'ApyxFlashLoopEngine',
+    'FLASH_LOOP_FINAL_UNWIND_DEFAULT_MAX_SPREAD_BPS',
+    'FLASH_LOOP_FINAL_UNWIND_HARD_MAX_SPREAD_BPS',
+    'FlashLoopStrcHedger',
+    'parseReceiptMorphoBorrowEvent',
+    'parseReceiptMorphoRepayEvent',
+    'parseReceiptMorphoWithdrawCollateralEvent',
+  ]);
+  assert.equal(typeof flashLoopMod.ApyxFlashLoopEngine, 'function');
+  assert.equal(typeof flashLoopMod.FlashLoopStrcHedger, 'function');
+
+  const execMod = await import('../src/apyx/exec-engine.ts');
+  assert.deepEqual(Object.keys(execMod).sort(), [
+    'ApyxExecEngine',
+    'COW_ROLLOVER_CANCEL_REASON',
+    'FINALIZING_TAIL_POLL_INTERVAL_MS',
+    'MAX_FINALIZING_TAILS_PER_TIER',
+    'MAX_FINALIZING_TAIL_AGE_SEC',
+    'computeBuyLadderBudget',
+    'formatRawUnits',
+    'isActiveProvisionalFill',
+    'isFinalizingRolloverTail',
+    'isPreExpiryEoaRolloverTail',
+  ]);
+  assert.equal(typeof execMod.ApyxExecEngine, 'function');
+  assert.equal(typeof execMod.computeBuyLadderBudget, 'function');
+  assert.equal(typeof execMod.formatRawUnits, 'function');
 });

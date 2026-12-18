@@ -367,7 +367,7 @@ function projectNativeState(raw: unknown): Record<string, unknown> | null {
       balanceComplete: boolOrNull(summary.balanceComplete),
       pairCount: numOrNull(summary.pairCount) ?? pairs.length,
       legCount: numOrNull(summary.legCount),
-      unmatchedCount: numOrNull(summary.unmatchedCount) ?? (Array.isArray(portfolio?.unmatched) ? unmatched.length : null),
+      unmatchedCount: numOrNull(summary.unmatchedCount) ?? (Array.isArray(portfolio?.unmatched) ? unmatched.filter(u => u.manual !== true).length : null),
       accountErrors: Array.isArray(portfolio?.accounts) ? accountErrors.slice(0, 6) : null,
       pairs: pairs.slice(0, 10).map(p => ({
         symbol: strOrNull(p.symbol) ?? strOrNull(p.base),

@@ -19,7 +19,7 @@ function emptyVenueView() {
   return { available: true, configured: false, status: 'missing', savedAt: null, credentialVersion: 0, warnings: [], error: '' };
 }
 
-async function mountMockApi(page, { okxManaged = false } = {}) {
+async function mountMockApi(page, { okxManaged = false, unmatched = [], manualPosts = null } = {}) {
   let okxState = okxManaged
     ? {
         available: true, configured: true, status: 'ready', managed: true, managedBy: 'oil', oilDisabled: false,
@@ -38,6 +38,17 @@ async function mountMockApi(page, { okxManaged = false } = {}) {
     available: false, attention: false, checkedAt: '2026-12-12T08:00:00Z',
     current: { version: '0.269.0' }, latest: { version: '0.269.0' }, job: null,
   }));
+  let unmatchedRows = unmatched;
+  const portfolioSummary = () => ({
+    configuredAccounts: boundVenues().length, complete: true, balanceComplete: true, byPositionCurrency: [], pairCount: 0, legCount: 0,
+    unmatchedCount: unmatchedRows.filter(u => !u.manual).length, manualCount: unmatchedRows.filter(u => u.manual).length, byCurrency: [],
+  });
+  await page.route('**/api/native-spread/manual-position', route => {
+    const body = route.request().postDataJSON();
+    manualPosts?.push({ body, headers: route.request().headers() });
+    unmatchedRows = unmatchedRows.map(u => u.venueSymbol === body.venueSymbol && u.side === body.side ? { ...u, manual: body.manual, manualStale: false } : u);
+    return json(route, { ok: true });
+  });
   await page.route('**/api/native-spread/state', route => json(route, {
     venues: boundVenues(),
     transport: 'live',
@@ -46,8 +57,13 @@ async function mountMockApi(page, { okxManaged = false } = {}) {
     jobs: [],
     portfolio: {
       now: Date.now(), readAt: Date.now(), readEveryMs: 15_000, timeoutMs: 10_000,
-      accounts: [], pairs: [], legs: [], unmatched: [],
-      summary: { configuredAccounts: boundVenues().length, complete: true, balanceComplete: true, byPositionCurrency: [], pairCount: 0, legCount: 0, unmatchedCount: 0, byCurrency: [] },
+      accounts: unmatchedRows.length ? [{
+        venue: 'binance', accountId: 'bn12…7890', accountMode: 'standard',
+        balance: { data: null, receivedAt: Date.now(), failedAt: null, error: null },
+        positions: { data: [], receivedAt: Date.now(), failedAt: null, error: null },
+      }] : [],
+      pairs: [], legs: [], unmatched: unmatchedRows,
+      summary: portfolioSummary(),
     },
   }));
   await page.route('**/api/native-spread/symbols', route => json(route, { symbols: ['BTCUSDT', 'ETHUSDT'], core: ['BTCUSDT', 'ETHUSDT'], source: 'static' }));
@@ -161,4 +177,52 @@ describe('standalone native accounts module & streamlined native spread page', {
     assert.equal(layout.overflow, 0, '390 视口下交易账户页不应横向溢出');
     assert.equal(layout.inlineStyles, 0, '390 视口下不应包含内联 style=');
   });
+
+  for (const [label, size] of [['desktop-1280', viewport], ['mobile-390', mobile]]) {
+    test(`${label}：未配平单腿可标记为手动持仓，规则占用的不可标记`, async t => {
+      const site = await serve(t);
+      const page = await openPage(t, browser, site, size);
+      const leg = (venueSymbol, extra) => ({
+        venue: 'binance', accountId: 'bn12…7890', accountMode: 'standard', symbol: venueSymbol, venueSymbol, base: venueSymbol.replace(/USDT$/, ''),
+        assetClass: 'crypto', tradableNative: true, side: 'short', quantity: '1', totalQuantity: '1', entryPrice: '44500', markPrice: '44500',
+        notional: '44500', unrealizedPnl: '0', leverage: '5', liquidationPrice: null, updatedAt: Date.now(), quoteCurrency: 'USDT',
+        marginMode: 'cross', ruleId: null, manual: false, manualStale: false, ...extra,
+      });
+      const manualPosts = [];
+      await mountMockApi(page, {
+        unmatched: [leg('BTCUSDT'), leg('CAPUSDT', { manual: true }), leg('ETHUSDT', { ruleId: 'rule-1' }), leg('GRVTUSDT', { manualStale: true })],
+        manualPosts,
+      });
+      const errors = [];
+      page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+
+      await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/okx');
+      const table = page.getByRole('table', { name: '未配平单腿敞口' });
+      await table.waitFor();
+      await page.getByText('3 条待核 · 1 条已标记手动').waitFor();
+      await table.getByText('手动持仓').waitFor();
+      await table.getByText('加仓后需重新确认').waitFor();
+      await table.getByRole('button', { name: '按当前数量重新确认' }).waitFor();
+      const ethRow = table.locator('tr', { hasText: 'ETHUSDT' });
+      assert.equal(await ethRow.getByRole('button', { name: '标记为手动' }).isDisabled(), true, '规则占用的单腿不能标记');
+
+      await table.locator('tr', { hasText: 'BTCUSDT' }).getByRole('button', { name: '标记为手动' }).click();
+      await page.getByText('2 条待核 · 2 条已标记手动').waitFor();
+      assert.equal(manualPosts.length, 1);
+      assert.deepEqual(manualPosts[0].body, { venue: 'binance', accountId: 'bn12…7890', venueSymbol: 'BTCUSDT', side: 'short', marginMode: 'cross', manual: true });
+      assert.equal(manualPosts[0].headers['x-pa-executor'], '1');
+      await table.locator('tr', { hasText: 'BTCUSDT' }).getByRole('button', { name: '取消标记' }).waitFor();
+
+      if (process.env.TP_NATIVE_MANUAL_SHOT) {
+        await table.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: process.env.TP_NATIVE_MANUAL_SHOT.replace('.png', `-${label}.png`) });
+      }
+      const layout = await page.evaluate(() => ({
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        inlineStyles: document.querySelectorAll('[style]').length,
+      }));
+      assert.equal(layout.overflow, 0, `${label} 下原生跨所页不应横向溢出`);
+      assert.deepEqual(errors.filter(e => /Content Security Policy/i.test(e)), []);
+    });
+  }
 });

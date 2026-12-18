@@ -36,6 +36,9 @@
 .ov-strategy-card:hover{border-color:var(--surface-6);background:var(--surface-3)}
 .ov-strategy-card.danger{border-color:var(--error-border)}
 .ov-strategy-card.warn{border-color:var(--warning-border)}
+.ov-strategy-card.simulated{opacity:.62}
+.ov-strategy-badges{display:flex;align-items:center;gap:4px;flex-shrink:0}
+.ov-manual-note{font-size:.6875rem;color:var(--text-tertiary);font-weight:400}
 .ov-strategy-top{display:flex;align-items:center;justify-content:space-between;gap:var(--space-xs)}
 .ov-strategy-name{font-size:.8125rem;font-weight:600;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ov-strategy-summary{font-size:.71875rem;color:var(--text-secondary);line-height:1.5;overflow-wrap:anywhere}

@@ -465,7 +465,7 @@ test('真实执行装配拒绝无效清单、关库并允许同目录重启', { 
     /原生跨所执行 缺少可调用能力：nativeState/,
     /缺少执行模块声明：dailyReport/,
     /模块 HTTP 绑定与声明不一致：hynix/,
-    /执行模块 asset 绑定了未声明的能力：run/,
+    /执行模块 asset 绑定了未声明的能力：busy/,
     /未知的执行模块声明：extra/,
     /执行模块 options 归属 market，不能装配到 executor/,
     /执行模块声明只接受可枚举的字符串键/,
@@ -644,7 +644,7 @@ async function loadService(scenario?: 'registration-failure' | 'observer-binding
             ...manifest, hynix: { ...manifest.hynix, bindings: manifest.goldoil.bindings },
           }, expectedKeys);
           case 2: return assemble({
-            ...manifest, asset: { ...manifest.asset, bindings: { ...manifest.asset.bindings, run: async () => {} } },
+            ...manifest, asset: { ...manifest.asset, bindings: { ...manifest.asset.bindings, busy: () => [] } },
           }, expectedKeys);
           case 3: return assemble({ ...manifest, extra: manifest.news }, expectedKeys);
           case 4: return assemble({ ...manifest, options: { ...options, owner: 'market' } }, expectedKeys);

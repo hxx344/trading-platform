@@ -63,8 +63,8 @@ v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「AST
 | Cap YT 监控 | Cap YT 指标恢复与提示 `cap-yt-progress` | Cap YT 各项风险指标回落恢复与常规状态提醒 | |
 | 除息套利 | 除息套利对冲异常与人工核对 `exdiv-arb-fault` | 双腿建仓/平仓首腿不确定、次腿对冲失败或部分成交转人工、合约锁定提醒、KORU/EWY 合成资金费飙升、自动加多护栏拦截与实仓核对异常 | 是 |
 | 除息套利 | 除息套利机会与成交进度 `exdiv-arb-progress` | 除息套利高净收益机会提醒、实盘双腿建仓与平仓完成通知、KORU 实物穿透贴水起跑/止盈/份额稀释与美股收盘 EWY 调仓提醒及单腿调仓成交汇总 | |
-| 双腿交易 | 任务转人工与失败 `job-fault` | 各品种任务转人工、失败或读不到详情，四腿成交不等、首腿偏离、另一任务暂停，委托待人工核对，追价策略身份不一致，移除 Variational 会话时仍有未结束任务 | 是 |
-| 双腿交易 | 原油 / 海力士 / 海力士调平 / 金油 / 原生跨所任务进度 `job-oil` `job-hynix` `job-hynix-rebalance` `job-goldoil` `job-native` | 该品种任务已确认、完成、已停止 | |
+| 双腿交易 | 任务转人工与失败 `job-fault` | 各品种任务转人工、失败或读不到详情（原生跨所的暂时性零成交结束除外，见下一行），四腿成交不等、首腿偏离、另一任务暂停，委托待人工核对，追价策略身份不一致，移除 Variational 会话时仍有未结束任务 | 是 |
+| 双腿交易 | 原油 / 海力士 / 海力士调平 / 金油 / 原生跨所任务进度 `job-oil` `job-hynix` `job-hynix-rebalance` `job-goldoil` `job-native` | 该品种任务已确认、完成、已停止；`job-native` 另含「原生跨所任务零成交结束」（两腿均无成交且结束码为 `price_moved`、`lead_unfilled`、`native_price_rejected`、`native_quote`、`native_pre_send`、`native_budget`，按 P2 进度处理、不进 Ack；`native_non_ioc`、`native_not_created`、无结束码拒单或有成交仍归 `job-fault`） | |
 | 双腿交易 | 海力士两腿失衡 `hynix-balance` | 建议调平、尽快处理、升级、重复提醒、恢复平衡 | 是 |
 | 双腿交易 | 自动规则受阻 `rules-blocked` | 原油、海力士、金油自动规则受阻 | 是 |
 | 跨所资金费套利 | 资金费套利风险与自选异动 `funding-arb-fault` | 自选/持仓组合资金费反转、基差恶化、回本天数超限与采集故障提醒 | 是 |

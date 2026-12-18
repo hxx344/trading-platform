@@ -95,6 +95,8 @@ export interface JobSummary {
   action: 'open' | 'close';
   status: string;
   reason: string | null;
+  /** The executor's zero-fill end code (docs/native-spread.md); absent or null otherwise and in older summaries. */
+  endCode?: string | null;
   /** Absent in summaries made before hynix existed: oil. */
   market?: 'oil' | 'hynix' | 'goldoil' | 'native';
   /** One of the two jobs of a four-leg confirm (docs/oil.md 11); absent or null on every other job. */
@@ -157,8 +159,12 @@ function describePairJob(summary: JobSummary | null, jobId: string, status: stri
   const sideText = (side: string) => side === 'long' ? '多' : '空';
   const action = summary.action === 'open' ? '开仓' : '平仓';
   if (summary.market === 'native') {
-    const unit = a.symbol.slice(0, -4), title = (JOB_TITLES[status] ?? status).replace('原油', '原生跨所');
+    const unit = a.symbol.slice(0, -4);
     const legs = [a, b].map(leg => `${VENUE_TEXT[leg.venue] ?? leg.venue} ${sideText(leg.side)} ${clip(leg.filledBarrels, 24)} / ${clip(leg.plannedBarrels, 24)} ${unit}`);
+    const transient = nativeTransientEnd(summary, status);
+    // Wording kept free of fault words so a transient zero-fill end reads as progress (P2), not a fault to acknowledge.
+    if (transient) return `【原生跨所任务零成交结束】${a.symbol} ${action} · ${legs.join('、')} · 任务 ${short(jobId)}：${transient}，两腿均无成交，规则可稍后再次触发`;
+    const title = (JOB_TITLES[status] ?? status).replace('原油', '原生跨所');
     return `【${title}】${a.symbol} ${action} · ${legs.join('、')} · 任务 ${short(jobId)}${tail}`;
   }
   const same = summary.preset === 'same-exchange';
@@ -281,8 +287,28 @@ export const EVENT_CATEGORIES: Readonly<Record<string, AlertCategory>> = {
   'job-accepted': 'job-fault', 'job-finished': 'job-fault',
   'four-leg-unbalanced': 'job-fault', 'operation-mismatch': 'job-fault', 'strategy-identity-mismatch': 'job-fault', 'four-leg-deviation': 'job-fault', 'four-leg-halted': 'job-fault',
 };
+/**
+ * Native zero-fill ends that leave no exposure and are retried by the rule later (docs/native-spread.md): the label shown
+ * instead of the raw reason. native_non_ioc, native_not_created and code-less rejections stay faults.
+ */
+const NATIVE_TRANSIENT_ENDS: Readonly<Record<string, string>> = {
+  price_moved: '发送前盘口越过价格保护界限',
+  lead_unfilled: '首腿 IOC 在保护价内无成交',
+  native_price_rejected: '首腿因价格保护被交易所退回',
+  native_quote: '盘口暂时缺失或不够新',
+  native_pre_send: '发送前临时条件不满足',
+  native_budget: '发送前名义额超出额度',
+};
+const zeroFill = (value: string | undefined): boolean => value === undefined || /^0*(?:\.0*)?$/.test(value);
+function nativeTransientEnd(summary: JobSummary | null, status: string): string | null {
+  if (!summary || summary.market !== 'native' || status !== 'failed' || !summary.endCode) return null;
+  const label = NATIVE_TRANSIENT_ENDS[summary.endCode];
+  if (!label || !summary.legs.every(leg => zeroFill(leg.filledBarrels) && zeroFill(leg.filledQuantity))) return null;
+  return label;
+}
 /** A job's confirmation and its ordinary ends go by product; anything else, or a job whose details cannot be read, is a fault. */
 function jobCategory(summary: JobSummary | null, status: string): AlertCategory {
+  if (nativeTransientEnd(summary, status)) return 'job-native';
   if (!summary || !['accepted', 'completed', 'stopped'].includes(status)) return 'job-fault';
   if (summary.market === 'hynix') return summary.preset === 'rebalance' ? 'job-hynix-rebalance' : 'job-hynix';
   return summary.market === 'goldoil' ? 'job-goldoil' : summary.market === 'native' ? 'job-native' : 'job-oil';

@@ -41,6 +41,7 @@ function buildCockpitOverview(now, ksSnapshot, { embeddedL205 = true } = {}) {
       idle: 0,
       attentionTotal: 1,
       pendingTotal: 2,
+      simulated: 1,
     },
     strategies: [
       {
@@ -108,6 +109,20 @@ function buildCockpitOverview(now, ksSnapshot, { embeddedL205 = true } = {}) {
         summary: 'Var / Lighter 价差监听正常',
         canKillSwitch: true,
       },
+      {
+        key: 'mev',
+        label: 'MEV 套利',
+        href: '#/mev',
+        enabled: true,
+        state: 'idle',
+        level: 'warn',
+        activeCount: 0,
+        attentionCount: 0,
+        pendingCount: 0,
+        summary: '观察模式',
+        canKillSwitch: true,
+        simulated: true,
+      },
     ],
     risk: {
       level: 'danger',
@@ -133,6 +148,7 @@ function buildCockpitOverview(now, ksSnapshot, { embeddedL205 = true } = {}) {
           hedgeRatioPct: 100,
           sources: ['native-spread', 'cex-wick'],
           level: 'normal',
+          manualNetUsd: -44_500,
         },
         {
           symbol: 'STRC',
@@ -369,6 +385,9 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       await cockpit.getByText('Binance 保证金守卫已触发').waitFor();
       await cockpit.getByText('Apyx Morpho').waitFor();
       await cockpit.getByText('bn***01').waitFor();
+      await cockpit.getByText('模拟/观察 1（不计入）').waitFor();
+      await cockpit.locator('[data-strategy-card="mev"].simulated').getByText('不计入').waitFor();
+      await cockpit.getByText(/含手动 .*44,500/).waitFor();
       await assertCleanLayout(page, `${label}:overview`);
 
       // 保存 1280 全窗总览驾驶舱截图

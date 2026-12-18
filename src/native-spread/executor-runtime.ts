@@ -1,7 +1,8 @@
-import { ContractError, exactKeys, reject, text, UUID, VENUES, type AccountBinding, type Action, type Environment, type Quote, type Venue } from '../contracts.ts';
+import { accountKey, ContractError, exactKeys, oneOf, reject, text, UUID, VENUES, type AccountBinding, type Action, type Environment, type Quote, type Venue } from '../contracts.ts';
 import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
-import { createNativePortfolio, emptyNativePortfolioView, type NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
+import { cmp } from '../decimal.ts';
+import { createNativePortfolio, emptyNativePortfolioView, maskAccountId, type NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
 import { commandResolution, commandDigest as digest, readCommandReceipt } from '../legs/command-receipts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import type { createExecutorCore, FourLegPreview, PairPreview, Preview, Job } from '../legs/executor.ts';
@@ -31,6 +32,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
 
   let nativeRules: ReturnType<typeof CreateNativeRules> | undefined, nativeError: string | null = null;
   let nativePortfolio: ReturnType<typeof createNativePortfolio> | undefined;
+  let manualTable = false;
   const byVenue = new Map(connectors.map(connector => [connector.venue, connector]));
   // Keep a bound account whose connector disappeared so its failed reads are visible in the portfolio.
   const activeNativeBindings = () => VENUES.map(pairExecution.boundAccount)
@@ -145,6 +147,12 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     try {
       // Like the store's read indexes, older versions can open the same database unchanged.
       db.exec("CREATE INDEX IF NOT EXISTS read_native_jobs_created ON jobs(created_at) WHERE json_extract(json,'$.market')='native'");
+      // Manual single-leg marks live in a module-only table that older versions simply ignore.
+      db.exec(`CREATE TABLE IF NOT EXISTS native_manual_positions (
+        account_key TEXT NOT NULL, venue_symbol TEXT NOT NULL, side TEXT NOT NULL CHECK (side IN ('long','short')),
+        margin_mode TEXT NOT NULL DEFAULT '', quantity TEXT NOT NULL, session TEXT NOT NULL, created_at INTEGER NOT NULL,
+        PRIMARY KEY (account_key, venue_symbol, side, margin_mode))`);
+      manualTable = true;
       const hooks = {
         now, fence: pairExecution.fence, confirmInTransaction, confirmedJob, job: jobView, checkBooks: checkPairBooks,
         async preview(...args: Parameters<typeof prepareNative>) {
@@ -170,6 +178,36 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       nativeRules = createNativeRules(db, hooks);
     } catch { nativeError = '原生规则库无法打开，请检查执行服务的数据目录'; }
   }
+  /** Marks of currently bound accounts only; rows of a replaced account never apply. */
+  function manualMarks(): Map<string, string> {
+    const marks = new Map<string, string>();
+    if (!manualTable) return marks;
+    const bindings = new Map(activeNativeBindings().map(binding => [accountKey(binding), binding]));
+    if (!bindings.size) return marks;
+    for (const row of db.prepare('SELECT account_key,venue_symbol,side,margin_mode,quantity FROM native_manual_positions').all()) {
+      const binding = bindings.get(String(row.account_key));
+      if (!binding) continue;
+      marks.set(`${binding.venue}:${maskAccountId(binding.accountId)}:${String(row.venue_symbol)}:${String(row.side)}:${String(row.margin_mode)}`, String(row.quantity));
+    }
+    return marks;
+  }
+  /** Drop marks whose leg was closed or reversed, judged only from complete, error-free reads. Reductions keep the mark. */
+  function pruneManualMarks() {
+    if (!manualTable || !nativePortfolio || executor.retired) return;
+    const rows = db.prepare('SELECT account_key,venue_symbol,side,margin_mode FROM native_manual_positions').all();
+    if (!rows.length) return;
+    const remove = db.prepare('DELETE FROM native_manual_positions WHERE account_key=? AND venue_symbol=? AND side=? AND margin_mode=?');
+    for (const { binding, positions } of nativePortfolio.boundPositions()) {
+      if (positions.data === null || positions.error) continue;
+      const key = accountKey(binding);
+      for (const row of rows) {
+        if (row.account_key !== key) continue;
+        const held = positions.data.some(position => (position.venueSymbol ?? position.symbol) === row.venue_symbol
+          && position.side === row.side && (position.marginMode ?? '') === row.margin_mode && cmp(position.quantity, '0') > 0);
+        if (!held) remove.run(key, String(row.venue_symbol), String(row.side), String(row.margin_mode));
+      }
+    }
+  }
   function nativeStateView() {
     const rows = db.prepare(`SELECT id FROM jobs WHERE id IN
       (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final=0 UNION SELECT job_id FROM locks) AND json_extract(json,'$.market')='native'
@@ -180,7 +218,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       venues: activeVenues, error: nativeError,
       transport: environment === 'mainnet' ? 'live' as const : 'simulated' as const, rules,
       jobs: rows.map(row => jobView(String(row.id))).sort((a, b) => b.createdAt - a.createdAt),
-      portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues) : emptyNativePortfolioView(now()),
+      portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues, manualMarks()) : emptyNativePortfolioView(now()),
     };
   }
   function startNative(input: unknown, session: string) {
@@ -237,6 +275,35 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       const portfolio = nativePortfolio;
       if (!nativeSpreads || !portfolio) return reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
       await portfolio.refresh({ minIntervalMs: options.minIntervalMs ?? 0 });
+      pruneManualMarks();
+      return nativeStateView();
+    },
+    /** Confirm (or withdraw) that one unmatched leg is held on purpose. Raw account IDs never leave the server. */
+    markNativeManual(input: unknown, session: string) {
+      assertWriter();
+      if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);
+      if (!nativeSpreads || !nativePortfolio || !manualTable) return reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
+      const body = exactKeys(input, ['venue', 'accountId', 'venueSymbol', 'side', 'manual'], ['marginMode']);
+      const venue = oneOf(body.venue, VENUES, '交易所');
+      const side = oneOf(body.side, ['long', 'short'] as const, '方向');
+      const venueSymbol = text(body.venueSymbol, '合约', /^[^\x00-\x1f\x7f]{1,80}$/);
+      const accountId = text(body.accountId, '账户', /^[\x21-\x7e]{1,80}$/);
+      const marginMode = body.marginMode === undefined || body.marginMode === null ? null : oneOf(body.marginMode, ['cross', 'isolated'] as const, '保证金模式');
+      if (typeof body.manual !== 'boolean') reject('invalid_value', '标记状态无效');
+      const binding = activeNativeBindings().find(item => item.venue === venue);
+      if (!binding || maskAccountId(binding.accountId) !== accountId) return reject('native_account_changed', '执行账户已变更，请刷新后重新核对', 409);
+      const key = accountKey(binding), mode = marginMode ?? '';
+      if (body.manual) {
+        const view = nativePortfolio.view(nativeRules?.view() ?? [], [], manualMarks());
+        const leg = view.unmatched.find(item => item.venue === venue && item.accountId === accountId && item.venueSymbol === venueSymbol
+          && item.side === side && (item.marginMode ?? '') === mode);
+        if (!leg || leg.ruleId !== null) return reject('native_manual', leg ? '该单腿由自动规则占用，不能标记为手动持仓' : '该单腿已不在未配平列表中，请刷新后重新核对', 409);
+        db.prepare(`INSERT INTO native_manual_positions(account_key,venue_symbol,side,margin_mode,quantity,session,created_at) VALUES(?,?,?,?,?,?,?)
+          ON CONFLICT(account_key,venue_symbol,side,margin_mode) DO UPDATE SET quantity=excluded.quantity,session=excluded.session,created_at=excluded.created_at`)
+          .run(key, venueSymbol, side, mode, leg.quantity, session, now());
+      } else {
+        db.prepare('DELETE FROM native_manual_positions WHERE account_key=? AND venue_symbol=? AND side=? AND margin_mode=?').run(key, venueSymbol, side, mode);
+      }
       return nativeStateView();
     },
     async nativePreview(input: unknown, session: string, requestSignal?: AbortSignal) {
@@ -283,7 +350,10 @@ export function createNativeExecution({ db, connectors, environment, executor, p
             if (nativePortfolioDirty || current - lastRead >= NATIVE_PORTFOLIO_READ_MS) {
               nativePortfolioDirty = false;
               lastRead = current;
-              try { await nativePortfolio.refresh(); }
+              try {
+                await nativePortfolio.refresh();
+                if (pairExecution.held && !executor.retired) pruneManualMarks();
+              }
               catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所仓位与资产读取失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
             }
           }

@@ -13,7 +13,7 @@
 //   functions with an injected fetch by default); each request times out after 12 s (Variational's python read 20 s,
 //   23 s in all) and is not retried
 //   (sources/http.ts); a failed read marks that row "同步失败 · 保留旧值" and its `<exchange>-status` error, the next
-//   sync (the page asks every 60 s while open) reads again;
+//   sync (the server's 5-minute background loop, and the page every 60 s while open) reads again;
 // - the timestamps come from the injected clock;
 // - disconnect clears the fill cache of that connection in the same transaction (A-5), as the workbench does;
 // - the daily snapshot carries the cached positions through the context's peek (A-5; writes.ts saveSnapshot);

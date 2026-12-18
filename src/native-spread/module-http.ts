@@ -38,6 +38,7 @@ export interface NativeSpreadHttpExecution {
   nativeRequestStatus(input: unknown, session: string): unknown;
   nativeState(): unknown;
   refreshNativePortfolio(options: { minIntervalMs: number }): Promise<unknown>;
+  markNativeManual(input: unknown, session: string): unknown;
   nativePreview(input: unknown, session: string, signal?: AbortSignal): Promise<unknown>;
   startNative(input: unknown, session: string): unknown;
   stopNative(id: string, request?: { requestId: string; session: string; closeOnly?: true }): unknown;
@@ -118,6 +119,8 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
         exactKeys(await request.readJson(), []);
         return ok(await execution.refreshNativePortfolio({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS }));
       } },
+      { method: 'POST', path: '/api/native-spread/manual-position', handle: async request =>
+        ok(execution.markNativeManual(await request.readJson(), session(request))) },
       { method: 'POST', path: '/api/native-spread/preview', handle: async request =>
         ok(await execution.nativePreview(await request.readJson(), session(request), request.signal)) },
       { method: 'POST', path: '/api/native-spread/start', handle: async request =>

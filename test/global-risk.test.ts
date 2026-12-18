@@ -701,7 +701,7 @@ test('前端总览纯模型：确认短语、重试目标提取、L205 兼容解
     generatedAt: 1,
     overallLevel: 'normal' as const,
     asset: { available: false, imported: false, dataKind: null, totalUsd: null, adjustedUsd: null, dailyChangeUsd: null, dailyChangePct: null, dailyChangeDate: null, stale: false, missingValues: 0, partial: false, lastSyncAt: null, staleReason: null, error: null },
-    strategySummary: { totalEnabled: 0, running: 0, paused: 0, stopped: 0, error: 0, attention: 0, pendingTotal: 0, attentionTotal: 0, idle: 0 },
+    strategySummary: { totalEnabled: 0, running: 0, paused: 0, stopped: 0, error: 0, attention: 0, pendingTotal: 0, attentionTotal: 0, idle: 0, simulated: 0 },
     strategies: [],
     risk: { level: 'normal' as const, totalGrossNotionalUsd: 0, totalNetDeltaUsd: 0, symbolExposures: [], venueMargins: [], defiHealth: [], dataQuality: { partial: false, missingSources: [], note: null } },
     alerts: { available: false, unackedCounts: { total: 0, p0: 0, p1: 0 }, recentUnacked: [], quietActive: false, quietUntil: null },
@@ -1194,4 +1194,132 @@ test('全局风险总览：6 大策略真实生产持仓结构、影子仓过滤
   assert.equal(avax?.longNotionalUsd, 40_000);
   assert.equal(avax?.shortNotionalUsd, 0);
   assert.equal(avax?.netDeltaUsd, 40_000);
+});
+
+test('全局风险总览：原生跨所手动仓位计入净 Delta 但不定级、不算待核', async () => {
+  const now = Date.UTC(2026, 11, 18, 13, 0, 0);
+  const overview = await collectGlobalRiskOverview({
+    now: () => now,
+    nativeState: () => ({
+      rules: [],
+      jobs: [],
+      portfolio: {
+        summary: { complete: true, balanceComplete: true },
+        pairs: [],
+        unmatched: [
+          { symbol: 'BTC', venue: 'binance', side: 'short', notional: 44_500, manual: true },
+          { symbol: 'CAP', venue: 'binance', side: 'short', notional: 5_200, manual: true },
+          { symbol: 'ETH', venue: 'gate', side: 'long', notional: 1_000 },
+        ],
+        accounts: [],
+      },
+    }),
+  });
+  const native = overview.strategies.find(s => s.key === 'native-spread');
+  assert.equal(native?.attentionCount, 1, '只有非手动的未配对腿算待核');
+  assert.match(native?.summary ?? '', /手动仓位 2/);
+  const btc = overview.risk.symbolExposures.find(s => s.symbol === 'BTC');
+  assert.equal(btc?.netDeltaUsd, -44_500, '手动仓位仍计入净 Delta');
+  assert.equal(btc?.manualNetUsd, -44_500);
+  assert.equal(btc?.level, 'normal', '手动仓位不触发敞口预警');
+  assert.ok(btc?.sources.includes('native-manual:binance'));
+  assert.equal(overview.risk.symbolExposures.find(s => s.symbol === 'ETH')?.manualNetUsd, 0);
+  assert.equal(overview.risk.level, 'normal');
+});
+
+test('全局风险总览：模拟/观察/影子模块不计入健康度计数与风险定级', async () => {
+  const now = Date.UTC(2026, 11, 18, 13, 0, 0);
+  const overview = await collectGlobalRiskOverview({
+    now: () => now,
+    cexWickState: () => ({
+      status: 'halted',
+      mode: 'shadow',
+      marginGuarded: true,
+      venues: { gate: { configured: true, activeOrders: 4, freeRatio: 0.01, marginGuarded: true } },
+      positions: [{ id: 'w-shadow', mode: 'shadow', symbol: 'DOGEUSDT', status: 'attention', catchQty: '1', catchAvgPrice: '1' }],
+      attentionPositions: [],
+    }),
+    apyx: {
+      view: () => ({}),
+      execState: () => ({
+        status: 'running',
+        mode: 'observe',
+        activeOrders: [{ id: 'cow-obs-1', mode: 'observe' }],
+        kyber: { activeOrders: [{ orderHash: 'k-obs-1', mode: 'observe' }, { orderHash: 'k-obs-2', mode: 'observe' }] },
+        activePositions: [],
+      }),
+    },
+    exdivArb: {
+      degradedReason: () => null,
+      state: () => ({
+        events: [{ event: { id: 'ev-s' }, autoRule: { eventId: 'ev-s', enabled: true, mode: 'shadow' } }],
+        positions: [{ id: 'ex-s', mode: 'shadow', status: 'attention', leg1Symbol: 'AUSDT', leg1Side: 'long', notionalLeg1Usd: 9_000 }],
+        recentJobs: [{ id: 'j-s', mode: 'shadow', status: 'running' }],
+        attentionCount: 1,
+      }),
+    },
+    mevState: () => ({ mode: 'observe', haltReason: '观察期日亏损触限' }),
+    fundingbookState: () => ({ settings: { enabled: true }, running: true, solving: true }),
+  });
+
+  const byKey = (key: string) => overview.strategies.find(s => s.key === key);
+  const wick = byKey('cex-wick');
+  assert.equal(wick?.simulated, true);
+  assert.equal(wick?.pendingCount, 0);
+  assert.equal(wick?.attentionCount, 0);
+  assert.equal(overview.risk.venueMargins.length, 0, '影子模式不上报保证金水位');
+  const apyx = byKey('apyx-exec');
+  assert.equal(apyx?.simulated, true);
+  assert.equal(apyx?.pendingCount, 0, '观察模式挂单不算未决');
+  const exdiv = byKey('exdiv-arb');
+  assert.equal(exdiv?.attentionCount, 0);
+  assert.equal(exdiv?.pendingCount, 0);
+  assert.equal(overview.risk.symbolExposures.find(s => s.symbol === 'A'), undefined);
+  const mev = byKey('mev');
+  assert.equal(mev?.simulated, true);
+  assert.equal(mev?.attentionCount, 0);
+  assert.equal(mev?.level, 'warn');
+  assert.equal(byKey('fundingbook')?.simulated, true);
+
+  const sum = overview.strategySummary;
+  assert.equal(sum.attentionTotal, 0);
+  assert.equal(sum.pendingTotal, 0);
+  assert.equal(sum.error, 0);
+  assert.equal(sum.simulated, overview.strategies.filter(s => s.simulated).length);
+  assert.equal(sum.totalEnabled + sum.simulated, overview.strategies.length);
+  assert.ok(!overview.strategies.some(s => s.simulated && s.level === 'danger'), '不计入的模块不得标红');
+  assert.equal(overview.risk.level, 'normal');
+});
+
+test('全局风险总览：实盘 Apyx 的嵌套 kyber.activeOrders 计入未决，CEX 接针实盘残腿照常计入', async () => {
+  const now = Date.UTC(2026, 11, 18, 13, 0, 0);
+  const overview = await collectGlobalRiskOverview({
+    now: () => now,
+    cexWickState: () => ({
+      status: 'running',
+      mode: 'live',
+      venues: { gate: { configured: true, activeOrders: 2, freeRatio: 0.5 }, bitget: { configured: true, enabled: false, activeOrders: 9 } },
+      positions: [],
+      attentionPositions: [{ id: 'w-live', mode: 'live', symbol: 'WIFUSDT', direction: 'long_catch', status: 'hedged', catchQty: '10', catchAvgPrice: '2' }],
+    }),
+    apyx: {
+      view: () => ({}),
+      execState: () => ({
+        status: 'running',
+        mode: 'live',
+        activeOrders: [],
+        activeKyberOrders: [{ orderHash: 'k-1', mode: 'live' }],
+        kyber: { activeOrders: [{ orderHash: 'k-1', mode: 'live' }, { orderHash: 'k-2', mode: 'live' }, { orderHash: 'k-3', mode: 'observe' }] },
+        activePositions: [],
+      }),
+    },
+  });
+  const wick = overview.strategies.find(s => s.key === 'cex-wick');
+  assert.equal(wick?.simulated, undefined);
+  assert.equal(wick?.attentionCount, 1, 'attentionPositions 里的实盘仓按残腿计');
+  assert.equal(wick?.pendingCount, 2, '停用的交易所不计挂单');
+  assert.deepEqual(overview.risk.venueMargins.map(m => m.venue), ['gate']);
+  const apyx = overview.strategies.find(s => s.key === 'apyx-exec');
+  assert.equal(apyx?.pendingCount, 2, '两处 Kyber 列表按哈希去重，观察单不计');
+  assert.equal(apyx?.simulated, undefined);
 });

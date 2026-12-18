@@ -37,6 +37,8 @@ export interface StrategyHealthItem {
   pendingCount: number;
   summary: string;
   canKillSwitch: boolean;
+  /** simulated: shadow/observe/paper with no live leftovers; kept in the list but out of every count and level. */
+  simulated?: boolean;
 }
 
 export interface StrategyHealthSummary {
@@ -49,6 +51,8 @@ export interface StrategyHealthSummary {
   idle: number;
   attentionTotal: number;
   pendingTotal: number;
+  /** Modules in shadow/observe/paper mode, shown greyed and left out of the counts above. */
+  simulated: number;
 }
 
 export interface SymbolExposureItem {
@@ -60,6 +64,8 @@ export interface SymbolExposureItem {
   hedgeRatioPct: number | null;
   sources: string[];
   level: RiskLevel;
+  /** Net of legs the user marked as manual: counted in netDeltaUsd, left out of level. */
+  manualNetUsd: number;
 }
 
 export interface VenueMarginItem {
@@ -354,6 +360,8 @@ interface ExposureBucket {
   symbol: string;
   longUsd: number;
   shortUsd: number;
+  manualLongUsd: number;
+  manualShortUsd: number;
   sources: Set<string>;
 }
 
@@ -367,17 +375,20 @@ function createExposureAccumulator() {
     notionalUsd: number | null,
     sourceTag: string,
     venueKey?: string,
+    manual = false,
   ): void => {
     if (!rawSymbol || notionalUsd === null || !Number.isFinite(notionalUsd) || Math.abs(notionalUsd) < 0.01) return;
     const base = normalizeSymbolBase(rawSymbol);
     const absVal = Math.abs(notionalUsd);
     let bucket = buckets.get(base);
     if (!bucket) {
-      bucket = { symbol: base, longUsd: 0, shortUsd: 0, sources: new Set<string>() };
+      bucket = { symbol: base, longUsd: 0, shortUsd: 0, manualLongUsd: 0, manualShortUsd: 0, sources: new Set<string>() };
       buckets.set(base, bucket);
     }
     if (side === 'long') bucket.longUsd += absVal;
     else bucket.shortUsd += absVal;
+    if (manual && side === 'long') bucket.manualLongUsd += absVal;
+    else if (manual) bucket.manualShortUsd += absVal;
     bucket.sources.add(sourceTag);
     if (venueKey) seenVenueSide.add(`${venueKey.toLowerCase()}:${base}:${side}`);
   };
@@ -406,9 +417,12 @@ function createExposureAccumulator() {
       const minSide = Math.min(longUsd, shortUsd);
       const hedgeRatioPct = maxSide > 0 && minSide > 0 ? round2((minSide / maxSide) * 100) : null;
       const absNet = Math.abs(net);
+      // Manual legs stay in the net figure but do not raise the level: the level is for strategy residue.
+      const manualNet = round2(b.manualLongUsd - b.manualShortUsd);
+      const strategyNet = Math.abs(net - manualNet);
       let level: RiskLevel = 'normal';
-      if (absNet >= UNHEDGED_DANGER_USD) level = 'danger';
-      else if (absNet >= UNHEDGED_WARN_USD) level = 'warn';
+      if (strategyNet >= UNHEDGED_DANGER_USD) level = 'danger';
+      else if (strategyNet >= UNHEDGED_WARN_USD) level = 'warn';
       items.push({
         symbol: b.symbol,
         longNotionalUsd: longUsd,
@@ -418,6 +432,7 @@ function createExposureAccumulator() {
         hedgeRatioPct,
         sources: [...b.sources].sort().slice(0, 8),
         level,
+        manualNetUsd: manualNet,
       });
     }
     items.sort((a, b) => Math.abs(b.netDeltaUsd) - Math.abs(a.netDeltaUsd) || b.grossNotionalUsd - a.grossNotionalUsd);
@@ -762,8 +777,11 @@ export async function collectGlobalRiskOverview(
       const sym = strOrNull(u.symbol) ?? strOrNull(u.base);
       const venue = strOrNull(u.venue) ?? 'venue';
       const side = u.side === 'short' ? 'short' : 'long';
-      exposure.addLeg(sym, side, numOrNull(u.notional), `native-unmatched:${venue}`, venue);
+      const manual = u.manual === true;
+      exposure.addLeg(sym, side, numOrNull(u.notional), `${manual ? 'native-manual' : 'native-unmatched'}:${venue}`, venue, manual);
     }
+    const manualLegs = unmatched.filter(u => u.manual === true).length;
+    const residualLegs = unmatched.length - manualLegs;
 
     let accountErrCount = 0;
     for (const acc of accounts) {
@@ -809,7 +827,7 @@ export async function collectGlobalRiskOverview(
       missingSources.push('原生跨所部分账户快照');
     }
 
-    const attention = reviewRules.length + jobs.attention + unmatched.length;
+    const attention = reviewRules.length + jobs.attention + residualLegs;
     const state: StrategyRunState = (err || topErr) ? 'error'
       : attention > 0 ? 'attention'
         : activeRules.length > 0 || pairs.length > 0 || jobs.active > 0 ? 'running'
@@ -825,7 +843,7 @@ export async function collectGlobalRiskOverview(
       activeCount: activeRules.length + pairs.length,
       attentionCount: attention,
       pendingCount: jobs.active,
-      summary: err ?? topErr ?? `活跃规则 ${activeRules.length}，配对持仓 ${pairs.length}，未配对/待核 ${attention}`,
+      summary: err ?? topErr ?? `活跃规则 ${activeRules.length}，配对持仓 ${pairs.length}，未配对/待核 ${attention}${manualLegs ? `，手动仓位 ${manualLegs}（不计入待核）` : ''}`,
       canKillSwitch: true,
     });
   }
@@ -847,10 +865,13 @@ export async function collectGlobalRiskOverview(
         const positions = Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
         const attentionPositions = Array.isArray(raw.attentionPositions) ? raw.attentionPositions.filter(isObj) : [];
         const rawVenues = isObj(raw.venues) ? raw.venues : null;
+        const mode = strOrNull(raw.mode) ?? 'shadow';
+        // Shadow/observe runs place virtual orders and hold virtual positions: none of it is money at risk.
+        const simulatedRun = mode !== 'live' || raw.observeOnly === true;
         let activeOrders = 0;
-        if (rawVenues) {
+        if (rawVenues && !simulatedRun) {
           for (const [venue, v] of Object.entries(rawVenues)) {
-            if (!isObj(v) || v.configured !== true) continue;
+            if (!isObj(v) || v.configured !== true || v.enabled === false) continue;
             activeOrders += numOrNull(v.activeOrders) ?? 0;
             const avail = numOrNull(v.availableUsd);
             const freeRatio = numOrNull(v.freeRatio);
@@ -873,9 +894,11 @@ export async function collectGlobalRiskOverview(
             });
           }
         }
-        const mode = strOrNull(raw.mode) ?? 'shadow';
         // 去重：positions（listActivePositions）已含 attention，按 id 去重防双算；且过滤 shadow 模拟仓。
         const seenWickIds = new Set<string>();
+        const attentionIds = new Set(attentionPositions.map(p => strOrNull(p.id)).filter((id): id is string => id !== null));
+        let livePositions = 0;
+        let liveAttention = 0;
         for (const pos of [...positions, ...attentionPositions]) {
           const id = strOrNull(pos.id);
           if (id) {
@@ -884,6 +907,8 @@ export async function collectGlobalRiskOverview(
           }
           const posMode = strOrNull(pos.mode) ?? mode;
           if (posMode === 'shadow' || pos.status === 'closed') continue;
+          livePositions += 1;
+          if (pos.status === 'attention' || attentionPositions.includes(pos) || (id !== null && attentionIds.has(id))) liveAttention += 1;
           const sym = strOrNull(pos.symbol);
           const venue = strOrNull(pos.venue) ?? 'cex-wick';
           const direction = strOrNull(pos.direction);
@@ -935,25 +960,28 @@ export async function collectGlobalRiskOverview(
           }
         }
         const halted = statusStr === 'halted';
-        const state: StrategyRunState = halted ? 'error'
-          : attentionPositions.length > 0 ? 'attention'
-            : statusStr === 'running' ? 'running'
-              : statusStr === 'paused' ? 'paused'
-                : 'stopped';
+        const simulated = simulatedRun && livePositions === 0;
+        const state: StrategyRunState = halted && !simulatedRun ? 'error'
+          : liveAttention > 0 ? 'attention'
+            : simulatedRun ? 'idle'
+              : statusStr === 'running' ? 'running'
+                : statusStr === 'paused' ? 'paused'
+                  : 'stopped';
         strategies.push({
           key: 'cex-wick',
           label: 'CEX 接针',
           href: '#/cex-wick',
           enabled: true,
           state,
-          level: state === 'error' || state === 'attention' || raw.marginGuarded === true ? 'danger'
-            : state === 'paused' || raw.wsOutageGuarded === true ? 'warn'
+          level: state === 'error' || state === 'attention' || (!simulatedRun && raw.marginGuarded === true) ? 'danger'
+            : state === 'paused' || (!simulatedRun && raw.wsOutageGuarded === true) ? 'warn'
               : 'normal',
-          activeCount: statusStr === 'running' ? Math.max(1, positions.length) : positions.length,
-          attentionCount: attentionPositions.length,
+          activeCount: !simulatedRun && statusStr === 'running' ? Math.max(1, livePositions) : livePositions,
+          attentionCount: liveAttention,
           pendingCount: activeOrders,
-          summary: `${mode === 'live' ? '实盘' : '模拟'} ${statusStr} · 挂单 ${activeOrders} · 持仓 ${positions.length}${attentionPositions.length ? ` · 残腿 ${attentionPositions.length}` : ''}`,
+          summary: `${mode === 'live' ? '实盘' : '模拟'} ${statusStr} · 挂单 ${simulatedRun ? 0 : activeOrders} · 持仓 ${livePositions}${liveAttention ? ` · 残腿 ${liveAttention}` : ''}${simulated ? '（模拟，不计入）' : ''}`,
           canKillSwitch: true,
+          ...(simulated ? { simulated: true } : {}),
         });
       } else if (setup && setup.stage !== 'none') {
         const setupErr = cleanText(setup.error, 120);
@@ -982,10 +1010,27 @@ export async function collectGlobalRiskOverview(
       const status = isObj(execRaw) ? (strOrNull(execRaw.status) ?? 'stopped') : 'error';
       const activePositions = isObj(execRaw) && Array.isArray(execRaw.activePositions) ? execRaw.activePositions.filter(isObj) : [];
       const activeCowOrders = isObj(execRaw) && Array.isArray(execRaw.activeOrders) ? execRaw.activeOrders.filter(isObj) : [];
-      const activeKyberOrders = isObj(execRaw) && Array.isArray(execRaw.activeKyberOrders) ? execRaw.activeKyberOrders.filter(isObj) : [];
-      const activeOrderCount = activeCowOrders.length + activeKyberOrders.length;
+      // The production view nests Kyber orders under kyber.activeOrders; older views and tests use activeKyberOrders.
+      const kyberRaw = isObj(execRaw) ? [
+        ...(Array.isArray(execRaw.activeKyberOrders) ? execRaw.activeKyberOrders : []),
+        ...(isObj(execRaw.kyber) && Array.isArray(execRaw.kyber.activeOrders) ? execRaw.kyber.activeOrders : []),
+      ].filter(isObj) : [];
+      const seenKyber = new Set<string>();
+      const activeKyberOrders = kyberRaw.filter(o => {
+        const id = strOrNull(o.orderHash) ?? strOrNull(o.orderUid) ?? strOrNull(o.id);
+        if (!id) return true;
+        if (seenKyber.has(id)) return false;
+        seenKyber.add(id);
+        return true;
+      });
       const execTopMode = strOrNull(isObj(execRaw) ? execRaw.mode : null);
-      const attentionCount = activePositions.filter(p => p.status === 'attention' || p.needsAttention === true).length;
+      // Observe-mode orders and positions are paper: only live ones count.
+      const isLiveApyx = (o: JsonObj) => (strOrNull(o.mode) ?? execTopMode) === 'live';
+      const activeOrderCount = activeCowOrders.filter(isLiveApyx).length + activeKyberOrders.filter(isLiveApyx).length;
+      const liveApyxPositions = activePositions.filter(p => isLiveApyx(p) && p.status !== 'closed');
+      const attentionCount = liveApyxPositions.filter(p => p.status === 'attention' || p.needsAttention === true).length;
+      const observing = execTopMode !== 'live';
+      const simulated = observing && liveApyxPositions.length === 0 && activeOrderCount === 0 && !execErr;
       for (const pos of activePositions) {
         const posMode = strOrNull(pos.mode) ?? execTopMode;
         if (posMode === 'observe' || posMode === 'shadow' || pos.status === 'closed') continue;
@@ -1028,9 +1073,10 @@ export async function collectGlobalRiskOverview(
       }
       const state: StrategyRunState = execErr || status === 'halted' ? 'error'
         : attentionCount > 0 ? 'attention'
-          : status === 'running' ? 'running'
-            : status === 'paused' ? 'paused'
-              : 'stopped';
+          : observing ? 'idle'
+            : status === 'running' ? 'running'
+              : status === 'paused' ? 'paused'
+                : 'stopped';
       strategies.push({
         key: 'apyx-exec',
         label: 'Apyx 脱锚执行',
@@ -1038,13 +1084,14 @@ export async function collectGlobalRiskOverview(
         enabled: true,
         state,
         level: state === 'error' || state === 'attention' ? 'danger' : state === 'paused' ? 'warn' : 'normal',
-        activeCount: status === 'running' ? Math.max(1, activePositions.length) : activePositions.length,
+        activeCount: !observing && status === 'running' ? Math.max(1, liveApyxPositions.length) : liveApyxPositions.length,
         attentionCount,
         pendingCount: activeOrderCount,
         summary: execErr
           ? `不可用：${cleanText(execErr, 100)}`
-          : `${execTopMode === 'live' ? '实盘' : '观察'} ${status} · 挂单 ${activeOrderCount} · 持仓 ${activePositions.length}`,
+          : `${execTopMode === 'live' ? '实盘' : '观察'} ${status} · 挂单 ${activeOrderCount} · 持仓 ${liveApyxPositions.length}${simulated ? '（观察，不计入）' : ''}`,
         canKillSwitch: true,
+        ...(simulated ? { simulated: true } : {}),
       });
       if (execErr) missingSources.push('Apyx 脱锚执行');
     }
@@ -1054,7 +1101,10 @@ export async function collectGlobalRiskOverview(
     if (flRaw || flErr) {
       const status = isObj(flRaw) ? (strOrNull(flRaw.status) ?? 'stopped') : 'error';
       const activePositions = isObj(flRaw) && Array.isArray(flRaw.activePositions) ? flRaw.activePositions.filter(isObj) : [];
-      const attentionCount = activePositions.filter(p => p.status === 'attention' || p.needsAttention === true).length;
+      const flModeTop = strOrNull(isObj(flRaw) ? flRaw.mode : null);
+      const liveLoopPositions = activePositions.filter(p => (strOrNull(p.mode) ?? flModeTop) === 'live' && p.status !== 'closed');
+      const attentionCount = liveLoopPositions.filter(p => p.status === 'attention' || p.needsAttention === true).length;
+      const loopObserving = flModeTop !== 'live';
       const anchor = isObj(flRaw) && isObj(flRaw.anchor) ? flRaw.anchor : null;
       const wallet = isObj(flRaw) && isObj(flRaw.wallet) ? flRaw.wallet : null;
       const onchain = wallet && isObj(wallet.onchain) ? wallet.onchain : null;
@@ -1155,9 +1205,12 @@ export async function collectGlobalRiskOverview(
 
       const state: StrategyRunState = flErr || status === 'halted' ? 'error'
         : attentionCount > 0 ? 'attention'
-          : status === 'running' ? 'running'
-            : status === 'paused' ? 'paused'
-              : 'stopped';
+          : loopObserving ? 'idle'
+            : status === 'running' ? 'running'
+              : status === 'paused' ? 'paused'
+                : 'stopped';
+      // On-chain Morpho health stays in defiHealth either way: that position is real even while the loop only observes.
+      const loopSimulated = loopObserving && liveLoopPositions.length === 0 && !flErr && defiLevel === 'normal';
       strategies.push({
         key: 'apyx-flash-loop',
         label: 'Apyx 循环贷',
@@ -1168,9 +1221,10 @@ export async function collectGlobalRiskOverview(
           state === 'error' || state === 'attention' ? 'danger' : state === 'paused' ? 'warn' : 'normal',
           defiLevel,
         ),
-        activeCount: status === 'running' ? Math.max(1, activePositions.length) : activePositions.length,
+        activeCount: !loopObserving && status === 'running' ? Math.max(1, liveLoopPositions.length) : liveLoopPositions.length,
         attentionCount,
         pendingCount: 0,
+        ...(loopSimulated ? { simulated: true } : {}),
         summary: flErr
           ? `不可用：${cleanText(flErr, 100)}`
           : `${strOrNull(isObj(flRaw) ? flRaw.mode : null) === 'live' ? '实盘' : '观察'} ${status} · 仓位 ${activePositions.length}${effLtv !== null ? ` · LTV ${effLtv.toFixed(1)}%` : ''}${hf !== null ? ` · HF ${hf.toFixed(2)}` : ''}`,
@@ -1218,14 +1272,18 @@ export async function collectGlobalRiskOverview(
     let err: string | null = safeSync(collectors.exdivArb.degradedReason) ?? null;
     const raw = safeSync(() => collectors.exdivArb!.state(), e => { err = err ?? e; });
     const positions = isObj(raw) && Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
-    const activePos = positions.filter(p => p.status === 'open' || p.status === 'attention' || p.status === 'closing');
-    const closingCount = positions.filter(p => p.status === 'closing').length;
-    const attentionCount = isObj(raw) ? (numOrNull(raw.attentionCount) ?? activePos.filter(p => p.status === 'attention').length) : 0;
+    // Shadow positions, rules and jobs are paper: only live ones count.
+    const isLiveExdiv = (x: JsonObj) => x.mode !== 'shadow';
+    const activePos = positions.filter(p => isLiveExdiv(p) && (p.status === 'open' || p.status === 'attention' || p.status === 'closing'));
+    const closingCount = activePos.filter(p => p.status === 'closing').length;
+    const attentionCount = isObj(raw)
+      ? (Array.isArray(raw.positions) ? activePos.filter(p => p.status === 'attention').length : numOrNull(raw.attentionCount) ?? 0)
+      : 0;
     const autoRules = extractExDivAutoRules(raw);
-    const enabledAuto = autoRules.filter(r => r.enabled === true).length;
+    const enabledAuto = autoRules.filter(r => r.enabled === true && r.mode !== 'shadow').length;
     const reb = isObj(raw) && isObj(raw.koruRebalance) && isObj(raw.koruRebalance.config) ? raw.koruRebalance.config : null;
     const rebEnabled = reb?.enabled === true;
-    const recentJobs = isObj(raw) && Array.isArray(raw.recentJobs) ? raw.recentJobs.filter(isObj) : [];
+    const recentJobs = isObj(raw) && Array.isArray(raw.recentJobs) ? raw.recentJobs.filter(isObj).filter(isLiveExdiv) : [];
     const pendingJobs = recentJobs.filter(j => j.status === 'running' || j.status === 'pending').length + closingCount;
 
     for (const p of activePos) {
@@ -1374,38 +1432,42 @@ export async function collectGlobalRiskOverview(
       if (workerUnhealthy || (typeof raw.mode !== 'string' && (isRemote || Boolean(worker) || (setup && setup.stage !== 'none')))) {
         const reason = cleanText(worker?.error ?? setup?.error, 100)
           ?? (workerUnhealthy ? `远端节点异常（${workerStatus ?? '心跳陈旧'}）` : '本地库或远端状态不可用');
+        // A worker fault while only observing risks no money: shown, but not counted.
+        const observingWorker = raw.mode === 'observe';
         strategies.push({
           key: 'mev',
           label: 'MEV 套利',
           href: '#/mev',
           enabled: true,
           state: 'error',
-          level: 'danger',
+          level: observingWorker ? 'warn' : 'danger',
           activeCount: 0,
-          attentionCount: 1,
+          attentionCount: observingWorker ? 0 : 1,
           pendingCount: 0,
-          summary: reason,
+          summary: observingWorker ? `${reason}（观察模式，不计入）` : reason,
           canKillSwitch: true,
+          ...(observingWorker ? { simulated: true } : {}),
         });
-        missingSources.push('MEV 套利');
+        if (!observingWorker) missingSources.push('MEV 套利');
       } else if (typeof raw.mode === 'string') {
         const halt = cleanText(raw.haltReason, 100);
         const fault = cleanText(raw.fault, 100);
         const rpcErr = cleanText(raw.rpcError, 100);
         const live = raw.mode === 'live';
-        const state: StrategyRunState = fault || halt ? 'error' : live ? 'running' : 'idle';
+        const state: StrategyRunState = live && (fault || halt) ? 'error' : live ? 'running' : 'idle';
         strategies.push({
           key: 'mev',
           label: 'MEV 套利',
           href: '#/mev',
           enabled: true,
           state,
-          level: fault || halt ? 'danger' : (rpcErr || raw.lagging === true ? 'warn' : 'normal'),
+          level: live && (fault || halt) ? 'danger' : (fault || halt || rpcErr || raw.lagging === true ? 'warn' : 'normal'),
           activeCount: live ? 1 : 0,
-          attentionCount: halt ? 1 : 0,
+          attentionCount: halt && live ? 1 : 0,
           pendingCount: 0,
           summary: fault ?? halt ?? (live ? '实盘运行中' : '观察模式'),
           canKillSwitch: true,
+          ...(live ? {} : { simulated: true }),
         });
       }
     }
@@ -1429,8 +1491,10 @@ export async function collectGlobalRiskOverview(
         activeCount: running ? 1 : 0,
         attentionCount: 0,
         pendingCount: isObj(raw) && raw.solving === true ? 1 : 0,
-        summary: err ?? roundErr ?? (running ? '模拟组合运行中' : '空闲'),
+        summary: err ?? roundErr ?? (running ? '模拟组合运行中（不计入）' : '空闲'),
         canKillSwitch: false,
+        // Paper portfolio only (fundingbook/model.ts): never money at risk.
+        simulated: true,
       });
     }
   }
@@ -1690,8 +1754,10 @@ export async function collectGlobalRiskOverview(
     : { available: false, inProgress: false, lastEvent: null, recentEvents: [], storeError: null };
 
   // ---- 15. 汇总统计与统一风险分级 ----
+  // Simulated items (shadow/observe/paper with nothing live) stay listed but out of every count and level.
+  const countedStrategies = strategies.filter(st => st.simulated !== true);
   const strategySummary: StrategyHealthSummary = {
-    totalEnabled: strategies.length,
+    totalEnabled: countedStrategies.length,
     running: 0,
     paused: 0,
     stopped: 0,
@@ -1700,8 +1766,9 @@ export async function collectGlobalRiskOverview(
     idle: 0,
     attentionTotal: 0,
     pendingTotal: 0,
+    simulated: strategies.length - countedStrategies.length,
   };
-  for (const st of strategies) {
+  for (const st of countedStrategies) {
     strategySummary[st.state] += 1;
     strategySummary.attentionTotal += st.attentionCount;
     strategySummary.pendingTotal += st.pendingCount;
@@ -1720,7 +1787,7 @@ export async function collectGlobalRiskOverview(
   );
 
   const assetLevel: RiskLevel = assetSummary.error ? 'danger' : assetSummary.stale ? 'warn' : 'normal';
-  const strategyLevel = worstLevel(...strategies.map(s => s.level));
+  const strategyLevel = worstLevel(...countedStrategies.map(s => s.level));
   const alertLevel: RiskLevel = alertsSummary.unackedCounts.p0 > 0 ? 'danger'
     : alertsSummary.unackedCounts.p1 > 0 ? 'warn' : 'normal';
   const l205Level: RiskLevel = l205Summary.conflictCount > 0 || l205Summary.failClosed

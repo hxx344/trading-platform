@@ -228,6 +228,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
             <span className={strategySummary.error > 0 ? 'err-text' : ''}>异常 {strategySummary.error}</span>
             <span className={strategySummary.attentionTotal > 0 ? 'err-text' : ''}>待人工/残腿 {strategySummary.attentionTotal}</span>
             <span className={strategySummary.pendingTotal > 0 ? 'warn-text' : ''}>未决 {strategySummary.pendingTotal}</span>
+            {strategySummary.simulated ? <span>模拟/观察 {strategySummary.simulated}（不计入）</span> : null}
           </div>
         </article>
 
@@ -278,7 +279,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
         <header className="panel-heading">
           <h2><Layers size={15} aria-hidden="true" />全策略运行健康度总览</h2>
           <div className="ov-panel-meta">
-            <span>已启用 {strategySummary.totalEnabled} 个模块</span>
+            <span>已启用 {strategySummary.totalEnabled} 个模块{strategySummary.simulated ? `（另有模拟/观察 ${strategySummary.simulated} 个不计入）` : ''}</span>
             <span>· 残腿/待人工 {strategySummary.attentionTotal}</span>
             <span>· 未决任务/挂单 {strategySummary.pendingTotal}</span>
           </div>
@@ -289,12 +290,15 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
               <a
                 key={item.key}
                 href={item.href}
-                className={`ov-strategy-card ${item.level === 'normal' ? '' : item.level}`}
+                className={`ov-strategy-card ${item.simulated ? 'simulated' : item.level === 'normal' ? '' : item.level}`}
                 data-strategy-card={item.key}
               >
                 <div className="ov-strategy-top">
                   <span className="ov-strategy-name">{item.label}</span>
-                  <span className={`ov-pill ${item.state}`}>{STRATEGY_STATE_LABELS[item.state]}</span>
+                  <span className="ov-strategy-badges">
+                    {item.simulated ? <span className="ov-pill idle">不计入</span> : null}
+                    <span className={`ov-pill ${item.state}`}>{STRATEGY_STATE_LABELS[item.state]}</span>
+                  </span>
                 </div>
                 <div className="ov-strategy-summary">{item.summary}</div>
                 <div className="ov-strategy-counts">
@@ -341,6 +345,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
                       <td className="num">{formatUsd(row.shortNotionalUsd)}</td>
                       <td className={`num ${row.netDeltaUsd > 0 ? 'ok' : row.netDeltaUsd < 0 ? 'err' : ''}`}>
                         {formatSignedDelta(row.netDeltaUsd)}
+                        {row.manualNetUsd ? <div className="ov-manual-note">含手动 {formatSignedDelta(row.manualNetUsd)}</div> : null}
                       </td>
                       <td className="num">{row.hedgeRatioPct !== null ? formatPct(row.hedgeRatioPct) : '—'}</td>
                       <td>

@@ -3869,3 +3869,73 @@ test('规则轮询遇到预览失效、写者代际切换或停服信号保持�
   await h.ex.tickNative();
   assert.equal(h.ex.nativeState().rules[0]!.phase, 'working');
 }));
+
+test('原生未配平单腿的手动标记：数量内为手动，加仓后待重新确认，规则占用不算手动', () => {
+  const position = (quantity: string) => ({
+    symbol: 'BTCUSDT', side: 'long' as const, quantity, contracts: quantity, contractSize: '1', entryPrice: '100', markPrice: '100',
+    notional: quantity, unrealizedPnl: '0', quoteCurrency: 'USDT' as const, marginMode: null,
+  });
+  const account = (quantity: string): NativeAccountPortfolioView => ({
+    venue: 'binance', accountId: '***1001', accountMode: 'standard',
+    balance: { data: null, receivedAt: null, failedAt: null, error: null },
+    positions: { data: [position(quantity)], receivedAt: 1, failedAt: null, error: null },
+  });
+  const marks = new Map([['binance:***1001:BTCUSDT:long:', '0.03']]);
+  const within = summarizeNativePortfolio([account('0.02')], [], ['binance'], 1, undefined, 1, marks);
+  assert.deepEqual([within.unmatched[0]!.manual, within.unmatched[0]!.manualStale], [true, false]);
+  assert.deepEqual([within.summary.unmatchedCount, within.summary.manualCount], [0, 1]);
+  const grown = summarizeNativePortfolio([account('0.05')], [], ['binance'], 1, undefined, 1, marks);
+  assert.deepEqual([grown.unmatched[0]!.manual, grown.unmatched[0]!.manualStale], [false, true]);
+  assert.deepEqual([grown.summary.unmatchedCount, grown.summary.manualCount], [1, 0]);
+  const plain = summarizeNativePortfolio([account('0.02')], [], ['binance'], 1);
+  assert.deepEqual([plain.unmatched[0]!.manual, plain.unmatched[0]!.manualStale, plain.summary.unmatchedCount, plain.summary.manualCount], [false, false, 1, 0]);
+
+  const short: NativeAccountPortfolioView = { ...account('0'), venue: 'bybit', accountId: '***2002', accountMode: 'unified',
+    positions: { data: [{ ...position('0.01'), side: 'short' }], receivedAt: 1, failedAt: null, error: null } };
+  const rule = { id: 'rule-1', phase: 'holding', ticket: { symbol: 'BTCUSDT', longVenue: 'binance' as const, shortVenue: 'bybit' as const } };
+  const occupied = summarizeNativePortfolio([account('0.03'), short], [rule], ['binance', 'bybit'], 1, undefined, 1, marks);
+  assert.equal(occupied.unmatched[0]!.ruleId, 'rule-1');
+  assert.deepEqual([occupied.unmatched[0]!.manual, occupied.summary.unmatchedCount, occupied.summary.manualCount], [false, 1, 0]);
+});
+
+test('原生手动持仓标记按当前账户落盘，减仓保留，加仓待重新确认，平仓后自动失效', () => fixture(async h => {
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.03', '98000');
+  let state = await h.ex.refreshNativePortfolio();
+  const leg = state.portfolio.unmatched[0]!;
+  assert.deepEqual([leg.manual, leg.manualStale, state.portfolio.summary.unmatchedCount, state.portfolio.summary.manualCount], [false, false, 1, 0]);
+  const body = { venue: 'binance', accountId: leg.accountId, venueSymbol: leg.venueSymbol, side: 'long', marginMode: leg.marginMode, manual: true };
+  assert.throws(() => h.ex.markNativeManual({ ...body, accountId: '***9999' }, SESSION), { code: 'native_account_changed', status: 409 });
+  assert.throws(() => h.ex.markNativeManual({ ...body, side: 'short' }, SESSION), { code: 'native_manual', status: 409 });
+  assert.throws(() => h.ex.markNativeManual({ ...body, extra: 1 }, SESSION), { status: 400 });
+
+  state = h.ex.markNativeManual(body, SESSION);
+  assert.deepEqual([state.portfolio.unmatched[0]!.manual, state.portfolio.summary.unmatchedCount, state.portfolio.summary.manualCount], [true, 0, 1]);
+  const rows = () => h.store.db.prepare('SELECT account_key,venue_symbol,side,margin_mode,quantity FROM native_manual_positions').all().map(row => ({ ...row }));
+  assert.deepEqual(rows(), [{ account_key: `binance:simulated:${SIM_ACCOUNTS.binance}`, venue_symbol: 'BTCUSDT', side: 'long', margin_mode: leg.marginMode ?? '', quantity: leg.quantity }]);
+
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.02');
+  state = await h.ex.refreshNativePortfolio();
+  assert.deepEqual([state.portfolio.unmatched[0]!.manual, rows().length], [true, 1]);
+
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.05');
+  state = await h.ex.refreshNativePortfolio();
+  const grown = state.portfolio.unmatched[0]!;
+  assert.deepEqual([grown.manual, grown.manualStale, state.portfolio.summary.unmatchedCount, state.portfolio.summary.manualCount], [false, true, 1, 0]);
+  state = h.ex.markNativeManual(body, SESSION);
+  assert.deepEqual([state.portfolio.unmatched[0]!.manual, rows()[0]!.quantity], [true, grown.quantity]);
+
+  state = h.ex.markNativeManual({ ...body, manual: false }, SESSION);
+  assert.deepEqual([state.portfolio.unmatched[0]!.manual, rows().length], [false, 0]);
+  h.ex.markNativeManual(body, SESSION);
+
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0');
+  // A failed read never proves the leg was closed.
+  const venue = h.binance as VenueConnector, read = venue.nativePositions;
+  venue.nativePositions = async () => { throw new Error('读取失败'); };
+  await h.ex.refreshNativePortfolio();
+  assert.equal(rows().length, 1);
+  venue.nativePositions = read;
+  state = await h.ex.refreshNativePortfolio();
+  assert.equal(state.portfolio.unmatched.length, 0);
+  assert.deepEqual(rows(), []);
+}));

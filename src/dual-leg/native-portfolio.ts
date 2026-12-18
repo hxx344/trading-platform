@@ -100,6 +100,10 @@ export interface NativeUnmatchedPosition {
   quoteCurrency: PositionQuoteCurrency;
   marginMode: 'cross' | 'isolated' | null;
   ruleId: string | null;
+  /** User confirmed this single leg is held on purpose; current remainder is within the confirmed quantity. */
+  manual: boolean;
+  /** A manual mark exists but the remainder grew past it; it must be confirmed again. */
+  manualStale: boolean;
 }
 
 export interface NativeBalanceView {
@@ -150,7 +154,9 @@ export interface NativePortfolioSummary {
   byPositionCurrency: NativePositionCurrencySummary[];
   pairCount: number;
   legCount: number;
+  /** Unmatched legs still needing review (manually confirmed legs excluded). */
   unmatchedCount: number;
+  manualCount: number;
   byCurrency: NativeCurrencySummary[];
 }
 
@@ -173,7 +179,10 @@ export interface NativePortfolioView {
 }
 
 const shortMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 160);
-const maskAccountId = (id: string): string => id.length > 4 ? `***${id.slice(-4)}` : '***';
+export const maskAccountId = (id: string): string => id.length > 4 ? `***${id.slice(-4)}` : '***';
+/** Key of a manual single-leg mark as seen by the portfolio view (account ID already masked). */
+export const nativeManualKey = (leg: { venue: Venue; accountId: string; venueSymbol: string; side: 'long' | 'short'; marginMode: string | null }): string =>
+  `${leg.venue}:${leg.accountId}:${leg.venueSymbol}:${leg.side}:${leg.marginMode ?? ''}`;
 const venueOrder = (venue: Venue): number => {
   const index = VENUES.indexOf(venue);
   return index >= 0 ? index : VENUES.length;
@@ -211,6 +220,7 @@ export function emptyNativePortfolioView(now = Date.now()): NativePortfolioView 
       pairCount: 0,
       legCount: 0,
       unmatchedCount: 0,
+      manualCount: 0,
       byCurrency: [],
     },
   };
@@ -223,6 +233,7 @@ export function summarizeNativePortfolio(
   readAt: number | null = null,
   timeoutMs = NATIVE_PORTFOLIO_TIMEOUT_MS,
   serverNow = readAt ?? Date.now(),
+  manualMarks: ReadonlyMap<string, string> = new Map(),
 ): NativePortfolioView {
   const activeRules = rules.filter(rule => rule.phase !== 'ended');
   const configured = new Set<Venue>(configuredVenues);
@@ -447,7 +458,17 @@ export function summarizeNativePortfolio(
       quoteCurrency: leg.row.quoteCurrency,
       marginMode: leg.row.marginMode,
       ruleId: leg.ruleId,
+      ...manualState(leg),
     }));
+  function manualState(leg: MutableLeg): { manual: boolean; manualStale: boolean } {
+    const mark = manualMarks.get(nativeManualKey({
+      venue: leg.account.venue, accountId: leg.account.accountId, venueSymbol: leg.venueSymbol, side: leg.row.side, marginMode: leg.row.marginMode,
+    }));
+    if (mark === undefined) return { manual: false, manualStale: false };
+    const within = cmp(leg.rem, mark) <= 0;
+    return { manual: within && leg.ruleId === null, manualStale: !within };
+  }
+  const manualCount = unmatched.filter(item => item.manual).length;
 
   const byCurrency: NativeCurrencySummary[] = [];
   for (const currency of ['USDT', 'USD', 'USDC', 'USDG'] as const) {
@@ -480,7 +501,8 @@ export function summarizeNativePortfolio(
       byPositionCurrency,
       pairCount: pairs.length,
       legCount: legs.length,
-      unmatchedCount: unmatched.length,
+      unmatchedCount: unmatched.length - manualCount,
+      manualCount,
       byCurrency,
     },
   };
@@ -626,8 +648,13 @@ export function createNativePortfolio({
     return { readEveryMs: NATIVE_PORTFOLIO_READ_MS, timeoutMs, accounts };
   }
 
-  function view(rules: readonly NativeRuleSummary[], configuredVenues: readonly Venue[]): NativePortfolioView {
-    return summarizeNativePortfolio(accountsSnapshot().accounts, rules, configuredVenues, readAt, timeoutMs, now());
+  function view(rules: readonly NativeRuleSummary[], configuredVenues: readonly Venue[], manualMarks?: ReadonlyMap<string, string>): NativePortfolioView {
+    return summarizeNativePortfolio(accountsSnapshot().accounts, rules, configuredVenues, readAt, timeoutMs, now(), manualMarks);
+  }
+
+  /** Positions keyed by the unmasked account key, for server-side bookkeeping only (never sent to pages). */
+  function boundPositions(): { binding: AccountBinding; positions: NativeReadSlot<NativePositionRow[]> }[] {
+    return syncSlots().map(slot => ({ binding: slot.binding, positions: slot.positions }));
   }
 
   function close(): void {
@@ -635,5 +662,5 @@ export function createNativePortfolio({
     slots.clear();
   }
 
-  return { refresh, accountsSnapshot, view, close };
+  return { refresh, accountsSnapshot, view, boundPositions, close };
 }

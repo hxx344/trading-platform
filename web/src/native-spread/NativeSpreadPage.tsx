@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type Dispatch,
 import { VENUES, VENUE_NAMES, type Venue } from '../../../src/contracts.ts';
 import { sub } from '../../../src/decimal.ts';
 import { NATIVE_PORTFOLIO_READ_MS, meetsThreshold, spreadPercent, type NativePair, type NativeTicket } from '../../../src/native-contracts.ts';
-import type { NativeAccountPortfolioView, NativePortfolioView, NativeSpreadPositionPair } from '../../../src/dual-leg/native-portfolio.ts';
+import type { NativeAccountPortfolioView, NativePortfolioView, NativeSpreadPositionPair, NativeUnmatchedPosition } from '../../../src/dual-leg/native-portfolio.ts';
 import { NATIVE_BASES, NATIVE_SYMBOLS, isNativeSymbol, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../../../src/live/native-symbols.ts';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
@@ -141,7 +141,7 @@ const OverviewStrip = memo(function OverviewStrip({ portfolio }: { portfolio: Na
         <div className="native-summary-card">
           <span>跨所配对与敞口</span>
           <strong>{summary.pairCount} 组配对 / {summary.unmatchedCount} 条单腿</strong>
-          <small>{summary.complete ? '已核对双边实时持仓' : '等待全部执行账户同步'}</small>
+          <small>{summary.complete ? '已核对双边实时持仓' : '等待全部执行账户同步'}{summary.manualCount ? ` · 另有 ${summary.manualCount} 条已标记手动` : ''}</small>
         </div>
       </div>
   </section>;
@@ -230,11 +230,32 @@ const AssetsPanel = memo(function AssetsPanel({ portfolio, stale, now }: { portf
   </section>;
 });
 
-const PositionsPanel = memo(function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose, onExpired }: {
+const PositionsPanel = memo(function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose, onExpired, onRefresh }: {
   portfolio: NativePortfolioView; stale: boolean; now: number; formLocked: boolean;
-  onPrefillClose: (pair: NativeSpreadPositionPair) => void; onExpired: () => void;
+  onPrefillClose: (pair: NativeSpreadPositionPair) => void; onExpired: () => void; onRefresh: () => Promise<unknown> | void;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const guard = useDialogGuard();
+  const manualLock = useRef(false);
+  const [manualPending, setManualPending] = useState<string | null>(null), [manualError, setManualError] = useState('');
+  const setManual = async (item: NativeUnmatchedPosition, key: string, manual: boolean) => {
+    if (manualLock.current) return;
+    manualLock.current = true;
+    setManualPending(key); setManualError('');
+    try {
+      await api<unknown>('/api/native-spread/manual-position', { body: {
+        venue: item.venue, accountId: item.accountId, venueSymbol: item.venueSymbol, side: item.side, marginMode: item.marginMode, manual,
+      } });
+      if (guard.isAlive()) await onRefresh();
+    } catch (cause) {
+      if (!guard.isAlive()) return;
+      if (cause instanceof ApiError && cause.status === 401) onExpired();
+      else setManualError(errorText(cause));
+    } finally {
+      manualLock.current = false;
+      if (guard.isAlive()) setManualPending(null);
+    }
+  };
   const maxAgeMs = 2 * portfolio.readEveryMs + portfolio.timeoutMs;
   const { accounts, pairs, legs, unmatched, summary } = portfolio;
   const fundingPath = nativeFundingPath(pairs);
@@ -372,8 +393,9 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, stale, now, for
       {unmatched.length ? <>
         <div className="native-subsection-head">
           <h3>未配平单腿敞口</h3>
-          <span>{unmatched.length} 条单边敞口 · 需核对是否手工保留或补齐对冲</span>
+          <span>{summary.unmatchedCount} 条待核 · {summary.manualCount} 条已标记手动 · 待核项需确认是否手工保留或补齐对冲</span>
         </div>
+        {manualError ? <p className="execution-message warning" role="alert">手动持仓标记失败：{manualError}</p> : null}
         <div className="trading-position-scroll">
           <table className="trading-position-table native-table-wide" aria-label="未配平单腿敞口">
             <thead>
@@ -385,11 +407,16 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, stale, now, for
                 <th scope="col">杠杆 / 强平价</th>
                 <th scope="col">敞口名义<small>按结算币种</small></th>
                 <th scope="col">未实现盈亏<small>按结算币种</small></th>
+                <th scope="col">操作</th>
               </tr>
             </thead>
             <tbody>{unmatched.map(item => {
               const modeMismatch = hasOkxMarginMismatch(item.venue, item.accountMode, item.marginMode);
-              return <tr key={`${item.assetClass}:${item.base}:${item.venue}:${item.accountId}:${item.venueSymbol}:${item.side}:${item.marginMode ?? ''}`}>
+              const rowKey = `${item.assetClass}:${item.base}:${item.venue}:${item.accountId}:${item.venueSymbol}:${item.side}:${item.marginMode ?? ''}`;
+              const manualDisabled = item.ruleId ? '自动规则占用的单腿不能标记为手动持仓'
+                : stale ? '执行状态已过期，请等待连接恢复'
+                : manualPending ? '正在提交上一条标记' : undefined;
+              return <tr key={rowKey}>
                 <th scope="row" className="trading-leg-name">
                   <strong>{VENUE_NAMES[item.venue]}</strong>
                   <span>{item.accountId} · {nativeMarginModeLabel(item.marginMode ?? item.accountMode)}{item.updatedAt ? ` · ${time(item.updatedAt)}` : ''}</span>
@@ -405,6 +432,8 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, stale, now, for
                       {item.venueSymbol !== pairDisplayTitle(item.symbol, item.base, item.assetClass) ? <span className="native-tag">{item.venueSymbol}</span> : null}
                       <span className="native-tag warn">{item.quoteCurrency} 结算 · 单边敞口</span>
                       {item.ruleId ? <span className="native-tag accent">规则占用</span> : null}
+                      {item.manual ? <span className="native-tag accent">手动持仓</span> : null}
+                      {item.manualStale ? <span className="native-tag warn">加仓后需重新确认</span> : null}
                       {modeMismatch ? <span className="native-tag warn">模式与配置（{nativeMarginModeLabel(item.accountMode)}）不一致</span> : null}
                     </div>
                   </div>
@@ -429,6 +458,12 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, stale, now, for
                 </td>
                 <td data-label="敞口名义">{moneyWithCurrency(item.notional, item.quoteCurrency)}</td>
                 <td data-label="未实现盈亏" className={polarity(item.unrealizedPnl)}>{moneyWithCurrency(item.unrealizedPnl, item.quoteCurrency, true)}</td>
+                <td data-label="操作" className="native-wide-col">
+                  <button type="button" className="button secondary" disabled={!!manualDisabled} title={manualDisabled}
+                    onClick={() => void setManual(item, rowKey, !item.manual)}>
+                    {manualPending === rowKey ? '提交中…' : item.manual ? '取消标记' : item.manualStale ? '按当前数量重新确认' : '标记为手动'}
+                  </button>
+                </td>
               </tr>;
             })}</tbody>
           </table>
@@ -844,6 +879,7 @@ const emptyPortfolio: NativePortfolioView = {
     pairCount: 0,
     legCount: 0,
     unmatchedCount: 0,
+    manualCount: 0,
     byCurrency: [],
   },
 };
@@ -1017,7 +1053,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       />
     </div></div>
 
-    <PositionsPanel portfolio={portfolio} stale={stale} now={now} formLocked={formLocked || !!form.funding} onPrefillClose={triggerClosePrefill} onExpired={sessionExpired} />
+    <PositionsPanel portfolio={portfolio} stale={stale} now={now} formLocked={formLocked || !!form.funding} onPrefillClose={triggerClosePrefill} onExpired={sessionExpired} onRefresh={refresh} />
     <AssetsPanel portfolio={portfolio} stale={stale} now={now} />
 
     <section className="trading-panel execution-panel"><header className="trading-panel-heading"><h2>自动规则</h2></header>

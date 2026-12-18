@@ -24,6 +24,7 @@ import {
   type AlertGroup,
 } from '../src/service/feishu-alerts.ts';
 import { EVENT_CATEGORIES, createNotifier, describeEvent, type EventRow, type JobSummary } from '../src/service/feishu.ts';
+import { resolveAlertSeverity } from '../src/service/alert-policy.ts';
 import { STATUS_NAMES } from '../src/options/engine.ts';
 import { hedgeText, type Hedge } from '../src/options/hedge.ts';
 import {
@@ -106,6 +107,26 @@ test('事件归类：任务的确认与正常结束按品种，转人工、失�
     assert.equal(describeEvent(row(type, detail, null)), null, type);
   }
   assert.equal(category('four-leg-halted', { by: 'j', reason: 'r' }), 'job-fault');
+});
+
+test('原生跨所零成交的暂时性失败只算进度（P2），有成交、拒单原因不明或非 IOC 撤单仍是 P0', () => {
+  const row: EventRow = { seq: 1, at: 0, type: 'job-finished', json: JSON.stringify({ status: 'failed', reason: 'Variational MUUSDT 盘口 814.35 已越过价格保护界限 814.32，未发送' }), jobId: 'job-1' };
+  const leg = (filled: string) => ({ venue: 'binance', symbol: 'MUUSDT', side: 'long' as const, orderSide: 'sell' as const, plannedBarrels: '3', filledBarrels: filled, plannedQuantity: '3', filledQuantity: filled, averagePrice: null, previewQuote: { bid: '814', ask: '815' } });
+  const native = (endCode: string | null, filled = '0', market: JobSummary['market'] = 'native') => (): JobSummary => ({
+    id: 'job-1', preset: 'cross-exchange', action: 'close', status: 'failed', reason: null, market, endCode,
+    legs: [leg(filled), { ...leg('0'), venue: 'variational', side: 'short', orderSide: 'buy' }],
+  });
+  for (const code of ['price_moved', 'lead_unfilled', 'native_price_rejected', 'native_quote', 'native_pre_send', 'native_budget']) {
+    const message = describeEvent(row, native(code))!;
+    assert.equal(message.category, 'job-native', code);
+    assert.match(message.text, /^【原生跨所任务零成交结束】MUUSDT 平仓/, code);
+    assert.equal(resolveAlertSeverity(message.text, message.category), 'P2', code);
+  }
+  for (const [code, filled, market] of [[null, '0', 'native'], ['native_non_ioc', '0', 'native'], ['native_not_created', '0', 'native'], ['price_moved', '1', 'native'], ['price_moved', '0', 'oil']] as const) {
+    const message = describeEvent(row, native(code, filled, market))!;
+    assert.equal(message.category, 'job-fault', `${code} ${filled} ${market}`);
+    assert.equal(resolveAlertSeverity(message.text, message.category), 'P0', `${code} ${filled} ${market}`);
+  }
 });
 
 test('设置库：默认全开；关闭后立即生效并在重开后保留；同值不重写；非法请求被拒；只列出已接入模块的分组', () => {

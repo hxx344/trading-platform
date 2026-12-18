@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
@@ -11,16 +12,17 @@ import { oilHttp } from '../src/oil/module-http.ts';
 import { optionsHttp, type OptionsHttpViews } from '../src/options/module-http.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { registerModuleHttp } from '../src/service/module-routes.ts';
-import { createHarness, SESSION } from './harness.ts';
+import { SIM_ACCOUNTS } from '../src/simulation.ts';
+import { bindAccounts, createHarness, SESSION } from './harness.ts';
 
 const testPrefix = '/api/test-trading-module';
 
-async function withTradingHttp(mount: (executor: ReturnType<typeof createHarness>['ex']) => ModuleHttp[],
+async function withTradingHttp(mount: (executor: ReturnType<typeof createHarness>['ex'], harness: ReturnType<typeof createHarness>) => ModuleHttp[],
   run: (base: string, cookie: string, readToken: string) => Promise<void>) {
   const h = createHarness({ nativeSpread: true });
   const readTokens = createReadTokens({ dir: h.dir, log: () => {} });
   const readToken = readTokens.generate({ name: 'ro', scopes: ['public', 'system', 'portfolio'] }).token;
-  const modules = registerModuleHttp(mount(h.ex));
+  const modules = registerModuleHttp(mount(h.ex, h));
   const moduleHttp = {
     enabled: modules.enabled,
     // Keep this transport regression runnable alongside the legacy handlers during extraction.
@@ -192,5 +194,61 @@ test('静态交易路由保留未配置的前缀回退与请求体大小限制',
     });
     assert.equal(tooLarge.status, 413);
     assert.deepEqual(JSON.parse(tooLarge.body), { code: 'body_too_large', message: '请求体过大' });
+  });
+});
+
+test('原生手动持仓标记只接受登录会话写入，账户掩码变化与规则占用返回 409', async () => {
+  let harness!: ReturnType<typeof createHarness>;
+  await withTradingHttp((executor, h) => {
+    harness = h;
+    bindAccounts(executor);
+    return [nativeSpreadHttp(executor, {})];
+  }, async (base, cookie, readToken) => {
+    type Leg = { accountId: string; venueSymbol: string; marginMode: string | null; manual: boolean; ruleId: string | null };
+    type State = { portfolio: { unmatched: Leg[]; summary: { unmatchedCount: number; manualCount: number } } };
+    const post = (path: string, body: unknown, headers: Record<string, string> = { ...jsonHeaders, cookie }) =>
+      fetch(base + path, { method: 'POST', headers, body: JSON.stringify(body) });
+    harness.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.03', '98000');
+    const refreshed = await post('/api/native-spread/refresh', {});
+    assert.equal(refreshed.status, 200);
+    const leg = ((await refreshed.json()) as State).portfolio.unmatched[0]!;
+    const path = '/api/native-spread/manual-position';
+    const body = { venue: 'binance', accountId: leg.accountId, venueSymbol: leg.venueSymbol, side: 'long', marginMode: leg.marginMode, manual: true };
+
+    assert.equal((await post(path, body, jsonHeaders)).status, 401);
+    assert.equal((await post(path, body, { cookie, 'content-type': 'application/json' })).status, 403);
+    const readOnly = await post(path, body, { ...jsonHeaders, authorization: `Bearer ${readToken}` });
+    assert.equal(readOnly.status, 403);
+    const changed = await post(path, { ...body, accountId: '***9999' });
+    assert.equal(changed.status, 409);
+    assert.equal(((await changed.json()) as { code: string }).code, 'native_account_changed');
+    assert.equal(harness.store.db.prepare('SELECT COUNT(*) AS n FROM native_manual_positions').get()!.n, 0);
+
+    const marked = await post(path, body);
+    assert.equal(marked.status, 200);
+    const markedText = await marked.text();
+    assert.doesNotMatch(markedText, new RegExp(SIM_ACCOUNTS.binance));
+    const markedState = JSON.parse(markedText) as State;
+    assert.deepEqual([markedState.portfolio.unmatched[0]!.manual, markedState.portfolio.summary.unmatchedCount, markedState.portfolio.summary.manualCount], [true, 0, 1]);
+
+    const cleared = await post(path, { ...body, manual: false });
+    assert.equal(cleared.status, 200);
+    assert.equal(harness.store.db.prepare('SELECT COUNT(*) AS n FROM native_manual_positions').get()!.n, 0);
+
+    // Automatic rules start from flat legs; the leg they then occupy cannot be marked manual.
+    harness.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0');
+    const preview = await harness.ex.nativePreview({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10,
+      automation: { openPercent: '50', closePercent: '0.2', rounds: 1, maxLegUsdt: '1100' } }, SESSION);
+    harness.ex.startNative({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+    harness.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.03', '98000');
+    harness.bybit.setPosition(SIM_ACCOUNTS.bybit, 'BTCUSDT', 'short', '0.01', '99000');
+    const occupied = (await harness.ex.refreshNativePortfolio()) as State;
+    const ruled = occupied.portfolio.unmatched.find(item => item.venueSymbol === 'BTCUSDT')!;
+    assert.ok(ruled.ruleId);
+    assert.equal(ruled.manual, false);
+    const refused = await post(path, body);
+    assert.equal(refused.status, 409);
+    assert.equal(((await refused.json()) as { code: string }).code, 'native_manual');
+    assert.equal(harness.store.db.prepare('SELECT COUNT(*) AS n FROM native_manual_positions').get()!.n, 0);
   });
 });

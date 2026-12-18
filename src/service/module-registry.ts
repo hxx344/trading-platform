@@ -340,7 +340,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
     }, monitorModule),
     fundingRanking: declareExecutorModule('executor', monitor?.perpetual ? { http: 'fundingRanking' } : {}, fundingRanking),
     asset: declareExecutorModule('executor',
-      { http: 'asset', configKey: 'asset', switchKey: 'asset', shell: 'asset' },
+      { http: 'asset', configKey: 'asset', switchKey: 'asset', shell: 'asset', run: when(asset) },
       assetModule(asset && {
         state: asset.state, ledger: asset.ledger, history: asset.history, dailyChanges: asset.dailyChanges,
         withdrawals: asset.withdrawals, cashFlows: asset.cashFlows, period: asset.period, positions: asset.positions, fills: asset.fills,
@@ -352,7 +352,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
         variationalSession: assetSession && {
           view: assetSession.view, update: assetSession.update, refreshNow: assetSession.refreshNow, remove: assetSession.remove,
         },
-      }),
+      }, log),
     ),
     options: declareExecutorModule('executor', {
       http: OPTIONS_HTTP_CONTRACT, configKey: 'options', switchKey: 'options', shell: 'options',

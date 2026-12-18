@@ -873,3 +873,59 @@ test('Bitget 账户文件：账户正忙时拒绝更换与移除；登记失败�
     assert.deepEqual(calls.at(-1), { action: 'register', accountId: USER_ID, credentialVersion: 2 });
   } finally { account.stop(); ctx.cleanup(); }
 });
+
+test('Bitget 目录读取（P1-6）：等待方按自身 signal 竞速并统一抛 VenueError(read-failed)，owner 中止后由等待方续读', async () => {
+  let clock = START;
+  let calls = 0;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const fetchImpl = async (url: string, init?: { signal?: AbortSignal }) => {
+    assert.match(url, /\/api\/v2\/mix\/market\/contracts/);
+    calls++;
+    if (calls === 1) {
+      await new Promise<void>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        firstGate.then(resolve);
+      });
+    }
+    return json({ code: '00000', msg: 'success', requestTime: clock, data: [contractRow({ symbol: 'BTCUSDT' })] });
+  };
+  const market = createBitgetMarket({ fetchImpl: fetchImpl as never, now: () => clock });
+
+  // waiter 中止时立即抛 VenueError('read-failed')，非裸 DOMException；owner 仍完成
+  const ownerAc = new AbortController();
+  const waiterAc = new AbortController();
+  const pOwner = market.catalog(ownerAc.signal);
+  const pWaiter = market.catalog(waiterAc.signal);
+  waiterAc.abort();
+  await assert.rejects(pWaiter, err => err instanceof VenueError && err.kind === 'read-failed');
+  releaseFirst();
+  assert.ok((await pOwner).has('BTCUSDT'));
+  assert.equal(calls, 1);
+
+  // owner 过期重读时中止 -> waiter 重试成功，不抛裸异常
+  clock += 120_000;
+  calls = 0;
+  let releaseSlow!: () => void;
+  const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
+  const fetchImpl2 = async (_url: string, init?: { signal?: AbortSignal }) => {
+    calls++;
+    if (calls === 1) {
+      await new Promise<void>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        slowGate.then(resolve);
+      });
+    }
+    return json({ code: '00000', msg: 'success', requestTime: clock, data: [contractRow({ symbol: 'BTCUSDT' })] });
+  };
+  const market2 = createBitgetMarket({ fetchImpl: fetchImpl2 as never, now: () => clock });
+  const ownerAc2 = new AbortController();
+  const waiterAc2 = new AbortController();
+  const pOwner2 = market2.catalog(ownerAc2.signal);
+  const pWaiter2 = market2.catalog(waiterAc2.signal);
+  ownerAc2.abort();
+  await assert.rejects(pOwner2, err => err instanceof VenueError && err.kind === 'read-failed');
+  assert.ok((await pWaiter2).has('BTCUSDT'));
+  assert.equal(calls, 2);
+  releaseSlow();
+});

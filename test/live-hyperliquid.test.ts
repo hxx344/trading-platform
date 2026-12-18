@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { addressOf } from '../src/core/secp256k1.ts';
-import { VenueError, type OrderRequest } from '../src/connector.ts';
+import { OrderOwnerConflict, VenueError, type OrderRequest } from '../src/connector.ts';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import { exchange } from '../src/live/http.ts';
 import { createHlXyzConnector, createHyperliquidConnector, fromCloid, toCloid } from '../src/live/hyperliquid.ts';
@@ -425,6 +425,14 @@ test('Hyperliquid 撤单：结局一律以查单为准；被拒且仍在挂才�
   assert.equal(gated.venue.count('exchange'), 0);
   await assert.rejects(setup(() => null).connector.cancel(binding(), order(), send()), kind('not-sent'));
   await assert.rejects(setup().connector.cancel(binding(), order({ clientOrderId: 'manual' }), send()), kind('not-sent'));
+
+  // P1-10: cancel 后查单命中他单归属冲突时原样重抛 OrderOwnerConflict，不得降级吞成 uncertain
+  const foreign = setup();
+  foreign.venue.addOrder(9001, { cloid: `0x${'f'.repeat(32)}` }, 'open', '0.5');
+  await assert.rejects(
+    foreign.connector.cancel(binding(), order(), { ...send(), remoteId: '9001' }),
+    error => error instanceof OrderOwnerConflict,
+  );
 });
 
 test('Hyperliquid 账户快照、持仓与资产：先读委托后读持仓，主盘与 io 盘分开读，权益相加', async () => {

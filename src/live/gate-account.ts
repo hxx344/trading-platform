@@ -123,7 +123,7 @@ export async function verifyGateAccount(
       throw new GateAccountDenied('Gate API Key 或 Secret 无法生成有效签名');
     }
     try {
-      return await exchange(fetchImpl, timeoutMs, { url: `${host}${path}`, method: 'GET', headers, allowUnparsed: true }, { signal });
+      return await exchange(fetchImpl, timeoutMs, { url: `${host}${path}`, method: 'GET', headers, idKeys: ['user'], allowUnparsed: true }, { signal });
     } catch {
       throw new Error(`暂时无法向 Gate 核实${what}`);
     }
@@ -133,8 +133,8 @@ export async function verifyGateAccount(
   if (accountReply.status !== 200) {
     const { label } = extractGateError(accountReply);
     const denied = label !== null && Object.hasOwn(GATE_DENIED_LABELS, label) ? GATE_DENIED_LABELS[label] : undefined;
-    if (accountReply.status === 401 || accountReply.status === 403 || (accountReply.status < 500 && accountReply.status !== 429 && denied !== undefined)) {
-      throw new GateAccountDenied(`Gate 拒绝了这组凭据：${denied ?? `HTTP ${accountReply.status}`}`);
+    if (accountReply.status < 500 && accountReply.status !== 429 && denied !== undefined) {
+      throw new GateAccountDenied(`Gate 拒绝了这组凭据：${denied}`);
     }
     throw new Error(`暂时无法向 Gate 核实合约账户（HTTP ${accountReply.status}${label ? `，${label}` : ''}）`);
   }
@@ -171,8 +171,8 @@ export async function verifyGateAccount(
       || (unifiedReply.status === 400 && label !== null && UNIFIED_NOT_OPENED_LABELS.has(label));
     if (!notOpened) {
       const denied = label !== null && Object.hasOwn(GATE_DENIED_LABELS, label) ? GATE_DENIED_LABELS[label] : undefined;
-      if (unifiedReply.status === 401 || unifiedReply.status === 403 || (unifiedReply.status < 500 && unifiedReply.status !== 429 && denied !== undefined)) {
-        throw new GateAccountDenied(`Gate 拒绝了账户模式核验：${denied ?? `HTTP ${unifiedReply.status}`}`);
+      if (unifiedReply.status < 500 && unifiedReply.status !== 429 && denied !== undefined) {
+        throw new GateAccountDenied(`Gate 拒绝了账户模式核验：${denied}`);
       }
       throw new Error(`暂时无法向 Gate 核实统一账户模式（HTTP ${unifiedReply.status}${label ? `，${label}` : ''}）`);
     }

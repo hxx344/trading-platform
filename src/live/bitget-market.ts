@@ -135,11 +135,20 @@ interface Catalog { rows: Map<string, Record<string, unknown>>; receivedAt: numb
 export interface BitgetMarketOptions { fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number; catalogTtlMs?: number }
 export type BitgetMarket = ReturnType<typeof createBitgetMarket>;
 
+function untilAborted<T>(flight: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = (): void => reject(new VenueError('read-failed', 'Bitget 合约目录读取已取消'));
+    if (signal.aborted) return stop();
+    signal.addEventListener('abort', stop, { once: true });
+    flight.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+
 export function createBitgetMarket(options: BitgetMarketOptions = {}) {
   const fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = options.now ?? Date.now, timeoutMs = options.timeoutMs ?? 8_000, catalogTtlMs = options.catalogTtlMs ?? 60_000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 15_000) throw new Error('Bitget 行情单次请求超时须在 100–15000 毫秒之间');
-  let catalog: Catalog | null = null, loading: Promise<Catalog> | null = null;
+  let catalog: Catalog | null = null, flight: { read: Promise<Catalog>; owner: AbortSignal } | null = null;
   const live = new Map<string, { contract: BitgetContract; expiresAt: number }>();
 
   /** 一次公开读取：HTTP 200 且 code 为 00000 才算成功，其余都按读取失败。 */
@@ -172,18 +181,38 @@ export function createBitgetMarket(options: BitgetMarketOptions = {}) {
     return { rows, receivedAt, expiresAt: receivedAt + catalogTtlMs };
   }
 
-  /** 全部 USDT-FUTURES 合约目录，按合约名索引；缓存 catalogTtlMs，并发读取合并成一次。 */
+  /** 全部 USDT-FUTURES 合约目录，按合约名索引；缓存 catalogTtlMs，并发读取合并成一次并竞速调用方 signal。 */
   async function readCatalog(signal: AbortSignal, maxAgeMs = catalogTtlMs): Promise<Catalog> {
-    const time = now();
-    if (catalog && time >= catalog.receivedAt && time - catalog.receivedAt < Math.min(maxAgeMs, catalogTtlMs)) return catalog;
-    if (loading) {
-      // 别人发起的读取被它自己的调用方取消时，这里不跟着失败，自己再读一次。
-      try { return await loading; } catch { signal.throwIfAborted(); }
+    if (signal.aborted) throw new VenueError('read-failed', 'Bitget 合约目录读取已取消');
+    const forced = maxAgeMs <= 0;
+    for (;;) {
+      const joined = flight;
+      if (joined) {
+        try {
+          return await untilAborted(joined.read, signal);
+        } catch (error) {
+          // 别人发起的读取被它自己的调用方取消时，这里不跟着失败，自己再读一次；上游限流/故障直接传播避免惊群。
+          if (joined.owner.aborted && !signal.aborted) continue;
+          throw error;
+        }
+      }
+      const time = now();
+      if (!forced && catalog && time >= catalog.receivedAt && time - catalog.receivedAt < Math.min(maxAgeMs, catalogTtlMs)) return catalog;
+      if (forced) catalog = null;
+      let current!: { read: Promise<Catalog>; owner: AbortSignal };
+      const read = (async () => {
+        try {
+          const loaded = await loadCatalog(signal);
+          catalog = loaded;
+          return loaded;
+        } finally {
+          if (flight === current) flight = null;
+        }
+      })();
+      current = { read, owner: signal };
+      flight = current;
+      return await read;
     }
-    const pending = loadCatalog(signal);
-    loading = pending;
-    try { catalog = await pending; return catalog; }
-    finally { if (loading === pending) loading = null; }
   }
 
   async function spec(symbol: string, signal: AbortSignal, maxAgeMs = catalogTtlMs): Promise<BitgetSpec> {

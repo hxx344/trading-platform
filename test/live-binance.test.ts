@@ -443,3 +443,21 @@ test('Binance 连接器：只挂单发 GTX、回报按 GTX 核对；会立即成
   await assert.rejects(connector.place(binding(), order({ type: 'market', limitPrice: null, timeInForce: 'gtx' }), send()), kind('not-sent'));
   assert.equal(venue.count('POST /fapi/v1/order'), posts);
 });
+
+test('Binance 连接器（P1-8）：开启 allowMultiplierCrypto 时可正常读取 1000* 倍数合约盘口', async () => {
+  const venue = new FakeBinance();
+  const connector = createBinanceConnector({
+    credentials: () => ({ apiKey: KEY, apiSecret: SECRET }),
+    fetchImpl: async (url, init) => {
+      if (String(url).includes('/fapi/v1/depth') && String(url).includes('symbol=1000PEPEUSDT')) {
+        return json({ E: venue.clock, T: venue.clock, bids: [['0.0101', '500']], asks: [['0.0102', '500']] });
+      }
+      return venue.fetch(url, init);
+    },
+    now: () => venue.clock,
+    nativeSpreads: true,
+    allowMultiplierCrypto: true,
+  });
+  const q = await connector.quote('1000PEPEUSDT', { signal: signal() });
+  assert.deepEqual([q.symbol, q.bid, q.ask], ['1000PEPEUSDT', '0.0101', '0.0102']);
+});

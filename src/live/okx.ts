@@ -103,7 +103,7 @@ function classify(reply: HttpReply): Failure | null {
   const code = typeof data?.code === 'string' && /^\d{1,8}$/.test(data.code) ? data.code : undefined;
   if (reply.status >= 200 && reply.status < 300 && code === '0') return null;
   const row = Array.isArray(data?.data) && data.data.length === 1 && isRecord(data.data[0]) ? data.data[0] : null;
-  const inner = (code === '1' || code === '2') && typeof row?.sCode === 'string' && /^\d{1,8}$/.test(row.sCode) && row.sCode !== '0' ? row.sCode : undefined;
+  const inner = code === '1' && typeof row?.sCode === 'string' && /^\d{1,8}$/.test(row.sCode) && row.sCode !== '0' ? row.sCode : undefined;
   const effective = inner ?? code, text = inner ? row?.sMsg : data?.msg;
   const message = `OKX HTTP ${reply.status}${effective === undefined ? '' : ` 错误码 ${effective}`}${typeof text === 'string' && text ? `：${text.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 120)}` : ''}`;
   if (reply.status >= 500 || effective === undefined) return { kind: 'unknown', message };
@@ -111,14 +111,14 @@ function classify(reply: HttpReply): Failure | null {
   if (effective === NOT_FOUND_CODE) return { kind: 'not-found', message };
   return { kind: KNOWN_REJECTIONS.has(effective) ? 'rejected' : 'unknown', message, code: effective };
 }
-function isPriceRefusal(data: unknown, clOrdId: unknown): boolean {
-  if (!isRecord(data) || !Object.entries(data).every(([key, value]) =>
+function isWriteRefusal(data: unknown, expectedCode: string | undefined, clOrdId: unknown): boolean {
+  if (!expectedCode || !isRecord(data) || !Object.entries(data).every(([key, value]) =>
     key === 'data' || (['code', 'msg', 'inTime', 'outTime'].includes(key) && typeof value === 'string'))) return false;
   const rows = data.data;
-  if (data.code === '51006') return rows == null || (Array.isArray(rows) && rows.length === 0);
-  // 单笔全拒为 code=1。部分成功、非本单或同时返回受理编号的结果均需查原单。
+  if (data.code === expectedCode) return rows == null || (Array.isArray(rows) && rows.length === 0);
+  // 单笔全拒为 code=1。部分成功（code=2）、非本单或同时返回受理编号的结果均需查原单。
   if (data.code !== '1' || !Array.isArray(rows) || rows.length !== 1 || !isRecord(rows[0])) return false;
-  return rows[0].sCode === '51006' && Object.entries(rows[0]).every(([key, value]) =>
+  return rows[0].sCode === expectedCode && Object.entries(rows[0]).every(([key, value]) =>
     (key === 'clOrdId' && (value === '' || value === clOrdId)) || (key === 'ordId' && value === '')
     || (['sCode', 'sMsg', 'tag', 'ts', 'subCode'].includes(key) && typeof value === 'string'));
 }
@@ -209,7 +209,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
    * Signed request answering the data array; null when a read is answered "no such order" (51603). A timestamp refusal
    * (50102) proves the request did not execute, so it is sent once more after a clock sync; beforeSend runs again then.
    */
-  async function signed(binding: AccountBinding, method: 'GET' | 'POST', path: string, params: Record<string, unknown>, { signal, beforeSend }: { signal: AbortSignal; beforeSend?: () => void }): Promise<unknown[] | null> {
+  async function signed(binding: AccountBinding, method: 'GET' | 'POST', path: string, params: Record<string, unknown>, { signal, beforeSend, expectedClOrdId }: { signal: AbortSignal; beforeSend?: () => void; expectedClOrdId?: string }): Promise<unknown[] | null> {
     const mutation = method === 'POST';
     const credentials = { ...credentialsOf(binding, mutation) };
     const checkSigner = () => {
@@ -251,16 +251,24 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
         try { return list(record(reply.data, '应答').data, '应答数据'); }
         catch (error) { throw new VenueError(mutation ? 'uncertain' : 'read-failed', `OKX 应答无法使用：${describe(error)}`); }
       }
+      const clOrdId = expectedClOrdId ?? params.clOrdId;
       if (failure.kind === 'timestamp' && attempt === 0) {
+        if (mutation && !isWriteRefusal(reply.data, TIMESTAMP_CODE, clOrdId)) {
+          throw new VenueError('uncertain', 'OKX 时间戳拒单回报与委托信息冲突');
+        }
         try { await syncClock(signal); } catch (error) { throw new VenueError(mutation ? 'rejected' : 'read-failed', `${failure.message}；时钟同步失败：${describe(error)}`); }
         continue;
       }
       if (failure.kind === 'not-found' && !mutation) return null;
-      if (mutation && path === '/api/v5/trade/order' && failure.kind === 'rejected' && failure.code === '51006') {
-        if (!isPriceRefusal(reply.data, params.clOrdId)) throw new VenueError('uncertain', 'OKX 价格拒单回报与委托信息冲突');
-        throw new VenueError('rejected', failure.message, { reasonCode: 'price_moved' });
+      if (mutation && (failure.kind === 'rejected' || failure.kind === 'timestamp')) {
+        const expectedCode = failure.kind === 'timestamp' ? TIMESTAMP_CODE : failure.code;
+        if (!isWriteRefusal(reply.data, expectedCode, clOrdId)) {
+          throw new VenueError('uncertain', 'OKX 拒单回报与委托信息冲突');
+        }
+        const priceMoved = path === '/api/v5/trade/order' && failure.kind === 'rejected' && failure.code === '51006';
+        throw new VenueError('rejected', failure.message, priceMoved ? { reasonCode: 'price_moved' } : undefined);
       }
-      throw new VenueError(mutation ? (failure.kind === 'rejected' || failure.kind === 'timestamp' ? 'rejected' : 'uncertain') : 'read-failed', failure.message);
+      throw new VenueError(mutation ? 'uncertain' : 'read-failed', failure.message);
     }
   }
   const rows = async (binding: AccountBinding, path: string, params: Record<string, string>, signal: AbortSignal): Promise<unknown[]> => {
@@ -458,8 +466,10 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       return { ...instrument };
     }),
 
-    quote: (symbol: string, { signal }: CallOptions) => reading(async () =>
-      (await import('./public-books.ts')).readPublicBook('okx', symbol, signal, fetchImpl, now, timeoutMs)),
+    quote: (symbol: string, { signal }: CallOptions) => reading(async () => {
+      if (!canOrder(symbol)) throw new VenueError('read-failed', `${symbol} 不在 OKX 可读合约内`);
+      return (await import('./public-books.ts')).readPublicBook('okx', symbol, signal, fetchImpl, now, timeoutMs);
+    }),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal, refreshMode }: CallOptions & { refreshMode?: boolean }) => reading(async (): Promise<AccountSnapshot> => {
       if (symbols.length === 0 || symbols.some(symbol => !canOrder(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
@@ -538,7 +548,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       const instId = resolveInstId(request.symbol);
       if (!instId || !clOrdId) throw new VenueError('not-sent', 'OKX 撤单未发送：合约或客户订单号无效');
       const target = remoteId == null ? { clOrdId } : { ordId: remoteId };
-      const canceledId = ackOf(await signed(binding, 'POST', '/api/v5/trade/cancel-order', { instId, ...target }, { signal, beforeSend }), clOrdId, '撤单', remoteId);
+      const canceledId = ackOf(await signed(binding, 'POST', '/api/v5/trade/cancel-order', { instId, ...target }, { signal, beforeSend, expectedClOrdId: clOrdId }), clOrdId, '撤单', remoteId);
       // The cancel answers only an acknowledgement; without a readable order the outcome stays open and is read again later.
       let row: unknown;
       try { row = await findOrder(binding, request, signal, canceledId); } catch (error) { throw new VenueError('uncertain', `OKX 撤单已受理，委托回报读取失败：${describe(error)}`); }

@@ -223,12 +223,12 @@ export function lighterContractOf(venue: LighterVenue, symbol: string, row: Reco
     throw new ShapeError(`${resolved.venueSymbol} 市场编号无效`);
   }
   const fpm = exactIntegerField(row.funding_premium_multiplier);
-  const multiplier = row.multiplier === undefined ? null : exactIntegerField(row.multiplier);
-  const quoteMultiplier = row.quote_multiplier === undefined ? null : exactIntegerField(row.quote_multiplier);
+  const multiplier = row.multiplier === undefined ? undefined : exactIntegerField(row.multiplier);
+  const quoteMultiplier = row.quote_multiplier === undefined ? undefined : exactIntegerField(row.quote_multiplier);
   if (resolved.assetClass === 'crypto') {
     if (fpm !== 100) throw new ShapeError(`${resolved.venueSymbol} 资金费档位不是标准加密永续`);
-    if (multiplier !== null && multiplier !== 1) throw new ShapeError(`${resolved.venueSymbol} 合约乘数不是 1`);
-    if (quoteMultiplier !== null && quoteMultiplier !== 1) throw new ShapeError(`${resolved.venueSymbol} 报价乘数不是 1`);
+    if (multiplier !== undefined && multiplier !== 1) throw new ShapeError(`${resolved.venueSymbol} 合约乘数不是 1`);
+    if (quoteMultiplier !== undefined && quoteMultiplier !== 1) throw new ShapeError(`${resolved.venueSymbol} 报价乘数不是 1`);
   } else {
     if (verifiedEquityBase(venue, resolved.venueSymbol) !== resolved.venueSymbol) {
       throw new ShapeError(`${resolved.venueSymbol} 未通过 ${config.name} 股票/ETF 核验`);

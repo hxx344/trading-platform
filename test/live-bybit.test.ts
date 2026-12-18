@@ -413,3 +413,12 @@ test('Bybit 连接器 #12：存在时钟偏移时，strategyReport 与 listStrat
   const endedCall = venue.calls.filter(call => call.path === '/v5/strategy/list' && call.params.get('status') === '3').at(-1)!;
   assert.deepEqual([endedCall.params.get('beginTimeE0'), endedCall.params.get('endTimeE0')], [String(Math.floor((NOW - 25_000) / 1000) - 1), String(Math.ceil((NOW - 20_000) / 1000))]);
 });
+
+test('Bybit 连接器（P1-8）：交叉盘口统一抛 VenueError(read-failed) 而非 ContractError(502)', async () => {
+  const { venue, connector } = setup();
+  venue.script('GET /v5/market/orderbook', () => ok({ s: 'CLUSDT', b: [['70.20', '5']], a: [['70.10', '5']], ts: venue.clock }));
+  await assert.rejects(
+    connector.quote('CLUSDT', { signal: signal() }),
+    (error: unknown) => error instanceof VenueError && error.kind === 'read-failed' && !(error instanceof ContractError),
+  );
+});

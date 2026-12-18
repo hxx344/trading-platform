@@ -90,9 +90,12 @@ test('Bybit 盈亏读取：持仓带均价、标记价与浮盈亏；交易日�
   }
   venue.script('GET /v5/account/transaction-log', () => fy.ok({ list: [logRow()], nextPageCursor: 'loop' }), () => fy.ok({ list: [logRow()], nextPageCursor: 'loop' }));
   await assert.rejects(connector.ledger!(fy.binding(), 'CLUSDT', { from: to - 10_000, to }, { signal: fy.signal() }), fy.kind('read-failed'));
-  // An empty page that still carries a new cursor goes on to the next page; only a repeated cursor fails.
-  venue.script('GET /v5/account/transaction-log', () => fy.ok({ list: [], nextPageCursor: 'p2' }), () => fy.ok({ list: [logRow()], nextPageCursor: '' }));
-  assert.deepEqual((await connector.ledger!(fy.binding(), 'CLUSDT', { from: to - 10_000, to }, { signal: fy.signal() })).map(entry => entry.id), ['592324_XRPUSDT_161440249321:funding']);
+  // P1-7: 空页带游标、满 50 条缺游标均拒绝（对齐 pages()，防止静默截断）
+  venue.script('GET /v5/account/transaction-log', () => fy.ok({ list: [], nextPageCursor: 'p2' }));
+  await assert.rejects(connector.ledger!(fy.binding(), 'CLUSDT', { from: to - 10_000, to }, { signal: fy.signal() }), fy.kind('read-failed'));
+  const fullPage = Array.from({ length: 50 }, (_, i) => logRow({ id: `full-${i}`, transactionTime: String(to - 1000 - i) }));
+  venue.script('GET /v5/account/transaction-log', () => fy.ok({ list: fullPage }));
+  await assert.rejects(connector.ledger!(fy.binding(), 'CLUSDT', { from: to - 10_000, to }, { signal: fy.signal() }), fy.kind('read-failed'));
 });
 
 // ---- the store, against scripted connectors ----

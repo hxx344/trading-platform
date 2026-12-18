@@ -840,9 +840,23 @@ test('Gate 下单应答分类：400/422 明确拒单标签为 rejected；429/5xx
   clock += 1_000;
   await connector.preflight!(binding(), { signal: signal() });
   assert.equal(connector.available?.(), true);
+
+  // P0-3：非 GATE_DENIED_LABELS 的 401/403、WAF HTML 403、401 REQUEST_EXPIRED 不得锁死账户
   postAction = async () => jsonReply(401, { label: 'IOC_NOT_FILL', id: '123', left: 12 });
   await assert.rejects(connector.place(binding(), orderReq(), { signal: signal(), beforeSend: () => undefined, ackOnly: true }), kind('uncertain'));
-  assert.equal(connector.available?.(), false);
+  assert.equal(connector.available?.(), true);
+
+  postAction = async () => textReply(403, '<html>Access Denied by WAF</html>');
+  await assert.rejects(connector.place(binding(), orderReq(), { signal: signal(), beforeSend: () => undefined, ackOnly: true }), kind('uncertain'));
+  assert.equal(connector.available?.(), true);
+
+  postAction = async () => jsonReply(403, { label: 'UNKNOWN_WAF_LABEL', message: 'blocked' });
+  await assert.rejects(connector.place(binding(), orderReq(), { signal: signal(), beforeSend: () => undefined, ackOnly: true }), kind('uncertain'));
+  assert.equal(connector.available?.(), true);
+
+  postAction = async () => jsonReply(401, { label: 'REQUEST_EXPIRED', message: 'ts expired' });
+  await assert.rejects(connector.place(binding(), orderReq(), { signal: signal(), beforeSend: () => undefined, ackOnly: true }), kind('rejected'));
+  assert.equal(connector.available?.(), true);
 });
 
 test('Gate 查单与多页成交核对：404 ORDER_NOT_FOUND 返回 null，满页多读一页确认结束，L093 张数不一致报 read-failed', async () => {
@@ -1216,6 +1230,19 @@ test('Gate 凭据核对（verifyGateAccount）：经典单向与 404 放行；�
     verifyGateAccount(baseKey, signal(), { fetchImpl, now: () => NOW }),
     err => err instanceof Error && !(err instanceof GateAccountDenied) && /^暂时无法/.test(err.message) && !err.message.includes(SECRET),
   );
+
+  // P0-3：无 label 的 HTML 403、未知 label 403 与 401 REQUEST_EXPIRED 均为暂时失败，非 GateAccountDenied
+  for (const reply of [
+    () => textReply(403, '<html>WAF 403</html>'),
+    () => jsonReply(403, { label: 'UNKNOWN_WAF', message: 'blocked' }),
+    () => jsonReply(401, { label: 'REQUEST_EXPIRED', message: 'expired' }),
+  ]) {
+    accountReply = reply;
+    await assert.rejects(
+      verifyGateAccount(baseKey, signal(), { fetchImpl, now: () => NOW }),
+      err => err instanceof Error && !(err instanceof GateAccountDenied) && /^暂时无法/.test(err.message),
+    );
+  }
 });
 
 test('Gate 账户存储：reserved 互斥（apiKey 预检、afterVerify 复检、运行时停用）、L207 外部删除吊销与原子写盘', async () => {
@@ -1343,4 +1370,86 @@ test('Gate preflight：UID 不符或账户被拒抛 PreflightError', async () =>
     connector.preflight!(binding(), { signal: signal() }),
     err => err instanceof PreflightError && /不一致/.test(err.message),
   );
+});
+
+test('Gate 回归（P1-2/P1-4/P1-5/P1-6）：逐仓零值不遮蔽权益/保证金、有效期 >=70s、64 位整数 ID 保真、目录强刷不回落旧乘数与 signal 竞速', async () => {
+  // P1-4：GATE_REQUEST_VALIDITY_MS 须覆盖 Gate ±60s 时间窗（>=70s）
+  assert.ok(GATE_REQUEST_VALIDITY_MS >= 70_000);
+
+  // §一 P1-2：经典逐仓 cross_initial_margin/cross_maintenance_margin="0" 不遮蔽 wallet+upnl 与 position_margin+order_margin
+  const isolatedUid = '9007199254740995';
+  const bigOrderId = '9007199254740993';
+  const bigBookId = '9007199254740999';
+  let maintField = '';
+  const fetchImpl: FetchLike = async url => {
+    if (url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/contracts`) return jsonReply(200, [btcRow()]);
+    if (url.startsWith(`${GATE_HOST}${GATE_FUTURES_PREFIX}/order_book?`)) {
+      return textReply(200, `{"id":${bigBookId},"current":1775000000.5,"bids":[{"p":"65000","s":5}],"asks":[{"p":"65001","s":5}]}`);
+    }
+    if (url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/accounts`) {
+      return textReply(
+        200,
+        `{"user":${isolatedUid},"in_dual_mode":false,"total":"1000","unrealised_pnl":"50","available":"200","cross_margin_balance":"100","cross_initial_margin":"0","cross_maintenance_margin":"0"${maintField},"position_margin":"700","order_margin":"100"}`,
+      );
+    }
+    if (url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/orders` || url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/orders/${bigOrderId}`) {
+      const encoded = encodeGateClientOrderId('pa1-0123456789abcdef01234567-0');
+      return textReply(
+        200,
+        `{"id":${bigOrderId},"contract":"BTC_USDT","size":25,"left":0,"price":"65000.5","tif":"ioc","is_reduce_only":false,"status":"finished","finish_as":"filled","create_time":1775000000,"finish_time":1775000001,"text":"${encoded}"}`,
+      );
+    }
+    if (url.startsWith(`${GATE_HOST}${GATE_FUTURES_PREFIX}/my_trades?`)) {
+      return textReply(
+        200,
+        `[{"id":9007199254741001,"order_id":${bigOrderId},"contract":"BTC_USDT","size":25,"price":"65000.2","text":"${encodeGateClientOrderId('pa1-0123456789abcdef01234567-0')}"}]`,
+      );
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  const isoBinding = { ...binding(), accountId: isolatedUid };
+  const isoCreds = { ...creds(), userId: isolatedUid };
+  const connector = createGateConnector({ credentials: () => isoCreds, fetchImpl, now: () => NOW });
+
+  // P1-2: 逐仓下 equity=wallet+upnl(1050), initialMargin=max(0, 700+100)=800, maintMargin=null（不被 cross 0 遮蔽）
+  const bal1 = await connector.accountBalance!(isoBinding, { signal: signal() });
+  assert.deepEqual([bal1.accountId, bal1.equity, bal1.initialMargin, bal1.maintMargin], [isolatedUid, '1050', '800', null]);
+  maintField = ',"maintenance_margin":"45"';
+  const bal2 = await connector.accountBalance!(isoBinding, { signal: signal() });
+  assert.equal(bal2.maintMargin, '45');
+
+  // P1-5: 64 位整数 order id / order_id / user / order_book.id 全程保真
+  const quote = await connector.quote('BTCUSDT', { signal: signal() });
+  assert.equal(quote.bid, '65000');
+  const placed = await connector.place(isoBinding, orderReq(), { signal: signal(), beforeSend: () => undefined });
+  assert.equal(placed.remoteId, bigOrderId);
+  const queried = await connector.query(isoBinding, orderReq(), { signal: signal(), remoteId: bigOrderId });
+  assert.deepEqual([queried?.remoteId, queried?.averagePrice, queried?.status], [bigOrderId, '65000.2', 'filled']);
+
+  // P1-6: gate-market 强刷（maxAgeMs=0）失败禁止回落旧乘数，且并发调用按自身 signal 竞速
+  let clock = NOW;
+  let catalogCall = 0;
+  let releaseSecond!: () => void;
+  const secondGate = new Promise<void>(resolve => { releaseSecond = resolve; });
+  const marketFetch: FetchLike = async url => {
+    if (url !== `${GATE_HOST}${GATE_FUTURES_PREFIX}/contracts`) throw new Error(`unexpected ${url}`);
+    catalogCall++;
+    if (catalogCall === 1) return jsonReply(200, [btcRow({ quanto_multiplier: '0.0001' })]);
+    if (catalogCall === 2) return textReply(503, 'down');
+    await secondGate;
+    return jsonReply(200, [btcRow({ quanto_multiplier: '0.0002' })]);
+  };
+  const market = createGateMarket({ fetchImpl: marketFetch, now: () => clock });
+  assert.equal((await market.spec('BTCUSDT', signal())).contractSize, '0.0001');
+  // 强刷失败：绝不回退旧乘数 0.0001
+  await assert.rejects(market.spec('BTCUSDT', signal(), 0), kind('read-failed'));
+  // 并发读目录：owner 未结束时，waiter 自身 signal 取消立即返回 VenueError('read-failed')（非裸 DOMException）
+  const ownerAc = new AbortController();
+  const waiterAc = new AbortController();
+  const pOwner = market.spec('BTCUSDT', ownerAc.signal, 0);
+  const pWaiter = market.spec('BTCUSDT', waiterAc.signal, 0);
+  waiterAc.abort();
+  await assert.rejects(pWaiter, err => err instanceof VenueError && err.kind === 'read-failed');
+  releaseSecond();
+  assert.equal((await pOwner).contractSize, '0.0002');
 });

@@ -1058,3 +1058,165 @@ test('查单异常结构拒判查无、成交游标循环拒信，以及方向/�
     error => error instanceof VenueError && error.kind === 'read-failed' && /方向与请求不一致/.test(error.message),
   );
 });
+
+test('Lighter 回归（P0-1/P1-14/P1-15/P1-16）：64 位 bid_id/ask_id 成交核对、sendTx 白名单拒单、查重截断与乘数严格校验', async () => {
+  const req: OrderRequest = {
+    clientOrderId: 'pa1-ffffffffffffffffffffffff-0',
+    symbol: 'BTCUSDT',
+    side: 'buy',
+    positionSide: 'long',
+    quantity: '0.5',
+    type: 'limit',
+    limitPrice: '80000.5',
+    timeInForce: 'ioc',
+    reduceOnly: false,
+  };
+  const coi = clientOrderIndexOf(req.clientOrderId);
+  const bigOrderId = '9007199254740993';
+  const bigTradeId = '9007199254740997';
+  const rawJson = (text: string, status = 200) => new Response(text, { status, headers: { 'content-type': 'application/json' } });
+
+  // P0-1: 真实 Lighter /api/v1/trades 返回 64 位整数 bid_id/ask_id + trade_id + bid_client_id，经 http.ts 保真匹配
+  let tradesBody = `{"code":200,"trades":[{"trade_id":${bigTradeId},"bid_id":${bigOrderId},"bid_id_str":"${bigOrderId}","bid_client_id":${coi},"size":"0.5","price":"80000.1"}]}`;
+  let orderExtra = '';
+  let orderNextCursor = '';
+  let duplicateOrder = false;
+  const p0Connector = createLighterConnector({
+    venue: 'lighter',
+    credentials: () => keyOf('lighter'),
+    now: () => NOW_MS,
+    signerFactory: async cfg => createStubSigner(cfg),
+    signerProblem: () => null,
+    fetchImpl: async url => {
+      if (url.includes('/orderBookDetails')) return jsonResponse(sampleOrderBookDetails('lighter'));
+      if (url.includes('/accountOrders?')) {
+        const row = `{"order_index":${bigOrderId},"client_order_index":${coi},"market_index":1,"owner_account_index":123456,"is_ask":false,"initial_base_amount":"0.5","filled_base_amount":"0.5","remaining_base_amount":"0","reduce_only":false,"type":"market","time_in_force":"immediate-or-cancel","price":"80000.50","status":"filled","timestamp":${NOW_MS}${orderExtra}}`;
+        const rows = duplicateOrder ? `${row},${row}` : row;
+        return rawJson(`{"code":200,"orders":[${rows}]${orderNextCursor}}`);
+      }
+      if (url.includes('/trades')) return rawJson(tradesBody);
+      return jsonResponse({}, 404);
+    },
+  });
+  const okReport = await p0Connector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) });
+  assert.deepEqual([okReport?.remoteId, okReport?.filledQuantity, okReport?.averagePrice, okReport?.status], [lighterRemoteIdOf(coi), '0.5', '80000.1', 'filled']);
+
+  // P0-1 冲突路径：bid_client_id 与原 clientOrderIndex 不符 -> read-failed
+  tradesBody = `{"code":200,"trades":[{"trade_id":${bigTradeId},"bid_id":${bigOrderId},"bid_client_id":${coi + 1},"size":"0.5","price":"80000.1"}]}`;
+  await assert.rejects(
+    () => p0Connector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) }),
+    err => err instanceof VenueError && err.kind === 'read-failed' && /客户订单序号/.test(err.message),
+  );
+  // P0-1 冲突路径：bid_id_str 与 bid_id 不一致 -> read-failed
+  tradesBody = `{"code":200,"trades":[{"trade_id":${bigTradeId},"bid_id":${bigOrderId},"bid_id_str":"9007199254740994","size":"0.5","price":"80000.1"}]}`;
+  await assert.rejects(
+    () => p0Connector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) }),
+    err => err instanceof VenueError && err.kind === 'read-failed' && /编号字段不一致/.test(err.message),
+  );
+  tradesBody = `{"code":200,"trades":[{"trade_id":${bigTradeId},"bid_id":${bigOrderId},"size":"0.5","price":"80000.1"}]}`;
+
+  // P1-15: findRawOrder 重复 client_order_index / next_cursor 截断，以及 query() reduce_only/type/TIF/limitPrice 不一致 -> read-failed
+  duplicateOrder = true;
+  await assert.rejects(() => p0Connector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) }), err => err instanceof VenueError && err.kind === 'read-failed');
+  duplicateOrder = false;
+  orderNextCursor = ',"next_cursor":"more-orders"';
+  await assert.rejects(() => p0Connector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) }), err => err instanceof VenueError && err.kind === 'read-failed');
+  orderNextCursor = '';
+  for (const badField of [',"reduce_only":true', ',"type":"limit"', ',"time_in_force":"good-till-time"', ',"price":"81000.00"']) {
+    orderExtra = badField;
+    await assert.rejects(
+      () => p0Connector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) }),
+      err => err instanceof VenueError && err.kind === 'read-failed',
+      badField,
+    );
+  }
+  orderExtra = '';
+
+  // P1-14: sendTx 仅白名单 pre-exec 码且无 tx_hash 判 rejected；23000 限流 / 未知码 / 非 JSON 400 / 带 tx_hash 均归 uncertain
+  let sendTxReply: () => Response = () => jsonResponse({ code: 23000, message: 'rate limit' }, 200);
+  const placeConnector = createLighterConnector({
+    venue: 'lighter',
+    credentials: () => keyOf('lighter'),
+    now: () => NOW_MS,
+    signerFactory: async cfg => createStubSigner(cfg),
+    signerProblem: () => null,
+    fetchImpl: async url => {
+      if (url.includes('/orderBookDetails')) return jsonResponse(sampleOrderBookDetails('lighter'));
+      if (url.includes('/nextNonce')) return jsonResponse({ code: 200, nonce: 1 });
+      if (url.includes('/sendTx')) return sendTxReply();
+      return jsonResponse({}, 404);
+    },
+  });
+  for (const [label, reply] of [
+    ['23000 限流', () => jsonResponse({ code: 23000, message: 'too many requests' }, 200)],
+    ['未知码 30000', () => jsonResponse({ code: 30000, message: 'internal' }, 400)],
+    ['非 JSON 400', () => new Response('Bad Request', { status: 400 })],
+    ['带 tx_hash 的 21706', () => jsonResponse({ code: 21706, tx_hash: '0xabc', message: 'rejected?' }, 400)],
+  ] as const) {
+    sendTxReply = reply;
+    await assert.rejects(
+      () => placeConnector.place(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000), beforeSend: () => undefined }),
+      err => err instanceof VenueError && err.kind === 'uncertain',
+      label,
+    );
+  }
+  sendTxReply = () => jsonResponse({ code: 21706, message: 'insufficient margin' }, 400);
+  await assert.rejects(
+    () => placeConnector.place(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000), beforeSend: () => undefined }),
+    err => err instanceof VenueError && err.kind === 'rejected',
+  );
+
+  // P1-15: account() 跨市场同 client_order_index 均保留；同市场重号或带 next_cursor 报 read-failed
+  let activeOrdersForMarket: (marketId: number) => Record<string, unknown> = (marketId: number) => ({ code: 200, orders: [{ client_order_index: coi, market_index: marketId }] });
+  let acctPositions: unknown[] = [];
+  const acctConnector = createLighterConnector({
+    venue: 'lighter',
+    credentials: () => keyOf('lighter'),
+    now: () => NOW_MS,
+    signerFactory: async cfg => createStubSigner(cfg),
+    signerProblem: () => null,
+    fetchImpl: async url => {
+      if (url.includes('/orderBookDetails')) return jsonResponse(sampleOrderBookDetails('lighter'));
+      if (url.includes('/accountActiveOrders')) {
+        const mid = Number(new URL(url).searchParams.get('market_id'));
+        return jsonResponse(activeOrdersForMarket(mid));
+      }
+      if (url.includes('/account?by=index')) {
+        return jsonResponse({ code: 200, accounts: [{ account_index: 123456, positions: acctPositions }] });
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+  const snap = await acctConnector.account(bindingOf('lighter'), ['BTCUSDT', 'AAPLUSDT'], { signal: AbortSignal.timeout(5_000) });
+  assert.equal(snap.openOrders.length, 2);
+  assert.deepEqual(snap.openOrders.map(o => o.symbol).sort(), ['AAPLUSDT', 'BTCUSDT']);
+
+  activeOrdersForMarket = (mid) => ({ code: 200, orders: [{ order_id: '1', market_index: mid }], next_cursor: 'page2' } as never);
+  await assert.rejects(() => acctConnector.account(bindingOf('lighter'), ['BTCUSDT'], { signal: AbortSignal.timeout(5_000) }), err => err instanceof VenueError && err.kind === 'read-failed');
+
+  activeOrdersForMarket = (mid) => ({ code: 200, orders: [{ order_id: '1', market_index: mid }, { order_id: '1', market_index: mid }] });
+  await assert.rejects(() => acctConnector.account(bindingOf('lighter'), ['BTCUSDT'], { signal: AbortSignal.timeout(5_000) }), err => err instanceof VenueError && err.kind === 'read-failed');
+
+  activeOrdersForMarket = () => ({ code: 200, orders: [] });
+  acctPositions = [
+    { symbol: 'BTC', position: '1', sign: 1 },
+    { symbol: 'BTC', position: '2', sign: 1 },
+  ];
+  await assert.rejects(() => acctConnector.account(bindingOf('lighter'), ['BTCUSDT'], { signal: AbortSignal.timeout(5_000) }), err => err instanceof VenueError && err.kind === 'read-failed');
+
+  // P1-16: lighter-market 严格拒绝非 undefined 的小数/null/科学计数法乘数
+  for (const badMult of [{ multiplier: '0.001' }, { multiplier: null }, { multiplier: '1e3' }, { quote_multiplier: '10' }, { quote_multiplier: null }]) {
+    const details = sampleOrderBookDetails('lighter');
+    Object.assign(details.order_book_details[0]!, badMult);
+    const badMarket = createLighterMarket({
+      venue: 'lighter',
+      now: () => NOW_MS,
+      fetchImpl: async () => jsonResponse(details),
+    });
+    await assert.rejects(
+      () => badMarket.contract('BTCUSDT', AbortSignal.timeout(5_000)),
+      err => err instanceof Error && /乘数/.test(err.message),
+      JSON.stringify(badMult),
+    );
+  }
+});

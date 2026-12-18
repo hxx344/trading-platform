@@ -93,6 +93,7 @@ function setBounded<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_BOUNDED_
 /** Distinguishes explicit contract-qualification rejections from transient stats/parse failures (L084). */
 class StatsRejectionError extends ShapeError {}
 class MissingOrderFill extends ShapeError {}
+class MissingOrderPrice extends ShapeError {}
 
 const TERMINAL_STATUS: Record<string, OrderStatus> = {
   cleared: 'filled',
@@ -198,6 +199,7 @@ async function lookupKnownOrder(known: VarOrderIdentity, filters: Record<string,
   persistedFill?: OrderLookupOptions['varPersistedFill'], disputed?: string) {
   let lowerBound: VarOrderReport | undefined, increasedTerminal: VarOrderReport | undefined, increaseSource = '', incomplete: unknown, unfinished: unknown;
   let terminal: VarOrderReport | undefined, firstSource = '', remainingPages = TERMINAL_RECHECK_PAGES;
+  let regressedTerminal: VarOrderReport | undefined, regressedSource = '';
   const sources = new Set<string>();
   const beforeRequest = () => {
     if ((terminal || disputed !== undefined) && remainingPages-- <= 0) throw new ShapeError('Variational 原单终态复核已达单轮分页上限');
@@ -227,14 +229,22 @@ async function lookupKnownOrder(known: VarOrderIdentity, filters: Record<string,
       }
       if (found) {
         known = { ...known, ...found.varOrderIdentity, source: known.source };
-        if (increasedTerminal && !damaged && found.terminal && cmp(found.filledQuantity, increasedTerminal.filledQuantity) < 0) {
-          compareTerminals(increasedTerminal, increaseSource, found, source);
+        if (found.terminal) {
+          if (increasedTerminal) compareTerminals(increasedTerminal, increaseSource, found, source);
+          if (terminal) compareTerminals(terminal, firstSource, found, source);
+          if (regressedTerminal && !damaged) compareTerminals(regressedTerminal, regressedSource, found, source);
         }
         const previous = lowerBound ?? persistedFill;
         if (previous) {
           const difference = cmp(found.filledQuantity, previous.filledQuantity);
           if (difference < 0 || (difference === 0 && found.averagePrice !== previous.averagePrice)) {
-            incomplete = new ShapeError('Variational 原号累计成交回退或同量均价冲突');
+            const conflict = new ShapeError('Variational 原号累计成交回退或同量均价冲突');
+            incomplete = conflict;
+            if (found.terminal && !regressedTerminal) {
+              regressedTerminal = found;
+              regressedSource = source;
+            }
+            if (found.terminal || terminal || increasedTerminal || disputed !== undefined) unfinished = conflict;
             if (page.more) continue;
             break;
           }
@@ -253,6 +263,7 @@ async function lookupKnownOrder(known: VarOrderIdentity, filters: Record<string,
           break;
         }
         if (terminal && cmp(found.filledQuantity, terminal.filledQuantity) > 0) compareTerminals(terminal, firstSource, found, source);
+        if (increasedTerminal && cmp(found.filledQuantity, increasedTerminal.filledQuantity) > 0) compareTerminals(increasedTerminal, increaseSource, found, source);
         if (!damaged && !terminal && disputed === undefined) return found;
         if (damaged && !isZero(found.filledQuantity) && !terminal && disputed === undefined) {
           lowerBound = { ...found, status: 'fill-observed', terminal: false };
@@ -349,7 +360,7 @@ function decimalFromUnknown(value: unknown, name: string, sign: 'positive' | 'no
 function reportedOrderAmount(row: Record<string, unknown>, keys: string[], name: string, sign: 'positive' | 'nonnegative'): string | undefined {
   let value: string | undefined;
   for (const key of keys) {
-    if (!Object.hasOwn(row, key)) continue;
+    if (!Object.hasOwn(row, key) || row[key] === undefined) continue;
     const next = decimalFromUnknown(row[key], name, sign);
     if (value !== undefined && next !== value) throw new ShapeError(`Variational ${name}字段不一致`);
     value = next;
@@ -530,7 +541,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     cancelable: false,
   };
 
-  function handleRequestError(error: unknown, creds: VariationalTradingCredentials, mutation: boolean, verb: string): never {
+  function handleRequestError(error: unknown, creds: VariationalTradingCredentials, mutation: boolean, verb: string, callerSignal?: AbortSignal): never {
     const err = error as Partial<VariationalError>;
     if (err?.orderRejected) {
       throw new VenueError('rejected', err.message || `Variational ${verb}被拒绝`,
@@ -541,7 +552,9 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       throw new VenueError(mutation ? 'rejected' : 'read-failed', err.message || 'Variational 会话认证已失效，请更新 token');
     }
     const text = err?.variational && err.message ? err.message : `Variational ${verb}失败：${describe(error)}`;
-    session.report(creds.revision, 'unavailable', text);
+    if (!callerSignal?.aborted) {
+      session.report(creds.revision, 'unavailable', text);
+    }
     const quoteUnavailable = !mutation && verb === '询价' && err?.variational && !err.blocked &&
       (err.httpStatus === undefined || err.httpStatus === 408 || err.httpStatus === 429 || err.httpStatus >= 500);
     throw new VenueError(mutation ? 'uncertain' : 'read-failed', text, quoteUnavailable ? { reasonCode: 'quote_unavailable' } : undefined);
@@ -569,7 +582,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       } catch (error) {
         const err = error as { rejected?: boolean; message?: string; variational?: boolean };
         const text = err?.variational && err.message ? err.message : `Variational 身份读取失败：${describe(error)}`;
-        session.report(creds.revision, err?.rejected ? 'rejected' : 'unavailable', err?.rejected ? '' : text);
+        if (err?.rejected) session.report(creds.revision, 'rejected', '');
+        else if (!signal?.aborted) session.report(creds.revision, 'unavailable', text);
         return fail(mutation ? 'not-sent' : 'read-failed', text);
       }
       session.noteAddress(creds, address);
@@ -706,7 +720,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     } catch (error) {
       const canRetryRwaKind = spec.instrument_type === 'perpetual_rwa_future' && spec.kind !== 'commodity' && isRwaMismatch(error);
       if (!canRetryRwaKind) {
-        return handleRequestError(error, creds, false, '询价');
+        return handleRequestError(error, creds, false, '询价', signal);
       }
       const altKind: 'equity' | 'etf' = spec.kind === 'equity' ? 'etf' : 'equity';
       const altSpec = rwaInstrument(base, altKind);
@@ -715,14 +729,14 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         usedSpec = altSpec;
       } catch (retryError) {
         if (!allowCryptoFallback || !isRwaMismatch(retryError)) {
-          return handleRequestError(retryError, creds, false, '询价');
+          return handleRequestError(retryError, creds, false, '询价', signal);
         }
         const cryptoSpec = cryptoInstrument(base);
         try {
           raw = await sendQuote(cryptoSpec);
           usedSpec = cryptoSpec;
         } catch (cryptoRetryError) {
-          return handleRequestError(cryptoRetryError, creds, false, '询价');
+          return handleRequestError(cryptoRetryError, creds, false, '询价', signal);
         }
       }
     }
@@ -802,14 +816,18 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     return fields;
   }
 
-  function parseOrderRow(rawRow: unknown, symbol: string, base: string, clientOrderId: string, identity: VarOrderIdentity, expectedSide?: 'buy' | 'sell', expectedQuantity?: string, expectedInstrumentType: ExpectedOrderInstrumentType = 'perpetual_future', origin: 'receipt' | 'history' = 'receipt'): VarOrderReport {
-    const row = record(rawRow, 'Variational 委托回报');
+  function verifyOrderIdentityFields(
+    row: Record<string, unknown>,
+    base: string,
+    expectedSide?: 'buy' | 'sell',
+    expectedQuantity?: string,
+    expectedInstrumentType: ExpectedOrderInstrumentType = 'perpetual_future',
+  ): { side: 'buy' | 'sell'; quantity: string; reportedQuantity: string | undefined } {
     const inst = orderInstrument(row);
     if (inst.underlying !== undefined && inst.underlying !== base) throw new ShapeError('Variational 委托回报合约与请求不一致');
     if (!matchesOrderInstrument(inst, expectedInstrumentType, base)) {
       throw new ShapeError('Variational 委托回报合约类型与请求不一致');
     }
-    const remoteId = identity[identity.source]!;
     const side = row.side ?? expectedSide;
     if (side !== 'buy' && side !== 'sell') throw new ShapeError('Variational 委托方向无效');
     if (expectedSide !== undefined && side !== expectedSide) throw new ShapeError('Variational 委托回报方向与请求不一致');
@@ -819,6 +837,13 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     if (expectedQuantity !== undefined && cmp(quantity, expectedQuantity) !== 0) {
       throw new ShapeError('Variational 委托回报数量与请求不一致');
     }
+    return { side, quantity, reportedQuantity };
+  }
+
+  function parseOrderRow(rawRow: unknown, symbol: string, base: string, clientOrderId: string, identity: VarOrderIdentity, expectedSide?: 'buy' | 'sell', expectedQuantity?: string, expectedInstrumentType: ExpectedOrderInstrumentType = 'perpetual_future', origin: 'receipt' | 'history' = 'receipt'): VarOrderReport {
+    const row = record(rawRow, 'Variational 委托回报');
+    const { side, quantity, reportedQuantity } = verifyOrderIdentityFields(row, base, expectedSide, expectedQuantity, expectedInstrumentType);
+    const remoteId = identity[identity.source]!;
     const statusRaw = typeof row.status === 'string' ? row.status.toLowerCase() : null;
     const status = statusRaw && Object.hasOwn(TERMINAL_STATUS, statusRaw) ? TERMINAL_STATUS[statusRaw]
       : statusRaw && Object.hasOwn(WORKING_STATUS, statusRaw) ? WORKING_STATUS[statusRaw] : undefined;
@@ -829,6 +854,11 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     // row (e.g. "Max slippage exceeded") is read as never traded. A send receipt of that shape has no
     // real sample and stays acknowledged until the history lookup; `failed`, `canceled` and `expired`
     // keep requiring an explicit amount (L093/L212).
+    const fillPrice = row.execution_price ?? row.avg_price ?? row.fill_price;
+    if (fillPrice === '') throw new ShapeError('Variational 成交均价无效');
+    if (status === 'rejected' && fillPrice != null && !isZero(decimalFromUnknown(fillPrice, '成交均价', 'nonnegative'))) {
+      throw new ShapeError('Variational 被拒委托与成交均价矛盾');
+    }
     const filledQuantity = cumulative
       ?? (status === 'filled' ? reportedQuantity : statusRaw === 'rejected' && origin === 'history' ? '0' : undefined);
     if (filledQuantity === undefined) throw new MissingOrderFill('Variational 缺少可核对的累计成交数量');
@@ -836,14 +866,14 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     if (status === 'filled' && cmp(filledQuantity, quantity) !== 0) throw new ShapeError('Variational 已成交委托成交数量不足');
     if (status === 'partially-filled' && (isZero(filledQuantity) || cmp(filledQuantity, quantity) === 0)) throw new ShapeError('Variational 部分成交数量与状态矛盾');
     if (status === 'rejected' && !isZero(filledQuantity)) throw new ShapeError('Variational 被拒委托同时回报已成交');
-    const fillPrice = row.execution_price ?? row.avg_price ?? row.fill_price;
-    if (isZero(filledQuantity) && fillPrice != null && fillPrice !== '' && !isZero(decimalFromUnknown(fillPrice, '成交均价', 'nonnegative'))) throw new ShapeError('Variational 零成交与成交均价矛盾');
+    if (isZero(filledQuantity) && fillPrice != null && !isZero(decimalFromUnknown(fillPrice, '成交均价', 'nonnegative'))) throw new ShapeError('Variational 零成交与成交均价矛盾');
     // Real Omni /orders/v2 cleared market rows report qty + price without filled_qty or execution_price.
     const rawPrice = fillPrice ?? row.price;
+    if (!isZero(filledQuantity) && rawPrice === '') throw new ShapeError('Variational 成交均价无效');
     const averagePrice = isZero(filledQuantity)
       ? null
-      : (rawPrice !== undefined && rawPrice !== null && rawPrice !== '' ? optionalPrice(decimalFromUnknown(rawPrice, '成交均价', 'positive'), '成交均价') : null);
-    if (!isZero(filledQuantity) && averagePrice === null) throw new ShapeError('Variational 有成交但没有成交均价');
+      : (rawPrice !== undefined && rawPrice !== null ? optionalPrice(decimalFromUnknown(rawPrice, '成交均价', 'positive'), '成交均价') : null);
+    if (!isZero(filledQuantity) && averagePrice === null) throw new MissingOrderPrice('Variational 有成交但没有成交均价');
     const updatedRaw = row.updated_at ?? row.executed_at ?? row.created_at ?? row.timestamp;
     const updatedAt = updatedRaw !== undefined && updatedRaw !== null ? timestampMs(updatedRaw, '委托更新时间') : now();
     const slippageRejected = statusRaw === 'rejected' && isZero(filledQuantity)
@@ -903,7 +933,14 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     }
   }
 
-  /** A slower overlapping account read cannot authorize a trade after a newer read of the same symbol completed. */
+  /** A slower overlapping account read cannot authorize a trade after a newer read or order send of the same symbol. */
+  function markAccountMutated(binding: AccountBinding, symbol: string): void {
+    const next = ++accountSequence;
+    const key = JSON.stringify([binding.accountId, binding.credentialVersion, symbol]);
+    const group = accountReads.get(key);
+    if (group) group.completed = next;
+  }
+
   async function currentAccount(binding: AccountBinding, symbols: readonly string[], read: (accept: () => void) => Promise<AccountSnapshot>) {
     const sequence = ++accountSequence;
     const keys = [...new Set(symbols)].map(symbol => JSON.stringify([binding.accountId, binding.credentialVersion, symbol]));
@@ -923,21 +960,21 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     }
   }
 
-  async function readOrders(creds: VariationalTradingCredentials, query: URLSearchParams, signal: AbortSignal): Promise<unknown> {
+  async function readOrders(creds: VariationalTradingCredentials, query: URLSearchParams, signal: AbortSignal, callerSignal?: AbortSignal): Promise<unknown> {
     try {
       return await requestVariational(`/orders/v2?${query}`, creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) });
     } catch (error) {
-      return handleRequestError(error, creds, false, '委托读取');
+      return handleRequestError(error, creds, false, '委托读取', callerSignal);
     }
   }
 
-  function readHistoryPage(creds: VariationalTradingCredentials, filter: Record<string, string>, offset: number, limit: number, signal: AbortSignal) {
+  function readHistoryPage(creds: VariationalTradingCredentials, filter: Record<string, string>, offset: number, limit: number, signal: AbortSignal, callerSignal?: AbortSignal) {
     if (signal.aborted) throw new VenueError('read-failed', 'Variational 委托分页已取消或超时');
     const query = new URLSearchParams({ ...filter, limit: String(limit), offset: String(offset) });
-    return readOrders(creds, query, signal).then(payload => orderPage(payload, offset, limit));
+    return readOrders(creds, query, signal, callerSignal).then(payload => orderPage(payload, offset, limit));
   }
 
-  async function* scanHistory(creds: VariationalTradingCredentials, filter: Record<string, string>, signal: AbortSignal, parallel: boolean, beforeRequest?: () => void) {
+  async function* scanHistory(creds: VariationalTradingCredentials, filter: Record<string, string>, signal: AbortSignal, parallel: boolean, beforeRequest?: () => void, callerSignal?: AbortSignal) {
     let offset = 0, limit = ORDER_PAGE_SIZE, expectedEnd = 0;
     let total: number | undefined;
     for (;;) {
@@ -946,7 +983,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       const count = parallel && total !== undefined ? Math.min(HISTORY_PAGE_CONCURRENCY, Math.ceil((total - offset) / limit)) : 1;
       const step = limit;
       beforeRequest?.();
-      const pages = await Promise.all(Array.from({ length: count }, (_, i) => readHistoryPage(creds, filter, offset + i * step, step, signal)));
+      const pages = await Promise.all(Array.from({ length: count }, (_, i) => readHistoryPage(creds, filter, offset + i * step, step, signal, callerSignal)));
       for (const [index, page] of pages.entries()) {
         if (signal.aborted) throw new VenueError('read-failed', 'Variational 委托分页已取消或超时');
         if (page.total !== undefined) {
@@ -969,13 +1006,13 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
 
   /** Scan afresh. Multiple data pages need two complete observations of the same membership and status;
    * equal creation times may change order, so compare by venue ID rather than by position. */
-  async function* orderHistoryPages(creds: VariationalTradingCredentials, filter: Record<string, string>, signal: AbortSignal, lookup: boolean, beforeRequest?: () => void): AsyncGenerator<HistoryPage> {
+  async function* orderHistoryPages(creds: VariationalTradingCredentials, filter: Record<string, string>, signal: AbortSignal, lookup: boolean, beforeRequest?: () => void, callerSignal?: AbortSignal): AsyncGenerator<HistoryPage> {
     let previous: Map<string, string> | undefined;
     for (;;) {
       const observed = new Map<string, string>(), working: Record<string, unknown>[] = [];
       const seenIds = new Set<string>();
       let pages = 0, changed = false;
-      for await (const page of scanHistory(creds, filter, signal, !lookup, beforeRequest)) {
+      for await (const page of scanHistory(creds, filter, signal, !lookup, beforeRequest, callerSignal)) {
         pages++;
         if (lookup) yield page;
         for (const row of page.rows) {
@@ -1070,8 +1107,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(() => currentAccount(binding, symbols, async accept => {
       if (symbols.length === 0) throw new VenueError('read-failed', 'Variational 账户快照的合约无效');
-      const time = now();
-      const liveStatsEntries = statsCache && time < statsCache.expiresAt && time >= statsCache.expiresAt - STATS_CACHE_TTL_MS
+      const startedAt = now();
+      const liveStatsEntries = statsCache && startedAt < statsCache.expiresAt && startedAt >= statsCache.expiresAt - STATS_CACHE_TTL_MS
         ? statsCache.entries
         : null;
       const wantedBases = new Map<string, { symbol: string; expectedInstrumentType: ExpectedOrderInstrumentType }>();
@@ -1089,7 +1126,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       const historySignal = anySignal([signal], HISTORY_TIMEOUT_MS);
       const ordersByBase = await Promise.all([...wantedBases.entries()].map(async ([base, wanted]) => {
         const active: OpenOrder[] = [];
-        for await (const page of orderHistoryPages(creds, { underlying: base, order_by: 'created_at', order: 'asc' }, historySignal, false)) {
+        for await (const page of orderHistoryPages(creds, { underlying: base, order_by: 'created_at', order: 'asc' }, historySignal, false, undefined, signal)) {
           for (const row of page.rows) {
             const statusRaw = typeof row.status === 'string' ? row.status.toLowerCase() : '';
             if (Object.hasOwn(TERMINAL_STATUS, statusRaw)) continue;
@@ -1110,7 +1147,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         // A working order may fill during pagination. Read its position after all order pages.
         rawPositions = await requestVariational('/positions', creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) });
       } catch (error) {
-        return handleRequestError(error, creds, false, '账户读取');
+        return handleRequestError(error, creds, false, '账户读取', signal);
       }
       const posList = positionRows(rawPositions);
       const positions: Position[] = [];
@@ -1149,6 +1186,10 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       }
       const positionModes: Record<string, 'one-way' | 'hedge'> = {};
       for (const symbol of symbols) positionModes[symbol] = 'one-way';
+      const latestCreds = session.tradingCredentials();
+      if (!latestCreds || latestCreds.token !== creds.token || latestCreds.address !== binding.accountId || latestCreds.credentialVersion !== binding.credentialVersion) {
+        throw new ShapeError('Variational 账户读取期间原账户会话已变更或失效');
+      }
       accept();
       session.report(creds.revision, 'ready');
       for (const [base, kind] of reportedRwaKinds) setBounded(rwaKindCache, base, kind);
@@ -1158,7 +1199,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
           : instrument.kind === 'commodity' ? 'commodity' : 'equity';
         setBounded(resolvedSpecs, instrument.underlying, { assetClass, instrument });
       }
-      return { venue: 'variational', accountId: creds.address, positionModes, positions, openOrders: ordersByBase.flat(), receivedAt: now() };
+      return { venue: 'variational', accountId: creds.address, positionModes, positions, openOrders: ordersByBase.flat(), receivedAt: startedAt };
     })),
 
     nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
@@ -1175,7 +1216,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       try {
         rawPositions = await requestVariational('/positions', creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) });
       } catch (error) {
-        return handleRequestError(error, creds, false, '持仓读取');
+        return handleRequestError(error, creds, false, '持仓读取', signal);
       }
       session.report(creds.revision, 'ready');
       const posList = positionRows(rawPositions);
@@ -1347,7 +1388,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       try {
         rawPortfolio = await requestVariational('/portfolio?compute_margin=true', creds.token, { fetcher, address: creds.rawAddress, signal: anySignal([signal], timeoutMs) });
       } catch (error) {
-        return handleRequestError(error, creds, false, '账户资产读取');
+        return handleRequestError(error, creds, false, '账户资产读取', signal);
       }
       session.report(creds.revision, 'ready');
       const data = record(rawPortfolio, 'Variational 账户资产');
@@ -1467,18 +1508,28 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         throw new VenueError('not-sent', `Variational 委托未发送：最新询价相对保护价 ${request.limitPrice} 滑点空间不足 1 bp`, { reasonCode: 'price_moved' });
       }
 
+      const verifySendSession = (): VariationalTradingCredentials => {
+        let current: VariationalTradingCredentials | null;
+        try { current = session.tradingCredentials(); }
+        catch { throw new VenueError('not-sent', 'Variational 委托未发送：无法核对当前会话'); }
+        // A same-wallet renewal keeps the account binding. A quote obtained with a different token cannot be reused.
+        if (!current || current.address !== binding.accountId || current.address !== creds.address
+          || current.credentialVersion !== binding.credentialVersion || current.credentialVersion !== creds.credentialVersion
+          || current.token !== creds.token) {
+          throw new VenueError('not-sent', 'Variational 委托未发送：当前会话与账户绑定或询价身份不一致');
+        }
+        return current;
+      };
+
+      if (signal.aborted) refuse('请求已取消');
+      verifySendSession();
+
       try { beforeSend(); }
       catch (error) { throw new VenueError('not-sent', error instanceof Error ? error.message : '发送前守卫拒绝'); }
 
-      let sendCreds: VariationalTradingCredentials | null;
-      try { sendCreds = session.tradingCredentials(); }
-      catch { throw new VenueError('not-sent', 'Variational 委托未发送：无法核对当前会话'); }
-      // A same-wallet renewal keeps the account binding. A quote obtained with a different token cannot be reused.
-      if (!sendCreds || sendCreds.address !== binding.accountId || sendCreds.address !== creds.address
-        || sendCreds.credentialVersion !== binding.credentialVersion || sendCreds.credentialVersion !== creds.credentialVersion
-        || sendCreds.token !== creds.token) {
-        throw new VenueError('not-sent', 'Variational 委托未发送：当前会话与账户绑定或询价身份不一致');
-      }
+      if (signal.aborted) refuse('请求已取消');
+      const sendCreds = verifySendSession();
+      markAccountMutated(binding, request.symbol);
 
       let answer: unknown;
       try {
@@ -1489,17 +1540,20 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
           body: { quote_id: quoted.quoteId, side: request.side, max_slippage: maxSlippage, is_reduce_only: request.reduceOnly },
         });
       } catch (error) {
-        return handleRequestError(error, sendCreds, true, '下单');
+        return handleRequestError(error, sendCreds, true, '下单', signal);
       }
       try {
         const row = record(answer, 'Variational 下单回执');
         const identity = orderIdentity(row), remoteId = identity[identity.source]!;
-        if (typeof row.status === 'string') {
+        if (row.status !== undefined) {
+          if (typeof row.status !== 'string') throw new ShapeError('Variational 委托状态无效');
           try {
             return parseOrderRow(row, request.symbol, base!, request.clientOrderId, identity, request.side, request.quantity, quoted.instrument.instrument_type);
           } catch (inner) {
-            if (!(inner instanceof ShapeError)) throw inner;
+            if (!(inner instanceof MissingOrderFill || inner instanceof MissingOrderPrice)) throw inner;
           }
+        } else {
+          verifyOrderIdentityFields(row, base!, request.side, request.quantity, quoted.instrument.instrument_type);
         }
         return {
           clientOrderId: request.clientOrderId,
@@ -1545,7 +1599,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         let incomplete: unknown;
         async function* pages(filter: Record<string, string>, beforeRequest?: () => void) {
           try {
-            yield* orderHistoryPages(creds, filter, historySignal, true, beforeRequest);
+            yield* orderHistoryPages(creds, filter, historySignal, true, beforeRequest, signal);
           } catch (error) {
             if (!known || historySignal.aborted || session.tradingCredentials()?.token !== creds.token) throw error;
             incomplete = error;

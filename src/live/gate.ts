@@ -59,7 +59,9 @@ import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from './
 import { PreflightError } from './permissions.ts';
 import { ShapeError, checkedOrderId, describe, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, record } from './values.ts';
 
-export const GATE_REQUEST_VALIDITY_MS = 45_000;
+/** Gate APIv4 接受 ±60s 签名时间窗；未同步交易所时钟时，极端正向时钟偏差下原签名包最长约 120s 内仍可被受理，留 10s 余量取 130s。 */
+export const GATE_REQUEST_VALIDITY_MS = 130_000;
+const GATE_ID_KEYS = new Set(['id', 'order_id', 'user']);
 const PAGE_SIZE = 100;
 const MAX_ORDER_PAGES = 20;
 const MAX_FILL_PAGES = 20;
@@ -153,17 +155,17 @@ function parseReply(reply: HttpReply): ParsedReply {
 function classify(reply: ParsedReply): Outcome {
   if (reply.status >= 200 && reply.status < 300) return reply.data !== undefined ? 'ok' : 'unknown';
   if (reply.status >= 500) return 'unknown';
-  if (reply.status === 429 || (reply.label !== null && TRANSIENT_LABELS.has(reply.label))) return 'rate';
-  if (reply.status === 401 || reply.status === 403 || (reply.label !== null && Object.hasOwn(GATE_DENIED_LABELS, reply.label))) {
-    return 'denied';
-  }
-  if (reply.label !== null && TIMESTAMP_LABELS.has(reply.label)) return 'timestamp';
-  if (reply.status === 404 && reply.label !== null && NOT_FOUND_LABELS.has(reply.label)) return 'not-found';
-  if ((reply.status === 400 || reply.status === 404 || reply.status === 422) && reply.label !== null && NOTHING_TO_CANCEL_LABELS.has(reply.label)) {
+  if (reply.status === 429) return 'rate';
+  if (reply.label === null) return 'unknown';
+  if (TRANSIENT_LABELS.has(reply.label)) return 'rate';
+  if (TIMESTAMP_LABELS.has(reply.label)) return 'timestamp';
+  if (Object.hasOwn(GATE_DENIED_LABELS, reply.label)) return 'denied';
+  if (reply.status === 404 && NOT_FOUND_LABELS.has(reply.label)) return 'not-found';
+  if ((reply.status === 400 || reply.status === 404 || reply.status === 422) && NOTHING_TO_CANCEL_LABELS.has(reply.label)) {
     return 'nothing-to-cancel';
   }
-  if (reply.label !== null && DUPLICATE_LABELS.has(reply.label)) return 'duplicate';
-  if ((reply.status === 400 || reply.status === 422) && reply.label !== null && REJECTED_LABELS.has(reply.label)) {
+  if (DUPLICATE_LABELS.has(reply.label)) return 'duplicate';
+  if ((reply.status === 400 || reply.status === 422) && REJECTED_LABELS.has(reply.label)) {
     return 'rejected';
   }
   return 'unknown';
@@ -317,7 +319,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
     const raw = await exchange(
       fetchImpl,
       timeoutMs,
-      { url, method, headers, ...(body !== '' ? { body } : {}), allowUnparsed: true },
+      { url, method, headers, ...(body !== '' ? { body } : {}), idKeys: GATE_ID_KEYS, allowUnparsed: true },
       { signal, ...(beforeSend ? { beforeSend } : {}) },
     );
     const reply = parseReply(raw);
@@ -929,15 +931,27 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
         const available = optionalCash(row.available, '可用余额');
         const unrealizedPnl = optionalCash(row.unrealised_pnl, '未实现盈亏');
         const crossBalance = optionalCash(row.cross_margin_balance, '全仓保证金余额');
-        const equity = crossBalance
-          ?? (walletBalance !== null && unrealizedPnl !== null ? add(walletBalance, unrealizedPnl) : gateDecimal(row.total, '账户权益', 'any'));
+        // 经典合约逐仓仓位下 cross_margin_balance 不含逐仓保证金，总权益优先取 wallet + upnl（L228）。
+        const equity = (walletBalance !== null && unrealizedPnl !== null ? add(walletBalance, unrealizedPnl) : null)
+          ?? walletBalance
+          ?? crossBalance
+          ?? gateDecimal(row.total, '账户权益', 'any');
 
+        const maxDecimal = (a: string | null, b: string | null): string | null =>
+          a === null ? b : b === null ? a : (cmp(a, b) >= 0 ? a : b);
         const posMargin = optionalCash(row.position_margin, '持仓保证金');
         const orderMargin = optionalCash(row.order_margin, '委托保证金');
+        const isolatedInit = posMargin !== null && orderMargin !== null ? add(posMargin, orderMargin) : (posMargin ?? orderMargin);
         const crossInit = optionalCash(row.cross_initial_margin, '全仓初始保证金');
-        const initialMargin = crossInit
-          ?? (posMargin !== null && orderMargin !== null ? add(posMargin, orderMargin) : posMargin ?? orderMargin);
-        const maintMargin = optionalCash(row.cross_maintenance_margin ?? row.maintenance_margin, '维持保证金');
+        const initialMargin = maxDecimal(crossInit, isolatedInit);
+        const crossMaint = optionalCash(row.cross_maintenance_margin, '全仓维持保证金');
+        const directMaint = optionalCash(row.maintenance_margin, '维持保证金');
+        const rawMaint = maxDecimal(crossMaint, directMaint);
+        const isolatedOnly = directMaint === null
+          && crossMaint !== null && isZero(crossMaint)
+          && (crossInit === null || isZero(crossInit))
+          && isolatedInit !== null && cmp(isolatedInit, '0') > 0;
+        const maintMargin = isolatedOnly ? null : rawMaint;
 
         return {
           venue: 'gate',

@@ -76,6 +76,20 @@ const TRADE_WINDOW_MARGIN_MS = 5 * 60_000;
 const MAX_KNOWN_COI = 256;
 
 const WORKING_STATUSES = new Set(['open', 'in-progress', 'pending']);
+/** Lighter 64 位整数编号字段：经 http.ts reviver 原样保真为十进制数字文本，避免超过 2^53-1 舍入失真。 */
+const LIGHTER_ID_KEYS = new Set([
+  'order_id', 'order_index', 'bid_id', 'ask_id', 'bid_order_id', 'ask_order_id',
+  'bid_client_id', 'ask_client_id', 'trade_id', 'client_order_index',
+  'account_index', 'owner_account_index', 'bid_account_id', 'ask_account_id',
+]);
+/** 明确的 pre-execution 拒单码白名单（不含限流 23000、内部错误与未知码）；仅在不含 tx_hash 时判定 rejected（L039/L212）。 */
+const LIGHTER_REJECTED_CODES = new Set([
+  20001,
+  21100, 21104, 21105, 21109, 21120,
+  21500, 21501, 21502, 21503, 21504,
+  21600, 21601, 21602,
+  21700, 21701, 21702, 21703, 21704, 21705, 21706, 21707, 21708,
+]);
 const positionSideOf = (side: 'buy' | 'sell', reduceOnly: boolean): PositionSide => (side === 'buy') !== reduceOnly ? 'long' : 'short';
 const absolute = (value: string): string => cmp(value, '0') < 0 ? sub('0', value) : value;
 const scrub = (value: unknown): string => typeof value === 'string' && value.trim()
@@ -123,6 +137,23 @@ function orderIdString(value: unknown): string | null {
   if (typeof value === 'string' && /^[0-9A-Za-z_.:-]{1,64}$/.test(value.trim())) return value.trim();
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
   return null;
+}
+
+function consistentOrderId(candidates: readonly unknown[], name: string): string | null {
+  let matched: string | null = null;
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null || candidate === '') continue;
+    const parsed = orderIdString(candidate);
+    if (parsed === null) throw new ShapeError(`${name}无效`);
+    if (matched !== null && matched !== parsed) throw new ShapeError(`${name}字段不一致`);
+    matched = parsed;
+  }
+  return matched;
+}
+
+function hasNonEmptyCursor(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  return typeof value !== 'string' || value.trim() !== '';
 }
 
 function exactInt(value: unknown): number | null {
@@ -254,6 +285,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       method: 'GET',
       headers: { accept: 'application/json', authorization: token },
       maxBytes,
+      idKeys: LIGHTER_ID_KEYS,
       allowUnparsed: true,
     }, { signal });
     if (reply.status === 401 || reply.status === 403) {
@@ -273,6 +305,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       method: 'GET',
       headers: { accept: 'application/json' },
       maxBytes: 2 * 1024 * 1024,
+      idKeys: LIGHTER_ID_KEYS,
     }, { signal });
     const body = isRecord(reply.data) ? reply.data : null;
     if (reply.status !== 200 || body?.code !== 200 || !Array.isArray(body.accounts) || body.accounts.length !== 1) {
@@ -299,11 +332,12 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     return value;
   }
 
-  /** 分页读取该市场下的逐笔成交，按 `bid_order_id`/`ask_order_id` 汇总指定 `orderId` 的成交量与精确加权均价（L093）；按倒序时间窗有界早停。 */
+  /** 分页读取该市场下的逐笔成交，按 `bid_id`/`ask_id`（兼容 `*_str`/`*_order_id`）并核验 `*_client_id` 汇总成交量与精确加权均价（L093）；按倒序时间窗有界早停。 */
   async function fillsForOrder(
     key: LighterKey,
     marketId: number,
     orderId: string,
+    clientOrderIndex: number,
     side: 'buy' | 'sell',
     orderAnchorMs: number | null,
     signal: AbortSignal,
@@ -330,12 +364,22 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         }
         const tradeMarket = row.market_id === undefined ? marketId : exactInt(row.market_id);
         if (tradeMarket !== marketId) continue;
-        const matchOrderId = side === 'buy' ? orderIdString(row.bid_order_id) : orderIdString(row.ask_order_id);
+        const matchOrderId = consistentOrderId(
+          side === 'buy' ? [row.bid_id_str, row.bid_id, row.bid_order_id] : [row.ask_id_str, row.ask_id, row.ask_order_id],
+          '成交委托编号',
+        );
         if (matchOrderId !== orderId) continue;
         const ownerAccount = side === 'buy' ? row.bid_account_id : row.ask_account_id;
         if (ownerAccount !== undefined && exactInt(ownerAccount) !== key.accountIndex) continue;
+        const rawClientId = side === 'buy' ? row.bid_client_id : row.ask_client_id;
+        if (rawClientId !== undefined && rawClientId !== null && rawClientId !== '') {
+          const tradeCoi = exactInt(rawClientId);
+          if (tradeCoi === null || tradeCoi !== clientOrderIndex) {
+            throw new ShapeError('成交记录的客户订单序号与委托不一致');
+          }
+        }
 
-        const tid = orderIdString(row.trade_id_str ?? row.trade_id);
+        const tid = consistentOrderId([row.trade_id_str, row.trade_id], '成交编号');
         if (!tid) throw new ShapeError('成交记录缺少成交编号');
         if (seenTrades.has(tid)) continue;
         seenTrades.add(tid);
@@ -361,7 +405,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     throw new ShapeError('成交记录达到分页上限，无法确认读全');
   }
 
-  /** 经 `/api/v1/accountOrders` 按 `client_order_indexes` 精确查单，避免全量翻页历史委托。 */
+  /** 经 `/api/v1/accountOrders` 按 `client_order_indexes` 精确查单，全量扫描校验唯一性与无分页截断。 */
   async function findRawOrder(
     key: LighterKey,
     clientOrderIndex: number,
@@ -373,12 +417,19 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       signal,
       1024 * 1024,
     );
+    if (hasNonEmptyCursor(body.next_cursor)) {
+      throw new ShapeError('委托查询被分页截断，无法确认唯一性');
+    }
     const orders = list(body.orders, '委托列表', 200);
+    let matched: Record<string, unknown> | null = null;
     for (const item of orders) {
       const row = record(item, '委托');
-      if (exactInt(row.client_order_index) === clientOrderIndex) return row;
+      if (exactInt(row.client_order_index) === clientOrderIndex) {
+        if (matched !== null) throw new ShapeError('同一 client_order_index 返回多笔委托');
+        matched = row;
+      }
     }
-    return null;
+    return matched;
   }
 
   function requireContractSymbol(symbol: string): NonNullable<ReturnType<typeof lighterSymbolOf>> {
@@ -470,7 +521,6 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
 
       // 先委托后持仓：两次读取之间成交的委托仍会体现在后读的持仓中。
       const openOrders: OpenOrder[] = [];
-      const seenRemoteIds = new Set<string>();
       for (const spec of byMarketId.values()) {
         const activeBody = await authedGet(
           key,
@@ -478,15 +528,23 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
           signal,
           1024 * 1024,
         );
+        if (hasNonEmptyCursor(activeBody.next_cursor)) {
+          throw new ShapeError('活动委托列表被分页截断，无法确认读全');
+        }
         const rows = list(activeBody.orders, '活动委托列表', 2_000);
+        const seenMarketOrders = new Set<string>();
         for (const item of rows) {
           const row = record(item, '活动委托');
+          if (row.market_index !== undefined && exactInt(row.market_index) !== spec.marketId) {
+            throw new ShapeError('活动委托市场与请求不一致');
+          }
           const coi = exactInt(row.client_order_index);
+          const fallbackId = consistentOrderId([row.order_id, row.order_index], '交易所订单号');
           const remoteId = coi !== null && coi > 0
             ? lighterRemoteIdOf(coi)
-            : identifier(row.order_id ?? row.order_index, '交易所订单号');
-          if (seenRemoteIds.has(remoteId)) continue;
-          seenRemoteIds.add(remoteId);
+            : fallbackId ?? identifier(row.order_id ?? row.order_index, '交易所订单号');
+          if (seenMarketOrders.has(remoteId)) throw new ShapeError('同一市场出现重复活动委托');
+          seenMarketOrders.add(remoteId);
           const clientOrderId = coi !== null ? (knownClientIds.get(coi) ?? null) : null;
           openOrders.push({ symbol: spec.symbol, clientOrderId, remoteId });
         }
@@ -495,6 +553,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       const acct = await fetchAccountRaw(key, signal);
       const rawPositions = list(acct.positions, '持仓列表', 2_000);
       const positions: Position[] = [];
+      const seenPositions = new Set<string>();
       for (const item of rawPositions) {
         const row = record(item, '持仓');
         if (typeof row.symbol !== 'string') throw new ShapeError('持仓缺少合约名');
@@ -503,6 +562,8 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         const size = lighterDecimal(row.position, '持仓数量', 'any');
         if (isZero(size)) continue;
         if (row.sign !== 1 && row.sign !== -1) throw new ShapeError('持仓方向无效');
+        if (seenPositions.has(symbol)) throw new ShapeError('同一合约的持仓重复');
+        seenPositions.add(symbol);
         positions.push({ symbol, side: row.sign === 1 ? 'long' : 'short', quantity: absolute(size) });
       }
       return { venue, accountId: key.accountId, positionModes, positions, openOrders, receivedAt: now() };
@@ -606,6 +667,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
             },
             body: formBody,
             maxBytes: 256 * 1024,
+            idKeys: LIGHTER_ID_KEYS,
             allowUnparsed: true,
           }, {
             signal,
@@ -639,19 +701,19 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         }
 
         nonceCache = null;
+        const hasTxHash = body !== null && body.tx_hash !== undefined && body.tx_hash !== null && body.tx_hash !== '';
         if (
           reply.status < 500
           && reply.status !== 408
           && reply.status !== 429
           && reply.status !== 499
-          && body
+          && body !== null
+          && !hasTxHash
           && typeof body.code === 'number'
-          && body.code !== 200
+          && Number.isSafeInteger(body.code)
+          && LIGHTER_REJECTED_CODES.has(body.code)
         ) {
           throw new VenueError('rejected', `${config.name} 拒绝委托（${body.code}）：${scrub(body.message)}`);
-        }
-        if (reply.status === 400 || reply.status === 422) {
-          throw new VenueError('rejected', `${config.name} 没有受理委托（HTTP ${reply.status}）`);
         }
         throw new VenueError('uncertain', `${config.name} 委托应答无法确认（HTTP ${reply.status}）`);
       });
@@ -677,6 +739,26 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       }
       if (typeof row.is_ask !== 'boolean' || row.is_ask !== (request.side === 'sell')) {
         throw new ShapeError('委托方向与请求不一致');
+      }
+      if (row.reduce_only !== undefined && (typeof row.reduce_only !== 'boolean' || row.reduce_only !== request.reduceOnly)) {
+        throw new ShapeError('委托只减仓标记与请求不一致');
+      }
+      if (row.type !== undefined) {
+        const typeStr = typeof row.type === 'string' ? row.type.trim().toLowerCase() : null;
+        if (typeStr !== 'market' && row.type !== 1) throw new ShapeError('委托类型与请求不一致');
+      }
+      if (row.time_in_force !== undefined) {
+        const tifStr = typeof row.time_in_force === 'string' ? row.time_in_force.trim().toLowerCase() : null;
+        if (tifStr !== 'immediate-or-cancel' && tifStr !== 'ioc' && row.time_in_force !== 0) {
+          throw new ShapeError('委托有效方式不是 IOC');
+        }
+      }
+      if (request.type === 'limit' && request.limitPrice !== null && row.price !== undefined) {
+        const expectedPriceInt = toLighterPrice(request.limitPrice, spec.priceDecimals, request.side);
+        const expectedPrice = fromUnits(BigInt(expectedPriceInt) * (10n ** BigInt(18 - spec.priceDecimals)));
+        if (cmp(lighterDecimal(row.price, '委托价格', 'positive'), expectedPrice) !== 0) {
+          throw new ShapeError('委托限价与请求不一致');
+        }
       }
       const quantity = lighterDecimal(row.initial_base_amount, '委托数量', 'positive');
       if (cmp(quantity, request.quantity) !== 0) throw new ShapeError('委托数量与请求不一致');
@@ -707,14 +789,14 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         throw new ShapeError(`委托状态 ${rawStatus.slice(0, 32) || '缺失'} 无法识别`);
       }
 
-      const orderId = orderIdString(row.order_id ?? row.order_index);
+      const orderId = consistentOrderId([row.order_id, row.order_index], '交易所订单号');
       if (!orderId) throw new ShapeError('委托缺少交易所序号');
 
       const orderAnchorMs = normalizeLighterMillis(row.created_at ?? row.timestamp ?? row.updated_at);
       let averagePrice: string | null = null;
       if (!isZero(filledQuantity)) {
         // L093：有成交时按 market_id 倒序翻页核对 trades 中归属本委托的逐笔成交，成交量不一致时按 read-failed 拒绝采信。
-        const fills = await fillsForOrder(key, spec.marketId, orderId, request.side, orderAnchorMs, signal);
+        const fills = await fillsForOrder(key, spec.marketId, orderId, clientOrderIndex, request.side, orderAnchorMs, signal);
         if (cmp(fills.filledQuantity, filledQuantity) !== 0) {
           throw new ShapeError('委托成交量与逐笔成交合计不一致，稍后重读');
         }

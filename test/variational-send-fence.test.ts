@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import type { OrderRequest } from '../src/connector.ts';
+import { VarTerminalConflict, VenueError, type OrderRequest } from '../src/connector.ts';
 import type { AccountBinding } from '../src/contracts.ts';
 import { createVariationalConnector } from '../src/live/variational.ts';
 import { createVariationalSession, VARIATIONAL_SAVE_INTERVAL_MS } from '../src/monitor/variational-session.ts';
@@ -154,16 +154,28 @@ test('Variational 的 RFQ 传输精度不能改变实际下单量', async t => {
   assert.equal(h.orders.length, 1);
 });
 
-test('Variational 保留仅有的受理编号，冲突的即时成交证据等待原号确认', async t => {
+test('Variational 仅缺少成交明细时降级为 acknowledged 保号，身份矛盾（含缺 status）直接 uncertain（P1-11）', async t => {
   const valid = { order_id: 'original-order', underlying: 'BTC', settlement_asset: 'USDC',
     side: 'buy', qty: '2', filled_qty: '2', execution_price: '100', status: 'filled' };
-  for (const receipt of [{ order_id: 'original-order' }, { ...valid, settlement_asset: 'USDT', instrument: { settlement_asset: 'USDC' } }]) {
-    const h = await fixture(t, { receipt, history: { ...valid, rfq_id: 'separate-rfq' } });
-    const ack = await h.place();
-    assert.deepEqual([ack.remoteId, ack.status, ack.terminal, ack.filledQuantity], ['original-order', 'acknowledged', false, '0']);
-    const result = await h.queryOrderId(ack.remoteId);
-    assert.deepEqual([result?.remoteId, result?.status, result?.filledQuantity], ['original-order', 'filled', '2']);
-    assert.equal(h.orders.length, 1);
+  const clean = await fixture(t, { receipt: { order_id: 'original-order' }, history: { ...valid, rfq_id: 'separate-rfq' } });
+  const ack = await clean.place();
+  assert.deepEqual([ack.remoteId, ack.status, ack.terminal, ack.filledQuantity], ['original-order', 'acknowledged', false, '0']);
+  const result = await clean.queryOrderId(ack.remoteId);
+  assert.deepEqual([result?.remoteId, result?.status, result?.filledQuantity], ['original-order', 'filled', '2']);
+  assert.equal(clean.orders.length, 1);
+
+  for (const badReceipt of [
+    { ...valid, settlement_asset: 'USDT', instrument: { settlement_asset: 'USDC' } },
+    { ...valid, side: 'sell' },
+    { ...valid, underlying: 'ETH' },
+    { ...valid, qty: '1' },
+    { order_id: 'original-order', side: 'sell' },
+    { order_id: 'original-order', underlying: 'ETH' },
+    { order_id: 'original-order', settlement_asset: 'USDT' },
+    { order_id: 'original-order', status: 123 },
+  ]) {
+    const h = await fixture(t, { receipt: badReceipt, history: { ...valid, rfq_id: 'separate-rfq' } });
+    await assert.rejects(h.place(), { kind: 'uncertain' }, JSON.stringify(badReceipt));
   }
 });
 
@@ -175,34 +187,47 @@ test('Variational 账户绑定版本不一致时拒绝发送', async t => {
   assert.equal(h.orders.length, 0);
 });
 
-test('Variational 即时回执和原号查单以一致的累计数量证明成交', async t => {
+test('Variational 即时回执和原号查单以一致的累计数量证明成交（P1-11 仅缺成交明细降级，矛盾回执抛 uncertain）', async t => {
   const base = { order_id: 'quantity-evidence', underlying: 'BTC', side: 'buy', qty: '2' };
   const replies = { receipt: { ...base } as Record<string, unknown>, history: { ...base } as Record<string, unknown> };
   const h = await fixture(t, replies);
-  const bad: Record<string, unknown>[] = [];
-  for (const status of ['cancelled', 'canceled', 'expired', 'partially_filled', 'new', 'failed']) {
-    for (const fields of [{}, { filled_qty: null }, { filled_qty: '' }, { filled_qty: 'bad' }, { filled_qty: '-1' }, { filled_qty: -1 }]) bad.push({ status, ...fields });
+  const missingDetails: Record<string, unknown>[] = [
+    ...['cancelled', 'canceled', 'expired', 'partially_filled', 'new', 'failed'].map(status => ({ status })),
+    { status: 'cancelled', filled_qty: '1' },
+    { status: 'filled', qty: undefined, execution_price: '100' },
+    { status: 'cleared', qty: undefined, price: '100' },
+    { status: 'cleared' },
+    { status: 'cleared', price: null },
+  ];
+  for (const evidence of missingDetails) {
+    replies.receipt = replies.history = { ...base, ...evidence };
+    const ack = await h.place();
+    assert.deepEqual([ack.remoteId, ack.status, ack.terminal], [base.order_id, 'acknowledged', false], JSON.stringify(evidence));
+    await assert.rejects(h.queryOrderId(base.order_id), { kind: 'read-failed' });
   }
-  bad.push(
+  const contradictions: Record<string, unknown>[] = [];
+  for (const status of ['cancelled', 'canceled', 'expired', 'partially_filled', 'new', 'failed']) {
+    for (const fields of [{ filled_qty: null }, { filled_qty: '' }, { filled_qty: 'bad' }, { filled_qty: '-1' }, { filled_qty: -1 }]) contradictions.push({ status, ...fields });
+  }
+  contradictions.push(
     { status: 'partially-filled', filled_qty: '0' }, { status: 'partially_filled', filled_qty: '2', execution_price: '100' },
-    { status: 'expired', filled_qty: '0', executed_qty: '1' }, { status: 'cancelled', filled_qty: '1' },
-    { status: 'filled', qty: undefined, execution_price: '100' }, { status: 'filled', filled_qty: '', execution_price: '100' },
+    { status: 'expired', filled_qty: '0', executed_qty: '1' },
+    { status: 'filled', filled_qty: '', execution_price: '100' },
     { status: 'filled', quantity: '1', execution_price: '100' }, { status: 'canceled', filled_qty: '0', execution_price: '100' },
     { status: 'rejected', filled_qty: '1', execution_price: '100' },
     // Only a raw `rejected` with no amount field at all is zero; damaged amounts and fill prices stay fail-closed.
     { status: 'rejected', filled_qty: null }, { status: 'rejected', filled_qty: '' }, { status: 'rejected', executed_qty: 'bad' },
     { status: 'rejected', execution_price: '100' }, { status: 'rejected', avg_price: '100', price: '100' },
-    { status: 'cleared' }, { status: 'cleared', price: '' }, { status: 'cleared', price: null },
+    { status: 'cleared', price: '' },
     { status: 'cleared', price: '0' }, { status: 'cleared', price: 0 }, { status: 'cleared', price: '-1' },
-    { status: 'cleared', price: 'bad' }, { status: 'cleared', qty: undefined, price: '100' },
+    { status: 'cleared', price: 'bad' },
     { status: 'cleared', execution_price: '', price: '100' }, { status: 'cleared', execution_price: '0', price: '100' },
     { status: 'cleared', execution_price: 'bad', price: '100' }, { status: 'cleared', avg_price: '', price: '100' },
     { status: 'cleared', fill_price: 'bad', price: '100' },
   );
-  for (const evidence of bad) {
+  for (const evidence of contradictions) {
     replies.receipt = replies.history = { ...base, ...evidence };
-    const ack = await h.place();
-    assert.deepEqual([ack.remoteId, ack.status, ack.terminal], [base.order_id, 'acknowledged', false], JSON.stringify(evidence));
+    await assert.rejects(h.place(), { kind: 'uncertain' }, JSON.stringify(evidence));
     await assert.rejects(h.queryOrderId(base.order_id), { kind: 'read-failed' });
   }
   for (const [row, filled, avgPrice, terminal] of [
@@ -301,4 +326,194 @@ test('Variational 临发动态数量上下限与开仓统计临时失败带可�
       error.kind === 'not-sent' && error.reasonCode === undefined);
     assert.equal(nonPerp.orders.length, 0);
   }
+});
+
+test('Variational P0-2：存在 varPersistedFill / disputed / increasedTerminal 时矛盾终态必抛 VarTerminalConflict', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tp-var-p0-2-'));
+  const now = Date.UTC(2026, 11, 4);
+  const token = fakeVariationalToken(now + 3_600_000, 'p0-2', wallet);
+  let historyFn: (q: URLSearchParams) => unknown = () => ({ orders: [], total: 0 });
+  const fetcher: VariationalFetcher = async url => {
+    const u = new URL(url);
+    if (u.pathname === '/api/me') return Response.json({ token, address: wallet });
+    if (u.pathname === '/api/orders/v2') return Response.json(historyFn(u.searchParams));
+    throw new Error(`unexpected ${u.pathname}`);
+  };
+  const session = createVariationalSession({ dir, fetcher, now: () => now, log() {} });
+  t.after(async () => { session.stop(); await rm(dir, { recursive: true, force: true }); });
+  await session.update({ token, revision: 0 });
+  const creds = session.tradingCredentials()!;
+  const binding: AccountBinding = {
+    venue: 'variational', environment: 'mainnet', accountMode: 'one-way', accountId: wallet.toLowerCase(),
+    credentialVersion: creds.credentialVersion,
+  };
+  const connector = createVariationalConnector({
+    session, fetcher, now: () => now,
+    statsLookup: symbol => ({ symbol, contractType: 'perpetual', category: 'crypto', fundingIntervalS: 3600 }),
+  });
+
+  const baseRow = {
+    order_id: 'ord-p02', underlying: 'BTC', settlement_asset: 'USDC', instrument_type: 'perpetual_future',
+    side: 'buy', qty: '2', status: 'canceled', filled_qty: '1', execution_price: '100', updated_at: now,
+  };
+  const bad = { order_id: Number.MAX_SAFE_INTEGER + 1, status: 'cleared' };
+
+  // 1) varPersistedFill=1@100，首源返回 1@100 终态，次源返回低量终态 0.5@100 -> 必抛 VarTerminalConflict
+  historyFn = q => q.has('order_id')
+    ? { orders: [baseRow], total: 1 }
+    : { orders: [{ ...baseRow, filled_qty: '0.5' }], total: 1 };
+  await assert.rejects(
+    connector.query(binding, request, {
+      signal: new AbortController().signal, remoteId: 'ord-p02',
+      varOrderIdentity: { source: 'order_id', order_id: 'ord-p02' },
+      varPersistedFill: { filledQuantity: '1', averagePrice: '100' },
+      expectedAssetClass: 'crypto',
+    }),
+    err => err instanceof VarTerminalConflict && err.highestFill === '1',
+  );
+
+  // 2) varPersistedFill=1@100，首源返回 1@100 终态，次源返回同量异价终态 1@99 -> 必抛 VarTerminalConflict
+  historyFn = q => q.has('order_id')
+    ? { orders: [baseRow], total: 1 }
+    : { orders: [{ ...baseRow, execution_price: '99' }], total: 1 };
+  await assert.rejects(
+    connector.query(binding, request, {
+      signal: new AbortController().signal, remoteId: 'ord-p02',
+      varOrderIdentity: { source: 'order_id', order_id: 'ord-p02' },
+      varPersistedFill: { filledQuantity: '1', averagePrice: '100' },
+      expectedAssetClass: 'crypto',
+    }),
+    err => err instanceof VarTerminalConflict && err.highestFill === '1',
+  );
+
+  // 3) varDisputedFill='1.5'，前两源一致 1.5@100，第三源（underlying）返回低量 1@100 -> 必抛 VarTerminalConflict
+  const disputedRow = { ...baseRow, rfq_id: 'rfq-p02', filled_qty: '1.5' };
+  historyFn = q => (q.has('order_id') || q.has('rfq_id'))
+    ? { orders: [disputedRow], total: 1 }
+    : { orders: [{ ...disputedRow, filled_qty: '1' }], total: 1 };
+  await assert.rejects(
+    connector.query(binding, request, {
+      signal: new AbortController().signal, remoteId: 'ord-p02',
+      varOrderIdentity: { source: 'order_id', order_id: 'ord-p02', rfq_id: 'rfq-p02' },
+      varPersistedFill: { filledQuantity: '1.5', averagePrice: '100' },
+      varDisputedFill: '1.5',
+      expectedAssetClass: 'crypto',
+    }),
+    err => err instanceof VarTerminalConflict && err.highestFill === '1.5',
+  );
+
+  // 4) increasedTerminal 同量异价：varPersistedFill=1@100，首源坏页 1.5@100，次源 1.5@98 -> 必抛 VarTerminalConflict
+  historyFn = q => q.has('order_id')
+    ? { orders: [{ ...baseRow, filled_qty: '1.5' }, bad], total: 2 }
+    : { orders: [{ ...baseRow, filled_qty: '1.5', execution_price: '98' }], total: 1 };
+  await assert.rejects(
+    connector.query(binding, request, {
+      signal: new AbortController().signal, remoteId: 'ord-p02',
+      varOrderIdentity: { source: 'order_id', order_id: 'ord-p02' },
+      varPersistedFill: { filledQuantity: '1', averagePrice: '100' },
+      expectedAssetClass: 'crypto',
+    }),
+    err => err instanceof VarTerminalConflict && err.highestFill === '1.5',
+  );
+});
+
+test('Variational P1-12/P1-13：发单前中止返 not-sent 不标 unavailable；account 取入口时间、返前复检 token、place 推进序号', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tp-var-p1-12-13-'));
+  let now = Date.UTC(2026, 11, 4);
+  const token = fakeVariationalToken(now + 3_600_000, 'p1-12', wallet);
+  const renewed = fakeVariationalToken(now + 7_200_000, 'p1-12-new', wallet);
+  let onOrdersCall: (() => Promise<void> | void) | null = null;
+  let holdPlace: Promise<void> | null = null;
+  let orderPosts = 0;
+
+  const fetcher: VariationalFetcher = async (url, init) => {
+    const u = new URL(url);
+    const cookie = new Headers(init.headers).get('cookie');
+    if (u.pathname === '/api/me') return Response.json({ token: cookie!.slice('vr-token='.length), address: wallet });
+    if (u.pathname === '/api/quotes/indicative') {
+      const body = JSON.parse(String(init.body)) as { instrument: unknown; qty: string };
+      return Response.json({ quote_id: 'q-p1', instrument: body.instrument, qty: body.qty, bid: '99.95', ask: '100', mark_price: '99.97', timestamp: now });
+    }
+    if (u.pathname === '/api/orders/new/market') {
+      orderPosts++;
+      if (holdPlace) await holdPlace;
+      if (init.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      return Response.json({ rfq_id: 'rfq-p1' });
+    }
+    if (u.pathname === '/api/orders/v2') {
+      await onOrdersCall?.();
+      now += 15_000;
+      return Response.json({ result: [], total: 0 });
+    }
+    if (u.pathname === '/api/positions') return Response.json([]);
+    throw new Error(`unexpected ${u.pathname}`);
+  };
+
+  const session = createVariationalSession({ dir, fetcher, now: () => now, log() {} });
+  t.after(async () => { session.stop(); await rm(dir, { recursive: true, force: true }); });
+  await session.update({ token, revision: 0 });
+  const initial = session.tradingCredentials()!;
+  const binding: AccountBinding = {
+    venue: 'variational', environment: 'mainnet', accountMode: 'one-way', accountId: wallet.toLowerCase(),
+    credentialVersion: initial.credentialVersion,
+  };
+  const connector = createVariationalConnector({
+    session, fetcher, now: () => now,
+    statsLookup: symbol => ({ symbol, contractType: 'perpetual', category: 'crypto', fundingIntervalS: 3600 }),
+  });
+
+  // P1-12a: 已中止的 signal 在 beforeSend 前即返 not-sent，不调 beforeSend 且会话保持 ready
+  let beforeSendCalls = 0;
+  const abortedAc = new AbortController();
+  abortedAc.abort();
+  await assert.rejects(
+    connector.place(binding, request, { signal: abortedAc.signal, beforeSend: () => { beforeSendCalls++; } }),
+    err => err instanceof VenueError && err.kind === 'not-sent',
+  );
+  assert.equal(beforeSendCalls, 0);
+  assert.equal(orderPosts, 0);
+  assert.equal(session.tradingView().status, 'ready');
+
+  // P1-12b: 写请求已发出后调用方主动中止 -> uncertain，但不得将共享会话标为 unavailable
+  const inflightAc = new AbortController();
+  let unblockPlace!: () => void;
+  holdPlace = new Promise<void>(resolve => { unblockPlace = resolve; });
+  const inflight = connector.place(binding, request, { signal: inflightAc.signal, beforeSend: () => {} });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  inflightAc.abort();
+  unblockPlace();
+  await assert.rejects(inflight, err => err instanceof VenueError && err.kind === 'uncertain');
+  assert.equal(session.tradingView().status, 'ready');
+  holdPlace = null;
+
+  // P1-13a: account() 以入口时刻作 receivedAt（分页耗时 15s 不得后推 receivedAt）
+  const entryAt = now;
+  const snap = await connector.account(binding, ['BTCUSDT'], { signal: new AbortController().signal });
+  assert.equal(snap.receivedAt, entryAt);
+  assert.ok(now > entryAt);
+
+  // P1-13b: place() 推进 accountSequence，令更早开始的重叠 account() 读取失效
+  let finishAcct!: () => void;
+  let acctEntered!: () => void;
+  const acctReady = new Promise<void>(resolve => { acctEntered = resolve; });
+  onOrdersCall = async () => {
+    acctEntered();
+    await new Promise<void>(resolve => { finishAcct = resolve; });
+  };
+  const slowAcct = connector.account(binding, ['BTCUSDT'], { signal: new AbortController().signal });
+  await acctReady;
+  const placed = await connector.place(binding, request, { signal: new AbortController().signal, beforeSend: () => {} });
+  assert.equal(placed.remoteId, 'rfq-p1');
+  finishAcct();
+  await assert.rejects(slowAcct, err => err instanceof VenueError && err.kind === 'read-failed' && /更新/.test(err.message));
+
+  // P1-13c: account() 分页期间磁盘/会话 token 更换或移除 -> 返回前复检拒绝，不标 ready
+  onOrdersCall = async () => {
+    now += VARIATIONAL_SAVE_INTERVAL_MS;
+    await session.update({ token: renewed, revision: session.tradingView().revision });
+  };
+  await assert.rejects(
+    connector.account(binding, ['BTCUSDT'], { signal: new AbortController().signal }),
+    err => err instanceof VenueError && err.kind === 'read-failed' && /已变更/.test(err.message),
+  );
 });

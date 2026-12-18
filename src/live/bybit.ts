@@ -617,10 +617,15 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
               entries.set(entry.id, entry);
             }
           }
+          if (!Object.hasOwn(result, 'nextPageCursor') || result.nextPageCursor === undefined) {
+            if (rows.length < PAGE_SIZE) { cursor = ''; continue; }
+            throw new ShapeError('满页账单没有分页游标');
+          }
           const next = result.nextPageCursor;
-          if (next === undefined || next === null || next === '') cursor = '';
-          else if (typeof next !== 'string' || next.length > 2000 || /[\r\n\0]/.test(next) || cursors.has(next)) throw new ShapeError('账单分页游标无效或重复');
-          else { cursors.add(next); cursor = next; }
+          if (typeof next !== 'string' || next.length > 2000 || /[\r\n\0]/.test(next)) throw new ShapeError('账单分页游标无效');
+          if (!next) { cursor = ''; continue; }
+          if (rows.length === 0 || cursors.has(next)) throw new ShapeError('账单分页游标重复或空页仍有下一页');
+          cursors.add(next); cursor = next;
         } while (cursor);
       }
       return [...entries.values()].sort((a, b) => a.time - b.time || a.id.localeCompare(b.id));
@@ -672,8 +677,10 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       return { ...instrument };
     }),
 
-    quote: (symbol: string, { signal }: CallOptions) => reading(async () =>
-      (await import('./public-books.ts')).readPublicBook('bybit', symbol, signal, fetchImpl, now, timeoutMs)),
+    quote: (symbol: string, { signal }: CallOptions) => reading(async () => {
+      if (!canOrder(symbol)) throw new VenueError('read-failed', `${symbol} 不在 Bybit 可读合约内`);
+      return (await import('./public-books.ts')).readPublicBook('bybit', symbol, signal, fetchImpl, now, timeoutMs);
+    }),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
       if (symbols.length === 0 || symbols.some(symbol => !canOrder(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');

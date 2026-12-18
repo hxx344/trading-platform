@@ -716,8 +716,10 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       }
     }),
 
-    quote: (symbol: string, { signal }: CallOptions) => reading(async () =>
-      (await import('./public-books.ts')).readPublicBook('binance', symbol, signal, fetchImpl, now, timeoutMs)),
+    quote: (symbol: string, { signal }: CallOptions) => reading(async () => {
+      if (!canRead(symbol)) throw new VenueError('read-failed', `${symbol} 不在 Binance 可读合约内`);
+      return (await import('./public-books.ts')).readPublicBook('binance', symbol, signal, fetchImpl, now, timeoutMs, { allowExtraSymbol: true });
+    }),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
       if (symbols.length === 0 || symbols.some(symbol => !canRead(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');

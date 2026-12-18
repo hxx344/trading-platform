@@ -2008,10 +2008,10 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
         [false, 'canceled', '0', '0', before + 1, hedgeBefore]);
     });
 
-    await t.test('数字负量的即时过期保号，坏页已知 3 落库后重启，干净标的历史结案且仅对冲一次', async () => {
+    await t.test('缺成交量的即时过期保号，坏页已知 3 落库后重启，干净标的历史结案且仅对冲一次', async () => {
       const id = 'negative-receipt', before = marketCalls, hedgeBefore = fakeBn.orders.size;
       const original = { order_id: id, underlying: 'KAITO', side: 'buy', qty: '10', status: 'expired' };
-      const jobId = await acceptedLead(id, { ...original, filled_qty: -1 }, false);
+      const jobId = await acceptedLead(id, original, false);
       const settledRow = { ...original, filled_qty: '3', execution_price: '70.12' };
       const badRow = { order_id: Number.MAX_SAFE_INTEGER + 1, status: 'cancelled' };
       let fallback: Record<string, unknown>[] = [], exact: Record<string, unknown>[] = [settledRow, badRow];
@@ -2036,7 +2036,14 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
       assert.equal(ex.jobView(jobId).legs[0].filledQuantity, '3');
       assert.equal(ex.jobView(jobId).locked, true);
       assert.deepEqual(fillsAtSymbolRead, ['3', '3'], '重启后仍按已记成交核对标的历史');
+      // P0-2: 精确查询返回同量异价终态（69.00 vs 70.12）时触发 VarTerminalConflict 冻结，不得静默结案
       exact = [{ ...settledRow, execution_price: '69.00' }];
+      fallback = [settledRow];
+      await ex.tickJobs();
+      assert.equal(ex.jobView(jobId).locked, true);
+      assert.equal(ex.jobView(jobId).legs[0].operation?.state, 'open');
+      // 两源终态一致后按 3 结案并仅对冲一次
+      exact = [settledRow];
       fallback = [settledRow];
       const job = await settle({ ex, advance } as Harness, jobId);
       assert.deepEqual([job.locked, job.legs[0].operation?.state, job.legs[0].filledQuantity, job.legs[1].filledQuantity,
@@ -2765,12 +2772,14 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
       (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'not-sent' && /与预期 crypto 不符/.test(err.message),
     );
     const mismatchReduceIdx = seenInstruments.length;
-    const r2IntcCryptoReduce = await varConn.place(
-      varBinding,
-      { clientOrderId: 'r2-intc-reduce-crypto', symbol: 'INTCUSDT', side: 'sell', positionSide: 'short', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: true },
-      { signal: ac.signal, beforeSend() {}, positionMode: 'one-way', expectedAssetClass: 'crypto' },
+    await assert.rejects(
+      varConn.place(
+        varBinding,
+        { clientOrderId: 'r2-intc-reduce-crypto', symbol: 'INTCUSDT', side: 'sell', positionSide: 'short', quantity: '20', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: true },
+        { signal: ac.signal, beforeSend() {}, positionMode: 'one-way', expectedAssetClass: 'crypto' },
+      ),
+      (err: unknown) => err instanceof Error && 'kind' in err && (err as { kind: string }).kind === 'uncertain',
     );
-    assert.equal(r2IntcCryptoReduce.status, 'acknowledged');
     assert.equal((seenInstruments[mismatchReduceIdx] as { instrument_type?: string }).instrument_type, 'perpetual_future');
 
     now += 61_000;

@@ -2,7 +2,7 @@
 // 股票 / ETF 合约。只发 IOC 限价单（Hyperliquid 没有市价单），按自编号（cloid）查单与撤单。
 // 应答分类：发送前的任何失败是 not-sent；应答 `status: err`、单笔 `error`、HTTP 400/422/429 是明确拒绝；其余读不懂的应答、超时、
 // 5xx 一律 uncertain，不重发（L039）。查单只有 `unknownOid` 才算查无；成交量由委托剩余量与逐笔成交两头核对（L093、L212）。
-import { VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type SendOptions, type VenueConnector } from '../connector.ts';
+import { OrderOwnerConflict, VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type SendOptions, type VenueConnector } from '../connector.ts';
 import type { AccountBinding, AccountSnapshot, Instrument, OpenOrder, Position, PositionSide, Quote } from '../contracts.ts';
 import { parseQuote } from '../contracts.ts';
 import { add, cmp, fromUnits, isMultiple, isZero, sub, units } from '../decimal.ts';
@@ -394,7 +394,10 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       if (refused === null && status !== 'success') throw new VenueError('uncertain', `${profile.label} 撤单应答读不懂`);
       let report: OrderReport | null;
       try { report = await findOrder(key, request, signal, 'uncertain', remoteId); }
-      catch (error) { throw new VenueError('uncertain', `${profile.label} 撤单${refused === null ? '已受理' : '被拒'}，委托回报读取失败：${describe(error)}`); }
+      catch (error) {
+        if (error instanceof OrderOwnerConflict) throw error;
+        throw new VenueError('uncertain', `${profile.label} 撤单${refused === null ? '已受理' : '被拒'}，委托回报读取失败：${describe(error)}`);
+      }
       if (report === null) throw new VenueError('uncertain', `${profile.label} 撤单${refused === null ? '已受理' : '被拒'}，但查不到该委托`);
       if (refused !== null && !report.terminal) throw new VenueError('rejected', `${profile.label} 拒绝撤单：${refused}`);
       return report;

@@ -8,11 +8,20 @@ export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 export const MAX_BODY_BYTES = 2 * 1024 * 1024;
 /** Venue ids are 64-bit integers on the wire; they are kept as their exact digits, never as a rounded double. */
 const ID_KEYS = new Set(['orderId', 'algoId', 'uid', 'userID', 'lastUpdateId', 'tranId', 'accountId']);
-function idReviver(key: string, value: unknown, context?: { source?: string }): unknown {
-  if (!ID_KEYS.has(key) || typeof value !== 'number') return value;
+function reviveId(value: unknown, context?: { source?: string }): unknown {
+  if (typeof value !== 'number') return value;
   if (context?.source !== undefined && /^\d{1,30}$/.test(context.source)) return context.source;
   if (Number.isSafeInteger(value) && value >= 0) return String(value);
   throw new ExchangeResponseError('invalid_data');
+}
+function idReviver(key: string, value: unknown, context?: { source?: string }): unknown {
+  return ID_KEYS.has(key) ? reviveId(value, context) : value;
+}
+function reviverFor(extraKeys?: readonly string[] | ReadonlySet<string>): (key: string, value: unknown, context?: { source?: string }) => unknown {
+  if (!extraKeys) return idReviver;
+  const extra = extraKeys instanceof Set ? extraKeys : new Set(extraKeys);
+  if (extra.size === 0) return idReviver;
+  return (key, value, context) => (ID_KEYS.has(key) || extra.has(key) ? reviveId(value, context) : value);
 }
 
 export interface HttpRequest {
@@ -21,6 +30,8 @@ export interface HttpRequest {
   headers?: Record<string, string>;
   body?: string;
   maxBytes?: number;
+  /** Additional venue-specific 64-bit integer ID field names to preserve as exact digit strings. */
+  idKeys?: readonly string[] | ReadonlySet<string>;
   /**
    * A body that is not JSON answers `{ status, data: undefined }` instead of failing: for venues that refuse a request with a
    * plain-text 4xx (Hyperliquid), where the status alone is the answer. A body over the size limit still fails.
@@ -68,7 +79,7 @@ export async function exchange(fetchImpl: FetchLike, timeoutMs: number, request:
     } catch { throw failure('网络请求失败'); }
     if (!response || response.redirected || (response.status >= 300 && response.status < 400)) throw failure('交易所应答被重定向');
     let data: unknown;
-    try { data = await readJsonResponse(response, { maxBytes: request.maxBytes ?? MAX_BODY_BYTES, signal: controller.signal, reviver: idReviver }); }
+    try { data = await readJsonResponse(response, { maxBytes: request.maxBytes ?? MAX_BODY_BYTES, signal: controller.signal, reviver: reviverFor(request.idKeys) }); }
     catch (error) {
       const tooLarge = error instanceof ExchangeResponseError && error.code === 'response_limit';
       // Only a body read to its end that is not JSON; a body cut short by the network still fails.

@@ -228,6 +228,15 @@ export interface GateMarketOptions {
 
 export type GateMarket = ReturnType<typeof createGateMarket>;
 
+function untilAborted<T>(flight: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = (): void => reject(new VenueError('read-failed', 'Gate 合约目录读取已取消'));
+    if (signal.aborted) return stop();
+    signal.addEventListener('abort', stop, { once: true });
+    flight.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+
 export function createGateMarket(options: GateMarketOptions = {}) {
   const fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
   const host = options.host ?? GATE_HOST;
@@ -238,15 +247,15 @@ export function createGateMarket(options: GateMarketOptions = {}) {
     throw new Error('Gate 行情单次请求超时须在 100–15000 毫秒之间');
   }
   let catalog: Catalog | null = null;
-  let loading: Promise<Catalog> | null = null;
+  let flight: { read: Promise<Catalog>; owner: AbortSignal } | null = null;
   const live = new Map<string, { contract: GateContract; expiresAt: number }>();
 
-  async function publicGet(path: string, query: string, signal: AbortSignal, maxBytes = 1024 * 1024): Promise<unknown> {
+  async function publicGet(path: string, query: string, signal: AbortSignal, maxBytes = 1024 * 1024, idKeys?: readonly string[]): Promise<unknown> {
     const url = `${host}${path}${query ? `?${query}` : ''}`;
     const reply = await exchange(
       fetchImpl,
       timeoutMs,
-      { url, method: 'GET', headers: { Accept: 'application/json' }, allowUnparsed: true, maxBytes },
+      { url, method: 'GET', headers: { Accept: 'application/json' }, allowUnparsed: true, maxBytes, ...(idKeys ? { idKeys } : {}) },
       { signal },
     );
     if (reply.status !== 200) {
@@ -277,22 +286,38 @@ export function createGateMarket(options: GateMarketOptions = {}) {
   }
 
   async function readCatalog(signal: AbortSignal, maxAgeMs = catalogTtlMs): Promise<Catalog> {
-    // A concurrent account snapshot must not reuse the old multiplier during
-    // an execution-time refresh. A failed refresh cannot renew the cache.
-    if (loading) {
-      try { return await loading; } catch { signal.throwIfAborted(); }
-    }
-    const time = now();
-    if (catalog && time >= catalog.receivedAt && time - catalog.receivedAt < Math.min(maxAgeMs, catalogTtlMs)) {
-      return catalog;
-    }
-    const pending = loadCatalog(signal);
-    loading = pending;
-    try {
-      catalog = await pending;
-      return catalog;
-    } finally {
-      if (loading === pending) loading = null;
+    if (signal.aborted) throw new VenueError('read-failed', 'Gate 合约目录读取已取消');
+    const forced = maxAgeMs <= 0;
+    for (;;) {
+      // A concurrent account snapshot must not reuse the old multiplier during
+      // an execution-time refresh. A failed refresh cannot renew or fall back to stale cache.
+      const joined = flight;
+      if (joined) {
+        try {
+          return await untilAborted(joined.read, signal);
+        } catch (error) {
+          if (joined.owner.aborted && !signal.aborted) continue;
+          throw error;
+        }
+      }
+      const time = now();
+      if (!forced && catalog && time >= catalog.receivedAt && time - catalog.receivedAt < Math.min(maxAgeMs, catalogTtlMs)) {
+        return catalog;
+      }
+      if (forced) catalog = null;
+      let current!: { read: Promise<Catalog>; owner: AbortSignal };
+      const read = (async () => {
+        try {
+          const loaded = await loadCatalog(signal);
+          catalog = loaded;
+          return loaded;
+        } finally {
+          if (flight === current) flight = null;
+        }
+      })();
+      current = { read, owner: signal };
+      flight = current;
+      return await read;
     }
   }
 
@@ -357,7 +382,7 @@ export function createGateMarket(options: GateMarketOptions = {}) {
     }
     const rules = await spec(symbol, signal);
     const query = `contract=${encodeURIComponent(resolved.venueSymbol)}&limit=${limit}&with_id=true`;
-    const data = await publicGet(`${GATE_FUTURES_PREFIX}/order_book`, query, signal, 1024 * 1024);
+    const data = await publicGet(`${GATE_FUTURES_PREFIX}/order_book`, query, signal, 1024 * 1024, ['id']);
     const receivedAt = now();
     const body = record(data, '盘口');
     const parseSide = (value: unknown, name: string, descending: boolean): GateBookLevel[] => {
@@ -380,7 +405,12 @@ export function createGateMarket(options: GateMarketOptions = {}) {
     const asks = parseSide(body.asks, '卖盘', false);
     if (cmp(bids[0]!.price, asks[0]!.price) >= 0) throw new ShapeError('盘口交叉');
     const sourceTime = parseGateSecondsMs(body.current ?? body.update, '盘口时间');
-    const id = typeof body.id === 'number' && Number.isSafeInteger(body.id) ? body.id : null;
+    const parsedId = typeof body.id === 'number'
+      ? body.id
+      : typeof body.id === 'string' && /^\d{1,16}$/.test(body.id.trim())
+        ? Number(body.id.trim())
+        : NaN;
+    const id = Number.isSafeInteger(parsedId) && parsedId >= 0 ? parsedId : null;
     return { symbol, venueSymbol: resolved.venueSymbol, bids, asks, sourceTime, receivedAt, id };
   }
 

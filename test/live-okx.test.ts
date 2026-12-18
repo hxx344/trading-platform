@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { VenueError } from '../src/connector.ts';
+import { ContractError } from '../src/contracts.ts';
 import { createExecutor } from '../src/executor.ts';
 import { PreflightError } from '../src/live/permissions.ts';
 import { createDynamicOkxConnector, createOkxConnector, fromClOrdId, toClOrdId } from '../src/live/okx.ts';
@@ -570,4 +571,49 @@ test('服务启动（OKX 账户）：按账户加进程锁、启动检查不通�
     assert.deepEqual(oil.connectors.map(connector => connector.venue), ['okx']);
     await assert.rejects(prepareOil(config as never, keys, { fetchImpl: venue.fetch, now: () => venue.clock }), /已被本机另一个/);
   } finally { oil.locks.release(); }
+});
+
+test('OKX 回归（P1-8/P1-9）：交叉盘口统一抛 VenueError(read-failed)；code="2" 与含 ordId/异 clOrdId 的拒单回执均归 uncertain', async () => {
+  const { venue, connector } = setup();
+  // P1-8: OKX 交叉盘口统一抛 VenueError('read-failed') 而非 ContractError(502)
+  venue.script('GET /api/v5/market/books', () => json({ code: '0', msg: '', data: [{ bids: [['70.20', '5', '0', '1']], asks: [['70.10', '5', '0', '1']], ts: String(venue.clock) }] }));
+  await assert.rejects(
+    connector.quote('CLUSDT', { signal: signal() }),
+    (error: unknown) => error instanceof VenueError && error.kind === 'read-failed' && !(error instanceof ContractError),
+  );
+
+  // P1-9a: 顶层 code='2'（部分成功）即使内层 sCode 为已知拒单码，也必须归 uncertain
+  venue.script('POST /api/v5/trade/order', () => json({
+    code: '2', msg: 'Partial failure',
+    data: [{ ordId: '', clOrdId: toClOrdId(order().clientOrderId), sCode: '51008', sMsg: 'Insufficient margin' }],
+  }));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
+
+  // P1-9b: code='1' 但返回非空 ordId -> uncertain（不得判 rejected 跳过查单）
+  venue.script('POST /api/v5/trade/order', () => json({
+    code: '1', msg: 'Failed',
+    data: [{ ordId: '999999', clOrdId: toClOrdId(order().clientOrderId), sCode: '51008', sMsg: 'Insufficient margin' }],
+  }));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
+
+  // P1-9c: code='1' 但返回他单 clOrdId -> uncertain
+  venue.script('POST /api/v5/trade/order', () => json({
+    code: '1', msg: 'Failed',
+    data: [{ ordId: '', clOrdId: 'otherclientid999', sCode: '51008', sMsg: 'Insufficient margin' }],
+  }));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
+
+  // P1-9d: 干净拒单（code='1', ordId='', clOrdId 匹配）仍判 rejected
+  venue.script('POST /api/v5/trade/order', () => json({
+    code: '1', msg: 'Failed',
+    data: [{ ordId: '', clOrdId: toClOrdId(order().clientOrderId), sCode: '51008', sMsg: 'Insufficient margin' }],
+  }));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('rejected'));
+
+  // P1-9e: cancel 返回 code='1' 但带他单 clOrdId -> uncertain
+  venue.script('POST /api/v5/trade/cancel-order', () => json({
+    code: '1', msg: 'Failed',
+    data: [{ ordId: '', clOrdId: 'otherclientid999', sCode: '51400', sMsg: 'Cancel failed' }],
+  }));
+  await assert.rejects(connector.cancel(binding(), order(), send()), kind('uncertain'));
 });

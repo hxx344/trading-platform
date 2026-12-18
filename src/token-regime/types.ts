@@ -228,6 +228,7 @@ export type HolderSourceMode = 'blockscout_v2' | 'rpc_multicall3';
 export interface HolderSnapshotRecord {
   tokenId: string;
   chainId: TokenRegimeChainId;
+  tokenAddress?: string | null;
   capturedAt: number;
   sourceMode: HolderSourceMode;
   top10Pct: number | null;
@@ -1283,6 +1284,21 @@ export function applyRegimeDebounce(
       next: {
         confirmed: prev.confirmed,
         confirmedSince: prev.confirmedSince ?? now,
+        pendingCandidate: null,
+        pendingCount: 0,
+      },
+      switched: false,
+      fromRegime: null,
+      toRegime: null,
+    };
+  }
+
+  // 数据暂缺/断源时保留上一个已确认有效阶段，防止短暂断流将阶段覆写为 insufficient_data 并在恢复后丢失切换历史与飞书告警（#77 §六 P1-18）
+  if (target === 'insufficient_data' && prev.confirmed !== 'insufficient_data') {
+    return {
+      next: {
+        confirmed: prev.confirmed,
+        confirmedSince: prev.confirmedSince,
         pendingCandidate: null,
         pendingCount: 0,
       },

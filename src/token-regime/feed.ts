@@ -1201,8 +1201,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const liveQ = liveQuotesForSymbol(token.symbol, now(), token.id);
       for (const vr of histRes) {
         rt.lastVenueErrors[vr.exchange] = vr.error;
-        // 仅当接口明确返回数据或“无合约数据”时记为已尝试回补；冷却/临时失败下次仍允许回补
-        if (vr.ok || (vr.error !== null && vr.error.includes('无'))) {
+        // 仅当接口成功返回数据或结构化确认无该合约（notListed: true）时记为已尝试回补；冷却/限流/其他业务错误下次仍允许 100 根回补（#77 §六 P1-20）
+        if (vr.ok || vr.notListed === true) {
           rt.backfill1hAttemptedVenues.add(vr.exchange);
         }
         const bars1hOnly = vr.bars.filter(b => b.interval === '1h');
@@ -1232,7 +1232,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         if (interrupted()) break;
         let any4hSuccessOrConclusive = false;
         for (const vr of hist4hRes) {
-          if (vr.ok || (vr.error !== null && vr.error.includes('无'))) {
+          if (vr.ok || vr.notListed === true) {
             rt.backfill4hAttemptedVenues.add(vr.exchange);
             any4hSuccessOrConclusive = true;
           }
@@ -1301,6 +1301,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
             const snap: HolderSnapshotRecord = {
               tokenId: token.id,
               chainId: ch.chainId,
+              tokenAddress: ch.tokenAddress,
               capturedAt: at,
               sourceMode: hRes.sourceMode,
               top10Pct: sumTop(10),
@@ -1687,7 +1688,19 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
 
     saveWatchedToken(input) {
       const at = now();
+      const normalizedSym = normalizeSymbol(input.symbol);
+      const prevId = input.id?.trim() || (normalizedSym ? normalizedSym.toLowerCase() : '');
+      const prevChains = prevId ? store.getWatchedToken(prevId)?.chains ?? null : null;
       const saved = store.saveWatchedToken(input, at);
+      const chainSig = (chains: readonly { chainId: number; tokenAddress: string; decimals: number; blockscoutBaseUrl: string | null }[] | null) =>
+        (chains ?? [])
+          .map(c => `${c.chainId}:${normalizeEvmAddress(c.tokenAddress)}:${c.decimals}:${c.blockscoutBaseUrl ?? ''}`)
+          .sort()
+          .join('|');
+      if (prevChains !== null && chainSig(prevChains) !== chainSig(saved.chains)) {
+        const rt = runtimeByTokenId.get(saved.id);
+        if (rt) rt.lastHolderAt = 0;
+      }
       writeEpoch++;
       if (input.enabled === false) interruptSampling(saved.id);
       return buildStateView(at);

@@ -83,7 +83,7 @@ function fixture() {
       if (path.endsWith('/market/tickers') && url.includes('bybit')) return Response.json({
         retCode: 0, time: f.sourceAt,
         result: { list: [
-          { symbol: 'XUSDT', markPrice: '2', openInterest: '20', openInterestValue: '40', turnover24h: '100',
+          { symbol: 'XUSDT', markPrice: '2', openInterest: '40', openInterestValue: '80', turnover24h: '100',
             fundingIntervalHour: '1', fundingRate: '0.000075' },
           { symbol: 'ZUSDT', fundingRate: '0.0003' },
           { symbol: 'AUSDT', fundingRate: '0.0003', fundingIntervalHour: '0' },
@@ -487,5 +487,310 @@ test('#202 旧版原值不混入新基线，重启后同桶旧来源不覆写已
     try {
       assert.equal(old.prepare('SELECT funding_rate_8h FROM perp_bar_samples').get()!.funding_rate_8h, 0.0003);
     } finally { old.close(); }
+  });
+});
+
+test('P1-17 Bybit V5 单边 OI 优先与双边折半，旧双边库行升级隔离且新写入保留双边旧列支持回滚', async () => {
+  const clients = createTokenRegimeClients({
+    now: () => start,
+    fetchImpl: async url => {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/v5/market/tickers') && url.includes('bybit')) {
+        return Response.json({
+          retCode: 0,
+          time: start,
+          result: {
+            list: [
+              {
+                symbol: 'SINGLEUSDT',
+                markPrice: '2',
+                singleOpenInterest: '30',
+                singleOpenInterestValue: '60',
+                openInterest: '60',
+                openInterestValue: '120',
+                turnover24h: '100',
+                fundingIntervalHour: '8',
+                fundingRate: '0.0001',
+              },
+              {
+                symbol: 'DOUBLEUSDT',
+                markPrice: '4',
+                openInterest: '50',
+                openInterestValue: '200',
+                turnover24h: '500',
+                fundingIntervalHour: '8',
+                fundingRate: '0.0001',
+              },
+            ],
+          },
+        });
+      }
+      if (path.endsWith('/v5/market/kline')) {
+        return Response.json({
+          retCode: 0,
+          result: {
+            list: [
+              [String(bucket), '2', '2', '2', '2', '10', '20'],
+              [String(bucket - hour), '2', '2', '2', '2', '10', '20'],
+            ],
+          },
+        });
+      }
+      if (path.endsWith('/v5/market/open-interest')) {
+        return Response.json({
+          retCode: 0,
+          result: {
+            list: [
+              { timestamp: String(bucket), singleOpenInterest: '15', openInterest: '30' },
+              { timestamp: String(bucket - hour), openInterest: '40' },
+            ],
+          },
+        });
+      }
+      return Response.json({ code: '0', data: [] });
+    },
+  });
+  try {
+    const bulk = await clients.fetchBulkPerpMarkets();
+    const singleRow = bulk.rows.find(r => r.exchange === 'bybit' && r.symbol === 'SINGLEUSDT')!;
+    const doubleRow = bulk.rows.find(r => r.exchange === 'bybit' && r.symbol === 'DOUBLEUSDT')!;
+    assert.deepEqual([singleRow.oiCoin, singleRow.oiUsd], [30, 60], '存在 singleOpenInterest 时不二次折半');
+    assert.deepEqual([doubleRow.oiCoin, doubleRow.oiUsd], [25, 100], '仅存在双边 openInterest 时必须折半对齐单边口径');
+
+    const hist = await clients.fetchTokenPerpHistory('single', 'SINGLE', '1h', 24);
+    const bybitHist = hist.find(h => h.exchange === 'bybit')!;
+    assert.equal(bybitHist.ok, true);
+    assert.deepEqual(
+      bybitHist.bars.map(b => [b.bucketTs, b.oiCoin, b.oiUsd]),
+      [
+        [bucket - hour, 20, 40],
+        [bucket, 15, 30],
+      ],
+    );
+  } finally {
+    await clients.close();
+  }
+
+  await withTempDir('tp-regime-bybit-oi-v2-', async dir => {
+    const dbPath = join(dir, TOKEN_REGIME_DB_FILE);
+    const legacy = new DatabaseSync(dbPath);
+    try {
+      legacy.exec(`CREATE TABLE perp_bar_samples (
+        token_id TEXT, exchange TEXT, interval TEXT, bucket_ts INTEGER, close_price REAL,
+        oi_coin REAL, oi_usd REAL, funding_rate_8h REAL, volume_usd REAL,
+        PRIMARY KEY (token_id, exchange, interval, bucket_ts)
+      )`);
+      legacy.prepare("INSERT INTO perp_bar_samples VALUES ('bn','bybit','1h',?,2,200,400,NULL,100)").run(bucket - hour);
+      legacy.prepare("INSERT INTO perp_bar_samples VALUES ('bn','binance','1h',?,2,100,200,NULL,100)").run(bucket - hour);
+    } finally {
+      legacy.close();
+    }
+
+    const store = createTokenRegimeStore({ dir });
+    try {
+      const before = store.queryPerpBars('bn', '1h', bucket - hour, start);
+      const oldBybit = before.find(b => b.exchange === 'bybit')!;
+      const oldBinance = before.find(b => b.exchange === 'binance')!;
+      assert.deepEqual([oldBybit.oiCoin, oldBybit.oiUsd], [null, null], '升级前双边 Bybit 旧行不得混入新版单边基线');
+      assert.deepEqual([oldBinance.oiCoin, oldBinance.oiUsd], [100, 200], '非 Bybit 历史行保持可读');
+
+      store.upsertPerpBars([{
+        tokenId: 'bn', exchange: 'bybit', interval: '1h', bucketTs: bucket,
+        closePrice: 2, oiCoin: 100, oiUsd: 200, fundingRate8h: null, volumeUsd: 50,
+      }]);
+      const latestBybit = store.queryPerpBars('bn', '1h', bucket, start).find(b => b.exchange === 'bybit')!;
+      assert.deepEqual([latestBybit.oiCoin, latestBybit.oiUsd], [100, 200]);
+    } finally {
+      store.close();
+    }
+
+    const raw = new DatabaseSync(dbPath);
+    try {
+      const row = raw.prepare(
+        "SELECT oi_coin, oi_usd, oi_coin_v2, oi_usd_v2 FROM perp_bar_samples WHERE exchange = 'bybit' AND bucket_ts = ?",
+      ).get(bucket) as { oi_coin: number; oi_usd: number; oi_coin_v2: number; oi_usd_v2: number };
+      assert.deepEqual([row.oi_coin_v2, row.oi_usd_v2], [100, 200]);
+      assert.deepEqual([row.oi_coin, row.oi_usd], [200, 400], '旧列同步保留双边值确保回滚 v0.327.0 零跳变');
+    } finally {
+      raw.close();
+    }
+  });
+});
+
+test('P1-19 三所历史 OI 限流透传冷却，L214 闭合历史桶仅允许 NULL OI 单向补齐且绝不覆写已确认值', async () => {
+  const clients = createTokenRegimeClients({
+    now: () => start,
+    fetchImpl: async url => {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/fapi/v1/klines')) return Response.json([[bucket, '', '', '', '5', '', '', '100']]);
+      if (path.endsWith('/futures/data/openInterestHist')) return new Response('rate limited', { status: 429 });
+      if (path.endsWith('/fapi/v1/openInterest')) return Response.json({});
+      if (path.endsWith('/fapi/v1/premiumIndex') || path.endsWith('/fapi/v1/fundingInfo')) return Response.json([]);
+      if (path.endsWith('/api/v5/market/candles')) return Response.json({ code: '0', data: [[String(bucket), '5', '5', '5', '5', '10', '50', '50']] });
+      if (path.endsWith('/api/v5/rubik/stat/contracts/open-interest-history')) return Response.json({ code: '50011', data: [] });
+      if (path.endsWith('/v5/market/kline')) return Response.json({ retCode: 0, result: { list: [[String(bucket), '5', '5', '5', '5', '10', '50']] } });
+      if (path.endsWith('/v5/market/open-interest')) return Response.json({ retCode: 10006, result: { list: [] } });
+      return Response.json([]);
+    },
+  });
+  try {
+    const res = await clients.fetchTokenPerpHistory('bn', 'BN', '1h', 24);
+    assert.equal(res.every(r => r.ok), true, 'K 线正常时子请求 OI 限流保留 K 线但必须触发冷却');
+    const cd = clients.getCooldownSnapshot();
+    assert.ok((cd['venue:binance'] ?? 0) > start, 'Binance openInterestHist 429 必须触发 venue:binance 冷却');
+    assert.ok((cd['venue:okx'] ?? 0) > start, 'OKX open-interest-history 50011 必须触发 venue:okx 冷却');
+    assert.ok((cd['venue:bybit'] ?? 0) > start, 'Bybit open-interest 10006 必须触发 venue:bybit 冷却');
+  } finally {
+    await clients.close();
+  }
+
+  await withTempDir('tp-regime-oi-null-backfill-', async dir => {
+    const store = createTokenRegimeStore({ dir });
+    try {
+      for (const exchange of ['binance', 'bybit'] as const) {
+        store.upsertPerpBars([
+          { tokenId: 'bn', exchange, interval: '1h', bucketTs: bucket - 2 * hour, closePrice: 5, oiCoin: 50, oiUsd: 250, fundingRate8h: null, volumeUsd: 100 },
+          { tokenId: 'bn', exchange, interval: '1h', bucketTs: bucket - hour, closePrice: 5, oiCoin: null, oiUsd: null, fundingRate8h: null, volumeUsd: 100 },
+          { tokenId: 'bn', exchange, interval: '1h', bucketTs: bucket, closePrice: 5, oiCoin: 80, oiUsd: 400, fundingRate8h: null, volumeUsd: 100 },
+        ]);
+        // 后续轮询补回闭合历史桶的 OI：仅 bucket-hour 为 NULL 允许补齐；bucket-2h 已有值绝不可被覆写（L214）
+        store.upsertPerpBars([
+          { tokenId: 'bn', exchange, interval: '1h', bucketTs: bucket - 2 * hour, closePrice: 99, oiCoin: 999, oiUsd: 9999, fundingRate8h: null, volumeUsd: 999 },
+          { tokenId: 'bn', exchange, interval: '1h', bucketTs: bucket - hour, closePrice: 99, oiCoin: 60, oiUsd: 300, fundingRate8h: null, volumeUsd: 999 },
+        ]);
+      }
+      const rows = store.queryPerpBars('bn', '1h', bucket - 2 * hour, start);
+      for (const exchange of ['binance', 'bybit'] as const) {
+        const b2 = rows.find(r => r.exchange === exchange && r.bucketTs === bucket - 2 * hour)!;
+        const b1 = rows.find(r => r.exchange === exchange && r.bucketTs === bucket - hour)!;
+        assert.deepEqual([b2.closePrice, b2.oiCoin, b2.oiUsd], [5, 50, 250], `${exchange} 已确认闭合桶不可覆写`);
+        assert.deepEqual([b1.closePrice, b1.oiCoin, b1.oiUsd], [5, 60, 300], `${exchange} 缺失 NULL OI 闭合桶应单向补齐且不改价格`);
+      }
+    } finally {
+      store.close();
+    }
+
+    const raw = new DatabaseSync(join(dir, TOKEN_REGIME_DB_FILE));
+    try {
+      const filledBybit = raw.prepare(
+        "SELECT oi_coin, oi_usd, oi_coin_v2, oi_usd_v2 FROM perp_bar_samples WHERE exchange = 'bybit' AND bucket_ts = ?",
+      ).get(bucket - hour) as { oi_coin: number; oi_usd: number; oi_coin_v2: number; oi_usd_v2: number };
+      assert.deepEqual([filledBybit.oi_coin_v2, filledBybit.oi_usd_v2, filledBybit.oi_coin, filledBybit.oi_usd], [60, 300, 120, 600]);
+    } finally {
+      raw.close();
+    }
+  });
+});
+
+test('P1-20 OKX/Bybit 严格校验业务码与结构化 notListed，临时业务错误与含“无”字报错不误封 100 根回补', async () => {
+  let nowTs = start;
+  let okxCode = '50001';
+  let bybitRetCode = 10002;
+  const clients = createTokenRegimeClients({
+    now: () => nowTs,
+    fetchImpl: async url => {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/api/v5/public/open-interest') || path.endsWith('/api/v5/market/tickers')) {
+        return Response.json({ code: okxCode, msg: 'service busy', data: [] });
+      }
+      if (path.endsWith('/api/v5/market/candles')) {
+        return Response.json({ code: okxCode, msg: 'err', data: [] });
+      }
+      if (path.endsWith('/api/v5/rubik/stat/contracts/open-interest-history')) {
+        return Response.json({ code: '0', data: [] });
+      }
+      if (path.endsWith('/v5/market/kline')) {
+        return Response.json({ retCode: bybitRetCode, retMsg: 'err', result: { list: [] } });
+      }
+      if (path.endsWith('/v5/market/open-interest')) {
+        return Response.json({ retCode: 0, result: { list: [] } });
+      }
+      if (path.endsWith('/fapi/v1/klines')) return Response.json([[bucket, '', '', '', '5', '', '', '100']]);
+      return Response.json([]);
+    },
+  });
+  try {
+    const bulkErr = await clients.fetchBulkPerpMarkets();
+    assert.equal(bulkErr.venueStatus.okx.ok, false, 'OKX 非 0 业务码不得静默判成空列表成功');
+
+    // 越过 bulk 失败的 30s 冷却后验证单币历史对非 0 业务码的严格校验
+    nowTs += 31_000;
+    const transientHist = await clients.fetchTokenPerpHistory('bn', 'BN', '1h', 100);
+    const okxErr = transientHist.find(r => r.exchange === 'okx')!;
+    const bybitErr = transientHist.find(r => r.exchange === 'bybit')!;
+    assert.deepEqual([okxErr.ok, okxErr.notListed], [false, false]);
+    assert.match(okxErr.error ?? '', /50001/);
+    assert.deepEqual([bybitErr.ok, bybitErr.notListed], [false, false]);
+    assert.match(bybitErr.error ?? '', /10002/);
+
+    okxCode = '51001';
+    bybitRetCode = 10001;
+    const unlistedHist = await clients.fetchTokenPerpHistory('bn', 'BN', '1h', 100);
+    const okxUnlisted = unlistedHist.find(r => r.exchange === 'okx')!;
+    const bybitUnlisted = unlistedHist.find(r => r.exchange === 'bybit')!;
+    assert.deepEqual([okxUnlisted.ok, okxUnlisted.notListed], [false, true]);
+    assert.deepEqual([bybitUnlisted.ok, bybitUnlisted.notListed], [false, true]);
+  } finally {
+    await clients.close();
+  }
+
+  await withTempDir('tp-regime-not-listed-feed-', async dir => {
+    let clock = start;
+    let conclusive = false;
+    const calls: Array<{ interval: string; limit: number }> = [];
+    const store = createTokenRegimeStore({ dir });
+    store.saveWatchedToken({ id: 'nl', symbol: 'NL', chains: [] }, clock - 60_000);
+    const feed = createTokenRegimeFeed({
+      dir,
+      store,
+      now: () => clock,
+      clients: {
+        fetchBulkPerpMarkets: async () => ({ rows: [], venueStatus: {} }),
+        fetchBinanceOpenInterestBatch: async () => new Map(),
+        fetchTokenPerpHistory: async (tokenId, _symbol, interval, limit) => {
+          calls.push({ interval, limit });
+          const bar = { tokenId, exchange: 'binance', interval, bucketTs: bucket, closePrice: 2, oiCoin: 100, oiUsd: 200, fundingRate8h: 0, volumeUsd: 100 };
+          return [
+            { exchange: 'binance', ok: true, notListed: false, bars: [bar], latestOiCoin: 100, latestFunding8h: 0, error: null },
+            conclusive
+              ? { exchange: 'okx', ok: false, notListed: true, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 OKX 合约数据' }
+              : { exchange: 'okx', ok: false, notListed: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无法连接 OKX（服务暂不可用）' },
+            conclusive
+              ? { exchange: 'bybit', ok: false, notListed: true, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 Bybit 合约数据' }
+              : { exchange: 'bybit', ok: false, notListed: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: 'Bybit K线返回业务错误 retCode=10002' },
+          ];
+        },
+        scanErc20Transfers: async () => ({ ok: true, events: [], lastBlock: 1, lastBlockHash: null, reorgDetected: false, truncated: false, endpointLabel: 'mock', error: null }),
+        fetchHolders: async () => ({ ok: true, sourceMode: 'rpc_multicall3', totalSupply: null, holders: [], error: null, blockscoutCooldownUntil: null }),
+        fetchDexScreenerBatch: async () => ({ byAddress: new Map(), error: null }),
+        fetchLlamaValuation: async () => ({ ok: true, tvlUsd: null, fdvUsd: null, mcapUsd: null, source: 'mock', error: null }),
+        searchCandidates: async q => ({ query: q, contracts: [], protocols: [], errors: [] }),
+        getCooldownSnapshot: () => ({}),
+        close: async () => {},
+      },
+    });
+    try {
+      await feed.pollOnce();
+      assert.deepEqual(calls, [{ interval: '1h', limit: 100 }, { interval: '4h', limit: 100 }]);
+      // 第 2 轮（+1m）：上一轮 OKX 报错虽然含“无”字但 notListed=false，1h 必须继续 100 根补拉（4h 已有 binance 走 4h 节流）
+      clock += 60_000;
+      await feed.pollOnce();
+      assert.deepEqual(calls.slice(2), [{ interval: '1h', limit: 100 }]);
+      // 第 3 轮（+4h）：4h 节流到期，由于 OKX/Bybit 尚未结构化确认 notListed，4h 仍必须按 100 根回补而非降为 12 根
+      clock += 4 * hour;
+      conclusive = true;
+      await feed.pollOnce();
+      assert.deepEqual(calls.slice(3), [{ interval: '1h', limit: 100 }, { interval: '4h', limit: 100 }]);
+      // 第 4 轮（+1m）：已结构化返回 notListed=true，1h 降为 24 根且 4h 跳过
+      clock += 60_000;
+      await feed.pollOnce();
+      assert.deepEqual(calls.slice(5), [{ interval: '1h', limit: 24 }]);
+      // 第 5 轮（+4h）：4h 节流到期后降为增量 12 根
+      clock += 4 * hour;
+      await feed.pollOnce();
+      assert.deepEqual(calls.slice(6), [{ interval: '1h', limit: 24 }, { interval: '4h', limit: 12 }]);
+    } finally {
+      feed.close();
+    }
   });
 });

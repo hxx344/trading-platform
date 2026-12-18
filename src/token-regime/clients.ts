@@ -32,6 +32,7 @@ import {
   TOKEN_REGIME_CHAIN_META,
   TOKEN_REGIME_LOG_COLD_START_LOOKBACK_BLOCKS,
   TOKEN_REGIME_LOG_OVERLAP_BLOCKS,
+  validBlockscoutUrl,
   type TokenRegimeChainId,
 } from './contracts.ts';
 import type {
@@ -79,10 +80,24 @@ export type BinanceOiBatch = ReadonlyMap<string, BinanceOpenInterest | number>;
 export interface VenuePerpHistoryResult {
   exchange: string;
   ok: boolean;
+  /** 仅当交易所明确确认无此合约（如 code=0/retCode=0 空表或已知无合约业务码）时为 true；临时失败/限流/其他业务错误必须为 false。 */
+  notListed?: boolean;
   bars: PerpBarSample[];
   latestOiCoin: number | null;
   latestFunding8h: number | null;
   error: string | null;
+}
+
+/** Bybit V5 合约持仓量默认返回双边口径（多+空=2×单边）；优先使用单边字段，否则折半对齐 Binance/OKX/Gate 单边口径（#77 §六 P1-17）。 */
+function normalizeBybitSingleOi(singleRaw: unknown, doubleRaw: unknown): number | null {
+  const parse = (raw: unknown): number | null => {
+    const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const single = parse(singleRaw);
+  if (single !== null) return single;
+  const dbl = parse(doubleRaw);
+  return dbl !== null ? dbl / 2 : null;
 }
 
 export interface RawTransferLog {
@@ -312,6 +327,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
     const signal = anySignal([parentSignal], timeoutMs);
     const response = await rawFetch(url, {
       ...init,
+      redirect: 'error',
       signal,
       headers: {
         accept: 'application/json',
@@ -472,6 +488,9 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
         if (oiResp?.code === '50011' || tkResp?.code === '50011') {
           throw new HttpStatusError(429, 'OKX 50011 限流');
         }
+        if ((oiResp?.code !== undefined && oiResp.code !== '0') || (tkResp?.code !== undefined && tkResp.code !== '0')) {
+          throw new Error(`OKX 批量接口返回业务错误（oi=${oiResp?.code ?? '0'}, tickers=${tkResp?.code ?? '0'}）`);
+        }
         const tkMap = new Map<string, { last: number | null; open24h: number | null; volUsd: number | null }>();
         for (const t of tkResp?.data ?? []) {
           if (!t.instId) continue;
@@ -521,6 +540,8 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
               price24hPcnt?: string;
               fundingRate?: string;
               fundingIntervalHour?: string;
+              singleOpenInterest?: string;
+              singleOpenInterestValue?: string;
               openInterest?: string;
               openInterestValue?: string;
               turnover24h?: string;
@@ -543,8 +564,9 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           const fr = toNum(item.fundingRate);
           const hasTickerHours = item.fundingIntervalHour != null;
           const hours = hasTickerHours ? toNum(item.fundingIntervalHour) : specs?.get(item.symbol)?.fundingIntervalHours;
-          const oiCoin = toNum(item.openInterest);
-          const oiUsd = toNum(item.openInterestValue);
+          const oiCoin = normalizeBybitSingleOi(item.singleOpenInterest, item.openInterest);
+          const oiUsd = normalizeBybitSingleOi(item.singleOpenInterestValue, item.openInterestValue)
+            ?? (oiCoin !== null && price !== null ? oiCoin * price : null);
           out.push({
             exchange: 'bybit',
             symbol: item.symbol,
@@ -726,11 +748,11 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
 
     // 1. Binance
     if (isCooling('venue:binance')) {
-      results.push({ exchange: 'binance', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: 'Binance 冷却中' });
+      results.push({ exchange: 'binance', ok: false, notListed: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: 'Binance 冷却中' });
     } else {
       try {
         const bnSym = `${cleanSym}USDT`;
-        const [klines, oiHist, liveOi, funding] = await Promise.all([
+        const [klines, oiHistRes, liveOiRes, funding] = await Promise.all([
           fetchJson<unknown[]>(
             `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(bnSym)}&interval=${binanceInterval(interval)}&limit=${safeLimit}`,
             {},
@@ -742,10 +764,23 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             {},
             DEFAULT_TIMEOUT_MS,
             signal,
-          ).catch(() => []),
-          fetchBinanceOpenInterest(bnSym, signal).catch(() => null),
+          ).then(
+            data => ({ ok: true as const, data }),
+            err => ({ ok: false as const, err }),
+          ),
+          fetchBinanceOpenInterest(bnSym, signal).then(
+            data => ({ ok: true as const, data }),
+            err => ({ ok: false as const, err }),
+          ),
           (signal && fundingByPoll.get(signal)) ?? fetchBinanceFunding(signal, bnSym),
         ]);
+        for (const sub of [oiHistRes, liveOiRes]) {
+          if (!sub.ok && sub.err instanceof HttpStatusError && (sub.err.status === 429 || sub.err.status === 418 || sub.err.status === 451)) {
+            setCooldown('venue:binance', sub.err.retryAfterMs ?? (sub.err.status === 451 ? 15 * 60_000 : VENUE_COOLDOWN_MS));
+          }
+        }
+        const oiHist = oiHistRes.ok ? oiHistRes.data : [];
+        const liveOi = liveOiRes.ok ? liveOiRes.data : null;
         const oiByBucket = new Map<number, { oiCoin: number | null; oiUsd: number | null }>();
         for (const item of Array.isArray(oiHist) ? oiHist : []) {
           const ts = toNum(item.timestamp);
@@ -790,144 +825,192 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             lastBar.fundingAt = current.fundingAt;
           }
         }
-        results.push({ exchange: 'binance', ok: bars.length > 0, bars, latestOiCoin, latestFunding8h, error: bars.length ? null : '无 Binance 合约数据' });
+        results.push({
+          exchange: 'binance',
+          ok: bars.length > 0,
+          notListed: bars.length === 0,
+          bars,
+          latestOiCoin,
+          latestFunding8h,
+          error: bars.length ? null : '无 Binance 合约数据',
+        });
       } catch (error) {
         if (error instanceof HttpStatusError && (error.status === 429 || error.status === 418 || error.status === 451)) {
           setCooldown('venue:binance', error.retryAfterMs ?? (error.status === 451 ? 15 * 60_000 : VENUE_COOLDOWN_MS));
         }
-        results.push({ exchange: 'binance', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: sanitizeTokenRegimeError(error) });
+        results.push({ exchange: 'binance', ok: false, notListed: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: sanitizeTokenRegimeError(error) });
       }
     }
 
     // 2. OKX（单页上限 100 条，oiCcy 为按币计）
     if (isCooling('venue:okx')) {
-      results.push({ exchange: 'okx', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: 'OKX 冷却中' });
+      results.push({ exchange: 'okx', ok: false, notListed: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: 'OKX 冷却中' });
     } else {
       try {
         const instId = `${cleanSym}-USDT-SWAP`;
         const okxLim = Math.min(100, safeLimit);
-        const [candlesResp, oiResp] = await Promise.all([
-          fetchJson<{ code?: string; data?: string[][] }>(
+        const [candlesResp, oiRespRes] = await Promise.all([
+          fetchJson<{ code?: string; msg?: string; data?: string[][] }>(
             `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${okxBar(interval)}&limit=${okxLim}`,
             {},
             DEFAULT_TIMEOUT_MS,
             signal,
           ),
-          fetchJson<{ code?: string; data?: string[][] }>(
+          fetchJson<{ code?: string; msg?: string; data?: string[][] }>(
             `https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}&period=${okxBar(interval)}&limit=${okxLim}`,
             {},
             DEFAULT_TIMEOUT_MS,
             signal,
-          ).catch(() => ({ code: '0', data: [] })),
+          ).then(
+            data => ({ ok: true as const, data }),
+            err => ({ ok: false as const, err }),
+          ),
         ]);
-        if (candlesResp.code === '50011' || oiResp.code === '50011') {
+        if (!oiRespRes.ok) {
+          if (oiRespRes.err instanceof HttpStatusError && (oiRespRes.err.status === 429 || oiRespRes.err.status === 451)) {
+            setCooldown('venue:okx', oiRespRes.err.retryAfterMs ?? VENUE_COOLDOWN_MS);
+          }
+        } else if (oiRespRes.data?.code === '50011') {
+          setCooldown('venue:okx', VENUE_COOLDOWN_MS);
+        }
+        if (candlesResp?.code === '50011') {
           throw new HttpStatusError(429, 'OKX 50011 限流');
         }
-        const oiByBucket = new Map<number, { oiCoin: number | null; oiUsd: number | null }>();
-        for (const item of oiResp.data ?? []) {
-          const ts = toNum(item[0]);
-          if (ts === null) continue;
-          const bucket = Math.floor(ts / step) * step;
-          oiByBucket.set(bucket, { oiCoin: toNum(item[2]), oiUsd: toNum(item[3]) });
-        }
-        const bars: PerpBarSample[] = [];
-        for (const row of candlesResp.data ?? []) {
-          const ts = toNum(row[0]);
-          if (ts === null) continue;
-          const bucket = Math.floor(ts / step) * step;
-          const oi = oiByBucket.get(bucket);
-          bars.push({
-            tokenId,
+        if (candlesResp?.code === '51001') {
+          results.push({ exchange: 'okx', ok: false, notListed: true, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 OKX 合约数据' });
+        } else if (candlesResp?.code !== undefined && candlesResp.code !== '0') {
+          throw new Error(`OKX K线返回业务错误 code=${candlesResp.code}`);
+        } else {
+          const oiRows = oiRespRes.ok && (oiRespRes.data?.code === undefined || oiRespRes.data.code === '0')
+            ? (oiRespRes.data?.data ?? [])
+            : [];
+          const oiByBucket = new Map<number, { oiCoin: number | null; oiUsd: number | null }>();
+          for (const item of oiRows) {
+            const ts = toNum(item[0]);
+            if (ts === null) continue;
+            const bucket = Math.floor(ts / step) * step;
+            oiByBucket.set(bucket, { oiCoin: toNum(item[2]), oiUsd: toNum(item[3]) });
+          }
+          const bars: PerpBarSample[] = [];
+          for (const row of candlesResp?.data ?? []) {
+            const ts = toNum(row[0]);
+            if (ts === null) continue;
+            const bucket = Math.floor(ts / step) * step;
+            const oi = oiByBucket.get(bucket);
+            bars.push({
+              tokenId,
+              exchange: 'okx',
+              interval,
+              bucketTs: bucket,
+              closePrice: toNum(row[4]),
+              oiCoin: oi?.oiCoin ?? null,
+              oiUsd: oi?.oiUsd ?? null,
+              fundingRate8h: null,
+              volumeUsd: toNum(row[7]),
+            });
+          }
+          bars.sort((a, b) => a.bucketTs - b.bucketTs);
+          results.push({
             exchange: 'okx',
-            interval,
-            bucketTs: bucket,
-            closePrice: toNum(row[4]),
-            oiCoin: oi?.oiCoin ?? null,
-            oiUsd: oi?.oiUsd ?? null,
-            fundingRate8h: null,
-            volumeUsd: toNum(row[7]),
+            ok: bars.length > 0,
+            notListed: bars.length === 0,
+            bars,
+            latestOiCoin: bars.at(-1)?.oiCoin ?? null,
+            latestFunding8h: null,
+            error: bars.length ? null : '无 OKX 合约数据',
           });
         }
-        bars.sort((a, b) => a.bucketTs - b.bucketTs);
-        results.push({
-          exchange: 'okx',
-          ok: bars.length > 0,
-          bars,
-          latestOiCoin: bars.at(-1)?.oiCoin ?? null,
-          latestFunding8h: null,
-          error: bars.length ? null : '无 OKX 合约数据',
-        });
       } catch (error) {
         if (error instanceof HttpStatusError && (error.status === 429 || error.status === 451)) {
           setCooldown('venue:okx', error.retryAfterMs ?? VENUE_COOLDOWN_MS);
         }
-        results.push({ exchange: 'okx', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: sanitizeTokenRegimeError(error) });
+        results.push({ exchange: 'okx', ok: false, notListed: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: sanitizeTokenRegimeError(error) });
       }
     }
 
-    // 3. Bybit
+    // 3. Bybit（双边 OI 折半为单边口径）
     if (isCooling('venue:bybit')) {
-      results.push({ exchange: 'bybit', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: 'Bybit 冷却中' });
+      results.push({ exchange: 'bybit', ok: false, notListed: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: 'Bybit 冷却中' });
     } else {
       try {
         const bbSym = `${cleanSym}USDT`;
-        const [klineResp, oiResp] = await Promise.all([
-          fetchJson<{ retCode?: number; result?: { list?: string[][] } }>(
+        const [klineResp, oiRespRes] = await Promise.all([
+          fetchJson<{ retCode?: number; retMsg?: string; result?: { list?: string[][] } }>(
             `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(bbSym)}&interval=${bybitInterval(interval)}&limit=${safeLimit}`,
             {},
             DEFAULT_TIMEOUT_MS,
             signal,
           ),
-          fetchJson<{ retCode?: number; result?: { list?: Array<{ openInterest?: string; timestamp?: string }> } }>(
+          fetchJson<{ retCode?: number; retMsg?: string; result?: { list?: Array<{ singleOpenInterest?: string; openInterest?: string; timestamp?: string }> } }>(
             `https://api.bybit.com/v5/market/open-interest?category=linear&symbol=${encodeURIComponent(bbSym)}&intervalTime=${bybitOiInterval(interval)}&limit=${safeLimit}`,
             {},
             DEFAULT_TIMEOUT_MS,
             signal,
-          ).catch(() => ({ retCode: 0, result: { list: [] } })),
+          ).then(
+            data => ({ ok: true as const, data }),
+            err => ({ ok: false as const, err }),
+          ),
         ]);
-        if (klineResp?.retCode === 10006 || oiResp?.retCode === 10006) {
+        if (!oiRespRes.ok) {
+          if (oiRespRes.err instanceof HttpStatusError && (oiRespRes.err.status === 429 || oiRespRes.err.status === 451)) {
+            setCooldown('venue:bybit', oiRespRes.err.retryAfterMs ?? VENUE_COOLDOWN_MS);
+          }
+        } else if (oiRespRes.data?.retCode === 10006) {
+          setCooldown('venue:bybit', VENUE_COOLDOWN_MS);
+        }
+        if (klineResp?.retCode === 10006) {
           throw new HttpStatusError(429, 'Bybit 10006 限流');
         }
-        const oiByBucket = new Map<number, number | null>();
-        for (const item of oiResp?.result?.list ?? []) {
-          const ts = toNum(item.timestamp);
-          if (ts === null) continue;
-          const bucket = Math.floor(ts / step) * step;
-          oiByBucket.set(bucket, toNum(item.openInterest));
-        }
-        const bars: PerpBarSample[] = [];
-        for (const row of klineResp.result?.list ?? []) {
-          const ts = toNum(row[0]);
-          if (ts === null) continue;
-          const bucket = Math.floor(ts / step) * step;
-          const closePrice = toNum(row[4]);
-          const oiCoin = oiByBucket.get(bucket) ?? null;
-          bars.push({
-            tokenId,
+        if (klineResp?.retCode === 10001) {
+          results.push({ exchange: 'bybit', ok: false, notListed: true, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 Bybit 合约数据' });
+        } else if (klineResp?.retCode !== undefined && klineResp.retCode !== 0) {
+          throw new Error(`Bybit K线返回业务错误 retCode=${klineResp.retCode}`);
+        } else {
+          const oiRows = oiRespRes.ok && (oiRespRes.data?.retCode === undefined || oiRespRes.data.retCode === 0)
+            ? (oiRespRes.data?.result?.list ?? [])
+            : [];
+          const oiByBucket = new Map<number, number | null>();
+          for (const item of oiRows) {
+            const ts = toNum(item.timestamp);
+            if (ts === null) continue;
+            const bucket = Math.floor(ts / step) * step;
+            oiByBucket.set(bucket, normalizeBybitSingleOi(item.singleOpenInterest, item.openInterest));
+          }
+          const bars: PerpBarSample[] = [];
+          for (const row of klineResp?.result?.list ?? []) {
+            const ts = toNum(row[0]);
+            if (ts === null) continue;
+            const bucket = Math.floor(ts / step) * step;
+            const closePrice = toNum(row[4]);
+            const oiCoin = oiByBucket.get(bucket) ?? null;
+            bars.push({
+              tokenId,
+              exchange: 'bybit',
+              interval,
+              bucketTs: bucket,
+              closePrice,
+              oiCoin,
+              oiUsd: oiCoin !== null && closePrice !== null ? oiCoin * closePrice : null,
+              fundingRate8h: null,
+              volumeUsd: toNum(row[6]),
+            });
+          }
+          bars.sort((a, b) => a.bucketTs - b.bucketTs);
+          results.push({
             exchange: 'bybit',
-            interval,
-            bucketTs: bucket,
-            closePrice,
-            oiCoin,
-            oiUsd: oiCoin !== null && closePrice !== null ? oiCoin * closePrice : null,
-            fundingRate8h: null,
-            volumeUsd: toNum(row[6]),
+            ok: bars.length > 0,
+            notListed: bars.length === 0,
+            bars,
+            latestOiCoin: bars.at(-1)?.oiCoin ?? null,
+            latestFunding8h: null,
+            error: bars.length ? null : '无 Bybit 合约数据',
           });
         }
-        bars.sort((a, b) => a.bucketTs - b.bucketTs);
-        results.push({
-          exchange: 'bybit',
-          ok: bars.length > 0,
-          bars,
-          latestOiCoin: bars.at(-1)?.oiCoin ?? null,
-          latestFunding8h: null,
-          error: bars.length ? null : '无 Bybit 合约数据',
-        });
       } catch (error) {
         if (error instanceof HttpStatusError && (error.status === 429 || error.status === 451)) {
           setCooldown('venue:bybit', error.retryAfterMs ?? VENUE_COOLDOWN_MS);
         }
-        results.push({ exchange: 'bybit', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: sanitizeTokenRegimeError(error) });
+        results.push({ exchange: 'bybit', ok: false, notListed: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: sanitizeTokenRegimeError(error) });
       }
     }
 
@@ -1093,14 +1176,19 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
   }): Promise<OnchainHolderFetchOutput> {
     const addr = normalizeEvmAddress(params.tokenAddress);
     const meta = TOKEN_REGIME_CHAIN_META[params.chainId];
-    const bsBase = (params.customBlockscoutUrl?.trim() || meta.defaultBlockscoutUrl)?.replace(/\/+$/, '') || null;
-    const bsCooldownKey = `blockscout:${params.chainId}`;
+    const rawCustom = params.customBlockscoutUrl?.trim() || null;
+    const customBase = rawCustom && validBlockscoutUrl(rawCustom) ? rawCustom.replace(/\/+$/, '') : null;
+    const defaultBase = meta.defaultBlockscoutUrl?.replace(/\/+$/, '') || null;
+    const bsBase = rawCustom ? customBase : defaultBase;
+    const isCustomUrl = Boolean(customBase && customBase !== defaultBase);
+    // 自定义 Blockscout 独立冷却键且绝不携带平台内置 TOKEN_REGIME_BLOCKSCOUT_API_KEY（#77 §六 P1-21）
+    const bsCooldownKey = isCustomUrl ? `blockscout:${params.chainId}:${bsBase}` : `blockscout:${params.chainId}`;
 
     // 1. 尝试 Blockscout v2（BSC 无官方免费托管时跳过；遇 401/403/429 冷却 20 分钟并无条件降级 RPC Multicall3）
     if (bsBase && !isCooling(bsCooldownKey)) {
       try {
         const headers: Record<string, string> = {};
-        const keyQuery = blockscoutKey ? `?apikey=${encodeURIComponent(blockscoutKey)}` : '';
+        const keyQuery = !isCustomUrl && blockscoutKey ? `?apikey=${encodeURIComponent(blockscoutKey)}` : '';
         const [tokenInfo, holdersResp] = await Promise.all([
           fetchJson<{ total_supply?: string; decimals?: string }>(
             `${bsBase}/api/v2/tokens/${addr}${keyQuery}`,

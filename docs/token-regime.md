@@ -320,6 +320,15 @@
 
 ## 9. 实现回填与接口口径说明
 
+### 2026-12-19 修订（二批审计 P1-17..22，回滚版本 `v0.327.0`）
+
+- **P1-17 Bybit 单边 OI 口径归一与升级/回滚隔离**：Bybit V5 `/v5/market/tickers` 与 `/v5/market/open-interest` 优先读取 `singleOpenInterest` / `singleOpenInterestValue`，缺省将双边 `openInterest` / `openInterestValue` 折半对齐 Binance/OKX/Gate 单边口径；`perp_bar_samples` 通过 `ensureColumns` 新增独立列 `oi_coin_v2` / `oi_usd_v2` 隔离升级前 Bybit 双边历史桶（消除升级瞬间 `-50%` 误报），同时在旧列继续回填双边值以保证回滚至 `v0.327.0` 零跳变。
+- **P1-18 防抖断流保护**：`applyRegimeDebounce` 在 `evaluated.candidate === 'insufficient_data'` 且 `prev.confirmed !== 'insufficient_data'` 时保留上一有效阶段与 `confirmedSince` 并清零 `pendingCandidate/pendingCount`，避免短暂断源抹掉确认阶段并导致恢复后丢失迁移历史与飞书告警。
+- **P1-19 OI 历史限流传播与空洞单向回补**：Binance `openInterestHist`、OKX `open-interest-history`、Bybit `open-interest` 不再静默吞掉 `429/418/451/50011/10006` 错误，统一触发对应场所冷却；`store.upsertPerpBars` 在严守 L214（绝不覆写任何非空已确认历史值）前提下，对已闭合但 `oi_coin`/`oi_usd`（Bybit 为 `oi_coin_v2`/`oi_usd_v2`）仍为 `NULL` 的历史桶开放单向 `COALESCE` 补齐。
+- **P1-20 业务错误码严格校验与结构化 `notListed`**：OKX 批量/历史与 Bybit 历史严格校验 `code === '0'` / `retCode === 0`，非零未知业务码按临时错误处理（仅已知无合约码如 OKX `51001`、Bybit `10001` 或正常空表返回 `notListed: true`）；`feed.ts` 改用 `vr.ok || vr.notListed === true` 判定 100 根历史回补是否结案，移除 `error.includes('无')` 文本启发。
+- **P1-21 重定向与自定义 Blockscout 隔离**：`fetchJson` 强制 `redirect: 'error'` 封堵经 302 重定向绕过 SSRF 校验的路径；`fetchHolders` 仅在命中链默认内置 Blockscout 域名时附带 `TOKEN_REGIME_BLOCKSCOUT_API_KEY`，自定义 `customBlockscoutUrl` 零凭据外泄并使用独立冷却键 `blockscout:<chainId>:<base>` 避免污染全链默认冷却。
+- **P1-22 持仓快照合约归属与换绑即时失效**：`onchain_holder_snapshots` 通过 `ensureColumns` 新增 `token_address` 列，`getLatestHolderSnapshots` 与 `token_chains` 按 `(token_id, chain_id, token_address)` 联表过滤；`saveWatchedToken` 删改链合约时同步清理过期快照并在 `feed.ts` 重置 `rt.lastHolderAt = 0` 使新合约立即刷新。
+
 ### 2026-12-16 修订
 
 - **#201、#202**　`perp.ts` 共用每期原值、小时周期、来源与时间校验。Bybit 取 ticker 小时或合约目录分钟，Gate 取合约目录秒，Binance 只采纳 `fundingInfo` 明示周期，Hyperliquid 按 1h。资金费率最长有效 5 分钟，标准 8h 为原值乘 `8 / 周期小时`，年化百分数再乘 `1095 × 100`。历史只向来源时间所属活动桶写入，比较使用同合约的前 4 个小时桶内可用值。旧列无原始周期，保留但不回推，新读写使用 `funding_rate_8h_v2` 与 `funding_at_v2`。Gate OI 只在本轮及内存雷达使用。雷达按参与字段最早的来源时间过期，详情只用当前小时的 OI 桶兜底。坍塌比较剔除前一小时和同合约倒序到达的当前费率。观察币 ID 固定对应同一符号。Binance 单币 OI 核对合约和时间，合并同合约费率时优先最新有效来源，发布雷达时为观察池中各合约记录有效费率的最新来源时间，包含仅在雷达更新的币种。持久化之前也检查该时间，预筛及页面读取不推进此时间。

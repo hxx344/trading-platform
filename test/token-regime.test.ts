@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { encodeAddress, encodeCall, encodeUint256 } from '../src/apyx/abi.ts';
 import { ContractError } from '../src/contracts.ts';
@@ -324,8 +325,8 @@ test('4h 14 天回补与节流：避免 1h 仅 4 天窗口失真，且单所无�
             });
             return [
               { exchange: 'binance', ok: true, bars, latestOiCoin: 1_000_000, latestFunding8h: 0.0001, error: null },
-              { exchange: 'okx', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 OKX 合约数据' },
-              { exchange: 'bybit', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 Bybit 合约数据' },
+              { exchange: 'okx', ok: false, notListed: true, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 OKX 合约数据' },
+              { exchange: 'bybit', ok: false, notListed: true, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 Bybit 合约数据' },
             ];
           }
           if (interval === '4h') {
@@ -337,8 +338,8 @@ test('4h 14 天回补与节流：避免 1h 仅 4 天窗口失真，且单所无�
             });
             return [
               { exchange: 'binance', ok: true, bars, latestOiCoin: 1_000_000, latestFunding8h: 0.0001, error: null },
-              { exchange: 'okx', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 OKX 合约数据' },
-              { exchange: 'bybit', ok: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 Bybit 合约数据' },
+              { exchange: 'okx', ok: false, notListed: true, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 OKX 合约数据' },
+              { exchange: 'bybit', ok: false, notListed: true, bars: [], latestOiCoin: null, latestFunding8h: null, error: '无 Bybit 合约数据' },
             ];
           }
           return [];
@@ -998,3 +999,275 @@ test('R2 审查 P1/P2 回归：真实 JSON-RPC 十六进制 Transfer 日志解�
 // 避免未使用 import 告警
 void encodeAddress;
 void encodeCall;
+
+test('P1-18 防抖状态机遇 insufficient_data 保留有效确认态，恢复新阶段正常产出 switched=true', () => {
+  const t0 = 1_700_000_000_000;
+  const init = {
+    confirmed: 'controlled_markup' as const,
+    confirmedSince: t0 - 3_600_000,
+    pendingCandidate: null,
+    pendingCount: 0,
+  };
+  const insufficientEval = evaluateTokenRegime(baseEvalInput({
+    price: null,
+    pricePercentile14d: null,
+    change24hPct: null,
+    drawdownFromHighPct: null,
+    oiChange4hPct: null,
+    oiChange24hPct: null,
+    fundingRate8h: null,
+    aboveShortMa: null,
+  }));
+  assert.equal(insufficientEval.candidate, 'insufficient_data');
+
+  const washEval = evaluateTokenRegime(baseEvalInput({
+    pricePercentile14d: 70,
+    drawdownFromHighPct: 12,
+    cexNetInflow24hUsd: 0,
+  }));
+  assert.equal(washEval.candidate, 'high_washout');
+
+  // 先产生 1 轮 pending，再遭遇连续 2 轮断源（insufficient_data）：保留确认态 controlled_markup 且清空 pending
+  const p1 = applyRegimeDebounce(init, washEval, t0, 2);
+  assert.equal(p1.next.pendingCount, 1);
+
+  const d1 = applyRegimeDebounce(p1.next, insufficientEval, t0 + 60_000, 2);
+  assert.equal(d1.switched, false);
+  assert.equal(d1.next.confirmed, 'controlled_markup');
+  assert.equal(d1.next.confirmedSince, init.confirmedSince);
+  assert.equal(d1.next.pendingCandidate, null);
+  assert.equal(d1.next.pendingCount, 0);
+
+  const d2 = applyRegimeDebounce(d1.next, insufficientEval, t0 + 120_000, 2);
+  assert.equal(d2.switched, false);
+  assert.equal(d2.next.confirmed, 'controlled_markup');
+  assert.equal(d2.next.confirmedSince, init.confirmedSince);
+
+  // 数据恢复后连续 2 轮命中 high_washout -> 正确触发 controlled_markup -> high_washout 切换事件
+  const r1 = applyRegimeDebounce(d2.next, washEval, t0 + 180_000, 2);
+  assert.equal(r1.switched, false);
+  assert.equal(r1.next.pendingCount, 1);
+  const r2 = applyRegimeDebounce(r1.next, washEval, t0 + 240_000, 2);
+  assert.equal(r2.switched, true);
+  assert.equal(r2.fromRegime, 'controlled_markup');
+  assert.equal(r2.toRegime, 'high_washout');
+  assert.equal(r2.next.confirmed, 'high_washout');
+
+  // 冷启动（confirmed === insufficient_data）遇到首个有效阶段仍立即确认
+  const cold = applyRegimeDebounce(
+    { confirmed: 'insufficient_data', confirmedSince: 0, pendingCandidate: null, pendingCount: 0 },
+    washEval,
+    t0 + 300_000,
+    2,
+  );
+  assert.equal(cold.switched, false);
+  assert.equal(cold.next.confirmed, 'high_washout');
+});
+
+test('P1-21 fetchJson 禁重定向防 302 SSRF，自定义 Blockscout 不泄内置 API Key 且冷却按目标隔离', async () => {
+  const tokenAddr = `0x${'ab'.repeat(20)}`;
+  const holderAddr = `0x${'cd'.repeat(20)}`;
+  const nowTs = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const seenRequests: Array<{ url: string; redirect: string | undefined }> = [];
+  let customCalls = 0;
+  let defaultCalls = 0;
+
+  const clients = createTokenRegimeClients({
+    now: () => nowTs,
+    blockscoutApiKey: 'super-secret-bs-key',
+    rpcUrls: { 1: ['https://rpc.example.invalid'] },
+    fetchImpl: async (url, init) => {
+      seenRequests.push({ url, redirect: init?.redirect });
+      if (url.startsWith('https://custom-bs.example.com/')) {
+        customCalls += 1;
+        return new Response('rate limit', { status: 429 });
+      }
+      if (url.startsWith('https://eth.blockscout.com/')) {
+        defaultCalls += 1;
+        if (url.includes('/holders')) {
+          return new Response(JSON.stringify({
+            items: [{ address: { hash: holderAddr }, value: '50000000000000000000' }],
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          total_supply: '100000000000000000000',
+          decimals: '18',
+        }), { status: 200 });
+      }
+      if (url === 'https://rpc.example.invalid') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string };
+        if (body.method === 'eth_call') {
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: `0x${'0'.repeat(64)}` }), { status: 200 });
+        }
+      }
+      return new Response('{}', { status: 404 });
+    },
+  });
+
+  try {
+    // 1. 自定义 Blockscout URL 遇 429：绝不附带内置 API Key，且只冷却自身目标键
+    const customRes = await clients.fetchHolders({
+      chainId: 1,
+      tokenAddress: tokenAddr,
+      decimals: 18,
+      customBlockscoutUrl: 'https://custom-bs.example.com/',
+      fallbackAddresses: [],
+    });
+    assert.ok(customCalls > 0);
+    assert.ok(customRes.blockscoutCooldownUntil !== null);
+    const customReqs = seenRequests.filter(r => r.url.startsWith('https://custom-bs.example.com/'));
+    assert.ok(customReqs.length > 0);
+    assert.ok(customReqs.every(r => !r.url.includes('apikey') && !r.url.includes('super-secret-bs-key')), '自定义 Blockscout 绝不可泄露服务端 API Key');
+    assert.ok(seenRequests.every(r => r.redirect === 'error'), '所有外部请求必须设置 redirect=error 防 302 SSRF');
+
+    const cd = clients.getCooldownSnapshot();
+    assert.ok((cd['blockscout:1:https://custom-bs.example.com'] ?? 0) > nowTs, '自定义 Blockscout 应按独立目标键冷却');
+    assert.equal(cd['blockscout:1'], undefined, '自定义 Blockscout 故障绝不可连坐同链默认 Blockscout');
+
+    // 2. 同链默认 Blockscout 仍正常请求且携带内置 API Key
+    const defaultRes = await clients.fetchHolders({
+      chainId: 1,
+      tokenAddress: tokenAddr,
+      decimals: 18,
+      customBlockscoutUrl: null,
+      fallbackAddresses: [],
+    });
+    assert.equal(defaultRes.ok, true);
+    assert.equal(defaultRes.sourceMode, 'blockscout_v2');
+    assert.ok(defaultCalls >= 2);
+    const defaultReqs = seenRequests.filter(r => r.url.startsWith('https://eth.blockscout.com/'));
+    assert.ok(defaultReqs.every(r => r.url.includes('apikey=super-secret-bs-key')));
+
+    // 3. 冷却期内再调自定义 Blockscout 直接跳过，不重复发请求
+    const prevCustomCalls = customCalls;
+    await clients.fetchHolders({
+      chainId: 1,
+      tokenAddress: tokenAddr,
+      decimals: 18,
+      customBlockscoutUrl: 'https://custom-bs.example.com',
+      fallbackAddresses: [],
+    });
+    assert.equal(customCalls, prevCustomCalls);
+
+    // 4. 非法内网自定义 URL 即使绕过 HTTP 校验也不发任何请求
+    await clients.fetchHolders({
+      chainId: 1,
+      tokenAddress: tokenAddr,
+      decimals: 18,
+      customBlockscoutUrl: 'http://127.0.0.1:8545',
+      fallbackAddresses: [],
+    });
+    assert.equal(seenRequests.some(r => r.url.includes('127.0.0.1')), false);
+  } finally {
+    await clients.close();
+  }
+});
+
+test('P1-22 持仓快照绑定 token_address，旧空地址行隔离，换合约/删链立即清除旧快照并重置刷新节流', async () => {
+  await withTempDir('tp-tr-holder-addr-', async dir => {
+    const addrA = `0x${'11'.repeat(20)}`;
+    const addrB = `0x${'22'.repeat(20)}`;
+    const addrBase = `0x${'33'.repeat(20)}`;
+    const holderA = `0x${'aa'.repeat(20)}`;
+    const holderB = `0x${'bb'.repeat(20)}`;
+    let clock = Date.UTC(2026, 11, 15, 12, 0, 0);
+
+    // 模拟升级前缺少 token_address 列的旧库行
+    const dbPath = join(dir, TOKEN_REGIME_DB_FILE);
+    const pre = new DatabaseSync(dbPath);
+    try {
+      pre.exec(`CREATE TABLE onchain_holder_snapshots (
+        token_id TEXT NOT NULL,
+        chain_id INTEGER NOT NULL,
+        captured_at INTEGER NOT NULL,
+        source_mode TEXT NOT NULL,
+        top10_pct REAL,
+        top20_pct REAL,
+        total_supply REAL,
+        holders_json TEXT NOT NULL,
+        PRIMARY KEY (token_id, chain_id, captured_at)
+      )`);
+      pre.prepare(
+        "INSERT INTO onchain_holder_snapshots VALUES ('cap', 1, ?, 'blockscout_v2', 99, 99, 1000, '[]')",
+      ).run(clock - 60_000);
+    } finally {
+      pre.close();
+    }
+
+    const store = createTokenRegimeStore({ dir });
+    const holderCalls: Array<{ chainId: number; tokenAddress: string }> = [];
+    const feed = createTokenRegimeFeed({
+      dir,
+      store,
+      now: () => clock,
+      clients: {
+        fetchBulkPerpMarkets: async () => ({ rows: [], venueStatus: {} }),
+        fetchBinanceOpenInterestBatch: async () => new Map(),
+        fetchTokenPerpHistory: async () => [],
+        scanErc20Transfers: async () => ({ ok: true, events: [], lastBlock: 1, lastBlockHash: null, reorgDetected: false, truncated: false, endpointLabel: 'mock', error: null }),
+        fetchHolders: async params => {
+          holderCalls.push({ chainId: params.chainId, tokenAddress: params.tokenAddress.toLowerCase() });
+          const isB = params.tokenAddress.toLowerCase() === addrB;
+          return {
+            ok: true,
+            sourceMode: 'blockscout_v2',
+            totalSupply: 1000,
+            holders: [{ address: isB ? holderB : holderA, balanceTokens: isB ? 250 : 800, sharePct: isB ? 25 : 80 }],
+            error: null,
+            blockscoutCooldownUntil: null,
+          };
+        },
+        fetchDexScreenerBatch: async () => ({ byAddress: new Map(), error: null }),
+        fetchLlamaValuation: async () => ({ ok: true, tvlUsd: null, fdvUsd: null, mcapUsd: null, source: 'mock', error: null }),
+        searchCandidates: async q => ({ query: q, contracts: [], protocols: [], errors: [] }),
+        getCooldownSnapshot: () => ({}),
+        close: async () => {},
+      },
+    });
+    try {
+      // 升级后旧的 token_address=NULL 行不得再被 getLatestHolderSnapshots 读取
+      assert.deepEqual(store.getLatestHolderSnapshots('cap'), []);
+
+      feed.saveWatchedToken({
+        id: 'cap',
+        symbol: 'CAP',
+        chains: [
+          { chainId: 1, tokenAddress: addrA, decimals: 18, blockscoutBaseUrl: null },
+          { chainId: 8453, tokenAddress: addrBase, decimals: 18, blockscoutBaseUrl: null },
+        ],
+      });
+      await feed.pollOnce();
+      const firstSnaps = store.getLatestHolderSnapshots('cap');
+      assert.equal(firstSnaps.length, 2);
+      assert.deepEqual(
+        firstSnaps.map(s => [s.chainId, s.tokenAddress, s.top10Pct]),
+        [
+          [1, addrA, 80],
+          [8453, addrBase, 80],
+        ],
+      );
+
+      // 更换 ETH 合约 addrA -> addrB 且删除 Base 链：旧快照立即清除
+      clock += 1_000;
+      feed.saveWatchedToken({
+        id: 'cap',
+        symbol: 'CAP',
+        chains: [
+          { chainId: 1, tokenAddress: addrB, decimals: 18, blockscoutBaseUrl: null },
+        ],
+      });
+      assert.deepEqual(store.getLatestHolderSnapshots('cap'), [], '换合约与删链后旧持仓快照必须立即清除');
+      assert.deepEqual(feed.detailView('cap', '24h', '1h').onchain.holders, [], '详情页不得再暴露已解绑合约的旧 Top50');
+
+      // 仅过 1 秒（远小于 30 分钟持仓刷新节流）：因链绑定变化已重置 lastHolderAt，下一轮立即拉取新合约持仓
+      clock += 1_000;
+      await feed.pollOnce();
+      assert.deepEqual(holderCalls.slice(2), [{ chainId: 1, tokenAddress: addrB }]);
+      const refreshed = store.getLatestHolderSnapshots('cap');
+      assert.equal(refreshed.length, 1);
+      assert.deepEqual([refreshed[0]!.chainId, refreshed[0]!.tokenAddress, refreshed[0]!.top10Pct], [1, addrB, 25]);
+    } finally {
+      feed.close();
+    }
+  });
+});

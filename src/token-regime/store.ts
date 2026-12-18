@@ -560,10 +560,16 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
     }
 
     // v0.287.0 曾把单期原值混入 funding_rate_8h，历史周期不可还原。
-    // 新版只读写独立列，回退版即使更新旧列也不会污染新版基线。
+    // v0.327.0 曾按 Bybit V5 双边口径写入 oi_coin/oi_usd；新版用独立列隔离 Bybit 单边口径，回退时保留双边旧列零跳变（#77 §六 P1-17）。
     managed.ensureColumns('perp_bar_samples', [
       { name: 'funding_rate_8h_v2', definition: 'REAL' },
       { name: 'funding_at_v2', definition: 'INTEGER' },
+      { name: 'oi_coin_v2', definition: 'REAL' },
+      { name: 'oi_usd_v2', definition: 'REAL' },
+    ]);
+    // 持仓快照绑定精确合约地址，防止删链/换合约残留旧快照污染当前研判（#77 §六 P1-22）。
+    managed.ensureColumns('onchain_holder_snapshots', [
+      { name: 'token_address', definition: 'TEXT' },
     ]);
 
     // 恢复 L214 最大已录桶时间水位
@@ -784,6 +790,13 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
             WHERE token_id = ? AND NOT EXISTS (
               SELECT 1 FROM token_chains b WHERE b.token_id = c.token_id AND b.chain_id = c.chain_id
                 AND b.token_address = c.token_address AND b.decimals = c.decimals)`).run(id);
+          handle.prepare(`DELETE FROM onchain_holder_snapshots AS h
+            WHERE token_id = ? AND (
+              h.token_address IS NULL OR NOT EXISTS (
+                SELECT 1 FROM token_chains b
+                WHERE b.token_id = h.token_id AND b.chain_id = h.chain_id AND b.token_address = h.token_address
+              )
+            )`).run(id);
           return {
             id,
             symbol,
@@ -1054,16 +1067,40 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         const written = withImmediateTransaction(handle, () => {
           let count = 0;
           const insertOrIgnore = handle.prepare(
-            `INSERT OR IGNORE INTO perp_bar_samples (token_id, exchange, interval, bucket_ts, close_price, oi_coin, oi_usd, funding_rate_8h_v2, funding_at_v2, volume_usd)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT OR IGNORE INTO perp_bar_samples (
+               token_id, exchange, interval, bucket_ts, close_price,
+               oi_coin, oi_usd, oi_coin_v2, oi_usd_v2,
+               funding_rate_8h_v2, funding_at_v2, volume_usd
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          );
+          const fillNullOiClosed = handle.prepare(
+            `UPDATE perp_bar_samples
+             SET oi_coin = COALESCE(oi_coin, ?),
+                 oi_usd = COALESCE(oi_usd, ?)
+             WHERE token_id = ? AND exchange = ? AND interval = ? AND bucket_ts = ?
+               AND (oi_coin IS NULL OR oi_usd IS NULL)`,
+          );
+          const fillNullOiBybitClosed = handle.prepare(
+            `UPDATE perp_bar_samples
+             SET oi_coin_v2 = COALESCE(oi_coin_v2, ?),
+                 oi_usd_v2 = COALESCE(oi_usd_v2, ?),
+                 oi_coin = COALESCE(oi_coin, ?),
+                 oi_usd = COALESCE(oi_usd, ?)
+             WHERE token_id = ? AND exchange = 'bybit' AND interval = ? AND bucket_ts = ?
+               AND (oi_coin_v2 IS NULL OR oi_usd_v2 IS NULL)`,
           );
           const upsertActive = handle.prepare(
-            `INSERT INTO perp_bar_samples (token_id, exchange, interval, bucket_ts, close_price, oi_coin, oi_usd, funding_rate_8h_v2, funding_at_v2, volume_usd)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO perp_bar_samples (
+               token_id, exchange, interval, bucket_ts, close_price,
+               oi_coin, oi_usd, oi_coin_v2, oi_usd_v2,
+               funding_rate_8h_v2, funding_at_v2, volume_usd
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(token_id, exchange, interval, bucket_ts) DO UPDATE SET
                close_price = COALESCE(excluded.close_price, perp_bar_samples.close_price),
                oi_coin = COALESCE(excluded.oi_coin, perp_bar_samples.oi_coin),
                oi_usd = COALESCE(excluded.oi_usd, perp_bar_samples.oi_usd),
+               oi_coin_v2 = COALESCE(excluded.oi_coin_v2, perp_bar_samples.oi_coin_v2),
+               oi_usd_v2 = COALESCE(excluded.oi_usd_v2, perp_bar_samples.oi_usd_v2),
                funding_rate_8h_v2 = CASE
                  WHEN perp_bar_samples.funding_at_v2 IS NULL OR excluded.funding_at_v2 >= perp_bar_samples.funding_at_v2
                  THEN COALESCE(excluded.funding_rate_8h_v2, perp_bar_samples.funding_rate_8h_v2)
@@ -1078,20 +1115,36 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
             const key = `${s.tokenId}|${s.exchange}|${s.interval}`;
             const prevMax = pendingWatermarks.get(key) ?? maxBucketByKey.get(key);
             const fundingAt = s.fundingRate8h === null ? null : s.fundingAt ?? null;
+            const isBybit = s.exchange === 'bybit';
+            const oiCoinV2 = isBybit ? s.oiCoin : null;
+            const oiUsdV2 = isBybit ? s.oiUsd : null;
+            // 回退兼容：Bybit 旧列继续按双边口径落盘（2×单边），新版仅读 oi_coin_v2/oi_usd_v2
+            const oiCoinLegacy = isBybit ? (s.oiCoin !== null ? s.oiCoin * 2 : null) : s.oiCoin;
+            const oiUsdLegacy = isBybit ? (s.oiUsd !== null ? s.oiUsd * 2 : null) : s.oiUsd;
             if (prevMax !== undefined && s.bucketTs < prevMax) {
-              // L214：已确认的历史闭合桶严禁被新轮倒退覆写；仅在冷启动/历史回补时允许补写不存在的缺口（INSERT OR IGNORE）。
+              // L214：已确认的历史闭合桶严禁被新轮倒退覆写；
+              // 仅在冷启动/历史回补时允许补写不存在的缺口（INSERT OR IGNORE），
+              // 并对此前因 OI 历史限流/超时缺失的 NULL OI 桶允许单向补齐（绝不覆写任何非 NULL 已确认值，#77 §六 P1-19）。
               if (allowBackfill) {
                 const res = insertOrIgnore.run(
                   s.tokenId, s.exchange, s.interval, s.bucketTs,
-                  s.closePrice, s.oiCoin, s.oiUsd, s.fundingRate8h, fundingAt, s.volumeUsd,
+                  s.closePrice, oiCoinLegacy, oiUsdLegacy, oiCoinV2, oiUsdV2,
+                  s.fundingRate8h, fundingAt, s.volumeUsd,
                 );
                 if (Number(res.changes ?? 0) > 0) count++;
+              }
+              if (s.oiCoin !== null || s.oiUsd !== null) {
+                const fillRes = isBybit
+                  ? fillNullOiBybitClosed.run(oiCoinV2, oiUsdV2, oiCoinLegacy, oiUsdLegacy, s.tokenId, s.interval, s.bucketTs)
+                  : fillNullOiClosed.run(oiCoinLegacy, oiUsdLegacy, s.tokenId, s.exchange, s.interval, s.bucketTs);
+                if (Number(fillRes.changes ?? 0) > 0) count++;
               }
               continue;
             }
             upsertActive.run(
               s.tokenId, s.exchange, s.interval, s.bucketTs,
-              s.closePrice, s.oiCoin, s.oiUsd, s.fundingRate8h, fundingAt, s.volumeUsd,
+              s.closePrice, oiCoinLegacy, oiUsdLegacy, oiCoinV2, oiUsdV2,
+              s.fundingRate8h, fundingAt, s.volumeUsd,
             );
             count++;
             if (prevMax === undefined || s.bucketTs > prevMax) {
@@ -1113,7 +1166,10 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       if (!db || degraded || closed) return [];
       try {
         const rows = db.prepare(
-          `SELECT token_id, exchange, interval, bucket_ts, close_price, oi_coin, oi_usd, funding_rate_8h_v2, funding_at_v2, volume_usd
+          `SELECT token_id, exchange, interval, bucket_ts, close_price,
+                  CASE WHEN exchange = 'bybit' THEN oi_coin_v2 ELSE oi_coin END AS oi_coin,
+                  CASE WHEN exchange = 'bybit' THEN oi_usd_v2 ELSE oi_usd END AS oi_usd,
+                  funding_rate_8h_v2, funding_at_v2, volume_usd
            FROM perp_bar_samples
            WHERE token_id = ? AND interval = ? AND bucket_ts >= ? AND bucket_ts <= ?
            ORDER BY bucket_ts ASC, exchange ASC`,
@@ -1317,10 +1373,14 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
     upsertHolderSnapshot(snapshot) {
       if (!db || degraded || closed) return;
       try {
+        const tokenAddress = snapshot.tokenAddress && isValidEvmAddress(snapshot.tokenAddress)
+          ? normalizeEvmAddress(snapshot.tokenAddress)
+          : null;
         db.prepare(
-          `INSERT INTO onchain_holder_snapshots (token_id, chain_id, captured_at, source_mode, top10_pct, top20_pct, total_supply, holders_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO onchain_holder_snapshots (token_id, chain_id, token_address, captured_at, source_mode, top10_pct, top20_pct, total_supply, holders_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(token_id, chain_id, captured_at) DO UPDATE SET
+             token_address = excluded.token_address,
              source_mode = excluded.source_mode,
              top10_pct = excluded.top10_pct,
              top20_pct = excluded.top20_pct,
@@ -1329,6 +1389,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         ).run(
           snapshot.tokenId,
           snapshot.chainId,
+          tokenAddress,
           snapshot.capturedAt,
           snapshot.sourceMode,
           snapshot.top10Pct,
@@ -1345,17 +1406,24 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       if (!db || degraded || closed) return [];
       try {
         const rows = db.prepare(
-          `SELECT s.token_id, s.chain_id, s.captured_at, s.source_mode, s.top10_pct, s.top20_pct, s.total_supply, s.holders_json
+          `SELECT s.token_id, s.chain_id, s.token_address, s.captured_at, s.source_mode, s.top10_pct, s.top20_pct, s.total_supply, s.holders_json
            FROM onchain_holder_snapshots s
+           INNER JOIN token_chains b
+             ON b.token_id = s.token_id AND b.chain_id = s.chain_id AND b.token_address = s.token_address
            INNER JOIN (
-             SELECT chain_id, MAX(captured_at) AS max_at
-             FROM onchain_holder_snapshots WHERE token_id = ? GROUP BY chain_id
-           ) latest ON s.chain_id = latest.chain_id AND s.captured_at = latest.max_at
+             SELECT h.chain_id, h.token_address, MAX(h.captured_at) AS max_at
+             FROM onchain_holder_snapshots h
+             INNER JOIN token_chains c
+               ON c.token_id = h.token_id AND c.chain_id = h.chain_id AND c.token_address = h.token_address
+             WHERE h.token_id = ?
+             GROUP BY h.chain_id, h.token_address
+           ) latest ON s.chain_id = latest.chain_id AND s.token_address = latest.token_address AND s.captured_at = latest.max_at
            WHERE s.token_id = ?
-           ORDER BY s.chain_id ASC`,
+           ORDER BY s.chain_id ASC, s.token_address ASC`,
         ).all(tokenId, tokenId) as Array<{
           token_id: string;
           chain_id: number;
+          token_address: string | null;
           captured_at: number;
           source_mode: string;
           top10_pct: number | null;
@@ -1368,6 +1436,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
           .map(r => ({
             tokenId: r.token_id,
             chainId: r.chain_id as TokenRegimeChainId,
+            tokenAddress: r.token_address,
             capturedAt: r.captured_at,
             sourceMode: (r.source_mode === 'blockscout_v2' ? 'blockscout_v2' : 'rpc_multicall3') as HolderSourceMode,
             top10Pct: r.top10_pct,

@@ -25,6 +25,7 @@ import {
   parseCapYtSnapshot,
   parseCostBasisDraft,
   parseManualHedgeDraft,
+  summarizeCapYtFundingOi,
   summarizeCapYtHealth,
   summarizeCapYtHedgePositions,
 } from '../src/cap-yt/cap-yt-form.ts';
@@ -425,4 +426,65 @@ test('Cap YT 分区页签链接、数据源健康汇总与空单合计行纯函�
   }, true);
   assert.equal(partial?.totalUnrealizedPnlUsd, null);
   assert.equal(partial?.pnlComplete, false);
+});
+
+test('capYtDisplayAt 与 summarizeCapYtFundingOi 按独立 openInterestAt 淘汰旧未平仓量、保留合法 0 并更新有效覆盖与合计（#235）', () => {
+  const t0 = 1_770_000_000_000;
+  const snap = {
+    generatedAt: t0,
+    staleAfterMs: 180_000,
+    sources: {
+      cap: { ok: true, at: t0, error: null },
+      rpc: { ok: true, at: t0, error: null },
+      asset: { ok: true, at: t0, error: null },
+      pendle: { ok: true, at: t0, error: null },
+      price: { ok: true, at: t0, error: null },
+      funding: { ok: true, at: t0, error: null },
+      positions: { ok: true, at: t0, error: null },
+    },
+    market: { capPriceUsd: 0.04, capPriceSource: 'Gate' },
+    position: { dailyAccrualUsdNow: 10, netPnlUsd: 5, roiPct: 2, breakevenCapPriceUsd: 0.03 },
+    scenarios: [],
+    hedge: { hedgedUnrealizedPnlUsd: 0, lockedCapValueUsd: 0, positions: [] },
+    funding: [
+      { venue: 'Binance', symbol: 'CAPUSDT', markPriceUsd: 0.04, fundingRatePeriod: 0.0002, intervalHours: 4, fundingAnnualizedPct: 43.8, openInterestUsd: 10_000_000, source: 'platform', updatedAt: t0, fundingAt: t0, openInterestAt: t0 },
+      { venue: 'Bybit', symbol: 'CAPUSDT', markPriceUsd: 0.04, fundingRatePeriod: 0.0001, intervalHours: 4, fundingAnnualizedPct: 21.9, openInterestUsd: 0, source: 'platform', updatedAt: t0, fundingAt: t0, openInterestAt: t0 },
+      { venue: 'OKX', symbol: 'CAP-USDT-SWAP', markPriceUsd: 0.04, fundingRatePeriod: 0.0001, intervalHours: 8, fundingAnnualizedPct: 10.95, openInterestUsd: 2_500_000, source: 'platform', updatedAt: t0, fundingAt: t0, openInterestAt: t0 - 150_000 },
+      { venue: 'Aster', symbol: 'CAPUSDT', markPriceUsd: 0.04, fundingRatePeriod: 0.0002, intervalHours: 4, fundingAnnualizedPct: 43.8, openInterestUsd: null, source: 'platform', updatedAt: t0, fundingAt: t0, openInterestAt: null },
+    ],
+  };
+
+  // 1) 新鲜窗口内（+60s）：全部 3 个有 OI 的场所（含合法 0）计入有效覆盖 3/4 与合计 $12.5M
+  const fresh = capYtDisplayAt(snap, t0 + 60_000);
+  const freshOi = summarizeCapYtFundingOi(fresh.funding, snap.funding);
+  assert.deepEqual(freshOi, { validCount: 3, totalCount: 4, expiredCount: 0, totalOpenInterestUsd: 12_500_000 });
+  assert.equal(fresh.funding[1].openInterestUsd, 0, '合法 0 值在有效期内必须保留');
+
+  // 2) 超过价格有效期（+200s > 180s）且 OKX OI 已超 300s（150s+200s=350s），但 Binance/Bybit 仍在 300s 内
+  const mid = capYtDisplayAt(snap, t0 + 200_000);
+  assert.equal(mid.funding[0].markPriceUsd, null, '超过 180s 后标记价清除');
+  assert.equal(mid.funding[0].openInterestUsd, 10_000_000, '300s 内的直接 OI 不受 180s 价格过期误伤');
+  assert.equal(mid.funding[1].openInterestUsd, 0);
+  assert.equal(mid.funding[2].openInterestUsd, null, '较早采样的 OKX OI 超 300s 先行剔除');
+  assert.deepEqual(summarizeCapYtFundingOi(mid.funding, snap.funding), {
+    validCount: 2, totalCount: 4, expiredCount: 1, totalOpenInterestUsd: 10_000_000,
+  });
+
+  // 3) 超过 OI 有效期（+301s > 300s）：全部旧 OI 清除，有效覆盖归 0、不输出合计值、记录 expiredCount=3
+  const expired = capYtDisplayAt(snap, t0 + 300_001);
+  assert.deepEqual(expired.funding.map(r => r.openInterestUsd), [null, null, null, null]);
+  assert.deepEqual(summarizeCapYtFundingOi(expired.funding, snap.funding), {
+    validCount: 0, totalCount: 4, expiredCount: 3, totalOpenInterestUsd: null,
+  });
+
+  // 4) 缺失 openInterestAt 的旧结构载荷，即便 updatedAt 是新鲜的也不得把旧 OI 计入覆盖与合计
+  const missingAtSnap = {
+    ...snap,
+    funding: [{ ...snap.funding[0], openInterestAt: undefined }],
+  };
+  const missingAtDisplay = capYtDisplayAt(missingAtSnap, t0 + 5_000);
+  assert.equal(missingAtDisplay.funding[0].openInterestUsd, null);
+  assert.deepEqual(summarizeCapYtFundingOi(missingAtDisplay.funding, missingAtSnap.funding), {
+    validCount: 0, totalCount: 1, expiredCount: 1, totalOpenInterestUsd: null,
+  });
 });

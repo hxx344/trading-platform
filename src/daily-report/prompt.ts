@@ -17,11 +17,14 @@ export interface BuildDailyPromptInput {
   nonce?: string;
 }
 
-const fmtUsd = (value: number | null): string => {
+const fmtMoney = (value: number | null, currency?: string | null): string => {
   if (value === null) return '缺失';
   const sign = value > 0 ? '+' : '';
-  return `${sign}${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`;
+  const unit = currency?.trim() || 'USD';
+  return `${sign}${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${unit}`;
 };
+
+const fmtUsd = (value: number | null): string => fmtMoney(value, 'USD');
 
 const fmtUsdPlain = (value: number | null): string =>
   value === null ? '缺失' : `${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`;
@@ -149,7 +152,12 @@ function assembleParts(
 
   const strategyBlocks: string[] = [];
   for (const [key, data] of Object.entries(payload.strategies)) {
-    const raw = JSON.stringify(data);
+    let serializedData: Record<string, unknown> = data;
+    if (key === 'dualLeg' && data.pnl && typeof data.pnl === 'object' && !Array.isArray(data.pnl) && 'recentEntries' in data.pnl) {
+      const { recentEntries: _omit, ...pnlForPrompt } = data.pnl as Record<string, unknown>;
+      serializedData = { ...data, pnl: pnlForPrompt };
+    }
+    const raw = JSON.stringify(serializedData);
     const body = raw.length > tier.strategyMaxJson ? `${sliceCharsSafe(raw, tier.strategyMaxJson)}…(已裁剪)` : raw;
     strategyBlocks.push(`### 模块 ${key}\n${body}`);
   }
@@ -203,13 +211,13 @@ function assembleParts(
     ] : []),
     ...(facts.pnlAttribution?.length ? [
       '',
-      '## 分策略可用盈亏归因（服务端汇总，按各策略原口径展示，严禁混用时间窗或补零）',
+      '## 分策略可用盈亏归因（服务端汇总，按各策略原口径与原币种展示，严禁混用时间窗、将滚动窗口写成累计值或补零）',
       ...facts.pnlAttribution.map(item => {
         const parts: string[] = [];
-        if (item.netUsd !== null) parts.push(`净 ${fmtUsd(item.netUsd)}`);
-        if (item.realizedUsd !== null) parts.push(`已实现 ${fmtUsd(item.realizedUsd)}`);
-        if (item.unrealizedUsd !== null) parts.push(`浮盈 ${fmtUsd(item.unrealizedUsd)}`);
-        if (item.fundingUsd !== null) parts.push(`资金费 ${fmtUsd(item.fundingUsd)}`);
+        if (item.netUsd !== null) parts.push(`净 ${fmtMoney(item.netUsd, item.currency)}`);
+        if (item.realizedUsd !== null) parts.push(`已实现 ${fmtMoney(item.realizedUsd, item.currency)}`);
+        if (item.unrealizedUsd !== null) parts.push(`浮盈 ${fmtMoney(item.unrealizedUsd, item.currency)}`);
+        if (item.fundingUsd !== null) parts.push(`资金费 ${fmtMoney(item.fundingUsd, item.currency)}`);
         if (item.note) parts.push(item.note);
         return `- ${item.label}（${item.window}）：${parts.join('，')}`;
       }),

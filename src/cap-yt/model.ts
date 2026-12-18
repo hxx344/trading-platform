@@ -18,6 +18,7 @@ export interface CapYtSourceHealth {
 
 export const CAP_YT_PRICE_MAX_AGE_MS = 180_000;
 export const CAP_YT_FUNDING_MAX_AGE_MS = 300_000;
+export const CAP_YT_OI_MAX_AGE_MS = 300_000;
 // 与 asset/positions-service.ts 的 STALE_AFTER 同口径，满 90 秒即过期。
 const POSITIONS_STALE_MS = 90_000;
 
@@ -118,17 +119,21 @@ export interface CapYtFundingVenueView {
   /** 有报价时为实际报价时间，只有费率时为费率时间。 */
   updatedAt: number | null;
   fundingAt?: number | null;
+  /** 单边 USD 未平仓量独立采样时间（按数量换算时取 OI 与换算价格的较早时间）；缺失或过期时绝不复用 updatedAt。 */
+  openInterestAt?: number | null;
 }
 
 export function capYtVenueAt(row: CapYtFundingVenueView, now: number, staleAfterMs: number): CapYtFundingVenueView {
   const markOk = capYtFreshAt(row.updatedAt, now, Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS));
   const rateAt = row.fundingAt === undefined ? row.updatedAt : row.fundingAt;
   const rateOk = capYtFreshAt(rateAt, now, CAP_YT_FUNDING_MAX_AGE_MS);
+  const oiOk = capYtFreshAt(row.openInterestAt, now, CAP_YT_OI_MAX_AGE_MS);
   return {
     ...row,
     markPriceUsd: markOk ? row.markPriceUsd : null,
     fundingRatePeriod: rateOk ? row.fundingRatePeriod : null,
     fundingAnnualizedPct: rateOk ? row.fundingAnnualizedPct : null,
+    openInterestUsd: oiOk ? row.openInterestUsd : null,
   };
 }
 

@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { ASSET_DB_FILE } from '../src/asset/db.ts';
+import { importLedger } from '../src/asset/import.ts';
+import { createAssetStore } from '../src/asset/store.ts';
 import {
   assertNoSecretLeak,
   collectDailyReportContext,
@@ -11,24 +18,24 @@ import { DEFAULT_DAILY_REPORT_SETTINGS, emptyDailyReportMemory } from '../src/da
 import { buildDailyReportCollectors } from '../src/service/daily-report-wiring.ts';
 
 const NOW = Date.UTC(2026, 11, 8, 4, 0, 0); // 2026-12-08 12:00 UTC+8
+const STUB_ASSET_META = { imported: true as const, importedAt: '2026-12-07T02:00:00Z', generation: 'gen-stub-20261208' };
 
 test('采集器：精确计算资产净值日变动、标记跨日/非今日快照并对全模块双重脱敏', async () => {
   const collectors: DailyReportCollectors = {
     asset: {
       state: async () => ({
-        imported: true,
-        importedAt: '2026-12-07T02:00:00Z',
+        ...STUB_ASSET_META,
         snapshots: { count: 10, first: '2026-11-28', last: '2026-12-07', archived: 0 },
       }),
       ledger: async () => ({
-        imported: true,
+        ...STUB_ASSET_META,
         summary: {
           valuation: { total: 105_000, missingValues: 0, partial: false },
           measures: { held: 102_500, withdrawn: 20_000, adjusted: 122_500, recorded: 5_000 },
         },
       }),
       dailyChanges: async () => ({
-        imported: true,
+        ...STUB_ASSET_META,
         today: '2026-12-08',
         windowStart: '2026-09-10',
         days: [
@@ -150,9 +157,9 @@ test('脱敏泄露拦截与分级裁剪：拦截残留 webhook/token 并压低�
   // Huge payload triggers tiered trimming below HARD_PROMPT_BYTES while retaining net worth
   const hugeCollectors: DailyReportCollectors = {
     asset: {
-      state: async () => ({ imported: true, snapshots: { last: '2026-12-08' } }),
-      ledger: async () => ({ imported: true, summary: { valuation: { total: 50_000, partial: false }, measures: { held: 50_000, withdrawn: 0, adjusted: 50_000 } } }),
-      dailyChanges: async () => ({ imported: true, today: '2026-12-08', days: [{ date: '2026-12-08', previousDate: '2026-12-07', gapDays: 1, previousAdjusted: 49_000, adjusted: 50_000, change: 1_000, heldChange: 1_000, withdrawnChange: 0, partial: false, sources: [], attribution: { cashFlows: { knownNetUsd: 0 }, knownPositionChange: 1_000, unexplained: 0 } }] }),
+      state: async () => ({ ...STUB_ASSET_META, snapshots: { last: '2026-12-08' } }),
+      ledger: async () => ({ ...STUB_ASSET_META, summary: { valuation: { total: 50_000, partial: false }, measures: { held: 50_000, withdrawn: 0, adjusted: 50_000 } } }),
+      dailyChanges: async () => ({ ...STUB_ASSET_META, today: '2026-12-08', days: [{ date: '2026-12-08', previousDate: '2026-12-07', gapDays: 1, previousAdjusted: 49_000, adjusted: 50_000, change: 1_000, heldChange: 1_000, withdrawnChange: 0, partial: false, sources: [], attribution: { cashFlows: { knownNetUsd: 0 }, knownPositionChange: 1_000, unexplained: 0 } }] }),
     },
     dualLeg: () => ({ blob: 'Y'.repeat(20_000) }),
     options: () => ({ blob: 'Z'.repeat(20_000) }),
@@ -227,15 +234,15 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
   const wired = buildDailyReportCollectors({
     asset: {
       // Single snapshot only: snapshots.last exists ('2026-12-07') while dailyChanges().days is empty
-      state: async () => ({ imported: true, snapshots: { count: 1, first: '2026-12-07', last: '2026-12-07', archived: 0 } }),
+      state: async () => ({ ...STUB_ASSET_META, snapshots: { count: 1, first: '2026-12-07', last: '2026-12-07', archived: 0 } }),
       ledger: async () => ({
-        imported: true,
+        ...STUB_ASSET_META,
         summary: {
           valuation: { total: 42_000, missingValues: 0, partial: false },
           measures: { held: 42_000, withdrawn: 3_000, adjusted: 45_000, recorded: 0 },
         },
       }),
-      dailyChanges: async () => ({ imported: true, today: '2026-12-08', days: [] }),
+      dailyChanges: async () => ({ ...STUB_ASSET_META, today: '2026-12-08', days: [] }),
       positions: async () => ({
         asOf: NOW,
         exchanges: [{
@@ -481,16 +488,16 @@ test('日报专项修复回归：DEX report-summary、跨所持仓 waitMs/unsupp
   const dexPaths: string[] = [];
   const wired = buildDailyReportCollectors({
     asset: {
-      state: async () => ({ imported: true, snapshots: { count: 3, first: '2026-12-06', last: '2026-12-08', archived: 0 } }),
+      state: async () => ({ ...STUB_ASSET_META, snapshots: { count: 3, first: '2026-12-06', last: '2026-12-08', archived: 0 } }),
       ledger: async () => ({
-        imported: true,
+        ...STUB_ASSET_META,
         summary: {
           valuation: { total: 100_000, missingValues: 0, partial: false },
           measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 },
         },
       }),
       dailyChanges: async () => ({
-        imported: true,
+        ...STUB_ASSET_META,
         today: '2026-12-08',
         days: [{
           date: '2026-12-08',
@@ -876,10 +883,10 @@ test('日报专项修复边界：永续停止与单所停滞不误报 all_live�
   // E) 不完整资金流（pending > 0）与旧记录（无 cashFlowStatus）不得渲染为 0.00
   const incompleteCol = await collectDailyReportContext(makeBase({
     asset: {
-      state: async () => ({ imported: true, snapshots: { count: 2, first: '2026-12-07', last: '2026-12-08', archived: 0 } }),
-      ledger: async () => ({ imported: true, summary: { valuation: { total: 100_000, missingValues: 0, partial: false }, measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 } } }),
+      state: async () => ({ ...STUB_ASSET_META, snapshots: { count: 2, first: '2026-12-07', last: '2026-12-08', archived: 0 } }),
+      ledger: async () => ({ ...STUB_ASSET_META, summary: { valuation: { total: 100_000, missingValues: 0, partial: false }, measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 } } }),
       dailyChanges: async () => ({
-        imported: true,
+        ...STUB_ASSET_META,
         today: '2026-12-08',
         days: [{
           date: '2026-12-08',
@@ -959,9 +966,9 @@ test('日报持仓与日志二期修复：跨所多空对冲全量归并防截�
   }));
   const col = await collectDailyReportContext(makeBase({
     asset: {
-      state: async () => ({ imported: true, snapshots: { count: 2, first: '2026-12-07', last: '2026-12-08', archived: 0 } }),
-      ledger: async () => ({ imported: true, summary: { valuation: { total: 100_000, missingValues: 0, partial: false }, measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 } } }),
-      dailyChanges: async () => ({ imported: true, today: '2026-12-08', days: [] }),
+      state: async () => ({ ...STUB_ASSET_META, snapshots: { count: 2, first: '2026-12-07', last: '2026-12-08', archived: 0 } }),
+      ledger: async () => ({ ...STUB_ASSET_META, summary: { valuation: { total: 100_000, missingValues: 0, partial: false }, measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 } } }),
+      dailyChanges: async () => ({ ...STUB_ASSET_META, today: '2026-12-08', days: [] }),
       positions: async () => ({
         exchanges: [
           {
@@ -1086,9 +1093,9 @@ test('日报持仓与日志二期修复：跨所多空对冲全量归并防截�
   }));
   const bigCol = await collectDailyReportContext(makeBase({
     asset: {
-      state: async () => ({ imported: true, snapshots: { count: 2, first: '2026-12-07', last: '2026-12-08', archived: 0 } }),
-      ledger: async () => ({ imported: true, summary: { valuation: { total: 100_000, missingValues: 0, partial: false }, measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 } } }),
-      dailyChanges: async () => ({ imported: true, today: '2026-12-08', days: [] }),
+      state: async () => ({ ...STUB_ASSET_META, snapshots: { count: 2, first: '2026-12-07', last: '2026-12-08', archived: 0 } }),
+      ledger: async () => ({ ...STUB_ASSET_META, summary: { valuation: { total: 100_000, missingValues: 0, partial: false }, measures: { held: 100_000, withdrawn: 0, adjusted: 100_000, recorded: 0 } } }),
+      dailyChanges: async () => ({ ...STUB_ASSET_META, today: '2026-12-08', days: [] }),
       positions: async () => ({
         exchanges: [
           {
@@ -1357,5 +1364,134 @@ test('全模块补齐接线与确定性摘要：6 个新模块采集、残腿/�
   const combined = JSON.stringify(collected) + built.prompt;
   for (const leak of [secretAddr, 'SECRET-OIL-LABEL', 'SECRET-WALLET-NAME', 'cx-uid-999', 'cx-ord-123', 'ord-raw-1', '203.0.113.55']) {
     assert.equal(combined.includes(leak), false, `绝不能泄露原值 ${leak}`);
+  }
+});
+
+test('资产账本代际一致性（#210）：真实 AssetStore 接线单事务读取、三接口回退有界重读与代际错配/缺字段 fail-closed', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'tp-dr-asset-gen-'));
+  const from = join(root, 'two-gen.sqlite');
+  const dataDir = join(root, 'data');
+  const recent = new Date(NOW - 60_000).toISOString();
+  const d1 = '2026-12-06';
+  const d2 = '2026-12-07';
+
+  // 构建同 importedAt、同总值 1000、不同 generation 与资产构成的两代账本 A/B
+  const wb = new DatabaseSync(from);
+  try {
+    wb.exec(`CREATE TABLE assets (owner TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(owner, id));
+      CREATE TABLE connections (owner TEXT NOT NULL, exchange TEXT NOT NULL, encrypted TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(owner, exchange));
+      CREATE TABLE sync_locks (owner TEXT PRIMARY KEY NOT NULL, expires INTEGER NOT NULL);
+      CREATE TABLE settings (owner TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(owner, key));
+      CREATE TABLE snapshots (owner TEXT NOT NULL, date TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(owner, date));`);
+    const ins = (tbl: string, owner: string, k: string, v: unknown) =>
+      wb.prepare(`INSERT INTO ${tbl} VALUES (?, ?, ?)`).run(owner, k, typeof v === 'string' ? v : JSON.stringify(v));
+    const rowsA = [
+      { id: 'row-1', project: 'bybit', kind: '交易所', quantity: null, price: null, value: 900, cell: 'D2', mode: 'manual', updatedAt: recent, status: '手动估值' },
+      { id: 'row-2', project: '出金', kind: '出金', quantity: null, price: null, value: 100, cell: 'D3', mode: 'manual', updatedAt: recent, status: '手动估值' },
+    ];
+    for (const r of rowsA) ins('assets', 'genA', r.id, r);
+    ins('snapshots', 'genA', d1, { id: `daily-${d1}`, date: d1, total: 1000, fx: 7.1, cny: 7100, future: false, difference: 0, assets: rowsA });
+    ins('snapshots', 'genA', d2, { id: `daily-${d2}`, date: d2, total: 1000, fx: 7.1, cny: 7100, future: false, difference: 0, assets: rowsA });
+    ins('settings', 'genA', 'fx', '7.1');
+    ins('settings', 'genA', 'source-ledger', { source: 'A.xlsx', sheet: '资产', startedAt: d1, baselineId: 'P1', baselineDate: d1, fx: 7.1, periods: [{ id: 'P1', date: d1, total: 1000, fx: 7.1, cny: 7100, rows: rowsA, future: false, rowSum: 1000, difference: 0 }] });
+
+    const rowsBPrev = [{ id: 'row-1', project: 'bybit', kind: '交易所', quantity: null, price: null, value: 900, cell: 'D2', mode: 'manual', updatedAt: recent, status: '手动估值' }];
+    const rowsBCurr = [{ id: 'row-1', project: 'bybit', kind: '交易所', quantity: null, price: null, value: 1000, cell: 'D2', mode: 'manual', updatedAt: recent, status: '手动估值' }];
+    for (const r of rowsBCurr) ins('assets', 'genB', r.id, r);
+    ins('snapshots', 'genB', d1, { id: `daily-${d1}`, date: d1, total: 900, fx: 7.1, cny: 6390, future: false, difference: 0, assets: rowsBPrev });
+    ins('snapshots', 'genB', d2, { id: `daily-${d2}`, date: d2, total: 1000, fx: 7.1, cny: 7100, future: false, difference: 0, assets: rowsBCurr });
+    ins('settings', 'genB', 'fx', '7.1');
+    ins('settings', 'genB', 'source-ledger', { source: 'B.xlsx', sheet: '资产', startedAt: d1, baselineId: 'P1', baselineDate: d1, fx: 7.1, periods: [{ id: 'P1', date: d1, total: 900, fx: 7.1, cny: 6390, rows: rowsBPrev, future: false, rowSum: 900, difference: 0 }] });
+  } finally {
+    wb.close();
+  }
+
+  const assetStore = createAssetStore(join(dataDir, ASSET_DB_FILE), { now: () => NOW });
+  t.after(() => {
+    assetStore.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const loadA = () => importLedger({ from, owner: 'genA', dataDir, now: () => NOW });
+  const loadB = () => importLedger({ from, owner: 'genB', dataDir, now: () => NOW });
+  loadA();
+  const snapA = await assetStore.dailyReportSnapshot!();
+  loadB();
+  const snapB = await assetStore.dailyReportSnapshot!();
+  assert.equal(snapA.state.importedAt, snapB.state.importedAt, '两代使用完全相同的 importedAt');
+  assert.notEqual(snapA.state.generation, snapB.state.generation, '两代 generation 必须不同');
+
+  // 1) 真实接线 buildDailyReportCollectors -> dailyReportSnapshot 单事务读到纯净一代，且 raw 64-hex generation 不泄露到 prompt
+  const wired = buildDailyReportCollectors({
+    asset: {
+      state: () => assetStore.state(),
+      ledger: () => assetStore.ledger(),
+      dailyChanges: () => assetStore.dailyChanges(),
+      dailyReportSnapshot: () => assetStore.dailyReportSnapshot!(),
+      positions: async () => ({ asOf: NOW, exchanges: [] }),
+    },
+    host: async () => ({ cpu: { usagePercent: 10 }, memory: { usedPercent: 30 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 4 } }, connections: [] }),
+    status: () => ({ health: { walBytes: 1024, loops: [] }, dependencies: { incidents: [] }, feishu: { pending: 0, failed: 0, lastError: null } }),
+  });
+  const okCollected = await collectDailyReportContext(wired, { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+  assert.equal(okCollected.facts.netWorth.status, 'ok');
+  assert.equal(okCollected.facts.netWorth.liveHeldUsd, 1000);
+  assert.equal(okCollected.facts.netWorth.liveWithdrawnUsd, 0);
+  assert.equal(okCollected.facts.netWorth.dailyChangeUsd, 100);
+  const builtPrompt = buildDailyReportPrompt({ collected: okCollected, memory: emptyDailyReportMemory(), settings: DEFAULT_DAILY_REPORT_SETTINGS, now: NOW }).prompt;
+  assert.equal(builtPrompt.includes(snapB.state.generation!), false, '原始 generation 不得泄露到提示词');
+
+  // 2) 三接口回退路径：第 1 次读取中发生 A→B 换代（同 importedAt、同总值 1000、不同 generation），有界重读第 2 次拿到纯 B
+  for (const [firstSnap, secondSnap, label] of [
+    [snapA, snapB, 'A→B'],
+    [snapB, snapA, 'B→A'],
+  ] as const) {
+    let calls = 0;
+    const retryCollected = await collectDailyReportContext({
+      asset: {
+        state: async () => { calls += 1; return calls === 1 ? firstSnap.state : secondSnap.state; },
+        ledger: async () => (calls === 1 ? firstSnap.ledger : secondSnap.ledger),
+        dailyChanges: async () => secondSnap.dailyChanges,
+      },
+    }, { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+    assert.equal(calls, 2, `${label} 首次代际错配后应有界重读至一致`);
+    assert.equal(retryCollected.facts.netWorth.status, 'ok', `${label} 重读一致后应成功`);
+    assert.equal(retryCollected.facts.netWorth.liveHeldUsd, secondSnap.ledger.summary?.measures.held);
+    assert.equal(retryCollected.facts.netWorth.liveWithdrawnUsd, secondSnap.ledger.summary?.measures.withdrawn);
+    assert.equal(retryCollected.facts.netWorth.dailyChangeUsd, secondSnap.dailyChanges.days[0]?.change);
+  }
+
+  // 3) 持续跨代混用（即便同 importedAt 且同 adjusted=1000）→ 重读耗尽后必须 fail-closed 为 unavailable，绝不产出混合净值
+  let exhaustedCalls = 0;
+  const mismatchCollected = await collectDailyReportContext({
+    asset: {
+      state: async () => { exhaustedCalls += 1; return snapA.state; },
+      ledger: async () => snapA.ledger,
+      dailyChanges: async () => snapB.dailyChanges,
+    },
+  }, { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+  assert.equal(exhaustedCalls, 3, '应有界重读 3 次后停止');
+  assert.equal(mismatchCollected.facts.netWorth.status, 'unavailable');
+  assert.equal(mismatchCollected.facts.netWorth.adjustedUsd, null);
+  assert.equal(mismatchCollected.facts.netWorth.liveHeldUsd, null);
+  assert.equal(mismatchCollected.facts.netWorth.dailyChangeUsd, null);
+  assert.equal(mismatchCollected.facts.sources.find(s => s.id === 'asset')?.status, 'unavailable');
+  assert.match(mismatchCollected.facts.netWorth.error ?? '', /代际不一致/);
+
+  // 4) 缺失 generation / 缺失 importedAt / imported 布尔不一致 → 全部 fail-closed 为 unavailable
+  for (const [caseName, triple] of [
+    ['缺少 generation', { state: { ...snapA.state, generation: null }, ledger: snapA.ledger, dailyChanges: snapA.dailyChanges }],
+    ['缺少 importedAt', { state: snapA.state, ledger: { ...snapA.ledger, importedAt: null }, dailyChanges: snapA.dailyChanges }],
+    ['imported 布尔不一致', { state: { imported: false, importedAt: null, generation: null }, ledger: snapA.ledger, dailyChanges: snapA.dailyChanges }],
+  ] as const) {
+    const bad = await collectDailyReportContext({
+      asset: {
+        state: async () => triple.state,
+        ledger: async () => triple.ledger,
+        dailyChanges: async () => triple.dailyChanges,
+      },
+    }, { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
+    assert.equal(bad.facts.netWorth.status, 'unavailable', `${caseName} 必须 fail-closed`);
+    assert.equal(bad.facts.netWorth.adjustedUsd, null, `${caseName} 不得输出净值数字`);
+    assert.equal(bad.facts.sources.find(s => s.id === 'asset')?.status, 'unavailable');
   }
 });

@@ -124,6 +124,8 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
   dailyChanges(): Promise<AssetDailyChangesView>;
   /** 驾驶舱总览专用：单次快照事务内同时返回账本汇总与最新单日变动，避免双次 stat/事务与 90 天快照全解析。 */
   overviewSnapshot?(): Promise<{ ledger: AssetLedgerView; dailyChanges: LatestDailyChangeReport & { imported: boolean; importedAt: string | null; generation: string | null } }>;
+  /** 每日汇报专用：单次只读快照事务内同时返回 state、ledger 与 dailyChanges，杜绝跨导入代际混用（#210）。 */
+  dailyReportSnapshot?(): Promise<{ state: AssetState; ledger: AssetLedgerView; dailyChanges: AssetDailyChangesView }>;
   withdrawals(): Promise<AssetWithdrawalsView>;
   cashFlows(): Promise<AssetCashFlowsView>;
   /** null: imported, but no such period. */
@@ -384,22 +386,23 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       ...stamp(info), ...cashFlowsView(await loadCashFlows(database)),
     })) ?? notImported.cashFlows();
   }
+  async function readState(database: SnapshotDb, info: LedgerIdentity): Promise<AssetState> {
+    const [assets, daily, archived, source] = await Promise.all([
+      database.prepare('SELECT COUNT(*) AS count FROM assets').first<{ count: number }>(),
+      database.prepare(`SELECT COUNT(*) AS count, MIN(date) AS first, MAX(date) AS last FROM snapshots WHERE ${DAILY_KEY}`).first<{ count: number; first: string | null; last: string | null }>(),
+      database.prepare(`SELECT COUNT(*) AS count FROM snapshots WHERE NOT (${DAILY_KEY})`).first<{ count: number }>(),
+      database.prepare("SELECT json_extract(value, '$.source') AS source FROM settings WHERE key = 'source-ledger'").first<{ source: string | null }>(),
+    ]);
+    return {
+      ...stamp(info), source: { file: info.file, owner: info.owner },
+      dataKind: !source ? null : source.source === EXAMPLE_SOURCE ? 'example' : 'personal',
+      assets: Number(assets?.count ?? 0),
+      snapshots: { count: Number(daily?.count ?? 0), first: daily?.first ?? null, last: daily?.last ?? null, archived: Number(archived?.count ?? 0) },
+    };
+  }
   return {
     async state() {
-      return await cachedSnapshot('state', '', async (database, info): Promise<AssetState> => {
-        const [assets, daily, archived, source] = await Promise.all([
-          database.prepare('SELECT COUNT(*) AS count FROM assets').first<{ count: number }>(),
-          database.prepare(`SELECT COUNT(*) AS count, MIN(date) AS first, MAX(date) AS last FROM snapshots WHERE ${DAILY_KEY}`).first<{ count: number; first: string | null; last: string | null }>(),
-          database.prepare(`SELECT COUNT(*) AS count FROM snapshots WHERE NOT (${DAILY_KEY})`).first<{ count: number }>(),
-          database.prepare("SELECT json_extract(value, '$.source') AS source FROM settings WHERE key = 'source-ledger'").first<{ source: string | null }>(),
-        ]);
-        return {
-          ...stamp(info), source: { file: info.file, owner: info.owner },
-          dataKind: !source ? null : source.source === EXAMPLE_SOURCE ? 'example' : 'personal',
-          assets: Number(assets?.count ?? 0),
-          snapshots: { count: Number(daily?.count ?? 0), first: daily?.first ?? null, last: daily?.last ?? null, archived: Number(archived?.count ?? 0) },
-        };
-      }) ?? notImported.state();
+      return await cachedSnapshot('state', '', (database, info) => readState(database, info)) ?? notImported.state();
     },
     ledger,
     async history() {
@@ -435,6 +438,30 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       });
       if (found) return found;
       return {
+        ledger: notImported.ledger(day),
+        dailyChanges: { imported: false, importedAt: null, generation: null, today: day, windowStart: shiftDay(day, -(DAILY_CHANGE_DAYS - 1)), days: [] },
+      };
+    },
+    async dailyReportSnapshot() {
+      const at = now();
+      const day = chinaDay(new Date(at));
+      const sv = sharedVarView();
+      const found = await cachedSnapshot('dailyReport', `${day}|${sharedVarKeyOf(sv)}|${fallbackKeyOf()}`, async (database, info) => {
+        const [stateData, ledgerData, dailyData] = await Promise.all([
+          readState(database, info),
+          readLedger(database, false, at, sv, credentialFallback),
+          readDailyChanges(database, at),
+        ]);
+        const meta = stamp(info);
+        return {
+          state: stateData,
+          ledger: { ...meta, today: day, ...ledgerView(ledgerData, day) },
+          dailyChanges: { ...meta, ...dailyData },
+        };
+      });
+      if (found) return found;
+      return {
+        state: notImported.state(),
         ledger: notImported.ledger(day),
         dailyChanges: { imported: false, importedAt: null, generation: null, today: day, windowStart: shiftDay(day, -(DAILY_CHANGE_DAYS - 1)), days: [] },
       };

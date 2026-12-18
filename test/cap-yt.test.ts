@@ -15,9 +15,13 @@ import {
 } from '../src/cap-yt/contracts.ts';
 import {
   buildCapYtSnapshot,
+  CAP_YT_OI_MAX_AGE_MS,
+  CAP_YT_PRICE_MAX_AGE_MS,
+  capYtVenueAt,
   computeYtExpectedCashYieldUsd,
   extractCapShortHedgesFromAsset,
   type CapYtCampaignInput,
+  type CapYtFundingVenueView,
   type CapYtMarketInput,
 } from '../src/cap-yt/model.ts';
 import { CAP_YT_MAX_MANUAL_HEDGES, createCapYtStore } from '../src/cap-yt/store.ts';
@@ -1562,6 +1566,134 @@ test('PT 链头滞后或不可用时跨实例保留触发状态，补扫新买�
       };
       await feed.pollOnce();
       assert.equal(feed.alertsView().scan.ptError, null, '开关重设后丢弃旧一轮链头失败');
+    } finally {
+      feed.close();
+    }
+  });
+});
+
+test('CAP 未平仓量独立时效与单调恢复（#235）：价格/费率刷新不为旧 OI 续期，保留合法 0，超 300s 清除且失败后拒绝重放旧 OI', async () => {
+  const baseAt = CAP_YT_CAMPAIGN.startMs;
+
+  // 1) capYtVenueAt 纯模型不变量
+  const directUsdRow: CapYtFundingVenueView = {
+    venue: 'OKX',
+    symbol: 'CAP-USDT-SWAP',
+    markPriceUsd: 0.04,
+    fundingRatePeriod: 0.0002,
+    intervalHours: 8,
+    fundingAnnualizedPct: 21.9,
+    openInterestUsd: 600_000,
+    source: 'platform',
+    updatedAt: baseAt,
+    fundingAt: baseAt,
+    openInterestAt: baseAt,
+  };
+  // 180s 后价格过期但 300s 内直接 USD OI 仍有效
+  const afterPriceExpiry = capYtVenueAt(directUsdRow, baseAt + CAP_YT_PRICE_MAX_AGE_MS + 1, CAP_YT_PRICE_MAX_AGE_MS);
+  assert.equal(afterPriceExpiry.markPriceUsd, null);
+  assert.equal(afterPriceExpiry.openInterestUsd, 600_000);
+  // 恰好 300s 仍有效，超 300s 立即清除
+  assert.equal(capYtVenueAt(directUsdRow, baseAt + CAP_YT_OI_MAX_AGE_MS, CAP_YT_PRICE_MAX_AGE_MS).openInterestUsd, 600_000);
+  assert.equal(capYtVenueAt(directUsdRow, baseAt + CAP_YT_OI_MAX_AGE_MS + 1, CAP_YT_PRICE_MAX_AGE_MS).openInterestUsd, null);
+  // 合法 0 值在 300s 内保留，超 300s 清除
+  const zeroOiRow: CapYtFundingVenueView = { ...directUsdRow, openInterestUsd: 0 };
+  assert.equal(capYtVenueAt(zeroOiRow, baseAt + 120_000, CAP_YT_PRICE_MAX_AGE_MS).openInterestUsd, 0);
+  assert.equal(capYtVenueAt(zeroOiRow, baseAt + CAP_YT_OI_MAX_AGE_MS + 1, CAP_YT_PRICE_MAX_AGE_MS).openInterestUsd, null);
+  // 价格与费率刷新（updatedAt/fundingAt 更新）绝不为旧 openInterestAt 续期
+  const refreshedPriceOldOi = capYtVenueAt({
+    ...directUsdRow,
+    updatedAt: baseAt + CAP_YT_OI_MAX_AGE_MS + 5_000,
+    fundingAt: baseAt + CAP_YT_OI_MAX_AGE_MS + 5_000,
+    openInterestAt: baseAt,
+  }, baseAt + CAP_YT_OI_MAX_AGE_MS + 5_000, CAP_YT_PRICE_MAX_AGE_MS);
+  assert.equal(refreshedPriceOldOi.markPriceUsd, 0.04);
+  assert.equal(refreshedPriceOldOi.openInterestUsd, null, '价格/费率刷新绝不可延长旧 OI 有效期');
+  // 缺失 openInterestAt 时即便 updatedAt 新鲜也不得回退 updatedAt
+  assert.equal(capYtVenueAt({ ...directUsdRow, openInterestAt: null }, baseAt + 1000, CAP_YT_PRICE_MAX_AGE_MS).openInterestUsd, null);
+  assert.equal(capYtVenueAt({ ...directUsdRow, openInterestAt: undefined }, baseAt + 1000, CAP_YT_PRICE_MAX_AGE_MS).openInterestUsd, null);
+
+  // 2) clients.fetchCapPriceAndFunding：数量换算 OI 取 min(oiAt, markAt)，直接 USD OI 取 oiAt
+  const clients = createCapYtClients({
+    now: () => baseAt,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('binance.com/fapi/v1/openInterest')) return Response.json({ symbol: 'CAPUSDT', openInterest: '10000' });
+      if (url.includes('okx.com/')) return Response.json({ code: '0', data: [{ instId: 'CAP-USDT-SWAP', oiUsd: '450000' }] });
+      if (url.includes('variational.io')) {
+        return Response.json({
+          listings: [{ ticker: 'CAP', mark_price: '0.05', funding_rate: '0.1', funding_interval_s: 28800, open_interest: { long_open_interest: '1000', short_open_interest: '2000' } }],
+        });
+      }
+      return Response.json({});
+    }) as typeof fetch,
+  });
+  const res = await clients.fetchCapPriceAndFunding([
+    {
+      exchange: 'binance', base: 'CAP', symbol: 'CAPUSDT',
+      mark: 0.05, markAt: baseAt - 60_000, bid: null, ask: null, last: null,
+      fundingAt: baseAt, fundingRate: 0.0002, fundingIntervalHours: 4, receivedAt: baseAt,
+    },
+    {
+      exchange: 'okx', base: 'CAP', symbol: 'CAP-USDT-SWAP',
+      mark: 0.05, markAt: baseAt - 60_000, bid: null, ask: null, last: null,
+      fundingAt: baseAt, fundingRate: 0.0001, fundingIntervalHours: 8, receivedAt: baseAt,
+    },
+  ]);
+  const binanceRow = res.funding.find(r => r.venue === 'Binance');
+  const okxRow = res.funding.find(r => r.venue === 'OKX');
+  const varRow = res.funding.find(r => r.venue === 'Variational');
+  assert.equal(binanceRow?.openInterestUsd, 500);
+  assert.equal(binanceRow?.openInterestAt, baseAt - 60_000, '数量换算 OI 须受较早的价格时间戳约束');
+  assert.equal(okxRow?.openInterestUsd, 450_000);
+  assert.equal(okxRow?.openInterestAt, baseAt, '直接 USD OI 须记录 OI 请求时间');
+  assert.equal(varRow?.openInterestUsd, 3_000);
+  assert.equal(varRow?.openInterestAt, baseAt);
+
+  // 3) feed 失败/过期后单调恢复：重放旧 openInterestAt 不得复活旧 OI，严格更新的 openInterestAt 才能恢复；view() 超 300s 自动清除
+  await withTempDir('tp-capyt-oi-feed-', async dir => {
+    let feedClock = baseAt;
+    let nextFunding: CapYtFundingVenueView[] = [
+      { ...directUsdRow, openInterestUsd: 600_000, openInterestAt: baseAt, updatedAt: baseAt, fundingAt: baseAt },
+    ];
+    const feed = createCapYtFeed({
+      dir,
+      now: () => feedClock,
+      clients: {
+        fetchOnchainYt: async () => ({ endpointLabel: 'mock', totalSupply: 18_000_000, balances: new Map(), blockNumber: 1, blockTimestamp: feedClock }),
+        fetchCapCampaign: async () => ({ asOf: new Date(feedClock).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 15_000_000, holders: 100, cumulativeCapAllocated: 1_000_000 }),
+        fetchCapAccount: async () => ({ asOf: new Date(feedClock).toISOString(), ytBalance: 0, ytTotal: 15_000_000, allocatedShare: 0, cumulativeCapAllocated: 0 }),
+        fetchCapTimeseries: async () => [],
+        fetchPendleMarket: async () => ({ ytPriceUsd: 0.04, ptPriceUsd: 0.96, syPriceUsd: 1, impliedApy: 0.1, underlyingApy: 0.05, liquidityUsd: 1e6, volume24hUsd: 1e5, totalTvlUsd: 2e6 }),
+        fetchCapPriceAndFunding: async () => ({ capPriceUsd: 0.04, capPriceSource: 'OKX', capPriceAt: feedClock, funding: nextFunding, errors: [] }),
+      },
+    });
+    try {
+      const s1 = await feed.pollOnce();
+      assert.equal(s1.funding[0]?.openInterestUsd, 600_000);
+
+      // 下一轮 OI 失败（返回 null）
+      feedClock = baseAt + 30_000;
+      nextFunding = [{ ...directUsdRow, openInterestUsd: null, openInterestAt: null, updatedAt: feedClock, fundingAt: feedClock }];
+      const sFail = await feed.pollOnce();
+      assert.equal(sFail.funding[0]?.openInterestUsd, null);
+
+      // 重放旧 openInterestAt = baseAt（虽仍在 300s 内但未晚于失败前时间戳）-> 拒绝复活！
+      feedClock = baseAt + 60_000;
+      nextFunding = [{ ...directUsdRow, openInterestUsd: 600_000, openInterestAt: baseAt, updatedAt: feedClock, fundingAt: feedClock }];
+      const sReplay = await feed.pollOnce();
+      assert.equal(sReplay.funding[0]?.openInterestUsd, null, '失败后重放旧 openInterestAt 绝不得复活旧 OI');
+
+      // 严格更晚的 openInterestAt -> 恢复有效！
+      feedClock = baseAt + 90_000;
+      nextFunding = [{ ...directUsdRow, openInterestUsd: 720_000, openInterestAt: feedClock, updatedAt: feedClock, fundingAt: feedClock }];
+      const sRecovered = await feed.pollOnce();
+      assert.equal(sRecovered.funding[0]?.openInterestUsd, 720_000);
+
+      // 不再轮询、时钟推进超过 300s -> view() 立即清除过期 OI
+      feedClock = baseAt + 90_000 + CAP_YT_OI_MAX_AGE_MS + 1;
+      const sExpiredView = feed.view();
+      assert.equal(sExpiredView.funding[0]?.openInterestUsd, null, 'view() 超过 300s 后必须立即清除旧 OI');
     } finally {
       feed.close();
     }

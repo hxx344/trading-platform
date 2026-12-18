@@ -31,9 +31,10 @@ async function assertCleanLayout(page, label) {
   assert.equal(layout.text.includes(W2_ADDR), false, `${label} 页面文本绝不含用户完整 EVM 地址`);
 }
 
-async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0) } = {}) {
+async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0), installClock = false } = {}) {
   let clock = initialClock;
   let sourceMode = 'live';
+  let binanceOiUsd = 18_500_000;
   let block = 22_000_100;
   let alertsPollCount = 0;
   let historyPollCount = 0;
@@ -141,11 +142,11 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
             capPriceSource: 'Gate',
             capPriceAt: price === null ? null : clock,
             funding: [
-              { venue: 'Binance', symbol: 'CAPUSDT', markPriceUsd: price === null ? null : 0.03922, fundingRatePeriod: 0.000359, intervalHours: 4, fundingAnnualizedPct: 78.62, openInterestUsd: 18_500_000, source: 'platform', updatedAt: clock },
-              { venue: 'Bybit', symbol: 'CAPUSDT', markPriceUsd: price === null ? null : 0.03921, fundingRatePeriod: 0.00005, intervalHours: 4, fundingAnnualizedPct: 10.95, openInterestUsd: 5_620_000, source: 'platform', updatedAt: clock },
-              { venue: 'Gate', symbol: 'CAP_USDT', markPriceUsd: price, fundingRatePeriod: -0.000065, intervalHours: 4, fundingAnnualizedPct: -14.235, openInterestUsd: 1_940_000, source: 'public', updatedAt: clock },
-              { venue: 'Lighter', symbol: 'CAP-PERP', markPriceUsd: price === null ? null : 0.03915, fundingRatePeriod: -0.000022, intervalHours: 8, fundingAnnualizedPct: -2.409, openInterestUsd: 880_000, source: 'public', updatedAt: clock },
-              { venue: 'Aster', symbol: 'CAPUSDT', markPriceUsd: price === null ? null : 0.03925, fundingRatePeriod: 0.000361, intervalHours: 4, fundingAnnualizedPct: 79.06, openInterestUsd: null, source: 'platform', updatedAt: clock },
+              { venue: 'Binance', symbol: 'CAPUSDT', markPriceUsd: price === null ? null : 0.03922, fundingRatePeriod: 0.000359, intervalHours: 4, fundingAnnualizedPct: 78.62, openInterestUsd: binanceOiUsd, source: 'platform', updatedAt: clock, openInterestAt: clock },
+              { venue: 'Bybit', symbol: 'CAPUSDT', markPriceUsd: price === null ? null : 0.03921, fundingRatePeriod: 0.00005, intervalHours: 4, fundingAnnualizedPct: 10.95, openInterestUsd: 5_620_000, source: 'platform', updatedAt: clock, openInterestAt: clock },
+              { venue: 'Gate', symbol: 'CAP_USDT', markPriceUsd: price, fundingRatePeriod: -0.000065, intervalHours: 4, fundingAnnualizedPct: -14.235, openInterestUsd: 1_940_000, source: 'public', updatedAt: clock, openInterestAt: clock },
+              { venue: 'Lighter', symbol: 'CAP-PERP', markPriceUsd: price === null ? null : 0.03915, fundingRatePeriod: -0.000022, intervalHours: 8, fundingAnnualizedPct: -2.409, openInterestUsd: 880_000, source: 'public', updatedAt: clock, openInterestAt: clock },
+              { venue: 'Aster', symbol: 'CAPUSDT', markPriceUsd: price === null ? null : 0.03925, fundingRatePeriod: 0.000361, intervalHours: 4, fundingAnnualizedPct: 79.06, openInterestUsd: null, source: 'platform', updatedAt: clock, openInterestAt: null },
             ],
             errors: [],
           };
@@ -257,6 +258,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
   });
 
   const page = await openPage(t, browser, site, size);
+  if (installClock) await page.clock.install({ time: initialClock });
   const consoleErrors = [];
   const failedUrls = [];
   page.on('console', msg => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
@@ -267,6 +269,11 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
     page, site, consoleErrors, failedUrls, sentTests,
     getAlertsPollCount: () => alertsPollCount,
     getHistoryPollCount: () => historyPollCount,
+    async advanceServerAndPoll(nextClock, nextBinanceOiUsd) {
+      clock = nextClock;
+      if (nextBinanceOiUsd !== undefined) binanceOiUsd = nextBinanceOiUsd;
+      await activeFeed.pollOnce();
+    },
     bumpAlertsOnServer(impliedApyHighPct) {
       const current = activeFeed.alertsView();
       return activeFeed.saveAlerts({
@@ -696,5 +703,76 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
 
     assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `非外壳可选接口零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
     assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
+  });
+
+  test('Cap YT 快照刷新失败 503（#235）：保留旧快照显式告警、超 300s 清除旧未平仓量与合计行，恢复 200 后正常刷新', async t => {
+    const t0 = Date.UTC(2026, 10, 21, 8, 0, 0);
+    const { page, consoleErrors, failedUrls, advanceServerAndPoll } = await startCapYtPage(t, viewport, {
+      initialClock: t0,
+      installClock: true,
+    });
+
+    // 1) 进入 hedge 页签，初始 200 展示完整 4/5 所覆盖与 $26.94M 合计
+    const subNav = page.getByRole('navigation', { name: 'Cap YT 分区导航' });
+    await subNav.getByRole('link', { name: /对冲方案与空单/ }).click();
+    const fundingRegion = page.getByRole('region', { name: '多所 CAP 永续资金费率' });
+    await fundingRegion.locator('tfoot').getByText('4/5 所').waitFor();
+    await fundingRegion.locator('tfoot').getByText('$26.94M').waitFor();
+
+    // 2) 仅让 /api/cap-yt 返回 HTTP 503（/api/shell 保持 200），推进轮询触发刷新失败
+    let failCapYt = true;
+    await page.route('**/api/cap-yt', async route => {
+      if (failCapYt && route.request().method() === 'GET') {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: 'unavailable', message: 'cap-yt 上游暂不可用' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.clock.fastForward(16_000);
+    const staleAlert = page.locator('.callout.error', { hasText: 'Cap YT 快照刷新失败，当前保留上次快照' });
+    await staleAlert.waitFor();
+    await staleAlert.getByText(/cap-yt 上游暂不可用/).waitFor();
+    await page.getByRole('button', { name: /数据源 .*刷新异常|数据源 .*异常/ }).waitFor();
+    assert.ok(failedUrls.includes('503 /api/cap-yt'), '应已观测到 /api/cap-yt 503 失败');
+    assert.equal(failedUrls.some(u => u.includes('/api/shell')), false, '/api/shell 必须保持健康不参与失败注入');
+
+    // 3) 时钟推进超过 300s（仍处于 503 保留旧快照态）：旧未平仓量、4/5 所覆盖与 $26.94M 合计必须全部撤下，且显式告警不闪烁
+    await page.clock.pauseAt(t0 + 305_000);
+    await page.clock.runFor(1_500);
+    await staleAlert.waitFor();
+    await fundingRegion.getByText(/有 4 个场所的未平仓量已过期或缺少独立采样时间，已从当前有效覆盖与合计中剔除/).waitFor();
+    assert.equal(await fundingRegion.locator('tfoot').count(), 0, '超 300s 后旧未平仓量合计行与 4/5 覆盖必须撤下');
+    const expiredBody = await fundingRegion.locator('tbody').innerText();
+    for (const staleOi of ['$18.50M', '$5.62M', '$1.94M', '$880.0k']) {
+      assert.equal(expiredBody.includes(staleOi), false, `超 300s 后表内不得残留旧未平仓量 ${staleOi}`);
+    }
+    await assertCleanLayout(page, '桌面 503 过期 OI 降级态');
+
+    // 4) 恢复 /api/cap-yt 200 并更新服务端快照（Binance OI 变为 $20.00M，合计变为 $28.44M）-> 告警消除且新合计恢复
+    failCapYt = false;
+    await advanceServerAndPoll(t0 + 306_500, 20_000_000);
+    await staleAlert.getByRole('button', { name: '立即重试' }).click();
+    await staleAlert.waitFor({ state: 'hidden' });
+    await fundingRegion.locator('tfoot').getByText('4/5 所').waitFor();
+    await fundingRegion.locator('tfoot').getByText('$28.44M').waitFor();
+    await fundingRegion.locator('tbody').getByText('$20.00M').waitFor();
+    assert.equal(await fundingRegion.getByText(/已从当前有效覆盖与合计中剔除/).count(), 0);
+    await assertCleanLayout(page, '桌面 200 恢复态');
+
+    assert.deepEqual(
+      failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u) && u !== '503 /api/cap-yt'),
+      [],
+      `除预期 503 与外壳可选 404 外零其他失败请求（failedUrls=${JSON.stringify(failedUrls)}）`,
+    );
+    assert.deepEqual(
+      consoleErrors.filter(m => !m.includes('status of 404') && !m.includes('status of 503')),
+      [],
+      `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`,
+    );
   });
 });

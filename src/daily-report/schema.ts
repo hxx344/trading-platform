@@ -120,6 +120,7 @@ export interface DailyReportStrategyPnlItem {
   module: string;
   label: string;
   window: string;
+  currency?: string | null;
   realizedUsd: number | null;
   unrealizedUsd: number | null;
   fundingUsd: number | null;
@@ -234,6 +235,16 @@ export interface DailyReportMemoryDay {
   headline: string;
 }
 
+export interface DailyReportIvQuality {
+  d365Complete: boolean | null;
+  sampleDays365: number | null;
+  sourceAt: number | null;
+  receivedAt: number | null;
+  stale: boolean | null;
+  validForExtreme365: boolean;
+  invalidReason: string | null;
+}
+
 export interface DailyReportMetricsSnapshot {
   reportDate: string;
   netWorth?: {
@@ -263,6 +274,11 @@ export interface DailyReportMetricsSnapshot {
     oilReviewRules: number | null;
     oilBlockedRules: number | null;
     oilPnlNetUsd: number | null;
+    oilPnlRange?: string | null;
+    oilPnlCurrency?: string | null;
+    oilPnlWindowStart?: number | null;
+    oilPnlWindowEnd?: number | null;
+    oilPnlCursorAt?: number | null;
     hynixHeldCount: number | null;
     hynixUnpairedVenues: number | null;
     goldoilHeldCount: number | null;
@@ -281,8 +297,10 @@ export interface DailyReportMetricsSnapshot {
     theta: number | null;
     btcDvol: number | null;
     btcIvPct365: number | null;
+    btcIvQuality?: DailyReportIvQuality | null;
     ethDvol: number | null;
     ethIvPct365: number | null;
+    ethIvQuality?: DailyReportIvQuality | null;
   };
   dex?: {
     livePositionCount: number | null;

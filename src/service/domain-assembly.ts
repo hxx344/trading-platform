@@ -433,6 +433,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
               state: () => asset.state(),
               ledger: () => asset.ledger(),
               dailyChanges: () => asset.dailyChanges(),
+              ...(asset.dailyReportSnapshot ? { dailyReportSnapshot: () => asset.dailyReportSnapshot!() } : {}),
               positions: opts => asset.positions(opts),
             } : null,
             host: hostView,

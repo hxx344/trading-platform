@@ -14,6 +14,7 @@ import { createCapYtClients, type CapAccountApiResult, type CapPerpetualQuoteInp
 import {
   buildCapYtSnapshot,
   CAP_YT_FUNDING_MAX_AGE_MS,
+  CAP_YT_OI_MAX_AGE_MS,
   CAP_YT_PRICE_MAX_AGE_MS,
   capYtFreshAt,
   readCapHedges,
@@ -206,6 +207,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
 
   const timeseriesCache = new Map<CapYtHistoryRange, { fetchedAt: number; points: CapYtHistoryPoint[] }>();
   const timeseriesInflight = new Map<CapYtHistoryRange, Promise<CapYtHistoryPoint[]>>();
+  // 按场所跟踪未平仓量采样状态：失败或过期后仅接受更晚的 openInterestAt 恢复，防止重放旧缓存或价格刷新续期 (#235)。
+  const oiTrackByVenue = new Map<string, { ok: boolean; at: number | null }>();
 
   function rebuildSnapshot(snapshotAt: number): CapYtSnapshotView {
     const costMap = store.listCostBasis();
@@ -398,7 +401,30 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const nextPriceHealth: CapYtSourceHealth = validPrice
       ? { ok: true, at: priceAt, error: null, detail: quote?.capPriceSource ?? undefined }
       : { ok: false, at: collected.sources.price.at, error: readError ?? (price === null ? '未获取到 CAP 价格' : '等待新的有效 CAP 价格') };
-    const nextFunding = quote?.funding ?? [];
+    const rawFunding = quote?.funding ?? [];
+    const seenOiVenues = new Set<string>();
+    const nextFunding: CapYtFundingVenueView[] = rawFunding.map(row => {
+      const key = `${row.venue.trim().toLowerCase()}|${row.symbol.trim().toUpperCase()}`;
+      seenOiVenues.add(key);
+      const prev = oiTrackByVenue.get(key);
+      const prevFresh = prev !== undefined && prev.ok && capYtFreshAt(prev.at, readAt, CAP_YT_OI_MAX_AGE_MS);
+      const hasValidOi = typeof row.openInterestUsd === 'number' && Number.isFinite(row.openInterestUsd) && row.openInterestUsd >= 0;
+      const oiAt = row.openInterestAt;
+      const oiFresh = hasValidOi && capYtFreshAt(oiAt, readAt, CAP_YT_OI_MAX_AGE_MS);
+      const oiCanResume = !prev || prevFresh || prev.at === null || (typeof oiAt === 'number' && Number.isFinite(oiAt) && oiAt > prev.at);
+      if (oiFresh && oiCanResume) {
+        oiTrackByVenue.set(key, { ok: true, at: oiAt });
+        return { ...row, openInterestAt: oiAt };
+      }
+      const retainedAt = prev?.at ?? (typeof oiAt === 'number' && Number.isFinite(oiAt) ? oiAt : null);
+      oiTrackByVenue.set(key, { ok: false, at: retainedAt });
+      return { ...row, openInterestUsd: null, openInterestAt: retainedAt };
+    });
+    for (const [key, prev] of oiTrackByVenue.entries()) {
+      if (!seenOiVenues.has(key) && prev.ok) {
+        oiTrackByVenue.set(key, { ok: false, at: prev.at });
+      }
+    }
     let fundingAt: number | null = null;
     for (const row of nextFunding) {
       const at = row.fundingAt === undefined ? row.updatedAt : row.fundingAt;

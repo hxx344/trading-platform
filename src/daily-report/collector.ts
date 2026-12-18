@@ -21,6 +21,7 @@ const SOURCE_TIMEOUT_MS = 3_000;
 const POSITIONS_TIMEOUT_MS = 5_500;
 const DEX_TIMEOUT_MS = 5_000;
 const TOTAL_TIMEOUT_MS = 8_000;
+const ASSET_CONSISTENCY_MAX_ATTEMPTS = 3;
 const DAY_MS = 86_400_000;
 
 /** Fault keywords that must never be suppressed from problemLogs even if a line starts with a lifecycle banner. */
@@ -39,6 +40,7 @@ export interface DailyReportCollectors {
     state: () => Promise<unknown>;
     ledger: () => Promise<unknown>;
     dailyChanges: () => Promise<unknown>;
+    dailyReportSnapshot?: () => Promise<{ state: unknown; ledger: unknown; dailyChanges: unknown }>;
     positions?: (signal: AbortSignal) => Promise<unknown>;
   };
   system?: {
@@ -175,19 +177,71 @@ function emptyNetWorth(todayDate: string, status: DailyNetWorthFact['status'], e
   };
 }
 
+type AssetIdentityCheck =
+  | { ok: true; imported: false }
+  | { ok: true; imported: true; generation: string; importedAt: string }
+  | { ok: false; reason: string };
+
+/** Verifies state/ledger/dailyChanges share an identical committed ledger generation and import timestamp (#210). */
+function verifyAssetSnapshotIdentity(
+  stateRaw: unknown,
+  ledgerRaw: unknown,
+  changesRaw: unknown,
+): AssetIdentityCheck {
+  if (!isObj(stateRaw) || !isObj(ledgerRaw) || !isObj(changesRaw)) {
+    return { ok: false, reason: '资产账本读取返回格式无效' };
+  }
+  const flags = [stateRaw.imported, ledgerRaw.imported, changesRaw.imported];
+  if (!flags.every((v): v is boolean => typeof v === 'boolean')) {
+    return { ok: false, reason: '资产账本导入状态缺失或无效' };
+  }
+  const nonEmpty = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  if (flags.every(v => v === false)) {
+    if (nonEmpty(stateRaw.generation) || nonEmpty(ledgerRaw.generation) || nonEmpty(changesRaw.generation)) {
+      return { ok: false, reason: '未导入状态携带异常代际标识' };
+    }
+    return { ok: true, imported: false };
+  }
+  if (!flags.every(v => v === true)) {
+    return { ok: false, reason: '资产账本在读取期间导入状态不一致，拒绝混用' };
+  }
+  const gState = nonEmpty(stateRaw.generation);
+  const gLedger = nonEmpty(ledgerRaw.generation);
+  const gChanges = nonEmpty(changesRaw.generation);
+  if (!gState || !gLedger || !gChanges) {
+    return { ok: false, reason: '资产账本缺少来源代际标识（generation），拒绝混用' };
+  }
+  if (gState !== gLedger || gState !== gChanges) {
+    return { ok: false, reason: '资产账本在读取期间发生换代，来源代际不一致' };
+  }
+  const iState = nonEmpty(stateRaw.importedAt);
+  const iLedger = nonEmpty(ledgerRaw.importedAt);
+  const iChanges = nonEmpty(changesRaw.importedAt);
+  if (!iState || !iLedger || !iChanges) {
+    return { ok: false, reason: '资产账本缺少导入时刻（importedAt），拒绝混用' };
+  }
+  if (iState !== iLedger || iState !== iChanges) {
+    return { ok: false, reason: '资产账本在读取期间发生重导入，导入时刻不一致' };
+  }
+  return { ok: true, imported: true, generation: gState, importedAt: iState };
+}
+
 function buildNetWorthFact(
   todayDate: string,
   stateRaw: unknown,
   ledgerRaw: unknown,
   changesRaw: unknown,
 ): DailyNetWorthFact {
-  const state = isObj(stateRaw) ? stateRaw : null;
-  const ledger = isObj(ledgerRaw) ? ledgerRaw : null;
-  const changes = isObj(changesRaw) ? changesRaw : null;
-
-  if (!state || state.imported !== true || !ledger || ledger.imported !== true) {
+  const identity = verifyAssetSnapshotIdentity(stateRaw, ledgerRaw, changesRaw);
+  if (!identity.ok) {
+    return emptyNetWorth(todayDate, 'unavailable', identity.reason);
+  }
+  if (!identity.imported) {
     return emptyNetWorth(todayDate, 'not_imported', null);
   }
+  const state = stateRaw as Json;
+  const ledger = ledgerRaw as Json;
+  const changes = changesRaw as Json;
 
   const snapshots = isObj(state.snapshots) ? state.snapshots : null;
   const snapshotLast = typeof snapshots?.last === 'string' && snapshots.last ? snapshots.last : null;
@@ -986,22 +1040,27 @@ function buildPnlAttribution(strategies: Record<string, Record<string, unknown>>
 
   const dual = isObj(strategies.dualLeg) ? strategies.dualLeg : null;
   if (dual) {
-    const oilPnl = isObj(dual.pnl) && dual.pnl.available !== false && isObj(dual.pnl.totals) ? dual.pnl.totals : null;
+    const pnlObj = isObj(dual.pnl) && dual.pnl.available !== false ? dual.pnl : null;
+    const oilPnl = pnlObj && isObj(pnlObj.totals) ? pnlObj.totals : null;
     if (oilPnl) {
       const realized = round(parseNum(oilPnl.realized), 2);
       const funding = round(parseNum(oilPnl.funding), 2);
       const fee = round(parseNum(oilPnl.fee), 2);
       const net = round(parseNum(oilPnl.net) ?? sumNullable([realized, funding, fee]), 2);
       if (net !== null || realized !== null || funding !== null) {
+        const range = typeof pnlObj!.range === 'string' && pnlObj!.range.trim() ? pnlObj!.range.trim() : '7d';
+        const currency = typeof pnlObj!.currency === 'string' && pnlObj!.currency.trim() ? pnlObj!.currency.trim() : null;
+        const unit = currency ?? 'USD';
         rows.push({
           module: 'oil',
           label: '原油双腿',
-          window: typeof dual.pnl === 'object' && dual.pnl !== null && typeof (dual.pnl as Json).range === 'string' ? `近 ${(dual.pnl as Json).range}` : '7d',
+          window: `近 ${range} 滚动`,
+          ...(currency ? { currency } : {}),
           realizedUsd: realized,
           unrealizedUsd: null,
           fundingUsd: funding,
           netUsd: net,
-          note: fee !== null ? `含手续费 ${fee.toFixed(2)} USD` : null,
+          note: fee !== null ? `含手续费 ${fee.toFixed(2)} ${unit}` : null,
         });
       }
     }
@@ -1302,13 +1361,22 @@ export async function collectDailyReportContext(
     newsResult,
   ] = await Promise.all([
     collectors.asset
-      ? runBounded(async () => {
-          const [state, ledger, dailyChanges] = await Promise.all([
-            collectors.asset!.state(),
-            collectors.asset!.ledger(),
-            collectors.asset!.dailyChanges(),
-          ]);
-          return { state, ledger, dailyChanges };
+      ? runBounded(async sig => {
+          let lastMismatch = '资产账本来源代际不一致';
+          for (let attempt = 0; attempt < ASSET_CONSISTENCY_MAX_ATTEMPTS; attempt += 1) {
+            if (sig.aborted) throw new Error('采集已中止');
+            const triple = collectors.asset!.dailyReportSnapshot
+              ? await collectors.asset!.dailyReportSnapshot()
+              : await Promise.all([
+                  collectors.asset!.state(),
+                  collectors.asset!.ledger(),
+                  collectors.asset!.dailyChanges(),
+                ]).then(([state, ledger, dailyChanges]) => ({ state, ledger, dailyChanges }));
+            const identity = verifyAssetSnapshotIdentity(triple.state, triple.ledger, triple.dailyChanges);
+            if (identity.ok) return triple;
+            lastMismatch = identity.reason;
+          }
+          throw new Error(`${lastMismatch}（已重读 ${ASSET_CONSISTENCY_MAX_ATTEMPTS} 次仍不一致）`);
         }, totalSignal)
       : Promise.resolve(null),
     collectors.asset?.positions
@@ -1352,7 +1420,9 @@ export async function collectDailyReportContext(
     recordSource('asset', '资产账本与净值日变动', 'unavailable', err);
   } else {
     netWorth = buildNetWorthFact(reportDate, assetResult.value.state, assetResult.value.ledger, assetResult.value.dailyChanges);
-    if (netWorth.status === 'not_imported') {
+    if (netWorth.status === 'unavailable') {
+      recordSource('asset', '资产账本与净值日变动', 'unavailable', netWorth.error ?? '资产账本来源代际不一致');
+    } else if (netWorth.status === 'not_imported') {
       recordSource('asset', '资产账本与净值日变动', 'degraded', '资产账本尚未导入');
     } else if (netWorth.noSnapshot) {
       recordSource('asset', '资产账本与净值日变动', 'degraded', '尚无历史日快照，仅展示当前实时账本净值');
@@ -1427,12 +1497,36 @@ export async function collectDailyReportContext(
       recordSource(key, label, 'disabled');
       continue;
     }
-    const bounded = boundJson(result.value, key === 'dex' ? 9_000 : 5_500);
+    // Keep privacy-safe oil recentEntries tuples ([time, amount]) outside boundJson's 5.5 KB budget
+    // so delta.ts can compute exact inter-report ledger PnL without evicting rules/native (#229).
+    let rawForBound: unknown = result.value;
+    let savedOilRecentEntries: [number, number][] | null = null;
+    if (key === 'dualLeg' && isObj(result.value) && isObj(result.value.pnl) && Array.isArray(result.value.pnl.recentEntries)) {
+      const entriesRaw = result.value.pnl.recentEntries;
+      const parsed: [number, number][] = [];
+      let allValid = entriesRaw.length <= 50;
+      if (allValid) {
+        for (const item of entriesRaw) {
+          if (!Array.isArray(item) || item.length !== 2) { allValid = false; break; }
+          const t = num(item[0]);
+          const a = num(item[1]);
+          if (t === null || a === null) { allValid = false; break; }
+          parsed.push([t, a]);
+        }
+      }
+      if (allValid) savedOilRecentEntries = parsed;
+      const { recentEntries: _omit, ...pnlRest } = result.value.pnl;
+      rawForBound = { ...result.value, pnl: pnlRest };
+    }
+    const bounded = boundJson(rawForBound, key === 'dex' ? 9_000 : 5_500);
     if (!bounded) {
       recordSource(key, label, 'degraded', '返回内容为空');
       continue;
     }
     const masked = redactor(bounded, redactPath ?? '') as Record<string, unknown>;
+    if (key === 'dualLeg' && savedOilRecentEntries !== null && isObj(masked.pnl)) {
+      masked.pnl = { ...masked.pnl, recentEntries: savedOilRecentEntries };
+    }
     strategies[key] = masked;
     const degradedFlag = masked._degraded === true || (typeof masked.error === 'string' && masked.error.length > 0);
     recordSource(key, label, degradedFlag ? 'degraded' : 'ok', typeof masked.note === 'string' ? cleanLine(masked.note, 80) : null);

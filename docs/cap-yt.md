@@ -200,3 +200,17 @@
   - `告警与配置`（`#/cap-yt/alerts`）：飞书监控告警面板直展（3 组分类阈值 `<fieldset>` + 触发历史），连同完整 10 源健康明细与主网合约说明；`alertsRes`（`enabled: tab === 'alerts'`）、写操作并发锁、代次序号与 L089 编辑器状态托管在父页 `CapYtPage`，切离即停 15 秒轮询、切回保留未保存草稿与在途保存锁定态，写成功后无条件 `commit` 中止在途旧 GET 且通过单调修订号防止低版本 GET 回滚。
 - **R3 时效保护与样式**：`capYtDisplayAt` 补全价格过期时聚合 `hedgedUnrealizedPnlUsd`（含手动单时）与 `lockedCapValueUsd`（缺均价时）清空；价格失效、自动持仓过期、本地库降级或空钱包时，KPI #4 动作、对冲页签徽标、建议方案与空单合计行同步撤下。专属样式收敛于 `web/src/cap-yt/cap-yt.css`（全用 `tokens.css` 令牌、零 `!important`、零内联 `style=`，修复与 `aster.css` 表单/表格层叠特异性）。
 - **文件与回滚**：改动 `web/src/cap-yt/{CapYtPage.tsx,CapYtHedgePlanPanel.tsx,CapYtAlertsPanel.tsx,cap-yt-form.ts,cap-yt-hedge-plan.ts,cap-yt.css}`、`web/src/{route-parse.ts,App.tsx}`、`test/{web,workspace-nav}.test.ts`、`web/test/{cap-yt-form,cap-yt-hedge-plan}.test.mjs`、`web/browser/cap-yt.test.mjs`。独立审查记录见 [2026-12-18-cap-yt-layout.md](reviews/2026-12-18-cap-yt-layout.md)。回滚至 **`v0.319.1`**（`1d876cab`）无需数据或配置迁移，旧版页面忽略子路由并正常读取现有 `cap-yt.sqlite` 与 `localStorage`。
+
+## 快照刷新失败可见性与未平仓量独立时效（#235，2026-12-19，R2）
+
+- **未平仓量独立时效与源时间戳（`src/cap-yt/model.ts`、`src/cap-yt/clients.ts`）**：
+  - `model.ts` 导出 `CAP_YT_OI_MAX_AGE_MS = 300_000`，为 `CapYtFundingVenueView` 新增可选 `openInterestAt?: number | null`。`capYtVenueAt` 仅按 `openInterestAt` 判定 `openInterestUsd` 是否在 300 秒有效期内，不再回退到行级 `updatedAt`；价格或资金费率刷新不会为旧 OI 续期，超期即清空为 `null`，有效期内合法 `0` 保持为 `0` 不误判为缺失。
+  - `clients.ts` 在每次 OI 请求前记录请求时刻，并通过 `resolveSingleOi` 将直接美元 OI 锚定到 OI 源时间、张数×标记价 OI 锚定到 `Math.min(oi.at, markAt)`，`mergePublicVenue` 与 Variational 路径同步保持 `openInterestAt` 严格来自 OI 源。
+- **失败/超期后的单调恢复（`src/cap-yt/feed.ts`）**：
+  - `feed.ts` 按场所维护 `oiTrackByVenue`：当 OI 采集失败或超期时清空旧 OI，之后仅接受时间戳严格更新（`openInterestAt > prev.at`）的新读数，避免上游或本地缓存重放旧值重新混入覆盖统计。
+- **前端失败横幅与有效覆盖合计（`web/src/cap-yt/cap-yt-form.ts`、`web/src/cap-yt/CapYtPage.tsx`）**：
+  - `cap-yt-form.ts` 新增纯函数 `summarizeCapYtFundingOi`，仅汇总未过期且有限非负的 `openInterestUsd`（保留合法 `0` 计入有效覆盖），同时计算已过期淘汰的场所数量 `expiredCount`。
+  - `CapYtPage.tsx` 通过 `readFailure(snapRes)` 识别保留旧快照时的刷新失败（如 503、超时、断网），将其计入 `summarizeCapYtHealth` 并在页顶渲染带原因与「立即重试」按钮的 `<Callout tone="error">` 失败横幅；资金费率与持仓量表改用 `summarizeCapYtFundingOi`，有效覆盖家数归零时撤下合计行 `tfoot`，存在超期淘汰时显式提示已从覆盖与合计中剔除。
+- **验证与回滚**：
+  - 覆盖 `test/cap-yt.test.ts`、`web/test/cap-yt-form.test.mjs` 与无头 Chrome `web/browser/cap-yt.test.mjs`（验证 `200 → 503 失败横幅 → 超过 300 秒旧 OI 淘汰与覆盖/合计撤下 → 200 恢复`）。
+  - 无表结构、配置或既有接口破坏性变更，可无损回滚至 `v0.326.0`（基线 `302113eb`；合并到 `v0.326.1` 后亦可直接回滚至 `v0.326.1`）。

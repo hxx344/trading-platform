@@ -1,6 +1,6 @@
 // Cap Pendle YT-stcUSD 监控页的纯解析、格式化、校验与 SvgPlot 序列构造（无 DOM 依赖，供单元测试直引）。
 import { CAP_YT_CAMPAIGN } from '../../../src/cap-yt/contracts.ts';
-import { capYtSourcesAt, capYtVenueAt, type CapYtHistoryPoint, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
+import { capYtSourcesAt, capYtVenueAt, type CapYtFundingVenueView, type CapYtHistoryPoint, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 import { niceAxis } from '../svg-plot-geometry.ts';
 
 export const CAP_YT_SNAPSHOT_PATH = '/api/cap-yt';
@@ -289,6 +289,40 @@ export function summarizeCapYtHealth(
     return { okCount, activeCount, errorCount, warnCount, tone: 'warn', label: `数据源 ${okCount}/${activeCount} 同步中` };
   }
   return { okCount, activeCount, errorCount, warnCount, tone: 'ok', label: `数据源 ${okCount}/${activeCount} 正常` };
+}
+
+export interface CapYtFundingOiSummary {
+  validCount: number;
+  totalCount: number;
+  expiredCount: number;
+  totalOpenInterestUsd: number | null;
+}
+
+/** 仅汇总有效未平仓量（保留合法 0），并统计因超过时效或缺独立时间戳被剔除的场所数 (#235)。 */
+export function summarizeCapYtFundingOi(
+  funding: readonly CapYtFundingVenueView[],
+  rawFunding?: readonly CapYtFundingVenueView[],
+): CapYtFundingOiSummary {
+  let validCount = 0;
+  let total = 0;
+  let expiredCount = 0;
+  const isValidOi = (v: number | null | undefined): v is number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  for (let i = 0; i < funding.length; i += 1) {
+    const row = funding[i]!;
+    if (isValidOi(row.openInterestUsd)) {
+      validCount += 1;
+      total += row.openInterestUsd;
+    } else if (rawFunding && isValidOi(rawFunding[i]?.openInterestUsd)) {
+      expiredCount += 1;
+    }
+  }
+  return {
+    validCount,
+    totalCount: funding.length,
+    expiredCount,
+    totalOpenInterestUsd: validCount > 0 ? Math.round(total * 100) / 100 : null,
+  };
 }
 
 export interface CapYtHedgeTotalsSummary {

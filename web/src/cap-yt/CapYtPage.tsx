@@ -42,6 +42,7 @@ import {
   computeCapYtMaturityProgress,
   createCapYtSnapshotReceiver,
   EMPTY_MANUAL_HEDGE_DRAFT,
+  fmtAge,
   fmtCapQty,
   fmtCompactNum,
   fmtCompactUsd,
@@ -59,6 +60,7 @@ import {
   parseCapYtHistory,
   parseCostBasisDraft,
   parseManualHedgeDraft,
+  summarizeCapYtFundingOi,
   summarizeCapYtHealth,
   summarizeCapYtHedgePositions,
   type CapYtChartTab,
@@ -80,6 +82,7 @@ import {
   type StoredHedgePlanDrafts,
 } from './cap-yt-hedge-plan.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
+import { readFailure } from '../live-resource.ts';
 import { CapYtAlertsPanel, type CapYtAlertEditorState, type CapYtAlertNotice } from './CapYtAlertsPanel.tsx';
 import { CapYtHedgePlanPanel } from './CapYtHedgePlanPanel.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
@@ -576,9 +579,11 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   const maturity = computeCapYtMaturityProgress(campaign, sourceNow);
   const maturityDateText = fmtUtcDateShort(maturity.maturityAt).slice(0, 10);
 
+  const snapFailure = readFailure(snapRes);
   const healthItems = buildCapYtHealthItems(display, sourceNow);
-  const healthSummary = summarizeCapYtHealth(healthItems, snapRes.status === 'error' || snapRes.status === 'offline');
+  const healthSummary = summarizeCapYtHealth(healthItems, snapFailure !== null);
   const hedgeTotals = summarizeCapYtHedgePositions(hedge, positionsOk);
+  const fundingOi = summarizeCapYtFundingOi(funding, data.funding);
   const pendingWalletCount = wallets.filter(w => w.pendingEligibility).length;
   const accrualPct = position.expectedTotalCap !== null && position.expectedTotalCap > 0
     ? Math.min(100, (position.accruedCap / position.expectedTotalCap) * 100)
@@ -665,6 +670,15 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         </div>
         <HealthGrid items={healthItems} />
       </section>
+    ) : null}
+
+    {snapFailure ? (
+      <Callout tone="error" action={{ label: '立即重试', onClick: () => void snapRes.refresh() }}>
+        <strong>Cap YT 快照刷新失败，当前保留上次快照</strong>
+        <span>
+          最新读取失败（{snapFailure}）；页面暂保留 {fmtDateTime(data.generatedAt)}（{fmtAge(data.generatedAt, sourceNow)}）的旧快照，超过时效的报价与未平仓量已自动清除。
+        </span>
+      </Callout>
     ) : null}
 
     {storage.degraded ? (
@@ -1198,62 +1212,58 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
             </div>
           </div>
           <div className="capyt-table-wrap">
+            {fundingOi.expiredCount > 0 ? (
+              <p className="capyt-note err">
+                有 {fundingOi.expiredCount} 个场所的未平仓量已过期或缺少独立采样时间，已从当前有效覆盖与合计中剔除。
+              </p>
+            ) : null}
             {funding.length === 0 ? (
               <TableEmpty>暂未获取到 CAP 永续资金费率</TableEmpty>
-            ) : (() => {
-              const oiRows = funding.filter(
-                (item): item is typeof item & { openInterestUsd: number } =>
-                  typeof item.openInterestUsd === 'number' && Number.isFinite(item.openInterestUsd) && item.openInterestUsd >= 0,
-              );
-              const totalOpenInterestUsd = oiRows.length > 0
-                ? oiRows.reduce((sum, item) => sum + item.openInterestUsd, 0)
-                : null;
-              return (
-                <table className="data">
-                  <thead>
-                    <tr>
-                      <th>交易所</th>
-                      <th className="num">标记价</th>
-                      <th className="num">当期费率</th>
-                      <th className="num">年化费率</th>
-                      <th className="num">未平仓量</th>
+            ) : (
+              <table className="data">
+                <thead>
+                  <tr>
+                    <th>交易所</th>
+                    <th className="num">标记价</th>
+                    <th className="num">当期费率</th>
+                    <th className="num">年化费率</th>
+                    <th className="num">未平仓量</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {funding.map(item => (
+                    <tr key={`${item.venue}-${item.symbol}`}>
+                      <td>
+                        <strong>{item.venue}</strong>
+                        <span className="capyt-tag muted">{item.intervalHours !== null ? `${item.intervalHours}h` : '—'}</span>
+                      </td>
+                      <td className="num">{fmtPriceUsd(item.markPriceUsd, 5)}</td>
+                      <td className="num">
+                        {item.fundingRatePeriod !== null ? `${(item.fundingRatePeriod * 100).toFixed(4)}%` : '—'}
+                      </td>
+                      <td className={`num ${signClass(item.fundingAnnualizedPct)}`}>
+                        {fmtSignedPct(item.fundingAnnualizedPct, 2)}
+                      </td>
+                      <td className="num">{fmtCompactUsd(item.openInterestUsd)}</td>
                     </tr>
-                  </thead>
-                  <tbody>
-                    {funding.map(item => (
-                      <tr key={`${item.venue}-${item.symbol}`}>
-                        <td>
-                          <strong>{item.venue}</strong>
-                          <span className="capyt-tag muted">{item.intervalHours !== null ? `${item.intervalHours}h` : '—'}</span>
-                        </td>
-                        <td className="num">{fmtPriceUsd(item.markPriceUsd, 5)}</td>
-                        <td className="num">
-                          {item.fundingRatePeriod !== null ? `${(item.fundingRatePeriod * 100).toFixed(4)}%` : '—'}
-                        </td>
-                        <td className={`num ${signClass(item.fundingAnnualizedPct)}`}>
-                          {fmtSignedPct(item.fundingAnnualizedPct, 2)}
-                        </td>
-                        <td className="num">{fmtCompactUsd(item.openInterestUsd)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                  {totalOpenInterestUsd !== null ? (
-                    <tfoot>
-                      <tr>
-                        <td>
-                          <strong>合计</strong>
-                          <span className="capyt-tag muted">{oiRows.length}/{funding.length} 所</span>
-                        </td>
-                        <td className="num">—</td>
-                        <td className="num">—</td>
-                        <td className="num">—</td>
-                        <td className="num">{fmtCompactUsd(totalOpenInterestUsd)}</td>
-                      </tr>
-                    </tfoot>
-                  ) : null}
-                </table>
-              );
-            })()}
+                  ))}
+                </tbody>
+                {fundingOi.totalOpenInterestUsd !== null ? (
+                  <tfoot>
+                    <tr>
+                      <td>
+                        <strong>合计</strong>
+                        <span className="capyt-tag muted">{fundingOi.validCount}/{fundingOi.totalCount} 所</span>
+                      </td>
+                      <td className="num">—</td>
+                      <td className="num">—</td>
+                      <td className="num">—</td>
+                      <td className="num">{fmtCompactUsd(fundingOi.totalOpenInterestUsd)}</td>
+                    </tr>
+                  </tfoot>
+                ) : null}
+              </table>
+            )}
           </div>
         </section>
       </div>

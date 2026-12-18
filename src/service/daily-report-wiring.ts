@@ -36,6 +36,7 @@ export interface DailyReportWiringInput {
     state(): Promise<unknown>;
     ledger(): Promise<unknown>;
     dailyChanges(): Promise<unknown>;
+    dailyReportSnapshot?: () => Promise<{ state: unknown; ledger: unknown; dailyChanges: unknown }>;
     positions(options: { wait?: boolean; waitMs?: number; signal?: AbortSignal }): Promise<unknown>;
   } | null;
   host: () => Promise<unknown>;
@@ -267,13 +268,83 @@ function projectOilPnl(raw: unknown): Record<string, unknown> | null {
   if (raw.available === false) {
     return { available: false, error: cleanText(raw.error) };
   }
+  const nowVal = numOrNull(raw.now);
+  let ledgerCoveredUntil: number | null = nowVal;
+  let ledgerComplete: boolean | null = null;
+  let ledgerErrorCount = 0;
+  if (Array.isArray(raw.accounts)) {
+    const accounts = raw.accounts.filter(isObj);
+    if (accounts.length === 0) {
+      ledgerComplete = true;
+      ledgerCoveredUntil = nowVal;
+    } else {
+      const coveredList: number[] = [];
+      for (const acct of accounts) {
+        const ledger = isObj(acct.ledger) ? acct.ledger : null;
+        const cov = ledger ? numOrNull(ledger.coveredUntil) : null;
+        if (cov !== null && cov > 0) coveredList.push(cov);
+        if (ledger && cleanText(ledger.error)) ledgerErrorCount += 1;
+      }
+      if (coveredList.length === accounts.length) {
+        ledgerComplete = true;
+        ledgerCoveredUntil = Math.min(...coveredList);
+      } else {
+        ledgerComplete = false;
+        ledgerCoveredUntil = null;
+      }
+    }
+  }
   const entries = isObj(raw.entries) ? raw.entries : null;
+  const entryTotal = entries ? numOrNull(entries.total) : null;
+  const entryPages = entries ? numOrNull(entries.pages) : null;
+  const entryPage = entries ? numOrNull(entries.page) : null;
+  let recentEntries: [number, number][] | null = null;
+  let oldestShownEntryAt: number | null = null;
+  let latestEntryAt: number | null = null;
+  if (entries && Array.isArray(entries.rows)) {
+    const allowedKinds = new Set(['funding', 'realized', 'fee']);
+    const parsed: [number, number][] = [];
+    let allValid = entries.rows.length <= 50;
+    if (allValid) {
+      for (const row of entries.rows) {
+        if (!isObj(row)) { allValid = false; break; }
+        const kind = strOrNull(row.kind);
+        if (kind !== null && !allowedKinds.has(kind)) { allValid = false; break; }
+        const time = numOrNull(row.time);
+        const amount = numOrNull(row.amount);
+        if (time === null || amount === null) { allValid = false; break; }
+        parsed.push([time, amount]);
+        if (oldestShownEntryAt === null || time < oldestShownEntryAt) oldestShownEntryAt = time;
+        if (latestEntryAt === null || time > latestEntryAt) latestEntryAt = time;
+      }
+    }
+    if (allValid) {
+      recentEntries = parsed;
+    } else {
+      oldestShownEntryAt = null;
+      latestEntryAt = null;
+    }
+  }
   return {
     available: raw.available ?? true,
+    currency: strOrNull(raw.currency),
     range: strOrNull(raw.range),
+    status: strOrNull(raw.status),
+    now: nowVal,
+    requestedStart: numOrNull(raw.requestedStart),
+    start: numOrNull(raw.start),
+    sampledAt: numOrNull(raw.sampledAt),
+    ledgerComplete,
+    ledgerCoveredUntil,
+    ...(ledgerErrorCount > 0 ? { ledgerErrorCount } : {}),
     totals: isObj(raw.totals) ? raw.totals : null,
     summary: isObj(raw.summary) ? raw.summary : null,
-    entryTotal: entries ? numOrNull(entries.total) : null,
+    entryTotal,
+    entryPages,
+    entryPage,
+    oldestShownEntryAt,
+    latestEntryAt,
+    ...(recentEntries !== null ? { recentEntries } : {}),
   };
 }
 
@@ -936,6 +1007,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       state: () => asset.state(),
       ledger: () => asset.ledger(),
       dailyChanges: () => asset.dailyChanges(),
+      ...(asset.dailyReportSnapshot ? { dailyReportSnapshot: () => asset.dailyReportSnapshot!() } : {}),
       positions: signal => asset.positions({ wait: true, waitMs: 4_500, signal }),
     };
   }
@@ -1039,9 +1111,22 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
           if (!isObj(raw)) return null;
           const overview = isObj(raw.overview) && isObj(raw.overview[ccy]) ? raw.overview[ccy] as Json : null;
           const detail = isObj(raw.detail) ? raw.detail : null;
+          const stats365 = detail && isObj(detail.stats) && isObj(detail.stats.d365) ? detail.stats.d365 : null;
+          const staleDetail = detail ? boolOrNull(detail.stale) : null;
+          const staleOverview = overview ? boolOrNull(overview.stale) : null;
+          const stale = staleDetail === true || staleOverview === true
+            ? true
+            : (staleDetail === false || staleOverview === false ? false : null);
           return {
             overview,
-            stale: detail ? boolOrNull(detail.stale) : null,
+            stale,
+            staleSeconds: numOrNull(raw.staleSeconds),
+            sourceAt: (detail ? numOrNull(detail.sourceAt) : null) ?? (overview ? numOrNull(overview.sourceAt) : null),
+            receivedAt: (detail ? numOrNull(detail.receivedAt) : null) ?? (overview ? numOrNull(overview.receivedAt) : null),
+            d365Complete: (overview ? boolOrNull(overview.d365Complete) : null) ?? (stats365 ? boolOrNull(stats365.complete) : null),
+            dailyComplete: detail ? boolOrNull(detail.dailyComplete) : null,
+            sampleDays365: stats365 ? numOrNull(stats365.sampleDays) : null,
+            error: overview ? cleanText(overview.error) : null,
             errors: detail && Array.isArray(detail.errors) ? detail.errors.slice(0, 4).map(e => cleanText(e)).filter(Boolean) : [],
           };
         };

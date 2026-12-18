@@ -69,9 +69,9 @@ test('UTC+8 12:00 定时调度：预热、准点触发、防重发、超宽限�
     runner,
     collectors: {
       asset: {
-        state: async () => ({ imported: true, snapshots: { last: '2026-12-08' } }),
-        ledger: async () => ({ imported: true, summary: { valuation: { total: 100_800, partial: false }, measures: { held: 100_800, withdrawn: 0, adjusted: 100_800 } } }),
-        dailyChanges: async () => ({ imported: true, today: '2026-12-08', days: [{ date: '2026-12-08', previousDate: '2026-12-07', gapDays: 1, previousAdjusted: 100_000, adjusted: 100_800, change: 800, heldChange: 800, withdrawnChange: 0, partial: false, sources: [], attribution: { cashFlows: { knownNetUsd: 0 }, knownPositionChange: 800, unexplained: 0 } }] }),
+        state: async () => ({ imported: true, importedAt: '2026-12-08T02:00:00Z', generation: 'gen-service-1', snapshots: { last: '2026-12-08' } }),
+        ledger: async () => ({ imported: true, importedAt: '2026-12-08T02:00:00Z', generation: 'gen-service-1', summary: { valuation: { total: 100_800, partial: false }, measures: { held: 100_800, withdrawn: 0, adjusted: 100_800 } } }),
+        dailyChanges: async () => ({ imported: true, importedAt: '2026-12-08T02:00:00Z', generation: 'gen-service-1', today: '2026-12-08', days: [{ date: '2026-12-08', previousDate: '2026-12-07', gapDays: 1, previousAdjusted: 100_000, adjusted: 100_800, change: 800, heldChange: 800, withdrawnChange: 0, partial: false, sources: [], attribution: { cashFlows: { knownNetUsd: 0 }, knownPositionChange: 800, unexplained: 0 } }] }),
       },
     },
     fetchImpl: async (url, init) => {
@@ -493,4 +493,61 @@ test('v2 极简空串解析契约与两日端到端记忆快照/追踪项持久�
   assert.equal(mem2.prevDayMetricsSnapshot?.reportDate, '2026-12-08');
   assert.equal(mem2.metricsSnapshot?.reportDate, '2026-12-09');
   assert.equal(mem2.trackedItems.some(item => item.key === 'oil:review_rules'), false);
+});
+
+test('服务归档与重启校验（#210）：资产三读持续跨代错配时绝不以 ok 落盘混合净值，重启重载仍保持 unavailable', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-dr-gen-archive-'));
+  const dbFile = join(dir, DAILY_REPORT_DATABASE);
+  const store = openDailyReportStore(dbFile);
+  const clock = chinaDueAt('2026-12-08', 12, 0);
+  let capturedPrompt = '';
+  const service = createDailyReportService({
+    store,
+    dir,
+    runner: {
+      provider: 'agy-stub',
+      bin: 'agy-stub',
+      run: async req => {
+        capturedPrompt = req.prompt;
+        return { ok: true, output: validOutput('2026-12-08'), durationMs: 10 };
+      },
+    },
+    collectors: {
+      asset: {
+        state: async () => ({ imported: true, importedAt: '2026-12-08T02:00:00Z', generation: 'gen-A', snapshots: { last: '2026-12-08' } }),
+        ledger: async () => ({ imported: true, importedAt: '2026-12-08T02:00:00Z', generation: 'gen-A', summary: { valuation: { total: 1000, partial: false }, measures: { held: 900, withdrawn: 100, adjusted: 1000 } } }),
+        dailyChanges: async () => ({ imported: true, importedAt: '2026-12-08T02:00:00Z', generation: 'gen-B', today: '2026-12-08', days: [{ date: '2026-12-08', previousDate: '2026-12-07', gapDays: 1, previousAdjusted: 900, adjusted: 1000, change: 100, heldChange: 100, withdrawnChange: 0, partial: false, sources: [], attribution: { cashFlows: { knownNetUsd: 0 }, knownPositionChange: 100, unexplained: 0 } }] }),
+      },
+    },
+    now: () => clock,
+    manualCooldownMs: 0,
+    warmupMs: 0,
+  });
+  let reopened: ReturnType<typeof openDailyReportStore> | null = null;
+  t.after(async () => {
+    await service.close();
+    store.close();
+    reopened?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  service.refresh();
+  await waitUntil(() => service.view().running === null && service.view().reports.length === 1);
+  const latest = service.view().latest!;
+  assert.equal(latest.facts.netWorth.status, 'unavailable');
+  assert.equal(latest.facts.netWorth.adjustedUsd, null);
+  assert.equal(latest.facts.netWorth.dailyChangeUsd, null);
+  assert.equal(latest.facts.sources.find(s => s.id === 'asset')?.status, 'unavailable');
+  assert.ok(capturedPrompt.includes('本次读取失败'), '提示词必须明确标示资产账本本次读取失败');
+  assert.equal(service.view().memory.metricsSnapshot?.netWorth, undefined, '记忆基线绝不记录混合净值');
+
+  // 模拟进程重启：重新打开 daily-report.sqlite 核对归档事实保持 unavailable
+  await service.close();
+  store.close();
+  reopened = openDailyReportStore(dbFile);
+  const archived = reopened.getReport(latest.id);
+  assert.ok(archived);
+  assert.equal(archived.facts.netWorth.status, 'unavailable');
+  assert.equal(archived.facts.netWorth.adjustedUsd, null);
+  assert.equal(archived.facts.sources.find(s => s.id === 'asset')?.status, 'unavailable');
 });

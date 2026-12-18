@@ -513,3 +513,9 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - **接线**：`createAssetStore({ capRewards })` → `SyncContext.capRewards` → `syncEvmCapRewards`（`sync.ts`，与其他数据源并行、在租约事务里按当前状态合并）。资产库先于 Cap YT 打开，`main.ts` 用 `capYtRef` 延迟绑定 `openCapYt(...).capRewards()`。
 - **回滚**：回到 v0.265.2 即可；旧版忽略 `capReward` 字段，下一次 Zerion 读取或 EVM 写入时汇总行恢复为不含 `$CAP` 的值。
 - **测试**：`test/asset-evm-wallets.test.ts`（汇总计值、无价、未估值地址、`nextEvmCapReward` 保留规则；同步多轮更新、Zerion 重读不覆盖、Cap 数据缺失时保留、日快照包含、视图不暴露字段）。
+
+### 日报单事务快照读取 `dailyReportSnapshot()`（#210，2026-12-19，R2）
+
+- **动机**：日报采集此前依次分别调用 `state()`、`ledger()`、`dailyChanges()`，在并发替换导入换代期间可能把两代账本混入同一份日报净值事实。
+- **实现（`src/asset/store.ts`、`src/service/domain-assembly.ts`、`src/service/daily-report-wiring.ts`）**：`AssetStore` 新增 `dailyReportSnapshot()`，通过 `cachedSnapshot('dailyReport', ...)` 在单次同步 SQLite 只读事务（`BEGIN` ... `COMMIT`）内一次性读取 `{ state, ledger, dailyChanges }`，保证三份视图严格归属同一账本代际（`imported`、`generation`、`importedAt`）；任意导入、替换、同步或手动写入均按既有机制作废缓存。日报侧同步保留 `verifyAssetSnapshotIdentity` 强校验与旧三接口回退时的 3 次有界重读（详见 [daily-report.md](daily-report.md) 第 10 节）。
+- **测试与回滚**：见 `test/asset-store.test.ts`、`test/daily-report-collector.test.ts`、`test/daily-report-service.test.ts`。不改动表结构与配置，可无损回滚至 `v0.326.0`（基线 `302113eb`；合并到 `v0.326.1` 后亦可直接回滚至 `v0.326.1`）。

@@ -267,7 +267,8 @@ export function dailyReportCard(record: DailyReportRecord, now = record.createdA
       cardDivider(),
       cardText('分策略盈亏参考（各策略原口径）', 'heading', 'grey'),
       ...pnlRows.slice(0, 6).map(r => {
-        const val = r.netUsd !== null ? `${fmtUsd(r.netUsd, true)} USD` : '待同步';
+        const unit = r.currency?.trim() || 'USD';
+        const val = r.netUsd !== null ? `${fmtUsd(r.netUsd, true)} ${unit}` : '待同步';
         const extra = r.note ? ` · ${clean(r.note, 48)}` : '';
         return cardText(`· ${clean(r.label, 24)}（${clean(r.window, 20)}）：${val}${extra}`, 'notation', 'grey');
       }),

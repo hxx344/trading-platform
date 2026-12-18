@@ -118,3 +118,19 @@
   - **回滚版本**：**`v0.306.0`**（零配置/数据库迁移，历史 v1/v2 与新版归档/记忆均可无损读取）。
 - **本期不做**：
   - 不改变 `DAILY_REPORT_JSON_SCHEMA` 必需字段契约，不把日报接口开放给只读令牌，不新增外部行情联网请求。
+
+## 10 口径与代际一致性修复（#210 / #229 / #230，2026-12-19，R2）
+
+- **资产来源代际原子校验（#210）**：
+  - `src/service/domain-assembly.ts` 与 `src/service/daily-report-wiring.ts` 将 `AssetStore.dailyReportSnapshot()` 注入日报采集器；`src/daily-report/collector.ts` 优先通过单事务快照一次性获取 `{ state, ledger, dailyChanges }`，并以 `verifyAssetSnapshotIdentity` 强制校验三者 `imported` 布尔值一致，且已导入时非空 `generation` 与 `importedAt` 完全相同。
+  - 若运行在仅提供三独立接口的回退路径上，采集器按 `ASSET_CONSISTENCY_MAX_ATTEMPTS = 3` 做有界重读；仍不一致或缺少代际字段时 fail-closed 报错，将 `sources.asset` 与 `facts.netWorth` 同步降级为 `unavailable`；`buildNetWorthFact` 内保留二次代际兜底校验，杜绝两代账本混算净值或跨日变动。
+- **原油 7 日滚动盈亏跨日核算与币种保留（#229）**：
+  - `src/service/daily-report-wiring.ts` 的 `projectOilPnl` 保留原油 `currency`（如 `USDT`）、`range`、`status`、`now`、`requestedStart`、`start`、`sampledAt`、`ledgerComplete`、`ledgerCoveredUntil`（多账号均有效时取最小覆盖水位）、`ledgerErrorCount`、`entryTotal`、`entryPages`、`entryPage`、`oldestShownEntryAt`、`latestEntryAt` 及脱敏 `recentEntries: [time, amount][]`（仅时间与金额，最多 50 条，不含账号/场所/标的编号）。`collector.ts` 将 `recentEntries` 置于 `boundJson` 5.5 KB 预算之外避免挤占 `rules`/`native`，`prompt.ts` 在序列化给模型的 `### 模块 dualLeg` 前剥离 `recentEntries`。
+  - `collector.ts`（`buildPnlAttribution`）、`prompt.ts` 与 `card.ts` 将原油统计口径标为 `近 7d 滚动`（按实际 `range`）并按实际 `currency` 渲染（不再硬编码 `USD`）。
+  - `schema.ts` 与 `delta.ts` 移除把 7 日滚动 `totals.net` 当累计值相减的逻辑，在 `metricsSnapshot.dualLeg` 落盘 `oilPnlRange`、`oilPnlCurrency`、`oilPnlWindowStart`、`oilPnlWindowEnd`、`oilPnlCursorAt = min(now, ledgerCoveredUntil)`，由 `evaluateOilPnlDelta` 按 `(prevCursor, currCursor]` 严格核对同窗同币种且完整未截断的新增流水并输出 `原油新增流水盈亏`；遇到分页截断、流水不完整、跨窗断层、币种/区间变化或旧版记忆缺少基线元数据时，fail-closed 退化为 `comparisonNotes` 说明（不伪造增量，也不打破 `isQuietDayHint`）。
+- **Deribit IV 365D 极值完整度与时效门控（#230）**：
+  - `src/service/daily-report-wiring.ts` 的 `projectIv` 为 BTC 与 ETH 各自保留 `stale`、`staleSeconds`、`sourceAt`、`receivedAt`、`d365Complete`、`dailyComplete`、`sampleDays365`、`error`、`errors`。
+  - `schema.ts` 新增 `DailyReportIvQuality` 与可选 `options.{btcIvQuality,ethIvQuality}`；`delta.ts` 通过 `assessIvCurrency` 按币种独立校验（绝不借用另一币种状态），仅在 `stale === false`、`receivedAt`/`sourceAt` 未过期、`d365Complete === true` 且 `dailyComplete !== false` 时放行 365D 极值进入 `opportunitySignals`；样本不足、上游不完整或缓存过期时改写入 `limitedSignals`（在提示词中标注原因，不打破静默日判定），并对 `BTC DVOL` / `ETH DVOL` 跨日 `metricChanges` 屏蔽明确陈旧读数。
+- **验证与回滚**：
+  - 覆盖 `test/asset-store.test.ts`、`test/daily-report-collector.test.ts`、`test/daily-report-service.test.ts` 与 `test/daily-report-delta.test.ts`（含真实 `AssetStore`、`createOilPnl` 与 `createOptionsIvMonitor` 离线集成测试）。
+  - 无表结构或配置迁移，记忆与事实结构仅新增向后兼容的可选字段，可无损回滚至 `v0.326.0`（基线 `302113eb`；合并到 `v0.326.1` 后亦可直接回滚至 `v0.326.1`）。

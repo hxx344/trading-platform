@@ -365,3 +365,138 @@ test('资产总览快速快照：overviewSnapshot 透传 credentialFallback 且�
     w.done();
   }
 });
+
+/** Writes a two-owner workbench DB whose A (genA) and B (genB) share identical total 1000 & importedAt but differ in composition. */
+function writeSameTotalTwoGenLedger(file: string, now: number): void {
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`CREATE TABLE assets (owner TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(owner, id));
+      CREATE TABLE connections (owner TEXT NOT NULL, exchange TEXT NOT NULL, encrypted TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(owner, exchange));
+      CREATE TABLE sync_locks (owner TEXT PRIMARY KEY NOT NULL, expires INTEGER NOT NULL);
+      CREATE TABLE settings (owner TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(owner, key));
+      CREATE TABLE snapshots (owner TEXT NOT NULL, date TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(owner, date));`);
+    const insert = (table: string, owner: string, key: string, value: unknown) =>
+      db.prepare(`INSERT INTO ${table} VALUES (?, ?, ?)`).run(owner, key, typeof value === 'string' ? value : JSON.stringify(value));
+    const recent = new Date(now - 60_000).toISOString();
+    const d1 = dayBefore(now, 2);
+    const d2 = dayBefore(now, 1);
+
+    // Owner A: held=900, withdrawn=100, adjusted=1000, daily change=0
+    const rowsA = [
+      { id: 'row-1', project: 'bybit', kind: '交易所', quantity: null, price: null, value: 900, cell: 'D2', mode: 'manual', updatedAt: recent, status: '手动估值' },
+      { id: 'row-2', project: '出金', kind: '出金', quantity: null, price: null, value: 100, cell: 'D3', mode: 'manual', updatedAt: recent, status: '手动估值' },
+    ];
+    for (const r of rowsA) insert('assets', 'genA', r.id, r);
+    insert('snapshots', 'genA', d1, { id: `daily-${d1}`, date: d1, total: 1000, fx: 7.1, cny: 7100, future: false, difference: 0, assets: rowsA });
+    insert('snapshots', 'genA', d2, { id: `daily-${d2}`, date: d2, total: 1000, fx: 7.1, cny: 7100, future: false, difference: 0, assets: rowsA });
+    insert('settings', 'genA', 'fx', '7.1');
+    insert('settings', 'genA', 'source-ledger', {
+      source: 'genA.xlsx', sheet: '资产', startedAt: d1, baselineId: 'P1', baselineDate: d1, fx: 7.1,
+      periods: [{ id: 'P1', date: d1, total: 1000, fx: 7.1, cny: 7100, rows: rowsA, future: false, rowSum: 1000, difference: 0 }],
+    });
+
+    // Owner B: held=1000, withdrawn=0, adjusted=1000, daily change=+100 (900 -> 1000)
+    const rowsBPrev = [
+      { id: 'row-1', project: 'bybit', kind: '交易所', quantity: null, price: null, value: 900, cell: 'D2', mode: 'manual', updatedAt: recent, status: '手动估值' },
+    ];
+    const rowsBCurr = [
+      { id: 'row-1', project: 'bybit', kind: '交易所', quantity: null, price: null, value: 1000, cell: 'D2', mode: 'manual', updatedAt: recent, status: '手动估值' },
+    ];
+    for (const r of rowsBCurr) insert('assets', 'genB', r.id, r);
+    insert('snapshots', 'genB', d1, { id: `daily-${d1}`, date: d1, total: 900, fx: 7.1, cny: 6390, future: false, difference: 0, assets: rowsBPrev });
+    insert('snapshots', 'genB', d2, { id: `daily-${d2}`, date: d2, total: 1000, fx: 7.1, cny: 7100, future: false, difference: 0, assets: rowsBCurr });
+    insert('settings', 'genB', 'fx', '7.1');
+    insert('settings', 'genB', 'source-ledger', {
+      source: 'genB.xlsx', sheet: '资产', startedAt: d1, baselineId: 'P1', baselineDate: d1, fx: 7.1,
+      periods: [{ id: 'P1', date: d1, total: 900, fx: 7.1, cny: 6390, rows: rowsBPrev, future: false, rowSum: 900, difference: 0 }],
+    });
+  } finally {
+    db.close();
+  }
+}
+
+test('资产日报原子快照：dailyReportSnapshot 未导入态、缓存失效、单事务防同毫秒换代混用（#210）', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tp-asset-dr-snap-'));
+  const from = join(root, 'two-gen.sqlite');
+  const dataDir = join(root, 'data');
+  let clock = NOW;
+  let credRev = 'r0';
+  writeSameTotalTwoGenLedger(from, NOW);
+  const store = createAssetStore(join(dataDir, ASSET_DB_FILE), {
+    now: () => clock,
+    credentialFallback: {
+      gate: () => null,
+      hyperliquid: () => null,
+      revision: () => credRev,
+    },
+  });
+  try {
+    // 1) 未导入态：三视图一致返回 imported: false 且无 generation
+    const empty = await store.dailyReportSnapshot!();
+    assert.equal(empty.state.imported, false);
+    assert.equal(empty.ledger.imported, false);
+    assert.equal(empty.dailyChanges.imported, false);
+    assert.equal(empty.state.generation, null);
+    assert.equal(empty.ledger.generation, null);
+    assert.equal(empty.dailyChanges.generation, null);
+
+    const loadA = () => importLedger({ from, owner: 'genA', dataDir, now: () => NOW });
+    const loadB = () => importLedger({ from, owner: 'genB', dataDir, now: () => NOW }); // 刻意使用完全相同的 importedAt！
+    loadA();
+    const s1 = await store.dailyReportSnapshot!();
+    const s2 = await store.dailyReportSnapshot!();
+    assert.equal(s1, s2, '同数据版本内重复调用 dailyReportSnapshot 应命中缓存');
+    assert.equal(s1.state.imported, true);
+    assert.equal(s1.state.generation, s1.ledger.generation);
+    assert.equal(s1.state.generation, s1.dailyChanges.generation);
+    assert.equal(s1.ledger.summary?.measures.held, 900);
+    assert.equal(s1.ledger.summary?.measures.withdrawn, 100);
+    assert.equal(s1.ledger.summary?.measures.adjusted, 1000);
+    assert.equal(s1.dailyChanges.days[0]?.change, 0);
+    const genA = s1.state.generation!;
+    const isoAt = s1.state.importedAt!;
+
+    // 2) 外部连接在 import-info 与后续查询之间提交同 importedAt、同总值 1000、不同 generation/构成的 B：单事务读整份返回纯 A
+    const hook = commitAfterImportInfo(loadB);
+    let raced: Awaited<ReturnType<NonNullable<typeof store.dailyReportSnapshot>>>;
+    try {
+      // 外部修改一次 settings 让缓存先失效，迫使本次真正进入单事务读取并触发 hook
+      const ext = new DatabaseSync(join(dataDir, ASSET_DB_FILE));
+      try { ext.prepare("UPDATE settings SET value = '7.15' WHERE key = 'fx'").run(); } finally { ext.close(); }
+      raced = await store.dailyReportSnapshot!();
+    } finally {
+      hook.restore();
+    }
+    assert.ok(hook.fired(), '必须在单事务内 import-info 读取后触发外部 B 提交');
+    assert.equal(raced.state.generation, genA);
+    assert.equal(raced.ledger.generation, genA);
+    assert.equal(raced.dailyChanges.generation, genA);
+    assert.equal(raced.ledger.summary?.measures.held, 900, '单事务内绝不混入 B 的 held=1000');
+    assert.equal(raced.dailyChanges.days[0]?.change, 0, '单事务内绝不混入 B 的 change=+100');
+
+    // 3) 下一次读取看到完整纯 B（同 importedAt、同总值 1000，但 generation 不同且构成完全一致）
+    const afterB = await store.dailyReportSnapshot!();
+    assert.equal(afterB.state.importedAt, isoAt);
+    assert.notEqual(afterB.state.generation, genA);
+    assert.equal(afterB.state.generation, afterB.ledger.generation);
+    assert.equal(afterB.state.generation, afterB.dailyChanges.generation);
+    assert.equal(afterB.ledger.summary?.measures.held, 1000);
+    assert.equal(afterB.ledger.summary?.measures.withdrawn, 0);
+    assert.equal(afterB.ledger.summary?.measures.adjusted, 1000);
+    assert.equal(afterB.dailyChanges.days[0]?.change, 100);
+
+    // 4) 本进程写、credentialFallback 变更与北京时间跨日均立即失效缓存
+    await store.editFx({ fx: 7.4 });
+    const afterFx = await store.dailyReportSnapshot!();
+    assert.equal(afterFx.ledger.ledger?.fx, 7.4);
+    credRev = 'r1';
+    const afterCred = await store.dailyReportSnapshot!();
+    assert.notEqual(afterCred, afterFx);
+    clock += 24 * 3_600_000;
+    const afterDay = await store.dailyReportSnapshot!();
+    assert.notEqual(afterDay.ledger.today, afterCred.ledger.today);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

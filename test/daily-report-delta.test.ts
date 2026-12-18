@@ -5,8 +5,12 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { collectDailyReportContext, type CollectedDailyContext } from '../src/daily-report/collector.ts';
+import { dailyReportCard } from '../src/daily-report/card.ts';
 import { buildDailyReportCollectors } from '../src/service/daily-report-wiring.ts';
 import { buildDailyReportPrompt } from '../src/daily-report/prompt.ts';
+import { createOilPnl, OIL_PNL_DATABASE } from '../src/oil/pnl.ts';
+import { createOptionsIvMonitor, type DeribitIvSource } from '../src/options/iv-monitor.ts';
+import type { VenueConnector } from '../src/connector.ts';
 import {
   computeDailyDelta,
   extractCurrentIssues,
@@ -28,6 +32,7 @@ import {
 } from '../src/daily-report/store.ts';
 
 function makeCollected(reportDate: string, overrides: {
+  collectedAt?: number;
   dailyChangeUsd?: number | null;
   dailyChangePct?: number | null;
   adjustedUsd?: number | null;
@@ -53,7 +58,7 @@ function makeCollected(reportDate: string, overrides: {
 
   return {
     facts: {
-      collectedAt: Date.UTC(2026, 11, 8, 4, 0, 0),
+      collectedAt: overrides.collectedAt ?? Date.UTC(2026, 11, 8, 4, 0, 0),
       reportDate,
       netWorth: {
         status: 'ok',
@@ -436,11 +441,44 @@ test('活跃故障检测：忽略未配置与跨所对冲等良性状态，准�
 });
 
 test('多日增量引擎：同日重跑保持跨日基线、无恶化旧项抗隔日震荡、规模恶化重升级与 AI 待办 3 日冷却去重', () => {
+  const DAY = 86_400_000;
+  const t1 = Date.UTC(2026, 11, 8, 4, 0, 0);
+  const t2 = Date.UTC(2026, 11, 9, 4, 0, 0);
+  const t3 = Date.UTC(2026, 11, 10, 4, 0, 0);
+  const t7 = Date.UTC(2026, 11, 14, 4, 0, 0);
+  const mkOilPnl = (nowMs: number, net: number, recentEntries: [number, number][]) => ({
+    available: true,
+    currency: 'USDT',
+    range: '7d',
+    now: nowMs,
+    start: nowMs - 7 * DAY,
+    ledgerComplete: true,
+    ledgerCoveredUntil: nowMs,
+    totals: { net },
+    entryTotal: recentEntries.length,
+    entryPages: 1,
+    entryPage: 0,
+    oldestShownEntryAt: recentEntries.length ? Math.min(...recentEntries.map(e => e[0])) : null,
+    latestEntryAt: recentEntries.length ? Math.max(...recentEntries.map(e => e[0])) : null,
+    recentEntries,
+  });
+  const mkFreshIv = (nowMs: number, dvol: number, percentile365d: number) => ({
+    overview: { dvol, percentile365d, d365Complete: true, stale: false, sourceAt: nowMs - 10_000, receivedAt: nowMs - 10_000 },
+    stale: false,
+    staleSeconds: 180,
+    sourceAt: nowMs - 10_000,
+    receivedAt: nowMs - 10_000,
+    d365Complete: true,
+    dailyComplete: true,
+    sampleDays365: 365,
+  });
+
   // Day 1 (12-08): new oil:review_rules (1) + AI-authored action item
   const day1Col = makeCollected('2026-12-08', {
+    collectedAt: t1,
     strategies: {
-      dualLeg: { rules: { reviewCount: 1 }, pnl: { totals: { net: 100 } } },
-      options: { deribitIv: { btc: { overview: { dvol: 42, percentile365d: 50 } } } },
+      dualLeg: { rules: { reviewCount: 1 }, pnl: mkOilPnl(t1, 100, [[t1 - 3_600_000, 100]]) },
+      options: { deribitIv: { btc: mkFreshIv(t1, 42, 50) } },
     },
   });
   const d1 = computeDailyDelta(day1Col, emptyDailyReportMemory());
@@ -455,7 +493,7 @@ test('多日增量引擎：同日重跑保持跨日基线、无恶化旧项抗�
       { priority: 'medium', title: '核查 Bybit 永续手续费档位配置', detail: '确认是否触发降档。', issueKey: '' },
     ],
   });
-  let mem: DailyReportMemory = updateMemoryWithReport(emptyDailyReportMemory(), day1Rec, day1Col, Date.UTC(2026, 11, 8, 4, 0, 0));
+  let mem: DailyReportMemory = updateMemoryWithReport(emptyDailyReportMemory(), day1Rec, day1Col, t1);
   assert.equal(mem.metricsSnapshot?.reportDate, '2026-12-08');
   assert.equal(mem.prevDayMetricsSnapshot, null);
   // System key is deduplicated against AI action with same issueKey
@@ -470,11 +508,12 @@ test('多日增量引擎：同日重跑保持跨日基线、无恶化旧项抗�
   mem = updateMemoryWithReport(mem, day1Rec, day1Col, Date.UTC(2026, 11, 8, 6, 0, 0));
   assert.equal(mem.trackedItems.find(t => t.key === 'oil:review_rules')?.remindCount, 1);
 
-  // Day 2 (12-09): same oil:review_rules (1) unchanged; AI obeys suppression and emits empty actionItems
+  // Day 2 (12-09): same oil:review_rules (1) unchanged; small +5 USDT entry below threshold; AI obeys suppression and emits empty actionItems
   const day2Col = makeCollected('2026-12-09', {
+    collectedAt: t2,
     strategies: {
-      dualLeg: { rules: { reviewCount: 1 }, pnl: { totals: { net: 105 } } },
-      options: { deribitIv: { btc: { overview: { dvol: 42.5, percentile365d: 52 } } } },
+      dualLeg: { rules: { reviewCount: 1 }, pnl: mkOilPnl(t2, 105, [[t2 - 3_600_000, 5], [t1 - 3_600_000, 100]]) },
+      options: { deribitIv: { btc: mkFreshIv(t2, 42.5, 52) } },
     },
   });
   const d2 = computeDailyDelta(day2Col, mem);
@@ -487,7 +526,7 @@ test('多日增量引擎：同日重跑保持跨日基线、无恶化旧项抗�
   assert.ok(formatDailyDeltaForPrompt(d2).join('\n').includes('严禁重复列入 high/medium actionItems'));
 
   const day2Rec = makeRecord('2026-12-09', day2Col, { overallStatus: 'healthy', actionItems: [] });
-  mem = updateMemoryWithReport(mem, day2Rec, day2Col, Date.UTC(2026, 11, 9, 4, 0, 0));
+  mem = updateMemoryWithReport(mem, day2Rec, day2Col, t2);
   // prevDayMetricsSnapshot advances to 12-08, current becomes 12-09
   assert.equal(mem.prevDayMetricsSnapshot?.reportDate, '2026-12-08');
   assert.equal(mem.metricsSnapshot?.reportDate, '2026-12-09');
@@ -503,18 +542,19 @@ test('多日增量引擎：同日重跑保持跨日基线、无恶化旧项抗�
   // Day 2 same-day rerun still compares against 12-08 baseline!
   assert.equal(pickBaselineSnapshot(mem, '2026-12-09')?.reportDate, '2026-12-08');
 
-  // Day 3 (12-10): oil:review_rules worsens (1 -> 3), oil PnL jumps +60, BTC DVOL jumps +5 into extreme, DEX gate reached
+  // Day 3 (12-10): oil:review_rules worsens (1 -> 3), new +60 USDT oil ledger fill, BTC DVOL jumps +5 into complete/fresh 365D extreme, DEX gate reached
   const day3Col = makeCollected('2026-12-10', {
+    collectedAt: t3,
     strategies: {
-      dualLeg: { rules: { reviewCount: 3 }, pnl: { totals: { net: 165 } } },
-      options: { deribitIv: { btc: { overview: { dvol: 47.5, percentile365d: 88 } } } },
+      dualLeg: { rules: { reviewCount: 3 }, pnl: mkOilPnl(t3, 165, [[t3 - 3_600_000, 60], [t2 - 3_600_000, 5], [t1 - 3_600_000, 100]]) },
+      options: { deribitIv: { btc: mkFreshIv(t3, 47.5, 88) } },
       dex: { state: { activeRows: [{ symbol: 'NVDA', gate: { reached: true } }] } },
     },
   });
   const d3 = computeDailyDelta(day3Col, mem);
   assert.equal(d3.worsenedIssues.length, 1);
   assert.ok(d3.worsenedIssues[0]!.reason.includes('1 增至 3'));
-  assert.ok(d3.metricChanges.some(m => m.label === '原油累计盈亏'));
+  assert.ok(d3.metricChanges.some(m => m.label === '原油新增流水盈亏' && m.detail.includes('+60.00 USDT')));
   assert.ok(d3.metricChanges.some(m => m.label === 'BTC DVOL'));
   assert.ok(d3.opportunitySignals.some(s => s.includes('BTC DVOL')));
   assert.ok(d3.opportunitySignals.some(s => s.includes('NVDA')));
@@ -528,18 +568,19 @@ test('多日增量引擎：同日重跑保持跨日基线、无恶化旧项抗�
       { priority: 'medium', title: '核查 Bybit 永续手续费档位配置情况', detail: '费率有变化。', issueKey: '' },
     ],
   });
-  mem = updateMemoryWithReport(mem, day3Rec, day3Col, Date.UTC(2026, 11, 10, 4, 0, 0));
+  mem = updateMemoryWithReport(mem, day3Rec, day3Col, t3);
   const mergedActions = mem.trackedItems.filter(t => t.source === 'action');
   assert.equal(mergedActions.length, 1);
   assert.equal(mergedActions[0]!.firstSeenDate, '2026-12-08');
   assert.equal(mergedActions[0]!.remindCount, 2);
   assert.equal(mergedActions[0]!.cooldownUntilDate, undefined);
 
-  // Day 7 (12-14): issue resolved, no significant metric deltas or opportunities, old AI action expired beyond 3 days -> quiet day
+  // Day 7 (12-14): issue resolved, no new oil ledger fills, no significant metric deltas or opportunities, old AI action expired beyond 3 days -> quiet day
   const day7Col = makeCollected('2026-12-14', {
+    collectedAt: t7,
     strategies: {
-      dualLeg: { rules: { reviewCount: 0 }, pnl: { totals: { net: 165 } } },
-      options: { deribitIv: { btc: { overview: { dvol: 47.5, percentile365d: 50 } } } },
+      dualLeg: { rules: { reviewCount: 0 }, pnl: mkOilPnl(t7, 165, [[t3 - 3_600_000, 60], [t2 - 3_600_000, 5], [t1 - 3_600_000, 100]]) },
+      options: { deribitIv: { btc: mkFreshIv(t7, 47.5, 50) } },
     },
   });
   const d7 = computeDailyDelta(day7Col, mem);
@@ -849,4 +890,361 @@ test('新模块跨日演化、§8 恢复证据与 8 KiB 记忆上限：降级时
   const reloaded = store.loadMemory();
   assert.equal(reloaded.metricsSnapshot?.crowdsec?.sshAlerts24h, 45);
   assert.equal(reloaded.metricsSnapshot?.fundingArb?.strongGapPairs, 9);
+});
+
+test('原油 7d 滚动盈亏离线集成（#229）：旧流水滚出不伪造盈亏、新增与滚出叠加按真实流水核算、USDT 币种保留与截断/跨窗/旧基线降级', async t => {
+  const DAY = 86_400_000;
+  const HOUR = 3_600_000;
+  const runOilScenario = async (
+    name: string,
+    seedEntries: { id: string; time: number; symbol: 'CLUSDT' | 'BZUSDT'; kind: 'realized' | 'funding' | 'fee'; amount: string }[],
+    t1: number,
+    t2: number,
+  ) => {
+    const dir = mkdtempSync(join(tmpdir(), `tp-dr-oil-${name}-`));
+    let clock = t1;
+    let entries = [...seedEntries];
+    const connector: VenueConnector = {
+      venue: 'binance',
+      ledger: async (_account: unknown, symbol: string, { from, to }: { from: number; to: number }) =>
+        entries.filter(e => e.symbol === symbol && e.time >= from && e.time <= to),
+    } as unknown as VenueConnector;
+    const oilPnl = createOilPnl({
+      file: join(dir, OIL_PNL_DATABASE),
+      connectors: [connector],
+      accounts: [{ venue: 'binance', environment: 'mainnet', accountId: 'SECRET-OIL-ACCT-8888', accountMode: 'hedge', credentialVersion: 1 }],
+      now: () => clock,
+    });
+    t.after(() => {
+      oilPnl.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const collectAt = async (atMs: number) => {
+      clock = atMs;
+      await oilPnl.syncLedgers();
+      const wired = buildDailyReportCollectors({
+        host: async () => ({ cpu: { usagePercent: 10 }, memory: { usedPercent: 30 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 4 } }, connections: [{ id: 'market', state: 'ok' }] }),
+        status: () => ({ health: { walBytes: 1024, loops: [{ name: 'oil', failures: 0, lastOkAt: atMs }] }, dependencies: { incidents: [] }, feishu: { pending: 0, retrying: 0, lastError: null } }),
+        oilState: () => ({ accounts: [{ venue: 'binance', accountMode: 'hedge', credentialVersion: 1 }], positions: { readAt: atMs, accounts: [] }, jobs: [] }),
+        oilPnl: () => oilPnl.read({ range: '7d', page: 0 }),
+      });
+      return collectDailyReportContext(wired, { includeNews: false, includeOpportunities: false, now: atMs, signal: new AbortController().signal });
+    };
+
+    const col1 = await collectAt(t1);
+    const mem1 = updateMemoryWithReport(emptyDailyReportMemory(), makeRecord(col1.facts.reportDate, col1), col1, t1);
+    return {
+      oilPnl,
+      col1,
+      mem1,
+      addEntries: (more: typeof seedEntries) => { entries = [...entries, ...more]; },
+      collectAt,
+    };
+  };
+
+  const t1 = Date.UTC(2026, 11, 8, 4, 0, 0);
+  const t2 = t1 + DAY;
+
+  // 1) 旧 +100 USDT 在次日滚出 7d 窗口且期间无新增流水 -> 不得伪造 -100 USD 亏损，且保持静默日
+  {
+    const s = await runOilScenario('rollout-pos', [
+      { id: 'PRIV-LEDGER-POS-1', time: t1 - 6.5 * DAY, symbol: 'CLUSDT', kind: 'realized', amount: '100' },
+    ], t1, t2);
+    const col2 = await s.collectAt(t2);
+    assert.equal(s.mem1.metricsSnapshot?.dualLeg?.oilPnlNetUsd, 100);
+    assert.equal(s.mem1.metricsSnapshot?.dualLeg?.oilPnlCurrency, 'USDT');
+    assert.equal(s.mem1.metricsSnapshot?.dualLeg?.oilPnlRange, '7d');
+    const d2 = computeDailyDelta(col2, s.mem1);
+    assert.equal(d2.currentSnapshot.dualLeg?.oilPnlNetUsd, 0);
+    assert.equal(d2.metricChanges.filter(m => m.label.includes('原油')).length, 0, '旧 +100 滚出不得伪造亏损');
+    assert.equal(d2.isQuietDayHint, true, '无新增流水时仅滚出旧记录须保持静默日');
+    const prompt = buildDailyReportPrompt({ collected: col2, memory: s.mem1, settings: DEFAULT_DAILY_REPORT_SETTINGS, now: t2 }).prompt;
+    assert.equal(prompt.includes('原油累计盈亏'), false);
+    assert.equal(prompt.includes('PRIV-LEDGER-POS-1'), false, '私有账单编号不得泄露');
+    assert.equal(prompt.includes('recentEntries'), false, '原始 recentEntries 不得浪费提示词上下文');
+  }
+
+  // 2) 旧 -100 USDT 滚出 7d 窗口且期间无新增流水 -> 不得伪造 +100 收益
+  {
+    const s = await runOilScenario('rollout-neg', [
+      { id: 'led-neg-1', time: t1 - 6.5 * DAY, symbol: 'CLUSDT', kind: 'realized', amount: '-100' },
+    ], t1, t2);
+    const col2 = await s.collectAt(t2);
+    const d2 = computeDailyDelta(col2, s.mem1);
+    assert.equal(d2.metricChanges.filter(m => m.label.includes('原油')).length, 0, '旧 -100 滚出不得伪造收益');
+    assert.equal(d2.isQuietDayHint, true);
+  }
+
+  // 3) 旧 +100 滚出同时新增 +60 USDT（7d 窗口从 100 → 60，表面差 -40）-> 真实增量必须报 +60.00 USDT，并透传 USDT 到提示词与卡片
+  {
+    const s = await runOilScenario('rollout-plus-60', [
+      { id: 'led-old-100', time: t1 - 6.5 * DAY, symbol: 'CLUSDT', kind: 'realized', amount: '100' },
+    ], t1, t2);
+    s.addEntries([
+      { id: 'led-new-65', time: t1 + 6 * HOUR, symbol: 'CLUSDT', kind: 'realized', amount: '65' },
+      { id: 'led-new-fee', time: t1 + 6 * HOUR, symbol: 'CLUSDT', kind: 'fee', amount: '-5' },
+    ]);
+    const col2 = await s.collectAt(t2);
+    const d2 = computeDailyDelta(col2, s.mem1);
+    const oilDelta = d2.metricChanges.find(m => m.label === '原油新增流水盈亏');
+    assert.ok(oilDelta, '应按真实期间新增流水报出 +60 USDT');
+    assert.ok(oilDelta.detail.includes('+60.00 USDT'), `预期含 +60.00 USDT，实际：${oilDelta.detail}`);
+    assert.ok(oilDelta.detail.includes('近 7d 滚动窗口 100.00 → 60.00 USDT'));
+    assert.equal(oilDelta.detail.includes(' USD') && !oilDelta.detail.includes(' USDT'), false, '不得把 USDT 改写成 USD');
+
+    const oilAttr = col2.facts.pnlAttribution?.find(r => r.module === 'oil');
+    assert.equal(oilAttr?.currency, 'USDT');
+    assert.equal(oilAttr?.window, '近 7d 滚动');
+    assert.ok(oilAttr?.note?.includes('USDT'));
+    const prompt2 = buildDailyReportPrompt({ collected: col2, memory: s.mem1, settings: DEFAULT_DAILY_REPORT_SETTINGS, now: t2 }).prompt;
+    assert.ok(prompt2.includes('+60.00 USDT'));
+    assert.ok(prompt2.includes('近 7d 滚动'));
+    const card2 = JSON.stringify(dailyReportCard(makeRecord(col2.facts.reportDate, col2, { overallStatus: 'attention' }), t2));
+    assert.ok(card2.includes('USDT'), '飞书卡片盈亏归因须保留 USDT');
+
+    // 同日重跑：t2 + 4h 再次新增 +25 USDT -> 对比基线仍是前日 Day 1，期间累计新增 +85 USDT
+    const mem2 = updateMemoryWithReport(s.mem1, makeRecord(col2.facts.reportDate, col2), col2, t2);
+    s.addEntries([{ id: 'led-new-25', time: t2 + 2 * HOUR, symbol: 'BZUSDT', kind: 'funding', amount: '25' }]);
+    const col2Rerun = await s.collectAt(t2 + 4 * HOUR);
+    const d2Rerun = computeDailyDelta(col2Rerun, mem2);
+    const oilRerun = d2Rerun.metricChanges.find(m => m.label === '原油新增流水盈亏');
+    assert.ok(oilRerun && oilRerun.detail.includes('+85.00 USDT'), `同日重跑应保留前日基线核算 +85.00 USDT，实际：${oilRerun?.detail}`);
+  }
+
+  // 4) 旧 +100 滚出同时新增 +100 USDT（7d 窗口 100 → 100，表面差为 0）-> 真实增量仍须准确检出 +100.00 USDT
+  {
+    const s = await runOilScenario('rollout-plus-100', [
+      { id: 'led-old-100', time: t1 - 6.5 * DAY, symbol: 'CLUSDT', kind: 'realized', amount: '100' },
+    ], t1, t2);
+    s.addEntries([{ id: 'led-new-100', time: t1 + 12 * HOUR, symbol: 'CLUSDT', kind: 'realized', amount: '100' }]);
+    const col2 = await s.collectAt(t2);
+    const d2 = computeDailyDelta(col2, s.mem1);
+    const oilDelta = d2.metricChanges.find(m => m.label === '原油新增流水盈亏');
+    assert.ok(oilDelta && oilDelta.detail.includes('+100.00 USDT'), `7d 窗口同为 100 时仍须检出新增 +100.00 USDT，实际：${oilDelta?.detail}`);
+  }
+
+  // 5) 多日跨度超出 7d 窗口（间隔 10 天）-> 降级为 comparisonNotes，绝不强算跨日增量
+  {
+    const s = await runOilScenario('gap-10d', [
+      { id: 'led-1', time: t1 - DAY, symbol: 'CLUSDT', kind: 'realized', amount: '100' },
+    ], t1, t1 + 10 * DAY);
+    const col10 = await s.collectAt(t1 + 10 * DAY);
+    const d10 = computeDailyDelta(col10, s.mem1);
+    assert.equal(d10.metricChanges.filter(m => m.label.includes('原油')).length, 0);
+    assert.ok(d10.comparisonNotes.some(n => n.includes('跨度超出滚动窗口')));
+    assert.ok(formatDailyDeltaForPrompt(d10).join('\n').includes('跨日对比口径降级说明'));
+  }
+
+  // 6) 单页 50 条分页截断（期间新增 55 笔）-> 严格 fail-closed 降级为 comparisonNotes（L093），绝不用半页流水算增量
+  {
+    const s = await runOilScenario('overflow-55', [
+      { id: 'led-base', time: t1 - DAY, symbol: 'CLUSDT', kind: 'realized', amount: '10' },
+    ], t1, t2);
+    s.addEntries(Array.from({ length: 55 }, (_, i) => ({
+      id: `led-burst-${i}`,
+      time: t1 + (i + 1) * 60_000,
+      symbol: 'CLUSDT' as const,
+      kind: 'realized' as const,
+      amount: '2',
+    })));
+    const col2 = await s.collectAt(t2);
+    const d2 = computeDailyDelta(col2, s.mem1);
+    assert.equal(d2.metricChanges.filter(m => m.label.includes('原油')).length, 0, '超过 50 笔分页截断时绝不得输出不完整增量');
+    assert.ok(d2.comparisonNotes.some(n => n.includes('已分页截断')));
+  }
+
+  // 7) 旧版历史记忆基线缺少 oilPnlRange / oilPnlCurrency / oilPnlCursorAt -> 绝不拿当前配置回填旧基线，也不以滚动差值伪造增量
+  {
+    const s = await runOilScenario('legacy-baseline', [
+      { id: 'led-new', time: t1 + HOUR, symbol: 'CLUSDT', kind: 'realized', amount: '20' },
+    ], t1, t2);
+    const col2 = await s.collectAt(t2);
+    const legacyMem: DailyReportMemory = {
+      ...emptyDailyReportMemory(),
+      lastReportDate: '2026-12-08',
+      metricsSnapshot: {
+        reportDate: '2026-12-08',
+        dualLeg: {
+          oilHeldCount: 0, oilReviewRules: 0, oilBlockedRules: 0, oilPnlNetUsd: 150,
+          hynixHeldCount: 0, hynixUnpairedVenues: 0, goldoilHeldCount: 0,
+          nativePairCount: 0, nativeUnmatchedCount: 0, nativeReviewRules: 0, nativeUnrealizedPnlUsd: 0,
+        },
+      },
+    };
+    const dLegacy = computeDailyDelta(col2, legacyMem);
+    assert.equal(dLegacy.metricChanges.filter(m => m.label.includes('原油')).length, 0, '旧基线缺少滚动元数据时绝不直接相减');
+    assert.ok(dLegacy.comparisonNotes.some(n => n.includes('缺少窗口/币种/覆盖游标元数据')));
+  }
+});
+
+test('Deribit IV 365D 极值机会完整度与时效门控离线集成（#230）：覆盖短样本、sourceComplete=false、完整新鲜、缓存过期及 BTC/ETH 独立隔离', async () => {
+  const DAY = 86_400_000;
+  const HOUR = 3_600_000;
+  const makeDaily = (endMs: number, days: number, minVal: number, maxVal: number) =>
+    Array.from({ length: days }, (_, i) => {
+      const v = minVal + ((maxVal - minVal) * i) / Math.max(1, days - 1);
+      const t = endMs - (days - i) * DAY;
+      return { time: t, open: v, high: v, low: v, close: v };
+    });
+  const makeHourly = (endMs: number, dvol: number) =>
+    Array.from({ length: 48 }, (_, i) => ({
+      time: endMs - (47 - i) * HOUR,
+      open: dvol, high: dvol, low: dvol, close: dvol,
+    }));
+
+  const runIvHarness = async (spec: {
+    btc: { dailyDays: number; dailyComplete: boolean; dvol: number; minDaily: number; maxDaily: number; staleShiftMs?: number };
+    eth: { dailyDays: number; dailyComplete: boolean; dvol: number; minDaily: number; maxDaily: number; staleShiftMs?: number };
+    collectAdvanceMs?: number;
+  }) => {
+    const baseAt = Date.UTC(2026, 11, 8, 4, 0, 0);
+    let clock = baseAt;
+    const source: DeribitIvSource = {
+      async dvol({ currency, resolution }) {
+        const cfg = currency === 'BTC' ? spec.btc : spec.eth;
+        const ts = clock - (cfg.staleShiftMs ?? 0);
+        if (resolution === '1D') {
+          return {
+            candles: makeDaily(ts, cfg.dailyDays, cfg.minDaily, cfg.maxDaily),
+            complete: cfg.dailyComplete,
+            sourceAt: ts,
+            receivedAt: ts,
+          };
+        }
+        return {
+          candles: makeHourly(ts, cfg.dvol),
+          complete: true,
+          sourceAt: ts,
+          receivedAt: ts,
+        };
+      },
+      async rv(currency) {
+        const cfg = currency === 'BTC' ? spec.btc : spec.eth;
+        const ts = clock - (cfg.staleShiftMs ?? 0);
+        return { points: [{ time: ts - HOUR, value: 45 }, { time: ts, value: 46 }], sourceAt: ts, receivedAt: ts };
+      },
+      async bookSummary(currency) {
+        const cfg = currency === 'BTC' ? spec.btc : spec.eth;
+        const ts = clock - (cfg.staleShiftMs ?? 0);
+        return {
+          rows: [{
+            instrumentName: `${currency}-25DEC26-90000-C`,
+            markIv: 50, bidPrice: 0.05, askPrice: 0.06, midPrice: 0.055, markPrice: 0.055,
+            underlyingPrice: currency === 'BTC' ? 90_000 : 3_000, underlyingIndex: `${currency}-USD`,
+            openInterest: 100, volume: 10, volumeUsd: 100_000, creationTimestamp: ts,
+          }],
+          sourceAt: ts,
+          receivedAt: ts,
+        };
+      },
+      async instruments(currency) {
+        const ts = clock;
+        return {
+          rows: [{
+            instrumentName: `${currency}-25DEC26-90000-C`,
+            strike: 90_000, optionType: 'call', expirationTimestamp: baseAt + 20 * DAY,
+            isActive: true, tickSize: 0.0001, minTradeAmount: 0.1,
+          }],
+          sourceAt: ts,
+          receivedAt: ts,
+        };
+      },
+    };
+    const monitor = createOptionsIvMonitor({ source, staleMs: 180_000, now: () => clock, log: () => undefined });
+    await monitor.refreshOnce();
+    if (spec.collectAdvanceMs) clock += spec.collectAdvanceMs;
+    const wired = buildDailyReportCollectors({
+      host: async () => ({ cpu: { usagePercent: 10 }, memory: { usedPercent: 30 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 4 } }, connections: [{ id: 'market', state: 'ok' }] }),
+      status: () => ({ health: { walBytes: 1024, loops: [{ name: 'iv', failures: 0, lastOkAt: clock }] }, dependencies: { incidents: [] }, feishu: { pending: 0, retrying: 0, lastError: null } }),
+      optionsIv: { view: (ccy, win) => monitor.view(ccy, win) },
+    });
+    const collected = await collectDailyReportContext(wired, { includeNews: false, includeOpportunities: false, now: clock, signal: new AbortController().signal });
+    const delta = computeDailyDelta(collected, emptyDailyReportMemory());
+    return { collected, delta, now: clock };
+  };
+
+  // 1) 短样本（仅 25 天）导致非空极值分位但 d365Complete=false -> 绝不写入 opportunitySignals，且不破坏静默日
+  const shortRes = await runIvHarness({
+    btc: { dailyDays: 25, dailyComplete: true, dvol: 31, minDaily: 32, maxDaily: 70 },
+    eth: { dailyDays: 25, dailyComplete: true, dvol: 91, minDaily: 40, maxDaily: 90 },
+  });
+  assert.ok(shortRes.delta.currentSnapshot.options?.btcIvPct365 !== null && shortRes.delta.currentSnapshot.options!.btcIvPct365! <= 15);
+  assert.equal(shortRes.delta.currentSnapshot.options?.btcIvQuality?.d365Complete, false);
+  assert.equal(shortRes.delta.currentSnapshot.options?.btcIvQuality?.validForExtreme365, false);
+  assert.equal(shortRes.delta.currentSnapshot.options?.ethIvQuality?.validForExtreme365, false);
+  assert.deepEqual(shortRes.delta.opportunitySignals, [], '短样本 365D 极值绝不可写入 opportunitySignals');
+  assert.equal(shortRes.delta.limitedSignals.length, 2);
+  assert.equal(shortRes.delta.isQuietDayHint, true);
+
+  // 2) 365 天样本存在但 sourceComplete=false（dailyComplete=false）-> 同样拒标 365D 极值机会
+  const incompleteSrc = await runIvHarness({
+    btc: { dailyDays: 365, dailyComplete: false, dvol: 31, minDaily: 32, maxDaily: 70 },
+    eth: { dailyDays: 365, dailyComplete: false, dvol: 91, minDaily: 40, maxDaily: 90 },
+  });
+  assert.equal(incompleteSrc.delta.currentSnapshot.options?.btcIvQuality?.d365Complete, false);
+  assert.equal(incompleteSrc.delta.currentSnapshot.options?.ethIvQuality?.d365Complete, false);
+  assert.deepEqual(incompleteSrc.delta.opportunitySignals, [], 'sourceComplete=false 绝不可标为 365D 极值机会');
+  assert.equal(incompleteSrc.delta.limitedSignals.length, 2);
+
+  // 3) 完整（365 天且 complete=true）且新鲜 -> BTC 低波与 ETH 高波极值机会全部正确保留
+  const fullFresh = await runIvHarness({
+    btc: { dailyDays: 365, dailyComplete: true, dvol: 31, minDaily: 32, maxDaily: 70 },
+    eth: { dailyDays: 365, dailyComplete: true, dvol: 91, minDaily: 40, maxDaily: 90 },
+  });
+  assert.equal(fullFresh.delta.currentSnapshot.options?.btcIvQuality?.validForExtreme365, true);
+  assert.equal(fullFresh.delta.currentSnapshot.options?.ethIvQuality?.validForExtreme365, true);
+  assert.ok(fullFresh.delta.opportunitySignals.some(s => s.includes('BTC DVOL') && s.includes('低波极值')));
+  assert.ok(fullFresh.delta.opportunitySignals.some(s => s.includes('ETH DVOL') && s.includes('高波极值')));
+  assert.deepEqual(fullFresh.delta.limitedSignals, []);
+
+  // 4) 完整 365D 样本但缓存已过期超过 staleMs（+200s）-> 拒绝标为 365D 极值机会，且过期 DVOL 不触发跨日 DVOL 跳变告警
+  const staleRes = await runIvHarness({
+    btc: { dailyDays: 365, dailyComplete: true, dvol: 31, minDaily: 32, maxDaily: 70 },
+    eth: { dailyDays: 365, dailyComplete: true, dvol: 91, minDaily: 40, maxDaily: 90 },
+    collectAdvanceMs: 200_000,
+  });
+  assert.equal(staleRes.delta.currentSnapshot.options?.btcIvQuality?.stale, true);
+  assert.equal(staleRes.delta.currentSnapshot.options?.btcIvQuality?.validForExtreme365, false);
+  assert.equal(staleRes.delta.currentSnapshot.options?.ethIvQuality?.validForExtreme365, false);
+  assert.deepEqual(staleRes.delta.opportunitySignals, [], '缓存过期后绝不可再输出 365D 极值机会');
+  assert.ok(staleRes.delta.limitedSignals.every(s => s.includes('行情缓存已过期')));
+  const prevMem: DailyReportMemory = {
+    ...emptyDailyReportMemory(),
+    lastReportDate: '2026-12-07',
+    metricsSnapshot: {
+      reportDate: '2026-12-07',
+      options: {
+        positionCount: 0, totalEquityUsd: null, maintMarginRate: null, delta: null, gamma: null, vega: null, theta: null,
+        btcDvol: 55, btcIvPct365: 50, ethDvol: 55, ethIvPct365: 50,
+      },
+    },
+  };
+  const staleWithPrev = computeDailyDelta(staleRes.collected, prevMem);
+  assert.equal(staleWithPrev.metricChanges.some(m => m.label === 'BTC DVOL' || m.label === 'ETH DVOL'), false, '过期缓存 DVOL 不得触发跨日跳变');
+
+  // 5) 双向币种独立隔离：一币种无效（短样本或过期）不得借用另一币种时间戳，也不得抹掉另一币种合法极值机会
+  const btcBadEthGood = await runIvHarness({
+    btc: { dailyDays: 20, dailyComplete: true, dvol: 31, minDaily: 32, maxDaily: 70 },
+    eth: { dailyDays: 365, dailyComplete: true, dvol: 91, minDaily: 40, maxDaily: 90 },
+  });
+  assert.equal(btcBadEthGood.delta.opportunitySignals.some(s => s.includes('BTC DVOL')), false);
+  assert.equal(btcBadEthGood.delta.opportunitySignals.some(s => s.includes('ETH DVOL')), true);
+  assert.equal(btcBadEthGood.delta.limitedSignals.some(s => s.includes('BTC DVOL')), true);
+
+  const btcGoodEthStale = await runIvHarness({
+    btc: { dailyDays: 365, dailyComplete: true, dvol: 31, minDaily: 32, maxDaily: 70 },
+    eth: { dailyDays: 365, dailyComplete: true, dvol: 91, minDaily: 40, maxDaily: 90, staleShiftMs: 240_000 },
+  });
+  assert.equal(btcGoodEthStale.delta.opportunitySignals.some(s => s.includes('BTC DVOL')), true);
+  assert.equal(btcGoodEthStale.delta.opportunitySignals.some(s => s.includes('ETH DVOL')), false);
+  assert.equal(btcGoodEthStale.delta.limitedSignals.some(s => s.includes('ETH DVOL') && s.includes('行情缓存已过期')), true);
+  const promptText = buildDailyReportPrompt({
+    collected: btcGoodEthStale.collected,
+    memory: emptyDailyReportMemory(),
+    settings: DEFAULT_DAILY_REPORT_SETTINGS,
+    now: btcGoodEthStale.now,
+  }).prompt;
+  assert.ok(promptText.includes('受限/不满足条件的极值读数'));
+  assert.ok(promptText.includes('BTC DVOL 31.0% 处于 365D 低波极值'));
 });

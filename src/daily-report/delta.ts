@@ -7,6 +7,7 @@ import {
   dateDiffDays,
   isValidCalendarDate,
   shiftChinaDate,
+  type DailyReportIvQuality,
   type DailyReportMemory,
   type DailyReportMemoryDay,
   type DailyReportMetricsSnapshot,
@@ -59,7 +60,9 @@ export interface DailyDeltaReport {
   baselineDate: string | null;
   currentSnapshot: DailyReportMetricsSnapshot;
   metricChanges: MetricDeltaItem[];
+  comparisonNotes: string[];
   opportunitySignals: string[];
+  limitedSignals: string[];
   newIssues: CurrentDetectedIssue[];
   worsenedIssues: { issue: CurrentDetectedIssue; prevDaysOpen: number; reason: string }[];
   resolvedIssues: { key: string; title: string; daysOpen: number; confirmedDays: number }[];
@@ -67,6 +70,78 @@ export interface DailyDeltaReport {
   ongoingStableIssues: { issue: CurrentDetectedIssue; daysOpen: number; remindCount: number; firstSeenDate: string }[];
   recentActionReminders: { key: string; title: string; daysOpen: number; remindCount: number; lastSeenDate: string; inCooldown: boolean }[];
   isQuietDayHint: boolean;
+}
+
+const DEFAULT_IV_STALE_MS = 180_000;
+const IV_CLOCK_SKEW_MS = 60_000;
+
+/** Strictly assesses one currency's Deribit IV 365D completeness and freshness without borrowing sibling state (#230). */
+function assessIvCurrency(
+  ccyRaw: unknown,
+  collectedAt: number,
+): { dvol: number | null; pct365: number | null; quality: DailyReportIvQuality | null } {
+  if (!isObj(ccyRaw)) return { dvol: null, pct365: null, quality: null };
+  const ov = isObj(ccyRaw.overview) ? ccyRaw.overview : (isObj(ccyRaw.current) ? ccyRaw.current : null);
+  const dvol = ov ? round(num(ov.dvol), 2) : null;
+  const pct365 = ov ? round(num(ov.percentile365d), 1) : null;
+  const staleTop = typeof ccyRaw.stale === 'boolean' ? ccyRaw.stale : null;
+  const staleOv = typeof ov?.stale === 'boolean' ? ov.stale : null;
+  const stale = staleTop === true || staleOv === true
+    ? true
+    : (staleTop === false || staleOv === false ? false : null);
+  const staleSeconds = num(ccyRaw.staleSeconds);
+  const maxAgeMs = staleSeconds !== null && staleSeconds > 0 ? staleSeconds * 1000 : DEFAULT_IV_STALE_MS;
+  const receivedAt = num(ccyRaw.receivedAt) ?? (ov ? num(ov.receivedAt) : null);
+  const sourceAt = num(ccyRaw.sourceAt) ?? (ov ? num(ov.sourceAt) : null);
+  const d365Top = typeof ccyRaw.d365Complete === 'boolean' ? ccyRaw.d365Complete : null;
+  const d365Ov = typeof ov?.d365Complete === 'boolean' ? ov.d365Complete : null;
+  const d365Raw = d365Top === false || d365Ov === false
+    ? false
+    : (d365Top === true || d365Ov === true ? true : null);
+  const dailyComplete = typeof ccyRaw.dailyComplete === 'boolean' ? ccyRaw.dailyComplete : null;
+  const d365Complete = d365Raw === false || dailyComplete === false ? false : d365Raw;
+  const sampleDays365 = num(ccyRaw.sampleDays365);
+
+  const isTsFresh = (ts: number): boolean => ts > 0 && ts <= collectedAt + IV_CLOCK_SKEW_MS && collectedAt - ts <= maxAgeMs;
+  const hasAnyTs = receivedAt !== null || sourceAt !== null;
+  const allPresentTsFresh = hasAnyTs
+    && (receivedAt === null || isTsFresh(receivedAt))
+    && (sourceAt === null || isTsFresh(sourceAt));
+  const isFresh = stale === false && allPresentTsFresh;
+  const isComplete365 = d365Complete === true && dailyComplete !== false;
+
+  const reasons: string[] = [];
+  if (stale === true || (hasAnyTs && !allPresentTsFresh)) {
+    reasons.push('行情缓存已过期');
+  } else if (stale === null || !hasAnyTs) {
+    reasons.push('缺少有效时效证据');
+  }
+  if (d365Complete === false || dailyComplete === false) {
+    reasons.push(sampleDays365 !== null ? `365D 历史样本不足（仅 ${Math.floor(sampleDays365)} 天）` : '365D 历史样本不完整');
+  } else if (d365Complete === null) {
+    reasons.push('缺少 365D 完整性证据');
+  }
+
+  const validForExtreme365 = dvol !== null && pct365 !== null && isFresh && isComplete365;
+  return {
+    dvol,
+    pct365,
+    quality: {
+      d365Complete,
+      sampleDays365,
+      sourceAt,
+      receivedAt,
+      stale,
+      validForExtreme365,
+      invalidReason: reasons.length ? reasons.join('且') : null,
+    },
+  };
+}
+
+function isIvExplicitlyStale(quality: DailyReportIvQuality | null | undefined): boolean {
+  if (!quality) return false;
+  if (quality.stale === true) return true;
+  return Boolean(quality.invalidReason && quality.invalidReason.includes('行情缓存已过期'));
 }
 
 function sumFinite(values: readonly (number | null)[]): number | null {
@@ -126,10 +201,21 @@ export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyR
     const oil = isObj(dualLeg.oil) ? dualLeg.oil : null;
     const oilPos = oil && isObj(oil.positions) ? oil.positions : null;
     const rules = isObj(dualLeg.rules) ? dualLeg.rules : null;
-    const pnl = isObj(dualLeg.pnl) ? dualLeg.pnl : null;
+    const pnl = isObj(dualLeg.pnl) && dualLeg.pnl.available !== false ? dualLeg.pnl : null;
     const pnlTotals = pnl && isObj(pnl.totals) ? pnl.totals : null;
     const oilPnlNetUsd = pnlTotals
       ? (num(pnlTotals.net) ?? sumFinite([num(pnlTotals.realized), num(pnlTotals.funding), num(pnlTotals.fee)]))
+      : null;
+    const oilPnlRange = pnl ? str(pnl.range) : null;
+    const oilPnlCurrency = pnl ? str(pnl.currency) : null;
+    const oilPnlWindowStart = pnl ? num(pnl.start) : null;
+    const oilPnlWindowEnd = pnl ? num(pnl.now) : null;
+    const oilLedgerCoveredUntil = pnl ? num(pnl.ledgerCoveredUntil) : null;
+    const oilLedgerComplete = pnl ? pnl.ledgerComplete !== false : false;
+    const oilPnlCursorAt = pnl && pnlTotals && oilLedgerComplete
+      ? (oilPnlWindowEnd !== null && oilLedgerCoveredUntil !== null
+          ? Math.min(oilPnlWindowEnd, oilLedgerCoveredUntil)
+          : (oilLedgerCoveredUntil ?? oilPnlWindowEnd))
       : null;
 
     const hynix = isObj(dualLeg.hynix) ? dualLeg.hynix : null;
@@ -153,6 +239,11 @@ export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyR
       oilReviewRules: rules ? num(rules.reviewCount) : null,
       oilBlockedRules: rules ? num(rules.blockedCount) : null,
       oilPnlNetUsd: round(oilPnlNetUsd, 2),
+      ...(oilPnlRange !== null ? { oilPnlRange } : {}),
+      ...(oilPnlCurrency !== null ? { oilPnlCurrency } : {}),
+      ...(oilPnlWindowStart !== null ? { oilPnlWindowStart } : {}),
+      ...(oilPnlWindowEnd !== null ? { oilPnlWindowEnd } : {}),
+      ...(oilPnlCursorAt !== null ? { oilPnlCursorAt } : {}),
       hynixHeldCount: hynixPos ? num(hynixPos.heldCount) : null,
       hynixUnpairedVenues,
       goldoilHeldCount: goldoilPos ? num(goldoilPos.heldCount) : null,
@@ -172,10 +263,8 @@ export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyR
     // Live Bybit greeks use { status, totals: { delta, gamma, vega, theta } }; tests may stub top-level keys.
     const greeks = greeksRaw && isObj(greeksRaw.totals) ? greeksRaw.totals : greeksRaw;
     const iv = isObj(options.deribitIv) ? options.deribitIv : null;
-    const btcIv = iv && isObj(iv.btc) ? iv.btc : null;
-    const btcOv = btcIv && isObj(btcIv.overview) ? btcIv.overview : (btcIv && isObj(btcIv.current) ? btcIv.current : null);
-    const ethIv = iv && isObj(iv.eth) ? iv.eth : null;
-    const ethOv = ethIv && isObj(ethIv.overview) ? ethIv.overview : (ethIv && isObj(ethIv.current) ? ethIv.current : null);
+    const btcIv = assessIvCurrency(iv?.btc, collected.facts.collectedAt);
+    const ethIv = assessIvCurrency(iv?.eth, collected.facts.collectedAt);
     snapshot.options = {
       positionCount: bybitState ? num(bybitState.positionCount) : (bybit ? num(bybit.positionCount) : null),
       totalEquityUsd: health ? round(num(health.totalEquityUsd), 2) : null,
@@ -184,10 +273,12 @@ export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyR
       gamma: greeks ? round(num(greeks.gamma), 4) : null,
       vega: greeks ? round(num(greeks.vega), 2) : null,
       theta: greeks ? round(num(greeks.theta), 2) : null,
-      btcDvol: btcOv ? round(num(btcOv.dvol), 2) : null,
-      btcIvPct365: btcOv ? round(num(btcOv.percentile365d), 1) : null,
-      ethDvol: ethOv ? round(num(ethOv.dvol), 2) : null,
-      ethIvPct365: ethOv ? round(num(ethOv.percentile365d), 1) : null,
+      btcDvol: btcIv.dvol,
+      btcIvPct365: btcIv.pct365,
+      ...(btcIv.quality ? { btcIvQuality: btcIv.quality } : {}),
+      ethDvol: ethIv.dvol,
+      ethIvPct365: ethIv.pct365,
+      ...(ethIv.quality ? { ethIvQuality: ethIv.quality } : {}),
     };
   }
 
@@ -684,7 +775,108 @@ export function pickBaselineSnapshot(memory: DailyReportMemory, reportDate: stri
 }
 
 const fmtSigned = (n: number, digits = 2): string => `${n > 0 ? '+' : ''}${n.toFixed(digits)}`;
-const fmtUsdSigned = (n: number): string => `${n > 0 ? '+' : ''}${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`;
+const fmtMoneySigned = (n: number, currency = 'USD'): string => `${n > 0 ? '+' : ''}${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
+const fmtUsdSigned = (n: number): string => fmtMoneySigned(n, 'USD');
+
+/**
+ * Computes exact inter-report new oil ledger PnL over (prevCursorAt, currCursorAt] instead of
+ * subtracting two rolling 7d window totals (#229). Fail-closed on missing metadata, range/currency
+ * mismatch, window gap, or pagination truncation (L093).
+ */
+function evaluateOilPnlDelta(
+  prevDual: NonNullable<DailyReportMetricsSnapshot['dualLeg']>,
+  currDual: NonNullable<DailyReportMetricsSnapshot['dualLeg']>,
+  dualLegRaw: Json | null,
+  metricChanges: MetricDeltaItem[],
+  comparisonNotes: string[],
+): void {
+  if (prevDual.oilPnlNetUsd === null || currDual.oilPnlNetUsd === null) return;
+  const prevRange = str(prevDual.oilPnlRange);
+  const currRange = str(currDual.oilPnlRange);
+  const prevCcy = str(prevDual.oilPnlCurrency);
+  const currCcy = str(currDual.oilPnlCurrency);
+  const prevCursor = num(prevDual.oilPnlCursorAt);
+  const currCursor = num(currDual.oilPnlCursorAt);
+  const currStart = num(currDual.oilPnlWindowStart);
+  const currWindowEnd = num(currDual.oilPnlWindowEnd);
+
+  if (!prevRange || !currRange || !prevCcy || !currCcy || prevCursor === null || currCursor === null || currStart === null) {
+    comparisonNotes.push('原油盈亏为滚动窗口口径，因基线或当前快照缺少窗口/币种/覆盖游标元数据，不以滚动窗口差值推算跨日增量');
+    return;
+  }
+  if (prevRange !== currRange || prevCcy !== currCcy) {
+    comparisonNotes.push(`原油盈亏口径发生变化（${prevRange}/${prevCcy} → ${currRange}/${currCcy}），不计算跨日增量`);
+    return;
+  }
+  if (currCursor <= prevCursor) {
+    if (currWindowEnd !== null && currWindowEnd > currCursor) {
+      comparisonNotes.push('原油账单同步覆盖水位尚未推进超过上次基线，暂不计算跨日新增流水盈亏');
+    }
+    return;
+  }
+  if (currStart > prevCursor) {
+    comparisonNotes.push(`原油近 ${currRange} 滚动窗口起点晚于上次基线（跨度超出滚动窗口），不计算跨日新增流水盈亏`);
+    return;
+  }
+
+  const pnlRaw = dualLegRaw && isObj(dualLegRaw.pnl) && dualLegRaw.pnl.available !== false ? dualLegRaw.pnl : null;
+  if (!pnlRaw || pnlRaw.ledgerComplete === false) {
+    comparisonNotes.push('原油账单同步尚未覆盖全部账户，暂不计算跨日新增流水盈亏');
+    return;
+  }
+  const rawEntries = Array.isArray(pnlRaw.recentEntries) ? pnlRaw.recentEntries : null;
+  if (!rawEntries) {
+    comparisonNotes.push('原油盈亏缺少流水明细，不以滚动窗口差值推算跨日增量');
+    return;
+  }
+  const parsedEntries: [number, number][] = [];
+  for (const item of rawEntries) {
+    if (!Array.isArray(item) || item.length !== 2) {
+      comparisonNotes.push('原油盈亏流水明细格式无效，暂不计算跨日新增流水盈亏');
+      return;
+    }
+    const ts = num(item[0]);
+    const amt = num(item[1]);
+    if (ts === null || amt === null) {
+      comparisonNotes.push('原油盈亏流水明细数值无效，暂不计算跨日新增流水盈亏');
+      return;
+    }
+    parsedEntries.push([ts, amt]);
+  }
+
+  const entryTotal = num(pnlRaw.entryTotal);
+  const entryPages = num(pnlRaw.entryPages);
+  const entryPage = num(pnlRaw.entryPage);
+  const oldestShown = num(pnlRaw.oldestShownEntryAt);
+  const firstPage = entryPage === null || entryPage === 0;
+  const completeZero = firstPage && entryTotal === 0 && parsedEntries.length === 0;
+  const completeSinglePage = firstPage && entryTotal !== null && entryPages === 1 && parsedEntries.length === entryTotal;
+  // Strictly `< prevCursor` prevents same-millisecond page-boundary ties from hiding rows on page 2 (L093).
+  const completeMultiPage = firstPage && entryTotal !== null && entryPages !== null && entryPages > 1
+    && oldestShown !== null && oldestShown < prevCursor;
+  if (!(completeZero || completeSinglePage || completeMultiPage)) {
+    comparisonNotes.push(`原油近 ${currRange} 期间流水已分页截断（共 ${entryTotal ?? '未知'} 笔），无法精确核算跨日新增流水盈亏`);
+    return;
+  }
+
+  let newNet = 0;
+  let newCount = 0;
+  for (const [ts, amt] of parsedEntries) {
+    if (ts > prevCursor && ts <= currCursor) {
+      newNet += amt;
+      newCount += 1;
+    }
+  }
+  const roundedNew = round(newNet, 2) ?? 0;
+  if (newCount > 0 && Math.abs(roundedNew) >= 20) {
+    const rollingNote = `近 ${currRange} 滚动窗口 ${prevDual.oilPnlNetUsd.toFixed(2)} → ${currDual.oilPnlNetUsd.toFixed(2)} ${currCcy}`;
+    metricChanges.push({
+      label: '原油新增流水盈亏',
+      detail: `${fmtMoneySigned(roundedNew, currCcy)}（期间新增 ${newCount} 笔；${rollingNote}）`,
+      significant: true,
+    });
+  }
+}
 
 function bigrams(text: string): Set<string> {
   const norm = text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
@@ -725,7 +917,9 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
   const currentSnapshot = extractMetricsSnapshot(collected);
   const baseline = pickBaselineSnapshot(memory, reportDate);
   const metricChanges: MetricDeltaItem[] = [];
+  const comparisonNotes: string[] = [];
   const opportunitySignals: string[] = [];
+  const limitedSignals: string[] = [];
 
   const addDelta = (
     label: string,
@@ -753,8 +947,8 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
     if (baseline.dualLeg && currentSnapshot.dualLeg) {
       addDelta('原油持仓数', baseline.dualLeg.oilHeldCount, currentSnapshot.dualLeg.oilHeldCount, 1,
         (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
-      addDelta('原油累计盈亏', baseline.dualLeg.oilPnlNetUsd, currentSnapshot.dualLeg.oilPnlNetUsd, 20,
-        (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
+      const dualLegRaw = isObj(collected.payload.strategies.dualLeg) ? collected.payload.strategies.dualLeg : null;
+      evaluateOilPnlDelta(baseline.dualLeg, currentSnapshot.dualLeg, dualLegRaw, metricChanges, comparisonNotes);
       addDelta('海力士持仓数', baseline.dualLeg.hynixHeldCount, currentSnapshot.dualLeg.hynixHeldCount, 1,
         (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
       addDelta('金油持仓数', baseline.dualLeg.goldoilHeldCount, currentSnapshot.dualLeg.goldoilHeldCount, 1,
@@ -771,10 +965,14 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
         (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
       addDelta('期权净 Delta', baseline.options.delta, currentSnapshot.options.delta, 0.15,
         (p, c, d) => `${p.toFixed(3)} → ${c.toFixed(3)} (${fmtSigned(d, 3)})`);
-      addDelta('BTC DVOL', baseline.options.btcDvol, currentSnapshot.options.btcDvol, 3,
-        (p, c, d) => `${p.toFixed(1)}% → ${c.toFixed(1)}% (${fmtSigned(d, 1)} pts)`);
-      addDelta('ETH DVOL', baseline.options.ethDvol, currentSnapshot.options.ethDvol, 3,
-        (p, c, d) => `${p.toFixed(1)}% → ${c.toFixed(1)}% (${fmtSigned(d, 1)} pts)`);
+      if (!isIvExplicitlyStale(baseline.options.btcIvQuality) && !isIvExplicitlyStale(currentSnapshot.options.btcIvQuality)) {
+        addDelta('BTC DVOL', baseline.options.btcDvol, currentSnapshot.options.btcDvol, 3,
+          (p, c, d) => `${p.toFixed(1)}% → ${c.toFixed(1)}% (${fmtSigned(d, 1)} pts)`);
+      }
+      if (!isIvExplicitlyStale(baseline.options.ethIvQuality) && !isIvExplicitlyStale(currentSnapshot.options.ethIvQuality)) {
+        addDelta('ETH DVOL', baseline.options.ethDvol, currentSnapshot.options.ethDvol, 3,
+          (p, c, d) => `${p.toFixed(1)}% → ${c.toFixed(1)}% (${fmtSigned(d, 1)} pts)`);
+      }
     }
     if (baseline.dex && currentSnapshot.dex) {
       addDelta('DEX 实盘持仓', baseline.dex.livePositionCount, currentSnapshot.dex.livePositionCount, 1,
@@ -875,13 +1073,17 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
     }
   }
   if (currentSnapshot.options) {
-    const btcPct = currentSnapshot.options.btcIvPct365;
-    if (btcPct !== null && (btcPct <= 15 || btcPct >= 85)) {
-      opportunitySignals.push(`BTC DVOL ${currentSnapshot.options.btcDvol?.toFixed(1) ?? '--'}% 处于 365D ${btcPct <= 15 ? '低波' : '高波'}极值（${btcPct.toFixed(0)}% 分位）`);
-    }
-    const ethPct = currentSnapshot.options.ethIvPct365;
-    if (ethPct !== null && (ethPct <= 15 || ethPct >= 85)) {
-      opportunitySignals.push(`ETH DVOL ${currentSnapshot.options.ethDvol?.toFixed(1) ?? '--'}% 处于 365D ${ethPct <= 15 ? '低波' : '高波'}极值（${ethPct.toFixed(0)}% 分位）`);
+    for (const [label, dvol, pct, quality] of [
+      ['BTC', currentSnapshot.options.btcDvol, currentSnapshot.options.btcIvPct365, currentSnapshot.options.btcIvQuality],
+      ['ETH', currentSnapshot.options.ethDvol, currentSnapshot.options.ethIvPct365, currentSnapshot.options.ethIvQuality],
+    ] as const) {
+      if (pct !== null && (pct <= 15 || pct >= 85)) {
+        if (quality?.validForExtreme365 === true) {
+          opportunitySignals.push(`${label} DVOL ${dvol?.toFixed(1) ?? '--'}% 处于 365D ${pct <= 15 ? '低波' : '高波'}极值（${pct.toFixed(0)}% 分位）`);
+        } else {
+          limitedSignals.push(`${label} DVOL 365D 分位（${pct.toFixed(0)}%）暂不作为 365D 极值机会：${quality?.invalidReason ?? '缺少完整度或时效证据'}`);
+        }
+      }
     }
   }
   if (currentSnapshot.market?.varTopFundingGapApr !== null && currentSnapshot.market?.varTopFundingGapApr !== undefined && currentSnapshot.market.varTopFundingGapApr >= 0.25) {
@@ -1007,7 +1209,9 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
     baselineDate: baseline?.reportDate ?? null,
     currentSnapshot,
     metricChanges,
+    comparisonNotes,
     opportunitySignals,
+    limitedSignals,
     newIssues,
     worsenedIssues,
     resolvedIssues,
@@ -1071,9 +1275,21 @@ export function formatDailyDeltaForPrompt(delta: DailyDeltaReport): string[] {
   } else if (delta.baselineDate) {
     lines.push('【显著指标与盈亏变动】: 仅在有可比读数的范围内未发现显著变化。');
   }
+  if (delta.comparisonNotes.length > 0) {
+    lines.push('【跨日对比口径降级说明（禁止自行用滚动窗口差值推算盈亏）】:');
+    for (const note of delta.comparisonNotes) {
+      lines.push(`- ${note}`);
+    }
+  }
   if (delta.opportunitySignals.length > 0) {
     lines.push('【临近交易窗口/极值信号】:');
     for (const sig of delta.opportunitySignals) {
+      lines.push(`- ${sig}`);
+    }
+  }
+  if (delta.limitedSignals.length > 0) {
+    lines.push('【受限/不满足条件的极值读数（样本不足或缓存已过期，严禁写入 opportunities）】:');
+    for (const sig of delta.limitedSignals) {
       lines.push(`- ${sig}`);
     }
   }

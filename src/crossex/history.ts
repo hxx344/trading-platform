@@ -922,9 +922,11 @@ export function analyzeCrossExHistory(
       groups.set(key, group);
       continue;
     }
-    // A stripped order in a maker window lacks both the original reference and
-    // the TIF needed to tell a partial maker/IOC from a time-matched FOK.
-    if (leg.incomplete || (hasMaker && !leg.text && !tif)) {
+    // Linking a trade by exchange order ID cannot restore a missing batch ID.
+    // A previous maker job can also be outside the current history window.
+    const ambiguous = !leg.text && !tif && (hasMaker || ordersTruncated ||
+      (leg.orderId && orderFills.get(leg.orderId)?.some(fill => fill.role === 'MAKER')));
+    if (leg.incomplete || ambiguous) {
       unmatched.push(toPublicLeg(leg, leg.reason ?? 'unpaired'));
       continue;
     }

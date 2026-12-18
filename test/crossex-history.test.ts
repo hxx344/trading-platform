@@ -67,6 +67,22 @@ test('POC 按同批多笔 IOC 汇总，模式、原号、回报或终态缺失�
   assert.equal(analyzeCrossExHistory([maker, gate, first, second].map((o, i) => ({ ...o, id: String(i) })), []).pairs.length, 0);
 });
 
+test('切回 FOK 后，关联了交易所订单号的无原号挂单或截断记录也不能计入配对成本', () => {
+  const gate = makeOrder({ id: '23', venue: 'GATE', side: 'BUY', text: '' });
+  const short = makeOrder({ id: '24', venue: 'BINANCE', side: 'SELL', price: '10.5', at: T0 + 100,
+    text: 'koru-f1501893-0123-4abc-8020-fedcba987655' });
+  const trade = makeTrade({ id: '123', orderId: gate.id, venue: 'GATE', side: 'BUY', role: 'MAKER' });
+  for (const truncated of [false, true]) {
+    const result = analyzeCrossExHistory([gate, short], [truncated ? { ...trade, role: 'TAKER' } : trade],
+      { makerJob: false, ordersTruncated: truncated });
+    assert.equal(result.pairs.length, 0);
+    assert.equal(result.summary.unmatchedCount, 2);
+    assert.equal(result.summary.pairedQty, '0');
+  }
+  const known = { ...gate, text: 'koru-f1501893-0123-4abc-8020-fedcba987654' };
+  assert.equal(analyzeCrossExHistory([known, short], [], { ordersTruncated: true }).pairs[0]?.mode, 'fok');
+});
+
 test('RPI 撤余后按已成数量汇总同批多张 IOC，逐笔去重、缺行回退委托，返佣与价差只计一次', () => {
   const { gate, first, second } = rpiBatch();
   const fills = [

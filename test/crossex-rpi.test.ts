@@ -227,6 +227,106 @@ for (const wait of ['idle', 'tracking', 'tracking-private']) {
   });
 }
 
+for (const kind of ['account-first', 'trade-only', 'superseded', 'external']) {
+  test('慢行情期间核实本单新成交，保留在途账户拦截 ' + kind, async t => {
+    const f = await fixture(t), x = f.flags;
+    await f.start({ mode: 'maker' });
+    const start = x.now;
+    let releaseAccount!: () => void, releaseMarket!: () => void;
+    const account = new Promise<void>(resolve => { releaseAccount = resolve; });
+    const market = new Promise<void>(resolve => { releaseMarket = resolve; });
+    const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+    const lookups: string[] = [], quotes: string[] = [];
+    let tracking = false, held = false;
+    const cumulative = () => {
+      const o = f.maker();
+      x.notify({ user_id: '42', order_id: o.id, executed_qty: o.filled, update_time: String(o.at) }, false);
+    };
+    x.placing = o => { if (kind === 'trade-only' && o.venue === 'GATE') f.fill(o, '6'); };
+    x.onAccount = async () => {
+      if (held || x.now - start < 1000) return;
+      held = true;
+      if (kind === 'external' || kind === 'superseded') await account;
+      if (kind === 'external') {
+        f.a.positions.OKX = '1';
+        x.onAccount = () => { f.a.positions.OKX = '0'; };
+      }
+    };
+    x.onRead = async () => {
+      if (!f.orders.length) return;
+      if (!tracking) {
+        tracking = true;
+        const o = f.maker();
+        f.fill(o, kind === 'trade-only' ? '10' : '2');
+        if (kind === 'trade-only') {
+          const event = { user_id: '42', order_id: o.id, transaction_id: '8', qty: '4', price: o.price, create_time: String(o.at) };
+          x.notify(event, true);
+          x.notify(event, true);
+        } else if (kind !== 'account-first') cumulative();
+      }
+      await market;
+    };
+    x.report = o => { if (tracking && o.venue === 'GATE') lookups.push(o.filled); return o; };
+    x.onShort = async q => { if (tracking) quotes.push(q.venue); return q; };
+    const tick = f.tick();
+    try {
+      await turn();
+      if (kind === 'account-first') cumulative();
+      if (kind === 'superseded' || kind === 'external') {
+        assert.deepEqual(lookups, ['2']);
+        assert.equal(f.orders.length, 1);
+        if (kind === 'superseded') { f.fill(f.maker(), '4'); cumulative(); }
+        releaseAccount();
+      }
+      await turn();
+      assert.equal(quotes[0], 'BINANCE');
+      const iocs = f.orders.filter(o => o.tif === 'IOC').map(o => o.qty);
+      if (kind === 'external') {
+        assert.deepEqual(iocs, []);
+        assert.deepEqual(f.canceled, ['1']);
+        assert.equal((await f.state()).job!.status, 'review');
+      } else {
+        assert.deepEqual(f.canceled, []);
+        if (kind === 'superseded') assert.deepEqual(lookups, ['2', '4']);
+        assert.deepEqual(iocs, kind === 'trade-only' ? ['6', '4'] : [kind === 'account-first' ? '2' : '4']);
+        if (kind === 'trade-only') assert.equal((await f.state()).job!.status, 'completed');
+      }
+    } finally {
+      releaseAccount();
+      if ((await f.state()).job!.status === 'running') await f.control('stop');
+      releaseMarket();
+      await tick;
+    }
+  });
+}
+
+test('预取在途超过剩余时限时立即重新询价，迟到的首个请求不能再对冲', async t => {
+  const f = await fixture(t), x = f.flags;
+  await f.start({ mode: 'maker' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let release!: () => void, reads = 0;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  x.onShort = async q => { if (++reads === 1) await delayed; return q; };
+  x.placing = o => {
+    if (o.venue !== 'GATE') return;
+    f.fill(o, '10');
+    x.notify({ user_id: '42', text: o.text, order_id: o.id, executed_qty: '10', update_time: String(o.at) }, false);
+    x.now += 1980; // 20 ms left in the prefetch budget.
+  };
+  const tick = f.tick();
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(reads, 1);
+    x.now += 20;
+    t.mock.timers.tick(20);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(reads, 2);
+    assert.deepEqual(f.orders.map(o => o.tif), ['POC', 'IOC']);
+  } finally { release(); await tick; }
+  assert.equal((await tick).job!.status, 'completed');
+  assert.equal(f.orders.length, 2);
+});
+
 for (const kind of ['failed', 'old', 'advanced', 'risk']) {
   test('Binance 预取报价仅用于本次已核实增量，失效重读，账户异常禁发 ' + kind, async t => {
     const f = await fixture(t);
@@ -564,6 +664,26 @@ test('停止后撤单受理但仍有成交，核实即对冲一次，重启结�
   assert.equal(stopped.job!.status, 'stopped');
   await assert.rejects(f.control('resume', { uid: '42', remaining: '8', revision: stopped.revision, mode: 'rpi' }), /不能执行/);
   assert.equal(f.orders.length, 2);
+});
+
+test('撤单仅受理期间的新逐笔按原单核实后立即对冲，不等待撤单重试', async t => {
+  const f = await fixture(t), x = f.flags;
+  await f.start({ mode: 'maker' });
+  x.ackOnly = true;
+  const order: string[] = [];
+  x.onSleep = async () => { await f.control('stop'); };
+  x.onCancel = () => {
+    order.push('cancel');
+    if (f.canceled.length > 1) { x.ackOnly = false; return; }
+    const o = f.maker();
+    f.fill(o, '2');
+    x.notify({ user_id: '42', order_id: o.id, transaction_id: '7', qty: '2', price: o.price, create_time: String(o.at) }, true);
+  };
+  x.placing = o => { if (o.tif === 'IOC') order.push('IOC ' + o.qty); };
+  const s = await f.tick();
+  assert.deepEqual(order, ['cancel', 'IOC 2', 'cancel']);
+  assert.equal(s.job!.status, 'stopped');
+  assert.equal(s.job!.done, '2');
 });
 
 test('第三次撤单才有成交，末笔只对冲一次，IOC 未足不追单', async t => {

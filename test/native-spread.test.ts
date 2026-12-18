@@ -1064,6 +1064,42 @@ for (const [field, lag, code, reason] of [
   }));
 }
 
+test('Var 双腿报价过期时不发送、期限内重新取价，恢复后照常发送，到期仍过期才结束', t => variationalPairFixture(async (h, variational) => {
+  const quote = h.binance.quote.bind(h.binance);
+  let lag = DEFAULT_BUDGETS.sendQuoteMaxAgeMs + 1_681;
+  t.mock.method(h.binance, 'quote', async (...args: Parameters<typeof quote>) => {
+    const book = await quote(...args);
+    return { ...book, sourceTime: book.sourceTime! - lag };
+  });
+  for (const recover of [true, false]) {
+    lag = 0;
+    const plan = await h.ex.nativePreview(mixedPairTicket, SESSION);
+    lag = DEFAULT_BUDGETS.sendQuoteMaxAgeMs + 1_681;
+    const { job } = h.ex.confirm(confirm(plan.id), SESSION);
+    const places = variational.calls.place, cexPlaces = h.binance.calls.place;
+    await h.ex.tickJobs();
+    const waiting = h.ex.jobView(job.id);
+    assert.notEqual(waiting.status, 'failed');
+    assert.match(waiting.reason ?? '', /盘口已过期/);
+    assert.deepEqual([h.binance.calls.place - cexPlaces, variational.calls.place - places], [0, 0]);
+    if (recover) {
+      lag = 0;
+      for (let i = 0; i < 5 && variational.calls.place === places; i++) await h.ex.tickJobs();
+      assert.equal(variational.calls.place - places, 1);
+      for (let i = 0; i < 10 && h.ex.jobView(job.id).status !== 'completed'; i++) await h.ex.tickJobs();
+      assert.equal(h.ex.jobView(job.id).status, 'completed');
+    } else {
+      h.advance(job.deadlineAt - h.clock.now);
+      await h.ex.tickJobs();
+      const ended = h.ex.jobView(job.id);
+      assert.equal(ended.status, 'failed');
+      assert.equal(ended.endCode, 'native_pre_send');
+      assert.match(ended.reason ?? '', /任务已超过最长执行时间，未发送/);
+      assert.deepEqual([h.binance.calls.place - cexPlaces, variational.calls.place - places], [0, 0]);
+    }
+  }
+}));
+
 test('Var 双腿报价等待账户时到达任务期限则结束且不再询价或下单', t => variationalPairFixture(async (h, variational) => {
   const plan = await h.ex.nativePreview(mixedPairTicket, SESSION);
   const { job } = h.ex.confirm(confirm(plan.id), SESSION);

@@ -1573,7 +1573,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     })();
     const at = now();
     if (hasVar) checkDeadline();
-    // A stale or broken book is a refusal; only two fresh books read too far apart are retried, like a failed read.
+    // A stale or broken book is a refusal; two fresh books read too far apart (and stale Variational RFQs) are retried, like a failed read.
     for (const { quote } of checks) checkBook(quote, at, budgets.sendQuoteMaxAgeMs);
     if (!sameQuoteWindow(checks.map(check => check.quote), budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒${quoteWindowDetail(checks.map(check => check.quote))}，暂不发送`, 409);
     // This job's own orders may still show in a snapshot read just after they ended.
@@ -2228,7 +2228,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       catch (error) {
         if (error instanceof WriterLostError) throw error;
         const reason = error instanceof Error ? error.message.slice(0, 200) : '发送前检查失败';
-        const retry = error instanceof ContractError && ['venue_read_failed', 'quote_window', 'four_leg_peer'].includes(error.code);
+        // Variational RFQ stamps lag on quiet RWA books; nothing was sent, so sample again until the deadline.
+        const retry = error instanceof ContractError && (['venue_read_failed', 'quote_window', 'four_leg_peer'].includes(error.code)
+          || (error.code === 'quote_stale' && job.legs.some(leg => leg.venue === 'variational')));
         if (retry && now() < job.deadlineAt) { write(() => { const current = readJob(job.id); if (current.reason !== reason) { current.reason = reason; saveJob(current); } }); return; }
         const code = error instanceof ContractError ? error.code : null;
         const endCode = code === 'price_moved' ? code : code ? pairs[marketOfJob(job)].orders?.leadEndCode(code) : undefined;

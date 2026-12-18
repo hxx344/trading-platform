@@ -9,7 +9,7 @@ const IDENTITY_FIELDS = ['exchange', 'symbol', 'base', 'rawBase', 'quoteCurrency
 export const perpetualMetricsIdentity = market => JSON.stringify(['market-metrics-v1', ...IDENTITY_FIELDS.map(field => market[field] ?? null)]);
 const hostOf = exchange => exchange === 'entropy' ? 'hyperliquid' : exchange;
 const FAILURE_RETRY_MAX_MS = 300_000, RATE_LIMIT_MAX_MS = 900_000, UNSUPPORTED_RETRY_MS = 3_600_000, MAX_READS_PER_TURN = 30;
-const invalid = () => Object.assign(Error('合约指标请求必须包含至多 30 个有效的当前合约组合'), { status: 400 });
+const invalid = () => Object.assign(Error('合约指标请求必须包含至多 30 个有效的当前合约组合或单腿合约'), { status: 400 });
 const emptyMetric = () => ({ value: null, currency: null, observedAt: null, source: '', error: '' });
 const empty = market => ({ key: keyOf(market), exchange: market.exchange, symbol: market.symbol, identity: perpetualMetricsIdentity(market), status: 'pending', fetchedAt: null, volume24h: emptyMetric(), openInterest: emptyMetric(), error: '' });
 const nonnegative = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -169,18 +169,35 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
     async stop() { running = false; clearInterval(timer); for (const entry of cache.values()) entry.controller?.abort(); reader.stop?.(); await Promise.allSettled([...jobs]); for (const entry of cache.values()) flush(entry, true); },
     collect,
     read(input) {
-      if (!input || !Array.isArray(input.pairs) || input.pairs.length > 30) throw invalid();
+      if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid();
+      const hasPairs = Object.hasOwn(input, 'pairs') && input.pairs !== undefined;
+      const hasLegs = Object.hasOwn(input, 'legs') && input.legs !== undefined;
+      if (hasPairs === hasLegs) throw invalid();
       const quotes = new Map((getSnapshot()?.quotes ?? []).map(quote => [keyOf(quote), quote])), requested = new Map();
-      for (const pair of input.pairs) {
-        if (!pair || typeof pair.base !== 'string' || !pair.base || pair.base.length > 100 || typeof pair.longKey !== 'string' || pair.longKey.length > 200 || typeof pair.shortKey !== 'string' || pair.shortKey.length > 200) throw invalid();
-        const long = quotes.get(pair.longKey), short = quotes.get(pair.shortKey);
-        if (!long || !short || long.exchange === short.exchange || long.base !== pair.base || short.base !== pair.base || long.comparable === false || short.comparable === false) throw invalid();
-        for (const quote of [long, short]) {
-          const catalog = getMarket(quote.exchange, quote.symbol);
-          if (!catalog || ['exchange', 'symbol', 'base', 'quoteCurrency'].some(field => catalog[field] !== quote[field])) throw invalid();
-          if (IDENTITY_FIELDS.some(field => Object.hasOwn(quote, field) && Object.hasOwn(catalog, field) && quote[field] !== catalog[field])) throw invalid();
-          if (catalog.comparable === false || (catalog.delistingAt && catalog.delistingAt <= clock())) throw invalid();
-          const market = { ...catalog }; requested.set(keyOf(market), market);
+      const registerQuote = quote => {
+        const catalog = getMarket(quote.exchange, quote.symbol);
+        if (!catalog || ['exchange', 'symbol', 'base', 'quoteCurrency'].some(field => catalog[field] !== quote[field])) throw invalid();
+        if (IDENTITY_FIELDS.some(field => Object.hasOwn(quote, field) && Object.hasOwn(catalog, field) && quote[field] !== catalog[field])) throw invalid();
+        if (catalog.comparable === false || (catalog.delistingAt && catalog.delistingAt <= clock())) throw invalid();
+        const market = { ...catalog };
+        requested.set(keyOf(market), market);
+      };
+      if (hasPairs) {
+        if (!Array.isArray(input.pairs) || input.pairs.length > 30) throw invalid();
+        for (const pair of input.pairs) {
+          if (!pair || typeof pair.base !== 'string' || !pair.base || pair.base.length > 100 || typeof pair.longKey !== 'string' || pair.longKey.length > 200 || typeof pair.shortKey !== 'string' || pair.shortKey.length > 200) throw invalid();
+          const long = quotes.get(pair.longKey), short = quotes.get(pair.shortKey);
+          if (!long || !short || long.exchange === short.exchange || long.base !== pair.base || short.base !== pair.base || long.comparable === false || short.comparable === false) throw invalid();
+          registerQuote(long);
+          registerQuote(short);
+        }
+      } else {
+        if (!Array.isArray(input.legs) || input.legs.length > 30) throw invalid();
+        for (const item of input.legs) {
+          if (!item || typeof item.base !== 'string' || !item.base || item.base.length > 100 || typeof item.key !== 'string' || !item.key || item.key.length > 200) throw invalid();
+          const quote = quotes.get(item.key);
+          if (!quote || quote.base !== item.base || quote.comparable === false) throw invalid();
+          registerQuote(quote);
         }
       }
       initialize();

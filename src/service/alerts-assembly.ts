@@ -91,7 +91,7 @@ export function readExecutorEventRows(db: DatabaseSync, after: number, limit: nu
 export interface MonitorRobot {
   readonly name: string;
   readonly secret: FeishuSecret;
-  queue(text: string, card?: FeishuCard, category?: AlertCategory): boolean;
+  queue(text: string, card?: FeishuCard, category?: AlertCategory, onceKeys?: readonly string[]): boolean;
   sendTextTest(text: string): Promise<void>;
   sendDirectTest(text: string, card?: FeishuCard): Promise<void>;
 }
@@ -219,7 +219,7 @@ export function createAlertInfra(input: AlertInfraInput) {
   const buildMonitorRobot = (secret: FeishuSecret, name: string, target: Notifier): MonitorRobot => ({
     name,
     secret,
-    queue: (text, card, category) => target.enqueue(text, { card, category }).accepted,
+    queue: (text, card, category, onceKeys) => target.enqueue(text, { card, category, ...(onceKeys?.length ? { onceKeys } : {}) }).accepted,
     sendTextTest: text => sendFeishu(
       secret,
       buildTextAlertPayload(text, Date.now(), { redact: redactDiagnostic }),

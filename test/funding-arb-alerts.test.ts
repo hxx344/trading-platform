@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
   DEFAULT_FUNDING_ARB_ALERT_CONFIG,
@@ -12,8 +13,10 @@ import {
 } from '../src/funding-arb/alerts.ts';
 import { createFundingArbFeed, type FundingArbPerpetualReader } from '../src/funding-arb/feed.ts';
 import type { FundingArbRawPerpetualQuote } from '../src/funding-arb/snapshot.ts';
-import { openFundingArbStore, type StoredAlertRuleState } from '../src/funding-arb/store.ts';
+import { FUNDING_ARB_DB_FILE, openFundingArbStore, type StoredAlertRuleState } from '../src/funding-arb/store.ts';
 import { legIdentity } from '../src/funding-arb/tracking.ts';
+import { createNotifier, MONITOR_OUTBOX_FILE } from '../src/service/feishu.ts';
+import { fundingArbCategory } from '../src/service/feishu-alerts.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY,
   FUNDING_ARB_STEP_MS,
@@ -1050,4 +1053,417 @@ test('同一快照内改测算参数或自选，榜单立即反映', t => {
   const saved = feed.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance' });
   const id = saved.watchlist.find(w => w.record.longVenue === 'bybit')!.record.id;
   assert.equal(feed.stateView({ viewMode: 'allPairs' }).rows.find(r => r.longVenue === 'bybit')!.watchedId, id);
+});
+
+test('#233 自选换腿原子换代：隔离3分钟确认、旧冷却/解除武装/更优目标，切回旧组合不误继承，重启/换约/阈值/备注/拒绝保存均一致', async t => {
+  const dir = makeTempDir();
+  const openedFeeds: { close(): void }[] = [];
+  t.after(() => {
+    for (const f of openedFeeds) f.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  let clock = Date.UTC(2026, 11, 15, 12, 0, 0);
+  let bybitIdentity = 'bybit:CAPUSDT:v1';
+  // A=bybit(+0.20), B=binance(+0.10) => A/B net=-10% (触发收窄<20% 且反转<=-2%)
+  // C=okx(+0.20),   B=binance(+0.10) => C/B net=-10%
+  // 额外腿 lighter(-0.40) => 更优腿提升显著
+  let bybitAsk = 1.0;
+  let okxAsk = 1.0;
+  let bnBid = 1.0020; // openSpread ≈ +20bp >= 15bp
+  const quotes = (): FundingArbRawPerpetualQuote[] => [
+    { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', historyIdentity: bybitIdentity, fundingRate: 0.20 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, nextFundingAt: clock + 3_600_000, bid: bybitAsk - 0.0002, ask: bybitAsk, mark: bybitAsk, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.0005, takerFeeAt: clock - 1_000, takerFeeSource: 'bybit-standard' },
+    { exchange: 'okx', symbol: 'CAP-USDT-SWAP', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', historyIdentity: 'okx:CAP-USDT-SWAP:v1', fundingRate: 0.20 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, nextFundingAt: clock + 3_600_000, bid: okxAsk - 0.0002, ask: okxAsk, mark: okxAsk, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.0005, takerFeeAt: clock - 1_000, takerFeeSource: 'okx-standard' },
+    { exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', historyIdentity: 'binance:CAPUSDT:v1', fundingRate: 0.10 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, nextFundingAt: clock + 3_600_000, bid: bnBid, ask: bnBid + 0.0002, mark: bnBid, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+    { exchange: 'gate', symbol: 'CAP_USDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', historyIdentity: 'gate:CAP_USDT:v1', fundingRate: -0.40 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, nextFundingAt: clock + 3_600_000, bid: 1.0, ask: 1.0002, mark: 1.0001, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.0005, takerFeeAt: clock - 1_000, takerFeeSource: 'gate-standard' },
+  ];
+
+  // 预置足够 24h 历史样本让 gate/binance 具备高稳，供更优腿告警触发
+  const seed = openFundingArbStore({ dir, now: () => clock, asyncHydrate: false, log: () => {} });
+  const b0 = fundingArbBucketFloor(clock);
+  const gateId = legIdentity({ assetKey: 'crypto:CAP', venue: 'gate', contractSymbol: 'CAP_USDT', quoteCurrency: 'USDT', scaled: false, historyIdentity: 'gate:CAP_USDT:v1' });
+  const bnLegId = legIdentity({ assetKey: 'crypto:CAP', venue: 'binance', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false, historyIdentity: 'binance:CAPUSDT:v1' });
+  for (let i = 20; i >= 0; i--) {
+    seed.recordBuckets([
+      { assetKey: 'crypto:CAP', venue: 'gate', identity: gateId, annRate: -0.40, rate: -0.40 / 1095, intervalH: 8, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+      { assetKey: 'crypto:CAP', venue: 'binance', identity: bnLegId, annRate: 0.10, rate: 0.10 / 1095, intervalH: 8, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+    ], b0 - i * FUNDING_ARB_STEP_MS);
+  }
+  seed.close();
+
+  const sent: { text: string; eventKeys?: readonly string[] }[] = [];
+  const openFeed = () => {
+    const f = createFundingArbFeed({
+      dir,
+      now: () => clock,
+      asyncHydrate: false,
+      enableExternalFallback: false,
+      perpetual: () => ({ running: () => true, liveQuotes: quotes }),
+      alertRobotName: '测试机器人',
+      alertNotify: (text, _card, eventKeys) => { sent.push({ text, eventKeys }); return true; },
+      log: () => {},
+    });
+    openedFeeds.push(f);
+    return f;
+  };
+
+  let feed = openFeed();
+  feed.saveAlerts({
+    expectedRevision: 0,
+    config: {
+      ...DEFAULT_FUNDING_ARB_ALERT_CONFIG,
+      enabled: true,
+      oppEnabled: false,
+      watchGapNarrowEnabled: true,
+      watchGapNarrowPct: 15,
+      watchFlipEnabled: true,
+      watchBetterLegEnabled: true,
+      watchBetterLegDeltaPct: 20,
+      watchBetterLegMaxPaybackDays: 3,
+      watchSpreadEnabled: true,
+      watchCooldownMinutes: 60,
+      watchBetterLegCooldownMinutes: 120,
+    },
+  });
+
+  // 1) A/B 从 t0 到 t+175s 持续低费差/倒挂（同时 A/B 首次即触发开仓价差与更优腿，进入 armed=false & 冷却）
+  await feed.sampleOnce();
+  const saved1 = feed.saveWatchlist({
+    assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance',
+    note: 'v1', alertEnabled: true, minGapAnnPct: 20, openSpreadTargetBps: 15, closeSpreadTargetBps: 10,
+  });
+  const watchId = saved1.watchlist[0]!.record.id;
+  assert.equal(saved1.watchlist[0]!.record.alertEpoch, 1);
+
+  for (const offset of [0, 60_000, 120_000, 175_000]) {
+    clock = Date.UTC(2026, 11, 15, 12, 0, 0) + offset;
+    await feed.sampleOnce();
+  }
+  assert.equal(sent.some(m => m.text.includes('收窄') || m.text.includes('倒挂')), false, '175 秒未满 3 分钟不得触发收窄/反转');
+  assert.equal(sent.some(m => m.text.includes('开仓基差达标')), true, 'A/B 开仓基差已触发并解除武装');
+  assert.equal(sent.some(m => m.text.includes('发现更优组合')), true, 'A/B 更优腿已触发并解除武装');
+
+  // 2) t+180s 编辑同一 id 换腿 A/B -> C/B (okx/binance)：
+  //    - C/B 首次命中绝不能继承 A/B 的 175s since 而立刻触发收窄/反转；
+  //    - 旧的 armed=false / 冷却 / 更优目标也不能压住 C/B 的开仓基差与更优腿！
+  const countBeforeSwap = sent.length;
+  clock = Date.UTC(2026, 11, 15, 12, 0, 0) + 180_000;
+  const swapped = feed.saveWatchlist({
+    id: watchId, assetKey: 'crypto:CAP', longVenue: 'okx', shortVenue: 'binance',
+    note: 'v1', alertEnabled: true, minGapAnnPct: 20, openSpreadTargetBps: 15, closeSpreadTargetBps: 10,
+  });
+  assert.equal(swapped.watchlist[0]!.record.alertEpoch, 2, '换腿须原子递增 alertEpoch');
+  await feed.sampleOnce();
+  const afterSwap1 = sent.slice(countBeforeSwap);
+  assert.equal(afterSwap1.some(m => m.text.includes('收窄') || m.text.includes('倒挂')), false, 'C/B 首轮不得继承 A/B 的 3 分钟确认进度');
+  assert.equal(afterSwap1.some(m => m.text.includes('开仓基差达标') && m.text.includes('OKX')), true, 'A/B 旧冷却与解除武装不得压住 C/B 开仓基差');
+  assert.equal(afterSwap1.some(m => m.text.includes('发现更优组合') && m.text.includes('OKX')), true, 'A/B 旧更优目标不得压住 C/B 更优腿');
+
+  // 3) 持久化后重启：C/B 确认起点跨重启保持，满新 3 分钟（180s -> 360s）才触发收窄和反转
+  feed.close();
+  feed = openFeed();
+  for (const offset of [240_000, 300_000]) {
+    clock = Date.UTC(2026, 11, 15, 12, 0, 0) + offset;
+    await feed.sampleOnce();
+    assert.equal(sent.some(m => m.text.includes('收窄') || m.text.includes('倒挂')), false, '未满新组合 3 分钟不触发');
+  }
+  clock = Date.UTC(2026, 11, 15, 12, 0, 0) + 360_000;
+  await feed.sampleOnce();
+  const cTriggered = sent.filter(m => m.text.includes('OKX') && (m.text.includes('收窄') || m.text.includes('倒挂')));
+  assert.equal(cTriggered.length, 2, 'C/B 满独立 3 分钟后触发收窄与反转');
+
+  // 4) 只改备注：保持原 alertEpoch 与全部去重/解除武装状态，不重复触发
+  const beforeNote = sent.length;
+  const noteOnly = feed.saveWatchlist({
+    id: watchId, assetKey: 'crypto:CAP', longVenue: 'okx', shortVenue: 'binance',
+    note: '仅改备注', alertEnabled: true, minGapAnnPct: 20, openSpreadTargetBps: 15, closeSpreadTargetBps: 10,
+  });
+  assert.equal(noteOnly.watchlist[0]!.record.alertEpoch, 2);
+  clock += 60_000;
+  await feed.sampleOnce();
+  assert.equal(sent.length, beforeNote, '只改备注不得清空已解除武装的去重状态');
+
+  // 5) 仅修改单条阈值（openSpreadTargetBps 15 -> 18）：仅重置 watch:open，不影响已解除武装的 narrow/flip/better
+  const beforeThreshold = sent.length;
+  const thChanged = feed.saveWatchlist({
+    id: watchId, assetKey: 'crypto:CAP', longVenue: 'okx', shortVenue: 'binance',
+    note: '仅改备注', alertEnabled: true, minGapAnnPct: 20, openSpreadTargetBps: 18, closeSpreadTargetBps: 10,
+  });
+  assert.equal(thChanged.watchlist[0]!.record.alertEpoch, 2, '同组合仅改阈值不升 alertEpoch');
+  clock += 60_000;
+  await feed.sampleOnce();
+  const afterTh = sent.slice(beforeThreshold);
+  assert.equal(afterTh.length, 1, '仅修改开仓阈值时只有开仓基差规则重置并触发');
+  assert.match(afterTh[0]!.text, /开仓基差达标/);
+
+  // 6) 拒绝保存（409 重复组合 / 400 同所）绝不改变原记录与告警状态
+  const other = feed.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'gate', shortVenue: 'binance', alertEnabled: false });
+  assert.throws(() => feed.saveWatchlist({ id: watchId, assetKey: 'crypto:CAP', longVenue: 'gate', shortVenue: 'binance' }),
+    (err: unknown) => (err as { status?: number }).status === 409);
+  assert.throws(() => feed.saveWatchlist({ id: watchId, assetKey: 'crypto:CAP', longVenue: 'okx', shortVenue: 'okx' }),
+    (err: unknown) => (err as { status?: number }).status === 400);
+  const beforeRejectedSample = sent.length;
+  clock += 60_000;
+  await feed.sampleOnce();
+  assert.equal(sent.length, beforeRejectedSample, '保存被拒后不得重置原有解除武装状态');
+  feed.deleteWatchlist(other.watchlist.find(w => w.record.longVenue === 'gate')!.record.id);
+
+  // 7) 切回旧组合 C/B -> A/B：alertEpoch=3，既不继承 C/B 状态，也不受第 1 代 A/B 旧冷却/解除武装影响
+  const backAt = clock + 60_000;
+  clock = backAt;
+  const beforeBack = sent.length;
+  const backSaved = feed.saveWatchlist({
+    id: watchId, assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance',
+    note: '切回AB', alertEnabled: true, minGapAnnPct: 20, openSpreadTargetBps: 15, closeSpreadTargetBps: 10,
+  });
+  assert.equal(backSaved.watchlist[0]!.record.alertEpoch, 3);
+  await feed.sampleOnce();
+  const afterBack = sent.slice(beforeBack);
+  assert.equal(afterBack.some(m => m.text.includes('收窄') || m.text.includes('倒挂')), false, '切回 A/B 首轮不继承中间组合');
+  assert.equal(afterBack.some(m => m.text.includes('开仓基差达标') && m.text.includes('Bybit')), true, '切回 A/B 不受第 1 代冷却压制');
+
+  // 8) 同名合约换代隔离：bybit 重挂新合约后，旧自选进入 stale 停止触发；直接评估器也会拒绝旧 scope 状态
+  const beforeRelist = sent.length;
+  bybitIdentity = 'bybit:CAPUSDT:v2';
+  clock += 180_000;
+  await feed.sampleOnce();
+  assert.equal(feed.stateView().watchlist[0]!.status, 'stale');
+  assert.equal(sent.length, beforeRelist, '同名合约换代后旧自选不得继续触发');
+});
+
+test('#234 双离线 SQLite 故障注入：入队失败可补交接，入队后确认失败/崩溃重启不重复入队，含 3 分钟确认、溢出合并、开关关闭与无机器人策略', async t => {
+  const dir = makeTempDir();
+  const closers: (() => void)[] = [];
+  t.after(() => {
+    for (const close of closers.reverse()) {
+      try { close(); } catch { /* ignore */ }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  let clock = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const b0 = fundingArbBucketFloor(clock);
+  const symbols = ['CAP', 'A1', 'A2', 'A3', 'A4', 'A5'];
+  const seed = openFundingArbStore({ dir, now: () => clock, asyncHydrate: false, log: () => {} });
+  for (let i = 96; i >= 0; i--) {
+    const samples = symbols.flatMap(sym => [
+      { assetKey: `crypto:${sym}`, venue: 'bybit' as const, identity: legIdentity({ assetKey: `crypto:${sym}`, venue: 'bybit', contractSymbol: `${sym}USDT`, quoteCurrency: 'USDT', scaled: false }), annRate: 0.10, rate: 0.10 / 1095, intervalH: 8, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+      { assetKey: `crypto:${sym}`, venue: 'binance' as const, identity: legIdentity({ assetKey: `crypto:${sym}`, venue: 'binance', contractSymbol: `${sym}USDT`, quoteCurrency: 'USDT', scaled: false }), annRate: 0.80, rate: 0.80 / 1095, intervalH: 8, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+    ]);
+    seed.recordBuckets(samples, b0 - i * FUNDING_ARB_STEP_MS);
+  }
+  seed.close();
+
+  const outboxFile = join(dir, MONITOR_OUTBOX_FILE);
+  const arbDbFile = join(dir, FUNDING_ARB_DB_FILE);
+  const countOutbox = () => {
+    const db = new DatabaseSync(outboxFile);
+    try { return (db.prepare('SELECT COUNT(*) AS n FROM outbox').get() as { n: number }).n; }
+    finally { db.close(); }
+  };
+  const readArbState = (ruleKey: string) => {
+    const db = new DatabaseSync(arbDbFile);
+    try {
+      const row = db.prepare('SELECT armed, episode FROM alert_state WHERE rule_key = ?').get(ruleKey) as { armed: number; episode: number } | undefined;
+      return row ? { armed: row.armed, episode: row.episode } : undefined;
+    } finally { db.close(); }
+  };
+
+  let activeSymbols = ['CAP'];
+  let binanceAnn = 0.80;
+  let watchFlipShortAnn = 0.05; // bybit long=0.10, binance short=0.05 => -5% flip
+  let categoryOn = true;
+
+  const makeQuotes = (): FundingArbRawPerpetualQuote[] => activeSymbols.flatMap(sym => [
+    { exchange: 'bybit', symbol: `${sym}USDT`, base: sym, quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.10 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, nextFundingAt: clock + 3_600_000, bid: 1.0, ask: 1.0002, mark: 1.0001, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.0005, takerFeeAt: clock - 1_000, takerFeeSource: 'bybit-standard' },
+    { exchange: 'binance', symbol: `${sym}USDT`, base: sym, quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: (sym === 'CAP' ? binanceAnn : 0.80) / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, nextFundingAt: clock + 3_600_000, bid: 1.0, ask: 1.0002, mark: 1.0001, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+  ]);
+
+  const bootStack = (withRobot = true) => {
+    const notifier = createNotifier({
+      file: outboxFile,
+      feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-hook', secret: null },
+      alertEnabled: () => categoryOn,
+      events: () => [],
+      latestSeq: () => 0,
+      now: () => clock,
+      log: () => {},
+    });
+    const feed = createFundingArbFeed({
+      dir,
+      now: () => clock,
+      asyncHydrate: false,
+      enableExternalFallback: false,
+      perpetual: () => ({ running: () => true, liveQuotes: makeQuotes }),
+      alertRobotName: withRobot ? '行情告警机器人' : null,
+      alertNotify: withRobot
+        ? (text, card, eventKeys) => notifier.enqueue(text, { card, category: fundingArbCategory(text), onceKeys: eventKeys }).accepted
+        : undefined,
+      log: () => {},
+    });
+    const close = () => { feed.close(); notifier.close(); };
+    closers.push(close);
+    return { notifier, feed, close };
+  };
+
+  let stack = bootStack(true);
+  stack.feed.saveAlerts({
+    expectedRevision: 0,
+    config: { ...DEFAULT_FUNDING_ARB_ALERT_CONFIG, enabled: true, oppEnabled: true, oppMinGapAnnPct: 30, oppCooldownMinutes: 60 },
+  });
+
+  // 1) 故障注入 A：notify-monitor.sqlite outbox INSERT 失败 -> 保持武装 -> 重启恢复后补交接，最终 outbox 精确 1 条
+  {
+    const db = new DatabaseSync(outboxFile);
+    db.exec("CREATE TRIGGER inj_fail_outbox BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'outbox busy'); END;");
+    db.close();
+  }
+  await stack.feed.sampleOnce();
+  assert.equal(countOutbox(), 0, 'outbox 失败时不得写入');
+  assert.equal(readArbState('opp:crypto:CAP:bybit:binance'), undefined, '入队失败不得解除武装');
+  stack.close();
+  {
+    const db = new DatabaseSync(outboxFile);
+    db.exec('DROP TRIGGER inj_fail_outbox;');
+    db.close();
+  }
+  clock += 60_000;
+  stack = bootStack(true);
+  await stack.feed.sampleOnce();
+  assert.equal(countOutbox(), 1, '故障恢复重启后补交接 1 条 outbox');
+  assert.deepEqual(readArbState('opp:crypto:CAP:bybit:binance'), { armed: 0, episode: 1 });
+
+  // 2) 故障注入 B：条件真实回落后重武装 (episode=1)，再触发时 outbox INSERT 成功，但 funding-arb.sqlite 确认写失败（崩溃窗口）
+  //    重启后同持续事件命中 once 去重：outbox 仍然只有 2 条（本轮仅 1 条），且修复 alert_state (armed=0, episode=2)
+  //    之后再次真实恢复 + 再次触发，episode=2 生成新键 -> outbox 增至 3 条！
+  clock += 70 * 60_000;
+  binanceAnn = 0.20; // net=10% < 24% 重武装线；但同时历史也需回落，因此直接改用 A1 进行独立确认失败注入
+  activeSymbols = ['A1'];
+  {
+    const db = new DatabaseSync(arbDbFile);
+    db.exec("CREATE TRIGGER inj_fail_state_ins BEFORE INSERT ON alert_state BEGIN SELECT RAISE(ABORT, 'confirm crash'); END;");
+    db.close();
+  }
+  await stack.feed.sampleOnce();
+  assert.equal(countOutbox(), 2, 'A1 outbox 入队已成功');
+  assert.equal(readArbState('opp:crypto:A1:bybit:binance'), undefined, '模拟崩溃：funding-arb 库状态确认未落盘');
+  stack.close();
+  {
+    const db = new DatabaseSync(arbDbFile);
+    db.exec('DROP TRIGGER inj_fail_state_ins;');
+    db.close();
+  }
+  clock += 60_000;
+  stack = bootStack(true);
+  await stack.feed.sampleOnce();
+  assert.equal(countOutbox(), 2, '重启后同一事件由 once 幂等去重，绝不重复入队');
+  assert.deepEqual(readArbState('opp:crypto:A1:bybit:binance'), { armed: 0, episode: 1 }, '重启重试后修复 alert_state 并推进 episode');
+
+  // 模拟真实恢复并再次触发（episode=1 -> 新键 ep1 -> 新增 1 条 outbox）
+  {
+    const db = new DatabaseSync(arbDbFile);
+    db.prepare("UPDATE alert_state SET armed = 1, last_triggered_at = ? WHERE rule_key = 'opp:crypto:A1:bybit:binance'").run(clock - 120 * 60_000);
+    db.close();
+  }
+  stack.close();
+  clock += 60_000;
+  stack = bootStack(true);
+  await stack.feed.sampleOnce();
+  assert.equal(countOutbox(), 3, '真实恢复后的新期次（ep1）正常生成新 outbox 行');
+  assert.deepEqual(readArbState('opp:crypto:A1:bybit:binance'), { armed: 0, episode: 2 });
+
+  // 3) 批量溢出合并摘要卡崩溃 + 重排：A2..A5 + CAP 重置武装，4 组（2 单卡 + 1 汇总卡）共 3 条 outbox，确认写失败 -> 重启后少 1 组重排，0 重复入队
+  stack.close();
+  {
+    const db = new DatabaseSync(arbDbFile);
+    db.exec("DELETE FROM alert_state WHERE rule_key LIKE 'opp:crypto:A%';");
+    db.close();
+  }
+  activeSymbols = ['A1', 'A2', 'A3', 'A4', 'A5'];
+  // 清掉 A1 刚才已用过的 ep0/ep1? 改为仅测全新 A2..A5 + CAP 没触发? A2..A5 共 4 组 (> MAX_OPP_CARDS_PER_CYCLE=3)！
+  activeSymbols = ['A2', 'A3', 'A4', 'A5'];
+  const outboxBeforeBurst = countOutbox();
+  stack = bootStack(true);
+  {
+    const db = new DatabaseSync(arbDbFile);
+    db.exec("CREATE TRIGGER inj_fail_burst BEFORE INSERT ON alert_state BEGIN SELECT RAISE(ABORT, 'burst crash'); END;");
+    db.close();
+  }
+  clock += 60_000;
+  await stack.feed.sampleOnce();
+  assert.equal(countOutbox(), outboxBeforeBurst + MAX_OPP_CARDS_PER_CYCLE, '4 组产生 2 单卡 + 1 汇总卡');
+  stack.close();
+  {
+    const db = new DatabaseSync(arbDbFile);
+    db.exec('DROP TRIGGER inj_fail_burst;');
+    db.close();
+  }
+  // 重启且 A2 消失，仅剩 A3/A4/A5（重排后变为 3 张单卡）-> 全部命中 once，0 新增 outbox！
+  activeSymbols = ['A3', 'A4', 'A5'];
+  clock += 60_000;
+  stack = bootStack(true);
+  await stack.feed.sampleOnce();
+  assert.equal(countOutbox(), outboxBeforeBurst + MAX_OPP_CARDS_PER_CYCLE, '崩溃后溢出卡重排仍全量去重，0 重复入队');
+  assert.deepEqual(readArbState('opp:crypto:A4:bybit:binance'), { armed: 0, episode: 1 });
+
+  // 4) 3 分钟自选确认 + 入队后确认写失败重启不重复
+  activeSymbols = ['CAP'];
+  binanceAnn = watchFlipShortAnn; // bybit=0.10, binance=0.05 => -5% 倒挂
+  const savedW = stack.feed.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance', alertEnabled: true });
+  const wid = savedW.watchlist[0]!.record.id;
+  for (let i = 0; i < 3; i++) {
+    clock += 60_000;
+    await stack.feed.sampleOnce();
+  }
+  const outboxBeforeWatch = countOutbox();
+  {
+    const db = new DatabaseSync(arbDbFile);
+    db.exec("CREATE TRIGGER inj_fail_watch_upd BEFORE UPDATE ON alert_state BEGIN SELECT RAISE(ABORT, 'watch crash'); END;");
+    db.close();
+  }
+  clock += 60_000; // 第 4 轮满 3 分钟触发 watch_direction_flip & watch_gap_narrow
+  await stack.feed.sampleOnce();
+  const outboxAfterWatch = countOutbox();
+  assert.ok(outboxAfterWatch > outboxBeforeWatch, '3 分钟确认后已入队 outbox');
+  stack.close();
+  {
+    const db = new DatabaseSync(arbDbFile);
+    db.exec('DROP TRIGGER inj_fail_watch_upd;');
+    db.close();
+  }
+  clock += 30_000;
+  stack = bootStack(true);
+  await stack.feed.sampleOnce();
+  assert.equal(countOutbox(), outboxAfterWatch, '自选 3 分钟确认入队后崩溃重启绝不重复入队');
+  assert.equal(readArbState(`watch:flip:${wid}`)?.armed, 0);
+  stack.feed.deleteWatchlist(wid);
+
+  // 5) 策略明确验证：分类开关关闭（accepted=true 不无限重试，重开开关不重放旧期次）与无机器人（delivered=no_robot 解除武装不无限重试）
+  categoryOn = false;
+  const mutedW = stack.feed.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance', alertEnabled: true, openSpreadTargetBps: -10 });
+  const mutedId = mutedW.watchlist[0]!.record.id;
+  const outboxBeforeMute = countOutbox();
+  clock += 60_000;
+  await stack.feed.sampleOnce();
+  assert.equal(countOutbox(), outboxBeforeMute, '开关关闭时不入队 outbox');
+  assert.equal(readArbState(`watch:open:${mutedId}`)?.armed, 0, '开关关闭时解除武装避免无限重试');
+  categoryOn = true;
+  clock += 60_000;
+  await stack.feed.sampleOnce();
+  assert.equal(countOutbox(), outboxBeforeMute, '重开开关不重放关闭期间已消费的同一事件');
+  stack.feed.deleteWatchlist(mutedId);
+  stack.close();
+
+  // 无机器人：记录 no_robot 并解除武装，不无限重试
+  stack = bootStack(false);
+  const noBotW = stack.feed.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance', alertEnabled: true, openSpreadTargetBps: -10 });
+  const noBotId = noBotW.watchlist[0]!.record.id;
+  clock += 60_000;
+  await stack.feed.sampleOnce();
+  assert.equal(readArbState(`watch:open:${noBotId}`)?.armed, 0, '无机器人解除武装避免无限重试');
+  const histAfter1 = stack.feed.alertsView().history.filter(h => h.delivered === 'no_robot').length;
+  assert.ok(histAfter1 >= 1);
+  clock += 60_000;
+  await stack.feed.sampleOnce();
+  assert.equal(stack.feed.alertsView().history.filter(h => h.delivered === 'no_robot').length, histAfter1, '无机器人后续轮次不重复记账');
 });

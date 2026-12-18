@@ -543,10 +543,11 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
   };
 
   interface InsertOutcome {
-    /** True when either queued to the robot outbox OR intentionally suppressed by switch/quiet/storm/restart policy while a robot exists. */
+    /** True when queued to the robot outbox, deduplicated by onceKey(s), OR intentionally suppressed by switch/quiet/storm/restart policy while a robot exists. */
     accepted: boolean;
     outboxId: number | null;
     suppressed: boolean;
+    deduplicated?: boolean;
   }
 
   /** The queued message's outcome (outbox id is null without a robot or when intentionally suppressed by switch/policy). */
@@ -675,12 +676,40 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
   function notifyCard(text: string, card: FeishuCard, category?: AlertCategory, options?: { bypassPolicy?: boolean; internalNotice?: boolean }): number | null {
     return txWithSideEffects(() => insert(text, now(), null, category, card, options));
   }
-  /** 供带独立冷却/游标的监控模块使用：区分「策略或开关有意抑制（accepted=true）」与「无机器人（accepted=false）」。 */
+  /** 供带独立冷却/游标的监控模块使用：区分「策略/开关有意抑制或幂等键去重（accepted=true）」与「无机器人（accepted=false）」。 */
   function enqueue(
     text: string,
-    options: { card?: FeishuCard; category?: AlertCategory; bypassPolicy?: boolean; internalNotice?: boolean } = {},
+    options: {
+      card?: FeishuCard;
+      category?: AlertCategory;
+      bypassPolicy?: boolean;
+      internalNotice?: boolean;
+      onceKey?: string;
+      onceKeys?: readonly string[];
+    } = {},
   ): InsertOutcome {
-    return txWithSideEffects(() => insertDetailed(text, now(), null, options.category, options.card ?? null, options));
+    return txWithSideEffects(() => {
+      const at = now();
+      const rawKeys = [
+        ...(options.onceKey ? [options.onceKey] : []),
+        ...(options.onceKeys ?? []),
+      ];
+      const keys = [...new Set(rawKeys.map(k => k.trim()).filter(Boolean))];
+      if (keys.length === 0) {
+        return insertDetailed(text, at, null, options.category, options.card ?? null, options);
+      }
+      const seenStmt = stmt('SELECT 1 FROM once WHERE key = ?');
+      const pending = keys.filter(key => !seenStmt.get(key));
+      if (pending.length === 0) {
+        return { accepted: true, outboxId: null, suppressed: false, deduplicated: true };
+      }
+      const outcome = insertDetailed(text, at, null, options.category, options.card ?? null, options);
+      if (outcome.accepted) {
+        const markOnce = stmt('INSERT OR IGNORE INTO once(key, at) VALUES (?, ?)');
+        for (const key of pending) markOnce.run(key, at);
+      }
+      return outcome;
+    });
   }
   function notifyRepeating(key: string, text: string): void {
     const guarded = key.startsWith('chain-arb-deposit:') || key.startsWith('chain-arb:');

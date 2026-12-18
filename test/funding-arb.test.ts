@@ -1561,3 +1561,257 @@ test('多对批量 400 触发隔离时保留同批健康组合的新鲜已结算
   assert.equal(feed.stateView({ search: 'BAD' }).rows[0].settledStatus, 'error');
   assert.equal(feed.stateView({ search: 'CAP' }).rows[0].settledStatus, 'ready');
 });
+
+test('#232 读取时按各字段来源 TTL 重新判龄：5 秒缓存跨 TTL、T-29s→T+32s 盘口失效、Var 双期限、未来时间、同价新时间恢复与 detail await 跨期', async t => {
+  const dir = makeTempDir();
+  const harness = createHarness();
+  let clock = START;
+  let extRequests = 0;
+  let detailAwaitAdvanceMs = 0;
+
+  // 预置 24h 本地采样历史，确保历史统计在实时源过期后依然保留原语义
+  const b0 = fundingArbBucketFloor(clock);
+  const seed = openFundingArbStore({ dir, now: () => clock, asyncHydrate: false, log: () => {} });
+  const bnId = legIdentity({ assetKey: 'crypto:CAP', venue: 'binance', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false });
+  const byId = legIdentity({ assetKey: 'crypto:CAP', venue: 'bybit', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false });
+  for (let i = 20; i >= 0; i--) {
+    seed.recordBuckets([
+      { assetKey: 'crypto:CAP', venue: 'bybit', identity: byId, annRate: 0.10, rate: 0.10 / 1095, intervalH: 8, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5, bid: 1.0, ask: 1.0002, bidAskAt: b0 - i * FUNDING_ARB_STEP_MS },
+      { assetKey: 'crypto:CAP', venue: 'binance', identity: bnId, annRate: 0.80, rate: 0.80 / 1095, intervalH: 8, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5, bid: 1.0, ask: 1.0002, bidAskAt: b0 - i * FUNDING_ARB_STEP_MS },
+    ], b0 - i * FUNDING_ARB_STEP_MS);
+  }
+  seed.close();
+
+  // 可控的内存行情：采样后仅推进时钟，不改变上游源时间戳
+  let bnFundingAt = clock - 299_000;
+  let byFundingAt = clock - 1_000;
+  let bnBidAskAt = clock - 59_000;
+  let byBidAskAt = clock - 59_000;
+  let varFetchedAt = clock - 89_000;
+  let varQuoteAt = clock - 599_000;
+  let ethVarFetchedAt = clock - 1_000;
+  let ethVarQuoteAt = clock - 599_000;
+
+  const perpReader: FundingArbPerpetualReader = {
+    running: () => true,
+    liveQuotes: () => [
+      makeQuote({
+        exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', fundingRate: 0.80 / 1095, fundingIntervalHours: 8,
+        nextFundingAt: START + 4 * HOUR, fundingAt: bnFundingAt, bid: 1.0, ask: 1.0002, mark: 1.0001, bidAskAt: bnBidAskAt, markAt: bnFundingAt,
+      }),
+      makeQuote({
+        exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', fundingRate: 0.10 / 1095, fundingIntervalHours: 8,
+        nextFundingAt: START + 4 * HOUR, fundingAt: byFundingAt, bid: 1.0, ask: 1.0002, mark: 1.0001, bidAskAt: byBidAskAt, markAt: byFundingAt,
+        takerFeeRate: 0.0005, takerFeeAt: START, takerFeeSource: 'bybit-standard',
+      }),
+      makeQuote({
+        exchange: 'bybit', symbol: 'ETHUSDT', base: 'ETH', fundingRate: 0.10 / 1095, fundingIntervalHours: 8,
+        nextFundingAt: START + 4 * HOUR, fundingAt: clock - 1_000, bid: 2000, ask: 2000.4, mark: 2000.2, bidAskAt: clock - 1_000, markAt: clock - 1_000,
+        takerFeeRate: 0.0005, takerFeeAt: START, takerFeeSource: 'bybit-standard',
+      }),
+    ],
+    async fundingHistory() {
+      if (detailAwaitAdvanceMs > 0) clock += detailAwaitAdvanceMs;
+      const a = fundingLeg('bybit', START, 8, 0.10 / 1095, 'CAPUSDT');
+      const b = fundingLeg('binance', START, 8, 0.80 / 1095, 'CAPUSDT');
+      return { schemaVersion: 1, generatedAt: clock, legs: { [a.key]: a, [b.key]: b } };
+    },
+  };
+
+  const feed = createFundingArbFeed({
+    dir,
+    now: () => clock,
+    asyncHydrate: false,
+    perpetual: () => perpReader,
+    varDirectory: () => ({
+      fetchedAt: varFetchedAt,
+      rows: [
+        makeVarDetail({ ticker: 'CAP', symbol: 'CAP', category: 'crypto', fundingAnnualized: 0.05, quoteUpdatedAt: varQuoteAt, nextFundingAt: START + HOUR }, {
+          fetchedAt: varFetchedAt,
+          quotes: {
+            updatedAt: varQuoteAt,
+            base: { bid: '0.9999', ask: '1.0003', spreadBps: 4 },
+            size1k: { bid: '0.9998', ask: '1.00035', spreadBps: 5.5 },
+            size100k: { bid: '0.9993', ask: '1.0009', spreadBps: 16 },
+          },
+        }),
+      ],
+    }),
+    externalFetchImpl: async () => { extRequests++; throw new Error('no external fetch'); },
+    enableExternalFallback: false,
+    log: () => {},
+  });
+
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'ttl-session-tok',
+    moduleHttp: registerModuleHttp([fundingArbHttp({
+      fundingIssues: feed.fundingIssues,
+      retryFunding: feed.retryFunding,
+      state: (q, opts) => feed.stateView(q, opts),
+      detail: (k, opts) => feed.detailView(k, opts),
+      refresh: s => feed.refreshNow(s),
+      saveWatchlist: i => feed.saveWatchlist(i),
+      deleteWatchlist: id => feed.deleteWatchlist(id),
+      alertsView: () => feed.alertsView(),
+      saveAlerts: b => feed.saveAlerts(b),
+      testAlert: () => feed.testAlert(),
+    })]),
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    feed.close();
+    harness.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const login = await fetch(`${base}/login?token=ttl-session-tok`, { redirect: 'manual' });
+  const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+  const getJson = async <T>(path: string): Promise<T> => {
+    const res = await fetch(`${base}${path}`, { headers: { cookie } });
+    assert.equal(res.status, 200, path);
+    return await res.json() as T;
+  };
+
+  await feed.sampleOnce();
+  feed.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance' });
+
+  // 1) 5 秒缓存窗口内推进至恰好等于 TTL（+1000ms：非 Var 资金费=300s、盘口=60s、Var 快照=90s、Var 报价=600s）
+  clock = START + 1_000;
+  const atTtl = await getJson<ReturnType<typeof feed.stateView>>('/api/funding-arb/state?viewMode=allPairs&search=CAP');
+  assert.equal(atTtl.capturedAt, START, '命中 5 秒缓存时不得刷新 capturedAt');
+  const pairAtTtl = atTtl.rows.find(r => r.longVenue === 'bybit' && r.shortVenue === 'binance')!;
+  assert.ok(pairAtTtl, '恰好等于 TTL 时组合仍有效');
+  assert.notEqual(pairAtTtl.book.openSpreadBps, null);
+  assert.equal(pairAtTtl.cost.complete, true);
+  assert.notEqual(pairAtTtl.cost.paybackDays, null);
+  assert.notEqual(pairAtTtl.economics.netUsd, null);
+  assert.equal(atTtl.watchlist[0]!.status, 'ok');
+  assert.ok(atTtl.rows.some(r => r.longVenue === 'variational' || r.shortVenue === 'variational'), 'Var 恰好 90s/600s 仍有效');
+
+  // 2) 再推进 1ms（START+1001，仍在 5 秒缓存内！）：非 Var 资金费=300.001s、盘口=60.001s、Var=90.001s -> 全部一致撤下
+  clock = START + 1_001;
+  const pastTtl = await getJson<ReturnType<typeof feed.stateView>>('/api/funding-arb/state?viewMode=allPairs&search=CAP');
+  assert.equal(pastTtl.capturedAt, START, '禁止用读取时刻续鲜 capturedAt');
+  assert.equal(pastTtl.rows.length, 0, '5 秒缓存内资金费跨过 300s/90s TTL 后不得返回实时组合');
+  assert.equal(pastTtl.watchlist[0]!.status, 'stale', '自选须显式标为资金费过期');
+  assert.equal(pastTtl.watchlist[0]!.opportunity, null);
+  assert.equal(pastTtl.watchlist[0]!.betterLeg, null);
+  const pastDetail = await getJson<Awaited<ReturnType<typeof feed.detailView>>>('/api/funding-arb/detail?assetKey=crypto:CAP&longVenue=bybit&shortVenue=binance');
+  assert.equal(pastDetail.capturedAt, START);
+  assert.equal(pastDetail.selectedPair, null, 'detail 不得返回已过期的实时组合');
+  assert.equal(pastDetail.betterLeg, null);
+  assert.deepEqual(pastDetail.legs.map(l => l.venue), ['bybit'], '仅保留资金费未过期的腿');
+  assert.equal(pastDetail.legs[0]!.bid, null, 'bybit 盘口超 60s 须同步剥离');
+  assert.equal(pastDetail.legs[0]!.spreadBps, null);
+  assert.ok(pastDetail.history.points.length >= 20, '历史统计保留原语义');
+
+  // 3) 独立验证 T-29s → T+31s(等于60s) → T+32s(超60s) 盘口失效但资金费新鲜，随后同价新时间恢复（0 外网请求）
+  const t2 = START + 60_000;
+  clock = t2;
+  bnFundingAt = t2 - 1_000;
+  byFundingAt = t2 - 1_000;
+  bnBidAskAt = t2 - 29_000;
+  byBidAskAt = t2 - 29_000;
+  varFetchedAt = t2 - 1_000;
+  varQuoteAt = t2 - 599_000;
+  await feed.sampleOnce();
+
+  // T+31s：非 Var 盘口恰好 60s，仍有效
+  clock = t2 + 31_000;
+  const bookAt60 = await getJson<ReturnType<typeof feed.stateView>>('/api/funding-arb/state?viewMode=allPairs&search=CAP');
+  const row60 = bookAt60.rows.find(r => r.longVenue === 'bybit' && r.shortVenue === 'binance')!;
+  assert.notEqual(row60.book.openSpreadBps, null);
+  assert.equal(row60.cost.complete, true);
+  assert.notEqual(row60.economics.netUsd, null);
+
+  // T+32s：非 Var 盘口 61s (>60s)，资金费 33s (<=300s) -> 盘口/成本/回本/收益/基差全部一致失效，历史均值保留
+  clock = t2 + 32_000;
+  const bookAt61 = await getJson<ReturnType<typeof feed.stateView>>('/api/funding-arb/state?viewMode=allPairs&search=CAP');
+  const row61 = bookAt61.rows.find(r => r.longVenue === 'bybit' && r.shortVenue === 'binance')!;
+  assert.equal(row61.longBid, null);
+  assert.equal(row61.shortBid, null);
+  assert.equal(row61.longBidAskAt, null);
+  assert.equal(row61.book.openSpreadBps, null);
+  assert.equal(row61.book.closeSpreadBps, null);
+  assert.equal(row61.cost.complete, false);
+  assert.equal(row61.cost.roundTripBps, null);
+  assert.equal(row61.cost.paybackDays, null);
+  assert.equal(row61.economics.status, 'observe');
+  assert.equal(row61.economics.netUsd, null);
+  assert.equal(row61.economics.paybackHours, null);
+  assert.equal(row61.basis?.entryBps, null);
+  assert.equal(row61.basis?.zero.spreadUsd, null);
+  assert.notEqual(row61.historyMeanAnn, null, '历史统计保留原语义');
+
+  // 同价新时间恢复：价格与费率不变，仅刷新时间戳并越过 5s 视图窗，无需 sampleOnce 或外网请求即可恢复
+  clock = t2 + 38_000;
+  bnBidAskAt = clock;
+  byBidAskAt = clock;
+  bnFundingAt = clock;
+  byFundingAt = clock;
+  const recovered = await getJson<ReturnType<typeof feed.stateView>>('/api/funding-arb/state?viewMode=allPairs&search=CAP');
+  const rowRec = recovered.rows.find(r => r.longVenue === 'bybit' && r.shortVenue === 'binance')!;
+  assert.notEqual(rowRec.book.openSpreadBps, null, '同价新时间应立即恢复盘口');
+  assert.equal(rowRec.cost.complete, true);
+  assert.notEqual(rowRec.cost.paybackDays, null);
+  assert.notEqual(rowRec.economics.netUsd, null);
+
+  // 4) Var 报价 600s TTL 独立于 Var 快照 90s TTL（5 秒缓存内跨过 600s 报价线）
+  const tVar = t2 + 120_000;
+  clock = tVar;
+  ethVarFetchedAt = tVar - 1_000;
+  ethVarQuoteAt = tVar - 599_000;
+  varFetchedAt = ethVarFetchedAt;
+  varQuoteAt = ethVarQuoteAt;
+  bnFundingAt = tVar - 1_000;
+  byFundingAt = tVar - 1_000;
+  bnBidAskAt = tVar - 1_000;
+  byBidAskAt = tVar - 1_000;
+  await feed.sampleOnce();
+  clock = tVar + 1_000; // Var quote = 600s (valid), Var funding = 2s (valid)
+  const varOk = feed.stateView({ viewMode: 'allPairs', search: 'CAP' }).rows.find(r => r.longVenue === 'variational' && r.shortVenue === 'binance')!;
+  assert.equal(varOk.cost.complete, true);
+  clock = tVar + 1_001; // Var quote = 600.001s (expired!), Var funding = 2.001s (still fresh!)
+  const varQuoteExpired = feed.stateView({ viewMode: 'allPairs', search: 'CAP' }).rows.find(r => r.longVenue === 'variational' && r.shortVenue === 'binance')!;
+  assert.equal(varQuoteExpired.longBid, null);
+  assert.equal(varQuoteExpired.longBidAskAt, null);
+  assert.equal(varQuoteExpired.cost.complete, false, 'Var 报价跨 600s 后成本点差必须撤下');
+  assert.equal(varQuoteExpired.cost.roundTripBps, null);
+
+  // 5) 未来时间边界（+5000ms 允许，+5001ms 拒绝）
+  const tFut = tVar + 60_000;
+  clock = tFut;
+  bnFundingAt = tFut + 5_000;
+  byFundingAt = tFut;
+  bnBidAskAt = tFut + 5_000;
+  byBidAskAt = tFut;
+  await feed.sampleOnce();
+  assert.ok(feed.stateView({ viewMode: 'allPairs', search: 'CAP' }).rows.some(r => r.longVenue === 'bybit' && r.shortVenue === 'binance' && r.cost.complete));
+  clock = tFut + 6_000;
+  bnFundingAt = clock + 5_001;
+  bnBidAskAt = clock + 5_001;
+  assert.equal(feed.stateView({ viewMode: 'allPairs', search: 'CAP' }).rows.some(r => r.shortVenue === 'binance'), false, '超前 >5s 资金费必须拒绝');
+
+  // 6) detailView await history.detail 期间跨过资金费 TTL 与盘口 TTL，必须在 settledTs 重新判龄
+  const tDet = tFut + 60_000;
+  clock = tDet;
+  bnFundingAt = tDet - 298_000;
+  byFundingAt = tDet - 1_000;
+  bnBidAskAt = tDet - 58_000;
+  byBidAskAt = tDet - 58_000;
+  await feed.sampleOnce();
+  detailAwaitAdvanceMs = 3_000; // await 期间推进 3 秒，bnFundingAt=301s(>300s), byBidAskAt=61s(>60s)
+  const awaited = await getJson<Awaited<ReturnType<typeof feed.detailView>>>('/api/funding-arb/detail?assetKey=crypto:CAP&longVenue=bybit&shortVenue=binance');
+  detailAwaitAdvanceMs = 0;
+  assert.equal(awaited.capturedAt, tDet, 'detail await 后不得刷新 capturedAt');
+  assert.equal(awaited.selectedPair, null, 'detail await 跨过资金费 TTL 后 selectedPair 必须撤下');
+  assert.equal(awaited.betterLeg, null);
+  assert.deepEqual(awaited.legs.map(l => l.venue), ['bybit'], 'detail legs 矩阵须按 settledTs 剔除过期腿');
+  assert.equal(awaited.legs[0]!.bid, null, 'detail legs 矩阵须按 settledTs 剥离过期盘口');
+  assert.ok(awaited.settled, 'detail 已结算历史保留');
+  assert.ok(awaited.history.points.length >= 20, 'detail 本地历史保留');
+  assert.equal(extRequests, 0, '全程零额外外部 HTTP 请求');
+});

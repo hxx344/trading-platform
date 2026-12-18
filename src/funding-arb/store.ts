@@ -27,6 +27,8 @@ import {
   isFundingArbVenueId,
   parseAssetKey,
   round6,
+  watchRuleKeys,
+  watchRuleScope,
   windowForHours,
   type FundingArbHistoryMeta,
   type FundingArbHistoryPoint,
@@ -86,6 +88,10 @@ export interface StoredAlertRuleState {
   lastValue: number | null;
   meta: string | null;
   updatedAt: number;
+  /** 自选规则绑定的不可变组合作用域，换腿或合约换代时拒绝沿用旧状态。 */
+  scope?: string | null;
+  /** 单调递増的触发期次：每次确认解除武装或单规则阈值重置后 +1，用于构造跨库幂等事件键。 */
+  episode?: number;
 }
 
 export interface StoredAlertHistoryRow {
@@ -197,7 +203,8 @@ function migrate(opened: DatabaseSync): void {
   add('leg_funding_samples', {
     contract_id: 'INTEGER', observed_at: 'INTEGER', bid: 'REAL', ask: 'REAL', book_at: 'INTEGER',
   });
-  add('watchlist_pairs', { long_identity: 'TEXT', short_identity: 'TEXT' });
+  add('watchlist_pairs', { long_identity: 'TEXT', short_identity: 'TEXT', alert_epoch: 'INTEGER' });
+  add('alert_state', { scope: 'TEXT', episode: 'INTEGER' });
 }
 
 // 恢复批次按固定列序取数组，省去每行的列名对象和单独的三列游标。
@@ -296,6 +303,12 @@ export interface FundingArbStore {
   saveAlertConfigRow(configJson: string, expectedRevision: number, now: number): StoredAlertConfigRow;
   getAlertStates(): Map<string, StoredAlertRuleState>;
   upsertAlertState(state: StoredAlertRuleState): void;
+  /** 在单事务内原子落盘本轮告警状态与历史记录（状态先于历史）。 */
+  commitAlertEvaluation(
+    states: readonly StoredAlertRuleState[],
+    historyEntries: readonly Omit<StoredAlertHistoryRow, 'id'>[],
+    keepLimit: number,
+  ): void;
   /** 删除给定规则键的告警状态，返回实际删除的条数。 */
   deleteAlertStates(ruleKeys: readonly string[]): number;
   appendAlertHistory(entry: Omit<StoredAlertHistoryRow, 'id'>, keepLimit: number): StoredAlertHistoryRow | null;
@@ -316,6 +329,7 @@ function rowToWatchlist(row: Record<string, unknown>): WatchlistPairRecord | nul
     shortVenue: row.short_venue,
     longIdentity: typeof row.long_identity === 'string' ? row.long_identity : null,
     shortIdentity: typeof row.short_identity === 'string' ? row.short_identity : null,
+    alertEpoch: optFinite(row.alert_epoch) ?? 1,
     note: typeof row.note === 'string' ? row.note : '',
     alertEnabled: Number(row.alert_enabled) !== 0,
     minGapAnnPct: optFinite(row.min_gap_ann_pct),
@@ -587,13 +601,15 @@ export function openFundingArbStore({
       ? { revision: Number(cfgRow.revision) || 0, configJson: cfgRow.config_json, updatedAt: Number(cfgRow.updated_at) || 0 }
       : { revision: 0, configJson: null, updatedAt: 0 };
 
-    const stRows = opened.prepare('SELECT rule_key, armed, last_triggered_at, last_value, meta, updated_at FROM alert_state').all() as {
+    const stRows = opened.prepare('SELECT rule_key, armed, last_triggered_at, last_value, meta, updated_at, scope, episode FROM alert_state').all() as {
       rule_key: string;
       armed: number;
       last_triggered_at: number | null;
       last_value: number | null;
       meta: string | null;
       updated_at: number;
+      scope: string | null;
+      episode: number | null;
     }[];
     alertStatesCache = new Map();
     for (const r of stRows) {
@@ -604,6 +620,8 @@ export function openFundingArbStore({
         lastValue: optFinite(r.last_value),
         meta: typeof r.meta === 'string' ? r.meta : null,
         updatedAt: Number(r.updated_at) || 0,
+        scope: typeof r.scope === 'string' ? r.scope : null,
+        episode: optFinite(r.episode) ?? 0,
       });
     }
 
@@ -1075,6 +1093,16 @@ export function openFundingArbStore({
         }
         return identityAt(snapshot, parsed.assetKey, venue);
       };
+      const nextLongIdentity = fixedIdentity(input.longVenue);
+      const nextShortIdentity = fixedIdentity(input.shortVenue);
+      const pairChanged = Boolean(existingById && (
+        existingById.assetKey !== parsed.assetKey
+        || existingById.longVenue !== input.longVenue
+        || existingById.shortVenue !== input.shortVenue
+        || (existingById.longIdentity ?? null) !== (nextLongIdentity ?? null)
+        || (existingById.shortIdentity ?? null) !== (nextShortIdentity ?? null)
+      ));
+      const prevEpoch = existingById?.alertEpoch ?? 1;
       const record: WatchlistPairRecord = {
         id: existingById?.id ?? randomUUID(),
         assetKey: parsed.assetKey,
@@ -1082,8 +1110,9 @@ export function openFundingArbStore({
         category: parsed.category,
         longVenue: input.longVenue,
         shortVenue: input.shortVenue,
-        longIdentity: fixedIdentity(input.longVenue),
-        shortIdentity: fixedIdentity(input.shortVenue),
+        longIdentity: nextLongIdentity,
+        shortIdentity: nextShortIdentity,
+        alertEpoch: existingById ? (pairChanged ? prevEpoch + 1 : prevEpoch) : 1,
         note: (input.note ?? existingById?.note ?? '').trim(),
         alertEnabled: input.alertEnabled ?? existingById?.alertEnabled ?? true,
         minGapAnnPct: input.minGapAnnPct !== undefined ? input.minGapAnnPct : (existingById?.minGapAnnPct ?? null),
@@ -1097,56 +1126,120 @@ export function openFundingArbStore({
         updatedAt: ts,
       };
 
+      // 组合变化：递增 alertEpoch 并原子清空本条自选全部 5 类告警状态；
+      // 组合不变仅改阈值：只重置对应单条规则并推进其 episode（防止新阈值事件键撞旧 once）；
+      // 仅改备注/开关：完全保留原有去重、冷却与确认进度。
+      const keysToDelete = pairChanged ? watchRuleKeys(record.id) : [];
+      const thresholdResetStates: StoredAlertRuleState[] = [];
+      if (existingById && !pairChanged) {
+        const nextScope = watchRuleScope(record);
+        const addReset = (ruleKey: string) => {
+          const prev = alertStatesCache.get(ruleKey);
+          thresholdResetStates.push({
+            ruleKey,
+            armed: true,
+            lastTriggeredAt: null,
+            lastValue: null,
+            meta: null,
+            updatedAt: ts,
+            scope: nextScope,
+            episode: (prev?.episode ?? 0) + 1,
+          });
+        };
+        if (existingById.minGapAnnPct !== record.minGapAnnPct) addReset(`watch:narrow:${record.id}`);
+        if (existingById.openSpreadTargetBps !== record.openSpreadTargetBps) addReset(`watch:open:${record.id}`);
+        if (existingById.closeSpreadTargetBps !== record.closeSpreadTargetBps) addReset(`watch:close:${record.id}`);
+      }
+
       if (dbPath) {
         const opened = requireWritableDb();
         try {
-          if (existingById) {
-            opened.prepare(`
-              UPDATE watchlist_pairs
-              SET asset_key = ?, symbol = ?, category = ?, long_venue = ?, short_venue = ?,
-                  note = ?, alert_enabled = ?, min_gap_ann_pct = ?, open_spread_target_bps = ?,
-                  close_spread_target_bps = ?, updated_at = ?, long_identity = ?, short_identity = ?
-              WHERE id = ?
-            `).run(
-              record.assetKey,
-              record.symbol,
-              record.category,
-              record.longVenue,
-              record.shortVenue,
-              record.note,
-              record.alertEnabled ? 1 : 0,
-              record.minGapAnnPct,
-              record.openSpreadTargetBps,
-              record.closeSpreadTargetBps,
-              record.updatedAt,
-              record.longIdentity ?? null,
-              record.shortIdentity ?? null,
-              record.id,
-            );
-          } else {
-            opened.prepare(`
-              INSERT INTO watchlist_pairs (
-                id, asset_key, symbol, category, long_venue, short_venue,
-                note, alert_enabled, min_gap_ann_pct, open_spread_target_bps,
-                close_spread_target_bps, created_at, updated_at, long_identity, short_identity
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(
-              record.id,
-              record.assetKey,
-              record.symbol,
-              record.category,
-              record.longVenue,
-              record.shortVenue,
-              record.note,
-              record.alertEnabled ? 1 : 0,
-              record.minGapAnnPct,
-              record.openSpreadTargetBps,
-              record.closeSpreadTargetBps,
-              record.createdAt,
-              record.updatedAt,
-              record.longIdentity ?? null,
-              record.shortIdentity ?? null,
-            );
+          opened.exec('BEGIN IMMEDIATE');
+          try {
+            if (existingById) {
+              opened.prepare(`
+                UPDATE watchlist_pairs
+                SET asset_key = ?, symbol = ?, category = ?, long_venue = ?, short_venue = ?,
+                    note = ?, alert_enabled = ?, min_gap_ann_pct = ?, open_spread_target_bps = ?,
+                    close_spread_target_bps = ?, updated_at = ?, long_identity = ?, short_identity = ?, alert_epoch = ?
+                WHERE id = ?
+              `).run(
+                record.assetKey,
+                record.symbol,
+                record.category,
+                record.longVenue,
+                record.shortVenue,
+                record.note,
+                record.alertEnabled ? 1 : 0,
+                record.minGapAnnPct,
+                record.openSpreadTargetBps,
+                record.closeSpreadTargetBps,
+                record.updatedAt,
+                record.longIdentity ?? null,
+                record.shortIdentity ?? null,
+                record.alertEpoch ?? 1,
+                record.id,
+              );
+            } else {
+              opened.prepare(`
+                INSERT INTO watchlist_pairs (
+                  id, asset_key, symbol, category, long_venue, short_venue,
+                  note, alert_enabled, min_gap_ann_pct, open_spread_target_bps,
+                  close_spread_target_bps, created_at, updated_at, long_identity, short_identity, alert_epoch
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `).run(
+                record.id,
+                record.assetKey,
+                record.symbol,
+                record.category,
+                record.longVenue,
+                record.shortVenue,
+                record.note,
+                record.alertEnabled ? 1 : 0,
+                record.minGapAnnPct,
+                record.openSpreadTargetBps,
+                record.closeSpreadTargetBps,
+                record.createdAt,
+                record.updatedAt,
+                record.longIdentity ?? null,
+                record.shortIdentity ?? null,
+                record.alertEpoch ?? 1,
+              );
+            }
+            if (keysToDelete.length > 0) {
+              const delState = opened.prepare('DELETE FROM alert_state WHERE rule_key = ?');
+              for (const key of keysToDelete) delState.run(key);
+            }
+            if (thresholdResetStates.length > 0) {
+              const upsertState = opened.prepare(`
+                INSERT INTO alert_state (rule_key, armed, last_triggered_at, last_value, meta, updated_at, scope, episode)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rule_key) DO UPDATE SET
+                  armed = excluded.armed,
+                  last_triggered_at = excluded.last_triggered_at,
+                  last_value = excluded.last_value,
+                  meta = excluded.meta,
+                  updated_at = excluded.updated_at,
+                  scope = excluded.scope,
+                  episode = excluded.episode
+              `);
+              for (const st of thresholdResetStates) {
+                upsertState.run(
+                  st.ruleKey,
+                  st.armed ? 1 : 0,
+                  st.lastTriggeredAt,
+                  st.lastValue,
+                  st.meta,
+                  st.updatedAt,
+                  st.scope ?? null,
+                  st.episode ?? 0,
+                );
+              }
+            }
+            opened.exec('COMMIT');
+          } catch (err) {
+            try { opened.exec('ROLLBACK'); } catch { /* ignore */ }
+            throw err;
           }
         } catch (error) {
           dropDb('自选对写入失败，已降级为只读内存模式', error);
@@ -1159,22 +1252,35 @@ export function openFundingArbStore({
       } else {
         watchlistCache = [...watchlistCache, record];
       }
+      for (const key of keysToDelete) alertStatesCache.delete(key);
+      for (const st of thresholdResetStates) alertStatesCache.set(st.ruleKey, { ...st });
       return { ...record };
     },
 
     deleteWatchlist(id: string): boolean {
       const idx = watchlistCache.findIndex(r => r.id === id);
       if (idx < 0) return false;
+      const keysToDelete = watchRuleKeys(id);
       if (dbPath) {
         const opened = requireWritableDb();
         try {
-          opened.prepare('DELETE FROM watchlist_pairs WHERE id = ?').run(id);
+          opened.exec('BEGIN IMMEDIATE');
+          try {
+            opened.prepare('DELETE FROM watchlist_pairs WHERE id = ?').run(id);
+            const delState = opened.prepare('DELETE FROM alert_state WHERE rule_key = ?');
+            for (const key of keysToDelete) delState.run(key);
+            opened.exec('COMMIT');
+          } catch (err) {
+            try { opened.exec('ROLLBACK'); } catch { /* ignore */ }
+            throw err;
+          }
         } catch (error) {
           dropDb('自选对删除失败，已降级为只读内存模式', error);
           throw new ContractError(503, 'storage_unavailable', '自选对删除失败，已降级为只读内存模式');
         }
       }
       watchlistCache = watchlistCache.filter(r => r.id !== id);
+      for (const key of keysToDelete) alertStatesCache.delete(key);
       return true;
     },
 
@@ -1260,14 +1366,16 @@ export function openFundingArbStore({
       if (db) {
         try {
           db.prepare(`
-            INSERT INTO alert_state (rule_key, armed, last_triggered_at, last_value, meta, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO alert_state (rule_key, armed, last_triggered_at, last_value, meta, updated_at, scope, episode)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(rule_key) DO UPDATE SET
               armed = excluded.armed,
               last_triggered_at = excluded.last_triggered_at,
               last_value = excluded.last_value,
               meta = excluded.meta,
-              updated_at = excluded.updated_at
+              updated_at = excluded.updated_at,
+              scope = excluded.scope,
+              episode = excluded.episode
           `).run(
             state.ruleKey,
             state.armed ? 1 : 0,
@@ -1275,12 +1383,97 @@ export function openFundingArbStore({
             state.lastValue,
             state.meta,
             state.updatedAt,
+            state.scope ?? null,
+            state.episode ?? 0,
           );
         } catch (error) {
           dropDb('告警状态写入失败，已降级为内存模式', error);
         }
       }
       alertStatesCache.set(state.ruleKey, { ...state });
+    },
+
+    commitAlertEvaluation(
+      states: readonly StoredAlertRuleState[],
+      historyEntries: readonly Omit<StoredAlertHistoryRow, 'id'>[],
+      keepLimit: number,
+    ): void {
+      if (states.length === 0 && historyEntries.length === 0) return;
+      const limit = Math.max(1, keepLimit);
+      let nextFallbackId = (alertHistoryCache[0]?.id ?? 0) + 1;
+      const persistedIds: number[] = [];
+      if (dbPath && !db && !openFailed) ensureDb(false);
+      if (db) {
+        try {
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            if (states.length > 0) {
+              const upsertStmt = db.prepare(`
+                INSERT INTO alert_state (rule_key, armed, last_triggered_at, last_value, meta, updated_at, scope, episode)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rule_key) DO UPDATE SET
+                  armed = excluded.armed,
+                  last_triggered_at = excluded.last_triggered_at,
+                  last_value = excluded.last_value,
+                  meta = excluded.meta,
+                  updated_at = excluded.updated_at,
+                  scope = excluded.scope,
+                  episode = excluded.episode
+              `);
+              for (const state of states) {
+                upsertStmt.run(
+                  state.ruleKey,
+                  state.armed ? 1 : 0,
+                  state.lastTriggeredAt,
+                  state.lastValue,
+                  state.meta,
+                  state.updatedAt,
+                  state.scope ?? null,
+                  state.episode ?? 0,
+                );
+              }
+            }
+            if (historyEntries.length > 0) {
+              const insertHist = db.prepare(`
+                INSERT INTO alert_history (at, kind, asset_key, symbol, long_venue, short_venue, severity, message, delivered)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `);
+              for (const entry of historyEntries) {
+                const res = insertHist.run(
+                  entry.at,
+                  entry.kind,
+                  entry.assetKey,
+                  entry.symbol,
+                  entry.longVenue,
+                  entry.shortVenue,
+                  entry.severity,
+                  entry.message,
+                  entry.delivered,
+                );
+                persistedIds.push(Number(res.lastInsertRowid) || nextFallbackId++);
+              }
+              db.prepare(`
+                DELETE FROM alert_history
+                WHERE id NOT IN (SELECT id FROM alert_history ORDER BY at DESC, id DESC LIMIT ?)
+              `).run(limit);
+            }
+            db.exec('COMMIT');
+          } catch (err) {
+            try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+            throw err;
+          }
+        } catch (error) {
+          dropDb('告警状态写入失败，已降级为内存模式', error);
+        }
+      }
+      for (const state of states) alertStatesCache.set(state.ruleKey, { ...state });
+      if (historyEntries.length > 0) {
+        const added = historyEntries.map((entry, idx) => ({
+          id: persistedIds[idx] ?? nextFallbackId++,
+          ...entry,
+        })).reverse();
+        alertHistoryCache = [...added, ...alertHistoryCache].slice(0, limit);
+      }
     },
 
     deleteAlertStates(ruleKeys: readonly string[]): number {

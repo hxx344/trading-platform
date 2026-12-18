@@ -216,6 +216,29 @@ test('每币优先有效组合，观察机会保留；开平价差不再单独�
   assert.equal(others[1].economics.netUsd, null);
   assert.equal(others[4].book.openSpreadBps, null);
   assert.equal(others[6].economics.netUsd, null);
+  // #232：资金费过期时收益、当前回本均必须一致撤下，不残留实时回本或收益数字
+  assert.equal(others[7].economics.currentFundingUsd, null);
+  assert.equal(others[7].economics.fundingUsd, null);
+  assert.equal(others[7].economics.netUsd, null);
+  assert.equal(others[7].economics.paybackHours, null);
+  assert.equal(others[7].cost.paybackBasisUsed, null);
+  assert.equal(others[7].cost.paybackDays, null);
+  assert.ok(others[7].economics.reasons.includes('资金费数据过期'));
+  // #232：盘口过期（60_001ms）或超前（+5_001ms）时基础盘口、成本、回本与收益全部一致失效
+  const bookExpired = observe({ bidAskAt: now - 60_001 });
+  assert.equal(bookExpired.shortBid, null);
+  assert.equal(bookExpired.shortBidAskAt, null);
+  assert.equal(bookExpired.book.openSpreadBps, null);
+  assert.equal(bookExpired.cost.complete, false);
+  assert.equal(bookExpired.cost.roundTripBps, null);
+  assert.equal(bookExpired.cost.paybackDays, null);
+  assert.equal(bookExpired.economics.netUsd, null);
+  const futureBook = observe({ bidAskAt: now + 5_001 });
+  assert.equal(futureBook.book.openSpreadBps, null);
+  assert.equal(futureBook.cost.complete, false);
+  const futureFunding = observe({ fundingAt: now + 5_001 });
+  assert.equal(futureFunding.economics.netUsd, null);
+  assert.equal(futureFunding.cost.paybackDays, null);
   assert.ok(others[0].economics.netUsd! > base.economics.netUsd!);
   assert.equal(filterAndPaginateOpportunities([...others, base], query).rows[0], base);
   assert.equal(filterAndPaginateOpportunities([...others, base], { ...query, sort: 'gapDesc' }).rows[0], base);

@@ -1170,7 +1170,7 @@ const FundingArbOpportunityTableRow = memo(function FundingArbOpportunityTableRo
           {nativeHref ? (
             <a className="funding-arb-mini-btn" href={nativeHref}>原生套利</a>
           ) : null}
-          {hasNativeSpread && <DraftButton row={row} stale={stale} />}
+          {hasNativeSpread && <DraftButton row={row} stale={stale || estimateExpired(row, now)} />}
         </div>
       </td>
     </tr>

@@ -1,5 +1,23 @@
 # 跨所资金费套利监控（fundingArb）
 
+## 读数判龄、自选换代、幂等交接与单腿流动性修复（R2，2026-12-18）
+
+- **读取时按真实来源期限重新判龄（#232）**
+  - 5 秒视图快照缓存与 `detailView` 等待 `history.detail` / `depth.inspect` 完成后（按 `settledTs`），均按各字段真实源时间戳重新判龄（非 Var 资金费 300s、非 Var 盘口/点差 60s、Var 快照 90s、Var 报价 600s、未来超前上限 +5s），保留原 `capturedAt`、绝不用读取时刻续鲜、也不为 GET 发额外外部请求。
+  - 资金费过期/超前时从读取快照中撤下对应腿（自选标 `stale` 并清空 `opportunity`/`betterLeg`，详情撤下 `selectedPair` 并在 `legs` 矩阵省略过期腿，直接测算路径撤下 `economics` 实时收益与 `current` 回本）；仅盘口过期时剥离盘口买卖价、点差、基础成本/回本、收益与基差，同时保留已结算与本地历史统计原语义。同价新时间在下一内存刷新或采样后立即恢复。
+- **自选编辑组合换代与阈值重置（#233）**
+  - `watchlist_pairs` 新增可空 `alert_epoch`，`alert_state` 新增可空 `scope` 与 `episode`；所有自选告警规则绑定不可变组合作用域 `[assetKey, longVenue, shortVenue, longIdentity, shortIdentity, alertEpoch]`。
+  - `saveWatchlist` 与 `deleteWatchlist` 在单 SQLite 事务内原子提交：更换标的、多空场所或合约身份时递增 `alert_epoch` 并清空该自选全部 5 类告警状态（确认、冷却、解除武装与更优目标均从新组合重新起算，切回旧组合不继承中间或旧代状态）；同组合仅改单条阈值时仅重置对应规则并推进 `episode`；仅改备注或告警开关时保留原去重与确认进度；保存被拒（400/404/409/503）不改动原记录与状态。
+- **跨库告警幂等交接（#234）**
+  - 每条触发告警按持久代次与单调 `episode` 生成确定性 `eventKeys`（合并摘要卡附全部溢出规则键），经 `monitorRobot.queue` 传入 `feishu.ts` `enqueue({ onceKeys })`；`outbox` 写入与 `once` 记录在同一事务提交，入队失败整事务回滚不占键，条件持续下轮可补交接；入队后若 `funding-arb.sqlite` 原子提交 `alert_state` + `alert_history` 失败或进程崩溃，重启重放同一事件键由 `once` 去重（不重复入队）并修复状态。
+  - 无机器人（`alertNotify` 未配置）记 `no_robot` 并解除武装；分类开关关闭或策略抑制时 `enqueue` 返回 `accepted: true, suppressed: true` 并登记 `once`、解除武装，均避免无限重试且重开开关不重放旧期次。
+- **Var 双所组合单非 Var 对手腿流动性（#238）**
+  - `perpetual-market-metrics-service` 新增受约束的单腿批量接口 `{ legs: [{ base, key }] }`（与 `{ pairs }` 互斥，上限 30 腿，沿用整批校验、合约身份/可比性/退市检查及共享 500 腿缓存与限速）。
+  - `src/funding-arb/liquidity.ts` 对无法同 `monitorBase` 配对的有效非 Var 腿（如仅 Variational + 单一非 Var 场所的双所组合）按每批至多 6 腿走 `{ legs }` 登记读取，继续遵守 80 腿上限、10 秒节流、615 秒观测判龄（含 +5s 未来超前守卫）与中止语义，并在列表、自选与详情中一致生效。
+- **影响面与回滚**
+  - 涉及 `src/funding-arb/{types,snapshot,economics,store,alerts,feed,liquidity,tracking}.ts`、`src/service/{feishu,alerts-assembly,domain-assembly,funding-arb}.ts`、`src/vendor/perpetual-market-metrics*`、`web/src/funding-arb/{FundingArbReturns,FundingArbPage}.tsx` 及对应回归测试。
+  - SQLite 仅增可空列（`watchlist_pairs.alert_epoch`、`alert_state.scope`、`alert_state.episode`），`notify-monitor.sqlite` 复用既有 `once` 表无结构变更，回滚无需迁移数据。
+
 ## 读数时效、告警可靠性与流动性（R2，2026-12-17）
 
 - **行为**
@@ -220,9 +238,9 @@
 
 - `leg_funding_samples (asset_key, venue, bucket_at, ann_rate, rate, interval_h, spread_bps, spread_1k_bps, spread_100k_bps, taker_fee_bps, contract_id, observed_at, bid, ask, book_at)`：`WITHOUT ROWID`，主键 `(asset_key, venue, bucket_at)`，二级索引 `idx_leg_funding_bucket(bucket_at)`；保留 **8 天**，每小时自动清理并执行 `PRAGMA wal_checkpoint(PASSIVE)`；
 - 新增 `funding_contracts` 关联单腿合约身份，`arb_cohorts` 和 `arb_trials` 分别记录入榜条件和模拟进出结果。未拿到有效深度按缺数处理，只有盘口证实容量不足才算未成交。
-- `watchlist_pairs` 新增 `long_identity` 与 `short_identity`。最多 **50** 条自选对，唯一约束 `(asset_key, long_venue, short_venue)`，支持每对自定义备注、告警总开关、费差收窄阈值、开/平仓基差提醒阈值；
+- `watchlist_pairs` 新增 `long_identity`、`short_identity` 与 `alert_epoch`。最多 **50** 条自选对，唯一约束 `(asset_key, long_venue, short_venue)`，支持每对自定义备注、告警总开关、费差收窄阈值、开/平仓基差提醒阈值；
 - `alert_config`：单例行 `id = 1`，带乐观锁 `revision`；
-- `alert_state`：按 `rule_key` 持久化迟滞武装状态 `armed`、上次触发时间 `last_triggered_at`、上次数值与元信息（如连续翻号计数），服务重启不丢冷却与迟滞状态；
+- `alert_state`：按 `rule_key` 持久化迟滞武装状态 `armed`、上次触发时间 `last_triggered_at`、上次数值、元信息（确认进度 / 更优目标）、自选组合作用域 `scope` 与单调期次 `episode`，服务重启不丢冷却与迟滞状态；
 - `alert_history`：保留最近 **100** 条触发与投递记录。
 
 **L214 重启续录与内存索引**：

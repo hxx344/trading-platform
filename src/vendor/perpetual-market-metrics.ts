@@ -31,3 +31,7 @@ export interface PerpetualMarketMetricsReport {
   storageError?: string;
 }
 export interface PerpetualMarketMetricsPairRequest { base: string; longKey: string; shortKey: string }
+export interface PerpetualMarketMetricsLegRequest { base: string; key: string }
+export type PerpetualMarketMetricsReadInput =
+  | { pairs: readonly PerpetualMarketMetricsPairRequest[]; legs?: undefined }
+  | { legs: readonly PerpetualMarketMetricsLegRequest[]; pairs?: undefined };

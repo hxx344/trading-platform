@@ -15,6 +15,7 @@ export interface LiquidityReader {
 /** 每次登记的合约腿上限，给合约价差页留出共享缓存。 */
 export const LIQUIDITY_MAX_LEGS = 80;
 const CHUNK_PAIRS = 6;
+const CHUNK_LEGS = 6;
 const REFRESH_GAP_MS = 10_000;
 const READ_TIMEOUT_MS = 4_000;
 // 稳定币计价的金额按美元量级展示，其他计价（如按币数）不换算。
@@ -43,9 +44,10 @@ export function createArbLiquidity(source: () => LiquidityReader | null | undefi
     if (l.venue === 'variational') return { volume24hUsd: l.volume24hUsd, openInterestUsd: l.openInterestUsd };
     const hit = cache.get(keyOf(l));
     if (!hit || hit.identity !== legIdentity(l)) return { volume24hUsd: null, openInterestUsd: null };
-    // 按指标自己的观测时刻判断时效，读取时刻不能把旧读数续成新的。
+    // 按指标自己的观测时刻判断时效，读取时刻不能把旧读数续成新的；同时拒绝未来超前时间。
     const ts = now();
-    const live = (r: Reading | null) => r !== null && ts - r.at <= PERPETUAL_MARKET_METRICS_STALE_MS ? r.value : null;
+    const live = (r: Reading | null) =>
+      r !== null && r.at <= ts + 5_000 && ts - r.at <= PERPETUAL_MARKET_METRICS_STALE_MS ? r.value : null;
     return { volume24hUsd: live(hit.volume), openInterestUsd: live(hit.openInterest) };
   }
 
@@ -59,7 +61,19 @@ export function createArbLiquidity(source: () => LiquidityReader | null | undefi
     };
   }
 
-  async function read(reader: LiquidityReader, pairs: [Leg, Leg][]) {
+  function storeReportLegs(report: PerpetualMarketMetricsReport, batchLegs: readonly Leg[]) {
+    const ts = now();
+    for (const l of batchLegs) {
+      const row = report.legs[keyOf(l)];
+      if (!row || row.exchange !== l.venue || row.symbol !== l.contractSymbol) continue;
+      cache.delete(keyOf(l));
+      cache.set(keyOf(l), {
+        identity: legIdentity(l), volume: dollars(row.volume24h, ts), openInterest: dollars(row.openInterest, ts),
+      });
+    }
+  }
+
+  async function read(reader: LiquidityReader, pairs: [Leg, Leg][], soloLegs: Leg[]) {
     for (let i = 0; i < pairs.length && !stop.aborted; i += CHUNK_PAIRS) {
       const chunk = pairs.slice(i, i + CHUNK_PAIRS);
       try {
@@ -67,15 +81,17 @@ export function createArbLiquidity(source: () => LiquidityReader | null | undefi
         const report = await untilAborted(reader.marketMetrics!({
           pairs: chunk.map(([a, b]) => ({ base: a.monitorBase, longKey: keyOf(a), shortKey: keyOf(b) })),
         }), anySignal([stop], READ_TIMEOUT_MS));
-        const ts = now();
-        for (const legPair of chunk) for (const l of legPair) {
-          const row = report.legs[keyOf(l)];
-          if (!row || row.exchange !== l.venue || row.symbol !== l.contractSymbol) continue;
-          cache.delete(keyOf(l));
-          cache.set(keyOf(l), {
-            identity: legIdentity(l), volume: dollars(row.volume24h, ts), openInterest: dollars(row.openInterest, ts),
-          });
-        }
+        storeReportLegs(report, chunk.flat());
+      } catch { /* 本组留空，下次请求再试 */ }
+    }
+    for (let i = 0; i < soloLegs.length && !stop.aborted; i += CHUNK_LEGS) {
+      const chunk = soloLegs.slice(i, i + CHUNK_LEGS);
+      try {
+        // Var 对手腿或同组仅有一条受支持的非 Var 合约时，走受约束的单腿批量接口登记。
+        const report = await untilAborted(reader.marketMetrics!({
+          legs: chunk.map(l => ({ base: l.monitorBase, key: keyOf(l) })),
+        }), anySignal([stop], READ_TIMEOUT_MS));
+        storeReportLegs(report, chunk);
       } catch { /* 本组留空，下次请求再试 */ }
     }
     if (cache.size > LIQUIDITY_MAX_LEGS * 4) {
@@ -83,7 +99,7 @@ export function createArbLiquidity(source: () => LiquidityReader | null | undefi
     }
   }
 
-  /** 按给定顺序登记，同 base 的腿两两配对；不足一对的腿与同组第一条腿配对。 */
+  /** 按给定顺序登记：同 base 多所优先成对读取，仅剩单条有效非 Var 腿（如 Var 双所组合的唯一对手腿）走单腿分批读取。 */
   function request(legs: readonly Leg[]): Promise<void> | null {
     const reader = source();
     const ts = now();
@@ -101,16 +117,27 @@ export function createArbLiquidity(source: () => LiquidityReader | null | undefi
       groups.set(l.monitorBase, group);
     }
     const pairs: [Leg, Leg][] = [];
+    const soloLegs: Leg[] = [];
     for (const group of groups.values()) {
-      if (group.length < 2) continue;
-      for (let i = 0; i < group.length; i += 2) {
-        const a = group[i]!, b = group[i + 1] ?? group[0]!;
-        if (a.venue !== b.venue) pairs.push([a, b]);
+      const paired = new Set<Leg>();
+      if (group.length >= 2) {
+        for (let i = 0; i < group.length; i += 2) {
+          const a = group[i]!;
+          const b = group[i + 1] ?? group.find(other => other.venue !== a.venue);
+          if (b && a.venue !== b.venue) {
+            pairs.push([a, b]);
+            paired.add(a);
+            paired.add(b);
+          }
+        }
+      }
+      for (const l of group) {
+        if (!paired.has(l)) soloLegs.push(l);
       }
     }
-    if (!pairs.length) return null;
+    if (!pairs.length && !soloLegs.length) return null;
     lastRequestAt = ts;
-    inflight = read(reader, pairs).finally(() => { inflight = null; });
+    inflight = read(reader, pairs, soloLegs).finally(() => { inflight = null; });
     return inflight;
   }
 

@@ -15,8 +15,12 @@ import {
 } from '../var-screener/external-funding.ts';
 import type { VarScreenerView } from '../var-screener/model.ts';
 import {
+  FUNDING_ARB_MAX_FUTURE_SKEW_MS,
+  FUNDING_ARB_VAR_QUOTE_STALE_MS,
+  FUNDING_ARB_VAR_SNAPSHOT_STALE_MS,
   FUNDING_ARB_VENUES,
   VENUE_ORDER_MAP,
+  isFundingArbTimestampFresh,
   isFundingArbVenueId,
   parseAssetKey,
   round2,
@@ -28,9 +32,9 @@ import {
   type VarTierQuoteNumbers,
 } from './types.ts';
 
-export const VAR_SNAPSHOT_STALE_MS = 90_000;
-export const VAR_QUOTE_STALE_MS = 10 * 60_000;
-export const MAX_FUTURE_SKEW_MS = 5_000;
+export const VAR_SNAPSHOT_STALE_MS = FUNDING_ARB_VAR_SNAPSHOT_STALE_MS;
+export const VAR_QUOTE_STALE_MS = FUNDING_ARB_VAR_QUOTE_STALE_MS;
+export const MAX_FUTURE_SKEW_MS = FUNDING_ARB_MAX_FUTURE_SKEW_MS;
 
 const QUOTE_PRIORITY = new Map<string, number>([
   ['USDT', 5],
@@ -64,13 +68,7 @@ function roundInterval(hours: number): number {
   return Math.round(hours * 1000) / 1000;
 }
 
-function isTimestampFresh(ts: number | null | undefined, now: number, maxAgeMs: number): ts is number {
-  return typeof ts === 'number'
-    && Number.isFinite(ts)
-    && ts > 0
-    && ts <= now + MAX_FUTURE_SKEW_MS
-    && now - ts <= maxAgeMs;
-}
+const isTimestampFresh = isFundingArbTimestampFresh;
 
 function preferLeg(candidate: FundingArbVenueLeg, current: FundingArbVenueLeg | undefined): boolean {
   if (!current) return true;
@@ -194,6 +192,8 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         ask: validBook ? ask : null,
         mark,
         bidAskAt: validBook ? quote.bidAskAt! : null,
+        spreadAt: validBook ? quote.bidAskAt! : null,
+        markAt: mark !== null ? (quote.markAt ?? quote.receivedAt)! : null,
         spreadBps,
         spread1kBps: null,
         spread100kBps: null,
@@ -229,6 +229,8 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         const vStatus = statusByVenue.get(item.venue);
         const obsAt = vStatus ? vStatus.updatedAt : ext.summary.updatedAt;
         if (!isTimestampFresh(obsAt, now, EXTERNAL_FUNDING_STALE_MS)) continue;
+        const restSpreadFresh = isTimestampFresh(obsAt, now, EXTERNAL_BOOK_STALE_MS);
+        const restSpreadBps = restSpreadFresh ? item.spreadBps ?? null : null;
         const leg: FundingArbVenueLeg = {
           assetKey: parsed.assetKey,
           symbol: parsed.symbol,
@@ -246,7 +248,9 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
           ask: null,
           mark: null,
           bidAskAt: null,
-          spreadBps: isTimestampFresh(obsAt, now, EXTERNAL_BOOK_STALE_MS) ? item.spreadBps ?? null : null,
+          spreadAt: restSpreadBps !== null ? obsAt : null,
+          markAt: null,
+          spreadBps: restSpreadBps,
           spread1kBps: null,
           spread100kBps: null,
           varQuotes: null,
@@ -324,6 +328,8 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         ask: size1kTier?.ask ?? null,
         mark,
         bidAskAt: quoteFresh && quoteTs ? quoteTs : null,
+        spreadAt: quoteFresh && quoteTs ? quoteTs : null,
+        markAt: mark !== null ? fetchedAt : null,
         spreadBps: spreadBase !== null ? round2(spreadBase) : null,
         spread1kBps: spread1k !== null ? round2(spread1k) : null,
         spread100kBps: spread100k !== null ? round2(spread100k) : null,
@@ -364,6 +370,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         ? roundInterval(item.fundingIntervalS / 3600)
         : null;
       const rate = intervalHours ? item.fundingAnnualized / (8760 / intervalHours) : null;
+      const screenerMark = positiveNum(item.livePrice?.markPrice) ?? positiveNum(item.markPrice);
       const leg: FundingArbVenueLeg = {
         assetKey: parsed.assetKey,
         symbol: parsed.symbol,
@@ -379,8 +386,10 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         fundingAt: fetchedAt,
         bid: null,
         ask: null,
-        mark: positiveNum(item.livePrice?.markPrice) ?? positiveNum(item.markPrice),
+        mark: screenerMark,
         bidAskAt: null,
+        spreadAt: quoteFresh && item.quoteUpdatedAt ? item.quoteUpdatedAt : null,
+        markAt: screenerMark !== null ? fetchedAt : null,
         spreadBps: quoteFresh && item.spreadBaseBps !== null ? round2(item.spreadBaseBps) : null,
         spread1kBps: quoteFresh && item.spread1kBps !== null ? round2(item.spread1kBps) : null,
         spread100kBps: quoteFresh && item.spread100kBps !== null ? round2(item.spread100kBps) : null,

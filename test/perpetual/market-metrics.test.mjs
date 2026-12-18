@@ -285,3 +285,44 @@ test('dirty entries are not evicted and shutdown makes one final persistence att
   const report = f.read([pair(quotes[1], quotes[2])]); assert.match(report.legs['gate:BTCUSDT'].error, /繁忙/); assert.equal(f.service.metrics().cached, 2);
   failed = false; await f.service.stop(); assert.equal(f.calls(), 2); assert.equal(backing.rows.size, 2);
 });
+
+test('bounded single-leg reads register, collect, and atomically reject invalid leg batches', async t => {
+  const solo = quote('binance', 'SOLOUSDT', { base: 'SOLO' });
+  const f = fixture(t, { quotes: [solo] });
+  const goodLeg = { base: 'SOLO', key: 'binance:SOLOUSDT' };
+  const badInputs = [
+    {},
+    { pairs: [], legs: [] },
+    { legs: 'not-array' },
+    { legs: Array(31).fill(goodLeg) },
+    { legs: [goodLeg, { base: 'SOLO', key: 'missing:SOLOUSDT' }] },
+    { legs: [{ base: 'OTHER', key: 'binance:SOLOUSDT' }] },
+    { legs: [{ base: '', key: 'binance:SOLOUSDT' }] },
+  ];
+  for (const input of badInputs) {
+    assert.throws(() => f.service.read(input), err => err?.status === 400 && /有效/.test(err.message));
+  }
+  // Uncomparable or delisting catalog must also reject atomically without mutating cache.
+  f.markets.set('binance:SOLOUSDT', { ...solo, comparable: false });
+  assert.throws(() => f.service.read({ legs: [goodLeg] }), err => err?.status === 400);
+  f.markets.set('binance:SOLOUSDT', { ...solo, delistingAt: NOW });
+  assert.throws(() => f.service.read({ legs: [goodLeg] }), err => err?.status === 400);
+  f.markets.set('binance:SOLOUSDT', { ...solo, multiplier: 10 });
+  assert.throws(() => f.service.read({ legs: [goodLeg] }), err => err?.status === 400);
+  assert.equal(f.service.metrics().cached, 0);
+  assert.equal(f.store.rows.size, 0);
+
+  // Restore valid catalog and verify single-leg cold-cache registration and refresh.
+  f.markets.set('binance:SOLOUSDT', { ...solo });
+  const initial = f.service.read({ legs: [goodLeg] });
+  assert.equal(initial.legs['binance:SOLOUSDT'].status, 'pending');
+  assert.equal(f.calls(), 0);
+  await f.service.collect();
+  assert.equal(f.calls(), 1);
+  const ready = f.service.read({ legs: [goodLeg] });
+  assert.equal(ready.legs['binance:SOLOUSDT'].status, 'ready');
+  assert.equal(ready.legs['binance:SOLOUSDT'].volume24h.value, 10);
+  f.advance(30_000);
+  await f.service.collect();
+  assert.equal(f.calls(), 2);
+});

@@ -77,6 +77,11 @@ export const FUNDING_ARB_DOMINANT_DIR_MIN_ABS = 0.01;
 export const FUNDING_ARB_FLIP_DEADBAND_ABS = 0.005;
 export const FUNDING_ARB_MID_RATIO_MIN = 0.5;
 export const FUNDING_ARB_MID_RATIO_MAX = 2.0;
+export const FUNDING_ARB_EXTERNAL_FUNDING_STALE_MS = 300_000;
+export const FUNDING_ARB_EXTERNAL_BOOK_STALE_MS = 60_000;
+export const FUNDING_ARB_VAR_SNAPSHOT_STALE_MS = 90_000;
+export const FUNDING_ARB_VAR_QUOTE_STALE_MS = 10 * 60_000;
+export const FUNDING_ARB_MAX_FUTURE_SKEW_MS = 5_000;
 
 export interface FundingArbWindowRule {
   window: FundingArbWindow;
@@ -184,6 +189,10 @@ export interface FundingArbVenueLeg {
   ask: number | null;
   mark: number | null;
   bidAskAt: number | null;
+  /** 仅有点差而无 bid/ask（如 public_rest / var_screener）时的盘口来源时间，供读取时重新判龄。 */
+  spreadAt?: number | null;
+  /** 标记价格来源时间，供读取时重新判龄。 */
+  markAt?: number | null;
   spreadBps: number | null;
   spread1kBps: number | null;
   spread100kBps: number | null;
@@ -347,6 +356,8 @@ export interface FundingArbBetterLegRecommendation {
 export interface WatchlistPairRecord {
   longIdentity?: string | null;
   shortIdentity?: string | null;
+  /** 组合身份修订代次：更换标的、多空场所或合约身份时单调递增，隔离旧组合告警状态与事件键。 */
+  alertEpoch?: number;
   id: string;
   assetKey: string;
   symbol: string;
@@ -633,6 +644,39 @@ export interface FundingArbRefreshResult {
   multiVenueAssets: number;
 }
 
+export const WATCH_ALERT_RULE_KINDS = ['narrow', 'flip', 'better', 'open', 'close'] as const;
+
+export function watchRuleKeys(id: string): string[] {
+  return WATCH_ALERT_RULE_KINDS.map(kind => `watch:${kind}:${id}`);
+}
+
+export function legIdentity(leg: Pick<FundingArbVenueLeg,
+  'assetKey' | 'venue' | 'contractSymbol' | 'quoteCurrency' | 'scaled' | 'historyIdentity' | 'listedAt'>): string {
+  return JSON.stringify([leg.assetKey, leg.venue, leg.contractSymbol, leg.quoteCurrency, leg.scaled,
+    leg.historyIdentity === undefined ? '' : leg.historyIdentity, leg.listedAt ?? null]);
+}
+
+/** 自选记录的不可变组合作用域：绑定标的、双腿场所、合约身份及修订代次。 */
+export function watchRuleScope(
+  rec: Pick<WatchlistPairRecord, 'assetKey' | 'longVenue' | 'shortVenue' | 'longIdentity' | 'shortIdentity' | 'alertEpoch'>,
+  row?: Pick<FundingArbOpportunityRow, 'assetKey' | 'longVenue' | 'shortVenue' | 'longSymbol' | 'shortSymbol' | 'longQuoteCurrency' | 'shortQuoteCurrency' | 'longScaled' | 'shortScaled'>,
+): string {
+  const longId = rec.longIdentity ?? (row
+    ? JSON.stringify([row.assetKey, row.longVenue, row.longSymbol, row.longQuoteCurrency, row.longScaled])
+    : null);
+  const shortId = rec.shortIdentity ?? (row
+    ? JSON.stringify([row.assetKey, row.shortVenue, row.shortSymbol, row.shortQuoteCurrency, row.shortScaled])
+    : null);
+  return JSON.stringify([
+    rec.assetKey,
+    rec.longVenue,
+    rec.shortVenue,
+    longId,
+    shortId,
+    rec.alertEpoch ?? 1,
+  ]);
+}
+
 export const round6 = (v: number): number => Math.round(v * 1_000_000) / 1_000_000;
 export const round4 = (v: number): number => Math.round(v * 10_000) / 10_000;
 export const round2 = (v: number): number => Math.round(v * 100) / 100;
@@ -911,6 +955,114 @@ export function computeLegRoundTripCostBps(
   };
 }
 
+export function isFundingArbTimestampFresh(
+  ts: number | null | undefined,
+  now: number,
+  maxAgeMs: number,
+): ts is number {
+  return typeof ts === 'number'
+    && Number.isFinite(ts)
+    && ts > 0
+    && ts <= now + FUNDING_ARB_MAX_FUTURE_SKEW_MS
+    && now - ts <= maxAgeMs;
+}
+
+export function legFundingStaleMs(venue: FundingArbVenueId): number {
+  return venue === 'variational' ? FUNDING_ARB_VAR_SNAPSHOT_STALE_MS : FUNDING_ARB_EXTERNAL_FUNDING_STALE_MS;
+}
+
+export function legBookStaleMs(venue: FundingArbVenueId): number {
+  return venue === 'variational' ? FUNDING_ARB_VAR_QUOTE_STALE_MS : FUNDING_ARB_EXTERNAL_BOOK_STALE_MS;
+}
+
+export function isLegFundingFresh(leg: FundingArbVenueLeg, now: number): boolean {
+  return isFundingArbTimestampFresh(leg.fundingAt, now, legFundingStaleMs(leg.venue));
+}
+
+export function legBookTimestamp(leg: FundingArbVenueLeg): number | null {
+  if (leg.bidAskAt !== null) return leg.bidAskAt;
+  if (leg.spreadAt !== undefined) return leg.spreadAt;
+  if (leg.spreadBps !== null || leg.spread1kBps !== null || leg.spread100kBps !== null || leg.varQuotes !== null) {
+    return leg.fundingAt;
+  }
+  return null;
+}
+
+export function isLegBookFresh(leg: FundingArbVenueLeg, now: number): boolean {
+  const ts = legBookTimestamp(leg);
+  return ts !== null && isFundingArbTimestampFresh(ts, now, legBookStaleMs(leg.venue));
+}
+
+/** 仅按真实源时间剥离已过期或未来超前的盘口/点差/标记价，绝不改动原对象或 fundingAt。 */
+export function stripExpiredLegFields(leg: FundingArbVenueLeg, now: number): FundingArbVenueLeg {
+  const hasBookData = leg.bid !== null || leg.ask !== null || leg.bidAskAt !== null
+    || leg.spreadBps !== null || leg.spread1kBps !== null || leg.spread100kBps !== null
+    || leg.varQuotes !== null || leg.spreadAt != null;
+  const dropBook = hasBookData && !isLegBookFresh(leg, now);
+  const markTs = leg.markAt !== undefined ? leg.markAt : leg.fundingAt;
+  const dropMark = leg.mark !== null && !isFundingArbTimestampFresh(markTs, now, legFundingStaleMs(leg.venue));
+  if (!dropBook && !dropMark) return leg;
+  return {
+    ...leg,
+    ...(dropBook ? {
+      bid: null,
+      ask: null,
+      bidAskAt: null,
+      spreadAt: null,
+      spreadBps: null,
+      spread1kBps: null,
+      spread100kBps: null,
+      varQuotes: null,
+    } : null),
+    ...(dropMark ? { mark: null, markAt: null } : null),
+  };
+}
+
+/** 读取时按真实来源期限重新判龄单腿：资金费过期/超前返回 null，盘口过期只清空盘口字段。 */
+export function reageLegAt(leg: FundingArbVenueLeg, now: number): FundingArbVenueLeg | null {
+  if (!isLegFundingFresh(leg, now)) return null;
+  return stripExpiredLegFields(leg, now);
+}
+
+/** 读取时按真实来源期限重新判龄整份快照：保留原 capturedAt，绝不用读取时刻续鲜。 */
+export function reageSnapshot(snapshot: FundingArbMarketSnapshot, now: number): FundingArbMarketSnapshot {
+  const byAsset = new Map<string, FundingArbVenueLeg[]>();
+  const counts = new Map<FundingArbVenueId, number>();
+  let changed = false;
+  for (const [assetKey, legs] of snapshot.byAsset) {
+    const aged: FundingArbVenueLeg[] = [];
+    for (const leg of legs) {
+      const next = reageLegAt(leg, now);
+      if (!next) {
+        changed = true;
+        continue;
+      }
+      if (next !== leg) changed = true;
+      aged.push(next);
+      counts.set(next.venue, (counts.get(next.venue) ?? 0) + 1);
+    }
+    if (aged.length > 0) byAsset.set(assetKey, aged);
+  }
+  if (!changed) return snapshot;
+  const venues = snapshot.venues.map(v => {
+    const count = counts.get(v.id) ?? 0;
+    if (count > 0) return count === v.count ? v : { ...v, count, ok: true };
+    if (!v.ok && v.count === 0) return v;
+    return {
+      ...v,
+      ok: false,
+      source: 'none' as const,
+      count: 0,
+      error: v.error ?? (v.id === 'variational' ? 'Variational 快照已过期' : '资金费数据已过期'),
+    };
+  });
+  return {
+    ...snapshot,
+    venues,
+    byAsset,
+  };
+}
+
 export function computePairCostEstimate(
   longLeg: FundingArbVenueLeg,
   shortLeg: FundingArbVenueLeg,
@@ -920,6 +1072,7 @@ export function computePairCostEstimate(
   varTier: FundingArbVarTier,
   paybackBasis: FundingArbPaybackBasis,
   settledAnn: number | null = null,
+  fundingFresh = true,
 ): FundingArbCostEstimate {
   const longCost = computeLegRoundTripCostBps(longLeg, execMode, varTier);
   const shortCost = computeLegRoundTripCostBps(shortLeg, execMode, varTier);
@@ -930,8 +1083,8 @@ export function computePairCostEstimate(
   const complete = longCost.totalBps !== null && shortCost.totalBps !== null;
   const roundTripBps = complete ? round2(longCost.totalBps! + shortCost.totalBps!) : null;
 
-  let basisAnn = netAnn;
-  let paybackBasisUsed: FundingArbMetricBasis = 'current';
+  let basisAnn: number | null = fundingFresh ? netAnn : null;
+  let paybackBasisUsed: FundingArbMetricBasis | null = fundingFresh ? 'current' : null;
   if (paybackBasis === 'hist' && settledAnn !== null) {
     basisAnn = settledAnn;
     paybackBasisUsed = 'settled';
@@ -941,7 +1094,7 @@ export function computePairCostEstimate(
   }
 
   let paybackDays: number | null = null;
-  if (complete && roundTripBps !== null && basisAnn > 0) {
+  if (complete && roundTripBps !== null && basisAnn !== null && basisAnn > 0) {
     if (roundTripBps === 0) {
       paybackDays = 0;
     } else {
@@ -1083,70 +1236,75 @@ export function buildOpportunityRow(
     watchedId?: string | null;
   },
 ): FundingArbOpportunityRow {
-  const netAnn = round6(shortLeg.annualized - longLeg.annualized);
+  const evalNow = options.now ?? Math.max(longLeg.fundingAt, shortLeg.fundingAt);
+  const agedLong = stripExpiredLegFields(longLeg, evalNow);
+  const agedShort = stripExpiredLegFields(shortLeg, evalNow);
+  const fundingOk = isLegFundingFresh(agedLong, evalNow) && isLegFundingFresh(agedShort, evalNow);
+  const netAnn = round6(agedShort.annualized - agedLong.annualized);
   const rate8hPct = round4((netAnn / 1095) * 100);
   const dailyBps = round2((netAnn * 10_000) / 365);
   const localStability = options.lookupStability
-    ? options.lookupStability(longLeg.assetKey, longLeg.venue, shortLeg.venue, options.window)
+    ? options.lookupStability(agedLong.assetKey, agedLong.venue, agedShort.venue, options.window)
     : null;
-  const settled = options.lookupSettled?.(longLeg, shortLeg, options.window) ?? null;
+  const settled = options.lookupSettled?.(agedLong, agedShort, options.window) ?? null;
   const rawStability = settled?.stability?.sufficient
     ? settled.stability
     : localStability?.sufficient
       ? localStability
       : (settled?.stability ?? localStability);
-  const stability = attachCurrentDirectionFlip(rawStability, netAnn);
+  const stability = attachCurrentDirectionFlip(rawStability, fundingOk ? netAnn : null);
   const sampled = localStability?.sufficient ? localStability : null;
   const settledStatus: FundingArbSettledStatus = settled
     ? 'ready'
-    : (options.lookupSettledStatus?.(longLeg, shortLeg, options.window) ?? 'unavailable');
+    : (options.lookupSettledStatus?.(agedLong, agedShort, options.window) ?? 'unavailable');
   const cost = computePairCostEstimate(
-    longLeg,
-    shortLeg,
+    agedLong,
+    agedShort,
     netAnn,
     stability,
     options.execMode,
     options.varTier,
     options.paybackBasis,
     settled?.ann,
+    fundingOk,
   );
-  const book = computeOpenCloseSpread(longLeg, shortLeg, options.varTier);
-  const anyClosed = longLeg.marketStatus === 'closed' || shortLeg.marketStatus === 'closed';
-  const longBook = selectLegBidAsk(longLeg, options.varTier);
-  const shortBook = selectLegBidAsk(shortLeg, options.varTier);
-  const economics = computeFundingArbEconomics(longLeg, shortLeg, options, {
+  const book = computeOpenCloseSpread(agedLong, agedShort, options.varTier);
+  const anyClosed = agedLong.marketStatus === 'closed' || agedShort.marketStatus === 'closed';
+  const longBook = selectLegBidAsk(agedLong, options.varTier);
+  const shortBook = selectLegBidAsk(agedShort, options.varTier);
+  const economics = computeFundingArbEconomics(agedLong, agedShort, { ...options, now: evalNow }, {
     cost, book, netAnn, stability, settled, sampled,
   });
 
   return {
-    assetKey: longLeg.assetKey,
-    symbol: longLeg.symbol,
-    category: longLeg.category,
-    longVenue: longLeg.venue,
-    shortVenue: shortLeg.venue,
-    longSymbol: longLeg.contractSymbol,
-    shortSymbol: shortLeg.contractSymbol,
-    longQuoteCurrency: longLeg.quoteCurrency,
-    shortQuoteCurrency: shortLeg.quoteCurrency,
+    assetKey: agedLong.assetKey,
+    symbol: agedLong.symbol,
+    category: agedLong.category,
+    longVenue: agedLong.venue,
+    shortVenue: agedShort.venue,
+    longSymbol: agedLong.contractSymbol,
+    shortSymbol: agedShort.contractSymbol,
+    longQuoteCurrency: agedLong.quoteCurrency,
+    shortQuoteCurrency: agedShort.quoteCurrency,
     longBid: longBook.bid,
     longAsk: longBook.ask,
     shortBid: shortBook.bid,
     shortAsk: shortBook.ask,
-    longBidAskAt: longLeg.bidAskAt,
-    shortBidAskAt: shortLeg.bidAskAt,
-    longFundingAt: longLeg.fundingAt,
-    shortFundingAt: shortLeg.fundingAt,
-    longAnn: longLeg.annualized,
-    shortAnn: shortLeg.annualized,
+    longBidAskAt: agedLong.bidAskAt,
+    shortBidAskAt: agedShort.bidAskAt,
+    longFundingAt: agedLong.fundingAt,
+    shortFundingAt: agedShort.fundingAt,
+    longAnn: agedLong.annualized,
+    shortAnn: agedShort.annualized,
     netAnn,
     rate8hPct,
     dailyBps,
-    longIntervalHours: longLeg.intervalHours,
-    shortIntervalHours: shortLeg.intervalHours,
-    longNextFundingAt: longLeg.nextFundingAt,
-    shortNextFundingAt: shortLeg.nextFundingAt,
-    longMarketStatus: longLeg.marketStatus,
-    shortMarketStatus: shortLeg.marketStatus,
+    longIntervalHours: agedLong.intervalHours,
+    shortIntervalHours: agedShort.intervalHours,
+    longNextFundingAt: agedLong.nextFundingAt,
+    shortNextFundingAt: agedShort.nextFundingAt,
+    longMarketStatus: agedLong.marketStatus,
+    shortMarketStatus: agedShort.marketStatus,
     anyClosed,
     historyMeanAnn: settled?.ann ?? sampled?.meanDiff ?? null,
     historySource: settled ? 'settled' : sampled ? 'sampled' : null,
@@ -1158,8 +1316,8 @@ export function buildOpportunityRow(
     economics,
     venueCount,
     watchedId: options.watchedId ?? null,
-    longScaled: longLeg.scaled,
-    shortScaled: shortLeg.scaled,
+    longScaled: agedLong.scaled,
+    shortScaled: agedShort.scaled,
   };
 }
 
@@ -1169,6 +1327,7 @@ export function evaluateBetterLegRecommendation(
   currentShort: FundingArbVenueLeg,
   allAssetLegs: readonly FundingArbVenueLeg[],
   options: {
+    now?: number;
     window: FundingArbWindow;
     execMode: FundingArbExecMode;
     varTier: FundingArbVarTier;
@@ -1179,13 +1338,26 @@ export function evaluateBetterLegRecommendation(
     accept?: (candidate: FundingArbBetterLegRecommendation, long: FundingArbVenueLeg, short: FundingArbVenueLeg) => boolean;
   },
 ): FundingArbBetterLegRecommendation | null {
-  const openLegs = allAssetLegs.filter(leg => leg.marketStatus !== 'closed');
+  let agedCurrentLong = currentLong;
+  let agedCurrentShort = currentShort;
+  let candidateLegs: readonly FundingArbVenueLeg[] = allAssetLegs;
+  if (options.now !== undefined) {
+    const l = reageLegAt(currentLong, options.now);
+    const s = reageLegAt(currentShort, options.now);
+    if (!l || !s) return null;
+    agedCurrentLong = l;
+    agedCurrentShort = s;
+    candidateLegs = allAssetLegs
+      .map(leg => reageLegAt(leg, options.now!))
+      .filter((leg): leg is FundingArbVenueLeg => leg !== null);
+  }
+  const openLegs = candidateLegs.filter(leg => leg.marketStatus !== 'closed');
   if (openLegs.length < 2) return null;
 
-  const curNetAnn = round6(currentShort.annualized - currentLong.annualized);
+  const curNetAnn = round6(agedCurrentShort.annualized - agedCurrentLong.annualized);
   const useHistory = options.paybackBasis !== 'current';
   const curStab = useHistory
-    ? options.lookupStability?.(currentLong.assetKey, currentLong.venue, currentShort.venue, options.window)
+    ? options.lookupStability?.(agedCurrentLong.assetKey, agedCurrentLong.venue, agedCurrentShort.venue, options.window)
     : null;
   const minLift = options.minLiftAnn ?? 0.05; // 默认展示至少 +5%/年 提升
 
@@ -1194,7 +1366,7 @@ export function evaluateBetterLegRecommendation(
   for (const candLong of openLegs) {
     for (const candShort of openLegs) {
       if (candLong.venue === candShort.venue) continue;
-      if (candLong.venue === currentLong.venue && candShort.venue === currentShort.venue) continue;
+      if (candLong.venue === agedCurrentLong.venue && candShort.venue === agedCurrentShort.venue) continue;
 
       const targetNetAnn = round6(candShort.annualized - candLong.annualized);
       if (targetNetAnn <= 0) continue;
@@ -1213,7 +1385,7 @@ export function evaluateBetterLegRecommendation(
 
       // 换腿前后必须用同一口径（L230），不能把一组已结算年化与另一组的采样或实时年化相减。
       const settled = useHistory ? comparableSettlements(
-        options.lookupSettled, options.window, currentLong, currentShort, candLong, candShort,
+        options.lookupSettled, options.window, agedCurrentLong, agedCurrentShort, candLong, candShort,
       ) : null;
       let liftBasis: FundingArbMetricBasis = 'current';
       let curMetric = curNetAnn;
@@ -1230,8 +1402,8 @@ export function evaluateBetterLegRecommendation(
       const liftAnn = round6(targetMetric - curMetric);
       if (liftAnn < minLift) continue;
 
-      const replaceLong = candLong.venue !== currentLong.venue;
-      const replaceShort = candShort.venue !== currentShort.venue;
+      const replaceLong = candLong.venue !== agedCurrentLong.venue;
+      const replaceShort = candShort.venue !== agedCurrentShort.venue;
       const replaceSide: 'long' | 'short' | 'both' = replaceLong && replaceShort ? 'both' : replaceLong ? 'long' : 'short';
 
       // 计算切换摩擦：平旧腿 + 开新腿（按单腿往返半程近似，等价平旧腿半程+开新腿半程 = 0.5*(oldCost + newCost)）
@@ -1251,8 +1423,8 @@ export function evaluateBetterLegRecommendation(
         switchCostBps = round2((switchCostBps ?? 0) + (oldC.totalBps + newC.totalBps) / 2);
       };
 
-      if (replaceLong) addSwitchLeg(currentLong, candLong);
-      if (replaceShort) addSwitchLeg(currentShort, candShort);
+      if (replaceLong) addSwitchLeg(agedCurrentLong, candLong);
+      if (replaceShort) addSwitchLeg(agedCurrentShort, candShort);
       if (!costComplete) switchCostBps = null;
 
       let switchPaybackDays: number | null = null;
@@ -1383,10 +1555,12 @@ export function buildAllCandidatePairs(
 ): { allPairs: FundingArbOpportunityRow[]; multiVenueAssets: number } {
   const allPairs: FundingArbOpportunityRow[] = [];
   let multiVenueAssets = 0;
-  const pairOptions = { ...options, now: options.now ?? snapshot.capturedAt, watchedId: null as string | null };
+  const evalNow = options.now ?? snapshot.capturedAt;
+  const agedSnapshot = reageSnapshot(snapshot, evalNow);
+  const pairOptions = { ...options, now: evalNow, watchedId: null as string | null };
   const watches = options.watchlistMap;
 
-  for (const legs of snapshot.byAsset.values()) {
+  for (const legs of agedSnapshot.byAsset.values()) {
     if (legs.length < 2) continue;
     multiVenueAssets++;
     const n = legs.length;

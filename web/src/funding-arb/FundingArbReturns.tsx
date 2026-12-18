@@ -48,11 +48,15 @@ const basisText = (bps: number | null | undefined) => bps == null ? '—' : `${b
 
 export function estimateExpired(row: FundingArbOpportunityRow, now: number) {
   const e = row.economics;
-  return (e.depthStatus === 'verified' && e.depthAt != null && now - e.depthAt > 10_000)
-    || now - row.longFundingAt > (row.longVenue === 'variational' ? 90_000 : 300_000)
-    || now - row.shortFundingAt > (row.shortVenue === 'variational' ? 90_000 : 300_000)
-    || (row.longBidAskAt != null && now - row.longBidAskAt > 60_000)
-    || (row.shortBidAskAt != null && now - row.shortBidAskAt > 60_000)
+  const skewed = (t: number | null | undefined) => t != null && (!Number.isFinite(t) || t > now + 5_000);
+  const hasBookSpread = row.book.openSpreadBps !== null || row.book.closeSpreadBps !== null;
+  const bookTtl = (venue: FundingArbOpportunityRow['longVenue']) =>
+    hasBookSpread ? 60_000 : venue === 'variational' ? 600_000 : 60_000;
+  return (e.depthStatus === 'verified' && e.depthAt != null && (now - e.depthAt > 10_000 || skewed(e.depthAt)))
+    || now - row.longFundingAt > (row.longVenue === 'variational' ? 90_000 : 300_000) || skewed(row.longFundingAt)
+    || now - row.shortFundingAt > (row.shortVenue === 'variational' ? 90_000 : 300_000) || skewed(row.shortFundingAt)
+    || (row.longBidAskAt != null && (now - row.longBidAskAt > bookTtl(row.longVenue) || skewed(row.longBidAskAt)))
+    || (row.shortBidAskAt != null && (now - row.shortBidAskAt > bookTtl(row.shortVenue) || skewed(row.shortBidAskAt)))
     || (row.longNextFundingAt != null && now >= row.longNextFundingAt)
     || (row.shortNextFundingAt != null && now >= row.shortNextFundingAt);
 }
@@ -129,7 +133,7 @@ export function Projection({ detail, row, now, stale, native }: {
   return <section className="panel funding-arb-projection" aria-label="持有收益测算">
     <div className="panel-heading">
       <h2>{e.holdingHours} 小时净收益测算</h2>
-      {native && <DraftButton row={row} stale={stale || expired} />}
+      {native && <DraftButton row={row} stale={stale || view.expired || expired} />}
     </div>
     <div className="panel-body">
       <div className="funding-arb-return-head">

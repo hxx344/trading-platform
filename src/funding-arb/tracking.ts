@@ -5,7 +5,7 @@ import { settlementSlot } from '../vendor/funding-schedule.ts';
 import { hasSettlementGap, settlementGaps, type PerpetualFundingLeg } from '../vendor/perpetual-funding-history.ts';
 import { matchesSettledLeg } from './settled.ts';
 import {
-  FUNDING_ARB_STEP_MS, fundingArbBucketFloor, round2, round6,
+  FUNDING_ARB_STEP_MS, fundingArbBucketFloor, legIdentity, round2, round6,
   type FundingArbHours, type FundingArbVenueId, type FundingArbVenueLeg, type WatchlistPairRecord,
 } from './types.ts';
 
@@ -64,11 +64,7 @@ export interface FundingArbTrackingDetail {
   }[];
 }
 
-export function legIdentity(leg: Pick<FundingArbVenueLeg,
-  'assetKey' | 'venue' | 'contractSymbol' | 'quoteCurrency' | 'scaled' | 'historyIdentity' | 'listedAt'>): string {
-  return JSON.stringify([leg.assetKey, leg.venue, leg.contractSymbol, leg.quoteCurrency, leg.scaled,
-    leg.historyIdentity === undefined ? '' : leg.historyIdentity, leg.listedAt ?? null]);
-}
+export { legIdentity };
 
 export function watchMatches(record: WatchlistPairRecord, long?: FundingArbVenueLeg, short?: FundingArbVenueLeg): boolean {
   return Boolean(long && short && long.venue === record.longVenue && short.venue === record.shortVenue

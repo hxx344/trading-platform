@@ -1,5 +1,5 @@
 // Types for perpetual-market-metrics-service.mjs (the workbench's perpetual-market-metrics.mjs, c84ba27).
-import type { PerpetualMarketMetricsReport } from './perpetual-market-metrics.ts';
+import type { PerpetualMarketMetricsReadInput, PerpetualMarketMetricsReport } from './perpetual-market-metrics.ts';
 import type { PerpetualMetricsReader } from './perpetual-metrics-reader.mjs';
 import type { PerpetualMarket, PerpetualQuote } from './perpetual-stream.mjs';
 
@@ -21,8 +21,8 @@ export interface PerpetualMarketMetricsService {
   start(): void;
   stop(): Promise<void>;
   collect(): Promise<void>;
-  /** Throws an Error with `status: 400` for an invalid batch. */
-  read(input: unknown): PerpetualMarketMetricsReport;
+  /** Accepts `{ pairs }` (<=30 pairs) or `{ legs }` (<=30 single legs). Throws an Error with `status: 400` for an invalid batch. */
+  read(input: PerpetualMarketMetricsReadInput | unknown): PerpetualMarketMetricsReport;
   metrics(): { cached: number; inFlight: number; storageError: string };
 }
 export declare function perpetualMetricsIdentity(market: PerpetualMarket): string;

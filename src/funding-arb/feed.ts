@@ -30,6 +30,7 @@ import { buildFundingArbSnapshot, type FundingArbRawPerpetualQuote } from './sna
 import {
   openFundingArbStore,
   type FundingArbStore,
+  type StoredAlertHistoryRow,
   type StoredAlertRuleState,
   type LegBucketSample,
   type SaveWatchlistPairInput,
@@ -44,8 +45,10 @@ import {
   evaluateBetterLegRecommendation,
   filterAndPaginateOpportunities,
   parseAssetKey,
+  reageSnapshot,
   round2,
   round6,
+  watchRuleKeys,
   windowForHours,
   type FundingArbDetailView,
   type FundingArbEconomicsParams,
@@ -110,7 +113,7 @@ export interface FundingArbFeedOptions {
   externalFetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   enableExternalFallback?: boolean;
   alertRobotName?: string | null;
-  alertNotify?: (text: string, card?: FeishuCard) => boolean;
+  alertNotify?: (text: string, card?: FeishuCard, eventKeys?: readonly string[]) => boolean;
   alertSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
 }
 
@@ -304,6 +307,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     snapshot: FundingArbMarketSnapshot,
     optionsEval: Partial<FundingArbEconomicsParams> & { window: FundingArbWindow; execMode: FundingArbExecMode; varTier: FundingArbVarTier; paybackBasis: FundingArbPaybackBasis },
     ts: number,
+    rawSnapshot: FundingArbMarketSnapshot = snapshot,
   ): WatchlistPairEvalView[] {
     const records = store.listWatchlist();
     const lookupStability = (assetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId, window: FundingArbWindow) =>
@@ -316,6 +320,21 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const longLeg = legs.find(l => l.venue === record.longVenue);
       const shortLeg = legs.find(l => l.venue === record.shortVenue);
       if (!longLeg || !shortLeg) {
+        const rawLegs = rawSnapshot.byAsset.get(record.assetKey) ?? [];
+        const rawLong = rawLegs.find(l => l.venue === record.longVenue);
+        const rawShort = rawLegs.find(l => l.venue === record.shortVenue);
+        const expiredNames: string[] = [];
+        if (!longLeg && rawLong) expiredNames.push(VENUE_META_MAP.get(record.longVenue)?.name ?? record.longVenue);
+        if (!shortLeg && rawShort) expiredNames.push(VENUE_META_MAP.get(record.shortVenue)?.name ?? record.shortVenue);
+        if (expiredNames.length > 0) {
+          return {
+            record,
+            status: 'stale',
+            statusNote: `资金费数据已过期，暂停跟踪：${expiredNames.join('、')}`,
+            opportunity: null,
+            betterLeg: null,
+          };
+        }
         const missingNames: string[] = [];
         if (!longLeg) missingNames.push(VENUE_META_MAP.get(record.longVenue)?.name ?? record.longVenue);
         if (!shortLeg) missingNames.push(VENUE_META_MAP.get(record.shortVenue)?.name ?? record.shortVenue);
@@ -345,6 +364,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const statusNote = opportunity.anyClosed ? '存在休市腿，暂不触发新机会或异动重武装' : null;
       const betterLeg = status === 'ok'
         ? evaluateBetterLegRecommendation(longLeg, shortLeg, legs, {
+            now: ts,
             window: optionsEval.window,
             execMode: optionsEval.execMode,
             varTier: optionsEval.varTier,
@@ -368,10 +388,11 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
    * scope 为 watch 时只评估自选规则（5 秒一轮），all 时另含全市场机会（随 60 秒采样）。
    * 没能进入发送队列的告警不提交其触发状态，规则保持武装，下轮重试；失败历史按规则限频。
    */
-  function runAlertEvaluation(snapshot: FundingArbMarketSnapshot, scope: 'all' | 'watch' = 'all'): void {
+  function runAlertEvaluation(rawSnapshot: FundingArbMarketSnapshot, scope: 'all' | 'watch' = 'all'): void {
     const config = currentAlertConfig();
     if (!config.enabled) return;
-    const ts = snapshot.capturedAt;
+    const ts = now();
+    const snapshot = reageSnapshot(rawSnapshot, ts);
     const lookupStability = (assetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId, window: FundingArbWindow) =>
       store.pairStability(assetKey, longVenue, shortVenue, window, ts);
 
@@ -412,6 +433,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       snapshot,
       { window: config.oppWindow, execMode: 'taker', varTier: '1k', paybackBasis: 'hist' },
       ts,
+      rawSnapshot,
     );
     const states = store.getAlertStates();
     const { actions, stateUpdates } = evaluateFundingArbAlerts({
@@ -428,11 +450,12 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
     const undelivered = new Set<string>();
     const retryStates: StoredAlertRuleState[] = [];
+    const historyEntries: Omit<StoredAlertHistoryRow, 'id'>[] = [];
     for (const action of actions) {
       let delivered: 'sent' | 'no_robot' | 'failed' = 'no_robot';
       if (options.alertNotify) {
         try {
-          delivered = options.alertNotify(action.text, action.card) ? 'sent' : 'failed';
+          delivered = options.alertNotify(action.text, action.card, action.eventKeys) ? 'sent' : 'failed';
         } catch {
           delivered = 'failed';
         }
@@ -447,25 +470,25 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       } else {
         for (const key of action.ruleKeys) alertFailureLoggedAt.delete(key);
       }
-      store.appendAlertHistory(
-        {
-          at: ts,
-          kind: action.kind,
-          assetKey: action.assetKey,
-          symbol: action.symbol,
-          longVenue: action.longVenue,
-          shortVenue: action.shortVenue,
-          severity: action.severity,
-          message: action.message,
-          delivered,
-        },
-        FUNDING_ARB_ALERT_HISTORY_MAX,
-      );
+      historyEntries.push({
+        at: ts,
+        kind: action.kind,
+        assetKey: action.assetKey,
+        symbol: action.symbol,
+        longVenue: action.longVenue,
+        shortVenue: action.shortVenue,
+        severity: action.severity,
+        message: action.message,
+        delivered,
+      });
     }
-    for (const update of stateUpdates) {
-      if (!undelivered.has(update.ruleKey)) store.upsertAlertState(update);
+    const statesToPersist = [
+      ...stateUpdates.filter(update => !undelivered.has(update.ruleKey)),
+      ...retryStates,
+    ];
+    if (statesToPersist.length > 0 || historyEntries.length > 0) {
+      store.commitAlertEvaluation(statesToPersist, historyEntries, FUNDING_ARB_ALERT_HISTORY_MAX);
     }
-    for (const update of retryStates) store.upsertAlertState(update);
   }
 
   async function sampleOnce(signal?: AbortSignal): Promise<FundingArbMarketSnapshot> {
@@ -530,7 +553,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     if (viewOpts?.touch && !options.perpetual?.()?.running() && enableFallback) {
       fallbackCollector.touch();
     }
-    const snapshot = viewSnapshot();
+    const rawSnapshot = viewSnapshot();
+    const snapshot = reageSnapshot(rawSnapshot, ts);
 
     const watchlistRecords = matchingWatches(snapshot);
     const watchlistMap = new Map<string, string>();
@@ -576,9 +600,11 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       snapshot,
       query,
       ts,
+      rawSnapshot,
     );
     if (viewOpts?.touch) {
       for (const item of watchlist) {
+        if (!item.opportunity) continue;
         const legs = snapshot.byAsset.get(item.record.assetKey);
         const a = legs?.find(l => l.venue === item.record.longVenue), b = legs?.find(l => l.venue === item.record.shortVenue);
         if (a && b) liquidityLegs.push(a, b);
@@ -668,38 +694,13 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const paybackBasis: FundingArbPaybackBasis = detailOpts.paybackBasis ?? 'hist';
       const ts = now();
 
-      if (detailOpts.touch && !options.perpetual?.()?.running() && enableFallback) {
+      if (detailOpts.touch && !detailOpts.noFetch && !options.perpetual?.()?.running() && enableFallback) {
         fallbackCollector.touch();
       }
-      const snapshot = viewSnapshot();
+      const rawSnapshot = viewSnapshot();
+      const snapshot = reageSnapshot(rawSnapshot, ts);
       const assetLegs = snapshot.byAsset.get(parsed.assetKey) ?? [];
-      if (detailOpts.touch) liquidity.request(assetLegs);
-
-      const legs: FundingArbVenueMatrixRow[] = assetLegs
-        .map(leg => ({
-          venue: leg.venue,
-          venueName: VENUE_META_MAP.get(leg.venue)?.name ?? leg.venue,
-          kind: VENUE_META_MAP.get(leg.venue)?.kind ?? 'cex',
-          contractSymbol: leg.contractSymbol,
-          quoteCurrency: leg.quoteCurrency,
-          annualized: leg.annualized,
-          rate: leg.rate,
-          intervalHours: leg.intervalHours,
-          nextFundingAt: leg.nextFundingAt,
-          bid: leg.bid,
-          ask: leg.ask,
-          mark: leg.mark,
-          spreadBps: leg.spreadBps,
-          spread1kBps: leg.spread1kBps,
-          spread100kBps: leg.spread100kBps,
-          takerFeeBps: leg.takerFeeBps,
-          marketStatus: leg.marketStatus,
-          ...liquidity.leg(leg),
-          fundingAt: leg.fundingAt,
-          bidAskAt: leg.bidAskAt,
-          scaled: leg.scaled,
-        }))
-        .sort((a, b) => a.annualized - b.annualized);
+      if (detailOpts.touch && !detailOpts.noFetch) liquidity.request(assetLegs);
 
       const watchlistAll = matchingWatches(snapshot);
       const watchlistMatches = watchlistAll.filter(r => r.assetKey === parsed.assetKey);
@@ -754,51 +755,95 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         longLeg && shortLeg ? history.detail(longLeg, shortLeg, detailOpts.signal, detailOpts.noFetch ? { noFetch: true } : undefined) : null,
         detailOpts.touch && !detailOpts.noFetch && longLeg && shortLeg ? depth.inspect(longLeg, shortLeg, notional) : undefined,
       ]);
-      if (latestSnapshot !== snapshot && [longLeg, shortLeg].some(leg => leg
+      if (latestSnapshot !== rawSnapshot && [longLeg, shortLeg].some(leg => leg
         && !latestSnapshot?.byAsset.get(leg.assetKey)?.some(next => legIdentity(leg) === legIdentity(next)))) {
         throw new ContractError(409, 'stale_pair', '查询期间合约变更，请刷新');
       }
       const settledTs = now();
+      const postRawSnapshot = latestSnapshot ?? rawSnapshot;
+      const postSnapshot = reageSnapshot(postRawSnapshot, settledTs);
+      const postAssetLegs = postSnapshot.byAsset.get(parsed.assetKey) ?? [];
+      const agedLong = longLeg
+        ? postAssetLegs.find(l => l.venue === longLeg!.venue && legIdentity(l) === legIdentity(longLeg!))
+        : undefined;
+      const agedShort = shortLeg
+        ? postAssetLegs.find(l => l.venue === shortLeg!.venue && legIdentity(l) === legIdentity(shortLeg!))
+        : undefined;
+
+      const legs: FundingArbVenueMatrixRow[] = postAssetLegs
+        .map(leg => ({
+          venue: leg.venue,
+          venueName: VENUE_META_MAP.get(leg.venue)?.name ?? leg.venue,
+          kind: VENUE_META_MAP.get(leg.venue)?.kind ?? 'cex',
+          contractSymbol: leg.contractSymbol,
+          quoteCurrency: leg.quoteCurrency,
+          annualized: leg.annualized,
+          rate: leg.rate,
+          intervalHours: leg.intervalHours,
+          nextFundingAt: leg.nextFundingAt,
+          bid: leg.bid,
+          ask: leg.ask,
+          mark: leg.mark,
+          spreadBps: leg.spreadBps,
+          spread1kBps: leg.spread1kBps,
+          spread100kBps: leg.spread100kBps,
+          takerFeeBps: leg.takerFeeBps,
+          marketStatus: leg.marketStatus,
+          ...liquidity.leg(leg),
+          fundingAt: leg.fundingAt,
+          bidAskAt: leg.bidAskAt,
+          scaled: leg.scaled,
+        }))
+        .sort((a, b) => a.annualized - b.annualized);
+
+      const postWatchlistMatches = matchingWatches(postSnapshot).filter(r => r.assetKey === parsed.assetKey);
+      const postWatchlistMap = new Map<string, string>();
+      for (const r of postWatchlistMatches) {
+        postWatchlistMap.set(`${r.assetKey}\0${r.longVenue}\0${r.shortVenue}`, r.id);
+      }
+      const lookupStabilitySettled = (ak: string, lv: FundingArbVenueId, sv: FundingArbVenueId, w: FundingArbWindow) =>
+        store.pairStability(ak, lv, sv, w, settledTs);
       const lookupSettled = history.lookup(settledTs);
       const lookupSettledStatus = history.status(settledTs);
-      const selectedPair = longLeg && shortLeg
-        ? buildOpportunityRow(longLeg, shortLeg, assetLegs.length, {
+      const selectedPair = agedLong && agedShort
+        ? buildOpportunityRow(agedLong, agedShort, postAssetLegs.length, {
             ...detailOpts, now: settledTs, lookupDepth: depth.lookup,
             window,
             execMode,
             varTier,
             paybackBasis,
-            lookupStability,
+            lookupStability: lookupStabilitySettled,
             lookupSettled,
             lookupSettledStatus,
-            watchedId: watchlistMap.get(`${parsed.assetKey}\0${longLeg.venue}\0${shortLeg.venue}`) ?? null,
+            watchedId: postWatchlistMap.get(`${parsed.assetKey}\0${agedLong.venue}\0${agedShort.venue}`) ?? null,
           })
         : null;
 
-      if (selectedPair && longLeg && shortLeg) {
-        attachReturns(selectedPair, longLeg, shortLeg, window, varTier, settledTs);
-        attachLiquidity(selectedPair, longLeg, shortLeg, notional);
+      if (selectedPair && agedLong && agedShort) {
+        attachReturns(selectedPair, agedLong, agedShort, window, varTier, settledTs);
+        attachLiquidity(selectedPair, agedLong, agedShort, notional);
       }
-      const betterLeg = longLeg && shortLeg
-        ? evaluateBetterLegRecommendation(longLeg, shortLeg, assetLegs, {
+      const betterLeg = agedLong && agedShort
+        ? evaluateBetterLegRecommendation(agedLong, agedShort, postAssetLegs, {
+            now: settledTs,
             window,
             execMode,
             varTier,
             paybackBasis,
-            lookupStability,
+            lookupStability: lookupStabilitySettled,
             lookupSettled,
             minLiftAnn: 0.05,
           })
         : null;
 
       const histData = chosenLongVenue && chosenShortVenue && chosenLongVenue !== chosenShortVenue
-        ? store.pairHistory(parsed.assetKey, chosenLongVenue, chosenShortVenue, hours, ts)
+        ? store.pairHistory(parsed.assetKey, chosenLongVenue, chosenShortVenue, hours, settledTs)
         : { points: [], stability: null };
 
       const meta = store.meta();
       return {
-        generatedAt: ts,
-        capturedAt: snapshot.capturedAt,
+        generatedAt: settledTs,
+        capturedAt: postRawSnapshot.capturedAt,
         assetKey: parsed.assetKey,
         symbol: parsed.symbol,
         category: parsed.category,
@@ -809,7 +854,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         paybackBasis,
         legs,
         selectedPair,
-        depth: longLeg && shortLeg ? depth.lookup(longLeg, shortLeg, notional) : null,
+        depth: agedLong && agedShort ? depth.lookup(agedLong, agedShort, notional) : null,
         tracking: longLeg && shortLeg ? store.trackingDetail(longLeg, shortLeg, hours, settledTs, history.records, notional) : null,
         betterLeg,
         history: {
@@ -819,7 +864,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
           stability: selectedPair?.stability ?? histData.stability,
         },
         settled,
-        watchlistMatches,
+        watchlistMatches: postWatchlistMatches,
       };
     },
 
@@ -827,7 +872,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const ts = now();
       const remaining = FUNDING_ARB_REFRESH_COOLDOWN_MS - (ts - lastRefreshAt);
       if (lastRefreshAt > 0 && remaining > 0) {
-        const snap = viewSnapshot();
+        const snap = reageSnapshot(viewSnapshot(), ts);
         let multi = 0;
         for (const legs of snap.byAsset.values()) if (legs.length >= 2) multi++;
         return {
@@ -862,7 +907,18 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     },
 
     saveWatchlist(input: SaveWatchlistPairInput): FundingArbStateView {
-      store.saveWatchlist(input, now(), viewSnapshot());
+      const ts = now();
+      const prev = input.id ? store.listWatchlist().find(r => r.id === input.id) : undefined;
+      const saved = store.saveWatchlist(input, ts, reageSnapshot(viewSnapshot(), ts));
+      if (prev) {
+        if ((prev.alertEpoch ?? 1) !== (saved.alertEpoch ?? 1)) {
+          for (const key of watchRuleKeys(saved.id)) alertFailureLoggedAt.delete(key);
+        } else {
+          if (prev.minGapAnnPct !== saved.minGapAnnPct) alertFailureLoggedAt.delete(`watch:narrow:${saved.id}`);
+          if (prev.openSpreadTargetBps !== saved.openSpreadTargetBps) alertFailureLoggedAt.delete(`watch:open:${saved.id}`);
+          if (prev.closeSpreadTargetBps !== saved.closeSpreadTargetBps) alertFailureLoggedAt.delete(`watch:close:${saved.id}`);
+        }
+      }
       writeEpoch++;
       history.setWatchlist(store.listWatchlist());
       return buildStateView();
@@ -871,8 +927,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     deleteWatchlist(id: string): FundingArbStateView {
       const removed = store.deleteWatchlist(id);
       if (!removed) throw new ContractError(404, 'not_found', '待删除的自选对不存在');
-      // 自选 id 不复用，留下的触发与迟滞状态再无用处。
-      store.deleteAlertStates(['narrow', 'flip', 'better', 'open', 'close'].map(kind => `watch:${kind}:${id}`));
+      for (const key of watchRuleKeys(id)) alertFailureLoggedAt.delete(key);
       writeEpoch++;
       history.setWatchlist(store.listWatchlist());
       return buildStateView();

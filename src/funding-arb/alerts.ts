@@ -31,6 +31,7 @@ import {
   round2,
   round6,
   venueDisplayName,
+  watchRuleScope,
   type FundingArbBetterLegRecommendation,
   type FundingArbCategory,
   type FundingArbMarketSnapshot,
@@ -464,6 +465,8 @@ export interface EvaluatedAlertAction {
   kind: FundingArbAlertKind;
   /** 本次触发所解除武装的规则。发送失败时调用方不提交这些规则的状态。 */
   ruleKeys: string[];
+  /** 跨库幂等事件键（与 ruleKeys 一一对应）：基于持久代次与期次确定性生成，崩溃重启重试可由 outbox once 去重。 */
+  eventKeys: string[];
   /** 发送失败时改为写入的状态：保持武装，只推进确认进度，避免重试时确认因断档清零。 */
   retryStates?: StoredAlertRuleState[];
   severity: FundingArbAlertSeverity;
@@ -498,6 +501,39 @@ function getState(states: ReadonlyMap<string, StoredAlertRuleState>, ruleKey: st
   const found = states.get(ruleKey);
   if (found) return { ...found };
   return { ruleKey, armed: true, lastTriggeredAt: null, lastValue: null, meta: null, updatedAt: 0 };
+}
+
+/** 读取自选规则状态并校验不可变组合作用域；若自选已换腿/换约或已升级代次，则丢弃旧状态从头初始化。 */
+function getWatchState(
+  states: ReadonlyMap<string, StoredAlertRuleState>,
+  ruleKey: string,
+  expectedScope: string,
+  alertEpoch: number,
+): StoredAlertRuleState {
+  const found = states.get(ruleKey);
+  if (found) {
+    if (found.scope != null ? found.scope === expectedScope : alertEpoch <= 1) {
+      return { ...found, scope: expectedScope, episode: found.episode ?? 0 };
+    }
+  }
+  return {
+    ruleKey,
+    armed: true,
+    lastTriggeredAt: null,
+    lastValue: null,
+    meta: null,
+    updatedAt: 0,
+    scope: expectedScope,
+    episode: 0,
+  };
+}
+
+function oppEventKey(ruleKey: string, episode: number): string {
+  return `funding-arb:${ruleKey}:ep${episode}`;
+}
+
+function watchEventKey(ruleKey: string, alertEpoch: number, episode: number): string {
+  return `funding-arb:${ruleKey}:e${alertEpoch}:ep${episode}`;
 }
 
 interface Confirmation { since: number; lastAt: number; count: number }
@@ -729,10 +765,12 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
       for (let i = 0; i < individualCount; i++) {
         const { row, ruleKey } = qualified[i]!;
         const st = getState(states, ruleKey);
+        const ep = st.episode ?? 0;
         const { text, card } = buildOpportunityCard(row, config.oppWindow, now);
         actions.push({
           kind: 'new_stable_opportunity',
           ruleKeys: [ruleKey],
+          eventKeys: [oppEventKey(ruleKey, ep)],
           severity: 'opportunity',
           assetKey: row.assetKey,
           symbol: row.symbol,
@@ -742,7 +780,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           text,
           card,
         });
-        setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, updatedAt: now });
+        setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, updatedAt: now, episode: ep + 1 });
       }
 
       if (qualified.length > individualCount) {
@@ -750,9 +788,17 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
         const overflowRows = overflow.map(item => item.row);
         const { text, card } = buildOpportunityBatchSummaryCard(overflowRows, config.oppWindow, now);
         const first = overflowRows[0]!;
+        const overflowEventKeys: string[] = [];
+        for (const { row, ruleKey } of overflow) {
+          const st = getState(states, ruleKey);
+          const ep = st.episode ?? 0;
+          overflowEventKeys.push(oppEventKey(ruleKey, ep));
+          setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, updatedAt: now, episode: ep + 1 });
+        }
         actions.push({
           kind: 'new_stable_opportunity',
           ruleKeys: overflow.map(item => item.ruleKey),
+          eventKeys: overflowEventKeys,
           severity: 'opportunity',
           assetKey: first.assetKey,
           symbol: `${first.symbol} 等 ${overflowRows.length} 组`,
@@ -762,10 +808,6 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           text,
           card,
         });
-        for (const { row, ruleKey } of overflow) {
-          const st = getState(states, ruleKey);
-          setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, updatedAt: now });
-        }
       }
     }
   }
@@ -781,13 +823,19 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
     if (item.status !== 'ok' || !item.opportunity || item.opportunity.anyClosed) continue;
 
     const row = item.opportunity;
+    const watchLegs = snapshot.byAsset.get(rec.assetKey) ?? [];
+    const curLongForScope = watchLegs.find(l => l.venue === rec.longVenue);
+    const curShortForScope = watchLegs.find(l => l.venue === rec.shortVenue);
+    const watchEpoch = rec.alertEpoch ?? 1;
+    const watchScope = watchRuleScope(rec, row);
 
     // 2a) 费差收窄（持续 3 分钟、至少两次观测确认）
     if (config.watchGapNarrowEnabled) {
       const thPct = rec.minGapAnnPct ?? config.watchGapNarrowPct;
       const thDec = thPct / 100;
       const ruleKey = `watch:narrow:${rec.id}`;
-      const st = getState(states, ruleKey);
+      const st = getWatchState(states, ruleKey, watchScope, watchEpoch);
+      const ep = st.episode ?? 0;
       if (row.netAnn < thDec) {
         if (st.armed) {
           const c = advanceConfirmation(parseConfirmation(st.meta), now);
@@ -803,7 +851,8 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             actions.push({
               kind: 'watch_gap_narrow',
               ruleKeys: [ruleKey],
-              retryStates: [{ ...st, lastValue: row.netAnn, meta: confirmationMeta(c), updatedAt: now }],
+              eventKeys: [watchEventKey(ruleKey, watchEpoch, ep)],
+              retryStates: [{ ...st, lastValue: row.netAnn, meta: confirmationMeta(c), updatedAt: now, scope: watchScope, episode: ep }],
               severity: 'warning',
               assetKey: rec.assetKey,
               symbol: rec.symbol,
@@ -813,22 +862,23 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
               text,
               card,
             });
-            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, meta: null, updatedAt: now });
+            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, meta: null, updatedAt: now, scope: watchScope, episode: ep + 1 });
           } else {
-            setUpdate({ ...st, lastValue: row.netAnn, meta: confirmationMeta(c), updatedAt: now });
+            setUpdate({ ...st, lastValue: row.netAnn, meta: confirmationMeta(c), updatedAt: now, scope: watchScope, episode: ep });
           }
         }
       } else if (!st.armed && row.netAnn >= thDec + WATCH_NARROW_REARM_PP) {
-        setUpdate({ ...st, armed: true, lastValue: row.netAnn, meta: null, updatedAt: now });
+        setUpdate({ ...st, armed: true, lastValue: row.netAnn, meta: null, updatedAt: now, scope: watchScope, episode: ep });
       } else if (st.armed && st.meta !== null) {
-        setUpdate({ ...st, lastValue: row.netAnn, meta: null, updatedAt: now });
+        setUpdate({ ...st, lastValue: row.netAnn, meta: null, updatedAt: now, scope: watchScope, episode: ep });
       }
     }
 
     // 2b) 方向反转（<= -2% 持续 3 分钟、至少两次观测确认，回升 >= +2% 重武装）
     if (config.watchFlipEnabled) {
       const ruleKey = `watch:flip:${rec.id}`;
-      const st = getState(states, ruleKey);
+      const st = getWatchState(states, ruleKey, watchScope, watchEpoch);
+      const ep = st.episode ?? 0;
       if (row.netAnn <= -WATCH_FLIP_THRESHOLD) {
         if (st.armed) {
           const c = advanceConfirmation(parseConfirmation(st.meta), now);
@@ -844,7 +894,8 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             actions.push({
               kind: 'watch_direction_flip',
               ruleKeys: [ruleKey],
-              retryStates: [{ ...st, lastValue: row.netAnn, meta: confirmationMeta(c, true), updatedAt: now }],
+              eventKeys: [watchEventKey(ruleKey, watchEpoch, ep)],
+              retryStates: [{ ...st, lastValue: row.netAnn, meta: confirmationMeta(c, true), updatedAt: now, scope: watchScope, episode: ep }],
               severity: 'critical',
               assetKey: rec.assetKey,
               symbol: rec.symbol,
@@ -854,25 +905,26 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
               text,
               card,
             });
-            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, meta: null, updatedAt: now });
+            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, meta: null, updatedAt: now, scope: watchScope, episode: ep + 1 });
           } else {
-            setUpdate({ ...st, lastValue: row.netAnn, meta: confirmationMeta(c, true), updatedAt: now });
+            setUpdate({ ...st, lastValue: row.netAnn, meta: confirmationMeta(c, true), updatedAt: now, scope: watchScope, episode: ep });
           }
         }
       } else if (!st.armed && row.netAnn >= WATCH_FLIP_THRESHOLD) {
-        setUpdate({ ...st, armed: true, lastValue: row.netAnn, meta: null, updatedAt: now });
+        setUpdate({ ...st, armed: true, lastValue: row.netAnn, meta: null, updatedAt: now, scope: watchScope, episode: ep });
       } else if (st.armed && st.meta !== null) {
-        setUpdate({ ...st, lastValue: row.netAnn, meta: null, updatedAt: now });
+        setUpdate({ ...st, lastValue: row.netAnn, meta: null, updatedAt: now, scope: watchScope, episode: ep });
       }
     }
 
     // 2c) 同币更优腿推荐
     if (config.watchBetterLegEnabled && opportunityBookAvailable(row, now)) {
       const ruleKey = `watch:better:${rec.id}`;
-      const st = getState(states, ruleKey);
-      const legs = snapshot.byAsset.get(rec.assetKey) ?? [];
-      const curLong = legs.find(l => l.venue === rec.longVenue);
-      const curShort = legs.find(l => l.venue === rec.shortVenue);
+      const st = getWatchState(states, ruleKey, watchScope, watchEpoch);
+      const ep = st.episode ?? 0;
+      const legs = watchLegs;
+      const curLong = curLongForScope;
+      const curShort = curShortForScope;
       if (curLong && curShort && curLong.marketStatus !== 'closed' && curShort.marketStatus !== 'closed') {
         const deltaDec = config.watchBetterLegDeltaPct / 100;
         let highestLift: number | null = null;
@@ -917,6 +969,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             actions.push({
               kind: 'watch_better_leg',
               ruleKeys: [ruleKey],
+              eventKeys: [watchEventKey(ruleKey, watchEpoch, ep)],
               severity: 'opportunity',
               assetKey: rec.assetKey,
               symbol: rec.symbol,
@@ -928,13 +981,13 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             });
             const { targetLongVenue, targetShortVenue, liftBasis } = bestAlt;
             const meta = JSON.stringify({ targetLongVenue, targetShortVenue, liftBasis, window: config.oppWindow });
-            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: bestAlt.liftAnn, meta, updatedAt: now });
+            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: bestAlt.liftAnn, meta, updatedAt: now, scope: watchScope, episode: ep + 1 });
           }
         } else if (!st.armed && (highestLift ?? 0) < deltaDec * BETTER_LEG_REARM_RATIO) {
           // 旧版未保存目标时也需要有效候选。新触发须用原目标、窗口和数据来源证实回落。
           const lift = st.meta ? previousLift(input, row, st.meta) : highestLift;
           if (lift !== null && lift < deltaDec * BETTER_LEG_REARM_RATIO) {
-            setUpdate({ ...st, armed: true, lastValue: lift, updatedAt: now });
+            setUpdate({ ...st, armed: true, lastValue: lift, updatedAt: now, scope: watchScope, episode: ep });
           }
         }
       }
@@ -945,7 +998,8 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
       const spreadSourceOk = !row.book.ratioGuarded;
       if (rec.openSpreadTargetBps !== null) {
         const ruleKey = `watch:open:${rec.id}`;
-        const st = getState(states, ruleKey);
+        const st = getWatchState(states, ruleKey, watchScope, watchEpoch);
+        const ep = st.episode ?? 0;
         const val = row.book.openSpreadBps;
         const outcome = evaluateSpreadHysteresis(st, val, rec.openSpreadTargetBps, watchCooldownMs, spreadSourceOk, now);
         if (outcome === 'triggered' && val !== null) {
@@ -959,6 +1013,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           actions.push({
             kind: 'watch_open_spread',
             ruleKeys: [ruleKey],
+            eventKeys: [watchEventKey(ruleKey, watchEpoch, ep)],
             severity: 'opportunity',
             assetKey: rec.assetKey,
             symbol: rec.symbol,
@@ -968,15 +1023,16 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             text,
             card,
           });
-          setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: val, updatedAt: now });
+          setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: val, updatedAt: now, scope: watchScope, episode: ep + 1 });
         } else if (outcome === 'recovered' && val !== null) {
-          setUpdate({ ...st, armed: true, lastValue: val, updatedAt: now });
+          setUpdate({ ...st, armed: true, lastValue: val, updatedAt: now, scope: watchScope, episode: ep });
         }
       }
 
       if (rec.closeSpreadTargetBps !== null) {
         const ruleKey = `watch:close:${rec.id}`;
-        const st = getState(states, ruleKey);
+        const st = getWatchState(states, ruleKey, watchScope, watchEpoch);
+        const ep = st.episode ?? 0;
         const val = row.book.closeSpreadBps;
         const outcome = evaluateSpreadHysteresis(st, val, rec.closeSpreadTargetBps, watchCooldownMs, spreadSourceOk, now);
         if (outcome === 'triggered' && val !== null) {
@@ -990,6 +1046,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           actions.push({
             kind: 'watch_close_spread',
             ruleKeys: [ruleKey],
+            eventKeys: [watchEventKey(ruleKey, watchEpoch, ep)],
             severity: 'info',
             assetKey: rec.assetKey,
             symbol: rec.symbol,
@@ -999,9 +1056,9 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             text,
             card,
           });
-          setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: val, updatedAt: now });
+          setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: val, updatedAt: now, scope: watchScope, episode: ep + 1 });
         } else if (outcome === 'recovered' && val !== null) {
-          setUpdate({ ...st, armed: true, lastValue: val, updatedAt: now });
+          setUpdate({ ...st, armed: true, lastValue: val, updatedAt: now, scope: watchScope, episode: ep });
         }
       }
     }

@@ -120,7 +120,7 @@ interface Schedule {
 
 function schedule(leg: FundingArbVenueLeg, now: number, historyAnn: number | undefined): Schedule | null {
   const { intervalHours, nextFundingAt, annualized } = leg;
-  if (!finite(intervalHours) || intervalHours <= 0 || intervalHours > 168
+  if (!fundingFresh(leg, now) || !finite(intervalHours) || intervalHours <= 0 || intervalHours > 168
     || !finite(nextFundingAt) || nextFundingAt <= now || nextFundingAt > now + intervalHours * HOUR + 5_000
     || !finite(annualized) || (leg.rate !== null && !finite(leg.rate))) return null;
   const step = Math.round(intervalHours * HOUR);

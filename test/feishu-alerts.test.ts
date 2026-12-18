@@ -231,6 +231,94 @@ test('通知器：关闭的类别只写日志不入队，去重键与事件游�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('#234 enqueue 幂等键：同事务写 outbox+once、失败回滚不占键、开关关闭记录 once 不重试、无机器人返回 accepted=false', () => {
+  const dir = temp();
+  try {
+    const file = join(dir, 'notify-monitor.sqlite');
+    let categoryOn = true;
+    const notifier = createNotifier({
+      file,
+      feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-hook', secret: null },
+      alertEnabled: () => categoryOn,
+      events: () => [],
+      latestSeq: () => 0,
+      log: () => {},
+    });
+    const raw = new DatabaseSync(file);
+    const outboxCount = () => (raw.prepare('SELECT COUNT(*) AS n FROM outbox').get() as { n: number }).n;
+    const onceKeys = () => (raw.prepare('SELECT key FROM once ORDER BY key').all() as { key: string }[]).map(r => r.key);
+    try {
+      // 1) 首次入队写入 1 条 outbox 并记录 once；同键重试直接去重不重复写 outbox
+      const first = notifier.enqueue('【跨所资金费套利机会】CAP', { category: 'funding-arb-progress', onceKeys: ['fa:k1'] });
+      assert.equal(first.accepted, true);
+      assert.equal(typeof first.outboxId, 'number');
+      assert.equal(outboxCount(), 1);
+      assert.deepEqual(onceKeys(), ['fa:k1']);
+
+      const dup = notifier.enqueue('【跨所资金费套利机会】CAP', { category: 'funding-arb-progress', onceKey: 'fa:k1' });
+      assert.equal(dup.accepted, true);
+      assert.equal(dup.outboxId, null);
+      assert.equal(dup.deduplicated, true);
+      assert.equal(outboxCount(), 1);
+
+      // 2) 多键合并：全部已见时去重；含未见新键时只入队一次并补齐新键
+      const batch = notifier.enqueue('【合并】A+B', { category: 'funding-arb-progress', onceKeys: ['fa:b1', 'fa:b2'] });
+      assert.equal(batch.accepted, true);
+      assert.equal(outboxCount(), 2);
+      const batchDup = notifier.enqueue('【合并】A+B', { category: 'funding-arb-progress', onceKeys: ['fa:b1', 'fa:b2'] });
+      assert.equal(batchDup.deduplicated, true);
+      assert.equal(outboxCount(), 2);
+      const batchWithNew = notifier.enqueue('【合并】B+C', { category: 'funding-arb-progress', onceKeys: ['fa:b2', 'fa:b3'] });
+      assert.equal(batchWithNew.accepted, true);
+      assert.equal(typeof batchWithNew.outboxId, 'number');
+      assert.equal(outboxCount(), 3);
+      assert.deepEqual(onceKeys(), ['fa:b1', 'fa:b2', 'fa:b3', 'fa:k1']);
+
+      // 3) outbox INSERT 抛错时整事务回滚，不留脏 once，故障解除后可正常入队
+      raw.exec("CREATE TRIGGER fail_outbox_once BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'disk busy'); END;");
+      assert.throws(() => notifier.enqueue('【跨所资金费套利机会】RETRY', { category: 'funding-arb-progress', onceKey: 'fa:retry' }));
+      assert.equal(outboxCount(), 3);
+      assert.equal(onceKeys().includes('fa:retry'), false, '入队失败不得污染 once');
+      raw.exec('DROP TRIGGER fail_outbox_once;');
+      const recovered = notifier.enqueue('【跨所资金费套利机会】RETRY', { category: 'funding-arb-progress', onceKey: 'fa:retry' });
+      assert.equal(recovered.accepted, true);
+      assert.equal(outboxCount(), 4);
+
+      // 4) 分类开关关闭：accepted=true, suppressed=true，不写 outbox，写入 once 防止恢复开关后重放旧事件
+      categoryOn = false;
+      const muted = notifier.enqueue('【跨所资金费套利机会】MUTED', { category: 'funding-arb-progress', onceKey: 'fa:muted' });
+      assert.equal(muted.accepted, true);
+      assert.equal(muted.suppressed, true);
+      assert.equal(muted.outboxId, null);
+      assert.equal(outboxCount(), 4);
+      categoryOn = true;
+      const afterReenable = notifier.enqueue('【跨所资金费套利机会】MUTED', { category: 'funding-arb-progress', onceKey: 'fa:muted' });
+      assert.equal(afterReenable.accepted, true);
+      assert.equal(afterReenable.deduplicated, true);
+      assert.equal(outboxCount(), 4, '重开开关不重放关闭期间的同一事件键');
+    } finally {
+      raw.close();
+      notifier.close();
+    }
+
+    // 5) 无机器人时 accepted=false 且不占 once
+    const noRobot = createNotifier({
+      file: join(dir, 'notify-no-robot.sqlite'),
+      feishu: null,
+      events: () => [],
+      latestSeq: () => 0,
+      log: () => {},
+    });
+    try {
+      const res = noRobot.enqueue('【跨所资金费套利机会】NONE', { onceKey: 'fa:none' });
+      assert.equal(res.accepted, false);
+      assert.equal(res.outboxId, null);
+    } finally {
+      noRobot.close();
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('设置库：旧库里留有 ASTER 配对七类的开关行时照常打开、读取与保存，旧行原样保留不读', () => {
   const dir = temp();
   try {

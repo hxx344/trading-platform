@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { OrderEvidence, OrderRejected } from './client.ts';
+import { OrderEvidence, OrderRejected, TerminalOpenOrdersError } from './client.ts';
 import { capturePush, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
@@ -17,7 +17,7 @@ import {
   MAKER_DUST_MS, MAKER_MAX_ENTRY_BOUNCES, MAKER_MAX_ORDERS_PER_BATCH, MAKER_MODES,
   MAKER_PLACE_WINDOW_MAX, MAKER_PLACE_WINDOW_MS, MAKER_POST_ONLY_BOUNCE_WINDOW_MS,
   MAKER_REPOST_MIN_GAP_MS, MAKER_TTL_MS, MAKER_WAIT_MARKET_MS, usesMarketHedge,
-  type Account, type Intent, type Job, type Order,
+  type Account, type CrossExClient, type Intent, type Job, type Order,
 } from './types.ts';
 
 type Slot = 'pending' | 'ioc';
@@ -143,26 +143,43 @@ export function applyMakerTerminalDraft(s: Ledger, slot: Slot, order: Order, at:
   clearIntent(s, slot);
 }
 
+export interface SettledOrder {
+  readonly order: Order;
+  readonly settledAt: number;
+}
+
+const STALE_SETTLED_OPEN_WINDOW_MS = 10_000;
+const SETTLE_OPEN_ORDER_DELAYS = [0, 150, 350, 600, 900] as const;
+const STALE_OPEN_ORDER_ERROR = '已结清委托仍滞留在 CrossEx 挂单列表，请核对挂单与持仓';
+const NON_TERMINAL_STATUSES = new Set(['NEW', 'OPEN', 'PARTIALLY_FILLED']);
+
+class StaleSettledOpenOrderError extends Error {}
+
 // Only exact, authenticated order reports authorize changes to owned quantities.
 // A maker can credit several increments. Its final report credits only the remaining delta.
 // Each IOC credits its terminal quantity once, never the requested amount.
-function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order) {
+function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order, onSettled?: (order: Order, at: number) => void) {
   validateReport(book, order, slot);
   const maker = slot === 'pending';
   const delta = new D(order.filled).minus(maker ? book.state.job!.makerFilled! : '0');
   if (delta.lt(0) || (!maker && delta.gt(gap(book.state)))) throw conflict('成交回退或对冲量超出未配对数量');
   if (!order.terminal && (!maker || delta.isZero())) return;
-  if (order.terminal) link?.remember?.(order, (maker ? book.evidence : book.iocEvidence!).pendingTrades);
+  const settledTrades = order.terminal ? { ...(maker ? book.evidence : book.iocEvidence!).pendingTrades } : undefined;
+  const at = now();
   book.update(s => {
     if (order.terminal) {
-      applyMakerTerminalDraft(s, slot, order, now());
+      applyMakerTerminalDraft(s, slot, order, at);
       return;
     }
     const job = s.job!;
     s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
-    job.updatedAt = now();
+    job.updatedAt = at;
     job.makerFilled = order.filled;
   }, undefined, order.terminal ? order : undefined);
+  if (order.terminal) {
+    link?.remember?.(order, settledTrades!);
+    onSettled?.(order, at);
+  }
 }
 
 async function lookupOrder(rt: Runtime, slot: Slot) {
@@ -175,7 +192,7 @@ async function lookupOrder(rt: Runtime, slot: Slot) {
 }
 
 async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) => void, fetched?: Order,
-  cancelUnverified?: () => boolean, creditOnly = false) {
+  cancelUnverified?: () => boolean, creditOnly = false, onSettled?: (order: Order, at: number) => void) {
   const { book } = rt;
   const trades = () => Object.keys(book.evidence.pendingTrades).length;
   const before = slot === 'pending' ? trades() : 0;
@@ -198,7 +215,7 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
     // lookup started after the DELETE reply and any concurrent trade IDs.
     const retain = slot === 'pending' && (cancelUnverified?.() || trades() > before);
     const report = retain ? { ...order, terminal: false } : order;
-    applyReport(rt, slot, report);
+    applyReport(rt, slot, report, onSettled);
     return report;
   });
   applyReport(rt, slot, order);
@@ -221,7 +238,8 @@ interface LiveDrain {
 
 // A successful DELETE only acknowledges the request. A terminal lookup and evidence fence
 // are mandatory even if the account is flat. A fresh live report is required for a retry.
-async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: LiveDrain, first?: Order) {
+async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: LiveDrain, first?: Order,
+  onSettled?: (order: Order, at: number) => void) {
   const job = rt.book.state.job!;
   requireIntent(job, slot, job[slot]!);
   let cancels = Number(cancelSent);
@@ -257,7 +275,7 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
       const order = await readOrder(rt, slot, o => {
         if (!o.terminal) active = o;
         live?.validate(o);
-      }, pushed, cancelUnverified);
+      }, pushed, cancelUnverified, false, onSettled);
       if (order.terminal) return order;
       confirmed = true;
       retainedTerminal = slot === 'pending' && !active;
@@ -283,7 +301,7 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
     }
     if (confirmed && live && !rt.stopping()) await live.onLive(mark!.trades);
     if (!live && attempt === lastAttempt && active && shouldCancel) {
-      const last = await readOrder(rt, slot);
+      const last = await readOrder(rt, slot, undefined, undefined, undefined, false, onSettled);
       if (last.terminal) return last;
     }
   }
@@ -294,28 +312,180 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
 }
 
 // Re-entry after restart, manual reconcile or a failed batch. Never submit a new order.
-export async function recoverMaker(rt: Runtime) {
+export async function recoverMaker(rt: Runtime): Promise<SettledOrder[]> {
+  const settled: SettledOrder[] = [];
+  const record = (order: Order, settledAt: number) => { settled.push({ order, settledAt }); };
   try {
-    if (rt.book.state.job?.pending) await finishOrder(rt, 'pending');
+    if (rt.book.state.job?.pending) await finishOrder(rt, 'pending', false, undefined, undefined, record);
   } finally {
-    if (rt.book.state.job?.ioc) await finishOrder(rt, 'ioc');
+    if (rt.book.state.job?.ioc) await finishOrder(rt, 'ioc', false, undefined, undefined, record);
+  }
+  return settled;
+}
+
+function matchesSettledOpenOrder(open: Order, record: SettledOrder, now: number): boolean {
+  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(record.settledAt) ||
+      now < record.settledAt || now - record.settledAt > STALE_SETTLED_OPEN_WINDOW_MS) {
+    return false;
+  }
+  const s = record.order;
+  if (!s.terminal || !s.id || open.id !== s.id || !s.text || open.text !== s.text) return false;
+  if (open.venue !== s.venue || open.side !== s.side || open.reduceOnly !== s.reduceOnly) return false;
+  if ((open.orderType ?? 'LIMIT') !== (s.orderType ?? 'LIMIT') || !s.tif || open.tif !== s.tif) return false;
+  if (!Number.isSafeInteger(open.at) || !Number.isSafeInteger(s.at) || open.at > s.at) return false;
+  try {
+    if (!new D(open.qty).eq(s.qty)) return false;
+    if (isMarketOrder(s)) {
+      if (s.price !== '' || open.price !== '') return false;
+    } else if (!open.price || !s.price || !new D(open.price).eq(s.price)) {
+      return false;
+    }
+    const openFilled = new D(open.filled);
+    const settledFilled = new D(s.filled);
+    if (openFilled.lt(0) || openFilled.gt(settledFilled)) return false;
+    if (open.terminal) {
+      if (open.status !== s.status || !openFilled.eq(settledFilled)) return false;
+      if (open.average === null || s.average === null) return open.average === s.average;
+      return new D(open.average).eq(s.average);
+    }
+    if (!NON_TERMINAL_STATUSES.has(open.status)) return false;
+    if (open.status === 'PARTIALLY_FILLED' && (openFilled.isZero() || !openFilled.lt(open.qty))) return false;
+    if (openFilled.isZero()) return open.average === null;
+    if (open.average === null) return false;
+    const openAvg = new D(open.average);
+    if (!openAvg.gt(0)) return false;
+    if (openFilled.eq(settledFilled) && s.average !== null && !openAvg.eq(s.average)) return false;
+    if (!isMarketOrder(s)) {
+      const limitPrice = new D(open.price);
+      if (open.side === 'BUY' ? openAvg.gt(limitPrice) : openAvg.lt(limitPrice)) return false;
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
-async function liveAccount(rt: Runtime, maker: Intent | null, refresh?: (a: Account) => void): Promise<Account> {
+type OpenOrdersClass = 'clean' | 'stale-settled' | 'foreign';
+
+function classifyOpenOrders(
+  openOrders: readonly Order[],
+  activeMaker: Intent | null,
+  watchId: string | null,
+  settled: ReadonlyMap<string, SettledOrder> | undefined,
+  now: number,
+): OpenOrdersClass {
+  if (!openOrders.length) return 'clean';
+  let activeCount = 0;
+  let staleCount = 0;
+  for (const open of openOrders) {
+    if (activeMaker && !open.terminal && sameMaker(activeMaker, open, watchId)) {
+      activeCount++;
+      if (activeCount > 1) return 'foreign';
+      continue;
+    }
+    const record = settled?.get(open.id);
+    if (record && matchesSettledOpenOrder(open, record, now)) {
+      staleCount++;
+      continue;
+    }
+    return 'foreign';
+  }
+  return staleCount > 0 ? 'stale-settled' : 'clean';
+}
+
+async function liveAccount(
+  rt: Runtime,
+  maker: Intent | null,
+  refresh?: (a: Account) => void,
+  settled?: ReadonlyMap<string, SettledOrder>,
+): Promise<Account> {
   const { book } = rt;
-  const watch = maker ? watchEvidence(book) : undefined;
-  const a = await rt.client().account(watch);
+  const activeMaker = maker && book.state.job?.pending?.text === maker.text ? maker : null;
+  const watch = activeMaker ? watchEvidence(book) : undefined;
+  let a: Account;
+  try {
+    a = await rt.client().account(watch);
+  } catch (error) {
+    if (error instanceof TerminalOpenOrdersError) {
+      if (error.uid !== book.state.binding?.uid) throw conflict('账户身份已变化');
+      if (watch) rememberEvidence(watch, error.openOrders);
+      const currentMaker = activeMaker && watch && book.state.job?.pending?.text === activeMaker.text ? activeMaker : null;
+      if (classifyOpenOrders(error.openOrders, currentMaker, currentMaker ? watch!.orderId : null, settled, rt.now()) === 'stale-settled') {
+        throw new StaleSettledOpenOrderError();
+      }
+    }
+    throw error;
+  }
   if (a.uid !== book.state.binding?.uid) throw conflict('账户身份已变化');
   if (watch) rememberEvidence(watch, a.openOrders);
-  if (a.openOrders.length) {
-    const [open] = a.openOrders;
-    if (!maker || !watch || a.openOrders.length !== 1 || open.terminal || !sameMaker(maker, open, watch.orderId)) {
-      throw conflict('存在本任务以外或身份不明的 KORU 挂单');
-    }
-  }
+  const currentMaker = activeMaker && watch && book.state.job?.pending?.text === activeMaker.text ? activeMaker : null;
+  const kind = classifyOpenOrders(a.openOrders, currentMaker, currentMaker ? watch!.orderId : null, settled, rt.now());
+  if (kind === 'foreign') throw conflict('存在本任务以外或身份不明的 KORU 挂单');
+  if (kind === 'stale-settled') throw new StaleSettledOpenOrderError();
   refresh?.(a);
   return { ...a, openOrders: [] };
+}
+
+async function liveAccountWithRetry(
+  rt: Runtime,
+  maker: Intent | null,
+  refresh?: (a: Account, debitStart?: number) => void,
+  settled?: ReadonlyMap<string, SettledOrder>,
+  beforeRead?: () => number | undefined,
+): Promise<Account> {
+  for (let i = 0; i < SETTLE_OPEN_ORDER_DELAYS.length; i++) {
+    const wait = SETTLE_OPEN_ORDER_DELAYS[i];
+    const last = i === SETTLE_OPEN_ORDER_DELAYS.length - 1;
+    if (wait) await rt.pause(wait);
+    const debitStart = beforeRead?.();
+    try {
+      return await liveAccount(rt, maker, refresh ? a => refresh(a, debitStart) : undefined, settled);
+    } catch (error) {
+      if (error instanceof StaleSettledOpenOrderError) {
+        if (last || rt.stopping()) throw conflict(STALE_OPEN_ORDER_ERROR);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw conflict(STALE_OPEN_ORDER_ERROR);
+}
+
+export async function readAccountAfterSettled(
+  rt: Runtime,
+  client: CrossExClient,
+  settled: readonly SettledOrder[],
+): Promise<Account> {
+  if (!settled.length) return client.account();
+  const settledMap = new Map(settled.map(item => [item.order.id, item]));
+  const uid = rt.book.state.binding?.uid;
+  for (let i = 0; i < SETTLE_OPEN_ORDER_DELAYS.length; i++) {
+    const wait = SETTLE_OPEN_ORDER_DELAYS[i];
+    const last = i === SETTLE_OPEN_ORDER_DELAYS.length - 1;
+    if (wait) await rt.pause(wait);
+    let account: Account;
+    try {
+      account = await client.account();
+    } catch (error) {
+      if (error instanceof TerminalOpenOrdersError) {
+        if (error.uid !== uid) throw conflict('账户身份不符');
+        if (classifyOpenOrders(error.openOrders, null, null, settledMap, rt.now()) === 'stale-settled') {
+          if (last || rt.stopping()) throw conflict(STALE_OPEN_ORDER_ERROR);
+          continue;
+        }
+      }
+      throw error;
+    }
+    if (account.uid !== uid) throw conflict('账户身份不符');
+    if (!account.openOrders.length) return account;
+    const kind = classifyOpenOrders(account.openOrders, null, null, settledMap, rt.now());
+    if (kind === 'stale-settled') {
+      if (last || rt.stopping()) throw conflict(STALE_OPEN_ORDER_ERROR);
+      continue;
+    }
+    return account;
+  }
+  throw conflict(STALE_OPEN_ORDER_ERROR);
 }
 
 function withinMaker(rt: Runtime, maker: Intent, a: Account) {
@@ -330,13 +500,38 @@ function betweenFills(positions: Account['positions'], before: Account['position
     new D(positions[v]).lte(D.max(before[v], after[v])));
 }
 
-async function confirmedAccount(rt: Runtime, maker: Intent | null, previous: Account['positions'], advanced?: (a: Account) => boolean,
-  check?: (a: Account) => void, start?: Account['positions']) {
-  for (const wait of [0, 150, 350]) {
-    if (wait) await rt.pause(wait);
-    const a = await liveAccount(rt, maker, check);
+async function confirmedAccount(
+  rt: Runtime,
+  maker: Intent | null,
+  previous: Account['positions'],
+  advanced?: (a: Account) => boolean,
+  check?: (a: Account, debitStart?: number) => void,
+  start?: Account['positions'],
+  settled?: ReadonlyMap<string, SettledOrder>,
+  beforeRead?: () => number | undefined,
+) {
+  const positionDelays = [0, 150, 350] as const;
+  let posAttempt = 0;
+  let staleAttempt = 0;
+  while (posAttempt < positionDelays.length) {
+    const debitStart = beforeRead?.();
+    let a: Account;
+    try {
+      a = await liveAccount(rt, maker, check ? acc => check(acc, debitStart) : undefined, settled);
+    } catch (error) {
+      if (error instanceof StaleSettledOpenOrderError) {
+        staleAttempt++;
+        if (staleAttempt >= SETTLE_OPEN_ORDER_DELAYS.length || rt.stopping()) {
+          throw conflict(STALE_OPEN_ORDER_ERROR);
+        }
+        await rt.pause(SETTLE_OPEN_ORDER_DELAYS[staleAttempt]);
+        continue;
+      }
+      throw error;
+    }
     requireCurrent(a, rt.now());
-    if (maker && advanced?.(a) && withinMaker(rt, maker, a)) {
+    const activeMaker = maker && rt.book.state.job?.pending?.text === maker.text ? maker : null;
+    if (activeMaker && advanced?.(a) && withinMaker(rt, activeMaker, a)) {
       return a; // New maker fills require a new lookup before this snapshot is usable.
     }
     try { requireOwned(rt.book.state, a, rt.now()); return a; }
@@ -344,7 +539,11 @@ async function confirmedAccount(rt: Runtime, maker: Intent | null, previous: Acc
       // During asynchronous reconciliation each leg can reflect a different
       // prefix of this batch. Only an exact final match can release the batch.
       const lag = start && betweenFills(a.positions, start, rt.book.state.owned);
-      if (wait === 350 || rt.stopping() || (!lag && venues.some(v => !new D(a.positions[v]).eq(previous[v])))) throw error;
+      posAttempt++;
+      if (posAttempt >= positionDelays.length || rt.stopping() || (!lag && venues.some(v => !new D(a.positions[v]).eq(previous[v])))) {
+        throw error;
+      }
+      await rt.pause(positionDelays[posAttempt]);
     }
   }
   throw conflict('未确认成交后的持仓');
@@ -377,6 +576,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let disconnected = false, closed = false, stopBatch = false;
   let ordersPlaced = 0, lastPlacedAt = 0, lastChaseAt = 0, entryBounces = 0;
   const placeHistory: number[] = [];
+  const settledInBatch = new Map<string, SettledOrder>();
+  const recordSettled = (order: Order, settledAt: number) => {
+    settledInBatch.set(order.id, { order, settledAt });
+  };
 
   // Active sub-order callbacks wired into batch-level subscriptions.
   let activeNotify: ((data: unknown, trade: boolean) => void) | undefined;
@@ -471,10 +674,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     for (let attempt = 0; attempt < 3; attempt++) {
       const version = fast?.revision;
       let raw: Account | undefined;
-      const a = await confirmedAccount(rt, null, previous, undefined, acc => {
+      const a = await confirmedAccount(rt, null, previous, undefined, (acc, readStart) => {
         raw = acc;
-        fast?.checkRest(acc);
-      }, start);
+        fast?.checkRest(acc, readStart);
+      }, start, settledInBatch, () => fast?.debitCount);
       fast?.guard();
       if (version === fast?.revision) {
         if (raw) fast?.resetBase(raw, false, version);
@@ -708,8 +911,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     async function readPositions(advanced?: (a: Account) => boolean) {
       for (let attempt = 0; attempt < 3; attempt++) {
         const version = fast?.revision;
-        const a = await confirmedAccount(rt, maker, previous, advanced, fast?.checkRest,
-          marketHedge && fast ? orderBase.positions : undefined);
+        const a = await confirmedAccount(
+          rt,
+          maker,
+          previous,
+          advanced,
+          (acc, readStart) => fast?.checkRest(acc, readStart),
+          marketHedge && fast ? orderBase.positions : undefined,
+          settledInBatch,
+          () => fast?.debitCount,
+        );
         if (version === fast?.revision || more()) return { a, version };
       }
       throw conflict('账户读取期间专户持续变化，请核对归属');
@@ -831,7 +1042,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             };
           const ack = await send(rt, 'ioc', hedgeIntent, guardHedge);
           const confirmedIoc = ack && fast ? await fast.waitReport('ioc', 65) : undefined;
-          const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc);
+          const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc, recordSettled);
           fast?.credit(result);
           if (!new D(result.filled).eq(qty)) {
             throw conflict((marketHedge ? '市价对冲' : 'IOC') + ' 未足额成交，已停止追单，请核对残腿');
@@ -908,7 +1119,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
               try { await hedge(); } catch (error) { failures.push(error); }
             },
-          });
+          }, undefined, recordSettled);
           if (failures.length) throw failures[0];
         } else {
           try {
@@ -940,7 +1151,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               if (trackingError) throw trackingError;
               checkedTrades = trades().length;
             }
-            const report = await readOrder(rt, 'pending', identified, fetched, () => !!cancellation || !!terminalPush, !!terminalPush);
+            const report = await readOrder(rt, 'pending', identified, fetched, () => !!cancellation || !!terminalPush, !!terminalPush, recordSettled);
             if (report.terminal) final = report;
           } catch {
             lost();
@@ -962,7 +1173,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           if (pendingTrack) await pendingTrack;
           if (trackingError) throw trackingError;
           if (withdrawing || needsLookup() || fast?.report('pending') !== terminalPush) continue;
-          const report = await readOrder(rt, 'pending', identified, terminalPush, () => !!cancellation);
+          const report = await readOrder(rt, 'pending', identified, terminalPush, () => !!cancellation, false, recordSettled);
           if (report.terminal) final = report;
         }
         if (final) break;
@@ -971,12 +1182,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const interrupted = new Promise<null>(resolve => {
             wake = () => { if (needsLookup() || withdrawing) resolve(null); };
           });
-          const revision = fast?.revision, before = book.state.owned, readStart = fast?.debitCount;
+          const revision = fast?.revision, before = book.state.owned;
           let raw: Account | undefined, interruptedRead = false;
-          const account = liveAccount(rt, maker, a => {
+          const account = liveAccountWithRetry(rt, maker, (a, readStart) => {
             fast?.checkRest(a, readStart);
             raw = a;
-          }).then(a => {
+          }, settledInBatch, () => fast?.debitCount).then(a => {
             if (!interruptedRead && !observeAccount(a)) requireOwned(book.state, a, now());
             return a;
           });
@@ -1057,7 +1268,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       await cancellation;
       if (book.state.job?.pending) {
         if (draining) throw conflict('Gate ' + label + ' 余单未核清，请立即到 CrossEx 按原号查撤');
-        try { await finishOrder(rt, 'pending', !!cancellation); }
+        try { await finishOrder(rt, 'pending', !!cancellation, undefined, undefined, recordSettled); }
         catch { throw conflict('Gate ' + label + ' 余单未核清，请立即到 CrossEx 按原号查撤'); }
       }
       if (!book.state.job?.pending && !book.state.job?.ioc && !book.blocked && !matched(book.state.owned, plan.short)) {
@@ -1106,7 +1317,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       fast.guard();
       return;
     }
-    await confirmedAccount(rt, null, lastPrevious, undefined, fast?.checkRest, batchStartOwned);
+    await confirmedAccount(
+      rt,
+      null,
+      lastPrevious,
+      undefined,
+      (acc, readStart) => fast?.checkRest(acc, readStart),
+      batchStartOwned,
+      settledInBatch,
+      () => fast?.debitCount,
+    );
     fast?.guard();
   }
 

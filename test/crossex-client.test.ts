@@ -4,7 +4,7 @@ import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
+import { alreadyCaptured, classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { capturePush, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
@@ -1343,4 +1343,43 @@ test('CrossEx Binance 市价对冲委托不传 price、按原号与 MARKET 身�
   unverifiedWatch.watch.intent = mktBase;
   rememberEvidence(unverifiedWatch.watch, [{ ...parsedMarket!, tif: undefined }]);
   assert.equal(unverifiedWatch.seen.some(o => o.conflict), true);
+});
+
+test('CrossEx open_orders 返回终态委托时抛出 TerminalOpenOrdersError 并保留 uid、委托与已捕获标记', async () => {
+  const terminalOpen = { ...order, time_in_force: 'POC', text: 'koru-m-1', order_id: '778899' };
+  const { client } = fixture({ open_orders: [terminalOpen] }, undefined, '19');
+  await assert.rejects(client.account(), (error: unknown) => {
+    assert.ok(error instanceof TerminalOpenOrdersError);
+    assert.equal(error.message, 'CrossEx 挂单与终态矛盾');
+    assert.equal(error.uid, '19');
+    assert.equal(error.openOrders.length, 1);
+    assert.equal(error.openOrders[0].id, '778899');
+    assert.equal(error.openOrders[0].terminal, true);
+    assert.equal(error.openOrders[0].status, 'FILLED');
+    return true;
+  });
+
+  const recorded: Observation[] = [];
+  const watch: EvidenceWatch = {
+    uid: '19',
+    intent: { venue: 'GATE', tif: 'POC', side: 'BUY', qty: '0.1', price: '6.45', text: 'koru-m-1', reduceOnly: false },
+    orderId: '778899',
+    record(rows) { recorded.push(...rows); },
+  };
+  let caught: TerminalOpenOrdersError | undefined;
+  try {
+    await client.account(watch);
+  } catch (error) {
+    assert.ok(error instanceof TerminalOpenOrdersError);
+    caught = error;
+  }
+  assert.ok(caught);
+  assert.equal(alreadyCaptured(watch, caught.openOrders), true);
+  const countBefore = recorded.length;
+  assert.ok(countBefore >= 1);
+  rememberEvidence(watch, caught.openOrders);
+  assert.equal(recorded.length, countBefore);
+
+  const synthetic = new TerminalOpenOrdersError('19', [{ ...caught.openOrders[0] }]);
+  assert.equal(alreadyCaptured(watch, synthetic.openOrders), false);
 });

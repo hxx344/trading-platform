@@ -58,6 +58,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     beforePositions: async () => {},
     beforeAccount: async () => {}, afterAccount: () => {}, beforeDepth: async () => {}, omitId: false,
     onCancelSend: (_at: number) => {}, onPlaceSend: (_payload: Row, _at: number) => {},
+    openOrders: (active: Row[]) => active,
   };
   const position = (v: Venue) => ({
     user_id: uid, symbol: symbol(v), position_id: ids[v], position_side: 'NONE', position_qty: qty[v],
@@ -256,7 +257,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     }
     if (path === 'positions/leverage') return json(Object.fromEntries(venues.map(v =>
       [symbol(v), flags.trackRisk === 'leverage' && v === 'BINANCE' ? '5' : '10'])));
-    if (path === 'open_orders') return json(orders.filter(o => o.state === 'OPEN' || o.state === 'PARTIALLY_FILLED'));
+    if (path === 'open_orders') return json(hooks.openOrders(orders.filter(o => o.state === 'OPEN' || o.state === 'PARTIALLY_FILLED')));
     if (path === 'history_orders' || path === 'history_trades') return json([]);
     if (path.startsWith('orders/')) {
       const o = byId(path.slice(7));
@@ -2395,4 +2396,196 @@ if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS auto-chasing adverse 
   }));
   assert.ok(pct(cancelLatencies, 0.95) < 50, 'adverse cancel P95 exceeded 50ms');
   assert.ok(pct(repostLatencies, 0.95) < 100, 'repost P95 exceeded 100ms');
+});
+
+test('CrossEx 已结清委托在 open_orders 短暂滞留（非终态与终态）经有界重试收敛，矛盾终态零重试阻断', async t => {
+  // 1) 复现生产事故：Gate BUY POC 10/10 + Binance 市价 10/10 均已终态结清，settleAccountBeforeExit 读 open_orders 连续 2 次滞留非终态旧单，第 3 次清零后正常完成。
+  {
+    const f = await exchange(t);
+    f.flags.skipPosition = true;
+    let postSettleReads = 0;
+    f.hooks.openOrders = active => {
+      const gate = f.orders.find(o => o.exchange_type === 'GATE');
+      const bn = f.orders.find(o => o.exchange_type === 'BINANCE');
+      if (gate?.state === 'FILLED' && bn?.state === 'FILLED') {
+        postSettleReads++;
+        if (postSettleReads <= 2) {
+          return [{
+            ...gate,
+            state: postSettleReads === 1 ? 'OPEN' : 'PARTIALLY_FILLED',
+            executed_qty: postSettleReads === 1 ? '0' : '5',
+            executed_avg_price: postSettleReads === 1 ? '0' : gate.price,
+            update_time: String(Number(gate.update_time) - (3 - postSettleReads)),
+          }];
+        }
+      }
+      return active;
+    };
+    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(s.job?.done, '10');
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    assert.equal(postSettleReads, 3);
+  }
+
+  // 2) open_orders 滞留终态完全一致的已结清委托（触发 TerminalOpenOrdersError），有界重试后清零收敛。
+  {
+    const f = await exchange(t);
+    f.flags.skipPosition = true;
+    let postSettleReads = 0;
+    f.hooks.openOrders = active => {
+      const gate = f.orders.find(o => o.exchange_type === 'GATE');
+      const bn = f.orders.find(o => o.exchange_type === 'BINANCE');
+      if (gate?.state === 'FILLED' && bn?.state === 'FILLED') {
+        postSettleReads++;
+        if (postSettleReads <= 2) return [{ ...gate }];
+      }
+      return active;
+    };
+    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(postSettleReads, 3);
+  }
+
+  // 3) open_orders 返回与已结清终态矛盾的终态记录（FILLED 却报 CANCELLED），零重试直接进待核对。
+  {
+    const f = await exchange(t);
+    f.flags.skipPosition = true;
+    let postSettleReads = 0;
+    f.hooks.openOrders = active => {
+      const gate = f.orders.find(o => o.exchange_type === 'GATE');
+      const bn = f.orders.find(o => o.exchange_type === 'BINANCE');
+      if (gate?.state === 'FILLED' && bn?.state === 'FILLED') {
+        postSettleReads++;
+        return [{ ...gate, state: 'CANCELLED' }];
+      }
+      return active;
+    };
+    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job?.status, 'review');
+    assert.match(s.job?.message ?? '', /账户、盘口或委托暂时无法核实/);
+    assert.equal(postSettleReads, 1);
+  }
+});
+
+test('CrossEx 已结清委托持续滞留 open_orders 耗尽 5 次重试后 fail-closed 进入待核对', async t => {
+  const f = await exchange(t);
+  f.flags.skipPosition = true;
+  let postSettleReads = 0;
+  f.hooks.openOrders = active => {
+    const gate = f.orders.find(o => o.exchange_type === 'GATE');
+    const bn = f.orders.find(o => o.exchange_type === 'BINANCE');
+    if (gate?.state === 'FILLED' && bn?.state === 'FILLED') {
+      postSettleReads++;
+      return [{ ...gate, state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
+    }
+    return active;
+  };
+  await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+  await f.service.tick();
+  const s = f.ledger();
+  assert.equal(s.job?.status, 'review');
+  assert.match(s.job?.message ?? '', /已结清委托仍滞留在 CrossEx 挂单列表，请核对挂单与持仓/);
+  assert.equal(postSettleReads, 5);
+});
+
+test('CrossEx open_orders 出现外部委托或字段/进度/时间戳被篡改的滞留单时零重试立即进入待核对', async t => {
+  const cases: Array<{ name: string; mutate: (gate: Row) => Row }> = [
+    { name: 'foreign-order', mutate: g => ({ ...g, order_id: '999999', text: 'manual-order-1', state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }) },
+    { name: 'price-mismatch', mutate: g => ({ ...g, price: '9.98', state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }) },
+    { name: 'side-mismatch', mutate: g => ({ ...g, side: 'SELL', state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }) },
+    { name: 'tif-mismatch', mutate: g => ({ ...g, time_in_force: 'RPI', state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }) },
+    { name: 'newer-timestamp', mutate: g => ({ ...g, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', update_time: String(Number(g.update_time) + 1) }) },
+    { name: 'avg-mismatch-on-full-fill', mutate: g => ({ ...g, state: 'OPEN', executed_qty: g.qty, executed_avg_price: '9.98' }) },
+    { name: 'unverified-attribute', mutate: g => ({ ...g, attribute: 'SPECIAL', state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }) },
+  ];
+  for (const tc of cases) {
+    const f = await exchange(t);
+    f.flags.skipPosition = true;
+    let postSettleReads = 0;
+    f.hooks.openOrders = active => {
+      const gate = f.orders.find(o => o.exchange_type === 'GATE');
+      const bn = f.orders.find(o => o.exchange_type === 'BINANCE');
+      if (gate?.state === 'FILLED' && bn?.state === 'FILLED') {
+        postSettleReads++;
+        return [tc.mutate(gate)];
+      }
+      return active;
+    };
+    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job?.status, 'review', tc.name);
+    assert.match(s.job?.message ?? '', /存在本任务以外或身份不明的 KORU 挂单/, tc.name);
+    assert.equal(postSettleReads, 1, `${tc.name} must not retry`);
+  }
+});
+
+test('CrossEx 批内追价与部分成交对冲后 open_orders 夹带已结清旧单经重试收敛且不污染在途跟踪', async t => {
+  // 1) 批内 0 成交撤单追价：maker1 已撤单，maker2 挂出后 open_orders 首读同时返回 [maker2, maker1(stale)]，重试清零后成交完成。
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let gateCount = 0;
+    let injectedStaleChase = 0;
+    f.flags.onCancel = o => f.cancel(o);
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        f.push('order', o);
+        setTimeout(() => {
+          f.flags.shortBid = '10.01';
+          f.publish('BINANCE');
+        }, 40);
+      } else {
+        f.push('order', o);
+        setTimeout(() => f.fill(o, o.qty), 60);
+      }
+    };
+    f.hooks.openOrders = active => {
+      const gates = f.orders.filter(o => o.exchange_type === 'GATE');
+      if (gates.length >= 2 && gates[0].state === 'CANCELLED' && injectedStaleChase < 2) {
+        injectedStaleChase++;
+        return [...active, { ...gates[0], state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
+      }
+      return active;
+    };
+    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(s.job?.done, '10');
+    assert.equal(injectedStaleChase, 2);
+  }
+
+  // 2) 部分成交对冲后（ioc1 已终态结清，maker 仍在途）在 nextTrack/readPositions 时 open_orders 夹带滞留 ioc1，重试收敛并完成全量成交。
+  {
+    const f = await exchange(t);
+    f.flags.skipPosition = true;
+    let injectedStaleIoc = 0;
+    f.flags.onMaker = o => {
+      f.fill(o, '3');
+      setTimeout(() => f.fill(o, o.qty), 120);
+    };
+    f.hooks.openOrders = active => {
+      const ioc1 = f.orders.find(o => o.exchange_type === 'BINANCE' && o.state === 'FILLED');
+      if (ioc1 && injectedStaleIoc < 2) {
+        injectedStaleIoc++;
+        return [...active, { ...ioc1, state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
+      }
+      return active;
+    };
+    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(s.job?.done, '10');
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    assert.equal(injectedStaleIoc, 2);
+  }
 });

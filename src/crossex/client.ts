@@ -52,6 +52,15 @@ export class OrderEvidence extends Error {
     this.unrelated = unrelated;
   }
 }
+export class TerminalOpenOrdersError extends Error {
+  readonly uid: string;
+  readonly openOrders: readonly Order[];
+  constructor(uid: string, openOrders: readonly Order[]) {
+    super('CrossEx 挂单与终态矛盾');
+    this.uid = uid;
+    this.openOrders = openOrders;
+  }
+}
 
 const PROOF_GUARD_MS = 120_000;
 const PROOF_AGE_MS = 86_400_000;
@@ -357,7 +366,9 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     // No page/limit parameters. Refuse a saturated list before filtering for KORU.
     openOrders: readList(open, user, 999, parseOrder),
   };
-  check(result.openOrders.every(order => !order.terminal), 'CrossEx 挂单与终态矛盾');
+  if (result.openOrders.some(order => order.terminal)) {
+    throw new TerminalOpenOrdersError(user, result.openOrders);
+  }
   const seen = new Set<Venue>();
   const identities: Partial<Record<Venue, [string, string]>> = {};
   for (const row of rows(positions, 9999)) {
@@ -884,7 +895,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         collect([list('open_orders', '', watch), get('accounts')]);
       const [pair, positions, leverage] = await collect([accountReads, get('positions'), readLeverage()]);
       const [open, balance] = pair as unknown[];
-      const account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage);
+      let account: Account;
+      try {
+        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage);
+      } catch (error) {
+        if (error instanceof TerminalOpenOrdersError && watch) capturedLists.set(error.openOrders, watch);
+        throw error;
+      }
       if (watch) capturedLists.set(account.openOrders, watch);
       uid = account.uid;
       return account;

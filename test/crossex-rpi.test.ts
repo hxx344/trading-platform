@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
-import { collectEvidence, evidenceRows, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
+import { collectEvidence, evidenceRows, OrderEvidence, OrderRejected, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
 import { digest, flat } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -35,6 +35,7 @@ async function fixture(t: TestContext) {
     report: (o: Order) => o,
     lockHeld: false, beforeLookup: async () => {}, misses: 0, supportRpi: true,
     onRead: async () => {}, onHistory: async () => {}, onShort: async (q: Quote) => q,
+    onOpenOrders: null as ((active: Order[]) => Order[]) | null,
   };
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.bid, ask = venue === 'GATE' ? '10' : '10.02';
@@ -80,7 +81,9 @@ async function fixture(t: TestContext) {
       async account() {
         await flags.onAccount();
         const active = (flags.page?.orders ?? orders).filter(o => !o.terminal);
-        return structuredClone({ ...a, at: flags.now, openOrders: [...active, ...a.openOrders] });
+        const list = flags.onOpenOrders ? flags.onOpenOrders([...active, ...a.openOrders]) : [...active, ...a.openOrders];
+        if (list.some(o => o.terminal)) throw new TerminalOpenOrdersError(a.uid, structuredClone(list));
+        return structuredClone({ ...a, at: flags.now, openOrders: list });
       },
       async history() { await flags.onHistory(); return structuredClone(flags.page ?? { orders, trades: [] }); },
       async subscribe(uid, notify, lost) {
@@ -2080,4 +2083,184 @@ test('批内 0 成交追价达 40 单上限后使用短 retryAfterMs（不等待
   assert.equal(s.job!.status, 'running');
   assert.equal(s.job!.done, '0');
   assert.ok(s.job!.nextAt! - f.flags.now <= 2000, '0 成交达上限应使用短重试间隔而非 60s intervalSec');
+});
+
+test('无私有 WS 下 REST 终态先清 pending 再对冲遇滞留挂单经重试收敛，不留残腿，且超 10s 窗口零重试阻断', async t => {
+  // 1) REST 终态在 hedge() 前已清空 job.pending：readPositions 遇滞留 Gate 原单时正确识别为已结清并重试收敛完成对冲。
+  {
+    const f = await fixture(t);
+    let staleReads = 0;
+    f.flags.placing = o => { if (o.venue === 'GATE') f.fill(o, o.qty, true); };
+    f.flags.onOpenOrders = active => {
+      const gate = f.orders.find(o => o.venue === 'GATE' && o.terminal);
+      if (gate && staleReads < 2) {
+        staleReads++;
+        return [...active, { ...gate, terminal: false, status: 'OPEN', filled: '0', average: null }];
+      }
+      return active;
+    };
+    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+    const s = await f.tick();
+    assert.equal(s.job!.status, 'completed', s.job!.message);
+    assert.equal(s.job!.done, '10');
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    assert.equal(staleReads, 2);
+  }
+
+  // 2) 已结清时间距今超过 10s 窗口（now - settledAt > 10_000），不再视为滞留旧单，零重试直接进入待核对。
+  {
+    const f = await fixture(t);
+    let postSettleAccountReads = 0;
+    let advanced = false;
+    f.flags.placing = o => { if (o.venue === 'GATE') f.fill(o, o.qty, true); };
+    f.flags.onAccount = () => {
+      const gate = f.orders.find(o => o.venue === 'GATE' && o.terminal);
+      const bn = f.orders.find(o => o.venue === 'BINANCE' && o.terminal);
+      if (gate && bn && !advanced) {
+        advanced = true;
+        f.flags.now += 10_001;
+      }
+    };
+    f.flags.onOpenOrders = active => {
+      const gate = f.orders.find(o => o.venue === 'GATE' && o.terminal);
+      const bn = f.orders.find(o => o.venue === 'BINANCE' && o.terminal);
+      if (gate && bn) {
+        postSettleAccountReads++;
+        return [...active, { ...gate, terminal: false, status: 'OPEN', filled: '0', average: null }];
+      }
+      return active;
+    };
+    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+    await f.service.tick();
+    assert.equal(postSettleAccountReads, 1);
+    const s = await f.state();
+    assert.equal(s.job!.status, 'review');
+    assert.match(s.job!.message, /存在本任务以外或身份不明的 KORU 挂单/);
+  }
+});
+
+test('批内超 20 笔结清委托（超出 lastOrders 上限）仍在 10s 窗口内滞留 open_orders 时通过批级记录收敛', async t => {
+  const f = await fixture(t);
+  await f.start({ mode: 'maker', qty: '11', slice: '11', intervalSec: 60 });
+  let gateOrders = 0;
+  let lastFlippedOrder = 0;
+  let staleReads = 0;
+  f.flags.placing = o => {
+    if (o.venue !== 'GATE') return;
+    gateOrders++;
+    if (gateOrders < 11) f.fill(o, '1');
+    else f.fill(o, o.qty, true);
+  };
+  f.flags.onSleep = async () => {
+    if (lastFlippedOrder === gateOrders) return;
+    lastFlippedOrder = gateOrders;
+    f.flags.bid = '9.98';
+  };
+  f.flags.onCancel = () => {
+    f.flags.bid = '10.01';
+  };
+  f.flags.onOpenOrders = active => {
+    const gates = f.orders.filter(o => o.venue === 'GATE' && o.terminal);
+    const bns = f.orders.filter(o => o.venue === 'BINANCE' && o.terminal);
+    if (gates.length === 11 && bns.length === 11 && staleReads < 2) {
+      staleReads++;
+      // 11 笔 Gate + 11 笔 Binance 共 22 笔有成交委托，第 1 笔 Gate 已被 lastOrders(20) 淘汰但仍在 10s 窗口内。
+      return [...active, { ...gates[0], terminal: false, status: 'OPEN', filled: '0', average: null }];
+    }
+    return active;
+  };
+  await f.service.tick();
+  assert.equal(staleReads, 2);
+  const s = await f.state();
+  const firstGate = f.orders.find(o => o.venue === 'GATE')!;
+  assert.equal(gateOrders, 11);
+  assert.equal(s.job!.status, 'completed', s.job!.message);
+  assert.equal(s.job!.done, '11');
+  assert.equal(s.job!.lastOrders.length, 20);
+  assert.equal(s.job!.lastOrders.some(o => o.id === firstGate.id), false);
+});
+
+test('核对订单与持仓在 recoverMaker 结清在途单后容忍已结清滞留并零重试阻断外部挂单与耗尽重试 fail-closed', async t => {
+  async function enterReviewWithPending(tCtx: TestContext) {
+    const f = await fixture(tCtx);
+    f.flags.ackOnly = true;
+    f.flags.onSleep = async () => { f.flags.bid = '9.98'; };
+    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+    const s = await f.tick();
+    assert.equal(s.job!.status, 'review');
+    assert.ok(s.job!.pending);
+    f.flags.ackOnly = false;
+    return f;
+  }
+
+  // 1) recoverMaker 撤清 pending 后，account() 连续 2 次滞留该单（先非终态、再终态），第 3 次清零后恢复 paused。
+  {
+    const f = await enterReviewWithPending(t);
+    let postRecoverReads = 0;
+    f.flags.onOpenOrders = active => {
+      const gate = f.orders.find(o => o.venue === 'GATE' && o.terminal);
+      if (gate) {
+        postRecoverReads++;
+        if (postRecoverReads === 1) return [{ ...gate, terminal: false, status: 'OPEN', filled: '0', average: null }];
+        if (postRecoverReads === 2) return [{ ...gate }];
+      }
+      return active;
+    };
+    await f.control('reconcile');
+    assert.equal(postRecoverReads, 3);
+    const s = await f.state();
+    assert.equal(s.job!.status, 'paused');
+    assert.equal(s.job!.pending, null);
+  }
+
+  // 2) recoverMaker 结清后出现外部挂单，零重试直接以原语义拒绝。
+  {
+    const f = await enterReviewWithPending(t);
+    let postRecoverReads = 0;
+    f.flags.onOpenOrders = active => {
+      const gate = f.orders.find(o => o.venue === 'GATE' && o.terminal);
+      if (gate) {
+        postRecoverReads++;
+        return [{ ...gate, id: 'foreign-999', text: 'manual-999', terminal: false, status: 'OPEN', filled: '0', average: null }];
+      }
+      return active;
+    };
+    await assert.rejects(f.control('reconcile'), /KORU 仍有挂单，请先核对/);
+    assert.equal(postRecoverReads, 1);
+    assert.equal((await f.state()).job!.status, 'review');
+  }
+
+  // 3) recoverMaker 结清后返回矛盾终态委托（已 CANCELLED 却报 FILLED），零重试直接抛出终态矛盾。
+  {
+    const f = await enterReviewWithPending(t);
+    let postRecoverReads = 0;
+    f.flags.onOpenOrders = active => {
+      const gate = f.orders.find(o => o.venue === 'GATE' && o.terminal);
+      if (gate) {
+        postRecoverReads++;
+        return [{ ...gate, status: 'FILLED', filled: gate.qty, average: gate.price }];
+      }
+      return active;
+    };
+    await assert.rejects(f.control('reconcile'), /CrossEx 挂单与终态矛盾/);
+    assert.equal(postRecoverReads, 1);
+    assert.equal((await f.state()).job!.status, 'review');
+  }
+
+  // 4) recoverMaker 结清后滞留单耗尽 5 次重试仍未消失，fail-closed 保持 review 并给出明确提示。
+  {
+    const f = await enterReviewWithPending(t);
+    let postRecoverReads = 0;
+    f.flags.onOpenOrders = active => {
+      const gate = f.orders.find(o => o.venue === 'GATE' && o.terminal);
+      if (gate) {
+        postRecoverReads++;
+        return [{ ...gate, terminal: false, status: 'OPEN', filled: '0', average: null }];
+      }
+      return active;
+    };
+    await assert.rejects(f.control('reconcile'), /已结清委托仍滞留在 CrossEx 挂单列表，请核对挂单与持仓/);
+    assert.equal(postRecoverReads, 5);
+    assert.equal((await f.state()).job!.status, 'review');
+  }
 });

@@ -641,6 +641,7 @@ test('冲突解困门禁、双未决顺序与冲突类 409 白名单提示', () 
     '无法取得本机 CrossEx 账户锁，请检查 Linux 环境及同一 UID 的其他服务',
     '接管时账户已变化，停止核对',
     '服务正在停止，禁止追加委托',
+    '已结清委托仍滞留在 CrossEx 挂单列表，请核对挂单与持仓',
   ]) {
     assert.ok(refusalHint(409, 'precondition_failed', msg), msg);
   }

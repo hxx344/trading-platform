@@ -6,7 +6,7 @@ import { rememberEvidence, validateReport, watchEvidence, type privateReads } fr
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
-import { applyMakerTerminalDraft, executeMaker, makerGap, recoverMaker, requireIntent } from './rpi.ts';
+import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import type { MakerLink } from './maker-state.ts';
 import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, Intent, Job, Order, PendingHedge, Venue } from './types.ts';
@@ -240,14 +240,17 @@ export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => 
   const { book, now } = runtime;
   const client = runtime.client();
   const job = book.state.job!;
+  let settled: SettledOrder[] = [];
   if (isMakerMode(job.plan.mode) && (job.ioc || isMakerTif(job.pending?.tif))) {
-    await recoverMaker(runtime);
+    settled = await recoverMaker(runtime);
   } else if (job.ioc || (!isFokMode(job.plan.mode) && !isMakerMode(job.plan.mode)) ||
       (job.pending && !isJobFok(job.plan.mode, job.pending))) {
     throw conflict('执行模式与在途委托不符，请人工核对');
   } else if (job.pending) await resolvePending(runtime, client);
   // Read after lookup, never settle a pending order from a position delta alone.
-  const account = await client.account();
+  const account = settled.length
+    ? await readAccountAfterSettled(runtime, client, settled)
+    : await client.account();
   requireCurrent(account, now());
   if (account.uid !== book.state.binding?.uid) throw conflict('账户身份不符');
   requireOwned(book.state, account, now());

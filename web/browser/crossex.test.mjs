@@ -1811,6 +1811,9 @@ test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费
   await thermo.getByText('整体安全').waitFor();
   await thermo.getByText('14.19%').waitFor();
   await thermo.getByText('41.14%').waitFor();
+  assert.equal(await thermo.getByRole('meter', { name: /维持保证金率/ }).getAttribute('aria-valuenow'), '14.19');
+  assert.equal(await thermo.getByRole('meter', { name: /维持保证金率/ }).getAttribute('aria-valuetext'), '14.19%，安全');
+  assert.equal(await thermo.getByRole('meter', { name: /初始保证金占用率/ }).getAttribute('aria-valuenow'), '41.14');
   await posPanel.getByText('IMR 243.1% · MMR 704.6%').waitFor();
   await thermo.getByText('+0.4033 USDT').waitFor();
   await posPanel.locator('.cx-pos-table tbody tr').nth(0).getByText('-0.4032 USDT').waitFor();
@@ -1858,10 +1861,25 @@ test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费
   await thermo.getByText('风险高危').waitFor();
   await thermo.getByText('强平线').waitFor();
   await thermo.getByText('105.26%').waitFor();
+  assert.equal(await thermo.getByRole('meter', { name: /维持保证金率/ }).getAttribute('aria-valuenow'), '100');
+  assert.equal(await thermo.getByRole('meter', { name: /维持保证金率/ }).getAttribute('aria-valuetext'), '105.26%，强平线（已超过 100%）');
   await thermo.getByText('已超过 100%').waitFor();
   await thermo.getByText(/禁开仓保护：维持保证金率不高于 100%，禁止开仓（此处指 Gate 原生倒数口径）/).waitFor();
   await thermo.getByText(/OKX 资费未加载，切至该空腿查看/).waitFor();
   await layout(page, '1280-positions-thermo-danger');
   await page.setViewportSize(mobile);
   await layout(page, '390-positions-thermo-danger');
+
+  // 4. 结算中降级态（双腿均已选中，Gate 到达结算点不渲染净预估且提示仅出现一次）
+  positions.BINANCE = '-615.8';
+  positions.OKX = '0';
+  flags.funding = {
+    GATE: { mark: '6.547', funding: '0.0001', nextFunding: Date.now() - 1000 },
+    BINANCE: { mark: '6.548303', funding: '0.0002', nextFunding: nextSame },
+  };
+  await page.setViewportSize(viewport);
+  await refresh();
+  await posPanel.locator('.cx-pos-table tbody tr').nth(0).getByText('结算中').waitFor();
+  assert.equal(await posPanel.locator('.cx-pos-table tbody tr').nth(0).getByText('结算中').count(), 1);
+  assert.equal(await thermo.locator('.cx-funding-net').count(), 0);
 });

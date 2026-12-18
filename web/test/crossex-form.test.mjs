@@ -730,6 +730,15 @@ test('统一账户风险温度计：截图口径、空仓占位、负权益、�
   assert.equal(blockedLimit.mmr.label, '强平线');
   assert.equal(blockedLimit.imr.label, '紧张');
   assert.equal(blockedLimit.overall, 'danger');
+
+  // 保证金缺失（unknown）叠加 openBlocked 时至少升至 warn，不误留 unknown 或 normal
+  const blockedUnknown = positionRiskThermometer({
+    equity: '1000', initialMargin: undefined, maintenanceMargin: undefined,
+    initialMarginRate: undefined, maintenanceMarginRate: undefined, openBlocked: '风控暂停',
+  });
+  assert.equal(blockedUnknown.mmr.level, 'unknown');
+  assert.equal(blockedUnknown.imr.level, 'unknown');
+  assert.equal(blockedUnknown.overall, 'warn');
 });
 
 test('资费明细与汇总：正收负付符号、倒计时、过期/结算中/缺字段/空仓/未选中空腿/错窗与差异提示', () => {
@@ -818,4 +827,29 @@ test('资费明细与汇总：正收负付符号、倒计时、过期/结算中/
   assert.equal(unselSum.summary.kind, 'unselected');
   assert.equal(unselSum.summary.unselectedVenue, 'OKX');
   assert.match(unselSum.note, /OKX 资费未加载/);
+
+  // 60_000 / 60_001 ms 同窗边界
+  const bnEdgeSame = legFundingInfo('BINANCE', '-615.8', '6.548303', { ...bnQ, nextFunding: next + 60_000 }, now);
+  const edgeSame = summarizeLegFunding([gateLong, bnEdgeSame, unsel], posMatched, false);
+  assert.equal(edgeSame.summary.kind, 'same-window');
+  assert.equal(formatDecimal(edgeSame.summary.netFee, 4, { signed: true }), '+0.4033');
+
+  const bnEdgeDiff = legFundingInfo('BINANCE', '-615.8', '6.548303', { ...bnQ, nextFunding: next + 60_001 }, now);
+  const edgeDiff = summarizeLegFunding([gateLong, bnEdgeDiff, unsel], posMatched, false);
+  assert.equal(edgeDiff.summary.kind, 'diff-window');
+  assert.equal(edgeDiff.summary.netFee, null);
+
+  // partial 降级：单腿残仓及双腿中任一腿 stale/settling/missing 均不相加
+  const singleLeg = summarizeLegFunding([gateLong, flatOkx], { GATE: '615.8', BINANCE: '0', OKX: '0' }, false);
+  assert.equal(singleLeg.summary.kind, 'partial');
+  assert.equal(singleLeg.summary.netFee, null);
+  for (const degradedBn of [
+    legFundingInfo('BINANCE', '-615.8', '6.548303', { ...bnQ, markAt: now - 12000 }, now),
+    legFundingInfo('BINANCE', '-615.8', '6.548303', { ...bnQ, nextFunding: now }, now),
+    legFundingInfo('BINANCE', '-615.8', '6.548303', { ...bnQ, funding: null }, now),
+  ]) {
+    const partial = summarizeLegFunding([gateLong, degradedBn, unsel], posMatched, false);
+    assert.equal(partial.summary.kind, 'partial');
+    assert.equal(partial.summary.netFee, null);
+  }
 });

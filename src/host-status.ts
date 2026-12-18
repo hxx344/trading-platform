@@ -65,7 +65,7 @@ export interface HostStatusOptions {
  * CPU_MIN_INTERVAL_MS reuse the last value, so several open tabs polling every 3 s do not shrink the window.
  */
 export function createHostStatus({ dataDir, now = Date.now, cpus = os.cpus, totalmem = os.totalmem, freemem = os.freemem, loadavg = os.loadavg, uptime = os.uptime,
-  meminfo = () => readFile('/proc/meminfo', 'utf8'), statDisk = statfs, statPath = stat, wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  meminfo = () => readFile('/proc/meminfo', 'utf8'), statDisk = statfs, statPath = stat, wait = ms => new Promise<void>(resolve => { const timer = setTimeout(resolve, ms); timer.unref?.(); }),
   memoryUsage = () => process.memoryUsage(), loop }: HostStatusOptions = {}) {
   let last: (CpuSample & { at: number }) | null = null, usage: number | null = null, first: Promise<void> | null = null, cores = 0;
   const sample = () => { const list = cpus(); cores = list.length; return cpuTimes(list); };

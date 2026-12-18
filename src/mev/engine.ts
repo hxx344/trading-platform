@@ -864,6 +864,17 @@ export function createMevEngine({
   }
 
   const views = {
+    overviewStatus() {
+      const at = now();
+      return {
+        mode: live ? 'live' as const : 'observe' as const,
+        haltReason,
+        fault,
+        rpcError: lastError,
+        lagging: head !== null && !freshHead(tradingHead(), at),
+        worker: workerView(at),
+      };
+    },
     state(): MevStateView {
       const at = now();
       const vers = store.versions();

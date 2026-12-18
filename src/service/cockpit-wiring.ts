@@ -5,7 +5,7 @@ import { DexOutcomeUnknown } from '../dex/ipc.ts';
 import type { ExecutorModule } from '../executor-module.ts';
 import type { DexForward } from './dex.ts';
 import { cockpitHttp, type CockpitHttpViews } from './cockpit-http.ts';
-import { collectGlobalRiskOverview, type GlobalRiskCollectors } from './global-risk.ts';
+import { collectGlobalRiskOverview, type GlobalRiskCollectors, type GlobalRiskOverview } from './global-risk.ts';
 import {
   createKillSwitchController,
   KillSwitchUnknownError,
@@ -33,11 +33,13 @@ export interface CockpitWiringInput {
     requestStop(jobId: string, requestId: string, session: string): unknown;
     nativeConfigured(): boolean;
     nativeState(): unknown;
+    nativeOverviewState?(): unknown;
     stopNative(id: string, request: { requestId: string; session: string }): unknown;
   } | null;
   oilState?: () => unknown;
   oilRules?: {
     view(): unknown;
+    overviewView?(): unknown;
     act(id: string, action: string, body: unknown, session?: string): unknown;
   } | null;
   hynixState?: () => unknown;
@@ -47,14 +49,16 @@ export interface CockpitWiringInput {
     emergencyCancel(input: { requestId: string; expectedSessionId?: string; reason?: string }, sessionId: string): Promise<unknown>;
   } | null;
   apyx?: {
-    view(): unknown;
+    view?(): unknown;
     exec?: {
       stateView(options?: { touch?: boolean }): unknown;
+      overviewState?(): unknown;
       emergencyCancel(input: { requestId: string; expectedSessionId?: unknown }, subject: string): Promise<unknown>;
     };
     execError?: () => string | null;
     flashLoop?: {
       stateView(): unknown;
+      overviewState?(): unknown;
       stop(input: { requestId: string; expectedSessionId: unknown }, subject: string): Promise<unknown>;
       cancelAutoResume(): Promise<unknown>;
     };
@@ -68,6 +72,7 @@ export interface CockpitWiringInput {
     degradedReason(): string | null;
     engine?: {
       stateView(options?: { readonly?: boolean }): unknown;
+      overviewState?(): unknown;
       saveAutoRule(raw: unknown, requestId: string, subject: string): unknown;
       saveKoruRebalanceConfig(raw: unknown, requestId: string, subject: string): unknown;
     };
@@ -84,6 +89,7 @@ export interface CockpitWiringInput {
   } | null;
   mev?: {
     state(): unknown;
+    overviewStatus?(): unknown;
     stop(body?: unknown, subject?: string): unknown | Promise<unknown>;
   } | null;
   fundingbookState?: () => unknown;
@@ -100,7 +106,33 @@ export interface CockpitRuntime {
   controller: KillSwitchController;
   views: CockpitHttpViews;
   module: ExecutorModule;
+  invalidateOverview(options?: { includeDex?: boolean }): void;
   close(): void;
+}
+
+const OVERVIEW_COALESCE_MS = 1_000;
+const DEX_CACHE_TTL_MS = 3_000;
+const DEX_CACHE_MAX_STALE_MS = 15_000;
+const DEX_CACHE_ACTIVE_WINDOW_MS = 30_000;
+const DEX_IPC_TIMEOUT_MS = 1_200;
+const DEX_COLD_WAIT_MS = 500;
+
+function waitBounded(promise: Promise<void>, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, Math.max(0, timeoutMs));
+    timer.unref?.();
+    signal?.addEventListener('abort', done, { once: true });
+    void promise.then(done, done);
+  });
 }
 
 const OPTIONS_ACTIVE_TASK_STATUSES = new Set(['accepted', 'running', 'stopping', 'recovering', 'recovery_needed']);
@@ -750,6 +782,7 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
 }
 
 export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
+  const nowFn = input.now ?? Date.now;
   const controller = createKillSwitchController({
     dir: input.dir,
     targets: buildKillSwitchTargets(input),
@@ -759,37 +792,136 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
     log: input.log,
   });
 
+  // ---- 非阻塞 DEX 只读快照缓存（严格遵守 L206 与 L228：无 AbortSignal.any，超过 15s 或刷新失败诚实报错不伪造陈旧健康态） ----
+  let closed = false;
+  let dexPreferOverview = true;
+  let dexSnapshot: { data: unknown; fetchedAt: number } | null = null;
+  let dexLastError: { message: string; at: number } | null = null;
+  let dexRefreshInFlight: Promise<void> | null = null;
+  let dexRefreshAbort: AbortController | null = null;
+  let dexTimer: ReturnType<typeof setInterval> | null = null;
+  let lastOverviewAccessAt = -Infinity;
+  const shutdownAbort = new AbortController();
+
+  const triggerDexRefresh = (): Promise<void> => {
+    const forward = input.dexForward;
+    if (!forward || closed) return Promise.resolve();
+    if (dexRefreshInFlight) return dexRefreshInFlight;
+    const reqAbort = new AbortController();
+    dexRefreshAbort = reqAbort;
+    const timer = setTimeout(() => reqAbort.abort(), DEX_IPC_TIMEOUT_MS);
+    timer.unref?.();
+    const work = (async () => {
+      try {
+        let reply = await forward.page(
+          { method: 'GET', path: dexPreferOverview ? 'overview-summary' : 'report-summary', query: [], noFetch: true },
+          reqAbort.signal,
+        );
+        if (dexPreferOverview && reply.status === 404) {
+          dexPreferOverview = false;
+          reply = await forward.page(
+            { method: 'GET', path: 'report-summary', query: [], noFetch: true },
+            reqAbort.signal,
+          );
+        }
+        if (closed) return;
+        const at = nowFn();
+        if (reply.status === 200 && isObj(reply.body)) {
+          dexSnapshot = { data: reply.body, fetchedAt: at };
+          dexLastError = null;
+        } else {
+          dexSnapshot = null;
+          dexLastError = { message: `DEX 摘要返回 HTTP ${reply.status}`, at };
+        }
+      } catch (error) {
+        if (closed) return;
+        dexSnapshot = null;
+        dexLastError = { message: errMessage(error), at: nowFn() };
+      } finally {
+        clearTimeout(timer);
+        if (dexRefreshAbort === reqAbort) dexRefreshAbort = null;
+        dexRefreshInFlight = null;
+      }
+    })();
+    dexRefreshInFlight = work;
+    return work;
+  };
+
+  const ensureDexBackgroundTimer = () => {
+    if (!input.dexForward || dexTimer || closed) return;
+    dexTimer = setInterval(() => {
+      if (closed) return;
+      const at = nowFn();
+      if (at - lastOverviewAccessAt > DEX_CACHE_ACTIVE_WINDOW_MS) {
+        if (dexTimer) { clearInterval(dexTimer); dexTimer = null; }
+        return;
+      }
+      if (!dexSnapshot || at - dexSnapshot.fetchedAt >= DEX_CACHE_TTL_MS) {
+        void triggerDexRefresh();
+      }
+    }, DEX_CACHE_TTL_MS);
+    dexTimer.unref?.();
+  };
+
+  const readCurrentDexSnapshot = () => dexSnapshot;
+  const readDexLastError = () => dexLastError;
+
+  const readCachedDex = async (signal: AbortSignal): Promise<unknown> => {
+    const at = nowFn();
+    lastOverviewAccessAt = at;
+    ensureDexBackgroundTimer();
+    const cached = readCurrentDexSnapshot();
+    if (cached && at >= cached.fetchedAt && at - cached.fetchedAt <= DEX_CACHE_MAX_STALE_MS) {
+      if (at - cached.fetchedAt >= DEX_CACHE_TTL_MS) {
+        void triggerDexRefresh();
+      }
+      return cached.data;
+    }
+    // 严格遵守 L228：超期快照立即丢弃，绝不把陈旧数据伪装成新鲜数据
+    dexSnapshot = null;
+    await waitBounded(triggerDexRefresh(), DEX_COLD_WAIT_MS, signal);
+    const after = nowFn();
+    const fresh = readCurrentDexSnapshot();
+    if (fresh && after >= fresh.fetchedAt && after - fresh.fetchedAt <= DEX_CACHE_MAX_STALE_MS) {
+      return fresh.data;
+    }
+    throw new Error(readDexLastError()?.message ?? 'DEX 价差暂未就绪或读取超时');
+  };
+
   const collectors: GlobalRiskCollectors = {
     now: input.now,
     asset: input.asset,
     oilState: input.oilState,
-    oilRules: input.oilRules ? () => input.oilRules!.view() : undefined,
+    oilRules: input.oilRules ? () => (input.oilRules!.overviewView ? input.oilRules!.overviewView() : input.oilRules!.view()) : undefined,
     hynixState: input.hynixState,
     goldoilState: input.goldoilState,
-    nativeState: input.executor && input.executor.nativeConfigured() ? () => input.executor!.nativeState() : undefined,
+    nativeState: input.executor && input.executor.nativeConfigured()
+      ? () => (input.executor!.nativeOverviewState ? input.executor!.nativeOverviewState() : input.executor!.nativeState())
+      : undefined,
     cexWickState: input.cexWick ? () => input.cexWick!.state() : undefined,
     apyx: input.apyx ? {
-      view: () => input.apyx!.view(),
-      ...(input.apyx.exec ? { execState: () => input.apyx!.exec!.stateView({ touch: false }) } : {}),
+      ...(input.apyx.view ? { view: () => input.apyx!.view!() } : {}),
+      ...(input.apyx.exec ? {
+        execState: () => (input.apyx!.exec!.overviewState ? input.apyx!.exec!.overviewState() : input.apyx!.exec!.stateView({ touch: false })),
+      } : {}),
       ...(input.apyx.execError ? { execError: input.apyx.execError } : {}),
-      ...(input.apyx.flashLoop ? { flashLoopState: () => input.apyx!.flashLoop!.stateView() } : {}),
+      ...(input.apyx.flashLoop ? {
+        flashLoopState: () => (input.apyx!.flashLoop!.overviewState ? input.apyx!.flashLoop!.overviewState() : input.apyx!.flashLoop!.stateView()),
+      } : {}),
       ...(input.apyx.flashLoopError ? { flashLoopError: input.apyx.flashLoopError } : {}),
     } : null,
     crossExState: input.crossEx ? () => input.crossEx!()?.readonlyState() ?? null : undefined,
     exdivArb: input.exdivArb ? {
-      state: () => input.exdivArb!.engine?.stateView({ readonly: true }) ?? null,
+      state: () => (input.exdivArb!.engine?.overviewState ? input.exdivArb!.engine.overviewState() : input.exdivArb!.engine?.stateView({ readonly: true }) ?? null),
       degradedReason: () => input.exdivArb!.degradedReason(),
     } : null,
     options: input.options ? {
       running: () => input.options!.running(),
       state: () => input.options!.views.state(),
     } : null,
-    mevState: input.mev ? () => input.mev!.state() : undefined,
+    mevState: input.mev ? () => (input.mev!.overviewStatus ? input.mev!.overviewStatus() : input.mev!.state()) : undefined,
     fundingbookState: input.fundingbookState,
-    dexRead: input.dexForward ? async signal => {
-      const reply = await input.dexForward!.page({ method: 'GET', path: 'report-summary', query: [], noFetch: true }, signal);
-      return reply.status === 200 ? reply.body : null;
-    } : null,
+    dexRead: input.dexForward ? readCachedDex : null,
     monitorStatus: input.monitorStatus,
     capYtView: input.capYtView,
     fundingArbState: input.fundingArbState,
@@ -799,9 +931,68 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
     killSwitchSnapshot: limit => controller.snapshot(limit),
   };
 
+  // ---- 总览单飞合并 + 1 秒微缓存（保留真实 generatedAt L049，急停前后立刻失效 L089） ----
+  let overviewEpoch = 0;
+  let overviewCache: { epoch: number; value: GlobalRiskOverview; completedAt: number } | null = null;
+  let overviewInFlight: { epoch: number; promise: Promise<GlobalRiskOverview> } | null = null;
+
+  const invalidateOverview = (options?: { includeDex?: boolean }): void => {
+    overviewEpoch += 1;
+    overviewCache = null;
+    overviewInFlight = null;
+    if (options?.includeDex) {
+      dexSnapshot = null;
+    }
+  };
+
+  const readOverview = (signal?: AbortSignal): Promise<GlobalRiskOverview> => {
+    const at = nowFn();
+    if (
+      overviewCache
+      && overviewCache.epoch === overviewEpoch
+      && at >= overviewCache.completedAt
+      && at - overviewCache.completedAt < OVERVIEW_COALESCE_MS
+    ) {
+      return Promise.resolve(overviewCache.value);
+    }
+    let flight = overviewInFlight && overviewInFlight.epoch === overviewEpoch ? overviewInFlight : null;
+    if (!flight) {
+      const epoch = overviewEpoch;
+      const promise = collectGlobalRiskOverview(collectors, shutdownAbort.signal).then(value => {
+        if (!closed && epoch === overviewEpoch) {
+          overviewCache = { epoch, value, completedAt: nowFn() };
+        }
+        return value;
+      }).finally(() => {
+        if (overviewInFlight?.promise === promise) overviewInFlight = null;
+      });
+      flight = { epoch, promise };
+      overviewInFlight = flight;
+    }
+    if (!signal) return flight.promise;
+    if (signal.aborted) {
+      return Promise.reject(signal.reason ?? new Error('请求已取消'));
+    }
+    return new Promise<GlobalRiskOverview>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? new Error('请求已取消'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      flight!.promise.then(
+        val => { signal.removeEventListener('abort', onAbort); resolve(val); },
+        err => { signal.removeEventListener('abort', onAbort); reject(err); },
+      );
+    });
+  };
+
   const views: CockpitHttpViews = {
-    overview: signal => collectGlobalRiskOverview(collectors, signal),
-    killSwitch: (triggerInput, sessionId) => controller.trigger(triggerInput, sessionId),
+    overview: readOverview,
+    killSwitch: async (triggerInput, sessionId) => {
+      invalidateOverview({ includeDex: true });
+      try {
+        return await controller.trigger(triggerInput, sessionId);
+      } finally {
+        invalidateOverview({ includeDex: true });
+      }
+    },
     killSwitchHistory: limit => controller.history(limit),
   };
 
@@ -809,6 +1000,14 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
     controller,
     views,
     module: { http: cockpitHttp(views) },
-    close: () => controller.close(),
+    invalidateOverview,
+    close: () => {
+      closed = true;
+      invalidateOverview({ includeDex: true });
+      if (dexTimer) { clearInterval(dexTimer); dexTimer = null; }
+      dexRefreshAbort?.abort();
+      shutdownAbort.abort();
+      controller.close();
+    },
   };
 }

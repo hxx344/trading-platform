@@ -939,6 +939,20 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     });
   }
 
+  function overviewState() {
+    const activePositions = store.listActivePositions();
+    const attentionCount = activePositions.filter(p => p.status === 'attention').length;
+    return {
+      positions: activePositions,
+      attentionCount,
+      autoRules: store.listAutoRules(),
+      recentJobs: store.listInFlightJobs(),
+      koruRebalance: {
+        config: store.getKoruRebalanceConfig(),
+      },
+    };
+  }
+
   function stateView(options?: { readonly?: boolean }): ExDivStateView {
     if (!options?.readonly) recoverInFlight(false);
     const t = now();
@@ -4224,6 +4238,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
   return {
     stateView,
+    overviewState,
     refreshQuotes,
     refreshKoruHoldings,
     saveSettings,

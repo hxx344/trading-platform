@@ -5,6 +5,7 @@ import { createResourceStore, monitorGenerationChanged, readAccessDenied, type D
 import type { FlashView, MovesView } from './news/news.ts';
 import { READ_SESSION_EXPIRED } from './shared/read-cache-events.ts';
 import type { StateView } from '../../src/fundingbook/views.ts';
+import type { GlobalRiskOverview } from '../../src/service/global-risk.ts';
 
 // 工作台只读页面的共享读取入口，调度与失效规则见 live-resource.ts。
 const store = createResourceStore({
@@ -48,6 +49,7 @@ export const isFundingArbKey = (key: string) =>
   || key === '/api/funding-arb/detail'
   || key.startsWith('/api/funding-arb/detail?');
 export const isTickerTapeKey = (key: string) => key === '/api/ticker-tape';
+export const isOverviewKey = (key: string) => key === '/api/risk/overview';
 
 const invalidator = (matches: (key: string) => boolean) => (error: Error | null, reload = false) => {
   store.invalidate(matches, error, reload);
@@ -61,6 +63,7 @@ export const invalidateFundingBookDisplay = invalidator(isFundingBookKey);
 export const invalidateTokenRegimeDisplay = invalidator(isTokenRegimeKey);
 export const invalidateFundingArbDisplay = invalidator(isFundingArbKey);
 export const invalidateTickerTapeDisplay = invalidator(isTickerTapeKey);
+export const invalidateOverviewDisplay = invalidator(isOverviewKey);
 
 export const MOVES_STALE_MS = 90_000;
 export const FUNDINGBOOK_STALE_MS = 30_000;
@@ -94,6 +97,24 @@ export const fundingBookRetention: DisplayRetention<StateView> = {
       && now < view.checkedAt + FUNDINGBOOK_STALE_MS;
   },
 };
+
+/** 切回总览驾驶舱时 0ms 瞬时展示上次缓存快照，同时立即在后台向服务端复核最新状态。 */
+export const overviewRetention: DisplayRetention<GlobalRiskOverview> = {
+  history: true,
+  fresh: () => false,
+};
+
+/** 在 React 首帧挂载前预热共享只读资源，与后续 useLiveResource 复用同一单飞请求（0 重复请求）。 */
+export function prefetchLiveResource<T>(
+  path: string,
+  { timeoutMs = 10_000, retain }: { timeoutMs?: number; retain?: DisplayRetention<T> } = {},
+): void {
+  if (typeof window === 'undefined') return;
+  store.prefetch<T>(path, {
+    read: signal => api<T>(path, { signal, timeoutMs }),
+    retain,
+  });
+}
 
 /** Replace the in-flight read, keeping metadata for markets whose collector has not changed. */
 export const revalidateMonitorState = () => store.refresh('/api/monitor/state');
@@ -203,7 +224,10 @@ export function useCoarseNow(intervalMs: number, syncAt?: number | null): number
 // 同一 path 的订阅者共享请求与结果，读取函数、超时与校验以第一个订阅者为准，
 // 所以共享同一 path 的页面须使用相同的 timeoutMs 与 parse。
 export function useLiveResource<T>(path: string, { intervalMs, timeoutMs = 10_000, parse, clearOnError, read: customRead, retain, enabled = true, background = false, onExpired }: Options<T>): LiveResource<T> {
-  const [state, setState] = useState<{ path: string; snapshot: ResourceSnapshot<T> }>(() => ({ path, snapshot: initial<T>(enabled) }));
+  const [state, setState] = useState<{ path: string; snapshot: ResourceSnapshot<T> }>(() => ({
+    path,
+    snapshot: enabled ? (store.peek<T>(path, retain) ?? initial<T>(true)) : initial<T>(false),
+  }));
   const expired = useRef(onExpired);
   expired.current = onExpired;
   const parser = useRef(parse);
@@ -245,6 +269,10 @@ export function useLiveResource<T>(path: string, { intervalMs, timeoutMs = 10_00
   useEffect(() => { subscription.current?.setBackground(background); }, [background]);
   const refresh = useCallback(() => store.refresh(path), [path]);
   const commit = useCallback((data: T) => store.commit(path, data), [path]);
-  const snapshot = enabled && state.path === path ? state.snapshot : initial<T>(enabled);
+  const snapshot = enabled && state.path === path
+    ? state.snapshot
+    : enabled
+      ? (store.peek<T>(path, retain) ?? initial<T>(true))
+      : initial<T>(false);
   return useMemo(() => ({ ...snapshot, refresh, commit }), [snapshot, refresh, commit]);
 }

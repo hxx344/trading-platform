@@ -42,6 +42,7 @@ export function openFundingArb(
       fundingIssues: feed.fundingIssues,
       retryFunding: feed.retryFunding,
       state: (query, opts) => feed.stateView(query, opts),
+      overviewStatus: () => feed.overviewStatus(),
       detail: (assetKey, opts) => feed.detailView(assetKey, opts),
       refresh: signal => feed.refreshNow(signal),
       saveWatchlist: input => feed.saveWatchlist(input),

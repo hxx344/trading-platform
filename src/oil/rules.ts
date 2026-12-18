@@ -305,6 +305,29 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
   const writeRevision = db.prepare('UPDATE rules SET revision = ?, state = ? WHERE id = ?');
   const remove = db.prepare('DELETE FROM rules WHERE id = ?');
   const count = db.prepare('SELECT COUNT(*) AS n FROM rules');
+  const readDataVersion = db.prepare('PRAGMA data_version');
+  let localWriteSeq = 0;
+  let overviewCache: {
+    version: number;
+    writeSeq: number;
+    value: {
+      available: true;
+      rules: {
+        id: string;
+        mode: RuleState['mode'];
+        config: { market: RuleConfig['market']; venue: RuleConfig['venue'] };
+        live: {
+          enabled: boolean;
+          phase: LiveState['phase'];
+          held: boolean | null;
+          pending: boolean | null;
+          job: boolean | null;
+          blocked: { since: number; lastAt: number; notified: boolean } | null;
+        } | null;
+      }[];
+    };
+  } | null = null;
+  const bumpWrite = () => { localWriteSeq += 1; overviewCache = null; };
   function selectReceipt(requestId: string, scope: { action: string; session: string }, expected?: { digest: string; rule_id: string }) {
     const prior = db.prepare('SELECT action,digest,session,rule_id,accepted_at FROM rule_trade_identities WHERE request_id=?').get(requestId);
     if (!prior) return;
@@ -355,6 +378,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
   const observation = (state: RuleState, message: string, fields: Partial<RuleEvent> = {}) => { state.observations = push(state.observations, { kind: 'reset', message, ...fields }); };
   const save = (rule: Rule) => {
     if (Number(writeState.run(JSON.stringify(rule.state), rule.id, rule.revision).changes) === 0) throw new Error('规则已被页面修改或删除，本轮结果没有写入');
+    bumpWrite();
   };
   const checkRevision = (rule: Rule, revision: unknown) => { if (!Number.isSafeInteger(revision) || rule.revision !== revision) throw new ContractError(409, 'stale_revision', '规则已被更新，请刷新后重试'); };
   const restart = (id: string) => { observed.delete(id); freshAfter.set(id, now()); };
@@ -695,6 +719,36 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     const time = now();
     return { available: true as const, liveAvailable: executor !== undefined, now: time, maxRules: MAX_RULES, quoteMaxAgeMs: QUOTE_MAX_AGE_MS, failureLimit: FAILURE_LIMIT, venues, rules: rows().map(rule => ruleView(rule, time)) };
   }
+  function overviewView() {
+    const version = Number((readDataVersion.get() as { data_version?: number } | undefined)?.data_version ?? -1);
+    if (overviewCache && overviewCache.version === version && overviewCache.writeSeq === localWriteSeq) {
+      return overviewCache.value;
+    }
+    const value = {
+      available: true as const,
+      rules: rows().map(rule => {
+        const live = rule.state.mode === 'live' ? rule.state.live : null;
+        const reviewing = live?.phase === 'review';
+        return {
+          id: rule.id,
+          mode: rule.state.mode,
+          config: { market: rule.config.market, venue: rule.config.venue },
+          live: live ? {
+            enabled: live.enabled,
+            phase: live.phase,
+            held: live.held !== null ? true : null,
+            pending: !reviewing && live.pending ? true : null,
+            job: !reviewing && live.job ? true : null,
+            blocked: live.enabled && !reviewing && live.blocked
+              ? { since: live.blocked.since, lastAt: live.blocked.lastAt, notified: live.blocked.notified }
+              : null,
+          } : null,
+        };
+      }),
+    };
+    overviewCache = { version, writeSeq: localWriteSeq, value };
+    return value;
+  }
 
   function create(body: unknown) {
     const raw = exactKeys(body, ['config'], ['observing']);
@@ -708,6 +762,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     event(state, '规则已创建（观察模式，不下单）');
     observation(state, observing ? '开始只观察，等待新盘口' : '观察规则已保存，尚未开始');
     insert.run(id, 0, now(), storedConfig(config), JSON.stringify(state));
+    bumpWrite();
     restart(id);
     return view();
   }
@@ -728,6 +783,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     event(rule.state, '规则参数已修改');
     if (rule.state.observing || judging(rule)) observation(rule.state, '规则参数已修改，连续次数已清零，等待新盘口');
     write.run(rule.revision + 1, storedConfig(config), JSON.stringify(rule.state), id);
+    bumpWrite();
     invalid.delete(id);
     restart(id);
     return view();
@@ -748,6 +804,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       // Unsent blocked notices go with the rule: deleting it is a person acting on that very rule (only an idle one without a
       // position can be deleted), and a notice asking to check a rule that no longer exists has nothing left to act on.
       remove.run(id);
+      bumpWrite();
       return () => { observed.delete(id); freshAfter.delete(id); invalid.delete(id); };
     }
     if (action === 'start' || action === 'stop') {
@@ -795,6 +852,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       event(state, `已从${was}重置为等待开仓（未启用）：规则不再记录之前的持仓，交易所上的仓位须已人工处理`);
     } else throw new ContractError(404, 'not_found', '自动规则操作不存在');
     writeRevision.run(rule.revision + 1, JSON.stringify(state), id);
+    bumpWrite();
     return () => restart(id);
   }
 
@@ -867,8 +925,9 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       rule.state.unsent = rule.state.unsent.filter(item => item.key !== key);
       if (current) blocked.notified = true;
       writeState.run(JSON.stringify(rule.state), rule.id, rule.revision);
+      bumpWrite();
     }
   }
-  return { view, tick, create, update, act, tradeRequests, notices, noticeSent, checkHynixRebalance: (venue: Venue, key: string) => checkHynixRebalance(db, venue, key), close: () => db.close() };
+  return { view, overviewView, tick, create, update, act, tradeRequests, notices, noticeSent, checkHynixRebalance: (venue: Venue, key: string) => checkHynixRebalance(db, venue, key), close: () => db.close() };
 }
 export type OilRules = ReturnType<typeof createOilRules>;

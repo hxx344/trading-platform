@@ -1,7 +1,7 @@
 // 平台级 L205 仲裁器 8 域装配层（docs/l205-arbiter.md）。
 // 将 oil/hynix/goldoil、native-spread、cex-wick、apyx、exdiv-arb、crossex、options、fundingbook
 // 统一接入 L205Arbiter，保持 main.ts 极简接线并 100% 保留原有细粒度 L205 语义与错误码兼容。
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
 import type { ApyxL205QuotaCheckInput, ApyxL205QuotaCheckResult } from '../apyx/l205-coordinator.ts';
 import { accountKey, ContractError, HYNIX_SYMBOLS, OIL_SYMBOLS, type AccountBinding, type Action, type Venue } from '../contracts.ts';
@@ -108,18 +108,53 @@ function parseJobMarket(jobJson: string | null): 'oil' | 'hynix' | 'goldoil' | '
   return null;
 }
 
+interface DbStmtCache {
+  knownTables: Set<string>;
+  hasTable: StatementSync;
+  locksWithJobs?: StatementSync;
+  locksOnly?: StatementSync;
+  accounts?: StatementSync;
+  nativeRules?: StatementSync;
+}
+
+const dbStmtCaches = new WeakMap<DatabaseSync, DbStmtCache>();
+
+function stmtCacheFor(db: DatabaseSync): DbStmtCache {
+  let cache = dbStmtCaches.get(db);
+  if (!cache) {
+    cache = {
+      knownTables: new Set<string>(),
+      hasTable: db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?"),
+    };
+    dbStmtCaches.set(db, cache);
+  }
+  return cache;
+}
+
 function hasTable(db: DatabaseSync, tableName: string): boolean {
-  const row = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?").get(tableName) as { ok?: number } | undefined;
-  return Boolean(row?.ok);
+  const cache = stmtCacheFor(db);
+  if (cache.knownTables.has(tableName)) return true;
+  const row = cache.hasTable.get(tableName) as { ok?: number } | undefined;
+  if (row?.ok) {
+    cache.knownTables.add(tableName);
+    return true;
+  }
+  return false;
 }
 
 function readLockRows(db: DatabaseSync): LockJobRow[] {
   if (!hasTable(db, 'locks')) return [];
+  const cache = stmtCacheFor(db);
   const withJobs = hasTable(db, 'jobs');
-  const sql = withJobs
-    ? 'SELECT l.resource AS resource, j.json AS jobJson FROM locks l LEFT JOIN jobs j ON j.id = l.job_id'
-    : 'SELECT resource AS resource, NULL AS jobJson FROM locks';
-  const rows = db.prepare(sql).all() as Record<string, unknown>[];
+  let stmt: StatementSync;
+  if (withJobs) {
+    cache.locksWithJobs ??= db.prepare('SELECT l.resource AS resource, j.json AS jobJson FROM locks l LEFT JOIN jobs j ON j.id = l.job_id');
+    stmt = cache.locksWithJobs;
+  } else {
+    cache.locksOnly ??= db.prepare('SELECT resource AS resource, NULL AS jobJson FROM locks');
+    stmt = cache.locksOnly;
+  }
+  const rows = stmt.all() as Record<string, unknown>[];
   return rows.map(row => ({
     resource: typeof row.resource === 'string' ? row.resource : '',
     jobJson: typeof row.jobJson === 'string' ? row.jobJson : null,
@@ -129,7 +164,9 @@ function readLockRows(db: DatabaseSync): LockJobRow[] {
 function readAccountKeys(db: DatabaseSync): Map<string, string> {
   const map = new Map<string, string>();
   if (!hasTable(db, 'accounts')) return map;
-  const rows = db.prepare("SELECT venue, account_key FROM accounts ORDER BY CASE WHEN environment = 'mainnet' THEN 0 ELSE 1 END").all() as Record<string, unknown>[];
+  const cache = stmtCacheFor(db);
+  cache.accounts ??= db.prepare("SELECT venue, account_key FROM accounts ORDER BY CASE WHEN environment = 'mainnet' THEN 0 ELSE 1 END");
+  const rows = cache.accounts.all() as Record<string, unknown>[];
   for (const row of rows) {
     if (typeof row.venue === 'string' && typeof row.account_key === 'string') {
       const venue = normalizeL205Venue(row.venue);
@@ -268,7 +305,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       }
       const oilRules = sources.oilRules();
       if (oilRules) {
-        const view = oilRules.view() as OilRulesViewShape;
+        const view = (oilRules.overviewView ? oilRules.overviewView() : oilRules.view()) as OilRulesViewShape;
         if (view.available === false) {
           const affected: L205AffectedAccount[] = (sources.oil()?.config.accounts ?? []).map(acc => ({
             venue: acc.venue,
@@ -349,7 +386,9 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
         });
       }
       if (hasTable(db, 'native_spread_rules')) {
-        const rows = db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0').all() as Record<string, unknown>[];
+        const cache = stmtCacheFor(db);
+        cache.nativeRules ??= db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0');
+        const rows = cache.nativeRules.all() as Record<string, unknown>[];
         for (const row of rows) {
           if (typeof row.json !== 'string') {
             throw new Error('native_spread_rules 含非字符串记录（L205 fail-closed）');

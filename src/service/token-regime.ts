@@ -40,6 +40,7 @@ export function openTokenRegime(
   return {
     views: {
       state: opts => feed.stateView(opts),
+      overviewStatus: () => feed.overviewStatus(),
       detail: (id, range, interval, opts) => feed.detailView(id, range, interval, opts),
       search: (query, signal) => feed.searchCandidates(query, signal),
       refresh: (tokenId, signal) => feed.refreshNow(tokenId, signal),

@@ -133,10 +133,16 @@ export interface FundingArbDetailOptions extends Partial<FundingArbEconomicsPara
   noFetch?: boolean;
 }
 
+export interface FundingArbOverviewStatus {
+  storageAvailable: boolean;
+  kpi: { watchlistCount: number };
+}
+
 export interface FundingArbFeed {
   fundingIssues(query: BackfillQuery): BackfillDetails;
   retryFunding(input: BackfillRetry): BackfillRetryResult;
   stateView(query?: Partial<FundingArbStateQuery>, options?: { touch?: boolean }): FundingArbStateView;
+  overviewStatus(): FundingArbOverviewStatus;
   detailView(assetKey: string, options?: FundingArbDetailOptions): Promise<FundingArbDetailView>;
   refreshNow(signal?: AbortSignal): Promise<FundingArbRefreshResult>;
   saveWatchlist(input: SaveWatchlistPairInput): FundingArbStateView;
@@ -630,6 +636,12 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
   return {
     stateView: buildStateView,
+    overviewStatus(): FundingArbOverviewStatus {
+      return {
+        storageAvailable: store.isAvailable(),
+        kpi: { watchlistCount: store.listWatchlist().length },
+      };
+    },
     fundingIssues(query) {
       const perp = options.perpetual?.();
       if (stopController.signal.aborted || !perp?.running() || !perp.fundingIssues) {

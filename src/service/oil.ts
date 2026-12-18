@@ -118,6 +118,7 @@ export function oilSwitchBlockers(
 export interface OilRulesRuntime {
   checkHynixRebalance(venue: Venue, accountKey: string): void;
   view(): unknown;
+  overviewView?(): unknown;
   create(body: unknown): unknown;
   update(id: string, body: unknown): unknown;
   act(id: string, action: string, body: unknown, session?: string): unknown;
@@ -140,7 +141,7 @@ export function openOilRules(oil: OilRuntime, dir: string, { now = Date.now, log
     const reason = `原油自动规则库无法打开，自动规则和海力士手动调平暂不可用：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`;
     log(reason);
     const refuse = () => { throw new ContractError(503, 'rules_unavailable', reason); };
-    return { view: () => ({ available: false, error: reason, rules: [] }), create: refuse, update: refuse, act: refuse, tradeRequests: { operations: OIL_RULE_TRADE_OPERATIONS, read: () => ({ state: 'unavailable' }) }, checkHynixRebalance: refuse, tick: async () => {}, notices: () => [], noticeSent: () => {}, close: () => {} };
+    return { view: () => ({ available: false, error: reason, rules: [] }), overviewView: () => ({ available: false, error: reason, rules: [] }), create: refuse, update: refuse, act: refuse, tradeRequests: { operations: OIL_RULE_TRADE_OPERATIONS, read: () => ({ state: 'unavailable' }) }, checkHynixRebalance: refuse, tick: async () => {}, notices: () => [], noticeSent: () => {}, close: () => {} };
   }
 }
 
@@ -196,6 +197,7 @@ export function oilViews(oil: OilRuntime, executor: Executor, rules?: OilRulesRu
   return {
     market: () => oil.market.view(),
     state: () => ({ accounts: executor.accounts(), positions: oil.market.positionsView(), jobs: executor.recentJobs(20, 'oil') }),
+    overviewState: () => ({ jobs: executor.recentJobStatuses(20, 'oil') }),
     ...(rules ? { rules } : {}),
     ...(pnl ? { pnl: (range: string, page: number) => Object.hasOwn(PNL_RANGES, range) ? pnl.read({ range: range as PnlRange, page }) : null } : {}),
   };
@@ -381,6 +383,13 @@ export function hynixViews(
         balance: { settings, settingsAvailable: balance.available, settingsError: balance.error, venues: oil.hynix.balanceView(settings, peersOf()) },
       };
     },
+    overviewState: () => {
+      const settings = balance.settings();
+      return {
+        jobs: executor.recentJobStatuses(20, 'hynix'),
+        balance: { venues: oil.hynix.balanceView(settings, peersOf()) },
+      };
+    },
     saveBalanceSettings: (body: unknown) => balance.save(body),
   };
 }
@@ -395,6 +404,7 @@ export function goldoilViews(oil: OilRuntime, executor: Executor) {
       const goldoilHeld = oil.config.accounts.map(account => ({ venue: account.venue, ...(held[accountKey(account)] ?? { long: {}, short: {}, uncertain: { long: [], short: [] } }) }));
       return { accounts: executor.accounts(), positions: oil.goldoil.positionsView(), goldoilHeld, jobs: executor.recentJobs(20, 'goldoil') };
     },
+    overviewState: () => ({ jobs: executor.recentJobStatuses(20, 'goldoil') }),
   };
 }
 

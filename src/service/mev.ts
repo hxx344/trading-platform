@@ -58,6 +58,7 @@ interface LoopContext { stopped(): boolean; pause(ms: number): Promise<void> }
 
 export interface MevViews {
   state(): unknown;
+  overviewStatus?(): unknown;
   settings(body: unknown): unknown | Promise<unknown>;
   start(body: unknown, subject?: string): Promise<unknown>;
   stop(body?: unknown, subject?: string): unknown | Promise<unknown>;
@@ -458,6 +459,11 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
 
   const current = (): MevEngine => engine ?? (() => { throw new MevError(503, 'unavailable', identity() ? `MEV 套利模块不可用：${error ?? '正在启动'}` : '还没有完成启用：先在页面录入热钱包并部署执行合约'); })();
   const state = (): unknown => engine ? { ...engine.views.state(), setup: setupView() } : { setup: setupView() };
+  const setupOverview = () => ({
+    stage: identity() ? 'ready' as const : !wallet ? 'none' as const : (!managed && wallet.deploy ? 'deploying' as const : 'wallet' as const),
+    error,
+  });
+  const overviewStatus = (): unknown => engine ? { ...engine.views.overviewStatus(), setup: setupOverview() } : { setup: setupOverview() };
 
   function deploymentSendResult(proof: Record<string, unknown>, hash: string, sendStatus: DeploymentSendEvidence['sendStatus'] | 'not-sent') {
     if (proof.hash !== hash) return undefined;
@@ -615,6 +621,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
   const stopReceipts = mevStopReceipts(requestFile, now, receiptFailure);
   const views: MevViews = {
     state,
+    overviewStatus,
     settings: body => current().views.settings(body),
     start(body, subject) {
       if (shut) throw new MevError(503, 'stopping', '服务正在停止');

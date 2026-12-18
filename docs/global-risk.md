@@ -108,3 +108,30 @@
 - 静态与类型门禁：`pnpm check`、`pnpm run lint:ts`（0 违规）、`pnpm build:web`。
 - 后端与架构单测：`test/global-risk.test.ts`（含并发急停幂等、重复 `requestId` 冲突、部分模块失败/超时不谎报、`risk-control.sqlite` 落盘与崩后 `in_progress` 收敛、只读令牌全 403、P0 `bypassPolicy: true` 告警、跨策略净 Delta/保证金/DeFi HF 聚合、缺失源与 L205 缺席降级）、`test/architecture.test.ts`、`test/workspace-nav.test.ts`、`test/read-token.test.ts`、`test/web.test.ts`。
 - 浏览器双视口验收：`web/browser/overview.test.mjs`（1280×800 与 390×844 双视口，含总览驾驶舱渲染、L205 兼容与降级、桌面顶栏与手机 `mobile-quick` 急停弹窗输入 `EMERGENCY-STOP` 闭环、部分失败标红与重试、0 横向溢出、0 内联 `style=`、0 CSP/控制台报错）。
+
+---
+
+## 6. 总览加载性能优化与缓存一致性（R2）
+
+- **风险等级**：R2（只读投影、读缓存、DEX 只读解耦与前端静态入口/预取优化；不修改任何交易执行/撤单/急停写路径语义、鉴权会话边界或数据库表结构）
+- **回滚基线**：`v0.319.1`（无 schema 迁移，直接回退即恢复原路径）
+
+### 6.1 后端极速只读投影与热路径零阻塞
+1. **各策略/监控模块 O(1) 轻投影**：
+   - `token-regime`、`funding-arb`、`cap-yt`、`monitor`、`fundingbook`、`mev`、`exdiv-arb`、`apyx-exec`、`apyx-flash-loop`、`native-spread`、`oil`/`hynix`/`goldoil`、`oil/rules`、`legs/executor` 均新增或复用总览专用轻量只读方法（`overviewStatus()` / `overviewState()` / `overviewView()` / `recentJobStatuses()`），跳过历史 K 线回算、全量候选池扫描、secp256k1 签名验证与逐条 N+1 任务查库。
+2. **资产快照与最新单日变动合并（单事务）**：
+   - `src/asset/daily-changes.ts` 提供 `readLatestDailyChange()`，仅读取窗口内最新有效快照与前一日基准并精确复用 `assetMeasures`（与 `readDailyChanges().days[0]` 数值完全一致），避免全量解析 90 天快照、现金流和持仓归因；并修复 `global-risk.ts` 此前用 `days.at(-1)` 在倒序数组中误取最旧一日的缺陷。
+   - `src/asset/store.ts` 提供 `overviewSnapshot()`（同一次只读快照事务合并账本与最新单日变动，按 `PRAGMA data_version`、本进程写序号与北京时间日期失效）及 `cachedOverviewPositions()`（零缓存 O(1) 返回、跳过周期历史查库）。
+3. **L205 / 告警 / 急停只读热路径零写盘**：
+   - `L205Arbiter.snapshot()` 移除同步 `DELETE` 过期预留写盘（所有读 SQL 均按 `expires_at > ?` 过滤，写路径照常懒清理），零活跃预留时短路 N+1 `SUM` 查询，跳过总览不需要的账号列表构造，缓存 `accountRefOf()` 哈希与 `l205-wiring.ts` 预编译语句。
+   - `alert-policy.ts` 缓存未确认高危告警计数与列表（写入与 `PRAGMA data_version` 变化时立即失效）；`kill-switch.ts` 内存维护近期历史并按 `PRAGMA data_version` 懒同步。
+4. **DEX 只读 IPC 解耦与单飞微缓存**：
+   - DEX 服务新增 `GET overview-summary` 纯内存摘要路由（返回全部活动仓位，不截断、不扫描密钥文件与大账本），`cockpit-wiring.ts` 优先调用并在 404 时平滑回退 `report-summary`。
+   - `cockpit-wiring.ts` 维护 DEX 非阻塞快照缓存（`3s` 后台刷新 TTL、`15s` 硬过期上限、`30s` 无人访问自动停表 `.unref()`），严格遵守 L206（禁用 `AbortSignal.any()`）与 L228（超期或刷新失败立刻丢弃陈旧快照并诚实标为 `error` + `missingSources`）。
+   - `GET /api/risk/overview` 采用单飞合并 + `1s` 微缓存，命中缓存严格保留原始 `generatedAt`（守 L049），调用 `killSwitch` 前后同步失效总览与 DEX 缓存（守 L089）。
+   - `domain-assembly.ts` 启动时非阻塞预热 `host.read()`，避免首屏 `/api/host` 等待 120ms CPU 采样窗口。
+
+### 6.2 前端首屏消瀑布与切页零白屏
+- **默认首页静态直连入口**：`App.tsx` 将 `OverviewPage` 静态合入主入口（保留 `KillSwitchDialog` 按需懒加载），消除首屏 3 个异步懒加载串行请求（`OverviewPage.js`、`overview-model.js`、`OverviewPage.css`）。
+- **路由门控启动预取**：`main.tsx` 在 React 挂载前并行预取 `/api/shell`，且仅当当前哈希路由为默认总览页（`page === 'overview'`）时并行预取 `/api/risk/overview`，彻底消除 `/api/shell → /api/risk/overview` 串行瀑布，同时保持其他路由（如 `#/news`）请求集合零额外开销。
+- **切页瞬时呈现**：`live-resource.ts` / `use-live-resource.ts` 新增 `peek()` / `prefetch()` 与 `overviewRetention`（跨页面切换保留上一帧总览快照，切回 `#/overview` 首帧即渲染并后台同步最新快照；会话代际变更、只读/未登录报错或执行急停后立即失效）。

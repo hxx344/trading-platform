@@ -32,6 +32,7 @@ import {
 
 export interface FundingArbViews extends Pick<FundingArbFeed, 'fundingIssues' | 'retryFunding'> {
   state(query?: Partial<FundingArbStateQuery>, options?: { touch?: boolean }): FundingArbStateView;
+  overviewStatus?(): { storageAvailable: boolean; kpi: { watchlistCount: number } };
   detail(assetKey: string, options?: FundingArbDetailOptions): Promise<FundingArbDetailView>;
   refresh(signal?: AbortSignal): Promise<FundingArbRefreshResult>;
   saveWatchlist(input: SaveWatchlistPairInput): FundingArbStateView;

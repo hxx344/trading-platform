@@ -363,9 +363,12 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       void Promise.allSettled(pending).then(done);
     });
   }
-  async function readSnapshot(database: DatabaseSource, unseal: Unseal, spec: { exchange?: PositionsExchangeId; pending?: Set<Promise<void>>; triggerRefresh: boolean }): Promise<HubPositions> {
-    const { exchange, pending, triggerRefresh } = spec;
+  async function readSnapshot(database: DatabaseSource, unseal: Unseal, spec: { exchange?: PositionsExchangeId; pending?: Set<Promise<void>>; triggerRefresh: boolean; overview?: boolean }): Promise<HubPositions> {
+    const { exchange, pending, triggerRefresh, overview } = spec;
     const file = database(); selectFile(file);
+    if (overview && !triggerRefresh && entries.size === 0) {
+      return { schemaVersion: 1, generatedAt: new Date(now()).toISOString(), exchanges: [] };
+    }
     const allAccounts = sourceAccounts(file, variationalSession);
     // Build eviction keep-set from every configured account so a single-exchange read never evicts sibling exchange caches.
     const keep = new Set<string>();
@@ -409,7 +412,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
               clear: account.exchange === 'binance' && scope.id === BINANCE_OPTIONS_SCOPE,
             });
           }
-          if (result.positions.length && cyclesFor(account.exchange, scope.id)) cycleViews.push({ account, entry, positions: result.positions });
+          if (!overview && result.positions.length && cyclesFor(account.exchange, scope.id)) cycleViews.push({ account, entry, positions: result.positions });
           if (result.status === 'live' && result.fetchedAt && now() - Date.parse(result.fetchedAt) >= STALE_AFTER) result.status = 'stale';
           return [result];
         }) };
@@ -461,6 +464,10 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     /** Pure cached/local positions snapshot without triggering any external exchange refresh. */
     readCached(database: DatabaseSource, unseal: Unseal): Promise<HubPositions> {
       return readSnapshot(database, unseal, { triggerRefresh: false });
+    },
+    /** 驾驶舱总览专用：无缓存条目时 O(1) 返回空数组，有条目时保持完整权限/吊销校验并跳过周期历史查库。 */
+    readCachedOverview(database: DatabaseSource, unseal: Unseal): Promise<HubPositions> {
+      return readSnapshot(database, unseal, { triggerRefresh: false, overview: true });
     },
     /** Share the live reads, but cap how long the ledger waits and leave cycle reads in the background. */
     async refreshForSnapshot(database: DatabaseSource, unseal: Unseal, signal?: AbortSignal): Promise<void> {

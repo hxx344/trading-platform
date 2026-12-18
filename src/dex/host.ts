@@ -28,6 +28,7 @@ export interface VarLighterHolder { engine: VarLighterEngine | null; error: stri
 export interface VarLighterViews {
   state(): unknown;
   reportSummary?(): unknown;
+  overviewSummary?(): unknown;
   symbol(symbol: string | null, hours: string | null, points?: string | null): unknown;
   samples(symbol: string | null, after: string | null, limit: string | null): unknown;
   ticks(symbol: string | null, leg: string | null, after: string | null, limit: string | null): unknown;
@@ -112,6 +113,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
   return {
     state: () => engine().views.state(),
     reportSummary: () => engine().views.reportSummary(),
+    overviewSummary: () => engine().views.overviewSummary(),
     symbol: (symbol, hours, points) => engine().views.symbolAsync(symbol, hours === null ? undefined : hours, points === null || points === undefined ? undefined : points),
     samples: (symbol, after, limit) => engine().views.samples(symbol, after, limit),
     ticks: (symbol, leg, after, limit) => engine().views.ticks(symbol, leg, after, limit),
@@ -292,6 +294,7 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
   try {
     if (method === 'GET' && path === 'state') return { status: 200, body: views.state() };
     if (method === 'GET' && path === 'report-summary') return views.reportSummary ? { status: 200, body: views.reportSummary() } : { status: 404, body: { code: 'not_found', message: '接口不存在' } };
+    if (method === 'GET' && path === 'overview-summary') return views.overviewSummary ? { status: 200, body: views.overviewSummary() } : { status: 404, body: { code: 'not_found', message: '接口不存在' } };
     if (method === 'GET' && path === 'symbol') return { status: 200, body: await views.symbol(query.get('symbol'), query.get('hours'), query.get('points')) };
     if (method === 'GET' && path === 'samples') return { status: 200, body: views.samples(query.get('symbol'), query.get('after'), query.get('limit')) };
     if (method === 'GET' && path === 'ticks') return { status: 200, body: views.ticks(query.get('symbol'), query.get('leg'), query.get('after'), query.get('limit')) };

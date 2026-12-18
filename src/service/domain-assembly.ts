@@ -37,7 +37,7 @@ import { createHealthWatch, type HealthWatch } from './health-watch.ts';
 import type { L205Wiring } from './l205-wiring.ts';
 import type { ServiceLifecycle } from './lifecycle.ts';
 import { openMev, type MevOptions } from './mev.ts';
-import { closeMonitor, monitorStatus, openMonitor, settleMonitor, type MonitorRuntime } from './monitor.ts';
+import { closeMonitor, monitorOverviewStatus, monitorStatus, openMonitor, settleMonitor, type MonitorRuntime } from './monitor.ts';
 import type { NativeVenuesRuntime } from './native-accounts-assembly.ts';
 import { createObservabilityWiring } from './obs-wiring.ts';
 import { executorHynixPeers, goldoilViews, hynixBalanceCheck, hynixBusy, hynixViews, oilViews, openHynixBalance, openOilPnl, openOilRules, type OilRulesRuntime, type OilRuntime } from './oil.ts';
@@ -200,6 +200,8 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     : undefined;
 
   const host = createHostStatus({ dataDir: dir, loop: processLoopHistogram() });
+  // 启动后非阻塞预热首轮 CPU 采样（250ms unref 定时器），避免首个 /api/host 请求冷等。
+  void host.read().catch(() => undefined);
   let dependencyHistory: DependencyHistory | null = null;
   let dependencyHistoryError: string | null = null;
   const dependencyHistoryFile = join(dir, DEPENDENCY_HISTORY_FILE);
@@ -492,24 +494,34 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     dir,
     log,
     alert: { notify: text => notifier.notify(text, 'service-fault', { bypassPolicy: true }), flush: () => notifier.flush() },
-    asset: asset ? { ledger: () => asset.ledger(), dailyChanges: () => asset.dailyChanges(), cachedPositions: () => asset.cachedPositions!() } : null,
+    asset: asset ? {
+      ledger: () => asset.ledger(),
+      dailyChanges: () => asset.dailyChanges(),
+      cachedPositions: () => asset.cachedPositions!(),
+      overviewSnapshot: () => asset.overviewSnapshot!(),
+      cachedOverviewPositions: () => asset.cachedOverviewPositions!(),
+    } : null,
     executor,
-    ...(oilViewSet ? { oilState: () => oilViewSet.state() } : {}),
+    ...(oilViewSet ? { oilState: () => oilViewSet.overviewState() } : {}),
     oilRules: oilRules ?? null,
-    ...(hynixViewSet ? { hynixState: () => hynixViewSet.state() } : {}),
-    ...(goldoilViewSet ? { goldoilState: () => goldoilViewSet.state() } : {}),
+    ...(hynixViewSet ? { hynixState: () => hynixViewSet.overviewState() } : {}),
+    ...(goldoilViewSet ? { goldoilState: () => goldoilViewSet.overviewState() } : {}),
     cexWick: { state: () => cexWick.views.state(), emergencyCancel: (body, sid) => cexWick.views.emergencyCancel(body, sid) },
-    apyx: apyx ? { view: () => apyx.views.view({ touch: false }), exec: apyx.views.exec, execError: () => apyx.views.execError ?? null, flashLoop: apyx.views.flashLoop, flashLoopError: () => apyx.views.flashLoopError ?? null } : null,
+    apyx: apyx ? { exec: apyx.views.exec, execError: () => apyx.views.execError ?? null, flashLoop: apyx.views.flashLoop, flashLoopError: () => apyx.views.flashLoopError ?? null } : null,
     crossEx: () => crossEx,
     exdivArb: exdivArb ? { degradedReason: () => exdivArb.degradedReason, engine: exdivArb.engine } : null,
     options: options ? { running: () => Boolean(options.running()), views: options.views } : null,
-    mev: { state: () => mev.views.state(), stop: (body, sid) => mev.views.stop(body, sid) },
-    fundingbookState: () => fundingbook.views.state(),
+    mev: {
+      state: () => mev.views.state(),
+      overviewStatus: () => (mev.views.overviewStatus ? mev.views.overviewStatus() : mev.views.state()),
+      stop: (body, sid) => mev.views.stop(body, sid),
+    },
+    fundingbookState: () => (fundingbook.views.overviewStatus ? fundingbook.views.overviewStatus() : fundingbook.views.state()),
     dexForward: dex?.forward ?? null,
-    ...(monitor ? { monitorStatus: () => monitorStatus(monitor!) } : {}),
-    ...(capYt ? { capYtView: () => capYt.views.view({ touch: false }) } : {}),
-    ...(fundingArb ? { fundingArbState: () => fundingArb.views.state({ pageSize: 20 }, { touch: false }) } : {}),
-    ...(tokenRegime ? { tokenRegimeState: () => tokenRegime.views.state({ touch: false }) } : {}),
+    ...(monitor ? { monitorStatus: () => monitorOverviewStatus(monitor!) } : {}),
+    ...(capYt ? { capYtView: () => (capYt.views.overviewStatus ? capYt.views.overviewStatus() : capYt.views.view({ touch: false })) } : {}),
+    ...(fundingArb ? { fundingArbState: () => (fundingArb.views.overviewStatus ? fundingArb.views.overviewStatus() : fundingArb.views.state({}, { touch: false })) } : {}),
+    ...(tokenRegime ? { tokenRegimeState: () => (tokenRegime.views.overviewStatus ? tokenRegime.views.overviewStatus() : tokenRegime.views.state({ touch: false })) } : {}),
     alerts: { unacked: limit => alertPolicy.listUnacked({ limit }), policyView: () => alertPolicy.view() },
     readL205: () => l205.httpViews.snapshot(),
   });

@@ -712,7 +712,22 @@ export function createFundingBookEngine(options: EngineOptions) {
     return null;
   }
 
+  const hasHeldPositions = (): boolean => Boolean(
+    book && settings.accounts.some(({ id }) => Object.hasOwn(book!.accounts, id) && Object.keys(book!.accounts[id]!.positions).length > 0),
+  );
+
   const views = {
+    overviewStatus(): { running: boolean; settings: { enabled: boolean }; roundError: string | null; solving: boolean } {
+      if (!settings.enabled) {
+        return { running: false, settings: { enabled: false }, roundError: null, solving: false };
+      }
+      const market = source(), running = market?.running() ?? false;
+      const held = hasHeldPositions();
+      const pick = !recovery.settings && !recovery.book && running && market && held ? index(market) : null;
+      const problem = recoveryError(), unavailable = problem ?? heldRiskError(risk) ?? (held ? heldPriceError(pick) : null) ?? roundError
+        ?? (lastRound && store.historyReplanPending() ? '合约身份或参考来源已变化，等待重新采集规划' : null);
+      return { running, settings: { enabled: settings.enabled }, roundError: unavailable, solving };
+    },
     state(): StateView {
       const market = source(), running = market?.running() ?? false;
       const pick = !recovery.settings && !recovery.book && running && market ? index(market) : null;

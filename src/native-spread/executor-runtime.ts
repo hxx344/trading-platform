@@ -257,6 +257,20 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       throw error;
     }
   }
+  function nativeOverviewStateView() {
+    const rows = db.prepare(`SELECT status FROM jobs WHERE id IN (
+      SELECT id FROM jobs WHERE id IN (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final=0 UNION SELECT job_id FROM locks) AND json_extract(json,'$.market')='native'
+      UNION SELECT id FROM (SELECT id FROM jobs WHERE json_extract(json,'$.market')='native' ORDER BY created_at DESC,rowid DESC LIMIT 20)
+    )`).all() as { status: string }[];
+    const activeVenues = [...byVenue.keys()].filter(venue => nativeRules && pairExecution.boundAccount(venue) && pairExecution.venueAvailable(venue));
+    const rules = nativeRules?.view() ?? [];
+    return {
+      venues: activeVenues, error: nativeError,
+      transport: environment === 'mainnet' ? 'live' as const : 'simulated' as const, rules,
+      jobs: rows.map(row => ({ status: row.status })),
+      portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues) : emptyNativePortfolioView(now()),
+    };
+  }
   function nativeStateView() {
     const rows = db.prepare(`SELECT id FROM jobs WHERE id IN
       (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final=0 UNION SELECT job_id FROM locks) AND json_extract(json,'$.market')='native'
@@ -315,6 +329,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     nativeConfigured: () => nativeSpreads,
     nativeRequestStatus,
     nativeState: () => nativeStateView(),
+    nativeOverviewState: () => nativeOverviewStateView(),
     nativePortfolioAccounts: (): NativePortfolioAccountsSnapshot => nativePortfolio
       ? nativePortfolio.accountsSnapshot()
       : { readEveryMs: NATIVE_PORTFOLIO_READ_MS, timeoutMs: executor.budgets.callTimeoutMs, accounts: [] },

@@ -33,7 +33,7 @@ import {
   type L205OverviewSummary,
 } from './overview-model.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
-import { useLiveResource } from '../use-live-resource.ts';
+import { overviewRetention, useLiveResource } from '../use-live-resource.ts';
 import './overview.css';
 
 interface OverviewPageProps {
@@ -46,6 +46,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
   const res = useLiveResource<GlobalRiskOverview>(OVERVIEW_PATH, {
     intervalMs: OVERVIEW_REFRESH_MS,
     timeoutMs: OVERVIEW_TIMEOUT_MS,
+    retain: overviewRetention,
     onExpired,
   });
   const { data, status, error, receivedAt, refresh } = res;
@@ -97,17 +98,32 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
 
   const worstDefi = useMemo(() => {
     if (!data || data.risk.defiHealth.length === 0) return null;
-    return [...data.risk.defiHealth].sort((a, b) => (a.healthFactor ?? 99) - (b.healthFactor ?? 99))[0] ?? null;
+    let worst = data.risk.defiHealth[0]!;
+    let worstHf = worst.healthFactor ?? 99;
+    for (let i = 1; i < data.risk.defiHealth.length; i++) {
+      const item = data.risk.defiHealth[i]!;
+      const hf = item.healthFactor ?? 99;
+      if (hf < worstHf) {
+        worst = item;
+        worstHf = hf;
+      }
+    }
+    return worst;
   }, [data]);
 
   const worstMargin = useMemo(() => {
     if (!data || data.risk.venueMargins.length === 0) return null;
     const rank = { normal: 0, warn: 1, danger: 2 };
-    return [...data.risk.venueMargins].sort((a, b) =>
-      rank[b.level] - rank[a.level]
-      || (b.maintMarginRatePct ?? -1) - (a.maintMarginRatePct ?? -1)
-      || (b.marginUsagePct ?? -1) - (a.marginUsagePct ?? -1),
-    )[0] ?? null;
+    let worst = data.risk.venueMargins[0]!;
+    for (let i = 1; i < data.risk.venueMargins.length; i++) {
+      const item = data.risk.venueMargins[i]!;
+      const better =
+        rank[item.level] - rank[worst.level]
+        || (item.maintMarginRatePct ?? -1) - (worst.maintMarginRatePct ?? -1)
+        || (item.marginUsagePct ?? -1) - (worst.marginUsagePct ?? -1);
+      if (better > 0) worst = item;
+    }
+    return worst;
   }, [data]);
 
   if (!data) {
@@ -149,7 +165,11 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
           </div>
           <p className="ov-subtitle">
             本地缓存只读快照（0 外网阻塞） · 更新于 {clock(receivedAt ?? data.generatedAt)}
-            {status === 'error' || status === 'offline' ? `（刷新失败：${error?.message ?? '网络离线'}，下方为上次快照）` : ''}
+            {status === 'error' || status === 'offline'
+              ? `（刷新失败：${error?.message ?? '网络离线'}，下方为上次快照）`
+              : res.cached || status === 'loading'
+                ? '（正在同步最新快照…）'
+                : ''}
           </p>
         </div>
 

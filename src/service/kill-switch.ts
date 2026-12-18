@@ -345,11 +345,31 @@ export function createKillSwitchController(options: KillSwitchOptions): KillSwit
     db = null;
   }
 
-  // 内存兜底记录（库不可用时仍保证同进程幂等与近期展示）
+  // 内存近期缓存（与 SQLite 同步并按 PRAGMA data_version 感知外部写入；库不可用时兜底同进程幂等与近期展示）
   const memoryHistory: Array<{ event: KillSwitchEvent; payloadHash: string }> = [];
+  let hydratedFromDb = false;
+  let cachedDataVersion = -1;
   const inFlight = new Map<string, { payloadHash: string; sessionHash: string; promise: Promise<KillSwitchEvent> }>();
   let activeCount = 0;
   let executionChain: Promise<void> = Promise.resolve();
+
+  function hydrateHistoryFromDb(): void {
+    if (!db || closed) return;
+    const version = Number((stmt('PRAGMA data_version').get() as { data_version?: number } | undefined)?.data_version ?? -1);
+    if (hydratedFromDb && version === cachedDataVersion) return;
+    const rows = stmt('SELECT * FROM kill_switch_events ORDER BY started_at DESC LIMIT 50').all();
+    memoryHistory.length = 0;
+    for (const raw of rows) {
+      if (!isStringRow(raw)) continue;
+      const parsed = parseStoredRow(raw);
+      if (parsed) memoryHistory.push(parsed);
+    }
+    hydratedFromDb = true;
+    cachedDataVersion = version;
+  }
+  if (db && !closed) {
+    try { hydrateHistoryFromDb(); } catch (error) { storeError = cleanText(error, 180); }
+  }
 
   function lookupByRequestId(requestId: string): { event: KillSwitchEvent; payloadHash: string } | null {
     if (db && !closed) {
@@ -729,15 +749,10 @@ export function createKillSwitchController(options: KillSwitchOptions): KillSwit
     const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
     if (db && !closed) {
       try {
-        const rows = stmt('SELECT * FROM kill_switch_events ORDER BY started_at DESC LIMIT ?').all(safeLimit);
-        const items: KillSwitchEvent[] = [];
-        for (const raw of rows) {
-          if (!isStringRow(raw)) continue;
-          const parsed = parseStoredRow(raw);
-          if (parsed) items.push(parsed.event);
-        }
-        return { items, storeError };
+        hydrateHistoryFromDb();
+        return { items: memoryHistory.slice(0, safeLimit).map(entry => entry.event), storeError };
       } catch (error) {
+        hydratedFromDb = false;
         storeError = cleanText(error, 180);
       }
     }

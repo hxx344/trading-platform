@@ -407,10 +407,18 @@ export function maskL205AccountKey(accountKey: string): string {
   return maskL205AccountId(trimmed);
 }
 
+const ACCOUNT_REF_CACHE_MAX = 256;
+const accountRefCache = new Map<string, string>();
+
 export function accountRefOf(accountKey: string): string {
   const trimmed = accountKey.trim();
   if (!trimmed || trimmed === '*') return '*';
-  return `acct-${createHash('sha256').update(`l205:${trimmed}`).digest('hex').slice(0, 12)}`;
+  const cached = accountRefCache.get(trimmed);
+  if (cached !== undefined) return cached;
+  const ref = `acct-${createHash('sha256').update(`l205:${trimmed}`).digest('hex').slice(0, 12)}`;
+  if (accountRefCache.size >= ACCOUNT_REF_CACHE_MAX) accountRefCache.clear();
+  accountRefCache.set(trimmed, ref);
+  return ref;
 }
 
 export function sanitizeL205Reason(input: unknown, maxLen = 240): string {
@@ -701,11 +709,11 @@ export class L205Arbiter {
     }
   }
 
-  private evaluateProviders(): EvaluatedProvider[] {
+  private evaluateProviders(includeScopedAccounts = true): EvaluatedProvider[] {
     const evaluated: EvaluatedProvider[] = [];
     for (const provider of this.providers.values()) {
       const covers = new Set<L205ModuleKey>([provider.module, ...(provider.coversModules ?? [])]);
-      const scopedAccounts = this.readScopedAccounts(provider);
+      const scopedAccounts = includeScopedAccounts ? this.readScopedAccounts(provider) : [];
       try {
         const reading = provider.read();
         if (!reading || (reading.status !== 'ok' && reading.status !== 'degraded' && reading.status !== 'unknown') || !Array.isArray(reading.claims)) {
@@ -968,8 +976,8 @@ export class L205Arbiter {
     };
   }
 
-  private toQuotaView(stmts: QuotaStoreStatements, quota: QuotaRow, at: number): L205QuotaView {
-    const { used, count } = this.readScopeUsage(stmts, quota, at);
+  private toQuotaView(stmts: QuotaStoreStatements, quota: QuotaRow, at: number, zeroUsage = false): L205QuotaView {
+    const { used, count } = zeroUsage ? { used: 0, count: 0 } : this.readScopeUsage(stmts, quota, at);
     return {
       scopeId: quota.scopeId,
       scopeKind: quota.scopeKind,
@@ -1740,7 +1748,7 @@ export class L205Arbiter {
    */
   snapshot(): L205SnapshotView {
     const updatedAt = this.now();
-    const evaluated = this.evaluateProviders();
+    const evaluated = this.evaluateProviders(false);
 
     const providers: L205ProviderView[] = [];
     const allClaims: NormalizedClaimEntry[] = [];
@@ -1819,11 +1827,12 @@ export class L205Arbiter {
     let storeError = this.storeError;
     if (storeAvailable && this.stmts) {
       try {
-        this.stmts.purgeExpired.run(updatedAt);
-        const rows = this.stmts.listQuotas.all() as Record<string, unknown>[];
-        quotas = rows.map(row => this.toQuotaView(this.stmts!, decodeQuotaRow(row), updatedAt));
+        // 纯只读快照不执行 DELETE 写盘；countActiveReservations 与 readScopeUsage 均带 expires_at > ? 过滤。
         const cntRow = this.stmts.countActiveReservations.get(updatedAt) as Record<string, unknown> | undefined;
         activeReservationCount = cntRow ? Math.max(0, Math.trunc(rowNum(cntRow, 'cnt'))) : 0;
+        const rows = this.stmts.listQuotas.all() as Record<string, unknown>[];
+        const zeroUsage = activeReservationCount === 0;
+        quotas = rows.map(row => this.toQuotaView(this.stmts!, decodeQuotaRow(row), updatedAt, zeroUsage));
       } catch (error) {
         storeAvailable = false;
         failClosed = true;

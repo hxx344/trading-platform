@@ -2173,6 +2173,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     onLeadTick,
     onLeadHeartbeat,
     config: () => config,
+    halt: () => runtime.halt,
     active: activeList,
     positionStatus: (id: string) => active.get(id)?.state ?? (history.some(trade => trade.id === id) ? 'closed' : undefined),
     updateConfig,

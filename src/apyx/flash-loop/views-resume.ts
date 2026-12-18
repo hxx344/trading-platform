@@ -322,6 +322,25 @@ export function computeLiveBlockers(eng: FlashLoopEngineHost): string[] {
   return blockers;
 }
 
+export function overviewState(eng: FlashLoopEngineHost) {
+  const snap = eng.getMonitorSnapshot();
+  const cfg = eng.configState.config;
+  const ctx = eng.deriveMarketContext(snap);
+  return {
+    status: eng.status,
+    mode: eng.mode,
+    config: cfg,
+    wallet: {
+      onchain: serializeOnchainStatus(eng.onchainStatus),
+    },
+    anchor: {
+      projectedLtvPct: ctx.projectedLtvPct,
+      oracleSkewDetected: ctx.oracleSkewDetected,
+    },
+    activePositions: eng.store.listActivePositions(),
+  };
+}
+
 export function stateView(eng: FlashLoopEngineHost): FlashLoopStateView {
   const snap = eng.getMonitorSnapshot();
   const cfg = eng.configState.config;

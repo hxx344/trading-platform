@@ -1521,3 +1521,224 @@ test('全局风险总览：资产账本 hyperliquid xyz/io 与策略侧 hl-xyz/h
   assert.ok(meta?.sources.includes('asset:hl-xyz'));
   assert.equal(overview.risk.level, 'normal');
 });
+
+test('全局风险总览：dailyChanges 倒序多日数组选取最新一日（修复 days.at(-1) 取旧日缺陷）并优先走 overviewSnapshot 快速通道', async () => {
+  const now = Date.UTC(2026, 11, 18, 12, 0, 0);
+  // 1. 真实生产倒序数组（最新日在索引 0）
+  const descOverview = await collectGlobalRiskOverview({
+    now: () => now,
+    asset: {
+      ledger: async () => ({
+        imported: true,
+        today: '2026-12-18',
+        summary: { valuation: { total: 500_000, missing: 0, partial: false }, adjusted: 500_000, freshness: { stale: false, lastSyncAt: new Date(now - 30_000).toISOString() } },
+      }),
+      dailyChanges: async () => ({
+        imported: true,
+        days: [
+          { date: '2026-12-18', change: 12_500, previousAdjusted: 487_500, adjusted: 500_000 },
+          { date: '2026-12-17', change: -3_000, previousAdjusted: 490_500, adjusted: 487_500 },
+          { date: '2026-10-01', change: -99_000, previousAdjusted: 589_500, adjusted: 490_500 },
+        ],
+      }),
+    },
+  });
+  assert.equal(descOverview.asset.dailyChangeDate, '2026-12-18');
+  assert.equal(descOverview.asset.dailyChangeUsd, 12_500);
+  assert.equal(descOverview.asset.dailyChangePct, 2.56);
+
+  // 2. 兼容升序数组（历史单测构造）
+  const ascOverview = await collectGlobalRiskOverview({
+    now: () => now,
+    asset: {
+      ledger: async () => ({ imported: true, today: '2026-12-18', summary: { valuation: { total: 200_000, missing: 0, partial: false }, adjusted: 200_000 } }),
+      dailyChanges: async () => ({
+        imported: true,
+        days: [
+          { date: '2026-10-01', change: -50_000, previousAdjusted: 250_000, adjusted: 200_000 },
+          { date: '2026-12-18', change: 4_000, previousAdjusted: 196_000, adjusted: 200_000 },
+        ],
+      }),
+    },
+  });
+  assert.equal(ascOverview.asset.dailyChangeDate, '2026-12-18');
+  assert.equal(ascOverview.asset.dailyChangeUsd, 4_000);
+
+  // 3. 配置了 overviewSnapshot + cachedOverviewPositions 时优先走快速通道，不触发全量接口
+  let legacyCalled = 0;
+  let fastCalled = 0;
+  const fastOverview = await collectGlobalRiskOverview({
+    now: () => now,
+    asset: {
+      ledger: async () => { legacyCalled += 1; return {}; },
+      dailyChanges: async () => { legacyCalled += 1; return {}; },
+      cachedPositions: async () => { legacyCalled += 1; return {}; },
+      overviewSnapshot: async () => {
+        fastCalled += 1;
+        return {
+          ledger: { imported: true, today: '2026-12-18', summary: { valuation: { total: 310_000, missing: 0, partial: false }, adjusted: 310_000 } },
+          dailyChanges: { imported: true, days: [{ date: '2026-12-18', change: 3_100, previousAdjusted: 306_900, adjusted: 310_000 }] },
+        };
+      },
+      cachedOverviewPositions: async () => {
+        fastCalled += 1;
+        return { scopes: [] };
+      },
+    },
+  });
+  assert.equal(legacyCalled, 0, '提供快速通道时不应再调用慢路径 ledger/dailyChanges/cachedPositions');
+  assert.equal(fastCalled, 2);
+  assert.equal(fastOverview.asset.totalUsd, 310_000);
+  assert.equal(fastOverview.asset.dailyChangeUsd, 3_100);
+});
+
+test('cockpit-wiring：总览 1s 单飞合并缓存（保真 generatedAt 与急停即失效）及非阻塞 DEX 缓存（overview-summary 404 回退、15s 超期诚实报错）', async t => {
+  const tmp = makeTempDir();
+  let clock = Date.UTC(2026, 11, 18, 13, 0, 0);
+  let assetReads = 0;
+  let dexCalls: string[] = [];
+  let dexMode: 'fallback404' | 'ok' | 'fail503' = 'fallback404';
+  let dexVersion = 1;
+
+  const cockpit = openCockpit({
+    dir: tmp.dir,
+    now: () => clock,
+    asset: {
+      ledger: async () => ({}),
+      dailyChanges: async () => ({}),
+      overviewSnapshot: async () => {
+        assetReads += 1;
+        return {
+          ledger: { imported: true, today: '2026-12-18', summary: { valuation: { total: 100_000 + assetReads * 1_000, missing: 0, partial: false }, adjusted: 100_000 + assetReads * 1_000 } },
+          dailyChanges: { imported: true, days: [{ date: '2026-12-18', change: 1_000, previousAdjusted: 100_000, adjusted: 101_000 }] },
+        };
+      },
+      cachedOverviewPositions: async () => ({ scopes: [] }),
+    },
+    dexForward: {
+      page: async req => {
+        dexCalls.push(`${req.method}:${req.path}`);
+        if (req.method === 'POST') return { status: 200, body: { ok: true } };
+        if (dexMode === 'fail503') return { status: 503, body: { error: 'dex unavailable' } };
+        if (dexMode === 'fallback404' && req.path === 'overview-summary') {
+          return { status: 404, body: { error: 'not found' } };
+        }
+        return {
+          status: 200,
+          body: {
+            live: { settings: { on: true }, positions: [{ id: `p-${dexVersion}`, symbol: 'ETH', state: 'open', direction: 'long_a', a: { venue: 'lighter', symbol: 'ETH', side: 'buy', qty: 1, exitQty: 0, entryQuote: 3_000 * dexVersion } }] },
+            scalp: { config: { on: false }, positions: [] },
+            arb: { config: { enabled: false }, liveOn: false },
+          },
+        };
+      },
+    },
+  });
+  t.after(() => { cockpit.close(); tmp.cleanup(); });
+
+  // 1. 并发 10 路请求总览：单飞合并仅采集 1 次；DEX 首次探测 overview-summary 遇 404 后自动回退 report-summary
+  const reqSig = () => new AbortController().signal;
+  const batch1 = await Promise.all(Array.from({ length: 10 }, () => cockpit.views.overview(reqSig())));
+  assert.equal(assetReads, 1, '10 路并发只触发 1 次底层采集');
+  assert.deepEqual(dexCalls, ['GET:overview-summary', 'GET:report-summary']);
+  const firstGeneratedAt = batch1[0]!.generatedAt;
+  assert.equal(firstGeneratedAt, clock);
+  assert.equal(batch1.every(item => item === batch1[0]), true);
+
+  // 2. 500ms 内二次轮询命中 1s 微缓存，保留真实原始 generatedAt（守 L049），0 新增采集与 DEX IPC
+  clock += 500;
+  const cached = await cockpit.views.overview(reqSig());
+  assert.equal(assetReads, 1);
+  assert.equal(cached.generatedAt, firstGeneratedAt, '命中微缓存必须保留原真实 generatedAt');
+  assert.equal(dexCalls.length, 2, 'DEX 3s 缓存期内零 IPC');
+
+  // 3. 超过 1s 后重算总览，但 DEX 仍在 3s 新鲜期内 -> 0 新增 DEX IPC
+  clock += 600; // +1100ms
+  const second = await cockpit.views.overview(reqSig());
+  assert.equal(assetReads, 2);
+  assert.equal(second.generatedAt, clock);
+  assert.equal(dexCalls.length, 2, 'DEX 3s 新鲜期内不发起新 IPC');
+
+  // 4. 急停前后立即失效总览与 DEX 缓存（守 L089），即使间隔 < 1000ms 也必须立刻重采
+  clock += 100;
+  dexVersion = 2;
+  await cockpit.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'ks-cache-invalidation-1',
+    reason: '验证缓存失效',
+    modules: ['dex'],
+  }, 'session-cache-test');
+  const afterKs = await cockpit.views.overview(reqSig());
+  assert.equal(assetReads, 3, '急停后必须立即穿透总览缓存重新采集');
+  assert.equal(afterKs.generatedAt, clock);
+  assert.ok(dexCalls.filter(c => c === 'GET:report-summary').length >= 2, '急停后 DEX 缓存亦必须失效并重新读取');
+
+  // 5. L228：DEX 缓存超过 15s 且上游故障（503）时，严禁返回过期快照，必须诚实标为 error + missingSources
+  clock += 16_000;
+  dexMode = 'fail503';
+  const expired = await cockpit.views.overview(reqSig());
+  const dexStrat = expired.strategies.find(s => s.key === 'dex');
+  assert.equal(dexStrat?.state, 'error', '超过 15s 且上游异常必须诚实标错，绝不复用陈旧快照');
+  assert.ok(expired.risk.dataQuality.missingSources.includes('DEX 价差'));
+});
+
+test('全局风险总览微基准：14 模块全量采集与并发单飞合并延迟保持毫秒级', async t => {
+  const tmp = makeTempDir();
+  const now = Date.UTC(2026, 11, 18, 14, 0, 0);
+  const collectors = {
+    now: () => now,
+    asset: {
+      ledger: async () => ({}),
+      dailyChanges: async () => ({}),
+      overviewSnapshot: async () => ({
+        ledger: { imported: true, today: '2026-12-18', summary: { valuation: { total: 800_000, missing: 0, partial: false }, adjusted: 800_000 } },
+        dailyChanges: { imported: true, days: [{ date: '2026-12-18', change: 5_000, previousAdjusted: 795_000, adjusted: 800_000 }] },
+      }),
+      cachedOverviewPositions: async () => ({ scopes: [] }),
+    },
+    oilState: () => ({ ok: true, updatedAt: now, balance: { venues: [] } }),
+    oilRules: () => ({ available: true, rules: [] }),
+    hynixState: () => ({ ok: true, updatedAt: now, balance: { venues: [] } }),
+    goldoilState: () => ({ ok: true, updatedAt: now }),
+    nativeState: () => ({ rules: [], jobs: [] }),
+    cexWickState: () => ({ status: 'running', openPositions: [], pendingOrders: [], marginGuard: { triggered: false } }),
+    apyx: {
+      execState: () => ({ state: 'running', activeOrders: [], activeKyberOrders: [], positions: [] }),
+      flashLoopState: () => ({ state: 'running', morpho: { healthFactor: 1.85, ltv: 0.45, collateralUsd: 200_000, debtUsd: 90_000 } }),
+    },
+    crossExState: () => ({ running: true, activeJobs: [], positions: [], margin: [] }),
+    exdivArb: { state: () => ({ activePositions: [], autoRules: [], recentJobs: [], koruRebalance: { config: { enabled: false } } }), degradedReason: () => null },
+    options: { running: () => true, state: () => ({ schedule: { enabled: false }, tasks: [], positions: { rows: [] } }) },
+    mevState: () => ({ setup: { stage: 'ready', remote: false }, worker: { status: 'idle', running: false } }),
+    fundingbookState: () => ({ running: true, status: 'running', hasHeldPositions: false }),
+    dexRead: async () => ({ live: { settings: { on: false }, positions: [] }, scalp: { config: { on: false }, positions: [] }, arb: { config: { enabled: false }, liveOn: false } }),
+    monitorStatus: () => ({ perpetual: { state: 'ok', stale: false } }),
+    capYtView: () => ({ stale: false, generatedAt: now }),
+    fundingArbState: () => ({ stale: false, watchlistCount: 5 }),
+    tokenRegimeState: () => ({ stale: false, watchedCount: 12 }),
+    alerts: { unacked: () => ({ total: 0, bySeverity: { P0: 0, P1: 0, P2: 0 }, items: [] }), policyView: () => ({}) },
+    readL205: () => ({ available: true, updatedAt: now, failClosed: true, storeAvailable: true, storeError: null, providers: [], claims: [], conflicts: [], quotas: [], activeReservationCount: 0 }),
+  };
+
+  // 预热
+  await collectGlobalRiskOverview(collectors);
+
+  const iterations = 50;
+  const t0 = performance.now();
+  for (let i = 0; i < iterations; i++) {
+    await collectGlobalRiskOverview(collectors);
+  }
+  const avgUncachedMs = (performance.now() - t0) / iterations;
+
+  const cockpit = openCockpit({ dir: tmp.dir, now: () => now, asset: collectors.asset });
+  t.after(() => { cockpit.close(); tmp.cleanup(); });
+  const reqSig = () => new AbortController().signal;
+  await cockpit.views.overview(reqSig());
+  const t1 = performance.now();
+  await Promise.all(Array.from({ length: 50 }, () => cockpit.views.overview(reqSig())));
+  const cachedBatchMs = performance.now() - t1;
+
+  t.diagnostic(JSON.stringify({ avgUncachedMs: Number(avgUncachedMs.toFixed(3)), cached50ConcurrentMs: Number(cachedBatchMs.toFixed(3)) }));
+  assert.ok(avgUncachedMs < 50, `14 模块全量采集单次均耗应远低于 50ms，实测 ${avgUncachedMs.toFixed(2)}ms`);
+  assert.ok(cachedBatchMs < 50, `50 并发命中缓存总耗时应低于 50ms，实测 ${cachedBatchMs.toFixed(2)}ms`);
+});

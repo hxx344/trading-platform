@@ -268,3 +268,54 @@ test('资产读视图缓存：同版本复用对象，跨连接行修改、本�
     w.done();
   }
 });
+
+test('资产总览快速快照：overviewSnapshot 缓存复用、口径与 ledger+dailyChanges 一致且外部写入/跨日即失效', async () => {
+  const w = workspace();
+  let clock = NOW;
+  const store = createAssetStore(join(w.dataDir, ASSET_DB_FILE), { now: () => clock });
+  try {
+    // 1. 未导入态安全返回 imported: false 且无缓存持仓 O(1) 返回空结果
+    const emptySnap = await store.overviewSnapshot!();
+    assert.equal(emptySnap.ledger.imported, false);
+    assert.equal(emptySnap.dailyChanges.imported, false);
+    assert.deepEqual(emptySnap.dailyChanges.days, []);
+    const emptyPos = await store.cachedOverviewPositions!();
+    assert.equal(emptyPos.exchanges.length, 0);
+
+    // 2. 导入后与 ledger + dailyChanges().days[0] 精确一致并命中缓存
+    w.load();
+    const s1 = await store.overviewSnapshot!();
+    const s2 = await store.overviewSnapshot!();
+    assert.equal(s1, s2, '同数据版本内重复调用 overviewSnapshot 应命中缓存');
+    const [fullLedger, fullDaily] = await Promise.all([store.ledger(), store.dailyChanges()]);
+    assert.equal(s1.ledger.summary?.valuation.total, fullLedger.summary?.valuation.total);
+    assert.equal(s1.ledger.today, fullLedger.today);
+    assert.equal(s1.dailyChanges.days.length, 1);
+    assert.equal(s1.dailyChanges.days[0]!.date, fullDaily.days[0]!.date);
+    assert.equal(s1.dailyChanges.days[0]!.previousDate, fullDaily.days[0]!.previousDate);
+    assert.equal(s1.dailyChanges.days[0]!.change, fullDaily.days[0]!.change);
+    assert.equal(s1.dailyChanges.days[0]!.adjusted, fullDaily.days[0]!.adjusted);
+
+    // 3. 外部连接修改数据行 -> PRAGMA data_version 变化立刻失效
+    const other = new DatabaseSync(join(w.dataDir, ASSET_DB_FILE));
+    try {
+      other.prepare("UPDATE settings SET value = '7.8' WHERE key = 'fx'").run();
+    } finally { other.close(); }
+    const s3 = await store.overviewSnapshot!();
+    assert.notEqual(s3, s2);
+    assert.equal(s3.ledger.ledger!.fx, 7.8);
+
+    // 4. 本进程写操作 -> 立刻失效
+    await store.editFx({ fx: 7.3 });
+    const s4 = await store.overviewSnapshot!();
+    assert.equal(s4.ledger.ledger!.fx, 7.3);
+
+    // 5. 北京时间跨日 -> 立刻失效
+    clock += 24 * 3_600_000;
+    const s5 = await store.overviewSnapshot!();
+    assert.notEqual(s5.ledger.today, s4.ledger.today);
+  } finally {
+    store.close();
+    w.done();
+  }
+});

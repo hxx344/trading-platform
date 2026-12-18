@@ -69,8 +69,15 @@ export interface CapYtFeedOptions {
   morphoGraphqlMinIntervalMs?: number;
 }
 
+export interface CapYtOverviewStatus {
+  stale: boolean;
+  storage: { degraded: boolean; error: string | null };
+  wallets: readonly { walletId: string }[];
+}
+
 export interface CapYtFeed {
   view(options?: { touch?: boolean }): CapYtSnapshotView;
+  overviewStatus(): CapYtOverviewStatus;
   history(range: CapYtHistoryRange, signal?: AbortSignal, options?: { noFetch?: boolean }): Promise<CapYtHistoryView>;
   refreshNow(signal?: AbortSignal): Promise<CapYtRefreshResult>;
   pollOnce(signal?: AbortSignal, options?: { forceMorpho?: boolean }): Promise<CapYtSnapshotView>;
@@ -652,6 +659,17 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         if (!wasActive) wake();
       }
       return liveSnapshot();
+    },
+    overviewStatus(): CapYtOverviewStatus {
+      const at = now();
+      const cap = collected.sources.cap;
+      const stale = !(cap.ok && capYtFreshAt(cap.at, at, staleAfterMs));
+      const storage = store.status();
+      return {
+        stale,
+        storage: storage.degraded ? storage : cachedSnapshot.storage,
+        wallets: collected.wallets,
+      };
     },
     async history(range, signal, historyOpts) {
       const ts = historyOpts?.noFetch

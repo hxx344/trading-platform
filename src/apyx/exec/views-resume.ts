@@ -716,6 +716,16 @@ export function computeLiveBlockers(eng: ExecEngineHost): string[] {
   return blockers;
 }
 
+export function overviewState(eng: ExecEngineHost) {
+  return {
+    status: eng.status,
+    mode: eng.mode,
+    activePositions: eng.store.listActivePositions(),
+    activeOrders: eng.store.listTrackingCowOrders(),
+    activeKyberOrders: eng.store.listActiveKyberOrders(),
+  };
+}
+
 export function stateView(eng: ExecEngineHost, options: { touch?: boolean } = {}): ApyxExecStateView {
   const snap = eng.getMonitorSnapshot();
   const cfg = eng.configState.config;

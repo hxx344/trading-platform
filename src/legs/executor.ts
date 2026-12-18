@@ -2782,6 +2782,29 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     /** null when no caps are configured. */
     environment,
     notionalLimits: notionalView,
+    recentJobStatuses: (limit = 20, market?: Market): { status: JobStatus }[] => {
+      const count = Math.min(Math.max(1, Math.trunc(limit)), 100);
+      const rows = history.recent(count, market);
+      if (rows.length === 0) return [];
+      const ids = rows.map(row => row.id);
+      const seen = new Set(ids);
+      const items = db.prepare(`SELECT id, status, json_extract(json, '$.group.peer') AS peer FROM jobs WHERE id IN (SELECT value FROM json_each(?))`)
+        .all(JSON.stringify(ids)) as { id: string; status: JobStatus; peer: string | null }[];
+      const out: { status: JobStatus }[] = items.map(item => ({ status: item.status }));
+      const missingPeers: string[] = [];
+      for (const item of items) {
+        if (typeof item.peer === 'string' && item.peer && !seen.has(item.peer)) {
+          seen.add(item.peer);
+          missingPeers.push(item.peer);
+        }
+      }
+      if (missingPeers.length > 0) {
+        const peers = db.prepare('SELECT status FROM jobs WHERE id IN (SELECT value FROM json_each(?))')
+          .all(JSON.stringify(missingPeers)) as { status: JobStatus }[];
+        for (const p of peers) out.push({ status: p.status });
+      }
+      return out;
+    },
     recentJobs: (limit = 20, market?: Market) => {
       const count = Math.min(Math.max(1, Math.trunc(limit)), 100);
       const rows = history.recent(count, market);

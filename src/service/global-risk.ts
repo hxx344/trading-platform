@@ -177,6 +177,8 @@ export interface GlobalRiskCollectors {
     ledger(): Promise<unknown>;
     dailyChanges(): Promise<unknown>;
     cachedPositions?(): Promise<unknown>;
+    overviewSnapshot?(): Promise<{ ledger: unknown; dailyChanges: unknown }>;
+    cachedOverviewPositions?(): Promise<unknown>;
   } | null;
   oilState?: () => unknown;
   oilRules?: () => unknown;
@@ -185,7 +187,7 @@ export interface GlobalRiskCollectors {
   nativeState?: () => unknown;
   cexWickState?: () => unknown;
   apyx?: {
-    view(): unknown;
+    view?(): unknown;
     execState?: () => unknown;
     execError?: () => string | null;
     flashLoopState?: () => unknown;
@@ -556,6 +558,8 @@ export async function collectGlobalRiskOverview(
   const venueMargins: VenueMarginItem[] = [];
   const defiHealth: DefiHealthItem[] = [];
   const exposure = createExposureAccumulator();
+  // 与资产本地快照并行发起有界 DEX IPC 读取，消除串行等待。
+  const dexPromise = collectors.dexRead ? boundedDexRead(collectors.dexRead, signal) : null;
 
   // ---- 1. 资产净值与日变动（全读本地 SQLite 快照，0 外网请求） ----
   let assetSummary: AssetOverviewSummary = {
@@ -576,11 +580,34 @@ export async function collectGlobalRiskOverview(
   };
   let cachedAssetPositions: unknown = null;
   if (collectors.asset) {
-    const [ledgerRes, dailyRes, posRes] = await Promise.allSettled([
-      collectors.asset.ledger(),
-      collectors.asset.dailyChanges(),
-      collectors.asset.cachedPositions ? collectors.asset.cachedPositions() : Promise.resolve(null),
-    ]);
+    const posCall = collectors.asset.cachedOverviewPositions
+      ? collectors.asset.cachedOverviewPositions()
+      : collectors.asset.cachedPositions
+        ? collectors.asset.cachedPositions()
+        : Promise.resolve(null);
+    let ledgerRes: PromiseSettledResult<unknown>;
+    let dailyRes: PromiseSettledResult<unknown>;
+    let posRes: PromiseSettledResult<unknown>;
+    if (collectors.asset.overviewSnapshot) {
+      const [snapRes, pRes] = await Promise.allSettled([
+        collectors.asset.overviewSnapshot(),
+        posCall,
+      ]);
+      posRes = pRes;
+      if (snapRes.status === 'fulfilled') {
+        ledgerRes = { status: 'fulfilled', value: snapRes.value.ledger };
+        dailyRes = { status: 'fulfilled', value: snapRes.value.dailyChanges };
+      } else {
+        ledgerRes = snapRes;
+        dailyRes = snapRes;
+      }
+    } else {
+      [ledgerRes, dailyRes, posRes] = await Promise.allSettled([
+        collectors.asset.ledger(),
+        collectors.asset.dailyChanges(),
+        posCall,
+      ]);
+    }
     if (posRes.status === 'fulfilled') cachedAssetPositions = posRes.value;
 
     if (ledgerRes.status === 'rejected') {
@@ -627,7 +654,14 @@ export async function collectGlobalRiskOverview(
       let dailyChangeDate: string | null = null;
       if (dailyRes.status === 'fulfilled' && isObj(dailyRes.value) && Array.isArray(dailyRes.value.days)) {
         const days = dailyRes.value.days.filter(isObj);
-        const latest = days.at(-1);
+        let latest: JsonObj | null = null;
+        for (const item of days) {
+          const d = strOrNull(item.date);
+          const best = latest ? strOrNull(latest.date) : null;
+          if (!latest || (d !== null && (best === null || d > best))) {
+            latest = item;
+          }
+        }
         if (latest) {
           dailyChangeUsd = numOrNull(latest.change);
           dailyChangeDate = strOrNull(latest.date);
@@ -1535,8 +1569,8 @@ export async function collectGlobalRiskOverview(
   }
 
   // ---- 11. DEX 价差（有界本地 IPC，不导入 src/varlighter/） ----
-  if (collectors.dexRead) {
-    const dexRes = await boundedDexRead(collectors.dexRead, signal);
+  if (dexPromise) {
+    const dexRes = await dexPromise;
     if (dexRes.error || !isObj(dexRes.data)) {
       const msg = dexRes.error ?? 'DEX 服务暂不可达';
       strategies.push({

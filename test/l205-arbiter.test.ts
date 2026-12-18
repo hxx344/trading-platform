@@ -1785,3 +1785,68 @@ test('P1-1：期权 startTask 预留配额、已成交后 runHedge 永续对冲�
     }
   });
 });
+
+test('L205 snapshot 纯只读优化：不执行 SQLite 写入（零 data_version 递增）、零活跃预留短路与 accountRefOf 缓存一致', async () => {
+  await withTempDir(async dir => {
+    let clock = 1_766_200_000_000;
+    const arbiter = createL205Arbiter({ dir, now: () => clock });
+    const inspectDb = new DatabaseSync(join(dir, L205_ARBITER_DB_FILE));
+    try {
+      arbiter.setQuota({ venue: 'binance', accountKey: 'binance:mainnet:888999', maxNotionalUsd: 20_000 });
+      const res = arbiter.reserveQuota({
+        module: 'cex-wick',
+        venue: 'binance',
+        accountKey: 'binance:mainnet:888999',
+        symbol: 'ETHUSDT',
+        notionalUsd: 5_000,
+        ttlMs: 1_000,
+      });
+      assert.equal(res.ok, true);
+
+      // 推进时钟使预留过期，但不做任何写操作
+      clock += 2_000;
+      const versionBefore = (inspectDb.prepare('PRAGMA data_version').get() as { data_version: number }).data_version;
+      const rowsBefore = (inspectDb.prepare('SELECT COUNT(*) AS cnt FROM l205_reservations').get() as { cnt: number }).cnt;
+      assert.equal(rowsBefore, 1, '过期行尚未被清理前仍在表中');
+
+      // 多次调用 snapshot()：必须零写盘，且对外准确呈现 0 活跃预留 / 0 已用名义额度
+      for (let i = 0; i < 3; i++) {
+        const snap = arbiter.snapshot();
+        assert.equal(snap.activeReservationCount, 0);
+        assert.equal(snap.quotas.length, 1);
+        assert.equal(snap.quotas[0]!.usedNotionalUsd, 0);
+        assert.equal(snap.quotas[0]!.remainingNotionalUsd, 20_000);
+      }
+
+      const versionAfter = (inspectDb.prepare('PRAGMA data_version').get() as { data_version: number }).data_version;
+      const rowsAfter = (inspectDb.prepare('SELECT COUNT(*) AS cnt FROM l205_reservations').get() as { cnt: number }).cnt;
+      assert.equal(versionAfter, versionBefore, 'snapshot() 只读路径不得执行 SQLite 写盘');
+      assert.equal(rowsAfter, 1, 'snapshot() 不得删除过期行（留待写路径按 TTL 懒清理）');
+
+      // 写路径 reserveQuota() 正常清理过期行并写入新预留
+      const next = arbiter.reserveQuota({
+        module: 'oil',
+        venue: 'binance',
+        accountKey: 'binance:mainnet:888999',
+        symbol: 'CLUSDT',
+        notionalUsd: 3_000,
+        ttlMs: 30_000,
+      });
+      assert.equal(next.ok, true);
+      const snapAfterWrite = arbiter.snapshot();
+      assert.equal(snapAfterWrite.activeReservationCount, 1);
+      assert.equal(snapAfterWrite.quotas[0]!.usedNotionalUsd, 3_000);
+
+      // accountRefOf 缓存命中一致性
+      const ref1 = accountRefOf('binance:mainnet:888999');
+      const ref2 = accountRefOf('binance:mainnet:888999');
+      const refOther = accountRefOf('bybit:mainnet:777666');
+      assert.equal(ref1, ref2);
+      assert.notEqual(ref1, refOther);
+      assert.match(ref1, /^acct-[0-9a-f]{12}$/);
+    } finally {
+      inspectDb.close();
+      arbiter.close();
+    }
+  });
+});

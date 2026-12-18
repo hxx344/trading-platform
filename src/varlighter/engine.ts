@@ -5756,6 +5756,31 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return { now: time, state: stateSummary, live: liveSummary, scalp: scalpSummary, arb: arbSummary };
   }
 
+  /** 驾驶舱总览专用 O(1) 内存摘要：跳过 liveKeys 磁盘读取、盘口 gateOf、orphans、marks、totals 与历史分组，且不截断活跃持仓列表。 */
+  function overviewSummary() {
+    const time = now();
+    const liveOn = liveTrader?.settings().on ?? false;
+    const liveHalt = liveTrader?.halt() ?? null;
+    return {
+      now: time,
+      live: liveTrader ? {
+        settings: { on: liveOn },
+        halt: liveHalt,
+        positions: liveTrader.active(),
+      } : null,
+      scalp: scalpTrader ? {
+        config: { on: scalpTrader.config().on },
+        halt: scalpTrader.halt(),
+        positions: scalpTrader.active(),
+      } : null,
+      arb: {
+        config: { enabled: arbConfig.enabled },
+        liveOn,
+        liveHalt,
+      },
+    };
+  }
+
   function assertArbDepthLimit(next: ArbConfig): void {
     if (!next.enabled) return;
     const holding = [...held().keys()];
@@ -6154,7 +6179,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         default: return undefined;
       }
     },
-    views: { state, reportSummary, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, pairMode: setPairMode, recording: recording.update, recordingPreview: recording.retentionPreview, readiness,
+    views: { state, reportSummary, overviewSummary, symbol: symbolView, symbolAsync: symbolViewAsync, samples: samplesPage, ticks: ticksPage, signals: signalsPage, backtest, scalpBacktest, settings: updateSettings, pairMode: setPairMode, recording: recording.update, recordingPreview: recording.retentionPreview, readiness,
       accounts: accountsView, accountsRefresh: refreshAccountsNow,
       live: liveView, liveKeys: setLiveKeys, liveKeysRemove: removeLiveKeys, liveSettings, liveClose, liveDismiss, liveResume,
       scalp: scalpView, scalpTelemetry: scalpTelemetryView, scalpProfit: scalpProfitView, scalpConfig, scalpClose, scalpDismiss, scalpResume,

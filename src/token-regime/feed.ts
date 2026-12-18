@@ -103,8 +103,15 @@ export interface TokenRegimeFeedOptions {
   debounceRounds?: number;
 }
 
+export interface TokenRegimeOverviewStatus {
+  storageAvailable: boolean;
+  samplingEnabled: boolean;
+  kpis: { watchedCount: number };
+}
+
 export interface TokenRegimeFeed {
   stateView(options?: { touch?: boolean }): TokenRegimeStateView;
+  overviewStatus(): TokenRegimeOverviewStatus;
   detailView(id: string, range: DetailTimeRange, interval: PerpHistoryInterval, options?: { touch?: boolean }): TokenRegimeDetailView;
   searchCandidates(query: string, signal?: AbortSignal): Promise<SearchCandidateResult>;
   refreshNow(target?: string | null | TokenRegimeSamplingChange, signal?: AbortSignal): Promise<TokenRegimeRefreshResult>;
@@ -1457,6 +1464,15 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const at = now();
       if (opts?.touch) lastViewerAt = at;
       return buildStateView(at);
+    },
+
+    overviewStatus(): TokenRegimeOverviewStatus {
+      const st = store.status();
+      return {
+        storageAvailable: !st.degraded,
+        samplingEnabled: store.samplingEnabled(),
+        kpis: { watchedCount: store.listWatchedTokens().length },
+      };
     },
 
     detailView(id, range, interval, opts) {

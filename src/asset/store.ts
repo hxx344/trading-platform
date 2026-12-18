@@ -54,7 +54,7 @@ import * as writes from './writes.ts';
 import { importSource, parseImportBody } from './source-import.ts';
 import type { ImportReply } from './views.ts';
 export type { ImportReply } from './views.ts';
-import { DAILY_CHANGE_DAYS, readDailyChanges, shiftDay } from './daily-changes.ts';
+import { DAILY_CHANGE_DAYS, readDailyChanges, readLatestDailyChange, shiftDay, type LatestDailyChangeReport } from './daily-changes.ts';
 import {
   cashFlowsView, historyView, ledgerView, notImported, withdrawalsView,
   type AssetCashFlowsView, type AssetDailyChangesView, type AssetHistoryView, type AssetLedgerView, type AssetPeriodView, type AssetState, type AssetWithdrawalsView, type ImportInfo,
@@ -111,6 +111,8 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
   ledger(): Promise<AssetLedgerView>;
   history(): Promise<AssetHistoryView>;
   dailyChanges(): Promise<AssetDailyChangesView>;
+  /** 驾驶舱总览专用：单次快照事务内同时返回账本汇总与最新单日变动，避免双次 stat/事务与 90 天快照全解析。 */
+  overviewSnapshot?(): Promise<{ ledger: AssetLedgerView; dailyChanges: LatestDailyChangeReport & { imported: boolean; importedAt: string | null; generation: string | null } }>;
   withdrawals(): Promise<AssetWithdrawalsView>;
   cashFlows(): Promise<AssetCashFlowsView>;
   /** null: imported, but no such period. */
@@ -155,6 +157,8 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
   positions(options?: PositionsReadOptions): Promise<HubPositions>;
   /** 纯本地/内存只读持仓快照，绝不触发任何外部交易所刷新请求。 */
   cachedPositions?(): Promise<HubPositions>;
+  /** 驾驶舱总览专用纯本地只读持仓快照（跳过周期历史查库，无缓存时 O(1) 返回）。 */
+  cachedOverviewPositions?(): Promise<HubPositions>;
   /** 仅供进程内公开行情调度。只读已有的有效持仓缓存，不打开账本或访问账户。 */
   cachedFundingContracts(): ReadonlySet<string>;
   fills(market: FillMarket): Promise<HubFills>;
@@ -393,6 +397,27 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       if (found) return found;
       return { imported: false, importedAt: null, generation: null, today: day, windowStart: shiftDay(day, -(DAILY_CHANGE_DAYS - 1)), days: [] };
     },
+    async overviewSnapshot() {
+      const at = now();
+      const day = chinaDay(new Date(at));
+      const sv = sharedVarView();
+      const found = await cachedSnapshot('overview', `${day}|${sharedVarKeyOf(sv)}`, async (database, info) => {
+        const [ledgerData, dailyData] = await Promise.all([
+          readLedger(database, false, at, sv),
+          readLatestDailyChange(database, at),
+        ]);
+        const meta = stamp(info);
+        return {
+          ledger: { ...meta, today: day, ...ledgerView(ledgerData, day) },
+          dailyChanges: { ...meta, ...dailyData },
+        };
+      });
+      if (found) return found;
+      return {
+        ledger: notImported.ledger(day),
+        dailyChanges: { imported: false, importedAt: null, generation: null, today: day, windowStart: shiftDay(day, -(DAILY_CHANGE_DAYS - 1)), days: [] },
+      };
+    },
     async withdrawals() {
       const sv = sharedVarView();
       return await cachedSnapshot('withdrawals', sharedVarKeyOf(sv), async (database, info) => ({
@@ -542,6 +567,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     },
     async positions(options?: PositionsReadOptions) { return positionsService.read(await source(), vault.unseal, options); },
     async cachedPositions() { return positionsService.readCached(await source(), vault.unseal); },
+    async cachedOverviewPositions() { return positionsService.readCachedOverview(await source(), vault.unseal); },
     cachedFundingContracts() {
       const keys = new Set<string>();
       if (!handle || identity() !== opened) return keys;

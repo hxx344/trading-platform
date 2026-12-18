@@ -35,6 +35,7 @@ import {
 
 export interface TokenRegimeViews {
   state(options?: { touch?: boolean }): TokenRegimeStateView;
+  overviewStatus?(): { storageAvailable: boolean; samplingEnabled: boolean; kpis: { watchedCount: number } };
   detail(id: string, range: DetailTimeRange, interval: PerpHistoryInterval, options?: { touch?: boolean }): TokenRegimeDetailView;
   search(query: string, signal?: AbortSignal): Promise<SearchCandidateResult>;
   refresh(target?: string | null | TokenRegimeSamplingChange, signal?: AbortSignal): Promise<TokenRegimeRefreshResult>;

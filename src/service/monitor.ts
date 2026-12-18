@@ -217,6 +217,11 @@ export const monitorStatus = (monitor: MonitorRuntime) => ({ anthropic: monitor.
   perpetual: monitor.perpetual ? { ...monitor.perpetual.status(), summary: monitor.perpetual.summary() } : null, controls: monitor.control.views(),
   ...(Object.keys(monitor.alerts).length ? { alerts: { oil: monitor.alerts.oil?.status() ?? null, goldoil: monitor.alerts.goldoil?.status() ?? null, hynix: monitor.alerts.hynix?.status() ?? null } } : {}) });
 
+/** 总览驾驶舱轻量状态：仅读永续连接状态，跳过 summary() 全量扫描与其余单品种行情对象构造。 */
+export const monitorOverviewStatus = (monitor: MonitorRuntime) => ({
+  perpetual: monitor.perpetual ? monitor.perpetual.status() : null,
+});
+
 /** How often a switched-off market looks at its switch again: a market turned back on resumes within this. */
 export const CONTROL_POLL_MS = 1_000;
 

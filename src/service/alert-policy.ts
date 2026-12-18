@@ -6,7 +6,7 @@
 // - 飞书限流（code 11233 / HTTP 429）退避与主通道健康计数
 // - notify.sqlite 只加不改增量表：alert_policy_config / alert_runtime_state / alert_history（Ack 闭环）
 import { createHash } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { ContractError, exactKeys } from '../contracts.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
@@ -380,6 +380,12 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
   let error: string | null = null;
   let config: AlertPolicyConfig = { ...DEFAULT_ALERT_POLICY_CONFIG };
   let updatedAt: number | null = null;
+  let dataVersionStmt: StatementSync | null = null;
+  let unackedCountsStmt: StatementSync | null = null;
+  let listUnackedDefaultStmt: StatementSync | null = null;
+  let historyWriteSeq = 0;
+  let unackedCache: { version: number; writeSeq: number; limit: number; value: { items: AlertHistoryItem[]; counts: UnackedCounts } } | null = null;
+  const invalidateHistoryCache = () => { historyWriteSeq += 1; unackedCache = null; };
 
   try {
     managed = openManagedSqlite(file, {
@@ -416,6 +422,23 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
       CREATE INDEX IF NOT EXISTS alert_history_unacked ON alert_history(ack_required, acked_at, id DESC);`,
     });
     db = managed.db;
+    dataVersionStmt = db.prepare('PRAGMA data_version');
+    unackedCountsStmt = db.prepare(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN severity = 'P0' THEN 1 ELSE 0 END), 0) AS p0,
+              COALESCE(SUM(CASE WHEN severity = 'P1' THEN 1 ELSE 0 END), 0) AS p1
+       FROM alert_history
+       WHERE ack_required = 1 AND acked_at IS NULL`,
+    );
+    listUnackedDefaultStmt = db.prepare(
+      `SELECT id, created_at AS createdAt, severity, category, title, text, status, folded_count AS foldedCount,
+              outbox_id AS outboxId, fallback_delivered AS fallbackDelivered, ack_required AS ackRequired,
+              acked_at AS ackedAt, acked_by AS ackedBy, ack_note AS ackNote
+       FROM alert_history
+       WHERE ack_required = 1 AND acked_at IS NULL
+       ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, id DESC
+       LIMIT ?`,
+    );
     const row = db.prepare('SELECT json, updated_at AS updatedAt FROM alert_policy_config WHERE id = 1').get() as { json: string; updatedAt: number } | undefined;
     if (row) {
       config = loadStoredConfig(row.json);
@@ -735,6 +758,7 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
         entry.fallbackDelivered ? 1 : 0,
         ackRequired ? 1 : 0,
       );
+      invalidateHistoryCache();
       return Number(res.lastInsertRowid);
     } catch { return null; }
   }
@@ -744,8 +768,10 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
     try {
       if (typeof ref.historyId === 'number') {
         db.prepare('UPDATE alert_history SET fallback_delivered = 1 WHERE id = ?').run(ref.historyId);
+        invalidateHistoryCache();
       } else if (typeof ref.outboxId === 'number') {
         db.prepare('UPDATE alert_history SET fallback_delivered = 1 WHERE outbox_id = ?').run(ref.outboxId);
+        invalidateHistoryCache();
       }
     } catch { /* best effort */ }
   }
@@ -768,14 +794,8 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
   });
 
   function unackedCounts(): UnackedCounts {
-    if (!db) return { total: 0, p0: 0, p1: 0 };
-    const row = db.prepare(
-      `SELECT COUNT(*) AS total,
-              COALESCE(SUM(CASE WHEN severity = 'P0' THEN 1 ELSE 0 END), 0) AS p0,
-              COALESCE(SUM(CASE WHEN severity = 'P1' THEN 1 ELSE 0 END), 0) AS p1
-       FROM alert_history
-       WHERE ack_required = 1 AND acked_at IS NULL`,
-    ).get() as { total: number; p0: number; p1: number };
+    if (!db || !unackedCountsStmt) return { total: 0, p0: 0, p1: 0 };
+    const row = unackedCountsStmt.get() as { total: number; p0: number; p1: number };
     return { total: Number(row.total), p0: Number(row.p0), p1: Number(row.p1) };
   }
 
@@ -785,6 +805,16 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
   } {
     if (!db) return { items: [], counts: { total: 0, p0: 0, p1: 0 } };
     const limit = Math.max(1, Math.min(100, options.limit ?? 50));
+    if (!options.includeAcked && !options.severity && listUnackedDefaultStmt && dataVersionStmt) {
+      const version = Number((dataVersionStmt.get() as { data_version?: number } | undefined)?.data_version ?? -1);
+      if (unackedCache && unackedCache.version === version && unackedCache.writeSeq === historyWriteSeq && unackedCache.limit === limit) {
+        return { items: unackedCache.value.items.slice(), counts: { ...unackedCache.value.counts } };
+      }
+      const rows = listUnackedDefaultStmt.all(limit);
+      const value = { items: rows.map(row => mapHistoryRow(row)), counts: unackedCounts() };
+      unackedCache = { version, writeSeq: historyWriteSeq, limit, value };
+      return { items: value.items.slice(), counts: { ...value.counts } };
+    }
     const where: string[] = ['ack_required = 1'];
     const params: (string | number)[] = [];
     if (!options.includeAcked) where.push('acked_at IS NULL');
@@ -848,7 +878,10 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
         }
       });
     }
-    if (acked > 0) log(`告警确认：已确认 ${acked} 条告警（操作会话 ${actor}${note ? `，备注：${note}` : ''}）`);
+    if (acked > 0) {
+      invalidateHistoryCache();
+      log(`告警确认：已确认 ${acked} 条告警（操作会话 ${actor}${note ? `，备注：${note}` : ''}）`);
+    }
     const next = listUnacked({ limit: 50 });
     return { acked, unacked: next.items, unackedCounts: next.counts };
   }
@@ -868,6 +901,7 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
            )`,
         ).run(excess);
       }
+      invalidateHistoryCache();
     } catch { /* best effort */ }
   }
 
@@ -889,7 +923,7 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
     unackedCounts,
     ack,
     pruneHistory,
-    close: (): void => { managed?.close(); managed = null; db = null; },
+    close: (): void => { invalidateHistoryCache(); dataVersionStmt = null; unackedCountsStmt = null; listUnackedDefaultStmt = null; managed?.close(); managed = null; db = null; },
   };
 }
 

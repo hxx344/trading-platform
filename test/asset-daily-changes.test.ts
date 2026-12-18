@@ -2,7 +2,7 @@
 // Changes: imports point at src/asset; no owner column (one user): the SQL and reader calls drop the owner, the other-owner and missing-owner checks are left out and the two-owner case uses two databases; batch() runs the statements in one transaction.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculateDailyChanges, readDailyChanges, type ChangeSnapshot } from '../src/asset/daily-changes.ts';
+import { calculateDailyChanges, readDailyChanges, readLatestDailyChange, type ChangeSnapshot } from '../src/asset/daily-changes.ts';
 import { comboOf, comparePositions, type GroupId, type PositionAnalysis, type PositionsCapture } from '../src/asset/daily-positions.ts';
 import { openAssetDb, type AssetDb } from '../src/asset/db.ts';
 import { readSnapshotHistory } from '../src/asset/snapshot-history.ts';
@@ -676,4 +676,70 @@ test('#63 the quote evidence survives the stored snapshot round trip with its so
   assert.ok(Math.abs(oilOf(await read()).change! - 20 * 0.9995) < 1e-9);
   insert('2026-10-22', hlRow(1050, { ...quote, source: 42 }), hlCapture(T1, '30'));
   assert.equal(oilOf(await read()).change, null, 'a malformed stored quote is not trusted');
+});
+
+test('readLatestDailyChange 与 readDailyChanges().days[0] 数值口径严格一致（多日快照、缺口、原表期次、归档过滤与空窗口）', async t => {
+  const database = openAssetDb(':memory:');
+  t.after(() => database.close());
+  const now = Date.parse('2026-10-23T04:00:00Z');
+  const insert = (key: string, data: unknown) => database.prepare('INSERT OR REPLACE INTO snapshots VALUES(?,?)').bind(key, JSON.stringify(data)).run();
+  const daily = (date: string, total: number, extra: Record<string, unknown> = {}) => ({
+    id: 'daily-' + date,
+    date,
+    total,
+    withdrawn: 0,
+    assets: [row('row-1', 'bybit', total)],
+    ...extra,
+  });
+
+  // 1. 空库 -> 空窗口
+  const emptyFull = await readDailyChanges(database, now);
+  const emptyFast = await readLatestDailyChange(database, now);
+  assert.deepEqual(emptyFast, { today: emptyFull.today, windowStart: emptyFull.windowStart, days: [] });
+
+  // 2. 窗口内仅 1 个快照 + 窗口外前置基准（大跨度 gapDays）+ 出金 + 原表期次
+  await database.prepare('INSERT OR REPLACE INTO settings VALUES(?,?)').bind('source-ledger', JSON.stringify({
+    baselineDate: '2026-07-01',
+    periods: [
+      { id: 'P1', date: '2026-07-01', total: 80, rows: [row('row-1', 'bybit', 80)] },
+      { id: 'P2', date: '2026-10-23', total: 9999, rows: [row('row-1', 'bybit', 9999)] },
+    ],
+  })).run();
+  await database.prepare('INSERT OR REPLACE INTO settings VALUES(?,?)').bind('withdrawals', JSON.stringify([
+    { date: '2026-10-23', amount: 15 },
+  ])).run();
+  await insert('2026-07-20', daily('2026-07-20', 100));
+  await insert('2026-10-23', daily('2026-10-23', 140));
+  await insert('2026-10-24', daily('2026-10-24', 500, { future: true }));
+  await insert('archive-x', { ...daily('2026-10-23', 8888), id: 'archive-x', archived: true });
+  await insert('2026-10-22', { ...daily('2026-10-22', 7777), archived: true });
+
+  const assertParity = async (label: string) => {
+    const full = await readDailyChanges(database, now);
+    const fast = await readLatestDailyChange(database, now);
+    assert.equal(fast.today, full.today, `${label}: today`);
+    assert.equal(fast.windowStart, full.windowStart, `${label}: windowStart`);
+    if (full.days.length === 0) {
+      assert.deepEqual(fast.days, [], `${label}: empty`);
+      return;
+    }
+    assert.equal(fast.days.length, 1, `${label}: single latest day`);
+    const expected = full.days[0]!;
+    assert.deepEqual(fast.days[0], {
+      date: expected.date,
+      previousDate: expected.previousDate,
+      gapDays: expected.gapDays,
+      previousAdjusted: expected.previousAdjusted,
+      adjusted: expected.adjusted,
+      change: expected.change,
+    }, `${label}: exact numeric parity`);
+  };
+
+  await assertParity('单日快照对照窗口外基准且 daily 覆盖原表同日');
+
+  // 3. 多日连续快照（含嵌入式出金行，无 withdrawn 缓存字段）
+  await insert('2026-10-20', { id: 'daily-2026-10-20', date: '2026-10-20', total: 120, assets: [row('row-1', 'bybit', 100), row('row-w', '出金', 20)] });
+  await insert('2026-10-21', daily('2026-10-21', 135));
+  await insert('2026-10-22', { id: 'daily-2026-10-22', date: '2026-10-22', total: 150, assets: [row('row-1', 'bybit', 125), row('row-w', '出金', 25)] });
+  await assertParity('多日快照含嵌入式出金行');
 });

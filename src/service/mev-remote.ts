@@ -391,6 +391,7 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
 
   const views: MevViews = {
     state: () => decoratedState(),
+    overviewStatus: () => decoratedState(),
     async settings(body) {
       invalidatePolls();
       const res = await requestWorker<unknown>({ method: 'POST', path: '/worker/v1/settings', body, timeoutMs: WRITE_TIMEOUT_MS });

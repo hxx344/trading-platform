@@ -16,6 +16,7 @@ interface LoopContext { stopped(): boolean; pause(ms: number): Promise<void> }
 
 export interface FundingBookViews {
   state(): unknown;
+  overviewStatus?(): unknown;
   settings(body: unknown): unknown;
   plan(): unknown;
   reset(body: unknown): unknown;
@@ -61,6 +62,7 @@ export function openFundingBook(dir: string, source: () => MarketSource | null, 
   return {
     views: {
       state: () => current().state(),
+      overviewStatus: () => current().overviewStatus(),
       settings: body => current().settings(body),
       plan: () => current().plan(),
       reset: body => current().reset(body),

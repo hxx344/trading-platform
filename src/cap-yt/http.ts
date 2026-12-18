@@ -11,6 +11,7 @@ import { validCapYtHistoryRange, type CapYtHistoryRange, type CapYtHistoryView, 
 
 export interface CapYtViews {
   view(options?: { touch?: boolean }): CapYtSnapshotView;
+  overviewStatus?(): { stale: boolean; storage: { degraded: boolean; error: string | null }; wallets: readonly { walletId: string }[] };
   history(range: CapYtHistoryRange, signal?: AbortSignal, options?: { noFetch?: boolean }): Promise<CapYtHistoryView>;
   refresh(signal?: AbortSignal): Promise<CapYtRefreshResult>;
   saveCostBasis(walletId: string, costUsd: number | null): CapYtSnapshotView;

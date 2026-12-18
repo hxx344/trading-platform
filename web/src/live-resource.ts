@@ -162,6 +162,46 @@ export function createResourceStore(env: ResourceEnvironment) {
   };
 
   return {
+    peek<T>(key: string, retain?: DisplayRetention<T>): ResourceSnapshot<T> | null {
+      const live = entries.get(key);
+      if (live && live.snapshot.data !== null) return live.snapshot as ResourceSnapshot<T>;
+      const saved = retained.get(key);
+      if (!saved || !retain) return null;
+      const now = env.now();
+      const available = saved.snapshot.receivedAt != null && now >= saved.snapshot.receivedAt && now - saved.snapshot.receivedAt < HISTORY_RETENTION_MS;
+      if (!available) return null;
+      const fresh = foreground() && now < saved.nextReadAt && retain.fresh(saved.snapshot.data as T, now);
+      return fresh || retain.history ? saved.snapshot as ResourceSnapshot<T> : null;
+    },
+    prefetch<T>(key: string, source: Pick<ResourceSource<T>, 'read' | 'retain'>): void {
+      if (!foreground() || entries.has(key) || retained.has(key)) return;
+      const entry: Entry = {
+        read: source.read,
+        retain: source.retain as DisplayRetention<unknown> | undefined,
+        reuseUntil: null,
+        subscribers: new Set(),
+        snapshot: empty(),
+        generation: 0,
+        request: null,
+        timer: undefined,
+        lastAttemptAt: null,
+        stopped: false,
+        interrupted: false,
+      };
+      entries.set(key, entry);
+      unlisten ??= env.listen(wake);
+      void start(key, entry).finally(() => {
+        if (entries.get(key) === entry && entry.subscribers.size === 0) {
+          entry.timer = env.setTimer(() => {
+            if (entries.get(key) === entry && entry.subscribers.size === 0) {
+              cancel(entry);
+              entries.delete(key);
+              releaseEnvironment();
+            }
+          }, 5_000);
+        }
+      });
+    },
     subscribe<T>(key: string, source: ResourceSource<T>, listener: (snapshot: ResourceSnapshot<T>) => void): Subscription {
       let entry = entries.get(key);
       if (!entry) {
@@ -174,6 +214,12 @@ export function createResourceStore(env: ResourceEnvironment) {
         entry = { read: source.read, clearOnError: source.clearOnError, retain: source.retain as DisplayRetention<unknown> | undefined, reuseUntil: fresh ? saved.nextReadAt : null, subscribers: new Set(), snapshot, generation: 0, request: null, timer: undefined, lastAttemptAt: fresh ? saved.lastAttemptAt : null, stopped: false, interrupted: false };
         entries.set(key, entry);
         unlisten ??= env.listen(wake);
+      } else if (entry.subscribers.size === 0) {
+        env.clearTimer(entry.timer);
+        entry.timer = undefined;
+        entry.read = source.read;
+        entry.clearOnError = source.clearOnError;
+        entry.retain = source.retain as DisplayRetention<unknown> | undefined;
       }
       const subscriber: Subscriber = { intervalMs: source.intervalMs, background: source.background === true, listener: listener as Subscriber['listener'] };
       entry.subscribers.add(subscriber);

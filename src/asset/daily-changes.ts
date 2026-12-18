@@ -31,6 +31,8 @@ export type DailyChange = {
   attribution: { cashFlows: ReturnType<typeof cashFlowsByInterval>[number]; knownPositionChange: number | null; unexplained: number; note: string };
 };
 export type DailyChangeReport = { today: string; windowStart: string; days: DailyChange[] };
+export type LatestDailyChange = Pick<DailyChange, 'date' | 'previousDate' | 'gapDays' | 'previousAdjusted' | 'adjusted' | 'change'>;
+export type LatestDailyChangeReport = { today: string; windowStart: string; days: LatestDailyChange[] };
 
 const isWithdrawalRow = (row: Pick<Asset, 'project'>) => row.project.trim() === '出金';
 const validDate = (date: unknown): date is string => {
@@ -169,4 +171,85 @@ export async function readDailyChanges(database: ChangeDatabase, now = Date.now(
     return { ...snapshot, rows: rowsOf(assets), positions: positionsOf(positions) };
   });
   return calculateDailyChanges({ snapshots: [...original, ...daily], withdrawals: withdrawals ? JSON.parse(withdrawals.value) : [], cashFlows: readCashFlowAudit(cashFlows?.value), baselineDate: ledger.baselineDate ?? '', today, days });
+}
+
+/** 仅计算窗口内最新一条日变动（与 readDailyChanges().days[0] 数值一致），避免全量解析 90 天快照、明细与资金流。 */
+export async function readLatestDailyChange(database: ChangeDatabase, now = Date.now(), days = DAILY_CHANGE_DAYS): Promise<LatestDailyChangeReport> {
+  const today = new Date(now + 8 * 3_600_000).toISOString().slice(0, 10);
+  const windowStart = shiftDay(today, -(days - 1));
+  const [source, inWindow, before, withdrawals] = await Promise.all([
+    database.prepare("SELECT value FROM settings WHERE key = 'source-ledger'").first<{ value: string }>(),
+    database.prepare(
+      `SELECT data FROM snapshots
+       WHERE ${DAILY_KEY} AND date >= ? AND date <= ?
+         AND COALESCE(json_extract(data, '$.future'), 0) = 0
+         AND COALESCE(json_extract(data, '$.archived'), 0) = 0
+       ORDER BY date DESC LIMIT 10`,
+    ).bind(windowStart, today).all<{ data: string }>(),
+    database.prepare(`SELECT data FROM snapshots WHERE ${DAILY_KEY} AND date < ? ORDER BY date DESC LIMIT 1`).bind(windowStart).first<{ data: string }>(),
+    database.prepare("SELECT value FROM settings WHERE key = 'withdrawals'").first<{ value: string }>(),
+  ]);
+
+  type Candidate = { id: string; date: string; total: number; withdrawn?: number; rawRows: unknown; workbook: boolean };
+  const ledger: StoredSource = source ? JSON.parse(source.value) : {};
+  const byDate = new Map<string, Candidate>();
+  const consider = (raw: { id?: unknown; date?: unknown; total?: unknown; withdrawn?: unknown; future?: unknown; archived?: unknown }, rawRows: unknown, workbook: boolean) => {
+    if (raw.future || raw.archived || !validDate(raw.date) || raw.date > today || typeof raw.total !== 'number' || !Number.isFinite(raw.total)) return;
+    const id = typeof raw.id === 'string' ? raw.id : '';
+    const existing = byDate.get(raw.date);
+    if (!existing?.id.startsWith('daily-') || id.startsWith('daily-')) {
+      byDate.set(raw.date, {
+        id,
+        date: raw.date,
+        total: raw.total,
+        ...(typeof raw.withdrawn === 'number' ? { withdrawn: raw.withdrawn } : {}),
+        rawRows,
+        workbook,
+      });
+    }
+  };
+
+  for (const period of ledger.periods ?? []) {
+    consider(period, period.rows, true);
+  }
+  const dailyRows = [...(before ? [before] : []), ...inWindow.results.slice().reverse()];
+  for (const row of dailyRows) {
+    const parsed = JSON.parse(row.data) as StoredSnapshot;
+    consider(parsed, parsed.assets, false);
+  }
+
+  let current: Candidate | null = null;
+  let previous: Candidate | null = null;
+  for (const item of byDate.values()) {
+    if (!current || item.date > current.date) {
+      previous = current;
+      current = item;
+    } else if (!previous || item.date > previous.date) {
+      previous = item;
+    }
+  }
+  if (!current || !previous || current.date < windowStart) {
+    return { today, windowStart, days: [] };
+  }
+
+  const withdrawalList: Pick<Withdrawal, 'date' | 'amount'>[] = withdrawals ? JSON.parse(withdrawals.value) : [];
+  const baselineDate = ledger.baselineDate ?? '';
+  const measureCandidate = (candidate: Candidate) => {
+    const embedded = candidate.withdrawn ?? embeddedWithdrawals(rowsOf(candidate.rawRows, candidate.workbook));
+    return assetMeasures(candidate.total, embedded, withdrawalList, candidate.date, candidate.id.startsWith('daily-') || candidate.date > baselineDate);
+  };
+  const beforeM = measureCandidate(previous);
+  const afterM = measureCandidate(current);
+  return {
+    today,
+    windowStart,
+    days: [{
+      date: current.date,
+      previousDate: previous.date,
+      gapDays: Math.round((Date.parse(current.date) - Date.parse(previous.date)) / DAY_MS),
+      previousAdjusted: beforeM.adjusted,
+      adjusted: afterM.adjusted,
+      change: afterM.adjusted - beforeM.adjusted,
+    }],
+  };
 }

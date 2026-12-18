@@ -14,8 +14,9 @@ import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
 import {
   invalidateApyxDisplay, invalidateFundingArbDisplay, invalidateFundingBookDisplay, invalidateMonitorDisplay, invalidateNewsDisplay,
-  invalidateOptionsIvDisplay, invalidateTickerTapeDisplay, invalidateTokenRegimeDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useCoarseNow, useLiveResource,
+  invalidateOptionsIvDisplay, invalidateOverviewDisplay, invalidateTickerTapeDisplay, invalidateTokenRegimeDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useCoarseNow, useLiveResource,
 } from './use-live-resource.ts';
+import { OverviewPage as OverviewPageBase } from './overview/OverviewPage.tsx';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
 import { attachStepUpHost, failStepUp, type ActiveStepUpPrompt } from './shared/step-up-client.ts';
@@ -25,12 +26,12 @@ import { breadcrumbOf, entryOf, type NavEntry } from './workspace-nav.ts';
 const REFRESH_MS = 2_000;
 const READ_TIMEOUT_MS = 10_000;
 
-// The default page (#/, an empty hash and unknown addresses) is 总览驾驶舱 (#/overview, route-parse.ts); both
-// OverviewPage and KillSwitchDialog are lazy-loaded along with their standalone CSS so index.css stays minimal.
+// The default page (#/, an empty hash and unknown addresses) is 总览驾驶舱 (#/overview, route-parse.ts).
+// OverviewPage is statically bundled so cold open skips extra JS/CSS chunk waterfalls; KillSwitchDialog remains lazy.
 // The shell read below refreshes App every two seconds, and un-memoized pages with it. Trading desks
 // rely on that 2s tick for live countdowns/previews; pure display/status/settings pages are memoized
 // (their props stay stable, and any local time-dependent text uses server timestamps or its own timer).
-const OverviewPage = lazy(() => import('./overview/OverviewPage.tsx').then(m => ({ default: memo(m.OverviewPage) })));
+const OverviewPage = memo(OverviewPageBase);
 const AnalyticsPage = lazy(() => import('./analytics/AnalyticsPage.tsx').then(m => ({ default: memo(m.AnalyticsPage) })));
 const KillSwitchDialog = lazy(() => import('./overview/KillSwitchDialog.tsx').then(m => ({ default: m.KillSwitchDialog })));
 const AssetPage = lazy(() => import('./asset/AssetPage.tsx').then(m => ({ default: m.AssetPage })));
@@ -137,12 +138,11 @@ export function App() {
   const route = useRoute();
   const [expired, setExpired] = useState(false);
   const [killSwitchOpen, setKillSwitchOpen] = useState(false);
-  const [overviewRefreshNonce, setOverviewRefreshNonce] = useState(0);
   const onExpired = useCallback(() => setExpired(true), []);
   const openKillSwitch = useCallback(() => setKillSwitchOpen(true), []);
   const closeKillSwitch = useCallback(() => setKillSwitchOpen(false), []);
   const handleKillSwitchDone = useCallback(() => {
-    setOverviewRefreshNonce(prev => prev + 1);
+    invalidateOverviewDisplay(null, true);
   }, []);
   const shell = useLiveResource<ShellView>('/api/shell', { intervalMs: REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
   const { data: state, status, error, receivedAt, refresh } = shell;
@@ -166,6 +166,7 @@ export function App() {
     return previous !== undefined && changed;
   }, []);
   const lastRetainedModules = useRef<Partial<Record<typeof RETAINED_MODULES[number]['key'], { enabled: boolean; generation: number }>>>({});
+  const lastOverviewGeneration = useRef<number | null>(null);
   useLayoutEffect(() => {
     if (status === 'ready' && state) {
       let reloadTicker = false;
@@ -173,6 +174,10 @@ export function App() {
         void revalidateMonitorState();
         reloadTicker = true;
       }
+      if (lastOverviewGeneration.current !== null && lastOverviewGeneration.current !== state.generation) {
+        invalidateOverviewDisplay(null, true);
+      }
+      lastOverviewGeneration.current = state.generation;
       for (const mod of RETAINED_MODULES) {
         const enabled = Boolean(state.modules[mod.key]);
         const prev = lastRetainedModules.current[mod.key];
@@ -190,6 +195,8 @@ export function App() {
       if (reloadTicker) invalidateTickerTapeDisplay(null, true);
     } else if (readAccessDenied(error)) {
       observeMonitor(null, error);
+      invalidateOverviewDisplay(error);
+      lastOverviewGeneration.current = null;
       for (const mod of RETAINED_MODULES) mod.invalidate(error);
       invalidateTickerTapeDisplay(error);
       lastRetainedModules.current = {};
@@ -258,7 +265,7 @@ export function App() {
 
   function pageContent() {
     switch (route.page) {
-      case 'overview': return <OverviewPage onExpired={onExpired} onOpenKillSwitch={openKillSwitch} refreshNonce={overviewRefreshNonce} />;
+      case 'overview': return <OverviewPage onExpired={onExpired} onOpenKillSwitch={openKillSwitch} />;
       case 'analytics': return state?.modules.analytics === false
         ? <StatePanel kind="empty" title="绩效归因已关闭" detail="可在「设置 → 模块开关」重新开启。" />
         : <AnalyticsPage onExpired={onExpired} />;

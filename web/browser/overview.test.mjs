@@ -578,4 +578,66 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       assert.equal(seenRequestIds[0], seenRequestIds[1], '504 超时重试必须沿用同一 requestId 实现幂等续查');
     }
   });
+
+  test('总览驾驶舱切页返回零白屏：保留上一帧快照立刻渲染并后台刷新最新数据', async t => {
+    const now = Date.UTC(2026, 11, 18, 15, 0, 0);
+    let callCount = 0;
+    const site = await serve(t, () => {
+      const statusViews = homeViews('nonempty', now);
+      return {
+        views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory, metricsHistory: statusViews.metricsHistory },
+        moduleHttp: registerModuleHttp([cockpitHttp({
+          overview: async () => {
+            callCount += 1;
+            const snap = buildCockpitOverview(now + callCount * 1000, {
+              available: true, inProgress: false, lastEvent: null, recentEvents: [], storeError: null,
+            });
+            if (callCount >= 2) {
+              // 人为延迟 350ms，验证切回 #/overview 时首帧先渲染保留缓存（$412,850）零白屏，随后无缝刷新为 $623,000
+              await new Promise(resolve => setTimeout(resolve, 350));
+              snap.asset.totalUsd = 623_000;
+            }
+            return snap;
+          },
+          killSwitch: async () => { throw new Error('unused'); },
+          killSwitchHistory: () => ({ items: [], storeError: null }),
+        })]),
+      };
+    });
+
+    const page = await openPage(t, browser, site, viewport);
+    await page.route('**/api/host', route => route.fulfill({
+      status: 200,
+      json: { generatedAt: now, cpu: { usagePercent: 18, cores: 8, loadAverage: [] }, memory: { totalBytes: 16 * 2 ** 30, availableBytes: 10 * 2 ** 30, usedBytes: 6 * 2 ** 30, usedPercent: 37.5, swap: null }, disks: [], uptimeSeconds: 1000, process: { rssBytes: 100, heapUsedBytes: 50, uptimeSeconds: 100, loopDelayMs: 1 }, connections: [] },
+    }));
+    await page.route('**/api/read-token', route => route.fulfill({ status: 200, json: { tokens: [], max: 5, error: null } }));
+    await page.route('**/api/update', route => route.fulfill({ status: 200, json: { available: false, attention: false, checkedAt: new Date(now).toISOString(), current: { version: '0.319.1' }, latest: { version: '0.319.1' }, job: null } }));
+    const consoleErrors = [];
+    page.on('console', msg => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
+
+    // 1. 首次进入 #/overview 完成渲染
+    await page.goto(site.origin + '/#/overview');
+    const cockpit = page.locator('[data-overview-cockpit]');
+    await cockpit.waitFor();
+    await cockpit.getByText('$412,850').waitFor();
+
+    // 2. 切去 #/status，再立即切回 #/overview（使用 hash 切换模拟单页内导航）
+    await page.evaluate(() => { window.location.hash = '#/status'; });
+    await page.locator('[data-status-health]').waitFor();
+
+    const returnStarted = Date.now();
+    await page.evaluate(() => { window.location.hash = '#/overview'; });
+    await cockpit.waitFor();
+    const visibleMs = Date.now() - returnStarted;
+
+    // 必须远早于 350ms 延迟响应到达前即展示保留缓存，无白屏与“正在加载总览驾驶舱”阻塞
+    assert.ok(visibleMs < 250, `切回 #/overview 应首帧瞬时呈现缓存快照，实测 ${visibleMs}ms`);
+    await cockpit.getByText('$412,850').waitFor();
+    await cockpit.getByText(/正在同步最新快照/).waitFor();
+
+    // 3. 后台刷新到达后无缝更新为最新总资产 $623,000
+    await cockpit.getByText('$623,000').waitFor();
+    await assertCleanLayout(page, 'desktop-1280:overview-instant-return');
+    assert.deepEqual(consoleErrors, [], `零控制台报错：${consoleErrors.join('; ')}`);
+  });
 });

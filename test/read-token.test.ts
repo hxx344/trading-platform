@@ -1767,7 +1767,7 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
   const crossexProjected = readTokenCrossExStateView({
     now: 1, revision: 2, configured: true, bindingVersion: 'v1', accountUid: 'uid-998877',
     ledgerBlocked: false, working: false, commanding: false, inBatch: true, leverageBlocked: null,
-    pendingLeverage: null, absentAfter: null, pendingId: 'gate-ord-555', pendingFill: '2',
+    pendingLeverage: null, absentAfter: null, conflictHandoffAfter: 123456, pendingId: 'gate-ord-555', pendingFill: '2',
     pendingPositive: true, pendingConflict: false, pendingTrades: ['trade-9911'],
     iocId: 'bn-ord-8899', iocFill: '2', iocPositive: true, iocConflict: false,
     owned: { GATE: '2', BINANCE: '0', OKX: '0' },
@@ -1793,7 +1793,7 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
     'koru-i-secret-8899', 'ex-ord-1122', 't-clord-1122', 'ex-ord-3344', 'koru-i-secret-3344', 'batch-secret-9988',
   ]);
   const crossexOut = redactor(crossexProjected, '/api/crossex/state') as {
-    iocId: string; iocFill: string; iocPositive: boolean; iocConflict: boolean;
+    iocId: string; iocFill: string; iocPositive: boolean; iocConflict: boolean; conflictHandoffAfter?: number | null;
     job: {
       plan: { mode?: string };
       pending: { tif?: string };
@@ -1801,6 +1801,7 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
       lastOrders: Array<{ orderType?: string; tif?: string }>;
     };
   };
+  assert.equal(crossexOut.conflictHandoffAfter, 123456);
   assert.equal(crossexOut.job.plan.mode, 'maker');
   assert.equal(crossexOut.job.pending.tif, 'POC');
   assert.equal(crossexOut.job.ioc.orderType, 'MARKET');

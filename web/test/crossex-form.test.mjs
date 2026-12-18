@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import {
-  availableToClose, balanceBarrier, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
-  confirmedRefusal, confirmMode, costTone, costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal,
-  formatFee, formatFeeSummary, formatMarginRate, historyModeLabel, inferGateAvgPrice, leverageDraft, matchedBase, modeLabel, ownershipError, positionMetrics,
-  previewLimits, refusalHint, remainingMargin, residualSummary, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH,
-  summary, toClose, toPlan,
+  allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  checkRemainingMargin, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
+  costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal, formatFee, formatFeeSummary, formatMarginRate,
+  historyModeLabel, inferGateAvgPrice, leverageDraft, matchedBase, modeLabel, ownershipError, positionMetrics,
+  previewLimits, refusalHint, remainingMargin, residualSummary, resolveConflictTarget, resolveConflictTargets,
+  resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summary, toClose, toPlan,
 } from '../src/crossex/crossex-form.ts';
 
 const market = {
@@ -569,4 +570,73 @@ test('残腿摘要、旧版 v0.313.1 现场推断 resumeHedgeScope、一键平�
   assert.equal(canArchiveMissing(rpiFokState, now), true);
   assert.equal(canArchiveMissing({ ...rpiFokState, job: { ...rpiFokState.job, pending: { text: 'koru-r-1', tif: 'RPI' } } }, now), false);
   assert.equal(canArchiveMissing({ ...rpiFokState, job: { ...rpiFokState.job, pending: { text: 'koru-i-1', orderType: 'MARKET', tif: 'IOC' } } }, now), false);
+});
+
+test('冲突解困门禁、双未决顺序与冲突类 409 白名单提示', () => {
+  const now = 1800000000000;
+  const ioc = { venue: 'BINANCE', orderType: 'MARKET', tif: 'IOC', text: 'koru-i-1', price: '', qty: '10', side: 'SELL', reduceOnly: false };
+  const pending = { venue: 'GATE', tif: 'POC', text: 'koru-m-1', price: '6.24', qty: '10', side: 'BUY', reduceOnly: false };
+  const account = {
+    uid: '61719534', at: now, openOrders: [], positionVersion: 'pv-1',
+    positions: { GATE: '185.8', BINANCE: '-185.8', OKX: '0' },
+  };
+  const iocOnlyState = {
+    revision: 262, account, accountError: null,
+    pendingId: null, pendingConflict: false, iocId: '2245190878260224', iocConflict: true,
+    conflictHandoffAfter: now,
+    job: { id: 'j1', status: 'review', pending: null, ioc },
+  };
+  assert.equal(allUnsettledConflicted(iocOnlyState), true);
+  assert.equal(conflictResolveBarrier(iocOnlyState, now, 'ioc'), null);
+  assert.deepEqual(resolveConflictTarget(iocOnlyState, now, 'ioc'), {
+    slot: 'ioc', intent: ioc, orderId: '2245190878260224', uid: '61719534', revision: 262,
+    expectedGate: '185.8', expectedBinance: '-185.8', expectedOkx: '0', positionVersion: 'pv-1',
+  });
+  assert.equal(resolveConflictTargets(iocOnlyState, now).length, 1);
+  // Non-flat positions cannot handoff-conflict
+  assert.equal(canHandoffConflict(iocOnlyState, now), false);
+  // Flat positions + >= conflictHandoffAfter + 0 open orders -> can handoff-conflict
+  const flatState = { ...iocOnlyState, account: { ...account, positions: { GATE: '0', BINANCE: '0', OKX: '0' } } };
+  assert.equal(canHandoffConflict(flatState, now), true);
+  assert.equal(canHandoffConflict({ ...flatState, conflictHandoffAfter: now + 1 }, now), false);
+  assert.equal(canHandoffConflict({ ...flatState, account: { ...flatState.account, at: now - 1 } }, now), false);
+  assert.equal(canHandoffConflict({ ...flatState, account: { ...flatState.account, openOrders: [{ id: '1' }] } }, now), false);
+  assert.equal(canHandoffConflict({ ...flatState, account: { ...flatState.account, at: now - 6000 } }, now), false);
+
+  // Stale / openOrders / non-conflicted barriers
+  assert.match(conflictResolveBarrier({ ...iocOnlyState, account: { ...account, at: now - 6000 } }, now, 'ioc'), /过期/);
+  assert.match(conflictResolveBarrier({ ...iocOnlyState, account: { ...account, openOrders: [{ id: '1' }] } }, now, 'ioc'), /挂单/);
+  assert.match(conflictResolveBarrier({ ...iocOnlyState, iocConflict: false }, now, 'ioc'), /无冲突标记/);
+
+  // Dual-slot: pending must be resolved before ioc; mixed conflicted + non-conflicted keeps allUnsettledConflicted=false
+  const mixedState = { ...flatState, pendingConflict: false, iocConflict: true, job: { id: 'j1', status: 'review', pending, ioc } };
+  assert.equal(allUnsettledConflicted(mixedState), false);
+  assert.equal(canHandoffConflict(mixedState, now), false);
+  assert.match(conflictResolveBarrier(mixedState, now, 'ioc'), /先核清 Gate 挂单/);
+
+  const bothConflicted = { ...mixedState, pendingConflict: true, pendingId: 'g-1' };
+  assert.equal(allUnsettledConflicted(bothConflicted), true);
+  assert.equal(canHandoffConflict(bothConflicted, now), true);
+  assert.equal(conflictResolveBarrier(bothConflicted, now, 'pending'), null);
+  assert.match(conflictResolveBarrier(bothConflicted, now, 'ioc'), /先核清 Gate 挂单/);
+  assert.deepEqual(resolveConflictTargets(bothConflicted, now).map(t => t.slot), ['pending']);
+
+  for (const msg of [
+    '委托身份、数量或回执与本地记录不符，请人工核对',
+    'CrossEx 已有委托或成交证据，不能按查无处理，请核对原委托',
+    'CrossEx 返回了其他账户或委托的记录，请重新核对',
+    '当前状态不能核实冲突委托，请刷新后重试',
+    '冲突委托原号不符或已变化，请刷新核对',
+    '该委托无冲突标记，请使用普通「核对订单与持仓」',
+    '账户或任务状态已变化，请刷新后重新确认',
+    '请先核清 Gate 挂单，再结清对冲冲突',
+    '未查到该冲突委托，请核对原号或在外部全平后交接',
+    '冲突委托尚未终态，请先到 CrossEx 确认成交或撤单',
+    '实仓与该终态委托结清后的预期持仓不符，不能按终态结清，请核对或在外部全平后交接',
+    '仅可在全部未决委托均处于冲突态时执行冲突交接',
+    '尚未过 120 秒冲突观察等待期，请稍后再交接',
+    '空仓现场早于 120 秒等待期结束时间，请刷新后重试',
+  ]) {
+    assert.ok(refusalHint(409, 'precondition_failed', msg), msg);
+  }
 });

@@ -85,10 +85,6 @@ function amount(value: unknown, sign: 'any' | 'positive' | 'nonnegative' = 'any'
   return n.toFixed();
 }
 const cmp = (x: string, y: string) => new Decimal(x).cmp(y);
-function validMarketPrice(price: string, filled: string, average: string | null): boolean {
-  if (price === '' || price === '0') return true;
-  return filled !== '0' && average !== null && cmp(price, average) === 0;
-}
 
 // Fail-soft display-only parsers. Malformed optional fee/role fields must never break
 // live order settlement (lookup/matchOrder) or missing-order trade exclusion (proveMissing).
@@ -247,8 +243,10 @@ function parseOrder(row: Row, venue: Venue): Order {
   const market = row.type === 'MARKET';
   let price: string;
   if (market) {
-    const rawPrice = absent(row.price) ? '' : amount(row.price, 'nonnegative');
-    price = rawPrice === '0' ? '' : rawPrice;
+    // Gate CrossEx echoes a reference/protection price (e.g. "6.241" while avg is "6.24") on MARKET orders.
+    // Validate format and non-negativity, then normalize to '' so Order stays consistent with Intent.price === ''.
+    if (!absent(row.price)) amount(row.price, 'nonnegative');
+    price = '';
   } else {
     price = amount(row.price, 'nonnegative');
   }
@@ -470,7 +468,7 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
   if (market) {
     check(order.orderType === 'MARKET' && order.tif === 'IOC');
     check((orderId == null || order.id === orderId) && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
-      order.qty === amount(intent.qty) && validMarketPrice(order.price, order.filled, order.average), 'CrossEx 委托回报与原请求不一致');
+      order.qty === amount(intent.qty) && order.price === '', 'CrossEx 委托回报与原请求不一致');
     return order;
   }
   check(order.orderType === undefined && (order.tif ?? 'FOK') === (intent.tif ?? 'FOK'));
@@ -545,16 +543,7 @@ function paramConflict(row: Row, intent: Intent, trade: boolean) {
   if (market) {
     if (row.type != null && row.type !== 'MARKET') return true;
     if (!isMarketTif(row.time_in_force)) return true;
-    if (!absent(row.price)) {
-      const ok = usable(() => {
-        const p = amount(row.price, 'nonnegative');
-        if (p === '0') return true;
-        const f = amount(row.executed_qty, 'positive');
-        const avg = amount(row.executed_avg_price, 'positive');
-        return Boolean(f) && cmp(p, avg) === 0;
-      });
-      if (!ok) return true;
-    }
+    if (!absent(row.price) && usable(() => amount(row.price, 'nonnegative')) === undefined) return true;
     return false;
   }
   return (row.price != null && !usable(() => cmp(amount(row.price, 'positive'), intent.price) === 0)) ||

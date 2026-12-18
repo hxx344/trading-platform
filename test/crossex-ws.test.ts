@@ -1073,7 +1073,7 @@ test('CrossEx WS Binance MARKET hedge completes through adverse slippage while O
   }
 });
 
-for (const echo of ['zero', 'avg', 'bogus'] as const) {
+for (const echo of ['zero', 'avg', 'ref', 'negative'] as const) {
   test(`CrossEx WS Binance MARKET order push price echo=${echo}`, async t => {
     const f = await exchange(t);
     f.flags.onIoc = o => {
@@ -1081,7 +1081,7 @@ for (const echo of ['zero', 'avg', 'bogus'] as const) {
       f.qty.BINANCE = new D(f.qty.BINANCE).minus(o.qty).toFixed();
       Object.assign(o, {
         state: 'FILLED', executed_qty: o.qty, executed_avg_price: '9.90', update_time: String(at),
-        price: echo === 'zero' ? '0' : echo === 'avg' ? '9.90' : '9.50',
+        price: echo === 'zero' ? '0' : echo === 'avg' ? '9.90' : echo === 'ref' ? '9.50' : '-9.50',
       });
       f.push('order', o);
       f.push('position', f.position('BINANCE'));
@@ -1089,13 +1089,17 @@ for (const echo of ['zero', 'avg', 'bogus'] as const) {
     };
     await f.start({ mode: 'maker', short: 'BINANCE' });
     const s = await f.tick();
-    if (echo === 'bogus') {
+    if (echo === 'negative') {
       assert.equal(s.job?.status, 'review', s.job?.message);
       assert.equal(f.ledger().iocEvidence?.pendingConflict, true);
     } else {
       assert.equal(s.job?.status, 'completed', s.job?.message);
       assert.deepEqual(f.reads, [[]]);
       assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+      const bn = s.job?.lastOrders.find(o => o.venue === 'BINANCE');
+      assert.equal(bn?.orderType, 'MARKET');
+      assert.equal(bn?.price, '');
+      assert.equal(bn?.average, '9.9');
     }
   });
 }

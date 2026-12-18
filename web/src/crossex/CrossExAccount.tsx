@@ -4,10 +4,11 @@ import type { BalanceStrategy, Job, Order, State, Venue } from '../../../src/cro
 import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
-  availableToClose, balanceBarrier, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
-  costTone, costUnavailableText, credentialsInputError, formatDecimal, formatFee, formatFeeSummary, historyModeLabel, inferGateAvgPrice,
-  leverageBarrier, leverageDraft, modeLabel, num, positionMetrics, residualSummary, resumeHedgeScope, resumeScope, spreadTone,
-  summary, toClose, VENUE, type ResidualSummary,
+  allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  checkRemainingMargin, computeRemainingMargin, conflictResolveBarrier, costTone, costUnavailableText, credentialsInputError,
+  formatDecimal, formatFee, formatFeeSummary, historyModeLabel, inferGateAvgPrice, leverageBarrier, leverageDraft, modeLabel,
+  num, positionMetrics, residualSummary, resumeHedgeScope, resumeScope, spreadTone, summary, toClose, VENUE,
+  type ConflictSlot, type ResidualSummary,
 } from './crossex-form.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
 import { stamp } from '../labels.ts';
@@ -37,8 +38,11 @@ function MakerProgress({ job, state }: { job: Job; state: State }) {
       <p>{state.iocConflict ? '对冲回报冲突，实际成交量待核' : state.iocPositive && state.iocFill === '0'
         ? '对冲有成交迹象，数量待核' : '对冲已知成交下限 ' + (state.iocFill ?? '—') + ' 股'}，终态待核。</p>
     </>}
-    <p>已入账净敞口 {formatDecimal(net.toFixed(), 8, { signed: true })} 股，实际敞口待核。{status === 'review' || conflict
-      ? '请在 CrossEx 按原号核查挂单、末笔成交和持仓，若仍有余单请撤销，再核对订单与持仓。' : '撤单期间仍可能成交，请勿重复发送。'}</p>
+    <p>已入账净敞口 {formatDecimal(net.toFixed(), 8, { signed: true })} 股，实际敞口待核。{conflict
+      ? '系统不会自动解除冲突或撤单；请先在 CrossEx 核实原委托终态、撤清余单并对照三腿实仓，再使用下方「核实并结清冲突委托」或外部全平满 120 秒后交接。'
+      : status === 'review'
+        ? '请在 CrossEx 按原号核查挂单、末笔成交和持仓，若仍有余单请撤销，再核对订单与持仓。'
+        : '撤单期间仍可能成交，请勿重复发送。'}</p>
   </Callout>;
 }
 
@@ -61,6 +65,13 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
     ownedRes.residualSide === (plan.action === 'open' ? 'long' : 'short') && inferGateAvgPrice(job),
   );
   const canClose = !vm.busyJob && availableToClose(state, plan.short);
+  const allConflicted = allUnsettledConflicted(state);
+  const conflictSlots: ConflictSlot[] = review
+    ? ([
+      ...(pending && state.pendingConflict ? (['pending'] as const) : []),
+      ...(job.ioc && state.iocConflict ? (['ioc'] as const) : []),
+    ])
+    : [];
   const fokArchiveVisible = review && !!pending && !job.ioc &&
     isJobFok(plan.mode, pending) &&
     !state.pendingPositive && !state.pendingConflict && state.absentAfter != null;
@@ -81,7 +92,7 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
         {showResumeHedge && <button className="button primary" disabled={locked || !canResumeHedge} onClick={() => void vm.control('resume-hedge')}>继续等价差补对冲</button>}
         {(status === 'running' || status === 'paused') && <button className="button danger" disabled={vm.stopBusy} onClick={() => void vm.control('stop')}>停止任务</button>}
         {status !== 'running' && !unsettled && !residual.isZero() && <button className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
-        {(review || (!vm.busyJob && hasOwned(state))) && <button className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
+        {(review && !allConflicted || (!vm.busyJob && hasOwned(state))) && <button className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
         {status !== 'running' && !unsettled && hasOwned(state) && <button className="button danger" disabled={locked} onClick={() => void vm.control('handoff')}>已在外部全平</button>}
         {canClose && <button className="button primary" disabled={locked} onClick={fillClose}>填入平仓计划</button>}
       </div>
@@ -107,6 +118,24 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
           : state.pendingPositive && state.pendingFill === '0' ? '有成交迹象，数量待核'
             : '已知成交下限 ' + state.pendingFill + ' 股'}。此委托未计入本模块已确认持仓。净敞口待核，核对前请勿重复发送。</p>
       </Callout>}
+      {conflictSlots.length > 0 && <div className="cx-line">
+        {conflictSlots.map(slot => {
+          const barrier = conflictResolveBarrier(state, vm.now, slot);
+          const label = conflictSlots.length === 1
+            ? '核实并结清冲突委托'
+            : slot === 'pending' ? '核实并结清 Gate 挂单冲突' : `核实并结清 ${VENUE[job.ioc!.venue]} 对冲冲突`;
+          return <span key={slot} className="toolbar">
+            <button className="button danger" disabled={locked || Boolean(barrier)}
+              onClick={() => void vm.resolveConflict(slot)}>{label}</button>
+            {barrier && <small className="cx-warn" role="status">{barrier}</small>}
+          </span>;
+        })}
+      </div>}
+      {allConflicted && state.conflictHandoffAfter != null && <div className="cx-line">
+        <span>{stamp(state.conflictHandoffAfter)} 起，若原单无法按终态结清且三腿已外部全平至 0 股无挂单，可执行冲突交接。</span>
+        <button className="button danger" disabled={locked || !canHandoffConflict(state, vm.now)}
+          onClick={() => void vm.handoffConflict()}>冲突已在外部全平交接</button>
+      </div>}
       {fokArchiveVisible && <div className="cx-line">
         <span>{stamp(state.absentAfter!)} 起可尝试归档。须在委托发出 24 小时内核实从未创建、三腿全空且无挂单。</span>
         <button className="button danger" disabled={locked || !canArchiveMissing(state, vm.now)}

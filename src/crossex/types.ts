@@ -214,6 +214,7 @@ export interface State {
   leverageBlocked: string | null;
   pendingLeverage: { venue: Venue; target: string; requestedAt: number; requestId: string } | null;
   absentAfter: number | null;
+  conflictHandoffAfter?: number | null;
   pendingFill: string;
   pendingId: string | null;
   pendingPositive: boolean;
@@ -236,4 +237,4 @@ export interface State {
   notice: string | null;
 }
 export interface Receipt { message: string; jobId?: string }
-export type Control = 'pause' | 'resume' | 'resume-hedge' | 'stop' | 'reconcile' | 'handoff' | 'archive-missing';
+export type Control = 'pause' | 'resume' | 'resume-hedge' | 'stop' | 'reconcile' | 'handoff' | 'archive-missing' | 'resolve-conflict' | 'handoff-conflict';

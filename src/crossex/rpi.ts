@@ -18,7 +18,7 @@ export function matchesMaker(job: Job, intent: Intent) {
   return isMakerMode(mode) && intent.venue === 'GATE' && makerBatch(intent.text, intent.tif)?.mode === mode &&
     intent.reduceOnly === (action === 'close') && intent.side === (action === 'close' ? 'SELL' : 'BUY');
 }
-function requireIntent(job: Job, slot: Slot, intent: Intent, sending = false) {
+export function requireIntent(job: Job, slot: Slot, intent: Intent, sending = false) {
   if (slot === 'pending') {
     if (!matchesMaker(job, intent)) throw conflict('挂单与计划模式或方向不符');
     return;
@@ -37,10 +37,11 @@ function requireIntent(job: Job, slot: Slot, intent: Intent, sending = false) {
   }
 }
 
-const gap = (s: Ledger) => {
+export const makerGap = (s: Ledger) => {
   const plan = s.job!.plan;
   return new D(s.owned.GATE).plus(s.owned[plan.short]).times(plan.action === 'open' ? 1 : -1);
 };
+const gap = makerGap;
 
 function clearIntent(s: Ledger, slot: Slot) {
   s.job![slot] = null;
@@ -101,6 +102,24 @@ function sameMaker(intent: Intent, order: Order, id: string | null) {
     new D(order.qty).eq(intent.qty) && new D(order.price).eq(intent.price);
 }
 
+export function applyMakerTerminalDraft(s: Ledger, slot: Slot, order: Order, at: number, message?: string) {
+  const maker = slot === 'pending';
+  const job = s.job!;
+  const delta = new D(order.filled).minus(maker ? job.makerFilled! : '0');
+  if (delta.lt(0) || (!maker && delta.gt(gap(s)))) throw conflict('成交回退或对冲量超出未配对数量');
+  s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
+  job.updatedAt = at;
+  if (maker) {
+    job.makerFilled = order.filled;
+    if (new D(order.filled).gt(0)) job.batches++;
+  } else {
+    job.done = new D(job.done).plus(delta).toFixed();
+    job.message = message ?? (isMarketOrder(order) ? '市价对冲' : 'IOC') + ' 已核实，继续核对 Gate 成交';
+  }
+  job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
+  clearIntent(s, slot);
+}
+
 // Only exact, authenticated order reports authorize changes to owned quantities.
 // A maker can credit several increments. Its final report credits only the remaining delta.
 // Each IOC credits its terminal quantity once, never the requested amount.
@@ -112,20 +131,14 @@ function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order) {
   if (!order.terminal && (!maker || delta.isZero())) return;
   if (order.terminal) link?.remember?.(order, (maker ? book.evidence : book.iocEvidence!).pendingTrades);
   book.update(s => {
+    if (order.terminal) {
+      applyMakerTerminalDraft(s, slot, order, now());
+      return;
+    }
     const job = s.job!;
     s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
     job.updatedAt = now();
-    if (maker) {
-      job.makerFilled = order.filled;
-      if (order.terminal && new D(order.filled).gt(0)) job.batches++;
-    } else {
-      job.done = new D(job.done).plus(delta).toFixed();
-      job.message = (isMarketOrder(order) ? '市价对冲' : 'IOC') + ' 已核实，继续核对 Gate 成交';
-    }
-    if (order.terminal) {
-      job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
-      clearIntent(s, slot);
-    }
+    job.makerFilled = order.filled;
   }, undefined, order.terminal ? order : undefined);
 }
 

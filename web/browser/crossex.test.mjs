@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
@@ -1594,4 +1596,164 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
   await posPanel.getByText('空仓（0 股）').waitFor();
   assert.equal(await posPanel.locator('.cx-balance').count(), 0);
   await layout(page, '390-positions-balanced');
+});
+
+test('CrossEx 冲突死循环解困：实盘升级态隐藏普通核对、409 白名单提示、核实结清与满 120 秒外部全平交接，1280 / 390', { timeout: 30000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  let now = Date.now(), service, dirPath = '';
+  let lookupMode = 'open'; // 'open' -> 409 hint check, 'filled' -> resolve-conflict success
+  const positions = { GATE: '0', BINANCE: '0', OKX: '0' };
+  const liveOrderId = '2245190878260224';
+  const iocText = 'koru-i-2dc03ace-0177-49ac-a1f4-51c613a7421b-a57c0551bbdc625d';
+  const iocOrder = () => ({
+    id: liveOrderId, text: iocText, venue: 'BINANCE', side: 'SELL', orderType: 'MARKET', tif: 'IOC',
+    price: '', qty: '10', reduceOnly: false, filled: lookupMode === 'filled' ? '10' : '0',
+    average: lookupMode === 'filled' ? '6.24' : null,
+    status: lookupMode === 'filled' ? 'FILLED' : 'OPEN',
+    terminal: lookupMode === 'filled', at: now, fee: '0.01092', feeCoin: 'USDT',
+  });
+  const makeService = () => openCrossEx({
+    dir: dirPath, assertWriter() {}, holdLocks: async () => ({ release() {} }),
+    now: () => now, pause: async ms => { now += ms; },
+    market: { read: async short => ({ gate: quote('GATE', now), short: quote(short, now) }) },
+    clientFactory: () => ({
+      async account() {
+        return {
+          at: now, uid: '61719534', available: '795.63', initialMargin: '107.8', maintenanceMargin: '37.41',
+          initialMarginRate: '8.361', maintenanceMarginRate: '24.151', equity: '903.42',
+          positionVersion: 'pv-browser-1',
+          leverage: { GATE: '25', BINANCE: '20', OKX: '5' }, positions: { ...positions },
+          risks: {}, openOrders: [], openBlocked: null,
+        };
+      },
+      async history() { return { orders: [iocOrder()], trades: [] }; },
+      async lookup(intent) { return intent.text === iocText ? iocOrder() : null; },
+      async subscribe() { return () => {}; },
+      async place() { throw new Error('unexpected place'); },
+      async cancel() { throw new Error('unexpected cancel'); },
+      async setLeverage() { throw new Error('unexpected leverage'); },
+      async proveMissing() { throw new Error('unexpected proveMissing'); },
+    }),
+  });
+  let currentService;
+  const proxyService = new Proxy({}, {
+    get(_target, prop) {
+      const value = currentService[prop];
+      return typeof value === 'function' ? value.bind(currentService) : value;
+    },
+  });
+  const books = mockBooks();
+  const site = await serve(t, h => {
+    dirPath = h.dir;
+    currentService = service = makeService();
+    t.after(() => currentService.close());
+    return {
+      shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
+      moduleHttp: registerModuleHttp([crossExModule(proxyService, books).http]),
+      tradeRequests: { crossex: crossExTradeRequests(proxyService) },
+    };
+  });
+
+  // Connect account & seed exact v0.318.2 stuck ledger in SQLite
+  await currentService.command('setup', {
+    confirm: true, requestId: 'conflict-setup', bindingVersion: (await currentService.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const seedConflict = (jobId, updatedAt, ownedPositions) => {
+    currentService.close();
+    const db = new DatabaseSync(join(dirPath, 'crossex-koru.sqlite'));
+    try {
+      const raw = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get().payload));
+      raw.owned = ownedPositions;
+      raw.inBatch = true;
+      raw.pendingAt = updatedAt;
+      raw.job = {
+        id: jobId, status: 'review', message: '账户、盘口或委托暂时无法核实。请核对实际持仓和未决委托',
+        done: '0', startOwned: '175.8', batches: 1, updatedAt, validUntil: updatedAt + 86_400_000, nextAt: null,
+        stopRequested: false, pending: null, pendingHedge: null,
+        lastOrders: [{
+          id: '2245190878260000', text: 'koru-m-2dc03ace-0177-49ac-a1f4-51c613a7421b',
+          venue: 'GATE', side: 'BUY', tif: 'POC', price: '6.24', qty: '10', reduceOnly: false,
+          filled: '10', average: '6.24', status: 'FILLED', terminal: true, at: updatedAt - 1000,
+        }],
+        plan: {
+          mode: 'maker', action: 'open', short: 'BINANCE', qty: '1000', slice: '10', intervalSec: 10,
+          spreadBps: '0', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '5', dividend: '0',
+        },
+        ioc: { venue: 'BINANCE', orderType: 'MARKET', tif: 'IOC', text: iocText, price: '', qty: '10', side: 'SELL', reduceOnly: false },
+      };
+      raw.iocEvidence = {
+        pendingId: liveOrderId, pendingFill: '10', pendingUpdate: updatedAt,
+        pendingPositive: true, pendingConflict: true, pendingIdentityConflict: true,
+        pendingTrades: {
+          'trade-1': { orderId: liveOrderId, at: updatedAt, tradeId: 'trade-1', tradePrice: '6.24', filled: '0.81', positive: true },
+          'trade-2': { orderId: liveOrderId, at: updatedAt, tradeId: 'trade-2', tradePrice: '6.24', filled: '9.19', positive: true },
+        },
+        pendingAliases: [], orderEvidence: true, pendingReads: 0,
+      };
+      db.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(raw));
+    } finally { db.close(); }
+    currentService = makeService();
+  };
+
+  positions.GATE = '185.8';
+  positions.BINANCE = '-185.8';
+  seedConflict('e3db1e95-8382-4297-9519-21559c5d9ef5', now, { GATE: '185.8', BINANCE: '-175.8', OKX: '0' });
+
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
+  const refresh = async () => {
+    const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
+    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await next;
+  };
+
+  // 1. Conflicted ioc hides normal "核对订单与持仓", renders conflict guidance + resolve button + disabled handoff button
+  await page.locator('.cx-progress').getByText(/系统不会自动解除冲突或撤单/).waitFor();
+  assert.equal(await button('核对订单与持仓').count(), 0);
+  await button('核实并结清冲突委托').waitFor();
+  assert.ok(await button('核实并结清冲突委托').isEnabled());
+  await button('冲突已在外部全平交接').waitFor();
+  assert.ok(await button('冲突已在外部全平交接').isDisabled());
+  await layout(page, '1280-conflict-review');
+
+  // 2. Non-terminal 409 refusal surfaces whitelisted hint instead of bare rejection
+  await button('核实并结清冲突委托').click();
+  await confirm('确认核实并结清');
+  await page.getByText(/冲突委托尚未终态，请先到 CrossEx 确认成交或撤单。/).waitFor();
+
+  // 3. Switch lookup to terminal FILLED -> resolve-conflict settles cleanly to 已暂停 and keeps success banner after revision bump
+  lookupMode = 'filled';
+  await button('核实并结清冲突委托').click();
+  await page.getByRole('dialog').getByRole('heading', { name: '核实并结清冲突委托' }).waitFor();
+  await confirm('确认核实并结清');
+  await page.locator('.cx-progress').getByText('已暂停', { exact: true }).waitFor();
+  await page.locator('.callout-body').getByText(/已人工核实并结清冲突委托/).waitFor();
+  assert.equal(await button('核实并结清冲突委托').count(), 0);
+  await page.locator('.cx-progress').getByText('已配对 10 / 1000 股（起仓 175.8 股）').waitFor();
+
+  // 4. Unresolvable conflict with externally flattened positions after >=120s -> handoff-conflict transitions to 已停止 on 390 mobile
+  positions.GATE = '0';
+  positions.BINANCE = '0';
+  positions.OKX = '0';
+  lookupMode = 'open';
+  seedConflict('conflict-handoff-job', now, { GATE: '185.8', BINANCE: '-175.8', OKX: '0' });
+  await page.setViewportSize(mobile);
+  await refresh();
+  await button('冲突已在外部全平交接').waitFor();
+  assert.ok(await button('冲突已在外部全平交接').isDisabled());
+  now += 120_001;
+  await refresh();
+  assert.ok(await button('冲突已在外部全平交接').isEnabled());
+  await layout(page, '390-conflict-handoff');
+  await button('冲突已在外部全平交接').click();
+  await page.getByRole('dialog').getByRole('heading', { name: '冲突已在外部全平交接' }).waitFor();
+  await confirm('确认已全平并交接');
+  await page.locator('.cx-progress').getByText('已停止', { exact: true }).waitFor();
+  await page.locator('.callout-body').getByText(/已人工确认冲突委托/).waitFor();
+  await page.locator('.cx-positions-panel').getByText('空仓（0 股）').waitFor();
+  await layout(page, '390-conflict-stopped');
 });

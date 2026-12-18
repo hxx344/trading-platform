@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { ContractError } from '../src/contracts.ts';
 import { collectEvidence, evidenceRows, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
 import { digest, flat } from '../src/crossex/ledger.ts';
@@ -1369,4 +1370,375 @@ test('跨版本兼容恢复：升级前遗留的 Binance LIMIT/IOC 未决对冲�
   assert.equal(recovered.job!.done, '2');
   assert.equal(recovered.job!.ioc, null);
   assert.deepEqual(recovered.owned, { GATE: '2', BINANCE: '-2', OKX: '0' });
+});
+
+test('实盘升级解困：v0.318.2 遗留 MARKET 冲突（pendingIdentityConflict=true）自动巡检与普通核对不解除，经 resolve-conflict 两次实仓复核后结清', async t => {
+  const f = await fixture(t);
+  f.flags.supportRpi = false;
+  f.flags.placing = o => { if (o.venue === 'GATE') f.fill(o, '10', true); };
+  f.flags.iocUnknown = true;
+  await f.start({ mode: 'maker', qty: '1000', slice: '10' });
+  const initial = await f.tick();
+  assert.ok(initial.job?.ioc);
+  const jobId = initial.job!.id;
+  const iocText = initial.job!.ioc!.text;
+
+  // Rewrite SQLite ledger to exact live v0.318.2 stuck payload (e3db1e95-... shape)
+  f.service.close();
+  const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+  const liveOrderId = '2245190878260224';
+  const tradeAt = f.flags.now;
+  try {
+    const raw = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload));
+    raw.owned = { GATE: '185.8', BINANCE: '-175.8', OKX: '0' };
+    raw.inBatch = true;
+    raw.job.status = 'review';
+    raw.job.done = '0';
+    raw.job.startOwned = '175.8';
+    raw.job.batches = 1;
+    raw.job.pending = null;
+    raw.job.ioc = {
+      venue: 'BINANCE', orderType: 'MARKET', tif: 'IOC', text: iocText,
+      price: '', qty: '10', side: 'SELL', reduceOnly: false,
+    };
+    raw.iocEvidence = {
+      pendingId: liveOrderId,
+      pendingFill: '10',
+      pendingUpdate: tradeAt,
+      pendingPositive: true,
+      pendingConflict: true,
+      pendingIdentityConflict: true,
+      pendingTrades: {
+        'trade-2245190878261248': { orderId: liveOrderId, at: tradeAt, tradeId: '2245190878261248', tradePrice: '6.24', filled: '0.81', positive: true },
+        'trade-2245190878262016': { orderId: liveOrderId, at: tradeAt, tradeId: '2245190878262016', tradePrice: '6.24', filled: '9.19', positive: true },
+      },
+      pendingAliases: [],
+      orderEvidence: true,
+      pendingReads: 0,
+    };
+    db.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(raw));
+  } finally { db.close(); }
+
+  // Match real exchange state: Gate 185.8, Binance -185.8, OKX 0, and clean normalized MARKET order
+  f.a.positions = { GATE: '185.8', BINANCE: '-185.8', OKX: '0' };
+  f.a.positionVersion = 'pv-live-1';
+  const bn = f.orders.find(o => o.venue === 'BINANCE')!;
+  Object.assign(bn, {
+    id: liveOrderId, text: iocText, orderType: 'MARKET', tif: 'IOC', price: '',
+    qty: '10', filled: '10', average: '6.24', status: 'FILLED', terminal: true, at: tradeAt,
+    fee: '0.01092', feeCoin: 'USDT',
+  });
+  f.flags.iocUnknown = false;
+
+  f.restart();
+  // 1. Background tick must never silently clear pendingConflict
+  const afterTick = await f.tick();
+  assert.equal(afterTick.job!.status, 'review');
+  assert.equal(afterTick.iocConflict, true);
+  assert.ok(afterTick.job!.ioc);
+  assert.ok(afterTick.conflictHandoffAfter && afterTick.conflictHandoffAfter > afterTick.now);
+
+  // 2. Normal reconcile must still refuse conflicted order
+  await assert.rejects(f.control('reconcile'), /不符/);
+
+  // 3. Explicit resolve-conflict settles cleanly after 3s double-read + atomic executions write
+  const reqId = randomUUID();
+  const payload = {
+    requestId: reqId, confirm: true, jobId, action: 'resolve-conflict',
+    slot: 'ioc', pendingText: iocText, uid: '42', revision: afterTick.revision,
+    expectedGate: '185.8', expectedBinance: '-185.8', expectedOkx: '0', positionVersion: 'pv-live-1',
+  };
+  const receipt = await f.service.command('control', payload, 'session');
+  assert.match(receipt.message, /已人工核实并结清冲突委托/);
+
+  const settled = await f.state();
+  assert.equal(settled.job!.status, 'paused');
+  assert.equal(settled.job!.ioc, null);
+  assert.equal(Boolean(settled.iocConflict), false);
+  assert.equal(settled.job!.done, '10');
+  assert.equal(settled.job!.startOwned, '175.8');
+  assert.deepEqual(settled.owned, { GATE: '185.8', BINANCE: '-185.8', OKX: '0' });
+  assert.equal(settled.job!.lastOrders[0].id, liveOrderId);
+  assert.equal(settled.job!.lastOrders[0].price, '');
+  assert.equal(settled.job!.lastOrders[0].average, '6.24');
+
+  // Verify ledger.inBatch=false and executions table atomically received the settled order
+  const checkDb = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+  try {
+    const ledgerRow = JSON.parse(String(checkDb.prepare('SELECT payload FROM ledger').get()!.payload));
+    assert.equal(ledgerRow.inBatch, false);
+    const row = checkDb.prepare('SELECT text, jobId, payload FROM executions WHERE text=?').get(iocText) as { text: string; jobId: string; payload: string } | undefined;
+    assert.ok(row);
+    assert.equal(row.jobId, jobId);
+    const execOrder = JSON.parse(row.payload) as Order;
+    assert.equal(execOrder.id, liveOrderId);
+    assert.equal(execOrder.filled, '10');
+    assert.equal(execOrder.price, '');
+  } finally { checkDb.close(); }
+
+  // 4. Flat cmd.hash replay returns cached receipt; tampering expectedBinance rejects with request_reused (409)
+  const replayed = await f.service.command('control', payload, 'session');
+  assert.deepEqual(replayed, receipt);
+  await assert.rejects(
+    f.service.command('control', { ...payload, expectedBinance: '-175.8' }, 'session'),
+    (e: unknown) => e instanceof ContractError && e.status === 409 && e.code === 'request_reused',
+  );
+});
+
+test('resolve-conflict 失败路径全覆盖、部分成交转待补残腿与双槽先 pending 后 ioc 结清', async t => {
+  const f = await fixture(t);
+  f.flags.supportRpi = false;
+  f.flags.ioc = '4';
+  f.flags.placing = o => { if (o.venue === 'GATE') f.fill(o, '10', true); };
+  f.flags.iocUnknown = true;
+  await f.start({ mode: 'maker', qty: '10', slice: '10' });
+  const initial = await f.tick();
+  const iocText = initial.job!.ioc!.text;
+  const bn = f.orders.find(o => o.venue === 'BINANCE')!;
+
+  // Mark iocEvidence conflicted in SQLite (simulating conflict on partial fill 4/10)
+  f.service.close();
+  const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+  try {
+    const raw = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload));
+    raw.iocEvidence = {
+      pendingId: bn.id, pendingFill: '4', pendingUpdate: bn.at,
+      pendingPositive: true, pendingConflict: true, pendingIdentityConflict: true,
+      pendingTrades: {}, pendingAliases: [], orderEvidence: true, pendingReads: 0,
+    };
+    db.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(raw));
+  } finally { db.close(); }
+  f.a.positionVersion = 'pv-2';
+  f.flags.iocUnknown = false;
+  f.restart();
+
+  const cur = await f.state();
+  assert.equal(cur.iocConflict, true);
+  assert.deepEqual(f.a.positions, { GATE: '10', BINANCE: '-4', OKX: '0' });
+  const baseArgs = () => ({
+    slot: 'ioc', pendingText: iocText, uid: '42', revision: cur.revision,
+    expectedGate: '10', expectedBinance: '-4', expectedOkx: '0', positionVersion: 'pv-2',
+  });
+
+  // Failure paths:
+  // 1. Wrong text
+  await assert.rejects(f.control('resolve-conflict', { ...baseArgs(), pendingText: 'wrong-text' }), /原号不符/);
+  // 2. lookup returns null
+  f.flags.iocUnknown = true;
+  await assert.rejects(f.control('resolve-conflict', baseArgs()), /未查到该冲突委托/);
+  f.flags.iocUnknown = false;
+  // 3. lookup returns non-terminal
+  f.flags.report = o => ({ ...o, terminal: false, status: 'OPEN' });
+  await assert.rejects(f.control('resolve-conflict', baseArgs()), /尚未终态/);
+  // 4. lookup throws OrderEvidence -> mapped to 409 precondition_failed
+  f.flags.report = () => { throw new OrderEvidence(); };
+  await assert.rejects(
+    f.control('resolve-conflict', baseArgs()),
+    (e: unknown) => e instanceof ContractError && e.status === 409 && /已有委托或成交证据/.test(e.message),
+  );
+  // 5. filled < pendingFill
+  f.flags.report = o => ({ ...o, filled: '3' });
+  await assert.rejects(f.control('resolve-conflict', baseArgs()), /不符/);
+  // 6. pendingPositive && filled === '0'
+  f.flags.report = o => ({ ...o, filled: '0', average: null, status: 'CANCELLED' });
+  await assert.rejects(f.control('resolve-conflict', baseArgs()), /不符/);
+  f.flags.report = o => o;
+
+  // 7. Real positions mismatch projected (e.g. phantom extra fill on Binance)
+  f.a.positions.BINANCE = '-10';
+  await assert.rejects(f.control('resolve-conflict', { ...baseArgs(), expectedBinance: '-10' }), /预期持仓不符/);
+  f.a.positions.BINANCE = '-4';
+
+  // 8. Non-empty openOrders blocks
+  f.a.openOrders = [{ ...bn, id: 'ext-1', text: 'external', terminal: false, status: 'OPEN' }];
+  await assert.rejects(f.control('resolve-conflict', baseArgs()), /挂单/);
+  f.a.openOrders = [];
+
+  // 9. positionVersion changed blocks
+  await assert.rejects(f.control('resolve-conflict', { ...baseArgs(), positionVersion: 'pv-stale' }), /持仓身份已变化/);
+
+  // 10. Position drifts mid-3s wait
+  let reads = 0;
+  f.flags.onAccount = () => {
+    reads++;
+    if (reads === 2) f.a.positions.BINANCE = '-5';
+  };
+  await assert.rejects(f.control('resolve-conflict', baseArgs()), /实仓与确认持仓不符/);
+  f.flags.onAccount = () => {};
+  f.a.positions.BINANCE = '-4';
+
+  // 11. 2nd read interval < 3000ms blocks
+  reads = 0;
+  f.flags.onAccount = () => {
+    reads++;
+    if (reads === 2) f.flags.now -= 1000;
+  };
+  await assert.rejects(f.control('resolve-conflict', baseArgs()), /间隔不足/);
+  f.flags.onAccount = () => {};
+  f.flags.now += 1000;
+
+  // 12. Valid partial-fill resolve settles ioc into review + pendingHedge (gateFilled: '6')
+  const latestState = await f.state();
+  await f.control('resolve-conflict', { ...baseArgs(), revision: latestState.revision });
+  const partial = await f.state();
+  assert.equal(partial.job!.ioc, null);
+  assert.equal(Boolean(partial.iocConflict), false);
+  assert.equal(partial.job!.status, 'review');
+  assert.equal(partial.job!.done, '4');
+  assert.deepEqual(partial.owned, { GATE: '10', BINANCE: '-4', OKX: '0' });
+  assert.equal(partial.job!.pendingHedge?.gateFilled, '6');
+  assert.equal(partial.job!.pendingHedge?.hedgedQty, '0');
+
+  // Dual-slot sequential resolution: both pending and ioc conflicted -> pending MUST settle before ioc
+  const f2 = await fixture(t);
+  f2.flags.supportRpi = false;
+  f2.flags.placing = o => { if (o.venue === 'GATE') f2.fill(o, '4', false); };
+  f2.flags.ackOnly = f2.flags.iocUnknown = true;
+  await f2.start({ mode: 'maker', qty: '10', slice: '10' });
+  const bothStuck = await f2.tick();
+  assert.ok(bothStuck.job!.pending && bothStuck.job!.ioc);
+  const gateOrd = f2.orders.find(o => o.venue === 'GATE')!;
+  const bnOrd = f2.orders.find(o => o.venue === 'BINANCE')!;
+  // Finalize Gate maker at 10 (total 10, delta +6 from makerFilled=4) and Binance IOC at 4
+  f2.fill(gateOrd, '10', true);
+  f2.service.close();
+  const db2 = new DatabaseSync(join(f2.dir, 'crossex-koru.sqlite'));
+  try {
+    const raw = JSON.parse(String(db2.prepare('SELECT payload FROM ledger').get()!.payload));
+    raw.pendingId = gateOrd.id;
+    raw.pendingFill = '4';
+    raw.pendingPositive = true;
+    raw.pendingConflict = true;
+    raw.pendingIdentityConflict = true;
+    raw.iocEvidence = {
+      pendingId: bnOrd.id, pendingFill: '4', pendingUpdate: bnOrd.at,
+      pendingPositive: true, pendingConflict: true, pendingIdentityConflict: true,
+      pendingTrades: {}, pendingAliases: [], orderEvidence: true, pendingReads: 0,
+    };
+    db2.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(raw));
+  } finally { db2.close(); }
+  f2.flags.ackOnly = f2.flags.iocUnknown = false;
+  f2.restart();
+
+  const sBoth = await f2.state();
+  assert.equal(sBoth.pendingConflict, true);
+  assert.equal(sBoth.iocConflict, true);
+  // Trying ioc first must fail
+  await assert.rejects(f2.control('resolve-conflict', {
+    slot: 'ioc', pendingText: bnOrd.text, uid: '42', revision: sBoth.revision,
+    expectedGate: '10', expectedBinance: '-4', expectedOkx: '0',
+  }), /先核清 Gate 挂单/);
+
+  // Resolving pending first succeeds (Binance -4 lies within [0, -4])
+  await f2.control('resolve-conflict', {
+    slot: 'pending', pendingText: gateOrd.text, uid: '42', revision: sBoth.revision,
+    expectedGate: '10', expectedBinance: '-4', expectedOkx: '0',
+  });
+  const afterGate = await f2.state();
+  assert.equal(afterGate.job!.pending, null);
+  assert.ok(afterGate.job!.ioc);
+  assert.equal(afterGate.job!.status, 'review');
+  assert.deepEqual(afterGate.owned, { GATE: '10', BINANCE: '0', OKX: '0' });
+
+  // Now resolving ioc succeeds with strict 3-venue equality and leaves 6-share residual
+  await f2.control('resolve-conflict', {
+    slot: 'ioc', pendingText: bnOrd.text, uid: '42', revision: afterGate.revision,
+    expectedGate: '10', expectedBinance: '-4', expectedOkx: '0',
+  });
+  const afterBoth = await f2.state();
+  assert.equal(afterBoth.job!.ioc, null);
+  assert.equal(afterBoth.job!.status, 'review');
+  assert.deepEqual(afterBoth.owned, { GATE: '10', BINANCE: '-4', OKX: '0' });
+  assert.equal(afterBoth.job!.done, '4');
+  assert.equal(afterBoth.job!.pendingHedge?.gateFilled, '6');
+});
+
+test('handoff-conflict 须全部未决冲突、满 120 秒且两次 3 秒空仓无挂单，永久停止并不伪造委托成交记录', async t => {
+  const f = await fixture(t);
+  f.flags.supportRpi = false;
+  f.flags.placing = o => { if (o.venue === 'GATE') f.fill(o, '10', true); };
+  f.flags.iocUnknown = true;
+  await f.start({ mode: 'maker', qty: '10', slice: '10' });
+  const initial = await f.tick();
+  const iocText = initial.job!.ioc!.text;
+  const bn = f.orders.find(o => o.venue === 'BINANCE')!;
+
+  f.service.close();
+  const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+  try {
+    const raw = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload));
+    raw.iocEvidence = {
+      pendingId: bn.id, pendingFill: '10', pendingUpdate: f.flags.now,
+      pendingPositive: true, pendingConflict: true, pendingIdentityConflict: true,
+      pendingTrades: {}, pendingAliases: [], orderEvidence: true, pendingReads: 0,
+    };
+    db.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(raw));
+  } finally { db.close(); }
+  f.restart();
+
+  const before = await f.state();
+  const beforeLastOrdersLen = before.job!.lastOrders.length;
+  assert.ok(before.conflictHandoffAfter);
+
+  // 1. Before 120s cooldown -> rejected
+  await assert.rejects(f.control('handoff-conflict', { uid: '42', revision: before.revision, iocText }), /120 秒/);
+
+  // 2. After 120s but still non-flat -> rejected
+  f.flags.now = before.conflictHandoffAfter! + 1000;
+  await assert.rejects(f.control('handoff-conflict', { uid: '42', revision: before.revision, iocText }), /全部平仓/);
+
+  // 3. Flattened externally, but openOrders non-empty -> rejected
+  f.a.positions = flat();
+  f.a.openOrders = [{ ...bn, id: 'ext-2', text: 'ext', terminal: false, status: 'OPEN' }];
+  await assert.rejects(f.control('handoff-conflict', { uid: '42', revision: before.revision, iocText }), /挂单/);
+  f.a.openOrders = [];
+
+  // 4. Wrong iocText or unexpected pendingText -> rejected
+  await assert.rejects(f.control('handoff-conflict', { uid: '42', revision: before.revision, iocText: 'wrong' }), /原号不符/);
+  await assert.rejects(f.control('handoff-conflict', { uid: '42', revision: before.revision, iocText, pendingText: 'extra' }), /原号不符/);
+
+  // 5. After 120s + flat + 0 openOrders -> succeeds after 3s double-read, permanently stops, writes NO fake order
+  const res = await f.control('handoff-conflict', { uid: '42', revision: before.revision, iocText });
+  assert.match(res.message, /外部全平并交接/);
+  const done = await f.state();
+  assert.equal(done.job!.status, 'stopped');
+  assert.equal(done.job!.stopRequested, true);
+  assert.equal(done.job!.pending, null);
+  assert.equal(done.job!.ioc, null);
+  assert.equal(Boolean(done.iocConflict), false);
+  assert.deepEqual(done.owned, flat());
+  assert.equal(done.job!.lastOrders.length, beforeLastOrdersLen);
+  assert.deepEqual(f.service.busy(), []);
+  const checkHandoffDb = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+  try {
+    const ledgerRow = JSON.parse(String(checkHandoffDb.prepare('SELECT payload FROM ledger').get()!.payload));
+    assert.equal(ledgerRow.inBatch, false);
+  } finally { checkHandoffDb.close(); }
+
+  // Mixed dual-slot (pending non-conflicted + ioc conflicted): conflictHandoffAfter must be null & handoff-conflict rejected
+  const fMix = await fixture(t);
+  fMix.flags.supportRpi = false;
+  fMix.flags.placing = o => { if (o.venue === 'GATE') fMix.fill(o, '4', false); };
+  fMix.flags.ackOnly = fMix.flags.iocUnknown = true;
+  await fMix.start({ mode: 'maker', qty: '10', slice: '10' });
+  await fMix.tick();
+  fMix.service.close();
+  const dbMix = new DatabaseSync(join(fMix.dir, 'crossex-koru.sqlite'));
+  try {
+    const raw = JSON.parse(String(dbMix.prepare('SELECT payload FROM ledger').get()!.payload));
+    raw.iocEvidence = {
+      pendingId: 'bn-mix', pendingFill: '4', pendingUpdate: fMix.flags.now,
+      pendingPositive: true, pendingConflict: true, pendingIdentityConflict: true,
+      pendingTrades: {}, pendingAliases: [], orderEvidence: true, pendingReads: 0,
+    };
+    dbMix.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(raw));
+  } finally { dbMix.close(); }
+  fMix.restart();
+  fMix.flags.now += 200_000;
+  fMix.a.positions = flat();
+  const mixState = await fMix.state();
+  assert.equal(mixState.conflictHandoffAfter, null);
+  await assert.rejects(fMix.control('handoff-conflict', {
+    uid: '42', revision: mixState.revision, pendingText: mixState.job!.pending!.text, iocText: mixState.job!.ioc!.text,
+  }), /全部未决委托均处于冲突态/);
 });

@@ -5,7 +5,7 @@ import { holdAccountLocks } from '../live/setup.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import { createClient, OrderRejected } from './client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
-import { absentAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyMissing, verifyLeverage, verifyReconcile, type Runtime } from './execution.ts';
+import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
 import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { active, D, isFlat, matched, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type Ledger } from './ledger.ts';
@@ -14,7 +14,7 @@ import { leverageCheck, priceBalance, pricePlan } from './pricing.ts';
 import { matchesMaker, recoverMaker } from './rpi.ts';
 import { connectMaker } from './maker-state.ts';
 import { isFokMode, isMakerMode, isMakerTif } from './types.ts';
-import type { Account, BalancePreview, Credentials, Intent, Preview, Receipt, ShortVenue, State, Venue } from './types.ts';
+import type { Account, BalancePreview, Credentials, Intent, Order, Preview, Receipt, ShortVenue, State, Venue } from './types.ts';
 
 const fingerprint = ({ key, secret }: Credentials) => digest(JSON.stringify([key, secret]));
 const sessionScope = (subject: string) => digest('crossex:page:' + subject);
@@ -68,6 +68,7 @@ export interface CrossExLocalSnapshot {
   readonly leverageBlocked: string | null;
   readonly pendingLeverage: State['pendingLeverage'];
   readonly absentAfter: number | null;
+  readonly conflictHandoffAfter?: number | null;
   readonly pendingId: string | null;
   readonly pendingFill: string;
   readonly pendingPositive: boolean;
@@ -300,6 +301,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     return {
       sessionScope: sessionScope(subject), revision: book.revision,
       bindingVersion, leverageBlocked, pendingLeverage: s.leverage, absentAfter: blocked() ? null : absentAfter(s),
+      conflictHandoffAfter: blocked() ? null : conflictHandoffAfter(s),
       pendingId: evidence.pendingId, pendingFill: evidence.pendingFill,
       pendingPositive: evidence.pendingPositive, pendingConflict: evidence.pendingConflict,
       iocId: book.iocEvidence?.pendingId, iocFill: book.iocEvidence?.pendingFill,
@@ -445,10 +447,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const action = operation === 'control' && (raw as { action?: unknown } | null)?.action;
     const extra = action === 'archive-missing' ? ['pendingText']
       : action === 'resume' ? ['uid', 'remaining', 'revision']
-        : action === 'resume-hedge' ? ['uid', 'residualQty', 'revision'] : [];
+        : action === 'resume-hedge' ? ['uid', 'residualQty', 'revision']
+          : action === 'resolve-conflict' ? ['slot', 'pendingText', 'uid', 'revision', 'expectedGate', 'expectedBinance', 'expectedOkx']
+            : action === 'handoff-conflict' ? ['uid', 'revision'] : [];
     // Keep old, flat-only commands replayable with their original digest.
     const scope = operation === 'leverage' ? ['revision', 'expectedPosition', 'positionVersion']
-      : operation === 'settle-leverage' ? ['revision', 'positionVersion'] : [];
+      : operation === 'settle-leverage' ? ['revision', 'positionVersion']
+        : action === 'resolve-conflict' ? ['positionVersion']
+          : action === 'handoff-conflict' ? ['pendingText', 'iocText'] : [];
     const mode = operation === 'start' || action === 'resume' || action === 'resume-hedge' ? ['mode'] : [];
     const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', ...scope, ...mode]);
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
@@ -477,9 +483,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     commanding = cmd;
     let accepted: Receipt | undefined;
     let alreadyRecorded = false;
-    const accept = (receipt: Receipt, change: (s: Ledger) => void) => {
+    const accept = (receipt: Receipt, change: (s: Ledger) => void, order?: Order) => {
       assertActive();
-      book.update(change, { ...cmd, at: now(), receipt, rejection: null });
+      book.update(change, { ...cmd, at: now(), receipt, rejection: null }, order);
       accepted = receipt;
       wake();
       return receipt;
@@ -524,6 +530,22 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           await acquireRecoveryLock();
           const change = await verifyReconcile(runtime);
           const receipt = accept({ message: '已核对持仓与委托', jobId: job.id }, change);
+          automaticCheck = false;
+          return receipt;
+        }
+        if (action === 'resolve-conflict') {
+          if (working || job.status === 'running') throw conflict('请先暂停，等待当前批次完成');
+          await acquireRecoveryLock();
+          const { change, message, order } = await verifyResolveConflict(runtime, body);
+          const receipt = await reads.settle(order.text, () => accept({ message, jobId: job.id }, change, order));
+          automaticCheck = false;
+          return receipt;
+        }
+        if (action === 'handoff-conflict') {
+          if (working || job.status === 'running') throw conflict('请先暂停，等待当前批次完成');
+          await acquireRecoveryLock();
+          const { change, message } = await verifyHandoffConflict(runtime, body);
+          const receipt = await reads.settleJob(job.id, () => accept({ message, jobId: job.id }, change));
           automaticCheck = false;
           return receipt;
         }
@@ -958,6 +980,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       leverageBlocked,
       pendingLeverage: s.leverage,
       absentAfter: isBlocked ? null : absentAfter(s),
+      conflictHandoffAfter: isBlocked ? null : conflictHandoffAfter(s),
       pendingId: evidence.pendingId,
       pendingFill: evidence.pendingFill,
       pendingPositive: evidence.pendingPositive,

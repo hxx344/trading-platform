@@ -118,6 +118,7 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
       requestedAt: snap.pendingLeverage.requestedAt,
     },
     absentAfter: snap.absentAfter,
+    ...(snap.conflictHandoffAfter !== undefined ? { conflictHandoffAfter: snap.conflictHandoffAfter } : {}),
     pendingId: snap.pendingId,
     pendingFill: snap.pendingFill,
     pendingPositive: snap.pendingPositive,

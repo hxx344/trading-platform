@@ -266,24 +266,50 @@ export function privateReads(book: Book) {
       closing = false;
     }
   }
-  return { begin, settle };
+  async function settleJob<T>(jobId: string, commit: () => T): Promise<T> {
+    const { job } = book.state;
+    if (closing || !job || job.id !== jobId) throw conflict('任务已变化，请刷新');
+    closing = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const pending = [...active].filter(([, read]) => read.jobId === jobId).map(([wait]) => wait);
+      if (pending.length) await Promise.race([
+        Promise.all(pending),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(conflict('私有读取尚未结束，保留未决委托')), 6000);
+        }),
+      ]);
+      if (book.blocked || book.evidence.pendingReads || book.iocEvidence?.pendingReads || book.state.job?.id !== jobId) {
+        throw conflict('未决委托或账本已变化，请重新核对');
+      }
+      return commit();
+    } finally {
+      clearTimeout(timer);
+      closing = false;
+    }
+  }
+  return { begin, settle, settleJob };
 }
 
-export function validateReport(book: Book, order: Order, slot: Slot = 'pending') {
+export function validateReport(book: Book, order: Order, slot: Slot = 'pending', opts?: { allowConflict?: boolean }) {
   const current = evidence(book, slot), intent = book.state.job?.[slot];
+  const allowConflict = Boolean(opts?.allowConflict);
   const market = isMarketOrder(intent);
   const priceOk = !intent ? false : market
-    ? intent.price === '' && (order.price === '' || order.price === '0'
-      || (order.filled !== '0' && order.average !== null && /^\d+(?:\.\d+)?$/.test(order.price) && new D(order.price).eq(order.average)))
+    ? intent.price === '' && (order.price === '' || (/^\d{1,30}(?:\.\d{1,36})?$/.test(order.price) && new D(order.price).gte(0)))
     : order.price !== '' && intent.price !== '' && new D(order.price).eq(intent.price);
-  if (!intent || !current || book.blocked || current.pendingConflict || order.text !== intent.text || order.venue !== intent.venue
+  const timeOk = Boolean(current) && Number.isSafeInteger(order.at) && (
+    order.at >= current!.pendingUpdate ||
+    (allowConflict && order.status === 'FILLED' && Boolean(intent) && new D(order.filled).eq(intent!.qty))
+  );
+  if (!intent || !current || book.blocked || (!allowConflict && current.pendingConflict) || order.text !== intent.text || order.venue !== intent.venue
     || (order.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT')
     || (order.tif ?? 'FOK') !== (intent.tif ?? 'FOK')
     || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly
     || !new D(order.qty).eq(intent.qty) || !priceOk
     || !new D(order.filled).gte(current.pendingFill) || new D(order.filled).gt(intent.qty)
     || (current.pendingPositive && !new D(order.filled).gt(0))
-    || !Number.isSafeInteger(order.at) || order.at < current.pendingUpdate || current.pendingId !== order.id) {
+    || !timeOk || current.pendingId !== order.id) {
     throw conflict('委托身份、数量或回执与本地记录不符，请人工核对');
   }
 }

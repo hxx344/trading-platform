@@ -6,7 +6,7 @@ import { rememberEvidence, validateReport, watchEvidence, type privateReads } fr
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
-import { executeMaker, recoverMaker } from './rpi.ts';
+import { applyMakerTerminalDraft, executeMaker, makerGap, recoverMaker, requireIntent } from './rpi.ts';
 import type { MakerLink } from './maker-state.ts';
 import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, Intent, Job, Order, PendingHedge, Venue } from './types.ts';
@@ -96,74 +96,76 @@ export function inferPendingHedge(state: Ledger, now: number): PendingHedge | nu
   };
 }
 
-function recordTerminal(book: Book, order: Order, now: number) {
-  book.update(s => {
-    const job = s.job!;
-    const filled = new D(order.filled);
-    s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? filled : filled.neg()).toFixed();
-    job.pending = null;
-    Object.assign(s, emptyEvidence());
-    s.pendingAt = null;
-    job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
-    job.updatedAt = now;
-    const isBalanceReduce = BALANCE_REDUCE.test(order.text);
-    const isBalanceHedge = BALANCE_HEDGE.test(order.text);
-    if (isBalanceReduce || isBalanceHedge) {
-      if (filled.gt(0)) {
-        const advancesOpen = job.plan.action === 'open' && isBalanceHedge && order.venue === job.plan.short;
-        const advancesClose = job.plan.action === 'close' && isBalanceReduce && order.venue === job.plan.short;
-        if (advancesOpen || advancesClose) {
-          const nextDone = filled.plus(job.done);
-          if (nextDone.lte(job.plan.qty)) job.done = nextDone.toFixed();
-          if (job.pendingHedge) {
-            const nextHedged = new D(job.pendingHedge.hedgedQty).plus(filled);
-            job.pendingHedge.hedgedQty = nextHedged.toFixed();
-            if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(s.owned, job.plan.short)) {
-              if (isFokMode(job.plan.mode)) job.batches++;
-            }
-          }
-        } else if (job.pendingHedge) {
-          const nextGate = D.max(0, new D(job.pendingHedge.gateFilled).minus(filled));
-          job.pendingHedge.gateFilled = nextGate.toFixed();
-        }
-        if (matched(s.owned, job.plan.short)) job.pendingHedge = null;
-      }
-      return;
-    }
-    if (order.venue === 'GATE') {
-      if (filled.gt(0) && filled.eq(order.qty) && order.average !== null && new D(order.average).gt(0)) {
-        const batchId = order.text.match(DUAL_FOK_FIRST)?.[1] ?? randomUUID();
-        job.pendingHedge = {
-          batchId,
-          gateFilled: order.filled,
-          gateAvgPrice: order.average,
-          hedgedQty: '0',
-          startedAt: now,
-          attempts: 0,
-          consecutiveRejects: 0,
-        };
-      }
-      return;
-    }
+function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
+  const job = s.job!;
+  const filled = new D(order.filled);
+  s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? filled : filled.neg()).toFixed();
+  job.pending = null;
+  Object.assign(s, emptyEvidence());
+  s.pendingAt = null;
+  job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
+  job.updatedAt = now;
+  const isBalanceReduce = BALANCE_REDUCE.test(order.text);
+  const isBalanceHedge = BALANCE_HEDGE.test(order.text);
+  if (isBalanceReduce || isBalanceHedge) {
     if (filled.gt(0)) {
-      job.done = filled.plus(job.done).toFixed();
-      if (job.pendingHedge) {
-        const nextHedged = new D(job.pendingHedge.hedgedQty).plus(filled);
-        job.pendingHedge.hedgedQty = nextHedged.toFixed();
-        job.pendingHedge.attempts++;
-        job.pendingHedge.consecutiveRejects = 0;
-        if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(s.owned, job.plan.short)) {
-          job.pendingHedge = null;
-          if (isFokMode(job.plan.mode)) job.batches++;
-        } else {
-          job.pendingHedge.lastKind = 'partial';
-          job.pendingHedge.lastReason = '已补对冲 ' + nextHedged.toFixed() + ' / ' + job.pendingHedge.gateFilled + ' 股，继续等待剩余对冲';
+      const advancesOpen = job.plan.action === 'open' && isBalanceHedge && order.venue === job.plan.short;
+      const advancesClose = job.plan.action === 'close' && isBalanceReduce && order.venue === job.plan.short;
+      if (advancesOpen || advancesClose) {
+        const nextDone = filled.plus(job.done);
+        if (nextDone.lte(job.plan.qty)) job.done = nextDone.toFixed();
+        if (job.pendingHedge) {
+          const nextHedged = new D(job.pendingHedge.hedgedQty).plus(filled);
+          job.pendingHedge.hedgedQty = nextHedged.toFixed();
+          if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(s.owned, job.plan.short)) {
+            if (isFokMode(job.plan.mode)) job.batches++;
+          }
         }
-      } else {
-        job.batches++;
+      } else if (job.pendingHedge) {
+        const nextGate = D.max(0, new D(job.pendingHedge.gateFilled).minus(filled));
+        job.pendingHedge.gateFilled = nextGate.toFixed();
       }
+      if (matched(s.owned, job.plan.short)) job.pendingHedge = null;
     }
-  }, undefined, order);
+    return;
+  }
+  if (order.venue === 'GATE') {
+    if (filled.gt(0) && filled.eq(order.qty) && order.average !== null && new D(order.average).gt(0)) {
+      const batchId = order.text.match(DUAL_FOK_FIRST)?.[1] ?? randomUUID();
+      job.pendingHedge = {
+        batchId,
+        gateFilled: order.filled,
+        gateAvgPrice: order.average,
+        hedgedQty: '0',
+        startedAt: now,
+        attempts: 0,
+        consecutiveRejects: 0,
+      };
+    }
+    return;
+  }
+  if (filled.gt(0)) {
+    job.done = filled.plus(job.done).toFixed();
+    if (job.pendingHedge) {
+      const nextHedged = new D(job.pendingHedge.hedgedQty).plus(filled);
+      job.pendingHedge.hedgedQty = nextHedged.toFixed();
+      job.pendingHedge.attempts++;
+      job.pendingHedge.consecutiveRejects = 0;
+      if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(s.owned, job.plan.short)) {
+        job.pendingHedge = null;
+        if (isFokMode(job.plan.mode)) job.batches++;
+      } else {
+        job.pendingHedge.lastKind = 'partial';
+        job.pendingHedge.lastReason = '已补对冲 ' + nextHedged.toFixed() + ' / ' + job.pendingHedge.gateFilled + ' 股，继续等待剩余对冲';
+      }
+    } else {
+      job.batches++;
+    }
+  }
+}
+
+function recordTerminal(book: Book, order: Order, now: number) {
+  book.update(s => applyFokTerminalDraft(s, order, now), undefined, order);
 }
 
 // Both the normal flow and a restart use this same one-way settlement. Never resubmit on a missing answer.
@@ -273,6 +275,205 @@ export function absentAfter(state: Ledger) {
   return state.job?.status === 'review' && !state.job.ioc && state.inBatch && pending && isJobFok(state.job.plan.mode, pending) &&
     !state.pendingId && state.pendingFill === '0' && state.orderEvidence === false &&
     at !== null && Number.isSafeInteger(at) ? at + SETTLEMENT_DELAY : null;
+}
+
+export function conflictHandoffAfter(state: Ledger): number | null {
+  const job = state.job;
+  if (!job || job.status !== 'review') return null;
+  const hasPending = Boolean(job.pending), hasIoc = Boolean(job.ioc);
+  if (!hasPending && !hasIoc) return null;
+  if (hasPending && !state.pendingConflict) return null;
+  if (hasIoc && !state.iocEvidence?.pendingConflict) return null;
+  const base = Math.max(
+    Number.isSafeInteger(job.updatedAt) ? job.updatedAt : 0,
+    state.pendingAt !== null && Number.isSafeInteger(state.pendingAt) ? state.pendingAt : 0,
+  );
+  return base > 0 ? base + SETTLEMENT_DELAY : null;
+}
+
+const SIGNED_DECIMAL = /^-?\d{1,30}(?:\.\d{1,36})?$/;
+function parseExpectedPosition(value: unknown): string {
+  if (typeof value !== 'string' || !SIGNED_DECIMAL.test(value)) {
+    throw conflict('确认持仓格式无效，请刷新后重新核对');
+  }
+  return new D(value).toFixed();
+}
+
+// Explicit operator resolution of a conflicted pending/ioc intent. Never auto-invoked,
+// never cancels or resubmits: requires an authoritative terminal lookup plus two fresh,
+// 3s-separated zero-open-order snapshots matching the exact post-settlement positions.
+export async function verifyResolveConflict(runtime: Runtime, input: Record<string, unknown>) {
+  const { book, now, client, pause } = runtime;
+  const { binding, job } = book.state;
+  const slot = input.slot === 'pending' || input.slot === 'ioc' ? input.slot : null;
+  if (!binding || !job || job.status !== 'review' || !slot) {
+    throw conflict('当前状态不能核实冲突委托，请刷新后重试');
+  }
+  const intent = job[slot];
+  const current = slot === 'ioc' ? book.iocEvidence : book.evidence;
+  if (!intent || !current || intent.text !== input.pendingText) {
+    throw conflict('冲突委托原号不符或已变化，请刷新核对');
+  }
+  if (!current.pendingConflict) {
+    throw conflict('该委托无冲突标记，请使用普通「核对订单与持仓」');
+  }
+  if (input.uid !== binding.uid || input.revision !== book.revision) {
+    throw conflict('账户或任务状态已变化，请刷新后重新确认');
+  }
+  if (input.positionVersion !== undefined && typeof input.positionVersion !== 'string') {
+    throw conflict('持仓身份格式无效，请刷新后重新确认');
+  }
+  const expected: Record<Venue, string> = {
+    GATE: parseExpectedPosition(input.expectedGate),
+    BINANCE: parseExpectedPosition(input.expectedBinance),
+    OKX: parseExpectedPosition(input.expectedOkx),
+  };
+  const makerSlot = slot === 'ioc' || (isMakerMode(job.plan.mode) && isMakerTif(intent.tif));
+  if (slot === 'ioc') {
+    if (job.pending) throw conflict('请先核清 Gate 挂单，再结清对冲冲突');
+    requireIntent(job, 'ioc', intent);
+  } else if (makerSlot) {
+    requireIntent(job, 'pending', intent);
+  } else if (!isJobFok(job.plan.mode, intent)) {
+    throw conflict('执行模式与在途委托不符，请人工核对');
+  }
+  const api = client();
+  const watch = watchEvidence(book, slot)!;
+  const order = await api.lookup(intent, current.pendingId, watch);
+  if (!order) throw conflict('未查到该冲突委托，请核对原号或在外部全平后交接');
+  rememberEvidence(watch, [order]);
+  if (!order.terminal) throw conflict('冲突委托尚未终态，请先到 CrossEx 确认成交或撤单');
+  validateReport(book, order, slot, { allowConflict: true });
+  const delta = makerSlot && slot === 'pending'
+    ? new D(order.filled).minus(job.makerFilled ?? '0')
+    : new D(order.filled);
+  if (delta.lt(0) || (slot === 'ioc' && delta.gt(makerGap(book.state)))) {
+    throw conflict('成交回退或对冲量超出未配对数量');
+  }
+  const projected: Record<Venue, string> = { ...book.state.owned };
+  projected[order.venue] = new D(projected[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
+  const otherIoc = slot === 'pending' ? book.state.job?.ioc ?? null : null;
+  const positionsExplainable = (actual: Record<Venue, string>) => {
+    if (!otherIoc) return samePositions(actual, projected);
+    return venues.every(v => {
+      if (v !== otherIoc.venue) return new D(actual[v]).eq(projected[v]);
+      const end = new D(projected[v]).plus(otherIoc.side === 'BUY' ? otherIoc.qty : new D(otherIoc.qty).neg());
+      return new D(actual[v]).gte(D.min(projected[v], end)) && new D(actual[v]).lte(D.max(projected[v], end));
+    });
+  };
+  const settledRevision = book.revision;
+  const verifyAccount = async () => {
+    const account = await api.account(watch);
+    if (account.uid === binding.uid) rememberEvidence(watch, account.openOrders);
+    requireCurrent(account, now());
+    if (account.uid !== binding.uid) throw conflict('账户身份不符');
+    if (book.revision !== settledRevision) throw conflict('核实期间委托或账本已变化，请重新核对');
+    if (account.positionVersion !== input.positionVersion) throw conflict('持仓身份已变化，请刷新后重新核实');
+    if (!samePositions(account.positions, expected)) throw conflict('实仓与确认持仓不符，请刷新后重新核对');
+    if (!positionsExplainable(account.positions)) {
+      throw conflict('实仓与该终态委托结清后的预期持仓不符，不能按终态结清，请核对或在外部全平后交接');
+    }
+    return account.at;
+  };
+  const first = await verifyAccount();
+  await pause(3000);
+  const second = await verifyAccount();
+  if (second - first < 3000) throw conflict('两次实仓回读间隔不足');
+  const message = '已人工核实并结清冲突委托 ' + intent.text + '（成交 ' + order.filled + ' / ' + order.qty + ' 股），两次实仓复核 ' + first + ' / ' + second;
+  return {
+    order,
+    message,
+    change(s: Ledger) {
+      const at = now();
+      if (!(second <= at && at - second < 6000)) throw conflict('结清前第二次实仓读数已过期，请重新核对');
+      const ev = slot === 'ioc' ? s.iocEvidence : s;
+      if (book.revision !== settledRevision || book.blocked || s.binding?.uid !== binding.uid ||
+          s.job?.id !== job.id || s.job.status !== 'review' || s.job[slot]?.text !== intent.text ||
+          !ev?.pendingConflict) {
+        throw conflict('核实期间委托或账本已变化，请重新核对');
+      }
+      validateReport(book, order, slot, { allowConflict: true });
+      if (makerSlot) applyMakerTerminalDraft(s, slot, order, at, message);
+      else applyFokTerminalDraft(s, order, at);
+      if (!s.job!.pending && !s.job!.ioc) {
+        if (matched(s.owned, s.job!.plan.short)) {
+          s.inBatch = false;
+          s.job!.pendingHedge = null;
+          transition(s, postMatchedStatus(s.job!, s.owned), message, at);
+        } else {
+          s.inBatch = true;
+          const inferred = inferPendingHedge(s, at);
+          if (inferred) s.job!.pendingHedge = inferred;
+          transition(s, 'review', message + '。存在未配平残腿，可使用一键平衡、继续等价差补对冲或外部全平交接', at);
+        }
+      } else {
+        s.inBatch = true;
+        transition(s, 'review', message + '。仍有另一在途委托待核对', at);
+      }
+    },
+  };
+}
+
+// Last-resort escape when every unsettled order is conflicted and cannot be settled by an
+// authoritative terminal lookup. Never fabricates an order or zero fill (L039): requires
+// 120s cooldown plus two 3s-separated flat zero-open-order reads, then permanently stops.
+export async function verifyHandoffConflict(runtime: Runtime, input: Record<string, unknown>) {
+  const { book, now, client, pause } = runtime;
+  const { binding, job } = book.state;
+  const after = conflictHandoffAfter(book.state);
+  if (!binding || !job || after === null) {
+    throw conflict('仅可在全部未决委托均处于冲突态时执行冲突交接');
+  }
+  if (input.uid !== binding.uid || input.revision !== book.revision) {
+    throw conflict('账户或任务状态已变化，请刷新后重新确认');
+  }
+  const wantPending = job.pending?.text;
+  const wantIoc = job.ioc?.text;
+  if (input.pendingText !== wantPending || input.iocText !== wantIoc) {
+    throw conflict('冲突委托原号不符或已变化，请刷新核对');
+  }
+  if (now() < after) {
+    throw conflict('尚未过 120 秒冲突观察等待期，请稍后再交接');
+  }
+  const expectedRevision = book.revision;
+  const api = client();
+  const flatRead = async () => {
+    const snapshot = await api.account();
+    requireCurrent(snapshot, now());
+    if (snapshot.uid !== binding.uid) throw conflict('账户身份不符');
+    if (book.revision !== expectedRevision) throw conflict('核实期间委托或账本已变化，请重新核对');
+    if (snapshot.at < after) throw conflict('空仓现场早于 120 秒等待期结束时间，请刷新后重试');
+    if (!isFlat(snapshot.positions)) throw conflict('尚未核实三个合约全部平仓');
+    return snapshot.at;
+  };
+  const first = await flatRead();
+  await pause(3000);
+  const second = await flatRead();
+  if (second - first < 3000) throw conflict('两次空仓现场间隔不足');
+  const texts = [wantPending, wantIoc].filter((t): t is string => Boolean(t)).join(' / ');
+  const message = '已人工确认冲突委托（' + texts + '）外部全平并交接，两次空仓复核 ' + first + ' / ' + second;
+  return {
+    message,
+    change(s: Ledger) {
+      const at = now();
+      if (!(second <= at && at - second < 6000)) throw conflict('交接前第二次空仓读数已过期，请重新核对');
+      if (book.revision !== expectedRevision || book.blocked || s.binding?.uid !== binding.uid ||
+          s.job?.id !== job.id || conflictHandoffAfter(s) !== after ||
+          s.job.pending?.text !== wantPending || s.job.ioc?.text !== wantIoc || at < after) {
+        throw conflict('交接前状态或冲突证据已变化，请重新核对');
+      }
+      s.job.pending = null;
+      s.job.ioc = null;
+      s.job.pendingHedge = null;
+      s.job.stopRequested = true;
+      Object.assign(s, emptyEvidence());
+      delete s.iocEvidence;
+      s.pendingAt = null;
+      s.inBatch = false;
+      s.owned = flat();
+      transition(s, 'stopped', message, at);
+    },
+  };
 }
 
 // The explicit archive path is unavailable if ANY previous lookup saw a live order,

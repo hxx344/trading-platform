@@ -3176,3 +3176,76 @@ test('CrossEx R3 复核回归：L205 配额不泄漏、postHedge 读失败不撕
   assert.equal(staleReview.job!.status, 'review');
   assert.match(staleReview.job!.message, /连续多次盘口不可用/);
 });
+
+test('CrossEx 双 FOK 冲突解困：异号实仓偏差拦截 resolve-conflict、合法终态结清解锁待补残腿，外部全平满 120 秒可 handoff-conflict', async t => {
+  // 1. Dual-ID conflict where real position reflects phantom fill on another ID -> resolve-conflict rejects, handoff-conflict escapes after flattening + 120s
+  const f = await fixture(t);
+  f.flags.gateFill = '0';
+  f.flags.onPlace = async () => {
+    f.orders[0].id = '11';
+    f.orders[0].terminal = false;
+    f.orders[0].status = 'OPEN';
+    await f.read();
+    f.flags.hideHistory = true;
+    f.orders[0].id = '22';
+  };
+  await f.start();
+  await f.tick();
+  const held = await f.read();
+  assert.equal(held.pendingConflict, true);
+  assert.ok(held.job?.pending);
+  assert.ok(held.conflictHandoffAfter);
+  const text = held.job!.pending!.text;
+  const lastLen = held.job!.lastOrders.length;
+
+  // Suppose phantom order 22 actually filled 15 shares on Gate while lookup(11) says 0 fill -> projected 0 != actual 15 -> rejected!
+  f.a.positions = { GATE: '15', BINANCE: '0', OKX: '0' };
+  f.flags.lookup = o => ({ ...o, id: '11', filled: '0', average: null, status: 'CANCELLED', terminal: true, at: f.flags.now });
+  await assert.rejects(f.send('control', {
+    jobId: held.job!.id, action: 'resolve-conflict',
+    slot: 'pending', pendingText: text, uid: '42', revision: held.revision,
+    expectedGate: '15', expectedBinance: '0', expectedOkx: '0',
+  }), /预期持仓不符/);
+
+  // External flattening + 120s cooldown -> handoff-conflict permanently stops without writing fake order
+  f.a.positions = flat();
+  f.flags.now = held.conflictHandoffAfter! + 1000;
+  await f.send('control', { jobId: held.job!.id, action: 'handoff-conflict', uid: '42', revision: held.revision, pendingText: text });
+  const stopped = await f.read();
+  assert.equal(stopped.job!.status, 'stopped');
+  assert.equal(stopped.job!.pending, null);
+  assert.equal(stopped.pendingConflict, false);
+  assert.deepEqual(stopped.owned, flat());
+  assert.equal(stopped.job!.lastOrders.length, lastLen);
+
+  // 2. Dual-FOK Gate leg conflict where authoritative terminal lookup confirms 15 filled and real positions match -> resolve-conflict settles into review + pendingHedge
+  const f2 = await fixture(t);
+  f2.flags.gateFill = '15';
+  f2.flags.onPlace = async () => {
+    f2.orders[0].id = '31';
+    f2.orders[0].terminal = false;
+    f2.orders[0].status = 'OPEN';
+    await f2.read();
+    f2.flags.hideHistory = true;
+    f2.orders[0].id = '32';
+  };
+  await f2.start();
+  await f2.tick();
+  const held2 = await f2.read();
+  assert.equal(held2.pendingConflict, true);
+  const text2 = held2.job!.pending!.text;
+  f2.a.positions = { GATE: '15', BINANCE: '0', OKX: '0' };
+  f2.flags.lookup = o => ({ ...o, id: '31', filled: '15', average: '10', status: 'FILLED', terminal: true, at: f2.flags.now });
+  await f2.send('control', {
+    jobId: held2.job!.id, action: 'resolve-conflict',
+    slot: 'pending', pendingText: text2, uid: '42', revision: held2.revision,
+    expectedGate: '15', expectedBinance: '0', expectedOkx: '0',
+  });
+  const settled2 = await f2.read();
+  assert.equal(settled2.job!.pending, null);
+  assert.equal(settled2.pendingConflict, false);
+  assert.equal(settled2.job!.status, 'review');
+  assert.deepEqual(settled2.owned, { GATE: '15', BINANCE: '0', OKX: '0' });
+  assert.equal(settled2.job!.pendingHedge?.gateFilled, '15');
+  assert.equal(settled2.job!.pendingHedge?.gateAvgPrice, '10');
+});

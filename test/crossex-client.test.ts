@@ -1215,7 +1215,7 @@ test('CrossEx Binance 市价对冲委托不传 price、按原号与 MARKET 身�
     assert.equal(calls.length, 1);
   }
 
-  // parseOrder / lookup / classify / validateReport accept MARKET with blank/0/avg price and IOC/GTC/blank tif
+  // parseOrder / lookup / classify / validateReport accept MARKET with blank/0/avg/reference price (normalized to '') and IOC/GTC/blank tif
   const marketRow = {
     ...order, symbol: binance, side: 'SELL', type: 'MARKET', time_in_force: 'GTC',
     text: mktBase.text, price: '0', executed_qty: '0.1', executed_avg_price: '6.4400', state: 'FILLED',
@@ -1225,6 +1225,9 @@ test('CrossEx Binance 市价对冲委托不传 price、按原号与 MARKET 身�
     { time_in_force: 'GTC', price: '0' },
     { time_in_force: undefined, price: undefined },
     { time_in_force: 'IOC', price: '6.4400' },
+    // Live Gate CrossEx echo: exchange fills a positive reference/protection price (e.g. 6.241 vs avg 6.24)
+    { time_in_force: 'IOC', price: '6.241', executed_avg_price: '6.24' },
+    { state: 'CANCELLED', time_in_force: 'IOC', executed_qty: '0', executed_avg_price: '0', price: '6.241' },
   ]) {
     const row = { ...marketRow, ...patch };
     const { watch, seen } = tracker(ack.order_id);
@@ -1232,26 +1235,27 @@ test('CrossEx Binance 市价对冲委托不传 price、按原号与 MARKET 身�
     const found = await missingFixture({ [byId]: row, history_orders: [row] }).client.lookup(mktBase, ack.order_id, watch);
     assert.equal(found?.orderType, 'MARKET');
     assert.equal(found?.tif, 'IOC');
-    assert.equal(found?.average, '6.44');
-    assert.equal(found?.price, patch.price === '6.4400' ? '6.44' : '');
-    assert.equal(seen.some(o => o.conflict), false);
+    assert.equal(found?.average, row.executed_qty === '0' ? null : row.executed_avg_price === '6.4400' ? '6.44' : '6.24');
+    assert.equal(found?.price, '');
+    assert.equal(seen.some(o => o.conflict), false, JSON.stringify(patch));
     const stubBook = {
       blocked: false,
-      iocEvidence: { ...emptyEvidence(), pendingId: ack.order_id, pendingFill: '0.1', pendingUpdate: Number(stamp) },
+      iocEvidence: { ...emptyEvidence(), pendingId: ack.order_id, pendingFill: row.executed_qty, pendingUpdate: Number(stamp) },
       evidence: emptyEvidence(),
       state: { job: { ioc: mktBase } },
     } as unknown as Book;
     validateReport(stubBook, found!, 'ioc');
   }
 
-  // Reject LIMIT<->MARKET spoofing, disallowed tif, mismatched price, positive price on 0-fill, ADL, wrong position_side, overfill
+  // Reject LIMIT<->MARKET spoofing, disallowed tif, invalid/negative price, positive avg on 0-fill, ADL, wrong position_side, overfill
   for (const bad of [
     { type: 'LIMIT', time_in_force: 'IOC', price: '6.44' },
     { time_in_force: 'FOK' },
     { time_in_force: 'POC' },
     { time_in_force: 'RPI' },
-    { price: '6.45' },
-    { state: 'CANCELLED', executed_qty: '0', executed_avg_price: '0', price: '6.45' },
+    { price: '-6.241' },
+    { price: 'bad' },
+    { price: 6.241 as unknown as string },
     { attribute: 'ADL' },
     { position_side: 'LONG' },
     { user_id: undefined },
@@ -1264,6 +1268,17 @@ test('CrossEx Binance 市价对冲委托不传 price、按原号与 MARKET 身�
     assert.equal(seen.some(o => o.conflict), true, JSON.stringify(bad));
   }
 
+  // Zero executed_qty with positive executed_avg_price still throws OrderEvidence and records positive evidence
+  {
+    const { watch, seen } = tracker(ack.order_id);
+    watch.intent = mktBase;
+    await assert.rejects(
+      missingFixture({ [byId]: { ...marketRow, state: 'CANCELLED', executed_qty: '0', executed_avg_price: '6.24', price: '6.241' } }).client.lookup(mktBase, ack.order_id, watch),
+      OrderEvidence,
+    );
+    assert.equal(seen.some(o => o.positive), true);
+  }
+
   // MARKET row must not match a LIMIT intent
   const limitIntent: Intent = { ...mktBase, orderType: undefined, price: '6.44' };
   const limitWatch = tracker(ack.order_id);
@@ -1271,7 +1286,7 @@ test('CrossEx Binance 市价对冲委托不传 price、按原号与 MARKET 身�
   await assert.rejects(missingFixture({ [byId]: marketRow }).client.lookup(limitIntent, ack.order_id, limitWatch.watch), OrderEvidence);
   assert.equal(limitWatch.seen.some(o => o.conflict), true);
 
-  // validateReport rejects LIMIT order against MARKET intent and vice versa
+  // validateReport accepts non-negative reference price on MARKET and rejects LIMIT<->MARKET mismatch or negative/malformed price
   const parsedMarket = await missingFixture({ [byId]: marketRow }).client.lookup(mktBase, ack.order_id);
   const mkBook = (slotIntent: Intent) => ({
     blocked: false,
@@ -1279,9 +1294,11 @@ test('CrossEx Binance 市价对冲委托不传 price、按原号与 MARKET 身�
     evidence: emptyEvidence(),
     state: { job: { ioc: slotIntent } },
   }) as unknown as Book;
+  validateReport(mkBook(mktBase), { ...parsedMarket!, price: '6.241' }, 'ioc');
   assert.throws(() => validateReport(mkBook(mktBase), { ...parsedMarket!, orderType: undefined, price: '6.44' }, 'ioc'));
   assert.throws(() => validateReport(mkBook(limitIntent), parsedMarket!, 'ioc'));
-  assert.throws(() => validateReport(mkBook(mktBase), { ...parsedMarket!, price: '6.45' }, 'ioc'));
+  assert.throws(() => validateReport(mkBook(mktBase), { ...parsedMarket!, price: '-6.241' }, 'ioc'));
+  assert.throws(() => validateReport(mkBook(mktBase), { ...parsedMarket!, price: 'bad' }, 'ioc'));
 
   // MARKET history_trades / WS usertrades: adverse execution price accepted, overfill rejected with conflict+positive and no filled credit
   const tradeWatch = tracker(ack.order_id);

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, Preview, Receipt, State, Venue } from '../../../src/crossex/types.ts';
-import { isMakerMode, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
+import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
@@ -12,9 +12,10 @@ import {
 import { readAccessDenied } from '../live-resource.ts';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import {
-  balanceBarrier, canArchiveMissing, canSettleLeverage, confirmedRefusal, confirmMode, DEFAULT_DRAFT, type Draft,
-  leverageDraft, matchedBase, num, ownershipError, previewLimits, refusalHint, resumeHedgeScope, resumeScope,
-  STATE_PATH, summary, toPlan, VENUE,
+  balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage, confirmedRefusal, confirmMode,
+  conflictResolveBarrier, DEFAULT_DRAFT, type ConflictSlot, type Draft,
+  leverageDraft, matchedBase, num, ownershipError, previewLimits, refusalHint, resolveConflictTarget,
+  resumeHedgeScope, resumeScope, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
 import type { CalloutTone } from '../StateViews.tsx';
 
@@ -176,7 +177,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       if (token === revision.current && result.state !== 'cancelled') {
         // A newer ledger notice or maker task state supersedes even a delayed acceptance receipt.
         const makerChange = operation === 'start' ? isMakerMode(body.mode)
-          : operation === 'control' && isMakerMode(job?.plan.mode) && body.action !== 'reconcile';
+          : operation === 'control' && isMakerMode(job?.plan.mode) &&
+            body.action !== 'reconcile' && body.action !== 'resolve-conflict' && body.action !== 'handoff-conflict';
         setBanner({ tone: 'info', text: result.state === 'submitted' ? result.value.message : confirmedDomainTrade(result.requestId),
           untilRevisionChanges: operation === 'leverage' || operation === 'settle-leverage' || makerChange ? state?.revision : undefined });
       }
@@ -376,7 +378,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     await refresh();
   });
 
-  const control = (action: Control) => perform(async () => {
+  const control = (action: Exclude<Control, 'resolve-conflict' | 'handoff-conflict'>) => perform(async () => {
     if (!job) return;
     if (action === 'archive-missing') {
       if (unavailable || !state || !job.pending || !canArchiveMissing(state, now)) return;
@@ -444,10 +446,71 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     }
   }, action === 'pause' || action === 'stop');
 
+  const resolveConflict = (slot: ConflictSlot) => perform(async () => {
+    if (unavailable || !state || !job) return;
+    const target = resolveConflictTarget(state, serverNow(), slot);
+    if (!target) throw new Error(conflictResolveBarrier(state, serverNow(), slot) ?? '请刷新最新账户快照后再核实');
+    const label = slot === 'ioc'
+      ? VENUE[target.intent.venue] + (isMarketOrder(target.intent) ? ' 市价对冲' : ' IOC 对冲')
+      : VENUE[target.intent.venue] + ' 委托';
+    const text = [
+      'CrossEx 账户 ' + target.uid + ' · 任务 ' + job.id,
+      '冲突委托：' + label + ' ' + (target.intent.side === 'BUY' ? '买' : '卖') + ' ' + target.intent.qty + ' 股',
+      '原号 ' + target.intent.text + ' · 订单号 ' + (target.orderId ?? '待核实'),
+      '当前实仓：Gate ' + target.expectedGate + ' / Binance ' + target.expectedBinance + ' / OKX ' + target.expectedOkx + ' 股（无挂单）。',
+      '服务将按原号核查交易所终态，并间隔 3 秒做两次独立实仓复核；仅当终态回报完整且实仓与结清后预期持仓精确一致时才入账并解除冲突。不会撤单、补单或平仓。',
+    ].join('\n');
+    if (!await dialog.confirm(text, { title: '核实并结清冲突委托', confirmLabel: '确认核实并结清', tone: 'danger' })) return;
+    const current = latest.current;
+    const fresh = current.state ? resolveConflictTarget(current.state, current.serverNow(), slot) : null;
+    if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
+        current.state.job?.id !== job.id || !fresh ||
+        fresh.uid !== target.uid || fresh.revision !== target.revision ||
+        fresh.intent.text !== target.intent.text || fresh.positionVersion !== target.positionVersion ||
+        fresh.expectedGate !== target.expectedGate || fresh.expectedBinance !== target.expectedBinance ||
+        fresh.expectedOkx !== target.expectedOkx) {
+      throw new Error('账户、任务或实仓已变化，请重新核对');
+    }
+    await write('control', {
+      action: 'resolve-conflict', jobId: job.id, slot, pendingText: target.intent.text,
+      uid: target.uid, revision: target.revision,
+      expectedGate: target.expectedGate, expectedBinance: target.expectedBinance, expectedOkx: target.expectedOkx,
+      ...(target.positionVersion !== undefined ? { positionVersion: target.positionVersion } : {}),
+    });
+  });
+
+  const handoffConflict = () => perform(async () => {
+    if (unavailable || !state || !job || !account || !canHandoffConflict(state, serverNow())) return;
+    const pendingText = job.pending?.text;
+    const iocText = job.ioc?.text;
+    const uid = account.uid;
+    const rev = state.revision;
+    const texts = [pendingText, iocText].filter(Boolean).join(' / ');
+    const text = [
+      'CrossEx 账户 ' + uid + ' · 任务 ' + job.id,
+      '冲突原号：' + texts,
+      '仅在确认原委托无法按终态结清、已在 CrossEx 撤清全部挂单并将三个 KORU 合约全部平至 0 股且满 120 秒观察期后继续。',
+      '服务将间隔 3 秒做两次空仓复核，通过后清空本模块持仓归属与冲突记录并永久停止原计划。此操作不会下单，也不会伪造委托成交记录。',
+    ].join('\n');
+    if (!await dialog.confirm(text, { title: '冲突已在外部全平交接', confirmLabel: '确认已全平并交接', tone: 'danger' })) return;
+    const current = latest.current;
+    if (current.unavailable || !current.state || current.state.bindingVersion !== state.bindingVersion ||
+        current.state.job?.id !== job.id || current.state.revision !== rev ||
+        current.state.account?.uid !== uid || current.state.job.pending?.text !== pendingText ||
+        current.state.job.ioc?.text !== iocText || !canHandoffConflict(current.state, current.serverNow())) {
+      throw new Error('账户、任务或冲突状态已变化，请重新核对');
+    }
+    await write('control', {
+      action: 'handoff-conflict', jobId: job.id, uid, revision: rev,
+      ...(pendingText !== undefined ? { pendingText } : {}),
+      ...(iocText !== undefined ? { iocText } : {}),
+    });
+  });
+
   return {
     draft, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
-    state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, seal,
+    state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, resolveConflict, handoffConflict, seal,
     banner: banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision ? banner : null,
   };
 }

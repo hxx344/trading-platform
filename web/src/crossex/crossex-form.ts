@@ -42,6 +42,8 @@ const refusalHints = new Map([
   ['任务状态已变化，请重新确认继续补对冲', '任务状态已更新，请重新确认继续补对冲。'],
   ['空腿实际杠杆已变化，请先核对杠杆或改用一键平衡', '空腿杠杆已变化，请先核对杠杆或改用一键平衡。'],
   ['存在残腿，可使用一键平衡、继续等价差补对冲，或到 CrossEx 处理至空仓后交接', '存在残腿，可使用一键平衡或继续等价差补对冲。'],
+  ['委托身份、数量或回执与本地记录不符，请人工核对', '委托身份、数量或回执与本地记录不符（存在冲突标记时普通核对不会自动解除，请核实后使用「核实并结清冲突委托」或外部全平交接）。'],
+  ['CrossEx 已有委托或成交证据，不能按查无处理，请核对原委托', 'CrossEx 返回了冲突或无法匹配的委托/成交证据，不能自动结清，请到 CrossEx 核对原委托。'],
 ]);
 for (const message of [
   '账户、任务或持仓已变化，请重新确认杠杆', '请先切换到目标合约对应的空腿行情', '账户现场已过期，请重新核对',
@@ -64,6 +66,21 @@ for (const message of [
   '市价对冲终态未确认，未再次对冲', 'IOC 终态未确认，未再次对冲',
   'Gate 撤单终态未确认，请立即到 CrossEx 核对余单', '未查到原委托，禁止重发',
   '市价对冲与原挂单批次或方向不符', '执行模式与在途委托不符，请人工核对',
+  'CrossEx 返回了其他账户或委托的记录，请重新核对',
+  '请先暂停，等待当前批次完成', '账本故障尚未恢复，不能启动或变更任务', '任务已变化，请刷新', '当前状态不能执行此操作',
+  '账户身份不符', '账户身份已变化', '成交回退或对冲量超出未配对数量',
+  '委托结清核对中，请稍后刷新账户', '未决原号已变化，请重新核对', '私有读取尚未结束，保留未决委托', '未决委托或账本已变化，请重新核对',
+  '未取得本机 CrossEx 账户锁，请核查同 UID 服务后重新验证连接', '请重新核对 CrossEx 专用凭据，连接已失效',
+  'CrossEx 请求失败，请核对账户、权限与网络', 'CrossEx 读取超时或连接异常', 'CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单',
+  'CrossEx 查询失败，请检查账户与权限', 'CrossEx 未能明确核实委托状态', 'CrossEx 挂单与终态矛盾', 'CrossEx 返回数据缺失或异常，无法确认结果',
+  '请先停止计划并查清全部在途委托', '两次空仓现场间隔不足',
+  '当前状态不能核实冲突委托，请刷新后重试', '冲突委托原号不符或已变化，请刷新核对', '该委托无冲突标记，请使用普通「核对订单与持仓」',
+  '账户或任务状态已变化，请刷新后重新确认', '持仓身份格式无效，请刷新后重新确认', '确认持仓格式无效，请刷新后重新核对',
+  '请先核清 Gate 挂单，再结清对冲冲突', '未查到该冲突委托，请核对原号或在外部全平后交接', '冲突委托尚未终态，请先到 CrossEx 确认成交或撤单',
+  '核实期间委托或账本已变化，请重新核对', '持仓身份已变化，请刷新后重新核实', '实仓与确认持仓不符，请刷新后重新核对',
+  '实仓与该终态委托结清后的预期持仓不符，不能按终态结清，请核对或在外部全平后交接', '两次实仓回读间隔不足', '结清前第二次实仓读数已过期，请重新核对',
+  '仅可在全部未决委托均处于冲突态时执行冲突交接', '尚未过 120 秒冲突观察等待期，请稍后再交接',
+  '空仓现场早于 120 秒等待期结束时间，请刷新后重试', '交接前第二次空仓读数已过期，请重新核对', '交接前状态或冲突证据已变化，请重新核对',
 ]) refusalHints.set(message, message + '。');
 export function refusalHint(status: number, code: string | undefined, text: string) {
   return status === 409 && code === 'precondition_failed' ? refusalHints.get(text) : undefined;
@@ -169,6 +186,79 @@ export function canArchiveMissing(state: State, now: number) {
     now >= absentAfter && now < absentAfter - 120000 + 86400000 &&
     !!account && !state.accountError && now >= account.at && now < account.at + 6000 && account.openOrders.length === 0 &&
     (Object.keys(VENUE) as Venue[]).every(v => new Decimal(account.positions[v]).isZero());
+}
+
+export type ConflictSlot = 'pending' | 'ioc';
+export interface ResolveConflictTarget {
+  slot: ConflictSlot;
+  intent: NonNullable<Job['pending']>;
+  orderId: string | null;
+  uid: string;
+  revision: number;
+  expectedGate: string;
+  expectedBinance: string;
+  expectedOkx: string;
+  positionVersion?: string;
+}
+
+export function allUnsettledConflicted(state: State): boolean {
+  const job = state.job;
+  if (!job || job.status !== 'review') return false;
+  const hasPending = Boolean(job.pending), hasIoc = Boolean(job.ioc);
+  if (!hasPending && !hasIoc) return false;
+  return (!hasPending || state.pendingConflict) && (!hasIoc || Boolean(state.iocConflict));
+}
+
+export function conflictResolveBarrier(state: State, now: number, slot: ConflictSlot): string | null {
+  const { job, account } = state;
+  if (!job || job.status !== 'review') return '当前状态不能核实冲突委托';
+  const intent = job[slot];
+  const hasConflict = slot === 'ioc' ? Boolean(state.iocConflict) : state.pendingConflict;
+  if (!intent || !hasConflict) return '该委托无冲突标记';
+  if (slot === 'ioc' && job.pending) return '请先核清 Gate 挂单，再结清对冲冲突';
+  if (!Number.isSafeInteger(state.revision) || state.revision < 0) return '尚未核实账户和任务，请刷新';
+  if (!account?.uid || state.accountError) return '等待有效的账户快照';
+  if (!Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000) return '账户现场已过期，请刷新';
+  if (account.openOrders.length > 0) return 'KORU 仍有挂单，请先到 CrossEx 撤单后刷新';
+  return null;
+}
+
+export function resolveConflictTarget(state: State, now: number, slot: ConflictSlot): ResolveConflictTarget | null {
+  if (conflictResolveBarrier(state, now, slot)) return null;
+  const job = state.job!, account = state.account!;
+  const intent = job[slot]!;
+  return {
+    slot,
+    intent,
+    orderId: slot === 'ioc' ? (state.iocId ?? null) : state.pendingId,
+    uid: account.uid,
+    revision: state.revision,
+    expectedGate: account.positions.GATE,
+    expectedBinance: account.positions.BINANCE,
+    expectedOkx: account.positions.OKX,
+    ...(account.positionVersion !== undefined ? { positionVersion: account.positionVersion } : {}),
+  };
+}
+
+export function resolveConflictTargets(state: State, now: number): ResolveConflictTarget[] {
+  const out: ResolveConflictTarget[] = [];
+  for (const slot of ['pending', 'ioc'] as const) {
+    const target = resolveConflictTarget(state, now, slot);
+    if (target) out.push(target);
+  }
+  return out;
+}
+
+export function canHandoffConflict(state: State, now: number): boolean {
+  const { account, conflictHandoffAfter } = state;
+  if (!allUnsettledConflicted(state)) return false;
+  if (!Number.isSafeInteger(state.revision) || state.revision < 0) return false;
+  if (conflictHandoffAfter == null || !Number.isFinite(conflictHandoffAfter) || now < conflictHandoffAfter) return false;
+  if (!account?.uid || state.accountError) return false;
+  if (!Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000) return false;
+  if (account.at < conflictHandoffAfter) return false;
+  if (account.openOrders.length > 0) return false;
+  return (Object.keys(VENUE) as Venue[]).every(v => new Decimal(account.positions[v]).isZero());
 }
 
 export type ResidualSummary =

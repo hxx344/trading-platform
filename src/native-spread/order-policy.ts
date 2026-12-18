@@ -1,6 +1,6 @@
 import { nearestBarrels, quantityForBarrels } from '../barrels.ts';
 import { reject, VENUE_NAMES } from '../contracts.ts';
-import { cmp, isZero, min, mul, units } from '../decimal.ts';
+import { cmp, isMultiple, isZero, min, mul, units } from '../decimal.ts';
 import { splitExposureBatches, type PairExecutionPolicy } from '../legs/pair-policy.ts';
 import { timedOpenCap } from './timed.ts';
 
@@ -43,18 +43,25 @@ export const nativePairPolicy: PairExecutionPolicy = {
   },
   split: (legs, count) => splitExposureBatches(legs, count, legs[0].symbol.slice(0, -4), '基础币'),
   orders: {
-    async checkInstrument(job, leg, reads, hedgeQuantity) {
+    async checkInstrument(job, leg, reads, options) {
+      const hedgeQuantity = options?.hedgeQuantity;
+      const basisOnly = options?.basisOnly === true;
       const current = await reads.instrument(leg.venue, leg.symbol);
       const sameCatalog = current.catalogVersion === leg.instrument.catalogVersion;
       const gateMultiplierChanged = leg.venue === 'gate' && cmp(current.quantityStep, leg.instrument.quantityStep) !== 0;
-      if (gateMultiplierChanged || cmp(current.contractSize, leg.instrument.contractSize) !== 0 || (!hedgeQuantity && !sameCatalog)) {
+      const assetClassChanged = (current.assetClass ?? 'crypto') !== (leg.instrument.assetClass ?? 'crypto');
+      const leadStepChanged = !hedgeQuantity && !basisOnly && cmp(current.quantityStep, leg.instrument.quantityStep) !== 0;
+      if (gateMultiplierChanged || assetClassChanged || leadStepChanged || cmp(current.contractSize, leg.instrument.contractSize) !== 0) {
         reject('native_instrument', '原生合约目录规则已变化，请重新核对', 409);
       }
-      // After a lead fill, a harmless catalog revision still allows a market hedge.
-      if (hedgeQuantity && !sameCatalog) {
-        const quote = job.action === 'open' && cmp(current.minNotional, leg.instrument.minNotional) > 0
-          ? await reads.freshBook(leg.venue, leg.symbol) : leg.quote;
-        reads.checkQuantity({ ...leg, quantity: hedgeQuantity }, current, quote, job.action);
+      // Delayed Gate hedge only verifies the contract multiplier and identity used to convert the already-filled lead's contracts.
+      if (basisOnly || sameCatalog) return;
+      const quantity = hedgeQuantity ?? leg.quantity;
+      const quote = job.action === 'open' && cmp(current.minNotional, leg.instrument.minNotional) > 0
+        ? await reads.freshBook(leg.venue, leg.symbol) : leg.quote;
+      reads.checkQuantity({ ...leg, quantity }, current, quote, job.action);
+      if (!hedgeQuantity && leg.index === 0 && leg.orderType === 'market' && leg.priceBound != null && !isMultiple(leg.priceBound, current.tickSize)) {
+        reject('price_step', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 价格保护界限 ${leg.priceBound} 不是最新最小变动价位 ${current.tickSize} 的整数倍`, 409);
       }
     },
     checkLeadBudget(job, leg, notional, quote) {
@@ -73,7 +80,8 @@ export const nativePairPolicy: PairExecutionPolicy = {
       }
     },
     leadEndCode: code => code === 'native_budget' ? code
-      : ['quote_stale', 'quote_incomplete', 'quote_future', 'quote_window'].includes(code) ? 'native_quote' : undefined,
+      : ['quote_stale', 'quote_incomplete', 'quote_future', 'quote_window'].includes(code) ? 'native_quote'
+      : ['deadline', 'venue_read_failed', 'quantity_range', 'min_notional', 'price_step'].includes(code) ? 'native_pre_send' : undefined,
     hedgeWaitReason: code => ['quote_stale', 'quote_incomplete', 'quote_future'].includes(code) ? '合约最小名义额的新盘口' : undefined,
   },
 };

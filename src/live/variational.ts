@@ -1405,7 +1405,11 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         // while explicit non-tradable/swap/unlisted contract rejections still refuse before sending.
         const isKnownInvalid = error instanceof StatsRejectionError;
         if (!request.reduceOnly || isKnownInvalid) {
-          throw new VenueError('not-sent', error instanceof Error ? `Variational 委托未发送：${error.message}` : 'Variational 委托未发送：合约目录校验失败');
+          throw new VenueError(
+            'not-sent',
+            error instanceof Error ? `Variational 委托未发送：${error.message}` : 'Variational 委托未发送：合约目录校验失败',
+            !isKnownInvalid ? { reasonCode: 'pre_send_transient' } : undefined,
+          );
         }
         const cached = resolvedSpecs.get(base!);
         if (expectedAssetClass !== undefined) {
@@ -1435,7 +1439,11 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
         refuse(`数量 ${request.quantity} 不是最新步长 ${quoted.limits.quantityStep} 的整数倍`);
       }
       if (cmp(request.quantity, quoted.limits.minQuantity) < 0 || cmp(request.quantity, quoted.limits.maxQuantity) > 0) {
-        refuse(`数量须在 ${quoted.limits.minQuantity} 至 ${quoted.limits.maxQuantity} 之间`);
+        throw new VenueError(
+          'not-sent',
+          `Variational 委托未发送：数量须在 ${quoted.limits.minQuantity} 至 ${quoted.limits.maxQuantity} 之间`,
+          { reasonCode: 'pre_send_transient' },
+        );
       }
       if (request.limitPrice !== null) {
         const quotedPrice = request.side === 'buy' ? quoted.ask : quoted.bid;

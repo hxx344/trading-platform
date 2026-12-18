@@ -230,3 +230,67 @@ test('不足最小金额的尾差不追单，仍能按原阈值清仓', () => fi
   h.bybit.setBook('BTCUSDT', { bid: '98998', ask: '98999' });
   assert.equal(await order(h, 'close', '0.009'), '0');
 }));
+
+test('梯度预览期间动态上下限变化自动重算完成预览，步长变化仍拒绝', () => fixture(async h => {
+  const orig = h.binance.instrument.bind(h.binance);
+  let reads = 0;
+  h.binance.instrument = async (sym, opts) => {
+    reads++;
+    if (reads === 2) {
+      const inst = h.binance.instruments.get(sym)!;
+      inst.maxQuantity = '0.003';
+      inst.catalogVersion = 'v-dynamic-1';
+    }
+    return orig(sym, opts);
+  };
+  const preview = await h.ex.nativePreview(ticket(), SESSION);
+  assert.ok('native' in preview.intent);
+  assert.equal(preview.intent.native!.quantity, '0.003');
+  assert.equal(preview.intent.native!.automation?.ladder?.sizing?.maxQuantity, '0.003');
+
+  let stepReads = 0;
+  h.binance.instruments.get('BTCUSDT')!.maxQuantity = '100';
+  h.binance.instrument = async (sym, opts) => {
+    stepReads++;
+    if (stepReads === 2) {
+      const inst = h.binance.instruments.get(sym)!;
+      inst.quantityStep = '0.002';
+      inst.catalogVersion = 'v-step-2';
+    }
+    return orig(sym, opts);
+  };
+  await assert.rejects(h.ex.nativePreview(ticket(), SESSION), { code: 'native_instrument' });
+}));
+
+test('运行中的金额梯度遇到盘口或发送前瞬时失败不锁人工，恢复后继续完成轮次', () => fixture(async h => {
+  await start(h);
+  await h.ex.tickNative();
+  const quoteJob = rule(h).jobId!;
+  h.bybit.setBook('BTCUSDT', { complete: false });
+  const quoteResult = await settle(h, quoteJob);
+  assert.equal(quoteResult.status, 'failed');
+  assert.equal(quoteResult.endCode, 'native_quote');
+  await h.ex.tickNative();
+  assert.equal(rule(h).phase, 'waiting');
+
+  h.bybit.setBook('BTCUSDT', { complete: true });
+  await h.ex.tickNative();
+  const preSendJob = rule(h).jobId!;
+  const origPlace = h.binance.place.bind(h.binance);
+  h.binance.place = async (account, req, opts) => {
+    h.binance.place = origPlace;
+    h.advance(60_001);
+    return origPlace(account, req, opts);
+  };
+  const preSendResult = await settle(h, preSendJob);
+  assert.equal(preSendResult.status, 'failed');
+  assert.equal(preSendResult.endCode, 'native_pre_send');
+  assert.equal(h.binance.arrived.place, 0);
+  await h.ex.tickNative();
+  assert.equal(rule(h).phase, 'waiting');
+
+  assert.equal(await order(h, 'open', '0.004'), '0.004');
+  h.bybit.setBook('BTCUSDT', { bid: '98998', ask: '98999' });
+  assert.equal(await order(h, 'close', '0.004'), '0');
+  assert.equal(rule(h).phase, 'ended');
+}));

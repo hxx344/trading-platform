@@ -379,7 +379,7 @@ export function createGateMarket(options: GateMarketOptions = {}) {
     const bids = parseSide(body.bids, '买盘', true);
     const asks = parseSide(body.asks, '卖盘', false);
     if (cmp(bids[0]!.price, asks[0]!.price) >= 0) throw new ShapeError('盘口交叉');
-    const sourceTime = parseGateSecondsMs(body.update ?? body.current, '盘口时间');
+    const sourceTime = parseGateSecondsMs(body.current ?? body.update, '盘口时间');
     const id = typeof body.id === 'number' && Number.isSafeInteger(body.id) ? body.id : null;
     return { symbol, venueSymbol: resolved.venueSymbol, bids, asks, sourceTime, receivedAt, id };
   }

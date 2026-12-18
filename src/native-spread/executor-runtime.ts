@@ -1,4 +1,4 @@
-import { exactKeys, reject, text, UUID, VENUES, type AccountBinding, type Action, type Environment, type Quote, type Venue } from '../contracts.ts';
+import { ContractError, exactKeys, reject, text, UUID, VENUES, type AccountBinding, type Action, type Environment, type Quote, type Venue } from '../contracts.ts';
 import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
 import { createNativePortfolio, emptyNativePortfolioView, type NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
@@ -45,51 +45,87 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     if (!pairExecution.venueAvailable(ticket.longVenue) || !pairExecution.venueAvailable(ticket.shortVenue)) {
       reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
     }
-    const ladder = ticket.automation?.ladder;
-    if (ladder) {
+    const automation = ticket.automation;
+    let pair!: Awaited<ReturnType<typeof planPair>>;
+    if (automation?.ladder) {
+      const ladder = automation.ladder;
       if (ladder.sizing || ticket.quantity !== '0') reject('native_ladder', '请由执行服务根据最新行情换算梯度数量');
       const requests = [ticket.longVenue, ticket.shortVenue].map(venue => ({ venue, symbol: ticket.symbol }));
-      const [instruments, quotes] = await Promise.all([
-        Promise.all(requests.map(leg => pairExecution.readInstrument(leg.venue, leg.symbol, signal))),
-        readPairQuotes(requests, leg => pairExecution.readQuote(leg.venue, leg.symbol, undefined, signal)),
-      ]);
-      const books = [quotes[0]!, quotes[1]!] as const;
-      checkPairBooks(books);
-      const sized = { ...ladder, sizing: sizeLadder([instruments[0]!, instruments[1]!], books, ticket.slippageBps) };
-      ticket = { ...ticket, quantity: initialLadderQuantity(sized, books), automation: { ...ticket.automation!, ladder: sized } };
-    }
-    const timed = ticket.automation?.timed;
-    if (timed) {
+      const sizeFromFresh = async () => {
+        const [instruments, quotes] = await Promise.all([
+          Promise.all(requests.map(leg => pairExecution.readInstrument(leg.venue, leg.symbol, signal))),
+          readPairQuotes(requests, leg => pairExecution.readQuote(leg.venue, leg.symbol, undefined, signal)),
+        ]);
+        const books = [quotes[0]!, quotes[1]!] as const;
+        checkPairBooks(books);
+        return { sizing: sizeLadder([instruments[0]!, instruments[1]!], books, ticket.slippageBps), books };
+      };
+      const first = await sizeFromFresh();
+      const initialStep = first.sizing.step;
+      let currentLadder = { ...ladder, sizing: first.sizing };
+      ticket = { ...ticket, quantity: initialLadderQuantity(currentLadder, first.books), automation: { ...automation, ladder: currentLadder } };
+      for (let attempt = 1; ; attempt++) {
+        signal?.throwIfAborted();
+        try {
+          pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead, signal);
+        } catch (error) {
+          if (attempt < 3 && error instanceof ContractError && (error.code === 'quantity_range' || error.code === 'min_notional')) {
+            const refreshed = await sizeFromFresh();
+            if (refreshed.sizing.step !== initialStep) {
+              reject('native_instrument', '换算期间两所数量步长发生变化，请重新预览', 409);
+            }
+            currentLadder = { ...ladder, sizing: refreshed.sizing };
+            ticket = { ...ticket, quantity: initialLadderQuantity(currentLadder, refreshed.books), automation: { ...automation, ladder: currentLadder } };
+            continue;
+          }
+          throw error;
+        }
+        const [long, short] = pair.plan.legs;
+        const current = sizeLadder([long.instrument, short.instrument], pair.quoteEvidence, ticket.slippageBps);
+        const sizing = currentLadder.sizing;
+        if (current.step !== initialStep) {
+          reject('native_instrument', '换算期间两所数量步长发生变化，请重新预览', 409);
+        }
+        if (current.minQuantity === sizing.minQuantity && current.maxQuantity === sizing.maxQuantity &&
+          current.longMinimum === sizing.longMinimum && current.shortMinimum === sizing.shortMinimum) break;
+        if (attempt >= 3) reject('native_instrument', '换算期间两所数量限制发生变化，请重新预览', 409);
+        currentLadder = { ...ladder, sizing: current };
+        ticket = { ...ticket, quantity: initialLadderQuantity(currentLadder, pair.quoteEvidence), automation: { ...automation, ladder: currentLadder } };
+      }
+    } else if (automation?.timed) {
+      const timed = automation.timed;
       if (ticket.quantity !== '0') reject('native_timed', '请由执行服务换算分时首批数量');
-      const instruments = await Promise.all([
+      const readGrid = async () => quantityGrid(await Promise.all([
         pairExecution.readInstrument(ticket.longVenue, ticket.symbol, signal),
         pairExecution.readInstrument(ticket.shortVenue, ticket.symbol, signal),
-      ]);
-      ticket = { ...ticket, quantity: timedQuantity(timed, quantityGrid(instruments), timed.totalQuantity) };
-    }
-    // Obtain a fresh quote for the exact first order, including size-dependent RFQs.
-    let pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead, signal);
-    if (timed) {
+      ]));
+      const firstGrid = await readGrid();
+      ticket = { ...ticket, quantity: timedQuantity(timed, firstGrid, timed.totalQuantity) };
       for (let attempt = 1; ; attempt++) {
+        signal?.throwIfAborted();
+        try {
+          pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead, signal);
+        } catch (error) {
+          if (attempt < 3 && error instanceof ContractError && (error.code === 'quantity_range' || error.code === 'min_notional')) {
+            const nextGrid = await readGrid();
+            if (nextGrid.step !== firstGrid.step) reject('native_instrument', '换算期间两所数量步长发生变化，请重新预览', 409);
+            ticket = { ...ticket, quantity: timedQuantity(timed, nextGrid, timed.totalQuantity) };
+            continue;
+          }
+          throw error;
+        }
         const [long, short] = pair.plan.legs;
         const quantity = timedQuantity(timed, quantityGrid([long.instrument, short.instrument]), timed.totalQuantity,
           ticket.action === 'open' ? pair.quoteEvidence : undefined);
         if (quantity === ticket.quantity) break;
         if (attempt >= 3) reject('native_timed', '首批询价时最小下单量变化，请重新预览', 409);
         ticket = { ...ticket, quantity };
-        pair = await planPair(nativeIntent(ticket), onQuoteRead, signal);
       }
+    } else {
+      // Obtain a fresh quote for the exact first order, including size-dependent RFQs.
+      pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead, signal);
     }
     signal?.throwIfAborted();
-    if (ticket.automation?.ladder?.sizing) {
-      const [long, short] = pair.plan.legs;
-      const current = sizeLadder([long.instrument, short.instrument], pair.quoteEvidence, ticket.slippageBps);
-      const sizing = ticket.automation.ladder.sizing;
-      if (current.step !== sizing.step || current.minQuantity !== sizing.minQuantity ||
-        current.maxQuantity !== sizing.maxQuantity || current.longMinimum !== sizing.longMinimum || current.shortMinimum !== sizing.shortMinimum) {
-        reject('native_instrument', '换算期间两所数量限制发生变化，请重新预览', 409);
-      }
-    }
     if (budget && ticket.action === 'open') {
       pair.plan.nativeOpenCap = budget.cap;
       if (budget.floor) pair.plan.nativeOpenFloor = budget.floor;
@@ -114,6 +150,14 @@ export function createNativeExecution({ db, connectors, environment, executor, p
         async preview(...args: Parameters<typeof prepareNative>) {
           const { plan, quoteEvidence } = await prepareNative(...args);
           return { ...plan, quoteEvidence };
+        },
+        async instruments(pair: NativePair) {
+          assertWriter();
+          const [long, short] = await Promise.all([
+            pairExecution.readInstrument(pair.longVenue, pair.symbol),
+            pairExecution.readInstrument(pair.shortVenue, pair.symbol),
+          ]);
+          return [long, short] as const;
         },
         async books(pair: NativePair, quantity: string): Promise<[Quote, Quote]> {
           assertWriter();

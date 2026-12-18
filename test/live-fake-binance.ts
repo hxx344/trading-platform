@@ -61,7 +61,7 @@ export class FakeBinance extends FakeVenueBase<Call> {
     if (scripted) return scripted;
     if (call.path === '/fapi/v1/time') return json({ serverTime: this.clock + this.serverSkew });
     if (call.path === '/fapi/v1/exchangeInfo') return json({ timezone: 'UTC', symbols: this.info });
-    if (call.path === '/fapi/v1/ticker/bookTicker') return json({ lastUpdateId: 1027024, symbol: call.params.get('symbol'), bidPrice: '70.10', bidQty: '31.0', askPrice: '70.12', askQty: '12.5', time: this.clock - 250 });
+    if (call.path === '/fapi/v1/depth') return json({ lastUpdateId: 1027024, E: this.clock - 250, T: this.clock - 250, bids: [['70.10', '31.0']], asks: [['70.12', '12.5']] });
     const refused = this.checkSignature(parsed);
     if (refused) return refused;
     if (call.path === '/sapi/v1/account/apiRestrictions') return json(this.restrictions);

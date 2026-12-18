@@ -15,7 +15,7 @@ import { cmp } from './decimal.ts';
 export type VenueErrorKind = 'not-sent' | 'rejected' | 'uncertain' | 'read-failed';
 export class VenueError extends Error {
   readonly kind: VenueErrorKind;
-  readonly reasonCode?: 'price_moved' | 'quote_unavailable';
+  readonly reasonCode?: 'price_moved' | 'quote_unavailable' | 'pre_send_transient';
   constructor(kind: VenueErrorKind, message: string, options?: { reasonCode?: VenueError['reasonCode'] }) {
     super(message);
     this.kind = kind;

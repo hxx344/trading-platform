@@ -3,12 +3,12 @@ import type { DatabaseSync } from 'node:sqlite';
 import { ContractError, isCexVenue, parseConfirm, reject, type Action, type Quote } from '../contracts.ts';
 import { add, cmp, isMultiple, mul, sub, units } from '../decimal.ts';
 import { applyStopCommand, commandDigest, decidePreviewCommand, replayedCommand, rethrowCommandWrite } from '../legs/command-receipts.ts';
-import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativePair } from '../native-contracts.ts';
+import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativeBooks, type NativePair, type NativeTimed } from '../native-contracts.ts';
 import { createQuoteClock, crossedClockStep, type QuoteClockBasis } from './clock.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
 import { decodeRule, encodeRule, gateReviewNote, unverifiedGateUnits, type Phase, type Principal, type Rule, type RuleTicket } from './records.ts';
 import { closeCandidates, openCandidate, ladderTargets, quantityGrid, type LadderMove } from './ladder.ts';
-import { timedOpenCap, timedQuantity, timedVarBound } from './timed.ts';
+import { timedOpenCap, timedQuantity, timedVarBound, type TimedGrid } from './timed.ts';
 import { checkOpenSource, coversNextObservation, nativeOpenStrategy, type NativeOpenTime } from './strategy.ts';
 
 type Strategy = ReturnType<typeof nativeOpenStrategy>;
@@ -40,12 +40,24 @@ const principal = (leg: NativeRulePreview['legs'][number]): Principal => ({
   ...(leg.venue === 'gate' ? { gateQuantityUnit: 'base' } : {}),
 });
 const timedWaiting = (action: Action) => action === 'open' ? '等待开仓价差达标' : '等待平仓价差达标';
+function timedBatchQuantity(timed: NativeTimed, liveGrid: TimedGrid, baselineGrid: TimedGrid, left: string, openBooks?: NativeBooks): string {
+  try { return timedQuantity(timed, liveGrid, left, openBooks); }
+  catch (error) {
+    if (error instanceof ContractError && error.code === 'native_timed' && liveGrid !== baselineGrid) {
+      // Only treat as transient if the confirmed baseline grid can still split the remainder; otherwise enter review.
+      try { timedQuantity(timed, baselineGrid, left); }
+      catch { throw error; }
+      return reject('quantity_range', '交易所临时数量限制收紧，当前余量暂无法拆分，等待恢复', 409);
+    }
+    throw error;
+  }
+}
 function validatePlan(rule: Rule, plan: NativeRulePreview, action: Action): void {
   const spec = rule.ticket.automation;
   if (spec.timed) {
     const grid = quantityGrid([plan.legs[0].instrument, plan.legs[1].instrument]);
-    if (action !== rule.ticket.action || JSON.stringify(grid) !== JSON.stringify(rule.timedGrid)) {
-      reject('native_binding', '分时计划方向或两所数量限制变化，请重新核对', 409);
+    if (action !== rule.ticket.action || grid.step !== rule.timedGrid!.step) {
+      reject('native_binding', '分时计划方向或两所步长变化，请重新核对', 409);
     }
   }
   for (const [i, leg] of plan.legs.entries()) {
@@ -84,6 +96,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   const monotonicNow = hooks.monotonicNow ?? (() => performance.now());
   // nextAt survives a restart. A forward wall-clock step must not shorten a running interval.
   const timedDeadlines = new Map<string, number>();
+  // In-memory live dynamic venue limits (min/max quantity, minNotional) for timed rules; persisted rule.timedGrid stays untouched.
+  const liveTimedGrids = new Map<string, TimedGrid>();
   const observations = new Map<string, { percent: string; at: number; action: Action }>();
   const openChecks = new Map<string, { key: string; check: ReturnType<Strategy['create']> }>();
   const sources = new Map<string, SourceState>();
@@ -149,6 +163,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   }
   function end(rule: Rule) {
     timedDeadlines.delete(rule.id);
+    liveTimedGrids.delete(rule.id);
     const reviewNote = rule.phase === 'review' ? rule.note : '';
     rule.phase = 'ended'; observations.delete(rule.id); openChecks.delete(rule.id); sources.delete(rule.id);
     // Stop does not read exchange accounts. The user may have changed a leg since the last fill.
@@ -185,6 +200,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   }
   function review(rule: Rule, reason: string) {
     timedDeadlines.delete(rule.id);
+    liveTimedGrids.delete(rule.id);
     openChecks.delete(rule.id); sources.delete(rule.id);
     rule.phase = 'review'; rule.positionVerified = false; rule.stopping = false; rule.note = reason;
     save(rule);
@@ -210,9 +226,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       review(rule, '分时任务方向或数量与原计划不符，请核对'); return;
     }
     const empty = job.status === 'failed' && cmp(long.filledBarrels, '0') === 0
-      && (['price_moved', 'lead_unfilled', 'native_budget'].includes(job.endCode ?? '')
-        || (!timed && job.endCode === 'native_non_ioc')
-        || (!!timed && ['native_price_rejected', 'native_not_created', 'native_quote'].includes(job.endCode ?? '')));
+      && (['price_moved', 'lead_unfilled', 'native_budget', 'native_price_rejected', 'native_not_created', 'native_quote', 'native_pre_send'].includes(job.endCode ?? '')
+        || (!timed && job.endCode === 'native_non_ioc'));
     if (!empty) {
       if (job.status !== 'completed' || cmp(long.filledBarrels, '0') <= 0) {
         review(rule, job.reason ?? '任务未完成，请在两家交易所核对'); return;
@@ -242,12 +257,14 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       else {
         try { timedQuantity(timed, rule.timedGrid!, left); }
         catch { review(rule, '分时余量无法按两所最小数量和每批上限继续拆分，请核对'); return; }
-        rule.nextAt = hooks.now() + timed.intervalSec * 1000;
-        timedDeadlines.set(rule.id, monotonicNow() + timed.intervalSec * 1000);
+        const delaySec = empty ? Math.min(timed.intervalSec, 15) : timed.intervalSec;
+        rule.nextAt = hooks.now() + delaySec * 1000;
+        timedDeadlines.set(rule.id, monotonicNow() + delaySec * 1000);
         const reason = job.endCode === 'native_price_rejected' ? '交易所价格或 IOC 拒单'
           : job.endCode === 'native_not_created' ? '原单已核实未创建'
           : job.endCode === 'price_moved' ? '盘口越过保护价，未发送'
           : job.endCode === 'native_quote' ? '盘口失效，未发送'
+          : job.endCode === 'native_pre_send' ? '发送前条件暂未满足，未发送'
           : job.endCode === 'native_budget' ? '超出开仓额度，未发送' : '首腿零成交';
         rule.note = (empty ? reason + '，' : '') + timedWaiting(action);
       }
@@ -383,7 +400,22 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     };
     const closes = ladder ? closeCandidates(ladder, rule.held) : [];
     const left = timed && rule.ticket.action === 'open' ? sub(timed.totalQuantity, rule.held) : rule.held;
-    let obsQuantity = timed ? timedQuantity(timed, rule.timedGrid!, left)
+    let timedGrid = rule.timedGrid!;
+    if (timed) {
+      if (hooks.instruments) {
+        const liveInsts = await hooks.instruments(rule.ticket);
+        if (!current()) return;
+        const nextGrid = quantityGrid(liveInsts);
+        if (nextGrid.step !== rule.timedGrid!.step) {
+          reject('native_binding', '分时计划方向或两所步长变化，请重新核对', 409);
+        }
+        liveTimedGrids.set(rule.id, nextGrid);
+        timedGrid = nextGrid;
+      } else {
+        timedGrid = liveTimedGrids.get(rule.id) ?? rule.timedGrid!;
+      }
+    }
+    let obsQuantity = timed ? timedBatchQuantity(timed, timedGrid, rule.timedGrid!, left)
       : closes[0]?.quantity ?? (rule.held === '0' ? rule.ticket.quantity : rule.held);
     if (observeOpen) quoteClock.observe(sampleClock());
     let incoming = await hooks.books(rule.ticket, obsQuantity);
@@ -392,7 +424,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       const tried = new Set<string>();
       for (;;) {
         tried.add(obsQuantity);
-        const exact = timedQuantity(timed, rule.timedGrid!, left, incoming);
+        const exact = timedBatchQuantity(timed, timedGrid, rule.timedGrid!, left, incoming);
         if (exact === obsQuantity) break;
         if (tried.has(exact) || tried.size >= 3) reject('quote_incomplete', '本批数量随报价变化，等待重新询价', 409);
         obsQuantity = exact;
@@ -491,8 +523,11 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       checkFunding();
       bounds = spreadPrices(action, books);
     }
-    if (timed && rule.ticket.longVenue === 'variational') {
-      bounds[0] = timedVarBound(action, bounds, timed.spreadPercent, rule.ticket.slippageBps);
+    if (rule.ticket.longVenue === 'variational') {
+      const threshold = timed ? timed.spreadPercent
+        : action === 'open' ? level.openPercent
+        : fundingExit ? guard!.exitSpreadCapPercent : level.closePercent;
+      bounds[0] = timedVarBound(action, bounds, threshold, rule.ticket.slippageBps);
     }
     const { automation: _spec, ...fixed } = rule.ticket;
     const ticket = { ...fixed, action, quantity: move?.quantity ?? obsQuantity };
@@ -502,10 +537,13 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const plan = await hooks.preview(ticket, session, bounds, openCap ? { cap: openCap, floor: timed ? '0' : ladder?.minOrderUsdt } : undefined, observePreviewClock);
     if (!current()) return;
     validatePlan(rule, plan, action);
-    if (timed && openCap) {
-      if (cmp(plan.notional, openCap) > 0) reject('native_budget', '当前价格超出分时计划开仓额度，等待新报价', 409);
-      if (!plan.quoteEvidence || timedQuantity(timed, rule.timedGrid!, left, plan.quoteEvidence) !== ticket.quantity) {
-        reject('quote_incomplete', '开仓最小下单量变化，等待重新询价', 409);
+    if (timed) {
+      const planGrid = quantityGrid([plan.legs[0].instrument, plan.legs[1].instrument]);
+      liveTimedGrids.set(rule.id, planGrid);
+      if (openCap && cmp(plan.notional, openCap) > 0) reject('native_budget', '当前价格超出分时计划开仓额度，等待新报价', 409);
+      if (openCap && !plan.quoteEvidence) reject('quote_incomplete', '开仓最小下单量变化，等待重新询价', 409);
+      if (timedBatchQuantity(timed, planGrid, rule.timedGrid!, left, openCap ? plan.quoteEvidence : undefined) !== ticket.quantity) {
+        reject('quote_incomplete', '本批数量限制变化，等待重新询价', 409);
       }
     }
     if (ladder && openCap && (cmp(plan.notional, openCap) > 0 || !plan.quoteEvidence ||
@@ -554,9 +592,9 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
           if (latest.note !== note) { latest.note = note; save(latest); }
           continue;
         }
-        const transient = error instanceof ContractError && (['quote_window', 'quote_stale', 'quote_incomplete', 'quote_future', 'price_moved', 'native_budget', 'venue_read_failed'].includes(error.code)
-          || (!!latest.ticket.automation.timed && error.code === 'min_notional')
-          || (!!latest.ticket.automation.ladder && (error.code === 'min_notional' || error.code === 'notional_total_cap'
+        const transient = error instanceof ContractError && (['quote_window', 'quote_stale', 'quote_incomplete', 'quote_future', 'price_moved', 'native_budget', 'venue_read_failed',
+          'quantity_range', 'price_step', 'min_notional', 'preview_invalid', 'preview_generation', 'shutting_down', 'native_preview_timeout'].includes(error.code)
+          || (!!latest.ticket.automation.ladder && (error.code === 'notional_total_cap'
             || (error.code === 'notional_job_cap' && observations.get(rule.id)?.action === 'open'))));
         if (!transient) review(latest, note);
         else if (latest.note !== note) { latest.note = note; save(latest); }
@@ -578,6 +616,6 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         && rule.ticket.automation?.openStrategy === 'sustained-30s');
       return waiting ? Math.max(1, RULE_POLL_INTERVAL_MS - elapsedMs) : RULE_POLL_INTERVAL_MS;
     },
-    close() { closed = true; resetOpenObservations(); observations.clear(); sources.clear(); },
+    close() { closed = true; resetOpenObservations(); observations.clear(); sources.clear(); liveTimedGrids.clear(); },
   };
 }

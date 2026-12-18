@@ -1,5 +1,20 @@
 # 合约价差原生跨所套利
 
+## 去除开平仓路径非安全阻塞门槛（R3，回退基线 v0.315.0）
+
+**行为。** 清理原生跨所手动、自动、金额梯度与分时开平仓路径上不影响资金与合约安全的脆性拦截，减少任务空转与误转「需人工核对」：
+- **目录动态限额兼容**：首腿、对冲腿及延迟对冲前的合约复核不再因无害的 `catalogVersion` 哈希波动（如 Variational 每 30 秒刷新的 OLP 动态 `min_qty`/`max_qty`、各所限额或 `minNotional` 变动）直接报错；仍强制拦截 `contractSize`、`assetClass`、Gate 乘数（`quantityStep`）及首腿 `quantityStep` 变化，其余目录更新按当前实际委托量校验数量/价格步长及开仓 `minNotional`（平仓继续跳过 `minNotional`），首腿市价 IOC 另核对 `priceBound` 与最新 `tickSize` 对齐，Gate 延迟对冲对已成交首腿仅核对乘数与身份不误做下单量校验。
+- **分时动态限额适配**：分时计划在批间与二次预览仅强约束方向、共同步长 `step` 及既有账户/持仓/模式绑定，不再对 `minQuantity`/`maxQuantity`/`minNotional` 做整块全等锁死；运行中按实时合约目录更新内存限额（不改写落盘 `timedGrid`），交易所临时收紧单批上限时自动在用户 `maxQuantity` 内按新上限拆单续做，临时收紧至当前余量不可拆而原基线仍可拆时暂候恢复，不锁死规则。
+- **静默盘口服务端时间戳**：Binance 公开盘口 `readPublicBook` 由 `/fapi/v1/ticker/bookTicker`（上次顶档变价时间 `time`）切换为 `/fapi/v1/depth?limit=5`（校验买盘/卖盘非空、价格顺序与非交叉，取服务端消息输出时间 `E`，缺省回退 `T`）；Gate 盘口 `order_book` 优先取服务端当前时刻 `current`（缺省回退 `update`），避免美股/冷门永续静默数秒即触发 `quote_window` 空转或 `quote_stale`，同时完整保留 L100 双窗与 10 秒盘口时效校验。
+- **零发单瞬态失败不锁规则**：对所有确认零委托离开本进程的瞬态失败（`guardLead` 的超时/读盘失败/临时数量区间/开仓最小名义额/价格步长不齐、`beforeSend` 的停发/到期/账户快照过期、Variational 临发动态数量越界或非拒签的临时统计读错、重启前未发单的 `accepted` 任务）统一标记 `pre_send_transient` / `native_pre_send`；全部原生自动规则（含固定数量、金额梯度与分时）在零成交的 `native_quote`、`native_pre_send`、`native_price_rejected`、`native_not_created` 下恢复等待/持仓态，建单前瞬态错误同样保留等待；分时零成交冷却上限封顶 15 秒（有实成交仍按完整 `intervalSec`）；金额梯度与分时预览在 `step` 不变且限额微变时最多自动重算 2 次。
+- **Variational 自动首腿保护价泛化**：常规自动规则与金额梯度在 `longVenue === 'variational'` 时沿用分时模式的阈值反算保护价（锁定空腿价格，与 `slippageBps` 向内取严），避免保护价紧贴当前询价触发 0 bp 滑点拒发。
+
+**影响面与文件。** 涉及 `src/connector.ts`、`src/live/{public-books,gate-market,variational}.ts`、`src/legs/{pair-policy,executor}.ts`、`src/native-spread/{order-policy,execution,executor-runtime,rules}.ts` 及对应单测。不改 SQLite 表结构、`src/native-spread/records.ts` 持久化结构、L205 冲突仲裁与前端页面。
+
+**失败路径与回退。** 账户绑定/凭据/会话变化、`contractSize`/`assetClass`/`quantityStep`/Gate 乘数变化、外部改仓、持仓模式变化、外部活动委托、未标明价格原因的交易所拒单、分时非 IOC 撤单（`native_non_ioc`）、回报 `unknown` 超时、单边残腿、对冲被拒、以及部分成交后按原基线无法再拆的余量，全部继续严格进入 `review` 或 `attention` 并保留必要合约锁。旧版若读取到新 `endCode`（`native_pre_send`）会按未知结束码转 `review`（fail-closed），不会误续单。回退前先停止在途规则并核实两所委托与实际仓位，保留账本与配置切回 `v0.315.0`。
+
+**范围外。** 不改海力士调平 `guardRebalance`、`cex-wick`、原油/金油专用策略、跨所同窗时长（1500ms）、账户快照有效期（10s）与 Variational `MIN_LEAD_SLIPPAGE`（1 bp）；不接入真实账户下单验证。
+
 ## 分时开仓与分时平仓（R3，回退基线 v0.307.2）
 
 **行为。** 在双腿委托分别发起分时开仓或分时平仓。每腿填总数量、每批上限、最短间隔（1–86400 秒）、该方向的毛价差阈值及价格保护，开仓另填本计划每腿开仓额度。预览展示第一批，确认后由服务端持续运行。每一批独立判断，开仓要求空买一相对多卖一的毛价差不低于阈值，平仓要求空卖一相对多买一的毛价差不高于阈值。价差不达标时保持等待，不消耗计划量，不因等待时间结束。每批两腿结清后才计间隔，按实际配平成交继续，完成本方向后结束。停止不撤回已受理批次。

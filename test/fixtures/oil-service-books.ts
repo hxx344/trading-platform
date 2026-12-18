@@ -48,10 +48,11 @@ test('startService wires late collector and independent checks in local and spli
   const rest: FetchLike = async (url, init) => {
     const parsed = new URL(url);
     if (init.method !== 'GET') { writeAttempts++; throw new Error('fixture intercepted a write'); }
-    if (parsed.pathname.endsWith('/ticker/bookTicker')) {
+    if (parsed.pathname.endsWith('/fapi/v1/depth')) {
       bookReads++;
       if (failRest) return new Response(null, { status: 503 });
-      return Response.json({ symbol: parsed.searchParams.get('symbol'), bidPrice: '70.10', askPrice: '70.12', bidQty: '1', askQty: '2', time: Date.now() });
+      const ts = Date.now();
+      return Response.json({ lastUpdateId: 1, E: ts, T: ts, bids: [['70.10', '1']], asks: [['70.12', '2']] });
     }
     return venue.fetch(url, init);
   };

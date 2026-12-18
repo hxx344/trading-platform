@@ -16,7 +16,12 @@ const request: OrderRequest = {
   quantity: '2', type: 'limit', limitPrice: '100.5', timeInForce: 'ioc', reduceOnly: false,
 };
 
-async function fixture(t: TestContext, replies?: { quoteFailure?: Response; refusal?: Response; receipt?: Record<string, unknown>; history?: Record<string, unknown>; quantityStep?: string }) {
+async function fixture(t: TestContext, replies?: {
+  quoteFailure?: Response; refusal?: Response; receipt?: Record<string, unknown>; history?: Record<string, unknown>;
+  quantityStep?: string; minQty?: string; maxQty?: string;
+  statsLookup?: Parameters<typeof createVariationalConnector>[0]['statsLookup'];
+  statsFetch?: Parameters<typeof createVariationalConnector>[0]['statsFetch'];
+}) {
   const dir = await mkdtemp(join(tmpdir(), 'tp-var-send-'));
   let now = Date.UTC(2026, 11, 4);
   const token = fakeVariationalToken(now + 3_600_000, 'initial', wallet);
@@ -40,7 +45,12 @@ async function fixture(t: TestContext, replies?: { quoteFailure?: Response; refu
       const afterQuote = onQuote;
       onQuote = undefined;
       await afterQuote?.();
-      const limits = replies?.quantityStep ? { bid: { min_qty_tick: replies.quantityStep }, ask: { min_qty_tick: replies.quantityStep } } : undefined;
+      const sideLimits = {
+        ...(replies?.quantityStep ? { min_qty_tick: replies.quantityStep } : {}),
+        ...(replies?.minQty ? { min_qty: replies.minQty } : {}),
+        ...(replies?.maxQty ? { max_qty: replies.maxQty } : {}),
+      };
+      const limits = Object.keys(sideLimits).length ? { bid: sideLimits, ask: sideLimits } : undefined;
       return Response.json({ quote_id: quoteId, instrument: body.instrument, qty: body.qty, bid: '99.95', ask: '100', mark_price: '99.97', timestamp: now, qty_limits: limits });
     }
     if (path === '/api/orders/new/market') {
@@ -63,7 +73,8 @@ async function fixture(t: TestContext, replies?: { quoteFailure?: Response; refu
   };
   const connector = createVariationalConnector({
     session, fetcher, now: () => now,
-    statsLookup: symbol => ({ symbol, contractType: 'perpetual', category: 'crypto', fundingIntervalS: 3600 }),
+    statsLookup: replies?.statsLookup ?? (symbol => ({ symbol, contractType: 'perpetual', category: 'crypto', fundingIntervalS: 3600 })),
+    ...(replies?.statsFetch ? { statsFetch: replies.statsFetch } : {}),
   });
   return {
     session, binding, token, renewed, quotes, orders,
@@ -72,8 +83,8 @@ async function fixture(t: TestContext, replies?: { quoteFailure?: Response; refu
       now += VARIATIONAL_SAVE_INTERVAL_MS;
       return session.update({ token: newToken, llToken, revision: session.tradingView().revision });
     },
-    place({ account = binding, beforeSend = () => {}, quantity = request.quantity }: { account?: AccountBinding; beforeSend?: () => void; quantity?: string } = {}) {
-      return connector.place(account, { ...request, quantity }, { signal: new AbortController().signal, beforeSend });
+    place({ account = binding, beforeSend = () => {}, quantity = request.quantity, reduceOnly = request.reduceOnly }: { account?: AccountBinding; beforeSend?: () => void; quantity?: string; reduceOnly?: boolean } = {}) {
+      return connector.place(account, { ...request, quantity, reduceOnly }, { signal: new AbortController().signal, beforeSend });
     },
     queryOrderId(remoteId: string) {
       return connector.query(binding, request, { signal: new AbortController().signal, remoteId, varOrderIdentity: { source: 'order_id', order_id: remoteId }, expectedAssetClass: 'crypto' });
@@ -260,4 +271,34 @@ test('Variational 只修改自动续期凭据时，原交易 token 的询价仍�
   assert.equal(h.session.tradingView().revision, 2);
   assert.equal(h.quotes.length, 1);
   assert.equal(h.orders.length, 1);
+});
+
+test('Variational 临发动态数量上下限与开仓统计临时失败带可重试标记，步长和明确不可交易合约保持严格', async t => {
+  for (const opts of [{ minQty: '3', maxQty: '10' }, { minQty: '0.1', maxQty: '1' }]) {
+    const h = await fixture(t, opts);
+    await assert.rejects(h.place({ quantity: '2' }), (error: { kind?: string; reasonCode?: string }) =>
+      error.kind === 'not-sent' && error.reasonCode === 'pre_send_transient');
+    assert.equal(h.orders.length, 0);
+  }
+  const statsDown = await fixture(t, {
+    statsLookup: () => null,
+    statsFetch: async () => new Response('upstream error', { status: 503 }),
+  });
+  await assert.rejects(statsDown.place({ reduceOnly: false }), (error: { kind?: string; reasonCode?: string }) =>
+    error.kind === 'not-sent' && error.reasonCode === 'pre_send_transient');
+  assert.equal(statsDown.orders.length, 0);
+
+  const stepChanged = await fixture(t, { quantityStep: '0.5' });
+  await assert.rejects(stepChanged.place({ quantity: '2.1' }), (error: { kind?: string; reasonCode?: string }) =>
+    error.kind === 'not-sent' && error.reasonCode === undefined);
+  assert.equal(stepChanged.orders.length, 0);
+
+  for (const reduceOnly of [false, true]) {
+    const nonPerp = await fixture(t, {
+      statsLookup: symbol => ({ symbol, contractType: 'spot', category: 'crypto', fundingIntervalS: 3600 }),
+    });
+    await assert.rejects(nonPerp.place({ reduceOnly }), (error: { kind?: string; reasonCode?: string }) =>
+      error.kind === 'not-sent' && error.reasonCode === undefined);
+    assert.equal(nonPerp.orders.length, 0);
+  }
 });

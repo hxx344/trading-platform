@@ -560,10 +560,18 @@ test('Gate 合约核验与规格换算：加密与已核对股票通过；EDGE�
 });
 
 test('Gate L2 盘口：张数乘以 quanto_multiplier 换算为基础币数量，校验排序与不交叉', async () => {
-  let mode: 'ok' | 'crossed' | 'empty' | 'unordered' = 'ok';
+  let mode: 'ok' | 'updateOnly' | 'crossed' | 'empty' | 'unordered' = 'ok';
   const fetchImpl: FetchLike = async url => {
     if (url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/contracts`) return jsonReply(200, [btcRow()]);
     if (url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/order_book?contract=BTC_USDT&limit=20&with_id=true`) {
+      if (mode === 'updateOnly') {
+        return jsonReply(200, {
+          id: 12346,
+          update: 1_775_000_000.25,
+          bids: [{ p: '65000.1', s: 25 }],
+          asks: [{ p: '65000.2', s: 15 }],
+        });
+      }
       if (mode === 'crossed') {
         return jsonReply(200, { id: 10, update: 1_775_000_000.5, bids: [{ p: '65001', s: 10 }], asks: [{ p: '65000', s: 10 }] });
       }
@@ -590,7 +598,7 @@ test('Gate L2 盘口：张数乘以 quanto_multiplier 换算为基础币数量�
   };
   const market = createGateMarket({ fetchImpl, now: () => NOW });
   const book = await market.book('BTCUSDT', signal());
-  assert.equal(book.sourceTime, 1_775_000_000_250);
+  assert.equal(book.sourceTime, 1_775_000_000_900);
   assert.equal(book.id, 12345);
   assert.deepEqual(book.bids, [{ price: '65000.1', quantity: '0.0025' }, { price: '65000', quantity: '0.01' }]);
   assert.deepEqual(book.asks, [{ price: '65000.2', quantity: '0.0015' }, { price: '65000.5', quantity: '0.005' }]);
@@ -603,6 +611,10 @@ test('Gate L2 盘口：张数乘以 quanto_multiplier 换算为基础币数量�
   const { long } = await details({ symbol: 'BTCUSDT', longVenue: 'gate', shortVenue: 'aster' }, signal());
   assert.equal(long.spec.contractSize, '0.0001');
   assert.deepEqual(long.topBids[0], { price: '65000.1', quantity: '0.0025', notionalUsd: '162.50025' });
+
+  mode = 'updateOnly';
+  const fallbackBook = await market.book('BTCUSDT', signal());
+  assert.equal(fallbackBook.sourceTime, 1_775_000_000_250);
 
   mode = 'crossed';
   await assert.rejects(market.book('BTCUSDT', signal()), /交叉/);

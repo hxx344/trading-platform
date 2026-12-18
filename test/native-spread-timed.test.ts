@@ -449,3 +449,111 @@ test('分时参数拒绝越界、伪造首批、混用整轮条件和不符合�
   assert.equal(h.ex.nativeState().rules.length, 0);
   assert.equal(h.binance.arrived.place, 0);
 }));
+
+test('分时平仓期间动态目录限额变化自动适配，临时不可拆等待恢复，步长变化仍转人工', () => fixture(async h => {
+  seed(h);
+  quote(h, 'close', true);
+  await start(h, 'close');
+  await reconcile(h, await accept(h, 'close', '0.004'));
+  progress(h, 'holding', '0.005', 1, 1);
+
+  const bnInst = h.binance.instruments.get(symbol)!;
+  bnInst.catalogVersion = 'v-dynamic-2';
+  bnInst.maxQuantity = '0.003';
+  bnInst.minNotional = '999999';
+  h.advance(15_000);
+  await reconcile(h, await accept(h, 'close', '0.003'));
+  progress(h, 'holding', '0.002', 2, 2);
+
+  bnInst.catalogVersion = 'v-dynamic-3';
+  bnInst.minQuantity = '0.003';
+  h.advance(15_000);
+  await h.ex.tickNative();
+  progress(h, 'holding', '0.002', 2, 2);
+  assert.match(rule(h).note, /限制|等待恢复/);
+
+  bnInst.catalogVersion = 'v-dynamic-4';
+  bnInst.minQuantity = '0.001';
+  bnInst.maxQuantity = '0.004';
+  await reconcile(h, await accept(h, 'close', '0.002'));
+  progress(h, 'ended', '0', 3, 3);
+  assert.deepEqual(positions(h), ['0.011', '0.021']);
+}));
+
+test('分时计划结构步长变化仍转人工核对', () => fixture(async h => {
+  seed(h);
+  quote(h, 'close', true);
+  await start(h, 'close');
+  const bnInst = h.binance.instruments.get(symbol)!;
+  bnInst.quantityStep = '0.002';
+  bnInst.catalogVersion = 'v-step-changed';
+  await h.ex.tickNative();
+  progress(h, 'review', '0.009', 0, 0);
+  assert.match(rule(h).note, /步长/);
+}));
+
+test('分时发送前瞬时失败（读失败超时、临发快照过期、重启取消未发任务）恢复等待且冷却封顶 15 秒', () => fixture(async h => {
+  seed(h);
+  quote(h, 'close', true);
+  await start(h, 'close', { intervalSec: 300 });
+
+  // 1. guardLead 持续读失败直至任务超时 -> native_pre_send，15s 冷却
+  const j1 = await accept(h, 'close');
+  h.binance.inject({ operation: 'account', mode: 'read-fail', times: 100 });
+  const r1 = await settle(h, j1, { ticks: 65, stepMs: 1_000 });
+  assert.deepEqual([r1.status, r1.endCode], ['failed', 'native_pre_send']);
+  await h.ex.tickNative();
+  assert.equal(h.binance.arrived.place, 0);
+  progress(h, 'holding', '0.009', 0, 1);
+  assert.equal(rule(h).nextAt! - h.clock.now, 15_000);
+  h.binance.clearFaults();
+
+  // 2. beforeSend 临发超期（deadlineAt）-> native_pre_send，15s 冷却
+  h.advance(15_000);
+  const j2 = await accept(h, 'close');
+  const origPlace = h.binance.place.bind(h.binance);
+  h.binance.place = async (account, req, opts) => {
+    h.binance.place = origPlace;
+    h.advance(60_001);
+    return origPlace(account, req, opts);
+  };
+  await reconcile(h, j2, 'failed');
+  assert.equal(h.ex.jobView(j2).endCode, 'native_pre_send');
+  assert.equal(h.binance.arrived.place, 0);
+  progress(h, 'holding', '0.009', 0, 2);
+  assert.equal(rule(h).nextAt! - h.clock.now, 15_000);
+
+  // 3. 重启取消 0-op accepted 任务 -> native_pre_send，15s 冷却
+  h.advance(15_000);
+  const j3 = await accept(h, 'close');
+  restart(h);
+  assert.equal(h.ex.jobView(j3).status, 'failed');
+  assert.equal(h.ex.jobView(j3).endCode, 'native_pre_send');
+  await h.ex.tickNative();
+  progress(h, 'holding', '0.009', 0, 3);
+  assert.equal(rule(h).nextAt! - h.clock.now, 15_000);
+
+  // 4. 真实成交仍遵守完整 300 秒间隔
+  h.advance(15_000);
+  await reconcile(h, await accept(h, 'close'));
+  progress(h, 'holding', '0.005', 1, 4);
+  assert.equal(rule(h).nextAt! - h.clock.now, 300_000);
+}));
+
+test('分时临发账户绑定失效属于安全红线，转人工而非自动重试', () => fixture(async h => {
+  seed(h);
+  quote(h, 'close', true);
+  await start(h, 'close');
+  const id = await accept(h, 'close');
+  const origPlace = h.binance.place.bind(h.binance);
+  const bnConn: VenueConnector = h.binance;
+  h.binance.place = async (...args) => {
+    h.binance.place = origPlace;
+    bnConn.matchesBinding = () => false;
+    try { return await origPlace(...args); } finally { delete bnConn.matchesBinding; }
+  };
+  await reconcile(h, id, 'failed');
+  assert.equal(h.ex.jobView(id).endCode, null);
+  assert.equal(h.binance.arrived.place, 0);
+  progress(h, 'review', '0.009', 0, 1);
+}));

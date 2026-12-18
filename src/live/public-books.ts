@@ -1,5 +1,6 @@
 import { VenueError } from '../connector.ts';
 import { isBookSymbol, parseQuote, type CexVenue, type Quote, type Venue } from '../contracts.ts';
+import { cmp } from '../decimal.ts';
 import { exchange, type FetchLike } from './http.ts';
 import { okxInstrumentId } from './instrument-ids.ts';
 import { amount, list, millis, record, ShapeError } from './values.ts';
@@ -13,7 +14,7 @@ export async function readPublicBook(venue: Venue, symbol: string, signal: Abort
   if (!isCexVenue(venue)) throw new VenueError('read-failed', `${venue} 不支持公开盘口读取`);
   const okxInstId = venue === 'okx' ? okxInstrumentId(symbol, true) : null;
   if (!isBookSymbol(venue, symbol) || (venue === 'okx' && !okxInstId)) throw new VenueError('read-failed', `${symbol} 不在可读合约内`);
-  const url = venue === 'binance' ? 'https://fapi.binance.com/fapi/v1/ticker/bookTicker?' + new URLSearchParams({ symbol })
+  const url = venue === 'binance' ? 'https://fapi.binance.com/fapi/v1/depth?' + new URLSearchParams({ symbol, limit: '5' })
     : venue === 'bybit' ? 'https://api.bybit.com/v5/market/orderbook?' + new URLSearchParams({ category: 'linear', symbol, limit: '1' })
     : 'https://www.okx.com/api/v5/market/books?' + new URLSearchParams({ instId: okxInstId!, sz: '1' });
   const reply = await exchange(fetchImpl, timeoutMs, { method: 'GET', url, maxBytes: 16_384 }, { signal });
@@ -22,10 +23,25 @@ export async function readPublicBook(venue: Venue, symbol: string, signal: Abort
   const value = record(reply.data, '盘口应答');
   let bid: string, ask: string, sourceTime: number;
   if (venue === 'binance') {
-    if (value.symbol !== symbol) throw new ShapeError('盘口合约与请求不一致');
-    bid = amount(value.bidPrice, '买一价'); ask = amount(value.askPrice, '卖一价');
-    amount(value.bidQty, '买一量'); amount(value.askQty, '卖一量');
-    sourceTime = millis(value.time, '盘口时间');
+    const parseSide = (raw: unknown, name: string, descending: boolean): string => {
+      const levels = list(raw, name, 20).map(pair => {
+        const entry = list(pair, `${name}档位`, 4);
+        if (entry.length < 2) throw new ShapeError(`${name}档位缺失`);
+        const price = amount(entry[0], `${name}价`);
+        amount(entry[1], `${name}量`);
+        return price;
+      });
+      if (levels.length === 0) throw new ShapeError(`${name}为空`);
+      for (let i = 1; i < levels.length; i++) {
+        const order = cmp(levels[i]!, levels[i - 1]!);
+        if (descending ? order >= 0 : order <= 0) throw new ShapeError(`${name}价格顺序无效`);
+      }
+      return levels[0]!;
+    };
+    bid = parseSide(value.bids, '买盘', true);
+    ask = parseSide(value.asks, '卖盘', false);
+    if (cmp(bid, ask) >= 0) throw new ShapeError('盘口交叉');
+    sourceTime = millis(value.E ?? value.T, '盘口时间');
   } else {
     const bybit = venue === 'bybit';
     if (bybit ? value.retCode !== 0 : value.code !== '0') throw new ShapeError('交易所未返回有效盘口');

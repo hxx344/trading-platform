@@ -125,12 +125,26 @@ test('Binance 动态目录刷新忘记失效合约，保留专用名额，驱逐
   assert.deepEqual((await connector.account(binding(), [bases[250] + 'USDT'], { signal: signal() })).positionModes, { [bases[250] + 'USDT']: 'one-way' });
 });
 
-test('Binance 连接器：盘口的接收时刻是本机收到应答的时刻，来源时间保留交易所时间', async () => {
+test('Binance 连接器：盘口优先采用服务端响应时刻 E（缺省回退 T），并拦截空盘、交叉与乱序档位', async () => {
   const { venue, connector } = setup();
   const quote = parseQuote(await connector.quote('CLUSDT', { signal: signal() }), 'binance', 'CLUSDT');
   assert.deepEqual(quote, { venue: 'binance', symbol: 'CLUSDT', bid: '70.1', ask: '70.12', sourceTime: NOW - 250, receivedAt: NOW, connectionGeneration: 0, sequence: null, complete: true });
-  venue.script('GET /fapi/v1/ticker/bookTicker', () => json({ symbol: 'BZUSDT', bidPrice: '1', bidQty: '1', askPrice: '2', askQty: '1', time: NOW }));
-  await assert.rejects(connector.quote('CLUSDT', { signal: signal() }), kind('read-failed'));
+  // 静默合约顶档 20 秒未变动（T 滞后），服务端输出时刻 E 仍新鲜时采信 E。
+  venue.script('GET /fapi/v1/depth', () => json({ lastUpdateId: 1027025, E: NOW - 100, T: NOW - 20_000, bids: [['70.10', '31.0'], ['70.09', '10']], asks: [['70.12', '12.5'], ['70.13', '8']] }));
+  assert.equal((await connector.quote('CLUSDT', { signal: signal() })).sourceTime, NOW - 100);
+  // 缺省 E 时回退 T。
+  venue.script('GET /fapi/v1/depth', () => json({ lastUpdateId: 1027026, T: NOW - 300, bids: [['70.10', '31.0']], asks: [['70.12', '12.5']] }));
+  assert.equal((await connector.quote('CLUSDT', { signal: signal() })).sourceTime, NOW - 300);
+  // 盘口交叉、空盘、价格乱序均按读取失败拒绝。
+  for (const bad of [
+    { E: NOW, bids: [['70.12', '1']], asks: [['70.12', '1']] },
+    { E: NOW, bids: [], asks: [['70.12', '1']] },
+    { E: NOW, bids: [['70.09', '1'], ['70.10', '1']], asks: [['70.12', '1']] },
+    { E: NOW, bids: [['70.10', '1']], asks: [['70.13', '1'], ['70.12', '1']] },
+  ]) {
+    venue.script('GET /fapi/v1/depth', () => json(bad));
+    await assert.rejects(connector.quote('CLUSDT', { signal: signal() }), kind('read-failed'));
+  }
 });
 
 test('Binance 连接器：账户快照带 UID、持仓模式、两向持仓与全部活动委托（条件单算外来委托），先读委托后读持仓；身份 60 秒内复用', async () => {

@@ -168,7 +168,7 @@ interface JobBase {
    * Why a job that filled nothing ended, when a caller may act on it: 'price_moved' (a book past its bound before the first
    * lead was sent) or 'lead_unfilled' (the protected market lead's IOC expired unfilled). Absent otherwise and in older rows.
    */
-  endCode?: 'price_moved' | 'lead_unfilled' | 'native_budget' | 'native_price_rejected' | 'native_quote' | 'native_not_created' | 'native_non_ioc';
+  endCode?: 'price_moved' | 'lead_unfilled' | 'native_budget' | 'native_price_rejected' | 'native_quote' | 'native_pre_send' | 'native_not_created' | 'native_non_ioc';
   createdAt: number;
   deadlineAt: number;
   previewId: string;
@@ -566,7 +566,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     for (const { id } of pending) {
       const job = readJob(id);
       if (FINAL_JOB.has(job.status)) continue;
-      if (job.status === 'accepted' && !opsOf(job.id).length) finish(job, 'failed', '服务重启时任务尚未发送，已取消；请重新预览');
+      if (job.status === 'accepted' && !opsOf(job.id).length) finish(job, 'failed', '服务重启时任务尚未发送，已取消；请重新预览', job.market === 'native' ? 'native_pre_send' : undefined);
       else if (!job.holdNewSends) { job.holdNewSends = true; job.reason = isPair(job) ? '服务恢复：核对已发送委托；首腿不再新发并撤销挂单，已成交部分按落盘进度补发对冲腿' : '服务恢复：核对已发送的调平委托；不再新发并撤销挂单'; saveJob(job); event(job.id, 'job-held', {}); }
     }
     ledgerExtension.recover();
@@ -1661,7 +1661,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const orderRules = pairs[marketOfJob(job)].orders;
     const readLead = async (active: AccountBinding) => {
       // Gate positions are expressed in contracts. Refresh the multiplier before converting them.
-      if (lead.venue === 'gate') await orderRules?.checkInstrument(job, lead, legRuleReads);
+      if (lead.venue === 'gate') await orderRules?.checkInstrument(job, lead, legRuleReads, { basisOnly: true });
       return readPairAccount(active, lead.symbol, undefined, true);
     };
     // A delayed hedge can itself open an unpaired position after an external close.
@@ -1669,7 +1669,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const [snapshot, leadSnapshot] = await Promise.all([
       leadBinding ? readPairAccount(binding, leg.symbol, undefined, true) : readAccount(binding, leg.symbol, undefined, true),
       leadBinding ? readLead(leadBinding) : undefined,
-      orderRules?.checkInstrument(job, leg, legRuleReads, quantity),
+      orderRules?.checkInstrument(job, leg, legRuleReads, { hedgeQuantity: quantity }),
     ]);
     if (fastUntil !== null && now() > fastUntil) return guardHedge(job, quantity, null);
     // This job's own orders may still show in a snapshot read just after they ended (as in guardLead): a chasing hedge's post cancelled a moment ago.
@@ -1718,21 +1718,31 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       recordPrepared: () => event(job.id, 'operation-prepared', { op: op.id, leg: index, quantity: request.quantity }),
     });
     let report: OrderReport | null = null, strategyId: string | null = null, failure: unknown = null;
-    // Connectors wrap guard errors. Preserve a quote failure only if they confirm no write was sent.
-    let quoteUnavailable = false;
+    // Connectors wrap guard errors. Preserve a pre-send reason only if they confirm no write was sent.
+    let beforeSendReason: VenueError['reasonCode'] | undefined;
     const beforeSend = () => {
-      quoteUnavailable = false;
+      beforeSendReason = undefined;
       assertWriter();
-      if (draining && index === 0) throw new VenueError('not-sent', '服务正在停止，不再发出新的首腿委托');
+      if (draining && index === 0) {
+        if (job.market === 'native') beforeSendReason = 'pre_send_transient';
+        throw new VenueError('not-sent', '服务正在停止，不再发出新的首腿委托');
+      }
       const current = readJob(job.id);
       if (stopRequested(job.id) || FINAL_JOB.has(current.status)) throw new VenueError('not-sent', '任务已停止或结束，不再发出新委托');
       if (evidence) {
         const at = now();
+        if (index === 0 && at >= current.deadlineAt && !current.holdNewSends && !current.peerHalt && !current.leadWithdraw) {
+          if (current.market === 'native') beforeSendReason = 'pre_send_transient';
+          throw new VenueError('not-sent', '任务已超过最长执行时间，未发送委托');
+        }
         if ((index === 0 || isPostedHedge(op)) && (at >= current.deadlineAt || current.holdNewSends || current.peerHalt || current.leadWithdraw)) {
           throw new VenueError('not-sent', '任务已停止、到期或不再允许发出新委托');
         }
         if (isPostedHedge(op) && isPair(current) && hedgeChaseTimedOut(current, at)) throw new VenueError('not-sent', '对冲腿本段追价已到时限');
-        if (evidence.accountsValidUntil !== undefined && at > evidence.accountsValidUntil) throw new VenueError('not-sent', '账户快照已过期，未发送委托');
+        if (evidence.accountsValidUntil !== undefined && at > evidence.accountsValidUntil) {
+          if (index === 0 && current.market === 'native') beforeSendReason = 'pre_send_transient';
+          throw new VenueError('not-sent', '账户快照已过期，未发送委托');
+        }
         try {
           for (const book of evidence.books) checkBook(book, at, budgets.sendQuoteMaxAgeMs);
           if ((index === 0 || evidence.recovery) && isPair(current)) {
@@ -1746,8 +1756,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
           }
         }
         catch (error) {
-          quoteUnavailable = index === 0 && current.market === 'native' && error instanceof ContractError &&
-            pairs.native.orders?.leadEndCode(error.code) === 'native_quote';
+          if (index === 0 && current.market === 'native' && error instanceof ContractError
+            && pairs.native.orders?.leadEndCode(error.code) === 'native_quote') {
+            beforeSendReason = 'quote_unavailable';
+          }
           throw new VenueError('not-sent', error instanceof Error ? error.message : '盘口已失效');
         }
       }
@@ -1774,7 +1786,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       else if (answer && 'report' in answer) applyStrategy(current, answer.report);
       else if (answer && 'unread' in answer) Object.assign(current, { state: 'open', remoteId: strategyId, strategyStatus: null, identityVerifiedAt: null, lastCheckedAt: now(), note: answer.unread });
       else if (failure instanceof VenueError && failure.kind === 'not-sent') {
-        const reasonCode = quoteUnavailable ? 'quote_unavailable' : failure.reasonCode;
+        const reasonCode = beforeSendReason ?? failure.reasonCode;
         Object.assign(current, { state: 'not-sent', note: failure.message.slice(0, 200), ...(reasonCode ? { reasonCode } : {}) });
       }
       else if (failure instanceof VenueError && failure.kind === 'rejected') Object.assign(current, {
@@ -2571,6 +2583,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const nativeIoc = job.market === 'native' && job.legs[0].orderType === 'market' && leadsOf.length === 1 && !refused && lead && isZero(lead.filledQuantity);
       const nativeCode = nativeIoc && lead.state === 'rejected' && lead.reasonCode === 'price_moved' ? 'native_price_rejected'
         : nativeIoc && lead.state === 'not-sent' && lead.reasonCode === 'quote_unavailable' ? 'native_quote'
+        : nativeIoc && lead.state === 'not-sent' && lead.reasonCode === 'pre_send_transient' ? 'native_pre_send'
         : nativeIoc && lead.state === 'canceled' && lead.reasonCode === 'non_ioc' ? 'native_non_ioc'
         : nativeIoc && lead.state === 'not-created' ? 'native_not_created' : undefined;
       const refusal = lead?.state === 'not-sent' ? lead.note : nativeIoc && lead.state === 'rejected'

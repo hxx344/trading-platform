@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createExecutor, DEFAULT_BUDGETS, type PairPreview } from '../src/executor.ts';
-import type { QuoteOptions, VenueConnector } from '../src/connector.ts';
+import { VenueError, type QuoteOptions, type VenueConnector } from '../src/connector.ts';
 import { createVariationalConnector } from '../src/live/variational.ts';
 import { VARIATIONAL_SESSION_FILE, createVariationalSession } from '../src/monitor/variational-session.ts';
 import { SimulatedVenue } from '../src/sim-venue.ts';
@@ -2266,8 +2266,8 @@ test('Variational 保护价下截断不越界，余量不足拒发置 price_move
   const fakeBn = new bn.FakeBinance();
   fakeBn.clock = now; fakeBn.fillAll = true;
   fakeBn.info = [bn.symbolInfo({ symbol: 'KAITOUSDT', baseAsset: 'KAITO', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoS'], deliveryDate: 4_133_404_800_000 })];
-  const bnFetch: typeof fetch = async (url, init) => new URL(String(url)).pathname === '/fapi/v1/ticker/bookTicker'
-    ? bn.json({ lastUpdateId: 1027024, symbol: 'KAITOUSDT', bidPrice: '102.00', bidQty: '31.0', askPrice: '102.10', askQty: '12.5', time: now - 250 })
+  const bnFetch: typeof fetch = async (url, init) => new URL(String(url)).pathname === '/fapi/v1/depth'
+    ? bn.json({ lastUpdateId: 1027024, E: now - 250, T: now - 250, bids: [['102.00', '31.0']], asks: [['102.10', '12.5']] })
     : fakeBn.fetch(String(url), init ?? {});
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: bnFetch as never, now: () => now });
   const varConn = createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
@@ -2495,11 +2495,11 @@ test('Variational 放开 28800s 与 14400s 加密永续且发送固定 funding_i
     bn.symbolInfo({ symbol: 'WIFUSDT', baseAsset: 'WIF', contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['PoS'], deliveryDate: 4_133_404_800_000 }),
     bn.symbolInfo({ symbol: 'INTCUSDT', baseAsset: 'INTC', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['TradFi'], deliveryDate: 4_133_404_800_000 }),
   ];
-  const bnFetch: typeof fetch = async (url, init) => new URL(String(url)).pathname === '/fapi/v1/ticker/bookTicker'
+  const bnFetch: typeof fetch = async (url, init) => new URL(String(url)).pathname === '/fapi/v1/depth'
     ? (() => {
         const sym = new URL(String(url)).searchParams.get('symbol') ?? 'BTCUSDT';
         const isIntc = sym === 'INTCUSDT';
-        return bn.json({ lastUpdateId: 1027024, symbol: sym, bidPrice: isIntc ? '59.13' : '60020', bidQty: '100', askPrice: isIntc ? '59.15' : '60030', askQty: '100', time: now - 200 });
+        return bn.json({ lastUpdateId: 1027024, E: now - 200, T: now - 200, bids: [[isIntc ? '59.13' : '60020', '100']], asks: [[isIntc ? '59.15' : '60030', '100']] });
       })()
     : fakeBn.fetch(String(url), init ?? {});
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: bnFetch as never, now: () => now });
@@ -3510,8 +3510,8 @@ test('OKX 股票永续 (ctVal=0.1) 与 Binance 跨所执行器手动开平及自
   ];
   let bnBid = '142.00', bnAsk = '142.10';
   c.book = { bid: '140.00', ask: '140.10' };
-  const bnFetch: typeof fetch = async (url, init) => new URL(String(url)).pathname === '/fapi/v1/ticker/bookTicker'
-    ? bn.json({ lastUpdateId: 1027024, symbol: 'NVDAUSDT', bidPrice: bnBid, bidQty: '100', askPrice: bnAsk, askQty: '100', time: now - 200 })
+  const bnFetch: typeof fetch = async (url, init) => new URL(String(url)).pathname === '/fapi/v1/depth'
+    ? bn.json({ lastUpdateId: 1027024, E: now - 200, T: now - 200, bids: [[bnBid, '100']], asks: [[bnAsk, '100']] })
     : a.fetch(String(url), init ?? {});
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: bnFetch as never, now: () => now });
   const okxConn = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: c.fetch, now: () => now, billSpacingMs: 0 });
@@ -3603,4 +3603,182 @@ test('原生规则的回执投影列不可读时仍停止原规则并拒绝已�
   const stop = { requestId: randomUUID(), session: SESSION };
   assert.equal(h.ex.stopNative(id, stop).phase, 'ended');
   assert.equal(h.ex.nativeState().rules.find(rule => rule.id === id)?.phase, 'ended');
+}));
+
+test('原生首腿与对冲腿无害目录刷新按实际数量放行，开仓最小额与价格步长归类为可恢复，结构变化仍拦停', () => fixture(async h => {
+  // 1. 无害 catalogVersion + 动态限额刷新：开仓和平仓（含平仓提高 minNotional）均放行
+  const openPlan = await h.ex.nativePreview(manual, SESSION);
+  const openConfirm = h.ex.confirm(confirm(openPlan.id), SESSION);
+  for (const venue of [h.binance, h.bybit]) {
+    const inst = venue.instruments.get(manual.symbol)!;
+    inst.catalogVersion = 'v-harmless-open';
+    inst.maxQuantity = '50';
+    inst.minQuantity = '0.002';
+  }
+  const openJob = await settle(h, openConfirm.job.id);
+  assert.equal(openJob.status, 'completed', JSON.stringify(openJob.reason));
+
+  const closePlan = await h.ex.nativePreview({ ...manual, action: 'close' }, SESSION);
+  const closeConfirm = h.ex.confirm(confirm(closePlan.id), SESSION);
+  for (const venue of [h.binance, h.bybit]) {
+    const inst = venue.instruments.get(manual.symbol)!;
+    inst.catalogVersion = 'v-harmless-close';
+    inst.minNotional = '999999';
+  }
+  const closeJob = await settle(h, closeConfirm.job.id);
+  assert.equal(closeJob.status, 'completed', JSON.stringify(closeJob.reason));
+
+  // 2. 开仓遇到 minNotional 提高超额 -> native_pre_send，未发单
+  for (const venue of [h.binance, h.bybit]) venue.instruments.get(manual.symbol)!.minNotional = '5';
+  const openMinPlan = await h.ex.nativePreview(manual, SESSION);
+  const openMinConfirm = h.ex.confirm(confirm(openMinPlan.id), SESSION);
+  const bnInst = h.binance.instruments.get(manual.symbol)!;
+  bnInst.catalogVersion = 'v-open-min-notional';
+  bnInst.minNotional = '999999';
+  const openMinJob = await settle(h, openMinConfirm.job.id);
+  assert.deepEqual([openMinJob.status, openMinJob.endCode], ['failed', 'native_pre_send']);
+
+  // 3. 首腿 tickSize 变粗导致 priceBound 非整步 -> price_step -> native_pre_send，未发单
+  bnInst.minNotional = '5';
+  h.binance.setBook(manual.symbol, { bid: '99999', ask: '100000' });
+  const tickPlan = await h.ex.nativePreview(manual, SESSION);
+  const tickConfirm = h.ex.confirm(confirm(tickPlan.id), SESSION);
+  bnInst.catalogVersion = 'v-tick-coarse';
+  bnInst.tickSize = '1000';
+  const tickJob = await settle(h, tickConfirm.job.id);
+  assert.deepEqual([tickJob.status, tickJob.endCode], ['failed', 'native_pre_send']);
+  bnInst.tickSize = '0.1';
+
+  // 4. 结构字段变化（contractSize / lead quantityStep / assetClass）仍以 native_instrument 拒绝（endCode === null）
+  for (const mutate of [
+    () => { bnInst.contractSize = '2'; bnInst.catalogVersion = 'v-cs'; },
+    () => { bnInst.quantityStep = '0.002'; bnInst.catalogVersion = 'v-step'; },
+    () => { bnInst.assetClass = 'equity'; bnInst.catalogVersion = 'v-ac'; },
+  ]) {
+    bnInst.contractSize = '1'; bnInst.quantityStep = '0.001'; bnInst.assetClass = 'crypto';
+    const plan = await h.ex.nativePreview(manual, SESSION);
+    const created = h.ex.confirm(confirm(plan.id), SESSION);
+    mutate();
+    const job = await settle(h, created.job.id);
+    assert.deepEqual([job.status, job.endCode], ['failed', null]);
+    assert.match(job.reason ?? '', /目录规则/);
+  }
+
+  // 5. 对冲腿 assetClass 变化在首腿成交后仍拦停为 attention
+  bnInst.contractSize = '1'; bnInst.quantityStep = '0.001'; bnInst.assetClass = 'crypto';
+  const hedgeAcPlan = await h.ex.nativePreview(manual, SESSION);
+  const hedgeAcConfirm = h.ex.confirm(confirm(hedgeAcPlan.id), SESSION);
+  await h.ex.tickJobs();
+  const byInst = h.bybit.instruments.get(manual.symbol)!;
+  byInst.assetClass = 'equity';
+  byInst.catalogVersion = 'v-hedge-ac';
+  const hedgeAcJob = await settle(h, hedgeAcConfirm.job.id);
+  assert.equal(hedgeAcJob.status, 'attention');
+  assert.match(hedgeAcJob.reason ?? '', /目录规则/);
+}));
+
+test('Gate 延迟补对冲仅核验首腿乘数基数：无害目录刷新不拦对冲，乘数变化仍拦停', () => fixture(async h => {
+  const now = () => h.clock.now;
+  const setupGate = (step: string) => {
+    const gate = new SimulatedVenue('gate', now);
+    const base = h.binance.instruments.get(manual.symbol)!;
+    gate.listInstrument({ ...base, contractSize: '1', quantityStep: step, tickSize: '0.1', maxQuantity: '100', catalogVersion: 'gate-v1' }, { bid: '99999', ask: '100000' });
+    gate.openAccount('GATE1001', { [manual.symbol]: 'one-way' });
+    h.ex.close();
+    h.ex = createExecutor({ store: h.store, connectors: [gate, h.bybit], now, nativeRules: createNativeRules });
+    assert.equal(h.ex.acquire(), true);
+    h.ex.registerAccount({ venue: 'gate', environment: 'simulated', accountId: 'GATE1001', accountMode: 'one-way', credentialVersion: 1 });
+    return gate;
+  };
+
+  // Case 1: 延迟对冲期间 Gate 无害目录变化（maxQuantity/tickSize/catalogVersion）放行完成对冲
+  const gate1 = setupGate('0.001');
+  const plan1 = await h.ex.nativePreview({ ...manual, longVenue: 'gate', shortVenue: 'bybit' }, SESSION);
+  const job1 = h.ex.confirm(confirm(plan1.id), SESSION).job.id;
+  await h.ex.tickJobs();
+  assert.deepEqual([gate1.arrived.place, h.bybit.arrived.place], [1, 0]);
+  h.advance(11_000);
+  const gInst1 = gate1.instruments.get(manual.symbol)!;
+  gInst1.catalogVersion = 'gate-v2-harmless';
+  gInst1.maxQuantity = '50';
+  gInst1.tickSize = '1';
+  const res1 = await settle(h, job1);
+  assert.equal(res1.status, 'completed', JSON.stringify(res1.reason));
+  assert.equal(h.bybit.arrived.place, 1);
+
+  // Case 2: 延迟对冲期间 Gate 乘数（quantityStep）变化仍拦停为 attention
+  const gate2 = setupGate('0.001');
+  const plan2 = await h.ex.nativePreview({ ...manual, longVenue: 'gate', shortVenue: 'bybit' }, SESSION);
+  const job2 = h.ex.confirm(confirm(plan2.id), SESSION).job.id;
+  await h.ex.tickJobs();
+  assert.deepEqual([gate2.arrived.place, h.bybit.arrived.place], [1, 1]);
+  h.advance(11_000);
+  const gInst2 = gate2.instruments.get(manual.symbol)!;
+  gInst2.catalogVersion = 'gate-v3-multiplier';
+  gInst2.quantityStep = '0.002';
+  const res2 = await settle(h, job2);
+  assert.equal(res2.status, 'attention');
+  assert.match(res2.reason ?? '', /目录规则/);
+  assert.equal(h.bybit.arrived.place, 1);
+}));
+
+test('常规 Variational 首腿自动规则按价差与保护基点留出滑点空间，且瞬时未发不锁人工', () => variationalPairFixture(async (h, variational) => {
+  variational.setBook(manual.symbol, { bid: '98999', ask: '99000' });
+  h.binance.setBook(manual.symbol, { bid: '100500', ask: '100501' });
+  const ticket = { ...manual, longVenue: 'variational' as const, shortVenue: 'binance' as const,
+    automation: { openPercent: '1', closePercent: '0.2', rounds: 1, maxLegUsdt: '1500' } };
+  const preview = await h.ex.nativePreview(ticket, SESSION);
+  h.ex.startNative(confirm(preview.id), SESSION);
+
+  // 1. 瞬时 pre_send_transient、quote_unavailable 及临发 accountsValidUntil 过期均恢复 waiting，不锁 review
+  for (const [reasonCode, expectedEndCode] of [['pre_send_transient', 'native_pre_send'], ['quote_unavailable', 'native_quote']] as const) {
+    h.advance(5_000);
+    await h.ex.tickNative();
+    const jobId = h.ex.nativeState().rules[0]!.jobId!;
+    const jobView = h.ex.jobView(jobId);
+    assert.ok(Number(jobView.legs[0]!.priceBound) > 99000, `expected Var open priceBound > 99000, got ${jobView.legs[0]!.priceBound}`);
+    const origPlace = variational.place.bind(variational);
+    variational.place = async () => {
+      variational.place = origPlace;
+      throw new VenueError('not-sent', `模拟 ${reasonCode}`, { reasonCode });
+    };
+    const res = await settle(h, jobId);
+    assert.deepEqual([res.status, res.endCode], ['failed', expectedEndCode]);
+    await h.ex.tickNative();
+    assert.equal(h.ex.nativeState().rules[0]!.phase, 'waiting');
+  }
+  h.advance(5_000);
+  await h.ex.tickNative();
+  const staleAccJob = h.ex.nativeState().rules[0]!.jobId!;
+  const origVarPlace = variational.place.bind(variational);
+  variational.place = async (account, req, opts) => {
+    variational.place = origVarPlace;
+    h.advance(11_000);
+    return origVarPlace(account, req, opts);
+  };
+  const staleAccRes = await settle(h, staleAccJob);
+  assert.deepEqual([staleAccRes.status, staleAccRes.endCode], ['failed', 'native_pre_send']);
+  assert.equal(variational.arrived.place, 0);
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules[0]!.phase, 'waiting');
+
+  // 2. 正常开仓与平仓均留出正滑点空间并完成一轮
+  h.advance(5_000);
+  await h.ex.tickNative();
+  const openJobId = h.ex.nativeState().rules[0]!.jobId!;
+  assert.equal(h.ex.jobView(openJobId).legs[0]!.priceBound, '99099');
+  assert.equal((await settle(h, openJobId)).status, 'completed');
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules[0]!.phase, 'holding');
+
+  variational.setBook(manual.symbol, { bid: '100000', ask: '100001' });
+  h.binance.setBook(manual.symbol, { bid: '100099', ask: '100100' });
+  h.advance(5_000);
+  await h.ex.tickNative();
+  const closeJobId = h.ex.nativeState().rules[0]!.jobId!;
+  assert.ok(Number(h.ex.jobView(closeJobId).legs[0]!.priceBound) < 100000,
+    `expected Var close priceBound < 100000, got ${h.ex.jobView(closeJobId).legs[0]!.priceBound}`);
+  assert.equal((await settle(h, closeJobId)).status, 'completed');
+  await h.ex.tickNative();
+  assert.deepEqual([h.ex.nativeState().rules[0]!.phase, h.ex.nativeState().rules[0]!.completed], ['ended', 1]);
 }));

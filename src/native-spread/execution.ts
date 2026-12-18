@@ -50,6 +50,7 @@ export interface NativeRuleHooks extends NativeRuleExecution {
   /** Elapsed milliseconds. The production default is performance.now(). */
   monotonicNow?(): number;
   fence<T>(work: () => T): T;
+  instruments?(pair: NativePair): Promise<readonly [Instrument, Instrument]>;
   books(pair: NativePair, quantity: string): Promise<NativeRuleBooks>;
   /** Check both legs and their connection. validUntil is the earlier exclusive wall-clock expiry. */
   checkBooks?(books: NativeRuleBooks): { at: number; validUntil: number };

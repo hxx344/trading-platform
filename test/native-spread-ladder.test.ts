@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
+import { createExecutor } from '../src/executor.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
+import { SimulatedVenue } from '../src/sim-venue.ts';
 import { SIM_ACCOUNTS } from '../src/simulation.ts';
 import { parseNativeTicket, type NativeLadder } from '../src/native-contracts.ts';
 import { ladderTargets } from '../src/native-spread/ladder.ts';
@@ -248,8 +251,27 @@ test('梯度预览期间动态上下限变化自动重算完成预览，步长�
   assert.equal(preview.intent.native!.quantity, '0.003');
   assert.equal(preview.intent.native!.automation?.ladder?.sizing?.maxQuantity, '0.003');
 
+  let minReads = 0;
+  const bnInst = h.binance.instruments.get('BTCUSDT')!;
+  bnInst.maxQuantity = '0.002';
+  bnInst.minNotional = '5';
+  h.binance.instrument = async (sym, opts) => {
+    minReads++;
+    if (minReads === 2) {
+      bnInst.maxQuantity = '0.004';
+      bnInst.minNotional = '250';
+      bnInst.catalogVersion = 'v-min-notional-2';
+    }
+    return orig(sym, opts);
+  };
+  const minPreview = await h.ex.nativePreview(ticket(), SESSION);
+  assert.ok('native' in minPreview.intent);
+  assert.equal(minPreview.intent.native!.quantity, '0.004');
+  assert.equal(minPreview.intent.native!.automation?.ladder?.sizing?.longMinimum, '250');
+
   let stepReads = 0;
-  h.binance.instruments.get('BTCUSDT')!.maxQuantity = '100';
+  bnInst.minNotional = '5';
+  bnInst.maxQuantity = '100';
   h.binance.instrument = async (sym, opts) => {
     stepReads++;
     if (stepReads === 2) {
@@ -260,6 +282,46 @@ test('梯度预览期间动态上下限变化自动重算完成预览，步长�
     return orig(sym, opts);
   };
   await assert.rejects(h.ex.nativePreview(ticket(), SESSION), { code: 'native_instrument' });
+}));
+
+test('Variational 首腿金额梯度按价差与滑点留出正保护空间并正常开平', () => fixture(async h => {
+  const now = () => h.clock.now;
+  const variational = new SimulatedVenue('variational', now);
+  variational.listInstrument({ ...h.binance.instruments.get('BTCUSDT')!, settleAsset: 'USDC' }, { bid: '98999', ask: '99000' });
+  variational.openAccount('VAR2001', { BTCUSDT: 'one-way' });
+  h.binance.setBook('BTCUSDT', { bid: '100500', ask: '100501' });
+  h.ex.close();
+  h.ex = createExecutor({ store: h.store, connectors: [h.binance, variational], now,
+    nativeRules: (db, hooks) => createNativeRules(db, { ...hooks, monotonicNow: now }) });
+  assert.equal(h.ex.acquire(), true);
+  h.ex.registerAccount({ venue: 'variational', environment: 'simulated', accountId: 'VAR2001', accountMode: 'one-way', credentialVersion: 1 });
+
+  const varTicket = {
+    ...ticket({ maxOrderUsdt: '1200' }),
+    longVenue: 'variational' as const, shortVenue: 'binance' as const,
+  };
+  const preview = await h.ex.nativePreview(varTicket, SESSION);
+  h.ex.startNative(command(preview.id), SESSION);
+
+  h.advance(5_000);
+  await h.ex.tickNative();
+  const openJobId = rule(h).jobId!;
+  assert.ok(Number(h.ex.jobView(openJobId).legs[0]!.priceBound) > 99000,
+    `expected Var ladder open priceBound > 99000, got ${h.ex.jobView(openJobId).legs[0]!.priceBound}`);
+  assert.equal((await settle(h, openJobId)).status, 'completed');
+  await h.ex.tickNative();
+  assert.equal(rule(h).phase, 'holding');
+
+  variational.setBook('BTCUSDT', { bid: '100000', ask: '100001' });
+  h.binance.setBook('BTCUSDT', { bid: '99899', ask: '99900' });
+  h.advance(5_000);
+  await h.ex.tickNative();
+  const closeJobId = rule(h).jobId!;
+  assert.ok(Number(h.ex.jobView(closeJobId).legs[0]!.priceBound) < 100000,
+    `expected Var ladder close priceBound < 100000, got ${h.ex.jobView(closeJobId).legs[0]!.priceBound}`);
+  assert.equal((await settle(h, closeJobId)).status, 'completed');
+  await h.ex.tickNative();
+  assert.deepEqual([rule(h).phase, rule(h).held], ['ended', '0']);
 }));
 
 test('运行中的金额梯度遇到盘口或发送前瞬时失败不锁人工，恢复后继续完成轮次', () => fixture(async h => {

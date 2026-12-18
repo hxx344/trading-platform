@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createExecutor, DEFAULT_BUDGETS, type PairPreview } from '../src/executor.ts';
+import { ContractError } from '../src/contracts.ts';
 import { VenueError, type QuoteOptions, type VenueConnector } from '../src/connector.ts';
 import { createVariationalConnector } from '../src/live/variational.ts';
 import { VARIATIONAL_SESSION_FILE, createVariationalSession } from '../src/monitor/variational-session.ts';
@@ -3781,4 +3782,41 @@ test('常规 Variational 首腿自动规则按价差与保护基点留出滑点�
   assert.equal((await settle(h, closeJobId)).status, 'completed');
   await h.ex.tickNative();
   assert.deepEqual([h.ex.nativeState().rules[0]!.phase, h.ex.nativeState().rules[0]!.completed], ['ended', 1]);
+}));
+
+test('规则轮询遇到预览失效、写者代际切换或停服信号保持等待不锁人工', () => fixture(async h => {
+  const transientCodes = ['preview_invalid', 'preview_generation', 'shutting_down'] as const;
+  let injected = 0;
+  h.ex.close();
+  h.ex = createExecutor({
+    store: h.store,
+    connectors: [h.binance, h.bybit],
+    now: () => h.clock.now,
+    nativeRules(db, execution) {
+      return createNativeRules(db, {
+        ...execution,
+        async preview(...args) {
+          if (injected < transientCodes.length) {
+            const code = transientCodes[injected++]!;
+            throw new ContractError(409, code, `模拟 ${code}`);
+          }
+          return execution.preview(...args);
+        },
+      });
+    },
+  });
+  assert.equal(h.ex.acquire(), true);
+  h.binance.setBook(manual.symbol, { bid: '98999', ask: '99000' });
+  h.bybit.setBook(manual.symbol, { bid: '100500', ask: '100501' });
+  const plan = await h.ex.nativePreview(auto, SESSION);
+  h.ex.startNative(confirm(plan.id), SESSION);
+
+  for (const code of transientCodes) {
+    await h.ex.tickNative();
+    const current = h.ex.nativeState().rules[0]!;
+    assert.equal(current.phase, 'waiting', `expected waiting on ${code}, got ${current.phase}: ${current.note}`);
+    assert.match(current.note, new RegExp(code));
+  }
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules[0]!.phase, 'working');
 }));

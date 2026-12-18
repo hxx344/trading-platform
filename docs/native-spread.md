@@ -1,6 +1,6 @@
 # 合约价差原生跨所套利
 
-## 去除开平仓路径非安全阻塞门槛（R3，回退基线 v0.315.0）
+## 去除开平仓路径非安全阻塞门槛（R3，回退基线 v0.316.0）
 
 **行为。** 清理原生跨所手动、自动、金额梯度与分时开平仓路径上不影响资金与合约安全的脆性拦截，减少任务空转与误转「需人工核对」：
 - **目录动态限额兼容**：首腿、对冲腿及延迟对冲前的合约复核不再因无害的 `catalogVersion` 哈希波动（如 Variational 每 30 秒刷新的 OLP 动态 `min_qty`/`max_qty`、各所限额或 `minNotional` 变动）直接报错；仍强制拦截 `contractSize`、`assetClass`、Gate 乘数（`quantityStep`）及首腿 `quantityStep` 变化，其余目录更新按当前实际委托量校验数量/价格步长及开仓 `minNotional`（平仓继续跳过 `minNotional`），首腿市价 IOC 另核对 `priceBound` 与最新 `tickSize` 对齐，Gate 延迟对冲对已成交首腿仅核对乘数与身份不误做下单量校验。
@@ -11,7 +11,7 @@
 
 **影响面与文件。** 涉及 `src/connector.ts`、`src/live/{public-books,gate-market,variational}.ts`、`src/legs/{pair-policy,executor}.ts`、`src/native-spread/{order-policy,execution,executor-runtime,rules}.ts` 及对应单测。不改 SQLite 表结构、`src/native-spread/records.ts` 持久化结构、L205 冲突仲裁与前端页面。
 
-**失败路径与回退。** 账户绑定/凭据/会话变化、`contractSize`/`assetClass`/`quantityStep`/Gate 乘数变化、外部改仓、持仓模式变化、外部活动委托、未标明价格原因的交易所拒单、分时非 IOC 撤单（`native_non_ioc`）、回报 `unknown` 超时、单边残腿、对冲被拒、以及部分成交后按原基线无法再拆的余量，全部继续严格进入 `review` 或 `attention` 并保留必要合约锁。旧版若读取到新 `endCode`（`native_pre_send`）会按未知结束码转 `review`（fail-closed），不会误续单。回退前先停止在途规则并核实两所委托与实际仓位，保留账本与配置切回 `v0.315.0`。
+**失败路径与回退。** 账户绑定/凭据/会话变化、`contractSize`/`assetClass`/`quantityStep`/Gate 乘数变化、外部改仓、持仓模式变化、外部活动委托、未标明价格原因的交易所拒单、分时非 IOC 撤单（`native_non_ioc`）、回报 `unknown` 超时、单边残腿、对冲被拒、以及部分成交后按原基线无法再拆的余量，全部继续严格进入 `review` 或 `attention` 并保留必要合约锁。旧版若读取到新 `endCode`（`native_pre_send`）会按未知结束码转 `review`（fail-closed），不会误续单。回退前先停止在途规则并核实两所委托与实际仓位，保留账本与配置切回 `v0.316.0`。
 
 **范围外。** 不改海力士调平 `guardRebalance`、`cex-wick`、原油/金油专用策略、跨所同窗时长（1500ms）、账户快照有效期（10s）与 Variational `MIN_LEAD_SLIPPAGE`（1 bp）；不接入真实账户下单验证。
 

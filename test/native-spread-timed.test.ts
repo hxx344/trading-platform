@@ -557,3 +557,58 @@ test('分时临发账户绑定失效属于安全红线，转人工而非自动�
   assert.equal(h.binance.arrived.place, 0);
   progress(h, 'review', '0.009', 0, 1);
 }));
+
+test('分时预览期间动态限额与开仓最小额变化自动重算完成预览，步长变化仍拒绝', () => fixture(async h => {
+  seed(h);
+  quote(h, 'close', true);
+  const orig = h.binance.instrument.bind(h.binance);
+
+  // 1. quantity_range: 首次读取后 maxQuantity 下调，planPair 触发 quantity_range 并自动重算为 0.003
+  let reads = 0;
+  h.binance.instrument = async (sym, opts) => {
+    reads++;
+    if (reads === 2) {
+      const inst = h.binance.instruments.get(sym)!;
+      inst.maxQuantity = '0.003';
+      inst.catalogVersion = 'v-timed-dyn-1';
+    }
+    return orig(sym, opts);
+  };
+  const closePlan = await h.ex.nativePreview(ticket('close'), SESSION);
+  assert.ok('native' in closePlan.intent);
+  assert.equal(closePlan.intent.native!.quantity, '0.003');
+
+  // 2. min_notional: 开仓首批因 minNotional 上调触发重算，在可用上限内自动收敛到新批量
+  quote(h, 'open', true);
+  const bnInst = h.binance.instruments.get(symbol)!;
+  bnInst.maxQuantity = '0.002';
+  bnInst.minNotional = '5';
+  let minReads = 0;
+  h.binance.instrument = async (sym, opts) => {
+    minReads++;
+    if (minReads === 2) {
+      bnInst.maxQuantity = '0.004';
+      bnInst.minNotional = '250';
+      bnInst.catalogVersion = 'v-timed-min-2';
+    }
+    return orig(sym, opts);
+  };
+  const openPlan = await h.ex.nativePreview(ticket('open', { totalQuantity: '0.006', maxQuantity: '0.004' }), SESSION);
+  assert.ok('native' in openPlan.intent);
+  assert.equal(openPlan.intent.native!.quantity, '0.003');
+
+  // 3. step 变化：即使触发 quantity_range 重试也立刻拒绝 native_instrument
+  bnInst.minNotional = '5';
+  bnInst.maxQuantity = '100';
+  let stepReads = 0;
+  h.binance.instrument = async (sym, opts) => {
+    stepReads++;
+    if (stepReads === 2) {
+      bnInst.maxQuantity = '0.003';
+      bnInst.quantityStep = '0.002';
+      bnInst.catalogVersion = 'v-timed-step-3';
+    }
+    return orig(sym, opts);
+  };
+  await assert.rejects(h.ex.nativePreview(ticket('open', { totalQuantity: '0.008', maxQuantity: '0.004' }), SESSION), { code: 'native_instrument' });
+}));

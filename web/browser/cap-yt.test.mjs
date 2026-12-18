@@ -481,6 +481,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     const alertsPostRelease = Promise.withResolvers();
     const staleGetHeld = Promise.withResolvers();
     const staleGetRelease = Promise.withResolvers();
+    const staleGetDone = Promise.withResolvers();
     await page.route('**/api/cap-yt/alerts/config', async route => {
       const response = await route.fetch();
       alertsPostHeld.resolve();
@@ -494,22 +495,24 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
       await subNav.getByRole('link', { name: '仓位与收益' }).click();
       assert.equal(await page.evaluate(() => location.hash), '#/cap-yt');
       await page.route('**/api/cap-yt/alerts', async route => {
-        const response = await route.fetch();
-        const body = await response.json();
-        staleGetHeld.resolve();
-        await staleGetRelease.promise;
         try {
+          const response = await route.fetch();
+          const body = await response.json();
+          staleGetHeld.resolve();
+          await staleGetRelease.promise;
           await route.fulfill({
             status: 200,
             contentType: 'application/json',
             body: JSON.stringify({
               ...body,
               revision: 1,
-              config: { ...body.config, impliedApyHighPct: 17.5 },
+              config: { ...body.config, enabled: false, impliedApyHighPct: 17.5 },
             }),
           });
         } catch {
           // 若 POST 成功后 commit 中止了在途 GET，route.fulfill 抛错属预期中止
+        } finally {
+          staleGetDone.resolve();
         }
       }, { times: 1 });
       await subNav.getByRole('link', { name: /告警与配置/ }).click();
@@ -520,12 +523,19 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     } finally {
       alertsPostRelease.resolve();
     }
-    await alertsPanel.getByText(/已保存并启用飞书告警/).waitFor();
-    staleGetRelease.resolve();
+    try {
+      await alertsPanel.getByText(/已保存并启用飞书告警/).waitFor();
+      // 在旧 GET 仍被挂起时，commit(updated) 必须已立即回填 alertsRes.data（不再停留在加载占位）
+      await alertsPanel.getByText('暂无触发记录').waitFor();
+    } finally {
+      staleGetRelease.resolve();
+    }
+    await staleGetDone.promise;
     assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '18.2', '在途旧 GET 被中止后表单必须停在 revision=2');
     assert.equal(await alertsPanel.getByRole('button', { name: '保存告警设置' }).isDisabled(), true);
+    await alertsPanel.getByText(/已开启 · 6 项/).waitFor();
 
-    // 额外验证单调版本保护：即便离页重进拿到迟到低版本 GET（revision=1 < baseRevision=2），也绝不回滚或误报冲突
+    // 额外验证单调版本保护：即便离页重进拿到迟到低版本 GET（revision=1 < baseRevision=2），也绝不回滚表单或顶部状态胶囊，且不误报冲突
     await subNav.getByRole('link', { name: '仓位与收益' }).click();
     let staleGetServed = false;
     await page.route('**/api/cap-yt/alerts', async route => {
@@ -538,7 +548,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
         body: JSON.stringify({
           ...body,
           revision: 1,
-          config: { ...body.config, impliedApyHighPct: 17.5 },
+          config: { ...body.config, enabled: false, impliedApyHighPct: 17.5 },
         }),
       });
     }, { times: 1 });
@@ -546,6 +556,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await alertsPanel.getByText('暂无触发记录').waitFor();
     assert.equal(staleGetServed, true);
     assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '18.2', '低版本 GET 不得回滚已保存的高版本配置');
+    await alertsPanel.getByText(/已开启 · 6 项/).waitFor();
     assert.equal(await alertsPanel.getByText(/告警配置已在别处更新/).count(), 0, '低版本 GET 不得误报远端已更新');
 
     // 验证 409 乐观锁冲突跨页签保留 + 载入最新设置恢复

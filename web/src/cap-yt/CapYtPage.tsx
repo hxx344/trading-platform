@@ -465,14 +465,13 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     setAlertsNotice(null);
     setAlertsStaleConflict(false);
     try {
-      const updated = await api<CapYtAlertsView>(CAP_YT_ALERTS_CONFIG_PATH, {
+      const updated = parseCapYtAlertsView(await api<unknown>(CAP_YT_ALERTS_CONFIG_PATH, {
         body: { expectedRevision: alertsEditor.baseRevision, config: parsed.config },
         timeoutMs: CAP_YT_ALERTS_WRITE_TIMEOUT_MS,
-      });
-      if (seq !== alertsOpSeqRef.current) return;
-      // 无论当前是否停留在告警页签都立即 commit，若已切回则中止在途旧 GET（L089）
+      }));
+      if (!mounted.current || seq !== alertsOpSeqRef.current) return;
+      // 跨子页签切换时 CapYtPage 保持挂载：立即 commit 中止在途旧 GET（L089），同时防止已卸载旧实例污染新挂载实例
       alertsRes.commit(updated);
-      if (!mounted.current) return;
       setAlertsEditor({
         baseRevision: updated.revision,
         baseConfig: updated.config,
@@ -505,10 +504,9 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     setAlertsReloading(true);
     setAlertsNotice(null);
     try {
-      const latest = await api<CapYtAlertsView>(CAP_YT_ALERTS_PATH, { timeoutMs: CAP_YT_READ_TIMEOUT_MS });
-      if (seq !== alertsOpSeqRef.current) return;
+      const latest = parseCapYtAlertsView(await api<unknown>(CAP_YT_ALERTS_PATH, { timeoutMs: CAP_YT_READ_TIMEOUT_MS }));
+      if (!mounted.current || seq !== alertsOpSeqRef.current) return;
       alertsRes.commit(latest);
-      if (!mounted.current) return;
       setAlertsEditor({
         baseRevision: latest.revision,
         baseConfig: latest.config,

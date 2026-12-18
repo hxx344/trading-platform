@@ -77,11 +77,12 @@ export function CapYtAlertsPanel({
   const remoteChanged = Boolean(editor && data && data.revision > editor.baseRevision);
   const setDraft = onDraftChange;
 
-  const effectiveEnabled = data ? data.config.enabled : (summary?.enabled ?? false);
+  const effectiveConfig = data && (!editor || data.revision >= editor.baseRevision) ? data.config : editor?.baseConfig;
+  const effectiveEnabled = effectiveConfig ? effectiveConfig.enabled : (summary?.enabled ?? false);
   const effectiveScanOk = data
     ? ((!data.scan.ptActive || data.scan.ptOk) && (!data.scan.morphoCreateActive || data.scan.morphoCreateOk))
     : (summary?.scanOk ?? true);
-  const activeCount = data ? countActiveCapYtAlertRules(data.config) : (summary?.activeRuleCount ?? 0);
+  const activeCount = effectiveConfig ? countActiveCapYtAlertRules(effectiveConfig) : (summary?.activeRuleCount ?? 0);
   const draft = editor?.draft ?? null;
   const inputsDisabled = saving || reloading || Boolean(data && !data.storageAvailable);
   const disableSave = !data || !data.storageAvailable || saving || reloading || !dirty;

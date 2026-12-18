@@ -638,16 +638,23 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
       await assertCleanLayout(page, label);
     }
 
-    // 未知子路由安全回落到总览驾驶舱
-    await page.goto(site.origin + '/#/cap-yt/unknown');
-    await page.waitForFunction(() => !document.querySelector('.capyt-page'));
-
+    // 离开 Cap YT 前核验：未挂载外壳接口与预期 409 外零 4xx/5xx（也不得误发 /api/risk/overview）
     const expected409s = failedUrls.filter(u => u === '409 /api/cap-yt/alerts/config');
     assert.equal(expected409s.length, 1, `应恰好触发 1 次预期 409 乐观锁冲突（failedUrls=${JSON.stringify(failedUrls)}）`);
     assert.deepEqual(
       failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u) && u !== '409 /api/cap-yt/alerts/config'),
       [],
       `非预期 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`,
+    );
+
+    // 未知子路由安全回落到总览驾驶舱（OverviewPage 静态直连会立刻发起 /api/risk/overview，本 mock 未挂载驾驶舱接口故预期 404）
+    await page.goto(site.origin + '/#/cap-yt/unknown');
+    await page.waitForFunction(() => !document.querySelector('.capyt-page'));
+
+    assert.deepEqual(
+      failedUrls.filter(u => !/^404 \/api\/(update|host|read-token|risk\/overview)$/.test(u) && u !== '409 /api/cap-yt/alerts/config'),
+      [],
+      `回落总览后非预期 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`,
     );
     assert.deepEqual(
       consoleErrors.filter(m => !m.includes('status of 404') && !m.includes('status of 409')),

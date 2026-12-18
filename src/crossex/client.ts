@@ -751,7 +751,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         (orderId && 'orderId' in watch && watch.orderId && orderId !== watch.orderId)) throw new OrderEvidence(true);
   }
   async function request(method: 'GET' | 'POST' | 'DELETE', path: string, query = '', payload?: Row,
-    timeoutMs = 6000): Promise<HttpReply & { headers: Headers }> {
+    timeoutMs = 6000, allowUnparsed = false): Promise<HttpReply & { headers: Headers }> {
     const write = method !== 'GET';
     const body = payload ? JSON.stringify(payload) : undefined;
     const timestamp = String(Math.floor(Date.now() / 1000));
@@ -765,7 +765,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }, timeoutMs, {
         url: HOST + PREFIX + path + (query ? '?' + query : ''), method, body,
         headers: { ...signed, Accept: 'application/json', 'Content-Type': 'application/json' },
-        ...(write ? {} : { allowUnparsed: true }),
+        ...(!write && allowUnparsed ? { allowUnparsed: true } : {}),
       }, {
         signal: new AbortController().signal,
         beforeSend: write ? () => {
@@ -788,7 +788,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
 
   function dataOf({ data, status }: HttpReply, write = false): unknown {
     if (!write && (status === 401 || status === 403)) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
-    if (!write && data === undefined) throw new ReadFailure('CrossEx 读取超时或连接异常');
+    if (!write && status === 200 && data === undefined) throw new ReadFailure('CrossEx 读取超时或连接异常');
     if (status === 200 || (write && status === 202)) return data;
     if (write) throw new Error('CrossEx 写入结果未知，请按原请求核对');
     throw new ReadFailure('CrossEx 查询失败，请检查账户与权限');
@@ -846,9 +846,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     }
     return data;
   }
-  async function listReply(path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs = 6000) {
+  async function listReply(path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs = 6000, allowUnparsed = false) {
     try {
-      const reply = await request('GET', path, query, undefined, timeoutMs);
+      const reply = await request('GET', path, query, undefined, timeoutMs, allowUnparsed);
       observe(watch, reply.data, path === 'history_trades' ? 'trades' : 'orders');
       return { data: dataOf(reply), headers: reply.headers };
     } finally {
@@ -988,7 +988,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       // Never attach watch here so paginated browsing cannot block settlement or overflow MAX_ALIASES.
       const path = kind === 'orders' ? 'history_orders' : 'history_trades';
       const query = `symbol=${symbol(venue)}&page=${page}&limit=${HISTORY_LIMIT}`;
-      const reply = await listReply(path, query, undefined, 4000);
+      const reply = await listReply(path, query, undefined, 4000, true);
       const rawRows = rows(reply.data, HISTORY_LIMIT);
       const headers = parsePageHeaders(reply.headers);
       if (kind === 'orders') {

@@ -1422,11 +1422,37 @@ test('CrossEx historyPage 按场所与页码拉取、统计异场所/非 KORU �
   await assert.rejects(badParams.client.historyPage!('trades', 'GATE', 0), /分页参数无效/);
   assert.equal(badParams.calls.length, 0);
 
-  // 401 and 403 throw ReadFailure with auth=true
+  // 401 and 403 throw ReadFailure with auth=true even for plain-text bodies
   for (const status of [401, 403]) {
     await assert.rejects(
       fixture({ history_trades: new Response('denied', { status }) }, undefined, '19').client.historyPage!('trades', 'GATE', 1),
       (err: unknown) => err instanceof ReadFailure && err.auth === true,
     );
+  }
+  // 500 plain-text on historyPage throws non-auth ReadFailure with query error message
+  await assert.rejects(
+    fixture({ history_trades: new Response('<html>502</html>', { status: 502 }) }, undefined, '19').client.historyPage!('trades', 'GATE', 1),
+    (err: unknown) => err instanceof ReadFailure && err.auth === false && err.message === 'CrossEx 查询失败，请检查账户与权限',
+  );
+  // Regression (P1): detail()/lookup()/proveMissing() keep allowUnparsed=false so HTTP 200 non-JSON never turns into OrderEvidence
+  const nonJsonDetail = fixture({ [`orders/${intent.text}`]: new Response('<html>gateway</html>', { status: 200 }) }, undefined, '19');
+  await assert.rejects(
+    nonJsonDetail.client.lookup(intent, null),
+    (err: unknown) => err instanceof ReadFailure && !(err instanceof OrderEvidence),
+  );
+  const nowSpy = Date.now;
+  Date.now = () => Number(stamp) + 180_000;
+  try {
+    const nonJsonProve = fixture({
+      [`orders/${intent.text}`]: new Response('<html>gateway</html>', { status: 200 }),
+      history_orders: [],
+      history_trades: [],
+    }, undefined, '19');
+    await assert.rejects(
+      nonJsonProve.client.proveMissing(intent, Number(stamp)),
+      (err: unknown) => err instanceof ReadFailure && !(err instanceof OrderEvidence),
+    );
+  } finally {
+    Date.now = nowSpy;
   }
 });

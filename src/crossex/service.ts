@@ -185,7 +185,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   let latestAccountCache: { account: Account; bindingFingerprint: string; updatedAt: number } | null = null;
   let historyEpoch = 0;
   let historyCache: HistoryCache | null = null;
-  let historyInflight: { bindingVersion: string; epoch: number; promise: Promise<HistoryCache> } | null = null;
+  let historyInflight: { bindingVersion: string; epoch: number; mode: 'initial' | 'refresh' | 'loadMore'; promise: Promise<HistoryCache> } | null = null;
   function clearHistoryCache() {
     historyEpoch++;
     historyCache = null;
@@ -1253,6 +1253,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       throw conflict('账户连接已变化，请刷新后重试');
     }
     if (!binding) throw conflict('尚未连接专用 Gate CrossEx 账户');
+    const reqMode: 'initial' | 'refresh' | 'loadMore' = refresh ? 'refresh' : loadMore ? 'loadMore' : 'initial';
+    // Wait out an in-flight batch of a different mode so refresh never reuses loadMore and loadMore never inherits refresh's 502.
+    while (historyInflight && historyInflight.bindingVersion === currentBindingVersion && historyInflight.epoch === historyEpoch && historyInflight.mode !== reqMode) {
+      await historyInflight.promise.catch(() => {});
+      if (stopping || context?.stopped() || book.state.bindingVersion !== currentBindingVersion) {
+        throw conflict('账户连接或服务状态已变化，请重试');
+      }
+    }
     const cached = readValidHistoryCache(binding, currentBindingVersion);
     if (cached && !refresh && !loadMore) {
       cached.lastAccessAt = now();
@@ -1268,7 +1276,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     }
     const epoch = historyEpoch;
     let activeFlight = historyInflight;
-    if (!activeFlight || activeFlight.bindingVersion !== currentBindingVersion || activeFlight.epoch !== epoch) {
+    if (!activeFlight || activeFlight.bindingVersion !== currentBindingVersion || activeFlight.epoch !== epoch || activeFlight.mode !== reqMode) {
       const baseCache = refresh ? null : cached;
       const promise = (async (): Promise<HistoryCache> => {
         assertActive();
@@ -1288,9 +1296,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           const map = kind === 'orders' ? orderStreams : tradeStreams;
           return map.GATE.rows.size + map.BINANCE.rows.size + map.OKX.rows.size;
         };
+        // Prioritize trades before orders so slow order endpoints cannot starve the primary trades view.
         const tasks: Array<HistoryStreamCache<Order> | HistoryStreamCache<Trade>> = [
-          ...venues.map(v => orderStreams[v]),
           ...venues.map(v => tradeStreams[v]),
+          ...venues.map(v => orderStreams[v]),
         ].filter(s => s.hasMore);
         const deadline = now() + HISTORY_BATCH_DEADLINE_MS;
         let abortAll = false;
@@ -1463,12 +1472,12 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           }
         };
         await Promise.all(Array.from({ length: Math.min(HISTORY_MAX_CONCURRENCY, tasks.length) }, worker));
+        if (stopping || context?.stopped() || epoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion) {
+          throw conflict('账户连接或服务状态已变化，请重试');
+        }
         if (authError) {
           clearHistoryCache();
           throw new ContractError(502, 'crossex_auth_failed', (authError as ReadFailure).message);
-        }
-        if (stopping || context?.stopped() || epoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion) {
-          throw conflict('账户连接或服务状态已变化，请重试');
         }
         let creds: ReturnType<typeof readCredentials>;
         try { creds = readCredentials(dir); } catch {
@@ -1481,6 +1490,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         }
         if (refresh && totalSuccessPages === 0 && cached) {
           throw new ContractError(502, 'history_refresh_failed', firstNonAuthError ?? 'CrossEx 历史记录刷新失败，已保留旧快照');
+        }
+        if (loadMore && baseCache && totalSuccessPages === 0 && tasks.length > 0) {
+          throw new ContractError(502, 'history_load_more_failed', firstNonAuthError ?? 'CrossEx 继续加载失败，已保留原记录');
         }
         if (!baseCache && totalSuccessPages === 0 && tasks.length > 0) {
           throw new ContractError(502, 'history_load_failed', firstNonAuthError ?? 'CrossEx 历史记录读取失败，请稍后重试');
@@ -1500,8 +1512,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           }
         }
         const acct = latestAccount();
-        const loadedAt = now();
-        const openOrdersIncluded = Boolean(acct && acct.updatedAt <= loadedAt && loadedAt - acct.updatedAt < ACCOUNT_OPEN_ORDERS_MAX_AGE_MS);
+        const checkedAt = now();
+        // Only cold start and refresh advance loadedAt; loadMore preserves the original snapshot timestamp (L049).
+        const loadedAt = baseCache ? baseCache.loadedAt : checkedAt;
+        const openOrdersIncluded = Boolean(acct && acct.updatedAt <= checkedAt && checkedAt - acct.updatedAt < ACCOUNT_OPEN_ORDERS_MAX_AGE_MS);
         const openOrders = openOrdersIncluded && acct ? acct.account.openOrders : [];
         const analysis = analyzeCrossExHistory(mergedOrders, mergedTrades, {
           ordersTruncated,
@@ -1515,7 +1529,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           uid: binding.uid,
           bindingFingerprint: binding.fingerprint,
           loadedAt,
-          lastAccessAt: loadedAt,
+          lastAccessAt: checkedAt,
           orderStreams,
           tradeStreams,
           mergedOrders,
@@ -1531,7 +1545,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       })().finally(() => {
         if (historyInflight?.promise === promise) historyInflight = null;
       });
-      activeFlight = { bindingVersion: currentBindingVersion, epoch, promise };
+      activeFlight = { bindingVersion: currentBindingVersion, epoch, mode: reqMode, promise };
       historyInflight = activeFlight;
     }
     const result = await activeFlight.promise;
@@ -1539,8 +1553,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       throw conflict('账户连接或服务状态已变化，请重试');
     }
     const activeCache = readValidHistoryCache(binding, currentBindingVersion) ?? result;
-    activeCache.lastAccessAt = now();
-    return sliceHistoryCache(activeCache, view, venue, page, pageSize, resetFromStart);
+    if (activeCache === historyCache) activeCache.lastAccessAt = now();
+    return sliceHistoryCache(activeCache, view, venue, resetFromStart ? 1 : page, pageSize, resetFromStart);
   }
 
   return {

@@ -3350,6 +3350,18 @@ test('CrossEx history 多页编排：批次上限续拉、跨页重叠去重、�
       if (kind === 'trades' && venue === 'OKX') {
         return { rows: [tradeRow('OKX', 'bh-1', baseAt)], rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders({ hasContentRange: true }) };
       }
+      if (kind === 'trades' && venue === 'GATE') {
+        return { rows: [tradeRow('GATE', 'bh-g1', baseAt)], rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders({ offset: 100 }) };
+      }
+      if (kind === 'orders' && venue === 'GATE') {
+        return { rows: Array.from({ length: 50 }, (_, i) => orderRow('GATE', `bh-o-${i}`, baseAt - i)), rawCount: 50, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders({ limit: 50 }) };
+      }
+      if (kind === 'orders' && venue === 'BINANCE') {
+        return { rows: [orderRow('BINANCE', 'bh-b1', baseAt)], rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders({ total: 0 }) };
+      }
+      if (kind === 'orders' && venue === 'OKX') {
+        return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders({ headerInvalid: true }) };
+      }
       return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
     }
     if (mode === 'partial-err') {
@@ -3422,11 +3434,12 @@ test('CrossEx history 多页编排：批次上限续拉、跨页重叠去重、�
   assert.equal(retained.loadedAt, prevLoadedAt);
   assert.equal(retained.totalItems, 620);
 
-  // Idle eviction (>10m) + loadMore=1 sets resetFromStart=true
+  // Idle eviction (>10m) + loadMore=1 from page=5 sets resetFromStart=true AND resets page to 1
   f.flags.now += 10 * 60_000 + 1000;
   mode = 'overlap';
-  const reset = await f.service.history({ loadMore: true }, subject);
+  const reset = await f.service.history({ loadMore: true, page: 5 }, subject);
   assert.equal(reset.resetFromStart, true);
+  assert.equal(reset.page, 1);
   assert.equal(reset.overlapDetected, true);
   assert.equal(reset.totalItems, 120);
   assert.equal(reset.complete, true);
@@ -3441,42 +3454,119 @@ test('CrossEx history 多页编排：批次上限续拉、跨页重叠去重、�
   const fm = await f.service.history({ refresh: true }, subject);
   assert.equal(fm.streams.find(s => s.venue === 'GATE' && s.kind === 'orders')!.truncatedReason, 'filter-mismatch');
 
-  // pagination-mismatch
+  // pagination-mismatch (empty total>offset, Content-Range, badOffset, badLimit, totalTooSmall, headerInvalid)
   mode = 'bad-header';
   const bh = await f.service.history({ refresh: true }, subject);
-  assert.equal(bh.streams.find(s => s.venue === 'BINANCE' && s.kind === 'trades')!.truncatedReason, 'pagination-mismatch');
-  assert.equal(bh.streams.find(s => s.venue === 'OKX' && s.kind === 'trades')!.truncatedReason, 'pagination-mismatch');
+  for (const [venue, kind] of [['BINANCE', 'trades'], ['OKX', 'trades'], ['GATE', 'trades'], ['GATE', 'orders'], ['BINANCE', 'orders'], ['OKX', 'orders']] as const) {
+    assert.equal(bh.streams.find(s => s.venue === venue && s.kind === kind)!.truncatedReason, 'pagination-mismatch', `${venue}:${kind}`);
+  }
 
-  // partial error preserves healthy streams & retries on loadMore
+  // partial error preserves healthy streams; after >60s, loadMore all-fail rejects 502 & keeps loadedAt, partial retry preserves original loadedAt (L049)
   mode = 'partial-err';
   const pe = await f.service.history({ refresh: true }, subject);
+  const peLoadedAt = pe.loadedAt;
   assert.equal(pe.totalItems, 1);
   assert.equal(pe.canLoadMore, true);
   assert.equal(pe.streams.find(s => s.venue === 'OKX' && s.kind === 'trades')!.truncatedReason, 'error');
+  f.flags.now += 61_000;
+  mode = 'all-err';
+  await assert.rejects(
+    f.service.history({ loadMore: true }, subject),
+    (e: unknown) => e instanceof ContractError && e.status === 502 && e.code === 'history_load_more_failed',
+  );
+  const afterLoadMoreFail = await f.service.history({ page: 1 }, subject);
+  assert.equal(afterLoadMoreFail.loadedAt, peLoadedAt);
+  assert.equal(afterLoadMoreFail.stale, true);
   mode = 'overlap';
   const retried = await f.service.history({ loadMore: true }, subject);
   assert.equal(retried.streams.find(s => s.venue === 'OKX' && s.kind === 'trades')!.complete, true);
+  assert.equal(retried.loadedAt, peLoadedAt);
+  assert.equal(retried.stale, true);
 
-  // time-budget
+  // time-budget: trades run before orders so trades still make progress even when budget expires
   mode = 'time-budget';
   timeStep = 0;
   const tb = await f.service.history({ refresh: true }, subject);
   assert.ok(tb.streams.some(s => s.truncatedReason === 'time-budget' && s.hasMore));
+  assert.ok(tb.streams.filter(s => s.kind === 'trades').some(s => s.loadedPages >= 1));
 
-  // auth failure aborts, clears cache, returns 502 (not 401!)
+  // auth failure aborts, clears cache (next non-refresh read hits historyPage again), returns 502 (not 401!)
   mode = 'auth-err';
   await assert.rejects(f.service.history({ refresh: true }, subject), (e: unknown) => e instanceof ContractError && e.status === 502 && e.code === 'crossex_auth_failed');
+  mode = 'overlap';
+  const callsAfterAuthErr = calls;
+  await f.service.history({ page: 1 }, subject);
+  assert.ok(calls > callsAfterAuthErr);
 
   // Same-UID key rotation invalidates cache
-  mode = 'overlap';
-  await f.service.history({ refresh: true }, subject);
   const rotatedVer = (await f.read()).bindingVersion;
   await f.send('setup', { bindingVersion: rotatedVer, credentials: { key: 'new-key', secret: 'new-secret' } });
   const callsAfterRotate = calls;
   await f.service.history({ page: 1 }, subject);
   assert.ok(calls > callsAfterRotate);
 
-  // memory-cap stops without exceeding 10,000 rows per kind (wait: single stream hard-caps at 50 pages=5,000, so combine 3 venues = 15,000 -> cap at 10,000!)
+  // Stale in-flight authError from previous binding must NOT wipe the new binding's cache
+  let releaseOldAuth!: () => void;
+  let oldCallStarted!: () => void;
+  const oldAuthGate = new Promise<void>(r => { releaseOldAuth = r; });
+  const oldStarted = new Promise<void>(r => { oldCallStarted = r; });
+  f.flags.reads.historyPage = (async (kind: 'orders' | 'trades', venue: Venue, page: number) => {
+    if (kind === 'trades' && venue === 'GATE') {
+      oldCallStarted();
+      await oldAuthGate;
+      throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
+    }
+    return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  }) as CrossExClient['historyPage'];
+  const staleAuthReq = f.service.history({ refresh: true }, subject);
+  await oldStarted;
+  const verBeforeSecondRotate = (await f.read()).bindingVersion;
+  await f.send('setup', { bindingVersion: verBeforeSecondRotate, credentials: { key: 'new-key-2', secret: 'new-secret-2' } });
+  let newCalls = 0;
+  f.flags.reads.historyPage = (async () => {
+    newCalls++;
+    return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  }) as CrossExClient['historyPage'];
+  await f.service.history({ page: 1 }, subject);
+  const newCallsAfterLoad = newCalls;
+  releaseOldAuth();
+  await assert.rejects(staleAuthReq, /已变化|重试/);
+  await f.service.history({ page: 1 }, subject);
+  assert.equal(newCalls, newCallsAfterLoad); // new binding cache survived!
+
+  // Mode separation: concurrent refresh=1 failure does NOT fail loadMore=1 with history_refresh_failed
+  let releaseRefreshErr!: () => void;
+  let refreshStarted!: () => void;
+  const refreshGate = new Promise<void>(r => { releaseRefreshErr = r; });
+  const refreshBegin = new Promise<void>(r => { refreshStarted = r; });
+  let phase: 'seed' | 'fail' = 'seed';
+  let failBudget = 6;
+  f.flags.reads.historyPage = (async (kind: 'orders' | 'trades', venue: Venue) => {
+    if (phase === 'seed') {
+      if (kind === 'trades' && venue === 'OKX') throw new Error('CrossEx 读取超时或连接异常');
+      if (kind === 'trades' && venue === 'GATE') return { rows: [tradeRow('GATE', 'ms-1', baseAt)], rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+      return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    }
+    if (phase === 'fail' && failBudget > 0) {
+      failBudget--;
+      refreshStarted();
+      await refreshGate;
+      throw new Error('CrossEx 读取超时或连接异常');
+    }
+    return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  }) as CrossExClient['historyPage'];
+  await f.service.history({ refresh: true }, subject);
+  phase = 'fail';
+  const inflightRefresh = f.service.history({ refresh: true }, subject);
+  await refreshBegin;
+  const queuedLoadMore = f.service.history({ loadMore: true }, subject);
+  releaseRefreshErr();
+  await assert.rejects(inflightRefresh, (e: unknown) => e instanceof ContractError && e.code === 'history_refresh_failed');
+  // queuedLoadMore waited for refresh to settle, then succeeded with remaining calls
+  const loadMoreRes = await queuedLoadMore;
+  assert.equal(loadMoreRes.complete, true);
+
+  // memory-cap stops without exceeding 10,000 rows per kind (3 venues = 15,000 -> cap at 10,000)
   f.flags.reads.historyPage = (async (kind: 'orders' | 'trades', venue: Venue, page: number) => {
     if (kind !== 'trades') return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
     const rows = Array.from({ length: 100 }, (_, i) => tradeRow(venue, `mc-${page}-${i}`, baseAt - (page * 100 + i)));
@@ -3489,9 +3579,44 @@ test('CrossEx history 多页编排：批次上限续拉、跨页重叠去重、�
   assert.ok(capRes.totalItems <= 10_000);
   assert.ok(capRes.streams.some(s => s.kind === 'trades' && s.truncatedReason === 'memory-cap'));
 
-  // Non-blocking isolation: pending order history browsing does not crash or touch evidence
+  // Non-blocking isolation: browsing history while a pending order is unresolved must NOT mutate pending evidence
+  f.flags.unknown = true;
+  f.flags.missing = true;
+  f.flags.hideHistory = true;
   await f.start();
   await f.tick();
   const stateBefore = await f.read();
-  assert.ok(stateBefore.pendingId === null || typeof stateBefore.pendingId === 'string');
+  assert.ok(stateBefore.job?.pending);
+  let histHits = 0;
+  f.flags.reads.historyPage = (async (kind: 'orders' | 'trades', venue: Venue) => {
+    histHits++;
+    if (kind === 'trades' && venue === 'GATE') {
+      return { rows: [tradeRow('GATE', 'iso-t1', baseAt, 'BUY', { orderId: 'phantom-999' })], rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+    }
+    return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  }) as CrossExClient['historyPage'];
+  const isoRes = await f.service.history({ refresh: true }, subject);
+  assert.ok(histHits > 0);
+  assert.equal(isoRes.totalItems, 1);
+  const stateAfter = await f.read();
+  assert.equal(stateAfter.pendingId, stateBefore.pendingId);
+  assert.equal(stateAfter.pendingFill, stateBefore.pendingFill);
+  assert.equal(stateAfter.pendingPositive, stateBefore.pendingPositive);
+  assert.equal(stateAfter.pendingConflict, stateBefore.pendingConflict);
+
+  // beginStop() cancels/rejects in-flight history browsing
+  let releaseStopGate!: () => void;
+  let stopGateStarted!: () => void;
+  const stopGate = new Promise<void>(r => { releaseStopGate = r; });
+  const stopStarted = new Promise<void>(r => { stopGateStarted = r; });
+  f.flags.reads.historyPage = (async () => {
+    stopGateStarted();
+    await stopGate;
+    return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  }) as CrossExClient['historyPage'];
+  const reqDuringStop = f.service.history({ refresh: true }, subject);
+  await stopStarted;
+  f.service.beginStop();
+  releaseStopGate();
+  await assert.rejects(reqDuringStop, /已变化|停止/);
 });

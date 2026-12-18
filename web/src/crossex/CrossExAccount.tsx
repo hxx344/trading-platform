@@ -627,7 +627,7 @@ export function History({ state, open, onToggle, onExpired }: { state: State; op
     </summary>
     <div className="panel-body">
       <div className="cx-seg cx-seg-wrap">{(['open', 'orders', 'trades', 'all'] as const).map(key =>
-        <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>{labels[key]}</button>)}</div>
+        <button key={key} type="button" aria-pressed={tab === key} onClick={() => setTab(key)}>{labels[key]}</button>)}</div>
       {tab === 'all'
         ? (open ? <CrossExAllTrades key={`${state.sessionScope}:${state.bindingVersion}`} bindingVersion={state.bindingVersion} onExpired={onExpired} /> : null)
         : <>

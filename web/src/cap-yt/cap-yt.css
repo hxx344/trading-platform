@@ -62,7 +62,7 @@
 .aster-desk .capyt-tag.info{color:var(--accent);border-color:var(--accent-border);background:var(--accent-subtle)}
 .aster-desk .capyt-tag.warn{color:var(--warning);border-color:var(--warning-border);background:var(--warning-soft)}
 .aster-desk .capyt-tag.err{color:var(--error);border-color:var(--error-border);background:var(--error-soft)}
-.aster-desk .capyt-cell-sub{display:block;margin-top:2px;font-size:.7rem;color:var(--text-muted);font-weight:400}
+.aster-desk .capyt-cell-sub{display:block;margin-top:2px;font-size:.7rem;color:var(--text-tertiary);font-weight:400}
 .aster-desk .capyt-hedge-ops{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .aster-desk .capyt-note-text{font-size:.78rem;color:var(--text-secondary)}
 .aster-desk .capyt-btn-group{display:inline-flex;gap:4px}

@@ -705,21 +705,34 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
 }
 
 // Private reads and pushes can finish before the POST identifies the exchange ID.
-// Retain only normalized facts, including mismatched texts. They are not evidence
-// for this intent unless its independently established ID later matches.
-export function collectEvidence(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'exact' | 'detail') {
-  const result = classify(watch, lines, kind);
+// Retain only normalized facts. Incremental orders also keep mismatched texts to
+// veto auto-cancel on ID collisions; FOK keeps only textless rows whose identity
+// parameters match the intent. Neither claims a fill until the ID binds.
+export function candidateAliases(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'exact' | 'detail') {
   const aliases: Observation[] = [];
-  if (isIncrementalOrder(watch.intent) && !watch.orderId && !result.seen.some(fact => fact.orderId)) {
-    for (const line of lines) {
-      const { row } = line;
-      if ((row.user_id != null && row.user_id !== watch.uid) ||
-          row.text === watch.intent.text || row.client_order_id === watch.intent.text) continue;
-      const orderId = usable(() => id(row.order_id));
-      if (!orderId) continue;
-      for (const fact of classify({ ...watch, orderId }, [line], kind).seen) aliases.push({ ...fact, orderId });
+  const inc = isIncrementalOrder(watch.intent);
+  for (const line of lines) {
+    const { row, trade } = line;
+    if ((row.user_id != null && row.user_id !== watch.uid) ||
+        row.text === watch.intent.text || row.client_order_id === watch.intent.text) continue;
+    const orderId = usable(() => id(row.order_id));
+    if (!orderId) continue;
+    if (!inc && (!absent(row.text) || !absent(row.client_order_id) ||
+        (kind === 'detail' && row.user_id == null) || paramConflict(row, watch.intent, trade))) continue;
+    for (const fact of classify({ ...watch, orderId }, [line], kind).seen) {
+      if (!inc && fact.at === undefined && fact.filled === undefined && !fact.positive &&
+          !fact.conflict && !fact.identityConflict && fact.tradeId === undefined) continue;
+      aliases.push({ ...fact, orderId });
     }
   }
+  return aliases;
+}
+
+export function collectEvidence(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'exact' | 'detail') {
+  const result = classify(watch, lines, kind);
+  const aliases = !watch.orderId && !result.seen.some(fact => fact.orderId)
+    ? candidateAliases(watch, lines, kind)
+    : [];
   if (result.seen.length || aliases.length) watch.record(result.seen, aliases);
   return result;
 }

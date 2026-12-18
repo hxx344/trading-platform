@@ -1,4 +1,4 @@
-import { alreadyCaptured, classify, collectEvidence, evidenceRows, type EvidenceRow } from './client.ts';
+import { alreadyCaptured, candidateAliases, classify, collectEvidence, evidenceRows, type EvidenceRow } from './client.ts';
 import { D } from './guards.ts';
 import { conflict, type Book, type PendingEvidence } from './ledger.ts';
 import { isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
@@ -145,7 +145,8 @@ export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly 
 }
 
 // One registration spans only the parallel private calls, never public prices or
-// a recursive state refresh. Only FOK uses the request-scoped replay buffer.
+// a recursive state refresh. FOK keeps the request-scoped replay buffer to detect
+// ambiguous IDs across parallel responses while persisting textless candidates.
 export function privateReads(book: Book) {
   const active = inFlight.get(book) ?? new Map<Promise<void>, ActiveRead>();
   inFlight.set(book, active);
@@ -173,8 +174,8 @@ export function privateReads(book: Book) {
         if (initialId || !lines.length) return [];
         const target = current();
         if (!target) return [];
-        const matches = lines.filter(({ row }) => row.order_id === orderId && !row.text && !row.client_order_id);
-        return classify({ ...target, orderId }, matches).seen;
+        const matches = lines.filter(({ row }) => row.order_id === orderId);
+        return candidateAliases(target, matches);
       },
     });
     let openDone = false, historyDone = false, marked = false;
@@ -195,7 +196,13 @@ export function privateReads(book: Book) {
         // Persist the veto immediately even when a sibling request is still pending.
         // Bind an exchange ID only after examining all candidates together.
         const { seen } = classify({ ...target, orderId: initialId }, rows, undefined, target.orderId);
-        if (!seen.length) return;
+        const aliases = !initialId && !target.orderId && !seen.some(row => row.orderId)
+          ? candidateAliases(target, rows)
+          : [];
+        if (!seen.length) {
+          if (aliases.length) merge(book, slot, [], 0, aliases);
+          return;
+        }
         if (initialId) return target.record(seen);
         // Until all aliases are resolved, persist one hold per overlapping read.
         // An interruption must not turn a partial batch into weaker evidence.
@@ -204,7 +211,7 @@ export function privateReads(book: Book) {
         const add = !marked && seen.some(row => row.orderId || row.positive || row.at);
         marked ||= add;
         merge(book, slot, [{ positive: seen.some(row => row.positive), conflict: seen.some(row => row.conflict),
-          identityConflict: idConflict || seen.some(row => row.identityConflict) }], add ? 1 : 0);
+          identityConflict: idConflict || seen.some(row => row.identityConflict) }], add ? 1 : 0, aliases);
       },
     };
     function finish() {

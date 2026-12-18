@@ -3646,3 +3646,587 @@ test('CrossEx history 多页编排：批次上限续拉、跨页重叠去重、�
   releaseStopGate();
   await assert.rejects(reqDuringStop, /已变化|停止/);
 });
+
+async function realClientFixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-real-'));
+  const state = {
+    expired: false,
+    locked: false,
+    postCalls: 0,
+    positions: { GATE: '0', BINANCE: '0', OKX: '0' } as Record<Venue, string>,
+    openOrders: [] as unknown[],
+    historyOrders: [] as unknown[],
+    historyTrades: [] as unknown[],
+    onPost: undefined as ((body: Record<string, unknown>) => Promise<Response | undefined>) | undefined,
+    onDetail: undefined as ((key: string) => Promise<Response | undefined> | Response | undefined) | undefined,
+    onHistoryTrades: undefined as (() => Promise<unknown[]> | unknown[]) | undefined,
+    onOpenOrders: undefined as (() => Promise<unknown[]> | unknown[]) | undefined,
+  };
+  const quote = (venue: Venue): Quote => {
+    const nowMs = Date.now();
+    const bid = venue === 'GATE' ? '9.99' : '10.01', ask = venue === 'GATE' ? '10' : '10.02';
+    return {
+      venue, at: nowMs, bid, ask, bids: [[bid, '10000']], asks: [[ask, '10000']],
+      mark: '10', markAt: nowMs, capacity: null, capacityAt: nowMs, capacityError: null,
+      funding: '0', nextFunding: nowMs + 90000, ruleAt: nowMs, error: null,
+      rule: { min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
+        defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
+    };
+  };
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const path = url.pathname.split('/crossex/')[1] ?? '';
+    if (method === 'GET' && path === 'accounts') {
+      return Response.json({
+        user_id: '42', account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
+        margin_balance: '100000', available_margin: '100000', initial_margin: '0', maintenance_margin: '0',
+        initial_margin_rate: '0', maintenance_margin_rate: '0',
+      });
+    }
+    if (method === 'GET' && path === 'positions') {
+      const rows = (['GATE', 'BINANCE', 'OKX'] as const)
+        .filter(v => state.positions[v] !== '0')
+        .map(v => ({
+          user_id: '42', symbol: v + '_FUTURE_KORU_USDT', position_side: 'NONE',
+          position_qty: state.positions[v], margin_mode: 'CROSS',
+          leverage: v === 'GATE' ? '25' : v === 'BINANCE' ? '20' : '12',
+        }));
+      return Response.json(rows);
+    }
+    if (method === 'GET' && path === 'positions/leverage') {
+      return Response.json({ GATE_FUTURE_KORU_USDT: '25', BINANCE_FUTURE_KORU_USDT: '20', OKX_FUTURE_KORU_USDT: '12' });
+    }
+    if (method === 'GET' && path === 'open_orders') {
+      return Response.json(state.onOpenOrders ? await state.onOpenOrders() : state.openOrders);
+    }
+    if (method === 'GET' && path === 'history_orders') {
+      const textFilter = url.searchParams.get('text');
+      const rows = textFilter
+        ? state.historyOrders.filter(r => typeof r === 'object' && r !== null && (r as Record<string, unknown>).text === textFilter)
+        : state.historyOrders;
+      return Response.json(rows);
+    }
+    if (method === 'GET' && path === 'history_trades') {
+      return Response.json(state.onHistoryTrades ? await state.onHistoryTrades() : state.historyTrades);
+    }
+    if (method === 'POST' && path === 'orders') {
+      state.postCalls++;
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      const custom = await state.onPost?.(body);
+      if (custom) return custom;
+      return Response.json({ text: body.text, order_id: String(state.postCalls) });
+    }
+    if (method === 'GET' && path.startsWith('orders/')) {
+      const key = path.slice('orders/'.length);
+      const custom = await state.onDetail?.(key);
+      if (custom) return custom;
+      return Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'not found' }, { status: 404 });
+    }
+    throw new Error('unexpected request: ' + method + ' ' + path);
+  };
+  const opts: ServiceOptions = {
+    dir, now: () => Date.now(),
+    async pause() {},
+    assertWriter() { if (state.expired) throw new Error('lost lease'); },
+    holdLocks: async accounts => {
+      assert.deepEqual(accounts, [{ venue: 'gate-crossex', accountId: '42' }]);
+      if (state.locked) throw new Error('locked');
+      state.locked = true;
+      return { release() { state.locked = false; } };
+    },
+    market: { async read(short) { return { gate: quote('GATE'), short: quote(short) }; } },
+    clientFactory: (creds, _fetch, guard, expectedUid) => createClient(creds, fakeFetch, guard, expectedUid),
+  };
+  let service = openCrossEx(opts);
+  t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });
+  const send = (op: Operation, params: object, requestId = String(randomUUID())) =>
+    service.command(op, { ...params, confirm: true, requestId }, subject);
+  const read = () => service.state('BINANCE');
+  const start = async (partial: Partial<Plan> = {}) => {
+    const { previewId } = await service.preview({ ...plan, qty: '15', slice: '15', ...partial }, subject);
+    return send('start', { previewId });
+  };
+  const control = async (action: Control) => {
+    const cur = await read(), job = cur.job!;
+    const extra = action === 'resume' ? { uid: '42', revision: cur.revision, remaining: String(Number(job.plan.qty) - Number(job.done)) } : {};
+    return send('control', { jobId: job.id, action, ...extra });
+  };
+  await send('setup', { credentials, bindingVersion: (await read()).bindingVersion });
+  return {
+    dir, state, read, start, send, control,
+    tick: async () => { await service.tick(); },
+    restart() { service.close(); assert.equal(state.locked, false); service = openCrossEx(opts); },
+  };
+}
+
+test('CrossEx 双 FOK 真实接线：回号前已结束读取的无 text 成交阻断矛盾 0/1 终态清未决，仅新鲜足量终态可结清', async t => {
+  for (const badFill of ['0', '1'] as const) for (const textField of [undefined, ''] as const) {
+    const f = await realClientFixture(t);
+    await f.start();
+    const postEntered = signal(), releasePost = signal();
+    let gateText = '', gatePrice = '';
+    const tradeAt = Date.now();
+    let detailRow: Record<string, unknown> | null = null;
+
+    f.state.onPost = async body => {
+      gateText = String(body.text);
+      gatePrice = String(body.price);
+      postEntered.release();
+      await releasePost.ready;
+      return Response.json({ text: gateText, order_id: '11' });
+    };
+    f.state.onDetail = key => {
+      if (detailRow && (key === '11' || key === gateText)) return Response.json(detailRow);
+      return Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'not found' }, { status: 404 });
+    };
+
+    const ticking = f.tick();
+    await postEntered.ready;
+
+    // Completed private read BEFORE POST returns order_id=11 sees textless positive fill (order_id=11, tx=101, qty=3)
+    f.state.historyTrades = [{
+      user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', order_id: '11',
+      transaction_id: '101', qty: '3', price: '10', create_time: String(tradeAt),
+      ...(textField !== undefined ? { text: textField } : {}),
+    }];
+    const beforeAck = await f.read();
+    assert.equal(beforeAck.accountError, null);
+    assert.equal(beforeAck.historyError, null);
+    assert.equal(beforeAck.pendingId, null);
+    assert.equal(beforeAck.pendingFill, '0');
+    assert.equal(beforeAck.pendingPositive, false);
+    assert.equal(beforeAck.pendingConflict, false);
+    assert.equal(beforeAck.job?.pending?.text, gateText);
+
+    // Clear history_trades so subsequent steps prove retention came from persisted candidate, not re-reading history
+    f.state.historyTrades = [];
+    const mkTerminal = (filled: string, at: number) => ({
+      user_id: '42', order_id: '11', text: gateText, symbol: 'GATE_FUTURE_KORU_USDT',
+      type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'false', position_side: 'NONE', side: 'BUY',
+      qty: '15', price: gatePrice, executed_qty: filled, executed_avg_price: filled === '0' ? '' : '10',
+      state: 'CANCELLED', update_time: String(at),
+    });
+    detailRow = mkTerminal(badFill, tradeAt + 100);
+    releasePost.release();
+    await ticking;
+
+    // Contradictory 0 or 1 fill MUST NOT clear pending or write wrong owned qty
+    const held = await f.read();
+    assert.equal(held.job?.status, 'review');
+    assert.equal(held.job?.pending?.text, gateText);
+    assert.equal(held.pendingId, '11');
+    assert.equal(held.pendingFill, '3');
+    assert.equal(held.pendingPositive, true);
+    assert.equal(held.pendingConflict, false);
+    assert.equal(held.owned.GATE, '0');
+    assert.equal(f.state.postCalls, 1);
+
+    // Stale terminal with filled=3 but update_time < tradeAt is still rejected; original-id reconcile entry preserved
+    detailRow = mkTerminal('3', tradeAt - 1);
+    await assert.rejects(f.control('reconcile'), /委托身份/);
+    const afterStale = await f.read();
+    assert.equal(afterStale.job?.pending?.text, gateText);
+    assert.equal(afterStale.owned.GATE, '0');
+    assert.equal(f.state.postCalls, 1);
+
+    // Fresh terminal with filled >= 3 settles the pending order accurately (remaining residual keeps review without resending)
+    detailRow = mkTerminal('3', tradeAt + 200);
+    f.state.positions.GATE = '3';
+    await assert.rejects(f.control('reconcile'), /残腿/);
+    const settled = await f.read();
+    assert.equal(settled.job?.pending, null);
+    assert.equal(settled.pendingFill, '0');
+    assert.equal(settled.owned.GATE, '3');
+    assert.equal(f.state.postCalls, 1);
+  }
+});
+
+test('CrossEx 双 FOK 真实接线：回号先于读取结束、回号前重启去重、候选超限与落盘失败闭环拦截', async t => {
+  // 1. POST binds order_id=11 BEFORE an already-started read finishes -> settle waits and merges textless trade
+  {
+    const f = await realClientFixture(t);
+    await f.start();
+    const postEntered = signal(), releasePost = signal();
+    const tradesEntered = signal(), releaseTrades = signal();
+    const detailEntered = signal();
+    let gateText = '', gatePrice = '';
+    const tradeAt = Date.now();
+
+    f.state.onPost = async body => {
+      gateText = String(body.text);
+      gatePrice = String(body.price);
+      postEntered.release();
+      await releasePost.ready;
+      return Response.json({ text: gateText, order_id: '11' });
+    };
+    f.state.onDetail = key => {
+      if (key === '11') {
+        detailEntered.release();
+        return Response.json({
+          user_id: '42', order_id: '11', text: gateText, symbol: 'GATE_FUTURE_KORU_USDT',
+          type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'false', position_side: 'NONE', side: 'BUY',
+          qty: '15', price: gatePrice, executed_qty: '0', executed_avg_price: '',
+          state: 'CANCELLED', update_time: String(tradeAt + 100),
+        });
+      }
+      return Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'not found' }, { status: 404 });
+    };
+
+    const ticking = f.tick();
+    await postEntered.ready;
+
+    let holdOnce = true;
+    f.state.onHistoryTrades = async () => {
+      if (holdOnce) {
+        holdOnce = false;
+        tradesEntered.release();
+        await releaseTrades.ready;
+        return [{
+          user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', order_id: '11',
+          transaction_id: '101', qty: '3', price: '10', create_time: String(tradeAt),
+        }];
+      }
+      return [];
+    };
+    const reading = f.read();
+    await tradesEntered.ready;
+    releasePost.release();
+    await detailEntered.ready;
+    await immediate();
+    releaseTrades.release();
+    await Promise.all([ticking, reading]);
+
+    const held = await f.read();
+    assert.equal(held.job?.status, 'review');
+    assert.equal(held.job?.pending?.text, gateText);
+    assert.equal(held.pendingId, '11');
+    assert.equal(held.pendingFill, '3');
+    assert.equal(held.owned.GATE, '0');
+    assert.equal(f.state.postCalls, 1);
+  }
+
+  // 2. Completed reads + duplicate trade dedup + POST disconnect + restart -> lookup binds ID and enforces deduped floor
+  {
+    const f = await realClientFixture(t);
+    await f.start();
+    const postEntered = signal(), releasePost = signal();
+    let gateText = '', gatePrice = '';
+    const tradeAt = Date.now();
+
+    f.state.onPost = async body => {
+      gateText = String(body.text);
+      gatePrice = String(body.price);
+      postEntered.release();
+      await releasePost.ready;
+      throw new Error('network lost');
+    };
+    const ticking = f.tick();
+    await postEntered.ready;
+
+    const tx101 = {
+      user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', order_id: '11',
+      transaction_id: '101', qty: '3', price: '10', create_time: String(tradeAt), text: '',
+    };
+    const tx102 = { ...tx101, transaction_id: '102', qty: '2', create_time: String(tradeAt + 50) };
+    f.state.historyTrades = [tx101];
+    await f.read();
+    f.state.historyTrades = [tx101, tx102]; // duplicate tx101 + new tx102 -> deduped floor must be 5, not 8
+    await f.read();
+    f.state.historyTrades = [];
+
+    releasePost.release();
+    await ticking;
+
+    // Restart while order_id is still unbound
+    f.restart();
+    const afterRestart = await f.read();
+    assert.equal(afterRestart.pendingId, null);
+    assert.equal(afterRestart.pendingFill, '0');
+    assert.equal(afterRestart.job?.pending?.text, gateText);
+
+    // Lookup returns order_id=11 with CANCELLED/4 (< 5) -> rejected, floor 5 persisted
+    let detailFill = '4';
+    f.state.onDetail = key => {
+      if (key === gateText || key === '11') {
+        return Response.json({
+          user_id: '42', order_id: '11', text: gateText, symbol: 'GATE_FUTURE_KORU_USDT',
+          type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'false', position_side: 'NONE', side: 'BUY',
+          qty: '15', price: gatePrice, executed_qty: detailFill, executed_avg_price: '10',
+          state: 'CANCELLED', update_time: String(tradeAt + 100),
+        });
+      }
+      return Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'not found' }, { status: 404 });
+    };
+    await f.tick();
+    const held = await f.read();
+    assert.equal(held.job?.pending?.text, gateText);
+    assert.equal(held.pendingId, '11');
+    assert.equal(held.pendingFill, '5');
+    assert.equal(held.owned.GATE, '0');
+    assert.equal(f.state.postCalls, 1);
+
+    // Fresh terminal with filled=5 settles cleanly
+    detailFill = '5';
+    f.state.positions.GATE = '5';
+    await assert.rejects(f.control('reconcile'), /残腿/);
+    const settled = await f.read();
+    assert.equal(settled.job?.pending, null);
+    assert.equal(settled.owned.GATE, '5');
+    assert.equal(f.state.postCalls, 1);
+  }
+
+  // 3. Candidate overflow (>2048 unique textless candidates across completed reads) fails closed across restart
+  {
+    const f = await realClientFixture(t);
+    await f.start();
+    const postEntered = signal(), releasePost = signal();
+    let gateText = '', gatePrice = '';
+    const tradeAt = Date.now();
+
+    f.state.onPost = async body => {
+      gateText = String(body.text);
+      gatePrice = String(body.price);
+      postEntered.release();
+      await releasePost.ready;
+      return Response.json({ text: gateText, order_id: '2049' });
+    };
+    f.state.onDetail = key => key === '2049' ? Response.json({
+      user_id: '42', order_id: '2049', text: gateText, symbol: 'GATE_FUTURE_KORU_USDT',
+      type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'false', position_side: 'NONE', side: 'BUY',
+      qty: '15', price: gatePrice, executed_qty: '0', executed_avg_price: '',
+      state: 'CANCELLED', update_time: String(tradeAt + 100),
+    }) : Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'not found' }, { status: 404 });
+
+    const ticking = f.tick();
+    await postEntered.ready;
+
+    // 21 pages of 100 distinct textless trades (2100 > MAX_ALIASES=2048)
+    for (let page = 0; page < 21; page++) {
+      f.state.historyTrades = Array.from({ length: 100 }, (_, i) => {
+        const n = page * 100 + i + 1;
+        return {
+          user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', order_id: String(n),
+          transaction_id: String(10000 + n), qty: '0.1', price: '10', create_time: String(tradeAt), text: '',
+        };
+      });
+      await f.read();
+    }
+    f.state.historyTrades = [];
+    releasePost.release();
+    await ticking;
+
+    const held = await f.read();
+    assert.equal(held.job?.status, 'review');
+    assert.equal(held.job?.pending?.text, gateText);
+    assert.equal(held.pendingId, '2049');
+    assert.equal(held.pendingConflict, true);
+    assert.equal(held.absentAfter, null);
+    assert.equal(held.owned.GATE, '0');
+    assert.equal(f.state.postCalls, 1);
+
+    f.restart();
+    await f.tick();
+    const afterRestart = await f.read();
+    assert.equal(afterRestart.pendingConflict, true);
+    assert.equal(afterRestart.job?.pending?.text, gateText);
+    assert.equal(f.state.postCalls, 1);
+  }
+
+  // 4. SQLITE_BUSY during saveEvidence of textless FOK candidate creates .hold, blocks settlement, and persists conflict on restart
+  {
+    const f = await realClientFixture(t);
+    await f.start();
+    const postEntered = signal(), releasePost = signal();
+    let gateText = '', gatePrice = '';
+    const tradeAt = Date.now();
+
+    f.state.onPost = async body => {
+      gateText = String(body.text);
+      gatePrice = String(body.price);
+      postEntered.release();
+      await releasePost.ready;
+      return Response.json({ text: gateText, order_id: '11' });
+    };
+    f.state.onDetail = key => key === '11' || key === gateText ? Response.json({
+      user_id: '42', order_id: '11', text: gateText, symbol: 'GATE_FUTURE_KORU_USDT',
+      type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'false', position_side: 'NONE', side: 'BUY',
+      qty: '15', price: gatePrice, executed_qty: '0', executed_avg_price: '',
+      state: 'CANCELLED', update_time: String(tradeAt + 100),
+    }) : Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'not found' }, { status: 404 });
+
+    const ticking = f.tick();
+    await postEntered.ready;
+
+    const locker = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+    try {
+      locker.exec('BEGIN IMMEDIATE');
+      f.state.historyTrades = [{
+        user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', order_id: '11',
+        transaction_id: '101', qty: '3', price: '10', create_time: String(tradeAt), text: '',
+      }];
+      const blocked = await f.read();
+      assert.match(blocked.notice ?? '', /暂不可写/);
+      assert.equal(existsSync(join(f.dir, 'crossex-koru-' + digest(gateText) + '.hold')), true);
+      f.state.historyTrades = [];
+      releasePost.release();
+      await ticking;
+    } finally {
+      if (locker.isTransaction) locker.exec('ROLLBACK');
+      locker.close();
+    }
+
+    // Crash/restart before recovery: .hold fences the intent with pendingConflict=true and blocks 0-fill settlement
+    f.restart();
+    await f.tick();
+    const afterRestart = await f.read();
+    assert.equal(afterRestart.job?.status, 'review');
+    assert.equal(afterRestart.job?.pending?.text, gateText);
+    assert.equal(afterRestart.pendingConflict, true);
+    assert.equal(afterRestart.owned.GATE, '0');
+    assert.equal(f.state.postCalls, 1);
+  }
+});
+
+test('CrossEx 双 FOK 真实接线：异 UID/异号/矛盾身份隔离、越界成交冲突及拒单清除未绑定候选', async t => {
+  // 1. Foreign UID, other order_id, contradictory identity rows do not get credited to this intent
+  {
+    const f = await realClientFixture(t);
+    await f.start();
+    const postEntered = signal(), releasePost = signal();
+    let gateText = '', gatePrice = '';
+    const tradeAt = Date.now();
+
+    f.state.onPost = async body => {
+      gateText = String(body.text);
+      gatePrice = String(body.price);
+      postEntered.release();
+      await releasePost.ready;
+      return Response.json({ text: gateText, order_id: '11' });
+    };
+    f.state.onDetail = key => key === '11' ? Response.json({
+      user_id: '42', order_id: '11', text: gateText, symbol: 'GATE_FUTURE_KORU_USDT',
+      type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'false', position_side: 'NONE', side: 'BUY',
+      qty: '15', price: gatePrice, executed_qty: '0', executed_avg_price: '',
+      state: 'CANCELLED', update_time: String(tradeAt + 100),
+    }) : Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'not found' }, { status: 404 });
+
+    const ticking = f.tick();
+    await postEntered.ready;
+
+    const base = { symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', qty: '3', price: '10', create_time: String(tradeAt) };
+    f.state.historyTrades = [
+      { ...base, user_id: '77', order_id: '11', transaction_id: '301', text: '' },
+      { ...base, user_id: '42', order_id: '99', transaction_id: '302', text: '' },
+      { ...base, user_id: '42', order_id: '11', transaction_id: '303', side: 'SELL', text: '' },
+      { ...base, user_id: '42', order_id: '11', transaction_id: '304', symbol: 'BINANCE_FUTURE_KORU_USDT', text: '' },
+      { ...base, user_id: '42', order_id: '11', transaction_id: '305', reduce_only: 'true', text: '' },
+      { ...base, user_id: '42', order_id: '11', transaction_id: '306', text: 'other-order' },
+    ];
+    await f.read();
+    f.state.historyTrades = [];
+    releasePost.release();
+    await ticking;
+
+    const settled = await f.read();
+    assert.equal(settled.job?.pending, null);
+    assert.equal(settled.job?.status, 'paused');
+    assert.equal(settled.pendingFill, '0');
+    assert.equal(settled.pendingConflict, false);
+    assert.equal(settled.owned.GATE, '0');
+    assert.equal(f.state.postCalls, 1);
+  }
+
+  // 2. Matching-identity oversized textless trade before bind persists conflict and blocks 0-fill settlement
+  {
+    const f = await realClientFixture(t);
+    await f.start();
+    const postEntered = signal(), releasePost = signal();
+    let gateText = '', gatePrice = '';
+    const tradeAt = Date.now();
+
+    f.state.onPost = async body => {
+      gateText = String(body.text);
+      gatePrice = String(body.price);
+      postEntered.release();
+      await releasePost.ready;
+      return Response.json({ text: gateText, order_id: '11' });
+    };
+    f.state.onDetail = key => key === '11' ? Response.json({
+      user_id: '42', order_id: '11', text: gateText, symbol: 'GATE_FUTURE_KORU_USDT',
+      type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'false', position_side: 'NONE', side: 'BUY',
+      qty: '15', price: gatePrice, executed_qty: '0', executed_avg_price: '',
+      state: 'CANCELLED', update_time: String(tradeAt + 100),
+    }) : Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'not found' }, { status: 404 });
+
+    const ticking = f.tick();
+    await postEntered.ready;
+
+    f.state.historyTrades = [{
+      user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', order_id: '11',
+      transaction_id: '401', qty: '16', price: '10', create_time: String(tradeAt), text: '',
+    }];
+    await f.read();
+    f.state.historyTrades = [];
+    releasePost.release();
+    await ticking;
+
+    const held = await f.read();
+    assert.equal(held.job?.status, 'review');
+    assert.equal(held.job?.pending?.text, gateText);
+    assert.equal(held.pendingId, '11');
+    assert.equal(held.pendingConflict, true);
+    assert.equal(held.pendingPositive, true);
+    assert.equal(held.pendingFill, '0');
+    assert.equal(held.owned.GATE, '0');
+    assert.equal(f.state.postCalls, 1);
+  }
+
+  // 3. Explicit OrderRejected clears unbound pendingAliases so a subsequent order never inherits stale candidates
+  {
+    const f = await realClientFixture(t);
+    await f.start();
+    const postEntered = signal(), releasePost = signal();
+    const tradeAt = Date.now();
+    let attempt = 0, secondText = '', secondPrice = '';
+
+    f.state.onPost = async body => {
+      attempt++;
+      if (attempt === 1) {
+        postEntered.release();
+        await releasePost.ready;
+        return Response.json({ label: 'TRADE_ORDER_FOK_FAILED', message: 'fok failed' }, { status: 400 });
+      }
+      secondText = String(body.text);
+      secondPrice = String(body.price);
+      return Response.json({ text: secondText, order_id: '99' });
+    };
+    f.state.onDetail = key => key === '99' ? Response.json({
+      user_id: '42', order_id: '99', text: secondText, symbol: 'GATE_FUTURE_KORU_USDT',
+      type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'false', position_side: 'NONE', side: 'BUY',
+      qty: '15', price: secondPrice, executed_qty: '0', executed_avg_price: '',
+      state: 'CANCELLED', update_time: String(tradeAt + 200),
+    }) : Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'not found' }, { status: 404 });
+
+    const firstTick = f.tick();
+    await postEntered.ready;
+    f.state.historyTrades = [{
+      user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', order_id: '99',
+      transaction_id: '501', qty: '3', price: '10', create_time: String(tradeAt), text: '',
+    }];
+    await f.read();
+    f.state.historyTrades = [];
+    releasePost.release();
+    await firstTick;
+
+    assert.equal((await f.read()).job?.pending, null);
+    await f.control('resume');
+    await f.tick();
+    const second = await f.read();
+    assert.equal(second.job?.pending, null);
+    assert.equal(second.job?.status, 'paused');
+    assert.equal(second.pendingFill, '0');
+    assert.equal(second.owned.GATE, '0');
+    assert.equal(f.state.postCalls, 2);
+  }
+});

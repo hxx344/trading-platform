@@ -213,6 +213,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
         book.update(s => {
           s.job!.pending = null;
           s.pendingAt = null;
+          Object.assign(s, emptyEvidence());
           if (intent.venue === 'GATE' && matched(s.owned, s.job!.plan.short)) s.inBatch = false;
         });
       });
@@ -524,6 +525,7 @@ export async function verifyMissing({ book, now, client, pause }: Runtime, text:
       }
       s.job!.pending = null;
       s.pendingAt = null;
+      Object.assign(s, emptyEvidence());
       s.inBatch = false;
       transition(s, 'stopped', message + (!isFlat(s.owned) ? '。本地仍有已知成交，请单独确认外部全平。' : ''), now());
     },

@@ -1584,3 +1584,142 @@ test('CrossEx Post-Only refusal labels, prefix matching, and safe rejectionCode 
     socket.close();
   }
 });
+
+test('双 FOK 回号前已结束读取保留无 text 候选，去重、上限、隔离与新鲜足量终态校验', async () => {
+  const fokBook = (evidence = emptyEvidence()) => ({
+    blocked: false,
+    state: { binding: { uid: '19' }, job: { id: 'j1', plan: { mode: 'fok' }, pending: intent } },
+    get evidence() { return evidence; },
+    saveEvidence(next: PendingEvidence) { evidence = next; },
+  }) as unknown as Book;
+
+  // 1. Completed read before bind (both undefined and empty string text), restart persistence, dedup & terminal checks
+  for (const textValue of [undefined, '']) {
+    let book = fokBook();
+    const tradeRow = {
+      user_id: '19', symbol: gate, side: 'BUY', order_id: '11',
+      transaction_id: '101', qty: '0.03', price: '6.44', create_time: stamp,
+      ...(textValue !== undefined ? { text: textValue } : {}),
+    };
+    const readOnce = () => {
+      const batch = privateReads(book).begin()!;
+      batch.watch.capture([], false);
+      batch.watch.openOrdersDone();
+      batch.watch.capture([tradeRow], true);
+      batch.historyDone();
+      batch.finish();
+    };
+    readOnce();
+    const afterFirst = book.evidence;
+    assert.equal(afterFirst.pendingId, null);
+    assert.equal(afterFirst.pendingFill, '0');
+    assert.equal(afterFirst.pendingPositive, false);
+    assert.equal(afterFirst.pendingConflict, false);
+    assert.equal(afterFirst.orderEvidence, false);
+    assert.equal(afterFirst.pendingAliases?.length, 1);
+
+    // Repeating identical finished read deduplicates without rewriting evidence
+    readOnce();
+    assert.equal(book.evidence, afterFirst);
+
+    // Simulate restart before POST binds order_id='11'
+    book = fokBook(structuredClone(book.evidence));
+    watchEvidence(book)!.record([{ orderId: '11' }]);
+    assert.equal(book.evidence.pendingId, '11');
+    assert.equal(book.evidence.pendingFill, '0.03');
+    assert.equal(book.evidence.pendingPositive, true);
+    assert.equal(book.evidence.pendingConflict, false);
+    assert.deepEqual(book.evidence.pendingAliases, []);
+
+    const terminal = (filled: string, at = Number(stamp), status = 'CANCELLED') => ({
+      ...intent, id: '11', status, terminal: true, filled, average: filled === '0' ? null : '6.44', at,
+    });
+    assert.throws(() => validateReport(book, terminal('0')), /委托身份/);
+    assert.throws(() => validateReport(book, terminal('0.01')), /委托身份/);
+    assert.throws(() => validateReport(book, terminal('0.03', Number(stamp) - 1)), /委托身份/);
+    assert.doesNotThrow(() => validateReport(book, terminal('0.03', Number(stamp))));
+    assert.doesNotThrow(() => validateReport(book, terminal('0.1', Number(stamp) + 10, 'FILLED')));
+  }
+
+  // 2. Foreign UID, other order_id, non-empty foreign text, and contradictory params are isolated and do not consume alias cap
+  {
+    const book = fokBook();
+    const batch = privateReads(book).begin()!;
+    const baseTrade = { symbol: gate, side: 'BUY', qty: '0.03', price: '6.44', create_time: stamp };
+    batch.watch.capture([
+      { ...baseTrade, user_id: '77', order_id: '11', transaction_id: '201', text: '' },
+      { ...baseTrade, user_id: '19', order_id: '99', transaction_id: '202', text: '' },
+      { ...baseTrade, user_id: '19', order_id: '11', transaction_id: '203', side: 'SELL', text: '' },
+      { ...baseTrade, user_id: '19', order_id: '11', transaction_id: '204', symbol: okx, text: '' },
+      { ...baseTrade, user_id: '19', order_id: '11', transaction_id: '205', reduce_only: 'true', text: '' },
+      { ...baseTrade, user_id: '19', order_id: '11', transaction_id: '206', text: 'foreign' },
+    ], true);
+    batch.watch.openOrdersDone();
+    batch.historyDone();
+    assert.equal(book.evidence.orderEvidence, false);
+    assert.equal(book.evidence.pendingConflict, false);
+    // Only order_id='99' (matching identity, other order_id) is buffered; foreign/contradictory rows do not consume cap
+    assert.equal(book.evidence.pendingAliases?.length, 1);
+    assert.equal(book.evidence.pendingAliases?.[0].orderId, '99');
+
+    watchEvidence(book)!.record([{ orderId: '11' }]);
+    assert.equal(book.evidence.pendingId, '11');
+    assert.equal(book.evidence.pendingFill, '0');
+    assert.equal(book.evidence.pendingPositive, false);
+    assert.equal(book.evidence.pendingConflict, false);
+    assert.deepEqual(book.evidence.pendingAliases, []);
+  }
+
+  // 3. Candidate cap (2048): overflow fails closed across restart; same-batch text-matched trade does not overflow
+  {
+    const rows = Array.from({ length: 2049 }, (_, i) => ({
+      user_id: '19', symbol: gate, side: 'BUY', order_id: String(i + 1),
+      transaction_id: String(5000 + i), qty: '0.01', price: '6.44', create_time: stamp, text: '',
+    }));
+    const matchedTrade = {
+      user_id: '19', symbol: gate, side: 'BUY', order_id: order.order_id, text: intent.text,
+      transaction_id: '9999', qty: '0.02', price: '6.44', create_time: stamp,
+    };
+    for (const boundInSameBatch of [true, false]) {
+      let book = fokBook();
+      const batch = privateReads(book).begin()!;
+      batch.watch.capture(boundInSameBatch ? [...rows, matchedTrade] : rows, true);
+      batch.watch.openOrdersDone();
+      batch.historyDone();
+      book = fokBook(structuredClone(book.evidence));
+      assert.equal(book.evidence.orderEvidence, true);
+      if (!boundInSameBatch) watchEvidence(book)!.record([{ orderId: '2049' }]);
+      assert.equal(book.evidence.pendingIdentityConflict, !boundInSameBatch);
+      assert.equal(book.evidence.pendingConflict, !boundInSameBatch);
+      if (boundInSameBatch) {
+        assert.equal(book.evidence.pendingId, order.order_id);
+        assert.equal(book.evidence.pendingFill, '0.02');
+      }
+      const settle = () => validateReport(book, {
+        ...intent, id: boundInSameBatch ? order.order_id : '2049',
+        status: 'CANCELLED', terminal: true, filled: boundInSameBatch ? '0.02' : '0',
+        average: boundInSameBatch ? '6.44' : null, at: Number(stamp) + 10,
+      });
+      if (boundInSameBatch) assert.doesNotThrow(settle);
+      else assert.throws(settle, /委托身份/);
+    }
+  }
+
+  // 4. Direct EvidenceWatch (client.history(watch)) also persists textless FOK candidates before bind
+  {
+    let book = fokBook();
+    const watch = watchEvidence(book)!;
+    await missingFixture({
+      history_orders: [],
+      history_trades: [{ user_id: '19', symbol: gate, side: 'BUY', order_id: '11', transaction_id: '301', qty: '0.04', price: '6.44', create_time: stamp }],
+    }).client.history(watch);
+    assert.equal(book.evidence.pendingId, null);
+    assert.equal(book.evidence.pendingFill, '0');
+    assert.equal(book.evidence.orderEvidence, false);
+    assert.equal(book.evidence.pendingAliases?.length, 1);
+    book = fokBook(structuredClone(book.evidence));
+    watchEvidence(book)!.record([{ orderId: '11' }]);
+    assert.equal(book.evidence.pendingFill, '0.04');
+    assert.equal(book.evidence.pendingPositive, true);
+  }
+});

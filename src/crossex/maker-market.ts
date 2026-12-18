@@ -137,18 +137,23 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
         }
       }
     },
-    async read(feed: MarketFeed, plan: Plan, initial = false): Promise<Market> {
+    async read(feed: MarketFeed, plan: Plan, initial = false, forceProtection = false): Promise<Market> {
       const ticket = ++generation;
       connect();
       const opening = plan.action === 'open';
       if (initial) protection = undefined;
-      if (feed.protection && (!protection || [protection.gate, protection.short].some(q =>
-        Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500)))) {
-        const next = await feed.protection(plan.short, opening).catch(() => undefined);
-        if (ticket === generation) protection = next;
+      if (feed.protection) {
+        if (forceProtection || !protection || protection.short.venue !== plan.short || [protection.gate, protection.short].some(q =>
+          Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500))) {
+          const next = await feed.protection(plan.short, opening).catch(() => undefined);
+          if (next && ticket === generation) protection = next;
+        }
+        const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
+        if (gate && short && short.venue === plan.short) return { gate, short };
+      } else if (!forceProtection) {
+        const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
+        if (gate && short && short.venue === plan.short) return { gate, short };
       }
-      const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
-      if (gate && short && short.venue === plan.short) return { gate, short };
       const snapshot = await feed.read(plan.short, true);
       if (ticket === generation) protection = snapshot;
       return snapshot;

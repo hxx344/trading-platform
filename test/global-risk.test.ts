@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { ContractError } from '../src/contracts.ts';
+import { OrderRejected } from '../src/crossex/client.ts';
+import { openCrossEx } from '../src/crossex/service.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { hashPassword, parsePasswordHash } from '../src/login-password.ts';
 import { createReadTokens } from '../src/read-token.ts';
@@ -2230,4 +2232,242 @@ test('HTTP /api/credential-reuse Step-Up 2FA 拦截：启用 2FA 后缺令牌返
   const stepUp = await (await postJson('/api/security/step-up', { code: generateTotp(setup.secretBase32, clock) })).json() as { token: string };
   const allowed = await postJson('/api/credential-reuse', { bindings: { 'overview:gate': 'off' } }, { [STEP_UP_HEADER]: stepUp.token });
   assert.equal(allowed.status, 200);
+});
+
+test('P0-1 全局急停 CrossEx：扩展 hasInFlight 全覆盖，并抢占中止在途 balance/leverage/resume-hedge 命令', async t => {
+  // 1. 静态状态矩阵：即使无 running/paused 计划，只要存在 commanding/iocId/pendingConflict/iocConflict/pendingLeverage/job.pending/job.ioc，均须 fail-closed 返回 unknown
+  const baseIdle = {
+    ledgerBlocked: false,
+    working: false,
+    commanding: false,
+    inBatch: false,
+    pendingId: null,
+    iocId: null,
+    pendingConflict: false,
+    iocConflict: false,
+    pendingLeverage: null,
+    job: { id: 'cx-rev', status: 'review', pending: null, ioc: null },
+  };
+  const inFlightCases: Array<[string, Record<string, unknown>]> = [
+    ['commanding', { commanding: true }],
+    ['iocId', { iocId: 'ioc-99' }],
+    ['pendingConflict', { pendingConflict: true }],
+    ['iocConflict', { iocConflict: true }],
+    ['pendingLeverage', { pendingLeverage: { venue: 'BINANCE', target: '10', requestedAt: 1, requestId: 'lev-1' } }],
+    ['job.pending', { job: { id: 'cx-rev', status: 'review', pending: { text: 'koru-f-1' }, ioc: null } }],
+    ['job.ioc', { job: { id: 'cx-rev', status: 'review', pending: null, ioc: { text: 'koru-i-1' } } }],
+  ];
+  for (const [label, patch] of inFlightCases) {
+    const tmp = makeTempDir();
+    let preemptCalls = 0;
+    const rt = openCockpit({
+      dir: tmp.dir,
+      log() {},
+      crossEx: () => ({
+        readonlyState: () => ({ ...baseIdle, ...patch }),
+        command: async () => { throw new Error('should not issue stop when job is review'); },
+        preemptInFlight: () => { preemptCalls++; return { preempted: Boolean(patch.commanding), commanding: Boolean(patch.commanding), working: false }; },
+      }),
+    });
+    try {
+      const res = await rt.views.killSwitch({
+        confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+        requestId: `cx-inflight-${label}`,
+        modules: ['crossex'],
+      }, 'sess-p01');
+      assert.equal(preemptCalls, 1, `${label}: 必须先触发 preemptInFlight`);
+      assert.equal(res.allConfirmedStopped, false, `${label}: 不得标为已确认停止`);
+      assert.equal(res.modules[0]?.status, 'unknown', `${label}: 必须返回 unknown 而非 idle`);
+    } finally {
+      rt.close();
+      tmp.cleanup();
+    }
+  }
+
+  // 2. 真实 openCrossEx 接线：在途 leverage / balance / resume-hedge 正在 await 交易所读取期间触发急停 -> 返回 unknown 且被抢占中止零派发
+  const makeGate = () => {
+    let release!: () => void;
+    const ready = new Promise<void>(r => { release = r; });
+    return { ready, release };
+  };
+  const tmp = makeTempDir();
+  const cxDir = join(tmp.dir, 'crossex');
+  mkdirSync(cxDir, { recursive: true });
+  let nowMs = 1_760_000_000_000;
+  const positions = { GATE: '0', BINANCE: '0', OKX: '0' };
+  let accountGate: ReturnType<typeof makeGate> | null = null;
+  let accountEntered: ReturnType<typeof makeGate> | null = null;
+  let placeCalls = 0;
+  let setLeverageCalls = 0;
+  let failHedge = false;
+  const quote = (venue: 'GATE' | 'BINANCE' | 'OKX') => {
+    const bid = venue === 'GATE' ? '9.99' : '10.05';
+    const ask = venue === 'GATE' ? '10.00' : '10.06';
+    return {
+      venue, at: nowMs, bid, ask, bids: [[bid, '10000'] as [string, string]], asks: [[ask, '10000'] as [string, string]],
+      mark: '10', markAt: nowMs, capacity: null, capacityAt: nowMs, capacityError: null,
+      funding: '0', nextFunding: nowMs + 90_000, ruleAt: nowMs, error: null,
+      rule: {
+        min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
+        defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }],
+        supportRpi: true,
+      },
+    };
+  };
+  const orders: Array<Record<string, unknown>> = [];
+  const crossEx = openCrossEx({
+    dir: cxDir,
+    assertWriter: () => {},
+    now: () => nowMs,
+    pause: async ms => { nowMs += ms; },
+    market: {
+      async read(short) { return { gate: quote('GATE'), short: quote(short) }; },
+      async readQuote(venue) { return quote(venue); },
+    },
+    holdLocks: async () => ({ release: () => {} }),
+    clientFactory: (_creds, _fetch, guard) => ({
+      async account() {
+        if (accountEntered) accountEntered.release();
+        if (accountGate) await accountGate.ready;
+        return {
+          uid: '42', at: nowMs, positions: { ...positions }, openOrders: [],
+          leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, risks: {},
+          available: '10000', equity: '10000', initialMargin: '0', maintenanceMargin: '0',
+          initialRate: '0', maintenanceRate: '0', openBlocked: null, positionVersion: 'pv-1',
+        };
+      },
+      async history() { return { orders: orders as never[], trades: [] }; },
+      async place(intent) {
+        guard?.();
+        placeCalls++;
+        if (intent.venue !== 'GATE' && failHedge) {
+          throw new OrderRejected('交易所拒绝', true);
+        }
+        const order = {
+          ...intent, id: String(orders.length + 1), at: nowMs, terminal: true, filled: intent.qty,
+          average: intent.price, status: 'FILLED',
+        };
+        orders.push(order);
+        positions[intent.venue] = String(Number(positions[intent.venue]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
+        return order.id;
+      },
+      async lookup(intent) { return (orders.find(o => o.text === intent.text) ?? null) as never; },
+      async proveMissing() {},
+      async setLeverage(venue, lev) {
+        guard?.();
+        setLeverageCalls++;
+        void venue;
+        void lev;
+      },
+    }),
+  });
+  const cockpit = openCockpit({
+    dir: tmp.dir,
+    log() {},
+    crossEx: () => crossEx,
+  });
+  t.after(() => { cockpit.close(); crossEx.close(); tmp.cleanup(); });
+
+  const s0 = await crossEx.state('BINANCE', 's1');
+  await crossEx.command('setup', {
+    requestId: '11111111-1111-4111-8111-111111111111',
+    confirm: true,
+    bindingVersion: s0.bindingVersion,
+    credentials: { key: 'k'.repeat(24), secret: 's'.repeat(40) },
+  }, 's1');
+
+  // 2a. 在途 leverage 命令被急停抢占：急停返 unknown，leverage 中止且 setLeverageCalls === 0
+  accountEntered = makeGate();
+  accountGate = makeGate();
+  const levPromise = crossEx.command('leverage', {
+    requestId: '22222222-2222-4222-8222-222222222222',
+    confirm: true,
+    venue: 'BINANCE',
+    leverage: '10',
+    uid: '42',
+    expectedLeverage: '5',
+    positionVersion: 'pv-1',
+  }, 's1');
+  await accountEntered.ready;
+  const ksLev = await cockpit.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'ks-crossex-lev-1',
+    modules: ['crossex'],
+  }, 'sess-ks');
+  assert.equal(ksLev.allConfirmedStopped, false);
+  assert.equal(ksLev.modules[0]?.status, 'unknown');
+  accountGate.release();
+  await assert.rejects(levPromise, /服务正在停止，禁止追加委托/);
+  assert.equal(setLeverageCalls, 0, '被急停抢占的 leverage 绝不能发单');
+  assert.equal(crossEx.readonlyState().pendingLeverage, null);
+  accountEntered = null;
+  accountGate = null;
+
+  // 2b. 构造残腿 review 状态，测试在途 balance 与 resume-hedge 被急停抢占
+  failHedge = true;
+  const pv = await crossEx.preview({
+    action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 5,
+    spreadBps: '1', slippageBps: '20', capital: '10000', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0',
+  }, 's1');
+  await crossEx.command('start', {
+    requestId: '33333333-3333-4333-8333-333333333333',
+    confirm: true,
+    previewId: pv.previewId,
+  }, 's1');
+  await crossEx.tick();
+  const revState = crossEx.readonlyState();
+  assert.equal(revState.job?.status, 'review');
+  assert.equal(revState.job?.pending, null);
+  assert.equal(revState.owned.GATE, '10');
+  assert.equal(revState.owned.BINANCE, '0');
+  const placeBeforePreempt = placeCalls;
+
+  // 2b-1: 在途 balance 命令被急停抢占
+  const balPrev = await crossEx.balancePreview({ strategy: 'reduce', slippageBps: '20', short: 'BINANCE' }, 's1');
+  accountEntered = makeGate();
+  accountGate = makeGate();
+  const balPromise = crossEx.command('balance', {
+    requestId: '55555555-5555-4555-8555-555555555555',
+    confirm: true,
+    previewId: balPrev.previewId,
+  }, 's1');
+  await accountEntered.ready;
+  const ksBal = await cockpit.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'ks-crossex-bal-1',
+    modules: ['crossex'],
+  }, 'sess-ks');
+  assert.equal(ksBal.allConfirmedStopped, false);
+  assert.equal(ksBal.modules[0]?.status, 'unknown');
+  accountGate.release();
+  await assert.rejects(balPromise, /服务正在停止，禁止追加委托/);
+  assert.equal(placeCalls, placeBeforePreempt, '被急停抢占的 balance 绝不能发单');
+  assert.equal(crossEx.readonlyState().job?.pending, null);
+  accountEntered = null;
+  accountGate = null;
+
+  // 2b-2: 在途 resume-hedge 命令被急停抢占
+  const stForResume = await crossEx.state('BINANCE', 's1');
+  accountEntered = makeGate();
+  accountGate = makeGate();
+  const rhPromise = crossEx.command('control', {
+    requestId: '66666666-6666-4666-8666-666666666666',
+    confirm: true,
+    jobId: stForResume.job!.id,
+    action: 'resume-hedge',
+    uid: '42',
+    residualQty: '10',
+    revision: stForResume.revision,
+  }, 's1');
+  await accountEntered.ready;
+  const ksRh = await cockpit.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'ks-crossex-rh-1',
+    modules: ['crossex'],
+  }, 'sess-ks');
+  assert.equal(ksRh.allConfirmedStopped, false);
+  assert.equal(ksRh.modules[0]?.status, 'unknown');
+  accountGate.release();
+  await assert.rejects(rhPromise, /服务正在停止，禁止追加委托/);
+  assert.equal(crossEx.readonlyState().job?.status, 'review', '被急停抢占的 resume-hedge 绝不能切回 running');
 });

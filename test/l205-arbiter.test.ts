@@ -1847,3 +1847,140 @@ test('已下线模块历史配额行兼容：l205_quotas 中残留 cex-wick 行�
     }
   });
 });
+
+test('P0-2 CrossEx crossExCheck 双账户配额校验：同时约束 gate 与 gate-crossex、module:crossex 仅计一次、失败整笔回滚与整笔释放', async () => {
+  await withTempDir(async dir => {
+    const uid = '884422';
+    const nowMs = 1_760_000_000_000;
+    const execDb = makeExecutorDb();
+    const wired = wireL205Arbiter({
+      executorDb: () => execDb,
+      oil: () => undefined,
+      oilRules: () => undefined,
+      oilBinanceBinding: () => undefined,
+      platformGateAccountKey: () => `gate:mainnet:${uid}`,
+      apyx: () => undefined,
+      exdivArb: () => undefined,
+      crossEx: () => undefined,
+      options: () => undefined,
+      fundingbook: () => undefined,
+    }, { dir, now: () => nowMs });
+    try {
+      const gateAcc = `gate:mainnet:${uid}`;
+      const crossAcc = `gate-crossex:mainnet:${uid}`;
+
+      // 1. 仅对 account:gate-crossex 设置 $50 上限，对 gate 不设限 -> $100 开仓（只读检查与预留）均须拦截，且零孤儿预留
+      wired.arbiter.setQuota({ venue: 'gate-crossex', accountKey: crossAcc, maxNotionalUsd: 50 });
+      assert.throws(
+        () => wired.crossExCheck({ action: 'open', uid, venues: ['GATE', 'BINANCE'], symbol: 'KORUUSDT', notionalUsd: 100, reserve: false }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'l205_quota_exceeded',
+      );
+      assert.throws(
+        () => wired.crossExCheck({ action: 'open', uid, venues: ['GATE', 'BINANCE'], symbol: 'KORUUSDT', notionalUsd: 100, reserve: true }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'l205_quota_exceeded',
+      );
+      assert.equal(wired.arbiter.snapshot().activeReservationCount, 0, 'gate-crossex 超限时 gate 腿预留须原子回滚');
+
+      // 2. 提升 account:gate-crossex 到 $500，改设 module_account:crossex:gate-crossex 上限 $80 -> $100 仍拦截
+      wired.arbiter.setQuota({ venue: 'gate-crossex', accountKey: crossAcc, maxNotionalUsd: 500 });
+      wired.arbiter.setQuota({ module: 'crossex', venue: 'gate-crossex', accountKey: crossAcc, maxNotionalUsd: 80 });
+      assert.throws(
+        () => wired.crossExCheck({ action: 'open', uid, venues: ['GATE', 'BINANCE'], symbol: 'KORUUSDT', notionalUsd: 100, reserve: true }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'l205_quota_exceeded',
+      );
+      assert.equal(wired.arbiter.snapshot().activeReservationCount, 0);
+
+      // 3. 设 module:crossex = $100、account:gate = $200、module_account:crossex:gate-crossex = $200：
+      //    单笔 $100 必须放行（module:crossex 仅计一次 $100，绝不 2x=$200），并发再预留 $1 须被拦，释放后全部清零
+      wired.arbiter.setQuota({ module: 'crossex', maxNotionalUsd: 100 });
+      wired.arbiter.setQuota({ venue: 'gate', accountKey: gateAcc, maxNotionalUsd: 200 });
+      wired.arbiter.setQuota({ module: 'crossex', venue: 'gate-crossex', accountKey: crossAcc, maxNotionalUsd: 200 });
+      wired.crossExCheck({ action: 'open', uid, venues: ['GATE', 'BINANCE'], symbol: 'KORUUSDT', notionalUsd: 100, reserve: false });
+      const release = wired.crossExCheck({ action: 'open', uid, venues: ['GATE', 'BINANCE'], symbol: 'KORUUSDT', notionalUsd: 100, reserve: true });
+      assert.equal(typeof release, 'function');
+      const snapWhileHeld = wired.arbiter.snapshot();
+      const modQuota = snapWhileHeld.quotas.find(q => q.scopeKind === 'module' && q.module === 'crossex');
+      const gateQuota = snapWhileHeld.quotas.find(q => q.scopeKind === 'account' && q.venue === 'gate');
+      const crossQuota = snapWhileHeld.quotas.find(q => q.scopeKind === 'account' && q.venue === 'gate-crossex');
+      assert.equal(modQuota?.usedNotionalUsd, 100, 'module:crossex 仅计单边一次');
+      assert.equal(gateQuota?.usedNotionalUsd, 100, 'gate 账户计 $100');
+      assert.equal(crossQuota?.usedNotionalUsd, 100, 'gate-crossex 账户同步计 $100');
+      assert.throws(
+        () => wired.crossExCheck({ action: 'open', uid, venues: ['GATE', 'BINANCE'], symbol: 'KORUUSDT', notionalUsd: 1, reserve: true }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'l205_quota_exceeded',
+      );
+      release!();
+      assert.equal(wired.arbiter.snapshot().activeReservationCount, 0, 'release() 须一次性释放双腿预留');
+
+      // 4. 真实 openCrossEx 接线：仅设置 account:gate-crossex = $50 即可阻断 $100 CrossEx 开仓启动（0 发单）
+      wired.arbiter.setQuota({ venue: 'gate-crossex', accountKey: crossAcc, maxNotionalUsd: 50 });
+      const crossDir = join(dir, 'crossex-p02');
+      mkdirSync(crossDir, { recursive: true });
+      let placeCalls = 0;
+      const mkQ = (venue: 'GATE' | 'BINANCE' | 'OKX') => {
+        const bid = venue === 'GATE' ? '9.99' : '10.05';
+        const ask = venue === 'GATE' ? '10.00' : '10.06';
+        return {
+          venue, at: nowMs, bid, ask, bids: [[bid, '10000'] as [string, string]], asks: [[ask, '10000'] as [string, string]],
+          mark: '10', markAt: nowMs, capacity: null, capacityAt: nowMs, capacityError: null,
+          funding: '0', nextFunding: nowMs + 90_000, ruleAt: nowMs, error: null,
+          rule: {
+            min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
+            defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }],
+            supportRpi: true,
+          },
+        };
+      };
+      const crossEx = openCrossEx({
+        dir: crossDir,
+        assertWriter: () => {},
+        now: () => nowMs,
+        market: { async read() { return { gate: mkQ('GATE'), short: mkQ('BINANCE') }; } } as never,
+        clientFactory: () => ({
+          async account() {
+            return {
+              uid, at: nowMs, positions: { GATE: '0', BINANCE: '0', OKX: '0' }, openOrders: [],
+              leverage: { GATE: '3', BINANCE: '3', OKX: '3' }, risks: {},
+              available: '10000', equity: '10000', initialMargin: '0', maintenanceMargin: '0',
+              initialRate: '0', maintenanceRate: '0', openBlocked: null,
+            };
+          },
+          async history() { return { orders: [], trades: [] }; },
+          async place() { placeCalls += 1; return 'ord-blocked'; },
+          async lookup() { return null; },
+          async proveMissing() {},
+          async setLeverage() {},
+        }),
+        holdLocks: async () => ({ release: () => {} }),
+        checkL205: wired.crossExCheck,
+      });
+      try {
+        const s0 = await crossEx.state('BINANCE', 's1');
+        await crossEx.command('setup', {
+          requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+          confirm: true,
+          bindingVersion: s0.bindingVersion,
+          credentials: { key: 'k'.repeat(24), secret: 's'.repeat(40) },
+        }, 's1');
+        const pv = await crossEx.preview({
+          action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 5,
+          spreadBps: '10', slippageBps: '20', capital: '1000', gateLeverage: '3', shortLeverage: '3', feeBps: '5', dividend: '0',
+        }, 's1');
+        await assert.rejects(
+          () => crossEx.command('start', {
+            requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1',
+            confirm: true,
+            previewId: pv.previewId,
+          }, 's1'),
+          /配额|上限|超出|受限|L205/,
+        );
+        assert.equal(placeCalls, 0);
+      } finally {
+        crossEx.close();
+      }
+    } finally {
+      wired.close();
+      execDb.close();
+    }
+  });
+});

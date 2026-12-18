@@ -4230,3 +4230,127 @@ test('CrossEx 双 FOK 真实接线：异 UID/异号/矛盾身份隔离、越界�
     assert.equal(f.state.postCalls, 2);
   }
 });
+
+test('P1-1 acquireRecoveryLock 去除窄门禁：双 FOK 自动核对/reconcile/archive-missing/handoff 与 settle-leverage/refreshLeverage 在旧写者释放锁后可自动重取同 UID 锁，持锁中与非恢复写仍 fail-closed', async t => {
+  // 1. 双 FOK 未决单重启时旧写者短暂持锁 -> 旧写者退出后 automaticCheck (tick) 自动重取同 UID 锁并结清
+  {
+    const f = await fixture(t);
+    f.flags.unknown = true;
+    f.flags.missing = true;
+    await f.start();
+    await f.tick();
+    assert.equal((await f.read()).job?.status, 'review');
+    assert.ok((await f.read()).job?.pending);
+
+    f.flags.externalLock = true;
+    f.restart();
+    // 启动 ready 未取得锁
+    assert.equal(f.flags.locked, false);
+    assert.match((await f.read()).accountError!, /账户锁/);
+    // 旧写者退出，automaticCheck 首次 tick 重取同 UID 锁并结清双 FOK 未决单
+    f.flags.externalLock = false;
+    f.flags.unknown = false;
+    f.flags.missing = false;
+    await f.tick();
+    assert.equal(f.flags.locked, true);
+    const after = await f.read();
+    assert.equal(after.job?.pending, null);
+    assert.equal(after.owned.GATE, '15');
+  }
+
+  // 2. 双 FOK 未决单启动持锁导致 automaticCheck 失败 -> 持锁中 reconcile/archive-missing 均 fail-closed -> 释放锁后 archive-missing 与 handoff 均能重取锁成功
+  {
+    const f = await fixture(t);
+    f.flags.absent = true;
+    await f.start();
+    await f.tick();
+    const pendingText = (await f.read()).job!.pending!.text;
+    const jobId = (await f.read()).job!.id;
+
+    f.flags.externalLock = true;
+    f.restart();
+    await f.tick(); // automaticCheck 因旧写者持锁失败
+    assert.equal(f.flags.locked, false);
+    // 持锁期间 archive-missing / reconcile / handoff 均须 fail-closed
+    await assert.rejects(f.send('control', { jobId, action: 'reconcile' }), /账户锁/);
+    await assert.rejects(f.send('control', { jobId, action: 'archive-missing', pendingText }), /账户锁/);
+    await assert.rejects(f.send('control', { jobId, action: 'handoff' }), /账户锁/);
+
+    // 旧写者释放锁且满足 120s 缺席窗口：archive-missing 自行重取同 UID 锁并成功归档
+    f.flags.externalLock = false;
+    f.flags.now += 125_000;
+    await f.send('control', { jobId, action: 'archive-missing', pendingText });
+    assert.equal(f.flags.locked, true);
+    assert.equal((await f.read()).job?.pending, null);
+  }
+
+  // 3. handoff 在无锁状态下（旧写者退出后）重取同 UID 锁并完成人工交接；但 resume/start 永不静默重取锁
+  {
+    const f = await fixture(t);
+    f.flags.rejectHedge = true;
+    await f.start();
+    await f.tick();
+    const jobId = (await f.read()).job!.id;
+    assert.equal((await f.read()).job?.pending, null);
+    assert.equal((await f.read()).owned.GATE, '15');
+    // 模拟操作员已在 CrossEx 外部将残腿平清
+    f.a.positions.GATE = '0';
+    f.a.positions.BINANCE = '0';
+    f.flags.externalLock = true;
+    f.restart();
+    await f.tick();
+    assert.equal(f.flags.locked, false);
+
+    // 旧写者释放锁：先验证非恢复写命令不会静默重取锁
+    f.flags.externalLock = false;
+    await assert.rejects(
+      f.send('control', { jobId, action: 'resume-hedge', uid: '42', residualQty: '15', revision: (await f.read()).revision }),
+      /账户锁/,
+    );
+    assert.equal(f.flags.locked, false, 'resume-hedge 绝不可静默重取账户锁');
+    // 满足 handoff 10 秒冷却后重取同 UID 锁并完成人工交接
+    f.flags.now += 15_000;
+    await f.send('control', { jobId, action: 'handoff' });
+    assert.equal(f.flags.locked, true);
+    assert.equal((await f.read()).job?.status, 'stopped');
+  }
+
+  // 4. pendingLeverage 在启动锁竞争释放后：settle-leverage 与后台 tick(refreshLeverage) 均可重取同 UID 锁完成回读核销；非恢复写 leverage/start 不自动重取锁
+  {
+    const f = await fixture(t);
+    f.flags.setting = 'lost';
+    await f.send('leverage', { venue: 'BINANCE', leverage: '18', expectedLeverage: '20', uid: '42' }, 'lev-lock-1');
+    assert.equal((await f.read()).pendingLeverage?.target, '18');
+    f.a.leverage.BINANCE = '18';
+
+    // 4a. tick(refreshLeverage) 在锁释放后自动重取锁并核销
+    f.flags.externalLock = true;
+    f.restart();
+    await f.tick(31_000);
+    assert.equal(f.flags.locked, false);
+    assert.equal((await f.read()).pendingLeverage?.target, '18');
+    f.flags.externalLock = false;
+    await f.tick(3_500);
+    assert.equal(f.flags.locked, true);
+    assert.equal((await f.read()).pendingLeverage, null);
+
+    // 4b. settle-leverage 在锁释放后手动重取锁核销
+    f.a.leverage.BINANCE = '20';
+    f.flags.setting = 'lost';
+    await f.send('leverage', { venue: 'BINANCE', leverage: '15', expectedLeverage: '20', uid: '42' }, 'lev-lock-2');
+    f.a.leverage.BINANCE = '15';
+    f.flags.externalLock = true;
+    f.restart();
+    assert.equal(f.flags.locked, false);
+    // 持锁期间 settle-leverage fail-closed
+    await assert.rejects(
+      f.send('settle-leverage', { pendingRequestId: 'lev-lock-2', uid: '42', observed: '15' }),
+      /账户锁/,
+    );
+    f.flags.externalLock = false;
+    f.flags.now += 125_000;
+    await f.send('settle-leverage', { pendingRequestId: 'lev-lock-2', uid: '42', observed: '15' });
+    assert.equal(f.flags.locked, true);
+    assert.equal((await f.read()).pendingLeverage, null);
+  }
+});

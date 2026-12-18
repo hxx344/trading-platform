@@ -592,6 +592,26 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   const recordSettled = (order: Order, settledAt: number) => {
     settledInBatch.set(order.id, { order, settledAt });
   };
+  let gateCapacityUsed = new D(0), gateCapacityUpdated = 0;
+  let shortCapacityUsed = new D(0), shortCapacityUpdated = 0;
+  const adjustQuoteCapacity = (q: Quote, leg: 'gate' | 'short'): Quote => {
+    if (closing) return q;
+    const updated = leg === 'gate' ? gateCapacityUpdated : shortCapacityUpdated;
+    if (q.capacityAt > updated) {
+      if (leg === 'gate') gateCapacityUsed = new D(0);
+      else shortCapacityUsed = new D(0);
+      return q;
+    }
+    const used = leg === 'gate' ? gateCapacityUsed : shortCapacityUsed;
+    if (q.capacity === null || !used.gt(0)) return q;
+    return { ...q, capacity: D.max(0, new D(q.capacity).minus(used)).toFixed() };
+  };
+  const adjustMarketCapacity = (m: Market): Market => {
+    if (closing) return m;
+    const gate = adjustQuoteCapacity(m.gate, 'gate');
+    const short = adjustQuoteCapacity(m.short, 'short');
+    return gate === m.gate && short === m.short ? m : { gate, short };
+  };
 
   // Active sub-order callbacks wired into batch-level subscriptions.
   let activeNotify: ((data: unknown, trade: boolean) => void) | undefined;
@@ -726,7 +746,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let cancelSettled = 0, sendingCancel = false;
     let wake: (() => void) | undefined;
     let exposedAt: number | undefined, expires = orderPricing.expiresAt;
-    let capacityUsed = new D(0), capacityUpdated = 0;
+    let accountedGateFill = new D(0);
+    const recordGateCapacity = (filledQty: string, avgPrice?: string | null) => {
+      if (closing) return;
+      const delta = new D(filledQty).minus(accountedGateFill);
+      if (!delta.gt(0)) return;
+      accountedGateFill = new D(filledQty);
+      const px = D.max(orderBasis.gate.mark ?? maker.price, maker.price, avgPrice ?? maker.price);
+      gateCapacityUsed = gateCapacityUsed.plus(delta.times(px));
+      gateCapacityUpdated = now();
+    };
     let usedDepth = new D(0), usedAt = 0;
     let placedAt = now(), deadline = 0, nextTrack = 0;
     let checkedTrades = 0;
@@ -838,7 +867,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (!liveMarket) { clearChase(); return; }
       const trackAccount = fast?.trackingAccount(now());
       if (!trackAccount) { clearChase(); return; }
-      const decision = evaluateMaker(liveMarket, plan, now(), trackAccount, maker.price, limit, rem.toFixed(), job.startOwned ?? '0');
+      const decision = evaluateMaker(adjustMarketCapacity(liveMarket), plan, now(), trackAccount, maker.price, limit, rem.toFixed(), job.startOwned ?? '0');
       if (decision.action === 'hold') {
         clearChase();
         return;
@@ -1005,7 +1034,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             q = { ...q, [side]: levels, [closing ? 'ask' : 'bid']: levels[0][0] };
           } else usedDepth = new D(0);
           const bound = marketHedge ? null : makerHedgeLimit(q, plan, maker.price, limit!);
-          if (q.capacityAt > capacityUpdated) capacityUsed = new D(0);
+          if (q.capacityAt > shortCapacityUpdated) shortCapacityUsed = new D(0);
           const qty = marketHedge ? marketHedgeSize(q, plan, delta.toFixed()) : hedgeSize(q, plan, delta.toFixed(), bound!);
           if (qty === '0') return;
           if (reserved && !closing && !reserved.openBlocked) {
@@ -1035,7 +1064,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               ? checkMarketHedge(q, plan, now(), qty, dispatchRisk)
               : checkHedge(q, plan, now(), qty, bound!, actual);
             if (errors.length) throw conflict(errors[0]);
-            if (!closing && link && q.capacity !== null && capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice))).gt(q.capacity)) {
+            if (!closing && q.capacity !== null && shortCapacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice))).gt(q.capacity)) {
               throw conflict('空腿本批可用开仓容量不足');
             }
           };
@@ -1063,8 +1092,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           usedAt = Math.max(q.at, result.at, usedAt);
           if (!closing) {
             if (marketHedge) fast?.debit(q, risk, result);
-            capacityUsed = capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice, result.average ?? capPrice)));
-            capacityUpdated = now();
+            shortCapacityUsed = shortCapacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice, result.average ?? capPrice)));
+            shortCapacityUpdated = now();
           }
           if (gap(book.state).isZero()) {
             if (!needsLookup()) exposedAt = undefined;
@@ -1127,6 +1156,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             mark: markDrain, changed, settled: () => cancelSettled,
             async onLive(tradeCount) {
               checkedTrades = tradeCount;
+              recordGateCapacity(book.state.job?.makerFilled ?? '0', verified?.average);
               if (failures.length) return;
               if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
               try { await hedge(); } catch (error) { failures.push(error); }
@@ -1164,6 +1194,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               checkedTrades = trades().length;
             }
             const report = await readOrder(rt, 'pending', identified, fetched, () => !!cancellation || !!terminalPush, !!terminalPush, recordSettled);
+            recordGateCapacity(report.filled, report.average);
             if (report.terminal) final = report;
           } catch {
             lost();
@@ -1186,6 +1217,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           if (trackingError) throw trackingError;
           if (withdrawing || needsLookup() || fast?.report('pending') !== terminalPush) continue;
           const report = await readOrder(rt, 'pending', identified, terminalPush, () => !!cancellation, false, recordSettled);
+          recordGateCapacity(report.filled, report.average);
           if (report.terminal) final = report;
         }
         if (final) break;
@@ -1235,7 +1267,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           if (revision !== fast?.revision) withdraw('adverse');
           if (withdrawing) continue;
           const remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).plus(gap(book.state));
-          const decision = evaluateMaker(m, plan, now(), fast?.restrict(a) ?? a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0');
+          const decision = evaluateMaker(adjustMarketCapacity(m), plan, now(), fast?.restrict(a) ?? a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0');
           if (decision.action === 'withdraw') {
             withdraw(decision.reason === 'risk' ? 'risk' : 'adverse');
             continue;
@@ -1259,6 +1291,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (pendingTrack) await pendingTrack;
       if (trackingError) throw trackingError;
       if (!final) throw conflict('Gate 回报频率异常，已停止挂单');
+      recordGateCapacity(final.filled, final.average);
       if (!matched(book.state.owned, plan.short)) {
         throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
       }
@@ -1413,16 +1446,20 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         }
         fast?.guard();
 
+        let needPostFillProtection = !closing && lastHadFill;
         const readFreshMarket = async (allowRest = true): Promise<{ snapshot: Market | undefined; usedRest: boolean }> => {
           if (link) {
-            if (!link.prices.needsProtection(plan)) {
+            if (!needPostFillProtection && !link.prices.needsProtection(plan)) {
               const snap = link.prices.snapshot(plan, 750);
               if (snap) return { snapshot: snap, usedRest: false };
             }
             if (!allowRest) return { snapshot: undefined, usedRest: false };
-            return { snapshot: await link.prices.read(market, plan), usedRest: true };
+            const snap = await link.prices.read(market, plan, false, needPostFillProtection);
+            needPostFillProtection = false;
+            return { snapshot: snap, usedRest: true };
           }
           if (!allowRest) return { snapshot: undefined, usedRest: false };
+          needPostFillProtection = false;
           return { snapshot: await market.read(plan.short, true), usedRest: true };
         };
 
@@ -1430,7 +1467,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         let snapshot = fetchedMarket.snapshot!;
         let lastWaitMarketRestAt = fetchedMarket.usedRest ? now() : 0;
         let lastWaitAccountRestAt = reusedBase ? 0 : now();
-        let priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
+        let priced = priceMakerOrder(adjustMarketCapacity(snapshot), plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
         // 若复用的基线在有挂单冻结 IM 时采样导致假保证金不足，补 1 次 REST 核实无挂单可用额。
         if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase) {
           const fresh = await readIdleAccount(book.state.owned);
@@ -1440,7 +1477,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           fetchedMarket = await readFreshMarket(true);
           snapshot = fetchedMarket.snapshot!;
           if (fetchedMarket.usedRest) lastWaitMarketRestAt = now();
-          priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
+          priced = priceMakerOrder(adjustMarketCapacity(snapshot), plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
         }
 
         if (priced.kind === 'wait-market') {
@@ -1471,13 +1508,13 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             if (!nextMarket.snapshot) continue;
             if (nextMarket.usedRest) lastWaitMarketRestAt = now();
             snapshot = nextMarket.snapshot;
-            priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
+            priced = priceMakerOrder(adjustMarketCapacity(snapshot), plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
             if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase && (!link || now() - lastWaitAccountRestAt >= 500)) {
               const fresh = await readIdleAccount(book.state.owned);
               reusedBase = false;
               account = fast.restrict(fresh.a);
               lastWaitAccountRestAt = now();
-              priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
+              priced = priceMakerOrder(adjustMarketCapacity(snapshot), plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
             }
           }
           if (disconnected || rt.stopping() || (link && !fast?.streamHealthy)) {
@@ -1573,7 +1610,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             throw new PauseMaker('挂单前盘口已更新，已暂停');
           }
           if (fast && readyRevision !== undefined && fast.revision !== readyRevision) {
-            const recheck = priceMakerOrder(readySnapshot, plan, t, currentAccount, book.state.job!.done, job.startOwned ?? '0', readyBatchLeft);
+            const recheck = priceMakerOrder(adjustMarketCapacity(readySnapshot), plan, t, currentAccount, book.state.job!.done, job.startOwned ?? '0', readyBatchLeft);
             if (recheck.kind === 'error') {
               guardState.cause = { kind: 'pause', message: recheck.error };
               throw new PauseMaker(recheck.error);

@@ -164,6 +164,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   }
   const book = openLedger(dir, assertWriter, wake);
   let stopping = false, working = false, commanding: Command | undefined, context: RunContext | undefined;
+  let killFence = 0;
   let commandDone: (() => void) | undefined;
   const previews = new Map<string, { subject: string; revision: number; view: Preview }>();
   const balancePreviews = new Map<string, { subject: string; revision: number; view: BalancePreview }>();
@@ -536,6 +537,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   }
 
   async function command(operation: Operation, raw: unknown, subject: string): Promise<Receipt> {
+    const entryFence = killFence;
     await ready;
     const action = operation === 'control' && (raw as { action?: unknown } | null)?.action;
     const extra = action === 'archive-missing' ? ['pendingText']
@@ -574,10 +576,21 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       throw conflict(refusal);
     }
     commanding = cmd;
+    const isRiskWrite =
+      operation === 'start' ||
+      operation === 'balance' ||
+      operation === 'leverage' ||
+      (operation === 'control' && (action === 'resume' || action === 'resume-hedge'));
+    const assertNotPreempted = () => {
+      if (isRiskWrite && killFence !== entryFence) {
+        throw conflict('服务正在停止，禁止追加委托');
+      }
+    };
     let accepted: Receipt | undefined;
     let alreadyRecorded = false;
     const accept = (receipt: Receipt, change: (s: Ledger) => void, order?: Order) => {
       assertActive();
+      assertNotPreempted();
       book.update(change, { ...cmd, at: now(), receipt, rejection: null }, order);
       accepted = receipt;
       wake();
@@ -605,6 +618,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       return receipt;
     };
     try {
+      assertNotPreempted();
       const s = book.state;
       if (blocked()) throw conflict('账本故障尚未恢复，不能启动或变更任务');
       if (operation === 'control') {
@@ -612,11 +626,13 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         if (!job || job.id !== jobId) throw conflict('任务已变化，请刷新');
         if (action === 'archive-missing') {
           if (working) throw conflict('等待当前批次完成');
+          await acquireRecoveryLock();
           const { change, message } = await verifyMissing(runtime, body.pendingText);
           return await reads.settle(job.pending!.text, () => accept({ message, jobId: job.id }, change));
         }
         if (action === 'handoff') {
           if (working) throw conflict('等待当前批次完成');
+          await acquireRecoveryLock();
           const change = await verifyHandoff(runtime);
           return accept({ message: '已记录人工交接并停止原计划', jobId: job.id }, change);
         }
@@ -650,6 +666,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           }
           confirmMode(job.plan.mode);
           const account = await client().account();
+          assertNotPreempted();
           requireOwned(s, account, now());
           const inferred = inferPendingHedge(s, now());
           if (!inferred) throw conflict('未找到可续补对冲的残腿或首腿均价记录，请使用一键平衡处理');
@@ -693,6 +710,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         if (resume) {
           confirmMode(job.plan.mode);
           const account = await client().account();
+          assertNotPreempted();
           if (body.uid !== account.uid || body.remaining !== new D(job.plan.qty).minus(job.done).toFixed()) {
             throw conflict('账户或剩余股数已变化，请重新核对');
           }
@@ -756,6 +774,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           return view.venue === 'GATE' ? snap.gate : snap.short;
         };
         const [targetQuote, account] = await Promise.all([readTarget(), client().account()]);
+        assertNotPreempted();
         if (book.revision !== item.revision) throw conflict('账户或任务已变化，请重新预览');
         const info = requireBalanceReady(book.state, account, now(), view.strategy, view.shortVenue);
         const spec = view.strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
@@ -811,6 +830,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           });
           acceptedBalance = true;
           const guardDispatch = () => {
+            assertNotPreempted();
             const cur = book.state.job;
             if (!cur || cur.id !== jobId || cur.pending?.text !== intent.text || book.revision !== item.revision + 1) {
               throw conflict('一键平衡状态已变化，拒绝重复发单');
@@ -843,6 +863,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       }
       if (active(s)) throw conflict('请先处理当前任务');
       if (operation === 'settle-leverage') {
+        await acquireRecoveryLock();
         const message = await verifyLeverage(runtime, body);
         return accept({ message }, draft => { draft.leverage = null; draft.notice = message; });
       }
@@ -912,6 +933,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         : await market.read(venue === 'OKX' ? 'OKX' : 'BINANCE', true);
       const account = await client().account();
       const checkLeverage = (dispatch: boolean) => {
+        assertNotPreempted();
         const at = now();
         requireLeverageReady(book.state, account, at);
         // The sole permitted change between confirmation and dispatch is our own durable intent.
@@ -980,8 +1002,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         catch { /* Keep review and original IDs. Each pass must re-identify the live order. */ }
         nextCheck = now() + (held ? 30_000 : 3000);
       } else if (leverage && !active(book.state) && now() >= nextCheck) {
-        nextCheck = now() + 30_000;
-        try { await refreshLeverage(); } catch { /* Only a matching read-back clears the hold. */ }
+        try { await acquireRecoveryLock(); await refreshLeverage(); } catch { /* Only a matching read-back clears the hold. */ }
+        nextCheck = now() + (held ? 30_000 : 3000);
       } else if (job?.status === 'running' && job.pendingHedge && !job.pending && !job.ioc) {
         const due = Math.max(job.nextAt ?? 0, nextHedgeAt);
         if (due <= now()) {
@@ -1025,7 +1047,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   // Only reacquire the persisted UID for recovery, never switch accounts or resume.
   async function acquireRecoveryLock() {
     const uid = book.state.binding?.uid;
-    if (!uid || held || !needsRecovery()) return;
+    if (!uid || held?.uid === uid) return;
     assertActive();
     await acquire(uid);
     if (book.state.binding?.uid !== uid) {
@@ -1557,8 +1579,19 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     return sliceHistoryCache(activeCache, view, venue, resetFromStart ? 1 : page, pageSize, resetFromStart);
   }
 
+  function preemptInFlight() {
+    killFence += 1;
+    runtime.stopMaker?.();
+    wake();
+    return {
+      preempted: Boolean(commanding || working),
+      commanding: Boolean(commanding),
+      working,
+    };
+  }
+
   return {
-    state, history, readonlyState, latestAccount, readCredentialsForReuse, l205Claims, preview, balancePreview, command, status, seal, tick,
+    state, history, readonlyState, latestAccount, readCredentialsForReuse, l205Claims, preview, balancePreview, command, status, seal, tick, preemptInFlight,
     busy: () => blocked() || working || commanding || active(book.state) || book.state.leverage || !isFlat(book.state.owned)
       ? ['CrossEx 有计划、未核实操作或持仓'] : [],
     async run(ctx: RunContext) {
@@ -1593,7 +1626,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         try { await recoverMaker(runtime); } catch { /* Original IDs survive into the next lease. */ }
       }
     },
-    beginStop() { stopping = true; clearHistoryCache(); runtime.stopMaker?.(); retireIdleLink(); wake(); },
+    beginStop() { stopping = true; killFence += 1; clearHistoryCache(); runtime.stopMaker?.(); retireIdleLink(); wake(); },
     close() { stopping = true; clearHistoryCache(); wake(); release(); book.close(); },
   };
 }

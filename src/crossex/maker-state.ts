@@ -42,14 +42,20 @@ function stamp(x: unknown) {
 
 // Only a reconciled single-asset account can tighten the REST margin budget
 // locally. A coin's available balance cannot create new account buying power.
-function margin(row: Row, at: number, base: Account): Margin {
-  if (row.exchange_type !== 'CROSSEX' || row.coin !== 'USDT' || !decimal(row.price).eq(1) ||
-      ![row.borrowing_initial_margin, row.borrowing_maintenance_margin, row.liability].every(x => decimal(x).isZero())) throw new Error();
-  const equity = decimal(row.equity), im = decimal(row.futures_initial_margin), mm = decimal(row.futures_maintenance_margin);
-  if (im.lt(0) || mm.lt(0)) throw new Error();
-  const available = equity.lte(mm) ? new D(0) : D.min(decimal(row.available_balance), equity.minus(im), new D(base.available)
-    .minus(D.max(0, im.minus(base.initialMargin))).minus(D.max(0, new D(base.equity).minus(equity))));
-  return { at, available: available.toFixed(), equity: equity.toFixed(), initialMargin: im.toFixed(), maintenanceMargin: mm.toFixed() };
+function margin(row: Row, at: number, base: Account): Margin | null {
+  try {
+    if (row.exchange_type !== 'CROSSEX' || row.coin !== 'USDT' || !decimal(row.price).eq(1) ||
+        ![row.borrowing_initial_margin, row.borrowing_maintenance_margin, row.liability].every(x => decimal(x).isZero())) {
+      return null;
+    }
+    const equity = decimal(row.equity), im = decimal(row.futures_initial_margin), mm = decimal(row.futures_maintenance_margin);
+    if (im.lt(0) || mm.lt(0)) return null;
+    const available = equity.lte(mm) ? new D(0) : D.min(decimal(row.available_balance), equity.minus(im), new D(base.available)
+      .minus(D.max(0, im.minus(base.initialMargin))).minus(D.max(0, new D(base.equity).minus(equity))));
+    return { at, available: available.toFixed(), equity: equity.toFixed(), initialMargin: im.toFixed(), maintenanceMargin: mm.toFixed() };
+  } catch {
+    return null;
+  }
 }
 
 export function makerState(link: MakerLink, book: Book, initialBase: Account, signal: () => void, lost: () => void) {
@@ -59,6 +65,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const batchStartOwned = { ...initialBase.positions };
   let base: Account = { ...initialBase, openOrders: [] };
   let baseHasOpenOrder = false;
+  let baseMakerFilled = '0';
   let baseDebitCount = 0;
   let lastSettledAt = initialBase.at;
   let currentMaker: Intent | null = null;
@@ -110,7 +117,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     settledOrders.set(order.id, order);
   };
   const waiters = new Set<() => void>();
-  let funds: Margin | undefined, streamDisabled = false, orderDisabled = false, external = false, revision = 0;
+  let funds: Margin | undefined, assetDisabled = false, streamDisabled = false, orderDisabled = false, external = false, revision = 0;
   let orderStartRevision = 0;
   let gateAt = 0, shortAt = 0;
   // Positive proof must agree with the latest REST baseline. Restrictions have
@@ -132,7 +139,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     values.set(at, { value: nextValue, rev: nextRev });
     limits.set(key, { newest: Math.max(at, prior?.newest ?? 0), values });
     accept();
-    if (prior && at > prior.newest && available()) {
+    if (prior && at > prior.newest && available() && (key !== 'available' || !assetDisabled)) {
       values.clear();
       values.set(at, { value, rev: revision });
     }
@@ -142,7 +149,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     else orderDisabled = true;
     reports.clear();
   }
-  function position(row: Row) {
+  function position(row: Row): boolean {
     const venue = venues.find(v => row.symbol === v + '_FUTURE_KORU_USDT');
     if (!venue) throw new Error();
     const qty = decimal(row.position_qty);
@@ -150,21 +157,29 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const sign = direction * batchDirection;
     const { owned, job } = book.state;
     const inFlight = job?.ioc?.venue === venue ? job.ioc.qty : '0';
+    const parsedAt = typeof row.update_time === 'string' && /^\d{13}$/.test(row.update_time) ? Number(row.update_time) : NaN;
+    const fromStart = qty.minus(batchStartOwned[venue]).times(sign);
+    let staleLag = false;
     // Positive evidence of somebody else's position is a veto. Even the
     // next full REST poll can still show the pre-event quantity.
     if (currentMaker) {
       const changed = qty.minus(initial.positions[venue]).times(sign);
-      if (qty.times(direction).lt(0) || changed.lt(0) || changed.gt(currentMaker.qty) ||
+      staleLag = Number.isSafeInteger(parsedAt) && parsedAt < base.at &&
+        changed.lt(0) && fromStart.gte(0) && qty.times(direction).gte(0) &&
+        (venue === 'GATE' || venue === plan.short);
+      if (!staleLag && (qty.times(direction).lt(0) || changed.lt(0) || changed.gt(currentMaker.qty) ||
           (venue !== 'GATE' && venue !== plan.short && !qty.isZero()) ||
-          (venue === plan.short && qty.minus(owned[venue]).times(sign).gt(inFlight))) {
+          (venue === plan.short && qty.minus(owned[venue]).times(sign).gt(inFlight)))) {
         changedPosition = true;
         throw new Error();
       }
     } else {
       const ahead = qty.minus(owned[venue]).times(sign);
-      const fromStart = qty.minus(batchStartOwned[venue]).times(sign);
-      if (qty.times(direction).lt(0) || ahead.gt(0) || fromStart.lt(0) ||
-          (venue !== 'GATE' && venue !== plan.short && !qty.isZero())) {
+      staleLag = Number.isSafeInteger(parsedAt) && parsedAt < lastSettledAt &&
+        ahead.lt(0) && fromStart.gte(0) && qty.times(direction).gte(0) &&
+        (venue === 'GATE' || venue === plan.short);
+      if (!staleLag && (qty.times(direction).lt(0) || ahead.gt(0) || fromStart.lt(0) ||
+          (venue !== 'GATE' && venue !== plan.short && !qty.isZero()))) {
         changedPosition = true;
         throw new Error();
       }
@@ -181,6 +196,21 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         typeof row.position_id !== 'string' || !/^[1-9]\d{0,39}$/.test(row.position_id)) throw new Error();
     const at = stamp(row.update_time), created = String(stamp(row.create_time));
     const prior = positions.get(venue), id = row.position_id, max = decimal(row.max_leverage);
+    if (staleLag) {
+      if (!max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new Error();
+      if (!qty.isZero()) bindPosition(venue, [id, created]);
+      if (recent(at) && max.lt(base.leverage[venue])) {
+        const existingLimits = limits.get(venue);
+        const values = existingLimits?.values ?? new Map<number, { value: string; rev: number }>();
+        const existing = values.get(at);
+        const nextValue = existing ? D.min(max.toFixed(), existing.value).toFixed() : max.toFixed();
+        const nextRev = existing && new D(existing.value).lte(max) ? existing.rev : revision;
+        values.set(at, { value: nextValue, rev: nextRev });
+        limits.set(venue, { newest: Math.max(at, existingLimits?.newest ?? 0), values });
+        return true;
+      }
+      return false;
+    }
     observeLimit(venue, at, max.toFixed(), () => {
       if (!fresh(at) || at < (prior?.at ?? 0) || !max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new Error();
       if (!qty.isZero()) bindPosition(venue, [id, created]);
@@ -193,6 +223,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       }
       positions.set(venue, { at, qty: qty.toFixed(), max: max.toFixed(), id, created });
     });
+    return true;
   }
   const count = (slot: Slot) => Object.keys((slot === 'pending' ? book.evidence : book.iocEvidence)?.pendingTrades ?? {}).length;
   function tradeMatches(order: Order, trade: string, qty: string, price: string, at: number) {
@@ -276,26 +307,41 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   link.lost = () => { invalidate(true); wake(); lost(); };
   link.notify = (channel, row, time) => {
+    if (channel === 'asset' && closing) return;
+    let shouldWake = true;
     try {
-      if (channel === 'position') position(row);
+      if (channel === 'position') shouldWake = position(row);
       else if (channel === 'asset') {
         const update = margin(row, time, base);
-        const left = debits.reduce((n, d) => time <= d.at ? n.minus(d.cost) : n, new D(update.available));
-        observeLimit('available', time, left.toFixed(), () => {
-          if (!fresh(time)) throw new Error();
-          // The Gate balance may arrive after the hedge's newer balance.
-          // Its veto was retained above. It cannot displace the newer proof.
-          if (direct && time < (funds?.at ?? 0)) return;
-          if (time < (funds?.at ?? 0)) throw new Error();
-          funds = update;
-          assetRevision = revision;
-        });
+        if (!update) {
+          if (assetDisabled && funds === undefined) return;
+          funds = undefined;
+          assetDisabled = true;
+        } else {
+          const left = debits.reduce((n, d) => time <= d.at ? n.minus(d.cost) : n, new D(update.available));
+          try {
+            observeLimit('available', time, left.toFixed(), () => {
+              if (!fresh(time)) throw new Error();
+              // The Gate balance may arrive after the hedge's newer balance.
+              // Its veto was retained above. It cannot displace the newer proof.
+              if (direct && time < (funds?.at ?? 0)) return;
+              if (time < (funds?.at ?? 0)) throw new Error();
+              if (!assetDisabled) {
+                funds = update;
+                assetRevision = revision;
+              }
+            });
+          } catch {
+            funds = undefined;
+            assetDisabled = true;
+          }
+        }
       } else orderEvent(row, channel === 'usertrades');
     } catch {
       invalidate(true);
       if (changedPosition || external || book.blocked) lost();
     }
-    wake();
+    if (shouldWake) wake();
   };
 
   function report(slot: Slot) {
@@ -328,7 +374,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (!new D(a.positions[venue]).eq(book.state.owned[venue])) return;
     }
     if (!closing) {
-      if (!meta?.singleUsdt || !funds || !fresh(funds.at) || funds.at < Math.max(gateAt, shortAt) ||
+      if (assetDisabled || !meta?.singleUsdt || !funds || !fresh(funds.at) || funds.at < Math.max(gateAt, shortAt) ||
           assetRevision <= fillRevision || base.positionMaxLeverage?.[plan.short] === null) return;
       Object.assign(a, funds, { at: base.at, available: D.min(base.available, funds.available).toFixed() });
     }
@@ -345,7 +391,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const order = report('pending');
     if (!order || order.at !== gateAt || order.filled !== job.makerFilled ||
         (order.status !== 'PARTIALLY_FILLED' && order.status !== 'FILLED')) return;
-    if (!closing && (!meta?.singleUsdt || base.openBlocked ||
+    if (!closing && (assetDisabled || !meta?.singleUsdt || base.openBlocked ||
         base.positionMaxLeverage?.BINANCE === null || base.positionMaxLeverage?.GATE === null ||
         (funds && funds.at >= gateAt && assetRevision <= fillRevision))) return;
     const filled = new D(order.filled), hedged = new D(job.done).minus(startDone);
@@ -399,6 +445,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     meta = makerBase(a);
     base = { ...a, openOrders: [] };
     baseHasOpenOrder = withOpenOrder;
+    baseMakerFilled = withOpenOrder ? (book.state.job?.makerFilled ?? '0') : '0';
     baseDebitCount = debits.length;
     lastSettledAt = Math.max(lastSettledAt, a.at);
     // Only clear readLimit and per-order REST fallback when the fresh REST read
@@ -413,6 +460,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   function beginOrder(maker: Intent, nextBasis: Market, freshBase?: Account, before?: number) {
     if (freshBase) resetBase(freshBase, false, before);
+    else if (!baseHasOpenOrder) baseMakerFilled = '0';
     currentMaker = maker;
     orderStartRevision = revision;
     initial = base;
@@ -437,6 +485,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   function canReuseBase(now: number, maxAgeMs: number) {
     if (!available() || changedPosition || external || blockedByRead || uncertainOrigin) return false;
+    if (!closing && baseHasOpenOrder) return false;
     if (debits.length !== baseDebitCount) return false;
     if (!Number.isSafeInteger(base.at) || base.at > now || now - base.at >= maxAgeMs) return false;
     if (venues.some(v => !new D(base.positions[v]).eq(book.state.owned[v]))) return false;
@@ -457,12 +506,13 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     if (blockedByRead) {
       return { ...base, positions: { ...book.state.owned }, openOrders: [], openBlocked: '专户保证金、杠杆或专属档位已变化' };
     }
-    // 当基线采集时本张挂单尚未冻结（!baseHasOpenOrder），须扣除未成交挂单 IM 及已成交腿占用，
+    // 当基线采集时本张挂单尚未冻结（!baseHasOpenOrder），须扣除未成交挂单 IM 及已成交腿占用；
+    // 若基线采集时本张活单已冻结（baseHasOpenOrder），仅扣减基线后新增成交引起的增量占用，
     // 确保传入 evaluateMaker 时与交易所已冻结挂单 IM 的口径严格一致，既不虚增也不双扣。
     let gateDeduct = new D(0);
     let okxFilledDeduct = new D(0);
+    const filled = new D(book.state.job!.makerFilled ?? '0');
     if (!baseHasOpenOrder) {
-      const filled = new D(book.state.job!.makerFilled ?? '0');
       const unfilled = D.max(0, new D(currentMaker.qty).minus(filled));
       const unfilledIM = unfilled.gt(0) ? new D(makerOrderIM(unfilled.toFixed(), currentMaker.price, base.leverage.GATE)) : new D(0);
       let filledGate = new D(0);
@@ -478,6 +528,18 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         }
       }
       gateDeduct = unfilledIM.plus(filledGate);
+    } else if (filled.gt(baseMakerFilled)) {
+      const deltaFilled = filled.minus(baseMakerFilled);
+      const releasedIM = new D(makerOrderIM(deltaFilled.toFixed(), currentMaker.price, base.leverage.GATE));
+      const cost = basis ? makerFilledGateCost(basis.gate, plan, base, currentMaker.price, deltaFilled.toFixed()) : null;
+      if (cost === null) {
+        return { ...base, positions: { ...book.state.owned }, openOrders: [], openBlocked: '无法核实挂单已成交保证金占用' };
+      }
+      gateDeduct = D.max(0, new D(cost).minus(releasedIM));
+      if (!direct) {
+        const shortPx = basis?.short.bid ?? currentMaker.price;
+        okxFilledDeduct = new D(makerOrderIM(deltaFilled.toFixed(), shortPx, base.leverage[plan.short]));
+      }
     }
     let avail = new D(base.available).minus(gateDeduct).minus(okxFilledDeduct);
     if (debits.length > baseDebitCount) {
@@ -556,6 +618,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           venues.some(v => !new D(a.positions[v]).eq(book.state.owned[v]))) return;
       meta = makerBase(a);
       baseHasOpenOrder = a.openOrders.length > 0;
+      baseMakerFilled = baseHasOpenOrder ? (book.state.job?.makerFilled ?? '0') : '0';
       base = { ...a, openOrders: [] };
       baseDebitCount = debits.length;
       if (direct && currentMaker) {
@@ -581,7 +644,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       const order = report('pending');
       if (order && new D(order.filled).gt(book.state.job!.makerFilled!)) return order;
     }, 65),
-    waitAccount: (changed: () => boolean) => wait(account, 65, changed),
+    waitAccount: (changed: () => boolean) => wait(account, 65, () => changed() || (!closing && assetDisabled)),
     credit(order: Order) {
       if (!new D(order.filled).gt(0)) return;
       // A REST-only increment has no matching push sequence. In particular a

@@ -807,23 +807,24 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     if (input.action !== 'open' || input.notionalUsd === null || !Number.isFinite(input.notionalUsd) || input.notionalUsd <= 0) {
       return;
     }
+    const legs = [
+      { venue: 'gate', accountKey: gateAcc, symbol: input.symbol, notionalUsd: input.notionalUsd },
+      { venue: 'gate-crossex', accountKey: crossAcc, symbol: input.symbol, notionalUsd: input.notionalUsd },
+    ];
     if (input.reserve) {
-      const r = arbiter.reserveQuota({
+      const r = arbiter.reserveOrderQuota({
         module: 'crossex',
-        venue: 'gate',
-        accountKey: gateAcc,
-        symbol: input.symbol,
-        notionalUsd: input.notionalUsd,
+        moduleNotionalUsd: input.notionalUsd,
+        legs,
         reason: 'CrossEx 开仓批次',
       });
       if (!r.ok) throw new ContractError(r.code === 'l205_store_unavailable' ? 503 : 409, r.code, r.reason);
       return () => { arbiter.releaseQuota(r.reservationId); };
     }
-    const q = arbiter.checkQuotaAvailable({
+    const q = arbiter.checkOrderQuota({
       module: 'crossex',
-      venue: 'gate',
-      accountKey: gateAcc,
-      notionalUsd: input.notionalUsd,
+      moduleNotionalUsd: input.notionalUsd,
+      legs,
     });
     if (!q.ok) throw new ContractError(q.code === 'l205_store_unavailable' ? 503 : 409, q.code, q.reason);
   };

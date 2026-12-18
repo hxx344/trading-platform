@@ -72,6 +72,11 @@ export interface CockpitWiringInput {
   crossEx?: () => {
     readonlyState(): unknown;
     command(operation: 'control', body: unknown, subject: string): Promise<unknown>;
+    preemptInFlight?(): {
+      preempted: boolean;
+      commanding: boolean;
+      working: boolean;
+    };
   } | undefined;
   exdivArb?: {
     degradedReason(): string | null;
@@ -419,6 +424,8 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
     enabled: () => Boolean(input.crossEx?.()),
     async execute(ctx): Promise<KillSwitchModuleOutcome> {
       const svc = input.crossEx!()!;
+      const preemptRes = svc.preemptInFlight?.();
+      const preempted = preemptRes?.preempted === true;
       const raw = svc.readonlyState();
       if (!isObj(raw)) return { status: 'failed', message: '无法读取 CrossEx 状态', error: 'invalid_state' };
       if (raw.ledgerBlocked === true) {
@@ -427,14 +434,28 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       const job = isObj(raw.job) ? raw.job : null;
       const jobId = job ? strOrNull(job.id) : null;
       const jobStatus = job ? strOrNull(job.status) : null;
-      const hasInFlight = (s: JsonObj): boolean => (
-        s.working === true || s.inBatch === true || Boolean(strOrNull(s.pendingId))
-      );
+      const hasInFlight = (s: JsonObj): boolean => {
+        const j = isObj(s.job) ? s.job : null;
+        return (
+          s.working === true ||
+          s.commanding === true ||
+          s.inBatch === true ||
+          Boolean(strOrNull(s.pendingId)) ||
+          Boolean(strOrNull(s.iocId)) ||
+          s.pendingConflict === true ||
+          s.iocConflict === true ||
+          Boolean(s.pendingLeverage) ||
+          Boolean(j && (isObj(j.pending) || isObj(j.ioc)))
+        );
+      };
       if (!jobId || (jobStatus !== 'running' && jobStatus !== 'paused')) {
         if (hasInFlight(raw)) {
           return {
             status: 'unknown',
-            message: 'CrossEx 无运行中计划但存在在途批次或待核操作，请立即人工核对',
+            ...(preempted ? { pausedCount: 1 } : {}),
+            message: preempted
+              ? '已抢占中止在途 CrossEx 命令/挂单，但存在在途批次、在途命令或待核委托/杠杆尚未落定，请立即人工核对'
+              : 'CrossEx 无运行中计划但存在在途批次、在途命令或待核委托/杠杆，请立即人工核对',
             error: 'in_flight_batch',
           };
         }
@@ -442,12 +463,12 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       }
       await svc.command('control', { requestId: ctx.deriveUuid('stop'), confirm: true, jobId, action: 'stop' }, ctx.sessionId);
       const after = svc.readonlyState();
-      if (isObj(after) && hasInFlight(after)) {
+      if (!isObj(after) || hasInFlight(after)) {
         return {
           status: 'unknown',
           pausedCount: 1,
           cancelledCount: 1,
-          message: '已停止 CrossEx 计划并中止 RPI 挂单，但存在在途批次/待核操作尚未落定，请立即人工核对',
+          message: '已停止 CrossEx 计划并中止 RPI 挂单，但存在在途批次/在途命令/待核操作尚未落定，请立即人工核对',
           error: 'in_flight_batch',
         };
       }

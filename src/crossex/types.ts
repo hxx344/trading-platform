@@ -116,7 +116,7 @@ export interface CrossExClient {
     tradesTruncated?: boolean;
   }>;
   place(intent: Intent, watch?: EvidenceWatch): Promise<string>;
-  cancel?(intent: Intent, orderId: string): Promise<void>;
+  cancel?(intent: Intent, orderId: string, watch?: EvidenceWatch): Promise<void>;
   subscribe?(uid: string, notify: (data: unknown, trade: boolean) => void, lost: () => void): Promise<() => void>;
   lookup(intent: Intent, orderId?: string | null, watch?: EvidenceWatch): Promise<Order | null>;
   proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch): Promise<void>;

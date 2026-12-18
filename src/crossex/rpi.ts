@@ -130,8 +130,11 @@ async function lookupOrder(rt: Runtime, slot: Slot) {
   return order;
 }
 
-async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) => void, fetched?: Order) {
+async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) => void, fetched?: Order,
+  cancelUnverified?: () => boolean) {
   const { book } = rt;
+  const trades = () => Object.keys(book.evidence.pendingTrades).length;
+  const before = slot === 'pending' ? trades() : 0;
   const order = fetched ?? await lookupOrder(rt, slot);
   if (slot === 'pending') {
     if (!sameMaker(book.state.job!.pending!, order, book.evidence.pendingId)) throw new OrderEvidence();
@@ -139,17 +142,28 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
     // not invalidate a unique live identity. Conflicting identities veto both.
     if (!book.evidence.pendingIdentityConflict) identified?.(order);
   }
-  if (order.terminal) await rt.reads.settle(order.text, () => applyReport(rt, slot, order));
-  else applyReport(rt, slot, order);
+  if (order.terminal) return rt.reads.settle(order.text, () => {
+    // Credit a verified increment promptly, but retain the identity until a
+    // lookup started after the DELETE reply and any concurrent trade IDs.
+    const retain = slot === 'pending' && (cancelUnverified?.() || trades() > before);
+    const report = retain ? { ...order, terminal: false } : order;
+    applyReport(rt, slot, report);
+    return report;
+  });
+  applyReport(rt, slot, order);
   return order;
 }
 
+interface DrainMark { floor: string; trades: number; settled: number }
 interface LiveDrain {
   cancel(id: string): void;
   inFlight(): Promise<void> | undefined;
+  mark(): DrainMark;
+  changed(mark: DrainMark): boolean;
+  settled(): number;
   validate(order: Order): void;
   needsLookup(): boolean;
-  wait(ms: number): Promise<void>;
+  wait(ms: number, mark: DrainMark): Promise<void>;
   onLive(tradeCount: number): Promise<void>;
 }
 
@@ -161,20 +175,41 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
   let cancels = Number(cancelSent);
   const maxCancels = live ? 3 : 2;
   const lastAttempt = live ? 4 : 2;
-  for (let attempt = 0; attempt <= lastAttempt; attempt++) {
-    if (attempt) await (live ? live.wait(200 * attempt) : rt.pause(200 * attempt));
+  let previous: DrainMark | undefined, urgent = 0, retainedTerminal = false;
+  for (let attempt = 0; ; attempt++) {
+    const tail = attempt > lastAttempt;
+    if (tail) {
+      if (!live || !previous) break;
+      // No more DELETEs. Allow two late-fill checks plus a separate check
+      // after the last DELETE, even when it finished during a stale lookup.
+      if (live.inFlight()) {
+        if (urgent >= 2) await live.inFlight();
+        else await live.wait(0, previous);
+      }
+      if (previous.settled === live.settled()) {
+        if (urgent >= 2 || (!live.changed(previous) && (urgent || !live.needsLookup()))) break;
+        urgent++;
+      }
+    } else if (attempt) {
+      // A retained terminal needs only the outstanding evidence, never the
+      // backoff used before retrying a live order.
+      await (live ? live.wait(retainedTerminal ? 0 : 200 * attempt, previous!) : rt.pause(200 * attempt));
+    }
     let active: Order | undefined;
     let confirmed = false;
-    const tradeCount = live ? Object.keys(rt.book.evidence.pendingTrades).length : 0;
+    const mark = previous = live?.mark();
+    const cancelUnverified = () => !!live && (!!live.inFlight() || live.settled() !== mark!.settled);
+    retainedTerminal = false;
     try {
       const order = await readOrder(rt, slot, o => {
         if (!o.terminal) active = o;
         live?.validate(o);
-      });
+      }, undefined, cancelUnverified);
       if (order.terminal) return order;
       confirmed = true;
+      retainedTerminal = slot === 'pending' && !active;
     } catch (error) {
-      if (attempt === lastAttempt && !active) throw error;
+      if (!live && attempt === lastAttempt && !active) throw error;
       if (!(error instanceof OrderEvidence) && !active && slot === 'pending' && !cancelSent && attempt === 0 && !rt.book.evidence.pendingIdentityConflict) {
         // A missing detail endpoint need not strand a live maker. Only a full private
         // open-order identity is sufficient for DELETE, never for credit or settlement.
@@ -187,21 +222,16 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
         }
       }
     }
-    const shouldCancel = active && !live?.inFlight() && cancels < maxCancels && (!cancelSent || attempt > 0);
+    const shouldCancel = !tail && !cancelUnverified() && cancels < maxCancels && (!cancelSent || attempt > 0);
     if (active && shouldCancel) {
       if (live) live.cancel(active.id);
       else await rt.cancelMaker(rt.book.state.job!.pending!, active.id).catch(() => {});
       cancels++;
     }
-    if (confirmed && live && !rt.stopping()) await live.onLive(tradeCount);
-    if (attempt === lastAttempt && (shouldCancel || live?.inFlight() || live?.needsLookup())) {
-      // One bounded last check after a late execution or cancellation. Do not
-      // issue another DELETE or delay the confirmed hedge above for its reply.
-      await live?.inFlight();
-      const lastCount = Object.keys(rt.book.evidence.pendingTrades).length;
-      const last = await readOrder(rt, slot, live?.validate);
+    if (confirmed && live && !rt.stopping()) await live.onLive(mark!.trades);
+    if (!live && attempt === lastAttempt && active && shouldCancel) {
+      const last = await readOrder(rt, slot);
       if (last.terminal) return last;
-      if (live && !rt.stopping()) await live.onLive(lastCount);
     }
   }
   throw conflict(slot === 'pending' ? 'Gate 撤单终态未确认，请立即到 CrossEx 核对余单' : 'IOC 终态未确认，未再次对冲');
@@ -271,6 +301,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
   let disconnected = false, withdrawing = false, closed = false, draining = false;
   let verified: Order | undefined, cancellation: Promise<void> | undefined;
   let cancelInFlight: Promise<void> | undefined;
+  let cancelSettled = 0;
   let wake: (() => void) | undefined;
   let exposedAt: number | undefined, expires = price.expiresAt;
   let deadline = 0;
@@ -310,20 +341,25 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
   }
   function startCancel(id: string) {
     if (cancelInFlight) return;
-    cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(() => {}).finally(() => { cancelInFlight = undefined; });
+    cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(() => {}).finally(() => {
+      cancelSettled++;
+      cancelInFlight = undefined;
+    });
   }
-  async function waitForFill(ms: number) {
-    if (!draining && needsLookup()) return;
-    const before = requiredFill(), count = trades().length;
+  const markDrain = (): DrainMark => ({ floor: requiredFill().toFixed(), trades: trades().length, settled: cancelSettled });
+  const changed = (mark: DrainMark) => (more() && requiredFill().gt(mark.floor)) || trades().length > mark.trades;
+  async function waitForFill(ms: number, mark?: DrainMark) {
+    if (mark ? changed(mark) : needsLookup()) return;
     try {
       const signal = new Promise<void>(resolve => {
         wake = () => {
-          if (!draining || requiredFill().gt(before) || trades().length > count) resolve();
+          if (!mark || changed(mark)) resolve();
         };
       });
       // Only the next cancellation retry waits for acknowledgement. A new
       // execution pre-empts both the delay and the outstanding DELETE.
-      await Promise.race([signal, Promise.all([rt.pause(ms), cancelInFlight])]);
+      const delay = ms ? Promise.all([rt.pause(ms), needsLookup() ? undefined : cancelInFlight]) : cancelInFlight;
+      await Promise.race([signal, delay]);
     } finally { wake = undefined; }
   }
   const withdraw = () => {
@@ -443,6 +479,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
         const failures: unknown[] = [];
         final = await finishOrder(rt, 'pending', !!cancellation, {
           cancel: startCancel, inFlight: () => cancelInFlight, validate: validateObserved, needsLookup, wait: waitForFill,
+          mark: markDrain, changed, settled: () => cancelSettled,
           async onLive(tradeCount) {
             checkedTrades = tradeCount;
             if (failures.length) return;
@@ -467,7 +504,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
             prefetch();
           }
           if (!fetched) checkedTrades = trades().length;
-          const report = await readOrder(rt, 'pending', identified, fetched);
+          const report = await readOrder(rt, 'pending', identified, fetched, () => !!cancellation);
           if (report.terminal) final = report;
         } catch {
           // A missing or older snapshot cannot authorize a hedge or continued quoting.

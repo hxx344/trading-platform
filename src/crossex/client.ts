@@ -809,12 +809,14 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         return id(result.order_id);
       } catch { throw new OrderEvidence(); }
     },
-    async cancel(intent, orderId) {
+    async cancel(intent, orderId, watch) {
       validIntent(intent);
       check(isMakerTif(intent.tif) && id(uid) && beforeSubmit, 'CrossEx 仅可撤销本任务的 Gate 挂单');
+      bound(watch, intent, orderId);
       // The caller binds this exchange ID to the exact intent before authorizing
       // DELETE. The acknowledgement alone never proves cancellation or zero fill.
       const { status, data } = await request('DELETE', 'orders/' + id(orderId), '', undefined, LIVE_LEG_TIMEOUT);
+      observe(watch, data, 'exact');
       if (status !== 200 || !isRecord(data) || data.order_id !== orderId || data.text !== intent.text
         || (data.user_id != null && data.user_id !== uid) || paramConflict(data, intent, false)) throw new OrderEvidence();
     },

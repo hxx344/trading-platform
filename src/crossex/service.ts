@@ -6,7 +6,7 @@ import { validTradeRequestId } from '../trade-request.ts';
 import { createClient, OrderRejected } from './client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyMissing, verifyLeverage, verifyReconcile, type Runtime } from './execution.ts';
-import { privateReads, rememberEvidence } from './evidence.ts';
+import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { active, D, isFlat, matched, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
@@ -169,7 +169,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       guard();
       const api = clientFactory(credentials, undefined, guard, uid);
       if (!api.cancel) throw conflict('当前连接无法撤销 Gate 挂单');
-      await api.cancel(intent, orderId);
+      await api.cancel(intent, orderId, watchEvidence(book));
     },
   };
 

@@ -93,7 +93,7 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
       {remaining && <p>本任务剩余 {remaining.qty} 股，含缓冲所需保证金 {num(remaining.margin, 2)} USDT。</p>}
       <p className={review ? 'err' : ''} role="status">{job.message}</p>
       {waitingHedge && job.pendingHedge && <Callout tone="warning">
-        <p>正在自动等待价差补对冲：Gate 已成 {job.pendingHedge.gateFilled} 股（均价 {job.pendingHedge.gateAvgPrice} USDT），已补 {job.pendingHedge.hedgedQty} 股，待补 {residual.abs().toFixed()} 股。未配平前不会开启下一批。</p>
+        <p>正在自动等待价差补对冲。本轮目标 {job.pendingHedge.gateFilled} 股（Gate 均价 {job.pendingHedge.gateAvgPrice} USDT），本轮已补 {job.pendingHedge.hedgedQty} 股，当前待补 {residual.abs().toFixed()} 股。未配平前不会开启下一批。</p>
         <p>已尝试 {job.pendingHedge.attempts} 次{job.pendingHedge.lastReason ? ' · ' + job.pendingHedge.lastReason : ''}。可随时暂停，并在下方「当前持仓情况」使用双腿一键平衡。</p>
       </Callout>}
       {status === 'paused' && !canResume && !canResumeHedge && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
@@ -487,7 +487,10 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
                       const cTone = costTone(p.totalCostUsdt);
                       return <tr key={p.id}>
                         <td>{stamp(p.at)}</td>
-                        <td>{p.action === 'open' ? '开仓' : '平仓'} · {VENUE[p.shortVenue]}{p.mode && <small className="cx-cell-note">{modeLabel(p.mode)}</small>}</td>
+                        <td>{p.action === 'open' ? '开仓' : '平仓'} · {VENUE[p.shortVenue]}{p.mode && <small className="cx-cell-note">
+                          {p.fokRepair === 'full' && isMakerMode(p.mode) ? MAKER_MODES[p.mode].label + ' + FOK 补对冲' : modeLabel(p.mode)}
+                          {p.fokRepair === 'partial' && ' · 含 FOK 补对冲'}
+                        </small>}</td>
                         <td>{p.qty}</td>
                         <td>{formatDecimal(p.gatePrice, 6)} / {formatDecimal(p.shortPrice, 6)}</td>
                         <td className={sTone && 'cx-' + sTone}>{formatDecimal(p.spreadBps, 2, { signed: true })} bp</td>

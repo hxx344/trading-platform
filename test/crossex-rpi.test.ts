@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { OrderRejected } from '../src/crossex/client.ts';
+import { collectEvidence, evidenceRows, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
 import { digest, flat } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -29,7 +29,7 @@ async function fixture(t: TestContext) {
     notify: (_data: unknown, _trade: boolean) => {}, lost: () => {},
     placing: (_o: Order) => {}, onCancel: () => {}, onAccount: (): void | Promise<void> => {}, onSleep: async () => {},
     beforeAck: null as ((o: Order) => Promise<void>) | null,
-    beforeCancelAck: null as (() => Promise<void>) | null, balanceCapacity: null as boolean | null,
+    beforeCancelAck: null as (() => Promise<void>) | null, cancelConflict: false, balanceCapacity: null as boolean | null,
     page: null as { orders: Order[]; trades: Trade[] } | null,
     report: (o: Order) => o,
     lockHeld: false, beforeLookup: async () => {}, misses: 0, supportRpi: true,
@@ -105,7 +105,7 @@ async function fixture(t: TestContext) {
         if (flags.noDetail || (flags.iocUnknown && intent.tif === 'IOC')) return null;
         return flags.report(structuredClone(orders.find(o => id ? o.id === id : intent.text === o.text)!));
       },
-      async cancel(intent, id) {
+      async cancel(intent, id, watch) {
         guard!();
         assert.ok(flags.locked);
         const o = maker();
@@ -114,6 +114,10 @@ async function fixture(t: TestContext) {
         canceled.push(id);
         flags.onCancel();
         if (flags.beforeCancelAck) await flags.beforeCancelAck();
+        if (flags.cancelConflict) {
+          if (watch) collectEvidence(watch, evidenceRows({ user_id: '42', order_id: id, text: 'foreign' }, false), 'exact');
+          throw new OrderEvidence();
+        }
         if (!flags.ackOnly) fill(o, o.filled, true);
       },
       async proveMissing() { assert.fail(); }, async setLeverage() { assert.fail(); },
@@ -754,7 +758,7 @@ test('撤单仅受理期间的新逐笔按原单核实后立即对冲，不等�
   assert.equal(s.job!.done, '2');
 });
 
-for (const stage of ['initial', 'retry', 'last-lookup']) {
+for (const stage of ['initial', 'retry', 'retry-push', 'last-lookup', 'last-miss']) {
   test('撤单未核清也要及时对冲原号已核实的增量，拒绝重复追单 ' + stage, async t => {
     const f = await fixture(t), x = f.flags;
     await f.start({ mode: 'maker' });
@@ -773,18 +777,20 @@ for (const stage of ['initial', 'retry', 'last-lookup']) {
       peak = Math.max(peak, ++inflight);
       if (f.canceled.length === 1 && stage === 'initial') { fill(); await slowAck; }
       if (f.canceled.length === 2 && stage === 'retry') await slowAck;
+      if (f.canceled.length === 2 && stage === 'retry-push') { fill(); await slowAck; }
       inflight--;
     };
     x.beforeLookup = async () => {
       if (!f.canceled.length) return;
       reads++;
       if ((stage === 'retry' && reads === 2) || (stage === 'last-lookup' && reads === 5)) fill();
+      if (stage === 'last-miss' && reads === 5) { fill(); x.misses = 1; }
     };
     const tick = f.tick();
     try {
       await new Promise<void>(resolve => setImmediate(resolve));
       assert.deepEqual(f.orders.map(o => [o.tif, o.qty]), [['POC', '10'], ['IOC', '2']]);
-      if (stage !== 'last-lookup') assert.equal(inflight, 1);
+      if (!stage.startsWith('last-')) assert.equal(inflight, 1);
     } finally { release(); await tick; }
     const s = await tick;
     assert.equal(peak, 1);
@@ -796,6 +802,136 @@ for (const stage of ['initial', 'retry', 'last-lookup']) {
     assert.equal(f.orders.length, 2);
   });
 }
+
+test('同毫秒旧终态到达时有新逐笔，保留原号核实末笔 4 股', async t => {
+  const f = await fixture(t), x = f.flags;
+  await f.start({ mode: 'maker' });
+  x.placing = o => { if (o.tif === 'POC') f.fill(o, '6'); };
+  x.onSleep = async () => {
+    const o = f.maker();
+    f.fill(o, '6', true);
+    x.report = snapshot => {
+      x.report = current => current;
+      f.fill(o, '10', true);
+      x.notify({ user_id: '42', order_id: o.id, transaction_id: '123', qty: '4', price: o.price, create_time: String(o.at) }, true);
+      return snapshot;
+    };
+  };
+  const end = await f.tick();
+  assert.equal(end.job!.status, 'completed');
+  assert.equal(end.job!.batches, 1);
+  assert.deepEqual(f.orders.map(o => [o.tif, o.qty]), [['POC', '10'], ['IOC', '6'], ['IOC', '4']]);
+});
+
+test('上一笔 IOC 期间新增的成交立即核实，慢撤单不阻塞第二笔对冲', async t => {
+  const f = await fixture(t), x = f.flags;
+  await f.start({ mode: 'rpi' });
+  let release!: () => void;
+  const slowAck = new Promise<void>(resolve => { release = resolve; });
+  x.onSleep = async () => { await f.control('stop'); };
+  x.beforeCancelAck = async () => { f.fill(f.maker(), '2'); await slowAck; };
+  x.placing = placed => {
+    if (placed.tif !== 'IOC' || f.orders.length !== 2) return;
+    const o = f.maker();
+    f.fill(o, '5');
+    x.notify({ user_id: '42', order_id: o.id, executed_qty: '5', update_time: String(o.at) }, false);
+  };
+  const tick = f.tick();
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(f.orders.map(o => [o.tif, o.qty]), [['RPI', '10'], ['IOC', '2'], ['IOC', '3']]);
+    assert.equal(f.service.readonlyState().job!.done, '5');
+  } finally { release(); await tick; }
+  assert.equal((await tick).job!.status, 'stopped');
+  assert.deepEqual(f.canceled, ['1']);
+});
+
+for (const during of ['ack', 'push']) test('末轮查到旧活单时仍核实在途撤单与新成交 ' + during, async t => {
+  const f = await fixture(t), x = f.flags;
+  await f.start({ mode: 'maker' });
+  x.ackOnly = true;
+  let release!: () => void, reads = 0;
+  const slowAck = new Promise<void>(resolve => { release = resolve; });
+  x.onSleep = async () => { await f.control('stop'); };
+  function push(qty: string) {
+    const o = f.maker();
+    f.fill(o, qty);
+    x.notify({ user_id: '42', order_id: o.id, executed_qty: qty, update_time: String(o.at) }, false);
+  }
+  x.beforeCancelAck = async () => {
+    if (f.canceled.length === 3) { push('0.1'); await slowAck; }
+  };
+  x.report = snapshot => {
+    if (snapshot.venue !== 'GATE' || !f.canceled.length) return snapshot;
+    reads++;
+    if (reads === 4) push('0.2');
+    if (reads === 5) {
+      if (during === 'push') push('3');
+      else { f.fill(f.maker(), '3', true); release(); } // DELETE completes while this stale GET returns.
+    }
+    return snapshot;
+  };
+  const tick = f.tick();
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.ok(reads >= 6 && reads <= 8, '核实新量或撤单回执，不无限查单。实际 ' + reads);
+    assert.deepEqual(f.orders.map(o => [o.tif, o.qty]), [['POC', '10'], ['IOC', '3']]);
+  } finally { f.fill(f.maker(), '3', true); release(); await tick; }
+  const end = await tick;
+  assert.equal(end.job!.status, 'stopped');
+  assert.equal(end.job!.pending, null);
+  assert.deepEqual(end.owned, { GATE: '3', BINANCE: '-3', OKX: '0' });
+  assert.equal(f.canceled.length, 3);
+  assert.equal(f.orders.length, 2);
+});
+
+for (const phase of ['live', 'recovery', 'late']) test('撤单回包同号异原号禁止重撤和结清，跨重启保留 ' + phase, async t => {
+  const f = phase === 'recovery' ? await interrupted(t, 'maker') : await fixture(t);
+  const x = f.flags;
+  if (phase === 'recovery') f.restart();
+  else {
+    await f.start({ mode: 'maker' });
+    x.onSleep = async () => { await f.control('stop'); };
+  }
+  x.cancelConflict = true;
+  let release!: () => void;
+  const slowAck = new Promise<void>(resolve => { release = resolve; });
+  if (phase === 'late') x.beforeCancelAck = async () => {
+    f.fill(f.maker(), '2', true);
+    await slowAck;
+  };
+  const tick = f.tick();
+  try {
+    if (phase === 'late') {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(f.orders.map(o => o.tif), ['POC', 'IOC']);
+      assert.equal(f.service.readonlyState().job!.pending?.text, f.maker().text);
+    }
+  } finally { release(); await tick; }
+  const s = await tick;
+  assert.equal(s.pendingConflict, true);
+  assert.equal(s.job!.status, 'review');
+  assert.equal(s.job!.pending?.text, f.maker().text);
+  x.cancelConflict = false;
+  f.fill(f.maker(), f.maker().filled, true);
+  f.restart();
+  const recovered = await f.tick();
+  assert.equal(recovered.pendingConflict, true);
+  assert.equal(recovered.job!.pending?.text, f.maker().text);
+  assert.deepEqual(f.canceled, ['1']);
+  assert.equal(f.orders.length, phase === 'late' ? 2 : 1);
+});
+
+test('撤单超时没有身份冲突，核实原单后仍可串行撤余', async t => {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.onSleep = async () => { await f.control('stop'); };
+  f.flags.beforeCancelAck = async () => { if (f.canceled.length === 1) throw new Error('timeout'); };
+  const end = await f.tick();
+  assert.equal(end.pendingConflict, false);
+  assert.equal(end.job!.status, 'stopped');
+  assert.deepEqual(f.canceled, ['1', '1']);
+});
 
 test('第三次撤单才有成交，末笔只对冲一次，IOC 未足不追单', async t => {
   for (const qty of ['2', '1']) {

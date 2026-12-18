@@ -693,3 +693,32 @@ test('truncatedTailByVenue 按场所独立保护截断尾部，避免已完结�
   assert.equal(legacyById.get('cx-g-tail'), 'unpaired');
   assert.equal(legacyById.get('cx-g-new'), 'unpaired');
 });
+
+test('P2-9: 非终态订单即便当前 100 条逐笔恰凑齐已成交量，手续费与汇总仍统一标记 complete=false', () => {
+  const partial = makeOrder({
+    id: 'nt-1', venue: 'GATE', side: 'BUY', qty: '10', filled: '4', average: '10',
+    status: 'PARTIALLY_FILLED', terminal: false, fee: '0.02', feeCoin: 'USDT', at: T0,
+  });
+  const fills = [
+    makeTrade({ id: 'nt-t1', orderId: 'nt-1', venue: 'GATE', side: 'BUY', qty: '1.5', price: '10', fee: '0.0075', feeCoin: 'USDT', at: T0 }),
+    makeTrade({ id: 'nt-t2', orderId: 'nt-1', venue: 'GATE', side: 'BUY', qty: '2.5', price: '10', fee: '0.0125', feeCoin: 'USDT', at: T0 + 10 }),
+  ];
+
+  const nonTerminal = analyzeCrossExHistory([partial], fills);
+  assert.equal(nonTerminal.pairs.length, 0);
+  assert.equal(nonTerminal.unmatched.length, 1);
+  assert.equal(nonTerminal.unmatched[0].reason, 'non-terminal');
+  assert.equal(nonTerminal.unmatched[0].incomplete, true);
+  assert.equal(nonTerminal.unmatched[0].fee.complete, false);
+  assert.deepEqual(nonTerminal.unmatched[0].fee.byCoin, { USDT: '0.02' });
+  assert.equal(nonTerminal.orderFees.get('nt-1')?.complete, false);
+  assert.deepEqual(nonTerminal.orderFees.get('nt-1')?.byCoin, { USDT: '0.02' });
+  assert.equal(nonTerminal.summary.unmatchedFees.complete, false);
+  assert.equal(nonTerminal.summary.allFees.complete, false);
+
+  // 对照：完全相同的逐笔若订单已终态，则 complete 为 true
+  const terminal = analyzeCrossExHistory([{ ...partial, status: 'CANCELLED', terminal: true }], fills);
+  assert.equal(terminal.orderFees.get('nt-1')?.complete, true);
+  assert.equal(terminal.unmatched[0].fee.complete, true);
+  assert.equal(terminal.summary.allFees.complete, true);
+});

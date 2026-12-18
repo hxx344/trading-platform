@@ -83,12 +83,13 @@ function subscribe(source: Source, socket: SocketFactory, spec: () => Spec | nul
     current.onmessage = event => {
       if (current !== ws) return;
       const multiplier = spec();
-      if (!multiplier) return;
-      const next = parseBook(source, event.data, multiplier.value);
       const received = Date.now();
+      if (!multiplier || received - multiplier.at >= 30_000) return;
+      const next = parseBook(source, event.data, multiplier.value);
       if (!next || next.book.at > received + 1000 || received - next.book.at >= 6000 || next.book.at < lastAt) return;
-      // 维护后序号可能重置。只在重连、旧快照已失效且有更新源时间时重新建立基准。
-      if (next.sequence === lastSequence || (next.sequence < lastSequence && (!first || received - lastAt < 6000 || next.book.at <= lastAt))) return;
+      // 维护后序号可能重置，安静盘口重连后的初始全量快照也可能沿用原序号。
+      // 只在重连首包、旧快照已失效且有更新源时间时重新建立基准。
+      if (next.sequence <= lastSequence && (!first || received - lastAt < 6000 || next.book.at <= lastAt)) return;
       first = false;
       lastMultiplier = multiplier.value;
       lastAt = next.book.at;
@@ -139,7 +140,11 @@ export function createBookStream(socket: SocketFactory = url => new WebSocket(ur
     if (venue !== 'BINANCE' && now >= meta.refreshAt) {
       meta.refreshAt = now + 15_000;
       const current = meta;
-      void loadBookMultiplier(venue, fetchImpl).then(value => { current.spec = value; }, () => {
+      void loadBookMultiplier(venue, fetchImpl).then(value => {
+        current.spec = value;
+        const done = Date.now();
+        current.refreshAt = Math.max(done + 1000, Math.min(done + 15_000, value.at + 15_000));
+      }, () => {
         current.spec = null;
         current.refreshAt = Date.now() + 3000;
       });

@@ -237,7 +237,9 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     const entry = { until: Infinity, result: get(fetchImpl, url) };
     cache.set(url, entry);
     void entry.result.then(res => {
-      entry.until = res ? Date.now() + ttl : Date.now() + 500;
+      const now = Date.now();
+      const floor = Math.min(ttl, 500);
+      entry.until = res ? Math.max(now + floor, Math.min(now + ttl, res.at + ttl)) : now + floor;
     });
     return entry.result;
   }

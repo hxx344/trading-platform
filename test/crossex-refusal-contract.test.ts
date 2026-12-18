@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { ContractError } from '../src/contracts.ts';
+import { OrderRejected } from '../src/crossex/client.ts';
+import { openCrossEx } from '../src/crossex/service.ts';
+import type { MarketFeed, Quote } from '../src/crossex/market.ts';
+import type { Account, CrossExClient, Venue } from '../src/crossex/types.ts';
+import { createL205Arbiter } from '../src/service/l205-arbiter.ts';
+import { refusalHint } from '../web/src/crossex/crossex-form.ts';
+
+// Helper: extract single-quoted literal messages from a backend source file by regex.
+function extractLiterals(relPath: string, pattern: RegExp): string[] {
+  const src = readFileSync(join(import.meta.dirname, '..', relPath), 'utf8');
+  const out: string[] = [];
+  for (const m of src.matchAll(pattern)) {
+    if (m[1]) out.push(m[1]);
+  }
+  return out;
+}
+
+test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFailure/凭据错误均被前端 refusalHint 覆盖', () => {
+  // 排除仅属于 preview/balancePreview/state/seal/parsePlan（不走 service.command 或由输入表单直接校验）的字面量。
+  const nonCommandOnly = new Set([
+    '连接已变化，请刷新',
+    '请先停止或核对当前任务',
+    '账户或任务有变更，请重新预览',
+    '预览较多，请稍后重试',
+    '请先等待当前操作或恢复账本',
+    '残腿方向已变化，请重新预览',
+    '无法生成一键平衡报价',
+    '须确认封存的原请求操作及编号',
+    '不可核对其他会话或操作',
+    '原请求仍在处理中，暂不能封存',
+    '平衡模式仅支持只减平仓（reduce）或补齐缺失腿（hedge）',
+    '滑点上限须为 0 至 500 bp 的有效数值',
+    '空腿仅支持 Binance 或 OKX',
+    '执行模式仅支持双 FOK、普通 Maker 或 RPI',
+    '须指定开仓或平仓',
+    '间隔须为 1 至 86400 秒的整数',
+    '总股数和每批股数须大于零且每批不超总量',
+    // 后台执行循环（executeBatch / executeHedgeTick / maker）写 job.message，不作为 service.command HTTP 409 返回
+    '本次授权已满 24 小时或时钟异常，已停止自动补对冲。可点击「继续等价差补对冲」重新授权，或使用一键平衡',
+    '首腿成交后已超过即时对冲窗口',
+    '任务或待补状态已变化',
+    '任务已暂停或停止，不再补对冲',
+    '对冲盘口价差已变化',
+    '本次确认已满 24 小时或时钟异常，已暂停。继续执行须重新确认',
+    '上批尚未结清',
+    '挂单前专户状态有变化，请重新核对',
+    '执行模式无效',
+    '首腿发送条件失效',
+    'Gate 全成或撤单异常部分成交，请核对残腿',
+  ]);
+
+  const conflictRe = /\bconflict\(\s*'([^']+)'\s*\)/g;
+  const backendMessages = new Set<string>();
+  for (const file of [
+    'src/crossex/guards.ts',
+    'src/crossex/service.ts',
+    'src/crossex/execution.ts',
+    'src/crossex/evidence.ts',
+    'src/crossex/ledger.ts',
+  ]) {
+    for (const msg of extractLiterals(file, conflictRe)) {
+      if (!nonCommandOnly.has(msg)) backendMessages.add(msg);
+    }
+  }
+  for (const msg of extractLiterals('src/crossex/client.ts', /\b(?:new OrderRejected|new ReadFailure|super)\(\s*'([^']+)'/g)) {
+    backendMessages.add(msg);
+  }
+  for (const msg of extractLiterals('src/crossex/client.ts', /message:\s*'([^']+)'/g)) {
+    backendMessages.add(msg);
+  }
+  for (const msg of extractLiterals('src/crossex/client.ts', /\bcheck\([^;\n]+,\s*'((?:CrossEx|请先在 CrossEx|同一 CrossEx|持仓与实时杠杆)[^']+)'\s*\)/g)) {
+    backendMessages.add(msg);
+  }
+  for (const msg of extractLiterals('src/crossex/credentials.ts', /\bnew Error\(\s*'([^']+)'\s*\)/g)) {
+    backendMessages.add(msg);
+  }
+  // rpi.ts 中以具名常量声明的 conflict 错误（含 v0.326.1 STALE_OPEN_ORDER_ERROR）
+  for (const msg of extractLiterals('src/crossex/rpi.ts', /\bconst\s+[A-Z0-9_]+_ERROR\s*=\s*'([^']+)'/g)) {
+    backendMessages.add(msg);
+  }
+  // rpi.ts 中可经 verifyReconcile -> recoverMaker / readAccountAfterSettled 到达的静态 conflict
+  for (const msg of [
+    '挂单与计划模式或方向不符',
+    '市价对冲与原挂单批次或方向不符',
+    'IOC 与原挂单批次或方向不符',
+    '成交回退或对冲量超出未配对数量',
+    '未查到原委托，禁止重发',
+    'Gate 撤单终态未确认，请立即到 CrossEx 核对余单',
+    '市价对冲终态未确认，未再次对冲',
+    'IOC 终态未确认，未再次对冲',
+    '拒绝与委托证据冲突，请核对原号',
+    '账户身份已变化',
+    '账户身份不符',
+    '存在本任务以外或身份不明的 KORU 挂单',
+    '未确认成交后的持仓',
+    '已结清委托仍滞留在 CrossEx 挂单列表，请核对挂单与持仓',
+  ]) {
+    backendMessages.add(msg);
+  }
+
+  const missing: string[] = [];
+  for (const msg of backendMessages) {
+    if (!refusalHint(409, 'precondition_failed', msg)) missing.push(msg);
+  }
+  assert.deepEqual(missing, [], `后端可达 409 文案缺失前端 refusalHints 映射：\n${missing.join('\n')}`);
+});
+
+function quoteOf(venue: Venue, now: number, patch: Partial<Quote> = {}): Quote {
+  const gate = venue === 'GATE';
+  const bid = gate ? '9.99' : '10.01';
+  const ask = gate ? '10' : '10.02';
+  return {
+    venue, at: now, bid, ask, mark: '10', markAt: now, funding: '0', nextFunding: now + 600_000,
+    bids: [[bid, '1000']], asks: [[ask, '1000']], ruleAt: now, capacity: null, capacityAt: now,
+    error: null, capacityError: null,
+    rule: {
+      min: '0.1', step: '0.1', minNotional: '5', tick: '0.001', maxLimit: '100000', maxMarket: '40000',
+      defaultLeverage: '5', tiers: [{ min: '0', max: '1000000', maintenance: '0.01', deduction: '0', leverage: '25' }],
+    },
+    ...patch,
+  };
+}
+
+test('P1-12 端到端：真实 service.command 抛出 guards.ts:48、动态杠杆拒单与 L205 配额/冲突 409 均可命中 refusalHint', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'crossex-refusal-'));
+  let clock = 1_800_000_000_000;
+  const leverage = { GATE: '25', BINANCE: '20', OKX: '12' };
+  let rejectLeverage = false;
+  let l205Mode: 'ok' | 'quota' | 'conflict' = 'ok';
+  const arbiter = createL205Arbiter({ dbPath: ':memory:', now: () => clock });
+  arbiter.setQuota({ module: 'crossex', maxNotionalUsd: 100 });
+
+  const market: MarketFeed = {
+    async read(short) { return { gate: quoteOf('GATE', clock), short: quoteOf(short, clock) }; },
+    async readQuote(venue) { return quoteOf(venue, clock); },
+  };
+  const service = openCrossEx({
+    dir,
+    now: () => clock,
+    assertWriter() {},
+    market,
+    holdLocks: async () => ({ release() {} }),
+    checkL205(input) {
+      if (l205Mode === 'conflict') {
+        throw new ContractError(409, 'l205_conflict', `CrossEx ${input.symbol} 存在跨策略 L205 冲突`);
+      }
+      if (l205Mode === 'quota' && input.notionalUsd) {
+        const q = arbiter.checkQuotaAvailable({
+          module: 'crossex', venue: 'gate', accountKey: 'gate:mainnet:61719534', notionalUsd: input.notionalUsd,
+        });
+        if (!q.ok) throw new ContractError(409, q.code, q.reason);
+      }
+    },
+    clientFactory: (): CrossExClient => ({
+      async account(): Promise<Account> {
+        return {
+          at: clock, uid: '61719534', equity: '100000', initialMargin: '0', available: '100000',
+          positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+          leverage: { ...leverage }, openBlocked: null, openOrders: [], risks: {},
+        };
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async setLeverage() {
+        if (rejectLeverage) throw new OrderRejected('CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金');
+      },
+      async place() { throw new Error('unused'); },
+      async lookup() { return null; },
+      async proveMissing() {},
+    }),
+  });
+  t.after(() => {
+    service.close();
+    arbiter.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const subject = 'session-1';
+  const st0 = await service.state('BINANCE', subject, { history: false });
+  await service.command('setup', {
+    requestId: crypto.randomUUID(), confirm: true, bindingVersion: st0.bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, subject);
+
+  async function expectMapped409(promise: Promise<unknown>, label: string) {
+    let caught: unknown;
+    try { await promise; } catch (error) { caught = error; }
+    assert.ok(caught instanceof ContractError, `${label}: expected ContractError`);
+    assert.equal(caught.status, 409, `${label}: status`);
+    assert.equal(caught.code, 'precondition_failed', `${label}: code`);
+    const hint = refusalHint(caught.status, caught.code, caught.message);
+    assert.ok(hint, `${label}: refusalHint missed real backend 409 "${caught.message}"`);
+    return { message: caught.message, hint };
+  }
+
+  // 1) 动态杠杆拒单（service.ts:855）
+  rejectLeverage = true;
+  const st1 = await service.state('BINANCE', subject, { history: false });
+  const levRes = await expectMapped409(service.command('leverage', {
+    requestId: crypto.randomUUID(), confirm: true, venue: 'GATE', leverage: '10',
+    uid: '61719534', expectedLeverage: '25', expectedPosition: '0', revision: st1.revision,
+  }, subject), 'dynamic leverage rejection');
+  assert.match(levRes.hint, /Gate 杠杆未调整/);
+  rejectLeverage = false;
+
+  // 2) L205 配额不足（l205-arbiter -> service.ts:781 -> 409）
+  const preview = await service.preview({
+    action: 'open', short: 'BINANCE', qty: '50', slice: '50', intervalSec: 60,
+    slippageBps: '10', spreadBps: '-100', capital: '100000',
+    gateLeverage: '25', shortLeverage: '20', feeBps: '5', dividend: '0',
+  }, subject);
+  l205Mode = 'quota';
+  const quotaRes = await expectMapped409(service.command('start', {
+    requestId: crypto.randomUUID(), confirm: true, previewId: preview.previewId,
+  }, subject), 'L205 quota exceeded');
+  assert.match(quotaRes.hint, /跨策略 L205 名义配额不足/);
+
+  // 3) L205 冲突（l205-wiring -> service.ts:781 -> 409）
+  l205Mode = 'conflict';
+  const conflictRes = await expectMapped409(service.command('start', {
+    requestId: crypto.randomUUID(), confirm: true, previewId: preview.previewId,
+  }, subject), 'L205 conflict');
+  assert.match(conflictRes.hint, /L205 冲突/);
+
+  // 4) guards.ts:48 实际杠杆已变化（start -> pause -> 改实盘杠杆 -> resume 撞 guards.ts:48）
+  l205Mode = 'ok';
+  const started = await service.command('start', {
+    requestId: crypto.randomUUID(), confirm: true, previewId: preview.previewId,
+  }, subject);
+  await service.command('control', {
+    requestId: crypto.randomUUID(), confirm: true, jobId: started.jobId, action: 'pause',
+  }, subject);
+  const pausedState = await service.state('BINANCE', subject, { history: false });
+  leverage.GATE = '10';
+  const guard48Res = await expectMapped409(service.command('control', {
+    requestId: crypto.randomUUID(), confirm: true, jobId: started.jobId, action: 'resume',
+    uid: '61719534', remaining: '50', revision: pausedState.revision,
+  }, subject), 'guards.ts:48 leverage drift');
+  assert.equal(guard48Res.message, '实际杠杆已变化，请重新预览');
+  assert.equal(guard48Res.hint, '实际杠杆已变化，请重新预览。');
+});

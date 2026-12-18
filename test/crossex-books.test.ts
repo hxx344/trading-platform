@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createBookStream, parseBook } from '../src/crossex/books.ts';
-import type { BookFrame } from '../src/crossex/market.ts';
+import { createMarket, type BookFrame } from '../src/crossex/market.ts';
 import type { ModuleSse } from '../src/module-routes.ts';
 
 const at = 1797525552423;
@@ -254,4 +254,150 @@ test('已连接的 Gate 两盘遇规格切换同时失效，按新乘数独立�
   assert.equal(page.last().gate, null);
   assert.equal(page.last().rpi, null);
   assert.equal(page.last().hedge?.bids[0][1], '151.8');
+});
+
+test('P1-13: market.ts 高 Age 与慢响应按真实源时间收紧缓存 TTL，不再持续返回过期 ruleAt', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: at });
+  let symbolAge = '20';
+  let calls = 0;
+  const gateSym = 'GATE_FUTURE_KORU_USDT', bnSym = 'BINANCE_FUTURE_KORU_USDT', okxSym = 'OKX_FUTURE_KORU_USDT';
+  const tier = { tier: '1', min_risk_limit_value: '0', max_risk_limit_value: '1000000', maintenance_rate: '0.01', quick_cal_amount: '0', leverage_max: '25' };
+  const feed = createMarket(async input => {
+    const key = new URL(String(input)).pathname.split('/').at(-1)!;
+    if (key === 'symbols') {
+      calls++;
+      return Response.json([gateSym, bnSym, okxSym].map(symbol => ({
+        symbol, exchange_type: symbol.split('_')[0], support_cross: 'true', business_type: 'FUTURE', state: 'live', delist_time: '0',
+        min_size: '0.1', min_notional: null, lot_size: '0.1', tick_size: '0.001', max_limit_size: '100000', max_market_size: '40000', default_leverage: '5',
+      })), { headers: { age: symbolAge } });
+    }
+    return Response.json([gateSym, bnSym, okxSym].map(symbol => ({ symbol, tiers: [tier] })), { headers: { age: symbolAge } });
+  });
+
+  // 1) Age: 20s -> res.at = at - 20_000，res.at + 15_000 < now，TTL 应立即收紧至 500ms 而非 15s
+  const r1 = await feed.readRule!('GATE', false);
+  assert.equal(r1.ruleAt, at - 20_000);
+  assert.equal(calls, 1);
+
+  t.mock.timers.tick(400);
+  const r2 = await feed.readRule!('GATE', false);
+  assert.equal(calls, 1, '500ms 保护窗内合并请求避免打爆上游');
+  assert.equal(r2.ruleAt, at - 20_000);
+
+  // 600ms 后必须重新拉取（旧代码会卡 15 秒持续命中过期缓存）
+  symbolAge = '10';
+  t.mock.timers.tick(200);
+  const r3 = await feed.readRule!('GATE', false);
+  assert.equal(calls, 2);
+  assert.equal(r3.ruleAt, Date.now() - 10_000);
+
+  // 2) 中等 Age: 10s -> 剩余缓存窗为 15s - 10s = 5s（非完整 15s）
+  t.mock.timers.tick(4900);
+  await feed.readRule!('GATE', false);
+  assert.equal(calls, 2);
+  symbolAge = '0';
+  t.mock.timers.tick(200);
+  const r4 = await feed.readRule!('GATE', false);
+  assert.equal(calls, 3);
+  assert.equal(r4.ruleAt, Date.now());
+});
+
+test('P1-13: books.ts 高 Age 乘数按源时间收紧刷新，且乘数过期期间 onmessage 不吞帧推进序号', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: at });
+  const sockets: Socket[] = [];
+  let gateAge = '30';
+  let specRequests = 0;
+  const spec = { name: 'KORU_USDT', type: 'direct', status: 'trading', in_delisting: false, enable_decimal: false, quanto_multiplier: '0.1' };
+  const stream = createBookStream(url => {
+    const socket = new Socket();
+    socket.subscription = url;
+    sockets.push(socket);
+    queueMicrotask(() => socket.onopen?.());
+    return socket as unknown as WebSocket;
+  }, async () => {
+    specRequests++;
+    return Response.json(spec, { headers: { age: gateAge } });
+  });
+  t.after(() => stream.stop());
+  const latest = (key: string) => sockets.findLast(s => s.subscription.includes(key))!;
+
+  const page = new Page();
+  stream.start('BINANCE', page);
+  await setImmediate();
+  assert.equal(specRequests, 1);
+
+  // 此时 multiplier.at = at - 30_000（已满 30s 过期）：推入 seq=50 不得吞帧推进 lastSequence/deadline
+  const ord = latest('futures.order_book');
+  ord.push(gate(50, Date.now()));
+  t.mock.timers.tick(200);
+  assert.equal(page.last().gate, null);
+
+  // 1s 后（而非 15s！）应重新拉取乘数并恢复新鲜
+  gateAge = '0';
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  assert.equal(specRequests, 2, '高 Age 乘数应在 1s 后刷新而非黑屏等待 15s');
+
+  // 关键断言：之前在过期窗口推过的同序号 seq=50 帧未被吞掉，现在带新鲜时间可直接被接受！
+  const freshAt = Date.now();
+  ord.push(gate(50, freshAt));
+  t.mock.timers.tick(200);
+  assert.equal(page.last().gate?.at, freshAt);
+  assert.deepEqual(page.last().gate?.bids, [['6.713', '17.8']]);
+});
+
+test('P2-8: 安静盘口满 15s 重连后等序号首包（OKX books5）正确恢复并推进 deadline，同连接与短期重放仍拒收', async t => {
+  const { stream, latest, tick } = fixture(t);
+  const page = new Page();
+  stream.start('OKX', page);
+  await setImmediate();
+
+  const makeOkx = (seqId: number, ts: number) => JSON.stringify({
+    arg: { channel: 'books5', instId: 'KORU-USDT-SWAP' },
+    data: [{ ts: String(ts), seqId, bids: [['6.7', '18', '0', '1']], asks: [['6.72', '201', '0', '2']] }],
+  });
+
+  // 1) 初始连接接收 seqId=123
+  const ws1 = latest('books5');
+  ws1.push(makeOkx(123, Date.now()));
+  tick();
+  assert.equal(page.last().hedge?.at, at);
+
+  // 同连接内等序号（即使源时间更新）仍必须拒收
+  tick(400);
+  ws1.push(makeOkx(123, Date.now()));
+  tick();
+  assert.equal(page.last().hedge?.at, at);
+
+  // 2) 短暂断线（<6s）重连后的等序号首包仍拒收
+  ws1.onclose!();
+  tick(1000);
+  await setImmediate();
+  const ws2 = latest('books5');
+  assert.notEqual(ws2, ws1);
+  ws2.push(makeOkx(123, Date.now()));
+  tick();
+  assert.equal(page.last().hedge, null, '重连未满 6s 时等序号不得重置基准');
+
+  // 3) 满 6s 后再重连：源时间未前进（<= lastAt）的等序号仍拒收；源时间更新的等序号首包必须接受并推进 deadline
+  tick(8000); // ws2 满 8s deadline 断开
+  tick(2000); // retry 退避重连
+  await setImmediate();
+  const ws3 = latest('books5');
+  assert.notEqual(ws3, ws2);
+  ws3.push(makeOkx(123, at)); // ts <= lastAt -> 拒收
+  tick();
+  assert.equal(page.last().hedge, null);
+
+  const recoveredAt = Date.now();
+  ws3.push(makeOkx(123, recoveredAt)); // first=true && received - lastAt >= 6000 && ts > lastAt -> 接受！
+  tick();
+  assert.equal(page.last().hedge?.at, recoveredAt);
+
+  // 首包推进 deadline 至 +15s（不会在 8s 处陷入断连循环），但同连接后续再推等序号仍拒收
+  tick(8200);
+  assert.equal(ws3.closed, false, '等序号首包推进 deadline 后不应在 8s 断连循环');
+  ws3.push(makeOkx(123, Date.now()));
+  tick();
+  assert.equal(page.last().hedge?.at, recoveredAt);
 });

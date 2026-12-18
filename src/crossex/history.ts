@@ -749,7 +749,8 @@ export function analyzeCrossExHistory(
       if (summed.qty.eq(filled)) {
         const fillsFee = summarizeEntries(fills);
         const chosen = chooseOrderLegFee(fillsFee, orderFee);
-        orderFees.set(order.id, chosen.fee);
+        const legFee = order.terminal ? chosen.fee : { ...chosen.fee, complete: false };
+        orderFees.set(order.id, legFee);
         legs.push({
           key: `ord:${order.id}`,
           venue: order.venue,
@@ -763,7 +764,7 @@ export function analyzeCrossExHistory(
           at: summed.at,
           earliestAt: summed.earliestAt,
           fillCount: fills.length,
-          fee: chosen.fee,
+          fee: legFee,
           source: chosen.source,
           incomplete: !order.terminal,
           ...(order.terminal ? {} : { reason: 'non-terminal' as const }),

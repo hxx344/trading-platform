@@ -23,6 +23,7 @@ const refusalHints = new Map([
   ['暂停后任务已变化，请重新确认继续执行', '暂停后任务已更新，请核实最新进度再继续。'],
   ['当前杠杆已变化，请重新核对', '当前杠杆已变，请核对最新倍数。'],
   ['实际杠杆已变化，请重新核对', '杠杆读数已变，请重新核对。'],
+  ['实际杠杆已变化，请重新预览', '实际杠杆已变化，请重新预览。'],
   ['预览失效，请重新核对账户和计划', '预览已失效，请重新预览。'],
   ['等待当前批次完成', '请等待当前批次完成再核对。'],
   ['成交或任务刚有变化，请等待至少 10 秒再交接', '请在最后一次任务变化 10 秒后再交接。'],
@@ -51,8 +52,12 @@ for (const message of [
   '合约规则或风险档位缺失或过期', '标记价缺失或过期', '账户保证金率不足，暂不能带仓调整杠杆', '实际持仓超出风险档位',
   '目标杠杆须为 1 至 999 的整数', '当前杠杆无效，请重新核对', '目标杠杆超过当前风险档位上限', '可用保证金不足以降低杠杆',
   '持仓杠杆上限无效，请刷新后核对',
+  '请先核清在途批次、未决委托和残腿', '请先完成或停止当前任务，待核对任务须先核实', '两腿持仓不匹配，请先处理残腿',
+  '超出本模块可平股数', '持仓方向异常，请到 CrossEx 人工核查', 'Binance 与 OKX 同时持有空仓，请到 CrossEx 人工核查',
+  '缺少目标空腿场所，请先核对计划', '未找到对应任务记录，请刷新核对',
   '账户或任务已变化，请重新预览', '目标腿杠杆已变化，请重新预览一键平衡', 'Gate 实际杠杆已变化，请先核对杠杆或改用一键平衡',
-  '杠杆变更结果待核对', '请重新确认执行模式', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
+  '杠杆变更结果待核对', '杠杆变更结果待核对，暂不能开仓', '上次杠杆变更结果待核实，暂不能解绑或再次调整',
+  '请重新确认执行模式', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
   '账户现场已过期', '残腿股数不符合合约步长', '无法按当前滑点生成有效限价', '目标方向盘口深度不足以覆盖平衡股数',
   '单腿滑点上限内的深度不足，可适当调高滑点后重试', '实际可平仓位不足', '无法核实补齐所需保证金档位',
   '可用保证金不足以补齐缺失腿，请改用只减平仓模式',
@@ -62,23 +67,50 @@ for (const message of [
   '超出合约名义额或风险档位上限，委托已拒绝', '委托价格或数量不符合合约规则，委托已拒绝',
   '只减平仓数量、方向或价格不符，委托已拒绝', '合约或账户风控禁止开仓，委托已拒绝',
   'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金',
+  'CrossEx 专户未获 RPI 做市权限，委托已拒绝，未切换模式', 'CrossEx 当前场所或合约不支持 RPI，未切换模式',
+  'CrossEx 仅接受 RPI 限价委托，未切换模式',
+  'CrossEx 发送前检查未通过，请求未发出', 'CrossEx 写入结果未知，请按原请求核对',
+  'CrossEx 拒绝授权，请检查密钥、交易权限与时间', 'CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金',
+  'CrossEx 查无核对须在委托发出 120 秒至 24 小时内完成，请检查时钟与响应时效',
+  'CrossEx 返回的金额、价格或数量无效', 'CrossEx 列表不完整或格式异常', 'CrossEx 账户与请求不一致',
+  'CrossEx 账户发生变化，请人工核对', '请先在 CrossEx 确认跨所全仓和单向持仓模式',
+  '同一 CrossEx 合约返回多条持仓', 'CrossEx 持仓并非全仓', '持仓与实时杠杆不一致，请重新核对',
+  'CrossEx 持仓专属风险档位无效', 'CrossEx 历史分页信息与返回结果不符',
+  'CrossEx 临发校验失效，委托未发送', 'CrossEx 委托参数不合法，委托未发出', 'CrossEx 杠杆参数无效',
+  'CrossEx 委托账户不一致', 'CrossEx 委托回报与原请求不一致', 'CrossEx 回报均价越过委托限价',
+  'CrossEx 成交历史不完整', 'CrossEx 成交历史已满一页，无法排除截断', 'CrossEx 委托历史不完整',
+  'CrossEx 仅可撤销本任务的 Gate 挂单', 'CrossEx 私有推送账户不符', 'CrossEx 仅限双 FOK 执行查无归档',
+  'CrossEx 杠杆变更回执与请求不符，请核对实时杠杆',
+  'CrossEx API 密钥格式无效', 'CrossEx 凭据文件格式或权限异常，已禁止访问', 'CrossEx 凭据变更无法确认，请重新核对连接状态',
   '单笔超过市价单上限，请调低每批股数', '对冲盘口深度不足以覆盖市价对冲',
   '对冲腿数量低于市价单最小名义额', '对冲腿数量不符合市价单最新规则', '对冲场所或模式不匹配', '对冲盘口或标记价无效',
   '市价对冲终态未确认，未再次对冲', 'IOC 终态未确认，未再次对冲',
   'Gate 撤单终态未确认，请立即到 CrossEx 核对余单', '未查到原委托，禁止重发',
   '市价对冲与原挂单批次或方向不符', 'IOC 与原挂单批次或方向不符', '挂单与计划模式或方向不符', '执行模式与在途委托不符，请人工核对',
+  '拒绝与委托证据冲突，请核对原号', '存在本任务以外或身份不明的 KORU 挂单', '未确认成交后的持仓',
   'CrossEx 返回了其他账户或委托的记录，请重新核对',
-  '请先暂停，等待当前批次完成', '账本故障尚未恢复，不能启动或变更任务', '任务已变化，请刷新', '当前状态不能执行此操作',
+  '请先暂停，等待当前批次完成', '请先等待当前批次完成', '请先暂停计划', '请先处理当前任务',
+  '账本故障尚未恢复，不能启动或变更任务', '任务已变化，请刷新', '当前状态不能执行此操作',
   '账户身份不符', '账户身份已变化', '成交回退或对冲量超出未配对数量',
   '委托结清核对中，请稍后刷新账户', '未决原号已变化，请重新核对', '私有读取尚未结束，保留未决委托', '未决委托或账本已变化，请重新核对',
+  '委托拒绝与已见证据不符，保留原号', '委托受理回执无法匹配，保留原号', '受理号与已见委托不符，保留原号',
   '未取得本机 CrossEx 账户锁，请核查同 UID 服务后重新验证连接',
   '无法取得本机 CrossEx 账户锁，请检查 Linux 环境及同一 UID 的其他服务',
+  '已有其他 CrossEx 账户占用', '连接或执行授权已变化',
+  'CrossEx 私有通道未就绪，请检查权限与连接，未挂单', 'Gate 挂单身份已变化，不能撤单', '当前连接无法撤销 Gate 挂单',
+  '原请求已封存，不得派发', '登录会话已变化，请重新确认', '须携带请求编号并明确确认操作', '其他操作正在处理中，本次未派发',
+  '一键平衡状态已变化，拒绝重复发单', '仍有归属持仓，不能移除连接或变更账户', '请先移除原连接', '杠杆参数或账户身份无效',
+  '执行账本已由其他实例接手', '未找到待更新的命令记录', '委托证据尚未落盘，暂停变更',
   '接管时账户已变化，停止核对', '服务正在停止，禁止追加委托',
   '请重新核对 CrossEx 专用凭据，连接已失效',
   'CrossEx 请求失败，请核对账户、权限与网络', 'CrossEx 读取超时或连接异常', 'CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单',
   'CrossEx 查询失败，请检查账户与权限', 'CrossEx 未能明确核实委托状态', 'CrossEx 挂单与终态矛盾', 'CrossEx 返回数据缺失或异常，无法确认结果',
   '已结清委托仍滞留在 CrossEx 挂单列表，请核对挂单与持仓',
   '请先停止计划并查清全部在途委托', '两次空仓现场间隔不足',
+  '未决原号不符、仍在等待期或已有受理证据，不能归档', '已超出委托查无核实窗口',
+  '须同一专用账户三份合约全部空仓', '查无证据不完整或已变化',
+  '归档前第二次空仓读数已过期，请重新核对', '归档前出现新证据，须再次核实原号',
+  '杠杆原号或账户不符，或尚未过 120 秒核实等待期', '请先核对实际杠杆', '两次杠杆回读间隔不足',
   '当前状态不能核实冲突委托，请刷新后重试', '冲突委托原号不符或已变化，请刷新核对', '该委托无冲突标记，请使用普通「核对订单与持仓」',
   '账户或任务状态已变化，请刷新后重新确认', '持仓身份格式无效，请刷新后重新确认', '确认持仓格式无效，请刷新后重新核对',
   '请先核清 Gate 挂单，再结清对冲冲突', '未查到该冲突委托，请核对原号或在外部全平后交接', '冲突委托尚未终态，请先到 CrossEx 确认成交或撤单',
@@ -86,9 +118,111 @@ for (const message of [
   '实仓与该终态委托结清后的预期持仓不符，不能按终态结清，请核对或在外部全平后交接', '两次实仓回读间隔不足', '结清前第二次实仓读数已过期，请重新核对',
   '仅可在全部未决委托均处于冲突态时执行冲突交接', '尚未过 120 秒冲突观察等待期，请稍后再交接',
   '空仓现场早于 120 秒等待期结束时间，请刷新后重试', '交接前第二次空仓读数已过期，请重新核对', '交接前状态或冲突证据已变化，请重新核对',
+  'CrossEx KORUUSDT 存在跨策略 L205 冲突', 'L205 冲突检查缺少有效合约标的（fail-closed）',
+  '执行器 locks 表存在无法解析的畸形合约锁（L205 fail-closed）',
+  '执行器合约锁占用（含原油/海力士/金油在途或待人工处理任务）',
+  '原油/海力士自动规则库不可用（L205 fail-closed）',
+  '原油实盘自动规则启用或持有未结仓位/待核对任务（L205 隔离）',
+  '海力士实盘自动规则启用或持有未结仓位/待核对任务（L205 隔离）',
+  '原生跨所 locks 表存在无法解析的畸形合约锁（L205 fail-closed）',
+  '原生跨所执行任务合约锁占用（L205 隔离）',
+  'native_spread_rules 含非字符串记录（L205 fail-closed）',
+  'native_spread_rules 存在缺少 symbol 的活动规则（L205 fail-closed）',
+  '期权模块尚未启动成功，无法核实 Bybit 永续对冲占用（L205 fail-closed）',
+  '期权对账异常且存在未决永续对冲（L205 fail-closed）',
+  '资金费组合账本异常（L205 fail-closed）',
+  'L205 配额检查模块键非法', 'L205 配额检查名义金额须为正有限数', 'L205 配额检查策略名义金额须为正有限数',
+  'L205 配额预留模块键非法', 'L205 配额预留名义金额须为正有限数', 'L205 配额预留策略名义金额须为正有限数',
 ]) refusalHints.set(message, message + '。');
+
+// 有限枚举：杠杆调整被交易所/发送前检查明确拒绝（service.ts:855）及单腿行情错误（pricing.ts:62-70 + market.ts:273-283）。
+const LEVERAGE_REJECT_REASONS = [
+  'CrossEx 发送前检查未通过，请求未发出',
+  'CrossEx 拒绝授权，请检查密钥、交易权限与时间',
+  'CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金',
+] as const;
+const MARKET_ERROR_ATOMS = [
+  '全仓合约规则或风险档位不可用',
+  '盘口或合约乘数不可用',
+  '标记价不可用',
+] as const;
+const QUOTE_ERROR_ISSUES: string[] = [
+  '盘口缺失或过期', '规则缺失或过期', '标记价缺失或过期', '开仓容量不可用', '开仓容量过期',
+];
+for (let mask = 1; mask < (1 << MARKET_ERROR_ATOMS.length); mask++) {
+  QUOTE_ERROR_ISSUES.push(MARKET_ERROR_ATOMS.filter((_item, idx) => (mask & (1 << idx)) !== 0).join('、'));
+}
+for (const venue of Object.keys(VENUE) as Venue[]) {
+  for (const reason of LEVERAGE_REJECT_REASONS) {
+    refusalHints.set(`${venue} 杠杆未调整，${reason}`, `${VENUE[venue]} 杠杆未调整，${reason}。`);
+  }
+  for (const issue of QUOTE_ERROR_ISSUES) {
+    refusalHints.set(`${venue} ${issue}`, `${VENUE[venue]} ${issue}。`);
+  }
+}
+
+const BALANCE_MIN_OPEN_RE = /^补齐股数低于最小委托量 (\d{1,18}(?:\.\d{1,12})?) 股（含最低名义额），请改用只减平仓模式$/;
+const BALANCE_MIN_CLOSE_RE = /^残腿股数低于合约最小委托量 (\d{1,18}(?:\.\d{1,12})?) 股$/;
+const L205_MODULES_SRC = 'oil|hynix|goldoil|native-spread|apyx|exdiv-arb|crossex|options|fundingbook';
+const L205_MASKED_ACC_SRC = '(?:[a-z0-9-]+:(?:mainnet|simulated):)?(?:\\*|\\*\\*\\*[A-Za-z0-9_-]{0,4}|0x[0-9a-fA-F]{4}\\.\\.\\.[0-9a-fA-F]{4})';
+const L205_USD_SRC = '\\d{1,3}(?:,\\d{3})*(?:\\.\\d{1,2})?';
+const L205_QUOTA_RE = new RegExp(
+  `^L205 名义配额不足（(策略 (?:${L205_MODULES_SRC})|账户 ${L205_MASKED_ACC_SRC}|策略 (?:${L205_MODULES_SRC}) @ ${L205_MASKED_ACC_SRC})）：上限 \\$(${L205_USD_SRC})，已占用 \\$(${L205_USD_SRC})，剩余 \\$(${L205_USD_SRC})，本次申请 \\$(${L205_USD_SRC})$`,
+);
+const L205_TTL_RE = /^L205 配额预留 TTL 须在 1 ms 至 \d{1,12} ms 之间$/;
+const L205_STORE_FAIL_RE = /^L205 配额(?:库不可用|读取失败)（fail-closed）：/;
+const L205_PROVIDER_ERR_RE = new RegExp(`^L205 提供方 (?:${L205_MODULES_SRC}) (?:声明了空标的（fail-closed）$|读取失败（fail-closed）：)`);
+const L205_SAFETY_BLOCK_RE = new RegExp(`^L205 安全阻断：(?:${L205_MODULES_SRC}) 处于 (?:degraded|unknown|error) 状态（fail-closed）$`);
+const L205_NATIVE_RULE_RE = /^原生跨所套利活动规则占用（同 [a-z0-9-]{1,32} 账户 L205 隔离）$/;
+const L205_FB_POS_RE = /^资金费组合账户 [A-Za-z0-9_.:-]{1,64} 持有 [A-Za-z0-9_:-]{1,32} 活跃仓位（qty=-?\d+(?:\.\d+)?）$/;
+const L205_FB_RUN_RE = /^资金费组合正在求解\/执行 [A-Za-z0-9_.:-]{1,64} 的 [A-Za-z0-9_:-]{1,32} 调仓$/;
+const L205_EXDIV_DB_RE = /^除息套利状态库不可用（fail-closed）：/;
+const L205_OPT_DEGRADED_RE = /^期权对账异常且存在未决永续对冲单（/;
+const L205_SHARED_BINANCE_RE = /^[A-Z0-9_:-]{1,32} 正在「(?:Apyx 脱锚执行|除息套利)」中使用(?:同一 )?Binance 账户(?:对冲或挂单|持仓或待核对异常)（L205 隔离）$/;
+
+function singlePartRefusalHint(part: string): string | undefined {
+  const exact = refusalHints.get(part);
+  if (exact) return exact;
+  let m = BALANCE_MIN_OPEN_RE.exec(part);
+  if (m) return `补齐股数低于最小委托量 ${m[1]} 股（含最低名义额），请改用只减平仓模式。`;
+  m = BALANCE_MIN_CLOSE_RE.exec(part);
+  if (m) return `残腿股数低于合约最小委托量 ${m[1]} 股。`;
+  return undefined;
+}
+
+function dynamicRefusalHint(text: string): string | undefined {
+  if (!text || text.length > 512) return undefined;
+  const single = singlePartRefusalHint(text);
+  if (single) return single;
+  let m = L205_QUOTA_RE.exec(text);
+  if (m) return `跨策略 L205 名义配额不足（${m[1]}）：上限 $${m[2]}，已占用 $${m[3]}，剩余 $${m[4]}，本次申请 $${m[5]}，请调低规模或在总览风控核对配额。`;
+  if (L205_TTL_RE.test(text)) return '跨策略 L205 配额预留参数无效，请刷新页面后重试。';
+  if (text.length <= 320 && L205_STORE_FAIL_RE.test(text)) return '跨策略 L205 配额库暂不可用（fail-closed），请检查服务存储状态后再试。';
+  if (text.length <= 320 && L205_PROVIDER_ERR_RE.test(text)) return '跨策略 L205 状态核查异常（fail-closed），请到总览风控核对关联模块状态。';
+  if (L205_SAFETY_BLOCK_RE.test(text)) return '跨策略 L205 安全阻断（关联模块处于异常或未知状态），请到总览风控核对。';
+  if (L205_NATIVE_RULE_RE.test(text)) return '同账户原生跨所套利规则正在占用（L205 隔离），请先核对原生跨所规则。';
+  if (L205_FB_POS_RE.test(text)) return '资金费组合在同账户持有冲突仓位（L205 隔离），请先核对资金费组合持仓。';
+  if (L205_FB_RUN_RE.test(text)) return '资金费组合正在同账户执行调仓（L205 隔离），请等待完成后再试。';
+  if (text.length <= 320 && L205_EXDIV_DB_RE.test(text)) return '除息套利状态库不可用（L205 fail-closed），请核对除息套利服务状态。';
+  if (text.length <= 320 && L205_OPT_DEGRADED_RE.test(text)) return '期权模块对账异常且存在未决对冲（L205 fail-closed），请先核对期权状态。';
+  if (L205_SHARED_BINANCE_RE.test(text)) return '关联策略正在共享账户占用该合约（L205 隔离），请到总览风控核对。';
+  if (text.includes('；')) {
+    const parts = text.split('；');
+    if (parts.length >= 2 && parts.length <= 12) {
+      const mapped: string[] = [];
+      for (const part of parts) {
+        const hint = singlePartRefusalHint(part);
+        if (!hint) return undefined;
+        mapped.push(hint.endsWith('。') ? hint.slice(0, -1) : hint);
+      }
+      return mapped.join('；') + '。';
+    }
+  }
+  return undefined;
+}
+
 export function refusalHint(status: number, code: string | undefined, text: string) {
-  return status === 409 && code === 'precondition_failed' ? refusalHints.get(text) : undefined;
+  return status === 409 && code === 'precondition_failed' ? dynamicRefusalHint(text) : undefined;
 }
 
 export function confirmedRefusal(requestId: string, hint: string | undefined, error: unknown) {
@@ -189,7 +323,8 @@ export function canArchiveMissing(state: State, now: number) {
     Number.isFinite(absentAfter) && absentAfter !== null &&
     !state.pendingId && !state.pendingPositive && !state.pendingConflict && state.pendingFill === '0' &&
     now >= absentAfter && now < absentAfter - 120000 + 86400000 &&
-    !!account && !state.accountError && now >= account.at && now < account.at + 6000 && account.openOrders.length === 0 &&
+    !!account && !state.accountError && Number.isSafeInteger(account.at) &&
+    account.at >= absentAfter && now >= account.at && now < account.at + 6000 && account.openOrders.length === 0 &&
     (Object.keys(VENUE) as Venue[]).every(v => new Decimal(account.positions[v]).isZero());
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, Preview, Receipt, State, Venue } from '../../../src/crossex/types.ts';
 import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
@@ -17,6 +17,10 @@ import {
   leverageDraft, matchedBase, num, ownershipError, previewLimits, refusalHint, resolveConflictTarget,
   resumeHedgeScope, resumeScope, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
+import {
+  classifyStepUpFailure, confirmedStepUpRefusal, createWriteReadFence, sealUnreachedStepUpRequest,
+  type StepUpFailure,
+} from './crossex-write.ts';
 import type { CalloutTone } from '../StateViews.tsx';
 
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance';
@@ -38,7 +42,10 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const [lastBusyOrReview, setLastBusyOrReview] = useState(false);
   const wantHistory = showHistory || lastBusyOrReview;
   const path = STATE_PATH(draft.short, wantHistory);
-  const resource = useLiveResource<State>(path, { onExpired, intervalMs: 2000, timeoutMs: 15000, clearOnError: readAccessDenied });
+  const readFence = useRef(createWriteReadFence());
+  const readState = useCallback((signal: AbortSignal) =>
+    readFence.current.read(s => api<State>(path, { signal: s, timeoutMs: 15000 }), signal), [path]);
+  const resource = useLiveResource<State>(path, { onExpired, intervalMs: 2000, timeoutMs: 15000, clearOnError: readAccessDenied, read: readState });
   const { refresh, status } = resource;
   const accessDenied = readAccessDenied(resource.error);
   const clearCache = retired || accessDenied || status === 'offline' || status === 'paused' || (!resource.data && status !== 'loading');
@@ -129,8 +136,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
                 : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
                   : draft.action === 'open' && account.openBlocked ? account.openBlocked
                     : estimate?.error ?? (estimate?.pricing?.waitForSpread ? null : estimate?.pricing?.errors[0]) ?? null;
-  const latest = useRef({ state, deny, preview: livePreview, balancePreview: liveBalancePreview, unavailable, now, serverNow });
-  latest.current = { state, deny, preview: livePreview, balancePreview: liveBalancePreview, unavailable, now, serverNow };
+  const latest = useRef({ state, deny, preview: livePreview, balancePreview: liveBalancePreview, unavailable, serverNow, path, refresh });
+  latest.current = { state, deny, preview: livePreview, balancePreview: liveBalancePreview, unavailable, serverNow, path, refresh };
 
   // A delayed start/resume response must not block a known job's pause/stop or repaint its newer receipt.
   async function perform(work: () => Promise<void>, stopping = false) {
@@ -157,13 +164,26 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const token = revision.current;
     setPreview(null);
     setBalancePreview(null);
-    let sent = '', hint: string | undefined;
+    let sent = '', hint: string | undefined, stepUp: StepUpFailure | undefined;
     const send = async (requestId: string) => {
       if (latest.current.state?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
       sent = requestId;
+      readFence.current.bump();
       try {
         return await writeTradeRequest<Receipt>(`/api/crossex/${operation}`, { ...body, requestId, sessionScope, confirm: true }, { timeoutMs: 30000 });
       } catch (error) {
+        const stepUpFailure = classifyStepUpFailure(error);
+        if (stepUpFailure) {
+          stepUp = stepUpFailure;
+          await sealUnreachedStepUpRequest({
+            operation,
+            requestId,
+            sessionScope,
+            isCurrentSession: () => latest.current.state?.sessionScope === sessionScope,
+            onExpired,
+          });
+          throw new Error(stepUpFailure.message);
+        }
         if (error instanceof ApiError) {
           if (error.status === 401) onExpired();
           hint = refusalHint(error.status, error.code, error.message);
@@ -183,10 +203,15 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
           untilRevisionChanges: operation === 'leverage' || operation === 'settle-leverage' || makerChange ? state?.revision : undefined });
       }
     } catch (error) {
+      const stepUpRefusal = confirmedStepUpRefusal(sent, stepUp, error);
+      if (stepUpRefusal) throw new Error(stepUpRefusal);
       const refusal = confirmedRefusal(sent, hint, error);
       if (refusal) throw new Error(refusal);
       throw error;
-    } finally { if (token === revision.current) await refresh(); }
+    } finally {
+      readFence.current.bump();
+      if (token === revision.current) await latest.current.refresh();
+    }
   }
 
   const getPreview = () => perform(async () => {
@@ -366,37 +391,42 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (!await dialog.confirm(text, { title: '封存未到达的原号', confirmLabel: '确认核查并封存', tone: 'danger' })) return;
     if (!dialog.isAlive() || latest.current.unavailable || !outstanding()) return;
     const token = revision.current;
-    const result = await api<{state: string}>('/api/crossex/seal', { body: { requestId, operation, sessionScope, confirm: true } })
-      .catch(error => {
-        if (error instanceof ApiError && error.status === 401) onExpired();
-        throw new Error('无法核实原请求或请求仍在处理中，已保留原号');
-      });
-    if (result?.state !== 'accepted' && result?.state !== 'rejected') throw new Error('无法确认封存结果，已保留原号');
-    if (outstanding() && !acknowledgeTradeRequest('crossex', requestId, sessionScope)) throw new Error('原号已核实，本地回执未能清除，请重新核对');
-    if (token !== revision.current) return;
-    setBanner({ tone: 'info', text: result.state === 'accepted' ? confirmedDomainTrade(requestId) : '原请求未受理，已封存原号 ' + requestId });
-    await refresh();
+    readFence.current.bump();
+    try {
+      const result = await api<{state: string}>('/api/crossex/seal', { body: { requestId, operation, sessionScope, confirm: true } })
+        .catch(error => {
+          if (error instanceof ApiError && error.status === 401) onExpired();
+          throw new Error('无法核实原请求或请求仍在处理中，已保留原号');
+        });
+      if (result?.state !== 'accepted' && result?.state !== 'rejected') throw new Error('无法确认封存结果，已保留原号');
+      if (outstanding() && !acknowledgeTradeRequest('crossex', requestId, sessionScope)) throw new Error('原号已核实，本地回执未能清除，请重新核对');
+      if (token !== revision.current) return;
+      setBanner({ tone: 'info', text: result.state === 'accepted' ? confirmedDomainTrade(requestId) : '原请求未受理，已封存原号 ' + requestId });
+    } finally {
+      readFence.current.bump();
+      if (token === revision.current) await latest.current.refresh();
+    }
   });
 
   const control = (action: Exclude<Control, 'resolve-conflict' | 'handoff-conflict'>) => perform(async () => {
     if (!job) return;
     if (action === 'archive-missing') {
-      if (unavailable || !state || !job.pending || !canArchiveMissing(state, now)) return;
+      if (unavailable || !state || !job.pending || !canArchiveMissing(state, serverNow())) return;
       const pendingText = job.pending.text;
       const text = '任务 ' + job.id + '\n原号 ' + pendingText +
         '\n仅在已到 CrossEx 确认该委托从未创建、三个 KORU 合约均已空仓且没有挂单后继续。服务会复核并记录人工归档，不会补发委托。';
       if (!await dialog.confirm(text, { title: '归档查无委托', confirmLabel: '确认从未创建并归档', tone: 'danger' })) return;
       const current = latest.current;
       if (current.unavailable || current.state?.job?.id !== job.id || current.state.job.pending?.text !== pendingText ||
-          current.state.bindingVersion !== state.bindingVersion || !canArchiveMissing(current.state, current.now)) {
+          current.state.bindingVersion !== state.bindingVersion || !canArchiveMissing(current.state, current.serverNow())) {
         throw new Error('未决委托或账户现场已变化，请重新核对');
       }
       await write('control', { action, jobId: job.id, pendingText });
       return;
     }
-    const resume = action === 'resume' && state ? resumeScope(state, now) : null;
+    const resume = action === 'resume' && state ? resumeScope(state, serverNow()) : null;
     if (action === 'resume' && !resume) throw new Error('请重新核实账户和剩余数量');
-    const resumeHedge = action === 'resume-hedge' && state ? resumeHedgeScope(state, now) : null;
+    const resumeHedge = action === 'resume-hedge' && state ? resumeHedgeScope(state, serverNow()) : null;
     if (action === 'resume-hedge' && !resumeHedge) throw new Error('请重新核实账户、残腿股数与杠杆状态');
     const body = resume
       ? { action, jobId: job.id, ...resume }
@@ -422,20 +452,20 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (action === 'stop' || action === 'pause') {
       await write('control', body, {
         target: action + '/' + job.id, confirmFirst: true, confirm,
-        visible: () => same(latest.current.state), current: async () => same(await api<State>(path)),
+        visible: () => same(latest.current.state), current: async () => same(await api<State>(latest.current.path)),
       });
     } else if (await confirm()) {
       const current = latest.current;
       if (current.unavailable || !current.state || !same(current.state)) throw new Error('任务状态已变化，请重新核对');
       if (resume) {
-        const fresh = resumeScope(current.state, current.now);
+        const fresh = resumeScope(current.state, current.serverNow());
         if (current.state.bindingVersion !== state?.bindingVersion || resume.uid !== fresh?.uid ||
             resume.remaining !== fresh.remaining || resume.revision !== fresh.revision || resume.mode !== fresh.mode) {
           throw new Error('账户、任务或剩余股数已变化，请重新核对');
         }
       }
       if (resumeHedge) {
-        const fresh = resumeHedgeScope(current.state, current.now);
+        const fresh = resumeHedgeScope(current.state, current.serverNow());
         if (current.state.bindingVersion !== state?.bindingVersion || resumeHedge.uid !== fresh?.uid ||
             resumeHedge.residualQty !== fresh?.residualQty || resumeHedge.revision !== fresh?.revision ||
             resumeHedge.mode !== fresh?.mode) {

@@ -212,12 +212,16 @@ test('人工核实未决杠杆允许已核对的持仓，查无委托仍须空�
   assert.equal(canSettleLeverage({ ...settle, pendingLeverage: { ...settle.pendingLeverage, requestedAt: now - 119999 } }, now), false);
   for (const patch of [
     { absentAfter: null }, { absentAfter: now + 1 }, { absentAfter: now - 86400000 + 120000 },
+    { account: { ...account, at: now - 1 } }, { account: { ...account, at: Number.NaN } },
     { account: { ...account, openOrders: [{}] } }, { account: { ...account, positions: { ...account.positions, OKX: '-0.1' } } },
     { job: { status: 'review', pending: null } }, { pendingFill: '0.1' }, { pendingId: '123' },
     { job: { ...state.job, plan: { mode: 'rpi' } } }, { job: { ...state.job, plan: { mode: 'maker' } } },
     { job: { ...state.job, ioc: {} } },
     { pendingPositive: true }, { pendingConflict: true },
   ]) assert.equal(canArchiveMissing({ ...state, ...patch }, now), false);
+  // 满等待期且快照新鲜（now - account.at < 6000），但账户快照本身早于 absentAfter 时必须禁止归档（P2-7）
+  assert.equal(canArchiveMissing({ ...state, absentAfter: now - 100, account: { ...account, at: now - 101 } }, now), false);
+  assert.equal(canArchiveMissing({ ...state, absentAfter: now - 100, account: { ...account, at: now - 100 } }, now), true);
 });
 
 test('恢复计划按实际剩余等股数量确认，账号不可用、旧读数、未决或外部仓位禁止继续', () => {
@@ -643,9 +647,65 @@ test('冲突解困门禁、双未决顺序与冲突类 409 白名单提示', () 
     '接管时账户已变化，停止核对',
     '服务正在停止，禁止追加委托',
     '已结清委托仍滞留在 CrossEx 挂单列表，请核对挂单与持仓',
+    // P1-12: guards.ts:48/50、archive-missing 6 条、verifyLeverage、service/ledger/client 静态与动态拒单
+    '实际杠杆已变化，请重新预览',
+    '实际杠杆已变化，请重新核对',
+    '超出本模块可平股数',
+    '未决原号不符、仍在等待期或已有受理证据，不能归档',
+    '已超出委托查无核实窗口',
+    '须同一专用账户三份合约全部空仓',
+    '查无证据不完整或已变化',
+    '归档前第二次空仓读数已过期，请重新核对',
+    '归档前出现新证据，须再次核实原号',
+    '杠杆原号或账户不符，或尚未过 120 秒核实等待期',
+    '请先核对实际杠杆',
+    '两次杠杆回读间隔不足',
+    '请先在 CrossEx 确认跨所全仓和单向持仓模式',
+    'CrossEx 持仓并非全仓',
+    '持仓与实时杠杆不一致，请重新核对',
+    'CrossEx 发送前检查未通过，请求未发出',
+    'CrossEx 拒绝授权，请检查密钥、交易权限与时间',
+    '已有其他 CrossEx 账户占用',
+    '其他操作正在处理中，本次未派发',
+    '请先等待当前批次完成',
+    '请先暂停计划',
+    '一键平衡状态已变化，拒绝重复发单',
+    '请先处理当前任务',
+    '杠杆变更结果待核对，暂不能开仓',
+    '上次杠杆变更结果待核实，暂不能解绑或再次调整',
+    '仍有归属持仓，不能移除连接或变更账户',
+    '请先移除原连接',
+    '执行账本已由其他实例接手',
+    '委托证据尚未落盘，暂停变更',
+    'GATE 杠杆未调整，CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金',
+    'BINANCE 杠杆未调整，CrossEx 发送前检查未通过，请求未发出',
+    'OKX 杠杆未调整，CrossEx 拒绝授权，请检查密钥、交易权限与时间',
+    'GATE 盘口缺失或过期；账户现场已过期',
+    'BINANCE 全仓合约规则或风险档位不可用、盘口或合约乘数不可用；BINANCE 标记价缺失或过期',
+    '补齐股数低于最小委托量 0.5 股（含最低名义额），请改用只减平仓模式',
+    '残腿股数低于合约最小委托量 0.1 股',
+    'L205 名义配额不足（策略 crossex @ gate-crossex:mainnet:***9534）：上限 $10,000，已占用 $9,500，剩余 $500，本次申请 $1,000',
+    'L205 名义配额不足（策略 crossex）：上限 $5,000，已占用 $4,000，剩余 $1,000，本次申请 $2,000',
+    'L205 配额库不可用（fail-closed）：SQLITE_BUSY',
+    'L205 安全阻断：oil 处于 degraded 状态（fail-closed）',
+    'CrossEx KORUUSDT 存在跨策略 L205 冲突',
+    '原生跨所套利活动规则占用（同 gate 账户 L205 隔离）',
   ]) {
     assert.ok(refusalHint(409, 'precondition_failed', msg), msg);
   }
+  // 动态模板仍严守 L233 零拼接反射：尾随未知输入被拒，fail-closed 仅返固定文案绝不回显后缀
+  for (const tampered of [
+    'GATE 杠杆未调整，CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金 fixture-secret',
+    'GATE 盘口缺失或过期；fixture-secret',
+    '补齐股数低于最小委托量 0.5 股（含最低名义额），请改用只减平仓模式 fixture-secret',
+    'L205 名义配额不足（策略 crossex）：上限 $5,000，已占用 $4,000，剩余 $1,000，本次申请 $2,000 fixture-secret',
+    'L205 安全阻断：evil-module 处于 degraded 状态（fail-closed）',
+  ]) {
+    assert.equal(refusalHint(409, 'precondition_failed', tampered), undefined, tampered);
+  }
+  const failClosedHint = refusalHint(409, 'precondition_failed', 'L205 配额库不可用（fail-closed）：secret-token-xyz');
+  assert.ok(failClosedHint);
+  assert.equal(failClosedHint.includes('secret-token-xyz'), false);
 });
 
 test('统一账户风险温度计：截图口径、空仓占位、负权益、保守取大、超过 100%、脏值与 openBlocked', () => {

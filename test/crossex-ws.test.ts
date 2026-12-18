@@ -866,7 +866,7 @@ test('CrossEx WS fills missing identity fields once and blocks a subsequent same
   assert.equal(s.owned.BINANCE, '-10');
 });
 
-for (const source of ['asset', 'leverage'] as const) {
+for (const source of ['asset', 'leverage', 'invalid-position'] as const) {
   test(`CrossEx WS ${source} veto predating tracking survives a stale REST refresh and a fill during withdrawal`, async t => {
     const f = await exchange(t);
     let tracks = 0;
@@ -875,6 +875,10 @@ for (const source of ['asset', 'leverage'] as const) {
       const at = Date.now() - 300;
       if (source === 'asset') f.ws.push({ channel: 'asset', event: 'subscribe', time_ms: at, payload: { ...f.asset(), available_balance: '0' } });
       else f.push('position', { ...f.position('BINANCE'), update_time: String(at), max_leverage: '1' });
+      if (source === 'invalid-position') {
+        f.push('position', { ...f.position('BINANCE'), update_time: String(at + 10), position_value: '10' });
+        f.push('position', { ...f.position('BINANCE'), update_time: String(at + 20) });
+      }
       f.flags.skipAsset = true;
       f.hooks.beforeAccount = async () => {
         // A second tracking pass without withdrawal would be quoting on the
@@ -927,3 +931,38 @@ test('later arrival of an older asset update cannot restore a blocked budget', a
   assert.equal(s.job?.pendingHedge?.gateFilled, '10');
   assert.equal(f.dispatched.length, 1);
 });
+
+for (const frame of ['contradictory', 'stale-position', 'stale-asset', 'zero-limit', 'valid-position', 'valid-asset'] as const) {
+  test(`CrossEx WS newer ${frame} frame must qualify before relaxing the risk limit`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    f.flags.onMaker = o => {
+      f.flags.skipAsset = true;
+      f.fill(o, o.qty);
+      const at = Date.now() - (frame.startsWith('stale') ? 2000 : 20);
+      if (frame.endsWith('asset')) {
+        f.ws.push({ channel: 'asset', event: 'subscribe', time_ms: at, payload: { ...f.asset(), available_balance: '0' } });
+        f.ws.push({ channel: 'asset', event: 'subscribe', time_ms: at + 10, payload: f.asset() });
+      } else if (frame === 'zero-limit') {
+        f.push('position', { ...f.position('BINANCE'), max_leverage: '0' });
+      } else {
+        f.push('position', { ...f.position('BINANCE'), update_time: String(at), max_leverage: '1' });
+        f.push('position', { ...f.position('BINANCE'), update_time: String(at + 10),
+          position_value: frame === 'contradictory' ? '10' : '0' });
+      }
+    };
+    await f.start();
+    const s = await f.tick();
+    assert.equal(s.owned.GATE, '10');
+    if (frame.startsWith('valid')) {
+      assert.equal(s.job?.status, 'completed', s.job?.message);
+      assert.equal(f.dispatched.length, 2);
+      assert.equal(s.owned.BINANCE, '-10');
+    } else {
+      assert.equal(f.dispatched.length, 1);
+      assert.equal(s.owned.BINANCE, '0');
+      assert.equal(s.job?.status, 'review');
+      assert.equal(f.ledger().job?.pendingHedge?.gateFilled, '10');
+    }
+  });
+}

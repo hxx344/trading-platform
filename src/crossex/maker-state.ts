@@ -82,17 +82,21 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
   const fresh = (t: number) => recent(t) && t >= base.at - 1000;
   type Limit = Venue | 'available';
   const limits = new Map<Limit, { newest: number; values: Map<number, string> }>();
-  function observeLimit(key: Limit, at: number, value: string) {
-    if (!recent(at)) return;
-    const prior = limits.get(key);
-    if (!prior || at > prior.newest) {
-      limits.set(key, { newest: at, values: new Map([[at, value]]) });
-      return;
-    }
-    // Neither equal-time nor out-of-order values can relax a restriction.
-    prior.values.set(at, D.min(value, prior.values.get(at) ?? value).toFixed());
-  }
   const available = () => link.ws.alive && !disabled;
+  function observeLimit(key: Limit, at: number, value: string, accept: () => void) {
+    if (!recent(at)) throw new Error();
+    const prior = limits.get(key);
+    const values = prior?.values ?? new Map<number, string>();
+    // Record a possible veto first. Only a strictly newer, fully accepted
+    // snapshot on a healthy stream can retire the previous restrictions.
+    values.set(at, D.min(value, values.get(at) ?? value).toFixed());
+    limits.set(key, { newest: Math.max(at, prior?.newest ?? 0), values });
+    accept();
+    if (prior && at > prior.newest && available()) {
+      values.clear();
+      values.set(at, value);
+    }
+  }
   function invalidate() {
     disabled = true;
     reports.clear();
@@ -126,14 +130,15 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
         typeof row.position_id !== 'string' || !/^[1-9]\d{0,39}$/.test(row.position_id)) throw new Error();
     const at = stamp(row.update_time), created = String(stamp(row.create_time));
     const prior = positions.get(venue), id = row.position_id, max = decimal(row.max_leverage);
-    if (max.gt(0)) observeLimit(venue, at, max.toFixed());
-    if (!fresh(at) || at < (prior?.at ?? 0) || !max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new Error();
-    if (!qty.isZero()) bindPosition(venue, [id, created]);
-    if (prior && qty.minus(prior.qty).times(sign).lt(0)) {
-      changedPosition = true;
-      throw new Error();
-    }
-    positions.set(venue, { at, qty: qty.toFixed(), max: max.toFixed(), id, created });
+    observeLimit(venue, at, max.toFixed(), () => {
+      if (!fresh(at) || at < (prior?.at ?? 0) || !max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new Error();
+      if (!qty.isZero()) bindPosition(venue, [id, created]);
+      if (prior && qty.minus(prior.qty).times(sign).lt(0)) {
+        changedPosition = true;
+        throw new Error();
+      }
+      positions.set(venue, { at, qty: qty.toFixed(), max: max.toFixed(), id, created });
+    });
   }
   const count = (slot: Slot) => Object.keys((slot === 'pending' ? book.evidence : book.iocEvidence)?.pendingTrades ?? {}).length;
   function tradeMatches(order: Order, trade: string, qty: string, price: string, at: number) {
@@ -219,10 +224,11 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       if (channel === 'position') position(row);
       else if (channel === 'asset') {
         const update = margin(row, time, base);
-        observeLimit('available', time, update.available);
-        if (!fresh(time) || time < (funds?.at ?? 0)) throw new Error();
-        funds = update;
-        assetRevision = revision;
+        observeLimit('available', time, update.available, () => {
+          if (!fresh(time) || time < (funds?.at ?? 0)) throw new Error();
+          funds = update;
+          assetRevision = revision;
+        });
       } else orderEvent(row, channel === 'usertrades');
     } catch {
       invalidate();

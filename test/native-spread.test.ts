@@ -368,6 +368,8 @@ test('Variational 账户快照和原号查单要求完整数组，后续页的�
       { result: [], orders: [external] },
       { result: [closed[0]], pagination: { next_page: { limit: '50', offset: '2' } } }, { result: [], pagination: { next_page: 2 } },
       { result: [closed[0]], total: 1, pagination: { object_count: 2 } }, { result: [closed[0]], pagination: { object_count: 1, next_page: { offset: '1' } } },
+      { result: [closed[0]], pagination: { object_count: '1.5' } }, { result: [closed[0]], pagination: { object_count: 2, next_page: null } },
+      { result: [], pagination: { next_page: { offset: '0' } } }, { result: [closed[0]], pagination: { next_page: {} } },
     ]) {
       orders = () => reply;
       await assert.rejects(connector.account(binding, [symbol], options), readFailed);
@@ -384,7 +386,7 @@ test('Variational 账户快照和原号查单要求完整数组，后续页的�
     // Omni web format once the account history exceeds one page.
     orders = q => q.has('rfq_id') ? [] : q.get('offset') === '0'
       ? { result: closed, pagination: { next_page: { limit: '50', offset: '50' }, last_page: { limit: '50', offset: '50' }, object_count: 51 } }
-      : { result: [external], pagination: { next_page: null, last_page: { limit: '50', offset: '50' }, object_count: 51 } };
+      : { result: [external], pagination: { next_page: null, last_page: { limit: '50', offset: '50' }, object_count: '51' } };
     reads.length = 0;
     assert.equal((await connector.account(binding, [symbol], options)).openOrders[0]?.remoteId, 'external');
     assert.deepEqual(reads, ['0', '50', '0', '50', 'positions']);

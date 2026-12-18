@@ -207,6 +207,7 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
     if (creditOnly && fetched && order.terminal && order.status === 'FILLED' && usesMarketHedge(book.state.job!.plan)) {
       const retained = { ...order, terminal: false };
       applyReport(rt, slot, retained);
+      if (new D(order.filled).eq(order.qty)) onSettled?.(order, rt.now());
       return retained;
     }
   }
@@ -216,6 +217,9 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
     const retain = slot === 'pending' && (cancelUnverified?.() || trades() > before);
     const report = retain ? { ...order, terminal: false } : order;
     applyReport(rt, slot, report, onSettled);
+    if (retain && order.status === 'FILLED' && new D(order.filled).eq(order.qty)) {
+      onSettled?.(order, rt.now());
+    }
     return report;
   });
   applyReport(rt, slot, order);
@@ -436,7 +440,10 @@ async function liveAccountWithRetry(
   for (let i = 0; i < SETTLE_OPEN_ORDER_DELAYS.length; i++) {
     const wait = SETTLE_OPEN_ORDER_DELAYS[i];
     const last = i === SETTLE_OPEN_ORDER_DELAYS.length - 1;
-    if (wait) await rt.pause(wait);
+    if (wait) {
+      await rt.pause(wait);
+      if (rt.stopping()) throw conflict(STALE_OPEN_ORDER_ERROR);
+    }
     const debitStart = beforeRead?.();
     try {
       return await liveAccount(rt, maker, refresh ? a => refresh(a, debitStart) : undefined, settled);
@@ -462,7 +469,10 @@ export async function readAccountAfterSettled(
   for (let i = 0; i < SETTLE_OPEN_ORDER_DELAYS.length; i++) {
     const wait = SETTLE_OPEN_ORDER_DELAYS[i];
     const last = i === SETTLE_OPEN_ORDER_DELAYS.length - 1;
-    if (wait) await rt.pause(wait);
+    if (wait) {
+      await rt.pause(wait);
+      if (rt.stopping()) throw conflict(STALE_OPEN_ORDER_ERROR);
+    }
     let account: Account;
     try {
       account = await client.account();
@@ -525,6 +535,7 @@ async function confirmedAccount(
           throw conflict(STALE_OPEN_ORDER_ERROR);
         }
         await rt.pause(SETTLE_OPEN_ORDER_DELAYS[staleAttempt]);
+        if (rt.stopping()) throw conflict(STALE_OPEN_ORDER_ERROR);
         continue;
       }
       throw error;
@@ -544,6 +555,7 @@ async function confirmedAccount(
         throw error;
       }
       await rt.pause(positionDelays[posAttempt]);
+      if (rt.stopping()) throw error;
     }
   }
   throw conflict('未确认成交后的持仓');

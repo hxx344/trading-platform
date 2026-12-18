@@ -2527,65 +2527,197 @@ test('CrossEx open_orders 出现外部委托或字段/进度/时间戳被篡改�
   }
 });
 
-test('CrossEx 批内追价与部分成交对冲后 open_orders 夹带已结清旧单经重试收敛且不污染在途跟踪', async t => {
-  // 1) 批内 0 成交撤单追价：maker1 已撤单，maker2 挂出后 open_orders 首读同时返回 [maker2, maker1(stale)]，重试清零后成交完成。
+test('CrossEx 批内追价 nextTrack 活单+滞留共存经 liveAccountWithRetry 收敛不污染跟踪风控，耗尽重试 fail-closed', async t => {
+  // 1) maker1 0 成交追价撤单，maker2 驻留至 2000ms 真实触发 nextTrack(liveAccountWithRetry)：
+  //    前 2 次 nextTrack 读到 [maker2, maker1(stale)] 且同时注入 openBlocked（若误调 checkRest/refresh 会永久置 blockedByRead 并中断）；
+  //    第 3 次返回干净 [maker2] 后继续在途并正常成交完成。
   {
     const f = await exchange(t);
     f.flags.gateAsk = '10.10';
     f.flags.shortBid = '10.05';
     let gateCount = 0;
-    let injectedStaleChase = 0;
+    let nextTrackStaleCalls = 0;
+    let nextTrackCleanCalls = 0;
+    let maker2: Row | undefined;
     f.flags.onCancel = o => f.cancel(o);
     f.flags.onMaker = o => {
       gateCount++;
+      f.push('order', o);
       if (gateCount === 1) {
-        f.push('order', o);
         setTimeout(() => {
           f.flags.shortBid = '10.01';
           f.publish('BINANCE');
         }, 40);
       } else {
-        f.push('order', o);
-        setTimeout(() => f.fill(o, o.qty), 60);
+        maker2 = o;
+      }
+    };
+    f.hooks.beforeAccount = async () => {
+      const gates = f.orders.filter(o => o.exchange_type === 'GATE');
+      if (gates.length === 2 && gates[0].state === 'CANCELLED' && gates[1].state === 'OPEN') {
+        // 前两次与滞留 open_orders 同步返回 openBlocked，验证滞留读绝不触发 checkRest/refresh 污染 blockedByRead。
+        f.flags.trackRisk = nextTrackStaleCalls < 2 ? 'blocked' : '';
+      } else {
+        f.flags.trackRisk = '';
       }
     };
     f.hooks.openOrders = active => {
       const gates = f.orders.filter(o => o.exchange_type === 'GATE');
-      if (gates.length >= 2 && gates[0].state === 'CANCELLED' && injectedStaleChase < 2) {
-        injectedStaleChase++;
+      if (gates.length === 2 && gates[0].state === 'CANCELLED' && gates[1].state === 'OPEN') {
+        assert.equal(active.length, 1, 'nextTrack must run while maker2 is live');
+        assert.equal(active[0].order_id, gates[1].order_id);
+        if (nextTrackStaleCalls < 2) {
+          nextTrackStaleCalls++;
+          return [...active, { ...gates[0], state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
+        }
+        nextTrackCleanCalls++;
+        setTimeout(() => { if (maker2?.state === 'OPEN') f.fill(maker2, maker2.qty); }, 20);
+      }
+      return active;
+    };
+    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 60 });
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(s.job?.done, '10');
+    assert.equal(nextTrackStaleCalls, 2);
+    assert.equal(nextTrackCleanCalls, 1);
+  }
+
+  // 2) nextTrack(liveAccountWithRetry) 遇到持续滞留的 [maker2, maker1(stale)]，5 次耗尽后 fail-closed 进入 review。
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let gateCount = 0;
+    let nextTrackExhaustCalls = 0;
+    f.flags.onCancel = o => f.cancel(o);
+    f.flags.onMaker = o => {
+      gateCount++;
+      f.push('order', o);
+      if (gateCount === 1) {
+        setTimeout(() => {
+          f.flags.shortBid = '10.01';
+          f.publish('BINANCE');
+        }, 40);
+      }
+    };
+    f.hooks.openOrders = active => {
+      const gates = f.orders.filter(o => o.exchange_type === 'GATE');
+      if (gates.length === 2 && gates[0].state === 'CANCELLED' && gates[1].state === 'OPEN') {
+        assert.equal(active.length, 1, 'nextTrack exhaust must observe live maker2');
+        assert.equal(active[0].order_id, gates[1].order_id);
+        nextTrackExhaustCalls++;
         return [...active, { ...gates[0], state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
       }
       return active;
     };
     await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 60 });
-    const s = await f.tick();
-    assert.equal(s.job?.status, 'completed', s.job?.message);
-    assert.equal(s.job?.done, '10');
-    assert.equal(injectedStaleChase, 2);
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job?.status, 'review');
+    assert.match(s.job?.message ?? '', /已结清委托仍滞留在 CrossEx 挂单列表，请核对挂单与持仓/);
+    assert.equal(nextTrackExhaustCalls, 5);
   }
+});
 
-  // 2) 部分成交对冲后（ioc1 已终态结清，maker 仍在途）在 nextTrack/readPositions 时 open_orders 夹带滞留 ioc1，重试收敛并完成全量成交。
+test('CrossEx 活单部分成交 readPositions 遇 [activeMaker, staleIoc] 共存及全成 terminalPush 暂留期间 FILLED 终态滞留收敛', async t => {
+  // 1) OKX 模式 + skipPosition 强制每次 hedge() 走 readPositions：maker1 在途部分成交 3->6->10，
+  //    第 2 次 readPositions 时 maker1 仍在途（active.length === 1），open_orders 夹带已结清 ioc1(stale) 经 2 次重试收敛。
   {
     const f = await exchange(t);
     f.flags.skipPosition = true;
-    let injectedStaleIoc = 0;
+    let readPositionsCoexist = 0;
+    let secondFillSent = false;
+    let thirdFillSent = false;
+    let gateOrder: Row | undefined;
     f.flags.onMaker = o => {
+      gateOrder = o;
       f.fill(o, '3');
-      setTimeout(() => f.fill(o, o.qty), 120);
+    };
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      const iocs = f.orders.filter(r => r.exchange_type === 'OKX');
+      if (iocs.length === 1 && !secondFillSent) {
+        secondFillSent = true;
+        setTimeout(() => f.fill(gateOrder!, '6'), 20);
+      } else if (iocs.length === 2 && !thirdFillSent) {
+        thirdFillSent = true;
+        setTimeout(() => f.fill(gateOrder!, gateOrder!.qty), 20);
+      }
     };
     f.hooks.openOrders = active => {
-      const ioc1 = f.orders.find(o => o.exchange_type === 'BINANCE' && o.state === 'FILLED');
-      if (ioc1 && injectedStaleIoc < 2) {
-        injectedStaleIoc++;
-        return [...active, { ...ioc1, state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
+      const iocs = f.orders.filter(o => o.exchange_type === 'OKX' && o.state === 'FILLED');
+      if (gateOrder && gateOrder.state === 'PARTIALLY_FILLED' && gateOrder.executed_qty === '6' && iocs.length === 1) {
+        assert.equal(active.length, 1, 'readPositions must see live partial maker');
+        assert.equal(active[0].order_id, gateOrder.order_id);
+        if (readPositionsCoexist < 2) {
+          readPositionsCoexist++;
+          return [...active, { ...iocs[0], state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
+        }
       }
       return active;
     };
-    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 60 });
-    const s = await f.tick();
+    await f.start({ mode: 'maker', short: 'OKX', qty: '10', slice: '10', intervalSec: 60 });
+    await f.service.tick();
+    const s = f.ledger();
     assert.equal(s.job?.status, 'completed', s.job?.message);
     assert.equal(s.job?.done, '10');
-    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
-    assert.equal(injectedStaleIoc, 2);
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '0', OKX: '-10' });
+    assert.equal(readPositionsCoexist, 2);
+  }
+
+  // 2) 常驻 WS 收到全成 terminalPush 暂留 job.pending 期间（覆盖 Binance creditOnly 与 OKX retain 两条路径），
+  //    hedge() 回退 readPositions 遇 open_orders 滞留该单 FILLED 终态（TerminalOpenOrdersError）经重试收敛并完成对冲；
+  //    若返回矛盾终态 CANCELLED 则零重试阻断。
+  for (const short of ['BINANCE', 'OKX'] as const) {
+    const f = await exchange(t);
+    f.flags.skipAsset = f.flags.skipPosition = true;
+    if (short === 'BINANCE') {
+      f.flags.margin = '22';
+      f.flags.onMaker = o => {
+        f.fill(o, o.qty);
+        f.flags.margin = '11';
+        f.push('asset', { ...f.asset(), available_balance: '11' });
+      };
+    }
+    let retainedTerminalStale = 0;
+    f.hooks.openOrders = active => {
+      const gate = f.orders.find(o => o.exchange_type === 'GATE' && o.state === 'FILLED');
+      const hedges = f.orders.filter(o => o.exchange_type === short);
+      if (gate && hedges.length === 0 && retainedTerminalStale < 2) {
+        retainedTerminalStale++;
+        return [{ ...gate }];
+      }
+      return active;
+    };
+    await f.start({ mode: 'maker', short, qty: '10', slice: '10', intervalSec: 60 });
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job?.status, 'completed', `${short}: ${s.job?.message}`);
+    assert.equal(s.job?.done, '10', short);
+    assert.deepEqual(s.owned, short === 'BINANCE' ? { GATE: '10', BINANCE: '-10', OKX: '0' } : { GATE: '10', BINANCE: '0', OKX: '-10' }, short);
+    assert.equal(retainedTerminalStale, 2, short);
+  }
+
+  // 3) 全成 terminalPush 暂留期间 open_orders 返回矛盾终态 CANCELLED，零重试立即阻断。
+  {
+    const f = await exchange(t);
+    f.flags.skipPosition = true;
+    let contradictoryReads = 0;
+    f.hooks.openOrders = active => {
+      const gate = f.orders.find(o => o.exchange_type === 'GATE' && o.state === 'FILLED');
+      const hedges = f.orders.filter(o => o.exchange_type === 'OKX');
+      if (gate && hedges.length === 0) {
+        contradictoryReads++;
+        return [{ ...gate, state: 'CANCELLED' }];
+      }
+      return active;
+    };
+    await f.start({ mode: 'maker', short: 'OKX', qty: '10', slice: '10', intervalSec: 60 });
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job?.status, 'review');
+    assert.equal(contradictoryReads, 1);
   }
 });

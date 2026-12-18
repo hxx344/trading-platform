@@ -369,18 +369,22 @@ export function CapYtHedgePlanPanel({
       <div className="capyt-subtable-head">
         <div className="capyt-seg" role="tablist" aria-label="对冲测算视图切换">
           <button
+            id="capyt-hedge-tab-primary"
             type="button"
             role="tab"
             aria-selected={subTable === 'primary'}
+            aria-controls="capyt-hedge-tabpanel"
             className={`capyt-seg-btn${subTable === 'primary' ? ' active' : ''}`}
             onClick={() => setSubTable('primary')}
           >
             {isExpiry ? '日期对冲节奏表' : '时间 × 价格双维度表'}
           </button>
           <button
+            id="capyt-hedge-tab-stress"
             type="button"
             role="tab"
             aria-selected={subTable === 'stress'}
+            aria-controls="capyt-hedge-tabpanel"
             className={`capyt-seg-btn${subTable === 'stress' ? ' active' : ''}`}
             onClick={() => setSubTable('stress')}
           >
@@ -394,6 +398,11 @@ export function CapYtHedgePlanPanel({
         </span>
       </div>
 
+      <div
+        id="capyt-hedge-tabpanel"
+        role="tabpanel"
+        aria-labelledby={subTable === 'primary' ? 'capyt-hedge-tab-primary' : 'capyt-hedge-tab-stress'}
+      >
       {subTable === 'primary' && isExpiry && expirySchedule ? <>
         <div className="capyt-table-wrap">
           <table className="data" aria-label="日期对冲节奏表">
@@ -493,6 +502,7 @@ export function CapYtHedgePlanPanel({
       </> : null}
 
       {subTable === 'stress' ? stressTable : null}
+      </div>
     </>}
   </section>;
 }

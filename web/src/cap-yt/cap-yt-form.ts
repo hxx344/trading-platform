@@ -188,14 +188,18 @@ export function buildCapYtHealthItems(
         ? '未导入'
         : '未启用';
 
-  const posTone: CapYtHealthTone = assetStatus.positionsStatus === 'unconfigured'
+  const posUnconfiguredHealthy = assetStatus.positionsStatus === 'unconfigured'
+    && posHealth.ok
+    && !posHealth.error
+    && !assetStatus.positionsError;
+  const posTone: CapYtHealthTone = posUnconfiguredHealthy
     ? 'muted'
     : posHealth.ok && !posHealth.error && assetStatus.positionsStatus === 'ok'
       ? 'ok'
       : (posHealth.error || assetStatus.positionsError || assetStatus.positionsStatus === 'unavailable')
         ? 'err'
         : 'warn';
-  const posValue = assetStatus.positionsStatus === 'unconfigured'
+  const posValue = posUnconfiguredHealthy
     ? '未配置'
     : posTone === 'ok'
       ? `正常 · ${fmtAge(posHealth.at, sourceNow)}`

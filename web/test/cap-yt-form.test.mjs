@@ -119,8 +119,25 @@ test('下一轮读取前 CAP 价格到期时，依赖旧价的估值和手动浮
   for (const key of ['expectedCapValueUsd', 'netPnlUsd', 'roiPct', 'hedgedNetPnlUsd']) assert.equal(expired.scenarios[0][key], null);
   assert.equal(expired.position.breakevenCapPriceUsd, 0.06);
   assert.deepEqual(expired.hedge.positions.map(row => row.unrealizedPnlUsd), [null, 10]);
+  assert.deepEqual(expired.hedge.positions.map(row => row.notionalUsd), [30, undefined]);
   assert.equal(expired.hedge.hedgedUnrealizedPnlUsd, null);
+  assert.equal(expired.hedge.lockedCapValueUsd, 100);
   assert.equal(snap.hedge.positions[0].unrealizedPnlUsd, 20);
+  // 手动单缺开仓均价时，价格过期后该单名义估值与汇总锁定价值均须清空
+  const missingEntry = capYtDisplayAt({
+    ...snap,
+    hedge: {
+      hedgedUnrealizedPnlUsd: 20,
+      lockedCapValueUsd: 50,
+      positions: [
+        { source: 'manual', qty: 100, entryPriceUsd: null, notionalUsd: 10, unrealizedPnlUsd: 20 },
+      ],
+    },
+  }, 181_001);
+  assert.equal(missingEntry.hedge.positions[0].notionalUsd, null);
+  assert.equal(missingEntry.hedge.positions[0].unrealizedPnlUsd, null);
+  assert.equal(missingEntry.hedge.hedgedUnrealizedPnlUsd, null);
+  assert.equal(missingEntry.hedge.lockedCapValueUsd, null);
   // 纯自动空单（不含手动单）的价格过期仍保留交易所自身浮盈亏
   const assetOnly = capYtDisplayAt({
     ...snap,
@@ -131,6 +148,7 @@ test('下一轮读取前 CAP 价格到期时，依赖旧价的估值和手动浮
     },
   }, 181_001);
   assert.equal(assetOnly.hedge.hedgedUnrealizedPnlUsd, 10);
+  assert.equal(assetOnly.hedge.lockedCapValueUsd, 20);
 });
 
 test('buildCapYtPlotData 处理空序列与双页签百万缩放', () => {
@@ -341,6 +359,45 @@ test('Cap YT 分区页签链接、数据源健康汇总与空单合计行纯函�
   assert.equal(errSum.tone, 'err');
   assert.equal(errSum.errorCount, 2);
   assert.match(errSum.label, /2 项异常/);
+
+  // unconfigured 自动持仓：健康时归 muted，过期/异常时透出 err，首轮同步前透出 warn（与页面降级口径一致）
+  const uncfgHealthy = buildCapYtHealthItems({
+    ...baseData,
+    assetStatus: { ...baseData.assetStatus, positionsStatus: 'unconfigured', positionsError: null },
+    sources: { ...baseData.sources, positions: { ok: true, at: now - 10_000, error: null } },
+  }, now);
+  const uncfgHealthyPos = uncfgHealthy.find(item => item.id === 'positions');
+  assert.equal(uncfgHealthyPos?.tone, 'muted');
+  assert.equal(uncfgHealthyPos?.value, '未配置');
+
+  const uncfgExpired = buildCapYtHealthItems({
+    ...baseData,
+    assetStatus: { ...baseData.assetStatus, positionsStatus: 'unconfigured', positionsError: null },
+    sources: { ...baseData.sources, positions: { ok: false, at: now - 120_000, error: '自动持仓时间异常或已过期' } },
+  }, now);
+  const uncfgExpiredPos = uncfgExpired.find(item => item.id === 'positions');
+  assert.equal(uncfgExpiredPos?.tone, 'err');
+  assert.equal(uncfgExpiredPos?.value, '自动持仓时间异常或已过期');
+  assert.equal(summarizeCapYtHealth(uncfgExpired, false).tone, 'err');
+
+  const uncfgBooting = buildCapYtHealthItems({
+    ...baseData,
+    assetStatus: { ...baseData.assetStatus, positionsStatus: 'unconfigured', positionsError: null },
+    sources: { ...baseData.sources, positions: { ok: false, at: null, error: null } },
+  }, now);
+  const uncfgBootingPos = uncfgBooting.find(item => item.id === 'positions');
+  assert.equal(uncfgBootingPos?.tone, 'warn');
+  assert.equal(uncfgBootingPos?.value, '等待同步');
+  const warnSum = summarizeCapYtHealth(uncfgBooting, false);
+  assert.equal(warnSum.tone, 'warn');
+  assert.equal(warnSum.warnCount, 1);
+  assert.match(warnSum.label, /同步中/);
+
+  // 全源健康但快照刷新失败时，摘要必须透出「刷新异常」
+  const snapFailedSum = summarizeCapYtHealth(okItems, true);
+  assert.equal(snapFailedSum.tone, 'err');
+  assert.equal(snapFailedSum.errorCount, 0);
+  assert.match(snapFailedSum.label, /刷新异常/);
 
   // 持仓来源不可靠或为空时不返回合计行
   const hedge = {

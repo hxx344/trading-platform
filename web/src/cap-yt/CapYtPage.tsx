@@ -6,8 +6,21 @@ import './cap-yt.css';
 import { ChevronDown, Plus, RefreshCw, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CAP_YT_CAMPAIGN } from '../../../src/cap-yt/contracts.ts';
+import type { CapYtAlertsView } from '../../../src/cap-yt/alerts.ts';
 import type { CapYtHistoryRange, CapYtHistoryView, CapYtRefreshResult, CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 import { api, ApiError } from '../api.ts';
+import {
+  CAP_YT_ALERTS_CONFIG_PATH,
+  CAP_YT_ALERTS_PATH,
+  CAP_YT_ALERTS_REFRESH_MS,
+  CAP_YT_ALERTS_TEST_PATH,
+  CAP_YT_ALERTS_WRITE_TIMEOUT_MS,
+  capYtAlertConfigToDraft,
+  capYtAlertDraftDirty,
+  capYtAlertDraftToConfig,
+  parseCapYtAlertsView,
+  type CapYtAlertDraft,
+} from './cap-yt-alerts-form.ts';
 import {
   buildCapYtHealthItems,
   buildCapYtPlotData,
@@ -67,7 +80,7 @@ import {
   type StoredHedgePlanDrafts,
 } from './cap-yt-hedge-plan.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
-import { CapYtAlertsPanel, type CapYtAlertEditorState } from './CapYtAlertsPanel.tsx';
+import { CapYtAlertsPanel, type CapYtAlertEditorState, type CapYtAlertNotice } from './CapYtAlertsPanel.tsx';
 import { CapYtHedgePlanPanel } from './CapYtHedgePlanPanel.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
@@ -105,9 +118,8 @@ function loadHedgePlanDrafts(): StoredHedgePlanDrafts {
   }
 }
 
-/** 按当前日增速率逐秒外推的 $CAP 数量（以浏览器收到快照的本地时刻为基准，避开服务器与浏览器时钟偏差）。 */
-function LiveCapQty({ value, perDay, receivedAt, digits }: { value: number | null; perDay: number | null | undefined; receivedAt: number; digits: number }) {
-  const now = useCoarseNow(1_000);
+/** 按当前日增速率逐秒外推的 $CAP 数量（复用父页 1s 粗时钟，以收到快照的本地时刻为基准，避开时钟偏差）。 */
+function LiveCapQty({ value, perDay, receivedAt, now, digits }: { value: number | null; perDay: number | null | undefined; receivedAt: number; now: number; digits: number }) {
   if (value === null) return <>{fmtCapQty(null, digits)}</>;
   const elapsed = Math.min(LIVE_ACCRUAL_MAX_MS, Math.max(0, now - receivedAt));
   const extra = typeof perDay === 'number' && perDay > 0 ? (perDay * elapsed) / 86_400_000 : 0;
@@ -149,6 +161,8 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   // 手动 CAP 对冲折叠抽屉、草稿与提交态
   const [hedgeFormOpen, setHedgeFormOpen] = useState(false);
   const [hedgeDraft, setHedgeDraft] = useState<ManualHedgeDraft>(EMPTY_MANUAL_HEDGE_DRAFT);
+  const editingHedgeIdRef = useRef<string | null>(null);
+  editingHedgeIdRef.current = hedgeDraft.id ?? null;
   const [savingHedge, setSavingHedge] = useState(false);
   const [deletingHedgeId, setDeletingHedgeId] = useState<string | null>(null);
   const [hedgeError, setHedgeError] = useState<string | null>(null);
@@ -156,9 +170,18 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   // 提升对冲测算草稿，确保 KPI #4、对冲页签徽标与对冲面板严格同源且切页不丢失输入
   const [hedgePlanDrafts, setHedgePlanDrafts] = useState<StoredHedgePlanDrafts>(loadHedgePlanDrafts);
 
-  // 提升告警面板 L089 编辑器草稿与 409 冲突状态，切离告警页签停轮询、切回保留未保存编辑
+  // 提升告警面板 L089 编辑器、并发写锁、代次控制与提示状态，切离告警页签停轮询、切回保留草稿与在途保存态
   const [alertsEditor, setAlertsEditor] = useState<CapYtAlertEditorState | null>(null);
   const [alertsStaleConflict, setAlertsStaleConflict] = useState(false);
+  const [alertsSaving, setAlertsSaving] = useState(false);
+  const [alertsReloading, setAlertsReloading] = useState(false);
+  const [alertsTesting, setAlertsTesting] = useState(false);
+  const [alertsNotice, setAlertsNotice] = useState<CapYtAlertNotice | null>(null);
+  const alertsSavingRef = useRef(false);
+  const alertsReloadingRef = useRef(false);
+  const alertsTestingRef = useRef(false);
+  const alertsOpSeqRef = useRef(0);
+  const alertsDirtyRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -197,6 +220,44 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     parse: parseCapYtHistory,
     onExpired,
   });
+
+  // 告警详情仅在「告警与配置」页签订阅轮询，切离即停；由父页托管以保证跨页签在途保存完成后可立即 commit 取消旧 GET（L089）
+  const alertsRes = useLiveResource<CapYtAlertsView>(CAP_YT_ALERTS_PATH, {
+    intervalMs: CAP_YT_ALERTS_REFRESH_MS,
+    timeoutMs: CAP_YT_READ_TIMEOUT_MS,
+    enabled: tab === 'alerts',
+    parse: parseCapYtAlertsView,
+    onExpired,
+  });
+
+  const alertsData = alertsRes.data;
+  const alertsDirty = alertsEditor !== null && capYtAlertDraftDirty(alertsEditor.draft, alertsEditor.baseConfig);
+  alertsDirtyRef.current = alertsDirty;
+
+  useEffect(() => {
+    if (!alertsData) return;
+    // 单调修订保护：绝不允许低版本迟到 GET 回滚已保存的高版本 editor
+    if (!alertsEditor) {
+      setAlertsEditor({
+        baseRevision: alertsData.revision,
+        baseConfig: alertsData.config,
+        draft: capYtAlertConfigToDraft(alertsData.config),
+      });
+      setAlertsStaleConflict(false);
+    } else if (
+      !alertsDirtyRef.current
+      && !alertsSavingRef.current
+      && !alertsReloadingRef.current
+      && alertsData.revision > alertsEditor.baseRevision
+    ) {
+      setAlertsEditor({
+        baseRevision: alertsData.revision,
+        baseConfig: alertsData.config,
+        draft: capYtAlertConfigToDraft(alertsData.config),
+      });
+      setAlertsStaleConflict(false);
+    }
+  }, [alertsData, alertsEditor]);
 
   const mounted = useRef(false);
   useEffect(() => {
@@ -272,7 +333,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         timeoutMs: 25_000,
         signal: ctrl.signal,
       });
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || !mounted.current) return;
       publish(res.snapshot);
       if (!res.refreshed) {
         const sec = Math.max(1, Math.ceil(res.cooldownRemainingMs / 1000));
@@ -282,7 +343,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         if (tab === 'market') void histRes.refresh();
       }
     } catch (error) {
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || !mounted.current) return;
       if (error instanceof ApiError && error.status === 401) {
         onExpired();
         return;
@@ -290,7 +351,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       setRefreshNote(error instanceof Error ? error.message : '手动刷新失败');
     } finally {
       if (refreshAbortRef.current === ctrl) refreshAbortRef.current = null;
-      setRefreshing(false);
+      if (mounted.current) setRefreshing(false);
     }
   }, [refreshing, publish, histRes, tab, onExpired]);
 
@@ -307,6 +368,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       const updated = await api<CapYtSnapshotView>(CAP_YT_COST_BASIS_PATH, {
         body: { walletId, costUsd: parsed.value },
       });
+      if (!mounted.current) return;
       publish(updated);
       setCostDrafts(prev => {
         const next = { ...prev };
@@ -314,13 +376,14 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         return next;
       });
     } catch (error) {
+      if (!mounted.current) return;
       if (error instanceof ApiError && error.status === 401) {
         onExpired();
         return;
       }
       setCostError(error instanceof Error ? error.message : '保存投入成本失败');
     } finally {
-      setSavingWalletId(null);
+      if (mounted.current) setSavingWalletId(null);
     }
   }, [costDrafts, publish, onExpired]);
 
@@ -337,17 +400,19 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       const updated = await api<CapYtSnapshotView>(CAP_YT_HEDGE_SAVE_PATH, {
         body: parsed.body,
       });
+      if (!mounted.current) return;
       publish(updated);
       setHedgeDraft(EMPTY_MANUAL_HEDGE_DRAFT);
       setHedgeFormOpen(false);
     } catch (error) {
+      if (!mounted.current) return;
       if (error instanceof ApiError && error.status === 401) {
         onExpired();
         return;
       }
       setHedgeError(error instanceof Error ? error.message : '保存手动对冲失败');
     } finally {
-      setSavingHedge(false);
+      if (mounted.current) setSavingHedge(false);
     }
   }, [hedgeDraft, publish, onExpired]);
 
@@ -358,24 +423,133 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       const updated = await api<CapYtSnapshotView>(CAP_YT_HEDGE_DELETE_PATH, {
         body: { id },
       });
+      if (!mounted.current) return;
       publish(updated);
-      setHedgeDraft(prev => {
-        if (prev.id === id) {
-          setHedgeFormOpen(false);
-          return EMPTY_MANUAL_HEDGE_DRAFT;
-        }
-        return prev;
-      });
+      if (editingHedgeIdRef.current === id) {
+        setHedgeDraft(EMPTY_MANUAL_HEDGE_DRAFT);
+        setHedgeFormOpen(false);
+      }
     } catch (error) {
+      if (!mounted.current) return;
       if (error instanceof ApiError && error.status === 401) {
         onExpired();
         return;
       }
       setHedgeError(error instanceof Error ? error.message : '删除手动对冲失败');
     } finally {
-      setDeletingHedgeId(null);
+      if (mounted.current) setDeletingHedgeId(null);
     }
   }, [publish, onExpired]);
+
+  const handleAlertsDraftChange = useCallback((next: CapYtAlertDraft) => {
+    if (alertsSavingRef.current || alertsReloadingRef.current) return;
+    setAlertsEditor(prev => (prev ? { ...prev, draft: next } : prev));
+  }, []);
+
+  const handleAlertsRevert = useCallback(() => {
+    if (alertsSavingRef.current || alertsReloadingRef.current) return;
+    setAlertsEditor(prev => (prev ? { ...prev, draft: capYtAlertConfigToDraft(prev.baseConfig) } : prev));
+    setAlertsNotice(null);
+  }, []);
+
+  const handleAlertsSave = useCallback(async () => {
+    if (!alertsEditor || !alertsData || alertsSavingRef.current || alertsReloadingRef.current) return;
+    const parsed = capYtAlertDraftToConfig(alertsEditor.draft);
+    if ('error' in parsed) {
+      setAlertsNotice({ tone: 'error', text: parsed.error });
+      return;
+    }
+    const seq = ++alertsOpSeqRef.current;
+    alertsSavingRef.current = true;
+    setAlertsSaving(true);
+    setAlertsNotice(null);
+    setAlertsStaleConflict(false);
+    try {
+      const updated = await api<CapYtAlertsView>(CAP_YT_ALERTS_CONFIG_PATH, {
+        body: { expectedRevision: alertsEditor.baseRevision, config: parsed.config },
+        timeoutMs: CAP_YT_ALERTS_WRITE_TIMEOUT_MS,
+      });
+      if (seq !== alertsOpSeqRef.current) return;
+      // 无论当前是否停留在告警页签都立即 commit，若已切回则中止在途旧 GET（L089）
+      alertsRes.commit(updated);
+      if (!mounted.current) return;
+      setAlertsEditor({
+        baseRevision: updated.revision,
+        baseConfig: updated.config,
+        draft: capYtAlertConfigToDraft(updated.config),
+      });
+      setAlertsStaleConflict(false);
+      setAlertsNotice({
+        tone: 'info',
+        text: updated.config.enabled ? '已保存并启用飞书告警（每 30 秒自动巡检）。' : '已保存告警配置（未启用）。',
+      });
+      void snapRes.refresh();
+    } catch (error) {
+      if (!mounted.current) return;
+      if (error instanceof ApiError && error.status === 401) onExpired();
+      if (seq !== alertsOpSeqRef.current) return;
+      if (error instanceof ApiError && error.status === 409) setAlertsStaleConflict(true);
+      setAlertsNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
+    } finally {
+      if (seq === alertsOpSeqRef.current) {
+        alertsSavingRef.current = false;
+        if (mounted.current) setAlertsSaving(false);
+      }
+    }
+  }, [alertsEditor, alertsData, alertsRes, snapRes, onExpired]);
+
+  const handleAlertsReload = useCallback(async () => {
+    if (alertsReloadingRef.current || alertsSavingRef.current) return;
+    const seq = ++alertsOpSeqRef.current;
+    alertsReloadingRef.current = true;
+    setAlertsReloading(true);
+    setAlertsNotice(null);
+    try {
+      const latest = await api<CapYtAlertsView>(CAP_YT_ALERTS_PATH, { timeoutMs: CAP_YT_READ_TIMEOUT_MS });
+      if (seq !== alertsOpSeqRef.current) return;
+      alertsRes.commit(latest);
+      if (!mounted.current) return;
+      setAlertsEditor({
+        baseRevision: latest.revision,
+        baseConfig: latest.config,
+        draft: capYtAlertConfigToDraft(latest.config),
+      });
+      setAlertsStaleConflict(false);
+      setAlertsNotice({ tone: 'info', text: '已载入最新告警设置。' });
+    } catch (error) {
+      if (!mounted.current) return;
+      if (error instanceof ApiError && error.status === 401) onExpired();
+      if (seq !== alertsOpSeqRef.current) return;
+      setAlertsNotice({ tone: 'error', text: `载入最新设置失败：${error instanceof Error ? error.message : String(error)}` });
+    } finally {
+      if (seq === alertsOpSeqRef.current) {
+        alertsReloadingRef.current = false;
+        if (mounted.current) setAlertsReloading(false);
+      }
+    }
+  }, [alertsRes, onExpired]);
+
+  const handleAlertsTest = useCallback(async () => {
+    if (alertsTestingRef.current) return;
+    alertsTestingRef.current = true;
+    setAlertsTesting(true);
+    setAlertsNotice(null);
+    try {
+      const reply = await api<{ ok: true; robot: string; sentAt: number }>(CAP_YT_ALERTS_TEST_PATH, {
+        body: {},
+        timeoutMs: CAP_YT_ALERTS_WRITE_TIMEOUT_MS,
+      });
+      if (!mounted.current) return;
+      setAlertsNotice({ tone: 'info', text: `已发送测试卡片到「${reply.robot}」（${fmtDateTime(reply.sentAt)}）。` });
+    } catch (error) {
+      if (!mounted.current) return;
+      if (error instanceof ApiError && error.status === 401) onExpired();
+      setAlertsNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
+    } finally {
+      alertsTestingRef.current = false;
+      if (mounted.current) setAlertsTesting(false);
+    }
+  }, [onExpired]);
 
   if (!data) {
     if (snapRes.status === 'error' || snapRes.status === 'offline') {
@@ -592,7 +766,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           {accrualPct !== null ? <span className="capyt-badge info num">进度 {fmtPct(accrualPct, 1)}</span> : null}
         </div>
         <strong className="capyt-kpi-val num">
-          <LiveCapQty value={position.accruedCap} perDay={position.liveAccrualCapPerDay} receivedAt={receivedAt} digits={1} /> CAP
+          <LiveCapQty value={position.accruedCap} perDay={position.liveAccrualCapPerDay} receivedAt={receivedAt} now={now} digits={1} /> CAP
         </strong>
         <div className="capyt-kpi-sub">
           <span>预期总 {fmtCapQty(position.expectedTotalCap, 0)} CAP · 现价估值 {fmtUsd(position.accruedCap !== null && market.capPriceUsd !== null ? position.accruedCap * market.capPriceUsd : null)}</span>
@@ -845,12 +1019,15 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
               className="button secondary xs"
               disabled={storage.degraded}
               aria-expanded={hedgeFormOpen}
+              aria-controls="capyt-hedge-form"
               onClick={() => {
                 setHedgeError(null);
-                setHedgeFormOpen(prev => {
-                  if (prev) setHedgeDraft(EMPTY_MANUAL_HEDGE_DRAFT);
-                  return !prev;
-                });
+                if (hedgeFormOpen) {
+                  setHedgeFormOpen(false);
+                  setHedgeDraft(EMPTY_MANUAL_HEDGE_DRAFT);
+                } else {
+                  setHedgeFormOpen(true);
+                }
               }}
             >
               {hedgeFormOpen ? <X size={13} aria-hidden="true" /> : <Plus size={13} aria-hidden="true" />}
@@ -862,7 +1039,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           {hedgeError ? <p className="capyt-note err">{hedgeError}</p> : null}
 
           {hedgeFormOpen ? (
-            <form className="capyt-hedge-form" onSubmit={handleSaveHedge} aria-label="添加或编辑手动对冲单">
+            <form id="capyt-hedge-form" className="capyt-hedge-form" onSubmit={handleSaveHedge} aria-label="添加或编辑手动对冲单">
               <div className="capyt-form-grid">
                 <label className="capyt-field">
                   <span>交易所</span>
@@ -1128,9 +1305,11 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
             {CAP_YT_CHART_TABS.map(item => (
               <button
                 key={item.id}
+                id={`capyt-chart-tab-${item.id}`}
                 type="button"
                 role="tab"
                 aria-selected={chartTab === item.id}
+                aria-controls="capyt-chart-tabpanel"
                 className={`capyt-seg-btn${chartTab === item.id ? ' active' : ''}`}
                 onClick={() => setChartTab(item.id)}
               >
@@ -1152,7 +1331,12 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
             ))}
           </div>
         </div>
-        <div className="capyt-chart-box">
+        <div
+          id="capyt-chart-tabpanel"
+          role="tabpanel"
+          aria-labelledby={`capyt-chart-tab-${chartTab}`}
+          className="capyt-chart-box"
+        >
           {!history && histRes.status === 'loading' ? (
             <TableEmpty>正在加载全网历史序列…</TableEmpty>
           ) : plot && plot.hasData ? (
@@ -1232,13 +1416,19 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     {/* 页签 4：告警与配置（#/cap-yt/alerts） */}
     {tab === 'alerts' ? <>
       <CapYtAlertsPanel
+        alerts={alertsRes}
         summary={alertsSummary}
         editor={alertsEditor}
         staleConflict={alertsStaleConflict}
-        onEditorChange={setAlertsEditor}
-        onStaleConflictChange={setAlertsStaleConflict}
-        onExpired={onExpired}
-        onSaved={() => { void snapRes.refresh(); }}
+        saving={alertsSaving}
+        reloading={alertsReloading}
+        testing={alertsTesting}
+        notice={alertsNotice}
+        onDraftChange={handleAlertsDraftChange}
+        onRevert={handleAlertsRevert}
+        onSave={() => { void handleAlertsSave(); }}
+        onReload={() => { void handleAlertsReload(); }}
+        onSendTest={() => { void handleAlertsTest(); }}
       />
 
       <section className="panel capyt-panel" aria-label="数据源健康明细">

@@ -37,6 +37,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
   let block = 22_000_100;
   let alertsPollCount = 0;
   let historyPollCount = 0;
+  let activeFeed;
   const sentTests = [];
   const site = await serve(t, async h => {
     const feed = createCapYtFeed({
@@ -232,6 +233,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
       }),
     });
     await feed.refreshNow();
+    activeFeed = feed;
     t.after(() => feed.close());
     return {
       moduleHttp: registerModuleHttp([capYtHttp({
@@ -265,6 +267,13 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
     page, site, consoleErrors, failedUrls, sentTests,
     getAlertsPollCount: () => alertsPollCount,
     getHistoryPollCount: () => historyPollCount,
+    bumpAlertsOnServer(impliedApyHighPct) {
+      const current = activeFeed.alertsView();
+      return activeFeed.saveAlerts({
+        expectedRevision: current.revision,
+        config: { ...current.config, impliedApyHighPct },
+      });
+    },
     async refreshWith(mode) {
       sourceMode = mode;
       clock += 30_000;
@@ -275,7 +284,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
 
 describe('cap-yt browser', { concurrency: 2 }, () => {
   test('桌面 1280×800：4 分区路由、双进度条、健康抽屉、成本编辑、对冲方案与空单、告警 L089 与 R3 时效保护', async t => {
-    const { page, site, consoleErrors, failedUrls, sentTests, getAlertsPollCount, getHistoryPollCount, refreshWith } = await startCapYtPage(t, viewport);
+    const { page, site, consoleErrors, failedUrls, sentTests, getAlertsPollCount, getHistoryPollCount, bumpAlertsOnServer, refreshWith } = await startCapYtPage(t, viewport);
 
     // 1) 首屏「仓位与收益」持久框架 + 市场速览 + 情景矩阵 + 钱包仓位
     const bodyText = await page.evaluate(() => document.body.innerText);
@@ -466,6 +475,93 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '18.8', '切走切回不得丢失未保存告警草稿');
     await alertsPanel.getByRole('button', { name: '撤销修改' }).click();
     assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '17.5');
+
+    // 验证 L089 失败路径 A/B：POST 在途切离再切回仍保持保存锁定，且迟到旧版 GET（revision=1）不得回滚新保存的 revision=2
+    const alertsPostHeld = Promise.withResolvers();
+    const alertsPostRelease = Promise.withResolvers();
+    const staleGetHeld = Promise.withResolvers();
+    const staleGetRelease = Promise.withResolvers();
+    await page.route('**/api/cap-yt/alerts/config', async route => {
+      const response = await route.fetch();
+      alertsPostHeld.resolve();
+      await alertsPostRelease.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await alertsPanel.getByLabel(/Implied APY 上限/).fill('18.2');
+    await alertsPanel.getByRole('button', { name: '保存告警设置' }).click();
+    try {
+      await alertsPostHeld.promise;
+      await subNav.getByRole('link', { name: '仓位与收益' }).click();
+      assert.equal(await page.evaluate(() => location.hash), '#/cap-yt');
+      await page.route('**/api/cap-yt/alerts', async route => {
+        const response = await route.fetch();
+        const body = await response.json();
+        staleGetHeld.resolve();
+        await staleGetRelease.promise;
+        try {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ...body,
+              revision: 1,
+              config: { ...body.config, impliedApyHighPct: 17.5 },
+            }),
+          });
+        } catch {
+          // 若 POST 成功后 commit 中止了在途 GET，route.fulfill 抛错属预期中止
+        }
+      }, { times: 1 });
+      await subNav.getByRole('link', { name: /告警与配置/ }).click();
+      await staleGetHeld.promise;
+      // 切离再切回期间，保存锁仍生效：输入框禁用、按钮保持「保存中…」
+      assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).isDisabled(), true, 'POST 在途切回后输入框必须保持禁用');
+      await alertsPanel.getByRole('button', { name: '保存中…' }).waitFor();
+    } finally {
+      alertsPostRelease.resolve();
+    }
+    await alertsPanel.getByText(/已保存并启用飞书告警/).waitFor();
+    staleGetRelease.resolve();
+    assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '18.2', '在途旧 GET 被中止后表单必须停在 revision=2');
+    assert.equal(await alertsPanel.getByRole('button', { name: '保存告警设置' }).isDisabled(), true);
+
+    // 额外验证单调版本保护：即便离页重进拿到迟到低版本 GET（revision=1 < baseRevision=2），也绝不回滚或误报冲突
+    await subNav.getByRole('link', { name: '仓位与收益' }).click();
+    let staleGetServed = false;
+    await page.route('**/api/cap-yt/alerts', async route => {
+      const response = await route.fetch();
+      const body = await response.json();
+      staleGetServed = true;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ...body,
+          revision: 1,
+          config: { ...body.config, impliedApyHighPct: 17.5 },
+        }),
+      });
+    }, { times: 1 });
+    await subNav.getByRole('link', { name: /告警与配置/ }).click();
+    await alertsPanel.getByText('暂无触发记录').waitFor();
+    assert.equal(staleGetServed, true);
+    assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '18.2', '低版本 GET 不得回滚已保存的高版本配置');
+    assert.equal(await alertsPanel.getByText(/告警配置已在别处更新/).count(), 0, '低版本 GET 不得误报远端已更新');
+
+    // 验证 409 乐观锁冲突跨页签保留 + 载入最新设置恢复
+    bumpAlertsOnServer(16.5);
+    await alertsPanel.getByLabel(/Implied APY 上限/).fill('19.1');
+    await alertsPanel.getByRole('button', { name: '保存告警设置' }).click();
+    await alertsPanel.getByText(/告警配置已在别处更新，请先载入最新设置再保存/).waitFor();
+    await subNav.getByRole('link', { name: '仓位与收益' }).click();
+    await subNav.getByRole('link', { name: /告警与配置/ }).click();
+    await alertsPanel.getByText(/告警配置已在别处更新，请先载入最新设置再保存/).waitFor();
+    assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '19.1', '409 冲突切走切回仍应保留未保存草稿');
+    await alertsPanel.getByRole('button', { name: '载入最新设置' }).click();
+    await alertsPanel.getByText('已载入最新告警设置。').waitFor();
+    assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '16.5');
+    assert.equal(await alertsPanel.getByText(/告警配置已在别处更新/).count(), 0);
+
     await page.getByRole('region', { name: '主网合约与活动口径说明' }).getByText(CAP_YT_CONTRACTS.market).waitFor();
     await assertCleanLayout(page, '桌面 alerts');
 
@@ -514,16 +610,20 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await alertsPanel.getByText('近 5 分钟净买暂不可用').waitFor();
     await alertsPanel.getByText(/PT 买入扫描.*测试扫描中断/).waitFor();
 
-    // 6) 窄屏 390×844 逐页签抽检零水平溢出、零内联 style
+    // 6) 窄屏 390×844 逐页签抽检零水平溢出、零内联 style（每页签均等待实际异步内容就绪后再检测）
     await page.setViewportSize(mobile);
-    for (const [hash, label] of [
-      ['#/cap-yt', '390px overview'],
-      ['#/cap-yt/hedge', '390px hedge'],
-      ['#/cap-yt/market', '390px market'],
-      ['#/cap-yt/alerts', '390px alerts'],
+    for (const [hash, label, ready] of [
+      ['#/cap-yt', '390px overview', () => page.locator('.capyt-pulse-strip').waitFor()],
+      ['#/cap-yt/hedge', '390px hedge', () => page.getByRole('table', { name: '日期对冲节奏表' }).waitFor()],
+      ['#/cap-yt/market', '390px market', () => page.locator('.capyt-chart-box svg').waitFor()],
+      ['#/cap-yt/alerts', '390px alerts', async () => {
+        await page.locator('.capyt-alert-groups').waitFor();
+        await alertsPanel.getByText('暂无触发记录').waitFor();
+      }],
     ]) {
       await page.goto(site.origin + '/' + hash);
       await page.getByRole('heading', { name: 'Cap Pendle YT-stcUSD' }).waitFor();
+      await ready();
       await assertCleanLayout(page, label);
     }
 
@@ -531,8 +631,18 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.goto(site.origin + '/#/cap-yt/unknown');
     await page.waitForFunction(() => !document.querySelector('.capyt-page'));
 
-    assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `非外壳可选接口零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
-    assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
+    const expected409s = failedUrls.filter(u => u === '409 /api/cap-yt/alerts/config');
+    assert.equal(expected409s.length, 1, `应恰好触发 1 次预期 409 乐观锁冲突（failedUrls=${JSON.stringify(failedUrls)}）`);
+    assert.deepEqual(
+      failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u) && u !== '409 /api/cap-yt/alerts/config'),
+      [],
+      `非预期 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`,
+    );
+    assert.deepEqual(
+      consoleErrors.filter(m => !m.includes('status of 404') && !m.includes('status of 409')),
+      [],
+      `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`,
+    );
   });
 
   test('移动端 390×844 与空地址引导态：无水平溢出且空钱包不展示对冲建议', async t => {

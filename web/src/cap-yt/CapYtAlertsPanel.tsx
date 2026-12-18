@@ -1,33 +1,23 @@
 // Cap YT 飞书监控与告警直展面板（挂载在 #/cap-yt/alerts，docs/cap-yt.md）。
-// 遵循 L089：编辑器草稿与 baseRevision 乐观锁托管在父页，切离本页签即停 15s 轮询，切回保留未保存编辑；零内联样式，严格 CSP。
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+// 遵循 L089：轮询订阅（enabled: tab === 'alerts'）、写操作并发锁、编辑器草稿与 baseRevision 乐观锁均托管在父页，切离即停轮询、切回保留编辑与在途保存态；零内联样式，严格 CSP。
 import {
   countActiveCapYtAlertRules,
   type CapYtAlertConfig,
   type CapYtAlertsView,
 } from '../../../src/cap-yt/alerts.ts';
 import type { CapYtAlertsSummary } from '../../../src/cap-yt/model.ts';
-import { api, ApiError } from '../api.ts';
 import {
-  CAP_YT_ALERTS_CONFIG_PATH,
-  CAP_YT_ALERTS_PATH,
-  CAP_YT_ALERTS_REFRESH_MS,
-  CAP_YT_ALERTS_TEST_PATH,
-  CAP_YT_ALERTS_WRITE_TIMEOUT_MS,
-  capYtAlertConfigToDraft,
   capYtAlertDeliveredLabel,
   capYtAlertDeliveredTone,
   capYtAlertDraftDirty,
-  capYtAlertDraftToConfig,
   capYtAlertKindLabel,
   capYtAlertSeverityLabel,
   capYtAlertSeverityTone,
-  parseCapYtAlertsView,
   type CapYtAlertDraft,
 } from './cap-yt-alerts-form.ts';
-import { CAP_YT_READ_TIMEOUT_MS, fmtCompactNum, fmtDateTime } from './cap-yt-form.ts';
+import { fmtCompactNum, fmtDateTime } from './cap-yt-form.ts';
 import { TableEmpty } from '../StateViews.tsx';
-import { useLiveResource } from '../use-live-resource.ts';
+import type { LiveResource } from '../use-live-resource.ts';
 
 export interface CapYtAlertEditorState {
   baseRevision: number;
@@ -35,14 +25,25 @@ export interface CapYtAlertEditorState {
   draft: CapYtAlertDraft;
 }
 
+export interface CapYtAlertNotice {
+  tone: 'info' | 'error';
+  text: string;
+}
+
 interface Props {
+  alerts: Pick<LiveResource<CapYtAlertsView>, 'data' | 'error' | 'status'>;
   summary?: CapYtAlertsSummary;
   editor: CapYtAlertEditorState | null;
   staleConflict: boolean;
-  onEditorChange: Dispatch<SetStateAction<CapYtAlertEditorState | null>>;
-  onStaleConflictChange: Dispatch<SetStateAction<boolean>>;
-  onExpired: () => void;
-  onSaved: () => void;
+  saving: boolean;
+  reloading: boolean;
+  testing: boolean;
+  notice: CapYtAlertNotice | null;
+  onDraftChange: (next: CapYtAlertDraft) => void;
+  onRevert: () => void;
+  onSave: () => void;
+  onReload: () => void;
+  onSendTest: () => void;
 }
 
 function fmtAlertMetric(kind: CapYtAlertsView['history'][number]['kind'], value: number | null): string {
@@ -57,133 +58,24 @@ function fmtAlertMetric(kind: CapYtAlertsView['history'][number]['kind'], value:
 }
 
 export function CapYtAlertsPanel({
+  alerts,
   summary,
   editor,
   staleConflict,
-  onEditorChange,
-  onStaleConflictChange,
-  onExpired,
-  onSaved,
+  saving,
+  reloading,
+  testing,
+  notice,
+  onDraftChange,
+  onRevert,
+  onSave,
+  onReload,
+  onSendTest,
 }: Props) {
-  const alerts = useLiveResource<CapYtAlertsView>(CAP_YT_ALERTS_PATH, {
-    intervalMs: CAP_YT_ALERTS_REFRESH_MS,
-    timeoutMs: CAP_YT_READ_TIMEOUT_MS,
-    enabled: true,
-    parse: parseCapYtAlertsView,
-    onExpired,
-  });
-
-  const [saving, setSaving] = useState(false);
-  const [reloading, setReloading] = useState(false);
-  const [testing, setTesting] = useState(false);
-  const [notice, setNotice] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
-  const savingRef = useRef(false);
-  savingRef.current = saving;
-  const mountedRef = useRef(false);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
-
   const data = alerts.data;
   const dirty = editor !== null && capYtAlertDraftDirty(editor.draft, editor.baseConfig);
-  const dirtyRef = useRef(false);
-  dirtyRef.current = dirty;
-  const remoteChanged = Boolean(editor && data && data.revision !== editor.baseRevision);
-
-  useEffect(() => {
-    if (!data) return;
-    if (!editor || (!dirtyRef.current && !savingRef.current && editor.baseRevision !== data.revision)) {
-      onEditorChange({ baseRevision: data.revision, baseConfig: data.config, draft: capYtAlertConfigToDraft(data.config) });
-      onStaleConflictChange(false);
-    }
-  }, [data, editor, onEditorChange, onStaleConflictChange]);
-
-  const setDraft = (next: CapYtAlertDraft) => {
-    onEditorChange(prev => (prev ? { ...prev, draft: next } : prev));
-  };
-
-  async function save() {
-    if (!editor || !data || savingRef.current) return;
-    const parsed = capYtAlertDraftToConfig(editor.draft);
-    if ('error' in parsed) {
-      setNotice({ tone: 'error', text: parsed.error });
-      return;
-    }
-    savingRef.current = true;
-    setSaving(true);
-    setNotice(null);
-    onStaleConflictChange(false);
-    try {
-      const updated = await api<CapYtAlertsView>(CAP_YT_ALERTS_CONFIG_PATH, {
-        body: { expectedRevision: editor.baseRevision, config: parsed.config },
-        timeoutMs: CAP_YT_ALERTS_WRITE_TIMEOUT_MS,
-      });
-      onEditorChange({ baseRevision: updated.revision, baseConfig: updated.config, draft: capYtAlertConfigToDraft(updated.config) });
-      onStaleConflictChange(false);
-      if (mountedRef.current) {
-        alerts.commit(updated);
-        setNotice({
-          tone: 'info',
-          text: updated.config.enabled ? '已保存并启用飞书告警（每 30 秒自动巡检）。' : '已保存告警配置（未启用）。',
-        });
-      }
-      onSaved();
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onExpired();
-      if (error instanceof ApiError && error.status === 409) onStaleConflictChange(true);
-      if (mountedRef.current) {
-        setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
-      }
-    } finally {
-      savingRef.current = false;
-      if (mountedRef.current) setSaving(false);
-    }
-  }
-
-  async function reloadLatest() {
-    if (reloading || savingRef.current) return;
-    setReloading(true);
-    setNotice(null);
-    try {
-      const latest = await api<CapYtAlertsView>(CAP_YT_ALERTS_PATH, { timeoutMs: CAP_YT_READ_TIMEOUT_MS });
-      onEditorChange({ baseRevision: latest.revision, baseConfig: latest.config, draft: capYtAlertConfigToDraft(latest.config) });
-      onStaleConflictChange(false);
-      if (mountedRef.current) {
-        alerts.commit(latest);
-        setNotice({ tone: 'info', text: '已载入最新告警设置。' });
-      }
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onExpired();
-      if (mountedRef.current) {
-        setNotice({ tone: 'error', text: `载入最新设置失败：${error instanceof Error ? error.message : String(error)}` });
-      }
-    } finally {
-      if (mountedRef.current) setReloading(false);
-    }
-  }
-
-  async function sendTest() {
-    if (testing) return;
-    setTesting(true);
-    setNotice(null);
-    try {
-      const reply = await api<{ ok: true; robot: string; sentAt: number }>(CAP_YT_ALERTS_TEST_PATH, {
-        body: {},
-        timeoutMs: CAP_YT_ALERTS_WRITE_TIMEOUT_MS,
-      });
-      if (mountedRef.current) {
-        setNotice({ tone: 'info', text: `已发送测试卡片到「${reply.robot}」（${fmtDateTime(reply.sentAt)}）。` });
-      }
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onExpired();
-      if (mountedRef.current) {
-        setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
-      }
-    } finally {
-      if (mountedRef.current) setTesting(false);
-    }
-  }
+  const remoteChanged = Boolean(editor && data && data.revision > editor.baseRevision);
+  const setDraft = onDraftChange;
 
   const effectiveEnabled = data ? data.config.enabled : (summary?.enabled ?? false);
   const effectiveScanOk = data
@@ -223,7 +115,7 @@ export function CapYtAlertsPanel({
         <p className="capyt-note err" role="status">告警配置已在别处更新，请先载入最新设置再保存。</p>
       ) : null}
 
-      {data && draft ? <>
+      {draft ? <>
         <div className="capyt-alerts-toggles">
           <label className="capyt-check">
             <input
@@ -232,7 +124,7 @@ export function CapYtAlertsPanel({
               checked={draft.enabled}
               onChange={e => setDraft({ ...draft, enabled: e.target.checked })}
             />
-            <span>启用飞书告警{data.robotName ? `（推送到 ${data.robotName}）` : ''}</span>
+            <span>启用飞书告警{data?.robotName ? `（推送到 ${data.robotName}）` : ''}</span>
           </label>
           <label className="capyt-check">
             <input
@@ -254,7 +146,7 @@ export function CapYtAlertsPanel({
           </label>
         </div>
 
-        {data.scan.ptActive || data.scan.morphoCreateActive ? (
+        {data && (data.scan.ptActive || data.scan.morphoCreateActive) ? (
           <div className="capyt-pills" role="status" aria-label="链上事件扫描状态">
             {data.scan.ptActive ? <>
               <span className={`capyt-pill ${data.scan.ptOk ? 'ok' : 'err'}`} title={data.scan.ptError ?? undefined}>
@@ -404,31 +296,27 @@ export function CapYtAlertsPanel({
         </div>
 
         <div className="capyt-alerts-actions">
-          <button type="button" className="button primary sm" disabled={disableSave} onClick={() => void save()}>
+          <button type="button" className="button primary sm" disabled={disableSave} onClick={onSave}>
             {saving ? '保存中…' : '保存告警设置'}
           </button>
           <button
             type="button"
             className="button secondary sm"
             disabled={!dirty || saving || reloading}
-            onClick={() => {
-              if (!editor) return;
-              onEditorChange({ ...editor, draft: capYtAlertConfigToDraft(editor.baseConfig) });
-              setNotice(null);
-            }}
+            onClick={onRevert}
           >
             撤销修改
           </button>
           {remoteChanged || staleConflict ? (
-            <button type="button" className="button secondary sm" disabled={reloading || saving} onClick={() => void reloadLatest()}>
+            <button type="button" className="button secondary sm" disabled={reloading || saving} onClick={onReload}>
               {reloading ? '载入中…' : '载入最新设置'}
             </button>
           ) : null}
           <button
             type="button"
             className="button secondary sm"
-            disabled={testing || !data.robotAvailable}
-            onClick={() => void sendTest()}
+            disabled={testing || !data || !data.robotAvailable}
+            onClick={onSendTest}
           >
             {testing ? '发送中…' : '发送测试通知'}
           </button>
@@ -444,7 +332,9 @@ export function CapYtAlertsPanel({
             <span className="capyt-meta">最多保留 100 条 · 仅公开市场信息，不含个人地址或仓位</span>
           </div>
           <div className="capyt-table-wrap">
-            {data.history.length === 0 ? (
+            {!data ? (
+              <TableEmpty>{alerts.status === 'loading' ? '正在同步链上扫描状态与告警记录…' : '暂未读取到告警记录'}</TableEmpty>
+            ) : data.history.length === 0 ? (
               <TableEmpty>暂无触发记录</TableEmpty>
             ) : (
               <table className="data">

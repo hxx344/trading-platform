@@ -367,4 +367,10 @@ test('F-P2-3: validateKoruRebalanceConfigDraft 全字段边界/空串/NaN/非整
   for (const badCd of ['-1', '86401', 'NaN', '10.5', '60s']) {
     assert.equal(validateAutoRuleDraft({ ...baseRule, sliceCooldownSeconds: badCd }, ruleOpts).ok, false, `cooldown=${badCd}`);
   }
+
+  // P1-4: maxSingleNotionalUsd 下调后，停用（enabled: false）既有高额自动规则放行，启用仍拦截
+  const highRule = { ...baseRule, sliceNotionalUsd: '1500', maxTotalNotionalUsd: '3000' };
+  const loweredOpts = { maxSingleNotionalUsd: 500, unverifiedExemption: false };
+  assert.equal(validateAutoRuleDraft({ ...highRule, enabled: true }, loweredOpts).ok, false);
+  assert.equal(validateAutoRuleDraft({ ...highRule, enabled: false }, loweredOpts).ok, true);
 });

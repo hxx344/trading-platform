@@ -67,6 +67,14 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
   const [ruleDraft, setRuleDraft] = useState<AutoRuleDraft>(() => autoRuleToDraft(null, '', undefined));
   const [ruleDirty, setRuleDirty] = useState(false);
   const lastRuleEventIdRef = useRef<string>('');
+  const ruleDraftSeqRef = useRef(0);
+  const selectedEventIdRef = useRef(selectedEventId);
+  selectedEventIdRef.current = selectedEventId;
+  const updateRuleDraft = useCallback((updater: (prev: AutoRuleDraft) => AutoRuleDraft) => {
+    ruleDraftSeqRef.current += 1;
+    setRuleDirty(true);
+    setRuleDraft(prev => updater(prev));
+  }, []);
 
   // Tab 3: Close Preview state
   const [closePreview, setClosePreview] = useState<LocalExDivPreview | null>(null);
@@ -156,12 +164,13 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
     setConfirmUnverified(false);
   }, [selectedEventId, selectedRow?.event.updatedAt, openNotional, openMode]);
 
-  // 自动规则表单仅在切换事件或未编辑状态下随服务端同步，不覆盖用户正在编辑的输入（FP2-2）
+  // 自动规则表单仅在切换事件或未编辑状态下随服务端同步，不覆盖用户正在编辑的输入（FP2-2 / P1-7）
   useEffect(() => {
     if (!selectedRow) return;
     const eventChanged = lastRuleEventIdRef.current !== selectedRow.event.id;
     if (eventChanged || !ruleDirty) {
       lastRuleEventIdRef.current = selectedRow.event.id;
+      ruleDraftSeqRef.current += 1;
       setRuleDraft(autoRuleToDraft(selectedRow.autoRule, selectedRow.event.id, state?.settings, selectedRow.entryTerms));
       setRuleDirty(false);
     }
@@ -169,11 +178,14 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
 
   const ruleTermsChanged = !!selectedRow && ruleDraft.expectedEntryTerms !== selectedRow.entryTerms;
 
-  // 平仓预览对应持仓不再为 open 时自动清空（FP1-2）
+  // 平仓预览在对应持仓不再为 open、持仓修订变化或模块设置修订变化时立即清空（FP1-2）
   useEffect(() => {
     if (!closePreview?.positionId || !state) return;
     const target = state.positions.find(p => p.id === closePreview.positionId);
-    if (!target || target.status !== 'open') {
+    const posRev = target?.revision ?? 0;
+    if (!target || target.status !== 'open'
+      || (closePreview.positionRevision !== undefined && posRev !== closePreview.positionRevision)
+      || (closePreview.settingsRevision !== undefined && state.settings.revision !== closePreview.settingsRevision)) {
       closePreviewSeqRef.current += 1;
       setClosePreview(null);
     }
@@ -375,6 +387,9 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
       setBanner({ tone: 'warning', text: checked.error });
       return;
     }
+    const eventIdAtStart = selectedEventId;
+    const expectedTermsAtStart = ruleDraft.expectedEntryTerms;
+    const seqAtSave = ruleDraftSeqRef.current;
     setBusySync('save-rule');
     setBanner(null);
     try {
@@ -388,9 +403,24 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
         { accepts: r => Boolean(r?.id) },
       );
       if (res.state === 'submitted') {
-        setRuleDraft(autoRuleToDraft(res.value, selectedEventId, state.settings, ruleDraft.expectedEntryTerms));
+        const curState = stateRef.current ?? state;
+        if (curState) {
+          commit({
+            ...curState,
+            events: curState.events.map(r => (r.event.id === eventIdAtStart
+              ? { ...r, autoRule: res.value, autoEntryNeedsReview: false }
+              : r)),
+          });
+        }
+        if (isAlive() && ruleDraftSeqRef.current === seqAtSave && selectedEventIdRef.current === eventIdAtStart) {
+          setRuleDraft(autoRuleToDraft(res.value, eventIdAtStart, (stateRef.current ?? state).settings, expectedTermsAtStart));
+          setRuleDirty(false);
+        }
+      } else if (res.state === 'recovered') {
+        if (isAlive() && ruleDraftSeqRef.current === seqAtSave && selectedEventIdRef.current === eventIdAtStart) {
+          setRuleDirty(false);
+        }
       }
-      setRuleDirty(false);
       await refresh();
       if (res.state === 'recovered') {
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实自动规则保存` });
@@ -406,11 +436,27 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
 
   const onDeleteAutoRule = async () => {
     if (busyRef.current || !selectedEventId) return;
+    const eventIdAtStart = selectedEventId;
+    const seqAtDelete = ruleDraftSeqRef.current;
     setBusySync('del-rule');
     setBanner(null);
     try {
-      await api(`/api/exdiv-arb/auto-rules/${selectedEventId}/delete`, { body: {} });
-      setRuleDirty(false);
+      await api(`/api/exdiv-arb/auto-rules/${eventIdAtStart}/delete`, { body: {} });
+      const curState = stateRef.current;
+      if (curState) {
+        commit({
+          ...curState,
+          events: curState.events.map(r => (r.event.id === eventIdAtStart
+            ? { ...r, autoRule: null, autoEntryNeedsReview: false }
+            : r)),
+        });
+      }
+      if (isAlive() && ruleDraftSeqRef.current === seqAtDelete && selectedEventIdRef.current === eventIdAtStart) {
+        const latestState = stateRef.current ?? curState;
+        const latestRow = latestState?.events.find(r => r.event.id === eventIdAtStart);
+        setRuleDraft(autoRuleToDraft(null, eventIdAtStart, latestState?.settings, latestRow?.entryTerms ?? ''));
+        setRuleDirty(false);
+      }
       await refresh();
       setBanner({ tone: 'info', text: '已移除该事件的自动规则' });
     } catch (err) {
@@ -430,7 +476,14 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
       const prv = await api<ExDivPreview>('/api/exdiv-arb/preview/close', { body: { positionId: pos.id } });
       if (seq !== closePreviewSeqRef.current || !isAlive()) return;
       const localNow = Date.now();
-      setClosePreview({ ...prv, localExpiresAt: localNow + Math.max(0, prv.expiresAt - prv.createdAt) });
+      const curState = stateRef.current;
+      const latestPos = curState?.positions.find(p => p.id === pos.id) ?? pos;
+      setClosePreview({
+        ...prv,
+        localExpiresAt: localNow + Math.max(0, prv.expiresAt - prv.createdAt),
+        positionRevision: latestPos.revision ?? 0,
+        settingsRevision: curState?.settings.revision ?? 0,
+      });
     } catch (err) {
       if (seq !== closePreviewSeqRef.current || !isAlive()) return;
       handleError(err, '生成平仓预览失败');
@@ -942,9 +995,8 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
     onPreviewOpen,
     onSubmitOpen,
     ruleDraft,
-    setRuleDraft,
+    updateRuleDraft,
     ruleDirty,
-    setRuleDirty,
     ruleTermsChanged,
     onSaveAutoRule,
     onDeleteAutoRule,

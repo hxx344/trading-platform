@@ -291,6 +291,10 @@ export interface ExDivJobLeg {
   feeUsd: number | null;
   status: ExDivLegStatus;
   error: string | null;
+  /** 查单连续确认「交易所查无此单」（Binance -2013 / HL unknownOid 且无任何成交证据）的次数（L039 有界收敛）。 */
+  notFoundChecks?: number;
+  /** 最近一次查无此单的时间戳（UTC ms）。 */
+  lastNotFoundAt?: number | null;
   updatedAt: number;
 }
 

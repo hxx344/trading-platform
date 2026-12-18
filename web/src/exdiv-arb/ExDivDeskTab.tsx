@@ -1,5 +1,4 @@
 import { ArrowLeftRight, CheckCircle2, SlidersHorizontal } from 'lucide-react';
-import type { Dispatch, SetStateAction } from 'react';
 import type { ExDivEventRowView } from '../../../src/exdiv-arb/types.ts';
 import {
   type AutoRuleDraft, formatBp, formatCutoffUtc8, formatFundingNet, formatUsd, PATH_LABELS,
@@ -78,9 +77,8 @@ export interface ExDivDeskTabProps {
   onSubmitOpen: () => void;
   onCancelOpenPreview: () => void;
   ruleDraft: AutoRuleDraft;
-  onRuleDraftChange: Dispatch<SetStateAction<AutoRuleDraft>>;
+  onUpdateRuleDraft: (updater: (prev: AutoRuleDraft) => AutoRuleDraft) => void;
   ruleDirty: boolean;
-  onRuleDirtyChange: (dirty: boolean) => void;
   ruleTermsChanged: boolean;
   onSaveAutoRule: () => void;
   onDeleteAutoRule: () => void;
@@ -93,12 +91,11 @@ export function ExDivDeskTab({
   openNotional, onOpenNotionalChange, openMode, onOpenModeChange,
   openBlocked, openPreview, confirmUnverified, onConfirmUnverifiedChange,
   onPreviewOpen, onSubmitOpen, onCancelOpenPreview,
-  ruleDraft, onRuleDraftChange, ruleDirty, onRuleDirtyChange, ruleTermsChanged,
+  ruleDraft, onUpdateRuleDraft, ruleDirty, ruleTermsChanged,
   onSaveAutoRule, onDeleteAutoRule, busy, pollBlocked,
 }: ExDivDeskTabProps) {
   const patchRule = (patch: Partial<AutoRuleDraft>) => {
-    onRuleDirtyChange(true);
-    onRuleDraftChange(d => ({ ...d, ...patch }));
+    onUpdateRuleDraft(d => ({ ...d, ...patch }));
   };
 
   return (
@@ -189,7 +186,7 @@ export function ExDivDeskTab({
             <Callout tone="warning">
               编辑期间事件已变化，请核对上方最新标的、时间与金额。
               <button type="button" className="button secondary exdiv-btn-sm"
-                onClick={() => onRuleDraftChange(d => ({ ...d, expectedEntryTerms: selectedRow.entryTerms, confirmUnverifiedExemption: false }))}>
+                onClick={() => onUpdateRuleDraft(d => ({ ...d, expectedEntryTerms: selectedRow.entryTerms, confirmUnverifiedExemption: false }))}>
                 已核对新条件
               </button>
             </Callout>

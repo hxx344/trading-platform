@@ -251,3 +251,19 @@
    - 验收：`pnpm check`、`pnpm build:web`、定向单测、替身后端无头浏览器 1280px / 390px 截图与零 CSP 报错验收，打功能基线提交（`R1_SHA`）。
 3. **阶段 3（独立审查与发布）**：
    - 按 [code-review.md](code-review.md) 启动独立只读高深度 R3 审查子代理核查 `origin/main..R1_SHA`，闭环全部 P0/P1/P2 后增量复审，记录落盘 `docs/reviews/<日期>-exdiv-arb.md`，推送 `main` 并按需走正式发布与 CI 核实。
+
+## R3 加固记录（2026-12 审计闭环，回滚版本 `v0.327.0`）
+
+- **用户可见行为**：
+  - 缺失或非法 Binance `stepSize`/`tickSize` 时预览与发单直接 fail-closed 报错（`503 missing_symbol_rule`），`floorStep`/`roundTick` 改用精确十进制并支持科学计数法（如 `1e-5`）；
+  - Binance 订单回报缺失或非法 `filledQuantity` 一律落 `uncertain`，不再误判为零成交撤单；
+  - KORU/EWY 实盘加多严格纳入平台 L205 名义配额仲裁（预览只读校验、确认原子预留并在 `finally` 释放、自动调仓映射 `blocked_l205`，减多 `reduceOnly` 豁免）；
+  - 下调 `maxSingleNotionalUsd` 后仍允许通过页面或全局急停停用既有高额自动规则（`enabled: false`）；
+  - `reconcilePosition` 对连续 ≥3 次确认查无（`-2013` / `unknownOid` 且零成交证据）且超过 120s 有效期的异常腿叠加实仓与零挂单核对实现有界收敛；`syncPositionFromRemote` 允许收口已终结或有界查无的 `attention` 任务并恢复 `open`；
+  - Hyperliquid API 钱包过期期间仍允许 `/info` 查单核对，活跃持仓期间允许同 `(address, master)` 轮换新 API 钱包；`reconcileOrder` 对 `unknownOid` 仍扫描成交历史捞回下界、对超 2000 条成交按有界时间窗口二分分页去重，并支持全部终态部分成交状态；
+  - 自动平仓对超 `min(sliceNotionalUsd, maxSingleNotionalUsd)` 的合并大仓按片分批平仓并保留防残余尘埃守卫，实盘 Leg 2 部分成交允许有界补单汇总；路径 B/C 开仓预览按首腿取整后的实际名义计算二腿；
+  - `stateView().positions` 合并 `listActivePositions()` 不受 100 条截断影响；KORU 自动调仓仅 `completed` 锁 `lastAutoNyDate`，`partial_capped`/`partial_stopped` 走 `lastBlockedCheck` 并支持调参后同日续调且对 `partial_stopped` 发 `exdiv-arb-fault` 告警；
+  - `saveSettings`、`saveKoruRebalanceConfig`、`saveAutoRule`、`dismissPosition` 业务写入与 `trade_requests` 回执置于同一 `store.transaction`；前端自动规则保存/删除补请求序号与即时 `commit()` 防止清脏后闪回旧值。
+- **影响面与改动文件**：`src/exdiv-arb/{types,executor,hl-xyz-client,accounts,market-feed,koru-monitor}.ts`、`web/src/exdiv-arb/{use-exdiv-arb.ts,exdiv-arb-form.ts,ExDivDeskTab.tsx,ExDivArbPage.tsx,ExDivKoruPanel.tsx,shared.tsx}`、`deploy/{install.sh,test-platform-systemd.sh}` 及对应单测。
+- **失败路径与回滚版本**：单腿/双腿未决、精度规则缺失、L205 配额超限、远端存在活动挂单、资金费率缺失或空目录均 fail-closed 拦截且零裸露重发；回滚基线为 `v0.327.0`（无 SQLite DDL 变更，新增 `notFoundChecks`/`lastNotFoundAt` 位于既有 `job_legs.json` 字段，完全向后兼容）。
+- **范围外事项**：不改动平台装配层（`cockpit-wiring.ts`/`l205-wiring.ts`/`feishu.ts`），不改变实盘策略盈利口径与手工审批边界。

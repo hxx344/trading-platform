@@ -421,9 +421,11 @@ export function validateAutoRuleDraft(
   if (!minYield.ok) return minYield;
   const maxNegFund = parseStrictFinite(draft.maxNegFundingBp, 0, 1_000, '最大负资金费容忍（bp）');
   if (!maxNegFund.ok) return maxNegFund;
-  const slice = parseStrictFinite(draft.sliceNotionalUsd, 10, opts.maxSingleNotionalUsd, '单批名义金额（USD）');
+  const maxSliceLimit = draft.enabled ? opts.maxSingleNotionalUsd : 200_000;
+  const maxTotalLimit = draft.enabled ? opts.maxSingleNotionalUsd * 10 : 2_000_000;
+  const slice = parseStrictFinite(draft.sliceNotionalUsd, 10, maxSliceLimit, '单批名义金额（USD）');
   if (!slice.ok) return slice;
-  const maxTotal = parseStrictFinite(draft.maxTotalNotionalUsd, slice.value, opts.maxSingleNotionalUsd * 10, '总目标名义金额（USD）');
+  const maxTotal = parseStrictFinite(draft.maxTotalNotionalUsd, slice.value, maxTotalLimit, '总目标名义金额（USD）');
   if (!maxTotal.ok) return maxTotal;
   const rawCooldown = draft.sliceCooldownSeconds === undefined ? '0' : draft.sliceCooldownSeconds;
   const cooldown = rawCooldown.trim() === ''

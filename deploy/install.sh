@@ -664,6 +664,8 @@ if [[ -n "$upgrade_from" ]] || { [[ -n "$version" ]] && in_legacy_update_unit; }
     validate_installed_release_dir "$page_current_root" '当前程序链接 current'
     [[ "$page_current_root" == "$page_recorded_root" ]] ||
       fail '部署记录与当前程序链接不一致，页面更新已停止。请核对部署后从命令行显式指定 --version 或 --package'
+  elif [[ -L "$APP_DIR/executor" || -L "$APP_DIR/control" || -L "$APP_DIR/market" || -L "$APP_DIR/dex" ]]; then
+    fail '已装拆分组件缺少部署记录 .deployment，页面更新已停止。请核对部署后从命令行显式指定 --version 或 --package'
   fi
   locked_version=''
   if [[ -f "$APP_DIR/current/VERSION" && ! -L "$APP_DIR/current/VERSION" ]]; then read -r locked_version _ <"$APP_DIR/current/VERSION" || true; fi

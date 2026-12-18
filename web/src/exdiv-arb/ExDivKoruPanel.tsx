@@ -95,7 +95,7 @@ function ExDivRebalancePreviewBox({
           >
             <CheckCircle2 size={14} aria-hidden="true" /> 确认提交 EWY 实盘调仓
           </button>
-          <button type="button" className="button secondary" onClick={onCancelRebalancePreview}>
+          <button type="button" className="button secondary" disabled={busyKey !== null} onClick={onCancelRebalancePreview}>
             放弃预览
           </button>
         </div>

@@ -46,7 +46,28 @@ export interface HlOrderResult {
   avgPrice: string | null;
   remoteOrderId: string | null;
   error: string | null;
+  /** 核单明确确认交易所查无此 cloid 且完整成交历史零匹配（供上层 L039 有界计数）。 */
+  notFound?: boolean;
 }
+
+const HL_TERMINAL_CANCEL_STATUSES = new Set([
+  'canceled',
+  'rejected',
+  'ioccancelrejected',
+  'badalopxrejected',
+  'margincanceled',
+  'reduceonlycanceled',
+  'mintradentlrejected',
+  'selftradecanceled',
+  'siblingfilledcanceled',
+  'delistedcanceled',
+  'liquidatedcanceled',
+  'scheduledcancel',
+  'openinterestcapcanceled',
+]);
+const HL_FILLS_PAGE_LIMIT = 2_000;
+const HL_FILLS_MAX_REQUESTS = 12;
+const HL_FILLS_WINDOW_MAX_MS = 3_600_000;
 
 export interface HlXyzPositionSummary {
   coin: string;
@@ -174,6 +195,9 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
   }
 
   async function placeIocOrder(params: HlOrderSubmitParams): Promise<HlOrderResult> {
+    if (params.signal.aborted) {
+      return { outcome: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: '委托发送前已取消' };
+    }
     if (now() >= params.key.validUntil) {
       return { outcome: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'Hyperliquid API 钱包授权已过期' };
     }
@@ -204,6 +228,9 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
     };
 
     try {
+      if (params.signal.aborted) {
+        return { outcome: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: '委托发送前已取消' };
+      }
       if (now() >= expiresAfter) {
         return { outcome: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: '已到开仓截止，未发送首腿' };
       }
@@ -229,6 +256,15 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'Hyperliquid 未返回子单状态' };
       }
       if (typeof first.error === 'string') {
+        if (first.filled != null || first.resting != null) {
+          return {
+            outcome: 'uncertain',
+            filledQty: '0',
+            avgPrice: null,
+            remoteOrderId: null,
+            error: `Hyperliquid 回执同时包含错误与成交/挂单字段：${sanitizeErrorText(first.error)}`,
+          };
+        }
         return { outcome: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: sanitizeErrorText(first.error) };
       }
       if (first.filled && typeof first.filled === 'object') {
@@ -240,14 +276,28 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         }
         const qty = units(String(filled.totalSz));
         const requested = units(sizeText);
-        const avgPrice = typeof filled.avgPx === 'string' && filled.avgPx ? filled.avgPx : null;
         if (qty <= 0n || qty > requested) {
           return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId, error: 'Hyperliquid 成交数量与委托不符' };
+        }
+        const rawAvgPx = typeof filled.avgPx === 'string'
+          ? filled.avgPx.trim()
+          : typeof filled.avgPx === 'number' && Number.isFinite(filled.avgPx)
+            ? String(filled.avgPx)
+            : '';
+        const avgPxNum = rawAvgPx ? Number(rawAvgPx) : NaN;
+        if (!Number.isFinite(avgPxNum) || !(avgPxNum > 0)) {
+          return {
+            outcome: 'uncertain',
+            filledQty: fromUnits(qty),
+            avgPrice: null,
+            remoteOrderId,
+            error: 'Hyperliquid 成交回执缺少有效成交均价',
+          };
         }
         return {
           outcome: qty === requested ? 'filled' : 'partial',
           filledQty: fromUnits(qty),
-          avgPrice,
+          avgPrice: rawAvgPx,
           remoteOrderId,
           error: null,
         };
@@ -275,6 +325,64 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
     }
   }
 
+  async function fetchFillsBounded(
+    user: string,
+    startTime: number,
+    endTime: number,
+    signal: AbortSignal,
+  ): Promise<{ complete: boolean; fills: Record<string, unknown>[] }> {
+    const queue: Array<[number, number]> = [[startTime, Math.max(startTime, endTime)]];
+    const dedup = new Map<string, Record<string, unknown>>();
+    const fallbackItems: Record<string, unknown>[] = [];
+    let requests = 0;
+    let complete = true;
+
+    const recordFill = (item: Record<string, unknown>, idx: number) => {
+      if (item.tid !== undefined && item.tid !== null && String(item.tid) !== '') {
+        dedup.set(`tid:${String(item.tid)}`, item);
+        return;
+      }
+      if (item.hash !== undefined || item.time !== undefined) {
+        const key = `k:${String(item.hash ?? '')}|${String(item.oid ?? '')}|${String(item.cloid ?? '')}|${String(item.time ?? '')}|${String(item.coin ?? '')}|${String(item.sz ?? '')}|${String(item.px ?? '')}`;
+        if (!dedup.has(key)) dedup.set(key, item);
+        return;
+      }
+      fallbackItems.push(item);
+      void idx;
+    };
+
+    while (queue.length > 0) {
+      const [s, e] = queue.shift()!;
+      if (requests >= HL_FILLS_MAX_REQUESTS) {
+        complete = false;
+        break;
+      }
+      requests += 1;
+      const raw = await info(
+        { type: 'userFillsByTime', user, startTime: s, endTime: e, aggregateByTime: false },
+        signal,
+      );
+      if (!Array.isArray(raw)) {
+        return { complete: false, fills: [] };
+      }
+      const rows = raw as Record<string, unknown>[];
+      if (rows.length >= HL_FILLS_PAGE_LIMIT) {
+        if (e > s && requests + queue.length + 2 <= HL_FILLS_MAX_REQUESTS) {
+          const mid = Math.floor((s + e) / 2);
+          queue.push([s, mid], [mid + 1, e]);
+          continue;
+        }
+        complete = false;
+      }
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (row && typeof row === 'object') recordFill(row, i);
+      }
+    }
+
+    return { complete, fills: [...dedup.values(), ...fallbackItems] };
+  }
+
   async function reconcileOrder(params: {
     key: HlXyzCredentials;
     coin: string;
@@ -283,18 +391,59 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
     requestedQty: string;
     signal: AbortSignal;
   }): Promise<HlOrderResult> {
-    // L039/L093/L212: 同时核对 orderStatus 与 userFillsByTime，绝不凭单次 unknownOid 断言零成交
+    // L039/L093/L212: 同时核对 orderStatus 与有界 userFillsByTime，绝不凭单次 unknownOid 断言零成交或丢弃已知成交
     const user = params.key.address;
+    const startTime = Math.max(0, params.sinceMs - 60_000);
+    const endTime = Math.min(Math.max(now(), params.sinceMs) + 60_000, params.sinceMs + HL_FILLS_WINDOW_MAX_MS);
     try {
-      const [statusRaw, fillsRaw] = await Promise.all([
+      const [statusRaw, fillsRes] = await Promise.all([
         info({ type: 'orderStatus', user, oid: params.cloid }, params.signal),
-        info({ type: 'userFillsByTime', user, startTime: Math.max(0, params.sinceMs - 60_000), aggregateByTime: false }, params.signal),
+        fetchFillsBounded(user, startTime, endTime, params.signal),
       ]);
+      const fillsComplete = fillsRes.complete;
+      const fillsRaw = fillsRes.fills;
 
       const statusObj = statusRaw as { status?: unknown; order?: { order?: { coin?: unknown; oid?: unknown; origSz?: unknown; sz?: unknown; cloid?: unknown }; status?: unknown } };
       if (statusObj?.status !== 'order') {
+        // 即使 orderStatus 返回 unknownOid / 索引滞后，仍扫描成交历史捞回已归属的 cloid 成交下界
+        let unknownFillQty = 0n;
+        let unknownFillNotional = 0;
+        let unknownOidStr: string | null = null;
+        for (const item of fillsRaw) {
+          if (!sameClientId(item.cloid, params.cloid)) continue;
+          const itemOid = orderId(item.oid);
+          if (item.coin !== params.coin || (item.oid != null && !itemOid) || (unknownOidStr && itemOid && unknownOidStr !== itemOid)) {
+            return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: unknownOidStr, error: 'Hyperliquid 成交编号或合约与原单不符' };
+          }
+          const sz = units(String(item.sz));
+          const px = Number(item.px);
+          if (sz <= 0n || !Number.isFinite(px) || px <= 0) {
+            return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: unknownOidStr, error: 'Hyperliquid 成交明细无效' };
+          }
+          if (itemOid) unknownOidStr = itemOid;
+          unknownFillQty += sz;
+          unknownFillNotional += Number(fromUnits(sz)) * px;
+        }
+        if (unknownFillQty > 0n) {
+          const filledQty = fromUnits(unknownFillQty);
+          const avg = unknownFillNotional / Number(filledQty);
+          return {
+            outcome: 'uncertain',
+            filledQty,
+            avgPrice: stripTrailingZeros(avg.toFixed(6)),
+            remoteOrderId: unknownOidStr,
+            error: 'Hyperliquid orderStatus 暂查无此单，但成交历史已检出该 cloid 成交，请核对持仓',
+          };
+        }
         const error = statusObj?.status === 'unknownOid' ? 'Hyperliquid 暂查无该 cloid，请结合账户实际持仓核对' : '查单结果未明';
-        return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error };
+        return {
+          outcome: 'uncertain',
+          filledQty: '0',
+          avgPrice: null,
+          remoteOrderId: null,
+          ...(statusObj?.status === 'unknownOid' && fillsComplete ? { notFound: true } : {}),
+          error,
+        };
       }
       const orderInfo = statusObj.order?.order;
       const oidStr = orderId(orderInfo?.oid);
@@ -309,26 +458,22 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: oidStr, error: 'Hyperliquid 原委托量或剩余量与原单不符' };
       }
 
-      // L093: userFillsByTime 必须返回完整数组；非数组或命中 2000 条单页截断上限不得据此判零成交
-      const fillsComplete = Array.isArray(fillsRaw) && fillsRaw.length < 2_000;
       let fillQty = 0n;
       let fillNotional = 0;
-      if (Array.isArray(fillsRaw)) {
-        for (const item of fillsRaw as Record<string, unknown>[]) {
-          const sameCloid = sameClientId(item.cloid, params.cloid);
-          const sameOid = orderId(item.oid) === oidStr;
-          // 成交可能仅返回 oid。任一编号命中就须核对其余已返回编号和合约，冲突时整组不得用于对冲。
-          if (item.oid == null && item.cloid == null) throw new Error('Hyperliquid 成交缺少订单编号');
-          if (!sameCloid && !sameOid) continue;
-          if ((item.cloid != null && !sameCloid) || (item.oid != null && !sameOid) || item.coin !== params.coin) {
-            return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: oidStr, error: 'Hyperliquid 成交编号或合约与原单不符' };
-          }
-          const sz = units(String(item.sz));
-          const px = Number(item.px);
-          if (sz <= 0n || !Number.isFinite(px) || px <= 0) throw new Error('Hyperliquid 成交明细无效');
-          fillQty += sz;
-          fillNotional += Number(fromUnits(sz)) * px;
+      for (const item of fillsRaw) {
+        const sameCloid = sameClientId(item.cloid, params.cloid);
+        const sameOid = orderId(item.oid) === oidStr;
+        // 成交可能仅返回 oid。任一编号命中就须核对其余已返回编号和合约，冲突时整组不得用于对冲。
+        if (item.oid == null && item.cloid == null) throw new Error('Hyperliquid 成交缺少订单编号');
+        if (!sameCloid && !sameOid) continue;
+        if ((item.cloid != null && !sameCloid) || (item.oid != null && !sameOid) || item.coin !== params.coin) {
+          return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: oidStr, error: 'Hyperliquid 成交编号或合约与原单不符' };
         }
+        const sz = units(String(item.sz));
+        const px = Number(item.px);
+        if (sz <= 0n || !Number.isFinite(px) || px <= 0) throw new Error('Hyperliquid 成交明细无效');
+        fillQty += sz;
+        fillNotional += Number(fromUnits(sz)) * px;
       }
 
       const st = String(statusObj.order?.status ?? '').toLowerCase();
@@ -336,9 +481,11 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         const filledQty = fromUnits(fillQty);
         const avg = fillNotional / Number(filledQty);
         const full = fillQty === requested;
-        // 只有可归属的终态才能结束核对。部分成交须能与终态剩余量逐位对上。
+        // 只有可归属的终态才能结束核对。部分成交须能与终态剩余量逐位对上（支持全部已确认终态撤单/拒绝状态）。
         const terminal = fillsComplete && fillQty <= requested
-          && (full ? st === 'filled' && (remaining === null || remaining === 0n) : st === 'canceled' && remaining === original - fillQty);
+          && (full
+            ? st === 'filled' && (remaining === null || remaining === 0n)
+            : HL_TERMINAL_CANCEL_STATUSES.has(st) && remaining === original - fillQty);
         return {
           outcome: terminal ? (full ? 'filled' : 'partial') : 'uncertain',
           filledQty,
@@ -362,7 +509,7 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         const implied = fromUnits(original - remaining);
         return { outcome: 'uncertain', filledQty: implied, avgPrice: null, remoteOrderId: oidStr, error: `订单状态 ${st} 显示存在成交（${implied}），但成交明细尚未同步` };
       }
-      if (remaining === original && ['canceled', 'rejected', 'ioccancelrejected', 'badalopxrejected'].includes(st)) {
+      if (remaining === original && HL_TERMINAL_CANCEL_STATUSES.has(st)) {
         return { outcome: 'canceled', filledQty: '0', avgPrice: null, remoteOrderId: oidStr, error: `交易所状态：${st}` };
       }
       return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: oidStr, error: `订单状态 ${st} 与成交明细尚无法相互印证` };

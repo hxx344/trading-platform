@@ -75,6 +75,8 @@ export interface ExDivAccountsManager {
   resetHyperliquidXyz(): ExDivAccountStatus;
   resolveBinance(source: ExDivBinanceSource): { binding: AccountBinding; credentials: LiveCredentials } | null;
   resolveHl(): HlXyzCredentials | null;
+  /** 返回已保存的 HL 账户地址/元信息（即使 API 钱包已过期，供无需签名的 /info 查单与核仓接口使用）。 */
+  resolveHlForRead?(): HlXyzCredentials | null;
   hlSignerAddresses(): string[];
 }
 
@@ -333,8 +335,6 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
     },
 
     async saveHyperliquidXyz(body, signal) {
-      const busyReason = options.activeLiveGuard?.('hl-xyz');
-      if (busyReason) throw new ContractError(409, 'account_busy', busyReason);
       const parsed = exactSecretKeys(body, ['address', 'privateKey'], ['master']);
       const address = typeof parsed.address === 'string' ? parsed.address.trim().toLowerCase() : '';
       const masterRaw = typeof parsed.master === 'string' && parsed.master.trim() ? parsed.master.trim().toLowerCase() : undefined;
@@ -351,6 +351,16 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
       }
       if (!PRIVATE_KEY_RE.test(privateKey)) {
         throw new ContractError(400, 'invalid_hl_key', 'API 钱包私钥须为 64 位十六进制字符串');
+      }
+
+      // 活跃实盘持仓/未决任务期间禁止切换交易账户 (address/master)，但允许为同一交易账户轮换/续期 API 钱包（避免授权过期锁死平仓）
+      const isSameAccountRotation = (): boolean => {
+        const existing = loadHl();
+        return existing !== null && existing.address === address && (existing.master ?? undefined) === masterRaw;
+      };
+      const busyReason = options.activeLiveGuard?.('hl-xyz');
+      if (busyReason && !isSameAccountRotation()) {
+        throw new ContractError(409, 'account_busy', busyReason);
       }
 
       let verified: { agent: string; validUntil: number };
@@ -374,7 +384,9 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
         throw new ContractError(409, 'hl_signer_conflict', '该 Hyperliquid API 钱包已被平台其他模块占用，请为除息套利生成独立的 API 钱包私钥以防 nonce 冲突');
       }
       const busyAfterVerify = options.activeLiveGuard?.('hl-xyz');
-      if (busyAfterVerify) throw new ContractError(409, 'account_busy', busyAfterVerify);
+      if (busyAfterVerify && !isSameAccountRotation()) {
+        throw new ContractError(409, 'account_busy', busyAfterVerify);
+      }
 
       const record: SavedHlAccount = {
         version: 1,
@@ -421,6 +433,18 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
     resolveHl() {
       const saved = loadHl();
       if (!saved || now() >= saved.validUntil) return null;
+      return {
+        address: saved.address,
+        ...(saved.master ? { master: saved.master } : {}),
+        privateKey: saved.privateKey,
+        agent: saved.agent,
+        validUntil: saved.validUntil,
+      };
+    },
+
+    resolveHlForRead() {
+      const saved = loadHl();
+      if (!saved) return null;
       return {
         address: saved.address,
         ...(saved.master ? { master: saved.master } : {}),

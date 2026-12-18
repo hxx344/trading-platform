@@ -781,9 +781,10 @@ export function evaluateKoruMonitorAlerts(params: EvaluateKoruMonitorAlertsParam
     text: string,
     cooldownMs: number,
     extraKeys: readonly string[] = [],
+    expiresAt: number = view.cutoffUtcMs,
   ) => {
     if (emitAlert) {
-      if (emitAlert({ category, key, extraKeys, cooldownMs, text, expiresAt: view.cutoffUtcMs })) {
+      if (emitAlert({ category, key, extraKeys, cooldownMs, text, expiresAt })) {
         emitted.push({ category, key, text });
       }
       return;
@@ -905,6 +906,8 @@ export function evaluateKoruMonitorAlerts(params: EvaluateKoruMonitorAlertsParam
         key,
         `【KORU/EWY 收盘前调仓建议 · ${rebalance.nyDate}】模式：${modeText}（${rebalance.positionCount} 笔活跃仓位），距美股收盘约 ${minsLeft} 分钟${earlyText}；按双腿币安指数价核算，建议${dirText} EWYUSDT $${Math.abs(rebalance.deltaEwyUsd).toFixed(2)}（约 ${Math.abs(rebalance.deltaEwyShares).toFixed(4)} 股，敞口偏离 ${rebalance.driftPct >= 0 ? '+' : ''}${rebalance.driftPct.toFixed(2)}%）。`,
         ALERT_COOLDOWN_24H_MS,
+        [],
+        Math.min(view.cutoffUtcMs, rebalance.closeUtcMs),
       );
     }
   }

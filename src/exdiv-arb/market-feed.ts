@@ -26,7 +26,7 @@ interface HlXyzMeta {
     szDecimals: number;
     markPx: number;
     midPx: number;
-    funding: number;
+    funding: number | null;
     dayNtlVlm: number | null;
     openInterestUsd: number | null;
   }>;
@@ -100,16 +100,46 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
 
   const quoteCache = new Map<string, ExDivEventQuote>();
   const bnSymbolCache = new Map<string, ExDivLegQuote>();
-  let bnCatalog: { rules: Map<string, BnRule>; fundingIntervals: Map<string, number>; fetchedAt: number } | null = null;
+  let bnCatalog: {
+    rules: Map<string, BnRule>;
+    fundingIntervals: Map<string, number>;
+    fetchedAt: number;
+    fundingInfoStale: boolean;
+  } | null = null;
   let hlDexIndexCache: { dexIndex: number; fetchedAt: number } | null = null;
+
+  function parseFundingIntervals(fundingRaw: unknown): Map<string, number> | null {
+    if (!Array.isArray(fundingRaw)) return null;
+    const map = new Map<string, number>();
+    for (const row of fundingRaw as Record<string, unknown>[]) {
+      const symbol = typeof row?.symbol === 'string' ? row.symbol : '';
+      const hours = asNumber(row?.fundingIntervalHours);
+      if (symbol && hours && hours > 0) map.set(symbol, hours);
+    }
+    return map;
+  }
 
   async function loadBinanceCatalog(signal: AbortSignal): Promise<{ rules: Map<string, BnRule>; fundingIntervals: Map<string, number> }> {
     if (bnCatalog && now() - bnCatalog.fetchedAt < CATALOG_TTL_MS) {
+      if (bnCatalog.fundingInfoStale) {
+        try {
+          const fundingRaw = await fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/fundingInfo`, { method: 'GET' }, signal, timeoutMs);
+          const parsed = parseFundingIntervals(fundingRaw);
+          if (parsed) {
+            bnCatalog.fundingIntervals = parsed;
+            bnCatalog.fundingInfoStale = false;
+          }
+        } catch {
+          // 保留旧资金费周期表并维持 fundingInfoStale=true，下轮继续重试，绝不将空表缓存 10 分钟
+        }
+      }
       return bnCatalog;
     }
-    const [infoRaw, fundingRaw] = await Promise.all([
+    const [infoRaw, fundingRes] = await Promise.all([
       fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/exchangeInfo`, { method: 'GET' }, signal, timeoutMs),
-      fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/fundingInfo`, { method: 'GET' }, signal, timeoutMs).catch(() => []),
+      fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/fundingInfo`, { method: 'GET' }, signal, timeoutMs)
+        .then(data => ({ ok: true as const, data }))
+        .catch(() => ({ ok: false as const, data: null })),
     ]);
     const rules = new Map<string, BnRule>();
     const symbols = Array.isArray((infoRaw as { symbols?: unknown })?.symbols)
@@ -122,21 +152,20 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       const lot = filters.find(f => f.filterType === 'LOT_SIZE');
       const price = filters.find(f => f.filterType === 'PRICE_FILTER');
       const notional = filters.find(f => f.filterType === 'MIN_NOTIONAL');
-      const stepSize = typeof lot?.stepSize === 'string' ? lot.stepSize : '0.01';
-      const minQty = typeof lot?.minQty === 'string' ? lot.minQty : stepSize;
-      const tickSize = typeof price?.tickSize === 'string' ? price.tickSize : '0.001';
+      const stepSize = typeof lot?.stepSize === 'string' && lot.stepSize.trim() ? lot.stepSize.trim() : null;
+      const tickSize = typeof price?.tickSize === 'string' && price.tickSize.trim() ? price.tickSize.trim() : null;
+      if (!stepSize || !tickSize) continue;
+      const minQty = typeof lot?.minQty === 'string' && lot.minQty.trim() ? lot.minQty.trim() : stepSize;
       const minNotional = asNumber(notional?.notional) ?? 5;
       rules.set(symbol, { stepSize, tickSize, minQty, minNotional });
     }
-    const fundingIntervals = new Map<string, number>();
-    if (Array.isArray(fundingRaw)) {
-      for (const row of fundingRaw as Record<string, unknown>[]) {
-        const symbol = typeof row.symbol === 'string' ? row.symbol : '';
-        const hours = asNumber(row.fundingIntervalHours);
-        if (symbol && hours && hours > 0) fundingIntervals.set(symbol, hours);
-      }
+    if (rules.size === 0) {
+      throw new Error('Binance exchangeInfo 返回合约目录为空或缺少有效精度规则');
     }
-    bnCatalog = { rules, fundingIntervals, fetchedAt: now() };
+    const parsedIntervals = fundingRes.ok ? parseFundingIntervals(fundingRes.data) : null;
+    const fundingIntervals = parsedIntervals ?? (bnCatalog ? new Map(bnCatalog.fundingIntervals) : new Map<string, number>());
+    const fundingInfoStale = parsedIntervals === null;
+    bnCatalog = { rules, fundingIntervals, fetchedAt: now(), fundingInfoStale };
     return bnCatalog;
   }
 
@@ -181,7 +210,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       const szDecimals = typeof u.szDecimals === 'number' && Number.isSafeInteger(u.szDecimals) ? u.szDecimals : 2;
       const markPx = asNumber(ctx.markPx) ?? 0;
       const midPx = asNumber(ctx.midPx) ?? markPx;
-      const funding = asNumber(ctx.funding) ?? 0;
+      const funding = asNumber(ctx.funding);
       const dayNtlVlm = asNumber(ctx.dayNtlVlm);
       const oi = asNumber(ctx.openInterest);
       const openInterestUsd = oi !== null && markPx > 0 ? oi * markPx : null;
@@ -235,7 +264,8 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     const indexReceivedAt = conservativeSampleAt(premRes.startedAt, premRes.receivedAt, indexSourceTimeMs);
     const receivedAt = Math.min(bookReceivedAt, indexReceivedAt);
     const mid = (bid + ask) / 2;
-    const fundingRate = asNumber(prem?.lastFundingRate) ?? 0;
+    const fundingRate = asNumber(prem?.lastFundingRate);
+    if (fundingRate === null) throw new Error(`Binance ${symbol} 资金费率缺失或无效`);
     const nextFundingTimeMs = asNumber(prem?.nextFundingTime);
     const ticker = tickerRaw as Record<string, unknown> | null;
     const volume24hUsd = asNumber(ticker?.quoteVolume);
@@ -281,6 +311,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
   ): Promise<ExDivLegQuote> {
     const info = meta.byCoin.get(coin);
     if (!info) throw new Error(`Hyperliquid xyz 未找到合约 ${coin}`);
+    if (info.funding === null) throw new Error(`Hyperliquid ${coin} 资金费率缺失或无效`);
     const bookStartedAt = now();
     const bookRaw = await fetchJson(
       fetchImpl,
@@ -332,10 +363,10 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     };
   }
 
-  async function refreshEvents(
+  async function fetchEventsInternal(
     events: readonly ExDivEvent[],
     signal: AbortSignal,
-    extraBinanceSymbols?: readonly string[],
+    opts: { extraBinanceSymbols?: readonly string[]; updateEventCache: boolean },
   ): Promise<Map<string, ExDivEventQuote>> {
     const active = events.filter(e => e.enabled);
     const bnSymbols = new Set<string>();
@@ -346,8 +377,8 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
         else hlCoins.add(leg.symbol);
       }
     }
-    if (extraBinanceSymbols) {
-      for (const sym of extraBinanceSymbols) {
+    if (opts.extraBinanceSymbols) {
+      for (const sym of opts.extraBinanceSymbols) {
         if (sym) bnSymbols.add(sym);
       }
     }
@@ -411,19 +442,46 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
             ? effectiveLegQuoteAt(leg2)
             : fallbackAt;
       const item: ExDivEventQuote = { eventId: evt.id, leg1, leg2, fetchedAt, stale: false, error: err };
-      const prev = quoteCache.get(evt.id);
-      if (!prev || prev.error !== null || err !== null || !prev.leg1 || !prev.leg2 || fetchedAt >= prev.fetchedAt) {
-        quoteCache.set(evt.id, item);
+      if (opts.updateEventCache && !signal.aborted) {
+        const prev = quoteCache.get(evt.id);
+        if (!prev) {
+          quoteCache.set(evt.id, item);
+        } else if (err === null && leg1 && leg2) {
+          if (!prev.leg1 || !prev.leg2 || prev.error !== null || fetchedAt >= prev.fetchedAt) {
+            quoteCache.set(evt.id, item);
+          }
+        } else if (prev.leg1 && prev.leg2) {
+          // 刷新部分或全部失败时保留既有盘口并标 stale，避免将有效报价清空为 null
+          quoteCache.set(evt.id, {
+            eventId: evt.id,
+            leg1: leg1 ?? prev.leg1,
+            leg2: leg2 ?? prev.leg2,
+            fetchedAt: leg1 && leg2 ? fetchedAt : prev.fetchedAt,
+            stale: true,
+            error: err,
+          });
+        } else {
+          quoteCache.set(evt.id, item);
+        }
       }
       out.set(evt.id, item);
     }
     return out;
   }
 
+  async function refreshEvents(
+    events: readonly ExDivEvent[],
+    signal: AbortSignal,
+    extraBinanceSymbols?: readonly string[],
+  ): Promise<Map<string, ExDivEventQuote>> {
+    return await fetchEventsInternal(events, signal, { extraBinanceSymbols, updateEventCache: true });
+  }
+
   return {
     refreshEvents,
     async fetchEventQuote(event, signal) {
-      const map = await refreshEvents([{ ...event, enabled: true }], signal);
+      // 按需拉取不覆写全局事件缓存，防止平仓还原历史腿（exitEvent）或请求中途取消污染榜单与自动规则报价
+      const map = await fetchEventsInternal([{ ...event, enabled: true }], signal, { updateEventCache: false });
       return map.get(event.id) ?? { eventId: event.id, leg1: null, leg2: null, fetchedAt: now(), stale: true, error: '行情抓取失败' };
     },
     async fetchBinanceQuote(symbol, signal) {

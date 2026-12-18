@@ -1174,3 +1174,36 @@ test('#240: 双真实 SQLite（exdiv-arb.sqlite + notify.sqlite）可靠告警�
     noBotDb.close();
   }
 });
+
+test('#87 P3: koru:rebalance 调仓建议告警 expiresAt 收窄至 min(cutoffUtcMs, closeUtcMs)', () => {
+  const closeWinMs = Date.UTC(2026, 11, 16, 20, 40, 0); // 15:40 ET，收盘 21:00 UTC
+  const view = computeKoruMonitorView({
+    holdings: null,
+    holdingsStale: true,
+    lastAttemptAt: closeWinMs,
+    lastError: null,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 7.0, indexPrice: 7.0, fundingRate: 0, receivedAt: closeWinMs - 1_000 }),
+    ewyQuote: makeQuote({ symbol: 'EWYUSDT', mid: 120.0, indexPrice: 120.0, fundingRate: 0, receivedAt: closeWinMs - 1_000 }),
+    positions: [makeKoruPosition({ mode: 'live', leg1Qty: '1000', leg2Qty: '150' })],
+    maxQuoteAgeMs: 25_000,
+    nowMs: closeWinMs,
+  });
+  const candidates: Array<{ key: string; expiresAt: number }> = [];
+  evaluateKoruMonitorAlerts({
+    view,
+    alertOpportunityEnabled: true,
+    settingsMode: 'live',
+    nowMs: closeWinMs,
+    wasAlertSentRecently: () => false,
+    markAlertSent: () => {},
+    notify: () => {},
+    emitAlert: alert => {
+      candidates.push({ key: alert.key, expiresAt: alert.expiresAt });
+      return true;
+    },
+  });
+  const reb = candidates.find(c => c.key === 'koru:rebalance:2026-12-16');
+  assert.ok(reb, '收盘窗口内应生成 koru:rebalance:2026-12-16 告警');
+  assert.equal(reb.expiresAt, Date.UTC(2026, 11, 16, 21, 0, 0));
+  assert.ok(reb.expiresAt < view.cutoffUtcMs);
+});

@@ -3,7 +3,11 @@ import type {
 } from '../../../src/exdiv-arb/types.ts';
 import { type EventDraft, formatBp, formatCutoffUtc8 } from './exdiv-arb-form.ts';
 
-export type LocalExDivPreview = ExDivPreview & { localExpiresAt: number };
+export type LocalExDivPreview = ExDivPreview & {
+  localExpiresAt: number;
+  positionRevision?: number;
+  settingsRevision?: number;
+};
 export type LocalRebalancePreview = ExDivRebalancePreview & {
   localExpiresAt: number;
   settingsRevision: number;

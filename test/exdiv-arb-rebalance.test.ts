@@ -589,6 +589,7 @@ test('涨市加多四道硬护栏（绝对上限/倍数上限/部分截断/保�
   assert.equal(h.alerts.filter(a => a.category === 'exdiv-arb-fault').length, 1);
 
   // 2. 提高配置上限（递增 config.revision）应立即打破 60s 节流，并在绝对上限 $19,200 下部分截断（+$1,200 = +10 股 → partial_capped）
+  // #43 P1-8: partial_capped 不锁当日 lastAutoNyDate，写入 lastBlockedCheck 节流，再次调高上限后同日窗口内可直接续调并完成
   h.updateConfig({ maxEwyMultiplierOfBase: 2.0, maxEwyNotionalUsd: 19_200, maxOrderNotionalUsd: 5_000 });
   h.advanceClock(5_000); // 仅过 5s (< 60s)
   await h.engine.evaluateKoruAutoRebalance(signal);
@@ -596,6 +597,14 @@ test('涨市加多四道硬护栏（绝对上限/倍数上限/部分截断/保�
   assert.equal(h.placed[0]!.quantity, '10');
   assert.equal(h.store.getPosition('exp-koru-live-1')!.leg2Qty, '160');
   assert.equal(h.store.getKoruRebalanceState().lastAutoOutcome, 'partial_capped');
+  assert.equal(h.store.getKoruRebalanceState().lastAutoNyDate, null);
+  assert.equal(h.store.getKoruRebalanceState().lastBlockedCheck?.outcome, 'partial_capped');
+
+  // 再次调高上限至 $24,000（递增 config.revision）→ 同日窗口内打破节流并完成剩余加多，随后锁定当日 lastAutoNyDate='2026-12-16'
+  h.updateConfig({ maxEwyNotionalUsd: 24_000 });
+  h.advanceClock(5_000);
+  await h.engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(h.store.getKoruRebalanceState().lastAutoOutcome, 'completed');
   assert.equal(h.store.getKoruRebalanceState().lastAutoNyDate, '2026-12-16');
 
   // 切到次日（2026-12-17 15:40 ET）继续测保证金、贴水、资金费护栏
@@ -669,6 +678,9 @@ test('涨市加多四道硬护栏（绝对上限/倍数上限/部分截断/保�
   assert.equal(h.store.getPosition('exp-koru-live-1')!.status, 'open');
   assert.equal(h.store.getPosition('exp-koru-live-1')!.leg2Qty, '149.99'); // floorStep(1200 / ask=120.02, 0.01) = +9.99 股
   assert.equal(h.store.getKoruRebalanceState().lastAutoOutcome, 'partial_stopped');
+  assert.equal(h.store.getKoruRebalanceState().lastAutoNyDate, '2026-12-16'); // 12-17 未被 partial_stopped 锁死
+  assert.equal(h.store.getKoruRebalanceState().lastBlockedCheck?.nyDate, '2026-12-17');
+  assert.ok(h.alerts.some(a => a.category === 'exdiv-arb-fault' && a.text.includes('部分停止')));
 });
 
 test('实仓交叉核对异常（超容差/远端挂单/反向仓/读取失败）：预览零副作用 409，自动与执行标 attention 零发单并告警', async t => {
@@ -1934,4 +1946,226 @@ test('#239: 真实 MarketFeed 慢响应/过期源时间不重标报价年龄，�
   assert.equal(sliceRes.outcome, 'partial_stopped');
   assert.equal(placed.length, 1);
   assert.match(sliceRes.job?.message ?? '', /第 2 笔 EWYUSDT 盘口已过期/);
+
+  // 10. #87 审查补充边界：(a) 慢旧并发响应不覆盖 bnSymbolCache/quoteCache；(b) 畸形源时间戳 fail-closed 拒收；(c) placeIoc 内推进时钟触发 beforeSend 拒单
+  scenario = {};
+  let releaseOldDepth!: () => void;
+  const oldDepthGate = new Promise<void>(resolve => { releaseOldDepth = resolve; });
+  let oldDepthEntered!: () => void;
+  const oldDepthEnteredP = new Promise<void>(resolve => { oldDepthEntered = resolve; });
+  let interceptOldDepth = false;
+  let subClock = Date.UTC(2026, 11, 16, 20, 45, 0);
+  let badDepthTime: unknown = undefined;
+  let badPremTime: unknown = undefined;
+  const raceFeed = createExDivMarketFeed({
+    now: () => subClock,
+    fetchImpl: (async (input) => {
+      const url = String(input);
+      if (url.includes('/fapi/v1/exchangeInfo')) {
+        return new Response(JSON.stringify({
+          symbols: [{
+            symbol: 'EWYUSDT',
+            filters: [
+              { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
+              { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+              { filterType: 'MIN_NOTIONAL', notional: '5' },
+            ],
+          }],
+        }), { status: 200 });
+      }
+      if (url.includes('/fapi/v1/fundingInfo')) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes('/fapi/v1/depth')) {
+        if (badDepthTime !== undefined) {
+          return new Response(JSON.stringify({ bids: [['120', '50']], asks: [['120.02', '50']], E: badDepthTime }), { status: 200 });
+        }
+        if (interceptOldDepth) {
+          interceptOldDepth = false;
+          const oldE = subClock;
+          oldDepthEntered();
+          await oldDepthGate;
+          return new Response(JSON.stringify({ bids: [['110', '50']], asks: [['110.02', '50']], E: oldE }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ bids: [['121', '50']], asks: [['121.02', '50']], E: subClock }), { status: 200 });
+      }
+      if (url.includes('/fapi/v1/premiumIndex')) {
+        return new Response(JSON.stringify({
+          markPrice: '121', indexPrice: '121', lastFundingRate: '0', nextFundingTime: subClock + 3_600_000,
+          time: badPremTime !== undefined ? badPremTime : subClock,
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ quoteVolume: '1000000' }), { status: 200 });
+    }) as typeof fetch,
+  });
+
+  // 先预热 catalog，再让旧请求进入 depth 后卡住，新请求随后完成并写入更新的缓存
+  await raceFeed.fetchBinanceQuote!('EWYUSDT', signal);
+  subClock += 1_000;
+  interceptOldDepth = true;
+  const pSlowOld = raceFeed.fetchBinanceQuote!('EWYUSDT', signal);
+  await oldDepthEnteredP;
+  subClock += 2_000;
+  const qNew = await raceFeed.fetchBinanceQuote!('EWYUSDT', signal);
+  assert.equal(qNew.bid, 121);
+  releaseOldDepth();
+  await pSlowOld;
+  assert.equal(raceFeed.getCachedBinanceQuote!('EWYUSDT')?.bid, 121, '迟到的旧并发响应不得覆盖更新的 bnSymbolCache');
+
+  badDepthTime = 'bad';
+  await assert.rejects(raceFeed.fetchBinanceQuote!('EWYUSDT', signal), /时间戳无效/);
+  badDepthTime = undefined;
+  badPremTime = -1;
+  await assert.rejects(raceFeed.fetchBinanceQuote!('EWYUSDT', signal), /时间戳无效/);
+  badPremTime = undefined;
+
+  // (c) placeIoc 内推进时钟，直接触发 beforeSend 拒单
+  clock = Date.UTC(2026, 11, 16, 20, 48, 0);
+  scenario = {};
+  const prvBs = await engine.previewRebalance({}, signal);
+  const origPlaceIoc = binanceAdapter.placeIoc;
+  let beforeSendBlocked = false;
+  binanceAdapter.placeIoc = async params => {
+    clock += 4_000; // 越过 maxQuoteAgeMs=3000ms
+    try {
+      params.beforeSend();
+    } catch (err) {
+      beforeSendBlocked = true;
+      return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: (err as Error).message };
+    }
+    return await origPlaceIoc(params);
+  };
+  const resBs = await engine.executeRebalance({ requestId: 'req-bs-stale', previewId: prvBs.previewId }, 'req-bs-stale', 's1', signal) as { job: ExDivJob };
+  assert.equal(beforeSendBlocked, true);
+  assert.equal(resBs.job.status, 'failed');
+  assert.match(resBs.job.message ?? '', /盘口行情已过期/);
+  binanceAdapter.placeIoc = origPlaceIoc;
+});
+
+test('P0-6: KORU/EWY 实盘加多严格接入 L205 配额仲裁（预览校验、确认预留/释放、自动映射 blocked_l205、减多豁免）', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-p06-'));
+  let clock = Date.UTC(2026, 11, 16, 20, 40, 0);
+  const now = () => clock;
+  const store = openExDivStore(dir, now);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  let koruIdx = 7.0; // target = 3 * 1000 * 7 = 21000 vs current 150 * 120 = 18000 (+3000 加多)
+  let ewyIdx = 120.0;
+  const makeQ = (symbol: string, idx: number): ExDivLegQuote => ({
+    venue: 'binance', symbol, bid: idx - 0.02, ask: idx + 0.02, mid: idx, markPrice: idx, indexPrice: idx,
+    fundingRate: 0, fundingIntervalHours: 8, nextFundingTimeMs: clock + 3_600_000,
+    volume24hUsd: 1_000_000, openInterestUsd: null,
+    bids: [{ price: idx - 0.02, size: 500 }], asks: [{ price: idx + 0.02, size: 500 }],
+    stepSize: '0.01', tickSize: '0.01', minQty: '0.01', minNotional: 5, szDecimals: null, hlAssetId: null,
+    receivedAt: clock,
+  });
+  const feed: ExDivMarketFeed = {
+    async refreshEvents() { return new Map(); },
+    async fetchEventQuote(ev) {
+      return { eventId: ev.id, leg1: makeQ('KORUUSDT', koruIdx), leg2: makeQ('EWYUSDT', ewyIdx), fetchedAt: clock, stale: false, error: null };
+    },
+    async fetchBinanceQuote(sym) { return makeQ(sym, sym === 'KORUUSDT' ? koruIdx : ewyIdx); },
+    getCachedQuote: () => null,
+    getCachedBinanceQuote: sym => makeQ(sym, sym === 'KORUUSDT' ? koruIdx : ewyIdx),
+    async resolveHlXyzAsset() { return { assetId: 110000, szDecimals: 2 }; },
+    async resolveBinanceRule() { return { stepSize: '0.01', tickSize: '0.01', minQty: '0.01', minNotional: 5 }; },
+  };
+  const hlClient = makeFakeHlClient();
+  const accounts = createExDivAccounts({
+    dataDir: dir, oilBinanceBinding: OIL_BINDING,
+    oilBinanceCredentials: { apiKey: 'k-p06', apiSecret: 's-p06' }, hlClient, now,
+  });
+  let ewyRemote = 150;
+  let placedCount = 0;
+  const binanceAdapter: ExDivBinanceAdapter = {
+    async placeIoc(p) {
+      placedCount++;
+      ewyRemote += p.side === 'long' ? Number(p.quantity) : -Number(p.quantity);
+      return { status: 'filled', filledQty: p.quantity, avgPrice: p.limitPrice, remoteOrderId: `p06-${placedCount}`, error: null };
+    },
+    async queryOrder() { return { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'missing' }; },
+    async readAccountSnapshot() {
+      return {
+        venue: 'binance', accountId: OIL_BINDING.accountId,
+        positionModes: { KORUUSDT: 'one-way', EWYUSDT: 'one-way' },
+        positions: [
+          { symbol: 'KORUUSDT', side: 'short', quantity: '1000' },
+          { symbol: 'EWYUSDT', side: 'long', quantity: String(ewyRemote) },
+        ],
+        openOrders: [], receivedAt: clock,
+      };
+    },
+    async readAccountBalance() {
+      return {
+        venue: 'binance', accountId: OIL_BINDING.accountId, currency: 'USDT',
+        equity: '50000', available: '25000', walletBalance: '50000', unrealizedPnl: '0',
+        initialMargin: '2000', maintMargin: '200', usdt: null, receivedAt: clock,
+      };
+    },
+  };
+
+  let quotaDeny = true;
+  const quotaCalls: Array<{ stage: string; symbol: string; notionalUsd: number }> = [];
+  let activeReservations = 0;
+  const engine = createExDivEngine({
+    store, feed, accounts, hlClient, binanceAdapter, now,
+    checkL205Quota(input) {
+      quotaCalls.push({ stage: input.stage, symbol: input.legs[0]?.symbol ?? '', notionalUsd: input.moduleNotionalUsd });
+      if (quotaDeny) {
+        throw new ContractError(409, 'l205_quota_exceeded', 'L205 账户名义配额已超限');
+      }
+      if (input.stage === 'confirm') {
+        activeReservations++;
+        return () => { activeReservations--; };
+      }
+    },
+  });
+  engine.saveSettings({ expectedRevision: 1, settings: { mode: 'live', maxSingleNotionalUsd: 20_000 } }, 'set-live-p06', 's1');
+  engine.saveKoruRebalanceConfig(
+    { expectedRevision: 0, config: { enabled: true, maxOrderNotionalUsd: 10_000, pauseAddAboveDiscountRealizedPct: 0, pauseAddAboveDailyFundingBp: 0 } },
+    'cfg-p06', 's1',
+  );
+  store.upsertPosition({
+    id: 'exp-p06-1', revision: 0, eventId: KORU_EVENT_ID, eventName: 'KORU / EWY', path: 'A', mode: 'live', status: 'open',
+    leg1Venue: 'binance', leg1Symbol: 'KORUUSDT', leg1Side: 'short', leg1Qty: '1000', leg1EntryPrice: 6, leg1ClosePrice: null,
+    leg2Venue: 'binance', leg2Symbol: 'EWYUSDT', leg2Side: 'long', leg2Qty: '150', leg2EntryPrice: 120, leg2ClosePrice: null,
+    notionalLeg1Usd: 6000, initialLeg2NotionalUsd: 18000, mergedSlices: 1, estimatedPnlUsd: 0, realizedPnlUsd: null,
+    attentionReason: null, openedAt: clock - 86_400_000, closedAt: null, updatedAt: clock - 3_600_000,
+  });
+  const bnKeyHash = createHash('sha256')
+    .update(JSON.stringify(['oil', OIL_BINDING.accountId, OIL_BINDING.accountMode, OIL_BINDING.environment, 'k-p06']))
+    .digest('hex').slice(0, 32);
+  store.saveAccountKey('binance', bnKeyHash);
+
+  // 1. 配额超限时：手动预览直接 409 l205_quota_exceeded，自动调仓映射为 blocked_l205 且零发单
+  await assert.rejects(
+    engine.previewRebalance({}, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'l205_quota_exceeded',
+  );
+  const autoBlocked = await engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(autoBlocked.outcome, 'blocked_l205');
+  assert.equal(placedCount, 0);
+  assert.equal(activeReservations, 0);
+
+  // 2. 放行配额后：手动预览校验 + 确认预留并在 finally 释放，无泄漏
+  quotaDeny = false;
+  quotaCalls.length = 0;
+  const prvOk = await engine.previewRebalance({}, signal);
+  assert.equal(quotaCalls.length, 1);
+  assert.equal(quotaCalls[0]?.stage, 'preview');
+  assert.equal(quotaCalls[0]?.symbol, 'EWYUSDT');
+  const execOk = await engine.executeRebalance({ requestId: 'req-p06-exec', previewId: prvOk.previewId }, 'req-p06-exec', 's1', signal) as { job: ExDivJob };
+  assert.equal(execOk.job.status, 'completed');
+  assert.equal(quotaCalls.length, 2);
+  assert.equal(quotaCalls[1]?.stage, 'confirm');
+  assert.equal(activeReservations, 0, '调仓完成后必须释放 L205 配额预留');
+
+  // 3. 跌市减多（reduceOnly）即使配额超限也必须放行豁免
+  quotaDeny = true;
+  koruIdx = 5.0; // target = 15000 < current 175 * 120 = 21000（减多）
+  quotaCalls.length = 0;
+  const prvReduce = await engine.previewRebalance({}, signal);
+  assert.equal(prvReduce.reduceOnly, true);
+  assert.equal(quotaCalls.length, 0);
+  const execReduce = await engine.executeRebalance({ requestId: 'req-p06-red', previewId: prvReduce.previewId }, 'req-p06-red', 's1', signal) as { job: ExDivJob };
+  assert.equal(execReduce.job.status, 'completed');
+  assert.equal(quotaCalls.length, 0);
 });

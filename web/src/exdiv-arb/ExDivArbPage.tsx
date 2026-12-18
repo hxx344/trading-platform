@@ -149,9 +149,8 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
           onSubmitOpen={() => void vm.onSubmitOpen()}
           onCancelOpenPreview={() => vm.setOpenPreview(null)}
           ruleDraft={vm.ruleDraft}
-          onRuleDraftChange={vm.setRuleDraft}
+          onUpdateRuleDraft={vm.updateRuleDraft}
           ruleDirty={vm.ruleDirty}
-          onRuleDirtyChange={vm.setRuleDirty}
           ruleTermsChanged={vm.ruleTermsChanged}
           onSaveAutoRule={() => void vm.onSaveAutoRule()}
           onDeleteAutoRule={() => void vm.onDeleteAutoRule()}

@@ -342,6 +342,9 @@ test('#237: resolve_installed_root 与 keep_installed 严格核对 .deployment/c
   const pageStale = runPageGuard('ln -s "$REL_A" "$APP_DIR/current"\nln -s "$APP_DIR/.deployments/state.B" "$APP_DIR/.deployment"');
   assert.notEqual(pageStale.status, 0);
   assert.match(pageStale.stderr, /部署记录与当前程序链接不一致/);
+  const pageSplitMissingDep = runPageGuard('ln -s "$REL_B" "$APP_DIR/current"\nln -s "$REL_B" "$APP_DIR/executor"');
+  assert.notEqual(pageSplitMissingDep.status, 0);
+  assert.match(pageSplitMissingDep.stderr, /已装拆分组件缺少部署记录/);
   const pageHealthy = runPageGuard('ln -s "$REL_B" "$APP_DIR/current"\nln -s "$APP_DIR/.deployments/state.B" "$APP_DIR/.deployment"');
   assert.equal(pageHealthy.status, 0, pageHealthy.stderr);
   assert.match(pageHealthy.stdout, /page_ok=v9999\.0\.2/);

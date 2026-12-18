@@ -297,6 +297,65 @@ for (const end of ['crash', 'stop']) test(`openCexWick：心跳不重复订阅�
   }
 });
 
+test('openCexWick：运行态 Worker 每拍续约同一额度，停机释放后迟到的心跳不能再续约', async () => {
+  const dir = tempDir();
+  const db = executorDb();
+  const rig = inThread(fakeBuild({ mode: 'live' }));
+  const calls: string[] = [];
+  const beats: (() => void)[] = [];
+  const runner = runContext();
+  const manager = openCexWick({
+    config: { gate: { source: 'dedicated', accountId: 'gate-uid-1' }, binanceSource: 'oil' },
+    managedGateCredentials: { apiKey: 'gk', apiSecret: 'gs' },
+    oilBinanceBinding: OIL_BINANCE,
+    oilBinanceCredentials: { apiKey: 'bk', apiSecret: 'bs' },
+    executorDb: db,
+    platformL205Arbiter: {
+      checkSymbolConflict: () => ({ ok: true, blocked: false, failClosed: false, blockerModule: null, blockerKind: null, reason: null }),
+      listBusySymbols: () => ({ symbols: new Map(), failClosed: false, failClosedReason: null, blockerModule: null }),
+      reserveOrderQuota(input) {
+        calls.push(`reserve ${input.module} ${input.ttlMs}`);
+        return { ok: true, reservationId: 'quota-1', expiresAt: Date.now() + 120_000, remainingNotionalUsd: null, appliedScopeId: null };
+      },
+      extendQuota(id, ttl) { calls.push(`extend ${id} ${ttl}`); return true; },
+      releaseQuota(id) { calls.push(`release ${id}`); return true; },
+    },
+  }, dir, {
+    engineThread: 'auto', spawnEngineWorker: rig.spawn,
+    locks: async () => ({ release() {} }), createAdapters: () => ({}), workerExitWaitMs: 500,
+  }, { log() {}, notify() {} });
+  const loop = manager.loop({
+    ...runner.ctx,
+    pause: ms => ms === 1_000 ? new Promise<void>(resolve => beats.push(resolve)) : runner.ctx.pause(ms),
+  });
+  try {
+    await waitFor(() => manager.views.state().setup.stage === 'ready' && beats.length === 1);
+    await manager.views.start({ requestId: 'test-heartbeat', mode: 'live', confirmLive: true }, 'session-1');
+    const expected = ['reserve cex-wick 120000'];
+    assert.deepEqual(calls, expected);
+    for (let i = 0; i < 3; i++) {
+      beats[i]!();
+      await waitFor(() => beats.length === i + 2);
+      expected.push('extend quota-1 120000');
+      assert.deepEqual(calls, expected);
+    }
+    await manager.drain();
+    expected.push('release quota-1');
+    assert.deepEqual(calls, expected);
+    beats[3]!();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, expected);
+    assert.equal(beats.length, 4);
+  } finally {
+    runner.stop();
+    for (const wake of beats) wake();
+    await manager.drain();
+    await loop;
+    db.close();
+    cleanDir(dir);
+  }
+});
+
 test('WickEngineThread：环境变量仅保留代理（L211）、无效 workerData 退出码 2', async () => {
   const dir = tempDir();
   try {

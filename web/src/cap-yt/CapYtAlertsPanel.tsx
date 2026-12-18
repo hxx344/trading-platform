@@ -1,7 +1,6 @@
-// Cap YT 飞书监控与告警折叠面板（挂载在 #/cap-yt，docs/cap-yt.md）。
-// 遵循 L089：草稿绑定 baseRevision 乐观锁，后台轮询不覆写未保存编辑；零内联样式，严格 CSP。
-import { ChevronDown } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+// Cap YT 飞书监控与告警直展面板（挂载在 #/cap-yt/alerts，docs/cap-yt.md）。
+// 遵循 L089：编辑器草稿与 baseRevision 乐观锁托管在父页，切离本页签即停 15s 轮询，切回保留未保存编辑；零内联样式，严格 CSP。
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   countActiveCapYtAlertRules,
   type CapYtAlertConfig,
@@ -30,8 +29,18 @@ import { CAP_YT_READ_TIMEOUT_MS, fmtCompactNum, fmtDateTime } from './cap-yt-for
 import { TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 
+export interface CapYtAlertEditorState {
+  baseRevision: number;
+  baseConfig: CapYtAlertConfig;
+  draft: CapYtAlertDraft;
+}
+
 interface Props {
   summary?: CapYtAlertsSummary;
+  editor: CapYtAlertEditorState | null;
+  staleConflict: boolean;
+  onEditorChange: Dispatch<SetStateAction<CapYtAlertEditorState | null>>;
+  onStaleConflictChange: Dispatch<SetStateAction<boolean>>;
   onExpired: () => void;
   onSaved: () => void;
 }
@@ -47,24 +56,34 @@ function fmtAlertMetric(kind: CapYtAlertsView['history'][number]['kind'], value:
   return `${fmtCompactNum(value, 2)} PT`;
 }
 
-export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
-  const [open, setOpen] = useState(false);
+export function CapYtAlertsPanel({
+  summary,
+  editor,
+  staleConflict,
+  onEditorChange,
+  onStaleConflictChange,
+  onExpired,
+  onSaved,
+}: Props) {
   const alerts = useLiveResource<CapYtAlertsView>(CAP_YT_ALERTS_PATH, {
     intervalMs: CAP_YT_ALERTS_REFRESH_MS,
     timeoutMs: CAP_YT_READ_TIMEOUT_MS,
-    enabled: open,
+    enabled: true,
     parse: parseCapYtAlertsView,
     onExpired,
   });
 
-  const [editor, setEditor] = useState<{ baseRevision: number; baseConfig: CapYtAlertConfig; draft: CapYtAlertDraft } | null>(null);
   const [saving, setSaving] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [testing, setTesting] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
-  const [staleConflict, setStaleConflict] = useState(false);
   const savingRef = useRef(false);
   savingRef.current = saving;
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const data = alerts.data;
   const dirty = editor !== null && capYtAlertDraftDirty(editor.draft, editor.baseConfig);
@@ -75,13 +94,13 @@ export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
   useEffect(() => {
     if (!data) return;
     if (!editor || (!dirtyRef.current && !savingRef.current && editor.baseRevision !== data.revision)) {
-      setEditor({ baseRevision: data.revision, baseConfig: data.config, draft: capYtAlertConfigToDraft(data.config) });
-      setStaleConflict(false);
+      onEditorChange({ baseRevision: data.revision, baseConfig: data.config, draft: capYtAlertConfigToDraft(data.config) });
+      onStaleConflictChange(false);
     }
-  }, [data, editor]);
+  }, [data, editor, onEditorChange, onStaleConflictChange]);
 
   const setDraft = (next: CapYtAlertDraft) => {
-    setEditor(prev => (prev ? { ...prev, draft: next } : prev));
+    onEditorChange(prev => (prev ? { ...prev, draft: next } : prev));
   };
 
   async function save() {
@@ -94,26 +113,31 @@ export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
     savingRef.current = true;
     setSaving(true);
     setNotice(null);
-    setStaleConflict(false);
+    onStaleConflictChange(false);
     try {
       const updated = await api<CapYtAlertsView>(CAP_YT_ALERTS_CONFIG_PATH, {
         body: { expectedRevision: editor.baseRevision, config: parsed.config },
         timeoutMs: CAP_YT_ALERTS_WRITE_TIMEOUT_MS,
       });
-      alerts.commit(updated);
-      setEditor({ baseRevision: updated.revision, baseConfig: updated.config, draft: capYtAlertConfigToDraft(updated.config) });
-      setNotice({
-        tone: 'info',
-        text: updated.config.enabled ? '已保存并启用飞书告警（每 30 秒自动巡检）。' : '已保存告警配置（未启用）。',
-      });
+      onEditorChange({ baseRevision: updated.revision, baseConfig: updated.config, draft: capYtAlertConfigToDraft(updated.config) });
+      onStaleConflictChange(false);
+      if (mountedRef.current) {
+        alerts.commit(updated);
+        setNotice({
+          tone: 'info',
+          text: updated.config.enabled ? '已保存并启用飞书告警（每 30 秒自动巡检）。' : '已保存告警配置（未启用）。',
+        });
+      }
       onSaved();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) onExpired();
-      if (error instanceof ApiError && error.status === 409) setStaleConflict(true);
-      setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
+      if (error instanceof ApiError && error.status === 409) onStaleConflictChange(true);
+      if (mountedRef.current) {
+        setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
+      }
     } finally {
       savingRef.current = false;
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }
 
@@ -123,15 +147,19 @@ export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
     setNotice(null);
     try {
       const latest = await api<CapYtAlertsView>(CAP_YT_ALERTS_PATH, { timeoutMs: CAP_YT_READ_TIMEOUT_MS });
-      alerts.commit(latest);
-      setEditor({ baseRevision: latest.revision, baseConfig: latest.config, draft: capYtAlertConfigToDraft(latest.config) });
-      setStaleConflict(false);
-      setNotice({ tone: 'info', text: '已载入最新告警设置。' });
+      onEditorChange({ baseRevision: latest.revision, baseConfig: latest.config, draft: capYtAlertConfigToDraft(latest.config) });
+      onStaleConflictChange(false);
+      if (mountedRef.current) {
+        alerts.commit(latest);
+        setNotice({ tone: 'info', text: '已载入最新告警设置。' });
+      }
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) onExpired();
-      setNotice({ tone: 'error', text: `载入最新设置失败：${error instanceof Error ? error.message : String(error)}` });
+      if (mountedRef.current) {
+        setNotice({ tone: 'error', text: `载入最新设置失败：${error instanceof Error ? error.message : String(error)}` });
+      }
     } finally {
-      setReloading(false);
+      if (mountedRef.current) setReloading(false);
     }
   }
 
@@ -144,12 +172,16 @@ export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
         body: {},
         timeoutMs: CAP_YT_ALERTS_WRITE_TIMEOUT_MS,
       });
-      setNotice({ tone: 'info', text: `已发送测试卡片到「${reply.robot}」（${fmtDateTime(reply.sentAt)}）。` });
+      if (mountedRef.current) {
+        setNotice({ tone: 'info', text: `已发送测试卡片到「${reply.robot}」（${fmtDateTime(reply.sentAt)}）。` });
+      }
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) onExpired();
-      setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
+      if (mountedRef.current) {
+        setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
+      }
     } finally {
-      setTesting(false);
+      if (mountedRef.current) setTesting(false);
     }
   }
 
@@ -162,14 +194,11 @@ export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
   const inputsDisabled = saving || reloading || Boolean(data && !data.storageAvailable);
   const disableSave = !data || !data.storageAvailable || saving || reloading || !dirty;
 
-  return <details className="panel capyt-details capyt-alerts-panel" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary className="capyt-alerts-summary">
-      <div className="capyt-alerts-summary-left">
-        <ChevronDown size={15} className="capyt-alerts-chevron" aria-hidden="true" />
-        <div className="capyt-alerts-title">
-          <strong>飞书监控与告警</strong>
-          <small>Morpho 借贷池部署/放量、PT-stcUSD 大额买入、Pendle APY 达阈值时推送飞书</small>
-        </div>
+  return <section className="panel capyt-panel capyt-alerts-panel" aria-label="飞书监控与告警">
+    <div className="section-head">
+      <div className="capyt-alerts-title">
+        <h2>飞书监控与告警</h2>
+        <span className="capyt-meta">Morpho 借贷池部署/放量、PT-stcUSD 大额买入、Pendle APY 达阈值时推送飞书</span>
       </div>
       <div className="capyt-alerts-summary-right">
         <span className={`capyt-pill ${effectiveEnabled ? (effectiveScanOk ? 'ok' : 'err') : 'muted'}`}>
@@ -178,12 +207,12 @@ export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
             : '未开启'}
         </span>
       </div>
-    </summary>
+    </div>
 
     <div className="capyt-alerts-body">
-      {alerts.error ? <p className="panel-note err" role="status">读取告警设置失败：{alerts.error.message}</p> : null}
+      {alerts.error ? <p className="capyt-note err" role="status">读取告警设置失败：{alerts.error.message}</p> : null}
       {data && !data.storageAvailable ? (
-        <p className="panel-note err">{data.storageError ?? '本地库不可用，暂无法保存设置。'}</p>
+        <p className="capyt-note err">{data.storageError ?? '本地库不可用，暂无法保存设置。'}</p>
       ) : null}
       {data && !data.robotAvailable ? (
         <p className="capyt-meta">
@@ -191,7 +220,7 @@ export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
         </p>
       ) : null}
       {(remoteChanged && dirty) || staleConflict ? (
-        <p className="panel-note err" role="status">告警配置已在别处更新，请先载入最新设置再保存。</p>
+        <p className="capyt-note err" role="status">告警配置已在别处更新，请先载入最新设置再保存。</p>
       ) : null}
 
       {data && draft ? <>
@@ -255,132 +284,149 @@ export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
           </div>
         ) : null}
 
-        <div className="capyt-alerts-grid">
-          <label className="capyt-field">
-            <span>Morpho 池存款激活门槛 USD（留空关闭）</span>
-            <input
-              type="text"
-              inputMode="numeric"
-              disabled={inputsDisabled}
-              value={draft.morphoSupplyMinUsd}
-              placeholder="100000"
-              onChange={e => setDraft({ ...draft, morphoSupplyMinUsd: e.target.value })}
-            />
-          </label>
-          <label className="capyt-field">
-            <span>单笔大额买 PT 阈值 PT（留空关闭）</span>
-            <input
-              type="text"
-              inputMode="numeric"
-              disabled={inputsDisabled}
-              value={draft.ptBuyTxMinPt}
-              placeholder="250000"
-              onChange={e => setDraft({ ...draft, ptBuyTxMinPt: e.target.value })}
-            />
-          </label>
-          <label className="capyt-field">
-            <span>5 分钟累计买 PT 阈值 PT（留空关闭）</span>
-            <input
-              type="text"
-              inputMode="numeric"
-              disabled={inputsDisabled}
-              value={draft.ptBuy5mMinPt}
-              placeholder="500000"
-              onChange={e => setDraft({ ...draft, ptBuy5mMinPt: e.target.value })}
-            />
-          </label>
-          <label className="capyt-field">
-            <span>Implied APY 上限 %（≥ 触发，留空关闭）</span>
-            <input
-              type="text"
-              inputMode="decimal"
-              disabled={inputsDisabled}
-              value={draft.impliedApyHighPct}
-              placeholder="16"
-              onChange={e => setDraft({ ...draft, impliedApyHighPct: e.target.value })}
-            />
-          </label>
-          <label className="capyt-field">
-            <span>Implied APY 下限 %（≤ 触发，留空关闭）</span>
-            <input
-              type="text"
-              inputMode="decimal"
-              disabled={inputsDisabled}
-              value={draft.impliedApyLowPct}
-              placeholder="9.5"
-              onChange={e => setDraft({ ...draft, impliedApyLowPct: e.target.value })}
-            />
-          </label>
-          <label className="capyt-field">
-            <span>Underlying APY 上限 %（选填）</span>
-            <input
-              type="text"
-              inputMode="decimal"
-              disabled={inputsDisabled}
-              value={draft.underlyingApyHighPct}
-              placeholder="留空关闭"
-              onChange={e => setDraft({ ...draft, underlyingApyHighPct: e.target.value })}
-            />
-          </label>
-          <label className="capyt-field">
-            <span>Underlying APY 下限 %（选填）</span>
-            <input
-              type="text"
-              inputMode="decimal"
-              disabled={inputsDisabled}
-              value={draft.underlyingApyLowPct}
-              placeholder="留空关闭"
-              onChange={e => setDraft({ ...draft, underlyingApyLowPct: e.target.value })}
-            />
-          </label>
-          <label className="capyt-field">
-            <span>同规则冷却时间（分钟）</span>
-            <input
-              type="text"
-              inputMode="numeric"
-              disabled={inputsDisabled}
-              value={draft.cooldownMinutes}
-              placeholder="30"
-              onChange={e => setDraft({ ...draft, cooldownMinutes: e.target.value })}
-            />
-          </label>
-          <label className="capyt-field">
-            <span>恢复重武装回差（% / 百分点）</span>
-            <input
-              type="text"
-              inputMode="decimal"
-              disabled={inputsDisabled}
-              value={draft.hysteresisPct}
-              placeholder="0.5"
-              onChange={e => setDraft({ ...draft, hysteresisPct: e.target.value })}
-            />
-          </label>
+        <div className="capyt-alert-groups">
+          <fieldset className="capyt-alert-group">
+            <legend>Pendle APY 阈值</legend>
+            <div className="capyt-alert-group-grid">
+              <label className="capyt-field">
+                <span>Implied APY 上限 %（≥ 触发，留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  disabled={inputsDisabled}
+                  value={draft.impliedApyHighPct}
+                  placeholder="16"
+                  onChange={e => setDraft({ ...draft, impliedApyHighPct: e.target.value })}
+                />
+              </label>
+              <label className="capyt-field">
+                <span>Implied APY 下限 %（≤ 触发，留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  disabled={inputsDisabled}
+                  value={draft.impliedApyLowPct}
+                  placeholder="9.5"
+                  onChange={e => setDraft({ ...draft, impliedApyLowPct: e.target.value })}
+                />
+              </label>
+              <label className="capyt-field">
+                <span>Underlying APY 上限 %（选填）</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  disabled={inputsDisabled}
+                  value={draft.underlyingApyHighPct}
+                  placeholder="留空关闭"
+                  onChange={e => setDraft({ ...draft, underlyingApyHighPct: e.target.value })}
+                />
+              </label>
+              <label className="capyt-field">
+                <span>Underlying APY 下限 %（选填）</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  disabled={inputsDisabled}
+                  value={draft.underlyingApyLowPct}
+                  placeholder="留空关闭"
+                  onChange={e => setDraft({ ...draft, underlyingApyLowPct: e.target.value })}
+                />
+              </label>
+            </div>
+          </fieldset>
+
+          <fieldset className="capyt-alert-group">
+            <legend>Morpho 与大额买 PT</legend>
+            <div className="capyt-alert-group-grid">
+              <label className="capyt-field">
+                <span>Morpho 池存款激活门槛 USD（留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  disabled={inputsDisabled}
+                  value={draft.morphoSupplyMinUsd}
+                  placeholder="100000"
+                  onChange={e => setDraft({ ...draft, morphoSupplyMinUsd: e.target.value })}
+                />
+              </label>
+              <label className="capyt-field">
+                <span>单笔大额买 PT 阈值 PT（留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  disabled={inputsDisabled}
+                  value={draft.ptBuyTxMinPt}
+                  placeholder="250000"
+                  onChange={e => setDraft({ ...draft, ptBuyTxMinPt: e.target.value })}
+                />
+              </label>
+              <label className="capyt-field">
+                <span>5 分钟累计买 PT 阈值 PT（留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  disabled={inputsDisabled}
+                  value={draft.ptBuy5mMinPt}
+                  placeholder="500000"
+                  onChange={e => setDraft({ ...draft, ptBuy5mMinPt: e.target.value })}
+                />
+              </label>
+            </div>
+          </fieldset>
+
+          <fieldset className="capyt-alert-group">
+            <legend>防抖与恢复策略</legend>
+            <div className="capyt-alert-group-grid">
+              <label className="capyt-field">
+                <span>同规则冷却时间（分钟）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  disabled={inputsDisabled}
+                  value={draft.cooldownMinutes}
+                  placeholder="30"
+                  onChange={e => setDraft({ ...draft, cooldownMinutes: e.target.value })}
+                />
+              </label>
+              <label className="capyt-field">
+                <span>恢复重武装回差（% / 百分点）</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  disabled={inputsDisabled}
+                  value={draft.hysteresisPct}
+                  placeholder="0.5"
+                  onChange={e => setDraft({ ...draft, hysteresisPct: e.target.value })}
+                />
+              </label>
+            </div>
+          </fieldset>
         </div>
 
         <div className="capyt-alerts-actions">
-          <button type="button" className="btn primary sm" disabled={disableSave} onClick={() => void save()}>
+          <button type="button" className="button primary sm" disabled={disableSave} onClick={() => void save()}>
             {saving ? '保存中…' : '保存告警设置'}
           </button>
           <button
             type="button"
-            className="btn ghost sm"
+            className="button secondary sm"
             disabled={!dirty || saving || reloading}
             onClick={() => {
               if (!editor) return;
-              setEditor({ ...editor, draft: capYtAlertConfigToDraft(editor.baseConfig) });
+              onEditorChange({ ...editor, draft: capYtAlertConfigToDraft(editor.baseConfig) });
               setNotice(null);
             }}
           >
             撤销修改
           </button>
           {remoteChanged || staleConflict ? (
-            <button type="button" className="btn ghost sm" disabled={reloading || saving} onClick={() => void reloadLatest()}>
+            <button type="button" className="button secondary sm" disabled={reloading || saving} onClick={() => void reloadLatest()}>
               {reloading ? '载入中…' : '载入最新设置'}
             </button>
           ) : null}
           <button
             type="button"
-            className="btn ghost sm"
+            className="button secondary sm"
             disabled={testing || !data.robotAvailable}
             onClick={() => void sendTest()}
           >
@@ -389,7 +435,7 @@ export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
         </div>
 
         {notice ? (
-          <p className={`panel-note ${notice.tone === 'error' ? 'err' : ''}`} role="status">{notice.text}</p>
+          <p className={`capyt-note ${notice.tone === 'error' ? 'err' : ''}`} role="status">{notice.text}</p>
         ) : null}
 
         <div className="capyt-alerts-history">
@@ -443,5 +489,5 @@ export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
         <TableEmpty>{alerts.status === 'loading' ? '正在加载告警设置…' : '暂未读取到告警配置'}</TableEmpty>
       )}
     </div>
-  </details>;
+  </section>;
 }

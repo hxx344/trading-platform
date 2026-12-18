@@ -14,6 +14,19 @@ export const CAP_YT_POLL_MS = 15_000;
 export const CAP_YT_HISTORY_POLL_MS = 60_000;
 export const CAP_YT_READ_TIMEOUT_MS = 12_000;
 
+export type CapYtTab = 'overview' | 'hedge' | 'market' | 'alerts';
+
+export const CAP_YT_TABS: readonly { id: CapYtTab; label: string }[] = [
+  { id: 'overview', label: '仓位与收益' },
+  { id: 'hedge', label: '对冲方案与空单' },
+  { id: 'market', label: '全网与市场' },
+  { id: 'alerts', label: '告警与配置' },
+];
+
+export function capYtHref(tab: CapYtTab): string {
+  return tab === 'overview' ? '#/cap-yt' : `#/cap-yt/${tab}`;
+}
+
 export type CapYtChartTab = 'yt' | 'cap' | 'decay';
 
 export const CAP_YT_CHART_TABS: readonly { id: CapYtChartTab; label: string }[] = [
@@ -95,6 +108,18 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
   const sources = capYtSourcesAt(data.sources, at, data.staleAfterMs);
   const funding = data.funding.map(row => capYtVenueAt(row, at, data.staleAfterMs));
   if (sources.price.ok) return { ...data, sources, funding };
+  const positions = data.hedge.positions.map(row => row.source === 'manual'
+    ? {
+      ...row,
+      markPriceUsd: null,
+      unrealizedPnlUsd: null,
+      ...(typeof row.qty === 'number'
+        ? { notionalUsd: row.entryPriceUsd != null ? Math.round(row.qty * row.entryPriceUsd * 100) / 100 : null }
+        : {}),
+    }
+    : row);
+  const hasManual = positions.some(row => row.source === 'manual');
+  const hasMissingEntry = positions.some(row => row.entryPriceUsd == null);
   return {
     ...data, sources, funding,
     market: { ...data.market, capPriceUsd: null, capPriceSource: null },
@@ -104,9 +129,193 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
     })),
     hedge: {
       ...data.hedge,
-      positions: data.hedge.positions.map(row => row.source === 'manual'
-        ? { ...row, markPriceUsd: null, unrealizedPnlUsd: null } : row),
+      hedgedUnrealizedPnlUsd: hasManual ? null : data.hedge.hedgedUnrealizedPnlUsd,
+      lockedCapValueUsd: hasMissingEntry ? null : data.hedge.lockedCapValueUsd,
+      positions,
     },
+  };
+}
+
+export type CapYtHealthTone = 'ok' | 'warn' | 'err' | 'muted';
+
+export interface CapYtHealthItem {
+  id: string;
+  label: string;
+  value: string;
+  tone: CapYtHealthTone;
+  detail?: string;
+}
+
+export interface CapYtHealthSummary {
+  okCount: number;
+  activeCount: number;
+  errorCount: number;
+  warnCount: number;
+  tone: 'ok' | 'warn' | 'err';
+  label: string;
+}
+
+/** 汇总顶部数据源健康抽屉与告警页签明细（纯函数，无 DOM 依赖）。 */
+export function buildCapYtHealthItems(
+  data: Pick<CapYtSnapshotView, 'assetStatus' | 'market' | 'storage'> & {
+    sources: Omit<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding'>
+      & Partial<Pick<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding'>>;
+    morpho?: CapYtSnapshotView['morpho'];
+    alertsSummary?: CapYtSnapshotView['alertsSummary'];
+  },
+  sourceNow: number,
+): CapYtHealthItem[] {
+  const { assetStatus, market, sources, storage, alertsSummary } = data;
+  const morpho = data.morpho ?? { marketCount: 0, activeMarketCount: 0, totalSupplyUsd: null, totalBorrowUsd: null, markets: [] };
+  const morphoHealth = sources.morpho ?? { ok: false, at: null, error: null };
+  const posHealth = sources.positions ?? { ok: false, at: null, error: null };
+  const fundingHealth = sources.funding ?? { ok: false, at: null, error: null };
+  const toneOf = (h: { ok: boolean; error: string | null }): CapYtHealthTone =>
+    h.ok && !h.error ? 'ok' : h.error ? 'err' : 'warn';
+
+  const assetTone: CapYtHealthTone = sources.asset.error
+    ? 'err'
+    : !assetStatus.enabled || !assetStatus.imported
+      ? 'muted'
+      : sources.asset.ok
+        ? 'ok'
+        : 'warn';
+  const assetValue = sources.asset.error
+    ? sources.asset.error
+    : assetStatus.imported
+      ? `${assetStatus.evmWalletCount} 个地址`
+      : assetStatus.enabled
+        ? '未导入'
+        : '未启用';
+
+  const posTone: CapYtHealthTone = assetStatus.positionsStatus === 'unconfigured'
+    ? 'muted'
+    : posHealth.ok && !posHealth.error && assetStatus.positionsStatus === 'ok'
+      ? 'ok'
+      : (posHealth.error || assetStatus.positionsError || assetStatus.positionsStatus === 'unavailable')
+        ? 'err'
+        : 'warn';
+  const posValue = assetStatus.positionsStatus === 'unconfigured'
+    ? '未配置'
+    : posTone === 'ok'
+      ? `正常 · ${fmtAge(posHealth.at, sourceNow)}`
+      : (posHealth.error ?? assetStatus.positionsError ?? '等待同步');
+
+  return [
+    { id: 'asset', label: '资产 EVM', value: assetValue, tone: assetTone, detail: sources.asset.error ?? undefined },
+    {
+      id: 'rpc',
+      label: 'ETH RPC',
+      value: sources.rpc.ok ? `${sources.rpc.detail ?? '正常'} · ${fmtAge(sources.rpc.at, sourceNow)}` : (sources.rpc.error ?? '等待采样'),
+      tone: toneOf(sources.rpc),
+      detail: sources.rpc.error ?? undefined,
+    },
+    {
+      id: 'cap',
+      label: 'Cap API',
+      value: sources.cap.ok ? `正常 · ${fmtAge(sources.cap.at, sourceNow)}` : (sources.cap.error ?? '等待采样'),
+      tone: toneOf(sources.cap),
+      detail: sources.cap.error ?? undefined,
+    },
+    {
+      id: 'pendle',
+      label: 'Pendle',
+      value: sources.pendle.ok ? `正常 · ${fmtAge(sources.pendle.at, sourceNow)}` : (sources.pendle.error ?? '等待采样'),
+      tone: toneOf(sources.pendle),
+      detail: sources.pendle.error ?? undefined,
+    },
+    {
+      id: 'price',
+      label: 'CAP 价格',
+      value: sources.price.ok ? `${market.capPriceSource ? `${market.capPriceSource} ` : ''}${fmtPriceUsd(market.capPriceUsd)}` : (sources.price.error ?? '等待采样'),
+      tone: toneOf(sources.price),
+      detail: sources.price.error ?? undefined,
+    },
+    {
+      id: 'funding',
+      label: '资金费率',
+      value: fundingHealth.ok ? fmtAge(fundingHealth.at, sourceNow) : (fundingHealth.error ?? '等待采样'),
+      tone: toneOf(fundingHealth),
+      detail: fundingHealth.error ?? undefined,
+    },
+    {
+      id: 'positions',
+      label: '自动持仓',
+      value: posValue,
+      tone: posTone,
+      detail: posHealth.error ?? assetStatus.positionsError ?? undefined,
+    },
+    {
+      id: 'morpho',
+      label: 'Morpho',
+      value: morphoHealth.ok ? (morphoHealth.detail ?? `${morpho.marketCount} 池`) : (morphoHealth.error ?? '等待采样'),
+      tone: toneOf(morphoHealth),
+      detail: morphoHealth.error ?? undefined,
+    },
+    {
+      id: 'alerts',
+      label: '飞书告警',
+      value: alertsSummary?.enabled ? (alertsSummary.scanOk ? `已开启 (${alertsSummary.activeRuleCount} 项)` : '扫描异常') : '未开启',
+      tone: alertsSummary?.enabled ? (alertsSummary.scanOk ? 'ok' : 'err') : 'muted',
+    },
+    {
+      id: 'storage',
+      label: '本地库',
+      value: storage.degraded ? '降级只读' : '正常',
+      tone: storage.degraded ? 'err' : 'ok',
+      detail: storage.error ?? undefined,
+    },
+  ];
+}
+
+export function summarizeCapYtHealth(
+  items: readonly CapYtHealthItem[],
+  snapFailed = false,
+): CapYtHealthSummary {
+  const active = items.filter(item => item.tone !== 'muted');
+  const okCount = active.filter(item => item.tone === 'ok').length;
+  const errorCount = active.filter(item => item.tone === 'err').length;
+  const warnCount = active.filter(item => item.tone === 'warn').length;
+  const activeCount = active.length;
+  if (snapFailed || errorCount > 0) {
+    const errText = errorCount > 0 ? `${errorCount} 项异常` : '刷新异常';
+    return { okCount, activeCount, errorCount, warnCount, tone: 'err', label: `数据源 ${okCount}/${activeCount} · ${errText}` };
+  }
+  if (warnCount > 0) {
+    return { okCount, activeCount, errorCount, warnCount, tone: 'warn', label: `数据源 ${okCount}/${activeCount} 同步中` };
+  }
+  return { okCount, activeCount, errorCount, warnCount, tone: 'ok', label: `数据源 ${okCount}/${activeCount} 正常` };
+}
+
+export interface CapYtHedgeTotalsSummary {
+  count: number;
+  totalQty: number;
+  weightedEntryPriceUsd: number | null;
+  totalUnrealizedPnlUsd: number | null;
+  pnlComplete: boolean;
+}
+
+/** 仅在持仓与本地库均可靠时汇总已对冲空单合计行；存在任一空单缺失浮盈亏时总浮盈亏返回 null（不拼半数合计）。 */
+export function summarizeCapYtHedgePositions(
+  hedge: Pick<CapYtSnapshotView['hedge'], 'totalHedgedCap' | 'weightedEntryPriceUsd' | 'positions'>,
+  positionsOk: boolean,
+): CapYtHedgeTotalsSummary | null {
+  if (!positionsOk || hedge.positions.length === 0) return null;
+  let pnlSum = 0;
+  let pnlComplete = true;
+  for (const row of hedge.positions) {
+    if (typeof row.unrealizedPnlUsd === 'number' && Number.isFinite(row.unrealizedPnlUsd)) {
+      pnlSum += row.unrealizedPnlUsd;
+    } else {
+      pnlComplete = false;
+    }
+  }
+  return {
+    count: hedge.positions.length,
+    totalQty: hedge.totalHedgedCap,
+    weightedEntryPriceUsd: hedge.weightedEntryPriceUsd,
+    totalUnrealizedPnlUsd: pnlComplete ? Math.round(pnlSum * 100) / 100 : null,
+    pnlComplete,
   };
 }
 

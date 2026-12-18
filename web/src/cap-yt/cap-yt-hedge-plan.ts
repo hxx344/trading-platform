@@ -174,6 +174,53 @@ export interface CapYtHedgePlanDrafts {
   anchorPrice: string;
 }
 
+export type StoredHedgePlanDrafts = Required<CapYtHedgePlanDrafts>;
+
+export const CAP_YT_HEDGE_DRAFT_STORAGE_KEY = 'tp-capyt-hedge-plan';
+
+export const DEFAULT_HEDGE_PLAN_DRAFTS: StoredHedgePlanDrafts = {
+  mode: CAP_YT_HEDGE_MODE_DEFAULT,
+  gamma: CAP_YT_EXPIRY_GAMMA_DEFAULT,
+  multiple: String(CAP_YT_PUMP_MULTIPLE_DEFAULT),
+  budget: '',
+  anchor: 'relative',
+  anchorPrice: '',
+};
+
+export function decodeHedgePlanDrafts(raw: string | null): StoredHedgePlanDrafts {
+  if (!raw) return DEFAULT_HEDGE_PLAN_DRAFTS;
+  try {
+    const rec = JSON.parse(raw) as Record<string, unknown>;
+    if (!rec || typeof rec !== 'object') return DEFAULT_HEDGE_PLAN_DRAFTS;
+    const str = (v: unknown, max: number, dflt: string) => (typeof v === 'string' && v.length <= max ? v : dflt);
+    return {
+      mode: normalizeHedgeMode(rec.mode),
+      gamma: normalizeExpiryGamma(rec.gamma),
+      multiple: str(rec.multiple, 12, DEFAULT_HEDGE_PLAN_DRAFTS.multiple),
+      budget: str(rec.budget, 16, ''),
+      anchor: rec.anchor === 'absolute' ? 'absolute' : 'relative',
+      anchorPrice: str(rec.anchorPrice, 16, ''),
+    };
+  } catch {
+    return DEFAULT_HEDGE_PLAN_DRAFTS;
+  }
+}
+
+export interface CapYtHedgeActionSummary {
+  kind: 'add' | 'reduce' | 'balanced';
+  qty: number;
+  tone: 'warn' | 'info' | 'ok';
+}
+
+/** 仅在有效方案存在时生成 KPI #4 与页签的调整建议摘要；方案不可用时严格返回 null。 */
+export function summarizeCapYtHedgeAction(plan: Pick<CapYtHedgePlan, 'adjustCap'> | null): CapYtHedgeActionSummary | null {
+  if (!plan || !Number.isFinite(plan.adjustCap)) return null;
+  if (Math.abs(plan.adjustCap) < 1) return { kind: 'balanced', qty: 0, tone: 'ok' };
+  return plan.adjustCap > 0
+    ? { kind: 'add', qty: plan.adjustCap, tone: 'warn' }
+    : { kind: 'reduce', qty: Math.abs(plan.adjustCap), tone: 'info' };
+}
+
 export function normalizeHedgeMode(raw: unknown): CapYtHedgeMode {
   return raw === 'pump' ? 'pump' : CAP_YT_HEDGE_MODE_DEFAULT;
 }

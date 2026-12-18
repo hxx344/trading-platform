@@ -1,4 +1,4 @@
-// Cap Pendle YT-stcUSD 监控页真实无头 Chrome 浏览器验收（1280×800 与 390×844，严格 CSP）。
+// Cap Pendle YT-stcUSD 监控页真实无头 Chrome 浏览器验收（1280×800 与 390×844，严格 CSP，4 分区子路由）。
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, CAP_YT_MORPHO_CORE_MARKET } from '../../src/cap-yt/contracts.ts';
@@ -18,10 +18,25 @@ before(async () => {
 });
 after(async () => { await browser?.close().catch(() => {}); });
 
+async function assertCleanLayout(page, label) {
+  const layout = await page.evaluate(() => {
+    const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+    const inlineStyles = [...document.querySelectorAll('.capyt-page [style]')].filter(el => !el.closest('.svg-plot')).length;
+    const text = document.body.innerText;
+    return { overflow, inlineStyles, text };
+  });
+  assert.ok(layout.overflow <= 1, `${label} 水平溢出 ${layout.overflow}px`);
+  assert.equal(layout.inlineStyles, 0, `${label} 不允许在业务组件写内联 style`);
+  assert.equal(layout.text.includes(W1_ADDR), false, `${label} 页面文本绝不含用户完整 EVM 地址`);
+  assert.equal(layout.text.includes(W2_ADDR), false, `${label} 页面文本绝不含用户完整 EVM 地址`);
+}
+
 async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0) } = {}) {
   let clock = initialClock;
   let sourceMode = 'live';
   let block = 22_000_100;
+  let alertsPollCount = 0;
+  let historyPollCount = 0;
   const sentTests = [];
   const site = await serve(t, async h => {
     const feed = createCapYtFeed({
@@ -221,12 +236,18 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
     return {
       moduleHttp: registerModuleHttp([capYtHttp({
         view: opts => feed.view(opts),
-        history: (range, sig) => feed.history(range, sig),
+        history: (range, sig) => {
+          historyPollCount += 1;
+          return feed.history(range, sig);
+        },
         refresh: sig => feed.refreshNow(sig),
         saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
         saveManualHedge: input => feed.saveManualHedge(input),
         deleteManualHedge: id => feed.deleteManualHedge(id),
-        alertsView: () => feed.alertsView(),
+        alertsView: () => {
+          alertsPollCount += 1;
+          return feed.alertsView();
+        },
         saveAlerts: body => feed.saveAlerts(body),
         testAlert: () => feed.testAlert(),
       })]),
@@ -241,7 +262,9 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
   await page.goto(site.origin + '/#/cap-yt');
   await page.getByRole('heading', { name: 'Cap Pendle YT-stcUSD' }).waitFor();
   return {
-    page, consoleErrors, failedUrls, sentTests,
+    page, site, consoleErrors, failedUrls, sentTests,
+    getAlertsPollCount: () => alertsPollCount,
+    getHistoryPollCount: () => historyPollCount,
     async refreshWith(mode) {
       sourceMode = mode;
       clock += 30_000;
@@ -251,58 +274,48 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
 }
 
 describe('cap-yt browser', { concurrency: 2 }, () => {
-  test('桌面 1280×800：核心面板、图表切换、成本编辑、手动对冲增删改与零地址泄露', async t => {
-    const { page, consoleErrors, failedUrls, sentTests, refreshWith } = await startCapYtPage(t, viewport);
+  test('桌面 1280×800：4 分区路由、双进度条、健康抽屉、成本编辑、对冲方案与空单、告警 L089 与 R3 时效保护', async t => {
+    const { page, site, consoleErrors, failedUrls, sentTests, getAlertsPollCount, getHistoryPollCount, refreshWith } = await startCapYtPage(t, viewport);
 
-    // 校验核心文本、Morpho 借贷池面板与零 42 位用户地址泄露（合约折叠区未展开）
+    // 1) 首屏「仓位与收益」持久框架 + 市场速览 + 情景矩阵 + 钱包仓位
     const bodyText = await page.evaluate(() => document.body.innerText);
     assert.ok(bodyText.includes('我的 YT-stcUSD 仓位'));
     assert.ok(bodyText.includes('已累计 $CAP 奖励'));
+    assert.ok(bodyText.includes('预期净盈亏（当前规模）'));
+    assert.ok(bodyText.includes('已对冲 CAP 永续空单'));
     assert.ok(bodyText.includes('主力钱包 (…1a2b)'));
     assert.ok(bodyText.includes('链上待下小时计入'));
-    assert.ok(bodyText.includes('PT-stcUSD / USDC'));
-    assert.ok(bodyText.includes('待放量 / 冒烟'));
-    assert.equal(bodyText.includes(W1_ADDR), false, '页面文本绝不含用户完整 EVM 地址');
-    assert.equal(bodyText.includes(W2_ADDR), false, '页面文本绝不含用户完整 EVM 地址');
+    assert.equal(getHistoryPollCount(), 0, '首屏 overview 不轮询 /api/cap-yt/history');
+    assert.equal(getAlertsPollCount(), 0, '首屏 overview 不轮询 /api/cap-yt/alerts');
 
-    // 校验 YT 到期进度条（桌面用例时钟早于起息日：活动未开始，进度 0%，给出剩余倒计时）
+    // 校验单行双进度条（YT 到期进度 + $65M 扩容门槛）
     const maturityRegion = page.getByRole('region', { name: 'YT 到期进度' });
     await maturityRegion.getByText('活动未开始').waitFor();
     await maturityRegion.getByText(/距到期还剩 116 天 1[56] 小时/).waitFor();
     await maturityRegion.getByText('起息 2026-11-26 09:00 UTC').waitFor();
     await maturityRegion.getByText('到期 2027-03-18 00:00 UTC').waitFor();
-    const desktopProgress = Number(await maturityRegion.locator('progress').getAttribute('value'));
-    assert.equal(desktopProgress, 0);
+    assert.equal(Number(await maturityRegion.locator('progress').getAttribute('value')), 0);
 
-    // 校验多所 CAP 资金费率表的单边未平仓量与覆盖合计行
-    const fundingRegion = page.getByRole('region', { name: '多所 CAP 永续资金费率' });
-    await fundingRegion.getByText(/未平仓量按单边 USD/).waitFor();
-    await fundingRegion.locator('tbody').getByText('$18.50M').waitFor();
-    await fundingRegion.locator('tbody').getByText('$5.62M').waitFor();
-    await fundingRegion.locator('tbody').getByText('$1.94M').waitFor();
-    await fundingRegion.locator('tbody').getByText('$880.0k').waitFor();
-    const fundingFooter = fundingRegion.locator('tfoot');
-    await fundingFooter.getByText('合计').waitFor();
-    await fundingFooter.getByText('4/5 所').waitFor();
-    await fundingFooter.getByText('$26.94M').waitFor();
+    const expansionRegion = page.getByRole('region', { name: '全网扩容门槛进度' });
+    await expansionRegion.getByText(/15\.97M \/ 65\.00M/).waitFor();
+    const expVal = Number(await expansionRegion.locator('progress').getAttribute('value'));
+    assert.ok(expVal > 24 && expVal < 25, `扩容门槛进度异常: ${expVal}`);
 
-    // 无水平溢出、无非 tooltip 内联 style
-    const layout = await page.evaluate(() => {
-      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
-      const inlineStyles = [...document.querySelectorAll('.capyt-page [style]')].filter(el => !el.closest('.svg-plot')).length;
-      return { overflow, inlineStyles };
-    });
-    assert.ok(layout.overflow <= 1, `桌面端水平溢出 ${layout.overflow}px`);
-    assert.equal(layout.inlineStyles, 0, '不允许在业务组件写内联 style');
+    // 页头数据源健康按钮：默认收起，点击展开与收起
+    const healthBtn = page.getByRole('button', { name: /数据源 .* 正常/ });
+    assert.equal(await healthBtn.getAttribute('aria-expanded'), 'false');
+    await healthBtn.click();
+    assert.equal(await healthBtn.getAttribute('aria-expanded'), 'true');
+    const healthDrawer = page.getByRole('region', { name: '数据源健康详情' });
+    await healthDrawer.getByText('mock-rpc').waitFor();
+    await healthDrawer.getByText('自动持仓').waitFor();
+    await assertCleanLayout(page, '桌面 overview + 健康抽屉');
+    await page.keyboard.press('Escape');
+    await healthDrawer.waitFor({ state: 'hidden' });
 
     // 立即刷新 -> 触发 10 秒冷却提示
     await page.getByRole('button', { name: '立即刷新' }).click();
     await page.getByText(/冷却中/).waitFor();
-
-    // 图表页签与周期切换
-    await page.getByRole('tab', { name: '全网累计已发 $CAP' }).click();
-    await page.getByRole('button', { name: '30天' }).click();
-    await page.locator('.capyt-chart-box svg').waitFor();
 
     // 钱包成本编辑并持久化（W1 录入 $42,500 + W2 150k YT 回退现值 $6,675 = 混合基准 $49,175）
     const costInput = page.locator('.capyt-inline-edit input').first();
@@ -310,13 +323,22 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.locator('.capyt-inline-edit button', { hasText: '保存' }).first().click();
     await page.getByText('已录入 + 现值折算 $49,175.00').waitFor();
 
-    // 建议对冲：默认进入「临到期渐进 (γ=1)」并展示日期对冲节奏表，支持曲线档位、预算、绝对锚、折叠压力表及切回「暴涨容错」
+    // 2) 切换到「对冲方案与空单」（#/cap-yt/hedge）
+    const subNav = page.getByRole('navigation', { name: 'Cap YT 分区导航' });
+    await subNav.getByRole('link', { name: /对冲方案与空单/ }).click();
+    assert.equal(await page.evaluate(() => location.hash), '#/cap-yt/hedge');
+
+    // 验证外壳 .open-pages 只保留 1 个 Cap YT 标签且记住子路由
+    const capYtTabsCount = await page.locator('.open-pages .page-tab', { hasText: 'Cap YT' }).count();
+    assert.equal(capYtTabsCount, 1, '同一模块跨子页签只能有 1 个顶部标签');
+
     const planPanel = page.getByRole('region', { name: '建议对冲与暴涨容错' });
     await planPanel.getByRole('heading', { name: /临到期渐进 γ=1/ }).waitFor();
     await planPanel.getByText('个人累计进度 s（已累计 / 预期总计）').waitFor();
     const scheduleTable = planPanel.getByRole('table', { name: '日期对冲节奏表' });
     await scheduleTable.locator('tr.capyt-row-highlight', { hasText: '现在' }).waitFor();
     await scheduleTable.locator('tr', { hasText: '2027-03-18' }).waitFor();
+
     await planPanel.getByRole('button', { name: '偏早锁利 (γ=0.5)' }).click();
     await planPanel.getByRole('heading', { name: /临到期渐进 γ=0\.5/ }).waitFor();
     await planPanel.getByRole('button', { name: '满空已累计 (γ=0)' }).click();
@@ -324,11 +346,13 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await planPanel.getByRole('button', { name: '均衡 (γ=1)' }).click();
     await planPanel.getByRole('heading', { name: /临到期渐进 γ=1/ }).waitFor();
 
-    // 展开折叠币价压力表
-    await planPanel.locator('.capyt-sub-details summary').click();
+    // 原地切换到「币价压力表」再切回「日期对冲节奏表」
+    await planPanel.getByRole('tab', { name: /币价压力表/ }).click();
     await planPanel.getByRole('table', { name: '币价压力表' }).locator('tr.capyt-row-highlight').waitFor();
+    await planPanel.getByRole('tab', { name: '日期对冲节奏表' }).click();
+    await scheduleTable.waitFor();
 
-    // 预算受限与绝对价格上限在日期节奏表中的呈现
+    // 预算受限与绝对价格上限
     await planPanel.getByLabel(/空单保证金预算/).fill('100');
     await planPanel.getByText('（受保证金预算限制）').waitFor();
     await scheduleTable.locator('.capyt-tag.warn', { hasText: '受限' }).first().waitFor();
@@ -345,10 +369,9 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await planPanel.getByRole('button', { name: '相对现价' }).click();
     await planPanel.getByLabel(/空单保证金预算/).fill('');
 
-    // 切换至「暴涨容错」模式核验原有时间 × 价格表与压力表回归
+    // 切至「暴涨容错」模式：主表自动切为时间×价格表，可原地切换币价压力表
     await planPanel.getByRole('button', { name: '暴涨容错' }).click();
     await planPanel.getByRole('heading', { name: /90 天容错 10×/ }).waitFor();
-    await planPanel.getByRole('table', { name: '币价压力表' }).locator('tr.capyt-row-highlight').waitFor();
     const planGrid = planPanel.getByRole('table', { name: '时间与价格双维度对冲表' });
     await planGrid.locator('tr.capyt-row-highlight', { hasText: '现在' }).waitFor();
     await planPanel.getByLabel(/容错倍数/).fill('8');
@@ -356,6 +379,8 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await planPanel.getByLabel(/空单保证金预算/).fill('100');
     await planPanel.getByText('（受保证金预算限制）').waitFor();
     await planGrid.locator('td.num', { hasText: '%' }).first().waitFor();
+    await planPanel.getByRole('tab', { name: /币价压力表/ }).click();
+    await planPanel.getByRole('table', { name: '币价压力表' }).locator('tr.capyt-row-highlight').waitFor();
     await planPanel.getByLabel(/容错倍数/).fill('1');
     await planPanel.getByText(/容错倍数须在/).waitFor();
     await planPanel.getByLabel(/容错倍数/).fill('10');
@@ -363,26 +388,65 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await planPanel.getByRole('button', { name: '临到期渐进' }).click();
     await planPanel.getByRole('heading', { name: /临到期渐进 γ=1/ }).waitFor();
 
-    // 手动 CAP 对冲新增 -> 编辑 -> 删除
-    const hedgeForm = page.locator('.capyt-hedge-form');
+    // 已对冲空单合计行 + 手动对冲折叠表单 CRUD
+    const hedgeSection = page.getByRole('region', { name: 'CAP 空单对冲明细' });
+    await hedgeSection.locator('tfoot').getByText('合计').waitFor();
+    await hedgeSection.locator('tfoot').getByText('1 笔').waitFor();
+    assert.equal(await hedgeSection.locator('.capyt-hedge-form').count(), 0, '手动对冲表单默认收起');
+
+    await hedgeSection.getByRole('button', { name: '登记手动对冲' }).click();
+    const hedgeForm = hedgeSection.locator('.capyt-hedge-form');
+    await hedgeForm.waitFor();
     await hedgeForm.getByLabel('交易所').fill('Variational');
     await hedgeForm.getByLabel('做空 CAP 数量').fill('120000');
     await hedgeForm.getByLabel('开仓均价 USD（选填）').fill('0.0415');
     await hedgeForm.getByLabel('备注（选填）').fill('浏览器验收补仓');
-    await hedgeForm.getByRole('button', { name: '登记手动对冲' }).click();
-    await page.getByText('Variational').first().waitFor();
-    await page.getByText('浏览器验收补仓').waitFor();
+    await hedgeForm.getByRole('button', { name: '保存手动对冲' }).click();
+    await hedgeSection.getByText('Variational').first().waitFor();
+    await hedgeSection.getByText('浏览器验收补仓').waitFor();
+    await hedgeSection.locator('tfoot').getByText('2 笔').waitFor();
+    assert.equal(await hedgeSection.locator('.capyt-hedge-form').count(), 0, '保存后表单自动收起');
 
-    await page.getByRole('button', { name: '编辑' }).first().click();
+    // 点击「编辑」自动展开表单
+    await hedgeSection.getByRole('button', { name: '编辑' }).first().click();
+    await hedgeForm.waitFor();
     await hedgeForm.getByLabel('备注（选填）').fill('浏览器验收已更新');
     await hedgeForm.getByRole('button', { name: '更新手动对冲' }).click();
-    await page.getByText('浏览器验收已更新').waitFor();
+    await hedgeSection.getByText('浏览器验收已更新').waitFor();
 
-    await page.getByRole('button', { name: '删除' }).first().click();
+    await hedgeSection.getByRole('button', { name: '删除' }).first().click();
     await page.waitForFunction(() => !document.body.innerText.includes('浏览器验收已更新'));
+    await hedgeSection.locator('tfoot').getByText('1 笔').waitFor();
 
-    // 展开飞书监控与告警折叠面板：启用、修改阈值保存、发送测试通知
-    await page.locator('.capyt-alerts-summary').click();
+    // 多所资金费率表的单边未平仓量与覆盖合计行
+    const fundingRegion = page.getByRole('region', { name: '多所 CAP 永续资金费率' });
+    await fundingRegion.getByText(/未平仓量按单边 USD/).waitFor();
+    await fundingRegion.locator('tbody').getByText('$18.50M').waitFor();
+    await fundingRegion.locator('tbody').getByText('$5.62M').waitFor();
+    await fundingRegion.locator('tbody').getByText('$1.94M').waitFor();
+    await fundingRegion.locator('tbody').getByText('$880.0k').waitFor();
+    const fundingFooter = fundingRegion.locator('tfoot');
+    await fundingFooter.getByText('合计').waitFor();
+    await fundingFooter.getByText('4/5 所').waitFor();
+    await fundingFooter.getByText('$26.94M').waitFor();
+    await assertCleanLayout(page, '桌面 hedge');
+
+    // 3) 切换到「全网与市场」（#/cap-yt/market）：图表切换与 Morpho 借贷池
+    await subNav.getByRole('link', { name: /全网与市场/ }).click();
+    assert.equal(await page.evaluate(() => location.hash), '#/cap-yt/market');
+    await page.locator('.capyt-chart-box svg').waitFor();
+    assert.ok(getHistoryPollCount() >= 1, '切入 market 后拉取历史曲线');
+    await page.getByRole('tab', { name: '全网累计已发 $CAP' }).click();
+    await page.getByRole('button', { name: '30天' }).click();
+    await page.locator('.capyt-chart-box svg').waitFor();
+    const morphoRegion = page.getByRole('region', { name: 'Morpho PT-stcUSD 借贷池状态' });
+    await morphoRegion.getByText('PT-stcUSD / USDC').waitFor();
+    await morphoRegion.getByText('待放量 / 冒烟').waitFor();
+    await assertCleanLayout(page, '桌面 market');
+
+    // 4) 切换到「告警与配置」（#/cap-yt/alerts）：默认直接展开，验证保存、测试通知与 L089 跨页签草稿保留
+    await subNav.getByRole('link', { name: /告警与配置/ }).click();
+    assert.equal(await page.evaluate(() => location.hash), '#/cap-yt/alerts');
     const alertsPanel = page.locator('.capyt-alerts-panel');
     await alertsPanel.getByLabel(/启用飞书告警/).check();
     await alertsPanel.getByLabel(/Implied APY 上限/).fill('17.5');
@@ -394,7 +458,19 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await alertsPanel.getByText(/已发送测试卡片到「测试飞书机器人」/).waitFor();
     assert.equal(sentTests.length, 1);
 
-    // 成本已成功保存，但旧响应晚于本轮价格失败到达。放行后不得恢复旧方案。
+    // 验证 L089：修改未保存草稿 -> 切离 alerts -> 切回仍保留草稿
+    await alertsPanel.getByLabel(/Implied APY 上限/).fill('18.8');
+    await subNav.getByRole('link', { name: '仓位与收益' }).click();
+    assert.equal(await page.evaluate(() => location.hash), '#/cap-yt');
+    await subNav.getByRole('link', { name: /告警与配置/ }).click();
+    assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '18.8', '切走切回不得丢失未保存告警草稿');
+    await alertsPanel.getByRole('button', { name: '撤销修改' }).click();
+    assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '17.5');
+    await page.getByRole('region', { name: '主网合约与活动口径说明' }).getByText(CAP_YT_CONTRACTS.market).waitFor();
+    await assertCleanLayout(page, '桌面 alerts');
+
+    // 5) R3 回归：成本保存迟到响应晚于本轮价格失效到达，放行后不得恢复旧方案、KPI #4 与 Tab 严禁展示建议动作
+    await subNav.getByRole('link', { name: '仓位与收益' }).click();
     const held = Promise.withResolvers();
     const release = Promise.withResolvers();
     await page.route('**/api/cap-yt/cost-basis', async route => {
@@ -408,47 +484,58 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     try {
       await held.promise;
       await refreshWith('rateOnly');
-      await planPanel.getByText('等待有效的 CAP 价格').waitFor();
+      // 价格失效时顶部数据源按钮必须标红异常，且 KPI #4 与对冲 Tab 严禁展示加空/减空/已到位
+      await page.getByRole('button', { name: /数据源 .*异常/ }).waitFor();
+      assert.equal(await page.locator('.capyt-kpi-action').count(), 0, '价格失效时 KPI #4 严禁展示建议动作');
+      assert.equal(await subNav.getByRole('link', { name: /对冲方案与空单/ }).locator('.capyt-tab-chip').count(), 0, '价格失效时对冲 Tab 严禁展示建议徽标');
     } finally {
       release.resolve();
     }
     await page.locator('.capyt-inline-edit button', { hasText: '保存中' }).waitFor({ state: 'hidden' });
+
+    // 切入 hedge 验证迟到 POST 放行后仍停在「等待有效的 CAP 价格」且无任何建议文案
+    await subNav.getByRole('link', { name: /对冲方案与空单/ }).click();
     await planPanel.getByText('等待有效的 CAP 价格').waitFor();
     assert.doesNotMatch(await planPanel.innerText(), /当前空单 → 调整|加空|减空|建议空单/);
-    await page.getByRole('region', { name: '多所 CAP 永续资金费率' }).getByText('-0.0065%').waitFor();
+    await fundingRegion.getByText('-0.0065%').waitFor();
+
+    // 自动持仓过期（stale）：方案与空单合计行均撤下
     await refreshWith('stale');
     await planPanel.getByText(/等待自动持仓更新/).waitFor();
     assert.doesNotMatch(await planPanel.innerText(), /当前空单 → 调整|加空|减空|建议空单/);
+    assert.equal(await page.locator('.capyt-kpi-action').count(), 0, '自动持仓过期时 KPI #4 严禁展示建议动作');
+    assert.equal(await hedgeSection.locator('tfoot').count(), 0, '自动持仓过期时不得拼出空单合计行');
+
+    // 恢复 live：方案、KPI #4 与空单合计行均正常恢复，且启用告警后 PT 扫描异常状态正常透出
     await refreshWith('live');
     await planPanel.getByText('当前空单 → 调整').waitFor();
-    await page.locator('.capyt-alerts-summary').click();
-    await alertsPanel.getByRole('button', { name: '发送测试通知' }).waitFor({ state: 'hidden' });
-    await page.locator('.capyt-alerts-summary').click();
+    await hedgeSection.locator('tfoot').getByText('1 笔').waitFor();
+    await subNav.getByRole('link', { name: /告警与配置/ }).click();
     await alertsPanel.getByText('近 5 分钟净买暂不可用').waitFor();
     await alertsPanel.getByText(/PT 买入扫描.*测试扫描中断/).waitFor();
 
-    // 展开态下再次确认无水平溢出与零内联 style，并抽检 390×844 窄屏下带日期节奏表的布局不溢出
-    const expandedLayout = await page.evaluate(() => {
-      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
-      const inlineStyles = [...document.querySelectorAll('.capyt-page [style]')].filter(el => !el.closest('.svg-plot')).length;
-      return { overflow, inlineStyles };
-    });
-    assert.ok(expandedLayout.overflow <= 1, `展开告警面板后桌面端水平溢出 ${expandedLayout.overflow}px`);
-    assert.equal(expandedLayout.inlineStyles, 0, '告警面板不允许内联 style');
-
+    // 6) 窄屏 390×844 逐页签抽检零水平溢出、零内联 style
     await page.setViewportSize(mobile);
-    const narrowPopulated = await page.evaluate(() => ({
-      overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-      inlineStyles: [...document.querySelectorAll('.capyt-page [style]')].filter(el => !el.closest('.svg-plot')).length,
-    }));
-    assert.ok(narrowPopulated.overflow <= 1, `带日期节奏表的 390px 窄屏水平溢出 ${narrowPopulated.overflow}px`);
-    assert.equal(narrowPopulated.inlineStyles, 0, '带日期节奏表的 390px 窄屏不允许内联 style');
+    for (const [hash, label] of [
+      ['#/cap-yt', '390px overview'],
+      ['#/cap-yt/hedge', '390px hedge'],
+      ['#/cap-yt/market', '390px market'],
+      ['#/cap-yt/alerts', '390px alerts'],
+    ]) {
+      await page.goto(site.origin + '/' + hash);
+      await page.getByRole('heading', { name: 'Cap Pendle YT-stcUSD' }).waitFor();
+      await assertCleanLayout(page, label);
+    }
+
+    // 未知子路由安全回落到总览驾驶舱
+    await page.goto(site.origin + '/#/cap-yt/unknown');
+    await page.waitForFunction(() => !document.querySelector('.capyt-page'));
 
     assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `非外壳可选接口零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
     assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
   });
 
-  test('移动端 390×844 与空地址引导态：无水平溢出且正常引导至资产页', async t => {
+  test('移动端 390×844 与空地址引导态：无水平溢出且空钱包不展示对冲建议', async t => {
     const { page, consoleErrors, failedUrls } = await startCapYtPage(t, mobile, {
       empty: true,
       initialClock: Date.UTC(2026, 11, 17, 12, 30, 0),
@@ -459,6 +546,12 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await mobileMaturity.getByText('已过 18.9% · 剩 81.1%').waitFor();
     const mobileProgress = Number(await mobileMaturity.locator('progress').getAttribute('value'));
     assert.ok(mobileProgress > 18.8 && mobileProgress < 19.1, `移动端 YT 进度值异常: ${mobileProgress}`);
+    assert.equal(await page.locator('.capyt-kpi-action').count(), 0, '空钱包态 KPI #4 严禁展示建议动作');
+    await assertCleanLayout(page, '移动端空钱包 overview');
+
+    // 切入 hedge：验证空钱包等待态与资金费率表合计行
+    const subNav = page.getByRole('navigation', { name: 'Cap YT 分区导航' });
+    await subNav.getByRole('link', { name: /对冲方案与空单/ }).click();
     const mobileFundingFooter = page.getByRole('region', { name: '多所 CAP 永续资金费率' }).locator('tfoot');
     await mobileFundingFooter.getByText('4/5 所').waitFor();
     await mobileFundingFooter.getByText('$26.94M').waitFor();
@@ -466,15 +559,13 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await planPanel.getByText('等待导入资产并配置 EVM 钱包').waitFor();
     assert.doesNotMatch(await planPanel.innerText(), /当前空单 → 调整|加空|减空|建议空单/);
     await page.getByRole('region', { name: 'CAP 空单对冲明细' }).getByText('资产自动', { exact: true }).waitFor();
-    await page.locator('.capyt-alerts-summary').click();
+    await assertCleanLayout(page, '移动端空钱包 hedge');
+
+    // 切入 alerts：直展无需点击 summary
+    await subNav.getByRole('link', { name: /告警与配置/ }).click();
     await page.locator('.capyt-alerts-panel').getByRole('button', { name: '发送测试通知' }).waitFor();
-    const mobileLayout = await page.evaluate(() => {
-      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
-      const inlineStyles = [...document.querySelectorAll('.capyt-page [style]')].filter(el => !el.closest('.svg-plot')).length;
-      return { overflow, inlineStyles };
-    });
-    assert.ok(mobileLayout.overflow <= 1, `移动端水平溢出 ${mobileLayout.overflow}px`);
-    assert.equal(mobileLayout.inlineStyles, 0, '移动端不允许在业务组件写内联 style');
+    await assertCleanLayout(page, '移动端空钱包 alerts');
+
     assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `非外壳可选接口零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
     assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
   });

@@ -20,7 +20,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     ['#/mev', 'mev', '链上'], ['#/mev/opportunities', 'mev', '链上'], ['#/mev/transactions', 'mev', '链上'], ['#/mev/pools', 'mev', '链上'], ['#/mev/settings', 'mev', '链上'], ['#/mev/deploy', 'mev', '链上'], ['#/mev/unknown', 'overview', '总览与资产'],
     ['#/chain-arb', 'chain-arb', '链上'],
     ['#/apyx', 'apyx', '链上'],
-    ['#/cap-yt', 'cap-yt', '链上'],
+    ['#/cap-yt', 'cap-yt', '链上'], ['#/cap-yt/', 'cap-yt', '链上'], ['#/cap-yt/hedge', 'cap-yt', '链上'], ['#/cap-yt/market', 'cap-yt', '链上'], ['#/cap-yt/alerts', 'cap-yt', '链上'], ['#/cap-yt/unknown', 'overview', '总览与资产'],
     ['#/fundingbook', 'fundingbook', '策略与风险'], ['#/fundingbook/plan', 'fundingbook', '策略与风险'], ['#/fundingbook/paper', 'fundingbook', '策略与风险'], ['#/fundingbook/settings', 'fundingbook', '策略与风险'], ['#/fundingbook/unknown', 'overview', '总览与资产'],
     ['#/funding-arb', 'funding-arb', '策略与风险'], ['#/funding-arb/crypto/CAP', 'funding-arb', '策略与风险'], ['#/funding-arb/equity/AAPL', 'funding-arb', '策略与风险'], ['#/funding-arb/invalid/CAP', 'overview', '总览与资产'],
     ['#/options', 'options', '期权'], ['#/options/rfq', 'options', '期权'], ['#/options/performance', 'options', '期权'], ['#/options/iv', 'options', '期权'],
@@ -57,6 +57,7 @@ test('已打开页面保留已解析的子路由，不复制查询参数或未�
   for (const hash of [
     '#/native-spread/BTCUSDT/binance/rh-lighter', '#/native-accounts/okx', '#/token-regime/ondo',
     '#/funding-arb', '#/funding-arb/crypto/CAP',
+    '#/cap-yt', '#/cap-yt/hedge', '#/cap-yt/market', '#/cap-yt/alerts',
     '#/options/iv', '#/varlighter/arb', '#/varlighter?tab=maker&unused=omit', '#/replay', '#/settings', '#/unknown',
   ]) {
     const route = parseRoute(hash), href = tabHref(route);

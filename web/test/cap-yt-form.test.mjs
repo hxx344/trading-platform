@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  buildCapYtHealthItems,
   buildCapYtPlotData,
+  CAP_YT_TABS,
   capYtDecayRow,
   capYtDisplayAt,
+  capYtHref,
   computeCapYtMaturityProgress,
   createCapYtSnapshotReceiver,
   EMPTY_MANUAL_HEDGE_DRAFT,
@@ -22,6 +25,8 @@ import {
   parseCapYtSnapshot,
   parseCostBasisDraft,
   parseManualHedgeDraft,
+  summarizeCapYtHealth,
+  summarizeCapYtHedgePositions,
 } from '../src/cap-yt/cap-yt-form.ts';
 
 test('parseCapYtSnapshot 与 parseCapYtHistory 拒绝畸形输入并接受合法载荷', () => {
@@ -97,16 +102,35 @@ test('下一轮读取前 CAP 价格到期时，依赖旧价的估值和手动浮
     market: { capPriceUsd: 0.1 },
     position: { dailyAccrualUsdNow: 23, netPnlUsd: 17, roiPct: 3, breakevenCapPriceUsd: 0.06 },
     scenarios: [{ expectedCapValueUsd: 12, netPnlUsd: 1, roiPct: 3, hedgedNetPnlUsd: 7 }],
-    hedge: { positions: [{ source: 'manual', unrealizedPnlUsd: 20 }, { source: 'asset', unrealizedPnlUsd: 10 }] },
+    hedge: {
+      hedgedUnrealizedPnlUsd: 30,
+      lockedCapValueUsd: 100,
+      positions: [
+        { source: 'manual', qty: 100, entryPriceUsd: 0.3, unrealizedPnlUsd: 20 },
+        { source: 'asset', qty: 100, entryPriceUsd: 0.2, unrealizedPnlUsd: 10 },
+      ],
+    },
   };
   assert.equal(capYtDisplayAt(snap, 181_000).position.netPnlUsd, 17);
+  assert.equal(capYtDisplayAt(snap, 181_000).hedge.hedgedUnrealizedPnlUsd, 30);
   const expired = capYtDisplayAt(snap, 181_001);
   assert.equal(expired.market.capPriceUsd, null);
   for (const key of ['dailyAccrualUsdNow', 'netPnlUsd', 'roiPct']) assert.equal(expired.position[key], null);
   for (const key of ['expectedCapValueUsd', 'netPnlUsd', 'roiPct', 'hedgedNetPnlUsd']) assert.equal(expired.scenarios[0][key], null);
   assert.equal(expired.position.breakevenCapPriceUsd, 0.06);
   assert.deepEqual(expired.hedge.positions.map(row => row.unrealizedPnlUsd), [null, 10]);
+  assert.equal(expired.hedge.hedgedUnrealizedPnlUsd, null);
   assert.equal(snap.hedge.positions[0].unrealizedPnlUsd, 20);
+  // 纯自动空单（不含手动单）的价格过期仍保留交易所自身浮盈亏
+  const assetOnly = capYtDisplayAt({
+    ...snap,
+    hedge: {
+      hedgedUnrealizedPnlUsd: 10,
+      lockedCapValueUsd: 20,
+      positions: [{ source: 'asset', qty: 100, entryPriceUsd: 0.2, unrealizedPnlUsd: 10 }],
+    },
+  }, 181_001);
+  assert.equal(assetOnly.hedge.hedgedUnrealizedPnlUsd, 10);
 });
 
 test('buildCapYtPlotData 处理空序列与双页签百万缩放', () => {
@@ -277,4 +301,71 @@ test('computeCapYtMaturityProgress 与 fmtDurationLeft 正确覆盖未开始、�
   assert.equal(fmtUtcDateShort(startAt), '2026-11-26 09:00 UTC');
   assert.equal(fmtUtcDateShort(maturityAt), '2027-03-18 00:00 UTC');
   assert.equal(fmtUtcDateShort(Number.NaN), '—');
+});
+
+test('Cap YT 分区页签链接、数据源健康汇总与空单合计行纯函数边界正确', () => {
+  assert.deepEqual(CAP_YT_TABS.map(t => capYtHref(t.id)), ['#/cap-yt', '#/cap-yt/hedge', '#/cap-yt/market', '#/cap-yt/alerts']);
+
+  const now = 1_770_000_060_000;
+  const okSource = { ok: true, at: now - 5_000, error: null };
+  const baseData = {
+    assetStatus: { enabled: true, imported: true, evmWalletCount: 2, positionsStatus: 'ok', positionsError: null },
+    market: { capPriceUsd: 0.04, capPriceSource: 'Gate' },
+    sources: {
+      asset: okSource,
+      rpc: { ...okSource, detail: 'mock-rpc' },
+      cap: okSource,
+      pendle: okSource,
+      price: okSource,
+      funding: okSource,
+      positions: okSource,
+      morpho: { ...okSource, detail: '1 池' },
+    },
+    storage: { degraded: false, error: null },
+    morpho: { marketCount: 1, activeMarketCount: 0, totalSupplyUsd: 10, totalBorrowUsd: 0, markets: [] },
+    alertsSummary: { enabled: false, robotAvailable: true, activeRuleCount: 0, scanOk: true, lastAlertAt: null },
+  };
+  const okItems = buildCapYtHealthItems(baseData, now);
+  assert.equal(okItems.length, 10);
+  const okSum = summarizeCapYtHealth(okItems, false);
+  assert.equal(okSum.tone, 'ok');
+  assert.equal(okSum.okCount, 9);
+  assert.equal(okSum.activeCount, 9);
+
+  const errItems = buildCapYtHealthItems({
+    ...baseData,
+    sources: { ...baseData.sources, price: { ok: false, at: null, error: '价格源超时' } },
+    storage: { degraded: true, error: 'sqlite readonly' },
+  }, now);
+  const errSum = summarizeCapYtHealth(errItems, false);
+  assert.equal(errSum.tone, 'err');
+  assert.equal(errSum.errorCount, 2);
+  assert.match(errSum.label, /2 项异常/);
+
+  // 持仓来源不可靠或为空时不返回合计行
+  const hedge = {
+    totalHedgedCap: 500_000,
+    weightedEntryPriceUsd: 0.042,
+    positions: [
+      { id: 'a', source: 'asset', qty: 380_000, entryPriceUsd: 0.0428, unrealizedPnlUsd: 1368 },
+      { id: 'm', source: 'manual', qty: 120_000, entryPriceUsd: 0.0395, unrealizedPnlUsd: 36 },
+    ],
+  };
+  assert.equal(summarizeCapYtHedgePositions(hedge, false), null);
+  assert.equal(summarizeCapYtHedgePositions({ ...hedge, positions: [] }, true), null);
+  const full = summarizeCapYtHedgePositions(hedge, true);
+  assert.deepEqual(full, {
+    count: 2,
+    totalQty: 500_000,
+    weightedEntryPriceUsd: 0.042,
+    totalUnrealizedPnlUsd: 1404,
+    pnlComplete: true,
+  });
+  // 价格过期导致任一手动单浮盈亏为 null 时，总浮盈亏必须为 null，避免拼接半数合计
+  const partial = summarizeCapYtHedgePositions({
+    ...hedge,
+    positions: [hedge.positions[0], { ...hedge.positions[1], unrealizedPnlUsd: null }],
+  }, true);
+  assert.equal(partial?.totalUnrealizedPnlUsd, null);
+  assert.equal(partial?.pnlComplete, false);
 });

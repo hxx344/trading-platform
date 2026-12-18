@@ -285,7 +285,7 @@ export function App() {
       case 'native-accounts': return <NativeAccountsPage focusVenue={route.venue} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;
       case 'apyx': return <ApyxPage tab={route.tab} onExpired={onExpired} />;
-      case 'cap-yt': return <CapYtPage onExpired={onExpired} />;
+      case 'cap-yt': return <CapYtPage tab={route.tab} onExpired={onExpired} />;
       case 'hynix': return <HynixPage onExpired={onExpired} />;
       case 'goldoil': return <GoldOilPage onExpired={onExpired} />;
       case 'oil': return <OilPage onExpired={onExpired} />;

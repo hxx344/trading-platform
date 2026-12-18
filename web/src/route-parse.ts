@@ -5,12 +5,14 @@ import { VENUES, type Venue } from '../../src/core/venues.ts';
 import type { NativePair } from '../../src/native-contracts.ts';
 import type { CexWickTab } from './cex-wick/cex-wick-form.ts';
 import type { ApyxTab } from './apyx-exec-form.ts';
+import type { CapYtTab } from './cap-yt/cap-yt-form.ts';
 import type { ExDivTab } from './exdiv-arb/exdiv-arb-form.ts';
 import { nativePair } from './native-pair-route.ts';
-export type Route = { page: 'overview' } | { page: 'analytics' } | { page: 'native-spread'; pair: NativePair | null } | { page: 'native-accounts'; venue: Venue | null } | { page: 'status' } | { page: 'logs' } | { page: 'crowdsec' } | { page: 'audit' } | { page: 'xyz-lab' } | { page: 'replay' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'funding-arb'; assetKey: string | null } | { page: 'crossex' } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
+export type Route = { page: 'overview' } | { page: 'analytics' } | { page: 'native-spread'; pair: NativePair | null } | { page: 'native-accounts'; venue: Venue | null } | { page: 'status' } | { page: 'logs' } | { page: 'crowdsec' } | { page: 'audit' } | { page: 'xyz-lab' } | { page: 'replay' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt'; tab: CapYtTab } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'funding-arb'; assetKey: string | null } | { page: 'crossex' } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
 const CEX_WICK_ROUTE_TABS: readonly CexWickTab[] = ['universe', 'settings', 'history'];
 const EXDIV_ROUTE_TABS: readonly ExDivTab[] = ['desk', 'positions', 'settings'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
+const CAP_YT_ROUTE_TABS: readonly CapYtTab[] = ['hedge', 'market', 'alerts'];
 export type FundingBookTab = 'overview' | 'plan' | 'paper' | 'settings';
 const FUNDINGBOOK_TABS: readonly FundingBookTab[] = ['plan', 'paper', 'settings'];
 export type MevTab = 'overview' | 'opportunities' | 'transactions' | 'pools' | 'settings' | 'deploy';
@@ -75,7 +77,8 @@ export function parseRoute(hash: string): Route {
   if (hash.startsWith('#/exdiv-arb/')) { const tab = EXDIV_ROUTE_TABS.find(item => hash === `#/exdiv-arb/${item}`); if (tab) return { page: 'exdiv-arb', tab }; }
   if (hash === '#/apyx') return { page: 'apyx', tab: 'monitor' };
   if (hash.startsWith('#/apyx/')) { const tab = APYX_ROUTE_TABS.find(item => hash === `#/apyx/${item}`); if (tab) return { page: 'apyx', tab }; }
-  if (hash === '#/cap-yt') return { page: 'cap-yt' };
+  if (hash === '#/cap-yt' || hash === '#/cap-yt/') return { page: 'cap-yt', tab: 'overview' };
+  if (hash.startsWith('#/cap-yt/')) { const tab = CAP_YT_ROUTE_TABS.find(item => hash === `#/cap-yt/${item}`); if (tab) return { page: 'cap-yt', tab }; }
   if (hash === '#/fundingbook') return { page: 'fundingbook', tab: 'overview' };
   if (hash.startsWith('#/fundingbook/')) { const tab = FUNDINGBOOK_TABS.find(item => hash === `#/fundingbook/${item}`); if (tab) return { page: 'fundingbook', tab }; }
   if (hash === '#/funding-arb' || hash === '#/funding-arb/') return { page: 'funding-arb', assetKey: null };

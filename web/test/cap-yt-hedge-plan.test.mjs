@@ -15,7 +15,10 @@ import {
   capYtHedgePlanInputFromSnapshot,
   capYtTimeScaledMultiple,
   capYtToleranceFloor,
+  decodeHedgePlanDrafts,
+  DEFAULT_HEDGE_PLAN_DRAFTS,
   parseHedgePlanDrafts,
+  summarizeCapYtHedgeAction,
 } from '../src/cap-yt/cap-yt-hedge-plan.ts';
 
 const BASE = {
@@ -609,4 +612,33 @@ test('buildCapYtExpirySchedule：按个人起点排日期节奏表，验证 UTC 
   assert.equal(buildCapYtExpirySchedule({ accruedCap: -1, futureCapNow: 100, daysLeft: 10, maturityAt, capPriceUsd: 0.1 }, baseParams), null);
   assert.equal(buildCapYtExpirySchedule({ accruedCap: 0, futureCapNow: 100, daysLeft: 10, maturityAt, capPriceUsd: 0 }, baseParams), null);
   assert.equal(buildCapYtExpirySchedule({ accruedCap: 0, futureCapNow: 100, daysLeft: 10, maturityAt, capPriceUsd: 0.1 }, { ...baseParams, baseMultiple: 1 }), null);
+});
+
+test('decodeHedgePlanDrafts 与 summarizeCapYtHedgeAction 处理草稿兜底与空方案严格隐藏', () => {
+  assert.deepEqual(decodeHedgePlanDrafts(null), DEFAULT_HEDGE_PLAN_DRAFTS);
+  assert.deepEqual(decodeHedgePlanDrafts('{bad json'), DEFAULT_HEDGE_PLAN_DRAFTS);
+  assert.deepEqual(decodeHedgePlanDrafts(JSON.stringify({
+    mode: 'pump',
+    gamma: 0.5,
+    multiple: '8',
+    budget: '20000',
+    anchor: 'absolute',
+    anchorPrice: '0.12',
+  })), {
+    mode: 'pump',
+    gamma: 0.5,
+    multiple: '8',
+    budget: '20000',
+    anchor: 'absolute',
+    anchorPrice: '0.12',
+  });
+  // 超长字符串与未知字段回退默认
+  assert.equal(decodeHedgePlanDrafts(JSON.stringify({ mode: 'other', gamma: 2, multiple: '9'.repeat(20) })).multiple, DEFAULT_HEDGE_PLAN_DRAFTS.multiple);
+
+  assert.equal(summarizeCapYtHedgeAction(null), null);
+  assert.equal(summarizeCapYtHedgeAction({ adjustCap: Number.NaN }), null);
+  assert.deepEqual(summarizeCapYtHedgeAction({ adjustCap: 0.4 }), { kind: 'balanced', qty: 0, tone: 'ok' });
+  assert.deepEqual(summarizeCapYtHedgeAction({ adjustCap: -0.9 }), { kind: 'balanced', qty: 0, tone: 'ok' });
+  assert.deepEqual(summarizeCapYtHedgeAction({ adjustCap: 12_500 }), { kind: 'add', qty: 12_500, tone: 'warn' });
+  assert.deepEqual(summarizeCapYtHedgeAction({ adjustCap: -8_300 }), { kind: 'reduce', qty: 8_300, tone: 'info' });
 });

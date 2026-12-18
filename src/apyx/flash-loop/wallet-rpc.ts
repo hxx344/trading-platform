@@ -589,16 +589,29 @@ export function findForeignLiveState(eng: FlashLoopEngineHost, targetVaultLower:
 } {
   const activeLive = eng.store.listActivePositions('live');
   const foreignPos = activeLive.filter(p => !p.vaultAddress || lower(p.vaultAddress) !== targetVaultLower);
-  const foreignTxs = eng.store.listPendingExecTxs('live').filter(t => !t.walletAddress || lower(t.walletAddress) !== targetVaultLower);
+  const seenTxIds = new Set<string>();
+  const foreignTxs: Array<{ id: string }> = [];
+  for (const t of [...eng.store.listPendingTxs('live'), ...eng.store.listTipConfirmedTxs('live')]) {
+    if (seenTxIds.has(t.id)) continue;
+    seenTxIds.add(t.id);
+    if (!t.walletAddress || lower(t.walletAddress) !== targetVaultLower) {
+      foreignTxs.push(t);
+    }
+  }
   const foreignHedges = eng.store.listUnsettledHedges().filter(h => {
     if (h.mode !== 'live') return false;
     const p = eng.store.getPosition(h.positionId);
     return !p || !p.vaultAddress || lower(p.vaultAddress) !== targetVaultLower;
   });
+  const currentVaultLower = eng.wallet ? lower(flashLoopVaultAddress(eng.wallet)) : null;
+  const inFlightHedgeCount = eng.hedger.activeInFlightCount();
+  const foreignInFlightHedges = inFlightHedgeCount > 0 && (!currentVaultLower || currentVaultLower !== targetVaultLower)
+    ? inFlightHedgeCount
+    : 0;
   return {
     foreignPosCount: foreignPos.length,
     foreignTxCount: foreignTxs.length,
-    foreignHedgeCount: foreignHedges.length,
+    foreignHedgeCount: foreignHedges.length + foreignInFlightHedges,
   };
 }
 
@@ -1227,9 +1240,25 @@ function bindWallet(eng: FlashLoopEngineHost, body: unknown, rotate: boolean): P
   });
 }
 
+function assertLiveIdleForWalletMutation(eng: FlashLoopEngineHost, message: string): void {
+  if (
+    (eng.mode === 'live' && (eng.status === 'running' || eng.status === 'paused'))
+    || eng.pendingAutoResume?.intent.mode === 'live'
+    || eng.inFlightLiveTestOpenCount > 0
+    || eng.liveTestOpenAbortCtrls.size > 0
+  ) {
+    throw new ContractError(409, 'live_running', message);
+  }
+}
+
 export async function updateWalletRpc(eng: FlashLoopEngineHost, body: unknown): Promise<FlashLoopStateView> {
   return eng.enqueueLifecycle(async () => {
+    if (eng.closed || eng.draining || eng.ioStopCtrl.signal.aborted) {
+      throw new ContractError(409, 'engine_stopped', '服务正在停机，已中止修改循环贷 RPC 配置');
+    }
+    assertLiveIdleForWalletMutation(eng, '循环贷实盘运行、暂停或存在在途手动实盘开仓期间禁止修改 RPC 或适配器地址，请先停止实盘');
     if (!eng.wallet) throw new ContractError(409, 'wallet_missing', '尚未配置循环贷金库');
+    const startWalletEpoch = eng.walletEpoch;
     const liveWallet = eng.ensureWalletOnDisk(eng.wallet);
     if (!liveWallet) throw new ContractError(409, 'wallet_revoked', '磁盘热钱包已吊销（L207）');
     const parsed = parseFlashLoopWalletRpc(body);
@@ -1277,6 +1306,21 @@ export async function updateWalletRpc(eng: FlashLoopEngineHost, body: unknown): 
     if (parsed.hasWsRpcUrl && nextWallet.wsRpcUrl) {
       await verifyWsMainnetChainId(eng, nextWallet.wsRpcUrl, eng.ioStopCtrl.signal);
     }
+    // P1-1 / L207：跨异步 RPC 校验后写盘前同步复核停机、实盘运行态、钱包代次及磁盘热钱包存在性，防止已吊销钱包复活写回
+    if (eng.closed || eng.draining || eng.ioStopCtrl.signal.aborted) {
+      throw new ContractError(409, 'engine_stopped', '服务正在停机，已中止写入循环贷 RPC 配置');
+    }
+    assertLiveIdleForWalletMutation(eng, '校验期间循环贷实盘已进入运行态或存在在途手动实盘开仓，已中止写入 RPC 配置');
+    if (!eng.wallet || eng.walletEpoch !== startWalletEpoch) {
+      throw new ContractError(409, 'wallet_changed', '校验期间循环贷金库钱包配置已变化或已移除，已取消写入');
+    }
+    const currentDiskWallet = eng.ensureWalletOnDisk(liveWallet);
+    if (!currentDiskWallet) {
+      throw new ContractError(409, 'wallet_revoked', '校验期间磁盘热钱包已吊销（L207），已取消写入');
+    }
+    if (!isDeepStrictEqual(currentDiskWallet, liveWallet)) {
+      throw new ContractError(409, 'wallet_changed', '校验期间磁盘热钱包配置已变化，请重新提交 RPC 修改');
+    }
     writeFlashLoopWallet(eng.dataDir, nextWallet);
     eng.wallet = nextWallet;
     eng.walletEpoch++;
@@ -1295,15 +1339,15 @@ export async function updateWalletRpc(eng: FlashLoopEngineHost, body: unknown): 
 
 export async function resetWallet(eng: FlashLoopEngineHost, body: unknown): Promise<FlashLoopStateView> {
   return eng.enqueueLifecycle(async () => {
-    if (eng.mode === 'live' && (eng.status === 'running' || eng.status === 'paused')) {
-      throw new ContractError(409, 'live_running', '请先停止循环贷实盘再移除金库配置');
-    }
+    assertLiveIdleForWalletMutation(eng, '请先停止循环贷实盘再移除金库配置');
     if (
       eng.store.listActivePositions('live').length > 0
-      || eng.store.listPendingExecTxs('live').length > 0
+      || eng.store.listPendingTxs('live').length > 0
+      || eng.store.listTipConfirmedTxs('live').length > 0
       || eng.store.listUnsettledHedges().some(h => h.mode === 'live')
+      || eng.hedger.activeInFlightCount() > 0
     ) {
-      throw new ContractError(409, 'active_live_state', '存在未平仓实盘持仓、在途链上交易或未结清实盘 STRC 对冲单，禁止移除钱包配置');
+      throw new ContractError(409, 'active_live_state', '存在未平仓实盘持仓、在途或未终局链上交易、未结清实盘 STRC 对冲单或在途对冲请求，禁止移除钱包配置');
     }
     if (!eng.wallet) throw new ContractError(409, 'wallet_missing', '当前未配置循环贷金库');
     const vaultAddr = flashLoopVaultAddress(eng.wallet);

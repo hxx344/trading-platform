@@ -909,7 +909,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
     if (!liveWallet) throw new ContractError(409, 'wallet_revoked', '磁盘热钱包文件已吊销（L207）');
     if (params.standaloneLiveTest) {
       assertStandaloneStateValid('试单执行');
-    } else if (!manual && (eng.controlEpoch !== params.expectedEpoch || eng.sessionId !== params.expectedSessionId || eng.status !== 'running')) {
+    } else if (eng.controlEpoch !== params.expectedEpoch || eng.sessionId !== params.expectedSessionId || eng.status !== 'running') {
       throw new ContractError(409, 'session_changed', '会话状态已变更，取消本次实盘开仓');
     }
 

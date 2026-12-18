@@ -394,6 +394,10 @@ export interface KyberEngineHost {
   triggerHalt(reason: string): Promise<void>;
   getCowActiveBuyUsdc(cfg: ApyxExecConfig, nowSec: number): number;
   isQuoteContextValid(): boolean;
+  reserveOpenQuota?(input: {
+    notionalUsd: number;
+    reason: string;
+  }): { ok: true; release: () => void } | { ok: false; reason: string };
 }
 
 export class ApyxKyberChannel {
@@ -776,8 +780,9 @@ export class ApyxKyberChannel {
           continue;
         }
 
-        // 实盘：请求 Kyber sign-message -> 本地零信任校验 -> 金库 v3 签发 -> 落盘 prepared -> postOrder
+        // 实盘：请求 Kyber sign-message -> 本地零信任校验 -> 金库 v3 签发 -> L205 配额预留 -> 落盘 prepared -> postOrder
         let insertedOrderHash: string | null = null;
+        let releaseL205Quota: (() => void) | undefined;
         try {
           const reqSignal = anySignal([signal], 8_000);
           const signResp = await host.kyber.requestSignMessage({
@@ -839,6 +844,21 @@ export class ApyxKyberChannel {
           });
           if (!host.getOperatorPrivateKey() || !host.isQuoteContextValid() || signal.aborted) {
             return;
+          }
+          // P1-3（L205）：落盘 prepared 与发往 KyberSwap API 前原子预留平台级开仓配额，finally 释放
+          if (host.reserveOpenQuota) {
+            const orderUsdc = scaleBigInt(signResp.order.makingAmount, APYX_DECIMALS.usdc, 4);
+            const rawNotional = orderUsdc * Math.max(effectiveHedgeRatio, 1);
+            const notionalUsd = Number.isFinite(rawNotional) && rawNotional > 0 ? rawNotional : kyberUsdc;
+            const quota = host.reserveOpenQuota({
+              notionalUsd,
+              reason: `apyx kyber ${group.baseAsset} buy tier ${idx}`,
+            });
+            if (!quota.ok) {
+              host.log(`跳过 Kyber ${group.baseAsset} 第 ${idx} 档买单（L205 配额拦截）：${quota.reason}`);
+              continue;
+            }
+            releaseL205Quota = quota.release;
           }
           const feeInfo = unpackKyberFeeConfig(signResp.order.feeConfig);
           const feeBps = Math.round(feeInfo.feeUnits / 10);
@@ -927,6 +947,10 @@ export class ApyxKyberChannel {
           }
           this.recordApiFailure(host, err);
           host.log(`挂出 Kyber ${group.baseAsset} 第 ${idx} 档买单失败：${sanitizeExecError(err)}`);
+        } finally {
+          if (releaseL205Quota) {
+            try { releaseL205Quota(); } catch { /* best effort */ }
+          }
         }
       }
     }

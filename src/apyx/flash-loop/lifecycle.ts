@@ -27,6 +27,9 @@ export function scheduleHalt(eng: FlashLoopEngineHost, reason: string, kind: Fla
 
 export async function triggerHalt(eng: FlashLoopEngineHost, reason: string, kind: FlashLoopHaltKind = 'security', modeOverride?: FlashLoopMode): Promise<void> {
   eng.controlEpoch++;
+  for (const ctrl of eng.liveTestOpenAbortCtrls) {
+    ctrl.abort();
+  }
   eng.stopBlockWatcher();
   eng.stopMevShareStream();
   eng.releaseL205Activation();
@@ -156,16 +159,23 @@ export function busy(eng: FlashLoopEngineHost): string[] {
   if (livePositions.length > 0) {
     reasons.push(`Apyx 循环贷仍有 ${livePositions.length} 笔未平仓实盘持仓`);
   }
-  const pendingTxs = eng.store.listPendingExecTxs('live');
+  const pendingTxs = eng.store.listPendingTxs('live');
   if (pendingTxs.length > 0) {
     reasons.push(`Apyx 循环贷仍有 ${pendingTxs.length} 笔在途链上交易`);
+  }
+  const tipConfirmedTxs = eng.store.listTipConfirmedTxs('live');
+  if (tipConfirmedTxs.length > 0) {
+    reasons.push(`Apyx 循环贷仍有 ${tipConfirmedTxs.length} 笔未到达 finalized 终局的实盘链上交易`);
   }
   const unsettledHedges = eng.store.listUnsettledHedges().filter(h => h.mode === 'live');
   if (unsettledHedges.length > 0) {
     reasons.push(`Apyx 循环贷仍有 ${unsettledHedges.length} 笔未结清实盘 STRC 对冲单`);
   }
+  if (eng.hedger.activeInFlightCount() > 0) {
+    reasons.push('Apyx 循环贷仍有在途 Binance STRC 对冲请求');
+  }
   if (eng.inFlightLiveTestOpenCount > 0 || eng.liveTestOpenAbortCtrls.size > 0) {
-    reasons.push('Apyx 循环贷正在执行小额实盘试单');
+    reasons.push('Apyx 循环贷正在执行实盘开仓/试单');
   }
   return reasons;
 }
@@ -554,6 +564,17 @@ export function start(eng: FlashLoopEngineHost, input: {
 }
 
 export function pause(eng: FlashLoopEngineHost, input: { requestId: string; expectedSessionId: unknown }, subject: string): Promise<FlashLoopStateView> {
+  // P0-1：pause 入队前同步抢占在途实盘开仓/试单并递增 controlEpoch，防排队等待期间抢先签发实盘交易
+  if (
+    isFreshCommandRequest(eng, input.requestId, subject)
+    && eng.status === 'running'
+    && typeof input.expectedSessionId === 'string'
+    && input.expectedSessionId.trim() !== ''
+    && eng.sessionId === input.expectedSessionId.trim()
+  ) {
+    eng.preemptInFlightLiveTestOpens();
+    eng.controlEpoch++;
+  }
   return runIdempotent(eng, 'fl-pause', input.requestId, subject, input, 'apyx-fl-session', async () => {
     const expectedSessionId = requireSessionIdToken(input.expectedSessionId);
     if (eng.status === 'halted') {
@@ -630,89 +651,127 @@ export function cancelAutoResume(eng: FlashLoopEngineHost): Promise<FlashLoopSta
   });
 }
 
-export function manualTrigger(eng: FlashLoopEngineHost, input: {
+export async function manualTrigger(eng: FlashLoopEngineHost, input: {
   requestId: string;
   expectedSessionId: unknown;
   confirmWallet: unknown;
   routerPreference?: unknown;
   equityUsdc?: unknown;
 }, subject: string): Promise<FlashLoopStateView> {
-  return runIdempotent(eng, 'fl-trigger', input.requestId, subject, input, 'apyx-fl-tx', async markDispatched => {
-    const expectedSessionId = requireSessionIdToken(input.expectedSessionId);
-    if (eng.status !== 'running' || eng.sessionId !== expectedSessionId) {
-      throw new ContractError(409, 'session_mismatch', '循环贷未在匹配会话中运行，请刷新核对');
+  // P0-1：入队前同步捕获 entryEpoch 并登记签名前抢占中止控制器，确保 stop/pause/vaultEmergencyPause/triggerHalt 可实时抢占
+  const entryEpoch = eng.controlEpoch;
+  const isFresh = isFreshCommandRequest(eng, input.requestId, subject);
+  const triggerCtrl = new AbortController();
+  const onIoAbort = () => triggerCtrl.abort();
+  let registered = false;
+  const ensureRegistered = (): void => {
+    if (registered) return;
+    registered = true;
+    if (eng.ioStopCtrl.signal.aborted) {
+      triggerCtrl.abort();
+    } else {
+      eng.ioStopCtrl.signal.addEventListener('abort', onIoAbort, { once: true });
     }
-    if (typeof input.confirmWallet !== 'string' || !input.confirmWallet.trim()) {
-      throw new ContractError(400, 'invalid_confirm', '缺少 confirmWallet 确认地址');
-    }
-    const vaultAddr = eng.vaultAddress();
-    if (eng.mode === 'live') {
-      if (!vaultAddr) throw new ContractError(409, 'wallet_missing', '未配置循环贷金库');
-      if (lower(input.confirmWallet.trim()) !== vaultAddr) {
+    eng.liveTestOpenAbortCtrls.add(triggerCtrl);
+  };
+  if (isFresh) ensureRegistered();
+
+  try {
+    return await runIdempotent(eng, 'fl-trigger', input.requestId, subject, input, 'apyx-fl-tx', async markDispatched => {
+      ensureRegistered();
+      if (triggerCtrl.signal.aborted || eng.controlEpoch !== entryEpoch) {
+        throw new ContractError(409, 'session_changed', '手动开仓排队期间已被急停、停机或状态变更抢占中止（L202）');
+      }
+      const expectedSessionId = requireSessionIdToken(input.expectedSessionId);
+      if (eng.status !== 'running' || eng.sessionId !== expectedSessionId) {
+        throw new ContractError(409, 'session_mismatch', '循环贷未在匹配会话中运行，请刷新核对');
+      }
+      const assertNotPreempted = (stage: string): void => {
+        if (triggerCtrl.signal.aborted || eng.controlEpoch !== entryEpoch || eng.status !== 'running' || eng.sessionId !== expectedSessionId) {
+          throw new ContractError(409, 'session_changed', `${stage}期间已被急停、停机或状态变更抢占中止（L202）`);
+        }
+      };
+      if (typeof input.confirmWallet !== 'string' || !input.confirmWallet.trim()) {
+        throw new ContractError(400, 'invalid_confirm', '缺少 confirmWallet 确认地址');
+      }
+      const vaultAddr = eng.vaultAddress();
+      if (eng.mode === 'live') {
+        if (!vaultAddr) throw new ContractError(409, 'wallet_missing', '未配置循环贷金库');
+        if (lower(input.confirmWallet.trim()) !== vaultAddr) {
+          throw new ContractError(409, 'wallet_mismatch', '确认的金库地址与当前循环贷金库不一致');
+        }
+      } else if (vaultAddr && lower(input.confirmWallet.trim()) !== vaultAddr && lower(input.confirmWallet.trim()) !== 'observe') {
         throw new ContractError(409, 'wallet_mismatch', '确认的金库地址与当前循环贷金库不一致');
       }
-    } else if (vaultAddr && lower(input.confirmWallet.trim()) !== vaultAddr && lower(input.confirmWallet.trim()) !== 'observe') {
-      throw new ContractError(409, 'wallet_mismatch', '确认的金库地址与当前循环贷金库不一致');
-    }
 
-    let routerPreference = eng.configState.config.routerPreference;
-    if (input.routerPreference !== undefined) {
-      if (
-        input.routerPreference !== 'auto'
-        && input.routerPreference !== 'paraswap'
-        && input.routerPreference !== 'pendle'
-        && input.routerPreference !== 'curve_ng'
-        && input.routerPreference !== 'adapter'
-      ) {
-        throw new ContractError(400, 'invalid_router', 'routerPreference 须为 auto / paraswap / pendle / curve_ng / adapter（仅执行白名单路由器）');
+      let routerPreference = eng.configState.config.routerPreference;
+      if (input.routerPreference !== undefined) {
+        if (
+          input.routerPreference !== 'auto'
+          && input.routerPreference !== 'paraswap'
+          && input.routerPreference !== 'pendle'
+          && input.routerPreference !== 'curve_ng'
+          && input.routerPreference !== 'adapter'
+        ) {
+          throw new ContractError(400, 'invalid_router', 'routerPreference 须为 auto / paraswap / pendle / curve_ng / adapter（仅执行白名单路由器）');
+        }
+        routerPreference = input.routerPreference;
       }
-      routerPreference = input.routerPreference;
-    }
-    let equityUsdc = eng.configState.config.equityPerTradeUsdc;
-    if (input.equityUsdc !== undefined) {
-      const B = FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc;
-      if (typeof input.equityUsdc !== 'number' || !Number.isFinite(input.equityUsdc) || input.equityUsdc < B.min || input.equityUsdc > B.max) {
-        throw new ContractError(400, 'invalid_amount', `equityUsdc 须介于 ${B.min} 与 ${B.max} 之间`);
+      let equityUsdc = eng.configState.config.equityPerTradeUsdc;
+      if (input.equityUsdc !== undefined) {
+        const B = FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc;
+        if (typeof input.equityUsdc !== 'number' || !Number.isFinite(input.equityUsdc) || input.equityUsdc < B.min || input.equityUsdc > B.max) {
+          throw new ContractError(400, 'invalid_amount', `equityUsdc 须介于 ${B.min} 与 ${B.max} 之间`);
+        }
+        equityUsdc = input.equityUsdc;
       }
-      equityUsdc = input.equityUsdc;
-    }
 
-    if (eng.wallet) {
-      const refreshed = await eng.refreshWalletOnchainState(eng.ioStopCtrl.signal, true);
-      if (eng.mode === 'live' && (!refreshed || eng.onchainError || !eng.onchainStatus || eng.onchainStatus.error)) {
-        throw new ContractError(502, 'rpc_unavailable', `无法核对循环贷金库最新链上状态：${eng.onchainError ?? eng.onchainStatus?.error ?? '节点不可用'}`);
+      if (eng.wallet) {
+        const refreshed = await eng.refreshWalletOnchainState(triggerCtrl.signal, true);
+        assertNotPreempted('手动开仓链上核对');
+        if (eng.mode === 'live' && (!refreshed || eng.onchainError || !eng.onchainStatus || eng.onchainStatus.error)) {
+          throw new ContractError(502, 'rpc_unavailable', `无法核对循环贷金库最新链上状态：${eng.onchainError ?? eng.onchainStatus?.error ?? '节点不可用'}`);
+        }
       }
-    }
-    if (eng.mode === 'live' && eng.hedgeActiveForCurrentConfig()) {
-      await eng.refreshL205Status(eng.ioStopCtrl.signal, true);
-    }
-    const snap = eng.getMonitorSnapshot();
-    const strc = eng.activeMarketMeta().requiresStrcHedge
-      ? await eng.sampleStrcPrice(snap, eng.ioStopCtrl.signal)
-      : { price: null, fresh: true, fromBinanceConnector: false };
-    const ctx = eng.deriveMarketContext(snap, strc.price, eng.mode, strc.fromBinanceConnector);
-    // P1-6：复用统一实盘安全门禁，仅豁免首档折价触发线与开仓冷却
-    const gate = eng.checkOpenSafetyGates(snap, strc.fresh, ctx, eng.now(), { checkOpportunity: false });
-    if (!gate.ok) {
-      if (gate.halt) eng.scheduleHalt(gate.message, gate.haltKind ?? 'security');
-      throw new ContractError(409, gate.code, gate.message);
-    }
+      if (eng.mode === 'live' && eng.hedgeActiveForCurrentConfig()) {
+        await eng.refreshL205Status(triggerCtrl.signal, true);
+        assertNotPreempted('手动开仓 L205 核验');
+      }
+      const snap = eng.getMonitorSnapshot();
+      const strc = eng.activeMarketMeta().requiresStrcHedge
+        ? await eng.sampleStrcPrice(snap, triggerCtrl.signal)
+        : { price: null, fresh: true, fromBinanceConnector: false };
+      assertNotPreempted('手动开仓采样');
+      const ctx = eng.deriveMarketContext(snap, strc.price, eng.mode, strc.fromBinanceConnector);
+      // P1-6：复用统一实盘安全门禁，仅豁免首档折价触发线与开仓冷却
+      const gate = eng.checkOpenSafetyGates(snap, strc.fresh, ctx, eng.now(), { checkOpportunity: false });
+      if (!gate.ok) {
+        if (gate.halt) eng.scheduleHalt(gate.message, gate.haltKind ?? 'security');
+        throw new ContractError(409, gate.code, gate.message);
+      }
 
-    const blockNum = eng.lastBlockNumber ?? eng.onchainStatus?.blockNumber ?? snap.blockNumber ?? 0;
-    const res = await eng.executeOpenLoop({
-      blockNumber: blockNum,
-      snap,
-      ctx,
-      routerPreference,
-      equityUsdc,
-      expectedEpoch: eng.controlEpoch,
-      expectedSessionId: eng.sessionId,
-      signal: eng.ioStopCtrl.signal,
-      manual: true,
-      markDispatched,
+      const blockNum = eng.lastBlockNumber ?? eng.onchainStatus?.blockNumber ?? snap.blockNumber ?? 0;
+      const res = await eng.executeOpenLoop({
+        blockNumber: blockNum,
+        snap,
+        ctx,
+        routerPreference,
+        equityUsdc,
+        expectedEpoch: entryEpoch,
+        expectedSessionId,
+        signal: triggerCtrl.signal,
+        submitSignal: eng.ioStopCtrl.signal,
+        manual: true,
+        markDispatched,
+      });
+      return { referenceId: res.tx.txHash, value: eng.stateView() };
     });
-    return { referenceId: res.tx.txHash, value: eng.stateView() };
-  });
+  } finally {
+    if (registered) {
+      eng.liveTestOpenAbortCtrls.delete(triggerCtrl);
+      eng.ioStopCtrl.signal.removeEventListener('abort', onIoAbort);
+    }
+  }
 }
 
 /**
@@ -1288,7 +1347,13 @@ export function vaultEmergencyPause(eng: FlashLoopEngineHost, input: { requestId
     && typeof input.confirmWallet === 'string'
     && lower(input.confirmWallet.trim()) === flashLoopVaultAddress(eng.wallet),
   );
-  const preempt = isFreshCommandRequest(eng, input.requestId, subject) && validPrecheck
+  const canPreempt = isFreshCommandRequest(eng, input.requestId, subject) && validPrecheck;
+  if (canPreempt) {
+    // P0-1：急停入队 lifecycleQueue 前同步抢占所有在途/排队开仓（liveTestOpen/manualTrigger/auto-open），防抢先广播占 Nonce 导致 409 tx_pending
+    eng.preemptInFlightLiveTestOpens();
+    eng.controlEpoch++;
+  }
+  const preempt = canPreempt
     ? preemptAutoResumeForEmergency(eng, '人工触发循环贷金库链上急停已中止自动恢复，本次链上提交未能落定，请核对后手动处理')
     : { preempted: false, finalize: () => undefined };
   let pauseDispatched = false;
@@ -1504,6 +1569,15 @@ export function resetConsecutiveReverts(eng: FlashLoopEngineHost, input: { reque
     const opAddr = flashLoopOperatorAddress(liveWallet);
     if (typeof input.confirmWallet !== 'string' || lower(input.confirmWallet.trim()) !== vaultAddr) {
       throw new ContractError(409, 'wallet_mismatch', '确认地址与当前循环贷金库地址不一致');
+    }
+    // P1-2（红线 #4）：安全级熔断（emergencyPause/深重组/代码指纹/暂停/供应暴涨等）严禁通过 reset-reverts 抹除
+    const persistedHaltKind = eng.store.getMeta('halt_kind');
+    if (eng.haltKind === 'security' || persistedHaltKind === 'security' || (eng.status === 'halted' && eng.haltKind !== 'ops')) {
+      throw new ContractError(
+        409,
+        'security_halt_active',
+        `当前处于安全级熔断停机状态（${eng.haltReason ?? eng.store.getMeta('halt_reason') ?? '安全保护'}），禁止通过重置连续回滚解除；请排查根因后通过受二次确认的启动流程恢复`,
+      );
     }
     const maxSettledNonce = eng.store.getMaxSettledNonce(vaultAddr, opAddr);
     const clearIntent = eng.status !== 'running' && eng.status !== 'paused';

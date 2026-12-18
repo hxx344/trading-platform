@@ -486,8 +486,11 @@ export function requireActiveWalletOnDisk(eng: ExecEngineHost): ApyxWalletFile {
 
 export async function updateWalletRpc(eng: ExecEngineHost, body: unknown): Promise<ApyxExecStateView> {
   return eng.enqueueLifecycle(async () => {
-    if (eng.mode === 'live' && eng.status === 'running') {
-      throw new ContractError(409, 'live_running', '实盘运行中禁止更换以太坊主网 RPC 节点');
+    if (
+      (eng.mode === 'live' && eng.status === 'running')
+      || eng.pendingAutoResume?.intent.mode === 'live'
+    ) {
+      throw new ContractError(409, 'live_running', '实盘运行或等待自动恢复期间禁止更换以太坊主网 RPC 节点');
     }
     if (!eng.wallet) throw new ContractError(409, 'wallet_missing', '请先录入热钱包');
     const nextRpcCfg = parseApyxWalletRpcConfig(body);

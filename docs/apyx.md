@@ -1215,3 +1215,25 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 
 - **安全与权限边界**：`POST /api/apyx/flash-loop/live-test/open` 已纳入 `src/security/step-up.ts` 的 `EXACT_LIVE_START`（同步覆盖 `/api/trade-requests/v1/write/apyx/flash-loop/live-test/open`），`POST /api/apyx/flash-loop/live-test/preview` 维持非高风险只读预检但同样受登录态、`x-pa-executor: 1`、`exactKeys` 与只读令牌 `403` 拦截。全局紧急停止（Kill-Switch `apyx-flash-loop`）与引擎 `stop()` 会同步抢占签名前在途的 `liveTestOpen`（推进 `controlEpoch` 并触发独立 `AbortController`），若已有实盘交易/对冲落盘未决则 fail-closed 返回 `unknown`。前端开仓试单受 L216 浏览器本机 5 元组绑定门禁（`flBrowserLiveStartBlocker`）、高风险二次确认与同步并发锁保护，且开/平仓弹窗前均先刷新最新 `/state` 对齐预检快照，再在确认后复核余额、护栏与持仓防漂移。
 - **引擎语义边界**：`liveTestPreview` 全链路纯只读（使用只读链上快照、只读 L205 检查与只读 STRC 采样，不改写 `latestQuote` / `onchainStatus` / `onchainError` / `l205BlockedReason` / SQLite）；`open-loop.ts` 的本地 `maxBuyPrice` 护栏前置校验限定在 `standaloneLiveTest`（含 `maxBuyPrice <= 0n` 闭环拦截），返回 `409 price_exceeds_vault_max_buy` 且不累加 `simConsecutiveReverts`；`manualDeLoop` 禁止 `closeAll` 与自定义参数混用、禁止满额撤押但未还清 `borrowShares`、且在实时刷新链上状态失败时 fail-closed 返回 `502 rpc_unavailable`；`forceCloseShortOnly` 冷启动复核在 `!bootRecovered && (bootRecoveryError || bootRecoveryPromise)` 时阻断；离线联调替身 `scripts/dev-apyx.ts` 已补齐完整 Morpho `SupplyCollateral` / `Borrow` / `WithdrawCollateral` / `Repay` 与 Vault `EquityBudgetUpdated` / `CollateralSaleSettled` / `PositionAdjusted` 回执日志，可端到端跑通开仓、对账、STRC 对冲与平仓闭环。
+
+## 30 全工作台审计 P0/P1 加固（R3，回滚版本 `v0.326.1`）
+
+### 30.1 R3 变更前对齐
+
+- **风险定级**：**R3（高风险）** — 涉及循环贷急停/停机/暂停并发抢占、主网交易终局结仓与删钥/忙态门禁、热钱包 RPC/Adapter 运行态与 L207 复核、安全熔断保护、KyberSwap DSLO L205 并发配额预留以及冷钱包只读核验竞态保护。
+- **用户可见行为**：
+  1. **急停/停机/暂停同步抢占开仓队列**：`vaultEmergencyPause`（金库确认预检通过且为新请求时）、`pause()`（会话匹配且为新请求时）在入队 `lifecycleQueue` 前同步调用 `preemptInFlightLiveTestOpens` 并递增 `controlEpoch`；`triggerHalt` 同步中止抢占集合；`manualTrigger` 在入口同步捕获 `entryEpoch` 并登记抢占中止控制器，每次异步 `await` 后与签名前均复核代次与中止信号，阻止在途开仓绕过急停或停机。
+  2. **实盘终局结仓与删钥/忙态/跨金库门禁统一**：实盘 `tryFinalizePosition` 等待关联链上交易（含 `open`/`deloop`/`operator_repay`）全部到达 `finalized` 后再将仓位转为 `closed`，并在 `runReconcileTipConfirmedFinality` 交易晋升 `finalized` 时自动触发结仓收口；`syncBenignReorgReceipt` 对未终局 `unwinding` 且原债务份额归零的仓位遭遇良性重组债务重开同样升级 `attention`；`resetWallet`、`findForeignLiveState` 与 `busy()` 统一纳入 `listTipConfirmedTxs('live')`、`listPendingTxs('live')` 与 `hedger.activeInFlightCount() > 0` 门禁。
+  3. **热钱包 RPC/Adapter 运行态与 L207 复核**：`flash-loop/wallet-rpc.ts` 的 `updateWalletRpc` 禁止在实盘运行/暂停/待自动恢复/试单在途期间修改 RPC 或 `adapterAddress`（返 `409 live_running`），并在异步 HTTP/WS 链 ID 校验完成、写盘前同步复核 `!closed && !draining && wallet && walletEpoch 未变 && ensureWalletOnDisk(liveWallet)`，防止校验期已吊销热私钥被复活回写；CoW `exec/wallet-ops.ts` `updateWalletRpc` 同步拦阻实盘运行与待自动恢复态更换 RPC（保留暂停态故障切换能力）。
+  4. **安全级熔断禁由连续回滚重置抹除**：`resetConsecutiveReverts` 遇 `haltKind === 'security'`（或未知熔断类型的 `halted` 态）返 `409 security_halt_active`，仅允许清理运维级 `ops` 熔断或非熔断回滚计数。
+  5. **KyberSwap DSLO 实盘买单接入 L205 配额预留**：`KyberEngineHost` 暴露 `reserveOpenQuota`，由 `exec/vault-tx.ts` 接入 `l205Coordinator.reserveOpenQuota`，每笔实盘 `postOrder` 落盘前原子预留、`finally` 释放。
+  6. **冷钱包 Owner 操作台只读核验单调代次**：`web/src/ApyxVaultOwnerPanel.tsx` 为 `handleVerifyReadOnlyRpc` 与 `handleLoadOnchainGuard` 维护单调递增请求代次 ref，在 RPC URL、钱包、金库绑定、离线模式切换及广播/结清时作废旧请求，并在 `try`/`catch` 均校验代次、`dialog.isAlive()`、绑定与离线态。
+- **影响面与待改文件**：
+  - 后端：`src/apyx/flash-loop/{lifecycle,open-loop,settlement,reconcile-tx,wallet-rpc}.ts`、`src/apyx/exec/{vault-tx,wallet-ops}.ts`、`src/apyx/kyber-engine.ts`。
+  - 前端：`web/src/ApyxVaultOwnerPanel.tsx`。
+  - 测试与文档：`test/apyx-flash-loop-engine.test.ts`、`test/apyx-kyber-engine.test.ts`、`docs/apyx.md`。
+  - **保持不变**：零 SQLite schema 变更、零合约字节码变更、零 HTTP 路由或配置格式变更、不触碰 `src/security/*` 与 `src/service/*`。
+- **失败路径与回滚**：
+  - 抢占中止返回 `409 session_changed` 且不签名、不落盘 `inflight`；未终局实盘平仓保持 `unwinding` 并阻断删钥与换库，遇链重组仍按既定流程回滚至 `attention`；L207 吊销或实盘运行态改 RPC 返 `409` 不回写文件；安全熔断调用 `reset-reverts` 返 `409` 保留原熔断现场；Kyber L205 配额超限跳过该档不记 API 故障、异常必在 `finally` 释放预留。
+  - **回滚版本**：**`v0.326.1`**（基线提交 `3729d78e`，`sudo bash install.sh --version v0.326.1`）。停盘并等待在途及未终局交易收敛后可直接回退，无需迁移数据或改配置。
+- **范围外事项**：不修改 `src/security/step-up.ts` 白名单、不修改 `src/service/*`、不连接真实主网或实盘账户。

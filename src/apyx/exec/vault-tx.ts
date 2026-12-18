@@ -247,6 +247,19 @@ export function kyberHost(eng: ExecEngineHost, tickEpoch?: number, tickSessionId
       }
       return eng.status === 'running';
     },
+    reserveOpenQuota: input => {
+      if (!eng.l205Coordinator) return { ok: true, release: () => undefined };
+      const quota = eng.l205Coordinator.reserveOpenQuota({
+        accountKey: hedgeAccountKey(eng.binanceBinding),
+        notionalUsd: input.notionalUsd,
+        reason: input.reason,
+      });
+      if (!quota.ok) {
+        eng.blockReason = quota.reason;
+        return { ok: false, reason: quota.reason };
+      }
+      return { ok: true, release: quota.release ?? (() => undefined) };
+    },
   };
 }
 

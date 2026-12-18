@@ -2559,4 +2559,264 @@ test('期权 HTTP 路由（manual_custom）：登录/CSRF/只读令牌 403 边�
     s.dispose();
   }
 });
+
+test('全工作台审计回归（Options P0-1 / P1-1 / P1-2 / P1-3）：setAutoOpen(true) 写盘失败回滚、期权腿/终态写盘失败回滚重试与 L205 声明/双轮 TTL', async t => {
+  // 1) P0-1: setAutoOpen(true) 无 editor 且 pendingScheduleStop=false 时，save() 抛错必须无条件回滚内存，autoOpenTick 不得开仓
+  await t.test('P0-1: setAutoOpen(true) 省略 editor 遇 SQLITE_BUSY 回滚内存且不自动开仓', async () => {
+    const fridayInWindow = Date.UTC(2026, 10, 13, 21, 0, 10);
+    const s = setup({ base: fridayInWindow, autoOpen: { enabled: false, hourUtc: 21, minuteUtc: 0, windowSeconds: 60 } });
+    try {
+      await s.market.refresh();
+      const origSave = s.store.save.bind(s.store);
+      let failNext = true;
+      s.store.save = (doc, extra) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error('SQLITE_BUSY: database is locked');
+        }
+        return origSave(doc, extra);
+      };
+      assert.throws(() => s.engine.setAutoOpen(true), /SQLITE_BUSY/);
+      assert.equal(s.engine.state().schedule.enabled, null, '写盘失败后 schedule.enabled 必须回滚为 null');
+      assert.equal(s.engine.state().schedule.enabledAt, null, '写盘失败后 schedule.enabledAt 必须回滚为 null');
+      assert.equal(s.engine.stateView().schedule.enabled, false, '视图层的定时开仓状态必须保持关闭');
+      await s.engine.autoOpenTick();
+      assert.equal(s.fake.creates, 0, '回滚后定时窗口内 autoOpenTick 绝不得发出实盘委托');
+      assert.equal(Object.keys(s.engine.state().tasks).length, 0);
+    } finally {
+      await s.engine.close();
+      s.dispose();
+    }
+  });
+
+  // 2) P1-1: 期权腿 runLeg 发单前 save() 失败删除 state.journal[link]，不进入 recovery_needed 死锁
+  await t.test('P1-1: 期权腿发单前写盘失败删除未落盘 journal 槽位且不锁死交易', async () => {
+    const s = setup();
+    try {
+      await s.market.refresh();
+      const origSave = s.store.save.bind(s.store);
+      let failJournalOnce = true;
+      s.store.save = (doc, extra) => {
+        const st = doc as OptionsState;
+        if (failJournalOnce && Object.keys(st.journal).length > 0) {
+          failJournalOnce = false;
+          throw new Error('SQLITE_BUSY: pre-send journal write failed');
+        }
+        return origSave(doc, extra);
+      };
+      const plan = await s.engine.createPlan({ operation: 'open' });
+      const started = await s.engine.startTask({ planId: plan.planId, requestId: 'audit-opt-p11-leg', confirmLive: true });
+      await finished(s, started.taskId);
+      const task = s.engine.state().tasks[started.taskId]!;
+      assert.notEqual(task.status, 'recovery_needed', '未落盘的发单前 journal 必须已回滚删除，不能把任务锁死在 recovery_needed');
+      // 验证没有任何未发单却滞留的 journal 项（所有残留 journal 项均为 terminal）
+      assert.equal(Object.values(s.engine.state().journal).every(e => e.terminal), true);
+    } finally {
+      await s.engine.close();
+      s.dispose();
+    }
+  });
+
+  // 3) P1-2: saveOrderOutcome 与 reconcileOnce -> finishTask 写盘失败完整回滚内存，后续重试正常落盘、释放 L205 配额并触发 onTaskFinished
+  await t.test('P1-2: saveOrderOutcome 与 finishTask 写盘失败完整回滚内存并在下轮对账重试收口', async () => {
+    const s = setup();
+    const finishedEvents: string[] = [];
+    let releasedQuotas = 0;
+    const origSave = s.store.save.bind(s.store);
+    let failMode: 'none' | 'outcome' | 'finish' = 'none';
+    const wrappedStore: OptionsStore = {
+      ...s.store,
+      save(doc, extra) {
+        const st = doc as OptionsState;
+        if (failMode === 'outcome' && st.journal['tpo-audit-outcome-rollback']?.terminal === true) {
+          throw new Error('SQLITE_BUSY: saveOrderOutcome failed');
+        }
+        if (failMode === 'finish' && Object.values(st.tasks).some(tk => tk.status === 'completed' && tk.finishedAt !== null)) {
+          failMode = 'none';
+          throw new Error('SQLITE_BUSY: finishTask failed');
+        }
+        return origSave(doc, extra);
+      },
+    };
+    const eng = createOptionsEngine({
+      client: createOptionsClient({ credentials: CREDENTIALS, fetchImpl: async (url, init) => s.fake.fetch(url, init) }),
+      market: s.market,
+      store: wrappedStore,
+      uid: UID,
+      now: s.now,
+      sleep: () => new Promise(resolve => setTimeout(resolve, 2)),
+      pollMs: 20,
+      sampleMs: 40,
+      onTaskFinished: task => { finishedEvents.push(task.id); },
+      checkL205Order: input => {
+        if (input.reserve) return () => { releasedQuotas++; };
+      },
+      settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+    });
+    try {
+      await s.market.refresh();
+      // 先完成一次正常开仓以便构造一个单腿待核 recovery_needed 任务
+      s.fake.fillMode = 'fill';
+      const putSell = symbolOf(98_000, 'P');
+      const putBuy = symbolOf(94_000, 'P');
+      s.fake.permissions = { ContractTrade: ['Order', 'Position'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+      const plan = await eng.createPlan({
+        operation: 'open',
+        mode: 'manual_custom',
+        customLegs: [
+          { symbol: putBuy, side: 'Buy', qty: '1' },
+          { symbol: putSell, side: 'Sell', qty: '1' },
+        ],
+        customHedge: { side: 'Sell', qty: '0.5' },
+      });
+      // 用自定义模式测试 P1-3 双轮 TTL：先记录下面一并测
+      // 模拟单笔在途任务进 recovery_needed：先拦截 finishTask 写盘失败
+      const started = await eng.startTask({ planId: plan.planId, requestId: 'audit-opt-p12-open', confirmLive: true });
+      // 在任务执行完前开启 finish 失败，使 runTask 的 finishTask 失败并进入 recovery_needed
+      failMode = 'finish';
+      await until(() => eng.state().tasks[started.taskId]!.status === 'recovery_needed' || eng.state().tasks[started.taskId]!.status === 'completed');
+      const task = eng.state().tasks[started.taskId]!;
+      assert.equal(task.status, 'recovery_needed', 'finishTask 写盘失败后任务必须保持 recovery_needed');
+      assert.equal(task.finishedAt, null, 'finishTask 写盘失败必须回滚 finishedAt');
+      assert.equal(releasedQuotas, 0, '未落盘终态前不得释放 L205 配额');
+      assert.equal(finishedEvents.length, 0, '未落盘终态前不得触发 onTaskFinished');
+
+      // 再次在 reconcileOnce -> finishTask 触发写盘失败，验证内存被完整回滚、requireIdle 仍阻断新下单
+      failMode = 'finish';
+      await eng.reconcileOnce();
+      assert.equal(eng.state().tasks[started.taskId]!.status, 'recovery_needed', 'reconcileOnce 调 finishTask 失败后必须回滚保持 recovery_needed');
+      assert.equal(eng.state().tasks[started.taskId]!.finishedAt, null);
+      assert.equal(releasedQuotas, 0);
+      assert.equal(finishedEvents.length, 0);
+      assert.ok(eng.stateView().reconciliation.error);
+      await assert.rejects(() => eng.createPlan({ operation: 'open' }), /未结束|核对|task/);
+
+      // 恢复写盘，下一轮 reconcileOnce 成功收口：释放 L205 配额并触发 onTaskFinished
+      failMode = 'none';
+      await eng.reconcileOnce();
+      assert.equal(eng.state().tasks[started.taskId]!.status, 'completed');
+      assert.ok(eng.state().tasks[started.taskId]!.finishedAt !== null);
+      assert.equal(releasedQuotas, 1, '重试收口后必须释放 L205 配额');
+      assert.deepEqual(finishedEvents, [started.taskId], '重试收口后必须触发 onTaskFinished');
+
+      // 验证 saveOrderOutcome 写盘失败回滚 entry 与 trackedGroups
+      const testLink = task.links[0]!;
+      const testEntry = eng.state().journal[testLink]!;
+      // 模拟一条未终结的补单记录在 reconcileOnce 遇到写盘失败
+      const manualLink = 'tpo-audit-outcome-rollback';
+      eng.state().journal[manualLink] = {
+        ...testEntry,
+        status: 'unknown',
+        terminal: false,
+        filledQty: '0',
+        orderId: 'ord-audit-rb',
+      };
+      s.fake.orders.set(manualLink, {
+        orderId: 'ord-audit-rb',
+        link: manualLink,
+        symbol: testEntry.symbol,
+        side: testEntry.side,
+        qty: '1',
+        price: '100',
+        cumExecQty: '1',
+        status: 'Filled',
+        visible: true,
+        reduceOnly: false,
+      });
+      const prevTrackedQty = eng.state().trackedGroups[started.taskId]?.[`${testEntry.symbol}|${testEntry.side}`];
+      failMode = 'outcome';
+      await eng.reconcileOnce();
+      assert.equal(eng.state().journal[manualLink]!.terminal, false, 'saveOrderOutcome 失败必须回滚 entry.terminal');
+      assert.equal(eng.state().journal[manualLink]!.filledQty, '0', 'saveOrderOutcome 失败必须回滚 entry.filledQty');
+      assert.equal(
+        eng.state().trackedGroups[started.taskId]?.[`${testEntry.symbol}|${testEntry.side}`],
+        prevTrackedQty,
+        'saveOrderOutcome 失败必须回滚 trackedGroups',
+      );
+      failMode = 'none';
+      await eng.reconcileOnce();
+      assert.equal(eng.state().journal[manualLink]!.terminal, true);
+      assert.equal(eng.state().journal[manualLink]!.filledQty, '1');
+    } finally {
+      await eng.close();
+      s.dispose();
+    }
+  });
+
+  // 4) P1-3: l205Claims() 期权腿执行期声明 BTCUSDT inflight，覆盖 stopping/recovering，且双轮 Buy+Sell 配额 ttlMs >= 2*orderTimeoutMs+60_000
+  await t.test('P1-3: l205Claims 声明 pending 永续与 stopping/recovering 腿占用，双轮组合扩大 L205 ttlMs', async () => {
+    const s = setup({ orderTimeoutMs: 600_000 });
+    const l205Calls: Array<{ symbol: string; action: string; reserve: boolean; ttlMs?: number }> = [];
+    const eng = createOptionsEngine({
+      client: createOptionsClient({ credentials: CREDENTIALS, fetchImpl: async (url, init) => s.fake.fetch(url, init) }),
+      market: s.market,
+      store: s.store,
+      uid: UID,
+      now: s.now,
+      sleep: () => new Promise(resolve => setTimeout(resolve, 2)),
+      pollMs: 20,
+      sampleMs: 40,
+      checkL205Order: input => {
+        l205Calls.push({ symbol: input.symbol, action: input.action, reserve: input.reserve, ttlMs: input.ttlMs });
+        if (input.reserve) return () => undefined;
+      },
+      settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '1', strategyMode: 'iron_condor', orderTimeoutMs: 600_000, estimates: DEFAULT_ESTIMATES },
+    });
+    try {
+      await s.market.refresh();
+      s.fake.permissions = { ContractTrade: ['Order', 'Position'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+      const putBuy = symbolOf(94_000, 'P');
+      const putSell = symbolOf(98_000, 'P');
+      s.fake.modes.set(putBuy, 'rest'); // 保持买入腿挂单中
+      const plan = await eng.createPlan({
+        operation: 'open',
+        mode: 'manual_custom',
+        customLegs: [
+          { symbol: putBuy, side: 'Buy', qty: '1' },
+          { symbol: putSell, side: 'Sell', qty: '1' },
+        ],
+        customHedge: { side: 'Sell', qty: '0.5' },
+      });
+      const started = await eng.startTask({ planId: plan.planId, requestId: 'audit-opt-p13-l205', confirmLive: true });
+      const reserveCall = l205Calls.find(c => c.reserve && c.action === 'open');
+      assert.ok(reserveCall, '双轮自定义组合含永续须触发 L205 reserve');
+      assert.equal(reserveCall!.ttlMs, 2 * 600_000 + 60_000, '非 taker 双轮 Buy+Sell 配额 ttlMs 须扩大为 2*orderTimeoutMs + 60_000');
+
+      await until(() => eng.state().tasks[started.taskId]!.status === 'running' && s.fake.creates >= 1);
+      // 运行态且 hedge.status === 'pending'：必须声明 BTCUSDT inflight 与两腿 inflight
+      const claimsRunning = eng.l205Claims().claims;
+      assert.ok(claimsRunning.some(c => c.symbol === 'BTCUSDT' && c.kind === 'inflight'), '期权腿执行期 pending 永续须声明 BTCUSDT inflight');
+      assert.ok(claimsRunning.some(c => c.symbol === putBuy && c.kind === 'inflight'));
+      assert.ok(claimsRunning.some(c => c.symbol === putSell && c.kind === 'inflight'));
+
+      // 切 stopping：仍须声明 BTCUSDT 与期权腿 inflight
+      eng.stopTask(started.taskId);
+      assert.equal(eng.state().tasks[started.taskId]!.status, 'stopping');
+      const claimsStopping = eng.l205Claims().claims;
+      assert.ok(claimsStopping.some(c => c.symbol === 'BTCUSDT' && c.kind === 'inflight'), 'stopping 态须保留 BTCUSDT inflight');
+      assert.ok(claimsStopping.some(c => c.symbol === putBuy && c.kind === 'inflight'), 'stopping 态须保留期权腿 inflight');
+
+      // 模拟重启进入 recovering：期权腿须声明 unknown，pending 永续须声明 BTCUSDT inflight
+      const reopened = createOptionsEngine({
+        client: createOptionsClient({ credentials: CREDENTIALS, fetchImpl: async (url, init) => s.fake.fetch(url, init) }),
+        market: s.market,
+        store: s.store,
+        uid: UID,
+        now: s.now,
+        sleep: () => new Promise(resolve => setTimeout(resolve, 2)),
+        pollMs: 20,
+        sampleMs: 40,
+        settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '1', strategyMode: 'iron_condor', orderTimeoutMs: 600_000, estimates: DEFAULT_ESTIMATES },
+      });
+      assert.equal(reopened.state().tasks[started.taskId]!.status, 'recovering');
+      const claimsRecovering = reopened.l205Claims().claims;
+      assert.ok(claimsRecovering.some(c => c.symbol === putBuy && c.kind === 'unknown'), 'recovering 态期权腿须声明 unknown');
+      assert.ok(claimsRecovering.some(c => c.symbol === 'BTCUSDT' && c.kind === 'inflight'), 'recovering 态 pending 永续须声明 BTCUSDT inflight');
+      await reopened.close();
+    } finally {
+      await eng.close();
+      s.dispose();
+    }
+  });
+});
 });

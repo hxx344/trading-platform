@@ -2260,10 +2260,14 @@ test('R3 [P1-5 / P1-6 / P2-4 / P2-5]: busySymbols lock when hedge disabled, manu
       /暂停状态/,
     );
     chain.vaultPaused = false;
-    await engine.resetConsecutiveReverts({
-      requestId: 'e1500000-0000-4000-8000-000000000006',
-      confirmWallet: VAULT_ADDR,
-    }, 'sess-p15');
+    // 全工作台审计 P1-2：vaultPaused 触发的是 security 级熔断，禁止通过 resetConsecutiveReverts 解除，须通过受二次确认的 start() 恢复
+    await assert.rejects(
+      () => engine.resetConsecutiveReverts({
+        requestId: 'e1500000-0000-4000-8000-000000000006',
+        confirmWallet: VAULT_ADDR,
+      }, 'sess-p15'),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'security_halt_active',
+    );
     const started2 = await engine.start({
       requestId: 'e1500000-0000-4000-8000-000000000007',
       mode: 'live',
@@ -5558,8 +5562,12 @@ test('R3 #44 [P0-1]: deloop & operator_repay reorg roll back local ledger accura
     });
     await engine.maintenanceTick();
     assert.equal(engine.store.getTx('tx-r44-deloop')?.finalityState, 'tip_confirmed');
-    assert.equal(engine.store.getPosition('pos-r44-p01-deloop')?.status, 'closed', 'deloop tip_confirmed closed position locally');
+    assert.equal(engine.store.getPosition('pos-r44-p01-deloop')?.status, 'unwinding', 'P0-2: deloop tip_confirmed must stay unwinding until finalized');
     assert.equal(engine.store.getPosition('pos-r44-p01-deloop')?.closedCollateralApyRaw, posCol.toString());
+    await assert.rejects(
+      () => engine.resetWallet({ confirm: VAULT_ADDR }),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'active_live_state',
+    );
 
     // Finalized reorg negates deloop -> must resurrect position from closed -> attention & restore pre-deloop collateral/debt/shares!
     const repDeloopHash = '0x' + 'd2'.repeat(32);
@@ -11499,10 +11507,10 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
     });
     await (eng as unknown as { reconcilePendingTxs(s: AbortSignal): Promise<void> }).reconcilePendingTxs(new AbortController().signal);
     const posAfterInitialClose = eng.store.getPosition('pos-r3-p12-closed')!;
-    assert.equal(posAfterInitialClose.status, 'closed');
-    assert.equal(posAfterInitialClose.realizedPnlUsdc, 790, '初始闭仓 PnL 须包含 -equity(4000) + hedgePnl(-200) - hedgeFee(10)');
+    assert.equal(posAfterInitialClose.status, 'unwinding', 'P0-2: tip_confirmed deloop must stay unwinding until finalized');
+    assert.equal(posAfterInitialClose.realizedPnlUsdc, 5000, '未终局 unwinding 阶段先记链上净回收 5000，终局闭仓再扣 equity/hedgePnl/hedgeFee');
 
-    // 良性重组 #1：重入块 blk+1，swap=12,940, repaid=8,005 -> net=4,935 (deltaNet=-65) -> 闭仓 realizedPnl = 790 - 65 = 725
+    // 良性重组 #1：重入块 blk+1，swap=12,940, repaid=8,005 -> net=4,935 (deltaNet=-65)
     const bhReorg1 = `0x${(blk + 1).toString(16).padStart(64, '0')}`;
     chain.blockHashes.set(blk + 1, bhReorg1);
     chain.receipts.set(closedDeloopHash, {
@@ -11519,11 +11527,11 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
     });
     await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
     const posAfterReorg1 = eng.store.getPosition('pos-r3-p12-closed')!;
-    assert.equal(posAfterReorg1.status, 'closed');
-    assert.equal(posAfterReorg1.realizedPnlUsdc, 725, 'P1-2: 已闭仓 deloop 良性重组不得抹掉 equity/hedgePnl/hedgeFee（应为 725 而非 4935）');
+    assert.equal(posAfterReorg1.status, 'unwinding');
+    assert.equal(posAfterReorg1.realizedPnlUsdc, 4935, '未终局良性重组 #1 链上净回收更新为 4935');
     assert.equal(posAfterReorg1.repaidDebtUsdcRaw, (8_005n * 1_000_000n).toString());
 
-    // 良性重组 #2：再重入块 blk+2，swap=12,980, repaid=8,002 -> net=4,978 (deltaNet=+43) -> 闭仓 realizedPnl = 725 + 43 = 768
+    // 良性重组 #2：再重入块 blk+2，swap=12,980, repaid=8,002 -> net=4,978 (deltaNet=+43)
     const bhReorg2 = `0x${(blk + 2).toString(16).padStart(64, '0')}`;
     chain.blockHashes.set(blk + 2, bhReorg2);
     chain.receipts.set(closedDeloopHash, {
@@ -11539,9 +11547,9 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
       ],
     });
     await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
-    assert.equal(eng.store.getPosition('pos-r3-p12-closed')?.realizedPnlUsdc, 768, '连续两次良性重组必须保持幂等增量准确（768）');
+    assert.equal(eng.store.getPosition('pos-r3-p12-closed')?.realizedPnlUsdc, 4978, '连续两次良性重组必须保持幂等增量准确（4978）');
 
-    // 模拟历史旧快照（不含 appliedSwapUsdcRaw/appliedRepaidUsdcRaw）在已闭仓位上经历良性重组 #3 -> 仍按完整公式重算不丢项
+    // 模拟历史旧快照（不含 appliedSwapUsdcRaw/appliedRepaidUsdcRaw）经历良性重组 #3 -> 仍按准确差额重算并在 finalized 结仓保留 equity/hedgePnl/hedgeFee
     const rawOldSnap = JSON.parse(eng.store.getMeta('deloop_applied:tx-r3-p12-closed-deloop')!) as Array<Record<string, unknown>>;
     delete rawOldSnap[0]!.appliedSwapUsdcRaw;
     delete rawOldSnap[0]!.appliedRepaidUsdcRaw;
@@ -11561,10 +11569,18 @@ test('R3 审查回归 [P1-2]：syncBenignReorgReceipt 保护已闭仓 deloop 完
       ],
     });
     await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
-    assert.equal(eng.store.getPosition('pos-r3-p12-closed')?.realizedPnlUsdc, 740, '旧格式快照闭仓良性重组仍须按完整公式保留 equity/hedgePnl/hedgeFee（4950-4000-200-10=740）');
+    assert.equal(eng.store.getPosition('pos-r3-p12-closed')?.realizedPnlUsdc, 4950, '旧格式快照良性重组 #3 链上净回收须为 4950');
+    assert.equal(eng.store.getPosition('pos-r3-p12-closed')?.status, 'unwinding');
 
-    // 清理 Part A 的 tip_confirmed，避免干扰 Part B
-    eng.store.updateTx({ ...eng.store.getTx('tx-r3-p12-closed-deloop')!, finalityState: 'finalized', updatedAt: nowMs });
+    // 推进 finalized 到达 blk+3：tx 晋升 finalized 后自动触发 tryFinalizePosition，完整公式结仓 realizedPnl = 4950 - 4000 - 200 - 10 = 740
+    chain.blockNumber = blk + 3;
+    chain.finalizedBlockNumber = blk + 3;
+    await (eng as unknown as { reconcileTipConfirmedFinality(s: AbortSignal): Promise<void> }).reconcileTipConfirmedFinality(new AbortController().signal);
+    assert.equal(eng.store.getTx('tx-r3-p12-closed-deloop')?.finalityState, 'finalized');
+    assert.equal(eng.store.getPosition('pos-r3-p12-closed')?.status, 'closed');
+    assert.equal(eng.store.getPosition('pos-r3-p12-closed')?.realizedPnlUsdc, 740, 'finalized 闭仓须按完整公式保留 equity/hedgePnl/hedgeFee（4950-4000-200-10=740）');
+    chain.blockNumber = blk;
+    chain.finalizedBlockNumber = blk - 10;
     alerts.length = 0;
 
     // ---- Part B: 多笔 tip_confirmed 并发快照保护（deloop#30 + deloop#31；repay#32 + repay#33；open#34 + repay#35） ----
@@ -14253,8 +14269,8 @@ test('Morpho 同库两仓分别保留残债，规范块增加售出量时保留�
         const settled = engine.store.getPosition('first')!;
         assert.equal(settled.borrowSharesRaw, '0');
         assert.equal(settled.repaidDebtUsdcRaw, String(40n * usd));
-        assert.equal(settled.status, 'closed');
-        assert.equal(settled.realizedPnlUsdc, 0);
+        assert.equal(settled.status, 'unwinding');
+        assert.equal(settled.realizedPnlUsdc, 60);
         assert.equal(engine.store.getPosition('second')?.repaidDebtUsdcRaw, String(10n * usd));
         assert.equal(engine.store.getPosition('second')?.status, 'hedged');
         chain.debtUsdc = chain.borrowShares = 25n * usd;
@@ -14290,8 +14306,8 @@ test('Morpho 同库两仓分别保留残债，规范块增加售出量时保留�
         await engine.maintenanceTick();
         assert.equal(binance.placed.length, placed);
       } else {
-        assert.equal(first.status, 'closed');
-        assert.equal(first.realizedPnlUsdc, 0);
+        assert.equal(first.status, 'unwinding');
+        assert.equal(first.realizedPnlUsdc, 60);
         chain.borrowShares = chain.debtUsdc = 30n * usd;
         receipt(closeHash, block + 1, deloopLogs(100n * apy, 20n * usd, 20n * usd, 100n * usd));
         await engine.recoverOnBoot(new AbortController().signal);
@@ -14441,6 +14457,11 @@ test('历史归档的 40 份额与同库活仓 10 份额按证据还款，重启
       chain.debtUsdc = chain.borrowShares = 0n;
       receipt(3, block + 2, MOCK_MARKET_ID, 30n * usd);
       await engine.recoverOnBoot(signal);
+      if (proved) {
+        assert.equal(engine.store.getPosition('old')?.status, 'unwinding', 'P0-2: tip_confirmed operator_repay waits for finalized');
+        chain.finalizedBlockNumber = block + 2;
+        await engine.recoverOnBoot(signal);
+      }
       assert.equal(engine.store.getPosition('old')?.status, proved ? 'closed' : 'attention');
       assert.equal(engine.store.getPosition('old')?.realizedPnlUsdc, proved ? 5 : 45);
       assert.equal(engine.store.getPosition('old')?.repaidDebtUsdcRaw, String((proved ? 40n : 0n) * usd));
@@ -14862,6 +14883,9 @@ test('共享 STRC 的循环贷累计平空、人工归属和旧委托恢复', as
       assert.deepEqual(engine.store.listHedgesByPosition('sliced').map(h => Number(h.filledQty)), [0, 0, 0, 0, 10, 190]);
       assert.equal(state.placed.length, 6);
       assert.equal(state.shortQty, '0');
+      assert.equal(engine.store.getPosition('sliced')?.status, 'unwinding', 'P0-2: waits for deloop finalized before closed');
+      chain.finalizedBlockNumber = block;
+      await engine.maintenanceTick(signal);
       assert.equal(engine.store.getPosition('sliced')?.status, 'closed');
     } finally { await engine.drain(); rmSync(dir, { recursive: true, force: true }); }
   });
@@ -20086,5 +20110,394 @@ test('主网实盘试单 R3 三轮边界回归：在途钱包/L205(协调器+直
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
     rmSync(dirCoord, { recursive: true, force: true });
+  }
+});
+
+test('全工作台审计回归（Apyx P0-1 / P0-2 / P1-1 / P1-2）：急停与停机抢占 manualTrigger、未终局交易与在途对冲拦阻 resetWallet/findForeignLiveState/busy、updateWalletRpc 运行态与 L207 防复活、安全熔断禁 resetConsecutiveReverts', async t => {
+  const dir = tempDir('apyx-fl-audit-p0p1-');
+  let nowMs = 1_800_000_000_000;
+  const blk = 26_900_000;
+  const snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, apxBuy: 0.90 });
+  const chain = defaultMockChain({ blockNumber: blk, blockTimestampSec: nowMs / 1000, finalizedBlockNumber: blk - 10, operatorNonce: 50 });
+  const binanceState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+
+  let quotePauseHook: ((sig?: AbortSignal) => Promise<void>) | null = null;
+  let chainIdHook: (() => Promise<void>) | null = null;
+  let rawTxCount = 0;
+
+  const baseFetch = makeRouterAndBuilderFetch({
+    paraswapOpenOut: 5_000n * 10n ** 18n,
+    pendleOpenOut: 4_900n * 10n ** 18n,
+    paraswapCloseOut: 5_000n * 1_000_000n,
+    pendleCloseOut: 5_200n * 1_000_000n,
+    builderMode: 'accept',
+  });
+  const hookedFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (quotePauseHook && (url.includes('paraswap') || url.includes('pendle'))) {
+      const hook = quotePauseHook;
+      quotePauseHook = null;
+      await hook(init?.signal ?? undefined);
+    }
+    return baseFetch(input, init);
+  };
+  const makeHookedRpc = (): RpcClient => {
+    const base = makeFakeRpc(chain);
+    return {
+      async request(method: string, params: readonly unknown[] = [], timeoutMs?: number) {
+        if (method === 'eth_chainId' && chainIdHook) {
+          const hook = chainIdHook;
+          chainIdHook = null;
+          await hook();
+        }
+        if (method === 'eth_sendRawTransaction') rawTxCount++;
+        return base.request(method, params, timeoutMs);
+      },
+      async batch(calls: readonly RpcCall[]) {
+        if (calls.some(c => c.method === 'eth_sendRawTransaction')) rawTxCount++;
+        return base.batch(calls);
+      },
+    };
+  };
+
+  let holdPlaceOrder: { entered: () => void; release: Promise<void> } | null = null;
+  const baseBin = makeFakeBinance(binanceState);
+  const hookedBin: VenueConnector = {
+    ...baseBin,
+    async place(req, opts, signal) {
+      if (holdPlaceOrder) {
+        const h = holdPlaceOrder;
+        holdPlaceOrder = null;
+        h.entered();
+        await h.release;
+      }
+      return baseBin.place(req, opts, signal);
+    },
+  };
+
+  const engine = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => snap,
+    binance: hookedBin,
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => makeHookedRpc(),
+    fetchImpl: hookedFetch,
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+
+  try {
+    await engine.setupWallet(BASE_WALLET);
+    await engine.saveConfig({
+      requestId: 'audit-cfg-public',
+      expectedRevision: 1,
+      config: { ...DEFAULT_FLASH_LOOP_CONFIG, submitMode: 'public_rpc' },
+    }, 'sess-audit');
+
+    // 1) P0-1(a): manualTrigger 在外部报价 await 期间，vaultEmergencyPause 入队前同步抢占并递增 controlEpoch，manualTrigger 中止且零开仓广播，急停不撞 409 tx_pending
+    await t.test('P0-1(a): vaultEmergencyPause 同步抢占在途 manualTrigger 并成功急停', async () => {
+      const started = await engine.start({
+        requestId: 'audit-p01a-start',
+        mode: 'live',
+        expectedRevision: 2,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 'sess-audit');
+      const sentBefore = rawTxCount;
+      let enteredQuote!: () => void;
+      const enteredQuoteP = new Promise<void>(r => { enteredQuote = r; });
+      let quoteSignalAborted = false;
+      quotePauseHook = async sig => {
+        enteredQuote();
+        await new Promise<void>((resolve, reject) => {
+          if (sig?.aborted) { quoteSignalAborted = true; reject(new Error('aborted')); return; }
+          const timer = setTimeout(resolve, 5_000);
+          sig?.addEventListener('abort', () => { clearTimeout(timer); quoteSignalAborted = true; reject(new Error('aborted')); }, { once: true });
+        });
+      };
+      const triggerP = engine.manualTrigger({
+        requestId: 'audit-p01a-trigger',
+        expectedSessionId: started.sessionId!,
+        confirmWallet: VAULT_ADDR,
+      }, 'sess-audit');
+      const triggerErrP = triggerP.then(() => null, err => err as unknown);
+      await enteredQuoteP;
+
+      const pauseRes = await engine.vaultEmergencyPause({
+        requestId: 'audit-p01a-emg',
+        confirmWallet: VAULT_ADDR,
+      }, 'sess-audit');
+      const triggerErr = await triggerErrP;
+      assert.ok(triggerErr instanceof Error, 'manualTrigger 必须被抢占中止');
+      assert.match(triggerErr.message, /中止|已暂停|停机|aborted|状态已变更/);
+      assert.equal(quoteSignalAborted, true, 'vaultEmergencyPause 必须在入队前同步 abort manualTrigger 信号');
+      assert.equal(pauseRes.status, 'halted');
+      // 仅发送了 1 笔 emergency_pause 链上交易，绝无 open 交易广播
+      assert.equal(rawTxCount, sentBefore + 1);
+      assert.equal(engine.store.listRecentTxs(10).some(tx => tx.kind === 'open'), false);
+      // 清理 emergency_pause 交易状态以便后续子测试
+      for (const tx of engine.store.listPendingTxs('live')) {
+        engine.store.updateTx({ ...tx, status: 'confirmed', finalityState: 'finalized', blockNumber: blk, blockHash: '0x' + 'aa'.repeat(32), finalizedBlockHash: '0x' + 'aa'.repeat(32), updatedAt: nowMs });
+      }
+      chain.vaultPaused = false;
+    });
+
+    // 2) P0-1(b): pause() 与 stop() 均在入队前同步抢占 manualTrigger（即使外部报价未响应 abort，entryEpoch 复核仍拦截）
+    await t.test('P0-1(b): pause() 与 stop() 抢占在途 manualTrigger 零广播', async () => {
+      for (const action of ['pause', 'stop'] as const) {
+        const started = await engine.start({
+          requestId: `audit-p01b-start-${action}`,
+          mode: 'live',
+          expectedRevision: 2,
+          confirmWallet: VAULT_ADDR,
+          confirmBinanceAccount: BINANCE_BINDING.accountId,
+        }, 'sess-audit');
+        const sentBefore = rawTxCount;
+        let enteredQuote!: () => void;
+        let releaseQuote!: () => void;
+        const enteredQuoteP = new Promise<void>(r => { enteredQuote = r; });
+        const releaseQuoteP = new Promise<void>(r => { releaseQuote = r; });
+        quotePauseHook = async () => {
+          enteredQuote();
+          await releaseQuoteP;
+        };
+        const triggerP = engine.manualTrigger({
+          requestId: `audit-p01b-trigger-${action}`,
+          expectedSessionId: started.sessionId!,
+          confirmWallet: VAULT_ADDR,
+        }, 'sess-audit');
+        const triggerErrP = triggerP.then(() => null, err => err as unknown);
+        await enteredQuoteP;
+
+        const ctrlP = action === 'pause'
+          ? engine.pause({ requestId: `audit-p01b-pause`, expectedSessionId: started.sessionId! }, 'sess-audit')
+          : engine.stop({ requestId: `audit-p01b-stop`, expectedSessionId: started.sessionId! }, 'sess-audit');
+        releaseQuote();
+        await ctrlP;
+        const triggerErr = await triggerErrP;
+        assert.ok(triggerErr instanceof Error, `${action}() 必须抢占中止 manualTrigger`);
+        assert.match(triggerErr.message, /中止|已暂停|停机|变更/);
+        assert.equal(rawTxCount, sentBefore, `${action}() 后 manualTrigger 绝不得继续广播开仓交易`);
+        if (action === 'pause') {
+          await engine.stop({ requestId: 'audit-p01b-stop-after-pause', expectedSessionId: started.sessionId! }, 'sess-audit');
+        }
+      }
+    });
+
+    const engineInternals = engine as unknown as {
+      triggerHalt(reason: string, kind?: 'ops' | 'security', modeOverride?: 'observe' | 'live'): Promise<void>;
+      findForeignLiveState(targetVaultLower: string): { foreignPosCount: number; foreignTxCount: number; foreignHedgeCount: number };
+      simConsecutiveReverts: number;
+    };
+
+    // 3) P1-2: ops 级熔断允许 resetConsecutiveReverts 清除，security 级熔断禁止 resetConsecutiveReverts 清除（且不被 ops 覆盖降级）
+    await t.test('P1-2: resetConsecutiveReverts 拒绝 security 熔断并允许 ops 熔断重置', async () => {
+      await engineInternals.triggerHalt('连续回滚熔断', 'ops', 'live');
+      assert.equal(engine.stateView().status, 'halted');
+      const reset = await engine.resetConsecutiveReverts({ requestId: 'audit-p12-ops', confirmWallet: VAULT_ADDR }, 'sess-audit');
+      assert.equal(reset.status, 'stopped');
+      assert.equal(engineInternals.simConsecutiveReverts, 0);
+
+      await engineInternals.triggerHalt('模拟安全异常熔断', 'security', 'live');
+      assert.equal(engine.stateView().status, 'halted');
+      await assert.rejects(
+        () => engine.resetConsecutiveReverts({ requestId: 'audit-p12-sec', confirmWallet: VAULT_ADDR }, 'sess-audit'),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'security_halt_active',
+      );
+      assert.equal(engine.stateView().status, 'halted');
+      // 必须通过带二次确认的 start() + stop() 恢复，不能走 resetConsecutiveReverts
+      const recovered = await engine.start({
+        requestId: 'audit-p12-start-after-sec',
+        mode: 'live',
+        expectedRevision: 2,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 'sess-audit');
+      await engine.stop({ requestId: 'audit-p12-stop-after-sec', expectedSessionId: recovered.sessionId! }, 'sess-audit');
+    });
+
+    // 4) P0-2: tip_confirmed 交易、非执行 pending 交易（如 deploy）与 hedger.activeInFlightCount() > 0 统一阻塞 resetWallet / findForeignLiveState / busy()
+    await t.test('P0-2: tip_confirmed、pending live tx 与在途对冲阻塞 resetWallet / findForeignLiveState / busy()', async () => {
+      const otherVault = '0x9999999999999999999999999999999999999999';
+      // 4a) tip_confirmed deloop（即使无 active 持仓）仍阻塞
+      engine.store.insertTx({
+        id: 'audit-tx-tip',
+        kind: 'deloop',
+        mode: 'live',
+        positionId: 'audit-pos-closed',
+        status: 'confirmed',
+        finalityState: 'tip_confirmed',
+        finalizedBlockHash: null,
+        replacementTxHash: null,
+        txHash: '0x' + 'b1'.repeat(32),
+        nonce: 51,
+        targetBlock: blk,
+        blockNumber: blk,
+        blockHash: '0x' + 'c1'.repeat(32),
+        submitMode: 'public_rpc',
+        routerMode: 'paraswap',
+        builderSummaryJson: null,
+        gasUsed: '100000',
+        effectiveGasPriceWei: '1000000000',
+        feeEth: 0.0001,
+        equityUsdc: null,
+        debtDeltaUsdc: -1000,
+        apyDelta: -1000,
+        walletAddress: VAULT_ADDR,
+        operatorAddress: OP_ADDR,
+        deadlineBlock: blk + 5,
+        contextJson: null,
+        error: null,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+      assert.ok(engine.busy().some(tag => tag.includes('finalized')), 'busy() 须纳入未终局 tip_confirmed 实盘交易');
+      assert.ok(engineInternals.findForeignLiveState(otherVault).foreignTxCount >= 1, 'findForeignLiveState 须纳入 tip_confirmed 实盘交易');
+      await assert.rejects(
+        () => engine.resetWallet({ confirm: VAULT_ADDR }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'active_live_state',
+      );
+      engine.store.updateTx({ ...engine.store.getTx('audit-tx-tip')!, finalityState: 'finalized', finalizedBlockHash: '0x' + 'c1'.repeat(32), updatedAt: nowMs });
+
+      // 4b) listPendingTxs('live') 中的非执行交易（如 deploy）也须阻塞
+      engine.store.insertTx({
+        id: 'audit-tx-deploy-pending',
+        kind: 'deploy',
+        mode: 'live',
+        positionId: null,
+        status: 'inflight',
+        finalityState: null,
+        finalizedBlockHash: null,
+        replacementTxHash: null,
+        txHash: '0x' + 'b2'.repeat(32),
+        nonce: 52,
+        targetBlock: blk,
+        blockNumber: null,
+        blockHash: null,
+        submitMode: 'public_rpc',
+        routerMode: 'paraswap',
+        builderSummaryJson: null,
+        gasUsed: null,
+        effectiveGasPriceWei: null,
+        feeEth: null,
+        equityUsdc: null,
+        debtDeltaUsdc: null,
+        apyDelta: null,
+        walletAddress: VAULT_ADDR,
+        operatorAddress: OP_ADDR,
+        deadlineBlock: blk + 5,
+        contextJson: null,
+        error: null,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+      assert.ok(engine.busy().length > 0, 'busy() 须纳入非执行 pending 实盘交易');
+      assert.ok(engineInternals.findForeignLiveState(otherVault).foreignTxCount >= 1);
+      await assert.rejects(
+        () => engine.resetWallet({ confirm: VAULT_ADDR }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'active_live_state',
+      );
+      engine.store.updateTx({ ...engine.store.getTx('audit-tx-deploy-pending')!, status: 'confirmed', finalityState: 'finalized', blockNumber: blk, blockHash: '0x' + 'c2'.repeat(32), finalizedBlockHash: '0x' + 'c2'.repeat(32), updatedAt: nowMs });
+
+      // 4c) hedger.activeInFlightCount() > 0 阻塞 resetWallet / findForeignLiveState / busy()
+      engine.store.insertPosition({
+        id: 'audit-pos-hedge-inflight',
+        mode: 'live',
+        status: 'hedging',
+        vaultAddress: VAULT_ADDR,
+        binanceAccountKey: BINANCE_ACCOUNT_KEY,
+        marketKey: 'apyusd-usdc',
+        marketId: MOCK_MARKET_ID,
+        equityUsdc: 1000,
+        debtUsdc: 1000,
+        collateralApy: 2000,
+        equityUsdcRaw: String(1000n * 1_000_000n),
+        debtUsdcRaw: String(1000n * 1_000_000n),
+        collateralApyRaw: String(2000n * 10n ** 18n),
+        borrowSharesRaw: String(1000n * 1_000_000n),
+        closedCollateralApyRaw: '0',
+        repaidDebtUsdcRaw: '0',
+        entryPriceUsdc: 1,
+        entryAnchorCr: 1,
+        entryVaultRate: 1,
+        entryVaultRate18: String(10n ** 18n),
+        routerUsed: 'paraswap',
+        openTxHash: '0x' + 'd1'.repeat(32),
+        closeTxHash: null,
+        hedgeSymbol: 'STRCUSDT',
+        hedgeRatio: 0.75,
+        targetHedgeQty: '15',
+        hedgeQty: '0',
+        unwoundHedgeQty: '0',
+        hedgeAvgPrice: null,
+        unwindAvgPrice: null,
+        hedgeFeeUsdc: 0,
+        realizedPnlUsdc: null,
+        attentionReason: null,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+        closedAt: null,
+      });
+      let enteredHedge!: () => void;
+      let releaseHedge!: () => void;
+      const enteredHedgeP = new Promise<void>(r => { enteredHedge = r; });
+      const releaseHedgeP = new Promise<void>(r => { releaseHedge = r; });
+      holdPlaceOrder = { entered: enteredHedge, release: releaseHedgeP };
+      const hedgeP = (engine as unknown as { hedger: FlashLoopStrcHedger }).hedger.hedgePosition(
+        'audit-pos-hedge-inflight',
+        DEFAULT_FLASH_LOOP_CONFIG,
+        new AbortController().signal,
+      );
+      await enteredHedgeP;
+      // 模拟数据库已把持仓标 closed、对冲行清掉，仅剩内存 activeInFlightCount() > 0 场景
+      engine.store.updatePosition({ ...engine.store.getPosition('audit-pos-hedge-inflight')!, status: 'closed', closedAt: nowMs, updatedAt: nowMs });
+      for (const h of engine.store.listUnsettledHedges()) {
+        engine.store.updateHedge({ ...h, status: 'filled', filledQty: h.qty, ackAt: nowMs });
+      }
+      assert.ok(engine.busy().some(tag => tag.includes('在途 Binance STRC 对冲请求')), 'busy() 须纳入 hedger.activeInFlightCount() > 0');
+      assert.ok(engineInternals.findForeignLiveState(otherVault).foreignHedgeCount >= 1, 'findForeignLiveState 须纳入在途对冲请求');
+      await assert.rejects(
+        () => engine.resetWallet({ confirm: VAULT_ADDR }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'active_live_state',
+      );
+      releaseHedge();
+      await hedgeP;
+    });
+
+    // 5) P1-1 + §一 P1-1: 实盘运行/暂停态禁止 updateWalletRpc；异步 RPC 校验期间删磁盘热钱包必须拒绝写回不复活（L207）
+    await t.test('P1-1: updateWalletRpc 拦截实盘运行态与 L207 校验期删盘防复活', async () => {
+      const started = await engine.start({
+        requestId: 'audit-p11-start',
+        mode: 'live',
+        expectedRevision: 2,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+      }, 'sess-audit');
+      await assert.rejects(
+        () => engine.updateWalletRpc({ rpcUrl: 'https://eth-live-block.example.invalid' }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'live_running',
+      );
+      await engine.pause({ requestId: 'audit-p11-pause', expectedSessionId: started.sessionId! }, 'sess-audit');
+      await assert.rejects(
+        () => engine.updateWalletRpc({ adapterAddress: '0x7777777777777777777777777777777777777777' }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'live_running',
+      );
+      await engine.stop({ requestId: 'audit-p11-stop', expectedSessionId: started.sessionId! }, 'sess-audit');
+
+      const walletFile = join(dir, FLASH_LOOP_WALLET_FILE);
+      assert.equal(existsSync(walletFile), true);
+      chainIdHook = async () => {
+        rmSync(walletFile, { force: true });
+      };
+      await assert.rejects(
+        () => engine.updateWalletRpc({ rpcUrl: 'https://eth-revoked.example.invalid' }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'wallet_revoked',
+      );
+      assert.equal(existsSync(walletFile), false, 'L207: 异步校验期删除的磁盘热钱包文件绝不可被 updateWalletRpc 复活写回');
+    });
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

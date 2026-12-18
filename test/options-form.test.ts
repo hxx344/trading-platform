@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { ContractError } from '../src/contracts.ts';
 import type { OptionsEngine } from '../src/options/engine.ts';
 import { optionsViews } from '../src/service/options.ts';
-import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatDte, formatExpiryOption, hedgePlanLines, hedgeTaskLine, marketPath, normalizeTrackedGroups, parseHedgeRatio, legWord, m50Summary, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, expiryBound, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, planFigures, planLimit, taskSummary } from '../web/src/options/options-form.ts';
+import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatDte, formatExpiryOption, hedgePlanLines, hedgeTaskLine, isOptionsMarketStale, isOptionsReadStale, isRfqExecutionPending, marketPath, normalizeTrackedGroups, OPTIONS_QUOTE_STALE_MS, optionsReadProblem, parseHedgeRatio, legWord, m50Summary, rfqEstimatedServerNow, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, expiryBound, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, planFigures, planLimit, taskSummary, validateFetchedExpiryRows } from '../web/src/options/options-form.ts';
 import type { ChainRow, Execution, OrderRow, PerformanceGroup, PerformanceView, Plan, PreviewLeg, RfqQuote, Task } from '../web/src/options/options-types.ts';
 
 const PLAN: Plan = {
@@ -386,4 +386,79 @@ test('M50 同时开 BTC 永续：比例只接受 1–100 的整数，只有 M50 
   assert.deepEqual([hedgeTaskLine({ ...hedge, status: 'partial' }).tone, hedgeTaskLine({ ...hedge, status: 'unfilled' }).tone, hedgeTaskLine({ ...hedge, status: 'not_sent' }).tone], ['loss', 'loss', 'loss']);
   assert.deepEqual(hedgeTaskLine({ ...hedge, status: 'pending', optionQty: null, targetQty: null, heldQty: null, orderQty: null, price: null, filledQty: '0', avgPrice: null }), { label: '等待期权腿结束', tone: 'muted', detail: '期权数量的 50%' });
   assert.equal(hedgeTaskLine({ ...hedge, status: 'skipped', heldQty: '-0.7', orderQty: null }).detail, '期权数量的 50% · 目标 0.5 · 下单前持仓 空 0.7');
+});
+
+test('全工作台审计前端回归（P1-14 / P1-15 / P1-16）：RFQ 单调钟与未知结果保护、离线/报错/超龄行情门禁、到期日缓存严格匹配', () => {
+  // P1-14: rfqEstimatedServerNow 从发请求前的单调钟起算，保守扣减整段 RTT 且不受浏览器墙钟回拨影响
+  assert.equal(rfqEstimatedServerNow(1_700_000_000_000, 10_000, 13_500), 1_700_000_003_500);
+  assert.equal(rfqEstimatedServerNow(1_700_000_000_000, 10_000, 9_500), 1_700_000_000_000, '单调钟异常倒退不回退服务端时间');
+  const q: Pick<RfqQuote, 'expiresAt'> = { expiresAt: 1_700_000_010_000 };
+  // 若发请求耗时 8.5s，即便响应瞬间刚到也只剩 1s（<2s 禁发），且 10s 后归零禁用卡片
+  assert.equal(quoteSecondsLeft(q, rfqEstimatedServerNow(1_700_000_000_000, 10_000, 18_500)), 1);
+  assert.equal(quoteSecondsLeft(q, rfqEstimatedServerNow(1_700_000_000_000, 10_000, 20_500)), 0);
+
+  // P1-14: L204 待核 rfq-execute 或 ExecutionUnknown 时禁止自动关窗/覆写提示
+  assert.equal(isRfqExecutionPending('rfq-1', 'q-1', { rfqId: 'rfq-1', quoteId: 'q-1' }, true, null), true);
+  assert.equal(isRfqExecutionPending('rfq-1', 'q-1', { rfqId: 'rfq-1', quoteId: 'q-1' }, false, null), false);
+  assert.equal(
+    isRfqExecutionPending('rfq-1', 'q-1', null, false, { rfqId: 'rfq-1', status: 'ExecutionUnknown', selectedQuoteId: null }),
+    true,
+  );
+  assert.equal(
+    isRfqExecutionPending('rfq-1', 'q-1', null, false, { rfqId: 'rfq-1', status: 'Filled', selectedQuoteId: 'q-1' }),
+    false,
+  );
+
+  // P1-15: 统一覆盖 status!=='ready'、error 与本地单调钟超龄（>30s）
+  const freshRead = { status: 'ready' as const, error: null, startedMonoMs: 50_000 };
+  assert.equal(isOptionsReadStale(freshRead, 50_000 + OPTIONS_QUOTE_STALE_MS), false);
+  assert.equal(isOptionsReadStale(freshRead, 50_000 + OPTIONS_QUOTE_STALE_MS + 1), true);
+  assert.equal(isOptionsReadStale({ ...freshRead, status: 'offline' }, 50_100), true);
+  assert.equal(isOptionsReadStale({ ...freshRead, error: new Error('502') }, 50_100), true);
+  assert.match(optionsReadProblem({ ...freshRead, status: 'offline' }, '期权行情', 50_100) ?? '', /离线/);
+  assert.match(optionsReadProblem({ ...freshRead, error: new Error('timeout') }, '策略预览', 50_100) ?? '', /timeout/);
+  assert.match(optionsReadProblem(freshRead, '账户与任务状态', 50_000 + OPTIONS_QUOTE_STALE_MS + 5) ?? '', /超过 30 秒/);
+
+  // desk 页与 positions 页（非 desk 页）均在离线/报错/超龄时返回 marketStale=true
+  assert.equal(isOptionsMarketStale({
+    activeTabDesk: true,
+    market: { ...freshRead, stale: false, errorText: null },
+    state: { ...freshRead, marketStale: false, marketError: null },
+    nowMonoMs: 60_000,
+  }), false);
+  assert.equal(isOptionsMarketStale({
+    activeTabDesk: true,
+    market: { ...freshRead, status: 'offline', stale: false, errorText: null },
+    state: { ...freshRead, marketStale: false, marketError: null },
+    nowMonoMs: 60_000,
+  }), true, 'desk 离线保留旧快照时必须判陈旧');
+  assert.equal(isOptionsMarketStale({
+    activeTabDesk: false,
+    market: { status: 'paused', error: null, startedMonoMs: null, stale: null, errorText: null },
+    state: { ...freshRead, marketStale: false, marketError: null },
+    nowMonoMs: 60_000,
+  }), false, 'positions 页 market 暂停但 state 新鲜时正常放行');
+  assert.equal(isOptionsMarketStale({
+    activeTabDesk: false,
+    market: { status: 'paused', error: null, startedMonoMs: null, stale: null, errorText: null },
+    state: { ...freshRead, error: new Error('network'), marketStale: false, marketError: null },
+    nowMonoMs: 60_000,
+  }), true, 'positions 页 state 报错保留旧数据时必须判陈旧阻断平仓');
+  assert.equal(isOptionsMarketStale({
+    activeTabDesk: false,
+    market: { status: 'paused', error: null, startedMonoMs: null, stale: null, errorText: null },
+    state: { ...freshRead, marketStale: false, marketError: null },
+    nowMonoMs: 50_000 + OPTIONS_QUOTE_STALE_MS + 1,
+  }), true, 'positions 页 state 超过本地单调钟 30s 必须判陈旧');
+
+  // P1-16: ensureExpiryRows 缓存前严格校验 fetched.expiry===expiry 且全行归属目标到期日
+  const targetExp = Date.UTC(2026, 10, 22, 8);
+  const fallbackExp = Date.UTC(2026, 10, 15, 8);
+  const goodRow: ChainRow = { ...row(100_000, 'Call'), expiry: targetExp };
+  const wrongRow: ChainRow = { ...row(100_000, 'Call'), expiry: fallbackExp };
+  assert.equal(validateFetchedExpiryRows(targetExp, { expiry: fallbackExp, rows: [wrongRow], error: null }).ok, false, '后端静默回退他期时禁止写入缓存');
+  assert.equal(validateFetchedExpiryRows(targetExp, { expiry: targetExp, rows: [goodRow, wrongRow], error: null }).ok, false, '混入他期合约行时禁止写入缓存');
+  assert.equal(validateFetchedExpiryRows(targetExp, { expiry: targetExp, rows: [], error: null }).ok, false, '空行禁止写入缓存');
+  const valid = validateFetchedExpiryRows(targetExp, { expiry: targetExp, rows: [goodRow], error: null });
+  assert.equal(valid.ok, true);
 });

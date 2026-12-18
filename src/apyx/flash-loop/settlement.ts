@@ -1092,12 +1092,82 @@ export function settledPnl(eng: FlashLoopEngineHost, pos: FlashLoopPositionRecor
   return Math.round((cash - pos.equityUsdc + eng.computeHedgePnlUsdc(pos) - pos.hedgeFeeUsdc) * 100) / 100;
 }
 
+function isSelfCancelOperatorRepay(tx: FlashLoopTxRecord): boolean {
+  if (tx.kind !== 'operator_repay' || !tx.contextJson) return false;
+  try {
+    const ctx = JSON.parse(tx.contextJson) as Partial<OperatorRepayTxContext>;
+    return ctx.isSelfCancel === true;
+  } catch {
+    return false;
+  }
+}
+
+function txSnapshotsReferencePosition(eng: FlashLoopEngineHost, tx: FlashLoopTxRecord, positionId: string): boolean {
+  const key = tx.kind === 'deloop' ? `deloop_applied:${tx.id}` : tx.kind === 'operator_repay' ? `repay_applied:${tx.id}` : null;
+  if (!key) return false;
+  const raw = eng.store.getMeta(key);
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) && parsed.some(item => item && typeof item === 'object' && (item as { positionId?: unknown }).positionId === positionId);
+  } catch {
+    return true;
+  }
+}
+
+function hasUnfinalizedLiveTxForPosition(eng: FlashLoopEngineHost, pos: FlashLoopPositionRecord): boolean {
+  const posOpenHash = pos.openTxHash ? lower(pos.openTxHash) : null;
+  const posCloseHash = pos.closeTxHash ? lower(pos.closeTxHash) : null;
+  if (posOpenHash) {
+    const openTx = eng.store.getTxByHash(posOpenHash);
+    if (openTx && openTx.mode === 'live' && (openTx.status !== 'confirmed' || openTx.finalityState !== 'finalized')) {
+      return true;
+    }
+  }
+  if (posCloseHash) {
+    const closeTx = eng.store.getTxByHash(posCloseHash);
+    if (closeTx && closeTx.mode === 'live' && (closeTx.status !== 'confirmed' || closeTx.finalityState !== 'finalized')) {
+      return true;
+    }
+  }
+  const posVault = pos.vaultAddress ? lower(pos.vaultAddress) : null;
+  const posMarket = eng.resolvePositionMarketIdLower(pos);
+  const unfinalized = [
+    ...eng.store.listPendingTxs('live'),
+    ...eng.store.listTipConfirmedTxs('live'),
+  ];
+  for (const tx of unfinalized) {
+    const txHashLower = lower(tx.txHash);
+    if (
+      tx.positionId === pos.id
+      || (posOpenHash !== null && txHashLower === posOpenHash)
+      || (posCloseHash !== null && txHashLower === posCloseHash)
+    ) {
+      return true;
+    }
+    if (tx.kind === 'deloop' && (eng.deloopTxTargetsPosition(tx, pos.id) || txSnapshotsReferencePosition(eng, tx, pos.id))) {
+      return true;
+    }
+    if (tx.kind === 'operator_repay' && !isSelfCancelOperatorRepay(tx)) {
+      if (txSnapshotsReferencePosition(eng, tx, pos.id)) return true;
+      const txVault = tx.walletAddress ? lower(tx.walletAddress) : null;
+      const txMarket = eng.recordedTxMarket(tx);
+      const vaultMatch = !posVault || !txVault || posVault === txVault;
+      const marketMatch = !txMarket || txMarket === posMarket;
+      if (vaultMatch && marketMatch) return true;
+    }
+  }
+  return false;
+}
+
 export function tryFinalizePosition(eng: FlashLoopEngineHost, positionId: string, forceShortOnly: boolean): void {
   const pos = eng.store.getPosition(positionId);
   if (!pos || pos.status === 'closed' || pos.status === 'attention') return;
   if (pos.mode === 'live' && BigInt(pos.borrowSharesRaw) > 0n) return;
   // P1-9：仍有未结清（inflight/unknown）对冲单时严禁过早归档持仓
   if (eng.store.listUnsettledHedges().some(h => h.positionId === positionId)) return;
+  // P0-2（L213）：实盘仓位须等待关联链上交易全部到达 finalized 终局后再结仓，防止 deloop 重组回滚后脱管
+  if (pos.mode === 'live' && hasUnfinalizedLiveTxForPosition(eng, pos)) return;
   const netShort = sub(pos.hedgeQty, pos.unwoundHedgeQty);
   const minQty = eng.hedger.lastRules()?.minQty ?? '0.01';
   const shortClosed = isZero(netShort) || (pos.mode === 'observe' && cmp(netShort, minQty) < 0);

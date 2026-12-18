@@ -756,3 +756,121 @@ export const quoteFingerprint = (rfqId: string, quote: Pick<RfqQuote, 'quoteId' 
   JSON.stringify([rfqId, quote.quoteId, quote.expiresAt, quote.legs.map(leg => [leg.symbol, leg.side, leg.qty, leg.price])]);
 /** Seconds a quote has left on the server clock, from the view's own `now`. */
 export const quoteSecondsLeft = (quote: Pick<RfqQuote, 'expiresAt'>, viewNow: number): number => Math.max(0, Math.floor((quote.expiresAt - viewNow) / 1000));
+
+/** Local quote freshness limit (ms), aligned with backend `QUOTE_STALE_MS` (30 s). */
+export const OPTIONS_QUOTE_STALE_MS = 30_000;
+
+export type OptionsLiveReadStatus = 'loading' | 'ready' | 'error' | 'offline' | 'paused';
+export interface OptionsLiveReadState {
+  status: OptionsLiveReadStatus;
+  error: Error | null;
+  startedMonoMs: number | null;
+}
+
+/** Monotonic clock in milliseconds (falls back to Date.now when performance.now is unavailable). */
+export const monotonicNow = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+
+/**
+ * Conservative server clock estimate (ms) using the monotonic time elapsed since the request was initiated.
+ * Deducts full RTT and is immune to browser wall-clock backward jumps.
+ */
+export function rfqEstimatedServerNow(serverNowMs: number, requestStartedMonoMs: number, currentMonoMs: number): number {
+  const elapsed = Number.isFinite(requestStartedMonoMs) && Number.isFinite(currentMonoMs)
+    ? Math.max(0, currentMonoMs - requestStartedMonoMs)
+    : 0;
+  return serverNowMs + elapsed;
+}
+
+/** Whether a live read is offline, errored, not ready, or older than `staleMs` on the local monotonic clock. */
+export function isOptionsReadStale(
+  read: OptionsLiveReadState,
+  nowMonoMs: number,
+  staleMs = OPTIONS_QUOTE_STALE_MS,
+): boolean {
+  if (read.status !== 'ready' || read.error !== null) return true;
+  if (read.startedMonoMs === null || !Number.isFinite(read.startedMonoMs)) return true;
+  const age = nowMonoMs - read.startedMonoMs;
+  return !Number.isFinite(age) || age < 0 || age > staleMs;
+}
+
+/** Human-readable blocker when a live read cannot safely back live options actions; null when ready and fresh. */
+export function optionsReadProblem(
+  read: OptionsLiveReadState,
+  label: string,
+  nowMonoMs: number,
+  staleMs = OPTIONS_QUOTE_STALE_MS,
+): string | null {
+  if (read.status === 'offline') return `当前离线，${label}已暂停同步，恢复连接并刷新后再操作`;
+  if (read.error) return `${label}读取失败：${read.error.message}`;
+  if (read.status === 'error') return `${label}读取失败，请刷新后再试`;
+  if (read.status === 'loading') return `${label}同步中`;
+  if (read.status === 'paused') return `${label}已暂停同步`;
+  if (read.startedMonoMs === null || !Number.isFinite(read.startedMonoMs)) return `等待${label}同步`;
+  const age = nowMonoMs - read.startedMonoMs;
+  if (!Number.isFinite(age) || age < 0 || age > staleMs) {
+    return `${label}快照已超过 ${Math.round(staleMs / 1000)} 秒未刷新，请等待行情恢复`;
+  }
+  return null;
+}
+
+/**
+ * Unified market staleness verdict combining backend `stale`/error with frontend `useLiveResource` status, error and local monotonic age.
+ */
+export function isOptionsMarketStale(input: {
+  activeTabDesk: boolean;
+  market: OptionsLiveReadState & { stale?: boolean | null; errorText?: string | null };
+  state: OptionsLiveReadState & { marketStale?: boolean | null; marketError?: string | null };
+  nowMonoMs: number;
+  staleMs?: number;
+}): boolean {
+  const limit = input.staleMs ?? OPTIONS_QUOTE_STALE_MS;
+  if (isOptionsReadStale(input.state, input.nowMonoMs, limit)) return true;
+  if (input.state.marketError) return true;
+  if (input.activeTabDesk) {
+    if (isOptionsReadStale(input.market, input.nowMonoMs, limit)) return true;
+    if (input.market.errorText) return true;
+    return input.market.stale !== false;
+  }
+  return input.state.marketStale !== false;
+}
+
+/** Validates that a fetched `/api/options/market?expiry=...` payload actually matches the requested expiry before caching. */
+export function validateFetchedExpiryRows(
+  requestedExpiry: number,
+  fetched: { expiry: number | null; rows: readonly ChainRow[]; error: string | null },
+): { ok: true; rows: readonly ChainRow[] } | { ok: false; error: string } {
+  if (fetched.expiry !== requestedExpiry) {
+    return { ok: false, error: fetched.error || '目标到期日已下线或不可用，后端未返回所选到期日合约' };
+  }
+  if (!fetched.rows.length) {
+    return { ok: false, error: fetched.error || '该到期日暂无合约盘口' };
+  }
+  if (fetched.rows.some(row => row.expiry !== requestedExpiry)) {
+    return { ok: false, error: '返回合约到期日与所选到期日不一致，已拒绝写入缓存' };
+  }
+  return { ok: true, rows: fetched.rows };
+}
+
+/** Whether the RFQ execute confirmation dialog must stay open because the execution outcome is pending/unknown (L204). */
+export function isRfqExecutionPending(
+  selectedRfqId: string | null,
+  selectedQuoteId: string | null,
+  unanswered: { rfqId: string; quoteId: string } | null,
+  hasPendingRequest: boolean,
+  rfq: Pick<RfqRecord, 'rfqId' | 'status' | 'selectedQuoteId'> | null,
+): boolean {
+  if (!selectedRfqId || !selectedQuoteId) return false;
+  if (hasPendingRequest && unanswered && unanswered.rfqId === selectedRfqId && unanswered.quoteId === selectedQuoteId) {
+    return true;
+  }
+  if (
+    rfq
+    && rfq.rfqId === selectedRfqId
+    && rfq.status === 'ExecutionUnknown'
+    && (rfq.selectedQuoteId === null || rfq.selectedQuoteId === selectedQuoteId)
+  ) {
+    return true;
+  }
+  return false;
+}

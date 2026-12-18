@@ -246,8 +246,14 @@ export function ApyxVaultOwnerPanel({
   const [indepPendingOwner, setIndepPendingOwner] = useState<string | null>(null);
   // FE P1-1：由独立节点 verifyWalletVault 实读出的链上金库版本（2 或 3），不依赖可能被离线/篡改抹掉的后端快照
   const [indepVaultVersion, setIndepVaultVersion] = useState<2 | 3 | null>(null);
+  // 全工作台审计 P1-4：独立只读 RPC 核验与链上护栏读取的单调代次守卫，任何 URL/钱包/绑定/离线/广播变更均立即作废在途读取
+  const onchainReadEpochRef = useRef(0);
+  const invalidateOnchainReads = () => {
+    onchainReadEpochRef.current += 1;
+  };
 
   useEffect(() => {
+    invalidateOnchainReads();
     quickDraftSeq.current += 1;
     advDraftSeqRef.current += 1;
     setExportedPreview(null);
@@ -263,11 +269,13 @@ export function ApyxVaultOwnerPanel({
     setBusySync,
     setNotice,
     onProviderChanged: w => {
+      invalidateOnchainReads();
       setIndepPendingOwner(null);
       setIndepVaultVersion(null);
       if (w) setReadOnlyCheck(null);
     },
     onAccountOrChainChanged: () => {
+      invalidateOnchainReads();
       quickDraftSeq.current++;
       advDraftSeqRef.current++;
       setExportedPreview(null);
@@ -279,6 +287,8 @@ export function ApyxVaultOwnerPanel({
     switchSuccessText: '已切换到以太坊主网',
   });
   const { activeWallet, walletConn, setWalletConn } = walletSession;
+  const activeWalletRef = useRef(activeWallet);
+  activeWalletRef.current = activeWallet;
 
   const txTracker = usePendingTxTracker({
     storageVaultAddr: vaultAddr,
@@ -292,6 +302,7 @@ export function ApyxVaultOwnerPanel({
     checkErrorFallback: '查询主网回执失败，请稍后重试',
     waitTimeoutFallback: '等待链上确认超时，请稍后刷新查看结果',
     onSettled: async (receipt, labelSnap) => {
+      invalidateOnchainReads();
       setIndepPendingOwner(null);
       setIndepVaultVersion(null);
       setReadOnlyCheck(null);
@@ -388,6 +399,7 @@ export function ApyxVaultOwnerPanel({
   }, [guardSelected, isV3Vault, isKnownV2Vault, advDraft.guard.vaultVersion]);
 
   useEffect(() => {
+    invalidateOnchainReads();
     minConfirmedBlockRef.current = 0;
     setReadOnlyCheck(null);
     setReadOnlyError(null);
@@ -407,12 +419,22 @@ export function ApyxVaultOwnerPanel({
       setReadOnlyError('请先完成本机金库身份核对，再执行独立只读 RPC 链上复核');
       return;
     }
+    const epoch = ++onchainReadEpochRef.current;
+    const offlineAtStart = offlineRecoveryRef.current;
+    const walletAtStart = activeWalletRef.current;
+    const isCurrent = () =>
+      dialog.isAlive()
+      && onchainReadEpochRef.current === epoch
+      && sameVaultBinding(bindingRef.current, pin)
+      && offlineRecoveryRef.current === offlineAtStart
+      && activeWalletRef.current === walletAtStart;
     setBusySync('ro-rpc');
     setReadOnlyError(null);
     setNotice(null);
     if (readOnlyCheck && readOnlyCheck.url !== rawUrl) {
       setReadOnlyCheck(null);
       setIndepPendingOwner(null);
+      setIndepVaultVersion(null);
     }
     try {
       const roProvider = createReadOnlyJsonRpcProvider(rawUrl);
@@ -424,7 +446,7 @@ export function ApyxVaultOwnerPanel({
         null,
         vaultVerifyOpts(),
       );
-      if (!dialog.isAlive() || !sameVaultBinding(bindingRef.current, pin)) return;
+      if (!isCurrent()) return;
       const host = new URL(rawUrl).host;
       setReadOnlyRpcUrl(rawUrl);
       setIndepPendingOwner(verified.onchainPendingOwner);
@@ -453,13 +475,18 @@ export function ApyxVaultOwnerPanel({
           text: `已通过独立只读主网 RPC（${host}）完成 eth_getCode 与 getState() 核验，纯 Safe 通道现已解锁`,
         });
     } catch (error) {
+      if (!isCurrent()) return;
       setReadOnlyCheck(null);
       setIndepPendingOwner(null);
+      setIndepVaultVersion(null);
       const msg = formatBrowserWalletError(error, '独立只读 RPC 链上核验失败');
       setReadOnlyError(msg);
       setNotice({ tone: 'error', text: msg });
     } finally {
-      setBusySync(null);
+      if (busyRef.current === 'ro-rpc') {
+        if (dialog.isAlive()) setBusySync(null);
+        else busyRef.current = null;
+      }
     }
   };
 
@@ -471,6 +498,17 @@ export function ApyxVaultOwnerPanel({
       setNotice({ tone: 'error', text: '需要连接浏览器钱包或通过独立只读 RPC 核验后才能从独立节点读取链上护栏' });
       return;
     }
+    const epoch = ++onchainReadEpochRef.current;
+    const offlineAtStart = offlineRecoveryRef.current;
+    const walletAtStart = activeWalletRef.current;
+    const guardDraftSeqAtStart = advDraftSeqRef.current;
+    const isCurrent = () =>
+      dialog.isAlive()
+      && onchainReadEpochRef.current === epoch
+      && sameVaultBinding(bindingRef.current, pin)
+      && providerRef.current === readProvider
+      && offlineRecoveryRef.current === offlineAtStart
+      && activeWalletRef.current === walletAtStart;
     setBusySync('load-guard');
     setNotice(null);
     try {
@@ -482,10 +520,12 @@ export function ApyxVaultOwnerPanel({
         null,
         vaultVerifyOpts(),
       );
-      if (!dialog.isAlive() || !sameVaultBinding(bindingRef.current, pin) || providerRef.current !== readProvider) return;
+      if (!isCurrent()) return;
       setIndepPendingOwner(verified.onchainPendingOwner);
       setIndepVaultVersion(verified.vaultVersion);
-      replaceAdvGuard(guardDraftFromVaultState(verified.onchainGuard));
+      if (advDraftSeqRef.current === guardDraftSeqAtStart) {
+        replaceAdvGuard(guardDraftFromVaultState(verified.onchainGuard));
+      }
       const pendingConflict = offlineRecoveryRef.current
         ? null
         : vaultPendingOwnerConflictReason(stateRef.current.wallet, verified.onchainPendingOwner);
@@ -493,9 +533,13 @@ export function ApyxVaultOwnerPanel({
         ? { tone: 'warning', text: `已从独立节点载入链上护栏，但发现${pendingConflict}`, suggestOffline: true }
         : { tone: 'info', text: '已直接从独立链上节点载入当前 Vault 护栏参数，请逐项核对后再签发' });
     } catch (error) {
+      if (!isCurrent()) return;
       setNotice({ tone: 'error', text: formatBrowserWalletError(error, '从独立节点读取链上护栏失败') });
     } finally {
-      setBusySync(null);
+      if (busyRef.current === 'load-guard') {
+        if (dialog.isAlive()) setBusySync(null);
+        else busyRef.current = null;
+      }
     }
   };
 
@@ -819,6 +863,7 @@ export function ApyxVaultOwnerPanel({
         vaultAddress: bindingRef.current?.vaultAddress ?? undefined,
         sentNoticeText: `已发送「${opts.title}」（${shortHex(sent.txHash, 10, 6)}），等待链上确认…`,
         onBroadcast: () => {
+          invalidateOnchainReads();
           setIndepPendingOwner(null);
           setIndepVaultVersion(null);
           setReadOnlyCheck(null);
@@ -1080,14 +1125,16 @@ export function ApyxVaultOwnerPanel({
         readOnly={{
           statusTone: readOnlyCheck ? 'ok' : 'warn',
           statusText: readOnlyCheck ? `独立只读 RPC 已核验（${readOnlyCheck.host}）` : '未完成本机独立链上核验 · 正向入金/授权/复制地址已锁定',
-          actions: readOnlyCheck ? <button type="button" className="apyx-seg-btn" disabled={busy !== null} onClick={() => { setReadOnlyCheck(null); setIndepPendingOwner(null); setExportedPreview(null); setAdvPreview(null); }}>清除只读核验</button> : null,
+          actions: readOnlyCheck ? <button type="button" className="apyx-seg-btn" disabled={busy !== null} onClick={() => { invalidateOnchainReads(); setReadOnlyCheck(null); setIndepPendingOwner(null); setIndepVaultVersion(null); setExportedPreview(null); setAdvPreview(null); }}>清除只读核验</button> : null,
           footnote: <>纯 Safe 无浏览器钱包插件时，使用白名单内的 4 个独立主网只读 RPC 完成 <code>eth_getCode</code> + <code>getState()</code> 复核；如需自定义节点，请连接浏览器钱包插件。未核验前仅开放暂停/撤权/提资离线编码。</>,
           rpcUrl: readOnlyRpcUrl,
           setRpcUrl: nextUrl => {
+            invalidateOnchainReads();
             setReadOnlyRpcUrl(nextUrl);
             if (readOnlyCheck && readOnlyCheck.url !== nextUrl) {
               setReadOnlyCheck(null);
               setIndepPendingOwner(null);
+              setIndepVaultVersion(null);
               setExportedPreview(null);
               setAdvPreview(null);
             }

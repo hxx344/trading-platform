@@ -498,3 +498,28 @@
 - `/api/options/state` 选最近 30 个任务，活动任务优先。返回这些任务的全部委托，含 IOC 补单。任务的 `amounts` 按关联号索引完整成交台账，逐单核对合约、方向、订单号和数量，手续费与结算币种一致才给出净额。缺口、冲突、混币或金额超出十进制范围时，仅该任务的金额返回空值。历史结果按状态和台账修订复用，未决订单仍查完整委托表。
 - `/api/options/ai` 的账户与实时判定共用同一次快照，长时间分析结束后仍重新核对现场。提醒与平仓受理均取最近 20 条中的有效提案和跟踪组，过期后手动平仓不再关联旧提案，零成交恢复仍遵守最近 5 条的独立限制。任务受理或忽略提案后立即作废旧读取并重读，逐组平仓时由服务端判断是否仍有提醒。侧栏和页签在离线、后台暂停、重读等待及失败时隐藏提醒，从本次请求发出时按 `expiresAt - now` 计算本地截止时间，包含网络耗时。提案读取失败或暂停会标记旧数据、禁用带入并取消在途预览。关联提案失效会取消该预览，只有账户忙碌这一项拦截时保留在途预览，出现其他拦截即取消。页头「立即刷新」同步当前页签。
 - 执行台、自定义组合和 AI 单到期图在结算价 0 与各行权价之间分段求根，最后一段按看涨净数量延伸。相切根只计一次，零收益平台只列与非平坦段相接的边界。绘图区及 121 个采样点包含折点和根。双卖 99,000 Put 与 101,000 Call 各 1 BTC、净收 1,500 USD 时，平衡价为 97,500 和 102,500 USD。
+
+## 全工作台审计 P0/P1 加固（2026-12-18，R3，回滚版本 `v0.326.1`）
+
+### R3 变更前对齐
+
+- **风险定级**：**R3（高风险）** — 涉及期权自动开仓落盘失败内存回滚、发单/对冲/结单落盘原子回滚、L205 共享账户标的与配额声明以及执行台/RFQ 前端并发防重入、时效门禁与未知结果保护。
+- **用户可见行为**：
+  1. **`setAutoOpen(true)` 写盘失败无条件回滚内存**：无论是否携带 `requestId`，开启定时开仓时 `save()` 抛错一律将 `state.schedule` 恢复为写前快照，防止 HTTP 500 拒绝后后台 5 秒 `autoOpenTick()` 仍按内存 `enabled=true` 自动实盘开仓（关闭定时开仓 `enabled=false` 保持原有停发兜底语义）。
+  2. **期权腿与永续对冲发单前写盘失败原子回滚**：`runLeg`、`takerLeg`、`legWithFallback` 写入 `state.journal[link]` 后若 `save()` 失败立即删除该 `journal` 条目，`transmitted(link)` 与 `runHedge` 发单前 `lastPossibleSendAt` 写盘失败同步回滚；`runHedge` 预发单与终态写盘统一走带回滚的 `finishHedge`（写盘失败还原 `task.hedge` 写前快照，同时预置 `lastPossibleSendAt` 防止 `sending/lastPossibleSendAt=null` 死锁），`settleHedge` 内部仍保留 `touchHedge` 以兼容 `guardedRead` 原子证据刷盘。
+  3. **`saveOrderOutcome` 与 `finishTask` 写盘失败完整回滚**：写盘失败时完整恢复 `entry`、`task`、`task.hedge`、`state.trackedGroups`、`state.tracked`、`opening` 关组字段与 `state.pmBaseline`，并仅在 `save()` 成功后清除 `awaitingFirstSend`、刷新缓存并触发 `announce` / `releaseTaskL205Quota` / `onTaskFinished`，杜绝内存与 SQLite 分裂。
+  4. **L205 占用声明与配额 TTL 补齐**：`l205Claims()` 在期权任务活跃且 `task.hedge?.status === 'pending'` 期间提前声明 `BTCUSDT` `inflight` 占用，并将期权腿占用覆盖全部 `ACTIVE_STATUSES`（补齐 `stopping` 与 `recovering`）；双轮先买后卖自定义组合的 L205 开仓配额 `ttlMs` 扩展至 `2 * settings.orderTimeoutMs + 60_000`。
+  5. **期权前端并发锁、RFQ 单调钟与新鲜度门禁、跨期缓存校验**：
+     - `OptionsPage.tsx` 与 `OptionsRfq.tsx` 所有写操作与确认弹窗入口改用纯命令管理的同步 `useRef` 互斥锁（移除渲染体回写），防止双击并发重入与提前解锁；
+     - `OptionsRfq.tsx` 以单调时钟 `performance.now()` 自请求发出时刻保守扣除 RTT 计算报价倒计时，`QuoteCard` 在 `left <= 0`、`read.error` 或 `offline` 时禁用执行；执行结果未知（待核态）期间禁止轮询报价消失触发自动关窗或覆写为「请重新选择」；
+     - `OptionsPage.tsx` 与 `OptionsTabPanels.tsx` 将 `status !== 'ready' || Boolean(error)` 与本地单调经过时长统一纳入 `marketStale` 及开平仓/「平仓此组」门禁，并显式暴露 `previewRead.error` 与自定义组合离线报错；
+     - `ensureExpiryRows` 写入缓存前强制校验 `fetched.expiry === expiry`（及每行到期日一致），绑定 `AbortController` 并在卸载与手动刷新时中止旧请求并清空 `rowsByExpiry` 缓存。
+- **影响面与待改文件**：
+  - 后端：`src/options/engine.ts`。
+  - 前端：`web/src/options/{OptionsPage,OptionsRfq,OptionsTabPanels}.tsx`、`web/src/options/options-form.ts`。
+  - 测试与文档：`test/options.test.ts`、`test/options-hedge.test.ts`、`test/options-form.test.ts`、`docs/options.md`。
+  - **保持不变**：零 SQLite schema 变更、零配置格式变更、零交易所协议变更、不触碰 `src/service/*` 与 `src/security/*`。
+- **失败路径与回滚**：
+  - SQLite 瞬时 `SQLITE_BUSY` 或磁盘写入错误时内存状态完整回滚，恢复后 `reconcileOnce()` 可无损续作并释放 L205 配额；浏览器离线、读错或快照超龄时前端 fail-closed 拦截开平仓与 RFQ 提交；目标到期日下线时拒绝污染缓存并提示重选。
+  - **回滚版本**：**`v0.326.1`**（基线提交 `3729d78e`，`sudo bash install.sh --version v0.326.1`）。停盘并核清在途任务后可直接回退，无需迁移数据或改配置。
+- **范围外事项**：不修改 `src/service/options.ts` / `src/service/l205-wiring.ts`、不连接真实 Bybit 账户，验证基于本地替身与单元测试完成。

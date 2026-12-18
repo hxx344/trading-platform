@@ -2644,3 +2644,134 @@ test('F05 + F14 回归：临期接力与到期尾巴同槽位不虚扣 1.0x maxT
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
   }
 });
+
+test('全工作台审计回归（Apyx P1-3）：KyberSwap DSLO 实盘买单发单前预留 L205 配额，超额跳过不冻结 API，成功与异常均在 finally 释放', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-p13-l205-'));
+  try {
+    const store = new ApyxExecStore(join(dir, APYX_EXEC_DB_FILE));
+    const nowRef = { ms: 1_800_000_000_000 };
+    const fakeBin = makeFakeBinance(() => nowRef.ms);
+    const hedger = new ApyxStrcHedger({
+      store,
+      binance: fakeBin.connector,
+      binanceBinding: BINANCE_BINDING,
+      now: () => nowRef.ms,
+      sleep: async () => {},
+      log: () => {},
+    });
+    const vaultState = makeVaultState(3, '0');
+    const walletState = makeWalletState();
+    const cfg: ApyxExecConfig = {
+      ...DEFAULT_APYX_EXEC_CONFIG,
+      kyberEnabled: true,
+      kyberSharePct: 100,
+      maxTotalUsdc: 2000,
+      refreshLeadSec: 90,
+      orderTtlSec: 300,
+      tiers: [{ discountPct: 8, amountUsdc: 500, enabled: true }],
+    };
+    const anchor: ConservativeAnchorResult = {
+      ok: true,
+      anchorCr: 0.99,
+      cappedCr: 0.99,
+      liveEstimatedCr: 0.99,
+      strcAdjusted: false,
+      reason: null,
+    };
+
+    // 1) L205 配额拒绝：跳过挂单、不调 postOrder、不入库且不计 API 失败
+    const fakeDenied = makeFakeKyberClient(0n);
+    const reserveCalls: Array<{ notionalUsd: number; reason: string }> = [];
+    const hostDenied: KyberEngineHost = {
+      store,
+      hedger,
+      kyber: fakeDenied.client,
+      now: () => nowRef.ms,
+      provisionalConfirmations: 2,
+      log: () => {},
+      getMode: () => 'live',
+      getVaultAddress: () => VAULT_ADDR,
+      getOperatorAddress: () => OP_ADDR,
+      getOperatorPrivateKey: () => OP_PK,
+      getVaultDomain: () => ({ domainName: 'VaultCore', domainVersion: '1' }),
+      getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
+      getOnchainWallet: () => walletState,
+      getOnchainVault: () => vaultState,
+      createRpc: () => null,
+      executeVaultOperatorTx: async () => ({ tx: null, broadcastOutcome: 'sent' }),
+      triggerHalt: async () => {},
+      getCowActiveBuyUsdc: () => 0,
+      isQuoteContextValid: () => true,
+      reserveOpenQuota: input => {
+        reserveCalls.push(input);
+        return { ok: false, reason: 'L205 跨策略单日开仓配额已达上限' };
+      },
+    };
+    const channel = new ApyxKyberChannel();
+    await channel.syncBuyLadder(hostDenied, {
+      anchor,
+      snap: makeMockSnap(1.08),
+      strcLivePrice: 100,
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcRules: STRC_RULES,
+      signal: new AbortController().signal,
+    });
+    assert.equal(reserveCalls.length, 1);
+    assert.equal(reserveCalls[0]!.notionalUsd, 500);
+    assert.equal(fakeDenied.posted.length, 0, '配额不足时不得调用 postOrder');
+    assert.equal(store.listActiveKyberOrders('live').length, 0);
+    assert.equal(channel.apiFreezeInfo(nowRef.ms).consecutiveErrors, 0, '配额拒单不得计入 Kyber API 失败');
+
+    // 2) 配额允许且 postOrder 成功：finally 必定释放预留
+    const fakeOk = makeFakeKyberClient(0n);
+    let releasedOk = 0;
+    const hostOk: KyberEngineHost = {
+      ...hostDenied,
+      kyber: fakeOk.client,
+      reserveOpenQuota: () => ({ ok: true, release: () => { releasedOk++; } }),
+    };
+    await channel.syncBuyLadder(hostOk, {
+      anchor,
+      snap: makeMockSnap(1.08),
+      strcLivePrice: 100,
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcRules: STRC_RULES,
+      signal: new AbortController().signal,
+    });
+    assert.equal(fakeOk.posted.length, 1);
+    assert.equal(releasedOk, 1, 'postOrder 成功后必须在 finally 释放 L205 预留');
+
+    // 3) 配额允许但 postOrder 抛异常：finally 仍必定释放预留，绝不泄漏配额
+    const storeErr = new ApyxExecStore(join(dir, 'err-sub.sqlite'));
+    const baseErr = makeFakeKyberClient(0n);
+    let releasedErr = 0;
+    const hostErr: KyberEngineHost = {
+      ...hostDenied,
+      store: storeErr,
+      kyber: {
+        ...baseErr.client,
+        async postOrder() {
+          throw new KyberApiError('uncertain', 'bad gateway', { httpStatus: 502 });
+        },
+      },
+      reserveOpenQuota: () => ({ ok: true, release: () => { releasedErr++; } }),
+    };
+    await channel.syncBuyLadder(hostErr, {
+      anchor,
+      snap: makeMockSnap(1.08),
+      strcLivePrice: 100,
+      cfg,
+      effectiveHedgeRatio: 0.75,
+      strcRules: STRC_RULES,
+      signal: new AbortController().signal,
+    });
+    assert.equal(releasedErr, 1, 'postOrder 失败抛错时仍必须在 finally 释放 L205 预留');
+
+    storeErr.close();
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }); } catch { /* Windows SQLite lock release */ }
+  }
+});

@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { hedgeTaskLine, isActive, money, orderState, quantityText, signedMoney, STATUS_TEXT, strategyName, taskSummary, utcTime } from './options-form.ts';
+import { hedgeTaskLine, isActive, money, orderState, quantityText, signedMoney, STATUS_TEXT, strategyName, taskSummary, utcTime, type OptionsLiveReadStatus } from './options-form.ts';
 import type { OptionsState, Task, TrackedGroupView } from './options-types.ts';
 import { useCoarseNow } from '../use-live-resource.ts';
 import { Bar, marginLabel, number, Panel } from './OptionsShared.tsx';
@@ -73,12 +73,13 @@ function TaskCard({ task, state, stopping, onStop }: { task: Task; state: Option
   </article>;
 }
 
-export function OptionsPositionsTab({ data, trackedGroups, totalTrackedLegs, busy, preparing, onPrepareClose, onRefresh }: {
+export function OptionsPositionsTab({ data, trackedGroups, totalTrackedLegs, busy, preparing, closeBlockedReason, onPrepareClose, onRefresh }: {
   data: OptionsState | null;
   trackedGroups: readonly TrackedGroupView[];
   totalTrackedLegs: number;
   busy: boolean;
   preparing: 'open' | 'close' | null;
+  closeBlockedReason: string | null;
   onPrepareClose: (groupId: string) => void;
   onRefresh: () => void;
 }) {
@@ -92,7 +93,7 @@ export function OptionsPositionsTab({ data, trackedGroups, totalTrackedLegs, bus
             {group.aiProposalId ? <span>提案 #{group.aiProposalId}</span> : null}
             {group.acceptedAt ? <span>{utcTime(group.acceptedAt)} UTC</span> : null}
           </div>
-          <button type="button" className="button close-button tracked-group-close" disabled={busy || preparing !== null} onClick={() => onPrepareClose(group.groupId)}>平仓此组</button>
+          <button type="button" className="button close-button tracked-group-close" disabled={busy || preparing !== null || closeBlockedReason !== null} title={closeBlockedReason ?? undefined} onClick={() => onPrepareClose(group.groupId)}>平仓此组</button>
         </div>
         <div className="positions">{group.legs.map(leg => <div className="position-row" key={`${group.groupId}|${leg.symbol}|${leg.side}`}><strong>{leg.symbol}</strong><span>{leg.side} · {quantityText(leg.size)}</span><span className="muted">跟踪数量</span></div>)}</div>
       </div>)}</div> : <div className="empty">没有跟踪中的策略</div>}
@@ -108,19 +109,23 @@ export function OptionsPositionsTab({ data, trackedGroups, totalTrackedLegs, bus
   </div></div>;
 }
 
-export function OptionsOrdersTab({ data, activeTasks, history, busy, stops, stateError, receivedAt, onStop }: {
+export function OptionsOrdersTab({ data, activeTasks, history, busy, stops, stateError, stateStatus, stateStale, receivedAt, onStop }: {
   data: OptionsState | null;
   activeTasks: readonly Task[];
   history: readonly Task[];
   busy: boolean;
   stops: ReadonlySet<string>;
   stateError: Error | null;
+  stateStatus: OptionsLiveReadStatus;
+  stateStale: boolean;
   receivedAt: number | null;
   onStop: (task: Task) => void;
 }) {
+  const syncStale = stateStatus === 'offline' || stateError !== null || stateStale;
+  const syncLabel = stateStatus === 'offline' ? '已离线' : stateError ? '刷新失败' : stateStale ? '同步已过期' : receivedAt ? `已同步 ${utcTime(receivedAt).slice(6)}` : '等待同步';
   return <div className="tab-pane">
-    <section className="panel orders-panel" aria-label="组合执行" data-state={stateError ? 'stale' : 'ready'}>
-      <div className="panel-h"><h2>组合执行<span className="heading-detail">当前进度与净额</span></h2><span className="source-tag" id="ordersSyncState">{stateError ? '刷新失败' : receivedAt ? `已同步 ${utcTime(receivedAt).slice(6)}` : '等待同步'}</span></div>
+    <section className="panel orders-panel" aria-label="组合执行" data-state={syncStale ? 'stale' : 'ready'}>
+      <div className="panel-h"><h2>组合执行<span className="heading-detail">当前进度与净额</span></h2><span className="source-tag" id="ordersSyncState">{syncLabel}</span></div>
       <div className="orders-toolbar"><span>执行中 {activeTasks.length} 组 · 最近结束 {history.length} 组</span><span>前台每 {busy ? 1 : 5} 秒</span></div>
       <div className="panel-b">
         {data ? <>

@@ -5,14 +5,14 @@ import { LazyBoundary } from '../LazyBoundary.tsx';
 import { api, ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import {
-  autoOpenConfirm, customPreviewBody, fallbackStrategyExpiry, isActive, marketPath, normalizeTrackedGroups, parseCustomStrategyJson, parseHedgeRatio, money, planBody, parseQuantity,
-  resolveChainRequestExpiry, resolveViewingExpiry, startBody, sumCustomOptionQty, STATUS_TEXT, stickyStrategyExpiry, scheduleTime, m50Summary, utcDate, utcTime, validateCustomDraft,
+  autoOpenConfirm, customPreviewBody, fallbackStrategyExpiry, isActive, isOptionsMarketStale, marketPath, monotonicNow, normalizeTrackedGroups, optionsReadProblem, parseCustomStrategyJson, parseHedgeRatio, money, planBody, parseQuantity,
+  resolveChainRequestExpiry, resolveViewingExpiry, startBody, sumCustomOptionQty, STATUS_TEXT, stickyStrategyExpiry, scheduleTime, m50Summary, utcDate, utcTime, validateCustomDraft, validateFetchedExpiryRows,
 } from './options-form.ts';
 import type { ChainRow, CustomPreviewView, DeskStrategyMode, OptionsMarket, OptionsState, OptionType, Plan, PreviewView, ScheduleView, Side, Task, TaskAccepted } from './options-types.ts';
 import { tradeRequestWritePath } from '../../../src/trade-request.ts';
 import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submitDomainTrade } from '../domain-trade-requests.ts';
 import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
-import { useLiveResource } from '../use-live-resource.ts';
+import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
 import type { PerformanceChoice } from './OptionsPerformance.tsx';
 import { useOptionsAiNotice } from './options-ai-resource.ts';
 import {
@@ -52,6 +52,7 @@ const acceptsTask = (answer: TaskAccepted, planId: string) => answer?.planId ===
   && (answer.operation === 'open' || answer.operation === 'close') && Object.hasOwn(STATUS_TEXT, answer.status);
 const UNKNOWN_START = '提交结果未知：请求可能已被受理。可以关闭对话框，在交易回执中按原编号查询。';
 const LEAVE_UNANSWERED = '上次提交没有收到应答，任务可能已被受理。关闭后请到“组合执行”核对，不要重复开仓。确定关闭？';
+interface TimedRead<T> { data: T; startedMonoMs: number }
 
 export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTab; hasDesk?: boolean | null; hasIv?: boolean | null; onExpired: () => void }) {
   // While /api/shell is still loading (null), do not poll Bybit /api/options/* so IV-only deployments emit zero 404s.
@@ -89,21 +90,35 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const [customHedgeQty, setCustomHedgeQty] = useState('');
   const [rowsByExpiry, setRowsByExpiry] = useState<Record<number, ChainRow[]>>({});
   const [expiryRowErrors, setExpiryRowErrors] = useState<Record<number, string>>({});
-  const fetchingExpiriesRef = useRef<Set<number>>(new Set());
+  const expiryFetchControllersRef = useRef<Map<number, AbortController>>(new Map());
+  const expiryCacheEpochRef = useRef(0);
+  const [customRefreshNonce, setCustomRefreshNonce] = useState(0);
   const [customPreviewState, setCustomPreviewState] = useState<{ key: string; data: CustomPreviewView | null; error: string | null; loading: boolean }>({ key: '', data: null, error: null, loading: false });
   const customPreviewSeq = useRef(0);
   const dialog = useDialogGuard();
   const sendingRef = useRef(false);
-  sendingRef.current = sending;
   const togglingRef = useRef(false);
-  togglingRef.current = toggling;
-  const stopsRef = useRef(stops);
-  stopsRef.current = stops;
+  const preparingRef = useRef(false);
+  const leavingRef = useRef(false);
+  const stopsRef = useRef<Set<string>>(new Set());
   const planRef = useRef(plan);
   planRef.current = plan;
   const busyRef = useRef(false);
-  const state = useLiveResource<OptionsState>(OPTIONS_STATE_PATH, { intervalMs: busyRef.current ? ACTIVE_MS : IDLE_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled });
-  const data = state.data;
+  const [, setClockTick] = useState(0);
+  useEffect(() => startCoarseClock(1_000, () => setClockTick(value => value + 1)), []);
+  useEffect(() => () => {
+    expiryCacheEpochRef.current += 1;
+    for (const controller of expiryFetchControllersRef.current.values()) controller.abort();
+    expiryFetchControllersRef.current.clear();
+  }, []);
+  const readState = useCallback(async (signal: AbortSignal): Promise<TimedRead<OptionsState>> => {
+    const startedMonoMs = monotonicNow();
+    const loaded = await api<OptionsState>(OPTIONS_STATE_PATH, { signal, timeoutMs: OPTIONS_READ_TIMEOUT_MS });
+    return { data: loaded, startedMonoMs };
+  }, []);
+  const state = useLiveResource<TimedRead<OptionsState>>(OPTIONS_STATE_PATH, { intervalMs: busyRef.current ? ACTIVE_MS : IDLE_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, read: readState, onExpired, enabled: deskEnabled });
+  const data = state.data?.data ?? null;
+  const stateMono = state.data?.startedMonoMs ?? null;
   busyRef.current = data?.busy === true;
   const strategy: DeskStrategyMode = mode ?? data?.settings.strategyMode ?? 'iron_condor';
   const isManualCustom = strategy === 'manual_custom';
@@ -118,69 +133,97 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const strategyKey = `${strategy}|${m50Key}`;
   const [lastRecommended, setLastRecommended] = useState<{ key: string; expiry: number } | null>(null);
   const previewPath = `/api/options/preview?quantity=${encodeURIComponent(quantity ?? '1')}&mode=${strategy}${m50Key ? `&signal=${encodeURIComponent(m50Key)}` : ''}`;
-  const previewRead = useLiveResource<PreviewView>(previewPath, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' && !isManualCustom && quantity !== null, clearOnError: strategy === 'trend_m50' ? previewConflict : undefined });
+  const readPreview = useCallback(async (signal: AbortSignal): Promise<TimedRead<PreviewView>> => {
+    const startedMonoMs = monotonicNow();
+    const loaded = await api<PreviewView>(previewPath, { signal, timeoutMs: OPTIONS_READ_TIMEOUT_MS });
+    return { data: loaded, startedMonoMs };
+  }, [previewPath]);
+  const previewRead = useLiveResource<TimedRead<PreviewView>>(previewPath, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, read: readPreview, onExpired, enabled: deskEnabled && activeTab === 'desk' && !isManualCustom && quantity !== null, clearOnError: strategy === 'trend_m50' ? previewConflict : undefined });
+  const previewData = previewRead.data?.data ?? null;
+  const previewMono = previewRead.data?.startedMonoMs ?? null;
+  const nowMono = monotonicNow();
   // An M50 read refused by the service (409: no signal yet, side changed) must not leave the last day's leg on the desk;
-  // a passing timeout keeps the last preview as other reads do.
+  // a passing timeout keeps the last preview as other reads do, but still surfaces previewRead.error and blocks live opening.
   const m50Stale = strategy === 'trend_m50' && previewConflict(previewRead.error);
-  const preview = !isManualCustom && quantity !== null && !m50Stale ? previewRead.data?.preview ?? null : null;
-  const riskProblem = isManualCustom ? null : quantity === null ? '每腿数量须为正数（最多 8 位小数）' : m50Stale ? previewRead.error!.message : previewRead.data?.riskProblem ?? (previewRead.error && !previewRead.data ? previewRead.error.message : null);
+  const preview = !isManualCustom && quantity !== null && !m50Stale ? previewData?.preview ?? null : null;
+  const previewReadIssue = !isManualCustom && activeTab === 'desk' && quantity !== null
+    ? optionsReadProblem({ status: previewRead.status, error: previewRead.error, startedMonoMs: previewMono }, '策略预览', nowMono)
+    : null;
   useEffect(() => {
     if (isManualCustom) return;
     if (preview?.expiry) setLastRecommended({ key: strategyKey, expiry: preview.expiry });
-    else if (m50Stale || (previewRead.error && previewRead.data === null && quantity !== null)) {
+    else if (m50Stale || (previewRead.error && previewData === null && quantity !== null)) {
       setLastRecommended(current => current?.key === strategyKey ? null : current);
     }
-  }, [isManualCustom, strategyKey, preview?.expiry, m50Stale, previewRead.error, previewRead.data, quantity]);
+  }, [isManualCustom, strategyKey, preview?.expiry, m50Stale, previewRead.error, previewData, quantity]);
   const stickyRecommended = isManualCustom ? null : stickyStrategyExpiry(
     lastRecommended,
     strategyKey,
     preview !== null,
-    m50Stale || previewRead.error !== null,
+    m50Stale || previewRead.error !== null || previewRead.status === 'offline',
   );
   const fallbackRecommended = isManualCustom
     ? (customLegs.find(leg => leg.expiry !== null && knownExpiries.includes(leg.expiry))?.expiry ?? fallbackStrategyExpiry(strategy, knownExpiries, knownMarketAt ?? data?.market.at ?? null))
     : fallbackStrategyExpiry(strategy, knownExpiries, knownMarketAt ?? data?.market.at ?? null);
   const recommendedExpiry = isManualCustom ? fallbackRecommended : (preview?.expiry ?? stickyRecommended ?? fallbackRecommended);
   const requestExpiry = resolveChainRequestExpiry(selectedChainExpiry, recommendedExpiry, strategy, knownExpiries);
-  const market = useLiveResource<OptionsMarket>(marketPath(requestExpiry), { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, onExpired, enabled: deskEnabled && activeTab === 'desk' });
+  const currentMarketPath = marketPath(requestExpiry);
+  const readMarket = useCallback(async (signal: AbortSignal): Promise<TimedRead<OptionsMarket>> => {
+    const startedMonoMs = monotonicNow();
+    const loaded = await api<OptionsMarket>(currentMarketPath, { signal, timeoutMs: OPTIONS_READ_TIMEOUT_MS });
+    return { data: loaded, startedMonoMs };
+  }, [currentMarketPath]);
+  const market = useLiveResource<TimedRead<OptionsMarket>>(currentMarketPath, { intervalMs: MARKET_MS, timeoutMs: OPTIONS_READ_TIMEOUT_MS, read: readMarket, onExpired, enabled: deskEnabled && activeTab === 'desk' });
+  const marketData = market.data?.data ?? null;
+  const marketMono = market.data?.startedMonoMs ?? null;
   useEffect(() => {
-    if (!market.data) return;
-    setKnownExpiries(market.data.expiries);
-    setKnownMarketAt(market.data.at);
-    if (market.data.expiry !== null && market.data.rows.length) {
-      const exp = market.data.expiry;
-      const rows = market.data.rows;
-      setRowsByExpiry(prev => prev[exp] === rows ? prev : { ...prev, [exp]: rows });
+    if (!marketData) return;
+    setKnownExpiries(marketData.expiries);
+    setKnownMarketAt(marketData.at);
+    if (marketData.expiry !== null) {
+      const checked = validateFetchedExpiryRows(marketData.expiry, marketData);
+      if (checked.ok) {
+        const exp = marketData.expiry;
+        const rows = checked.rows as ChainRow[];
+        setRowsByExpiry(prev => prev[exp] === rows ? prev : { ...prev, [exp]: rows });
+      }
     }
-    if (selectedChainExpiry !== null && market.data.expiries.length > 0 && !market.data.expiries.includes(selectedChainExpiry)) {
+    if (selectedChainExpiry !== null && marketData.expiries.length > 0 && !marketData.expiries.includes(selectedChainExpiry)) {
       setSelectedChainExpiry(null);
     }
-  }, [market.data, selectedChainExpiry]);
+  }, [marketData, selectedChainExpiry]);
 
   const ensureExpiryRows = useCallback((expiry: number) => {
-    if (rowsByExpiry[expiry]?.length || fetchingExpiriesRef.current.has(expiry)) return;
-    fetchingExpiriesRef.current.add(expiry);
+    if (rowsByExpiry[expiry]?.length || expiryFetchControllersRef.current.has(expiry)) return;
+    const epoch = expiryCacheEpochRef.current;
+    const controller = new AbortController();
+    expiryFetchControllersRef.current.set(expiry, controller);
     setExpiryRowErrors(prev => {
       if (!(expiry in prev)) return prev;
       const next = { ...prev };
       delete next[expiry];
       return next;
     });
-    void api<OptionsMarket>(marketPath(expiry), { timeoutMs: OPTIONS_READ_TIMEOUT_MS })
+    void api<OptionsMarket>(marketPath(expiry), { timeoutMs: OPTIONS_READ_TIMEOUT_MS, signal: controller.signal })
       .then(fetched => {
-        if (!dialog.isAlive()) return;
-        if (!fetched.rows.length) {
-          setExpiryRowErrors(prev => ({ ...prev, [expiry]: fetched.error || '该到期日暂无合约盘口' }));
+        if (!dialog.isAlive() || controller.signal.aborted || expiryCacheEpochRef.current !== epoch) return;
+        const validated = validateFetchedExpiryRows(expiry, fetched);
+        if (!validated.ok) {
+          setExpiryRowErrors(prev => ({ ...prev, [expiry]: validated.error }));
           return;
         }
-        setRowsByExpiry(prev => ({ ...prev, [expiry]: fetched.rows }));
+        setRowsByExpiry(prev => ({ ...prev, [expiry]: [...validated.rows] }));
       })
       .catch(error => {
-        if (!dialog.isAlive()) return;
+        if (!dialog.isAlive() || controller.signal.aborted || expiryCacheEpochRef.current !== epoch) return;
         if (error instanceof ApiError && error.status === 401) onExpired();
         setExpiryRowErrors(prev => ({ ...prev, [expiry]: errorText(error) }));
       })
-      .finally(() => { fetchingExpiriesRef.current.delete(expiry); });
+      .finally(() => {
+        if (expiryFetchControllersRef.current.get(expiry) === controller) {
+          expiryFetchControllersRef.current.delete(expiry);
+        }
+      });
   }, [rowsByExpiry, dialog, onExpired]);
 
   useEffect(() => {
@@ -227,7 +270,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       selection: customLegs.map(({ expiry, optionType, strike }) => [expiry, optionType, strike]),
     })
     : '';
-  const customMarketTick = market.data?.at ?? data?.market.at ?? 0;
+  const customMarketTick = marketData?.at ?? data?.market.at ?? 0;
   const customPositionTick = data?.positions?.at ?? 0;
   const customTrackedCount = data?.trackedGroups?.length ?? (data?.tracked.groupId ? 1 : 0);
 
@@ -259,12 +302,33 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
     });
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isManualCustom, deskEnabled, activeTab, customDraftKey, customMarketTick, customPositionTick, customTrackedCount]);
+  }, [isManualCustom, deskEnabled, activeTab, customDraftKey, customMarketTick, customPositionTick, customTrackedCount, customRefreshNonce]);
 
   const customPreviewView = isManualCustom && customSyncProblem === null && customDraft.error === null && customPreviewState.key === customDraftKey ? customPreviewState.data : null;
   const customPreview = customPreviewView?.preview ?? null;
   const customPreviewError = isManualCustom && customSyncProblem === null && customDraft.error === null && customPreviewState.key === customDraftKey ? customPreviewState.error : null;
-  const customProblem = !isManualCustom ? null : customSyncProblem ?? customDraft.error ?? customPreviewError ?? customPreviewView?.riskProblem ?? null;
+
+  const stateProblem = optionsReadProblem({ status: state.status, error: state.error, startedMonoMs: stateMono }, '账户与任务状态', nowMono);
+  const marketReadProblem = activeTab === 'desk'
+    ? optionsReadProblem({ status: market.status, error: market.error, startedMonoMs: marketMono }, '期权行情', nowMono)
+    : null;
+  const marketStale = isOptionsMarketStale({
+    activeTabDesk: activeTab === 'desk',
+    market: { status: market.status, error: market.error, startedMonoMs: marketMono, stale: marketData?.stale ?? null, errorText: marketData?.error ?? null },
+    state: { status: state.status, error: state.error, startedMonoMs: stateMono, marketStale: data?.market.stale ?? null, marketError: data?.market.error ?? null },
+    nowMonoMs: nowMono,
+  });
+  const riskProblem = isManualCustom
+    ? null
+    : quantity === null
+      ? '每腿数量须为正数（最多 8 位小数）'
+      : m50Stale
+        ? previewRead.error!.message
+        : previewReadIssue
+          ?? previewData?.riskProblem
+          ?? (marketStale ? (marketReadProblem ?? stateProblem ?? '行情已过期或同步中断，等待恢复后再开仓') : null);
+  const customMarketIssue = marketReadProblem ?? stateProblem ?? (marketStale ? '行情已过期或同步中断，等待恢复后再开仓' : null);
+  const customProblem = !isManualCustom ? null : customSyncProblem ?? customDraft.error ?? customMarketIssue ?? customPreviewError ?? customPreviewView?.riskProblem ?? null;
 
   const busy = data?.busy === true;
   const tasks = data?.tasks ?? [];
@@ -291,19 +355,24 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       if (activeTab === 'ai') void aiNotice.refresh();
       return;
     }
+    expiryCacheEpochRef.current += 1;
+    for (const controller of expiryFetchControllersRef.current.values()) controller.abort();
+    expiryFetchControllersRef.current.clear();
+    setRowsByExpiry({});
     setExpiryRowErrors({});
+    setCustomRefreshNonce(n => n + 1);
     void market.refresh();
     if (!isManualCustom) void previewRead.refresh();
   }, [activeTab, state, market, previewRead, isManualCustom, aiNotice.refresh]);
 
   function pickContractRow(expiry: number, optionType: OptionType, targetStrike: number | null, excludeSymbols: ReadonlySet<string> = new Set()): ChainRow | null {
-    const rows = rowsByExpiry[expiry] ?? (market.data?.expiry === expiry ? market.data.rows : []);
+    const rows = rowsByExpiry[expiry] ?? (marketData?.expiry === expiry ? marketData.rows : []);
     if (!rows.length) return null;
     const typed = rows.filter(row => row.optionType === optionType && !excludeSymbols.has(row.symbol));
     const pool = typed.length ? typed : rows.filter(row => !excludeSymbols.has(row.symbol));
     if (!pool.length) return null;
-    const mid = targetStrike ?? market.data?.index ?? pool[Math.floor(pool.length / 2)]!.strike;
-    const spot = targetStrike ?? market.data?.index ?? mid;
+    const mid = targetStrike ?? marketData?.index ?? pool[Math.floor(pool.length / 2)]!.strike;
+    const spot = targetStrike ?? marketData?.index ?? mid;
     return pool.reduce((best, row) => Math.abs(row.strike - spot) < Math.abs(best.strike - spot) ? row : best);
   }
 
@@ -312,7 +381,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
     setCustomImportNotice(null);
     const expiry = viewingExpiry ?? recommendedExpiry ?? knownExpiries[0] ?? null;
     const taken = new Set(customLegs.map(leg => leg.symbol));
-    const row = expiry !== null ? pickContractRow(expiry, customLegs.length % 2 === 0 ? 'Put' : 'Call', market.data?.index ?? null, taken) : null;
+    const row = expiry !== null ? pickContractRow(expiry, customLegs.length % 2 === 0 ? 'Put' : 'Call', marketData?.index ?? null, taken) : null;
     const defaultQty = customLegs[customLegs.length - 1]?.qty || data?.settings.legQty || '0.1';
     if (row) {
       setCustomLegs(current => current.length >= 4 ? current : [...current, {
@@ -365,7 +434,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
     }
     setCustomLegs(current => current.map(leg => {
       if (leg.key !== key) return leg;
-      const rows = nextExpiry !== null ? (rowsByExpiry[nextExpiry] ?? (market.data?.expiry === nextExpiry ? market.data.rows : [])) : [];
+      const rows = nextExpiry !== null ? (rowsByExpiry[nextExpiry] ?? (marketData?.expiry === nextExpiry ? marketData.rows : [])) : [];
       const matched = rows.find(r => r.expiry === nextExpiry && r.optionType === nextType && r.strike === nextStrike);
       if (!matched) return { ...leg, expiry: nextExpiry, strike: nextStrike, optionType: nextType };
       return { ...leg, symbol: matched.symbol, expiry: matched.expiry, strike: matched.strike, optionType: matched.optionType };
@@ -396,7 +465,10 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   }
 
   async function prepare(operation: 'open' | 'close', closeGroupId?: string | null) {
+    if (preparingRef.current || sendingRef.current) return;
+    if (operation === 'open' ? !canOpen : !canClose) return;
     const revision = openingRevision.current;
+    preparingRef.current = true;
     setPreparing(operation);
     setNotice(null);
     try {
@@ -425,14 +497,18 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       setPlanError(null);
       setPlan(created);
     } catch (error) { if (dialog.isAlive()) setNotice({ tone: 'error', text: `${operation === 'open' ? '开仓' : '平仓'}方案未生成：${errorText(error)}` }); }
-    finally { if (dialog.isAlive()) setPreparing(null); }
+    finally {
+      preparingRef.current = false;
+      if (dialog.isAlive()) setPreparing(null);
+    }
   }
   async function submit(limit: string, taker: boolean) {
-    if (!plan) return;
+    if (!plan || sendingRef.current) return;
     const submittedFrom = location.hash;
     const revision = openingRevision.current;
     const built = startBody(plan, '', limit, taker);
     if ('error' in built) { setPlanError(built.error); return; }
+    sendingRef.current = true;
     setSending(true);
     try {
       const result = await submitDomainTrade('options', 'task-start', requestId =>
@@ -464,16 +540,19 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       setUnanswered(pending ? plan.planId : null);
       setPlanError(pending ? `${UNKNOWN_START}（${errorText(error)}）` : errorText(error));
       if (error instanceof ApiError && error.status === 401) onExpired();
-    } finally { if (dialog.isAlive()) setSending(false); }
+    } finally {
+      sendingRef.current = false;
+      if (dialog.isAlive()) setSending(false);
+    }
   }
   async function toggleAutoOpen(enabled: boolean) {
     if (!data?.schedule || togglingRef.current) return;
     const schedule = data.schedule;
-    if (enabled && !await dialog.confirm(autoOpenConfirm(data.settings, schedule), { title: '打开定时开仓', confirmLabel: '确认打开' })) return;
-    if (!dialog.isAlive() || togglingRef.current) return;
     togglingRef.current = true;
-    setToggling(true);
     try {
+      if (enabled && !await dialog.confirm(autoOpenConfirm(data.settings, schedule), { title: '打开定时开仓', confirmLabel: '确认打开' })) return;
+      if (!dialog.isAlive()) return;
+      setToggling(true);
       const result = await submitDomainTrade('options', 'auto-open', requestId =>
         api<ScheduleView>(tradeRequestWritePath('/api/options/auto-open'), { body: { enabled, requestId }, timeoutMs: WRITE_TIMEOUT_MS }), {
         accepts: answer => answer?.enabled === enabled && answer.source === 'page' && Number.isInteger(answer.hourUtc)
@@ -506,9 +585,8 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   }
   async function stop(task: Task) {
     if (stopsRef.current.has(task.id)) return;
-    const adding = new Set(stopsRef.current).add(task.id);
-    stopsRef.current = adding;
-    setStops(adding);
+    stopsRef.current.add(task.id);
+    setStops(new Set(stopsRef.current));
     try {
       const result = await submitDomainTrade('options', 'task-stop', requestId =>
         api<TaskAccepted>(tradeRequestWritePath(`/api/options/tasks/${task.id}/stop`), { body: { requestId }, timeoutMs: WRITE_TIMEOUT_MS }), {
@@ -536,25 +614,24 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       }
     } catch (error) { if (dialog.isAlive()) setNotice({ tone: 'error', text: `停止请求未确认：${errorText(error)}；请刷新核对后再试` }); }
     finally {
-      const next = new Set(stopsRef.current);
-      next.delete(task.id);
-      stopsRef.current = next;
-      if (dialog.isAlive()) setStops(next);
+      stopsRef.current.delete(task.id);
+      if (dialog.isAlive()) setStops(new Set(stopsRef.current));
     }
   }
 
-  const marketAt = market.data?.at ?? knownMarketAt ?? data?.market.at ?? null;
-  // Off the desk tab the market is not read; the state carries the server's own verdict.
-  const marketStale = market.data?.stale ?? data?.market.stale ?? true;
-  const chainExpiries = market.data?.expiries.length ? market.data.expiries : knownExpiries;
-  const viewingExpiry = resolveViewingExpiry(market.data?.expiry, requestExpiry, recommendedExpiry, chainExpiries);
+  const marketAt = marketData?.at ?? knownMarketAt ?? data?.market.at ?? null;
+  const chainExpiries = marketData?.expiries.length ? marketData.expiries : knownExpiries;
+  const viewingExpiry = resolveViewingExpiry(marketData?.expiry, requestExpiry, recommendedExpiry, chainExpiries);
   const canResetChain = selectedChainExpiry !== null && (recommendedExpiry === null || selectedChainExpiry !== recommendedExpiry);
   const strip: string[] = [];
+  if (state.status === 'offline' || market.status === 'offline') strip.push('当前离线，行情与账户同步已暂停，请恢复连接后刷新');
   if (data?.market.error) strip.push(`行情读取失败：${data.market.error}`);
+  if (market.error) strip.push(`行情刷新失败：${market.error.message}`);
   if (data?.reconciliation.error) strip.push(`对账：${data.reconciliation.error}`);
   if (data?.positionsError) strip.push(`持仓：${data.positionsError}`);
   if (data?.health && !data.health.available) strip.push(`账户：${data.health.message ?? '读取失败'}`);
   if (state.error) strip.push(`刷新失败：${state.error.message}`);
+  if (stateProblem && !state.error && state.status !== 'offline' && state.status !== 'loading') strip.push(stateProblem);
   const missed = data?.schedule?.lastError;
   if (missed) strip.push(`本周定时开仓未执行（${missed.week}）：${missed.message ?? '原因未知'}`);
   const schedule = data?.schedule ?? null;
@@ -563,11 +640,21 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const totalTrackedLegs = trackedGroups.reduce((sum, group) => sum + group.legs.length, 0);
   const effectiveCloseGroupId = trackedGroups.length === 0 ? null : trackedGroups.some(group => group.groupId === selectedCloseGroup) ? selectedCloseGroup : trackedGroups[0]!.groupId;
   const activePreview = isManualCustom ? customPreview : preview;
-  const canOpen = isManualCustom
-    ? !busy && riskChecked && customSyncProblem === null && customDraft.error === null && customPreview !== null && !customPreviewView?.riskProblem && !customPreviewState.loading && !customPreviewError && preparing === null
-    : !busy && riskChecked && preview !== null && !riskProblem && quantity !== null && preparing === null && trackedGroups.length === 0 && (!hedgeWanted || hedgeRatio !== null);
-  const canClose = !busy && preparing === null && trackedGroups.length > 0;
+  const canOpen = !busy && !marketStale && stateProblem === null && preparing === null && riskChecked && (isManualCustom
+    ? customSyncProblem === null && customDraft.error === null && customMarketIssue === null && customPreview !== null && !customPreviewView?.riskProblem && !customPreviewState.loading && !customPreviewError
+    : preview !== null && previewReadIssue === null && !riskProblem && quantity !== null && trackedGroups.length === 0 && (!hedgeWanted || hedgeRatio !== null));
+  const closeBlockedReason = busy ? '有任务或订单未结束' : stateProblem ?? (marketStale ? (marketReadProblem ?? '行情已过期或同步中断，请先等待行情恢复') : null);
+  const canClose = !busy && preparing === null && trackedGroups.length > 0 && closeBlockedReason === null;
   const plannedCustomTotal = sumCustomOptionQty(customLegs);
+  const anyOffline = state.status === 'offline' || (activeTab === 'desk' && market.status === 'offline');
+  const anyReadError = Boolean(state.error || (activeTab === 'desk' && (marketData?.error || market.error)));
+  const headerMarketText = anyOffline
+    ? '已离线 · 同步已暂停'
+    : anyReadError
+      ? '行情读取失败'
+      : marketAt
+        ? `行情 ${utcTime(marketAt).slice(6)} UTC${marketStale ? ' · 已过期' : ''}`
+        : '行情同步中';
   return <div className="options-desk">
     <header className="ph">
       <div className="ph-main">
@@ -582,7 +669,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
           <div className="ph-meta"><span>当前未启用 Bybit 期权或 Deribit IV 监控模块</span></div>
         </>}
       </div>
-      {deskEnabled ? <div className="ph-actions"><span className="update-state"><i data-stale={String(marketStale)} />{marketAt ? `行情 ${utcTime(marketAt).slice(6)} UTC${marketStale ? ' · 已过期' : ''}` : '行情同步中'}</span><button type="button" className="button ghost" onClick={refresh}>立即刷新</button></div> : null}
+      {deskEnabled ? <div className="ph-actions"><span className="update-state"><i data-stale={String(marketStale)} />{headerMarketText}</span><button type="button" className="button ghost" onClick={refresh}>立即刷新</button></div> : null}
     </header>
     <nav className="subnav" aria-label="期权页面">
       {visibleTabs.map(item => <a key={item.tab} className={`tab${item.tab === activeTab ? ' active' : ''}`} href={item.href} aria-current={item.tab === activeTab ? 'page' : undefined}>{item.text}{item.tab === 'positions' && positionsCount ? <span className="count">{positionsCount}</span> : null}{item.tab === 'orders' && activeTasks.length ? <span className="count">{activeTasks.length}</span> : null}{item.tab === 'rfq' && data?.rfqActive ? <span className="count">进行中</span> : null}{item.tab === 'ai' && aiNotice.data?.pending ? <span className="count" title={aiNotice.data.pending.title}>新提案</span> : null}</a>)}
@@ -602,12 +689,12 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
           <article className="kpi"><span className="l">保证金需求</span><strong>{money(activePreview?.estimatedMarginUsd)}</strong><small>{activePreview ? marginLabel(activePreview.marginMode) : '官方公式估算'}</small></article>
           <article className="kpi"><span className="l">维护保证金</span><strong>{money(activePreview?.estimatedMaintenanceMarginUsd)}</strong><small>短期权 MM</small></article>
           <article className="kpi"><span className="l">交易成本</span><strong>{money(activePreview?.estimatedTradingCostUsd)}</strong><small>手续费率 {activePreview ? `${(activePreview.feeRate * 100).toFixed(3)}%` : '--'}</small></article>
-          <article className="kpi metric-status"><span className="l">行情状态</span><strong>{market.data?.error || market.error ? '读取失败' : !marketAt ? '准备中' : marketStale ? '已过期' : '正常'}</strong><small>{marketAt ? `${utcTime(marketAt).slice(6)} UTC` : '等待行情'}</small></article>
+          <article className="kpi metric-status"><span className="l">行情状态</span><strong>{anyOffline ? '已离线' : anyReadError ? '读取失败' : !marketAt ? '准备中' : marketStale ? '已过期' : '正常'}</strong><small>{marketAt ? `${utcTime(marketAt).slice(6)} UTC` : '等待行情'}</small></article>
         </div></section>
         <div className="desk-grid">
           <div className="stack desk-main">
             <ChainPanel
-              market={market.data}
+              market={marketData}
               marketStatus={market.status}
               marketReadError={market.error?.message ?? null}
               expiries={chainExpiries}
@@ -644,8 +731,8 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
               plannedCustomTotal={plannedCustomTotal}
               knownExpiries={knownExpiries}
               rowsByExpiry={rowsByExpiry}
-              marketExpiry={market.data?.expiry ?? null}
-              marketRows={market.data?.rows ?? []}
+              marketExpiry={marketData?.expiry ?? null}
+              marketRows={marketData?.rows ?? []}
               customHedgeSide={customHedgeSide}
               customHedgeQty={customHedgeQty}
               customDraftError={customDraft.error}
@@ -689,21 +776,22 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
             <HealthPanel state={data} />
           </div>
         </div>
-      </div> : activeTab === 'positions' ? <OptionsPositionsTab data={data} trackedGroups={trackedGroups} totalTrackedLegs={totalTrackedLegs} busy={busy} preparing={preparing} onPrepareClose={groupId => void prepare('close', groupId)} onRefresh={() => void state.refresh()} />
+      </div> : activeTab === 'positions' ? <OptionsPositionsTab data={data} trackedGroups={trackedGroups} totalTrackedLegs={totalTrackedLegs} busy={busy} preparing={preparing} closeBlockedReason={closeBlockedReason} onPrepareClose={groupId => void prepare('close', groupId)} onRefresh={() => void state.refresh()} />
         : activeTab === 'performance' ? <div className="tab-pane"><LazyBoundary key="performance" what="期权收益统计" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载收益统计…</div>}><PerformancePane refreshRef={paneRefresh} onExpired={onExpired} choice={performanceChoice} onChoice={setPerformanceChoice} /></Suspense></LazyBoundary></div>
         : activeTab === 'rfq' ? <LazyBoundary key="rfq" what="组合询价" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载组合询价…</div>}><RfqPane refreshRef={paneRefresh} strategy={strategy} quantity={quantity} onExpired={onExpired} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary>
         : activeTab === 'ai' ? <LazyBoundary key="ai" what="期权 AI 提案" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 AI 提案…</div>}><AiPane refreshRef={paneRefresh} refreshNotice={aiNotice.refresh} onExpired={onExpired} onOpenPlan={created => { if (planRef.current || sendingRef.current) return; setPlanError(null); setPlan(created); }} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary>
-        : <OptionsOrdersTab data={data} activeTasks={activeTasks} history={history} busy={busy} stops={stops} stateError={state.error} receivedAt={state.receivedAt} onStop={item => void stop(item)} />}
+        : <OptionsOrdersTab data={data} activeTasks={activeTasks} history={history} busy={busy} stops={stops} stateError={state.error} stateStatus={state.status} stateStale={stateProblem !== null} receivedAt={state.receivedAt} onStop={item => void stop(item)} />}
     </main>
     <PlanDialog plan={plan} error={planError} sending={sending} pending={plan !== null && unanswered === plan.planId} fallback={data?.schedule?.marketFallback ?? false} trackedGroupCount={trackedGroups.length} onClose={() => {
-      if (sendingRef.current) return;
+      if (sendingRef.current || leavingRef.current) return;
       const currentPlan = planRef.current;
       if (currentPlan && unanswered === currentPlan.planId) {
         const currentPlanId = currentPlan.planId;
+        leavingRef.current = true;
         void dialog.confirm(LEAVE_UNANSWERED, { title: '离开确认', confirmLabel: '确定返回', tone: 'danger' }).then(ok => {
           if (!ok || !dialog.isAlive() || sendingRef.current || planRef.current?.planId !== currentPlanId) return;
           setPlan(null); setPlanError(null); setUnanswered(null); void state.refresh();
-        });
+        }).finally(() => { leavingRef.current = false; });
         return;
       }
       setPlan(null); setPlanError(null); setUnanswered(null); void state.refresh();

@@ -924,15 +924,6 @@ async function runReconcileTipConfirmedFinality(eng: FlashLoopEngineHost, signal
             blockHash: resolvedBlockHash,
             updatedAt: eng.now(),
           });
-          // A lower nonce may only resolve on a later provider pass. Keep this write's allocation
-          // snapshot across restart until its predecessor can be reconciled.
-          const pendingPredecessor = tipTxs.some(lowerTx => lowerTx.nonce < latest.nonce
-            && (lowerTx.kind === 'operator_repay' || lowerTx.kind === 'deloop')
-            && eng.store.getTx(lowerTx.id)?.finalityState === 'tip_confirmed');
-          if (!pendingPredecessor && !eng.store.getMeta(`reorg_conflict:${latest.id}`) && !eng.store.getMeta(`reorg_followup:${latest.id}`)) {
-            eng.store.setMeta(`deloop_applied:${latest.id}`, null);
-            eng.store.setMeta(`repay_applied:${latest.id}`, null);
-          }
           eng.store.setMeta(`early_reorg_guard:${latest.id}`, null);
           eng.store.setMeta(`stuck_rbf:${vaultAddr}:${opAddr}:${latest.nonce}`, null);
           eng.convergeSiblingNonceInflight(latest, resolvedBlockHash, eng.now());
@@ -949,6 +940,22 @@ async function runReconcileTipConfirmedFinality(eng: FlashLoopEngineHost, signal
               if (cmp(gap, '0') < 0 || (!isZero(gap) && !partialSaleRemainder(pos, gap, eng.hedger.lastRules()))) continue;
               eng.finishSaleUnwind(pos);
             }
+          }
+          // P0-2（L213）：关联链上交易到达 finalized 后（并在清理 deloop_applied 快照前），收口等待终局结仓的 unwinding 实盘仓位
+          if (latest.kind === 'deloop' || latest.kind === 'operator_repay' || latest.kind === 'open') {
+            for (const pos of eng.store.listActivePositions('live')) {
+              if (pos.status !== 'unwinding' || eng.store.getMeta(`late_open_sale:${pos.id}`)) continue;
+              eng.tryFinalizePosition(pos.id, false);
+            }
+          }
+          // A lower nonce may only resolve on a later provider pass. Keep this write's allocation
+          // snapshot across restart until its predecessor can be reconciled.
+          const pendingPredecessor = tipTxs.some(lowerTx => lowerTx.nonce < latest.nonce
+            && (lowerTx.kind === 'operator_repay' || lowerTx.kind === 'deloop')
+            && eng.store.getTx(lowerTx.id)?.finalityState === 'tip_confirmed');
+          if (!pendingPredecessor && !eng.store.getMeta(`reorg_conflict:${latest.id}`) && !eng.store.getMeta(`reorg_followup:${latest.id}`)) {
+            eng.store.setMeta(`deloop_applied:${latest.id}`, null);
+            eng.store.setMeta(`repay_applied:${latest.id}`, null);
           }
         });
         continue;
@@ -1460,7 +1467,9 @@ function syncBenignReorgReceipt(eng: FlashLoopEngineHost,
         const previousClosed = BigInt(pos.closedCollateralApyRaw);
         const reorgHold = saleReason ?? (previousClosed !== nextClosed
           ? `良性重组后撤押量${nextClosed > previousClosed ? '增加' : '减少'}，须核对已平 STRC 数量`
-          : pos.status === 'closed' && nextBorrowShares > 0n ? '良性重组后已结仓位仍有债务份额，须核对还款' : null);
+          : (pos.status === 'closed' || (pos.status === 'unwinding' && BigInt(pos.borrowSharesRaw) === 0n)) && nextBorrowShares > 0n
+            ? '良性重组后已结仓位仍有债务份额，须核对还款'
+            : null);
         const fullFormulaPnl = pos.status === 'closed'
           ? Math.round((baseRecomputedPnl - pos.equityUsdc + eng.computeHedgePnlUsdc(pos) - pos.hedgeFeeUsdc) * 100) / 100
           : baseRecomputedPnl;
@@ -1617,7 +1626,7 @@ function syncBenignReorgReceipt(eng: FlashLoopEngineHost,
         const remainingShares = prevShares > allocShares ? prevShares - allocShares : 0n;
         const basePnl = allocRepaid === 0n ? s.prevRealizedPnlUsdc
           : Math.round(((s.prevRealizedPnlUsdc ?? 0) - scaleBigInt(allocRepaid, loanDec, 2)) * 100) / 100;
-        const reopenedDebt = pos.status === 'closed' && remainingShares > 0n;
+        const reopenedDebt = (pos.status === 'closed' || (pos.status === 'unwinding' && BigInt(pos.borrowSharesRaw) === 0n)) && remainingShares > 0n;
         const reason = '良性重组后已结仓位仍有债务份额，须核对还款';
         eng.store.updatePosition({
           ...pos,

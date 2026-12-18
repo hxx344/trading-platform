@@ -1005,3 +1005,30 @@ test('期权腿停止后不下永续单；平仓不动永续，飞书提醒手�
     assert.match(s.notes.at(-1)!, /卖出的 0\.5 BTC 永续不会自动平仓/);
   } finally { await s.engine.close(); s.dispose(); }
 });
+
+test('全工作台审计回归（Options P1-1）：runHedge 发单前写盘失败回滚至 pending 并收口为 skipped，不落入 sending/lastPossibleSendAt=null 死锁', async () => {
+  const s = await setup();
+  try {
+    const origSave = s.store.save.bind(s.store);
+    let failSendingOnce = true;
+    s.store.save = (doc, extra) => {
+      const st = doc as { tasks: Record<string, { hedge?: { status?: string } }> };
+      if (failSendingOnce && Object.values(st.tasks).some(task => task.hedge?.status === 'sending')) {
+        failSendingOnce = false;
+        throw new Error('SQLITE_BUSY: hedge sending write failed');
+      }
+      return origSave(doc, extra);
+    };
+    const { task } = await open(s, 50);
+    assert.equal(failSendingOnce, false, '必须命中 runHedge L2094 sending 写盘失败分支');
+    assert.equal(s.fake.perpCreates.length, 0, '写盘失败后绝不得发出 perpCreate 请求');
+    assert.equal(task.hedge?.status, 'skipped', 'L2094 写盘失败须回滚至 pending 并由 catch 收口为 skipped');
+    assert.equal(task.status, 'completed', '期权腿已完成且未发永续时任务正常结束，不得陷入 recovery_needed 死锁');
+    // 验证未锁死交易：可正常创建平仓计划
+    const closePlan = await s.engine.createPlan({ operation: 'close' });
+    assert.equal(closePlan.operation, 'close');
+  } finally {
+    await s.engine.close();
+    s.dispose();
+  }
+});

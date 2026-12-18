@@ -1254,6 +1254,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       if (taker) takerPreflight(task);
       let releaseL205Quota: (() => void) | undefined;
       if (plan.operation === 'open' && plan.hedge && checkL205Order) {
+        const twoRound = !taker && plan.legs.some(leg => leg.side === 'Buy') && plan.legs.some(leg => leg.side === 'Sell');
         const releaseFn = checkL205Order({
           venue: 'bybit',
           accountId: uid,
@@ -1261,7 +1262,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           action: 'open',
           notionalUsd: plan.hedge.notionalUsd !== null && Number.isFinite(plan.hedge.notionalUsd) && plan.hedge.notionalUsd > 0 ? plan.hedge.notionalUsd : null,
           reserve: true,
-          ttlMs: Math.max(60_000, settings.orderTimeoutMs + 60_000),
+          ttlMs: Math.max(60_000, (twoRound ? 2 : 1) * settings.orderTimeoutMs + 60_000),
         });
         if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
       }
@@ -1861,8 +1862,15 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
 
   function transmitted(link: string): void {
-    state.journal[link]!.lastPossibleSendAt = now();
-    save(); // Synchronous with the transport guard, before fetch.
+    const entry = state.journal[link]!;
+    const prev = entry.lastPossibleSendAt;
+    entry.lastPossibleSendAt = now();
+    try { save(); } // Synchronous with the transport guard, before fetch.
+    catch (error) {
+      if (prev === undefined) delete entry.lastPossibleSendAt;
+      else entry.lastPossibleSendAt = prev;
+      throw error;
+    }
     awaitingFirstSend.delete(link);
   }
 
@@ -1898,8 +1906,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (outcome.message !== undefined) next.message = outcome.message;
     if (outcome.price !== undefined) next.price = outcome.price;
     if (Object.entries(next).every(([key, value]) => entry[key as keyof JournalEntry] === value)) return;
-    if (next.orderId !== entry.orderId && archivedQuantities?.has(link)) archivedQuantities = null;
-    if (outcome.terminal || outcome.orderId) awaitingFirstSend.delete(link);
+    const prevEntry = { ...entry };
+    const prevTrackedGroups: Record<string, Record<string, string>> = Object.fromEntries(
+      Object.entries(state.trackedGroups).map(([groupId, sizes]) => [groupId, { ...sizes }]),
+    );
+    const prevTracked = { groupId: state.tracked.groupId, sizes: { ...state.tracked.sizes } };
+    const orderIdChanged = next.orderId !== entry.orderId;
     const delta = sub(filled, entry.filledQty);
     Object.assign(entry, next, { updatedAt: now() });
     const task = state.tasks[entry.taskId];
@@ -1921,7 +1933,19 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         syncTrackedProjection();
       }
     }
-    save();
+    try {
+      save();
+    } catch (error) {
+      for (const key of Object.keys(entry) as (keyof JournalEntry)[]) {
+        if (!(key in prevEntry)) delete entry[key];
+      }
+      Object.assign(entry, prevEntry);
+      state.trackedGroups = prevTrackedGroups;
+      state.tracked = prevTracked;
+      throw error;
+    }
+    if (orderIdChanged && archivedQuantities?.has(link)) archivedQuantities = null;
+    if (outcome.terminal || outcome.orderId) awaitingFirstSend.delete(link);
   }
 
   const linksOf = (task: Task): string[] => [...new Set([...task.links, ...Object.entries(state.journal).filter(([, entry]) => entry.taskId === task.id).map(([link]) => link)])];
@@ -1933,7 +1957,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (state.journal[link]) throw new Error('订单编号已用过，只能核对不能重发');
     const created = now();
     state.journal[link] = { taskId: task.id, symbol: leg.symbol, side: leg.side, qty: leg.qty, reduceOnly: task.type === 'close', tick: row.tick, status: 'unknown', terminal: false, filledQty: '0', orderId: '', createdAt: created, updatedAt: created };
-    save(); // The intent is durable before the order can exist.
+    try { save(); } // The intent is durable before the order can exist.
+    catch (error) { delete state.journal[link]; throw error; }
     awaitingFirstSend.add(link);
     return followOrder(client, { symbol: leg.symbol, side: leg.side, qty: leg.qty, link, reduceOnly: task.type === 'close', tick: row.tick }, {
       now, deadline: created + settings.orderTimeoutMs, pollMs,
@@ -1954,7 +1979,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (state.journal[link]) throw new Error('订单编号已用过，只能核对不能重发');
     const created = now();
     state.journal[link] = { taskId: task.id, symbol: leg.symbol, side: leg.side, qty: leg.qty, reduceOnly: false, tick: row.tick, status: 'unknown', terminal: false, filledQty: '0', orderId: '', createdAt: created, updatedAt: created, kind: 'ioc' };
-    save(); // The intent is durable before the order can exist.
+    try { save(); } // The intent is durable before the order can exist.
+    catch (error) { delete state.journal[link]; throw error; }
     awaitingFirstSend.add(link);
     const outcome = await iocOrder(client, { symbol: leg.symbol, side: leg.side, qty: leg.qty, link, reduceOnly: false, tick: row.tick }, {
       checkStop: () => checkStop(task),
@@ -1995,7 +2021,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       if (state.journal[iocLink]) throw new Error('IOC 订单编号已用过，只能核对不能重发');
       const created = now();
       state.journal[iocLink] = { taskId: task.id, symbol: leg.symbol, side: leg.side, qty: remaining, reduceOnly: false, tick: row.tick, status: 'unknown', terminal: false, filledQty: '0', orderId: '', createdAt: created, updatedAt: created, kind: 'ioc' };
-      save();
+      try { save(); }
+      catch (error) { delete state.journal[iocLink]; throw error; }
       log(`期权任务 ${task.id}：${leg.symbol} 剩余 ${remaining}，尝试 IOC 兜底（先核对净价与风险限制）`);
       awaitingFirstSend.add(iocLink);
       const ioc = await iocOrder(client, { symbol: leg.symbol, side: leg.side, qty: remaining, link: iocLink, reduceOnly: false, tick: row.tick }, {
@@ -2050,9 +2077,16 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   function touchHedge(task: Task, patch: Partial<Hedge>): void { Object.assign(task.hedge!, patch, { updatedAt: now() }); save(); }
 
   function finishHedge(task: Task, patch: Partial<Hedge>): void {
-    const previous = { ...task.hedge! };
+    const hedge = task.hedge!;
+    const previous = { ...hedge };
     try { touchHedge(task, patch); }
-    catch (error) { Object.assign(task.hedge!, previous); throw error; }
+    catch (error) {
+      for (const key of Object.keys(hedge) as (keyof Hedge)[]) {
+        if (!(key in previous)) delete hedge[key];
+      }
+      Object.assign(hedge, previous);
+      throw error;
+    }
   }
 
   /**
@@ -2064,21 +2098,21 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const hedge = task.hedge;
     if (!hedge || hedge.status !== 'pending') return;
     try {
-      if (task.stopRequested || shutdown) { touchHedge(task, { status: 'skipped', message: '任务已停止，未下 BTC 永续单' }); return; }
+      if (task.stopRequested || shutdown) { finishHedge(task, { status: 'skipped', message: '任务已停止，未下 BTC 永续单' }); return; }
       const entries = Object.values(state.journal).filter(entry => entry.taskId === task.id);
-      if (entries.some(entry => !entry.terminal)) { touchHedge(task, { status: 'skipped', message: '期权订单状态未确认，未下 BTC 永续单，核对后请手动处理' }); return; }
+      if (entries.some(entry => !entry.terminal)) { finishHedge(task, { status: 'skipped', message: '期权订单状态未确认，未下 BTC 永续单，核对后请手动处理' }); return; }
       const optionQty = entries.reduce((sum, entry) => add(sum, entry.filledQty), '0');
-      if (isZero(optionQty)) { touchHedge(task, { status: 'skipped', message: '期权没有成交，未下 BTC 永续单' }); return; }
+      if (isZero(optionQty)) { finishHedge(task, { status: 'skipped', message: '期权没有成交，未下 BTC 永续单' }); return; }
       const { instrument, held } = await perpContext();
       const plannedOptionQty = hedge.plannedOptionQty ?? Object.values(task.legs).reduce((sum, leg) => add(sum, leg.qty), '0');
       const sizing = hedge.fixedTargetQty !== undefined
         ? sizeFixedHedge(hedge.fixedTargetQty, optionQty, plannedOptionQty, hedge.side, held, instrument)
         : sizeHedge(optionQty, hedge.ratioPct!, hedge.side, held, instrument);
       const read = { optionQty, targetQty: sizing.targetQty, heldQty: held };
-      if (isZero(sizing.orderQty)) { touchHedge(task, { ...read, status: 'skipped', message: sizing.note }); return; }
+      if (isZero(sizing.orderQty)) { finishHedge(task, { ...read, status: 'skipped', message: sizing.note }); return; }
       const ticker = await client.underlying(AbortSignal.timeout(READ_MS));
       const price = hedgePrice(ticker, hedge.side, instrument.tick);
-      if (price === null) { touchHedge(task, { ...read, status: 'skipped', message: 'BTCUSDT 永续没有可用的对手价，未下单' }); return; }
+      if (price === null) { finishHedge(task, { ...read, status: 'skipped', message: 'BTCUSDT 永续没有可用的对手价，未下单' }); return; }
       checkStop(task);
       if (checkL205Order) {
         // 已成交期权的减险对冲：保留同账户 BTCUSDT 标的 L205 冲突核对，绝不受开仓配额拒单（L084/L227）
@@ -2091,26 +2125,29 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           reserve: false,
         });
       }
-      touchHedge(task, { ...read, orderQty: sizing.orderQty, price, status: 'sending', message: sizing.note, note: sizing.note, createdAt: now(), reconciliation: restoreHedgeEvidence(hedge) }); // Durable before it can exist.
+      const sendAt = now();
+      finishHedge(task, { ...read, orderQty: sizing.orderQty, price, status: 'sending', message: sizing.note, note: sizing.note, createdAt: sendAt, lastPossibleSendAt: sendAt, reconciliation: restoreHedgeEvidence(hedge) }); // Durable before it can exist.
       log(`期权任务 ${task.id}：期权成交 ${optionQty}，BTC 永续 ${hedge.side} ${sizing.orderQty}（目标 ${sizing.targetQty}，已持有 ${held}），IOC 限价 ${price}`);
       try {
         const answer = await client.perpCreate({ side: hedge.side, qty: sizing.orderQty, price, link: hedge.link }, AbortSignal.timeout(READ_MS), () => {
           checkStop(task);
           client.publicAt?.(ticker);
+          const prevSendAt = hedge.lastPossibleSendAt;
           hedge.lastPossibleSendAt = now();
-          save(); // Synchronous with the transport guard, before fetch.
+          try { save(); } // Synchronous with the transport guard, before fetch.
+          catch (error) { hedge.lastPossibleSendAt = prevSendAt; throw error; }
         });
         const id = (answer.orderLinkId === undefined || answer.orderLinkId === hedge.link) && typeof answer.orderId === 'string' && answer.orderId.trim() ? answer.orderId : '';
         touchHedge(task, { status: 'unknown', orderId: id, ...(id || answer.orderLinkId === hedge.link ? { evidence: 'order' } : {}) });
       } catch (error) {
-        if (definite(error)) { touchHedge(task, { status: 'not_sent', message: describe(error) }); return; }
+        if (definite(error)) { finishHedge(task, { status: 'not_sent', message: describe(error) }); return; }
         touchHedge(task, { status: 'unknown', message: `下单结果未知，正在向交易所核对：${describe(error)}` });
       }
       await settleHedge(task);
     } catch (error) {
       log(`期权任务 ${task.id} 的 BTC 永续步骤中断：${describe(error)}`);
       // Still pending: nothing was sent. Otherwise an order may exist and reconciliation keeps reading it.
-      if (hedge.status === 'pending') try { touchHedge(task, { status: 'skipped', message: `未下 BTC 永续单：${describe(error)}` }); } catch (failure) { log(`期权任务 ${task.id} 的 BTC 永续状态无法保存：${describe(failure)}`); }
+      if (hedge.status === 'pending') try { finishHedge(task, { status: 'skipped', message: `未下 BTC 永续单：${describe(error)}` }); } catch (failure) { log(`期权任务 ${task.id} 的 BTC 永续状态无法保存：${describe(failure)}`); }
     }
   }
 
@@ -2282,6 +2319,18 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   function finishTask(id: string, error: string | null = null): void {
     const task = state.tasks[id]!;
+    const prevTask = { status: task.status, finishedAt: task.finishedAt, error: task.error };
+    const prevHedge = task.hedge ? { ...task.hedge } : null;
+    const prevTrackedGroups: Record<string, Record<string, string>> = Object.fromEntries(
+      Object.entries(state.trackedGroups).map(([groupId, sizes]) => [groupId, { ...sizes }]),
+    );
+    const prevTracked = { groupId: state.tracked.groupId, sizes: { ...state.tracked.sizes } };
+    const openingId = task.type === 'close' ? task.openingGroup : null;
+    const opening = openingId ? state.tasks[openingId] : undefined;
+    const prevOpening = opening
+      ? { strategyStatus: opening.strategyStatus, closedAt: opening.closedAt, closeReason: opening.closeReason }
+      : null;
+    const prevPmBaseline = state.pmBaseline;
     const entries = Object.values(state.journal).filter(entry => entry.taskId === id);
     if (entries.some(entry => !entry.terminal) || (task.hedge && hedgeOpen(task.hedge))) task.status = 'recovery_needed';
     else {
@@ -2291,14 +2340,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       task.status = complete ? 'completed' : Object.values(filled).some(value => !isZero(value)) ? 'partial' : task.stopRequested ? 'stopped' : 'failed';
       task.finishedAt = now();
       if (complete && task.type === 'close') {
-        const openingId = task.openingGroup;
         const groupEmpty = openingId
           ? !state.trackedGroups[openingId] || !Object.keys(state.trackedGroups[openingId]!).length
           : !hasAnyTracked();
         if (groupEmpty) {
           if (openingId) {
             delete state.trackedGroups[openingId];
-            const opening = state.tasks[openingId];
             if (opening) Object.assign(opening, { strategyStatus: 'closed', closedAt: now(), closeReason: 'close_task_completed' });
           }
           syncTrackedProjection();
@@ -2309,7 +2356,22 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       }
     }
     if (error) task.error = error;
-    save();
+    try {
+      save();
+    } catch (saveError) {
+      Object.assign(task, prevTask);
+      if (task.hedge && prevHedge) {
+        for (const key of Object.keys(task.hedge) as (keyof Hedge)[]) {
+          if (!(key in prevHedge)) delete task.hedge[key];
+        }
+        Object.assign(task.hedge, prevHedge);
+      }
+      state.trackedGroups = prevTrackedGroups;
+      state.tracked = prevTracked;
+      if (opening && prevOpening) Object.assign(opening, prevOpening);
+      state.pmBaseline = prevPmBaseline;
+      throw saveError;
+    }
     announce(task);
     if (!isActive(task.status)) {
       releaseTaskL205Quota(id);
@@ -2550,7 +2612,9 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           try { await settleHedge(task); } catch (error) { errors.push(describe(error)); }
           if (hedgeOpen(task.hedge)) errors.push('BTC 永续单状态仍未确认，交易前请到交易所核对');
         }
-        for (const task of Object.values(state.tasks)) if ((task.status === 'recovering' || task.status === 'recovery_needed') && !workers.has(task.id)) finishTask(task.id);
+        for (const task of Object.values(state.tasks)) if ((task.status === 'recovering' || task.status === 'recovery_needed') && !workers.has(task.id)) {
+          try { finishTask(task.id); } catch (error) { errors.push(describe(error)); }
+        }
         if (Object.values(state.journal).some(entry => !entry.terminal)) throw new Error('仍有未确认的期权订单，交易前请到交易所核对');
       } catch (error) { errors.push(describe(error)); }
       try { await syncPositions(); } catch (error) { errors.push(describe(error)); }
@@ -2634,7 +2698,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         save(() => { store.clearScheduleStop(); record?.(); });
         pendingScheduleStop = false;
       } catch (error) {
-        if (editor || pendingScheduleStop) Object.assign(state.schedule, previous);
+        Object.assign(state.schedule, previous);
         throw error;
       }
     } else {
@@ -2974,6 +3038,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
             isUnknown ? 'unknown' : 'inflight',
             isUnknown ? `期权任务 ${task.id} 存在状态未知的 ${task.hedge.symbol} 永续对冲单` : `期权任务 ${task.id} 正在执行 ${task.hedge.symbol} 永续对冲`,
           );
+        } else if (task.hedge.status === 'pending' && isActive(task.status)) {
+          addClaim(
+            task.hedge.symbol,
+            'inflight',
+            `期权任务 ${task.id}（${STATUS_NAMES[task.status]}）已计划在期权腿完成后执行 ${task.hedge.symbol} 永续对冲`,
+          );
         } else if (!isZero(task.hedge.filledQty) && task.strategyStatus === 'open') {
           addClaim(
             task.hedge.symbol,
@@ -2982,11 +3052,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           );
         }
       }
-      if (task.status === 'accepted' || task.status === 'running' || task.status === 'recovery_needed') {
+      if (isActive(task.status)) {
+        const isUnknown = task.status === 'recovery_needed' || task.status === 'recovering';
         for (const legSymbol of Object.keys(task.legs)) {
           addClaim(
             legSymbol,
-            task.status === 'recovery_needed' ? 'unknown' : 'inflight',
+            isUnknown ? 'unknown' : 'inflight',
             `期权任务 ${task.id} 处于 ${STATUS_NAMES[task.status]} 状态`,
           );
         }

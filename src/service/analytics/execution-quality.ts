@@ -67,6 +67,8 @@ const STUCK_OP_STATES = new Set(['unknown', 'open', 'sending']);
 
 interface ModuleExecutionInternal {
   row: ModuleExecutionQualityRow;
+  /** 仅观察/模拟态模块不混入全平台实盘执行汇总。 */
+  excludeFromSummary?: boolean;
   latencySamplesMs: number[];
   slippageSamplesBps: number[];
   filledNumerator: number;
@@ -226,22 +228,48 @@ function collectCrossExExec(
   }
 
   const job = isObj(raw.job) ? raw.job : null;
-  if (!job) {
+  const jobStatus = job ? (strOrNull(job.status) ?? 'idle') : 'idle';
+  const ownedObj = isObj(raw.owned) ? raw.owned : null;
+  const gateQty = ownedObj ? (parseDecimalNum(ownedObj.GATE) ?? 0) : 0;
+  const bnQty = ownedObj ? (parseDecimalNum(ownedObj.BINANCE) ?? 0) : 0;
+  const okxQty = ownedObj ? (parseDecimalNum(ownedObj.OKX) ?? 0) : 0;
+  const hasAnyOwned = Math.abs(gateQty) > 1e-9 || Math.abs(bnQty) > 1e-9 || Math.abs(okxQty) > 1e-9;
+  const hasOwnedResidual = hasAnyOwned && (
+    gateQty < -1e-9
+    || bnQty > 1e-9
+    || okxQty > 1e-9
+    || (Math.abs(bnQty) > 1e-9 && Math.abs(okxQty) > 1e-9)
+    || Math.abs(gateQty + bnQty + okxQty) > 1e-9
+  );
+  const nonRunningResidual = jobStatus !== 'running' && hasOwnedResidual;
+  const hasResidual = raw.pendingConflict === true
+    || raw.iocConflict === true
+    || jobStatus === 'review'
+    || nonRunningResidual;
+
+  const hasJobPending = Boolean(job && isObj(job.pending));
+  const hasJobIoc = Boolean(job && isObj(job.ioc));
+  const pendingOrderCount = (hasJobPending ? 1 : 0) + (hasJobIoc ? 1 : 0);
+
+  if (!job && !hasResidual) {
     return emptyExec('crossex', 'CrossEx 全仓', '#/crossex', true, 'complete', [
       '当前无在途或近期 CrossEx 任务',
     ]);
   }
-  const jobAt = finiteNum(job.updatedAt) ?? finiteNum(job.createdAt);
-  if (!inWindow(jobAt, windowStartMs)) {
+  const jobAt = job ? (finiteNum(job.updatedAt) ?? finiteNum(job.createdAt)) : null;
+  const jobInWindow = job !== null && inWindow(jobAt, windowStartMs);
+  if (job && !jobInWindow && !hasResidual && pendingOrderCount === 0) {
     return emptyExec('crossex', 'CrossEx 全仓', '#/crossex', true, 'complete', [
       '所选窗口内无 CrossEx 任务记录',
     ]);
   }
 
-  const orders = Array.isArray(job.lastOrders) ? job.lastOrders.filter(isObj) : [];
+  const rawOrders = job && Array.isArray(job.lastOrders) ? job.lastOrders.filter(isObj) : [];
+  // 严格按 windowStartMs 过滤 lastOrders，避免将窗口外旧单混入统计（D1）
+  const orders = rawOrders.filter(ord => inWindow(finiteNum(ord.at) ?? jobAt, windowStartMs));
   let filled = 0;
   let partial = 0;
-  let stuck = 0;
+  let stuck = pendingOrderCount;
   for (const ord of orders) {
     const qty = parseDecimalNum(ord.qty) ?? 0;
     const f = parseDecimalNum(ord.filled) ?? 0;
@@ -250,9 +278,8 @@ function collectCrossExExec(
     if (ord.terminal !== true) stuck += 1;
   }
 
-  const hasResidual = raw.pendingConflict === true || job.status === 'review';
-  const orderCount = orders.length;
-  const residualDenom = orderCount > 0 ? 1 : 0;
+  const orderCount = orders.length + pendingOrderCount;
+  const residualDenom = orderCount > 0 || hasResidual ? 1 : 0;
   const residualNum = hasResidual && residualDenom > 0 ? 1 : 0;
 
   return {
@@ -270,7 +297,7 @@ function collectCrossExExec(
       residualLegRate: residualDenom > 0 ? round4(residualNum / residualDenom) : null,
       stuckOrderRate: orderCount > 0 ? round4(stuck / orderCount) : null,
       dataQuality: 'partial',
-      notes: ['仅反映当前任务的最近委托回执（lastOrders）；未记录毫秒级下单延迟与滑点'],
+      notes: ['汇总当前窗口内委托回执（lastOrders）、在途挂起单（pending/ioc）及冲突/残腿状态；未记录毫秒级下单延迟与滑点'],
     },
     latencySamplesMs: [],
     slippageSamplesBps: [],
@@ -720,9 +747,13 @@ async function collectDexExecRows(
     let partialOrders = 0;
     let stuckOrders = 0;
 
+    // 历史与活动仓逐笔委托统一受 windowStartMs 过滤，避免窗口外旧单混入短窗（D1/D2）
     for (const item of [...mergedHistory, ...active]) {
+      const itemTs = finiteNum(item.closedAt) ?? finiteNum(item.updatedAt) ?? finiteNum(item.openedAt);
       const orders = Array.isArray(item.orders) ? item.orders.filter(isObj) : [];
       for (const ord of orders) {
+        const ordTs = finiteNum(ord.sentAt) ?? finiteNum(ord.createdAt) ?? itemTs;
+        if (!inWindow(ordTs, windowStartMs)) continue;
         orderCount += 1;
         const qty = finiteNum(ord.qty) ?? 0;
         const filled = finiteNum(ord.filledQty) ?? 0;
@@ -752,14 +783,17 @@ async function collectDexExecRows(
     const outSingle = outcomes ? (finiteNum(outcomes.singleLeg) ?? 0) : 0;
     const outTotal = outTraded + outNotFilled + outOther;
 
+    // 仅 range === 'all' 允许回退至全历史 outcomes.total；非 all 窗口严格按窗口内数据输出，禁止用全历史冒充短窗（D1/D2）
     const useOrderStats = orderCount > 0;
-    const effectiveOrderCount = useOrderStats ? orderCount : outTotal;
-    const fillNum = useOrderStats ? filledOrders : outTraded;
-    const fillDenom = useOrderStats ? orderCount : outTotal;
-    const residNum = tradedHistory.length > 0 ? singleLegTrades : outSingle;
-    const residDenom = tradedHistory.length > 0 ? tradedHistory.length : outTraded;
-    const stuckNum = useOrderStats ? stuckOrders : outOther;
-    const stuckDenom = useOrderStats ? orderCount : outTotal;
+    const useAllTimeOutcomes = !useOrderStats && range === 'all' && outcomes !== null;
+    const useAllTimeResidual = tradedHistory.length === 0 && range === 'all' && outcomes !== null;
+    const effectiveOrderCount = useOrderStats ? orderCount : (useAllTimeOutcomes ? outTotal : 0);
+    const fillNum = useOrderStats ? filledOrders : (useAllTimeOutcomes ? outTraded : 0);
+    const fillDenom = useOrderStats ? orderCount : (useAllTimeOutcomes ? outTotal : 0);
+    const residNum = tradedHistory.length > 0 ? singleLegTrades : (useAllTimeResidual ? outSingle : 0);
+    const residDenom = tradedHistory.length > 0 ? tradedHistory.length : (useAllTimeResidual ? outTraded : 0);
+    const stuckNum = useOrderStats ? stuckOrders : (useAllTimeOutcomes ? outOther : 0);
+    const stuckDenom = useOrderStats ? orderCount : (useAllTimeOutcomes ? outTotal : 0);
 
     out.push({
       row: {
@@ -775,11 +809,13 @@ async function collectDexExecRows(
         partialFillRate: useOrderStats ? round4(partialOrders / orderCount) : null,
         residualLegRate: residDenom > 0 ? round4(residNum / residDenom) : null,
         stuckOrderRate: stuckDenom > 0 ? round4(stuckNum / stuckDenom) : null,
-        dataQuality: useOrderStats ? 'complete' : 'partial',
+        dataQuality: useAllTimeOutcomes ? 'partial' : 'complete',
         notes: [
           useOrderStats
             ? '基于 DEX 实盘逐笔委托遥测（totalMs / slippageBps）与残腿标记'
-            : '无逐笔委托遥测明细，回退至 outcomes.total 累计口径，延迟与滑点留空',
+            : useAllTimeOutcomes
+              ? '全量窗口无逐笔委托遥测明细，回退至 outcomes.total 累计口径，延迟与滑点留空'
+              : '所选时间窗口内无 DEX 实盘逐笔委托记录（不回退全历史累计值）',
         ],
       },
       latencySamplesMs: latencySamples,
@@ -883,17 +919,22 @@ async function collectDexExecRows(
     ]));
   } else {
     const raw = makerRes.value;
+    const topMode = strOrNull(raw.mode) ?? 'observe';
     const funnel = isObj(raw.funnel) ? raw.funnel : null;
     const slipDist = isObj(raw.hedgeSlipDist) ? raw.hedgeSlipDist : null;
-    const recentOrders = (Array.isArray(raw.recentOrders) ? raw.recentOrders.filter(isObj) : [])
+    // 严格排除 observe 模拟盘挂单，并按 windowStartMs 统一行/汇总口径（D1/D2）
+    const liveOrders = (Array.isArray(raw.recentOrders) ? raw.recentOrders.filter(isObj) : [])
+      .filter(o => (strOrNull(o.mode) ?? topMode) === 'live')
       .filter(o => inWindow(finiteNum(o.createdAt) ?? finiteNum(o.doneAt), windowStartMs));
 
     const hedgeLatencies: number[] = [];
     const slipSamples: number[] = [];
     let partialCount = 0;
     let stuckCount = 0;
+    let placedFromOrders = 0;
+    let filledFromOrders = 0;
 
-    for (const ord of recentOrders) {
+    for (const ord of liveOrders) {
       const doneAt = finiteNum(ord.doneAt);
       const hedgeAt = finiteNum(ord.hedgeAt);
       if (doneAt !== null && hedgeAt !== null && hedgeAt >= doneAt) {
@@ -906,23 +947,32 @@ async function collectDexExecRows(
       if (filled > 0 && qty > 0 && filled + 1e-12 < qty) partialCount += 1;
       const st = strOrNull(ord.status);
       if (st === 'pending_place' || st === 'pending_cancel') stuckCount += 1;
+      if (st !== 'alo_rejected' && (ord.restingAt !== undefined ? ord.restingAt !== null : true)) {
+        placedFromOrders += 1;
+      }
+      if (st === 'filled' || st === 'filled_during_cancel' || filled > 0) {
+        filledFromOrders += 1;
+      }
     }
 
-    const submitted = funnel ? (finiteNum(funnel.submitted) ?? 0) : recentOrders.length;
-    const placed = funnel ? (finiteNum(funnel.placed) ?? 0) : recentOrders.length;
-    const filledNormal = funnel ? (finiteNum(funnel.filledNormal) ?? 0) : 0;
-    const filledCancel = funnel ? (finiteNum(funnel.filledDuringCancel) ?? 0) : 0;
-    const filledTotal = funnel ? (filledNormal + filledCancel) : recentOrders.filter(o => o.status === 'filled' || o.status === 'filled_during_cancel').length;
-
-    const avgSlip = slipDist && finiteNum(slipDist.avgBps) !== null
+    // 非 all 窗口或 observe 模式下禁止回退全历史 funnel / hedgeSlipDist
+    const useAllTimeFunnel = range === 'all' && topMode === 'live' && funnel !== null && liveOrders.length === 0;
+    const submitted = useAllTimeFunnel ? (finiteNum(funnel!.submitted) ?? 0) : liveOrders.length;
+    const placed = useAllTimeFunnel ? (finiteNum(funnel!.placed) ?? 0) : placedFromOrders;
+    const filledNormal = useAllTimeFunnel ? (finiteNum(funnel!.filledNormal) ?? 0) : 0;
+    const filledCancel = useAllTimeFunnel ? (finiteNum(funnel!.filledDuringCancel) ?? 0) : 0;
+    const filledTotal = useAllTimeFunnel ? (filledNormal + filledCancel) : filledFromOrders;
+    const avgSlip = useAllTimeFunnel && slipDist && finiteNum(slipDist.avgBps) !== null
       ? round2(finiteNum(slipDist.avgBps)!)
       : meanFinite(slipSamples);
 
-    const mode = strOrNull(raw.mode) ?? 'observe';
+    const observeOnly = topMode === 'observe' && liveOrders.length === 0;
     const notes = [
-      mode === 'observe'
-        ? '当前为观察模式（observe）挂单与对冲遥测；延迟为成交至对冲时间差（hedgeAt - doneAt）'
-        : '延迟为挂单成交至对冲时间差（hedgeAt - doneAt）；成交率按成功入簿挂单分母计算',
+      observeOnly
+        ? '当前为观察模式（observe），已排除模拟盘遥测，窗口内无实盘挂单记录'
+        : useAllTimeFunnel
+          ? '全量实盘窗口无 recentOrders 明细，回退至实盘 funnel 累计口径；延迟为成交至对冲时间差（hedgeAt - doneAt）'
+          : '仅统计窗口内实盘（live）挂单与对冲遥测，已排除观察模式（observe）；延迟为成交至对冲时间差（hedgeAt - doneAt）',
     ];
 
     out.push({
@@ -936,22 +986,23 @@ async function collectDexExecRows(
         latencyP50Ms: percentile(hedgeLatencies, 0.5),
         latencyP95Ms: percentile(hedgeLatencies, 0.95),
         avgSlippageBps: avgSlip,
-        partialFillRate: recentOrders.length > 0 ? round4(partialCount / recentOrders.length) : null,
+        partialFillRate: liveOrders.length > 0 ? round4(partialCount / liveOrders.length) : null,
         residualLegRate: null,
-        stuckOrderRate: recentOrders.length > 0 ? round4(stuckCount / recentOrders.length) : null,
-        dataQuality: mode === 'observe' ? 'partial' : 'complete',
+        stuckOrderRate: liveOrders.length > 0 ? round4(stuckCount / liveOrders.length) : null,
+        dataQuality: observeOnly || useAllTimeFunnel ? 'partial' : 'complete',
         notes,
       },
+      excludeFromSummary: observeOnly,
       latencySamplesMs: hedgeLatencies,
       slippageSamplesBps: slipSamples,
       filledNumerator: filledTotal,
       fillDenominator: placed,
       partialNumerator: partialCount,
-      partialDenominator: recentOrders.length,
+      partialDenominator: liveOrders.length,
       residualNumerator: 0,
       residualDenominator: 0,
       stuckNumerator: stuckCount,
-      stuckDenominator: recentOrders.length,
+      stuckDenominator: liveOrders.length,
     });
   }
 
@@ -976,7 +1027,7 @@ function summarizeExecution(items: readonly ModuleExecutionInternal[]): Executio
   let totalEnabledModules = 0;
 
   for (const item of items) {
-    if (!item.row.enabled) continue;
+    if (!item.row.enabled || item.excludeFromSummary === true) continue;
     totalEnabledModules += 1;
     if (item.row.orderCount !== null) {
       totalOrders += item.row.orderCount;

@@ -1,7 +1,8 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-funding-history-feed.ts（提交 c84ba27）。改动：资金费历史类型指向 src/vendor 的副本。
 import { PERPETUAL_FUNDING_REFRESH_MS, type FundingHistoryPairRequest, type PerpetualFundingHistoryReport, type PerpetualFundingLeg } from "../../../src/vendor/perpetual-funding-history.ts";
 import { confirmedListing, listingChanged } from "../../../src/vendor/perpetual-price-history.ts";
-import { contractListings, createPerpetualContractDataCache, perpetualContractRequestKey, startPerpetualContractDataFeed, type PerpetualContractFeedOptions } from "./perpetual-contract-data-feed.ts";
+import { clearPerpetualContractDataCache, contractListings, createPerpetualContractDataCache, perpetualContractRequestKey, startPerpetualContractDataFeed, type PerpetualContractFeedOptions } from "./perpetual-contract-data-feed.ts";
+import { READ_SESSION_EXPIRED } from '../shared/read-cache-events.ts';
 
 export const fundingHistoryRequestKey = perpetualContractRequestKey;
 
@@ -50,6 +51,11 @@ export function selectedFundingReport(report: PerpetualFundingHistoryReport | nu
 
 export const createPerpetualFundingHistoryCache = () => createPerpetualContractDataCache<PerpetualFundingLeg>();
 let browserCache: ReturnType<typeof createPerpetualFundingHistoryCache> | undefined;
+export function clearPerpetualFundingHistoryCache() {
+  if (browserCache) clearPerpetualContractDataCache(browserCache);
+}
+(globalThis as { addEventListener?: (type: string, listener: () => void) => void })
+  .addEventListener?.(READ_SESSION_EXPIRED, clearPerpetualFundingHistoryCache);
 function defaultCache() {
   if (typeof window === "undefined") return createPerpetualFundingHistoryCache();
   return browserCache ??= createPerpetualFundingHistoryCache();
@@ -76,5 +82,6 @@ export function startPerpetualFundingHistoryFeed(options: PerpetualContractFeedO
     refreshAfter: leg => leg.status !== "unsupported" && (leg.status === "pending" || leg.backfillComplete === false) ? 3_000 : PERPETUAL_FUNDING_REFRESH_MS,
     missingMessage: "历史结算接口未返回该合约",
     failureMessage: "历史结算暂时无法更新，保留上次记录，稍后自动重试。",
+    deniedMessage: "当前无法读取历史结算。",
   });
 }

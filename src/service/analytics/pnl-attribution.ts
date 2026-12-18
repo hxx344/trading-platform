@@ -73,6 +73,13 @@ const MAX_HISTORY_PAGES = 5;
 const HISTORY_PAGE_LIMIT = 100;
 const USD_FEE_COINS = new Set(['USD', 'USDT', 'USDC', 'USDG']);
 
+// 记录每行实际参与胜率统计的已对账笔数（pricedTradeCount），供 summarizeTotals 准确计算总胜率分母（D1）。
+const pricedTradeCounts = new WeakMap<StrategyAttributionRow, number>();
+function markPricedCount(row: StrategyAttributionRow, pricedCount: number): StrategyAttributionRow {
+  pricedTradeCounts.set(row, pricedCount);
+  return row;
+}
+
 function emptyRow(
   module: AnalyticsModuleKey,
   label: string,
@@ -348,11 +355,12 @@ function collectCrossExAttribution(
         for (const ord of filledOrders) {
           const feeVal = parseDecimalNum(ord.fee);
           const coin = (strOrNull(ord.feeCoin) ?? '').toUpperCase();
-          if (feeVal === null || (coin && !USD_FEE_COINS.has(coin))) {
+          // 保留手续费原始正负号（负值表示 Maker 返佣）；非零手续费缺失币种或非 USD 稳定币不得按 USD 累加（D1/L228）
+          if (feeVal === null || (feeVal !== 0 && (!coin || !USD_FEE_COINS.has(coin)))) {
             allUsd = false;
             break;
           }
-          sumFee += Math.abs(feeVal);
+          sumFee += feeVal;
         }
         if (allUsd) {
           feesUsd = round2(sumFee);
@@ -510,7 +518,7 @@ function collectExDivAttribution(
     })
     : null;
 
-  return {
+  return markPricedCount({
     module: 'exdiv-arb',
     label: '除息套利',
     href: '#/exdiv-arb',
@@ -527,7 +535,7 @@ function collectExDivAttribution(
     paperVsLive,
     dataQuality: hasLivePnl && liveFeesComplete && livePriced === liveCount ? 'complete' : 'partial',
     notes,
-  };
+  }, liveWins !== null ? livePriced : 0);
 }
 
 async function collectApyxExecAttribution(
@@ -625,7 +633,7 @@ async function collectApyxExecAttribution(
     })
     : null;
 
-  return {
+  return markPricedCount({
     module: 'apyx-exec',
     label: 'Apyx CoW/Kyber',
     href: '#/apyx',
@@ -642,7 +650,7 @@ async function collectApyxExecAttribution(
     paperVsLive,
     dataQuality: paged.truncated || !liveAllFeesKnown || livePriced < liveCount ? 'partial' : 'complete',
     notes,
-  };
+  }, hasLivePnl ? livePriced : 0);
 }
 
 async function collectApyxFlashLoopAttribution(
@@ -740,7 +748,7 @@ async function collectApyxFlashLoopAttribution(
     })
     : null;
 
-  return {
+  return markPricedCount({
     module: 'apyx-flash-loop',
     label: 'Apyx 循环贷',
     href: '#/apyx',
@@ -757,7 +765,7 @@ async function collectApyxFlashLoopAttribution(
     paperVsLive,
     dataQuality: paged.truncated || !liveAllFeesKnown || livePriced < liveCount ? 'partial' : 'complete',
     notes,
-  };
+  }, hasLivePnl ? livePriced : 0);
 }
 
 function collectOptionsAttribution(
@@ -815,7 +823,8 @@ function collectOptionsAttribution(
     const deliveryFee = finiteNum(grp.deliveryFee) ?? 0;
     const closureKind = strOrNull(grp.closureKind);
     if (openFee !== null && (closeFee !== null || closureKind === 'expiry')) {
-      feeSum += Math.abs(openFee) + Math.abs(closeFee ?? 0) + Math.abs(deliveryFee);
+      // 保留带符号手续费（负值表示 Maker 返佣），避免反转返佣并二次虚增毛盈亏（L208）
+      feeSum += openFee + (closeFee ?? 0) + deliveryFee;
     } else {
       allFeesKnown = false;
     }
@@ -834,7 +843,7 @@ function collectOptionsAttribution(
     notes.push(`有 ${closedCount - pricedCount} 组已平仓期权尚未完成对账（netPnl 为 null）`);
   }
 
-  return {
+  return markPricedCount({
     module: 'options',
     label: '期权 Greeks',
     href: '#/options',
@@ -851,7 +860,7 @@ function collectOptionsAttribution(
     paperVsLive: null,
     dataQuality: hasPnl && allFeesKnown && pricedCount === closedCount ? 'complete' : 'partial',
     notes,
-  };
+  }, hasPnl ? pricedCount : 0);
 }
 
 function collectFundingBookAttribution(
@@ -1074,7 +1083,7 @@ function collectMevAttribution(
     })
     : null;
 
-  return {
+  return markPricedCount({
     module: 'mev',
     label: 'MEV 原子套利',
     href: '#/mev',
@@ -1091,7 +1100,7 @@ function collectMevAttribution(
     paperVsLive,
     dataQuality: 'partial',
     notes,
-  };
+  }, hasLive && winsMeasurable ? liveCount : 0);
 }
 
 async function collectDexAttributionRows(
@@ -1193,7 +1202,7 @@ async function collectDexAttributionRows(
     if (mayBeTruncated) {
       notes.push(`DEX 实盘视图最多保留最近 50 笔有成交持仓（累计 ${totalTradedAllTime} 笔），长窗口可能截断`);
     }
-    rows.push({
+    rows.push(markPricedCount({
       module: 'dex-live',
       label: 'DEX 价差实盘',
       href: '#/varlighter',
@@ -1210,7 +1219,7 @@ async function collectDexAttributionRows(
       paperVsLive: null,
       dataQuality: mayBeTruncated || !allFeesKnown || priced < count ? 'partial' : 'complete',
       notes,
-    });
+    }, hasPnl ? priced : 0));
   }
 
   // 2. dex-scalp
@@ -1239,7 +1248,7 @@ async function collectDexAttributionRows(
     if (range === 'all') {
       notes.push('scalp/profit 本地最多保留 90 天流水（hours=0 全量窗口）');
     }
-    rows.push({
+    rows.push(markPricedCount({
       module: 'dex-scalp',
       label: 'DEX 顺势短线',
       href: '#/varlighter',
@@ -1256,7 +1265,7 @@ async function collectDexAttributionRows(
       paperVsLive: null,
       dataQuality: range === 'all' ? 'partial' : 'complete',
       notes,
-    });
+    }, hasTrades && wins !== null ? trades : 0));
   }
 
   // 3. dex-maker
@@ -1279,6 +1288,8 @@ async function collectDexAttributionRows(
     let liveNet = 0;
     let liveWins = 0;
     let livePriced = 0;
+    let liveGrossComplete = true;
+    let liveFeesComplete = true;
 
     let obsCount = 0;
     let obsNet = 0;
@@ -1307,14 +1318,20 @@ async function collectDexAttributionRows(
           if (net > 0) liveWins += 1;
         }
         if (gross !== null) liveGross += gross;
+        else liveGrossComplete = false;
         if (fee !== null) liveFees += fee;
+        else liveFeesComplete = false;
       }
     }
 
     const hasLive = livePriced > 0;
+    const liveMissingFields = liveCount > 0 && (livePriced < liveCount || !liveGrossComplete || !liveFeesComplete);
     const notes = ['经本地 DEX IPC 读取 maker.trades；资金费与美元滑点未单独拆分'];
     if (liveCount === 0 && obsCount > 0) {
       notes.push(`窗口内无实盘平仓（仅观察模式有 ${obsCount} 笔）`);
+    }
+    if (liveMissingFields) {
+      notes.push('部分实盘记录缺少 grossUsd / feesUsd / netUsd，缺失分项如实留空并标为 partial');
     }
     const paperVsLive = (liveCount > 0 || obsCount > 0)
       ? buildPaperVsLive({
@@ -1326,14 +1343,14 @@ async function collectDexAttributionRows(
       })
       : null;
 
-    rows.push({
+    rows.push(markPricedCount({
       module: 'dex-maker',
       label: 'DEX 预测挂单',
       href: '#/varlighter',
       enabled: true,
       paperOnly: false,
-      grossPnlUsd: hasLive ? round2(liveGross) : null,
-      feesUsd: hasLive ? round2(liveFees) : null,
+      grossPnlUsd: liveCount > 0 && liveGrossComplete ? round2(liveGross) : null,
+      feesUsd: liveCount > 0 && liveFeesComplete ? round2(liveFees) : null,
       fundingUsd: null,
       slippageUsd: null,
       netPnlUsd: hasLive ? round2(liveNet) : null,
@@ -1341,9 +1358,9 @@ async function collectDexAttributionRows(
       winCount: hasLive ? liveWins : null,
       winRate: hasLive ? round4(liveWins / livePriced) : null,
       paperVsLive,
-      dataQuality: liveCount === 0 && obsCount > 0 ? 'partial' : 'complete',
+      dataQuality: (liveCount === 0 && obsCount > 0) || liveMissingFields ? 'partial' : 'complete',
       notes,
-    });
+    }, hasLive ? livePriced : 0));
   }
 
   return rows;
@@ -1402,10 +1419,11 @@ function summarizeTotals(rows: readonly StrategyAttributionRow[], missingSources
     if (row.tradeCount !== null) {
       tradeSum += row.tradeCount;
       tradeCountPresent += 1;
-      if (row.winCount !== null && row.tradeCount > 0) {
-        winSum += row.winCount;
-        winDenominator += row.tradeCount;
-      }
+    }
+    const pricedDenom = pricedTradeCounts.get(row) ?? row.tradeCount ?? 0;
+    if (row.winCount !== null && pricedDenom > 0) {
+      winSum += row.winCount;
+      winDenominator += pricedDenom;
     }
   }
 

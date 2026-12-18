@@ -44,6 +44,9 @@ const ORDER_REF_FIELDS = new Set([
 ]);
 // Order-bench and scalp diagnostics also reach service logs and queued notifications outside the DEX routes.
 const CLIENT_NUMBER_TEXT = /(自编号[\s:：=#]*|待核对起号\s+|未决单\s*#|clientId\s*[:=]\s*|orderbench:(?:pending|save):)(\d+)\b/gi;
+// CrossEx recovery/conflict messages embed client order IDs (koru-*) and leverage request UUIDs (L215).
+const CROSSEX_ORDER_TEXT = /(?<![a-z0-9-])koru-(?:(?:[a-z]{1,2}-)?[0-9a-f]{8}(?:-[0-9a-f]{4,}){0,5}|(?:f|m|r|i|h|br|bh)-[a-z0-9-]{4,})(?![a-z0-9-])/gi;
+const CROSSEX_LEVERAGE_REQ_TEXT = /(杠杆请求\s+)([0-9a-f-]{8,})(?![0-9a-f-])/gi;
 const MASKED_ID = /\*{3}[0-9A-Za-z]{1,8}\b/g;
 const NAMED_NUMBER = /(UID|uid|Uid|用户|账户|子账户|account|Account)(\s*[:：#=]?\s*)(\d{5,})(?!\d|[.,]\d)(?!\s*(?:(?:USDT|USDC|USD|BTC|ETH|U|ms)(?![A-Za-z0-9\u4e00-\u9fff-])|美元|元|%))/g;
 // A number in an identifier field is aliased only when the name says it is an id (`users: 3` is a count).
@@ -61,7 +64,7 @@ export interface Redactor {
 }
 
 const cleanDiagnostic = (textValue: string): string => redactClientAddresses(redactDiagnostic(textValue));
-const DIAGNOSTIC_FIELD = /^(?:text|line|[a-z0-9]*message|[a-z0-9]*error|[a-z0-9]*reason|detail|stack|[a-z0-9]*problem|note|[a-z0-9]*halt|[a-z0-9]*fault|blocker|[a-z0-9]*blocked|entryblock|[a-z0-9]*notice|externalconflict|status)$/i;
+const DIAGNOSTIC_FIELD = /^(?:text|line|[a-z0-9]*message|[a-z0-9]*error|[a-z0-9]*reason|rejection|detail|stack|[a-z0-9]*problem|note|[a-z0-9]*halt|[a-z0-9]*fault|blocker|[a-z0-9]*blocked|entryblock|[a-z0-9]*notice|externalconflict|status)$/i;
 const DIAGNOSTIC_LIST_FIELD = /^(?:[a-z0-9]*reasons|[a-z0-9]*errors|[a-z0-9]*problems|messages|notes|[a-z0-9]*blockers)$/i;
 // Fixed slot/filter literals on `account` in `/api/varlighter/entropy-cost` are static role enums, not user identifiers.
 const SCALP_ACCOUNT_ENUMS: ReadonlySet<string> = new Set(['all', 'entropy', 'entropy_scalp']);
@@ -86,6 +89,8 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
     if (!includeOrders) return masked;
     return masked.replace(CLOID_TEXT, cloidAlias)
       .replace(CLIENT_NUMBER_TEXT, numberInText)
+      .replace(CROSSEX_ORDER_TEXT, ref => alias('acct', ref))
+      .replace(CROSSEX_LEVERAGE_REQ_TEXT, (_, prefix: string, id: string) => prefix + alias('acct', id))
       .replace(/(订单\s+)(\d+)(?=，原账户指纹)/g, numberInText)
       .replace(/(原账户指纹\s+)([0-9a-f]{16})\b/gi, (_, prefix: string, hash: string) => prefix + alias('acct', hash));
   };

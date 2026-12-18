@@ -2010,3 +2010,50 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
     extra: PRIVATE_SECRET,
   } as never), ['secret-eth-rpc.internal', 'secret-builder.internal', 'eth-private.rpc.internal', 'ws-private.rpc.internal', 'bn-fl-888', 'expectedCodeHash', 'codeHashActual', 'adapterAddress', 'pendingOwner']);
 });
+
+test('审计回归[#51 P1-7]：CrossEx 诊断消息/提示中 koru-* 原单号与杠杆请求 UUID 脱敏并保持跨记录同别名（L215）', () => {
+  const redact = createRedactor(Buffer.alloc(32, 0x3c));
+  const makerCid = 'koru-m-12345678-1234-4123-8123-123456789abc';
+  const iocCid = 'koru-i-abcdef1234567890-deadbeef12345678';
+  const hedgeCid = 'koru-bh-99887766-aaaa-4bbb-8ccc-112233445566';
+  const legacyCid = 'koru-12345678-1234-4123-8123-abcdef012345';
+  const levUuid = '87654321-4321-4321-8321-cba987654321';
+
+  const masked = redact({
+    clientOrderId: makerCid,
+    iocId: iocCid,
+    pendingId: hedgeCid,
+    notice: `对冲单 ${hedgeCid} 与旧单 ${legacyCid} 待核；杠杆请求 ${levUuid} 超时；合约 KORU-USDT-SWAP 与 koru-rebalance 保留`,
+    job: {
+      message: `挂单 ${makerCid} 冲突 ${iocCid}，参考杠杆请求 ${levUuid}，文件 crossex-koru-credentials.json`,
+      rejection: `拒单 ${makerCid}`,
+    },
+    lastReason: `撤单超时 ${iocCid}`,
+  }) as {
+    clientOrderId: string;
+    iocId: string;
+    pendingId: string;
+    notice: string;
+    job: { message: string; rejection: string };
+    lastReason: string;
+  };
+
+  assert.match(masked.clientOrderId, /^acct-[0-9a-f]{8}$/);
+  assert.match(masked.iocId, /^acct-[0-9a-f]{8}$/);
+  assert.match(masked.pendingId, /^acct-[0-9a-f]{8}$/);
+  const serialized = JSON.stringify(masked);
+  for (const raw of [makerCid, iocCid, hedgeCid, legacyCid, levUuid]) {
+    assert.equal(serialized.includes(raw), false, `不得泄露原标识：${raw}`);
+  }
+  assert.ok(masked.job.message.includes(masked.clientOrderId), 'job.message 内 koru-* 须与 clientOrderId 使用同一别名（L215）');
+  assert.ok(masked.job.message.includes(masked.iocId), 'job.message 内 koru-i-* 须与 iocId 使用同一别名');
+  assert.ok(masked.notice.includes(masked.pendingId), 'notice 内 koru-bh-* 须与 pendingId 使用同一别名');
+  assert.ok(masked.job.rejection.includes(masked.clientOrderId), 'job.rejection 内 koru-* 须脱敏为同一别名');
+  assert.ok(masked.lastReason.includes(masked.iocId), 'lastReason 内 koru-* 须脱敏');
+  const levInNotice = /杠杆请求 (acct-[0-9a-f]{8})/.exec(masked.notice)?.[1];
+  const levInMsg = /杠杆请求 (acct-[0-9a-f]{8})/.exec(masked.job.message)?.[1];
+  assert.ok(levInNotice && levInNotice === levInMsg, '不同字段中的杠杆请求 UUID 须映射为同一别名');
+  assert.ok(masked.notice.includes('KORU-USDT-SWAP'), '合约名 KORU-USDT-SWAP 不得误打码');
+  assert.ok(masked.notice.includes('koru-rebalance'), '模块/路径名 koru-rebalance 不得误打码');
+  assert.ok(masked.job.message.includes('crossex-koru-credentials.json'), '文件名不含 koru-* 订单号不应误打码');
+});

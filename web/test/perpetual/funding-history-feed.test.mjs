@@ -272,3 +272,82 @@ test('unsupported funding with incomplete coverage does not stay on the backfill
   await f.advance(1); assert.equal(f.requests.length, 2);
   f.feed.stop();
 });
+
+test('审计回归[#77 §七 P1-22]：401/403/404/423 与会话失效立即清空共享缓存不推后 60s 槽位，503 照旧保留', async t => {
+  const { ApiError } = await import('../../src/api.ts');
+  const { notifyReadSessionExpired } = await import('../../src/shared/read-cache-events.ts');
+  for (const status of [401, 403, 404, 423, 503]) {
+    const cache = createPerpetualFundingHistoryCache();
+    let denied = false, expired = false;
+    const load = async pairs => {
+      if (denied) throw new ApiError('拒绝读取', status);
+      return report(pairs);
+    };
+    let now = 1_000, id = 0;
+    const timers = new Map(), requests = [], results = [], errors = [];
+    const feed = startPerpetualFundingHistoryFeed({
+      cache, now: () => now,
+      load: (pairs, signal) => { requests.push({ pairs, signal }); return load(pairs, signal); },
+      onData: value => results.push(value),
+      onError: error => errors.push(error),
+      onLoading() {},
+      onExpired: () => { expired = true; assert.equal(cache.entries.size, 0); assert.equal(results.at(-1), null); },
+      schedule: (callback, delay) => { const timer = ++id; timers.set(timer, { callback, at: now + delay }); return timer; },
+      cancel: timer => timers.delete(timer),
+    });
+    const advance = async ms => {
+      const target = now + ms;
+      while (true) {
+        const next = [...timers.entries()].filter(([, v]) => v.at <= target).sort(([, a], [, b]) => a.at - b.at)[0];
+        if (!next) break;
+        now = next[1].at; timers.delete(next[0]); next[1].callback(); await settle();
+      }
+      now = target; await settle();
+    };
+    feed.setPairs([pair()]); feed.setActive(true); await settle();
+    assert.ok(results.at(-1)?.legs['a:BTC']);
+    denied = true;
+    await advance(300_000);
+    assert.equal(expired, status === 401);
+    if (status === 503) {
+      assert.ok(results.at(-1)?.legs['a:BTC'], '503 应保留上次记录');
+      assert.ok(cache.entries.size > 0);
+    } else {
+      assert.equal(results.at(-1), null, `HTTP ${status} 必须立即通知 onData(null) 清除旧图`);
+      assert.equal(cache.entries.size, 0, `HTTP ${status} 必须立即清空共享缓存槽位而非推后 nextReadAt 60s`);
+      assert.equal(cache.report, null);
+      assert.match(errors.at(-1), /当前无法读取/);
+      // 重挂载的新订阅者在同一共享缓存上立即可重新读取，不被 60s 槽位锁死
+      denied = false;
+      const remount = fixture(load, cache);
+      remount.feed.setPairs([pair()]); remount.feed.setActive(true); await settle();
+      assert.equal(remount.requests.length, 1, `HTTP ${status} 清槽后重挂载须立即重新拉取`);
+      assert.ok(remount.results.at(-1)?.legs['a:BTC']);
+      remount.feed.stop();
+    }
+    feed.stop();
+  }
+
+  // READ_SESSION_EXPIRED 广播清空共享缓存并推送 onData(null)
+  const target = new EventTarget();
+  const origAdd = Object.getOwnPropertyDescriptor(globalThis, 'addEventListener');
+  const origRem = Object.getOwnPropertyDescriptor(globalThis, 'removeEventListener');
+  const origDisp = Object.getOwnPropertyDescriptor(globalThis, 'dispatchEvent');
+  Object.defineProperty(globalThis, 'addEventListener', { configurable: true, value: target.addEventListener.bind(target) });
+  Object.defineProperty(globalThis, 'removeEventListener', { configurable: true, value: target.removeEventListener.bind(target) });
+  Object.defineProperty(globalThis, 'dispatchEvent', { configurable: true, value: target.dispatchEvent.bind(target) });
+  t.after(() => {
+    if (origAdd) Object.defineProperty(globalThis, 'addEventListener', origAdd); else delete globalThis.addEventListener;
+    if (origRem) Object.defineProperty(globalThis, 'removeEventListener', origRem); else delete globalThis.removeEventListener;
+    if (origDisp) Object.defineProperty(globalThis, 'dispatchEvent', origDisp); else delete globalThis.dispatchEvent;
+  });
+  const shared = createPerpetualFundingHistoryCache();
+  const f = fixture(async pairs => report(pairs), shared);
+  f.feed.setPairs([pair()]); f.feed.setActive(true); await settle();
+  assert.ok(f.results.at(-1)?.legs['a:BTC']);
+  notifyReadSessionExpired();
+  assert.equal(shared.entries.size, 0, 'READ_SESSION_EXPIRED 必须清空共享缓存');
+  assert.equal(shared.report, null);
+  assert.equal(f.results.at(-1), null);
+  f.feed.stop();
+});

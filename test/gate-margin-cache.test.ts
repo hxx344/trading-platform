@@ -709,3 +709,112 @@ test('R2-P1-1：L209 拒权三路加固（冷启动 403+429 阻断旧 liveSnap�
   assert.equal(healed.reuseSource, 'asset:gate');
   assert.equal(healed.equityUsd, 19_000);
 });
+
+test('审计回归[#51 P1-5, P2-3 & #77 P1-2]：主源403不被备源404吞成未开通、经典逐仓防零值遮蔽、startedAt锚定与live恢复复位', async () => {
+  // 1. #51 P1-5：overview:gate-crossex 主源 crossex 返回 403，备源 asset:gate 返回 404/未开通 -> 必须暴露 permissionDenied，不得静默隐藏
+  let clock1 = Date.UTC(2026, 11, 18, 23, 0, 0);
+  const cache1 = createGateMarginCache({
+    now: () => clock1,
+    resolveCandidates: id =>
+      id === 'overview:gate-crossex' ? [cxCandidate('crossex:p15-a'), assetCandidate('asset:gate:p15-b')] : [],
+    fetchImpl: async (_url, init) => {
+      const key = (init.headers as Record<string, string>).KEY;
+      if (key === 'cx-key') return jsonRes({ label: 'FORBIDDEN' }, 403);
+      return jsonRes({ label: 'CROSSEX_ACCOUNT_NOT_EXIST' }, 404);
+    },
+  });
+  await cache1.refreshOnce(undefined, true);
+  const items1 = cache1.snapshot().items;
+  assert.equal(items1.length, 1, '主源 403 绝不得被备源 404 吞成未开通静默隐藏');
+  assert.equal(items1[0]!.permissionDenied, true);
+  assert.equal(items1[0]!.equityUsd, null);
+
+  // 2. #77 P1-2：Gate 经典逐仓 cross_initial_margin:"0"/cross_maintenance_margin:"0" 不得遮蔽 position_margin，总权益优先 total+upnl
+  let clock2 = Date.UTC(2026, 11, 18, 23, 10, 0);
+  let includeIsoMaint = false;
+  const cache2 = createGateMarginCache({
+    now: () => clock2,
+    resolveCandidates: id => (id === 'overview:gate' ? [assetCandidate('asset:gate:iso-1')] : []),
+    fetchImpl: async url => {
+      const path = new URL(url).pathname;
+      if (path === '/api/v4/unified/unified_mode') return jsonRes({ mode: 'classic' });
+      if (path === '/api/v4/futures/usdt/accounts') {
+        // 模拟慢网络请求（L049：updatedAt 必须锚定发起时刻而非完成时刻）
+        clock2 += 6_000;
+        return jsonRes({
+          user: 123456,
+          total: '1000',
+          unrealised_pnl: '-50',
+          available: '50',
+          cross_margin_balance: '50',
+          cross_initial_margin: '0',
+          cross_maintenance_margin: '0',
+          position_margin: '900',
+          order_margin: '0',
+          ...(includeIsoMaint ? { maintenance_margin: '450' } : {}),
+        });
+      }
+      return jsonRes({}, 404);
+    },
+  });
+  const startedAt = clock2;
+  await cache2.refreshOnce(undefined, true);
+  const iso1 = cache2.snapshot().items[0]!;
+  assert.equal(iso1.accountMode, 'classic');
+  assert.equal(iso1.equityUsd, 950, '经典逐仓总权益优先 total+unrealised_pnl，不被 cross_margin_balance=50 遮蔽');
+  assert.equal(iso1.initialMarginUsd, 900, '占用取 Math.max(cross_initial_margin, position_margin+order_margin)');
+  assert.equal(iso1.marginUsagePct, 94.74, '高占用逐仓不得误报 0%');
+  assert.equal(iso1.maintMarginUsd, null, '纯逐仓且缺独立维持保证金字段时诚实为 null 而非 0%');
+  assert.equal(iso1.maintMarginRatePct, null);
+  assert.equal(iso1.updatedAt, startedAt, 'L049：慢请求 updatedAt 须锚定采样发起时刻');
+
+  includeIsoMaint = true;
+  clock2 += 35_000;
+  await cache2.refreshOnce(undefined, true);
+  const iso2 = cache2.snapshot().items[0]!;
+  assert.equal(iso2.maintMarginUsd, 450);
+  assert.equal(iso2.maintMarginRatePct, 47.37);
+
+  // 3. #51 P2-3：gate-crossex 遭 403 后，严格更新的 liveItem 恢复须同步复位 slot.permissionDenied，随后 liveItem 消失时不回闪旧 403
+  let clock3 = Date.UTC(2026, 11, 18, 23, 20, 0);
+  let liveSnap: CrossExLiveAccountSnapshot | null = null;
+  const cache3 = createGateMarginCache({
+    now: () => clock3,
+    resolveCandidates: id => (id === 'overview:gate-crossex' ? [cxCandidate('crossex:fp-heal', '66554433')] : []),
+    crossExLiveAccount: () => liveSnap,
+    fetchImpl: async () => jsonRes({ label: 'FORBIDDEN' }, 403),
+  });
+  await cache3.refreshOnce(undefined, true);
+  assert.equal(cache3.snapshot().items[0]!.permissionDenied, true);
+
+  clock3 += 5_000;
+  liveSnap = {
+    bindingFingerprint: 'fp-heal',
+    updatedAt: clock3 - 1_000,
+    account: {
+      uid: '66554433',
+      at: clock3 - 1_000,
+      equity: '30000',
+      available: '25000',
+      initialMargin: '3000',
+      maintenanceMargin: '600',
+      initialMarginRate: '10',
+      maintenanceMarginRate: '50',
+      leverage: { GATE: '1', BINANCE: '1', OKX: '1' },
+      positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+      openOrders: [],
+      risks: {},
+      openBlocked: null,
+    },
+  };
+  const healedSnap = cache3.snapshot().items[0]!;
+  assert.equal(healedSnap.permissionDenied, false);
+  assert.equal(healedSnap.equityUsd, 30_000);
+
+  // liveSnap 随后切回 null（例如 CrossEx 停止实时轮询）时，不得回闪旧 permissionDenied: true
+  liveSnap = null;
+  cache3.beginStop();
+  const afterLiveGone = cache3.snapshot().items[0]!;
+  assert.equal(afterLiveGone.permissionDenied, false, 'liveItem 有效恢复后须已复位槽位旧拒权态');
+  assert.equal(afterLiveGone.equityUsd, 30_000);
+});

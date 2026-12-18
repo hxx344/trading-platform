@@ -1,7 +1,12 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-contract-data-feed.ts（提交 c84ba27）。改动：资金费历史指向 src/vendor 的副本，read-activity 为本服务的独立页版。
 import type { FundingHistoryPairRequest } from "../../../src/vendor/perpetual-funding-history.ts";
 import { listingChanged } from "../../../src/vendor/perpetual-price-history.ts";
+import { readAccessDenied } from '../live-resource.ts';
 import { backgroundReadDelay } from '../shared/read-activity.ts';
+import { READ_SESSION_EXPIRED } from '../shared/read-cache-events.ts';
+
+const errorStatus = (cause: unknown) => (cause as { status?: number } | null)?.status;
+type CacheEvent = 'denied' | 'cleared';
 
 interface ContractLeg { key: string; identity: string; status: string; error: string }
 interface ContractReport<Leg> { schemaVersion: 1; generatedAt: number; legs: Record<string, Leg>; storageError?: string }
@@ -12,7 +17,7 @@ export interface PerpetualContractDataCache<Leg> {
   entries: Map<string, CacheEntry<Leg>>;
   report: ContractReport<Leg> | null;
   request: SharedRequest | null;
-  listeners: Set<() => void>;
+  listeners: Set<(event?: CacheEvent) => void>;
   active: Set<object>;
   failure: { keys: Set<string>; message: string } | null;
   lastReadAt: number;
@@ -21,6 +26,21 @@ export interface PerpetualContractDataCache<Leg> {
 /** A factory allows isolated server/test instances; only the browser opts into sharing. */
 export function createPerpetualContractDataCache<Leg>(): PerpetualContractDataCache<Leg> {
   return { entries: new Map(), report: null, request: null, listeners: new Set(), active: new Set(), failure: null, lastReadAt: -Infinity };
+}
+
+/** Evict all cached contract legs and abort any shared read (e.g. on session expiry/logout). */
+export function clearPerpetualContractDataCache<Leg>(cache: PerpetualContractDataCache<Leg>): void {
+  if (cache.request) {
+    const request = cache.request;
+    cache.request = null;
+    request.clearTimeout();
+    request.controller.abort();
+  }
+  cache.entries.clear();
+  cache.report = null;
+  cache.failure = null;
+  cache.lastReadAt = -Infinity;
+  for (const listener of [...cache.listeners]) listener('cleared');
 }
 
 /** Prices, quote times and ranking order do not change the requested contracts. */
@@ -44,9 +64,10 @@ export function contractListings(pairs: FundingHistoryPairRequest[]) {
 
 export interface PerpetualContractFeedOptions<Leg> {
   load: (pairs: FundingHistoryPairRequest[], signal: AbortSignal) => Promise<ContractReport<Leg>>;
-  onData: (report: ContractReport<Leg>) => void;
+  onData: (report: ContractReport<Leg> | null) => void;
   onError: (message: string) => void;
   onLoading: (loading: boolean) => void;
+  onExpired?: () => void;
   cache?: PerpetualContractDataCache<Leg>;
   now?: () => number;
   schedule?: (callback: () => void, delay: number) => unknown;
@@ -60,6 +81,7 @@ interface ContractFeedPolicy<Leg> {
   refreshAfter: (leg: Leg) => number;
   missingMessage: string;
   failureMessage: string;
+  deniedMessage?: string;
 }
 
 /** Shared requests and per-leg freshness survive selections, pagination and hook remounts. */
@@ -73,11 +95,12 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
   let pairs: FundingHistoryPairRequest[] = [], key = "[]";
   let refreshTimer: unknown, debounceTimer: unknown, deadlineTimer: unknown;
   let delivered: ContractReport<Leg> | null = null;
+  let retryAt = 0;
   const clear = (timer: unknown) => { if (timer !== undefined) cancel(timer); };
   const legKeys = () => new Set(pairs.flatMap(pair => [pair.longKey, pair.shortKey]));
   function clearSelectionTimers() { clear(debounceTimer); clear(deadlineTimer); debounceTimer = deadlineTimer = undefined; selecting = false; }
   function clearTimers() { clearSelectionTimers(); clear(refreshTimer); refreshTimer = undefined; }
-  function notify() { for (const listener of cache.listeners) listener(); }
+  function notify(event?: CacheEvent) { for (const listener of [...cache.listeners]) listener(event); }
   function abortIfUnused() {
     if (cache.active.size || !cache.request) return;
     const request = cache.request;
@@ -86,7 +109,7 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
   }
   function publish() {
     if (!active || stopped) return;
-    if (cache.report && delivered !== cache.report) { delivered = cache.report; options.onData(cache.report); }
+    if (delivered !== cache.report) { delivered = cache.report; options.onData(cache.report); }
     const keys = legKeys();
     options.onError(cache.failure && [...keys].some(key => cache.failure!.keys.has(key)) ? cache.failure.message : "");
     options.onLoading(Boolean(cache.request && [...keys].some(key => cache.request!.keys.has(key))));
@@ -95,11 +118,20 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
     while (cache.entries.size > 500) cache.entries.delete(cache.entries.keys().next().value!);
     cache.report = { schemaVersion: 1, generatedAt: Math.max(report.generatedAt, cache.report?.generatedAt ?? 0), legs: Object.fromEntries([...cache.entries].flatMap(([key, entry]) => entry.leg ? [[key, entry.leg]] : [])), ...(report.storageError ? { storageError: report.storageError } : {}) };
   }
-  function synchronize() {
+  function synchronize(event?: CacheEvent) {
+    if (event === 'cleared') {
+      clearTimers();
+      retryAt = 0;
+      if (!active || stopped) { delivered = null; return; }
+      publish();
+      return;
+    }
+    if (event === 'denied') retryAt = Math.max(retryAt, now() + 60_000);
+    else if (cache.report) retryAt = 0;
     publish();
     clear(refreshTimer); refreshTimer = undefined;
     if (stopped || !active || !pairs.length || selecting || cache.request) return;
-    const earliest = Math.min(...[...legKeys()].map(key => cache.entries.get(key)?.nextReadAt ?? 0));
+    const earliest = Math.max(retryAt, Math.min(...[...legKeys()].map(key => cache.entries.get(key)?.nextReadAt ?? 0)));
     if (earliest <= now()) { void load(); return; }
     refreshTimer = schedule(() => { refreshTimer = undefined; synchronize(); }, Math.max(1, earliest - now()));
   }
@@ -117,6 +149,7 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
     const request = { controller, keys, listings: contractListings(requested), clearTimeout: () => cancel(timeout) };
     cache.request = request;
     notify();
+    let denied = false, expired = false;
     try {
       // Resolve the request lifecycle even if a loader ignores AbortSignal.
       const report = await Promise.race([
@@ -135,20 +168,39 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
       }
       cache.failure = null;
       snapshot(report);
-    } catch {
+    } catch (cause) {
       if (cache.request !== request || (controller.signal.aborted && !timedOut)) return;
-      for (const key of keys) {
-        const previous = cache.entries.get(key);
-        cache.entries.set(key, { ...previous, nextReadAt: now() + 60_000 });
+      if (readAccessDenied(cause)) {
+        denied = true;
+        expired = errorStatus(cause) === 401;
+        cache.entries.clear();
+        cache.report = null;
+        cache.lastReadAt = -Infinity;
+        cache.failure = { keys, message: policy.deniedMessage ?? policy.failureMessage };
+      } else {
+        for (const key of keys) {
+          const previous = cache.entries.get(key);
+          cache.entries.set(key, { ...previous, nextReadAt: now() + 60_000 });
+        }
+        while (cache.entries.size > 500) cache.entries.delete(cache.entries.keys().next().value!);
+        cache.failure = { keys, message: policy.failureMessage };
       }
-      while (cache.entries.size > 500) cache.entries.delete(cache.entries.keys().next().value!);
-      cache.failure = { keys, message: policy.failureMessage };
     } finally {
       request.clearTimeout();
-      if (cache.request === request) { cache.request = null; notify(); }
+      if (cache.request === request) {
+        cache.request = null;
+        notify(denied ? 'denied' : undefined);
+        if (expired) options.onExpired?.();
+      }
     }
   }
   function requestLatest() { clearSelectionTimers(); synchronize(); }
+  const onSessionExpired = () => { clearPerpetualContractDataCache(cache); };
+  const sessionTarget = globalThis as {
+    addEventListener?: (type: string, listener: () => void) => void;
+    removeEventListener?: (type: string, listener: () => void) => void;
+  };
+  sessionTarget.addEventListener?.(READ_SESSION_EXPIRED, onSessionExpired);
   cache.listeners.add(synchronize);
   return {
     refresh: requestLatest,
@@ -195,7 +247,9 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
       cache.active.delete(subscriber); clearTimers(); abortIfUnused(); options.onLoading(false);
     },
     stop() {
-      stopped = true; active = false; cache.listeners.delete(synchronize); cache.active.delete(subscriber);
+      stopped = true; active = false;
+      sessionTarget.removeEventListener?.(READ_SESSION_EXPIRED, onSessionExpired);
+      cache.listeners.delete(synchronize); cache.active.delete(subscriber);
       clearTimers(); abortIfUnused();
     },
   };

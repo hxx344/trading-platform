@@ -53,39 +53,61 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
   const [notice, setNotice] = useState<string | null>(null);
 
   const reqSeq = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const loadingMoreRef = useRef(false);
 
   const loadFirstPage = useCallback(async (filters: AuditFilterState) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     const id = ++reqSeq.current;
+    loadingMoreRef.current = false;
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
     try {
       const url = buildAuditQueryUrl(filters, { limit: PAGE_LIMIT });
-      const data = await api<AuditQueryResult>(url);
-      if (id !== reqSeq.current) return;
+      const data = await api<AuditQueryResult>(url, { signal: controller.signal });
+      if (id !== reqSeq.current || controller.signal.aborted) return;
       setItems(data.items);
       setNextBefore(data.nextBefore);
       setTotalMatched(data.totalMatched);
       setChain(data.chain);
     } catch (failure) {
-      if (id !== reqSeq.current) return;
+      if (id !== reqSeq.current || controller.signal.aborted) return;
       if (failure instanceof ApiError && failure.status === 401) onExpired();
       setError(errorText(failure));
     } finally {
-      if (id === reqSeq.current) setLoading(false);
+      if (id === reqSeq.current) {
+        if (abortRef.current === controller) abortRef.current = null;
+        setLoading(false);
+      }
     }
   }, [onExpired]);
 
   useEffect(() => {
     void loadFirstPage(applied);
+    return () => {
+      reqSeq.current += 1;
+      loadingMoreRef.current = false;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, [applied, loadFirstPage]);
 
   const loadOlder = async () => {
-    if (loadingMore || nextBefore === null) return;
+    if (loading || loadingMoreRef.current || nextBefore === null) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const id = ++reqSeq.current;
+    loadingMoreRef.current = true;
     setLoadingMore(true);
     setError(null);
     try {
       const url = buildAuditQueryUrl(applied, { before: nextBefore, limit: PAGE_LIMIT });
-      const data = await api<AuditQueryResult>(url);
+      const data = await api<AuditQueryResult>(url, { signal: controller.signal });
+      if (id !== reqSeq.current || controller.signal.aborted) return;
       setItems(prev => {
         const seen = new Set(prev.map(row => row.seq));
         return [...prev, ...data.items.filter(row => !seen.has(row.seq))];
@@ -94,10 +116,15 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
       setTotalMatched(data.totalMatched);
       setChain(data.chain);
     } catch (failure) {
+      if (id !== reqSeq.current || controller.signal.aborted) return;
       if (failure instanceof ApiError && failure.status === 401) onExpired();
       setError(errorText(failure));
     } finally {
-      setLoadingMore(false);
+      if (id === reqSeq.current) {
+        if (abortRef.current === controller) abortRef.current = null;
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
     }
   };
 
@@ -306,7 +333,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
 
       <div className="audit-pager">
         <span className="muted">共 {totalMatched} 条匹配，当前显示 {items.length} 条；仅页面会话可访问（只读令牌 403）。</span>
-        {nextBefore !== null ? <button type="button" className="button secondary" disabled={loadingMore} onClick={() => void loadOlder()}>
+        {nextBefore !== null ? <button type="button" className="button secondary" disabled={loading || loadingMore} onClick={() => void loadOlder()}>
           {loadingMore ? '加载中…' : '加载更早记录'}
         </button> : null}
       </div>

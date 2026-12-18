@@ -17,8 +17,8 @@
    - 登录密码、2FA 验证码与高危二次校验失败计数及退避锁定持久化至独立库 `<dataDir>/security-audit.sqlite`（`login_throttle` 表），服务重启后不丢失未到期的锁定状态。
    - 保留既有按来源 IP（IPv6 归并 `/64`，IPv4-mapped 归并 IPv4）与全局退避语义，以及 `access-url` 立即解除锁定能力。
 3. **高危写操作后端分级二次校验与前端全局弹窗闭环（Step-Up）**：
-   - 开启 2FA 后，后端对高危写接口（开实盘/确认实盘下单、调杠杆、人工强平、急停、修改跨策略 L205 保证金配额 `POST /api/risk/l205/quotas`、钱包/私钥与交易所凭据导入及移除、授权/部署金库、关闭 2FA/重置恢复码、修改备用告警通道）强制校验请求头 `x-pa-stepup-token`（含版本化写入口 `/api/trade-requests/v1/write/*` 规范化拦截）。
-   - 该令牌通过 `POST /api/security/step-up` 验证一次 TOTP 码 / 恢复码或当前登录密码签发，有效期 5 分钟，严格绑定当前登录会话并在登出/关闭 2FA 时吊销；关闭 2FA 与重置恢复码要求由 TOTP 或恢复码签发的二次校验令牌。
+   - 开启 2FA 后，后端对高危写接口（开实盘/确认实盘下单含 `/api/exdiv-arb/auto-rules` 与 `/api/exdiv-arb/koru-rebalance/config`、调杠杆、人工强平、急停、修改跨策略 L205 保证金配额 `POST /api/risk/l205/quotas`、钱包/私钥/RPC 与交易所凭据导入及移除含 `/api/varlighter/live/keys*`、`/api/apyx/{flash-loop,exec}/wallet/rpc`、`/api/mev/setup/rpc`、授权/部署金库、关闭 2FA/重置恢复码、已激活二次校验时的 `/api/security/totp/{setup,confirm}` 与 `/api/security/settings`、修改备用告警通道）强制校验请求头 `x-pa-stepup-token`（含版本化写入口 `/api/trade-requests/v1/write/*` 规范化拦截）。
+   - 该令牌通过 `POST /api/security/step-up` 验证一次 TOTP 码 / 恢复码或当前登录密码签发，有效期 5 分钟，严格绑定当前登录会话并在登出、确认绑定 2FA 或关闭 2FA 时吊销；关闭 2FA 与重置恢复码要求由 TOTP 或恢复码签发的二次校验令牌。
    - 前端提供全局零存储内存令牌客户端与按需懒加载验证弹窗（`web/src/step-up-client.ts`、`web/src/StepUpModal.tsx`、`web/src/step-up-modal.css`）：`web/src/api.ts` 对非 GET `/api/` 写请求自动附带内存有效令牌；命中 `403 step_up_required` 时单飞唤起全局弹窗（并发请求仅弹一窗），验证成功后严格保留完全相同的 `method`/`body`/`requestId`/`headers`/`signal` 自动原号重放（单次调用最多重放 1 次，遵守 L229 幂等红线）；用户取消时抛出不带 HTTP 状态码的 `StepUpCancelledError` 保留原 `requestId` 且不重发；遇 `totp_file_invalid` 或空 `methods` 等 fail-closed 响应直接报错，绝不循环弹窗；收到 `401`、登出或关闭/重置 2FA 时立即清空内存令牌。
    - 未开启 2FA 时默认平滑放行；可在设置页勾选「未开启 2FA 时也要求登录密码二次校验」（需已配置登录密码，防止无密码环境自锁）。
 4. **不可篡改操作审计流水与「操作审计」页（`#/audit`）**：
@@ -110,8 +110,8 @@ entry_hash = SHA-256(JSON.stringify([
 | 方法与路径 | 说明 | 写校验 |
 | --- | --- | --- |
 | `GET /api/security/status` | 2FA、二次校验策略、持久限速、审计链头与密钥轮换总览 | 会话 |
-| `POST /api/security/totp/setup` | 生成 10 分钟有效的待绑定 TOTP 密钥与 `otpauth://` URI（仅内存） | `x-pa-executor: 1` |
-| `POST /api/security/totp/confirm` | 校验首个 6 位 TOTP 码、落盘 `totp.json` 并一次性返回 8 个恢复码 | `x-pa-executor: 1` |
+| `POST /api/security/totp/setup` | 生成 10 分钟有效的待绑定 TOTP 密钥与 `otpauth://` URI（仅内存） | `x-pa-executor: 1`（已激活二次校验时须带 `x-pa-stepup-token`） |
+| `POST /api/security/totp/confirm` | 校验首个 6 位 TOTP 码、落盘 `totp.json`、吊销旧 Step-Up 令牌并一次性返回 8 个恢复码 | `x-pa-executor: 1`（已激活二次校验时须带 `x-pa-stepup-token`） |
 | `POST /api/security/totp/disable` | 关闭 2FA 并删除 `totp.json` | `x-pa-executor: 1` + TOTP/恢复码 `x-pa-stepup-token` |
 | `POST /api/security/totp/regenerate-recovery` | 重置 8 个一次性恢复码 | `x-pa-executor: 1` + TOTP/恢复码 `x-pa-stepup-token` |
 | `POST /api/security/step-up` | 校验 TOTP/恢复码或登录密码，签发 5 分钟会话绑定令牌 | `x-pa-executor: 1` + 持久化限速 |

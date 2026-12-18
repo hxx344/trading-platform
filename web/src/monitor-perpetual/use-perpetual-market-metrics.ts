@@ -25,17 +25,16 @@ export function usePerpetualMarketMetrics(pairs: FundingHistoryPairRequest[], ac
       load: async (requested, signal) => {
         try {
           const result = await api<PerpetualMarketMetricsReport>(PERPETUAL_METRICS_PATH, { body: { pairs: requested }, signal, timeoutMs: 12_000 });
-          setReason('');
+          if (!signal.aborted) setReason('');
           return result;
         } catch (cause) {
-          // 401 keeps the feed's bounded 60 s retry: the panel stays mounted behind the login notice and resumes by itself
-          // once the session is back. A timeout or network failure has no service reason, so an older one is dropped.
-          if (cause instanceof ApiError && cause.status === 401) expired.current();
-          setReason(cause instanceof ApiError && cause.status && cause.status !== 401 ? cause.message : '');
+          // 401 clears cached legs and keeps the feed instance's bounded 60 s retry: the panel stays mounted behind
+          // the login notice and resumes once the session is back. A timeout or network failure drops any older reason.
+          if (!signal.aborted) setReason(cause instanceof ApiError && cause.status && cause.status !== 401 ? cause.message : '');
           throw cause;
         }
       },
-      onData: setReport, onError: setError, onLoading: setLoading,
+      onData: setReport, onError: setError, onLoading: setLoading, onExpired: () => expired.current(),
     });
     controls.current = feed;
     return () => { feed.stop(); controls.current = null; };

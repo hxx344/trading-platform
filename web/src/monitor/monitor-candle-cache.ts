@@ -1,6 +1,6 @@
 import { candleKnown, mergeCandleBlocks, type CandleBlockCache } from '../../../src/candle-blocks.ts';
 import { MONITOR_CANDLE_BLOCK_MS, monitorCandleField, type MonitorCandleMarket, type MonitorCandleUpdate } from '../../../src/monitor/candle-window.ts';
-import { api, ApiError } from '../api.ts';
+import { api } from '../api.ts';
 import { readAccessDenied } from '../live-resource.ts';
 import { ranges } from './monitor-history.ts';
 
@@ -17,7 +17,7 @@ type Store = {
   put(key: string, value: SavedMonitorCandles): void;
   remove(key: string): void;
 };
-export const candleReadDenied = (error: unknown) => error instanceof ApiError && readAccessDenied(error);
+export const candleReadDenied = (error: unknown) => readAccessDenied(error);
 const coversCandleDays = (history: History, days: number | null) => history.windowDays === null || (days !== null && history.windowDays >= days);
 
 /** During expansion the chart, indicator and statistics must all keep the same previously covered range. */
@@ -40,7 +40,7 @@ export function createMonitorCandleReader<T extends History>(market: MonitorCand
   let restoring: Promise<T | undefined> | undefined;
   let generation = 0;
   let confirmation: { saved: SavedMonitorCandles; at: number; due: number } | undefined;
-  function clear() { generation++; confirmation = undefined; store.remove(market); }
+  function clear() { generation++; restoring = undefined; confirmation = undefined; store.remove(market); }
   function view(saved: SavedMonitorCandles) {
     const existing = views.get(saved);
     if (existing) return existing;
@@ -53,11 +53,15 @@ export function createMonitorCandleReader<T extends History>(market: MonitorCand
     return result;
   }
   function restore() {
-    if (!restoring) restoring = (async () => {
-      const saved = store.peek(market) ?? await store.load(market);
-      if (!saved) return undefined;
-      try { return view(saved); } catch { store.remove(market); return undefined; }
-    })().finally(() => { restoring = undefined; });
+    if (!restoring) {
+      const reading = generation;
+      const flight = (async () => {
+        const saved = store.peek(market) ?? await store.load(market);
+        if (!saved || reading !== generation) return undefined;
+        try { return view(saved); } catch { store.remove(market); return undefined; }
+      })().finally(() => { if (restoring === flight) restoring = undefined; });
+      restoring = flight;
+    }
     return restoring;
   }
   return {
@@ -89,9 +93,10 @@ export function createMonitorCandleReader<T extends History>(market: MonitorCand
       let raw: unknown;
       try { raw = await load(`${path}?${query}`, signal); }
       catch (error) {
-        if (reading === generation && !signal.aborted) {
+        if (!signal.aborted && candleReadDenied(error)) {
+          clear();
+        } else if (reading === generation && !signal.aborted) {
           confirmation = undefined;
-          if (candleReadDenied(error)) clear();
         }
         throw error;
       }

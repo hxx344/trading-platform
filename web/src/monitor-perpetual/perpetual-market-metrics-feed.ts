@@ -1,10 +1,16 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-market-metrics-feed.ts（提交 c84ba27）。改动：市场指标类型指向 src/vendor 的副本。
 import { PERPETUAL_MARKET_METRICS_REFRESH_MS, type PerpetualMarketMetric, type PerpetualMarketMetricsLeg, type PerpetualMarketMetricsReport } from "../../../src/vendor/perpetual-market-metrics.ts";
-import { createPerpetualContractDataCache, perpetualContractRequestKey, startPerpetualContractDataFeed, type PerpetualContractFeedOptions } from "./perpetual-contract-data-feed.ts";
+import { clearPerpetualContractDataCache, createPerpetualContractDataCache, perpetualContractRequestKey, startPerpetualContractDataFeed, type PerpetualContractFeedOptions } from "./perpetual-contract-data-feed.ts";
+import { READ_SESSION_EXPIRED } from '../shared/read-cache-events.ts';
 
 export const marketMetricsRequestKey = perpetualContractRequestKey;
 export const createPerpetualMarketMetricsCache = () => createPerpetualContractDataCache<PerpetualMarketMetricsLeg>();
 let browserCache: ReturnType<typeof createPerpetualMarketMetricsCache> | undefined;
+export function clearPerpetualMarketMetricsCache() {
+  if (browserCache) clearPerpetualContractDataCache(browserCache);
+}
+(globalThis as { addEventListener?: (type: string, listener: () => void) => void })
+  .addEventListener?.(READ_SESSION_EXPIRED, clearPerpetualMarketMetricsCache);
 function defaultCache() {
   if (typeof window === "undefined") return createPerpetualMarketMetricsCache();
   return browserCache ??= createPerpetualMarketMetricsCache();
@@ -49,5 +55,6 @@ export function startPerpetualMarketMetricsFeed(options: PerpetualContractFeedOp
     refreshAfter: leg => leg.status === "pending" ? 3_000 : PERPETUAL_MARKET_METRICS_REFRESH_MS,
     missingMessage: "市场指标接口未返回该合约",
     failureMessage: "成交额与持仓量暂时无法更新，保留上次数值，稍后自动重试。",
+    deniedMessage: "当前无法读取成交额与持仓量。",
   });
 }

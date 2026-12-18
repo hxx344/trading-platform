@@ -22,6 +22,8 @@ const MAX_SESSION_IPS = 256;
 const DYNAMIC_CREDENTIAL_FILES: readonly { file: string; id: string; kind: 'api_key' | 'hot_wallet'; label: string }[] = [
   { file: 'apyx-wallet.json', id: 'wallet:apyx:cow', kind: 'hot_wallet', label: 'Apyx CoW 执行热钱包' },
   { file: 'apyx-flash-loop-wallet.json', id: 'wallet:apyx:flash-loop', kind: 'hot_wallet', label: 'Apyx 循环贷 Operator 热钱包' },
+  { file: 'mev-wallet.json', id: 'wallet:mev:page', kind: 'hot_wallet', label: 'MEV 页面托管热钱包' },
+  { file: 'crossex-koru-credentials.json', id: 'file:crossex-koru-credentials.json', kind: 'api_key', label: 'CrossEx 专户 Gate API Key' },
   { file: 'okx-account.json', id: 'file:okx-account.json', kind: 'api_key', label: '原生跨所 OKX API Key' },
   { file: 'gate-account.json', id: 'file:gate-account.json', kind: 'api_key', label: '原生跨所 Gate API Key' },
   { file: 'bitget-account.json', id: 'file:bitget-account.json', kind: 'api_key', label: '原生跨所 Bitget API Key' },
@@ -30,7 +32,8 @@ const DYNAMIC_CREDENTIAL_FILES: readonly { file: string; id: string; kind: 'api_
   { file: 'hl-xyz-account.json', id: 'file:hl-xyz-account.json', kind: 'hot_wallet', label: 'Hyperliquid XYZ Agent 签名钱包' },
   { file: 'lighter-account.json', id: 'file:lighter-account.json', kind: 'api_key', label: 'Lighter 主网交易凭据' },
   { file: 'rh-lighter-account.json', id: 'file:rh-lighter-account.json', kind: 'api_key', label: 'Lighter RH 交易凭据' },
-  { file: 'exdiv-arb-accounts.json', id: 'file:exdiv-arb-accounts.json', kind: 'api_key', label: '除息套利动态交易所凭据' },
+  { file: 'exdiv-binance-account.json', id: 'file:exdiv-binance-account.json', kind: 'api_key', label: '除息套利独立 Binance API Key' },
+  { file: 'exdiv-hl-account.json', id: 'file:exdiv-hl-account.json', kind: 'hot_wallet', label: '除息套利 Hyperliquid XYZ Agent 签名钱包' },
 ];
 
 function safeMtimeMs(filePath: string | undefined, fallback: number): number {

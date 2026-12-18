@@ -399,13 +399,33 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
     const wallet = parseGateNum(data.total);
     const upnl = parseGateNum(data.unrealised_pnl);
     const crossBal = parseGateNum(data.cross_margin_balance);
-    const equity = crossBal ?? (wallet !== null && upnl !== null ? wallet + upnl : wallet);
+    // 经典逐仓仓位下 cross_margin_balance / cross_initial_margin / cross_maintenance_margin 可返回 "0"，
+    // 总权益须优先 wallet+upnl，保证金占用与维持保证金不得被 "0" 短路遮蔽（L228）。
+    const walletEquity = wallet !== null && upnl !== null ? wallet + upnl : wallet;
+    const equity = walletEquity ?? crossBal;
     const available = parseGateNum(data.available);
     const posMargin = parseGateNum(data.position_margin);
     const orderMargin = parseGateNum(data.order_margin);
     const crossInit = parseGateNum(data.cross_initial_margin);
-    const initialMargin = crossInit ?? (posMargin !== null && orderMargin !== null ? posMargin + orderMargin : posMargin ?? orderMargin);
-    const maintMargin = parseGateNum(data.cross_maintenance_margin ?? data.maintenance_margin);
+    const posOrderMargin = posMargin !== null && orderMargin !== null
+      ? posMargin + orderMargin
+      : posMargin ?? orderMargin;
+    const initialMargin = crossInit !== null && posOrderMargin !== null
+      ? Math.max(crossInit, posOrderMargin)
+      : crossInit ?? posOrderMargin;
+    const crossMaint = parseGateNum(data.cross_maintenance_margin);
+    const rawMaint = parseGateNum(data.maintenance_margin);
+    let maintMargin: number | null;
+    if (crossMaint !== null && rawMaint !== null) {
+      maintMargin = Math.max(crossMaint, rawMaint);
+    } else if (rawMaint !== null) {
+      maintMargin = rawMaint;
+    } else if (crossMaint !== null) {
+      const isolatedOnly = crossMaint === 0 && (crossInit ?? 0) <= 0 && (posOrderMargin ?? 0) > 0;
+      maintMargin = isolatedOnly ? null : crossMaint;
+    } else {
+      maintMargin = null;
+    }
     let marginUsagePct = computeGateRiskPct(initialMargin, equity, null);
     if (marginUsagePct === null && equity !== null && equity > 0 && available !== null) {
       marginUsagePct = round2(Math.min(999.99, Math.max(0, ((equity - available) / equity) * 100)));
@@ -562,6 +582,36 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
     };
   }
 
+  function promoteCrossExLiveRecovery(
+    slot: SlotState,
+    candidates: readonly GateMarginCandidate[],
+    liveItem: GateMarginCacheItem,
+  ): void {
+    if (!slot.permissionDenied && !slot.notOpened) return;
+    const crossCandidate = candidates.find(c => c.sourceId === 'crossex');
+    if (crossCandidate) slot.activeRevision = crossCandidate.revision;
+    slot.data = {
+      source: liveItem.source,
+      reuseSource: liveItem.reuseSource ?? 'crossex',
+      equityUsd: liveItem.equityUsd,
+      availableUsd: liveItem.availableUsd,
+      initialMarginUsd: liveItem.initialMarginUsd,
+      maintMarginUsd: liveItem.maintMarginUsd,
+      marginUsagePct: liveItem.marginUsagePct,
+      maintMarginRatePct: liveItem.maintMarginRatePct,
+      accountMode: liveItem.accountMode,
+      uidMasked: liveItem.uidMasked,
+      uidHash: liveItem.uidHash,
+    };
+    slot.updatedAt = liveItem.updatedAt;
+    slot.error = null;
+    slot.permissionDenied = false;
+    slot.notOpened = false;
+    slot.notOpenedUntil = 0;
+    slot.consecutiveFailures = 0;
+    slot.nextDueAt = liveItem.updatedAt !== null ? liveItem.updatedAt + pollMs : 0;
+  }
+
   function reconcileSlotRevision(slot: SlotState, candidates: readonly GateMarginCandidate[]): void {
     if (candidates.length === 0) {
       clearSlot(slot);
@@ -595,6 +645,7 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
         const liveCanSkip = liveItem && liveItem.updatedAt !== null && at - liveItem.updatedAt < CROSSEX_LIVE_SKIP_MS
           && (!slot.permissionDenied || (slot.updatedAt !== null && liveItem.updatedAt > slot.updatedAt));
         if (liveCanSkip) {
+          promoteCrossExLiveRecovery(slot, candidates, liveItem);
           slot.nextDueAt = liveItem.updatedAt! + pollMs;
           return;
         }
@@ -615,6 +666,7 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
 
       for (const cred of candidates) {
         if (!isCurrentEpoch()) return;
+        const startedAt = now();
         try {
           if (slotKey === 'gate') {
             const data = await fetchGateRegular(cred, requestSignals, () => isCurrentEpoch() && resolveCandidates(consumerId).some(c => c.revision === cred.revision));
@@ -625,16 +677,16 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
               reconcileSlotRevision(slot, currentCandidates);
               return;
             }
-            const doneAt = now();
             slot.activeRevision = cred.revision;
             slot.data = data;
-            slot.updatedAt = doneAt;
+            // L049: 源时间以采样起点为准，不以完成时间虚增新鲜度
+            slot.updatedAt = startedAt;
             slot.error = null;
             slot.permissionDenied = false;
             slot.notOpened = false;
             slot.notOpenedUntil = 0;
             slot.consecutiveFailures = 0;
-            slot.nextDueAt = doneAt + pollMs;
+            slot.nextDueAt = startedAt + pollMs;
             return;
           }
 
@@ -645,7 +697,6 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
             reconcileSlotRevision(slot, currentCandidates);
             return;
           }
-          const doneAt = now();
           if (res.kind === 'not_opened') {
             sawNotOpened = cred;
             notOpenedRevisions.add(cred.revision);
@@ -653,13 +704,14 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
           }
           slot.activeRevision = cred.revision;
           slot.data = res.data;
-          slot.updatedAt = doneAt;
+          // L049: 源时间以采样起点为准，不以完成时间虚增新鲜度
+          slot.updatedAt = startedAt;
           slot.error = null;
           slot.permissionDenied = false;
           slot.notOpened = false;
           slot.notOpenedUntil = 0;
           slot.consecutiveFailures = 0;
-          slot.nextDueAt = doneAt + pollMs;
+          slot.nextDueAt = startedAt + pollMs;
           return;
         } catch (error) {
           if (!isCurrentEpoch()) return;
@@ -681,7 +733,8 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
       reconcileSlotRevision(slot, latestCandidates);
       if (latestCandidates.length === 0) return;
 
-      if (sawNotOpened && !lastTransient) {
+      // L209/L228: 若任一候选（如主源 crossex）返回明确 401/403 拒权，不得被备选源未开通 404 吞成 10 分钟隐卡
+      if (sawNotOpened && !lastDenied && !lastTransient) {
         if (!latestCandidates.some(c => c.revision === sawNotOpened.revision)) return;
         slot.activeRevision = sawNotOpened.revision;
         slot.data = null;
@@ -830,6 +883,7 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
             : (slot.updatedAt === null || liveItem.updatedAt >= slot.updatedAt)),
         );
         if (liveItem && liveCanOverride) {
+          promoteCrossExLiveRecovery(slot, candidates, liveItem);
           items.push(liveItem);
           continue;
         }

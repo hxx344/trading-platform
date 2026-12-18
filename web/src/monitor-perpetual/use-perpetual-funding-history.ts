@@ -24,15 +24,14 @@ export function usePerpetualFundingHistory(pairs: FundingHistoryPairRequest[], a
       load: async (requested, signal) => {
         try {
           const result = await api<PerpetualFundingHistoryReport>(PERPETUAL_FUNDING_HISTORY_PATH, { body: { pairs: requested }, signal, timeoutMs: 12_000 });
-          setReason('');
+          if (!signal.aborted) setReason('');
           return result;
         } catch (cause) {
-          if (cause instanceof ApiError && cause.status === 401) expired.current();
-          setReason(cause instanceof ApiError && cause.status && cause.status !== 401 ? cause.message : '');
+          if (!signal.aborted) setReason(cause instanceof ApiError && cause.status && cause.status !== 401 ? cause.message : '');
           throw cause;
         }
       },
-      onData: setReport, onError: setError, onLoading: setLoading,
+      onData: setReport, onError: setError, onLoading: setLoading, onExpired: () => expired.current(),
     });
     controls.current = feed;
     return () => { feed.stop(); controls.current = null; };

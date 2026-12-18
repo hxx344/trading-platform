@@ -91,7 +91,7 @@ export function createExchangeReader({ gate, fundingGuard, oilQuote, hynixQuote,
   const stopping = new AbortController();
   const binanceFunding = fundingGuard ?? createBinanceFundingGuard({ now });
   const cache = new Map<string, { value: unknown; until: number; retainUntil: number; at: number; scope: string }>();
-  const pending = new Map<string, { done: Promise<unknown>; scope: string }>();
+  const pending = new Map<string, { done: Promise<unknown>; scope: string; startedAt: number }>();
 
   function pruneCache(at: number): void {
     if (cache.size <= 32) return;
@@ -117,20 +117,22 @@ export function createExchangeReader({ gate, fundingGuard, oilQuote, hynixQuote,
     return response.json();
   }
   /** One value per key for `ttl`; concurrent callers share the request in flight; a failure is not kept. */
-  function shared<T>(key: string, ttl: number, load: () => Promise<T>, scope = '', retainMs = ttl): Promise<T> {
+  function shared<T>(key: string, ttl: number, load: (startedAt: number) => Promise<T>, scope = '', retainMs = ttl): Promise<T> {
+    const time = now();
     const previous = cache.get(key);
-    if (previous?.scope === scope && now() >= previous.at && now() < previous.until) return Promise.resolve(previous.value as T);
+    if (previous?.scope === scope && time >= previous.at && time < previous.until) return Promise.resolve(previous.value as T);
     const busy = pending.get(key);
-    if (busy?.scope === scope) return busy.done as Promise<T>;
-    const operation = Promise.resolve().then(load).then(value => {
+    // L049: 仅当在途请求的发起时刻未超过 ttl 时才合并复用，防止慢请求复供超龄响应
+    if (busy?.scope === scope && time >= busy.startedAt && time - busy.startedAt < ttl) return busy.done as Promise<T>;
+    const startedAt = time;
+    const operation = Promise.resolve().then(() => load(startedAt)).then(value => {
       if (pending.get(key)?.done === operation && !stopping.signal.aborted) {
-        const at = now();
-        cache.set(key, { value, until: at + ttl, retainUntil: at + Math.max(ttl, retainMs), at, scope });
-        pruneCache(at);
+        cache.set(key, { value, until: startedAt + ttl, retainUntil: startedAt + Math.max(ttl, retainMs), at: startedAt, scope });
+        pruneCache(now());
       }
       return value;
     }).finally(() => { if (pending.get(key)?.done === operation) pending.delete(key); });
-    pending.set(key, { done: operation, scope });
+    pending.set(key, { done: operation, scope, startedAt });
     return operation;
   }
   /** Catalogs: an expired one refreshes in the background, and is used meanwhile while no older than CATALOG_RETAIN_MS. */
@@ -142,9 +144,9 @@ export function createExchangeReader({ gate, fundingGuard, oilQuote, hynixQuote,
   }
   const optional = <T>(read: Promise<T>): Promise<T | null> => read.catch(() => null);
 
-  const hyperliquidContexts = () => common ? common.xyzContexts(EXCHANGE_RESULT_TTL_MS) : shared('hyperliquid/xyz', EXCHANGE_RESULT_TTL_MS, async () => ({
+  const hyperliquidContexts = () => common ? common.xyzContexts(EXCHANGE_RESULT_TTL_MS) : shared('hyperliquid/xyz', EXCHANGE_RESULT_TTL_MS, async startedAt => ({
     reply: await request(HYPERLIQUID, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'metaAndAssetCtxs', dex: 'xyz' }) }),
-    receivedAt: now(),
+    receivedAt: startedAt,
   }));
 
   // ---- Variational (oil) ----

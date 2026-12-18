@@ -324,9 +324,161 @@ export function normalizeSymbolBase(raw: string): string {
 
 const ASSET_STALE_MS = 2 * 3_600_000;
 const PORTFOLIO_STALE_MS = 90_000;
+const CROSSEX_PRICE_FRESH_MS = 30 * 60_000;
 const DEX_OVERVIEW_TIMEOUT_MS = 1_500;
 const UNHEDGED_WARN_USD = 25_000;
 const UNHEDGED_DANGER_USD = 100_000;
+
+function isFreshTimestamp(ts: number | null, now: number, maxAgeMs: number): boolean {
+  return ts !== null && ts <= now + 60_000 && now - ts <= maxAgeMs;
+}
+
+function resolveCrossExPrices(
+  raw: JsonObj,
+  job: JsonObj | null,
+  cachedAssetPositions: unknown,
+  now: number,
+): {
+  byVenue: Partial<Record<'GATE' | 'BINANCE' | 'OKX', number>>;
+  notionalByVenue: Partial<Record<'GATE' | 'BINANCE' | 'OKX', number>>;
+  fallback: number | null;
+} {
+  const byVenue: Partial<Record<'GATE' | 'BINANCE' | 'OKX', number>> = {};
+  const notionalByVenue: Partial<Record<'GATE' | 'BINANCE' | 'OKX', number>> = {};
+  let fallback: number | null = null;
+  let fallbackAt = -Infinity;
+  const recordVenue = (venue: 'GATE' | 'BINANCE' | 'OKX', px: number | null, at: number) => {
+    if (px === null || px <= 0 || !Number.isFinite(px)) return;
+    if (byVenue[venue] === undefined) byVenue[venue] = px;
+    if (at >= fallbackAt) {
+      fallback = px;
+      fallbackAt = at;
+    }
+  };
+
+  // 1. 账户持仓详情（带新鲜 account.at）
+  const account = isObj(raw.account) ? raw.account : null;
+  const accountAt = account ? numOrNull(account.at) : null;
+  if (account && isFreshTimestamp(accountAt, now, CROSSEX_PRICE_FRESH_MS)) {
+    const details = isObj(account.positionDetails) ? account.positionDetails : null;
+    if (details) {
+      for (const venue of ['GATE', 'BINANCE', 'OKX'] as const) {
+        const d = isObj(details[venue]) ? details[venue] : null;
+        if (!d) continue;
+        const notional = numOrNull(d.notional);
+        if (notional !== null && Math.abs(notional) > 0) notionalByVenue[venue] = Math.abs(notional);
+        const mark = numOrNull(d.markPrice) ?? numOrNull(d.entryPrice);
+        if (mark !== null && mark > 0) recordVenue(venue, mark, accountAt!);
+      }
+    }
+  }
+
+  // 2. 盘口行情（若快照携带 market）
+  const market = isObj(raw.market) ? raw.market : null;
+  if (market) {
+    for (const qRaw of [market.gate, market.short]) {
+      if (!isObj(qRaw)) continue;
+      const vRaw = strOrNull(qRaw.venue)?.toUpperCase();
+      const venue = vRaw === 'GATE' || vRaw === 'BINANCE' || vRaw === 'OKX' ? vRaw : null;
+      const mark = numOrNull(qRaw.mark);
+      const markAt = numOrNull(qRaw.markAt) ?? numOrNull(qRaw.at);
+      if (venue && mark !== null && mark > 0 && isFreshTimestamp(markAt, now, CROSSEX_PRICE_FRESH_MS)) {
+        recordVenue(venue, mark, markAt!);
+        continue;
+      }
+      const qAt = numOrNull(qRaw.at);
+      const bid = numOrNull(qRaw.bid);
+      const ask = numOrNull(qRaw.ask);
+      const mid = bid !== null && ask !== null && bid > 0 && ask > 0
+        ? (bid + ask) / 2
+        : (bid !== null && bid > 0 ? bid : (ask !== null && ask > 0 ? ask : null));
+      if (venue && mid !== null && isFreshTimestamp(qAt, now, CROSSEX_PRICE_FRESH_MS)) {
+        recordVenue(venue, mid, qAt!);
+      }
+    }
+  }
+
+  // 3. 任务近期订单 / 对冲均价 / 挂单参考价（均受新鲜度窗约束）
+  if (job) {
+    const lastOrders = Array.isArray(job.lastOrders) ? job.lastOrders.filter(isObj) : [];
+    const sortedOrders = [...lastOrders].sort((a, b) => (numOrNull(b.at) ?? 0) - (numOrNull(a.at) ?? 0));
+    for (const ord of sortedOrders) {
+      const ordAt = numOrNull(ord.at);
+      if (!isFreshTimestamp(ordAt, now, CROSSEX_PRICE_FRESH_MS)) continue;
+      const px = numOrNull(ord.average) ?? numOrNull(ord.price);
+      if (px === null || px <= 0) continue;
+      const vRaw = strOrNull(ord.venue)?.toUpperCase();
+      if (vRaw === 'GATE' || vRaw === 'BINANCE' || vRaw === 'OKX') {
+        recordVenue(vRaw, px, ordAt!);
+      } else if (ordAt! >= fallbackAt) {
+        fallback = px;
+        fallbackAt = ordAt!;
+      }
+    }
+    const pendingHedge = isObj(job.pendingHedge) ? job.pendingHedge : null;
+    if (pendingHedge) {
+      const startedAt = numOrNull(pendingHedge.startedAt);
+      const avg = numOrNull(pendingHedge.gateAvgPrice);
+      if (avg !== null && avg > 0 && isFreshTimestamp(startedAt, now, CROSSEX_PRICE_FRESH_MS)) {
+        recordVenue('GATE', avg, startedAt!);
+      }
+    }
+    const jobUpdatedAt = numOrNull(job.updatedAt);
+    if (isFreshTimestamp(jobUpdatedAt, now, CROSSEX_PRICE_FRESH_MS)) {
+      for (const intent of [job.pending, job.ioc]) {
+        if (!isObj(intent)) continue;
+        const px = numOrNull(intent.price);
+        const vRaw = strOrNull(intent.venue)?.toUpperCase();
+        if (px !== null && px > 0 && (vRaw === 'GATE' || vRaw === 'BINANCE' || vRaw === 'OKX')) {
+          recordVenue(vRaw, px, jobUpdatedAt!);
+        }
+      }
+    }
+  }
+
+  // 4. 直接透传参考价（若提供且未超期）
+  const directPx = numOrNull(raw.referencePrice) ?? numOrNull(raw.markPrice);
+  const directAt = numOrNull(raw.referencePriceAt) ?? numOrNull(raw.markPriceAt) ?? numOrNull(raw.now);
+  if (directPx !== null && directPx > 0 && isFreshTimestamp(directAt, now, CROSSEX_PRICE_FRESH_MS) && directAt! >= fallbackAt) {
+    fallback = directPx;
+    fallbackAt = directAt!;
+  }
+
+  // 5. 同平台 live 资产持仓缓存中的 KORU 参考价兜底（0 外网请求）
+  if (fallback === null && isObj(cachedAssetPositions) && Array.isArray(cachedAssetPositions.exchanges)) {
+    for (const ex of cachedAssetPositions.exchanges.filter(isObj)) {
+      const accounts = Array.isArray(ex.accounts) ? ex.accounts.filter(isObj) : [];
+      for (const acc of accounts) {
+        if (acc.configured !== true) continue;
+        const scopes = Array.isArray(acc.scopes) ? acc.scopes.filter(isObj) : [];
+        for (const sc of scopes) {
+          if (sc.status !== 'live') continue;
+          const positions = Array.isArray(sc.positions) ? sc.positions.filter(isObj) : [];
+          for (const p of positions) {
+            const sym = strOrNull(p.symbol) ?? strOrNull(p.instrumentId);
+            if (!sym || normalizeSymbolBase(sym) !== 'KORU') continue;
+            const mark = numOrNull(p.markPrice);
+            if (mark !== null && mark > 0) {
+              fallback = mark;
+              break;
+            }
+            const notional = numOrNull(p.notional);
+            const qty = numOrNull(p.size) ?? numOrNull(p.qty);
+            if (notional !== null && qty !== null && Math.abs(qty) > 1e-9 && Math.abs(notional) > 0) {
+              fallback = Math.abs(notional) / Math.abs(qty);
+              break;
+            }
+          }
+          if (fallback !== null) break;
+        }
+        if (fallback !== null) break;
+      }
+      if (fallback !== null) break;
+    }
+  }
+
+  return { byVenue, notionalByVenue, fallback };
+}
 
 function safeSync<T>(fn: (() => T) | undefined, onError?: (err: string) => void): T | null {
   if (!fn) return null;
@@ -1149,25 +1301,110 @@ export async function collectGlobalRiskOverview(
       const jobStatus = job ? (strOrNull(job.status) ?? 'idle') : 'idle';
       const ledgerBlocked = isObj(raw) && raw.ledgerBlocked === true;
       const pendingConflict = isObj(raw) && raw.pendingConflict === true;
+      const iocConflict = isObj(raw) && raw.iocConflict === true;
       const leverageBlocked = isObj(raw) && Boolean(strOrNull(raw.leverageBlocked));
-      const attention = (pendingConflict ? 1 : 0) + (leverageBlocked ? 1 : 0);
-      const pending = job && (jobStatus === 'running' || jobStatus === 'paused') ? 1 : 0;
+      const jobInReview = jobStatus === 'review';
+
+      const ownedObj = isObj(raw) && isObj(raw.owned) ? raw.owned : null;
+      const ownedLegs = (['GATE', 'BINANCE', 'OKX'] as const).map(venue => ({
+        venue,
+        venueKey: venue.toLowerCase(),
+        qty: ownedObj ? (numOrNull(ownedObj[venue]) ?? 0) : 0,
+      }));
+      const gateQty = ownedLegs[0]!.qty;
+      const bnQty = ownedLegs[1]!.qty;
+      const okxQty = ownedLegs[2]!.qty;
+      const nonZeroOwned = ownedLegs.filter(leg => Math.abs(leg.qty) > 1e-9);
+      const hasAnyOwned = nonZeroOwned.length > 0;
+      const hasResidualOwned = hasAnyOwned && (
+        gateQty < -1e-9
+        || bnQty > 1e-9
+        || okxQty > 1e-9
+        || (Math.abs(bnQty) > 1e-9 && Math.abs(okxQty) > 1e-9)
+        || Math.abs(gateQty + bnQty + okxQty) > 1e-9
+      );
+      const nonRunningResidual = jobStatus !== 'running' && hasResidualOwned;
+
+      const attention = (pendingConflict ? 1 : 0)
+        + (iocConflict ? 1 : 0)
+        + (leverageBlocked ? 1 : 0)
+        + (jobInReview ? 1 : 0)
+        + (nonRunningResidual ? 1 : 0);
+
+      const hasJobPending = Boolean(job && isObj(job.pending));
+      const hasJobIoc = Boolean(job && isObj(job.ioc));
+      const hasPendingHedge = Boolean(job && isObj(job.pendingHedge));
+      const hasPendingId = isObj(raw) && Boolean(strOrNull(raw.pendingId));
+      const hasIocId = isObj(raw) && Boolean(strOrNull(raw.iocId));
+      const hasPendingLeverage = isObj(raw) && isObj(raw.pendingLeverage);
+      const isWorking = isObj(raw) && (raw.working === true || raw.inBatch === true || raw.commanding === true);
+      const inFlightItems = (hasJobPending || hasPendingId ? 1 : 0)
+        + (hasJobIoc || hasIocId ? 1 : 0)
+        + (hasPendingHedge ? 1 : 0)
+        + (hasPendingLeverage ? 1 : 0);
+      const pending = inFlightItems > 0
+        ? inFlightItems
+        : (jobStatus === 'running' || jobStatus === 'paused' || isWorking ? 1 : 0);
+
+      if (err || ledgerBlocked) {
+        missingSources.push('CrossEx 跨所全仓');
+      }
+      if (isObj(raw) && hasAnyOwned) {
+        const prices = resolveCrossExPrices(raw, job, cachedAssetPositions, now);
+        let unpriced = false;
+        for (const leg of nonZeroOwned) {
+          const directNotional = prices.notionalByVenue[leg.venue];
+          const unitPx = prices.byVenue[leg.venue] ?? prices.fallback;
+          const notionalUsd = directNotional !== undefined
+            ? directNotional
+            : (unitPx !== null ? Math.abs(leg.qty) * unitPx : null);
+          if (notionalUsd === null || !Number.isFinite(notionalUsd) || notionalUsd < 0.01) {
+            unpriced = true;
+            continue;
+          }
+          const side: 'long' | 'short' = leg.qty > 0 ? 'long' : 'short';
+          // 使用独立的 gate-crossex:* 场所去重键，避免误去重用户独立 Binance / OKX 账户的 KORU 持仓
+          exposure.addLeg('KORU', side, notionalUsd, `crossex:${leg.venueKey}`, `gate-crossex:${leg.venueKey}`);
+        }
+        if (unpriced) missingSources.push('CrossEx 持仓参考价');
+      }
+
       const state: StrategyRunState = err || ledgerBlocked ? 'error'
         : attention > 0 ? 'attention'
           : jobStatus === 'running' ? 'running'
             : jobStatus === 'paused' ? 'paused'
               : 'idle';
+      const attentionParts = [
+        jobInReview ? '任务待人工核对' : null,
+        pendingConflict ? '挂单冲突' : null,
+        iocConflict ? '对冲冲突' : null,
+        leverageBlocked ? '杠杆待核' : null,
+        nonRunningResidual ? '存在残腿敞口' : null,
+      ].filter(Boolean);
       strategies.push({
         key: 'crossex',
         label: 'CrossEx 跨所全仓',
         href: '#/crossex',
         enabled: true,
         state,
-        level: state === 'error' || state === 'attention' ? 'danger' : state === 'paused' ? 'warn' : 'normal',
-        activeCount: jobStatus === 'running' ? 1 : 0,
+        level: state === 'error' || state === 'attention' ? 'danger'
+          : (state === 'paused' || (state !== 'running' && pending > 0) ? 'warn' : 'normal'),
+        activeCount: jobStatus === 'running' || hasAnyOwned ? 1 : 0,
         attentionCount: attention,
         pendingCount: pending,
-        summary: err ? `读取失败：${err}` : ledgerBlocked ? '账本阻塞，暂不可操作' : job ? `任务 ${jobStatus}（${numOrNull(job.done) ?? 0} 股）` : '空闲待命',
+        summary: err
+          ? `读取失败：${err}`
+          : ledgerBlocked
+            ? '账本阻塞，暂不可操作'
+            : attentionParts.length > 0
+              ? attentionParts.join(' · ')
+              : job
+                ? `任务 ${jobStatus}（${numOrNull(job.done) ?? 0} 股）`
+                : pending > 0
+                  ? '存在在途操作'
+                  : hasAnyOwned
+                    ? `已配对持仓（${Math.abs(gateQty)} 股）`
+                    : '空闲待命',
         canKillSwitch: true,
       });
     }
@@ -1262,8 +1499,9 @@ export async function collectGlobalRiskOverview(
         const avail = numOrNull(health.availableBalanceUsd);
         const imRaw = numOrNull(health.initialMarginRate);
         const mmRaw = numOrNull(health.maintenanceMarginRate);
-        const imPct = imRaw !== null ? round2(imRaw <= 2 ? imRaw * 100 : imRaw) : null;
-        const mmPct = mmRaw !== null ? round2(mmRaw <= 2 ? mmRaw * 100 : mmRaw) : null;
+        // Bybit UTA accountIMRate / accountMMRate 恒为小数比（如 2.05 = 205%），无条件乘 100 并封顶 999.99%（L228）
+        const imPct = imRaw !== null ? round2(Math.min(999.99, Math.max(0, imRaw * 100))) : null;
+        const mmPct = mmRaw !== null ? round2(Math.min(999.99, Math.max(0, mmRaw * 100))) : null;
         venueMargins.push({
           venue: 'bybit',
           source: 'options',

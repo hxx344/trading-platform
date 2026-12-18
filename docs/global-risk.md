@@ -181,8 +181,9 @@
    - 每次读取均核对源凭据版本/文件指纹；一旦源凭据被删除、轮换或复用开关切为 `off`，`snapshot()` 同步清空内存保证金缓存与模式探测缓存，绝不残留旧账户数据。
 3. **鉴权与权限拒绝（L209）**：
    - 遇 HTTP 401/403 或 `INVALID_KEY` / `INVALID_CREDENTIALS` / `INVALID_SIGNATURE` / `FORBIDDEN` / `IP_FORBIDDEN` / `ACCOUNT_LOCKED` 时，先在 `auto` 模式下自动尝试下一兼容候选源；若全部候选源均失败，立即将缓存中的全部数值字段清为 `null`，设置 `permissionDenied: true`、`level: 'danger'` 与明确中文诊断，并退避 120 秒。
-4. **未开通 CrossEx、限流与上游故障**：
-   - `gate-crossex` 返回 `CROSSEX_ACCOUNT_NOT_EXIST` 或 404 时静默标为未开通（不展示误报高危行）。
+4. **未开通 CrossEx、经典逐仓与上游故障**：
+   - `gate-crossex` 仅在所有候选均返回未开通（`CROSSEX_ACCOUNT_NOT_EXIST` / 404）且无鉴权拒绝、无瞬态故障时静默标为未开通；主源 401/403 不会被备源 404 吞成未开通，且采样 `updatedAt` 锚定请求发起时刻（L049）；CrossEx 活跃快照严格更新恢复时同步复位既有拒绝态。
+   - Gate 经典期货账户总权益优先采用 `total + unrealised_pnl`，初始/维持保证金保守取全仓与逐仓/委托保证金较大值，避免逐仓仓位下全仓零值掩盖高保证金占用；Bybit UTA `accountIMRate`/`accountMMRate` 恒按小数比无条件乘以 100 换算百分比。
    - HTTP 429 / 5xx / 网络超时保留上次同版本有效快照，超 90 秒标 `stale: true`（`warn`），并按 60 秒 → 120 秒退避。
 5. **非白名单绑定与风险确认拦截**：
    - 任意未知消费端、非法源或禁止的策略交易写复用均返回 `400 invalid_reuse_binding`；`asset:gate` 启用交易密钥只读缺少 `confirmTradeKeyRead: true` 返回 `400 confirm_required`；只读令牌访问 `/api/credential-reuse` 一律 `403 read_only`。

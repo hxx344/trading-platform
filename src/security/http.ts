@@ -130,6 +130,7 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
           const { code } = exactKeys(await request.readJson(), ['code']);
           if (typeof code !== 'string') return bad('totp_invalid_code', '请输入 6 位动态验证码');
           const result = await totp.confirmSetup(sid, code);
+          stepUp.revokeAll();
           return ok({ ...result, status: buildStatus(sid) });
         },
       },

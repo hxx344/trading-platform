@@ -29,7 +29,7 @@ export const HIGH_RISK_CATEGORIES: readonly { id: string; label: string }[] = [
   { id: 'risk_quota', label: '修改跨策略账户保证金配额（L205）' },
   { id: 'wallet_credential', label: '钱包、私钥或交易所凭据导入与移除' },
   { id: 'vault_deploy_approve', label: '金库授权与部署' },
-  { id: 'security_policy', label: '关闭 2FA、重置恢复码或修改二次校验策略' },
+  { id: 'security_policy', label: '绑定/关闭 2FA、重置恢复码或修改二次校验策略' },
   { id: 'alert_fallback', label: '修改或移除备用告警通道' },
 ];
 
@@ -45,6 +45,8 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/crossex/start',
   '/api/exdiv-arb/open',
   '/api/exdiv-arb/rebalance',
+  '/api/exdiv-arb/auto-rules',
+  '/api/exdiv-arb/koru-rebalance/config',
   '/api/options/tasks',
   '/api/options/auto-open',
   '/api/options/rfq/execute',
@@ -99,13 +101,18 @@ const EXACT_EMERGENCY_STOP = new Set<string>([
 
 const EXACT_WALLET_CREDENTIAL = new Set<string>([
   '/api/apyx/exec/wallet/setup',
+  '/api/apyx/exec/wallet/rpc',
   '/api/apyx/exec/wallet/rotate-operator',
   '/api/apyx/exec/wallet/reset',
   '/api/apyx/flash-loop/wallet/setup',
+  '/api/apyx/flash-loop/wallet/rpc',
   '/api/apyx/flash-loop/wallet/rotate-operator',
   '/api/apyx/flash-loop/wallet/reset',
   '/api/mev/setup',
+  '/api/mev/setup/rpc',
   '/api/mev/setup/reset',
+  '/api/varlighter/live/keys',
+  '/api/varlighter/live/keys/remove',
   '/api/crossex/setup',
   '/api/exdiv-arb/accounts/binance',
   '/api/exdiv-arb/accounts/binance/reset',
@@ -143,6 +150,14 @@ const EXACT_SECURITY_TOTP_PROTECTED = new Set<string>([
   '/api/security/totp/regenerate-recovery',
 ]);
 
+// 启用「未开 2FA 要求密码二次校验」后，绑定 2FA 同样须先通过登录密码 Step-Up，
+// 防止被劫持会话无密码绑定攻击者 2FA 并绕过全部高危操作二次校验；未启用任一策略时 isActive()===false 不阻塞首次绑定。
+const EXACT_SECURITY_POLICY = new Set<string>([
+  '/api/security/settings',
+  '/api/security/totp/setup',
+  '/api/security/totp/confirm',
+]);
+
 const EXACT_ALERT_FALLBACK = new Set<string>([
   '/api/feishu-alerts/fallback',
   '/api/feishu-alerts/fallback/remove',
@@ -157,8 +172,8 @@ const HIGH_RISK_RULES: readonly HighRiskRule[] = [
   },
   {
     id: 'security_policy',
-    label: '修改二次校验策略',
-    match: p => p === '/api/security/settings',
+    label: '修改二次校验策略或绑定 2FA',
+    match: p => EXACT_SECURITY_POLICY.has(p),
   },
   {
     id: 'alert_fallback',

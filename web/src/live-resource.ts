@@ -283,12 +283,32 @@ export function createResourceStore(env: ResourceEnvironment) {
     // 立即重新读取：之前发出的读取作废，结束后恢复轮询。
     refresh(key: string): Promise<void> {
       const entry = entries.get(key);
-      return entry ? start(key, entry) : Promise.resolve();
+      if (!entry) {
+        if (retained.delete(key)) releaseEnvironment();
+        return Promise.resolve();
+      }
+      return start(key, entry);
     },
     // 写操作返回的结果直接成为当前值；之前发出的读取作废，下一次轮询从现在起算。
     commit<T>(key: string, data: T) {
       const entry = entries.get(key);
-      if (!entry) return;
+      if (!entry) {
+        const saved = retained.get(key);
+        if (!saved) return;
+        if (saved.history) {
+          const now = env.now();
+          retained.set(key, {
+            ...saved,
+            snapshot: { data, error: null, status: 'ready', receivedAt: now, cached: true },
+            nextReadAt: -Infinity,
+            lastAttemptAt: now,
+          });
+        } else {
+          retained.delete(key);
+          releaseEnvironment();
+        }
+        return;
+      }
       cancel(entry);
       entry.reuseUntil = null;
       entry.stopped = false; entry.interrupted = false; entry.lastAttemptAt = env.now();

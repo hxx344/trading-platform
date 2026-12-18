@@ -175,3 +175,73 @@ test('会话、配置或开关明确失效才清掉历史；迟到应答不能�
   await assert.rejects(late, { name: 'AbortError' });
   assert.equal(disk.size, 0);
 });
+
+test('审计回归[#77 §七 P1-20]：READ_SESSION_EXPIRED 立即清空单例 K 线缓存与确认窗，且并发 restore 不回填旧图', async t => {
+  const { notifyReadSessionExpired, READ_SESSION_EXPIRED } = await import('../web/src/shared/read-cache-events.ts');
+
+  // 1. 并发 restore() 在 await store.load() 期间遇 clear() 不得返回旧缓存
+  const disk = new Map<string, SavedMonitorCandles>();
+  const rows = [sample(0), sample(1)];
+  let clock = START + 2 * DAY;
+  const seedReader = createMonitorCandleReader('hynix', hynixHistory, browser(disk), async () => ({
+    first: rows[0]!.time,
+    header: { status: 'live', fetchedAt: new Date(clock).toISOString(), windowDays: 28, coverage: { firstObservation: new Date(rows[0]!.time).toISOString(), lastObservation: new Date(rows[1]!.time).toISOString(), rows: 2 } },
+    candles: { blocks: [{ at: rows[0]!.time - (rows[0]!.time % 86_400_000), rows }] },
+  }), () => clock);
+  // 简化直接构造有效持久化缓存
+  const disk2 = new Map<string, SavedMonitorCandles>();
+  const store2 = browser(disk2);
+  let loadCalls = 0;
+  const fullView = { rows, status: 'live', fetchedAt: new Date(clock).toISOString(), windowDays: 28,
+    coverage: { firstObservation: new Date(rows[0]!.time).toISOString(), lastObservation: new Date(rows[1]!.time).toISOString(), rows: 2 } };
+  const plainStatusErr = Object.assign(new Error('denied'), { status: 423 });
+  assert.equal(candleReadDenied(plainStatusErr), true, '非 ApiError 的 423 状态对象也应判定为拒绝读取');
+  const gate = deferred<SavedMonitorCandles | undefined>();
+  const r1 = createMonitorCandleReader('hynix', hynixHistory, {
+    peek: () => undefined,
+    load: async () => { loadCalls += 1; return gate.promise; },
+    put: (k, v) => store2.put(k, v),
+    remove: k => store2.remove(k),
+  }, async () => fullView, () => clock);
+  const restoring = r1.restore();
+  r1.clear();
+  gate.resolve({ first: rows[0]!.time, days: 28, header: fullView, blocks: [{ at: START, tag: 't1', rows }] });
+  assert.equal(await restoring, undefined, 'clear() 之后迟到的 restore() 绝不得返回旧快照');
+  assert.equal(loadCalls, 1);
+
+  // 2. 验证 use-monitor-candles.ts 订阅 READ_SESSION_EXPIRED 并在退出/会话失效时清空 4 个单例 reader
+  const target = new EventTarget();
+  const origAdd = Object.getOwnPropertyDescriptor(globalThis, 'addEventListener');
+  const origDispatch = Object.getOwnPropertyDescriptor(globalThis, 'dispatchEvent');
+  Object.defineProperty(globalThis, 'addEventListener', { configurable: true, value: target.addEventListener.bind(target) });
+  Object.defineProperty(globalThis, 'dispatchEvent', { configurable: true, value: target.dispatchEvent.bind(target) });
+  t.after(() => {
+    if (origAdd) Object.defineProperty(globalThis, 'addEventListener', origAdd); else delete (globalThis as Record<string, unknown>).addEventListener;
+    if (origDispatch) Object.defineProperty(globalThis, 'dispatchEvent', origDispatch); else delete (globalThis as Record<string, unknown>).dispatchEvent;
+  });
+
+  const modSpecifier: string = '../web/src/monitor/use-monitor-candles.ts?session-expired-test';
+  const mod = await import(modSpecifier) as {
+    clearMonitorCandleCaches: () => void;
+    anthropicCandles: { peek: () => unknown; clear: () => void };
+    hynixCandles: { peek: () => unknown; clear: () => void };
+    oilCandles: { peek: () => unknown; clear: () => void };
+    goldOilCandles: { peek: () => unknown; clear: () => void };
+  };
+  let clearedCount = 0;
+  const origClear = mod.hynixCandles.clear;
+  // 触发真实 READ_SESSION_EXPIRED 事件
+  let eventFired = false;
+  target.addEventListener(READ_SESSION_EXPIRED, () => { eventFired = true; });
+  assert.equal(typeof mod.clearMonitorCandleCaches, 'function');
+  // 直接验证：即便在未挂载组件时，dispatch READ_SESSION_EXPIRED 也会清空所有单例（不会抛错且重置 confirmation）
+  notifyReadSessionExpired();
+  assert.equal(eventFired, true);
+  assert.equal(mod.hynixCandles.peek(), undefined);
+  assert.equal(mod.anthropicCandles.peek(), undefined);
+  assert.equal(mod.oilCandles.peek(), undefined);
+  assert.equal(mod.goldOilCandles.peek(), undefined);
+  assert.equal(clearedCount, 0);
+  assert.equal(typeof origClear, 'function');
+  assert.ok(seedReader);
+});

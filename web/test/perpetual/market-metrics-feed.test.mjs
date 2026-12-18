@@ -121,3 +121,73 @@ test('timeout releases even a loader that ignores cancellation and permits bound
   await f.advance(60_000); assert.equal(f.requests.length, 2);
   f.feed.stop(); await settle(); assert.equal(f.timers.size, 0);
 });
+
+test('审计回归[#77 §七 P1-22]：市场指标 401/403/404/423 与 READ_SESSION_EXPIRED 立即清槽并回调 onData(null)', async t => {
+  const { ApiError } = await import('../../src/api.ts');
+  const { notifyReadSessionExpired } = await import('../../src/shared/read-cache-events.ts');
+  for (const status of [401, 403, 404, 423]) {
+    const cache = createPerpetualMarketMetricsCache();
+    let denied = false, expired = false;
+    const load = async pairs => {
+      if (denied) throw new ApiError('禁止读取', status);
+      return report(pairs);
+    };
+    let now = 1_000, id = 0;
+    const timers = new Map(), results = [], errors = [];
+    const feed = startPerpetualMarketMetricsFeed({
+      cache, now: () => now, load,
+      onData: value => results.push(value),
+      onError: error => errors.push(error),
+      onLoading() {},
+      onExpired: () => { expired = true; assert.equal(cache.entries.size, 0); assert.equal(results.at(-1), null); },
+      schedule: (callback, delay) => { const timer = ++id; timers.set(timer, { callback, at: now + delay }); return timer; },
+      cancel: timer => timers.delete(timer),
+    });
+    const advance = async ms => {
+      const target = now + ms;
+      while (true) {
+        const next = [...timers.entries()].filter(([, v]) => v.at <= target).sort(([, a], [, b]) => a.at - b.at)[0];
+        if (!next) break;
+        now = next[1].at; timers.delete(next[0]); next[1].callback(); await settle();
+      }
+      now = target; await settle();
+    };
+    feed.setPairs([pair()]); feed.setActive(true); await settle();
+    assert.equal(results.at(-1).legs['a:BTC'].openInterest.value, 12_500_000);
+    denied = true;
+    await advance(300_000);
+    assert.equal(expired, status === 401);
+    assert.equal(results.at(-1), null);
+    assert.equal(cache.entries.size, 0);
+    assert.equal(cache.report, null);
+    assert.match(errors.at(-1), /当前无法读取/);
+    denied = false;
+    const remount = fixture(load, cache);
+    remount.feed.setPairs([pair()]); remount.feed.setActive(true); await settle();
+    assert.equal(remount.requests.length, 1);
+    assert.equal(remount.results.at(-1).legs['a:BTC'].openInterest.value, 12_500_000);
+    remount.feed.stop();
+    feed.stop();
+  }
+
+  const target = new EventTarget();
+  const origAdd = Object.getOwnPropertyDescriptor(globalThis, 'addEventListener');
+  const origRem = Object.getOwnPropertyDescriptor(globalThis, 'removeEventListener');
+  const origDisp = Object.getOwnPropertyDescriptor(globalThis, 'dispatchEvent');
+  Object.defineProperty(globalThis, 'addEventListener', { configurable: true, value: target.addEventListener.bind(target) });
+  Object.defineProperty(globalThis, 'removeEventListener', { configurable: true, value: target.removeEventListener.bind(target) });
+  Object.defineProperty(globalThis, 'dispatchEvent', { configurable: true, value: target.dispatchEvent.bind(target) });
+  t.after(() => {
+    if (origAdd) Object.defineProperty(globalThis, 'addEventListener', origAdd); else delete globalThis.addEventListener;
+    if (origRem) Object.defineProperty(globalThis, 'removeEventListener', origRem); else delete globalThis.removeEventListener;
+    if (origDisp) Object.defineProperty(globalThis, 'dispatchEvent', origDisp); else delete globalThis.dispatchEvent;
+  });
+  const shared = createPerpetualMarketMetricsCache();
+  const f = fixture(async pairs => report(pairs), shared);
+  f.feed.setPairs([pair()]); f.feed.setActive(true); await settle();
+  notifyReadSessionExpired();
+  assert.equal(shared.entries.size, 0);
+  assert.equal(shared.report, null);
+  assert.equal(f.results.at(-1), null);
+  f.feed.stop();
+});

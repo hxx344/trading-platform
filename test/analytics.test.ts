@@ -949,8 +949,25 @@ test('回归[P1-3]：DEX 实盘 tradedMore 数组截断识别与执行质量残�
   const liveExecHist = execWithHistory.modules.find(m => m.module === 'dex-live')!;
   assert.equal(liveExecHist.residualLegRate, 0.5);
 
-  // 执行质量回退 outcomes.total 时：singleLeg 为 traded 子集，不重复计入 outTotal
-  const execOutcomes = await collectExecutionQuality({
+  // 执行质量回退 outcomes.total 时：仅在 all 窗口允许回退，singleLeg 为 traded 子集，不重复计入 outTotal；非 all 窗口严禁回退全历史
+  const execOutcomesAll = await collectExecutionQuality({
+    now: () => NOW_MS,
+    dex: {
+      readLive: async () => ({
+        trades: [],
+        tradedMore: [],
+        positions: [],
+        outcomes: { total: { traded: 8, notFilled: 2, other: 0, singleLeg: 2 } },
+      }),
+      readScalpTelemetry: async () => ({ summary: { sent: 0 }, orders: [] }),
+      readMaker: async () => ({ mode: 'observe', funnel: { submitted: 0, placed: 0, filledNormal: 0, filledDuringCancel: 0 }, recentOrders: [] }),
+    },
+  }, 'all');
+  const liveExecOut = execOutcomesAll.modules.find(m => m.module === 'dex-live')!;
+  assert.equal(liveExecOut.fillRate, 0.8);
+  assert.equal(liveExecOut.residualLegRate, 0.25);
+
+  const execOutcomes30d = await collectExecutionQuality({
     now: () => NOW_MS,
     dex: {
       readLive: async () => ({
@@ -963,9 +980,9 @@ test('回归[P1-3]：DEX 实盘 tradedMore 数组截断识别与执行质量残�
       readMaker: async () => ({ mode: 'observe', funnel: { submitted: 0, placed: 0, filledNormal: 0, filledDuringCancel: 0 }, recentOrders: [] }),
     },
   }, '30d');
-  const liveExecOut = execOutcomes.modules.find(m => m.module === 'dex-live')!;
-  assert.equal(liveExecOut.fillRate, 0.8);
-  assert.equal(liveExecOut.residualLegRate, 0.25);
+  const liveExec30d = execOutcomes30d.modules.find(m => m.module === 'dex-live')!;
+  assert.equal(liveExec30d.fillRate, null, '非 all 窗口严禁回退全历史 outcomes.total');
+  assert.equal(liveExec30d.residualLegRate, null);
 });
 
 test('回归[P1-7]：MEV 成功含贿赂不重复扣减、回滚扣 Gas 计负收益，且缺 WETH 现价留空', async () => {
@@ -1011,4 +1028,162 @@ test('回归[P1-7]：MEV 成功含贿赂不重复扣减、回滚扣 Gas 计负�
   assert.equal(noPxRow.netPnlUsd, null);
   assert.equal(noPxRow.winCount, null);
   assert.equal(noPxRow.winRate, null);
+});
+
+test('审计回归[#51 P1-8, P2-4 & #77 P1-23..26]：Maker返佣保号、缺feeCoin不当USD、dex-maker标partial、winRate按可定盈亏分母与执行质量窗口/观察隔离', async () => {
+  // 1. CrossEx Maker 负手续费返佣保留原符号；Options 负手续费返佣保留原符号不虚增 gross；
+  //    dex-maker 缺 grossUsd/feesUsd 标 null + partial；汇总 winRate 分母采用 pricedTradeCount
+  const attr = await collectPnlAttribution({
+    now: () => NOW_MS,
+    crossExState: () => ({
+      configured: true,
+      job: {
+        id: 'cx-rebate',
+        updatedAt: NOW_MS - DAY_MS,
+        lastOrders: [
+          { at: NOW_MS - DAY_MS, status: 'filled', filled: '10', fee: '-1.5', feeCoin: 'USDT' },
+          { at: NOW_MS - DAY_MS, status: 'filled', filled: '10', fee: '0.5', feeCoin: 'USDC' },
+        ],
+      },
+    }),
+    options: {
+      running: () => true,
+      performance: () => ({
+        groups: [
+          // netPnl=24, openFee=-5(返佣), closeFee=1, deliveryFee=0 -> fees=-4, gross=24+(-4)=20 (绝不虚增为30)
+          { status: 'closed', closedAt: NOW_MS - DAY_MS, netPnl: 24, openFee: -5, closeFee: 1, deliveryFee: 0 },
+          // 第二笔缺 netPnl：不计入 pricedTradeCount，汇总 winRate 仍应按已定盈亏笔数计算
+          { status: 'closed', closedAt: NOW_MS - DAY_MS, netPnl: null, openFee: 0, closeFee: 0, deliveryFee: 0 },
+        ],
+      }),
+    },
+    dex: {
+      readLive: async () => ({ trades: [], tradedMore: [] }),
+      readScalpProfit: async () => ({ summary: { trades: 0 } }),
+      readMaker: async () => ({
+        mode: 'live',
+        trades: [
+          { mode: 'live', closedAt: NOW_MS - DAY_MS, netUsd: 12 }, // 缺 grossUsd / feesUsd
+        ],
+      }),
+    },
+  }, '30d');
+
+  const cxRow = attr.modules.find(m => m.module === 'crossex')!;
+  assert.equal(cxRow.feesUsd, -1, 'CrossEx 负返佣须保留原符号（-1.5 + 0.5 = -1）');
+
+  const optRow = attr.modules.find(m => m.module === 'options')!;
+  assert.equal(optRow.feesUsd, -4, 'Options 负手续费返佣须保留原符号');
+  assert.equal(optRow.grossPnlUsd, 20, 'Options 毛盈亏 = net + signedFees = 20，不得被 Math.abs 虚增为 30');
+  assert.equal(optRow.winCount, 1);
+  assert.equal(optRow.winRate, 1);
+
+  const mkRow = attr.modules.find(m => m.module === 'dex-maker')!;
+  assert.equal(mkRow.netPnlUsd, 12);
+  assert.equal(mkRow.grossPnlUsd, null, 'dex-maker 缺 grossUsd 须诚实为 null');
+  assert.equal(mkRow.feesUsd, null, 'dex-maker 缺 feesUsd 须诚实为 null');
+  assert.equal(mkRow.dataQuality, 'partial', 'dex-maker 缺分项须标 partial');
+
+  // 汇总 winRate：Options 1/1 + dex-maker 1/1 = 2/2 = 1（不被 Options 未定盈亏那 1 笔稀释为 2/3）
+  assert.equal(attr.totals.winCount, 2);
+  assert.equal(attr.totals.winRate, 1);
+
+  // CrossEx 缺 feeCoin 且 fee !== 0 时不得按 USD 计入
+  const cxMissingCoin = await collectPnlAttribution({
+    now: () => NOW_MS,
+    crossExState: () => ({
+      configured: true,
+      job: {
+        id: 'cx-nocoin',
+        updatedAt: NOW_MS - DAY_MS,
+        lastOrders: [{ at: NOW_MS - DAY_MS, status: 'filled', filled: '5', fee: '2.5', feeCoin: '' }],
+      },
+    }),
+  }, '30d');
+  assert.equal(cxMissingCoin.modules.find(m => m.module === 'crossex')!.feesUsd, null);
+
+  // 2. Execution quality：CrossEx pending/ioc/iocConflict/非运行残腿/窗口过滤 + dex-live active 窗口过滤 + dex-maker 非 all 隔离 observe
+  const exec = await collectExecutionQuality({
+    now: () => NOW_MS,
+    crossExState: () => ({
+      configured: true,
+      iocConflict: true,
+      owned: { GATE: '2', BINANCE: '0', OKX: '0' },
+      job: {
+        id: 'cx-exec-1',
+        status: 'review',
+        updatedAt: NOW_MS - DAY_MS,
+        pending: { clientOrderId: 'koru-m-1', at: NOW_MS - 10_000 },
+        ioc: { clientOrderId: 'koru-i-1', at: NOW_MS - 5_000 },
+        lastOrders: [
+          { at: NOW_MS - 40 * DAY_MS, status: 'filled', terminal: true, qty: '10', filled: '10' }, // 30d 窗口外，应被过滤
+          { at: NOW_MS - DAY_MS, status: 'filled', terminal: true, qty: '10', filled: '10' },
+        ],
+      },
+    }),
+    dex: {
+      readLive: async () => ({
+        trades: [],
+        tradedMore: [],
+        positions: [{
+          id: 'act-1',
+          state: 'open',
+          openedAt: NOW_MS - 45 * DAY_MS,
+          singleLeg: false,
+          orders: [
+            { sentAt: NOW_MS - 45 * DAY_MS, filledQty: 1, qty: 1, status: 'filled' }, // 窗外
+            { sentAt: NOW_MS - DAY_MS, filledQty: 0, qty: 1, status: 'pending' },     // 窗内
+          ],
+        }],
+      }),
+      readScalpTelemetry: async () => ({ summary: { sent: 0 }, orders: [] }),
+      readMaker: async () => ({
+        mode: 'observe',
+        funnel: { submitted: 100, placed: 90, filledNormal: 80, filledDuringCancel: 0 },
+        hedgeSlipDist: { mean: 9.9 },
+        recentOrders: [
+          { mode: 'observe', createdAt: NOW_MS - DAY_MS, status: 'filled', filledQty: 1, qty: 1, hedgeSlipBps: 9.9 },
+        ],
+      }),
+    },
+  }, '30d');
+
+  const cxExec = exec.modules.find(m => m.module === 'crossex')!;
+  assert.equal(cxExec.orderCount, 3, '1 笔窗内 lastOrders + 1 pending + 1 ioc（排除 40 天前窗外订单）');
+  assert.equal(cxExec.stuckOrderRate, 0.6667);
+  assert.equal(cxExec.residualLegRate, 1, 'iocConflict 与非运行 owned 残腿须计入残腿率');
+
+  const dlExec = exec.modules.find(m => m.module === 'dex-live')!;
+  assert.equal(dlExec.orderCount, 1, 'dex-live 活跃仓位订单须按 windowStartMs 过滤');
+  assert.equal(dlExec.stuckOrderRate, 1);
+
+  const mkExec = exec.modules.find(m => m.module === 'dex-maker')!;
+  assert.equal(mkExec.orderCount, 0, 'observe 模拟盘挂单不得计入实盘执行质量');
+  assert.equal(mkExec.fillRate, null);
+  assert.equal(mkExec.avgSlippageBps, null);
+  assert.equal(exec.summary.avgSlippageBps, null, 'observe 模式 dex-maker 不得污染平台执行质量汇总');
+
+  // dex-maker live 模式在非 all 窗口内仅按窗内 recentOrders 计算，不回退全历史 funnel/hedgeSlipDist
+  const execMakerLive = await collectExecutionQuality({
+    now: () => NOW_MS,
+    dex: {
+      readLive: async () => ({ trades: [], tradedMore: [], positions: [] }),
+      readScalpTelemetry: async () => ({ summary: { sent: 0 }, orders: [] }),
+      readMaker: async () => ({
+        mode: 'live',
+        funnel: { submitted: 100, placed: 100, filledNormal: 99, filledDuringCancel: 0 },
+        hedgeSlipDist: { avgBps: 12.3 },
+        recentOrders: [
+          { mode: 'live', createdAt: NOW_MS - 40 * DAY_MS, status: 'filled', filledQty: 1, qty: 1, hedgeSlipBps: 50 },
+          { mode: 'live', createdAt: NOW_MS - DAY_MS, status: 'filled', filledQty: 1, qty: 1, hedgeSlipBps: 2 },
+          { mode: 'live', createdAt: NOW_MS - DAY_MS, status: 'cancelled', filledQty: 0, qty: 1 },
+          { mode: 'observe', createdAt: NOW_MS - DAY_MS, status: 'filled', filledQty: 1, qty: 1, hedgeSlipBps: 99 },
+        ],
+      }),
+    },
+  }, '30d');
+  const mkLive = execMakerLive.modules.find(m => m.module === 'dex-maker')!;
+  assert.equal(mkLive.orderCount, 2, '仅统计 30d 窗内实盘 recentOrders');
+  assert.equal(mkLive.fillRate, 0.5, '非 all 窗口严禁回退全历史 funnel');
+  assert.equal(mkLive.avgSlippageBps, 2, '非 all 窗口严禁回退全历史 hedgeSlipDist 或混入 observe');
 });

@@ -1267,3 +1267,146 @@ test('前端 step-up-client 单飞协调、方法收窄、取消保留 requestId
   assert.ok(prompts.length > 0);
   detach();
 });
+
+test('R3-P0-1: requireStepUpWithout2fa=true 时无 Step-Up 拦截 /totp/setup 与 /totp/confirm，绑定成功后吊销旧密码令牌', async () => {
+  const dir = makeDir('tp-sec-totp-bypass-');
+  const h = createHarness();
+  bindAccounts(h.ex);
+  let now = 1_700_500_000_000;
+  let fallbackSaved = 0;
+  const security = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => now, log() {} });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    views: {
+      feishuAlerts: {
+        view: () => ({ groups: [] }),
+        save: () => ({ ok: true }),
+        saveFallback: () => { fallbackSaved += 1; return { saved: true }; },
+      },
+    },
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  try {
+    const cookie = await loginCookie(base, ACCESS_TOKEN);
+    const postJson = (path: string, body: unknown = {}, extra: Record<string, string> = {}) =>
+      fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1', ...extra },
+        body: JSON.stringify(body),
+      });
+
+    // 1. 开启 requireStepUpWithout2fa（未开 2FA）
+    assert.equal((await postJson('/api/security/settings', { requireStepUpWithout2fa: true })).status, 200);
+
+    // 2. 无 Step-Up 调 /totp/setup 与 /totp/confirm 必须全部被 403 step_up_required 拦截
+    const blockedSetup = await postJson('/api/security/totp/setup', {});
+    assert.equal(blockedSetup.status, 403);
+    const setupErr = await blockedSetup.json() as { code: string; category: string; methods: string[] };
+    assert.equal(setupErr.code, 'step_up_required');
+    assert.equal(setupErr.category, 'security_policy');
+    assert.deepEqual(setupErr.methods, ['password']);
+
+    const blockedConfirm = await postJson('/api/security/totp/confirm', { code: '123456' });
+    assert.equal(blockedConfirm.status, 403);
+    assert.equal(((await blockedConfirm.json()) as { code: string }).code, 'step_up_required');
+    assert.equal(existsSync(join(dir, TOTP_FILE)), false);
+
+    // 3. 凭正确登录密码签发 Step-Up 令牌 -> 允许绑定 2FA
+    const passStepRes = await postJson('/api/security/step-up', { password: PASSWORD });
+    assert.equal(passStepRes.status, 200);
+    const { token: passToken } = await passStepRes.json() as { token: string };
+
+    const okSetup = await postJson('/api/security/totp/setup', {}, { [STEP_UP_HEADER]: passToken });
+    assert.equal(okSetup.status, 200);
+    const { secretBase32 } = await okSetup.json() as { secretBase32: string };
+
+    const okConfirm = await postJson(
+      '/api/security/totp/confirm',
+      { code: generateTotp(secretBase32, now) },
+      { [STEP_UP_HEADER]: passToken },
+    );
+    assert.equal(okConfirm.status, 200);
+    assert.equal(existsSync(join(dir, TOTP_FILE)), true);
+
+    // 4. 2FA 绑定成功后旧的密码 Step-Up 令牌必须立即吊销，复用访问高危接口返回 403
+    const replayOldPassToken = await postJson('/api/feishu-alerts/fallback', { triggerOnP0: true }, { [STEP_UP_HEADER]: passToken });
+    assert.equal(replayOldPassToken.status, 403);
+    assert.equal(((await replayOldPassToken.json()) as { code: string }).code, 'step_up_required');
+    assert.equal(fallbackSaved, 0);
+
+    // 5. 签发新的 TOTP Step-Up 令牌后正常放行
+    now += 30_000;
+    const totpStepRes = await postJson('/api/security/step-up', { code: generateTotp(secretBase32, now) });
+    assert.equal(totpStepRes.status, 200);
+    const { token: totpToken } = await totpStepRes.json() as { token: string };
+    assert.equal((await postJson('/api/feishu-alerts/fallback', { triggerOnP0: true }, { [STEP_UP_HEADER]: totpToken })).status, 200);
+    assert.equal(fallbackSaved, 1);
+  } finally {
+    await closeServer(server);
+    security.close();
+    h.dispose();
+    removeTempDir(dir);
+  }
+});
+
+test('R3-P1-1 & P2-1: 补齐 7 个高危写接口 Step-Up 白名单与密钥轮换自动发现真实凭据路径', () => {
+  const walletCredPaths = [
+    '/api/varlighter/live/keys',
+    '/api/varlighter/live/keys/remove',
+    '/api/apyx/flash-loop/wallet/rpc',
+    '/api/apyx/exec/wallet/rpc',
+    '/api/mev/setup/rpc',
+  ];
+  for (const path of walletCredPaths) {
+    const rule = classifyHighRiskWrite('POST', path);
+    assert.equal(rule?.category, 'wallet_credential', `应将 ${path} 归类为 wallet_credential`);
+  }
+
+  const liveStartPaths = [
+    '/api/exdiv-arb/auto-rules',
+    '/api/exdiv-arb/koru-rebalance/config',
+    '/api/trade-requests/v1/write/exdiv-arb/auto-rules',
+    '/api/trade-requests/v1/write/exdiv-arb/koru-rebalance/config',
+  ];
+  for (const path of liveStartPaths) {
+    const rule = classifyHighRiskWrite('POST', path);
+    assert.equal(rule?.category, 'live_start', `应将 ${path} 归类为 live_start`);
+  }
+
+  for (const path of ['/api/security/totp/setup', '/api/security/totp/confirm']) {
+    const rule = classifyHighRiskWrite('POST', path);
+    assert.equal(rule?.category, 'security_policy');
+    assert.equal(rule?.requireTotpWhen2fa, false, `${path} 不得要求 TOTP，避免首次绑定死锁`);
+  }
+
+  // P2-1: 自动发现 crossex-koru-credentials.json、mev-wallet.json、exdiv-binance-account.json、exdiv-hl-account.json
+  const dir = makeDir('tp-sec-discover-');
+  let runtime: ReturnType<typeof createSecurityRuntime> | undefined;
+  try {
+    writeFileSync(join(dir, 'crossex-koru-credentials.json'), '{"encrypted":"x"}', { mode: 0o600 });
+    writeFileSync(join(dir, 'mev-wallet.json'), '{"encrypted":"x"}', { mode: 0o600 });
+    writeFileSync(join(dir, 'exdiv-binance-account.json'), '{"encrypted":"x"}', { mode: 0o600 });
+    writeFileSync(join(dir, 'exdiv-hl-account.json'), '{"encrypted":"x"}', { mode: 0o600 });
+    writeFileSync(join(dir, 'exdiv-arb-accounts.json'), '{"legacy":"ignored"}', { mode: 0o600 });
+
+    runtime = createSecurityRuntime({
+      dir,
+      secrets: { mev: { rpcUrl: 'https://eth.example', privateKey: `0x${'22'.repeat(32)}` } },
+      log() {},
+    });
+    const items = runtime.keyRotation.view().items;
+    assert.ok(items.some(i => i.id === 'file:crossex-koru-credentials.json' && i.kind === 'api_key'), '应自动发现 CrossEx 专用 Gate API');
+    assert.ok(items.some(i => i.id === 'wallet:mev:page' && i.kind === 'hot_wallet'), '应自动发现 MEV 页面热钱包');
+    assert.ok(items.some(i => i.id === 'wallet:mev:local' && i.kind === 'hot_wallet'), 'MEV 本地 secrets 钱包与页面热钱包并存');
+    assert.ok(items.some(i => i.id === 'file:exdiv-binance-account.json' && i.kind === 'api_key'), '应自动发现除息套利 Binance API');
+    assert.ok(items.some(i => i.id === 'file:exdiv-hl-account.json' && i.kind === 'hot_wallet'), '应自动发现除息套利 Hyperliquid 热钱包');
+    assert.equal(items.some(i => i.id === 'file:exdiv-arb-accounts.json'), false, '不应匹配不存在的旧 exdiv-arb-accounts.json');
+  } finally {
+    runtime?.close();
+    removeTempDir(dir);
+  }
+});

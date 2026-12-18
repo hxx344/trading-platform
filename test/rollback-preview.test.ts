@@ -256,7 +256,7 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
   // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
   // range between stays an unreviewed item until it is reviewed one by one.
-  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['crossex-maker-jobs', 'disabled-default-modules', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
 });
 
 test('回退到 v0.302.1 前识别 CrossEx 新开关与专用连接，不接管历史 CrossEx', () => {
@@ -273,7 +273,7 @@ test('回退到 v0.302.1 前识别 CrossEx 新开关与专用连接，不接管�
   assert.equal(item(old, 'crossex-koru-page').verdict, 'compatible');
   assert.ok(ROLLBACK_KNOWN_RELEASES.includes('v0.303.1'));
   assert.ok(ROLLBACK_KNOWN_RELEASES.includes('v0.304.0'));
-  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.304.0');
+  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.326.1');
   const patchBack = report('v0.304.1', 'v0.304.0', facts({ config: { crossExKoru: false }, dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } }));
   assert.equal(patchBack.items.some(row => row.id.startsWith('crossex-koru-')), false);
   const back303 = report('v0.304.1', 'v0.303.1', facts({ config: { crossExKoru: false }, dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } }));
@@ -609,4 +609,26 @@ test('回退预览：varLighter 设为 external 时阻断回退到 v0.280.0 及�
   assert.equal(item(deep, 'dex-two-leg-migration').verdict, 'compatible');
   assert.match(item(deep, 'dex-two-leg-migration').evidence[0]!, /external/);
   assert.equal(item(deep, 'dex-live').verdict, 'compatible');
+});
+
+test('审计回归[#51 P2-5]：v0.305.0..v0.326.1 已发布版本、disabledModules 默认关闭模块与 CrossEx Maker/RPI 边界', () => {
+  assert.ok(ROLLBACK_KNOWN_RELEASES.includes('v0.326.1'));
+  const recent = evaluateRollback({ current: 'v0.326.1', target: 'v0.325.0', facts: facts() });
+  assert.equal(recent.supported, true);
+
+  // v0.313.0 引入 DISABLED_DEFAULT_MODULES（如 analytics/l205/security）：回退至 v0.312.0 时若写入 disabledModules 则阻塞
+  const blockedDisabled = report('v0.313.0', 'v0.312.0', facts({ config: { disabledModules: ['analytics', 'oil'] } }));
+  assert.equal(item(blockedDisabled, 'disabled-default-modules').verdict, 'blocking');
+  assert.equal(blockedDisabled.overall, 'blocking');
+  assert.equal(item(report('v0.313.0', 'v0.312.0', facts({ config: { disabledModules: ['oil'] } })), 'disabled-default-modules').verdict, 'compatible');
+  assert.equal(item(report('v0.313.0', 'v0.312.0', facts({ config: null })), 'disabled-default-modules').verdict, 'unknown');
+
+  // v0.315.0（CrossEx Maker）与 v0.307.0（CrossEx RPI）：有 crossex-koru.sqlite 判 unknown，无库文件判 compatible
+  const makerWithDb = report('v0.315.0', 'v0.314.0', facts({ dataFiles: withFiles('crossex-koru.sqlite') }));
+  assert.equal(item(makerWithDb, 'crossex-maker-jobs').verdict, 'unknown');
+  assert.equal(item(report('v0.315.0', 'v0.314.0'), 'crossex-maker-jobs').verdict, 'compatible');
+
+  const rpiWithDb = report('v0.307.0', 'v0.306.0', facts({ dataFiles: withFiles('crossex-koru.sqlite') }));
+  assert.equal(item(rpiWithDb, 'crossex-rpi-jobs').verdict, 'unknown');
+  assert.equal(item(report('v0.307.0', 'v0.306.0'), 'crossex-rpi-jobs').verdict, 'compatible');
 });

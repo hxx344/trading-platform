@@ -33,7 +33,8 @@ export function createSharedMarketReads({ fetchImpl = fetch, now = Date.now, gat
   fundingGuard?: BinanceFundingGuard;
   quote: (exchange: string, symbol: string) => PerpetualQuote | undefined; signal: AbortSignal;
 }): SharedMarketReads {
-  const kept = new Map<string, { value: unknown; at: number }>(), pending = new Map<string, Promise<unknown>>();
+  const kept = new Map<string, { value: unknown; at: number }>();
+  const pending = new Map<string, { done: Promise<unknown>; startedAt: number }>();
   async function request(url: string, init: RequestInit = {}): Promise<unknown> {
     const binance = new URL(url).hostname === 'fapi.binance.com';
     if (binance && now() < gate.until) throw new BinanceCooldown(gate.status);
@@ -47,14 +48,28 @@ export function createSharedMarketReads({ fetchImpl = fetch, now = Date.now, gat
     if (!response.ok) { void response.body?.cancel().catch(() => undefined); throw Object.assign(new Error(`Exchange market HTTP ${response.status}`), { status: response.status }); }
     return response.json();
   }
-  function shared<T>(key: string, maxAgeMs: number, load: () => Promise<T>): Promise<T> {
+  function shared<T>(key: string, maxAgeMs: number, load: (startedAt: number) => Promise<T>): Promise<T> {
     const previous = kept.get(key), time = now();
     if (previous && time >= previous.at && time - previous.at < maxAgeMs) return Promise.resolve(previous.value as T);
-    let operation = pending.get(key) as Promise<T> | undefined;
-    if (!operation) {
-      operation = Promise.resolve().then(load).then(value => { kept.set(key, { value, at: now() }); return value; }).finally(() => pending.delete(key));
-      pending.set(key, operation);
+    const busy = pending.get(key);
+    // L049: 仅当在途请求的发起时刻仍满足调用方 maxAgeMs 时才合并复用，防止慢请求复供超龄响应
+    if (busy && time >= busy.startedAt && time - busy.startedAt < maxAgeMs) {
+      return busy.done as Promise<T>;
     }
+    const startedAt = time;
+    const operation = Promise.resolve()
+      .then(() => load(startedAt))
+      .then(value => {
+        const existing = kept.get(key);
+        if (!existing || startedAt >= existing.at) {
+          kept.set(key, { value, at: startedAt });
+        }
+        return value;
+      })
+      .finally(() => {
+        if (pending.get(key)?.done === operation) pending.delete(key);
+      });
+    pending.set(key, { done: operation, startedAt });
     return operation;
   }
   return {
@@ -63,9 +78,9 @@ export function createSharedMarketReads({ fetchImpl = fetch, now = Date.now, gat
       if (!Array.isArray(reply)) throw new Error('Invalid fundingInfo');
       return reply as unknown[];
     }),
-    xyzContexts: maxAgeMs => shared('hyperliquid/xyz', maxAgeMs, async () => ({
+    xyzContexts: maxAgeMs => shared('hyperliquid/xyz', maxAgeMs, async startedAt => ({
       reply: await request(HYPERLIQUID_INFO, { method: 'POST', headers: { 'content-type': 'application/json' }, body: XYZ_CONTEXTS_BODY }),
-      receivedAt: now(),
+      receivedAt: startedAt,
     })),
     binanceMarks(symbols) {
       // During a cooldown the readers keep answering as they do without the collector.

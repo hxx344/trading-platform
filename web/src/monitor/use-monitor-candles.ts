@@ -5,6 +5,7 @@ import { oilHistory } from './monitor-oil.ts';
 import { goldOilHistory } from './monitor-goldoil.ts';
 import { MONITOR_CANDLE_CHECK_MS, candleReadDenied, createMonitorCandleReader, monitorCandleSelection, type SavedMonitorCandles } from './monitor-candle-cache.ts';
 import { createPublicCandleCache } from '../shared/public-candle-cache.ts';
+import { READ_SESSION_EXPIRED } from '../shared/read-cache-events.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 
 const cache = createPublicCandleCache<SavedMonitorCandles>('monitor-spread-v1', 4);
@@ -12,6 +13,14 @@ export const anthropicCandles = createMonitorCandleReader('anthropic', anthropic
 export const hynixCandles = createMonitorCandleReader('hynix', hynixHistory, cache);
 export const oilCandles = createMonitorCandleReader('oil', oilHistory, cache);
 export const goldOilCandles = createMonitorCandleReader('goldoil', goldOilHistory, cache);
+const allMonitorCandles = [anthropicCandles, hynixCandles, oilCandles, goldOilCandles] as const;
+
+export function clearMonitorCandleCaches() {
+  for (const reader of allMonitorCandles) reader.clear();
+}
+
+(globalThis as { addEventListener?: (type: string, listener: () => void) => void })
+  .addEventListener?.(READ_SESSION_EXPIRED, clearMonitorCandleCaches);
 
 export function useMonitorCandles<T extends { windowDays: number | null }>(reader: ReturnType<typeof createMonitorCandleReader<T>>, range: number | null, warmup: number,
   onExpired: () => void, quoteError: Error | null) {
@@ -40,8 +49,12 @@ export function useMonitorCandles<T extends { windowDays: number | null }>(reade
     finally { if (!signal.aborted) setIntervalMs(reader.intervalAfter(start)); }
   }, [reader, days, entry]);
   const live = useLiveResource<T>(path, { intervalMs: interval, onExpired, enabled: !deniedByQuote, read });
+  const deniedByLive = candleReadDenied(live.error);
+  useEffect(() => {
+    if (deniedByLive) reader.clear();
+  }, [reader, deniedByLive]);
   const refresh = useCallback(() => { entry.first = false; return live.refresh(); }, [entry, live.refresh]);
-  const allowed = !deniedByQuote && !candleReadDenied(live.error);
+  const allowed = !deniedByQuote && !deniedByLive;
   const selected = allowed ? reader.peek() ?? (live.status === 'ready' ? live.data ?? undefined : undefined) : undefined;
   const shown = monitorCandleSelection(selected, range, warmup, lastRange.current);
   useEffect(() => { if (shown.data) lastRange.current = shown.range; }, [shown.data, shown.range]);

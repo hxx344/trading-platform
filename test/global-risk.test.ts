@@ -2471,3 +2471,115 @@ test('P0-1 全局急停 CrossEx：扩展 hasInFlight 全覆盖，并抢占中止
   await assert.rejects(rhPromise, /服务正在停止，禁止追加委托/);
   assert.equal(crossEx.readonlyState().job?.status, 'review', '被急停抢占的 resume-hedge 绝不能切回 running');
 });
+
+test('审计回归[#51 P1-6 & #77 P1-3]：CrossEx 异常/在途/残腿/持仓敞口与 Bybit UTA >200% 保证金率', async () => {
+  const now = Date.UTC(2026, 11, 18, 16, 0, 0);
+
+  // 1. CrossEx review/iocConflict/非运行态残腿、完整 pendingCount、err/ledgerBlocked 入 missingSources、owned 入 exposure 且不压制资产账本独立仓
+  const ov1 = await collectGlobalRiskOverview({
+    now: () => now,
+    asset: {
+      ledger: async () => ({ imported: false }),
+      dailyChanges: async () => ({ days: [] }),
+      cachedPositions: async () => ({
+        exchanges: [{
+          id: 'binance',
+          accounts: [{
+            configured: true,
+            scopes: [{
+              status: 'live',
+              positions: [
+                { symbol: 'KORUUSDT', side: 'long', size: 100, markPrice: 50, notional: 5_000 },
+              ],
+            }],
+          }],
+        }],
+      }),
+    },
+    crossExState: () => ({
+      configured: true,
+      ledgerBlocked: false,
+      iocConflict: true,
+      working: true,
+      inBatch: true,
+      commanding: true,
+      pendingId: 'p-1',
+      iocId: 'ioc-1',
+      pendingLeverage: { venue: 'BINANCE', target: '2' },
+      job: {
+        id: 'cx-review-1',
+        status: 'review',
+        pending: { clientOrderId: 'koru-m-1' },
+        ioc: { clientOrderId: 'koru-i-1' },
+        pendingHedge: { id: 'ph-1', price: '50' },
+      },
+      owned: { GATE: '10', BINANCE: '-4', OKX: '0' },
+      market: {
+        gate: { venue: 'GATE', bid: '49.9', ask: '50.1', at: now - 1_000 },
+        short: { venue: 'BINANCE', bid: '49.8', ask: '50.2', at: now - 1_000 },
+      },
+    }),
+    // #77 P1-3：Bybit UTA accountIMRate=2.05 (205%), accountMMRate=1.80 (180%) 必须无条件乘 100 并标 danger
+    options: {
+      running: () => true,
+      state: () => ({
+        schedule: { enabled: false },
+        tasks: [],
+        health: {
+          available: true,
+          totalEquityUsd: 10_000,
+          availableBalanceUsd: 0,
+          initialMarginRate: 2.05,
+          maintenanceMarginRate: 1.8,
+        },
+      }),
+    },
+  });
+
+  const cxStrat = ov1.strategies.find(s => s.key === 'crossex')!;
+  assert.equal(cxStrat.state, 'attention', 'review / iocConflict / 非运行残腿必须升为 attention');
+  assert.equal(cxStrat.level, 'danger');
+  assert.ok(cxStrat.attentionCount >= 3, `应同时计入 review、iocConflict 与残腿，实际=${cxStrat.attentionCount}`);
+  assert.equal(cxStrat.pendingCount, 4, '应补齐 pending/ioc/pendingHedge/pendingLeverage 4 类独立在途计数');
+
+  // CrossEx owned (GATE +10 @ 50 = +500 long, BINANCE -4 @ 50 = -200 short) + 资产账本独立 Binance +5000 long 均应入账
+  const koruExp = ov1.risk.symbolExposures.find(s => s.symbol === 'KORU')!;
+  assert.ok(koruExp, 'CrossEx owned 仓位必须进入 KORU 敞口');
+  assert.equal(koruExp.longNotionalUsd, 5_500, 'Gate CrossEx +500 与独立 Binance +5000 不得互相吞并');
+  assert.equal(koruExp.shortNotionalUsd, 200);
+  assert.equal(koruExp.netDeltaUsd, 5_300);
+
+  // Bybit UTA > 2.0 必须无条件 * 100
+  const bybitMargin = ov1.risk.venueMargins.find(m => m.venue === 'bybit' && m.source === 'options')!;
+  assert.ok(bybitMargin);
+  assert.equal(bybitMargin.marginUsagePct, 205, 'Bybit UTA >2.0 不得误当已乘百分比报 2.05%');
+  assert.equal(bybitMargin.maintMarginRatePct, 180);
+  assert.equal(bybitMargin.level, 'danger');
+
+  // 2. CrossEx 有非零 owned 但缺新鲜参考价 + ledgerBlocked -> 两者均进入 missingSources，且仅残腿（无 job）在 ledgerBlocked=false 时标 attention
+  const ov2 = await collectGlobalRiskOverview({
+    now: () => now,
+    crossExState: () => ({
+      configured: true,
+      ledgerBlocked: true,
+      working: true,
+      job: null,
+      owned: { GATE: '5', BINANCE: '0', OKX: '0' },
+      market: { at: now - 300_000, venues: { GATE: { bid: '50', ask: '50' } } },
+    }),
+  });
+  const cx2 = ov2.strategies.find(s => s.key === 'crossex')!;
+  assert.equal(cx2.state, 'error', 'ledgerBlocked 必须标 error');
+  assert.equal(cx2.attentionCount, 1, '非运行态单边 owned 残腿必须计入 attentionCount');
+  assert.equal(cx2.pendingCount, 1, 'working=true 必须计入 pendingCount');
+  assert.ok(ov2.risk.dataQuality.missingSources.includes('CrossEx 跨所全仓'));
+  assert.ok(ov2.risk.dataQuality.missingSources.includes('CrossEx 持仓参考价'));
+
+  // 3. CrossEx 读取抛错（err）-> state='error' 且进入 missingSources
+  const ov3 = await collectGlobalRiskOverview({
+    now: () => now,
+    crossExState: () => { throw new Error('sqlite corrupt'); },
+  });
+  assert.equal(ov3.strategies.find(s => s.key === 'crossex')?.state, 'error');
+  assert.ok(ov3.risk.dataQuality.missingSources.includes('CrossEx 跨所全仓'));
+});

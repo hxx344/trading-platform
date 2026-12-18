@@ -181,3 +181,47 @@ test('金油目录由行情服务拥有，单读者取消不打断同轮报价�
   assert.equal(signalRead.aborted, true);
   assert.equal(requests, 1);
 });
+
+test('审计回归[#77 §六 P1-1]：shared-reads 锚定请求发起时间 startedAt，过期在途请求不再被后续更严 maxAge 合并复用', async () => {
+  let t = Date.UTC(2026, 10, 13, 10, 0, 0);
+  const now = () => t;
+  const venues = fakeAnthropicVenues({ now });
+  let releaseFirst!: () => void;
+  let xyzCalls = 0;
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const shared = createSharedMarketReads({
+    now,
+    gate: createBinanceGate(),
+    quote: () => undefined,
+    signal: signal(),
+    fetchImpl: async (url, init) => {
+      if (url.includes('hyperliquid.xyz/info')) {
+        xyzCalls += 1;
+        if (xyzCalls === 1) await firstGate;
+      }
+      return venues.fetch(url, init);
+    },
+  });
+
+  const startedAt = t;
+  const firstRead = shared.xyzContexts(2_000);
+  await flush();
+  assert.equal(xyzCalls, 1);
+
+  // 时钟前移 3s（超过 2s maxAge）：第二个请求不得合并到已过期的在途请求，必须发起新请求
+  t += 3_000;
+  const secondStartedAt = t;
+  const secondRead = await shared.xyzContexts(2_000);
+  assert.equal(xyzCalls, 2, '超过 maxAgeMs 的慢在途请求不得被新调用方复用');
+  assert.equal(secondRead.receivedAt, secondStartedAt, 'L049：receivedAt 须锚定请求发起时刻');
+
+  releaseFirst();
+  const firstResult = await firstRead;
+  assert.equal(firstResult.receivedAt, startedAt, '慢请求落账时间戳必须是发起时的 startedAt 而非完成时刻');
+
+  // 慢请求迟到完成不得覆盖更新的缓存条目：再前移 1s（距 secondStartedAt 仅 1s < 2s）应命中 secondRead 缓存
+  t += 1_000;
+  const cached = await shared.xyzContexts(2_000);
+  assert.equal(xyzCalls, 2);
+  assert.equal(cached.receivedAt, secondStartedAt);
+});

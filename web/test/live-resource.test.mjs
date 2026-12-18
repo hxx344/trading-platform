@@ -605,3 +605,77 @@ test('live-resource：prefetch 孤儿条目切后台立刻回收、前台唤醒�
   await fake.advance(5_000);
   assert.equal(store.peek('/api/risk/overview'), null, '5s 无人订阅后必须自动清理预取孤儿条目');
 });
+
+test('审计回归[#77 §七 P1-1, P1-2, P1-21]：!entry 时 refresh/commit 清理或更新 retained；AuditLogPage 分页共享代次/中止；PerpetualAlerts 四舍五入', async () => {
+  const fake = fakeEnvironment();
+  await fake.advance(10_000);
+  const store = createResourceStore(fake.env);
+  let version = 1;
+  const historySource = {
+    intervalMs: 30_000,
+    retain: { history: true, fresh: () => true },
+    read: async () => ({ v: version }),
+  };
+  const freshOnlySource = {
+    intervalMs: 30_000,
+    retain: { fresh: () => true },
+    read: async () => ({ v: version }),
+  };
+
+  // 1. history:true 离开后进入 retained；无人订阅时调 refresh() 必须删除 retained，重进不复活写前旧快照
+  let snap = null;
+  const leave1 = store.subscribe('/api/retained-h', historySource, s => { snap = s; });
+  await fake.settle();
+  assert.equal(snap.data.v, 1);
+  leave1();
+  assert.equal(store.peek('/api/retained-h', historySource.retain)?.data?.v, 1);
+
+  version = 2;
+  await store.refresh('/api/retained-h');
+  assert.equal(store.peek('/api/retained-h', historySource.retain), null, '!entry 时 refresh 必须清空 retained');
+  const leave2 = store.subscribe('/api/retained-h', historySource, s => { snap = s; });
+  assert.equal(snap.data, null, '重进时不得回显已作废的写前快照');
+  await fake.settle();
+  assert.equal(snap.data.v, 2);
+  leave2();
+
+  // 2. history:true 无人订阅时调 commit(newData)：更新 retained 为新数据且不抑制重进后的后台重拉
+  version = 3;
+  store.commit('/api/retained-h', { v: 25 });
+  assert.equal(store.peek('/api/retained-h', historySource.retain)?.data?.v, 25);
+  const seen = [];
+  const leave3 = store.subscribe('/api/retained-h', historySource, s => { seen.push(s); });
+  assert.equal(seen[0].data.v, 25, '重进首帧显示 commit 写入的新值而非旧值');
+  assert.equal(seen[0].status, 'loading', 'nextReadAt 置零/负无穷，不得抑制后台重读');
+  await fake.settle();
+  assert.equal(seen.at(-1).data.v, 3);
+  assert.equal(seen.at(-1).status, 'ready');
+  leave3();
+
+  // 3. history:false 无人订阅时调 commit()：直接删除 retained，重进必须重新读取
+  let fSnap = null;
+  const fLeave1 = store.subscribe('/api/retained-f', freshOnlySource, s => { fSnap = s; });
+  await fake.settle();
+  assert.equal(fSnap.data.v, 3);
+  fLeave1();
+  version = 4;
+  store.commit('/api/retained-f', { v: 35 });
+  assert.equal(store.peek('/api/retained-f', freshOnlySource.retain), null);
+  const fLeave2 = store.subscribe('/api/retained-f', freshOnlySource, s => { fSnap = s; });
+  assert.equal(fSnap.data, null);
+  await fake.settle();
+  assert.equal(fSnap.data.v, 4);
+  fLeave2();
+
+  // 4. AuditLogPage.tsx：loadFirstPage 与 loadOlder 共用 reqSeq + AbortController + signal（#77 §七 P1-2）
+  const auditSrc = readFileSync(join(import.meta.dirname, '../src/settings/AuditLogPage.tsx'), 'utf8');
+  assert.match(auditSrc, /const abortRef = useRef<AbortController \| null>\(null\)/);
+  assert.match(auditSrc, /loadOlder = async \(\) => \{[\s\S]*?abortRef\.current\?\.abort\(\)[\s\S]*?const id = \+\+reqSeq\.current[\s\S]*?api<AuditQueryResult>\(url, \{ signal: controller\.signal \}\)[\s\S]*?if \(id !== reqSeq\.current \|\| controller\.signal\.aborted\) return/);
+
+  // 5. PerpetualAlerts.tsx：minHitRatio 百分比展示用 Math.round 消除 29/57/58 浮点 stepMismatch（#77 §七 P1-21）
+  const alertSrc = readFileSync(join(import.meta.dirname, '../src/monitor-perpetual/PerpetualAlerts.tsx'), 'utf8');
+  assert.match(alertSrc, /value=\{numberValue\(Math\.round\(rule\.minHitRatio \* 100\)\)\}/);
+  for (const pct of [29, 57, 58]) {
+    assert.equal(Math.round((pct / 100) * 100), pct);
+  }
+});

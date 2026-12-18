@@ -479,3 +479,39 @@ test('接口：未登录 401；未配置的市场与不支持的交易所 404；
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('审计回归[#77 §六 P1-1]：exchanges 缓存 TTL 锚定请求发起时间 startedAt，满 TTL 的慢在途请求不延寿复用', async () => {
+  let gateCalls = 0;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const { reader, advance } = setup({
+    fetchWrap: fetch => async (url, init) => {
+      if (url.includes('gateio.ws')) {
+        gateCalls += 1;
+        if (gateCalls <= 2) await firstGate;
+      }
+      return fetch(url, init);
+    },
+  });
+  try {
+    const firstPromise = reader.quote('hynix', 'gate');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(gateCalls, 2);
+
+    // 推进 4 秒后完成首次请求：缓存有效期应从 startedAt 起算 5 秒，即仅剩 1 秒
+    advance(4_000);
+    releaseFirst();
+    const first = await firstPromise;
+
+    advance(500); // 距 startedAt 4.5s < 5s -> 仍命中缓存
+    assert.equal(await reader.quote('hynix', 'gate'), first);
+    assert.equal(gateCalls, 2);
+
+    advance(600); // 距 startedAt 5.1s >= 5s（若按完成时刻算则仅 1.1s 会误命中！）-> 必须重新拉取
+    const refreshed = await reader.quote('hynix', 'gate');
+    assert.notEqual(refreshed, first, 'L049：慢请求不得按完成时刻把 5s TTL 延长为 9s');
+    assert.equal(gateCalls, 4);
+  } finally {
+    reader.stop();
+  }
+});

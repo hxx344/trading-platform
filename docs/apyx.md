@@ -1178,7 +1178,7 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 | `src/apyx/exec-engine.ts` | 9,649 行 | 740 行 | `src/apyx/exec/types.ts`（665 行，常量/类型/买单档位预算纯函数）、`context.ts`（321 行，`ExecEngineHost` 纯类型契约）、`wallet-ops.ts`（822 行，热钱包管理/RPC 池/链上读取/授权）、`vault-tx.ts`（1,372 行，代理金库 Operator 链上交易/Kyber 适配/应急放行/回执对账）、`recovery-risk.ts`（1,453 行，冷启动恢复/孤儿与归档复核/STRC 采样/风控熔断/L205）、`cow-reconcile.ts`（1,085 行，CoW 跟踪/预对冲与重组回滚/终局证明/对冲协调）、`cow-orders.ts`（1,905 行，买单阶梯同步/退出卖单构建/批量撤单）、`lifecycle.ts`（1,110 行，生命周期/幂等指令/人工控制/主轮询循环）、`views-resume.ts`（1,041 行，重启自动恢复/实盘阻塞检查/状态与历史视图） |
 | `web/src/ApyxLoopVaultPanel.tsx` | 3,976 行 | 103 行 | `web/src/apyx-loop/shared.tsx`（188 行，共享类型/预演格式化/预言机底线计算/`DeLoopSimulationNotice`/`GuardFieldsGrid`）、`FlashLoopBindSection.tsx`（631 行，未配置态一键部署与 `profile.json`/手工 5 元组绑定）、`useFlashLoopConsole.ts`（1,897 行，Owner 操作台状态/独立只读 RPC 核验/防盲签与交易编排 Hook）、`PinIdentitySection.tsx`（85 行，本机 5 元组身份核对与应急恢复绑定卡片）、`QuickOpsSection.tsx`（555 行，6 张高频冷钱包快捷操作卡与离线 Safe 导出抽屉）、`AdvancedOwnerSection.tsx`（497 行，20 项高级 Owner 工具/静态护栏编辑器/RPC 更新与解绑）、`FlashLoopOwnerConsole.tsx`（414 行，已配置态主容器与金库身份网格） |
 
-## 29 apyUSD 循环贷主网小额实盘试单：开仓与平仓闭环（R3，回滚版本 `v0.322.0`）
+## 29 apyUSD 循环贷主网小额实盘试单：开仓与平仓闭环（R3，回滚版本 `v0.323.0`）
 
 ### 29.1 R3 变更前对齐
 
@@ -1205,7 +1205,7 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 - **失败路径与回滚**：
   - 任一前置门禁（未绑定/L207 吊销/代码指纹/暂停/路由未入白名单/冷启动未恢复/本金或份额越界/`maxBuyPrice` 或 `minSellPrice` 护栏冲突/部分平仓推高 LTV/对冲低于最小量或保证金不足/L205 冲突/正在 `hedging`/参数修订漂移）均在签名前 fail-closed 拦截返回明确 `400/409/502`，不签名、不落盘在途交易、不污染 `simConsecutiveReverts`（护栏前置拦截场景）。
   - 广播结果未知或超时走既有 `fl-live-test-open` / `fl-deloop` 幂等原号查证与两阶段链上终局收敛；在 `stopped + observe` 下若实盘试单或外部强平触发熔断，`triggerHalt` 将 `halt_mode` 准确落盘为 `'live'`。
-  - **回滚版本**：**`v0.322.0`**（基线提交 `c1cd32e4`，`sudo bash install.sh --version v0.322.0`）。因零合约与零数据库 schema 变更，且 `fl_commands.operation` 为开放文本列，旧版可直接接管已开出的活跃实盘试单仓位并继续追踪、平仓与平空，无需数据迁移；回滚前先等待在途链上交易与对冲单收敛。
+  - **回滚版本**：**`v0.323.0`**（基线提交 `cf78fd9f`，`sudo bash install.sh --version v0.323.0`）。因零合约与零数据库 schema 变更，且 `fl_commands.operation` 为开放文本列，旧版可直接接管已开出的活跃实盘试单仓位并继续追踪、平仓与平空，无需数据迁移；回滚前先等待在途链上交易与对冲单收敛。
 - **本次不做（范围外）**：
   - 不修改任何链上合约或自动放宽金库 `maxBuyPrice` / `minSellPrice`（由冷钱包 Owner 自主控制）；
   - 不在 `stopped` 或 `observe` 态放宽健康因子 Keeper 自动签名红线 #4；

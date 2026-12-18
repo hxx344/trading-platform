@@ -9,7 +9,7 @@
 // Hosts, read-only paths, query layout, messages and the 12 s timeout (./http.ts readJson) are unchanged.
 import type { Balance } from '../types.ts';
 import { addressOf, keccak256, signAsterMessage } from '../../aster/eip712.ts';
-import { finite, readJson, type Fetcher, type Json } from './http.ts';
+import { asJsonRecord, finite, readJson, type Fetcher, type Json } from './http.ts';
 import { usdPrice, type Quote } from './quotes.ts';
 
 export type AsterCredential={walletAddress:string;privateKey:string;includeSpot:boolean};
@@ -56,13 +56,15 @@ export async function syncAster(c:AsterCredential,prices:Record<string,Quote>,fe
   if(!Array.isArray(account.assets)||(spot&&!Array.isArray(spot.balances)))throw new Error('Aster 账户数据不完整，本次不覆盖旧值');
   let valuedAt = Date.now();
   const usedAt = (at: number) => { valuedAt = Math.min(valuedAt, at); };
-  const details:Balance[]=await Promise.all(account.assets.map(async(a:Json)=>{
+  const details:Balance[]=await Promise.all(account.assets.map(async(item:unknown)=>{
+    const a=asJsonRecord(item)??{};
     // marginBalance already includes unrealized P&L, including isolated positions.
     const quantity=finite(a.marginBalance,'Aster 币种净权益');
     const price=quantity===0?0:await usdPrice(String(a.asset),prices,fetcher,usedAt);
     return {coin:String(a.asset),account:'合约净权益（含未实现盈亏）',quantity,price,value:quantity*price};
   }));
-  if(spot){details.push(...await Promise.all(spot.balances.map(async(a:Json)=>{
+  if(spot&&Array.isArray(spot.balances)){details.push(...await Promise.all(spot.balances.map(async(item:unknown)=>{
+    const a=asJsonRecord(item)??{};
     const quantity=finite(a.free,'现货可用余额')+finite(a.locked,'现货冻结余额');
     const price=quantity===0?0:await usdPrice(String(a.asset),prices,fetcher,usedAt);
     return {coin:String(a.asset),account:'现货钱包',quantity,price,value:quantity*price};

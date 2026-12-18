@@ -12,6 +12,10 @@
     "verbatimModuleSyntax": true,
     "noUncheckedIndexedAccess": false,
     "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
+    "forceConsistentCasingInFileNames": true,
+    "allowUnreachableCode": false,
+    "allowUnusedLabels": false,
     "skipLibCheck": true
   },
   "include": ["src", "test", "scripts", "probes", "tools"]

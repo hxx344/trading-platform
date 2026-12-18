@@ -5,6 +5,7 @@ import { VenueError } from '../connector.ts';
 import type { Instrument } from '../contracts.ts';
 import { bandEdge, cmp, fromUnits, mul, units } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike } from './http.ts';
+import { adaptNativeWebSocket } from './low-latency-ws.ts';
 import { isNativeSymbol, knownEquityTickerOf, verifiedEquityBase } from './native-symbols.ts';
 import { ShapeError, cacheBounded, cashAmount, list, record } from './values.ts';
 
@@ -367,7 +368,7 @@ export function createLighterMarket(options: LighterMarketOptions) {
   }
   const allowWsFallback = options.connectSocket !== undefined || options.fetchImpl === undefined;
   const connectSocket: (url: string) => LighterSocketLike = options.connectSocket
-    ?? (url => new globalThis.WebSocket(url) as unknown as LighterSocketLike);
+    ?? (url => adaptNativeWebSocket(new globalThis.WebSocket(url)));
 
   let catalogCache: CatalogSnapshot | null = null;
   let catalogLoading: Promise<CatalogSnapshot> | null = null;

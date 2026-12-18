@@ -80,7 +80,7 @@ function merge(into: Map<string, NewsItem>, items: readonly NewsItem[]): void {
 
 const failure = (error: unknown) => error instanceof Error && /[一-鿿]/.test(error.message) ? error.message : 'EQN 快讯接口暂不可用';
 
-export function createNewsFeed({ fetchImpl = fetch, connect = url => new WebSocket(url) as unknown as NewsSocket, now = Date.now, random = Math.random, log = line => process.stderr.write(`${line}\n`) }: NewsOptions = {}): NewsFeed {
+export function createNewsFeed({ fetchImpl = fetch, connect = url => new WebSocket(url), now = Date.now, random = Math.random, log = line => process.stderr.write(`${line}\n`) }: NewsOptions = {}): NewsFeed {
   const stopped = new AbortController();
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const later = (ms: number, run: () => void) => {

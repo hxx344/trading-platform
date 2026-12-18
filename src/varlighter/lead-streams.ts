@@ -401,7 +401,7 @@ export class HyperliquidBboStream extends BaseLeadStream {
     this.requestBook(m);
   }
 
-  protected onDropped(): void { this.pending = null; }
+  protected override onDropped(): void { this.pending = null; }
 
   private requestBook(monoMs: number): void {
     this.lastConfirmSentAt = monoMs;
@@ -503,7 +503,7 @@ export class OkxBboStream extends BaseLeadStream {
     this.instId = options.instId.toUpperCase();
   }
 
-  protected onRawTextMessage(text: string): boolean {
+  protected override onRawTextMessage(text: string): boolean {
     return text.trim() === 'pong';
   }
 
@@ -554,7 +554,7 @@ export class BybitOrderBookTopStream extends BaseLeadStream {
     this.send({ op: 'subscribe', args: [`orderbook.1.${this.symbol}`] });
   }
 
-  protected onDropped(): void {
+  protected override onDropped(): void {
     this.curBid = this.curAsk = null;
   }
 
@@ -645,7 +645,7 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
     this.send({ type: 'subscribe', channel: `ticker/${this.marketId}` });
   }
 
-  protected onDropped(): void {
+  protected override onDropped(): void {
     this.bids.clear();
     this.asks.clear();
     this.bestBid = this.bestAsk = null;

@@ -1,5 +1,5 @@
 // 执行器内的永续历史采集器是唯一写者。热缓存、合约目录和归档的寿命彼此独立。
-import { DatabaseSync } from 'node:sqlite';
+import { expectSqliteNumber, openManagedSqlite, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import type { FundingHistoryRange, SettledFundingRecord } from '../vendor/exchange-funding-history.mjs';
 import { FUNDING_HISTORY_START, type BitgetCursor } from '../vendor/perpetual-funding-pages.ts';
 import { settlementGaps, type SettlementGap } from '../vendor/perpetual-funding-history.ts';
@@ -68,11 +68,16 @@ export function verifiedRecords(records: SettledFundingRecord[], { from, to }: F
   return [...unique].map(([time, rate]) => ({ time, rate })).sort((a, b) => a.time - b.time);
 }
 
+const decodeSettledRecord = (row: SqliteRow): SettledFundingRecord => ({
+  time: expectSqliteNumber(row, 'time'),
+  rate: expectSqliteNumber(row, 'rate'),
+});
+
 export function openSettlementStore(file: string) {
-  const db = new DatabaseSync(file);
-  try {
-    db.exec(`PRAGMA busy_timeout=25; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-      PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; PRAGMA journal_size_limit=4194304;
+  const managed = openManagedSqlite(file, {
+    busyTimeoutMs: 25,
+    cacheSize: -2048,
+    initSql: `
       CREATE TABLE IF NOT EXISTS settlement_contracts (
         id INTEGER PRIMARY KEY, identity TEXT NOT NULL, listed INTEGER NOT NULL,
         checkpoint TEXT NOT NULL, UNIQUE(identity,listed)
@@ -93,7 +98,11 @@ export function openSettlementStore(file: string) {
       CREATE TRIGGER IF NOT EXISTS settlement_gap_removed AFTER DELETE ON settlement_holes BEGIN
         DELETE FROM settlement_gap_info WHERE contract=old.contract AND start=old.start;
       END;
-      CREATE TABLE IF NOT EXISTS settlement_hosts (host TEXT PRIMARY KEY, retry INTEGER NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS settlement_hosts (host TEXT PRIMARY KEY, retry INTEGER NOT NULL);
+    `,
+  });
+  const { db } = managed;
+  try {
     const get = db.prepare('SELECT id,checkpoint FROM settlement_contracts WHERE identity=? AND listed=?');
     const listed = db.prepare('SELECT 1 FROM settlement_contracts WHERE identity=? AND listed>0 LIMIT 1');
     const start = db.prepare('INSERT INTO settlement_contracts(identity,listed,checkpoint) VALUES(?,?,?)');
@@ -126,10 +135,11 @@ export function openSettlementStore(file: string) {
       added: Set<number>, state: SettlementCheckpoint) {
       const offGrid = (time: number) => time >= Number(target.start) && time <= Number(target.end)
         && (Math.floor(time / 60_000) * 60_000 - Number(target.start)) % Number(target.step) !== 0;
-      const adjacent = [
-        ...before.all(id, checked.from).slice(0, 3).reverse(), ...records(id, checked.from, checked.to),
-        ...after.all(id, checked.to).slice(0, 3),
-      ] as SettledFundingRecord[];
+      const adjacent: SettledFundingRecord[] = [
+        ...queryRows(before, decodeSettledRecord, id, checked.from).slice(0, 3).reverse(),
+        ...records(id, checked.from, checked.to),
+        ...queryRows(after, decodeSettledRecord, id, checked.to).slice(0, 3),
+      ];
       const local = adjacent.filter(r => r.time >= state.from && r.time <= state.to);
       for (let i = 3; i < local.length; i++) {
         const four = local.slice(i - 3, i + 1);
@@ -139,7 +149,7 @@ export function openSettlementStore(file: string) {
     }
     function records(id: number, from: number, to: number) {
       if (!to) return [];
-      return verifiedRecords(bounds.all(id, from, to) as unknown as SettledFundingRecord[], { from, to });
+      return verifiedRecords(queryRows(bounds, decodeSettledRecord, id, from, to), { from, to });
     }
     function repair(id: number, from = 0): Repair | null {
       // 旧档尚未接回时先选有连续锚点的缺口。只有旧缺口时仍返回给面板，调度会等接回再修。
@@ -151,12 +161,16 @@ export function openSettlementStore(file: string) {
       const start = Number(row.start), end = Number(row.end);
       if (row.step) return { from: Number(row.first), to: Number(row.last), interval: Number(row.step) };
       // 旧库只有查询窗口。只用缺口两侧的实际节奏重建，不拿今日的周期外推。
-      const anchors = [...before.all(id, start).reverse(), ...after.all(id, start - 1)] as SettledFundingRecord[];
+      const anchors: SettledFundingRecord[] = [
+        ...queryRows(before, decodeSettledRecord, id, start).reverse(),
+        ...queryRows(after, decodeSettledRecord, id, start - 1),
+      ];
       return settlementGaps(anchors).find(gap => Math.floor(gap.from / 60_000) * 60_000 === start
         && gap.to <= end && gap.to + gap.interval > end) ?? null;
     }
     return {
-      close: () => db.close(),
+      checkpointPassive: () => managed.checkpointPassive(),
+      close: () => managed.close(),
       cooldowns: () => new Map(selectHosts.all().map(r => [String(r.host), Number(r.retry)])),
       records, repair,
       gapCount: (id: number) => Number(countHoles.get(id)!.n),
@@ -167,11 +181,9 @@ export function openSettlementStore(file: string) {
       defer: (host: string, retryAt: number) => { cooldown.run(host, retryAt); },
       // 目录已能辨认代次时就登记，不等该合约轮到首次请求。
       observeListings(listings: ReadonlyMap<string, number>) {
-        db.exec('BEGIN IMMEDIATE');
-        try {
+        managed.withImmediateTransaction(() => {
           for (const [identity, date] of listings) observe.run(identity, date, initial);
-          db.exec('COMMIT');
-        } catch (error) { db.exec('ROLLBACK'); throw error; }
+        });
       },
       hasListing: (identity: string) => !!listed.get(identity),
       checkOverlap(id: number, rows: SettledFundingRecord[]) {
@@ -194,8 +206,7 @@ export function openSettlementStore(file: string) {
       commit(contract: { id: number; identity: string; listedAt: number | null; host: string },
         state: SettlementCheckpoint, rows: SettledFundingRecord[], now: number,
         checked?: FundingHistoryRange, fixing?: Repair | null, schedule?: SettlementSchedule | null) {
-        db.exec('BEGIN IMMEDIATE');
-        try {
+        return managed.withImmediateTransaction(() => {
           const id = contract.id || Number(start.run(contract.identity, contract.listedAt ?? 0, '{}').lastInsertRowid);
           const added = new Set<number>();
           for (const row of rows) {
@@ -243,9 +254,11 @@ export function openSettlementStore(file: string) {
             // 两侧保留足够的真实锚点以核对翻页接缝。按实际历史节奏找缺口，
             // 只有最近一页允许使用今日的结算条款。长缺口单次最多修复四天。
             const { from, to } = checked;
-            const slice = [
-              ...before.all(id, from).reverse(), ...records(id, from, to), ...after.all(id, to),
-            ] as SettledFundingRecord[];
+            const slice: SettledFundingRecord[] = [
+              ...queryRows(before, decodeSettledRecord, id, from).reverse(),
+              ...records(id, from, to),
+              ...queryRows(after, decodeSettledRecord, id, to),
+            ];
             const joined = slice.filter(r => r.time >= state.from && r.time <= state.to);
             const inferred = settlementGaps(joined, schedule, contract.host);
             const prior = joined.length ? overlaps.all(id, joined.at(-1)!.time, joined[0]!.time) : [];
@@ -290,12 +303,11 @@ export function openSettlementStore(file: string) {
           }
           if (next.cooldown > now) cooldown.run(contract.host, next.cooldown);
           save.run(JSON.stringify(next), id);
-          db.exec('COMMIT');
           return { id, state: next, hole };
-        } catch (error) { db.exec('ROLLBACK'); throw error; }
+        });
       },
     };
-  } catch (error) { db.close(); throw error; }
+  } catch (error) { managed.close(); throw error; }
 }
 export class SettlementConflict extends Error {}
 export type SettlementStore = ReturnType<typeof openSettlementStore>;

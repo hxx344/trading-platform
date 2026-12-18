@@ -3,9 +3,12 @@
 import { ExchangeResponseError, readJsonResponse } from '../../vendor/response.mjs';
 import { priceReceivedAt } from './shared-reads.ts';
 
-export type Json = Record<string, any>;
+export type Json = Record<string, unknown>;
 export type Fetcher = typeof fetch;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+export function asJsonRecord(value: unknown): Json | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : null;
+}
 export function finite(value: unknown, field: string): number {
   if (value === '' || value === null || value === undefined || typeof value === 'boolean') throw new Error(`${field} 缺少有效数值`);
   const n = Number(value);

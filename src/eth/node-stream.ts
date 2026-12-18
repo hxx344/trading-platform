@@ -493,11 +493,17 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
     }
 
     if (wsUrl) {
-      const WsCtor = options.WebSocketImpl ?? (globalThis as unknown as { WebSocket?: WebSocketConstructor }).WebSocket;
-      if (!WsCtor) { setState('http_fallback', '运行时缺少 WebSocket，降级为 HTTP 轮询'); return; }
       let sock: WebSocketLike;
-      try { sock = new WsCtor(wsUrl); }
-      catch (err) { setState('http_fallback', sanitizeEthError(err)); scheduleReconnect(); return; }
+      if (options.WebSocketImpl) {
+        try { sock = new options.WebSocketImpl(wsUrl); }
+        catch (err) { setState('http_fallback', sanitizeEthError(err)); scheduleReconnect(); return; }
+      } else if (typeof globalThis.WebSocket === 'function') {
+        try { sock = new globalThis.WebSocket(wsUrl); }
+        catch (err) { setState('http_fallback', sanitizeEthError(err)); scheduleReconnect(); return; }
+      } else {
+        setState('http_fallback', '运行时缺少 WebSocket，降级为 HTTP 轮询');
+        return;
+      }
       const handle: TransportHandle = {
         send: data => sock.send(data),
         close: () => { try { sock.close(1000, 'closing'); } catch { /* ignore */ } },

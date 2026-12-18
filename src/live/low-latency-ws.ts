@@ -213,16 +213,114 @@ function isCustomGlobalWebSocket(): boolean {
   return typeof ws === 'function' && (ws.name !== 'WebSocket' || Object.getPrototypeOf(ws) !== EventTarget);
 }
 
+type LowLatencyListenerFn = (event: { data?: unknown; message?: string }) => void;
+
+/** 将 Node 原生 WebSocket 包装为 LowLatencyEventSocket，消除调用方跨事件类型强转。 */
+export function adaptNativeWebSocket(ws: WebSocket): LowLatencyEventSocket {
+  let onopenHandler: ((event: unknown) => void) | null = null;
+  let onmessageHandler: ((event: { data: unknown }) => void) | null = null;
+  let oncloseHandler: ((event: unknown) => void) | null = null;
+  let onerrorHandler: ((event: unknown) => void) | null = null;
+  const wrappedByType: Record<LowLatencyWsEventType, WeakMap<object, (event: Event) => void>> = {
+    open: new WeakMap(),
+    message: new WeakMap(),
+    error: new WeakMap(),
+    close: new WeakMap(),
+  };
+
+  const getWrapped = (type: LowLatencyWsEventType, fn: LowLatencyListenerFn): ((event: Event) => void) => {
+    const map = wrappedByType[type];
+    let wrapped = map.get(fn);
+    if (!wrapped) {
+      wrapped = (ev: Event) => {
+        if (type === 'message') {
+          fn('data' in ev ? { data: ev.data } : {});
+        } else if (type === 'error') {
+          fn('message' in ev && typeof ev.message === 'string' ? { message: ev.message } : {});
+        } else if (type === 'close') {
+          const payload: { data?: unknown; message?: string; code?: number; reason?: string } = {};
+          if ('code' in ev && typeof ev.code === 'number') payload.code = ev.code;
+          if ('reason' in ev && typeof ev.reason === 'string') payload.reason = ev.reason;
+          fn(payload);
+        } else {
+          fn({});
+        }
+      };
+      map.set(fn, wrapped);
+    }
+    return wrapped;
+  };
+
+  return {
+    get readyState() { return ws.readyState; },
+    get binaryType() { return ws.binaryType; },
+    set binaryType(val: string) {
+      if (val === 'blob' || val === 'arraybuffer') ws.binaryType = val;
+    },
+    get onopen() { return onopenHandler; },
+    set onopen(fn) {
+      onopenHandler = fn;
+      ws.onopen = fn ? ev => { fn(ev); } : null;
+    },
+    get onmessage() { return onmessageHandler; },
+    set onmessage(fn) {
+      onmessageHandler = fn;
+      ws.onmessage = fn ? ev => { fn(ev); } : null;
+    },
+    get onclose() { return oncloseHandler; },
+    set onclose(fn) {
+      oncloseHandler = fn;
+      ws.onclose = fn ? ev => { fn(ev); } : null;
+    },
+    get onerror() { return onerrorHandler; },
+    set onerror(fn) {
+      onerrorHandler = fn;
+      ws.onerror = fn ? ev => { fn(ev); } : null;
+    },
+    addEventListener(
+      type: LowLatencyWsEventType,
+      listener:
+        | ((event: { data?: unknown; message?: string }) => void)
+        | ((event: { data: unknown }) => void)
+        | ((event: { message?: string }) => void),
+      listenerOptions?: boolean | { once?: boolean },
+    ) {
+      ws.addEventListener(type, getWrapped(type, listener as LowLatencyListenerFn), listenerOptions);
+    },
+    removeEventListener(
+      type: LowLatencyWsEventType,
+      listener:
+        | ((event: { data?: unknown; message?: string }) => void)
+        | ((event: { data: unknown }) => void)
+        | ((event: { message?: string }) => void)
+        | (() => void),
+    ) {
+      const wrapped = wrappedByType[type].get(listener);
+      if (wrapped) ws.removeEventListener(type, wrapped);
+    },
+    send(data: string) { ws.send(data); },
+    close() { ws.close(); },
+  };
+}
+
+function createNativeWebSocket(url: string, headers?: Readonly<Record<string, string>>): WebSocket {
+  if (!headers || Object.keys(headers).length === 0) return new WebSocket(url);
+  // Node.js Undici WebSocket supports `{ headers }` as second arg, while DOM lib types do not declare it.
+  const raw: unknown = Reflect.construct(WebSocket, [url, { headers: { ...headers } }]);
+  if (!(raw instanceof WebSocket)) throw new Error('WebSocket 构造返回非实例');
+  return raw;
+}
+
+export function createLowLatencyWs(
+  url: string,
+  options: LowLatencyWsOptions & { fallback: NonNullable<LowLatencyWsOptions['fallback']> },
+): LowLatencySocket;
+export function createLowLatencyWs(url: string, options?: Omit<LowLatencyWsOptions, 'fallback'>): LowLatencyEventSocket;
+export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): LowLatencySocket;
 export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): LowLatencySocket {
   const fallbackConnect = (targetUrl: string): LowLatencySocket => {
-    const fb = options?.fallback ?? ((u: string, hdrs?: Readonly<Record<string, string>>) => {
-      const WsCtor = WebSocket as unknown as new (
-        target: string,
-        init?: { headers?: Readonly<Record<string, string>> },
-      ) => LowLatencySocket;
-      return hdrs && Object.keys(hdrs).length > 0 ? new WsCtor(u, { headers: hdrs }) : new WsCtor(u);
-    });
-    return fb(targetUrl, options?.headers) as LowLatencySocket;
+    if (options?.fallback) return options.fallback(targetUrl, options.headers);
+    return adaptNativeWebSocket(createNativeWebSocket(targetUrl, options?.headers));
   };
 
   let parsed: URL;
@@ -705,10 +803,64 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
 }
 
 /** 兼容 `new WebSocket(url, { headers })` 构造签名的低延迟无压缩客户端适配器。 */
-export const LowLatencyWebSocket = function LowLatencyWebSocketCtor(
-  this: unknown,
-  url: string,
-  init?: { headers?: Readonly<Record<string, string>> },
-): LowLatencyEventSocket {
-  return createLowLatencyWs(url, init?.headers ? { headers: init.headers } : undefined) as LowLatencyEventSocket;
-} as unknown as new (url: string, options?: { headers?: Record<string, string> }) => LowLatencyEventSocket;
+export class LowLatencyWebSocket implements LowLatencyEventSocket {
+  private readonly inner: LowLatencyEventSocket;
+  readonly lowLatency?: boolean;
+
+  constructor(url: string, init?: { headers?: Readonly<Record<string, string>> }) {
+    this.inner = createLowLatencyWs(url, init?.headers ? { headers: init.headers } : undefined);
+    this.lowLatency = this.inner.lowLatency;
+  }
+
+  get readyState(): number { return this.inner.readyState; }
+  get binaryType(): string { return this.inner.binaryType; }
+  set binaryType(val: string) { this.inner.binaryType = val; }
+  get onopen() { return this.inner.onopen; }
+  set onopen(fn) { this.inner.onopen = fn; }
+  get onmessage() { return this.inner.onmessage; }
+  set onmessage(fn) { this.inner.onmessage = fn; }
+  get onclose() { return this.inner.onclose; }
+  set onclose(fn) { this.inner.onclose = fn; }
+  get onerror() { return this.inner.onerror; }
+  set onerror(fn) { this.inner.onerror = fn; }
+
+  addEventListener(
+    type: 'open' | 'error' | 'close',
+    listener: (event: { message?: string }) => void,
+    options?: boolean | { once?: boolean },
+  ): void;
+  addEventListener(
+    type: 'message',
+    listener: (event: { data: unknown }) => void,
+    options?: boolean | { once?: boolean },
+  ): void;
+  addEventListener(
+    type: LowLatencyWsEventType,
+    listener: (event: { data?: unknown; message?: string }) => void,
+    options?: boolean | { once?: boolean },
+  ): void;
+  addEventListener(
+    type: LowLatencyWsEventType,
+    listener:
+      | ((event: { data?: unknown; message?: string }) => void)
+      | ((event: { data: unknown }) => void)
+      | ((event: { message?: string }) => void),
+    options?: boolean | { once?: boolean },
+  ): void {
+    this.inner.addEventListener(type, listener as LowLatencyListenerFn, options);
+  }
+
+  removeEventListener(
+    type: LowLatencyWsEventType,
+    listener:
+      | ((event: { data?: unknown; message?: string }) => void)
+      | ((event: { data: unknown }) => void)
+      | ((event: { message?: string }) => void)
+      | (() => void),
+  ): void {
+    this.inner.removeEventListener(type, listener);
+  }
+
+  send(data: string): void { this.inner.send(data); }
+  close(): void { this.inner.close(); }
+}

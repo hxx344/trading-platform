@@ -422,6 +422,86 @@ export interface Sample {
   captureKind: 'decision' | 'aligned' | null;
 }
 
+export function isRegime(value: unknown): value is Regime {
+  return typeof value === 'string' && (REGIMES as readonly string[]).includes(value);
+}
+
+const optSampleNumber = (value: unknown): number | null => (typeof value === 'number' ? value : null);
+const reqSampleNumber = (value: unknown, field: string, allowSparse: boolean, fallback = 0): number => {
+  if (typeof value === 'number') return value;
+  if (allowSparse && (value === null || value === undefined)) return fallback;
+  throw new TypeError(`样本字段 ${field} 预期为 number`);
+};
+const reqSampleString = (value: unknown, field: string): string => {
+  if (typeof value !== 'string') throw new TypeError(`样本字段 ${field} 预期为 string`);
+  return value;
+};
+
+/** 按字段读取函数构造并校验完整的两腿样本，替代 `Object.fromEntries(...) as unknown as Sample`。 */
+export function decodeSampleFromLookup(
+  get: (field: keyof Sample) => unknown,
+  options?: { allowSparse?: boolean },
+): Sample {
+  const sparse = options?.allowSparse === true;
+  const rawRegime = get('regime');
+  let regime: Regime;
+  if (isRegime(rawRegime)) {
+    regime = rawRegime;
+  } else if (sparse && (rawRegime === null || rawRegime === undefined)) {
+    regime = 'all';
+  } else {
+    throw new TypeError(`样本字段 regime 非法：${String(rawRegime)}`);
+  }
+  const t = reqSampleNumber(get('t'), 't', false);
+  const rawKind = get('captureKind');
+  const captureKind: Sample['captureKind'] = rawKind === 'decision' || rawKind === 'aligned' ? rawKind : null;
+  return {
+    symbol: reqSampleString(get('symbol'), 'symbol'),
+    t,
+    receivedAt: reqSampleNumber(get('receivedAt'), 'receivedAt', sparse, t),
+    regime,
+    ratio: reqSampleNumber(get('ratio'), 'ratio', sparse, 1),
+    aAt: reqSampleNumber(get('aAt'), 'aAt', sparse, 0),
+    aMark: optSampleNumber(get('aMark')),
+    aIndex: optSampleNumber(get('aIndex')),
+    aFunding: optSampleNumber(get('aFunding')),
+    aBid0: reqSampleNumber(get('aBid0'), 'aBid0', sparse, 0),
+    aAsk0: reqSampleNumber(get('aAsk0'), 'aAsk0', sparse, 0),
+    aBid1k: optSampleNumber(get('aBid1k')),
+    aAsk1k: optSampleNumber(get('aAsk1k')),
+    aBid100k: optSampleNumber(get('aBid100k')),
+    aAsk100k: optSampleNumber(get('aAsk100k')),
+    aBidRx: optSampleNumber(get('aBidRx')),
+    aAskRx: optSampleNumber(get('aAskRx')),
+    aBidTk: optSampleNumber(get('aBidTk')),
+    aAskTk: optSampleNumber(get('aAskTk')),
+    aTkAt: optSampleNumber(get('aTkAt')),
+    bAt: reqSampleNumber(get('bAt'), 'bAt', sparse, 0),
+    bMark: optSampleNumber(get('bMark')),
+    bIndex: optSampleNumber(get('bIndex')),
+    bFunding: optSampleNumber(get('bFunding')),
+    bBid0: reqSampleNumber(get('bBid0'), 'bBid0', sparse, 0),
+    bAsk0: reqSampleNumber(get('bAsk0'), 'bAsk0', sparse, 0),
+    bBid1k: optSampleNumber(get('bBid1k')),
+    bAsk1k: optSampleNumber(get('bAsk1k')),
+    bBid100k: optSampleNumber(get('bBid100k')),
+    bAsk100k: optSampleNumber(get('bAsk100k')),
+    bBidRx: optSampleNumber(get('bBidRx')),
+    bAskRx: optSampleNumber(get('bAskRx')),
+    bBidTk: optSampleNumber(get('bBidTk')),
+    bAskTk: optSampleNumber(get('bAskTk')),
+    bTkAt: optSampleNumber(get('bTkAt')),
+    decisionAt: optSampleNumber(get('decisionAt')),
+    aRxAt: optSampleNumber(get('aRxAt')),
+    bRxAt: optSampleNumber(get('bRxAt')),
+    aTkQty: optSampleNumber(get('aTkQty')),
+    bTkQty: optSampleNumber(get('bTkQty')),
+    aTkReceivedAt: optSampleNumber(get('aTkReceivedAt')),
+    bTkReceivedAt: optSampleNumber(get('bTkReceivedAt')),
+    captureKind,
+  };
+}
+
 type Side = 'a' | 'b';
 /** 两腿都是行情流的配对（采样节拍不受 Var 限制，基线按分钟抽样）。 */
 export const bothLive = (key: string): boolean => { const parsed = parsePairKey(key); return !!parsed && isLive(parsed.a.venue) && isLive(parsed.b.venue); };

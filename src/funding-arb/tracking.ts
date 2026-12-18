@@ -1,5 +1,6 @@
 // 公开盘口和实际结算事件的只读模拟。固定观察时点，不读取或写入交易账户。
 import type { DatabaseSync } from 'node:sqlite';
+import { expectSqliteNullableNumber, expectSqliteNumber, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import { settlementSlot } from '../vendor/funding-schedule.ts';
 import { hasSettlementGap, settlementGaps, type PerpetualFundingLeg } from '../vendor/perpetual-funding-history.ts';
 import { matchesSettledLeg } from './settled.ts';
@@ -201,24 +202,43 @@ interface SampleRow {
   sb: number | null; sa: number | null; st: number | null; sf: number | null;
 }
 
+const decodeSampleRow = (row: SqliteRow): SampleRow => ({
+  bucket: expectSqliteNumber(row, 'bucket'),
+  observed: expectSqliteNumber(row, 'observed'),
+  diff: expectSqliteNumber(row, 'diff'),
+  same: expectSqliteNumber(row, 'same'),
+  lb: expectSqliteNullableNumber(row, 'lb'),
+  la: expectSqliteNullableNumber(row, 'la'),
+  lt: expectSqliteNullableNumber(row, 'lt'),
+  lf: expectSqliteNullableNumber(row, 'lf'),
+  sb: expectSqliteNullableNumber(row, 'sb'),
+  sa: expectSqliteNullableNumber(row, 'sa'),
+  st: expectSqliteNullableNumber(row, 'st'),
+  sf: expectSqliteNullableNumber(row, 'sf'),
+});
+
 // 只按两条合约和时间范围走主键。不允许 A→B→A 时跨过中间的 B 继续统计连续时长。
 export function samples(db: DatabaseSync, long: FundingArbVenueLeg, short: FundingArbVenueLeg, from: number, to: number) {
   const list: PairSample[] = [];
   const valued = comparable(long, short);
-  const rows = db.prepare(`
-    SELECT l.bucket_at AS bucket, l.observed_at AS observed, s.ann_rate - l.ann_rate AS diff,
-      l.observed_at = s.observed_at AS same,
-      l.bid AS lb, l.ask AS la, l.book_at AS lt, l.taker_fee_bps AS lf,
-      s.bid AS sb, s.ask AS sa, s.book_at AS st, s.taker_fee_bps AS sf
-    FROM leg_funding_samples l
-    JOIN leg_funding_samples s ON l.asset_key=s.asset_key AND l.bucket_at=s.bucket_at
-    WHERE l.asset_key=? AND l.venue=? AND s.venue=? AND l.bucket_at BETWEEN ? AND ?
-      AND l.contract_id=(SELECT id FROM funding_contracts WHERE identity=?)
-      AND s.contract_id=(SELECT id FROM funding_contracts WHERE identity=?)
-      AND l.observed_at<=? AND s.observed_at<=?
-    ORDER BY l.bucket_at
-  `).all(long.assetKey, long.venue, short.venue, fundingArbBucketFloor(from), fundingArbBucketFloor(to),
-    legIdentity(long), legIdentity(short), to, to) as unknown as SampleRow[];
+  const rows = queryRows(
+    db.prepare(`
+      SELECT l.bucket_at AS bucket, l.observed_at AS observed, s.ann_rate - l.ann_rate AS diff,
+        l.observed_at = s.observed_at AS same,
+        l.bid AS lb, l.ask AS la, l.book_at AS lt, l.taker_fee_bps AS lf,
+        s.bid AS sb, s.ask AS sa, s.book_at AS st, s.taker_fee_bps AS sf
+      FROM leg_funding_samples l
+      JOIN leg_funding_samples s ON l.asset_key=s.asset_key AND l.bucket_at=s.bucket_at
+      WHERE l.asset_key=? AND l.venue=? AND s.venue=? AND l.bucket_at BETWEEN ? AND ?
+        AND l.contract_id=(SELECT id FROM funding_contracts WHERE identity=?)
+        AND s.contract_id=(SELECT id FROM funding_contracts WHERE identity=?)
+        AND l.observed_at<=? AND s.observed_at<=?
+      ORDER BY l.bucket_at
+    `),
+    decodeSampleRow,
+    long.assetKey, long.venue, short.venue, fundingArbBucketFloor(from), fundingArbBucketFloor(to),
+    legIdentity(long), legIdentity(short), to, to,
+  );
   for (const r of rows) {
     const valid = r.same && !long.scaled && !short.scaled && freshPair(r.observed, r.lt, r.st);
     list.push({

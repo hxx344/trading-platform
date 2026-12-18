@@ -5,9 +5,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { createLeadTester } from './lead-streams.ts';
 import { LeadError } from './lead.ts';
+import { adaptNativeWebSocket } from './low-latency-ws.ts';
 import { proxyEnvOnly } from './proxy-env.ts';
 import { ParamsError } from './strategy.ts';
-import type { Connect } from './feeds.ts';
 import type { MarketSpec } from './model.ts';
 import type { LeadAnalyzeView, LeadVenue, LeadView } from './views.ts';
 
@@ -38,7 +38,7 @@ if (!isMainThread && parentPort && workerData && typeof (workerData as WorkerIni
   const tester = createLeadTester({
     leadStoreFile: init.leadStoreFile,
     fetchImpl: fetch,
-    connect: url => new WebSocket(url) as unknown as ReturnType<Connect>,
+    connect: url => adaptNativeWebSocket(new WebSocket(url)),
     now: Date.now,
     monoNow: () => performance.now(),
     log: line => parentPort!.postMessage({ type: 'log', line } satisfies WorkerMessage),

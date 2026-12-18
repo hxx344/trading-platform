@@ -211,12 +211,8 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       return signerState.promise;
     }
     resetSignerState(key);
-    const entry: { key: LighterKey; promise: Promise<LighterSigner>; instance: LighterSigner | null } = {
-      key,
-      instance: null,
-      promise: Promise.resolve(null as unknown as LighterSigner),
-    };
-    entry.promise = signerFactory({
+    let entry!: { key: LighterKey; promise: Promise<LighterSigner>; instance: LighterSigner | null };
+    const promise = signerFactory({
       chainId: config.chainId,
       privateKey: key.privateKey,
       apiKeyIndex: key.apiKeyIndex,
@@ -232,8 +228,9 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       if (signerState === entry) signerState = null;
       throw error;
     });
+    entry = { key, instance: null, promise };
     signerState = entry;
-    return entry.promise;
+    return promise;
   }
 
   async function getAuthToken(key: LighterKey, forceRefresh = false): Promise<string> {

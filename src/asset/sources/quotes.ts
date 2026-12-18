@@ -1,7 +1,7 @@
 // Copied from project_aggregation modules/asset/lib/exchanges.ts (Quote, coingeckoQuotes, quotes, usdPrice) at 0014655.
 // Changes: split out of exchanges.ts; readJson/finite come from ./http.ts; the CoinGecko address is exported for the other
 // sources. Logic, sources and messages are unchanged.
-import { finite, readDatedJson, readJson, type Fetcher } from './http.ts';
+import { asJsonRecord, finite, readDatedJson, readJson, type Fetcher } from './http.ts';
 import { bybitSpotTicker } from './shared-reads.ts';
 
 export type Quote = { price: number; at: string; source: string };
@@ -11,7 +11,7 @@ export async function coingeckoQuotes(fetcher: Fetcher = fetch): Promise<Record<
   const data = await readJson(COINGECKO_QUOTES, {}, fetcher);
   const result: Record<string, Quote> = {};
   for (const [symbol, id] of [['VIRTUAL','virtual-protocol'], ['USDT','tether'], ['USDC','usd-coin']]) {
-    const item = data[id];
+    const item = asJsonRecord(data[id]);
     const price = finite(item?.usd, symbol + ' 价格');
     const at = finite(item?.last_updated_at, symbol + ' 行情时间') * 1000;
     if (price <= 0 || Date.now()-at > 900000 || at-Date.now() > 60000) throw new Error('行情数据已过期，保留上次单价');
@@ -23,10 +23,12 @@ export async function quotes(fetcher:Fetcher=fetch):Promise<Record<string,Quote>
   try{return await coingeckoQuotes(fetcher);}catch(primaryError){
     try{
       const { data, receivedAt }=await readDatedJson('https://api.coinbase.com/v2/exchange-rates?currency=USD',{},fetcher);
-      if(data.data?.currency!=='USD')throw new Error('报价基础币种不是 USD');
+      const inner=asJsonRecord(data.data);
+      if(inner?.currency!=='USD')throw new Error('报价基础币种不是 USD');
+      const rates=asJsonRecord(inner.rates);
       const result:Record<string,Quote>={};
       for(const coin of ['VIRTUAL','USDT','USDC']){
-        const rate=finite(data.data.rates?.[coin],coin+' 兑换率');
+        const rate=finite(rates?.[coin],coin+' 兑换率');
         if(rate<=0)throw new Error('兑换率必须大于零');
         result[coin]={price:1/rate,at:new Date(receivedAt).toISOString(),source:'Coinbase / USD（获取时间）'};
       }

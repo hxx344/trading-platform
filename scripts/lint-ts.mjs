@@ -3,8 +3,8 @@
 // Enforces on production code (`src/`, `web/src/`, `tools/`):
 //   - Hard block (0 allowed): `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `as any` / `<any>`,
 //     `.only(` / `{ only: true }`, `debugger`, `console.log` / `console.debug`.
-//   - Ratchet baseline (decrease allowed, increase blocked): explicit `any` (`EXPLICIT_ANY_BASELINE`, 2 legacy sites)
-//     and double cast `as unknown as` (`AS_UNKNOWN_AS_BASELINE`, 114 legacy sites across 63 files).
+//   - Ratchet baseline (decrease allowed, increase blocked): explicit `any` (`EXPLICIT_ANY_BASELINE`, 1 legacy site)
+//     and double cast `as unknown as` (`AS_UNKNOWN_AS_BASELINE`, 15 legacy sites across 10 files).
 // Enforces on test suites (`test/`, `web/test/`, `web/browser/`):
 //   - Hard block (0 allowed): `.only(` / `{ only: true }`, `debugger`.
 //
@@ -34,65 +34,16 @@ const TS_SINGLE_LINE_DIRECTIVE_RE = /^\/\/+\s*@ts-(ignore|expect-error|nocheck)\
 const TS_BLOCK_FIRST_DIRECTIVE_RE = /^\/\*+\s*\*?\s*@ts-(ignore|expect-error|nocheck)\b/;
 const TS_BLOCK_CONT_DIRECTIVE_RE = /^\s*\*?\s*@ts-(ignore|expect-error|nocheck)\b/;
 
-/** Legacy explicit `any` sites in v0.306.0 (ratchet-only: never allow increase or new files). */
+/** Legacy explicit `any` sites (ratchet-only: 2 in v0.306.0 -> 1 in v0.313.0; never allow increase or new files). */
 export const EXPLICIT_ANY_BASELINE = Object.freeze({
-  'src/asset/sources/http.ts': 1,
   'src/vendor/decimal.d.mts': 1,
 });
 
-/** Exact per-file `as unknown as` baseline in v0.306.0 (63 files, 114 total; ratchet-only). */
+/** Exact per-file `as unknown as` baseline (ratchet-only: 114/63 in v0.306.0 -> 15/10 in v0.313.0). */
 export const AS_UNKNOWN_AS_BASELINE = Object.freeze({
-  'src/apyx/flash-loop-engine.ts': 1,
   'src/apyx/flash-loop-watcher.ts': 1,
   'src/apyx/store.ts': 3,
   'src/apyx/wallet.ts': 1,
-  'src/asset/sources/variational-python.ts': 1,
-  'src/cex-wick/recording-codec.ts': 1,
-  'src/cex-wick/recording-store.ts': 2,
-  'src/cex-wick/venues/bitget-feed.ts': 1,
-  'src/cex-wick/venues/bitget-private.ts': 1,
-  'src/cex-wick/venues/gate-feed.ts': 1,
-  'src/cex-wick/venues/gate-private.ts': 1,
-  'src/core/lighter-signer.ts': 4,
-  'src/daily-report/store.ts': 1,
-  'src/eth/node-stream.ts': 1,
-  'src/funding-arb/tracking-archive.ts': 3,
-  'src/funding-arb/tracking.ts': 1,
-  'src/fundingbook/store.ts': 5,
-  'src/legs/executor.ts': 1,
-  'src/legs/job-history.ts': 3,
-  'src/live/lighter-market.ts': 1,
-  'src/live/lighter.ts': 1,
-  'src/live/low-latency-ws.ts': 2,
-  'src/mev/risk.ts': 1,
-  'src/mev/store.ts': 1,
-  'src/monitor/goldoil-market.ts': 1,
-  'src/monitor/perpetual-feed.ts': 1,
-  'src/monitor/settlement-store.ts': 1,
-  'src/monitor/store.ts': 8,
-  'src/monitor/variational-transport.ts': 1,
-  'src/news/feed.ts': 1,
-  'src/options/engine.ts': 1,
-  'src/options/iv-store.ts': 2,
-  'src/service/crowdsec-collector.ts': 1,
-  'src/service/dependency-history.ts': 3,
-  'src/service/feishu.ts': 1,
-  'src/service/stream.ts': 1,
-  'src/token-regime/store.ts': 5,
-  'src/var-screener/external-funding.ts': 1,
-  'src/var-screener/feed.ts': 1,
-  'src/varlighter/arb-adaptive.ts': 2,
-  'src/varlighter/engine.ts': 2,
-  'src/varlighter/lead-runtime-worker.ts': 1,
-  'src/varlighter/lead-worker.ts': 1,
-  'src/varlighter/order-bench.ts': 2,
-  'src/varlighter/scalp-live.ts': 1,
-  'src/varlighter/scalp.ts': 1,
-  'src/varlighter/store.ts': 5,
-  'src/varlighter/strategy.ts': 1,
-  'src/varlighter/tick-worker.ts': 1,
-  'tools/mcp/var-screener.ts': 8,
-  'tools/varlighter/backtest.ts': 2,
   'web/src/apyx-flash-loop-binding.ts': 1,
   'web/src/apyx-vault-binding.ts': 1,
   'web/src/apyx-vault-deploy.ts': 1,

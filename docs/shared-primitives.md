@@ -109,14 +109,32 @@
 
 ---
 
-## 6. Wave 4 推广接入清单（本次未改，后续分批迁移）
+## 6. Wave 4 推广接入进度与类型安全加固
 
-| 优先级 | 目标模块 / 文件 | 推荐接入原语 | 备注 |
-| --- | --- | --- | --- |
-| P1 | `src/monitor/store.ts`、`src/monitor/settlement-store.ts`、`src/service/dependency-history.ts` | `sqlite-base.ts`（`openManagedSqlite` + `checkpointPassive`） | 替换重复 PRAGMA 与事务模板，接入空闲 WAL 检查点 |
-| P1 | `src/fundingbook/store.ts`、`src/token-regime/store.ts`、`src/options/iv-store.ts`、`src/daily-report/store.ts` | `sqlite-base.ts`（`openManagedSqlite` + `ensureColumns` + `withImmediateTransaction`） | 统一幂等加列与事务错误处理 |
-| P1 | `src/monitor/settlement-collector.ts`、`src/vendor/anthropic-market.mjs`、`src/var-screener/external-funding.ts` | `http-guard.ts`（`createHttpGuard` + `parseRetryAfterMs` + `boundedResponseStream`） | 统一 403/429/418 冷却与脱敏日志 |
-| P2 | `src/varlighter/margin-guardian.ts`、`src/funding-arb/alerts.ts`、`src/cap-yt/alerts.ts` | `alert-hysteresis.ts`（`createAlertHysteresis`） | 收敛独立触发/恢复迟滞带与 L228/L230 过期样本守卫 |
-| P2 | `src/cex-wick/engine.ts`、`src/crossex/engine.ts`、`src/exdiv-arb/engine.ts` | `safety-primitives.ts`（`CommandOutbox`、`BrandedUnits`） | 统一未知单锁号、L093 查无证明与 L227 分批规划 |
-| P2 | `src/dual-leg/market-reader.ts`、`src/apyx/flash-loop-watcher.ts`、`src/varlighter/recorder.ts` | `safety-primitives.ts`（`HighWaterGuard`） | 统一代际围栏、L214 续录水位与 L223 三层自愈 |
-| P3 | `src/store.ts`（`executor-live.sqlite`） | 仅在独立 R3 专项评审并验证相邻正式包双向接管后接入 | 本批严禁触碰主执行库 |
+- **Wave 4 风险等级**：R2（公共底座推广、后端/工具链类型加固与编译器严格度提升；零 SQLite schema/行为破坏，严禁触碰主执行库 `src/store.ts`）
+- **Wave 4 开发基线与回滚版本**：`v0.312.0`（`2686ae21`）；全部改造不修改既有表结构、配置文件格式与跨进程 IPC 协议，必要时可直接无损回滚至 `v0.312.0`。
+
+### 6.1 公共底座迁移进度表
+
+| 优先级 | 目标模块 / 文件 | 接入原语 | 状态（Wave 4） | 关键语义与兼容说明 |
+| --- | --- | --- | --- | --- |
+| P1 | `src/monitor/store.ts`、`src/monitor/settlement-store.ts`、`src/service/dependency-history.ts` | `sqlite-base.ts`（`openManagedSqlite` + `withImmediateTransaction` + `checkpointPassive` + `queryRows`） | **已完成** | 100% 保持原 PRAGMA（`busy_timeout` 2000/25/200、`cache_size` -512/-2048/-256、`WAL`/`NORMAL`/`FILE`/4 MiB），接入空闲 PASSIVE 检查点与强类型行读取 |
+| P1 | `src/fundingbook/store.ts`、`src/token-regime/store.ts`、`src/options/iv-store.ts`、`src/daily-report/store.ts` | `sqlite-base.ts`（`openManagedSqlite` + `ensureColumns` + `withImmediateTransaction` + `checkpointPassive` + `queryOne`/`queryRows`） | **已完成** | 统一幂等加列（`history_contracts.listed_at`、`token-regime` 扩展列）、嵌套 SAVEPOINT 事务与 503 降级模式；`token-regime` 保持关闭前 PASSIVE 检查点与提交后更新 L214 水位 |
+| P1 | `src/monitor/settlement-collector.ts`、`src/var-screener/external-funding.ts` | `http-guard.ts`（`createHttpGuard` + `parseRetryAfterMs` + `createBoundedSignal` + `boundedResponseStream` + `HttpGuardError` + `formatSanitizedHttpError`） | **已完成** | 保留 `settlement-collector` 固定冷却（403=300s、429/418=60s、`backoffFactor=1`、`jitter=0`）与持久化冷却回载；保留 `external-funding` 5–120s `Retry-After`、L206 中止信号清理、BOM 兼容 JSON 读取与 L207/L215 脱敏 |
+| P1 | `src/vendor/anthropic-market.mjs` | `http-guard.ts` | 待后续波次 | 本批未改动 `vendor/*.mjs` 外部只读抓取脚本 |
+| P2 | `src/cap-yt/alerts.ts` | `alert-hysteresis.ts`（`createAlertHysteresis`） | **已完成** | 全部 6 条阈值告警规则统一复用 `createAlertHysteresis`，保持 `CapYtAlertRuleState` 持久化快照与 L228 `evidenceComplete` 守卫（`pt_buy_window`） |
+| P2 | `src/funding-arb/alerts.ts` | `alert-hysteresis.ts`（`createAlertHysteresis`） | **已完成（2d 价差规则）** | 2d 节自选开/平仓价差规则（`watch:open` / `watch:close`）迁至 `createAlertHysteresis`（`sourceAvailable: !row.book.ratioGuarded`），保持 `StoredAlertRuleState` 快照兼容；1/2a/2b/2c 节因含严格 `<`、90s 断档重置、回滚兼容 `flipCount` 与 L230 多候选逻辑，保持原专用实现 |
+| P2 | `src/varlighter/margin-guardian.ts` | `alert-hysteresis.ts` | 待后续波次 | 含多级强平保护与杠杆动作耦合，留待专项验证后迁移 |
+| P2 | `src/cex-wick/engine.ts`、`src/crossex/engine.ts`、`src/exdiv-arb/engine.ts` | `safety-primitives.ts`（`CommandOutbox`、`BrandedUnits`） | 待后续波次 | 涉及实盘状态机持久化格式，留待独立 R3 专项迁移 |
+| P2 | `src/dual-leg/market-reader.ts`、`src/apyx/flash-loop-watcher.ts`、`src/varlighter/recorder.ts` | `safety-primitives.ts`（`HighWaterGuard`） | 待后续波次 | 留待后续波次统一接入 |
+| P3 | `src/store.ts`（`executor-live.sqlite`） | 仅在独立 R3 专项评审并验证相邻正式包双向接管后接入 | **禁止触碰** | Wave 4 严格零触碰主执行库 |
+
+> 同步补充 `src/core/sqlite-base.ts` 零强转强类型读取原语：`queryRows`、`queryOne`、`expectSqliteString`、`expectSqliteNullableString`、`expectSqliteNumber`、`expectSqliteNullableNumber`、`expectSqliteEnum`、`expectSqliteNullableEnum`（行/列类型或有限数值不符时显式抛 `TypeError`，绝不静默降级）。
+
+### 6.2 `lint:ts` 基线压降与 `tsconfig.json` 加固记录（Wave 4 `w4-ts-hardening`）
+
+- **`as unknown as` 基线压降**：
+  - 切片范围内（后端 `src/` 排除 `src/apyx/**` 与 `src/service/main.ts`，及全部 `tools/`）：**89 → 0**（**47 → 0 文件，100% 清零**），通过强类型 SQLite 行解码器、运行时类型守卫 / 窄解析器、`adaptNativeWebSocket` + `LowLatencyWebSocket` 类适配器与 `Reflect` 运行时守卫替换全部双重强转。
+  - 全仓 `scripts/lint-ts.mjs` 基线总额：**114 → 25**（**63 → 16 文件**）；保留的 25 处均位于本切片零冲突禁改边界内（`src/apyx/*` 6 处、`src/service/main.ts` 3 处、`web/src/*` 16 处），未做任何修改以便多分支零冲突合并。
+- **遗留显式 `any` 基线压降**：**2 → 1**（消除 `src/asset/sources/http.ts` 的 `Record<string, any>` 并升级全部调用方为 `Record<string, unknown>`；保留 `src/vendor/decimal.d.mts` 1 处上游 `decimal.js` v10.6.0 原样 MIT 类型声明）。
+- **`tsconfig.json` 严格编译选项加固**：在既有 `strict: true`、`noFallthroughCasesInSwitch: true`、`erasableSyntaxOnly: true`、`verbatimModuleSyntax: true` 基础上，零回归启用 `noImplicitOverride: true`（补齐 `src/varlighter/lead-streams.ts` 4 处 `override` 修饰符）、`forceConsistentCasingInFileNames: true`、`allowUnreachableCode: false`、`allowUnusedLabels: false`。

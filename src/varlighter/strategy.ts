@@ -422,7 +422,15 @@ export function upgradePosition<T extends Position | ClosedTrade>(raw: unknown, 
   if (typeof raw.aEntry === 'number') return { ...raw, symbol, direction } as T;
   if (typeof raw.varEntry !== 'number' || typeof raw.rhEntry !== 'number') return null;
   const { varEntry, rhEntry, varExit, rhExit, ...rest } = raw;
-  const upgraded: Record<string, unknown> = { ...rest, symbol, direction, aEntry: varEntry, bEntry: rhEntry, ratio: 1, aFeeBps: legacyFees.aFeeBps, bFeeBps: legacyFees.bFeeBps };
-  if (typeof varExit === 'number' && typeof rhExit === 'number') { upgraded.aExit = varExit; upgraded.bExit = rhExit; }
-  return upgraded as unknown as T;
+  return {
+    ...rest,
+    symbol,
+    direction,
+    aEntry: varEntry,
+    bEntry: rhEntry,
+    ratio: 1,
+    aFeeBps: legacyFees.aFeeBps,
+    bFeeBps: legacyFees.bFeeBps,
+    ...(typeof varExit === 'number' && typeof rhExit === 'number' ? { aExit: varExit, bExit: rhExit } : {}),
+  } as T;
 }

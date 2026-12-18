@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Action, Market, PositionSide } from '../contracts.ts';
+import { expectSqliteNumber, expectSqliteString, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import type { Job, Preview } from './executor.ts';
 
 export interface JobMarketFilter { where: string; params: readonly string[] }
@@ -20,6 +21,12 @@ export interface JobFillHistory {
   fills(id: string): JobFills;
 }
 
+const decodeHistoryRow = (r: SqliteRow): HistoryRow => ({
+  row: expectSqliteNumber(r, 'row'),
+  id: expectSqliteString(r, 'id'),
+  createdAt: expectSqliteNumber(r, 'createdAt'),
+});
+
 export function createJobHistory(db: DatabaseSync, fills: JobFillHistory['fills'], marketCondition: PairJobRecords['marketCondition']): JobFillHistory & {
   recent(count: number, market?: Market): { id: string }[];
 } {
@@ -32,8 +39,13 @@ export function createJobHistory(db: DatabaseSync, fills: JobFillHistory['fills'
       const through = Math.max(after, (db.prepare('SELECT COALESCE(MAX(rowid), 0) AS row FROM jobs').get() as { row: number }).row);
       if (through === after) return { through, rows: [] };
       const { where, params } = marketCondition(market);
-      const rows = db.prepare(`SELECT rowid AS row, id, created_at AS createdAt FROM jobs WHERE rowid > ? AND rowid <= ? AND (${where}) ORDER BY rowid`)
-        .all(after, through, ...params) as unknown as HistoryRow[];
+      const rows = queryRows(
+        db.prepare(`SELECT rowid AS row, id, created_at AS createdAt FROM jobs WHERE rowid > ? AND rowid <= ? AND (${where}) ORDER BY rowid`),
+        decodeHistoryRow,
+        after,
+        through,
+        ...params,
+      );
       return { through, rows };
     },
     versions(ids) {
@@ -52,13 +64,25 @@ export function createJobHistory(db: DatabaseSync, fills: JobFillHistory['fills'
       if (cached && cached.count >= count && cached.through <= through) {
         next = cached;
         if (through !== cached.through) {
-          const delta = db.prepare(`${select} WHERE rowid > ? AND rowid <= ? AND (${where}) ${order}`)
-            .all(cached.through, through, ...params, cached.count) as unknown as HistoryRow[];
+          const delta = queryRows(
+            db.prepare(`${select} WHERE rowid > ? AND rowid <= ? AND (${where}) ${order}`),
+            decodeHistoryRow,
+            cached.through,
+            through,
+            ...params,
+            cached.count,
+          );
           const rows = [...delta, ...cached.rows].sort((a, b) => b.createdAt - a.createdAt || b.row - a.row).slice(0, cached.count);
           next = { through, count: cached.count, rows };
         }
       } else {
-        const rows = db.prepare(`${select} WHERE rowid <= ? AND (${where}) ${order}`).all(through, ...params, count) as unknown as HistoryRow[];
+        const rows = queryRows(
+          db.prepare(`${select} WHERE rowid <= ? AND (${where}) ${order}`),
+          decodeHistoryRow,
+          through,
+          ...params,
+          count,
+        );
         next = { through, count, rows };
       }
       if (!db.isTransaction) recentByMarket.set(market, next);

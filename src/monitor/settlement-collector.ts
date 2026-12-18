@@ -6,7 +6,7 @@ import { isFundingArbVenueId, type BackfillDetails, type BackfillIssue, type Bac
   type BackfillRetry, type BackfillRetryResult } from '../funding-arb/types.ts';
 import { failureKind, failureText, gapDetails, lanes, shortReason, stages, type Lane } from './settlement-diagnostics.ts';
 import { untilAborted } from '../until-aborted.ts';
-import { anySignal } from '../any-signal.mjs';
+import { createBoundedSignal, createHttpGuard } from '../core/http-guard.ts';
 import { confirmedListing, perpetualPriceIdentity } from '../vendor/perpetual-price-history.ts';
 import { fundingHistorySupported, type PerpetualFundingReader } from '../vendor/perpetual-funding-reader.mjs';
 import { validateFundingPairs, type FundingArchiveProgress, type PerpetualFundingHistoryStore,
@@ -87,7 +87,21 @@ function newEntry(market: PerpetualMarket, now: number): Entry {
 export function createSettlementCollector({ clock, store, cache, reader, quotes, getMarket, cacheLimit = 128 }: Options) {
   const entries = new Map<string, Entry>(), restore = new Set<Entry>(), full = new Map<Entry, PerpetualFundingLeg>();
   const listings = new Map<string, number>();
-  const busy = new Set<string>(), until = store.cooldowns(), spacing = new Map<string, number>();
+  const busy = new Set<string>(), spacing = new Map<string, number>();
+  const hostGuard = createHttpGuard({
+    now: clock,
+    maxCooldownMs: 900_000,
+    cooldownStatuses: [403, 429, 418],
+    cooldownByStatus: { 403: 300_000, 429: 60_000, 418: 60_000 },
+    backoffFactor: 1,
+    cooldownJitterRatio: 0,
+  });
+  const initNow = clock();
+  for (const [host, retryAt] of store.cooldowns()) {
+    if (retryAt > initNow) {
+      hostGuard.recordCooldown(host, 429, { floorMs: 1, retryAfterMs: retryAt - initNow, at: initNow });
+    }
+  }
   const jobs = new Set<Promise<void>>(), hostLast = new Map<string, number>(), turns = new Map<string, number>();
   const samples = new Map<string, Sample[]>(), pendingSince = new Map<string, number>();
   let priorities: ReadonlyMap<string, number> = new Map();
@@ -210,8 +224,8 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     } catch { return; }
     const retry = saved.hostRetryAt, now = clock();
     if (typeof retry === 'number' && Number.isSafeInteger(retry) && retry > now && retry <= now + 900_000
-      && retry > (until.get(e.host) ?? 0)) {
-      until.set(e.host, retry);
+      && retry > hostGuard.cooldownUntil(e.host, now)) {
+      hostGuard.recordCooldown(e.host, 429, { floorMs: 1, retryAfterMs: retry - now, at: now });
       store.defer(e.host, retry);
     }
     try {
@@ -365,10 +379,11 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     next[lane] = { at: now + Math.min(300_000, 60_000 * 2 ** Math.min(3, failures - 1)), failures,
       ...failureKind(error), target: lane === 'repair' ? e.hole?.from : item.range.to };
     if (reason?.status === 429 || reason?.status === 418 || reason?.status === 403) {
-      const floor = reason.status === 403 ? 300_000 : 60_000;
-      const retry = Number.isFinite(reason.retryAfterMs) ? Math.max(floor, Math.min(900_000, reason.retryAfterMs!)) : floor;
-      next.cooldown = Math.max(until.get(e.host) ?? 0, now + retry);
-      until.set(e.host, next.cooldown);
+      hostGuard.recordCooldown(e.host, reason.status, {
+        retryAfterMs: Number.isFinite(reason.retryAfterMs) ? reason.retryAfterMs : null,
+        at: now,
+      });
+      next.cooldown = hostGuard.cooldownUntil(e.host, now);
     }
     // 页码会随新结算漂移。整页落在旧游标之后时从最新页重新定位，不改时间水位。
     if (item.page && reason?.message?.includes('did not advance')) {
@@ -470,7 +485,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
 
   async function collectOne(item: Work, controller: AbortController) {
     const { entry: e, range, page } = item;
-    const signal = anySignal([controller.signal], 25_000);
+    const signal = createBoundedSignal([controller.signal], 25_000);
     try {
       if (page !== undefined) {
         if (!reader.bitgetPage) throw Error('缺少逐页历史读取器');
@@ -511,7 +526,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       if (!pendingSince.has(e.market.exchange)) pendingSince.set(e.market.exchange, now);
       if (!e.loaded || e.broken || e.data.status === 'unsupported' || e.controller) continue;
       const host = e.host;
-      if (busy.has(host) || now < (until.get(host) ?? 0) || now < (spacing.get(host) ?? 0)) continue;
+      if (busy.has(host) || hostGuard.cooldownRemainingMs(host, now) > 0 || now < (spacing.get(host) ?? 0)) continue;
       try { syncTerms(e); } catch { fault(e); break; }
       const manual = e.retry && work(e, now, e.retry.lane);
       const candidate = manual ?? work(e, now);
@@ -593,19 +608,19 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       const task = describe(e, now), { exchange, boundary } = task;
       broken ||= e.broken;
       archive.set(e.key, task);
-      if (task.state !== 'unsupported' && (!boundary || (until.get(e.host) ?? 0) > now)) waiting.add(exchange);
+      if (task.state !== 'unsupported' && (!boundary || hostGuard.cooldownRemainingMs(e.host, now) > 0)) waiting.add(exchange);
     }
     for (const exchange of waiting) {
       const points = samples.get(exchange) ?? [];
       const last = points.at(-1)?.at ?? pendingSince.get(exchange) ?? now;
       venues.set(exchange, { speed: speed(points, 'recent', now), deepSpeed: speed(points, 'deep', now),
-        cooldownUntil: until.get(hostOf(exchange)) ?? 0, stalled: now - last >= 90_000 });
+        cooldownUntil: hostGuard.cooldownUntil(hostOf(exchange), now), stalled: now - last >= 90_000 });
     }
     return { legs: new Map(), venues, archive, diagnostics: true, ...(broken ? { storageError } : {}) };
   }
 
   function earliest(e: Entry, lane: Lane) {
-    return Math.max(e.state[lane].at, until.get(e.host) ?? 0, spacing.get(e.host) ?? 0, ioRetry,
+    return Math.max(e.state[lane].at, hostGuard.cooldownUntil(e.host), spacing.get(e.host) ?? 0, ioRetry,
       lane === 'head' ? Math.max(e.data.nextRefreshAt ?? 0, firstDue(e)) : lane === 'repair' ? e.hole?.due ?? 0
         : e.state.boundary === 'limit' ? e.state.probeAt : 0);
   }
@@ -626,7 +641,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     });
     const recheck = [s.head.empty && '最近窗口尚无新结算', s.empty && !s.back.failures && '追溯窗口未查到更早记录'].filter(Boolean).join('、');
     const gaps = gapDetails(store, e.id, s, tail(e), e.hole?.from, e.active,
-      Math.max(until.get(e.host) ?? 0, spacing.get(e.host) ?? 0, ioRetry), earliest(e, 'head'), gapPage);
+      Math.max(hostGuard.cooldownUntil(e.host, now), spacing.get(e.host) ?? 0, ioRetry), earliest(e, 'head'), gapPage);
     return { venue, symbol, base, listedAt: e.listedAt, from: s.from || null, to: s.to || null,
       short: task.short, limited: task.boundary === 'limit', probeAt: task.boundary === 'limit' ? earliest(e, 'back') : undefined,
       recheck: recheck || undefined, failures, ...gaps, active: !!e.controller };

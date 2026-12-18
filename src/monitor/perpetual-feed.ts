@@ -82,7 +82,7 @@ function catalogSignature(markets: readonly PerpetualMarket[]): string {
 
 export function createPerpetualFeed({
   exchanges = EXCHANGES, discover = discoverMarkets, subscriptions = createSubscriptions, parse = parseMessage, control = getControlResponse,
-  fetchImpl, WebSocketImpl = LowLatencyWebSocket as unknown as PerpetualSocketFactory, now: clock = Date.now, log = line => process.stderr.write(`${line}\n`),
+  fetchImpl, WebSocketImpl = LowLatencyWebSocket, now: clock = Date.now, log = line => process.stderr.write(`${line}\n`),
   staleAfterMs = 30_000, retryMs = 5_000, discoveryIntervalMs = PERPETUAL_DISCOVERY_MS, observationIntervalMs = PERPETUAL_OBSERVATION_MS,
   watchdogIntervalMs = 10_000, quoteTimeoutMs = 45_000,
 }: PerpetualFeedOptions = {}) {

@@ -1,6 +1,6 @@
 // 资金费组合自己的数据库（fundingbook.sqlite，docs/fundingbook.md 第 7 节）：已结算资金费、小时收盘价、
 // 各序列已查询的范围、参数、模拟盘与每轮规划。只有本模块写。丢掉这个文件丢的是模拟盘与规划记录，行情历史会重新回补。
-import { DatabaseSync } from 'node:sqlite';
+import { expectSqliteNumber, openManagedSqlite, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import { StateFormatError, storedSettings } from './model.ts';
 import { storedBook, type PaperBook } from './paper.ts';
 import type { FundingRecord, PricePoint } from './stats.ts';
@@ -19,32 +19,41 @@ type StoredState<T> = { status: 'missing' } | { status: 'invalid'; reason: strin
 const PENDING_SETTINGS = 'settings-recovery';
 const REPLAN = 'history-replan';
 
-export function openFundingBookStore(file: string) {
-  const db = new DatabaseSync(file);
-  try {
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
-    CREATE TABLE IF NOT EXISTS funding (leg TEXT NOT NULL, time INTEGER NOT NULL, rate REAL NOT NULL, PRIMARY KEY (leg, time)) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS prices (base TEXT NOT NULL, time INTEGER NOT NULL, close REAL NOT NULL, PRIMARY KEY (base, time)) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS coverage (key TEXT PRIMARY KEY, from_ms INTEGER, to_ms INTEGER, error TEXT, retry_at INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS history_contracts (leg TEXT PRIMARY KEY, identity TEXT NOT NULL, since INTEGER NOT NULL, seen INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS price_sources (base TEXT PRIMARY KEY, leg TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS price_sources_leg ON price_sources(leg);
-    CREATE TABLE IF NOT EXISTS funding_gaps (leg TEXT NOT NULL, day INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, retry INTEGER NOT NULL, PRIMARY KEY (leg, day)) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS rounds (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, summary TEXT NOT NULL, detail TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL);`);
-  } catch (error) { db.close(); throw error; }
+const decodeFundingRecord = (row: SqliteRow): FundingRecord => ({
+  time: expectSqliteNumber(row, 'time'),
+  rate: expectSqliteNumber(row, 'rate'),
+});
 
-  const transaction = <T>(work: () => T): T => {
-    db.exec('BEGIN IMMEDIATE');
-    try { const result = work(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
-  };
+const decodePricePoint = (row: SqliteRow): PricePoint => ({
+  time: expectSqliteNumber(row, 'time'),
+  close: expectSqliteNumber(row, 'close'),
+});
+
+export function openFundingBookStore(file: string) {
+  const managed = openManagedSqlite(file, {
+    busyTimeoutMs: 2000,
+    cacheSize: -256,
+    initSql: `
+      CREATE TABLE IF NOT EXISTS funding (leg TEXT NOT NULL, time INTEGER NOT NULL, rate REAL NOT NULL, PRIMARY KEY (leg, time)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS prices (base TEXT NOT NULL, time INTEGER NOT NULL, close REAL NOT NULL, PRIMARY KEY (base, time)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS coverage (key TEXT PRIMARY KEY, from_ms INTEGER, to_ms INTEGER, error TEXT, retry_at INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS history_contracts (leg TEXT PRIMARY KEY, identity TEXT NOT NULL, since INTEGER NOT NULL, seen INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS price_sources (base TEXT PRIMARY KEY, leg TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS price_sources_leg ON price_sources(leg);
+      CREATE TABLE IF NOT EXISTS funding_gaps (leg TEXT NOT NULL, day INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, retry INTEGER NOT NULL, PRIMARY KEY (leg, day)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS rounds (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, summary TEXT NOT NULL, detail TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+    `,
+  });
+  const { db } = managed;
+
+  const transaction = <T>(work: () => T): T => managed.withImmediateTransaction(() => work());
   // 老进度只能证明被查询过。保留已绑定来源的记录和待补日期，由连续性检查重新验证。
   // 回滚期间的无身份写入只污染同一资金费腿，或同一基础资产的小时线。
   try {
     transaction(() => {
-      const upgrade = !db.prepare("SELECT 1 FROM pragma_table_info('history_contracts') WHERE name='listed_at'").get();
-      if (upgrade) db.exec(`ALTER TABLE history_contracts ADD COLUMN listed_at INTEGER;
-        UPDATE coverage SET from_ms=NULL, to_ms=NULL, error=NULL, retry_at=0 WHERE key GLOB 'history:funding:*'`);
+      const upgrade = managed.ensureColumns('history_contracts', [{ name: 'listed_at', definition: 'INTEGER' }]).length > 0;
+      if (upgrade) db.exec("UPDATE coverage SET from_ms=NULL, to_ms=NULL, error=NULL, retry_at=0 WHERE key GLOB 'history:funding:*'");
       const old = db.prepare("SELECT key FROM coverage WHERE key GLOB 'funding:*' OR key GLOB 'price:*'").all();
       for (const row of old) {
         const key = String(row.key);
@@ -61,7 +70,7 @@ export function openFundingBookStore(file: string) {
       }
       if (old.length || upgrade) db.exec("INSERT OR REPLACE INTO state(key,json,updated_at) SELECT 'history-replan','true',at FROM rounds ORDER BY id DESC LIMIT 1");
     });
-  } catch (error) { db.close(); throw error; }
+  } catch (error) { managed.close(); throw error; }
   const putFunding = db.prepare('INSERT INTO funding(leg, time, rate) VALUES (?, ?, ?) ON CONFLICT(leg, time) DO UPDATE SET rate = excluded.rate');
   const readFunding = db.prepare('SELECT time, rate FROM funding WHERE leg = ? AND time > ? ORDER BY time');
   const rangeFunding = db.prepare('SELECT time, rate FROM funding WHERE leg = ? AND time BETWEEN ? AND ? ORDER BY time');
@@ -209,14 +218,14 @@ export function openFundingBookStore(file: string) {
         for (const gap of gaps) addGap.run(leg, dayOf(gap.from), gap.from, gap.to, retry);
       });
     },
-    funding: (leg: string, after: number): FundingRecord[] => readFunding.all(leg, after) as unknown as FundingRecord[],
-    fundingRange: (leg: string, from: number, to: number): FundingRecord[] => rangeFunding.all(leg, from, to) as unknown as FundingRecord[],
-    recentFunding: (leg: string, until: number): FundingRecord[] => recentFunding.all(leg, until).reverse() as unknown as FundingRecord[],
-    nextFunding: (leg: string, after: number): FundingRecord[] => nextFunding.all(leg, after) as unknown as FundingRecord[],
+    funding: (leg: string, after: number): FundingRecord[] => queryRows(readFunding, decodeFundingRecord, leg, after),
+    fundingRange: (leg: string, from: number, to: number): FundingRecord[] => queryRows(rangeFunding, decodeFundingRecord, leg, from, to),
+    recentFunding: (leg: string, until: number): FundingRecord[] => queryRows(recentFunding, decodeFundingRecord, leg, until).reverse(),
+    nextFunding: (leg: string, after: number): FundingRecord[] => queryRows(nextFunding, decodeFundingRecord, leg, after),
     addPrices(base: string, points: readonly PricePoint[], coverageKey: string, coverage: Coverage): void {
       transaction(() => { for (const { time, close } of points) putPrice.run(base, time, close); putCoverage.run(coverageKey, coverage.from, coverage.to, coverage.error, coverage.retryAt); });
     },
-    prices: (base: string, after: number): PricePoint[] => readPrices.all(base, after) as unknown as PricePoint[],
+    prices: (base: string, after: number): PricePoint[] => queryRows(readPrices, decodePricePoint, base, after),
     hasPrices: (base: string): boolean => !!hasPrice.get(base),
     rounds(limit: number): StoredRound[] {
       return (listRounds.all(limit) as { id: number; at: number; summary: string }[]).map(row => ({ id: row.id, at: row.at, summary: JSON.parse(row.summary) as unknown }));
@@ -240,6 +249,7 @@ export function openFundingBookStore(file: string) {
         }
       });
     },
-    close(): void { db.close(); },
+    checkpointPassive: () => managed.checkpointPassive(),
+    close(): void { managed.close(); },
   };
 }

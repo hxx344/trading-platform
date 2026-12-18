@@ -1,7 +1,8 @@
 // Dedicated SQLite store for platform-wide daily AI reports (daily-report.sqlite), isolated from executor-live.sqlite
 // and config.json so rolling back to v0.207.0 requires zero schema or config migration.
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../contracts.ts';
+import { openManagedSqlite, withImmediateTransaction, type ManagedSqlite } from '../core/sqlite-base.ts';
 import {
   DEFAULT_DAILY_REPORT_SETTINGS,
   emptyDailyReportMemory,
@@ -61,14 +62,15 @@ function sanitizeSnapshot(raw: unknown): DailyReportMetricsSnapshot | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   if (typeof obj.reportDate !== 'string' || !isValidCalendarDate(obj.reportDate)) return null;
-  const clean: Record<string, unknown> = { reportDate: obj.reportDate };
-  for (const key of SNAPSHOT_ALLOWED_KEYS) {
+  const clean: DailyReportMetricsSnapshot = { reportDate: obj.reportDate };
+  const assignSection = <K extends (typeof SNAPSHOT_ALLOWED_KEYS)[number]>(key: K): void => {
     const val = obj[key];
     if (val && typeof val === 'object' && !Array.isArray(val)) {
-      clean[key] = val;
+      clean[key] = val as DailyReportMetricsSnapshot[K];
     }
-  }
-  return clean as unknown as DailyReportMetricsSnapshot;
+  };
+  for (const key of SNAPSHOT_ALLOWED_KEYS) assignSection(key);
+  return clean;
 }
 
 function sanitizeTrackedItems(raw: unknown): DailyReportTrackedItem[] {
@@ -175,6 +177,7 @@ export function openDailyReportStore(
   file: string,
   { log = (_line: string) => undefined }: { log?: (line: string) => void } = {},
 ): DailyReportStore {
+  let managed: ManagedSqlite | null = null;
   let db: DatabaseSync | null = null;
   let openError: string | null = null;
   let readConfigStmt: ReturnType<DatabaseSync['prepare']> | undefined;
@@ -191,15 +194,20 @@ export function openDailyReportStore(
   let readMetaStmt: ReturnType<DatabaseSync['prepare']> | undefined;
   let writeMetaStmt: ReturnType<DatabaseSync['prepare']> | undefined;
   try {
-    db = new DatabaseSync(file);
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
-      CREATE TABLE IF NOT EXISTS dr_config (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS dr_reports (id TEXT PRIMARY KEY, report_date TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL, delivery_status TEXT NOT NULL, json TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS dr_reports_created ON dr_reports(created_at DESC, id DESC);
-      CREATE TABLE IF NOT EXISTS dr_memory (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL, updated_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS dr_runs (id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER, status TEXT NOT NULL, json TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS dr_runs_started ON dr_runs(started_at DESC, id DESC);
-      CREATE TABLE IF NOT EXISTS dr_meta (key TEXT PRIMARY KEY, json TEXT NOT NULL);`);
+    managed = openManagedSqlite(file, {
+      busyTimeoutMs: 5000,
+      cacheSize: -256,
+      initSql: `
+        CREATE TABLE IF NOT EXISTS dr_config (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS dr_reports (id TEXT PRIMARY KEY, report_date TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL, delivery_status TEXT NOT NULL, json TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS dr_reports_created ON dr_reports(created_at DESC, id DESC);
+        CREATE TABLE IF NOT EXISTS dr_memory (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS dr_runs (id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER, status TEXT NOT NULL, json TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS dr_runs_started ON dr_runs(started_at DESC, id DESC);
+        CREATE TABLE IF NOT EXISTS dr_meta (key TEXT PRIMARY KEY, json TEXT NOT NULL);
+      `,
+    });
+    db = managed.db;
     readConfigStmt = db.prepare('SELECT revision, json FROM dr_config WHERE id = 1');
     writeConfigStmt = db.prepare('INSERT INTO dr_config (id, revision, json, updated_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, json = excluded.json, updated_at = excluded.updated_at');
     saveReportStmt = db.prepare('INSERT INTO dr_reports (id, report_date, created_at, status, delivery_status, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET status = excluded.status, delivery_status = excluded.delivery_status, json = excluded.json');
@@ -214,7 +222,8 @@ export function openDailyReportStore(
     readMetaStmt = db.prepare('SELECT json FROM dr_meta WHERE key = ?');
     writeMetaStmt = db.prepare('INSERT INTO dr_meta (key, json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json');
   } catch (failure) {
-    try { db?.close(); } catch { /* best effort */ }
+    managed?.close();
+    managed = null;
     db = null;
     readConfigStmt = undefined;
     writeConfigStmt = undefined;
@@ -256,39 +265,28 @@ export function openDailyReportStore(
     loadSettings,
     saveSettings(settings, expectedRevision, at) {
       const conn = requireDb();
-      conn.exec('BEGIN IMMEDIATE');
-      try {
+      return withImmediateTransaction(conn, () => {
         const current = loadSettings();
         if (current.revision !== expectedRevision) {
           throw new ContractError(409, 'config_changed', '每日汇报设置已被其他会话修改，请刷新后再保存');
         }
         const nextRevision = current.revision + 1;
         writeConfigStmt!.run(nextRevision, JSON.stringify(settings), at);
-        conn.exec('COMMIT');
         return { revision: nextRevision, settings };
-      } catch (error) {
-        if (conn.isTransaction) conn.exec('ROLLBACK');
-        throw error;
-      }
+      });
     },
     forceDisableSchedule(at) {
       if (!db || !writeConfigStmt) return;
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      withImmediateTransaction(db, () => {
         const current = loadSettings();
         if (current.settings.enabled) {
-          writeConfigStmt.run(current.revision + 1, JSON.stringify({ ...current.settings, enabled: false }), at);
+          writeConfigStmt!.run(current.revision + 1, JSON.stringify({ ...current.settings, enabled: false }), at);
         }
-        db.exec('COMMIT');
-      } catch (error) {
-        if (db.isTransaction) db.exec('ROLLBACK');
-        throw error;
-      }
+      });
     },
     saveReport(record) {
       const conn = requireDb();
-      conn.exec('BEGIN IMMEDIATE');
-      try {
+      withImmediateTransaction(conn, () => {
         saveReportStmt!.run(
           record.id,
           record.reportDate,
@@ -298,11 +296,7 @@ export function openDailyReportStore(
           JSON.stringify(record),
         );
         pruneReportsStmt!.run(MAX_REPORTS);
-        conn.exec('COMMIT');
-      } catch (error) {
-        if (conn.isTransaction) conn.exec('ROLLBACK');
-        throw error;
-      }
+      });
     },
     getReport(id) {
       if (!db || !getReportStmt) return null;
@@ -337,15 +331,10 @@ export function openDailyReportStore(
     },
     saveRun(record) {
       if (!db || !saveRunStmt || !pruneRunsStmt) return;
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        saveRunStmt.run(record.id, record.startedAt, record.finishedAt, record.status, JSON.stringify(record));
-        pruneRunsStmt.run(MAX_RUNS);
-        db.exec('COMMIT');
-      } catch (error) {
-        if (db.isTransaction) db.exec('ROLLBACK');
-        throw error;
-      }
+      withImmediateTransaction(db, () => {
+        saveRunStmt!.run(record.id, record.startedAt, record.finishedAt, record.status, JSON.stringify(record));
+        pruneRunsStmt!.run(MAX_RUNS);
+      });
     },
     listRuns(limit = 20) {
       if (!db || !listRunsStmt) return [];
@@ -384,7 +373,8 @@ export function openDailyReportStore(
       writeMetaStmt.run('notify', JSON.stringify(state));
     },
     close() {
-      try { db?.close(); } catch { /* best effort */ }
+      managed?.close();
+      managed = null;
       db = null;
     },
   };

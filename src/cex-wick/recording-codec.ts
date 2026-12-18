@@ -367,7 +367,18 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 export function encodeWickRecChunk(legs: readonly WickRecLeg[], zstdLevel: number): Uint8Array {
-  const c = Object.fromEntries(COLUMN_ORDER.map(name => [name, new ByteWriter()])) as unknown as Columns;
+  const c: Columns = {
+    head: new ByteWriter(),
+    key: new ByteWriter(),
+    time: new ByteWriter(),
+    flag: new ByteWriter(),
+    price: new ByteWriter(),
+    spread: new ByteWriter(),
+    qtyA: new ByteWriter(),
+    qtyB: new ByteWriter(),
+    id: new ByteWriter(),
+    raw: new ByteWriter(),
+  };
   const present = legs.filter(l => l.rows.length > 0);
   c.head.byte(CODEC_VERSION);
   c.head.uint(present.length);

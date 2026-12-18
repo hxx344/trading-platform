@@ -10,7 +10,7 @@
 // Missing parameters are filled from the platform's saved ones (state.json), checked like the page's backtest request.
 import { existsSync, readFileSync } from 'node:fs';
 import { runBacktest, type BacktestSummary } from '../../src/varlighter/backtest.ts';
-import { SAMPLE_FIELDS, parsePairKey, upgradeKey, type AssetKind, type Sample } from '../../src/varlighter/model.ts';
+import { decodeSampleFromLookup, parsePairKey, upgradeKey, type AssetKind, type Sample } from '../../src/varlighter/model.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL, legFeeBps, readGlobalParams, readSymbolParams, type GlobalParams, type LegFees, type SymbolParams } from '../../src/varlighter/strategy.ts';
 import { cacheRoot, checkSampleSymbol, readLocalState, replayDir, sampleFile } from './cache.ts';
 
@@ -50,21 +50,42 @@ export function readRequest(raw: unknown): BacktestRequest {
   if (unknown) throw new RequestError(`回测请求包含未知字段 ${unknown}`);
   const symbol = typeof raw.symbol === 'string' ? upgradeKey(raw.symbol) : null;
   if (!symbol) throw new RequestError('symbol 须为配对键（如 var:AAPL|rh:AAPL；旧写法 rh:AAPL 也认）');
-  if (raw.hours !== undefined && (typeof raw.hours !== 'number' || !Number.isInteger(raw.hours) || raw.hours < 1 || raw.hours > MAX_HOURS)) throw new RequestError(`hours 须为 1–${MAX_HOURS} 的整数`);
-  for (const name of ['params', 'global'] as const) if (raw[name] !== undefined && !isObject(raw[name])) throw new RequestError(`${name} 须为对象`);
+  const result: BacktestRequest = { symbol };
+  if (raw.hours !== undefined) {
+    if (typeof raw.hours !== 'number' || !Number.isInteger(raw.hours) || raw.hours < 1 || raw.hours > MAX_HOURS) {
+      throw new RequestError(`hours 须为 1–${MAX_HOURS} 的整数`);
+    }
+    result.hours = raw.hours;
+  }
+  if (raw.params !== undefined) {
+    if (!isObject(raw.params)) throw new RequestError('params 须为对象');
+    result.params = raw.params;
+  }
+  if (raw.global !== undefined) {
+    if (!isObject(raw.global)) throw new RequestError('global 须为对象');
+    result.global = raw.global;
+  }
   if (raw.grid !== undefined) {
     if (!isObject(raw.grid) || !Object.keys(raw.grid).length) throw new RequestError('grid 须为非空对象，每个字段给出候选值数组');
+    const grid: Record<string, unknown[]> = {};
+    let combos = 1;
     for (const [name, values] of Object.entries(raw.grid)) {
       if (!(name in DEFAULT_SYMBOL) && !(name in DEFAULT_GLOBAL)) throw new RequestError(`grid 里的 ${name} 不是标的参数或全局参数`);
       if (name === 'enabled' || name === 'paused') throw new RequestError(`grid 不能扫 ${name}`);
       if (!Array.isArray(values) || !values.length) throw new RequestError(`grid.${name} 须为非空数组`);
+      grid[name] = values;
+      combos *= values.length;
     }
-    const combos = Object.values(raw.grid as Record<string, unknown[]>).reduce((product, values) => product * values.length, 1);
     if (combos > MAX_COMBOS) throw new RequestError(`grid 组合 ${combos} 个，超过上限 ${MAX_COMBOS}`);
+    result.grid = grid;
   }
-  tradeLimit(raw.trades);
-  if (raw.kind !== undefined && !KINDS.includes(raw.kind as AssetKind)) throw new RequestError(`kind 须为 ${KINDS.join('、')} 之一`);
-  return { ...raw, symbol } as unknown as BacktestRequest;
+  if (raw.trades !== undefined) result.trades = tradeLimit(raw.trades);
+  if (raw.kind !== undefined) {
+    const matched = KINDS.find(k => k === raw.kind);
+    if (!matched) throw new RequestError(`kind 须为 ${KINDS.join('、')} 之一`);
+    result.kind = matched;
+  }
+  return result;
 }
 
 export interface LoadedSamples { samples: Sample[]; skipped: number; gaps: { from: number; to: number }[] }
@@ -84,7 +105,7 @@ export function loadSamples(file: string, symbol?: string): LoadedSamples {
     if (!line.trim()) continue;
     const raw = JSON.parse(line) as Record<string, unknown>;
     if (symbol !== undefined) checkSampleSymbol(raw.symbol, symbol);
-    const sample = Object.fromEntries(SAMPLE_FIELDS.map(field => [field, raw[field] ?? null])) as unknown as Sample;
+    const sample = decodeSampleFromLookup(field => raw[field] ?? null, { allowSparse: true });
     const before = samples.at(-1);
     if (before && !(sample.t > before.t)) { skipped++; continue; }
     if (before && sample.t - before.t > GAP_MS) gaps.push({ from: before.t, to: sample.t });

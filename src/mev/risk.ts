@@ -136,7 +136,7 @@ export function parseSettings(raw: unknown): Settings {
   const unknown = Object.keys(obj).filter(k => !ALLOWED_KEYS.has(k));
   if (unknown.length) throw new SettingsError(`不认识的参数：${unknown.join('、').slice(0, 100)}`);
 
-  const result = {} as Record<string, unknown>;
+  const result: Settings = { ...DEFAULT_SETTINGS, builderEndpoints: [] };
   for (const key of Object.keys(NUM_RANGES) as NumKey[]) {
     const value = obj[key];
     const [low, high, integer] = NUM_RANGES[key];
@@ -149,13 +149,15 @@ export function parseSettings(raw: unknown): Settings {
     result[key] = value;
   }
   for (const key of BOOL_KEYS) {
-    if (typeof obj[key] !== 'boolean') throw new SettingsError(`${key} 须为布尔值`);
-    result[key] = obj[key];
+    const value = obj[key];
+    if (typeof value !== 'boolean') throw new SettingsError(`${key} 须为布尔值`);
+    result[key] = value;
   }
-  if (typeof obj.submitMode !== 'string' || !VALID_SUBMIT_MODES.has(obj.submitMode as EthSubmitMode)) {
+  const submitMode = obj.submitMode;
+  if (submitMode !== 'bundle' && submitMode !== 'private_tx' && submitMode !== 'public_rpc') {
     throw new SettingsError('提交通道须为 bundle、private_tx 或 public_rpc');
   }
-  result.submitMode = obj.submitMode;
+  result.submitMode = submitMode;
 
   if (!Array.isArray(obj.builderEndpoints) || obj.builderEndpoints.length > 12) {
     throw new SettingsError('Builder 端点列表须为最多 12 个纯净 HTTPS 地址的数组');
@@ -172,7 +174,7 @@ export function parseSettings(raw: unknown): Settings {
     throw new SettingsError('私有发单模式下至少保留 1 个 Builder 端点');
   }
   result.builderEndpoints = deduped;
-  return result as unknown as Settings;
+  return result;
 }
 
 /** 读库里存的参数：缺的新键补默认值（兼容旧版字段 tipShare -> bribeShare），整份不合规时退回默认。 */

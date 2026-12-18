@@ -119,7 +119,7 @@ export class BitgetPrivateStream implements CatchVenuePrivateStream {
     this.orderPrefix = options.orderPrefix ?? BITGET_ORDER_PREFIX;
     this.onOrderReport = options.onOrderReport;
     this.onState = options.onState;
-    this.wsFactory = options.wsFactory ?? (url => createLowLatencyWs(url) as unknown as WsLike);
+    this.wsFactory = options.wsFactory ?? (url => createLowLatencyWs(url));
     this.now = options.now ?? Date.now;
     this.monoNow = options.monoNow ?? (() => performance.now());
     this.wsUrl = options.wsUrl ?? BITGET_PRIVATE_WS_URL;

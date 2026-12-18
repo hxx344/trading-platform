@@ -2,11 +2,17 @@
 // 1) 优先零开销复用行情监控永续采集（monitor.perpetual.liveQuotes，最多 11 家交易所）；
 // 2) 未开行情监控或永续采集未运行时，仅在页面查看期间按需轮询 Binance / Bybit / Gate / Hyperliquid 批量公开 REST；
 // 3) 统一换算为年化小数，并对加密（crypto:）与股票/ETF（equity:）严格命名空间隔离。
-import { anySignal } from '../any-signal.mjs';
+import {
+  boundedResponseStream,
+  createBoundedSignal,
+  createHttpGuard,
+  formatSanitizedHttpError,
+  HttpGuardError,
+  parseRetryAfterMs as parseHttpRetryAfterMs,
+} from '../core/http-guard.ts';
 import { canonicalBase } from '../vendor/asset-identity.mjs';
 import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
 import { resolveTakerFee } from '../vendor/perpetual-fees.ts';
-import type { PerpetualQuote } from '../vendor/perpetual-types.ts';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import type {
   ExternalFundingSourceKind,
@@ -188,7 +194,7 @@ export function computeBookSpreadBps(bid: number | null | undefined, ask: number
 }
 
 function resolveQuoteTakerFeeBps(quote: ExternalFundingQuote, now: number): number | null {
-  const fee = resolveTakerFee(quote as unknown as PerpetualQuote, EMPTY_FEE_OVERRIDES, now);
+  const fee = resolveTakerFee(quote, EMPTY_FEE_OVERRIDES, now);
   return fee.percent !== null ? round2(fee.percent * 100) : null;
 }
 
@@ -537,7 +543,6 @@ interface VenueCacheState {
   entries: Map<string, ExternalVenueFunding>;
   updatedAt: number | null;
   error: string | null;
-  cooldownUntil: number;
 }
 
 class VenueCooldownError extends Error {
@@ -550,16 +555,20 @@ class VenueCooldownError extends Error {
   }
 }
 
-function parseRetryAfterMs(response: Response): number {
-  const header = response.headers.get('retry-after');
-  const parsed = header === null || header.trim() === '' ? NaN : Number(header);
-  if (Number.isFinite(parsed) && parsed > 0) {
-    return Math.min(120, Math.max(5, parsed)) * 1_000;
+function resolveCooldownMs(response: Response, nowMs: number): number {
+  const parsedMs = parseHttpRetryAfterMs(response.headers.get('retry-after'), nowMs, 120_000);
+  if (parsedMs !== null) {
+    return Math.max(5_000, parsedMs);
   }
   return EXTERNAL_COOLDOWN_MS;
 }
 
 function formatVenueFailure(venueName: string, error: unknown): string {
+  if (error instanceof HttpGuardError) {
+    if (error.code === 'response_too_large') return `${venueName} 响应过大`;
+    if (error.code === 'request_timeout' || error.code === 'request_aborted') return `${venueName} 请求超时`;
+    return `${venueName} ${formatSanitizedHttpError(error, { maxLen: 160 })}`;
+  }
   if (error instanceof ExchangeResponseError) {
     if (error.code === 'response_limit') return `${venueName} 响应过大`;
     if (error.code === 'invalid_data') return `${venueName} 响应不是有效的 JSON`;
@@ -581,6 +590,17 @@ export function createExternalFundingCollector({
   onFallbackUpdated,
 }: ExternalFundingCollectorOptions = {}): ExternalFundingCollector {
   const closedController = new AbortController();
+  const httpGuard = createHttpGuard({
+    now,
+    cooldownStatuses: [418, 429],
+    cooldownByStatus: { 418: EXTERNAL_COOLDOWN_MS, 429: EXTERNAL_COOLDOWN_MS },
+    maxCooldownMs: 120_000,
+    backoffFactor: 1,
+    cooldownJitterRatio: 0,
+    defaultTimeoutMs: EXTERNAL_TIMEOUT_MS,
+    maxResponseBytes: MAX_EXTERNAL_BYTES,
+    signal: closedController.signal,
+  });
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let inflightController: AbortController | null = null;
   let polling = false;
@@ -589,7 +609,7 @@ export function createExternalFundingCollector({
 
   let binanceIntervals: { map: Map<string, number>; fetchedAt: number } | null = null;
   const venueCache = new Map<FallbackVenueId, VenueCacheState>(
-    FALLBACK_VENUE_IDS.map(id => [id, { entries: new Map(), updatedAt: null, error: null, cooldownUntil: 0 }]),
+    FALLBACK_VENUE_IDS.map(id => [id, { entries: new Map(), updatedAt: null, error: null }]),
   );
 
   function cancelPollTimer(): void {
@@ -617,6 +637,7 @@ export function createExternalFundingCollector({
   }
 
   async function readJson(
+    venueId: FallbackVenueId,
     venueName: string,
     url: string,
     init: RequestInit,
@@ -624,12 +645,18 @@ export function createExternalFundingCollector({
   ): Promise<unknown> {
     const response = await fetchImpl(url, { ...init, signal });
     if (response.status === 418 || response.status === 429) {
-      const waitMs = parseRetryAfterMs(response);
+      const at = now();
+      const waitMs = resolveCooldownMs(response, at);
+      const appliedMs = httpGuard.recordCooldown(venueId, response.status, {
+        floorMs: waitMs,
+        retryAfterMs: waitMs,
+        at,
+      });
       await response.body?.cancel().catch(() => {});
       throw new VenueCooldownError(
         response.status,
-        waitMs,
-        `${venueName} 接口限流（${response.status}），${Math.round(waitMs / 1_000)} 秒后重试`,
+        appliedMs,
+        `${venueName} 接口限流（${response.status}），${Math.round(appliedMs / 1_000)} 秒后重试`,
       );
     }
     if (!response.ok) {
@@ -640,23 +667,24 @@ export function createExternalFundingCollector({
           : `${venueName} 公开接口返回 ${response.status}`,
       );
     }
-    return readJsonResponse(response, { maxBytes: MAX_EXTERNAL_BYTES, signal });
+    const bounded = boundedResponseStream(response, MAX_EXTERNAL_BYTES);
+    return readJsonResponse(bounded, { maxBytes: MAX_EXTERNAL_BYTES, signal });
   }
 
   async function pollOneVenue(venueId: FallbackVenueId, batchSignal: AbortSignal): Promise<void> {
     const currentNow = now();
     const state = venueCache.get(venueId)!;
     const venueName = EXTERNAL_VENUE_META.find(v => v.id === venueId)?.name ?? venueId;
-    if (state.cooldownUntil > currentNow) return;
+    if (httpGuard.checkBlocked(venueId, { at: currentNow })) return;
 
-    const reqSignal = anySignal([closedController.signal, batchSignal], EXTERNAL_TIMEOUT_MS);
+    const reqSignal = createBoundedSignal([closedController.signal, batchSignal], EXTERNAL_TIMEOUT_MS);
     try {
       if (venueId === 'binance') {
         const needInfo = !binanceIntervals || currentNow - binanceIntervals.fetchedAt >= BINANCE_FUNDING_INFO_TTL_MS;
         const [premiumRes, infoRes] = await Promise.allSettled([
-          readJson('Binance', BINANCE_PREMIUM_INDEX_URL, { headers: { accept: 'application/json' } }, reqSignal),
+          readJson(venueId, 'Binance', BINANCE_PREMIUM_INDEX_URL, { headers: { accept: 'application/json' } }, reqSignal),
           needInfo
-            ? readJson('Binance', BINANCE_FUNDING_INFO_URL, { headers: { accept: 'application/json' } }, reqSignal)
+            ? readJson(venueId, 'Binance', BINANCE_FUNDING_INFO_URL, { headers: { accept: 'application/json' } }, reqSignal)
             : Promise.resolve(null),
         ]);
         if (batchSignal.aborted || closedController.signal.aborted) return;
@@ -684,31 +712,38 @@ export function createExternalFundingCollector({
           ? binanceIntervals.map
           : null;
         const parsed = parseBinanceBulkFunding(premiumRes.value, activeIntervals, now());
+        const okAt = now();
+        httpGuard.noteSuccess(venueId, okAt);
         state.entries = parsed;
-        state.updatedAt = now();
+        state.updatedAt = okAt;
         state.error = null;
         return;
       }
 
       if (venueId === 'bybit') {
-        const raw = await readJson('Bybit', BYBIT_LINEAR_TICKERS_URL, { headers: { accept: 'application/json' } }, reqSignal);
+        const raw = await readJson(venueId, 'Bybit', BYBIT_LINEAR_TICKERS_URL, { headers: { accept: 'application/json' } }, reqSignal);
         if (batchSignal.aborted || closedController.signal.aborted) return;
-        state.entries = parseBybitBulkFunding(raw, now());
-        state.updatedAt = now();
+        const okAt = now();
+        httpGuard.noteSuccess(venueId, okAt);
+        state.entries = parseBybitBulkFunding(raw, okAt);
+        state.updatedAt = okAt;
         state.error = null;
         return;
       }
 
       if (venueId === 'gate') {
-        const raw = await readJson('Gate', GATE_USDT_CONTRACTS_URL, { headers: { accept: 'application/json' } }, reqSignal);
+        const raw = await readJson(venueId, 'Gate', GATE_USDT_CONTRACTS_URL, { headers: { accept: 'application/json' } }, reqSignal);
         if (batchSignal.aborted || closedController.signal.aborted) return;
-        state.entries = parseGateBulkFunding(raw, now());
-        state.updatedAt = now();
+        const okAt = now();
+        httpGuard.noteSuccess(venueId, okAt);
+        state.entries = parseGateBulkFunding(raw, okAt);
+        state.updatedAt = okAt;
         state.error = null;
         return;
       }
 
       const raw = await readJson(
+        venueId,
         'Hyperliquid',
         HYPERLIQUID_INFO_URL,
         {
@@ -719,13 +754,14 @@ export function createExternalFundingCollector({
         reqSignal,
       );
       if (batchSignal.aborted || closedController.signal.aborted) return;
-      state.entries = parseHyperliquidBulkFunding(raw, now());
-      state.updatedAt = now();
+      const okAt = now();
+      httpGuard.noteSuccess(venueId, okAt);
+      state.entries = parseHyperliquidBulkFunding(raw, okAt);
+      state.updatedAt = okAt;
       state.error = null;
     } catch (error) {
       if (batchSignal.aborted || closedController.signal.aborted) return;
       if (error instanceof VenueCooldownError) {
-        state.cooldownUntil = now() + error.cooldownMs;
         state.error = error.message;
         log(`Var 标的筛选外所资金费：${error.message}`);
         return;

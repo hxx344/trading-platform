@@ -1,6 +1,6 @@
 // Copied from project_aggregation modules/asset/lib/fx.ts at 0014655.
 // Changes: imports point at ./http.ts and ../types.ts. Logic, sources and messages are unchanged.
-import { finite, readDatedJson } from './http.ts';
+import { asJsonRecord, finite, readDatedJson } from './http.ts';
 import type { FxStatus } from '../types.ts';
 
 type FxQuote = { rate: number; status: FxStatus };
@@ -13,8 +13,10 @@ function validRate(value: unknown) {
 export async function yuanQuote(fetcher: typeof fetch = fetch, now = Date.now()): Promise<FxQuote> {
   try {
     const { data, receivedAt } = await readDatedJson('https://api.coinbase.com/v2/exchange-rates?currency=USD', { cache: 'no-store' }, fetcher, now);
-    if (data.data?.currency !== 'USD') throw new Error('汇率基础币种错误');
-    return { rate: validRate(data.data?.rates?.CNY), status: { source: 'Coinbase', fetchedAt: new Date(receivedAt).toISOString(), rateDate: null, error: null } };
+    const inner = asJsonRecord(data.data);
+    if (inner?.currency !== 'USD') throw new Error('汇率基础币种错误');
+    const rates = asJsonRecord(inner.rates);
+    return { rate: validRate(rates?.CNY), status: { source: 'Coinbase', fetchedAt: new Date(receivedAt).toISOString(), rateDate: null, error: null } };
   } catch {
     try {
       const { data, receivedAt } = await readDatedJson('https://api.frankfurter.dev/v2/rate/USD/CNY?providers=ecb', { cache: 'no-store' }, fetcher, now);

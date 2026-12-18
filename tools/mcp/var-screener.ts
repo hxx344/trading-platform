@@ -71,7 +71,7 @@ export function downsampleEvenly<T>(items: readonly T[], maxPoints: number): T[]
  * so the tool always returns valid, complete JSON instead of being cut mid-token by `toolText`.
  */
 export function fitArrayBudget<T>(
-  base: Record<string, unknown>,
+  base: object,
   field: string,
   items: readonly T[],
   maxBytes = BUDGET_BYTES,
@@ -103,6 +103,8 @@ type Args = Record<string, unknown>;
 
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isUnavailable = (v: unknown): boolean => isObj(v) && Object.keys(v).length === 1 && 'unavailable' in v;
+const isFundingStatsView = (v: unknown): v is VarScreenerFundingStatsView => isObj(v) && Array.isArray(v.pairs);
+const isScreenerView = (v: unknown): v is VarScreenerView & { legacyFallback?: boolean } => isObj(v) && Array.isArray(v.items);
 
 function optBool(args: Args, name: string, fallback: boolean, err: (m: string) => Error): boolean {
   const v = args[name];
@@ -229,13 +231,11 @@ async function fetchScreenWithFallback(
           : Promise.reject(err),
       ),
     ]);
-    if (isUnavailable(rawView) || !isObj(rawView) || !Array.isArray(rawView.items)) return rawView;
-    const stats = !isUnavailable(rawStats) && isObj(rawStats) && Array.isArray(rawStats.pairs)
-      ? rawStats as unknown as VarScreenerFundingStatsView
-      : null;
-    const screen = buildVarScreenerScreenView(rawView as unknown as VarScreenerView, stats, filters, { limit, offset, includeVenues });
-    const { rows, ...rest } = screen as unknown as Record<string, unknown>;
-    return fitArrayBudget({ ...rest, legacyFallback: true }, 'rows', rows as unknown[], BUDGET_BYTES);
+    if (isUnavailable(rawView) || !isScreenerView(rawView)) return rawView;
+    const stats = !isUnavailable(rawStats) && isFundingStatsView(rawStats) ? rawStats : null;
+    const screen = buildVarScreenerScreenView(rawView, stats, filters, { limit, offset, includeVenues });
+    const { rows, ...rest } = screen;
+    return fitArrayBudget({ ...rest, legacyFallback: true }, 'rows', rows, BUDGET_BYTES);
   }
 }
 
@@ -336,7 +336,7 @@ export async function runVarScreenerTool(args: Args, deps: VarScreenerToolDeps):
     const fetchStats = async (): Promise<VarScreenerFundingStatsView | null> => {
       try {
         const res = await deps.get(`/api/var-screener/funding-stats?window=${window}&symbol=${encodeURIComponent(symbol)}`);
-        return isObj(res) && Array.isArray(res.pairs) ? res as unknown as VarScreenerFundingStatsView : null;
+        return isFundingStatsView(res) ? res : null;
       } catch (error) {
         if (deps.isPlatformError(error) && (error.status === 404 || error.status === 423 || error.status === 501 || error.status === 503 || (error.status === 403 && error.code === 'read_only'))) {
           return null;
@@ -346,8 +346,8 @@ export async function runVarScreenerTool(args: Args, deps: VarScreenerToolDeps):
     };
 
     const [rawView, stats] = await Promise.all([fetchItem(), fetchStats()]);
-    if (isUnavailable(rawView) || !isObj(rawView) || !Array.isArray(rawView.items)) return rawView;
-    const viewObj = rawView as unknown as VarScreenerView & { legacyFallback?: boolean };
+    if (isUnavailable(rawView) || !isScreenerView(rawView)) return rawView;
+    const viewObj = rawView;
     const item = viewObj.items[0] ?? null;
     if (!item) {
       return {
@@ -440,10 +440,10 @@ export async function runVarScreenerTool(args: Args, deps: VarScreenerToolDeps):
         if (venue !== undefined) legacyQs.set('venue', venue);
         if (sufficient !== undefined) legacyQs.set('sufficient', sufficient ? '1' : '0');
         const legacy = await deps.optional(`/api/var-screener/funding-stats?${legacyQs.toString()}`);
-        if (isUnavailable(legacy) || !isObj(legacy) || !Array.isArray(legacy.pairs)) return legacy;
-        const filtered = filterFundingStatsView(legacy as unknown as VarScreenerFundingStatsView, { symbol, grade, limit, offset });
-        const { pairs, ...rest } = filtered as unknown as Record<string, unknown>;
-        return fitArrayBudget({ ...rest, legacyFallback: true }, 'pairs', pairs as unknown[], BUDGET_BYTES);
+        if (isUnavailable(legacy) || !isFundingStatsView(legacy)) return legacy;
+        const filtered = filterFundingStatsView(legacy, { symbol, grade, limit, offset });
+        const { pairs, ...rest } = filtered;
+        return fitArrayBudget({ ...rest, legacyFallback: true }, 'pairs', pairs, BUDGET_BYTES);
       }
       throw error;
     }
@@ -469,11 +469,11 @@ export async function runVarScreenerTool(args: Args, deps: VarScreenerToolDeps):
     throw error;
   }
   if (!isObj(raw) || !Array.isArray(raw.points)) return raw;
-  const viewObj = raw as unknown as VarScreenerHistoryView;
-  const sampled = downsampleEvenly(viewObj.points, maxPoints);
+  const rawPoints = raw.points;
+  const sampled = downsampleEvenly(rawPoints, maxPoints);
   const { points: _orig, ...rest } = raw;
   const fitted = fitArrayBudget(
-    { ...rest, pointsTotal: viewObj.points.length },
+    { ...rest, pointsTotal: rawPoints.length },
     'points',
     sampled,
     BUDGET_BYTES,
@@ -483,6 +483,6 @@ export async function runVarScreenerTool(args: Args, deps: VarScreenerToolDeps):
   return {
     ...fitted,
     pointsReturned: kept,
-    ...(kept < viewObj.points.length ? { downsampled: true } : {}),
+    ...(kept < rawPoints.length ? { downsampled: true } : {}),
   };
 }

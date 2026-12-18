@@ -21,8 +21,17 @@ import {
   DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
   DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT,
   ensureColumns,
+  expectSqliteEnum,
+  expectSqliteNullableEnum,
+  expectSqliteNullableNumber,
+  expectSqliteNullableString,
+  expectSqliteNumber,
+  expectSqliteString,
   openManagedSqlite,
+  queryOne,
+  queryRows,
   withImmediateTransaction,
+  type SqliteRow,
 } from '../src/core/sqlite-base.ts';
 import {
   boundedResponseStream,
@@ -241,6 +250,62 @@ test('sqlite-base：坏库、DDL 失败清理、嵌套 SAVEPOINT、无异常回�
       managed.close();
     }
   });
+});
+
+test('sqlite-base：强类型行读取器 queryRows / queryOne 与列类型守卫（位置/命名参数与结构异常拦截）', () => {
+  const managed = openManagedSqlite(':memory:', {
+    initSql: `
+      CREATE TABLE records (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        note TEXT,
+        score REAL,
+        status TEXT NOT NULL,
+        kind TEXT
+      );
+    `,
+  });
+  try {
+    managed.db.prepare('INSERT INTO records (id, name, note, score, status, kind) VALUES (?, ?, ?, ?, ?, ?)').run(1, 'alpha', 'ok', 98.5, 'open', 'spot');
+    managed.db.prepare('INSERT INTO records (id, name, note, score, status, kind) VALUES (?, ?, ?, ?, ?, ?)').run(2, 'beta', null, null, 'closed', null);
+
+    const STATUSES = ['open', 'closed'] as const;
+    const KINDS = ['spot', 'perp'] as const;
+    const decode = (row: SqliteRow) => ({
+      id: expectSqliteNumber(row, 'id'),
+      name: expectSqliteString(row, 'name'),
+      note: expectSqliteNullableString(row, 'note'),
+      score: expectSqliteNullableNumber(row, 'score'),
+      status: expectSqliteEnum(row, 'status', STATUSES),
+      kind: expectSqliteNullableEnum(row, 'kind', KINDS),
+    });
+
+    const all = queryRows(managed.db.prepare('SELECT id, name, note, score, status, kind FROM records ORDER BY id'), decode);
+    assert.deepEqual(all, [
+      { id: 1, name: 'alpha', note: 'ok', score: 98.5, status: 'open', kind: 'spot' },
+      { id: 2, name: 'beta', note: null, score: null, status: 'closed', kind: null },
+    ]);
+
+    const byPos = queryOne(managed.db.prepare('SELECT id, name, note, score, status, kind FROM records WHERE id = ?'), decode, 1);
+    assert.equal(byPos?.name, 'alpha');
+
+    const byNamed = queryOne(managed.db.prepare('SELECT id, name, note, score, status, kind FROM records WHERE name = :name'), decode, { name: 'beta' });
+    assert.equal(byNamed?.id, 2);
+
+    const missing = queryOne(managed.db.prepare('SELECT id, name, note, score, status, kind FROM records WHERE id = ?'), decode, 999);
+    assert.equal(missing, undefined);
+
+    // 结构/类型不符时立即抛出 TypeError，绝不静默降级
+    assert.throws(() => expectSqliteString({ name: 123 }, 'name'), TypeError);
+    assert.throws(() => expectSqliteNullableString({ note: 123 }, 'note'), TypeError);
+    assert.throws(() => expectSqliteNumber({ id: '1' }, 'id'), TypeError);
+    assert.throws(() => expectSqliteNumber({ id: Number.NaN }, 'id'), TypeError);
+    assert.throws(() => expectSqliteNullableNumber({ score: 'bad' }, 'score'), TypeError);
+    assert.throws(() => expectSqliteEnum({ status: 'unknown' }, 'status', STATUSES), TypeError);
+    assert.throws(() => expectSqliteNullableEnum({ kind: 'futures' }, 'kind', KINDS), TypeError);
+  } finally {
+    managed.close();
+  }
 });
 
 // ============================================================================

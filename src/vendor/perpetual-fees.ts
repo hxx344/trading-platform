@@ -52,8 +52,14 @@ export function parseQualityBudget(value: string | null): QualityBudget {
   } catch { return { ...defaultQualityBudget, takerOverrides: {} }; }
 }
 
+export type TakerFeeQuote = Pick<PerpetualQuote, 'exchange' | 'symbol' | 'base' | 'quoteCurrency'> & {
+  takerFeeSource?: string | null;
+  takerFeeRate?: number | null;
+  takerFeeAt?: number | null;
+};
+
 /** Public ordinary-account rates are distinct from account-specific commissions. */
-export function resolveTakerFee(quote: PerpetualQuote, overrides: TakerFeeOverrides, now: number): TakerFee {
+export function resolveTakerFee(quote: TakerFeeQuote, overrides: TakerFeeOverrides, now: number): TakerFee {
   const override = venueIds.has(quote.exchange) && Object.hasOwn(overrides, quote.exchange) ? overrides[quote.exchange as TakerFeeVenue] : undefined;
   if (override !== undefined) return validFeePercent(override)
     ? { percent: override, basis: 'account', detail: '手动填写的账户费率 · 适用于该平台全部合约', source: null, checkedAt: null }

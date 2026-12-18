@@ -4,13 +4,18 @@ import { existsSync, mkdirSync, statSync, statfsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { ContractError } from '../contracts.ts';
+import { expectSqliteNullableNumber, expectSqliteNullableString, expectSqliteNumber, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import {
   WICK_REC_SEALED_ZSTD_LEVEL,
   WICK_REC_SEGMENT_ZSTD_LEVEL,
+  WICK_REC_STREAM_BINANCE_BOOK,
+  WICK_REC_STREAM_BITGET_BOOK,
   WICK_REC_STREAM_BITGET_TRADE,
+  WICK_REC_STREAM_GATE_BOOK,
   WICK_REC_STREAM_GATE_TRADE,
   decodeWickRecChunk,
   encodeWickRecChunk,
+  isTradeRecStream,
   type WickRecBookRow,
   type WickRecBookStream,
   type WickRecLeg,
@@ -963,6 +968,20 @@ function checkedChunk({ id, data }: ReadChunk): Uint8Array {
   return data;
 }
 
+const decodeBookRow = (r: SqliteRow): WickRecBookRow => ({
+  k: expectSqliteNumber(r, 'k'),
+  srcMs: expectSqliteNullableNumber(r, 'srcMs'),
+  bid: expectSqliteNullableString(r, 'bid'),
+  ask: expectSqliteNullableString(r, 'ask'),
+  bidQty: expectSqliteNullableString(r, 'bidQty'),
+  askQty: expectSqliteNullableString(r, 'askQty'),
+});
+
+const extractBookRows = (leg: WickRecLeg): WickRecBookRow[] =>
+  (leg.stream === WICK_REC_STREAM_BINANCE_BOOK || leg.stream === WICK_REC_STREAM_GATE_BOOK || leg.stream === WICK_REC_STREAM_BITGET_BOOK ? leg.rows : []);
+const extractTradeRows = (leg: WickRecLeg): WickRecTradeRow[] =>
+  (leg.stream === WICK_REC_STREAM_GATE_TRADE || leg.stream === WICK_REC_STREAM_BITGET_TRADE ? leg.rows : []);
+
 function readChunkRows<Row extends { k: number }>(
   db: DatabaseSync,
   stream: WickRecStream,
@@ -972,6 +991,7 @@ function readChunkRows<Row extends { k: number }>(
   limit: number,
   bytesBudget: number,
   latest: boolean,
+  extract: (leg: WickRecLeg) => Row[],
 ): { rows: Row[]; horizon: number | null } {
   const rows: Row[] = [];
   if (!hasChunkTables(db)) return { rows, horizon: null };
@@ -992,8 +1012,8 @@ function readChunkRows<Row extends { k: number }>(
     }
     bytes += data.length;
     for (const leg of decodeWickRecChunk(data, { stream, symId })) {
-      const decoded = leg.rows as unknown as Row[];
-      for (const row of latest ? decoded.reverse() : decoded) {
+      const decoded = extract(leg);
+      for (const row of latest ? [...decoded].reverse() : decoded) {
         if (row.k > lowerExclusive && row.k < upperExclusive) rows.push(row);
         if (rows.length > limit) return { rows, horizon: null };
       }
@@ -1486,14 +1506,18 @@ export function queryWickRecordingExport(
 
     if (query.table === 'books') {
       const venueCode: RecordingVenueCode = query.venue === 'gate' ? 1 : query.venue === 'bitget' ? 2 : 0;
-      const chunked = readChunkRows<WickRecBookRow>(db, venueCode as WickRecBookStream, symRow.id, lowerExclusive, upperExclusive, limit, chunkBytesBudget, latest);
-      const legacy = (db.prepare(`
-        SELECT k, src_ms AS srcMs, bid, ask, bid_qty AS bidQty, ask_qty AS askQty
-        FROM rec_books
-        WHERE venue = ? AND sym_id = ? AND k > ? AND k < ? AND k <= ?
-        ORDER BY k ${latest ? 'DESC' : 'ASC'}
-        LIMIT ?
-      `).all(venueCode, symRow.id, lowerExclusive, upperExclusive, legacyCeiling(chunked.horizon), limit + 1) as unknown as WickRecBookRow[]);
+      const chunked = readChunkRows(db, venueCode as WickRecBookStream, symRow.id, lowerExclusive, upperExclusive, limit, chunkBytesBudget, latest, extractBookRows);
+      const legacy = queryRows(
+        db.prepare(`
+          SELECT k, src_ms AS srcMs, bid, ask, bid_qty AS bidQty, ask_qty AS askQty
+          FROM rec_books
+          WHERE venue = ? AND sym_id = ? AND k > ? AND k < ? AND k <= ?
+          ORDER BY k ${latest ? 'DESC' : 'ASC'}
+          LIMIT ?
+        `),
+        decodeBookRow,
+        venueCode, symRow.id, lowerExclusive, upperExclusive, legacyCeiling(chunked.horizon), limit + 1,
+      );
       const { page, hasMore, nextAfter } = mergeExportPage(legacy, chunked, limit, latest);
       const items = page.map(r => ({
         venue: query.venue,
@@ -1512,7 +1536,7 @@ export function queryWickRecordingExport(
 
     const tVenueCode: 1 | 2 = query.venue === 'bitget' ? 2 : 1;
     const tStream = tradeStreamOfVenueCode(tVenueCode);
-    const chunked = readChunkRows<WickRecTradeRow>(db, tStream, symRow.id, lowerExclusive, upperExclusive, limit, chunkBytesBudget, latest);
+    const chunked = readChunkRows(db, tStream, symRow.id, lowerExclusive, upperExclusive, limit, chunkBytesBudget, latest, extractTradeRows);
     const legacy = (db.prepare(`
       SELECT k, trade_ms AS tradeMs, agg_trade_id AS aggTradeId, price, qty, is_buyer_maker AS maker
       FROM rec_agg_trades

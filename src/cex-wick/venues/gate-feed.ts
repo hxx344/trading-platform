@@ -85,7 +85,7 @@ export class GatePublicFeed implements CatchVenueFeed {
   private generation = 0;
 
   constructor(options: GatePublicFeedOptions = {}) {
-    this.wsFactory = options.wsFactory ?? (url => createLowLatencyWs(url) as unknown as WsLike);
+    this.wsFactory = options.wsFactory ?? (url => createLowLatencyWs(url));
     this.now = options.now ?? Date.now;
     this.monoNow = options.monoNow ?? (() => performance.now());
     this.getMultiplier = options.getMultiplier;

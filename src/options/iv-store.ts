@@ -4,9 +4,45 @@
 //   - iv_alert_state: cross-restart cooldown & hysteresis arming state
 //   - iv_alert_history: latest 100 alert firings
 // Kept completely separate from options.sqlite and executor-live.sqlite so rollback to v0.179.0 needs no migration.
-import { DatabaseSync } from 'node:sqlite';
 import { ContractError, exactKeys } from '../contracts.ts';
+import {
+  expectSqliteEnum,
+  expectSqliteNullableNumber,
+  expectSqliteNumber,
+  expectSqliteString,
+  openManagedSqlite,
+  queryRows,
+  type SqliteRow,
+} from '../core/sqlite-base.ts';
 import { IV_CURRENCIES, type IvCurrency, type IvRegime } from './iv-math.ts';
+
+const IV_ALERT_KINDS: readonly IvAlertHistoryRow['kind'][] = ['low_vol', 'high_vol', 'vol_spike', 'backwardation'];
+const IV_ALERT_SEVERITIES: readonly IvAlertHistoryRow['severity'][] = ['info', 'warning'];
+const IV_ALERT_DELIVERED: readonly IvAlertHistoryRow['delivered'][] = ['queued', 'log_only', 'failed'];
+const IV_REGIMES: readonly IvRegime[] = ['low_vol_window', 'vol_spike', 'backwardation', 'iv_discount', 'neutral'];
+
+const decodeAlertHistoryRow = (row: SqliteRow): IvAlertHistoryRow => ({
+  id: expectSqliteNumber(row, 'id'),
+  at: expectSqliteNumber(row, 'at'),
+  currency: expectSqliteEnum(row, 'currency', IV_CURRENCIES),
+  kind: expectSqliteEnum(row, 'kind', IV_ALERT_KINDS),
+  severity: expectSqliteEnum(row, 'severity', IV_ALERT_SEVERITIES),
+  message: expectSqliteString(row, 'message'),
+  value: expectSqliteNullableNumber(row, 'value'),
+  threshold: expectSqliteNullableNumber(row, 'threshold'),
+  delivered: expectSqliteEnum(row, 'delivered', IV_ALERT_DELIVERED),
+});
+
+const decodeSnapshotRow = (row: SqliteRow): IvSnapshotRow => ({
+  currency: expectSqliteEnum(row, 'currency', IV_CURRENCIES),
+  at: expectSqliteNumber(row, 'at'),
+  dvol: expectSqliteNullableNumber(row, 'dvol'),
+  rv: expectSqliteNullableNumber(row, 'rv'),
+  frontIv: expectSqliteNullableNumber(row, 'frontIv'),
+  farIv: expectSqliteNullableNumber(row, 'farIv'),
+  slope: expectSqliteNullableNumber(row, 'slope'),
+  regime: expectSqliteEnum(row, 'regime', IV_REGIMES),
+});
 
 export const OPTIONS_IV_DATABASE = 'options-iv.sqlite';
 const SNAPSHOT_MIN_GAP_MS = 15 * 60_000;
@@ -154,14 +190,10 @@ export interface IvStore {
 }
 
 export function openIvStore(file: string): IvStore {
-  const db = new DatabaseSync(file);
-  try {
-    db.exec(`
-      PRAGMA journal_mode=WAL;
-      PRAGMA synchronous=NORMAL;
-      PRAGMA busy_timeout=2000;
-      PRAGMA cache_size=-256;
-      PRAGMA temp_store=FILE;
+  const managed = openManagedSqlite(file, {
+    busyTimeoutMs: 2000,
+    cacheSize: -256,
+    initSql: `
       CREATE TABLE IF NOT EXISTS iv_snapshots (
         currency TEXT NOT NULL,
         at INTEGER NOT NULL,
@@ -197,7 +229,10 @@ export function openIvStore(file: string): IvStore {
         threshold REAL,
         delivered TEXT NOT NULL
       );
-    `);
+    `,
+  });
+  const { db } = managed;
+  try {
 
     // L214: restore each currency's last recorded source timestamp before accepting any new snapshot.
     const watermarks = new Map<IvCurrency, number>();
@@ -247,21 +282,23 @@ export function openIvStore(file: string): IvStore {
       getConfig: readConfig,
       saveConfig(next, expectedRevision, at) {
         const validated = parseIvAlertConfig(next);
-        const current = readConfig();
-        if (expectedRevision !== current.revision) {
-          throw new ContractError(409, 'stale_revision', '告警设置已被其他页面更新，请刷新后再保存');
-        }
-        const revision = current.revision + 1;
-        const json = JSON.stringify(validated);
-        if (current.revision === 0 && current.updatedAt === null) {
-          db.prepare('INSERT INTO iv_alert_config (id, revision, json, updated_at) VALUES (1, ?, ?, ?)').run(revision, json, at);
-        } else {
-          const updated = db.prepare('UPDATE iv_alert_config SET revision = ?, json = ?, updated_at = ? WHERE id = 1 AND revision = ?').run(revision, json, at, expectedRevision);
-          if (updated.changes !== 1) {
+        return managed.withImmediateTransaction(() => {
+          const current = readConfig();
+          if (expectedRevision !== current.revision) {
             throw new ContractError(409, 'stale_revision', '告警设置已被其他页面更新，请刷新后再保存');
           }
-        }
-        return { revision, config: validated, updatedAt: at };
+          const revision = current.revision + 1;
+          const json = JSON.stringify(validated);
+          if (current.revision === 0 && current.updatedAt === null) {
+            db.prepare('INSERT INTO iv_alert_config (id, revision, json, updated_at) VALUES (1, ?, ?, ?)').run(revision, json, at);
+          } else {
+            const updated = db.prepare('UPDATE iv_alert_config SET revision = ?, json = ?, updated_at = ? WHERE id = 1 AND revision = ?').run(revision, json, at, expectedRevision);
+            if (updated.changes !== 1) {
+              throw new ContractError(409, 'stale_revision', '告警设置已被其他页面更新，请刷新后再保存');
+            }
+          }
+          return { revision, config: validated, updatedAt: at };
+        });
       },
       getRuleStates() {
         const rows = db.prepare('SELECT rule_key AS ruleKey, armed, last_triggered_at AS lastTriggeredAt, last_value AS lastValue, updated_at AS updatedAt FROM iv_alert_state').all() as {
@@ -283,16 +320,22 @@ export function openIvStore(file: string): IvStore {
         upsertState.run(state.ruleKey, state.armed ? 1 : 0, state.lastTriggeredAt, state.lastValue, state.updatedAt);
       },
       appendHistory(row) {
-        const result = insertHistory.run(row.at, row.currency, row.kind, row.severity, row.message, row.value, row.threshold, row.delivered);
-        trimHistory.run(MAX_HISTORY_ROWS);
-        return { id: Number(result.lastInsertRowid), ...row };
+        return managed.withImmediateTransaction(() => {
+          const result = insertHistory.run(row.at, row.currency, row.kind, row.severity, row.message, row.value, row.threshold, row.delivered);
+          trimHistory.run(MAX_HISTORY_ROWS);
+          return { id: Number(result.lastInsertRowid), ...row };
+        });
       },
       listHistory(limit = MAX_HISTORY_ROWS) {
         const cap = Math.max(1, Math.min(MAX_HISTORY_ROWS, Math.trunc(limit)));
-        return db.prepare(`
-          SELECT id, at, currency, kind, severity, message, value, threshold, delivered
-          FROM iv_alert_history ORDER BY id DESC LIMIT ?
-        `).all(cap) as unknown as IvAlertHistoryRow[];
+        return queryRows(
+          db.prepare(`
+            SELECT id, at, currency, kind, severity, message, value, threshold, delivered
+            FROM iv_alert_history ORDER BY id DESC LIMIT ?
+          `),
+          decodeAlertHistoryRow,
+          cap,
+        );
       },
       recordSnapshot(row, nowMs) {
         if (!Number.isSafeInteger(row.at) || row.at <= 0) return false;
@@ -312,17 +355,23 @@ export function openIvStore(file: string): IvStore {
       },
       listSnapshots(currency, sinceMs, limit = 1000) {
         const cap = Math.max(1, Math.min(2000, Math.trunc(limit)));
-        return db.prepare(`
-          SELECT currency, at, dvol, rv, front_iv AS frontIv, far_iv AS farIv, slope, regime
-          FROM iv_snapshots WHERE currency = ? AND at >= ? ORDER BY at ASC LIMIT ?
-        `).all(currency, sinceMs, cap) as unknown as IvSnapshotRow[];
+        return queryRows(
+          db.prepare(`
+            SELECT currency, at, dvol, rv, front_iv AS frontIv, far_iv AS farIv, slope, regime
+            FROM iv_snapshots WHERE currency = ? AND at >= ? ORDER BY at ASC LIMIT ?
+          `),
+          decodeSnapshotRow,
+          currency,
+          sinceMs,
+          cap,
+        );
       },
       close() {
-        try { db.close(); } catch { /* best effort */ }
+        managed.close();
       },
     };
   } catch (error) {
-    try { db.close(); } catch { /* best effort */ }
+    managed.close();
     throw error;
   }
 }

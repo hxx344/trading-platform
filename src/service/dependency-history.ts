@@ -7,7 +7,18 @@
 // never thrown into the watch: the in-memory incidents and their Feishu posts carry on as before.
 import { randomBytes } from 'node:crypto';
 import { basename, dirname } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { StatementSync } from 'node:sqlite';
+import {
+  expectSqliteEnum,
+  expectSqliteNullableEnum,
+  expectSqliteNullableNumber,
+  expectSqliteNullableString,
+  expectSqliteNumber,
+  expectSqliteString,
+  openManagedSqlite,
+  queryRows,
+  type SqliteRow,
+} from '../core/sqlite-base.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 
 export const DEPENDENCY_HISTORY_FILE = 'dependency-history.sqlite';
@@ -29,6 +40,8 @@ const MAX_PENDING_RESTART = 500;
 
 export type NoticeKind = 'alert' | 'repeat' | 'recovery' | 'late-recovery';
 export type EndReason = 'handoff' | 'forgotten' | 'restart';
+const NOTICE_KINDS: readonly NoticeKind[] = ['alert', 'repeat', 'recovery', 'late-recovery'];
+const END_REASONS: readonly EndReason[] = ['handoff', 'forgotten', 'restart'];
 
 /** What health-watch.ts tells the history; every call only touches memory, flush() writes. */
 export interface IncidentRecorder {
@@ -85,6 +98,43 @@ const shown = (text: string) => clip(redactDiagnostic(text));
 const reason = (error: unknown) => (error instanceof Error ? redactDiagnostic(error.message) : String(error)).slice(0, 200);
 export const CURSOR = /^(\d{1,15})-([0-9a-f]{16})$/;
 
+const decodeEventRow = (row: SqliteRow): EventRow => ({
+  id: expectSqliteString(row, 'id'),
+  run_id: expectSqliteString(row, 'run_id'),
+  dep_key: expectSqliteString(row, 'dep_key'),
+  title: expectSqliteString(row, 'title'),
+  subject: expectSqliteString(row, 'subject'),
+  detected_at: expectSqliteNumber(row, 'detected_at'),
+  last_evidence_at: expectSqliteNumber(row, 'last_evidence_at'),
+  evidence: expectSqliteString(row, 'evidence'),
+  observations: expectSqliteNumber(row, 'observations'),
+  recovered_at: expectSqliteNullableNumber(row, 'recovered_at'),
+  first_recovered_at: expectSqliteNullableNumber(row, 'first_recovered_at'),
+  relapses: expectSqliteNumber(row, 'relapses'),
+  alerted: expectSqliteNumber(row, 'alerted'),
+  closed_at: expectSqliteNullableNumber(row, 'closed_at'),
+  end_reason: expectSqliteNullableEnum(row, 'end_reason', END_REASONS),
+  prior_id: expectSqliteNullableString(row, 'prior_id'),
+  continued_by: expectSqliteNullableString(row, 'continued_by'),
+  healthy_seen_at: expectSqliteNullableNumber(row, 'healthy_seen_at'),
+  unknown_from: expectSqliteNullableNumber(row, 'unknown_from'),
+  last_at: expectSqliteNumber(row, 'last_at'),
+});
+
+const decodeRunRow = (row: SqliteRow): RunRow => ({
+  run_id: expectSqliteString(row, 'run_id'),
+  started_at: expectSqliteNumber(row, 'started_at'),
+  last_seen_at: expectSqliteNullableNumber(row, 'last_seen_at'),
+  stopped_at: expectSqliteNullableNumber(row, 'stopped_at'),
+});
+
+const decodeNoticeRow = (row: SqliteRow): NoticeRow => ({
+  eventId: expectSqliteString(row, 'eventId'),
+  kind: expectSqliteEnum(row, 'kind', NOTICE_KINDS),
+  queuedAt: expectSqliteNumber(row, 'queuedAt'),
+  outboxId: expectSqliteNullableNumber(row, 'outboxId'),
+});
+
 export function openDependencyHistory({ file, now = Date.now, log = line => process.stderr.write(`${line}\n`), delivery, unwatchedKeys }: {
   file: string; now?: () => number; log?: (line: string) => void;
   /** The outbox's delivery of queued posts by id (feishu.ts Notifier.delivery); an id it does not return is unknown. */
@@ -92,12 +142,10 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
   /** Dependency keys intentionally not watched by this process; open/restart episodes for them converge to 'forgotten'. */
   unwatchedKeys?: readonly string[];
 }) {
-  const db = new DatabaseSync(file);
-  const runId = randomBytes(8).toString('hex');
-  const startedAt = now();
-  const pendingRestart = new Map<string, string[]>();
-  try {
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}; PRAGMA cache_size=-256; PRAGMA temp_store=FILE; PRAGMA journal_size_limit=4194304;
+  const managed = openManagedSqlite(file, {
+    busyTimeoutMs: BUSY_TIMEOUT_MS,
+    cacheSize: -256,
+    initSql: `
       CREATE TABLE IF NOT EXISTS dependency_runs (run_id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, last_seen_at INTEGER, stopped_at INTEGER);
       CREATE INDEX IF NOT EXISTS dependency_runs_started ON dependency_runs(started_at);
       CREATE TABLE IF NOT EXISTS dependency_events (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, dep_key TEXT NOT NULL, title TEXT NOT NULL, subject TEXT NOT NULL,
@@ -110,9 +158,15 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
       CREATE INDEX IF NOT EXISTS dependency_events_last ON dependency_events(last_at);
       CREATE TABLE IF NOT EXISTS dependency_notices (event_id TEXT NOT NULL, kind TEXT NOT NULL, queued_at INTEGER NOT NULL, outbox_id INTEGER,
         PRIMARY KEY (event_id, kind, queued_at)) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS dependency_notices_queued ON dependency_notices(queued_at);`);
-    db.exec('BEGIN IMMEDIATE');
-    try {
+      CREATE INDEX IF NOT EXISTS dependency_notices_queued ON dependency_notices(queued_at);
+    `,
+  });
+  const { db } = managed;
+  const runId = randomBytes(8).toString('hex');
+  const startedAt = now();
+  const pendingRestart = new Map<string, string[]>();
+  try {
+    managed.withImmediateTransaction(() => {
       // Whatever the last process left open ended with it: neither recovered nor still down, but not observed since.
       db.prepare(`UPDATE dependency_events SET end_reason = 'restart',
           unknown_from = COALESCE((SELECT COALESCE(r.last_seen_at, r.started_at) FROM dependency_runs r WHERE r.run_id = dependency_events.run_id), last_at)
@@ -132,12 +186,11 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
             AND (end_reason IS NULL OR end_reason = 'restart')`).run(startedAt, startedAt, ...cleanUnwatched);
       }
       db.prepare('INSERT INTO dependency_runs(run_id, started_at) VALUES (?, ?)').run(runId, startedAt);
-      db.exec('COMMIT');
-    } catch (error) { db.exec('ROLLBACK'); throw error; }
+    });
     const waiting = db.prepare(`SELECT id, dep_key AS key FROM dependency_events WHERE end_reason = 'restart' AND recovered_at IS NULL AND healthy_seen_at IS NULL
       AND continued_by IS NULL ORDER BY detected_at DESC LIMIT ${MAX_PENDING_RESTART}`).all() as { id: string; key: string }[];
     for (const row of waiting) pendingRestart.set(row.key, [...pendingRestart.get(row.key) ?? [], row.id]);
-  } catch (error) { db.close(); throw error; }
+  } catch (error) { managed.close(); throw error; }
 
   const open = new Map<string, Episode>();
   /** Episodes changed since the last commit (open or closed); closed ones leave once written. */
@@ -242,9 +295,9 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     flush(at) {
       if (closed) return;
       const episodes = [...dirty.values()], batch = notices, updates = [...restartUpdates];
+      let didPrune = false;
       try {
-        db.exec('BEGIN IMMEDIATE');
-        try {
+        managed.withImmediateTransaction(() => {
           touchRun.run(at, runId);
           for (const e of episodes) {
             upsert.run(e.id, runId, e.key, e.title, e.subject, e.detectedAt, e.lastEvidenceAt, e.evidence, e.observations, e.recoveredAt, e.firstRecoveredAt,
@@ -255,14 +308,14 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
             if (update.healthySeenAt !== undefined) setHealthy.run(update.healthySeenAt, id);
             if (update.continuedBy !== undefined) setContinued.run(update.continuedBy, id);
           }
-          if (at >= pruneAt || at < pruneAt - PRUNE_EVERY_MS) { prune(at); pruneAt = at + PRUNE_EVERY_MS; }
-          db.exec('COMMIT');
-        } catch (error) { try { db.exec('ROLLBACK'); } catch { /* the commit's own error is reported */ } throw error; }
+          if (at >= pruneAt || at < pruneAt - PRUNE_EVERY_MS) { prune(at); pruneAt = at + PRUNE_EVERY_MS; didPrune = true; }
+        });
       } catch (error) {
         lastError = reason(error);
         if (failingSince === null) { failingSince = at; log(`依赖故障历史写入失败，之后每轮重试（巡检与告警照常）：${lastError}`); }
         return;
       }
+      if (didPrune) managed.checkpointPassive();
       lastSeenAt = at;
       if (failingSince !== null) log(`依赖故障历史已恢复写入，期间待写 ${unwritten()} 条${dropped ? `，丢弃 ${dropped} 条` : ''}`);
       failingSince = null; lastError = null;
@@ -286,14 +339,20 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     const where = ['detected_at <= ?', 'last_at >= ?'], params: (string | number)[] = [to, from];
     if (input.key) { where.push('dep_key = ?'); params.push(input.key); }
     if (cursor) { where.push('(detected_at < ? OR (detected_at = ? AND id < ?))'); params.push(Number(cursor[1]), Number(cursor[1]), cursor[2]!); }
-    const rows = stmt(`SELECT * FROM dependency_events WHERE ${where.join(' AND ')} ORDER BY detected_at DESC, id DESC LIMIT ?`).all(...params, limit + 1) as unknown as EventRow[];
+    const rows = queryRows(stmt(`SELECT * FROM dependency_events WHERE ${where.join(' AND ')} ORDER BY detected_at DESC, id DESC LIMIT ?`), decodeEventRow, ...params, limit + 1);
     const page = rows.slice(0, limit);
     // In the order the processes started (rowid), not by their wall clock: a clock set back must not reorder the restarts.
-    const runs = stmt('SELECT run_id, started_at, last_seen_at, stopped_at FROM dependency_runs ORDER BY rowid').all() as unknown as RunRow[];
+    const runs = queryRows(stmt('SELECT run_id, started_at, last_seen_at, stopped_at FROM dependency_runs ORDER BY rowid'), decodeRunRow);
     const nextStart = new Map<string, number | null>(runs.map((run, index) => [run.run_id, runs[index + 1]?.started_at ?? null]));
     const runOf = new Map(runs.map(run => [run.run_id, run]));
-    const noticeRows = page.length ? stmt(`SELECT event_id AS eventId, kind, queued_at AS queuedAt, outbox_id AS outboxId FROM dependency_notices
-      WHERE event_id IN (${page.map(() => '?').join(',')}) ORDER BY queued_at`).all(...page.map(row => row.id)) as unknown as NoticeRow[] : [];
+    const noticeRows = page.length
+      ? queryRows(
+          stmt(`SELECT event_id AS eventId, kind, queued_at AS queuedAt, outbox_id AS outboxId FROM dependency_notices
+      WHERE event_id IN (${page.map(() => '?').join(',')}) ORDER BY queued_at`),
+          decodeNoticeRow,
+          ...page.map(row => row.id),
+        )
+      : [];
     // Not yet written (the file failing): shown from memory so the page is not behind the watch.
     for (const n of notices) if (page.some(row => row.id === n.eventId) && !noticeRows.some(row => row.eventId === n.eventId && row.kind === n.kind && row.queuedAt === n.queuedAt)) noticeRows.push(n);
     const known = deliveries([...new Set(noticeRows.map(row => row.outboxId).filter((id): id is number => id !== null))]);
@@ -345,6 +404,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
 
   return {
     recorder, query, runId,
+    checkpointPassive: () => managed.checkpointPassive(),
     /** Marks this run stopped and writes what is left; later calls do nothing. */
     close(): void {
       if (closed) return;
@@ -353,7 +413,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
       try { stmt('UPDATE dependency_runs SET stopped_at = ? WHERE run_id = ?').run(at, runId); } catch { /* the next start still marks the gap */ }
       closed = true;
       stmtCache.clear();
-      db.close();
+      managed.close();
     },
   };
 }

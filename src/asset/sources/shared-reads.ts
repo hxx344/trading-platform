@@ -6,6 +6,9 @@
 import type { Fetcher, Json } from './http.ts';
 import { untilAborted } from '../../until-aborted.ts';
 
+const asJsonRecord = (value: unknown): Json | null =>
+  (value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : null);
+
 const SHARED = [
   /^https:\/\/api\.coingecko\.com\/api\/v3\/simple\/price\?ids=[a-z0-9,-]{1,150}&vs_currencies=usd&include_last_updated_at=true$/,
   /^https:\/\/api\.coinbase\.com\/v2\/exchange-rates\?currency=[A-Z]{1,10}$/,
@@ -22,7 +25,8 @@ export const priceReceivedAt = (response: Response, fallback = Date.now()) => re
 
 /** Older Bybit responses omit symbol. An explicitly named ticker must match the exact request. */
 export function bybitSpotTicker(data: Json, symbol: string): Json | null {
-  const row = data?.result?.list?.[0];
+  const result = asJsonRecord(data?.result);
+  const row = Array.isArray(result?.list) ? asJsonRecord(result.list[0]) : null;
   return data?.retCode === 0 && row && (row.symbol === undefined || row.symbol === symbol) ? row : null;
 }
 

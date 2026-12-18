@@ -4,7 +4,7 @@
 // - 提供空闲 WAL 非阻塞检查点 checkpointPassive（L049 / L202）与幂等安全关闭 close()
 import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from 'node:sqlite';
 
 export const DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 5_000;
 export const DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT = 4_194_304;
@@ -76,6 +76,127 @@ export interface ManagedSqlite {
   checkpointPassive(): WalCheckpointResult;
   pragmaSummary(): SqlitePragmaSummary;
   close(): void;
+}
+
+export type SqliteRow = Record<string, SQLOutputValue>;
+export type SqliteNamedParams = Record<string, SQLInputValue>;
+
+function isNamedParams(value: SqliteNamedParams | SQLInputValue): value is SqliteNamedParams {
+  return typeof value === 'object' && value !== null && !ArrayBuffer.isView(value);
+}
+
+/** 严格读取 SQLite 字符串列；列缺失或非 string 时抛 TypeError，避免静默吞错。 */
+export function expectSqliteString(row: SqliteRow, column: string): string {
+  const value = row[column];
+  if (typeof value !== 'string') {
+    throw new TypeError(`SQLite 列 ${column} 预期为 string，实际为 ${value === null ? 'null' : typeof value}`);
+  }
+  return value;
+}
+
+/** 严格读取可空 SQLite 字符串列。 */
+export function expectSqliteNullableString(row: SqliteRow, column: string): string | null {
+  const value = row[column];
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') {
+    throw new TypeError(`SQLite 列 ${column} 预期为 string | null，实际为 ${typeof value}`);
+  }
+  return value;
+}
+
+/** 严格读取 SQLite 有限数值列（不接受 null / string / bigint / NaN / Infinity）。 */
+export function expectSqliteNumber(row: SqliteRow, column: string): number {
+  const value = row[column];
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new TypeError(`SQLite 列 ${column} 预期为有限 number，实际为 ${value === null ? 'null' : String(value)}`);
+  }
+  return value;
+}
+
+/** 严格读取可空 SQLite 有限数值列。 */
+export function expectSqliteNullableNumber(row: SqliteRow, column: string): number | null {
+  const value = row[column];
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new TypeError(`SQLite 列 ${column} 预期为有限 number | null，实际为 ${String(value)}`);
+  }
+  return value;
+}
+
+/** 严格校验并读取 SQLite 枚举字符串列。 */
+export function expectSqliteEnum<T extends string>(
+  row: SqliteRow,
+  column: string,
+  allowed: readonly T[],
+): T {
+  const value = expectSqliteString(row, column);
+  for (const item of allowed) {
+    if (item === value) return item;
+  }
+  throw new TypeError(`SQLite 列 ${column} 枚举值非法：${value.slice(0, 40)}`);
+}
+
+/** 严格校验并读取可空 SQLite 枚举字符串列。 */
+export function expectSqliteNullableEnum<T extends string>(
+  row: SqliteRow,
+  column: string,
+  allowed: readonly T[],
+): T | null {
+  const value = expectSqliteNullableString(row, column);
+  if (value === null) return null;
+  for (const item of allowed) {
+    if (item === value) return item;
+  }
+  throw new TypeError(`SQLite 列 ${column} 枚举值非法：${value.slice(0, 40)}`);
+}
+
+/** 类型安全的 SQLite 多行查询辅助函数：通过显式解码器替代 `as unknown as T[]`。 */
+export function queryRows<T>(
+  stmt: StatementSync,
+  decode: (row: SqliteRow) => T,
+  ...params: SQLInputValue[]
+): T[];
+export function queryRows<T>(
+  stmt: StatementSync,
+  decode: (row: SqliteRow) => T,
+  namedParameters: SqliteNamedParams,
+  ...anonymousParameters: SQLInputValue[]
+): T[];
+export function queryRows<T>(
+  stmt: StatementSync,
+  decode: (row: SqliteRow) => T,
+  first?: SqliteNamedParams | SQLInputValue,
+  ...rest: SQLInputValue[]
+): T[] {
+  if (first === undefined) return stmt.all().map(decode);
+  if (isNamedParams(first)) return stmt.all(first, ...rest).map(decode);
+  return stmt.all(first, ...rest).map(decode);
+}
+
+/** 类型安全的 SQLite 单行查询辅助函数：通过显式解码器替代 `as unknown as T`。 */
+export function queryOne<T>(
+  stmt: StatementSync,
+  decode: (row: SqliteRow) => T,
+  ...params: SQLInputValue[]
+): T | undefined;
+export function queryOne<T>(
+  stmt: StatementSync,
+  decode: (row: SqliteRow) => T,
+  namedParameters: SqliteNamedParams,
+  ...anonymousParameters: SQLInputValue[]
+): T | undefined;
+export function queryOne<T>(
+  stmt: StatementSync,
+  decode: (row: SqliteRow) => T,
+  first?: SqliteNamedParams | SQLInputValue,
+  ...rest: SQLInputValue[]
+): T | undefined {
+  const row = first === undefined
+    ? stmt.get()
+    : isNamedParams(first)
+      ? stmt.get(first, ...rest)
+      : stmt.get(first, ...rest);
+  return row === undefined ? undefined : decode(row);
 }
 
 function assertSqlIdentifier(name: string, label: string): string {

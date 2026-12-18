@@ -1,6 +1,7 @@
 // Owns the execution ledger, leases and account locks, and advances accepted orders.
 import { randomUUID } from 'node:crypto';
 import { add, bandEdge, cmp, DecimalError, floorToStep, isMultiple, isZero, mul, sub, units, fromUnits } from '../decimal.ts';
+import { expectSqliteEnum, expectSqliteNumber, expectSqliteString, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import {
   ContractError, HEDGE_CHASE_TIMEOUT_MS, MAX_SLIPPAGE_BPS, UUID, VENUE_NAMES, VENUE_READ_SYMBOLS, accountKey, isCexVenue, checkQuoteFresh, exactKeys, isExecutionRequestId, orderSideOf, parseAccountSnapshot, parseBinding, parseConfirm, parseNotionalLimits, parseInstrument, parseIntent, parseFourLegIntent, parseQuote, positionOf, reject, text, sameVarOrder, type VarOrderIdentity,
   type AccountBinding, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type Venue,
@@ -2779,8 +2780,19 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       return views;
     },
     /** Principal ids are masked: the page needs to tell accounts apart, not to see who they are. */
-    accounts: () => (db.prepare('SELECT * FROM accounts WHERE environment = ? ORDER BY venue').all(environment) as unknown as AccountRow[])
-      .map(row => ({ venue: row.venue, accountMode: row.account_mode, credentialVersion: row.credential_version, accountId: maskId(row.account_id) })),
+    accounts: () => {
+      const validVenues = Object.keys(VENUE_NAMES) as Venue[];
+      return queryRows(
+        db.prepare('SELECT venue, account_mode, credential_version, account_id FROM accounts WHERE environment = ? ORDER BY venue'),
+        (row: SqliteRow) => ({
+          venue: expectSqliteEnum(row, 'venue', validVenues),
+          accountMode: expectSqliteString(row, 'account_mode'),
+          credentialVersion: expectSqliteNumber(row, 'credential_version'),
+          accountId: maskId(expectSqliteString(row, 'account_id')),
+        }),
+        environment,
+      );
+    },
     /** Refuses new acceptance and auxiliary sends. Accepted jobs can still settle. */
     stopSending(): void {
       if (draining) return;

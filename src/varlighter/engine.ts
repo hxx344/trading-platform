@@ -15,7 +15,7 @@ import type { ScalpJob, ScalpRejected } from './scalp-worker.ts';
 import { createBinanceScalpFeed, SCALP_LEAD_RACE_CONNECTIONS, SCALP_LEAD_TOP_MAX_AGE_MS } from './binance-scalp-feed.ts';
 import { createMakerEngine } from './maker-engine.ts';
 import type { MakerConfig } from './maker-types.ts';
-import { createLowLatencyWs, resolveHostIps } from './low-latency-ws.ts';
+import { adaptNativeWebSocket, createLowLatencyWs, resolveHostIps } from './low-latency-ws.ts';
 import { ACCOUNT_VENUE_NAMES, isSeparateHlMode } from './accounts.ts';
 import { IDENTITY_MAX_GAP_BPS } from './model.ts';
 import { DEPTH_MAX_GAP_MS, HyperliquidHub, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, depthAt, fetchEntropyMarkets, fetchRhMarkets, fetchVarListings, fetchXyzMarkets,
@@ -439,8 +439,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
     }));
   }
-  const open = connect ?? (url => new WebSocket(url) as unknown as ReturnType<Connect>);
-  const openPublic = connect ?? (url => createLowLatencyWs(url) as unknown as ReturnType<Connect>);
+  const open: Connect = connect ?? (url => adaptNativeWebSocket(new WebSocket(url)));
+  const openPublic: Connect = connect ?? (url => createLowLatencyWs(url));
   const migrated = store.migrateLegacy(now(), LEGACY_UPGRADE);
   if (migrated && migrated.positions + migrated.trades + migrated.skipped > 0) log(`varlighter: 已升级为两腿口径（持仓 ${migrated.positions}、成交 ${migrated.trades}${migrated.skipped ? `、无法识别 ${migrated.skipped}` : ''}）`);
   const savedSettings = store.state<Settings>(SETTINGS_KEY);

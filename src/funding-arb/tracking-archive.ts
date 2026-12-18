@@ -1,6 +1,15 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  DEFAULT_FUNDING_ARB_QUERY, compareOpportunityRows, filterAndPaginateOpportunities, round2, round6,
+  expectSqliteEnum,
+  expectSqliteNullableNumber,
+  expectSqliteNullableString,
+  expectSqliteNumber,
+  expectSqliteString,
+  queryRows,
+  type SqliteRow,
+} from '../core/sqlite-base.ts';
+import {
+  DEFAULT_FUNDING_ARB_QUERY, compareOpportunityRows, filterAndPaginateOpportunities, isFundingArbVenueId, round2, round6,
   type FundingArbHours, type FundingArbMarketSnapshot, type FundingArbOpportunityRow,
   type FundingArbVenueId, type FundingArbVenueLeg, type WatchlistPairRecord,
 } from './types.ts';
@@ -91,6 +100,67 @@ const SCHEMA = `
 `;
 
 type Stage = 'entry' | 'exit' | 'settle' | 'ready' | 'missing' | 'unfilled';
+const STAGES: readonly Stage[] = ['entry', 'exit', 'settle', 'ready', 'missing', 'unfilled'];
+const METHODS: readonly ('book' | 'depth')[] = ['book', 'depth'];
+
+function expectVenue(row: SqliteRow, col: string): FundingArbVenueId {
+  const v = expectSqliteString(row, col);
+  if (!isFundingArbVenueId(v)) throw new TypeError(`SQLite 列 ${col} 场所 ID 非法：${v}`);
+  return v;
+}
+
+function expectHours(row: SqliteRow, col: string): FundingArbHours {
+  const v = expectSqliteNumber(row, col);
+  if (v === 24 || v === 72 || v === 168) return v;
+  throw new TypeError(`SQLite 列 ${col} 持仓周期非法：${v}`);
+}
+
+function expectAmount(row: SqliteRow, col: string): 1000 | 10000 {
+  const v = expectSqliteNumber(row, col);
+  if (v === 1000 || v === 10000) return v;
+  throw new TypeError(`SQLite 列 ${col} 金额档位非法：${v}`);
+}
+
+const decodeTarget = (row: SqliteRow): TrackingTarget => ({
+  assetKey: expectSqliteString(row, 'assetKey'),
+  longVenue: expectVenue(row, 'longVenue'),
+  shortVenue: expectVenue(row, 'shortVenue'),
+});
+
+const decodeTrial = (row: SqliteRow): Trial => ({
+  ...decodeTarget(row),
+  cohort: expectSqliteNumber(row, 'cohort'),
+  captured: expectSqliteNumber(row, 'captured'),
+  li: expectSqliteNullableString(row, 'li') ?? '',
+  si: expectSqliteNullableString(row, 'si') ?? '',
+  hours: expectHours(row, 'hours'),
+  method: expectSqliteEnum(row, 'method', METHODS),
+  amount: expectAmount(row, 'amount'),
+  stage: expectSqliteEnum(row, 'stage', STAGES),
+  due: expectSqliteNumber(row, 'due'),
+  entry: expectSqliteNullableString(row, 'entry'),
+  exit: expectSqliteNullableString(row, 'exit'),
+});
+
+const decodeResultRow = (row: SqliteRow): ResultRow => ({
+  hours: expectHours(row, 'hours'),
+  method: expectSqliteEnum(row, 'method', METHODS),
+  amount: expectAmount(row, 'amount'),
+  stage: expectSqliteEnum(row, 'stage', STAGES),
+  longVenue: expectVenue(row, 'longVenue'),
+  shortVenue: expectVenue(row, 'shortVenue'),
+  net: expectSqliteNullableNumber(row, 'net'),
+  gap: expectSqliteNullableNumber(row, 'gap'),
+  watch: expectSqliteNullableNumber(row, 'watch'),
+  net_usd: expectSqliteNullableNumber(row, 'net_usd'),
+  drawdown: expectSqliteNullableNumber(row, 'drawdown'),
+  small_net: expectSqliteNullableNumber(row, 'small_net'),
+});
+
+function* decodeResultRows(iter: Iterable<SqliteRow>): Generator<ResultRow> {
+  for (const row of iter) yield decodeResultRow(row);
+}
+
 interface Trial extends TrackingTarget {
   cohort: number;
   captured: number;
@@ -295,7 +365,7 @@ export function createTracker(db: DatabaseSync, now: () => number, stopped: () =
         if (candidates.length) freeze(snapshot, candidates);
         else if (ts - lastPrune >= INTERVAL) transaction(() => prune(ts));
       }
-      const pending = due.all(ts) as unknown as Trial[];
+      const pending = queryRows(due, decodeTrial, ts);
       if (!pending.length) return;
       const requests = new Map<string, { rows: Trial[]; legs: readonly [FundingArbVenueLeg, FundingArbVenueLeg] }>();
       const selected = new Set<number>();
@@ -352,7 +422,7 @@ export function createTracker(db: DatabaseSync, now: () => number, stopped: () =
 
   return {
     track,
-    targets: (ts: number) => upcoming.all(ts + HOUR / 2) as unknown as TrackingTarget[],
+    targets: (ts: number) => queryRows(upcoming, decodeTarget, ts + HOUR / 2),
     report(): FundingArbTrackingReport {
       if (cached) return cached;
       const rows = db.prepare(`SELECT t.hours,t.method,t.amount,t.stage,t.net_usd,t.drawdown,
@@ -363,7 +433,7 @@ export function createTracker(db: DatabaseSync, now: () => number, stopped: () =
         AND abs(t.funding-10*small.funding)<0.000001
         AND abs(json_extract(t.entry,'$.sourceAt')-json_extract(small.entry,'$.sourceAt'))<=5000
         AND abs(json_extract(t.exit,'$.sourceAt')-json_extract(small.exit,'$.sourceAt'))<=5000`).iterate();
-      cached = { ...emptyTrackingReport(), asOf: last || null, stats: summarize(rows as unknown as Iterable<ResultRow>) };
+      cached = { ...emptyTrackingReport(), asOf: last || null, stats: summarize(decodeResultRows(rows)) };
       return cached;
     },
   };

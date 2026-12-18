@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ACTIVITY_LIMIT, CROWDSEC_SNAPSHOT, SNAPSHOT_LIMIT, snapshotView, type CrowdSecActivity, type CrowdSecFirewall, type CrowdSecSnapshot, type CrowdSecSource, type DropCounts } from './crowdsec.ts';
+import { ACTIVITY_LIMIT, CROWDSEC_SNAPSHOT, SNAPSHOT_LIMIT, snapshotView, type CrowdSecActivity, type CrowdSecAlert, type CrowdSecBan, type CrowdSecFirewall, type CrowdSecRecord, type CrowdSecSnapshot, type CrowdSecSource, type DropCounts } from './crowdsec.ts';
+import { expectSqliteEnum, expectSqliteNumber, type SqliteRow } from '../core/sqlite-base.ts';
 import { withDatabasePath } from './workbench-source.ts';
 
 const HOUR = 3600;
@@ -101,6 +102,42 @@ const dayMs = 24 * HOUR * 1000;
 // cscli writes a synthetic alert whose scenario is the operator-supplied --reason.
 const engineKind = "a.kind IN ('crowdsec','waf','bot-detection')";
 
+const BAN_ORIGINS: readonly CrowdSecBan['origin'][] = ['crowdsec', 'cscli'];
+const optStr = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+const optNum = (v: unknown): number | null => (typeof v === 'number' ? v : null);
+
+function decodeRecord(row: SqliteRow): CrowdSecRecord {
+  return {
+    address: optStr(row.address),
+    country: optStr(row.country),
+    asn: optNum(row.asn),
+    network: optStr(row.network),
+    scenario: optStr(row.scenario),
+    events: optNum(row.events),
+    alertId: optNum(row.alertId),
+    at: expectSqliteNumber(row, 'at'),
+    start: optNum(row.start),
+    end: optNum(row.end),
+  };
+}
+
+function decodeBan(row: SqliteRow): CrowdSecBan {
+  return {
+    ...decodeRecord(row),
+    decisionId: expectSqliteNumber(row, 'decisionId'),
+    origin: expectSqliteEnum(row, 'origin', BAN_ORIGINS),
+    until: expectSqliteNumber(row, 'until'),
+  };
+}
+
+function decodeAlert(row: SqliteRow): CrowdSecAlert {
+  return {
+    ...decodeRecord(row),
+    alertId: expectSqliteNumber(row, 'alertId'),
+    banUntil: optNum(row.banUntil),
+  };
+}
+
 function activity(db: DatabaseSync, sampledAt: number): CrowdSecActivity | null {
   // Decisions are an inventory as of the snapshot, independent of the 24-hour event window.
   // Do not attribute the alert's country/AS to a different target or an unrelated ban.
@@ -131,8 +168,12 @@ function activity(db: DatabaseSync, sampledAt: number): CrowdSecActivity | null 
       FROM recent JOIN alerts a ON a.id=recent.id ORDER BY recent.at DESC, a.id DESC`)
       .all(sampledAt - dayMs, sampledAt, ACTIVITY_LIMIT + 1, sampledAt);
     // These are still untrusted SQLite values. snapshotView projects them before leaving the collector.
-    return { bans: bans.slice(0, ACTIVITY_LIMIT), moreBans: bans.length > ACTIVITY_LIMIT,
-      alerts: alerts.slice(0, ACTIVITY_LIMIT), moreAlerts: alerts.length > ACTIVITY_LIMIT } as unknown as CrowdSecActivity;
+    return {
+      bans: bans.slice(0, ACTIVITY_LIMIT).map(decodeBan),
+      moreBans: bans.length > ACTIVITY_LIMIT,
+      alerts: alerts.slice(0, ACTIVITY_LIMIT).map(decodeAlert),
+      moreAlerts: alerts.length > ACTIVITY_LIMIT,
+    };
   } catch { return null; }
 }
 

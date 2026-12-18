@@ -4,9 +4,10 @@
 // 不再写也不改：旧样本按配对键映射后与新表合并读出，旧持仓与成交在首次启动时一次性复制到新表（同一事务，带完成标记）。
 // 回退到 v0.87.0 时旧版本照常读写旧表，升级后新开的模拟盘记录在回退版本里看不到（docs/dexspread.md 第 9 节）。
 import { DatabaseSync } from 'node:sqlite';
+import { expectSqliteNullableNumber, expectSqliteNullableString, expectSqliteNumber, expectSqliteString, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import { checkpointFile, passiveCheckpoint } from './checkpoint-worker.ts';
 import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
-import { SAMPLE_FIELDS, legacyKeyOf, upgradeKey, varHourly, type BaselinePoint, type PriceSample, type Regime, type Sample } from './model.ts';
+import { SAMPLE_FIELDS, decodeSampleFromLookup, isRegime, legacyKeyOf, upgradeKey, varHourly, type BaselinePoint, type PriceSample, type Regime, type Sample } from './model.ts';
 import { upgradePosition, type ClosedTrade, type LegFees, type Position } from './strategy.ts';
 import type { Settings } from './views.ts';
 import type { LivePosition } from './live.ts';
@@ -58,11 +59,62 @@ const NOT_NULL = new Set(['symbol', 't', 'receivedAt', 'regime', 'ratio', 'aAt',
 const columnType = (field: string) => field === 'symbol' || field === 'regime' || field === 'captureKind' ? 'TEXT' : field === 't' || field.endsWith('At') ? 'INTEGER' : 'REAL';
 const legDefinition = LEG_FIELDS.map((field, index) => `${LEG_COLUMNS[index]} ${columnType(field)}${NOT_NULL.has(field) ? ' NOT NULL' : ''}`).join(', ');
 type LegRow = Record<string, unknown>;
+const LEG_FIELD_TO_COLUMN = new Map<keyof Sample, string>(LEG_FIELDS.map((field, index) => [field, LEG_COLUMNS[index]!]));
 const legRow = (sample: Sample): (string | number | null)[] => LEG_FIELDS.map(field => sample[field] ?? null);
-const fromLegRow = (row: LegRow): Sample => Object.fromEntries(LEG_FIELDS.map((field, index) => {
-  const value = row[LEG_COLUMNS[index]];
-  return [field, typeof value === 'number' || typeof value === 'string' ? value : null];
-})) as unknown as Sample;
+const fromLegRow = (row: LegRow): Sample => decodeSampleFromLookup(field => row[LEG_FIELD_TO_COLUMN.get(field)!]);
+
+const tupleNum = (tuple: readonly unknown[], index: number): number => {
+  const value = tuple[index];
+  if (typeof value !== 'number') throw new TypeError(`样本投影列 #${index} 预期为 number`);
+  return value;
+};
+const tupleOptNum = (tuple: readonly unknown[], index: number): number | null => {
+  const value = tuple[index];
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'number') throw new TypeError(`样本投影列 #${index} 预期为 number | null`);
+  return value;
+};
+const decodePriceSampleTuple = (raw: unknown): PriceSample => {
+  if (!Array.isArray(raw) || raw.length < 15) throw new TypeError('样本投影行不是有效数组');
+  const regime = raw[1];
+  if (!isRegime(regime)) throw new TypeError(`样本投影时段非法：${String(regime)}`);
+  return {
+    t: tupleNum(raw, 0),
+    regime,
+    ratio: tupleNum(raw, 2),
+    aBid0: tupleNum(raw, 3),
+    aAsk0: tupleNum(raw, 4),
+    bBid0: tupleNum(raw, 5),
+    bAsk0: tupleNum(raw, 6),
+    aBid1k: tupleOptNum(raw, 7),
+    aAsk1k: tupleOptNum(raw, 8),
+    bBid1k: tupleOptNum(raw, 9),
+    bAsk1k: tupleOptNum(raw, 10),
+    aBid100k: tupleOptNum(raw, 11),
+    aAsk100k: tupleOptNum(raw, 12),
+    bBid100k: tupleOptNum(raw, 13),
+    bAsk100k: tupleOptNum(raw, 14),
+  };
+};
+
+const decodeAccountSnapshotRow = (row: SqliteRow): AccountSnapshotRow => ({
+  venue: expectSqliteString(row, 'venue'),
+  accountHash: expectSqliteString(row, 'accountHash'),
+  at: expectSqliteNumber(row, 'at'),
+  equity: expectSqliteNumber(row, 'equity'),
+  collateral: expectSqliteNumber(row, 'collateral'),
+  available: expectSqliteNumber(row, 'available'),
+  unrealizedPnl: expectSqliteNullableNumber(row, 'unrealizedPnl'),
+  positions: expectSqliteNumber(row, 'positions'),
+});
+
+const decodeStoredEvent = (row: SqliteRow): StoredEvent => ({
+  id: expectSqliteNumber(row, 'id'),
+  at: expectSqliteNumber(row, 'at'),
+  kind: expectSqliteString(row, 'kind'),
+  symbol: expectSqliteNullableString(row, 'symbol'),
+  message: expectSqliteString(row, 'message'),
+});
 
 // ---- 旧表（v0.87.0 以前，Var 对一个 Lighter 场所） ----
 const OLD_COLUMNS = ['symbol', 't', 'received_at', 'regime', 'var_mark', 'var_bid0', 'var_ask0', 'var_bid1k', 'var_ask1k', 'var_bid100k', 'var_ask100k', 'var_funding',
@@ -901,11 +953,8 @@ export function openVarLighterStore(file: string) {
     liveRecommendationSamples(symbol: string, from: number, to: number, gapMs: number): PriceSample[] {
       // StatementSync 按列名逐行创建的对象会拖慢大批统计。只在这个固定投影按列序读，
       // 再以普通对象交回同一份 PriceSample，保留两侧缺档的 null。
-      const rows = livePrices.all({ symbol, start: from, end: to, gap: Math.max(1, gapMs) }) as unknown as
-        [number, Regime, number, number, number, number, number, ...Array<number | null>][];
-      return rows.map(([t, regime, ratio, aBid0, aAsk0, bBid0, bAsk0, aBid1k, aAsk1k, bBid1k, bAsk1k, aBid100k, aAsk100k, bBid100k, bAsk100k]) => ({
-        t, regime, ratio, aBid0, aAsk0, bBid0, bAsk0, aBid1k, aAsk1k, bBid1k, bAsk1k, aBid100k, aAsk100k, bBid100k, bAsk100k,
-      }));
+      const rows: readonly unknown[] = livePrices.all({ symbol, start: from, end: to, gap: Math.max(1, gapMs) });
+      return rows.map(decodePriceSampleTuple);
     },
     /**
      * 按间隔抽稀的样本（至多 limit 条）：[from, to] 里的第一条，之后每次取「上一条的时刻 + gapMs」以后的第一条，走主键逐条定位、不读中间的。
@@ -960,7 +1009,7 @@ export function openVarLighterStore(file: string) {
       }
     },
     accountSnapshots(venue: string, accountHash: string, since: number): AccountSnapshotRow[] {
-      return selectSnapshots.all(venue, accountHash, since) as unknown as AccountSnapshotRow[];
+      return queryRows(selectSnapshots, decodeAccountSnapshotRow, venue, accountHash, since);
     },
     accountEquityVersion(scopes: readonly AccountCurveScope[]): string {
       return JSON.stringify([externalVersion.get()!.data_version, pruneRevision, ...scopes.map(s => {
@@ -1033,8 +1082,8 @@ export function openVarLighterStore(file: string) {
         .map(row => ({ symbol: row.symbol, day: row.day, reason: row.reason, traded: row.traded === 1, singleLeg: row.single === 1, sent: row.sent === 1, count: row.n, netUsd: row.net, wins: row.wins ?? 0 }));
     },
     event(at: number, kind: string, symbol: string | null, message: string): void { insertEvent.run(at, kind, symbol, message.slice(0, 500)); },
-    events(limit: number): StoredEvent[] { return recentEvents.all(limit) as unknown as StoredEvent[]; },
-    eventsByKind(kind: string, limit: number): StoredEvent[] { return recentEventsByKind.all(kind, limit) as unknown as StoredEvent[]; },
+    events(limit: number): StoredEvent[] { return queryRows(recentEvents, decodeStoredEvent, limit); },
+    eventsByKind(kind: string, limit: number): StoredEvent[] { return queryRows(recentEventsByKind, decodeStoredEvent, kind, limit); },
     /** 清空模拟盘的持仓、成交和冷却，保留事件历史。 */
     resetPaper(at: number): void {
       transaction(() => {

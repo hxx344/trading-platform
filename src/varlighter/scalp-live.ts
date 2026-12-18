@@ -474,12 +474,23 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
   let config: ScalpLiveConfig = loadedConfig.config;
 
   let runtime: ScalpRuntimeState = normalizeRuntime(store.state<unknown>(SCALP_LIVE_RUNTIME_KEY));
+  const isScalpLivePosition = (item: unknown): item is ScalpLivePosition =>
+    isObject(item)
+    && typeof item.id === 'string'
+    && typeof item.pairKey === 'string'
+    && typeof item.symbol === 'string'
+    && (item.side === 'buy' || item.side === 'sell')
+    && (item.state === 'opening' || item.state === 'open' || item.state === 'closing' || item.state === 'stuck')
+    && typeof item.qty === 'number'
+    && isObject(item.plan)
+    && isObject(item.market)
+    && Array.isArray(item.orders);
   const active = new Map<string, ScalpLivePosition>();
   const savedActive = store.state<unknown>(SCALP_LIVE_ACTIVE_KEY);
   if (Array.isArray(savedActive)) {
     for (const item of savedActive) {
-      if (isObject(item) && typeof item.id === 'string' && typeof item.pairKey === 'string') {
-        active.set(item.id, item as unknown as ScalpLivePosition);
+      if (isScalpLivePosition(item)) {
+        active.set(item.id, item);
       }
     }
   }

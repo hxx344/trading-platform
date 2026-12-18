@@ -27,6 +27,7 @@ import type {
   OrderBenchPendingView,
   OrderBenchProbeView,
   OrderBenchReceiptView,
+  OrderBenchRunStatus,
   OrderBenchRunView,
   OrderBenchStartView,
   OrderBenchSummaryView,
@@ -460,31 +461,138 @@ function cloneRun(run: OrderBenchRunView): OrderBenchRunView {
 const normalizeBenchSymbol = (venue: OrderBenchVenue, symbol: string): string =>
   venue === 'entropy' && symbol.startsWith('io:') ? symbol.slice(3).toUpperCase() : symbol.toUpperCase();
 
+function isOrderBenchVenue(value: unknown): value is OrderBenchVenue {
+  return value === 'entropy' || value === 'lighter' || value === 'rh';
+}
+
+function parseOrderBenchStatus(value: unknown): OrderBenchRunStatus {
+  return value === 'running' || value === 'completed' || value === 'stopped' || value === 'aborted'
+    ? value
+    : 'completed';
+}
+
+function parseLatencyStats(raw: unknown): OrderBenchLatencyStatsView | null {
+  if (!isRecord(raw)) return null;
+  if (
+    typeof raw.n !== 'number' || !Number.isFinite(raw.n)
+    || typeof raw.min !== 'number' || !Number.isFinite(raw.min)
+    || typeof raw.p50 !== 'number' || !Number.isFinite(raw.p50)
+    || typeof raw.p90 !== 'number' || !Number.isFinite(raw.p90)
+    || typeof raw.max !== 'number' || !Number.isFinite(raw.max)
+    || typeof raw.mean !== 'number' || !Number.isFinite(raw.mean)
+  ) return null;
+  return { n: raw.n, min: raw.min, p50: raw.p50, p90: raw.p90, max: raw.max, mean: raw.mean };
+}
+
+function parseChainCoverage(raw: unknown): { covered: number; total: number } | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.covered !== 'number' || !Number.isFinite(raw.covered) || typeof raw.total !== 'number' || !Number.isFinite(raw.total)) {
+    return null;
+  }
+  return { covered: raw.covered, total: raw.total };
+}
+
+function parseMakerCalibration(raw: unknown): OrderBenchMakerCalibrationView | null {
+  if (!isRecord(raw)) return null;
+  if (
+    typeof raw.sampleCount !== 'number' || !Number.isFinite(raw.sampleCount)
+    || typeof raw.chainSampleCount !== 'number' || !Number.isFinite(raw.chainSampleCount)
+    || typeof raw.clockSkewSuspected !== 'boolean'
+    || typeof raw.note !== 'string'
+  ) return null;
+  const optNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    sampleCount: raw.sampleCount,
+    chainSampleCount: raw.chainSampleCount,
+    clockSkewSuspected: raw.clockSkewSuspected,
+    simPlaceLatencyMs: optNum(raw.simPlaceLatencyMs),
+    simCancelLatencyMs: optNum(raw.simCancelLatencyMs),
+    simFillNotifyMs: optNum(raw.simFillNotifyMs),
+    simHedgeLatencyMs: null,
+    note: raw.note,
+  };
+}
+
+function parseOrderBenchSummary(raw: Record<string, unknown>): OrderBenchSummaryView {
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const optNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const rawCs = isRecord(raw.confirmSources) ? raw.confirmSources : {};
+  const rawSt = isRecord(raw.submitTransports) ? raw.submitTransports : {};
+  return {
+    attempted: num(raw.attempted),
+    okCount: num(raw.okCount),
+    rejectedCount: num(raw.rejectedCount),
+    filledCount: num(raw.filledCount),
+    unknownCount: num(raw.unknownCount),
+    prepMs: parseLatencyStats(raw.prepMs),
+    httpMs: parseLatencyStats(raw.httpMs),
+    totalMs: parseLatencyStats(raw.totalMs),
+    coldTotalMs: optNum(raw.coldTotalMs),
+    warmMedianTotalMs: optNum(raw.warmMedianTotalMs),
+    warmMedianHttpMs: optNum(raw.warmMedianHttpMs),
+    confirmSources: {
+      sync: num(rawCs.sync),
+      ws: num(rawCs.ws),
+      rest: num(rawCs.rest),
+    },
+    submitTransports: {
+      ws: num(rawSt.ws),
+      http: num(rawSt.http),
+    },
+    ...(raw.placePrepMs !== undefined ? { placePrepMs: parseLatencyStats(raw.placePrepMs) } : {}),
+    ...(raw.placeAckMs !== undefined ? { placeAckMs: parseLatencyStats(raw.placeAckMs) } : {}),
+    ...(raw.cancelPrepMs !== undefined ? { cancelPrepMs: parseLatencyStats(raw.cancelPrepMs) } : {}),
+    ...(raw.cancelAckMs !== undefined ? { cancelAckMs: parseLatencyStats(raw.cancelAckMs) } : {}),
+    ...(raw.placeSendToChainMs !== undefined ? { placeSendToChainMs: parseLatencyStats(raw.placeSendToChainMs) } : {}),
+    ...(raw.placeChainToAckMs !== undefined ? { placeChainToAckMs: parseLatencyStats(raw.placeChainToAckMs) } : {}),
+    ...(raw.cancelSendToChainMs !== undefined ? { cancelSendToChainMs: parseLatencyStats(raw.cancelSendToChainMs) } : {}),
+    ...(raw.cancelChainToAckMs !== undefined ? { cancelChainToAckMs: parseLatencyStats(raw.cancelChainToAckMs) } : {}),
+    ...(raw.chainCoverage !== undefined ? { chainCoverage: parseChainCoverage(raw.chainCoverage) } : {}),
+    ...(raw.makerCalibration !== undefined ? { makerCalibration: parseMakerCalibration(raw.makerCalibration) } : {}),
+  };
+}
+
 function readBenchRuns(raw: unknown): OrderBenchRunView[] {
   if (!Array.isArray(raw)) return [];
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const optNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const optStr = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+  const optBool = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
   const list: OrderBenchRunView[] = [];
   for (const item of raw) {
-    if (!isRecord(item) || typeof item.id !== 'string' || typeof item.venue !== 'string' || typeof item.symbol !== 'string') continue;
+    if (!isRecord(item) || typeof item.id !== 'string' || !isOrderBenchVenue(item.venue) || typeof item.symbol !== 'string') continue;
     if (!Array.isArray(item.probes) || !isRecord(item.summary)) continue;
     const probes = item.probes.filter((p): p is OrderBenchProbeView =>
       isRecord(p) && typeof p.seq === 'number' && typeof p.clientId === 'number' && Number.isFinite(p.totalMs),
     );
     const method: OrderBenchMethod = item.method === 'far_alo_cancel' ? 'far_alo_cancel' : 'far_ioc';
-    const rawCs = isRecord(item.summary.confirmSources) ? item.summary.confirmSources : {};
-    const rawSt = isRecord(item.summary.submitTransports) ? item.summary.submitTransports : {};
-    const summary: OrderBenchSummaryView = {
-      ...(item.summary as unknown as OrderBenchSummaryView),
-      confirmSources: {
-        sync: typeof rawCs.sync === 'number' && Number.isFinite(rawCs.sync) ? rawCs.sync : 0,
-        ws: typeof rawCs.ws === 'number' && Number.isFinite(rawCs.ws) ? rawCs.ws : 0,
-        rest: typeof rawCs.rest === 'number' && Number.isFinite(rawCs.rest) ? rawCs.rest : 0,
-      },
-      submitTransports: {
-        ws: typeof rawSt.ws === 'number' && Number.isFinite(rawSt.ws) ? rawSt.ws : 0,
-        http: typeof rawSt.http === 'number' && Number.isFinite(rawSt.http) ? rawSt.http : 0,
-      },
-    };
-    list.push({ ...(item as unknown as OrderBenchRunView), method, summary, probes });
+    const summary = parseOrderBenchSummary(item.summary);
+    list.push({
+      id: item.id,
+      venue: item.venue,
+      venueName: typeof item.venueName === 'string' ? item.venueName : VENUE_NAMES[item.venue],
+      symbol: item.symbol,
+      method,
+      ...(item.cancelDelayMs !== undefined ? { cancelDelayMs: optNum(item.cancelDelayMs) } : {}),
+      count: num(item.count),
+      intervalMs: num(item.intervalMs),
+      offsetBps: num(item.offsetBps),
+      note: typeof item.note === 'string' ? item.note : '',
+      status: parseOrderBenchStatus(item.status),
+      startedAt: num(item.startedAt),
+      finishedAt: optNum(item.finishedAt),
+      infoRttMs: optNum(item.infoRttMs),
+      ...(item.setupMs !== undefined ? { setupMs: optNum(item.setupMs) } : {}),
+      accountMode: optStr(item.accountMode),
+      accountModeLabel: optStr(item.accountModeLabel),
+      privateWsSubscribed: optBool(item.privateWsSubscribed),
+      ...(item.entropyWsReady !== undefined ? { entropyWsReady: optBool(item.entropyWsReady) } : {}),
+      unexpectedFill: item.unexpectedFill === true,
+      unknownOutcome: item.unknownOutcome === true,
+      error: optStr(item.error),
+      summary,
+      probes,
+    });
     if (list.length >= ORDER_BENCH_HISTORY_LIMIT) break;
   }
   return list;

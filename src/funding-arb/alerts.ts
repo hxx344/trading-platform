@@ -1,6 +1,7 @@
 // 跨所资金费套利监控（fundingArb）飞书 Card 2.0 告警引擎（docs/funding-arb.md 第 6 节）。
 // 零 node:* 依赖：前后端共享配置结构与校验；严格遵循 L228（过期/缺腿/休市不触发且不重武装）与 16 KiB 卡片红线。
 import { ContractError, exactKeys } from '../contracts.ts';
+import { createAlertHysteresis, type AlertHysteresisSnapshot } from '../core/alert-hysteresis.ts';
 import {
   MAX_ALERT_CARD_BYTES,
   buildFeishuCard,
@@ -553,6 +554,52 @@ function cooldownOk(lastTriggeredAt: number | null, cooldownMs: number, now: num
   return lastTriggeredAt === null || now - lastTriggeredAt >= cooldownMs;
 }
 
+function evaluateSpreadHysteresis(
+  st: StoredAlertRuleState,
+  value: number | null,
+  targetBps: number,
+  cooldownMs: number,
+  sourceAvailable: boolean,
+  now: number,
+): 'triggered' | 'recovered' | 'none' {
+  const initial: AlertHysteresisSnapshot = {
+    version: 1,
+    active: !st.armed,
+    activeSince: !st.armed ? st.lastTriggeredAt : null,
+    triggeredValue: !st.armed ? st.lastValue : null,
+    triggeredSourceId: null,
+    lastNotifiedAt: st.lastTriggeredAt,
+    lastRecoveredAt: st.armed ? st.lastTriggeredAt : null,
+    lastTransitionAt: st.updatedAt > 0 ? st.updatedAt : null,
+    lastTransitionAction: null,
+    lastFreshSnapshotTs: null,
+    lastObservedAt: null,
+    lastValue: st.lastValue,
+    triggerStreak: 0,
+    firstTriggerHitAt: null,
+    recoverStreak: 0,
+    firstRecoverHitAt: null,
+    consecutiveStaleCount: 0,
+    lastStaleAt: null,
+    lastStaleReason: null,
+    triggerCount: 0,
+    remindCount: 0,
+    recoverCount: 0,
+    staleIgnoredCount: 0,
+  };
+  const machine = createAlertHysteresis({
+    direction: 'above',
+    triggerThreshold: targetBps,
+    recoverThreshold: targetBps - SPREAD_REARM_BPS,
+    cooldownMs: Infinity,
+    retriggerCooldownMs: cooldownMs,
+  }, initial);
+  const res = machine.evaluate({ value, observedAt: now, snapshotTs: now, sourceAvailable });
+  if (res.action === 'triggered') return 'triggered';
+  if (res.action === 'recovered') return 'recovered';
+  return 'none';
+}
+
 function synchronizedBooks(now: number, ...times: (number | null)[]): boolean {
   let oldest = Infinity;
   let newest = -Infinity;
@@ -894,67 +941,66 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
     }
 
     // 2d) 开/平仓实时基差达标（仅新鲜盘口且通过 0.5x–2.0x 防护时评估，5bp 迟滞）
-    if (config.watchSpreadEnabled && !row.book.ratioGuarded) {
-      if (rec.openSpreadTargetBps !== null && row.book.openSpreadBps !== null) {
+    if (config.watchSpreadEnabled) {
+      const spreadSourceOk = !row.book.ratioGuarded;
+      if (rec.openSpreadTargetBps !== null) {
         const ruleKey = `watch:open:${rec.id}`;
         const st = getState(states, ruleKey);
         const val = row.book.openSpreadBps;
-        if (val >= rec.openSpreadTargetBps) {
-          if (st.armed && cooldownOk(st.lastTriggeredAt, watchCooldownMs, now)) {
-            const headline = `开仓基差达标：${fmtBps(val)}（目标 >= ${fmtBps(rec.openSpreadTargetBps)}）`;
-            const detailLines = [
-              `实时净年化 ${fmtSignedPct(row.netAnn)} ｜ 平仓基差 ${fmtBps(row.book.closeSpreadBps)}`,
-              ...(row.book.crossCurrency ? [`提示：${row.book.note}`] : []),
-              ...(rec.note ? [`备注：${rec.note}`] : []),
-            ];
-            const { text, card } = buildWatchlistAlertCard({ kind: 'watch_open_spread', severity: 'opportunity', row, headline, detailLines, now });
-            actions.push({
-              kind: 'watch_open_spread',
-              ruleKeys: [ruleKey],
-              severity: 'opportunity',
-              assetKey: rec.assetKey,
-              symbol: rec.symbol,
-              longVenue: rec.longVenue,
-              shortVenue: rec.shortVenue,
-              message: `${rec.symbol} ${headline}`,
-              text,
-              card,
-            });
-            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: val, updatedAt: now });
-          }
-        } else if (!st.armed && val <= rec.openSpreadTargetBps - SPREAD_REARM_BPS) {
+        const outcome = evaluateSpreadHysteresis(st, val, rec.openSpreadTargetBps, watchCooldownMs, spreadSourceOk, now);
+        if (outcome === 'triggered' && val !== null) {
+          const headline = `开仓基差达标：${fmtBps(val)}（目标 >= ${fmtBps(rec.openSpreadTargetBps)}）`;
+          const detailLines = [
+            `实时净年化 ${fmtSignedPct(row.netAnn)} ｜ 平仓基差 ${fmtBps(row.book.closeSpreadBps)}`,
+            ...(row.book.crossCurrency ? [`提示：${row.book.note}`] : []),
+            ...(rec.note ? [`备注：${rec.note}`] : []),
+          ];
+          const { text, card } = buildWatchlistAlertCard({ kind: 'watch_open_spread', severity: 'opportunity', row, headline, detailLines, now });
+          actions.push({
+            kind: 'watch_open_spread',
+            ruleKeys: [ruleKey],
+            severity: 'opportunity',
+            assetKey: rec.assetKey,
+            symbol: rec.symbol,
+            longVenue: rec.longVenue,
+            shortVenue: rec.shortVenue,
+            message: `${rec.symbol} ${headline}`,
+            text,
+            card,
+          });
+          setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: val, updatedAt: now });
+        } else if (outcome === 'recovered' && val !== null) {
           setUpdate({ ...st, armed: true, lastValue: val, updatedAt: now });
         }
       }
 
-      if (rec.closeSpreadTargetBps !== null && row.book.closeSpreadBps !== null) {
+      if (rec.closeSpreadTargetBps !== null) {
         const ruleKey = `watch:close:${rec.id}`;
         const st = getState(states, ruleKey);
         const val = row.book.closeSpreadBps;
-        if (val >= rec.closeSpreadTargetBps) {
-          if (st.armed && cooldownOk(st.lastTriggeredAt, watchCooldownMs, now)) {
-            const headline = `平仓基差达标：${fmtBps(val)}（目标 >= ${fmtBps(rec.closeSpreadTargetBps)}）`;
-            const detailLines = [
-              `实时净年化 ${fmtSignedPct(row.netAnn)} ｜ 开仓基差 ${fmtBps(row.book.openSpreadBps)}`,
-              ...(row.book.crossCurrency ? [`提示：${row.book.note}`] : []),
-              ...(rec.note ? [`备注：${rec.note}`] : []),
-            ];
-            const { text, card } = buildWatchlistAlertCard({ kind: 'watch_close_spread', severity: 'info', row, headline, detailLines, now });
-            actions.push({
-              kind: 'watch_close_spread',
-              ruleKeys: [ruleKey],
-              severity: 'info',
-              assetKey: rec.assetKey,
-              symbol: rec.symbol,
-              longVenue: rec.longVenue,
-              shortVenue: rec.shortVenue,
-              message: `${rec.symbol} ${headline}`,
-              text,
-              card,
-            });
-            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: val, updatedAt: now });
-          }
-        } else if (!st.armed && val <= rec.closeSpreadTargetBps - SPREAD_REARM_BPS) {
+        const outcome = evaluateSpreadHysteresis(st, val, rec.closeSpreadTargetBps, watchCooldownMs, spreadSourceOk, now);
+        if (outcome === 'triggered' && val !== null) {
+          const headline = `平仓基差达标：${fmtBps(val)}（目标 >= ${fmtBps(rec.closeSpreadTargetBps)}）`;
+          const detailLines = [
+            `实时净年化 ${fmtSignedPct(row.netAnn)} ｜ 开仓基差 ${fmtBps(row.book.openSpreadBps)}`,
+            ...(row.book.crossCurrency ? [`提示：${row.book.note}`] : []),
+            ...(rec.note ? [`备注：${rec.note}`] : []),
+          ];
+          const { text, card } = buildWatchlistAlertCard({ kind: 'watch_close_spread', severity: 'info', row, headline, detailLines, now });
+          actions.push({
+            kind: 'watch_close_spread',
+            ruleKeys: [ruleKey],
+            severity: 'info',
+            assetKey: rec.assetKey,
+            symbol: rec.symbol,
+            longVenue: rec.longVenue,
+            shortVenue: rec.shortVenue,
+            message: `${rec.symbol} ${headline}`,
+            text,
+            card,
+          });
+          setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: val, updatedAt: now });
+        } else if (outcome === 'recovered' && val !== null) {
           setUpdate({ ...st, armed: true, lastValue: val, updatedAt: now });
         }
       }

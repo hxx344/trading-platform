@@ -5,7 +5,7 @@ import type { Balance } from '../types.ts';
 import { bybitReadOnly, PositionsPermissionError } from '../positions-values.ts';
 import { readBinanceWallet } from './binance-wallet.ts';
 import { bybitAuthHeaders } from '../../vendor/bybit.mjs';
-import { finite, readJson, type Fetcher, type Json } from './http.ts';
+import { asJsonRecord, finite, readJson, type Fetcher, type Json } from './http.ts';
 import { usdPrice, type Quote } from './quotes.ts';
 
 export type BybitCredential = { apiKey: string; apiSecret: string; region: 'global' | 'nl' | 'tr' | 'kz' | 'ge' | 'ae' | 'eu' };
@@ -16,7 +16,9 @@ export async function bybitGet(c: BybitCredential, path: string, query: string, 
   const headers = bybitAuthHeaders(c, { timestamp: String(Date.now()), recvWindow: '10000', payload: query });
   const data = await readJson(BYBIT_HOSTS[c.region]+path+(query?'?'+query:''), { method:'GET', headers }, fetcher);
   if (data.retCode !== 0) throw new Error(`Bybit 读取失败（${Number(data.retCode) || '未知代码'}），请检查权限、IP 白名单及地区`);
-  return data.result;
+  const result = asJsonRecord(data.result);
+  if (!result) throw new Error('Bybit 返回的账户数据不完整');
+  return result;
 }
 export async function syncBybit(c: BybitCredential, prices: Record<string,Quote>, fetcher: Fetcher = fetch): Promise<{total:number;details:Balance[];updatedAt:string}> {
   const info = await bybitGet(c, '/v5/user/query-api', '', fetcher);
@@ -25,16 +27,19 @@ export async function syncBybit(c: BybitCredential, prices: Record<string,Quote>
     bybitGet(c,'/v5/account/wallet-balance','accountType=UNIFIED',fetcher),
     bybitGet(c,'/v5/asset/transfer/query-account-coins-balance','accountType=FUND',fetcher),
   ]);
-  const unified = wallet.list?.find((x: Json)=>x.accountType==='UNIFIED');
+  const unifiedRaw = Array.isArray(wallet.list) ? wallet.list.find((x: unknown)=>asJsonRecord(x)?.accountType==='UNIFIED') : undefined;
+  const unified = asJsonRecord(unifiedRaw);
   if (!unified || !Array.isArray(unified.coin) || !Array.isArray(funding.balance)) throw new Error('Bybit 返回的账户数据不完整');
   const totalUnified = finite(unified.totalEquity, 'Bybit 统一账户权益');
   let valuedAt = Date.now();
   const usedAt = (at: number) => { valuedAt = Math.min(valuedAt, at); };
-  const details: Balance[] = unified.coin.map((c: Json)=>{
+  const details: Balance[] = unified.coin.map((item: unknown)=>{
+    const c = asJsonRecord(item) ?? {};
     const quantity=finite(c.equity,'币种权益'), value=finite(c.usdValue,'美元权益');
     return {coin:String(c.coin),account:'统一账户（净权益）',quantity,value,price:quantity===0?0:value/quantity};
   });
-  const funds = await Promise.all(funding.balance.map(async (coin:Json)=>{
+  const funds = await Promise.all(funding.balance.map(async (item: unknown)=>{
+    const coin = asJsonRecord(item) ?? {};
     const quantity = finite(coin.walletBalance,'资金账户余额');
     const price = quantity===0 ? 0 : await usdPrice(String(coin.coin),prices,fetcher,usedAt);
     return {coin:String(coin.coin),account:'资金账户',quantity,price,value:quantity*price};

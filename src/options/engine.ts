@@ -321,11 +321,20 @@ function restore(raw: unknown, uid: string): OptionsState {
   if (value.schedule === undefined) value.schedule = emptySchedule();
   else {
     if (!record(value.schedule)) throw new Error('期权状态库的定时开仓记录不完整');
-    const schedule = { ...emptySchedule(), ...value.schedule } as Record<string, unknown>;
-    const text = (key: string) => schedule[key] === null || typeof schedule[key] === 'string';
-    const time = (key: string) => schedule[key] === null || Number.isFinite(schedule[key]);
-    if (![null, true, false].includes(schedule.enabled as boolean | null) || !['lastOpenWeek', 'attemptWeek', 'lastError', 'notifiedWeek'].every(text) || !['enabledAt', 'lastAttemptAt'].every(time)) throw new Error('期权状态库的定时开仓记录不完整');
-    value.schedule = schedule as unknown as Schedule;
+    const rawSchedule: Record<string, unknown> = { ...emptySchedule(), ...value.schedule };
+    const optText = (v: unknown): string | null | undefined => (v === null || typeof v === 'string' ? v : undefined);
+    const optTime = (v: unknown): number | null | undefined => (v === null || (typeof v === 'number' && Number.isFinite(v)) ? v : undefined);
+    const enabled = rawSchedule.enabled === null || typeof rawSchedule.enabled === 'boolean' ? rawSchedule.enabled : undefined;
+    const enabledAt = optTime(rawSchedule.enabledAt);
+    const lastOpenWeek = optText(rawSchedule.lastOpenWeek);
+    const attemptWeek = optText(rawSchedule.attemptWeek);
+    const lastError = optText(rawSchedule.lastError);
+    const lastAttemptAt = optTime(rawSchedule.lastAttemptAt);
+    const notifiedWeek = optText(rawSchedule.notifiedWeek);
+    if (enabled === undefined || enabledAt === undefined || lastOpenWeek === undefined || attemptWeek === undefined || lastError === undefined || lastAttemptAt === undefined || notifiedWeek === undefined) {
+      throw new Error('期权状态库的定时开仓记录不完整');
+    }
+    value.schedule = { ...value.schedule, enabled, enabledAt, lastOpenWeek, attemptWeek, lastError, lastAttemptAt, notifiedWeek };
   }
   if (value.rfq === undefined) value.rfq = null;
   else if (value.rfq !== null && !validRfq(value.rfq)) throw new Error('期权状态库的询价记录不完整');

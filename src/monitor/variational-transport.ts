@@ -218,7 +218,7 @@ function responseFromOutput(output: string, allowSetCookies: boolean): Response 
 export type SpawnImpl = (command: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
 
 /** The fetch-shaped transport; `spawnImpl` and `helper` are for the tests, production uses python3 and the shipped helper. */
-export function createVariationalFetch({ spawnImpl = spawn as unknown as SpawnImpl, helper = VARIATIONAL_HELPER, timeoutMs = 10_000 }: { spawnImpl?: SpawnImpl; helper?: string; timeoutMs?: number } = {}): VariationalFetcher {
+export function createVariationalFetch({ spawnImpl = (command, args, options) => spawn(command, args, options), helper = VARIATIONAL_HELPER, timeoutMs = 10_000 }: { spawnImpl?: SpawnImpl; helper?: string; timeoutMs?: number } = {}): VariationalFetcher {
   const duration = Number.isFinite(timeoutMs) ? Math.min(10_000, Math.max(1, timeoutMs)) : 10_000;
   return async function fetchVariational(input: string, init: RequestInit = {}): Promise<Response> {
     if (typeof input !== 'string') throw invalid();

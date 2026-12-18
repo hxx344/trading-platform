@@ -5,6 +5,7 @@
 // 2. 主参考源的三场所统计分位、分时段延迟趋势桶、500ms 收益率互相关曲线与多源相对涨跌幅走势。
 import { DatabaseSync } from 'node:sqlite';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { expectSqliteNullableNumber, expectSqliteNumber, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import {
   LEAD_BASE_STALE_MS,
   LEAD_CODE_TO_SOURCE,
@@ -309,13 +310,24 @@ export function analyzeLeadDatabase(db: DatabaseSync, job: LeadAnalyzeJob): Lead
   const xcorrFrom = Math.max(from, to - LEAD_XCORR_MAX_WINDOW_MS);
   const xcorrTruncated = xcorrFrom > from;
 
-  const rawGridDesc = db.prepare(`
-    SELECT at, source, run_id AS runId, grid_idx AS gridIdx, seg_id AS segId, mid
-    FROM lead_grid
-    WHERE symbol = ? AND at >= ? AND at <= ?
-    ORDER BY at DESC
-    LIMIT ?
-  `).all(symbol, xcorrFrom - (LEAD_BASE_STALE_MS + 5_000), xcorrTo, MAX_GRID_READ_ROWS + 1) as unknown as GridRow[];
+  const rawGridDesc = queryRows(
+    db.prepare(`
+      SELECT at, source, run_id AS runId, grid_idx AS gridIdx, seg_id AS segId, mid
+      FROM lead_grid
+      WHERE symbol = ? AND at >= ? AND at <= ?
+      ORDER BY at DESC
+      LIMIT ?
+    `),
+    (row: SqliteRow): GridRow => ({
+      at: expectSqliteNumber(row, 'at'),
+      source: expectSqliteNumber(row, 'source'),
+      runId: expectSqliteNumber(row, 'runId'),
+      gridIdx: expectSqliteNumber(row, 'gridIdx'),
+      segId: expectSqliteNumber(row, 'segId'),
+      mid: expectSqliteNullableNumber(row, 'mid'),
+    }),
+    symbol, xcorrFrom - (LEAD_BASE_STALE_MS + 5_000), xcorrTo, MAX_GRID_READ_ROWS + 1,
+  );
 
   const gridTruncated = rawGridDesc.length > MAX_GRID_READ_ROWS;
   const gridRows = (gridTruncated ? rawGridDesc.slice(0, MAX_GRID_READ_ROWS) : rawGridDesc).reverse();

@@ -193,9 +193,28 @@ export function validateGoldOilHistory(input: unknown): GoldOilHistory {
     || metadata.interval !== '15m' || typeof metadata.fetchedAt !== 'string' || !Array.isArray(value.data) || !value.data.length) throw new Error('Invalid gold/oil history');
   const data = validateGoldOilRows(value.data as GoldOilCandleRow[], metadata.fetchedAt);
   if (!data.every(goldOilObserved) || metadata.firstObservation !== iso(data[0]!.time) || metadata.lastObservation !== iso(data.at(-1)!.time) || metadata.observationRows !== data.length) throw new Error('Invalid gold/oil history range');
-  const listedAt = metadata.listedAt === null ? null : typeof metadata.listedAt === 'string' && Number.isFinite(Date.parse(metadata.listedAt)) ? metadata.listedAt : NaN;
-  if (Number.isNaN(listedAt)) throw new Error('Invalid gold/oil listing');
-  const checked: GoldOilHistory = { status: value.status, metadata: { ...(metadata as unknown as GoldOilHistoryMetadata), symbols: [GOLDOIL_SYMBOLS.xau, GOLDOIL_SYMBOLS.cl, GOLDOIL_SYMBOLS.bz], listedAt: listedAt as string | null }, data };
+  const listedAt: string | null = metadata.listedAt === null
+    ? null
+    : typeof metadata.listedAt === 'string' && Number.isFinite(Date.parse(metadata.listedAt))
+      ? metadata.listedAt
+      : (() => { throw new Error('Invalid gold/oil listing'); })();
+  const checked: GoldOilHistory = {
+    status: value.status,
+    metadata: {
+      source: metadata.source,
+      currency: metadata.currency,
+      priceBasis: metadata.priceBasis,
+      interval: metadata.interval,
+      timezone: 'UTC',
+      symbols: [GOLDOIL_SYMBOLS.xau, GOLDOIL_SYMBOLS.cl, GOLDOIL_SYMBOLS.bz],
+      fetchedAt: metadata.fetchedAt,
+      listedAt,
+      firstObservation: metadata.firstObservation,
+      lastObservation: metadata.lastObservation,
+      observationRows: metadata.observationRows,
+    },
+    data,
+  };
   if (value.windowDays === undefined) return checked;
   const coverage = object(value.coverage, 'gold/oil coverage');
   if (!Number.isSafeInteger(value.windowDays) || (value.windowDays as number) < 1 || typeof coverage.firstObservation !== 'string' || coverage.lastObservation !== metadata.lastObservation

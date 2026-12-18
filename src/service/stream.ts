@@ -50,7 +50,7 @@ const mask = (id: string): string => `***${id.slice(-4)}`;
 /** Venue text in a log line: printable, single line, bounded. */
 const clip = (value: unknown, max: number): string => typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, max) : '';
 
-export async function runUserStream({ client, credentials, accountId, push, stopped, pause, connect = url => new WebSocket(url) as unknown as SocketLike, now = Date.now, log = line => process.stderr.write(`${line}\n`), onState }: StreamOptions): Promise<void> {
+export async function runUserStream({ client, credentials, accountId, push, stopped, pause, connect = url => new WebSocket(url), now = Date.now, log = line => process.stderr.write(`${line}\n`), onState }: StreamOptions): Promise<void> {
   const call = async (method: 'POST' | 'PUT'): Promise<unknown> => {
     const reply = await client.signed(credentials, { method, path: LISTEN_PATH, params: {}, weight: 1, priority: 'normal', withUser: true }, { signal: AbortSignal.timeout(REST_TIMEOUT_MS) });
     const failure = classify(reply, new Set(), client.requestBudget, '用户推送密钥');

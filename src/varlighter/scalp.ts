@@ -150,7 +150,8 @@ export const DEFAULT_SCALP_LIVE_CONFIG: ScalpLiveConfig = {
   pairs: {},
 };
 
-export const SCALP_LIVE_LIMIT_RANGES: Record<Exclude<keyof ScalpLiveLimits, 'requireGrowthMode'>, [min: number, max: number, integer: boolean, label: string]> = {
+type ScalpLiveLimitNumericKey = Exclude<keyof ScalpLiveLimits, 'requireGrowthMode'>;
+export const SCALP_LIVE_LIMIT_RANGES: Record<ScalpLiveLimitNumericKey, [min: number, max: number, integer: boolean, label: string]> = {
   maxOpen: [1, 20, true, '同时持有上限（笔）'],
   maxNotionalUsd: [10, 500_000, false, '剥头皮总名义上限（美元）'],
   dailyLossUsd: [1, 100_000, false, '当日亏损上限（美元）'],
@@ -279,13 +280,14 @@ export function parseScalpLiveConfig(body: unknown, current: ScalpLiveConfig = D
       if (typeof limObj.requireGrowthMode !== 'boolean') throw new ParamsError('requireGrowthMode 须为布尔值');
       limits.requireGrowthMode = limObj.requireGrowthMode;
     }
-    for (const [field, [min, max, integer, label]] of Object.entries(SCALP_LIVE_LIMIT_RANGES)) {
+    for (const field of Object.keys(SCALP_LIVE_LIMIT_RANGES) as ScalpLiveLimitNumericKey[]) {
+      const [min, max, integer, label] = SCALP_LIVE_LIMIT_RANGES[field];
       if (!(field in limObj)) continue;
       const val = limObj[field];
       if (typeof val !== 'number' || !Number.isFinite(val) || (integer && !Number.isInteger(val)) || val < min || val > max) {
         throw new ParamsError(`${label}须在 ${min} 到 ${max} 之间${integer ? '（整数）' : ''}`);
       }
-      (limits as unknown as Record<string, number>)[field] = val;
+      limits[field] = val;
     }
   }
   const pairs: Record<string, ScalpLivePairParams> = {};

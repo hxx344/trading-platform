@@ -116,7 +116,9 @@ export const ARB_CONFIG_RANGES = {
   l2ShortVolMult: [0, 20],
 } as const;
 
-const NULLABLE_NUMERIC_KEYS = new Set<string>(['l2UpperBps', 'l2LowerBps']);
+type ArbNullableNumericKey = 'l2UpperBps' | 'l2LowerBps';
+const isNullableNumericKey = (key: keyof typeof ARB_CONFIG_RANGES): key is ArbNullableNumericKey =>
+  key === 'l2UpperBps' || key === 'l2LowerBps';
 
 const INTEGER_KEYS = new Set<string>(['maxClipsPerPair', 'clipCooldownSec', 'refreshSec', 'guardianIntervalSec']);
 const L2_ONLY_KEYS: ReadonlyArray<keyof ArbConfig> = [
@@ -219,15 +221,15 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
   for (const [key, [low, high]] of Object.entries(ARB_CONFIG_RANGES) as [keyof typeof ARB_CONFIG_RANGES, readonly [number, number]][]) {
     if (!(key in value)) continue;
     const raw = value[key];
-    if (NULLABLE_NUMERIC_KEYS.has(key) && raw === null) {
-      (next as unknown as Record<string, unknown>)[key] = null;
+    if (isNullableNumericKey(key) && raw === null) {
+      next[key] = null;
       continue;
     }
     const integer = INTEGER_KEYS.has(key);
     if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < low || raw > high || (integer && !Number.isInteger(raw))) {
       return fail(`自适应套利参数 ${key} 须在 ${low} 到 ${high} 之间${integer ? '（整数）' : ''}`);
     }
-    (next as unknown as Record<string, unknown>)[key] = raw;
+    next[key] = raw;
   }
   if (next.minIocSlippageBps > next.maxIocSlippageBps) return fail('最小保护滑点不能大于最大保护滑点');
   if (next.minEntryBps >= next.maxEntryBps) return fail('最小入场偏离须小于最大入场偏离');

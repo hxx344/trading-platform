@@ -1,5 +1,6 @@
 export {
   LowLatencyWebSocket,
+  adaptNativeWebSocket,
   createLowLatencyWs,
   envHasProxyFor,
   resolveHostIps,

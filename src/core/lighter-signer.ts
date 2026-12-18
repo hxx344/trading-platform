@@ -112,7 +112,20 @@ export function lighterSignerProblem(): string | null {
 type WasmModule = object;
 type WasmInstance = object;
 type WasmImports = Record<string, Record<string, unknown> | undefined>;
-const wasmApi = (globalThis as unknown as { WebAssembly: { compile(bytes: Uint8Array): Promise<WasmModule>; Instance: new (module: WasmModule, imports: WasmImports) => WasmInstance } }).WebAssembly;
+interface WasmApi {
+  compile(bytes: Uint8Array): Promise<WasmModule>;
+  Instance: new (module: WasmModule, imports: WasmImports) => WasmInstance;
+}
+function isWasmApi(value: unknown): value is WasmApi {
+  return typeof value === 'object' && value !== null
+    && typeof Reflect.get(value, 'compile') === 'function'
+    && typeof Reflect.get(value, 'Instance') === 'function';
+}
+function requireWasmApi(): WasmApi {
+  const api: unknown = Reflect.get(globalThis, 'WebAssembly');
+  if (!isWasmApi(api)) throw new LighterSignerError('运行环境缺少 WebAssembly 支持，无法加载签名器');
+  return api;
+}
 
 /** wasm_exec.js 定义的 Go 类里这里用到的部分。 */
 interface GoRuntime {
@@ -133,9 +146,9 @@ const quietFs = Symbol('lighter-signer quiet fs');
  * 字段与 Go 1.26 的 wasm_exec.js 里那一份相同。wasm_exec.js 另外会在 globalThis 上留一个只有 resolve 的 path 桩，同样留着。
  */
 function installQuietFs(): void {
-  const scope = globalThis as unknown as { fs?: Record<PropertyKey, unknown> };
-  if (scope.fs) {
-    if (scope.fs[quietFs] === true) return;
+  const existingFs: unknown = Reflect.get(globalThis, 'fs');
+  if (existingFs) {
+    if (typeof existingFs === 'object' && Reflect.get(existingFs, quietFs) === true) return;
     throw new LighterSignerError('运行环境已有全局 fs 对象，无法保证签名器的输出不进日志，已拒绝加载');
   }
   const enosys = (): Error => Object.assign(new Error('not implemented'), { code: 'ENOSYS' });
@@ -165,19 +178,21 @@ async function load(): Promise<Loaded> {
   // 核对的就是接下来要执行的这两份字节。
   if (sha256(wasm) !== sums.wasm || sha256(exec) !== sums.exec) throw new LighterSignerError(MISMATCH);
   installQuietFs();
-  const scope = globalThis as unknown as { Go?: GoConstructor };
+  const isGoConstructor = (value: unknown): value is GoConstructor => typeof value === 'function';
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'Go');
-  let Go: GoConstructor | undefined;
+  let rawGo: unknown;
   try {
     // 普通脚本（不是模块），执行后设置 globalThis.Go；取走后恢复原样。
     runInThisContext(exec.toString('utf8'), { filename: SIGNER_DIR + EXEC_FILE });
-    Go = scope.Go;
+    rawGo = Reflect.get(globalThis, 'Go');
   } catch {
     throw new LighterSignerError('Lighter 签名器的运行时脚本（wasm_exec.js）执行失败');
   } finally {
-    if (previous) Object.defineProperty(globalThis, 'Go', previous); else delete scope.Go;
+    if (previous) Object.defineProperty(globalThis, 'Go', previous); else Reflect.deleteProperty(globalThis, 'Go');
   }
-  if (typeof Go !== 'function') throw new LighterSignerError('Lighter 签名器的运行时脚本（wasm_exec.js）没有提供 Go 类');
+  if (!isGoConstructor(rawGo)) throw new LighterSignerError('Lighter 签名器的运行时脚本（wasm_exec.js）没有提供 Go 类');
+  const Go = rawGo;
+  const wasmApi = requireWasmApi();
   let module: WasmModule;
   try { module = await wasmApi.compile(wasm); } catch { throw new LighterSignerError('Lighter 签名器的 WASM 文件无法编译'); }
   return { Go, module };
@@ -231,12 +246,12 @@ async function start(config: { chainId: number; privateKey: string; apiKeyIndex:
       return result;
     };
   }
+  const wasmApi = requireWasmApi();
   let instance: WasmInstance;
   try { instance = new wasmApi.Instance(module, go.importObject); } catch { throw new LighterSignerError('Lighter 签名器的 WASM 实例无法创建'); }
 
   // 从这里到取走函数之间没有 await：go.run 同步执行到 Go 的 main 阻塞为止，期间 main 把函数挂到 globalThis。
   // 用启动前后的属性差找出它新挂的全部函数（不止用到的三个），取走后全部删除，下一个实例不会与它相混。
-  const scope = globalThis as unknown as Record<string, unknown>;
   const before = new Set(Object.getOwnPropertyNames(globalThis));
   const taken = new Map<string, unknown>();
   let startFailed = false;
@@ -247,8 +262,8 @@ async function start(config: { chainId: number; privateKey: string; apiKeyIndex:
   } finally {
     for (const name of Object.getOwnPropertyNames(globalThis)) {
       if (before.has(name)) continue;
-      taken.set(name, scope[name]);
-      delete scope[name];
+      taken.set(name, Reflect.get(globalThis, name));
+      Reflect.deleteProperty(globalThis, name);
     }
   }
   const createClient = taken.get('CreateClient'), signCreateOrder = taken.get('SignCreateOrder'), createAuthToken = taken.get('CreateAuthToken');

@@ -63,6 +63,16 @@ const isDecimal = (value: unknown): value is string => typeof value === 'string'
 const isText = (value: unknown): value is string => typeof value === 'string' && value.length >= 1 && value.length <= 160 && PUBLIC_TEXT.test(value);
 /** zod's z.string().datetime(): UTC "Z" ISO 8601 with optional fractional seconds. */
 const isDatetime = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value) && Number.isFinite(Date.parse(value));
+function optDecimal(value: unknown): string | null {
+  if (value === null) return null;
+  if (!isDecimal(value)) throw new Error();
+  return value;
+}
+function optText(value: unknown): string | null {
+  if (value === null) return null;
+  if (!isText(value)) throw new Error();
+  return value;
+}
 /** The workbench's zod `positionSchema` (strict). */
 function parsePosition(raw: unknown): Position {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error();
@@ -71,10 +81,27 @@ function parsePosition(raw: unknown): Position {
   if (typeof item.id !== 'string' || !/^[a-f0-9]{64}$/.test(item.id) || !isText(item.symbol) || !isText(item.instrumentId) || !isText(item.quantityUnit)) throw new Error();
   if (item.side !== 'long' && item.side !== 'short') throw new Error();
   if (!isDecimal(item.quantity) || item.quantity.startsWith('-') || !/[1-9]/.test(item.quantity)) throw new Error();
-  for (const key of ['contractSize', 'entryPrice', 'markPrice', 'notional', 'unrealizedPnl', 'leverage', 'liquidationPrice']) if (item[key] !== null && !isDecimal(item[key])) throw new Error();
-  for (const key of ['priceCurrency', 'notionalCurrency', 'pnlCurrency', 'marginMode']) if (item[key] !== null && !isText(item[key])) throw new Error();
   if (item.sourceUpdatedAt !== null && !isDatetime(item.sourceUpdatedAt)) throw new Error();
-  return item as unknown as Position;
+  return {
+    id: item.id,
+    symbol: item.symbol,
+    instrumentId: item.instrumentId,
+    side: item.side,
+    quantity: item.quantity,
+    quantityUnit: item.quantityUnit,
+    contractSize: optDecimal(item.contractSize),
+    entryPrice: optDecimal(item.entryPrice),
+    markPrice: optDecimal(item.markPrice),
+    notional: optDecimal(item.notional),
+    unrealizedPnl: optDecimal(item.unrealizedPnl),
+    leverage: optDecimal(item.leverage),
+    liquidationPrice: optDecimal(item.liquidationPrice),
+    priceCurrency: optText(item.priceCurrency),
+    notionalCurrency: optText(item.notionalCurrency),
+    pnlCurrency: optText(item.pnlCurrency),
+    marginMode: optText(item.marginMode),
+    sourceUpdatedAt: item.sourceUpdatedAt,
+  };
 }
 /** The workbench's zod `positionsSchema` (resultSchema.extend({ positions: array(positionSchema).max(1000).nullable() }).strict()). */
 function parsePositions(raw: unknown): Parsed & { positions: Position[] | null } {

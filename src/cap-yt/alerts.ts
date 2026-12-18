@@ -1,6 +1,7 @@
 // Cap Pendle YT-stcUSD 飞书监控告警引擎（docs/cap-yt.md）。
 // 零 node:* 依赖，前后端可共用配置边界、校验与标签；仅在飞书通道推送结构化 Card JSON 2.0，绝不输出完整 42 位以太坊地址或 64 位哈希。
 import { ContractError, exactKeys } from '../contracts.ts';
+import { createAlertHysteresis, type AlertHysteresisSnapshot } from '../core/alert-hysteresis.ts';
 import {
   buildFeishuCard,
   cardColumns,
@@ -1062,14 +1063,6 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     return { boughtPt: roundDigits(total, 2), txCount: windowEntries.size };
   }
 
-  function canTriggerStateRule(ruleKey: string, state: CapYtAlertRuleState, cooldownMs: number, at: number): boolean {
-    if (!state.armed) return false;
-    if (state.lastTriggeredAt !== null && at - state.lastTriggeredAt < cooldownMs) return false;
-    const retry = enqueueRetryState.get(ruleKey);
-    if (retry && at < retry.nextRetryAt) return false;
-    return true;
-  }
-
   function evaluateThresholdRule(params: {
     ruleKey: string;
     kind: CapYtAlertKind;
@@ -1086,18 +1079,66 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     snapshot: CapYtSnapshotView;
     cooldownMs: number;
     at: number;
+    sourceAvailable?: boolean;
+    evidenceComplete?: boolean;
   }): void {
     const {
       ruleKey, kind, direction, value, threshold, rearmValue,
       title, summary, recoveryTitle, recoverySummary, metrics, detail, snapshot, cooldownMs, at,
+      sourceAvailable = true, evidenceComplete = true,
     } = params;
-    if (threshold === null || value === null || !Number.isFinite(value)) return;
+    if (threshold === null) return;
     const state = getRuleState(ruleKey, at);
-    const breached = direction === 'gte' ? value >= threshold : value <= threshold;
-    const recovered = rearmValue !== null && (direction === 'gte' ? value <= rearmValue : value >= rearmValue);
+    const recoverThreshold = rearmValue === null
+      ? threshold
+      : direction === 'gte'
+        ? Math.min(threshold, rearmValue)
+        : Math.max(threshold, rearmValue);
+    const initial: AlertHysteresisSnapshot = {
+      version: 1,
+      active: !state.armed,
+      activeSince: !state.armed ? state.lastTriggeredAt : null,
+      triggeredValue: !state.armed ? state.lastValue : null,
+      triggeredSourceId: null,
+      lastNotifiedAt: state.lastTriggeredAt,
+      lastRecoveredAt: state.armed ? state.lastTriggeredAt : null,
+      lastTransitionAt: state.updatedAt > 0 ? state.updatedAt : null,
+      lastTransitionAction: null,
+      lastFreshSnapshotTs: null,
+      lastObservedAt: null,
+      lastValue: state.lastValue,
+      triggerStreak: 0,
+      firstTriggerHitAt: null,
+      recoverStreak: 0,
+      firstRecoverHitAt: null,
+      consecutiveStaleCount: 0,
+      lastStaleAt: null,
+      lastStaleReason: null,
+      triggerCount: 0,
+      remindCount: 0,
+      recoverCount: 0,
+      staleIgnoredCount: 0,
+    };
+    const machine = createAlertHysteresis({
+      direction: direction === 'gte' ? 'above' : 'below',
+      triggerThreshold: threshold,
+      recoverThreshold,
+      cooldownMs: Infinity,
+      retriggerCooldownMs: cooldownMs,
+    }, initial);
+    const evaluation = machine.evaluate({
+      value,
+      observedAt: at,
+      snapshotTs: at,
+      sourceAvailable,
+      evidenceComplete,
+    });
+    if (evaluation.action === 'stale_ignored' || evaluation.value === null) return;
 
-    if (breached) {
-      if (!canTriggerStateRule(ruleKey, state, cooldownMs, at)) return;
+    if (evaluation.action === 'triggered') {
+      const retry = enqueueRetryState.get(ruleKey);
+      if (retry && at < retry.nextRetryAt) return;
+      const numericValue = evaluation.value;
       emitAlert({
         at,
         kind,
@@ -1107,7 +1148,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         metrics,
         detail: detail ?? null,
         includeMarketFooter: true,
-        value: roundDigits(value, 4),
+        value: roundDigits(numericValue, 4),
         threshold,
         onSettled(delivered) {
           if (delivered === 'failed') {
@@ -1122,7 +1163,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
             ruleKey,
             armed: false,
             lastTriggeredAt: at,
-            lastValue: roundDigits(value, 4),
+            lastValue: roundDigits(numericValue, 4),
             meta: state.meta,
             updatedAt: at,
           });
@@ -1131,12 +1172,13 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       return;
     }
 
-    if (!state.armed && recovered) {
+    if (evaluation.action === 'recovered' && rearmValue !== null) {
+      const numericValue = evaluation.value;
       if (!persistRuleState({
         ruleKey,
         armed: true,
         lastTriggeredAt: state.lastTriggeredAt,
-        lastValue: roundDigits(value, 4),
+        lastValue: roundDigits(numericValue, 4),
         meta: state.meta,
         updatedAt: at,
       })) return;
@@ -1151,7 +1193,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
           metrics: [],
           detail: null,
           includeMarketFooter: false,
-          value: roundDigits(value, 4),
+          value: roundDigits(numericValue, 4),
           threshold,
         }, snapshot);
       }
@@ -1416,7 +1458,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       }
 
       const win = currentWindowStats(at);
-      if (cfg.ptBuy5mMinPt !== null && (!ptScanError || win.boughtPt >= cfg.ptBuy5mMinPt)) {
+      if (cfg.ptBuy5mMinPt !== null) {
         const threshold = cfg.ptBuy5mMinPt;
         const lowerBound = ptScanError ? '至少 ' : '';
         const rearm = cfg.hysteresisPct > 0
@@ -1450,6 +1492,8 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
           snapshot,
           cooldownMs: cfg.cooldownMinutes * 60_000,
           at,
+          // L228：扫描异常时仅当已知下限已达阈值才允许触发；低于阈值时视为证据不完整，严禁误报恢复。
+          evidenceComplete: !ptScanError || win.boughtPt >= threshold,
         });
       }
     },

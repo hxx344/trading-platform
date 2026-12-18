@@ -153,7 +153,7 @@ function round2(value: number): number {
 export function createVarScreenerFeed({
   dir,
   fetchImpl = fetch,
-  connect = url => new WebSocket(url) as unknown as VarScreenerSocket,
+  connect = url => new WebSocket(url),
   now = Date.now,
   random = Math.random,
   log = line => process.stderr.write(`${line}\n`),

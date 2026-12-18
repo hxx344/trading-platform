@@ -2,6 +2,7 @@
 // 保留全部 L213 规范链最终确认、祖先证明游标、钱包代次隔离、跨午夜日报修订与 L204 原请求号回执机制，
 // 并新增 chainId 跨链防混用守卫及 PBS 贿赂 / Bundle / 机会来源字段。
 import { DatabaseSync } from 'node:sqlite';
+import { expectSqliteNumber, expectSqliteString, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import type { FinalityCursor } from '../chain-finality.ts';
 import type { EthSubmitMode } from '../eth/builder-client.ts';
 import { ETH_CHAIN_ID, type TokenInfo } from './chain.ts';
@@ -372,7 +373,11 @@ export function openMevStore(file: string, expectedChainId: bigint = ETH_CHAIN_I
       if (!tokensCache || tokensCache.ver !== tokenVer) {
         tokensCache = {
           ver: tokenVer,
-          value: (allTokens.all() as unknown as TokenInfo[]).map(row => ({ address: row.address, symbol: row.symbol, decimals: row.decimals })),
+          value: queryRows(allTokens, (row: SqliteRow): TokenInfo => ({
+            address: expectSqliteString(row, 'address'),
+            symbol: expectSqliteString(row, 'symbol'),
+            decimals: expectSqliteNumber(row, 'decimals'),
+          })),
         };
       }
       return tokensCache.value.map(row => ({ ...row }));

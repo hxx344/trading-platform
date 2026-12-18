@@ -100,7 +100,7 @@ export class BitgetPublicFeed implements CatchVenueFeed {
   private generation = 0;
 
   constructor(options: BitgetPublicFeedOptions = {}) {
-    this.wsFactory = options.wsFactory ?? (url => createLowLatencyWs(url) as unknown as WsLike);
+    this.wsFactory = options.wsFactory ?? (url => createLowLatencyWs(url));
     this.now = options.now ?? Date.now;
     this.monoNow = options.monoNow ?? (() => performance.now());
     this.onBookTick = options.onBookTick;

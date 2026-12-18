@@ -6,6 +6,7 @@ import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { createHmac } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { expectSqliteNullableNumber, expectSqliteNullableString, expectSqliteNumber, expectSqliteString, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import type { FeishuSecret } from './config.ts';
 import { alertCategoryName, type AlertCategory } from './feishu-alerts.ts';
 import { resolveAlertSeverity, type AlertPolicy } from './alert-policy.ts';
@@ -864,8 +865,18 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
       const counts = stmt('SELECT COUNT(*) AS pending, COALESCE(SUM(attempts > 0), 0) AS retrying FROM outbox WHERE sent_at IS NULL').get() as { pending: number; retrying: number };
       const sent = stmt('SELECT MAX(sent_at) AS at FROM outbox').get() as { at: number | null };
       const failed = stmt('SELECT last_error AS error, COALESCE(guarded_due_at, next_at) AS nextAt FROM outbox WHERE sent_at IS NULL AND last_error IS NOT NULL ORDER BY id DESC LIMIT 1').get() as { error: string; nextAt: number } | undefined;
-      const recent = (stmt(`SELECT id, created_at AS createdAt, text, attempts, COALESCE(guarded_due_at, next_at) AS nextAt, sent_at AS sentAt, last_error AS lastError FROM outbox ORDER BY id DESC LIMIT ${STATUS_RECENT}`).all() as unknown as
-        { id: number; createdAt: number; text: string; attempts: number; nextAt: number; sentAt: number | null; lastError: string | null }[]);
+      const recent = queryRows(
+        stmt(`SELECT id, created_at AS createdAt, text, attempts, COALESCE(guarded_due_at, next_at) AS nextAt, sent_at AS sentAt, last_error AS lastError FROM outbox ORDER BY id DESC LIMIT ${STATUS_RECENT}`),
+        (row: SqliteRow) => ({
+          id: expectSqliteNumber(row, 'id'),
+          createdAt: expectSqliteNumber(row, 'createdAt'),
+          text: expectSqliteString(row, 'text'),
+          attempts: expectSqliteNumber(row, 'attempts'),
+          nextAt: expectSqliteNumber(row, 'nextAt'),
+          sentAt: expectSqliteNullableNumber(row, 'sentAt'),
+          lastError: expectSqliteNullableString(row, 'lastError'),
+        }),
+      );
       return { configured: feishu !== null, pending: counts.pending, retrying: counts.retrying, lastSentAt: sent.at, lastError: failed ? redactDiagnostic(failed.error) : null, nextRetryAt: failed?.nextAt ?? null, retentionMs: RETENTION_MS, recent: recent.map(row => ({ ...row, text: redactDiagnostic(row.text), lastError: row.lastError && redactDiagnostic(row.lastError) })) };
     },
     /** Delivery of queued messages by id (market alert history); an id missing from the result has left the outbox (retention). */

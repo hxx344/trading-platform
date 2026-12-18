@@ -1742,3 +1742,206 @@ test('全局风险总览微基准：14 模块全量采集与并发单飞合并�
   assert.ok(avgUncachedMs < 50, `14 模块全量采集单次均耗应远低于 50ms，实测 ${avgUncachedMs.toFixed(2)}ms`);
   assert.ok(cachedBatchMs < 50, `50 并发命中缓存总耗时应低于 50ms，实测 ${cachedBatchMs.toFixed(2)}ms`);
 });
+
+test('openCockpit DEX 慢刷新与急停并发竞态（L089）及 startedAt 采样时效锚点（L049）', async t => {
+  const tmp = makeTempDir();
+  let clock = Date.UTC(2026, 11, 18, 16, 0, 0);
+  let callIndex = 0;
+  let releaseSecond: ((reply: { status: number; body: unknown }) => void) | null = null;
+  let secondSignal: AbortSignal | null = null;
+  let thirdAdvancesClockMs = 0;
+  const cockpit = openCockpit({
+    dir: tmp.dir,
+    now: () => clock,
+    dexForward: {
+      page: async (req, signal) => {
+        if (req.method !== 'GET' || req.path !== 'overview-summary') {
+          return { status: 200, body: { live: { settings: { on: false }, positions: [] }, scalp: { config: { on: false }, positions: [] }, arb: { liveOn: false } } };
+        }
+        callIndex += 1;
+        if (callIndex === 1) {
+          return { status: 200, body: { live: { settings: { on: true }, positions: [] }, scalp: { config: { on: false }, positions: [] }, arb: { liveOn: false } } };
+        }
+        if (callIndex === 2) {
+          secondSignal = signal ?? null;
+          return await new Promise(resolve => { releaseSecond = resolve; });
+        }
+        if (thirdAdvancesClockMs > 0) {
+          clock += thirdAdvancesClockMs;
+          thirdAdvancesClockMs = 0;
+        }
+        return { status: 200, body: { live: { settings: { on: false }, halt: '急停已触发', positions: [] }, scalp: { config: { on: false }, positions: [] }, arb: { liveOn: false } } };
+      },
+    },
+  });
+  t.after(() => { cockpit.close(); tmp.cleanup(); });
+  const reqSig = () => new AbortController().signal;
+
+  // 1. 首次写入 DEX 缓存（on=true）
+  const initial = await cockpit.views.overview(reqSig());
+  assert.equal(initial.strategies.find(s => s.key === 'dex')?.state, 'running');
+  assert.equal(callIndex, 1);
+
+  // 2. 4s 后超过 3s TTL（仍在 15s 上限内）：返回缓存并触发后台刷新（callIndex=2 挂起）
+  clock += 4_000;
+  const staleHit = await cockpit.views.overview(reqSig());
+  assert.equal(staleHit.strategies.find(s => s.key === 'dex')?.state, 'running');
+  assert.equal(callIndex, 2);
+  assert.ok(releaseSecond && secondSignal);
+
+  // 3. 急停触发：必须立刻递增 dexEpoch 并中止在途的 callIndex=2
+  await cockpit.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'ks-race-dex-epoch',
+    reason: '验证急停打断在途 DEX 刷新',
+    modules: ['dex'],
+  }, 'session-race');
+  assert.equal((secondSignal as AbortSignal).aborted, true, '急停必须中止在途 DEX IPC 请求');
+
+  // 4. 即使急停前的慢返回无视 AbortSignal 延迟回包（仍带 on=true），也绝不得覆盖急停后缓存
+  (releaseSecond as (reply: { status: number; body: unknown }) => void)({
+    status: 200,
+    body: { live: { settings: { on: true }, positions: [] }, scalp: { config: { on: false }, positions: [] }, arb: { liveOn: false } },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  // 5. 急停后立即读总览：必须发起新 IPC（callIndex=3）并拿到急停后状态；同时验证 L049 startedAt（IPC 耗时 2000ms）
+  thirdAdvancesClockMs = 2_000;
+  const afterKs = await cockpit.views.overview(reqSig());
+  assert.equal(callIndex, 3, '慢回包不得污染缓存，急停后读取必须发起新 IPC');
+  assert.equal(afterKs.strategies.find(s => s.key === 'dex')?.state, 'error');
+
+  // 6. L049：距 IPC 发起（startedAt）已过 2_000 + 13_500 = 15_500ms（距完成仅 13_500ms），必须视为超过 15s 硬上限
+  clock += 13_500;
+  const afterExpiry = await cockpit.views.overview(reqSig());
+  assert.equal(callIndex, 4, '15s 硬过期必须按 IPC 发起前 startedAt 计算，而非完成后时间戳');
+  assert.equal(afterExpiry.strategies.find(s => s.key === 'dex')?.state, 'error');
+});
+
+test('openCockpit DEX 冷启动慢返回（500ms~1200ms）：超时诚实报错且不复用旧 503 错误，后台完成后次次命中', async t => {
+  const tmp = makeTempDir();
+  let clock = Date.UTC(2026, 11, 18, 16, 10, 0);
+  let phase: 'fail503' | 'slowOk' = 'fail503';
+  let slowCalls = 0;
+  const cockpit = openCockpit({
+    dir: tmp.dir,
+    now: () => clock,
+    dexForward: {
+      page: async () => {
+        if (phase === 'fail503') return { status: 503, body: { message: 'busy' } };
+        slowCalls += 1;
+        await new Promise(resolve => setTimeout(resolve, 650));
+        return { status: 200, body: { live: { settings: { on: true }, positions: [] }, scalp: { config: { on: false }, positions: [] }, arb: { liveOn: false } } };
+      },
+    },
+  });
+  t.after(() => { cockpit.close(); tmp.cleanup(); });
+  const reqSig = () => new AbortController().signal;
+
+  // 1. 先写入一次 503 错误
+  const fail1 = await cockpit.views.overview(reqSig());
+  assert.match(fail1.strategies.find(s => s.key === 'dex')?.summary ?? '', /503/);
+
+  // 2. 切为健康但 650ms 慢响应（介于 500ms 冷等待与 1200ms IPC 超时之间）
+  phase = 'slowOk';
+  clock += 1_500;
+  const timedOut = await cockpit.views.overview(reqSig());
+  const dexTimedOut = timedOut.strategies.find(s => s.key === 'dex');
+  assert.equal(dexTimedOut?.state, 'error', '超过 500ms 冷等待必须诚实报错（L228）');
+  assert.doesNotMatch(dexTimedOut?.summary ?? '', /503/, '新刷新开始时必须清空旧错误，不得误报旧 503');
+  assert.ok(timedOut.risk.dataQuality.missingSources.includes('DEX 价差'));
+
+  // 3. 等待后台 650ms IPC 自然落盘后再次读取，应直接命中缓存且不再发起新 IPC
+  await new Promise(resolve => setTimeout(resolve, 300));
+  clock += 1_100;
+  const recovered = await cockpit.views.overview(reqSig());
+  assert.equal(recovered.strategies.find(s => s.key === 'dex')?.state, 'running');
+  assert.equal(slowCalls, 1, '后台完成的慢刷新应直接复用，无须重复 IPC');
+});
+
+test('openCockpit readOverview 支持预中止与在途中止 AbortSignal 且不破坏并发单飞调用方', async t => {
+  const tmp = makeTempDir();
+  let assetCalls = 0;
+  let releaseAsset: (() => void) | null = null;
+  const cockpit = openCockpit({
+    dir: tmp.dir,
+    asset: {
+      ledger: async () => {
+        assetCalls += 1;
+        await new Promise<void>(resolve => { releaseAsset = resolve; });
+        return { imported: true, today: '2026-12-18', summary: { valuation: { total: 100_000, missing: 0, partial: false }, adjusted: 100_000 } };
+      },
+      dailyChanges: async () => ({ imported: true, days: [] }),
+    },
+  });
+  t.after(() => { cockpit.close(); tmp.cleanup(); });
+
+  // 1. 预中止信号：直接拒绝且绝不触发底层采集
+  const preAborted = new AbortController();
+  preAborted.abort(new Error('client gone'));
+  await assert.rejects(() => cockpit.views.overview(preAborted.signal), /client gone/);
+  assert.equal(assetCalls, 0, '预中止请求不应触发后端采集');
+
+  // 2. 并发单飞期间仅中止调用方 A，调用方 B 仍应正常拿到结果
+  const ctrlA = new AbortController();
+  const ctrlB = new AbortController();
+  const reqA = cockpit.views.overview(ctrlA.signal);
+  const reqB = cockpit.views.overview(ctrlB.signal);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(assetCalls, 1);
+  ctrlA.abort(new Error('tab closed'));
+  await assert.rejects(() => reqA, /tab closed/);
+  assert.ok(releaseAsset);
+  (releaseAsset as () => void)();
+  const resultB = await reqB;
+  assert.equal(resultB.asset.totalUsd, 100_000);
+});
+
+test('v0.320.0 模拟排噪与轻量投影对齐：apyx-exec/flash-loop/mev 在途实盘风险字段完整保留', async () => {
+  const now = Date.UTC(2026, 11, 18, 16, 20, 0);
+  const overview = await collectGlobalRiskOverview({
+    now: () => now,
+    apyx: {
+      execState: () => ({
+        status: 'stopped',
+        mode: 'observe',
+        wallet: { pendingApproves: [{ hash: '0x1' }], pendingVaultTxs: [] },
+        activePositions: [],
+        activeOrders: [],
+        activeKyberOrders: [],
+      }),
+      flashLoopState: () => ({
+        status: 'stopped',
+        mode: 'observe',
+        config: { marketKey: 'apyUSD/USDC' },
+        wallet: { onchain: null, pendingFinalityTxCount: 1, lastError: 'rpc down' },
+        anchor: { projectedLtvPct: null, oracleSkewDetected: false },
+        activePositions: [],
+        recentTxs: [{ mode: 'live', status: 'inflight' }],
+      }),
+    },
+    mevState: () => ({
+      mode: 'observe',
+      haltReason: null,
+      fault: null,
+      rpcError: null,
+      lagging: false,
+      worker: { mode: 'local', status: 'online', stale: false, error: null },
+      today: { reservedEth: 0.05 },
+      transactions: [{ status: 'sent' }],
+    }),
+  });
+
+  const execStrat = overview.strategies.find(s => s.key === 'apyx-exec');
+  assert.equal(execStrat?.simulated, undefined, '存在 pendingApproves 时观察模式不得判为 simulated');
+  assert.equal(execStrat?.pendingCount, 1);
+
+  const flStrat = overview.strategies.find(s => s.key === 'apyx-flash-loop');
+  assert.equal(flStrat?.simulated, undefined, '存在在途 live tx / 终局待确认 / wallet.lastError 时不得判为 simulated');
+  assert.equal(flStrat?.pendingCount, 2);
+
+  const mevStrat = overview.strategies.find(s => s.key === 'mev');
+  assert.equal(mevStrat?.simulated, undefined, '存在未结清交易与预留 Gas 时观察模式不得判为 simulated');
+  assert.equal(mevStrat?.pendingCount, 1);
+  assert.equal(overview.strategySummary.simulated, 0);
+});

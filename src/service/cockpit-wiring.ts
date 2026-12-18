@@ -795,6 +795,7 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
   // ---- 非阻塞 DEX 只读快照缓存（严格遵守 L206 与 L228：无 AbortSignal.any，超过 15s 或刷新失败诚实报错不伪造陈旧健康态） ----
   let closed = false;
   let dexPreferOverview = true;
+  let dexEpoch = 0;
   let dexSnapshot: { data: unknown; fetchedAt: number } | null = null;
   let dexLastError: { message: string; at: number } | null = null;
   let dexRefreshInFlight: Promise<void> | null = null;
@@ -807,40 +808,44 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
     const forward = input.dexForward;
     if (!forward || closed) return Promise.resolve();
     if (dexRefreshInFlight) return dexRefreshInFlight;
+    const epoch = dexEpoch;
+    dexLastError = null;
     const reqAbort = new AbortController();
     dexRefreshAbort = reqAbort;
     const timer = setTimeout(() => reqAbort.abort(), DEX_IPC_TIMEOUT_MS);
     timer.unref?.();
-    const work = (async () => {
+    let work: Promise<void> | null = null;
+    work = (async () => {
       try {
+        let startedAt = nowFn();
         let reply = await forward.page(
           { method: 'GET', path: dexPreferOverview ? 'overview-summary' : 'report-summary', query: [], noFetch: true },
           reqAbort.signal,
         );
-        if (dexPreferOverview && reply.status === 404) {
+        if (!closed && epoch === dexEpoch && dexPreferOverview && reply.status === 404) {
           dexPreferOverview = false;
+          startedAt = nowFn();
           reply = await forward.page(
             { method: 'GET', path: 'report-summary', query: [], noFetch: true },
             reqAbort.signal,
           );
         }
-        if (closed) return;
-        const at = nowFn();
+        if (closed || epoch !== dexEpoch) return;
         if (reply.status === 200 && isObj(reply.body)) {
-          dexSnapshot = { data: reply.body, fetchedAt: at };
+          dexSnapshot = { data: reply.body, fetchedAt: startedAt };
           dexLastError = null;
         } else {
           dexSnapshot = null;
-          dexLastError = { message: `DEX 摘要返回 HTTP ${reply.status}`, at };
+          dexLastError = { message: `DEX 摘要返回 HTTP ${reply.status}`, at: nowFn() };
         }
       } catch (error) {
-        if (closed) return;
+        if (closed || epoch !== dexEpoch) return;
         dexSnapshot = null;
         dexLastError = { message: errMessage(error), at: nowFn() };
       } finally {
         clearTimeout(timer);
         if (dexRefreshAbort === reqAbort) dexRefreshAbort = null;
-        dexRefreshInFlight = null;
+        if (dexRefreshInFlight === work) dexRefreshInFlight = null;
       }
     })();
     dexRefreshInFlight = work;
@@ -931,9 +936,9 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
     killSwitchSnapshot: limit => controller.snapshot(limit),
   };
 
-  // ---- 总览单飞合并 + 1 秒微缓存（保留真实 generatedAt L049，急停前后立刻失效 L089） ----
+  // ---- 总览单飞合并 + 1 秒微缓存（保留真实 generatedAt L049，急停前后立刻失效缓存与在途 DEX 读 L089） ----
   let overviewEpoch = 0;
-  let overviewCache: { epoch: number; value: GlobalRiskOverview; completedAt: number } | null = null;
+  let overviewCache: { epoch: number; value: GlobalRiskOverview; sampledAt: number } | null = null;
   let overviewInFlight: { epoch: number; promise: Promise<GlobalRiskOverview> } | null = null;
 
   const invalidateOverview = (options?: { includeDex?: boolean }): void => {
@@ -941,26 +946,35 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
     overviewCache = null;
     overviewInFlight = null;
     if (options?.includeDex) {
+      dexEpoch += 1;
       dexSnapshot = null;
+      dexLastError = null;
+      dexRefreshAbort?.abort();
+      dexRefreshAbort = null;
+      dexRefreshInFlight = null;
     }
   };
 
   const readOverview = (signal?: AbortSignal): Promise<GlobalRiskOverview> => {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason ?? new Error('请求已取消'));
+    }
     const at = nowFn();
     if (
       overviewCache
       && overviewCache.epoch === overviewEpoch
-      && at >= overviewCache.completedAt
-      && at - overviewCache.completedAt < OVERVIEW_COALESCE_MS
+      && at >= overviewCache.sampledAt
+      && at - overviewCache.sampledAt < OVERVIEW_COALESCE_MS
     ) {
       return Promise.resolve(overviewCache.value);
     }
     let flight = overviewInFlight && overviewInFlight.epoch === overviewEpoch ? overviewInFlight : null;
     if (!flight) {
       const epoch = overviewEpoch;
+      const startedAt = at;
       const promise = collectGlobalRiskOverview(collectors, shutdownAbort.signal).then(value => {
         if (!closed && epoch === overviewEpoch) {
-          overviewCache = { epoch, value, completedAt: nowFn() };
+          overviewCache = { epoch, value, sampledAt: startedAt };
         }
         return value;
       }).finally(() => {
@@ -970,9 +984,6 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
       overviewInFlight = flight;
     }
     if (!signal) return flight.promise;
-    if (signal.aborted) {
-      return Promise.reject(signal.reason ?? new Error('请求已取消'));
-    }
     return new Promise<GlobalRiskOverview>((resolve, reject) => {
       const onAbort = () => reject(signal.reason ?? new Error('请求已取消'));
       signal.addEventListener('abort', onAbort, { once: true });

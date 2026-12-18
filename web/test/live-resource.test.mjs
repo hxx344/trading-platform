@@ -553,7 +553,9 @@ test('useLiveResource 返回值在快照未变时经 useMemo 保持稳定引用�
 test('页面层 memo 与红线边界：只对非交易台包 memo，实盘/持仓/盘口严禁加 retain', () => {
   const srcDir = join(import.meta.dirname, '../src');
   const app = readFileSync(join(srcDir, 'App.tsx'), 'utf8');
-  for (const page of ['OverviewPage', 'AnalyticsPage', 'StatusPage', 'AssetPositions', 'ApyxPage', 'FeishuAlertsPage', 'SettingsPage', 'NewsPage', 'FundingBookPage', 'ReplayPage']) {
+  // OverviewPage 为默认首页静态直连入口，用 memo(OverviewPageBase) 包裹；其余非交易台页经 lazy + memo(m.<Page>) 包裹。
+  assert.match(app, /const OverviewPage = memo\(OverviewPageBase\)/, 'App.tsx 须用 memo 包裹静态入口 OverviewPage');
+  for (const page of ['AnalyticsPage', 'StatusPage', 'AssetPositions', 'ApyxPage', 'FeishuAlertsPage', 'SettingsPage', 'NewsPage', 'FundingBookPage', 'ReplayPage']) {
     assert.match(app, new RegExp(`memo\\(m\\.${page}\\)`), `App.tsx 须用 memo 包裹 ${page}`);
   }
   for (const desk of ['OilPage', 'HynixPage', 'GoldOilPage', 'NativeSpreadPage', 'OptionsPage', 'MonitorPage', 'AssetPage', 'ChainArbPage']) {
@@ -570,4 +572,36 @@ test('页面层 memo 与红线边界：只对非交易台包 memo，实盘/持�
   const iv = readFileSync(join(srcDir, 'options/OptionsIv.tsx'), 'utf8');
   assert.match(iv, /useLiveResource<IvAlertsView>\(IV_ALERTS_PATH,\s*\{[^}]*\}\)/);
   assert.doesNotMatch(iv, /IV_ALERTS_PATH[^}]*retain/);
+});
+
+test('live-resource：prefetch 孤儿条目切后台立刻回收、前台唤醒不重复拉取且 5s 无订阅自动清理', async () => {
+  const fake = fakeEnvironment();
+  const store = createResourceStore(fake.env);
+  let reads = 0;
+  let releasePending = null;
+  let lastSignal = null;
+  const read = async signal => {
+    reads += 1;
+    lastSignal = signal;
+    return await new Promise(resolve => { releasePending = () => resolve({ v: reads }); });
+  };
+
+  // 1. 预取进行中切后台：立刻取消并回收孤儿条目，切回前台不会复活空条目
+  store.prefetch('/api/risk/overview', { read });
+  assert.equal(reads, 1);
+  await fake.setHidden(true);
+  assert.equal(lastSignal.aborted, true, '无订阅者的预取条目切后台必须立即中止');
+  await fake.setHidden(false);
+  assert.equal(reads, 1, '孤儿条目回收后切回前台不得触发重复拉取');
+
+  // 2. 预取完成但无人订阅：前台再次唤醒（focus/online）不重复拉取，5s 后自动清理
+  store.prefetch('/api/risk/overview', { read });
+  assert.equal(reads, 2);
+  releasePending();
+  await fake.settle();
+  assert.deepEqual(store.peek('/api/risk/overview')?.data, { v: 2 });
+  await fake.setOnline(true);
+  assert.equal(reads, 2, '未订阅的预取条目在前台唤醒时不得重新拉取');
+  await fake.advance(5_000);
+  assert.equal(store.peek('/api/risk/overview'), null, '5s 无人订阅后必须自动清理预取孤儿条目');
 });

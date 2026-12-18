@@ -114,7 +114,7 @@
 ## 6. 总览加载性能优化与缓存一致性（R2）
 
 - **风险等级**：R2（只读投影、读缓存、DEX 只读解耦与前端静态入口/预取优化；不修改任何交易执行/撤单/急停写路径语义、鉴权会话边界或数据库表结构）
-- **回滚基线**：`v0.319.1`（无 schema 迁移，直接回退即恢复原路径）
+- **回滚基线**：`v0.322.0`（无 schema 迁移，直接回退即恢复原路径）
 
 ### 6.1 后端极速只读投影与热路径零阻塞
 1. **各策略/监控模块 O(1) 轻投影**：
@@ -127,8 +127,8 @@
    - `alert-policy.ts` 缓存未确认高危告警计数与列表（写入与 `PRAGMA data_version` 变化时立即失效）；`kill-switch.ts` 内存维护近期历史并按 `PRAGMA data_version` 懒同步。
 4. **DEX 只读 IPC 解耦与单飞微缓存**：
    - DEX 服务新增 `GET overview-summary` 纯内存摘要路由（返回全部活动仓位，不截断、不扫描密钥文件与大账本），`cockpit-wiring.ts` 优先调用并在 404 时平滑回退 `report-summary`。
-   - `cockpit-wiring.ts` 维护 DEX 非阻塞快照缓存（`3s` 后台刷新 TTL、`15s` 硬过期上限、`30s` 无人访问自动停表 `.unref()`），严格遵守 L206（禁用 `AbortSignal.any()`）与 L228（超期或刷新失败立刻丢弃陈旧快照并诚实标为 `error` + `missingSources`）。
-   - `GET /api/risk/overview` 采用单飞合并 + `1s` 微缓存，命中缓存严格保留原始 `generatedAt`（守 L049），调用 `killSwitch` 前后同步失效总览与 DEX 缓存（守 L089）。
+   - `cockpit-wiring.ts` 维护 DEX 非阻塞快照缓存（`3s` 后台刷新 TTL、`15s` 硬过期上限、`30s` 无人访问自动停表 `.unref()`），`fetchedAt` 锚定在发起 IPC 前（`startedAt`，守 L049），严格遵守 L206（禁用 `AbortSignal.any()`）与 L228（超期或刷新失败立刻丢弃陈旧快照并诚实标为 `error` + `missingSources`）。
+   - `GET /api/risk/overview` 采用单飞合并 + `1s` 微缓存（按采集起点 `sampledAt` 计时，保留原始 `generatedAt` 守 L049），调用 `killSwitch` 前后同步失效总览缓存、递增 `dexEpoch` 并中止在途 DEX IPC 刷新（杜绝急停前慢返回回写覆盖，守 L089）。
    - `domain-assembly.ts` 启动时非阻塞预热 `host.read()`，避免首屏 `/api/host` 等待 120ms CPU 采样窗口。
 
 ### 6.2 前端首屏消瀑布与切页零白屏

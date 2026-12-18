@@ -234,6 +234,7 @@ export function createMevEngine({
   } | null = null;
   let cachedOppsView: { oppVer: number; tokenVer: number; rows: MevStateView['opportunities'] } | null = null;
   let cachedTxsView: { txVer: number; tokenVer: number; poolStateVer: number; rows: MevStateView['transactions'] } | null = null;
+  let cachedOverviewTxs: { txVer: number; transactions: { status: string }[]; reservedEth: number } | null = null;
 
   const getTokenView = (tokenVer: number) => {
     if (!cachedTokensView || cachedTokensView.tokenVer !== tokenVer || cachedTokensView.poolStateVer !== poolStateVer) {
@@ -866,6 +867,15 @@ export function createMevEngine({
   const views = {
     overviewStatus() {
       const at = now();
+      const txVer = store.versions().tx;
+      if (!cachedOverviewTxs || cachedOverviewTxs.txVer !== txVer) {
+        const open = store.openTxs();
+        cachedOverviewTxs = {
+          txVer,
+          transactions: open.map(tx => ({ status: tx.status })),
+          reservedEth: weiToEth(reservedWei([...open, ...store.legacyReservations()])),
+        };
+      }
       return {
         mode: live ? 'live' as const : 'observe' as const,
         haltReason,
@@ -873,6 +883,8 @@ export function createMevEngine({
         rpcError: lastError,
         lagging: head !== null && !freshHead(tradingHead(), at),
         worker: workerView(at),
+        today: { reservedEth: cachedOverviewTxs.reservedEth },
+        transactions: cachedOverviewTxs.transactions.map(tx => ({ ...tx })),
       };
     },
     state(): MevStateView {

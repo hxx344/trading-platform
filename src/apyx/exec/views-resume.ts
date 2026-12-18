@@ -720,6 +720,10 @@ export function overviewState(eng: ExecEngineHost) {
   return {
     status: eng.status,
     mode: eng.mode,
+    wallet: {
+      pendingApproves: eng.store.listPendingApproveTxs(),
+      pendingVaultTxs: eng.store.listPendingVaultTxs(),
+    },
     activePositions: eng.store.listActivePositions(),
     activeOrders: eng.store.listTrackingCowOrders(),
     activeKyberOrders: eng.store.listActiveKyberOrders(),

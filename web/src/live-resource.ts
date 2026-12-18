@@ -128,6 +128,15 @@ export function createResourceStore(env: ResourceEnvironment) {
   };
   // 可见性、网络或后台开关变化后按当前条件恢复或暂停一个条目。
   const revive = (key: string, entry: Entry) => {
+    // 尚未被组件订阅的预取孤儿条目不通过 revive 重拉；切后台/离线时直接取消并回收，避免泄漏监听与计时器。
+    if (entry.subscribers.size === 0) {
+      if (!foreground()) {
+        cancel(entry);
+        entries.delete(key);
+        releaseEnvironment();
+      }
+      return;
+    }
     if (!readable(entry)) { suspend(entry); return; }
     const suspended = entry.snapshot.status === 'paused' || entry.snapshot.status === 'offline';
     // 登录过期后不自动重试，恢复前台时仍显示为读取失败。
@@ -192,6 +201,7 @@ export function createResourceStore(env: ResourceEnvironment) {
       unlisten ??= env.listen(wake);
       void start(key, entry).finally(() => {
         if (entries.get(key) === entry && entry.subscribers.size === 0) {
+          env.clearTimer(entry.timer);
           entry.timer = env.setTimer(() => {
             if (entries.get(key) === entry && entry.subscribers.size === 0) {
               cancel(entry);

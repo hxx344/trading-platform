@@ -322,22 +322,40 @@ export function computeLiveBlockers(eng: FlashLoopEngineHost): string[] {
   return blockers;
 }
 
+const operatorAddrCache = new WeakMap<object, { key: string; addr: string }>();
+
+function cachedOperatorAddress(eng: FlashLoopEngineHost): string | null {
+  const wallet = eng.wallet;
+  if (!wallet) return null;
+  const cached = operatorAddrCache.get(wallet);
+  if (cached && cached.key === wallet.operatorPrivateKey) return cached.addr;
+  const addr = eng.operatorAddress();
+  if (addr !== null) operatorAddrCache.set(wallet, { key: wallet.operatorPrivateKey, addr });
+  return addr;
+}
+
 export function overviewState(eng: FlashLoopEngineHost) {
   const snap = eng.getMonitorSnapshot();
   const cfg = eng.configState.config;
   const ctx = eng.deriveMarketContext(snap);
+  const opAddr = cachedOperatorAddress(eng);
+  const vaultAddr = eng.vaultAddress();
+  const pendingFinalityTxCount = eng.store.listTipConfirmedTxs('live', vaultAddr, opAddr).length;
   return {
     status: eng.status,
     mode: eng.mode,
     config: cfg,
     wallet: {
       onchain: serializeOnchainStatus(eng.onchainStatus),
+      pendingFinalityTxCount,
+      lastError: eng.walletError ?? eng.onchainError,
     },
     anchor: {
       projectedLtvPct: ctx.projectedLtvPct,
       oracleSkewDetected: ctx.oracleSkewDetected,
     },
     activePositions: eng.store.listActivePositions(),
+    recentTxs: eng.store.listPendingTxs('live'),
   };
 }
 

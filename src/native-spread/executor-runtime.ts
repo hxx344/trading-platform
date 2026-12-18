@@ -268,7 +268,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       venues: activeVenues, error: nativeError,
       transport: environment === 'mainnet' ? 'live' as const : 'simulated' as const, rules,
       jobs: rows.map(row => ({ status: row.status })),
-      portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues) : emptyNativePortfolioView(now()),
+      portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues, manualMarks()) : emptyNativePortfolioView(now()),
     };
   }
   function nativeStateView() {

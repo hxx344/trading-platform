@@ -1,4 +1,4 @@
-// Cap YT「建议对冲」的纯计算：容错倍数约束下的 CAP 空单量、扛住暴涨所需保证金与压力表（无 DOM 依赖，供单元测试直引）。
+// Cap YT「建议对冲」的纯计算：临到期渐进全对冲（日期节奏表）与暴涨容错模型、所需保证金及压力表（无 DOM 依赖，供单元测试直引）。
 // 口径与假设见 docs/cap-yt.md《建议对冲》。只做测算展示，不下单。
 import { capYtSourcesAt, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 
@@ -13,8 +13,17 @@ export const CAP_YT_PUMP_MULTIPLE_MIN = 1.5;
 export const CAP_YT_PUMP_MULTIPLE_MAX = 50;
 /** 容错倍数的口径窗口：填的倍数指「90 天内涨到几倍」，剩余时间更短时按波动率随时间开方收缩。 */
 export const CAP_YT_TOLERANCE_REF_DAYS = 90;
-/** 收缩后的倍数下限：CAP 有过单日 +33%、7 日 +77%，临近到期也至少按 2 倍扛（填的倍数更小时取填的值）。 */
+/** 暴涨容错模式的收缩下限：CAP 有过单日 +33%、7 日 +77%，临近到期也至少按 2 倍扛（填的倍数更小时取填的值）。 */
 export const CAP_YT_TOLERANCE_FLOOR = 2;
+/** 临到期渐进模式的收缩下限：尾盘放宽到 1.5 倍（保留防短线轧空余量，不卡死临近到期全对冲）。 */
+export const CAP_YT_EXPIRY_TOLERANCE_FLOOR = 1.5;
+export type CapYtHedgeMode = 'expiry' | 'pump';
+export const CAP_YT_HEDGE_MODE_DEFAULT: CapYtHedgeMode = 'expiry';
+export type CapYtExpiryGamma = 0 | 0.5 | 1;
+export const CAP_YT_EXPIRY_GAMMA_DEFAULT: CapYtExpiryGamma = 1;
+export const CAP_YT_EXPIRY_GAMMAS: readonly CapYtExpiryGamma[] = [1, 0.5, 0] as const;
+export const CAP_YT_SCHEDULE_DAYS = [75, 60, 45, 30, 21, 14, 7, 3, 1] as const;
+const DAY_MS = 86_400_000;
 const GRID_DAYS = [60, 30, 14, 7] as const;
 const GRID_PRICE_MULTIPLES = [0.5, 1, 2, 3] as const;
 /** 已扩容或已越过门槛后没有「停在门槛下方」的下限情景，均衡参考量按当前规模预期的一半。 */
@@ -39,6 +48,9 @@ export interface CapYtHedgePlanInput {
 export interface CapYtHedgePlanParams {
   pumpMultiple: number;
   marginBudgetUsd: number | null;
+  /** 默认按原暴涨容错口径计算，保持历史调用方与单测语义不变；页面默认传 'expiry'。 */
+  mode?: CapYtHedgeMode;
+  gamma?: CapYtExpiryGamma;
 }
 
 export interface CapYtHedgeStressRow {
@@ -56,10 +68,24 @@ export interface CapYtHedgeStressRow {
 }
 
 export interface CapYtHedgePlan {
+  mode: CapYtHedgeMode;
+  gamma: CapYtExpiryGamma;
   pumpMultiple: number;
   accruedCap: number;
   /** 当前规模下的预期未来奖励（未打折）。 */
   futureCapNow: number;
+  /** 当前规模下的预期总奖励（已累计 + 预期未来）。 */
+  totalExpectedCap: number;
+  /** 个人累计进度 s = 已累计 / 预期总奖励（0–1；总奖励为 0 时为 0）。 */
+  accrualProgress: number;
+  /** 临到期渐进模式下对已累计的目标对冲比例 s^γ（0–1）；暴涨容错模式下为目标量 / 已累计（已累计为 0 时为 0）。 */
+  accruedTargetRatio: number;
+  /** 目标空单占预期总奖励的比例；预期总奖励为 0 时为 null。 */
+  totalTargetRatio: number | null;
+  /** 建议空单占已累计的比例；已累计为 0 时为 null。 */
+  recommendedAccruedRatio: number | null;
+  /** 建议空单占预期总奖励的比例；预期总奖励为 0 时为 null。 */
+  recommendedTotalRatio: number | null;
   /** 不设容错时的均衡参考量（未来层）。 */
   balancedFutureCap: number;
   /** 容错倍数下不反亏的未来层上限。 */
@@ -77,6 +103,8 @@ export interface CapYtHedgePlan {
   marginPerCapUsd: number;
   requiredMarginRecommendedUsd: number;
   requiredMarginCurrentUsd: number;
+  /** 建议空单所需保证金相对当前预期总奖励 USD 市值的倍数；预期总奖励为 0 时为 null。 */
+  requiredMarginToRewardRatio: number | null;
   /** 按保证金预算，当前空单在币价涨到多少倍时触及维持保证金；未填预算或无空单时为 null。 */
   currentLiquidationMultiple: number | null;
   /** 建议空单在 1 倍到容错倍数之间相对币价不变的最大回撤（≤0）及其出现的倍数。 */
@@ -132,16 +160,43 @@ export interface CapYtToleranceParams {
   marginBudgetUsd: number | null;
 }
 
+export interface CapYtParsedHedgePlanParams extends CapYtToleranceParams {
+  mode: CapYtHedgeMode;
+  gamma: CapYtExpiryGamma;
+}
+
 export interface CapYtHedgePlanDrafts {
+  mode?: CapYtHedgeMode;
+  gamma?: CapYtExpiryGamma;
   multiple: string;
   budget: string;
   anchor: CapYtToleranceAnchor;
   anchorPrice: string;
 }
 
+export function normalizeHedgeMode(raw: unknown): CapYtHedgeMode {
+  return raw === 'pump' ? 'pump' : CAP_YT_HEDGE_MODE_DEFAULT;
+}
+
+export function normalizeExpiryGamma(raw: unknown): CapYtExpiryGamma {
+  return raw === 0 || raw === 0.5 || raw === 1 ? raw : CAP_YT_EXPIRY_GAMMA_DEFAULT;
+}
+
+export function capYtToleranceFloor(mode: CapYtHedgeMode): number {
+  return mode === 'expiry' ? CAP_YT_EXPIRY_TOLERANCE_FLOOR : CAP_YT_TOLERANCE_FLOOR;
+}
+
+/** 临到期渐进模式下对已累计 CAP 的目标对冲比例 s^γ（显式拦截 s ≤ 0，避免 JS 中 0^0 === 1）。 */
+export function capYtExpiryTargetRatio(progress: number, gamma: CapYtExpiryGamma): number {
+  if (!Number.isFinite(progress) || progress <= 0) return 0;
+  const clamped = Math.min(1, progress);
+  if (gamma === 0) return 1;
+  return Math.pow(clamped, gamma);
+}
+
 export function parseHedgePlanDrafts(
   drafts: CapYtHedgePlanDrafts,
-): { ok: true; params: CapYtToleranceParams } | { ok: false; error: string } {
+): { ok: true; params: CapYtParsedHedgePlanParams } | { ok: false; error: string } {
   const mTrim = drafts.multiple.trim();
   const multiple = mTrim ? Number(mTrim) : CAP_YT_PUMP_MULTIPLE_DEFAULT;
   if (!Number.isFinite(multiple) || multiple < CAP_YT_PUMP_MULTIPLE_MIN || multiple > CAP_YT_PUMP_MULTIPLE_MAX) {
@@ -164,12 +219,22 @@ export function parseHedgePlanDrafts(
     }
     anchorPriceUsd = p;
   }
-  return { ok: true, params: { baseMultiple: multiple, anchor: drafts.anchor === 'absolute' ? 'absolute' : 'relative', anchorPriceUsd, marginBudgetUsd } };
+  return {
+    ok: true,
+    params: {
+      mode: normalizeHedgeMode(drafts.mode),
+      gamma: normalizeExpiryGamma(drafts.gamma),
+      baseMultiple: multiple,
+      anchor: drafts.anchor === 'absolute' ? 'absolute' : 'relative',
+      anchorPriceUsd,
+      marginBudgetUsd,
+    },
+  };
 }
 
 /** 时间维度：容错倍数按剩余天数开方收缩，k(τ) = k0^√(τ / 90)，不低于下限。 */
-export function capYtTimeScaledMultiple(baseMultiple: number, daysLeft: number): number {
-  const floor = Math.min(CAP_YT_TOLERANCE_FLOOR, baseMultiple);
+export function capYtTimeScaledMultiple(baseMultiple: number, daysLeft: number, floorLimit = CAP_YT_TOLERANCE_FLOOR): number {
+  const floor = Math.min(floorLimit, baseMultiple);
   if (!Number.isFinite(daysLeft) || daysLeft <= 0) return floor;
   return Math.max(floor, Math.pow(baseMultiple, Math.sqrt(daysLeft / CAP_YT_TOLERANCE_REF_DAYS)));
 }
@@ -189,12 +254,17 @@ export interface CapYtEffectiveTolerance {
  * 价格维度：相对锚的倍数与现价无关；绝对锚的倍数 = 价格上限 / 现价，
  * 币价越接近上限，每枚空单要备的保证金（1.05 × 上限 − 现价）越少，同一预算能开的空单越多。
  */
-export function capYtEffectiveTolerance(params: CapYtToleranceParams, daysLeft: number, priceUsd: number): CapYtEffectiveTolerance {
-  const timeMultiple = capYtTimeScaledMultiple(params.baseMultiple, daysLeft);
+export function capYtEffectiveTolerance(
+  params: CapYtToleranceParams,
+  daysLeft: number,
+  priceUsd: number,
+  floorLimit = CAP_YT_TOLERANCE_FLOOR,
+): CapYtEffectiveTolerance {
+  const timeMultiple = capYtTimeScaledMultiple(params.baseMultiple, daysLeft, floorLimit);
   if (params.anchor !== 'absolute' || params.anchorPriceUsd === null || !(priceUsd > 0)) {
     return { multiple: timeMultiple, timeMultiple, ceilingPriceUsd: null, ceilingExceeded: false };
   }
-  const floor = Math.min(CAP_YT_TOLERANCE_FLOOR, params.baseMultiple);
+  const floor = Math.min(floorLimit, params.baseMultiple);
   const ceilingPriceUsd = params.anchorPriceUsd * timeMultiple;
   return {
     multiple: Math.max(floor, ceilingPriceUsd / priceUsd),
@@ -256,6 +326,138 @@ export function buildCapYtHedgeGrid(
   return { priceMultiples: [...GRID_PRICE_MULTIPLES], rows };
 }
 
+export interface CapYtExpiryScheduleRow {
+  id: string;
+  dateAt: number;
+  /** UTC YYYY-MM-DD，与活动到期日同口径，避免跨时区测试与浏览漂移。 */
+  dateUtc: string;
+  daysLeft: number;
+  isNow: boolean;
+  isMaturity: boolean;
+  accruedCap: number;
+  /** 个人累计进度 s = 该日预计已累计 / 预期总奖励（0–1）。 */
+  progress: number;
+  /** 对已累计目标对冲比例 s^γ（0–1）。 */
+  accruedTargetRatio: number;
+  /** 目标空单占预期总奖励的比例；预期总奖励为 0 时为 null。 */
+  totalTargetRatio: number | null;
+  /** 建议空单占预期总奖励的比例；预期总奖励为 0 时为 null。 */
+  recommendedTotalRatio: number | null;
+  targetHedgeCap: number;
+  marginCapHedgeCap: number | null;
+  marginBinding: boolean;
+  recommendedHedgeCap: number;
+  toleranceMultiple: number;
+  ceilingPriceUsd: number | null;
+  ceilingExceeded: boolean;
+  marginPerCapUsd: number;
+  /** 按建议空单（受预算约束时即预算上限）扛到当日容错倍数所需保证金。 */
+  requiredMarginUsd: number;
+  /** 按目标空单（不受预算约束）扛到当日容错倍数所需保证金。 */
+  targetRequiredMarginUsd: number;
+  /** 建议空单所需保证金相对预期总奖励 USD 市值的倍数；预期总奖励为 0 时为 null。 */
+  requiredMarginToRewardRatio: number | null;
+  /** 目标空单所需保证金相对预期总奖励 USD 市值的倍数；预期总奖励为 0 时为 null。 */
+  targetMarginToRewardRatio: number | null;
+}
+
+export interface CapYtExpirySchedule {
+  gamma: CapYtExpiryGamma;
+  totalExpectedCap: number;
+  totalRewardUsd: number;
+  rows: CapYtExpiryScheduleRow[];
+}
+
+function fmtUtcDateYmd(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+}
+
+/**
+ * 临到期渐进日期对冲表：基于当前个人已累计与当前规模预期未来奖励线性外推各关键日期节点，
+ * 以个人进度 s(d) = 已累计(d) / (已累计 + 当前规模预期未来) 驱动 s^γ × 已累计(d)，
+ * 绝不超空未发放的未来奖励，并叠加当日容错倍数下的保证金上限（底线 1.5×）。
+ */
+export function buildCapYtExpirySchedule(
+  state: { accruedCap: number; futureCapNow: number; daysLeft: number; maturityAt: number; capPriceUsd: number },
+  params: CapYtToleranceParams & { gamma?: CapYtExpiryGamma },
+): CapYtExpirySchedule | null {
+  const { accruedCap, futureCapNow, daysLeft, maturityAt, capPriceUsd } = state;
+  if (!finiteNonNeg(accruedCap) || !finiteNonNeg(futureCapNow) || !Number.isFinite(daysLeft)) return null;
+  if (!finitePos(capPriceUsd) || !Number.isFinite(maturityAt)) return null;
+  if (!Number.isFinite(params.baseMultiple) || params.baseMultiple <= 1) return null;
+
+  const gamma = normalizeExpiryGamma(params.gamma);
+  const effectiveFuture = daysLeft > 0 ? futureCapNow : 0;
+  const totalExpectedCap = accruedCap + effectiveFuture;
+  const totalRewardUsd = totalExpectedCap * capPriceUsd;
+
+  const nodes: { id: string; daysLeft: number; isNow: boolean; isMaturity: boolean }[] = daysLeft <= 0
+    ? [{ id: 'maturity', daysLeft: 0, isNow: true, isMaturity: true }]
+    : [
+      { id: 'now', daysLeft, isNow: true, isMaturity: false },
+      ...CAP_YT_SCHEDULE_DAYS.filter(d => d < daysLeft - 0.5).map(d => ({
+        id: `d-${d}`,
+        daysLeft: d,
+        isNow: false,
+        isMaturity: false,
+      })),
+      { id: 'maturity', daysLeft: 0, isNow: false, isMaturity: true },
+    ];
+
+  const rows: CapYtExpiryScheduleRow[] = nodes.map(node => {
+    const dateAt = maturityAt - node.daysLeft * DAY_MS;
+    const accruedAtNode = node.isMaturity
+      ? totalExpectedCap
+      : node.isNow
+        ? accruedCap
+        : accruedCap + effectiveFuture * (daysLeft - node.daysLeft) / daysLeft;
+    const progress = totalExpectedCap > 0 ? Math.min(1, accruedAtNode / totalExpectedCap) : 0;
+    const accruedTargetRatio = capYtExpiryTargetRatio(progress, gamma);
+    const targetHedgeCap = accruedTargetRatio * accruedAtNode;
+
+    const tol = capYtEffectiveTolerance(params, node.daysLeft, capPriceUsd, CAP_YT_EXPIRY_TOLERANCE_FLOOR);
+    const marginPerCapUsd = capPriceUsd * (tol.multiple * (1 + CAP_YT_MAINTENANCE_MARGIN_RATE) - 1);
+    const marginCapHedgeCap = params.marginBudgetUsd !== null && marginPerCapUsd > 0
+      ? params.marginBudgetUsd / marginPerCapUsd
+      : null;
+    const marginBinding = marginCapHedgeCap !== null && marginCapHedgeCap < targetHedgeCap;
+    const recommendedHedgeCap = marginBinding ? marginCapHedgeCap! : targetHedgeCap;
+
+    const requiredMarginUsd = recommendedHedgeCap * marginPerCapUsd;
+    const targetRequiredMarginUsd = targetHedgeCap * marginPerCapUsd;
+
+    return {
+      id: node.id,
+      dateAt,
+      dateUtc: fmtUtcDateYmd(dateAt),
+      daysLeft: node.daysLeft,
+      isNow: node.isNow,
+      isMaturity: node.isMaturity,
+      accruedCap: accruedAtNode,
+      progress,
+      accruedTargetRatio,
+      totalTargetRatio: totalExpectedCap > 0 ? targetHedgeCap / totalExpectedCap : null,
+      recommendedTotalRatio: totalExpectedCap > 0 ? recommendedHedgeCap / totalExpectedCap : null,
+      targetHedgeCap,
+      marginCapHedgeCap,
+      marginBinding,
+      recommendedHedgeCap,
+      toleranceMultiple: tol.multiple,
+      ceilingPriceUsd: tol.ceilingPriceUsd,
+      ceilingExceeded: tol.ceilingExceeded,
+      marginPerCapUsd,
+      requiredMarginUsd,
+      targetRequiredMarginUsd,
+      requiredMarginToRewardRatio: totalRewardUsd > 0 ? requiredMarginUsd / totalRewardUsd : null,
+      targetMarginToRewardRatio: totalRewardUsd > 0 ? targetRequiredMarginUsd / totalRewardUsd : null,
+    };
+  });
+
+  return { gamma, totalExpectedCap, totalRewardUsd, rows };
+}
+
 interface StressPoint {
   ytTotal: number;
   expanded: boolean;
@@ -281,6 +483,8 @@ function stressPoint(input: CapYtHedgePlanInput, ytTotal: number, allocated: num
 /** 输入缺失（无全网规模、无价格或活动数据异常）时返回 null，页面显示等待数据。 */
 export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHedgePlanParams): CapYtHedgePlan | null {
   const { pumpMultiple: k, marginBudgetUsd } = params;
+  const mode: CapYtHedgeMode = params.mode === 'expiry' ? 'expiry' : 'pump';
+  const gamma = normalizeExpiryGamma(params.gamma);
   if (!finitePos(input.ytTotal) || !finitePos(input.capPriceUsd) || !finiteNonNeg(input.cumulativeCapAllocated)) return null;
   if (!finiteNonNeg(input.accruedCap) || !finiteNonNeg(input.myYt) || !finiteNonNeg(input.hedgedCap)) return null;
   if (!finitePos(input.basePoolCap) || !finitePos(input.expandedPoolCap) || !finitePos(input.expansionThresholdYt)) return null;
@@ -294,6 +498,9 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
 
   const base = at(1);
   const pumped = at(k);
+  const totalExpectedCap = A + base.futureCap;
+  const accrualProgress = totalExpectedCap > 0 ? Math.min(1, A / totalExpectedCap) : 0;
+
   // 容错倍数处「奖励估值涨幅 ≥ 空单亏损」：(A + f_k)·k − h·(k − 1) ≥ (A + f_1)，解得 h ≤ A + (k·f_k − f_1) / (k − 1)。
   const pumpSafeFutureCap = Math.max(0, (k * pumped.futureCap - base.futureCap) / (k - 1));
   let balancedFutureCap: number;
@@ -304,8 +511,20 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
     const remainingBase = input.daysLeft > 0 ? Math.max(0, input.basePoolCap - allocated) : 0;
     balancedFutureCap = remainingBase * input.myYt / Math.max(ytTotal, input.expansionThresholdYt);
   }
-  const recommendedFutureCap = Math.min(balancedFutureCap, pumpSafeFutureCap, base.futureCap);
-  const targetHedgeCap = A + recommendedFutureCap;
+
+  let recommendedFutureCap: number;
+  let accruedTargetRatio: number;
+  let targetHedgeCap: number;
+  if (mode === 'expiry') {
+    // 临到期渐进：绝不超空未发放的未来奖励，对已累计 CAP 按个人累计进度 s^γ 平滑爬坡至 100%。
+    recommendedFutureCap = 0;
+    accruedTargetRatio = capYtExpiryTargetRatio(accrualProgress, gamma);
+    targetHedgeCap = accruedTargetRatio * A;
+  } else {
+    recommendedFutureCap = Math.min(balancedFutureCap, pumpSafeFutureCap, base.futureCap);
+    targetHedgeCap = A + recommendedFutureCap;
+    accruedTargetRatio = A > 0 ? targetHedgeCap / A : 0;
+  }
 
   // 空单在币价涨到 k 倍时仍高于维持保证金：保证金 − h·(k − 1)·P ≥ mmr·h·k·P。
   const marginPerCapUsd = price * (k * (1 + CAP_YT_MAINTENANCE_MARGIN_RATE) - 1);
@@ -356,10 +575,19 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
     currentLiquidationMultiple = (marginBudgetUsd / (H * price) + 1) / (1 + CAP_YT_MAINTENANCE_MARGIN_RATE);
   }
 
+  const requiredMarginRecommendedUsd = recommendedHedgeCap * marginPerCapUsd;
   return {
+    mode,
+    gamma,
     pumpMultiple: k,
     accruedCap: A,
     futureCapNow: base.futureCap,
+    totalExpectedCap,
+    accrualProgress,
+    accruedTargetRatio,
+    totalTargetRatio: totalExpectedCap > 0 ? targetHedgeCap / totalExpectedCap : null,
+    recommendedAccruedRatio: A > 0 ? recommendedHedgeCap / A : null,
+    recommendedTotalRatio: totalExpectedCap > 0 ? recommendedHedgeCap / totalExpectedCap : null,
     balancedFutureCap,
     pumpSafeFutureCap,
     recommendedFutureCap,
@@ -370,8 +598,9 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
     currentHedgeCap: H,
     adjustCap: recommendedHedgeCap - H,
     marginPerCapUsd,
-    requiredMarginRecommendedUsd: recommendedHedgeCap * marginPerCapUsd,
+    requiredMarginRecommendedUsd,
     requiredMarginCurrentUsd: H * marginPerCapUsd,
+    requiredMarginToRewardRatio: baseValue > 0 ? requiredMarginRecommendedUsd / baseValue : null,
     currentLiquidationMultiple,
     worstPumpNetUsd,
     worstPumpMultiple,

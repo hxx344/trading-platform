@@ -3,12 +3,18 @@ import { test } from 'node:test';
 import { createCapYtFeed } from '../../src/cap-yt/feed.ts';
 import { CAP_YT_CAMPAIGN } from '../../src/cap-yt/contracts.ts';
 import {
+  buildCapYtExpirySchedule,
   buildCapYtHedgeGrid,
   buildCapYtHedgePlan,
+  CAP_YT_EXPIRY_GAMMA_DEFAULT,
+  CAP_YT_EXPIRY_TOLERANCE_FLOOR,
+  CAP_YT_HEDGE_MODE_DEFAULT,
   CAP_YT_PUMP_MULTIPLE_DEFAULT,
   capYtEffectiveTolerance,
+  capYtExpiryTargetRatio,
   capYtHedgePlanInputFromSnapshot,
   capYtTimeScaledMultiple,
+  capYtToleranceFloor,
   parseHedgePlanDrafts,
 } from '../src/cap-yt/cap-yt-hedge-plan.ts';
 
@@ -127,9 +133,25 @@ test('容错倍数决定压力表行与高亮，输入缺失时不出方案', ()
 
 const D = { multiple: '', budget: '', anchor: 'relative', anchorPrice: '' };
 
-test('parseHedgePlanDrafts 校验倍数、预算与锚定价，空倍数回落默认值', () => {
-  assert.deepEqual(parseHedgePlanDrafts(D), { ok: true, params: { baseMultiple: CAP_YT_PUMP_MULTIPLE_DEFAULT, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: null } });
-  assert.deepEqual(parseHedgePlanDrafts({ ...D, multiple: ' 8 ', budget: ' 50000 ' }), { ok: true, params: { baseMultiple: 8, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: 50_000 } });
+test('parseHedgePlanDrafts 校验倍数、预算、锚定价与模式/曲线档位，空值与旧草稿安全回落默认', () => {
+  assert.deepEqual(parseHedgePlanDrafts(D), {
+    ok: true,
+    params: {
+      mode: CAP_YT_HEDGE_MODE_DEFAULT,
+      gamma: CAP_YT_EXPIRY_GAMMA_DEFAULT,
+      baseMultiple: CAP_YT_PUMP_MULTIPLE_DEFAULT,
+      anchor: 'relative',
+      anchorPriceUsd: null,
+      marginBudgetUsd: null,
+    },
+  });
+  assert.deepEqual(parseHedgePlanDrafts({ ...D, mode: 'pump', gamma: 0.5, multiple: ' 8 ', budget: ' 50000 ' }), {
+    ok: true,
+    params: { mode: 'pump', gamma: 0.5, baseMultiple: 8, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: 50_000 },
+  });
+  assert.equal(parseHedgePlanDrafts({ ...D, mode: 'bogus', gamma: 2 }).params.mode, 'expiry');
+  assert.equal(parseHedgePlanDrafts({ ...D, mode: 'bogus', gamma: 2 }).params.gamma, 1);
+  assert.equal(parseHedgePlanDrafts({ ...D, gamma: 0 }).params.gamma, 0);
   assert.equal(parseHedgePlanDrafts({ ...D, multiple: '1' }).ok, false);
   assert.equal(parseHedgePlanDrafts({ ...D, multiple: 'abc' }).ok, false);
   assert.equal(parseHedgePlanDrafts({ ...D, multiple: '51' }).ok, false);
@@ -138,7 +160,14 @@ test('parseHedgePlanDrafts 校验倍数、预算与锚定价，空倍数回落�
   assert.equal(parseHedgePlanDrafts({ ...D, budget: 'x' }).ok, false);
   // 相对锚忽略残留的锚定价；绝对锚必须有合法锚定价
   assert.equal(parseHedgePlanDrafts({ ...D, anchorPrice: 'junk' }).ok, true);
-  assert.deepEqual(parseHedgePlanDrafts({ ...D, anchor: 'absolute', anchorPrice: ' 0.127 ' }).params, { baseMultiple: 10, anchor: 'absolute', anchorPriceUsd: 0.127, marginBudgetUsd: null });
+  assert.deepEqual(parseHedgePlanDrafts({ ...D, anchor: 'absolute', anchorPrice: ' 0.127 ' }).params, {
+    mode: 'expiry',
+    gamma: 1,
+    baseMultiple: 10,
+    anchor: 'absolute',
+    anchorPriceUsd: 0.127,
+    marginBudgetUsd: null,
+  });
   assert.equal(parseHedgePlanDrafts({ ...D, anchor: 'absolute' }).ok, false);
   assert.equal(parseHedgePlanDrafts({ ...D, anchor: 'absolute', anchorPrice: '0' }).ok, false);
   assert.equal(parseHedgePlanDrafts({ ...D, anchor: 'absolute', anchorPrice: 'x' }).ok, false);
@@ -425,4 +454,159 @@ test('边界：无持仓、规模小于本组、池已扩容但规模回落、�
   assert.ok(free.worstPumpNetUsd < 0);
   near(tight.worstPumpNetUsd, 0, 1e-9, '空单少于已累计时上涨途中不回撤');
   assert.ok(tight.stress.find(r => r.multiple === 4.5).recommendedNetUsd > 0);
+});
+
+test('临到期渐进模型：按个人累计进度 s^γ 只空已累计，零稀释反亏，且放宽尾盘容错底线至 1.5×', () => {
+  assert.equal(capYtToleranceFloor('expiry'), CAP_YT_EXPIRY_TOLERANCE_FLOOR);
+  assert.equal(capYtToleranceFloor('pump'), 2);
+  // 7 天与 3 天不再被 2× 卡死；1 天与到期落到 1.5× 底线
+  near(capYtTimeScaledMultiple(10, 7, CAP_YT_EXPIRY_TOLERANCE_FLOOR), Math.pow(10, Math.sqrt(7 / 90)), 1e-12, '7 天放宽至 ~1.90×');
+  near(capYtTimeScaledMultiple(10, 3, CAP_YT_EXPIRY_TOLERANCE_FLOOR), Math.pow(10, Math.sqrt(3 / 90)), 1e-12, '3 天放宽至 ~1.52×');
+  near(capYtTimeScaledMultiple(10, 1, CAP_YT_EXPIRY_TOLERANCE_FLOOR), 1.5, 0, '1 天底线 1.5×');
+  near(capYtTimeScaledMultiple(10, 0, CAP_YT_EXPIRY_TOLERANCE_FLOOR), 1.5, 0, '到期底线 1.5×');
+  // 显式拦截 0^0，避免刚买入已累计为 0 时 γ=0 误出 100%
+  assert.equal(capYtExpiryTargetRatio(0, 0), 0);
+  assert.equal(capYtExpiryTargetRatio(0, 0.5), 0);
+  assert.equal(capYtExpiryTargetRatio(0, 1), 0);
+  assert.equal(capYtExpiryTargetRatio(Number.NaN, 0), 0);
+  assert.equal(capYtExpiryTargetRatio(0.4, 0), 1);
+  near(capYtExpiryTargetRatio(0.25, 0.5), 0.5, 1e-12, 'γ=0.5');
+
+  const p1 = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1 });
+  const p05 = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 0.5 });
+  const p0 = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 0 });
+  assert.ok(p1 && p05 && p0);
+  const s = BASE.accruedCap / (BASE.accruedCap + p1.futureCapNow);
+  near(p1.accrualProgress, s, 1e-12, '个人累计进度');
+  assert.equal(p1.recommendedFutureCap, 0, '绝不空未来');
+  near(p1.accruedTargetRatio, s, 1e-12, 'γ=1 对已累计比');
+  near(p1.targetHedgeCap, s * BASE.accruedCap, 1e-9, 'γ=1 目标空单');
+  near(p05.targetHedgeCap, Math.sqrt(s) * BASE.accruedCap, 1e-9, 'γ=0.5 目标空单');
+  near(p0.targetHedgeCap, BASE.accruedCap, 1e-9, 'γ=0 满空已累计');
+  assert.ok(p1.targetHedgeCap < p05.targetHedgeCap && p05.targetHedgeCap < p0.targetHedgeCap);
+  near(p1.totalTargetRatio, s * s, 1e-12, 'γ=1 占总量比等于 s²');
+  near(p1.worstPumpNetUsd, 0, 1e-9, '上涨全程零稀释反亏');
+  assert.ok(p1.stress.filter(r => r.multiple >= 1).every(r => r.recommendedNetUsd >= -1e-6));
+  near(
+    p1.requiredMarginToRewardRatio,
+    p1.requiredMarginRecommendedUsd / ((BASE.accruedCap + p1.futureCapNow) * BASE.capPriceUsd),
+    1e-12,
+    '保证金占预期总奖励市值倍数',
+  );
+
+  // 刚买入尚未产生已累计奖励：即使 γ=0 且有微小预算，目标与建议空单也为 0
+  const fresh = buildCapYtHedgePlan({ ...BASE, accruedCap: 0 }, { pumpMultiple: 10, marginBudgetUsd: 100, mode: 'expiry', gamma: 0 });
+  assert.equal(fresh.accrualProgress, 0);
+  assert.equal(fresh.accruedTargetRatio, 0);
+  assert.equal(fresh.targetHedgeCap, 0);
+  assert.equal(fresh.recommendedHedgeCap, 0);
+  assert.equal(fresh.marginBinding, false);
+  assert.equal(fresh.recommendedAccruedRatio, null);
+  assert.equal(fresh.totalTargetRatio, 0);
+
+  // 清仓 YT 仅剩已累计，或活动已到期：s = 1，所有 γ 均按 100% 已累计
+  for (const gamma of [0, 0.5, 1]) {
+    const cleared = buildCapYtHedgePlan({ ...BASE, myYt: 0 }, { pumpMultiple: 1.5, marginBudgetUsd: null, mode: 'expiry', gamma });
+    near(cleared.accrualProgress, 1, 1e-12, '清仓 YT 进度 100%');
+    near(cleared.targetHedgeCap, BASE.accruedCap, 1e-9, '清仓 YT 满空已累计');
+    const matured = buildCapYtHedgePlan({ ...BASE, daysLeft: 0 }, { pumpMultiple: 1.5, marginBudgetUsd: null, mode: 'expiry', gamma });
+    near(matured.accrualProgress, 1, 1e-12, '到期进度 100%');
+    near(matured.targetHedgeCap, BASE.accruedCap, 1e-9, '到期满空已累计');
+  }
+
+  // 零持仓且零已累计：无 NaN，比例返回 null
+  const zeroAll = buildCapYtHedgePlan({ ...BASE, accruedCap: 0, myYt: 0 }, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1 });
+  assert.equal(zeroAll.totalExpectedCap, 0);
+  assert.equal(zeroAll.totalTargetRatio, null);
+  assert.equal(zeroAll.recommendedTotalRatio, null);
+  assert.equal(zeroAll.requiredMarginToRewardRatio, null);
+
+  // 预算受限时压低建议空单，同时保留原目标空单
+  const capped = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: 1000, mode: 'expiry', gamma: 1 });
+  assert.equal(capped.marginBinding, true);
+  assert.ok(capped.recommendedHedgeCap < capped.targetHedgeCap);
+  near(capped.requiredMarginRecommendedUsd, 1000, 1e-9, '受限时保证金等于预算');
+});
+
+test('buildCapYtExpirySchedule：按个人起点排日期节奏表，验证 UTC 日期、预算解绑、绝对锚超上限与边界', () => {
+  const maturityAt = CAP_YT_CAMPAIGN.maturityMs; // 2027-03-18T00:00:00.000Z
+  const baseParams = { baseMultiple: 10, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: null, gamma: 1 };
+
+  // 2026-12-18 刚买进（accruedCap = 0，剩 89.5 天）：今日 s = 0%（绝不是活动进度 20%），到期收敛至 100%
+  const fresh = buildCapYtExpirySchedule(
+    { accruedCap: 0, futureCapNow: 100_000, daysLeft: 89.5, maturityAt, capPriceUsd: 0.1 },
+    baseParams,
+  );
+  assert.ok(fresh);
+  assert.deepEqual(
+    fresh.rows.map(r => r.dateUtc),
+    ['2026-12-18', '2027-01-02', '2027-01-17', '2027-02-01', '2027-02-16', '2027-02-25', '2027-03-04', '2027-03-11', '2027-03-15', '2027-03-17', '2027-03-18'],
+  );
+  assert.equal(fresh.rows[0].isNow, true);
+  assert.equal(fresh.rows[0].isMaturity, false);
+  assert.equal(fresh.rows[0].progress, 0);
+  assert.equal(fresh.rows[0].accruedTargetRatio, 0);
+  assert.equal(fresh.rows[0].targetHedgeCap, 0);
+  const last = fresh.rows[fresh.rows.length - 1];
+  assert.equal(last.isMaturity, true);
+  assert.equal(last.daysLeft, 0);
+  near(last.progress, 1, 1e-12, '到期进度 100%');
+  near(last.targetHedgeCap, 100_000, 1e-9, '到期全对冲');
+  near(last.toleranceMultiple, 1.5, 0, '到期底线 1.5×');
+  near(last.requiredMarginToRewardRatio, 1.05 * 1.5 - 1, 1e-12, '到期全对冲所需保证金为总奖 0.575×');
+  // 7 天行容错倍数约为 1.90×（低于原 2× 下限）
+  const d7 = fresh.rows.find(r => r.daysLeft === 7);
+  near(d7.toleranceMultiple, Math.pow(10, Math.sqrt(7 / 90)), 1e-12, '剩 7 天容错倍数');
+
+  // 固定保证金预算 10,000 USD（总奖 10,000 USD 的 1×）：中段 30 天（峰值 1.31×）受限，进入最后 7 天后自动解绑并达全对冲
+  const budgeted = buildCapYtExpirySchedule(
+    { accruedCap: 0, futureCapNow: 100_000, daysLeft: 89.5, maturityAt, capPriceUsd: 0.1 },
+    { ...baseParams, marginBudgetUsd: 10_000 },
+  );
+  const d30 = budgeted.rows.find(r => r.daysLeft === 30);
+  assert.equal(d30.marginBinding, true, '30 天峰值需 1.31× > 1×，受预算约束');
+  near(d30.requiredMarginUsd, 10_000, 1e-6, '受限时所需保证金等于预算');
+  assert.ok(d30.targetRequiredMarginUsd > 10_000, '保留目标所需保证金便于看出缺口');
+  const d7b = budgeted.rows.find(r => r.daysLeft === 7);
+  assert.equal(d7b.marginBinding, false, '剩 7 天仅需 ~0.85×，预算自动解绑');
+  near(budgeted.rows[budgeted.rows.length - 1].recommendedHedgeCap, 100_000, 1e-9, '到期无受限达全对冲');
+
+  // 绝对价格上限：当下未超上限，但随到期时间倍数收缩，未来节点触发超上限并回退 1.5× 底线
+  const abs = buildCapYtExpirySchedule(
+    { accruedCap: 20_000, futureCapNow: 80_000, daysLeft: 60, maturityAt, capPriceUsd: 0.2 },
+    { baseMultiple: 10, anchor: 'absolute', anchorPriceUsd: 0.08, marginBudgetUsd: null, gamma: 1 },
+  );
+  assert.equal(abs.rows[0].ceilingExceeded, false, '60 天上限 0.08×6.55≈0.52 > 0.2');
+  const absMat = abs.rows[abs.rows.length - 1];
+  assert.equal(absMat.ceilingExceeded, true, '到期上限 0.08×1.5=0.12 <= 0.2 触发超上限');
+  near(absMat.toleranceMultiple, 1.5, 0, '超上限回退 1.5× 底线');
+
+  // 边界：已到期单行不重复、不足半天保留现在与到期两行、零奖励无 NaN、非法输入返回 null
+  const matured = buildCapYtExpirySchedule(
+    { accruedCap: 50_000, futureCapNow: 10_000, daysLeft: 0, maturityAt, capPriceUsd: 0.1 },
+    baseParams,
+  );
+  assert.equal(matured.rows.length, 1);
+  assert.equal(matured.rows[0].isNow, true);
+  assert.equal(matured.rows[0].isMaturity, true);
+  assert.equal(matured.rows[0].dateUtc, '2027-03-18');
+  near(matured.rows[0].targetHedgeCap, 50_000, 1e-9, '到期忽略未来奖励，满空已累计');
+
+  const finalHours = buildCapYtExpirySchedule(
+    { accruedCap: 99_000, futureCapNow: 1_000, daysLeft: 0.3, maturityAt, capPriceUsd: 0.1 },
+    baseParams,
+  );
+  assert.deepEqual(finalHours.rows.map(r => r.id), ['now', 'maturity']);
+  assert.equal(finalHours.rows[0].dateUtc, '2027-03-17');
+  assert.equal(finalHours.rows[1].dateUtc, '2027-03-18');
+
+  const zeroReward = buildCapYtExpirySchedule(
+    { accruedCap: 0, futureCapNow: 0, daysLeft: 30, maturityAt, capPriceUsd: 0.1 },
+    baseParams,
+  );
+  assert.ok(zeroReward.rows.every(r => r.totalTargetRatio === null && r.requiredMarginToRewardRatio === null && Number.isFinite(r.recommendedHedgeCap)));
+
+  assert.equal(buildCapYtExpirySchedule({ accruedCap: -1, futureCapNow: 100, daysLeft: 10, maturityAt, capPriceUsd: 0.1 }, baseParams), null);
+  assert.equal(buildCapYtExpirySchedule({ accruedCap: 0, futureCapNow: 100, daysLeft: 10, maturityAt, capPriceUsd: 0 }, baseParams), null);
+  assert.equal(buildCapYtExpirySchedule({ accruedCap: 0, futureCapNow: 100, daysLeft: 10, maturityAt, capPriceUsd: 0.1 }, { ...baseParams, baseMultiple: 1 }), null);
 });

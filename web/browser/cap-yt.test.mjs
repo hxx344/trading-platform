@@ -310,8 +310,43 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.locator('.capyt-inline-edit button', { hasText: '保存' }).first().click();
     await page.getByText('已录入 + 现值折算 $49,175.00').waitFor();
 
-    // 建议对冲：默认 90 天容错 10 倍出压力表与时间 × 价格表，改倍数、预算与容错锚即时重算，非法输入给出提示
+    // 建议对冲：默认进入「临到期渐进 (γ=1)」并展示日期对冲节奏表，支持曲线档位、预算、绝对锚、折叠压力表及切回「暴涨容错」
     const planPanel = page.getByRole('region', { name: '建议对冲与暴涨容错' });
+    await planPanel.getByRole('heading', { name: /临到期渐进 γ=1/ }).waitFor();
+    await planPanel.getByText('个人累计进度 s（已累计 / 预期总计）').waitFor();
+    const scheduleTable = planPanel.getByRole('table', { name: '日期对冲节奏表' });
+    await scheduleTable.locator('tr.capyt-row-highlight', { hasText: '现在' }).waitFor();
+    await scheduleTable.locator('tr', { hasText: '2027-03-18' }).waitFor();
+    await planPanel.getByRole('button', { name: '偏早锁利 (γ=0.5)' }).click();
+    await planPanel.getByRole('heading', { name: /临到期渐进 γ=0\.5/ }).waitFor();
+    await planPanel.getByRole('button', { name: '满空已累计 (γ=0)' }).click();
+    await planPanel.getByRole('heading', { name: /临到期渐进 γ=0/ }).waitFor();
+    await planPanel.getByRole('button', { name: '均衡 (γ=1)' }).click();
+    await planPanel.getByRole('heading', { name: /临到期渐进 γ=1/ }).waitFor();
+
+    // 展开折叠币价压力表
+    await planPanel.locator('.capyt-sub-details summary').click();
+    await planPanel.getByRole('table', { name: '币价压力表' }).locator('tr.capyt-row-highlight').waitFor();
+
+    // 预算受限与绝对价格上限在日期节奏表中的呈现
+    await planPanel.getByLabel(/空单保证金预算/).fill('100');
+    await planPanel.getByText('（受保证金预算限制）').waitFor();
+    await scheduleTable.locator('.capyt-tag.warn', { hasText: '受限' }).first().waitFor();
+    await planPanel.getByRole('button', { name: '绝对价格上限' }).click();
+    const anchorInput = planPanel.getByLabel(/锚定价 USD/);
+    await anchorInput.waitFor();
+    assert.ok(Number(await anchorInput.inputValue()) > 0, '首次切到绝对上限应以现价填入锚定价');
+    await planPanel.getByText(/价格上限 [$][0-9]/).first().waitFor();
+    await anchorInput.fill('0.000001');
+    await planPanel.getByText(/现价已到或超过价格上限/).waitFor();
+    await scheduleTable.locator('.capyt-tag.err', { hasText: '超上限' }).first().waitFor();
+    await anchorInput.fill('');
+    await planPanel.getByText(/绝对上限须填写/).waitFor();
+    await planPanel.getByRole('button', { name: '相对现价' }).click();
+    await planPanel.getByLabel(/空单保证金预算/).fill('');
+
+    // 切换至「暴涨容错」模式核验原有时间 × 价格表与压力表回归
+    await planPanel.getByRole('button', { name: '暴涨容错' }).click();
     await planPanel.getByRole('heading', { name: /90 天容错 10×/ }).waitFor();
     await planPanel.getByRole('table', { name: '币价压力表' }).locator('tr.capyt-row-highlight').waitFor();
     const planGrid = planPanel.getByRole('table', { name: '时间与价格双维度对冲表' });
@@ -321,21 +356,12 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await planPanel.getByLabel(/空单保证金预算/).fill('100');
     await planPanel.getByText('（受保证金预算限制）').waitFor();
     await planGrid.locator('td.num', { hasText: '%' }).first().waitFor();
-    await planPanel.getByRole('button', { name: '绝对价格上限' }).click();
-    const anchorInput = planPanel.getByLabel(/锚定价 USD/);
-    await anchorInput.waitFor();
-    assert.ok(Number(await anchorInput.inputValue()) > 0, '首次切到绝对上限应以现价填入锚定价');
-    await planPanel.getByText(/价格上限 [$][0-9]/).first().waitFor();
-    await anchorInput.fill('0.000001');
-    await planPanel.getByText(/现价已到或超过价格上限/).waitFor();
-    await anchorInput.fill('');
-    await planPanel.getByText(/绝对上限须填写/).waitFor();
-    await planPanel.getByRole('button', { name: '相对现价' }).click();
-    await planPanel.getByRole('heading', { name: /90 天容错 8×/ }).waitFor();
     await planPanel.getByLabel(/容错倍数/).fill('1');
     await planPanel.getByText(/容错倍数须在/).waitFor();
     await planPanel.getByLabel(/容错倍数/).fill('10');
     await planPanel.getByLabel(/空单保证金预算/).fill('');
+    await planPanel.getByRole('button', { name: '临到期渐进' }).click();
+    await planPanel.getByRole('heading', { name: /临到期渐进 γ=1/ }).waitFor();
 
     // 手动 CAP 对冲新增 -> 编辑 -> 删除
     const hedgeForm = page.locator('.capyt-hedge-form');
@@ -401,7 +427,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await alertsPanel.getByText('近 5 分钟净买暂不可用').waitFor();
     await alertsPanel.getByText(/PT 买入扫描.*测试扫描中断/).waitFor();
 
-    // 展开态下再次确认无水平溢出与零内联 style
+    // 展开态下再次确认无水平溢出与零内联 style，并抽检 390×844 窄屏下带日期节奏表的布局不溢出
     const expandedLayout = await page.evaluate(() => {
       const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
       const inlineStyles = [...document.querySelectorAll('.capyt-page [style]')].filter(el => !el.closest('.svg-plot')).length;
@@ -409,6 +435,14 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     });
     assert.ok(expandedLayout.overflow <= 1, `展开告警面板后桌面端水平溢出 ${expandedLayout.overflow}px`);
     assert.equal(expandedLayout.inlineStyles, 0, '告警面板不允许内联 style');
+
+    await page.setViewportSize(mobile);
+    const narrowPopulated = await page.evaluate(() => ({
+      overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      inlineStyles: [...document.querySelectorAll('.capyt-page [style]')].filter(el => !el.closest('.svg-plot')).length,
+    }));
+    assert.ok(narrowPopulated.overflow <= 1, `带日期节奏表的 390px 窄屏水平溢出 ${narrowPopulated.overflow}px`);
+    assert.equal(narrowPopulated.inlineStyles, 0, '带日期节奏表的 390px 窄屏不允许内联 style');
 
     assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `非外壳可选接口零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
     assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);

@@ -13,6 +13,7 @@ import {
   FLASH_LOOP_CONFIG_BOUNDS,
   FLASH_LOOP_CONTRACTS,
   FLASH_LOOP_DISCOUNT_LADDER_PRESETS,
+  FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS,
   FLASH_LOOP_MARKET_DEFAULTS,
   FLASH_LOOP_MARKETS,
   getDefaultFlashLoopConfigForMarket,
@@ -36,6 +37,12 @@ import {
 } from '../../src/apyx/flash-loop-types.ts';
 import type {
   FlashLoopHistoryView,
+  FlashLoopLiveTestCloseLtvCheck,
+  FlashLoopLiveTestCloseTopUpCheck,
+  FlashLoopLiveTestCloseUnwindCheck,
+  FlashLoopLiveTestGuardCheck,
+  FlashLoopLiveTestOpenHedgeCheck,
+  FlashLoopLiveTestPreview,
   FlashLoopQuoteSnapshot,
   FlashLoopRouteCandidateView,
   FlashLoopSizingPlanView,
@@ -87,6 +94,7 @@ export {
   FLASH_LOOP_CONFIG_BOUNDS,
   FLASH_LOOP_CONTRACTS,
   FLASH_LOOP_DISCOUNT_LADDER_PRESETS,
+  FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS,
   FLASH_LOOP_MARKETS,
   getFlashLoopMarket,
   MORPHO_APY_USDC_LLTV_18,
@@ -105,6 +113,12 @@ export {
 };
 export type {
   FlashLoopHistoryView,
+  FlashLoopLiveTestCloseLtvCheck,
+  FlashLoopLiveTestCloseTopUpCheck,
+  FlashLoopLiveTestCloseUnwindCheck,
+  FlashLoopLiveTestGuardCheck,
+  FlashLoopLiveTestOpenHedgeCheck,
+  FlashLoopLiveTestPreview,
   FlashLoopQuoteSnapshot,
   FlashLoopRouteCandidateView,
   FlashLoopSizingPlanView,
@@ -681,6 +695,14 @@ export function formatLtvBps(raw: RawNumeric | number | null | undefined): strin
   const num = typeof raw === 'number' ? raw : Number(rawToBigInt(raw, -1n));
   if (!Number.isFinite(num) || num < 0) return '—';
   return `${(num / 100).toFixed(2)}%`;
+}
+
+/** 格式化循环贷本金/负债金额：小额试单（0 < |x| < 100）保留 2 位小数，大额保持整位展示。 */
+export function formatFlashLoopSmallAmount(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  const abs = Math.abs(value);
+  if (abs > 0 && abs < 100) return value.toFixed(2);
+  return value.toFixed(0);
 }
 
 // ---- 策略配置表单（1:1 对齐后端 FLASH_LOOP_CONFIG_BOUNDS） ----
@@ -2885,6 +2907,228 @@ export function flashLoopResetRevertsConfirmText(state: FlashLoopStateView): str
     state.haltReason ? `当前熔断原因：${state.haltReason}` : null,
     '',
     '重置前请确认已排查并消除造成链上回滚的根因（如路由滑点、Morpho 流动性、CR 预言机或 Gas 护栏），重置后系统仅清零计数与熔断标记，不会自动启动实盘。',
+  ].filter(Boolean).join('\n');
+}
+
+// ---- 主网小额实盘试单（开仓 / 平仓闭环）门禁与确认文案 ----
+
+export type FlashLoopLiveTestCloseMode = 'all' | 'ratio_25' | 'ratio_50' | 'position' | 'custom' | 'short_only';
+
+export function flashLoopLiveTestOpenBlocker(
+  state: FlashLoopStateView,
+  liveError: string | null,
+  equityUsdc: number,
+  routerPreference?: FlashLoopRouterPreference,
+): string | null {
+  if (liveError) return `状态刷新失败（${liveError}），请恢复连接后再试单`;
+  if (state.status === 'halted') return `循环贷处于熔断停机态（${state.haltReason ?? '未知原因'}），请先排查原因`;
+  if (state.autoResume && state.autoResume.state !== 'idle') return '循环贷正在等待重启自动恢复，请等待恢复完成或先取消自动恢复';
+  if (state.status === 'running' && state.mode === 'observe') {
+    return '当前正以观察模式自动运行，请先暂停或停止观察会话再执行主网实盘试单';
+  }
+  if (!state.wallet.configured || !state.wallet.vaultAddress) return '尚未绑定通用循环贷金库（MorphoLoopVault）';
+  if (state.wallet.lastError) return state.wallet.lastError;
+
+  const oc = state.wallet.onchain;
+  if (!oc) return '尚未读到循环贷金库主网链上状态';
+  if (oc.error) return `主网状态异常：${oc.error}`;
+  if (!oc.codeVerified) {
+    return oc.codeMissing
+      ? '金库地址未检测到已部署合约代码'
+      : '金库合约代码指纹与预期 expectedCodeHash 不一致';
+  }
+  if (oc.stateReadUnauthorized) return '金库拒绝当前 Operator 读取链上状态（可能已撤权或错绑）';
+  if (!oc.marketMatches) return '金库链上 Morpho 市场参数与预期不一致';
+  if (!oc.operatorMatches) return '金库链上 Operator 与本地热钱包地址不一致';
+  if (!oc.ownerSeparationOk) return '金库冷热分权核验失败（Owner / Operator / Vault 重合）';
+  if (!oc.vaultState || oc.vaultState.paused) return '金库当前已链上锁定（paused = true），须冷钱包 Owner 调 unpause()';
+  if (oc.vaultState.pendingOwner && !isZeroEthAddress(oc.vaultState.pendingOwner)) {
+    return '金库存在未完成的所有权移交（pendingOwner 非零），请先完成或取消';
+  }
+  const effectiveRouter = routerPreference ?? state.config.routerPreference;
+  const routeErr = routerWhitelistBlocker(effectiveRouter, oc);
+  if (routeErr) return routeErr;
+  if (!oc.positionState) return '尚未读到金库链上仓位状态';
+
+  const B = FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS;
+  const activeMarket = resolveActiveFlashLoopMarket(state);
+  const loanDecimals = oc.vaultState.loanDecimals ?? activeMarket.loanDecimals;
+  const loanSymbol = state.morpho.loanSymbol ?? activeMarket.loanSymbol;
+  if (!Number.isFinite(equityUsdc) || equityUsdc < B.min || equityUsdc > B.max) {
+    return `试单自有本金须介于 ${B.min} 与 ${B.max} ${loanSymbol} 之间`;
+  }
+  const minLoanRaw = BigInt(B.min) * (10n ** BigInt(Math.max(0, loanDecimals)));
+  const loanBalRaw = rawToBigInt(oc.positionState.loanBalance);
+  if (loanBalRaw < minLoanRaw) {
+    return `金库 ${loanSymbol} 余额（${formatRawToken(rawToString(oc.positionState.loanBalance), loanDecimals, 2)}）低于试单本金下限 ${B.min} ${loanSymbol}`;
+  }
+  const budgetRaw = rawToBigInt(oc.vaultState.remainingEquityBudget);
+  if (budgetRaw < minLoanRaw) {
+    return `金库链上剩余本金预算（${formatRawToken(rawToString(oc.vaultState.remainingEquityBudget), loanDecimals, 2)}）低于试单下限 ${B.min} ${loanSymbol}`;
+  }
+  const maxPerTxRaw = rawToBigInt(oc.vaultState.maxEquityPerTx);
+  if (maxPerTxRaw < minLoanRaw) {
+    return maxPerTxRaw === 0n
+      ? '金库链上护栏 maxEquityPerTx 为 0，已禁止开新仓，请由冷钱包调整 GuardConfig'
+      : `金库链上护栏 maxEquityPerTx（${formatRawToken(rawToString(oc.vaultState.maxEquityPerTx), loanDecimals, 2)}）低于试单下限 ${B.min} ${loanSymbol}`;
+  }
+  const minEthWei = BigInt(Math.round(state.config.minEthGas * 1e18));
+  if (rawToBigInt(oc.operatorEthWei) < minEthWei) {
+    return `Operator 热钱包 ETH 余额低于警戒下限 ${state.config.minEthGas} ETH`;
+  }
+  if (state.config.enableBinanceHedge && activeMarket.requiresStrcHedge) {
+    if (!state.binance.configured) return '已开启 Binance STRCUSDT 自动对冲，但尚未配置 Binance 执行账户';
+    if (state.binance.externalConflict) return state.binance.externalConflict;
+  }
+  return null;
+}
+
+export function flashLoopLiveTestCloseBlocker(
+  state: FlashLoopStateView,
+  liveError: string | null,
+  opts: {
+    closeMode: FlashLoopLiveTestCloseMode;
+    positionId?: string | null;
+    routerPreference?: FlashLoopRouterPreference;
+    customWithdrawApy?: string;
+    customRepayShares?: string;
+  },
+): string | null {
+  if (liveError) return `状态刷新失败（${liveError}），请恢复连接后再试单`;
+  if (!state.wallet.configured || !state.wallet.vaultAddress) return '尚未绑定通用循环贷金库（MorphoLoopVault）';
+  if (state.wallet.lastError) return state.wallet.lastError;
+
+  const activeLive = state.activePositions.filter(p => p.mode === 'live' && p.status !== 'closed');
+  if (opts.closeMode === 'short_only') {
+    if (!state.binance.configured) return '尚未配置 Binance 执行账户，无法平清 STRC 空单';
+    const target = opts.positionId
+      ? activeLive.find(p => p.id === opts.positionId) ?? null
+      : activeLive.find(p => computeRemainingShortQty(p.hedgeQty, p.unwoundHedgeQty) > 0) ?? null;
+    if (!target) return '当前无可平清的实盘 STRC 空单持仓';
+    if (target.status === 'hedging') return '该持仓正在执行 STRC 开空对冲，请待对冲落定后再平空单';
+    if (computeRemainingShortQty(target.hedgeQty, target.unwoundHedgeQty) <= 0) return '该持仓当前无剩余 STRC 净空单';
+    return null;
+  }
+
+  const oc = state.wallet.onchain;
+  if (!oc || !oc.vaultState || !oc.positionState) return '尚未读到循环贷金库主网链上仓位状态';
+  if (oc.error) return `主网状态异常：${oc.error}`;
+  if (oc.vaultState.paused) return '金库链上处于暂停态（paused = true），Operator 无法平仓，请改用冷钱包 ownerDeLoop';
+  if (!oc.vaultState.allowOperatorDeLoop) return '金库链上已关闭 allowOperatorDeLoop，请改用冷钱包 ownerDeLoop';
+  const routeErr = routerWhitelistBlocker(opts.routerPreference ?? 'auto', oc);
+  if (routeErr) return routeErr;
+
+  const onchainCol = rawToBigInt(oc.positionState.collateral);
+  const onchainShares = rawToBigInt(oc.positionState.borrowShares);
+  if (onchainCol <= 0n && activeLive.length === 0) return '当前无活跃实盘持仓或金库链上 apyUSD 抵押可平仓';
+
+  if (opts.closeMode === 'position') {
+    if (!opts.positionId) return '请先选择要平仓的实盘持仓';
+    const target = activeLive.find(p => p.id === opts.positionId) ?? null;
+    if (!target) return '所选实盘持仓不存在或已结清';
+    if (target.status === 'hedging') return '所选持仓正在执行 STRC 开空对冲，请待对冲落定后再手动平仓';
+  } else if (activeLive.some(p => p.status === 'hedging')) {
+    return '存在正在执行 STRC 开空对冲的实盘持仓，请待对冲落定后再手动平仓';
+  }
+
+  if (opts.closeMode === 'custom') {
+    const wStr = (opts.customWithdrawApy ?? '').trim();
+    const sStr = (opts.customRepayShares ?? '').trim();
+    if (!wStr) return '自定义平仓须输入大于 0 的撤回抵押数量（apyUSD）';
+    const wParsed = parseDecimalToScaledString(wStr, APYX_DECIMALS.apyUsd, '撤回抵押数量（apyUSD）', { minRaw: 1n });
+    if (!wParsed.ok) return wParsed.error;
+    if (!/^\d+$/.test(sStr)) return '自定义平仓须输入非负整数归还份额（repayShares）';
+    const wBig = BigInt(wParsed.value);
+    const sBig = BigInt(sStr);
+    if (onchainCol > 0n && wBig > onchainCol) return '撤回抵押数量超过金库当前链上 apyUSD 抵押总量';
+    if (sBig > onchainShares) return '归还份额超过金库当前链上 borrowShares 总量';
+  }
+
+  return null;
+}
+
+export function flashLoopLiveTestOpenConfirmText(
+  state: FlashLoopStateView,
+  equityUsdc: number,
+  routerPreference: FlashLoopRouterPreference,
+  preview: FlashLoopLiveTestPreview | null,
+): string {
+  const activeMarket = resolveActiveFlashLoopMarket(state);
+  const loanSymbol = state.morpho.loanSymbol ?? activeMarket.loanSymbol;
+  const loanDecimals = state.wallet.onchain?.vaultState?.loanDecimals ?? activeMarket.loanDecimals;
+  const useHedge = state.config.enableBinanceHedge && activeMarket.requiresStrcHedge;
+  const guardLine = preview?.guardCheck?.message
+    ? `金库买价护栏：${preview.guardCheck.message}`
+    : (state.wallet.onchain?.vaultState
+      ? `金库 maxBuyPrice：${format1e8(state.wallet.onchain.vaultState.maxBuyPrice)} ${loanSymbol}/apyUSD`
+      : null);
+  const sizingLine = preview?.sizing
+    ? `预检规模：本金 ${formatRawToken(preview.sizing.equityUsdc6, loanDecimals, 2)} ${loanSymbol} + 闪电贷 ${formatRawToken(preview.sizing.flashAmountUsdc6, loanDecimals, 2)} ${loanSymbol} · LTV ${formatLtvBps(preview.sizing.effectiveOracleLtvBps)} · 预期 HF ${preview.sizing.projectedHf !== null ? preview.sizing.projectedHf.toFixed(3) : '—'}`
+    : null;
+  const hedgeLine = useHedge
+    ? `Binance 对冲：账户 ${state.binance.account ?? '—'} · ${state.binance.symbol}${preview?.hedgeCheck?.expectedQty ? ` · 预计开空 ${preview.hedgeCheck.expectedQty}（名义 ~$${preview.hedgeCheck.expectedNotionalUsd ?? '—'}）` : ''}`
+    : 'Binance 对冲：未启用（纯链上循环贷敞口）';
+  const stoppedWarn = state.status !== 'running'
+    ? '⚠️ 提示：本次试单不会启动自动插针监控，也不会改变当前运行态；停止态下健康因子 Keeper 仅发送告警不自动平仓，建议验证后通过平仓试单结清，并在启动自动实盘前关闭测试仓位。'
+    : '⚠️ 提示：当前正处于实盘运行态，本次将立即执行 1 笔小额主网实盘试单。';
+
+  return [
+    '确认在以太坊主网执行 1 笔小额实盘开仓试单（executeFlashLoop）？',
+    `当前运行态：${FLASH_LOOP_STATUS_LABELS[state.status]}（${state.mode === 'live' ? '实盘' : '观察'}，试单不会改动运行态或模式）`,
+    `循环贷金库：${state.wallet.vaultAddress ?? '—'}（代码指纹 ${shortHex(state.wallet.expectedCodeHash, 10, 6)}）`,
+    `市场与本金：${activeMarket.label} · 投入自有本金 ${formatFlashLoopSmallAmount(equityUsdc)} ${loanSymbol}`,
+    `执行路由：${FLASH_LOOP_ROUTER_LABELS[routerPreference]}${preview?.quote?.selected ? `（预检最优：${FLASH_LOOP_ROUTER_SHORT[preview.quote.selected.routerMode]}）` : ''} · 通道：${state.config.submitMode}`,
+    sizingLine,
+    guardLine,
+    hedgeLine,
+    stoppedWarn,
+  ].filter(Boolean).join('\n');
+}
+
+export function flashLoopLiveTestCloseConfirmText(
+  state: FlashLoopStateView,
+  opts: {
+    closeMode: FlashLoopLiveTestCloseMode;
+    positionId?: string | null;
+    routerPreference: FlashLoopRouterPreference;
+    withdrawApyRaw?: string | null;
+    repayShares?: string | null;
+    preview: FlashLoopLiveTestPreview | null;
+  },
+): string {
+  const activeMarket = resolveActiveFlashLoopMarket(state);
+  const loanSymbol = state.morpho.loanSymbol ?? activeMarket.loanSymbol;
+  const modeTitleMap: Record<FlashLoopLiveTestCloseMode, string> = {
+    all: '全部平仓（清零抵押与债务）',
+    ratio_25: '按比例部分平仓（25% 撤押）',
+    ratio_50: '按比例部分平仓（50% 撤押）',
+    position: `指定单仓平仓（${opts.positionId ? shortHex(opts.positionId, 8, 4) : '—'}）`,
+    custom: '自定义撤押与还债份额平仓',
+    short_only: '仅平清 Binance STRCUSDT 空单（不发链上平仓）',
+  };
+  if (opts.closeMode === 'short_only') {
+    return [
+      `确认执行主网实盘平仓试单：${modeTitleMap.short_only}？`,
+      `目标仓位：${opts.positionId ? shortHex(opts.positionId, 8, 4) : '自动匹配唯一活跃仓位'}`,
+      `Binance 账户：${state.binance.account ?? '—'} · 预计平空 ${opts.preview?.unwindCheck?.estimatedUnwindQty ?? '—'} ${state.binance.symbol}`,
+      '仅平清 Binance 空单，不会归还链上 Morpho 借款；若链上仍有未结抵押/负债，持仓将转入待人工核对。',
+    ].join('\n');
+  }
+  const wRaw = opts.withdrawApyRaw ?? opts.preview?.resolvedWithdrawApyRaw ?? null;
+  const sRaw = opts.repayShares ?? opts.preview?.resolvedRepayShares ?? null;
+  return [
+    `确认在以太坊主网执行实盘平仓试单（executeDeLoop）：${modeTitleMap[opts.closeMode]}？`,
+    `循环贷金库：${state.wallet.vaultAddress ?? '—'} · 市场：${activeMarket.label}`,
+    `平仓路由：${FLASH_LOOP_ROUTER_LABELS[opts.routerPreference]}${opts.preview?.quote?.selected ? `（预检最优：${FLASH_LOOP_ROUTER_SHORT[opts.preview.quote.selected.routerMode]}）` : ''}`,
+    wRaw ? `计划撤押：${formatRawToken(wRaw, 18, 4)} apyUSD · 归还份额：${sRaw ?? '按合约全额/自动计算'}` : null,
+    opts.preview?.guardCheck?.message ? `金库卖价护栏：${opts.preview.guardCheck.message}` : null,
+    opts.preview?.topUpCheck?.message ? `还债补足评估：${opts.preview.topUpCheck.message}` : null,
+    opts.preview?.ltvCheck?.message ? `平仓后 LTV：${opts.preview.ltvCheck.message}` : null,
+    opts.preview?.unwindCheck?.applicable
+      ? `STRC 空单联动：当前净空 ${opts.preview.unwindCheck.currentNetShort} · 预计平空 ${opts.preview.unwindCheck.estimatedUnwindQty} · 残余 ${opts.preview.unwindCheck.remainingShortAfterClose}`
+      : null,
+    opts.preview?.unwindCheck?.warning ? `⚠️ ${opts.preview.unwindCheck.warning}` : null,
+    `采用 Morpho onMorphoRepay 零闪电贷平仓，换回 ${loanSymbol} 并自动结清/按比例联动空单。`,
   ].filter(Boolean).join('\n');
 }
 

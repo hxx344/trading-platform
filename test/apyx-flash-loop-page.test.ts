@@ -69,6 +69,7 @@ import {
   evaluateOwnerDeLoopOracleFloor,
   FLASH_LOOP_DISCOUNT_LADDER_PRESETS,
   FLASH_LOOP_GUARD_UI_BOUNDS,
+  FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS,
   recommendFlashLoopGuardDraft,
   FLASH_LOOP_OWNER_ACTIONS,
   flashLoopAdvancedDraftError,
@@ -79,11 +80,17 @@ import {
   flashLoopGuardSummary,
   flashLoopLiveStartBlocker,
   flashLoopLiveStartConfirmText,
+  flashLoopLiveTestCloseBlocker,
+  flashLoopLiveTestCloseConfirmText,
+  flashLoopLiveTestOpenBlocker,
+  flashLoopLiveTestOpenConfirmText,
   flashLoopManualTriggerConfirmText,
   flashLoopReadyChecklist,
   flashLoopResetRevertsConfirmText,
   formatFlashLoopCalldataJson,
+  formatFlashLoopSmallAmount,
   formatHealthFactor1e4,
+  type FlashLoopLiveTestPreview,
   guardDraftFromFlashLoopSerialized,
   hasFlashLoopLiveToClose,
   morphoOraclePriceToNumber,
@@ -894,11 +901,11 @@ test('实盘启动预检、3 步清单、二次确认文案、UnlockReceipt 3–
     assert.equal(tsxRaw.includes('ApyxCowVault'), false, `${rel} 严禁残留旧合约名 ApyxCowVault`);
   }
 
-  // DomainTradeRecovery 登记全部 9 项 fl-* 编号写操作（含 fl-reset-reverts，已移除 fl-vault-deploy）
+  // DomainTradeRecovery 登记全部 10 项 fl-* 编号写操作（含 fl-live-test-open 与 fl-reset-reverts，已移除 fl-vault-deploy）
   const recoveryRaw = readFileSync(join(process.cwd(), 'web/src/DomainTradeRecovery.tsx'), 'utf8');
   for (const op of [
     'fl-config', 'fl-start', 'fl-pause', 'fl-stop', 'fl-trigger',
-    'fl-deloop', 'fl-emergency-pause', 'fl-dismiss', 'fl-reset-reverts',
+    'fl-live-test-open', 'fl-deloop', 'fl-emergency-pause', 'fl-dismiss', 'fl-reset-reverts',
   ]) {
     assert.ok(recoveryRaw.includes(`'${op}'`), `DomainTradeRecovery 应登记 ${op}`);
   }
@@ -3662,4 +3669,407 @@ test('动态折价阶梯入场前端 1:1 校验、推荐预设、杠杆预演、
       /不支持 withdrawCollateral='max'/,
     );
   }
+});
+
+test('主网实盘开平仓试单表单门禁、小额格式化与确认文案（stopped+observe / 小额余额 / 18d apxUSD / 平仓模式）', () => {
+  assert.equal(FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS.min, 5);
+  assert.equal(FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS.max, 1_000);
+
+  // 1) formatFlashLoopSmallAmount：小额保留 2 位小数，大额和 0 保持整位，非法值返回 —
+  assert.equal(formatFlashLoopSmallAmount(0), '0');
+  assert.equal(formatFlashLoopSmallAmount(5), '5.00');
+  assert.equal(formatFlashLoopSmallAmount(25.5), '25.50');
+  assert.equal(formatFlashLoopSmallAmount(99.99), '99.99');
+  assert.equal(formatFlashLoopSmallAmount(100), '100');
+  assert.equal(formatFlashLoopSmallAmount(2_000), '2000');
+  assert.equal(formatFlashLoopSmallAmount(-12.3), '-12.30');
+  assert.equal(formatFlashLoopSmallAmount(null), '—');
+  assert.equal(formatFlashLoopSmallAmount(Number.NaN), '—');
+
+  // 2) flashLoopLiveTestOpenBlocker：冷启动 stopped + observe，金库仅 20 USDC（< 100 但 >= 5）亦允许 20 USDC 试单
+  const smallBalBase = makeReadyState();
+  const smallBalState: FlashLoopStateView = {
+    ...smallBalBase,
+    status: 'stopped',
+    mode: 'observe',
+    sessionId: null,
+    wallet: {
+      ...smallBalBase.wallet,
+      onchain: {
+        ...smallBalBase.wallet.onchain!,
+        vaultState: {
+          ...smallBalBase.wallet.onchain!.vaultState!,
+          maxEquityPerTx: '50000000', // 50 USDC
+          remainingEquityBudget: '20000000', // 20 USDC
+        },
+        positionState: {
+          ...smallBalBase.wallet.onchain!.positionState!,
+          loanBalance: '20000000', // 20 USDC (< 100 正式阈值，但 >= 5 试单下限)
+        },
+      },
+    },
+  };
+  assert.equal(flashLoopLiveTestOpenBlocker(smallBalState, null, 20, 'auto'), null);
+
+  // 金额超界拦截
+  assert.match(flashLoopLiveTestOpenBlocker(smallBalState, null, 4.99, 'auto') ?? '', /5 与 1000/);
+  assert.match(flashLoopLiveTestOpenBlocker(smallBalState, null, 1_001, 'auto') ?? '', /5 与 1000/);
+  assert.match(flashLoopLiveTestOpenBlocker(smallBalState, '网络断开', 25, 'auto') ?? '', /状态刷新失败/);
+
+  // 运行态边界：running + observe / halted / autoResume 非 idle 均阻断；paused + live 与 running + live 放行
+  assert.match(
+    flashLoopLiveTestOpenBlocker({ ...smallBalState, status: 'running', mode: 'observe' }, null, 20, 'auto') ?? '',
+    /观察模式自动运行/,
+  );
+  assert.match(
+    flashLoopLiveTestOpenBlocker({ ...smallBalState, status: 'halted', haltReason: '连续回滚' }, null, 20, 'auto') ?? '',
+    /熔断停机态/,
+  );
+  assert.match(
+    flashLoopLiveTestOpenBlocker({
+      ...smallBalState,
+      autoResume: {
+        state: 'pending',
+        targetStatus: 'running',
+        targetMode: 'live',
+        message: '等待自动恢复',
+        at: 1_800_005_000,
+        attempts: 1,
+        lastError: null,
+      },
+    }, null, 20, 'auto') ?? '',
+    /等待重启自动恢复/,
+  );
+  assert.equal(flashLoopLiveTestOpenBlocker({ ...smallBalState, status: 'paused', mode: 'live' }, null, 20, 'auto'), null);
+  assert.equal(flashLoopLiveTestOpenBlocker({ ...smallBalState, status: 'running', mode: 'live' }, null, 20, 'auto'), null);
+
+  // 链上护栏与对冲门禁：paused / maxEquityPerTx < 5 / 未配 Binance（USDC 市场拦截，18d apxUSD 市场无须 Binance 放行）
+  assert.match(
+    flashLoopLiveTestOpenBlocker({
+      ...smallBalState,
+      wallet: {
+        ...smallBalState.wallet,
+        onchain: {
+          ...smallBalState.wallet.onchain!,
+          vaultState: { ...smallBalState.wallet.onchain!.vaultState!, paused: true },
+        },
+      },
+    }, null, 20, 'auto') ?? '',
+    /paused = true/,
+  );
+  assert.match(
+    flashLoopLiveTestOpenBlocker({
+      ...smallBalState,
+      wallet: {
+        ...smallBalState.wallet,
+        onchain: {
+          ...smallBalState.wallet.onchain!,
+          vaultState: { ...smallBalState.wallet.onchain!.vaultState!, maxEquityPerTx: '4000000' },
+        },
+      },
+    }, null, 20, 'auto') ?? '',
+    /maxEquityPerTx/,
+  );
+  assert.match(
+    flashLoopLiveTestOpenBlocker({
+      ...smallBalState,
+      binance: { ...smallBalState.binance, configured: false, account: null },
+    }, null, 20, 'auto') ?? '',
+    /未配置 Binance/,
+  );
+  const apxMarketState: FlashLoopStateView = {
+    ...smallBalState,
+    config: { ...smallBalState.config, marketKey: 'apyusd-apxusd', enableBinanceHedge: false },
+    binance: { ...smallBalState.binance, configured: false, account: null },
+    morpho: { ...smallBalState.morpho, marketKey: 'apyusd-apxusd', loanSymbol: 'apxUSD', requiresStrcHedge: false },
+    wallet: {
+      ...smallBalState.wallet,
+      marketId: FLASH_LOOP_CONTRACTS.morphoApyApxMarketId.toLowerCase(),
+      onchain: {
+        ...smallBalState.wallet.onchain!,
+        vaultState: {
+          ...smallBalState.wallet.onchain!.vaultState!,
+          marketId: FLASH_LOOP_CONTRACTS.morphoApyApxMarketId.toLowerCase(),
+          loanToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
+          loanDecimals: 18,
+          maxEquityPerTx: (100n * 10n ** 18n).toString(),
+          remainingEquityBudget: (50n * 10n ** 18n).toString(),
+        },
+        positionState: {
+          ...smallBalState.wallet.onchain!.positionState!,
+          loanBalance: (20n * 10n ** 18n).toString(),
+        },
+      },
+    },
+  };
+  assert.equal(flashLoopLiveTestOpenBlocker(apxMarketState, null, 5, 'auto'), null);
+
+  // 3) flashLoopLiveTestCloseBlocker：覆盖全平 / 比例 / 单仓 / 自定义 / 仅平空单及异常拦截
+  const pos1: FlashLoopStateView['activePositions'][number] = {
+    id: 'pos-live-1',
+    mode: 'live',
+    status: 'hedged',
+    vaultAddress: VAULT_ADDR,
+    equityUsdc: 25,
+    debtUsdc: 75,
+    collateralApy: 80,
+    equityUsdcRaw: '25000000',
+    debtUsdcRaw: '75000000',
+    collateralApyRaw: (80n * 10n ** 18n).toString(),
+    borrowSharesRaw: '75000000000000',
+    closedCollateralApyRaw: '0',
+    repaidDebtUsdcRaw: '0',
+    entryPriceUsdc: 1.25,
+    entryAnchorCr: 0.875,
+    entryVaultRate: 1.4696,
+    entryVaultRate18: '1469600000000000000',
+    routerUsed: 'paraswap',
+    openTxHash: '0x' + 'aa'.repeat(32),
+    closeTxHash: null,
+    hedgeSymbol: 'STRCUSDT',
+    hedgeRatio: 0.8,
+    targetHedgeQty: '0.25',
+    hedgeQty: '0.25',
+    unwoundHedgeQty: '0',
+    hedgeAvgPrice: '100',
+    unwindAvgPrice: null,
+    hedgeFeeUsdc: 0.05,
+    realizedPnlUsdc: null,
+    attentionReason: null,
+    binanceAccountKey: 'binance:mainnet:bn-main-1:standard',
+    marketKey: 'apyusd-usdc',
+    marketId: MARKET_ID,
+    createdAt: 1_800_000_000_000,
+    updatedAt: 1_800_000_000_000,
+    closedAt: null,
+  };
+  const closeState: FlashLoopStateView = {
+    ...smallBalState,
+    wallet: {
+      ...smallBalState.wallet,
+      onchain: {
+        ...smallBalState.wallet.onchain!,
+        positionState: {
+          ...smallBalState.wallet.onchain!.positionState!,
+          collateral: (80n * 10n ** 18n).toString(),
+          borrowShares: '75000000000000',
+          debt: '75000000',
+        },
+      },
+    },
+    activePositions: [pos1],
+  };
+  assert.equal(flashLoopLiveTestCloseBlocker(closeState, null, { closeMode: 'all', routerPreference: 'auto' }), null);
+  assert.equal(flashLoopLiveTestCloseBlocker(closeState, null, { closeMode: 'ratio_25', routerPreference: 'pendle' }), null);
+  assert.equal(flashLoopLiveTestCloseBlocker(closeState, null, { closeMode: 'ratio_50', routerPreference: 'paraswap' }), null);
+  assert.equal(flashLoopLiveTestCloseBlocker(closeState, null, { closeMode: 'position', positionId: 'pos-live-1', routerPreference: 'auto' }), null);
+  assert.equal(flashLoopLiveTestCloseBlocker(closeState, null, {
+    closeMode: 'custom',
+    customWithdrawApy: '40',
+    customRepayShares: '37500000000000',
+    routerPreference: 'auto',
+  }), null);
+  assert.equal(flashLoopLiveTestCloseBlocker(closeState, null, { closeMode: 'short_only', positionId: 'pos-live-1' }), null);
+
+  // 平仓异常门禁
+  assert.match(
+    flashLoopLiveTestCloseBlocker({
+      ...closeState,
+      wallet: {
+        ...closeState.wallet,
+        onchain: {
+          ...closeState.wallet.onchain!,
+          vaultState: { ...closeState.wallet.onchain!.vaultState!, allowOperatorDeLoop: false },
+        },
+      },
+    }, null, { closeMode: 'all' }) ?? '',
+    /allowOperatorDeLoop/,
+  );
+  assert.match(
+    flashLoopLiveTestCloseBlocker({
+      ...closeState,
+      activePositions: [{ ...pos1, status: 'hedging' }],
+    }, null, { closeMode: 'all' }) ?? '',
+    /正在执行 STRC 开空对冲/,
+  );
+  assert.match(
+    flashLoopLiveTestCloseBlocker(closeState, null, {
+      closeMode: 'custom',
+      customWithdrawApy: '90',
+      customRepayShares: '1000',
+    }) ?? '',
+    /超过金库当前链上 apyUSD 抵押总量/,
+  );
+  assert.match(
+    flashLoopLiveTestCloseBlocker(closeState, null, {
+      closeMode: 'custom',
+      customWithdrawApy: '10',
+      customRepayShares: '99999999999999',
+    }) ?? '',
+    /超过金库当前链上 borrowShares 总量/,
+  );
+  assert.match(
+    flashLoopLiveTestCloseBlocker({
+      ...closeState,
+      activePositions: [{ ...pos1, hedgeQty: '0.25', unwoundHedgeQty: '0.25' }],
+    }, null, { closeMode: 'short_only', positionId: 'pos-live-1' }) ?? '',
+    /无剩余 STRC 净空单/,
+  );
+
+  // 4) 确认文案包含金库、停止态 Keeper 提示、护栏与空单联动关键信息
+  const openPreviewMock: FlashLoopLiveTestPreview = {
+    ok: true,
+    direction: 'open',
+    marketKey: 'apyusd-usdc',
+    loanSymbol: 'USDC',
+    loanDecimals: 6,
+    routerPreference: 'auto',
+    vaultAddress: VAULT_ADDR,
+    vaultLoanBalanceRaw: '20000000',
+    remainingEquityBudgetRaw: '20000000',
+    maxEquityPerTxRaw: '50000000',
+    vaultCollateralRaw: '0',
+    vaultDebtRaw: '0',
+    vaultBorrowSharesRaw: '0',
+    allowOperatorDeLoop: true,
+    vaultPaused: false,
+    equityUsdc: 25,
+    effectiveEquityRaw: '25000000',
+    sizing: {
+      ok: true,
+      reason: null,
+      equityUsdc6: '25000000',
+      flashAmountUsdc6: '75000000',
+      totalUsdc6: '100000000',
+      estimatedApyOut18: (80n * 10n ** 18n).toString(),
+      effectiveOracleLtvBps: 7500,
+      targetOracleLtvCapBps: 7500,
+      projectedDebtUsdc6: '75000000',
+      projectedHf: 1.147,
+      cappedBy: 'none',
+    },
+    guardCheck: {
+      ok: true,
+      worstPrice1e8: '125000000',
+      expectedPrice1e8: '124500000',
+      limitPrice1e8: '126000000',
+      limitKind: 'maxBuyPrice',
+      code: null,
+      message: '最坏买价 1.250000 <= 金库 maxBuyPrice 1.260000',
+    },
+    hedgeCheck: {
+      enabled: true,
+      configured: true,
+      accountId: 'bn-main-1',
+      ok: true,
+      expectedQty: '0.25',
+      expectedNotionalUsd: 25,
+      minQty: '0.01',
+      minNotionalUsd: 6.25,
+      minRequiredEquityUsdc: 10,
+      marginOk: true,
+      marginReason: null,
+      l205Ok: true,
+      l205Reason: null,
+      reason: null,
+    },
+    quote: null,
+    blockers: [],
+    warnings: [],
+    quotedAt: 1_800_000_000_000,
+  };
+  const openTxt = flashLoopLiveTestOpenConfirmText(smallBalState, 25, 'auto', openPreviewMock);
+  assert.match(openTxt, new RegExp(VAULT_ADDR));
+  assert.match(openTxt, /25\.00 USDC/);
+  assert.match(openTxt, /停止态下健康因子 Keeper 仅发送告警不自动平仓/);
+  assert.match(openTxt, /maxBuyPrice/);
+  assert.match(openTxt, /预计开空 0\.25/);
+
+  const closePreviewMock: FlashLoopLiveTestPreview = {
+    ok: true,
+    direction: 'close',
+    marketKey: 'apyusd-usdc',
+    loanSymbol: 'USDC',
+    loanDecimals: 6,
+    routerPreference: 'pendle',
+    vaultAddress: VAULT_ADDR,
+    vaultLoanBalanceRaw: '20000000',
+    remainingEquityBudgetRaw: '20000000',
+    maxEquityPerTxRaw: '50000000',
+    vaultCollateralRaw: (80n * 10n ** 18n).toString(),
+    vaultDebtRaw: '75000000',
+    vaultBorrowSharesRaw: '75000000000000',
+    allowOperatorDeLoop: true,
+    vaultPaused: false,
+    closeAll: false,
+    positionId: 'pos-live-1',
+    closeRatioPct: 50,
+    forceCloseShortOnly: false,
+    targetPositionIds: ['pos-live-1'],
+    resolvedWithdrawApyRaw: (40n * 10n ** 18n).toString(),
+    resolvedRepayShares: '37500000000000',
+    guardCheck: {
+      ok: true,
+      worstPrice1e8: '129000000',
+      expectedPrice1e8: '129500000',
+      limitPrice1e8: '128000000',
+      limitKind: 'minSellPrice',
+      code: null,
+      message: '最坏卖价 1.290000 >= 金库 minSellPrice 1.280000',
+    },
+    ltvCheck: {
+      ok: true,
+      isPartialClose: true,
+      beforeLtvBps: 7500,
+      afterLtvBps: 7200,
+      vaultMaxLtvBps: 7600,
+      strictlyReduced: true,
+      code: null,
+      message: '平仓后预计 LTV 72.00%（上限 76.00%）',
+    },
+    topUpCheck: {
+      ok: true,
+      estimatedRepayAssetsRaw: '37500000',
+      expectedSwapOutRaw: '51800000',
+      minSwapOutRaw: '51600000',
+      topUpNeededAtExpectedRaw: '0',
+      topUpNeededAtMinRaw: '0',
+      topUpBudgetRaw: '20000000',
+      code: null,
+      message: '卖出所得足以覆盖全部还债，无需额外补足',
+    },
+    unwindCheck: {
+      applicable: true,
+      forceCloseShortOnly: false,
+      binanceConfigured: true,
+      accountId: 'bn-main-1',
+      accountIssue: null,
+      currentNetShort: '0.25',
+      estimatedUnwindQty: '0.12',
+      remainingShortAfterClose: '0.13',
+      partialRemainderBelowMinQty: false,
+      warning: null,
+    },
+    quote: null,
+    blockers: [],
+    warnings: [],
+    quotedAt: 1_800_000_000_000,
+  };
+  const closeTxt = flashLoopLiveTestCloseConfirmText(closeState, {
+    closeMode: 'ratio_50',
+    positionId: 'pos-live-1',
+    routerPreference: 'pendle',
+    preview: closePreviewMock,
+  });
+  assert.match(closeTxt, /50% 撤押/);
+  assert.match(closeTxt, /minSellPrice/);
+  assert.match(closeTxt, /预计平空 0\.12/);
+  const shortOnlyTxt = flashLoopLiveTestCloseConfirmText(closeState, {
+    closeMode: 'short_only',
+    positionId: 'pos-live-1',
+    routerPreference: 'auto',
+    preview: closePreviewMock,
+  });
+  assert.match(shortOnlyTxt, /仅平清 Binance STRCUSDT 空单/);
+  assert.match(shortOnlyTxt, /不会归还链上 Morpho 借款/);
 });

@@ -51,13 +51,16 @@ import {
 } from '../src/apyx/flash-loop-wallet.ts';
 import {
   computeApyUsdHedgeQty,
+  computeBuyPrice1e8,
   computeLadderRungMaxDebtRaw,
   computeRealAnchorLtvCapBps,
+  computeSellPrice1e8,
   DEFAULT_FLASH_LOOP_BUILDERS,
   DEFAULT_FLASH_LOOP_CONFIG,
   findFlashLoopMarketById,
   FLASH_LOOP_CONTRACTS,
   FLASH_LOOP_DISCOUNT_LADDER_PRESETS,
+  FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS,
   getDefaultFlashLoopConfigForMarket,
   getFlashLoopMarket,
   parsePersistedFlashLoopConfig,
@@ -5627,4 +5630,48 @@ test('Wave 4 结构拆分守护：门面行数、零 as unknown as、零循环�
   assert.equal(typeof execMod.ApyxExecEngine, 'function');
   assert.equal(typeof execMod.computeBuyLadderBudget, 'function');
   assert.equal(typeof execMod.formatRawUnits, 'function');
+});
+
+test('主网小额实盘试单价格护栏换算：computeBuyPrice1e8 向上取整与 computeSellPrice1e8 向下取整（6d USDC / 18d apxUSD）', () => {
+  assert.equal(FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS.min, 5);
+  assert.equal(FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS.max, 1_000);
+
+  // 零抵押、负值或非法小数位返回 null；零借款/零换回返回 0n（卖价 0n 严格低于任意正 minSellPrice）
+  assert.equal(computeBuyPrice1e8(0n, 10n ** 18n, 6), 0n);
+  assert.equal(computeBuyPrice1e8(1_000_000n, 0n, 6), null);
+  assert.equal(computeBuyPrice1e8(-1n, 10n ** 18n, 6), null);
+  assert.equal(computeBuyPrice1e8(1_000_000n, 10n ** 18n, 27), null);
+  assert.equal(computeSellPrice1e8(0n, 10n ** 18n, 6), 0n);
+  assert.equal(computeSellPrice1e8(1_000_000n, 0n, 6), null);
+  assert.equal(computeSellPrice1e8(-1n, 10n ** 18n, 6), null);
+
+  // 6d USDC：精确整除 $1.25 / apyUSD
+  assert.equal(computeBuyPrice1e8(1_250_000n, 10n ** 18n, 6), 125_000_000n);
+  assert.equal(computeSellPrice1e8(1_250_000n, 10n ** 18n, 6), 125_000_000n);
+
+  // 6d USDC：非整除场景——买价向上取整（宁严勿宽，与合约 loan * 1e20 <= col * maxBuyPrice 严格等价）
+  const col6 = 3n * 10n ** 18n;
+  const loan6 = 4_000_000n; // 4/3 = 1.3333333333...
+  const buy6 = computeBuyPrice1e8(loan6, col6, 6)!;
+  assert.equal(buy6, 133_333_334n);
+  assert.equal(loan6 * 10n ** 20n <= col6 * buy6, true);
+  assert.equal(loan6 * 10n ** 20n <= col6 * (buy6 - 1n), false);
+
+  // 6d USDC：卖价向下取整（宁严勿宽，与合约 loanOut * 1e20 >= withdraw * minSellPrice 严格等价）
+  const sell6 = computeSellPrice1e8(loan6, col6, 6)!;
+  assert.equal(sell6, 133_333_333n);
+  assert.equal(loan6 * 10n ** 20n >= col6 * sell6, true);
+  assert.equal(loan6 * 10n ** 20n >= col6 * (sell6 + 1n), false);
+
+  // 18d apxUSD：scale = 10^(26 - 18) = 10^8
+  const col18 = 3n * 10n ** 18n;
+  const loan18 = 4n * 10n ** 18n;
+  const buy18 = computeBuyPrice1e8(loan18, col18, 18)!;
+  const sell18 = computeSellPrice1e8(loan18, col18, 18)!;
+  assert.equal(buy18, 133_333_334n);
+  assert.equal(sell18, 133_333_333n);
+  assert.equal(loan18 * 10n ** 8n <= col18 * buy18, true);
+  assert.equal(loan18 * 10n ** 8n <= col18 * (buy18 - 1n), false);
+  assert.equal(loan18 * 10n ** 8n >= col18 * sell18, true);
+  assert.equal(loan18 * 10n ** 8n >= col18 * (sell18 + 1n), false);
 });

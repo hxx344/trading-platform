@@ -96,7 +96,7 @@ export function apyxTradeRequests(
     operations: [
       'config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve',
       'vault-emergency-pause', 'vault-invalidate', 'kyber-cancel-orders', 'kyber-advance-nonce',
-      'fl-config', 'fl-start', 'fl-pause', 'fl-stop', 'fl-trigger', 'fl-deloop', 'fl-dismiss',
+      'fl-config', 'fl-start', 'fl-pause', 'fl-stop', 'fl-trigger', 'fl-live-test-open', 'fl-deloop', 'fl-dismiss',
       'fl-emergency-pause', 'fl-reset-reverts',
     ],
     writePaths: [
@@ -117,6 +117,7 @@ export function apyxTradeRequests(
       `${FL_BASE}/pause`,
       `${FL_BASE}/stop`,
       `${FL_BASE}/trigger`,
+      `${FL_BASE}/live-test/open`,
       `${FL_BASE}/deloop`,
       `${FL_BASE}/vault/emergency-pause`,
       `${FL_BASE}/reset-reverts`,
@@ -595,6 +596,30 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           confirmWallet: body.confirmWallet,
           routerPreference: body.routerPreference,
           equityUsdc: body.equityUsdc,
+        }, sessionId));
+      }, 45_000),
+      flRoute('POST', `${FL_BASE}/live-test/preview`, async (fl, request) => {
+        const body = exactKeys(
+          await request.readJson(),
+          ['direction'],
+          ['equityUsdc', 'routerPreference', 'positionId', 'closeAll', 'closeRatioPct', 'repayShares', 'withdrawApy', 'withdrawApyRaw', 'forceCloseShortOnly'],
+        );
+        return ok(await fl.liveTestPreview(body, request.signal));
+      }, 20_000),
+      flRoute('POST', `${FL_BASE}/live-test/open`, async (fl, request, sessionId) => {
+        const body = exactKeys(
+          await request.readJson(),
+          ['requestId', 'expectedRevision', 'confirmWallet', 'equityUsdc'],
+          ['routerPreference', 'confirmBinanceAccount', 'expectedSessionId'],
+        );
+        return ok(await fl.liveTestOpen({
+          requestId: requireRequestId(body.requestId),
+          expectedRevision: body.expectedRevision,
+          expectedSessionId: body.expectedSessionId,
+          confirmWallet: body.confirmWallet,
+          confirmBinanceAccount: body.confirmBinanceAccount,
+          equityUsdc: body.equityUsdc,
+          routerPreference: body.routerPreference,
         }, sessionId));
       }, 45_000),
       flRoute('POST', `${FL_BASE}/deloop`, async (fl, request, sessionId) => {

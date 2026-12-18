@@ -41,6 +41,7 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/apyx/exec/start',
   '/api/apyx/flash-loop/start',
   '/api/apyx/flash-loop/trigger',
+  '/api/apyx/flash-loop/live-test/open',
   '/api/mev/live/start',
   '/api/crossex/start',
   '/api/exdiv-arb/open',

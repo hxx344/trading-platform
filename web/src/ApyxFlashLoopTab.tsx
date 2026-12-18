@@ -58,6 +58,7 @@ import {
   DEFAULT_FLASH_LOOP_BUILDERS,
   etherscanTxUrl,
   FLASH_LOOP_CONTRACTS,
+  FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS,
   FLASH_LOOP_MARKET_LABELS,
   FLASH_LOOP_POS_STATUS_LABELS,
   FLASH_LOOP_POS_STATUS_TONES,
@@ -79,9 +80,15 @@ import {
   flashLoopEmergencyPauseConfirmText,
   flashLoopLiveStartBlocker,
   flashLoopLiveStartConfirmText,
+  flashLoopLiveTestCloseBlocker,
+  flashLoopLiveTestCloseConfirmText,
+  flashLoopLiveTestOpenBlocker,
+  flashLoopLiveTestOpenConfirmText,
   flashLoopManualTriggerConfirmText,
   flashLoopResetRevertsConfirmText,
+  format1e8,
   formatBuilderHosts,
+  formatFlashLoopSmallAmount,
   formatHealthFactor1e4,
   formatLtvBps,
   formatRawToken,
@@ -97,6 +104,8 @@ import {
   validateFlashLoopConfigDraft,
   type FlashLoopConfigDraft,
   type FlashLoopHistoryView,
+  type FlashLoopLiveTestCloseMode,
+  type FlashLoopLiveTestPreview,
   type FlashLoopMarketKey,
   type FlashLoopMode,
   type FlashLoopQuoteSnapshot,
@@ -184,6 +193,26 @@ export function ApyxFlashLoopTab({
   const [manualEquityUsdc, setManualEquityUsdc] = useState(() => String(state.config.equityPerTradeUsdc));
   const [manualRouterPref, setManualRouterPref] = useState<FlashLoopRouterPreference>(state.config.routerPreference);
 
+  // 主网实盘试单（开仓 / 平仓闭环）
+  const liveTestCardRef = useRef<HTMLElement | null>(null);
+  const [liveTestTab, setLiveTestTab] = useState<'open' | 'close'>('open');
+  const [liveTestOpenEquity, setLiveTestOpenEquity] = useState('25');
+  const [liveTestOpenRouter, setLiveTestOpenRouter] = useState<FlashLoopRouterPreference>(state.config.routerPreference);
+  const [liveTestOpenPreview, setLiveTestOpenPreview] = useState<{ key: string; data: FlashLoopLiveTestPreview } | null>(null);
+  const [liveTestOpenLoading, setLiveTestOpenLoading] = useState(false);
+  const [liveTestOpenError, setLiveTestOpenError] = useState<string | null>(null);
+  const liveTestOpenAbortRef = useRef<AbortController | null>(null);
+
+  const [liveTestCloseMode, setLiveTestCloseMode] = useState<FlashLoopLiveTestCloseMode>('all');
+  const [liveTestClosePosId, setLiveTestClosePosId] = useState('');
+  const [liveTestCloseRouter, setLiveTestCloseRouter] = useState<FlashLoopRouterPreference>('auto');
+  const [liveTestCustomWithdrawApy, setLiveTestCustomWithdrawApy] = useState('');
+  const [liveTestCustomRepayShares, setLiveTestCustomRepayShares] = useState('');
+  const [liveTestClosePreview, setLiveTestClosePreview] = useState<{ key: string; data: FlashLoopLiveTestPreview } | null>(null);
+  const [liveTestCloseLoading, setLiveTestCloseLoading] = useState(false);
+  const [liveTestCloseError, setLiveTestCloseError] = useState<string | null>(null);
+  const liveTestCloseAbortRef = useRef<AbortController | null>(null);
+
   // 策略配置草稿（L089 乐观锁防后台轮询覆盖）
   const [draftState, setDraftState] = useState<{ rev: number; dirty: boolean; draft: FlashLoopConfigDraft }>(() => ({
     rev: state.revision,
@@ -216,9 +245,19 @@ export function ApyxFlashLoopTab({
       prevVaultAddrRef.current = state.wallet.vaultAddress;
       quoteAbortRef.current?.abort();
       quoteAbortRef.current = null;
+      liveTestOpenAbortRef.current?.abort();
+      liveTestOpenAbortRef.current = null;
+      liveTestCloseAbortRef.current?.abort();
+      liveTestCloseAbortRef.current = null;
       setQuoteLoading(false);
       setQuoteResult(state.latestQuote);
       setQuoteError(null);
+      setLiveTestOpenLoading(false);
+      setLiveTestOpenPreview(null);
+      setLiveTestOpenError(null);
+      setLiveTestCloseLoading(false);
+      setLiveTestClosePreview(null);
+      setLiveTestCloseError(null);
       return;
     }
     if (state.latestQuote && (!quoteResult || state.latestQuote.quotedAt > quoteResult.quotedAt)) {
@@ -228,6 +267,8 @@ export function ApyxFlashLoopTab({
 
   useEffect(() => () => {
     quoteAbortRef.current?.abort();
+    liveTestOpenAbortRef.current?.abort();
+    liveTestCloseAbortRef.current?.abort();
     historyAbortRef.current?.abort();
   }, []);
 
@@ -453,7 +494,7 @@ export function ApyxFlashLoopTab({
     }
     const eq = Number(manualEquityUsdc.trim());
     if (!Number.isFinite(eq) || eq < 100 || eq > 1_000_000) {
-      setNotice({ tone: 'error', text: '手动触发自有本金须介于 100 与 1,000,000 USDC 之间' });
+      setNotice({ tone: 'error', text: `手动触发自有本金须介于 100 与 1,000,000 ${loanSymbol} 之间` });
       return;
     }
     const snapSession = snap.sessionId;
@@ -655,6 +696,483 @@ export function ApyxFlashLoopTab({
       await onRefresh();
     } catch (error) {
       handleApiError(error, '单块平仓请求失败');
+    } finally {
+      setBusySync(null);
+    }
+  };
+
+  // ---- 主网实盘试单：只读预检 + 开仓 / 平仓执行 ----
+  const liveTestOpenEquityNum = Number(liveTestOpenEquity.trim());
+  const liveTestOpenKey = `${state.wallet.vaultAddress ?? ''}|${liveTestOpenEquity.trim()}|${liveTestOpenRouter}`;
+  const liveTestCloseKey = [
+    state.wallet.vaultAddress ?? '',
+    liveTestCloseMode,
+    liveTestClosePosId,
+    liveTestCloseRouter,
+    liveTestCustomWithdrawApy.trim(),
+    liveTestCustomRepayShares.trim(),
+  ].join('|');
+
+  const fetchLiveTestOpenPreview = async (): Promise<FlashLoopLiveTestPreview | null> => {
+    const B = FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS;
+    const eq = Number(liveTestOpenEquity.trim());
+    if (!Number.isFinite(eq) || eq < B.min || eq > B.max) {
+      setLiveTestOpenError(`试单自有本金须介于 ${B.min} 与 ${B.max} ${loanSymbol} 之间`);
+      return null;
+    }
+    liveTestOpenAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    liveTestOpenAbortRef.current = ctrl;
+    setLiveTestOpenLoading(true);
+    setLiveTestOpenError(null);
+    const reqKey = liveTestOpenKey;
+    try {
+      const res = await api<FlashLoopLiveTestPreview>(`${APYX_FLASH_LOOP_BASE}/live-test/preview`, {
+        body: {
+          direction: 'open',
+          equityUsdc: eq,
+          routerPreference: liveTestOpenRouter,
+        },
+        timeoutMs: 20_000,
+        signal: ctrl.signal,
+      });
+      if (!ctrl.signal.aborted) {
+        setLiveTestOpenPreview({ key: reqKey, data: res });
+        void onRefresh();
+        return res;
+      }
+      return null;
+    } catch (error) {
+      if (ctrl.signal.aborted) return null;
+      if (error instanceof ApiError && error.status === 401) { onExpired(); return null; }
+      setLiveTestOpenError(error instanceof Error ? error.message : '开仓试单预检失败');
+      return null;
+    } finally {
+      if (liveTestOpenAbortRef.current === ctrl) {
+        liveTestOpenAbortRef.current = null;
+        setLiveTestOpenLoading(false);
+      }
+    }
+  };
+
+  const buildLiveTestClosePreviewBody = (): Record<string, unknown> => {
+    if (liveTestCloseMode === 'short_only') {
+      return {
+        direction: 'close',
+        forceCloseShortOnly: true,
+        ...(liveTestClosePosId ? { positionId: liveTestClosePosId } : {}),
+      };
+    }
+    if (liveTestCloseMode === 'all') {
+      return { direction: 'close', closeAll: true, routerPreference: liveTestCloseRouter };
+    }
+    if (liveTestCloseMode === 'ratio_25' || liveTestCloseMode === 'ratio_50') {
+      return {
+        direction: 'close',
+        closeRatioPct: liveTestCloseMode === 'ratio_25' ? 25 : 50,
+        routerPreference: liveTestCloseRouter,
+        ...(liveTestClosePosId ? { positionId: liveTestClosePosId } : {}),
+      };
+    }
+    if (liveTestCloseMode === 'position') {
+      return {
+        direction: 'close',
+        positionId: liveTestClosePosId,
+        routerPreference: liveTestCloseRouter,
+      };
+    }
+    return {
+      direction: 'close',
+      withdrawApy: liveTestCustomWithdrawApy.trim(),
+      repayShares: liveTestCustomRepayShares.trim(),
+      routerPreference: liveTestCloseRouter,
+    };
+  };
+
+  const fetchLiveTestClosePreview = async (): Promise<FlashLoopLiveTestPreview | null> => {
+    if (liveTestCloseMode === 'position' && !liveTestClosePosId) {
+      setLiveTestCloseError('请先选择目标实盘持仓');
+      return null;
+    }
+    if (liveTestCloseMode === 'custom') {
+      if (!liveTestCustomWithdrawApy.trim() || !liveTestCustomRepayShares.trim()) {
+        setLiveTestCloseError('自定义平仓须同时填写撤回抵押（apyUSD）与归还份额（repayShares）');
+        return null;
+      }
+    }
+    liveTestCloseAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    liveTestCloseAbortRef.current = ctrl;
+    setLiveTestCloseLoading(true);
+    setLiveTestCloseError(null);
+    const reqKey = liveTestCloseKey;
+    try {
+      const res = await api<FlashLoopLiveTestPreview>(`${APYX_FLASH_LOOP_BASE}/live-test/preview`, {
+        body: buildLiveTestClosePreviewBody(),
+        timeoutMs: 20_000,
+        signal: ctrl.signal,
+      });
+      if (!ctrl.signal.aborted) {
+        setLiveTestClosePreview({ key: reqKey, data: res });
+        void onRefresh();
+        return res;
+      }
+      return null;
+    } catch (error) {
+      if (ctrl.signal.aborted) return null;
+      if (error instanceof ApiError && error.status === 401) { onExpired(); return null; }
+      setLiveTestCloseError(error instanceof Error ? error.message : '平仓试单预检失败');
+      return null;
+    } finally {
+      if (liveTestCloseAbortRef.current === ctrl) {
+        liveTestCloseAbortRef.current = null;
+        setLiveTestCloseLoading(false);
+      }
+    }
+  };
+
+  const handleLiveTestOpen = async () => {
+    if (busyRef.current || liveTestOpenLoading) return;
+    const eq = Number(liveTestOpenEquity.trim());
+    let beforeState = stateRef.current;
+    setLiveTestOpenLoading(true);
+    try {
+      const fresh = await api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, { timeoutMs: 12_000 });
+      if (!dialog.isAlive()) return;
+      onCommit?.(fresh);
+      beforeState = fresh;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
+      handleApiError(error, '开仓试单前刷新状态失败');
+      return;
+    } finally {
+      setLiveTestOpenLoading(false);
+    }
+    if (!dialog.isAlive() || busyRef.current) return;
+
+    const baseBlocker = flashLoopLiveTestOpenBlocker(beforeState, liveErrorRef.current, eq, liveTestOpenRouter);
+    const effectiveBlocker = forceOfflineConsoleRef.current
+      ? '当前处于纯本机应急恢复模式，严禁执行实盘试单'
+      : flBrowserLiveStartBlocker(beforeState.wallet, bindingRef.current, baseBlocker);
+    if (effectiveBlocker) {
+      setNotice({ tone: 'warning', text: effectiveBlocker });
+      return;
+    }
+
+    const beforeLoanBal = rawToString(beforeState.wallet.onchain?.positionState?.loanBalance);
+    const beforeBudget = rawToString(beforeState.wallet.onchain?.vaultState?.remainingEquityBudget);
+    let preview = liveTestOpenPreview
+      && liveTestOpenPreview.key === liveTestOpenKey
+      && (Date.now() - liveTestOpenPreview.data.quotedAt <= 15_000)
+      && liveTestOpenPreview.data.vaultAddress === beforeState.wallet.vaultAddress
+      && liveTestOpenPreview.data.vaultLoanBalanceRaw === beforeLoanBal
+      && liveTestOpenPreview.data.remainingEquityBudgetRaw === beforeBudget
+      ? liveTestOpenPreview.data
+      : null;
+    if (!preview) {
+      preview = await fetchLiveTestOpenPreview();
+      if (!preview || !dialog.isAlive() || busyRef.current) return;
+    }
+    if (!preview.ok) {
+      setNotice({ tone: 'warning', text: preview.blockers[0] ?? '开仓试单预检未通过，请查看阻塞项' });
+      return;
+    }
+
+    const latestBeforeConfirm = beforeState;
+    const snapRev = latestBeforeConfirm.revision;
+    const snapVault = latestBeforeConfirm.wallet.vaultAddress;
+    const snapOp = latestBeforeConfirm.wallet.operatorAddress;
+    const snapOwner = latestBeforeConfirm.wallet.onchain?.vaultState?.owner ?? null;
+    const snapPaused = latestBeforeConfirm.wallet.onchain?.vaultState?.paused ?? null;
+    const snapBinAcc = latestBeforeConfirm.binance.account;
+    const snapStatus = latestBeforeConfirm.status;
+    const snapMode = latestBeforeConfirm.mode;
+    const snapSessionId = latestBeforeConfirm.sessionId;
+    if (!snapVault) {
+      setNotice({ tone: 'warning', text: '尚未绑定通用循环贷金库' });
+      return;
+    }
+
+    const ok = await dialog.confirm(
+      flashLoopLiveTestOpenConfirmText(latestBeforeConfirm, eq, liveTestOpenRouter, preview),
+      {
+        title: '确认主网小额实盘开仓试单（executeFlashLoop）',
+        confirmLabel: '确认主网实盘开仓',
+        cancelLabel: '取消',
+        tone: 'danger',
+      },
+    );
+    if (!ok || !dialog.isAlive() || busyRef.current) return;
+
+    setBusySync('fl-live-test-open');
+    setNotice(null);
+    try {
+      const cur = await api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, { timeoutMs: 12_000 });
+      if (!dialog.isAlive()) return;
+      onCommit?.(cur);
+      const afterBlocker = forceOfflineConsoleRef.current
+        ? '当前处于纯本机应急恢复模式，严禁执行实盘试单'
+        : flBrowserLiveStartBlocker(cur.wallet, bindingRef.current, flashLoopLiveTestOpenBlocker(cur, liveErrorRef.current, eq, liveTestOpenRouter));
+      if (afterBlocker) {
+        setNotice({ tone: 'warning', text: `确认期间试单条件已变化：${afterBlocker}` });
+        return;
+      }
+      if (
+        cur.revision !== snapRev
+        || cur.wallet.vaultAddress !== snapVault
+        || cur.wallet.operatorAddress !== snapOp
+        || (cur.wallet.onchain?.vaultState?.owner ?? null) !== snapOwner
+        || (cur.wallet.onchain?.vaultState?.paused ?? null) !== snapPaused
+        || cur.binance.account !== snapBinAcc
+        || cur.status !== snapStatus
+        || cur.mode !== snapMode
+        || cur.sessionId !== snapSessionId
+      ) {
+        setNotice({ tone: 'warning', text: '确认期间配置、金库状态、对冲账户或运行态已变更，已中止试单，请重新预检确认' });
+        return;
+      }
+      const preTxIds = new Set(cur.recentTxs.map(t => t.id));
+      const preTxHashes = new Set(cur.recentTxs.map(t => t.txHash).filter((h): h is string => Boolean(h)));
+      const prePosIds = new Set(cur.activePositions.map(p => p.id));
+      const preTotalOpens = cur.stats.totalOpens;
+
+      const res = await submitDomainTrade<FlashLoopStateView>(
+        'apyx',
+        'fl-live-test-open',
+        requestId => api<FlashLoopStateView>(tradeRequestWritePath(`${APYX_FLASH_LOOP_BASE}/live-test/open`), {
+          body: {
+            requestId,
+            expectedRevision: snapRev,
+            confirmWallet: snapVault,
+            equityUsdc: eq,
+            routerPreference: liveTestOpenRouter,
+            ...(snapBinAcc ? { confirmBinanceAccount: snapBinAcc } : {}),
+            ...(snapSessionId ? { expectedSessionId: snapSessionId } : {}),
+          },
+          timeoutMs: 45_000,
+        }),
+        {
+          accepts: reply =>
+            reply.recentTxs.some(tx => tx.kind === 'open' && !preTxIds.has(tx.id) && (!tx.txHash || !preTxHashes.has(tx.txHash)))
+            || reply.activePositions.some(p => !prePosIds.has(p.id))
+            || reply.stats.totalOpens > preTotalOpens,
+        },
+      );
+      if (res.state === 'submitted') {
+        onCommit?.(res.value);
+        setLiveTestOpenPreview(null);
+        setNotice({ tone: 'info', text: '主网实盘开仓试单已受理，请查看下方回执与持仓（待确认与对冲落定后可切至「平仓试单」验证平仓）' });
+      } else if (res.state === 'recovered') {
+        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
+      }
+      await onRefresh();
+    } catch (error) {
+      handleApiError(error, '主网实盘开仓试单失败');
+    } finally {
+      setBusySync(null);
+    }
+  };
+
+  const handleLiveTestClose = async () => {
+    if (busyRef.current || liveTestCloseLoading) return;
+    let beforeState = stateRef.current;
+    setLiveTestCloseLoading(true);
+    try {
+      const fresh = await api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, { timeoutMs: 12_000 });
+      if (!dialog.isAlive()) return;
+      onCommit?.(fresh);
+      beforeState = fresh;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
+      handleApiError(error, '平仓试单前刷新状态失败');
+      return;
+    } finally {
+      setLiveTestCloseLoading(false);
+    }
+    if (!dialog.isAlive() || busyRef.current) return;
+
+    const closeBlocker = flashLoopLiveTestCloseBlocker(beforeState, liveErrorRef.current, {
+      closeMode: liveTestCloseMode,
+      positionId: liveTestClosePosId || null,
+      routerPreference: liveTestCloseRouter,
+      customWithdrawApy: liveTestCustomWithdrawApy,
+      customRepayShares: liveTestCustomRepayShares,
+    });
+    if (closeBlocker) {
+      setNotice({ tone: 'warning', text: closeBlocker });
+      return;
+    }
+
+    const beforeCol = rawToString(beforeState.wallet.onchain?.positionState?.collateral);
+    const beforeShares = rawToString(beforeState.wallet.onchain?.positionState?.borrowShares);
+    let preview = liveTestClosePreview
+      && liveTestClosePreview.key === liveTestCloseKey
+      && (Date.now() - liveTestClosePreview.data.quotedAt <= 15_000)
+      && liveTestClosePreview.data.vaultAddress === beforeState.wallet.vaultAddress
+      && liveTestClosePreview.data.vaultCollateralRaw === beforeCol
+      && liveTestClosePreview.data.vaultBorrowSharesRaw === beforeShares
+      ? liveTestClosePreview.data
+      : null;
+    if (!preview) {
+      preview = await fetchLiveTestClosePreview();
+      if (!preview || !dialog.isAlive() || busyRef.current) return;
+    }
+    if (!preview.ok) {
+      setNotice({ tone: 'warning', text: preview.blockers[0] ?? '平仓试单预检未通过，请查看阻塞项' });
+      return;
+    }
+
+    const latestBeforeConfirm = beforeState;
+    const snapVault = latestBeforeConfirm.wallet.vaultAddress;
+    if (!snapVault) {
+      setNotice({ tone: 'warning', text: '尚未绑定通用循环贷金库' });
+      return;
+    }
+    const snapSessionId = latestBeforeConfirm.sessionId;
+    const snapMode = latestBeforeConfirm.mode;
+    const snapOnchainCollateral = rawToString(latestBeforeConfirm.wallet.onchain?.positionState?.collateral);
+    const snapOnchainBorrowShares = rawToString(latestBeforeConfirm.wallet.onchain?.positionState?.borrowShares);
+    const effectivePosId = liveTestCloseMode === 'position' || liveTestCloseMode === 'short_only'
+      ? (liveTestClosePosId || preview.positionId || null)
+      : null;
+    const snapPos = effectivePosId
+      ? latestBeforeConfirm.activePositions.find(p => p.id === effectivePosId && p.status !== 'closed') ?? null
+      : null;
+    const snapPosStatus = snapPos?.status ?? null;
+    const snapPosUnwound = snapPos?.unwoundHedgeQty ?? null;
+
+    const isRatioMode = liveTestCloseMode === 'ratio_25' || liveTestCloseMode === 'ratio_50';
+    const sendWithdrawApyRaw = isRatioMode ? preview.resolvedWithdrawApyRaw ?? null : null;
+    const sendRepayShares = isRatioMode ? preview.resolvedRepayShares ?? null : (liveTestCloseMode === 'custom' ? liveTestCustomRepayShares.trim() : null);
+    if (isRatioMode && (!sendWithdrawApyRaw || !sendRepayShares)) {
+      setNotice({ tone: 'warning', text: '未能解析部分平仓的撤押与还债份额，请重新执行只读平仓预检' });
+      return;
+    }
+
+    const ok = await dialog.confirm(
+      flashLoopLiveTestCloseConfirmText(latestBeforeConfirm, {
+        closeMode: liveTestCloseMode,
+        positionId: effectivePosId,
+        routerPreference: liveTestCloseRouter,
+        withdrawApyRaw: sendWithdrawApyRaw ?? preview.resolvedWithdrawApyRaw,
+        repayShares: sendRepayShares ?? preview.resolvedRepayShares,
+        preview,
+      }),
+      {
+        title: liveTestCloseMode === 'short_only'
+          ? '确认实盘平仓试单（仅平清 STRC 空单）'
+          : '确认主网实盘平仓试单（executeDeLoop）',
+        confirmLabel: liveTestCloseMode === 'short_only' ? '确认平清 STRC 空单' : '确认主网实盘平仓',
+        cancelLabel: '取消',
+        tone: 'danger',
+      },
+    );
+    if (!ok || !dialog.isAlive() || busyRef.current) return;
+
+    setBusySync('fl-deloop');
+    setNotice(null);
+    try {
+      const cur = await api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, { timeoutMs: 12_000 });
+      if (!dialog.isAlive()) return;
+      onCommit?.(cur);
+      if (
+        cur.wallet.vaultAddress !== snapVault
+        || cur.sessionId !== snapSessionId
+        || cur.mode !== snapMode
+        || rawToString(cur.wallet.onchain?.positionState?.collateral) !== snapOnchainCollateral
+        || rawToString(cur.wallet.onchain?.positionState?.borrowShares) !== snapOnchainBorrowShares
+      ) {
+        setNotice({ tone: 'warning', text: '确认期间金库、会话、模式或链上抵押/借债份额已变化，已中止平仓，请重新预检确认' });
+        return;
+      }
+      if (effectivePosId) {
+        const curPos = cur.activePositions.find(p => p.id === effectivePosId && p.status !== 'closed');
+        if (!curPos || curPos.status !== snapPosStatus || curPos.unwoundHedgeQty !== snapPosUnwound) {
+          setNotice({ tone: 'warning', text: '确认期间目标实盘持仓状态或空单已变化，已中止平仓，请重新预检确认' });
+          return;
+        }
+      }
+      const preTxIds = new Set(cur.recentTxs.map(t => t.id));
+      const preTxHashes = new Set(cur.recentTxs.map(t => t.txHash).filter((h): h is string => Boolean(h)));
+      const preTotalDeLoops = cur.stats.totalDeLoops;
+      const preActiveLen = cur.activePositions.length;
+
+      const buildDeLoopBody = (requestId: string): Record<string, unknown> => {
+        const base: Record<string, unknown> = {
+          requestId,
+          confirmWallet: snapVault,
+          ...(snapSessionId ? { expectedSessionId: snapSessionId } : {}),
+        };
+        if (liveTestCloseMode === 'short_only') {
+          return {
+            ...base,
+            forceCloseShortOnly: true,
+            ...(effectivePosId ? { positionId: effectivePosId } : {}),
+          };
+        }
+        if (liveTestCloseMode === 'all') {
+          return { ...base, closeAll: true, routerPreference: liveTestCloseRouter };
+        }
+        if (liveTestCloseMode === 'position') {
+          return { ...base, positionId: effectivePosId, routerPreference: liveTestCloseRouter };
+        }
+        if (isRatioMode) {
+          return {
+            ...base,
+            withdrawApyRaw: sendWithdrawApyRaw,
+            repayShares: sendRepayShares,
+            routerPreference: liveTestCloseRouter,
+            ...(liveTestClosePosId ? { positionId: liveTestClosePosId } : {}),
+          };
+        }
+        return {
+          ...base,
+          withdrawApy: liveTestCustomWithdrawApy.trim(),
+          repayShares: liveTestCustomRepayShares.trim(),
+          routerPreference: liveTestCloseRouter,
+        };
+      };
+
+      const res = await submitDomainTrade<FlashLoopStateView>(
+        'apyx',
+        'fl-deloop',
+        requestId => api<FlashLoopStateView>(tradeRequestWritePath(`${APYX_FLASH_LOOP_BASE}/deloop`), {
+          body: buildDeLoopBody(requestId),
+          timeoutMs: 45_000,
+        }),
+        {
+          accepts: reply => {
+            if (liveTestCloseMode === 'short_only') {
+              if (effectivePosId) {
+                const after = reply.activePositions.find(p => p.id === effectivePosId);
+                return !after || after.unwoundHedgeQty !== snapPosUnwound || after.status !== snapPosStatus;
+              }
+              return reply.activePositions.length < preActiveLen;
+            }
+            if (
+              reply.recentTxs.some(tx => tx.kind === 'deloop' && !preTxIds.has(tx.id) && (!tx.txHash || !preTxHashes.has(tx.txHash)))
+              || reply.stats.totalDeLoops > preTotalDeLoops
+            ) {
+              return true;
+            }
+            if (effectivePosId) {
+              const after = reply.activePositions.find(p => p.id === effectivePosId);
+              return !after || after.status !== snapPosStatus;
+            }
+            return reply.activePositions.length < preActiveLen;
+          },
+        },
+      );
+      if (res.state === 'submitted') {
+        onCommit?.(res.value);
+        setLiveTestClosePreview(null);
+        setNotice({ tone: 'info', text: liveTestCloseMode === 'short_only' ? '实盘平空单已受理' : '主网实盘平仓试单已受理，请查看下方回执与持仓状态' });
+      } else if (res.state === 'recovered') {
+        setNotice({ tone: 'info', text: confirmedDomainTrade(res.requestId) });
+      }
+      await onRefresh();
+    } catch (error) {
+      handleApiError(error, '主网实盘平仓试单失败');
     } finally {
       setBusySync(null);
     }
@@ -952,6 +1470,30 @@ export function ApyxFlashLoopTab({
   const liveBlocker = forceOfflineConsole
     ? '当前处于纯本机应急恢复模式，严禁启动实盘'
     : flBrowserLiveStartBlocker(state.wallet, binding, flashLoopLiveStartBlocker(state, liveError));
+  const activeLivePositions = useMemo(
+    () => state.activePositions.filter(p => p.mode === 'live' && p.status !== 'closed'),
+    [state.activePositions],
+  );
+  const liveTestOpenEffectiveBlocker = forceOfflineConsole
+    ? '当前处于纯本机应急恢复模式，严禁执行实盘试单'
+    : flBrowserLiveStartBlocker(
+      state.wallet,
+      binding,
+      flashLoopLiveTestOpenBlocker(state, liveError, liveTestOpenEquityNum, liveTestOpenRouter),
+    );
+  const liveTestCloseEffectiveBlocker = flashLoopLiveTestCloseBlocker(state, liveError, {
+    closeMode: liveTestCloseMode,
+    positionId: liveTestClosePosId || null,
+    routerPreference: liveTestCloseRouter,
+    customWithdrawApy: liveTestCustomWithdrawApy,
+    customRepayShares: liveTestCustomRepayShares,
+  });
+  const matchedOpenPreview = liveTestOpenPreview && liveTestOpenPreview.key === liveTestOpenKey
+    ? liveTestOpenPreview.data
+    : null;
+  const matchedClosePreview = liveTestClosePreview && liveTestClosePreview.key === liveTestCloseKey
+    ? liveTestClosePreview.data
+    : null;
   const builderHosts = formatBuilderHosts(state.config.builderEndpoints);
   const hfNum = ps && rawToBigInt(ps.healthFactor1e4) > 0n && rawToBigInt(ps.healthFactor1e4) < 1_000_000_000n
     ? Number(rawToBigInt(ps.healthFactor1e4)) / 10_000
@@ -1282,6 +1824,408 @@ export function ApyxFlashLoopTab({
       )}
     </section>
 
+    {/* 区块 3A-2：主网实盘试单（开仓 / 平仓闭环） */}
+    <section
+      ref={liveTestCardRef}
+      className="apyx-card"
+      aria-label="主网实盘试单开仓与平仓闭环"
+    >
+      <div className="apyx-card-head">
+        <div>
+          <h3><Zap size={15} aria-hidden="true" /> 主网实盘试单（开仓 / 平仓闭环）</h3>
+          <p className="apyx-ref-foot">
+            无需启动自动插针监控，即可按小额本金（{FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS.min}–{FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS.max.toLocaleString()} {loanSymbol}）做主网实盘开仓与全平 / 按比例部分平仓 / 指定路由 / 仅平空单验证；完整执行链上护栏、L205 隔离与 STRC 对冲。
+          </p>
+        </div>
+        <div className="apyx-tabs" role="tablist" aria-label="实盘试单方向">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={liveTestTab === 'open'}
+            className={`apyx-seg-btn${liveTestTab === 'open' ? ' active' : ''}`}
+            onClick={() => setLiveTestTab('open')}
+          >
+            开仓试单（{loanSymbol} → apyUSD）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={liveTestTab === 'close'}
+            className={`apyx-seg-btn${liveTestTab === 'close' ? ' active' : ''}`}
+            onClick={() => setLiveTestTab('close')}
+          >
+            平仓试单（apyUSD → {loanSymbol}）
+          </button>
+        </div>
+      </div>
+
+      {!state.wallet.configured ? (
+        <p className="apyx-ref-foot">请先在上方绑定通用循环贷金库（MorphoLoopVault）后再进行主网实盘试单预检与执行。</p>
+      ) : liveTestTab === 'open' ? (
+        <div className="apyx-stack">
+          <div className="apyx-form-grid">
+            <div className="apyx-field">
+              <label htmlFor="fl-live-test-open-equity">
+                试单自有本金（{loanSymbol}，{FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS.min}–{FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS.max}）
+              </label>
+              <input
+                id="fl-live-test-open-equity"
+                type="text"
+                value={liveTestOpenEquity}
+                onChange={e => setLiveTestOpenEquity(e.target.value)}
+                placeholder="25"
+              />
+              <div className="apyx-preset-row">
+                {(['15', '25', '50', '100'] as const).map(preset => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className={`apyx-seg-btn${liveTestOpenEquity.trim() === preset ? ' active' : ''}`}
+                    onClick={() => setLiveTestOpenEquity(preset)}
+                  >
+                    {preset} {loanSymbol}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="apyx-field">
+              <label htmlFor="fl-live-test-open-router">执行路由</label>
+              <select
+                id="fl-live-test-open-router"
+                value={liveTestOpenRouter}
+                onChange={e => setLiveTestOpenRouter(e.target.value as FlashLoopRouterPreference)}
+              >
+                {(Object.keys(FLASH_LOOP_ROUTER_LABELS) as FlashLoopRouterPreference[]).map(k => (
+                  <option key={k} value={k}>{FLASH_LOOP_ROUTER_LABELS[k]}</option>
+                ))}
+              </select>
+            </div>
+            <div className="apyx-field apyx-fl-align-end">
+              <div className="apyx-btn-row">
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={liveTestOpenLoading || busy !== null}
+                  onClick={() => void fetchLiveTestOpenPreview()}
+                >
+                  {liveTestOpenLoading ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Search size={14} aria-hidden="true" />}
+                  <span>{liveTestOpenLoading ? '预检中…' : '只读预检与报价'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="button primary"
+                  disabled={busy !== null || liveTestOpenLoading || liveTestOpenEffectiveBlocker !== null}
+                  title={liveTestOpenEffectiveBlocker ?? undefined}
+                  onClick={() => void handleLiveTestOpen()}
+                >
+                  <Zap size={14} aria-hidden="true" />
+                  <span>{busy === 'fl-live-test-open' ? '提交中…' : '执行实盘开仓试单'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {liveTestOpenEffectiveBlocker ? (
+            <p className="apyx-ref-foot">暂不可开仓试单：{liveTestOpenEffectiveBlocker}</p>
+          ) : null}
+          {liveTestOpenError ? <Callout tone="error">{liveTestOpenError}</Callout> : null}
+
+          {matchedOpenPreview ? (
+            <div className="apyx-stack">
+              <div className="apyx-fl-quote-meta">
+                <span className={`apyx-pill ${matchedOpenPreview.ok ? 'ok' : 'err'}`}>
+                  {matchedOpenPreview.ok ? '开仓预检通过，可执行' : `预检拦截（${matchedOpenPreview.blockers.length} 项阻塞）`}
+                </span>
+                {matchedOpenPreview.effectiveEquityRaw ? (
+                  <span className="apyx-mono-sub">
+                    实际本金：{formatRawToken(matchedOpenPreview.effectiveEquityRaw, matchedOpenPreview.loanDecimals, 2)} {matchedOpenPreview.loanSymbol}
+                  </span>
+                ) : null}
+                {matchedOpenPreview.quote?.selected ? (
+                  <span className="apyx-pill ok">
+                    最优路由：{FLASH_LOOP_ROUTER_SHORT[matchedOpenPreview.quote.selected.routerMode]}
+                  </span>
+                ) : null}
+                <span className="apyx-mono-sub">预检时间：{fmtDateTime(matchedOpenPreview.quotedAt)}</span>
+              </div>
+
+              {matchedOpenPreview.sizing ? (
+                <div className="apyx-fl-sizing-strip">
+                  <span>规划本金 <strong>{formatRawToken(matchedOpenPreview.sizing.equityUsdc6, matchedOpenPreview.loanDecimals, 2)} {matchedOpenPreview.loanSymbol}</strong></span>
+                  <span>闪电贷 <strong>{formatRawToken(matchedOpenPreview.sizing.flashAmountUsdc6, matchedOpenPreview.loanDecimals, 2)} {matchedOpenPreview.loanSymbol}</strong></span>
+                  <span>LTV <strong>{formatLtvBps(matchedOpenPreview.sizing.effectiveOracleLtvBps)}</strong> / 上限 {formatLtvBps(matchedOpenPreview.sizing.targetOracleLtvCapBps)}</span>
+                  <span>预期 HF <strong>{matchedOpenPreview.sizing.projectedHf !== null ? matchedOpenPreview.sizing.projectedHf.toFixed(3) : '—'}</strong></span>
+                </div>
+              ) : null}
+
+              <div className="apyx-fl-sizing-strip">
+                {matchedOpenPreview.guardCheck ? (
+                  <span>
+                    买价护栏{' '}
+                    <strong className={matchedOpenPreview.guardCheck.ok ? 'apyx-num-ok' : 'apyx-num-err'}>
+                      {matchedOpenPreview.guardCheck.worstPrice1e8 ? format1e8(matchedOpenPreview.guardCheck.worstPrice1e8) : '—'}
+                      {matchedOpenPreview.guardCheck.limitPrice1e8 ? ` / 上限 ${format1e8(matchedOpenPreview.guardCheck.limitPrice1e8)}` : ''}
+                    </strong>
+                  </span>
+                ) : null}
+                {matchedOpenPreview.hedgeCheck ? (
+                  matchedOpenPreview.hedgeCheck.enabled ? (
+                    <>
+                      <span>
+                        STRC 预计开空{' '}
+                        <strong className={matchedOpenPreview.hedgeCheck.ok ? 'apyx-num-ok' : 'apyx-num-err'}>
+                          {matchedOpenPreview.hedgeCheck.expectedQty ?? '—'}（~${matchedOpenPreview.hedgeCheck.expectedNotionalUsd ?? '—'}）
+                        </strong>
+                      </span>
+                      {matchedOpenPreview.hedgeCheck.minRequiredEquityUsdc !== null ? (
+                        <span>
+                          对冲最低本金建议 <strong>≥ {matchedOpenPreview.hedgeCheck.minRequiredEquityUsdc} {matchedOpenPreview.loanSymbol}</strong>
+                        </span>
+                      ) : null}
+                      <span>
+                        L205{' '}
+                        <strong className={matchedOpenPreview.hedgeCheck.l205Ok ? 'apyx-num-ok' : 'apyx-num-err'}>
+                          {matchedOpenPreview.hedgeCheck.l205Ok ? '正常' : '阻断'}
+                        </strong>
+                      </span>
+                    </>
+                  ) : (
+                    <span>Binance 对冲 <strong>未启用（纯链上）</strong></span>
+                  )
+                ) : null}
+              </div>
+
+              {matchedOpenPreview.blockers.length > 0 ? (
+                <Callout tone="error">
+                  <ul className="apyx-list">
+                    {matchedOpenPreview.blockers.map((b, idx) => <li key={idx}>{b}</li>)}
+                  </ul>
+                </Callout>
+              ) : null}
+              {matchedOpenPreview.warnings.length > 0 ? (
+                <Callout tone="warning">
+                  <ul className="apyx-list">
+                    {matchedOpenPreview.warnings.map((w, idx) => <li key={idx}>{w}</li>)}
+                  </ul>
+                </Callout>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div className="apyx-stack">
+          <div className="apyx-form-grid">
+            <div className="apyx-field">
+              <label htmlFor="fl-live-test-close-mode">平仓方式</label>
+              <select
+                id="fl-live-test-close-mode"
+                value={liveTestCloseMode}
+                onChange={e => setLiveTestCloseMode(e.target.value as FlashLoopLiveTestCloseMode)}
+              >
+                <option value="all">全部平仓（清零金库抵押与债务）</option>
+                <option value="ratio_25">按比例部分平仓（25% 撤押 · 自动解算安全还债份额）</option>
+                <option value="ratio_50">按比例部分平仓（50% 撤押 · 自动解算安全还债份额）</option>
+                <option value="position">指定单笔实盘持仓平仓</option>
+                <option value="custom">自定义撤回抵押与归还份额</option>
+                <option value="short_only">仅平清 Binance STRCUSDT 空单</option>
+              </select>
+            </div>
+
+            {liveTestCloseMode === 'position' || liveTestCloseMode === 'short_only' || liveTestCloseMode === 'ratio_25' || liveTestCloseMode === 'ratio_50' ? (
+              <div className="apyx-field">
+                <label htmlFor="fl-live-test-close-pos">
+                  {liveTestCloseMode === 'position' ? '目标实盘持仓（必选）' : '目标实盘持仓（可选，留空按金库汇总）'}
+                </label>
+                <select
+                  id="fl-live-test-close-pos"
+                  value={liveTestClosePosId}
+                  onChange={e => setLiveTestClosePosId(e.target.value)}
+                >
+                  <option value="">{liveTestCloseMode === 'position' ? '请选择实盘持仓' : '自动匹配 / 全库按比例'}</option>
+                  {activeLivePositions.map(p => {
+                    const remShort = computeRemainingShortQty(p.hedgeQty, p.unwoundHedgeQty);
+                    return (
+                      <option key={p.id} value={p.id}>
+                        {shortHex(p.id, 8, 4)} · 本金 {formatFlashLoopSmallAmount(p.equityUsdc)} {loanSymbol} · 抵押 {p.collateralApy.toFixed(4)} apyUSD{remShort > 0 ? ` · 净空 ${remShort}` : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            ) : null}
+
+            {liveTestCloseMode === 'custom' ? (
+              <>
+                <div className="apyx-field">
+                  <div className="apyx-label-row">
+                    <label htmlFor="fl-live-test-custom-apy">撤回抵押（apyUSD）</label>
+                    {ps && rawToBigInt(ps.collateral) > 0n ? (
+                      <button
+                        type="button"
+                        className="apyx-seg-btn"
+                        onClick={() => setLiveTestCustomWithdrawApy(formatRawToken(rawToString(ps.collateral), 18, 6))}
+                      >
+                        填入全仓
+                      </button>
+                    ) : null}
+                  </div>
+                  <input
+                    id="fl-live-test-custom-apy"
+                    type="text"
+                    value={liveTestCustomWithdrawApy}
+                    onChange={e => setLiveTestCustomWithdrawApy(e.target.value)}
+                    placeholder="例如 20.5"
+                  />
+                </div>
+                <div className="apyx-field">
+                  <div className="apyx-label-row">
+                    <label htmlFor="fl-live-test-custom-shares">归还份额（repayShares 原始整数）</label>
+                    {ps && rawToBigInt(ps.borrowShares) > 0n ? (
+                      <button
+                        type="button"
+                        className="apyx-seg-btn"
+                        onClick={() => setLiveTestCustomRepayShares(rawToString(ps.borrowShares) ?? '0')}
+                      >
+                        填入全额份额
+                      </button>
+                    ) : null}
+                  </div>
+                  <input
+                    id="fl-live-test-custom-shares"
+                    type="text"
+                    value={liveTestCustomRepayShares}
+                    onChange={e => setLiveTestCustomRepayShares(e.target.value)}
+                    placeholder="例如 1000000000000000"
+                  />
+                </div>
+              </>
+            ) : null}
+
+            {liveTestCloseMode !== 'short_only' ? (
+              <div className="apyx-field">
+                <label htmlFor="fl-live-test-close-router">平仓路由</label>
+                <select
+                  id="fl-live-test-close-router"
+                  value={liveTestCloseRouter}
+                  onChange={e => setLiveTestCloseRouter(e.target.value as FlashLoopRouterPreference)}
+                >
+                  {(Object.keys(FLASH_LOOP_ROUTER_LABELS) as FlashLoopRouterPreference[]).map(k => (
+                    <option key={k} value={k}>{FLASH_LOOP_ROUTER_LABELS[k]}</option>
+                  ))}
+                </select>
+              </div>
+            ) : null}
+
+            <div className="apyx-field apyx-fl-align-end">
+              <div className="apyx-btn-row">
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={liveTestCloseLoading || busy !== null}
+                  onClick={() => void fetchLiveTestClosePreview()}
+                >
+                  {liveTestCloseLoading ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Search size={14} aria-hidden="true" />}
+                  <span>{liveTestCloseLoading ? '预检中…' : '只读平仓预检'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="button primary"
+                  disabled={busy !== null || liveTestCloseLoading || liveTestCloseEffectiveBlocker !== null}
+                  title={liveTestCloseEffectiveBlocker ?? undefined}
+                  onClick={() => void handleLiveTestClose()}
+                >
+                  <Layers size={14} aria-hidden="true" />
+                  <span>{busy === 'fl-deloop' ? '提交中…' : '执行实盘平仓试单'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {liveTestCloseEffectiveBlocker ? (
+            <p className="apyx-ref-foot">暂不可平仓试单：{liveTestCloseEffectiveBlocker}</p>
+          ) : null}
+          {liveTestCloseError ? <Callout tone="error">{liveTestCloseError}</Callout> : null}
+
+          {matchedClosePreview ? (
+            <div className="apyx-stack">
+              <div className="apyx-fl-quote-meta">
+                <span className={`apyx-pill ${matchedClosePreview.ok ? 'ok' : 'err'}`}>
+                  {matchedClosePreview.ok ? '平仓预检通过，可执行' : `预检拦截（${matchedClosePreview.blockers.length} 项阻塞）`}
+                </span>
+                {matchedClosePreview.resolvedWithdrawApyRaw ? (
+                  <span className="apyx-mono-sub">
+                    撤押：{formatRawToken(matchedClosePreview.resolvedWithdrawApyRaw, 18, 4)} apyUSD
+                  </span>
+                ) : null}
+                {matchedClosePreview.resolvedRepayShares !== null && matchedClosePreview.resolvedRepayShares !== undefined ? (
+                  <span className="apyx-mono-sub">
+                    还债份额：{matchedClosePreview.resolvedRepayShares}
+                  </span>
+                ) : null}
+                {matchedClosePreview.quote?.selected ? (
+                  <span className="apyx-pill ok">
+                    最优路由：{FLASH_LOOP_ROUTER_SHORT[matchedClosePreview.quote.selected.routerMode]}（预计 {formatRawToken(matchedClosePreview.quote.selected.expectedOutRaw, matchedClosePreview.loanDecimals, 2)} {matchedClosePreview.loanSymbol}）
+                  </span>
+                ) : null}
+                <span className="apyx-mono-sub">预检时间：{fmtDateTime(matchedClosePreview.quotedAt)}</span>
+              </div>
+
+              <div className="apyx-fl-sizing-strip">
+                {matchedClosePreview.guardCheck ? (
+                  <span>
+                    卖价护栏{' '}
+                    <strong className={matchedClosePreview.guardCheck.ok ? 'apyx-num-ok' : 'apyx-num-err'}>
+                      {matchedClosePreview.guardCheck.worstPrice1e8 ? format1e8(matchedClosePreview.guardCheck.worstPrice1e8) : '—'}
+                      {matchedClosePreview.guardCheck.limitPrice1e8 ? ` / 下限 ${format1e8(matchedClosePreview.guardCheck.limitPrice1e8)}` : ''}
+                    </strong>
+                  </span>
+                ) : null}
+                {matchedClosePreview.ltvCheck ? (
+                  <span>
+                    平仓后 LTV{' '}
+                    <strong className={matchedClosePreview.ltvCheck.ok ? 'apyx-num-ok' : 'apyx-num-err'}>
+                      {formatLtvBps(matchedClosePreview.ltvCheck.beforeLtvBps)} → {formatLtvBps(matchedClosePreview.ltvCheck.afterLtvBps)}
+                    </strong>
+                  </span>
+                ) : null}
+                {matchedClosePreview.topUpCheck ? (
+                  <span>
+                    补足需求{' '}
+                    <strong className={matchedClosePreview.topUpCheck.ok ? 'apyx-num-ok' : 'apyx-num-err'}>
+                      {formatRawToken(matchedClosePreview.topUpCheck.topUpNeededAtExpectedRaw, matchedClosePreview.loanDecimals, 2)} / 上限 {formatRawToken(matchedClosePreview.topUpCheck.topUpBudgetRaw, matchedClosePreview.loanDecimals, 2)} {matchedClosePreview.loanSymbol}
+                    </strong>
+                  </span>
+                ) : null}
+                {matchedClosePreview.unwindCheck?.applicable ? (
+                  <span>
+                    STRC 空单{' '}
+                    <strong>
+                      净空 {matchedClosePreview.unwindCheck.currentNetShort} → 预计平 {matchedClosePreview.unwindCheck.estimatedUnwindQty}（残余 {matchedClosePreview.unwindCheck.remainingShortAfterClose}）
+                    </strong>
+                  </span>
+                ) : null}
+              </div>
+
+              {matchedClosePreview.blockers.length > 0 ? (
+                <Callout tone="error">
+                  <ul className="apyx-list">
+                    {matchedClosePreview.blockers.map((b, idx) => <li key={idx}>{b}</li>)}
+                  </ul>
+                </Callout>
+              ) : null}
+              {matchedClosePreview.warnings.length > 0 ? (
+                <Callout tone="warning">
+                  <ul className="apyx-list">
+                    {matchedClosePreview.warnings.map((w, idx) => <li key={idx}>{w}</li>)}
+                  </ul>
+                </Callout>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      )}
+    </section>
+
     {/* 区块 3B：运行控制与单块手动执行台 */}
     <section className="apyx-card" aria-label="单块循环贷运行控制">
       <div className="apyx-card-head">
@@ -1348,7 +2292,7 @@ export function ApyxFlashLoopTab({
           </div>
           <div className="apyx-fl-inline-2">
             <div className="apyx-field">
-              <label>自有本金（USDC）</label>
+              <label>自有本金（{loanSymbol}）</label>
               <input type="text" value={manualEquityUsdc} onChange={e => setManualEquityUsdc(e.target.value)} />
             </div>
             <div className="apyx-field">
@@ -1733,7 +2677,7 @@ export function ApyxFlashLoopTab({
             <tr>
               <th>时间 / 仓位</th>
               <th>模式 / 状态</th>
-              <th className="num">本金 / 负债 (USDC)</th>
+              <th className="num">本金 / 负债 ({loanSymbol})</th>
               <th className="num">抵押 apyUSD</th>
               <th className="num">入场价 / 锚 CR</th>
               <th>路由 / 开仓 Tx</th>
@@ -1757,7 +2701,11 @@ export function ApyxFlashLoopTab({
                   <span className={`apyx-pill ${FLASH_LOOP_POS_STATUS_TONES[pos.status]}`}>{FLASH_LOOP_POS_STATUS_LABELS[pos.status]}</span>
                   {pos.attentionReason ? <small className="apyx-cell-sub apyx-num-err">{pos.attentionReason}</small> : null}
                 </td>
-                <td className="num">${pos.equityUsdc.toFixed(0)} / ${pos.debtUsdc.toFixed(0)}</td>
+                <td className="num">
+                  {loanSymbol === 'USDC'
+                    ? `$${formatFlashLoopSmallAmount(pos.equityUsdc)} / $${formatFlashLoopSmallAmount(pos.debtUsdc)}`
+                    : `${formatFlashLoopSmallAmount(pos.equityUsdc)} / ${formatFlashLoopSmallAmount(pos.debtUsdc)} ${loanSymbol}`}
+                </td>
                 <td className="num">{pos.collateralApy.toFixed(4)}</td>
                 <td className="num">{fmtUsdPrice(pos.entryPriceUsdc)} / {fmtRatio(pos.entryAnchorCr, 4)}</td>
                 <td>
@@ -1785,6 +2733,23 @@ export function ApyxFlashLoopTab({
                     >
                       平仓
                     </button>
+                    {pos.mode === 'live' ? (
+                      <button
+                        type="button"
+                        className="apyx-seg-btn"
+                        disabled={busy !== null}
+                        onClick={() => {
+                          setLiveTestTab('close');
+                          setLiveTestCloseMode('position');
+                          setLiveTestClosePosId(pos.id);
+                          setLiveTestClosePreview(null);
+                          setLiveTestCloseError(null);
+                          liveTestCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                        }}
+                      >
+                        带入平仓试单
+                      </button>
+                    ) : null}
                     {remainingShort > 0 ? (
                       <button
                         type="button"
@@ -2010,7 +2975,11 @@ export function ApyxFlashLoopTab({
                     <span className={`apyx-pill ${item.mode === 'live' ? 'info' : 'muted'}`}>{item.mode === 'live' ? '实盘' : '观察'}</span>{' '}
                     <span className={`apyx-pill ${FLASH_LOOP_POS_STATUS_TONES[item.status]}`}>{FLASH_LOOP_POS_STATUS_LABELS[item.status]}</span>
                   </td>
-                  <td className="num">${item.equityUsdc.toFixed(0)} / ${item.debtUsdc.toFixed(0)}</td>
+                  <td className="num">
+                    {loanSymbol === 'USDC'
+                      ? `$${formatFlashLoopSmallAmount(item.equityUsdc)} / $${formatFlashLoopSmallAmount(item.debtUsdc)}`
+                      : `${formatFlashLoopSmallAmount(item.equityUsdc)} / ${formatFlashLoopSmallAmount(item.debtUsdc)} ${loanSymbol}`}
+                  </td>
                   <td className="num">{item.collateralApy.toFixed(4)}</td>
                   <td>{FLASH_LOOP_ROUTER_SHORT[item.routerUsed]}</td>
                   <td className={`num${(item.realizedPnlUsdc ?? 0) > 0 ? ' apyx-num-ok' : (item.realizedPnlUsdc ?? 0) < 0 ? ' apyx-num-err' : ''}`}>

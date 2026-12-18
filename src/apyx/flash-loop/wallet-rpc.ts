@@ -125,6 +125,9 @@ export function readSelfLedger(eng: FlashLoopEngineHost, accountKey: string): Ap
     && (eng.status === 'running' || eng.status === 'paused')
     && eng.hedgeActiveForCurrentConfig()
     && selfKey === accountKey;
+  const isLiveTestOpenOnAccount = eng.inFlightLiveTestOpenCount > 0
+    && eng.hedgeActiveForCurrentConfig('live')
+    && selfKey === accountKey;
   const isAutoResumeOnAccount = eng.pendingAutoResume?.intent.mode === 'live'
     && eng.pendingAutoResume.intent.enableBinanceHedge
     && eng.pendingAutoResume.intent.binanceAccountKey === accountKey;
@@ -136,7 +139,7 @@ export function readSelfLedger(eng: FlashLoopEngineHost, accountKey: string): Ap
     ledgerError,
     unsettledOrders,
     inFlightCount: eng.hedger.activeInFlightCount(),
-    activeOnAccount: isRunningOnAccount || isAutoResumeOnAccount || hasLiveOnAccount || pendingOpenOnAccount,
+    activeOnAccount: isRunningOnAccount || isLiveTestOpenOnAccount || isAutoResumeOnAccount || hasLiveOnAccount || pendingOpenOnAccount,
   };
 }
 
@@ -764,7 +767,7 @@ export async function refreshWalletOnchainState(eng: FlashLoopEngineHost,
 }
 
 export async function refreshL205Status(eng: FlashLoopEngineHost, signal: AbortSignal, force = false): Promise<void> {
-  if (!eng.hedgeActiveForCurrentConfig()) {
+  if (!eng.hedgeActiveForCurrentConfig('live')) {
     eng.l205BlockedReason = null;
     return;
   }

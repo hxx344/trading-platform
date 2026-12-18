@@ -10,7 +10,7 @@ import type { SubmitFlashLoopTxResult } from '../flash-loop-builder.ts';
 import { computeDynamicFeePlan, computeEmergencyStrictRepayShares, computeSafeRepaySharesFromMinOut, estimateAccruedMorphoDebt, planDeLeverageToTargetLtv, verifyDeLoopPostLtvInvariant } from '../flash-loop-math.ts';
 import { quoteBestFlashLoopRoute } from '../flash-loop-router.ts';
 import type { FlashLoopPositionRecord, FlashLoopTxRecord } from '../flash-loop-store.ts';
-import { maxBorrowForCollateral, resolveFlashLoopEntryPolicy, sanitizeFlashLoopError } from '../flash-loop-types.ts';
+import { computeSellPrice1e8, maxBorrowForCollateral, morphoLtvBps, resolveFlashLoopEntryPolicy, sanitizeFlashLoopError } from '../flash-loop-types.ts';
 import type { FlashLoopMode, FlashLoopRouterPreference } from '../flash-loop-types.ts';
 import { DEFAULT_EMERGENCY_MAX_GAS_GWEI, flashLoopExpectedCodeHash, flashLoopExpectedOwner, flashLoopIdentityPrivateKey, flashLoopMarketId, flashLoopOperatorAddress, flashLoopVaultAddress, planFlashLoopOperatorTx, signFlashLoopOperatorTx } from '../flash-loop-wallet.ts';
 import type { FlashLoopWalletFile } from '../flash-loop-wallet.ts';
@@ -828,8 +828,11 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
       if (params.manual && !pos && eng.wallet && !ps && params.allowedMode === 'observe') {
         throw new ContractError(409, 'onchain_state_unknown', '尚未读到金库链上仓位，无法确认无链上抵押，拒绝以观察模式执行平仓');
       }
-      const hasLivePosOrOnchain = eng.store.listActivePositions('live').length > 0
-        || Boolean(eng.wallet && ps && ps.collateral > 0n);
+      const liveVaultAddr = eng.vaultAddress();
+      const liveMarketIdLower = eng.activeMarketMeta('live').marketIdLower;
+      const hasLivePosOrOnchain = eng.store.listActivePositions('live').some(p => (
+        liveVaultAddr ? eng.positionBelongsToMarket(p, liveVaultAddr, liveMarketIdLower) : true
+      )) || Boolean(eng.wallet && ps && ps.collateral > 0n);
       const effectiveMode: FlashLoopMode = pos
         ? pos.mode
         : (params.manual
@@ -872,6 +875,16 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
         ? activeInMode
         : (pos ? [pos] : multiTargets);
 
+      if (effectiveMode === 'live' && isManual && !params.keeperMode) {
+        if (targetPositions.some(tp => tp.status === 'hedging') || eng.hedger.activeInFlightCount() > 0) {
+          throw new ContractError(409, 'hedging_in_progress', '目标持仓正在执行 STRC 开空对冲，请待对冲落定后再执行手动平仓');
+        }
+        if (eng.store.listUnsettledHedges().some(h => h.mode === 'live' && h.role === 'hedge'
+          && (targetPositions.length === 0 || targetPositions.some(tp => tp.id === h.positionId)))) {
+          throw new ContractError(409, 'unsettled_hedges', '目标持仓仍有未结清的 STRC 开空委托，请先核清原单后再执行手动平仓');
+        }
+      }
+
       let repayShares: bigint;
       let withdrawApy: bigint;
       if (params.repaySharesOverride !== undefined && params.withdrawApyOverride !== undefined) {
@@ -909,6 +922,14 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
 
       if (withdrawApy <= 0n) {
         throw new ContractError(409, 'zero_collateral', '可撤回的 apyUSD 抵押品数量为零');
+      }
+      if (effectiveMode === 'live' && livePs) {
+        if (withdrawApy > livePs.collateral) {
+          throw new ContractError(409, 'invalid_deloop_amount', '撤押数量超过金库当前链上 apyUSD 抵押总量');
+        }
+        if (repayShares > livePs.borrowShares) {
+          throw new ContractError(409, 'invalid_deloop_amount', '还债份额超过金库当前链上 borrowShares 总量');
+        }
       }
 
       const vaultAddr = eng.vaultAddress() ?? PREVIEW_DUMMY_VAULT;
@@ -981,6 +1002,25 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
       const selected = route.selected;
       const selectedRouterAddress = selected.routerAddress!;
 
+      const estimateLiveDeLoopDebt = (): bigint => {
+        if (!livePs) return 0n;
+        const snapMktForDeLoop = snapForPools.morpho.markets.find(m => lower(m.marketId) === marketMeta.marketIdLower) ?? null;
+        const deLoopLastUpdateSec: bigint | number | null = oc?.inlineMorphoMarket?.lastUpdate !== undefined && oc.inlineMorphoMarket.lastUpdate > 0n
+          ? oc.inlineMorphoMarket.lastUpdate
+          : (snapMktForDeLoop?.lastUpdate ? Math.floor(snapMktForDeLoop.lastUpdate / 1000) : null);
+        const deLoopNowSec = Math.max(Math.floor(eng.now() / 1000), oc?.blockTimestamp ? Math.floor(oc.blockTimestamp / 1000) : 0);
+        const deLoopRateStr = oc?.inlineBorrowRatePerSecondWad ?? snapMktForDeLoop?.borrowRatePerSecondRaw ?? null;
+        const deLoopRateWad = deLoopRateStr && /^\d+$/.test(deLoopRateStr) ? BigInt(deLoopRateStr) : null;
+        const deLoopApyPct = oc?.inlineBorrowApyPct ?? (snapMktForDeLoop?.borrowApy !== null && snapMktForDeLoop?.borrowApy !== undefined ? snapMktForDeLoop.borrowApy * 100 : null);
+        return estimateAccruedMorphoDebt({
+          debtRaw: livePs.debt,
+          lastUpdateSec: deLoopLastUpdateSec,
+          nowSec: deLoopNowSec,
+          borrowRatePerSecondWad: deLoopRateWad,
+          borrowApyPct: deLoopApyPct,
+        });
+      };
+
       // P0 #1 / P0 #2：按真实路由产出重算还债份额，并强验 MorphoLoopVault strictlyReducedDebtAndLtv 与可选平后投影 LTV 上限，
       // 绝不发出推高 LTV 或触发 TotalLtvExceeded() 回滚的减杠杆交易！
       if (
@@ -992,21 +1032,7 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
         && livePs.borrowShares > 0n
       ) {
         // P2-C1：用含未结应计利息的保守债务做还债份额与 LTV 校核，防止低频池长时间无交互低估债务
-        const snapMktForDeLoop = snapForPools.morpho.markets.find(m => lower(m.marketId) === marketMeta.marketIdLower) ?? null;
-        const deLoopLastUpdateSec: bigint | number | null = oc?.inlineMorphoMarket?.lastUpdate !== undefined && oc.inlineMorphoMarket.lastUpdate > 0n
-          ? oc.inlineMorphoMarket.lastUpdate
-          : (snapMktForDeLoop?.lastUpdate ? Math.floor(snapMktForDeLoop.lastUpdate / 1000) : null);
-        const deLoopNowSec = Math.max(Math.floor(eng.now() / 1000), oc?.blockTimestamp ? Math.floor(oc.blockTimestamp / 1000) : 0);
-        const deLoopRateStr = oc?.inlineBorrowRatePerSecondWad ?? snapMktForDeLoop?.borrowRatePerSecondRaw ?? null;
-        const deLoopRateWad = deLoopRateStr && /^\d+$/.test(deLoopRateStr) ? BigInt(deLoopRateStr) : null;
-        const deLoopApyPct = oc?.inlineBorrowApyPct ?? (snapMktForDeLoop?.borrowApy !== null && snapMktForDeLoop?.borrowApy !== undefined ? snapMktForDeLoop.borrowApy * 100 : null);
-        const effectiveDeLoopDebt = estimateAccruedMorphoDebt({
-          debtRaw: livePs.debt,
-          lastUpdateSec: deLoopLastUpdateSec,
-          nowSec: deLoopNowSec,
-          borrowRatePerSecondWad: deLoopRateWad,
-          borrowApyPct: deLoopApyPct,
-        });
+        const effectiveDeLoopDebt = estimateLiveDeLoopDebt();
         const topUpBudgetRaw = vs && livePs.loanBalance > 0n && vs.maxEquityTopUpPerTx > 0n
           ? (livePs.loanBalance < vs.maxEquityTopUpPerTx ? livePs.loanBalance : vs.maxEquityTopUpPerTx)
           : 0n;
@@ -1054,6 +1080,73 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
             'deloop_ltv_not_reduced',
             checkMin.reason ?? '减杠杆路由报价不足以严格降低 LTV 至目标安全线以下，已拒绝提交',
           );
+        }
+      }
+
+      if (effectiveMode === 'live' && isManual && !isEmergency && !params.keeperMode) {
+        const effectiveDeLoopDebt = estimateLiveDeLoopDebt();
+        const topUpBudgetRaw = vs && livePs && livePs.loanBalance > 0n && vs.maxEquityTopUpPerTx > 0n
+          ? (livePs.loanBalance < vs.maxEquityTopUpPerTx ? livePs.loanBalance : vs.maxEquityTopUpPerTx)
+          : 0n;
+        if (vs && vs.minSellPrice > 0n) {
+          const emergencyFloorActive = Boolean(
+            livePs && vs.emergencyLtvBps > 0
+            && effectiveDeLoopDebt > maxBorrowForCollateral(livePs.collateral, livePs.oraclePrice, vs.emergencyLtvBps)
+            && repayShares > 0n
+            && verifyDeLoopPostLtvInvariant({
+              beforeCollateralRaw: livePs.collateral,
+              beforeDebtRaw: effectiveDeLoopDebt,
+              beforeBorrowSharesRaw: livePs.borrowShares,
+              withdrawCollateralRaw: withdrawApy,
+              repaySharesRaw: repayShares,
+            }).ok,
+          );
+          const effectiveMinSell = emergencyFloorActive && vs.emergencyMinSellPrice > 0n ? vs.emergencyMinSellPrice : vs.minSellPrice;
+          const worstSellPrice1e8 = computeSellPrice1e8(selected.minOutRaw, withdrawApy, loanDec);
+          if (worstSellPrice1e8 === null || worstSellPrice1e8 < effectiveMinSell) {
+            const worstStr = worstSellPrice1e8 !== null ? (Number(worstSellPrice1e8) / 1e8).toFixed(6) : '-';
+            const minStr = (Number(effectiveMinSell) / 1e8).toFixed(6);
+            throw new ContractError(
+              409,
+              'price_below_vault_min_sell',
+              `平仓最坏卖价 ${worstStr} ${marketMeta.loanSymbol}/apyUSD 低于金库链上 ${emergencyFloorActive ? 'emergencyMinSellPrice' : 'minSellPrice'} 护栏 ${minStr}（若确认按市价平仓试单，请先由冷钱包调整 GuardConfig 或改用冷钱包 ownerDeLoop）`,
+            );
+          }
+        }
+        if (livePs && effectiveDeLoopDebt > 0n && livePs.borrowShares > 0n) {
+          const repayAssetsEst = (effectiveDeLoopDebt * repayShares + livePs.borrowShares - 1n) / livePs.borrowShares;
+          if (repayAssetsEst > selected.expectedOutRaw + topUpBudgetRaw) {
+            throw new ContractError(
+              409,
+              'deloop_topup_insufficient',
+              `预计还债 ${scaleBigInt(repayAssetsEst, loanDec, 2)} ${marketMeta.loanSymbol} 超过平仓卖出预计所得与金库补足上限（${scaleBigInt(selected.expectedOutRaw + topUpBudgetRaw, loanDec, 2)}）`,
+            );
+          }
+          if (!effectiveCloseAll && !params.repayFromSwapProceeds && livePs.collateral > withdrawApy) {
+            const remCol = livePs.collateral - withdrawApy;
+            const remDebt = effectiveDeLoopDebt > repayAssetsEst ? effectiveDeLoopDebt - repayAssetsEst : 0n;
+            const beforeLtvBps = morphoLtvBps(effectiveDeLoopDebt, livePs.collateral, livePs.oraclePrice);
+            const afterLtvBps = morphoLtvBps(remDebt, remCol, livePs.oraclePrice);
+            if (vs && beforeLtvBps <= vs.maxLtvBps && afterLtvBps > vs.maxLtvBps) {
+              throw new ContractError(
+                409,
+                'deloop_post_ltv_exceeded',
+                `部分平仓后预计 LTV ${(afterLtvBps / 100).toFixed(2)}% 超过金库上限 ${(vs.maxLtvBps / 100).toFixed(2)}%（链上将回滚 TotalLtvExceeded），请提高还债份额或改用全部平仓`,
+              );
+            }
+            if (vs && beforeLtvBps > vs.maxLtvBps) {
+              const inv = verifyDeLoopPostLtvInvariant({
+                beforeCollateralRaw: livePs.collateral,
+                beforeDebtRaw: effectiveDeLoopDebt,
+                beforeBorrowSharesRaw: livePs.borrowShares,
+                withdrawCollateralRaw: withdrawApy,
+                repaySharesRaw: repayShares,
+              });
+              if (!inv.ok) {
+                throw new ContractError(409, 'deloop_ltv_not_reduced', inv.reason ?? '当前 LTV 已超金库上限，部分平仓必须严格降低债务与 LTV');
+              }
+            }
+          }
         }
       }
 
@@ -1330,6 +1423,7 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
         }
       });
       params.markDispatched?.();
+      eng.onWakeFeed?.();
 
       const submitRes = await submitFlashLoopTransaction({
         rawTx: signed.raw,

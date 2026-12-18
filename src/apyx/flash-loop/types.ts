@@ -16,8 +16,8 @@ import { MORPHO_LOOP_UINT256_MAX } from '../flash-loop-codec.ts';
 import type { CurveNgPoolState, LocalCurveApyPoolBundle } from '../flash-loop-math.ts';
 import type { DirectQuoteProvider, DirectSubpathKind, FlashLoopRouteCandidate, FlashLoopTradeDirection } from '../flash-loop-router.ts';
 import type { FlashLoopHedgeRole, FlashLoopPositionRecord, FlashLoopStats, FlashLoopTxRecord, FlashLoopUnlockRecord } from '../flash-loop-store.ts';
-import { FLASH_LOOP_CONFIG_BOUNDS, FLASH_LOOP_CONTRACTS, sanitizeFlashLoopError } from '../flash-loop-types.ts';
-import type { ApyxAutoResumeView, FlashLoopConfig, FlashLoopMarketKey, FlashLoopMode, FlashLoopRouterMode, FlashLoopSizingCapReason, FlashLoopSizingPlan, FlashLoopStatus } from '../flash-loop-types.ts';
+import { FLASH_LOOP_CONFIG_BOUNDS, FLASH_LOOP_CONTRACTS, FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS, sanitizeFlashLoopError } from '../flash-loop-types.ts';
+import type { ApyxAutoResumeView, FlashLoopConfig, FlashLoopMarketKey, FlashLoopMode, FlashLoopRouterMode, FlashLoopRouterPreference, FlashLoopSizingCapReason, FlashLoopSizingPlan, FlashLoopStatus } from '../flash-loop-types.ts';
 import type { FailoverFlashLoopRpc, FlashLoopOnchainStatus, SerializedFlashLoopGuardConfig } from '../flash-loop-wallet.ts';
 import type { BlockHeadWatcherStatus, WebSocketConstructor } from '../flash-loop-watcher.ts';
 import type { ApyxL205Coordinator } from '../l205-coordinator.ts';
@@ -101,6 +101,11 @@ export const OPEN_LOOP_COOLDOWN_SEC = 12;
 /** 单笔自有本金下限（loanToken 最小单位，按市场小数位精确换算：USDC 6 位、apxUSD 18 位）。 */
 export function minFlashLoopEquityRaw(loanDecimals: number): bigint {
   return BigInt(FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc.min) * 10n ** BigInt(loanDecimals);
+}
+
+/** 主网小额实盘试单单笔自有本金下限（loanToken 最小单位，5 USDC / 5 apxUSD）。 */
+export function minFlashLoopLiveTestEquityRaw(loanDecimals: number): bigint {
+  return BigInt(FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS.min) * 10n ** BigInt(loanDecimals);
 }
 
 export const HEDGE_SLICE_THRESHOLD_USD = 10_000;
@@ -319,6 +324,106 @@ export interface FlashLoopQuoteSnapshot {
   candidates: FlashLoopRouteCandidateView[];
   sizing?: FlashLoopSizingPlanView | null;
   reason: string | null;
+  quotedAt: number;
+}
+
+export interface FlashLoopLiveTestGuardCheck {
+  ok: boolean;
+  worstPrice1e8: string | null;
+  expectedPrice1e8: string | null;
+  limitPrice1e8: string | null;
+  limitKind: 'maxBuyPrice' | 'minSellPrice' | 'emergencyMinSellPrice' | 'none';
+  code: string | null;
+  message: string | null;
+}
+
+export interface FlashLoopLiveTestOpenHedgeCheck {
+  enabled: boolean;
+  configured: boolean;
+  accountId: string | null;
+  ok: boolean;
+  expectedQty: string | null;
+  expectedNotionalUsd: number | null;
+  minQty: string | null;
+  minNotionalUsd: number | null;
+  minRequiredEquityUsdc: number | null;
+  marginOk: boolean | null;
+  marginReason: string | null;
+  l205Ok: boolean;
+  l205Reason: string | null;
+  reason: string | null;
+}
+
+export interface FlashLoopLiveTestCloseLtvCheck {
+  ok: boolean;
+  isPartialClose: boolean;
+  beforeLtvBps: number | null;
+  afterLtvBps: number | null;
+  vaultMaxLtvBps: number | null;
+  strictlyReduced: boolean | null;
+  code: string | null;
+  message: string | null;
+}
+
+export interface FlashLoopLiveTestCloseTopUpCheck {
+  ok: boolean;
+  estimatedRepayAssetsRaw: string | null;
+  expectedSwapOutRaw: string | null;
+  minSwapOutRaw: string | null;
+  topUpNeededAtExpectedRaw: string | null;
+  topUpNeededAtMinRaw: string | null;
+  topUpBudgetRaw: string | null;
+  code: string | null;
+  message: string | null;
+}
+
+export interface FlashLoopLiveTestCloseUnwindCheck {
+  applicable: boolean;
+  forceCloseShortOnly: boolean;
+  binanceConfigured: boolean;
+  accountId: string | null;
+  accountIssue: string | null;
+  currentNetShort: string;
+  estimatedUnwindQty: string;
+  remainingShortAfterClose: string;
+  partialRemainderBelowMinQty: boolean;
+  warning: string | null;
+}
+
+export interface FlashLoopLiveTestPreview {
+  ok: boolean;
+  direction: FlashLoopTradeDirection;
+  marketKey: FlashLoopMarketKey;
+  loanSymbol: 'USDC' | 'apxUSD';
+  loanDecimals: number;
+  routerPreference: FlashLoopRouterPreference;
+  vaultAddress: string | null;
+  vaultLoanBalanceRaw: string | null;
+  remainingEquityBudgetRaw: string | null;
+  maxEquityPerTxRaw: string | null;
+  vaultCollateralRaw: string | null;
+  vaultDebtRaw: string | null;
+  vaultBorrowSharesRaw: string | null;
+  allowOperatorDeLoop: boolean | null;
+  vaultPaused: boolean | null;
+  equityUsdc?: number;
+  effectiveEquityRaw?: string | null;
+  sizing?: FlashLoopSizingPlanView | null;
+  hedgeCheck?: FlashLoopLiveTestOpenHedgeCheck | null;
+  closeAll?: boolean;
+  positionId?: string | null;
+  closeRatioPct?: number | null;
+  forceCloseShortOnly?: boolean;
+  targetPositionIds?: string[];
+  resolvedWithdrawApyRaw?: string | null;
+  resolvedRepayShares?: string | null;
+  ltvCheck?: FlashLoopLiveTestCloseLtvCheck | null;
+  topUpCheck?: FlashLoopLiveTestCloseTopUpCheck | null;
+  unwindCheck?: FlashLoopLiveTestCloseUnwindCheck | null;
+  quote: FlashLoopQuoteSnapshot | null;
+  guardCheck: FlashLoopLiveTestGuardCheck | null;
+  blockers: string[];
+  warnings: string[];
   quotedAt: number;
 }
 

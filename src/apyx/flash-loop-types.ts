@@ -233,6 +233,37 @@ export const FLASH_LOOP_CONFIG_BOUNDS = {
   maxConsecutiveReverts: { min: 1, max: 10 },
 } as const;
 
+/** 主网小额实盘试单自有本金边界（独立于常规自动策略 100 起步门槛，严禁改动自动策略下限）。 */
+export const FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS = {
+  min: 5,
+  max: 1_000,
+} as const;
+
+/**
+ * 纯 BigInt 计算开仓最坏买价（1e8 标度 loanToken / collateralToken，向上取整，与 MorphoLoopVault maxBuyPrice 交叉乘法语义等价）。
+ * 当 col18 <= 0 或 loanRaw < 0 或小数位非法时返回 null。
+ */
+export function computeBuyPrice1e8(loanRaw: bigint, col18: bigint, loanDecimals: number): bigint | null {
+  if (loanRaw < 0n || col18 <= 0n || !Number.isInteger(loanDecimals) || loanDecimals < 0 || loanDecimals > 26) {
+    return null;
+  }
+  if (loanRaw === 0n) return 0n;
+  const scale = 10n ** BigInt(26 - loanDecimals);
+  return (loanRaw * scale + col18 - 1n) / col18;
+}
+
+/**
+ * 纯 BigInt 计算平仓最坏卖价（1e8 标度 loanToken / collateralToken，向下取整，与 MorphoLoopVault minSellPrice 交叉乘法语义等价）。
+ * 当 withdrawCol18 <= 0 或 loanOutRaw < 0 或小数位非法时返回 null。
+ */
+export function computeSellPrice1e8(loanOutRaw: bigint, withdrawCol18: bigint, loanDecimals: number): bigint | null {
+  if (loanOutRaw < 0n || withdrawCol18 <= 0n || !Number.isInteger(loanDecimals) || loanDecimals < 0 || loanDecimals > 26) {
+    return null;
+  }
+  const scale = 10n ** BigInt(26 - loanDecimals);
+  return (loanOutRaw * scale) / withdrawCol18;
+}
+
 /** 按 Morpho 市场区分的推荐策略初值（依据 2026-07~12 主网实盘插针回测校准；不改变既有 SQLite 已保存配置）。 */
 export const FLASH_LOOP_MARKET_DEFAULTS: Readonly<Record<
   FlashLoopMarketKey,

@@ -13,8 +13,8 @@ import { compareApyDiscountPct, computeApyFullNavMetrics, computeDynamicFeePlan,
 import { quoteBestFlashLoopRoute } from '../flash-loop-router.ts';
 import type { FlashLoopRouteCandidate } from '../flash-loop-router.ts';
 import type { FlashLoopPositionInsert, FlashLoopPositionRecord, FlashLoopTxRecord } from '../flash-loop-store.ts';
-import { FLASH_LOOP_CONFIG_BOUNDS, maxBorrowForCollateral, maxFlashForCollateral, planFlashLoopSizing, resolveFlashLoopEntryPolicy, sanitizeFlashLoopError } from '../flash-loop-types.ts';
-import type { FlashLoopEntryPolicy, FlashLoopRouterPreference, FlashLoopSizingPlan } from '../flash-loop-types.ts';
+import { FLASH_LOOP_CONFIG_BOUNDS, computeBuyPrice1e8, maxBorrowForCollateral, maxFlashForCollateral, planFlashLoopSizing, resolveFlashLoopEntryPolicy, sanitizeFlashLoopError } from '../flash-loop-types.ts';
+import type { FlashLoopEntryPolicy, FlashLoopMode, FlashLoopRouterPreference, FlashLoopSizingPlan } from '../flash-loop-types.ts';
 import { flashLoopExpectedCodeHash, flashLoopIdentityPrivateKey, flashLoopMarketId, flashLoopOperatorAddress, flashLoopVaultAddress, planFlashLoopOperatorTx, signFlashLoopOperatorTx } from '../flash-loop-wallet.ts';
 import type { FlashLoopOnchainStatus } from '../flash-loop-wallet.ts';
 import type { BlockHeadInfo, CurveSwapLogEvent } from '../flash-loop-watcher.ts';
@@ -220,11 +220,17 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
   expectedSessionId: string | null;
   signal: AbortSignal;
   manual: boolean;
+  targetMode?: FlashLoopMode;
+  minEquityRawOverride?: bigint;
+  minEquityLabelOverride?: string;
+  standaloneLiveTest?: boolean;
+  recheckL205BeforeSign?: () => void;
   mevShareHint?: MevShareHintEvent;
   markDispatched?: () => void;
 }): Promise<{ tx: FlashLoopTxRecord; position: FlashLoopPositionRecord | null }> {
   return eng.enqueueTxWork(async () => {
     const { blockNumber, ctx, routerPreference, equityUsdc, signal, manual, mevShareHint, markDispatched } = params;
+    const effectiveMode: FlashLoopMode = params.targetMode ?? eng.mode;
     const cfg = eng.configState.config;
     const configRevAtStart = eng.configState.revision;
     const walletEpochAtStart = eng.walletEpoch;
@@ -234,17 +240,30 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
       const u6 = BigInt(Math.max(0, Math.round(amount * 1e6)));
       return loanDec >= 6 ? u6 * (10n ** BigInt(loanDec - 6)) : u6 / (10n ** BigInt(6 - loanDec));
     };
+    const assertStandaloneStateValid = (stage: string): void => {
+      if (
+        eng.controlEpoch !== params.expectedEpoch
+        || eng.status === 'halted'
+        || eng.pendingAutoResume !== null
+        || (eng.status === 'running' && eng.mode === 'observe')
+        || (params.expectedSessionId !== null && eng.sessionId !== params.expectedSessionId)
+      ) {
+        throw new ContractError(409, 'session_changed', `${stage}期间引擎状态已变更、触发熔断或切换为观察运行态（L202），已取消本次实盘试单`);
+      }
+    };
 
-    if (!manual && (eng.controlEpoch !== params.expectedEpoch || eng.sessionId !== params.expectedSessionId || eng.status !== 'running')) {
+    if (params.standaloneLiveTest) {
+      assertStandaloneStateValid('试单排队');
+    } else if (!manual && (eng.controlEpoch !== params.expectedEpoch || eng.sessionId !== params.expectedSessionId || eng.status !== 'running')) {
       throw new ContractError(409, 'session_changed', '会话状态已变更，取消本次开仓');
     }
-    if (eng.mode === 'live') {
+    if (effectiveMode === 'live') {
       const marketMismatch = eng.checkLiveMarketConfigMismatch();
       if (marketMismatch) {
         throw new ContractError(409, 'market_mismatch', marketMismatch);
       }
     }
-    if (eng.store.listPendingExecTxs(eng.mode, eng.vaultAddress(), eng.operatorAddress()).length > 0) {
+    if (eng.store.listPendingExecTxs(effectiveMode, eng.vaultAddress(), eng.operatorAddress()).length > 0) {
       throw new ContractError(409, 'tx_pending', '已有在途循环贷链上交易尚未结清');
     }
 
@@ -261,12 +280,12 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
         throw new ContractError(409, 'sizing_rejected', eng.lastError);
       }
     };
-    if (eng.mode === 'live') requireOpeningBasis(marketOc);
+    if (effectiveMode === 'live') requireOpeningBasis(marketOc);
     const ps = marketOc?.positionState ?? null;
     const vs = marketOc?.vaultState ?? null;
-    const vaultCurrentDebt6 = eng.debtForOpening(ps?.debt, ctx.openingAccrual);
-    const debtRoundingReserveRaw = eng.openingDebtReserve();
-    const vaultCurrentCol18 = eng.mode === 'live' && ps ? ps.collateral : eng.sumObserveCol18();
+    const vaultCurrentDebt6 = eng.debtForOpening(ps?.debt, ctx.openingAccrual, undefined, effectiveMode);
+    const debtRoundingReserveRaw = eng.openingDebtReserve(effectiveMode);
+    const vaultCurrentCol18 = effectiveMode === 'live' && ps ? ps.collateral : eng.sumObserveCol18();
     const cfgMaxDebt6 = toLoanRaw(cfg.maxTotalDebtUsdc);
     const vaultMaxDebt6 = vs && vs.maxTotalDebt < cfgMaxDebt6 ? vs.maxTotalDebt : cfgMaxDebt6;
     const vaultMaxLtvBps = vs ? vs.maxLtvBps : marketMeta.lltvBps - 400;
@@ -275,10 +294,10 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
 
     // 本金不足时缩量：实际本金取 min(单笔本金, 金库可用余额, 剩余本金预算, 链上 maxEquityPerTx)，
     // 缩量后低于单笔本金下限才拒绝；P2-5：在预估/模拟前拦截，避免无效 estimateGas 累计回滚计数
-    const minEquityRaw = minFlashLoopEquityRaw(loanDec);
-    const minEquityLabel = `${FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc.min} ${marketMeta.loanSymbol}`;
+    const minEquityRaw = params.minEquityRawOverride ?? minFlashLoopEquityRaw(loanDec);
+    const minEquityLabel = params.minEquityLabelOverride ?? `${FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc.min} ${marketMeta.loanSymbol}`;
     let maxEquityRaw = equityUsdc6;
-    if (eng.mode === 'live') {
+    if (effectiveMode === 'live') {
       if (ps && ps.loanBalance < maxEquityRaw) maxEquityRaw = ps.loanBalance;
       if (vs && vs.remainingEquityBudget < maxEquityRaw) maxEquityRaw = vs.remainingEquityBudget;
       if (vs && vs.maxEquityPerTx < maxEquityRaw) maxEquityRaw = vs.maxEquityPerTx;
@@ -360,7 +379,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
     let sameRungSlippageRetried = false;
     let forceExternalRateSizing = false;
     const resolveStrcFundingAnnualizedPct = (snapshot = params.snap): number => {
-      if (!eng.hedgeActiveForCurrentConfig()) return 0;
+      if (!eng.hedgeActiveForCurrentConfig(effectiveMode)) return 0;
       const { strc } = snapshot;
       const input = {
         venues: strc.venues,
@@ -390,7 +409,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
     const checkQuotedNetEv = (total: bigint, flash: bigint, expectedOut: bigint, minOut: bigint,
       snapshot: ApyxSnapshotView, rates: typeof ctx, basis: typeof quoteBasis) => {
       if (rates.borrowApy === null) {
-        if (eng.mode === 'live') throw new ContractError(409, 'morpho_apy_missing', '实盘缺少 Morpho 实时借款 APY 数据');
+        if (effectiveMode === 'live') throw new ContractError(409, 'morpho_apy_missing', '实盘缺少 Morpho 实时借款 APY 数据');
         return;
       }
       const ev = estimateFlashLoopOpenNetEv({
@@ -405,7 +424,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
         morphoTotalBorrowLoanRaw: rates.totalBorrowRaw,
         gasCostUsd: estGasUsd,
         loanTokenPriceUsd,
-        hedgeEnabled: eng.hedgeActiveForCurrentConfig(),
+        hedgeEnabled: eng.hedgeActiveForCurrentConfig(effectiveMode),
         hedgeRatio: cfg.hedgeRatio,
         strcFundingAnnualizedPct: resolveStrcFundingAnnualizedPct(snapshot),
         maxBribeUsd,
@@ -417,7 +436,9 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
     };
 
     while (attemptIdx < attemptPolicies.length) {
-      if (!manual && (eng.controlEpoch !== params.expectedEpoch || eng.sessionId !== params.expectedSessionId || eng.status !== 'running')) {
+      if (params.standaloneLiveTest) {
+        assertStandaloneStateValid('试单报价');
+      } else if (!manual && (eng.controlEpoch !== params.expectedEpoch || eng.sessionId !== params.expectedSessionId || eng.status !== 'running')) {
         throw new ContractError(409, 'session_changed', '会话状态已变更，取消本次开仓');
       }
       if (signal.aborted) {
@@ -485,7 +506,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
           ...(ctx.morphoSingletonLoanBalanceRaw !== null ? { morphoSingletonLoanBalanceRaw: ctx.morphoSingletonLoanBalanceRaw } : {}),
           gasCostUsd: estGasUsd,
           loanTokenPriceUsd,
-          hedgeEnabled: eng.hedgeActiveForCurrentConfig(),
+          hedgeEnabled: eng.hedgeActiveForCurrentConfig(effectiveMode),
           hedgeRatio: cfg.hedgeRatio,
           strcFundingAnnualizedPct: resolveStrcFundingAnnualizedPct(),
           maxBribeUsd,
@@ -561,7 +582,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
             morphoTotalBorrowLoanRaw: ctx.totalBorrowRaw,
             gasCostUsd: estGasUsd,
             loanTokenPriceUsd,
-            hedgeEnabled: eng.hedgeActiveForCurrentConfig(),
+            hedgeEnabled: eng.hedgeActiveForCurrentConfig(effectiveMode),
             hedgeRatio: cfg.hedgeRatio,
             strcFundingAnnualizedPct: resolveStrcFundingAnnualizedPct(),
             maxBribeUsd,
@@ -615,10 +636,10 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
         operatorAddress: opAddr,
         maxSlippageBps: cfg.maxSlippageBps,
         routerPreference,
-        allowParaswap: eng.mode === 'live' ? marketOc?.paraswapAllowed === true : (marketOc?.paraswapAllowed ?? true),
-        allowPendle: eng.mode === 'live' ? marketOc?.pendleAllowed === true : (marketOc?.pendleAllowed ?? true),
-        allowCurveNg: eng.mode === 'live' ? marketOc?.curveNgAllowed === true : (marketOc?.curveNgAllowed ?? false),
-        allowAdapter: eng.mode === 'live' ? marketOc?.adapterAllowed === true : (marketOc?.adapterAllowed ?? false),
+        allowParaswap: effectiveMode === 'live' ? marketOc?.paraswapAllowed === true : (marketOc?.paraswapAllowed ?? true),
+        allowPendle: effectiveMode === 'live' ? marketOc?.pendleAllowed === true : (marketOc?.pendleAllowed ?? true),
+        allowCurveNg: effectiveMode === 'live' ? marketOc?.curveNgAllowed === true : (marketOc?.curveNgAllowed ?? false),
+        allowAdapter: effectiveMode === 'live' ? marketOc?.adapterAllowed === true : (marketOc?.adapterAllowed ?? false),
         adapterAddress: eng.wallet?.adapterAddress ?? null,
         localPools: localPools ?? undefined,
         directQuote: eng.directQuote,
@@ -737,7 +758,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
         if (postCheck.recommendedFlashLoanRaw > 0n && postCheck.recommendedFlashLoanRaw < candFlashRaw) {
           const adjEquity = candTotalLoanRaw - postCheck.recommendedFlashLoanRaw;
           const canCoverEquity = adjEquity <= maxEquityRaw
-            && (eng.mode !== 'live'
+            && (effectiveMode !== 'live'
               || (ps && ps.loanBalance >= adjEquity && (!vs || (adjEquity <= vs.maxEquityPerTx && adjEquity <= vs.remainingEquityBudget))));
           if (canCoverEquity) {
             candFlashRaw = postCheck.recommendedFlashLoanRaw;
@@ -782,11 +803,11 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
       break;
     }
 
-    const enableHedge = eng.hedgeActiveForCurrentConfig();
+    const enableHedge = eng.hedgeActiveForCurrentConfig(effectiveMode);
     const boundBinanceAccountKey = enableHedge ? hedgeAccountKey(eng.binanceBinding) : null;
 
     // 观察模式：全流程链上读 + 真实并行比价 + 模拟落盘，绝不签发实盘交易或调用 Binance 下单
-    if (eng.mode === 'observe') {
+    if (effectiveMode === 'observe') {
       const nowMs = eng.now();
       const txId = randomUUID();
       const posId = randomUUID();
@@ -885,7 +906,9 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
     if (!eng.wallet) throw new ContractError(409, 'wallet_missing', '未配置循环贷金库热钱包');
     const liveWallet = eng.ensureWalletOnDisk(eng.wallet);
     if (!liveWallet) throw new ContractError(409, 'wallet_revoked', '磁盘热钱包文件已吊销（L207）');
-    if (!manual && (eng.controlEpoch !== params.expectedEpoch || eng.sessionId !== params.expectedSessionId || eng.status !== 'running')) {
+    if (params.standaloneLiveTest) {
+      assertStandaloneStateValid('试单执行');
+    } else if (!manual && (eng.controlEpoch !== params.expectedEpoch || eng.sessionId !== params.expectedSessionId || eng.status !== 'running')) {
       throw new ContractError(409, 'session_changed', '会话状态已变更，取消本次实盘开仓');
     }
 
@@ -893,11 +916,11 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
     const checkOpeningWindow = (remainingBlocks: number, current: typeof ctx) => {
       const latest = eng.onchainStatus;
       const position = latest?.positionState;
-      if (!position || !latest.vaultState || !latest.marketMatches || eng.activeMarketMeta().marketKey !== marketMeta.marketKey) {
+      if (!position || !latest.vaultState || !latest.marketMatches || eng.activeMarketMeta(effectiveMode).marketKey !== marketMeta.marketKey) {
         throw new ContractError(409, 'onchain_missing', '无法核对打包窗口内的金库状态');
       }
       requireOpeningBasis(latest);
-      const debt = eng.debtForOpening(position.debt, current.openingAccrual, remainingBlocks);
+      const debt = eng.debtForOpening(position.debt, current.openingAccrual, remainingBlocks, effectiveMode);
       const limit = chosenPolicy.rungMaxTotalDebtRaw ?? vaultMaxDebt6;
       const capacity = maxFlashForCollateral(
         effectiveMinColOut, current.oraclePrice24 ?? 0n, sizing.targetOracleLtvCapBps, latest.vaultState.maxLtvBps,
@@ -908,7 +931,17 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
         throw new ContractError(409, 'sizing_rejected', eng.lastError);
       }
     };
-    checkOpeningWindow(cfg.blockDeadlineOffset, eng.deriveMarketContext(params.snap));
+    checkOpeningWindow(cfg.blockDeadlineOffset, eng.deriveMarketContext(params.snap, undefined, effectiveMode));
+
+    if (params.standaloneLiveTest && vs && vs.maxBuyPrice > 0n) {
+      const worstBuyPrice1e8 = computeBuyPrice1e8(totalLoanRaw, effectiveMinColOut, loanDec);
+      if (worstBuyPrice1e8 === null || worstBuyPrice1e8 > vs.maxBuyPrice) {
+        const worstStr = worstBuyPrice1e8 !== null ? (Number(worstBuyPrice1e8) / 1e8).toFixed(6) : '-';
+        const maxStr = (Number(vs.maxBuyPrice) / 1e8).toFixed(6);
+        eng.lastError = `开仓最坏买价 ${worstStr} ${marketMeta.loanSymbol}/apyUSD 高于金库链上 maxBuyPrice 护栏 ${maxStr}（当前非插针市价或滑点偏大；若确认做常态小额试单，请先由冷钱包调整 GuardConfig）`;
+        throw new ContractError(409, 'price_exceeds_vault_max_buy', eng.lastError);
+      }
+    }
 
     let openQuotaNotionalUsd = (Number(finalEquityRaw + finalFlashRaw) / (10 ** loanDec)) * loanTokenPriceUsd;
     if (enableHedge) {
@@ -1073,7 +1106,10 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
     if (eng.configState.revision !== configRevAtStart) {
       throw new ContractError(409, 'config_changed', '开仓规划期间风控参数已修订（L089），已取消本次签名');
     }
-    if (eng.controlEpoch !== params.expectedEpoch || eng.sessionId !== params.expectedSessionId || eng.status !== 'running' || eng.mode !== 'live') {
+    if (params.standaloneLiveTest) {
+      assertStandaloneStateValid('试单规划');
+      params.recheckL205BeforeSign?.();
+    } else if (eng.controlEpoch !== params.expectedEpoch || eng.sessionId !== params.expectedSessionId || eng.status !== 'running' || eng.mode !== 'live') {
       throw new ContractError(409, 'session_changed', '开仓规划期间会话状态已变更或已停机（L202），已取消本次签名');
     }
 
@@ -1197,6 +1233,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
         eng.store.insertTx(txRec);
       });
       markDispatched?.();
+      eng.onWakeFeed?.();
 
       let submitRes: SubmitFlashLoopTxResult;
       if (mevShareHint) {

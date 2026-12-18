@@ -16,7 +16,7 @@ import type { ApyxSnapshotView } from '../model.ts';
 import type { ApyxReceiptSearches } from '../wallet.ts';
 import type { FlashLoopStrcHedger } from './hedger.ts';
 import type { SaleAllocation } from './receipt-events.ts';
-import type { ActiveFlashLoopMarketMeta, FlashLoopHaltKind, FlashLoopHistoryView, FlashLoopLoopContext, FlashLoopQuoteSnapshot, FlashLoopStateView, OperatorRepayTxContext, ReorgPositionSnapshot, openingBasis } from './types.ts';
+import type { ActiveFlashLoopMarketMeta, FlashLoopHaltKind, FlashLoopHistoryView, FlashLoopLiveTestPreview, FlashLoopLoopContext, FlashLoopQuoteSnapshot, FlashLoopStateView, OperatorRepayTxContext, ReorgPositionSnapshot, openingBasis } from './types.ts';
 
 export interface FlashLoopEngineHost {
   readonly store: ApyxFlashLoopStore;
@@ -119,6 +119,7 @@ export interface FlashLoopEngineHost {
   tickInFlight: Promise<void> | null;
   rotatingOperator: boolean;
   maintenanceInFlight: number;
+  inFlightLiveTestOpenCount: number;
   lifecycleQueue: Promise<unknown>;
   txExecQueue: Promise<unknown>;
   reconcileQueue: Promise<void>;
@@ -146,8 +147,8 @@ export interface FlashLoopEngineHost {
   clearLiveAutoResumeIfAny(): void;
   blockAutoResume(intent: FlashLoopRuntimeIntent | null, reason: string, attempts?: number): void;
   initAutoResumeFromDisk(): void;
-  scheduleHalt(reason: string, kind?: FlashLoopHaltKind): void;
-  triggerHalt(reason: string, kind?: FlashLoopHaltKind): Promise<void>;
+  scheduleHalt(reason: string, kind?: FlashLoopHaltKind, modeOverride?: FlashLoopMode): void;
+  triggerHalt(reason: string, kind?: FlashLoopHaltKind, modeOverride?: FlashLoopMode): Promise<void>;
   setLastKnownCappedCr(cr: number | null): void;
   resetVaultRatePeak(overridePeak?: number | null): { previousPeak: number | null; peak: number | null };
   resetSupplyBaseline(overrideSupply?: number | null): Promise<{ previousSupply: number | null; baselineSupply: number | null }>;
@@ -188,7 +189,7 @@ export interface FlashLoopEngineHost {
   createExecutionRpc(wallet: FlashLoopWalletFile | null, signal: AbortSignal): RpcClient;
   refreshWalletOnchainState(signal: AbortSignal, force?: boolean, minBlockNumber?: number, allowHeadReuse?: boolean): Promise<boolean>;
   refreshL205Status(signal: AbortSignal, force?: boolean): Promise<void>;
-  sampleStrcPrice(snap: ApyxSnapshotView, signal: AbortSignal): Promise<{ price: number | null; fresh: boolean; fromBinanceConnector: boolean }>;
+  sampleStrcPrice(snap: ApyxSnapshotView, signal: AbortSignal, forMode?: FlashLoopMode): Promise<{ price: number | null; fresh: boolean; fromBinanceConnector: boolean }>;
   openingStrcAtSign(snap: ApyxSnapshotView): { price: number | null; fromBinance: boolean };
   computeStrcDrop5mPct(): number | null;
   deriveMarketContext(snap: ApyxSnapshotView, strcOverride?: number | null, forMode?: FlashLoopMode, strcFromBinance?: boolean): {
@@ -237,7 +238,7 @@ export interface FlashLoopEngineHost {
   checkFundamentalAnomalies(snap: ApyxSnapshotView, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>): { ok: true } | { ok: false; code: string; message: string; halt: boolean; haltKind: FlashLoopHaltKind };
   evaluateBlock(blockNumber: number, signal: AbortSignal): Promise<void>;
   readFreshLatestBlockNumber(rpc: RpcClient, fallback: number): Promise<number>;
-  checkOpenSafetyGates(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, nowMs: number, options: { checkOpportunity: boolean; forMevShare?: boolean }): { ok: true } | { ok: false; code: string; message: string; halt?: boolean; haltKind?: FlashLoopHaltKind; silent?: boolean };
+  checkOpenSafetyGates(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, nowMs: number, options: { checkOpportunity: boolean; forMevShare?: boolean; forMode?: FlashLoopMode; routerPreferenceOverride?: FlashLoopRouterPreference; binanceAccountConfirmed?: boolean }): { ok: true } | { ok: false; code: string; message: string; halt?: boolean; haltKind?: FlashLoopHaltKind; silent?: boolean };
   canOpenNewLoop(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, nowMs: number): boolean;
   evaluateActivePositionExits(blockNumber: number, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, signal: AbortSignal, expectedEpoch: number, expectedSessionId: string | null): Promise<void>;
   executeEmergencyDeLeverage(params: {
@@ -260,6 +261,11 @@ export interface FlashLoopEngineHost {
     expectedSessionId: string | null;
     signal: AbortSignal;
     manual: boolean;
+    targetMode?: FlashLoopMode;
+    minEquityRawOverride?: bigint;
+    minEquityLabelOverride?: string;
+    standaloneLiveTest?: boolean;
+    recheckL205BeforeSign?: () => void;
     mevShareHint?: MevShareHintEvent;
     markDispatched?: () => void;
   }): Promise<{ tx: FlashLoopTxRecord; position: FlashLoopPositionRecord | null }>;
@@ -352,8 +358,8 @@ export interface FlashLoopEngineHost {
   hasCompleteHedgeFills(pos: FlashLoopPositionRecord): boolean;
   settledPnl(pos: FlashLoopPositionRecord, cash: number | null): number | null;
   tryFinalizePosition(positionId: string, forceShortOnly: boolean): void;
-  debtForOpening(bookDebt: bigint | undefined, accrual: Parameters<typeof estimateAccruedMorphoDebt>[0] | null, blocksAhead?: number): bigint;
-  openingDebtReserve(): bigint;
+  debtForOpening(bookDebt: bigint | undefined, accrual: Parameters<typeof estimateAccruedMorphoDebt>[0] | null, blocksAhead?: number, forMode?: FlashLoopMode): bigint;
+  openingDebtReserve(forMode?: FlashLoopMode): bigint;
   sumObserveCol18(): bigint;
   saveConfig(input: { requestId: string; expectedRevision: unknown; config: unknown }, subject: string): Promise<FlashLoopStateView>;
   start(input: {
@@ -373,6 +379,16 @@ export interface FlashLoopEngineHost {
     routerPreference?: unknown;
     equityUsdc?: unknown;
   }, subject: string): Promise<FlashLoopStateView>;
+  liveTestOpen(input: {
+    requestId: string;
+    expectedRevision: unknown;
+    confirmWallet: unknown;
+    equityUsdc: unknown;
+    routerPreference?: unknown;
+    confirmBinanceAccount?: unknown;
+    expectedSessionId?: unknown;
+  }, subject: string): Promise<FlashLoopStateView>;
+  liveTestPreview(body: unknown, signal?: AbortSignal): Promise<FlashLoopLiveTestPreview>;
   manualDeLoop(input: {
     requestId: string;
     confirmWallet: unknown;

@@ -1177,3 +1177,41 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 | `src/apyx/flash-loop-engine.ts` | 13,583 行 | 874 行 | `src/apyx/flash-loop/types.ts`（906 行，常量/类型/纯工具与 `isWebSocketConstructor`）、`receipt-events.ts`（244 行，Morpho 回执事件解码与结算纯函数）、`hedger.ts`（1,680 行，`FlashLoopStrcHedger`）、`context.ts`（410 行，`FlashLoopEngineHost` 纯类型契约）、`wallet-rpc.ts`（1,395 行，热钱包/金库 RPC/WS 链校验/区块监听/MEV-Share/L205/解锁凭证）、`pricing-gates.ts`（985 行，STRC 采样/实时锚/基本面/开仓门禁/预演）、`open-loop.ts`（1,294 行，块头/Swap 日志/MEV-Share 触发与原子开仓）、`exit-keeper.ts`（1,724 行，退出评估/紧急降杠杆/健康因子 Keeper/减仓与直还执行）、`reconcile-tx.ts`（2,024 行，在途对账/无截止块 RBF/最终性推进/良性与恶性重组处理）、`settlement.ts`（1,152 行，链上守恒核对/回执入账/卖押平空追踪/启动恢复）、`lifecycle.ts`（1,324 行，生命周期/幂等指令/人工操作/主循环）、`views-resume.ts`（758 行，重启安全自动恢复/阻塞检查/状态与历史视图） |
 | `src/apyx/exec-engine.ts` | 9,649 行 | 740 行 | `src/apyx/exec/types.ts`（665 行，常量/类型/买单档位预算纯函数）、`context.ts`（321 行，`ExecEngineHost` 纯类型契约）、`wallet-ops.ts`（822 行，热钱包管理/RPC 池/链上读取/授权）、`vault-tx.ts`（1,372 行，代理金库 Operator 链上交易/Kyber 适配/应急放行/回执对账）、`recovery-risk.ts`（1,453 行，冷启动恢复/孤儿与归档复核/STRC 采样/风控熔断/L205）、`cow-reconcile.ts`（1,085 行，CoW 跟踪/预对冲与重组回滚/终局证明/对冲协调）、`cow-orders.ts`（1,905 行，买单阶梯同步/退出卖单构建/批量撤单）、`lifecycle.ts`（1,110 行，生命周期/幂等指令/人工控制/主轮询循环）、`views-resume.ts`（1,041 行，重启自动恢复/实盘阻塞检查/状态与历史视图） |
 | `web/src/ApyxLoopVaultPanel.tsx` | 3,976 行 | 103 行 | `web/src/apyx-loop/shared.tsx`（188 行，共享类型/预演格式化/预言机底线计算/`DeLoopSimulationNotice`/`GuardFieldsGrid`）、`FlashLoopBindSection.tsx`（631 行，未配置态一键部署与 `profile.json`/手工 5 元组绑定）、`useFlashLoopConsole.ts`（1,897 行，Owner 操作台状态/独立只读 RPC 核验/防盲签与交易编排 Hook）、`PinIdentitySection.tsx`（85 行，本机 5 元组身份核对与应急恢复绑定卡片）、`QuickOpsSection.tsx`（555 行，6 张高频冷钱包快捷操作卡与离线 Safe 导出抽屉）、`AdvancedOwnerSection.tsx`（497 行，20 项高级 Owner 工具/静态护栏编辑器/RPC 更新与解绑）、`FlashLoopOwnerConsole.tsx`（414 行，已配置态主容器与金库身份网格） |
+
+## 29 apyUSD 循环贷主网小额实盘试单：开仓与平仓闭环（R3，回滚版本 `v0.322.0`）
+
+### 29.1 R3 变更前对齐
+
+- **风险定级**：**R3（高风险）** — 涉及以太坊主网 `MorphoLoopVault` v2 实盘单块开仓（`executeFlashLoop`）、实盘单块平仓（`executeDeLoop`，含全平、单仓平仓、按比例/自定义部分平仓与路由选优）与 Binance `STRCUSDT` 实盘开空/平空闭环、L205 跨模块隔离锁、HTTP 鉴权边界及高风险二次确认流程。
+- **用户可见行为**：
+  1. **主网小额实盘开仓试单（`POST /api/apyx/flash-loop/live-test/open`，幂等操作码 `'fl-live-test-open'`）**：
+     - 在已绑定主网 `MorphoLoopVault` 且不启动自动接针的 `stopped` / `paused` 态（含冷启动默认 `mode === 'observe'` 停止态）或 `running + live` 态下，允许以 `5–1,000`（`USDC` / `apxUSD`，`FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS`）小额自有本金独立发起 1 笔真实主网单块原子循环贷开仓；`running + observe` 态下拒绝（`409 observe_running`），`halted` / `pendingAutoResume !== null` / `draining` 下拒绝。
+     - **严禁改变自动会话状态**：不修改 `status` / `mode` / `sessionId` / `confirmedBinanceAccountKey`，不写 `runtime_intent`，不启动区块监听或 MEV-Share 流，也不会因平时无折价在下一块自动触发策略退出；后台维护节拍仍自动以高频追踪回执终局、完成 Binance `STRCUSDT` 对冲并执行外部强平守恒对账。
+     - 完整走 `forMode = 'live'` 实盘安全门禁、冷启动恢复（`bootRecovered`）、L207 磁盘钱包复验、L205 临时占号锁、跨金库遗留账本检查、单次 `confirmWallet` 与（开启对冲时）`confirmBinanceAccount` 二次确认、真实白名单路由比价（支持 `auto / paraswap / pendle / curve_ng / adapter`）、`maxBuyPrice` 链上静态买价护栏前置校验（超限时返 `409 price_exceeds_vault_max_buy` 且不污染连续回滚计数）、`eth_estimateGas` 模拟与多 Builder/私有通道投递。
+  2. **主网实盘平仓试单（复用并加固 `POST /api/apyx/flash-loop/deloop`，幂等操作码 `'fl-deloop'`）**：
+     - 在全部运行态（`stopped / paused / running / halted` × `observe / live`）下均支持对已有实盘仓位或金库链上抵押发起真实主网平仓测试：`confirmWallet` 硬锁为金库地址（`allowedMode = 'live'`），支持全部平仓（`closeAll`）、指定单仓平仓（`positionId`）、按比例或自定义数量部分平仓（`withdrawApyRaw` / `withdrawApy` + `repayShares`）、指定白名单路由（`auto / paraswap / pendle / curve_ng / adapter`）与仅平 Binance 空单（`forceCloseShortOnly`）。
+     - 实盘平仓前补齐冷启动 `bootRecovered` 核对；手动平仓拦截正在 `hedging` 或有未结 `hedge` 开空委托的目标仓位（`409 hedging_in_progress` / `unsettled_hedges`，绝不阻塞 Keeper 紧急减仓）；校验 `withdrawApy` / `repayShares` 链上越界、路由最坏卖价 vs `vault.minSellPrice`（`409 price_below_vault_min_sell`）、金库余款补足额度（`409 deloop_topup_insufficient`）以及部分平仓后 LTV 不超过 `vault.maxLtvBps` 且超线时严格降 LTV（`409 deloop_post_ltv_exceeded` / `409 deloop_ltv_not_reduced`）；广播后立即唤醒维护轮询，确认后按比例自动平清 Binance `STRCUSDT` 空单（部分平仓后剩余仓位按既有逻辑回切 `hedged` 可继续补平）。
+  3. **一体化只读预检与报价（`POST /api/apyx/flash-loop/live-test/preview`）**：
+     - 零签名、零下单、零状态变更，支持 `direction: 'open' | 'close'`：
+       - 开仓预检返回当前市场/本金/预算/负债余量、最优路由与预计杠杆/HF、最坏买价 vs `maxBuyPrice` 判定、开启 Binance 对冲时的预计 `STRCUSDT` 空单量与按实时规则/杠杆反推的动态最低本金 `minRequiredEquityUsdc`、保证金与 L205 状态，以及明确阻塞项与警告。
+       - 平仓预检支持 `closeAll` / `positionId` / `closeRatioPct` / 自定义 `withdrawApy`+`repayShares` / `forceCloseShortOnly`，自动计算满足部分平仓安全 LTV 约束的 `resolvedWithdrawApyRaw` 与 `resolvedRepayShares`，返回最优平仓路由产出、最坏卖价 vs `minSellPrice` 判定、`allowOperatorDeLoop`/`paused` 状态、是否需要金库余款补足、平后投影 LTV 与 `STRCUSDT` 预计平空量（含小额部分平仓低于 `minQty` 的零头留待全平提示）。
+  4. **前端「主网实盘试单（开仓 / 平仓闭环）」工作台（`#/apyx/flash-loop`）**：
+     - 绑定主网金库后可直接展开并切换「开仓试单」与「平仓试单」，支持实时只读预检、快捷小额/比例选择、白名单路由切换与高风险二次确认弹窗（显式提示 `stopped` 态 Keeper 仅告警不自动减仓、无折价测试仓未平时切勿启动自动实盘、以及平仓确认后二次拉取 `/state` 防漂移核对）；持仓与历史表对 `< 100` 的小额本金/负债保留 2 位小数展示。
+- **影响面与待改文件**：
+  - 后端与安全：`src/apyx/flash-loop-types.ts`、`src/apyx/flash-loop/{types,context,wallet-rpc,pricing-gates,open-loop,exit-keeper,lifecycle}.ts`、`src/apyx/flash-loop-engine.ts`、`src/apyx/http.ts`、`src/security/step-up.ts`。
+  - 前端与离线替身：`web/src/DomainTradeRecovery.tsx`、`web/src/apyx-flash-loop-form.ts`、`web/src/ApyxFlashLoopTab.tsx`（复用现有 `.apyx-*` 样式，零内联 `style` 与严格 CSP）、`scripts/dev-apyx.ts`。
+  - 测试与文档：`test/apyx-flash-loop-engine.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-page.test.ts`、`test/security-audit.test.ts`、`docs/apyx.md`。
+  - **保持不变**：`MorphoLoopVault` v2 链上合约字节码零变更；`FLASH_LOOP_SCHEMA_VERSION = 1` 与全部 SQLite 表结构零变更；常规自动策略 `FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc`（`[100, 1_000_000]`）、`POST /start`、`POST /trigger` 与只读令牌 403 边界零变更。
+- **失败路径与回滚**：
+  - 任一前置门禁（未绑定/L207 吊销/代码指纹/暂停/路由未入白名单/冷启动未恢复/本金或份额越界/`maxBuyPrice` 或 `minSellPrice` 护栏冲突/部分平仓推高 LTV/对冲低于最小量或保证金不足/L205 冲突/正在 `hedging`/参数修订漂移）均在签名前 fail-closed 拦截返回明确 `400/409/502`，不签名、不落盘在途交易、不污染 `simConsecutiveReverts`（护栏前置拦截场景）。
+  - 广播结果未知或超时走既有 `fl-live-test-open` / `fl-deloop` 幂等原号查证与两阶段链上终局收敛；在 `stopped + observe` 下若实盘试单或外部强平触发熔断，`triggerHalt` 将 `halt_mode` 准确落盘为 `'live'`。
+  - **回滚版本**：**`v0.322.0`**（基线提交 `c1cd32e4`，`sudo bash install.sh --version v0.322.0`）。因零合约与零数据库 schema 变更，且 `fl_commands.operation` 为开放文本列，旧版可直接接管已开出的活跃实盘试单仓位并继续追踪、平仓与平空，无需数据迁移；回滚前先等待在途链上交易与对冲单收敛。
+- **本次不做（范围外）**：
+  - 不修改任何链上合约或自动放宽金库 `maxBuyPrice` / `minSellPrice`（由冷钱包 Owner 自主控制）；
+  - 不在 `stopped` 或 `observe` 态放宽健康因子 Keeper 自动签名红线 #4；
+  - 不连接真实以太坊主网、真实私有 Builder 或真实 Binance 账户执行发单，所有开发验收均基于离线替身与单元测试完成。
+
+### 29.2 实际落地要点
+
+- **安全与权限边界**：`POST /api/apyx/flash-loop/live-test/open` 已纳入 `src/security/step-up.ts` 的 `EXACT_LIVE_START`（同步覆盖 `/api/trade-requests/v1/write/apyx/flash-loop/live-test/open`），`POST /api/apyx/flash-loop/live-test/preview` 维持非高风险只读预检但同样受登录态、`x-pa-executor: 1`、`exactKeys` 与只读令牌 `403` 拦截。前端开仓试单受 L216 浏览器本机 5 元组绑定门禁（`flBrowserLiveStartBlocker`）与高风险二次确认保护，且开/平仓弹窗前均先刷新最新 `/state` 对齐预检快照，再在确认后复核防漂移。
+- **引擎语义边界**：`open-loop.ts` 的本地 `maxBuyPrice` 护栏前置校验限定在 `standaloneLiveTest`（不改变既有自动策略与 MEV-Share 行为），拦截时返回 `409 price_exceeds_vault_max_buy` 且不累加 `simConsecutiveReverts`；`manualDeLoop` 的 `forceCloseShortOnly` 冷启动复核仅在 `!bootRecovered && bootRecoveryError` 时阻断，兼容未终局挂起时的手动平空；离线联调替身 `scripts/dev-apyx.ts` 已补齐完整 Morpho `SupplyCollateral` / `Borrow` / `WithdrawCollateral` / `Repay` 与 Vault `EquityBudgetUpdated` / `CollateralSaleSettled` / `PositionAdjusted` 回执日志，可端到端跑通开仓、对账、STRC 对冲与平仓闭环。

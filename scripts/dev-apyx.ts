@@ -25,6 +25,7 @@ import { createApyxL205Coordinator } from '../src/apyx/l205-coordinator.ts';
 import {
   APYX_MORPHO_MARKET_PARAMS,
   DEFAULT_FLASH_LOOP_GUARD_CONFIG,
+  MORPHO_LOOP_EQUITY_BUDGET_UPDATED_TOPIC,
   MORPHO_LOOP_NOT_AUTHORIZED_SELECTOR,
   MORPHO_LOOP_POSITION_ADJUSTED_TOPIC,
   encodeEmergencyPauseCall as encodeFlEmergencyPauseCall,
@@ -38,7 +39,7 @@ import { FLASH_LOOP_CONTRACTS } from '../src/apyx/flash-loop-types.ts';
 import { ApyxFlashLoopEngine } from '../src/apyx/flash-loop-engine.ts';
 import type { DirectQuoteProvider } from '../src/apyx/flash-loop-router.ts';
 import { apyxHttp, apyxTradeRequests } from '../src/apyx/http.ts';
-import { selector } from '../src/mev/codec.ts';
+import { eventTopic, selector } from '../src/mev/codec.ts';
 import type { FetchLike } from '../src/mev/rpc.ts';
 import { computeCurveTier } from '../src/apyx/model.ts';
 import type { MorphoMarketMetrics } from '../src/apyx/model.ts';
@@ -155,6 +156,10 @@ apyxStore.appendAlertHistory({
   message: '【Apyx 监控 · 低于实时 CR 超阈】apxUSD 相对实时理论 CR 折价 4.94%（阈值 ≥ 4%）｜apxUSD $0.8315｜实时理论 CR 0.87467',
 });
 
+// 与 devFlRpc.crOracle.latestRoundData 保持同轮次时间戳，避免离线替身被 sameCrRound 判定跨轮陈旧
+const DEV_CR_UPDATED_AT_SEC = Math.floor(now / 1000) - 180;
+const DEV_CR_UPDATED_AT_MS = DEV_CR_UPDATED_AT_SEC * 1000;
+
 let tick = 0;
 const feed = createApyxFeed({
   store: apyxStore,
@@ -189,9 +194,9 @@ const feed = createApyxFeed({
         stakedSharePct: 83.85,
         cappedCr: 0.888414,
         cappedCrRoundId: ((1n << 64n) | 791n).toString(),
-        cappedCrUpdatedAt: Date.now() - 5 * 3_600_000,
+        cappedCrUpdatedAt: DEV_CR_UPDATED_AT_MS,
         strcOracleUsd: 87.1004,
-        strcOracleUpdatedAt: Date.now() - 6 * 3_600_000,
+        strcOracleUpdatedAt: DEV_CR_UPDATED_AT_MS,
         flashLoanCaps: { apyUsd: 27_810_000, apxUsd: 1_815_000, usdc: 176_540_000 },
         curves: {
           apxUsdc: {
@@ -267,14 +272,14 @@ const feed = createApyxFeed({
           oraclePrice: 1.3056,
           oracleVsSpotPct: spots.apyImpliedUsd ? Math.round(((1.3056 - spots.apyImpliedUsd) / spots.apyImpliedUsd) * 10_000) / 100 : 8.4,
           supplyAssets: 25_140_000,
-          borrowAssets: 24_912_000,
-          liquidityAssets: 228_000,
+          borrowAssets: 21_620_000,
+          liquidityAssets: 3_520_000,
           supplyUsd: 25_140_000,
-          borrowUsd: 24_912_000,
-          liquidityUsd: 228_000,
-          utilization: 0.9909,
-          borrowApy: 0.368,
-          supplyApy: 0.342,
+          borrowUsd: 21_620_000,
+          liquidityUsd: 3_520_000,
+          utilization: 0.86,
+          borrowApy: 0.145,
+          supplyApy: 0.124,
         },
         {
           marketId: MORPHO_CORE_MARKETS[1].marketId.toLowerCase(),
@@ -674,6 +679,7 @@ const devRpc = (): RpcClient => {
 };
 
 const devBnBinding: AccountBinding = { venue: 'binance', environment: 'mainnet', accountId: 'dev-bn-1001', accountMode: 'standard', credentialVersion: 1 };
+let devBnShortQty = 51.4;
 const devBinance: VenueConnector = {
   venue: 'binance',
   capabilities: { transport: 'live', clientOrderId: true, queryByClientOrderId: true, cancelByClientOrderId: true, maxClientOrderIdLength: 36, requestValidityMs: 10_000 },
@@ -689,11 +695,12 @@ const devBinance: VenueConnector = {
     return { venue: 'binance', symbol, bid: '85.39', ask: '85.45', sourceTime: t, receivedAt: t, connectionGeneration: 1, sequence: 1, complete: true };
   },
   async account() {
+    const qStr = devBnShortQty > 0 ? devBnShortQty.toFixed(1) : '0';
     return {
       venue: 'binance',
       accountId: devBnBinding.accountId,
       positionModes: { STRCUSDT: 'one-way' },
-      positions: [{ symbol: 'STRCUSDT', side: 'short', quantity: '51.4', entryPrice: '85.42', markPrice: '85.42', unrealizedPnl: '0' }],
+      positions: devBnShortQty > 0 ? [{ symbol: 'STRCUSDT', side: 'short', quantity: qStr, entryPrice: '85.42', markPrice: '85.42', unrealizedPnl: '0' }] : [],
       openOrders: [],
       receivedAt: Date.now(),
     };
@@ -702,6 +709,11 @@ const devBinance: VenueConnector = {
   async allOpenOrderSymbols() { return []; },
   async place(_b, o, opts): Promise<OrderReport> {
     opts.beforeSend();
+    const qtyNum = Number(o.quantity);
+    if (Number.isFinite(qtyNum) && qtyNum > 0) {
+      if (o.side === 'sell') devBnShortQty = Math.round((devBnShortQty + qtyNum) * 10) / 10;
+      else devBnShortQty = Math.max(0, Math.round((devBnShortQty - qtyNum) * 10) / 10);
+    }
     return { clientOrderId: o.clientOrderId, remoteId: `dev-${Date.now()}`, symbol: o.symbol, side: o.side, quantity: o.quantity, filledQuantity: o.quantity, averagePrice: '85.40', status: 'filled', terminal: true, updatedAt: Date.now() };
   },
   async query() { return null; },
@@ -914,7 +926,12 @@ const defaultDevFlVault = (): DevFlVaultState => ({
 });
 const devFlVaults = new Map<string, DevFlVaultState>([[DEV_FL_VAULT_ADDR, defaultDevFlVault()]]);
 const devFlNonces = new Map<string, number>([[DEV_FL_OPERATOR_ADDR, 4]]);
-const devFlReceipts = new Map<string, { blockNumber: string; blockHash: string; from: string; logs: { address: string; topics: string[]; data: string }[] }>();
+const devFlReceipts = new Map<string, { blockNumber: string; blockHash: string; from: string; to: string; logs: { address: string; topics: string[]; data: string }[] }>();
+const DEV_MORPHO_SUPPLY_COL_TOPIC = eventTopic('SupplyCollateral(bytes32,address,address,uint256)');
+const DEV_MORPHO_BORROW_TOPIC = eventTopic('Borrow(bytes32,address,address,address,uint256,uint256)');
+const DEV_MORPHO_WITHDRAW_COL_TOPIC = eventTopic('WithdrawCollateral(bytes32,address,address,address,uint256)');
+const DEV_MORPHO_REPAY_TOPIC = eventTopic('Repay(bytes32,address,address,uint256,uint256)');
+const DEV_COLLATERAL_SALE_SETTLED_TOPIC = eventTopic('CollateralSaleSettled(uint256,uint256)');
 const devFlUnlocks = new Map<string, { owner: string; apyShares: bigint; netApxAssets: bigint; feeInAssets: bigint; createdAtSec: number; claimableAtSec: number; previewAssets: bigint }>([
   ['42', {
     owner: DEV_FL_OWNER_ADDR,
@@ -975,6 +992,7 @@ const devFlRpc = (): RpcClient => {
         .map(([hash, rec]) => ({
           transactionHash: hash,
           from: rec.from,
+          to: rec.to,
           status: '0x1',
           blockNumber: rec.blockNumber,
           blockHash: rec.blockHash,
@@ -1005,6 +1023,7 @@ const devFlRpc = (): RpcClient => {
       const rawTx = String(params[0] ?? '');
       const parsed = Transaction.from(rawTx);
       const txHash = (parsed.hash ?? keccak256(rawTx)).toLowerCase();
+      if (devFlReceipts.has(txHash)) return txHash;
       const fromAddr = (parsed.from ?? DEV_FL_OPERATOR_ADDR).toLowerCase();
       const dataHex = (parsed.data ?? '0x').toLowerCase();
       const targetAddr = (parsed.to ?? '').toLowerCase();
@@ -1022,15 +1041,36 @@ const devFlRpc = (): RpcClient => {
           const eqBig = BigInt(eq);
           const flashBig = BigInt(flash);
           const outBig = BigInt(minOut);
+          const budgetBefore = target.remainingEquityBudget;
+          const addedShares = flashBig * 1_000_000n;
           target.loanBalance = target.loanBalance > eqBig ? target.loanBalance - eqBig : 0n;
+          target.remainingEquityBudget = target.remainingEquityBudget > eqBig ? target.remainingEquityBudget - eqBig : 0n;
           target.debt += flashBig;
-          target.borrowShares += flashBig * 1_000_000n;
+          target.borrowShares += addedShares;
           target.collateral += outBig;
-          logs.push({
-            address: targetAddr,
-            topics: [MORPHO_LOOP_POSITION_ADJUSTED_TOPIC, padTopicAddr(fromAddr), padTopicUint(1), padTopicAddr(String(router))],
-            data: coder.encode(['uint256', 'uint256'], [outBig, flashBig]),
-          });
+          const morphoAddr = APYX_CONTRACTS.morphoBlue.toLowerCase();
+          logs.push(
+            {
+              address: targetAddr,
+              topics: [MORPHO_LOOP_EQUITY_BUDGET_UPDATED_TOPIC],
+              data: coder.encode(['uint256', 'uint256'], [budgetBefore, target.remainingEquityBudget]),
+            },
+            {
+              address: morphoAddr,
+              topics: [DEV_MORPHO_SUPPLY_COL_TOPIC, DEV_FL_MARKET_ID, padTopicAddr(targetAddr), padTopicAddr(targetAddr)],
+              data: coder.encode(['uint256'], [outBig]),
+            },
+            ...(flashBig > 0n ? [{
+              address: morphoAddr,
+              topics: [DEV_MORPHO_BORROW_TOPIC, DEV_FL_MARKET_ID, padTopicAddr(targetAddr), padTopicAddr(targetAddr)],
+              data: coder.encode(['address', 'uint256', 'uint256'], [targetAddr, flashBig, addedShares]),
+            }] : []),
+            {
+              address: targetAddr,
+              topics: [MORPHO_LOOP_POSITION_ADJUSTED_TOPIC, padTopicAddr(fromAddr), padTopicUint(1), padTopicAddr(String(router))],
+              data: coder.encode(['uint256', 'uint256'], [outBig, flashBig]),
+            },
+          );
         } else if (sel === FL_SEL_EXEC_DELOOP) {
           const [repayShares, withdrawCol, minLoanOut, router] = coder.decode(
             ['uint256', 'uint256', 'uint256', 'address', 'bytes', 'uint256'],
@@ -1041,29 +1081,50 @@ const devFlRpc = (): RpcClient => {
           const loanOut = BigInt(minLoanOut) > 0n ? BigInt(minLoanOut) : 1_200n * 10n ** 6n;
           target.collateral = target.collateral > wCol ? target.collateral - wCol : 0n;
           let repaidAssets = 0n;
+          let actualRepaidShares = 0n;
           if (rSh > 0n) {
             if (rSh >= target.borrowShares) {
               repaidAssets = target.debt;
+              actualRepaidShares = target.borrowShares;
               target.borrowShares = 0n;
               target.debt = 0n;
             } else {
               repaidAssets = (target.debt * rSh) / target.borrowShares;
+              actualRepaidShares = rSh;
               target.borrowShares -= rSh;
               target.debt = target.debt > repaidAssets ? target.debt - repaidAssets : 0n;
             }
           }
           if (loanOut > repaidAssets) target.loanBalance += loanOut - repaidAssets;
-          logs.push({
-            address: targetAddr,
-            topics: [MORPHO_LOOP_POSITION_ADJUSTED_TOPIC, padTopicAddr(fromAddr), padTopicUint(2), padTopicAddr(String(router))],
-            data: coder.encode(['uint256', 'uint256'], [repaidAssets, loanOut]),
-          });
+          const morphoAddr = APYX_CONTRACTS.morphoBlue.toLowerCase();
+          logs.push(
+            {
+              address: morphoAddr,
+              topics: [DEV_MORPHO_WITHDRAW_COL_TOPIC, DEV_FL_MARKET_ID, padTopicAddr(targetAddr), padTopicAddr(targetAddr)],
+              data: coder.encode(['address', 'uint256'], [targetAddr, wCol]),
+            },
+            {
+              address: targetAddr,
+              topics: [DEV_COLLATERAL_SALE_SETTLED_TOPIC],
+              data: coder.encode(['uint256', 'uint256'], [wCol, wCol]),
+            },
+            ...(repaidAssets > 0n ? [{
+              address: morphoAddr,
+              topics: [DEV_MORPHO_REPAY_TOPIC, DEV_FL_MARKET_ID, padTopicAddr(targetAddr), padTopicAddr(targetAddr)],
+              data: coder.encode(['uint256', 'uint256'], [repaidAssets, actualRepaidShares]),
+            }] : []),
+            {
+              address: targetAddr,
+              topics: [MORPHO_LOOP_POSITION_ADJUSTED_TOPIC, padTopicAddr(fromAddr), padTopicUint(2), padTopicAddr(String(router))],
+              data: coder.encode(['uint256', 'uint256'], [repaidAssets, loanOut]),
+            },
+          );
         }
       }
       devFlBlockNum += 1;
       devFlNonces.set(fromAddr, Math.max(devFlNonces.get(fromAddr) ?? 0, parsed.nonce + 1));
       const bHex = `0x${devFlBlockNum.toString(16)}`;
-      devFlReceipts.set(txHash, { blockNumber: bHex, blockHash: blockHashFor(bHex), from: fromAddr, logs });
+      devFlReceipts.set(txHash, { blockNumber: bHex, blockHash: blockHashFor(bHex), from: fromAddr, to: targetAddr, logs });
       return txHash;
     }
     if (method === 'eth_getTransactionReceipt') {
@@ -1073,6 +1134,7 @@ const devFlRpc = (): RpcClient => {
       return {
         transactionHash: hash,
         from: rec.from,
+        to: rec.to,
         status: '0x1',
         blockNumber: rec.blockNumber,
         blockHash: rec.blockHash,
@@ -1112,7 +1174,7 @@ const devFlRpc = (): RpcClient => {
                 success: true,
                 returnData: coder.encode(
                   ['uint80', 'int256', 'uint256', 'uint256', 'uint80'],
-                  [1n, 88_841_400n, BigInt(blockSec - 120), BigInt(blockSec - 60), 1n],
+                  [1n, 88_841_400n, BigInt(DEV_CR_UPDATED_AT_SEC - 60), BigInt(DEV_CR_UPDATED_AT_SEC), 1n],
                 ),
               };
             }
@@ -1162,7 +1224,7 @@ const devFlRpc = (): RpcClient => {
             [
               flVault.collateral, flVault.borrowShares, flVault.debt,
               oraclePrice24, ltvBps, hf1e4,
-              flVault.loanBalance, flVault.collateralBalance, 228_000n * 10n ** 6n,
+              flVault.loanBalance, flVault.collateralBalance, 3_520_000n * 10n ** 6n,
             ],
           );
         }
@@ -1228,8 +1290,8 @@ const devDirectQuote: DirectQuoteProvider = async (direction, amountInRaw) => {
     const expectedOutRaw = (amountInRaw * 831_200_000_000_000n) / 1_000n;
     return { expectedOutRaw, directSubpath: 'curve_plus_deposit', estimatedGas: 520_000n, routeSummary: 'Curve apxUSD/USDC + apyUSD.deposit()' };
   }
-  // 平仓直走 Curve 滑点偏高（1 apyUSD -> ~1.192 USDC）
-  const expectedOutRaw = (amountInRaw * 1_192_000n) / (10n ** 18n);
+  // 平仓直走 Curve（1 apyUSD -> ~1.295 USDC，扣减默认 0.8% 滑点后仍满足默认 $1.28 minSellPrice 护栏）
+  const expectedOutRaw = (amountInRaw * 1_295_000n) / (10n ** 18n);
   return { expectedOutRaw, directSubpath: 'curve_2hop', estimatedGas: 540_000n, routeSummary: 'Curve apyUSD/apxUSD -> Curve apxUSD/USDC' };
 };
 
@@ -1244,10 +1306,10 @@ const devFlashLoopFetch: FetchLike = async (url, init) => {
     const u = new URL(urlStr);
     const amt = BigInt(u.searchParams.get('amount') ?? '1000000');
     const isOpen = u.searchParams.get('srcToken')?.toLowerCase() === APYX_CONTRACTS.usdc.toLowerCase();
-    // 开仓 ParaSwap 略优 (~0.8345 apy/USDC)；平仓 ~1.1965 USDC/apy（略逊于 Pendle）
+    // 开仓 ParaSwap 略优 (~0.8345 apy/USDC)；平仓 ~1.2920 USDC/apy（略逊于 Pendle）
     const destAmount = isOpen
       ? ((amt * 834_500_000_000_000n) / 1_000n).toString()
-      : ((amt * 1_196_500n) / (10n ** 18n)).toString();
+      : ((amt * 1_292_000n) / (10n ** 18n)).toString();
     return mkJson({
       priceRoute: {
         srcToken: u.searchParams.get('srcToken'),
@@ -1277,7 +1339,7 @@ const devFlashLoopFetch: FetchLike = async (url, init) => {
     const isOpen = first?.token?.toLowerCase() === APYX_CONTRACTS.usdc.toLowerCase();
     const outAmt = isOpen
       ? ((amt * 833_100_000_000_000n) / 1_000n).toString()
-      : ((amt * 1_204_800n) / (10n ** 18n)).toString();
+      : ((amt * 1_298_000n) / (10n ** 18n)).toString();
     return mkJson({
       routes: [{
         contractParamInfo: { method: 'swapExactTokenForToken' },

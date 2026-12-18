@@ -271,7 +271,7 @@ Windows 原生的模块工作树在 `3ab568d` 完成类型检查。第一组 40 
 
 - **风险等级**：R3（涉及 `src/service/main.ts` 装配与停服顺序、模块开关配置校验与 fail-closed 忙碌拦截、前端全量目录重组）。
 - **行为（Behavior）**：
-  1. **`src/service/main.ts` 声明式模块化装配与确定性生命周期**：将原 1,705 行单文件入口拆分为 486 行顶层编排 + 6 个职责单一的装配模块；引入 `createServiceLifecycle()` 实现启动阶段统一登记清理钩子、启动中途失败时的严格 LIFO 回滚（不掩盖原始启动错误，且零句柄/锁/库泄漏）、以及正常停服时的 `drain -> flush -> close` 确定性 LIFO 逆序关闭。对外 HTTP 路由、`/api/status`、`/api/host`、split-topology（`control`/`executor`/`market`/`dex`）、只读令牌、L205 仲裁与全部现有测试断言保持 100% 一致。
+  1. **`src/service/main.ts` 声明式模块化装配与确定性生命周期**：将原 1,705 行单文件入口拆分为 542 行顶层编排（含 CLI 入口以兼容生产 `install.sh`） + 6 个职责单一的装配模块；引入 `createServiceLifecycle()` 实现启动阶段统一登记清理钩子、启动中途失败时的严格 LIFO 回滚（不掩盖原始启动错误，且零句柄/锁/库泄漏）、以及正常停服时的 `drain -> flush -> close` 确定性 LIFO 逆序关闭。对外 HTTP 路由、`/api/status`、`/api/host`、split-topology（`control`/`executor`/`market`/`dex`）、只读令牌、L205 仲裁与全部现有测试断言保持 100% 一致。
   2. **设置页模块开关扩围（+7 项）**：将无需独立 systemd 单元且边界清晰的 7 个默认开启模块（`optionsIv`、`fundingArb`、`tokenRegime`、`capYt`、`dailyReport`、`replay`、`analytics`）安全纳入现有 `disabledModules` 体系，不新增顶层 `config.json` 键；为所有含告警规则、后台调度或在途请求的模块补齐 fail-closed 忙碌拦截（409 `module_busy`），未显式禁用时保持 100% 默认向后兼容（详见 [module-switch.md](module-switch.md)）。
   3. **`web/src/` 扁平根目录按领域重构**：将原扁平散落在 `web/src/` 根目录的 269 个组件/模型/样式文件按领域归类进 22 个目标子目录，根目录文件数由 **319 降至 50**（保留 25 个不可触碰的 Apyx 域文件、14 个被 Apyx 及 Apyx 测试直接引用的共享基础文件、11 个根壳层/入口/样式文件）。同步重写全仓相对引用并通过 TypeScript 检查、生产构建与全量无头 Chromium 验证。
   4. **消除 9 处遗留 `as unknown as`**：清零 `src/service/main.ts`（3→0）及 4 个非 Apyx `web/src/` 基线文件（6→0），在 `scripts/lint-ts.mjs` 精确收紧对应 5 条基线（114 → 105），未触碰其他切片条目。
@@ -294,13 +294,13 @@ Windows 原生的模块工作树在 `3ab568d` 完成类型检查。第一组 40 
 
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
-| `src/service/main.ts` | 486（原 1,705，减少 71.5%） | 顶层编排：`wireService`（唯一 `createExecutor` 入口）、`startService`/`startWired` 顺序装配与失败回滚 |
+| `src/service/main.ts` | 542（原 1,705，减少 68.2%） | 顶层编排：`wireService`（唯一 `createExecutor` 入口）、`startService` 顺序装配与失败回滚、及保留于入口的 CLI 契约（`--hash-password` / `--check-config`） |
 | `src/service/lifecycle.ts` | 197 | `createServiceLifecycle()` 声明式生命周期管理器（`drain -> flush -> close` 确定性 LIFO、`parallelGroup` 即时登记、幂等与全量错误聚合） |
 | `src/service/native-accounts-assembly.ts` | 569 | Variational / Hyperliquid / OKX / Aster / Bitget / Gate / Lighter / Lighter RH / HL-XYZ 场所凭据与连接器装配 |
 | `src/service/alerts-assembly.ts` | 328 | 飞书告警设置、Notifier、Monitor Outbox、定时汇总与停服通知编排 |
 | `src/service/domain-assembly.ts` | 587 | 各业务域运行时按开关顺序初始化并向 `lifecycle` 即时注册停服钩子 |
 | `src/service/module-registry.ts` | 441 | 声明式 `buildServiceModuleManifest`、14 项模块 fail-closed 忙碌探测、在途请求计数与禁用 404 桩 |
-| `src/service/runtime-assembly.ts` | 288 | `StartOptions` 类型、`/api/status` 组装、后台轮询任务组、重启信号只读探测与 CLI 入口 |
+| `src/service/runtime-assembly.ts` | 236 | `StartOptions` 类型、`/api/status` 组装、后台轮询任务组与重启信号只读探测 |
 
 > 注：为满足 `test/architecture.test.ts` 与 `test/executor-modules.test.ts` 的直接导入钩子约束，`src/service/main.ts` 保留对 `../executor.ts`（`createExecutor` 仅调用一次）、`./summary.ts`、`./feishu.ts`、`./executor-capabilities.ts`、`./executor-modules.ts`、`./observer-modules.ts`、`./options.ts` 与 `../asset/module.ts` 的直接导入并向下注入。
 

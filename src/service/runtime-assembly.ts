@@ -1,15 +1,11 @@
-// Runtime shell wiring, background loops, install-restart probe, and CLI argument runner for src/service/main.ts.
+// Runtime shell wiring, background loops, and install-restart probe for src/service/main.ts.
 import { existsSync, realpathSync } from 'node:fs';
-import { networkInterfaces } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
 import type { AiRunner } from '../ai/agy-runner.ts';
 import type { AsterClient } from '../aster/client.ts';
 import type { AccountBinding } from '../contracts.ts';
-import { installCrashGuard } from '../crash-guard.ts';
-import { assertDedicatedDataDir } from '../data-dir.ts';
-import { PASSWORD_FILE, hashPassword, loadPasswordHash, type PasswordHash } from '../login-password.ts';
+import type { PasswordHash } from '../login-password.ts';
 import type { NewsOptions } from '../news/feed.ts';
 import type { runExecutor } from '../runtime.ts';
 import type { VarScreenerOptions } from '../var-screener/feed.ts';
@@ -19,14 +15,13 @@ import type { createAlertInfra } from './alerts-assembly.ts';
 import type { ApyxServiceOptions } from './apyx.ts';
 import type { CapYtServiceOptions } from './cap-yt.ts';
 import type { CexWickOptions } from './cex-wick.ts';
-import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
-import { activeConfig, formatConfigSummary, loadServiceConfig, loadServiceSecrets, resolveDexRuntimeMode, type ServiceConfig, type ServiceSecrets } from './config.ts';
+import type { ServiceConfig, ServiceSecrets } from './config.ts';
 import type { DomainRuntimes } from './domain-assembly.ts';
 import type { ExDivArbServiceOptions } from './exdiv-arb.ts';
 import type { FundingArbServiceOptions } from './funding-arb.ts';
 import { HEALTH_TICK_MS } from './health-watch.ts';
 import type { MevOptions } from './mev.ts';
-import { moduleStates, type ModuleState } from './module-switch.ts';
+import type { ModuleState } from './module-switch.ts';
 import { monitorStatus } from './monitor.ts';
 import type { OptionsIvServiceOptions } from './options-iv.ts';
 import type { SocketLike } from './stream.ts';
@@ -238,51 +233,4 @@ export function detectInstallRestartSignal(updates: { status(): { pending: { sta
     }
   } catch { /* best effort */ }
   return false;
-}
-
-export async function runServiceCli(startService: (options: StartOptions) => Promise<unknown>): Promise<void> {
-  const { values } = parseArgs({ options: { config: { type: 'string' }, 'data-dir': { type: 'string' }, 'import-dir': { type: 'string' }, socket: { type: 'string' }, 'market-socket': { type: 'string' }, 'dex-socket': { type: 'string' }, 'check-config': { type: 'boolean' }, 'hash-password': { type: 'boolean' } } });
-  if (values['hash-password']) {
-    // install.sh --set-password: the password arrives on stdin (one line), only the digest leaves on stdout.
-    const chunks: Buffer[] = [];
-    for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-    process.stdout.write(`${await hashPassword(Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, ''))}\n`);
-    return;
-  }
-  if (!values.config) throw new Error('需要 --config <服务配置文件的绝对路径>');
-  const files = values.socket !== undefined ? fingerprintReader() : undefined;
-  const config = loadServiceConfig(values.config, files?.read);
-  const secrets = loadServiceSecrets(config, files?.read);
-  const password = loadPasswordHash(join(dirname(values.config), PASSWORD_FILE), files?.read);
-  const configBuild = files?.digest();
-  if (configBuild !== undefined && configFingerprint(values.config) !== configBuild) throw new Error('读取期间服务配置、密钥或登录密码发生变化，请重新启动');
-  if (values['check-config']) {
-    const app = (await import('../web-assets.ts')).loadWebApp();
-    const local = config.host === null || Object.values(networkInterfaces()).flat().some(item => item?.address === config.host);
-    process.stdout.write(`${formatConfigSummary(config, { accountCount: secrets.accounts.size, feishu: Boolean(secrets.feishu), password: Boolean(password), assetCount: app.assets.size })}\n`);
-    if (!local) process.stdout.write(`注意：${config.host} 现在不在本机网卡上（地址写错，或 Tailscale 尚未连接）；服务会持续重试，在此之前页面只能经 127.0.0.1 打开\n`);
-    return;
-  }
-  if (!values['data-dir']) throw new Error('需要 --data-dir <独立目录的绝对路径>');
-  const dir = assertDedicatedDataDir(values['data-dir']);
-  installCrashGuard('交易服务', { dir });
-  const importDir = values['import-dir'];
-  if (importDir !== undefined && !isAbsolute(importDir)) throw new Error('--import-dir 必须是绝对路径');
-  const app = values.socket === undefined ? (await import('../web-assets.ts')).loadWebApp() : undefined;
-  const marketSocketPath = values['market-socket'];
-  if (marketSocketPath !== undefined && !isAbsolute(marketSocketPath)) throw new Error('--market-socket 必须是绝对路径');
-  const dexSocketPath = values['dex-socket'];
-  if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
-  // The modules switched off stay in the file (and were checked above with their keys); the service starts without them.
-  await startService({
-    config: activeConfig(config),
-    configPath: values.config,
-    modules: moduleStates(config),
-    ...(config.oil ? { configuredOilAccounts: config.oil.accounts } : {}),
-    secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app,
-    ...(importDir ? { importDir } : {}),
-    ...(password ? { password } : {}),
-    news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, tokenRegime: {}, fundingArb: {}, exdivArb: {},
-    ...(dexSocketPath === undefined || resolveDexRuntimeMode(config) !== 'on' ? {} : { dexSocketPath }),
-  });
 }

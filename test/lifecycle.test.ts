@@ -1,7 +1,9 @@
 // Deterministic LIFO lifecycle manager, fail-closed switch probes, and safe SQLite row readers.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { readExecutorEventRows } from '../src/service/alerts-assembly.ts';
 import { createServiceLifecycle, runIsolatedShutdownSteps } from '../src/service/lifecycle.ts';
 import { alertModuleSwitchBlockers, dailyReportSwitchBlockers, replaySwitchBlockers } from '../src/service/module-registry.ts';
@@ -197,4 +199,14 @@ test('SQLite 安全行映射：readExecutorEventRows 与 readStoredMainnetAccoun
   } finally {
     db.close();
   }
+});
+
+test('部署与安装脚本静态契约：src/service/main.ts 保留 hash-password 与 check-config 入口字面锚点', () => {
+  const mainSource = readFileSync(fileURLToPath(new URL('../src/service/main.ts', import.meta.url)), 'utf8');
+  assert.ok(mainSource.includes("'hash-password'"), "src/service/main.ts must keep 'hash-password' for install.sh --set-password compatibility");
+  assert.equal(
+    mainSource.split("if (values['check-config']) {").length - 1,
+    1,
+    "src/service/main.ts must keep exactly one if (values['check-config']) { branch for deploy/test-install.sh instrumentation",
+  );
 });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createResourceStore, readFailure, type DisplayRetention, type ResourceSnapshot } from '../web/src/live-resource.ts';
-import { displayExchangeQuote, exchangeHistoryRetention, exchangeQuoteRetention, fundingRetention, mainQuoteDisplay, mainQuoteRetention, quoteIsCurrent } from '../web/src/monitor-display.ts';
+import { displayExchangeQuote, exchangeHistoryRetention, exchangeQuoteRetention, fundingRetention, mainQuoteDisplay, mainQuoteRetention, quoteIsCurrent } from '../web/src/monitor/monitor-display.ts';
 import { ApiError } from '../web/src/api.ts';
 import { hyperliquidOilQuote } from '../src/vendor/exchange-comparison.mjs';
 import type { ExchangeFundingHistory } from '../src/vendor/exchange-funding-history.mjs';

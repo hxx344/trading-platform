@@ -11,7 +11,7 @@ import {
   fmtSignedPct,
   REGIME_PHASE_META,
   type WatchlistDraft,
-} from '../token-regime-form.ts';
+} from './token-regime-form.ts';
 import { signTone, type NoticeState } from './shared.ts';
 
 interface Props {

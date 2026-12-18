@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { classifyMarketIdentity, discoverMarkets, parseMessage } from '../../src/vendor/perpetual-exchanges.mjs';
 import { createPerpetualRankingSelector, defaultPerpetualFilters, rankBestPerpetualSpreads, rankPerpetualSpreads } from '../../src/vendor/perpetual-spreads.ts';
 import { createPerpetualChangedPatch, createPerpetualDelta, mergePerpetualQuote } from '../../src/vendor/perpetual-stream.mjs';
-import { createPerpetualSnapshotAccumulator } from '../../web/src/perpetual-feed.ts';
+import { createPerpetualSnapshotAccumulator } from '../../web/src/monitor-perpetual/perpetual-feed.ts';
 
 const now = 1_800_000_000_000;
 const filters = { ...defaultPerpetualFilters, applyNumericThresholds: false };

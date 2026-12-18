@@ -1,11 +1,11 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-scanner-sort.test.mjs (commit c84ba27). Changes: import paths only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { nextScannerSort, parseScannerSort, scannerSortRequirements, sortScannerRows } from "../../src/perpetual-scanner-sort.ts";
-import { scannerHistoryPairKey } from "../../src/perpetual-scanner-filters.ts";
+import { nextScannerSort, parseScannerSort, scannerSortRequirements, sortScannerRows } from "../../src/monitor-perpetual/perpetual-scanner-sort.ts";
+import { scannerHistoryPairKey } from "../../src/monitor-perpetual/perpetual-scanner-filters.ts";
 import { PERPETUAL_MARKET_METRICS_STALE_MS } from "../../../src/vendor/perpetual-market-metrics.ts";
 import { PERPETUAL_FUNDING_STALE_MS } from "../../../src/vendor/perpetual-funding-history.ts";
-import { scannerCapitalMetrics } from "../../src/perpetual-capital.ts";
+import { scannerCapitalMetrics } from "../../src/monitor-perpetual/perpetual-capital.ts";
 import { DEFAULT_CAPITAL_ASSUMPTIONS } from "../../../src/vendor/capital-metrics.mjs";
 
 const NOW = 1_800_000_000_000;

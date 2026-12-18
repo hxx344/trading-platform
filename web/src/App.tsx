@@ -5,11 +5,11 @@ import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } fr
 import { AppDialogHost } from './AppDialog.tsx';
 import { LazyBoundary } from './LazyBoundary.tsx';
 import { useRoute } from './route.ts';
-import { HostStatusBadge } from './HostStatusBadge.tsx';
-import { ConnectionStatus } from './ConnectionStatus.tsx';
-import { READ_TOKEN_PATH, READ_TOKEN_REFRESH_MS, navNotice, type ReadTokenView } from './read-token-form.ts';
-import { optionsAiNoticeText } from './options-ai-notice.ts';
-import { useOptionsAiNotice } from './options-ai-resource.ts';
+import { HostStatusBadge } from './operations/HostStatusBadge.tsx';
+import { ConnectionStatus } from './operations/ConnectionStatus.tsx';
+import { READ_TOKEN_PATH, READ_TOKEN_REFRESH_MS, navNotice, type ReadTokenView } from './settings/read-token-form.ts';
+import { optionsAiNoticeText } from './options/options-ai-notice.ts';
+import { useOptionsAiNotice } from './options/options-ai-resource.ts';
 import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
 import {
@@ -18,8 +18,8 @@ import {
 } from './use-live-resource.ts';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
-import { attachStepUpHost, failStepUp, type ActiveStepUpPrompt } from './step-up-client.ts';
-import { TradeRequestsPanel } from './TradeRequestsPanel.tsx';
+import { attachStepUpHost, failStepUp, type ActiveStepUpPrompt } from './shared/step-up-client.ts';
+import { TradeRequestsPanel } from './shared/TradeRequestsPanel.tsx';
 import { breadcrumbOf, entryOf, type NavEntry } from './workspace-nav.ts';
 
 const REFRESH_MS = 2_000;
@@ -30,40 +30,40 @@ const READ_TIMEOUT_MS = 10_000;
 // The shell read below refreshes App every two seconds, and un-memoized pages with it. Trading desks
 // rely on that 2s tick for live countdowns/previews; pure display/status/settings pages are memoized
 // (their props stay stable, and any local time-dependent text uses server timestamps or its own timer).
-const OverviewPage = lazy(() => import('./OverviewPage.tsx').then(m => ({ default: memo(m.OverviewPage) })));
-const AnalyticsPage = lazy(() => import('./AnalyticsPage.tsx').then(m => ({ default: memo(m.AnalyticsPage) })));
-const KillSwitchDialog = lazy(() => import('./KillSwitchDialog.tsx').then(m => ({ default: m.KillSwitchDialog })));
-const AssetPage = lazy(() => import('./AssetPage.tsx').then(m => ({ default: m.AssetPage })));
-const AssetPositions = lazy(() => import('./AssetPositions.tsx').then(m => ({ default: memo(m.AssetPositions) })));
-const MonitorPage = lazy(() => import('./MonitorPage.tsx').then(m => ({ default: m.MonitorPage })));
-const NewsPage = lazy(() => import('./NewsPage.tsx').then(m => ({ default: memo(m.NewsPage) })));
-const VarScreenerPage = lazy(() => import('./VarScreenerPage.tsx').then(m => ({ default: memo(m.VarScreenerPage) })));
-const TokenRegimePage = lazy(() => import('./TokenRegimePage.tsx').then(m => ({ default: memo(m.TokenRegimePage) })));
-const OilPage = lazy(() => import('./OilPage.tsx').then(m => ({ default: m.OilPage })));
-const HynixPage = lazy(() => import('./HynixPage.tsx').then(m => ({ default: m.HynixPage })));
-const GoldOilPage = lazy(() => import('./GoldOilPage.tsx').then(m => ({ default: m.GoldOilPage })));
+const OverviewPage = lazy(() => import('./overview/OverviewPage.tsx').then(m => ({ default: memo(m.OverviewPage) })));
+const AnalyticsPage = lazy(() => import('./analytics/AnalyticsPage.tsx').then(m => ({ default: memo(m.AnalyticsPage) })));
+const KillSwitchDialog = lazy(() => import('./overview/KillSwitchDialog.tsx').then(m => ({ default: m.KillSwitchDialog })));
+const AssetPage = lazy(() => import('./asset/AssetPage.tsx').then(m => ({ default: m.AssetPage })));
+const AssetPositions = lazy(() => import('./asset/AssetPositions.tsx').then(m => ({ default: memo(m.AssetPositions) })));
+const MonitorPage = lazy(() => import('./monitor/MonitorPage.tsx').then(m => ({ default: m.MonitorPage })));
+const NewsPage = lazy(() => import('./news/NewsPage.tsx').then(m => ({ default: memo(m.NewsPage) })));
+const VarScreenerPage = lazy(() => import('./var-screener/VarScreenerPage.tsx').then(m => ({ default: memo(m.VarScreenerPage) })));
+const TokenRegimePage = lazy(() => import('./token-regime/TokenRegimePage.tsx').then(m => ({ default: memo(m.TokenRegimePage) })));
+const OilPage = lazy(() => import('./dual-leg/OilPage.tsx').then(m => ({ default: m.OilPage })));
+const HynixPage = lazy(() => import('./dual-leg/HynixPage.tsx').then(m => ({ default: m.HynixPage })));
+const GoldOilPage = lazy(() => import('./dual-leg/GoldOilPage.tsx').then(m => ({ default: m.GoldOilPage })));
 const VarLighterPage = lazy(() => import('./varlighter/VarLighterPage.tsx').then(m => ({ default: memo(m.VarLighterPage) })));
-const CrossExPage = lazy(() => import('./CrossExPage.tsx').then(m => ({ default: memo(m.CrossExPage) })));
-const CexWickPage = lazy(() => import('./CexWickPage.tsx').then(m => ({ default: memo(m.CexWickPage) })));
-const ExDivArbPage = lazy(() => import('./ExDivArbPage.tsx').then(m => ({ default: memo(m.ExDivArbPage) })));
+const CrossExPage = lazy(() => import('./crossex/CrossExPage.tsx').then(m => ({ default: memo(m.CrossExPage) })));
+const CexWickPage = lazy(() => import('./cex-wick/CexWickPage.tsx').then(m => ({ default: memo(m.CexWickPage) })));
+const ExDivArbPage = lazy(() => import('./exdiv-arb/ExDivArbPage.tsx').then(m => ({ default: memo(m.ExDivArbPage) })));
 const MevPage = lazy(() => import('./mev/MevPage.tsx').then(m => ({ default: memo(m.MevPage) })));
 const FundingBookPage = lazy(() => import('./fundingbook/FundingBookPage.tsx').then(m => ({ default: memo(m.FundingBookPage) })));
-const FundingArbPage = lazy(() => import('./FundingArbPage.tsx').then(m => ({ default: memo(m.FundingArbPage) })));
-const NativeSpreadPage = lazy(() => import('./NativeSpreadPage.tsx'));
-const NativeAccountsPage = lazy(() => import('./NativeAccountsPage.tsx'));
-const ChainArbPage = lazy(() => import('./ChainArbPage.tsx').then(m => ({ default: m.ChainArbPage })));
+const FundingArbPage = lazy(() => import('./funding-arb/FundingArbPage.tsx').then(m => ({ default: memo(m.FundingArbPage) })));
+const NativeSpreadPage = lazy(() => import('./native-spread/NativeSpreadPage.tsx'));
+const NativeAccountsPage = lazy(() => import('./native-spread/NativeAccountsPage.tsx'));
+const ChainArbPage = lazy(() => import('./chain-arb/ChainArbPage.tsx').then(m => ({ default: m.ChainArbPage })));
 const ApyxPage = lazy(() => import('./ApyxPage.tsx').then(m => ({ default: memo(m.ApyxPage) })));
-const CapYtPage = lazy(() => import('./CapYtPage.tsx').then(m => ({ default: memo(m.CapYtPage) })));
-const OptionsPage = lazy(() => import('./OptionsPage.tsx').then(m => ({ default: m.OptionsPage })));
-const XyzLabPage = lazy(() => import('./XyzLabPage.tsx').then(m => ({ default: memo(m.XyzLabPage) })));
-const ReplayPage = lazy(() => import('./ReplayPage.tsx').then(m => ({ default: memo(m.ReplayPage) })));
-const CrowdSecPage = lazy(() => import('./CrowdSecPage.tsx').then(m => ({ default: memo(m.CrowdSecPage) })));
-const AuditLogPage = lazy(() => import('./AuditLogPage.tsx').then(m => ({ default: memo(m.AuditLogPage) })));
-const LogsPage = lazy(() => import('./LogsPage.tsx').then(m => ({ default: memo(m.LogsPage) })));
-const FeishuAlertsPage = lazy(() => import('./FeishuAlertsPage.tsx').then(m => ({ default: memo(m.FeishuAlertsPage) })));
-const SettingsPage = lazy(() => import('./SettingsPage.tsx').then(m => ({ default: memo(m.SettingsPage) })));
-const DailyReportPage = lazy(() => import('./DailyReportPage.tsx').then(m => ({ default: memo(m.DailyReportPage) })));
-const StatusPage = lazy(() => import('./StatusPage.tsx').then(m => ({ default: memo(m.StatusPage) })));
+const CapYtPage = lazy(() => import('./cap-yt/CapYtPage.tsx').then(m => ({ default: memo(m.CapYtPage) })));
+const OptionsPage = lazy(() => import('./options/OptionsPage.tsx').then(m => ({ default: m.OptionsPage })));
+const XyzLabPage = lazy(() => import('./research/XyzLabPage.tsx').then(m => ({ default: memo(m.XyzLabPage) })));
+const ReplayPage = lazy(() => import('./research/ReplayPage.tsx').then(m => ({ default: memo(m.ReplayPage) })));
+const CrowdSecPage = lazy(() => import('./operations/CrowdSecPage.tsx').then(m => ({ default: memo(m.CrowdSecPage) })));
+const AuditLogPage = lazy(() => import('./settings/AuditLogPage.tsx').then(m => ({ default: memo(m.AuditLogPage) })));
+const LogsPage = lazy(() => import('./operations/LogsPage.tsx').then(m => ({ default: memo(m.LogsPage) })));
+const FeishuAlertsPage = lazy(() => import('./settings/FeishuAlertsPage.tsx').then(m => ({ default: memo(m.FeishuAlertsPage) })));
+const SettingsPage = lazy(() => import('./settings/SettingsPage.tsx').then(m => ({ default: memo(m.SettingsPage) })));
+const DailyReportPage = lazy(() => import('./daily-report/DailyReportPage.tsx').then(m => ({ default: memo(m.DailyReportPage) })));
+const StatusPage = lazy(() => import('./operations/StatusPage.tsx').then(m => ({ default: memo(m.StatusPage) })));
 
 function isStale(read: ResourceSnapshot<unknown>) {
   const old = read.receivedAt !== null && Date.now() - read.receivedAt > 2 * REFRESH_MS + READ_TIMEOUT_MS;
@@ -81,7 +81,7 @@ const RETAINED_MODULES = [
   { key: 'tokenRegime', disabledMessage: '本服务未启用币种阶段研判模块', invalidate: invalidateTokenRegimeDisplay },
 ] as const;
 
-const ALWAYS: readonly NavEntry[] = ['overview', 'analytics', 'daily-report', 'native-accounts', 'chain-arb', 'xyz-lab', 'replay', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
+const ALWAYS: readonly NavEntry[] = ['overview', 'native-accounts', 'chain-arb', 'xyz-lab', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
 
 type StepUpModalComponent = ComponentType<{ readonly prompt: ActiveStepUpPrompt }>;
 const STEP_UP_LOAD_ERROR = '二次校验弹窗加载失败，可能是服务刚升级或网络中断，请刷新页面后重试';
@@ -113,7 +113,7 @@ const StepUpModalHost = memo(function StepUpModalHost() {
   useEffect(() => {
     if (promptId === null || ModalComponent) return undefined;
     let cancelled = false;
-    import('./StepUpModal.tsx')
+    import('./shared/StepUpModal.tsx')
       .then(mod => {
         if (!cancelled) setModalComponent(() => mod.StepUpModal);
       })
@@ -221,6 +221,9 @@ export function App() {
       if (modules.apyx) next.add('apyx');
       if (modules.capYt) next.add('cap-yt');
       if (modules.fundingArb) next.add('funding-arb');
+      if (modules.dailyReport !== false) next.add('daily-report');
+      if (modules.analytics !== false) next.add('analytics');
+      if (modules.replay !== false) next.add('replay');
       if (modules.oil) { next.add('hynix'); next.add('goldoil'); }
       if (modules.asset) next.add('positions');
       if (modules.nativeSpread || modules.oil || modules.varScreener || hasPerpetualMonitor) next.add('native-spread');
@@ -231,6 +234,7 @@ export function App() {
     Boolean(modules), modules?.oil, modules?.options, modules?.asset, modules?.news, modules?.varlighter,
     modules?.mev, modules?.fundingbook, modules?.optionsIv, modules?.varScreener, modules?.tokenRegime,
     modules?.crossExKoru, modules?.cexWick, modules?.exdivArb, modules?.apyx, modules?.capYt, modules?.fundingArb, modules?.nativeSpread,
+    modules?.dailyReport, modules?.analytics, modules?.replay,
     hasPerpetualMonitor, hasMonitor,
   ]);
   const current = entryOf(route), crumb = breadcrumbOf(route);
@@ -246,11 +250,17 @@ export function App() {
   function pageContent() {
     switch (route.page) {
       case 'overview': return <OverviewPage onExpired={onExpired} onOpenKillSwitch={openKillSwitch} refreshNonce={overviewRefreshNonce} />;
-      case 'analytics': return <AnalyticsPage onExpired={onExpired} />;
+      case 'analytics': return state?.modules.analytics === false
+        ? <StatePanel kind="empty" title="绩效归因已关闭" detail="可在「设置 → 模块开关」重新开启。" />
+        : <AnalyticsPage onExpired={onExpired} />;
       case 'settings': return <SettingsPage onChanged={changed} onExpired={onExpired} />;
-      case 'daily-report': return <DailyReportPage onExpired={onExpired} />;
+      case 'daily-report': return state?.modules.dailyReport === false
+        ? <StatePanel kind="empty" title="AI 每日汇报已关闭" detail="可在「设置 → 模块开关」重新开启。" />
+        : <DailyReportPage onExpired={onExpired} />;
       case 'xyz-lab': return <XyzLabPage onExpired={onExpired} />;
-      case 'replay': return <ReplayPage onExpired={onExpired} />;
+      case 'replay': return state?.modules.replay === false
+        ? <StatePanel kind="empty" title="历史回放已关闭" detail="可在「设置 → 模块开关」重新开启。" />
+        : <ReplayPage onExpired={onExpired} />;
       case 'crowdsec': return <CrowdSecPage onExpired={onExpired} />;
       case 'audit': return <AuditLogPage onExpired={onExpired} />;
       case 'logs': return <LogsPage onExpired={onExpired} />;

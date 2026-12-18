@@ -551,7 +551,7 @@ test('接口：状态与保存在登录之后，保存须带页面请求标记�
 test('页面：Var token 表单只认完整的状态应答；到期时间已过的“已配置”显示为已过期；409 要求先刷新，无应答时结果未知', async () => {
   const {
     parseSessionView, parseRefreshReply, buildSessionSaveBody, shownStatus, saveFailure, NATIVE_VAR_SESSION_ENDPOINTS,
-  } = await import('../web/src/monitor-variational.ts');
+  } = await import('../web/src/monitor/monitor-variational.ts');
   const { ApiError } = await import('../web/src/api.ts');
   const disabledAuto = { configured: false, status: 'disabled', updatedAt: null, expiresAt: null, lastRefreshedAt: null, error: '' };
   const legacyView = { available: true, configured: true, revision: 2, expiresAt: new Date(T0 + 60_000).toISOString(), updatedAt: new Date(T0).toISOString(), status: 'ready', error: '' };

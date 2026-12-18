@@ -1,6 +1,6 @@
 import { AlertTriangle } from 'lucide-react';
 import type { ExDivJob, ExDivPosition } from '../../../src/exdiv-arb/types.ts';
-import { formatUsd, jobActionLabel } from '../exdiv-arb-form.ts';
+import { formatUsd, jobActionLabel } from './exdiv-arb-form.ts';
 import { TableEmpty } from '../StateViews.tsx';
 import { useCoarseNow } from '../use-live-resource.ts';
 import { jobStatusLabel, type LocalExDivPreview, positionStatusLabel } from './shared.tsx';

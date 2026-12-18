@@ -14,7 +14,7 @@ import { createControl } from '../src/control/main.ts';
 import { ContractError, UUID } from '../src/contracts.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, readJson, sendJson } from '../src/http-public.ts';
 import { api, ApiError } from '../web/src/api.ts';
-import { RequestIds } from '../web/src/request-ids.ts';
+import { RequestIds } from '../web/src/shared/request-ids.ts';
 
 // Real public control listener, private HTTP socket and browser client. The private peer supplies faults the live
 // executor cannot be asked to generate (committing a command and losing the connection before its first header).

@@ -16,9 +16,26 @@ import { parseOptionsConfig, parseOptionsSecrets, type OptionsConfig } from './o
 import { parseCexWickConfig, parseCexWickSecrets, type CexWickServiceConfig } from './cex-wick-config.ts';
 import { assertDedicatedWallet, parseMevConfig, parseMevSecrets, type MevSecrets, type MevServiceConfig } from './mev-config.ts';
 import { parseWatchConfig, parseWatchSecret, type WatchConfig, type WatchSecret } from './watch.ts';
-import { MODULE_FLAGS, MODULE_KEYS, PARKABLE_MODULES, type ParkableModule } from './module-config.ts';
+import {
+  DISABLED_DEFAULT_MODULES,
+  DISABLED_MODULE_KEYS,
+  MODULE_FLAGS,
+  MODULE_KEYS,
+  PARKABLE_MODULES,
+  type DisabledDefaultModule,
+  type DisabledModuleKey,
+  type ParkableModule,
+} from './module-config.ts';
 
-export { MODULE_KEYS, PARKABLE_MODULES, type ParkableModule } from './module-config.ts';
+export {
+  DISABLED_DEFAULT_MODULE_KEYS,
+  DISABLED_MODULE_KEYS,
+  MODULE_KEYS,
+  PARKABLE_MODULES,
+  type DisabledDefaultModule,
+  type DisabledModuleKey,
+  type ParkableModule,
+} from './module-config.ts';
 
 const ACCOUNT_NAME = /^[0-9A-Za-z_-]{1,64}$/;
 export const FEISHU_HOOK = /^https:\/\/open\.(feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/[0-9A-Za-z_-]{8,128}$/;
@@ -63,7 +80,12 @@ export interface ServiceConfig {
    * Modules switched off from the settings page. Their blocks above are still parsed and their keys still checked, so
    * switching one on again cannot fail on a stale block; the service runs on `activeConfig`, which leaves them out.
    */
-  disabledModules?: ParkableModule[];
+  disabledModules?: DisabledModuleKey[];
+  /**
+   * Runtime-resolved default-on modules disabled via `disabledModules` (populated by `activeConfig`, never read as a
+   * top-level config.json key).
+   */
+  disabledDefaults?: DisabledDefaultModule[];
 }
 export interface FeishuSecret { webhook: string; secret: string | null }
 export interface ServiceSecrets {
@@ -103,6 +125,9 @@ export function formatConfigSummary(
   for (const [key, label] of CONFIG_SUMMARY_MODULES) {
     if (config[key] === undefined) continue;
     (disabled.has(key) ? off : enabled).push(label);
+  }
+  for (const mod of DISABLED_DEFAULT_MODULES) {
+    if (disabled.has(mod.id)) off.push(mod.shortLabel);
   }
   const dex = config.varLighter === 'external' ? '，DEX 待机' : config.varLighter === false ? '，DEX 已关闭' : '';
   return `配置有效：${info.accountCount} 个账户，端口 ${config.port}，飞书${info.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${info.password ? '已设置' : '未设置'}，页面 ${info.assetCount} 个文件${enabled.length ? `，模块：${enabled.join('、')}` : ''}${dex}${off.length ? `，已关闭：${off.join('、')}` : ''}`;
@@ -171,25 +196,40 @@ export function resolveDexRuntimeMode(
   return 'on';
 }
 
-function parseDisabledModules(raw: unknown, configured: readonly string[]): ParkableModule[] {
+function parseDisabledModules(raw: unknown, configured: readonly string[]): DisabledModuleKey[] {
   if (raw === undefined) return [];
-  if (!Array.isArray(raw) || !raw.every((item): item is ParkableModule | 'ondo' | 'asterWick' | 'aster-wick' => item === 'ondo' || item === 'asterWick' || item === 'aster-wick' || (PARKABLE_MODULES as readonly unknown[]).includes(item))) {
+  if (!Array.isArray(raw) || !raw.every((item): item is DisabledModuleKey | 'ondo' | 'asterWick' | 'aster-wick' => item === 'ondo' || item === 'asterWick' || item === 'aster-wick' || (DISABLED_MODULE_KEYS as readonly unknown[]).includes(item))) {
     const hints: string[] = [];
     if (Array.isArray(raw) && raw.includes('crossex')) hints.push('旧版 CrossEx 模块已移除，请先从 config.json 的 disabledModules 中删除 crossex 后再启动');
-    throw new Error(`disabledModules 须为列表，只能包含 ${PARKABLE_MODULES.join('、')}${hints.length ? `（${hints.join('；')}）` : ''}`);
+    throw new Error(`disabledModules 须为列表，只能包含 ${DISABLED_MODULE_KEYS.join('、')}${hints.length ? `（${hints.join('；')}）` : ''}`);
   }
   if (new Set(raw).size !== raw.length) throw new Error('disabledModules 有重复项');
-  const active = raw.filter((item): item is ParkableModule => item !== 'ondo' && item !== 'asterWick' && item !== 'aster-wick');
-  const missing = active.find(key => !configured.includes(key));
+  const active = raw.filter((item): item is DisabledModuleKey => item !== 'ondo' && item !== 'asterWick' && item !== 'aster-wick');
+  const missing = active.find(key => (PARKABLE_MODULES as readonly string[]).includes(key) && !configured.includes(key));
   if (missing !== undefined) throw new Error(`disabledModules 里的 ${missing} 没有对应的配置块`);
   return active;
 }
 
+/** Whether a default-on toggleable module is switched off in either raw or active ServiceConfig. */
+export function isDefaultModuleDisabled(
+  config: Pick<ServiceConfig, 'disabledModules' | 'disabledDefaults'>,
+  key: DisabledDefaultModule,
+): boolean {
+  return Boolean(config.disabledDefaults?.includes(key) || config.disabledModules?.includes(key));
+}
+
 /** The config the service starts on: the modules switched off are left out, as if their blocks were not there. */
 export function activeConfig(config: ServiceConfig): ServiceConfig {
-  const { disabledModules, ...active } = config;
-  for (const key of disabledModules ?? []) delete active[key];
-  return active;
+  const { disabledModules, disabledDefaults: _previousDefaults, ...active } = config;
+  const offDefaults: DisabledDefaultModule[] = [];
+  for (const key of disabledModules ?? []) {
+    if ((PARKABLE_MODULES as readonly string[]).includes(key)) {
+      delete active[key as ParkableModule];
+    } else {
+      offDefaults.push(key as DisabledDefaultModule);
+    }
+  }
+  return offDefaults.length ? { ...active, disabledDefaults: offDefaults } : active;
 }
 
 export function parseServiceSecrets(

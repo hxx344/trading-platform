@@ -2,7 +2,7 @@
 import { RefreshCw } from 'lucide-react';
 import type { TokenRegimeStateView } from '../../../src/token-regime/types.ts';
 import { Callout } from '../StateViews.tsx';
-import { fmtDateTime } from '../token-regime-form.ts';
+import { fmtDateTime } from './token-regime-form.ts';
 
 interface Props {
   data: TokenRegimeStateView;

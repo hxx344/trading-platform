@@ -1,7 +1,7 @@
 // docs/oil.md 14.1: the four-leg spread at the previewed books and the four legs' combined funding.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fourLegFunding, fourLegSpread, type FundingRead } from '../web/src/four-leg-metrics.ts';
+import { fourLegFunding, fourLegSpread, type FundingRead } from '../web/src/dual-leg/four-leg-metrics.ts';
 
 const close = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
 const leg = (venue: string, symbol: string, orderSide: string, bid: string, ask: string) => ({ venue, symbol, orderSide, quote: { bid, ask } });

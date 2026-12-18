@@ -4,10 +4,10 @@ import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-ma
 import type { OpportunityQuality } from '../../../src/vendor/perpetual-quality.ts';
 import { classifyPerpetualQuote, normalizedFunding8h, quotePriceTime, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange, PerpetualPriceMode, PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
-import { SCANNER_COLUMNS, type ScannerColumnId } from '../perpetual-scanner.ts';
-import type { scannerCapitalMetrics } from '../perpetual-capital.ts';
-import type { VarPairMeta } from '../perpetual-variational.ts';
-import type { StabilityFilter } from '../var-screener.ts';
+import { SCANNER_COLUMNS, type ScannerColumnId } from './perpetual-scanner.ts';
+import type { scannerCapitalMetrics } from './perpetual-capital.ts';
+import type { VarPairMeta } from './perpetual-variational.ts';
+import type { StabilityFilter } from '../var-screener/var-screener.ts';
 
 export type DetailTab = 'execution' | 'quality' | 'exit' | 'quotes';
 export type ScannerRowCapital = { capitalPercent: number | null; reason: string };

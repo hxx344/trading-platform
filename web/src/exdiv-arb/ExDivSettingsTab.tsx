@@ -1,6 +1,6 @@
 import { SlidersHorizontal, Wallet } from 'lucide-react';
 import type { ExDivAccountsView, ExDivBinanceSource, ExDivMode, ExDivSettings } from '../../../src/exdiv-arb/types.ts';
-import type { SettingsDraft } from '../exdiv-arb-form.ts';
+import type { SettingsDraft } from './exdiv-arb-form.ts';
 import { Callout } from '../StateViews.tsx';
 
 export interface ExDivSettingsTabProps {

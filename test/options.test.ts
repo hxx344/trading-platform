@@ -25,7 +25,7 @@ import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { assertMasked, moduleReader } from './module-read-fixture.ts';
 import { EXPIRY, FRIDAY, FakeOptions, UID, fail, ok, symbolOf, type FillMode, type Row } from './options-fake.ts';
-import { taskSummary } from '../web/src/options-form.ts';
+import { taskSummary } from '../web/src/options/options-form.ts';
 
 const CREDENTIALS = { apiKey: 'options-test-key', apiSecret: 'options-test-secret' };
 const TERMINAL: TaskStatus[] = ['completed', 'partial', 'stopped', 'failed'];

@@ -16,7 +16,7 @@ import { LoginThrottle } from '../src/login-password.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import {
   appendOlder, compareCursor, deliveryText, durationText, eventCursor, eventStateText, historyPath, incidentCells, refreshOlder, shownEvents, timelineRows, type DependencyEvent,
-} from '../web/src/dependency-history-view.ts';
+} from '../web/src/operations/dependency-history-view.ts';
 
 const START = Date.UTC(2026, 11, 8, 2);
 

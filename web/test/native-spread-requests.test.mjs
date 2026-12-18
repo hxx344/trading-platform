@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { nativeCommandStore, nativeResolution } from '../src/native-spread-requests.ts';
+import { nativeCommandStore, nativeResolution } from '../src/native-spread/native-spread-requests.ts';
 
 function tab() {
   const data = new Map();

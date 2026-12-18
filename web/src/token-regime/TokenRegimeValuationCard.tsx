@@ -10,7 +10,7 @@ import {
   fmtDateTime,
   UNLOCK_CATEGORY_LABELS,
   type UnlockEventDraft,
-} from '../token-regime-form.ts';
+} from './token-regime-form.ts';
 import type { NoticeState } from './shared.ts';
 
 interface Props {

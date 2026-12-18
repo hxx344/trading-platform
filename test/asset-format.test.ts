@@ -2,7 +2,7 @@
 // the trend headline, the monthly hint, the order of the daily change lines and the wallet detail lines.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { amountTick, badge, dailyBarWindow, dailyItems, detailLine, detailNote, detailSubtitle, detailTitle, fxView, dailyProfitBars, money, monthlyHint, periodDetail, periodSource, priceText, quantityText, statusTone, trendPlotPoints, trendSummary, trendTickFormat, zhMoney } from '../web/src/asset-format.ts';
+import { amountTick, badge, dailyBarWindow, dailyItems, detailLine, detailNote, detailSubtitle, detailTitle, fxView, dailyProfitBars, money, monthlyHint, periodDetail, periodSource, priceText, quantityText, statusTone, trendPlotPoints, trendSummary, trendTickFormat, zhMoney } from '../web/src/asset/asset-format.ts';
 import type { Asset, Period } from '../src/asset/types.ts';
 import type { DailyChange } from '../src/asset/daily-changes.ts';
 import type { MonthlyPerformance } from '../src/asset/performance-metrics.ts';

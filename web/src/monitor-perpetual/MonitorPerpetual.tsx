@@ -1,0 +1,758 @@
+import { Activity, Bell, ChevronDown, RefreshCw } from 'lucide-react';
+import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
+// perpetual.css first: the detail components' own styles load after it, as in the workbench (they are lazy chunks there).
+import './perpetual.css';
+import { LazyBoundary } from '../LazyBoundary.tsx';
+import { ApiError } from '../api.ts';
+import { useLiveResource } from '../use-live-resource.ts';
+import { usePerpetualFeed } from './use-perpetual-feed.ts';
+import { usePerpetualFx } from './use-perpetual-fx.ts';
+import { usePerpetualMarketMetrics } from './use-perpetual-market-metrics.ts';
+import { usePerpetualFundingHistory } from './use-perpetual-funding-history.ts';
+import { usePerpetualScannerData } from './use-perpetual-scanner-data.ts';
+import { usePerpetualQuality } from './use-perpetual-quality.ts';
+import { rankingBasis, staleConversion } from './perpetual-preview.ts';
+import { evaluateOpportunityQuality, pairQualityHistory, qualityPairKey } from '../../../src/vendor/perpetual-quality.ts';
+import { compileScannerRanges, evaluateScannerRanges, parseScannerRangeInputs, type ScannerRangeId } from './perpetual-scanner-filters.ts';
+import { createScannerDataPairSelector } from '../../../src/vendor/perpetual-scanner-data.ts';
+import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
+import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
+import { nextScannerSort, scannerSortRequirements, sortScannerRows, type ScannerSort, type ScannerSortColumn } from './perpetual-scanner-sort.ts';
+import { normalizeCapitalAssumptions, type CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
+import { perpetualChartUrl, readPerpetualChartSelection, type PerpetualChartSelection } from './perpetual-chart-state.ts';
+import { perpetualWorkspaceLink, withoutMonitorLink, type PerpetualWorkspace } from '../monitor/monitor-link.ts';
+import { classifyPerpetualQuote, createPerpetualQuoteSelector, createPerpetualRankingSelector, defaultPerpetualFilters, perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
+import type { PerpetualQuote, PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
+import { defaultScannerPreferences, groupScannerRows, SCANNER_GROUP_PAGE_SIZE, SCANNER_ROW_BUDGET, scannerPairCategory, scannerQuoteCategory, type ScannerCategoryId, type ScannerColumnId, type ScannerRowGroup } from './perpetual-scanner.ts';
+import {
+  VARIATIONAL_EXCHANGE_ID,
+  VARIATIONAL_EXCHANGE_NAME,
+  isVariationalRow,
+  matchesVarStabilityFilter,
+  mergeEffectiveMetrics,
+  partitionMetricPairsForBackend,
+  synthesizeVariationalSpreads,
+  type VarFundingPreferences,
+  type VarPairMeta,
+} from './perpetual-variational.ts';
+import {
+  VAR_SCREENER_FUNDING_STATS_PATH,
+  VAR_SCREENER_FUNDING_STATS_REFRESH_MS,
+  VAR_SCREENER_PATH,
+  VAR_SCREENER_READ_TIMEOUT_MS,
+  parseVarFundingStats,
+  parseVarScreener,
+  varFundingStatsRetention,
+  varScreenerRetention,
+  type VarScreenerFundingStatsView,
+  type VarScreenerView,
+} from '../var-screener/var-screener.ts';
+import {
+  delistingDue, emptyExchanges, emptyQuotes, emptyRanking, emptySpreads, emptyVarMeta, emptyVarMetrics,
+  fundingDifference, QuoteDetails, rankColumns, stamp, type DetailTab,
+} from './PerpetualShared.tsx';
+import { usePerpetualPreferences } from './use-perpetual-preferences.ts';
+import { QuotePreview } from './PerpetualQuotePreview.tsx';
+import { PerpetualToolbar } from './PerpetualToolbar.tsx';
+import { PerpetualStatusNotices } from './PerpetualStatusNotices.tsx';
+import { PerpetualScannerTable } from './PerpetualScannerTable.tsx';
+import { PerpetualAdvancedFilters, PerpetualMethodology } from './PerpetualAdvancedTools.tsx';
+
+const PerpetualHealth = lazy(() => import('./PerpetualHealth.tsx'));
+const PerpetualAlerts = lazy(() => import('./PerpetualAlerts.tsx'));
+const QualityEvidence = lazy(() => import('./PerpetualQuality.tsx').then(m => ({ default: m.QualityEvidence })));
+const PerpetualFeeSettings = lazy(() => import('./PerpetualFeeSettings.tsx'));
+const PerpetualExecution = lazy(() => import('./PerpetualExecution.tsx').then(m => ({ default: m.PerpetualExecution })));
+const PerpetualExit = lazy(() => import('./PerpetualExit.tsx'));
+const PerpetualManualPairs = lazy(() => import('./PerpetualManualPairs.tsx'));
+const PerpetualPreferencesTransfer = lazy(() => import('./PerpetualPreferencesTransfer.tsx'));
+const PerpetualChart = lazy(() => import('./PerpetualChart.tsx'));
+const PerpetualHolding = lazy(() => import('./PerpetualHolding.tsx'));
+const PerpetualTrend = lazy(() => import('./PerpetualTrend.tsx'));
+const PerpetualPaper = lazy(() => import('./PerpetualPaper.tsx'));
+const FundingRanking = lazy(() => import('../monitor/FundingRanking.tsx'));
+const PerpetualVarDetail = lazy(() => import('./PerpetualVarDetail.tsx'));
+const PerpetualVarQuoteBanner = lazy(() => import('./PerpetualVarDetail.tsx').then(m => ({ default: m.PerpetualVarQuoteBanner })));
+
+// Ported from modules/monitor/app/perpetual-panel.tsx at workbench 7745181.
+
+export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varScreenerAvailable = false }: {
+  onExpired: () => void;
+  nativeSpreadAvailable?: boolean;
+  varScreenerAvailable?: boolean;
+}) {
+  const [workspace, setWorkspace] = useState<PerpetualWorkspace | "chart">("opportunities");
+  const [chartSelection, setChartSelection] = useState<PerpetualChartSelection | null>(null);
+  const [chartLinkError, setChartLinkError] = useState("");
+  const opportunitiesActive = workspace === "opportunities";
+  const marketActive = opportunitiesActive || workspace === "chart";
+  const [inspection, setInspection] = useState<{
+    key: string;
+    previewOnly: boolean;
+    base: string;
+    snapshot: PerpetualSnapshot;
+    ranking: PerpetualSpread[];
+    equityReviews: string[];
+    page: number;
+    varMetaByKey?: Map<string, VarPairMeta>;
+    varMetrics?: Record<string, PerpetualMarketMetricsLeg>;
+    varRestAt?: number | null;
+    varStaleAfterMs?: number;
+  } | null>(null);
+  const [page, setPage] = useState(1);
+  const paused = opportunitiesActive && inspection !== null;
+  const { data: liveData, connection, error, now, readNow, refresh } = usePerpetualFeed(onExpired, !marketActive || paused);
+  const data = paused ? inspection.snapshot : liveData;
+  const resetInspection = useCallback(() => setInspection(null), []);
+  const resetPage = useCallback(() => setPage(1), []);
+  const {
+    varPrefs, setVarPrefs,
+    filters, setFilters,
+    scanner, setScanner,
+    scannerSort, setScannerSort,
+    capitalAssumptions, setCapitalAssumptions,
+    principal, setPrincipal,
+    rangeInputs, setRangeInputs,
+    rangesReady, sortReady,
+    qualityBudget, setQualityBudget,
+  } = usePerpetualPreferences(resetInspection, resetPage);
+  const [openGroup, setOpenGroup] = useState<string | null>(null);
+  const [view, setView] = useState<"rank" | "quotes">("rank");
+  const varModeActive = opportunitiesActive && view === "rank" && filters.sortBy === "funding" && varScreenerAvailable && varPrefs.includeVariational;
+  const effectiveScannerSort = useMemo<ScannerSort | null>(
+    () => scannerSort?.column === "fundingStability" && !varModeActive ? null : scannerSort,
+    [scannerSort, varModeActive],
+  );
+  const activeSort = useMemo<ScannerSort>(() => effectiveScannerSort ?? { column: filters.sortBy === "funding" ? "fundingSpread" : "spread", direction: "desc" }, [effectiveScannerSort, filters.sortBy]);
+  const sortRequirements = useMemo(() => scannerSortRequirements(effectiveScannerSort), [effectiveScannerSort]);
+  const ranges = useMemo(() => compileScannerRanges(rangeInputs), [rangeInputs]);
+  const quoteRanges = useMemo(() => compileScannerRanges(parseScannerRangeInputs({ spread: rangeInputs.spread, fundingSpread: rangeInputs.fundingSpread, annualized: rangeInputs.annualized })), [rangeInputs.spread, rangeInputs.fundingSpread, rangeInputs.annualized]);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [toolsVisited, setToolsVisited] = useState(false);
+  const visibleColumns = useMemo(() => rankColumns.filter(column => column.id === "tradeEntry" || scanner.columns.includes(column.id)), [scanner.columns]);
+  const categorySet = useMemo(() => new Set(scanner.categories), [scanner.categories]);
+  const [hubPair, setHubPair] = useState<{ longExchange?: string; shortExchange?: string }>({});
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [alertsOpen, setAlertsOpen] = useState(false);
+  const [alertsVisited, setAlertsVisited] = useState(false);
+  const [detailTab, setDetailTab] = useState<DetailTab>("execution");
+  const [alertPair, setAlertPair] = useState<PerpetualSpread | null>(null);
+  const expanded = paused ? inspection.key : null;
+  const expandedBase = paused ? inspection.base : null;
+  const varFeedActive = varModeActive && !paused;
+  const varScreenerLive = useLiveResource<VarScreenerView>(VAR_SCREENER_PATH, {
+    intervalMs: 20_000,
+    timeoutMs: VAR_SCREENER_READ_TIMEOUT_MS,
+    parse: parseVarScreener,
+    retain: varScreenerRetention,
+    enabled: varFeedActive,
+    onExpired,
+  });
+  const varStatsPath = `${VAR_SCREENER_FUNDING_STATS_PATH}?window=${varPrefs.stabilityWindow}`;
+  const varStatsNeeded = varFeedActive && (
+    varScreenerLive.data !== null
+    || varPrefs.stabilityFilter !== 'all'
+    || effectiveScannerSort?.column === 'fundingStability'
+  );
+  const varStatsLive = useLiveResource<VarScreenerFundingStatsView>(varStatsPath, {
+    intervalMs: VAR_SCREENER_FUNDING_STATS_REFRESH_MS,
+    timeoutMs: VAR_SCREENER_READ_TIMEOUT_MS,
+    parse: parseVarFundingStats,
+    retain: varFundingStatsRetention,
+    enabled: varStatsNeeded,
+    onExpired,
+  });
+  const varStatsUnsupported = varStatsLive.error instanceof ApiError && varStatsLive.error.status === 501;
+  const varStatsData = varStatsUnsupported ? null : varStatsLive.data;
+  useEffect(() => {
+    if (paused && inspection.varMetaByKey?.has(inspection.key) && !varModeActive) {
+      setInspection(null);
+    }
+  }, [paused, inspection, varModeActive]);
+  useEffect(() => {
+    const restore = () => {
+      const params = new URL(window.location.href).searchParams;
+      const chart = readPerpetualChartSelection(params);
+      if (params.get('perpView') === 'chart') {
+        setChartSelection(chart); setChartLinkError(chart ? '' : '图表链接中的合约或时间范围无效，请从套利组合重新选择。');
+        setInspection(null); setWorkspace('chart');
+        return;
+      }
+      const view = params.get('perpView');
+      setWorkspace(view === 'positions' || view === 'funding-ranking' ? view : 'opportunities');
+      setChartLinkError('');
+      if (view === 'positions' || view === 'funding-ranking') { setInspection(null); return; }
+      const input = Object.fromEntries(['symbol', 'longExchange', 'shortExchange'].flatMap(key => params.has(key) ? [[key, params.get(key)!]] : []));
+      const query = input;
+      if (Object.values(query).some(value => !/^[A-Za-z0-9._-]{1,48}$/.test(value))) return;
+      if (query.symbol) { setFilters(previous => ({ ...previous, search: query.symbol!, favoritesOnly: false, minSpreadPercent: 0 })); setRangeInputs(previous => ({ ...previous, spread: { min: "0", max: "" } })); setInspection(null); setWorkspace('opportunities'); setView('rank'); setPage(1); }
+      setHubPair({ longExchange: query.longExchange, shortExchange: query.shortExchange });
+    };
+    // Preference hydration runs first; URL selection has priority.
+    const timer = setTimeout(restore, 0); window.addEventListener('popstate', restore);
+    return () => { clearTimeout(timer); window.removeEventListener('popstate', restore); };
+  }, []);
+
+  const search = useDeferredValue(filters.search);
+  const quotes = data?.quotes ?? emptyQuotes;
+  const exchanges = data?.exchanges ?? emptyExchanges;
+  const expired = Boolean(data && now - data.generatedAt > data.staleAfterMs);
+  const venues = useMemo(() => new Map(exchanges.map(exchange => [exchange.id, exchange])), [exchanges]);
+  const selected = useMemo(() => filters.exchanges === null ? null : new Set(filters.exchanges), [filters.exchanges]);
+  const favorites = useMemo(() => new Set(filters.favorites), [filters.favorites]);
+  const favoritePairs = useMemo(() => new Set(filters.favoritePairs ?? []), [filters.favoritePairs]);
+  const { data: fx, error: fxError } = usePerpetualFx(opportunitiesActive && (filters.crossCurrency || (view === "rank" && ranges.valid && (ranges.needsFx || sortRequirements.needsFx))) && !paused, onExpired);
+  const netSort = filters.sortBy === "net";
+  const fundingSort = filters.sortBy === "funding";
+  const selectRanking = useMemo(() => createPerpetualRankingSelector(), []);
+  const selectQuotes = useMemo(() => createPerpetualQuoteSelector(), []);
+  const selectScannerPairs = useMemo(() => createScannerDataPairSelector(), []);
+  const rankingFilters = useMemo(() => ({ ...filters, search, applyNumericThresholds: false }), [filters, search]);
+  const varSynthesis = useMemo(() => {
+    if (paused || !varModeActive || !data || !now) {
+      return { rows: emptySpreads, metaByKey: emptyVarMeta, varMetrics: {}, stale: false, matchedSymbols: 0 };
+    }
+    return synthesizeVariationalSpreads(data, varScreenerLive.data, varStatsData, rankingFilters, now, qualityBudget);
+  }, [paused, varModeActive, data, varScreenerLive.data, varStatsData, rankingFilters, now, qualityBudget]);
+  const activeVarMetaByKey = paused ? (inspection.varMetaByKey ?? emptyVarMeta) : varSynthesis.metaByKey;
+  const activeVarMetrics = paused ? (inspection.varMetrics ?? emptyVarMetrics) : varSynthesis.varMetrics;
+  const activeVarRestAt = paused ? (inspection.varRestAt ?? null) : (varScreenerLive.data?.rest.at ?? null);
+  const activeVarStaleAfterMs = paused ? (inspection.varStaleAfterMs ?? 120_000) : (varScreenerLive.data?.rest.staleAfterMs ?? 120_000);
+  const allVenues = useMemo(() => {
+    if (!varModeActive && !activeVarMetaByKey.size) return venues;
+    const map = new Map(venues);
+    const varLive = Boolean(varScreenerLive.data && !varSynthesis.stale);
+    map.set(VARIATIONAL_EXCHANGE_ID, {
+      id: VARIATIONAL_EXCHANGE_ID,
+      name: VARIATIONAL_EXCHANGE_NAME,
+      kind: "dex",
+      status: varLive ? "live" : "stale",
+      marketCount: varScreenerLive.data?.items.length ?? 0,
+      quoteCount: varSynthesis.matchedSymbols,
+      lastMessageAt: activeVarRestAt,
+      error: varScreenerLive.error?.message ?? varScreenerLive.data?.rest.error ?? null,
+    });
+    return map;
+  }, [venues, varModeActive, activeVarMetaByKey, varScreenerLive.data, varScreenerLive.error, varSynthesis.stale, varSynthesis.matchedSymbols, activeVarRestAt]);
+  const { ranking: fullRanking, equityReviews } = useMemo(() => {
+    if (paused) return inspection;
+    if (!opportunitiesActive || view !== "rank" || !data || !now) return emptyRanking;
+    const baseRanking = varModeActive && varPrefs.onlyVariational
+      ? emptySpreads
+      : selectRanking(data, rankingFilters, now, qualityBudget, fx);
+    const equityReviews = varModeActive && varPrefs.onlyVariational ? [] : selectRanking.equityReviews();
+    if (!varModeActive || varSynthesis.rows.length === 0) {
+      return { ranking: baseRanking, equityReviews };
+    }
+    const merged = [...baseRanking, ...varSynthesis.rows];
+    merged.sort((a, b) => {
+      const av = typeof a.fundingSpread8h === "number" && Number.isFinite(a.fundingSpread8h) ? a.fundingSpread8h : -Infinity;
+      const bv = typeof b.fundingSpread8h === "number" && Number.isFinite(b.fundingSpread8h) ? b.fundingSpread8h : -Infinity;
+      if (av !== bv) return bv - av;
+      const ak = perpetualSpreadKey(a), bk = perpetualSpreadKey(b);
+      return ak < bk ? -1 : ak > bk ? 1 : 0;
+    });
+    return { ranking: merged, equityReviews };
+  }, [paused, inspection, opportunitiesActive, view, data, rankingFilters, now, selectRanking, qualityBudget, fx, varModeActive, varPrefs.onlyVariational, varSynthesis.rows]);
+  const categoryRanking = useMemo(() => fullRanking.filter(row => {
+    if (!categorySet.has(scannerPairCategory(row))) return false;
+    if (hubPair.longExchange && row.long.exchange !== hubPair.longExchange) return false;
+    if (hubPair.shortExchange && row.short.exchange !== hubPair.shortExchange) return false;
+    if (varModeActive && varPrefs.stabilityFilter !== 'all') {
+      const meta = activeVarMetaByKey.get(perpetualSpreadKey(row));
+      if (!matchesVarStabilityFilter(meta, varPrefs.stabilityFilter)) return false;
+    }
+    return true;
+  }), [fullRanking, hubPair, categorySet, varModeActive, varPrefs.stabilityFilter, activeVarMetaByKey]);
+  // Apply inexpensive quote conditions first; the data queue always sees all
+  // remaining candidates, before metric/history filtering and pagination.
+  const quoteRangeSelection = useMemo(() => {
+    if (paused) return { matching: categoryRanking, missing: 0 };
+    const matching: PerpetualSpread[] = [];
+    let missing = 0;
+    for (const row of categoryRanking) {
+      const state = evaluateScannerRanges(row, quoteRanges, { now });
+      if (state === "match") matching.push(row);
+      else if (state === "missing") missing++;
+    }
+    return { matching, missing };
+  }, [paused, categoryRanking, quoteRanges, now]);
+  const candidateRanking = quoteRangeSelection.matching;
+  const scannerRequirements = useMemo(() => ({ metrics: ranges.needsMetrics || sortRequirements.metrics, historyHours: [...new Set([...ranges.historyHours, ...sortRequirements.historyHours])].sort((a, b) => a - b) }), [ranges, sortRequirements]);
+  const needsScannerData = scannerRequirements.metrics || scannerRequirements.historyHours.length > 0;
+  const scannerCandidates = useMemo(() => ranges.valid && needsScannerData ? candidateRanking.filter(row => !delistingDue(row.long, now) && !delistingDue(row.short, now)) : emptySpreads, [candidateRanking, ranges.valid, needsScannerData, now]);
+  const quoteByKey = useMemo(() => {
+    const map = new Map<string, PerpetualQuote>();
+    for (const q of quotes) map.set(`${q.exchange}:${q.symbol}`, q);
+    return map;
+  }, [quotes]);
+  const scannerPartition = useMemo(() => {
+    const rawPairs = scannerCandidates.map(row => ({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}` }));
+    return partitionMetricPairsForBackend(scannerCandidates, rawPairs, data, { now, includeVarHelpers: scannerRequirements.metrics });
+  }, [scannerCandidates, data, now, scannerRequirements.metrics]);
+  const scannerPairs = useMemo(() => {
+    const hydrated: PerpetualSpread[] = [];
+    for (const pair of scannerPartition.backendPairs) {
+      const longQuote = quoteByKey.get(pair.longKey);
+      const shortQuote = quoteByKey.get(pair.shortKey);
+      if (longQuote && shortQuote) {
+        hydrated.push({ base: pair.base, long: longQuote, short: shortQuote } as PerpetualSpread);
+      }
+    }
+    return selectScannerPairs(hydrated);
+  }, [selectScannerPairs, scannerPartition.backendPairs, quoteByKey]);
+  const { report: scannerData, loading: scannerLoading, error: scannerError } = usePerpetualScannerData(scannerPairs, scannerRequirements, opportunitiesActive && view === "rank" && rangesReady && sortReady && ranges.valid && needsScannerData && scannerPairs.length > 0 && !paused, onExpired);
+  const effectiveScannerMetrics = useMemo(
+    () => varModeActive || activeVarMetaByKey.size
+      ? mergeEffectiveMetrics(scannerData?.metrics, activeVarMetrics, scannerPartition.unsupportedExtKeys)
+      : scannerData?.metrics,
+    [varModeActive, activeVarMetaByKey.size, scannerData?.metrics, activeVarMetrics, scannerPartition.unsupportedExtKeys],
+  );
+  const rangeSelection = useMemo(() => {
+    const matching: PerpetualSpread[] = [];
+    let pending = 0, missing = quoteRangeSelection.missing;
+    for (const row of candidateRanking) {
+      let state = paused ? "match" : evaluateScannerRanges(row, ranges, { metrics: effectiveScannerMetrics, history: scannerData?.history, fx, now });
+      if (state === "pending" && (delistingDue(row.long, now) || delistingDue(row.short, now))) state = "missing";
+      if (state === "match") matching.push(row);
+      else if (state === "pending") pending++;
+      else if (state === "missing") missing++;
+    }
+    return { matching, pending, missing };
+  }, [candidateRanking, quoteRangeSelection.missing, paused, ranges, effectiveScannerMetrics, scannerData, fx, now]);
+  // Frozen rows keep their order while details are open; sorting always covers
+  // the full matching set before the page is selected.
+  const ranking = useMemo(() => paused || !effectiveScannerSort ? rangeSelection.matching : sortScannerRows(rangeSelection.matching, effectiveScannerSort, {
+    metrics: effectiveScannerMetrics, history: scannerData?.history, fx, now, net: netSort,
+    priceMode: filters.priceMode, staleAfterMs: data?.staleAfterMs ?? 30_000, capital: capitalAssumptions,
+    varMetaByKey: activeVarMetaByKey,
+  }), [paused, effectiveScannerSort, rangeSelection.matching, effectiveScannerMetrics, scannerData, fx, now, netSort, filters.priceMode, data?.staleAfterMs, capitalAssumptions, activeVarMetaByKey]);
+  if (paused && !ranking.some(row => perpetualSpreadKey(row) === inspection.key)) setInspection(null);
+  const categoryQuotes = useMemo(() => quotes.filter(quote => categorySet.has(scannerQuoteCategory(quote))), [quotes, categorySet]);
+  const quoteSelection = useMemo(() => selectQuotes(categoryQuotes, rankingFilters), [categoryQuotes, rankingFilters, selectQuotes]);
+  const availableBases = quoteSelection.baseCount;
+  const liveExchanges = exchanges.filter(exchange => exchange.status === "live").length;
+  const quoteQuality = useMemo(() => {
+    const counts = { stale: 0, unavailable: 0 };
+    if (!opportunitiesActive || !now) return counts;
+    for (const key of quoteSelection.keys) {
+      const status = classifyPerpetualQuote(quoteSelection.byKey.get(key)!, filters.priceMode, now, data?.staleAfterMs ?? 30_000);
+      if (status !== "fresh") counts[status]++;
+    }
+    return counts;
+  }, [opportunitiesActive, quoteSelection, filters.priceMode, now, data?.staleAfterMs]);
+  const groups = useMemo(() => view === "rank" && scanner.groupByBase ? groupScannerRows(ranking) : null, [view, scanner.groupByBase, ranking]);
+  const itemPageSize = groups ? SCANNER_GROUP_PAGE_SIZE : 30;
+  const totalItems = view === "rank" ? groups ? groups.length : ranking.length : quoteSelection.keys.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / itemPageSize));
+  const visiblePage = Math.max(1, Math.min(paused ? inspection.page : page, totalPages));
+  const pageGroups = useMemo(() => groups ? groups.slice((visiblePage - 1) * itemPageSize, visiblePage * itemPageSize) : null, [groups, visiblePage, itemPageSize]);
+  // The open group's other combinations share the per-request pair budget with the page's lead rows.
+  const openPageGroup = pageGroups?.find(group => group.base === openGroup && group.others.length > 0) ?? null;
+  const childLimit = openPageGroup && pageGroups ? Math.max(0, SCANNER_ROW_BUDGET - pageGroups.length) : 0;
+  const rows = useMemo(() => pageGroups
+    ? pageGroups.flatMap(group => group === openPageGroup ? [group.lead, ...group.others.slice(0, childLimit)] : [group.lead])
+    : ranking.slice((visiblePage - 1) * 30, visiblePage * 30), [pageGroups, openPageGroup, childLimit, ranking, visiblePage]);
+  const rowGroups = useMemo(() => {
+    const lookup = new Map<string, { group: ScannerRowGroup<PerpetualSpread>; child: boolean }>();
+    for (const group of pageGroups ?? []) {
+      lookup.set(perpetualSpreadKey(group.lead), { group, child: false });
+      for (const row of group.others) lookup.set(perpetualSpreadKey(row), { group, child: true });
+    }
+    return lookup;
+  }, [pageGroups]);
+  // Preview follows the current page without opening an inspection or subscribing to extra feeds.
+  const preview = view !== "rank" ? null : expanded ? rows.find(row => perpetualSpreadKey(row) === expanded) : rows[0];
+  const previewKey = preview ? perpetualSpreadKey(preview) : null;
+  const previewStale = Boolean(preview && (isVariationalRow(preview)
+    ? !activeVarRestAt || now - activeVarRestAt > activeVarStaleAfterMs || fundingDifference(preview, now) === null
+    : expired || now - preview.updatedAt > (data?.staleAfterMs ?? 30_000) || staleConversion(preview, now, fx?.staleAfterMs)));
+  const shownChildren = openPageGroup ? Math.min(openPageGroup.others.length, childLimit) : 0;
+  const lastShownKey = openPageGroup ? perpetualSpreadKey(shownChildren ? openPageGroup.others[shownChildren - 1] : openPageGroup.lead) : null;
+  const qualityPairs = useMemo(() => rows.flatMap(row => isVariationalRow(row) ? [] : [{ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}`,
+    longListedAt: row.long.listedAt, shortListedAt: row.short.listedAt, ...(perpetualSpreadKey(row) === expanded ? { includeSeries: true } : {}) }]), [rows, expanded]);
+  const { report: qualityReport, loading: qualityLoading, error: qualityError } = usePerpetualQuality(qualityPairs, opportunitiesActive && view === "rank" && qualityPairs.length > 0 && (scanner.columns.includes("quality") || scanner.columns.includes("fundingStability") || paused || toolsOpen), onExpired, scanner.columns.includes("quality") || paused || toolsOpen);
+  const { report: fundingHistoryReport, error: fundingHistoryError } = usePerpetualFundingHistory(qualityPairs, opportunitiesActive && view === "rank" && qualityPairs.length > 0 && (scanner.columns.some(column => column === "history24h" || column === "history7d" || column === "history30d") || paused), onExpired);
+  const pageMetricPartition = useMemo(() => {
+    const eligibleRows = rows.filter(row => !delistingDue(row.long, now) && !delistingDue(row.short, now));
+    const rawPairs = eligibleRows.map(row => ({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}` }));
+    return partitionMetricPairsForBackend(eligibleRows, rawPairs, data, { now });
+  }, [rows, now, data]);
+  const { report: marketMetricsReport, error: marketMetricsError } = usePerpetualMarketMetrics(pageMetricPartition.backendPairs, opportunitiesActive && view === "rank" && pageMetricPartition.backendPairs.length > 0 && (scanner.columns.includes("volume") || scanner.columns.includes("openInterest")), onExpired);
+  const effectivePageMetrics = useMemo(
+    () => varModeActive || activeVarMetaByKey.size
+      ? mergeEffectiveMetrics(
+          scannerRequirements.metrics ? scannerData?.metrics : marketMetricsReport?.legs,
+          activeVarMetrics,
+          scannerRequirements.metrics ? scannerPartition.unsupportedExtKeys : pageMetricPartition.unsupportedExtKeys,
+        )
+      : (scannerRequirements.metrics ? scannerData?.metrics : marketMetricsReport?.legs),
+    [varModeActive, activeVarMetaByKey.size, scannerRequirements.metrics, scannerData?.metrics, marketMetricsReport?.legs, activeVarMetrics, scannerPartition.unsupportedExtKeys, pageMetricPartition.unsupportedExtKeys],
+  );
+  const qualities = useMemo(() => new Map(rows.flatMap(row => isVariationalRow(row) ? [] : [[qualityPairKey(row), evaluateOpportunityQuality(row, qualityReport, now, qualityBudget, filters.priceMode)] as const])), [rows, qualityReport, now, qualityBudget, filters.priceMode]);
+  const fundingScenarios = useMemo(() => fundingSort ? new Map(rows.flatMap(row => isVariationalRow(row) ? [] : [[perpetualSpreadKey(row), estimatePerpetualHoldingScenario(row, qualityBudget, { holdingHours: 24, exitSpreadPercent: row.spreadPercent, priceMode: filters.priceMode, staleAfterMs: data?.staleAfterMs }, now)] as const])) : null, [fundingSort, rows, qualityBudget, filters.priceMode, data?.staleAfterMs, now]);
+  const quoteRows = view === "quotes" ? quoteSelection.keys.slice((visiblePage - 1) * 30, visiblePage * 30).map(key => quoteSelection.byKey.get(key)!) : emptyQuotes;
+  // Positions follow the rows currently on screen; the joined key keeps the list stable across quote ticks.
+  const contextBaseKey = [...new Set((view === "quotes" ? quoteRows : rows).map(row => row.base.toUpperCase()))].join(",");
+  const contextBases = useMemo(() => contextBaseKey ? contextBaseKey.split(",") : [], [contextBaseKey]);
+  const detailQuotes = useMemo(() => expandedBase ? quotes.filter(quote => quote.base === expandedBase && (!selected || selected.has(quote.exchange))) : [], [quotes, expandedBase, selected]);
+  function selectChart(selection: PerpetualChartSelection) {
+    // Build the URL first: a rejected selection must not leave chart state and
+    // the address bar describing different contracts.
+    let next: string;
+    try { next = perpetualChartUrl(window.location.href, selection); }
+    catch {
+      setInspection(null); setChartSelection(null); setChartLinkError("该组合的合约代码无法生成图表链接，请从套利组合重新选择。"); setWorkspace("chart");
+      const cleared = perpetualChartUrl(window.location.href, null);
+      if (cleared !== window.location.href) window.history.pushState(window.history.state, "", cleared);
+      return;
+    }
+    setInspection(null); setChartSelection(selection); setChartLinkError(""); setWorkspace("chart");
+    if (next !== window.location.href) window.history.pushState(window.history.state, "", next);
+    requestAnimationFrame(() => { const heading = document.getElementById("perpetual-chart-heading"); heading?.focus({ preventScroll: true }); heading?.scrollIntoView({ block: "nearest" }); });
+  }
+  function openChart(row: PerpetualSpread) {
+    selectChart({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}`, days: chartSelection?.days ?? 7 });
+  }
+  function leaveChart(next: PerpetualWorkspace = "opportunities") {
+    setInspection(null); setWorkspace(next);
+    const url = perpetualWorkspaceLink(window.location.href, next);
+    if (url !== window.location.href) window.history.pushState(window.history.state, "", url);
+  }
+  function inspect(row: PerpetualSpread, toggle = false, tab: DetailTab = "execution", previewOnly = false) {
+    const key = perpetualSpreadKey(row), base = row.base;
+    if (toggle && expanded === key && (previewOnly || !inspection?.previewOnly)) { setInspection(null); return; }
+    setDetailTab(tab);
+    if (data) setInspection(previous => previous ? { ...previous, key, base, previewOnly } : {
+      key,
+      previewOnly,
+      base,
+      snapshot: data,
+      ranking,
+      equityReviews,
+      page: visiblePage,
+      varMetaByKey: new Map(activeVarMetaByKey),
+      varMetrics: { ...activeVarMetrics },
+      varRestAt: activeVarRestAt,
+      varStaleAfterMs: activeVarStaleAfterMs,
+    });
+    requestAnimationFrame(() => { const table = document.querySelector(".scanner-table-wrap"); if (table) table.scrollLeft = 0; });
+  }
+  function updateFilters(update: Partial<PerpetualFilters>) {
+    setInspection(null); setFilters(previous => rankingBasis({ ...previous, ...update })); setPage(1);
+    if (Object.hasOwn(update, "sortBy")) setScannerSort(null);
+  }
+  function changeScannerSort(column: ScannerSortColumn, leg?: "long" | "short") {
+    setInspection(null); setPage(1); setScannerSort(nextScannerSort(activeSort, column, leg));
+  }
+  function changeCapitalAssumption(update: Partial<CapitalAssumptions>) {
+    setInspection(null); setPage(1);
+    setCapitalAssumptions(previous => normalizeCapitalAssumptions({ ...previous, ...update }));
+  }
+  function updateRange(id: ScannerRangeId, bound: "min" | "max", value: string) {
+    setInspection(null); setPage(1); setRangeInputs(previous => ({ ...previous, [id]: { ...previous[id], [bound]: value } }));
+  }
+  function clearRanges() { setInspection(null); setPage(1); setRangeInputs(parseScannerRangeInputs(null)); }
+  function closeRanges() { setFiltersOpen(false); document.getElementById("perpetual-filter-toggle")?.focus({ preventScroll: true }); }
+  function changeView(next: "rank" | "quotes") { setInspection(null); setView(next); setPage(1); }
+  function clearDefaultSpreadBoundIfNeeded() {
+    setRangeInputs(previous => previous.spread.min.trim() === "0" && previous.spread.max.trim() === "" && !previous.fundingSpread.min.trim() && !previous.fundingSpread.max.trim()
+      ? { ...previous, spread: { min: "", max: "" } }
+      : previous);
+  }
+  function changeOpportunityMode(funding: boolean) {
+    changeView("rank");
+    if (funding && varScreenerAvailable && varPrefs.includeVariational) clearDefaultSpreadBoundIfNeeded();
+    updateFilters({ sortBy: funding ? "funding" : fundingSort ? "gross" : filters.sortBy });
+  }
+  function toggleIncludeVariational() {
+    setInspection(null);
+    setPage(1);
+    const nextEnabled = !varPrefs.includeVariational;
+    if (nextEnabled) clearDefaultSpreadBoundIfNeeded();
+    setVarPrefs(previous => ({
+      ...previous,
+      includeVariational: nextEnabled,
+      onlyVariational: nextEnabled ? previous.onlyVariational : false,
+    }));
+  }
+  function updateVarPrefs(patch: Partial<VarFundingPreferences>) {
+    setInspection(null);
+    setPage(1);
+    setVarPrefs(previous => ({ ...previous, ...patch }));
+  }
+  function changePage(next: number) { setInspection(null); setOpenGroup(null); setPage(next); }
+  function toggleGrouping() { setInspection(null); setPage(1); setOpenGroup(null); setScanner(previous => ({ ...previous, groupByBase: !previous.groupByBase })); }
+  function toggleGroup(base: string) {
+    // Collapsing or switching groups hides the open group's other combinations, so a detail among them closes too.
+    if (openPageGroup?.others.some(row => perpetualSpreadKey(row) === expanded)) setInspection(null);
+    setOpenGroup(previous => previous === base ? null : base);
+  }
+  function toggleExchange(id: string) {
+    const next = new Set(filters.exchanges ?? exchanges.map(exchange => exchange.id));
+    if (next.has(id)) next.delete(id); else next.add(id);
+    updateFilters({ exchanges: next.size === exchanges.length ? null : [...next] });
+  }
+  function toggleFavorite(row: PerpetualSpread) {
+    if (filters.favoritesOnly) setInspection(null);
+    const key = perpetualSpreadKey(row);
+    setFilters(previous => ({ ...previous, favoritePairs: (previous.favoritePairs ?? []).includes(key) ? previous.favoritePairs!.filter(item => item !== key) : [...(previous.favoritePairs ?? []), key].slice(-1000) }));
+  }
+  function resetFilters() { setHubPair({}); clearRanges(); setScanner(previous => ({ ...previous, categories: defaultScannerPreferences.categories })); setVarPrefs(previous => ({ ...previous, onlyVariational: false, stabilityFilter: 'all' })); updateFilters({ ...defaultPerpetualFilters, favorites: filters.favorites, favoritePairs: filters.favoritePairs, blockedPairs: filters.blockedPairs }); }
+  function blockPair(row: PerpetualSpread) { updateFilters({ blockedPairs: [...new Set([...(filters.blockedPairs ?? []), perpetualSpreadKey(row)])].slice(-1000) }); }
+  function openTool(tool: "health" | "alerts") {
+    setToolsVisited(true);
+    setToolsOpen(true);
+    if (tool === "health") setHealthOpen(true);
+    else { setAlertsVisited(true); setAlertsOpen(true); }
+    requestAnimationFrame(() => document.getElementById(tool === "health" ? "perpetual-health-region" : "perpetual-alert-region")?.scrollIntoView({ behavior: "auto", block: "nearest" }));
+  }
+  function configureAlert(row: PerpetualSpread) {
+    setToolsVisited(true); setToolsOpen(true); setAlertPair(row); setAlertsVisited(true); setAlertsOpen(true);
+    requestAnimationFrame(() => document.getElementById("perpetual-alert-region")?.scrollIntoView({ behavior: "auto", block: "nearest" }));
+  }
+
+  function toggleCategory(id: ScannerCategoryId) {
+    setInspection(null); setPage(1);
+    setScanner(previous => ({ ...previous, categories: previous.categories.includes(id) ? previous.categories.filter(value => value !== id) : [...previous.categories, id] }));
+  }
+  function toggleRwa(checked: boolean) {
+    setInspection(null); setPage(1);
+    const rwa: ScannerCategoryId[] = ["equity", "commodity", "forex", "index"];
+    setScanner(previous => ({ ...previous, categories: checked ? [...new Set([...previous.categories, ...rwa])] : previous.categories.filter(id => !rwa.includes(id)) }));
+  }
+  function toggleColumn(id: ScannerColumnId) {
+    setScanner(previous => ({ ...previous, columns: previous.columns.includes(id) ? previous.columns.filter(value => value !== id) : [...previous.columns, id] }));
+  }
+  const statusText = paused ? "查看详情 · 行情刷新已暂停" : connection === "paused" ? "已暂停更新" : !data ? error ? "行情连接异常" : "正在连接行情" : data.status === "unavailable" ? "采集服务未就绪" : expired ? "快照已过期" : connection === "error" ? "更新中断" : data.status === "snapshot" ? "保留快照" : data.status === "connecting" ? "等待首批报价" : data.status === "partial" ? "部分平台在线" : "行情自动更新";
+  const transportText = paused ? "收起后恢复" : connection === "stream" ? "自动刷新 / 20 秒" : connection === "polling" || connection === "error" ? "快照 / 20 秒" : connection === "paused" ? "切回后恢复" : "正在建立连接";
+  const problem = error || data?.error || (data?.status === "unavailable" ? data.note || "请启动完整监控后台，连接交易所实时行情。" : "");
+  const rangeEmptyMessage = !ranges.valid ? "请修正筛选框中标出的无效范围。" : ranges.active.length && categoryRanking.length > 0 && !ranking.length
+    ? scannerError || (rangeSelection.pending > 0 ? `正在为全部候选组合补齐筛选数据，仍有 ${rangeSelection.pending} 个组合待采集，完成后自动显示匹配项。` : rangeSelection.missing > 0 ? "现有有效数据未找到匹配组合；部分组合缺少所需数据或汇率，也可能已经过期。" : "没有组合满足当前范围，可以调整条件或全部清除。") : "";
+  const emptyMessage = !scanner.categories.length ? "请选择至少一种资产类别。" : fullRanking.length > 0 && !ranking.length ? "当前类别或指定方向下没有可比较组合；未核验类别可在“类别”中启用“未分类”。" : !data ? "正在获取交易所与合约报价…" : data.status === "unavailable" ? "采集服务启动后，这里会显示实时合约价差。" : quotes.length === 0 ? "交易所正在连接，收到首批有效报价后自动更新。" : varModeActive && selected && selected.size < 1 ? "请至少选择一家外所交易所与 Variational 对比。" : !varModeActive && selected && selected.size < 2 ? "请至少选择两家交易所。" : filters.favoritesOnly && favorites.size + favoritePairs.size === 0 ? "点击组合旁的星标加入自选，再回来查看。" : fundingSort ? "当前筛选下没有可比较的资金费组合，可调整范围或交易所。" : netSort && filters.priceMode === "mark" ? "标记价仅供参考。切换买卖盘口可查看净价差排名。" : netSort ? "当前筛选下没有可比较的净价差组合，可调整范围或切换毛价差核对。" : "当前筛选下没有有效价差。可以调整范围、增加平台或切换报价口径。";
+
+  return <section className={`perpetual-panel${workspace !== "positions" ? " perp-scanner" : ""}${fundingSort && view === "rank" ? " is-funding-mode" : ""}`} aria-label="CEX 与 DEX 合约价差监控">
+    <header className="perp-heading"><div><h1>合约价差套利</h1></div><div className="perp-heading-actions" hidden={workspace !== "opportunities"}><button className="perp-refresh" type="button" aria-expanded={toolsOpen && healthOpen} aria-controls="perpetual-health-region" onClick={() => openTool("health")}><Activity size={15}/>报价健康</button><button className="perp-refresh" type="button" aria-expanded={toolsOpen && alertsOpen} aria-controls="perpetual-alert-region" onClick={() => openTool("alerts")}><Bell size={15}/>机会提醒</button><button className="perp-refresh" type="button" onClick={() => paused ? setInspection(null) : refresh()} disabled={!paused && connection === "paused"}><RefreshCw size={15}/>{paused ? "收起并恢复" : "刷新"}</button></div></header>
+    <nav className="perp-workspace-nav" aria-label="合约价差工作区"><button type="button" aria-current={workspace === "opportunities" ? "page" : undefined} onClick={() => leaveChart()}>发现机会</button><button type="button" aria-current={workspace === "funding-ranking" ? "page" : undefined} onClick={() => leaveChart("funding-ranking")}>资金费率排行</button><a className="perp-workspace-link" href="#/native-spread" onClick={event => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      const url = new URL(withoutMonitorLink(location.href));
+      url.hash = '#/native-spread';
+      history.pushState(null, '', url);
+      window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+    }}>原生跨所套利</a><button type="button" aria-current={workspace === "chart" ? "page" : undefined} onClick={() => { if (chartSelection) selectChart(chartSelection); else { setInspection(null); setWorkspace("chart"); } }}>创建价差图表</button><button id="perp-positions-tab" type="button" aria-current={workspace === "positions" ? "page" : undefined} onClick={() => leaveChart("positions")}>持仓跟踪</button></nav>
+    {workspace === "funding-ranking" ? <LazyBoundary key="funding-ranking" what="资金费率排行" className="perp-notice"><Suspense fallback={<p role="status">正在加载资金费率排行…</p>}><FundingRanking onExpired={onExpired}/></Suspense></LazyBoundary>
+      : workspace === "positions" ? <LazyBoundary key="positions" what="持仓跟踪" className="perp-notice"><Suspense fallback={<p role="status">正在加载持仓跟踪…</p>}><PerpetualPaper active onExpired={onExpired}/></Suspense></LazyBoundary> : workspace === "chart" ? chartSelection ? <LazyBoundary key="chart" what="组合图表" className="perp-notice"><Suspense fallback={<p role="status">正在加载组合图表…</p>}><PerpetualChart onExpired={onExpired} key={JSON.stringify([chartSelection.base, chartSelection.longKey, chartSelection.shortKey])} selection={chartSelection} snapshot={data} active={marketActive} now={now} onSelectionChange={selectChart} onBack={() => leaveChart()} connectionError={problem}/></Suspense></LazyBoundary> : <div className="perp-empty"><h3 id="perpetual-chart-heading" tabIndex={-1}>创建价差图表</h3><p>{chartLinkError || "从套利列表点击组合，自动带入做多和做空合约，查看价差与 3、7、30 天资金费稳定度。"}</p><button type="button" onClick={() => leaveChart()}>选择套利组合</button></div> : <>
+    <PerpetualToolbar
+      view={view}
+      fundingSort={fundingSort}
+      varScreenerAvailable={varScreenerAvailable}
+      varPrefs={varPrefs}
+      varModeActive={varModeActive}
+      exchanges={exchanges}
+      selected={selected}
+      expired={expired}
+      filters={filters}
+      filtersOpen={filtersOpen}
+      ranges={ranges}
+      rangeInputs={rangeInputs}
+      scanner={scanner}
+      categorySet={categorySet}
+      favoritesSize={favorites.size}
+      favoritePairsSize={favoritePairs.size}
+      varScreenerError={varScreenerLive.error?.message ?? null}
+      varScreenerLoaded={Boolean(varScreenerLive.data)}
+      varSynthesisStale={varSynthesis.stale}
+      varMatchedSymbols={varSynthesis.matchedSymbols}
+      varRowCount={varSynthesis.rows.length}
+      activeVarRestAt={activeVarRestAt}
+      varStatsUnsupported={varStatsUnsupported}
+      varStatsError={Boolean(varStatsLive.error)}
+      varStatsDataError={varStatsData?.error ?? null}
+      onChangeOpportunityMode={changeOpportunityMode}
+      onChangeView={changeView}
+      onToggleIncludeVariational={toggleIncludeVariational}
+      onUpdateFilters={updateFilters}
+      onToggleExchange={toggleExchange}
+      onToggleFiltersOpen={() => setFiltersOpen(value => !value)}
+      onResetColumns={() => setScanner(previous => ({ ...previous, columns: defaultScannerPreferences.columns }))}
+      onToggleColumn={toggleColumn}
+      onToggleRwa={toggleRwa}
+      onToggleCategory={toggleCategory}
+      onResetCategories={() => { setInspection(null); setPage(1); setScanner(previous => ({ ...previous, categories: defaultScannerPreferences.categories })); }}
+      onToggleGrouping={toggleGrouping}
+      onUpdateRange={updateRange}
+      onClearRanges={clearRanges}
+      onCloseRanges={closeRanges}
+      onUpdateVarPrefs={updateVarPrefs}
+    />
+    <PerpetualStatusNotices
+      expired={expired}
+      error={error}
+      dataStatus={data?.status}
+      dataGeneratedAt={data?.generatedAt}
+      dataStorageError={data?.storageError}
+      statusText={statusText}
+      transportText={transportText}
+      totalItems={totalItems}
+      view={view}
+      groupsPresent={Boolean(groups)}
+      liveExchanges={liveExchanges}
+      exchangesLength={exchanges.length}
+      contextBases={contextBases}
+      onExpired={onExpired}
+      toolsOpen={toolsOpen}
+      alertsOpen={alertsOpen}
+      onOpenAlerts={() => openTool("alerts")}
+      ranges={ranges}
+      categoryRankingLength={categoryRanking.length}
+      rankingLength={ranking.length}
+      rangePending={rangeSelection.pending}
+      rangeMissing={rangeSelection.missing}
+      scannerError={scannerError}
+      scannerLoading={scannerLoading}
+      scannerProgressDeferred={scannerData?.progress?.deferred ?? 0}
+      scannerProgressPending={scannerData?.progress?.pending ?? 0}
+      varModeActive={varModeActive}
+      hasSpreadRangeInput={Boolean(rangeInputs.spread.min.trim() || rangeInputs.spread.max.trim())}
+      onClearSpreadRange={() => { setInspection(null); setPage(1); setRangeInputs(previous => ({ ...previous, spread: { min: "", max: "" } })); }}
+      problem={problem}
+      equityReviews={equityReviews}
+      effectiveScannerSort={effectiveScannerSort}
+      sortNeedsFx={sortRequirements.needsFx}
+      needsScannerData={needsScannerData}
+      fx={fx}
+      fxError={fxError}
+      filters={filters}
+      fundingHistoryError={fundingHistoryError}
+      marketMetricsError={marketMetricsError}
+      now={now}
+    />
+    <div className={preview ? "scanner-split" : undefined}>
+      {preview && previewKey ? <QuotePreview
+        row={preview} venues={allVenues} now={now} stale={previewStale} paused={paused}
+        staleAfterMs={data?.staleAfterMs ?? 30_000} varStaleAfterMs={activeVarStaleAfterMs}
+        mode={filters.priceMode} funding={fundingSort} slippage={qualityBudget.slippagePercent}
+        favorite={favoritePairs.has(previewKey)}
+        trend={<LazyBoundary key={previewKey} what="价差走势" className="perp-notice">
+          <Suspense fallback={<p role="status">正在加载价差走势…</p>}>
+            <PerpetualTrend history={pairQualityHistory(preview, qualityReport)} now={now} crossCurrency={preview.crossCurrency} error={qualityError || qualityReport?.error}/>
+          </Suspense>
+        </LazyBoundary>}
+        onFavorite={() => toggleFavorite(preview)}
+        onInspect={() => inspect(preview, true, isVariationalRow(preview) ? "execution" : "quality", !isVariationalRow(preview) && !preview.crossCurrency)}
+        onChart={() => openChart(preview)} onAlert={() => configureAlert(preview)}/> : null}
+      <PerpetualScannerTable
+        view={view}
+        fundingSort={fundingSort}
+        netSort={netSort}
+        filters={filters}
+        totalItems={totalItems}
+        quotes={quotes}
+        quoteRows={quoteRows}
+        rows={rows}
+        venues={venues}
+        allVenues={allVenues}
+        now={now}
+        readNow={readNow}
+        staleAfterMs={data?.staleAfterMs ?? 30_000}
+        dataStatus={data?.status}
+        dataGeneratedAt={data?.generatedAt}
+        paused={paused}
+        previewOnly={Boolean(inspection?.previewOnly)}
+        expanded={expanded}
+        previewKey={previewKey}
+        visibleColumns={visibleColumns}
+        hasPairColumn={scanner.columns.includes("pair")}
+        activeSort={activeSort}
+        varModeActive={varModeActive}
+        varPrefs={varPrefs}
+        varStatsUnsupported={varStatsUnsupported}
+        activeVarMetaByKey={activeVarMetaByKey}
+        activeVarRestAt={activeVarRestAt}
+        activeVarStaleAfterMs={activeVarStaleAfterMs}
+        nativeSpreadAvailable={nativeSpreadAvailable}
+        qualities={qualities}
+        favoritePairs={favoritePairs}
+        qualityReport={qualityReport}
+        fundingScenarios={fundingScenarios}
+        capitalAssumptions={capitalAssumptions}
+        principal={principal}
+        rowGroups={rowGroups}
+        openGroup={openGroup}
+        openPageGroup={openPageGroup}
+        shownChildren={shownChildren}
+        lastShownKey={lastShownKey}
+        effectivePageMetrics={effectivePageMetrics}
+        fundingHistoryReport={fundingHistoryReport}
+        scannerHistoryHours={scannerRequirements.historyHours}
+        scannerData={scannerData}
+        groups={groups}
+        rankingLength={ranking.length}
+        visiblePage={visiblePage}
+        totalPages={totalPages}
+        itemPageSize={itemPageSize}
+        rangeEmptyMessage={rangeEmptyMessage}
+        emptyMessage={emptyMessage}
+        detailTab={detailTab}
+        renderDetailContent={({ row, isVar, varMeta, quality }) => (
+          <LazyBoundary key={`${perpetualSpreadKey(row)}:${isVar ? (detailTab === "quotes" ? "quotes" : "execution") : detailTab}`} what={isVar ? "Variational 组合详情" : "组合详情"} className="perp-notice"><Suspense fallback={<p role="status">{isVar ? "正在加载 Variational 组合详情…" : "正在加载组合详情…"}</p>}>
+            {isVar
+              ? detailTab === "quotes"
+                ? <><PerpetualVarQuoteBanner meta={varMeta!} restAt={activeVarRestAt}/><QuoteDetails quotes={detailQuotes} venues={allVenues} mode={filters.priceMode} now={now} staleAfterMs={data?.staleAfterMs ?? 30_000}/></>
+                : <PerpetualVarDetail meta={varMeta!} pageWindow={varPrefs.stabilityWindow} restAt={activeVarRestAt} statsUnsupported={varStatsUnsupported} onExpired={onExpired}/>
+              : detailTab === "execution"
+                ? <><PerpetualExecution onExpired={onExpired} long={row.long} short={row.short} active={opportunitiesActive} now={now}/><PerpetualHolding row={row} budget={qualityBudget} now={now} mode={filters.priceMode} fundingFocused={fundingSort}/></>
+                : detailTab === "quality"
+                  ? <QualityEvidence row={row} report={qualityReport} quality={quality!} venues={venues} now={now} slippagePercent={qualityBudget.slippagePercent}/>
+                  : detailTab === "exit"
+                    ? <PerpetualExit onExpired={onExpired} long={row.long} short={row.short} budget={qualityBudget} active={opportunitiesActive} now={now} onRegistered={() => { leaveChart("positions"); document.getElementById("perp-positions-tab")?.focus(); }}/>
+                    : <QuoteDetails quotes={detailQuotes} venues={venues} mode={filters.priceMode} now={now} staleAfterMs={data?.staleAfterMs ?? 30_000}/>}
+          </Suspense></LazyBoundary>
+        )}
+        onUpdateFilters={updateFilters}
+        onChangeScannerSort={changeScannerSort}
+        onInspect={inspect}
+        onOpenChart={openChart}
+        onToggleFavorite={toggleFavorite}
+        onToggleGroup={toggleGroup}
+        onToggleGrouping={toggleGrouping}
+        onSelectDetailTab={setDetailTab}
+        onCloseInspection={() => setInspection(null)}
+        onConfigureAlert={configureAlert}
+        onBlockPair={blockPair}
+        onResetFilters={resetFilters}
+        onChangePage={changePage}
+        onFocusGroupSearch={base => { updateFilters({ search: base }); setOpenGroup(base); }}
+      />
+    </div>
+    {view === "rank" ? <p className="scanner-data-note">点行看 K 线，勾选行首暂停列表并查看组合。点击数值列表头切换升降序，成交额、持仓量和报价可分别按多腿 / 空腿排序；排序覆盖全部筛选结果。资金费差统一折算 / 8h；年化按当前费率简单外推。24h、7 天和 30 天实际为已结算资金费净累计，非账户盈亏。成交额与持仓金额保留来源计价币，点击数值查看来源时间；指标以 30 秒为更新目标，历史每 5 分钟更新，首次回补期间显示采集状态。展开组合可查看双腿累计与成本估算。</p> : null}
+    <details className="scanner-tools" open={toolsOpen} onToggle={event => { const open = event.currentTarget.open; setToolsOpen(open); if (open) setToolsVisited(true); }}><summary>监控工具与设置<ChevronDown size={14}/></summary><div className="scanner-tools-content">
+      <PerpetualAdvancedFilters
+        filters={filters}
+        varScreenerAvailable={varScreenerAvailable}
+        includeVariational={varPrefs.includeVariational}
+        capitalAssumptions={capitalAssumptions}
+        principal={principal}
+        favoritesSize={favorites.size}
+        favoritePairsSize={favoritePairs.size}
+        onClearDefaultSpreadBoundIfNeeded={clearDefaultSpreadBoundIfNeeded}
+        onUpdateFilters={updateFilters}
+        onChangeCapitalAssumption={changeCapitalAssumption}
+        onChangePrincipal={setPrincipal}
+        onResetFilters={resetFilters}
+        onSelectNativePreset={() => { changeView("rank"); updateFilters({ exchanges: ["binance", "bybit", "okx"], crossCurrency: false, pairMode: "cex-cex", priceMode: "book", search: "", favoritesOnly: false, sortBy: "gross", minSpreadPercent: 0 }); }}
+      />
+      {toolsVisited ? <LazyBoundary what="自选交易对管理" className="perp-notice"><Suspense fallback={<p role="status">正在加载自选交易对管理…</p>}><PerpetualManualPairs onExpired={onExpired} snapshot={data} mode={filters.priceMode} now={now} budget={qualityBudget} active={opportunitiesActive && toolsOpen} paused={paused}/></Suspense></LazyBoundary> : null}
+      <div id="perpetual-health-region" hidden={!healthOpen}><LazyBoundary what="报价健康" className="perp-notice"><Suspense fallback={<p role="status">正在加载报价健康…</p>}>{healthOpen ? <PerpetualHealth onExpired={onExpired} active={toolsOpen && healthOpen} defaultOpen/> : null}</Suspense></LazyBoundary></div>
+      <div id="perpetual-alert-region" hidden={!alertsOpen}><LazyBoundary what="机会提醒" className="perp-notice"><Suspense fallback={<p role="status">正在加载机会提醒…</p>}>{alertsVisited ? <PerpetualAlerts onExpired={onExpired} active={toolsOpen && alertsOpen} pair={alertPair} budget={qualityBudget} defaultOpen/> : null}</Suspense></LazyBoundary></div>
+      {toolsVisited ? <LazyBoundary what="配置导入与导出" className="perp-notice"><Suspense fallback={<p role="status">正在加载配置导入导出…</p>}><PerpetualPreferencesTransfer /></Suspense></LazyBoundary> : null}
+      {toolsVisited ? <LazyBoundary what="质量评分与成本设置" className="perp-notice"><Suspense fallback={<p role="status">正在加载质量评分设置…</p>}><PerpetualFeeSettings budget={qualityBudget} onChange={next => { setInspection(null); setQualityBudget(next); }}/></Suspense></LazyBoundary> : null}
+      <p className="perp-quality-caption">{qualityLoading ? "质量资料更新中" : qualityReport ? `质量资料最近读取 ${stamp(qualityReport.generatedAt)}` : "质量资料采集中"} · {quoteQuality.stale} 条报价过期 / {quoteQuality.unavailable} 条暂缺</p>
+      {qualityError || qualityReport?.error ? <p className="perp-quality-notice" role="status">{qualityError || qualityReport?.error}</p> : null}
+    </div></details>
+    <PerpetualMethodology staleAfterMs={data?.staleAfterMs} generatedAt={data?.generatedAt} />
+    </>}
+  </section>;
+}

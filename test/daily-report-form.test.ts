@@ -17,7 +17,7 @@ import {
   partitionDailyStrategySections,
   sortDailyActionItems,
   sortDailyStrategySections,
-} from '../web/src/daily-report-form.ts';
+} from '../web/src/daily-report/daily-report-form.ts';
 import { parseRoute } from '../web/src/route-parse.ts';
 import { breadcrumbOf, entryOf, navEntries } from '../web/src/workspace-nav.ts';
 import { DEFAULT_DAILY_REPORT_SETTINGS, parseDailyReportSettingsInput } from '../src/daily-report/schema.ts';

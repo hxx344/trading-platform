@@ -3,9 +3,9 @@ import { test } from 'node:test';
 import { summarizeCycle } from '../../src/asset/positions-cycle.ts';
 import { compareHolding, ledgerHoldings } from '../../src/funding-arb/portfolio.ts';
 import { allocateFunding } from '../../src/funding-arb/portfolio-allocation.ts';
-import { fundingDraftFor, nativeFundingView, stageFundingDraft } from '../src/funding-arb-portfolio.ts';
-import { peekFundingDraft, releaseFundingDraft } from '../src/funding-arb-portfolio-draft.ts';
-import { checkNativePreview, makeNativeTicket, nativeFundingSummary } from '../src/native-spread-form.ts';
+import { fundingDraftFor, nativeFundingView, stageFundingDraft } from '../src/funding-arb/funding-arb-portfolio.ts';
+import { peekFundingDraft, releaseFundingDraft } from '../src/funding-arb/funding-arb-portfolio-draft.ts';
+import { checkNativePreview, makeNativeTicket, nativeFundingSummary } from '../src/native-spread/native-spread-form.ts';
 
 const now = 1_800_000_000_000;
 const stamp = t => new Date(t).toISOString();

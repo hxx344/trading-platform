@@ -2,7 +2,7 @@ import { X } from 'lucide-react';
 import type { CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import type { PerpetualFilters } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualPairMode, PerpetualPriceMode } from '../../../src/vendor/perpetual-types.ts';
-import { normalizeScannerPrincipal } from '../perpetual-scanner.ts';
+import { normalizeScannerPrincipal } from './perpetual-scanner.ts';
 import { pairName, stamp } from './PerpetualShared.tsx';
 
 export interface PerpetualAdvancedFiltersProps {

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRollbackPreview, rollbackErrorText, rollbackOverallText, rollbackPreviewPath, ROLLBACK_VERDICT_LABELS } from '../src/rollback-preview-form.ts';
+import { parseRollbackPreview, rollbackErrorText, rollbackOverallText, rollbackPreviewPath, ROLLBACK_VERDICT_LABELS } from '../src/operations/rollback-preview-form.ts';
 import { ROLLBACK_VERDICTS } from '../../src/service/rollback-preview-types.ts';
 
 const base = {

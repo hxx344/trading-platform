@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError } from '../src/api.ts';
-import { acceptedFourLegText, acceptedJobText, confirmPendingStop, executeOrderConfirm, leaveOrderPreview } from '../src/order-confirm.ts';
-import { createTradeRequestTracker, pendingTradeRequests, TradeRequestPending } from '../src/trade-request-client.ts';
+import { acceptedFourLegText, acceptedJobText, confirmPendingStop, executeOrderConfirm, leaveOrderPreview } from '../src/dual-leg/order-confirm.ts';
+import { createTradeRequestTracker, pendingTradeRequests, TradeRequestPending } from '../src/shared/trade-request-client.ts';
 
 const STORAGE_KEY = 'trading-platform:trade-requests:v1';
 const id = number => `12345678-0000-0000-0000-${String(number).padStart(12, '0')}`;

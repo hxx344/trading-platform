@@ -15,7 +15,7 @@ import { parseServiceConfig } from '../src/service/config.ts';
 import { pendingImportKey } from '../src/monitor/alerts.ts';
 import { monitorLoops, monitorStatus, monitorViews, openMonitor, stopMonitor, type MonitorRuntime } from '../src/service/monitor.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
-import { disabledNotice, parseControl, parseControls, switchFailure, switchLabel, toggleBody } from '../web/src/monitor-control.ts';
+import { disabledNotice, parseControl, parseControls, switchFailure, switchLabel, toggleBody } from '../web/src/monitor/monitor-control.ts';
 import { fakeAnthropicVenues } from './monitor-fake.ts';
 import { createHarness } from './harness.ts';
 

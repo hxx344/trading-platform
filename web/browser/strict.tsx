@@ -2,8 +2,8 @@ import { StrictMode, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api } from '../src/api.ts';
 import { useLiveResource } from '../src/use-live-resource.ts';
-import { AssetPage } from '../src/AssetPage.tsx';
-import { UpdateStatus } from '../src/UpdateStatus.tsx';
+import { AssetPage } from '../src/asset/AssetPage.tsx';
+import { UpdateStatus } from '../src/operations/UpdateStatus.tsx';
 
 const expired = () => { document.title = '会话失效'; };
 const keep = { fresh: () => true };

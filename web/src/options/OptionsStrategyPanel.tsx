@@ -1,6 +1,6 @@
 import { useId, useMemo } from 'react';
-import { money, payoffAt, payoffCurve, quantityText, signedMoney, utcDate, utcTime } from '../options-form.ts';
-import type { CustomPreview, DeskStrategyMode, GreekName, OptionsState, OptionType, Preview, Side } from '../options-types.ts';
+import { money, payoffAt, payoffCurve, quantityText, signedMoney, utcDate, utcTime } from './options-form.ts';
+import type { CustomPreview, DeskStrategyMode, GreekName, OptionsState, OptionType, Preview, Side } from './options-types.ts';
 import { fixed, formatUs, GREEK_TEXT, number, Panel } from './OptionsShared.tsx';
 
 function PayoffChart({ preview }: { preview: { netCreditUsd: number; legs: readonly { symbol: string; side: Side; optionType: OptionType; strike: number; qty: string }[]; index: number | null; unboundedLoss: boolean } }) {

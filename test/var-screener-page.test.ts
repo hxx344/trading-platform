@@ -32,7 +32,7 @@ import {
   summarizeScreenerHealth,
   varFundingStatsRetention,
   varScreenerRetention,
-} from '../web/src/var-screener.ts';
+} from '../web/src/var-screener/var-screener.ts';
 import { createResourceStore } from '../web/src/live-resource.ts';
 import { parseRoute } from '../web/src/route-parse.ts';
 import { breadcrumbOf, workspaceGroups } from '../web/src/workspace-nav.ts';

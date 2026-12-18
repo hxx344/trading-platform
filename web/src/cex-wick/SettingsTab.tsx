@@ -4,7 +4,7 @@ import type { WickStateView } from '../../../src/cex-wick/engine.ts';
 import type { CexWickSetupView } from '../../../src/cex-wick/setup.ts';
 import type { CatchVenueId, WickConfig } from '../../../src/cex-wick/types.ts';
 import { writeTradeRequest } from '../api.ts';
-import { AccountCredentialsCard } from '../CexWickSetup.tsx';
+import { AccountCredentialsCard } from './CexWickSetup.tsx';
 import { confirmedDomainTrade, submitDomainTrade } from '../domain-trade-requests.ts';
 import { Callout } from '../StateViews.tsx';
 import {
@@ -13,7 +13,7 @@ import {
   validateDraft,
   type WickConfigDraft,
   type WickVenueDraft,
-} from '../cex-wick-form.ts';
+} from './cex-wick-form.ts';
 import { VENUE_IDS, type WriteHandle } from './CexWickShared.tsx';
 
 export function SettingsTab({

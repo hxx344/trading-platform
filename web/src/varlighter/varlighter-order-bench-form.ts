@@ -12,7 +12,7 @@ import type {
   OrderBenchView,
 } from '../../../src/varlighter/views.ts';
 import { isOrderBenchRequestId } from '../../../src/dex/order-bench-receipt.ts';
-import { newRequestId } from '../request-ids.ts';
+import { newRequestId } from '../shared/request-ids.ts';
 import { entropyAccountModeBadge, price, usd, type BenchBadgeTone } from './varlighter-form.ts';
 
 export { entropyAccountModeBadge, type BenchBadgeTone };

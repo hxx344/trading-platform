@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-funding-history-feed.test.mjs (commit c84ba27). Changes: import paths only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createPerpetualFundingHistoryCache, fundingHistoryRequestKey, isFundingHistoryReport, selectedFundingReport, startPerpetualFundingHistoryFeed } from '../../src/perpetual-funding-history-feed.ts';
+import { createPerpetualFundingHistoryCache, fundingHistoryRequestKey, isFundingHistoryReport, selectedFundingReport, startPerpetualFundingHistoryFeed } from '../../src/monitor-perpetual/perpetual-funding-history-feed.ts';
 import { fundingWindowTotal } from '../../../src/vendor/perpetual-funding-history.ts';
 
 const pair = (base = 'BTC') => ({ base, longKey: `a:${base}`, shortKey: `b:${base}` });

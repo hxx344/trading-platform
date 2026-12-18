@@ -1,6 +1,6 @@
 import type { TradeRequestDomain, TradeRequestResolution } from '../../src/trade-request.ts';
-import { newRequestId } from './request-ids.ts';
-import { readTradeRequest as readSharedTradeRequest } from './trade-request-client.ts';
+import { newRequestId } from './shared/request-ids.ts';
+import { readTradeRequest as readSharedTradeRequest } from './shared/trade-request-client.ts';
 
 // The retired ASTER pairs' `aster-gtx` domain is gone (docs/pair-removal.md): its session key is never read again, so a
 // leftover original there is dropped with the tab and blocks nothing.

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { formatPlanLimit, hedgePlanLines, money, planFigures, planLimit, quantityText, signedMoney, strategyName, takerAvailable, utcTime } from '../options-form.ts';
-import { isCustomMode, type Plan } from '../options-types.ts';
+import { formatPlanLimit, hedgePlanLines, money, planFigures, planLimit, quantityText, signedMoney, strategyName, takerAvailable, utcTime } from './options-form.ts';
+import { isCustomMode, type Plan } from './options-types.ts';
 import { startCoarseClock } from '../use-live-resource.ts';
 import { formatUs, number } from './OptionsShared.tsx';
 

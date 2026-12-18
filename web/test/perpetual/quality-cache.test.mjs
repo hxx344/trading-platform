@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-quality-cache.test.mjs (commit c84ba27). Changes: import paths only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPerpetualQualityCache } from '../../src/perpetual-quality-cache.ts';
+import { createPerpetualQualityCache } from '../../src/monitor-perpetual/perpetual-quality-cache.ts';
 
 const pair = (base = 'BTC', short = 'b') => ({ base, longKey: `a:${base}`, shortKey: `${short}:${base}` });
 const key = row => JSON.stringify([row.base, row.longKey, row.shortKey]);

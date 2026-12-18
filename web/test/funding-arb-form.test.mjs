@@ -29,7 +29,7 @@ import {
   saveFundingArbPrefs,
   stabilityGradeLabel,
   stabilityGradeTone,
-} from '../src/funding-arb-form.ts';
+} from '../src/funding-arb/funding-arb-form.ts';
 
 test('查询 URL 构造与详情哈希规范化', () => {
   assert.equal(fundingArbDetailHash('crypto:cap'), '#/funding-arb/crypto/CAP');

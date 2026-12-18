@@ -2,11 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { DEFAULT_CAPITAL_ASSUMPTIONS, parseCapitalAssumptions, type CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import { defaultQualityBudget, parseQualityBudget } from '../../../src/vendor/perpetual-fees.ts';
 import { defaultPerpetualFilters, parsePerpetualPreferences, type PerpetualFilters } from '../../../src/vendor/perpetual-spreads.ts';
-import { rankingBasis } from '../perpetual-preview.ts';
-import { parseScannerRangeInputs, type ScannerRangeInputs } from '../perpetual-scanner-filters.ts';
-import { parseScannerSort, type ScannerSort } from '../perpetual-scanner-sort.ts';
-import { defaultScannerPreferences, normalizeScannerPrincipal, parseScannerPreferences, parseScannerPrincipal, type ScannerPreferences } from '../perpetual-scanner.ts';
-import { defaultVarFundingPreferences, parseVarFundingPreferences, PERPETUAL_VAR_PREFS_KEY, type VarFundingPreferences } from '../perpetual-variational.ts';
+import { rankingBasis } from './perpetual-preview.ts';
+import { parseScannerRangeInputs, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
+import { parseScannerSort, type ScannerSort } from './perpetual-scanner-sort.ts';
+import { defaultScannerPreferences, normalizeScannerPrincipal, parseScannerPreferences, parseScannerPrincipal, type ScannerPreferences } from './perpetual-scanner.ts';
+import { defaultVarFundingPreferences, parseVarFundingPreferences, PERPETUAL_VAR_PREFS_KEY, type VarFundingPreferences } from './perpetual-variational.ts';
 
 const scannerPreferencesKey = 'market-monitor:perpetual-scanner:v1';
 const scannerRangesKey = 'market-monitor:perpetual-scanner-ranges:v1';

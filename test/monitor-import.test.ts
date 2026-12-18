@@ -359,7 +359,7 @@ test('命令行：--monitor-alerts 须带本服务数据目录', () => {
 });
 
 test('页面：告警视图读出所用机器人与导入记录；旧服务没有 robot 字段时按 feishu 读', async () => {
-  const { alertView, historyText, STATUS_LABELS } = await import('../web/src/monitor-alerts.ts');
+  const { alertView, historyText, STATUS_LABELS } = await import('../web/src/monitor/monitor-alerts.ts');
   const base = { market: 'oil', revision: 2, config: { enabled: true, rules: [oilRule()] }, robotConfigured: true, checkedAt: null, lastValidAt: null, values: null, error: null, notice: null };
   const imported = { id: 'e1', time: new Date(NOW).toISOString(), kind: 'import', status: 'applied', rules: [], error: '', count: 3, enabled: false };
   const view = alertView({ ...base, robot: 'feishuMonitor', history: [imported] });

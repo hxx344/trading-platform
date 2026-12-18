@@ -1,6 +1,6 @@
 import { useId, type ReactNode } from 'react';
-import { parseOptionSymbolMeta } from '../options-form.ts';
-import type { GreekName, OptionType, Side } from '../options-types.ts';
+import { parseOptionSymbolMeta } from './options-form.ts';
+import type { GreekName, OptionType, Side } from './options-types.ts';
 
 export const OPTIONS_STATE_PATH = '/api/options/state';
 export const OPTIONS_READ_TIMEOUT_MS = 10_000;

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { expiryNotice, generateBody, navNotice, parseAlias, scopeText, setupCommands, type ReadTokenItem, type ReadTokenView } from '../web/src/read-token-form.ts';
+import { expiryNotice, generateBody, navNotice, parseAlias, scopeText, setupCommands, type ReadTokenItem, type ReadTokenView } from '../web/src/settings/read-token-form.ts';
 
 const DAY = 86_400_000;
 const item = (patch: Partial<ReadTokenItem>): ReadTokenItem => ({ id: '1a2b3c4d', name: 'MCP', scopes: ['public', 'system', 'portfolio'], state: 'active', createdAt: 0, expiresAt: 90 * DAY, lastUsedAt: null, requests24h: 0, warn: false, ...patch });

@@ -15,7 +15,7 @@ import { acquireSyncLock, LEDGER_REIMPORTED, LOCK_BUSY, LOCK_LOST, type SyncLeas
 import { AssetInputError } from '../src/asset/validation.ts';
 import { EXAMPLE_SOURCE, parseSource } from '../src/asset/source-ledger.ts';
 import { BACKUP_DIR, BACKUP_FAILED, BACKUP_KEEP, IMPORT_CHANGED, IMPORT_FINGERPRINT_KEY, backupDatabase, importSource } from '../src/asset/source-import.ts';
-import { importGate } from '../web/src/asset-import-gate.ts';
+import { importGate } from '../web/src/asset/asset-import-gate.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { OWNER, dayBefore, writeWorkbenchLedger } from './asset-fixture.ts';
 

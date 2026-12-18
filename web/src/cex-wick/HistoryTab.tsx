@@ -30,7 +30,7 @@ import {
   RECORDING_EVENT_LABELS,
   RECORDING_TABLE_LABELS,
   type RecordingSampleFilter,
-} from '../cex-wick-form.ts';
+} from './cex-wick-form.ts';
 import { PositionOrdersPanel, type HistoryPayload } from './CexWickShared.tsx';
 
 export function HistoryTab({

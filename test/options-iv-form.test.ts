@@ -5,8 +5,8 @@ import { createResourceStore } from '../web/src/live-resource.ts';
 import {
   configToDraft, DEFAULT_CANDIDATE_FILTER, draftDirty, draftToConfig,
   filterCandidates, historyPlotRows, ivPath, optionsIvRetention, termPlotRows,
-} from '../web/src/options-iv-form.ts';
-import type { IvAlertConfig, IvCandidate, IvCurrency, IvMonitorView, IvTermPoint, IvWindow } from '../web/src/options-iv-types.ts';
+} from '../web/src/options/options-iv-form.ts';
+import type { IvAlertConfig, IvCandidate, IvCurrency, IvMonitorView, IvTermPoint, IvWindow } from '../web/src/options/options-iv-types.ts';
 
 test('ivPath 生成正确的查询参数，historyPlotRows 与 termPlotRows 正确映射图表行', () => {
   assert.equal(ivPath('BTC', '90d'), '/api/options/iv?currency=BTC&window=90d');

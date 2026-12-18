@@ -17,8 +17,8 @@ import { compareChainArb } from '../src/chain-arb/estimate.ts';
 import type { GateLeg } from '../src/chain-arb/gate.ts';
 import { createHarness } from './harness.ts';
 import { ARB_ADDRESS, chainArbFixture, testGateLedger, verifiedBuy } from './chain-arb-fake.ts';
-import { chainArbQuery } from '../web/src/chain-arb-form.ts';
-import { reviewScanRow } from '../web/src/chain-arb-scan-form.ts';
+import { chainArbQuery } from '../web/src/chain-arb/chain-arb-form.ts';
+import { reviewScanRow } from '../web/src/chain-arb/chain-arb-scan-form.ts';
 
 const raw = { chain: 'ethereum', address: '0x' + '1'.repeat(40), symbol: 'EXAMPLE',
   amount: '105', spotFeeBps: '10', perpFeeBps: '5', spotCosts: '1', perpCosts: '2' };

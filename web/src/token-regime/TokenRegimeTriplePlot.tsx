@@ -16,7 +16,7 @@ import {
   fmtPrice,
   REGIME_PHASE_META,
   type OiChartMode,
-} from '../token-regime-form.ts';
+} from './token-regime-form.ts';
 import { PLOT_MARGIN, VENUE_COLORS } from './shared.ts';
 
 interface Props {

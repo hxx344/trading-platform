@@ -8,7 +8,7 @@ import {
   type EventDraft, type ExDivSortMode, formatBp, formatCountdown, formatCutoffUtc8,
   formatFundingFlow, formatFundingNet, formatUsd, type KoruRebalanceConfigDraft,
   PATH_LABELS, PATH_SHORT_LABELS, WARNING_LABELS,
-} from '../exdiv-arb-form.ts';
+} from './exdiv-arb-form.ts';
 import { TableEmpty } from '../StateViews.tsx';
 import { KoruMonitorCard } from './ExDivKoruPanel.tsx';
 import { dividendLabel, DividendWindow, type LocalRebalancePreview, yieldLabel } from './shared.tsx';

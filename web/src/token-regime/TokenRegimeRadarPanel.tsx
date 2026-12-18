@@ -13,7 +13,7 @@ import {
   type RadarAssetScope,
   type RadarSortKey,
   type RadarTagFilter,
-} from '../token-regime-form.ts';
+} from './token-regime-form.ts';
 import { signTone } from './shared.ts';
 
 interface Props {

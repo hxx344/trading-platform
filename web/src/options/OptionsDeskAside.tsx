@@ -1,5 +1,5 @@
-import { HEDGE_PRESETS, legWord, QUANTITY_PRESETS, scheduleTime, strategyName, utcTime } from '../options-form.ts';
-import type { CustomPreview, DeskStrategyMode, Preview, ScheduleView, TrackedGroupView } from '../options-types.ts';
+import { HEDGE_PRESETS, legWord, QUANTITY_PRESETS, scheduleTime, strategyName, utcTime } from './options-form.ts';
+import type { CustomPreview, DeskStrategyMode, Preview, ScheduleView, TrackedGroupView } from './options-types.ts';
 import { CustomStrategyFields, type CustomStrategyFieldsProps } from './OptionsCustomFields.tsx';
 
 export interface OptionsExecutionPanelProps extends CustomStrategyFieldsProps {

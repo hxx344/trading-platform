@@ -2,7 +2,7 @@
 // balance defensively, suggestion and confirm wording, the threshold form and the rebalance preview body.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { balanceAlertBody, balanceAlertConfirmText, crossOffsetSummary, effectiveAlertEnabled, fixed2, followsServer, netText, percent2, readBalance, rebalanceConfirmText, rebalanceIntent, settingsFormError, suggestionText, suggestionUsable, usdt2, venueLabel } from '../web/src/hynix-balance.ts';
+import { balanceAlertBody, balanceAlertConfirmText, crossOffsetSummary, effectiveAlertEnabled, fixed2, followsServer, netText, percent2, readBalance, rebalanceConfirmText, rebalanceIntent, settingsFormError, suggestionText, suggestionUsable, usdt2, venueLabel } from '../web/src/dual-leg/hynix-balance.ts';
 
 test('金额与占比：两位小数，按十进制字符串四舍五入，不丢大数精度；空值与非数字显示破折号', () => {
   assert.equal(fixed2('52.02'), '52.02');

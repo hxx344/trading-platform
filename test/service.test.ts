@@ -684,7 +684,15 @@ test('服务进程：没有任何模块也启动，页面导入接口可用；�
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/transfer-pairs/p1/balances?range=7d`, { headers: { cookie } })).status, 404, '余额走势接口已下线');
     assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/api/import`, { headers: { cookie } })).json(), { result: null });
     // The settings page's module switches: the states come with the status, and a module never set up is refused before the helper is asked.
-    assert.deepEqual((status as unknown as { modules: { key: string; state: string }[] }).modules.map(item => [item.key, item.state]), [['oil', 'absent'], ['options', 'absent'], ['monitor', 'absent'], ['asset', 'absent'], ['news', 'on'], ['varScreener', 'on'], ['crossExKoru', 'on']]);
+    assert.deepEqual(
+      (status as unknown as { modules: { key: string; state: string }[] }).modules.map(item => [item.key, item.state]),
+      [
+        ['oil', 'absent'], ['options', 'absent'], ['monitor', 'absent'], ['asset', 'absent'],
+        ['news', 'on'], ['varScreener', 'on'], ['crossExKoru', 'on'],
+        ['optionsIv', 'on'], ['fundingArb', 'on'], ['tokenRegime', 'on'], ['capYt', 'on'],
+        ['dailyReport', 'on'], ['replay', 'on'], ['analytics', 'on'],
+      ],
+    );
     const absent = await fetch(`http://127.0.0.1:${port}/api/import`, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ action: 'modules', modules: { oil: false } }) });
     assert.deepEqual([absent.status, ((await absent.json()) as { code: string }).code], [409, 'module_absent']);
     assert.ok(!existsSync(join(importDir, 'request.json')), '被拒绝的开关请求不交给导入助手');
@@ -859,6 +867,120 @@ test('DEX 外部接管待机模式：配置解析、启动跳过 dexSocketPath�
     assert.equal(collectors.dex, undefined);
     const report = await collectDailyReportContext(collectors, { includeNews: false, includeOpportunities: false, signal: AbortSignal.timeout(5_000) });
     assert.equal(report.facts.sources.find(s => s.id === 'dex')?.status, 'disabled');
+  } finally {
+    await run.shutdown();
+    await run.done;
+    process.removeAllListeners('SIGINT');
+    process.removeAllListeners('SIGTERM');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('模块开关扩展：关闭新增默认模块后不挂载路由并在 shell 中隐藏', async () => {
+  const dir = tempDir();
+  const dataDir = join(dir, 'data');
+  const { createServer } = await import('node:net');
+  const port = await new Promise<number>(resolve => { const probe = createServer().listen(0, '127.0.0.1', () => { const { port } = probe.address() as { port: number }; probe.close(() => resolve(port)); }); });
+  const { startService } = await import('../src/service/main.ts');
+  const { activeConfig } = await import('../src/service/config.ts');
+  const { mkdirSync, readFileSync, writeFileSync } = await import('node:fs');
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dataDir, 'environment'), 'mainnet\n', { mode: 0o600 });
+  const raw = configRaw({ disabledModules: ['fundingArb', 'tokenRegime', 'capYt', 'optionsIv', 'dailyReport', 'replay', 'analytics'] });
+  const parsed = parseServiceConfig(raw);
+  const fake = new FakeAster();
+  const run = await startService({
+    config: activeConfig(parsed),
+    secrets: { accounts: new Map(), feishu: null },
+    dir: dataDir,
+    port,
+    fetchImpl: fake.fetch,
+    app: APP,
+    modules: moduleStates(raw),
+    fundingArb: {},
+    tokenRegime: {},
+    capYt: {},
+    optionsIv: {},
+  });
+  try {
+    let link = '';
+    for (let i = 0; i < 100 && !link; i++) {
+      try { link = readFileSync(join(dataDir, 'access-url'), 'utf8').trim(); } catch { await new Promise(resolve => setTimeout(resolve, 20)); }
+    }
+    const cookie = (await fetch(link, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0]!;
+    const shell = await (await fetch(`http://127.0.0.1:${port}/api/shell`, { headers: { cookie } })).json() as { modules: Record<string, boolean | undefined> };
+    for (const key of ['fundingArb', 'tokenRegime', 'capYt', 'dailyReport', 'replay', 'analytics']) {
+      assert.equal(shell.modules[key], false, `shell.modules.${key}`);
+    }
+    assert.equal(Boolean(shell.modules.optionsIv), false, 'shell.modules.optionsIv');
+    for (const path of ['/api/funding-arb/state', '/api/token-regime/state', '/api/cap-yt', '/api/options/iv', '/api/daily-report', '/api/replay/datasets', '/api/analytics/overview']) {
+      const reply = await fetch(`http://127.0.0.1:${port}${path}`, { headers: { cookie } });
+      assert.equal(reply.status, 404, path);
+    }
+  } finally {
+    await run.shutdown();
+    await run.done;
+    process.removeAllListeners('SIGINT');
+    process.removeAllListeners('SIGTERM');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('模块开关扩展：AI 每日汇报启用定时任务时，POST /api/import 拒绝关闭且不写请求文件', async () => {
+  const dir = tempDir();
+  const dataDir = join(dir, 'data');
+  const importDir = join(dir, 'import');
+  const { createServer } = await import('node:net');
+  const port = await new Promise<number>(resolve => { const probe = createServer().listen(0, '127.0.0.1', () => { const { port } = probe.address() as { port: number }; probe.close(() => resolve(port)); }); });
+  const { startService } = await import('../src/service/main.ts');
+  const { mkdirSync, readFileSync, writeFileSync } = await import('node:fs');
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  mkdirSync(importDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dataDir, 'environment'), 'mainnet\n', { mode: 0o600 });
+  const raw = configRaw();
+  const fake = new FakeAster();
+  const run = await startService({
+    config: parseServiceConfig(raw),
+    secrets: { accounts: new Map(), feishu: null },
+    dir: dataDir,
+    importDir,
+    port,
+    fetchImpl: fake.fetch,
+    app: APP,
+    modules: moduleStates(raw),
+  });
+  try {
+    let link = '';
+    for (let i = 0; i < 100 && !link; i++) {
+      try { link = readFileSync(join(dataDir, 'access-url'), 'utf8').trim(); } catch { await new Promise(resolve => setTimeout(resolve, 20)); }
+    }
+    const cookie = (await fetch(link, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0]!;
+    const drView = await (await fetch(`http://127.0.0.1:${port}/api/daily-report`, { headers: { cookie } })).json() as { revision: number; settings: Record<string, unknown> };
+    const enableSchedule = await fetch(`http://127.0.0.1:${port}/api/daily-report/settings`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ ...drView.settings, enabled: true, expectedRevision: drView.revision }),
+    });
+    assert.equal(enableSchedule.status, 200);
+    const refused = await fetch(`http://127.0.0.1:${port}/api/import`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ action: 'modules', modules: { dailyReport: false } }),
+    });
+    assert.equal(refused.status, 409);
+    const body = await refused.json() as { code: string; message: string };
+    assert.equal(body.code, 'module_busy');
+    assert.match(body.message, /AI 每日汇报.*定时任务仍在启用中/);
+    assert.equal(existsSync(join(importDir, 'request.json')), false, '忙碌拦截不应写出请求文件');
+
+    // analytics has no active work: switching it off is accepted and handed off to importDir.
+    const accepted = await fetch(`http://127.0.0.1:${port}/api/import`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ action: 'modules', modules: { analytics: false } }),
+    });
+    assert.equal(accepted.status, 200);
+    assert.equal(existsSync(join(importDir, 'request.json')), true);
   } finally {
     await run.shutdown();
     await run.done;

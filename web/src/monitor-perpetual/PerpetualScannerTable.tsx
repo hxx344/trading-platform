@@ -7,12 +7,12 @@ import { pairQualityHistory, type OpportunityQuality, type PerpetualQualityRepor
 import type { PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange, PerpetualPriceMode, PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
-import type { NativeSpreadImportOptions } from '../NativeSpreadImportButton.tsx';
-import { scannerCapitalMetrics } from '../perpetual-capital.ts';
-import type { estimatePerpetualHoldingScenario } from '../perpetual-opportunity.ts';
-import type { ScannerSort, ScannerSortColumn } from '../perpetual-scanner-sort.ts';
-import { annualizedFundingPercent, SCANNER_ROW_BUDGET, type ScannerColumnId, type ScannerRowGroup } from '../perpetual-scanner.ts';
-import type { VarFundingPreferences, VarPairMeta } from '../perpetual-variational.ts';
+import type { NativeSpreadImportOptions } from '../native-spread/NativeSpreadImportButton.tsx';
+import { scannerCapitalMetrics } from './perpetual-capital.ts';
+import type { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
+import type { ScannerSort, ScannerSortColumn } from './perpetual-scanner-sort.ts';
+import { annualizedFundingPercent, SCANNER_ROW_BUDGET, type ScannerColumnId, type ScannerRowGroup } from './perpetual-scanner.ts';
+import type { VarFundingPreferences, VarPairMeta } from './perpetual-variational.ts';
 import { PerpetualScannerDetailRow } from './PerpetualScannerDetail.tsx';
 import { buildScannerRowCells } from './PerpetualScannerRowCells.tsx';
 import { fundingDifference, QuoteDetails, sortableScannerColumns, type DetailTab } from './PerpetualShared.tsx';

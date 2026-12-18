@@ -2,10 +2,10 @@ import { Bell, ChartNoAxesCombined, Star } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange, PerpetualPriceMode } from '../../../src/vendor/perpetual-types.ts';
-import { fundingReferencePrice } from '../perpetual-preview.ts';
-import { ScannerLeg, scannerPercent, scannerPolarity } from '../perpetual-scanner-parts.tsx';
-import { annualizedFundingPercent } from '../perpetual-scanner.ts';
-import { isVariationalRow, VARIATIONAL_EXCHANGE_ID } from '../perpetual-variational.ts';
+import { fundingReferencePrice } from './perpetual-preview.ts';
+import { ScannerLeg, scannerPercent, scannerPolarity } from './perpetual-scanner-parts.tsx';
+import { annualizedFundingPercent } from './perpetual-scanner.ts';
+import { isVariationalRow, VARIATIONAL_EXCHANGE_ID } from './perpetual-variational.ts';
 import { finite, fundingDifference, percent, price, stamp } from './PerpetualShared.tsx';
 
 export function QuotePreview({ row, venues, now, stale, paused, mode, funding, slippage, staleAfterMs, varStaleAfterMs,

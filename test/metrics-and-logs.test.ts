@@ -45,7 +45,7 @@ import {
 } from '../src/service/metrics-history.ts';
 import { createObservabilityWiring } from '../src/service/obs-wiring.ts';
 import { createServiceLog } from '../src/service/service-log.ts';
-import { buildChartGeometry, metricsHistoryPath } from '../web/src/metrics-trend-model.ts';
+import { buildChartGeometry, metricsHistoryPath } from '../web/src/operations/metrics-trend-model.ts';
 import {
   buildLogsUrl,
   buildTraceTimeline,
@@ -56,7 +56,7 @@ import {
   mergeLogRows,
   mergeLogSources,
   toControlLogLines,
-} from '../web/src/logs-query-model.ts';
+} from '../web/src/operations/logs-query-model.ts';
 import { fileURLToPath } from 'node:url';
 import { readSourceGraph, runtimeGraph } from './architecture-graph.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';

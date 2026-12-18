@@ -6,11 +6,11 @@ import type { OpportunityQuality, PairQualityHistory } from '../../../src/vendor
 import { scannerDataHistoryForPair, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
 import type { PerpetualFilters, PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
-import { NativeSpreadImportButton, type NativeSpreadImportOptions } from '../NativeSpreadImportButton.tsx';
-import { ScannerFundingRate, ScannerHistory, ScannerLeg, ScannerMarketMetric, scannerPercent, scannerPolarity } from '../perpetual-scanner-parts.tsx';
-import { formatBreakEvenHours, formatRunDuration, fundingStabilityView, SCANNER_CATEGORIES, scannerPairCategory, type ScannerColumnId } from '../perpetual-scanner.ts';
-import { VARIATIONAL_EXCHANGE_ID, type VarFundingPreferences, type VarPairMeta } from '../perpetual-variational.ts';
-import { formatBps, formatFunding, formatPayback, stabilityGradeLabel } from '../var-screener.ts';
+import { NativeSpreadImportButton, type NativeSpreadImportOptions } from '../native-spread/NativeSpreadImportButton.tsx';
+import { ScannerFundingRate, ScannerHistory, ScannerLeg, ScannerMarketMetric, scannerPercent, scannerPolarity } from './perpetual-scanner-parts.tsx';
+import { formatBreakEvenHours, formatRunDuration, fundingStabilityView, SCANNER_CATEGORIES, scannerPairCategory, type ScannerColumnId } from './perpetual-scanner.ts';
+import { VARIATIONAL_EXCHANGE_ID, type VarFundingPreferences, type VarPairMeta } from './perpetual-variational.ts';
+import { formatBps, formatFunding, formatPayback, stabilityGradeLabel } from '../var-screener/var-screener.ts';
 import { finite, percent, price, QualityCell, QuoteAge, stamp, type DetailTab, type ScannerRowBreakEven, type ScannerRowCapital, type ScannerRowRoc } from './PerpetualShared.tsx';
 
 export interface BuildScannerCellsArgs {

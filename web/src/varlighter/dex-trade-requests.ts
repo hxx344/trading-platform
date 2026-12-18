@@ -3,7 +3,7 @@ import { encodeBase64 } from 'ethers/utils';
 import { DEX_COMMAND_PATH, canonicalJson, formatDexCommandId, isDexCommandId, isDexOperation, isDexTradeStatus, isPureDexReduction, type DexOperation } from '../../../src/dex/trade-commands.ts';
 import { TRADE_REQUEST_STATUS_PATH, type TradeRequestStatus } from '../../../src/trade-request.ts';
 import { api, ApiError } from '../api.ts';
-import { newRequestId } from '../request-ids.ts';
+import { newRequestId } from '../shared/request-ids.ts';
 import { VARLIGHTER_BASE } from './varlighter-form.ts';
 
 type Input = Record<string, unknown>;

@@ -1,0 +1,574 @@
+// Native-spread venue account & market connector assembly extracted from src/service/main.ts.
+// Keeps page-configured venue accounts (Variational, Hyperliquid, OKX, Aster, Bitget, Gate, Lighter, Lighter RH,
+// Hyperliquid XYZ), cross-module conflict checks, and account binding synchronization in one cohesive module.
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import type { VenueConnector } from '../connector.ts';
+import { CEX_VENUES, ContractError, VENUES, VENUE_NAMES, type AccountBinding, type CexVenue, type Venue } from '../contracts.ts';
+import { addressOf } from '../core/secp256k1.ts';
+import type { Executor } from '../executor.ts';
+import { createAsterConnector } from '../live/aster.ts';
+import { createAsterAccount, verifyAsterAccount } from '../live/aster-account.ts';
+import { createAsterMarket } from '../live/aster-market.ts';
+import { createBitgetConnector, createBitgetSignedGet } from '../live/bitget.ts';
+import { createBitgetAccount, verifyBitgetAccount } from '../live/bitget-account.ts';
+import { createBitgetMarket } from '../live/bitget-market.ts';
+import { createGateConnector } from '../live/gate.ts';
+import { createGateAccount, verifyGateAccount } from '../live/gate-account.ts';
+import { createGateMarket } from '../live/gate-market.ts';
+import { createHlXyzConnector, createHyperliquidConnector } from '../live/hyperliquid.ts';
+import { createHlXyzAccount, createHyperliquidAccount, verifyHyperliquidAgent, type HyperliquidAccountTarget } from '../live/hyperliquid-account.ts';
+import { createHyperliquidMarket, createHyperliquidXyzVenueMarket } from '../live/hyperliquid-market.ts';
+import { createLighterConnector } from '../live/lighter.ts';
+import { createLighterAccount } from '../live/lighter-account.ts';
+import { createLighterMarket } from '../live/lighter-market.ts';
+import { createDynamicOkxConnector } from '../live/okx.ts';
+import { createManagedOkxAccountHandler, createOkxAccount, maskOkx, OKX_ACCOUNT_FILE, verifyOkxAccount, type OkxAccountMode } from '../live/okx-account.ts';
+import { createVariationalConnector } from '../live/variational.ts';
+import type { MarketClient } from '../market/ipc.ts';
+import type { PerpetualMonitor } from '../monitor/perpetual.ts';
+import { createVariationalSession, type VariationalAccountTarget } from '../monitor/variational-session.ts';
+import { createVariationalFetch } from '../monitor/variational-transport.ts';
+import { createNativeSpreadDetails, type NativeVenueMarket } from '../native-spread/details.ts';
+import { createNativeSpreadFunding } from '../native-spread/funding.ts';
+import type { NativeAccountVenue } from '../native-spread/module-http.ts';
+import type { VariationalFetcher } from '../vendor/variational-market.mjs';
+import type { CexWickManager } from './cex-wick.ts';
+import type { ServiceConfig, ServiceSecrets } from './config.ts';
+import type { ExDivArbManager } from './exdiv-arb.ts';
+import { useMarketBooks } from './market-books.ts';
+import type { OilRuntime } from './oil.ts';
+import type { prepareObserverModules } from './observer-modules.ts';
+
+export function syncVariationalAccount(
+  executor: Pick<Executor, 'registerAccount' | 'unregisterAccount'>,
+  target: VariationalAccountTarget,
+  onRemovalBlocked: () => void,
+): void {
+  if (target.action === 'unregister') {
+    if (!executor.unregisterAccount('variational')) onRemovalBlocked();
+  } else if (target.action === 'register') {
+    executor.registerAccount({
+      venue: 'variational',
+      environment: 'mainnet',
+      accountId: target.address,
+      accountMode: 'one-way',
+      credentialVersion: target.credentialVersion,
+    });
+  }
+}
+
+export function syncHyperliquidAccount(
+  executor: Pick<Executor, 'registerAccount' | 'unregisterAccount'>,
+  target: HyperliquidAccountTarget,
+  onRemovalBlocked: () => void,
+): void {
+  if (target.action === 'unregister') {
+    if (!executor.unregisterAccount('hyperliquid')) onRemovalBlocked();
+  } else {
+    executor.registerAccount({
+      venue: 'hyperliquid',
+      environment: 'mainnet',
+      accountId: target.address,
+      accountMode: 'one-way',
+      credentialVersion: target.credentialVersion,
+    });
+  }
+}
+
+export type NativeVenueAccountTarget =
+  | { action: 'unregister' }
+  | { action: 'register'; accountId: string; accountMode?: string; credentialVersion: number };
+
+export function syncNativeVenueAccount(
+  executor: Pick<Executor, 'registerAccount' | 'unregisterAccount'>,
+  venue: NativeAccountVenue,
+  target: NativeVenueAccountTarget,
+  onRemovalBlocked: () => void,
+): void {
+  if (target.action === 'unregister') {
+    if (!executor.unregisterAccount(venue)) onRemovalBlocked();
+  } else {
+    executor.registerAccount({
+      venue,
+      environment: 'mainnet',
+      accountId: target.accountId,
+      accountMode: target.accountMode ?? 'one-way',
+      credentialVersion: target.credentialVersion,
+    });
+  }
+}
+
+interface VenueMarketSource {
+  contract(symbol: string, signal: AbortSignal, maxAgeMs?: number): Promise<{
+    markPrice: string | null;
+    indexPrice: string | null;
+    fundingRate: string | null;
+    fundingIntervalHours: number | null;
+    nextFundingTime: number | null;
+  }>;
+  book(symbol: string, signal: AbortSignal): Promise<{
+    bids: readonly { price: string; quantity: string }[];
+    asks: readonly { price: string; quantity: string }[];
+    sourceTime: number;
+  }>;
+}
+
+function nativeVenueMarket(market: VenueMarketSource): NativeVenueMarket {
+  return {
+    async contract(symbol, signal, maxAgeMs) {
+      const { markPrice, indexPrice, fundingRate, fundingIntervalHours, nextFundingTime } = await market.contract(symbol, signal, maxAgeMs);
+      return { markPrice, indexPrice, fundingRate, fundingIntervalHours, nextFundingAt: nextFundingTime };
+    },
+    book: (symbol, signal) => market.book(symbol, signal),
+  };
+}
+
+function isVenue(value: unknown): value is Venue {
+  return typeof value === 'string' && (VENUES as readonly string[]).includes(value);
+}
+
+function isEnvironment(value: unknown): value is AccountBinding['environment'] {
+  return value === 'mainnet' || value === 'simulated';
+}
+
+/** Reads registered mainnet account bindings from SQLite without unsafe double casts. */
+export function readStoredMainnetAccounts(db: DatabaseSync): AccountBinding[] {
+  const rows = db.prepare(
+    'SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?',
+  ).all('mainnet');
+  const bindings: AccountBinding[] = [];
+  for (const row of rows) {
+    if (!isVenue(row.venue) || !isEnvironment(row.environment)) continue;
+    if (typeof row.account_id !== 'string' || typeof row.account_mode !== 'string' || typeof row.credential_version !== 'number') continue;
+    bindings.push({
+      venue: row.venue,
+      environment: row.environment,
+      accountId: row.account_id,
+      accountMode: row.account_mode,
+      credentialVersion: row.credential_version,
+    });
+  }
+  return bindings;
+}
+
+export interface NativeVenuesAssemblyInput {
+  readonly config: ServiceConfig;
+  readonly secrets: ServiceSecrets;
+  readonly dir: string;
+  readonly db: DatabaseSync;
+  readonly oil?: OilRuntime;
+  readonly configuredOilAccounts?: readonly AccountBinding[];
+  readonly marketClient?: MarketClient;
+  readonly varDirectory?: ReturnType<typeof prepareObserverModules>['varDirectory'];
+  readonly fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly oilFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly okxFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly monitorFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly variationalFetch?: VariationalFetcher;
+  readonly hyperliquidFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly bitgetFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly gateFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly lighterFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly rhLighterFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly getExecutor: () => Executor | null;
+  readonly getCexWick: () => CexWickManager | undefined;
+  readonly getExdivArb: () => ExDivArbManager | undefined;
+  readonly getPerpetual: () => PerpetualMonitor | null | undefined;
+  readonly notifyJobFault: (text: string) => void;
+  readonly log: (line: string) => void;
+}
+
+export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
+  const {
+    config, secrets, dir, db, oil, configuredOilAccounts, marketClient, varDirectory,
+    fetchImpl, oilFetch, okxFetch, monitorFetch, variationalFetch, hyperliquidFetch,
+    bitgetFetch, gateFetch, lighterFetch, rhLighterFetch,
+    getExecutor, getCexWick, getExdivArb, getPerpetual, notifyJobFault, log,
+  } = input;
+
+  const varFetch = variationalFetch ?? createVariationalFetch();
+  const storedVar = db.prepare(
+    'SELECT account_id, credential_version FROM accounts WHERE venue = ? AND environment = ?',
+  ).get('variational', 'mainnet') as { account_id: string; credential_version: number } | undefined;
+
+  const notifyVarRemovalBlocked = () => notifyJobFault('【执行账户】已移除 Variational 会话，但该钱包仍有未结束任务，相关任务将转为人工处理');
+  const variationalSession = createVariationalSession({
+    dir,
+    fetcher: varFetch,
+    initialBinding: storedVar ? { address: storedVar.account_id, credentialVersion: storedVar.credential_version } : undefined,
+    beforeSave: (nextAddress, willChangeBinding) => {
+      if (!getExecutor()) return;
+      const current = db.prepare(
+        'SELECT account_key, account_id FROM accounts WHERE venue = ? AND environment = ?',
+      ).get('variational', 'mainnet') as { account_key: string; account_id: string } | undefined;
+      if (current && (willChangeBinding || !nextAddress || current.account_id !== nextAddress)) {
+        const busy = !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
+        if (busy) throw new ContractError(409, 'account_busy', '该 Variational 钱包有未结束任务，先完成核对再更换账号');
+      }
+    },
+    onChange: target => {
+      const exec = getExecutor();
+      if (exec) syncVariationalAccount(exec, target, notifyVarRemovalBlocked);
+    },
+    log,
+  });
+
+  const varConnector = createVariationalConnector({
+    session: variationalSession,
+    fetcher: varFetch,
+    statsLookup: base => {
+      const detail = varDirectory?.listingDetail(base);
+      return detail ? {
+        symbol: detail.listing.symbol,
+        contractType: detail.listing.contractType,
+        category: detail.listing.category,
+        fundingIntervalS: detail.listing.fundingIntervalS,
+        markPrice: detail.livePrice.markPrice ?? detail.listing.markPrice,
+        confirmedRwaKind: detail.confirmedRwaKind ?? null,
+      } : null;
+    },
+  });
+
+  let hlXyzAccountRef: ReturnType<typeof createHlXyzAccount> | undefined;
+
+  const hyperliquidMarket = createHyperliquidMarket(hyperliquidFetch ? { fetchImpl: hyperliquidFetch } : {});
+  const hyperliquidRow = () => db.prepare(
+    'SELECT account_key, credential_version FROM accounts WHERE venue = ? AND environment = ?',
+  ).get('hyperliquid', 'mainnet') as { account_key: string; credential_version: number } | undefined;
+
+  const hyperliquidAccount = createHyperliquidAccount({
+    dir,
+    verify: (key, signal) => {
+      const signer = addressOf(key.privateKey).toLowerCase();
+      const exdivSigners = new Set((getExdivArb()?.hlSignerAddresses() ?? []).map(a => a.toLowerCase()));
+      if (exdivSigners.has(signer)) {
+        throw new ContractError(409, 'hl_signer_conflict', '该 Hyperliquid API 钱包已被「除息套利」模块占用，请使用独立私钥以防 nonce 冲突');
+      }
+      return verifyHyperliquidAgent(hyperliquidMarket.info, key, signal);
+    },
+    reserved: candidate => {
+      const xyzUsed = new Set(hlXyzAccountRef?.addresses() ?? []);
+      if (xyzUsed.has(candidate.address.toLowerCase()) || xyzUsed.has(candidate.agent.toLowerCase())) {
+        return '该 Hyperliquid 账户或 API 钱包已被「Hyperliquid XYZ」场所占用，请使用独立子账户与专用 API 钱包';
+      }
+      const exdivSigners = new Set((getExdivArb()?.hlSignerAddresses() ?? []).map(a => a.toLowerCase()));
+      if (exdivSigners.has(candidate.agent.toLowerCase())) {
+        return '该 Hyperliquid API 钱包已被「除息套利」模块占用，请使用独立私钥以防 nonce 冲突';
+      }
+      return null;
+    },
+    storedVersion: () => hyperliquidRow()?.credential_version ?? 0,
+    beforeChange: () => {
+      const current = getExecutor() ? hyperliquidRow() : undefined;
+      if (!current) return;
+      const busy = !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
+      if (busy) throw new ContractError(409, 'account_busy', '该 Hyperliquid 账户有未结束任务，先完成核对再更换或移除账户');
+    },
+    onChange: target => {
+      const exec = getExecutor();
+      if (exec) syncHyperliquidAccount(exec, target, () => notifyJobFault('【原生跨所】已移除 Hyperliquid 账户，但该账户仍有未结束任务，相关任务将转为人工处理'));
+    },
+    log,
+  });
+
+  const hlConnector = createHyperliquidConnector({
+    credentials: hyperliquidAccount.credentials,
+    market: hyperliquidMarket,
+    ...(hyperliquidFetch ? { fetchImpl: hyperliquidFetch } : {}),
+  });
+
+  const venueRow = (venue: NativeAccountVenue) => db.prepare(
+    'SELECT account_key, credential_version FROM accounts WHERE venue = ? AND environment = ?',
+  ).get(venue, 'mainnet') as { account_key: string; credential_version: number } | undefined;
+
+  const venueAccountHooks = (venue: NativeAccountVenue) => ({
+    dir,
+    storedVersion: () => venueRow(venue)?.credential_version ?? 0,
+    beforeChange: () => {
+      const current = getExecutor() ? venueRow(venue) : undefined;
+      if (!current) return;
+      const busy = !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
+      if (busy) throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户有未结束任务，先完成核对再更换或移除账户`);
+    },
+    log,
+  });
+
+  const venueAccountChanged = (venue: NativeAccountVenue, target: NativeVenueAccountTarget): void => {
+    const exec = getExecutor();
+    if (exec) syncNativeVenueAccount(exec, venue, target, () => notifyJobFault(`【原生跨所】已移除 ${VENUE_NAMES[venue]} 账户，但该账户仍有未结束任务，相关任务将转为人工处理`));
+  };
+
+  // OKX 页面账户：若 config.oil（含模块开关关闭态）已静态托管 OKX，则保持只读托管以防与原油/海力士/金油冲突；否则启用独立 okx-account.json。
+  const allOilAccounts = configuredOilAccounts ?? config.oil?.accounts ?? [];
+  const oilAccountsByVenue = new Map<CexVenue, AccountBinding>(
+    allOilAccounts.filter((item): item is AccountBinding & { venue: CexVenue } => (CEX_VENUES as readonly string[]).includes(item.venue))
+      .map(item => [item.venue, item]),
+  );
+  const oilOkxAccount = oilAccountsByVenue.get('okx');
+  const okxManagedByOil = Boolean(oilOkxAccount);
+  const oilDisabled = Boolean(allOilAccounts.length > 0 && !config.oil);
+  if (okxManagedByOil && existsSync(join(dir, OKX_ACCOUNT_FILE))) {
+    log(`原生跨所：检测到 config.oil 已托管 OKX 账户，忽略数据目录中的 ${OKX_ACCOUNT_FILE}`);
+  }
+  const okxAccount = okxManagedByOil ? null : createOkxAccount({
+    ...venueAccountHooks('okx'),
+    verify: (key, signal) => verifyOkxAccount(key, signal, okxFetch ? { fetchImpl: okxFetch } : {}),
+    onChange: target => venueAccountChanged('okx', target),
+  });
+  const okxConnector = okxAccount ? createDynamicOkxConnector(okxAccount.credentials, okxFetch ? { fetchImpl: okxFetch } : {}) : null;
+  if (okxConnector && marketClient) useMarketBooks(okxConnector, marketClient);
+  const okxAccountHandler = okxAccount
+    ? { view: okxAccount.view, update: okxAccount.update, remove: okxAccount.remove }
+    : createManagedOkxAccountHandler({
+      accountId: oilOkxAccount!.accountId,
+      accountMode: oilOkxAccount!.accountMode as OkxAccountMode,
+      active: Boolean(oil?.config.accounts.some(item => item.venue === 'okx')),
+      oilDisabled,
+    });
+  const cexAccountsView = () => Object.fromEntries(CEX_VENUES.map(venue => {
+    const oilEntry = oilAccountsByVenue.get(venue);
+    const active = Boolean(oil?.config.accounts.some(item => item.venue === venue));
+    return [venue, {
+      venue,
+      managedByOil: Boolean(oilEntry),
+      oilDisabled: Boolean(oilEntry && !config.oil),
+      active,
+      accountIdMasked: maskOkx(oilEntry?.accountId),
+      accountMode: oilEntry?.accountMode ?? null,
+    }];
+  }));
+
+  // 原生跨所的 Aster 请求用自己的权重预算，不占主进程共享客户端的预算；账户与 API 钱包须与已下线配对保留的账户分开，nonce 互不相干。
+  const asterMarket = createAsterMarket(fetchImpl ? { fetchImpl } : {});
+  const asterAccount = createAsterAccount({
+    ...venueAccountHooks('aster'),
+    verify: (credentials, signal) => verifyAsterAccount(asterMarket.client, credentials, signal),
+    onChange: target => venueAccountChanged('aster', target.action === 'register'
+      ? { action: 'register', accountId: target.address, credentialVersion: target.credentialVersion }
+      : target),
+    reserved: () => [
+      ...[...secrets.accounts.values()].map(account => ({ user: account.user, signer: account.signer })),
+      ...(getExdivArb()?.hlSignerAddresses() ?? []).map(address => ({ user: address, signer: address })),
+    ],
+  });
+  const asterConnector = createAsterConnector({ credentials: asterAccount.credentials, market: asterMarket, ...(fetchImpl ? { fetchImpl } : {}) });
+
+  const bitgetMarket = createBitgetMarket(bitgetFetch ? { fetchImpl: bitgetFetch } : {});
+  const bitgetSignedGet = createBitgetSignedGet({ market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
+  const bitgetHooks = venueAccountHooks('bitget');
+  const bitgetAccount = createBitgetAccount({
+    ...bitgetHooks,
+    verify: (key, signal) => verifyBitgetAccount(bitgetSignedGet, key, signal),
+    beforeChange: () => {
+      bitgetHooks.beforeChange();
+      const wick = getCexWick();
+      if (wick?.usesPlatformBitget()) {
+        const blockers = wick.platformBitgetChangeBlockers();
+        if (blockers.length > 0) {
+          throw new ContractError(409, 'account_busy', `该 Bitget 账户正在被「CEX 接针」复用：${blockers[0]}`);
+        }
+      }
+    },
+    onChange: target => {
+      venueAccountChanged('bitget', target);
+      getCexWick()?.notifyPlatformBitgetChanged();
+    },
+  });
+  const bitgetConnector = createBitgetConnector({ credentials: bitgetAccount.credentials, market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
+
+  // Gate 经典 USDT 永续账户：与「CEX 接针」严格互斥（不共享同一 Gate UID 或 API Key）。
+  const gateMarket = createGateMarket(gateFetch ? { fetchImpl: gateFetch } : {});
+  const gateAccount = createGateAccount({
+    ...venueAccountHooks('gate'),
+    verify: (key, signal) => verifyGateAccount(key, signal, gateFetch ? { fetchImpl: gateFetch } : {}),
+    onChange: target => venueAccountChanged('gate', target),
+    reserved: candidate => {
+      const wickGates = getCexWick()?.gateIdentities() ?? (secrets.cexWickGate ? [{
+        apiKey: secrets.cexWickGate.apiKey,
+        ...(config.cexWick?.gate?.accountId ? { userId: config.cexWick.gate.accountId } : {}),
+      }] : []);
+      for (const used of wickGates) {
+        if (used.apiKey && used.apiKey === candidate.apiKey) {
+          return '该 Gate API Key 已被「CEX 接针」模块占用，请使用独立 Gate 子账户与专用 API Key';
+        }
+        if (candidate.userId && used.userId && used.userId === candidate.userId) {
+          return '该 Gate 账户 UID 已被「CEX 接针」模块占用，请使用独立 Gate 子账户';
+        }
+      }
+      return null;
+    },
+  });
+  const gateConnector = createGateConnector({ credentials: gateAccount.credentials, market: gateMarket, ...(gateFetch ? { fetchImpl: gateFetch } : {}) });
+
+  // Lighter 主网（USDC）与 Lighter RH（USDG）独立账户与连接器（签名器下沉至 src/core/lighter-signer.ts）。
+  const lighterMarket = createLighterMarket({ venue: 'lighter', ...(lighterFetch ? { fetchImpl: lighterFetch } : {}) });
+  const lighterAccount = createLighterAccount({
+    venue: 'lighter',
+    ...venueAccountHooks('lighter'),
+    ...(lighterFetch ? { fetchImpl: lighterFetch } : {}),
+    onChange: target => venueAccountChanged('lighter', target),
+  });
+  const lighterConnector = createLighterConnector({ venue: 'lighter', credentials: lighterAccount.credentials, market: lighterMarket, ...(lighterFetch ? { fetchImpl: lighterFetch } : {}) });
+
+  const rhLighterMarket = createLighterMarket({ venue: 'rh-lighter', ...(rhLighterFetch ? { fetchImpl: rhLighterFetch } : {}) });
+  const rhLighterAccount = createLighterAccount({
+    venue: 'rh-lighter',
+    ...venueAccountHooks('rh-lighter'),
+    ...(rhLighterFetch ? { fetchImpl: rhLighterFetch } : {}),
+    onChange: target => venueAccountChanged('rh-lighter', target),
+  });
+  const rhLighterConnector = createLighterConnector({ venue: 'rh-lighter', credentials: rhLighterAccount.credentials, market: rhLighterMarket, ...(rhLighterFetch ? { fetchImpl: rhLighterFetch } : {}) });
+
+  // Hyperliquid XYZ（trade.xyz HIP-3 股票/ETF 永续，USDC）：独立子账户与 API 钱包，与主盘及除息套利严格互斥。
+  const hlXyzAccount = createHlXyzAccount({
+    ...venueAccountHooks('hl-xyz'),
+    verify: (key, signal) => {
+      const signer = addressOf(key.privateKey).toLowerCase();
+      const exdivSigners = new Set((getExdivArb()?.hlSignerAddresses() ?? []).map(a => a.toLowerCase()));
+      if (exdivSigners.has(signer)) {
+        throw new ContractError(409, 'hl_signer_conflict', '该 Hyperliquid API 钱包已被「除息套利」模块占用，请使用独立私钥以防 nonce 冲突');
+      }
+      return verifyHyperliquidAgent(hyperliquidMarket.info, key, signal);
+    },
+    reserved: candidate => {
+      const mainUsed = new Set(hyperliquidAccount.addresses());
+      if (mainUsed.has(candidate.address.toLowerCase()) || mainUsed.has(candidate.agent.toLowerCase())) {
+        return '该 Hyperliquid 账户或 API 钱包已被「Hyperliquid」主盘场所占用，请使用独立子账户与专用 API 钱包';
+      }
+      const exdivSigners = new Set((getExdivArb()?.hlSignerAddresses() ?? []).map(a => a.toLowerCase()));
+      if (exdivSigners.has(candidate.agent.toLowerCase())) {
+        return '该 Hyperliquid API 钱包已被「除息套利」模块占用，请使用独立私钥以防 nonce 冲突';
+      }
+      return null;
+    },
+    onChange: target => venueAccountChanged('hl-xyz', target.action === 'register'
+      ? { action: 'register', accountId: target.address, credentialVersion: target.credentialVersion }
+      : target),
+  });
+  hlXyzAccountRef = hlXyzAccount;
+  const hlXyzConnector = createHlXyzConnector({ credentials: hlXyzAccount.credentials, market: hyperliquidMarket, ...(hyperliquidFetch ? { fetchImpl: hyperliquidFetch } : {}) });
+  const hlXyzVenueMarket = createHyperliquidXyzVenueMarket(hyperliquidMarket);
+
+  const venueMarkets = {
+    aster: nativeVenueMarket(asterMarket),
+    bitget: nativeVenueMarket(bitgetMarket),
+    gate: nativeVenueMarket(gateMarket),
+    lighter: lighterMarket,
+    'rh-lighter': rhLighterMarket,
+    'hl-xyz': hlXyzVenueMarket,
+  };
+  const venueConnectors: VenueConnector[] = [
+    ...(okxConnector ? [okxConnector] : []),
+    asterConnector,
+    bitgetConnector,
+    gateConnector,
+    lighterConnector,
+    rhLighterConnector,
+    hlXyzConnector,
+  ];
+  const configuredExternalVenues = (): Venue[] => [
+    ...(variationalSession.view().configured ? ['variational' as const] : []),
+    ...(hyperliquidAccount.view().configured ? ['hyperliquid' as const] : []),
+    ...(asterAccount.view().configured ? ['aster' as const] : []),
+    ...(bitgetAccount.view().configured ? ['bitget' as const] : []),
+    ...(gateAccount.view().configured ? ['gate' as const] : []),
+    ...(lighterAccount.view().configured ? ['lighter' as const] : []),
+    ...(rhLighterAccount.view().configured ? ['rh-lighter' as const] : []),
+    ...(hlXyzAccount.view().configured ? ['hl-xyz' as const] : []),
+  ];
+
+  const nativeDetails = createNativeSpreadDetails({
+    ...(oilFetch ?? monitorFetch ? { fetchImpl: oilFetch ?? monitorFetch } : {}),
+    variationalFetch: varFetch,
+    variationalSession,
+    hyperliquidMarket,
+    venueMarkets,
+    connectors: [
+      ...(oil?.connectors ?? []),
+      ...(okxConnector ? [okxConnector] : []),
+      varConnector,
+      hlConnector,
+      asterConnector,
+      bitgetConnector,
+      gateConnector,
+      lighterConnector,
+      rhLighterConnector,
+      hlXyzConnector,
+    ],
+    accounts: () => readStoredMainnetAccounts(db),
+    perpetualQuotes: () => getPerpetual()?.liveQuotes() ?? [],
+    varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
+  });
+
+  const nativeFunding = createNativeSpreadFunding({
+    ...(oilFetch ?? monitorFetch ? { fetchImpl: oilFetch ?? monitorFetch } : {}),
+    variationalFetch: varFetch,
+    hyperliquidMarket,
+    venueMarkets,
+    perpetualQuotes: () => getPerpetual()?.liveQuotes() ?? [],
+    varScreenerDetail: base => varDirectory?.listingDetail(base) ?? null,
+  });
+
+  const stopAllAccounts = (): void => {
+    variationalSession.stop();
+    hyperliquidAccount.stop();
+    okxAccount?.stop();
+    asterAccount.stop();
+    bitgetAccount.stop();
+    gateAccount.stop();
+    lighterAccount.stop();
+    rhLighterAccount.stop();
+    hlXyzAccount.stop();
+  };
+
+  const rollbackAccountProbes = {
+    hyperliquidRegistered: () => hyperliquidRow() !== undefined,
+    okxPageRegistered: () => !okxManagedByOil && venueRow('okx') !== undefined,
+    asterRegistered: () => venueRow('aster') !== undefined,
+    bitgetRegistered: () => venueRow('bitget') !== undefined,
+    gateRegistered: () => venueRow('gate') !== undefined,
+    lighterRegistered: () => venueRow('lighter') !== undefined,
+    rhLighterRegistered: () => venueRow('rh-lighter') !== undefined,
+    hlXyzRegistered: () => venueRow('hl-xyz') !== undefined,
+  };
+
+  return {
+    varFetch,
+    variationalSession,
+    varConnector,
+    hyperliquidAccount,
+    hlConnector,
+    okxManagedByOil,
+    okxAccount,
+    okxAccountHandler,
+    cexAccountsView,
+    asterAccount,
+    bitgetMarket,
+    bitgetSignedGet,
+    bitgetAccount,
+    gateAccount,
+    lighterAccount,
+    rhLighterAccount,
+    hlXyzAccount,
+    venueConnectors,
+    configuredExternalVenues,
+    enableNativeSpreads: Boolean(varDirectory || okxAccount?.view().configured || configuredExternalVenues().length > 0),
+    nativeDetails,
+    nativeFunding,
+    syncVenueAccounts() {
+      okxAccount?.syncTradingAccount();
+      asterAccount.syncTradingAccount();
+      bitgetAccount.syncTradingAccount();
+      gateAccount.syncTradingAccount();
+      lighterAccount.syncTradingAccount();
+      rhLighterAccount.syncTradingAccount();
+      hlXyzAccount.syncTradingAccount();
+    },
+    stopAllAccounts,
+    rollbackAccountProbes,
+  };
+}
+
+export type NativeVenuesRuntime = ReturnType<typeof assembleNativeVenues>;

@@ -10,7 +10,7 @@ import {
   type ConfirmDialogOptions,
   type DialogRequest,
   type HostApi,
-} from './app-dialog-queue.ts';
+} from './shared/app-dialog-queue.ts';
 
 export { alertDialog, confirmDialog };
 export type { AlertDialogOptions, ConfirmDialogOptions };

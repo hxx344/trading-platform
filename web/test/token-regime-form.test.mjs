@@ -14,7 +14,7 @@ import {
   parseAddressTagDraft,
   parseUnlockDraft,
   parseWatchlistDraft,
-} from '../src/token-regime-form.ts';
+} from '../src/token-regime/token-regime-form.ts';
 
 test('初筛雷达筛选与排序：支持资产口径、标签、交易所与搜索过滤', () => {
   const rows = [

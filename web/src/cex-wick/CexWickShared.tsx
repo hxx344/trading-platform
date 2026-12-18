@@ -11,7 +11,7 @@ import {
   fmtNum,
   fmtUsd,
   type CexWickTab,
-} from '../cex-wick-form.ts';
+} from './cex-wick-form.ts';
 
 export type WriteHandle = ReturnType<typeof useWrite>;
 

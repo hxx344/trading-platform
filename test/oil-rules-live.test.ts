@@ -18,7 +18,7 @@ import { SIM_BINDINGS } from '../src/simulation.ts';
 import { createOilMarket } from '../src/oil/market.ts';
 import { createHynixMarket } from '../src/hynix/market.ts';
 import { createGoldOilMarket } from '../src/goldoil/market.ts';
-import { ruleActions, type OilRule } from '../web/src/oil-rules-form.ts';
+import { ruleActions, type OilRule } from '../web/src/dual-leg/oil-rules-form.ts';
 import { bindAccounts, createHarness, settle } from './harness.ts';
 
 const code = (expected: string) => (error: unknown) => error instanceof ContractError && error.code === expected;

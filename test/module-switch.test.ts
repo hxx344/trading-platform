@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { ContractError } from '../src/contracts.ts';
-import { activeConfig, parseServiceConfig } from '../src/service/config.ts';
+import { activeConfig, formatConfigSummary, isDefaultModuleDisabled, parseServiceConfig } from '../src/service/config.ts';
 import { submitImportRequest } from '../src/service/import-channel.ts';
 import { parseImportBody, readImportResult } from '../src/service/import-handoff.ts';
 import { runImportHelper } from '../src/service/import-helper.ts';
@@ -15,7 +15,7 @@ import { fileText } from '../src/service/import-workbench.ts';
 import { heldAttentionJobs } from '../src/service/oil.ts';
 import { guardModuleSwitch } from '../src/service/module-guard.ts';
 import { changesText, moduleStates, parseModuleSwitches, planModuleSwitch } from '../src/service/module-switch.ts';
-import { SWITCH_EFFECTS, switchBody, switchConfirm, type ModuleState } from '../web/src/module-switch-form.ts';
+import { SWITCH_EFFECTS, switchBody, switchConfirm, type ModuleState } from '../web/src/settings/module-switch-form.ts';
 
 const base = { secretsFile: '/etc/tp/secrets.json' };
 const stateOf = (config: Record<string, unknown>) => Object.fromEntries(moduleStates(config).map(item => [item.key, item.state]));
@@ -40,6 +40,22 @@ test('配置：disabledModules 里的模块照常校验，但服务启动用的�
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['cexWick'] }), /disabledModules 须为列表/);
   assert.equal(parseServiceConfig({ ...base, asset: {}, disabledModules: ['asterWick', 'aster-wick'] }).disabledModules, undefined);
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: 'asset' }), /disabledModules 须为列表/);
+
+  // Newly switchable default-on modules stored via disabledModules (no config block required, backward compatible).
+  const defaultOff = parseServiceConfig({ ...base, asset: {}, disabledModules: ['asset', 'fundingArb', 'dailyReport', 'replay'] });
+  assert.deepEqual(defaultOff.disabledModules, ['asset', 'fundingArb', 'dailyReport', 'replay']);
+  assert.equal(isDefaultModuleDisabled(defaultOff, 'fundingArb'), true);
+  assert.equal(isDefaultModuleDisabled(defaultOff, 'analytics'), false);
+  const activeDefaultOff = activeConfig(defaultOff);
+  assert.equal(activeDefaultOff.asset, undefined);
+  assert.equal(activeDefaultOff.disabledModules, undefined);
+  assert.deepEqual(activeDefaultOff.disabledDefaults, ['fundingArb', 'dailyReport', 'replay']);
+  assert.equal(isDefaultModuleDisabled(activeDefaultOff, 'fundingArb'), true);
+  assert.equal(isDefaultModuleDisabled(activeDefaultOff, 'dailyReport'), true);
+  assert.equal(isDefaultModuleDisabled(activeDefaultOff, 'replay'), true);
+  assert.equal(isDefaultModuleDisabled(activeDefaultOff, 'tokenRegime'), false);
+  const summary = formatConfigSummary(defaultOff, { accountCount: 0, feishu: false, password: false, assetCount: 10 });
+  assert.match(summary, /已关闭：资产账本、资金费套利、AI 日报、历史回放/);
 });
 
 test('开关计划：有配置块的模块进出 disabledModules，默认开启的功能写 false 或删掉键；没变化不算改动', () => {
@@ -47,11 +63,14 @@ test('开关计划：有配置块的模块进出 disabledModules，默认开启�
   const crossExOff = planModuleSwitch(config, { crossExKoru: false });
   assert.equal(parseServiceConfig(crossExOff.config).crossExKoru, false);
   assert.deepEqual(planModuleSwitch(crossExOff.config, { crossExKoru: true }).config, config);
-  assert.deepEqual(stateOf(config), { oil: 'absent', options: 'absent', monitor: 'on', asset: 'on', news: 'on', varScreener: 'on', crossExKoru: 'on' });
+  const defaultToggleStates = {
+    optionsIv: 'on', fundingArb: 'on', tokenRegime: 'on', capYt: 'on', dailyReport: 'on', replay: 'on', analytics: 'on',
+  };
+  assert.deepEqual(stateOf(config), { oil: 'absent', options: 'absent', monitor: 'on', asset: 'on', news: 'on', varScreener: 'on', crossExKoru: 'on', ...defaultToggleStates });
   const off = planModuleSwitch(config, { asset: false, monitor: false, news: false });
   assert.deepEqual(off.config, { ...config, news: false, disabledModules: ['monitor', 'asset'] }, '按模块固定顺序写，其余键原样保留');
   assert.equal(changesText(off.changes), '关闭行情监控、资产账本、快讯与异动行情');
-  assert.deepEqual(stateOf(off.config), { oil: 'absent', options: 'absent', monitor: 'off', asset: 'off', news: 'off', varScreener: 'on', crossExKoru: 'on' });
+  assert.deepEqual(stateOf(off.config), { oil: 'absent', options: 'absent', monitor: 'off', asset: 'off', news: 'off', varScreener: 'on', crossExKoru: 'on', ...defaultToggleStates });
   assert.ok(parseServiceConfig(off.config), '写出的配置通过服务的解析');
   const back = planModuleSwitch(off.config, { monitor: true, asset: true, news: true, varScreener: false });
   assert.deepEqual(back.config, { ...config, varScreener: false });
@@ -62,19 +81,30 @@ test('开关计划：有配置块的模块进出 disabledModules，默认开启�
   assert.throws(() => planModuleSwitch(config, { oil: false }), /尚未配置.*从工作台导入/);
   assert.throws(() => planModuleSwitch(config, { options: true }), /尚未配置/);
 
+  // Switching new default-on toggleable modules off writes them into disabledModules in deterministic order and cleans the key when re-enabled.
+  const toggleOff = planModuleSwitch(config, { analytics: false, fundingArb: false, dailyReport: false });
+  assert.deepEqual(toggleOff.config, { ...config, disabledModules: ['fundingArb', 'dailyReport', 'analytics'] });
+  assert.ok(parseServiceConfig(toggleOff.config));
+  assert.equal(stateOf(toggleOff.config).fundingArb, 'off');
+  assert.equal(stateOf(toggleOff.config).dailyReport, 'off');
+  assert.equal(stateOf(toggleOff.config).analytics, 'off');
+  assert.equal(stateOf(toggleOff.config).replay, 'on');
+  const toggleBack = planModuleSwitch(toggleOff.config, { fundingArb: true, dailyReport: true, analytics: true });
+  assert.deepEqual(toggleBack.config, config);
+
   // Legacy Ondo block + disabledModules containing 'ondo': toggling other modules yields valid config and accurate moduleStates.
   const legacy = { ...base, asset: {}, ondo: { initial: { mode: 'observe' } }, disabledModules: ['ondo', 'asset'] };
-  assert.deepEqual(stateOf(legacy), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'off', news: 'on', varScreener: 'on', crossExKoru: 'on' });
+  assert.deepEqual(stateOf(legacy), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'off', news: 'on', varScreener: 'on', crossExKoru: 'on', ...defaultToggleStates });
   const toggledAsset = planModuleSwitch(legacy, { asset: true });
   assert.deepEqual(toggledAsset.config, { ...base, asset: {}, ondo: { initial: { mode: 'observe' } } });
   assert.ok(parseServiceConfig(toggledAsset.config));
-  assert.deepEqual(stateOf(toggledAsset.config), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'on', news: 'on', varScreener: 'on', crossExKoru: 'on' });
+  assert.deepEqual(stateOf(toggledAsset.config), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'on', news: 'on', varScreener: 'on', crossExKoru: 'on', ...defaultToggleStates });
 
   const legacyOnlyOndo = { ...base, ondo: {}, disabledModules: ['ondo'] };
   const toggledNews = planModuleSwitch(legacyOnlyOndo, { news: false });
   assert.deepEqual(toggledNews.config, { ...base, ondo: {}, news: false });
   assert.ok(parseServiceConfig(toggledNews.config));
-  assert.deepEqual(stateOf(toggledNews.config), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'absent', news: 'off', varScreener: 'on', crossExKoru: 'on' });
+  assert.deepEqual(stateOf(toggledNews.config), { oil: 'absent', options: 'absent', monitor: 'absent', asset: 'absent', news: 'off', varScreener: 'on', crossExKoru: 'on', ...defaultToggleStates });
 });
 
 test('页面请求：modules 只接受已知模块的布尔值，不能和导入内容混用', () => {

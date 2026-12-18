@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRuleConfig } from '../src/oil/rules.ts';
-import { compareDecimal, conditionText, emptyRuleForm, heldText, ruleConfigOf, ruleFormOf } from '../web/src/oil-rules-form.ts';
+import { compareDecimal, conditionText, emptyRuleForm, heldText, ruleConfigOf, ruleFormOf } from '../web/src/dual-leg/oil-rules-form.ts';
 
 test('自动规则表单：填好的表单转成服务端接受的参数，往返不变；阈值先后、桶数与次数在页面先拦', () => {
   const form = { ...emptyRuleForm('bybit'), name: ' 夜盘 ', openThreshold: ' 4.5', closeThreshold: '-0.25', size: '2' };

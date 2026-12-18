@@ -24,8 +24,8 @@ import { createExecutorServer } from './executor-http-fixture.ts';
 import { readTokenAllows } from '../src/read-token.ts';
 import { isDisplayRead } from '../src/read-view.ts';
 import { TOOLS, handle } from '../tools/mcp/readonly.ts';
-import { goldOilGaps, goldOilHistory, goldOilPoints, goldOilQuote, goldOilStatistics, selectGoldOilRange, withGoldOilBreaks } from '../web/src/monitor-goldoil.ts';
-import { ALERT_MARKETS, alertView } from '../web/src/monitor-alerts.ts';
+import { goldOilGaps, goldOilHistory, goldOilPoints, goldOilQuote, goldOilStatistics, selectGoldOilRange, withGoldOilBreaks } from '../web/src/monitor/monitor-goldoil.ts';
+import { ALERT_MARKETS, alertView } from '../web/src/monitor/monitor-alerts.ts';
 import { createHarness } from './harness.ts';
 import { fakeAnthropicVenues, fakeGoldPrice, fakeOilPrice } from './monitor-fake.ts';
 

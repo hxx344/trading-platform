@@ -11,7 +11,7 @@ import {
   capYtAlertSeverityLabel,
   capYtAlertSeverityTone,
   parseCapYtAlertsView,
-} from '../src/cap-yt-alerts-form.ts';
+} from '../src/cap-yt/cap-yt-alerts-form.ts';
 
 test('parseCapYtAlertsView 拒绝畸形载荷并接受完整告警视图', () => {
   assert.throws(() => parseCapYtAlertsView(null), /格式无效/);

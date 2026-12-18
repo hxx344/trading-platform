@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chainArbQuery, initialChainArbForm, readTimedChainArb } from '../src/chain-arb-form.ts';
+import { chainArbQuery, initialChainArbForm, readTimedChainArb } from '../src/chain-arb/chain-arb-form.ts';
 import { parseChainArb } from '../../src/chain-arb/model.ts';
 
 test('normalizes pasted token identifiers, preserves the budget, and distinguishes blank costs from zero', () => {

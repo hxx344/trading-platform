@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   HL_EXPIRY_WARNING_MS, NATIVE_HL_ACCOUNT_ENDPOINT, NATIVE_HL_ACCOUNT_REMOVE_ENDPOINT, buildHlAccountBody, hlAccountSummary, hlExpiryNote, parseHlAccountView,
-} from '../src/native-hyperliquid.ts';
+} from '../src/native-spread/native-hyperliquid.ts';
 
 const ADDRESS = `0x${'Ab'.repeat(20)}`, KEY = '11'.repeat(32);
 const ready = {

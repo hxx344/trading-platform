@@ -1,10 +1,10 @@
 import { Bell } from 'lucide-react';
 import type { PerpetualFxSnapshot } from '../../../src/vendor/perpetual-fx.ts';
 import type { PerpetualFilters } from '../../../src/vendor/perpetual-spreads.ts';
-import { RelatedPositions } from '../MonitorRelated.tsx';
-import type { CompiledScannerRanges } from '../perpetual-scanner-filters.ts';
-import type { ScannerSort } from '../perpetual-scanner-sort.ts';
-import { SCANNER_COLUMNS } from '../perpetual-scanner.ts';
+import { RelatedPositions } from '../monitor/MonitorRelated.tsx';
+import type { CompiledScannerRanges } from './perpetual-scanner-filters.ts';
+import type { ScannerSort } from './perpetual-scanner-sort.ts';
+import { SCANNER_COLUMNS } from './perpetual-scanner.ts';
 import { stamp } from './PerpetualShared.tsx';
 
 export interface PerpetualStatusNoticesProps {

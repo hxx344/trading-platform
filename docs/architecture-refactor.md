@@ -262,3 +262,131 @@ Windows 原生的模块工作树在 `3ab568d` 完成类型检查。第一组 40 
 - **DEX 相邻同库。** 最终候选按正式旧版→候选→正式旧版→候选四次打开同一临时库。请求 `dex-v1-settings-write-9ef657f9-b3ed-4c78-a2cb-98d95f80cc04.jaY6LRWYoHwHi_s2tgcP1HizbiZqP9EONBEoD2dwjEI` 持久受理后丢失 IPC 应答，HTTP 返回 502。旧版仍读到设置修订 1 及四项剥头皮延时字段。回升后一次原号 GET 查回修订 1，业务受理 1 次。另用正式旧测速 HTTP 验证带参数指纹的新号在分派前返回 400，裸 UUID 仍只受理一次。最终候选 DEX 限额页面在 1280 与 390 像素下保留完整原号，刷新和核对后总计仅 1 次 POST。[DEX 编号与回执](../test/dex-trade-commands.test.ts) · [旧测速](../test/dex-order-bench.test.ts) · [剥头皮只读状态](../test/mcp-readonly.test.ts)
 - **MEV 页面。** MEV 最终候选页面连接真实 `v0.167.1` HTTP 宿主，部署请求 `e3f9bfe8-da25-4947-aeb8-f471d0fc7cd7` 只发 1 次版本化 POST，旧版分派前返回 404。刷新后查询保持原号，链替身写入 0。普通旧客户端经旧路径仍可提交。[页面回执](../web/test/domain-trade-requests.test.mjs)
 - **组件发布。** `810e0893d6d6b9a0791aeaae5a24ae5225cd3985` 的发行源码曾因运行时引用开发依赖 `ethers` 导致组件指纹程序退出 1。`8e251872caa40825f23022f9dddbe01813da2221` 的无依赖归档和最终候选均生成四个组件指纹。Ubuntu 安装检查和七组真实 systemd 场景是正式发布门禁，证据由固定候选的 GitHub Actions `platform-plan`、`platform-systemd` 和安装检查任务保留。[组件指纹](../deploy/component-digests.mjs) · [候选 CI](../.github/workflows/ci.yml) · [Ubuntu 场景表](../scripts/ci-systemd.mjs)
+
+## 10. Wave 4 模块化装配、开关扩围与前端目录重组
+
+本节记录 Wave 4 切片 `w4-modular-assembly` 基于主线基线 `v0.312.0`（`2686ae21`）实施的架构瘦身、模块开关扩围与前端目录重构。
+
+### 10.1 R3 四项声明
+
+- **风险等级**：R3（涉及 `src/service/main.ts` 装配与停服顺序、模块开关配置校验与 fail-closed 忙碌拦截、前端全量目录重组）。
+- **行为（Behavior）**：
+  1. **`src/service/main.ts` 声明式模块化装配与确定性生命周期**：将原 1,705 行单文件入口拆分为 486 行顶层编排 + 6 个职责单一的装配模块；引入 `createServiceLifecycle()` 实现启动阶段统一登记清理钩子、启动中途失败时的严格 LIFO 回滚（不掩盖原始启动错误，且零句柄/锁/库泄漏）、以及正常停服时的 `drain -> flush -> close` 确定性 LIFO 逆序关闭。对外 HTTP 路由、`/api/status`、`/api/host`、split-topology（`control`/`executor`/`market`/`dex`）、只读令牌、L205 仲裁与全部现有测试断言保持 100% 一致。
+  2. **设置页模块开关扩围（+7 项）**：将无需独立 systemd 单元且边界清晰的 7 个默认开启模块（`optionsIv`、`fundingArb`、`tokenRegime`、`capYt`、`dailyReport`、`replay`、`analytics`）安全纳入现有 `disabledModules` 体系，不新增顶层 `config.json` 键；为所有含告警规则、后台调度或在途请求的模块补齐 fail-closed 忙碌拦截（409 `module_busy`），未显式禁用时保持 100% 默认向后兼容（详见 [module-switch.md](module-switch.md)）。
+  3. **`web/src/` 扁平根目录按领域重构**：将原扁平散落在 `web/src/` 根目录的 269 个组件/模型/样式文件按领域归类进 22 个目标子目录，根目录文件数由 **319 降至 50**（保留 25 个不可触碰的 Apyx 域文件、14 个被 Apyx 及 Apyx 测试直接引用的共享基础文件、11 个根壳层/入口/样式文件）。同步重写全仓相对引用并通过 TypeScript 检查、生产构建与全量无头 Chromium 验证。
+  4. **消除 9 处遗留 `as unknown as`**：清零 `src/service/main.ts`（3→0）及 4 个非 Apyx `web/src/` 基线文件（6→0），在 `scripts/lint-ts.mjs` 精确收紧对应 5 条基线（114 → 105），未触碰其他切片条目。
+- **影响面（Impact Surface）**：
+  - 后端装配与开关：`src/service/{main,lifecycle,native-accounts-assembly,alerts-assembly,domain-assembly,module-registry,runtime-assembly,config,module-config,module-switch,executor-modules}.ts` 与 `src/shell-view.ts`（补充 3 个可选只读模块布尔位 `dailyReport`/`analytics`/`replay`）。
+  - 前端目录与开关：`web/src/` 非 Apyx 文件目录重组、`web/src/settings/{ModuleSwitches.tsx,module-switch-form.ts}`、`web/src/App.tsx`、`web/src/eth-browser-wallet.ts`、`web/src/operations/{rollback-preview-form.ts,update-view.ts}`、`web/src/dual-leg/trading-shared.tsx`。
+  - 静态门禁与测试：`scripts/lint-ts.mjs`（仅删 5 行基线）、新增 `test/lifecycle.test.ts`、扩展 `test/module-switch.test.ts` / `test/service.test.ts`、同步更新 `web/test/` / `web/browser/` / `test/` 中指向已移动 `web/src/` 文件的导入路径。
+  - **严格零冲突边界（零改动）**：`src/apyx/**`、`web/src/Apyx*`、`web/src/apyx-*`、`web/src/apyx-loop/**`、`test/apyx-*.test.ts`、`src/core/**`、`tools/**`、`src/store.ts`、`package.json`、`src/service/dependency-history.ts`，以及除 `src/service/` 外的所有策略/采集模块目录均未修改。
+- **失败与回滚（Failure & Rollback）**：
+  - 回滚基线：`v0.312.0`（`2686ae21`），命令 `sudo bash install.sh --version v0.312.0`。
+  - **回退前必做**：本改造不改 SQLite 表结构，也不新增顶层 `config.json` 配置键；但如果用户在设置页关闭了本次新增的 7 个模块之一（`optionsIv`、`fundingArb`、`tokenRegime`、`capYt`、`dailyReport`、`replay`、`analytics`），**回退前先在设置页把关闭的模块全部开启**（或手工从 `config.json` 的 `disabledModules` 数组中删掉新增键），否则 `v0.312.0` 的 `--check-config` 会因无法识别新成员而拒绝回退。
+  - 若所有新增模块均保持默认开启，可直接平滑回滚至 `v0.312.0`，无需迁移数据或改写密钥文件。
+- **变更文件清单（File List）**：
+  - 新增后端模块：`src/service/lifecycle.ts`、`src/service/native-accounts-assembly.ts`、`src/service/alerts-assembly.ts`、`src/service/domain-assembly.ts`、`src/service/module-registry.ts`、`src/service/runtime-assembly.ts`。
+  - 修改后端模块：`src/service/main.ts`、`src/service/config.ts`、`src/service/module-config.ts`、`src/service/module-switch.ts`、`src/service/executor-modules.ts`、`src/shell-view.ts`。
+  - 修改/重组前端文件：`web/src/` 269 个文件按领域迁入 22 个子目录；`web/src/App.tsx`、`web/src/settings/ModuleSwitches.tsx`、`web/src/settings/module-switch-form.ts`、`web/src/eth-browser-wallet.ts`、`web/src/operations/rollback-preview-form.ts`、`web/src/operations/update-view.ts`、`web/src/dual-leg/trading-shared.tsx`。
+  - 静态门禁、测试与文档：`scripts/lint-ts.mjs`、`test/lifecycle.test.ts`、`test/module-switch.test.ts`、`test/service.test.ts`、`test/web.test.ts`、受目录迁移影响的 `test/` / `web/test/` / `web/browser/` / `scripts/` 导入同步、`docs/module-switch.md`、`docs/architecture-refactor.md`。
+
+### 10.2 `src/service/main.ts` 装配拆解与生命周期
+
+| 文件 | 行数 | 职责 |
+| --- | --- | --- |
+| `src/service/main.ts` | 486（原 1,705，减少 71.5%） | 顶层编排：`wireService`（唯一 `createExecutor` 入口）、`startService`/`startWired` 顺序装配与失败回滚 |
+| `src/service/lifecycle.ts` | 159 | `createServiceLifecycle()` 声明式生命周期管理器（`drain -> flush -> close` 确定性 LIFO、幂等与错误隔离） |
+| `src/service/native-accounts-assembly.ts` | 569 | Variational / Hyperliquid / OKX / Aster / Bitget / Gate / Lighter / Lighter RH / HL-XYZ 场所凭据与连接器装配 |
+| `src/service/alerts-assembly.ts` | 328 | 飞书告警设置、Notifier、Monitor Outbox、定时汇总与停服通知编排 |
+| `src/service/domain-assembly.ts` | 586 | 各业务域运行时按开关顺序初始化并向 `lifecycle` 注册停服钩子 |
+| `src/service/module-registry.ts` | 441 | 声明式 `buildServiceModuleManifest`、14 项模块 fail-closed 忙碌探测、在途请求计数与禁用 404 桩 |
+| `src/service/runtime-assembly.ts` | 288 | `StartOptions` 类型、`/api/status` 组装、后台轮询任务组、重启信号只读探测与 CLI 入口 |
+
+> 注：为满足 `test/architecture.test.ts` 与 `test/executor-modules.test.ts` 的直接导入钩子约束，`src/service/main.ts` 保留对 `../executor.ts`（`createExecutor` 仅调用一次）、`./summary.ts`、`./feishu.ts`、`./executor-capabilities.ts`、`./executor-modules.ts`、`./observer-modules.ts`、`./options.ts` 与 `../asset/module.ts` 的直接导入并向下注入。
+
+```mermaid
+flowchart TD
+  Start["startService (目录校验 / logs.sqlite / marketClient)"] --> Oil["1. prepareOil + register oil.locks.release"]
+  Oil --> L205["2. wireL205Arbiter + register l205.close"]
+  L205 --> Opt["3. createOptionsSupervisor + register options.stop"]
+  Opt --> Store["4. openStore + register store.close (runtimeOwned)"]
+  Store --> Obs["5. prepareObserverModules + assembleNativeVenues"]
+  Obs --> Wire["6. wireService (createExecutor + lease) + register executor.close (runtimeOwned)"]
+  Wire --> Alerts["7. createAlertInfra (register flush & close hooks)"]
+  Alerts --> Domains["8. assembleDomainRuntimes (按开关启停并依次 register close/drain)"]
+  Domains --> Manifest["9. buildServiceModuleManifest + assembleExecutorModules"]
+  Manifest --> Run["10. runExecutor (HTTP + background loops)"]
+
+  Oil -. "中途抛错" .-> Rollback["lifecycle.closeAll (mode: rollback)"]
+  L205 -. "中途抛错" .-> Rollback
+  Opt -. "中途抛错" .-> Rollback
+  Store -. "中途抛错" .-> Rollback
+  Wire -. "中途抛错" .-> Rollback
+  Alerts -. "中途抛错" .-> Rollback
+  Domains -. "中途抛错" .-> Rollback
+  Manifest -. "中途抛错" .-> Rollback
+  Rollback --> RbOrder["严格 LIFO 逆序清理全部已登记资源 (含 runtimeOwned) -> closeLogs -> 透传原错误"]
+
+  Run --> Stopping["onStopping: 停服通知 + abort watch/updates + boundModules.beginStop"]
+  Stopping --> Drain["runExecutor 停 HTTP/后台任务并关闭 executor"]
+  Drain --> Stopped["onStopped: 末次告警巡检 -> lifecycle.closeAll (mode: shutdown)"]
+  Stopped --> Ph1["Phase 1 (drain): 并行限时排空监控与在途组件"]
+  Ph1 --> Ph2["Phase 2 (flush): 顺序冲刷飞书告警队列与监控 Outbox"]
+  Ph2 --> Ph3["Phase 3 (close): 严格 LIFO 逆序关闭域库 / L205 / 锁 (跳过 runtimeOwned)"]
+  Ph3 --> Final["closeLogs -> runExecutor 关闭 store"]
+```
+
+### 10.3 `web/src/` 目录重构映射表
+
+- **重构前（`v0.312.0`）**：`web/src/` 根目录共 **319** 个文件 + 8 个已有子目录（`cex-wick`、`exdiv-arb`、`fundingbook`、`mev`、`monitor-perpetual`、`options`、`token-regime`、`varlighter`）。
+- **重构后**：`web/src/` 根目录精简至 **50** 个文件 + **25** 个领域子目录（共迁入 **269** 个文件，总文件数 388 不变）。
+
+| 子目录 | 迁入数 | 目录总文件数 | 领域范围 |
+| --- | --- | --- | --- |
+| `web/src/analytics/` | 3 | 3 | 绩效归因页面、模型与样式 |
+| `web/src/asset/` | 14 | 14 | 资产账本、连接、持仓、修仙境界与报表 |
+| `web/src/cap-yt/` | 7 | 7 | Cap Pendle `YT-stcUSD` 监控页、表单与样式 |
+| `web/src/cex-wick/` | 4 | 9 | CEX 接针主页面、模型、样式与已有页签 |
+| `web/src/chain-arb/` | 5 | 5 | 链上折价套利页面、视图模型与样式 |
+| `web/src/crossex/` | 7 | 7 | CrossEx 跨所全仓 KORU 页面、表单与样式 |
+| `web/src/daily-report/` | 4 | 4 | AI 每日汇报页面、表单与样式 |
+| `web/src/dual-leg/` | 19 | 19 | 原油 / 海力士 / 金油双腿交易页、规则表单与共享组件 |
+| `web/src/exdiv-arb/` | 3 | 10 | 除息套利主页面、表单、样式与已有页签 |
+| `web/src/funding-arb/` | 11 | 11 | 跨所资金费套利监控页面、面板、模型与样式 |
+| `web/src/fundingbook/` | 0（已有） | 4 | 资金费组合（保持原结构） |
+| `web/src/mev/` | 0（已有） | 6 | MEV 套利（保持原结构） |
+| `web/src/monitor/` | 30 | 30 | 行情监控、原油/海力士/金油详情图、告警与历史模型 |
+| `web/src/monitor-perpetual/` | 53 | 62 | 合约价差扫描、图表、模拟盘、执行、退场与告警 |
+| `web/src/native-spread/` | 13 | 13 | 合约价差原生跨所套利页面、账户绑定与规则表单 |
+| `web/src/news/` | 4 | 4 | EQN 快讯与异动行情页签 |
+| `web/src/operations/` | 25 | 25 | 日志、系统状态、主机状态、CrowdSec、在线更新与回滚预检 |
+| `web/src/options/` | 16 | 23 | 期权交易、AI 建议、IV 监控、RFQ 与绩效 |
+| `web/src/overview/` | 5 | 5 | 总览首页、急停弹窗、模型与样式 |
+| `web/src/research/` | 5 | 5 | 历史回放（Replay）与 XYZ 实验台 |
+| `web/src/settings/` | 15 | 15 | 设置页、模块开关、工作台导入、只读令牌、安全审计与飞书告警 |
+| `web/src/shared/` | 18 | 18 | 跨页通用工具（表单、数字格式、时间、分页、历史合并、Step-Up、图表工具） |
+| `web/src/token-regime/` | 4 | 12 | 币种阶段与见顶见底研判主页面、告警面板与已有子面板 |
+| `web/src/var-screener/` | 4 | 4 | Var 标的筛选页面、历史面板与模型 |
+| `web/src/varlighter/` | 0（已有） | 23 | DEX 价差（保持原结构） |
+
+根目录保留的 50 个文件分为三组：
+- **Apyx 域零冲突保留（25 个）**：`Apyx*.tsx`、`apyx-*.ts`、`apyx-*.tsx`、`apyx.css`（未移动、未编辑）。
+- **被 Apyx 或 Apyx 测试直接引用的基础模块（14 个）**：`api.ts`、`AppDialog.tsx`、`DomainTradeRecovery.tsx`、`domain-trade-requests.ts`、`eth-browser-wallet.ts`、`labels.ts`、`LazyBoundary.tsx`、`live-resource.ts`、`page-transport.ts`、`route-parse.ts`、`StateViews.tsx`、`svg-plot.tsx`、`svg-plot-geometry.ts`、`use-live-resource.ts`。
+- **根壳层、入口与全局样式（11 个）**：`main.tsx`、`App.tsx`、`TerminalShell.tsx`、`route.ts`、`workspace-nav.ts`、`native-pair-route.ts`、`styles.css`、`tokens.css`、`shell.css`、`topbar-status.css`、`aster.css`。
+
+前端构建与硬约束验证结果：
+- `web/dist/assets` 文件数：**193**（上限 256）
+- `index-*.css`：**44.60 kB / gzip 8.70 kB**（相对 `v0.312.0` 零增长）
+- 首屏核心资源 gzip（`index.js` 34.00 + `vendor-react.js` 59.59 + `vendor-icons.js` 7.93 + `index.css` 8.70）：**110.22 kB**（上限 170 kB；叠加 `OverviewPage` 共 116.86 kB）
+
+### 10.4 遗留 `as unknown as` 消除记录
+
+本次共消除 **9 处**（5 个文件全部清零），`scripts/lint-ts.mjs` 的 `AS_UNKNOWN_AS_BASELINE` 精确收紧 **114 → 105**（仅移除下表 5 条，未改动任何其他切片条目）：
+
+| 文件 | 原基线 | 现值 | 改造方式 |
+| --- | --- | --- | --- |
+| `src/service/main.ts` | 3 | 0 | 在 `alerts-assembly.ts`、`native-accounts-assembly.ts` 与 `module-switch.ts` 中使用具名强类型（`ModuleStateSource`、类型化 SQL 行与存储凭据） |
+| `web/src/eth-browser-wallet.ts` | 2 | 0 | 用 `Reflect.get(globalThis, 'ethereum')` + 运行时对象与方法守卫替代双重强转 |
+| `web/src/operations/rollback-preview-form.ts` | 2 | 0 | 按字段显式构造强类型 `RollbackPreviewResponse` 返回对象 |
+| `web/src/dual-leg/trading-shared.tsx` | 1 | 0 | 用 `const patch: Partial<F> = {}; patch[key] = value;` 替代键索引强转 |
+| `web/src/operations/update-view.ts` | 1 | 0 | 在 `parseUpdateView` 中执行结构校验并显式构造 `UpdateView`（保持与全部现有单测和浏览器最小 mock 兼容） |

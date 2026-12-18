@@ -41,7 +41,7 @@ import {
   switchBody,
   switchConfirm,
   type AlertSettingsView as PageView,
-} from '../web/src/feishu-alerts-form.ts';
+} from '../web/src/settings/feishu-alerts-form.ts';
 
 const ALL = new Set(Object.keys(ALERT_GROUPS) as AlertGroup[]);
 /** The ASTER pair categories before docs/pair-removal.md; notify.sqlite may still hold their switches. */

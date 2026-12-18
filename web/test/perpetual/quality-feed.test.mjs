@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-quality-feed.test.mjs (commit c84ba27). Changes: import paths only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { qualityRequestKey, startPerpetualQualityFeed } from '../../src/perpetual-quality-feed.ts';
+import { qualityRequestKey, startPerpetualQualityFeed } from '../../src/monitor-perpetual/perpetual-quality-feed.ts';
 
 const pair = (base = 'BTC', short = 'b') => ({ base, longKey: `a:${base}`, shortKey: `${short}:${base}` });
 const report = generatedAt => ({ schemaVersion: 1, generatedAt, sampleIntervalMs: 60000, priceWindowMs: 3600000, fundingWindowMs: 86400000, pairs: {}, assets: {}, assetErrors: {}, positioning: {}, positioningErrors: {} });

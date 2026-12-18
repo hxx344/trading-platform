@@ -3,7 +3,7 @@ import type { Dispatch, SetStateAction } from 'react';
 import type { ExDivEventRowView } from '../../../src/exdiv-arb/types.ts';
 import {
   type AutoRuleDraft, formatBp, formatCutoffUtc8, formatFundingNet, formatUsd, PATH_LABELS,
-} from '../exdiv-arb-form.ts';
+} from './exdiv-arb-form.ts';
 import { Callout } from '../StateViews.tsx';
 import { useCoarseNow } from '../use-live-resource.ts';
 import { dividendLabel, DividendWindow, type LocalExDivPreview, yieldLabel } from './shared.tsx';

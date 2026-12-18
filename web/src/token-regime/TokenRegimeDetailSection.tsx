@@ -19,7 +19,7 @@ import {
   REGIME_PHASE_META,
   type AddressTagDraft,
   type UnlockEventDraft,
-} from '../token-regime-form.ts';
+} from './token-regime-form.ts';
 import { signTone, type NoticeState } from './shared.ts';
 import { TokenRegimeOnchainCard } from './TokenRegimeOnchainCard.tsx';
 import { TokenRegimeTriplePlot } from './TokenRegimeTriplePlot.tsx';

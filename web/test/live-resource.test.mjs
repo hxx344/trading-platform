@@ -226,7 +226,7 @@ test('live-resource：读取失败后因隐藏暂停时保留错误，读成功�
 });
 
 test('live-resource 与系统更新的后台读取条件串联：连续读不到满 10 分钟后停读，不因暂停状态反复重开', async () => {
-  const { readsInBackground, BACKGROUND_SILENCE_MS } = await import('../src/update-view.ts');
+  const { readsInBackground, BACKGROUND_SILENCE_MS } = await import('../src/operations/update-view.ts');
   const fake = fakeEnvironment();
   const store = createResourceStore(fake.env);
   let reads = 0, down = true;
@@ -559,15 +559,15 @@ test('页面层 memo 与红线边界：只对非交易台包 memo，实盘/持�
   for (const desk of ['OilPage', 'HynixPage', 'GoldOilPage', 'NativeSpreadPage', 'OptionsPage', 'MonitorPage', 'AssetPage', 'ChainArbPage']) {
     assert.doesNotMatch(app, new RegExp(`memo\\([^)]*${desk}`), `交易台/实时页 ${desk} 严禁裸加 memo`);
   }
-  const ap = readFileSync(join(srcDir, 'AssetPositions.tsx'), 'utf8');
+  const ap = readFileSync(join(srcDir, 'asset/AssetPositions.tsx'), 'utf8');
   assert.equal(/\bretain\b/.test(ap), false, '实盘持仓页严禁启用 retain');
   assert.equal(/\bDate\.now\(\)/.test(ap), false, 'AssetPositions 不得在渲染期调 Date.now()');
-  const rt = readFileSync(join(srcDir, 'ReadTokenSettings.tsx'), 'utf8');
+  const rt = readFileSync(join(srcDir, 'settings/ReadTokenSettings.tsx'), 'utf8');
   assert.equal(/\bDate\.now\(\)/.test(rt), false, 'ReadTokenSettings 不得在渲染期调 Date.now()');
-  const nd = readFileSync(join(srcDir, 'NativeSpreadDetails.tsx'), 'utf8');
+  const nd = readFileSync(join(srcDir, 'native-spread/NativeSpreadDetails.tsx'), 'utf8');
   assert.equal(/\bretain\b/.test(nd), false, '双边盘口详情严禁启用 retain');
   assert.match(nd, /export const NativeSpreadDetails = memo\(/);
-  const iv = readFileSync(join(srcDir, 'OptionsIv.tsx'), 'utf8');
+  const iv = readFileSync(join(srcDir, 'options/OptionsIv.tsx'), 'utf8');
   assert.match(iv, /useLiveResource<IvAlertsView>\(IV_ALERTS_PATH,\s*\{[^}]*\}\)/);
   assert.doesNotMatch(iv, /IV_ALERTS_PATH[^}]*retain/);
 });

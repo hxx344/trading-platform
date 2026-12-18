@@ -1,7 +1,7 @@
 // The import panel's choices as the page request and the question before it (web/src/import-form.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { alertsAvailable, assetAvailable, confirmText, defaultAssetOwner, importBody, monitorAvailable, restarts, variationalAvailable, type AssetItem, type ImportChoices, type MonitorAlertsItem, type MonitorItem } from '../web/src/import-form.ts';
+import { alertsAvailable, assetAvailable, confirmText, defaultAssetOwner, importBody, monitorAvailable, restarts, variationalAvailable, type AssetItem, type ImportChoices, type MonitorAlertsItem, type MonitorItem } from '../web/src/settings/import-form.ts';
 import { parseImportBody } from '../src/service/import-handoff.ts';
 
 const NONE: ImportChoices = { oil: [], options: null, monitor: false, monitorAlerts: null, monitorVariational: null, assetOwner: null };
@@ -88,10 +88,10 @@ test('导入面板：Var token 须随行情监控一起发，只导入 token 时
   assert.equal(confirmText(recordsOnly, false), '导入 持仓记录？工作台的 3 条持仓记录写入待载入文件，行情监控下一次检查时载入（合约价差采集关闭时在下次开启时），本服务已有的记录保留。配置不变，不重启服务。');
   assert.match(confirmText({ ...recordsOnly, monitorVariational: { replaces: false } }, false), /^导入 Var token 与 持仓记录？工作台的 Var token 写入本服务[^]*工作台的 3 条持仓记录写入待载入文件/);
   assert.match(confirmText({ ...recordsOnly, monitor: true }, false), /^导入 行情监控 与 持仓记录 并重启本服务？[^]*工作台的 3 条持仓记录写入待载入文件，服务启动时载入，本服务已有的记录保留。/);
-  const paperBound: import('../web/src/import-form.ts').MonitorPaperItem = {} as import('../src/service/import-monitor-paper.ts').MonitorPaperItem;
+  const paperBound: import('../web/src/settings/import-form.ts').MonitorPaperItem = {} as import('../src/service/import-monitor-paper.ts').MonitorPaperItem;
   void paperBound;
   // The page's copy of the helper's item stays the same shape.
-  const bound: import('../web/src/import-form.ts').MonitorVariationalItem = {} as import('../src/service/import-monitor-variational.ts').MonitorVariationalItem;
+  const bound: import('../web/src/settings/import-form.ts').MonitorVariationalItem = {} as import('../src/service/import-monitor-variational.ts').MonitorVariationalItem;
   void bound;
   assert.match(confirmText({ ...tokenOnly, monitor: true }, false), /^导入 行情监控 与 Var token 并重启本服务？/);
   assert.throws(() => parseImportBody({ action: 'import', monitorVariational: true }), /须和 monitor 一起使用/);

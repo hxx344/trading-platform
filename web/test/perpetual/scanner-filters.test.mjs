@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-scanner-filters.test.mjs (commit c84ba27). Changes: import paths only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SCANNER_RANGE_IDS, defaultScannerRangeInputs, parseScannerRangeInputs, compileScannerRanges, evaluateScannerRanges, scannerHistoryPairKey } from "../../src/perpetual-scanner-filters.ts";
+import { SCANNER_RANGE_IDS, defaultScannerRangeInputs, parseScannerRangeInputs, compileScannerRanges, evaluateScannerRanges, scannerHistoryPairKey } from "../../src/monitor-perpetual/perpetual-scanner-filters.ts";
 import { PERPETUAL_MARKET_METRICS_STALE_MS } from "../../../src/vendor/perpetual-market-metrics.ts";
 import { PERPETUAL_FUNDING_STALE_MS } from "../../../src/vendor/perpetual-funding-history.ts";
 

@@ -15,7 +15,7 @@ import { TRADE_REQUEST_STATUS_PATH, tradeRequestIdForDomain, tradeRequestWritePa
 import { bindAccounts, chaseIntent, createHarness, openIntent, settle } from './harness.ts';
 import { closeServer, listenServer, loginCookie, withAuthServer } from './helpers/http-server.ts';
 import { writeTradeRequest } from '../web/src/api.ts';
-import { createTradeRequestTracker } from '../web/src/trade-request-client.ts';
+import { createTradeRequestTracker } from '../web/src/shared/trade-request-client.ts';
 
 const TOKEN = 'http-access-token-0001';
 const SESSION = 'http-session-value-0001';

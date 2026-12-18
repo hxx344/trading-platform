@@ -3,8 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseIntent, parsePairIntent } from '../src/contracts.ts';
-import { DEFAULT_FORM, describeIntent, formToIntent, hedgeVenueFor, jobActions, type OilForm } from '../web/src/oil-form.ts';
-import { operationStatus } from '../web/src/oil-types.ts';
+import { DEFAULT_FORM, describeIntent, formToIntent, hedgeVenueFor, jobActions, type OilForm } from '../web/src/dual-leg/oil-form.ts';
+import { operationStatus } from '../web/src/dual-leg/oil-types.ts';
 
 const build = (patch: Partial<OilForm>) => {
   const result = formToIntent({ ...DEFAULT_FORM, barrels: '10', ...patch });
@@ -141,7 +141,7 @@ test('原油下单表单：对冲腿本地追价（Binance、OKX）带追价时�
   assert.match(error({ hedgeOrderType: 'local-chase', hedgeChaseSeconds: '0' }) ?? '', /1–600 秒/);
   assert.match(error({ hedgeOrderType: 'local-chase', hedgeChaseSeconds: '601' }) ?? '', /1–600 秒/);
   assert.equal(error({ hedgeOrderType: 'market', hedgeChaseSeconds: '' }), null, '市价对冲不看时限字段');
-  const { fourLegFormToIntent } = await import('../web/src/oil-form.ts');
+  const { fourLegFormToIntent } = await import('../web/src/dual-leg/oil-form.ts');
   const four = fourLegFormToIntent({ ...DEFAULT_FORM, barrels: '10', preset: 'four-leg', venue: 'binance', hedgeVenue: 'okx', fourSpread: 'long', hedgeOrderType: 'local-chase' });
   assert.ok('intent' in four);
   assert.deepEqual(four.intent.legs.map(leg => leg.orderType), ['market', 'market', 'market', 'market']);
@@ -157,7 +157,7 @@ test('对冲追价时限边界：1、600 秒经执行器校验得 1000、600000 
 });
 
 test('交易所变化后不支持的下单方式回到市价（原油页账户变化与选择交易所共用 allowedOrderTypes）', async () => {
-  const { allowedOrderTypes } = await import('../web/src/oil-form.ts');
+  const { allowedOrderTypes } = await import('../web/src/dual-leg/oil-form.ts');
   const chasing = { ...DEFAULT_FORM, preset: 'cross-exchange' as const, venue: 'binance' as const, hedgeVenue: 'okx' as const, leadOrderType: 'local-chase' as const, hedgeOrderType: 'local-chase' as const };
   assert.deepEqual(allowedOrderTypes(chasing), chasing, '支持的组合原样保留');
   const moved = allowedOrderTypes({ ...chasing, hedgeVenue: 'bybit' });
@@ -168,7 +168,7 @@ test('交易所变化后不支持的下单方式回到市价（原油页账户�
 });
 
 test('海力士下单表单：对冲腿本地追价通过执行器校验；Bybit 对冲腿报错；四腿对冲腿仍为市价', async () => {
-  const { DEFAULT_HYNIX_FORM, hynixFormToIntent, hynixFourLegFormToIntent, draftHynixFourLegs } = await import('../web/src/hynix-form.ts');
+  const { DEFAULT_HYNIX_FORM, hynixFormToIntent, hynixFourLegFormToIntent, draftHynixFourLegs } = await import('../web/src/dual-leg/hynix-form.ts');
   const base = { ...DEFAULT_HYNIX_FORM, notional: '200', hedgeOrderType: 'local-chase' as const, hedgeChaseSeconds: '20' };
   const same = hynixFormToIntent(base);
   assert.ok('intent' in same, 'error' in same ? same.error : '');
@@ -184,8 +184,8 @@ test('海力士下单表单：对冲腿本地追价通过执行器校验；Bybit
 });
 
 test('Variational 表单边界：两腿与海力士四腿拒绝 Variational；原油四腿只给 Variational 市价且切换自动归位', async () => {
-  const { allowedOrderTypes, DEFAULT_FORM, formToIntent, fourLegFormToIntent, LEAD_TYPES, HEDGE_TYPES } = await import('../web/src/oil-form.ts');
-  const { DEFAULT_HYNIX_FORM, hynixFormToIntent, hynixFourLegFormToIntent } = await import('../web/src/hynix-form.ts');
+  const { allowedOrderTypes, DEFAULT_FORM, formToIntent, fourLegFormToIntent, LEAD_TYPES, HEDGE_TYPES } = await import('../web/src/dual-leg/oil-form.ts');
+  const { DEFAULT_HYNIX_FORM, hynixFormToIntent, hynixFourLegFormToIntent } = await import('../web/src/dual-leg/hynix-form.ts');
   assert.deepEqual(LEAD_TYPES.variational, [['market', '市价']]);
   assert.deepEqual(HEDGE_TYPES.variational, [['market', '市价']]);
 

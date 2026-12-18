@@ -10,7 +10,7 @@ import {
   capYtHedgePlanInputFromSnapshot,
   capYtTimeScaledMultiple,
   parseHedgePlanDrafts,
-} from '../src/cap-yt-hedge-plan.ts';
+} from '../src/cap-yt/cap-yt-hedge-plan.ts';
 
 const BASE = {
   accruedCap: 117_000,

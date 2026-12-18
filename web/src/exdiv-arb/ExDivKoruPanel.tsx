@@ -4,7 +4,7 @@ import {
   formatBpAsPct, formatBpOptional, formatIntegerShares, formatKoruCloseStatus,
   formatKoruFreshness, formatKoruFundingSummary, formatKoruRebalanceSummary,
   formatSignedPct, formatUsd4, koruRebalanceOutcomeLabel, type KoruRebalanceConfigDraft,
-} from '../exdiv-arb-form.ts';
+} from './exdiv-arb-form.ts';
 import { Callout } from '../StateViews.tsx';
 import { useCoarseNow } from '../use-live-resource.ts';
 import type { LocalRebalancePreview } from './shared.tsx';

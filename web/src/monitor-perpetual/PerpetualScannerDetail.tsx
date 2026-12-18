@@ -3,12 +3,12 @@ import type { KeyboardEvent, ReactNode } from 'react';
 import type { PerpetualFundingLeg } from '../../../src/vendor/perpetual-funding-history.ts';
 import type { CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import type { PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
-import type { NativeSpreadImportOptions } from '../NativeSpreadImportButton.tsx';
-import { NativeSpreadImportButton } from '../NativeSpreadImportButton.tsx';
-import type { estimatePerpetualHoldingScenario } from '../perpetual-opportunity.ts';
-import { scannerPercent } from '../perpetual-scanner-parts.tsx';
-import type { VarPairMeta } from '../perpetual-variational.ts';
-import { formatPayback } from '../var-screener.ts';
+import type { NativeSpreadImportOptions } from '../native-spread/NativeSpreadImportButton.tsx';
+import { NativeSpreadImportButton } from '../native-spread/NativeSpreadImportButton.tsx';
+import type { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
+import { scannerPercent } from './perpetual-scanner-parts.tsx';
+import type { VarPairMeta } from './perpetual-variational.ts';
+import { formatPayback } from '../var-screener/var-screener.ts';
 import { DelistingNotice, FundingHistory, percent, stamp, type DetailTab, type ScannerRowCapital, type ScannerRowRoc } from './PerpetualShared.tsx';
 
 type HoldingScenario = ReturnType<typeof estimatePerpetualHoldingScenario>;

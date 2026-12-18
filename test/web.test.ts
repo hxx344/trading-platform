@@ -12,7 +12,7 @@ import { registerModuleHttp } from '../src/service/module-routes.ts';
 import { UUID } from '../src/contracts.ts';
 import { APP_HEADERS, PAGE_HEADERS } from '../src/http-public.ts';
 import { WEB_DIST, checkIndexHtml, loadWebApp } from '../src/web-assets.ts';
-import { RequestIds, newRequestId } from '../web/src/request-ids.ts';
+import { RequestIds, newRequestId } from '../web/src/shared/request-ids.ts';
 import { ApiError, api } from '../web/src/api.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
@@ -261,7 +261,7 @@ test('页面地址：#/overview、#/status 与 #/settings 分别打开总览驾�
 });
 
 test('历史列表合并：滑出最新页的记录保留；加载过更早页后最新页与已显示的没有交集且后面还有记录时，从最新页重新开始', async () => {
-  const { emptyHistory, mergeLive, mergeOlder } = await import('../web/src/history-merge.ts');
+  const { emptyHistory, mergeLive, mergeOlder } = await import('../web/src/shared/history-merge.ts');
   type R = { id: string; v?: number };
   const ids = (view: { rows: Map<string, R> }) => [...view.rows.keys()].sort();
   let view = mergeLive(emptyHistory<R>(), { items: [{ id: 'e' }, { id: 'd' }], next: 'c1' });
@@ -307,28 +307,38 @@ const builtAssetImports = (assetText: string): string[] => {
 };
 
 test('分包与公共提取：trading-shared 不含样式与原油专属代码，双腿页面解除对 OilPage 强依赖且各懒加载入口只保留类型/动态引用', () => {
-  const shared = readWebSrc('trading-shared.tsx');
+  const shared = readWebSrc('dual-leg/trading-shared.tsx');
   assert.doesNotMatch(shared, /\.css['"]/, 'trading-shared.tsx 不应直接引入 CSS');
   for (const oilOnly of ['OIL_STATE_PATH', 'OIL_POSITIONS', 'BZUSDT', 'CLUSDT']) {
     assert.ok(!shared.includes(oilOnly), `trading-shared.tsx 不应包含原油专属标识：${oilOnly}`);
   }
 
-  for (const file of ['OilPage.tsx', 'HynixPage.tsx', 'GoldOilPage.tsx', 'NativeSpreadPage.tsx']) {
-    assert.ok(staticModuleImports(readWebSrc(file)).includes('./trading.css'), `${file} 须显式引入 trading.css`);
+  for (const [file, cssSpec] of [
+    ['dual-leg/OilPage.tsx', './trading.css'],
+    ['dual-leg/HynixPage.tsx', './trading.css'],
+    ['dual-leg/GoldOilPage.tsx', './trading.css'],
+    ['native-spread/NativeSpreadPage.tsx', '../dual-leg/trading.css'],
+  ] as const) {
+    assert.ok(staticModuleImports(readWebSrc(file)).includes(cssSpec), `${file} 须显式引入 trading.css`);
   }
-  for (const file of ['HynixPage.tsx', 'HynixBalance.tsx', 'GoldOilPage.tsx', 'NativeSpreadPage.tsx']) {
+  for (const [file, oilSpec] of [
+    ['dual-leg/HynixPage.tsx', './OilPage.tsx'],
+    ['dual-leg/HynixBalance.tsx', './OilPage.tsx'],
+    ['dual-leg/GoldOilPage.tsx', './OilPage.tsx'],
+    ['native-spread/NativeSpreadPage.tsx', '../dual-leg/OilPage.tsx'],
+  ] as const) {
     const imports = staticModuleImports(readWebSrc(file));
-    assert.ok(!imports.includes('./OilPage.tsx'), `${file} 不得静态依赖 OilPage.tsx`);
+    assert.ok(!imports.includes(oilSpec), `${file} 不得静态依赖 OilPage.tsx`);
   }
 
   const cases: { file: string; forbiddenStatic: string[]; requiredDynamic: string[] }[] = [
-    { file: 'OilPage.tsx', forbiddenStatic: ['./OilRules.tsx', './OilPnl.tsx'], requiredDynamic: ['./OilRules.tsx', './OilPnl.tsx'] },
-    { file: 'HynixPage.tsx', forbiddenStatic: ['./OilPage.tsx', './OilRules.tsx'], requiredDynamic: ['./OilRules.tsx'] },
-    { file: 'NativeSpreadPage.tsx', forbiddenStatic: ['./OilPage.tsx', './MonitorVariationalSession.tsx', './NativeVenueAccount.tsx', './NativeHyperliquidAccount.tsx'], requiredDynamic: [] },
-    { file: 'NativeAccountsPage.tsx', forbiddenStatic: ['./OilPage.tsx', './MonitorVariationalSession.tsx', './NativeVenueAccount.tsx', './NativeHyperliquidAccount.tsx'], requiredDynamic: ['./MonitorVariationalSession.tsx', './NativeVenueAccount.tsx', './NativeHyperliquidAccount.tsx'] },
-    { file: 'OptionsPage.tsx', forbiddenStatic: ['./OptionsPerformance.tsx', './OptionsRfq.tsx', './OptionsIv.tsx'], requiredDynamic: ['./OptionsPerformance.tsx', './OptionsRfq.tsx', './OptionsIv.tsx'] },
-    { file: 'MonitorPerpetual.tsx', forbiddenStatic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualPreferencesTransfer.tsx'], requiredDynamic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualPreferencesTransfer.tsx'] },
-    { file: 'AssetPage.tsx', forbiddenStatic: ['./AssetConnections.tsx', './AssetImport.tsx'], requiredDynamic: ['./AssetConnections.tsx', './AssetImport.tsx'] },
+    { file: 'dual-leg/OilPage.tsx', forbiddenStatic: ['./OilRules.tsx', './OilPnl.tsx'], requiredDynamic: ['./OilRules.tsx', './OilPnl.tsx'] },
+    { file: 'dual-leg/HynixPage.tsx', forbiddenStatic: ['./OilPage.tsx', './OilRules.tsx'], requiredDynamic: ['./OilRules.tsx'] },
+    { file: 'native-spread/NativeSpreadPage.tsx', forbiddenStatic: ['../dual-leg/OilPage.tsx', '../monitor/MonitorVariationalSession.tsx', './NativeVenueAccount.tsx', './NativeHyperliquidAccount.tsx'], requiredDynamic: [] },
+    { file: 'native-spread/NativeAccountsPage.tsx', forbiddenStatic: ['../dual-leg/OilPage.tsx', '../monitor/MonitorVariationalSession.tsx', './NativeVenueAccount.tsx', './NativeHyperliquidAccount.tsx'], requiredDynamic: ['../monitor/MonitorVariationalSession.tsx', './NativeVenueAccount.tsx', './NativeHyperliquidAccount.tsx'] },
+    { file: 'options/OptionsPage.tsx', forbiddenStatic: ['./OptionsPerformance.tsx', './OptionsRfq.tsx', './OptionsIv.tsx'], requiredDynamic: ['./OptionsPerformance.tsx', './OptionsRfq.tsx', './OptionsIv.tsx'] },
+    { file: 'monitor-perpetual/MonitorPerpetual.tsx', forbiddenStatic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualPreferencesTransfer.tsx'], requiredDynamic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualPreferencesTransfer.tsx'] },
+    { file: 'asset/AssetPage.tsx', forbiddenStatic: ['./AssetConnections.tsx', './AssetImport.tsx'], requiredDynamic: ['./AssetConnections.tsx', './AssetImport.tsx'] },
   ];
 
   for (const item of cases) {
@@ -345,11 +355,11 @@ test('分包与公共提取：trading-shared 不含样式与原油专属代码�
     }
   }
 
-  const optionsSrc = readWebSrc('OptionsPage.tsx');
+  const optionsSrc = readWebSrc('options/OptionsPage.tsx');
   assert.match(optionsSrc, /OptionsPerformance\.tsx[^\r\n]*memo\(m\.PerformancePane\)/);
   assert.match(optionsSrc, /OptionsIv\.tsx[^\r\n]*memo\(m\.IvPane\)/);
   assert.doesNotMatch(optionsSrc, /OptionsRfq\.tsx[^\r\n]*memo\(/, 'OptionsRfq 含 2 秒/过期时间渲染，不应套 memo');
-  const perpSrc = readWebSrc('MonitorPerpetual.tsx');
+  const perpSrc = readWebSrc('monitor-perpetual/MonitorPerpetual.tsx');
   assert.ok(perpSrc.includes('toolsVisited'), 'MonitorPerpetual 折叠工具区须按 toolsVisited 延后挂载');
 });
 

@@ -3,9 +3,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { calculateIndicators } from '../src/vendor/indicators.mjs';
-import { OIL_SPREAD_CHART, OIL_WARMUP_DAYS } from '../web/src/monitor-oil.ts';
-import { HYNIX_SPREAD_CHART, HYNIX_WARMUP_DAYS } from '../web/src/monitor-hynix.ts';
-import { ANTHROPIC_WARMUP_DAYS, anthropicChartConfig, rangeGaps, savedToggles, selectRange } from '../web/src/monitor-history.ts';
+import { OIL_SPREAD_CHART, OIL_WARMUP_DAYS } from '../web/src/monitor/monitor-oil.ts';
+import { HYNIX_SPREAD_CHART, HYNIX_WARMUP_DAYS } from '../web/src/monitor/monitor-hynix.ts';
+import { ANTHROPIC_WARMUP_DAYS, anthropicChartConfig, rangeGaps, savedToggles, selectRange } from '../web/src/monitor/monitor-history.ts';
 
 const HOUR = 3_600_000, START = Date.parse('2026-09-01T00:00:00Z');
 const series = (values: number[], step = HOUR) => values.map((value, i) => ({ time: START + i * step, adr: 100 + value, ordinary: 1000, equivalent: 100, spread: value * 2, premium: value }));

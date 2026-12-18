@@ -20,7 +20,7 @@ import { createExecutorServer } from './executor-http-fixture.ts';
 import { EXCHANGES, createSubscriptions, discoverMarkets } from '../src/vendor/perpetual-exchanges.mjs';
 import { MAX_CATALOG_BYTES } from '../src/vendor/perpetual-collection-policy.mjs';
 import { createPerpetualChangedPatch, perpetualPriceIdentity, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
-import { disabledNotice } from '../web/src/monitor-control.ts';
+import { disabledNotice } from '../web/src/monitor/monitor-control.ts';
 import { createHarness } from './harness.ts';
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));

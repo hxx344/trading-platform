@@ -1,7 +1,7 @@
 import { tradeRequestOriginalWritePath, tradeRequestWritePath } from '../../src/trade-request.ts';
 import { isDisplayRead, READ_CACHE } from '../../src/read-view.ts';
-import { notifyReadSessionExpired } from './read-cache-events.ts';
-import { invalidateMutationReads, invalidateReadViews, readDisplayView } from './read-view-client.ts';
+import { notifyReadSessionExpired } from './shared/read-cache-events.ts';
+import { invalidateMutationReads, invalidateReadViews, readDisplayView } from './shared/read-view-client.ts';
 import {
   clearStepUpToken,
   clearStepUpTokenIfMatches,
@@ -10,7 +10,7 @@ import {
   methodSatisfies,
   parseStepUpChallenge,
   requestStepUp,
-} from './step-up-client.ts';
+} from './shared/step-up-client.ts';
 
 // Requests to this service. Every write carries the x-pa-executor header the server requires, besides the session cookie;
 // ApiError carries any HTTP status and error body. Numbered writes look up ambiguous results using the original number.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
-import { BACKGROUND_SILENCE_MS } from '../src/update-view.ts';
+import { BACKGROUND_SILENCE_MS } from '../src/operations/update-view.ts';
 import { freeze, hidden, json, launchBrowser, openPage, serve, visibleText } from './fixture.mjs';
 import { openStrictServer } from './strict-server.mjs';
 

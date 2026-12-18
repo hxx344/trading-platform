@@ -18,7 +18,7 @@ import {
   fmtDateTime,
   transferFlowBadge,
   type AddressTagDraft,
-} from '../token-regime-form.ts';
+} from './token-regime-form.ts';
 import type { NoticeState } from './shared.ts';
 
 interface Props {

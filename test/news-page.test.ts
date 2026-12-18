@@ -1,7 +1,7 @@
 // 快讯页与异动行情页签的数据层（web/src/news.ts，docs/news.md）：应答校验、筛选、频道归属、时间与连接文案，以及路由与侧栏登记。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { channelName, connectionText, inChannel, matchesQuery, movesProblem, newsTime, parseFlash, parseMoves, restProblem, type NewsItem } from '../web/src/news.ts';
+import { channelName, connectionText, inChannel, matchesQuery, movesProblem, newsTime, parseFlash, parseMoves, restProblem, type NewsItem } from '../web/src/news/news.ts';
 import { parseRoute } from '../web/src/route-parse.ts';
 import { breadcrumbOf, workspaceGroups } from '../web/src/workspace-nav.ts';
 

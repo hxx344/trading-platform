@@ -252,9 +252,14 @@ interface StorageLike {
   removeItem(key: string): void;
 }
 
+function isBrowserWindowLike(value: unknown): value is BrowserWindowLike {
+  return typeof value === 'object' && value !== null && 'addEventListener' in value
+    && typeof (value as { addEventListener?: unknown }).addEventListener === 'function';
+}
+
 function browserWindow(): BrowserWindowLike | null {
-  const w = (globalThis as unknown as { window?: BrowserWindowLike }).window;
-  return w && typeof w.addEventListener === 'function' ? w : null;
+  const w: unknown = 'window' in globalThis ? Reflect.get(globalThis, 'window') : undefined;
+  return isBrowserWindowLike(w) ? w : null;
 }
 
 /** 订阅发现浏览器钱包（EIP-6963 优先 + window.ethereum 兜底），卸载时返回清理函数。 */
@@ -670,10 +675,15 @@ export async function waitForBrowserTxReceipt(
   throw new Error('等待主网上链确认超时（超过 3 分钟），交易可能仍在打包，请稍后点击刷新或在 Etherscan 查看');
 }
 
+function isStorageLike(value: unknown): value is StorageLike {
+  return typeof value === 'object' && value !== null && 'getItem' in value
+    && typeof (value as { getItem?: unknown }).getItem === 'function';
+}
+
 function browserSessionStorage(): StorageLike | null {
   try {
-    const s = (globalThis as unknown as { sessionStorage?: StorageLike }).sessionStorage;
-    return s && typeof s.getItem === 'function' ? s : null;
+    const s: unknown = 'sessionStorage' in globalThis ? Reflect.get(globalThis, 'sessionStorage') : undefined;
+    return isStorageLike(s) ? s : null;
   } catch {
     return null;
   }

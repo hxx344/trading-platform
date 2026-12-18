@@ -1,0 +1,497 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Download, GitBranch, Search, X } from 'lucide-react';
+import { More } from '../shared/HistoryMore.tsx';
+import { StatePanel, TableEmpty } from '../StateViews.tsx';
+import { stamp } from '../labels.ts';
+import { isUnreadable, usePagedHistory, type HistoryRow } from '../shared/paged-history.ts';
+import {
+  LOG_EXPORT_MAX_BYTES,
+  LOG_EXPORT_MAX_ROWS,
+  LOG_SOURCE_LABELS,
+  LOG_SOURCE_OPTIONS,
+  LOG_WINDOW_PRESETS,
+  buildLogsUrl,
+  buildTraceTimeline,
+  formatOffsetMs,
+  matchesLogCriteria,
+  mergeCsvExportText,
+  mergeJsonExportText,
+  mergeLogRows,
+  mergeLogSources,
+  parseLocalDateTimeMs,
+  toControlLogLines,
+  windowSpanMs,
+  type ControlFetchState,
+  type ControlLogsResponse,
+  type LogFilter,
+  type LogSourceFilter,
+  type LogWindowPreset,
+} from './logs-query-model.ts';
+import type { LogHistoryPage, LogLine, LogSource, LogSourceStatus } from '../shared/types.ts';
+import './logs-page.css';
+
+// Cross-process service logs & trace stitching (executor, market, dex, control, mev-worker), read from /api/logs
+// plus session-authenticated /api/logs/control (smoothly downgraded when running without a split control plane).
+
+const PAGE = 100;
+const EXPORT_LIMIT = LOG_EXPORT_MAX_ROWS;
+const CONTROL_LOG_LIMIT = 300;
+const REFRESH_MS = 5_000;
+const FILTERS: readonly [LogFilter, string][] = [['all', '全部'], ['problems', '告警与问题']];
+const LEVEL: Record<LogLine['level'], { text: string; className: string }> = {
+  alert: { text: '告警', className: 'amber' },
+  problem: { text: '问题', className: 'err' },
+  info: { text: '信息', className: 'muted' },
+};
+const SOURCE_STATE_TEXT: Record<LogSourceStatus['state'], string> = {
+  local: '本地直采',
+  ok: '已连通',
+  unsupported: '旧版降级',
+  unavailable: '暂不可达',
+  unconfigured: '未启用',
+};
+
+const lineAt = (row: HistoryRow<LogLine>) => (isUnreadable(row) ? 0 : row.at);
+
+function triggerDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1_000);
+}
+
+export function LogsPage({ onExpired }: { onExpired: () => void }) {
+  const [filter, setFilter] = useState<LogFilter>('all');
+  const [source, setSource] = useState<LogSourceFilter>('all');
+  const [preset, setPreset] = useState<LogWindowPreset>('all');
+  const [presetAnchorMs, setPresetAnchorMs] = useState<number>(() => Date.now());
+  const [fromInput, setFromInput] = useState('');
+  const [toInput, setToInput] = useState('');
+  const [queryInput, setQueryInput] = useState('');
+  const [appliedQuery, setAppliedQuery] = useState('');
+  const [traceInput, setTraceInput] = useState('');
+  const [appliedTraceId, setAppliedTraceId] = useState('');
+  const [timeError, setTimeError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [controlState, setControlState] = useState<ControlFetchState>({ status: 'idle', items: [] });
+  const exportLock = useRef(false);
+
+  // Pull recent control-plane logs over the same authenticated browser session (split deployment returns available: true;
+  // standalone executor returns available: false; older builds return 404 and smoothly downgrade).
+  useEffect(() => {
+    let active = true;
+    let controller: AbortController | null = null;
+    const pull = async () => {
+      controller?.abort();
+      const next = new AbortController();
+      controller = next;
+      try {
+        const res = await fetch(`/api/logs/control?limit=${CONTROL_LOG_LIMIT}`, {
+          credentials: 'same-origin',
+          signal: next.signal,
+        });
+        if (!active || next.signal.aborted) return;
+        if (res.status === 401) {
+          onExpired();
+          return;
+        }
+        if (res.status === 404) {
+          setControlState({ status: 'unsupported', items: [] });
+          return;
+        }
+        if (!res.ok) {
+          setControlState(prev => ({
+            status: 'unavailable',
+            items: prev.items,
+            error: `HTTP ${res.status}`,
+            lastSyncAt: prev.status === 'ok' ? prev.lastSyncAt : prev.status === 'unavailable' ? prev.lastSyncAt : null,
+          }));
+          return;
+        }
+        const body = await res.json().catch(() => null) as ControlLogsResponse | null;
+        if (!active || next.signal.aborted) return;
+        if (body && body.available === true && Array.isArray(body.items)) {
+          setControlState({ status: 'ok', items: toControlLogLines(body.items), lastSyncAt: Date.now() });
+        } else {
+          setControlState({ status: 'unconfigured', items: [] });
+        }
+      } catch (failure) {
+        if (!active || next.signal.aborted) return;
+        setControlState(prev => ({
+          status: 'unavailable',
+          items: prev.items,
+          error: failure instanceof Error ? failure.message : String(failure),
+          lastSyncAt: prev.status === 'ok' ? prev.lastSyncAt : prev.status === 'unavailable' ? prev.lastSyncAt : null,
+        }));
+      }
+    };
+    void pull();
+    const timer = setInterval(() => { void pull(); }, REFRESH_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      controller?.abort();
+    };
+  }, [onExpired]);
+
+  const { fromMs, toMs } = useMemo(() => {
+    if (preset === 'custom') {
+      return { fromMs: parseLocalDateTimeMs(fromInput), toMs: parseLocalDateTimeMs(toInput) };
+    }
+    const span = windowSpanMs(preset);
+    if (span === null) return { fromMs: null, toMs: null };
+    return { fromMs: Math.max(0, presetAnchorMs - span), toMs: null };
+  }, [preset, presetAnchorMs, fromInput, toInput]);
+
+  const criteria = useMemo(() => ({
+    filter,
+    source,
+    q: appliedQuery,
+    traceId: appliedTraceId,
+    fromMs: timeError ? null : fromMs,
+    toMs: timeError ? null : toMs,
+  }), [filter, source, appliedQuery, appliedTraceId, fromMs, toMs, timeError]);
+
+  const path = useMemo(() => buildLogsUrl(criteria), [criteria]);
+  const { live, rows, more, loadMore, loading, error } = usePagedHistory<LogLine>(path, {
+    limit: PAGE,
+    intervalMs: REFRESH_MS,
+    at: lineAt,
+    onExpired,
+  });
+
+  const baseRows = useMemo(
+    () => rows.filter((row): row is LogLine => !isUnreadable(row)),
+    [rows],
+  );
+  const matchingControlRows = useMemo(
+    () => (controlState.status === 'ok' || controlState.status === 'unavailable'
+      ? controlState.items.filter(row => matchesLogCriteria(row, criteria))
+      : []),
+    [controlState, criteria],
+  );
+  const sorted = useMemo(
+    () => mergeLogRows(baseRows, matchingControlRows),
+    [baseRows, matchingControlRows],
+  );
+  const traceSteps = useMemo(
+    () => (appliedTraceId ? buildTraceTimeline(sorted) : []),
+    [appliedTraceId, sorted],
+  );
+  const sources = useMemo(
+    () => mergeLogSources((live.data as LogHistoryPage | null)?.sources ?? [], controlState),
+    [live.data, controlState],
+  );
+
+  const selectPreset = (next: Exclude<LogWindowPreset, 'custom'>) => {
+    setTimeError(null);
+    setPreset(next);
+    setPresetAnchorMs(Date.now());
+  };
+
+  const applyCustomTime = (nextFrom: string, nextTo: string) => {
+    setFromInput(nextFrom);
+    setToInput(nextTo);
+    if (!nextFrom && !nextTo) {
+      setPreset('all');
+      setTimeError(null);
+      return;
+    }
+    setPreset('custom');
+    const a = parseLocalDateTimeMs(nextFrom);
+    const b = parseLocalDateTimeMs(nextTo);
+    if (a !== null && b !== null && a > b) {
+      setTimeError('起始时间不能晚于结束时间');
+    } else {
+      setTimeError(null);
+    }
+  };
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    setAppliedQuery(queryInput.trim().slice(0, 120));
+    setAppliedTraceId(traceInput.trim().slice(0, 96));
+    if (preset !== 'all' && preset !== 'custom') setPresetAnchorMs(Date.now());
+  };
+
+  const openTrace = (id: string) => {
+    setTraceInput(id);
+    setAppliedTraceId(id);
+  };
+
+  const clearTrace = () => {
+    setTraceInput('');
+    setAppliedTraceId('');
+  };
+
+  const resetAll = () => {
+    setFilter('all');
+    setSource('all');
+    setPreset('all');
+    setFromInput('');
+    setToInput('');
+    setQueryInput('');
+    setAppliedQuery('');
+    setTraceInput('');
+    setAppliedTraceId('');
+    setTimeError(null);
+    setExportError(null);
+  };
+
+  const runExport = async (format: 'csv' | 'json') => {
+    if (exportLock.current || timeError) return;
+    exportLock.current = true;
+    setExporting(format);
+    setExportError(null);
+    try {
+      const url = buildLogsUrl(criteria, { format, limit: EXPORT_LIMIT });
+      const response = await fetch(url, { credentials: 'same-origin' });
+      if (response.status === 401) {
+        onExpired();
+        return;
+      }
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as { message?: unknown } | null;
+        throw new Error(typeof body?.message === 'string' ? body.message : `导出失败（HTTP ${response.status}）`);
+      }
+      let text = await response.text();
+      if (matchingControlRows.length > 0) {
+        text = format === 'csv'
+          ? mergeCsvExportText(text, matchingControlRows, EXPORT_LIMIT, LOG_EXPORT_MAX_BYTES)
+          : mergeJsonExportText(text, matchingControlRows, EXPORT_LIMIT, LOG_EXPORT_MAX_BYTES);
+      }
+      const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
+      const stampTag = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      triggerDownload(new Blob([text], { type: mime }), `trading-platform-logs-${stampTag}.${format}`);
+    } catch (failure) {
+      setExportError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      exportLock.current = false;
+      setExporting(null);
+    }
+  };
+
+  const hasActiveFilter = filter !== 'all' || source !== 'all' || preset !== 'all' || appliedQuery !== '' || appliedTraceId !== '';
+
+  return <section className="panel logs-panel" aria-label="服务日志" data-logs>
+    {live.data?.pendingWrites ? <p className="panel-note err" role="status">页面日志暂时无法写入，显示已落盘的记录。待写 {live.data.pendingWrites} 行。</p> : null}
+    <div className="section-head">
+      <h1>服务日志</h1>
+      <div className="logs-head-actions">
+        <div className="account-controls" role="group" aria-label="筛选">
+          {FILTERS.map(([key, text]) => (
+            <button
+              key={key}
+              type="button"
+              className={`button ${key === filter ? 'primary' : 'secondary'}`}
+              data-slot="button"
+              aria-pressed={key === filter}
+              data-log-filter={key}
+              onClick={() => setFilter(key)}
+            >
+              {text}
+            </button>
+          ))}
+        </div>
+        <div className="logs-actions-group">
+          <button
+            type="button"
+            className="button secondary"
+            data-log-export="csv"
+            disabled={exporting !== null || timeError !== null}
+            onClick={() => void runExport('csv')}
+          >
+            <Download size={14} />{exporting === 'csv' ? '导出中…' : '导出 CSV'}
+          </button>
+          <button
+            type="button"
+            className="button secondary"
+            data-log-export="json"
+            disabled={exporting !== null || timeError !== null}
+            onClick={() => void runExport('json')}
+          >
+            <Download size={14} />{exporting === 'json' ? '导出中…' : '导出 JSON'}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <form className="logs-toolbar" onSubmit={handleSubmit}>
+      <div className="logs-filter-row">
+        <div className="logs-field logs-field-compact">
+          <label htmlFor="logs-source">进程</label>
+          <select
+            id="logs-source"
+            data-log-source-select
+            value={source}
+            onChange={event => setSource(event.target.value as LogSourceFilter)}
+          >
+            {LOG_SOURCE_OPTIONS.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
+          </select>
+        </div>
+        <div className="logs-field">
+          <label htmlFor="logs-search">关键词</label>
+          <input
+            id="logs-search"
+            type="search"
+            maxLength={120}
+            placeholder="搜索消息或错误关键词…"
+            value={queryInput}
+            onChange={event => setQueryInput(event.target.value)}
+            data-log-search
+          />
+        </div>
+        <div className="logs-field logs-field-trace">
+          <label htmlFor="logs-trace">Trace ID</label>
+          <input
+            id="logs-trace"
+            type="text"
+            maxLength={96}
+            placeholder="requestId / jobId / orderId / UUID"
+            value={traceInput}
+            onChange={event => setTraceInput(event.target.value)}
+            data-log-trace-input
+          />
+        </div>
+        <div className="logs-actions-group">
+          <button type="submit" className="button primary" data-log-submit><Search size={14} />检索</button>
+          {hasActiveFilter ? (
+            <button type="button" className="button secondary" data-log-reset onClick={resetAll}><X size={14} />清空</button>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="logs-filter-row">
+        <div className="logs-presets" role="group" aria-label="时间范围">
+          {LOG_WINDOW_PRESETS.map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={`button ${preset === key ? 'primary' : 'secondary'}`}
+              aria-pressed={preset === key}
+              data-log-window={key}
+              onClick={() => selectPreset(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="logs-field logs-field-time">
+          <label htmlFor="logs-from">起</label>
+          <input
+            id="logs-from"
+            type="datetime-local"
+            value={fromInput}
+            onChange={event => applyCustomTime(event.target.value, toInput)}
+            data-log-from
+          />
+        </div>
+        <div className="logs-field logs-field-time">
+          <label htmlFor="logs-to">止</label>
+          <input
+            id="logs-to"
+            type="datetime-local"
+            value={toInput}
+            onChange={event => applyCustomTime(fromInput, event.target.value)}
+            data-log-to
+          />
+        </div>
+      </div>
+    </form>
+
+    {sources.length > 0 ? (
+      <div className="logs-sources-bar" aria-label="各进程日志源状态" data-log-sources>
+        <span>进程采集：</span>
+        {sources.map(item => (
+          <span
+            key={item.source}
+            className={`logs-source-pill ${item.state}`}
+            data-log-source-pill={item.source}
+            data-log-source-state={item.state}
+            title={item.lastError ?? undefined}
+          >
+            {LOG_SOURCE_LABELS[item.source]} · {SOURCE_STATE_TEXT[item.state]}
+          </span>
+        ))}
+      </div>
+    ) : null}
+
+    <p className="panel-note">支持跨进程检索（执行器、行情、DEX、控制面与 MEV 节点）及按 requestId / jobId / orderId 串联链路；保留 14 天、最多 5 万行，单次导出上限 {EXPORT_LIMIT} 行。</p>
+
+    {timeError ? <p className="panel-note err" role="alert">{timeError}</p> : null}
+    {exportError ? <p className="panel-note err" role="alert">导出失败：{exportError}</p> : null}
+    {live.error && (live.data || rows.length) ? <p className="panel-note err">刷新失败：{live.error.message}（显示的是上次结果）</p> : null}
+
+    {appliedTraceId ? (
+      <div className="log-trace-panel" data-trace-panel>
+        <div className="log-trace-head">
+          <h2><GitBranch size={15} />Trace 跨进程链路：<span className="mono">{appliedTraceId}</span>（共 {traceSteps.length} 步）</h2>
+          <button type="button" className="button secondary" data-trace-exit onClick={clearTrace}><X size={14} />退出链路视图</button>
+        </div>
+        {traceSteps.length > 0 ? (
+          <ol className="log-trace-list">
+            {traceSteps.map((step, index) => (
+              <li key={step.row.id} className="log-trace-step" data-trace-step={step.source}>
+                <span className="log-trace-step-idx">#{index + 1}</span>
+                <span className="mono muted">{stamp(step.row.at)}</span>
+                <span className="log-trace-step-delta">{formatOffsetMs(step.offsetMs)}</span>
+                <span className={`log-source-badge src-${step.source}`}>{LOG_SOURCE_LABELS[step.source]}</span>
+                <span className="log-trace-step-text">{step.row.text}</span>
+              </li>
+            ))}
+          </ol>
+        ) : live.status === 'loading' ? (
+          <p className="muted">正在检索该 Trace ID 的跨进程链路…</p>
+        ) : (
+          <p className="muted">当前时间与条件下未匹配到该 Trace ID 的跨进程日志记录。</p>
+        )}
+      </div>
+    ) : null}
+
+    {!live.data && !sorted.length
+      ? live.status === 'error' || live.status === 'offline'
+        ? <StatePanel kind="error" title="读取日志失败" detail={live.error?.message ?? '网络离线'} />
+        : <StatePanel kind="loading" title="加载中…" />
+      : sorted.length ? (
+        <div className="table-wrap">
+          <table className="data log-table">
+            <thead>
+              <tr><th>时间</th><th>来源</th><th>级别</th><th>链路 / Trace</th><th>内容</th></tr>
+            </thead>
+            <tbody>
+              {sorted.map(row => {
+                const src: LogSource = row.source ?? 'executor';
+                return <tr key={row.id} data-log-level={row.level} data-log-source={src}>
+                  <td className="num">{stamp(row.at)}</td>
+                  <td><span className={`log-source-badge src-${src}`}>{LOG_SOURCE_LABELS[src]}</span></td>
+                  <td className={LEVEL[row.level].className}>{LEVEL[row.level].text}</td>
+                  <td>
+                    {row.traceId ? (
+                      <button
+                        type="button"
+                        className="log-trace-chip"
+                        title={`一键串联链路 ${row.traceId}`}
+                        data-trace-chip={row.traceId}
+                        onClick={() => openTrace(row.traceId!)}
+                      >
+                        {row.traceId}
+                      </button>
+                    ) : <span className="muted">—</span>}
+                  </td>
+                  <td className="log-text">{row.text}</td>
+                </tr>;
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <TableEmpty>{hasActiveFilter ? '当前筛选条件下没有匹配的日志' : '保留期内没有日志'}</TableEmpty>
+      )}
+    <More more={more} loading={loading} error={error} onMore={() => void loadMore()} />
+  </section>;
+}

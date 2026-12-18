@@ -2,7 +2,7 @@
 // session (the ASTER pairs' `aster` and `aster-gtx`, docs/pair-removal.md) are dropped without an error.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createTradeRequestTracker, pendingTradeRequests, readTradeRequest, storedTradeRequests } from '../src/trade-request-client.ts';
+import { createTradeRequestTracker, pendingTradeRequests, readTradeRequest, storedTradeRequests } from '../src/shared/trade-request-client.ts';
 
 const KEY = 'trading-platform:trade-requests:v1';
 const retired = () => [

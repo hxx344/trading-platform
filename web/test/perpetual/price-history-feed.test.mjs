@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as turn } from 'node:timers/promises';
-import { priceMatchesListing, startPerpetualPriceHistoryFeed } from '../../src/perpetual-price-history-feed.ts';
+import { priceMatchesListing, startPerpetualPriceHistoryFeed } from '../../src/monitor-perpetual/perpetual-price-history-feed.ts';
 import { validatePerpetualPriceHistory, perpetualPriceIdentity, PRICE_BLOCK_MS } from '../../../src/vendor/perpetual-price-history.ts';
 import { encodeCandleBlocks } from '../../../src/candle-blocks-server.ts';
 import { ApiError } from '../../src/api.ts';
@@ -343,11 +343,11 @@ for (const reauthorized of [false, true]) test(`an IndexedDB deletion delayed pa
     const f = fixture(t, load, store); f.feed.setSelection(pair, 7, ids); f.feed.setActive(true); return f;
   }
   const namespace = 'slow-price-db';
-  const { createPublicCandleCache: alreadyOpen } = await import(`../../src/public-candle-cache.ts?open-${reauthorized}`);
+  const { createPublicCandleCache: alreadyOpen } = await import(`../../src/shared/public-candle-cache.ts?open-${reauthorized}`);
   const first = start(alreadyOpen(namespace, 2), serve);
   opening.shift()(); await turn(); first.feed.stop(); assert.equal(disk.size, 2);
 
-  const { createPublicCandleCache: reload } = await import(`../../src/public-candle-cache.ts?slow-open-${reauthorized}`);
+  const { createPublicCandleCache: reload } = await import(`../../src/shared/public-candle-cache.ts?slow-open-${reauthorized}`);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   quotaFull = true;
   const denied = start(reload(namespace, 2), async () => { throw new ApiError('已停采', 403); });

@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
-import { hedgeTaskLine, isActive, money, orderState, quantityText, signedMoney, STATUS_TEXT, strategyName, taskSummary, utcTime } from '../options-form.ts';
-import type { OptionsState, Task, TrackedGroupView } from '../options-types.ts';
+import { hedgeTaskLine, isActive, money, orderState, quantityText, signedMoney, STATUS_TEXT, strategyName, taskSummary, utcTime } from './options-form.ts';
+import type { OptionsState, Task, TrackedGroupView } from './options-types.ts';
 import { useCoarseNow } from '../use-live-resource.ts';
 import { Bar, marginLabel, number, Panel } from './OptionsShared.tsx';
 

@@ -2,9 +2,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as settle } from 'node:timers/promises';
-import { createPerpetualScannerDataCache, isPerpetualScannerDataReport, startPerpetualScannerDataFeed } from '../../src/perpetual-scanner-data-feed.ts';
+import { createPerpetualScannerDataCache, isPerpetualScannerDataReport, startPerpetualScannerDataFeed } from '../../src/monitor-perpetual/perpetual-scanner-data-feed.ts';
 import { createScannerDataPairSelector, scannerDataPairKey, scannerDataHistoryForPair } from '../../../src/vendor/perpetual-scanner-data.ts';
-import { scannerHistoryValue } from '../../src/perpetual-scanner-filters.ts';
+import { scannerHistoryValue } from '../../src/monitor-perpetual/perpetual-scanner-filters.ts';
 import { createPerpetualScannerDataService } from '../../../src/vendor/perpetual-scanner-data-service.mjs';
 import { createPerpetualFundingHistoryService } from '../../../src/vendor/perpetual-funding-history-service.mjs';
 import { createPerpetualMarketMetricsService } from '../../../src/vendor/perpetual-market-metrics-service.mjs';

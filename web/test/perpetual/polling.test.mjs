@@ -2,7 +2,7 @@
 // (web/src/polling.ts); the three loadQuote cases are left out (quote-service is not part of this service).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { startActivityPolling, startPolling, QUOTE_REFRESH_MS } from "../../src/polling.ts";
+import { startActivityPolling, startPolling, QUOTE_REFRESH_MS } from "../../src/shared/polling.ts";
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 

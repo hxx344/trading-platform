@@ -6,10 +6,10 @@ import type { MonitorCandleUpdate } from '../src/monitor/candle-window.ts';
 import { anthropicCandleWindow, createAnthropicCandles } from '../src/vendor/anthropic-market.mjs';
 import { createIntradaySnapshot, intradayWindow } from '../src/vendor/oil-market.mjs';
 import { ApiError } from '../web/src/api.ts';
-import { candleReadDenied, createMonitorCandleReader, monitorCandleSelection, type SavedMonitorCandles } from '../web/src/monitor-candle-cache.ts';
-import { anthropicHistory } from '../web/src/monitor-history.ts';
-import { hynixHistory } from '../web/src/monitor-hynix.ts';
-import { oilHistory } from '../web/src/monitor-oil.ts';
+import { candleReadDenied, createMonitorCandleReader, monitorCandleSelection, type SavedMonitorCandles } from '../web/src/monitor/monitor-candle-cache.ts';
+import { anthropicHistory } from '../web/src/monitor/monitor-history.ts';
+import { hynixHistory } from '../web/src/monitor/monitor-hynix.ts';
+import { oilHistory } from '../web/src/monitor/monitor-oil.ts';
 import { createHarness } from './harness.ts';
 
 const DAY = 86_400_000, HOUR = 3_600_000, START = Date.UTC(2026, 7, 3);

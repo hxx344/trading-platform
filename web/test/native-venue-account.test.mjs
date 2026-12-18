@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { NATIVE_ACCOUNT_VENUES, VENUE_ACCOUNT_SPECS, parseCexAccountsView, parseVenueAccountView, venueAccountSummary } from '../src/native-venue-account.ts';
+import { NATIVE_ACCOUNT_VENUES, VENUE_ACCOUNT_SPECS, parseCexAccountsView, parseVenueAccountView, venueAccountSummary } from '../src/native-spread/native-venue-account.ts';
 
 const USER = `0x${'Ab'.repeat(20)}`, SIGNER = `0x${'cd'.repeat(20)}`, KEY = '11'.repeat(32);
 const asterReady = { available: true, configured: true, status: 'ready', userMasked: '0xabab…abab', signerMasked: '0xcdcd…cdcd', savedAt: 1_796_700_000_000, credentialVersion: 2, error: '' };

@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import {
   FILLS_MAX_FOLLOW_UPS, FILLS_PERMISSION_TEXT, FILLS_STALE_AFTER_MS, FOLLOW_UP_IDLE, MAX_FILL_ITEMS, classifyFill, emptyFillsView, fillItems, fillsStatusText, followUpStep, groupTradeEvents,
   spreadTradeMarkers, summarizeTradeEvents, tradeDetailLines, tradeMarkers, type FillItem, type FillsView, type FollowUpState, type TradeEvent,
-} from '../web/src/monitor-trades.ts';
-import type { Point } from '../web/src/monitor-history.ts';
+} from '../web/src/monitor/monitor-trades.ts';
+import type { Point } from '../web/src/monitor/monitor-history.ts';
 import { FILLS_PERMISSION, type Fill, type HubFills } from '../src/asset/fills-types.ts';
 
 const fill = (overrides: Partial<FillItem> = {}): FillItem => ({

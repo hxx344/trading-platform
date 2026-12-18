@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-manual-pairs.test.mjs (commit c84ba27). Changes: import paths only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateManualPair, parseManualPairs, validManualPair, manualQuoteKey, maxManualPairs } from '../../src/perpetual-manual-pairs.ts';
+import { evaluateManualPair, parseManualPairs, validManualPair, manualQuoteKey, maxManualPairs } from '../../src/monitor-perpetual/perpetual-manual-pairs.ts';
 import { rankPerpetualSpreads, defaultPerpetualFilters } from '../../../src/vendor/perpetual-spreads.ts';
 
 const now = 1_800_000_000_000;

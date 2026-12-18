@@ -20,7 +20,7 @@ import {
   strategyName,
   sumCustomOptionQty,
   validateCustomDraft,
-} from '../src/options-form.ts';
+} from '../src/options/options-form.ts';
 
 function capturedViews() {
   const calls = [];

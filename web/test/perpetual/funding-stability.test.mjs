@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-funding-stability.test.mjs (commit c84ba27). Changes: import paths.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyzeFundingStability } from '../../src/perpetual-funding-stability.ts';
+import { analyzeFundingStability } from '../../src/monitor-perpetual/perpetual-funding-stability.ts';
 import { PERPETUAL_FUNDING_STALE_MS } from '../../../src/vendor/perpetual-funding-history.ts';
 
 const HOUR = 3_600_000, DAY = 24 * HOUR, NOW = Date.UTC(2026, 9, 12, 10, 35);

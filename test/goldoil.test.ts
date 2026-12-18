@@ -190,7 +190,7 @@ test('飞书：金油任务写方向、各腿数量、均价与金油比；未�
 }));
 
 test('页面表单：同所金油比两个方向与首腿、跨所 XAU、按数量平仓与按持仓填入；页面给出的意图执行器都接受', async () => {
-  const { DEFAULT_GOLDOIL_FORM, closeQuantities, describeGoldOilIntent, goldOilFormToIntent } = await import('../web/src/goldoil-form.ts');
+  const { DEFAULT_GOLDOIL_FORM, closeQuantities, describeGoldOilIntent, goldOilFormToIntent } = await import('../web/src/dual-leg/goldoil-form.ts');
   const open = goldOilFormToIntent({ ...DEFAULT_GOLDOIL_FORM, notional: '1000' });
   assert.ok('intent' in open);
   assert.deepEqual(open.intent.legs.map(item => [item.symbol, item.side, item.notional]), [['XAUUSDT', 'long', '1000'], ['CLUSDT', 'short', '1000']]);

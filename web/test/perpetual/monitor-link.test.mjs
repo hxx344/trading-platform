@@ -1,8 +1,8 @@
 // M-5c: the workbench's chart URL next to this page's hash route (web/src/monitor-link.ts and perpetual-chart-state.ts).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { linkedMonitorTab, perpetualWorkspaceLink, withoutMonitorLink } from '../../src/monitor-link.ts';
-import { perpetualChartUrl, readPerpetualChartSelection } from '../../src/perpetual-chart-state.ts';
+import { linkedMonitorTab, perpetualWorkspaceLink, withoutMonitorLink } from '../../src/monitor/monitor-link.ts';
+import { perpetualChartUrl, readPerpetualChartSelection } from '../../src/monitor-perpetual/perpetual-chart-state.ts';
 
 const selected = { base: 'ETH', longKey: 'binance:ETHUSDT', shortKey: 'bybit:ETHUSDT', days: 7 };
 

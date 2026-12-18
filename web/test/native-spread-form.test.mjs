@@ -5,7 +5,7 @@ import {
   matchNativeSymbols, nativeFundingKey, nativeFundingPath,
   isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
   prefillNativeClose, prepareNativeSpreadImport, prepareVarNativeSpreadImport, resetNativeRepeat, setNativeTimed, varScreenerNativeHref,
-} from '../src/native-spread-form.ts';
+} from '../src/native-spread/native-spread-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
 const NOW = 1_800_000_000_000;

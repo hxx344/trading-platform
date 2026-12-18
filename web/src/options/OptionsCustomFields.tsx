@@ -1,5 +1,5 @@
-import { utcDate } from '../options-form.ts';
-import type { ChainRow, OptionType, Side } from '../options-types.ts';
+import { utcDate } from './options-form.ts';
+import type { ChainRow, OptionType, Side } from './options-types.ts';
 import { formatUs, type CustomLegDraft } from './OptionsShared.tsx';
 
 export interface CustomStrategyFieldsProps {

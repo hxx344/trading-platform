@@ -414,7 +414,7 @@ test('Kraken 到首个计提结束加宽限后再查询，期间不算失败、�
 
 test('Kraken 首包少末笔时停止该窗口累计与稳定度，较早共同截止及补齐后仍可用', async t => {
   const { fundingWindowTotal } = await import('../../src/vendor/perpetual-funding-history.ts');
-  const { analyzeFundingStability } = await import('../../web/src/perpetual-funding-stability.ts');
+  const { analyzeFundingStability } = await import('../../web/src/monitor-perpetual/perpetual-funding-stability.ts');
   let fixed = false;
   const f = await krakenArchive(t, 32, end => fixed || end !== NOW);
   const leg = f.history(), at = leg.coverage.to;

@@ -1,15 +1,15 @@
 import { ChevronDown, Search, SlidersHorizontal, Star, X } from 'lucide-react';
 import type { PerpetualFilters } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
-import { ScannerRangeFilters } from '../PerpetualScannerFilters.tsx';
-import type { CompiledScannerRanges, ScannerRangeId, ScannerRangeInputs } from '../perpetual-scanner-filters.ts';
-import { ScannerMenu } from '../perpetual-scanner-parts.tsx';
+import { ScannerRangeFilters } from './PerpetualScannerFilters.tsx';
+import type { CompiledScannerRanges, ScannerRangeId, ScannerRangeInputs } from './perpetual-scanner-filters.ts';
+import { ScannerMenu } from './perpetual-scanner-parts.tsx';
 import {
   defaultScannerPreferences, SCANNER_CATEGORIES, SCANNER_COLUMNS,
   type ScannerCategoryId, type ScannerColumnId, type ScannerPreferences,
-} from '../perpetual-scanner.ts';
-import type { VarFundingPreferences } from '../perpetual-variational.ts';
-import { FUNDING_HISTORY_WINDOWS } from '../var-screener.ts';
+} from './perpetual-scanner.ts';
+import type { VarFundingPreferences } from './perpetual-variational.ts';
+import { FUNDING_HISTORY_WINDOWS } from '../var-screener/var-screener.ts';
 import { exchangeLabels, stamp, VAR_STABILITY_FILTERS } from './PerpetualShared.tsx';
 
 export interface PerpetualToolbarProps {

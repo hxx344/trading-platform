@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createPerpetualRankingSelector, defaultPerpetualFilters, normalizedFunding8h, parsePerpetualPreferences, perpetualSpreadKey, rankBestPerpetualSpreads, rankPerpetualSpreads } from "../../../src/vendor/perpetual-spreads.ts";
-import { estimatePerpetualHoldingScenario } from "../../src/perpetual-opportunity.ts";
+import { estimatePerpetualHoldingScenario } from "../../src/monitor-perpetual/perpetual-opportunity.ts";
 
 const now = 1_800_000_000_000;
 const venue = (id, kind = "cex", status = "live") => ({ id, name: id, kind, status, marketCount: 1, quoteCount: 1, lastMessageAt: now, error: null });

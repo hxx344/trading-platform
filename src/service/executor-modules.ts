@@ -18,6 +18,7 @@ const isObject = (value: unknown): value is Record<string, unknown> => value !==
 const shellKeys = {
   oil: true, options: true, optionsIv: true, asset: true, news: true, varlighter: true,
   mev: true, fundingbook: true, nativeSpread: true, varScreener: true, cexWick: true, apyx: true, capYt: true, exdivArb: true, crossExKoru: true, tokenRegime: true, fundingArb: true,
+  dailyReport: true, analytics: true, replay: true,
 } satisfies Record<keyof ShellView['modules'], true>;
 const checks = {
   http: (value: unknown) => isObject(value) && typeof value.key === 'string' && isModuleCallback(value.enabled),

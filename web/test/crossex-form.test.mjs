@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
-import { displayBook } from '../src/use-crossex-books.ts';
+import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import {
   availableToClose, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
   confirmedRefusal, confirmMode, costTone, costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal,
   formatFee, formatFeeSummary, leverageDraft, matchedBase, ownershipError, previewLimits, refusalHint, remainingMargin,
   resumeScope, spreadTone, STATE_PATH, summary, toClose, toPlan,
-} from '../src/crossex-form.ts';
+} from '../src/crossex/crossex-form.ts';
 
 const market = {
   gate: { venue: 'GATE', mark: '10', rule: { step: '0.1' } },

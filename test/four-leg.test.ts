@@ -14,10 +14,10 @@ import { createExecutor, type ExecutorOptions } from '../src/executor.ts';
 import { describeEvent, describeJob, type JobSummary } from '../src/service/feishu.ts';
 import { SESSION, bindAccounts, createHarness, openIntent, previewAndConfirm, type Harness } from './harness.ts';
 import { fillGaps, fillGapText, type FillLeg } from '../src/four-leg-fill.ts';
-import { DEFAULT_FORM, describeFourLeg, fourLegFormToIntent, type OilForm } from '../web/src/oil-form.ts';
-import { DEFAULT_HYNIX_FORM, describeHynixFourLeg, hynixFourLegFormToIntent } from '../web/src/hynix-form.ts';
-import { groupJobs, groupStatus } from '../web/src/four-leg.ts';
-import type { OilJob } from '../web/src/oil-types.ts';
+import { DEFAULT_FORM, describeFourLeg, fourLegFormToIntent, type OilForm } from '../web/src/dual-leg/oil-form.ts';
+import { DEFAULT_HYNIX_FORM, describeHynixFourLeg, hynixFourLegFormToIntent } from '../web/src/dual-leg/hynix-form.ts';
+import { groupJobs, groupStatus } from '../web/src/dual-leg/four-leg.ts';
+import type { OilJob } from '../web/src/dual-leg/oil-types.ts';
 
 const code = (expected: string) => (error: unknown) => error instanceof ContractError && error.code === expected;
 type Side = 'long' | 'short';

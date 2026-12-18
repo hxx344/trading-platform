@@ -18,7 +18,7 @@ import { HYNIX_FUNDING_KEY, HYNIX_FUNDING_SPAN_MS, createHynixMonitor } from '..
 import { parseServiceConfig } from '../src/service/config.ts';
 import { monitorStatus, monitorViews, openMonitor } from '../src/service/monitor.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
-import { FUNDING_RETENTION_DAYS as PAGE_RETENTION_DAYS, fundingEnd, fundingFirst, hynixFunding, oilFunding } from '../web/src/monitor-funding.ts';
+import { FUNDING_RETENTION_DAYS as PAGE_RETENTION_DAYS, fundingEnd, fundingFirst, hynixFunding, oilFunding } from '../web/src/monitor/monitor-funding.ts';
 import { createHarness } from './harness.ts';
 import { fakeAnthropicVenues, fakeSettledRate } from './monitor-fake.ts';
 

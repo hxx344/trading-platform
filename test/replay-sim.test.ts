@@ -38,7 +38,7 @@ import {
   buildRunRequest,
   createDraftFromDataset,
   formatReplayPrice,
-} from '../web/src/replay-model.ts';
+} from '../web/src/research/replay-model.ts';
 import { createHarness } from './harness.ts';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
 import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';

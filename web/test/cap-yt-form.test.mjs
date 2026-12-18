@@ -22,7 +22,7 @@ import {
   parseCapYtSnapshot,
   parseCostBasisDraft,
   parseManualHedgeDraft,
-} from '../src/cap-yt-form.ts';
+} from '../src/cap-yt/cap-yt-form.ts';
 
 test('parseCapYtSnapshot 与 parseCapYtHistory 拒绝畸形输入并接受合法载荷', () => {
   assert.throws(() => parseCapYtSnapshot(null), /格式无效/);

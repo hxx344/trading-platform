@@ -30,7 +30,7 @@ import {
   isConfirmPhraseReady,
   parseExternalL205,
   unresolvedKillSwitchModules,
-} from '../web/src/overview-model.ts';
+} from '../web/src/overview/overview-model.ts';
 
 function makeTempDir(): { dir: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), 'tp-global-risk-'));

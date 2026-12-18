@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
-import { chainLegSummary, chainLines, chainStrikeRefs, formatExpiryOption, strategyLegsText, utcDate } from '../options-form.ts';
-import type { ChainRow, OptionType, Preview, Side } from '../options-types.ts';
+import { chainLegSummary, chainLines, chainStrikeRefs, formatExpiryOption, strategyLegsText, utcDate } from './options-form.ts';
+import type { ChainRow, OptionType, Preview, Side } from './options-types.ts';
 import { Bar, formatUs, number } from './OptionsShared.tsx';
 
 function quoteCell(row: ChainRow | null, value: (row: ChainRow) => string, className = '') {

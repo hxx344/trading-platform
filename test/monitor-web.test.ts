@@ -4,8 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ANTHROPIC_CANDLE_MS, anthropicCandleWindow, anthropicPremium, createAnthropicCandles, perShare } from '../src/vendor/anthropic-market.mjs';
 import { OIL_CANDLE_MS, createIntradaySnapshot, intradayWindow, oilSpread } from '../src/vendor/oil-market.mjs';
-import { OIL_SPREAD_CHART, OIL_WARMUP_DAYS, coversOilRange, oilHistory, oilQuote } from '../web/src/monitor-oil.ts';
-import { ANTHROPIC_WARMUP_DAYS, anthropicChartConfig, anthropicHistory, anthropicPoints, anthropicQuote, coversAnthropicRange, dailyPoints, sampleChartPoints, selectRange, type Point } from '../web/src/monitor-history.ts';
+import { OIL_SPREAD_CHART, OIL_WARMUP_DAYS, coversOilRange, oilHistory, oilQuote } from '../web/src/monitor/monitor-oil.ts';
+import { ANTHROPIC_WARMUP_DAYS, anthropicChartConfig, anthropicHistory, anthropicPoints, anthropicQuote, coversAnthropicRange, dailyPoints, sampleChartPoints, selectRange, type Point } from '../web/src/monitor/monitor-history.ts';
 
 const DAY = 86_400_000, BAR = ANTHROPIC_CANDLE_MS;
 const START = Date.parse('2026-09-01T00:00:00Z');

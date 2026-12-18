@@ -40,7 +40,7 @@ import {
   setCachedStepUp,
   shortHash,
   validateCycleDaysInput,
-} from '../web/src/security-audit-form.ts';
+} from '../web/src/settings/security-audit-form.ts';
 import {
   createStepUpClient,
   methodSatisfies,
@@ -48,8 +48,8 @@ import {
   parseStepUpLockSeconds,
   resolveStepUpExpiresAt,
   StepUpCancelledError,
-} from '../web/src/step-up-client.ts';
-import { RequestIds } from '../web/src/request-ids.ts';
+} from '../web/src/shared/step-up-client.ts';
+import { RequestIds } from '../web/src/shared/request-ids.ts';
 
 const PASSWORD = 'correct-horse-battery-99';
 const ACCESS_TOKEN = 'sec-audit-access-token-0001';

@@ -2,7 +2,7 @@
 // 的规则核对持仓挑选、同所配对与本轮 cycle 合计。全部是纯函数，不读网络。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MAX_POSITION_ITEMS, POSITIONS_STALE_AFTER_MS, matchBase, positionItems, relatedSpreadPairs, RELATED_SYMBOLS, pairedMarket, type RelatedItem } from '../web/src/monitor-related.ts';
+import { MAX_POSITION_ITEMS, POSITIONS_STALE_AFTER_MS, matchBase, positionItems, relatedSpreadPairs, RELATED_SYMBOLS, pairedMarket, type RelatedItem } from '../web/src/monitor/monitor-related.ts';
 import type { HubPositions, Position, PositionCycle, PositionsScope } from '../src/asset/positions-types.ts';
 
 const at = '2026-10-01T08:00:00.000Z', now = Date.parse(at) + 10_000;

@@ -11,7 +11,7 @@ import { FEED_DOWN_AFTER_MS, HEALTH_REPEAT_MS, PROCESS_DOWN_AFTER_MS, createHeal
 import { describeEvent } from '../src/service/feishu.ts';
 import type { PerpetualStatusView } from '../src/monitor/perpetual.ts';
 import { LOOP_WINDOW_MS, createHostStatus } from '../src/host-status.ts';
-import { connectionQuality, formatBytes, formatUptime, hostLevel, hostWorst, servicesTone, type HostView, type ServiceConnection } from '../web/src/host-status.ts';
+import { connectionQuality, formatBytes, formatUptime, hostLevel, hostWorst, servicesTone, type HostView, type ServiceConnection } from '../web/src/operations/host-status.ts';
 
 test('崩溃兜底：未捕获的异常写一行日志和标记文件后退出；下次启动读出标记、入队后才删除，坏标记读时即删除', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-crash-'));

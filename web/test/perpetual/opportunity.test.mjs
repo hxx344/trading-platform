@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-opportunity.test.mjs (commit c84ba27). Changes: import paths only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { estimatePerpetualHoldingScenario } from "../../src/perpetual-opportunity.ts";
+import { estimatePerpetualHoldingScenario } from "../../src/monitor-perpetual/perpetual-opportunity.ts";
 
 const now = 1_800_000_000_000, hour = 3_600_000;
 const quote = (exchange, overrides = {}) => ({ exchange, symbol: "BTCUSDT", base: "BTC", quoteCurrency: "USDT", bid: 100, ask: 100, mark: 100, last: 100, fundingRate: 0.0001, fundingIntervalHours: 4, nextFundingAt: now + hour, sourceTime: now, receivedAt: now, transport: "ws", bidAskAt: now, fundingAt: now, ...overrides });

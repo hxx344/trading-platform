@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { exportPreferences, importPreferences, previewPreferences, workbenchPreferenceScript, preferenceBackupLimit } from '../../src/perpetual-preferences-transfer.ts';
+import { exportPreferences, importPreferences, previewPreferences, workbenchPreferenceScript, preferenceBackupLimit } from '../../src/monitor-perpetual/perpetual-preferences-transfer.ts';
 
 const prefix = 'market-monitor:perpetual';
 const json = JSON.stringify;

@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-market-metrics-feed.test.mjs (commit c84ba27). Changes: import paths only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createPerpetualMarketMetricsCache, isPerpetualMarketMetricsReport, startPerpetualMarketMetricsFeed } from '../../src/perpetual-market-metrics-feed.ts';
+import { createPerpetualMarketMetricsCache, isPerpetualMarketMetricsReport, startPerpetualMarketMetricsFeed } from '../../src/monitor-perpetual/perpetual-market-metrics-feed.ts';
 
 const anchor = 1_700_000_000_000;
 const pair = (base = 'BTC') => ({ base, longKey: `a:${base}`, shortKey: `b:${base}` });

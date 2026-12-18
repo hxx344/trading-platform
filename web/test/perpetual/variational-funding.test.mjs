@@ -17,12 +17,12 @@ import {
   partitionMetricPairsForBackend,
   synthesizeVariationalSpreads,
   varListingMatchKey,
-} from '../../src/perpetual-variational.ts';
-import { scannerHistoryValue } from '../../src/perpetual-scanner-filters.ts';
-import { parseScannerSort, sortScannerRows } from '../../src/perpetual-scanner-sort.ts';
-import { buildVarFundingPlotSeries } from '../../src/var-screener.ts';
+} from '../../src/monitor-perpetual/perpetual-variational.ts';
+import { scannerHistoryValue } from '../../src/monitor-perpetual/perpetual-scanner-filters.ts';
+import { parseScannerSort, sortScannerRows } from '../../src/monitor-perpetual/perpetual-scanner-sort.ts';
+import { buildVarFundingPlotSeries } from '../../src/var-screener/var-screener.ts';
 import { normalizedFunding8h, perpetualSpreadKey } from '../../../src/vendor/perpetual-spreads.ts';
-import { fundingReferencePrice, rankingBasis, staleConversion } from '../../src/perpetual-preview.ts';
+import { fundingReferencePrice, rankingBasis, staleConversion } from '../../src/monitor-perpetual/perpetual-preview.ts';
 
 const NOW = 1_800_000_000_000;
 

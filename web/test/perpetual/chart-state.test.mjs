@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-chart-state.test.mjs (commit c84ba27). Changes: import paths.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { perpetualChartUrl, perpetualWorkspaceUrl, readPerpetualChartSelection, validPerpetualChartSelection } from '../../src/perpetual-chart-state.ts';
+import { perpetualChartUrl, perpetualWorkspaceUrl, readPerpetualChartSelection, validPerpetualChartSelection } from '../../src/monitor-perpetual/perpetual-chart-state.ts';
 
 const selected = { base: 'SKHX', longKey: 'binance:SKHXUSDT', shortKey: 'hyperliquid:xyz:SKHX', days: 7 };
 

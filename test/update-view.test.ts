@@ -1,7 +1,7 @@
 // The 系统更新 button's wording and when the page lets the update start (web/src/update-view.ts, docs/update.md).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BACKGROUND_SILENCE_MS, blockedReason, nextLoaded, nextWatched, outputExpandedByDefault, parseUpdateView, readsInBackground, reloading, summaryOf, toneOf, updating, type UpdatePageState, type UpdateView } from '../web/src/update-view.ts';
+import { BACKGROUND_SILENCE_MS, blockedReason, nextLoaded, nextWatched, outputExpandedByDefault, parseUpdateView, readsInBackground, reloading, summaryOf, toneOf, updating, type UpdatePageState, type UpdateView } from '../web/src/operations/update-view.ts';
 
 const base = (over: Partial<UpdateView> = {}): UpdateView => ({
   current: { version: 'v0.49.1', commit: 'abcdef123456', packaged: true },

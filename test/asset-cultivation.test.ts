@@ -1,7 +1,7 @@
 // The asset overview's cultivation realm (web/src/asset-cultivation.ts): floors, progress, the top and the edges.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { REALMS, cnyShort, cultivation } from '../web/src/asset-cultivation.ts';
+import { REALMS, cnyShort, cultivation } from '../web/src/asset/asset-cultivation.ts';
 
 test('修为境界：门槛递增，从凝气一层到踏天', () => {
   assert.equal(REALMS[0].name, '凝气一层');

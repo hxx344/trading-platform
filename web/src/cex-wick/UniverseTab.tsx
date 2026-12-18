@@ -14,7 +14,7 @@ import {
   fmtDateTime,
   fmtPct,
   fmtUsd,
-} from '../cex-wick-form.ts';
+} from './cex-wick-form.ts';
 import { UNIVERSE_PATH } from './CexWickShared.tsx';
 
 export function UniverseTab({

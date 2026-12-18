@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRoute } from '../web/src/route-parse.ts';
-import { formatPlanLimit, payoffCurve, startBody, strategyName } from '../web/src/options-form.ts';
+import { formatPlanLimit, payoffCurve, startBody, strategyName } from '../web/src/options/options-form.ts';
 import { parseAiSettingsInput } from '../src/options/ai-schema.ts';
 import {
   aiCanShowPayoff,
@@ -23,11 +23,11 @@ import {
   optionsAiNoticeText,
   parseAiSettingsDraft,
   summarizeProposalText,
-} from '../web/src/options-ai-form.ts';
-import type { Plan } from '../web/src/options-types.ts';
-import type { AiSettings, CustomComboEvaluation, OptionsAiNotice } from '../web/src/options-ai-types.ts';
+} from '../web/src/options/options-ai-form.ts';
+import type { Plan } from '../web/src/options/options-types.ts';
+import type { AiSettings, CustomComboEvaluation, OptionsAiNotice } from '../web/src/options/options-ai-types.ts';
 import { createResourceStore, type ResourceSnapshot } from '../web/src/live-resource.ts';
-import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, clearNoticeOnError, currentOptionsAiNotice } from '../web/src/options-ai-notice.ts';
+import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, clearNoticeOnError, currentOptionsAiNotice } from '../web/src/options/options-ai-notice.ts';
 
 const baseSettings: AiSettings = {
   enabled: false,

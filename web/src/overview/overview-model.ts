@@ -1,0 +1,189 @@
+// 总览驾驶舱与一键全局急停的前端纯数据模型与格式化工具（无 DOM 依赖，可供 Node 单测直接验证）。
+import type {
+  GlobalRiskOverview,
+  L205OverviewSummary,
+  RiskLevel,
+  StrategyRunState,
+} from '../../../src/service/global-risk.ts';
+import type {
+  KillSwitchEvent,
+  KillSwitchEventStatus,
+  KillSwitchModuleResult,
+  KillSwitchModuleStatus,
+} from '../../../src/service/kill-switch.ts';
+
+export type {
+  GlobalRiskOverview,
+  KillSwitchEvent,
+  KillSwitchEventStatus,
+  KillSwitchModuleResult,
+  KillSwitchModuleStatus,
+  L205OverviewSummary,
+  RiskLevel,
+  StrategyRunState,
+};
+
+export const OVERVIEW_PATH = '/api/risk/overview';
+export const KILL_SWITCH_PATH = '/api/risk/kill-switch';
+export const L205_RISK_PATH = '/api/risk/l205';
+export const KILL_SWITCH_PHRASE = 'EMERGENCY-STOP';
+export const OVERVIEW_REFRESH_MS = 5_000;
+export const OVERVIEW_TIMEOUT_MS = 10_000;
+export const KILL_SWITCH_TIMEOUT_MS = 28_000;
+export const MAX_KILL_SWITCH_REASON = 160;
+
+const USD_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 0 });
+const USD_SIGNED_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 0, signDisplay: 'exceptZero' });
+const PCT_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 1 });
+const PCT_SIGNED_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 1, signDisplay: 'exceptZero' });
+
+export function formatUsd(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return `$${USD_FMT.format(value)}`;
+}
+
+export function formatSignedUsd(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  if (value === 0) return '$0';
+  const sign = value > 0 ? '+' : '-';
+  return `${sign}$${USD_FMT.format(Math.abs(value))}`;
+}
+
+export function formatSignedDelta(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  if (value === 0) return '$0';
+  return `$${USD_SIGNED_FMT.format(value)}`;
+}
+
+export function formatPct(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return `${PCT_FMT.format(value)}%`;
+}
+
+export function formatSignedPct(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return `${PCT_SIGNED_FMT.format(value)}%`;
+}
+
+export function formatHealthFactor(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return value.toFixed(2);
+}
+
+export const RISK_LEVEL_LABELS: Readonly<Record<RiskLevel, string>> = {
+  normal: '正常',
+  warn: '预警',
+  danger: '高危',
+};
+
+export const STRATEGY_STATE_LABELS: Readonly<Record<StrategyRunState, string>> = {
+  running: '运行中',
+  paused: '已暂停',
+  stopped: '已停机',
+  error: '异常',
+  attention: '待人工',
+  idle: '空闲',
+};
+
+export const KILL_MODULE_STATUS_LABELS: Readonly<Record<KillSwitchModuleStatus, string>> = {
+  paused: '已暂停',
+  cancelled: '已撤单',
+  idle: '空闲',
+  failed: '失败',
+  unknown: '未知',
+};
+
+export const KILL_EVENT_STATUS_LABELS: Readonly<Record<KillSwitchEventStatus, string>> = {
+  in_progress: '执行中',
+  completed: '全部确认停止',
+  partial: '部分未确认',
+  failed: '执行失败',
+  unknown: '状态未知',
+};
+
+export function isConfirmPhraseReady(input: string): boolean {
+  return input.trim() === KILL_SWITCH_PHRASE;
+}
+
+export function buildKillSwitchBody(params: {
+  confirmPhrase: string;
+  requestId: string;
+  reason?: string;
+  modules?: readonly string[] | null;
+}): {
+  confirmPhrase: string;
+  requestId: string;
+  reason?: string;
+  modules?: string[];
+} {
+  const trimmedReason = (params.reason ?? '').trim().slice(0, MAX_KILL_SWITCH_REASON);
+  const cleanedModules = params.modules && params.modules.length > 0 ? [...params.modules] : undefined;
+  return {
+    confirmPhrase: params.confirmPhrase.trim(),
+    requestId: params.requestId,
+    ...(trimmedReason ? { reason: trimmedReason } : {}),
+    ...(cleanedModules ? { modules: cleanedModules } : {}),
+  };
+}
+
+export function unresolvedKillSwitchModules(event: KillSwitchEvent | null | undefined): string[] {
+  if (!event) return [];
+  return event.modules
+    .filter(item => item.status === 'failed' || item.status === 'unknown')
+    .map(item => item.module);
+}
+
+type JsonObj = Record<string, unknown>;
+const isObj = (v: unknown): v is JsonObj => v !== null && typeof v === 'object' && !Array.isArray(v);
+const strOrNull = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+const numOrNull = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+/** 将外部 GET /api/risk/l205 响应归一为与 overview.l205 完全一致的只读视图（兼容缺席平滑降级）。 */
+export function parseExternalL205(raw: unknown): L205OverviewSummary | null {
+  if (!isObj(raw)) return null;
+  const hasContract = Array.isArray(raw.conflicts)
+    || Array.isArray(raw.claims)
+    || Array.isArray(raw.providers)
+    || typeof raw.failClosed === 'boolean';
+  if (!hasContract) return null;
+  const providers = Array.isArray(raw.providers) ? raw.providers.filter(isObj) : [];
+  const claims = Array.isArray(raw.claims) ? raw.claims : [];
+  const quotas = Array.isArray(raw.quotas) ? raw.quotas : [];
+  const rawConflicts = Array.isArray(raw.conflicts) ? raw.conflicts.filter(isObj) : [];
+  return {
+    available: true,
+    updatedAt: numOrNull(raw.updatedAt),
+    failClosed: raw.failClosed === true,
+    degradedProviderCount: providers.filter(p => p.status !== 'ok').length,
+    providerCount: providers.length,
+    claimCount: claims.length,
+    conflictCount: rawConflicts.length,
+    quotaCount: quotas.length,
+    activeReservationCount: numOrNull(raw.activeReservationCount) ?? 0,
+    conflicts: rawConflicts.slice(0, 12).map(c => {
+      const k = strOrNull(c.kind);
+      return {
+        kind: k === 'overlap' || k === 'provider_fault' || k === 'quota_exceeded' ? k : 'other',
+        venue: strOrNull(c.venue) ?? 'unknown',
+        accountMasked: strOrNull(c.accountMasked),
+        symbol: strOrNull(c.symbol) ?? 'UNKNOWN',
+        modules: Array.isArray(c.modules) ? c.modules.filter((m): m is string => typeof m === 'string').slice(0, 6) : [],
+        reason: strOrNull(c.reason) ?? '存在同账户标的占用冲突',
+      };
+    }),
+  };
+}
+
+export function effectiveL205(overview: GlobalRiskOverview, external: L205OverviewSummary | null): L205OverviewSummary {
+  if (overview.l205.available) return overview.l205;
+  if (external && external.available) return external;
+  return overview.l205;
+}
+
+export function effectiveOverallLevel(overview: GlobalRiskOverview, l205: L205OverviewSummary): RiskLevel {
+  if (overview.overallLevel === 'danger') return 'danger';
+  if (l205.available && (l205.conflictCount > 0 || l205.failClosed)) return 'danger';
+  if (overview.overallLevel === 'warn') return 'warn';
+  if (l205.available && l205.degradedProviderCount > 0) return 'warn';
+  return 'normal';
+}

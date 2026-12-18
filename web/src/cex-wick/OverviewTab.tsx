@@ -38,7 +38,7 @@ import {
   venueHealthLabel,
   venueHealthTone,
   type CexWickStatePayload,
-} from '../cex-wick-form.ts';
+} from './cex-wick-form.ts';
 import {
   BADGE_MAP,
   PositionOrdersPanel,

@@ -266,7 +266,7 @@ test('飞书：海力士任务写各腿数量、均价与溢价率；未结束�
 }));
 
 test('页面表单：等金额与按数量两种意图、校验、按持仓填平仓数量', async () => {
-  const { DEFAULT_HYNIX_FORM, closeQuantities, describeHynixIntent, hynixFormToIntent } = await import('../web/src/hynix-form.ts');
+  const { DEFAULT_HYNIX_FORM, closeQuantities, describeHynixIntent, hynixFormToIntent } = await import('../web/src/dual-leg/hynix-form.ts');
   const open = hynixFormToIntent({ ...DEFAULT_HYNIX_FORM, notional: '1000' });
   assert.ok('intent' in open);
   assert.deepEqual(open.intent.legs.map(item => [item.symbol, item.side, item.notional, item.quantity]), [['SKHYUSDT', 'short', '1000', undefined], ['SKHYNIXUSDT', 'long', '1000', undefined]]);

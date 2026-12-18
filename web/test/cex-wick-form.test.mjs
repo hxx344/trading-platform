@@ -20,7 +20,7 @@ import {
   validateSetupForm,
   venueHealthLabel,
   venueHealthTone,
-} from '../src/cex-wick-form.ts';
+} from '../src/cex-wick/cex-wick-form.ts';
 
 test('录制最近样本按表校验场所和合约，逐笔及盘口缺任一条件都不能提交', () => {
   for (const table of ['books', 'trades']) {

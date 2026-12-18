@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SCAN_HISTORY_MS, parseChainArbScan } from '../../src/chain-arb/scan-model.ts';
-import { chainArbQuery } from '../src/chain-arb-form.ts';
+import { chainArbQuery } from '../src/chain-arb/chain-arb-form.ts';
 import { ALL_SCAN_VENUES, DEFAULT_BACKGROUND_SETTINGS } from '../../src/chain-arb/background-model.ts';
 import { backgroundBands, backgroundDraft, initialScanForm, readTimedScan, reviewScanRow, saveBackgroundDraft, scanBands,
-  scanQuery, venueScanForm } from '../src/chain-arb-scan-form.ts';
+  scanQuery, venueScanForm } from '../src/chain-arb/chain-arb-scan-form.ts';
 
 test('an all-chain scan needs no token identifiers and normalizes budgets, fees and explicit extra costs', () => {
   const { path, input } = scanQuery({ ...initialScanForm, amount: ' 2345.00 ', perpCosts: '0.9' });

@@ -7,7 +7,7 @@ import {
   formatKoruRebalanceSummary, formatSignedPct, formatUsd4, jobActionLabel,
   koruRebalanceConfigToDraft, koruRebalanceOutcomeLabel, settingsToDraft, validateAutoRuleDraft,
   validateEventDraft, validateKoruRebalanceConfigDraft, validateSettingsDraft,
-} from '../src/exdiv-arb-form.ts';
+} from '../src/exdiv-arb/exdiv-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { breadcrumbOf, navEntries } from '../src/workspace-nav.ts';
 

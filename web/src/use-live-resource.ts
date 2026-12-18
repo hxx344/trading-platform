@@ -2,8 +2,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
 import { createResourceStore, monitorGenerationChanged, readAccessDenied, type DisplayRetention, type ResourceSnapshot, type Subscription } from './live-resource.ts';
-import type { FlashView, MovesView } from './news.ts';
-import { READ_SESSION_EXPIRED } from './read-cache-events.ts';
+import type { FlashView, MovesView } from './news/news.ts';
+import { READ_SESSION_EXPIRED } from './shared/read-cache-events.ts';
 import type { StateView } from '../../src/fundingbook/views.ts';
 
 // 工作台只读页面的共享读取入口，调度与失效规则见 live-resource.ts。

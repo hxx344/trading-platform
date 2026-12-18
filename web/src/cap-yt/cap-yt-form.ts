@@ -1,0 +1,464 @@
+// Cap Pendle YT-stcUSD 监控页的纯解析、格式化、校验与 SvgPlot 序列构造（无 DOM 依赖，供单元测试直引）。
+import { CAP_YT_CAMPAIGN } from '../../../src/cap-yt/contracts.ts';
+import { capYtSourcesAt, capYtVenueAt, type CapYtHistoryPoint, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
+import { niceAxis } from '../svg-plot-geometry.ts';
+
+export const CAP_YT_SNAPSHOT_PATH = '/api/cap-yt';
+export const CAP_YT_HISTORY_PATH = '/api/cap-yt/history';
+export const CAP_YT_REFRESH_PATH = '/api/cap-yt/refresh';
+export const CAP_YT_COST_BASIS_PATH = '/api/cap-yt/cost-basis';
+export const CAP_YT_HEDGE_SAVE_PATH = '/api/cap-yt/hedges/save';
+export const CAP_YT_HEDGE_DELETE_PATH = '/api/cap-yt/hedges/delete';
+
+export const CAP_YT_POLL_MS = 15_000;
+export const CAP_YT_HISTORY_POLL_MS = 60_000;
+export const CAP_YT_READ_TIMEOUT_MS = 12_000;
+
+export type CapYtChartTab = 'yt' | 'cap' | 'decay';
+
+export const CAP_YT_CHART_TABS: readonly { id: CapYtChartTab; label: string }[] = [
+  { id: 'yt', label: '全网合格 YT 规模' },
+  { id: 'cap', label: '全网累计已发 $CAP' },
+  { id: 'decay', label: 'YT 日衰减 / 日 CAP 奖励' },
+];
+
+export const CAP_YT_RANGE_OPTIONS: readonly { id: CapYtHistoryRange; label: string }[] = [
+  { id: '7d', label: '7天' },
+  { id: '30d', label: '30天' },
+  { id: 'all', label: '全部' },
+];
+
+export interface CapYtPlotRow {
+  time: number;
+  ytM: number | null;
+  capM: number | null;
+  holders: number | null;
+  /** 全网 YT 每日时间衰减价值占全网每日 $CAP 奖励价值的百分比（仅 decay 页签，来自本地采样）。 */
+  decayPct?: number | null;
+  decayUsdPerDay?: number | null;
+  rewardUsdPerDay?: number | null;
+}
+
+export interface CapYtPlotData {
+  rows: CapYtPlotRow[];
+  hoverRows: CapYtPlotRow[];
+  xDomain: [number, number];
+  yDomain: [number, number];
+  yTicks: number[];
+  hasData: boolean;
+}
+
+export function parseCapYtSnapshot(raw: unknown): CapYtSnapshotView {
+  if (!raw || typeof raw !== 'object') throw new Error('Cap YT 快照格式无效');
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.generatedAt !== 'number' || !rec.campaign || !rec.market || !rec.position || !rec.hedge || !rec.sources) {
+    throw new Error('Cap YT 快照缺少必要字段');
+  }
+  return raw as CapYtSnapshotView;
+}
+
+/** 并行写入、刷新和轮询可能乱序返回。同毫秒无法判断先后时重新读取。 */
+export function createCapYtSnapshotReceiver(clock: () => number = Date.now) {
+  let latestAt = -Infinity;
+  let serverOffset = -Infinity;
+  const observe = (snapshot: CapYtSnapshotView | null) => {
+    if (!snapshot) return;
+    latestAt = Math.max(latestAt, snapshot.generatedAt);
+    // 延迟收到的应答不能令服务器时间倒退，从而使同一份已过期持仓再次生效。
+    serverOffset = Math.max(serverOffset, snapshot.generatedAt - clock());
+  };
+  return {
+    observe,
+    serverNow(generatedAt: number, localNow: number) {
+      return Math.max(generatedAt, localNow + serverOffset);
+    },
+    parse(raw: unknown) {
+      // 轮询结果进入 React 的更新队列前就记录时间，避免同批到达的旧 POST 抢先提交。
+      const snapshot = parseCapYtSnapshot(raw);
+      observe(snapshot);
+      return snapshot;
+    },
+    publish(next: CapYtSnapshotView, target: { commit(value: CapYtSnapshotView): void; refresh(): Promise<void> }) {
+      if (next.generatedAt < latestAt) return;
+      if (next.generatedAt === latestAt) {
+        void target.refresh();
+        return;
+      }
+      observe(next);
+      target.commit(next);
+    },
+  };
+}
+
+/** 两次读取间价格也会过期。保留不依赖 CAP 现价的保本价、YT 估值与交易所自身的浮盈亏。 */
+export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
+  const sources = capYtSourcesAt(data.sources, at, data.staleAfterMs);
+  const funding = data.funding.map(row => capYtVenueAt(row, at, data.staleAfterMs));
+  if (sources.price.ok) return { ...data, sources, funding };
+  return {
+    ...data, sources, funding,
+    market: { ...data.market, capPriceUsd: null, capPriceSource: null },
+    position: { ...data.position, dailyAccrualUsdNow: null, expectedCapValueUsd: null, netPnlUsd: null, roiPct: null },
+    scenarios: data.scenarios.map(row => ({
+      ...row, expectedCapValueUsd: null, expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, hedgedNetPnlUsd: null,
+    })),
+    hedge: {
+      ...data.hedge,
+      positions: data.hedge.positions.map(row => row.source === 'manual'
+        ? { ...row, markPriceUsd: null, unrealizedPnlUsd: null } : row),
+    },
+  };
+}
+
+export function parseCapYtHistory(raw: unknown): CapYtHistoryView {
+  if (!raw || typeof raw !== 'object') throw new Error('Cap YT 历史数据格式无效');
+  const rec = raw as Record<string, unknown>;
+  if (!Array.isArray(rec.campaignPoints) || !Array.isArray(rec.localSamples) || typeof rec.from !== 'number' || typeof rec.to !== 'number') {
+    throw new Error('Cap YT 历史数据缺少序列字段');
+  }
+  return raw as CapYtHistoryView;
+}
+
+const DAY_MS = 86_400_000;
+
+function posNum(v: number | null): number | null {
+  return v !== null && Number.isFinite(v) && v > 0 ? v : null;
+}
+
+/**
+ * YT 线性衰减到到期归零：全网每日衰减价值 = 全网 YT × YT 价格 / 剩余天数；
+ * 全网每日奖励价值 = 当期奖励池 / 活动总天数 × $CAP 价格（池子口径与快照 dailyEmissionCap 一致，达扩容门槛按扩容池）。
+ */
+export function capYtDecayRow(p: CapYtHistoryPoint): CapYtPlotRow {
+  const ytTotal = posNum(p.ytTotal);
+  const ytPrice = posNum(p.ytPriceUsd);
+  const capPrice = posNum(p.capPriceUsd);
+  const daysLeft = (CAP_YT_CAMPAIGN.maturityMs - p.at) / DAY_MS;
+  const totalDays = (CAP_YT_CAMPAIGN.maturityMs - CAP_YT_CAMPAIGN.startMs) / DAY_MS;
+  let decayUsdPerDay: number | null = null;
+  let rewardUsdPerDay: number | null = null;
+  if (ytTotal !== null && ytPrice !== null && daysLeft > 0) decayUsdPerDay = ytTotal * ytPrice / daysLeft;
+  if (ytTotal !== null && capPrice !== null) {
+    const pool = ytTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold ? CAP_YT_CAMPAIGN.expandedCapPool : CAP_YT_CAMPAIGN.baseCapPool;
+    rewardUsdPerDay = pool / totalDays * capPrice;
+  }
+  return {
+    time: p.at,
+    ytM: ytTotal !== null ? ytTotal / 1_000_000 : null,
+    capM: null,
+    holders: p.holders,
+    decayPct: decayUsdPerDay !== null && rewardUsdPerDay !== null ? decayUsdPerDay / rewardUsdPerDay * 100 : null,
+    decayUsdPerDay,
+    rewardUsdPerDay,
+  };
+}
+
+export function buildCapYtPlotData(history: CapYtHistoryView, tab: CapYtChartTab): CapYtPlotData {
+  // 官方序列不含价格，decay 页签改用本模块 5 分钟采样（含 YT / $CAP 价格）。
+  const rows: CapYtPlotRow[] = tab === 'decay'
+    ? history.localSamples.filter(p => Number.isFinite(p.at)).sort((a, b) => a.at - b.at).map(capYtDecayRow)
+    : history.campaignPoints
+      .filter(p => Number.isFinite(p.at))
+      .map(p => ({
+        time: p.at,
+        ytM: p.ytTotal !== null && Number.isFinite(p.ytTotal) ? p.ytTotal / 1_000_000 : null,
+        capM: p.cumulativeCapAllocated !== null && Number.isFinite(p.cumulativeCapAllocated) ? p.cumulativeCapAllocated / 1_000_000 : null,
+        holders: p.holders,
+      }));
+
+  const key = tab === 'yt' ? 'ytM' : tab === 'cap' ? 'capM' : 'decayPct';
+  const values = rows.map(r => r[key]).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  if (!rows.length || !values.length) {
+    return {
+      rows: [],
+      hoverRows: [],
+      xDomain: [history.from, Math.max(history.to, history.from + 3_600_000)],
+      yDomain: [0, 1],
+      yTicks: [0, 0.5, 1],
+      hasData: false,
+    };
+  }
+
+  const firstAt = rows[0]!.time;
+  const lastAt = rows[rows.length - 1]!.time;
+  const xMin = firstAt;
+  const xMax = lastAt > firstAt ? lastAt : firstAt + 3_600_000;
+  const minVal = Math.min(...values);
+  const maxVal = Math.max(...values);
+  const pad = Math.max((maxVal - minVal) * 0.12, maxVal * 0.08, 0.25);
+  const axis = niceAxis(Math.max(0, minVal - pad), maxVal + pad, 5);
+
+  return {
+    rows,
+    hoverRows: rows,
+    xDomain: [xMin, xMax],
+    yDomain: axis.domain,
+    yTicks: axis.ticks,
+    hasData: true,
+  };
+}
+
+export function chartXTick(range: CapYtHistoryRange): (time: number) => string {
+  return (time: number) => {
+    const d = new Date(time);
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    if (range === '7d') {
+      const hh = String(d.getHours()).padStart(2, '0');
+      return `${m}/${day} ${hh}:00`;
+    }
+    return `${m}/${day}`;
+  };
+}
+
+export function fmtDateTime(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return '—';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function fmtIsoShort(iso: string | null): string {
+  if (!iso) return '—';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '—';
+  return fmtDateTime(ms);
+}
+
+export function fmtAge(atMs: number | null, nowMs: number): string {
+  if (atMs === null || !Number.isFinite(atMs)) return '未采样';
+  const sec = Math.max(0, Math.floor((nowMs - atMs) / 1000));
+  if (sec < 60) return `${sec}秒前`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}分钟前`;
+  return `${Math.floor(sec / 3600)}小时前`;
+}
+
+export function fmtCompactNum(v: number | null, digits = 2): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  const abs = Math.abs(v);
+  const sign = v < 0 ? '-' : '';
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(digits)}M`;
+  if (abs >= 10_000) return `${sign}${(abs / 1_000).toFixed(1)}k`;
+  return `${sign}${abs.toLocaleString('en-US', { maximumFractionDigits: digits })}`;
+}
+
+export function fmtCapQty(v: number | null, digits = 1): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  return v.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: digits });
+}
+
+export function fmtUsd(v: number | null, digits = 2): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  const sign = v < 0 ? '-' : '';
+  return `${sign}$${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+}
+
+export function fmtSignedUsd(v: number | null, digits = 2): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  const sign = v > 0 ? '+' : v < 0 ? '-' : '';
+  return `${sign}$${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+}
+
+export function fmtCompactUsd(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  const sign = v < 0 ? '-' : '';
+  return `${sign}$${fmtCompactNum(Math.abs(v), 2)}`;
+}
+
+export function fmtPriceUsd(v: number | null, digits = 5): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  return `$${v.toFixed(digits)}`;
+}
+
+export function fmtPct(v: number | null, digits = 2): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  return `${v.toFixed(digits)}%`;
+}
+
+export function fmtSignedPct(v: number | null, digits = 2): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  const sign = v > 0 ? '+' : '';
+  return `${sign}${v.toFixed(digits)}%`;
+}
+
+export function fmtDays(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  return `${v.toFixed(1)} 天`;
+}
+
+export interface CapYtMaturityProgress {
+  startAt: number;
+  maturityAt: number;
+  totalDays: number;
+  elapsedDays: number;
+  daysLeft: number;
+  remainingMs: number;
+  elapsedPct: number;
+  remainingPct: number;
+  status: 'before_start' | 'active' | 'matured';
+  untilStartMs: number;
+}
+
+/** 按服务端同步时钟计算 YT 活动起息至到期的时间进度，避免浏览器本地时钟偏差。 */
+export function computeCapYtMaturityProgress(
+  campaign: Pick<CapYtSnapshotView['campaign'], 'startAt' | 'maturityAt' | 'daysLeft' | 'totalDays'>,
+  nowMs: number,
+): CapYtMaturityProgress {
+  const startAt = Number.isFinite(campaign.startAt) ? campaign.startAt : CAP_YT_CAMPAIGN.startMs;
+  const maturityAt = Number.isFinite(campaign.maturityAt) ? campaign.maturityAt : CAP_YT_CAMPAIGN.maturityMs;
+  const fallbackDaysLeft = Number.isFinite(campaign.daysLeft) ? Math.max(0, campaign.daysLeft) : 0;
+  const now = Number.isFinite(nowMs) ? nowMs : maturityAt - fallbackDaysLeft * DAY_MS;
+  const totalMs = maturityAt - startAt;
+  const remainingMs = Math.max(0, maturityAt - now);
+  const daysLeft = remainingMs / DAY_MS;
+
+  if (totalMs <= 0) {
+    const totalDays = Math.max(1, Number.isFinite(campaign.totalDays) && campaign.totalDays > 0 ? campaign.totalDays : 1);
+    const matured = now >= maturityAt;
+    return {
+      startAt,
+      maturityAt,
+      totalDays,
+      elapsedDays: matured ? totalDays : 0,
+      daysLeft,
+      remainingMs,
+      elapsedPct: matured ? 100 : 0,
+      remainingPct: matured ? 0 : 100,
+      status: matured ? 'matured' : 'before_start',
+      untilStartMs: Math.max(0, startAt - now),
+    };
+  }
+
+  const totalDays = totalMs / DAY_MS;
+  if (now < startAt) {
+    return {
+      startAt,
+      maturityAt,
+      totalDays,
+      elapsedDays: 0,
+      daysLeft,
+      remainingMs,
+      elapsedPct: 0,
+      remainingPct: 100,
+      status: 'before_start',
+      untilStartMs: startAt - now,
+    };
+  }
+  if (now >= maturityAt) {
+    return {
+      startAt,
+      maturityAt,
+      totalDays,
+      elapsedDays: totalDays,
+      daysLeft: 0,
+      remainingMs: 0,
+      elapsedPct: 100,
+      remainingPct: 0,
+      status: 'matured',
+      untilStartMs: 0,
+    };
+  }
+
+  const elapsedMs = now - startAt;
+  const elapsedPct = Math.max(0, Math.min(100, (elapsedMs / totalMs) * 100));
+  return {
+    startAt,
+    maturityAt,
+    totalDays,
+    elapsedDays: elapsedMs / DAY_MS,
+    daysLeft,
+    remainingMs,
+    elapsedPct,
+    remainingPct: 100 - elapsedPct,
+    status: 'active',
+    untilStartMs: 0,
+  };
+}
+
+export function fmtDurationLeft(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0 分钟';
+  if (ms < 60_000) return '不足 1 分钟';
+  const totalMinutes = Math.floor(ms / 60_000);
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  if (days >= 1) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
+  if (hours >= 1) return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
+  return `${minutes} 分钟`;
+}
+
+export function fmtUtcDateShort(ms: number): string {
+  if (!Number.isFinite(ms)) return '—';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+}
+
+export function fmtWalletTag(name: string, label: string): string {
+  return label ? `${name} (…${label})` : name;
+}
+
+const ETH_ADDR_RE = /0x[0-9a-fA-F]{40}/;
+
+export function parseCostBasisDraft(raw: string): { ok: true; value: number | null } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0 || n > 1e9) {
+    return { ok: false, error: '投入成本须为 0 至 10 亿之间的数字（留空清除）' };
+  }
+  return { ok: true, value: Math.round(n * 100) / 100 };
+}
+
+export interface ManualHedgeDraft {
+  id?: string;
+  venue: string;
+  qty: string;
+  entryPriceUsd: string;
+  note: string;
+}
+
+export const EMPTY_MANUAL_HEDGE_DRAFT: ManualHedgeDraft = {
+  venue: 'Binance',
+  qty: '',
+  entryPriceUsd: '',
+  note: '',
+};
+
+export function parseManualHedgeDraft(
+  draft: ManualHedgeDraft,
+): { ok: true; body: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string } } | { ok: false; error: string } {
+  const venue = draft.venue.trim();
+  if (!venue || venue.length > 40 || ETH_ADDR_RE.test(venue)) {
+    return { ok: false, error: '请填写 1–40 字符的交易所名称（不可含以太坊地址）' };
+  }
+  const qtyNum = Number(draft.qty.trim());
+  const roundedQty = Math.round(qtyNum * 10_000) / 10_000;
+  if (!draft.qty.trim() || !Number.isFinite(qtyNum) || roundedQty <= 0 || qtyNum > 1e10) {
+    return { ok: false, error: '做空 CAP 数量须为大于等于 0.0001 的有限数字' };
+  }
+  const priceTrim = draft.entryPriceUsd.trim();
+  let entryPriceUsd: number | null = null;
+  if (priceTrim) {
+    const p = Number(priceTrim);
+    const roundedPrice = Math.round(p * 1_000_000) / 1_000_000;
+    if (!Number.isFinite(p) || roundedPrice <= 0 || p > 1e6) {
+      return { ok: false, error: '开仓均价须为大于等于 $0.000001 的数字（或留空）' };
+    }
+    entryPriceUsd = roundedPrice;
+  }
+  const note = draft.note.trim();
+  if (note.length > 120 || ETH_ADDR_RE.test(note)) {
+    return { ok: false, error: '备注最长 120 字符且不可含以太坊地址' };
+  }
+  return {
+    ok: true,
+    body: {
+      ...(draft.id ? { id: draft.id } : {}),
+      venue,
+      qty: roundedQty,
+      entryPriceUsd,
+      note,
+    },
+  };
+}

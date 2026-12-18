@@ -11,7 +11,7 @@ import {
   type ExDivSortMode, type ExDivTab, koruRebalanceConfigToDraft, type KoruRebalanceConfigDraft,
   type SettingsDraft, settingsToDraft, validateAutoRuleDraft, validateEventDraft,
   validateKoruRebalanceConfigDraft, validateSettingsDraft,
-} from '../exdiv-arb-form.ts';
+} from './exdiv-arb-form.ts';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import {
   eventToDraft, type ExDivBanner, jobStatusLabel,

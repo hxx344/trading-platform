@@ -709,10 +709,10 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
         const interrupted = new Promise<null>(resolve => {
           wake = () => { if (needsLookup() || withdrawing) resolve(null); };
         });
-        const revision = fast?.revision, before = book.state.owned;
+        const revision = fast?.revision, before = book.state.owned, readStart = fast?.debitCount;
         let raw: Account | undefined, interruptedRead = false;
         const account = liveAccount(rt, maker, a => {
-          fast?.checkRest(a);
+          fast?.checkRest(a, readStart);
           raw = a;
         }).then(a => {
           if (!interruptedRead && !observeAccount(a)) requireOwned(book.state, a, now());

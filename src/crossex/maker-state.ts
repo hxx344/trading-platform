@@ -59,6 +59,9 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
   let remaining = maker.qty, lowShort = basis.short.mark;
   let reserved = direct ? makerReservation(basis.gate, plan, base, maker.price, remaining) : null;
   let readLimit: string | undefined, blockedByRead = false;
+  // The batch is bounded by the maker loop. Keep each debit until settlement
+  // so a late source cannot make already consumed buying power reappear.
+  const debits: { at: number; cost: string }[] = [];
   let meta = makerBase(base);
   const identities = { ...meta?.positions };
   const uncertainOrigin = venues.some(v => !new D(initial.positions[v]).isZero() && !identities[v]);
@@ -69,7 +72,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     if (pair) identities[venue] = [old?.[0] || pair[0], old?.[1] || pair[1]];
     if (changedPosition) throw conflict('专户持仓身份已变化，请核对归属');
   }
-  function checkRest(a: Account) {
+  function checkRest(a: Account, readStart = debits.length) {
     const ids = makerBase(a)?.positions;
     for (const v of venues) {
       if (!new D(a.positions[v]).isZero()) bindPosition(v, ids?.[v]);
@@ -78,7 +81,8 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     // Apply a veto when the read returns, *before* deciding whether to
     // refresh, withdraw, or credit a concurrent fill. An older observation
     // may tighten the budget but cannot create a new authorization.
-    readLimit = D.min(readLimit ?? a.available, a.available).toFixed();
+    const left = debits.slice(readStart).reduce((n, d) => n.minus(d.cost), new D(a.available));
+    readLimit = D.min(readLimit ?? left, left).toFixed();
     blockedByRead ||= !!a.openBlocked || (['GATE', 'BINANCE'] as const).some(v => {
       const limit = a.positionMaxLeverage?.[v];
       const tiers = base.risks[v] ?? (v === 'GATE' ? basis.gate : basis.short).rule?.tiers;
@@ -245,7 +249,8 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       if (channel === 'position') position(row);
       else if (channel === 'asset') {
         const update = margin(row, time, base);
-        observeLimit('available', time, update.available, () => {
+        const left = debits.reduce((n, d) => time <= d.at ? n.minus(d.cost) : n, new D(update.available));
+        observeLimit('available', time, left.toFixed(), () => {
           if (!fresh(time)) throw new Error();
           // The Gate balance may arrive after the hedge's newer balance.
           // Its veto was retained above. It cannot displace the newer proof.
@@ -368,6 +373,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
   }
   return {
     report, account, dispatch, restrict, invalidate, checkRest,
+    get debitCount() { return debits.length; },
     audit(a: Account) {
       if (maker.reduceOnly) return;
       if (blockedByRead || !makerBase(a)?.singleUsdt) {
@@ -378,7 +384,14 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     debit(q: Quote, risk: MarketHedgeRisk, result: Order) {
       if (!direct || maker.reduceOnly) return;
       const cost = marketHedgeDebit(q, plan, risk, result.filled, result.average);
-      if (cost === null) { reserved = null; return; }
+      if (cost === null) { reserved = null; blockedByRead = true; return; }
+      debits.push({ at: result.at, cost });
+      const caps = limits.get('available')?.values;
+      if (caps) for (const [at, value] of caps) {
+        // Only a newer balance seen after the fill can include this debit.
+        if (at > result.at && assetRevision > fillRevision && at === funds?.at) continue;
+        caps.set(at, new D(value).minus(cost).toFixed());
+      }
       if (q.mark && lowShort) lowShort = D.min(q.mark, lowShort).toFixed();
       if (readLimit !== undefined) readLimit = new D(readLimit).minus(cost).toFixed();
       if (reserved !== null) reserved = new D(reserved).plus(cost).toFixed();

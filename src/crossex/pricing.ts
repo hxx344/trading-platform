@@ -641,9 +641,13 @@ export type MarketHedgeRisk = Pick<Account, 'openBlocked' | 'leverage' | 'positi
 export function makerReservation(gate: Quote, plan: Plan, account: Account, limit: string, remaining: string) {
   if (plan.action === 'close') return '0';
   if (!usesMarketHedge(plan) || gate.venue !== 'GATE' || !gate.rule || !gate.mark) return null;
-  // Reserve all outstanding Gate shares. Never rely on a refund of frozen IM.
-  return requiredForLeg(gate, new D(limit), new D(remaining), new D(account.positions.GATE),
-    new D(account.leverage.GATE), account.risks.GATE ?? gate.rule.tiers, plan.feeBps)?.toFixed() ?? null;
+  // Include the full maker even when the original position was flat.
+  const shares = new D(remaining), held = new D(account.positions.GATE), leverage = new D(account.leverage.GATE);
+  const tiers = account.risks.GATE ?? gate.rule.tiers;
+  const first = tierAt(tiers, held.times(gate.mark));
+  const last = tierAt(tiers, held.times(gate.mark).plus(shares.times(D.max(limit, gate.mark))));
+  if (first < 0 || last < 0 || tiers.slice(first, last + 1).some(t => leverage.gt(t.leverage))) return null;
+  return requiredForLeg(gate, new D(limit), shares, held, leverage, tiers, plan.feeBps)?.toFixed() ?? null;
 }
 
 // Charge only adverse changes. The Gate reserve already covers every new

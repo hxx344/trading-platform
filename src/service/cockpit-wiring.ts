@@ -61,6 +61,13 @@ export interface CockpitWiringInput {
       overviewState?(): unknown;
       stop(input: { requestId: string; expectedSessionId: unknown }, subject: string): Promise<unknown>;
       cancelAutoResume(): Promise<unknown>;
+      busy?(): string[];
+      preemptInFlightLiveTestOpens?(): {
+        preempted: boolean;
+        inFlightLiveTestOpens: number;
+        pendingLiveTxs: number;
+        unsettledLiveHedges: number;
+      };
     };
     flashLoopError?: () => string | null;
   } | null;
@@ -402,21 +409,64 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
           error: input.apyx?.flashLoopError?.() ?? 'flash_loop_unavailable',
         };
       }
+      // P0-1：无论循环贷处于何种状态（含 stopped + observe），急停先同步抢占中止任何在途主网实盘试单
+      const preemptBefore = fl.preemptInFlightLiveTestOpens?.();
       const before = fl.stateView();
       const status = isObj(before) ? strOrNull(before.status) : null;
       const sessionId = isObj(before) ? strOrNull(before.sessionId) : null;
       const autoResume = isObj(before) && isObj(before.autoResume) ? strOrNull(before.autoResume.state) : null;
       const autoPending = autoResume === 'pending' || autoResume === 'retrying';
+      let acted = false;
+      let actedMessage = '';
       if (status === 'running' || status === 'paused') {
         if (!sessionId) {
           return { status: 'failed', message: '循环贷处于活动态但缺少会话编号，无法确认停止', error: 'missing_session_id' };
         }
         await fl.stop({ requestId: ctx.deriveUuid('stop'), expectedSessionId: sessionId }, ctx.sessionId);
-        return { status: 'paused', pausedCount: 1, message: '已停止 Apyx 循环贷会话并关闭链上监听' };
-      }
-      if (autoPending) {
+        acted = true;
+        actedMessage = '已停止 Apyx 循环贷会话并关闭链上监听';
+      } else if (autoPending) {
         await fl.cancelAutoResume();
-        return { status: 'paused', pausedCount: 1, message: '已中止 Apyx 循环贷自动恢复' };
+        acted = true;
+        actedMessage = '已中止 Apyx 循环贷自动恢复';
+      }
+      const preemptAfter = acted ? fl.preemptInFlightLiveTestOpens?.() : preemptBefore;
+      const preempted = Boolean(preemptBefore?.preempted || preemptAfter?.preempted);
+      const after = fl.stateView();
+      const pendingLiveTxs = preemptAfter?.pendingLiveTxs ?? (
+        isObj(after) && Array.isArray(after.recentTxs)
+          ? after.recentTxs.filter(t => isObj(t) && t.mode === 'live' && (t.status === 'inflight' || t.status === 'prepared')).length
+          : 0
+      );
+      const unsettledLiveHedges = preemptAfter?.unsettledLiveHedges ?? (
+        isObj(after) && Array.isArray(after.activePositions)
+          ? after.activePositions.filter(p => isObj(p) && p.mode === 'live' && p.status === 'hedging').length
+          : 0
+      );
+      if (pendingLiveTxs > 0 || unsettledLiveHedges > 0) {
+        const prefix = acted
+          ? `${actedMessage}${preempted ? '并抢占中止在途实盘试单' : ''}`
+          : (preempted ? '已抢占中止在途 Apyx 循环贷实盘试单' : `Apyx 循环贷处于 ${status ?? 'stopped'}`);
+        const detail = [
+          pendingLiveTxs > 0 ? `${pendingLiveTxs} 笔在途链上交易` : '',
+          unsettledLiveHedges > 0 ? `${unsettledLiveHedges} 笔未结清实盘 STRC 对冲` : '',
+        ].filter(Boolean).join('、');
+        return {
+          status: 'unknown',
+          ...(acted || preempted ? { pausedCount: 1 } : {}),
+          message: `${prefix}，但仍有 ${detail} 尚未落定，请立即人工核对`,
+          error: pendingLiveTxs > 0 ? 'in_flight_tx' : 'unsettled_hedge',
+        };
+      }
+      if (acted) {
+        return {
+          status: 'paused',
+          pausedCount: 1,
+          message: preempted ? `${actedMessage}并抢占中止在途实盘试单` : actedMessage,
+        };
+      }
+      if (preempted) {
+        return { status: 'paused', pausedCount: 1, message: '已抢占中止在途 Apyx 循环贷实盘试单' };
       }
       return { status: 'idle', message: `循环贷已处于 ${status ?? 'stopped'}` };
     },

@@ -3020,10 +3020,18 @@ export function flashLoopLiveTestCloseBlocker(
 
   const onchainCol = rawToBigInt(oc.positionState.collateral);
   const onchainShares = rawToBigInt(oc.positionState.borrowShares);
-  if (onchainCol <= 0n && activeLive.length === 0) return '当前无活跃实盘持仓或金库链上 apyUSD 抵押可平仓';
+  if (onchainCol <= 0n) {
+    return activeLive.length > 0
+      ? '金库当前链上 apyUSD 抵押为 0，无法发链上平仓；如仍有 STRC 空单请改选「仅平清空单」或排查归档'
+      : '当前无活跃实盘持仓或金库链上 apyUSD 抵押可平仓';
+  }
 
   if (opts.closeMode === 'position') {
     if (!opts.positionId) return '请先选择要平仓的实盘持仓';
+    const target = activeLive.find(p => p.id === opts.positionId) ?? null;
+    if (!target) return '所选实盘持仓不存在或已结清';
+    if (target.status === 'hedging') return '所选持仓正在执行 STRC 开空对冲，请待对冲落定后再手动平仓';
+  } else if ((opts.closeMode === 'ratio_25' || opts.closeMode === 'ratio_50') && opts.positionId) {
     const target = activeLive.find(p => p.id === opts.positionId) ?? null;
     if (!target) return '所选实盘持仓不存在或已结清';
     if (target.status === 'hedging') return '所选持仓正在执行 STRC 开空对冲，请待对冲落定后再手动平仓';
@@ -3060,7 +3068,7 @@ export function flashLoopLiveTestOpenConfirmText(
   const guardLine = preview?.guardCheck?.message
     ? `金库买价护栏：${preview.guardCheck.message}`
     : (state.wallet.onchain?.vaultState
-      ? `金库 maxBuyPrice：${format1e8(state.wallet.onchain.vaultState.maxBuyPrice)} ${loanSymbol}/apyUSD`
+      ? `金库 maxBuyPrice：${format1e8(state.wallet.onchain.vaultState.maxBuyPrice, 6)} ${loanSymbol}/apyUSD`
       : null);
   const sizingLine = preview?.sizing
     ? `预检规模：本金 ${formatRawToken(preview.sizing.equityUsdc6, loanDecimals, 2)} ${loanSymbol} + 闪电贷 ${formatRawToken(preview.sizing.flashAmountUsdc6, loanDecimals, 2)} ${loanSymbol} · LTV ${formatLtvBps(preview.sizing.effectiveOracleLtvBps)} · 预期 HF ${preview.sizing.projectedHf !== null ? preview.sizing.projectedHf.toFixed(3) : '—'}`

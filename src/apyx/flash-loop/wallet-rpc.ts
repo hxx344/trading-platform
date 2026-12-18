@@ -766,6 +766,32 @@ export async function refreshWalletOnchainState(eng: FlashLoopEngineHost,
   return updated && Boolean(eng.onchainStatus?.positionState && !eng.onchainError && !eng.onchainStatus.error);
 }
 
+/**
+ * 纯只读链上快照采集（供 liveTestPreview 预检使用）：
+ * - 不改写 eng.onchainStatus / eng.onchainError / eng.lastWalletPollAt / eng.lastBlockNumber / eng.vaultSeenHeight，
+ *   客户端中途断开或超时绝不污染运行态 Keeper、对账或总览健康判定。
+ */
+export async function readWalletOnchainSnapshotReadOnly(
+  eng: FlashLoopEngineHost,
+  signal: AbortSignal,
+): Promise<{ status: FlashLoopOnchainStatus | null; error: string | null }> {
+  if (!eng.wallet) return { status: null, error: null };
+  if (eng.closed || signal.aborted) {
+    return { status: null, error: signal.aborted ? '预检请求已取消' : '引擎已关闭' };
+  }
+  const wallet = eng.ensureWalletOnDisk(eng.wallet);
+  if (!wallet) {
+    return { status: null, error: '磁盘循环贷热钱包已移除或变更（L207）' };
+  }
+  const rpc = eng.createExecutionRpc(wallet, signal);
+  try {
+    const next = await readBoundFlashLoopVault(eng, rpc, wallet, false, false);
+    return { status: next, error: next.error };
+  } catch (error) {
+    return { status: null, error: sanitizeFlashLoopError(error) };
+  }
+}
+
 export async function refreshL205Status(eng: FlashLoopEngineHost, signal: AbortSignal, force = false): Promise<void> {
   if (!eng.hedgeActiveForCurrentConfig('live')) {
     eng.l205BlockedReason = null;
@@ -899,6 +925,117 @@ export async function refreshL205Status(eng: FlashLoopEngineHost, signal: AbortS
     eng.l205BlockedReason = null;
   } catch (error) {
     eng.l205BlockedReason = `L205 隔离核验读取失败（fail-closed）：${sanitizeFlashLoopError(error)}`;
+  }
+}
+
+/**
+ * 纯只读 L205 隔离核验（供 liveTestPreview 预检使用）：
+ * - 不入对冲串行队列（queued: false）、不写 eng.l205BlockedReason / eng.lastL205CheckAt、不写 SQLite、不触发告警。
+ */
+export async function checkL205StatusReadOnly(eng: FlashLoopEngineHost, signal: AbortSignal): Promise<string | null> {
+  if (!eng.hedgeActiveForCurrentConfig('live')) return null;
+  if (!eng.binance || !eng.binanceBinding) {
+    return '未配置 Binance 执行账户（需先启用 oil 的 Binance 账户）';
+  }
+  const key = hedgeAccountKey(eng.binanceBinding);
+  if (!key) return 'Binance 执行账户绑定无效';
+
+  try {
+    if (eng.l205Coordinator) {
+      const res = await eng.l205Coordinator.verifyAccount({
+        engineId: 'flash_loop',
+        binance: eng.binance,
+        binding: eng.binanceBinding,
+        signal,
+        queued: false,
+        extraExternal: {
+          readLocalL205: eng.readLocalL205,
+          peerBusySymbols: eng.peerBusySymbols,
+        },
+        selfLedgerFallback: eng.readSelfLedger(key),
+      });
+      if (res.status === 'busy_inflight') {
+        return eng.l205BlockedReason ?? 'L205 同账户对冲正在进行中，请稍后重试预检';
+      }
+      if (res.status === 'blocked') {
+        return res.reason ?? 'L205 共享子账本核验未通过';
+      }
+      const degraded = eng.l205Coordinator.degradedReason('flash_loop', key);
+      return degraded ?? null;
+    }
+
+    if (eng.readLocalL205) {
+      const hit = eng.readLocalL205().get(APYX_HEDGE_SYMBOL);
+      if (hit) return `L205 本地冲突：${hit}`;
+    }
+    if (eng.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
+      return `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被 Apyx CoW 或其他模块占用`;
+    }
+    if (eng.hedger.activeInFlightCount() > 0) {
+      return eng.l205BlockedReason ?? 'L205 对冲正在进行中，请稍后重试预检';
+    }
+    const ledger = eng.readSelfLedger(key);
+    if (ledger.ledgerError) return `L205 本地账本异常：${ledger.ledgerError}`;
+    if (ledger.hasUnknownBinding) return 'L205 阻断：存在原 Binance 账户不明的实盘循环贷持仓或委托';
+
+    if (typeof eng.binance.account === 'function') {
+      const snap = await eng.binance.account(eng.binanceBinding, [APYX_HEDGE_SYMBOL], { signal });
+      if (snap.venue !== 'binance' || snap.accountId !== eng.binanceBinding.accountId) {
+        return 'Binance 返回的真实账户与原绑定不一致';
+      }
+      if (eng.hedger.activeInFlightCount() > 0) {
+        return eng.l205BlockedReason ?? 'L205 对冲正在进行中，请稍后重试预检';
+      }
+      let remoteShort = '0';
+      for (const row of snap.positions) {
+        if (row.symbol.toUpperCase() !== APYX_HEDGE_SYMBOL) continue;
+        if (row.side === 'long' && !isZero(row.quantity)) {
+          return `L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${row.quantity}`;
+        }
+        if (row.side === 'short') remoteShort = add(remoteShort, row.quantity);
+      }
+      const diff = cmp(remoteShort, ledger.ownNetShort);
+      if (diff !== 0) {
+        return diff < 0
+          ? `L205 冲突：Binance ${APYX_HEDGE_SYMBOL} 实际空仓（${remoteShort}）低于本模块账本（${ledger.ownNetShort}）（疑似 ADL 减仓或外部平仓）`
+          : `L205 冲突：Binance ${APYX_HEDGE_SYMBOL} 实际空仓（${remoteShort}）超出本模块账本（${ledger.ownNetShort}）`;
+      }
+      const extOpen = snap.openOrders.filter(o => o.symbol.toUpperCase() === APYX_HEDGE_SYMBOL);
+      if (extOpen.length > 0) {
+        return `L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 挂单或条件单`;
+      }
+      return null;
+    }
+
+    if (eng.binance.nativePositions) {
+      const posSnap = await eng.binance.nativePositions(eng.binanceBinding, { symbols: [APYX_HEDGE_SYMBOL], signal });
+      if (eng.hedger.activeInFlightCount() > 0) {
+        return eng.l205BlockedReason ?? 'L205 对冲正在进行中，请稍后重试预检';
+      }
+      let remoteShort = '0';
+      for (const row of posSnap.positions) {
+        if (row.symbol.toUpperCase() !== APYX_HEDGE_SYMBOL) continue;
+        if (row.side === 'long' && !isZero(row.quantity)) {
+          return `L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${row.quantity}`;
+        }
+        if (row.side === 'short') remoteShort = add(remoteShort, row.quantity);
+      }
+      if (cmp(remoteShort, ledger.ownNetShort) !== 0) {
+        return `L205 冲突：Binance ${APYX_HEDGE_SYMBOL} 实际空仓（${remoteShort}）与本模块账本（${ledger.ownNetShort}）不一致`;
+      }
+    }
+    if (eng.binance.allOpenOrderSymbols) {
+      const openSyms = await eng.binance.allOpenOrderSymbols(eng.binanceBinding, { signal });
+      if (eng.hedger.activeInFlightCount() > 0) {
+        return eng.l205BlockedReason ?? 'L205 对冲正在进行中，请稍后重试预检';
+      }
+      if (openSyms.some(s => s.toUpperCase() === APYX_HEDGE_SYMBOL)) {
+        return `L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 挂单或条件单`;
+      }
+    }
+    return null;
+  } catch (error) {
+    return `L205 隔离核验读取失败（fail-closed）：${sanitizeFlashLoopError(error)}`;
   }
 }
 

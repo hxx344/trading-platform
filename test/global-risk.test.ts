@@ -1945,3 +1945,80 @@ test('v0.320.0 模拟排噪与轻量投影对齐：apyx-exec/flash-loop/mev 在�
   assert.equal(mevStrat?.pendingCount, 1);
   assert.equal(overview.strategySummary.simulated, 0);
 });
+
+test('cockpit-wiring：apyx-flash-loop 全局 Kill-Switch 在 stopped+observe 下抢占在途 liveTestOpen，并对已落盘未决交易返 unknown', async t => {
+  const tmp = makeTempDir();
+  let preemptCalls = 0;
+  let stopCalls = 0;
+  let scenario: 'in_flight_preempt' | 'pending_tx' | 'pure_idle' = 'in_flight_preempt';
+
+  const runtime = openCockpit({
+    dir: tmp.dir,
+    log() {},
+    apyx: {
+      view: () => ({}),
+      flashLoop: {
+        stateView: () => ({
+          status: 'stopped',
+          mode: 'observe',
+          sessionId: null,
+          recentTxs: scenario === 'pending_tx' ? [{ id: 'tx-1', mode: 'live', status: 'inflight' }] : [],
+          activePositions: [],
+        }),
+        stop: async () => { stopCalls += 1; return { ok: true }; },
+        cancelAutoResume: async () => ({ ok: true }),
+        preemptInFlightLiveTestOpens: () => {
+          preemptCalls += 1;
+          if (scenario === 'in_flight_preempt') {
+            return { preempted: true, inFlightLiveTestOpens: 1, pendingLiveTxs: 0, unsettledLiveHedges: 0 };
+          }
+          if (scenario === 'pending_tx') {
+            return { preempted: true, inFlightLiveTestOpens: 1, pendingLiveTxs: 1, unsettledLiveHedges: 0 };
+          }
+          return { preempted: false, inFlightLiveTestOpens: 0, pendingLiveTxs: 0, unsettledLiveHedges: 0 };
+        },
+        busy: () => (scenario === 'pure_idle' ? [] : ['apyx-flash-loop:live-test-open']),
+      },
+    },
+  });
+  t.after(() => { runtime.close(); tmp.cleanup(); });
+
+  // 1) stopped + observe 下存在签名前在途 liveTestOpen -> 抢占成功且返回 paused (pausedCount: 1)，绝不可误报 idle
+  scenario = 'in_flight_preempt';
+  const r1 = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'fl-lt-ks-001',
+    modules: ['apyx-flash-loop'],
+  }, 'sess-ks');
+  assert.equal(preemptCalls, 1);
+  assert.equal(stopCalls, 0);
+  const m1 = r1.modules.find(m => m.module === 'apyx-flash-loop');
+  assert.equal(m1?.status, 'paused');
+  assert.equal(m1?.pausedCount, 1);
+  assert.equal(r1.allConfirmedStopped, true);
+
+  // 2) 已签名落盘未决实盘交易（pendingLiveTxs > 0）-> fail-closed 返回 unknown (error: in_flight_tx)
+  scenario = 'pending_tx';
+  const r2 = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'fl-lt-ks-002',
+    modules: ['apyx-flash-loop'],
+  }, 'sess-ks');
+  assert.equal(preemptCalls, 2);
+  const m2 = r2.modules.find(m => m.module === 'apyx-flash-loop');
+  assert.equal(m2?.status, 'unknown');
+  assert.equal(m2?.error, 'in_flight_tx');
+  assert.equal(r2.allConfirmedStopped, false);
+
+  // 3) 无在途试单、无未决交易/对冲 -> 正常返回 idle
+  scenario = 'pure_idle';
+  const r3 = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'fl-lt-ks-003',
+    modules: ['apyx-flash-loop'],
+  }, 'sess-ks');
+  assert.equal(preemptCalls, 3);
+  const m3 = r3.modules.find(m => m.module === 'apyx-flash-loop');
+  assert.equal(m3?.status, 'idle');
+  assert.equal(r3.allConfirmedStopped, true);
+});

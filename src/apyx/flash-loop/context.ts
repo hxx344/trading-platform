@@ -120,6 +120,7 @@ export interface FlashLoopEngineHost {
   rotatingOperator: boolean;
   maintenanceInFlight: number;
   inFlightLiveTestOpenCount: number;
+  readonly liveTestOpenAbortCtrls: Set<AbortController>;
   lifecycleQueue: Promise<unknown>;
   txExecQueue: Promise<unknown>;
   reconcileQueue: Promise<void>;
@@ -160,6 +161,12 @@ export interface FlashLoopEngineHost {
   isHighFreqNeeded(): boolean;
   busy(): string[];
   busySymbols(): ReadonlySet<string>;
+  preemptInFlightLiveTestOpens(): {
+    preempted: boolean;
+    inFlightLiveTestOpens: number;
+    pendingLiveTxs: number;
+    unsettledLiveHedges: number;
+  };
   command(requestId: string, subject: string): FlashLoopCommandRecord | null;
   recordVerifiedHttpBlock(blockNumber: number, observedAtMs?: number): void;
   resetBlockHeightState(clearOnchain?: boolean): void;
@@ -188,11 +195,13 @@ export interface FlashLoopEngineHost {
   };
   createExecutionRpc(wallet: FlashLoopWalletFile | null, signal: AbortSignal): RpcClient;
   refreshWalletOnchainState(signal: AbortSignal, force?: boolean, minBlockNumber?: number, allowHeadReuse?: boolean): Promise<boolean>;
+  readWalletOnchainSnapshotReadOnly(signal: AbortSignal): Promise<{ status: FlashLoopOnchainStatus | null; error: string | null }>;
   refreshL205Status(signal: AbortSignal, force?: boolean): Promise<void>;
-  sampleStrcPrice(snap: ApyxSnapshotView, signal: AbortSignal, forMode?: FlashLoopMode): Promise<{ price: number | null; fresh: boolean; fromBinanceConnector: boolean }>;
+  checkL205StatusReadOnly(signal: AbortSignal): Promise<string | null>;
+  sampleStrcPrice(snap: ApyxSnapshotView, signal: AbortSignal, forMode?: FlashLoopMode, readOnly?: boolean): Promise<{ price: number | null; fresh: boolean; fromBinanceConnector: boolean }>;
   openingStrcAtSign(snap: ApyxSnapshotView): { price: number | null; fromBinance: boolean };
   computeStrcDrop5mPct(): number | null;
-  deriveMarketContext(snap: ApyxSnapshotView, strcOverride?: number | null, forMode?: FlashLoopMode, strcFromBinance?: boolean): {
+  deriveMarketContext(snap: ApyxSnapshotView, strcOverride?: number | null, forMode?: FlashLoopMode, strcFromBinance?: boolean, onchainOverride?: FlashLoopOnchainStatus | null): {
     marketMeta: ActiveFlashLoopMarketMeta;
     morphoMarket: ApyxSnapshotView['morpho']['markets'][number] | null;
     availableUsdc6: bigint | null;
@@ -235,10 +244,10 @@ export interface FlashLoopEngineHost {
     openingBasis: ReturnType<typeof openingBasis>;
     morphoSingletonLoanBalanceRaw: bigint | null;
   };
-  checkFundamentalAnomalies(snap: ApyxSnapshotView, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>): { ok: true } | { ok: false; code: string; message: string; halt: boolean; haltKind: FlashLoopHaltKind };
+  checkFundamentalAnomalies(snap: ApyxSnapshotView, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, readOnly?: boolean): { ok: true } | { ok: false; code: string; message: string; halt: boolean; haltKind: FlashLoopHaltKind };
   evaluateBlock(blockNumber: number, signal: AbortSignal): Promise<void>;
   readFreshLatestBlockNumber(rpc: RpcClient, fallback: number): Promise<number>;
-  checkOpenSafetyGates(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, nowMs: number, options: { checkOpportunity: boolean; forMevShare?: boolean; forMode?: FlashLoopMode; routerPreferenceOverride?: FlashLoopRouterPreference; binanceAccountConfirmed?: boolean }): { ok: true } | { ok: false; code: string; message: string; halt?: boolean; haltKind?: FlashLoopHaltKind; silent?: boolean };
+  checkOpenSafetyGates(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, nowMs: number, options: { checkOpportunity: boolean; forMevShare?: boolean; forMode?: FlashLoopMode; routerPreferenceOverride?: FlashLoopRouterPreference; binanceAccountConfirmed?: boolean; readOnly?: boolean; onchainStatusOverride?: FlashLoopOnchainStatus | null; onchainErrorOverride?: string | null; l205BlockedReasonOverride?: string | null }): { ok: true } | { ok: false; code: string; message: string; halt?: boolean; haltKind?: FlashLoopHaltKind; silent?: boolean };
   canOpenNewLoop(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, nowMs: number): boolean;
   evaluateActivePositionExits(blockNumber: number, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, signal: AbortSignal, expectedEpoch: number, expectedSessionId: string | null): Promise<void>;
   executeEmergencyDeLeverage(params: {
@@ -260,6 +269,7 @@ export interface FlashLoopEngineHost {
     expectedEpoch: number;
     expectedSessionId: string | null;
     signal: AbortSignal;
+    submitSignal?: AbortSignal;
     manual: boolean;
     targetMode?: FlashLoopMode;
     minEquityRawOverride?: bigint;

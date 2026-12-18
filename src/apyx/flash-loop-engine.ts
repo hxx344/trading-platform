@@ -17,7 +17,7 @@ import type { BlockHeadInfo, BlockHeadWatcher, BlockHeadWatcherStatus, CurveSwap
 import type { FlashLoopEngineHost } from './flash-loop/context.ts';
 import { clearBundleNullCounter as fn_clearBundleNullCounter, deloopTxTargetsPosition as fn_deloopTxTargetsPosition, evaluateActivePositionExits as fn_evaluateActivePositionExits, executeDeLoopInternal as fn_executeDeLoopInternal, executeEmergencyDeLeverage as fn_executeEmergencyDeLeverage, executeOperatorRepayInternal as fn_executeOperatorRepayInternal, parseBundleNullState as fn_parseBundleNullState, recordSubmitOutcome as fn_recordSubmitOutcome, revertUnwindingTargets as fn_revertUnwindingTargets, runHealthFactorKeeper as fn_runHealthFactorKeeper } from './flash-loop/exit-keeper.ts';
 import { FlashLoopStrcHedger } from './flash-loop/hedger.ts';
-import { busy as fn_busy, busySymbols as fn_busySymbols, cancelAutoResume as fn_cancelAutoResume, close as fn_close, command as fn_command, dismissPosition as fn_dismissPosition, drain as fn_drain, enqueueLifecycle as fn_enqueueLifecycle, enqueueTxWork as fn_enqueueTxWork, isHighFreqNeeded as fn_isHighFreqNeeded, liveTestOpen as fn_liveTestOpen, loop as fn_loop, maintenanceTick as fn_maintenanceTick, manualDeLoop as fn_manualDeLoop, manualTrigger as fn_manualTrigger, pause as fn_pause, resetConsecutiveReverts as fn_resetConsecutiveReverts, resetSupplyBaseline as fn_resetSupplyBaseline, resetVaultRatePeak as fn_resetVaultRatePeak, saveConfig as fn_saveConfig, scheduleHalt as fn_scheduleHalt, setLastKnownCappedCr as fn_setLastKnownCappedCr, shutdown as fn_shutdown, start as fn_start, stop as fn_stop, tick as fn_tick, triggerHalt as fn_triggerHalt, vaultEmergencyPause as fn_vaultEmergencyPause } from './flash-loop/lifecycle.ts';
+import { busy as fn_busy, busySymbols as fn_busySymbols, cancelAutoResume as fn_cancelAutoResume, close as fn_close, command as fn_command, dismissPosition as fn_dismissPosition, drain as fn_drain, enqueueLifecycle as fn_enqueueLifecycle, enqueueTxWork as fn_enqueueTxWork, isHighFreqNeeded as fn_isHighFreqNeeded, liveTestOpen as fn_liveTestOpen, loop as fn_loop, maintenanceTick as fn_maintenanceTick, manualDeLoop as fn_manualDeLoop, manualTrigger as fn_manualTrigger, pause as fn_pause, preemptInFlightLiveTestOpens as fn_preemptInFlightLiveTestOpens, resetConsecutiveReverts as fn_resetConsecutiveReverts, resetSupplyBaseline as fn_resetSupplyBaseline, resetVaultRatePeak as fn_resetVaultRatePeak, saveConfig as fn_saveConfig, scheduleHalt as fn_scheduleHalt, setLastKnownCappedCr as fn_setLastKnownCappedCr, shutdown as fn_shutdown, start as fn_start, stop as fn_stop, tick as fn_tick, triggerHalt as fn_triggerHalt, vaultEmergencyPause as fn_vaultEmergencyPause } from './flash-loop/lifecycle.ts';
 import { evaluateBlock as fn_evaluateBlock, executeOpenLoop as fn_executeOpenLoop, onBlockHead as fn_onBlockHead, onCurveSwapLog as fn_onCurveSwapLog, onMevShareHint as fn_onMevShareHint } from './flash-loop/open-loop.ts';
 import { canOpenNewLoop as fn_canOpenNewLoop, checkFundamentalAnomalies as fn_checkFundamentalAnomalies, checkOpenSafetyGates as fn_checkOpenSafetyGates, computeStrcDrop5mPct as fn_computeStrcDrop5mPct, debtForOpening as fn_debtForOpening, deriveMarketContext as fn_deriveMarketContext, liveTestPreview as fn_liveTestPreview, openingDebtReserve as fn_openingDebtReserve, openingStrcAtSign as fn_openingStrcAtSign, quotePreview as fn_quotePreview, sampleStrcPrice as fn_sampleStrcPrice, sumObserveCol18 as fn_sumObserveCol18 } from './flash-loop/pricing-gates.ts';
 import type { SaleAllocation } from './flash-loop/receipt-events.ts';
@@ -26,7 +26,7 @@ import { applyArchivedDebtRepay as fn_applyArchivedDebtRepay, archivedRepayPosit
 import { AUTO_RESUME_BACKOFF_MS, AUTO_RESUME_CRASH_WINDOW_MS, AUTO_RESUME_MAX_ATTEMPTS, AUTO_RESUME_MAX_CRASHES_IN_WINDOW, AUTO_RESUME_MAX_DOWNTIME_MS, AUTO_RESUME_MAX_WAIT_MS, BUNDLE_NULL_MIN_INTERVAL_MS, defaultSleep, idleWatcherStatus, openingBasis } from './flash-loop/types.ts';
 import type { ActiveFlashLoopMarketMeta, ApyxFlashLoopEngineDeps, FlashLoopHaltKind, FlashLoopHistoryView, FlashLoopLiveTestPreview, FlashLoopLoopContext, FlashLoopQuoteSnapshot, FlashLoopStateView, OperatorRepayTxContext, ReorgPositionSnapshot } from './flash-loop/types.ts';
 import { blockAutoResume as fn_blockAutoResume, clearLiveAutoResumeIfAny as fn_clearLiveAutoResumeIfAny, clearPendingAutoResumeAndIntent as fn_clearPendingAutoResumeAndIntent, computeLiveBlockers as fn_computeLiveBlockers, historyView as fn_historyView, initAutoResumeFromDisk as fn_initAutoResumeFromDisk, overviewState as fn_overviewState, persistRuntimeIntent as fn_persistRuntimeIntent, stateView as fn_stateView, tryAutoResume as fn_tryAutoResume } from './flash-loop/views-resume.ts';
-import { activeMarketMeta as fn_activeMarketMeta, checkLiveMarketConfigMismatch as fn_checkLiveMarketConfigMismatch, createExecutionRpc as fn_createExecutionRpc, currentWalletFingerprint as fn_currentWalletFingerprint, ensureWalletOnDisk as fn_ensureWalletOnDisk, findForeignLiveState as fn_findForeignLiveState, hedgeActiveForCurrentConfig as fn_hedgeActiveForCurrentConfig, operatorAddress as fn_operatorAddress, ownerCalldata as fn_ownerCalldata, persistAliveHeartbeat as fn_persistAliveHeartbeat, pruneReceiptSearches as fn_pruneReceiptSearches, readFreshLatestBlockNumber as fn_readFreshLatestBlockNumber, readSelfLedger as fn_readSelfLedger, recordVerifiedHttpBlock as fn_recordVerifiedHttpBlock, refreshL205Status as fn_refreshL205Status, refreshTrackedUnlocks as fn_refreshTrackedUnlocks, refreshWalletOnchainState as fn_refreshWalletOnchainState, releaseL205Activation as fn_releaseL205Activation, reloadWalletFromDisk as fn_reloadWalletFromDisk, resetBlockHeightState as fn_resetBlockHeightState, resetWallet as fn_resetWallet, resolveEffectiveWsUrl as fn_resolveEffectiveWsUrl, resolveEthPriceUsd as fn_resolveEthPriceUsd, resolvePositionMarketIdLower as fn_resolvePositionMarketIdLower, rotateOperator as fn_rotateOperator, setupWallet as fn_setupWallet, startBlockWatcher as fn_startBlockWatcher, startMevShareStream as fn_startMevShareStream, stopBlockWatcher as fn_stopBlockWatcher, stopMevShareStream as fn_stopMevShareStream, syncHealedWatermark as fn_syncHealedWatermark, trackUnlockReceipt as fn_trackUnlockReceipt, updateWalletRpc as fn_updateWalletRpc, vaultAddress as fn_vaultAddress, walletAddresses as fn_walletAddresses, walletFingerprintMatches as fn_walletFingerprintMatches } from './flash-loop/wallet-rpc.ts';
+import { activeMarketMeta as fn_activeMarketMeta, checkL205StatusReadOnly as fn_checkL205StatusReadOnly, checkLiveMarketConfigMismatch as fn_checkLiveMarketConfigMismatch, createExecutionRpc as fn_createExecutionRpc, currentWalletFingerprint as fn_currentWalletFingerprint, ensureWalletOnDisk as fn_ensureWalletOnDisk, findForeignLiveState as fn_findForeignLiveState, hedgeActiveForCurrentConfig as fn_hedgeActiveForCurrentConfig, operatorAddress as fn_operatorAddress, ownerCalldata as fn_ownerCalldata, persistAliveHeartbeat as fn_persistAliveHeartbeat, pruneReceiptSearches as fn_pruneReceiptSearches, readFreshLatestBlockNumber as fn_readFreshLatestBlockNumber, readSelfLedger as fn_readSelfLedger, readWalletOnchainSnapshotReadOnly as fn_readWalletOnchainSnapshotReadOnly, recordVerifiedHttpBlock as fn_recordVerifiedHttpBlock, refreshL205Status as fn_refreshL205Status, refreshTrackedUnlocks as fn_refreshTrackedUnlocks, refreshWalletOnchainState as fn_refreshWalletOnchainState, releaseL205Activation as fn_releaseL205Activation, reloadWalletFromDisk as fn_reloadWalletFromDisk, resetBlockHeightState as fn_resetBlockHeightState, resetWallet as fn_resetWallet, resolveEffectiveWsUrl as fn_resolveEffectiveWsUrl, resolveEthPriceUsd as fn_resolveEthPriceUsd, resolvePositionMarketIdLower as fn_resolvePositionMarketIdLower, rotateOperator as fn_rotateOperator, setupWallet as fn_setupWallet, startBlockWatcher as fn_startBlockWatcher, startMevShareStream as fn_startMevShareStream, stopBlockWatcher as fn_stopBlockWatcher, stopMevShareStream as fn_stopMevShareStream, syncHealedWatermark as fn_syncHealedWatermark, trackUnlockReceipt as fn_trackUnlockReceipt, updateWalletRpc as fn_updateWalletRpc, vaultAddress as fn_vaultAddress, walletAddresses as fn_walletAddresses, walletFingerprintMatches as fn_walletFingerprintMatches } from './flash-loop/wallet-rpc.ts';
 import type { ApyxL205Coordinator, ApyxL205ParticipantLedger } from './l205-coordinator.ts';
 import type { MevShareHintEvent, MevShareStream, MevShareStreamStatus } from './mev-share.ts';
 import type { ApyxSnapshotView } from './model.ts';
@@ -163,6 +163,7 @@ export class ApyxFlashLoopEngine {
   private rotatingOperator = false;
   private maintenanceInFlight = 0;
   private inFlightLiveTestOpenCount = 0;
+  private readonly liveTestOpenAbortCtrls = new Set<AbortController>();
   private lifecycleQueue: Promise<unknown> = Promise.resolve();
   private txExecQueue: Promise<unknown> = Promise.resolve();
   private reconcileQueue: Promise<void> = Promise.resolve();
@@ -366,6 +367,7 @@ export class ApyxFlashLoopEngine {
       get rotatingOperator() { return self.rotatingOperator; }, set rotatingOperator(v) { self.rotatingOperator = v; },
       get maintenanceInFlight() { return self.maintenanceInFlight; }, set maintenanceInFlight(v) { self.maintenanceInFlight = v; },
       get inFlightLiveTestOpenCount() { return self.inFlightLiveTestOpenCount; }, set inFlightLiveTestOpenCount(v) { self.inFlightLiveTestOpenCount = v; },
+      get liveTestOpenAbortCtrls() { return self.liveTestOpenAbortCtrls; },
       get lifecycleQueue() { return self.lifecycleQueue; }, set lifecycleQueue(v) { self.lifecycleQueue = v; },
       get txExecQueue() { return self.txExecQueue; }, set txExecQueue(v) { self.txExecQueue = v; },
       get reconcileQueue() { return self.reconcileQueue; }, set reconcileQueue(v) { self.reconcileQueue = v; },
@@ -406,6 +408,7 @@ export class ApyxFlashLoopEngine {
       isHighFreqNeeded: () => self.isHighFreqNeeded(),
       busy: () => self.busy(),
       busySymbols: () => self.busySymbols(),
+      preemptInFlightLiveTestOpens: () => self.preemptInFlightLiveTestOpens(),
       command: (requestId: string, subject: string) => self.command(requestId, subject),
       recordVerifiedHttpBlock: (blockNumber: number, observedAtMs?: number) => self.recordVerifiedHttpBlock(blockNumber, observedAtMs),
       resetBlockHeightState: (clearOnchain?: boolean) => self.resetBlockHeightState(clearOnchain),
@@ -430,15 +433,17 @@ export class ApyxFlashLoopEngine {
       findForeignLiveState: (targetVaultLower: string) => self.findForeignLiveState(targetVaultLower),
       createExecutionRpc: (wallet: FlashLoopWalletFile | null, signal: AbortSignal) => self.createExecutionRpc(wallet, signal),
       refreshWalletOnchainState: (signal: AbortSignal, force?: boolean, minBlockNumber?: number, allowHeadReuse?: boolean) => self.refreshWalletOnchainState(signal, force, minBlockNumber, allowHeadReuse),
+      readWalletOnchainSnapshotReadOnly: (signal: AbortSignal) => self.readWalletOnchainSnapshotReadOnly(signal),
       refreshL205Status: (signal: AbortSignal, force?: boolean) => self.refreshL205Status(signal, force),
-      sampleStrcPrice: (snap: ApyxSnapshotView, signal: AbortSignal, forMode?: FlashLoopMode) => self.sampleStrcPrice(snap, signal, forMode),
+      checkL205StatusReadOnly: (signal: AbortSignal) => self.checkL205StatusReadOnly(signal),
+      sampleStrcPrice: (snap: ApyxSnapshotView, signal: AbortSignal, forMode?: FlashLoopMode, readOnly?: boolean) => self.sampleStrcPrice(snap, signal, forMode, readOnly),
       openingStrcAtSign: (snap: ApyxSnapshotView) => self.openingStrcAtSign(snap),
       computeStrcDrop5mPct: () => self.computeStrcDrop5mPct(),
-      deriveMarketContext: (snap: ApyxSnapshotView, strcOverride?: number | null, forMode?: FlashLoopMode, strcFromBinance?: boolean) => self.deriveMarketContext(snap, strcOverride, forMode, strcFromBinance),
-      checkFundamentalAnomalies: (snap: ApyxSnapshotView, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>) => self.checkFundamentalAnomalies(snap, ctx),
+      deriveMarketContext: (snap: ApyxSnapshotView, strcOverride?: number | null, forMode?: FlashLoopMode, strcFromBinance?: boolean, onchainOverride?: FlashLoopOnchainStatus | null) => self.deriveMarketContext(snap, strcOverride, forMode, strcFromBinance, onchainOverride),
+      checkFundamentalAnomalies: (snap: ApyxSnapshotView, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, readOnly?: boolean) => self.checkFundamentalAnomalies(snap, ctx, readOnly),
       evaluateBlock: (blockNumber: number, signal: AbortSignal) => self.evaluateBlock(blockNumber, signal),
       readFreshLatestBlockNumber: (rpc: RpcClient, fallback: number) => self.readFreshLatestBlockNumber(rpc, fallback),
-      checkOpenSafetyGates: (snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, nowMs: number, options: { checkOpportunity: boolean; forMevShare?: boolean; forMode?: FlashLoopMode; routerPreferenceOverride?: FlashLoopRouterPreference; binanceAccountConfirmed?: boolean }) => self.checkOpenSafetyGates(snap, strcFresh, ctx, nowMs, options),
+      checkOpenSafetyGates: (snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, nowMs: number, options: { checkOpportunity: boolean; forMevShare?: boolean; forMode?: FlashLoopMode; routerPreferenceOverride?: FlashLoopRouterPreference; binanceAccountConfirmed?: boolean; readOnly?: boolean; onchainStatusOverride?: FlashLoopOnchainStatus | null; onchainErrorOverride?: string | null; l205BlockedReasonOverride?: string | null }) => self.checkOpenSafetyGates(snap, strcFresh, ctx, nowMs, options),
       canOpenNewLoop: (snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, nowMs: number) => self.canOpenNewLoop(snap, strcFresh, ctx, nowMs),
       evaluateActivePositionExits: (blockNumber: number, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, signal: AbortSignal, expectedEpoch: number, expectedSessionId: string | null) => self.evaluateActivePositionExits(blockNumber, ctx, signal, expectedEpoch, expectedSessionId),
       executeEmergencyDeLeverage: (params: {
@@ -460,6 +465,7 @@ export class ApyxFlashLoopEngine {
     expectedEpoch: number;
     expectedSessionId: string | null;
     signal: AbortSignal;
+    submitSignal?: AbortSignal;
     manual: boolean;
     targetMode?: FlashLoopMode;
     minEquityRawOverride?: bigint;
@@ -674,11 +680,13 @@ export class ApyxFlashLoopEngine {
   } { return fn_findForeignLiveState(this.eng, targetVaultLower); }
   private createExecutionRpc(wallet: FlashLoopWalletFile | null, signal: AbortSignal): RpcClient { return fn_createExecutionRpc(this.eng, wallet, signal); }
   private refreshWalletOnchainState(signal: AbortSignal, force?: boolean, minBlockNumber?: number, allowHeadReuse?: boolean): Promise<boolean> { return fn_refreshWalletOnchainState(this.eng, signal, force, minBlockNumber, allowHeadReuse); }
+  private readWalletOnchainSnapshotReadOnly(signal: AbortSignal): Promise<{ status: FlashLoopOnchainStatus | null; error: string | null }> { return fn_readWalletOnchainSnapshotReadOnly(this.eng, signal); }
   private refreshL205Status(signal: AbortSignal, force?: boolean): Promise<void> { return fn_refreshL205Status(this.eng, signal, force); }
-  private sampleStrcPrice(snap: ApyxSnapshotView, signal: AbortSignal, forMode?: FlashLoopMode): Promise<{ price: number | null; fresh: boolean; fromBinanceConnector: boolean }> { return fn_sampleStrcPrice(this.eng, snap, signal, forMode); }
+  private checkL205StatusReadOnly(signal: AbortSignal): Promise<string | null> { return fn_checkL205StatusReadOnly(this.eng, signal); }
+  private sampleStrcPrice(snap: ApyxSnapshotView, signal: AbortSignal, forMode?: FlashLoopMode, readOnly?: boolean): Promise<{ price: number | null; fresh: boolean; fromBinanceConnector: boolean }> { return fn_sampleStrcPrice(this.eng, snap, signal, forMode, readOnly); }
   private openingStrcAtSign(snap: ApyxSnapshotView): { price: number | null; fromBinance: boolean } { return fn_openingStrcAtSign(this.eng, snap); }
   private computeStrcDrop5mPct(): number | null { return fn_computeStrcDrop5mPct(this.eng); }
-  private deriveMarketContext(snap: ApyxSnapshotView, strcOverride?: number | null, forMode?: FlashLoopMode, strcFromBinance?: boolean): {
+  private deriveMarketContext(snap: ApyxSnapshotView, strcOverride?: number | null, forMode?: FlashLoopMode, strcFromBinance?: boolean, onchainOverride?: FlashLoopOnchainStatus | null): {
     marketMeta: ActiveFlashLoopMarketMeta;
     morphoMarket: ApyxSnapshotView['morpho']['markets'][number] | null;
     availableUsdc6: bigint | null;
@@ -720,11 +728,11 @@ export class ApyxFlashLoopEngine {
     openingAccrual: Parameters<typeof estimateAccruedMorphoDebt>[0] | null;
     openingBasis: ReturnType<typeof openingBasis>;
     morphoSingletonLoanBalanceRaw: bigint | null;
-  } { return fn_deriveMarketContext(this.eng, snap, strcOverride, forMode, strcFromBinance); }
-  private checkFundamentalAnomalies(snap: ApyxSnapshotView, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>): { ok: true } | { ok: false; code: string; message: string; halt: boolean; haltKind: FlashLoopHaltKind } { return fn_checkFundamentalAnomalies(this.eng, snap, ctx); }
+  } { return fn_deriveMarketContext(this.eng, snap, strcOverride, forMode, strcFromBinance, onchainOverride); }
+  private checkFundamentalAnomalies(snap: ApyxSnapshotView, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, readOnly?: boolean): { ok: true } | { ok: false; code: string; message: string; halt: boolean; haltKind: FlashLoopHaltKind } { return fn_checkFundamentalAnomalies(this.eng, snap, ctx, readOnly); }
   private evaluateBlock(blockNumber: number, signal: AbortSignal): Promise<void> { return fn_evaluateBlock(this.eng, blockNumber, signal); }
   private readFreshLatestBlockNumber(rpc: RpcClient, fallback: number): Promise<number> { return fn_readFreshLatestBlockNumber(this.eng, rpc, fallback); }
-  private checkOpenSafetyGates(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, nowMs: number, options: { checkOpportunity: boolean; forMevShare?: boolean; forMode?: FlashLoopMode; routerPreferenceOverride?: FlashLoopRouterPreference; binanceAccountConfirmed?: boolean }): { ok: true } | { ok: false; code: string; message: string; halt?: boolean; haltKind?: FlashLoopHaltKind; silent?: boolean } { return fn_checkOpenSafetyGates(this.eng, snap, strcFresh, ctx, nowMs, options); }
+  private checkOpenSafetyGates(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, nowMs: number, options: { checkOpportunity: boolean; forMevShare?: boolean; forMode?: FlashLoopMode; routerPreferenceOverride?: FlashLoopRouterPreference; binanceAccountConfirmed?: boolean; readOnly?: boolean; onchainStatusOverride?: FlashLoopOnchainStatus | null; onchainErrorOverride?: string | null; l205BlockedReasonOverride?: string | null }): { ok: true } | { ok: false; code: string; message: string; halt?: boolean; haltKind?: FlashLoopHaltKind; silent?: boolean } { return fn_checkOpenSafetyGates(this.eng, snap, strcFresh, ctx, nowMs, options); }
   private canOpenNewLoop(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, nowMs: number): boolean { return fn_canOpenNewLoop(this.eng, snap, strcFresh, ctx, nowMs); }
   private evaluateActivePositionExits(blockNumber: number, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, signal: AbortSignal, expectedEpoch: number, expectedSessionId: string | null): Promise<void> { return fn_evaluateActivePositionExits(this.eng, blockNumber, ctx, signal, expectedEpoch, expectedSessionId); }
   private executeEmergencyDeLeverage(params: {
@@ -746,6 +754,7 @@ export class ApyxFlashLoopEngine {
     expectedEpoch: number;
     expectedSessionId: string | null;
     signal: AbortSignal;
+    submitSignal?: AbortSignal;
     manual: boolean;
     targetMode?: FlashLoopMode;
     minEquityRawOverride?: bigint;
@@ -857,6 +866,12 @@ export class ApyxFlashLoopEngine {
   }, subject: string): Promise<FlashLoopStateView> { return fn_start(this.eng, input, subject); }
   pause(input: { requestId: string; expectedSessionId: unknown }, subject: string): Promise<FlashLoopStateView> { return fn_pause(this.eng, input, subject); }
   stop(input: { requestId: string; expectedSessionId: unknown }, subject: string): Promise<FlashLoopStateView> { return fn_stop(this.eng, input, subject); }
+  preemptInFlightLiveTestOpens(): {
+    preempted: boolean;
+    inFlightLiveTestOpens: number;
+    pendingLiveTxs: number;
+    unsettledLiveHedges: number;
+  } { return fn_preemptInFlightLiveTestOpens(this.eng); }
   cancelAutoResume(): Promise<FlashLoopStateView> { return fn_cancelAutoResume(this.eng); }
   manualTrigger(input: {
     requestId: string;

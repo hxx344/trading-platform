@@ -219,6 +219,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
   expectedEpoch: number;
   expectedSessionId: string | null;
   signal: AbortSignal;
+  submitSignal?: AbortSignal;
   manual: boolean;
   targetMode?: FlashLoopMode;
   minEquityRawOverride?: bigint;
@@ -933,7 +934,11 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
     };
     checkOpeningWindow(cfg.blockDeadlineOffset, eng.deriveMarketContext(params.snap, undefined, effectiveMode));
 
-    if (params.standaloneLiveTest && vs && vs.maxBuyPrice > 0n) {
+    if (params.standaloneLiveTest && vs) {
+      if (vs.maxBuyPrice <= 0n) {
+        eng.lastError = '金库链上护栏 maxBuyPrice 为 0（已禁用 Operator 开仓），请先由冷钱包调整 GuardConfig';
+        throw new ContractError(409, 'price_exceeds_vault_max_buy', eng.lastError);
+      }
       const worstBuyPrice1e8 = computeBuyPrice1e8(totalLoanRaw, effectiveMinColOut, loanDec);
       if (worstBuyPrice1e8 === null || worstBuyPrice1e8 > vs.maxBuyPrice) {
         const worstStr = worstBuyPrice1e8 !== null ? (Number(worstBuyPrice1e8) / 1e8).toFixed(6) : '-';
@@ -1064,7 +1069,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
         } else if (error instanceof ContractError && error.code === 'simulation_reverted' && !mevShareHint) {
           eng.simConsecutiveReverts++;
           if (eng.simConsecutiveReverts >= cfg.maxConsecutiveReverts) {
-            eng.scheduleHalt(`连续链上预模拟回滚达到 ${eng.simConsecutiveReverts} 次：${error.message}`, 'ops');
+            eng.scheduleHalt(`连续链上预模拟回滚达到 ${eng.simConsecutiveReverts} 次：${error.message}`, 'ops', effectiveMode);
           }
         }
         eng.lastError = sanitizeFlashLoopError(error);
@@ -1235,6 +1240,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
       markDispatched?.();
       eng.onWakeFeed?.();
 
+      const submitSignal = params.submitSignal ?? signal;
       let submitRes: SubmitFlashLoopTxResult;
       if (mevShareHint) {
         const mevRes = await submitMevShareBackrunBundle({
@@ -1245,7 +1251,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
           maxBlockNumber: Math.min(targetBlock + 5, Number(deadlineBlock)),
           identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
           fetchImpl: eng.fetchImpl,
-          signal,
+          signal: submitSignal,
           now: eng.now,
         });
         submitRes = {
@@ -1286,7 +1292,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
           fallbackRpc: cfg.submitMode === 'public_rpc' ? liveRpc : undefined,
           blockSpan: bundleSpan,
           fetchImpl: eng.fetchImpl,
-          signal,
+          signal: submitSignal,
           now: eng.now,
         });
       }

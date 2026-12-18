@@ -54,7 +54,7 @@ async function markTxFinalizedReverted(eng: FlashLoopEngineHost,
   if (transitioned) {
     const revCount = eng.store.countCanonicalConsecutiveReverts(tx.walletAddress, tx.operatorAddress);
     if (revCount >= eng.configState.config.maxConsecutiveReverts) {
-      await eng.triggerHalt(`链上按原 Nonce 顺序经 finalized 确认连续回滚 ${revCount} 次，触发熔断停机（L213）`, 'ops');
+      await eng.triggerHalt(`链上按原 Nonce 顺序经 finalized 确认连续回滚 ${revCount} 次，触发熔断停机（L213）`, 'ops', tx.mode === 'live' ? 'live' : undefined);
     }
   }
 }
@@ -1656,7 +1656,7 @@ async function triggerEarlyReorgProtection(eng: FlashLoopEngineHost,
   if (eng.store.getMeta(guardKey) === '1') return;
   eng.store.setMeta(guardKey, '1');
 
-  await eng.triggerHalt(`【重组孤立】${reason}`, 'security');
+  await eng.triggerHalt(`【重组孤立】${reason}`, 'security', tx.mode === 'live' ? 'live' : undefined);
 
   if (tx.kind === 'open' && tx.positionId) {
     const pos = eng.store.getPosition(tx.positionId);
@@ -1813,7 +1813,7 @@ export async function handleReorgedTx(eng: FlashLoopEngineHost,
         eng.store.setMeta('halt_reason', haltReasonText);
         eng.store.setMeta('halt_kind', 'security');
         const prevHaltMode = eng.store.getMeta('halt_mode');
-        eng.store.setMeta('halt_mode', eng.mode === 'live' || prevHaltMode === 'live' ? 'live' : 'observe');
+        eng.store.setMeta('halt_mode', eng.mode === 'live' || latest.mode === 'live' || prevHaltMode === 'live' ? 'live' : 'observe');
         eng.store.clearRuntimeIntent();
       }
       applied = true;
@@ -1823,7 +1823,7 @@ export async function handleReorgedTx(eng: FlashLoopEngineHost,
     eng.store.setMeta('halt_reason', haltReasonText);
     eng.store.setMeta('halt_kind', 'security');
     const prevHaltMode = eng.store.getMeta('halt_mode');
-    eng.store.setMeta('halt_mode', eng.mode === 'live' || prevHaltMode === 'live' ? 'live' : 'observe');
+    eng.store.setMeta('halt_mode', eng.mode === 'live' || latest.mode === 'live' || prevHaltMode === 'live' ? 'live' : 'observe');
     eng.store.clearRuntimeIntent();
 
     if (latest.kind === 'deloop' || latest.kind === 'operator_repay') {
@@ -1981,7 +1981,7 @@ export async function handleReorgedTx(eng: FlashLoopEngineHost,
     return;
   }
 
-  await eng.triggerHalt(haltReasonText, 'security');
+  await eng.triggerHalt(haltReasonText, 'security', tx.mode === 'live' ? 'live' : undefined);
 
   try {
     const openUnwind = orphanOpenUnwind as { positionId: string; netShort: string } | null;

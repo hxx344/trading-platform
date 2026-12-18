@@ -4072,4 +4072,122 @@ test('主网实盘开平仓试单表单门禁、小额格式化与确认文案�
   });
   assert.match(shortOnlyTxt, /仅平清 Binance STRCUSDT 空单/);
   assert.match(shortOnlyTxt, /不会归还链上 Morpho 借款/);
+
+  // 5) R3 审查回归：L216 浏览器 5 元组绑定、余额/预算/ETH/路由门禁、比例平仓 positionId 校验、链上 0 抵押拦截与静态源码护栏
+  assert.match(
+    flBrowserLiveStartBlocker(smallBalState.wallet, null, flashLoopLiveTestOpenBlocker(smallBalState, null, 20, 'auto')) ?? '',
+    /5 元组身份|核对/,
+  );
+  const badHashBinding: FlashLoopVaultBinding = {
+    vaultAddress: VAULT_ADDR,
+    owner: OWNER_ADDR,
+    operator: OP_ADDR,
+    expectedCodeHash: '0x' + 'ff'.repeat(32),
+    marketId: MARKET_ID,
+  };
+  assert.match(
+    flBrowserLiveStartBlocker(smallBalState.wallet, badHashBinding, flashLoopLiveTestOpenBlocker(smallBalState, null, 20, 'auto')) ?? '',
+    /代码指纹|不一致|绑定/,
+  );
+  assert.match(
+    flashLoopLiveTestOpenBlocker({
+      ...smallBalState,
+      wallet: {
+        ...smallBalState.wallet,
+        onchain: {
+          ...smallBalState.wallet.onchain!,
+          vaultState: { ...smallBalState.wallet.onchain!.vaultState!, remainingEquityBudget: '4000000' },
+        },
+      },
+    }, null, 20, 'auto') ?? '',
+    /剩余本金预算/,
+  );
+  assert.match(
+    flashLoopLiveTestOpenBlocker({
+      ...smallBalState,
+      wallet: {
+        ...smallBalState.wallet,
+        onchain: {
+          ...smallBalState.wallet.onchain!,
+          positionState: { ...smallBalState.wallet.onchain!.positionState!, loanBalance: '4000000' },
+        },
+      },
+    }, null, 20, 'auto') ?? '',
+    /余额.*低于试单本金下限/,
+  );
+  assert.match(
+    flashLoopLiveTestOpenBlocker({
+      ...smallBalState,
+      wallet: {
+        ...smallBalState.wallet,
+        onchain: {
+          ...smallBalState.wallet.onchain!,
+          operatorEthWei: '1000000000000000', // 0.001 ETH < minEthGas
+        },
+      },
+    }, null, 20, 'auto') ?? '',
+    /ETH 余额低于警戒下限/,
+  );
+  assert.match(
+    flashLoopLiveTestOpenBlocker({
+      ...smallBalState,
+      wallet: {
+        ...smallBalState.wallet,
+        onchain: {
+          ...smallBalState.wallet.onchain!,
+          curveNgAllowed: false,
+        },
+      },
+    }, null, 20, 'curve_ng') ?? '',
+    /白名单|路由/,
+  );
+
+  // 平仓门禁：paused、链上 0 抵押（即使 activePositions 非空）、ratio_25/ratio_50 失效或 hedging positionId
+  assert.match(
+    flashLoopLiveTestCloseBlocker({
+      ...closeState,
+      wallet: {
+        ...closeState.wallet,
+        onchain: {
+          ...closeState.wallet.onchain!,
+          vaultState: { ...closeState.wallet.onchain!.vaultState!, paused: true },
+        },
+      },
+    }, null, { closeMode: 'all' }) ?? '',
+    /paused = true/,
+  );
+  assert.match(
+    flashLoopLiveTestCloseBlocker({
+      ...closeState,
+      wallet: {
+        ...closeState.wallet,
+        onchain: {
+          ...closeState.wallet.onchain!,
+          positionState: { ...closeState.wallet.onchain!.positionState!, collateral: '0' },
+        },
+      },
+    }, null, { closeMode: 'custom', customWithdrawApy: '10', customRepayShares: '1000' }) ?? '',
+    /仅平清空单/,
+  );
+  assert.match(
+    flashLoopLiveTestCloseBlocker(closeState, null, { closeMode: 'ratio_25', positionId: 'pos-missing' }) ?? '',
+    /不存在或已结清/,
+  );
+  assert.match(
+    flashLoopLiveTestCloseBlocker({
+      ...closeState,
+      activePositions: [{ ...pos1, status: 'hedging' }],
+    }, null, { closeMode: 'ratio_50', positionId: 'pos-live-1' }) ?? '',
+    /正在执行 STRC 开空对冲/,
+  );
+
+  // 静态源码护栏：ApyxFlashLoopTab.tsx 试单闭环保持 L216、应急只读隔离、危险确认框、18d 全精度与并发防重入锁
+  const flTabSrc = readFileSync(join(process.cwd(), 'web', 'src', 'ApyxFlashLoopTab.tsx'), 'utf8');
+  assert.match(flTabSrc, /flBrowserLiveStartBlocker\([\s\S]*?flashLoopLiveTestOpenBlocker/);
+  assert.match(flTabSrc, /forceOfflineConsoleRef\.current/);
+  assert.match(flTabSrc, /tone:\s*'danger'/);
+  assert.match(flTabSrc, /formatRawToken\(rawToString\(ps\.collateral\),\s*18,\s*18\)/);
+  assert.match(flTabSrc, /liveTestActionLockRef/);
+  assert.match(flTabSrc, /buildLivePositionsDigest/);
+  assert.match(flTabSrc, /unmountAbortRef/);
 });

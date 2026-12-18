@@ -1095,7 +1095,12 @@ const devFlRpc = (): RpcClient => {
               target.debt = target.debt > repaidAssets ? target.debt - repaidAssets : 0n;
             }
           }
-          if (loanOut > repaidAssets) target.loanBalance += loanOut - repaidAssets;
+          if (loanOut > repaidAssets) {
+            target.loanBalance += loanOut - repaidAssets;
+          } else if (repaidAssets > loanOut) {
+            const deficit = repaidAssets - loanOut;
+            target.loanBalance = target.loanBalance > deficit ? target.loanBalance - deficit : 0n;
+          }
           const morphoAddr = APYX_CONTRACTS.morphoBlue.toLowerCase();
           logs.push(
             {

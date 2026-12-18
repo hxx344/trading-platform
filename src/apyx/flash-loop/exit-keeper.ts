@@ -930,6 +930,14 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
         if (repayShares > livePs.borrowShares) {
           throw new ContractError(409, 'invalid_deloop_amount', '还债份额超过金库当前链上 borrowShares 总量');
         }
+        if (pos && params.withdrawApyOverride !== undefined && activeInMode.length > 1) {
+          const posRemCol = BigInt(pos.collateralApyRaw) > BigInt(pos.closedCollateralApyRaw)
+            ? BigInt(pos.collateralApyRaw) - BigInt(pos.closedCollateralApyRaw)
+            : 0n;
+          if (withdrawApy > posRemCol) {
+            throw new ContractError(409, 'invalid_deloop_amount', '撤押数量超过指定持仓剩余 apyUSD 抵押量；如需跨仓平仓请取消指定 positionId 或改用全部平仓');
+          }
+        }
       }
 
       const vaultAddr = eng.vaultAddress() ?? PREVIEW_DUMMY_VAULT;
@@ -1122,19 +1130,17 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
               `预计还债 ${scaleBigInt(repayAssetsEst, loanDec, 2)} ${marketMeta.loanSymbol} 超过平仓卖出预计所得与金库补足上限（${scaleBigInt(selected.expectedOutRaw + topUpBudgetRaw, loanDec, 2)}）`,
             );
           }
-          if (!effectiveCloseAll && !params.repayFromSwapProceeds && livePs.collateral > withdrawApy) {
-            const remCol = livePs.collateral - withdrawApy;
-            const remDebt = effectiveDeLoopDebt > repayAssetsEst ? effectiveDeLoopDebt - repayAssetsEst : 0n;
-            const beforeLtvBps = morphoLtvBps(effectiveDeLoopDebt, livePs.collateral, livePs.oraclePrice);
-            const afterLtvBps = morphoLtvBps(remDebt, remCol, livePs.oraclePrice);
-            if (vs && beforeLtvBps <= vs.maxLtvBps && afterLtvBps > vs.maxLtvBps) {
-              throw new ContractError(
-                409,
-                'deloop_post_ltv_exceeded',
-                `部分平仓后预计 LTV ${(afterLtvBps / 100).toFixed(2)}% 超过金库上限 ${(vs.maxLtvBps / 100).toFixed(2)}%（链上将回滚 TotalLtvExceeded），请提高还债份额或改用全部平仓`,
-              );
-            }
-            if (vs && beforeLtvBps > vs.maxLtvBps) {
+          if (!effectiveCloseAll && !params.repayFromSwapProceeds) {
+            const remCol = livePs.collateral > withdrawApy ? livePs.collateral - withdrawApy : 0n;
+            const isFullClear = remCol === 0n && repayShares >= livePs.borrowShares;
+            if (!isFullClear) {
+              if (remCol === 0n && repayShares < livePs.borrowShares) {
+                throw new ContractError(
+                  409,
+                  'deloop_post_ltv_exceeded',
+                  '全额撤押必须同时归还全部借债份额（零抵押不可遗留债务），请将还债份额设为全部 borrowShares 或改用全部平仓',
+                );
+              }
               const inv = verifyDeLoopPostLtvInvariant({
                 beforeCollateralRaw: livePs.collateral,
                 beforeDebtRaw: effectiveDeLoopDebt,
@@ -1142,7 +1148,17 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
                 withdrawCollateralRaw: withdrawApy,
                 repaySharesRaw: repayShares,
               });
-              if (!inv.ok) {
+              const remDebt = inv.afterDebtRaw;
+              const beforeLtvBps = morphoLtvBps(effectiveDeLoopDebt, livePs.collateral, livePs.oraclePrice);
+              const afterLtvBps = morphoLtvBps(remDebt, remCol, livePs.oraclePrice);
+              if (vs && beforeLtvBps <= vs.maxLtvBps && afterLtvBps > vs.maxLtvBps) {
+                throw new ContractError(
+                  409,
+                  'deloop_post_ltv_exceeded',
+                  `部分平仓后预计 LTV ${(afterLtvBps / 100).toFixed(2)}% 超过金库上限 ${(vs.maxLtvBps / 100).toFixed(2)}%（链上将回滚 TotalLtvExceeded），请提高还债份额或改用全部平仓`,
+                );
+              }
+              if (vs && beforeLtvBps > vs.maxLtvBps && !inv.ok) {
                 throw new ContractError(409, 'deloop_ltv_not_reduced', inv.reason ?? '当前 LTV 已超金库上限，部分平仓必须严格降低债务与 LTV');
               }
             }
@@ -1760,11 +1776,17 @@ export function revertUnwindingTargets(eng: FlashLoopEngineHost, tx: FlashLoopTx
  * 新交易按链上 latest nonce 签名，旧交易未上链时两者同 nonce 互斥，只会有一笔上链；旧记录由既有对账收敛为 dropped/replaced。
  * 高度只认已核实的 HTTP 区块，并多留 EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS 块余量。开仓路径不使用本集合。
  */
-function reduceRiskBlockingTxs(eng: FlashLoopEngineHost, mode: FlashLoopMode, vaultAddress: string | null, operatorAddress: string | null): FlashLoopTxRecord[] {
+export function reduceRiskBlockingTxs(
+  eng: FlashLoopEngineHost,
+  mode: FlashLoopMode,
+  vaultAddress: string | null,
+  operatorAddress: string | null,
+  onchainOverride?: FlashLoopEngineHost['onchainStatus'],
+): FlashLoopTxRecord[] {
   const pending = eng.store.listPendingExecTxs(mode, vaultAddress, operatorAddress);
   // 只认同一份已核实的链上快照：快照块已越过截止块，且快照里的 operator nonce 仍停在该交易的 nonce 上，
   // 说明它在截止块内没有上链，之后上链也必然回滚并占用同一 nonce；新交易取 latest nonce 时与它互斥。
-  const oc = eng.onchainStatus;
+  const oc = onchainOverride !== undefined ? onchainOverride : eng.onchainStatus;
   if (!oc || oc.error || !oc.codeVerified || oc.blockNumber <= 0) return pending;
   if (eng.lastVerifiedHttpBlock && oc.blockNumber > eng.lastVerifiedHttpBlock.blockNumber) return pending;
   return pending.filter(tx => !(

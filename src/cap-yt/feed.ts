@@ -404,7 +404,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const rawFunding = quote?.funding ?? [];
     const seenOiVenues = new Set<string>();
     const nextFunding: CapYtFundingVenueView[] = rawFunding.map(row => {
-      const key = `${row.venue.trim().toLowerCase()}|${row.symbol.trim().toUpperCase()}`;
+      const key = `${(row.venue ?? '').trim().toLowerCase()}|${(row.symbol ?? '').trim().toUpperCase()}`;
       seenOiVenues.add(key);
       const prev = oiTrackByVenue.get(key);
       const prevFresh = prev !== undefined && prev.ok && capYtFreshAt(prev.at, readAt, CAP_YT_OI_MAX_AGE_MS);

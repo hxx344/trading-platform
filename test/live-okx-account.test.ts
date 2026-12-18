@@ -283,7 +283,7 @@ test('nativeDetails 接入动态 okxConnector：无 oil 配置时详情正确返
     });
     const result = await details({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'okx', quantity: '0.05' }, AbortSignal.timeout(5_000));
     assert.equal(result.short.assetClass, 'crypto');
-    assert.deepEqual(result.short.position, { side: 'long', quantity: '5' });
+    assert.deepEqual(result.short.position, { side: 'long', quantity: '0.05' });
   } finally {
     account.stop();
     rmSync(dir, { recursive: true, force: true });

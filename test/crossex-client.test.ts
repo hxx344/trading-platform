@@ -1300,6 +1300,24 @@ test('CrossEx Binance 市价对冲委托不传 price、按原号与 MARKET 身�
   assert.throws(() => validateReport(mkBook(mktBase), { ...parsedMarket!, price: '-6.241' }, 'ioc'));
   assert.throws(() => validateReport(mkBook(mktBase), { ...parsedMarket!, price: 'bad' }, 'ioc'));
 
+  // allowConflict timeOk boundary: order.at < pendingUpdate passes ONLY for full FILLED under allowConflict=true, never for CANCELLED/partial or normal reconcile
+  const conflictedBook = {
+    blocked: false,
+    iocEvidence: { ...emptyEvidence(), pendingId: ack.order_id, pendingFill: '0.1', pendingUpdate: Number(stamp) + 50, pendingConflict: true },
+    evidence: emptyEvidence(),
+    state: { job: { ioc: mktBase } },
+  } as unknown as Book;
+  assert.throws(() => validateReport(conflictedBook, parsedMarket!, 'ioc'));
+  validateReport(conflictedBook, parsedMarket!, 'ioc', { allowConflict: true });
+  const partialConflictedBook = {
+    blocked: false,
+    iocEvidence: { ...emptyEvidence(), pendingId: ack.order_id, pendingFill: '0.05', pendingUpdate: Number(stamp) + 50, pendingConflict: true },
+    evidence: emptyEvidence(),
+    state: { job: { ioc: mktBase } },
+  } as unknown as Book;
+  assert.throws(() => validateReport(partialConflictedBook, { ...parsedMarket!, status: 'CANCELLED', filled: '0.05' }, 'ioc', { allowConflict: true }));
+  assert.throws(() => validateReport(partialConflictedBook, { ...parsedMarket!, status: 'CANCELLED', filled: '0.1' }, 'ioc', { allowConflict: true }));
+
   // MARKET history_trades / WS usertrades: adverse execution price accepted, overfill rejected with conflict+positive and no filled credit
   const tradeWatch = tracker(ack.order_id);
   tradeWatch.watch.intent = mktBase;

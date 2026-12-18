@@ -105,7 +105,7 @@ function sameMaker(intent: Intent, order: Order, id: string | null) {
 export function applyMakerTerminalDraft(s: Ledger, slot: Slot, order: Order, at: number, message?: string) {
   const maker = slot === 'pending';
   const job = s.job!;
-  const delta = new D(order.filled).minus(maker ? job.makerFilled! : '0');
+  const delta = new D(order.filled).minus(maker ? (job.makerFilled ?? '0') : '0');
   if (delta.lt(0) || (!maker && delta.gt(gap(s)))) throw conflict('成交回退或对冲量超出未配对数量');
   s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
   job.updatedAt = at;

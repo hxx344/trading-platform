@@ -34,7 +34,7 @@ async function fixture(t: TestContext) {
     page: null as { orders: Order[]; trades: Trade[] } | null,
     report: (o: Order) => o,
     lockHeld: false, beforeLookup: async () => {}, misses: 0, supportRpi: true,
-    onRead: async () => {}, onShort: async (q: Quote) => q,
+    onRead: async () => {}, onHistory: async () => {}, onShort: async (q: Quote) => q,
   };
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.bid, ask = venue === 'GATE' ? '10' : '10.02';
@@ -82,7 +82,7 @@ async function fixture(t: TestContext) {
         const active = (flags.page?.orders ?? orders).filter(o => !o.terminal);
         return structuredClone({ ...a, at: flags.now, openOrders: [...active, ...a.openOrders] });
       },
-      async history() { return structuredClone(flags.page ?? { orders, trades: [] }); },
+      async history() { await flags.onHistory(); return structuredClone(flags.page ?? { orders, trades: [] }); },
       async subscribe(uid, notify, lost) {
         if (flags.failWs) throw new Error('offline');
         assert.equal(uid, a.uid);
@@ -1741,4 +1741,259 @@ test('handoff-conflict 须全部未决冲突、满 120 秒且两次 3 秒空仓�
   await assert.rejects(fMix.control('handoff-conflict', {
     uid: '42', revision: mixState.revision, pendingText: mixState.job!.pending!.text, iocText: mixState.job!.ioc!.text,
   }), /全部未决委托均处于冲突态/);
+});
+
+test('resolve-conflict 平仓双槽/全成结清、并发 revision 漂移、settle 读数过期与 handoff-conflict 间隔不足及 cmd.hash 重放防篡改', async t => {
+  // 1. action: 'close' dual-slot sequential resolve (verifies close makerGap sign & BUY short leg range [projected, projected + qty])
+  const fClose = await fixture(t);
+  fClose.flags.supportRpi = false;
+  fClose.flags.placing = o => { if (o.venue === 'GATE') fClose.fill(o, '10', true); };
+  await fClose.start({ mode: 'maker', action: 'open', qty: '10', slice: '10' });
+  assert.equal((await fClose.tick()).job!.status, 'completed');
+  assert.deepEqual(fClose.a.positions, { GATE: '10', BINANCE: '-10', OKX: '0' });
+
+  fClose.flags.placing = o => { if (o.venue === 'GATE') fClose.fill(o, '4', false); };
+  fClose.flags.ackOnly = fClose.flags.iocUnknown = true;
+  await fClose.start({ mode: 'maker', action: 'close', qty: '10', slice: '10' });
+  const closeStuck = await fClose.tick();
+  assert.ok(closeStuck.job!.pending && closeStuck.job!.ioc);
+  const closeGate = fClose.orders.filter(o => o.venue === 'GATE').at(-1)!;
+  const closeBn = fClose.orders.filter(o => o.venue === 'BINANCE').at(-1)!;
+  // Gate SELL finishes at 10 (real GATE becomes 0), Binance BUY filled 4 (real BINANCE is -6, within [-10, -6])
+  fClose.fill(closeGate, '10', true);
+  assert.deepEqual(fClose.a.positions, { GATE: '0', BINANCE: '-6', OKX: '0' });
+  fClose.service.close();
+  const dbClose = new DatabaseSync(join(fClose.dir, 'crossex-koru.sqlite'));
+  try {
+    const raw = JSON.parse(String(dbClose.prepare('SELECT payload FROM ledger').get()!.payload));
+    raw.pendingId = closeGate.id;
+    raw.pendingFill = '4';
+    raw.pendingPositive = true;
+    raw.pendingConflict = true;
+    raw.pendingIdentityConflict = true;
+    raw.iocEvidence = {
+      pendingId: closeBn.id, pendingFill: '4', pendingUpdate: closeBn.at,
+      pendingPositive: true, pendingConflict: true, pendingIdentityConflict: true,
+      pendingTrades: {}, pendingAliases: [], orderEvidence: true, pendingReads: 0,
+    };
+    dbClose.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(raw));
+  } finally { dbClose.close(); }
+  fClose.flags.ackOnly = fClose.flags.iocUnknown = false;
+  fClose.restart();
+
+  const sClose = await fClose.state();
+  await fClose.control('resolve-conflict', {
+    slot: 'pending', pendingText: closeGate.text, uid: '42', revision: sClose.revision,
+    expectedGate: '0', expectedBinance: '-6', expectedOkx: '0',
+  });
+  const afterCloseGate = await fClose.state();
+  assert.equal(afterCloseGate.job!.pending, null);
+  assert.ok(afterCloseGate.job!.ioc);
+  assert.deepEqual(afterCloseGate.owned, { GATE: '0', BINANCE: '-10', OKX: '0' });
+
+  await fClose.control('resolve-conflict', {
+    slot: 'ioc', pendingText: closeBn.text, uid: '42', revision: afterCloseGate.revision,
+    expectedGate: '0', expectedBinance: '-6', expectedOkx: '0',
+  });
+  const afterCloseBoth = await fClose.state();
+  assert.equal(afterCloseBoth.job!.ioc, null);
+  assert.equal(afterCloseBoth.job!.status, 'review');
+  assert.equal(afterCloseBoth.job!.done, '4');
+  assert.deepEqual(afterCloseBoth.owned, { GATE: '0', BINANCE: '-6', OKX: '0' });
+  assert.equal(afterCloseBoth.job!.pendingHedge?.gateFilled, '6');
+
+  // 2. action: 'close' full match settles cleanly to completed (owned = flat)
+  const fCloseFull = await fixture(t);
+  fCloseFull.flags.supportRpi = false;
+  fCloseFull.flags.placing = o => { if (o.venue === 'GATE') fCloseFull.fill(o, '10', true); };
+  await fCloseFull.start({ mode: 'maker', action: 'open', qty: '10', slice: '10' });
+  assert.equal((await fCloseFull.tick()).job!.status, 'completed');
+  fCloseFull.flags.iocUnknown = true;
+  await fCloseFull.start({ mode: 'maker', action: 'close', qty: '10', slice: '10' });
+  const cfStuck = await fCloseFull.tick();
+  const cfBn = fCloseFull.orders.filter(o => o.venue === 'BINANCE').at(-1)!;
+  fCloseFull.service.close();
+  const dbCf = new DatabaseSync(join(fCloseFull.dir, 'crossex-koru.sqlite'));
+  try {
+    const raw = JSON.parse(String(dbCf.prepare('SELECT payload FROM ledger').get()!.payload));
+    raw.iocEvidence = {
+      pendingId: cfBn.id, pendingFill: '10', pendingUpdate: cfBn.at,
+      pendingPositive: true, pendingConflict: true, pendingIdentityConflict: true,
+      pendingTrades: {}, pendingAliases: [], orderEvidence: true, pendingReads: 0,
+    };
+    dbCf.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(raw));
+  } finally { dbCf.close(); }
+  fCloseFull.flags.iocUnknown = false;
+  fCloseFull.restart();
+  const cfState = await fCloseFull.state();
+  await fCloseFull.control('resolve-conflict', {
+    slot: 'ioc', pendingText: cfBn.text, uid: '42', revision: cfState.revision,
+    expectedGate: '0', expectedBinance: '0', expectedOkx: '0',
+  });
+  const cfDone = await fCloseFull.state();
+  assert.equal(cfDone.job!.status, 'completed');
+  assert.equal(cfDone.job!.done, '10');
+  assert.deepEqual(cfDone.owned, flat());
+
+  // 3. Mid-3s concurrent book.revision drift & reads.settle stale expiry (at - second >= 6000) on resolve-conflict
+  const fRace = await fixture(t);
+  fRace.flags.supportRpi = false;
+  fRace.flags.placing = o => { if (o.venue === 'GATE') fRace.fill(o, '10', true); };
+  fRace.flags.iocUnknown = true;
+  await fRace.start({ mode: 'maker', qty: '10', slice: '10' });
+  const raceInit = await fRace.tick();
+  const raceBn = fRace.orders.find(o => o.venue === 'BINANCE')!;
+  fRace.service.close();
+  const dbRace = new DatabaseSync(join(fRace.dir, 'crossex-koru.sqlite'));
+  try {
+    const raw = JSON.parse(String(dbRace.prepare('SELECT payload FROM ledger').get()!.payload));
+    raw.iocEvidence = {
+      pendingId: raceBn.id, pendingFill: '10', pendingUpdate: raceBn.at,
+      pendingPositive: true, pendingConflict: true, pendingIdentityConflict: true,
+      pendingTrades: {}, pendingAliases: [], orderEvidence: true, pendingReads: 0,
+    };
+    dbRace.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(raw));
+  } finally { dbRace.close(); }
+  fRace.flags.iocUnknown = false;
+  fRace.restart();
+
+  // 3a. Concurrent revision bump during 3s wait -> rejects /委托或账本已变化/
+  const raceState1 = await fRace.state();
+  let acctCalls = 0;
+  fRace.flags.onAccount = async () => {
+    acctCalls++;
+    if (acctCalls === 2) {
+      fRace.flags.page = {
+        orders: [{ ...raceBn, at: raceBn.at + 500 }],
+        trades: [],
+      };
+      // Trigger a state read that records newer evidence timestamp, bumping book.revision
+      fRace.flags.onAccount = () => {};
+      await fRace.state();
+      fRace.flags.page = null;
+    }
+  };
+  await assert.rejects(fRace.control('resolve-conflict', {
+    slot: 'ioc', pendingText: raceInit.job!.ioc!.text, uid: '42', revision: raceState1.revision,
+    expectedGate: '10', expectedBinance: '-10', expectedOkx: '0',
+  }), /委托或账本已变化/);
+
+  // 3b. Stalled in-flight private read delays reads.settle beyond 6000ms -> rejects /第二次实仓读数已过期/
+  const raceState2 = await fRace.state();
+  raceBn.at = raceBn.at + 500;
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(r => { resolve = r; });
+    return { promise, resolve };
+  };
+  const histEntered = deferred();
+  const histRelease = deferred();
+  let holdHistory = true;
+  fRace.flags.onHistory = async () => {
+    if (!holdHistory) return;
+    holdHistory = false;
+    histEntered.resolve();
+    await histRelease.promise;
+  };
+  const stalledRead = fRace.state();
+  await histEntered.promise;
+  acctCalls = 0;
+  fRace.flags.onAccount = () => {
+    acctCalls++;
+    if (acctCalls === 2) {
+      // Once 2nd verifyAccount finishes, advance clock > 6000ms and release stalled state() so reads.settle runs stale check
+      setImmediate(() => {
+        fRace.flags.now += 6500;
+        histRelease.resolve();
+      });
+    }
+  };
+  await assert.rejects(fRace.control('resolve-conflict', {
+    slot: 'ioc', pendingText: raceInit.job!.ioc!.text, uid: '42', revision: raceState2.revision,
+    expectedGate: '10', expectedBinance: '-10', expectedOkx: '0',
+  }), /第二次实仓读数已过期/);
+  await stalledRead;
+  fRace.flags.onAccount = () => {};
+  fRace.flags.onHistory = async () => {};
+
+  // 4. handoff-conflict: <3000ms interval, concurrent revision bump, reads.settleJob expiry, plus cmd.hash replay & tampering
+  fRace.a.positions = flat();
+  const handoffState = await fRace.state();
+  fRace.flags.now = handoffState.conflictHandoffAfter! + 1000;
+  const iocText = raceInit.job!.ioc!.text;
+
+  // 4a. second - first < 3000 -> rejects /间隔不足/
+  acctCalls = 0;
+  fRace.flags.onAccount = () => {
+    acctCalls++;
+    if (acctCalls === 2) fRace.flags.now -= 1000;
+  };
+  await assert.rejects(
+    fRace.control('handoff-conflict', { uid: '42', revision: handoffState.revision, iocText }),
+    /间隔不足/,
+  );
+  fRace.flags.onAccount = () => {};
+  fRace.flags.now += 1000;
+
+  // 4b. Concurrent revision bump mid-3s -> rejects /委托或账本已变化/
+  acctCalls = 0;
+  fRace.flags.onAccount = async () => {
+    acctCalls++;
+    if (acctCalls === 2) {
+      fRace.flags.page = { orders: [{ ...raceBn, at: raceBn.at + 500 }], trades: [] };
+      fRace.flags.onAccount = () => {};
+      await fRace.state();
+      fRace.flags.page = null;
+    }
+  };
+  await assert.rejects(
+    fRace.control('handoff-conflict', { uid: '42', revision: handoffState.revision, iocText }),
+    /委托或账本已变化/,
+  );
+
+  // 4c. Stalled in-flight private read delays reads.settleJob beyond 6000ms -> rejects /第二次空仓读数已过期/
+  const handoffState2 = await fRace.state();
+  const hEntered = deferred();
+  const hRelease = deferred();
+  let holdH = true;
+  fRace.flags.onHistory = async () => {
+    if (!holdH) return;
+    holdH = false;
+    hEntered.resolve();
+    await hRelease.promise;
+  };
+  const stalledHandoffRead = fRace.state();
+  await hEntered.promise;
+  acctCalls = 0;
+  fRace.flags.onAccount = () => {
+    acctCalls++;
+    if (acctCalls === 2) {
+      setImmediate(() => {
+        fRace.flags.now += 6500;
+        hRelease.resolve();
+      });
+    }
+  };
+  await assert.rejects(
+    fRace.control('handoff-conflict', { uid: '42', revision: handoffState2.revision, iocText }),
+    /第二次空仓读数已过期/,
+  );
+  await stalledHandoffRead;
+  fRace.flags.onAccount = () => {};
+  fRace.flags.onHistory = async () => {};
+
+  // 4d. Valid handoff-conflict + cmd.hash exact replay + tampered request_reused (409)
+  const handoffState3 = await fRace.state();
+  const handoffReqId = randomUUID();
+  const handoffBody = {
+    requestId: handoffReqId, confirm: true, jobId: handoffState3.job!.id,
+    action: 'handoff-conflict', uid: '42', revision: handoffState3.revision, iocText,
+  };
+  const handoffReceipt = await fRace.service.command('control', handoffBody, 'session');
+  assert.match(handoffReceipt.message, /外部全平并交接/);
+  assert.deepEqual(await fRace.service.command('control', handoffBody, 'session'), handoffReceipt);
+  await assert.rejects(
+    fRace.service.command('control', { ...handoffBody, iocText: 'tampered-text' }, 'session'),
+    (e: unknown) => e instanceof ContractError && e.status === 409 && e.code === 'request_reused',
+  );
 });

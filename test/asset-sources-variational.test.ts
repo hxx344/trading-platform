@@ -131,3 +131,20 @@ test('Var rejects overflow and nonzero balances rounded to zero during USD conve
   await assert.rejects(syncVariational(credential, ...fixture(Number.MAX_VALUE, { price: 2 })), /Var /);
   await assert.rejects(syncVariational(credential, ...fixture(1e-200, { price: 1e-200 })), /Var /);
 });
+
+test('Var forwards AbortSignal to USDC quote fetch and skips fallback once aborted', async () => {
+  let fetchCalls = 0;
+  let seenSignal: AbortSignal | undefined;
+  const controller = new AbortController();
+  const hangingFetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    fetchCalls += 1;
+    seenSignal = init?.signal ?? undefined;
+    return new Promise<Response>((_resolve, reject) => {
+      seenSignal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+      controller.abort();
+    });
+  }) as typeof fetch;
+  await assert.rejects(syncVariational(credential, hangingFetch, async () => '100', controller.signal));
+  assert.equal(seenSignal?.aborted, true);
+  assert.equal(fetchCalls, 1, '取消后不应继续请求回退汇率源');
+});

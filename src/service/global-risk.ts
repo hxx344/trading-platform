@@ -1191,7 +1191,15 @@ export async function collectGlobalRiskOverview(
       }
 
       const pendingFinalityTxCount = wallet ? Math.max(0, Math.floor(numOrNull(wallet.pendingFinalityTxCount) ?? 0)) : 0;
-      const onchainError = cleanText(onchain?.error, 90);
+      const recentTxs = isObj(flRaw) && Array.isArray(flRaw.recentTxs) ? flRaw.recentTxs.filter(isObj) : [];
+      const pendingExecTxCount = recentTxs.filter(tx => {
+        if ((strOrNull(tx.mode) ?? flModeTop) !== 'live') return false;
+        const st = strOrNull(tx.status);
+        return st === 'prepared' || st === 'inflight';
+      }).length;
+      const pendingTxCount = pendingFinalityTxCount + pendingExecTxCount;
+      // RPC / wallet faults surface in wallet.lastError when onchain is null or still holds the prior good snapshot.
+      const onchainError = cleanText(onchain?.error ?? wallet?.lastError, 90);
       const checkedAt = onchain ? numOrNull(onchain.checkedAt) : null;
       const hasDefiSnapshot = Boolean(posState || activePositions.length > 0 || effLtv !== null);
       const defiStale = hasDefiSnapshot && checkedAt !== null && now - checkedAt > 120_000;
@@ -1220,9 +1228,9 @@ export async function collectGlobalRiskOverview(
             : status === 'running' ? 'running'
               : status === 'paused' ? 'paused'
                 : 'stopped';
-      // On-chain Morpho health, halted state, pending live finality txs, and on-chain errors stay counted even in observe mode.
+      // On-chain Morpho health, halted state, pending live txs (prepared/inflight/tip_confirmed), and on-chain/wallet errors stay counted even in observe mode.
       const loopSimulated = loopObserving && !loopHalted && liveLoopPositions.length === 0
-        && pendingFinalityTxCount === 0 && !flErr && !onchainError && !defiStale && defiLevel === 'normal';
+        && pendingTxCount === 0 && !flErr && !onchainError && !defiStale && defiLevel === 'normal';
       strategies.push({
         key: 'apyx-flash-loop',
         label: 'Apyx 循环贷',
@@ -1231,16 +1239,16 @@ export async function collectGlobalRiskOverview(
         state,
         level: worstLevel(
           state === 'error' || state === 'attention' ? 'danger'
-            : state === 'paused' || pendingFinalityTxCount > 0 || Boolean(onchainError) ? 'warn' : 'normal',
+            : state === 'paused' || pendingTxCount > 0 || Boolean(onchainError) ? 'warn' : 'normal',
           defiEffectiveLevel,
         ),
         activeCount: !loopObserving && status === 'running' ? Math.max(1, liveLoopPositions.length) : liveLoopPositions.length,
         attentionCount,
-        pendingCount: pendingFinalityTxCount,
+        pendingCount: pendingTxCount,
         ...(loopSimulated ? { simulated: true } : {}),
         summary: flErr
           ? `不可用：${cleanText(flErr, 100)}`
-          : `${flModeTop === 'live' ? '实盘' : '观察'} ${status} · 仓位 ${liveLoopPositions.length}${pendingFinalityTxCount ? ` · 链上在途 ${pendingFinalityTxCount}` : ''}${effLtv !== null ? ` · LTV ${effLtv.toFixed(1)}%` : ''}${hf !== null ? ` · HF ${hf.toFixed(2)}` : ''}${loopSimulated ? '（观察，不计入）' : ''}`,
+          : `${flModeTop === 'live' ? '实盘' : '观察'} ${status} · 仓位 ${liveLoopPositions.length}${pendingTxCount ? ` · 链上在途 ${pendingTxCount}` : ''}${effLtv !== null ? ` · LTV ${effLtv.toFixed(1)}%` : ''}${hf !== null ? ` · HF ${hf.toFixed(2)}` : ''}${onchainError ? ' · 链上异常' : ''}${loopSimulated ? '（观察，不计入）' : ''}`,
         canKillSwitch: true,
       });
       if (flErr) missingSources.push('Apyx 循环贷');
@@ -1490,7 +1498,7 @@ export async function collectGlobalRiskOverview(
           activeCount: live ? 1 : 0,
           attentionCount: hasFaultOrHalt ? 1 : 0,
           pendingCount: openTxCount,
-          summary: fault ?? (abnormalHalt ? halt : null) ?? (live ? '实盘运行中' : openTxCount > 0 || reservedEth > 0 ? `观察模式（有 ${openTxCount} 笔未结清交易）` : halt === '用户停止' ? '观察模式（已手动停止）' : '观察模式'),
+          summary: fault ?? (abnormalHalt ? halt : null) ?? (live ? '实盘运行中' : openTxCount > 0 ? `观察模式（有 ${openTxCount} 笔未结清交易）` : reservedEth > 0 ? '观察模式（仍有预留 Gas 未释放）' : halt === '用户停止' ? '观察模式（已手动停止）' : '观察模式'),
           canKillSwitch: true,
           ...(simulated ? { simulated: true } : {}),
         });
@@ -1723,19 +1731,26 @@ export async function collectGlobalRiskOverview(
         for (const sc of scopes) {
           if (sc.status !== 'live' && sc.status !== 'stale') continue;
           const scId = strOrNull(sc.id);
-          // Match Hyperliquid sub-scopes to the canonical venue keys used by native-spread and DEX modules.
+          // Match Hyperliquid sub-scopes and Lighter RH against all canonical venue aliases used by native-spread and DEX modules.
           const venueKey = exId === 'hyperliquid' && scId === 'xyz'
             ? 'hl-xyz'
             : exId === 'hyperliquid' && scId === 'io'
               ? 'entropy'
               : exId;
+          const dedupVenues = exId === 'hyperliquid' && scId === 'xyz'
+            ? ['hl-xyz', 'xyz']
+            : exId === 'hyperliquid' && scId === 'io'
+              ? ['entropy', 'hyperliquid']
+              : exId === 'rh-lighter'
+                ? ['rh-lighter', 'rh']
+                : [venueKey];
           const positions = Array.isArray(sc.positions) ? sc.positions.filter(isObj) : [];
           for (const p of positions) {
             const sym = strOrNull(p.symbol) ?? strOrNull(p.instrumentId);
             const side: 'long' | 'short' = p.side === 'short' ? 'short' : 'long';
             const notional = numOrNull(p.notional);
             if (!sym || notional === null) continue;
-            if (!exposure.hasVenueSide(venueKey, sym, side)) {
+            if (!dedupVenues.some(v => exposure.hasVenueSide(v, sym, side))) {
               exposure.addLeg(sym, side, notional, `asset:${venueKey}`, venueKey);
             }
           }

@@ -4000,7 +4000,14 @@ test('原生手动持仓边界：不完整快照禁止新标但可取消、余�
   state = await h.ex.refreshNativePortfolio();
   assert.deepEqual([state.portfolio.unmatched[0]!.manual, state.portfolio.unmatched[0]!.manualStale], [false, false]);
 
-  // 3) Active rule with 0 opposite position owns the single-leg residual and blocks manual mark.
+  // 3) Active rule with 0 opposite position owns the single-leg residual and blocks manual mark;
+  //    if a rule later takes over a leg with a pre-existing manual mark (e.g. manual leg closed on exchange between
+  //    portfolio ticks before rule start), pruneManualMarks deletes the old mark so stopping the rule cannot resurrect it.
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.5', '98000');
+  state = await h.ex.refreshNativePortfolio();
+  h.ex.markNativeManual(body, SESSION);
+  assert.equal(rows().length, 1);
+  // Manual leg closes on exchange before next portfolio refresh, then an open rule starts and leaves a 0.5 single-leg residual.
   h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0');
   h.binance.setBook('BTCUSDT', { bid: '98999', ask: '99000' });
   h.bybit.setBook('BTCUSDT', { bid: '99010', ask: '99011' });
@@ -4009,10 +4016,12 @@ test('原生手动持仓边界：不完整快照禁止新标但可取消、余�
   h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.5', '98000');
   state = await h.ex.refreshNativePortfolio();
   assert.ok(state.portfolio.unmatched[0]!.ruleId);
+  assert.equal(rows().length, 0, '规则接管该单腿后应同步清除历史手动标记，防止停规则后复活');
   assert.throws(() => h.ex.markNativeManual(body, SESSION), { code: 'native_manual', status: 409 });
   h.ex.stopNative(state.rules[0]!.id);
   state = await h.ex.refreshNativePortfolio();
   assert.equal(state.portfolio.unmatched[0]!.ruleId, null);
+  assert.deepEqual([state.portfolio.unmatched[0]!.manual, state.portfolio.unmatched[0]!.manualStale], [false, false]);
   h.ex.markNativeManual(body, SESSION);
   assert.equal(rows().length, 1);
 

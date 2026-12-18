@@ -129,7 +129,7 @@ export interface SyncContext {
   /** The cached positions for the daily snapshot (A-5); none leaves `positions` out. */
   positions?: PositionsPeek;
   /** Read-only DEX spread account identifiers from the DEX service; omitted when DEX spread is disabled. */
-  dexAccounts?: () => Promise<DexAccountsState>;
+  dexAccounts?: (signal?: AbortSignal) => Promise<DexAccountsState>;
   /** Clears stale failed dex-spread rows and cached accounts when DEX is intentionally inactive/standby. */
   dexSpreadInactive?: boolean;
   /** Shared Variational session (monitor-variational-session.json) reused instead of asset.sqlite connections. */
@@ -1035,7 +1035,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
     };
     let dexState: DexAccountsState;
     try {
-      dexState = await ctx.dexAccounts();
+      dexState = await ctx.dexAccounts(ctx.signal);
     } catch (error) {
       if (ctx.signal?.aborted) return;
       const reason = safeDexServiceError(error);
@@ -1046,6 +1046,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       });
       return;
     }
+    if (ctx.signal?.aborted) return;
     if (dexState.problem !== null) {
       const reason = safeProblem(dexState.problem);
       lease.write(() => {

@@ -226,7 +226,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
             const venueSymbol = String(row.venue_symbol), side = String(row.side), mode = String(row.margin_mode), storedQty = String(row.quantity);
             const leg = view.unmatched.find(item => item.venue === acc.venue && item.accountId === acc.masked
               && item.venueSymbol === venueSymbol && item.side === side && (item.marginMode ?? '') === mode);
-            if (!leg || cmp(leg.quantity, '0') <= 0) {
+            if (!leg || leg.ruleId !== null || cmp(leg.quantity, '0') <= 0) {
               remove.run(key, venueSymbol, side, mode);
             } else if (cmp(leg.quantity, storedQty) < 0) {
               tighten.run(leg.quantity, key, venueSymbol, side, mode);

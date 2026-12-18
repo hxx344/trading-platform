@@ -1400,9 +1400,58 @@ test('全局风险总览：模拟/观察模式下出现真实风险（MEV异常�
   const pureLoopCard = pureLoop.strategies.find(s => s.key === 'apyx-flash-loop');
   assert.equal(pureLoopCard?.simulated, true);
   assert.match(pureLoopCard?.summary ?? '', /仓位 0.*（观察，不计入）/);
+
+  // Observe flash-loop with wallet.lastError (onchain=null) or live inflight recentTxs must stay counted.
+  const loopFault = await collectGlobalRiskOverview({
+    now: () => now,
+    apyx: {
+      view: () => ({}),
+      flashLoopState: () => ({
+        status: 'running',
+        mode: 'observe',
+        activePositions: [],
+        wallet: { pendingFinalityTxCount: 0, onchain: null, lastError: 'RPC 连接失败' },
+      }),
+    },
+  });
+  const loopFaultCard = loopFault.strategies.find(s => s.key === 'apyx-flash-loop');
+  assert.equal(loopFaultCard?.simulated, undefined, 'wallet.lastError 存在时循环贷不得标为不计入');
+  assert.equal(loopFaultCard?.level, 'warn');
+  assert.match(loopFaultCard?.summary ?? '', /链上异常/);
+
+  const loopInflight = await collectGlobalRiskOverview({
+    now: () => now,
+    apyx: {
+      view: () => ({}),
+      flashLoopState: () => ({
+        status: 'running',
+        mode: 'observe',
+        activePositions: [],
+        recentTxs: [
+          { mode: 'live', status: 'inflight' },
+          { mode: 'observe', status: 'prepared' },
+        ],
+        wallet: { pendingFinalityTxCount: 0, onchain: { checkedAt: now } },
+      }),
+    },
+  });
+  const loopInflightCard = loopInflight.strategies.find(s => s.key === 'apyx-flash-loop');
+  assert.equal(loopInflightCard?.simulated, undefined, '存在未打包实盘在途交易时循环贷不得标为不计入');
+  assert.equal(loopInflightCard?.pendingCount, 1);
+  assert.equal(loopInflightCard?.level, 'warn');
+
+  // MEV observe mode with only reservedEth > 0 (openTxCount === 0) must stay counted with accurate text.
+  const mevReserved = await collectGlobalRiskOverview({
+    now: () => now,
+    mevState: () => ({ mode: 'observe', transactions: [], today: { reservedEth: 0.02 } }),
+  });
+  const mevReservedCard = mevReserved.strategies.find(s => s.key === 'mev');
+  assert.equal(mevReservedCard?.simulated, undefined);
+  assert.match(mevReservedCard?.summary ?? '', /仍有预留 Gas 未释放/);
+  assert.doesNotMatch(mevReservedCard?.summary ?? '', /0 笔未结清/);
 });
 
-test('全局风险总览：hl-xyz 手动单腿与资产账本 hyperliquid/xyz 缓存同所同向去重', async () => {
+test('全局风险总览：资产账本 hyperliquid xyz/io 与策略侧 hl-xyz/hyperliquid/entropy 真实结构去重，未覆盖仓位正常补入', async () => {
   const now = Date.UTC(2026, 11, 18, 13, 0, 0);
   const overview = await collectGlobalRiskOverview({
     now: () => now,
@@ -1414,6 +1463,8 @@ test('全局风险总览：hl-xyz 手动单腿与资产账本 hyperliquid/xyz �
         pairs: [],
         unmatched: [
           { symbol: 'NVDA', venue: 'hl-xyz', side: 'short', notional: 40_000, manual: true },
+          { symbol: 'TSLA', venue: 'hyperliquid', side: 'long', notional: 20_000, manual: true },
+          { symbol: 'AAPL', venue: 'entropy', side: 'short', notional: 10_000, manual: true },
         ],
         accounts: [],
       },
@@ -1423,20 +1474,50 @@ test('全局风险总览：hl-xyz 手动单腿与资产账本 hyperliquid/xyz �
       dailyChanges: async () => ({}),
       cachedPositions: async () => ({
         exchanges: [{
-          exchange: 'hyperliquid',
-          scopes: [{
-            id: 'xyz',
-            status: 'live',
-            positions: [{ symbol: 'xyz:NVDA', side: 'short', notionalUsd: 40_000 }],
+          id: 'hyperliquid',
+          accounts: [{
+            configured: true,
+            scopes: [
+              {
+                id: 'xyz',
+                status: 'live',
+                positions: [
+                  { symbol: 'xyz:NVDA', side: 'short', notional: 40_000 },
+                  { symbol: 'xyz:META', side: 'long', notional: 15_000 },
+                ],
+              },
+              {
+                id: 'io',
+                status: 'live',
+                positions: [
+                  { symbol: 'io:TSLA', side: 'long', notional: 20_000 },
+                  { symbol: 'io:AAPL', side: 'short', notional: 10_000 },
+                ],
+              },
+            ],
           }],
         }],
       }),
     },
   });
-  const nvda = overview.risk.symbolExposures.find(s => s.symbol === 'NVDA');
-  assert.equal(nvda?.grossNotionalUsd, 40_000, '资产账本 hyperliquid/xyz 映射为 hl-xyz 后应去重而非重复叠加');
+  const bySym = (sym: string) => overview.risk.symbolExposures.find(s => s.symbol === sym);
+  const nvda = bySym('NVDA');
+  assert.equal(nvda?.grossNotionalUsd, 40_000, 'hyperliquid/xyz 与 hl-xyz 手动单腿应去重');
   assert.equal(nvda?.netDeltaUsd, -40_000);
   assert.equal(nvda?.manualNetUsd, -40_000);
   assert.equal(nvda?.level, 'normal');
+
+  const tsla = bySym('TSLA');
+  assert.equal(tsla?.grossNotionalUsd, 20_000, 'hyperliquid/io 与 native-spread hyperliquid 盘应去重');
+  assert.equal(tsla?.manualNetUsd, 20_000);
+  assert.equal(tsla?.level, 'normal');
+
+  const aapl = bySym('AAPL');
+  assert.equal(aapl?.grossNotionalUsd, 10_000, 'hyperliquid/io 与 entropy 盘应去重');
+  assert.equal(aapl?.manualNetUsd, -10_000);
+
+  const meta = bySym('META');
+  assert.equal(meta?.grossNotionalUsd, 15_000, '策略侧未覆盖的缓存仓位必须正常补入，确认步骤 13 实际执行');
+  assert.ok(meta?.sources.includes('asset:hl-xyz'));
   assert.equal(overview.risk.level, 'normal');
 });

@@ -142,7 +142,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   // The ledger opens its file on demand, including when it is first imported after startup.
   const asset = config.asset
     ? createAssetStore(join(dir, ASSET_DB_FILE), {
-      ...(dex ? { dexAccounts: () => dex.client.accounts() } : { dexSpreadInactive: true }),
+      ...(dex ? { dexAccounts: signal => dex.client.accounts(signal) } : { dexSpreadInactive: true }),
       variationalSession: assetVarSession,
       capRewards: () => refs.capYt?.capRewards() ?? null,
     })

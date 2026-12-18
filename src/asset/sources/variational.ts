@@ -9,6 +9,7 @@ import { priceReceivedAt } from './shared-reads.ts';
 import { readVariationalPythonBalance } from './variational-python.ts';
 import { validateVariationalCredential, variationalDecimal as decimal, VARIATIONAL_ERRORS } from './variational-shared.ts';
 import type { VariationalCredential } from './variational-shared.ts';
+import { anySignal } from '../../any-signal.mjs';
 import { ExchangeResponseError, readJsonResponse } from '../../vendor/response.mjs';
 
 export type { VariationalCredential } from './variational-shared.ts';
@@ -28,9 +29,10 @@ function object(value: unknown): value is Json {
 }
 
 // Pricing remains in Node; these requests never receive session credentials.
-async function read(url: string, headers: Record<string, string>, fetcher: typeof fetch): Promise<{ data: Json; at: number }> {
+async function read(url: string, headers: Record<string, string>, fetcher: typeof fetch, signal?: AbortSignal): Promise<{ data: Json; at: number }> {
   try {
-    const response = await fetcher(url, { method: 'GET', headers, redirect: 'manual', cache: 'no-store', signal: AbortSignal.timeout(12000) });
+    const readSignal = signal ? anySignal([signal], 12000) : AbortSignal.timeout(12000);
+    const response = await fetcher(url, { method: 'GET', headers, redirect: 'manual', cache: 'no-store', signal: readSignal });
     const rejectResponse = async (message: string): Promise<never> => {
       // Discard rejected bodies without reading or exposing challenge pages and account details.
       await response.body?.cancel().catch(() => {});
@@ -62,17 +64,18 @@ async function read(url: string, headers: Record<string, string>, fetcher: typeo
   }
 }
 
-async function usdcQuote(fetcher: typeof fetch): Promise<{ price: number; at: number }> {
+async function usdcQuote(fetcher: typeof fetch, signal?: AbortSignal): Promise<{ price: number; at: number }> {
   try {
-    const { data } = await read(COINGECKO, { Accept: 'application/json' }, fetcher);
+    const { data } = await read(COINGECKO, { Accept: 'application/json' }, fetcher, signal);
     const coin = data['usd-coin'];
     if (!object(coin) || typeof coin.usd !== 'number' || !Number.isFinite(coin.usd) || coin.usd <= 0 || typeof coin.last_updated_at !== 'number') throw new Error(INVALID);
     const at = coin.last_updated_at * 1000;
     if (!Number.isSafeInteger(at) || at <= 0 || Date.now() - at > 900000 || at - Date.now() > 60000) throw new Error(INVALID);
     return { price: coin.usd, at };
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw error;
     try {
-      const { data, at } = await read(COINBASE, { Accept: 'application/json' }, fetcher);
+      const { data, at } = await read(COINBASE, { Accept: 'application/json' }, fetcher, signal);
       if (!object(data.data) || data.data.currency !== 'USDC' || !object(data.data.rates)) throw new Error(INVALID);
       const price = decimal(data.data.rates.USD);
       if (price <= 0) throw new Error(INVALID);
@@ -94,7 +97,7 @@ export async function syncVariational(c: VariationalCredential, fetcher: typeof 
   const quantity = decimal(balance);
   // Omni's portfolio header uses balance directly, including all sub-accounts and unrealized P&L.
   // Neither upnl, margin usage, sub-account balances nor position notional is added again.
-  const quote = await usdcQuote(fetcher);
+  const quote = await usdcQuote(fetcher, signal);
   const total = quantity * quote.price;
   if (!Number.isFinite(total) || (total === 0 && quantity !== 0)) throw new Error(INVALID);
   return {

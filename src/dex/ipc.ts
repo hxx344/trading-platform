@@ -140,7 +140,7 @@ export interface DexClient {
   pushToken(push: DexTokenPush): Promise<{ instance: string; token: string | null }>;
   status(): Promise<DexStatus>;
   /** 读取当前生效的场所账户标识（只读，不含私钥）。 */
-  accounts(): Promise<DexAccountsState>;
+  accounts(signal?: AbortSignal): Promise<DexAccountsState>;
   /** 依赖巡检读到的协议版本不认识时置为假，之后页面请求一律返回 503。 */
   setCompatible(compatible: boolean): void;
   close(): void;
@@ -198,9 +198,9 @@ export function createDexClient(socketPath: string): DexClient {
       return { instance, token: value.token };
     },
     status: () => dexStatus(socketPath),
-    async accounts() {
+    async accounts(signal) {
       if (!compatible) throw new DexError('DEX 价差服务版本与执行服务不匹配');
-      const { res, body } = await exchange(socketPath, DEX_PATH + 'accounts', null, anySignal([stopped.signal], DEX_READ_TIMEOUT_MS), { sent: false });
+      const { res, body } = await exchange(socketPath, DEX_PATH + 'accounts', null, anySignal(signal ? [stopped.signal, signal] : [stopped.signal], DEX_READ_TIMEOUT_MS), { sent: false });
       if (res.statusCode === 404) throw new DexError('DEX 价差服务版本较旧，不支持读取场所账户');
       if (res.statusCode !== 200) throw new DexError('DEX 价差服务未能返回场所账户');
       return parseAccountsState(parse(body));

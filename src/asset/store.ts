@@ -7,6 +7,7 @@
 // import committed by another process between two of its statements cannot mix two ledgers (issue #11). A write commits
 // before its answer is read, so the answer shows it. Since A-5 it also holds the positions and fills services (positions-service.ts,
 // fills-service.ts): they read the saved connections of the open file on every use and live as long as the store.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { lstatSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { anySignal } from '../any-signal.mjs';
@@ -185,7 +186,7 @@ export interface AssetStoreOptions {
   positions?: PositionsServiceOptions;
   fills?: FillsServiceOptions;
   /** Read-only DEX spread account identifiers from the DEX service; omitted when DEX spread is disabled. */
-  dexAccounts?: () => Promise<DexAccountsState>;
+  dexAccounts?: (signal?: AbortSignal) => Promise<DexAccountsState>;
   /** Clears stale failed dex-spread rows and cached accounts when DEX is intentionally inactive/standby. */
   dexSpreadInactive?: boolean;
   /** Shared Variational session (monitor-variational-session.json) reused instead of asset.sqlite connections. */
@@ -196,22 +197,30 @@ export interface AssetStoreOptions {
   capRewards?: () => EvmCapRewardsRead | null;
 }
 export function createAssetStore(file: string, { now = Date.now, fetch: fetcher = fetch, sources: replaced = {}, positions: positionsOptions = {}, fills: fillsOptions = {}, dexAccounts, dexSpreadInactive, variationalSession, evm, capRewards }: AssetStoreOptions = {}): AssetStore {
-  const shared = sharePublicReads(fetcher, now);
-  const sources: AssetSources = { ...liveSources(fetcher, shared), ...replaced };
-  const vault = dataDirVault(dirname(file));
-  const positionsService = createPositionsService({ now, fetcher: shared.fetcher, ...(variationalSession ? { variationalSession } : {}), ...positionsOptions });
-  const fillsService = createFillsService({ now, fetcher, ...fillsOptions });
-  const abortableFetcher = (base: Fetcher, signal: AbortSignal): Fetcher => (input, init) => {
-    const combined = init?.signal ? anySignal([init.signal, signal]) : signal;
+  // Keep a single stable fetcher identity across the store's lifetime so WeakMap caches and 429 cooldowns in
+  // hyperliquid / rh-lighter / lighter-account stay shared between manual sync, auto-sync, and positions reads,
+  // while still letting a single sync() propagate its AbortSignal via AsyncLocalStorage.
+  const syncSignal = new AsyncLocalStorage<AbortSignal>();
+  const signalAware = (base: Fetcher): Fetcher => (input, init) => {
+    const active = syncSignal.getStore();
+    if (!active) return base(input, init);
+    const combined = init?.signal ? anySignal([init.signal, active]) : active;
     return base(input, { ...init, signal: combined });
   };
+  const shared = sharePublicReads(fetcher, now);
+  const boundFetcher = signalAware(fetcher);
+  const boundSharedFetcher = signalAware(shared.fetcher);
+  const sources: AssetSources = { ...liveSources(boundFetcher, { fetcher: boundSharedFetcher, reset: shared.reset }), ...replaced };
+  const vault = dataDirVault(dirname(file));
+  const positionsService = createPositionsService({ now, fetcher: boundSharedFetcher, ...(variationalSession ? { variationalSession } : {}), ...positionsOptions });
+  const fillsService = createFillsService({ now, fetcher, ...fillsOptions });
   // Other ledger writes only peek. An asset sync refreshes the same cache alongside balance reads.
-  const context = (database: AssetDb, lease: SyncLease, signal?: AbortSignal): SyncContext => {
-    const roundSources = signal
-      ? { ...liveSources(abortableFetcher(fetcher, signal), { fetcher: abortableFetcher(shared.fetcher, signal), reset: shared.reset }), ...replaced }
-      : sources;
-    return { database, lease, vault, sources: roundSources, now, positions: positionsService.peek, ...(dexAccounts ? { dexAccounts } : {}), ...(dexSpreadInactive ? { dexSpreadInactive } : {}), ...(variationalSession ? { variationalSession } : {}), ...(evm ? { evm } : {}), ...(capRewards ? { capRewards } : {}), ...(signal ? { signal } : {}) };
-  };
+  const context = (database: AssetDb, lease: SyncLease, signal?: AbortSignal): SyncContext => ({
+    database, lease, vault, sources, now, positions: positionsService.peek,
+    ...(dexAccounts ? { dexAccounts } : {}), ...(dexSpreadInactive ? { dexSpreadInactive } : {}),
+    ...(variationalSession ? { variationalSession } : {}), ...(evm ? { evm } : {}), ...(capRewards ? { capRewards } : {}),
+    ...(signal ? { signal } : {}),
+  });
   const peek = positionsService.peek;
   // Why the open handle is read-only: the files are not the service's to write, or another writer held the file too long.
   let handle: AssetDb | null = null, opened = '', writable = false, busy = false;
@@ -428,10 +437,11 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     async sync(_body?: unknown, options?: { signal?: AbortSignal }) {
       const signal = options?.signal;
       if (signal?.aborted) return ledger();
-      await locked(undefined, async (database, lease) => {
+      const run = async (database: AssetDb, lease: SyncLease) => {
         if (signal?.aborted) return;
         await sync.refresh(context(database, lease, signal), () => positionsService.refreshForSnapshot(() => handle, vault.unseal, signal));
-      });
+      };
+      await locked(undefined, (database, lease) => (signal ? syncSignal.run(signal, () => run(database, lease)) : run(database, lease)));
       return ledger();
     },
     async connect(body, generation) {

@@ -473,6 +473,7 @@ test('同步取消：AbortSignal 中止挂起的网络读取，不把健康交�
 
   let entered = 0;
   let seenSignal: AbortSignal | undefined;
+  let dexSignal: AbortSignal | undefined;
   const hangingFetch: typeof fetch = (_input, init) => {
     entered += 1;
     const signal = init?.signal ?? undefined;
@@ -485,6 +486,15 @@ test('同步取消：AbortSignal 中止挂起的网络读取，不把健康交�
   const liveStore = createAssetStore(w.file, {
     now: () => NOW + 60_000,
     fetch: hangingFetch,
+    dexAccounts: signal => {
+      dexSignal = signal;
+      return new Promise(resolve => {
+        signal?.addEventListener('abort', () => resolve({
+          accounts: {},
+          problem: 'DEX IPC aborted',
+        }), { once: true });
+      });
+    },
     sources: {
       async quotes() { const at = new Date(NOW + 60_000).toISOString(); return { VIRTUAL: { price: 1, at, source: 'test' }, USDC: { price: 1, at, source: 'test' } }; },
       async yuanQuote() { return { rate: 7.25, status: { source: 'Frankfurter', fetchedAt: new Date(NOW + 60_000).toISOString(), rateDate: null, error: null } }; },
@@ -493,15 +503,55 @@ test('同步取消：AbortSignal 中止挂起的网络读取，不把健康交�
   try {
     const controller = new AbortController();
     const syncing = liveStore.sync({}, { signal: controller.signal });
-    await until(() => entered > 0);
+    await until(() => entered > 0 && dexSignal !== undefined);
     controller.abort();
     await syncing;
 
-    assert.equal(seenSignal?.aborted, true, 'abortableFetcher 应向挂起的 fetch 传递取消信号');
+    assert.equal(seenSignal?.aborted, true, 'signalAware fetcher 应向挂起的 fetch 传递取消信号');
+    assert.equal(dexSignal?.aborted, true, 'dexAccounts 应收到并响应取消信号');
     assert.equal(w.lockRow(), null, '取消后应立即释放同步锁');
     const afterOkx = w.full().assets.find(a => a.mode === 'okx')!;
     assert.equal(afterOkx.value, 123);
     assert.notEqual(afterOkx.status, '同步失败 · 保留旧值', '停机取消不得把正常交易所写成同步失败');
+  } finally {
+    liveStore.close();
+  }
+});
+
+test('同步取消：多轮带 AbortSignal 的 sync 保持稳定 fetcher 引用，继续共享 Hyperliquid WeakMap 元数据缓存', async t => {
+  const w = imported(t);
+  w.control.hyperliquid = 100;
+  await w.store.connect({ exchange: 'hyperliquid', walletAddress: wallet('c1') });
+
+  let clock = NOW + 60_000;
+  let perpDexsCalls = 0;
+  const hlFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('coingecko.com')) {
+      return Response.json({ 'usd-coin': { usd: 1, last_updated_at: Math.floor(Date.now() / 1000) } });
+    }
+    const payload = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+    if (payload.type === 'perpDexs') { perpDexsCalls += 1; return Response.json([null]); }
+    if (payload.type === 'portfolio') return Response.json([['day', { accountValueHistory: [[Date.now(), '100']] }]]);
+    if (payload.type === 'userAbstraction') return Response.json('default');
+    if (payload.type === 'spotClearinghouseState') return Response.json({ balances: [] });
+    if (payload.type === 'userVaultEquities') return Response.json([]);
+    if (payload.type === 'delegatorSummary') return Response.json({ delegated: '0', undelegated: '0', totalPendingWithdrawal: '0' });
+    return Response.json({});
+  };
+  const liveStore = createAssetStore(w.file, {
+    now: () => clock,
+    fetch: hlFetch,
+    sources: {
+      async quotes() { const at = new Date(clock).toISOString(); return { VIRTUAL: { price: 1, at, source: 'test' }, USDC: { price: 1, at, source: 'test' } }; },
+      async yuanQuote() { return { rate: 7.25, status: { source: 'Frankfurter', fetchedAt: new Date(clock).toISOString(), rateDate: null, error: null } }; },
+    },
+  });
+  try {
+    await liveStore.sync({}, { signal: new AbortController().signal });
+    clock += 35_000;
+    await liveStore.sync({}, { signal: new AbortController().signal });
+    assert.equal(perpDexsCalls, 1, '两轮带不同 AbortSignal 的 sync 应命中同一个 WeakMap 缓存，不重复请求 perpDexs');
   } finally {
     liveStore.close();
   }

@@ -41,7 +41,7 @@ export type FallbackVenueId = typeof FALLBACK_VENUE_IDS[number];
 
 export const EXTERNAL_FUNDING_STALE_MS = 300_000;
 export const EXTERNAL_BOOK_STALE_MS = 60_000;
-export const EXTERNAL_POLL_MS = 60_000;
+export const EXTERNAL_POLL_MS = 45_000;
 export const EXTERNAL_TIMEOUT_MS = 10_000;
 export const BINANCE_FUNDING_INFO_TTL_MS = 10 * 60_000;
 export const BINANCE_FUNDING_INFO_MAX_STALE_MS = 60 * 60_000;
@@ -49,6 +49,11 @@ export const EXTERNAL_COOLDOWN_MS = 60_000;
 
 const MAX_EXTERNAL_BYTES = 4_000_000;
 const HOUR_MS = 3_600_000;
+const MAX_FUTURE_SKEW_MS = 5_000;
+
+function isTimestampFresh(at: number | null, currentNow: number, maxAgeMs: number): boolean {
+  return at !== null && Number.isFinite(at) && currentNow - at <= maxAgeMs && at <= currentNow + MAX_FUTURE_SKEW_MS;
+}
 
 export const BINANCE_PREMIUM_INDEX_URL = 'https://fapi.binance.com/fapi/v1/premiumIndex';
 export const BINANCE_FUNDING_INFO_URL = 'https://fapi.binance.com/fapi/v1/fundingInfo';
@@ -389,17 +394,21 @@ export function parseBinanceBulkFunding(
   return new Map([...deduped].map(([k, v]) => [k, v.funding]));
 }
 
-export function parseBybitBulkFunding(payload: unknown, now: number): Map<string, ExternalVenueFunding> {
+function parseBybitBulkFundingWithTime(
+  payload: unknown,
+  now: number,
+  requestStartedAt: number,
+): { entries: Map<string, ExternalVenueFunding>; updatedAt: number } {
   const root = record(payload);
   const result = root ? record(root.result) : null;
   if (!root || root.retCode !== 0 || !result || !Array.isArray(result.list)) {
     throw new Error('Bybit 资金费应答格式无效');
   }
   const respTime = root.time !== undefined && root.time !== null ? positiveMs(root.time) : null;
-  if (root.time !== undefined && root.time !== null && (respTime === null || respTime > now + 10_000 || now - respTime > EXTERNAL_FUNDING_STALE_MS)) {
+  if (root.time !== undefined && root.time !== null && (respTime === null || respTime > now + MAX_FUTURE_SKEW_MS || now - respTime > EXTERNAL_FUNDING_STALE_MS)) {
     throw new Error('Bybit 资金费应答时间戳陈旧或无效');
   }
-  const observedAt = respTime ?? now;
+  const observedAt = respTime ?? requestStartedAt;
   const entries: RankedVenueEntry[] = [];
   for (const item of result.list.slice(0, 5000)) {
     const row = record(item);
@@ -417,7 +426,7 @@ export function parseBybitBulkFunding(payload: unknown, now: number): Map<string
     if (!eqTicker && /STOCK(?:USDT|USDC)$/.test(row.symbol)) continue;
     const key = eqTicker ? `equity:${eqTicker}` : `crypto:${normalizeCryptoBase(match[1]!, 'bybit')}`;
     const nextAt = positiveMs(row.nextFundingTime);
-    const bookFresh = respTime === null || (now - respTime <= EXTERNAL_BOOK_STALE_MS && respTime <= now + 5_000);
+    const bookFresh = respTime === null || isTimestampFresh(respTime, now, EXTERNAL_BOOK_STALE_MS);
     const spreadBps = bookFresh ? computeBookSpreadBps(decimal(row.bid1Price), decimal(row.ask1Price)) : null;
     entries.push({
       key,
@@ -435,7 +444,14 @@ export function parseBybitBulkFunding(payload: unknown, now: number): Map<string
     });
   }
   const deduped = dedupeVenueEntries(entries);
-  return new Map([...deduped].map(([k, v]) => [k, v.funding]));
+  return {
+    entries: new Map([...deduped].map(([k, v]) => [k, v.funding])),
+    updatedAt: observedAt,
+  };
+}
+
+export function parseBybitBulkFunding(payload: unknown, now: number): Map<string, ExternalVenueFunding> {
+  return parseBybitBulkFundingWithTime(payload, now, now).entries;
 }
 
 export function parseGateBulkFunding(payload: unknown, now: number): Map<string, ExternalVenueFunding> {
@@ -711,11 +727,11 @@ export function createExternalFundingCollector({
         const activeIntervals = binanceIntervals && now() - binanceIntervals.fetchedAt <= BINANCE_FUNDING_INFO_MAX_STALE_MS
           ? binanceIntervals.map
           : null;
-        const parsed = parseBinanceBulkFunding(premiumRes.value, activeIntervals, now());
         const okAt = now();
+        const parsed = parseBinanceBulkFunding(premiumRes.value, activeIntervals, okAt);
         httpGuard.noteSuccess(venueId, okAt);
         state.entries = parsed;
-        state.updatedAt = okAt;
+        state.updatedAt = currentNow;
         state.error = null;
         return;
       }
@@ -724,9 +740,10 @@ export function createExternalFundingCollector({
         const raw = await readJson(venueId, 'Bybit', BYBIT_LINEAR_TICKERS_URL, { headers: { accept: 'application/json' } }, reqSignal);
         if (batchSignal.aborted || closedController.signal.aborted) return;
         const okAt = now();
+        const parsed = parseBybitBulkFundingWithTime(raw, okAt, currentNow);
         httpGuard.noteSuccess(venueId, okAt);
-        state.entries = parseBybitBulkFunding(raw, okAt);
-        state.updatedAt = okAt;
+        state.entries = parsed.entries;
+        state.updatedAt = parsed.updatedAt;
         state.error = null;
         return;
       }
@@ -735,9 +752,10 @@ export function createExternalFundingCollector({
         const raw = await readJson(venueId, 'Gate', GATE_USDT_CONTRACTS_URL, { headers: { accept: 'application/json' } }, reqSignal);
         if (batchSignal.aborted || closedController.signal.aborted) return;
         const okAt = now();
+        const parsed = parseGateBulkFunding(raw, okAt);
         httpGuard.noteSuccess(venueId, okAt);
-        state.entries = parseGateBulkFunding(raw, okAt);
-        state.updatedAt = okAt;
+        state.entries = parsed;
+        state.updatedAt = currentNow;
         state.error = null;
         return;
       }
@@ -755,9 +773,10 @@ export function createExternalFundingCollector({
       );
       if (batchSignal.aborted || closedController.signal.aborted) return;
       const okAt = now();
+      const parsed = parseHyperliquidBulkFunding(raw, okAt);
       httpGuard.noteSuccess(venueId, okAt);
-      state.entries = parseHyperliquidBulkFunding(raw, okAt);
-      state.updatedAt = okAt;
+      state.entries = parsed;
+      state.updatedAt = currentNow;
       state.error = null;
     } catch (error) {
       if (batchSignal.aborted || closedController.signal.aborted) return;
@@ -794,7 +813,7 @@ export function createExternalFundingCollector({
         const at = now();
         let anyUpdated = false;
         for (const state of venueCache.values()) {
-          if (state.updatedAt !== null && at - state.updatedAt <= EXTERNAL_FUNDING_STALE_MS && state.entries.size > 0) {
+          if (isTimestampFresh(state.updatedAt, at, EXTERNAL_FUNDING_STALE_MS) && state.entries.size > 0) {
             anyUpdated = true;
             break;
           }
@@ -811,14 +830,15 @@ export function createExternalFundingCollector({
       if (inflightController === batch) inflightController = null;
       polling = false;
       if (!closedController.signal.aborted && active && !isMonitorRunning()) {
-        scheduleNextPoll(EXTERNAL_POLL_MS);
+        const elapsed = Math.max(0, now() - lastPollAttemptAt);
+        scheduleNextPoll(Math.max(1_000, EXTERNAL_POLL_MS - elapsed));
       }
     }
   }
 
   function hasFreshFallbackData(currentNow: number): boolean {
     for (const state of venueCache.values()) {
-      if (state.updatedAt !== null && currentNow - state.updatedAt <= EXTERNAL_FUNDING_STALE_MS) return true;
+      if (isTimestampFresh(state.updatedAt, currentNow, EXTERNAL_FUNDING_STALE_MS)) return true;
       if (state.error !== null) return true;
     }
     return false;
@@ -837,6 +857,7 @@ export function createExternalFundingCollector({
       const currentNow = now();
       const due = !wasActive
         || lastPollAttemptAt === 0
+        || currentNow < lastPollAttemptAt
         || currentNow - lastPollAttemptAt >= EXTERNAL_POLL_MS
         || !hasFreshFallbackData(currentNow);
       if (due && !polling) {
@@ -874,8 +895,8 @@ export function createExternalFundingCollector({
           venues.push({ id: meta.id, name: meta.name, ok: false, count: 0, updatedAt: null, error: null });
           continue;
         }
-        const fresh = state.updatedAt !== null && currentNow - state.updatedAt <= EXTERNAL_FUNDING_STALE_MS;
-        const bookFresh = state.updatedAt !== null && currentNow - state.updatedAt <= EXTERNAL_BOOK_STALE_MS;
+        const fresh = isTimestampFresh(state.updatedAt, currentNow, EXTERNAL_FUNDING_STALE_MS);
+        const bookFresh = isTimestampFresh(state.updatedAt, currentNow, EXTERNAL_BOOK_STALE_MS);
         if (fresh) {
           anyAttempted = true;
           if (bookFresh) {

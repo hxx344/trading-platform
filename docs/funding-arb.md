@@ -15,8 +15,12 @@
   - `perpetual-market-metrics-service` 新增受约束的单腿批量接口 `{ legs: [{ base, key }] }`（与 `{ pairs }` 互斥，上限 30 腿，沿用整批校验、合约身份/可比性/退市检查及共享 500 腿缓存与限速）。
   - `src/funding-arb/liquidity.ts` 对无法同 `monitorBase` 配对的有效非 Var 腿（如仅 Variational + 单一非 Var 场所的双所组合）按每批至多 6 腿走 `{ legs }` 登记读取，继续遵守 80 腿上限、10 秒节流、615 秒观测判龄（含 +5s 未来超前守卫）与中止语义，并在列表、自选与详情中一致生效。
 - **影响面与回滚**
-  - 涉及 `src/funding-arb/{types,snapshot,economics,store,alerts,feed,liquidity,tracking}.ts`、`src/service/{feishu,alerts-assembly,domain-assembly,funding-arb}.ts`、`src/vendor/perpetual-market-metrics*`、`web/src/funding-arb/{FundingArbReturns,FundingArbPage}.tsx` 及对应回归测试。
-  - SQLite 仅增可空列（`watchlist_pairs.alert_epoch`、`alert_state.scope`、`alert_state.episode`），`notify-monitor.sqlite` 复用既有 `once` 表无结构变更，回滚无需迁移数据。
+  - 涉及 `src/funding-arb/{types,snapshot,economics,store,alerts,feed,liquidity,tracking,settled}.ts`、`src/service/{feishu,alerts-assembly,domain-assembly,funding-arb}.ts`、`src/vendor/perpetual-market-metrics*`、`web/src/funding-arb/{FundingArbReturns,FundingArbPage,FundingArbAlertsPanel}.tsx` 及对应回归测试。
+  - SQLite 仅增可空列（`watchlist_pairs.alert_epoch`、`alert_state.scope`、`alert_state.episode`），`notify-monitor.sqlite` 复用既有 `once` 表无结构变更；精确回滚版本 `v0.326.1`，回滚无需迁移数据。
+- **审计 P1 补强（R2，2026-12-19，回滚 `v0.326.1`）**
+  - `settled.ts` `trend()` 近 6 小时已结算年化改用 `integrateLegBuckets` 对两腿共同截止 `tEnd` 的 `[tEnd - 6h, tEnd]` 区间做分段积分（任一腿 6 小时内无结算或存在缺口/超长段时返回 `null`），消除 4h/8h 周期与混周期配对的 6h 失真。
+  - `FundingArbAlertsPanel.tsx` 改用独立 `syncedBase` 判定真脏态（未编辑时随远端新修订同步）；「刷新记录」仅刷新历史与服务端缓存不清空未保存草稿；拉取、保存与测试卡片补齐同步 ref 锁、单调请求代次与保存期输入禁用防覆盖。
+  - `FundingArbPage.tsx` 筛选输入增加 250ms 防抖并在查询切换期保留上次页面壳体（不销毁输入焦点、告警/自选草稿与 `BackfillPanel` 内存 `RequestIds`），详情组件补 `key={assetKey}` 避免切币串腿与串提示。
 
 ## 读数时效、告警可靠性与流动性（R2，2026-12-17）
 

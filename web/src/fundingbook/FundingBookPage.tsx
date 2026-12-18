@@ -91,7 +91,7 @@ function Overview({ view }: { view: StateView }) {
   return <>
     <section className="vl-metrics" aria-label="组合">
       <Metric label="模拟盘权益" value={usd(book?.equity, 2)} tone={tone(profit)} foot={book ? `本金 ${usd(book.initialCapital)} · 盈亏 ${signedUsd(profit)}` : view.recovery.book ? '账本不可用' : '还没有模拟盘'} />
-      <Metric label="预期年化（调整均值）" value={percent(round?.expectedApr)} tone={tone(round?.expectedApr)} foot={round ? `按短窗口 ${percent(round.optimisticApr)} · 相对权益，不含成本` : view.roundError ? '本轮无法估算' : '第一轮规划后给出'} />
+      <Metric label="预期年化（调整均值）" value={percent(round?.expectedApr)} tone={tone(round?.expectedApr)} foot={round ? (round.expectedApr === null ? '含缺统计保持仓，暂不估算组合年化' : `按短窗口 ${percent(round.optimisticApr)} · 相对权益，不含成本`) : view.roundError ? '本轮无法估算' : '第一轮规划后给出'} />
       <Metric label="持仓名义合计" value={usd(round?.gross)} foot={round ? `权益的 ${round.capital > 0 ? (round.gross / round.capital).toFixed(2) : '—'} 倍 · 上限 ${view.settings.maxGrossLeverage} 倍` : undefined} />
       <Metric label="所需资金" value={usd(round?.required)} foot={round ? `占权益 ${percent(round.required / round.capital, 1)} · 预留 ${view.settings.reservePct}%` : undefined} />
       <Metric label="累计资金费" value={signedUsd(book?.funding)} tone={tone(book?.funding)} foot={book ? `手续费与滑点 ${usd(book.fees, 2)}` : undefined} />
@@ -108,7 +108,7 @@ function Overview({ view }: { view: StateView }) {
           <td className="num">{usd(account.sigma, 2)}</td>
           <td className="num">{usd(account.mm, 2)}</td>
           <td className={`num ${account.distance !== null && account.distance < view.settings.safetySigma ? 'vl-warn' : ''}`}>{multiple(account.distance)}</td>
-          <td className="wrap">{account.positions.length ? account.positions.map(position => <span key={position.base}>{position.notional > 0 ? '多' : '空'} {position.base} {usd(Math.abs(position.notional))}<Badge tone={-position.notional * position.adjustedApr > 0 ? 'ok' : 'warn'}>{position.notional > 0 ? '付' : '收'} {percent(position.adjustedApr)}</Badge> </span>) : <span className="vl-dim">空仓</span>}</td>
+          <td className="wrap">{account.positions.length ? account.positions.map(position => <span key={position.base} title={position.statsNote ?? undefined}>{position.notional > 0 ? '多' : '空'} {position.base} {usd(Math.abs(position.notional))}{position.adjustedApr === null ? <Badge tone="warn">保持 · 缺统计</Badge> : <Badge tone={-position.notional * position.adjustedApr > 0 ? 'ok' : 'warn'}>{position.notional > 0 ? '付' : '收'} {percent(position.adjustedApr)}</Badge>} </span>) : <span className="vl-dim">空仓</span>}</td>
         </tr>)}</tbody></table></div>
         : <TableEmpty>{view.roundError ? '本轮没有账户风险估算或目标仓位。已有持仓可在模拟盘查看。' : '还没有规划。启用并补齐历史后给出第一轮。'}</TableEmpty>}
       <p className="vl-note">安全距离 =（目标权益 − 维持保证金）÷ 1 日波动金额：价格朝不利方向走这么多个日标准差才触及维持保证金。1 日波动金额按账户内各标的的波动率与相关性合算，方向相反的相关标的会互相抵掉。</p>

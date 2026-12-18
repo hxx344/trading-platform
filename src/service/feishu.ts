@@ -509,9 +509,21 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
     };
   };
 
+  const isGuardedChainArb = (key: string | null, text: string): boolean =>
+    key !== null || text.startsWith('【链上折价套利】');
+  const rowDeadline = (key: string | null, text: string): number => {
+    if (!isGuardedChainArb(key, text)) return Infinity;
+    try {
+      const expires = key?.startsWith('chain-arb-deposit:') && chainArbNotificationExpiry?.(key, text);
+      return typeof expires === 'number' && Number.isSafeInteger(expires) ? expires : 0;
+    } catch {
+      return 0;
+    }
+  };
+
   interface PostCommitAction {
     record?: Parameters<AlertPolicy['recordAlert']>[0];
-    fallback?: { severity: 'P0' | 'P1' | 'P2'; title: string; text: string; reason: string; at: number; outboxId: number | null };
+    fallback?: { severity: 'P0' | 'P1' | 'P2'; title: string; text: string; reason: string; at: number; outboxId: number | null; repeatKey?: string | null };
   }
   let activePostCommit: PostCommitAction[] | null = null;
   const runPostCommit = (actions: readonly PostCommitAction[]): void => {
@@ -521,7 +533,10 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
         historyId = policy.recordAlert(action.record);
       }
       if (action.fallback) {
-        launchFallback({ ...action.fallback, historyId });
+        const guarded = isGuardedChainArb(action.fallback.repeatKey ?? null, action.fallback.text);
+        if (!guarded || rowDeadline(action.fallback.repeatKey ?? null, action.fallback.text) > now()) {
+          launchFallback({ ...action.fallback, historyId });
+        }
       }
     }
   };
@@ -562,6 +577,7 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
     const bypassPolicy = Boolean(options.bypassPolicy);
     const internalNotice = Boolean(options.internalNotice);
     text = redactDiagnostic(text);
+    const guarded = isGuardedChainArb(repeatKey, text);
     const severity = resolveAlertSeverity(text, category);
     const title = parseAlertText(text).title;
     // Switched off on the page: the line still reaches the log tab, nothing is queued.
@@ -570,7 +586,7 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
       if (policy) enqueuePostCommit({ record: { at, severity, category, title, text, status: 'muted_switch', ackRequired: false } });
       return { accepted: feishu !== null, outboxId: null, suppressed: true };
     }
-    if (policy && !bypassPolicy) {
+    if (policy && !bypassPolicy && !guarded) {
       const decision = policy.evaluate({ text, category, at });
       if (decision.action === 'coalesce_restart') {
         log(`告警：${text}（重启合并窗口内，将合并发送）`);
@@ -598,7 +614,6 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
       }
     }
     // Logged once the row is in (a rolled-back insert would otherwise read as an alert that went out).
-    const guarded = repeatKey !== null || text.startsWith('【链上折价套利】');
     const id = feishu ? Number(stmt('INSERT INTO outbox(created_at, text, next_at, repeat_key, guarded_due_at, card_json) VALUES (?, ?, ?, ?, ?, ?)')
       .run(at, text.slice(0, MAX_TEXT), guarded ? GUARDED_LEGACY_DUE : at, repeatKey, guarded ? at : null, cardJson).lastInsertRowid) : null;
     log(`告警：${text}`);
@@ -623,8 +638,8 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
         primaryConsecutiveFailures: health.consecutiveFailures,
         primaryRateLimited: health.rateLimited,
       });
-      if (check.send) {
-        action.fallback = { severity, title, text, reason: check.reason, at, outboxId: id };
+      if (check.send && (!guarded || rowDeadline(repeatKey, text) > at)) {
+        action.fallback = { severity, title, text, reason: check.reason, at, outboxId: id, repeatKey };
       }
     }
     if (action.record || action.fallback) enqueuePostCommit(action);
@@ -639,10 +654,16 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
     options: { bypassPolicy?: boolean; internalNotice?: boolean } = {},
   ): number | null => insertDetailed(text, at, repeatKey, category, card, options).outboxId;
   /** False when the same ongoing problem was already posted within REPEAT_MS. */
-  const fresh = (key: string, at: number): boolean => {
+  const isRepeatFresh = (key: string, at: number): boolean => {
     const last = stmt('SELECT at FROM repeats WHERE key = ?').get(key) as { at: number } | undefined;
-    if (last && at - last.at < REPEAT_MS) return false;
+    return !last || at - last.at >= REPEAT_MS;
+  };
+  const markRepeat = (key: string, at: number): void => {
     stmt('INSERT INTO repeats(key, at) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET at = excluded.at').run(key, at);
+  };
+  const fresh = (key: string, at: number): boolean => {
+    if (!isRepeatFresh(key, at)) return false;
+    markRepeat(key, at);
     return true;
   };
   /** False when a message with this key was already queued (kept for the outbox retention period). */
@@ -713,7 +734,16 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
   }
   function notifyRepeating(key: string, text: string): void {
     const guarded = key.startsWith('chain-arb-deposit:') || key.startsWith('chain-arb:');
-    txWithSideEffects(() => { const at = now(); if (fresh(key, at)) insert(text, at, guarded ? key : null); });
+    txWithSideEffects(() => {
+      const at = now();
+      if (guarded) {
+        if (!isRepeatFresh(key, at)) return;
+        const outcome = insertDetailed(text, at, key, undefined, null, { bypassPolicy: true });
+        if (outcome.outboxId !== null) markRepeat(key, at);
+        return;
+      }
+      if (fresh(key, at)) insert(text, at, null);
+    });
   }
   /** Like notify, once per key while the key is kept (the outbox retention period); false when already sent, true when queued (or only logged without a robot). */
   function notifyOnce(key: string, text: string, category?: AlertCategory): boolean {
@@ -765,11 +795,26 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
         if (pendingFallbacks.size > 0) await Promise.allSettled([...pendingFallbacks]);
         return;
       }
-      // 若主通道处于飞书限流冷却期，不继续撞击飞书接口，改为触发备用通道兜底（每条仅兜底一次）。
+      // Old versions can still have produced rows after a downgrade. Keyless chain-arb alerts and legacy keys never post.
+      const candidates = due.map(row => ({ row, deadline: rowDeadline(row.key, row.text) }));
+      const pruneExpiredCandidates = (checkNow: number): void => {
+        if (!candidates.some(item => item.deadline <= checkNow)) return;
+        tx(() => {
+          for (const { row, deadline } of candidates) {
+            if (deadline > checkNow) continue;
+            const removed = stmt('DELETE FROM outbox WHERE id = ? AND sent_at IS NULL').run(row.id);
+            if (removed.changes > 0 && row.key) stmt('DELETE FROM repeats WHERE key = ? AND at = ?').run(row.key, row.created);
+          }
+        });
+      };
+      // 若主通道处于飞书限流冷却期，不继续撞击飞书接口，改为触发备用通道兜底（每条仅兜底一次，受保护机会先核时效与资格）。
       const healthBefore = primaryHealthSnapshot(at);
       if (healthBefore.rateLimited) {
+        const checkNow = now();
         if (fallback) {
-          for (const row of due) {
+          for (const item of candidates) {
+            if (item.deadline <= checkNow) continue;
+            const { row } = item;
             const severity = resolveAlertSeverity(row.text);
             const decision = fallback.shouldDispatch({
               severity,
@@ -778,25 +823,14 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
               primaryRateLimited: true,
             });
             if (decision.send) {
-              launchFallback({ severity, title: parseAlertText(row.text).title, text: row.text, reason: decision.reason, at, outboxId: row.id });
+              launchFallback({ severity, title: parseAlertText(row.text).title, text: row.text, reason: decision.reason, at: checkNow, outboxId: row.id });
             }
           }
         }
+        pruneExpiredCandidates(now());
         if (pendingFallbacks.size > 0) await Promise.allSettled([...pendingFallbacks]);
         return;
       }
-      // Old versions can still have produced rows after a downgrade. Keyless chain-arb alerts and legacy keys never post.
-      const candidates = due.map(row => {
-        let deadline = 0;
-        if (row.key === null && !row.text.startsWith('【链上折价套利】')) deadline = Infinity;
-        else {
-          try {
-            const expires = row.key?.startsWith('chain-arb-deposit:') && chainArbNotificationExpiry?.(row.key, row.text);
-            deadline = typeof expires === 'number' && Number.isSafeInteger(expires) ? expires : 0;
-          } catch { deadline = 0; }
-        }
-        return { row, deadline };
-      });
       // A later account check or earlier batch post may have used the last milliseconds of an earlier quote.
       let postedBatches = 0;
       for (let offset = 0; offset < candidates.length;) {
@@ -806,11 +840,11 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
         const batchNow = now();
         while (offset < candidates.length && candidates[offset]!.deadline <= batchNow) offset++;
         if (offset >= candidates.length) break;
-        const batch: typeof due = [];
+        const batchItems: typeof candidates = [];
         let card: FeishuCard;
         const first = candidates[offset]!;
         if (first.row.cardJson !== null) {
-          batch.push(first.row);
+          batchItems.push(first);
           offset++;
           let parsedCard: FeishuCard | null = null;
           try {
@@ -841,8 +875,8 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
               maxBytes: MAX_POST_BYTES,
               clampSingle: nextItems.length === 1,
             });
-            if (batch.length > 0 && utf8ByteLength(JSON.stringify(candidateCard)) > MAX_POST_BYTES) break;
-            batch.push(item.row);
+            if (batchItems.length > 0 && utf8ByteLength(JSON.stringify(candidateCard)) > MAX_POST_BYTES) break;
+            batchItems.push(item);
             textItems.push({ text: item.row.text, createdAt: item.row.created });
             builtCard = candidateCard;
             offset++;
@@ -856,7 +890,7 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
           localRateLimitedUntil = null;
           policy?.recordPrimarySuccess();
           tx(() => {
-            for (const row of batch) {
+            for (const { row } of batchItems) {
               stmt('UPDATE outbox SET sent_at = ?, last_error = NULL WHERE id = ?').run(now(), row.id);
               fallbackSentOutboxIds.delete(row.id);
             }
@@ -865,27 +899,36 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
           const reason = error instanceof Error ? redactDiagnostic(error.message).slice(0, 200) : '未知错误';
           const rateLimited = error instanceof FeishuSendError && error.rateLimited;
           const retryAfterMs = error instanceof FeishuSendError ? error.retryAfterMs : undefined;
-          const failNow = now();
+          for (const item of batchItems) {
+            if (isGuardedChainArb(item.row.key, item.row.text)) {
+              item.deadline = Math.min(item.deadline, rowDeadline(item.row.key, item.row.text));
+            }
+          }
+          const verifyNow = now();
           localConsecutiveFailures += 1;
           let cooldownMs = 0;
           if (policy) {
-            cooldownMs = policy.recordPrimaryFailure({ at: failNow, rateLimited, retryAfterMs, error: reason }).cooldownMs;
+            cooldownMs = policy.recordPrimaryFailure({ at: verifyNow, rateLimited, retryAfterMs, error: reason }).cooldownMs;
           } else if (rateLimited) {
             cooldownMs = Math.min(RETRY_MAX_MS, Math.max(RATE_LIMIT_DEFAULT_MS, retryAfterMs ?? 0));
-            localRateLimitedUntil = failNow + cooldownMs;
+            localRateLimitedUntil = verifyNow + cooldownMs;
           }
           log(`飞书发送失败${rateLimited ? '（触发限流退避）' : ''}：${reason}`);
           tx(() => {
-            for (const row of batch) {
+            for (const item of batchItems) {
+              if (item.deadline <= verifyNow) continue;
+              const { row } = item;
               const dueColumn = row.key === null ? 'next_at' : 'guarded_due_at';
               const delayMs = Math.max(Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** row.attempts), cooldownMs);
               stmt(`UPDATE outbox SET attempts = attempts + 1, ${dueColumn} = ?, last_error = ? WHERE id = ?`)
-                .run(failNow + delayMs, reason, row.id);
+                .run(verifyNow + delayMs, reason, row.id);
             }
           });
           if (fallback) {
-            const healthAfter = primaryHealthSnapshot(failNow);
-            for (const row of batch) {
+            const healthAfter = primaryHealthSnapshot(verifyNow);
+            for (const item of batchItems) {
+              if (item.deadline <= verifyNow) continue;
+              const { row } = item;
               const severity = resolveAlertSeverity(row.text);
               const decision = fallback.shouldDispatch({
                 severity,
@@ -894,21 +937,14 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
                 primaryRateLimited: healthAfter.rateLimited,
               });
               if (decision.send) {
-                launchFallback({ severity, title: parseAlertText(row.text).title, text: row.text, reason: decision.reason, at: failNow, outboxId: row.id });
+                launchFallback({ severity, title: parseAlertText(row.text).title, text: row.text, reason: decision.reason, at: verifyNow, outboxId: row.id });
               }
             }
           }
           break;
         }
       }
-      const finalNow = now();
-      if (candidates.some(item => item.deadline <= finalNow)) {
-        tx(() => { for (const { row, deadline } of candidates) {
-          if (deadline > finalNow) continue;
-          const removed = stmt('DELETE FROM outbox WHERE id = ? AND sent_at IS NULL').run(row.id);
-          if (removed.changes > 0 && row.key) stmt('DELETE FROM repeats WHERE key = ? AND at = ?').run(row.key, row.created);
-        } });
-      }
+      pruneExpiredCandidates(now());
       if (pendingFallbacks.size > 0) await Promise.allSettled([...pendingFallbacks]);
     } finally { sending = false; }
   }

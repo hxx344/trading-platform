@@ -2,7 +2,7 @@
 // 遵循 L089 脏草稿保护、expectedRevision 乐观锁（409 重载）、测试卡片 60s 冷却与严格 CSP。
 import { BellRing, RefreshCw, Save, Send } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { FundingArbAlertsView, FundingArbOppMinGrade } from '../../../src/funding-arb/alerts.ts';
+import type { FundingArbAlertConfig, FundingArbAlertsView, FundingArbOppMinGrade } from '../../../src/funding-arb/alerts.ts';
 import type { FundingArbCategory, FundingArbVenueId, FundingArbWindow } from '../../../src/funding-arb/types.ts';
 import { api, ApiError } from '../api.ts';
 import {
@@ -39,99 +39,169 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
 
   const data = alertsRes.data;
   const [draft, setDraft] = useState<AlertConfigDraft | null>(null);
+  const [syncedBase, setSyncedBase] = useState<FundingArbAlertConfig | null>(null);
   const [baseRevision, setBaseRevision] = useState<number>(0);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'error' | 'warning'; text: string; conflict?: boolean } | null>(null);
-  const dirtyRef = useRef(false);
+
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const latestRevisionRef = useRef(0);
+  const savingRef = useRef(false);
+  const testingRef = useRef(false);
+  const reloadingRef = useRef(false);
+  const editSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const dirty = useMemo(() => {
-    if (!draft || !data) return false;
-    return alertConfigDraftDirty(draft, data.config);
-  }, [draft, data]);
-  dirtyRef.current = dirty;
+    if (!draft || !syncedBase) return false;
+    return alertConfigDraftDirty(draft, syncedBase);
+  }, [draft, syncedBase]);
 
-  // 首次载入或非脏态且版本号变化时同步服务端配置，绝不覆盖用户正在编辑的草稿（L089）
+  // 首次载入或真非脏态（草稿等于上次同步基线）且服务端版本更新时自动同步，绝不覆盖用户正在编辑的草稿（L089）
   useEffect(() => {
     if (!data) return;
-    if (draft === null || (!dirtyRef.current && data.revision !== baseRevision)) {
+    if (data.revision > latestRevisionRef.current) {
+      latestRevisionRef.current = data.revision;
+    }
+    if (draft === null || syncedBase === null) {
       setDraft(draftFromAlertConfig(data.config));
+      setSyncedBase(data.config);
+      setBaseRevision(data.revision);
+      return;
+    }
+    if (!dirty && !savingRef.current && (data.revision !== baseRevision || alertConfigDraftDirty(draft, data.config))) {
+      setDraft(draftFromAlertConfig(data.config));
+      setSyncedBase(data.config);
       setBaseRevision(data.revision);
     }
-  }, [data, draft, baseRevision]);
+  }, [data, draft, syncedBase, dirty, baseRevision]);
 
-  const reloadLatest = useCallback(async () => {
-    setFeedback(null);
+  const editDraft = useCallback((updater: (prev: AlertConfigDraft) => AlertConfigDraft) => {
+    editSeqRef.current += 1;
+    setDraft(prev => {
+      const base = prev ?? (data ? draftFromAlertConfig(data.config) : null);
+      return base ? updater(base) : prev;
+    });
+  }, [data]);
+
+  const fetchLatest = useCallback(async (replaceDraft: boolean) => {
+    if (savingRef.current) return;
+    if (!replaceDraft && reloadingRef.current) return;
+    const seq = ++reqSeqRef.current;
+    reloadingRef.current = true;
+    setReloading(true);
+    if (replaceDraft) setFeedback(null);
     try {
       const fresh = await api<FundingArbAlertsView>(FUNDING_ARB_ALERTS_PATH, { timeoutMs: FUNDING_ARB_READ_TIMEOUT_MS });
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      if (fresh.revision < latestRevisionRef.current) return;
+      latestRevisionRef.current = Math.max(latestRevisionRef.current, fresh.revision);
       alertsRes.commit(fresh);
-      setDraft(draftFromAlertConfig(fresh.config));
-      setBaseRevision(fresh.revision);
+      if (replaceDraft) {
+        setDraft(draftFromAlertConfig(fresh.config));
+        setSyncedBase(fresh.config);
+        setBaseRevision(fresh.revision);
+      }
     } catch (error) {
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       if (error instanceof ApiError && error.status === 401) {
         onExpired();
         return;
       }
       setFeedback({ tone: 'error', text: error instanceof Error ? error.message : '载入最新告警配置失败' });
+    } finally {
+      if (seq === reqSeqRef.current) {
+        reloadingRef.current = false;
+        if (mountedRef.current) setReloading(false);
+      }
     }
   }, [alertsRes, onExpired]);
 
+  const reloadHistory = useCallback(() => fetchLatest(false), [fetchLatest]);
+  const reloadLatestConfig = useCallback(() => fetchLatest(true), [fetchLatest]);
+
   const resetDraft = useCallback(() => {
-    if (!data) return;
+    if (!data || savingRef.current) return;
+    editSeqRef.current += 1;
     setDraft(draftFromAlertConfig(data.config));
+    setSyncedBase(data.config);
     setBaseRevision(data.revision);
     setFeedback(null);
   }, [data]);
 
   const toggleCategory = useCallback((cat: FundingArbCategory) => {
-    setDraft(prev => {
-      if (!prev) return prev;
+    editDraft(prev => {
       const exists = prev.oppCategories.includes(cat);
       const next = exists ? prev.oppCategories.filter(c => c !== cat) : [...prev.oppCategories, cat];
       return { ...prev, oppCategories: next };
     });
-  }, []);
+  }, [editDraft]);
 
   const toggleVenue = useCallback((venue: FundingArbVenueId) => {
-    setDraft(prev => {
-      if (!prev) return prev;
+    editDraft(prev => {
       const exists = prev.oppVenues.includes(venue);
       const next = exists ? prev.oppVenues.filter(v => v !== venue) : [...prev.oppVenues, venue];
       return { ...prev, oppVenues: next };
     });
-  }, []);
+  }, [editDraft]);
 
   const handleSave = useCallback(async () => {
-    if (!draft || !data || saving) return;
+    if (savingRef.current || !draft || !data || !data.storageAvailable) return;
     const parsed = parseAlertConfigDraft(draft);
     if (!parsed.ok) {
       setFeedback({ tone: 'error', text: parsed.error });
       return;
     }
+    savingRef.current = true;
+    reloadingRef.current = false;
+    const seq = ++reqSeqRef.current;
+    const saveEditSeq = editSeqRef.current;
     setSaving(true);
+    setReloading(false);
     setFeedback(null);
     try {
       const updated = await api<FundingArbAlertsView>(FUNDING_ARB_ALERTS_CONFIG_PATH, {
         body: { expectedRevision: baseRevision, config: parsed.config },
         timeoutMs: 12_000,
       });
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      latestRevisionRef.current = Math.max(latestRevisionRef.current, updated.revision);
       alertsRes.commit(updated);
-      setDraft(draftFromAlertConfig(updated.config));
+      setSyncedBase(updated.config);
       setBaseRevision(updated.revision);
+      if (editSeqRef.current === saveEditSeq) {
+        setDraft(draftFromAlertConfig(updated.config));
+      }
       setFeedback({ tone: 'success', text: `告警配置已保存（修订号 #${updated.revision}）` });
     } catch (error) {
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       if (error instanceof ApiError && error.status === 409 && error.code === 'stale_revision') {
         setFeedback({ tone: 'warning', text: '告警配置已被其他页面修改，请先载入最新配置后再保存。', conflict: true });
       } else {
         setFeedback({ tone: 'error', text: error instanceof Error ? error.message : '保存告警配置失败' });
       }
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (mountedRef.current) setSaving(false);
     }
-  }, [draft, data, saving, baseRevision, alertsRes]);
+  }, [draft, data, baseRevision, alertsRes, onExpired]);
 
   const handleTest = useCallback(async () => {
-    if (testing) return;
+    if (testingRef.current || !data?.robotAvailable) return;
+    testingRef.current = true;
     setTesting(true);
     setFeedback(null);
     try {
@@ -139,13 +209,20 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
         body: {},
         timeoutMs: 15_000,
       });
+      if (!mountedRef.current) return;
       setFeedback({ tone: 'success', text: `测试卡片已发送至 ${res.robot}（${fmtDateTime(res.sentAt)}）` });
     } catch (error) {
+      if (!mountedRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       setFeedback({ tone: 'error', text: error instanceof Error ? error.message : '发送测试卡片失败' });
     } finally {
-      setTesting(false);
+      testingRef.current = false;
+      if (mountedRef.current) setTesting(false);
     }
-  }, [testing]);
+  }, [data?.robotAvailable, onExpired]);
 
   if (!data && alertsRes.status === 'loading') {
     return <section className="panel"><StatePanel kind="loading" title="正在读取飞书告警配置…" /></section>;
@@ -162,6 +239,7 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
 
   const form = draft ?? draftFromAlertConfig(data.config);
   const storageBlocked = !data.storageAvailable;
+  const controlsDisabled = storageBlocked || saving;
 
   return (
     <section className="panel" aria-label="飞书监控与告警设置">
@@ -210,7 +288,7 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
         {feedback ? (
           <Callout
             tone={feedback.tone}
-            action={feedback.conflict ? { label: '载入最新配置', onClick: () => void reloadLatest() } : undefined}
+            action={feedback.conflict ? { label: '载入最新配置', onClick: () => void reloadLatestConfig() } : undefined}
           >
             {feedback.text}
           </Callout>
@@ -221,8 +299,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
             <input
               type="checkbox"
               checked={form.enabled}
-              disabled={storageBlocked}
-              onChange={e => setDraft({ ...form, enabled: e.target.checked })}
+              disabled={controlsDisabled}
+              onChange={e => editDraft(prev => ({ ...prev, enabled: e.target.checked }))}
             />
             <strong>启用跨所资金费套利飞书告警总开关</strong>
           </label>
@@ -234,8 +312,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
             <input
               type="checkbox"
               checked={form.oppEnabled}
-              disabled={storageBlocked}
-              onChange={e => setDraft({ ...form, oppEnabled: e.target.checked })}
+              disabled={controlsDisabled}
+              onChange={e => editDraft(prev => ({ ...prev, oppEnabled: e.target.checked }))}
             />
             发现符合阈值与稳定度的新机会时推送（回落至阈值 80% 以下重武装，单轮上限 3 张卡）
           </label>
@@ -247,8 +325,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 id="fa-opp-window"
                 className="funding-arb-select"
                 value={form.oppWindow}
-                disabled={storageBlocked}
-                onChange={e => setDraft({ ...form, oppWindow: e.target.value as FundingArbWindow })}
+                disabled={controlsDisabled}
+                onChange={e => editDraft(prev => ({ ...prev, oppWindow: e.target.value as FundingArbWindow }))}
               >
                 <option value="24h">近 24 小时</option>
                 <option value="3d">近 3 天</option>
@@ -262,8 +340,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 id="fa-opp-grade"
                 className="funding-arb-select"
                 value={form.oppMinGrade}
-                disabled={storageBlocked}
-                onChange={e => setDraft({ ...form, oppMinGrade: e.target.value as FundingArbOppMinGrade })}
+                disabled={controlsDisabled}
+                onChange={e => editDraft(prev => ({ ...prev, oppMinGrade: e.target.value as FundingArbOppMinGrade }))}
               >
                 <option value="high">仅高稳定</option>
                 <option value="medium_plus">中 + 高稳定</option>
@@ -278,8 +356,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 step="1"
                 className="funding-arb-input"
                 value={form.oppMinGapAnnPct}
-                disabled={storageBlocked}
-                onChange={e => setDraft({ ...form, oppMinGapAnnPct: e.target.value })}
+                disabled={controlsDisabled}
+                onChange={e => editDraft(prev => ({ ...prev, oppMinGapAnnPct: e.target.value }))}
               />
               <small>范围 5–500%</small>
             </div>
@@ -292,8 +370,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 step="0.1"
                 className="funding-arb-input"
                 value={form.oppMaxPaybackDays}
-                disabled={storageBlocked}
-                onChange={e => setDraft({ ...form, oppMaxPaybackDays: e.target.value })}
+                disabled={controlsDisabled}
+                onChange={e => editDraft(prev => ({ ...prev, oppMaxPaybackDays: e.target.value }))}
               />
               <small>范围 0.1–60 天，仅对成本完整组合生效；另须按单腿 1000 U、持有 72 小时测算扣费净收益为正</small>
             </div>
@@ -306,8 +384,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 step="5"
                 className="funding-arb-input"
                 value={form.oppCooldownMinutes}
-                disabled={storageBlocked}
-                onChange={e => setDraft({ ...form, oppCooldownMinutes: e.target.value })}
+                disabled={controlsDisabled}
+                onChange={e => editDraft(prev => ({ ...prev, oppCooldownMinutes: e.target.value }))}
               />
               <small>范围 10–1440 分钟</small>
             </div>
@@ -319,7 +397,7 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                   <input
                     type="checkbox"
                     checked={form.oppCategories.includes('crypto')}
-                    disabled={storageBlocked}
+                    disabled={controlsDisabled}
                     onChange={() => toggleCategory('crypto')}
                   />
                   加密永续
@@ -328,7 +406,7 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                   <input
                     type="checkbox"
                     checked={form.oppCategories.includes('equity')}
-                    disabled={storageBlocked}
+                    disabled={controlsDisabled}
                     onChange={() => toggleCategory('equity')}
                   />
                   美股 / ETF 永续
@@ -346,8 +424,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 type="button"
                 className="funding-arb-venue-pill"
                 aria-pressed={form.oppVenues.length === 0}
-                disabled={storageBlocked}
-                onClick={() => setDraft({ ...form, oppVenues: [] })}
+                disabled={controlsDisabled}
+                onClick={() => editDraft(prev => ({ ...prev, oppVenues: [] }))}
               >
                 全部场所
               </button>
@@ -357,7 +435,7 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                   type="button"
                   className="funding-arb-venue-pill"
                   aria-pressed={form.oppVenues.includes(v.id)}
-                  disabled={storageBlocked}
+                  disabled={controlsDisabled}
                   onClick={() => toggleVenue(v.id)}
                 >
                   {v.name}
@@ -375,8 +453,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 <input
                   type="checkbox"
                   checked={form.watchGapNarrowEnabled}
-                  disabled={storageBlocked}
-                  onChange={e => setDraft({ ...form, watchGapNarrowEnabled: e.target.checked })}
+                  disabled={controlsDisabled}
+                  onChange={e => editDraft(prev => ({ ...prev, watchGapNarrowEnabled: e.target.checked }))}
                 />
                 费差收窄提醒
               </label>
@@ -386,8 +464,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 step="1"
                 className="funding-arb-input"
                 value={form.watchGapNarrowPct}
-                disabled={storageBlocked}
-                onChange={e => setDraft({ ...form, watchGapNarrowPct: e.target.value })}
+                disabled={controlsDisabled}
+                onChange={e => editDraft(prev => ({ ...prev, watchGapNarrowPct: e.target.value }))}
               />
               <small>默认净年化低于此值并持续 3 分钟后触发（单条自选可单独覆盖），每 5 秒评估</small>
             </div>
@@ -397,8 +475,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 <input
                   type="checkbox"
                   checked={form.watchFlipEnabled}
-                  disabled={storageBlocked}
-                  onChange={e => setDraft({ ...form, watchFlipEnabled: e.target.checked })}
+                  disabled={controlsDisabled}
+                  onChange={e => editDraft(prev => ({ ...prev, watchFlipEnabled: e.target.checked }))}
                 />
                 方向反转紧急告警
               </label>
@@ -410,8 +488,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 <input
                   type="checkbox"
                   checked={form.watchSpreadEnabled}
-                  disabled={storageBlocked}
-                  onChange={e => setDraft({ ...form, watchSpreadEnabled: e.target.checked })}
+                  disabled={controlsDisabled}
+                  onChange={e => editDraft(prev => ({ ...prev, watchSpreadEnabled: e.target.checked }))}
                 />
                 开/平仓盘口价差达标提醒
               </label>
@@ -423,8 +501,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 <input
                   type="checkbox"
                   checked={form.watchBetterLegEnabled}
-                  disabled={storageBlocked}
-                  onChange={e => setDraft({ ...form, watchBetterLegEnabled: e.target.checked })}
+                  disabled={controlsDisabled}
+                  onChange={e => editDraft(prev => ({ ...prev, watchBetterLegEnabled: e.target.checked }))}
                 />
                 同币种更优腿可切换提醒
               </label>
@@ -434,8 +512,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 step="1"
                 className="funding-arb-input"
                 value={form.watchBetterLegDeltaPct}
-                disabled={storageBlocked}
-                onChange={e => setDraft({ ...form, watchBetterLegDeltaPct: e.target.value })}
+                disabled={controlsDisabled}
+                onChange={e => editDraft(prev => ({ ...prev, watchBetterLegDeltaPct: e.target.value }))}
               />
               <small>最低净年化提升（5–300%）</small>
             </div>
@@ -448,8 +526,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 step="0.1"
                 className="funding-arb-input"
                 value={form.watchBetterLegMaxPaybackDays}
-                disabled={storageBlocked}
-                onChange={e => setDraft({ ...form, watchBetterLegMaxPaybackDays: e.target.value })}
+                disabled={controlsDisabled}
+                onChange={e => editDraft(prev => ({ ...prev, watchBetterLegMaxPaybackDays: e.target.value }))}
               />
               <small>范围 0.1–30 天</small>
             </div>
@@ -462,8 +540,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 step="15"
                 className="funding-arb-input"
                 value={form.watchBetterLegCooldownMinutes}
-                disabled={storageBlocked}
-                onChange={e => setDraft({ ...form, watchBetterLegCooldownMinutes: e.target.value })}
+                disabled={controlsDisabled}
+                onChange={e => editDraft(prev => ({ ...prev, watchBetterLegCooldownMinutes: e.target.value }))}
               />
               <small>范围 15–1440 分钟</small>
             </div>
@@ -476,8 +554,8 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 step="5"
                 className="funding-arb-input"
                 value={form.watchCooldownMinutes}
-                disabled={storageBlocked}
-                onChange={e => setDraft({ ...form, watchCooldownMinutes: e.target.value })}
+                disabled={controlsDisabled}
+                onChange={e => editDraft(prev => ({ ...prev, watchCooldownMinutes: e.target.value }))}
               />
               <small>范围 5–1440 分钟</small>
             </div>
@@ -505,10 +583,11 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
           <button
             type="button"
             className="button secondary"
-            onClick={() => void reloadLatest()}
+            disabled={saving || reloading}
+            onClick={() => void reloadHistory()}
           >
-            <RefreshCw size={14} aria-hidden="true" />
-            刷新记录
+            <RefreshCw size={14} className={reloading ? 'spin' : undefined} aria-hidden="true" />
+            {reloading ? '刷新中…' : '刷新记录'}
           </button>
         </div>
 

@@ -648,4 +648,144 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await page.getByText('Maker 零摩擦参考').waitFor();
     assert.deepEqual(await comparison.getByRole('row', { name: /^往返成本/ }).locator('td').allTextContents(), ['0.00 U','0.00 U','0.00 U']);
   });
+
+  test('审计 P1-23/24/25 回归：告警面板真脏态同步与慢读防回滚；筛选保壳体与 Backfill RequestIds；详情切币零串腿/串提示', async t => {
+    const { site, page, feed, diagnostics: { retries, token } } = await startFundingArbSite(t, viewport);
+    await page.goto(`${site.origin}/#/funding-arb`);
+    await page.getByRole('heading', { name: '跨所资金费套利监控' }).waitFor();
+
+    // ---- 1) P1-23：未编辑表单在远端修订变更后自动跟随同步，不陷入假脏态 ----
+    await page.getByRole('button', { name: '飞书告警设置' }).click();
+    await page.getByRole('heading', { name: /飞书监控与告警/ }).waitFor();
+    const minGapInput = page.locator('#fa-opp-min-gap');
+    const saveAlertBtn = page.getByRole('button', { name: '保存告警配置' });
+    const refreshHistBtn = page.getByRole('button', { name: '刷新记录' });
+    assert.equal(await saveAlertBtn.isDisabled(), true, '未编辑时保存按钮禁用');
+
+    feed.saveAlerts({
+      expectedRevision: 0,
+      config: { ...feed.alertsView().config, oppMinGapAnnPct: 77 },
+    });
+    await refreshHistBtn.click();
+    await page.waitForFunction(() => document.querySelector('#fa-opp-min-gap')?.value === '77');
+    await page.getByText('修订 #1').waitFor();
+    assert.equal(await saveAlertBtn.isDisabled(), true, '远端更新后未编辑表单应保持非脏态');
+
+    // ---- 2) P1-24：编辑草稿时点「刷新记录」不清空草稿；慢读回包不得回滚刚保存的新修订；保存期禁用控件 ----
+    await minGapInput.fill('44');
+    assert.equal(await saveAlertBtn.isDisabled(), false);
+    await refreshHistBtn.click();
+    await page.waitForTimeout(100);
+    assert.equal(await minGapInput.inputValue(), '44', '刷新记录不得清空未保存草稿');
+
+    // 拦截一次慢 GET，先发起「刷新记录」，再点击保存；等保存完成后再放行旧 GET，验证不回滚新版
+    const staleAlertsSnapshot = feed.alertsView();
+    let releaseSlowGet;
+    const slowGetGate = new Promise(resolve => { releaseSlowGet = resolve; });
+    let markSlowGetSeen;
+    const slowGetSeen = new Promise(resolve => { markSlowGetSeen = resolve; });
+    let markSlowGetDone;
+    const slowGetDone = new Promise(resolve => { markSlowGetDone = resolve; });
+    let slowGetError = null;
+    let slowGetIntercepted = false;
+    const slowGetHandler = async route => {
+      if (slowGetIntercepted) {
+        await route.continue();
+        return;
+      }
+      slowGetIntercepted = true;
+      markSlowGetSeen();
+      await slowGetGate;
+      try {
+        await json(route, staleAlertsSnapshot);
+      } catch (err) {
+        slowGetError = err;
+      } finally {
+        markSlowGetDone();
+      }
+    };
+    await page.route('**/api/funding-arb/alerts', slowGetHandler);
+    await refreshHistBtn.click();
+    await slowGetSeen;
+
+    let savePosts = 0;
+    let releaseSave;
+    const saveGate = new Promise(resolve => { releaseSave = resolve; });
+    await page.route('**/api/funding-arb/alerts/config', async route => {
+      savePosts += 1;
+      await saveGate;
+      await route.continue();
+    });
+    const saveClick = saveAlertBtn.click();
+    await page.waitForFunction(() => document.querySelector('#fa-opp-min-gap')?.disabled === true);
+    assert.equal(savePosts, 1, '保存期间仅发出 1 笔配置写入');
+    releaseSave();
+    await saveClick;
+    await page.unroute('**/api/funding-arb/alerts/config');
+    await page.getByText('告警配置已保存（修订号 #2）').waitFor();
+    assert.equal(await minGapInput.inputValue(), '44');
+
+    // 放行更早发起的旧 GET（rev #1, 77%），等待响应到达浏览器后验证不得回滚刚保存的 rev #2 (44%)
+    releaseSlowGet();
+    await slowGetDone;
+    await page.unroute('**/api/funding-arb/alerts', slowGetHandler);
+    assert.equal(slowGetError, null, `慢 GET 放行失败: ${slowGetError}`);
+    await page.waitForTimeout(100);
+    assert.equal(await minGapInput.inputValue(), '44', '迟到旧刷新不得覆盖新保存的草稿');
+    await page.getByText('修订 #2').waitFor();
+    await page.getByRole('button', { name: '收起', exact: true }).click();
+
+    // ---- 3) P1-25（列表）：筛选防抖保留页面壳体、输入焦点与 BackfillPanel 内存 RequestIds（L204） ----
+    const panel = page.getByRole('region', { name: '全市场回补进度' });
+    const issues = panel.locator('.funding-arb-issues');
+    await panel.getByRole('button', { name: '全市场 失败重试 1', exact: true }).click();
+    await issues.getByText(/交易所限流 · HTTP 429/).waitFor();
+    const retryName = '重试 Bybit PENDUSDT 缺口修复';
+    const abortedRetry = await nextRequest(page, '**/api/funding-arb/backfill/retry');
+    await panel.getByRole('button', { name: retryName, exact: true }).click();
+    const lostRetry = await abortedRetry.taken;
+    const savedRequestId = lostRetry.request().postDataJSON().requestId;
+    await lostRetry.abort('failed');
+    await issues.getByText(/排队结果未知/).waitFor();
+
+    const searchBox = page.getByLabel('搜索标的代码');
+    await searchBox.focus();
+    await page.evaluate(() => { window.__faSearchEl = document.activeElement; });
+    await searchBox.type('CAP', { delay: 30 });
+    await page.waitForFunction(() => document.querySelectorAll('section[aria-label="全市场跨所资金费机会榜"] tbody tr').length === 1);
+    const sameFocusedInput = await page.evaluate(() => document.activeElement === window.__faSearchEl);
+    assert.equal(sameFocusedInput, true, '筛选键入期间搜索框不得卸载失焦');
+    assert.equal(await issues.getByText(/排队结果未知/).isVisible(), true, '筛选期间 BackfillPanel 明细与未知提示不得被销毁');
+
+    // 继续点击重试：由于 BackfillPanel 未卸载，内存 RequestIds 完好，复用同一原号
+    await panel.getByRole('button', { name: retryName, exact: true }).click();
+    await issues.getByText('已排队', { exact: true }).waitFor();
+    assert.deepEqual(retries, [{ venue: 'bybit', symbol: 'PENDUSDT', token, requestId: savedRequestId }]);
+
+    // ---- 4) P1-25（详情）：key={assetKey} 切币首帧不带旧腿参数且清除旧 wlNotice ----
+    await page.goto(`${site.origin}/#/funding-arb/crypto/CAP`);
+    await page.getByRole('heading', { name: 'CAP 跨所资金费详情' }).waitFor();
+    await page.getByRole('button', { name: /加入自选监控|已在自选/ }).click();
+    await page.getByLabel('做多场所（付/收低费率）').selectOption('variational');
+    await page.getByRole('button', { name: '保存自选' }).click();
+    await page.getByText(/已保存自选：crypto:CAP/).waitFor();
+
+    const btcRequests = [];
+    await page.route('**/api/funding-arb/detail*', async route => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get('assetKey') === 'crypto:BTC') {
+        btcRequests.push({
+          longVenue: url.searchParams.get('longVenue'),
+          shortVenue: url.searchParams.get('shortVenue'),
+        });
+      }
+      await route.continue();
+    });
+    await page.evaluate(() => { window.location.hash = '#/funding-arb/crypto/BTC'; });
+    await page.getByRole('heading', { name: 'BTC 跨所资金费详情' }).waitFor();
+    await page.unroute('**/api/funding-arb/detail*');
+    assert.ok(btcRequests.length >= 1);
+    assert.deepEqual(btcRequests[0], { longVenue: null, shortVenue: null }, '切币首帧不得携带旧标的腿参数');
+    assert.equal(await page.getByText(/已保存自选：crypto:CAP/).count(), 0, '切币后旧标的 wlNotice 须立即清除');
+  });
 });

@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
+import { openAlertPolicy } from '../src/service/alert-policy.ts';
+import type { AlertFallback } from '../src/service/alert-fallback.ts';
 import { createNotifier, sendFeishu } from '../src/service/feishu.ts';
 
 const route = 'gate:arbitrum:0x' + 'ab'.repeat(20) + ':spot', key = 'chain-arb-deposit:' + route;
@@ -206,4 +208,132 @@ test('旧版飞书发送查询在入队和失败重试期间都看不到受保�
     assert.ok(!sent[1]!.includes('普通通知'));
     assert.deepEqual(oldTexts(state.at + 300_000), []);
   } finally { db.close(); }
+});
+
+test('受保护 chain-arb-deposit 绕过风暴折叠且仅入队成功才写 repeats，限流与失败兜底均复核时效并清理失效行（#77 §五 P1-10）', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'deposit-policy-fallback-'));
+  const file = join(dir, 'notify.sqlite');
+  const policyFile = join(dir, 'policy.sqlite');
+  const state = { at: 2_000_000_000_000, status: 200, code: 0, failAdvanceMs: 0, revokeOnSend: false };
+  const sent: string[] = [];
+  const fallbackSent: { text: string; reason: string; at: number }[] = [];
+  let validKey: string | null = key;
+  let expiresAt = state.at + 15_000;
+
+  const policy = openAlertPolicy(policyFile, { now: () => state.at, log: () => {} });
+  let notifier: ReturnType<typeof createNotifier> | null = null;
+  let db: DatabaseSync | null = null;
+  t.after(() => {
+    db?.close();
+    notifier?.close();
+    policy.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  policy.save({ stormWindowSec: 60, stormThreshold: 2, restartCoalesceEnabled: false, quietUntil: state.at + 60_000, quietReason: '维护测试' });
+
+  const fallback = {
+    shouldDispatch: ({ primaryConfigured, primaryConsecutiveFailures, primaryRateLimited }: {
+      severity: 'P0' | 'P1' | 'P2';
+      primaryConfigured: boolean;
+      primaryConsecutiveFailures: number;
+      primaryRateLimited: boolean;
+    }) => {
+      if (!primaryConfigured) return { send: true, reason: 'primary_unconfigured' };
+      if (primaryRateLimited) return { send: true, reason: 'primary_rate_limited' };
+      if (primaryConsecutiveFailures >= 1) return { send: true, reason: 'primary_failed' };
+      return { send: false, reason: 'healthy' };
+    },
+    dispatch: async (payload: { severity: 'P0' | 'P1' | 'P2'; title: string; text: string; reason: string; at: number }) => {
+      fallbackSent.push({ text: payload.text, reason: payload.reason, at: payload.at });
+      return { delivered: true, channels: [] };
+    },
+  } as unknown as AlertFallback;
+
+  // 1) 无机器人时调用 notifyRepeating(guarded)：不得写入 repeats 锁，也不得为无证明/失效机会触发备用兜底。
+  const noRobot = createNotifier({
+    file, events: () => [], latestSeq: () => 0, log: () => {},
+    feishu: null, now: () => state.at, policy, fallback,
+    chainArbNotificationExpiry: () => null,
+  });
+  try {
+    noRobot.notifyRepeating(key, sample);
+    await noRobot.flush();
+    assert.equal(fallbackSent.length, 0, '失效受保护机会即使无主机器人也不得发备用兜底');
+    const dbCheck = new DatabaseSync(file);
+    try {
+      assert.equal((dbCheck.prepare('SELECT COUNT(*) AS n FROM repeats').get() as { n: number }).n, 0, '未入队时不得写入 30m repeats 锁');
+    } finally { dbCheck.close(); }
+  } finally { noRobot.close(); }
+
+  // 2) 开启风暴折叠与维护静默窗时，受保护 chain-arb-deposit 仍以 bypassPolicy 直接入队保留 repeat_key，且发前复核失效后清理并释放 repeats。
+  notifier = createNotifier({
+    file, events: () => [], latestSeq: () => 0, log: () => {},
+    feishu: { webhook: 'https://example.invalid', secret: null },
+    now: () => state.at, policy, fallback,
+    chainArbNotificationExpiry: (k) => (k === validKey ? expiresAt : null),
+    fetchImpl: async (_url, init) => {
+      sent.push(cardTexts(JSON.parse(String(init.body)) as Record<string, unknown>));
+      if (state.failAdvanceMs > 0) state.at += state.failAdvanceMs;
+      if (state.revokeOnSend) validKey = null;
+      return new Response(JSON.stringify({ code: state.code }), {
+        status: state.status,
+        headers: state.status === 429 ? { 'retry-after': '60' } : {},
+      });
+    },
+  });
+
+  // 同时验证 3 条同标题受保护链上机会（超 stormThreshold=2）均绕过风暴折叠独立保留 repeat_key 入队
+  const keyA = key + ':a', keyB = key + ':b';
+  notifier.notifyRepeating(key, sample);
+  notifier.notifyRepeating(keyA, sample);
+  notifier.notifyRepeating(keyB, sample);
+  assert.equal(notifier.pending(), 3, '维护静默/风暴折叠下受保护链上机会仍须独立入队，不得折叠为 repeat_key=null 摘要');
+  db = new DatabaseSync(file);
+  assert.deepEqual(
+    (db.prepare('SELECT repeat_key FROM outbox WHERE sent_at IS NULL ORDER BY id').all() as { repeat_key: string | null }[]).map(r => r.repeat_key),
+    [key, keyA, keyB],
+  );
+  // 发前过期：flush 不得投递并须清理 outbox 与 repeats 锁
+  expiresAt = state.at;
+  await notifier.flush({ forceDigests: true });
+  assert.equal(notifier.pending(), 0);
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM repeats WHERE key IN (?, ?, ?)').get(key, keyA, keyB) as { n: number }).n, 0, '过期清理须释放全部 repeats 锁');
+
+  // 3) 发送失败（期间耗时超 15s 或凭据吊销）触发备用兜底前须复核 chainArbNotificationExpiry：失效机会不得走备用，且立即清理释放 repeats。
+  policy.save({ quietUntil: null });
+  validKey = key;
+  expiresAt = state.at + 15_000;
+  notifier.notifyRepeating(key, sample);
+  notifier.notify('【系统异常】需备用兜底');
+  state.status = 500;
+  state.code = 1;
+  state.failAdvanceMs = 16_000;
+  await notifier.flush();
+  assert.ok(fallbackSent.some(f => f.text.includes('系统异常')), '普通告警失败后照常走备用兜底');
+  assert.ok(!fallbackSent.some(f => f.text.includes('链上折价套利')), '发送耗时跨过 15s 有效期的链上机会不得走备用兜底');
+  assert.equal(db.prepare('SELECT id FROM outbox WHERE repeat_key = ?').get(key), undefined, '失败后已过期受保护行须立即删除');
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM repeats WHERE key = ?').get(key) as { n: number }).n, 0, '失败清理须释放 repeats 锁');
+
+  // 4) 主通道限流冷却期内：备用兜底须先复核 chainArbNotificationExpiry；有效机会允许兜底，已过期/已吊销/旧键禁止兜底并立即清理。
+  state.failAdvanceMs = 0;
+  fallbackSent.length = 0;
+  policy.recordPrimaryFailure({ at: state.at, rateLimited: true, retryAfterMs: 60_000, error: '429' });
+  const keyExpired = key.replace(':spot', ':expired');
+  const keyFresh = key.replace(':spot', ':fresh');
+  validKey = keyFresh;
+  expiresAt = state.at + 15_000;
+  // 先入队失效项与有效项（验证 insertDetailed 即时兜底也遵守复核）
+  notifier.notifyRepeating(keyExpired, sample + ' 失效路线');
+  assert.ok(!fallbackSent.some(f => f.text.includes('失效路线')), '入队期即时兜底也不得绕过复核发送失效路线');
+  // 直接插入未触发过即时兜底的待发项模拟限流冷却期 flush()
+  db.prepare('INSERT INTO outbox(created_at, text, next_at, repeat_key, guarded_due_at) VALUES (?, ?, ?, ?, ?)')
+    .run(state.at, sample + ' 限流有效', 9_999_999_999_999, keyFresh, state.at);
+  db.prepare('INSERT INTO outbox(created_at, text, next_at, repeat_key, guarded_due_at) VALUES (?, ?, ?, ?, ?)')
+    .run(state.at, sample + ' 旧键', 9_999_999_999_999, 'chain-arb:' + route, state.at);
+  fallbackSent.length = 0;
+  await notifier.flush();
+  assert.ok(fallbackSent.some(f => f.text.includes('限流有效')), '限流期仍在有效期内且凭据有效的路线允许兜底');
+  assert.ok(!fallbackSent.some(f => f.text.includes('失效路线') || f.text.includes('旧键')), '限流期已失效或旧键路线严禁兜底');
+  assert.equal(db.prepare('SELECT id FROM outbox WHERE repeat_key = ?').get(keyExpired), undefined, '限流期须同步清理失效受保护行');
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM repeats WHERE key = ?').get(keyExpired) as { n: number }).n, 0, '限流期清理须同步释放 repeats');
 });

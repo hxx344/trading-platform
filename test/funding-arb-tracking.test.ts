@@ -353,6 +353,70 @@ test('趋势按两腿各自已结算事件，支持 30 天，6h 窗无慢腿结�
   assert.equal(service.records({ ...m.long, historyIdentity: 'other' }, ts), undefined);
 });
 
+test('趋势 6h 按区间积分计算：1h/8h 同年化零利差不虚报 +29.2%，4h/4h 不跳变，有缺口或超 6h 无结算返回 null（#77 §六 P1-2）', async () => {
+  // 1) 1h (0.0001 -> 87.6%) vs 8h (0.0008 -> 87.6%)：真实利差 0%，在 8h/10h/13h 均应精确为 0，在 14h 无慢腿结算为 null
+  for (const offsetH of [8, 10, 13, 14]) {
+    const ts = BASE + offsetH * HOUR;
+    const m = market(ts);
+    const equalShort: FundingArbVenueLeg = { ...m.short, rate: 0.0008, annualized: 0.876 };
+    const snap: FundingArbMarketSnapshot = { ...m.snapshot, byAsset: new Map([[key, [m.long, equalShort]]]) };
+    const a = history(m.long, ts), b = history(equalShort, ts);
+    const service = createSettledHistory(() => ({
+      running: () => true, liveQuotes: () => [],
+      fundingHistory: async () => ({ schemaVersion: 1, generatedAt: ts, legs: { [a.key]: a, [b.key]: b } }),
+    }), () => ts, new AbortController().signal);
+    service.sync(snap, []);
+    await service.poll();
+    assert.equal(service.trend(m.long, equalShort, ts)[6], offsetH === 14 ? null : 0, `1h vs 8h 零利差 offset=${offsetH}h`);
+  }
+
+  // 2) 1h (87.6%) vs 8h (109.5%)：真实利差 21.9%，在 8h 与 10h 应为 0.219（不按 8/6 放大为 0.584）
+  for (const offsetH of [8, 10]) {
+    const ts = BASE + offsetH * HOUR;
+    const m = market(ts);
+    const a = history(m.long, ts), b = history(m.short, ts);
+    const service = createSettledHistory(() => ({
+      running: () => true, liveQuotes: () => [],
+      fundingHistory: async () => ({ schemaVersion: 1, generatedAt: ts, legs: { [a.key]: a, [b.key]: b } }),
+    }), () => ts, new AbortController().signal);
+    service.sync(m.snapshot, []);
+    await service.poll();
+    assert.equal(service.trend(m.long, m.short, ts)[6], 0.219, `1h vs 8h 正利差 offset=${offsetH}h`);
+  }
+
+  // 3) 4h vs 4h（43.8% vs 87.6%，真实利差 43.8%）：在 8h/10h/12h 均应稳定输出 0.438，不随 1/2 次结算在 -33%/+33% 间跳变
+  for (const offsetH of [8, 10, 12]) {
+    const ts = BASE + offsetH * HOUR;
+    const m = market(ts);
+    const long4h: FundingArbVenueLeg = { ...m.long, intervalHours: 4, rate: 0.0002, annualized: 0.438, nextFundingAt: ts + 4 * HOUR };
+    const short4h: FundingArbVenueLeg = { ...m.short, intervalHours: 4, rate: 0.0004, annualized: 0.876, nextFundingAt: ts + 4 * HOUR };
+    const snap: FundingArbMarketSnapshot = { ...m.snapshot, byAsset: new Map([[key, [long4h, short4h]]]) };
+    const a = history(long4h, ts), b = history(short4h, ts);
+    const service = createSettledHistory(() => ({
+      running: () => true, liveQuotes: () => [],
+      fundingHistory: async () => ({ schemaVersion: 1, generatedAt: ts, legs: { [a.key]: a, [b.key]: b } }),
+    }), () => ts, new AbortController().signal);
+    service.sync(snap, []);
+    await service.poll();
+    assert.equal(service.trend(long4h, short4h, ts)[6], 0.438, `4h vs 4h 稳定利差 offset=${offsetH}h`);
+  }
+
+  // 4) 积分区间含缺失结算缺口时 6h 返回 null
+  {
+    const ts = BASE + 10 * HOUR;
+    const m = market(ts);
+    const a = history(m.long, ts), b = history(m.short, ts);
+    a.records = a.records.filter(r => r.time !== BASE + 5 * HOUR);
+    const service = createSettledHistory(() => ({
+      running: () => true, liveQuotes: () => [],
+      fundingHistory: async () => ({ schemaVersion: 1, generatedAt: ts, legs: { [a.key]: a, [b.key]: b } }),
+    }), () => ts, new AbortController().signal);
+    service.sync(m.snapshot, []);
+    await service.poll();
+    assert.equal(service.trend(m.long, m.short, ts)[6], null);
+  }
+});
+
 test('旧年化榜保留缺成本的最高费差，净收益榜同币改选另一腿', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-funding-control-'));
   const store = openFundingArbStore({ dir, now: () => BASE, asyncHydrate: false });

@@ -34,6 +34,7 @@ import {
   type VarFundingStore,
 } from '../src/var-screener/funding-store.ts';
 import {
+  LIVE_PRICE_STALE_MS,
   PRICES_IDLE_MS,
   RETRY_MAX_MS,
   STATS_POLL_MS,
@@ -41,6 +42,7 @@ import {
   createVarScreenerFeed,
   type VarScreenerSocket,
 } from '../src/var-screener/feed.ts';
+import { QUOTE_STALE_MS } from '../src/var-screener/model.ts';
 import {
   BINANCE_FUNDING_INFO_URL,
   BINANCE_PREMIUM_INDEX_URL,
@@ -2214,4 +2216,141 @@ test('SQLite 历史资金费库异步分批恢复：统计与跨桶写入让出�
   assert.equal(midBroken.meta().oldestAt, afterDropBucket);
   assert.equal(midBroken.meta().latestAt, afterDropBucket);
   midBroken.close();
+});
+
+test('Var 筛选时效与轮询回归：REST 断流 quoteStale 按 currentNow、WS 单标的 TTL 与 directory 缓存失效、外所扣耗时与 Bybit respTime（#77 §六 P1-3/4/5）', async t => {
+  // 1) P1-3 & P1-4：REST 断流超 QUOTE_STALE_MS 后 snapshot.fetchedAt 冻结，quoteStale 仍按 currentNow 变 true；
+  //    同时哨兵 BTC 持续保活 WS，停推或重复 timestamp 的 MCD 超过 LIVE_PRICE_STALE_MS 自动降级 pending，
+  //    confirmedCount 清零，且 directory() 缓存自动在过期下一毫秒失效。
+  const h = createHarness([
+    makeListing('MCD-PERP', { name: "McDonald's Corporation", mark: '100', updatedAt: new Date(T0 - 5_000).toISOString() }),
+    makeListing('BTC-PERP', { name: 'Bitcoin', mark: '60000', updatedAt: new Date(T0 - 5_000).toISOString() }),
+    makeListing('FUT-PERP', { name: 'Future Skew', mark: '10', updatedAt: new Date(T0 + 30_000).toISOString() }),
+  ]);
+  t.after(() => { h.feed.close(); mock.timers.reset(); });
+  await settle();
+
+  // 未来超前 30s 的 quoteUpdatedAt 虽在 parseVarStats 60s 内但超过 +5s 偏移上限，view() 须标 quoteStale=true
+  let v = h.feed.view();
+  assert.equal(v.items.find(x => x.symbol === 'MCD')!.quoteStale, false);
+  assert.equal(v.items.find(x => x.symbol === 'FUT')!.quoteStale, true, '超前 >5s 的 quoteUpdatedAt 须判 quoteStale');
+
+  const priceSock = h.sockets.find(s => s.url === VAR_WS_PRICES_URL)!;
+  priceSock.emit('open');
+  await settle();
+  h.feed.setWatch(['MCD']);
+  await settle();
+
+  const mcdTs = new Date(Date.now()).toISOString();
+  priceSock.emit('message', {
+    data: JSON.stringify({
+      channel: 'instrument_price:P-RWA/EQY-MCD-USDC',
+      pricing: { price: '101', underlying_price: '100', timestamp: mcdTs },
+    }),
+  });
+  // 建立 directory 缓存并确认当前为 live
+  const dirFresh = h.feed.directory()!;
+  assert.equal(dirFresh.rows.find(r => r.listing.symbol === 'MCD')!.livePrice.state, 'live');
+  assert.equal(h.feed.view({ touch: false }).pricesWs.confirmedCount, 1);
+
+  // 中断 REST 并仅由哨兵 BTC 每 10 秒保活 WS；第 30s 重发同 timestamp 的 MCD 帧（去重不得续命）
+  h.state.status = 500;
+  for (let step = 1; step <= 7; step++) {
+    await advance(10_000);
+    // 续期 viewer 防止 120s 空闲休眠
+    h.feed.view({ touch: true });
+    priceSock.emit('message', {
+      data: JSON.stringify({
+        channel: 'instrument_price:P-BTC-USDC-3600',
+        pricing: { price: String(60000 + step), underlying_price: '60000', timestamp: new Date(Date.now()).toISOString() },
+      }),
+    });
+    if (step === 3) {
+      priceSock.emit('message', {
+        data: JSON.stringify({
+          channel: 'instrument_price:P-RWA/EQY-MCD-USDC',
+          pricing: { price: '101', underlying_price: '100', timestamp: mcdTs },
+        }),
+      });
+    }
+  }
+  // 现已过去 70s > LIVE_PRICE_STALE_MS (60s)，且没有任何 directoryRevision 变化针对 MCD 过期
+  const afterStaleWs = h.feed.view({ touch: false });
+  const mcdAfter = afterStaleWs.items.find(x => x.symbol === 'MCD')!;
+  assert.equal(mcdAfter.livePrice.state, 'pending', '单标的超 60s 无新推送须降级 pending');
+  assert.equal(mcdAfter.livePrice.markPrice, null);
+  assert.equal(mcdAfter.livePrice.driftBps, null);
+  assert.equal(afterStaleWs.pricesWs.confirmedCount, 0, 'confirmedCount 不计过期 WS 标的');
+  const dirAfter = h.feed.directory()!;
+  assert.equal(dirAfter.rows.find(r => r.listing.symbol === 'MCD')!.livePrice.state, 'pending', 'directory() 缓存须在 livePrice 到期时自动失效');
+  assert.equal(dirAfter.rows.find(r => r.listing.symbol === 'MCD')!.livePrice.markPrice, null);
+
+  // 继续推进至超过 QUOTE_STALE_MS（10 分钟），REST 仍 500（snapshot.fetchedAt 冻结在 T0）
+  await advance(QUOTE_STALE_MS);
+  const afterRestOutage = h.feed.view({ touch: false });
+  assert.equal(afterRestOutage.rest.stale, true);
+  assert.equal(afterRestOutage.items.find(x => x.symbol === 'MCD')!.quoteStale, true, 'REST 断流超 10 分钟后 quoteStale 须按 currentNow 变 true');
+  h.feed.close();
+  mock.timers.reset();
+
+  // 2) P1-5：外所兜底扣耗时且周期 < 60s（慢所拖 9s 时 Bybit 仍在 45s 处刷新不断档），Bybit 保留 respTime 且 snapshot 拒超前时间
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  t.after(() => mock.timers.reset());
+  assert.ok(EXTERNAL_POLL_MS < EXTERNAL_BOOK_STALE_MS, '兜底轮询周期须严格短于 60s 盘口 TTL');
+  let bybitPollTimes: number[] = [];
+  let bybitRespOffsetMs = 0;
+  let slowBinance = true;
+  let customClock: number | null = null;
+  const nowFn = () => customClock ?? Date.now();
+  const extFeed = createVarScreenerFeed({
+    now: nowFn,
+    fetchImpl: async () => new Response(JSON.stringify({ listings: [makeListing('ETH-PERP', { name: 'Ethereum', updatedAt: new Date(nowFn()).toISOString() })] }), { status: 200 }),
+    connect: url => new FakeSocket(url),
+    externalFetchImpl: async (url: string) => {
+      if (url === BYBIT_LINEAR_TICKERS_URL) {
+        const tReq = nowFn();
+        bybitPollTimes.push(tReq);
+        return new Response(JSON.stringify({
+          retCode: 0,
+          time: tReq - bybitRespOffsetMs,
+          result: { list: [{ symbol: 'ETHUSDT', fundingRate: '0.0001', fundingIntervalHour: '8', nextFundingTime: String(tReq + 3_600_000), bid1Price: '2000', ask1Price: '2000.6' }] },
+        }), { status: 200 });
+      }
+      if (url === BINANCE_PREMIUM_INDEX_URL && slowBinance) {
+        await new Promise(resolve => setTimeout(resolve, 9_000));
+        return new Response('err', { status: 500 });
+      }
+      return new Response('err', { status: 500 });
+    },
+    log: () => {},
+  });
+  t.after(() => extFeed.close());
+  await settle();
+  extFeed.view({ touch: true });
+  await settle();
+  // 第 1 轮在 T0 发起，Binance 耗时 9s 在 T0 + 9s 结束，下轮应扣除 9s 在 T0 + EXTERNAL_POLL_MS (45s) 发起
+  await advance(9_000);
+  assert.equal(bybitPollTimes.length, 1);
+  // 推进至 T0 + 44s：Bybit 点差仍新鲜，尚未到第 2 轮
+  await advance(EXTERNAL_POLL_MS - 10_000);
+  assert.equal(extFeed.view({ touch: true }).items[0]!.externalFunding.find(e => e.venue === 'bybit')?.spreadBps, 3);
+  assert.equal(bybitPollTimes.length, 1);
+  // 再推进 1s 到 T0 + 45s：第 2 轮准时触发（即使上轮慢所拖了 9s），点差连续不断档
+  await advance(1_000);
+  assert.equal(bybitPollTimes.length, 2, '下轮轮询须扣除本轮耗时在 EXTERNAL_POLL_MS 处准时触发');
+  assert.equal(bybitPollTimes[1]! - bybitPollTimes[0]!, EXTERNAL_POLL_MS);
+  assert.equal(extFeed.view({ touch: true }).items[0]!.externalFunding.find(e => e.venue === 'bybit')?.spreadBps, 3);
+
+  // 验证 Bybit 保留较旧 respTime（40s 前），25s 后总年龄 65s > 60s 即剥离点差（不被 okAt 续命）
+  slowBinance = false;
+  await advance(10_000); // 等上轮收尾
+  bybitRespOffsetMs = 40_000;
+  await advance(EXTERNAL_POLL_MS);
+  const bybitStatus = extFeed.view({ touch: false }).externalFunding.venues.find(v => v.id === 'bybit')!;
+  assert.equal(bybitStatus.updatedAt, bybitPollTimes.at(-1)! - 40_000, 'Bybit updatedAt 须保留 respTime 而非请求完成时刻');
+  // 回拨时钟使 updatedAt 超前 currentNow > 5s：snapshot 须拒收未来时间戳
+  customClock = bybitStatus.updatedAt! - 6_000;
+  const skewedView = extFeed.view({ touch: false });
+  assert.equal(skewedView.externalFunding.venues.find(v => v.id === 'bybit')!.ok, false, '超前 >5s 的兜底缓存须被拒收');
+  assert.equal(skewedView.items[0]!.externalFunding.find(e => e.venue === 'bybit'), undefined);
 });

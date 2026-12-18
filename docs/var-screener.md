@@ -37,7 +37,7 @@
 | --- | --- | --- | --- |
 | 公开统计 REST | `https://omni-client-api.prod.ap-northeast-1.variational.io/metadata/v2/stats` | 每轮完成后至少等 30 秒 | 全量标的（实测 597 个，含永续 `perpetual` 与差价/指数 `swap`）的 `open_interest.{long_open_interest, short_open_interest}`（单边交易者 USDC 持仓）、`base_spread_bps`、`quotes.{updated_at, base, size_1k, size_100k}`、`mark_price`、`volume_24h`、`funding`、`contract_type`；平台总 `open_interest` 为双边（交易者 + OLP）；边缘缓存约 30–60 秒；低流动性标的 `size_100k.bid` 可能为负数（实测如 `-0.002021`），解析为无效（`null`，界面显示 `—`） |
 | 市场状态 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/market_status` | 常驻一条公开 WS | 连接即推全量状态数组 `[[symbol, "open" \| "closed"], ...]`，实时区分开盘与休市标的 |
-| 标记价 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/prices` | 按需公开 WS（有页面查看时连接，空闲 120 秒休眠并清理实时价缓存） | 仅推送标记价与指数价，不含 OI 与买卖价；需按类别传入合约编码（加密 `perpetual_future` 设 `funding_interval_s: 3600`；美股/ETF/商品/指数 `perpetual_rwa_future` 对应 `kind: equity \| etf \| commodity \| index`）；永久订阅哨兵 `BTC` 防止空退订断线；`pricing.timestamp` 重复推送去重；收到 `unsupported instrument:` 时清除确认态按候选编码顺延并在耗尽后加入 1 小时黑名单；退订、断线与休眠时立即清除旧实时价并仅在 `pricesWs.active && pricesWs.state === 'open'` 门控下对外展示 |
+| 标记价 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/prices` | 按需公开 WS（有页面查看时连接，空闲 120 秒休眠并清理实时价缓存） | 仅推送标记价与指数价，不含 OI 与买卖价；需按类别传入合约编码（加密 `perpetual_future` 设 `funding_interval_s: 3600`；美股/ETF/商品/指数 `perpetual_rwa_future` 对应 `kind: equity \| etf \| commodity \| index`）；永久订阅哨兵 `BTC` 防止空退订断线；`pricing.timestamp` 重复推送去重；收到 `unsupported instrument:` 时清除确认态按候选编码顺延并在耗尽后加入 1 小时黑名单；退订、断线与休眠时立即清除旧实时价，单标的超过 60 秒无有效推送（或时间戳超前 >5 秒）降级 `pending` 并同步失效 `directory()` 缓存，仅在 `pricesWs.active && pricesWs.state === 'open'` 门控下对外展示 |
 
 B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共用。快照记录本地接收时刻 `fetchedAt`，各档报价保留上游带时区的 `updated_at`。缺失、无效或超前接收时刻超过 60 秒的报价时间记为 `null`。OI 和成交额以美元计，持仓任一方向缺失时总 OI 为 `null`。资金费率保留年化小数，结算周期以秒计。Base 点差优先取 `base_spread_bps`，缺失或无效时用 Base 买卖报价计算。三档买卖报价分别校验，倒挂或非正价只使该档失效。旧调用仍可从 `src/var-screener/model.ts` 导入解析函数与类型。[公开元数据解析](../src/vendor/variational-stats.ts)
 
@@ -47,7 +47,7 @@ B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共�
 
 - **双层数据源优先级**：
   1. **优先复用行情监控（`source: 'monitor'`）**：market 在 executor 行情监控订阅有效时复用同一份合约报价，独立运行时从本地监控读取。汇总最多 **11 家交易所**（`Binance`、`Bybit`、`OKX`、`Bitget`、`Gate`、`Hyperliquid`、`Lighter`、`Aster`、`Kraken`、`rh-Lighter`、`Entropy`），并自动停止兜底轮询；仅采纳 `comparable !== false`、`delisting !== true` 且 `fundingAt` 在 5 分钟内（且不超前本机 5 秒以上）的报价。
-  2. **按需公开 REST 兜底（`source: 'public_rest'`）**：当 `monitor.perpetual` 未配置或未运行时，在页面活跃查看期间按 60 秒周期并行拉取 **Binance**（`/fapi/v1/premiumIndex` + `/fapi/v1/fundingInfo`）、**Bybit**（`/v5/market/tickers?category=linear`）、**Gate**（`/api/v4/futures/usdt/contracts`）与 **Hyperliquid**（`POST /info` `metaAndAssetCtxs`）；无人查看空闲 120 秒后随 WS `/prices` 一起休眠并中止在途请求。
+  2. **按需公开 REST 兜底（`source: 'public_rest'`）**：当 `monitor.perpetual` 未配置或未运行时，在页面活跃查看期间按 45 秒周期（扣除本轮耗时、严格短于 60 秒盘口 TTL）并行拉取 **Binance**（`/fapi/v1/premiumIndex` + `/fapi/v1/fundingInfo`）、**Bybit**（`/v5/market/tickers?category=linear`）、**Gate**（`/api/v4/futures/usdt/contracts`）与 **Hyperliquid**（`POST /info` `metaAndAssetCtxs`）；无人查看空闲 120 秒后随 WS `/prices` 一起休眠并中止在途请求。
 - **失败隔离与防猜测规则**：
   - Binance `fundingInfo` 缓存 10 分钟（容忍最旧 1 小时且优先保留已拉到的 `fundingInfo` 即使同轮 `premiumIndex` 失败）；若 `fundingInfo` 不可用且无 1 小时内有效缓存，拒绝猜测默认 8h 周期并对 Binance 本轮报失败。
   - Bybit 跳过未进入 `verifiedEquityTicker` 的 `*STOCKUSDT`/`*STOCKUSDC`；Gate 排除 `EDGE_USDT`（Base 上的 Definitive）、`is_pre_market`、`in_delisting: true` 与非 `crypto` 的 `contract_type`；Hyperliquid 校验 `collateralToken === 0` 并跳过 `isDelisted` 与含 `:` 的 HIP-3 合约。
@@ -55,7 +55,7 @@ B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共�
 - **统一年化口径与命名空间隔离**：
   - 所有单期费率统一折算为年化小数：`annualized = rate × (8760 / intervalHours)`（校验 `|rate| < 1`、`0 < intervalHours <= 168`、`|annualized| < 100`），与 Variational `fundingAnnualized` 同口径对比；`diff = ext.annualized - varAnnualized`（`> 0` 对应 `多Var/空外所`，`< 0` 对应 `空Var/多外所`）。
   - **加密与股票/ETF 严格命名空间隔离**：Var `crypto` 映射到 `crypto:<normalizeCryptoBase>`（兼容 `1000PEPE`/`kPEPE`、`kraken:XBT -> BTC`、`gate/okx:LUNA -> LUNA2`）；Var `equity`/`etf` 仅按 `equity:<SYMBOL>` 匹配监控 `EQUITY:<SYMBOL>` 或 `src/vendor/perpetual-equities.mjs` 的 `verifiedEquityTicker`；`commodity`（如 `XAU`）、`index`（如 `US500`）与 `other` 返回 `null` 不按代码瞎猜匹配。同所多计价币按 `USDT > USDC > USD > USDG > USD1`、较新时间戳与合约名字典序去重，每所每标的至多一条。
-  - **外所盘口点差与公开吃单费率**：`monitor` 模式下对 `bid`/`ask` 严格执行 60 秒新鲜度校验（`bidAskAt`）计算一档 `spreadBps`，并复用 `src/vendor/perpetual-fees.ts` 的 `resolveTakerFee`（含 15 分钟元数据新鲜度）折算单边公开普通档 `takerFeeBps`；`public_rest` 兜底模式下仅对 Bybit 解析 60 秒内有效的 `bid1Price`/`ask1Price` 点差（超 60 秒自动剥离旧点差但保留 5 分钟内资金费率），Binance / Gate / Hyperliquid 加密永续给出已核实公开费率且不编造点差。
+  - **外所盘口点差与公开吃单费率**：`monitor` 模式下对 `bid`/`ask` 严格执行 60 秒新鲜度校验（`bidAskAt`）计算一档 `spreadBps`，并复用 `src/vendor/perpetual-fees.ts` 的 `resolveTakerFee`（含 15 分钟元数据新鲜度）折算单边公开普通档 `takerFeeBps`；`public_rest` 兜底模式下仅对 Bybit 保留响应时间戳 `respTime`（缺失时取请求发起时刻，拒绝超前 >5 秒）解析 60 秒内有效的 `bid1Price`/`ask1Price` 点差（超 60 秒自动剥离旧点差但保留 5 分钟内资金费率），Binance / Gate / Hyperliquid 加密永续给出已核实公开费率且不编造点差。
 
 ## 3 历史统计、资费稳定性与点差回本口径
 

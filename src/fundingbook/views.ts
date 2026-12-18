@@ -13,7 +13,12 @@ export interface LegView {
   note: string | null;
 }
 export interface RiskView { bases: string[]; vol: number[]; corr: number[][]; samples: number[] }
-export interface RoundPosition { base: string; symbol: string; notional: number; qty: number; price: number; adjustedApr: number; shortApr: number }
+export interface RoundPosition {
+  base: string; symbol: string; notional: number; qty: number; price: number;
+  adjustedApr: number | null; shortApr: number | null;
+  /** 缺短窗资金费统计而保持原持仓时的原因说明。 */
+  statsNote?: string | null;
+}
 export interface RoundAccount {
   id: string; venue: string;
   /** 规划前的权益与目标权益。 */
@@ -34,7 +39,7 @@ export interface RoundBase {
   marginal: number;
   impacts: BaseImpact[];
 }
-export interface RoundSummary { capital: number; gross: number; stepCount: number; expectedApr: number; optimisticApr: number }
+export interface RoundSummary { capital: number; gross: number; stepCount: number; expectedApr: number | null; optimisticApr: number | null }
 export interface RoundView extends RoundSummary {
   id: number; at: number;
   horizonDays: number; safetySigma: number;

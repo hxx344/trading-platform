@@ -37,7 +37,7 @@ import {
   FUNDING_ARB_VENUES,
   FUNDING_ARB_WINDOW_RULES,
 } from '../../../src/funding-arb/types.ts';
-import { api } from '../api.ts';
+import { api, ApiError } from '../api.ts';
 import { FundingArbAlertsPanel } from './FundingArbAlertsPanel.tsx';
 import { BackfillPanel } from './FundingArbBackfill.tsx';
 import { FundingArbPortfolio } from './FundingArbPortfolio.tsx';
@@ -81,6 +81,11 @@ import {
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { SvgPlot, createHoverStore, type PlotLayer } from '../svg-plot.tsx';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
+
+const FILTER_DEBOUNCE_MS = 250;
+const AUTH_OR_DISABLED_STATUSES = new Set([401, 403, 404, 423]);
+const isClearableReadError = (error: Error | null): boolean =>
+  error instanceof ApiError && AUTH_OR_DISABLED_STATUSES.has(error.status);
 
 interface Props {
   assetKey: string | null;
@@ -493,18 +498,16 @@ function FundingArbDetailViewPanel({
   const [wlSaving, setWlSaving] = useState(false);
   const [wlError, setWlError] = useState<string | null>(null);
   const [wlNotice, setWlNotice] = useState<string | null>(null);
+  const [lastDetail, setLastDetail] = useState<FundingArbDetailView | null>(null);
+  const mountedRef = useRef(true);
+  const wlSavingRef = useRef(false);
 
-  const prevAssetRef = useRef(assetKey);
   useEffect(() => {
-    if (prevAssetRef.current !== assetKey) {
-      prevAssetRef.current = assetKey;
-      setLongVenue(initialLegs && initialLegs.assetKey === assetKey ? initialLegs.longVenue : null);
-      setShortVenue(initialLegs && initialLegs.assetKey === assetKey ? initialLegs.shortVenue : null);
-      setWlDraft(null);
-      setWlNotice(null);
-      setWlError(null);
-    }
-  }, [assetKey, initialLegs]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const detailPath = useMemo(() => buildFundingArbDetailPath({
     ...scenario,
@@ -523,8 +526,16 @@ function FundingArbDetailViewPanel({
     onExpired,
   });
 
+  useEffect(() => {
+    if (detailRes.data && detailRes.data.assetKey === assetKey) {
+      setLastDetail(detailRes.data);
+    } else if (isClearableReadError(detailRes.error)) {
+      setLastDetail(null);
+    }
+  }, [assetKey, detailRes.data, detailRes.error]);
+
   const now = useCoarseNow(1000, detailRes.receivedAt);
-  const detail = detailRes.data;
+  const detail = detailRes.data ?? (lastDetail?.assetKey === assetKey ? lastDetail : null);
   const pair = detail?.selectedPair ?? null;
   const activeLong = longVenue ?? pair?.longVenue ?? null;
   const activeShort = shortVenue ?? pair?.shortVenue ?? null;
@@ -563,12 +574,13 @@ function FundingArbDetailViewPanel({
   }, [activeLong, activeShort]);
 
   const handleSaveWatchlist = useCallback(async () => {
-    if (!wlDraft || wlSaving) return;
+    if (!wlDraft || wlSavingRef.current) return;
     const parsed = parseWatchlistDraft(wlDraft);
     if (!parsed.ok) {
       setWlError(parsed.error);
       return;
     }
+    wlSavingRef.current = true;
     setWlSaving(true);
     setWlError(null);
     try {
@@ -576,15 +588,22 @@ function FundingArbDetailViewPanel({
         body: parsed.body,
         timeoutMs: 12_000,
       });
+      if (!mountedRef.current) return;
       setWlDraft(null);
       setWlNotice(`已保存自选：${parsed.body.assetKey}（多 ${venueLabel(parsed.body.longVenue)} / 空 ${venueLabel(parsed.body.shortVenue)}）`);
       void detailRes.refresh();
     } catch (error) {
+      if (!mountedRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       setWlError(error instanceof Error ? error.message : '保存自选失败');
     } finally {
-      setWlSaving(false);
+      wlSavingRef.current = false;
+      if (mountedRef.current) setWlSaving(false);
     }
-  }, [wlDraft, wlSaving, detailRes]);
+  }, [wlDraft, detailRes, onExpired]);
 
   if (!detail && detailRes.status === 'loading') {
     return <StatePanel kind="loading" title={`正在加载 ${assetKey} 多所资金费详情…`} />;
@@ -814,7 +833,7 @@ function FundingArbDetailViewPanel({
       </section>
 
       {pair && <Projection detail={detail} row={pair} now={now} native={hasNativeSpread}
-        stale={!!detailRes.error || !detail.capturedAt || now - detail.capturedAt > 90_000} />}
+        stale={detailRes.status === 'offline' || !!detailRes.error || !detail.capturedAt || now - detail.capturedAt > 90_000 || detail.capturedAt > now + 5_000} />}
       <section className="panel" aria-label="双腿年化与净费差历史走势">
         <div className="panel-heading">
           <h2>
@@ -1191,12 +1210,29 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNote, setRefreshNote] = useState<string | null>(null);
   const refreshAbortRef = useRef<AbortController | null>(null);
+  const refreshingRef = useRef(false);
 
   const [wlDraft, setWlDraft] = useState<WatchlistFormDraft | null>(null);
   const [wlSaving, setWlSaving] = useState(false);
   const [wlError, setWlError] = useState<string | null>(null);
   const [wlDeletingId, setWlDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const wlSavingRef = useRef(false);
+  const wlDeletingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const filterTimersRef = useRef<{
+    search?: ReturnType<typeof setTimeout>;
+    minGap?: ReturnType<typeof setTimeout>;
+    maxPayback?: ReturnType<typeof setTimeout>;
+  }>({});
+
+  const clearFilterTimers = useCallback(() => {
+    const timers = filterTimersRef.current;
+    if (timers.search !== undefined) clearTimeout(timers.search);
+    if (timers.minGap !== undefined) clearTimeout(timers.minGap);
+    if (timers.maxPayback !== undefined) clearTimeout(timers.maxPayback);
+    filterTimersRef.current = {};
+  }, []);
 
   const watchRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -1206,9 +1242,14 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
   // 进入详情时沿用所选组合、历史窗口与成本参数，不写进 URL hash。
   const [pendingLegs, setPendingLegs] = useState<PendingLegs | null>(null);
 
-  useEffect(() => () => {
-    refreshAbortRef.current?.abort();
-  }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearFilterTimers();
+      refreshAbortRef.current?.abort();
+    };
+  }, [clearFilterTimers]);
 
   const statePath = useMemo(() => buildFundingArbStatePath(query), [query]);
   const stateRes = useLiveResource<FundingArbStateView>(statePath, {
@@ -1217,6 +1258,14 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     enabled: assetKey === null,
     onExpired,
   });
+  const [lastData, setLastData] = useState<FundingArbStateView | null>(null);
+  useEffect(() => {
+    if (stateRes.data) {
+      setLastData(stateRes.data);
+    } else if (isClearableReadError(stateRes.error)) {
+      setLastData(null);
+    }
+  }, [stateRes.data, stateRes.error]);
 
   const now = useCoarseNow(2000, stateRes.receivedAt);
 
@@ -1226,47 +1275,61 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
 
   const handleMinGapChange = useCallback((raw: string) => {
     setMinGapInput(raw);
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      updateQuery({ minGapAnnPct: null });
-      return;
-    }
-    const n = Number(trimmed);
-    if (Number.isFinite(n) && n >= -500 && n <= 1000) {
-      updateQuery({ minGapAnnPct: n });
-    }
+    if (filterTimersRef.current.minGap !== undefined) clearTimeout(filterTimersRef.current.minGap);
+    filterTimersRef.current.minGap = setTimeout(() => {
+      filterTimersRef.current.minGap = undefined;
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        updateQuery({ minGapAnnPct: null });
+        return;
+      }
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && n >= -500 && n <= 1000) {
+        updateQuery({ minGapAnnPct: n });
+      }
+    }, FILTER_DEBOUNCE_MS);
   }, [updateQuery]);
 
   const handleMaxPaybackChange = useCallback((raw: string) => {
     setMaxPaybackInput(raw);
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      updateQuery({ maxPaybackDays: null });
-      return;
-    }
-    const n = Number(trimmed);
-    if (Number.isFinite(n) && n >= 0 && n <= 365) {
-      updateQuery({ maxPaybackDays: n });
-    }
+    if (filterTimersRef.current.maxPayback !== undefined) clearTimeout(filterTimersRef.current.maxPayback);
+    filterTimersRef.current.maxPayback = setTimeout(() => {
+      filterTimersRef.current.maxPayback = undefined;
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        updateQuery({ maxPaybackDays: null });
+        return;
+      }
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && n >= 0 && n <= 365) {
+        updateQuery({ maxPaybackDays: n });
+      }
+    }, FILTER_DEBOUNCE_MS);
   }, [updateQuery]);
 
   const handleSearchChange = useCallback((raw: string) => {
     setSearchInput(raw);
-    updateQuery({ search: raw.trim().slice(0, 40) });
+    if (filterTimersRef.current.search !== undefined) clearTimeout(filterTimersRef.current.search);
+    filterTimersRef.current.search = setTimeout(() => {
+      filterTimersRef.current.search = undefined;
+      updateQuery({ search: raw.trim().slice(0, 40) });
+    }, FILTER_DEBOUNCE_MS);
   }, [updateQuery]);
 
   const resetFilters = useCallback(() => {
+    clearFilterTimers();
     setMinGapInput('');
     setMaxPaybackInput('');
     setSearchInput('');
     setQuery(DEFAULT_FUNDING_ARB_QUERY);
-  }, []);
+  }, [clearFilterTimers]);
 
   const handleRefresh = useCallback(async () => {
-    if (refreshing) return;
+    if (refreshingRef.current) return;
     refreshAbortRef.current?.abort();
     const ctrl = new AbortController();
     refreshAbortRef.current = ctrl;
+    refreshingRef.current = true;
     setRefreshing(true);
     setRefreshNote(null);
     try {
@@ -1275,7 +1338,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
         timeoutMs: 15_000,
         signal: ctrl.signal,
       });
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || !mountedRef.current) return;
       if (res.refreshed) {
         setRefreshNote(`已刷新：${res.venuesOnline}/12 所在线，覆盖 ${res.multiVenueAssets} 个多所标的`);
       } else {
@@ -1283,21 +1346,27 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
       }
       await stateRes.refresh();
     } catch (error) {
-      if (!ctrl.signal.aborted) {
+      if (!ctrl.signal.aborted && mountedRef.current) {
+        if (error instanceof ApiError && error.status === 401) {
+          onExpired();
+          return;
+        }
         setRefreshNote(error instanceof Error ? error.message : '手动刷新失败');
       }
     } finally {
-      if (!ctrl.signal.aborted) setRefreshing(false);
+      refreshingRef.current = false;
+      if (!ctrl.signal.aborted && mountedRef.current) setRefreshing(false);
     }
-  }, [refreshing, stateRes]);
+  }, [stateRes, onExpired]);
 
   const handleSaveWatchlist = useCallback(async () => {
-    if (!wlDraft || wlSaving) return;
+    if (!wlDraft || wlSavingRef.current) return;
     const parsed = parseWatchlistDraft(wlDraft);
     if (!parsed.ok) {
       setWlError(parsed.error);
       return;
     }
+    wlSavingRef.current = true;
     setWlSaving(true);
     setWlError(null);
     try {
@@ -1305,17 +1374,25 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
         body: parsed.body,
         timeoutMs: 12_000,
       });
+      if (!mountedRef.current) return;
       setWlDraft(null);
       await stateRes.refresh();
     } catch (error) {
+      if (!mountedRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       setWlError(error instanceof Error ? error.message : '保存自选失败');
     } finally {
-      setWlSaving(false);
+      wlSavingRef.current = false;
+      if (mountedRef.current) setWlSaving(false);
     }
-  }, [wlDraft, wlSaving, stateRes]);
+  }, [wlDraft, stateRes, onExpired]);
 
   const handleDeleteWatchlist = useCallback(async (id: string) => {
-    if (wlDeletingId) return;
+    if (wlDeletingRef.current) return;
+    wlDeletingRef.current = true;
     setWlDeletingId(id);
     setWlError(null);
     try {
@@ -1323,20 +1400,28 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
         body: { id },
         timeoutMs: 12_000,
       });
+      if (!mountedRef.current) return;
       setConfirmDeleteId(null);
       await stateRes.refresh();
     } catch (error) {
+      if (!mountedRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       setWlError(error instanceof Error ? error.message : '移除自选失败');
     } finally {
-      setWlDeletingId(null);
+      wlDeletingRef.current = false;
+      if (mountedRef.current) setWlDeletingId(null);
     }
-  }, [wlDeletingId, stateRes]);
+  }, [stateRes, onExpired]);
 
   const openDetailWithLegs = useCallback((targetAssetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId) => {
     setPendingLegs({ assetKey: targetAssetKey, longVenue, shortVenue, query });
   }, [query]);
 
-  const data = stateRes.data;
+  const data = stateRes.data ?? lastData;
+  const queryLoading = stateRes.data === null && stateRes.status === 'loading' && lastData !== null;
   const watchlistRef = useRef<FundingArbStateView['watchlist']>([]);
   watchlistRef.current = data?.watchlist ?? [];
   const handleWatchRow = useCallback((row: FundingArbOpportunityRow) => {
@@ -1348,7 +1433,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     setWlDraft(existing ? draftFromWatchlistRecord(existing) : draftFromOpportunity(row));
   }, []);
   const onlineVenues = useMemo(() => (data ? data.venues.filter(v => v.ok).length : 0), [data]);
-  const stale = !data || !!stateRes.error || !data.capturedAt || now - data.capturedAt > 90_000;
+  const stale = !data || stateRes.status === 'offline' || !!stateRes.error || !data.capturedAt || now - data.capturedAt > 90_000 || data.capturedAt > now + 5_000;
   const best = useMemo(() => {
     if (!data) return undefined;
     return data.rows
@@ -1359,6 +1444,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
   if (assetKey !== null) {
     return (
       <FundingArbDetailViewPanel
+        key={assetKey}
         assetKey={assetKey}
         hasNativeSpread={hasNativeSpread}
         initialLegs={pendingLegs}
@@ -1578,9 +1664,9 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
         )}
       </section>
 
-      <section className="panel funding-arb-market" hidden={section !== 'market'} aria-label="全市场跨所资金费机会榜">
+      <section className="panel funding-arb-market" hidden={section !== 'market'} aria-label="全市场跨所资金费机会榜" aria-busy={queryLoading || undefined}>
         <div className="panel-heading">
-          <h2>全市场机会榜（{data.totalFiltered} 条匹配）</h2>
+          <h2>全市场机会榜（{data.totalFiltered} 条匹配{queryLoading ? ' · 加载中…' : ''}）</h2>
           <span className="muted">
             {data.query.execMode.toUpperCase()} · Var {data.query.varTier} · {data.query.paybackBasis === 'hist' ? '历史不足时按实时费差回本' : '按实时费差回本'}
           </span>

@@ -1815,3 +1815,31 @@ test('#232 读取时按各字段来源 TTL 重新判龄：5 秒缓存跨 TTL、T
   assert.ok(awaited.history.points.length >= 20, 'detail 本地历史保留');
   assert.equal(extRequests, 0, '全程零额外外部 HTTP 请求');
 });
+
+test('buildFundingArbSnapshot 忽略过期 Var WS livePrice 并回退新鲜 REST markPrice（#77 §六 P1-4 联动）', () => {
+  const now = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const staleLiveDetail = makeVarDetail(
+    { markPrice: 1.25, fundingAnnualized: 0.40, quoteUpdatedAt: now - 2_000 },
+    {
+      fetchedAt: now - 2_000,
+      livePrice: {
+        state: 'live',
+        markPrice: 9.99,
+        indexPrice: 9.99,
+        at: now - 65_000,
+        receivedAt: now - 65_000,
+        driftBps: 0,
+      },
+    },
+  );
+  const snap = buildFundingArbSnapshot({
+    now,
+    monitorRunning: false,
+    monitorQuotes: [],
+    varDirectory: { fetchedAt: now - 2_000, rows: [staleLiveDetail] },
+  });
+  const varLeg = snap.byAsset.get('crypto:CAP')?.find(l => l.venue === 'variational');
+  assert.ok(varLeg);
+  assert.equal(varLeg.mark, 1.25, '过期 livePrice 不得覆盖新鲜 REST markPrice');
+  assert.equal(varLeg.markAt, now - 2_000);
+});

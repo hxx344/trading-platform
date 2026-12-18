@@ -3,7 +3,7 @@ import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
 import {
   fundingFreshUntil, fundingTotalIsFresh, fundingWindowTotal, hasSettlementGap,
-  PERPETUAL_FUNDING_REFRESH_MS, settlementGaps,
+  missingKrakenTail, PERPETUAL_FUNDING_REFRESH_MS, settlementGaps,
   type FundingWindowTotal, type PerpetualFundingLeg,
 } from '../vendor/perpetual-funding-history.ts';
 import { listingChanged } from '../vendor/perpetual-price-history.ts';
@@ -180,6 +180,46 @@ function lastTimeAtOrBefore(records: readonly { time: number }[], t: number): nu
     else break;
   }
   return best;
+}
+
+function hasOversizedSegment(records: readonly { time: number }[], tStart: number, tEnd: number): boolean {
+  for (let i = 1; i < records.length; i++) {
+    const prev = records[i - 1]!.time;
+    const curr = records[i]!.time;
+    if (curr <= tStart) continue;
+    if (prev >= tEnd) break;
+    const dt = curr - prev;
+    if (dt <= 0 || dt > DAY) return true;
+  }
+  return false;
+}
+
+function trend6h(a: PerpetualFundingLeg, b: PerpetualFundingLeg, end: number): number | null {
+  if (!a.coverage || !b.coverage || missingTail(a, end) || missingTail(b, end)
+    || missingKrakenTail(a, end) || missingKrakenTail(b, end)) return null;
+  const longRecs = settledRecordsUpTo(a, end);
+  const shortRecs = settledRecordsUpTo(b, end);
+  if (longRecs.length < 2 || shortRecs.length < 2) return null;
+  const tEnd = Math.min(longRecs.at(-1)!.time, shortRecs.at(-1)!.time);
+  // 6 小时可能短于一腿周期，近 6 小时内任一腿尚无新结算时不把旧窗口当作近 6 小时趋势。
+  if (tEnd <= end - 6 * HOUR) return null;
+  const tStart = tEnd - 6 * HOUR;
+  if (a.coverage.from > tStart || b.coverage.from > tStart
+    || longRecs[0]!.time > tStart || shortRecs[0]!.time > tStart) return null;
+  const longLeft = lastTimeAtOrBefore(longRecs, tStart);
+  const shortLeft = lastTimeAtOrBefore(shortRecs, tStart);
+  if (hasSettlementGap(settlementGaps(a.records, a.schedule, a.exchange), longLeft, end)
+    || hasSettlementGap(settlementGaps(b.records, b.schedule, b.exchange), shortLeft, end)
+    || hasOversizedSegment(longRecs, tStart, tEnd)
+    || hasOversizedSegment(shortRecs, tStart, tEnd)) {
+    return null;
+  }
+  const longAnns = integrateLegBuckets(longRecs, tStart, 6 * HOUR, 1);
+  if (!longAnns) return null;
+  const shortAnns = integrateLegBuckets(shortRecs, tStart, 6 * HOUR, 1);
+  if (!shortAnns) return null;
+  const diff = round6(shortAnns[0]! - longAnns[0]!);
+  return Object.is(diff, -0) ? 0 : diff;
 }
 
 /**
@@ -590,16 +630,7 @@ export function createSettledHistory(
     if (!a?.coverage || !b?.coverage) return result;
     const end = Math.min(ts, a.coverage.to, b.coverage.to);
     for (const hours of [24, 72, 168, 720] as const) result[hours] = annualized(total(a, b, hours, ts, end));
-    // 6 小时可能短于一腿周期，没有结算时不把该腿记成零费率。
-    const from = end - 6 * HOUR;
-    const six = (leg: PerpetualFundingLeg) => {
-      if (leg.coverage!.from > from || leg.records[0]!.time > from || missingTail(leg, end)
-        || hasSettlementGap(settlementGaps(leg.records, leg.schedule, leg.exchange), from, end)) return null;
-      const events = leg.records.filter(row => row.time > from && row.time <= end);
-      return events.length ? events.reduce((sum, row) => sum + row.rate, 0) : null;
-    };
-    const l = six(a), s = six(b);
-    result[6] = l === null || s === null ? null : round6((s - l) * 8760 / 6);
+    result[6] = trend6h(a, b, end);
     return result;
   }
 

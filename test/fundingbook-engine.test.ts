@@ -167,7 +167,7 @@ test('回补完成后规划一轮并记入模拟盘：在 Lighter 做空 BTC，�
     const net = round.accounts.reduce((sum, account) => sum + (account.positions.find(position => position.base === base)?.notional ?? 0), 0);
     assert.ok(Math.abs(net) < 1e-6, `${base} 各账户合计应为零，实际 ${net}`);
   }
-  assert.ok(round.expectedApr > 0.05, `预期年化应明显为正，实际 ${round.expectedApr}`);
+  assert.ok(round.expectedApr !== null && round.expectedApr > 0.05, `预期年化应明显为正，实际 ${round.expectedApr}`);
   for (const account of round.accounts) if (account.distance !== null) assert.ok(account.distance >= state.settings.safetySigma - 1e-6, `${account.id} 的安全距离 ${account.distance} 低于下限`);
   assert.ok(round.accounts.reduce((sum, account) => sum + account.required, 0) <= round.capital * (1 - state.settings.reservePct / 100) + 1e-6);
 
@@ -1309,4 +1309,50 @@ test('fundingbook views.state checkedAt 在停用/停止态锚定并在活跃运
   const stoppedAt = engine.views.state().checkedAt;
   advance(45_000);
   assert.equal(engine.views.state().checkedAt, stoppedAt);
+});
+
+test('缺短窗统计而冻结保持的实仓须保留进 round.accounts.positions 且统计与组合预期年化标空（#77 §六 P1-6）', async t => {
+  const h = harness(t);
+  const initialSettings = settingsFor({ bases: ['BTC'], shortDays: 3, longDays: 7, volDays: 7 });
+  h.engine.views.settings(initialSettings);
+  await oneTick(h.engine);
+  const opened = h.engine.views.state();
+  assert.ok(opened.round && opened.book);
+  const heldAccounts = opened.book.accounts.filter(acc => acc.positions.some(p => p.base === 'BTC' && p.qty !== 0));
+  assert.ok(heldAccounts.length >= 2 && heldAccounts.some(a => a.id === 'lighter-1'), '首轮应开出包含 lighter-1 的对冲 BTC 持仓');
+
+  // 调大 shortDays 至 14 天并让 lighter 历史资金费仅保留近 7 天（coverage.from <= position.fundingAt 但 > at - 14d + 2h），
+  // 触发 hold[BTC] === true 且 lighter 腿 info.stats === null。
+  const origFunding = h.market.source.funding;
+  const cutoff = h.now() - 7 * DAY;
+  h.market.source.funding = async (exchange, symbol, range, signal, expected, listedAt) => {
+    const rows = await origFunding(exchange, symbol, range, signal, expected, listedAt);
+    if (exchange === 'lighter') return rows.filter(r => r.time >= cutoff);
+    return rows;
+  };
+  h.engine.views.settings({ ...initialSettings, shortDays: 14, longDays: 30 });
+  h.advance(15 * 60_000);
+  await oneTick(h.engine);
+
+  const after = h.engine.views.state();
+  assert.equal(after.roundError, null, `本轮应冻结保持原持仓并正常提交，实际错误：${after.roundError}`);
+  assert.ok(after.round && after.round.id > opened.round.id);
+  const lighterLeg = after.legs.find(l => l.venue === 'lighter' && l.base === 'BTC')!;
+  assert.equal(lighterLeg.shortApr, null, 'lighter 腿应因短窗不足缺统计');
+  assert.equal(lighterLeg.adjustedApr, null);
+
+  // 轮次账户视图必须完整保留两侧保持持仓，与 gross 及 book.accounts.positions 一致，绝不静默剔除
+  for (const held of heldAccounts) {
+    const roundAcc = after.round.accounts.find(a => a.id === held.id)!;
+    const roundPos = roundAcc.positions.find(p => p.base === 'BTC');
+    assert.ok(roundPos, `${held.id} 的保持实仓不得从 round.accounts[].positions 静默剔除`);
+    assert.ok(Math.abs(roundPos.qty - held.positions[0]!.qty) < 1e-9);
+    assert.ok(roundAcc.gross > 0);
+  }
+  const lighterPos = after.round.accounts.find(a => a.id === 'lighter-1')!.positions.find(p => p.base === 'BTC')!;
+  assert.equal(lighterPos.adjustedApr, null, '缺统计保持仓 adjustedApr 须为 null');
+  assert.equal(lighterPos.shortApr, null, '缺统计保持仓 shortApr 须为 null');
+  assert.ok(lighterPos.statsNote && lighterPos.statsNote.length > 0, '缺统计保持仓须带显式说明');
+  assert.equal(after.round.expectedApr, null, '含缺统计实仓时组合 expectedApr 须标空而非按 0 累加');
+  assert.equal(after.round.optimisticApr, null, '含缺统计实仓时组合 optimisticApr 须标空而非按 0 累加');
 });

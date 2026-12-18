@@ -129,6 +129,18 @@ function parseVarQuoteTier(tier: { bid: string; ask: string; spreadBps: number }
   return { bid, ask, spreadBps };
 }
 
+function freshVarLiveMark(
+  livePrice: { state?: string; markPrice?: number | null; at?: number | null; receivedAt?: number | null } | null | undefined,
+  now: number,
+): { mark: number; at: number } | null {
+  if (!livePrice || livePrice.state !== 'live') return null;
+  const mark = positiveNum(livePrice.markPrice);
+  if (mark === null) return null;
+  if (!isTimestampFresh(livePrice.receivedAt ?? null, now, EXTERNAL_BOOK_STALE_MS)) return null;
+  if (livePrice.at != null && !isTimestampFresh(livePrice.at, now, EXTERNAL_BOOK_STALE_MS)) return null;
+  return { mark, at: livePrice.at ?? livePrice.receivedAt! };
+}
+
 export interface BuildSnapshotInput {
   now: number;
   monitorRunning: boolean;
@@ -309,7 +321,9 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         ? roundInterval(listing.fundingIntervalS / 3600)
         : null;
       const rate = intervalHours ? listing.fundingAnnualized / (8760 / intervalHours) : null;
-      const mark = positiveNum(detail.livePrice?.markPrice) ?? positiveNum(listing.markPrice);
+      const liveMark = freshVarLiveMark(detail.livePrice, now);
+      const mark = liveMark?.mark ?? positiveNum(listing.markPrice);
+      const markAt = liveMark?.at ?? (mark !== null ? fetchedAt : null);
 
       const leg: FundingArbVenueLeg = {
         assetKey: parsed.assetKey,
@@ -329,7 +343,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         mark,
         bidAskAt: quoteFresh && quoteTs ? quoteTs : null,
         spreadAt: quoteFresh && quoteTs ? quoteTs : null,
-        markAt: mark !== null ? fetchedAt : null,
+        markAt,
         spreadBps: spreadBase !== null ? round2(spreadBase) : null,
         spread1kBps: spread1k !== null ? round2(spread1k) : null,
         spread100kBps: spread100k !== null ? round2(spread100k) : null,
@@ -370,7 +384,9 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         ? roundInterval(item.fundingIntervalS / 3600)
         : null;
       const rate = intervalHours ? item.fundingAnnualized / (8760 / intervalHours) : null;
-      const screenerMark = positiveNum(item.livePrice?.markPrice) ?? positiveNum(item.markPrice);
+      const liveMark = freshVarLiveMark(item.livePrice, now);
+      const screenerMark = liveMark?.mark ?? positiveNum(item.markPrice);
+      const screenerMarkAt = liveMark?.at ?? (screenerMark !== null ? fetchedAt : null);
       const leg: FundingArbVenueLeg = {
         assetKey: parsed.assetKey,
         symbol: parsed.symbol,
@@ -389,7 +405,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         mark: screenerMark,
         bidAskAt: null,
         spreadAt: quoteFresh && item.quoteUpdatedAt ? item.quoteUpdatedAt : null,
-        markAt: screenerMark !== null ? fetchedAt : null,
+        markAt: screenerMarkAt,
         spreadBps: quoteFresh && item.spreadBaseBps !== null ? round2(item.spreadBaseBps) : null,
         spread1kBps: quoteFresh && item.spread1kBps !== null ? round2(item.spread1kBps) : null,
         spread100kBps: quoteFresh && item.spread100kBps !== null ? round2(item.spread100kBps) : null,

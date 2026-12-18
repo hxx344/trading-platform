@@ -91,11 +91,14 @@ export const STATS_TIMEOUT_MS = 10_000;
 export const WS_OPEN_TIMEOUT_MS = 15_000;
 export const PRICES_OPEN_TIMEOUT_MS = 10_000;
 export const PRICES_SILENT_MS = 20_000;
+export const LIVE_PRICE_STALE_MS = 60_000;
 export const PRICES_IDLE_MS = 120_000;
 export const MARKET_STATUS_SILENT_MS = 15 * 60_000;
 export const UNSUPPORTED_TTL_MS = 3_600_000;
 export const RETRY_MAX_MS = 60_000;
 export const STABLE_MS = 30_000;
+
+const MAX_FUTURE_SKEW_MS = 5_000;
 
 const MAX_STATS_BYTES = 4_000_000;
 const MAX_WS_FRAME_CHARS = 512 * 1024;
@@ -138,6 +141,26 @@ function clearEntryQuote(entry: SymbolPriceEntry): void {
   entry.receivedAt = null;
 }
 
+function isTimestampFresh(at: number | null, currentNow: number, maxAgeMs: number): boolean {
+  return at !== null && Number.isFinite(at) && currentNow - at <= maxAgeMs && at <= currentNow + MAX_FUTURE_SKEW_MS;
+}
+
+function livePriceExpiresAt(entry: SymbolPriceEntry): number | null {
+  if (entry.markPrice === null || entry.receivedAt === null) return null;
+  const rxExpiry = entry.receivedAt + LIVE_PRICE_STALE_MS;
+  if (entry.at !== null && Number.isFinite(entry.at)) {
+    return Math.min(rxExpiry, entry.at + LIVE_PRICE_STALE_MS);
+  }
+  return rxExpiry;
+}
+
+function isEntryLivePriceFresh(entry: SymbolPriceEntry | undefined, currentNow: number): boolean {
+  if (!entry || entry.markPrice === null || entry.receivedAt === null) return false;
+  if (!isTimestampFresh(entry.receivedAt, currentNow, LIVE_PRICE_STALE_MS)) return false;
+  if (entry.at !== null && !isTimestampFresh(entry.at, currentNow, LIVE_PRICE_STALE_MS)) return false;
+  return true;
+}
+
 function statsFailureMessage(error: unknown): string {
   if (error instanceof Error && /[\u4e00-\u9fff]/.test(error.message)) return error.message;
   if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
@@ -173,7 +196,7 @@ export function createVarScreenerFeed({
   let lastPollAttemptAt = -Infinity;
   let settledPollBucketAt = -1;
   let directoryRevision = 0;
-  let cachedDirectory: { rev: number; validUntil: number; value: { fetchedAt: number; bases: string[]; rows: VarListingDetail[] } } | null = null;
+  let cachedDirectory: { rev: number; builtAt: number; validUntil: number; value: { fetchedAt: number; bases: string[]; rows: VarListingDetail[] } } | null = null;
 
   function recordFundingBucket(at: number, fromFallback = false): void {
     if (stopped.signal.aborted || !snapshot) return;
@@ -432,7 +455,7 @@ export function createVarScreenerFeed({
       const status = marketStatuses.get(item.symbol) ?? 'unknown';
       if (status === 'closed') continue;
       if (item.totalOiUsd === null || (item.spread1kBps === null && item.spreadBaseBps === null)) continue;
-      if (item.quoteUpdatedAt === null || currentNow - item.quoteUpdatedAt > QUOTE_STALE_MS) continue;
+      if (!isTimestampFresh(item.quoteUpdatedAt, currentNow, QUOTE_STALE_MS)) continue;
       const spread = item.spread1kBps ?? item.spreadBaseBps!;
       candidates.push({ symbol: item.symbol, oi: item.totalOiUsd, spread });
     }
@@ -831,8 +854,8 @@ export function createVarScreenerFeed({
     if (!streamOpen || !subscribed) {
       return { state: watched && pricesWs.active ? 'pending' : 'idle', markPrice: null, indexPrice: null, at: null, receivedAt: null, driftBps: null };
     }
-    if (entry && entry.markPrice !== null && entry.receivedAt !== null) {
-      const driftBps = listing.markPrice > 0 ? round2(((entry.markPrice - listing.markPrice) / listing.markPrice) * 10_000) : null;
+    if (entry && isEntryLivePriceFresh(entry, currentNow)) {
+      const driftBps = listing.markPrice > 0 ? round2(((entry.markPrice! - listing.markPrice) / listing.markPrice) * 10_000) : null;
       return {
         state: 'live',
         markPrice: entry.markPrice,
@@ -890,7 +913,6 @@ export function createVarScreenerFeed({
       const currentNow = now();
       const watchedSet = new Set(watchingSymbols);
       const listings = snapshot?.listings ?? [];
-      const refAt = snapshot?.fetchedAt ?? currentNow;
       const ext = extCollector.snapshot();
       const matchedExternalSet = new Set<string>();
       let openCount = 0;
@@ -910,7 +932,7 @@ export function createVarScreenerFeed({
         return {
           ...listing,
           marketStatus,
-          quoteStale: listing.quoteUpdatedAt === null || refAt - listing.quoteUpdatedAt > QUOTE_STALE_MS,
+          quoteStale: !isTimestampFresh(listing.quoteUpdatedAt, currentNow, QUOTE_STALE_MS),
           oiMedian24h: stats.oiMedian24h,
           spreadBaseMedian24h: stats.spreadBaseMedian24h,
           spread1kMedian24h: stats.spread1kMedian24h,
@@ -929,7 +951,7 @@ export function createVarScreenerFeed({
         const entry = priceEntries.get(sym);
         if (!entry) continue;
         if (entry.unsupportedUntil > currentNow) unsupportedCount++;
-        else if (streamOpen && entry.markPrice !== null) confirmedCount++;
+        else if (streamOpen && isEntryLivePriceFresh(entry, currentNow)) confirmedCount++;
       }
 
       const restStaleAfterMs = STATS_POLL_MS * 3;
@@ -938,7 +960,7 @@ export function createVarScreenerFeed({
           at: restAt,
           error: restError,
           staleAfterMs: restStaleAfterMs,
-          stale: restAt !== null && currentNow - restAt > restStaleAfterMs,
+          stale: restAt !== null && !isTimestampFresh(restAt, currentNow, restStaleAfterMs),
         },
         marketStatusWs: {
           state: statusWs.state,
@@ -1025,19 +1047,26 @@ export function createVarScreenerFeed({
       const bases = getNativeBases();
       if (!bases || !snapshot) return null;
       const currentNow = now();
-      if (cachedDirectory && cachedDirectory.rev === directoryRevision && currentNow < cachedDirectory.validUntil) {
+      if (cachedDirectory && cachedDirectory.rev === directoryRevision && currentNow >= cachedDirectory.builtAt && currentNow < cachedDirectory.validUntil) {
         return cachedDirectory.value;
       }
       const { fetchedAt } = snapshot, watching = new Set(watchingSymbols);
+      const streamOpen = pricesWs.active && pricesWs.state === 'open';
       let validUntil = Infinity;
-      for (const entry of priceEntries.values()) {
+      for (const [symbol, entry] of priceEntries) {
         if (entry.unsupportedUntil > currentNow && entry.unsupportedUntil < validUntil) {
           validUntil = entry.unsupportedUntil;
+        }
+        if (streamOpen && (watching.has(symbol) || symbol === SENTINEL_SYMBOL) && isEntryLivePriceFresh(entry, currentNow)) {
+          const exp = livePriceExpiresAt(entry);
+          if (exp !== null && exp + 1 < validUntil) {
+            validUntil = exp + 1;
+          }
         }
       }
       const rows = Array.from(listingsByBase.values(), listing => listingDetail(listing, fetchedAt, currentNow, watching.has(listing.symbol)));
       const value = { fetchedAt, bases, rows };
-      cachedDirectory = { rev: directoryRevision, validUntil, value };
+      cachedDirectory = { rev: directoryRevision, builtAt: currentNow, validUntil, value };
       return value;
     },
 

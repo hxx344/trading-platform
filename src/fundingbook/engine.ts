@@ -623,15 +623,27 @@ export function createFundingBookEngine(options: EngineOptions) {
       roundBases.push({ base, notional, income, cost, marginal: net(solution) - net(without), impacts });
     }
 
-    let gross = 0, expected = 0, optimistic = 0;
+    let gross = 0, expected = 0, optimistic = 0, missingPositionStats = false;
     const roundAccounts: RoundAccount[] = accounts.map((account, a) => {
       const item = solution.risk[a]!;
       gross += item.gross;
       const positions = bases.flatMap((base, b) => {
         const value = solution.w[a]![b]!, info = leg(a, b), price = prices[a]![b];
-        if (value === 0 || !info?.stats || price == null) return [];
-        expected += -value * info.stats.adjustedApr; optimistic += -value * info.stats.shortApr;
-        return [{ base, symbol: info.view.symbol, notional: value, qty: value / (ref[b] ?? price), price, adjustedApr: info.stats.adjustedApr, shortApr: info.stats.shortApr }];
+        if (value === 0 || price == null) return [];
+        const symbol = info?.view.symbol || working.accounts[account.id]?.positions[base]?.symbol || contracts[a]![b]?.symbol || base;
+        const stats = info?.stats ?? null;
+        if (stats) {
+          expected += -value * stats.adjustedApr;
+          optimistic += -value * stats.shortApr;
+        } else {
+          missingPositionStats = true;
+        }
+        return [{
+          base, symbol, notional: value, qty: value / (ref[b] ?? price), price,
+          adjustedApr: stats?.adjustedApr ?? null,
+          shortApr: stats?.shortApr ?? null,
+          ...(stats ? {} : { statsNote: info?.view.note ?? '缺少短窗口资金费统计，保持原持仓' }),
+        }];
       });
       return { id: account.id, venue: account.venue, equityBefore: equity[a]!, equity: targetEquity[a]!, gross: item.gross, sigma: item.sigma, mm: item.mm, required: item.required,
         distance: item.sigma > 0 ? (targetEquity[a]! - item.mm) / item.sigma : null, positions };
@@ -640,7 +652,11 @@ export function createFundingBookEngine(options: EngineOptions) {
       const contract = store.contract(legKey(venue, position.symbol))!;
       position.contract = { identity: contract.identity, listedAt: contract.listedAt, openedAt: position.contract?.openedAt ?? position.fundingAt };
     }
-    const summary: RoundSummary = { capital, gross, stepCount: steps.length, expectedApr: expected / capital, optimisticApr: optimistic / capital };
+    const summary: RoundSummary = {
+      capital, gross, stepCount: steps.length,
+      expectedApr: missingPositionStats ? null : expected / capital,
+      optimisticApr: missingPositionStats ? null : optimistic / capital,
+    };
     const detail: RoundView = {
       ...summary, id: 0, at, horizonDays: current.horizonDays, safetySigma: current.safetySigma,
       income: solution.income, cost: solution.cost, required: solution.required, lambda: solution.lambda,

@@ -5,6 +5,7 @@ import type { ExecutionPrices } from './maker-market.ts';
 
 export type Venue = 'GATE' | 'BINANCE' | 'OKX';
 export type ShortVenue = Exclude<Venue, 'GATE'>;
+export type OrderType = 'LIMIT' | 'MARKET';
 export const MAKER_TTL_MS = 12_000, MAKER_DUST_MS = 2000;
 export const MAKER_MODES = {
   maker: { tif: 'POC', prefix: 'koru-m-', label: '普通 Maker' },
@@ -16,13 +17,17 @@ export const isMakerMode = (mode: unknown): mode is MakerMode => mode === 'maker
 export const isFokMode = (mode: unknown): mode is 'fok' | undefined => mode === undefined || mode === 'fok';
 export const isMakerTif = (tif: unknown): tif is MakerTif => tif === 'POC' || tif === 'RPI';
 export const incremental = (tif: unknown): tif is MakerTif | 'IOC' => isMakerTif(tif) || tif === 'IOC';
+export const isMarketOrder = (intent?: Pick<Intent, 'orderType'> | null) => intent?.orderType === 'MARKET';
+export const usesMarketHedge = (plan: Pick<Plan, 'mode' | 'short'>) => isMakerMode(plan.mode) && plan.short === 'BINANCE';
+export const isIncrementalOrder = (intent?: Pick<Intent, 'tif' | 'orderType'> | null) =>
+  incremental(intent?.tif) || isMarketOrder(intent);
 
 // Reserve even malformed batch references so they never fall through to FOK matching.
 export const batchPrefix = /^koru-[mri]-/;
 // Delayed hedges and balance orders are FOK even on a maker job. Legacy
-// dual-FOK jobs may omit the TIF. Never archive a maker/IOC as missing FOK.
-export function isJobFok(mode: unknown, intent: Pick<Intent, 'tif' | 'text'>) {
-  if (batchPrefix.test(intent.text)) return false;
+// dual-FOK jobs may omit the TIF. Never archive a maker/IOC/market hedge as missing FOK.
+export function isJobFok(mode: unknown, intent: Pick<Intent, 'tif' | 'text' | 'orderType'>) {
+  if (isMarketOrder(intent) || batchPrefix.test(intent.text)) return false;
   if (isFokMode(mode)) return intent.tif === undefined || intent.tif === 'FOK';
   return isMakerMode(mode) && intent.tif === 'FOK' && /^koru-(?:h|br|bh)-/.test(intent.text);
 }
@@ -38,6 +43,7 @@ export const iocBatch = (text: string) =>
 
 export interface Credentials { key: string; secret: string }
 export interface Intent {
+  orderType?: OrderType;
   tif?: 'FOK' | 'IOC' | MakerTif;
   venue: Venue;
   side: 'BUY' | 'SELL';

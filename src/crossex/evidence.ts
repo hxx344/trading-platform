@@ -1,7 +1,7 @@
 import { alreadyCaptured, classify, collectEvidence, evidenceRows, type EvidenceRow } from './client.ts';
 import { D } from './guards.ts';
 import { conflict, type Book, type PendingEvidence } from './ledger.ts';
-import { incremental, isMakerMode } from './types.ts';
+import { isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
 type Slot = 'pending' | 'ioc';
@@ -127,7 +127,9 @@ export function watchEvidence(book: Book, slot: Slot = 'pending'): EvidenceWatch
 export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly Order[], trades: readonly Trade[] = []) {
   if (!watch) return;
   const rows = (alreadyCaptured(watch, orders) ? [] : orders).map(o => ({
-    text: o.text, order_id: o.id, side: o.side, exchange_type: o.venue, reduce_only: String(o.reduceOnly), time_in_force: o.tif,
+    text: o.text, order_id: o.id, side: o.side, exchange_type: o.venue, reduce_only: String(o.reduceOnly),
+    type: o.orderType ?? 'LIMIT',
+    time_in_force: o.orderType === 'MARKET' ? (o.tif ?? 'UNVERIFIED') : o.tif,
     qty: o.qty, price: o.price, executed_qty: o.filled, executed_avg_price: o.average, update_time: String(o.at),
   }));
   const fills = (alreadyCaptured(watch, trades) ? [] : trades).map(t => ({
@@ -185,7 +187,7 @@ export function privateReads(book: Book) {
         const target = current();
         if (!target) return;
         const rows = evidenceRows(data, trade);
-        if (incremental(target.intent.tif)) {
+        if (isIncrementalOrder(target.intent)) {
           collectEvidence(target, rows);
           return;
         }
@@ -269,10 +271,16 @@ export function privateReads(book: Book) {
 
 export function validateReport(book: Book, order: Order, slot: Slot = 'pending') {
   const current = evidence(book, slot), intent = book.state.job?.[slot];
+  const market = isMarketOrder(intent);
+  const priceOk = !intent ? false : market
+    ? intent.price === '' && (order.price === '' || order.price === '0'
+      || (order.filled !== '0' && order.average !== null && /^\d+(?:\.\d+)?$/.test(order.price) && new D(order.price).eq(order.average)))
+    : order.price !== '' && intent.price !== '' && new D(order.price).eq(intent.price);
   if (!intent || !current || book.blocked || current.pendingConflict || order.text !== intent.text || order.venue !== intent.venue
+    || (order.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT')
     || (order.tif ?? 'FOK') !== (intent.tif ?? 'FOK')
     || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly
-    || !new D(order.qty).eq(intent.qty) || !new D(order.price).eq(intent.price)
+    || !new D(order.qty).eq(intent.qty) || !priceOk
     || !new D(order.filled).gte(current.pendingFill) || new D(order.filled).gt(intent.qty)
     || (current.pendingPositive && !new D(order.filled).gt(0))
     || !Number.isSafeInteger(order.at) || order.at < current.pendingUpdate || current.pendingId !== order.id) {

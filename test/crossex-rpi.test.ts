@@ -49,7 +49,8 @@ async function fixture(t: TestContext) {
   function fill(o: Order, qty: string, terminal = qty === o.qty) {
     const delta = new D(qty).minus(o.filled);
     a.positions[o.venue] = new D(a.positions[o.venue]).plus(o.side === 'BUY' ? delta : delta.neg()).toFixed();
-    Object.assign(o, { terminal, filled: qty, average: qty === '0' ? null : o.price, at: flags.now,
+    const execPrice = o.price || (o.side === 'SELL' ? flags.bid : '10.02');
+    Object.assign(o, { terminal, filled: qty, average: qty === '0' ? null : execPrice, at: flags.now,
       status: terminal ? qty === o.qty ? 'FILLED' : 'CANCELLED' : 'PARTIALLY_FILLED' });
   }
   const opts: ServiceOptions = {
@@ -161,7 +162,7 @@ test('普通 Maker 无需 RPI 权限，预览、启动与继续显式确认模�
   assert.deepEqual(f.orders.map(o => o.tif), ['POC']);
 });
 
-test('普通 Maker 分时开仓、已有配对继续开仓、分时只减平仓，按每次核实增量发 Binance IOC', async t => {
+test('普通 Maker 分时开仓、已有配对继续开仓、分时只减平仓，按每次核实增量发 Binance 市价对冲', async t => {
   const f = await fixture(t);
   f.flags.supportRpi = false;
   f.flags.placing = o => { if (o.tif === 'POC') f.fill(o, '2'); };
@@ -170,8 +171,10 @@ test('普通 Maker 分时开仓、已有配对继续开仓、分时只减平仓�
   const first = await f.tick();
   assert.equal(first.job!.done, '5');
   assert.match(f.maker().text, /^koru-m-/);
-  assert.deepEqual(f.orders.map(o => [o.venue, o.tif, o.side, o.qty, o.reduceOnly]), [
-    ['GATE', 'POC', 'BUY', '5', false], ['BINANCE', 'IOC', 'SELL', '2', false], ['BINANCE', 'IOC', 'SELL', '3', false],
+  assert.deepEqual(f.orders.map(o => [o.venue, o.orderType ?? 'LIMIT', o.tif, o.price === '', o.side, o.qty, o.reduceOnly]), [
+    ['GATE', 'LIMIT', 'POC', false, 'BUY', '5', false],
+    ['BINANCE', 'MARKET', 'IOC', true, 'SELL', '2', false],
+    ['BINANCE', 'MARKET', 'IOC', true, 'SELL', '3', false],
   ]);
   assert.ok(f.orders.slice(1).every(o => o.text.startsWith('koru-i-' + f.maker().text.slice(7) + '-')));
   assert.equal((await f.tick(2999)).job!.done, '5');
@@ -183,9 +186,9 @@ test('普通 Maker 分时开仓、已有配对继续开仓、分时只减平仓�
   await f.start({ action: 'close', mode: 'maker', qty: '15', slice: '8' });
   assert.equal((await f.tick()).job!.done, '8');
   const end = await f.tick(3000);
-  assert.deepEqual(f.orders.slice(-6).map(o => [o.tif, o.side, o.qty, o.reduceOnly]), [
-    ['POC', 'SELL', '8', true], ['IOC', 'BUY', '2', true], ['IOC', 'BUY', '6', true],
-    ['POC', 'SELL', '7', true], ['IOC', 'BUY', '2', true], ['IOC', 'BUY', '5', true],
+  assert.deepEqual(f.orders.slice(-6).map(o => [o.orderType ?? 'LIMIT', o.tif, o.price === '', o.side, o.qty, o.reduceOnly]), [
+    ['LIMIT', 'POC', false, 'SELL', '8', true], ['MARKET', 'IOC', true, 'BUY', '2', true], ['MARKET', 'IOC', true, 'BUY', '6', true],
+    ['LIMIT', 'POC', false, 'SELL', '7', true], ['MARKET', 'IOC', true, 'BUY', '2', true], ['MARKET', 'IOC', true, 'BUY', '5', true],
   ]);
   assert.deepEqual(end.owned, flat());
   assert.equal(end.job!.status, 'completed');
@@ -523,13 +526,16 @@ for (const action of ['pause', 'stop', 'disconnect', 'shutdown', 'reprice', 'tim
     assert.deepEqual(f.canceled, ['1']);
     assert.equal(state.owned.GATE, '2');
     assert.equal(state.job!.pending, null);
-    if (action === 'shutdown' || action === 'reprice') {
+    if (action === 'shutdown') {
       assert.equal(state.job!.status, 'review');
       assert.equal(f.orders.length, 1);
     } else {
       assert.equal(state.job!.done, '2');
       assert.equal(state.owned.BINANCE, '-2');
-      assert.equal(state.job!.status, action === 'stop' ? 'stopped' : action === 'timeout' ? 'running' : 'paused');
+      assert.equal(f.orders.length, 2);
+      assert.equal(f.orders[1].orderType, 'MARKET');
+      assert.equal(f.orders[1].price, '');
+      assert.equal(state.job!.status, action === 'stop' ? 'stopped' : action === 'timeout' || action === 'reprice' ? 'running' : 'paused');
       if (action === 'timeout') assert.equal(f.flags.now - at, 12000);
     }
   });
@@ -1066,7 +1072,7 @@ for (const leg of ['RPI', 'IOC', 'foreign']) {
     f.flags.placing = o => {
       if (leg === 'IOC' && o.tif === 'RPI') return f.fill(o, '10');
       f.flags.notify({ user_id: '42', symbol: o.venue + '_FUTURE_KORU_USDT',
-        order_id: leg === 'foreign' ? '9999' : o.id, transaction_id: '88', qty: '2', price: o.price,
+        order_id: leg === 'foreign' ? '9999' : o.id, transaction_id: '88', qty: '2', price: o.price || '10.01',
         create_time: String(f.flags.now) }, true);
       f.fill(o, '0', true);
     };
@@ -1270,4 +1276,97 @@ for (const mode of ['maker', 'rpi'] as const) test(mode + ' 残腿补对冲须�
   const ordersAfterHedge = f.orders.length;
   await f.tick(60_000);
   assert.equal(f.orders.length, ordersAfterHedge, '挂单模式补齐残腿暂停后不应自动开启下一笔 RPI 挂单');
+});
+
+test('OKX 撤后逆向行情仍按保护限价拒单保留残腿，Binance 仅因深度或保证金不足停机并支持动态 maxMarket 分片市价对冲', async t => {
+  // 1. OKX contrast: adverse bid move still blocks IOC hedge and leaves residual in review
+  const okx = await fixture(t);
+  okx.flags.supportRpi = true;
+  await okx.start({ mode: 'rpi', short: 'OKX' });
+  let once = true;
+  okx.flags.onSleep = async () => {
+    if (!once) return;
+    once = false;
+    okx.flags.bid = '9.98';
+  };
+  okx.flags.onCancel = () => okx.fill(okx.maker(), '2');
+  const okxState = await okx.tick();
+  assert.equal(okxState.job!.status, 'review');
+  assert.equal(okx.orders.length, 1);
+  assert.deepEqual(okxState.owned, { GATE: '2', BINANCE: '0', OKX: '0' });
+
+  // 2. Binance dynamic maxMarket shrink: splits a single 10-share fill into two MARKET orders (6 + 4)
+  const split = await fixture(t);
+  split.flags.supportRpi = false;
+  split.flags.placing = o => { if (o.venue === 'GATE') split.fill(o, '10', true); };
+  split.flags.onShort = async q => ({ ...q, rule: { ...q.rule!, maxMarket: '6' } });
+  await split.start({ mode: 'maker', qty: '10', slice: '10' });
+  const splitDone = await split.tick();
+  assert.equal(splitDone.job!.status, 'completed');
+  assert.equal(splitDone.job!.done, '10');
+  assert.deepEqual(splitDone.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+  const hedges = split.orders.filter(o => o.venue === 'BINANCE');
+  assert.deepEqual(hedges.map(o => [o.orderType, o.tif, o.price, o.qty]), [
+    ['MARKET', 'IOC', '', '6'],
+    ['MARKET', 'IOC', '', '4'],
+  ]);
+  assert.notEqual(hedges[0].text, hedges[1].text);
+
+  // 2b. Binance dynamic maxMarket severe shrink hits maxSlices = 8 cap and stops to review with 2-share pendingHedge
+  const capped = await fixture(t);
+  capped.flags.supportRpi = false;
+  capped.flags.placing = o => { if (o.venue === 'GATE') capped.fill(o, '10', true); };
+  capped.flags.onShort = async q => ({ ...q, rule: { ...q.rule!, maxMarket: '1' } });
+  await capped.start({ mode: 'maker', qty: '10', slice: '10' });
+  const capReview = await capped.tick();
+  assert.equal(capReview.job!.status, 'review');
+  const capHedges = capped.orders.filter(o => o.venue === 'BINANCE');
+  assert.equal(capHedges.length, 8);
+  assert.equal(new Set(capHedges.map(o => o.text)).size, 8);
+  assert.ok(capHedges.every(o => o.orderType === 'MARKET' && o.tif === 'IOC' && o.price === '' && o.qty === '1'));
+  assert.deepEqual(capReview.owned, { GATE: '10', BINANCE: '-8', OKX: '0' });
+  assert.equal(capReview.job!.pendingHedge?.gateFilled, '2');
+
+  // 3. Binance post-fill depth exhaustion stops to review with pendingHedge (never sends blind MARKET into empty book)
+  const thin = await fixture(t);
+  thin.flags.supportRpi = false;
+  thin.flags.placing = o => { if (o.venue === 'GATE') thin.fill(o, '4', true); };
+  thin.flags.onShort = async q => ({ ...q, bids: [['9.98', '1']] });
+  await thin.start({ mode: 'maker', qty: '4', slice: '4' });
+  const thinReview = await thin.tick();
+  assert.equal(thinReview.job!.status, 'review');
+  assert.equal(thin.orders.length, 1);
+  assert.ok(thinReview.job!.pendingHedge);
+  assert.equal(thinReview.job!.pendingHedge!.gateFilled, '4');
+});
+
+test('跨版本兼容恢复：升级前遗留的 Binance LIMIT/IOC 未决对冲单重启后仍可按原单核实结清', async t => {
+  const f = await fixture(t);
+  f.flags.supportRpi = false;
+  f.flags.placing = o => { if (o.venue === 'GATE') f.fill(o, '2', true); };
+  f.flags.iocUnknown = true;
+  await f.start({ mode: 'maker', qty: '2', slice: '2' });
+  const stuck = await f.tick();
+  assert.ok(stuck.job!.ioc);
+  // Rewrite persisted ledger + order fixture to simulate a pre-upgrade LIMIT/IOC order on BINANCE
+  f.service.close();
+  const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+  const legacyPrice = '10.01';
+  try {
+    const raw = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload));
+    delete raw.job.ioc.orderType;
+    raw.job.ioc.price = legacyPrice;
+    db.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(raw));
+  } finally { db.close(); }
+  const bnOrder = f.orders.find(o => o.venue === 'BINANCE')!;
+  delete bnOrder.orderType;
+  bnOrder.price = legacyPrice;
+  bnOrder.average = legacyPrice;
+  f.flags.iocUnknown = false;
+  f.restart();
+  const recovered = await f.tick();
+  assert.equal(recovered.job!.status, 'completed');
+  assert.equal(recovered.job!.done, '2');
+  assert.equal(recovered.job!.ioc, null);
+  assert.deepEqual(recovered.owned, { GATE: '2', BINANCE: '-2', OKX: '0' });
 });

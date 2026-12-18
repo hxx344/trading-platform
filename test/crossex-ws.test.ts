@@ -45,7 +45,7 @@ async function exchange(t: TestContext) {
     login: 0, cancels: 0, writer: true, closing: false, lag: 0, missing: '', slow: false,
     badAck: '', noAck: '', throwAfter: '', restIoc: false, denied: '', delayedAck: 0,
     onMaker: (o: Row) => fill(o, o.qty), onIoc: (o: Row) => fill(o, o.qty), onCancel: (o: Row) => cancel(o),
-    asset: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false,
+    asset: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '',
   };
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
@@ -77,8 +77,9 @@ async function exchange(t: TestContext) {
     const v = o.exchange_type as Venue;
     const change = new D(filled).minus(o.executed_qty).times(o.side === 'BUY' ? 1 : -1);
     qty[v] = new D(qty[v]).plus(change).toFixed();
+    const fillPrice = o.price ?? (o.side === 'BUY' ? depth(v).asks[0][0] : depth(v).bids[0][0]);
     Object.assign(o, { state: filled === o.qty ? 'FILLED' : 'PARTIALLY_FILLED', executed_qty: filled,
-      executed_avg_price: o.price, update_time: String(at) });
+      executed_avg_price: fillPrice, update_time: String(at) });
     if (v === 'GATE') {
       if (flags.restIoc) privateWs.bufferedAmount = 1;
       firstFill = performance.now();
@@ -92,7 +93,7 @@ async function exchange(t: TestContext) {
     if (delayed) setTimeout(account, flags.lag);
     if (flags.skipPush !== o.time_in_force) push('order', o);
     else push('usertrades', { user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
-      transaction_id: o.order_id, price: o.price, qty: change.abs().toFixed(), create_time: o.update_time });
+      transaction_id: o.order_id, price: fillPrice, qty: change.abs().toFixed(), create_time: o.update_time });
     if (!delayed) account();
   }
   function cancel(o: Row) { o.state = 'CANCELLED'; o.update_time = String(Date.now()); push('order', o); }
@@ -148,8 +149,12 @@ async function exchange(t: TestContext) {
         ws.push(ack);
         return;
       }
+      const isMarket = payload.type === 'MARKET';
+      const validType = isMarket
+        ? payload.symbol === symbol('BINANCE') && payload.time_in_force === 'IOC' && !('price' in payload)
+        : payload.type === 'LIMIT' && typeof payload.price === 'string' && payload.price.length > 0;
       if (channel !== 'place_order' || typeof payload.reduce_only !== 'boolean' || payload.position_side !== 'NONE' ||
-          payload.type !== 'LIMIT') errors.push('wrong order');
+          !validType) errors.push('wrong order');
       dispatched.push(payload);
       if (hooks.reply) { hooks.beforeReject(payload); ws.push({ ...ack, ...hooks.reply }); return; }
       if (flags.denied === payload.time_in_force) {
@@ -183,7 +188,9 @@ async function exchange(t: TestContext) {
     if (path === 'rule/risk_limits') return json(venues.map(v => ({ symbol: symbol(v), tiers: [{
       tier: '1', min_risk_limit_value: '0', max_risk_limit_value: '999999', leverage_max: '25', maintenance_rate: '0.01', quick_cal_amount: '0',
     }] })));
-    if (path === 'rule/open_capacity') return json([]);
+    if (path === 'rule/open_capacity') return json(flags.capacity
+      ? [{ symbol: symbol('BINANCE'), position_side: 'SHORT', available_to_open_notional: flags.capacity }]
+      : []);
     if (path.endsWith('/contracts/KORU_USDT')) return json({ name: 'KORU_USDT', type: 'direct', status: 'trading',
       in_delisting: false, quanto_multiplier: '1', mark_price: '10' });
     if (path.endsWith('/order_book')) return json({ ...depth('GATE'), update: now / 1000 });
@@ -269,11 +276,13 @@ for (const mode of ['maker', 'rpi'] as const) for (const short of ['BINANCE', 'O
       assert.deepEqual(s.owned, f.qty);
     }
     const tif = mode === 'maker' ? 'POC' : 'RPI';
-    assert.deepEqual(f.orders.map(o => [o.time_in_force, o.side, o.reduce_only, o.exchange_type]), [
-      [tif, 'BUY', 'false', 'GATE'], ['IOC', 'SELL', 'false', short],
-      [tif, 'BUY', 'false', 'GATE'], ['IOC', 'SELL', 'false', short],
-      [tif, 'SELL', 'true', 'GATE'], ['IOC', 'BUY', 'true', short],
+    const hedgeType = short === 'BINANCE' ? 'MARKET' : 'LIMIT';
+    assert.deepEqual(f.orders.map(o => [o.type, o.time_in_force, o.side, o.reduce_only, o.exchange_type]), [
+      ['LIMIT', tif, 'BUY', 'false', 'GATE'], [hedgeType, 'IOC', 'SELL', 'false', short],
+      ['LIMIT', tif, 'BUY', 'false', 'GATE'], [hedgeType, 'IOC', 'SELL', 'false', short],
+      ['LIMIT', tif, 'SELL', 'true', 'GATE'], [hedgeType, 'IOC', 'BUY', 'true', short],
     ]);
+    assert.equal('price' in f.dispatched[1], short !== 'BINANCE');
     assert.equal(f.dispatched.length, 6);
     assert.deepEqual(f.reads, [[], [], []]);
     assert.deepEqual(f.rest.filter(p => p.includes('orders/') || p.startsWith('POST')), []);
@@ -692,7 +701,7 @@ for (const kind of ['spent-depth', 'wrong-tif', 'zero-cancel', 'large-trade', 'l
       setImmediate(() => {
         if (kind === 'wrong-tif') f.push('order', { ...ioc, time_in_force: 'FOK', reduce_only: 'true' });
         if (kind === 'zero-cancel') f.push('order', { ...ioc, state: 'CANCELLED', executed_qty: '0', executed_avg_price: '0' });
-        if (kind === 'large-trade') f.push('usertrades', { ...ioc, qty: '60', transaction_id: '123', create_time: ioc.update_time });
+        if (kind === 'large-trade') f.push('usertrades', { ...ioc, price: ioc.price ?? ioc.executed_avg_price, qty: '60', transaction_id: '123', create_time: ioc.update_time });
         if (kind === 'late-duplicate') f.push('order', ioc);
         f.fill(f.orders[0], '10');
       });
@@ -775,7 +784,7 @@ for (const changed of [true, false]) test(`settled IOC remembers trades that arr
   f.flags.onIoc = o => {
     if (o.qty !== '6') { f.fill(o, o.qty); return; }
     const at = Date.now();
-    const trade = { user_id: uid, symbol: o.symbol, order_id: o.order_id, side: o.side, qty: '6', price: o.price,
+    const trade = { user_id: uid, symbol: o.symbol, order_id: o.order_id, side: o.side, qty: '6', price: o.price ?? '10.01',
       transaction_id: '990', create_time: String(at) };
     f.push('usertrades', trade);
     f.fill(o, o.qty, at);
@@ -966,3 +975,81 @@ for (const frame of ['contradictory', 'stale-position', 'stale-asset', 'zero-lim
     }
   });
 }
+
+test('CrossEx WS Binance MARKET hedge completes through adverse slippage while OKX LIMIT/IOC still blocks', async t => {
+  for (const short of ['BINANCE', 'OKX'] as const) {
+    const f = await exchange(t);
+    f.flags.onMaker = o => {
+      const at = Date.now();
+      f.prices.push({
+        event: 'update', channel: short === 'OKX' ? 'order_book_5' : 'order_book_20',
+        result: { s: symbol(short), ts: at, b: [['9.90', '100']], a: [['9.91', '100']] },
+      });
+      f.fill(o, o.qty, at);
+    };
+    await f.start({ mode: 'rpi', short, slippageBps: '5', spreadBps: '1' });
+    const s = await f.tick();
+    if (short === 'BINANCE') {
+      assert.equal(s.job?.status, 'completed', s.job?.message);
+      assert.equal(f.dispatched.length, 2);
+      assert.equal(f.dispatched[1].type, 'MARKET');
+      assert.equal('price' in f.dispatched[1], false);
+      assert.equal(f.dispatched[1].time_in_force, 'IOC');
+      assert.deepEqual(f.reads, [[]]);
+      assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    } else {
+      assert.equal(s.job?.status, 'review', s.job?.message);
+      assert.equal(f.dispatched.length, 1);
+      assert.equal(s.job?.pendingHedge?.gateFilled, '10');
+    }
+  }
+});
+
+for (const echo of ['zero', 'avg', 'bogus'] as const) {
+  test(`CrossEx WS Binance MARKET order push price echo=${echo}`, async t => {
+    const f = await exchange(t);
+    f.flags.onIoc = o => {
+      const at = Date.now();
+      f.qty.BINANCE = new D(f.qty.BINANCE).minus(o.qty).toFixed();
+      Object.assign(o, {
+        state: 'FILLED', executed_qty: o.qty, executed_avg_price: '9.90', update_time: String(at),
+        price: echo === 'zero' ? '0' : echo === 'avg' ? '9.90' : '9.50',
+      });
+      f.push('order', o);
+      f.push('position', f.position('BINANCE'));
+      f.push('asset', f.asset());
+    };
+    await f.start({ mode: 'maker', short: 'BINANCE' });
+    const s = await f.tick();
+    if (echo === 'bogus') {
+      assert.equal(s.job?.status, 'review', s.job?.message);
+      assert.equal(f.ledger().iocEvidence?.pendingConflict, true);
+    } else {
+      assert.equal(s.job?.status, 'completed', s.job?.message);
+      assert.deepEqual(f.reads, [[]]);
+      assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    }
+  });
+}
+
+test('CrossEx WS Binance MARKET hedge enforces cumulative batch open capacity across increments', async t => {
+  const f = await exchange(t);
+  f.flags.capacity = '105';
+  f.flags.onMaker = o => f.fill(o, '6');
+  f.flags.onIoc = ioc => {
+    const at = Date.now();
+    f.qty.BINANCE = new D(f.qty.BINANCE).minus(ioc.qty).toFixed();
+    Object.assign(ioc, { state: 'FILLED', executed_qty: ioc.qty, executed_avg_price: '11', update_time: String(at) });
+    f.push('order', ioc);
+    f.push('position', f.position('BINANCE'));
+    f.push('asset', f.asset());
+    if (ioc.qty === '6') setImmediate(() => f.fill(f.orders[0], '10'));
+  };
+  await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'review', s.job?.message);
+  assert.match(s.job!.message, /开仓容量不足/);
+  assert.deepEqual(f.orders.map(o => [o.type, o.qty]), [['LIMIT', '10'], ['MARKET', '6']]);
+  assert.equal(s.job?.done, '6');
+  assert.equal(s.job?.pendingHedge?.gateFilled, '4');
+});

@@ -73,7 +73,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         },
         async history() {
           flags.historyReads++;
-          return { orders, trades: orders.filter(o => o.filled !== '0').map(o => ({ ...o, qty: o.filled })) };
+          return { orders, trades: orders.filter(o => o.filled !== '0').map(o => ({ ...o, qty: o.filled, price: o.average ?? o.price })) };
         },
         async setLeverage(venue, next) {
           guard();
@@ -86,8 +86,9 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
           const id = String(orders.length + 1);
           const filled = flags.skipHedge && intent.venue !== 'GATE' ? '0' :
             intent.tif === 'IOC' && flags.iocFill ? flags.iocFill : intent.qty;
+          const execPrice = intent.price || (intent.side === 'SELL' ? '10.01' : '10.02');
           positions[intent.venue] = String(Number(positions[intent.venue]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
-          orders.push({ ...intent, id, filled, average: filled === '0' ? null : intent.price, at: Date.now(),
+          orders.push({ ...intent, id, filled, average: filled === '0' ? null : execPrice, at: Date.now(),
             status: filled !== intent.qty ? 'CANCELLED' : 'FILLED', terminal: true });
           return id;
         },
@@ -226,7 +227,7 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
   const click = name => button(name).click();
   const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   const preview = page.locator('.cx-preview'), progress = page.locator('.cx-progress');
-  const dialog = page.getByRole('dialog'), maker = '普通 Maker 挂单 + IOC 对冲';
+  const dialog = page.getByRole('dialog'), maker = '普通 Maker 挂单 + 市价 对冲';
   await page.goto(site.origin + '/#/crossex');
   await click('按股数');
   await page.getByLabel('每腿总股数').fill('5');
@@ -237,9 +238,23 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
   await click(maker);
   assert.equal(await preview.count(), 0);
   await page.getByText(/普通限价只挂单（POC），无需 RPI 权限/).waitFor();
+  await page.locator('.cx-ticket').getByText(/Binance 市价对冲（末档参考/).waitFor();
   await click('预览实盘开仓');
-  await preview.getByText(/普通 Maker 挂单价.*Binance IOC 保护价/).waitFor();
-  await click('RPI 挂单 + IOC 对冲');
+  await preview.getByText(/普通 Maker 挂单价.*Binance 市价立即对冲（当前吃单末档 .*无保护限价）/).waitFor();
+  // Switching Binance <-> OKX clears active preview and updates mode label (+ 市价 <-> + IOC)
+  await click('OKX');
+  assert.equal(await preview.count(), 0);
+  assert.equal(await button('普通 Maker 挂单 + IOC 对冲').getAttribute('aria-pressed'), 'true');
+  await click('Binance');
+  assert.equal(await button(maker).getAttribute('aria-pressed'), 'true');
+  // slice > maxMarket (40000) shows error and blocks preview
+  await page.getByLabel('每腿总股数').fill('50000');
+  await page.getByLabel('每批上限').fill('50000');
+  await page.locator('.cx-ticket').getByText('单笔超过市价单上限，请调低每批股数').waitFor();
+  assert.ok(await button('预览实盘开仓').isDisabled());
+  await page.getByLabel('每腿总股数').fill('5');
+  await page.getByLabel('每批上限').fill('3');
+  await click('RPI 挂单 + 市价 对冲');
   assert.equal(await preview.count(), 0);
   assert.ok(await button('预览实盘开仓').isDisabled());
   await click(maker);
@@ -250,25 +265,27 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
     }
     assert.equal(await button(maker).getAttribute('aria-pressed'), 'true');
     await click(closing ? '预览实盘平仓' : '预览实盘开仓');
-    await preview.getByText(/普通 Maker 挂单价.*Binance IOC 保护价/).waitFor();
+    await preview.getByText(/普通 Maker 挂单价.*Binance 市价立即对冲（当前吃单末档 .*无保护限价）/).waitFor();
     assert.match(await preview.innerText(), /每批最多 3 股，间隔 1 秒/);
+    assert.match(await preview.innerText(), /Binance 市价对冲无保护限价/);
     if (!closing) {
       await layout(page, '1280-maker');
       await page.setViewportSize(mobile);
       await layout(page, '390-maker');
     }
     await click('确认实盘计划');
-    assert.match(await dialog.innerText(), /Gate 普通 Maker 挂单，Binance.*限价 IOC 对冲/);
+    assert.match(await dialog.innerText(), /Gate 普通 Maker 挂单，Binance 按实际成交增量立即用市价单对冲（无保护限价）/);
     if (closing) assert.match(await dialog.innerText(), /只减平仓.*卖出 Gate，买入 Binance/);
     await click('确认发送实盘委托');
     await progress.getByText('执行中', { exact: true }).waitFor();
-    assert.match(await progress.locator('h2').innerText(), /Gate \/ Binance · 普通 Maker \+ IOC/);
+    assert.match(await progress.locator('h2').innerText(), /Gate \/ Binance · 普通 Maker \+ 市价/);
+    assert.match(await progress.innerText(), /挂单前滑点 10 bp/);
     await service.tick();
     await refresh();
     await progress.getByText(/已配对 3 \/ 5 股/).waitFor();
     if (!closing) {
       await click('暂停');
-      assert.match(await dialog.innerText(), /撤销 Gate 普通 Maker 余单/);
+      assert.match(await dialog.innerText(), /撤销 Gate 普通 Maker 余单.*触发市价对冲/);
       await click('确认暂停');
       await click('继续执行');
       assert.match(await dialog.innerText(), /每腿剩余 2 股.*[\s\S]*Gate 普通 Maker 挂单，Binance/);
@@ -280,17 +297,54 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
     await service.tick();
     await refresh();
     await progress.getByText('已完成', { exact: true }).waitFor();
-    assert.deepEqual(orders.slice(-4).map(o => [o.venue, o.side, o.tif, o.qty, o.reduceOnly]), ['3', '2'].flatMap(qty => [
-      ['GATE', closing ? 'SELL' : 'BUY', 'POC', qty, closing], ['BINANCE', closing ? 'BUY' : 'SELL', 'IOC', qty, closing],
+    assert.deepEqual(orders.slice(-4).map(o => [o.venue, o.side, o.orderType ?? 'LIMIT', o.tif, o.price === '', o.qty, o.reduceOnly]), ['3', '2'].flatMap(qty => [
+      ['GATE', closing ? 'SELL' : 'BUY', 'LIMIT', 'POC', false, qty, closing],
+      ['BINANCE', closing ? 'BUY' : 'SELL', 'MARKET', 'IOC', true, qty, closing],
     ]));
   }
   assert.deepEqual(positions, { GATE: '0', BINANCE: '0', OKX: '0' });
   await page.locator('.cx-history > summary').click();
+  await click('近期委托');
+  const orderText = await page.locator('.cx-history').innerText();
+  assert.match(orderText, /委托价 \/ 均价/);
+  assert.match(orderText, /卖 · 市价/);
+  assert.match(orderText, /市价 \/ 10\.01/);
+  assert.doesNotMatch(orderText, /保护价 0/);
   await click('近期成交');
-  const pairs = page.locator('.cx-pairs tbody tr').filter({ hasText: '普通 Maker + IOC' });
+  const pairs = page.locator('.cx-pairs tbody tr').filter({ hasText: '普通 Maker + 市价' });
   await pairs.nth(3).waitFor();
   assert.equal(await pairs.count(), 4);
   await layout(page, '390-maker-history');
+
+  // Verify Binance in-flight MARKET hedge progress renders 市价单（无保护限价） and never 保护价 0,
+  // legacy LIMIT/IOC pair keeps + IOC label, and pure delayed FOK repair renders + FOK 补对冲
+  const legacyBatch = '99999999-1111-2222-3333-444444444444';
+  const fokOnlyBatch = '88888888-1111-2222-3333-444444444444';
+  const legacyOrders = [
+    { id: '901', venue: 'GATE', side: 'BUY', tif: 'POC', text: 'koru-m-' + legacyBatch, qty: '2', filled: '2', price: '10', average: '10', reduceOnly: false, status: 'FILLED', terminal: true, at: Date.now() - 5000 },
+    { id: '902', venue: 'BINANCE', side: 'SELL', tif: 'IOC', text: 'koru-i-' + legacyBatch + '-0000000000000001', qty: '2', filled: '2', price: '10.02', average: '10.02', reduceOnly: false, status: 'FILLED', terminal: true, at: Date.now() - 4900 },
+    { id: '903', venue: 'GATE', side: 'BUY', tif: 'POC', text: 'koru-m-' + fokOnlyBatch, qty: '2', filled: '2', price: '10', average: '10', reduceOnly: false, status: 'FILLED', terminal: true, at: Date.now() - 4000 },
+    { id: '904', venue: 'BINANCE', side: 'SELL', tif: 'FOK', text: 'koru-h-' + fokOnlyBatch + '-0000000000000001', qty: '2', filled: '2', price: '10.02', average: '10.02', reduceOnly: false, status: 'FILLED', terminal: true, at: Date.now() - 3900 },
+  ];
+  await page.route('**/api/crossex/state?*', async route => {
+    const body = await (await route.fetch()).json();
+    await route.fulfill({ json: {
+      ...body, pendingId: '5', pendingFill: '1.5', iocId: '6', iocFill: '0', iocPositive: true,
+      orders: [...body.orders, ...legacyOrders],
+      job: { ...body.job, status: 'review', message: '市价对冲待核', done: '0', batches: 0,
+        pending: orders[0], makerFilled: '1.5', ioc: { ...orders[1], qty: '1.5', price: '', orderType: 'MARKET', tif: 'IOC' } },
+    } });
+  });
+  await refresh();
+  await progress.getByText(/Binance 市价 卖 1\.5 股，市价单（无保护限价）/).waitFor();
+  const progressText = await progress.innerText();
+  assert.doesNotMatch(progressText, /保护价/);
+  assert.equal(await page.locator('.cx-pairs tbody tr').filter({ hasText: '普通 Maker + 市价' }).count(), 4);
+  assert.equal(await page.locator('.cx-pairs tbody tr').filter({ hasText: '普通 Maker + IOC' }).count(), 1);
+  assert.equal(await page.locator('.cx-pairs tbody tr').filter({ hasText: '普通 Maker + FOK 补对冲' }).count(), 1);
+  await layout(page, '390-maker-pending');
+  await page.setViewportSize(viewport);
+  await layout(page, '1280-maker-pending');
 });
 
 test('CrossEx 普通 Maker 部成后手工授权补对冲，待补目标与 Gate 已成量分开，历史标注实际 FOK', async t => {
@@ -317,12 +371,14 @@ test('CrossEx 普通 Maker 部成后手工授权补对冲，待补目标与 Gate
   assert.match(await progress.innerText(), /本轮目标 6 股.*本轮已补 0 股，当前待补 6 股/);
   assert.doesNotMatch(await progress.innerText(), /Gate 已成 6 股/);
   await service.tick();
-  assert.deepEqual(orders.map(o => [o.tif, o.filled]), [['POC', '10'], ['IOC', '4'], ['FOK', '6']]);
+  assert.deepEqual(orders.map(o => [o.orderType ?? 'LIMIT', o.tif, o.filled]), [
+    ['LIMIT', 'POC', '10'], ['MARKET', 'IOC', '4'], ['LIMIT', 'FOK', '6'],
+  ]);
   await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   await progress.getByText('已完成', { exact: true }).waitFor();
   await page.locator('.cx-history > summary').click();
   await click('近期成交');
-  await page.locator('.cx-pairs').getByText('普通 Maker + IOC · 含 FOK 补对冲').waitFor();
+  await page.locator('.cx-pairs').getByText('普通 Maker + 市价 · 含 FOK 补对冲').waitFor();
   await layout(page, '390-maker-repair');
 });
 
@@ -355,11 +411,12 @@ test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平�
   await click('单次');
   await click('预览实盘开仓');
   await preview.getByText(/双腿限价 FOK/).waitFor();
-  await click('RPI 挂单 + IOC 对冲');
+  await click('RPI 挂单 + 市价 对冲');
   assert.equal(await preview.count(), 0);
   assert.ok(await button('预览实盘开仓').isDisabled());
   flags.supportRpi = true;
   await click('OKX');
+  assert.equal(await button('RPI 挂单 + IOC 对冲').getAttribute('aria-pressed'), 'true');
   await page.locator('.cx-ticket').getByText(/OKX IOC 保护价/).waitFor();
   await page.route('**/api/crossex/preview', async route => {
     const body = await (await route.fetch()).json();

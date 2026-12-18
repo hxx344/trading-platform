@@ -73,6 +73,10 @@ export interface CrossExLocalSnapshot {
   readonly pendingPositive: boolean;
   readonly pendingConflict: boolean;
   readonly pendingTrades: readonly string[];
+  readonly iocId?: string | null;
+  readonly iocFill?: string | null;
+  readonly iocPositive?: boolean;
+  readonly iocConflict?: boolean;
   readonly owned: State['owned'];
   readonly job: State['job'];
   readonly notice: string | null;
@@ -959,6 +963,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       pendingPositive: evidence.pendingPositive,
       pendingConflict: evidence.pendingConflict,
       pendingTrades: Object.keys(evidence.pendingTrades),
+      iocId: book.iocEvidence?.pendingId ?? null,
+      iocFill: book.iocEvidence?.pendingFill ?? null,
+      iocPositive: Boolean(book.iocEvidence?.pendingPositive),
+      iocConflict: Boolean(book.iocEvidence?.pendingConflict),
       owned: s.owned,
       job: s.job,
       notice: isBlocked ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,

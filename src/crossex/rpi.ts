@@ -6,9 +6,9 @@ import { D, matched, requireCurrent, requireOwned } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { makerState } from './maker-state.ts';
 import type { Quote } from './market.ts';
-import { checkHedge, freshHedgeQuote, hedgeSize, makerHedgeLimit, trackMaker, type Pricing } from './pricing.ts';
+import { checkHedge, checkMarketHedge, freshHedgeQuote, hedgeSize, makerHedgeLimit, marketHedgeSize, trackMaker, type Pricing } from './pricing.ts';
 import {
-  iocBatch, isMakerMode, isMakerTif, makerBatch, MAKER_DUST_MS, MAKER_MODES, MAKER_TTL_MS,
+  iocBatch, isMakerMode, isMakerTif, isMarketOrder, makerBatch, MAKER_DUST_MS, MAKER_MODES, MAKER_TTL_MS, usesMarketHedge,
   type Account, type Intent, type Job, type Order,
 } from './types.ts';
 
@@ -18,17 +18,22 @@ export function matchesMaker(job: Job, intent: Intent) {
   return isMakerMode(mode) && intent.venue === 'GATE' && makerBatch(intent.text, intent.tif)?.mode === mode &&
     intent.reduceOnly === (action === 'close') && intent.side === (action === 'close' ? 'SELL' : 'BUY');
 }
-function requireIntent(job: Job, slot: Slot, intent: Intent) {
+function requireIntent(job: Job, slot: Slot, intent: Intent, sending = false) {
   if (slot === 'pending') {
     if (!matchesMaker(job, intent)) throw conflict('挂单与计划模式或方向不符');
     return;
   }
   // Once the maker is terminal its last report replaces the live intent.
   const gate = job.pending ?? job.lastOrders.find(o => o.venue === 'GATE');
-  if (!gate || !matchesMaker(job, gate) || intent.tif !== 'IOC' || intent.venue !== job.plan.short ||
+  const market = isMarketOrder(intent);
+  const expectedMarket = usesMarketHedge(job.plan);
+  const typeOk = expectedMarket
+    ? (sending ? market : market || intent.orderType === undefined)
+    : !market;
+  if (!gate || !matchesMaker(job, gate) || !typeOk || intent.tif !== 'IOC' || intent.venue !== job.plan.short ||
       intent.side === gate.side || intent.reduceOnly !== gate.reduceOnly ||
       iocBatch(intent.text) !== makerBatch(gate.text, gate.tif)!.id) {
-    throw conflict('IOC 与原挂单批次或方向不符');
+    throw conflict(market ? '市价对冲与原挂单批次或方向不符' : 'IOC 与原挂单批次或方向不符');
   }
 }
 
@@ -53,7 +58,7 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void) 
   guard();
   book.update(s => {
     const job = s.job!;
-    requireIntent(job, slot, intent);
+    requireIntent(job, slot, intent, true);
     job.updatedAt = now();
     if (slot === 'pending') {
       if (s.inBatch || job.pending || job.ioc) throw conflict('上批尚未核清');
@@ -65,7 +70,7 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void) 
     } else {
       if (!s.inBatch || job.ioc || gap(s).lt(intent.qty)) throw conflict('对冲数量或原号已变化');
       s.iocEvidence = emptyEvidence();
-      job.message = '核对 ' + intent.venue + ' IOC 对冲';
+      job.message = '核对 ' + intent.venue + (isMarketOrder(intent) ? ' 市价对冲' : ' IOC 对冲');
     }
     job[slot] = intent;
   });
@@ -115,7 +120,7 @@ function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order) {
       if (order.terminal && new D(order.filled).gt(0)) job.batches++;
     } else {
       job.done = new D(job.done).plus(delta).toFixed();
-      job.message = 'IOC 已核实，继续核对 Gate 成交';
+      job.message = (isMarketOrder(order) ? '市价对冲' : 'IOC') + ' 已核实，继续核对 Gate 成交';
     }
     if (order.terminal) {
       job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
@@ -239,7 +244,10 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
       if (last.terminal) return last;
     }
   }
-  throw conflict(slot === 'pending' ? 'Gate 撤单终态未确认，请立即到 CrossEx 核对余单' : 'IOC 终态未确认，未再次对冲');
+  const marketHedge = slot === 'ioc' && isMarketOrder(rt.book.state.job?.ioc);
+  throw conflict(slot === 'pending'
+    ? 'Gate 撤单终态未确认，请立即到 CrossEx 核对余单'
+    : marketHedge ? '市价对冲终态未确认，未再次对冲' : 'IOC 终态未确认，未再次对冲');
 }
 
 // Re-entry after restart, manual reconcile or a failed batch. Never submit a new order.
@@ -296,6 +304,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
   const job = book.state.job!, { plan } = job, closing = plan.action === 'close';
   if (!isMakerMode(plan.mode)) throw conflict('挂单模式无效');
   const { tif, prefix, label } = MAKER_MODES[plan.mode];
+  const marketHedge = usesMarketHedge(plan);
   const api = rt.client();
   if ((!link && !api.subscribe) || !api.cancel) throw conflict('当前连接缺少挂单所需的私有推送或撤单能力');
   const batch = randomUUID();
@@ -303,7 +312,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
     venue: 'GATE', tif, text: prefix + batch, qty: price.next, price: price.gateLimit!,
     reduceOnly: closing, side: closing ? 'SELL' : 'BUY',
   };
-  const limit = price.shortLimit!;
+  const limit = price.shortLimit;
   let previous = book.state.owned;
   let disconnected = false, withdrawing = false, closed = false, draining = false;
   let verified: Order | undefined, cancellation: Promise<void> | undefined;
@@ -439,97 +448,117 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
   }
 
   async function hedge() {
-    const delta = gap(book.state);
-    if (delta.isZero()) {
-      if (!needsLookup()) { exposedAt = undefined; prefetched = undefined; }
-      return;
-    }
-    if (delta.lt(0) || delta.gt(maker.qty) || book.state.job?.ioc) throw conflict('对冲进度异常，未追加委托');
-    exposedAt ??= now();
-    const early = prefetched;
-    prefetched = undefined;
-    // The hint can only qualify a quote. The signed quantity always comes from
-    // the verified ledger gap, never from adding trades to a cumulative fill.
-    const confirmed = book.state.job!.makerFilled!;
-    const usable = early && (early.tradeQty
-      ? new D(confirmed).minus(early.filled).eq(early.tradeQty)
-      : early.filled === confirmed) && now() >= early.at && now() - early.at < MAKER_DUST_MS;
-    async function getQuote() {
-      if (!early || !usable) return readShort();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const expiry = new Promise<null>(resolve => {
-          timer = setTimeout(() => resolve(null), early.at + MAKER_DUST_MS - now());
-        });
-        return await Promise.race([early.quote, expiry]);
-      } finally { clearTimeout(timer); }
-    }
-    const ready = link?.prices.hedge(plan);
-    const readAccount = () => readPositions(observeAccount);
-    const account = fast ? fast.waitAccount(more).then(snapshot => snapshot || more() ? undefined : readAccount()) : readAccount();
-    const [quote, checked] = await Promise.all([ready ?? getQuote(), account]);
-    // An unseen trade ID prompts rechecking, but may already be included in
-    // this report. Only a higher bound can defer a verified, position-matched IOC.
-    if (more()) return;
-    let q = link?.prices.hedge(plan) ?? (ready || !quote || (usable && (now() < early.at || now() - early.at >= MAKER_DUST_MS ||
-      quote.at < early.at || !freshHedgeQuote(quote, plan, now())))
-      ? await readShort() : quote);
-    if (more()) return;
-    const verifiedAccount = checked ? (checked.version === fast?.revision ? checked.a : undefined) : fast?.account();
-    const latest = verifiedAccount ? { a: verifiedAccount, version: fast?.revision } : await readAccount();
-    const a = fast?.restrict(latest.a) ?? latest.a;
-    if (more()) return;
-    q = link?.prices.hedge(plan) ?? q;
-    const origin = q;
-    // An IOC may already have consumed the best levels in this frame.
-    // A later increment cannot spend the same displayed shares twice.
-    if (link && q.at <= usedAt && usedDepth.gt(0)) {
-      let left = usedDepth;
-      const side = closing ? 'asks' : 'bids';
-      const levels: Quote['bids'] = [];
-      for (const [px, size] of q[side]) {
-        const consumed = D.min(left, size);
-        left = left.minus(consumed);
-        if (consumed.lt(size)) levels.push([px, new D(size).minus(consumed).toFixed()]);
+    const maxSlices = marketHedge ? 8 : 1;
+    for (let slice = 0; slice < maxSlices; slice++) {
+      const delta = gap(book.state);
+      if (delta.isZero()) {
+        if (!needsLookup()) { exposedAt = undefined; prefetched = undefined; }
+        return;
       }
-      if (!levels.length) throw conflict('上笔 IOC 已用尽该帧深度，请核对残腿');
-      q = { ...q, [side]: levels, [closing ? 'ask' : 'bid']: levels[0][0] };
-    } else usedDepth = new D(0);
-    const bound = makerHedgeLimit(q, plan, maker.price, limit);
-    if (q.capacityAt > capacityUpdated) capacityUsed = new D(0);
-    const qty = hedgeSize(q, plan, delta.toFixed(), bound);
-    if (qty === '0') return;
-    const guardHedge = () => {
-      fast?.guard();
-      if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
-      link?.prices.guard(origin);
-      requireOwned(book.state, a, now());
-      if (rt.stopping() || book.state.job?.id !== job.id || book.evidence.pendingConflict || book.evidence.pendingReads ||
-          now() < exposedAt! || now() - exposedAt! >= 10_000 || !gap(book.state).eq(delta)) {
-        throw conflict('即时对冲窗口或委托证据已失效');
+      if (delta.lt(0) || delta.gt(maker.qty) || book.state.job?.ioc) throw conflict('对冲进度异常，未追加委托');
+      exposedAt ??= now();
+      const early = slice === 0 ? prefetched : undefined;
+      if (slice === 0) prefetched = undefined;
+      // The hint can only qualify a quote. The signed quantity always comes from
+      // the verified ledger gap, never from adding trades to a cumulative fill.
+      const confirmed = book.state.job!.makerFilled!;
+      const usable = early && (early.tradeQty
+        ? new D(confirmed).minus(early.filled).eq(early.tradeQty)
+        : early.filled === confirmed) && now() >= early.at && now() - early.at < MAKER_DUST_MS;
+      async function getQuote() {
+        if (!early || !usable) return readShort();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const expiry = new Promise<null>(resolve => {
+            timer = setTimeout(() => resolve(null), early.at + MAKER_DUST_MS - now());
+          });
+          return await Promise.race([early.quote, expiry]);
+        } finally { clearTimeout(timer); }
       }
-      const errors = checkHedge(q, plan, now(), qty, bound, a);
-      if (errors.length) throw conflict(errors[0]);
-      if (!closing && link && q.capacity !== null && capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, bound))).gt(q.capacity)) {
-        throw conflict('空腿本批可用开仓容量不足');
+      const ready = link?.prices.hedge(plan);
+      const readAccount = () => readPositions(observeAccount);
+      const account = fast ? fast.waitAccount(more).then(snapshot => snapshot || more() ? undefined : readAccount()) : readAccount();
+      const [quote, checked] = await Promise.all([ready ?? getQuote(), account]);
+      // An unseen trade ID prompts rechecking, but may already be included in
+      // this report. Only a higher bound can defer a verified, position-matched hedge.
+      if (more()) return;
+      let q = link?.prices.hedge(plan) ?? (ready || !quote || (usable && (now() < early.at || now() - early.at >= MAKER_DUST_MS ||
+        quote.at < early.at || !freshHedgeQuote(quote, plan, now())))
+        ? await readShort() : quote);
+      if (more()) return;
+      const verifiedAccount = checked ? (checked.version === fast?.revision ? checked.a : undefined) : fast?.account();
+      const latest = verifiedAccount ? { a: verifiedAccount, version: fast?.revision } : await readAccount();
+      const a = fast?.restrict(latest.a) ?? latest.a;
+      if (more()) return;
+      q = link?.prices.hedge(plan) ?? q;
+      const origin = q;
+      // A prior hedge may already have consumed the best levels in this frame.
+      // A later increment or split slice cannot spend the same displayed shares twice.
+      if (link && q.at <= usedAt && usedDepth.gt(0)) {
+        let left = usedDepth;
+        const side = closing ? 'asks' : 'bids';
+        const levels: Quote['bids'] = [];
+        for (const [px, size] of q[side]) {
+          const consumed = D.min(left, size);
+          left = left.minus(consumed);
+          if (consumed.lt(size)) levels.push([px, new D(size).minus(consumed).toFixed()]);
+        }
+        if (!levels.length) throw conflict((marketHedge ? '上笔市价对冲' : '上笔 IOC') + '已用尽该帧深度，请核对残腿');
+        q = { ...q, [side]: levels, [closing ? 'ask' : 'bid']: levels[0][0] };
+      } else usedDepth = new D(0);
+      const bound = marketHedge ? null : makerHedgeLimit(q, plan, maker.price, limit!);
+      if (q.capacityAt > capacityUpdated) capacityUsed = new D(0);
+      const qty = marketHedge ? marketHedgeSize(q, plan, delta.toFixed()) : hedgeSize(q, plan, delta.toFixed(), bound!);
+      if (qty === '0') return;
+      const capPrice = marketHedge ? q.bid! : bound!;
+      const guardHedge = () => {
+        fast?.guard();
+        if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
+        link?.prices.guard(origin);
+        requireOwned(book.state, a, now());
+        if (rt.stopping() || book.state.job?.id !== job.id || book.evidence.pendingConflict || book.evidence.pendingReads ||
+            now() < exposedAt! || now() - exposedAt! >= 10_000 || !gap(book.state).eq(delta)) {
+          throw conflict('即时对冲窗口或委托证据已失效');
+        }
+        const errors = marketHedge
+          ? checkMarketHedge(q, plan, now(), qty, a)
+          : checkHedge(q, plan, now(), qty, bound!, a);
+        if (errors.length) throw conflict(errors[0]);
+        if (!closing && link && q.capacity !== null && capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice))).gt(q.capacity)) {
+          throw conflict('空腿本批可用开仓容量不足');
+        }
+      };
+      previous = book.state.owned;
+      const hedgeIntent: Intent = marketHedge
+        ? {
+          venue: plan.short, orderType: 'MARKET', tif: 'IOC',
+          text: 'koru-i-' + batch + '-' + randomBytes(8).toString('hex'),
+          price: '', qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
+        }
+        : {
+          venue: plan.short, tif: 'IOC',
+          text: 'koru-i-' + batch + '-' + randomBytes(8).toString('hex'),
+          price: bound!, qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
+        };
+      const ack = await send(rt, 'ioc', hedgeIntent, guardHedge);
+      const confirmedIoc = ack && fast ? await fast.waitReport('ioc', 65) : undefined;
+      const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc);
+      fast?.credit(result);
+      if (!new D(result.filled).eq(qty)) {
+        throw conflict((marketHedge ? '市价对冲' : 'IOC') + ' 未足额成交，已停止追单，请核对残腿');
       }
-    };
-    previous = book.state.owned;
-    const ack = await send(rt, 'ioc', {
-      venue: plan.short, tif: 'IOC', text: 'koru-i-' + batch + '-' + randomBytes(8).toString('hex'),
-      price: bound, qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
-    }, guardHedge);
-    const confirmedIoc = ack && fast ? await fast.waitReport('ioc', 65) : undefined;
-    const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc);
-    fast?.credit(result);
-    if (!new D(result.filled).eq(qty)) throw conflict('IOC 未足额成交，已停止追单，请核对残腿');
-    usedDepth = usedDepth.plus(qty);
-    usedAt = Math.max(q.at, result.at, usedAt);
-    if (!closing) {
-      capacityUsed = capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, bound, result.average ?? bound)));
-      capacityUpdated = now();
+      usedDepth = usedDepth.plus(qty);
+      usedAt = Math.max(q.at, result.at, usedAt);
+      if (!closing) {
+        capacityUsed = capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice, result.average ?? capPrice)));
+        capacityUpdated = now();
+      }
+      if (gap(book.state).isZero()) {
+        if (!needsLookup()) exposedAt = undefined;
+        return;
+      }
+      if (rt.stopping() || more()) return;
     }
-    if (gap(book.state).isZero() && !more()) exposedAt = undefined;
   }
 
   try {

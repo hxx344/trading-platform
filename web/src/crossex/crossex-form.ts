@@ -1,5 +1,5 @@
-import type { Account, BalanceStrategy, Job, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
-import { isFokMode, isJobFok, isMakerMode, MAKER_MODES } from '../../../src/crossex/types.ts';
+import type { Account, BalanceStrategy, Job, OrderType, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import { isFokMode, isJobFok, isMakerMode, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary } from '../../../src/crossex/history.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type PricingBase } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -59,6 +59,11 @@ for (const message of [
   '超出合约名义额或风险档位上限，委托已拒绝', '委托价格或数量不符合合约规则，委托已拒绝',
   '只减平仓数量、方向或价格不符，委托已拒绝', '合约或账户风控禁止开仓，委托已拒绝',
   'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金',
+  '单笔超过市价单上限，请调低每批股数', '对冲盘口深度不足以覆盖市价对冲',
+  '对冲腿数量低于市价单最小名义额', '对冲腿数量不符合市价单最新规则', '对冲场所或模式不匹配', '对冲盘口或标记价无效',
+  '市价对冲终态未确认，未再次对冲', 'IOC 终态未确认，未再次对冲',
+  'Gate 撤单终态未确认，请立即到 CrossEx 核对余单', '未查到原委托，禁止重发',
+  '市价对冲与原挂单批次或方向不符', '执行模式与在途委托不符，请人工核对',
 ]) refusalHints.set(message, message + '。');
 export function refusalHint(status: number, code: string | undefined, text: string) {
   return status === 409 && code === 'precondition_failed' ? refusalHints.get(text) : undefined;
@@ -416,7 +421,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
   return {
     action, short, ...confirmMode(draft), qty, slice: Decimal.min(slice, qty).toFixed(), intervalSec,
     spreadBps: field(draft.spreadBps, '最低价差', -10000, 10000),
-    slippageBps: field(draft.slippageBps, isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
+    slippageBps: field(draft.slippageBps, usesMarketHedge(draft) ? '挂单前对冲滑点上限' : isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
     capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
     gateLeverage: account?.leverage.GATE ?? field(draft.gateLeverage, 'Gate 模拟杠杆', 1, undefined, true),
     shortLeverage: account?.leverage[short] ?? field(draft.shortLeverage, '空腿模拟杠杆', 1, undefined, true),
@@ -544,24 +549,51 @@ export function spreadTone(value: string | null | undefined): 'up' | 'down' | un
   } catch { return undefined; }
 }
 
-export function modeLabel(mode: Plan['mode']) {
-  return isMakerMode(mode) ? MAKER_MODES[mode].label + ' + IOC' : isFokMode(mode) ? '双 FOK' : '未知模式';
+export function modeLabel(mode: Plan['mode'], short?: ShortVenue, hedgeOrderType?: OrderType) {
+  if (isMakerMode(mode)) {
+    const market = hedgeOrderType === 'MARKET' || (hedgeOrderType === undefined && short === 'BINANCE');
+    return MAKER_MODES[mode].label + (market ? ' + 市价' : ' + IOC');
+  }
+  return isFokMode(mode) ? '双 FOK' : '未知模式';
+}
+
+export function historyModeLabel(pair: {
+  mode?: Plan['mode'];
+  shortVenue?: ShortVenue;
+  hedgeOrderType?: OrderType;
+  fokRepair?: 'full' | 'partial';
+}) {
+  if (!pair.mode) return '';
+  if (pair.fokRepair === 'full' && isMakerMode(pair.mode)) {
+    return MAKER_MODES[pair.mode].label + ' + FOK 补对冲';
+  }
+  const base = modeLabel(pair.mode, pair.shortVenue, pair.hedgeOrderType);
+  return pair.fokRepair === 'partial' ? base + ' · 含 FOK 补对冲' : base;
 }
 
 export function summary(plan: Plan) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
+  const marketHedge = usesMarketHedge(plan);
   return [
     opening ? '开仓 · 买入 Gate，卖出 ' + VENUE[plan.short] : '只减平仓 · 卖出 Gate，买入 ' + VENUE[plan.short],
-    maker ? 'Gate ' + maker + ' 挂单，' + VENUE[plan.short] + ' 按实际成交增量用限价 IOC 对冲' : '双腿限价 FOK',
+    maker
+      ? 'Gate ' + maker + ' 挂单，' + VENUE[plan.short] + (marketHedge ? ' 按实际成交增量立即用市价单对冲（无保护限价）' : ' 按实际成交增量用限价 IOC 对冲')
+      : '双腿限价 FOK',
     '每腿 ' + plan.qty + ' 股 KORU，' + (new Decimal(plan.qty).gt(plan.slice)
       ? '每批最多 ' + plan.slice + ' 股，间隔 ' + plan.intervalSec + ' 秒' : maker ? '单批上限为总股数' : '单次委托'),
-    '最低价差 ' + plan.spreadBps + ' bp，' + (maker ? '对冲' : '单腿') + '滑点上限 ' + plan.slippageBps + ' bp',
+    '最低价差 ' + plan.spreadBps + ' bp，' + (marketHedge
+      ? '挂单前对冲滑点上限 ' + plan.slippageBps + ' bp（市价单不设限价）'
+      : (maker ? '对冲' : '单腿') + '滑点上限 ' + plan.slippageBps + ' bp'),
   ].join('\n');
 }
 
 export function previewLimits({ plan, pricing }: Preview) {
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
+  if (maker && usesMarketHedge(plan)) {
+    return '预览首批 ' + pricing.next + ' 股，Gate ' + maker + ' 挂单价 ' + pricing.gateLimit +
+      ' USDT，' + VENUE[plan.short] + ' 市价立即对冲（当前吃单末档 ' + (pricing.shortEstimate ?? '—') + ' USDT，无保护限价）。';
+  }
   return '预览首批 ' + pricing.next + ' 股，Gate ' + (maker ? maker + ' 挂单价 ' : '限价 ') + pricing.gateLimit +
     '，' + VENUE[plan.short] + (maker ? ' IOC 保护价 ' : ' 限价 ') + pricing.shortLimit + ' USDT。';
 }

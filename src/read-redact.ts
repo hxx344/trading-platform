@@ -40,7 +40,7 @@ const OPTION_ORDER_FIELDS = new Set(['link', 'links', 'orderlinkid', 'orderid', 
 // Exchange / client order & on-chain tx reference fields across modules (L215): masked uniformly across records.
 const ORDER_REF_FIELDS = new Set([
   'orderid', 'clientorderid', 'remoteorderid', 'exchangeorderid', 'orderuid', 'orderhash', 'binanceorderid',
-  'hedgeorderid', 'entryorderid', 'exitorderid', 'pendingid', 'pendingtrades', 'txhash', 'approvetxhash',
+  'hedgeorderid', 'entryorderid', 'exitorderid', 'pendingid', 'iocid', 'pendingtrades', 'txhash', 'approvetxhash',
 ]);
 // Order-bench and scalp diagnostics also reach service logs and queued notifications outside the DEX routes.
 const CLIENT_NUMBER_TEXT = /(自编号[\s:：=#]*|待核对起号\s+|未决单\s*#|clientId\s*[:=]\s*|orderbench:(?:pending|save):)(\d+)\b/gi;

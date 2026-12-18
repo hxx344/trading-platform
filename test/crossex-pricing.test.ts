@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import { parsePlan } from '../src/crossex/guards.ts';
 import { createMarket, parseTiers, type Market } from '../src/crossex/market.ts';
 import {
-  checkHedge, computePricing, evaluatePricing, hedgeLimitForFill, hedgeSize, leverageCheck, planHedgeSlice, priceBalance,
-  pricePlan, qtyForAmount, makerHedgeLimit, trackMaker,
+  checkHedge, checkMarketHedge, computePricing, evaluatePricing, hedgeLimitForFill, hedgeSize, leverageCheck,
+  marketHedgeSize, planHedgeSlice, priceBalance, pricePlan, qtyForAmount, makerHedgeLimit, trackMaker,
 } from '../src/crossex/pricing.ts';
 import type { Account, Plan } from '../src/crossex/types.ts';
 
@@ -115,9 +115,9 @@ test('普通 Maker 按整批末档与价差限价，买卖均不穿普通盘口�
   delete market.gate.rule!.supportRpi;
   const request: Plan = { ...maker, mode: 'maker', spreadBps: '0', qty: '1000' };
   const p = pricePlan(market, request, now, account);
-  assert.deepEqual([p.errors, p.gateLimit, p.shortLimit], [[], '9.999', '9.999']);
+  assert.deepEqual([p.errors, p.gateLimit, p.shortLimit, p.shortEstimate], [[], '9.999', null, '10']);
   market.gate.bid = market.gate.bids[0][0] = p.gateLimit!;
-  const track = () => trackMaker(market, request, now, account, p.gateLimit!, p.shortLimit!, '1000');
+  const track = () => trackMaker(market, request, now, account, p.gateLimit!, p.shortLimit, '1000');
   assert.ok(track());
   market.short.bids = [['10', '999.99'], ['9.99', '0.01']];
   assert.equal(track(), false);
@@ -126,10 +126,10 @@ test('普通 Maker 按整批末档与价差限价，买卖均不穿普通盘口�
   account.positions = { GATE: '1000', BINANCE: '-1000', OKX: '0' };
   const close: Plan = { ...request, action: 'close', spreadBps: '-100' };
   const end = pricePlan(market, close, now, account);
-  assert.deepEqual([end.errors, end.gateLimit], [[], '10']);
-  assert.ok(trackMaker(market, close, now, account, end.gateLimit!, end.shortLimit!, '1000'));
+  assert.deepEqual([end.errors, end.gateLimit, end.shortLimit, end.shortEstimate], [[], '10', null, '10.01']);
+  assert.ok(trackMaker(market, close, now, account, end.gateLimit!, end.shortLimit, '1000'));
   account.positions.BINANCE = '-999.99';
-  assert.match(checkHedge(market.short, close, now, '1000', end.shortLimit!, account).join(), /超出实际可平/);
+  assert.match(checkMarketHedge(market.short, close, now, '1000', account).join(), /超出实际可平/);
 });
 
 test('RPI 建仓按空腿本批末档反推被动买价，Gate 仅防穿价，空腿不足、错腿、跨档或过期拒绝', async () => {
@@ -140,8 +140,8 @@ test('RPI 建仓按空腿本批末档反推被动买价，Gate 仅防穿价，�
   market.short.bids = [['10', '500'], ['9.99', '500']];
   const quote = (p = maker) => pricePlan(market, p, now, account);
   const full = quote(), half = quote({ ...maker, slice: '500' });
-  assert.deepEqual([full.errors, full.next, full.gateLimit, full.shortLimit], [[], '1000', '9.98', '9.99']);
-  assert.deepEqual([half.gateLimit, half.shortLimit], ['9.99', '10']);
+  assert.deepEqual([full.errors, full.next, full.gateLimit, full.shortLimit, full.shortEstimate], [[], '1000', '9.98', null, '9.99']);
+  assert.deepEqual([half.gateLimit, half.shortLimit, half.shortEstimate], ['9.99', null, '10']);
   assert.equal(full.open, null);
   assert.match(quote(plan).errors.join(), /深度/);
   assert.equal(quote({ ...maker, spreadBps: '-10000' }).gateLimit, '9.999');
@@ -214,15 +214,15 @@ test('RPI 跟踪只复查 Gate 剩单容量，不重复预留已冻结金额；�
   const p = pricePlan(market, maker, now, account);
   account.positions = { GATE: '600', BINANCE: '-500', OKX: '0' };
   market.gate.capacity = '4000';
-  // 空腿 257.5，Gate 剩 400 股的持仓 IM 和费用 165.997，减冻结挂单 IM 165.834。
-  account.available = '257.5';
-  const track = () => trackMaker(market, maker, now, account, p.gateLimit!, p.shortLimit!, '500');
+  // Binance 市价开空双侧缓冲：空腿 IM 257.5 + 20bp 潜在浮亏 10 = 267.5，加 Gate 剩 400 股增量 0.163。
+  account.available = '267.5';
+  const track = () => trackMaker(market, maker, now, account, p.gateLimit!, p.shortLimit, '500');
   assert.equal(track(), false);
-  account.available = '257.663';
+  account.available = '267.663';
   assert.equal(track(), true);
-  account.available = '257.66299999';
+  account.available = '267.66299999';
   assert.equal(track(), false);
-  account.available = '257.663';
+  account.available = '267.663';
   market.gate.capacity = '3999.99999999';
   assert.equal(track(), false);
   market.gate.capacity = '4000';
@@ -240,7 +240,7 @@ test('RPI 跟踪只复查 Gate 剩单容量，不重复预留已冻结金额；�
   assert.equal(track(), false);
 });
 
-test('RPI 只减跟踪不因开仓条件变化撤单，原 IOC 上限内失去深度或持仓不足则撤核', async () => {
+test('RPI 只减跟踪不因开仓条件变化撤单，Binance 滑点超限或持仓不足撤核、OKX 原 IOC 上限内失去深度撤核', async () => {
   const { feed, now, account } = source();
   const market = await feed.read('BINANCE', true);
   market.gate.rule!.supportRpi = true;
@@ -249,13 +249,23 @@ test('RPI 只减跟踪不因开仓条件变化撤单，原 IOC 上限内失去�
   account.available = '-1';
   account.openBlocked = '禁止开仓';
   market.gate.capacityError = '断源';
-  const track = () => trackMaker(market, close, now, account, '9.991', '10.01', '600');
+  const track = () => trackMaker(market, close, now, account, '9.991', null, '600');
   assert.equal(track(), true);
-  market.short.ask = market.short.asks[0][0] = '10.011';
+  market.short.asks = [['10.01', '500'], ['10.011', '100']];
   assert.equal(track(), false);
-  market.short.ask = market.short.asks[0][0] = '10.01';
+  market.short.asks = [['10.01', '1000']];
   account.positions.BINANCE = '-599';
   assert.equal(track(), false);
+
+  const okxMarket = await feed.read('OKX', true);
+  okxMarket.gate.rule!.supportRpi = true;
+  okxMarket.short.asks = [['10.01', '1000']];
+  const okxClose: Plan = { ...close, short: 'OKX' };
+  account.positions = { GATE: '500', BINANCE: '0', OKX: '-600' };
+  const trackOkx = () => trackMaker(okxMarket, okxClose, now, account, '9.991', '10.01', '600');
+  assert.equal(trackOkx(), true);
+  okxMarket.short.ask = okxMarket.short.asks[0][0] = '10.011';
+  assert.equal(trackOkx(), false);
 });
 
 test('Gate/OKX 原生张数仅乘一次；CrossEx 规则、币安原生深度已为股；资金费按各腿下一期', async () => {
@@ -1081,4 +1091,76 @@ test('priceBalance 区分只减平仓（免开仓保证金与最小名义额）�
   assert.deepEqual(hedgeOk.errors, []);
   assert.equal(hedgeOk.qty, '1');
   assert.ok(Number(hedgeOk.requiredMargin) > 0);
+});
+
+test('Binance 市价对冲上限、双侧保证金缓冲、动态拆片与成交后市价复核', async () => {
+  const { feed, now, account } = source();
+  const bn = await feed.read('BINANCE', true);
+  bn.gate.rule!.supportRpi = true;
+  bn.gate.rule!.maxLimit = '100000';
+  bn.short.rule!.maxLimit = '100000';
+  bn.short.rule!.maxMarket = '40000';
+  bn.short.bids = [['10', '100000']];
+  bn.gate.asks = [['10', '100000']];
+
+  // batchSize caps Binance maker/rpi by maxMarket (40000), while FOK and OKX maker keep maxLimit
+  const bigBn = pricePlan(bn, { ...maker, mode: 'maker', qty: '50000', slice: '40001' }, now, null);
+  assert.match(bigBn.errors.join(), /单笔超过市价单上限/);
+  const okFok = pricePlan(bn, { ...plan, qty: '50000', slice: '50000' }, now, null);
+  assert.doesNotMatch(okFok.errors.join(), /市价单上限|限价单上限/);
+
+  // trackMaker cancels when maxMarket shrinks dynamically below remaining
+  const smallPlan: Plan = { ...maker, mode: 'maker', qty: '100', slice: '100', spreadBps: '10', slippageBps: '20' };
+  const p = pricePlan(bn, smallPlan, now, account);
+  assert.deepEqual(p.errors, []);
+  assert.equal(p.shortLimit, null);
+  assert.equal(p.shortEstimate, '10');
+  assert.ok(p.orderIM && p.requiredMargin);
+  assert.equal(trackMaker(bn, smallPlan, now, account, p.gateLimit!, null, '100'), true);
+  bn.short.rule!.maxMarket = '99';
+  assert.equal(trackMaker(bn, smallPlan, now, account, p.gateLimit!, null, '100'), false);
+  bn.short.rule!.maxMarket = '40000';
+
+  // marketHedgeSize: open minNotional dust, close exempt, anti-dust on maxMarket shrink, and no false shrink on sub-step fraction
+  bn.short.rule!.step = '1';
+  bn.short.rule!.min = '1';
+  bn.short.rule!.minNotional = '15';
+  bn.short.mark = '10';
+  bn.short.bid = '10';
+  bn.short.bids = [['10', '500']];
+  assert.equal(marketHedgeSize(bn.short, smallPlan, '1'), '0');
+  assert.equal(marketHedgeSize(bn.short, { ...smallPlan, action: 'close' }, '1'), '1');
+  assert.equal(marketHedgeSize(bn.short, smallPlan, '10.5'), '10');
+  bn.short.rule!.maxMarket = '99';
+  assert.equal(marketHedgeSize(bn.short, smallPlan, '100'), '98');
+  bn.short.rule!.maxMarket = '5';
+  assert.equal(marketHedgeSize(bn.short, smallPlan, '5.3'), '5');
+  assert.equal(marketHedgeSize(bn.short, smallPlan, '6.3'), '4');
+  bn.short.rule!.maxMarket = '2';
+  assert.equal(marketHedgeSize(bn.short, smallPlan, '3'), '2');
+  bn.short.rule!.maxMarket = '40000';
+
+  // checkMarketHedge allows post-fill execution even when price crosses spreadBps & slippageBps
+  bn.short.bid = '8.5';
+  bn.short.bids = [['8.5', '100']];
+  assert.deepEqual(checkMarketHedge(bn.short, smallPlan, now, '10', account), []);
+
+  // checkMarketHedge still rejects mode/venue mismatch, stale quote, insufficient depth, >maxMarket, <minNotional, leverage/openBlocked/margin/close-position
+  assert.match(checkMarketHedge(bn.short, { ...smallPlan, mode: 'fok' }, now, '10', account).join(), /场所或模式不匹配/);
+  assert.match(checkMarketHedge(bn.short, smallPlan, now + 6000, '10', account).join(), /过期/);
+  bn.short.bids = [['8.5', '9']];
+  assert.match(checkMarketHedge(bn.short, smallPlan, now, '10', account).join(), /盘口深度不足以覆盖市价对冲/);
+  bn.short.bids = [['8.5', '100']];
+  bn.short.rule!.maxMarket = '9';
+  assert.match(checkMarketHedge(bn.short, smallPlan, now, '10', account).join(), /市价单最新规则/);
+  bn.short.rule!.maxMarket = '40000';
+  assert.match(checkMarketHedge(bn.short, smallPlan, now, '1', account).join(), /最小名义额/);
+  account.openBlocked = '禁止开仓';
+  assert.match(checkMarketHedge(bn.short, smallPlan, now, '10', account).join(), /风险或杠杆已变化/);
+  account.openBlocked = null;
+  account.available = '1';
+  assert.match(checkMarketHedge(bn.short, smallPlan, now, '10', account).join(), /可用保证金不足/);
+  account.available = '100000';
+  account.positions.BINANCE = '-5';
+  assert.match(checkMarketHedge(bn.short, { ...smallPlan, action: 'close' }, now, '10', account).join(), /超出实际可平/);
 });

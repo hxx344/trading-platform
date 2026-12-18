@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, Preview, Receipt, State, Venue } from '../../../src/crossex/types.ts';
-import { isMakerMode, MAKER_MODES } from '../../../src/crossex/types.ts';
+import { isMakerMode, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
@@ -212,7 +212,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       ...(base.gt(0) ? ['当前持仓 ' + base.toFixed() + ' 股，完成后每腿合计 ' + base.plus(plan.qty).toFixed() + ' 股。'] : []),
       previewLimits(livePreview),
       isMakerMode(plan.mode)
-        ? '改价先撤余单并核实，可能多次挂单和对冲。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。'
+        ? (usesMarketHedge(plan)
+          ? '改价先撤余单并核实，可能多次挂单并对冲。Gate 成交后 Binance 立即发送市价对冲（无保护限价），成交价随盘口波动；未足额成交、深度不足或零头不足起订时，可能留下单腿敞口。'
+          : '改价先撤余单并核实，可能多次挂单和对冲。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
         : '两腿依次发送，可能只成交一腿。',
       '每批按最新盘口定价。确认后 24 小时内有效，超时暂停。关闭页面不会停止任务。',
     ].join('\n');
@@ -408,7 +410,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       : resumeHedge ? '账户 ' + resumeHedge.uid + ' · 未对冲残腿 ' + resumeHedge.residualQty + ' 股（参考 Gate 成交均价 ' + resumeHedge.gateAvgPrice + ' USDT）。\n恢复后将按每 2 秒自动巡检 ' + VENUE[job.plan.short] + ' 盘口，待价差与深度达标后用 FOK 自动补对冲，有效期重新计为 24 小时。' + (maker ? maker + ' 任务补齐残腿后会自动暂停，不会自动挂出下一笔 ' + maker + ' 委托。' : '在残腿完全配平前不会开启新批次。')
         : action === 'handoff' ? '仅在已人工平掉三个场所全部 KORU 仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
           : action === 'reconcile' ? (maker ? '如本任务仍有 ' + maker + ' 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
-            : '停止追加新批次。' + (maker ? '将尝试撤销 Gate ' + maker + ' 余单，撤单期间仍可能成交并触发 IOC 对冲。' : '当前批次可能继续发出对冲腿。') +
+            : '停止追加新批次。' + (maker ? '将尝试撤销 Gate ' + maker + ' 余单，撤单期间仍可能成交并触发' + (usesMarketHedge(job.plan) ? '市价' : ' IOC ') + '对冲。' : '当前批次可能继续发出对冲腿。') +
               '已有仓位不会自动平仓。' + (action === 'pause' ? '核实后可继续。' : '此任务不能恢复。');
     const confirm = (original?: string) => dialog.confirm(scopedStopQuestion(original, '任务 ' + job.id + '\n' + what), {
       title: 'CrossEx · ' + label, confirmLabel: action === 'handoff' ? '确认已全平并交接' : '确认' + label,

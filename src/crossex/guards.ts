@@ -148,7 +148,7 @@ export function parseShort(raw: unknown): ShortVenue {
 export function parsePlan(raw: unknown): Plan {
   const p = exactKeys(raw, ['action', 'short', 'qty', 'slice', 'intervalSec', 'slippageBps', 'spreadBps',
     'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode']);
-  if (!isFokMode(p.mode) && !isMakerMode(p.mode)) throw conflict('执行模式仅支持双 FOK、普通 Maker + IOC 或 RPI + IOC');
+  if (!isFokMode(p.mode) && !isMakerMode(p.mode)) throw conflict('执行模式仅支持双 FOK、普通 Maker 或 RPI');
   if (p.action !== 'open' && p.action !== 'close') throw conflict('须指定开仓或平仓');
   if (typeof p.intervalSec !== 'number' || !Number.isInteger(p.intervalSec) || p.intervalSec < 1 || p.intervalSec > 86400) {
     throw conflict('间隔须为 1 至 86400 秒的整数');

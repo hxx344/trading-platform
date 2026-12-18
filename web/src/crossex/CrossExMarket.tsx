@@ -148,7 +148,7 @@ export function Risk({ market, pricing, now, live, busyJob, existingQty }: {
         <thead><tr><th>CrossEx 规则</th><th>Gate 多</th><th>{VENUE[short.venue]} 空</th></tr></thead>
         <tbody>{rows.map(([label, show]) => <tr key={label}><th>{label}</th><td>{show(gate)}</td><td>{show(short)}</td></tr>)}</tbody>
       </table>
-      <small className="muted">未列低容量仅表示未触及平台披露阈值。开仓按限价预留每腿 0.075% × 2，持仓按标记价另加 0.075%，维持保证金扣除速算额。实际手续费另计。{existingQty ? '名义价值、档位与持仓 IM/MM 按已有持仓与本次开仓合并计算；挂单 IM 与开仓估算仅计本次新增。' : ''}</small>
+      <small className="muted">未列低容量仅表示未触及平台披露阈值。开仓按限价预留每腿 0.075% × 2（Binance 市价对冲腿按标记价、买一价与吃单末档较高者估算），持仓按标记价另加 0.075%，维持保证金扣除速算额。实际手续费另计。{existingQty ? '名义价值、档位与持仓 IM/MM 按已有持仓与本次开仓合并计算；挂单 IM 与开仓估算仅计本次新增。' : ''}</small>
     </div>
   </section>;
 }

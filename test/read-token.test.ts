@@ -1763,26 +1763,56 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
     } as never,
   }), ['198.51.100.77', '2001:db8::99/64']);
 
-  // 2) CrossEx: UID & pendingId & client order refs masked; fingerprint dropped
-  CHECK('crossex', readTokenCrossExStateView({
+  // 2) CrossEx: UID & pendingId & iocId & client order refs masked; fingerprint dropped; MARKET/mode/ioc fields preserved
+  const crossexProjected = readTokenCrossExStateView({
     now: 1, revision: 2, configured: true, bindingVersion: 'v1', accountUid: 'uid-998877',
-    ledgerBlocked: false, working: false, commanding: false, inBatch: false, leverageBlocked: null,
-    pendingLeverage: null, absentAfter: null, pendingId: 'gate-ord-555', pendingFill: '0',
-    pendingPositive: false, pendingConflict: false, pendingTrades: ['trade-9911'],
-    owned: { GATE: '0', BINANCE: '0', OKX: '0' },
+    ledgerBlocked: false, working: false, commanding: false, inBatch: true, leverageBlocked: null,
+    pendingLeverage: null, absentAfter: null, pendingId: 'gate-ord-555', pendingFill: '2',
+    pendingPositive: true, pendingConflict: false, pendingTrades: ['trade-9911'],
+    iocId: 'bn-ord-8899', iocFill: '2', iocPositive: true, iocConflict: false,
+    owned: { GATE: '2', BINANCE: '0', OKX: '0' },
     job: {
-      id: 'j1', status: 'done', message: null, done: 1, startOwned: '151.8', batches: 1,
+      id: 'j1', status: 'review', message: null, done: '0', startOwned: '151.8', batches: 1,
       pendingHedge: {
         batchId: 'batch-secret-9988', gateFilled: '1', gateAvgPrice: '6.237', hedgedQty: '0',
         startedAt: 1, attempts: 2, consecutiveRejects: 1, lastKind: 'spread', lastReason: '等待价差达标',
       },
-      plan: { action: 'open', short: 'GATE', qty: '10', batches: 1, batchQty: '10', limit: '50' },
-      pending: { text: 't-clord-7788', leg: 'short', venue: 'GATE', symbol: 'KORU', side: 'sell', qty: '10', limit: '50', reduceOnly: false, at: 1, orderId: 'ex-ord-7788' },
-      lastOrders: [{ id: 'ex-ord-1122', text: 't-clord-1122', venue: 'GATE', symbol: 'KORU', side: 'sell', qty: '10', filled: '10', avg: '50', status: 'filled', at: 1, rejection: 'FOK 未能全额成交，已自动撤单' }],
+      plan: { action: 'open', short: 'BINANCE', mode: 'maker', qty: '10', slice: '10', intervalSec: 60, spreadBps: '0', slippageBps: '10', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0' },
+      pending: { text: 't-clord-7788', tif: 'POC', venue: 'GATE', side: 'BUY', qty: '10', price: '50', reduceOnly: false, orderId: 'ex-ord-7788' },
+      ioc: { text: 'koru-i-secret-8899', orderType: 'MARKET', tif: 'IOC', venue: 'BINANCE', side: 'SELL', qty: '2', price: '', reduceOnly: false },
+      lastOrders: [
+        { id: 'ex-ord-1122', text: 't-clord-1122', tif: 'POC', venue: 'GATE', side: 'BUY', qty: '10', price: '50', reduceOnly: false, filled: '10', average: '50', status: 'FILLED', terminal: true, at: 1, rejection: 'FOK 未能全额成交，已自动撤单' },
+        { id: 'ex-ord-3344', text: 'koru-i-secret-3344', orderType: 'MARKET', tif: 'IOC', venue: 'BINANCE', side: 'SELL', qty: '2', price: '', reduceOnly: false, filled: '2', average: '50.1', status: 'FILLED', terminal: true, at: 2 },
+      ],
     } as never,
     notice: null,
     fingerprint: PRIVATE_SECRET,
-  } as never), ['uid-998877', 'gate-ord-555', 'trade-9911', 't-clord-7788', 'ex-ord-7788', 'ex-ord-1122', 't-clord-1122', 'batch-secret-9988']);
+  } as never);
+  CHECK('crossex', crossexProjected, [
+    'uid-998877', 'gate-ord-555', 'trade-9911', 'bn-ord-8899', 't-clord-7788', 'ex-ord-7788',
+    'koru-i-secret-8899', 'ex-ord-1122', 't-clord-1122', 'ex-ord-3344', 'koru-i-secret-3344', 'batch-secret-9988',
+  ]);
+  const crossexOut = redactor(crossexProjected, '/api/crossex/state') as {
+    iocId: string; iocFill: string; iocPositive: boolean; iocConflict: boolean;
+    job: {
+      plan: { mode?: string };
+      pending: { tif?: string };
+      ioc: { orderType?: string; tif?: string; price: string; clientOrderId: string };
+      lastOrders: Array<{ orderType?: string; tif?: string }>;
+    };
+  };
+  assert.equal(crossexOut.job.plan.mode, 'maker');
+  assert.equal(crossexOut.job.pending.tif, 'POC');
+  assert.equal(crossexOut.job.ioc.orderType, 'MARKET');
+  assert.equal(crossexOut.job.ioc.tif, 'IOC');
+  assert.equal(crossexOut.job.ioc.price, '');
+  assert.match(crossexOut.iocId, /^acct-[0-9a-f]{8}$/);
+  assert.match(crossexOut.job.ioc.clientOrderId, /^acct-[0-9a-f]{8}$/);
+  assert.equal(crossexOut.iocFill, '2');
+  assert.equal(crossexOut.iocPositive, true);
+  assert.equal(crossexOut.iocConflict, false);
+  assert.equal(crossexOut.job.lastOrders[1].orderType, 'MARKET');
+  assert.equal(crossexOut.job.lastOrders[1].tif, 'IOC');
 
   // 3) ExDiv: raw labels/masks dropped, order IDs masked
   CHECK('exdiv', readTokenExDivStateView({

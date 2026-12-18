@@ -8,7 +8,7 @@ import type { MarketFeed } from './market.ts';
 import { planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { executeMaker, recoverMaker } from './rpi.ts';
 import type { MakerLink } from './maker-state.ts';
-import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES } from './types.ts';
+import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, Intent, Job, Order, PendingHedge, Venue } from './types.ts';
 
 const samePositions = (a: Record<Venue, string>, b: Record<Venue, string>) =>
@@ -747,7 +747,9 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       book.update(s => transition(s, 'running', '等待最低价差，下次按间隔复查', now()));
       return {};
     }
-    if (price.errors.length || !price.gateLimit || !price.shortLimit) throw conflict(price.errors[0] ?? '本批未取得保护价');
+    if (price.errors.length || !price.gateLimit || (!usesMarketHedge(plan) && !price.shortLimit)) {
+      throw conflict(price.errors[0] ?? '本批未取得保护价');
+    }
     if (!closing && runtime.checkL205BeforeOpen) {
       const est = Number(new D(price.next).times(price.gateLimit).toFixed(2));
       const releaseFn = runtime.checkL205BeforeOpen(plan, Number.isFinite(est) && est > 0 ? est : null);
@@ -765,7 +767,9 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       book.update(s => {
         const current = s.job!;
         s.inBatch = false;
-        if (new D(current.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，' + label + '、IOC 与双腿持仓已核对', now());
+        if (new D(current.done).eq(plan.qty)) {
+          transition(s, 'completed', '计划已完成，' + label + '、' + (usesMarketHedge(plan) ? '市价对冲' : 'IOC') + '与双腿持仓已核对', now());
+        }
         else if (current.status !== 'running') transition(s, current.status, '余单与两腿已核实，不再追加委托', now());
         else transition(s, outcome.pause ? 'paused' : 'running', outcome.message, now());
       });

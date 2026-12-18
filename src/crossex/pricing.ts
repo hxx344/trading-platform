@@ -1,7 +1,7 @@
 // 仅做十进制计算，页面和执行进程共用。委托保护与数量判断都不依赖格式化后的展示值。
 import Decimal from '../vendor/decimal.mjs';
 import type { Book, Market, Quote, Rule, Tier } from './market.ts';
-import { isFokMode, isMakerMode, type Account, type BalanceStrategy, type Plan, type Venue } from './types.ts';
+import { isFokMode, isMakerMode, usesMarketHedge, type Account, type BalanceStrategy, type Plan, type Venue } from './types.ts';
 
 export interface Trade {
   gateVwap: string; shortVwap: string; spreadBps: string; gross: string; fee: string;
@@ -13,7 +13,7 @@ export interface Margin {
 export interface Pricing {
   errors: string[]; waitForSpread: boolean; expiresAt: number;
   next: string; batches: number | null; step: string | null;
-  gateLimit: string | null; shortLimit: string | null; worstBps: string | null;
+  gateLimit: string | null; shortLimit: string | null; shortEstimate: string | null; worstBps: string | null;
   open: Trade | null; close: Trade | null;
   gate: Margin | null; short: Margin | null;
   orderIM: string | null; positionIM: string | null; positionMM: string | null;
@@ -151,7 +151,12 @@ function batchSize(result: Pricing, plan: Plan, remaining: Decimal, gate: Rule, 
   result.batches = count.toNumber();
   // 例如 9 股、每笔 3–4 股时须 3+3+3，不能 4+4+1。
   const next = D.min(slice, remaining.minus(count.minus(1).times(min)));
-  if (next.gt(D.min(gate.maxLimit, short.maxLimit))) result.errors.push('单笔超过限价单上限，请调低每批股数');
+  if (usesMarketHedge(plan)) {
+    if (next.gt(gate.maxLimit)) result.errors.push('单笔超过限价单上限，请调低每批股数');
+    if (next.gt(short.maxMarket)) result.errors.push('单笔超过市价单上限，请调低每批股数');
+  } else if (next.gt(D.min(gate.maxLimit, short.maxLimit))) {
+    result.errors.push('单笔超过限价单上限，请调低每批股数');
+  }
   result.next = next.toFixed();
   return next;
 }
@@ -217,6 +222,33 @@ export function hedgeSize(q: Quote, plan: Plan, unhedged: string, limit: string)
   return qty.gte(minimum(q.rule, new D(limit), plan.action === 'open')) ? qty.toFixed() : '0';
 }
 
+export function marketHedgeSize(q: Quote, plan: Plan, unhedged: string): string {
+  const opening = plan.action === 'open';
+  if (!usesMarketHedge(plan) || q.venue !== plan.short || !q.rule || !q.bid || !q.ask || (opening && !q.mark)) {
+    throw new Error('对冲盘口或规则缺失');
+  }
+  const left = new D(unhedged);
+  if (!left.isFinite() || !left.gt(0)) return '0';
+  const hedgeable = down(left, q.rule.step);
+  if (!hedgeable.gt(0)) return '0';
+  const maxSingle = D.min(hedgeable, down(new D(q.rule.maxMarket), q.rule.step));
+  if (!maxSingle.gt(0)) return '0';
+  const depth = fill(opening ? q.bids : q.asks, maxSingle);
+  const minPrice = opening ? D.min(q.mark!, q.bid, depth?.last ?? q.bid) : new D(q.ask);
+  if (!minPrice.gt(0)) return '0';
+  const minOrder = up(minimum(q.rule, minPrice, opening), q.rule.step);
+  if (maxSingle.lt(minOrder)) return '0';
+  let qty = maxSingle;
+  if (hedgeable.gt(maxSingle)) {
+    const rem = hedgeable.minus(maxSingle);
+    if (rem.gt(0) && rem.lt(minOrder)) {
+      const shrunk = down(hedgeable.minus(minOrder), q.rule.step);
+      if (shrunk.gte(minOrder)) qty = shrunk;
+    }
+  }
+  return qty.toFixed();
+}
+
 function makerLimits(result: Pricing, market: Market, plan: Plan, depth: Fill | null, slipLimit: Decimal) {
   if (!depth) {
     result.errors.push('对冲盘口深度不足以覆盖整批');
@@ -233,6 +265,13 @@ function makerLimits(result: Pricing, market: Market, plan: Plan, depth: Fill | 
     result.errors.push('无法按最小价位生成有效的 Gate 挂单价');
     return;
   }
+  if (usesMarketHedge(plan)) {
+    result.gateLimit = maker.toFixed();
+    result.shortLimit = null;
+    result.shortEstimate = last.toFixed();
+    result.worstBps = opening ? bps(last, maker) : bps(maker, last);
+    return;
+  }
   const hedge = new D(makerHedgeLimit(short, plan, maker.toFixed(), slipLimit.toFixed()));
   if (opening ? last.lt(hedge) : last.gt(hedge)) {
     result.errors.push('对冲腿保护价内的深度不足');
@@ -240,6 +279,7 @@ function makerLimits(result: Pricing, market: Market, plan: Plan, depth: Fill | 
   }
   result.gateLimit = maker.toFixed();
   result.shortLimit = hedge.toFixed();
+  result.shortEstimate = last.toFixed();
   result.worstBps = opening ? bps(hedge, maker) : bps(maker, hedge);
 }
 
@@ -297,8 +337,23 @@ function requiredForLeg(q: Quote, limit: Decimal, shares: Decimal, held: Decimal
   return D.max(orderIM(order, leverage), D.max(positionIM(mark, leverage), additionalMM).plus(fee)).plus(loss);
 }
 
+// Binance 市价开空无保护限价：挂单 IM 与手续费按较高价格上界估计，潜在空头浮亏按深度末档叠加滑点下界估计。
+function requiredForMarketShort(q: Quote, refPrice: Decimal, shares: Decimal, held: Decimal, leverage: Decimal,
+  tiers: Tier[], feeBps: string, slippageBps: string): Decimal | null {
+  const mark = shares.times(q.mark!), prior = held.times(q.mark!), total = prior.plus(mark);
+  const previous = tiers[tierAt(tiers, prior)], current = tiers[tierAt(tiers, total)];
+  if (!previous || !current) return null;
+  const additionalMM = positionMM(total, current).minus(positionMM(prior, previous));
+  const slip = new D(slippageBps).div(10000);
+  const high = shares.times(D.max(q.mark!, q.bid!, refPrice));
+  const low = shares.times(D.max(0, refPrice.times(new D(1).minus(slip))));
+  const fee = high.times(D.max(reserve, new D(feeBps).div(10000)));
+  const loss = D.max(0, mark.minus(low));
+  return D.max(orderIM(high, leverage), D.max(positionIM(mark, leverage), additionalMM).plus(fee)).plus(loss);
+}
+
 function margin(q: Quote, limit: string | null, plan: Plan, account: Account | null,
-  remaining: Decimal, errors: string[], prior = new D(0)): Margin | null {
+  remaining: Decimal, errors: string[], prior = new D(0), marketRef?: string | null): Margin | null {
   if (!q.rule || !q.mark) return null;
   const opening = plan.action === 'open';
   const orderShares = new D(plan.qty);
@@ -321,9 +376,10 @@ function margin(q: Quote, limit: string | null, plan: Plan, account: Account | n
   const positionMax = hasPosition ? account.positionMaxLeverage?.[q.venue] : undefined;
   if (opening && positionMax === null) errors.push(q.venue + ' 持仓杠杆上限无效，请刷新后核对');
   const maxLeverage = positionMax ? D.min(tier.leverage, positionMax).toFixed() : tier.leverage;
+  const marketShort = q.venue === plan.short && usesMarketHedge(plan);
   if (opening) {
     // 空单实际成交可能优于保护价。容量与跨档检查同时考虑顶档与标记价格。
-    const worst = D.max(q.mark, limit ?? '0', q.venue === 'GATE' ? '0' : q.bid ?? '0');
+    const worst = D.max(q.mark, limit ?? marketRef ?? '0', q.venue === 'GATE' ? '0' : q.bid ?? '0');
     const maxIndex = tierAt(tiers, value.plus(remaining.times(worst.minus(q.mark))));
     if (maxIndex < 0 || (positionMax && multiple.gt(positionMax))
         || tiers.slice(index, maxIndex + 1).some(t => multiple.gt(t.leverage))) {
@@ -331,7 +387,10 @@ function margin(q: Quote, limit: string | null, plan: Plan, account: Account | n
     }
     if (q.capacity !== null && remaining.times(worst).gt(q.capacity)) errors.push(q.venue + ' 剩余开仓容量不足');
   }
-  const orderValue = limit && orderShares.times(limit);
+  const orderPrice = marketShort
+    ? (marketRef ? D.max(q.mark, q.bid ?? '0', marketRef) : null)
+    : (limit ? new D(limit) : null);
+  const orderValue = orderPrice && orderShares.times(orderPrice);
   return {
     notional: value.toFixed(), tier: index + 1, maxLeverage, leverage,
     orderIM: !opening ? '0' : orderValue ? orderIM(orderValue, multiple).toFixed() : null,
@@ -342,7 +401,7 @@ function margin(q: Quote, limit: string | null, plan: Plan, account: Account | n
 
 function checkMargin(result: Pricing, market: Market, plan: Plan, account: Account | null, remaining: Decimal, prior = new D(0)) {
   const gate = result.gate = margin(market.gate, result.gateLimit, plan, account, remaining, result.errors, prior);
-  const short = result.short = margin(market.short, result.shortLimit, plan, account, remaining, result.errors, prior);
+  const short = result.short = margin(market.short, result.shortLimit, plan, account, remaining, result.errors, prior, result.shortEstimate);
   if (!gate || !short) return;
   result.positionIM = new D(gate.positionIM).plus(short.positionIM).toFixed();
   result.positionMM = new D(gate.positionMM).plus(short.positionMM).toFixed();
@@ -350,9 +409,20 @@ function checkMargin(result: Pricing, market: Market, plan: Plan, account: Accou
   result.orderIM = new D(gate.orderIM).plus(short.orderIM).toFixed();
   if (plan.action === 'close') return;
   const held = prior.plus(plan.qty).minus(remaining);
-  const needed = (q: Quote, limit: string, leg: Margin) =>
-    requiredForLeg(q, new D(limit), remaining, held, new D(leg.leverage), account?.risks[q.venue] ?? q.rule!.tiers, plan.feeBps);
-  const longNeed = needed(market.gate, result.gateLimit!, gate), shortNeed = needed(market.short, result.shortLimit!, short);
+  const longNeed = requiredForLeg(
+    market.gate, new D(result.gateLimit!), remaining, held, new D(gate.leverage),
+    account?.risks.GATE ?? market.gate.rule!.tiers, plan.feeBps,
+  );
+  const shortTiers = account?.risks[market.short.venue] ?? market.short.rule!.tiers;
+  const shortNeed = usesMarketHedge(plan)
+    ? requiredForMarketShort(
+      market.short, new D(result.shortEstimate!), remaining, held, new D(short.leverage),
+      shortTiers, plan.feeBps, plan.slippageBps,
+    )
+    : requiredForLeg(
+      market.short, new D(result.shortLimit!), remaining, held, new D(short.leverage),
+      shortTiers, plan.feeBps,
+    );
   if (!longNeed || !shortNeed) {
     result.errors.push('无法核实已有仓位或计划仓位的保证金档位');
     return;
@@ -371,7 +441,7 @@ export function computePricing(market: Market, plan: Plan, account: Account | nu
   const post: string[] = [];
   const result: Pricing = {
     errors: post, waitForSpread: false, expiresAt: Math.min(expires(gate, opening), expires(short, opening), account ? account.at + 6000 : Infinity),
-    next: '0', batches: null, step: null, gateLimit: null, shortLimit: null, worstBps: null, open: null, close: null,
+    next: '0', batches: null, step: null, gateLimit: null, shortLimit: null, shortEstimate: null, worstBps: null, open: null, close: null,
     gate: null, short: null, orderIM: null, positionIM: null, positionMM: null, requiredMargin: opening ? null : '0',
     roundTripFee: null, roundTripPnl: null, dividendPnl: new D(plan.dividend).times(plan.qty).toFixed(),
   };
@@ -418,7 +488,8 @@ export function computePricing(market: Market, plan: Plan, account: Account | nu
   const minSell = up(new D(sell.bid!).times(new D(1).minus(slip)), sell.rule!.tick);
   // 挂单买价可能低于 Gate 卖一。按对冲滑点下限反推最低可能挂价，给每个后续批次预留起订量。
   const minGate = maker && opening ? D.max(gate.rule.tick, makerGatePrice(gate, plan, minSell)) : new D(gate.ask);
-  const qty = batchSize(result, plan, remaining, gate.rule, short.rule, minGate, minSell);
+  const minShort = opening && usesMarketHedge(plan) && short.mark ? D.min(minSell, short.mark) : minSell;
+  const qty = batchSize(result, plan, remaining, gate.rule, short.rule, minGate, minShort);
   if (!qty) return finish(false);
   if (!opening && account) {
     const min = D.max(gate.rule.min, short.rule.min);
@@ -477,7 +548,7 @@ export function pricePlan(market: Market, plan: Plan, now: number, account: Acco
 // 账户已核对归属且只移除了本张挂单。remaining 包括未对冲的增量，故 Gate 只需检查尚未成交部分。
 // 挂单 IM 已冻结，空腿按剩余全部敞口查可用额。任何一项不满足都应撤核，不直接按新价改挂。
 export function trackMaker(market: Market, plan: Plan, now: number, account: Account,
-  makerPrice: string, originalLimit: string, remaining: string, base = '0'): boolean {
+  makerPrice: string, originalLimit: string | null, remaining: string, base = '0'): boolean {
   const { gate, short } = market, opening = plan.action === 'open';
   if (!isMakerMode(plan.mode) || gate.venue !== 'GATE' || short.venue !== plan.short
       || !gate.rule || (plan.mode === 'rpi' && gate.rule.supportRpi !== true) || !short.rule || account.openOrders.length
@@ -507,6 +578,15 @@ export function trackMaker(market: Market, plan: Plan, now: number, account: Acc
   if (!depth) return false;
   const last = (opening ? down : up)(depth.last, short.rule.tick);
   if (!makerGatePrice(gate, plan, last).eq(makerPrice)) return false;
+  if (usesMarketHedge(plan)) {
+    const slip = new D(plan.slippageBps).div(10000);
+    const slipLimit = opening
+      ? up(new D(short.bid!).times(new D(1).minus(slip)), short.rule.tick)
+      : down(new D(short.ask!).times(slip.plus(1)), short.rule.tick);
+    if (opening ? last.lt(slipLimit) : last.gt(slipLimit)) return false;
+    return checkMarketHedge(short, plan, now, remaining, account).length === 0;
+  }
+  if (!originalLimit) return false;
   const limit = makerHedgeLimit(short, plan, makerPrice, originalLimit);
   return checkHedge(short, plan, now, remaining, limit, account).length === 0;
 }
@@ -548,6 +628,58 @@ export function checkHedge(market: Market | Quote, plan: Plan, now: number, qty:
     }
     if (account) {
       const required = requiredForLeg(q, limit, shares, held, multiple, tiers, plan.feeBps);
+      if (!required) errors.push('无法核实对冲腿保证金档位');
+      else if (new D(account.available).lt(required)) errors.push('对冲腿可用保证金不足');
+    }
+  }
+  return errors;
+}
+
+// Gate 挂单已成交后的 Binance 市价对冲复核：不再因价格越过 spreadBps/slippageBps 拒单，
+// 但仍严格核对行情新鲜度、规则与数量步长/最小名义额/maxMarket、盘口深度覆盖、持仓与保证金/风险档位/容量。
+export function checkMarketHedge(market: Market | Quote, plan: Plan, now: number, qty: string, account?: Account): string[] {
+  const q = 'short' in market ? market.short : market;
+  const opening = plan.action === 'open';
+  const errors = quoteErrors(q, now, opening);
+  if (!usesMarketHedge(plan) || q.venue !== plan.short) errors.push('对冲场所或模式不匹配');
+  if (!q.rule || !q.mark || !q.bid || !q.ask || !new D(q.mark).gt(0) || !new D(q.bid).gt(0) || !new D(q.ask).gt(0)) {
+    if (!errors.length) errors.push('对冲盘口或标记价无效');
+    return errors;
+  }
+  const shares = new D(qty);
+  if (!shares.isFinite() || !shares.gt(0) || !shares.mod(q.rule.step).isZero()
+    || shares.lt(q.rule.min) || shares.gt(q.rule.maxMarket)) {
+    errors.push('对冲腿数量不符合市价单最新规则');
+  }
+  const value = shares.isFinite() && shares.gt(0) ? fill(opening ? q.bids : q.asks, shares) : null;
+  if (!value) errors.push('对冲盘口深度不足以覆盖市价对冲');
+  if (opening && shares.isFinite() && shares.gt(0)) {
+    const minPrice = D.min(q.mark, q.bid, value?.last ?? q.bid);
+    if (!minPrice.gt(0) || shares.lt(minimum(q.rule, minPrice, true))) errors.push('对冲腿数量低于市价单最小名义额');
+  }
+  if (account) {
+    if (opening && (account.openBlocked || !new D(account.leverage[plan.short]).eq(plan.shortLeverage))) {
+      errors.push('空腿账户风险或杠杆已变化');
+    }
+    if (!opening && new D(account.positions[plan.short]).neg().lt(shares)) errors.push('对冲数量超出实际可平空仓');
+  }
+  if (opening && shares.isFinite() && shares.gt(0)) {
+    const refPrice = value?.last ?? new D(q.bid);
+    const worst = shares.times(D.max(q.mark, q.bid, refPrice));
+    if (q.capacity !== null && worst.gt(q.capacity)) errors.push('对冲腿开仓容量不足');
+    const held = account ? new D(account.positions[plan.short]).neg() : new D(0);
+    const multiple = new D(account ? account.leverage[plan.short] : plan.shortLeverage);
+    const tiers = account?.risks[plan.short] ?? q.rule.tiers;
+    const positionMax = account && !held.isZero() ? account.positionMaxLeverage?.[plan.short] : undefined;
+    const total = held.plus(shares).times(q.mark);
+    const first = tierAt(tiers, total), last = tierAt(tiers, held.times(q.mark).plus(worst));
+    if (held.lt(0) || first < 0 || last < 0 || positionMax === null
+        || (positionMax && multiple.gt(positionMax))
+        || tiers.slice(first, last + 1).some(t => multiple.gt(t.leverage))) {
+      errors.push('对冲腿风险档位或杠杆已变化');
+    }
+    if (account) {
+      const required = requiredForMarketShort(q, refPrice, shares, held, multiple, tiers, plan.feeBps, plan.slippageBps);
       if (!required) errors.push('无法核实对冲腿保证金档位');
       else if (new D(account.available).lt(required)) errors.push('对冲腿可用保证金不足');
     }

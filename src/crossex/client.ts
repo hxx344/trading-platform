@@ -8,7 +8,7 @@ import { validateCredentials } from './credentials.ts';
 import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
-import { batchPrefix, incremental, iocBatch, isMakerTif, makerBatch } from './types.ts';
+import { batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, makerBatch } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, Intent, Observation, Order, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
@@ -73,6 +73,7 @@ function proofClock(sentAt: number) {
 
 type Row = Record<string, unknown>;
 const absent = (v: unknown) => v == null || v === '';
+const isMarketTif = (v: unknown) => absent(v) || v === 'IOC' || v === 'GTC';
 function check(valid: unknown, message = 'CrossEx 返回数据缺失或异常，无法确认结果'): asserts valid {
   if (!valid) throw new Error(message);
 }
@@ -84,6 +85,10 @@ function amount(value: unknown, sign: 'any' | 'positive' | 'nonnegative' = 'any'
   return n.toFixed();
 }
 const cmp = (x: string, y: string) => new Decimal(x).cmp(y);
+function validMarketPrice(price: string, filled: string, average: string | null): boolean {
+  if (price === '' || price === '0') return true;
+  return filled !== '0' && average !== null && cmp(price, average) === 0;
+}
 
 // Fail-soft display-only parsers. Malformed optional fee/role fields must never break
 // live order settlement (lookup/matchOrder) or missing-order trade exclusion (proveMissing).
@@ -239,14 +244,25 @@ function parseOrder(row: Row, venue: Venue): Order {
     fee = optionalDecimal(row.fee);
     if (fee !== undefined) feeCoin = optionalCoin(row.fee_coin);
   }
+  const market = row.type === 'MARKET';
+  let price: string;
+  if (market) {
+    const rawPrice = absent(row.price) ? '' : amount(row.price, 'nonnegative');
+    price = rawPrice === '0' ? '' : rawPrice;
+  } else {
+    price = amount(row.price, 'nonnegative');
+  }
   const tif = row.time_in_force;
+  const common = row.position_side === 'NONE' && (row.attribute == null || row.attribute === 'COMMON') && row.user_id != null;
+  const verifiedLimit = incremental(tif) && row.type === 'LIMIT' && common;
+  const verifiedMarket = market && isMarketTif(tif) && common;
   const rejection = (state === 'FAIL' || state === 'REJECT') ? orderRefusal(row.reason, tif)?.message : undefined;
   return {
     venue, side, text, id: id(row.order_id), qty, filled, average,
-    price: amount(row.price, 'nonnegative'), reduceOnly: reduce_only === 'true',
+    price, reduceOnly: reduce_only === 'true',
     status: state, terminal: FINISHED.has(state), at: timestamp(row.update_time),
-    ...(incremental(tif) && row.type === 'LIMIT' && row.position_side === 'NONE'
-      && (row.attribute == null || row.attribute === 'COMMON') && row.user_id != null ? { tif } : {}),
+    ...(market ? { orderType: 'MARKET' as const } : {}),
+    ...(verifiedLimit ? { tif } : verifiedMarket ? { tif: 'IOC' as const } : {}),
     ...(rejection ? { rejection } : {}),
     ...(executedAmount !== undefined ? { executedAmount } : {}),
     ...(fee !== undefined ? { fee } : {}),
@@ -424,9 +440,15 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
 
 function validIntent(intent: Intent): void {
   check(VENUES.includes(intent.venue) && typeof intent.reduceOnly === 'boolean');
+  check(intent.orderType === undefined || intent.orderType === 'LIMIT' || intent.orderType === 'MARKET');
   const buy = (intent.venue === 'GATE') !== intent.reduceOnly;
   check(intent.side === (buy ? 'BUY' : 'SELL'));
   check(typeof intent.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(intent.text));
+  if (isMarketOrder(intent)) {
+    check(intent.venue === 'BINANCE' && intent.tif === 'IOC' && iocBatch(intent.text) && intent.price === '');
+    amount(intent.qty, 'positive');
+    return;
+  }
   if (intent.tif === undefined || intent.tif === 'FOK') check(!batchPrefix.test(intent.text));
   else if (intent.venue === 'GATE') check(makerBatch(intent.text, intent.tif));
   else check(intent.tif === 'IOC' && iocBatch(intent.text));
@@ -437,9 +459,21 @@ function validIntent(intent: Intent): void {
 function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string | null): Order {
   check(isRecord(raw) && koru(raw, uid) === intent.venue);
   check(!uid || raw.user_id === uid, 'CrossEx 委托账户不一致');
-  check(raw.type === 'LIMIT' && raw.time_in_force === (intent.tif ?? 'FOK') && raw.position_side === 'NONE');
+  const market = isMarketOrder(intent);
+  if (market) {
+    check(raw.type === 'MARKET' && isMarketTif(raw.time_in_force) && raw.position_side === 'NONE'
+      && (raw.attribute == null || raw.attribute === 'COMMON'));
+  } else {
+    check(raw.type === 'LIMIT' && raw.time_in_force === (intent.tif ?? 'FOK') && raw.position_side === 'NONE');
+  }
   const order = parseOrder(raw, intent.venue);
-  check((order.tif ?? 'FOK') === (intent.tif ?? 'FOK'));
+  if (market) {
+    check(order.orderType === 'MARKET' && order.tif === 'IOC');
+    check((orderId == null || order.id === orderId) && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
+      order.qty === amount(intent.qty) && validMarketPrice(order.price, order.filled, order.average), 'CrossEx 委托回报与原请求不一致');
+    return order;
+  }
+  check(order.orderType === undefined && (order.tif ?? 'FOK') === (intent.tif ?? 'FOK'));
   check((orderId == null || order.id === orderId) && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
     order.qty === amount(intent.qty) && order.price === amount(intent.price), 'CrossEx 委托回报与原请求不一致');
   if (order.average) {
@@ -496,17 +530,34 @@ function observation(row: Row, trade: boolean): Observation {
 }
 
 function paramConflict(row: Row, intent: Intent, trade: boolean) {
+  const inc = isIncrementalOrder(intent);
+  const market = isMarketOrder(intent);
   if ((!absent(row.text) && row.text !== intent.text) ||
       (!absent(row.client_order_id) && row.client_order_id !== intent.text) ||
       (row.symbol != null && row.symbol !== symbol(intent.venue)) || (row.side != null && row.side !== intent.side) ||
       (row.exchange_type != null && row.exchange_type !== intent.venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
-      (incremental(intent.tif) && !absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
-      (row.position_side != null && row.position_side !== 'NONE' && !(incremental(intent.tif) && trade && row.position_side === '')) ||
+      (inc && !absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
+      (row.position_side != null && row.position_side !== 'NONE' && !(inc && trade && row.position_side === '')) ||
       (row.reduce_only != null && row.reduce_only !== String(intent.reduceOnly))) return true;
   if (trade) return false;
-  return (row.qty != null && !usable(() => cmp(amount(row.qty, 'positive'), intent.qty) === 0)) ||
-    (row.price != null && !usable(() => cmp(amount(row.price, 'positive'), intent.price) === 0)) ||
-    (incremental(intent.tif) && row.attribute != null && row.attribute !== 'COMMON') ||
+  if (row.qty != null && !usable(() => cmp(amount(row.qty, 'positive'), intent.qty) === 0)) return true;
+  if (inc && row.attribute != null && row.attribute !== 'COMMON') return true;
+  if (market) {
+    if (row.type != null && row.type !== 'MARKET') return true;
+    if (!isMarketTif(row.time_in_force)) return true;
+    if (!absent(row.price)) {
+      const ok = usable(() => {
+        const p = amount(row.price, 'nonnegative');
+        if (p === '0') return true;
+        const f = amount(row.executed_qty, 'positive');
+        const avg = amount(row.executed_avg_price, 'positive');
+        return Boolean(f) && cmp(p, avg) === 0;
+      });
+      if (!ok) return true;
+    }
+    return false;
+  }
+  return (row.price != null && !usable(() => cmp(amount(row.price, 'positive'), intent.price) === 0)) ||
     (row.type != null && row.type !== 'LIMIT') || (row.time_in_force != null && row.time_in_force !== (intent.tif ?? 'FOK'));
 }
 
@@ -540,26 +591,27 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       if (kind && (row.text || row.client_order_id || row.order_id)) other = true;
       continue;
     }
+    const inc = isIncrementalOrder(intent);
     if ((kind === 'detail' && row.user_id == null) || paramConflict(row, intent, trade)) {
-      seen.push(incremental(intent.tif) ? { conflict: true, identityConflict: true } : {});
+      seen.push(inc ? { conflict: true, identityConflict: true } : {});
       conflict = true;
       continue;
     }
     const fact = observation(row, trade);
     // A malformed explicit ID on the matching text is not a missing ID. Reject
     // it before binding too, when there may be no later copy of this row.
-    const idConflict = !absent(row.order_id) && (known ? row.order_id !== known : incremental(intent.tif) && !fact.orderId);
+    const idConflict = !absent(row.order_id) && (known ? row.order_id !== known : inc && !fact.orderId);
     if (idConflict) {
-      seen.push({ conflict: true, ...(incremental(intent.tif) ? { identityConflict: true } : {}), ...(fact.positive ? { positive: true } : {}) });
+      seen.push({ conflict: true, ...(inc ? { identityConflict: true } : {}), ...(fact.positive ? { positive: true } : {}) });
       conflict = true;
       continue;
     }
     const prices = trade ? [row.price] : [row.executed_avg_price, row.last_executed_price];
-    if ((fact.filled && cmp(fact.filled, intent.qty) > 0) || prices.some(value => {
+    if ((fact.filled && cmp(fact.filled, intent.qty) > 0) || (!isMarketOrder(intent) && prices.some(value => {
       if (absent(value)) return false;
       const price = usable(() => amount(value, 'positive'));
       return price && (intent.side === 'BUY' ? cmp(price, intent.price) > 0 : cmp(price, intent.price) < 0);
-    })) {
+    }))) {
       delete fact.filled;
       fact.conflict = fact.positive = true;
       conflict = true;
@@ -575,7 +627,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
 export function collectEvidence(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'exact' | 'detail') {
   const result = classify(watch, lines, kind);
   const aliases: Observation[] = [];
-  if (incremental(watch.intent.tif) && !watch.orderId && !result.seen.some(fact => fact.orderId)) {
+  if (isIncrementalOrder(watch.intent) && !watch.orderId && !result.seen.some(fact => fact.orderId)) {
     for (const line of lines) {
       const { row } = line;
       if ((row.user_id != null && row.user_id !== watch.uid) ||
@@ -637,9 +689,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   let uid = expectedUid;
   function bound(watch?: ReadWatch, intent?: Intent, orderId?: string | null) {
     if (!watch) return;
+    const samePrice = (a: Intent, b: Intent) =>
+      isMarketOrder(a) ? a.price === '' && b.price === '' : cmp(a.price, b.price) === 0;
     if ((uid && uid !== watch.uid) || (intent && (!('intent' in watch) || watch.intent.text !== intent.text ||
-        watch.intent.venue !== intent.venue || watch.intent.side !== intent.side || (watch.intent.tif ?? 'FOK') !== (intent.tif ?? 'FOK') ||
-        watch.intent.reduceOnly !== intent.reduceOnly || cmp(watch.intent.price, intent.price) !== 0 ||
+        watch.intent.venue !== intent.venue || watch.intent.side !== intent.side ||
+        (watch.intent.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT') ||
+        (watch.intent.tif ?? 'FOK') !== (intent.tif ?? 'FOK') ||
+        watch.intent.reduceOnly !== intent.reduceOnly || !samePrice(watch.intent, intent) ||
         cmp(watch.intent.qty, intent.qty) !== 0)) ||
         (orderId && 'orderId' in watch && watch.orderId && orderId !== watch.orderId)) throw new OrderEvidence(true);
   }
@@ -686,7 +742,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   }
   const get = async (path: string, query?: string) => dataOf(await request('GET', path, query));
   async function post(path: 'orders' | 'positions/leverage', payload: Row, watch?: EvidenceWatch) {
-    const reply = await request('POST', path, '', payload, incremental(payload.time_in_force) ? LIVE_LEG_TIMEOUT : undefined);
+    const reply = await request('POST', path, '', payload,
+      (incremental(payload.time_in_force) || payload.type === 'MARKET') ? LIVE_LEG_TIMEOUT : undefined);
     const error = reply.data;
     observe(watch, error, 'exact');
     if (path === 'orders' && reply.status !== 200 && reply.status !== 202 && orderSignal(error)) throw new OrderEvidence();
@@ -873,15 +930,14 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     async place(intent, watch, ws) {
       try {
         validIntent(intent);
-        if (incremental(intent.tif)) check(id(uid) && beforeSubmit);
+        if (isIncrementalOrder(intent)) check(id(uid) && beforeSubmit);
       } catch { throw new OrderRejected('CrossEx 委托参数不合法，委托未发出'); }
       bound(watch, intent);
       const { side, qty, price, venue, text, reduceOnly } = intent;
-      const payload = {
-        symbol: symbol(venue), text, side, qty, price, type: 'LIMIT', time_in_force: intent.tif ?? 'FOK',
-        position_side: 'NONE', reduce_only: reduceOnly,
-      };
-      const sent = incremental(intent.tif) ? command(ws, 'place_order', payload, watch) : undefined;
+      const payload: Row = isMarketOrder(intent)
+        ? { symbol: symbol(venue), text, side, qty, type: 'MARKET', time_in_force: 'IOC', position_side: 'NONE', reduce_only: reduceOnly }
+        : { symbol: symbol(venue), text, side, qty, price, type: 'LIMIT', time_in_force: intent.tif ?? 'FOK', position_side: 'NONE', reduce_only: reduceOnly };
+      const sent = isIncrementalOrder(intent) ? command(ws, 'place_order', payload, watch) : undefined;
       const result = await (sent ?? post('orders', { ...payload, reduce_only: String(reduceOnly) }, watch));
       try {
         check(isRecord(result) && result.text === text);
@@ -890,7 +946,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     },
     async cancel(intent, orderId, watch, ws) {
       validIntent(intent);
-      check(isMakerTif(intent.tif) && id(uid) && beforeSubmit, 'CrossEx 仅可撤销本任务的 Gate 挂单');
+      check(!isMarketOrder(intent) && isMakerTif(intent.tif) && id(uid) && beforeSubmit, 'CrossEx 仅可撤销本任务的 Gate 挂单');
       bound(watch, intent, orderId);
       const sent = command(ws, 'cancel_order', id(orderId), watch);
       if (sent) { await sent; return; }
@@ -908,8 +964,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     async lookup(intent, orderId, watch) {
       validIntent(intent);
       bound(watch, intent, orderId);
-      const timeout = incremental(intent.tif) ? LIVE_LEG_TIMEOUT : undefined;
-      if (incremental(intent.tif)) id(uid);
+      const inc = isIncrementalOrder(intent);
+      const timeout = inc ? LIVE_LEG_TIMEOUT : undefined;
+      if (inc) id(uid);
       if (watch && orderId && !watch.orderId) watch = { ...watch, orderId };
       const reply = await detail(orderId == null ? intent.text : id(orderId), watch, timeout);
       let data = reply?.data;
@@ -927,7 +984,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     },
     async proveMissing(intent, sentAt, watch) {
       validIntent(intent);
-      check((intent.tif ?? 'FOK') === 'FOK', 'CrossEx 仅限双 FOK 执行查无归档');
+      check(!isMarketOrder(intent) && (intent.tif ?? 'FOK') === 'FOK', 'CrossEx 仅限双 FOK 执行查无归档');
       bound(watch, intent);
       const user = id(uid);
       const clock = proofClock(sentAt);

@@ -5,7 +5,7 @@ import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import {
   availableToClose, balanceBarrier, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
   confirmedRefusal, confirmMode, costTone, costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal,
-  formatFee, formatFeeSummary, formatMarginRate, inferGateAvgPrice, leverageDraft, matchedBase, ownershipError, positionMetrics,
+  formatFee, formatFeeSummary, formatMarginRate, historyModeLabel, inferGateAvgPrice, leverageDraft, matchedBase, modeLabel, ownershipError, positionMetrics,
   previewLimits, refusalHint, remainingMargin, residualSummary, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH,
   summary, toClose, toPlan,
 } from '../src/crossex/crossex-form.ts';
@@ -80,7 +80,7 @@ test('仅同一原号已核实拒绝才使用白名单提示，不回显拼接�
   assert.equal(confirmedRefusal('this-id', hint, new Error('仍在核对原请求 this-id')), null);
 });
 
-test('旧委托保持双 FOK，明确选择 RPI 进入预览、启动及继续确认，单批也可分笔对冲', () => {
+test('旧委托保持双 FOK，明确选择 RPI 进入预览、启动及继续确认，Binance 显示市价对冲、OKX 保持限价 IOC', () => {
   const draft = { ...DEFAULT_DRAFT, timed: false, qty: '5', unit: 'quantity' };
   const fok = toPlan(draft, market, null);
   assert.equal(fok.mode, undefined);
@@ -91,29 +91,56 @@ test('旧委托保持双 FOK，明确选择 RPI 进入预览、启动及继续�
   const plan = toPlan({ ...draft, mode: 'rpi', ...toClose({ owned }, 'BINANCE') }, market, null);
   assert.equal(plan.mode, 'rpi');
   assert.deepEqual(confirmMode(plan), { mode: 'rpi' });
-  assert.match(summary(plan), /只减平仓.*卖出 Gate，买入 Binance\nGate RPI 挂单.*限价 IOC 对冲/);
-  assert.match(previewLimits({ plan, pricing: { next: '5', gateLimit: '10', shortLimit: '9.99' } }),
-    /RPI 挂单价 10，Binance IOC 保护价 9\.99/);
+  assert.match(summary(plan), /只减平仓.*卖出 Gate，买入 Binance\nGate RPI 挂单，Binance 按实际成交增量立即用市价单对冲（无保护限价）/);
+  assert.match(summary(plan), /挂单前对冲滑点上限 10 bp（市价单不设限价）/);
+  assert.match(previewLimits({ plan, pricing: { next: '5', gateLimit: '10', shortLimit: null, shortEstimate: '9.99' } }),
+    /RPI 挂单价 10 USDT，Binance 市价立即对冲（当前吃单末档 9\.99 USDT，无保护限价）/);
   const job = { status: 'paused', plan, done: '0' };
   const account = { uid: '42', positions: owned, at: 10000, openOrders: [] };
   const state = { revision: 8, job, account, owned };
   assert.deepEqual(resumeScope(state, 10000), { uid: '42', remaining: '5', revision: 8, mode: 'rpi' });
   assert.equal(resumeScope({ ...state, job: { ...job, ioc: {} } }, 10000), null);
+
+  // OKX retains LIMIT/IOC copy and mode labels; modeLabel distinguishes legacy Binance LIMIT vs MARKET pairs
+  const okxMarket = { ...market, short: { venue: 'OKX', mark: '10.01', rule: { step: '0.01' } } };
+  const okxOwned = { GATE: '5', BINANCE: '0', OKX: '-5' };
+  const okxPlan = toPlan({ ...draft, short: 'OKX', mode: 'rpi', ...toClose({ owned: okxOwned }, 'OKX') }, okxMarket, null);
+  assert.match(summary(okxPlan), /Gate RPI 挂单，OKX 按实际成交增量用限价 IOC 对冲/);
+  assert.match(previewLimits({ plan: okxPlan, pricing: { next: '5', gateLimit: '10', shortLimit: '9.99', shortEstimate: '9.99' } }),
+    /RPI 挂单价 10，OKX IOC 保护价 9\.99 USDT/);
+  assert.equal(modeLabel('maker', 'BINANCE'), '普通 Maker + 市价');
+  assert.equal(modeLabel('rpi', 'BINANCE'), 'RPI + 市价');
+  assert.equal(modeLabel('maker', 'OKX'), '普通 Maker + IOC');
+  assert.equal(modeLabel('rpi', 'OKX'), 'RPI + IOC');
+  assert.equal(modeLabel('maker', 'BINANCE', 'MARKET'), '普通 Maker + 市价');
+  assert.equal(modeLabel('maker', 'BINANCE', 'LIMIT'), '普通 Maker + IOC');
+  assert.equal(modeLabel('fok', 'BINANCE'), '双 FOK');
+  assert.equal(historyModeLabel({ mode: 'maker', shortVenue: 'BINANCE', fokRepair: 'full' }), '普通 Maker + FOK 补对冲');
+  assert.equal(historyModeLabel({ mode: 'rpi', shortVenue: 'BINANCE', fokRepair: 'full' }), 'RPI + FOK 补对冲');
+  assert.equal(historyModeLabel({ mode: 'maker', shortVenue: 'BINANCE', hedgeOrderType: 'MARKET', fokRepair: 'partial' }), '普通 Maker + 市价 · 含 FOK 补对冲');
+  assert.equal(historyModeLabel({ mode: 'maker', shortVenue: 'BINANCE', hedgeOrderType: 'LIMIT', fokRepair: 'partial' }), '普通 Maker + IOC · 含 FOK 补对冲');
+  assert.equal(historyModeLabel({ mode: 'rpi', shortVenue: 'BINANCE', hedgeOrderType: 'MARKET' }), 'RPI + 市价');
+  assert.equal(historyModeLabel({ mode: 'fok', shortVenue: 'BINANCE' }), '双 FOK');
 });
 
-test('普通 Maker 分时开仓和平仓预览、启动、继续确认携带原模式，显示真实对冲场所与保护价', () => {
+test('普通 Maker 分时开仓和平仓预览、启动、继续确认携带原模式，区分 Binance 市价与 OKX 限价 IOC', () => {
   const draft = { ...DEFAULT_DRAFT, mode: 'maker', slice: '3', intervalSec: '15', qty: '5', unit: 'quantity' };
   const owned = { GATE: '5', BINANCE: '-5', OKX: '0' };
   const account = { uid: '42', positions: owned, at: 10000, openOrders: [] };
   for (const action of ['open', 'close']) {
     const plan = toPlan({ ...draft, action }, market, null);
     assert.deepEqual(confirmMode(plan), { mode: 'maker' });
-    assert.match(summary(plan), /Gate 普通 Maker 挂单，Binance.*限价 IOC 对冲\n.*每批最多 3 股，间隔 15 秒/);
-    assert.match(previewLimits({ plan, pricing: { next: '3', gateLimit: '10', shortLimit: '9.99' } }),
-      /普通 Maker 挂单价 10，Binance IOC 保护价 9\.99/);
+    assert.match(summary(plan), /Gate 普通 Maker 挂单，Binance 按实际成交增量立即用市价单对冲（无保护限价）\n.*每批最多 3 股，间隔 15 秒/);
+    assert.match(previewLimits({ plan, pricing: { next: '3', gateLimit: '10', shortLimit: null, shortEstimate: '9.99' } }),
+      /普通 Maker 挂单价 10 USDT，Binance 市价立即对冲（当前吃单末档 9\.99 USDT，无保护限价）/);
     const job = { status: 'paused', plan, done: '0', startOwned: '5' };
     assert.deepEqual(resumeScope({ revision: 8, job, account, owned }, 10000), { uid: '42', remaining: '5', revision: 8, mode: 'maker' });
   }
+  const okxMarket = { ...market, short: { venue: 'OKX', mark: '10.01', rule: { step: '0.01' } } };
+  const okxPlan = toPlan({ ...draft, short: 'OKX', action: 'open' }, okxMarket, null);
+  assert.match(summary(okxPlan), /Gate 普通 Maker 挂单，OKX 按实际成交增量用限价 IOC 对冲/);
+  assert.match(previewLimits({ plan: okxPlan, pricing: { next: '3', gateLimit: '10', shortLimit: '9.99', shortEstimate: '9.99' } }),
+    /普通 Maker 挂单价 10，OKX IOC 保护价 9\.99 USDT/);
 });
 
 test('空输入、越界、组合切换期间的旧盘口均不生成计划', () => {
@@ -259,6 +286,21 @@ test('拆分剩余保证金计算与时效校验，结果与 remainingMargin 一
   assert.deepEqual(checkRemainingMargin(computedWait, waitState, now + 5999), checkedWait);
   assert.equal(evaluatePricing(computedWait.base, waitState.market, waitState.account, now + 6000).waitForSpread, false);
   assert.equal(checkRemainingMargin(computedWait, waitState, now + 6000), null);
+  for (const mode of ['maker', 'rpi']) {
+    const gateQuote = { ...quote('GATE'), rule: { ...quote('GATE').rule, supportRpi: true } };
+    const marketState = {
+      ...state,
+      market: { gate: gateQuote, short: quote('BINANCE') },
+      job: { ...state.job, plan: { ...plan, mode } },
+    };
+    const comp = computeRemainingMargin(marketState);
+    assert.ok(comp);
+    assert.equal(comp.base.pricing.shortLimit, null);
+    assert.ok(comp.base.pricing.shortEstimate);
+    const rem = checkRemainingMargin(comp, marketState, now);
+    assert.ok(rem && rem.qty === '1000' && Number(rem.margin) > 0);
+    assert.equal(checkRemainingMargin(comp, marketState, now + 6000), null);
+  }
   for (const patch of [
     { job: null },
     { job: { ...state.job, status: 'stopped' } },
@@ -506,11 +548,19 @@ test('残腿摘要、旧版 v0.313.1 现场推断 resumeHedgeScope、一键平�
     '可用保证金不足以补齐缺失腿，请改用只减平仓模式',
     '目标价位流动性不足，FOK/IOC 未成交',
     '请重新确认执行模式',
+    '单笔超过市价单上限，请调低每批股数',
+    '对冲盘口深度不足以覆盖市价对冲',
+    '市价对冲终态未确认，未再次对冲',
+    'IOC 终态未确认，未再次对冲',
+    'Gate 撤单终态未确认，请立即到 CrossEx 核对余单',
+    '未查到原委托，禁止重发',
+    '市价对冲与原挂单批次或方向不符',
+    '执行模式与在途委托不符，请人工核对',
   ]) {
     assert.ok(refusalHint(409, 'precondition_failed', extraHint), extraHint);
   }
 
-  // RPI job with explicit FOK balance pending order CAN archive-missing; without explicit FOK cannot
+  // RPI job with explicit FOK balance pending order CAN archive-missing; without explicit FOK or on MARKET cannot
   const flatAccount = { ...account, positions: { GATE: '0', BINANCE: '0', OKX: '0' } };
   const rpiFokState = {
     account: flatAccount, absentAfter: now, pendingFill: '0',
@@ -518,4 +568,5 @@ test('残腿摘要、旧版 v0.313.1 现场推断 resumeHedgeScope、一键平�
   };
   assert.equal(canArchiveMissing(rpiFokState, now), true);
   assert.equal(canArchiveMissing({ ...rpiFokState, job: { ...rpiFokState.job, pending: { text: 'koru-r-1', tif: 'RPI' } } }, now), false);
+  assert.equal(canArchiveMissing({ ...rpiFokState, job: { ...rpiFokState.job, pending: { text: 'koru-i-1', orderType: 'MARKET', tif: 'IOC' } } }, now), false);
 });

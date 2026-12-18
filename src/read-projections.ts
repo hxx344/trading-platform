@@ -123,6 +123,10 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
     pendingPositive: snap.pendingPositive,
     pendingConflict: snap.pendingConflict,
     pendingTrades: [...snap.pendingTrades],
+    ...(snap.iocId !== undefined ? { iocId: snap.iocId } : {}),
+    ...(snap.iocFill !== undefined ? { iocFill: snap.iocFill } : {}),
+    ...(snap.iocPositive !== undefined ? { iocPositive: snap.iocPositive } : {}),
+    ...(snap.iocConflict !== undefined ? { iocConflict: snap.iocConflict } : {}),
     owned: {
       GATE: snap.owned.GATE,
       BINANCE: snap.owned.BINANCE,
@@ -154,6 +158,7 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
       plan: {
         action: job.plan.action,
         short: job.plan.short,
+        ...(job.plan.mode !== undefined ? { mode: job.plan.mode } : {}),
         qty: job.plan.qty,
         slice: job.plan.slice,
         intervalSec: job.plan.intervalSec,
@@ -165,6 +170,8 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
         dividend: job.plan.dividend,
       },
       pending: job.pending === null ? null : {
+        ...(job.pending.orderType !== undefined ? { orderType: job.pending.orderType } : {}),
+        ...(job.pending.tif !== undefined ? { tif: job.pending.tif } : {}),
         venue: job.pending.venue,
         side: job.pending.side,
         qty: job.pending.qty,
@@ -172,9 +179,23 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
         reduceOnly: job.pending.reduceOnly,
         clientOrderId: job.pending.text,
       },
+      ...(job.ioc === undefined ? {} : {
+        ioc: job.ioc === null ? null : {
+          ...(job.ioc.orderType !== undefined ? { orderType: job.ioc.orderType } : {}),
+          ...(job.ioc.tif !== undefined ? { tif: job.ioc.tif } : {}),
+          venue: job.ioc.venue,
+          side: job.ioc.side,
+          qty: job.ioc.qty,
+          price: job.ioc.price,
+          reduceOnly: job.ioc.reduceOnly,
+          clientOrderId: job.ioc.text,
+        },
+      }),
       lastOrders: job.lastOrders.map(o => ({
         orderId: o.id,
         clientOrderId: o.text,
+        ...(o.orderType !== undefined ? { orderType: o.orderType } : {}),
+        ...(o.tif !== undefined ? { tif: o.tif } : {}),
         venue: o.venue,
         side: o.side,
         qty: o.qty,

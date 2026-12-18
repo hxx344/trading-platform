@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
-import { capturePush, privateReads, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
+import { capturePush, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
 import type { EvidenceWatch, Intent, Observation, ReadBatch } from '../src/crossex/types.ts';
 
@@ -1183,4 +1183,129 @@ test('CrossEx FOK refusal whitelist classifies fatal vs liquidity rejections wit
     unrealizedPnl: '-0.6018',
   });
   assert.equal(acct.positionDetails?.OKX, undefined);
+});
+
+test('CrossEx Binance 市价对冲委托不传 price、按原号与 MARKET 身份采证，拒绝伪装/越界/撤单/查无归档', async () => {
+  const mktBase: Intent = {
+    venue: 'BINANCE', orderType: 'MARKET', tif: 'IOC',
+    text: 'koru-i-' + uuid + '-0123456789abcdef', price: '', qty: '0.1', side: 'SELL', reduceOnly: false,
+  };
+  for (const reduceOnly of [false, true]) {
+    const side = reduceOnly ? 'BUY' : 'SELL';
+    const target: Intent = { ...mktBase, side, reduceOnly };
+    let checked = 0;
+    const { client, calls } = fixture({ orders: { ...ack, text: target.text } }, () => { checked++; }, '19');
+    assert.equal(await client.place(target), ack.order_id);
+    assert.equal(checked, 1);
+    const body = JSON.parse(calls[0].body);
+    assert.equal('price' in body, false);
+    assert.deepEqual(body, {
+      symbol: binance, text: target.text, side, qty: '0.1',
+      type: 'MARKET', time_in_force: 'IOC', position_side: 'NONE', reduce_only: String(reduceOnly),
+    });
+    for (const bad of [
+      { venue: 'OKX' }, { venue: 'GATE', side: reduceOnly ? 'SELL' : 'BUY' },
+      { price: '0' }, { price: '6.45' }, { tif: 'FOK' }, { tif: 'GTC' }, { tif: undefined },
+      { text: 'koru-m-' + uuid }, { qty: '0' }, { side: reduceOnly ? 'SELL' : 'BUY' },
+    ] as Partial<Intent>[]) {
+      await assert.rejects(client.place({ ...target, ...bad } as Intent), OrderRejected);
+    }
+    await assert.rejects(client.cancel!(target, ack.order_id));
+    await assert.rejects(client.proveMissing(target, Date.now() - 180_000), /双 FOK/);
+    assert.equal(calls.length, 1);
+  }
+
+  // parseOrder / lookup / classify / validateReport accept MARKET with blank/0/avg price and IOC/GTC/blank tif
+  const marketRow = {
+    ...order, symbol: binance, side: 'SELL', type: 'MARKET', time_in_force: 'GTC',
+    text: mktBase.text, price: '0', executed_qty: '0.1', executed_avg_price: '6.4400', state: 'FILLED',
+  };
+  for (const patch of [
+    { time_in_force: 'IOC', price: '' },
+    { time_in_force: 'GTC', price: '0' },
+    { time_in_force: undefined, price: undefined },
+    { time_in_force: 'IOC', price: '6.4400' },
+  ]) {
+    const row = { ...marketRow, ...patch };
+    const { watch, seen } = tracker(ack.order_id);
+    watch.intent = mktBase;
+    const found = await missingFixture({ [byId]: row, history_orders: [row] }).client.lookup(mktBase, ack.order_id, watch);
+    assert.equal(found?.orderType, 'MARKET');
+    assert.equal(found?.tif, 'IOC');
+    assert.equal(found?.average, '6.44');
+    assert.equal(found?.price, patch.price === '6.4400' ? '6.44' : '');
+    assert.equal(seen.some(o => o.conflict), false);
+    const stubBook = {
+      blocked: false,
+      iocEvidence: { ...emptyEvidence(), pendingId: ack.order_id, pendingFill: '0.1', pendingUpdate: Number(stamp) },
+      evidence: emptyEvidence(),
+      state: { job: { ioc: mktBase } },
+    } as unknown as Book;
+    validateReport(stubBook, found!, 'ioc');
+  }
+
+  // Reject LIMIT<->MARKET spoofing, disallowed tif, mismatched price, positive price on 0-fill, ADL, wrong position_side, overfill
+  for (const bad of [
+    { type: 'LIMIT', time_in_force: 'IOC', price: '6.44' },
+    { time_in_force: 'FOK' },
+    { time_in_force: 'POC' },
+    { time_in_force: 'RPI' },
+    { price: '6.45' },
+    { state: 'CANCELLED', executed_qty: '0', executed_avg_price: '0', price: '6.45' },
+    { attribute: 'ADL' },
+    { position_side: 'LONG' },
+    { user_id: undefined },
+    { executed_qty: '0.2' },
+    { reduce_only: 'true' },
+  ]) {
+    const { watch, seen } = tracker(ack.order_id);
+    watch.intent = mktBase;
+    await assert.rejects(missingFixture({ [byId]: { ...marketRow, ...bad } }).client.lookup(mktBase, ack.order_id, watch), OrderEvidence);
+    assert.equal(seen.some(o => o.conflict), true, JSON.stringify(bad));
+  }
+
+  // MARKET row must not match a LIMIT intent
+  const limitIntent: Intent = { ...mktBase, orderType: undefined, price: '6.44' };
+  const limitWatch = tracker(ack.order_id);
+  limitWatch.watch.intent = limitIntent;
+  await assert.rejects(missingFixture({ [byId]: marketRow }).client.lookup(limitIntent, ack.order_id, limitWatch.watch), OrderEvidence);
+  assert.equal(limitWatch.seen.some(o => o.conflict), true);
+
+  // validateReport rejects LIMIT order against MARKET intent and vice versa
+  const parsedMarket = await missingFixture({ [byId]: marketRow }).client.lookup(mktBase, ack.order_id);
+  const mkBook = (slotIntent: Intent) => ({
+    blocked: false,
+    iocEvidence: { ...emptyEvidence(), pendingId: ack.order_id, pendingFill: '0.1', pendingUpdate: Number(stamp) },
+    evidence: emptyEvidence(),
+    state: { job: { ioc: slotIntent } },
+  }) as unknown as Book;
+  assert.throws(() => validateReport(mkBook(mktBase), { ...parsedMarket!, orderType: undefined, price: '6.44' }, 'ioc'));
+  assert.throws(() => validateReport(mkBook(limitIntent), parsedMarket!, 'ioc'));
+  assert.throws(() => validateReport(mkBook(mktBase), { ...parsedMarket!, price: '6.45' }, 'ioc'));
+
+  // MARKET history_trades / WS usertrades: adverse execution price accepted, overfill rejected with conflict+positive and no filled credit
+  const tradeWatch = tracker(ack.order_id);
+  tradeWatch.watch.intent = mktBase;
+  const adverseTrade = classify(tradeWatch.watch, evidenceRows([{
+    user_id: '19', symbol: binance, side: 'SELL', order_id: ack.order_id, text: mktBase.text,
+    transaction_id: '7001', qty: '0.1', price: '5.00', create_time: stamp,
+  }], true));
+  assert.equal(adverseTrade.conflict, false);
+  assert.equal(adverseTrade.seen.length, 1);
+  assert.equal(adverseTrade.seen[0].filled, '0.1');
+  assert.equal(adverseTrade.seen[0].tradePrice, '5');
+  const overfillTrade = classify(tradeWatch.watch, evidenceRows([{
+    user_id: '19', symbol: binance, side: 'SELL', order_id: ack.order_id, text: mktBase.text,
+    transaction_id: '7002', qty: '0.2', price: '6.44', create_time: stamp,
+  }], true));
+  assert.equal(overfillTrade.conflict, true);
+  assert.equal(overfillTrade.seen[0].conflict, true);
+  assert.equal(overfillTrade.seen[0].positive, true);
+  assert.equal(overfillTrade.seen[0].filled, undefined);
+
+  // rememberEvidence on an unverified MARKET order (missing tif -> 'UNVERIFIED') flags conflict
+  const unverifiedWatch = tracker(ack.order_id);
+  unverifiedWatch.watch.intent = mktBase;
+  rememberEvidence(unverifiedWatch.watch, [{ ...parsedMarket!, tif: undefined }]);
+  assert.equal(unverifiedWatch.seen.some(o => o.conflict), true);
 });

@@ -1,5 +1,5 @@
 import Decimal from '../vendor/decimal.mjs';
-import { incremental, iocBatch, makerBatch, type MakerMode, type Order, type ShortVenue, type Trade, type Venue } from './types.ts';
+import { incremental, iocBatch, isMarketOrder, makerBatch, type MakerMode, type Order, type OrderType, type ShortVenue, type Trade, type Venue } from './types.ts';
 
 const D = Decimal.clone({ precision: 64 });
 type Dec = InstanceType<typeof D>;
@@ -49,6 +49,7 @@ export interface LegExecution {
 export interface PairedExecution {
   mode?: MakerMode | 'fok';
   fokRepair?: 'full' | 'partial';
+  hedgeOrderType?: OrderType;
   id: string;
   action: 'open' | 'close';
   shortVenue: ShortVenue;
@@ -269,6 +270,7 @@ function matchSameQty(
   gateLegs: InternalLeg[],
   shortLegs: InternalLeg[],
   linked?: MakerMode | 'fok',
+  hedgeOrderType?: OrderType,
 ): { pairs: PairedExecution[]; unmatched: LegExecution[] } {
   if (!gateLegs.length) return { pairs: [], unmatched: shortLegs.map(leg => toPublicLeg(leg, 'unpaired')) };
   if (!shortLegs.length) return { pairs: [], unmatched: gateLegs.map(leg => toPublicLeg(leg, 'unpaired')) };
@@ -352,6 +354,7 @@ function matchSameQty(
     const mode = linked ?? (fokReference.test(gate.text ?? '') && fokReference.test(short.text ?? '') ? 'fok' : undefined);
     return {
       ...(mode ? { mode } : {}),
+      ...(hedgeOrderType ? { hedgeOrderType } : {}),
       id: `${action}:${gate.key}:${short.key}`,
       action,
       shortVenue: short.venue as ShortVenue,
@@ -410,7 +413,7 @@ function matchAction(
   return { pairs, unmatched };
 }
 
-// Linked batch orders (POC/RPI + IOC and Dual-FOK first + delayed/sliced hedges) share an opaque batch id.
+// Linked batch orders (POC/RPI + Market/IOC and Dual-FOK first + delayed/sliced hedges) share an opaque batch id.
 // One-click balance orders (koru-br-/koru-bh-) are standalone repair legs excluded from time-based guess pairing.
 const linkedPrefix = /^koru-[mrifh]-/;
 const balancePrefix = /^koru-b[rh]-/;
@@ -419,17 +422,29 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   const hedges = group.filter(l => l.venue !== 'GATE');
   if (makers.length !== 1 || !hedges.length || group.some(l => l.incomplete || !l.orderId || live.has(l.orderId))) return;
   const gate = makers[0], first = hedges[0], closing = gate.side === 'SELL';
-  const tif = orders.get(gate.orderId!)?.tif;
+  const gateOrder = orders.get(gate.orderId!);
+  if (isMarketOrder(gateOrder)) return;
+  const tif = gateOrder?.tif;
   const maker = makerBatch(gate.text ?? '', tif);
   const fokId = gate.text?.match(/^koru-f-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/)?.[1];
   const id = maker?.id ?? fokId;
   const mode = maker?.mode ?? 'fok';
   if (!id || (!maker && (tif ?? 'FOK') !== 'FOK') || gate.reduceOnly !== closing ||
       new Set(hedges.map(h => h.text)).size !== hedges.length) return;
+  let sawMarket = false;
+  let sawLimitIoc = false;
   if (hedges.some(h => {
     if (h.venue !== first.venue || h.side === gate.side || h.reduceOnly !== closing) return true;
-    const hedgeTif = orders.get(h.orderId!)?.tif ?? 'FOK';
-    if (hedgeTif === 'IOC') return !maker || iocBatch(h.text ?? '') !== id;
+    const hedgeOrder = orders.get(h.orderId!);
+    if (isMarketOrder(hedgeOrder)) {
+      sawMarket = true;
+      return !maker || h.venue !== 'BINANCE' || hedgeOrder?.tif !== 'IOC' || iocBatch(h.text ?? '') !== id;
+    }
+    const hedgeTif = hedgeOrder?.tif ?? 'FOK';
+    if (hedgeTif === 'IOC') {
+      sawLimitIoc = true;
+      return !maker || iocBatch(h.text ?? '') !== id;
+    }
     return hedgeTif !== 'FOK' || !h.text?.startsWith('koru-h-' + id + '-') || !/^[0-9a-f]{16}$/.test(h.text.slice(44));
   })) return;
   const qty = hedges.reduce((n, h) => n.plus(h.qtyDec), new D(0));
@@ -443,7 +458,10 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
     at: Math.max(...hedges.map(h => h.at)), earliestAt: Math.min(...hedges.map(h => h.earliestAt)),
     source: hedges.every(h => h.source === 'trades') ? 'trades' : 'order',
   };
-  const pair = matchSameQty(closing ? 'close' : 'open', [gate], [short], mode).pairs[0];
+  const hedgeOrderType: OrderType | undefined = maker
+    ? (sawMarket ? 'MARKET' : sawLimitIoc ? 'LIMIT' : undefined)
+    : undefined;
+  const pair = matchSameQty(closing ? 'close' : 'open', [gate], [short], mode, hedgeOrderType).pairs[0];
   if (pair && maker) {
     const repairs = hedges.filter(h => h.text?.startsWith('koru-h-')).length;
     if (repairs) pair.fokRepair = repairs === hedges.length ? 'full' : 'partial';
@@ -860,7 +878,7 @@ export function analyzeCrossExHistory(
   }
 
   const hasMaker = opts.makerJob || [...uniqueOrders, ...opts.openOrders ?? []].some(o =>
-    incremental(o.tif) || linkedPrefix.test(o.text) || balancePrefix.test(o.text)) ||
+    incremental(o.tif) || isMarketOrder(o) || linkedPrefix.test(o.text) || balancePrefix.test(o.text)) ||
     uniqueTrades.some(t => linkedPrefix.test(t.text ?? '') || balancePrefix.test(t.text ?? ''));
   for (const [key, fills] of orphanGroups) {
     const first = fills[0];
@@ -915,12 +933,13 @@ export function analyzeCrossExHistory(
   const groups = new Map<string, InternalLeg[]>();
 
   for (const leg of legs) {
-    const tif = leg.orderId ? orderById.get(leg.orderId)?.tif : undefined;
+    const order = leg.orderId ? orderById.get(leg.orderId) : undefined;
+    const tif = order?.tif;
     if (balancePrefix.test(leg.text ?? '')) {
       unmatched.push(toPublicLeg(leg, leg.reason ?? 'unpaired'));
       continue;
     }
-    if (linkedPrefix.test(leg.text ?? '') || incremental(tif)) {
+    if (linkedPrefix.test(leg.text ?? '') || incremental(tif) || isMarketOrder(order)) {
       const key = leg.text?.slice(7, 43) ?? '';
       const group = groups.get(key) ?? [];
       group.push(leg);

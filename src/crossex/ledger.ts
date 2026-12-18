@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
-import { incremental, isMakerMode, type Job, type Observation, type Order, type Receipt, type State, type Venue } from './types.ts';
+import { isIncrementalOrder, isMakerMode, type Job, type Observation, type Order, type Receipt, type State, type Venue } from './types.ts';
 
 export const venues = ['GATE', 'BINANCE', 'OKX'] as const;
 export const flat = () => ({ GATE: '0', BINANCE: '0', OKX: '0' });
@@ -251,7 +251,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         if (interrupted || !evidence || evidence.pendingReads > 0 || !evidence.pendingTrades) {
           update(draft => {
             const e = slot === 'ioc' ? draft.iocEvidence ??= emptyEvidence() : draft;
-            if (isMakerMode(draft.job?.plan.mode) && incremental(draft.job?.[slot]?.tif)
+            if (isMakerMode(draft.job?.plan.mode) && isIncrementalOrder(draft.job?.[slot])
                 && (interrupted || !evidence?.pendingTrades)) {
               e.pendingIdentityConflict = true;
             }

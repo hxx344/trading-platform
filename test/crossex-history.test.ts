@@ -607,3 +607,67 @@ test('双 FOK 延迟/分片补对冲（koru-f-/koru-h-）跨分钟按批次精�
   assert.equal(rpiDelayed.pairs[0].shortPrice, '6.246');
   assert.equal(rpiDelayed.unmatched.length, 0);
 });
+
+test('Binance 普通 Maker / RPI 关联市价对冲按原号汇总，区分市价与旧版限价 IOC，并隔离非法市价单', () => {
+  const b1 = '33333333-4444-5555-6666-777777777777';
+  const makerGate = makeOrder({
+    id: 'mk-g1', tif: 'POC', text: 'koru-m-' + b1, venue: 'GATE', side: 'BUY',
+    qty: '10', filled: '10', price: '10', average: '10', fee: '-0.01', feeCoin: 'USDT', at: T0,
+  });
+  const mkt1 = makeOrder({
+    id: 'mk-b1', orderType: 'MARKET', tif: 'IOC', text: 'koru-i-' + b1 + '-0123456789abcdef',
+    venue: 'BINANCE', side: 'SELL', qty: '4', filled: '4', price: '', average: '10.05', fee: '0.02', feeCoin: 'USDT', at: T0 + 100,
+  });
+  const mkt2 = makeOrder({
+    id: 'mk-b2', orderType: 'MARKET', tif: 'IOC', text: 'koru-i-' + b1 + '-fedcba9876543210',
+    venue: 'BINANCE', side: 'SELL', qty: '6', filled: '6', price: '', average: '10.1', fee: '0.03', feeCoin: 'USDT', at: T0 + 200,
+  });
+  const res = analyzeCrossExHistory([makerGate, mkt1, mkt2], []);
+  assert.equal(res.pairs.length, 1);
+  assert.deepEqual([res.pairs[0].mode, res.pairs[0].hedgeOrderType, res.pairs[0].shortPrice, res.pairs[0].totalCostUsdt],
+    ['maker', 'MARKET', '10.08', '-0.76']);
+
+  // Mixed MARKET koru-i- + delayed FOK koru-h- on RPI pairs cleanly with hedgeOrderType='MARKET' & fokRepair='partial'
+  const b2 = '44444444-5555-6666-7777-888888888888';
+  const mixed = analyzeCrossExHistory([
+    makeOrder({ id: 'mx-g', tif: 'RPI', text: 'koru-r-' + b2, venue: 'GATE', side: 'BUY', qty: '10', filled: '10', average: '10', fee: '0', feeCoin: 'USDT', at: T0 }),
+    makeOrder({ id: 'mx-m', orderType: 'MARKET', tif: 'IOC', text: 'koru-i-' + b2 + '-0000000000000001', venue: 'BINANCE', side: 'SELL', qty: '4', filled: '4', price: '', average: '10.05', fee: '0.01', feeCoin: 'USDT', at: T0 + 50 }),
+    makeOrder({ id: 'mx-h', tif: 'FOK', text: 'koru-h-' + b2 + '-0000000000000002', venue: 'BINANCE', side: 'SELL', qty: '6', filled: '6', price: '10.05', average: '10.1', fee: '0.02', feeCoin: 'USDT', at: T0 + 60000 }),
+  ], []);
+  assert.equal(mixed.pairs.length, 1);
+  assert.deepEqual([mixed.pairs[0].mode, mixed.pairs[0].hedgeOrderType, mixed.pairs[0].fokRepair, mixed.pairs[0].shortPrice],
+    ['rpi', 'MARKET', 'partial', '10.08']);
+
+  // Pure delayed FOK repair on Binance ordinary Maker keeps hedgeOrderType=undefined & fokRepair='full'
+  const b3 = '55555555-6666-7777-8888-999999999999';
+  const pureFok = analyzeCrossExHistory([
+    makeOrder({ id: 'pf-g', tif: 'POC', text: 'koru-m-' + b3, venue: 'GATE', side: 'BUY', qty: '4', filled: '4', average: '10', fee: '0', feeCoin: 'USDT', at: T0 }),
+    makeOrder({ id: 'pf-h', tif: 'FOK', text: 'koru-h-' + b3 + '-0000000000000001', venue: 'BINANCE', side: 'SELL', qty: '4', filled: '4', price: '10.02', average: '10.02', fee: '0.01', feeCoin: 'USDT', at: T0 + 60000 }),
+  ], []);
+  assert.equal(pureFok.pairs.length, 1);
+  assert.deepEqual([pureFok.pairs[0].mode, pureFok.pairs[0].hedgeOrderType, pureFok.pairs[0].fokRepair],
+    ['maker', undefined, 'full']);
+
+  // Legacy Binance LIMIT/IOC and OKX LIMIT/IOC keep hedgeOrderType='LIMIT'
+  const legacy = analyzeCrossExHistory([makerGate, { ...mkt1, orderType: undefined, price: '10.05' }, { ...mkt2, orderType: undefined, price: '10.1' }], []);
+  assert.equal(legacy.pairs[0]?.hedgeOrderType, 'LIMIT');
+  const okxLegacy = analyzeCrossExHistory([
+    makerGate,
+    { ...mkt1, venue: 'OKX', orderType: undefined, price: '10.05' },
+    { ...mkt2, venue: 'OKX', orderType: undefined, price: '10.1' },
+  ], []);
+  assert.equal(okxLegacy.pairs[0]?.hedgeOrderType, 'LIMIT');
+
+  // Reject unverified MARKET (missing tif), OKX MARKET, Gate MARKET, and never time-guess textless MARKET into FOK
+  for (const bad of [
+    [{ ...makerGate }, { ...mkt1, tif: undefined }, { ...mkt2 }],
+    [{ ...makerGate }, { ...mkt1, venue: 'OKX' as const }, { ...mkt2, venue: 'OKX' as const }],
+    [{ ...makerGate, orderType: 'MARKET' as const, price: '' }, mkt1, mkt2],
+    [
+      makeOrder({ id: 'fg', venue: 'GATE', side: 'BUY', text: 'koru-f-11111111-1111-1111-1111-111111111111', at: T0 }),
+      makeOrder({ id: 'fm', orderType: 'MARKET', tif: undefined, venue: 'BINANCE', side: 'SELL', text: '', price: '', average: '10.05', at: T0 + 10 }),
+    ],
+  ]) {
+    assert.equal(analyzeCrossExHistory(bad, []).pairs.length, 0);
+  }
+});

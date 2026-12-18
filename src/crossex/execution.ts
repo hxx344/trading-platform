@@ -7,7 +7,7 @@ import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from '.
 import type { MarketFeed } from './market.ts';
 import { planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { executeMaker, recoverMaker } from './rpi.ts';
-import { isFokMode, isJobFok, isMakerMode, isMakerTif, MAKER_MODES } from './types.ts';
+import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, Intent, Job, Order, PendingHedge, Venue } from './types.ts';
 
 const samePositions = (a: Record<Venue, string>, b: Record<Venue, string>) =>
@@ -83,7 +83,7 @@ export function inferPendingHedge(state: Ledger, now: number): PendingHedge | nu
   );
   if (!gateOrder?.average) return null;
   return {
-    batchId: randomUUID(),
+    batchId: makerBatch(gateOrder.text, gateOrder.tif)?.id ?? gateOrder.text.match(DUAL_FOK_FIRST)?.[1] ?? randomUUID(),
     gateFilled: info.residualQty,
     gateAvgPrice: gateOrder.average,
     hedgedQty: '0',

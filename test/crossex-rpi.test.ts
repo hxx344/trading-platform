@@ -29,6 +29,7 @@ async function fixture(t: TestContext) {
     notify: (_data: unknown, _trade: boolean) => {}, lost: () => {},
     placing: (_o: Order) => {}, onCancel: () => {}, onAccount: (): void | Promise<void> => {}, onSleep: async () => {},
     beforeAck: null as ((o: Order) => Promise<void>) | null,
+    beforeCancelAck: null as (() => Promise<void>) | null, balanceCapacity: null as boolean | null,
     page: null as { orders: Order[]; trades: Trade[] } | null,
     report: (o: Order) => o,
     lockHeld: false, beforeLookup: async () => {}, misses: 0, supportRpi: true,
@@ -69,7 +70,7 @@ async function fixture(t: TestContext) {
       async readQuote(venue, options) {
         assert.equal(options?.fresh, true);
         assert.equal(options.funding, false);
-        assert.equal(options.capacity, !maker().reduceOnly);
+        assert.equal(options.capacity, flags.balanceCapacity ?? !maker().reduceOnly);
         return flags.onShort(quote(venue));
       },
     },
@@ -112,6 +113,7 @@ async function fixture(t: TestContext) {
         assert.deepEqual([intent.text, intent.tif], [o.text, o.tif]);
         canceled.push(id);
         flags.onCancel();
+        if (flags.beforeCancelAck) await flags.beforeCancelAck();
         if (!flags.ackOnly) fill(o, o.filled, true);
       },
       async proveMissing() { assert.fail(); }, async setLeverage() { assert.fail(); },
@@ -271,7 +273,11 @@ for (const kind of ['account-first', 'trade-only', 'superseded', 'external']) {
     const tick = f.tick();
     try {
       await turn();
-      if (kind === 'account-first') cumulative();
+      if (kind === 'account-first') {
+        assert.deepEqual(lookups, ['2']);
+        assert.equal(f.orders[1]?.qty, '2');
+        cumulative();
+      }
       if (kind === 'superseded' || kind === 'external') {
         assert.deepEqual(lookups, ['2']);
         assert.equal(f.orders.length, 1);
@@ -299,6 +305,68 @@ for (const kind of ['account-first', 'trade-only', 'superseded', 'external']) {
     }
   });
 }
+
+for (const kind of ['no-push', 'stale-trade', 'same-ms', 'unexplained']) {
+  test('跟踪账户先看到末笔 4 股且无活单，立即重核原号，不以仓位入账 ' + kind, async t => {
+    const f = await fixture(t), x = f.flags;
+    await f.start({ mode: 'maker' });
+    let release!: () => void, tracking = false;
+    const slow = new Promise<void>(resolve => { release = resolve; });
+    const reports: string[] = [];
+    x.placing = o => { if (o.venue === 'GATE') f.fill(o, '6'); };
+    x.onRead = async () => {
+      if (!f.orders.length || tracking) return;
+      tracking = true;
+      const o = f.maker(), old = { ...o };
+      if (kind === 'unexplained') {
+        f.a.positions.GATE = '10';
+        x.page = { orders: [], trades: [] };
+      } else f.fill(o, '10');
+      if (kind === 'stale-trade' || kind === 'same-ms') {
+        x.notify({ user_id: '42', order_id: o.id, transaction_id: '7', qty: '4', price: o.price, create_time: String(o.at) }, true);
+      }
+      x.report = report => {
+        if (report.venue !== 'GATE') return report;
+        const stale = kind === 'same-ms' || kind === 'stale-trade';
+        const out = !reports.length && stale ? { ...old, at: kind === 'same-ms' ? o.at : old.at } : report;
+        reports.push(out.filled);
+        return out;
+      };
+      await slow;
+    };
+    const tick = f.tick();
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const qty = f.orders.filter(o => o.tif === 'IOC').map(o => o.qty);
+      if (kind === 'unexplained') {
+        assert.deepEqual(qty, ['6']);
+        // Initial lookup + immediate refresh, then at most five drain reads and
+        // a final post-cancel check. No unexplained position can credit shares.
+        assert.ok(reports.length >= 2 && reports.length <= 8 && reports.every(qty => qty === '6'));
+        assert.equal((await f.state()).job!.status, 'review');
+        assert.equal((await f.state()).owned.GATE, '6');
+      } else {
+        assert.deepEqual(qty, ['6', '4']);
+        assert.deepEqual(reports, kind === 'no-push' ? ['10'] : ['6', '10']);
+        assert.equal((await f.state()).job!.status, 'completed');
+        assert.deepEqual(f.canceled, []);
+      }
+    } finally { release(); await tick; }
+  });
+}
+
+test('首个 IOC 发出前实仓先显示全成，原单复核累计量后只对冲一次', async t => {
+  const f = await fixture(t), x = f.flags;
+  await f.start({ mode: 'maker' });
+  x.placing = o => {
+    if (o.venue !== 'GATE') return;
+    f.fill(o, '6');
+    x.onAccount = () => { f.fill(o, '10'); x.onAccount = () => {}; };
+  };
+  const state = await f.tick();
+  assert.deepEqual(f.orders.map(o => [o.tif, o.qty]), [['POC', '10'], ['IOC', '10']]);
+  assert.equal(state.job!.status, 'completed');
+});
 
 test('预取在途超过剩余时限时立即重新询价，迟到的首个请求不能再对冲', async t => {
   const f = await fixture(t), x = f.flags;
@@ -686,6 +754,49 @@ test('撤单仅受理期间的新逐笔按原单核实后立即对冲，不等�
   assert.equal(s.job!.done, '2');
 });
 
+for (const stage of ['initial', 'retry', 'last-lookup']) {
+  test('撤单未核清也要及时对冲原号已核实的增量，拒绝重复追单 ' + stage, async t => {
+    const f = await fixture(t), x = f.flags;
+    await f.start({ mode: 'maker' });
+    x.ackOnly = true;
+    let release!: () => void, reads = 0, inflight = 0, peak = 0;
+    const slowAck = new Promise<void>(resolve => { release = resolve; });
+    x.onSleep = async () => { await f.control('stop'); };
+    const fill = () => {
+      const o = f.maker();
+      f.fill(o, '2');
+      const trade = { user_id: '42', order_id: o.id, transaction_id: '9', qty: '2', price: o.price, create_time: String(o.at) };
+      x.notify(trade, true);
+      x.notify(trade, true);
+    };
+    x.beforeCancelAck = async () => {
+      peak = Math.max(peak, ++inflight);
+      if (f.canceled.length === 1 && stage === 'initial') { fill(); await slowAck; }
+      if (f.canceled.length === 2 && stage === 'retry') await slowAck;
+      inflight--;
+    };
+    x.beforeLookup = async () => {
+      if (!f.canceled.length) return;
+      reads++;
+      if ((stage === 'retry' && reads === 2) || (stage === 'last-lookup' && reads === 5)) fill();
+    };
+    const tick = f.tick();
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(f.orders.map(o => [o.tif, o.qty]), [['POC', '10'], ['IOC', '2']]);
+      if (stage !== 'last-lookup') assert.equal(inflight, 1);
+    } finally { release(); await tick; }
+    const s = await tick;
+    assert.equal(peak, 1);
+    assert.equal(inflight, 0);
+    assert.equal(f.canceled.length, 3);
+    assert.equal(s.job!.status, 'review');
+    assert.equal(s.job!.pending?.text, f.maker().text);
+    assert.equal(s.job!.done, '2');
+    assert.equal(f.orders.length, 2);
+  });
+}
+
 test('第三次撤单才有成交，末笔只对冲一次，IOC 未足不追单', async t => {
   for (const qty of ['2', '1']) {
     const f = await fixture(t);
@@ -901,21 +1012,22 @@ test('已有归属配对持仓发起 RPI 继续开仓：1s 跟踪、增量对冲
   assert.deepEqual(withdrawn.owned, { GATE: '17', BINANCE: '-17', OKX: '0' });
 });
 
-test('RPI 残腿写入 pendingHedge 并支持 FOK 一键平衡，RPI 任务上的 FOK 失联委托走 FOK 核对而非 recoverRpi', async t => {
+for (const mode of ['maker', 'rpi'] as const) test(mode + ' 残腿一键平衡的 FOK 失联委托走 FOK 核对，不撤错原单', async t => {
   const f = await fixture(t);
-  // Gate RPI fills 4 shares, Binance IOC fills 0 (cancelled) => review with residual 4 shares + pendingHedge
+  // Gate maker fills 4 shares, Binance IOC fills 0 (cancelled) => review with residual 4 shares + pendingHedge
   f.flags.ioc = '0';
   f.flags.placing = o => {
-    if (o.tif === 'RPI') f.fill(o, '4', true);
+    if (o.tif === (mode === 'maker' ? 'POC' : 'RPI')) f.fill(o, '4', true);
   };
-  await f.start({ qty: '4', slice: '4', spreadBps: '-50' });
+  await f.start({ mode, qty: '4', slice: '4', spreadBps: '-50' });
   const review = await f.tick();
   assert.equal(review.job!.status, 'review');
   assert.deepEqual(review.owned, { GATE: '4', BINANCE: '0', OKX: '0' });
   assert.ok(review.job!.pendingHedge);
   assert.equal(review.job!.pendingHedge!.gateFilled, '4');
 
-  // Balance via reduce FOK disconnects on POST -> stays pending (tif=FOK) in review; tick() must NOT invoke recoverRpi/cancel!
+  // This order reduces Gate, regardless of the opening maker it repairs.
+  f.flags.balanceCapacity = false;
   const bp = await f.service.balancePreview({ strategy: 'reduce', slippageBps: '10' }, 'session');
   assert.equal(bp.venue, 'GATE');
   assert.equal(bp.side, 'SELL');
@@ -936,7 +1048,7 @@ test('RPI 残腿写入 pendingHedge 并支持 FOK 一键平衡，RPI 任务上�
   assert.equal(stuck.job!.pending?.tif, 'FOK');
   assert.ok(stuck.job!.pending?.text.startsWith('koru-br-'));
 
-  // Tick while FOK balance order is pending on an RPI job must NOT call cancelMaker / recoverRpi
+  // The balance FOK must not be treated as a live Gate maker.
   await f.tick(30_000);
   assert.equal(cancelCalled, 0);
   assert.equal(f.canceled.length, 0);
@@ -952,19 +1064,50 @@ test('RPI 残腿写入 pendingHedge 并支持 FOK 一键平衡，RPI 任务上�
   assert.equal(clean.job!.status, 'paused');
 });
 
-test('RPI 残腿 resume-hedge 须显式确认 mode=rpi，补齐后暂停不自动续挂新 RPI 且不重复累加 batches', async t => {
+for (const mode of ['maker', 'rpi'] as const) {
+  for (const action of ['open', 'close'] as const) test(mode + ' 一键平衡补齐空腿不重复计批 ' + action, async t => {
+    const f = await fixture(t), x = f.flags;
+    const size = { mode, qty: '4', slice: '4', spreadBps: '-50' };
+    x.placing = o => { if (o.venue === 'GATE' || o.tif === 'FOK') f.fill(o, '4', true); };
+    if (action === 'close') {
+      await f.start(size);
+      assert.equal((await f.tick()).job!.status, 'completed');
+    }
+    x.ioc = '0';
+    await f.start({ ...size, action });
+    const review = await f.tick();
+    assert.equal(review.job!.status, 'review');
+    assert.equal(review.job!.batches, 1);
+    x.balanceCapacity = action === 'open';
+    const bp = await f.service.balancePreview({ strategy: action === 'open' ? 'hedge' : 'reduce', slippageBps: '10' }, 'session');
+    assert.equal(bp.venue, 'BINANCE');
+    assert.equal(bp.reduceOnly, action === 'close');
+    await f.command('balance', { previewId: bp.previewId });
+    const result = await f.state();
+    assert.equal(result.job!.done, '4');
+    assert.equal(result.job!.batches, 1);
+    assert.equal(result.job!.pendingHedge, null);
+    assert.deepEqual(result.owned, action === 'open' ? { GATE: '4', BINANCE: '-4', OKX: '0' } : flat());
+  });
+}
+
+for (const mode of ['maker', 'rpi'] as const) test(mode + ' 残腿补对冲须显式确认原模式，补齐后暂停且不重复累加批次', async t => {
   const f = await fixture(t);
   f.flags.ioc = '0';
   f.flags.placing = o => {
-    if (o.tif === 'RPI') f.fill(o, '4', true);
+    if (o.tif === (mode === 'maker' ? 'POC' : 'RPI')) f.fill(o, '4', true);
   };
-  await f.start({ qty: '10', slice: '4', spreadBps: '-50' });
+  await f.start({ mode, qty: '10', slice: '4', spreadBps: '-50' });
   const review = await f.tick();
   assert.equal(review.job!.status, 'review');
   assert.equal(review.job!.batches, 1);
   assert.deepEqual(review.owned, { GATE: '4', BINANCE: '0', OKX: '0' });
 
-  // 缺 mode 或传 mode='fok' 均拒绝，防止旧页面静默恢复 RPI
+  await f.tick(60_000);
+  assert.equal(f.orders.length, 2, '未确认前不自动改发 FOK');
+  await assert.rejects(f.control('resume-hedge', {
+    uid: '42', residualQty: '4', revision: review.revision, mode: mode === 'maker' ? 'rpi' : 'maker',
+  }), /重新确认执行模式/);
   await assert.rejects(
     f.control('resume-hedge', { uid: '42', residualQty: '4', revision: review.revision }),
     /重新确认执行模式/,
@@ -974,18 +1117,21 @@ test('RPI 残腿 resume-hedge 须显式确认 mode=rpi，补齐后暂停不自�
     /重新确认执行模式/,
   );
 
-  // 显式传 mode='rpi' 后仅发 FOK koru-h- 补齐残腿，完成后转 paused 且 batches 维持 1，后续 tick 不自动挂新 RPI
+  // Explicit repair uses the same batch and never reopens the maker.
   f.flags.placing = o => {
     if (o.text.startsWith('koru-h-')) f.fill(o, '4', true);
   };
-  await f.control('resume-hedge', { uid: '42', residualQty: '4', revision: review.revision, mode: 'rpi' });
+  await f.control('resume-hedge', { uid: '42', residualQty: '4', revision: review.revision, mode });
   const hedged = await f.tick();
   assert.equal(hedged.job!.status, 'paused');
+  const repair = f.orders.at(-1)!;
+  assert.equal(repair.tif, 'FOK');
+  assert.ok(repair.text.startsWith('koru-h-' + f.maker().text.slice(7) + '-'));
   assert.equal(hedged.job!.done, '4');
   assert.equal(hedged.job!.batches, 1);
   assert.equal(hedged.job!.pendingHedge, null);
   assert.deepEqual(hedged.owned, { GATE: '4', BINANCE: '-4', OKX: '0' });
   const ordersAfterHedge = f.orders.length;
   await f.tick(60_000);
-  assert.equal(f.orders.length, ordersAfterHedge, 'RPI 补齐残腿暂停后不应自动开启下一笔 RPI 挂单');
+  assert.equal(f.orders.length, ordersAfterHedge, '挂单模式补齐残腿暂停后不应自动开启下一笔 RPI 挂单');
 });

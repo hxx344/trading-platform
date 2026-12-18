@@ -580,11 +580,17 @@ test('双 FOK 延迟/分片补对冲（koru-f-/koru-h-）跨分钟按批次精�
 
   // RPI maker (koru-r-) partially hedged by IOC (koru-i-) and completed later by delayed FOK (koru-h-) pairs cleanly
   const rpiBatchId = '22222222-3333-4444-5555-666666666666';
-  const rpiDelayed = analyzeCrossExHistory([
+  const linkedOrders: Order[] = [
     makeOrder({ id: 'rpi-m', text: 'koru-r-' + rpiBatchId, tif: 'RPI', venue: 'GATE', side: 'BUY', qty: '10', filled: '10', average: '6.230', fee: '0.01', feeCoin: 'USDT', at: T0 }),
     makeOrder({ id: 'rpi-i', text: 'koru-i-' + rpiBatchId + '-0000000000000001', tif: 'IOC', venue: 'BINANCE', side: 'SELL', qty: '4', filled: '4', average: '6.240', fee: '0.01', feeCoin: 'USDT', at: T0 + 1_000 }),
     makeOrder({ id: 'rpi-h', text: 'koru-h-' + rpiBatchId + '-0000000000000002', tif: 'FOK', venue: 'BINANCE', side: 'SELL', qty: '6', filled: '6', average: '6.250', fee: '0.02', feeCoin: 'USDT', at: T0 + 600_000 }),
-  ], [], { makerJob: true });
+  ];
+  const rpiDelayed = analyzeCrossExHistory(linkedOrders, [], { makerJob: true });
+  const ordinary = analyzeCrossExHistory(linkedOrders.map(o => o.venue !== 'GATE' ? o :
+    { ...o, tif: 'POC', text: 'koru-m-' + rpiBatchId }), [], { makerJob: true });
+  assert.equal(ordinary.pairs[0].mode, 'maker');
+  assert.equal(ordinary.pairs[0].qty, '10');
+  assert.equal(ordinary.pairs[0].shortPrice, '6.246');
   assert.equal(rpiDelayed.pairs.length, 1);
   assert.equal(rpiDelayed.pairs[0].mode, 'rpi');
   assert.equal(rpiDelayed.pairs[0].qty, '10');

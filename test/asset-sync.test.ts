@@ -556,3 +556,87 @@ test('同步取消：多轮带 AbortSignal 的 sync 保持稳定 fetcher 引用�
     liveStore.close();
   }
 });
+
+test('跨模块凭据回退：仅动态生效不写入 connections 表、独立连接优先、readGateCredentialForReuse 不递归回退', async t => {
+  const w = imported(t);
+  let gateRev = 'crossex:r1';
+  let hlRev = 'native-spread:hyperliquid:h1';
+  const hlAddr = wallet('f7');
+  let gateCalls = 0;
+  let hlCalls = 0;
+  let clock = NOW + 60_000;
+
+  const fallbackStore = createAssetStore(w.file, {
+    now: () => clock,
+    credentialFallback: {
+      gate: () => ({
+        apiKey: 'crossex-gate-key-9988',
+        apiSecret: 'crossex-gate-sec-1122',
+        sourceId: 'crossex',
+        sourceLabel: 'CrossEx 专用 Gate API',
+        revision: gateRev,
+      }),
+      hyperliquid: () => ({
+        walletAddress: hlAddr,
+        sourceId: 'native-spread:hyperliquid',
+        sourceLabel: '原生跨所 · Hyperliquid 主盘地址',
+        revision: hlRev,
+      }),
+      revision: () => `${gateRev}|${hlRev}`,
+    },
+    sources: {
+      async quotes() { const at = new Date(clock).toISOString(); return { VIRTUAL: { price: 1, at, source: 'test' }, USDC: { price: 1, at, source: 'test' } }; },
+      async yuanQuote() { return { rate: 7.25, status: { source: 'Frankfurter', fetchedAt: new Date(clock).toISOString(), rateDate: null, error: null } }; },
+      async syncGate(c) {
+        gateCalls += 1;
+        return {
+          total: c.apiKey === 'own-gate-key-7777' ? 8_888 : 4_321,
+          details: [],
+          updatedAt: new Date(clock).toISOString(),
+        };
+      },
+      async syncHyperliquid(c) {
+        hlCalls += 1;
+        assert.equal(c.walletAddress, hlAddr);
+        return { total: 6_543, details: [], updatedAt: new Date(clock).toISOString() };
+      },
+    },
+  });
+
+  try {
+    // 1. 无独立连接时：ownConnectionFlags 均为 false，readGateCredentialForReuse 返回 null（绝不递归暴露回退凭据）
+    assert.deepEqual(fallbackStore.ownConnectionFlags?.(), { gate: false, hyperliquid: false });
+    assert.equal(fallbackStore.readGateCredentialForReuse?.(), null);
+
+    // 2. ledger 展示已互通态；sync 成功同步估值且 connections 表仍为空（绝不落盘借用密钥）
+    const beforeSync = (await fallbackStore.ledger()).ledger!;
+    assert.equal(beforeSync.connections.gate.configured, true);
+    assert.equal(beforeSync.connections.gate.reusedFrom, 'crossex');
+    assert.equal(beforeSync.connections.gate.reusedFromLabel, 'CrossEx 专用 Gate API');
+    assert.equal(beforeSync.connections.hyperliquid.configured, true);
+    assert.equal(beforeSync.connections.hyperliquid.reusedFrom, 'native-spread:hyperliquid');
+
+    const synced = (await fallbackStore.sync({})).ledger!;
+    assert.equal(gateCalls, 1);
+    assert.equal(hlCalls, 1);
+    assert.equal(synced.assets.find(a => a.mode === 'gate')?.value, 4_321);
+    assert.equal(synced.assets.find(a => a.mode === 'hyperliquid')?.value, 6_543);
+    assert.deepEqual(w.connections(), [], '动态复用绝不写入 asset.sqlite 的 connections 表');
+
+    // 3. 配置独立 Gate 连接后：独立连接立即覆盖复用，ownConnectionFlags.gate=true，readGateCredentialForReuse 返回独立密钥
+    clock += 35_000;
+    const connected = await fallbackStore.connect({
+      exchange: 'gate',
+      apiKey: 'own-gate-key-7777',
+      apiSecret: 'own-gate-sec-7777',
+    });
+    assert.equal(connected.ledger?.connections.gate.configured, true);
+    assert.equal(connected.ledger?.connections.gate.reusedFrom, undefined);
+    assert.deepEqual(fallbackStore.ownConnectionFlags?.(), { gate: true, hyperliquid: false });
+    const ownCred = fallbackStore.readGateCredentialForReuse?.();
+    assert.equal(ownCred?.apiKey, 'own-gate-key-7777');
+    assert.equal(connected.ledger?.assets.find(a => a.mode === 'gate')?.value, 8_888);
+  } finally {
+    fallbackStore.close();
+  }
+});

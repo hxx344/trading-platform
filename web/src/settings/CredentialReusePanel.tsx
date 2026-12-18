@@ -1,0 +1,257 @@
+import './credential-reuse.css';
+import { Link2 } from 'lucide-react';
+import { memo, useRef, useState } from 'react';
+import { api } from '../api.ts';
+import { useDialogGuard } from '../AppDialog.tsx';
+import { stamp } from '../labels.ts';
+import { Callout } from '../StateViews.tsx';
+import { useLiveResource } from '../use-live-resource.ts';
+import {
+  BOUNDARY_LABELS,
+  buildCredentialReusePatch,
+  consumerStatusSummary,
+  CREDENTIAL_REUSE_PATH,
+  CREDENTIAL_REUSE_REFRESH_MS,
+  effectiveChoiceOf,
+  hasCredentialReuseChanges,
+  PROVIDER_KIND_LABELS,
+  requiresTradeKeyConfirmation,
+  type CredentialReuseChoice,
+  type CredentialReuseConsumerId,
+  type CredentialReuseDraft,
+  type CredentialReuseView,
+} from './credential-reuse-form.ts';
+
+type Message = { tone: 'ok' | 'err'; text: string } | null;
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpired }: { onExpired: () => void }) {
+  const dialog = useDialogGuard();
+  const resource = useLiveResource<CredentialReuseView>(CREDENTIAL_REUSE_PATH, {
+    intervalMs: CREDENTIAL_REUSE_REFRESH_MS,
+    onExpired,
+  });
+  const view = resource.data;
+  const [draft, setDraft] = useState<CredentialReuseDraft>({});
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [message, setMessage] = useState<Message>(null);
+
+  if (!view) {
+    if (resource.status === 'error') return null;
+    return (
+      <section className="panel" aria-label="跨模块兼容 API 复用" data-credential-reuse-loading="">
+        <div className="section-head">
+          <h2><Link2 size={15} aria-hidden="true" />跨模块兼容 API 复用</h2>
+          <span className="small-note">读取中…</span>
+        </div>
+      </section>
+    );
+  }
+
+  const dirty = hasCredentialReuseChanges(view, draft);
+  const availableProviders = view.providers.filter(p => p.available).length;
+  const activeConsumers = view.consumers.filter(c => c.active).length;
+
+  const setChoice = (id: CredentialReuseConsumerId, choice: CredentialReuseChoice) => {
+    setMessage(null);
+    setDraft(prev => {
+      const consumer = view.consumers.find(item => item.id === id);
+      if (consumer && consumer.selectedChoice === choice) {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      }
+      return { ...prev, [id]: choice };
+    });
+  };
+
+  const save = async () => {
+    if (busyRef.current || !dirty) return;
+    const needsConfirm = requiresTradeKeyConfirmation(view, draft);
+    if (needsConfirm) {
+      const ok = await dialog.confirm(
+        '启用后，资产账本将在未配置独立只读连接时，借用所选交易模块的 Gate API 仅发送只读 GET 余额查询（绝不下单、划转或持久化密钥副本）。建议优先为资产账本配置独立只读 Key；是否仍要启用此复用？',
+        {
+          title: '确认资产账本复用交易 API（仅只读）',
+          confirmLabel: '确认只读复用',
+          tone: 'danger',
+        },
+      );
+      if (!ok || !dialog.isAlive()) return;
+    }
+    const patch = buildCredentialReusePatch(view, draft, needsConfirm);
+    if (!patch || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setMessage(null);
+    try {
+      await api<CredentialReuseView>(CREDENTIAL_REUSE_PATH, { body: patch });
+      if (!dialog.isAlive()) return;
+      setDraft({});
+      setMessage({ tone: 'ok', text: '已保存跨模块 API 复用配置，总览保证金缓存已安排即时刷新。' });
+    } catch (error) {
+      if (dialog.isAlive()) setMessage({ tone: 'err', text: errorText(error) });
+    } finally {
+      busyRef.current = false;
+      if (dialog.isAlive()) {
+        setBusy(false);
+        void resource.refresh();
+      }
+    }
+  };
+
+  const updatedMs = view.updatedAt ? Date.parse(view.updatedAt) : Number.NaN;
+
+  return (
+    <section className="panel" aria-label="跨模块兼容 API 复用" data-credential-reuse="">
+      <div className="section-head">
+        <h2><Link2 size={15} aria-hidden="true" />跨模块兼容 API 复用</h2>
+        <span className="small-note">
+          可用来源 {availableProviders}/{view.providers.length} · 生效复用 {activeConsumers} 项
+          {Number.isFinite(updatedMs) ? ` · 更新于 ${stamp(updatedMs)}` : ''}
+        </span>
+      </div>
+
+      <div className="execution-live-state cr-stack">
+        <p className="muted">
+          当某模块未单独配置 API 时，可在此将其按白名单动态互通至已配置的兼容模块（仅保存引用关系，不复制密钥，源模块吊销或删文件即时失效）。策略间交易写密钥严格隔离，不开放跨策略自动互通。
+        </p>
+
+        {view.configError ? (
+          <Callout tone="error">
+            复用配置文件异常，当前已按安全降级暂停复用：{view.configError}。重新保存一次配置即可恢复。
+          </Callout>
+        ) : null}
+
+        <div className="cr-provider-grid" data-reuse-providers="">
+          {view.providers.map(provider => (
+            <article
+              key={provider.id}
+              className={`cr-provider-card${provider.available ? ' ready' : ''}`}
+              data-reuse-provider={provider.id}
+            >
+              <div className="cr-provider-top">
+                <span className="cr-provider-name">{provider.label}</span>
+                <span className={`cr-badge ${provider.available ? 'ok' : 'muted'}`}>
+                  {provider.available ? '可用' : '未配置'}
+                </span>
+              </div>
+              <div className="cr-provider-meta">
+                <span className="cr-badge muted">{PROVIDER_KIND_LABELS[provider.keyKind]}</span>
+                {provider.maskedIdentity ? <span className="cr-provider-id">{provider.maskedIdentity}</span> : null}
+              </div>
+              <p className="cr-provider-note">{provider.scopeNote}</p>
+            </article>
+          ))}
+        </div>
+
+        <form
+          className="form-stack"
+          data-reuse-form=""
+          onSubmit={event => { event.preventDefault(); void save(); }}
+        >
+          <div className="cr-consumer-list">
+            {view.consumers.map(consumer => {
+              const currentChoice = effectiveChoiceOf(consumer, draft);
+              const status = consumerStatusSummary(consumer);
+              const selectId = `reuse-select-${consumer.id.replace(/[^a-z0-9]/gi, '-')}`;
+              return (
+                <div className="cr-consumer-row" key={consumer.id} data-reuse-consumer={consumer.id}>
+                  <div className="cr-consumer-info">
+                    <div className="cr-consumer-head">
+                      <span className="cr-consumer-title">{consumer.label}</span>
+                      <span className={`cr-badge ${status.tone}`}>{status.text}</span>
+                      <span className={`cr-badge ${consumer.boundary === 'readonly_over_trade_key' ? 'warn' : 'muted'}`}>
+                        {BOUNDARY_LABELS[consumer.boundary]}
+                      </span>
+                      <a className="cr-consumer-link" href={consumer.moduleHref}>前往页面</a>
+                    </div>
+                    <p className="cr-consumer-note">{consumer.note}</p>
+                    {consumer.ownConfigured ? (
+                      <p className="cr-own-hint">当前已配置独立连接，优先使用独立连接；断开独立连接后自动按此处配置回退。</p>
+                    ) : null}
+                  </div>
+                  <div className="cr-consumer-control">
+                    <label htmlFor={selectId}>
+                      复用来源
+                      <select
+                        id={selectId}
+                        data-reuse-select={consumer.id}
+                        value={currentChoice}
+                        disabled={busy}
+                        onChange={event => setChoice(consumer.id, event.target.value as CredentialReuseChoice)}
+                      >
+                        {consumer.availableChoices.map(opt => {
+                          const suffix = opt.id === 'off'
+                            ? ''
+                            : opt.available
+                              ? (opt.maskedIdentity ? `（可用 · ${opt.maskedIdentity}）` : '（可用）')
+                              : '（当前未配置）';
+                          return (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}{suffix}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </label>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {message?.tone === 'err' ? (
+            <p className="message message-error" role="alert" data-reuse-message="">{message.text}</p>
+          ) : null}
+
+          <div className="form-actions">
+            <button
+              type="submit"
+              className="button primary"
+              data-slot="button"
+              data-reuse-save=""
+              disabled={busy || !dirty}
+            >
+              {busy ? '保存中…' : '保存复用配置'}
+            </button>
+            {dirty ? (
+              <button
+                type="button"
+                className="button secondary"
+                data-slot="button"
+                data-reuse-reset=""
+                disabled={busy}
+                onClick={() => { setDraft({}); setMessage(null); }}
+              >
+                撤销修改
+              </button>
+            ) : null}
+            {message?.tone === 'ok' ? (
+              <span className="mint" role="status" data-reuse-message="">{message.text}</span>
+            ) : null}
+          </div>
+        </form>
+
+        <details className="cr-static-details">
+          <summary>系统内置共享链路与安全隔离边界（只读说明）</summary>
+          <div className="cr-static-list">
+            {view.staticLinks.map(link => (
+              <div key={link.id} className="cr-static-item">
+                <div className="cr-static-head">
+                  <span>{link.label}</span>
+                  <span className={`cr-badge ${link.kind === 'isolated' ? 'warn' : 'info'}`}>
+                    {link.kind === 'isolated' ? '严格隔离' : '内置共享'}
+                  </span>
+                </div>
+                <span className="cr-static-modules">涉及模块：{link.modules.join(' · ')}</span>
+                <p className="cr-static-desc">{link.description}</p>
+              </div>
+            ))}
+          </div>
+        </details>
+      </div>
+    </section>
+  );
+});

@@ -80,19 +80,36 @@ export function ConnectionsView({ connections, accounts, evmWallets, now, writer
     {opened === 'variational'
       ? <SharedVarPanel now={now} onClose={() => onOpen(null)} onExpired={onExpired} onChanged={onVarSessionChanged} />
       : opened && connections[opened]
-        ? <ConnectPanel key={opened} exchange={opened} configured={connections[opened].configured}
+        ? <ConnectPanel key={opened} exchange={opened} configured={connections[opened].configured && !connections[opened].reusedFrom}
           accountMode={opened === 'bitget' ? connections.bitget.accountMode : undefined} writer={writer} onClose={() => onOpen(null)} />
         : null}
     {CARD_EXCHANGES.map(name => {
       const connection = connections[name];
       if (!connection) return null;
+      const reused = Boolean(connection.reusedFrom);
+      const supportsReuse = name === 'gate' || name === 'hyperliquid';
       return <section className="panel connection-card" key={name}>
-        <div className="connection-card-title"><div className={'exchange-mark ' + name} aria-hidden="true">{CONNECTION_NAMES[name][0]}</div><h2>{CONNECTION_NAMES[name]}</h2><span className={'status ' + (connection.configured ? 'live' : 'amber')}>{connection.configured ? '已连接' : '未连接'}</span></div>
+        <div className="connection-card-title">
+          <div className={'exchange-mark ' + name} aria-hidden="true">{CONNECTION_NAMES[name][0]}</div>
+          <h2>{CONNECTION_NAMES[name]}</h2>
+          <span className={'status ' + (connection.configured ? 'live' : 'amber')}>
+            {reused ? '已互通' : connection.configured ? '已连接' : '未连接'}
+          </span>
+        </div>
         <p className="help">{DESCRIPTIONS[name]}</p>
         <p className="help sync-time">{name === 'bitget' ? <>{connection.configured && connection.scope ? connection.scope + ' · ' : ''}
           {connection.lastSync ? '最近验证：' + stamp(connection.lastSync) : '尚未验证'}</> : '最近成功同步：' + stamp(connection.lastSync)}</p>
+        {reused ? (
+          <p className="help">
+            当前未保存独立连接，正只读复用「{connection.reusedFromLabel ?? connection.reusedFrom}」。可在 <a href="#/settings">设置 → 跨模块兼容 API 复用</a> 中调整，或在下方配置独立连接覆盖。
+          </p>
+        ) : !connection.configured && supportsReuse ? (
+          <p className="help">
+            若已在其他模块配置兼容账户，可前往 <a href="#/settings">设置 → 跨模块兼容 API 复用</a> 启用互通，无需重复录入。
+          </p>
+        ) : null}
         {connection.error ? <p className="error-text">{connection.error}</p> : null}
-        <div className="form-actions"><button type="button" className="button primary" disabled={writer.busy} aria-expanded={opened === name} onClick={() => { writer.clear(); onOpen(name); }}>{name === 'variational' ? (connection.configured ? '管理共享会话' : '配置共享会话') : (connection.configured ? '更新连接' : '连接账户')}</button></div>
+        <div className="form-actions"><button type="button" className="button primary" disabled={writer.busy} aria-expanded={opened === name} onClick={() => { writer.clear(); onOpen(name); }}>{name === 'variational' ? (connection.configured ? '管理共享会话' : '配置共享会话') : reused ? '配置独立连接' : (connection.configured ? '更新连接' : '连接账户')}</button></div>
       </section>;
     })}
     <AsterAccounts accounts={accounts} now={now} writer={writer} />

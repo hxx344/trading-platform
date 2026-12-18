@@ -128,6 +128,7 @@ const EXACT_WALLET_CREDENTIAL = new Set<string>([
   '/api/asset/variational/session/remove',
   '/api/import',
   '/api/read-token/generate',
+  '/api/credential-reuse',
 ]);
 
 const EXACT_VAULT_DEPLOY_APPROVE = new Set<string>([

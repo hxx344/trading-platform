@@ -32,9 +32,9 @@ import { CREDENTIAL_KEY_FILE, dataDirVault } from './credentials.ts';
 import { readLedger } from './ledger-read.ts';
 export { currentLedger, readLedger } from './ledger-read.ts';
 import * as sync from './sync.ts';
-import type { AssetVariationalSession } from './types.ts';
-export type { AssetVariationalSession, AssetVariationalSessionView, AssetVariationalStatus } from './types.ts';
-import { connectionRow, createPositionsService, type PositionsReadOptions, type PositionsServiceOptions } from './positions-service.ts';
+import type { AssetCredentialFallback, AssetVariationalSession } from './types.ts';
+export type { AssetCredentialFallback, AssetReusedGateCredential, AssetReusedHyperliquidCredential, AssetVariationalSession, AssetVariationalSessionView, AssetVariationalStatus } from './types.ts';
+import { connectionRow, createPositionsService, revisionOf, type PositionsReadOptions, type PositionsServiceOptions } from './positions-service.ts';
 import { createOkxScanDirectory } from './okx-scan-directory.ts';
 import type { OkxDirectorySource } from '../chain-arb/okx-network.ts';
 import { createGateDepositSource } from './gate-deposit-proof.ts';
@@ -185,6 +185,10 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
     remove(body: unknown): Promise<unknown>;
   };
   markSharedVariationalDisconnected?(): Promise<void>;
+  /** 仅读取 asset.sqlite 自身 connections 表中的 Gate 只读凭据（严禁回读跨模块复用，防止循环）。 */
+  readGateCredentialForReuse?(): { apiKey: string; apiSecret: string; revision: string } | null;
+  /** 仅查询 asset.sqlite 自身 connections 表是否已配置独立连接（不含复用态）。 */
+  ownConnectionFlags?(): { gate: boolean; hyperliquid: boolean };
   close(): void;
 }
 /** A write refused because the service may not write the file (opened read-only). */
@@ -208,12 +212,14 @@ export interface AssetStoreOptions {
   dexSpreadInactive?: boolean;
   /** Shared Variational session (monitor-variational-session.json) reused instead of asset.sqlite connections. */
   variationalSession?: AssetVariationalSession;
+  /** Optional cross-module credential fallback (used only when asset.sqlite has no own connection for that exchange). */
+  credentialFallback?: AssetCredentialFallback;
   /** Shorter EVM wallet pacing (tests). */
   evm?: Partial<EvmPacing>;
   /** Each EVM wallet's accrued Cap Pendle YT `$CAP` (docs/cap-yt.md); read on every sync. */
   capRewards?: () => EvmCapRewardsRead | null;
 }
-export function createAssetStore(file: string, { now = Date.now, fetch: fetcher = fetch, sources: replaced = {}, positions: positionsOptions = {}, fills: fillsOptions = {}, dexAccounts, dexSpreadInactive, variationalSession, evm, capRewards }: AssetStoreOptions = {}): AssetStore {
+export function createAssetStore(file: string, { now = Date.now, fetch: fetcher = fetch, sources: replaced = {}, positions: positionsOptions = {}, fills: fillsOptions = {}, dexAccounts, dexSpreadInactive, variationalSession, credentialFallback, evm, capRewards }: AssetStoreOptions = {}): AssetStore {
   // Keep a single stable fetcher identity across the store's lifetime so WeakMap caches and 429 cooldowns in
   // hyperliquid / rh-lighter / lighter-account stay shared between manual sync, auto-sync, and positions reads,
   // while still letting a single sync() propagate its AbortSignal via AsyncLocalStorage.
@@ -229,13 +235,14 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
   const boundSharedFetcher = signalAware(shared.fetcher);
   const sources: AssetSources = { ...liveSources(boundFetcher, { fetcher: boundSharedFetcher, reset: shared.reset }), ...replaced };
   const vault = dataDirVault(dirname(file));
-  const positionsService = createPositionsService({ now, fetcher: boundSharedFetcher, ...(variationalSession ? { variationalSession } : {}), ...positionsOptions });
+  const positionsService = createPositionsService({ now, fetcher: boundSharedFetcher, ...(variationalSession ? { variationalSession } : {}), ...(credentialFallback ? { credentialFallback } : {}), ...positionsOptions });
   const fillsService = createFillsService({ now, fetcher, ...fillsOptions });
   // Other ledger writes only peek. An asset sync refreshes the same cache alongside balance reads.
   const context = (database: AssetDb, lease: SyncLease, signal?: AbortSignal): SyncContext => ({
     database, lease, vault, sources, now, positions: positionsService.peek,
     ...(dexAccounts ? { dexAccounts } : {}), ...(dexSpreadInactive ? { dexSpreadInactive } : {}),
-    ...(variationalSession ? { variationalSession } : {}), ...(evm ? { evm } : {}), ...(capRewards ? { capRewards } : {}),
+    ...(variationalSession ? { variationalSession } : {}), ...(credentialFallback ? { credentialFallback } : {}),
+    ...(evm ? { evm } : {}), ...(capRewards ? { capRewards } : {}),
     ...(signal ? { signal } : {}),
   });
   const peek = positionsService.peek;
@@ -363,12 +370,13 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     return found ? () => handle : () => null;
   }
   const sharedVarView = () => variationalSession?.view();
+  const fallbackKeyOf = (): string => credentialFallback?.revision() ?? '';
   const stamp = (info: LedgerIdentity) => ({ imported: true, importedAt: info.importedAt, generation: info.generation });
   async function ledger(): Promise<AssetLedgerView> {
     const day = today();
     const sv = sharedVarView();
-    return await cachedSnapshot('ledger', `${day}|${sharedVarKeyOf(sv)}`, async (database, info) => ({
-      ...stamp(info), today: day, ...ledgerView(await readLedger(database, false, now(), sv), day),
+    return await cachedSnapshot('ledger', `${day}|${sharedVarKeyOf(sv)}|${fallbackKeyOf()}`, async (database, info) => ({
+      ...stamp(info), today: day, ...ledgerView(await readLedger(database, false, now(), sv, credentialFallback), day),
     })) ?? notImported.ledger(day);
   }
   async function cashFlows(): Promise<AssetCashFlowsView> {
@@ -397,8 +405,8 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     async history() {
       const day = today();
       const sv = sharedVarView();
-      return await cachedSnapshot('history', `${day}|${sharedVarKeyOf(sv)}`, async (database, info) => ({
-        ...stamp(info), today: day, ...historyView(await readLedger(database, true, now(), sv), day),
+      return await cachedSnapshot('history', `${day}|${sharedVarKeyOf(sv)}|${fallbackKeyOf()}`, async (database, info) => ({
+        ...stamp(info), today: day, ...historyView(await readLedger(database, true, now(), sv, credentialFallback), day),
       })) ?? notImported.history(day);
     },
     async dailyChanges() {
@@ -433,8 +441,8 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     },
     async withdrawals() {
       const sv = sharedVarView();
-      return await cachedSnapshot('withdrawals', sharedVarKeyOf(sv), async (database, info) => ({
-        ...stamp(info), ...withdrawalsView(await readLedger(database, false, now(), sv)),
+      return await cachedSnapshot('withdrawals', `${sharedVarKeyOf(sv)}|${fallbackKeyOf()}`, async (database, info) => ({
+        ...stamp(info), ...withdrawalsView(await readLedger(database, false, now(), sv, credentialFallback)),
       })) ?? notImported.withdrawals();
     },
     cashFlows,
@@ -464,12 +472,12 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     },
     async editAsset(body, generation) {
       const input = parseEdit(body);
-      await locked(generation, async (database, lease) => writes.editAsset(database, lease, await readLedger(database, false, now(), sharedVarView()), input, now(), peek));
+      await locked(generation, async (database, lease) => writes.editAsset(database, lease, await readLedger(database, false, now(), sharedVarView(), credentialFallback), input, now(), peek));
       return ledger();
     },
     async editFx(body, generation) {
       const fx = parseFx(body);
-      await locked(generation, async (database, lease) => writes.editFx(database, lease, await readLedger(database, false, now(), sharedVarView()), fx, now(), peek));
+      await locked(generation, async (database, lease) => writes.editFx(database, lease, await readLedger(database, false, now(), sharedVarView(), credentialFallback), fx, now(), peek));
       return ledger();
     },
     async sync(_body?: unknown, options?: { signal?: AbortSignal }) {
@@ -558,17 +566,17 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     },
     async saveWithdrawal(body, editing, generation) {
       const input = parseWithdrawal(body);
-      await locked(generation, async (database, lease) => writes.saveWithdrawal(database, lease, await readLedger(database, false, now(), sharedVarView()), input, editing, now(), peek));
+      await locked(generation, async (database, lease) => writes.saveWithdrawal(database, lease, await readLedger(database, false, now(), sharedVarView(), credentialFallback), input, editing, now(), peek));
       return ledger();
     },
     async deleteWithdrawal(body, generation) {
       const id = parseWithdrawalId(body);
-      await locked(generation, async (database, lease) => writes.deleteWithdrawal(database, lease, await readLedger(database, false, now(), sharedVarView()), id, now(), peek));
+      await locked(generation, async (database, lease) => writes.deleteWithdrawal(database, lease, await readLedger(database, false, now(), sharedVarView(), credentialFallback), id, now(), peek));
       return ledger();
     },
     async importSource(body, generation) {
       const input = parseImportBody(body);
-      const result = await locked(generation, async (database, lease) => importSource(database, lease, await readLedger(database, false, now(), sharedVarView()), input, { dbFile: file, now, peek }));
+      const result = await locked(generation, async (database, lease) => importSource(database, lease, await readLedger(database, false, now(), sharedVarView(), credentialFallback), input, { dbFile: file, now, peek }));
       if (result.kind === 'preview') return { preview: true, summary: result.summary, fingerprint: result.fingerprint };
       return { ...await ledger(), preview: false, alreadyImported: result.kind === 'already', import: result.kind === 'applied' ? { summary: result.summary, backupName: result.backupName } : null };
     },
@@ -658,6 +666,36 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       markSharedVariationalDisconnected: () =>
         locked(undefined, (database, lease) => sync.markSharedVariationalDisconnected(context(database, lease))).catch(() => undefined),
     } : {}),
+    readGateCredentialForReuse() {
+      try {
+        const saved = savedConnection('gate');
+        if (!saved) return null;
+        const parsed = parseConnection(vault.unseal(saved.encrypted, 'gate'));
+        if (parsed.exchange !== 'gate' || !parsed.apiKey || !parsed.apiSecret) return null;
+        return {
+          apiKey: parsed.apiKey,
+          apiSecret: parsed.apiSecret,
+          revision: revisionOf(`${saved.keyFile}:${saved.encrypted}`),
+        };
+      } catch {
+        return null;
+      }
+    },
+    ownConnectionFlags() {
+      try {
+        if (!attach() || !handle) return { gate: false, hyperliquid: false };
+        return handle.snapshot(snap => {
+          const info = importInfo(snap);
+          if (!info) return { gate: false, hyperliquid: false };
+          return {
+            gate: Boolean(connectionRow(snap, 'gate')),
+            hyperliquid: Boolean(connectionRow(snap, 'hyperliquid')),
+          };
+        });
+      } catch {
+        return { gate: false, hyperliquid: false };
+      }
+    },
     close() { okxDirectory.close(); gateDeposits.close(); binanceDeposits.close(); bitgetDeposits.close(); positionsService.close(); fillsService.close(); shared.reset(); drop(); },
   };
 }

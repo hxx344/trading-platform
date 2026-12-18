@@ -10,6 +10,7 @@ import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { cockpitHttp } from '../src/service/cockpit-http.ts';
 import { openCockpit } from '../src/service/cockpit-wiring.ts';
+import { createCredentialReuseManager, hashGateUid } from '../src/service/credential-reuse.ts';
 import { collectGlobalRiskOverview } from '../src/service/global-risk.ts';
 import {
   createKillSwitchController,
@@ -1579,7 +1580,7 @@ test('cockpit-wiring：总览 1s 单飞合并缓存（保真 generatedAt 与急�
   assert.ok(expired.risk.dataQuality.missingSources.includes('DEX 价差'));
 });
 
-test('全局风险总览微基准：14 模块全量采集与并发单飞合并延迟保持毫秒级', async t => {
+test('全局风险总览微基准：13 模块全量采集与并发单飞合并延迟保持毫秒级', async t => {
   const tmp = makeTempDir();
   const now = Date.UTC(2026, 11, 18, 14, 0, 0);
   const collectors = {
@@ -1598,7 +1599,6 @@ test('全局风险总览微基准：14 模块全量采集与并发单飞合并�
     hynixState: () => ({ ok: true, updatedAt: now, balance: { venues: [] } }),
     goldoilState: () => ({ ok: true, updatedAt: now }),
     nativeState: () => ({ rules: [], jobs: [] }),
-    cexWickState: () => ({ status: 'running', openPositions: [], pendingOrders: [], marginGuard: { triggered: false } }),
     apyx: {
       execState: () => ({ state: 'running', activeOrders: [], activeKyberOrders: [], positions: [] }),
       flashLoopState: () => ({ state: 'running', morpho: { healthFactor: 1.85, ltv: 0.45, collateralUsd: 200_000, debtUsd: 90_000 } }),
@@ -1636,7 +1636,7 @@ test('全局风险总览微基准：14 模块全量采集与并发单飞合并�
   const cachedBatchMs = performance.now() - t1;
 
   t.diagnostic(JSON.stringify({ avgUncachedMs: Number(avgUncachedMs.toFixed(3)), cached50ConcurrentMs: Number(cachedBatchMs.toFixed(3)) }));
-  assert.ok(avgUncachedMs < 50, `14 模块全量采集单次均耗应远低于 50ms，实测 ${avgUncachedMs.toFixed(2)}ms`);
+  assert.ok(avgUncachedMs < 50, `13 模块全量采集单次均耗应远低于 50ms，实测 ${avgUncachedMs.toFixed(2)}ms`);
   assert.ok(cachedBatchMs < 50, `50 并发命中缓存总耗时应低于 50ms，实测 ${cachedBatchMs.toFixed(2)}ms`);
 });
 
@@ -1918,4 +1918,226 @@ test('cockpit-wiring：apyx-flash-loop 全局 Kill-Switch 在 stopped+observe �
   const m3 = r3.modules.find(m => m.module === 'apyx-flash-loop');
   assert.equal(m3?.status, 'idle');
   assert.equal(r3.allConfirmedStopped, true);
+});
+
+test('全局风险总览：Gate 常规与 CrossEx 双池独立共存、同 UID 去重/异 UID 保留、绝不透出 uidHash 且权限不足标 danger', async () => {
+  const now = Date.UTC(2026, 11, 18, 14, 0, 0);
+  const sameHash = hashGateUid('88001122');
+  const diffHash = hashGateUid('99003344');
+
+  // 场景 A：native-spread:gate 与 gate 常规池 UID 相同 -> 仅去重常规池，绝不去重 gate-crossex
+  const ovSame = await collectGlobalRiskOverview({
+    now: () => now,
+    nativeState: () => ({
+      rules: [],
+      jobs: [],
+      portfolio: {
+        summary: { complete: true, balanceComplete: true },
+        pairs: [],
+        unmatched: [],
+        accounts: [{ venue: 'gate', equity: 10_000, available: 7_500, initialMargin: 2_500, maintenanceMargin: 500 }],
+      },
+    }),
+    nativeGateUidHash: () => sameHash,
+    gateMargins: () => ({
+      items: [
+        {
+          venue: 'gate',
+          source: 'crossex',
+          equityUsd: 10_000,
+          availableUsd: 7_500,
+          initialMarginUsd: 2_500,
+          maintMarginUsd: 500,
+          marginUsagePct: 25,
+          maintMarginRatePct: 5,
+          accountMode: 'unified-multi',
+          reuseSource: 'crossex',
+          uidMasked: '8800…1122',
+          uidHash: sameHash,
+          stale: false,
+          error: null,
+          permissionDenied: false,
+          updatedAt: now - 5_000,
+        },
+        {
+          venue: 'gate-crossex',
+          source: 'crossex',
+          equityUsd: 22_000,
+          availableUsd: 16_000,
+          initialMarginUsd: 4_400,
+          maintMarginUsd: 1_100,
+          marginUsagePct: 20,
+          maintMarginRatePct: 5,
+          accountMode: 'crossex',
+          reuseSource: 'crossex',
+          uidMasked: '8800…1122',
+          uidHash: sameHash,
+          stale: false,
+          error: null,
+          permissionDenied: false,
+          updatedAt: now - 5_000,
+        },
+      ],
+    }),
+  });
+
+  const gateRowsA = ovSame.risk.venueMargins.filter(m => m.venue === 'gate');
+  const cxRowsA = ovSame.risk.venueMargins.filter(m => m.venue === 'gate-crossex');
+  assert.equal(gateRowsA.length, 1, '同 UID 时 gate 常规池与 native-spread:gate 去重为 1 行');
+  assert.equal(gateRowsA[0]!.source, 'native-spread');
+  assert.equal(cxRowsA.length, 1, 'gate-crossex 独立清算池绝不与 native-spread:gate 去重');
+  assert.equal(cxRowsA[0]!.accountMode, 'crossex');
+  assert.equal('uidHash' in cxRowsA[0]!, false, 'uidHash 绝不可透出至 HTTP 响应');
+
+  // 场景 B：不同 UID 且 gate 常规池权限不足 -> 同时保留 native-spread:gate、gate（权限不足 warn）与 gate-crossex
+  const ovDiff = await collectGlobalRiskOverview({
+    now: () => now,
+    nativeState: () => ({
+      rules: [],
+      jobs: [],
+      portfolio: {
+        summary: { complete: true, balanceComplete: true },
+        pairs: [],
+        unmatched: [],
+        accounts: [{ venue: 'gate', equity: 5_000, available: 4_000 }],
+      },
+    }),
+    nativeGateUidHash: () => sameHash,
+    gateMargins: () => ({
+      items: [
+        {
+          venue: 'gate',
+          source: 'asset-readonly',
+          equityUsd: null,
+          availableUsd: null,
+          initialMarginUsd: null,
+          maintMarginUsd: null,
+          marginUsagePct: null,
+          maintMarginRatePct: null,
+          accountMode: null,
+          reuseSource: 'asset:gate',
+          uidMasked: '9900…3344',
+          uidHash: diffHash,
+          stale: false,
+          error: '资产只读 Gate API 缺少统一账户权限（FORBIDDEN）',
+          permissionDenied: true,
+          updatedAt: now - 1_000,
+        },
+        {
+          venue: 'gate-crossex',
+          source: 'crossex',
+          equityUsd: 15_000,
+          availableUsd: 12_000,
+          initialMarginUsd: 3_000,
+          maintMarginUsd: 750,
+          marginUsagePct: 20,
+          maintMarginRatePct: 5,
+          accountMode: 'crossex',
+          reuseSource: 'crossex',
+          uidMasked: '9900…3344',
+          uidHash: diffHash,
+          stale: false,
+          error: null,
+          permissionDenied: false,
+          updatedAt: now - 1_000,
+        },
+      ],
+    }),
+  });
+
+  const gateRowsB = ovDiff.risk.venueMargins.filter(m => m.venue === 'gate');
+  assert.equal(gateRowsB.length, 2, '异 UID 时保留双方 Gate 账户行');
+  const deniedRow = gateRowsB.find(m => m.source === 'asset-readonly')!;
+  assert.equal(deniedRow.permissionDenied, true);
+  assert.equal(deniedRow.level, 'danger');
+  assert.equal(deniedRow.uidMasked, '9900…3344');
+  assert.equal('uidHash' in deniedRow, false);
+});
+
+test('HTTP /api/credential-reuse：匿名 401、只读令牌 403、缺 CSRF 403、会话读写与二次确认闭环', async t => {
+  const harness = createHarness();
+  const readTokens = createReadTokens({ dir: harness.dir, log() {} });
+  const tok = readTokens.generate({ name: 'ro-reuse', scopes: ['system'] }).token;
+  let changed = 0;
+  const reuse = createCredentialReuseManager({
+    dir: harness.dir,
+    onChange: () => { changed += 1; },
+    providers: {
+      crossex: () => ({ apiKey: 'cx-k', apiSecret: 'cx-s', uid: '12345678', revision: 'r1' }),
+    },
+  });
+
+  const accessToken = 'reuse-http-test-token';
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken,
+    readTokens,
+    moduleHttp: registerModuleHttp([cockpitHttp({
+      overview: async () => collectGlobalRiskOverview({}),
+      killSwitch: async () => { throw new Error('unused'); },
+      killSwitchHistory: () => ({ items: [], storeError: null }),
+      credentialReuseView: () => reuse.view(),
+      credentialReuseUpdate: raw => reuse.update(raw),
+    })]),
+    log() {},
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    const closed = once(server, 'close');
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    harness.dispose();
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  // 匿名 401 & 只读令牌 403
+  assert.equal((await fetch(`${origin}/api/credential-reuse`)).status, 401);
+  assert.equal((await fetch(`${origin}/api/credential-reuse`, { headers: { authorization: `Bearer ${tok}` } })).status, 403);
+  assert.equal((await fetch(`${origin}/api/credential-reuse`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ bindings: { 'overview:gate': 'off' } }),
+  })).status, 403);
+
+  // 登录会话
+  const loginRes = await fetch(`${origin}/login?token=${accessToken}`, { redirect: 'manual' });
+  const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]!;
+
+  // GET 200（非法查询参数 400）
+  assert.equal((await fetch(`${origin}/api/credential-reuse?x=1`, { headers: { cookie } })).status, 400);
+  const getRes = await fetch(`${origin}/api/credential-reuse`, { headers: { cookie } });
+  assert.equal(getRes.status, 200);
+  const view = await getRes.json() as { providers: unknown[]; consumers: Array<{ id: string; selectedChoice: string }> };
+  assert.equal(view.consumers.length, 4);
+
+  // POST 缺 CSRF -> 403
+  assert.equal((await fetch(`${origin}/api/credential-reuse`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ bindings: { 'overview:gate': 'crossex' } }),
+  })).status, 403);
+
+  // POST asset:gate 未带 confirmTradeKeyRead -> 400 confirm_required
+  const needConfirm = await fetch(`${origin}/api/credential-reuse`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ bindings: { 'asset:gate': 'crossex' } }),
+  });
+  assert.equal(needConfirm.status, 400);
+  assert.equal((await needConfirm.json() as { code: string }).code, 'confirm_required');
+
+  // POST 携带 confirmTradeKeyRead: true -> 200 并触发 onChange
+  const okRes = await fetch(`${origin}/api/credential-reuse`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ bindings: { 'overview:gate': 'crossex', 'asset:gate': 'crossex' }, confirmTradeKeyRead: true }),
+  });
+  assert.equal(okRes.status, 200);
+  const updated = await okRes.json() as { consumers: Array<{ id: string; selectedChoice: string; active: boolean }> };
+  assert.equal(updated.consumers.find(c => c.id === 'asset:gate')?.active, true);
+  assert.equal(changed, 1);
 });

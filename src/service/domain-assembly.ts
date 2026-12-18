@@ -23,6 +23,7 @@ import { openApyx, resolveLiveEthPriceUsd, type ApyxServiceOptions } from './apy
 import { openCapYt, type CapYtServiceOptions } from './cap-yt.ts';
 import { openCockpit } from './cockpit-wiring.ts';
 import { isDefaultModuleDisabled, type ServiceConfig, type ServiceSecrets } from './config.ts';
+import { createCredentialReuseManager, hashGateUid } from './credential-reuse.ts';
 import { readCrowdSec } from './crowdsec.ts';
 import { buildDailyReportCollectors } from './daily-report-wiring.ts';
 import { DEPENDENCY_HISTORY_FILE, historyOpenError, openDependencyHistory, unavailableHistory, type DependencyHistory } from './dependency-history.ts';
@@ -31,6 +32,7 @@ import { openExDivArb, type ExDivArbManager, type ExDivArbServiceOptions } from 
 import { capYtCategory, fundingArbCategory, healthCategory, mevCategory, tokenRegimeCategory } from './feishu-alerts.ts';
 import { openFundingArb, type FundingArbServiceOptions } from './funding-arb.ts';
 import { openFundingBook, perpetualSource, type FundingBookManager } from './fundingbook.ts';
+import { createGateMarginCache, type GateMarginCache } from './gate-margin-cache.ts';
 import { createHealthWatch, type HealthWatch } from './health-watch.ts';
 import type { L205Wiring } from './l205-wiring.ts';
 import type { ServiceLifecycle } from './lifecycle.ts';
@@ -87,6 +89,7 @@ export interface DomainAssemblyInput {
   readonly oilFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly monitorFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly notifyFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly gateFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly optionsIv?: OptionsIvServiceOptions;
   readonly apyx?: ApyxServiceOptions;
   readonly capYt?: CapYtServiceOptions;
@@ -106,7 +109,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     config, secrets, dir, port, socketPath, marketSocketPath, effectiveDexSocketPath, password,
     db, executor, oil, options, marketClient, logs, l205, venues, alerts, lifecycle, refs,
     varDirectory, readNewsFlash, readVarScreener,
-    fetchImpl, oilFetch, monitorFetch, notifyFetch,
+    fetchImpl, oilFetch, monitorFetch, notifyFetch, gateFetch,
     optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions,
     tokenRegime: tokenRegimeOptions, fundingArb: fundingArbOptions, exdivArb: exdivArbOptions,
     mevOptions, dailyReportRunner,
@@ -136,14 +139,41 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     remove: body => venues.variationalSession.remove(body),
   };
 
+  let assetRef: ReturnType<typeof createAssetStore> | null = null;
+  let gateMarginCacheRef: GateMarginCache | null = null;
+  const credentialReuse = createCredentialReuseManager({
+    dir,
+    providers: {
+      crossex: () => refs.crossEx?.readCredentialsForReuse() ?? null,
+      assetGate: () => assetRef?.readGateCredentialForReuse?.() ?? null,
+      nativeGate: () => {
+        const cred = venues.gateAccount.credentials();
+        return cred ? {
+          apiKey: cred.apiKey,
+          apiSecret: cred.apiSecret,
+          uid: cred.userId,
+          revision: String(cred.credentialVersion),
+          accountModeHint: 'classic',
+        } : null;
+      },
+      nativeHyperliquid: () => venues.hyperliquidAccount.publicAddress(),
+      nativeHlXyz: () => venues.hlXyzAccount.publicAddress(),
+      assetOwnConfigured: () => assetRef?.ownConnectionFlags?.() ?? { gate: false, hyperliquid: false },
+    },
+    onChange: () => { gateMarginCacheRef?.scheduleRefresh(); },
+    log,
+  });
+
   // The ledger opens its file on demand, including when it is first imported after startup.
   const asset = config.asset
     ? createAssetStore(join(dir, ASSET_DB_FILE), {
       ...(dex ? { dexAccounts: signal => dex.client.accounts(signal) } : { dexSpreadInactive: true }),
       variationalSession: assetVarSession,
+      credentialFallback: credentialReuse.assetFallback(),
       capRewards: () => refs.capYt?.capRewards() ?? null,
     })
     : null;
+  assetRef = asset;
   if (asset) lifecycle.register('asset.close', () => asset.close());
 
   const fundingArbEnabled = Boolean(fundingArbOptions && !isDefaultModuleDisabled(config, 'fundingArb'));
@@ -459,6 +489,14 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     })()
     : undefined;
 
+  const gateMarginCache = createGateMarginCache({
+    resolveCandidates: consumerId => credentialReuse.resolveGateCandidates(consumerId),
+    crossExLiveAccount: () => refs.crossEx?.latestAccount() ?? null,
+    ...(gateFetch ? { fetchImpl: gateFetch } : {}),
+    log,
+  });
+  gateMarginCacheRef = gateMarginCache;
+
   const cockpit = openCockpit({
     dir,
     log,
@@ -491,6 +529,9 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     ...(fundingArb ? { fundingArbState: () => (fundingArb.views.overviewStatus ? fundingArb.views.overviewStatus() : fundingArb.views.state({}, { touch: false })) } : {}),
     ...(tokenRegime ? { tokenRegimeState: () => (tokenRegime.views.overviewStatus ? tokenRegime.views.overviewStatus() : tokenRegime.views.state({ touch: false })) } : {}),
     alerts: { unacked: limit => alertPolicy.listUnacked({ limit }), policyView: () => alertPolicy.view() },
+    credentialReuse,
+    gateMarginCache,
+    nativeGateUidHash: () => hashGateUid(venues.gateAccount.credentials()?.userId),
     readL205: () => l205.httpViews.snapshot(),
   });
   lifecycle.register('cockpit.close', () => cockpit.close(), { phase: 'drain' });
@@ -557,6 +598,8 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     fundingArb,
     exdivArb,
     crossEx,
+    credentialReuse,
+    gateMarginCache,
     dailyReport,
     cockpit,
     replaySim,

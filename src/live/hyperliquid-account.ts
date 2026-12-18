@@ -223,6 +223,15 @@ export function createHyperliquidAccount({
       if (!pending) return [];
       return [...new Set(pending.agent ? [pending.address, pending.agent] : [pending.address])];
     },
+    /** 仅返回用于公开只读资产查询的主账户 0x 地址与版本（绝不暴露私钥，按磁盘状态复检遵循 L207）。 */
+    publicAddress(): { walletAddress: string; revision: string } | null {
+      const current = store.currentState();
+      if (!current) return null;
+      return {
+        walletAddress: current.master ?? current.address,
+        revision: `${current.credentialVersion}:${current.updatedAt}`,
+      };
+    },
   };
 }
 

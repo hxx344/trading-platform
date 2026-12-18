@@ -425,7 +425,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
       http: 'dailyReport', switchKey: 'dailyReport', shell: 'dailyReport',
       run: dailyReportLifecycle, beginStop: dailyReportLifecycle, busy: dailyReportLifecycle,
     }, dailyReportBindings),
-    cockpit: declareExecutorModule('executor', { http: 'cockpit' }, cockpit.module),
+    cockpit: declareExecutorModule('executor', { http: 'cockpit', run: 'required', beginStop: 'required' }, cockpit.module),
     replay: declareExecutorModule('executor', {
       http: 'replay', switchKey: 'replay', shell: 'replay', busy: when(replaySim),
     }, replayBindings),

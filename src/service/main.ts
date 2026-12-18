@@ -379,7 +379,7 @@ async function startWired(
       config, secrets, dir, port, socketPath, marketSocketPath, effectiveDexSocketPath, password,
       db: store.db, executor, oil, options: optionsSupervisor, marketClient, logs, l205, venues, alerts,
       lifecycle, refs, varDirectory: observation.varDirectory, readNewsFlash: observation.readNewsFlash,
-      readVarScreener: observation.readVarScreener, fetchImpl, oilFetch, monitorFetch, notifyFetch,
+      readVarScreener: observation.readVarScreener, fetchImpl, oilFetch, monitorFetch, notifyFetch, gateFetch,
       optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions,
       fundingArb: fundingArbOptions, exdivArb: exdivArbOptions, mevOptions,
       dailyReportRunner: gatedDailyReportRunner,

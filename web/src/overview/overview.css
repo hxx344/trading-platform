@@ -51,6 +51,14 @@
 .ov-panel-meta{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;font-size:.71875rem;color:var(--text-tertiary)}
 .ov-source-tags{display:flex;flex-wrap:wrap;gap:4px}
 .ov-source-tag{display:inline-block;padding:1px 6px;border-radius:var(--radius-sm);background:var(--surface-3);color:var(--text-secondary);font-size:.6875rem;font-family:var(--font-mono)}
+.ov-margin-cell{min-width:190px;white-space:normal}
+.ov-margin-head{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.ov-margin-tag{display:inline-block;padding:1px 6px;border-radius:var(--radius-sm);background:var(--surface-3);border:1px solid var(--surface-5);color:var(--text-secondary);font-size:.65625rem;line-height:1.4;white-space:nowrap}
+.ov-margin-tag.reuse{background:var(--info-soft);border-color:var(--info-border);color:var(--info)}
+.ov-margin-sub{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:3px;font-size:.6875rem;color:var(--text-tertiary);line-height:1.4}
+.ov-margin-sub .warn-text{color:var(--warning)}
+.ov-margin-err{color:var(--error);overflow-wrap:anywhere}
+.ov-margin-footnote{margin:0;padding:8px 14px 10px;border-top:1px solid var(--surface-4);font-size:.6875rem;color:var(--text-tertiary);line-height:1.5}
 
 /* DeFi 健康因子卡片 */
 .ov-defi-list{display:flex;flex-direction:column;gap:var(--space-sm);padding:var(--space-md) 14px}

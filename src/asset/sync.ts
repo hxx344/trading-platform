@@ -32,7 +32,7 @@ import { historyGeneration } from './history-cache.ts';
 import { revisionOf } from './positions-service.ts';
 import { PositionsPermissionError } from './positions-values.ts';
 import { AssetConflict, type SyncLease } from './sync-lock.ts';
-import type { Asset, AsterAccount, AssetVariationalSession, AssetVariationalSessionView, AssetVariationalStatus, Balance, FxStatus, Ledger, QuoteEvidence } from './types.ts';
+import type { Asset, AssetCredentialFallback, AsterAccount, AssetVariationalSession, AssetVariationalSessionView, AssetVariationalStatus, Balance, FxStatus, Ledger, QuoteEvidence } from './types.ts';
 import type { Vault } from './credentials.ts';
 import { asterKey, aggregateAster, mergeAsterRefresh, readAsterAccounts, type AsterRefresh } from './aster-accounts.ts';
 import { knownAssetValue, refreshMarketAsset } from './asset-values.ts';
@@ -134,6 +134,8 @@ export interface SyncContext {
   dexSpreadInactive?: boolean;
   /** Shared Variational session (monitor-variational-session.json) reused instead of asset.sqlite connections. */
   variationalSession?: AssetVariationalSession;
+  /** Optional cross-module credential fallback (used only when asset.sqlite has no own connection for that exchange). */
+  credentialFallback?: AssetCredentialFallback;
   /** Overrides of the EVM wallet pacing (tests). */
   evm?: Partial<EvmPacing>;
   /** Each EVM wallet's accrued Cap Pendle YT `$CAP` from the Cap YT module (docs/cap-yt.md); null or absent skips it. */
@@ -174,8 +176,8 @@ function commit(ctx: SyncContext, statements: Run[]): void {
   });
 }
 /** The workbench's snapshot(), inside a transaction already open. */
-function snapshotNow(ctx: SyncContext, at: number): void { saveSnapshot(ctx.database, currentLedger(ctx.database, at, ctx.variationalSession?.view()), at, ctx.positions); }
-const ledgerReader = (database: AssetDb, at: number, session?: AssetVariationalSession) => currentLedger(database, at, session?.view());
+function snapshotNow(ctx: SyncContext, at: number): void { saveSnapshot(ctx.database, currentLedger(ctx.database, at, ctx.variationalSession?.view(), ctx.credentialFallback), at, ctx.positions); }
+const ledgerReader = (database: AssetDb, at: number, session?: AssetVariationalSession, fallback?: AssetCredentialFallback) => currentLedger(database, at, session?.view(), fallback);
 
 const MATCHED_BY_PROJECT: Partial<Record<ConnectionExchange, (project: string) => boolean>> = {
   variational: isVariationalProject, gate: isGateProject, hyperliquid: isHyperliquidProject,
@@ -861,17 +863,184 @@ export async function markSharedVariationalDisconnected(ctx: SyncContext): Promi
   await syncSharedVariationalSource(ctx, ledger, true);
 }
 
+async function syncReusedGateSource(ctx: SyncContext, ledger: Ledger): Promise<void> {
+  const startFb = ctx.credentialFallback?.gate() ?? null;
+  if (!startFb) return;
+  const { database, lease, sources } = ctx;
+  const writeReusedError = (err: string) => {
+    const at = ctx.now();
+    lease.write(() => {
+      if (storedConnection(database, 'gate')) return;
+      const curFb = ctx.credentialFallback?.gate() ?? null;
+      if (!curFb || curFb.revision !== startFb.revision) return;
+      const live = currentLedger(database, at, ctx.variationalSession?.view(), ctx.credentialFallback);
+      const row = live.assets.find(a => a.mode === 'gate');
+      if (row) assetStatement(database, { ...row, status: '同步失败 · 保留旧值', error: err })();
+      settingStatement(database, 'gate-status', {
+        configured: true,
+        lastSync: live.connections.gate.lastSync,
+        error: err,
+        scope: live.connections.gate.scope,
+        reuseRevision: startFb.revision,
+      })();
+    });
+  };
+  const matches = ledger.assets.filter(a => a.mode === 'gate' || (a.mode === 'manual' && isGateProject(a.project)));
+  if (matches.length > 1) {
+    writeReusedError('已有多条交易所资产，请先合并重复记录');
+    return;
+  }
+  try {
+    const result = await sources.syncGate({ apiKey: startFb.apiKey, apiSecret: startFb.apiSecret });
+    if (ctx.signal?.aborted) return;
+    const at = ctx.now(), syncedAt = iso(at);
+    lease.write(() => {
+      if (storedConnection(database, 'gate')) return;
+      const curFb = ctx.credentialFallback?.gate() ?? null;
+      if (!curFb || curFb.revision !== startFb.revision) return;
+      const live = currentLedger(database, at, ctx.variationalSession?.view(), ctx.credentialFallback);
+      const currentMatches = live.assets.filter(a => a.mode === 'gate' || (a.mode === 'manual' && isGateProject(a.project)));
+      if (currentMatches.length > 1) {
+        const err = '已有多条交易所资产，请先合并重复记录';
+        const row = live.assets.find(a => a.mode === 'gate');
+        if (row) assetStatement(database, { ...row, status: '同步失败 · 保留旧值', error: err })();
+        settingStatement(database, 'gate-status', {
+          configured: true, lastSync: live.connections.gate.lastSync, error: err,
+          scope: live.connections.gate.scope, reuseRevision: startFb.revision,
+        })();
+        return;
+      }
+      let target = currentMatches[0];
+      if (!target) {
+        const allocated = nextRowAllocation(live.assets);
+        target = { id: allocated.id, project: 'gate', kind: '资产', quantity: 0, price: 1, value: 0, cell: allocated.cell, mode: 'gate', updatedAt: '', status: '' };
+      }
+      const next: Asset = {
+        ...withQuote(target, result),
+        mode: 'gate',
+        quantity: result.total,
+        price: 1,
+        value: result.total,
+        details: result.details,
+        updatedAt: result.updatedAt ?? syncedAt,
+        status: DATED.gate.status,
+        error: undefined,
+      };
+      upsertAsset(database, next)();
+      settingStatement(database, 'gate-status', {
+        configured: true,
+        lastSync: syncedAt,
+        error: null,
+        scope: live.connections.gate.scope,
+        reuseRevision: startFb.revision,
+      })();
+    });
+  } catch (error) {
+    if (ctx.signal?.aborted) return;
+    const { prefix, hidden } = DATED.gate;
+    const err = prefix && error instanceof Error && error.message.startsWith(prefix) ? error.message : hidden;
+    writeReusedError(err);
+  }
+}
+
+async function syncReusedHyperliquidSource(
+  ctx: SyncContext,
+  ledger: Ledger,
+  startFb: { walletAddress: string; revision: string } | null,
+): Promise<void> {
+  if (!startFb) return;
+  const { database, lease, sources } = ctx;
+  const walletHash = hashAddress(startFb.walletAddress);
+  const writeReusedError = (err: string) => {
+    const at = ctx.now();
+    lease.write(() => {
+      if (storedConnection(database, 'hyperliquid')) return;
+      const curFb = ctx.credentialFallback?.hyperliquid() ?? null;
+      if (!curFb || curFb.revision !== startFb.revision) return;
+      const live = currentLedger(database, at, ctx.variationalSession?.view(), ctx.credentialFallback);
+      const row = live.assets.find(a => a.mode === 'hyperliquid');
+      if (row) assetStatement(database, { ...row, status: '同步失败 · 保留旧值', error: err })();
+      settingStatement(database, 'hyperliquid-status', {
+        configured: true,
+        lastSync: live.connections.hyperliquid.lastSync,
+        error: err,
+        scope: live.connections.hyperliquid.scope,
+        reuseRevision: startFb.revision,
+      })();
+    });
+  };
+  const matches = ledger.assets.filter(a => a.mode === 'hyperliquid' || (a.mode === 'manual' && isHyperliquidProject(a.project)));
+  if (matches.length > 1) {
+    writeReusedError('已有多条交易所资产，请先合并重复记录');
+    return;
+  }
+  try {
+    const result = await sources.syncHyperliquid({ walletAddress: startFb.walletAddress }, {});
+    if (ctx.signal?.aborted) return;
+    const at = ctx.now(), syncedAt = iso(at);
+    lease.write(() => {
+      if (storedConnection(database, 'hyperliquid')) return;
+      const curFb = ctx.credentialFallback?.hyperliquid() ?? null;
+      if (!curFb || curFb.revision !== startFb.revision) return;
+      const live = currentLedger(database, at, ctx.variationalSession?.view(), ctx.credentialFallback);
+      const currentMatches = live.assets.filter(a => a.mode === 'hyperliquid' || (a.mode === 'manual' && isHyperliquidProject(a.project)));
+      if (currentMatches.length > 1) {
+        const err = '已有多条交易所资产，请先合并重复记录';
+        const row = live.assets.find(a => a.mode === 'hyperliquid');
+        if (row) assetStatement(database, { ...row, status: '同步失败 · 保留旧值', error: err })();
+        settingStatement(database, 'hyperliquid-status', {
+          configured: true, lastSync: live.connections.hyperliquid.lastSync, error: err,
+          scope: live.connections.hyperliquid.scope, reuseRevision: startFb.revision,
+        })();
+        return;
+      }
+      let target = currentMatches[0];
+      if (!target) {
+        const allocated = nextRowAllocation(live.assets);
+        target = { id: allocated.id, project: 'Hyperliquid', kind: '资产', quantity: 0, price: 1, value: 0, cell: allocated.cell, mode: 'hyperliquid', updatedAt: '', status: '' };
+      }
+      const next: Asset = {
+        ...withQuote(target, result),
+        mode: 'hyperliquid',
+        quantity: result.total,
+        price: 1,
+        value: result.total,
+        details: result.details,
+        updatedAt: result.updatedAt ?? syncedAt,
+        status: DATED.hyperliquid.status,
+        error: undefined,
+      };
+      upsertAsset(database, next)();
+      settingStatement(database, 'hyperliquid-status', {
+        configured: true,
+        lastSync: syncedAt,
+        error: null,
+        scope: live.connections.hyperliquid.scope,
+        reuseRevision: startFb.revision,
+      })();
+      updateDedupIdentity(database, 'hyperliquid', { walletHash });
+    });
+  } catch (error) {
+    if (ctx.signal?.aborted) return;
+    const { prefix, hidden } = DATED.hyperliquid;
+    const err = prefix && error instanceof Error && error.message.startsWith(prefix) ? error.message : hidden;
+    writeReusedError(err);
+  }
+}
+
 /** The workbench's refresh(): false when it was skipped (an attempt less than 30 s ago). */
 export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise<void>): Promise<boolean> {
   if (ctx.signal?.aborted) return false;
   const { database, lease, sources, vault } = ctx;
-  const ledger = ledgerReader(database, ctx.now(), ctx.variationalSession);
+  const ledger = ledgerReader(database, ctx.now(), ctx.variationalSession, ctx.credentialFallback);
   const last = database.prepare("SELECT value FROM settings WHERE key = 'last-attempt'").get<{ value: string }>();
   if (last && ctx.now() - Number(last.value) < SYNC_THROTTLE_MS) return false;
   lease.write(() => saveSetting(database, 'last-attempt', String(ctx.now())));
   const stored = database.prepare('SELECT exchange,encrypted FROM connections').rows<Stored>();
+  const gateConn = stored.find(item => item.exchange === 'gate');
   const hlConn = stored.find(item => item.exchange === 'hyperliquid');
   const rhConn = stored.find(item => item.exchange === 'rh-lighter');
+  const reusedHl = !hlConn ? (ctx.credentialFallback?.hyperliquid() ?? null) : null;
   const unsealWalletHash = (row: Stored | undefined, exchange: 'hyperliquid' | 'rh-lighter'): { status: 'none' } | { status: 'ok'; walletHash: string } | { status: 'error' } => {
     if (!row) return { status: 'none' };
     try {
@@ -881,7 +1050,11 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       return { status: 'error' };
     }
   };
-  const hlIdentity = unsealWalletHash(hlConn, 'hyperliquid');
+  const hlIdentity = hlConn
+    ? unsealWalletHash(hlConn, 'hyperliquid')
+    : reusedHl
+      ? { status: 'ok' as const, walletHash: hashAddress(reusedHl.walletAddress) }
+      : { status: 'none' as const };
   const rhIdentity = unsealWalletHash(rhConn, 'rh-lighter');
   type RhRoundInfo =
     | { status: 'none' }
@@ -979,9 +1152,11 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
     for (const result of completed) if (result.status === 'rejected') throw result.reason;
   },
   () => dated('okx', c => sources.syncOkx(c)),
-  () => dated('gate', c => sources.syncGate(c)),
+  () => gateConn ? dated('gate', c => sources.syncGate(c)) : syncReusedGateSource(ctx, ledger),
   () => ctx.variationalSession ? syncSharedVariationalSource(ctx, ledger, false) : dated('variational', c => sources.syncVariational(c, ctx.signal)),
-  () => dated('hyperliquid', c => sources.syncHyperliquid(c, {}), hlIdentity.status === 'ok' ? [() => updateDedupIdentity(database, 'hyperliquid', { walletHash: hlIdentity.walletHash })] : []),
+  () => hlConn
+    ? dated('hyperliquid', c => sources.syncHyperliquid(c, {}), hlIdentity.status === 'ok' ? [() => updateDedupIdentity(database, 'hyperliquid', { walletHash: hlIdentity.walletHash })] : [])
+    : syncReusedHyperliquidSource(ctx, ledger, reusedHl),
   async () => {
     if (rhIdentity.status !== 'ok') {
       await dated('rh-lighter', c => sources.syncRhLighter(c));
@@ -1174,12 +1349,14 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       syncHyperliquidDexVenue('entropy_scalp', dexState.accounts.entropy_scalp),
     ]);
     const hlEncryptedAtStart = hlConn?.encrypted ?? null;
+    const hlFallbackRevAtStart = reusedHl?.revision ?? null;
     const rhEncryptedAtStart = rhConn?.encrypted ?? null;
     if (ctx.signal?.aborted) return;
     lease.write(() => {
       const currentHl = storedConnection(database, 'hyperliquid')?.encrypted ?? null;
+      const currentHlFallbackRev = currentHl ? null : (ctx.credentialFallback?.hyperliquid()?.revision ?? null);
       const currentRh = storedConnection(database, 'rh-lighter')?.encrypted ?? null;
-      if (currentHl !== hlEncryptedAtStart || currentRh !== rhEncryptedAtStart) return;
+      if (currentHl !== hlEncryptedAtStart || currentHlFallbackRev !== hlFallbackRevAtStart || currentRh !== rhEncryptedAtStart) return;
       if (hlDedup.kind === 'active') updateDedupIdentity(database, 'hyperliquid', { walletHash: hlDedup.walletHash });
       else if (hlDedup.kind === 'none') updateDedupIdentity(database, 'hyperliquid', undefined);
       if (rhDedupInfo.kind === 'known') {

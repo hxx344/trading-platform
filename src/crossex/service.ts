@@ -109,6 +109,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     tradesTruncated: boolean;
   };
   const inflightStates = new Map<string, Promise<StateSnapshot>>();
+  let latestAccountCache: { account: Account; bindingFingerprint: string; updatedAt: number } | null = null;
   try { markRestart(book, now()); } catch (error) { book.close(); throw error; }
 
   let held: { uid: string; release(): void } | undefined;
@@ -221,7 +222,12 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           const api = client(), read = reads.begin(), watch = read?.watch;
           try {
             const accountTask = api.account(watch).then(value => {
-              if (value.uid === binding?.uid) rememberEvidence(watch, value.openOrders);
+              if (value.uid === binding?.uid) {
+                rememberEvidence(watch, value.openOrders);
+                if (binding?.fingerprint) {
+                  latestAccountCache = { account: structuredClone(value), bindingFingerprint: binding.fingerprint, updatedAt: value.at };
+                }
+              }
               return value;
             }).finally(watch?.openOrdersDone);
             if (!loadHistory) {
@@ -782,6 +788,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       if (operation === 'setup') {
         if (!isFlat(s.owned)) throw conflict('仍有归属持仓，不能移除连接或变更账户');
         if (body.credentials === null) {
+          latestAccountCache = null;
           const receipt = accept({ message: '已停用专用连接' }, draft => {
             draft.bindingVersion = randomUUID();
             draft.binding = null; draft.job = null; draft.notice = null;
@@ -1029,8 +1036,30 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       reason: reasonText,
     };
   }
+  /** 纯只读返回最近一次匹配当前绑定指纹的 CrossEx 内存账户快照（供总览保证金复用，0 外网请求，遵守 L207）。 */
+  function latestAccount(): { account: Account; bindingFingerprint: string; updatedAt: number } | null {
+    const binding = book.state.binding;
+    if (!binding || !latestAccountCache || latestAccountCache.bindingFingerprint !== binding.fingerprint) {
+      latestAccountCache = null;
+      return null;
+    }
+    const creds = readCredentials(dir);
+    if (!creds || fingerprint(creds) !== binding.fingerprint) {
+      latestAccountCache = null;
+      return null;
+    }
+    return latestAccountCache;
+  }
+  /** 仅限进程内受白名单管控的跨模块只读复用调用：每次实时复检磁盘凭据与绑定指纹（遵守 L207）。 */
+  function readCredentialsForReuse(): { apiKey: string; apiSecret: string; uid: string; revision: string } | null {
+    const binding = book.state.binding;
+    if (!binding) return null;
+    const creds = readCredentials(dir);
+    if (!creds || fingerprint(creds) !== binding.fingerprint) return null;
+    return { apiKey: creds.key, apiSecret: creds.secret, uid: binding.uid, revision: binding.fingerprint };
+  }
   return {
-    state, readonlyState, l205Claims, preview, balancePreview, command, status, seal, tick,
+    state, readonlyState, latestAccount, readCredentialsForReuse, l205Claims, preview, balancePreview, command, status, seal, tick,
     busy: () => blocked() || working || commanding || active(book.state) || book.state.leverage || !isFlat(book.state.owned)
       ? ['CrossEx 有计划、未核实操作或持仓'] : [],
     async run(ctx: RunContext) {

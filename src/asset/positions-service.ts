@@ -28,7 +28,7 @@ import { readBinancePositions, readBybitPositions, readOkxPositions, readAsterPo
 import type { BinanceScope, BybitScope } from './positions-readers.ts';
 import { readVariationalPythonPositions } from './sources/variational-python.ts';
 import { VARIATIONAL_ERRORS } from './sources/variational-shared.ts';
-import type { AssetVariationalSession, AssetVariationalStatus } from './types.ts';
+import type { AssetCredentialFallback, AssetVariationalSession, AssetVariationalStatus } from './types.ts';
 import { readRhLighterPositions } from './sources/rh-lighter.ts';
 import { readHyperliquidPositions } from './sources/hyperliquid.ts';
 import { anySignal } from '../any-signal.mjs';
@@ -44,6 +44,7 @@ export type SourceAccount = {
   key: string;
   row?: ConnectionRow;
   sharedVar?: { revision: string; sessionRevision: number; status?: AssetVariationalStatus };
+  reusedHl?: { revision: string; walletAddress: string };
 };
 export type Unseal = (encrypted: string, name: string) => unknown;
 export type Fetcher = typeof fetch;
@@ -101,7 +102,16 @@ function sharedVarSlot(variationalSession?: AssetVariationalSession): { revision
   };
 }
 
-export function sourceAccounts(database: Database | null, variationalSession?: AssetVariationalSession): SourceAccount[] {
+function reusedHlSlot(credentialFallback?: AssetCredentialFallback): { revision: string; walletAddress: string } | null {
+  const fb = credentialFallback?.hyperliquid() ?? null;
+  if (!fb) return null;
+  return {
+    revision: revisionOf(`reused-hl:${fb.revision}:${fb.walletAddress.toLowerCase()}`),
+    walletAddress: fb.walletAddress,
+  };
+}
+
+export function sourceAccounts(database: Database | null, variationalSession?: AssetVariationalSession, credentialFallback?: AssetCredentialFallback): SourceAccount[] {
   const stored = connectionRows(database);
   const settings = database ? withoutTable(() => database.prepare('SELECT value FROM settings WHERE key = ?').bind('aster-accounts').get<{ value: string }>(), null) : null;
   const accounts: SourceAccount[] = POSITIONS_CATALOG.filter(item => item.id !== 'aster').map(item => {
@@ -109,7 +119,12 @@ export function sourceAccounts(database: Database | null, variationalSession?: A
       const slot = sharedVarSlot(variationalSession);
       return { id: 'default', name: '默认账号', exchange: item.id, key: item.id, ...(slot ? { sharedVar: slot } : {}) };
     }
-    return { id: 'default', name: '默认账号', exchange: item.id, key: item.id, row: stored.find(row => row.exchange === item.id) };
+    const row = stored.find(entry => entry.exchange === item.id);
+    if (!row && item.id === 'hyperliquid' && credentialFallback) {
+      const slot = reusedHlSlot(credentialFallback);
+      return { id: 'default', name: '默认账号', exchange: item.id, key: item.id, ...(slot ? { reusedHl: slot } : {}) };
+    }
+    return { id: 'default', name: '默认账号', exchange: item.id, key: item.id, row };
   });
   const aster = new Map<string, string>();
   if (settings) {
@@ -133,7 +148,7 @@ export function sourceAccounts(database: Database | null, variationalSession?: A
 }
 
 export type PositionsReadOptions = { exchange?: PositionsExchangeId; wait?: boolean; waitMs?: number; signal?: AbortSignal };
-export type PositionsServiceOptions = { now?: () => number; ttl?: number; deadline?: number; waitMs?: number; concurrency?: number; read?: Read; cycle?: CycleRead | null; fetcher?: Fetcher; permission?: typeof verifyAssetPermission; variationalSession?: AssetVariationalSession };
+export type PositionsServiceOptions = { now?: () => number; ttl?: number; deadline?: number; waitMs?: number; concurrency?: number; read?: Read; cycle?: CycleRead | null; fetcher?: Fetcher; permission?: typeof verifyAssetPermission; variationalSession?: AssetVariationalSession; credentialFallback?: AssetCredentialFallback };
 export type PositionsService = ReturnType<typeof createPositionsService>;
 
 /** Each poll reads current vault revisions. Only normalized positions of positively verified connections can be restored. */
@@ -141,6 +156,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
   const now = options.now ?? Date.now;
   const fetcher = options.fetcher ?? fetch;
   const variationalSession = options.variationalSession;
+  const credentialFallback = options.credentialFallback;
   const defaultCycle: CycleRead = (credentials, scope, request, signal, history) => readPositionCycle(credentials, scope, request, { signal, fetcher, now, history });
   // An injected position reader has no matching fill history unless a cycle reader is injected with it.
   const cycleRead = options.cycle !== undefined ? options.cycle : options.read ? null : defaultCycle;
@@ -211,6 +227,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
   }
   function current(database: DatabaseSource, account: SourceAccount, revision: string) {
     if (account.sharedVar) return sharedVarSlot(variationalSession)?.revision === revision;
+    if (account.reusedHl) return !connectionRow(database(), account.key) && reusedHlSlot(credentialFallback)?.revision === revision;
     const row = connectionRow(database(), account.key);
     return !!row && revisionOf(row.encrypted) === revision;
   }
@@ -283,6 +300,8 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
             entry.sessionRevision = cur.revision;
             if (!cur.token) throw new Error(POSITIONS_FAILED);
             c = { exchange: 'variational', vrToken: cur.token };
+          } else if (account.reusedHl) {
+            c = { exchange: 'hyperliquid', walletAddress: account.reusedHl.walletAddress };
           } else {
             c = parseConnection(unseal(account.row!.encrypted, account.key));
           }
@@ -377,7 +396,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     if (overview && !triggerRefresh && entries.size === 0) {
       return { schemaVersion: 1, generatedAt: new Date(now()).toISOString(), exchanges: [] };
     }
-    const allAccounts = sourceAccounts(file, variationalSession);
+    const allAccounts = sourceAccounts(file, variationalSession, credentialFallback);
     // Build eviction keep-set from every configured account so a single-exchange read never evicts sibling exchange caches.
     const keep = new Set<string>();
     for (const catalog of POSITIONS_CATALOG) {
@@ -389,12 +408,12 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     const catalogList = exchange ? POSITIONS_CATALOG.filter(item => item.id === exchange) : POSITIONS_CATALOG;
     const targetAccounts = exchange ? allAccounts.filter(account => account.exchange === exchange) : allAccounts;
     // A single-venue caller can arrive first. Leave a slot for a later caller reading another configured venue.
-    const reserveForPeer = !!exchange && allAccounts.some(account => account.exchange !== exchange && (account.row || account.sharedVar));
+    const reserveForPeer = !!exchange && allAccounts.some(account => account.exchange !== exchange && (account.row || account.sharedVar || account.reusedHl));
     const checkedViews: { scope: PositionsScope; allowed: () => boolean; clear: boolean }[] = [];
     const cycleViews: { account: SourceAccount; entry: Entry; positions: Position[] }[] = [];
     const exchanges = catalogList.map(catalog => ({ id: catalog.id, name: catalog.name,
       accounts: targetAccounts.filter(account => account.exchange === catalog.id).map(account => {
-        const revision = account.sharedVar ? account.sharedVar.revision : account.row ? revisionOf(account.row.encrypted) : null;
+        const revision = account.sharedVar ? account.sharedVar.revision : account.row ? revisionOf(account.row.encrypted) : account.reusedHl ? account.reusedHl.revision : null;
         const inactive = inactiveScopes(account, catalog.scopes, revision);
         return { id: account.id, name: account.name, configured: !!revision, revision, scopes: catalog.scopes.flatMap(scope => {
           const key = cacheKey(account.key, scope.id);
@@ -442,6 +461,9 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       }
       const row = latest.find(item => item.exchange === account.key);
       if ((row?.encrypted ?? null) !== (account.row?.encrypted ?? null)) throw new Error(POSITIONS_FAILED);
+      if (!row && account.exchange === 'hyperliquid' && credentialFallback) {
+        if ((reusedHlSlot(credentialFallback)?.revision ?? null) !== (account.reusedHl?.revision ?? null)) throw new Error(POSITIONS_FAILED);
+      }
     }
     for (const view of checkedViews) {
       if (view.allowed()) continue;
@@ -488,9 +510,9 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     peek(database: Database | null): SnapshotScope[] {
       selectFile(database);
       const scopes: SnapshotScope[] = [];
-      for (const account of sourceAccounts(database, variationalSession)) {
-        if (!account.row && !account.sharedVar) continue;
-        const revision = account.sharedVar ? account.sharedVar.revision : revisionOf(account.row!.encrypted), catalog = POSITIONS_CATALOG.find(item => item.id === account.exchange)!;
+      for (const account of sourceAccounts(database, variationalSession, credentialFallback)) {
+        if (!account.row && !account.sharedVar && !account.reusedHl) continue;
+        const revision = account.sharedVar ? account.sharedVar.revision : account.row ? revisionOf(account.row.encrypted) : account.reusedHl!.revision, catalog = POSITIONS_CATALOG.find(item => item.id === account.exchange)!;
         const generation = revisionOf('daily-snapshot:' + revision).slice(0, 16), inactive = inactiveScopes(account, catalog.scopes, revision);
         for (const definition of catalog.scopes) {
           if (definition.unsupported || inactive.has(definition.id)) continue;
@@ -530,12 +552,12 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       let ready = false;
       const positions: { exchange: PositionsExchangeId; scope: string; symbol: string; instrumentId: string; fetchedAt: number }[] = [];
       const currentNow = now();
-      for (const account of sourceAccounts(database, variationalSession)) {
-        if (!account.row && !account.sharedVar) continue;
+      for (const account of sourceAccounts(database, variationalSession, credentialFallback)) {
+        if (!account.row && !account.sharedVar && !account.reusedHl) continue;
         if (account.sharedVar && (account.sharedVar.status === 'rejected' || account.sharedVar.status === 'expired')) {
           continue;
         }
-        const revision = account.sharedVar ? account.sharedVar.revision : revisionOf(account.row!.encrypted);
+        const revision = account.sharedVar ? account.sharedVar.revision : account.row ? revisionOf(account.row.encrypted) : account.reusedHl!.revision;
         const catalog = POSITIONS_CATALOG.find(item => item.id === account.exchange)!;
         const inactive = inactiveScopes(account, catalog.scopes, revision);
         for (const definition of catalog.scopes) {

@@ -1,0 +1,200 @@
+// 总览 Gate 双池保证金展示与设置页「跨模块兼容 API 复用」双视口（1280×800 / 390×844）浏览器验收。
+import assert from 'node:assert/strict';
+import { after, before, describe, test } from 'node:test';
+import { registerModuleHttp } from '../../src/module-routes.ts';
+import { cockpitHttp } from '../../src/service/cockpit-http.ts';
+import { createCredentialReuseManager } from '../../src/service/credential-reuse.ts';
+import { collectGlobalRiskOverview } from '../../src/service/global-risk.ts';
+import { createKillSwitchController } from '../../src/service/kill-switch.ts';
+import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+
+let browser;
+before(async () => { browser = await launchBrowser(); });
+after(() => browser?.close());
+
+async function assertCleanLayout(page, label) {
+  const metrics = await page.evaluate(() => ({
+    overflowX: document.documentElement.scrollWidth - window.innerWidth,
+    inlineStyles: document.querySelectorAll('[style]').length,
+  }));
+  assert.equal(metrics.overflowX, 0, `${label} 不应出现横向溢出（overflowX=${metrics.overflowX}）`);
+  assert.equal(metrics.inlineStyles, 0, `${label} 不应包含内联 style= 属性（inlineStyles=${metrics.inlineStyles}）`);
+}
+
+describe('Gate dual-pool margins & cross-module credential reuse', { concurrency: 1 }, () => {
+  for (const [label, size] of [['desktop-1280', viewport], ['mobile-390', mobile]]) {
+    test(`${label}：总览同时展示 Gate 常规与 CrossEx 双池，设置页完成复用配置与交易密钥二次确认`, async t => {
+      const now = Date.UTC(2026, 11, 18, 15, 0, 0);
+      const postedBodies = [];
+      let denyRegular = false;
+
+      const site = await serve(t, h => {
+        const ks = createKillSwitchController({ dir: h.dir, now: () => now, targets: [], log() {} });
+        const reuse = createCredentialReuseManager({
+          dir: h.dir,
+          now: () => now,
+          providers: {
+            crossex: () => ({
+              apiKey: 'cx-browser-key',
+              apiSecret: 'cx-browser-sec',
+              uid: '22334455',
+              revision: 'cx-r1',
+            }),
+            assetGate: () => ({
+              apiKey: 'ro-browser-key',
+              apiSecret: 'ro-browser-sec',
+              uid: '22334455',
+              revision: 'ag-r1',
+            }),
+            nativeHyperliquid: () => ({
+              walletAddress: '0x1234567890abcdef1234567890abcdef12345678',
+              revision: 'hl-r1',
+            }),
+            assetOwnConfigured: () => ({ gate: false, hyperliquid: false }),
+          },
+        });
+        t.after(() => ks.close());
+
+        return {
+          moduleHttp: registerModuleHttp([cockpitHttp({
+            overview: async () => collectGlobalRiskOverview({
+              now: () => now,
+              killSwitchSnapshot: limit => ks.snapshot(limit),
+              gateMargins: () => ({
+                items: [
+                  denyRegular
+                    ? {
+                        venue: 'gate',
+                        source: 'asset-readonly',
+                        equityUsd: null,
+                        availableUsd: null,
+                        initialMarginUsd: null,
+                        maintMarginUsd: null,
+                        marginUsagePct: null,
+                        maintMarginRatePct: null,
+                        accountMode: null,
+                        reuseSource: 'asset:gate',
+                        uidMasked: '2233…4455',
+                        uidHash: 'hash-same',
+                        stale: false,
+                        error: '资产只读 Gate API 缺少统一账户权限（FORBIDDEN）',
+                        permissionDenied: true,
+                        updatedAt: now - 2_000,
+                      }
+                    : {
+                        venue: 'gate',
+                        source: 'crossex',
+                        equityUsd: 18_500,
+                        availableUsd: 12_400,
+                        initialMarginUsd: 3_700,
+                        maintMarginUsd: 925,
+                        marginUsagePct: 20,
+                        maintMarginRatePct: 5,
+                        accountMode: 'unified-multi',
+                        reuseSource: 'crossex',
+                        uidMasked: '2233…4455',
+                        uidHash: 'hash-same',
+                        stale: false,
+                        error: null,
+                        permissionDenied: false,
+                        updatedAt: now - 3_000,
+                      },
+                  {
+                    venue: 'gate-crossex',
+                    source: 'crossex',
+                    equityUsd: 32_000,
+                    availableUsd: 24_000,
+                    initialMarginUsd: 6_400,
+                    maintMarginUsd: 1_600,
+                    marginUsagePct: 20,
+                    maintMarginRatePct: 5,
+                    accountMode: 'crossex',
+                    reuseSource: 'crossex',
+                    uidMasked: '2233…4455',
+                    uidHash: 'hash-same',
+                    stale: false,
+                    error: null,
+                    permissionDenied: false,
+                    updatedAt: now - 3_000,
+                  },
+                ],
+              }),
+            }),
+            killSwitch: (input, sessionId) => ks.trigger(input, sessionId),
+            killSwitchHistory: limit => ks.history(limit),
+            credentialReuseView: () => reuse.view(),
+            credentialReuseUpdate: raw => {
+              postedBodies.push(raw);
+              return reuse.update(raw);
+            },
+          })]),
+        };
+      });
+
+      const page = await openPage(t, browser, site, size);
+
+      // 1. 总览页：同时渲染 Gate 常规（统一多币种 + 复用 CrossEx + UID）与 Gate CrossEx（独立池）+ 口径脚注
+      await page.goto(site.origin + '/#/overview');
+      const marginPanel = page.locator('[data-overview-margins]');
+      await marginPanel.waitFor();
+      const gateRow = marginPanel.locator('[data-margin-venue="gate"]');
+      const cxRow = marginPanel.locator('[data-margin-venue="gate-crossex"]');
+      await gateRow.waitFor();
+      await cxRow.waitFor();
+      await gateRow.getByText('统一多币种').waitFor();
+      await gateRow.getByText('复用 CrossEx').waitFor();
+      await gateRow.getByText('UID 2233…4455').waitFor();
+      await gateRow.getByText('$18,500').waitFor();
+      await cxRow.getByText('CrossEx 独立池').waitFor();
+      await cxRow.getByText('$32,000').waitFor();
+      await marginPanel.getByText(/Gate 常规账户与 CrossEx 属于独立清算池/).waitFor();
+      await assertCleanLayout(page, `${label}-overview-dual-gate`);
+
+      // 2. 切换为权限不足状态，刷新总览核验「权限不足」标签与「调整复用」跳转链接
+      denyRegular = true;
+      await page.reload();
+      await marginPanel.locator('[data-margin-venue="gate"]').getByText('权限不足').waitFor();
+      await marginPanel.locator('[data-margin-venue="gate"]').getByRole('link', { name: '调整复用' }).waitFor();
+
+      // 3. 点击「跨模块复用」跳转至设置页，验证跨模块 API 复用面板
+      await marginPanel.getByRole('link', { name: '跨模块复用' }).click();
+      const reusePanel = page.locator('[data-credential-reuse]');
+      await reusePanel.waitFor();
+      await reusePanel.locator('[data-reuse-provider="crossex"]').getByText('可用').waitFor();
+      await reusePanel.locator('[data-reuse-provider="native-spread:hyperliquid"]').getByText('0x1234…5678').waitFor();
+      await assertCleanLayout(page, `${label}-settings-reuse`);
+
+      // 4. 选择资产账本 Gate 复用 CrossEx -> 触发二次确认弹窗；先取消不发请求，再确认保存
+      await reusePanel.locator('[data-reuse-select="asset:gate"]').selectOption('crossex');
+      await reusePanel.locator('[data-reuse-select="asset:hyperliquid"]').selectOption('native-spread:hyperliquid');
+      await reusePanel.locator('[data-reuse-save]').click();
+
+      const dialog = page.getByRole('dialog');
+      await dialog.waitFor();
+      await dialog.getByRole('button', { name: '取消' }).click();
+      assert.equal(postedBodies.length, 0, '取消二次确认弹窗后不得发送写请求');
+
+      await reusePanel.locator('[data-reuse-save]').click();
+      await dialog.waitFor();
+      await dialog.getByRole('button', { name: '确认只读复用' }).click();
+
+      await reusePanel.locator('[data-reuse-message]').getByText(/已保存跨模块 API 复用配置/).waitFor();
+      assert.equal(postedBodies.length, 1);
+      assert.deepEqual(postedBodies[0], {
+        bindings: {
+          'asset:gate': 'crossex',
+          'asset:hyperliquid': 'native-spread:hyperliquid',
+        },
+        confirmTradeKeyRead: true,
+      });
+
+      await reusePanel.locator('[data-reuse-consumer="asset:gate"]').getByText('已互通：CrossEx 专用 Gate API').waitFor();
+      await reusePanel.locator('[data-reuse-consumer="asset:hyperliquid"]').getByText('已互通：原生跨所 · Hyperliquid 主盘地址').waitFor();
+
+      // 5. 展开内置共享链路说明并再次确认无横向溢出与内联样式
+      await reusePanel.locator('.cr-static-details summary').click();
+      await reusePanel.getByText('策略间下单交易密钥强制隔离').waitFor();
+      await assertCleanLayout(page, `${label}-settings-reuse-expanded`);
+    });
+  }
+});

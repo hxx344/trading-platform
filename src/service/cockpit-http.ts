@@ -3,6 +3,7 @@
 // - POST /api/risk/kill-switch 由 src/http.ts 强制校验登录会话 + x-pa-executor: 1 + application/json
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
+import type { CredentialReuseView } from './credential-reuse.ts';
 import type { GlobalRiskOverview } from './global-risk.ts';
 import type { KillSwitchEvent, KillSwitchTriggerInput } from './kill-switch.ts';
 
@@ -10,6 +11,8 @@ export interface CockpitHttpViews {
   overview(signal: AbortSignal): Promise<GlobalRiskOverview>;
   killSwitch(input: KillSwitchTriggerInput, sessionId: string): Promise<KillSwitchEvent>;
   killSwitchHistory(limit: number): { items: KillSwitchEvent[]; storeError: string | null };
+  credentialReuseView?(): CredentialReuseView;
+  credentialReuseUpdate?(body: unknown): CredentialReuseView;
 }
 
 const MAX_KILL_SWITCH_BYTES = 8 * 1024;
@@ -85,6 +88,30 @@ export function cockpitHttp(views: CockpitHttpViews | undefined): ModuleHttp {
             limit = Number(rawLimit);
           }
           return ok(views.killSwitchHistory(limit));
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/credential-reuse',
+        timeoutMs: 5_000,
+        handle(request) {
+          requireSession(request, '跨模块 API 复用配置仅对登录的页面会话开放');
+          if (request.url.search) {
+            return { status: 400, body: { code: 'invalid_query', message: '不接受查询参数' } };
+          }
+          if (!views?.credentialReuseView) return unavailable();
+          return ok(views.credentialReuseView());
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/credential-reuse',
+        timeoutMs: 5_000,
+        async handle(request) {
+          requireSession(request, '跨模块 API 复用配置仅对登录的页面会话开放');
+          if (!views?.credentialReuseUpdate) return unavailable();
+          const body = await request.readJson({ maxBytes: MAX_KILL_SWITCH_BYTES });
+          return ok(views.credentialReuseUpdate(body));
         },
       },
     ],

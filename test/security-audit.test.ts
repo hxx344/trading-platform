@@ -323,10 +323,13 @@ test('高危写接口分类器：覆盖全部 8 类高危路径与版本化写�
     '/api/risk/kill-switch',
     '/api/risk/l205/quotas',
     '/api/trade-requests/v1/write/risk/l205/quotas',
+    '/api/credential-reuse',
   ];
   for (const path of highRiskPaths) {
     assert.ok(classifyHighRiskWrite('POST', path) !== null, `应当识别为高危写接口：${path}`);
   }
+  assert.equal(classifyHighRiskWrite('POST', '/api/credential-reuse')?.category, 'wallet_credential');
+  assert.equal(classifyHighRiskWrite('GET', '/api/credential-reuse'), null, 'GET 读取复用配置不触发高危二次校验');
   assert.equal(classifyHighRiskWrite('POST', '/api/risk/l205/quotas')?.category, 'risk_quota');
   assert.equal(classifyHighRiskWrite('POST', '/api/crossex/balance')?.category, 'force_unwind');
   assert.equal(classifyHighRiskWrite('POST', '/api/crossex/balance-preview'), null, '一键平衡只读预览不触发高危二次校验');

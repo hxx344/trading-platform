@@ -12,7 +12,7 @@ export type Asset = { id: string; project: string; kind: string; quantity: numbe
 export type FxStatus = { source: 'Coinbase' | 'Frankfurter' | 'manual' | 'saved'; fetchedAt: string | null; rateDate: string | null; error: string | null };
 export type Period = { id: string; date: string; total: number; fx: number; cny: number; future: boolean; difference: number; partial?: boolean; missingValues?: number; archived?: boolean; withdrawn?: number; fxStatus?: FxStatus };
 export type Withdrawal = { id: string; date: string; amount: number; note: string; createdAt: string; updatedAt: string };
-export type Connection = { configured: boolean; lastSync: string | null; error: string | null; scope: string; label?: string };
+export type Connection = { configured: boolean; lastSync: string | null; error: string | null; scope: string; label?: string; reusedFrom?: string; reusedFromLabel?: string };
 export type AsterAccount = Connection & { id: string; name: string; value: number | null; details: Balance[]; updatedAt: string; includeSpot: boolean; walletAddress?: string };
 export type Ledger = { dataKind: 'example' | 'personal'; assets: Asset[]; history: Period[]; withdrawals: Withdrawal[]; asterAccounts: AsterAccount[]; evmWallets?: EvmWalletsView; fx: number; fxStatus: FxStatus; baselineDate: string; startedAt: string; baselineTotal: number; connections: { bybit: Connection; aster: Connection; binance: Connection; bitget: Connection & { accountMode?: 'classic' | 'uta' }; okx: Connection; gate: Connection; variational: Connection; hyperliquid: Connection; 'rh-lighter': Connection } };
 
@@ -40,4 +40,25 @@ export interface AssetVariationalSession {
   update?(body: unknown): Promise<AssetVariationalSessionView>;
   refreshNow?(body: unknown): Promise<AssetVariationalSessionView & { rotated: boolean }>;
   remove?(body: unknown): Promise<AssetVariationalSessionView>;
+}
+
+export interface AssetReusedGateCredential {
+  apiKey: string;
+  apiSecret: string;
+  sourceId: string;
+  sourceLabel: string;
+  revision: string;
+}
+
+export interface AssetReusedHyperliquidCredential {
+  walletAddress: string;
+  sourceId: string;
+  sourceLabel: string;
+  revision: string;
+}
+
+export interface AssetCredentialFallback {
+  gate(): AssetReusedGateCredential | null;
+  hyperliquid(): AssetReusedHyperliquidCredential | null;
+  revision(): string;
 }

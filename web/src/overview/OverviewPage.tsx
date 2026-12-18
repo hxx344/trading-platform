@@ -15,11 +15,13 @@ import {
   effectiveL205,
   effectiveOverallLevel,
   formatHealthFactor,
+  formatMarginReuseLabel,
   formatPct,
   formatSignedDelta,
   formatSignedPct,
   formatSignedUsd,
   formatUsd,
+  formatVenueModeLabel,
   KILL_EVENT_STATUS_LABELS,
   KILL_MODULE_STATUS_LABELS,
   L205_RISK_PATH,
@@ -384,42 +386,75 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
           )}
         </section>
 
-        <section className="panel">
+        <section className="panel" data-overview-margins="">
           <header className="panel-heading">
             <h2><ShieldAlert size={15} aria-hidden="true" />跨所保证金水位与维持保证金率</h2>
-            <span className="ov-panel-meta">{risk.venueMargins.length} 个交易账户快照</span>
+            <div className="ov-panel-meta">
+              <span>{risk.venueMargins.length} 个交易账户快照</span>
+              <a className="ov-kpi-link" href="#/settings">跨模块复用</a>
+            </div>
           </header>
           {risk.venueMargins.length > 0 ? (
-            <div className="table-wrap">
-              <table className="data ov-risk-table">
-                <thead>
-                  <tr>
-                    <th>交易所 / 域</th>
-                    <th>权益</th>
-                    <th>可用</th>
-                    <th>保证金占用</th>
-                    <th>维持率</th>
-                    <th>水位</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {risk.venueMargins.map((m, idx) => (
-                    <tr key={`${m.source}:${m.venue}:${idx}`}>
-                      <td className="mono">{m.venue} <span className="muted">({m.source})</span></td>
-                      <td className="num">{formatUsd(m.equityUsd)}</td>
-                      <td className="num">{formatUsd(m.availableUsd)}</td>
-                      <td className="num">{formatPct(m.marginUsagePct)}</td>
-                      <td className="num">{formatPct(m.maintMarginRatePct)}</td>
-                      <td>
-                        <span className={`ov-pill ${m.level}`}>
-                          {m.marginGuarded ? '守卫触发' : RISK_LEVEL_LABELS[m.level]}
-                        </span>
-                      </td>
+            <>
+              <div className="table-wrap">
+                <table className="data ov-risk-table">
+                  <thead>
+                    <tr>
+                      <th>交易所 / 域</th>
+                      <th>权益</th>
+                      <th>可用</th>
+                      <th>保证金占用</th>
+                      <th>维持率</th>
+                      <th>水位</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {risk.venueMargins.map((m, idx) => {
+                      const modeLabel = formatVenueModeLabel(m.accountMode);
+                      const reuseLabel = formatMarginReuseLabel(m.reuseSource);
+                      return (
+                        <tr key={`${m.source}:${m.venue}:${idx}`} data-margin-venue={m.venue}>
+                          <td className="ov-margin-cell">
+                            <div className="ov-margin-head">
+                              <span className="mono">{m.venue}</span>
+                              <span className="muted">({m.source})</span>
+                              {modeLabel ? <span className="ov-margin-tag">{modeLabel}</span> : null}
+                              {reuseLabel ? <span className="ov-margin-tag reuse">{reuseLabel}</span> : null}
+                            </div>
+                            {m.uidMasked || m.stale || m.error ? (
+                              <div className="ov-margin-sub">
+                                {m.uidMasked ? <span className="mono">UID {m.uidMasked}</span> : null}
+                                {m.stale && !m.error ? <span className="warn-text">快照陈旧</span> : null}
+                                {m.error ? (
+                                  <span className="ov-margin-err">
+                                    {m.error}{' '}
+                                    <a className="ov-kpi-link" href="#/settings">调整复用</a>
+                                  </span>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </td>
+                          <td className="num">{formatUsd(m.equityUsd)}</td>
+                          <td className="num">{formatUsd(m.availableUsd)}</td>
+                          <td className="num">{formatPct(m.marginUsagePct)}</td>
+                          <td className="num">{formatPct(m.maintMarginRatePct)}</td>
+                          <td>
+                            <span className={`ov-pill ${m.level}`}>
+                              {m.permissionDenied ? '权限不足' : m.marginGuarded ? '守卫触发' : RISK_LEVEL_LABELS[m.level]}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {risk.venueMargins.some(m => m.venue === 'gate' || m.venue === 'gate-crossex') ? (
+                <p className="ov-margin-footnote">
+                  Gate 常规账户与 CrossEx 属于独立清算池；其统一/跨所倒数保证金率已统一换算为「保证金 / 权益 %」展示（100% 接近强平线）。
+                </p>
+              ) : null}
+            </>
           ) : (
             <TableEmpty>暂无交易账户保证金缓存快照。</TableEmpty>
           )}

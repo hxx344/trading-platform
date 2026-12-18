@@ -3,6 +3,7 @@
 // - 任一子源缺失或报错独立隔离并如实标记 dataQuality.partial / missingSources，绝不把缺失数据当成零风险（L228）
 // - 严禁返回凭据、原始账户 UID、私钥或未脱敏敏感路径
 import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
+import type { GateMarginCacheItem } from './gate-margin-cache.ts';
 import type { KillSwitchEvent } from './kill-switch.ts';
 
 export type RiskLevel = 'normal' | 'warn' | 'danger';
@@ -81,6 +82,10 @@ export interface VenueMarginItem {
   level: RiskLevel;
   stale: boolean;
   error: string | null;
+  accountMode?: string | null;
+  reuseSource?: string | null;
+  uidMasked?: string | null;
+  permissionDenied?: boolean;
 }
 
 export interface DefiHealthItem {
@@ -212,6 +217,8 @@ export interface GlobalRiskCollectors {
     unacked(limit: number): unknown;
     policyView(): unknown;
   } | null;
+  gateMargins?: () => { items: GateMarginCacheItem[] };
+  nativeGateUidHash?: () => string | null;
   readL205?: (() => unknown) | null;
   killSwitchSnapshot?: (limit: number) => KillSwitchOverviewSummary;
 }
@@ -1307,6 +1314,52 @@ export async function collectGlobalRiskOverview(
         summary: err ?? reconErr ?? `自动开仓 ${autoOn ? '开启' : '关闭'} · 持仓 ${posRows.length} · 活动任务 ${activeTasks.length}`,
         canKillSwitch: true,
       });
+    }
+  }
+
+  // ---- 8b. Gate 双池保证金（常规统一/经典池 + CrossEx 独立清算池，全读内存快照，0 外网请求） ----
+  if (collectors.gateMargins) {
+    const snap = safeSync(collectors.gateMargins);
+    const items = snap && Array.isArray(snap.items) ? snap.items : [];
+    if (items.length > 0) {
+      const hasNativeGate = venueMargins.some(m => m.venue === 'gate' && m.source === 'native-spread');
+      const nativeGateUidHash = hasNativeGate ? (safeSync(collectors.nativeGateUidHash) ?? null) : null;
+      for (const item of items) {
+        // 仅当 native-spread:gate 与 overview:gate 明确为同一 Gate UID 时跳过常规池避免重复；CrossEx 永远是独立清算池，严禁去重合并
+        if (item.venue === 'gate' && hasNativeGate && nativeGateUidHash !== null && item.uidHash !== null && item.uidHash === nativeGateUidHash) {
+          continue;
+        }
+        const err = cleanText(item.error, 140);
+        const hasValidData = item.equityUsd !== null || item.marginUsagePct !== null || item.maintMarginRatePct !== null;
+        const level = classifyMarginLevel(
+          item.marginUsagePct,
+          item.maintMarginRatePct,
+          item.permissionDenied,
+          item.stale || (Boolean(err) && hasValidData),
+          item.permissionDenied || !hasValidData ? err : null,
+        );
+        venueMargins.push({
+          venue: item.venue,
+          source: item.source,
+          equityUsd: item.equityUsd !== null ? round2(item.equityUsd) : null,
+          availableUsd: item.availableUsd !== null ? round2(item.availableUsd) : null,
+          initialMarginUsd: item.initialMarginUsd !== null ? round2(item.initialMarginUsd) : null,
+          maintMarginUsd: item.maintMarginUsd !== null ? round2(item.maintMarginUsd) : null,
+          marginUsagePct: item.marginUsagePct !== null ? round2(item.marginUsagePct) : null,
+          maintMarginRatePct: item.maintMarginRatePct !== null ? round2(item.maintMarginRatePct) : null,
+          marginGuarded: false,
+          level,
+          stale: item.stale,
+          error: err,
+          accountMode: item.accountMode,
+          reuseSource: item.reuseSource,
+          uidMasked: item.uidMasked,
+          permissionDenied: item.permissionDenied,
+        });
+        if (err || item.permissionDenied) {
+          missingSources.push(item.venue === 'gate-crossex' ? 'Gate CrossEx 保证金' : 'Gate 保证金');
+        }
+      }
     }
   }
 

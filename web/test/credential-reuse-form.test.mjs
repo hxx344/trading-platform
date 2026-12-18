@@ -1,0 +1,116 @@
+// 设置页「跨模块兼容 API 复用」与总览 Gate 模式标签的前端纯辅助函数单测（无 DOM）。
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  buildCredentialReusePatch,
+  consumerStatusSummary,
+  effectiveChoiceOf,
+  hasCredentialReuseChanges,
+  requiresTradeKeyConfirmation,
+} from '../src/settings/credential-reuse-form.ts';
+import { formatMarginReuseLabel, formatVenueModeLabel } from '../src/overview/overview-model.ts';
+
+function sampleView() {
+  return {
+    updatedAt: '2026-12-18T12:00:00.000Z',
+    configError: null,
+    providers: [],
+    staticLinks: [],
+    consumers: [
+      {
+        id: 'overview:gate',
+        label: '总览 · Gate 常规保证金',
+        moduleHref: '#/overview',
+        boundary: 'readonly',
+        defaultChoice: 'auto',
+        selectedChoice: 'auto',
+        effectiveProviderId: 'crossex',
+        effectiveProviderLabel: 'CrossEx 专用 Gate API',
+        ownConfigured: false,
+        active: true,
+        requiresTradeKeyConfirm: false,
+        availableChoices: [],
+        note: '',
+      },
+      {
+        id: 'asset:gate',
+        label: '资产账本 · Gate 估值同步',
+        moduleHref: '#/asset',
+        boundary: 'readonly_over_trade_key',
+        defaultChoice: 'off',
+        selectedChoice: 'off',
+        effectiveProviderId: null,
+        effectiveProviderLabel: null,
+        ownConfigured: false,
+        active: false,
+        requiresTradeKeyConfirm: true,
+        availableChoices: [],
+        note: '',
+      },
+      {
+        id: 'asset:hyperliquid',
+        label: '资产账本 · Hyperliquid',
+        moduleHref: '#/asset',
+        boundary: 'readonly',
+        defaultChoice: 'off',
+        selectedChoice: 'native-spread:hyperliquid',
+        effectiveProviderId: null,
+        effectiveProviderLabel: null,
+        ownConfigured: true,
+        active: false,
+        requiresTradeKeyConfirm: false,
+        availableChoices: [],
+        note: '',
+      },
+    ],
+  };
+}
+
+test('credential-reuse-form：草稿变更检测、交易密钥二次确认判定与增量 patch 生成', () => {
+  const view = sampleView();
+  assert.equal(hasCredentialReuseChanges(view, {}), false);
+  assert.equal(hasCredentialReuseChanges(view, { 'overview:gate': 'auto' }), false);
+  assert.equal(effectiveChoiceOf(view.consumers[0], {}), 'auto');
+  assert.equal(effectiveChoiceOf(view.consumers[0], { 'overview:gate': 'asset:gate' }), 'asset:gate');
+  assert.equal(buildCredentialReusePatch(view, {}), null);
+
+  // 仅修改总览只读目标 -> 不需要交易密钥二次确认
+  const readonlyDraft = { 'overview:gate': 'asset:gate' };
+  assert.equal(hasCredentialReuseChanges(view, readonlyDraft), true);
+  assert.equal(requiresTradeKeyConfirmation(view, readonlyDraft), false);
+  assert.deepEqual(buildCredentialReusePatch(view, readonlyDraft, false), {
+    bindings: { 'overview:gate': 'asset:gate' },
+  });
+
+  // 启用 asset:gate 复用交易密钥 -> 必须二次确认并附带 confirmTradeKeyRead: true
+  const tradeDraft = { 'asset:gate': 'crossex' };
+  assert.equal(requiresTradeKeyConfirmation(view, tradeDraft), true);
+  assert.deepEqual(buildCredentialReusePatch(view, tradeDraft, true), {
+    bindings: { 'asset:gate': 'crossex' },
+    confirmTradeKeyRead: true,
+  });
+
+  // 状态摘要覆盖独立优先、已生效、已关闭与待源配置
+  assert.deepEqual(consumerStatusSummary(view.consumers[0]), { tone: 'ok', text: '已互通：CrossEx 专用 Gate API' });
+  assert.deepEqual(consumerStatusSummary(view.consumers[1]), { tone: 'muted', text: '已关闭复用' });
+  assert.deepEqual(consumerStatusSummary(view.consumers[2]), { tone: 'info', text: '独立连接优先' });
+  assert.deepEqual(consumerStatusSummary({
+    ...view.consumers[0],
+    active: false,
+    effectiveProviderId: null,
+    effectiveProviderLabel: null,
+  }), { tone: 'warn', text: '待源模块配置' });
+});
+
+test('overview-model：Gate 账户模式与复用来源标签格式化', () => {
+  assert.equal(formatVenueModeLabel('unified-multi'), '统一多币种');
+  assert.equal(formatVenueModeLabel('unified-portfolio'), '统一组合');
+  assert.equal(formatVenueModeLabel('unified-single'), '统一单币种');
+  assert.equal(formatVenueModeLabel('classic'), '经典永续');
+  assert.equal(formatVenueModeLabel('crossex'), 'CrossEx 独立池');
+  assert.equal(formatVenueModeLabel(null), null);
+
+  assert.equal(formatMarginReuseLabel('crossex'), '复用 CrossEx');
+  assert.equal(formatMarginReuseLabel('asset:gate'), '复用资产只读');
+  assert.equal(formatMarginReuseLabel(undefined), null);
+});

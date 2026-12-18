@@ -1,0 +1,279 @@
+// 跨模块兼容 API 复用配置管理单测（白名单、二次确认、0600 落盘零密钥、L207 篡改/删档降级与资产回退修订号）。
+import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { ContractError } from '../src/contracts.ts';
+import {
+  CREDENTIAL_REUSE_FILE,
+  createCredentialReuseManager,
+  hashGateUid,
+  maskCredentialIdentity,
+  type GateReuseCredential,
+  type HyperliquidReuseAddress,
+} from '../src/service/credential-reuse.ts';
+
+const IS_WIN = process.platform === 'win32';
+
+function makeDir(t: { after: (fn: () => void) => void }): string {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-cred-reuse-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  return dir;
+}
+
+test('默认绑定、脱敏标识与候选排序：总览默认 auto（CrossEx → 资产只读），资产账本默认关闭', t => {
+  const dir = makeDir(t);
+  const crossCred: GateReuseCredential = {
+    apiKey: 'gate-crossex-secret-key-9988',
+    apiSecret: 'gate-crossex-super-secret-0011',
+    uid: '1234567890',
+    revision: 'cx-rev-1',
+  };
+  const assetCred: GateReuseCredential = {
+    apiKey: 'gate-asset-ro-key-1122',
+    apiSecret: 'gate-asset-ro-secret-3344',
+    uid: '1234567890',
+    revision: 'ag-rev-1',
+  };
+
+  const mgr = createCredentialReuseManager({
+    dir,
+    providers: {
+      crossex: () => crossCred,
+      assetGate: () => assetCred,
+      assetOwnConfigured: () => ({ gate: true, hyperliquid: false }),
+    },
+  });
+
+  assert.equal(maskCredentialIdentity('0x1234567890abcdef1234567890abcdef12345678'), '0x1234…5678');
+  assert.equal(maskCredentialIdentity('1234567890'), '1234…7890');
+  assert.equal(maskCredentialIdentity('123456'), '***3456');
+  assert.equal(maskCredentialIdentity(''), null);
+  assert.equal(hashGateUid('1234567890')?.length, 64);
+  assert.equal(hashGateUid('   '), null);
+
+  const view = mgr.view();
+  assert.equal(view.configError, null);
+  assert.equal(view.updatedAt, null);
+  const ovGate = view.consumers.find(c => c.id === 'overview:gate')!;
+  const ovCx = view.consumers.find(c => c.id === 'overview:gate-crossex')!;
+  const asGate = view.consumers.find(c => c.id === 'asset:gate')!;
+  const asHl = view.consumers.find(c => c.id === 'asset:hyperliquid')!;
+  assert.equal(ovGate.selectedChoice, 'auto');
+  assert.equal(ovGate.effectiveProviderId, 'crossex');
+  assert.equal(ovGate.active, true);
+  assert.equal(ovCx.selectedChoice, 'auto');
+  assert.equal(ovCx.effectiveProviderId, 'crossex');
+  assert.equal(asGate.selectedChoice, 'off');
+  assert.equal(asGate.ownConfigured, true);
+  assert.equal(asGate.active, false);
+  assert.equal(asHl.selectedChoice, 'off');
+  assert.equal(asHl.active, false);
+
+  const candidates = mgr.resolveGateCandidates('overview:gate');
+  assert.deepEqual(candidates.map(c => c.sourceId), ['crossex', 'asset:gate']);
+  assert.equal(candidates[0]!.revision, 'crossex:cx-rev-1');
+  assert.equal(candidates[1]!.revision, 'asset:gate:ag-rev-1');
+  assert.equal(mgr.assetFallback().gate(), null);
+  assert.equal(mgr.assetFallback().hyperliquid(), null);
+});
+
+test('静态白名单与二次确认：拒绝非法目标/跨策略写密钥，asset:gate 须显式 confirmTradeKeyRead: true', t => {
+  const dir = makeDir(t);
+  let changeCount = 0;
+  let clock = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const mgr = createCredentialReuseManager({
+    dir,
+    now: () => clock,
+    onChange: () => { changeCount += 1; },
+    providers: {
+      crossex: () => ({
+        apiKey: 'KEY_SHOULD_NEVER_BE_PERSISTED_1234',
+        apiSecret: 'SECRET_SHOULD_NEVER_BE_PERSISTED_5678',
+        uid: '9988776655',
+        revision: 'cx-1',
+      }),
+      nativeGate: () => ({
+        apiKey: 'NATIVE_KEY_NEVER_PERSIST_9999',
+        apiSecret: 'NATIVE_SEC_NEVER_PERSIST_0000',
+        uid: '4433221100',
+        revision: 'ng-1',
+      }),
+    },
+  });
+
+  // 1. 非法目标或不在白名单的来源全部 400
+  assert.throws(
+    () => mgr.update({ bindings: {} }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_reuse_binding',
+  );
+  assert.throws(
+    () => mgr.update({ bindings: { 'crossex:write': 'native-spread:gate' } }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_reuse_binding',
+  );
+  assert.throws(
+    () => mgr.update({ bindings: { 'overview:gate': 'native-spread:hyperliquid' } }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_reuse_binding',
+  );
+  assert.throws(
+    () => mgr.update({ bindings: { 'asset:gate': 'asset:gate' } }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_reuse_binding',
+  );
+  assert.throws(
+    () => mgr.update({ bindings: { 'asset:hyperliquid': 'crossex' } }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_reuse_binding',
+  );
+  assert.equal(changeCount, 0);
+
+  // 2. asset:gate 未带 confirmTradeKeyRead -> 400 confirm_required
+  assert.throws(
+    () => mgr.update({ bindings: { 'asset:gate': 'crossex' } }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'confirm_required',
+  );
+  assert.throws(
+    () => mgr.update({ bindings: { 'asset:gate': 'crossex' }, confirmTradeKeyRead: false }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'confirm_required',
+  );
+
+  // 3. 显式 confirmTradeKeyRead: true 成功保存，文件零密钥、零明文 UID
+  const saved = mgr.update({
+    bindings: { 'overview:gate': 'crossex', 'overview:gate-crossex': 'off', 'asset:gate': 'crossex' },
+    confirmTradeKeyRead: true,
+  });
+  assert.equal(changeCount, 1);
+  assert.equal(saved.updatedAt, new Date(clock).toISOString());
+  assert.equal(saved.consumers.find(c => c.id === 'asset:gate')?.active, true);
+  assert.deepEqual(mgr.resolveGateCandidates('overview:gate').map(c => c.sourceId), ['crossex']);
+  assert.deepEqual(mgr.resolveGateCandidates('overview:gate-crossex'), []);
+
+  const filePath = join(dir, CREDENTIAL_REUSE_FILE);
+  const raw = readFileSync(filePath, 'utf8');
+  assert.doesNotMatch(raw, /KEY_SHOULD_NEVER_BE_PERSISTED|SECRET_SHOULD_NEVER_BE_PERSISTED|9988776655/);
+  if (!IS_WIN) {
+    assert.equal(statSync(filePath).mode & 0o777, 0o600);
+  }
+
+  // 4. 切换 asset:gate 至另一个交易源须再次确认；关闭不须确认
+  clock += 5_000;
+  assert.throws(
+    () => mgr.update({ bindings: { 'asset:gate': 'native-spread:gate' } }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'confirm_required',
+  );
+  const switched = mgr.update({ bindings: { 'asset:gate': 'native-spread:gate' }, confirmTradeKeyRead: true });
+  assert.equal(switched.consumers.find(c => c.id === 'asset:gate')?.effectiveProviderId, 'native-spread:gate');
+
+  const disabled = mgr.update({ bindings: { 'asset:gate': 'off' } });
+  assert.equal(disabled.consumers.find(c => c.id === 'asset:gate')?.active, false);
+});
+
+test('L207 磁盘损坏、篡改与删档：坏文件安全降级为全部 off，删档恢复默认，重新保存可恢复', t => {
+  const dir = makeDir(t);
+  const filePath = join(dir, CREDENTIAL_REUSE_FILE);
+  const logs: string[] = [];
+  const mgr = createCredentialReuseManager({
+    dir,
+    log: line => logs.push(line),
+    providers: {
+      crossex: () => ({ apiKey: 'k1', apiSecret: 's1', uid: '10001', revision: 'r1' }),
+    },
+  });
+
+  // 正常写入
+  mgr.update({ bindings: { 'overview:gate': 'crossex', 'asset:gate': 'crossex' }, confirmTradeKeyRead: true });
+  assert.equal(mgr.resolveGateCandidates('overview:gate').length, 1);
+  assert.ok(mgr.assetFallback().gate());
+
+  // 外部写坏 JSON -> 全部安全降级为 off 并带 configError
+  writeFileSync(filePath, '{ broken json', { mode: 0o600 });
+  const badJsonView = mgr.view();
+  assert.ok(badJsonView.configError?.includes('JSON'));
+  assert.deepEqual(mgr.resolveGateCandidates('overview:gate'), []);
+  assert.equal(mgr.assetFallback().gate(), null);
+  assert.ok(logs.length >= 1);
+
+  // 外部写入非法绑定项 -> 安全降级
+  writeFileSync(filePath, JSON.stringify({ version: 1, bindings: { 'overview:gate': 'evil-source' } }), { mode: 0o600 });
+  const badBindView = mgr.view();
+  assert.ok(badBindView.configError?.includes('不受支持的绑定项'));
+  assert.deepEqual(mgr.resolveGateCandidates('overview:gate'), []);
+
+  // 非 Windows 额外校验：权限过宽（0644）与符号链接拒绝
+  if (!IS_WIN) {
+    writeFileSync(filePath, JSON.stringify({ version: 1, bindings: { 'overview:gate': 'crossex' } }), { mode: 0o600 });
+    chmodSync(filePath, 0o644);
+    assert.ok(mgr.view().configError?.includes('0600'));
+    assert.deepEqual(mgr.resolveGateCandidates('overview:gate'), []);
+
+    unlinkSync(filePath);
+    const target = join(dir, 'other.json');
+    writeFileSync(target, JSON.stringify({ version: 1, bindings: { 'overview:gate': 'crossex' } }), { mode: 0o600 });
+    symlinkSync(target, filePath);
+    assert.ok(mgr.view().configError?.includes('符号链接'));
+    assert.deepEqual(mgr.resolveGateCandidates('overview:gate'), []);
+  }
+
+  // 删档 -> 恢复默认（overview:* 为 auto，asset:* 为 off，configError 清空）
+  unlinkSync(filePath);
+  const afterDelete = mgr.view();
+  assert.equal(afterDelete.configError, null);
+  assert.equal(afterDelete.consumers.find(c => c.id === 'overview:gate')?.selectedChoice, 'auto');
+  assert.equal(afterDelete.consumers.find(c => c.id === 'asset:gate')?.selectedChoice, 'off');
+  assert.equal(mgr.resolveGateCandidates('overview:gate').length, 1);
+
+  // 从坏文件态直接重新保存 -> 覆盖恢复正常
+  writeFileSync(filePath, 'not-json', { mode: 0o600 });
+  assert.ok(mgr.view().configError);
+  const recovered = mgr.update({ bindings: { 'overview:gate': 'crossex' } });
+  assert.equal(recovered.configError, null);
+  assert.equal(recovered.consumers.find(c => c.id === 'overview:gate')?.selectedChoice, 'crossex');
+});
+
+test('assetFallback：仅暴露允许字段（Hyperliquid 仅公开地址无私钥）且 revision 随开关与源版本实时变化', t => {
+  const dir = makeDir(t);
+  let hl: HyperliquidReuseAddress | null = {
+    walletAddress: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    revision: 'hl-rev-1',
+  };
+  let own = { gate: false, hyperliquid: false };
+
+  const mgr = createCredentialReuseManager({
+    dir,
+    providers: {
+      nativeHyperliquid: () => hl,
+      assetOwnConfigured: () => own,
+    },
+  });
+  const fb = mgr.assetFallback();
+
+  const rev0 = fb.revision();
+  assert.equal(fb.hyperliquid(), null);
+
+  mgr.update({ bindings: { 'asset:hyperliquid': 'native-spread:hyperliquid' } });
+  const rev1 = fb.revision();
+  assert.notEqual(rev1, rev0);
+  const hlFb = fb.hyperliquid()!;
+  assert.equal(hlFb.walletAddress, '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  assert.equal(hlFb.sourceId, 'native-spread:hyperliquid');
+  assert.equal('privateKey' in hlFb, false);
+
+  // 源地址修订号变更 -> revision 立即变化
+  hl = { walletAddress: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', revision: 'hl-rev-2' };
+  const rev2 = fb.revision();
+  assert.notEqual(rev2, rev1);
+  assert.equal(fb.hyperliquid()?.walletAddress, '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+
+  // 源地址吊销 -> fallback 立即返回 null
+  hl = null;
+  assert.equal(fb.hyperliquid(), null);
+  assert.notEqual(fb.revision(), rev2);
+
+  // 资产账本已配置独立连接时，view() 显示 ownConfigured=true, active=false
+  hl = { walletAddress: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', revision: 'hl-rev-3' };
+  own = { gate: false, hyperliquid: true };
+  const view = mgr.view();
+  const c = view.consumers.find(item => item.id === 'asset:hyperliquid')!;
+  assert.equal(c.ownConfigured, true);
+  assert.equal(c.active, false);
+  assert.equal(c.effectiveProviderId, null);
+});

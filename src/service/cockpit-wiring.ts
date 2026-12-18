@@ -3,7 +3,9 @@
 // - 遵守四进程隔离：仅经 DexForward IPC 访问 DEX 价差，严禁导入 src/varlighter/**
 import { DexOutcomeUnknown } from '../dex/ipc.ts';
 import type { ExecutorModule } from '../executor-module.ts';
+import type { CredentialReuseManager } from './credential-reuse.ts';
 import type { DexForward } from './dex.ts';
+import type { GateMarginCache } from './gate-margin-cache.ts';
 import { cockpitHttp, type CockpitHttpViews } from './cockpit-http.ts';
 import { collectGlobalRiskOverview, type GlobalRiskCollectors, type GlobalRiskOverview } from './global-risk.ts';
 import {
@@ -102,6 +104,9 @@ export interface CockpitWiringInput {
   fundingArbState?: () => unknown;
   tokenRegimeState?: () => unknown;
   alerts?: GlobalRiskCollectors['alerts'];
+  credentialReuse?: CredentialReuseManager | null;
+  gateMarginCache?: GateMarginCache | null;
+  nativeGateUidHash?: () => string | null;
   readL205?: (() => unknown) | null;
 }
 
@@ -916,6 +921,8 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
     fundingArbState: input.fundingArbState,
     tokenRegimeState: input.tokenRegimeState,
     alerts: input.alerts,
+    ...(input.gateMarginCache ? { gateMargins: () => input.gateMarginCache!.snapshot() } : {}),
+    ...(input.nativeGateUidHash ? { nativeGateUidHash: input.nativeGateUidHash } : {}),
     readL205: input.readL205,
     killSwitchSnapshot: limit => controller.snapshot(limit),
   };
@@ -989,12 +996,26 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
       }
     },
     killSwitchHistory: limit => controller.history(limit),
+    ...(input.credentialReuse ? {
+      credentialReuseView: () => input.credentialReuse!.view(),
+      credentialReuseUpdate: body => {
+        const next = input.credentialReuse!.update(body);
+        invalidateOverview();
+        return next;
+      },
+    } : {}),
   };
 
   return {
     controller,
     views,
-    module: { http: cockpitHttp(views) },
+    module: {
+      http: cockpitHttp(views),
+      run: input.gateMarginCache
+        ? ctx => input.gateMarginCache!.run(ctx)
+        : async () => undefined,
+      beginStop: () => { input.gateMarginCache?.beginStop(); },
+    },
     invalidateOverview,
     close: () => {
       closed = true;
@@ -1002,6 +1023,7 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
       if (dexTimer) { clearInterval(dexTimer); dexTimer = null; }
       dexRefreshAbort?.abort();
       shutdownAbort.abort();
+      input.gateMarginCache?.close();
       controller.close();
     },
   };

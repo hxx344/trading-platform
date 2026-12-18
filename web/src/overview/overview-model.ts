@@ -76,6 +76,29 @@ export const RISK_LEVEL_LABELS: Readonly<Record<RiskLevel, string>> = {
   danger: '高危',
 };
 
+export const GATE_ACCOUNT_MODE_LABELS: Readonly<Record<string, string>> = {
+  'unified-multi': '统一多币种',
+  'unified-portfolio': '统一组合',
+  'unified-single': '统一单币种',
+  classic: '经典永续',
+  crossex: 'CrossEx 独立池',
+};
+
+export const MARGIN_REUSE_SOURCE_LABELS: Readonly<Record<string, string>> = {
+  crossex: '复用 CrossEx',
+  'asset:gate': '复用资产只读',
+};
+
+export function formatVenueModeLabel(accountMode: string | null | undefined): string | null {
+  if (!accountMode) return null;
+  return GATE_ACCOUNT_MODE_LABELS[accountMode] ?? accountMode;
+}
+
+export function formatMarginReuseLabel(reuseSource: string | null | undefined): string | null {
+  if (!reuseSource) return null;
+  return MARGIN_REUSE_SOURCE_LABELS[reuseSource] ?? reuseSource;
+}
+
 export const STRATEGY_STATE_LABELS: Readonly<Record<StrategyRunState, string>> = {
   running: '运行中',
   paused: '已暂停',

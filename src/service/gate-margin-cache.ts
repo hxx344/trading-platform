@@ -669,8 +669,9 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
             continue;
           }
           lastTransient = { err: error instanceof Error ? error : new GateTransientError('Gate 保证金查询异常'), cred };
-          // 若是瞬时/限流错误，不静默切到低优先级凭据，除非当前主凭据无缓存且存在其他候选
-          if (slot.activeRevision === cred.revision && slot.data) break;
+          // 若是瞬时/限流错误，仅当当前主凭据已持有有效非拒权快照时才停留在主凭据，否则允许 auto 继续尝试备选源
+          const hasValidSlot = Boolean(slot.data && !slot.permissionDenied && slot.updatedAt !== null);
+          if (slot.activeRevision === cred.revision && hasValidSlot) break;
         }
       }
 
@@ -725,20 +726,47 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
         slot.consecutiveFailures += 1;
         const backoff = slot.consecutiveFailures >= 2 ? TRANSIENT_BACKOFF_MAX_MS : TRANSIENT_BACKOFF_FIRST_MS;
         slot.nextDueAt = doneAt + backoff;
-        // L209: 若上次缓存所属凭据在本轮已收到 401/403 拒绝或 not_opened，严禁因备选源 429/5xx 保留旧数值
+        // L209: 仅当槽位存在同版本有效快照（非拒权/非冷启动空壳）且未在本轮被拒/未开通时，才允许保留旧数值
         const activeRev = slot.activeRevision;
+        const activeStillValid = Boolean(activeRev && latestCandidates.some(c => c.revision === activeRev));
+        const hasValidSnapshot = Boolean(slot.data && !slot.permissionDenied && slot.updatedAt !== null);
         const canRetainPrevious = Boolean(
-          slot.data
-          && activeRev
-          && latestCandidates.some(c => c.revision === activeRev)
-          && !deniedRevisions.has(activeRev)
-          && !notOpenedRevisions.has(activeRev),
+          hasValidSnapshot
+          && activeStillValid
+          && !deniedRevisions.has(activeRev!)
+          && !notOpenedRevisions.has(activeRev!),
         );
         if (canRetainPrevious) {
           slot.error = lastTransient.err.message;
           slot.permissionDenied = false;
+        } else if (lastDenied && latestCandidates.some(c => c.revision === lastDenied.cred.revision)) {
+          // L209: 本轮任一候选遭遇 401/403 拒绝且备选源遇瞬态失败（含冷启动与连续多轮），
+          // 必须清空全数值字段、保留被拒主源 activeRevision 供 L207 失效，并写入 doneAt 阻断旧 liveSnap 覆写
+          slot.activeRevision = lastDenied.cred.revision;
+          slot.data = {
+            source: sourceTagOf(lastDenied.cred.sourceId),
+            reuseSource: lastDenied.cred.sourceId,
+            equityUsd: null,
+            availableUsd: null,
+            initialMarginUsd: null,
+            maintMarginUsd: null,
+            marginUsagePct: null,
+            maintMarginRatePct: null,
+            accountMode: slotKey === 'gate-crossex' ? 'crossex' : null,
+            uidMasked: lastDenied.cred.uidMasked,
+            uidHash: hashGateUid(lastDenied.cred.uidHint),
+          };
+          slot.updatedAt = doneAt;
+          slot.error = `${lastDenied.err.message}；备选源亦失败：${lastTransient.err.message}`;
+          slot.permissionDenied = true;
+          slot.notOpened = false;
+        } else if (slot.permissionDenied && activeStillValid && !notOpenedRevisions.has(activeRev!)) {
+          // L209: 既有权限拒绝态在重试时遇到 429/5xx 瞬态失败，绝不可清除 permissionDenied 或抹掉原拒权时间戳
+          slot.notOpened = false;
+          const prevErr = slot.error ?? '复用 Gate API 权限不足';
+          const baseErr = prevErr.split('；重试暂遇异常：')[0] ?? prevErr;
+          slot.error = `${baseErr}；重试暂遇异常：${lastTransient.err.message}`;
         } else {
-          const primaryDenied = Boolean(activeRev && deniedRevisions.has(activeRev));
           slot.activeRevision = lastTransient.cred.revision;
           slot.data = {
             source: sourceTagOf(lastTransient.cred.sourceId),
@@ -753,11 +781,10 @@ export function createGateMarginCache(options: GateMarginCacheOptions) {
             uidMasked: lastTransient.cred.uidMasked,
             uidHash: hashGateUid(lastTransient.cred.uidHint),
           };
-          slot.updatedAt = primaryDenied ? doneAt : null;
-          slot.error = primaryDenied && lastDenied
-            ? `${lastDenied.err.message}；备选源亦失败：${lastTransient.err.message}`
-            : lastTransient.err.message;
-          slot.permissionDenied = primaryDenied;
+          slot.updatedAt = null;
+          slot.error = lastTransient.err.message;
+          slot.permissionDenied = false;
+          slot.notOpened = false;
         }
         log?.(`Gate ${slotKey} 保证金缓存刷新失败：${lastTransient.err.message}`);
       }

@@ -1103,7 +1103,11 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       ? { status: 'ok' as const, walletHash: hashAddress(reusedHl.walletAddress) }
       : { status: 'none' as const };
   const hlRetainedAtStart = ledger.assets.some(asset => asset.mode === 'hyperliquid' && knownAssetValue(asset) !== null);
-  const waitReusedHlForDedup = !hlConn && reusedHl !== null && !hlRetainedAtStart;
+  const savedIdentitiesAtStart = readDedupIdentities(readStoredSetting(database, DEX_DEDUP_IDENTITIES_KEY));
+  const hlRetainedMatchesReused = hlRetainedAtStart
+    && reusedHl !== null
+    && savedIdentitiesAtStart.hyperliquid?.walletHash === hashAddress(reusedHl.walletAddress);
+  const waitReusedHlForDedup = !hlConn && reusedHl !== null && !hlRetainedMatchesReused;
   let resolveReusedHlRound: ((status: 'ok' | 'failed') => void) | null = null;
   const reusedHlRoundPromise: Promise<'ok' | 'failed'> = waitReusedHlForDedup
     ? new Promise<'ok' | 'failed'>(resolve => { resolveReusedHlRound = resolve; })

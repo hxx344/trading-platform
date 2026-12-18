@@ -541,6 +541,7 @@ test('BE-P1-4：scheduleRefresh 切至新有效凭据时中断旧单飞并递增
   let releaseOld!: () => void;
   const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
   let oldAborted = false;
+  let bCalls = 0;
 
   const cache = createGateMarginCache({
     now: () => clock,
@@ -554,10 +555,11 @@ test('BE-P1-4：scheduleRefresh 切至新有效凭据时中断旧单飞并递增
         // 即使旧请求最终抛 500 瞬态错误，也不得污染新 epoch 的槽位与退避计时
         return jsonRes({ label: 'SERVER_ERROR' }, 500);
       }
+      bCalls += 1;
       if (path === '/api/v4/unified/unified_mode') return jsonRes({ mode: 'multi_currency' });
       return jsonRes({
         user_id: 88990011,
-        total_margin_balance: '33000',
+        total_margin_balance: String(33_000 + bCalls * 100),
         total_available_margin: '28000',
         total_initial_margin: '6600',
         total_maintenance_margin: '1650',
@@ -573,9 +575,10 @@ test('BE-P1-4：scheduleRefresh 切至新有效凭据时中断旧单飞并递增
 
   // 新刷新不得被旧单飞锁阻塞，立刻采集到 B 的数值
   await cache.refreshOnce(undefined, true);
+  const callsAfterFirstB = bCalls;
   const afterNew = cache.snapshot().items[0]!;
   assert.equal(afterNew.reuseSource, 'asset:gate');
-  assert.equal(afterNew.equityUsd, 33_000);
+  assert.equal(afterNew.equityUsd, 33_000 + callsAfterFirstB * 100);
   assert.equal(afterNew.error, null);
 
   // 释放旧请求使其返回 500：新槽位数据与错误状态必须纹丝不动
@@ -583,11 +586,126 @@ test('BE-P1-4：scheduleRefresh 切至新有效凭据时中断旧单飞并递增
   await slowOld;
   const finalItem = cache.snapshot().items[0]!;
   assert.equal(finalItem.reuseSource, 'asset:gate');
-  assert.equal(finalItem.equityUsd, 33_000);
+  assert.equal(finalItem.equityUsd, 33_000 + callsAfterFirstB * 100);
   assert.equal(finalItem.error, null);
 
-  // 且旧失败未将 nextDueAt 推到 60s 退避：31s 后正常非 force 刷新能再次生效
+  // 且旧失败未将 nextDueAt 推到 60s 退避：31s 后正常非 force 刷新必须真实发起新请求并刷新时间戳与数值
   clock += 31_000;
   await cache.refreshOnce();
-  assert.equal(cache.snapshot().items[0]!.equityUsd, 33_000);
+  assert.ok(bCalls > callsAfterFirstB, '旧失败不得把 B 的 nextDueAt 推到 60s 退避，31s 后必须再次请求');
+  const refreshedItem = cache.snapshot().items[0]!;
+  assert.equal(refreshedItem.updatedAt, clock);
+  assert.equal(refreshedItem.equityUsd, 33_000 + bCalls * 100);
+});
+
+test('R2-P1-1：L209 拒权三路加固（冷启动 403+429 阻断旧 liveSnap、连续两轮 401+429 保拒权、拒权后遇 500 不清拒权且 auto 尝试备选）', async () => {
+  // 场景 1：gate-crossex 冷启动 auto [crossex, asset:gate]，已有旧 liveSnap(t0)，t0+26s 刷新时 crossex 403 + asset:gate 429
+  let clock1 = Date.UTC(2026, 11, 18, 20, 0, 0);
+  const oldLiveAt = clock1;
+  const liveSnap: CrossExLiveAccountSnapshot = {
+    bindingFingerprint: 'fp-cold',
+    updatedAt: oldLiveAt,
+    account: {
+      uid: '55443322',
+      at: oldLiveAt,
+      equity: '45000',
+      available: '40000',
+      initialMargin: '5000',
+      maintenanceMargin: '1250',
+      initialMarginRate: '9',
+      maintenanceMarginRate: '36',
+      leverage: { GATE: '1', BINANCE: '1', OKX: '1' },
+      positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+      openOrders: [],
+      risks: {},
+      openBlocked: null,
+    },
+  };
+  const cache1 = createGateMarginCache({
+    now: () => clock1,
+    resolveCandidates: id =>
+      id === 'overview:gate-crossex' ? [cxCandidate('crossex:fp-cold', '55443322'), assetCandidate('asset:gate:cold-fb', '55443322')] : [],
+    crossExLiveAccount: () => liveSnap,
+    fetchImpl: async (_url, init) => {
+      const key = (init.headers as Record<string, string>).KEY;
+      if (key === 'cx-key') return jsonRes({ label: 'FORBIDDEN' }, 403);
+      return jsonRes({ label: 'TOO_MANY_REQUESTS' }, 429);
+    },
+  });
+
+  clock1 += 26_000; // >= CROSSEX_LIVE_SKIP_MS(25s) 且 <= staleMs(90s)
+  await cache1.refreshOnce();
+  const coldDenied = cache1.snapshot().items[0]!;
+  assert.equal(coldDenied.permissionDenied, true, '冷启动 403+429 必须立即落为 permissionDenied 并阻断旧 liveSnap 覆写');
+  assert.equal(coldDenied.equityUsd, null);
+  assert.equal(coldDenied.updatedAt, clock1);
+  assert.ok(coldDenied.error?.includes('权限') && coldDenied.error?.includes('限流'));
+
+  // 场景 2：连续两轮 401 + 429 不得在第二轮清掉 permissionDenied 或抹掉 401 诊断
+  let clock2 = Date.UTC(2026, 11, 18, 21, 0, 0);
+  const cache2 = createGateMarginCache({
+    now: () => clock2,
+    resolveCandidates: id =>
+      id === 'overview:gate' ? [cxCandidate('crossex:r2-a'), assetCandidate('asset:gate:r2-b')] : [],
+    fetchImpl: async (_url, init) => {
+      const key = (init.headers as Record<string, string>).KEY;
+      if (key === 'cx-key') return jsonRes({ label: 'INVALID_KEY' }, 401);
+      return jsonRes({ label: 'TOO_MANY_REQUESTS' }, 429);
+    },
+  });
+  await cache2.refreshOnce(undefined, true);
+  clock2 += 65_000;
+  await cache2.refreshOnce();
+  const round2 = cache2.snapshot().items[0]!;
+  assert.equal(round2.permissionDenied, true, '连续两轮 401+429 后第二轮仍须维持 permissionDenied: true');
+  assert.equal(round2.equityUsd, null);
+  assert.ok(round2.error?.includes('凭据无效') && round2.error?.includes('限流'));
+
+  // 场景 3：既有 permissionDenied 后主源遇 500 瞬态故障 -> 不清除 permissionDenied、不丢失原拒权时间戳，且 auto 会尝试备选源
+  let clock3 = Date.UTC(2026, 11, 18, 22, 0, 0);
+  let mode3: 'all_deny' | 'primary_500_fb_500' | 'primary_500_fb_ok' = 'all_deny';
+  let fbTried = 0;
+  const cache3 = createGateMarginCache({
+    now: () => clock3,
+    resolveCandidates: id =>
+      id === 'overview:gate' ? [cxCandidate('crossex:r3-a'), assetCandidate('asset:gate:r3-b')] : [],
+    fetchImpl: async (url, init) => {
+      const path = new URL(url).pathname;
+      const key = (init.headers as Record<string, string>).KEY;
+      if (mode3 === 'all_deny') return jsonRes({ label: 'FORBIDDEN' }, 403);
+      if (key === 'cx-key') return jsonRes({ label: 'SERVER_ERROR' }, 500);
+      fbTried += 1;
+      if (mode3 === 'primary_500_fb_500') return jsonRes({ label: 'SERVER_ERROR' }, 500);
+      if (path === '/api/v4/unified/unified_mode') return jsonRes({ mode: 'multi_currency' });
+      return jsonRes({
+        user_id: 44556677,
+        total_margin_balance: '19000',
+        total_available_margin: '15000',
+        total_initial_margin: '3800',
+        total_maintenance_margin: '950',
+      });
+    },
+  });
+  await cache3.refreshOnce(undefined, true);
+  const deniedAt = clock3;
+  assert.equal(cache3.snapshot().items[0]!.permissionDenied, true);
+
+  mode3 = 'primary_500_fb_500';
+  clock3 += 125_000;
+  await cache3.refreshOnce();
+  assert.ok(fbTried >= 1, '拒权后遇 500 不可提前 break，auto 必须尝试备选源');
+  const stillDenied = cache3.snapshot().items[0]!;
+  assert.equal(stillDenied.permissionDenied, true, '既有拒权态遇 500 瞬态故障不得翻回 false');
+  assert.equal(stillDenied.updatedAt, deniedAt, '既有拒权态遇瞬态故障须保留原拒权时间戳');
+  assert.equal(stillDenied.equityUsd, null);
+  assert.ok(stillDenied.error?.includes('权限') && stillDenied.error?.includes('重试暂遇异常'));
+
+  // 备选源恢复 200 后可正常恢复有效保证金数值
+  mode3 = 'primary_500_fb_ok';
+  clock3 += 125_000;
+  await cache3.refreshOnce();
+  const healed = cache3.snapshot().items[0]!;
+  assert.equal(healed.permissionDenied, false);
+  assert.equal(healed.reuseSource, 'asset:gate');
+  assert.equal(healed.equityUsd, 19_000);
 });

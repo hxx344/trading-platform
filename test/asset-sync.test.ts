@@ -720,3 +720,71 @@ test('BE-P1-6 & BE-P2-1：首次复用 Hyperliquid 同步失败时不得静默�
     store.close();
   }
 });
+
+test('R2-P1-2：Hyperliquid 复用从地址 A 切换至地址 B 且首轮同步 B 失败时，继续按 A 去重且保留 dex-spread 中 B 估值', async t => {
+  const w = imported(t);
+  const addrA = wallet('b1');
+  const addrB = wallet('b2');
+  let clock = NOW + 60_000;
+  let activeHl: { walletAddress: string; sourceId: string; sourceLabel: string; revision: string } = {
+    walletAddress: addrA,
+    sourceId: 'native-spread:hyperliquid',
+    sourceLabel: '原生跨所 · Hyperliquid 交易地址',
+    revision: 'native-spread:hyperliquid:a1',
+  };
+  let failAddrB = false;
+
+  const store = createAssetStore(w.file, {
+    now: () => clock,
+    dexAccounts: async () => ({
+      accounts: { entropy: { address: addrA }, xyz: { address: addrB } },
+      problem: null,
+    }),
+    credentialFallback: {
+      gate: () => null,
+      hyperliquid: () => activeHl,
+      revision: () => activeHl.revision,
+    },
+    sources: {
+      async quotes() { const at = new Date(clock).toISOString(); return { VIRTUAL: { price: 1, at, source: 'test' }, USDC: { price: 1, at, source: 'test' } }; },
+      async yuanQuote() { return { rate: 7.25, status: { source: 'Frankfurter', fetchedAt: new Date(clock).toISOString(), rateDate: null, error: null } }; },
+      async syncHyperliquid(c) {
+        if (c.walletAddress.toLowerCase() === addrB.toLowerCase()) {
+          if (failAddrB) throw new Error('Hyperliquid 读取受到限流（HTTP 429）');
+          return { total: 7_000, details: [], updatedAt: new Date(clock).toISOString() };
+        }
+        return { total: 5_000, details: [], updatedAt: new Date(clock).toISOString() };
+      },
+    },
+  });
+
+  try {
+    // 1. 先复用地址 A：hyperliquid 行 = 5000，dex-spread 去重 A 仅保留 B = 7000
+    const r1 = (await store.sync({})).ledger!;
+    assert.equal(r1.assets.find(a => a.mode === 'hyperliquid')?.value, 5_000);
+    assert.equal(r1.assets.find(a => a.mode === 'dex-spread')?.value, 7_000);
+
+    // 2. 切换复用源至地址 B，但首轮同步 B 失败：
+    //    hyperliquid 行仍保留 A 的 5000，dex-spread 必须继续按 A 去重且保留 B 的 7000（既不重复计入 A，也不蒸发 B）
+    activeHl = {
+      walletAddress: addrB,
+      sourceId: 'native-spread:hl-xyz',
+      sourceLabel: '原生跨所 · Hyperliquid XYZ 交易地址',
+      revision: 'native-spread:hl-xyz:b1',
+    };
+    failAddrB = true;
+    clock += 35_000;
+    const r2 = (await store.sync({})).ledger!;
+    assert.equal(r2.assets.find(a => a.mode === 'hyperliquid')?.value, 5_000);
+    assert.equal(r2.assets.find(a => a.mode === 'dex-spread')?.value, 7_000, '切换至地址 B 首轮失败时不得把 B 蒸发或把 A 重复计入');
+
+    // 3. 下一轮地址 B 同步成功：hyperliquid 切为 7000，dex-spread 切换去重 B 而保留 A 的 5000
+    failAddrB = false;
+    clock += 35_000;
+    const r3 = (await store.sync({})).ledger!;
+    assert.equal(r3.assets.find(a => a.mode === 'hyperliquid')?.value, 7_000);
+    assert.equal(r3.assets.find(a => a.mode === 'dex-spread')?.value, 5_000);
+  } finally {
+    store.close();
+  }
+});

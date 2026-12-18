@@ -54,6 +54,13 @@ test('配置：disabledModules 里的模块照常校验，但服务启动用的�
   assert.equal(isDefaultModuleDisabled(activeDefaultOff, 'dailyReport'), true);
   assert.equal(isDefaultModuleDisabled(activeDefaultOff, 'replay'), true);
   assert.equal(isDefaultModuleDisabled(activeDefaultOff, 'tokenRegime'), false);
+  // activeConfig must be idempotent when called repeatedly on already-filtered configs.
+  const activeTwice = activeConfig(activeDefaultOff);
+  assert.deepEqual(activeTwice.disabledDefaults, ['fundingArb', 'dailyReport', 'replay']);
+  assert.equal(isDefaultModuleDisabled(activeTwice, 'fundingArb'), true);
+  assert.equal(isDefaultModuleDisabled(activeTwice, 'dailyReport'), true);
+  assert.equal(isDefaultModuleDisabled(activeTwice, 'replay'), true);
+  assert.equal(isDefaultModuleDisabled(activeTwice, 'tokenRegime'), false);
   const summary = formatConfigSummary(defaultOff, { accountCount: 0, feishu: false, password: false, assetCount: 10 });
   assert.match(summary, /已关闭：资产账本、资金费套利、AI 日报、历史回放/);
 });

@@ -220,16 +220,16 @@ export function isDefaultModuleDisabled(
 
 /** The config the service starts on: the modules switched off are left out, as if their blocks were not there. */
 export function activeConfig(config: ServiceConfig): ServiceConfig {
-  const { disabledModules, disabledDefaults: _previousDefaults, ...active } = config;
-  const offDefaults: DisabledDefaultModule[] = [];
+  const { disabledModules, disabledDefaults: previousDefaults, ...active } = config;
+  const offDefaults = new Set<DisabledDefaultModule>(previousDefaults ?? []);
   for (const key of disabledModules ?? []) {
     if ((PARKABLE_MODULES as readonly string[]).includes(key)) {
       delete active[key as ParkableModule];
     } else {
-      offDefaults.push(key as DisabledDefaultModule);
+      offDefaults.add(key as DisabledDefaultModule);
     }
   }
-  return offDefaults.length ? { ...active, disabledDefaults: offDefaults } : active;
+  return offDefaults.size ? { ...active, disabledDefaults: [...offDefaults] } : active;
 }
 
 export function parseServiceSecrets(

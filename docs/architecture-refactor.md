@@ -295,10 +295,10 @@ Windows 原生的模块工作树在 `3ab568d` 完成类型检查。第一组 40 
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
 | `src/service/main.ts` | 486（原 1,705，减少 71.5%） | 顶层编排：`wireService`（唯一 `createExecutor` 入口）、`startService`/`startWired` 顺序装配与失败回滚 |
-| `src/service/lifecycle.ts` | 159 | `createServiceLifecycle()` 声明式生命周期管理器（`drain -> flush -> close` 确定性 LIFO、幂等与错误隔离） |
+| `src/service/lifecycle.ts` | 197 | `createServiceLifecycle()` 声明式生命周期管理器（`drain -> flush -> close` 确定性 LIFO、`parallelGroup` 即时登记、幂等与全量错误聚合） |
 | `src/service/native-accounts-assembly.ts` | 569 | Variational / Hyperliquid / OKX / Aster / Bitget / Gate / Lighter / Lighter RH / HL-XYZ 场所凭据与连接器装配 |
 | `src/service/alerts-assembly.ts` | 328 | 飞书告警设置、Notifier、Monitor Outbox、定时汇总与停服通知编排 |
-| `src/service/domain-assembly.ts` | 586 | 各业务域运行时按开关顺序初始化并向 `lifecycle` 注册停服钩子 |
+| `src/service/domain-assembly.ts` | 587 | 各业务域运行时按开关顺序初始化并向 `lifecycle` 即时注册停服钩子 |
 | `src/service/module-registry.ts` | 441 | 声明式 `buildServiceModuleManifest`、14 项模块 fail-closed 忙碌探测、在途请求计数与禁用 404 桩 |
 | `src/service/runtime-assembly.ts` | 288 | `StartOptions` 类型、`/api/status` 组装、后台轮询任务组、重启信号只读探测与 CLI 入口 |
 

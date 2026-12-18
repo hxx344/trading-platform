@@ -69,7 +69,7 @@ test('生命周期：启动中途失败回滚按严格 LIFO 关闭全部已注�
   assert.ok(!order.includes('flush:should-skip'));
 });
 
-test('生命周期：并行 drain 组内成员报错互相隔离，不阻断同组成员与后续步骤', async () => {
+test('生命周期：并行 drain 组内成员报错互相隔离，返回全部 LifecycleError 且不阻断同组成员与后续步骤', async () => {
   const logs: string[] = [];
   const order: string[] = [];
   const lifecycle = createServiceLifecycle();
@@ -80,10 +80,46 @@ test('生命周期：并行 drain 组内成员报错互相隔离，不阻断同�
   ]);
 
   const errors = await lifecycle.closeAll({ mode: 'shutdown', log: line => logs.push(line) });
-  assert.deepEqual(errors, []);
+  assert.deepEqual(errors, [{ label: 'first', error: 'first boom' }]);
   assert.deepEqual(order, ['second', 'base']);
   assert.equal(logs.length, 1);
   assert.match(logs[0]!, /停机清理 first 失败：first boom/);
+});
+
+test('生命周期：parallelGroup 即时登记在启动中途失败回滚时零泄漏清理，并经空 log 完整返回并发成员异常', async () => {
+  // 1) Mid-startup failure after registering apyx.drain (parallelGroup: 'live-drain') before exdivArb is ever created.
+  const partialOrder: string[] = [];
+  const partialLifecycle = createServiceLifecycle();
+  partialLifecycle.register('oil.locks', () => { partialOrder.push('oil.locks'); });
+  partialLifecycle.register('apyx.drain', () => {
+    partialOrder.push('apyx.drain');
+    throw new Error('apyx rollback boom');
+  }, { phase: 'drain', parallelGroup: 'live-drain' });
+  partialLifecycle.register('capYt.close', () => { partialOrder.push('capYt.close'); }, { phase: 'drain' });
+
+  const partialErrors = await partialLifecycle.closeAll({ mode: 'rollback', log: () => undefined });
+  assert.deepEqual(partialOrder, ['capYt.close', 'apyx.drain', 'oil.locks']);
+  assert.deepEqual(partialErrors, [{ label: 'apyx.drain', error: 'apyx rollback boom' }]);
+
+  // 2) Full pair registered at separate points into the same parallelGroup runs concurrently and reports rejected members in rollback.
+  const rollbackOrder: string[] = [];
+  const fullRollback = createServiceLifecycle();
+  fullRollback.register('oil.locks', () => { rollbackOrder.push('oil.locks'); });
+  fullRollback.register('apyx.drain', async () => {
+    await new Promise(r => setTimeout(r, 15));
+    rollbackOrder.push('apyx.drain');
+  }, { phase: 'drain', parallelGroup: 'live-drain' });
+  fullRollback.register('cexWick.drain', () => { rollbackOrder.push('cexWick.drain'); }, { phase: 'drain' });
+  fullRollback.register('exdivArb.drain', async () => {
+    await new Promise(r => setTimeout(r, 5));
+    rollbackOrder.push('exdivArb.drain');
+    throw new Error('exdiv rollback boom');
+  }, { phase: 'drain', parallelGroup: 'live-drain' });
+
+  const fullErrors = await fullRollback.closeAll({ mode: 'rollback', log: () => undefined });
+  assert.deepEqual(rollbackOrder, ['exdivArb.drain', 'apyx.drain', 'cexWick.drain', 'oil.locks']);
+  assert.deepEqual(fullErrors, [{ label: 'exdivArb.drain', error: 'exdiv rollback boom' }]);
+  assert.deepEqual(await fullRollback.closeAll({ mode: 'rollback', log: () => undefined }), []);
 });
 
 test('runIsolatedShutdownSteps 兼容导出：顺序隔离每一步异常', async () => {

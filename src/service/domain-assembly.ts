@@ -299,6 +299,8 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     })
     : undefined;
   refs.apyx = apyx;
+  // 即时登记至并发排空组（零启动回滚泄漏窗口），与 exdivArb 共享 live-drain 组在停服/回滚时并发排空，避免串行逼近 TimeoutStopSec=30。
+  if (apyx) lifecycle.register('apyx.drain', () => apyx.drain(), { phase: 'drain', parallelGroup: 'live-drain' });
 
   const capYt = capYtOptions && !isDefaultModuleDisabled(config, 'capYt')
     ? openCapYt(dir, {
@@ -372,7 +374,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     notify: (category, text) => notifier.notify(text, category),
   });
   refs.cexWick = cexWick;
-  lifecycle.register('cexWick.drain', () => cexWick.drain());
+  lifecycle.register('cexWick.drain', () => cexWick.drain(), { phase: 'drain' });
 
   const exdivFetch = exdivArbOptions?.fetchImpl ?? fetchImpl;
   const exdivArb = exdivArbOptions
@@ -396,14 +398,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     })
     : undefined;
   refs.exdivArb = exdivArb;
-
-  // 并发排空 Apyx 与除息套利在途委托，避免双模块停机串行耗时逼近 TimeoutStopSec=30，赶在 notifier.flush() 前发出停机告警。
-  if (apyx || exdivArb) {
-    lifecycle.registerParallelDrain('apyx.drain + exdivArb.drain', [
-      ...(apyx ? [{ label: 'apyx.drain', run: () => apyx.drain() }] : []),
-      ...(exdivArb ? [{ label: 'exdivArb.drain', run: () => exdivArb.drain() }] : []),
-    ]);
-  }
+  if (exdivArb) lifecycle.register('exdivArb.drain', () => exdivArb.drain(), { phase: 'drain', parallelGroup: 'live-drain' });
 
   const hostView = async () => ({ ...await host.read(), connections: health.connections(readWatchStatus()) });
   const oilViewSet = oil ? oilViews(oil, executor, oilRules, oilPnl) : undefined;
@@ -419,69 +414,75 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   const dailyReport: DailyReportService | undefined = !isDefaultModuleDisabled(config, 'dailyReport')
     ? (() => {
       const dailyReportStore = openDailyReportStore(join(dir, DAILY_REPORT_DATABASE), { log });
-      const service = createDailyReportService({
-        store: dailyReportStore,
-        dir,
-        runner: dailyReportRunner,
-        ...(notifyFetch ? { fetchImpl: notifyFetch } : {}),
-        notifyFault: text => notifier.notify(text, 'service-fault'),
-        log,
-        collectors: buildDailyReportCollectors({
-          asset: asset ? {
-            state: () => asset.state(),
-            ledger: () => asset.ledger(),
-            dailyChanges: () => asset.dailyChanges(),
-            positions: opts => asset.positions(opts),
-          } : null,
-          host: hostView,
-          status: () => readRuntimeStatus(),
-          ...(logs ? { problemLogs: () => logs.page({ filter: 'problems', before: null, limit: 60 }) } : {}),
-          ...(dependencyHistory ? { dependencyHistory: () => dependencyHistory!.query({ range: '24h', limit: 20 }) } : {}),
-          ...(oilViewSet ? {
-            oilState: () => oilViewSet.state(),
-            ...(oilViewSet.pnl ? { oilPnl: () => oilViewSet.pnl!('7d', 0) } : {}),
-            ...(oilViewSet.rules ? { oilRules: () => oilViewSet.rules!.view() } : {}),
-          } : {}),
-          ...(hynixViewSet ? { hynixState: () => hynixViewSet.state() } : {}),
-          ...(goldoilViewSet ? { goldoilState: () => goldoilViewSet.state() } : {}),
-          ...(executor.nativeConfigured() ? { nativeState: () => executor.nativeState() } : {}),
-          options: options ? {
-            running: () => Boolean(options.running()),
-            state: () => options.views.state(),
-            performance: () => options.views.performance(),
-            ai: () => options.views.ai(),
-          } : null,
-          optionsIv: optionsIv ? { view: (currency, window) => optionsIv.views.view(currency, window) } : null,
-          cexWick: {
-            state: () => cexWick.views.state(),
-            telemetry: () => cexWick.views.telemetry(24),
-          },
-          crossEx: { state: () => crossEx?.readonlyState() ?? null },
-          exdivArb: exdivArb ? {
-            state: () => exdivArb.engine?.stateView({ readonly: true }) ?? null,
-            degradedReason: () => exdivArb.degradedReason,
-          } : null,
-          capYt: capYt ? { view: () => capYt.views.view({ touch: false }) } : null,
-          fundingArb: fundingArb ? { state: () => fundingArb.views.state({ pageSize: 20 }, { touch: false }) } : null,
-          tokenRegime: tokenRegime ? { state: () => tokenRegime.views.state({ touch: false }) } : null,
-          crowdsec: () => readCrowdSec(),
-          dexForward: dex ? (req, sig) => dex.forward.page(req, sig) : null,
-          mev: { state: () => mev.views.state() },
-          apyx: apyx ? {
-            view: () => apyx.views.view({ touch: false }),
-            ...(apyx.views.exec ? { execState: () => apyx.views.exec!.stateView({ touch: false }) } : {}),
-            ...(apyx.views.flashLoop ? { flashLoopState: () => apyx.views.flashLoop!.stateView() } : {}),
-          } : null,
-          fundingbook: { state: () => fundingbook.views.state() },
-          monitor: monitor ? {
-            status: () => monitorStatus(monitor!),
-            ...(monitor.perpetual ? { perpetualSummary: () => monitor!.perpetual!.summary() } : {}),
-            ...(monitor.chainArbBackground ? { chainArbBackground: () => monitor!.chainArbBackground!.view() } : {}),
-          } : null,
-          varScreener: readVarScreener ?? null,
-          newsFlash: readNewsFlash ?? null,
-        }),
-      });
+      let service: DailyReportService;
+      try {
+        service = createDailyReportService({
+          store: dailyReportStore,
+          dir,
+          runner: dailyReportRunner,
+          ...(notifyFetch ? { fetchImpl: notifyFetch } : {}),
+          notifyFault: text => notifier.notify(text, 'service-fault'),
+          log,
+          collectors: buildDailyReportCollectors({
+            asset: asset ? {
+              state: () => asset.state(),
+              ledger: () => asset.ledger(),
+              dailyChanges: () => asset.dailyChanges(),
+              positions: opts => asset.positions(opts),
+            } : null,
+            host: hostView,
+            status: () => readRuntimeStatus(),
+            ...(logs ? { problemLogs: () => logs.page({ filter: 'problems', before: null, limit: 60 }) } : {}),
+            ...(dependencyHistory ? { dependencyHistory: () => dependencyHistory!.query({ range: '24h', limit: 20 }) } : {}),
+            ...(oilViewSet ? {
+              oilState: () => oilViewSet.state(),
+              ...(oilViewSet.pnl ? { oilPnl: () => oilViewSet.pnl!('7d', 0) } : {}),
+              ...(oilViewSet.rules ? { oilRules: () => oilViewSet.rules!.view() } : {}),
+            } : {}),
+            ...(hynixViewSet ? { hynixState: () => hynixViewSet.state() } : {}),
+            ...(goldoilViewSet ? { goldoilState: () => goldoilViewSet.state() } : {}),
+            ...(executor.nativeConfigured() ? { nativeState: () => executor.nativeState() } : {}),
+            options: options ? {
+              running: () => Boolean(options.running()),
+              state: () => options.views.state(),
+              performance: () => options.views.performance(),
+              ai: () => options.views.ai(),
+            } : null,
+            optionsIv: optionsIv ? { view: (currency, window) => optionsIv.views.view(currency, window) } : null,
+            cexWick: {
+              state: () => cexWick.views.state(),
+              telemetry: () => cexWick.views.telemetry(24),
+            },
+            crossEx: { state: () => crossEx?.readonlyState() ?? null },
+            exdivArb: exdivArb ? {
+              state: () => exdivArb.engine?.stateView({ readonly: true }) ?? null,
+              degradedReason: () => exdivArb.degradedReason,
+            } : null,
+            capYt: capYt ? { view: () => capYt.views.view({ touch: false }) } : null,
+            fundingArb: fundingArb ? { state: () => fundingArb.views.state({ pageSize: 20 }, { touch: false }) } : null,
+            tokenRegime: tokenRegime ? { state: () => tokenRegime.views.state({ touch: false }) } : null,
+            crowdsec: () => readCrowdSec(),
+            dexForward: dex ? (req, sig) => dex.forward.page(req, sig) : null,
+            mev: { state: () => mev.views.state() },
+            apyx: apyx ? {
+              view: () => apyx.views.view({ touch: false }),
+              ...(apyx.views.exec ? { execState: () => apyx.views.exec!.stateView({ touch: false }) } : {}),
+              ...(apyx.views.flashLoop ? { flashLoopState: () => apyx.views.flashLoop!.stateView() } : {}),
+            } : null,
+            fundingbook: { state: () => fundingbook.views.state() },
+            monitor: monitor ? {
+              status: () => monitorStatus(monitor!),
+              ...(monitor.perpetual ? { perpetualSummary: () => monitor!.perpetual!.summary() } : {}),
+              ...(monitor.chainArbBackground ? { chainArbBackground: () => monitor!.chainArbBackground!.view() } : {}),
+            } : null,
+            varScreener: readVarScreener ?? null,
+            newsFlash: readNewsFlash ?? null,
+          }),
+        });
+      } catch (error) {
+        try { dailyReportStore.close(); } catch { /* best effort */ }
+        throw error;
+      }
       lifecycle.register('dailyReport.close', () => service.close(), { phase: 'drain' });
       return service;
     })()

@@ -43,6 +43,11 @@ export interface RegisterCleanupOptions {
    * and `store`). They are closed on startup rollback (`mode: 'rollback'`) and skipped on normal `onStopped` shutdown.
    */
   readonly runtimeOwned?: boolean;
+  /**
+   * Optional concurrent group key: members sharing the same group key in a phase register immediately upon resource
+   * creation (zero startup leak window) and execute concurrently via Promise.allSettled when the group is reached.
+   */
+  readonly parallelGroup?: string;
 }
 
 interface RegisteredEntry {
@@ -50,7 +55,8 @@ interface RegisteredEntry {
   readonly label: string;
   readonly phase: LifecyclePhase;
   readonly runtimeOwned: boolean;
-  readonly run: (log: (line: string) => void) => unknown;
+  readonly parallelGroup?: string;
+  readonly run: () => unknown;
 }
 
 interface FlushEntry {
@@ -92,28 +98,23 @@ export function createServiceLifecycle(): ServiceLifecycle {
         label,
         phase: options.phase ?? 'close',
         runtimeOwned: options.runtimeOwned ?? false,
+        ...(options.parallelGroup !== undefined ? { parallelGroup: options.parallelGroup } : {}),
         run: () => close(),
       });
     },
     registerParallelDrain(groupLabel, items) {
-      const active = items.slice();
-      if (active.length === 0) return;
-      entries.push({
-        id: nextId++,
-        label: groupLabel,
-        phase: 'drain',
-        runtimeOwned: false,
-        run: async log => {
-          const settled = await Promise.allSettled(active.map(item => Promise.resolve().then(() => item.run())));
-          for (let i = 0; i < settled.length; i++) {
-            const result = settled[i]!;
-            if (result.status === 'rejected') {
-              const msg = result.reason instanceof Error ? result.reason.message : String(result.reason);
-              log(`停机清理 ${active[i]!.label} 失败：${msg}`);
-            }
-          }
-        },
-      });
+      if (items.length === 0) return;
+      const groupKey = `${groupLabel}#${nextId}`;
+      for (const item of items) {
+        entries.push({
+          id: nextId++,
+          label: item.label,
+          phase: 'drain',
+          runtimeOwned: false,
+          parallelGroup: groupKey,
+          run: item.run,
+        });
+      }
     },
     registerFlush(label, run) {
       flushes.push({ id: nextId++, label, run });
@@ -121,39 +122,76 @@ export function createServiceLifecycle(): ServiceLifecycle {
     async closeAll(options = {}) {
       const mode = options.mode ?? 'shutdown';
       const log = options.log ?? (line => process.stderr.write(`${line}\n`));
-      const steps: IsolatedStep[] = [];
+      const batches: ReadonlyArray<IsolatedStep>[] = [];
 
-      const takeEntry = (entry: RegisteredEntry): void => {
+      const takeEntry = (entry: RegisteredEntry, eligible: (candidate: RegisteredEntry) => boolean): void => {
         if (settledEntries.has(entry.id)) return;
-        settledEntries.add(entry.id);
-        steps.push({ label: entry.label, run: () => entry.run(log) });
+        if (entry.parallelGroup === undefined) {
+          settledEntries.add(entry.id);
+          batches.push([{ label: entry.label, run: entry.run }]);
+          return;
+        }
+        const groupMembers: IsolatedStep[] = [];
+        for (const candidate of entries) {
+          if (candidate.parallelGroup === entry.parallelGroup && !settledEntries.has(candidate.id) && eligible(candidate)) {
+            settledEntries.add(candidate.id);
+            groupMembers.push({ label: candidate.label, run: candidate.run });
+          }
+        }
+        if (groupMembers.length > 0) batches.push(groupMembers);
       };
 
       if (mode === 'rollback') {
+        const anyEntry = (): boolean => true;
         // Strict LIFO across every opened resource (including runtimeOwned); skip flushes because runtime never started.
         for (let i = entries.length - 1; i >= 0; i--) {
-          takeEntry(entries[i]!);
+          takeEntry(entries[i]!, anyEntry);
         }
       } else {
+        const isDrain = (candidate: RegisteredEntry): boolean => candidate.phase === 'drain' && !candidate.runtimeOwned;
+        const isClose = (candidate: RegisteredEntry): boolean => candidate.phase === 'close' && !candidate.runtimeOwned;
         // 1. Drain phase in LIFO order while notifier and databases remain open.
         for (let i = entries.length - 1; i >= 0; i--) {
           const entry = entries[i]!;
-          if (entry.phase === 'drain' && !entry.runtimeOwned) takeEntry(entry);
+          if (isDrain(entry)) takeEntry(entry, isDrain);
         }
         // 2. Flush phase (alert outboxes, monitor settlement, read-token stats) in registration order.
         for (const flush of flushes) {
           if (settledFlushes.has(flush.id)) continue;
           settledFlushes.add(flush.id);
-          steps.push({ label: flush.label, run: flush.run });
+          batches.push([{ label: flush.label, run: flush.run }]);
         }
         // 3. Close phase in strict LIFO order, excluding runtime-owned handles closed by runExecutor.
         for (let i = entries.length - 1; i >= 0; i--) {
           const entry = entries[i]!;
-          if (entry.phase === 'close' && !entry.runtimeOwned) takeEntry(entry);
+          if (isClose(entry)) takeEntry(entry, isClose);
         }
       }
 
-      return runIsolatedShutdownSteps(steps, log);
+      const errors: LifecycleError[] = [];
+      for (const batch of batches) {
+        if (batch.length === 1) {
+          const step = batch[0]!;
+          try {
+            await step.run();
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            errors.push({ label: step.label, error: msg });
+            log(`停机清理 ${step.label} 失败：${msg}`);
+          }
+          continue;
+        }
+        const settled = await Promise.allSettled(batch.map(item => Promise.resolve().then(() => item.run())));
+        for (let i = 0; i < settled.length; i++) {
+          const result = settled[i]!;
+          if (result.status === 'rejected') {
+            const msg = result.reason instanceof Error ? result.reason.message : String(result.reason);
+            errors.push({ label: batch[i]!.label, error: msg });
+            log(`停机清理 ${batch[i]!.label} 失败：${msg}`);
+          }
+        }
+      }
+      return errors;
     },
   };
 }

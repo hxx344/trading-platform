@@ -72,10 +72,10 @@
 | 执行账户 | 执行器有未结束的任务；有待人工处理、还占着合约锁的任务（确认处理的入口在这些页面上，关闭后就没有了）；原油 / 海力士实盘规则仍启用，或已停用但留有持仓、待核对的任务、处于待人工核对（L205）；自动规则库读不出；主库里有未结束的原生跨所套利规则（不区分场所，只用 Var 的规则也算） |
 | 期权 | 引擎报告有进行中的任务、委托或 RFQ；定时开仓仍开着；引擎还没启动成功（后台重试中，上次运行留下的任务与委托无法确认） |
 | CrossEx | 有活动开平仓计划、在途请求、待核杠杆或本模块持仓（由 `crossEx.busyReasons()` 提供） |
-| 期权 IV 监控 | `optionsIv.monitor.alertsView()` 存在已启用告警规则、告警投递队列未清空，或视图读取失败 |
-| 跨所资金费套利监控 | `fundingArb.views.alertsView()` 存在已启用告警规则、告警投递队列未清空，或视图读取失败 |
-| 币种阶段研判 | `tokenRegime.views.alertsView()` 存在已启用告警规则、告警投递队列未清空，或视图读取失败 |
-| Cap YT 监控 | `capYt.views.alertsView()` 存在已启用告警规则、告警投递队列未清空，或视图读取失败 |
+| 期权 IV 监控 | `optionsIv.monitor.alertsView()` 不可读、存储不可用（`storageAvailable === false`）、飞书告警仍在启用中（`config.enabled === true`），或探测抛错（fail-closed） |
+| 跨所资金费套利监控 | `fundingArb.views.alertsView()` 不可读、存储不可用（`storageAvailable === false`）、飞书告警仍在启用中（`config.enabled === true`），或探测抛错（fail-closed） |
+| 币种阶段研判 | `tokenRegime.views.alertsView()` 不可读、存储不可用（`storageAvailable === false`）、飞书告警仍在启用中（`config.enabled === true`），或探测抛错（fail-closed） |
+| Cap YT 监控 | `capYt.views.alertsView()` 不可读、存储不可用（`storageAvailable === false`）、飞书告警仍在启用中（`config.enabled === true`），或探测抛错（fail-closed） |
 | AI 每日汇报 | `dailyReport.view()` 不可用（存储未就绪）、存在正在生成的日报任务（`running !== null`）、存在在途飞书重发请求（`POST /api/daily-report/reports/:id/resend` 计数 > 0）、或定时自动汇报仍处于开启状态（`settings.enabled === true`） |
 | 历史回放 | 存在在途回放计算请求（`POST /api/replay/run` 计数 > 0） |
 

@@ -356,6 +356,8 @@ Node 24.15 上，`AbortSignal.any()` 的来源里只要有一个长期存在的�
 
 以后服务端组合中止信号一律用 `src/any-signal.mjs` 的 `anySignal(sources, timeoutMs?)`：每个来源只挂一个转发监听器，结果中止时解除登记。带超时的结果在计时器结束前由来源强引用。不带超时的结果与原生一致：自身有 abort 监听器时强引用，没有监听器时弱引用，回收后自动解除。fetch 在请求被回收后会移除自己的监听器；作为别的组合来源时挂的转发监听器不计入。两种极端都踩过：全弱引用时，只靠中止结束的 Promise 与信号、监听器、挂起的帧互相引用，整体被回收，中止丢失（CI 上 `market-monitor`「…10 秒截止」因此失败，v0.79.0 未发布）；全强引用时，成功路径上没有来源中止的组合（持仓与成交刷新、CrossEx 资金费读取）每次会钉住约 1.6 KB。监听器只认实例上的 addEventListener / removeEventListener（`EventTarget.prototype.addEventListener.call` 观察不到）。成功路径要移除监听器，否则结果连同其来源会一直钉到来源中止；`onabort = null` 不会解除。没有监听器的结果，在需要它中止的整段时间里，必须被仍有 I/O 或计时器可达的帧或闭包引用。帧、Promise、信号只互相引用的环不算；await 之后不再读的局部变量也不算，函数被优化后挂起的帧不会保存它。`test/any-signal.test.ts` 覆盖语义与内存（9 万次组合后堆增长须小于 20 MiB），以及结果只交给 fetch、http.request 或只被等待中止的监听器引用时，回收后仍能中止（依赖 undici 与 http 通过 addEventListener 挂、移除监听器，升级 Node 后先看这条），并检查 `src/` 下没有直接调用 `AbortSignal.any`。服务器上的验证方法：观察「服务器状态」里交易服务的堆内存，以及 `journalctl -u trading-platform` 里每小时「报价读取失败」的次数，两者都不应随运行时间上涨。升级 Node 后可用测试里的同一个压测重新确认原生实现是否已修复，修复前不要换回原生实现。
 
+常驻 Worker 的退出 Promise 也只订阅一次。`Promise.race` 的定时器赢了，挂到未决退出 Promise 上的回调仍会保留到退出。用这一代的中止信号唤醒当前等待，心跳结束就移除监听器。固定基线 `a9eebb86` 的 [接针管理循环](src/service/cex-wick.ts) 在 Windows Node 24.22.1 用替身 Worker 加速 86,400 次心跳后，强制回收仍多占约 25.72 MiB 堆。改为一次订阅后约 0.01 MiB，取[离线复测](scripts/measure-runtime-memory.ts)三轮中位数。[线程测试](test/cex-wick-thread.test.ts) 用 Promise 钩子核对订阅次数，挂起下一次心跳验证崩溃和停机均能唤醒。未使用真实账户。
+
 <a id="l207"></a>
 
 ### L207：靠删除文件吊销的凭据，服务的每个读写入口都要先核对文件

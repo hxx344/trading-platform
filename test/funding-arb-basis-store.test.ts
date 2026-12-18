@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { openFundingArbStore, type LegBucketSample } from '../src/funding-arb/store.ts';
+import { FUNDING_ARB_DB_FILE, openFundingArbStore, type LegBucketSample } from '../src/funding-arb/store.ts';
 import { legIdentity } from '../src/funding-arb/tracking.ts';
 import { FUNDING_ARB_STEP_MS as STEP, type FundingArbVenueLeg } from '../src/funding-arb/types.ts';
 
@@ -50,6 +51,40 @@ test('按观测时间滚动三个窗口，反向只变符号，扩容和裁剪�
   assert.equal(stale.meanBps, null);
   assert.equal(stale.latestAt, ts);
   assert.match(stale.note!, /30 分钟/);
+});
+
+test('跨所单腿恢复时独立保留旧库高精度费率，扩容后盘口、配对时刻和另一腿保持一致', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-basis-precision-'));
+  const now = BASE + 70 * STEP + 123;
+  const opts = { dir, now: () => now };
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const seed = openFundingArbStore(opts);
+  try {
+    for (let i = 0; i < 70; i++) {
+      const ts = BASE + i * STEP + 123;
+      seed.recordBuckets([sample(long, ts), sample(short, ts)], ts);
+    }
+  } finally { seed.close(); }
+  const db = new DatabaseSync(join(dir, FUNDING_ARB_DB_FILE));
+  try {
+    db.prepare('UPDATE leg_funding_samples SET ann_rate=? WHERE venue=? AND bucket_at=?')
+      .run(-0.0123456789, long.venue, BASE + 32 * STEP);
+  } finally { db.close(); }
+  const store = openFundingArbStore({ ...opts, asyncHydrate: true, hydrateChunkRows: 13 });
+  try {
+    const read = () => store.pairHistory(long.assetKey, long.venue, short.venue, 24, now).points;
+    const points = read();
+    assert.equal(points.length, 70);
+    assert.deepEqual(points[32], {
+      at: BASE + 32 * STEP, longAnn: -0.0123456789, shortAnn: short.annualized, diffAnn: 0.888346,
+    });
+    assert.equal(points[31]!.longAnn, long.annualized);
+    assert.equal(store.recordBuckets([sample(long, now), sample(short, now)], now), 2);
+    assert.equal(read().length, 71);
+    assert.deepEqual(store.pairBasis(long, short, '24h', now), {
+      window: '24h', samples: 71, latestAt: now, meanBps: 200, note: null,
+    });
+  } finally { store.close(); }
 });
 
 test('过滤无效、错时、休市及跨桶重放盘口，不用费率代替价格，样本数和跨度分别设限', t => {

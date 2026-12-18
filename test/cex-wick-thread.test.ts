@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { promiseHooks } from 'node:v8';
 import { Worker } from 'node:worker_threads';
 import { wickSessionHash, type WickEngine } from '../src/cex-wick/engine.ts';
 import { CREDENTIALS_FILE, readFileFingerprint } from '../src/cex-wick/setup.ts';
@@ -239,6 +240,62 @@ function executorDb(): DatabaseSync {
   `);
   return db;
 }
+
+for (const end of ['crash', 'stop']) test(`openCexWick：心跳不重复订阅退出，未到下次心跳即可处理 ${end}`, async () => {
+  const dir = tempDir();
+  const db = executorDb();
+  const rig = inThread(fakeBuild({ mode: 'shadow' }));
+  const manager = openCexWick({ executorDb: db }, dir, {
+    engineThread: 'auto', spawnEngineWorker: rig.spawn, workerExitWaitMs: 500,
+  }, { log: () => undefined, notify: () => undefined });
+  const runner = runContext();
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let beats = 0;
+  const loop = manager.loop({
+    ...runner.ctx,
+    pause(ms) {
+      if (ms !== 1_000) return runner.ctx.pause(ms);
+      return ++beats < 64 ? Promise.resolve() : pending;
+    },
+  });
+  try {
+    // 在连续心跳的微任务内统计同一父 Promise 的订阅，避免用不稳定的 GC/RSS 阈值做断言。
+    const subscriptions = new WeakMap<Promise<unknown>, number>();
+    let most = 0;
+    const unhook = promiseHooks.onInit((_child, parent) => {
+      if (!parent || beats >= 64) return;
+      const count = (subscriptions.get(parent) ?? 0) + 1;
+      subscriptions.set(parent, count);
+      most = Math.max(most, count);
+    });
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+    } finally {
+      unhook();
+    }
+    assert.equal(beats, 64);
+    assert.equal(most, 1, `同一 Promise 被重复订阅 ${most} 次`);
+    await waitFor(() => manager.views.state().setup.stage === 'ready');
+    if (end === 'crash') {
+      rig.spawned[0]!.crash('test exit');
+      await waitFor(() => manager.views.state().setup.stage === 'error');
+    } else {
+      let drained = false;
+      void manager.drain().then(() => { drained = true; });
+      await waitFor(() => drained);
+    }
+    assert.equal(beats, 64);
+    assert.equal(rig.spawned.length, 1);
+  } finally {
+    release();
+    runner.stop();
+    await manager.drain();
+    await loop;
+    db.close();
+    cleanDir(dir);
+  }
+});
 
 test('WickEngineThread：环境变量仅保留代理（L211）、无效 workerData 退出码 2', async () => {
   const dir = tempDir();

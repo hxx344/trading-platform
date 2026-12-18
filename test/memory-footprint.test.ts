@@ -1,5 +1,5 @@
 // 方案 A 内存治理回归测试：覆盖复用检查点 Worker、空闲领先测速跳过、command-store LRU 保护、
-// 行情进程遥测、gzip-only 静态资源解压兜底、环形 Float64Array 历史与紧凑资费序列一致性。
+// 行情进程遥测、gzip-only 静态资源解压兜底、环形历史与紧凑资费序列一致性。
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
+import { FundingSeries } from '../src/core/compact-history.ts';
 import { createDexCommandStore } from '../src/dex/command-store.ts';
 import { canonicalJson, formatDexCommandId } from '../src/dex/trade-commands.ts';
 import { sendWebAsset } from '../src/http-public.ts';
@@ -228,7 +229,7 @@ test('loadWebApp 对可压缩脚本只保留 gzip，sendWebAsset 对 gzip 与非
   }
 });
 
-test('VarScreenerHistory 环形 Float64Array 在超过 1440 点回绕后中位数保持精确', () => {
+test('VarScreenerHistory 环形历史回绕后仍区分空档、零和超出定点范围的点差', () => {
   const history = new VarScreenerHistory();
   const baseAt = 1_700_000_000_000;
   const total = MAX_HISTORY_SAMPLES + 60;
@@ -245,8 +246,8 @@ test('VarScreenerHistory 环形 Float64Array 在超过 1440 点回绕后中位�
       fundingAnnualized: 0.01,
       fundingIntervalS: 3600,
       spreadBaseBps: i * 0.1,
-      spread1kBps: i * 0.2,
-      spread100kBps: i * 0.5,
+      spread1kBps: i < total - 1 ? null : i === total ? 0.2 : 0.1,
+      spread100kBps: i < total - 2 ? null : i === total ? 0.12345678 : i === total - 1 ? 0 : -214748.3648,
       quoteUpdatedAt: baseAt + i * HISTORY_STEP_MS,
       category: 'crypto',
       contractType: 'perpetual',
@@ -258,9 +259,39 @@ test('VarScreenerHistory 环形 Float64Array 在超过 1440 点回绕后中位�
   // 保留 61..1500，共 1440 个点，中位数为 (780 + 781) / 2 = 780.5。
   assert.equal(stats.oiMedian24h, 780.5);
   assert.ok(stats.spreadBaseMedian24h !== null && Math.abs(stats.spreadBaseMedian24h - 78.05) < 1e-9);
+  assert.equal(stats.spread1kMedian24h, (0.1 + 0.2) / 2);
+  assert.equal(stats.spread100kMedian24h, 0);
+  const lastOnly = history.statsOf('BTC', baseAt + (total + MAX_HISTORY_SAMPLES) * HISTORY_STEP_MS);
+  assert.equal(lastOnly.spread100kMedian24h, 0.12345678);
+  history.record([], baseAt + (total + MAX_HISTORY_SAMPLES + 1) * HISTORY_STEP_MS);
+  assert.equal(history.statsOf('BTC', baseAt).samples, 0);
 });
 
-test('openVarFundingStore 紧凑 Float64Array 序列与 computeFundingStability 计算结果完全一致', () => {
+test('资金费历史按窗口分配，跨越预计容量、裁剪和精度回退仍逐点一致', () => {
+  const step = FUNDING_HISTORY_STEP_MS;
+  const base = Date.UTC(2026, 10, 1);
+  class Pairs extends FundingSeries {
+    constructor() { super(4, step, 8 * 86_400_000, 3_600_000); }
+    add(at: number, a: number) { this.append(at, a, -0.000001, 0.000002); }
+  }
+  const series = new Pairs();
+  for (let i = 0; i < 774; i++) series.add(base + i * step, (i - 100) / 1_000_000);
+  assert.equal(series['data'].byteLength, 774 * 4 * 4);
+  series.add(base + 774 * step, 0.123456);
+  series.dropPrefix(11);
+  assert.equal(series.length, 764);
+  assert.equal(series.lowerBound(base + 100 * step), 89);
+  assert.equal(series.upperBound(base + 100 * step), 90);
+  series.add(base + 775 * step, -0);
+  assert.equal(series.rate(764), -0);
+  assert.equal(series.rate(763), 0.123456);
+  assert.equal(series.at(0), base + 11 * step);
+  assert.equal(series.rate(0), -0.000089);
+  assert.equal(series.rate(0, 2), -0.000001);
+  assert.equal(series.rate(0, 3), 0.000002);
+});
+
+test('openVarFundingStore 紧凑序列与 computeFundingStability 计算结果完全一致', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mem-fund-'));
   const baseBucket = Math.floor(1_700_000_000_000 / FUNDING_HISTORY_STEP_MS) * FUNDING_HISTORY_STEP_MS;
   const store = openVarFundingStore({ dir });

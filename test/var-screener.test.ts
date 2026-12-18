@@ -1374,6 +1374,48 @@ test('SQLite 历史资金费库：延迟建库、重启恢复、L214 单调续�
   degraded = null;
 });
 
+test('旧库精度、非整桶和越界值分别触发回退，降级后仍读到原始费差与窗口', t => {
+  const dir = makeTempDir('var-funding-precision-');
+  const base = bucketFloor(T0);
+  const now = base + 40 * FUNDING_HISTORY_STEP_MS;
+  const opts = { dir, now: () => now, log: () => {} };
+  const seed = openVarFundingStore(opts);
+  const symbols = ['PRECISION', 'TIME', 'RANGE'];
+  t.after(() => removeTempDir(dir));
+  try {
+    for (let i = 0; i < 40; i++) {
+      seed.record(symbols.map(symbol => ({
+        symbol, venue: 'binance', varAnn: -0.012345, extAnn: 0.06789,
+        varSpreadBaseBps: null, varSpread1kBps: null, varSpread100kBps: null, extSpreadBps: null, extTakerFeeBps: null,
+      })), base + i * FUNDING_HISTORY_STEP_MS);
+    }
+  } finally { seed.close(); }
+
+  const db = new DatabaseSync(join(dir, FUNDING_HISTORY_FILE));
+  try {
+    const at = base + 16 * FUNDING_HISTORY_STEP_MS;
+    db.prepare("UPDATE pair_funding_samples SET diff_ann=0.123456789 WHERE symbol='PRECISION' AND bucket_at=?").run(at);
+    db.prepare("UPDATE pair_funding_samples SET bucket_at=bucket_at+1 WHERE symbol='TIME' AND bucket_at=?").run(at);
+    db.prepare("UPDATE pair_funding_samples SET ext_ann=-3000 WHERE symbol='RANGE' AND bucket_at=?").run(at);
+    const store = openVarFundingStore(opts);
+    try {
+      const read = () => symbols.map(symbol => store.history(symbol, 'binance', 24, now));
+      const original = read();
+      assert.equal(original[0]!.points[16]!.diffAnn, 0.123456789);
+      assert.equal(original[1]!.points[16]!.at, at + 1);
+      assert.equal(original[2]!.points[16]!.extAnn, -3000);
+      db.exec('DROP TABLE pair_funding_samples');
+      const fallback = read();
+      for (const [i, view] of fallback.entries()) {
+        assert.equal(view.persisted, false);
+        assert.deepEqual(view.points, original[i]!.points);
+        assert.deepEqual(view.stats, original[i]!.stats);
+        assert.equal(store.stats('24h', now).pairs.find(p => p.symbol === view.symbol)?.meanDiff, view.stats?.meanDiff);
+      }
+    } finally { store.close(); }
+  } finally { db.close(); }
+});
+
 test('运行中 SQLite 故障降级后续写新桶：history 保留全部降级前桶且与 stats 一致、statsCache 立即失效', t => {
   const dir = makeTempDir('var-funding-runtime-drop-');
   let store: VarFundingStore | null = null;

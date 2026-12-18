@@ -1640,9 +1640,11 @@ export function openCexWick(
       }, useArbiter ? { claims: arbiter, ...(options.l205PushMs ? { l205PushMs: options.l205PushMs } : {}) } : {});
       thread = started;
       currentThread = started;
+      // 同一代只订阅一次退出。每秒 race 会让未决的 exited 一直持有历次心跳的回调。
+      void started.exited.then(() => abort.abort());
       while (!started.hasExited && !genStopped()) {
         syncLiveQuotaHeartbeat();
-        await Promise.race([started.exited, pauseWithSignal(1_000, abort.signal, ctx)]);
+        await pauseWithSignal(1_000, abort.signal, ctx);
       }
     } catch (cause) {
       if (!genStopped()) {

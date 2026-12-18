@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { FundingSeries } from '../core/compact-history.ts';
 import type {
   FundingDominantDirection,
   FundingHistoryHours,
@@ -128,9 +129,12 @@ const round6 = (v: number): number => Math.round(v * 1_000_000) / 1_000_000;
 const round1 = (v: number): number => Math.round(v * 10) / 10;
 const optFinite = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
-function validSample(row: { bucket_at: number; var_ann: number; ext_ann: number; diff_ann: number }): boolean {
-  return Number.isFinite(row.bucket_at) && Number.isFinite(row.var_ann)
-    && Number.isFinite(row.ext_ann) && Number.isFinite(row.diff_ann);
+// 与下方两个恢复语句共用相同列序，直接复用当前行的前三列作分页游标。
+const HYDRATE_COLUMNS = 'symbol, venue, bucket_at, var_ann, ext_ann, diff_ann';
+type HydrateRow = [symbol: string, venue: string, at: number, varAnn: number, extAnn: number, diffAnn: number];
+
+function validSample(at: number, varAnn: number, extAnn: number, diffAnn: number): boolean {
+  return Number.isFinite(at) && Number.isFinite(varAnn) && Number.isFinite(extAnn) && Number.isFinite(diffAnn);
 }
 
 export function bucketFloor(at: number): number {
@@ -147,47 +151,13 @@ function quantile(sorted: ArrayLike<number>, q: number): number {
   return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
 }
 
-/** 紧凑浮点缓冲（每点 4 个 Float64：at, varAnn, extAnn, diffAnn），消除百万级小对象的堆与 GC 扫描开销。 */
-class CompactSeries {
-  data: Float64Array;
-  length = 0;
-
-  constructor(initialCap = 16) {
-    this.data = new Float64Array(initialCap * 4);
+class CompactSeries extends FundingSeries {
+  constructor() {
+    super(4, FUNDING_HISTORY_STEP_MS, FUNDING_HISTORY_RETENTION_MS, FUNDING_PRUNE_INTERVAL_MS);
   }
 
   push(at: number, varAnn: number, extAnn: number, diffAnn: number): void {
-    const needed = (this.length + 1) * 4;
-    if (needed > this.data.length) {
-      const nextCap = Math.max(this.length * 2, 16);
-      const next = new Float64Array(nextCap * 4);
-      next.set(this.data);
-      this.data = next;
-    }
-    const off = this.length * 4;
-    this.data[off] = at;
-    this.data[off + 1] = varAnn;
-    this.data[off + 2] = extAnn;
-    this.data[off + 3] = diffAnn;
-    this.length++;
-  }
-
-  at(index: number): number {
-    return this.data[index * 4]!;
-  }
-
-  lastAt(): number {
-    return this.length > 0 ? this.data[(this.length - 1) * 4]! : -Infinity;
-  }
-
-  dropPrefix(drop: number): void {
-    if (drop <= 0) return;
-    if (drop >= this.length) {
-      this.length = 0;
-      return;
-    }
-    this.data.copyWithin(0, drop * 4, this.length * 4);
-    this.length -= drop;
+    this.append(at, varAnn, extAnn, diffAnn);
   }
 }
 
@@ -302,7 +272,6 @@ function computeFundingStabilitySeries(
 ): PairFundingDetailStats | null {
   const n = end - start;
   if (n <= 0) return null;
-  const data = series.data;
   let sumVar = 0;
   let sumExt = 0;
   let sumDiff = 0;
@@ -313,10 +282,9 @@ function computeFundingStabilitySeries(
   let flips = 0;
 
   for (let i = 0; i < n; i++) {
-    const off = (start + i) * 4;
-    const varAnn = data[off + 1]!;
-    const extAnn = data[off + 2]!;
-    const diffAnn = data[off + 3]!;
+    const varAnn = series.rate(start + i, 1);
+    const extAnn = series.rate(start + i, 2);
+    const diffAnn = series.rate(start + i, 3);
     sumVar += varAnn;
     sumExt += extAnn;
     sumDiff += diffAnn;
@@ -334,7 +302,7 @@ function computeFundingStabilitySeries(
 
   return finalizeFundingStability(
     n, sumVar, sumExt, sumDiff, minDiff, maxDiff, diffs, flips,
-    data[start * 4]!, data[(end - 1) * 4]!, window, symbol, venue,
+    series.at(start), series.at(end - 1), window, symbol, venue,
   );
 }
 
@@ -434,7 +402,7 @@ export function openVarFundingStore({
   // 异步分批恢复状态：通过联合主键 (symbol, venue, bucket_at) 键集分页，每次扫描有限行并释放事件循环。
   let hydrating = false;
   let hydrateCutoff = 0;
-  let hydrateCursor: [string, string, number] | null = null;
+  let hydrateCursor: HydrateRow | null = null;
   let hydrateLastSym = '';
   let hydrateLastVen = '';
   let hydrateLastCompact: CompactSeries | null = null;
@@ -586,10 +554,8 @@ export function openVarFundingStore({
     for (const [key, series] of compactByPair) {
       if (series.length === 0) continue;
       if (series.lastAt() < cutoff) continue;
-      let start = 0;
-      while (start < series.length && series.at(start) < cutoff) start++;
-      let end = series.length;
-      while (end > start && series.at(end - 1) > refBucketAt) end--;
+      const start = series.lowerBound(cutoff);
+      const end = series.upperBound(refBucketAt);
       if (start >= end) continue;
       const [symbol, venue] = splitPairId(key);
       const detail = computeFundingStabilitySeries(series, start, end, window, symbol, venue);
@@ -621,26 +587,19 @@ export function openVarFundingStore({
       return false;
     }
     try {
-      const iter = hydrateCursor
+      const iter: Iterable<unknown> = hydrateCursor
         ? hydrateNextStmt.iterate(hydrateCursor[0], hydrateCursor[1], hydrateCursor[2], chunkRows)
         : hydrateFirstStmt.iterate(chunkRows);
       let count = 0;
       for (const raw of iter) {
-        const row = raw as {
-          symbol: string;
-          venue: string;
-          bucket_at: number;
-          var_ann: number;
-          ext_ann: number;
-          diff_ann: number;
-        };
         count++;
-        hydrateCursor = [row.symbol, row.venue, row.bucket_at];
+        hydrateCursor = raw as HydrateRow;
+        const [symbol, venue, at, varAnn, extAnn, diffAnn] = hydrateCursor;
         // LIMIT 必须约束实际扫描的行数。按主键分页时在 SQL 过滤时间会让过期大段越过批次上限。
-        if (row.bucket_at < hydrateCutoff || row.bucket_at > bootMaxBucketAt! || !validSample(row)) continue;
-        if (row.symbol !== hydrateLastSym || row.venue !== hydrateLastVen || !hydrateLastCompact) {
-          hydrateLastSym = row.symbol;
-          hydrateLastVen = row.venue;
+        if (at < hydrateCutoff || at > bootMaxBucketAt! || !validSample(at, varAnn, extAnn, diffAnn)) continue;
+        if (symbol !== hydrateLastSym || venue !== hydrateLastVen || !hydrateLastCompact) {
+          hydrateLastSym = symbol;
+          hydrateLastVen = venue;
           const key = pairId(hydrateLastSym, hydrateLastVen);
           let existing = compactByPair.get(key);
           if (!existing) {
@@ -649,11 +608,11 @@ export function openVarFundingStore({
           }
           hydrateLastCompact = existing;
         }
-        if (row.bucket_at <= hydrateLastCompact.lastAt()) continue;
-        hydrateLastCompact.push(row.bucket_at, row.var_ann, row.ext_ann, row.diff_ann);
-        bucketCounts.set(row.bucket_at, (bucketCounts.get(row.bucket_at) ?? 0) + 1);
-        if (oldestBucketAt === null || row.bucket_at < oldestBucketAt) oldestBucketAt = row.bucket_at;
-        if (latestBucketAt === null || row.bucket_at > latestBucketAt) latestBucketAt = row.bucket_at;
+        if (at <= hydrateLastCompact.lastAt()) continue;
+        hydrateLastCompact.push(at, varAnn, extAnn, diffAnn);
+        bucketCounts.set(at, (bucketCounts.get(at) ?? 0) + 1);
+        if (oldestBucketAt === null || at < oldestBucketAt) oldestBucketAt = at;
+        if (latestBucketAt === null || at > latestBucketAt) latestBucketAt = at;
       }
       if (count < chunkRows) {
         // 过期清理前恢复自动检查点，避免积压删除的 WAL 留到下一桶提交时集中回写。
@@ -756,19 +715,21 @@ export function openVarFundingStore({
         )
       ` : 'DELETE FROM pair_funding_samples WHERE bucket_at < ?');
       hydrateFirstStmt = opened.prepare(`
-        SELECT symbol, venue, bucket_at, var_ann, ext_ann, diff_ann
+        SELECT ${HYDRATE_COLUMNS}
         FROM pair_funding_samples
         ORDER BY symbol ASC, venue ASC, bucket_at ASC
         LIMIT ?
       `);
       hydrateNextStmt = opened.prepare(`
-        SELECT symbol, venue, bucket_at, var_ann, ext_ann, diff_ann
+        SELECT ${HYDRATE_COLUMNS}
         FROM pair_funding_samples
         WHERE (symbol, venue, bucket_at) > (?, ?, ?)
         ORDER BY symbol ASC, venue ASC, bucket_at ASC
         LIMIT ?
       `);
 
+      hydrateFirstStmt.setReturnArrays(true);
+      hydrateNextStmt.setReturnArrays(true);
       db = opened;
       persisted = true;
       dbError = null;
@@ -983,7 +944,7 @@ export function openVarFundingStore({
             ext_spread_bps: number | null;
             ext_taker_bps: number | null;
           }[];
-          points = rows.filter(validSample).map(row => ({
+          points = rows.filter(row => validSample(row.bucket_at, row.var_ann, row.ext_ann, row.diff_ann)).map(row => ({
             at: row.bucket_at,
             varAnn: row.var_ann,
             extAnn: row.ext_ann,
@@ -1008,16 +969,14 @@ export function openVarFundingStore({
         const fullByAt = full && full.length > 0 ? new Map<number, FundingHistoryPoint>(full.map(p => [p.at, p])) : null;
         points = [];
         if (compact) {
-          const data = compact.data;
           for (let i = 0; i < compact.length; i++) {
-            const off = i * 4;
-            const at = data[off]!;
+            const at = compact.at(i);
             if (at < cutoff || at > refBucketAt) continue;
             points.push(fullByAt?.get(at) ?? {
               at,
-              varAnn: data[off + 1]!,
-              extAnn: data[off + 2]!,
-              diffAnn: data[off + 3]!,
+              varAnn: compact.rate(i, 1),
+              extAnn: compact.rate(i, 2),
+              diffAnn: compact.rate(i, 3),
               varSpreadBaseBps: null,
               varSpread1kBps: null,
               varSpread100kBps: null,

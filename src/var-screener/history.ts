@@ -1,5 +1,6 @@
 // 24 小时内存滚动统计（docs/var-screener.md 第 3 节）：
 // 每分钟最多记一条，单标的保留最近 24h（最多 1440 个点），不落盘；重启后重新积累。
+import { exactInt32 } from '../core/compact-history.ts';
 import type { VarScreenerHistoryStats, VarStatsListing } from './model.ts';
 
 export const HISTORY_WINDOW_MS = 24 * 3_600_000;
@@ -13,6 +14,9 @@ interface CachedHistoryStats {
 }
 
 const INITIAL_RING_CAP = 32;
+const SPREAD_SCALE = 10_000;
+const MISSING = -0x8000_0000;
+type SpreadColumn = Int32Array | Float64Array;
 
 interface Series {
   cap: number;
@@ -20,9 +24,9 @@ interface Series {
   len: number;
   times: Float64Array;
   oi: Float64Array;
-  spreadBase: Float64Array;
-  spread1k: Float64Array;
-  spread100k: Float64Array;
+  spreadBase: SpreadColumn;
+  spread1k: SpreadColumn;
+  spread100k: SpreadColumn;
   lastAt: number;
   cached: CachedHistoryStats | null;
 }
@@ -38,9 +42,9 @@ function createSeries(): Series {
     len: 0,
     times: new Float64Array(INITIAL_RING_CAP),
     oi: new Float64Array(INITIAL_RING_CAP),
-    spreadBase: new Float64Array(INITIAL_RING_CAP),
-    spread1k: new Float64Array(INITIAL_RING_CAP),
-    spread100k: new Float64Array(INITIAL_RING_CAP),
+    spreadBase: new Int32Array(INITIAL_RING_CAP),
+    spread1k: new Int32Array(INITIAL_RING_CAP),
+    spread100k: new Int32Array(INITIAL_RING_CAP),
     lastAt: -Infinity,
     cached: null,
   };
@@ -53,20 +57,38 @@ function ringAt(series: Series, offset: number): number {
 
 function growSeries(series: Series): void {
   const nextCap = Math.min(MAX_HISTORY_SAMPLES, series.cap * 2);
-  const copy = (src: Float64Array): Float64Array => {
-    const dst = new Float64Array(nextCap);
+  const copy = <T extends SpreadColumn>(src: T, dst: T): T => {
     const tailLen = Math.min(series.len, series.cap - series.head);
     dst.set(src.subarray(series.head, series.head + tailLen), 0);
     if (tailLen < series.len) dst.set(src.subarray(0, series.len - tailLen), tailLen);
     return dst;
   };
-  series.times = copy(series.times);
-  series.oi = copy(series.oi);
-  series.spreadBase = copy(series.spreadBase);
-  series.spread1k = copy(series.spread1k);
-  series.spread100k = copy(series.spread100k);
+  const growSpread = (src: SpreadColumn) => copy(src, src instanceof Int32Array ? new Int32Array(nextCap) : new Float64Array(nextCap));
+  series.times = copy(series.times, new Float64Array(nextCap));
+  series.oi = copy(series.oi, new Float64Array(nextCap));
+  series.spreadBase = growSpread(series.spreadBase);
+  series.spread1k = growSpread(series.spread1k);
+  series.spread100k = growSpread(series.spread100k);
   series.cap = nextCap;
   series.head = 0;
+}
+
+// 上游点差已保留四位小数。缺档与零点差分开，遇到更高精度或哨兵冲突只展开受影响的一列。
+function writeSpread(values: SpreadColumn, slot: number, value: number): SpreadColumn {
+  if (values instanceof Int32Array) {
+    if (Number.isNaN(value)) {
+      values[slot] = MISSING;
+      return values;
+    }
+    const encoded = exactInt32(value, SPREAD_SCALE);
+    if (Number.isFinite(encoded) && encoded !== MISSING) {
+      values[slot] = encoded;
+      return values;
+    }
+    values = Float64Array.from(values, n => n === MISSING ? NaN : n / SPREAD_SCALE);
+  }
+  values[slot] = value;
+  return values;
 }
 
 function pushSeries(series: Series, at: number, oi: number, spreadBase: number, spread1k: number, spread100k: number): void {
@@ -81,9 +103,9 @@ function pushSeries(series: Series, at: number, oi: number, spreadBase: number, 
   const slot = ringAt(series, series.len);
   series.times[slot] = at;
   series.oi[slot] = oi;
-  series.spreadBase[slot] = spreadBase;
-  series.spread1k[slot] = spread1k;
-  series.spread100k[slot] = spread100k;
+  series.spreadBase = writeSpread(series.spreadBase, slot, spreadBase);
+  series.spread1k = writeSpread(series.spread1k, slot, spread1k);
+  series.spread100k = writeSpread(series.spread100k, slot, spread100k);
   series.len++;
 }
 
@@ -133,27 +155,29 @@ function nthElement(arr: Float64Array, n: number, k: number): number {
   return arr[k]!;
 }
 
-function medianFromSlice(values: Float64Array, head: number, cap: number, len: number, startIdx: number): number | null {
+function medianFromSlice(values: SpreadColumn, head: number, cap: number, len: number, startIdx: number): number | null {
   const span = len - startIdx;
   if (span <= 0) return null;
   const buf = span <= SCRATCH.length ? SCRATCH : new Float64Array(span);
   let count = 0;
   let slot = head + startIdx;
   if (slot >= cap) slot -= cap;
+  const packed = values instanceof Int32Array;
   for (let i = 0; i < span; i++) {
     const v = values[slot]!;
     if (++slot === cap) slot = 0;
-    if (Number.isFinite(v)) buf[count++] = v;
+    if (packed ? v !== MISSING : Number.isFinite(v)) buf[count++] = v;
   }
   if (count === 0) return null;
   const mid = count >> 1;
   const upper = nthElement(buf, count, mid);
-  if (count % 2 === 1) return upper;
+  if (count % 2 === 1) return packed ? upper / SPREAD_SCALE : upper;
   let lower = buf[0]!;
   for (let i = 1; i < mid; i++) {
     if (buf[i]! > lower) lower = buf[i]!;
   }
-  return (lower + upper) / 2;
+  // 先分别还原再取均值，保持原双精度计算顺序。
+  return packed ? (lower / SPREAD_SCALE + upper / SPREAD_SCALE) / 2 : (lower + upper) / 2;
 }
 
 function pruneSeries(series: Series, cutoff: number): void {
@@ -193,17 +217,16 @@ export class VarScreenerHistory {
         orNaN(item.spread1kBps),
         orNaN(item.spread100kBps),
       );
-      pruneSeries(series, cutoff);
     }
 
+    // 每轮统一裁剪一次，也覆盖本轮没出现的标的。
+    let minTime: number | null = null;
     for (const [ticker, series] of this.byTicker) {
       pruneSeries(series, cutoff);
-      if (series.len === 0) this.byTicker.delete(ticker);
-    }
-
-    let minTime: number | null = null;
-    for (const series of this.byTicker.values()) {
-      if (series.len === 0) continue;
+      if (series.len === 0) {
+        this.byTicker.delete(ticker);
+        continue;
+      }
       const first = series.times[series.head]!;
       if (minTime === null || first < minTime) minTime = first;
     }

@@ -88,6 +88,23 @@ CI 从 `deploy/install.sh` 读取固定 Node，由 `scripts/ci-signal-plan.mjs` 
   - `settlement-collector.ts` 默认整月展开 LRU `cacheLimit` 由 500 降至 128 并于停机清空内部状态表；`oil`/`goldoil`/`anthropic`/`hynix` 在 K 线更新及停机时立即清空旧窗口缓存 `windows`；`exchanges.ts` 与 `remote-monitor.ts` 按过期边界清理 `cache`/`histories`/`historyFailures`/`retries`/`assets`；`ipc.ts` 单块 NDJSON 帧跳过 `Buffer.concat`、跨块小半帧独立拷贝避免钉住整块 64 KB 读缓冲、订阅流改用显式释放的 `raceAbort`。
 - **回滚**：零配置与数据库结构变更，直接执行 `sudo bash install.sh --version v0.306.0` 回滚。回归测试见 [oil-funding-guard-and-mem.test.ts](../test/oil-funding-guard-and-mem.test.ts)。
 
+### 6.2 常驻内存优化（2026-12-18，回滚基线 `v0.319.0`）
+
+- 执行器接针 Worker 的退出等待按 [接针模块](cex-wick.md) 的 R3 边界处理。行情服务的 Var 点差环形缓存和资金费历史索引、执行器的跨所资金费单腿索引按 R2 处理。
+- [共享历史索引](../src/core/compact-history.ts)供 [Var 筛选](var-screener.md) 与 [跨所资金费](funding-arb.md) 使用。15 分钟桶号和百万分位费率逐值校验，无法精确还原时整条序列回到双精度。按窗口和清理间隔规划容量，允许继续扩容。两处 SQLite 恢复使用固定列序的数组，直接复用最后一行的主键，减少逐行分配。保留无效行的游标推进和原始批量。
+- 不改 SQLite 结构或数据、配置、历史窗口、报价频率、订阅和交易判断。观察升级效果时要对齐服务运行时长、启用模块和历史样本数。数组占用已包含在进程 RSS 内，不能与 RSS 相加。回退无需重建数据库。
+
+离线复测使用同一版 [measure-runtime-memory.ts](../scripts/measure-runtime-memory.ts)，分别在待比较的源码上运行。每个场景开启独立进程，只用临时 SQLite、替身 Worker 和合成报价。建议交替运行三轮并取中位数。
+
+```powershell
+node --expose-gc scripts/measure-runtime-memory.ts worker
+node --expose-gc scripts/measure-runtime-memory.ts market
+node --expose-gc scripts/measure-runtime-memory.ts executor
+node --expose-gc scripts/measure-runtime-memory.ts ring
+```
+
+`worker` 预热后加速 86,400 次心跳，比较退出前的 `heapUsed` 增量。其余场景比较 1,000 条序列的 `arrayBuffers` 增量与结果摘要，`ring` 每条 1,440 点，两个恢复场景每条 673 桶。恢复时每 2 毫秒尝试注入一次报价，检查每次回调后的价格与来源时间。`gapP99Ms` 含系统计时器调度与事件循环等待，`tickP99Ms` 只计替身消息到本地行情读取的处理耗时，两者均不代表真实交易所延迟。`--expose-gc` 只用于本地测量。
+
 ## 7 时序指标持久化趋势与跨四服务日志检索/链路追踪（R2，回滚基线 `v0.310.0`）
 
 本次改动定级 **R2**（纯观测采样、独立只读库、日志检索与展示，不改交易执行、鉴权边界、主库结构或 `deploy/` 单元配置）。回滚基线 **`v0.310.0`**：新增独立库 `metrics-history.sqlite` 且 `logs.sqlite` 仅追加两个可空列（`source`、`trace_id`），旧版 `v0.310.0`（及 `v0.307.1` 起各版本）打开原库和继续写入均零崩溃，无需任何手工迁移。

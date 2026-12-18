@@ -19714,3 +19714,377 @@ test('主网实盘试单 R3 审查回归：Kill-Switch/stop 签名前抢占、�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('主网实盘试单 R3 三轮边界回归：在途钱包/L205(协调器+直连)中止零污染、public_rpc submitSignal 隔离、18s 预检超时 504、无仓 confirmedLiveWallet 502 与 shutdown 排队中止', async t => {
+  const dir = tempDir('apyx-fl-r3-round3-');
+  const dirCoord = tempDir('apyx-fl-r3-round3-coord-');
+  let nowMs = 1_800_000_000_000;
+  const blk = 26_930_000;
+  const snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, apxBuy: 0.96, apxSell: 0.96, strcMark: 100, morphoLiquidityUsdc: 500_000 });
+  const getSnap = () => snap;
+  const makeChain = () => defaultMockChain({
+    blockNumber: blk,
+    finalizedBlockNumber: blk,
+    operatorNonce: 40,
+    usdcBalance: 100n * 1_000_000n,
+    remainingEquityBudget: 100n * 1_000_000n,
+    guardConfig: {
+      ...DEFAULT_FLASH_LOOP_GUARD_CONFIG,
+      maxBuyPrice: 140_000_000n,
+      minSellPrice: 128_000_000n,
+      emergencyMinSellPrice: 112_000_000n,
+      maxLtvBps: 7_600,
+      emergencyLtvBps: 8_000,
+      maxTotalDebt: 50_000n * 1_000_000n,
+      maxDebtIncreasePerTx: 50_000n * 1_000_000n,
+      maxEquityPerTx: 100n * 1_000_000n,
+      maxEquityTopUpPerTx: 10n * 1_000_000n,
+    },
+  });
+  const chain = makeChain();
+  const baseRpc = makeFakeRpc(chain);
+  const binanceState: FakeBinanceState = {
+    bid: '99.90',
+    ask: '100.10',
+    now: () => nowMs,
+    shortQty: '0',
+    longQty: '0',
+    openOrders: [],
+    placed: [],
+    accountBalance: { equity: '10000', available: '8000', maintMargin: '100' },
+  };
+  let failRpc = false;
+  let walletBatchHook: ((signal: AbortSignal) => Promise<void>) | null = null;
+  let sendRawTxHook: ((signal: AbortSignal) => Promise<void>) | null = null;
+  let binanceAccountHook: ((signal?: AbortSignal) => Promise<void>) | null = null;
+  let quotePauseHook: ((signal?: AbortSignal | null) => Promise<void>) | null = null;
+  const builderCalls: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+  let sentRawTxCount = 0;
+
+  const baseBinance = makeFakeBinance(binanceState);
+  const hookBinance: VenueConnector = {
+    ...baseBinance,
+    async account(binding, symbols, opts) {
+      if (binanceAccountHook) {
+        const fn = binanceAccountHook;
+        binanceAccountHook = null;
+        await fn(opts?.signal);
+      }
+      return baseBinance.account!(binding, symbols, opts);
+    },
+  };
+  const baseFetch = makeLiveTestRouterFetch({
+    openPrice1e8: () => 120_000_000n,
+    closePrice1e8: () => 130_000_000n,
+    builderCalls,
+  });
+  const hookFetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith('https://api.paraswap.io/prices') && quotePauseHook) {
+      const fn = quotePauseHook;
+      quotePauseHook = null;
+      await fn(init?.signal);
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const createHookRpc = (_url: string, signal: AbortSignal): RpcClient => ({
+    async request(method, params) {
+      if (failRpc) throw new Error('mock rpc unavailable');
+      if (method === 'eth_sendRawTransaction') {
+        sentRawTxCount += 1;
+        if (sendRawTxHook) {
+          const fn = sendRawTxHook;
+          sendRawTxHook = null;
+          await fn(signal);
+        }
+      }
+      return baseRpc.request(method, params);
+    },
+    async batch(calls) {
+      if (failRpc) throw new Error('mock rpc unavailable');
+      if (walletBatchHook) {
+        const fn = walletBatchHook;
+        walletBatchHook = null;
+        await fn(signal);
+      }
+      return baseRpc.batch(calls);
+    },
+  });
+
+  const engine = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: getSnap,
+    createRpcClient: createHookRpc,
+    binance: hookBinance,
+    binanceBinding: BINANCE_BINDING,
+    fetchImpl: hookFetch,
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: () => undefined,
+  });
+  const internal = engine as unknown as {
+    onchainError: string | null;
+    l205BlockedReason: string | null;
+    lastL205CheckAt: number;
+  };
+
+  try {
+    await engine.setupWallet(BASE_WALLET);
+    const waitUntilAbort = (sig?: AbortSignal | null) => new Promise<void>((_, reject) => {
+      if (sig?.aborted) { reject(Object.assign(new Error('aborted'), { name: 'AbortError' })); return; }
+      sig?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+    });
+
+    const raceEntered = async (entered: Promise<void>, op: Promise<unknown>, label: string): Promise<void> => {
+      await Promise.race([
+        entered,
+        op.then(
+          () => { throw new Error(`${label} 在到达挂起钩子前即已成功结束`); },
+          err => { throw new Error(`${label} 在到达挂起钩子前即已拒绝: ${err instanceof Error ? err.message : String(err)}`); },
+        ),
+      ]);
+    };
+
+    // 1a) P2-R2-2: 在共享 recoverOnBoot 等待期间抢占 liveTestOpen -> 试单立即中止，但共享 recoverOnBoot 信号不被误杀、放行后正常完成恢复
+    await t.test('1a) 抢占 liveTestOpen 不误杀共享 recoverOnBoot', async () => {
+      let enteredBoot!: () => void;
+      let releaseBoot!: () => void;
+      const enteredBootP = new Promise<void>(r => { enteredBoot = r; });
+      const releaseBootP = new Promise<void>(r => { releaseBoot = r; });
+      let bootSigAbortedAfterPreempt = true;
+      walletBatchHook = async sig => {
+        enteredBoot();
+        await releaseBootP;
+        bootSigAbortedAfterPreempt = sig.aborted;
+      };
+      const openBootAbort = engine.liveTestOpen({
+        requestId: 'r3-r3-boot-abort',
+        expectedRevision: 1,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+        equityUsdc: 25,
+        routerPreference: 'paraswap',
+      }, 'sess-r3-3');
+      await raceEntered(enteredBootP, openBootAbort, 'step1a-boot-abort');
+      assert.equal(engine.preemptInFlightLiveTestOpens().preempted, true);
+      await assert.rejects(() => openBootAbort);
+      releaseBoot();
+      await engine.maintenanceTick();
+      assert.equal(bootSigAbortedAfterPreempt, false, 'P2-R2-2: 抢占单次试单绝不得中止共享 recoverOnBoot 的信号');
+      assert.equal(internal.onchainError, null);
+    });
+
+    // 1b) P2-R2-2: bootRecovered=true 后在 refreshWalletOnchainState 异步等待期间抢占中止 -> 不污染共享 onchainError
+    await t.test('1b) refreshWalletOnchainState 中止零污染', async () => {
+      let enteredWallet!: () => void;
+      const enteredWalletP = new Promise<void>(r => { enteredWallet = r; });
+      walletBatchHook = async sig => {
+        enteredWallet();
+        await waitUntilAbort(sig);
+      };
+      const openWalletAbort = engine.liveTestOpen({
+        requestId: 'r3-r3-wallet-abort',
+        expectedRevision: 1,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+        equityUsdc: 25,
+        routerPreference: 'paraswap',
+      }, 'sess-r3-3');
+      await raceEntered(enteredWalletP, openWalletAbort, 'step1b-wallet-abort');
+      assert.equal(engine.preemptInFlightLiveTestOpens().preempted, true);
+      await assert.rejects(() => openWalletAbort);
+      assert.equal(internal.onchainError, null, 'P2-R2-2: refreshWalletOnchainState 中止不得污染共享 onchainError');
+    });
+
+    // 2a) P2-R3-1（直连 binance.account 路径）: 在 refreshL205Status 等待期间抢占中止 -> 不污染 l205BlockedReason 且回滚 lastL205CheckAt
+    await t.test('2a) 直连 refreshL205Status 中止零污染', async () => {
+      const prevL205CheckAt = internal.lastL205CheckAt;
+      nowMs += 16_000;
+      let enteredL205!: () => void;
+      const enteredL205P = new Promise<void>(r => { enteredL205 = r; });
+      binanceAccountHook = async sig => {
+        enteredL205();
+        await waitUntilAbort(sig);
+      };
+      const openL205Abort = engine.liveTestOpen({
+        requestId: 'r3-r3-l205-direct-abort',
+        expectedRevision: 1,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+        equityUsdc: 25,
+        routerPreference: 'paraswap',
+      }, 'sess-r3-3');
+      await raceEntered(enteredL205P, openL205Abort, 'step2a-l205-direct');
+      assert.equal(engine.preemptInFlightLiveTestOpens().preempted, true);
+      await assert.rejects(() => openL205Abort);
+      assert.equal(internal.l205BlockedReason, null, 'P2-R3-1: 直连 refreshL205Status 中止不得污染 l205BlockedReason');
+      assert.equal(internal.lastL205CheckAt, prevL205CheckAt, 'P2-R3-1: 直连 refreshL205Status 中止须恢复 lastL205CheckAt');
+    });
+
+    // 2b) P2-R3-1（共享 l205Coordinator 路径）: verifyAccount 吞 AbortError 返回 blocked 时同样不污染共享状态
+    await t.test('2b) 协调器 refreshL205Status 中止零污染', async () => {
+      const coord = createApyxL205Coordinator();
+      let enteredCoordL205!: () => void;
+      const enteredCoordL205P = new Promise<void>(r => { enteredCoordL205 = r; });
+      let coordHookOnce = true;
+      const coordBinance: VenueConnector = {
+        ...baseBinance,
+        async account(binding, symbols, opts) {
+          if (coordHookOnce) {
+            coordHookOnce = false;
+            enteredCoordL205();
+            await waitUntilAbort(opts?.signal);
+          }
+          return baseBinance.account!(binding, symbols, opts);
+        },
+      };
+      const coordEngine = new ApyxFlashLoopEngine({
+        dataDir: dirCoord,
+        getMonitorSnapshot: getSnap,
+        createRpcClient: () => makeFakeRpc(makeChain()),
+        binance: coordBinance,
+        binanceBinding: BINANCE_BINDING,
+        l205Coordinator: coord,
+        fetchImpl: baseFetch,
+        now: () => nowMs,
+        sleep: async () => undefined,
+        log: () => undefined,
+      });
+      try {
+        const coordInternal = coordEngine as unknown as { l205BlockedReason: string | null; lastL205CheckAt: number };
+        await coordEngine.setupWallet(BASE_WALLET);
+        const prevCoordCheckAt = coordInternal.lastL205CheckAt;
+        nowMs += 16_000;
+        const coordAbortOpen = coordEngine.liveTestOpen({
+          requestId: 'r3-r3-l205-coord-abort',
+          expectedRevision: 1,
+          confirmWallet: VAULT_ADDR,
+          confirmBinanceAccount: BINANCE_BINDING.accountId,
+          equityUsdc: 25,
+          routerPreference: 'paraswap',
+        }, 'sess-r3-3');
+        await raceEntered(enteredCoordL205P, coordAbortOpen, 'step2b-l205-coord');
+        assert.equal(coordEngine.preemptInFlightLiveTestOpens().preempted, true);
+        await assert.rejects(() => coordAbortOpen);
+        assert.equal(coordInternal.l205BlockedReason, null, 'P2-R3-1: 协调器 refreshL205Status 中止不得污染 l205BlockedReason');
+        assert.equal(coordInternal.lastL205CheckAt, prevCoordCheckAt, 'P2-R3-1: 协调器 refreshL205Status 中止须恢复 lastL205CheckAt');
+      } finally {
+        await coordEngine.drain();
+      }
+    });
+
+    // 3) P3-2: mode='observe' 且无活跃实盘持仓，仅显式传 confirmWallet=VAULT_ADDR 时 RPC 故障仍须返回 502 rpc_unavailable
+    await t.test('3) confirmedLiveWallet 无仓 RPC 故障返回 502', async () => {
+      failRpc = true;
+      try {
+        await assert.rejects(
+          () => engine.manualDeLoop({
+            requestId: 'r3-r3-confirmed-wallet-rpc-down',
+            confirmWallet: VAULT_ADDR,
+            closeAll: true,
+          }, 'sess-r3-3'),
+          (e: unknown) => e instanceof ContractError && e.status === 502 && e.code === 'rpc_unavailable',
+        );
+      } finally {
+        failRpc = false;
+      }
+    });
+
+    // 4) P3-1: liveTestPreview 内部 18s 超时必须返回 ContractError(504, 'preview_timeout')
+    await t.test('4) liveTestPreview 18s 超时返回 504 preview_timeout', async st => {
+      st.mock.timers.enable({ apis: ['setTimeout'] });
+      try {
+        let enteredPreviewRpc!: () => void;
+        const enteredPreviewRpcP = new Promise<void>(r => { enteredPreviewRpc = r; });
+        walletBatchHook = async sig => {
+          enteredPreviewRpc();
+          await waitUntilAbort(sig);
+        };
+        const prevP = engine.liveTestPreview({ direction: 'open', equityUsdc: 25, routerPreference: 'paraswap' });
+        await raceEntered(enteredPreviewRpcP, prevP, 'step4-preview-timeout');
+        st.mock.timers.tick(18_001);
+        await assert.rejects(
+          () => prevP,
+          (e: unknown) => e instanceof ContractError && e.status === 504 && e.code === 'preview_timeout',
+        );
+      } finally {
+        st.mock.timers.reset();
+      }
+    });
+
+    // 5) P2-R2-1: public_rpc 模式下签发广播使用的 submitRpc 绑定 submitSignal（ioStopCtrl.signal），不受预签 liveTestCtrl 抢占中止
+    await t.test('5) public_rpc submitSignal 隔离不受预签抢占影响', async () => {
+      await engine.saveConfig({
+        requestId: 'r3-r3-cfg-public-rpc',
+        expectedRevision: 1,
+        config: { ...DEFAULT_FLASH_LOOP_CONFIG, submitMode: 'public_rpc' },
+      }, 'sess-r3-3');
+      let enteredSendRaw!: () => void;
+      let releaseSendRaw!: () => void;
+      const enteredSendRawP = new Promise<void>(r => { enteredSendRaw = r; });
+      const releaseSendRawP = new Promise<void>(r => { releaseSendRaw = r; });
+      let sendSignalAbortedAfterPreempt = true;
+      sendRawTxHook = async sig => {
+        enteredSendRaw();
+        await releaseSendRawP;
+        sendSignalAbortedAfterPreempt = sig.aborted;
+      };
+      const publicOpenP = engine.liveTestOpen({
+        requestId: 'r3-r3-public-rpc-submit-signal',
+        expectedRevision: 2,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+        equityUsdc: 25,
+        routerPreference: 'paraswap',
+      }, 'sess-r3-3');
+      await raceEntered(enteredSendRawP, publicOpenP, 'step5-public-rpc-send');
+      engine.preemptInFlightLiveTestOpens();
+      releaseSendRaw();
+      await publicOpenP;
+      assert.equal(sendSignalAbortedAfterPreempt, false, 'P2-R2-1: public_rpc 签发后广播 submitRpc 不得受预签信号抢占中止');
+
+      for (const tx of engine.store.listRecentTxs(10)) {
+        if (tx.status === 'inflight' || tx.status === 'prepared') {
+          engine.store.updateTx({ ...tx, status: 'reverted', updatedAt: nowMs });
+        }
+      }
+    });
+
+    // 6) P3-3: shutdown() 同步中止运行中与排队中的 liveTestOpen，零新增签名广播
+    await t.test('6) shutdown 同步中止运行中与排队试单', async () => {
+      const sentBeforeShutdown = sentRawTxCount;
+      let enteredShutdownA!: () => void;
+      const enteredShutdownAP = new Promise<void>(r => { enteredShutdownA = r; });
+      quotePauseHook = async sig => {
+        enteredShutdownA();
+        await waitUntilAbort(sig);
+      };
+      const sdA = engine.liveTestOpen({
+        requestId: 'r3-r3-shutdown-a',
+        expectedRevision: 2,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+        equityUsdc: 25,
+        routerPreference: 'paraswap',
+      }, 'sess-r3-3');
+      await raceEntered(enteredShutdownAP, sdA, 'step6-shutdown');
+      const sdB = engine.liveTestOpen({
+        requestId: 'r3-r3-shutdown-b',
+        expectedRevision: 2,
+        confirmWallet: VAULT_ADDR,
+        confirmBinanceAccount: BINANCE_BINDING.accountId,
+        equityUsdc: 25,
+        routerPreference: 'paraswap',
+      }, 'sess-r3-3');
+      engine.shutdown();
+      await assert.rejects(() => sdA);
+      await assert.rejects(() => sdB);
+      assert.equal(sentRawTxCount, sentBeforeShutdown, 'P3-3: shutdown() 同步中止运行中与排队试单，不得新增签名广播');
+    });
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(dirCoord, { recursive: true, force: true });
+  }
+});

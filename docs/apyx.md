@@ -1198,9 +1198,9 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
   4. **前端「主网实盘试单（开仓 / 平仓闭环）」工作台（`#/apyx/flash-loop`）**：
      - 绑定主网金库后可直接展开并切换「开仓试单」与「平仓试单」，支持实时只读预检、快捷小额/比例选择、白名单路由切换与高风险二次确认弹窗（显式提示 `stopped` 态 Keeper 仅告警不自动减仓、无折价测试仓未平时切勿启动自动实盘、以及平仓确认后二次拉取 `/state` 防漂移核对）；持仓与历史表对 `< 100` 的小额本金/负债保留 2 位小数展示。
 - **影响面与待改文件**：
-  - 后端与安全：`src/apyx/flash-loop-types.ts`、`src/apyx/flash-loop/{types,context,wallet-rpc,pricing-gates,open-loop,exit-keeper,lifecycle}.ts`、`src/apyx/flash-loop-engine.ts`、`src/apyx/http.ts`、`src/security/step-up.ts`。
+  - 后端与安全：`src/apyx/flash-loop-types.ts`、`src/apyx/flash-loop/{types,context,wallet-rpc,pricing-gates,open-loop,exit-keeper,reconcile-tx,lifecycle}.ts`、`src/apyx/flash-loop-engine.ts`、`src/apyx/http.ts`、`src/security/step-up.ts`、`src/service/cockpit-wiring.ts`。
   - 前端与离线替身：`web/src/DomainTradeRecovery.tsx`、`web/src/apyx-flash-loop-form.ts`、`web/src/ApyxFlashLoopTab.tsx`（复用现有 `.apyx-*` 样式，零内联 `style` 与严格 CSP）、`scripts/dev-apyx.ts`。
-  - 测试与文档：`test/apyx-flash-loop-engine.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-page.test.ts`、`test/security-audit.test.ts`、`docs/apyx.md`。
+  - 测试与文档：`test/apyx-flash-loop-engine.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`test/apyx-flash-loop-page.test.ts`、`test/security-audit.test.ts`、`test/global-risk.test.ts`、`docs/apyx.md`。
   - **保持不变**：`MorphoLoopVault` v2 链上合约字节码零变更；`FLASH_LOOP_SCHEMA_VERSION = 1` 与全部 SQLite 表结构零变更；常规自动策略 `FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc`（`[100, 1_000_000]`）、`POST /start`、`POST /trigger` 与只读令牌 403 边界零变更。
 - **失败路径与回滚**：
   - 任一前置门禁（未绑定/L207 吊销/代码指纹/暂停/路由未入白名单/冷启动未恢复/本金或份额越界/`maxBuyPrice` 或 `minSellPrice` 护栏冲突/部分平仓推高 LTV/对冲低于最小量或保证金不足/L205 冲突/正在 `hedging`/参数修订漂移）均在签名前 fail-closed 拦截返回明确 `400/409/502`，不签名、不落盘在途交易、不污染 `simConsecutiveReverts`（护栏前置拦截场景）。

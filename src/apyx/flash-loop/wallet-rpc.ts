@@ -737,7 +737,7 @@ export async function refreshWalletOnchainState(eng: FlashLoopEngineHost,
           throw headErr;
         }
       }
-      if (epoch !== eng.walletEpoch || eng.closed) return false;
+      if (epoch !== eng.walletEpoch || eng.closed || signal.aborted) return false;
       eng.onchainStatus = next;
       eng.onchainError = next.error;
       const polledAt = eng.now();
@@ -793,6 +793,7 @@ export async function readWalletOnchainSnapshotReadOnly(
 }
 
 export async function refreshL205Status(eng: FlashLoopEngineHost, signal: AbortSignal, force = false): Promise<void> {
+  if (signal.aborted) return;
   if (!eng.hedgeActiveForCurrentConfig('live')) {
     eng.l205BlockedReason = null;
     return;
@@ -803,7 +804,13 @@ export async function refreshL205Status(eng: FlashLoopEngineHost, signal: AbortS
   }
   const t = eng.now();
   if (!force && t - eng.lastL205CheckAt < L205_REFRESH_MS) return;
+  const prevCheckAt = eng.lastL205CheckAt;
   eng.lastL205CheckAt = t;
+  const abortedRestore = (): boolean => {
+    if (!signal.aborted) return false;
+    if (eng.lastL205CheckAt === t) eng.lastL205CheckAt = prevCheckAt;
+    return true;
+  };
 
   try {
     const key = hedgeAccountKey(eng.binanceBinding);
@@ -826,6 +833,7 @@ export async function refreshL205Status(eng: FlashLoopEngineHost, signal: AbortS
         },
         selfLedgerFallback: eng.readSelfLedger(key),
       });
+      if (abortedRestore()) return;
       if (res.status === 'busy_inflight') {
         // 严禁在途清空既有 l205BlockedReason（fail-closed）
         return;
@@ -871,6 +879,7 @@ export async function refreshL205Status(eng: FlashLoopEngineHost, signal: AbortS
     // 优先通过 binance.account() 强校验真实账户 UID + 持仓 + 挂单（P1-6 / P1-7）
     if (typeof eng.binance.account === 'function') {
       const snap = await eng.hedger.readBoundAccount(signal);
+      if (abortedRestore()) return;
       if (eng.hedger.activeInFlightCount() > 0) return;
       let remoteShort = '0';
       for (const row of snap.positions) {
@@ -899,6 +908,7 @@ export async function refreshL205Status(eng: FlashLoopEngineHost, signal: AbortS
 
     if (eng.binance.nativePositions) {
       const posSnap = await eng.binance.nativePositions(eng.binanceBinding, { symbols: [APYX_HEDGE_SYMBOL], signal });
+      if (abortedRestore()) return;
       if (eng.hedger.activeInFlightCount() > 0) return;
       let remoteShort = '0';
       for (const row of posSnap.positions) {
@@ -916,6 +926,7 @@ export async function refreshL205Status(eng: FlashLoopEngineHost, signal: AbortS
     }
     if (eng.binance.allOpenOrderSymbols) {
       const openSyms = await eng.binance.allOpenOrderSymbols(eng.binanceBinding, { signal });
+      if (abortedRestore()) return;
       if (eng.hedger.activeInFlightCount() > 0) return;
       if (openSyms.some(s => s.toUpperCase() === APYX_HEDGE_SYMBOL)) {
         eng.l205BlockedReason = `L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 挂单或条件单`;
@@ -924,6 +935,7 @@ export async function refreshL205Status(eng: FlashLoopEngineHost, signal: AbortS
     }
     eng.l205BlockedReason = null;
   } catch (error) {
+    if (abortedRestore()) return;
     eng.l205BlockedReason = `L205 隔离核验读取失败（fail-closed）：${sanitizeFlashLoopError(error)}`;
   }
 }

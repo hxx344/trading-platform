@@ -29,6 +29,8 @@ export const YIELD_SLICE_EVENTS = 500;
 const MAX_EQUITY_POINTS = 300;
 export const MAX_REPORT_TRADES = 2_000;
 const SCALE = 10n ** 18n;
+const MS_PER_YEAR = 365 * 86_400_000;
+const ZERO_STD_EPS = 1e-12;
 
 export function contractMultiplierOf(spec: ReplayInstrumentSpec): number {
   const n = Number(spec.contractMultiplier ?? '1');
@@ -113,6 +115,8 @@ export interface StrategyContext {
   nowTs: number;
   execution: ReplayExecutionParams;
   positions: readonly OpenSimPosition[];
+  /** Position IDs that already have a pending close order in flight. */
+  pendingCloseIds: ReadonlySet<number>;
   lastTradeCloseTs: number | null;
   getLeg(venue: string, symbol: string): LegMarketSnapshot | null;
   recordRejection(reason: ReplayRejectionReason): void;
@@ -120,7 +124,7 @@ export interface StrategyContext {
 
 export interface ReplayStrategyInstance {
   readonly id: ReplayStrategyId;
-  onEvent(event: ReplayEvent, ctx: StrategyContext): StrategyIntent | null;
+  onEvent(event: ReplayEvent, ctx: StrategyContext): StrategyIntent | readonly StrategyIntent[] | null;
   computeExitSpread?(closeA: number, closeB: number, pos: OpenSimPosition): number;
 }
 
@@ -949,10 +953,16 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
       settlePendingUpTo(ev.recvTs);
     }
 
+    const pendingCloseIds = new Set<number>();
+    for (const p of pending) {
+      if (p.kind === 'close' && p.positionId !== undefined) pendingCloseIds.add(p.positionId);
+    }
+
     const ctx: StrategyContext = {
       nowTs: ev.recvTs,
       execution,
       positions,
+      pendingCloseIds,
       lastTradeCloseTs,
       getLeg: (venue, symbol) => legs.get(legMapKey(venue, symbol)) ?? null,
       recordRejection,
@@ -960,7 +970,11 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
 
     const intent = strategy.onEvent(ev, ctx);
     if (intent) {
-      handleIntent(intent, ev.recvTs);
+      if (Array.isArray(intent)) {
+        for (const item of intent) handleIntent(item, ev.recvTs);
+      } else {
+        handleIntent(intent as StrategyIntent, ev.recvTs);
+      }
     }
 
     if (idx % 5 === 0) {
@@ -1036,12 +1050,18 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
   const winRate = closedTradeCount > 0 ? roundMetric((winCount / closedTradeCount) * 100, 2) : 0;
   const profitFactor = grossLossesUsd > 0 ? roundMetric(grossWinsUsd / grossLossesUsd, 3) : null;
   const avgHoldMs = closedTradeCount > 0 ? Math.round(totalHoldMs / closedTradeCount) : 0;
-  let sharpeRatio = 0;
-  if (closedTradeCount >= 2 && execution.initialCapitalUsd > 0) {
+  const startTs = events[0]?.recvTs ?? null;
+  const spanMs = startTs !== null && lastSimTs !== null ? lastSimTs - startTs : 0;
+  let sharpeRatio: number | null = null;
+  if (closedTradeCount >= 2 && execution.initialCapitalUsd > 0 && spanMs > 0) {
     const variance = retM2 / (closedTradeCount - 1);
     const std = Math.sqrt(Math.max(0, variance));
-    if (Number.isFinite(std) && std > 0) {
-      sharpeRatio = roundMetric((retMean / std) * Math.sqrt(closedTradeCount), 3);
+    if (Number.isFinite(std) && std > ZERO_STD_EPS) {
+      const tradesPerYear = closedTradeCount * (MS_PER_YEAR / spanMs);
+      const annualized = (retMean / std) * Math.sqrt(tradesPerYear);
+      if (Number.isFinite(annualized)) {
+        sharpeRatio = roundMetric(annualized, 3);
+      }
     }
   }
   const netPnlUsd = roundMoney(realizedPnlUsd);

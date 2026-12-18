@@ -126,6 +126,7 @@ export function createMevEngine({
   let liveCommand = 0;
   let sessionStartRow = 0;
   let directoryGeneration = 0;
+  let whitelistGeneration = 0;
   type ObservedHead = TradingHead & { requestedAt: number; receivedAt: number };
   let head: ObservedHead | null = null;
   // 同高度切叉后可能重见原哈希。超限时整个高度只做结算，不淘汰旧哈希后重新计时。
@@ -526,13 +527,16 @@ export function createMevEngine({
     if (settings.longTailDiscoveryEnabled) {
       const candidate = parsePoolCreationLog(ev);
       if (candidate && head) {
+        const capturedWhitelistGen = whitelistGeneration;
         void discovery.inspectCandidate(candidate, pools, BigInt(head.number + DEADLINE_BLOCKS)).then(res => {
-          if (res.admitted && !stopping) {
-            if (res.tokenInfo && !tokenMap().has(res.tokenInfo.address) && store.tokens().length < MAX_TOKENS) {
-              store.putToken(res.tokenInfo, now());
-            }
-            directoryGeneration++; directoryStale = true;
+          if (!res.admitted) return;
+          const allowed = tokenMap();
+          const stillAllowed = allowed.has(candidate.pool.token0) && allowed.has(candidate.pool.token1);
+          if (stopping || !settings.longTailDiscoveryEnabled || whitelistGeneration !== capturedWhitelistGen || !stillAllowed) {
+            discovery.forgetPool(candidate.pool.id);
+            return;
           }
+          directoryGeneration++; directoryStale = true;
         }).catch(() => undefined);
       }
     }
@@ -1028,6 +1032,7 @@ export function createMevEngine({
       if (action === 'remove') {
         if (!store.removeToken(target)) throw new MevError(404, 'not_found', '白名单里没有这个代币');
         if (DEFAULT_MIDDLE_TOKENS.includes(target) && !seeded.has(target)) markSeeded([target]);
+        discovery.removeTokenPools(target);
       } else if (action === 'add') {
         if (store.tokens().length >= MAX_TOKENS) throw new MevError(409, 'too_many', `白名单最多 ${MAX_TOKENS} 个代币`);
         let token: TokenInfo | null;
@@ -1036,6 +1041,7 @@ export function createMevEngine({
         if (store.tokens().length >= MAX_TOKENS) throw new MevError(409, 'too_many', `白名单最多 ${MAX_TOKENS} 个代币`);
         store.putToken(token, now());
       } else throw new MevError(400, 'invalid_action', 'action 须为 add 或 remove');
+      whitelistGeneration++;
       directoryGeneration++;
       directoryStale = true;
       if (action === 'remove') { pools = allowedPools(pools); rebuildCycles(); updatePoolStates(states); }

@@ -297,7 +297,8 @@ export function openMevStore(file: string, expectedChainId: bigint = ETH_CHAIN_I
   const pruneExcess = db.prepare('DELETE FROM opportunities WHERE id <= (SELECT MAX(id) FROM opportunities) - ?');
   const insertTx = db.prepare(`INSERT INTO transactions(hash, nonce, raw, created_at, deadline_block, status, submit_mode, bundle_hash, source_kind, max_fee, max_tip, worst_cost, opportunity_id, start, path, expected_profit)
     VALUES (?, ?, ?, ?, ?, 'recorded', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  const setStatus = db.prepare('UPDATE transactions SET status = ?, error = ?, bundle_hash = COALESCE(?, bundle_hash) WHERE hash = ?');
+  const markSendOutcomeStmt = db.prepare("UPDATE transactions SET status = ?, error = ?, bundle_hash = COALESCE(?, bundle_hash) WHERE hash = ? AND status = 'recorded' AND block IS NULL");
+  const expireTxStmt = db.prepare("UPDATE transactions SET status = 'expired', error = ? WHERE hash = ? AND status IN ('recorded', 'sent', 'unknown') AND block IS NULL");
   const observeReceipt = db.prepare("UPDATE transactions SET status = 'sent', block = ?, block_hash = ?, receipt_status = ?, receipt_final=0, ancestor_hash=NULL, fee_wei = ?, error = ?, missing_checks = ?, next_receipt_check_at=? WHERE hash = ?");
   const resetFields = "status = 'unknown', settled_at = NULL, block = NULL, block_hash = NULL, ancestor_hash=NULL, receipt_status = NULL, receipt_final=0, fee_wei = NULL, bribe_wei = NULL, profit = NULL, missing_checks = 0, next_receipt_check_at=0, error = '回执已脱离规范链，按原交易重新核对'";
   const forgetReceipt = db.prepare(`UPDATE transactions SET ${resetFields} WHERE hash = ?`);
@@ -440,9 +441,15 @@ export function openMevStore(file: string, expectedChainId: bigint = ETH_CHAIN_I
       );
       bumpTx();
     },
-    setTxStatus(hash: string, status: TxStatus, error: string | null = null, bundleHash: string | null = null): void {
-      setStatus.run(status, error, bundleHash, hash);
-      bumpTx();
+    markSendOutcome(hash: string, status: 'sent' | 'unknown' | 'expired', error: string | null = null, bundleHash: string | null = null): boolean {
+      const changed = Number(markSendOutcomeStmt.run(status, error, bundleHash, hash).changes) > 0;
+      if (changed) bumpTx();
+      return changed;
+    },
+    expireTx(hash: string, error: string | null = null): boolean {
+      const changed = Number(expireTxStmt.run(error, hash).changes) > 0;
+      if (changed) bumpTx();
+      return changed;
     },
     observeReceipt(hash: string, block: number, blockHash: string, status: ReceiptStatus, feeWei: bigint | null, reason: string, checks = 0, nextAt = 0): void {
       observeReceipt.run(block, blockHash, status, feeWei?.toString() ?? null, reason, checks, nextAt, hash);

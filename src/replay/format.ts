@@ -7,11 +7,13 @@ import {
   REPLAY_FORMAT_VERSION,
   type ReplayDepthLevel,
   type ReplayEvent,
+  type ReplayEventType,
   type ReplayInstrumentSpec,
   type ReplayLegWatermark,
   type ReplayMeta,
   type ReplayParsedDataset,
   type ReplaySourceFormat,
+  type ReplayStreamType,
 } from './types.ts';
 
 /** Hard ceiling for decompressed payload to guard against gzip bombs. */
@@ -31,6 +33,13 @@ const DEFAULT_INSTRUMENT_STEP = {
 
 export function legMapKey(venue: string, symbol: string): string {
   return `${venue}:${symbol}`;
+}
+
+export function streamTypeOf(type: ReplayEventType): ReplayStreamType | null {
+  if (type === 'quote' || type === 'depth') return 'book';
+  if (type === 'mark') return 'mark';
+  if (type === 'funding') return 'funding';
+  return null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -136,7 +145,18 @@ export function parseReplayEvent(raw: unknown): ReplayEvent | null {
   if (!venue || !symbol || !isFiniteSafeInt(raw.sourceTs) || !isFiniteSafeInt(raw.recvTs) || !isFiniteSafeInt(raw.seq)) {
     return null;
   }
-  const base = { venue, symbol, sourceTs: raw.sourceTs, recvTs: raw.recvTs, seq: raw.seq };
+  const externalSeq = raw.externalSeq === undefined
+    ? undefined
+    : (isFiniteSafeInt(raw.externalSeq) && raw.externalSeq > 0 ? raw.externalSeq : null);
+  if (externalSeq === null) return null;
+  const base = {
+    venue,
+    symbol,
+    sourceTs: raw.sourceTs,
+    recvTs: raw.recvTs,
+    seq: raw.seq,
+    ...(externalSeq !== undefined ? { externalSeq } : {}),
+  };
   if (type === 'quote') {
     const bid = parseDecimalStr(raw.bid, 'positive');
     const ask = parseDecimalStr(raw.ask, 'positive');
@@ -368,14 +388,16 @@ export function parseRecordingText(text: string, options: ParseRecordingOptions 
     }
     if (checkL214) {
       const prev = watermarks.get(key);
+      const stream = streamTypeOf(ev.type);
       if (prev) {
         if (ev.type === 'gap') {
-          // A gap marker explicitly records a discontinuity; keep sequence monotonic.
+          // A gap marker explicitly records a discontinuity; keep unified leg sequence monotonic without poisoning per-stream sourceTs.
           if (ev.seq <= prev.lastSeq) {
             duplicateDropped++;
             return true;
           }
           watermarks.set(key, {
+            ...prev,
             lastSourceTs: Math.max(prev.lastSourceTs, ev.sourceTs),
             lastRecvTs: Math.max(prev.lastRecvTs, ev.recvTs),
             lastSeq: ev.seq,
@@ -383,16 +405,40 @@ export function parseRecordingText(text: string, options: ParseRecordingOptions 
           events.push(ev);
           return true;
         }
-        if (ev.seq <= prev.lastSeq) {
+        const prevStreamSeq = stream !== null ? prev.streamLastSeq?.[stream] : prev.lastSeq;
+        if (prevStreamSeq !== undefined && ev.seq <= prevStreamSeq) {
           duplicateDropped++;
           return true;
         }
-        if (ev.sourceTs < prev.lastSourceTs) {
+        const prevStreamTs = stream !== null ? prev.streamSourceTs?.[stream] : undefined;
+        if (prevStreamTs !== undefined && ev.sourceTs < prevStreamTs) {
           outOfOrderDropped++;
           return true;
         }
       }
-      watermarks.set(key, { lastSourceTs: ev.sourceTs, lastRecvTs: ev.recvTs, lastSeq: ev.seq });
+      const nextStreams: Partial<Record<ReplayStreamType, number>> = { ...(prev?.streamSourceTs ?? {}) };
+      const nextStreamSeqs: Partial<Record<ReplayStreamType, number>> = { ...(prev?.streamLastSeq ?? {}) };
+      const nextStreamExtSeqs: Partial<Record<ReplayStreamType, number>> = { ...(prev?.streamExternalSeq ?? {}) };
+      const evExtSeq = ev.type !== 'gap' ? (ev.externalSeq ?? ev.seq) : undefined;
+      if (stream !== null) {
+        nextStreams[stream] = ev.sourceTs;
+        nextStreamSeqs[stream] = ev.seq;
+        if (evExtSeq !== undefined) {
+          nextStreamExtSeqs[stream] = Math.max(nextStreamExtSeqs[stream] ?? 0, evExtSeq);
+        }
+      }
+      const lastExternalSeq = evExtSeq !== undefined
+        ? Math.max(prev?.lastExternalSeq ?? 0, evExtSeq)
+        : prev?.lastExternalSeq;
+      watermarks.set(key, {
+        lastSourceTs: Math.max(prev?.lastSourceTs ?? 0, ev.sourceTs),
+        lastRecvTs: Math.max(prev?.lastRecvTs ?? 0, ev.recvTs),
+        lastSeq: Math.max(prev?.lastSeq ?? 0, ev.seq),
+        streamSourceTs: nextStreams,
+        streamLastSeq: nextStreamSeqs,
+        streamExternalSeq: nextStreamExtSeqs,
+        ...(lastExternalSeq !== undefined ? { lastExternalSeq } : {}),
+      });
     }
     events.push(ev);
     return true;
@@ -500,15 +546,30 @@ export function extractWatermarks(text: string): Map<string, ReplayLegWatermark>
     if (!ev) continue;
     const key = legMapKey(ev.venue, ev.symbol);
     const prev = map.get(key);
-    if (!prev) {
-      map.set(key, { lastSourceTs: ev.sourceTs, lastRecvTs: ev.recvTs, lastSeq: ev.seq });
-    } else {
-      map.set(key, {
-        lastSourceTs: Math.max(prev.lastSourceTs, ev.sourceTs),
-        lastRecvTs: Math.max(prev.lastRecvTs, ev.recvTs),
-        lastSeq: Math.max(prev.lastSeq, ev.seq),
-      });
+    const stream = streamTypeOf(ev.type);
+    const streamSourceTs: Partial<Record<ReplayStreamType, number>> = { ...(prev?.streamSourceTs ?? {}) };
+    const streamLastSeq: Partial<Record<ReplayStreamType, number>> = { ...(prev?.streamLastSeq ?? {}) };
+    const streamExternalSeq: Partial<Record<ReplayStreamType, number>> = { ...(prev?.streamExternalSeq ?? {}) };
+    const evExtSeq = ev.type !== 'gap' ? (ev.externalSeq ?? ev.seq) : undefined;
+    if (stream !== null) {
+      streamSourceTs[stream] = Math.max(streamSourceTs[stream] ?? 0, ev.sourceTs);
+      streamLastSeq[stream] = Math.max(streamLastSeq[stream] ?? 0, ev.seq);
+      if (evExtSeq !== undefined) {
+        streamExternalSeq[stream] = Math.max(streamExternalSeq[stream] ?? 0, evExtSeq);
+      }
     }
+    const lastExternalSeq = evExtSeq !== undefined
+      ? Math.max(prev?.lastExternalSeq ?? 0, evExtSeq)
+      : prev?.lastExternalSeq;
+    map.set(key, {
+      lastSourceTs: Math.max(prev?.lastSourceTs ?? 0, ev.sourceTs),
+      lastRecvTs: Math.max(prev?.lastRecvTs ?? 0, ev.recvTs),
+      lastSeq: Math.max(prev?.lastSeq ?? 0, ev.seq),
+      streamSourceTs,
+      streamLastSeq,
+      streamExternalSeq,
+      ...(lastExternalSeq !== undefined ? { lastExternalSeq } : {}),
+    });
   }
   return map;
 }

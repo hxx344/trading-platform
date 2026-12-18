@@ -394,7 +394,7 @@ export function buildComparisonRows(primary: ReplayReport, baseline: ReplayRepor
   const dRet = a.returnPct - b.returnPct;
   const dWin = a.winRate - b.winRate;
   const dDd = a.maxDrawdownPct - b.maxDrawdownPct;
-  const dSharpe = a.sharpeRatio - b.sharpeRatio;
+  const dSharpe = a.sharpeRatio !== null && b.sharpeRatio !== null ? a.sharpeRatio - b.sharpeRatio : null;
   const dTrades = a.tradeCount - b.tradeCount;
   const dFees = a.feeUsd - b.feeUsd;
   const dRej = a.totalRejections - b.totalRejections;
@@ -405,7 +405,13 @@ export function buildComparisonRows(primary: ReplayReport, baseline: ReplayRepor
     { label: '收益率', primaryText: formatSignedPct(a.returnPct), baselineText: formatSignedPct(b.returnPct), deltaText: formatSignedPct(dRet), tone: toneHigher(dRet) },
     { label: '胜率', primaryText: `${a.winRate.toFixed(1)}%`, baselineText: `${b.winRate.toFixed(1)}%`, deltaText: formatSignedPct(dWin), tone: toneHigher(dWin) },
     { label: '最大回撤', primaryText: `${a.maxDrawdownPct.toFixed(2)}%`, baselineText: `${b.maxDrawdownPct.toFixed(2)}%`, deltaText: formatSignedPct(dDd), tone: toneLower(dDd) },
-    { label: '夏普比率', primaryText: a.sharpeRatio.toFixed(2), baselineText: b.sharpeRatio.toFixed(2), deltaText: `${dSharpe >= 0 ? '+' : ''}${dSharpe.toFixed(2)}`, tone: toneHigher(dSharpe) },
+    {
+      label: '夏普比率',
+      primaryText: a.sharpeRatio === null ? '—' : a.sharpeRatio.toFixed(2),
+      baselineText: b.sharpeRatio === null ? '—' : b.sharpeRatio.toFixed(2),
+      deltaText: dSharpe === null ? '—' : `${dSharpe >= 0 ? '+' : ''}${dSharpe.toFixed(2)}`,
+      tone: dSharpe === null ? 'flat' : toneHigher(dSharpe),
+    },
     { label: '成交笔数', primaryText: String(a.tradeCount), baselineText: String(b.tradeCount), deltaText: `${dTrades >= 0 ? '+' : ''}${dTrades}`, tone: 'flat' },
     { label: '手续费', primaryText: `$${a.feeUsd.toFixed(2)}`, baselineText: `$${b.feeUsd.toFixed(2)}`, deltaText: formatSignedUsd(dFees), tone: toneLower(dFees) },
     { label: '拒单次数', primaryText: String(a.totalRejections), baselineText: String(b.totalRejections), deltaText: `${dRej >= 0 ? '+' : ''}${dRej}`, tone: toneLower(dRej) },

@@ -93,8 +93,14 @@ export function createChainArbMarket({ fetchImpl = fetch, now = Date.now, venueR
       const reader = market(name, directory).reader;
       const [book, catalog] = await Promise.all([reader.read(input, signal, scanning), reader.catalog(signal)]);
       const allowed = catalog.find(c => c.chain === input.chain && c.symbol === input.symbol && c.address === input.address);
-      if (!allowed?.spot) return { ...book, spot: { error: '交易所目录未核实同链同合约的充值卖出路线' }, perp: { error: '交易所目录未核实可充值的同币永续路线' } };
-      return { ...book, perp: allowed.perp ? book.perp : { error: '交易所目录未核实同币永续路线' } };
+      if (!allowed?.spot) {
+        return {
+          ...book,
+          spot: 'error' in book.spot ? book.spot : { error: '交易所目录未核实同链同合约的充值卖出路线' },
+          perp: 'error' in book.perp ? book.perp : { error: '交易所目录未核实可充值的同币永续路线' },
+        };
+      }
+      return { ...book, perp: allowed.perp || 'error' in book.perp ? book.perp : { error: '交易所目录未核实同币永续路线' } };
     },
     async chainArb(raw: unknown, signal: AbortSignal, proof?: OkxDirectory) {
       const input = parseChainArb(raw);

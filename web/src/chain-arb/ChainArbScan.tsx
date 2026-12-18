@@ -4,7 +4,7 @@ import { ALL_SCAN_VENUES, type BackgroundView } from '../../../src/chain-arb/bac
 import type { ScanRow, ScanView } from '../../../src/chain-arb/scan-model.ts';
 import { api, ApiError } from '../api.ts';
 import { chainNames } from './chain-arb-form.ts';
-import { backgroundBands, backgroundDraft, HISTORY_DISPLAY_LIMIT, readTimedScan, saveBackgroundDraft, venueScanForm,
+import { backgroundBands, backgroundDraft, HISTORY_DISPLAY_LIMIT, readTimedScan, saveBackgroundDraft, toggleScanVenue, venueScanForm,
   type BackgroundDraft, type ScanForm, type VerifiedScanRow } from './chain-arb-scan-form.ts';
 import { clock } from '../labels.ts';
 import { readFailure } from '../live-resource.ts';
@@ -52,7 +52,8 @@ export function LedgerConnectionHelp({ venues, assetEnabled }: { venues: ChainAr
 }
 
 function ScanSettings({ view, assetEnabled, saving, form, edit, apply, reset, changed, conflict, error, saved }: {
-  view: BackgroundView; assetEnabled: boolean; saving: boolean; form: BackgroundDraft; edit: (patch: Partial<BackgroundDraft>) => void;
+  view: BackgroundView; assetEnabled: boolean; saving: boolean; form: BackgroundDraft;
+  edit: (patch: Partial<BackgroundDraft> | ((current: BackgroundDraft) => BackgroundDraft)) => void;
   apply: (event: FormEvent) => void; reset: () => void; changed: boolean; conflict: boolean; error: string; saved: boolean;
 }) {
   function field(key: Exclude<keyof ScanForm, 'chain'> | 'thresholdBps', label: string) {
@@ -60,10 +61,12 @@ function ScanSettings({ view, assetEnabled, saving, form, edit, apply, reset, ch
       onChange={e => edit({ [key]: e.target.value })} /></label>;
   }
   function toggleRates(venue: ChainArbVenue) {
-    const fees = { ...form.fees };
-    if (fees[venue]) delete fees[venue];
-    else fees[venue] = { spotFeeBps: form.spotFeeBps, perpFeeBps: form.perpFeeBps };
-    edit({ fees });
+    edit(current => {
+      const fees = { ...current.fees };
+      if (fees[venue]) delete fees[venue];
+      else fees[venue] = { spotFeeBps: current.spotFeeBps, perpFeeBps: current.perpFeeBps };
+      return { ...current, fees: Object.keys(fees).length ? fees : undefined };
+    });
   }
   function rateField(venue: ChainArbVenue, key: Rate) {
     const override = form.fees?.[venue];
@@ -82,7 +85,7 @@ function ScanSettings({ view, assetEnabled, saving, form, edit, apply, reset, ch
           onChange={e => edit({ enabled: e.target.checked })} />启用后台扫描</label>
         <fieldset className="chain-arb-venues"><legend>扫描交易所</legend><div className="toolbar">{ALL_SCAN_VENUES.map(venue =>
           <label className="chain-arb-check" key={venue}><input type="checkbox" name={'venue-' + venue}
-            checked={form.venues.includes(venue)} onChange={e => edit({ venues: e.target.checked ? [...form.venues, venue] : form.venues.filter(v => v !== venue) })} />
+            checked={form.venues.includes(venue)} onChange={e => edit(current => toggleScanVenue(current, venue, e.target.checked))} />
             {VENUE_NAMES[venue]}</label>)}</div></fieldset>
         <LedgerConnectionHelp venues={form.venues} assetEnabled={assetEnabled} />
         <div className="chain-arb-fields">
@@ -139,8 +142,12 @@ export function ChainArbScan({ assetEnabled, onReview, onExpired }: { assetEnabl
   if (!view) return <StatePanel kind={failure ? 'error' : 'loading'} title={failure ? '无法读取后台扫描' : '正在读取后台扫描…'} detail={failure ?? undefined} />;
   const current = view, form = draft?.form ?? backgroundDraft(current.settings);
   const conflict = draft !== null && draft.revision !== current.revision;
-  function edit(patch: Partial<BackgroundDraft>) {
-    setDraft(previous => ({ revision: previous?.revision ?? current.revision, form: { ...(previous?.form ?? backgroundDraft(current.settings)), ...patch } }));
+  function edit(patch: Partial<BackgroundDraft> | ((current: BackgroundDraft) => BackgroundDraft)) {
+    setDraft(previous => {
+      const base = previous?.form ?? backgroundDraft(current.settings);
+      const next = typeof patch === 'function' ? patch(base) : { ...base, ...patch };
+      return { revision: previous?.revision ?? current.revision, form: next };
+    });
     setError(''); setSaved(false);
   }
   async function apply(event: FormEvent) {

@@ -8,6 +8,7 @@ import {
   type LegMarketSnapshot,
   type OpenSimPosition,
   type ReplayStrategyInstance,
+  type StrategyCloseIntent,
   type StrategyContext,
   type StrategyIntent,
 } from './engine.ts';
@@ -242,7 +243,7 @@ export function createDualLegStrategy(params: DualLegStrategyParams): ReplayStra
       }
       return closeA - closeB;
     },
-    onEvent(event: ReplayEvent, ctx: StrategyContext): StrategyIntent | null {
+    onEvent(event: ReplayEvent, ctx: StrategyContext): StrategyIntent | readonly StrategyIntent[] | null {
       if (event.type !== 'quote' && event.type !== 'depth') return null;
       const relevant = (event.venue === params.legA.venue && event.symbol === params.legA.symbol)
         || (event.venue === params.legB.venue && event.symbol === params.legB.symbol);
@@ -265,11 +266,13 @@ export function createDualLegStrategy(params: DualLegStrategyParams): ReplayStra
 
       const { sellSpread, buySpread } = dualLegSpreads(legA, legB, params.spreadMode);
 
-      // 1. Evaluate open positions for stop-loss or regression close.
+      // 1. Evaluate open positions for stop-loss or regression close (skip positions with pending close in flight).
+      const closeIntents: StrategyCloseIntent[] = [];
       for (const pos of ctx.positions) {
+        if (ctx.pendingCloseIds.has(pos.id)) continue;
         const upnlBps = positionUnrealizedBps(pos, legA, legB);
         if (params.stopLossBps > 0 && upnlBps <= -params.stopLossBps) {
-          return {
+          closeIntents.push({
             kind: 'close',
             positionId: pos.id,
             legADelayMs: ctx.execution.latencyMs,
@@ -278,7 +281,8 @@ export function createDualLegStrategy(params: DualLegStrategyParams): ReplayStra
             legBMaker: false,
             exitSpread: pos.direction === 'short-spread' ? buySpread : sellSpread,
             exitReason: 'stop-loss',
-          };
+          });
+          continue;
         }
 
         let regressionMet = false;
@@ -304,7 +308,7 @@ export function createDualLegStrategy(params: DualLegStrategyParams): ReplayStra
             ctx.recordRejection('min_hold');
             continue;
           }
-          return {
+          closeIntents.push({
             kind: 'close',
             positionId: pos.id,
             legADelayMs: ctx.execution.latencyMs,
@@ -313,9 +317,10 @@ export function createDualLegStrategy(params: DualLegStrategyParams): ReplayStra
             legBMaker: false,
             exitSpread,
             exitReason: 'regression',
-          };
+          });
         }
       }
+      if (closeIntents.length > 0) return closeIntents;
 
       // 2. Evaluate new entry signals.
       let openDirection: 'short-spread' | 'long-spread' | null = null;
@@ -389,7 +394,7 @@ export function createNativeSpreadStrategy(params: NativeSpreadStrategyParams): 
     computeExitSpread(closeA: number, closeB: number): number {
       return closeA > 0 ? ((closeB - closeA) / closeA) * 10_000 : 0;
     },
-    onEvent(event: ReplayEvent, ctx: StrategyContext): StrategyIntent | null {
+    onEvent(event: ReplayEvent, ctx: StrategyContext): StrategyIntent | readonly StrategyIntent[] | null {
       if (event.type !== 'quote' && event.type !== 'depth') return null;
       const relevant = event.symbol === params.symbol
         && (event.venue === params.longVenue || event.venue === params.shortVenue);
@@ -421,12 +426,14 @@ export function createNativeSpreadStrategy(params: NativeSpreadStrategyParams): 
       const openSpreadBps = ((shortBid - longAsk) / longAsk) * 10_000;
       const closeSpreadBps = ((shortAsk - longBid) / longBid) * 10_000;
 
-      // 1. Check exits on active positions.
+      // 1. Check exits on active positions (skip positions with pending close in flight).
+      const closeIntents: StrategyCloseIntent[] = [];
       for (const pos of ctx.positions) {
+        if (ctx.pendingCloseIds.has(pos.id)) continue;
         const upnlBps = positionUnrealizedBps(pos, longLeg, shortLeg);
         if (params.stopLossBps > 0 && upnlBps <= -params.stopLossBps) {
           sustainedSince = null;
-          return {
+          closeIntents.push({
             kind: 'close',
             positionId: pos.id,
             legADelayMs: ctx.execution.latencyMs,
@@ -435,7 +442,8 @@ export function createNativeSpreadStrategy(params: NativeSpreadStrategyParams): 
             legBMaker: false,
             exitSpread: closeSpreadBps,
             exitReason: 'stop-loss',
-          };
+          });
+          continue;
         }
         if (closeSpreadBps <= params.closeSpreadBps) {
           if (ctx.nowTs - pos.openTs < params.minHoldMs) {
@@ -443,7 +451,7 @@ export function createNativeSpreadStrategy(params: NativeSpreadStrategyParams): 
             continue;
           }
           sustainedSince = null;
-          return {
+          closeIntents.push({
             kind: 'close',
             positionId: pos.id,
             legADelayMs: ctx.execution.latencyMs,
@@ -452,9 +460,10 @@ export function createNativeSpreadStrategy(params: NativeSpreadStrategyParams): 
             legBMaker: false,
             exitSpread: closeSpreadBps,
             exitReason: 'regression',
-          };
+          });
         }
       }
+      if (closeIntents.length > 0) return closeIntents;
 
       // 2. Check open condition (immediate or sustained window).
       if (openSpreadBps < params.openSpreadBps) {

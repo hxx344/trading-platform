@@ -634,7 +634,10 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
     stop(body, subject) {
       if (shut) throw new MevError(503, 'stopping', '服务正在停止');
       const running = current(), seen = record(body), request = domainRequest(seen.requestId, subject);
-      if (!request) return running.views.stop();
+      if (!request) {
+        const expected = seen.liveSession === undefined ? undefined : text(seen.liveSession, '实盘会话编号', UUID);
+        return running.views.stop(expected);
+      }
       const id = text(seen.liveSession, '实盘会话编号', UUID);
       return stopReceipts.stop(request, id, () => running.views.stop(id), refusal);
     },

@@ -264,11 +264,11 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
           });
           if (res.ok) {
             submittedCount += 1;
-            ctx.store.setTxStatus(signed.hash, 'sent', null, res.bundleHash);
+            ctx.store.markSendOutcome(signed.hash, 'sent', null, res.bundleHash);
             ctx.log?.(`mev: MEV-Share 同块反跑已提交 ${signed.hash}（目标 ${hint.hash.slice(0, 10)}…，预期净利 ${plan.netUsd.toFixed(2)} 美元）`);
             return { attempted: true, submitted: true, reason: null, result: res };
           }
-          ctx.store.setTxStatus(signed.hash, res.notSent ? 'expired' : 'unknown', res.error);
+          ctx.store.markSendOutcome(signed.hash, res.notSent ? 'expired' : 'unknown', res.error);
           return { attempted: true, submitted: false, reason: res.error, result: res };
         } finally {
           ctx.releaseSendLock?.();

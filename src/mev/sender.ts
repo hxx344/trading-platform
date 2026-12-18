@@ -31,6 +31,26 @@ const WAITING_FINALITY = '已收到规范链回执，等待区块最终确认';
 const WAITING_ANCESTOR = '正在核实回执区块与最终区块的祖先关系，保留费用预留';
 const WAITING_RECEIPT = '最终 nonce 已前进，保留费用并按原交易哈希核对回执';
 const RECEIPT_BATCH_SIZE = 20;
+const DEFERRED_PROBE_BATCH = 4;
+const RECENT_STATE_WINDOW = 120;
+const deferredProbeOffsets = new WeakMap<MevStore, Map<number, number>>();
+
+function takeDeferredBatch(store: MevStore, nonce: number, list: readonly StoredTx[], limit: number): StoredTx[] {
+  if (!list.length || limit <= 0) return [];
+  let byNonce = deferredProbeOffsets.get(store);
+  if (!byNonce) { byNonce = new Map(); deferredProbeOffsets.set(store, byNonce); }
+  const start = (byNonce.get(nonce) ?? 0) % list.length;
+  const count = Math.min(limit, list.length);
+  const picked: StoredTx[] = [];
+  for (let i = 0; i < count; i++) picked.push(list[(start + i) % list.length]!);
+  byNonce.set(nonce, (start + count) % list.length);
+  return picked;
+}
+
+const isHistoricalStateMissing = (error: unknown): boolean => error instanceof RpcError && (
+  /missing trie node|trie node|state.*(?:not available|unavailable|pruned|discarded|not found)|could not find state|world state unavailable|header not found|block not found|distance to target block exceeds|historical state|archive|old data not available|pruned/i.test(error.message)
+  || error.code === -32002
+);
 
 async function readBatches(rpc: RpcClient, calls: RpcCall[], timeoutMs?: number | (() => number)): Promise<unknown[]> {
   const results: unknown[] = [];
@@ -108,7 +128,14 @@ async function finalizedBlocks(
   return proven;
 }
 
-async function finalizedOccupant(rpc: RpcClient, operator: string, group: StoredTx[], final: ReturnType<typeof blockOf>, timeoutMs = 4_000) {
+async function finalizedOccupant(
+  rpc: RpcClient,
+  operator: string,
+  group: StoredTx[],
+  final: ReturnType<typeof blockOf>,
+  timeoutMs = 4_000,
+  extraProbeGroup: readonly StoredTx[] = [],
+) {
   const nonce = BigInt(group[0]!.nonce);
   const until = performance.now() + timeoutMs;
   const remaining = () => {
@@ -117,8 +144,35 @@ async function finalizedOccupant(rpc: RpcClient, operator: string, group: Stored
     return left;
   };
   const read = (method: string, params: unknown[]) => rpc.request(method, params, remaining());
-  // 限制最多按最近 4 条哈希做线索探测，避免单 nonce 下大量过期 Bundle 导致 L213 占号查证超时无界
-  const probeGroup = group.slice(-4);
+
+  async function readOccupantInBlock(height: number) {
+    const tag = toQuantity(height);
+    const raw = await read('eth_getBlockByNumber', [tag, true]) as Record<string, unknown> | null;
+    const block = blockOf(raw);
+    const header = await read('eth_getBlockByNumber', [tag, false]) as Record<string, unknown> | null;
+    const canonical = blockOf(header);
+    if (block.number !== height || canonical.number !== height || block.hash !== canonical.hash ||
+        !Array.isArray(raw?.transactions) || !Array.isArray(header?.transactions) || raw.transactions.length !== header.transactions.length) {
+      throw new TypeError('占号交易的规范区块不一致');
+    }
+    let hash: string | null = null;
+    for (const [i, tx] of raw.transactions.entries()) {
+      if (!isAddress(tx?.from) || blockHash(tx.hash) !== blockHash(header.transactions[i])) throw new TypeError('区块交易身份不一致');
+      if (lower(tx.from) !== operator || quantity(tx.nonce) !== nonce) continue;
+      if (hash !== null || quantity(tx.blockNumber) !== BigInt(height) || blockHash(tx.blockHash) !== block.hash) throw new TypeError('同 nonce 的区块交易身份不符');
+      hash = blockHash(tx.hash);
+    }
+    return hash ? { hash, block: canonical } : null;
+  }
+
+  // 合并本轮轮转的 deferredExpired 历史哈希与最近 4 条记录做线索探测，保持有界且不饿死早期哈希
+  const seenProbe = new Set<string>();
+  const probeGroup: StoredTx[] = [];
+  for (const tx of [...extraProbeGroup, ...group.slice(-4)]) {
+    if (seenProbe.has(tx.hash)) continue;
+    seenProbe.add(tx.hash);
+    probeGroup.push(tx);
+  }
   const originals = await readBatches(rpc, probeGroup.map(tx => ({ method: 'eth_getTransactionByHash', params: [tx.hash] })), remaining);
   let originalHeight: number | undefined;
   for (const [i, raw] of originals.entries()) {
@@ -128,38 +182,95 @@ async function finalizedOccupant(rpc: RpcClient, operator: string, group: Stored
     if (tx.blockNumber === null && tx.blockHash === null) continue;
     const height = quantity(tx.blockNumber);
     blockHash(tx.blockHash);
-    if (height <= BigInt(final.number)) originalHeight = Number(height);
+    if (height <= BigInt(final.number)) {
+      const candidateHeight = Number(height);
+      originalHeight = candidateHeight;
+      // 非归档节点按交易哈希直接查得规范区块即可 O(1) 定位占号交易，无需历史 state trie
+      const direct = await readOccupantInBlock(candidateHeight);
+      if (direct) return direct;
+    }
   }
-  let low = 0, high = final.number;
-  const countAt = async (height: number) => quantity(await read('eth_getTransactionCount', [operator, toQuantity(height)]));
-  const deadline = group[0]!.deadlineBlock;
-  for (const hint of [originalHeight, Math.max(0, deadline - EXPIRE_GRACE_BLOCKS), deadline]) {
-    if (hint === undefined || hint < low || hint >= high) continue;
-    if (await countAt(hint) <= nonce) low = hint + 1;
-    else high = hint;
+
+  const tryCountAt = async (height: number): Promise<bigint | null> => {
+    try { return quantity(await read('eth_getTransactionCount', [operator, toQuantity(height)])); }
+    catch (error) {
+      if (isHistoricalStateMissing(error)) return null;
+      throw error;
+    }
+  };
+
+  let low = 0, high = final.number, lowFound = false, prunedFloor = -1;
+  const probeHeight = async (height: number): Promise<'below' | 'above' | 'missing'> => {
+    const count = await tryCountAt(height);
+    if (count === null) { prunedFloor = Math.max(prunedFloor, height); return 'missing'; }
+    if (count <= nonce) { low = Math.max(low, height + 1); lowFound = true; return 'below'; }
+    high = Math.min(high, height);
+    return 'above';
+  };
+
+  const newestDeadline = group[group.length - 1]!.deadlineBlock;
+  const oldestDeadline = group[0]!.deadlineBlock;
+  const recentFloor = Math.max(0, final.number - RECENT_STATE_WINDOW);
+
+  // 优先尝试近期窗口内的线索（以最新行 deadlineBlock 为主），避免在非归档节点盲查过期旧高度或 low=0
+  const recentHints = new Set<number>();
+  for (const hint of [originalHeight, newestDeadline, Math.max(0, newestDeadline - EXPIRE_GRACE_BLOCKS)]) {
+    if (hint !== undefined && hint >= recentFloor && hint < high) recentHints.add(hint);
   }
+  for (const hint of recentHints) {
+    if (hint < low || hint >= high || hint <= prunedFloor) continue;
+    await probeHeight(hint);
+  }
+
+  // 若近期线索未确立下界，先探查 recentFloor（约 final.number - 120）把非归档 128 块窗口一次性框定
+  if (!lowFound && high > recentFloor && recentFloor > prunedFloor) {
+    const floorStatus = await probeHeight(recentFloor);
+    if (floorStatus === 'above') {
+      // 归档/深状态节点：占号早于近期窗口，可安全尝试更早的线索
+      const olderHints = new Set<number>();
+      for (const hint of [
+        originalHeight, newestDeadline, Math.max(0, newestDeadline - EXPIRE_GRACE_BLOCKS),
+        oldestDeadline, Math.max(0, oldestDeadline - EXPIRE_GRACE_BLOCKS),
+      ]) {
+        if (hint !== undefined && hint >= 0 && hint < high) olderHints.add(hint);
+      }
+      for (const hint of olderHints) {
+        if (hint < low || hint >= high || hint <= prunedFloor) continue;
+        await probeHeight(hint);
+      }
+    }
+  }
+
+  // 自 high 向下指数回退寻找下界；遇状态裁剪时折半逼近可读边界，绝不盲查 low=0
+  let step = 1;
+  while (!lowFound && high > prunedFloor + 1) {
+    if (high === 0) { low = 0; lowFound = true; break; }
+    const target = Math.max(prunedFloor + 1, high - step);
+    if (target >= high) break;
+    const status = await probeHeight(target);
+    if (status === 'below') break;
+    if (status === 'above') {
+      if (target === 0) { low = 0; lowFound = true; break; }
+      step = Math.min(high, step * 2);
+    } else {
+      if (step <= 1) break;
+      step = Math.max(1, Math.floor(step / 2));
+    }
+  }
+
+  if (!lowFound) {
+    // 触达裁剪边界但 high 本身有 count(high) > nonce：核查 high 当块是否正好含占号交易，否则放弃等后续恢复
+    return await readOccupantInBlock(high);
+  }
+
   while (low < high) {
     const mid = low + Math.floor((high - low) / 2);
-    if (await countAt(mid) <= nonce) low = mid + 1;
+    const count = await tryCountAt(mid);
+    if (count === null) throw new Error('历史状态不可读，无法继续二分占号高度');
+    if (count <= nonce) low = mid + 1;
     else high = mid;
   }
-  const tag = toQuantity(high);
-  const raw = await read('eth_getBlockByNumber', [tag, true]) as Record<string, unknown> | null;
-  const block = blockOf(raw);
-  const header = await read('eth_getBlockByNumber', [tag, false]) as Record<string, unknown> | null;
-  const canonical = blockOf(header);
-  if (block.number !== high || canonical.number !== high || block.hash !== canonical.hash ||
-      !Array.isArray(raw?.transactions) || !Array.isArray(header?.transactions) || raw.transactions.length !== header.transactions.length) {
-    throw new TypeError('占号交易的规范区块不一致');
-  }
-  let hash: string | null = null;
-  for (const [i, tx] of raw.transactions.entries()) {
-    if (!isAddress(tx?.from) || blockHash(tx.hash) !== blockHash(header.transactions[i])) throw new TypeError('区块交易身份不一致');
-    if (lower(tx.from) !== operator || quantity(tx.nonce) !== nonce) continue;
-    if (hash !== null || quantity(tx.blockNumber) !== BigInt(high) || blockHash(tx.blockHash) !== block.hash) throw new TypeError('同 nonce 的区块交易身份不符');
-    hash = blockHash(tx.hash);
-  }
-  return hash ? { hash, block: canonical } : null;
+  return await readOccupantInBlock(high);
 }
 
 /** 解析以太坊 L1 回执（纯 gasUsed * effectiveGasPrice，不再要求 OP Stack l1Fee）；同时提取 Executed 事件的利润与 coinbase 贿赂。 */
@@ -232,6 +343,21 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     else activePerNonce.set(tx.nonce, count + 1);
   }
 
+  // 达 MISSING_LIMIT-1 慢轮询且该 nonce 已被消耗时，按批轮转探测该 nonce 的 deferredExpired 历史哈希，
+  // 即使非归档节点无法查旧高度 state trie 也能以 O(1) 命中已上链的早期过期交易，且未命中时不升级 missingChecks 防泄漏。
+  const probedDeferred = new Set<string>();
+  const deferredForDue = due && due.nonce < account.nonce
+    ? pending.filter(tx => tx.nonce === due.nonce && deferredExpired.has(tx.hash))
+    : [];
+  if (deferredForDue.length && due) {
+    for (const tx of takeDeferredBatch(store, due.nonce, deferredForDue, DEFERRED_PROBE_BATCH)) {
+      deferred.delete(tx.hash);
+      probedDeferred.add(tx.hash);
+    }
+  } else if (due) {
+    deferredProbeOffsets.get(store)?.delete(due.nonce);
+  }
+
   const checking = open.filter(tx => !deferred.has(tx.hash) && !idleExpired.has(tx.hash));
   const scheduled = new Set<string>();
   const waitForReceipt = (tx: StoredTx) => {
@@ -287,7 +413,12 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
       return r === null || (r && (tx.error === WAITING_ANCESTOR || !listed(tx, r)));
     });
     if (allMissing) {
-      try { occupant = await finalizedOccupant(rpc, operator, group, final, timeoutMs); }
+      const unprobedCount = deferredForDue.length - probedDeferred.size;
+      const occupantProbe = unprobedCount > 0
+        ? takeDeferredBatch(store, due.nonce, deferredForDue, Math.min(DEFERRED_PROBE_BATCH, unprobedCount))
+            .filter(tx => !probedDeferred.has(tx.hash))
+        : [];
+      try { occupant = await finalizedOccupant(rpc, operator, group, final, timeoutMs, occupantProbe); }
       catch { /* 历史状态不可读或超时：保留按原号核对 */ }
     }
   }
@@ -393,15 +524,19 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
         settled.push({ tx, status: 'replaced' });
         return;
       }
-      if (deferred.has(tx.hash) || idleExpired.has(tx.hash)) return;
+      if (deferred.has(tx.hash) || idleExpired.has(tx.hash) || probedDeferred.has(tx.hash)) return;
       if (tx.nonce < finalNonce || tx.missingChecks > 0) { waitForReceipt(tx); return; }
       if (tx.nonce < account.nonce) return;
       const grace = tx.submitMode === 'public_rpc' ? EXPIRE_GRACE_BLOCKS : EXPIRE_GRACE_BLOCKS_BUNDLE;
       if (tx.status !== 'expired' && account.head > tx.deadlineBlock + grace) {
-        store.setTxStatus(tx.hash, 'expired', tx.error);
-        settled.push({ tx, status: 'expired' });
+        if (store.expireTx(tx.hash, tx.error)) {
+          settled.push({ tx, status: 'expired' });
+        }
       }
     });
+    if (due && (minedNonces.has(due.nonce) || (occupant && (!known || archivedFinal)))) {
+      deferredProbeOffsets.get(store)?.delete(due.nonce);
+    }
     if (fault) store.writeState('fault', fault, now);
   });
 
@@ -471,16 +606,16 @@ export async function sendRecorded(
 
     const firstBundleHash = res.results.find(r => r.accepted && r.bundleHash)?.bundleHash ?? null;
     if (res.outcome === 'accepted') {
-      store.setTxStatus(tx.hash, 'sent', null, firstBundleHash);
+      store.markSendOutcome(tx.hash, 'sent', null, firstBundleHash);
       return { accepted: true, error: null, rejected: false, unknown: false, bundleHash: firstBundleHash, builderResults: res.results };
     }
     if (res.notSent) {
       // 未发起任何网络投递，绝无在途可能，立即标记过期以免卡住后续 nonce
-      store.setTxStatus(tx.hash, 'expired', (res.error ?? '本地校验未发出').slice(0, 200));
+      store.markSendOutcome(tx.hash, 'expired', (res.error ?? '本地校验未发出').slice(0, 200));
       return { accepted: false, error: res.error, rejected: true, unknown: false, bundleHash: null, builderResults: res.results };
     }
     const errText = (res.error ?? '私有通道投递未获确认').slice(0, 200);
-    store.setTxStatus(tx.hash, 'unknown', errText);
+    store.markSendOutcome(tx.hash, 'unknown', errText);
     return {
       accepted: false,
       error: errText,
@@ -495,12 +630,12 @@ export async function sendRecorded(
   try {
     const echoed = await rpc.request('eth_sendRawTransaction', [tx.raw], opts.timeoutMs);
     if (typeof echoed !== 'string' || lower(echoed) !== tx.hash) throw new Error('节点回显的交易哈希不符，继续按原哈希核对');
-    store.setTxStatus(tx.hash, 'sent');
+    store.markSendOutcome(tx.hash, 'sent');
     return { accepted: true, error: null, rejected: false, unknown: false, bundleHash: null, builderResults: [] };
   } catch (error) {
     const message = error instanceof Error ? error.message : '未知错误';
     if (error instanceof RpcError && /^(?:already known|known transaction|already imported)\b/i.test(message)) {
-      store.setTxStatus(tx.hash, 'sent');
+      store.markSendOutcome(tx.hash, 'sent');
       return { accepted: true, error: null, rejected: false, unknown: false, bundleHash: null, builderResults: [] };
     }
     const isTransient = error instanceof RpcError && (
@@ -509,7 +644,7 @@ export async function sendRecorded(
       || /\b(timeout|timed out|rate.?limit|too many requests|internal error|service unavailable|temporarily unavailable|try again)\b/i.test(message)
     );
     const isRejected = error instanceof RpcError && !isTransient;
-    store.setTxStatus(tx.hash, 'unknown', message.slice(0, 200));
+    store.markSendOutcome(tx.hash, 'unknown', message.slice(0, 200));
     return { accepted: false, error: message.slice(0, 200), rejected: isRejected, unknown: !isRejected, bundleHash: null, builderResults: [] };
   }
 }

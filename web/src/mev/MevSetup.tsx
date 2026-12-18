@@ -26,28 +26,26 @@ function useRemoveWallet(setup: MevSetupView, write: Write, onChanged: Changed, 
   const dialog = useDialogGuard();
   const setupRef = useRef(setup);
   setupRef.current = setup;
-  const writeBusyRef = useRef(write.busy);
-  writeBusyRef.current = write.busy;
   const blockedRef = useRef(blocked);
   blockedRef.current = blocked;
   return async () => {
     const current = setupRef.current;
-    if (!current.operator || current.remote || writeBusyRef.current !== null || blockedRef.current) return;
+    if (!current.operator || current.remote || write.busyRef.current !== null || blockedRef.current) return;
     if (!await dialog.confirm(resetConfirmText(current), { title: '移除热钱包', confirmLabel: '确认移除', tone: 'danger' })) return;
     const latest = setupRef.current;
-    if (!dialog.isAlive() || writeBusyRef.current !== null || blockedRef.current || latest.operator !== current.operator || !latest.operator) return;
+    if (!dialog.isAlive() || write.busyRef.current !== null || blockedRef.current || latest.operator !== current.operator || !latest.operator) return;
     void write.run('reset', () => api(`${MEV_BASE}/setup/reset`, { body: { confirm: latest.operator } }), () => { void onChanged(); return '热钱包已移除，私钥已从服务器删除'; });
   };
 }
 
 /** 还没有引擎可用时整页显示它：本地录入 / 远端节点等待连接 → 转入 gas → 部署 → 等待上链。 */
-export function SetupPanel({ setup, write, onChanged }: { setup: MevSetupView; write: Write; onChanged: Changed }) {
+export function SetupPanel({ setup, write, refreshFailed = false, onChanged }: { setup: MevSetupView; write: Write; refreshFailed?: boolean; onChanged: Changed }) {
   const dialog = useDialogGuard();
   const setupRef = useRef(setup);
   setupRef.current = setup;
-  const writeBusyRef = useRef(write.busy);
-  writeBusyRef.current = write.busy;
-  const removeWallet = useRemoveWallet(setup, write, onChanged);
+  const refreshFailedRef = useRef(refreshFailed);
+  refreshFailedRef.current = refreshFailed;
+  const removeWallet = useRemoveWallet(setup, write, onChanged, refreshFailed);
 
   if (setup.stage === 'none' && setup.remote) {
     return <>
@@ -66,18 +64,18 @@ export function SetupPanel({ setup, write, onChanged }: { setup: MevSetupView; w
     </>;
   }
 
-  if (setup.stage === 'none') return <SetupForm_ setup={setup} write={write} onChanged={onChanged} />;
+  if (setup.stage === 'none') return <SetupForm_ setup={setup} write={write} refreshFailed={refreshFailed} onChanged={onChanged} />;
   if (setup.stage === 'ready') return <section className="panel" aria-label="启用">
     <div className="panel-heading"><h2>正在启动</h2><span className="muted">热钱包 {setup.operator ? shortAddress(setup.operator) : '—'}</span></div>
     {setup.error ? <Callout tone="error">模块没有启动：{setup.error}</Callout> : <p className="vl-note">以太坊主网执行合约已就绪，引擎正在启动，几秒后自动显示。</p>}
   </section>;
 
-  const blocker = deployBlocker(setup), deploy = setup.deploy, retry = !!deploy && setup.checkedAt - deploy.at >= REDEPLOY_AFTER_MS;
+  const blocker = refreshFailed ? '主平台状态刷新失败或网络离线，等待恢复后再操作' : deployBlocker(setup), deploy = setup.deploy, retry = !!deploy && setup.checkedAt - deploy.at >= REDEPLOY_AFTER_MS;
   const send = async () => {
-    if (!setup.operator || writeBusyRef.current !== null || blocker !== null) return;
+    if (!setup.operator || write.busyRef.current !== null || refreshFailedRef.current || blocker !== null) return;
     if (!await dialog.confirm(deployConfirmText(setup), { title: '部署执行合约', confirmLabel: '确认部署', tone: 'danger' })) return;
     const latest = setupRef.current;
-    if (!dialog.isAlive() || writeBusyRef.current !== null || !latest.operator || latest.operator !== setup.operator || latest.owner !== setup.owner || (latest.deploy?.hash ?? null) !== (setup.deploy?.hash ?? null) || latest.stage === 'none' || latest.stage === 'ready' || deployBlocker(latest) !== null) return;
+    if (!dialog.isAlive() || write.busyRef.current !== null || refreshFailedRef.current || !latest.operator || latest.operator !== setup.operator || latest.owner !== setup.owner || (latest.deploy?.hash ?? null) !== (setup.deploy?.hash ?? null) || latest.stage === 'none' || latest.stage === 'ready' || deployBlocker(latest) !== null) return;
     void write.run('deploy', () => submitDomainTrade('mev', 'deploy', requestId =>
       api<{ setup: MevSetupView }>(tradeRequestWritePath(`${MEV_BASE}/setup/deploy`), { body: { confirm: latest.operator, requestId }, timeoutMs: 45_000 }), {
       accepts: answer => {
@@ -108,19 +106,20 @@ export function SetupPanel({ setup, write, onChanged }: { setup: MevSetupView; w
         : <p className="vl-note">向上面的热钱包地址转入 0.05–0.2 ETH（以太坊主网，用于部署与后续 gas）。余额到账后点「部署执行合约」：由热钱包发一笔部署交易。合约的 owner 是你填的收款地址，不可更改；热钱包只能调用套利，不能提走利润。</p>}
       <div className="vl-actions">
         {!deploy || retry ? <button type="button" className="button" disabled={write.busy !== null || blocker !== null} title={blocker ?? undefined} onClick={() => void send()}>{write.busy === 'deploy' ? <Spin /> : <Rocket size={14} aria-hidden="true" />}{deploy ? '加价重发部署交易' : '部署执行合约'}</button> : null}
-        {!setup.remote ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void removeWallet()}><Trash2 size={14} aria-hidden="true" />移除热钱包，重新录入</button> : null}
+        {!setup.remote ? <button type="button" className="button secondary" disabled={write.busy !== null || refreshFailed} onClick={() => void removeWallet()}><Trash2 size={14} aria-hidden="true" />移除热钱包，重新录入</button> : null}
       </div>
-      {!setup.remote ? <NodeChange write={write} onChanged={onChanged} disabled={false} /> : null}
-      {!deploy && blocker ? <p className="vl-note">暂不能部署：{blocker}</p> : null}
+      {!setup.remote ? <NodeChange write={write} onChanged={onChanged} disabled={refreshFailed} /> : null}
+      {(!deploy || refreshFailed) && blocker ? <p className="vl-note">暂不能部署：{blocker}</p> : null}
     </section>
   </>;
 }
 
-function SetupForm_({ setup, write, onChanged }: { setup: MevSetupView; write: Write; onChanged: Changed }) {
+function SetupForm_({ setup, write, refreshFailed = false, onChanged }: { setup: MevSetupView; write: Write; refreshFailed?: boolean; onChanged: Changed }) {
   const [form, setForm] = useState<SetupForm>(EMPTY);
   const [problem, setProblem] = useState<string | null>(null);
   const set = (key: keyof SetupForm) => (event: { target: { value: string } }) => setForm(current => ({ ...current, [key]: event.target.value }));
   const submit = () => {
+    if (refreshFailed) return;
     const request = setupRequest(form);
     if (!request.ok) { setProblem(request.message); return; }
     setProblem(null);
@@ -148,7 +147,7 @@ function SetupForm_({ setup, write, onChanged }: { setup: MevSetupView; write: W
       </div>
       <div className="vl-actions">
         {problem ? <Callout tone="error">{problem}</Callout> : null}
-        <button type="button" className="button" disabled={write.busy !== null} onClick={submit}>{write.busy === 'setup' ? <Spin /> : <KeyRound size={14} aria-hidden="true" />}保存热钱包</button>
+        <button type="button" className="button" disabled={write.busy !== null || refreshFailed} onClick={submit}>{write.busy === 'setup' ? <Spin /> : <KeyRound size={14} aria-hidden="true" />}保存热钱包</button>
       </div>
       <p className="vl-note">这把私钥泄露或程序出错的最大损失是热钱包里的 gas 余额：本金来自 Morpho / Balancer / 池子闪电贷，利润不经过热钱包。保存后模块处于观察模式，实盘要在本页另行确认开始。</p>
     </section>
@@ -159,6 +158,7 @@ function SetupForm_({ setup, write, onChanged }: { setup: MevSetupView; write: W
 function NodeChange({ write, onChanged, disabled, children }: { write: Write; onChanged: Changed; disabled: boolean; children?: React.ReactNode }) {
   const [rpcUrl, setRpcUrl] = useState('');
   const save = () => {
+    if (disabled) return;
     void write.run('rpc', () => api(`${MEV_BASE}/setup/rpc`, { body: { rpcUrl: rpcUrl.trim() || null } }), () => { setRpcUrl(''); void onChanged(); return rpcUrl.trim() ? '节点已更换' : '已改回默认公共主网节点'; });
   };
   return <>
@@ -172,8 +172,9 @@ function NodeChange({ write, onChanged, disabled, children }: { write: Write; on
 }
 
 /** 设置页签里的卡片：看地址、换节点、移除热钱包。远端模式与配置文件托管时只读。 */
-export function WalletCard({ setup, live, write, onChanged }: { setup: MevSetupView; live: boolean; write: Write; onChanged: Changed }) {
-  const removeWallet = useRemoveWallet(setup, write, onChanged, live);
+export function WalletCard({ setup, live, write, refreshFailed = false, onChanged }: { setup: MevSetupView; live: boolean; write: Write; refreshFailed?: boolean; onChanged: Changed }) {
+  const blocked = live || refreshFailed;
+  const removeWallet = useRemoveWallet(setup, write, onChanged, blocked);
   const badgeText = setup.remote ? '远端以太坊节点 Worker 托管（主平台零私钥）' : setup.managed ? '由服务器上的配置文件管理' : '在本页录入';
   return <section className="panel" aria-label="热钱包与节点">
     <div className="panel-heading"><h2>热钱包与节点</h2><span className="muted">{badgeText}</span></div>
@@ -188,10 +189,10 @@ export function WalletCard({ setup, live, write, onChanged }: { setup: MevSetupV
       : setup.managed
         ? <p className="vl-note">这套热钱包、节点与合约地址来自 <code>install.sh --set-mev</code>，不能在页面修改；要切换远端节点或改用页面录入，先在服务器上执行 <code>sudo bash install.sh --unset-mev</code>。<a href={mevHref('deploy')}>查看独立节点 Worker 部署指南 →</a></p>
         : <>
-          <NodeChange write={write} onChanged={onChanged} disabled={live}>
-            <button type="button" className="button secondary" disabled={write.busy !== null || live} onClick={() => void removeWallet()}><Trash2 size={14} aria-hidden="true" />移除热钱包</button>
+          <NodeChange write={write} onChanged={onChanged} disabled={blocked}>
+            <button type="button" className="button secondary" disabled={write.busy !== null || blocked} onClick={() => void removeWallet()}><Trash2 size={14} aria-hidden="true" />移除热钱包</button>
           </NodeChange>
-          <p className="vl-note">{live ? '实盘进行中不能更换节点或移除热钱包，先停止实盘。' : '更换节点会让引擎重新启动（回到观察模式）。移除热钱包会从服务器删除私钥；链上的执行合约与钱包余额不受影响，服务器会记下合约地址（不含私钥），重新录入同一把私钥与收款地址时沿用它，不再部署。'} <a href={mevHref('deploy')}>查看迁移至独立 Reth 节点部署指南 →</a></p>
+          <p className="vl-note">{live ? '实盘进行中不能更换节点或移除热钱包，先停止实盘。' : refreshFailed ? '主平台状态刷新失败或网络离线，等待恢复后再更换节点或移除热钱包。' : '更换节点会让引擎重新启动（回到观察模式）。移除热钱包会从服务器删除私钥；链上的执行合约与钱包余额不受影响，服务器会记下合约地址（不含私钥），重新录入同一把私钥与收款地址时沿用它，不再部署。'} <a href={mevHref('deploy')}>查看迁移至独立 Reth 节点部署指南 →</a></p>
         </>}
   </section>;
 }

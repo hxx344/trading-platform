@@ -110,8 +110,13 @@ export function withChainArbLedger(market: Market, ledger?: OkxDirectorySource, 
         view.dex.swapGasUsdt = null;
         if (unprofitable) view.screenedUnprofitable = true;
         if (view.deposit === true) view.deposit = null;
-        const blocked = (leg: ChainArbView['spot']) => 'error' in leg && !leg.error.includes('转账模拟未确认') ? leg : { error: noRecipient };
-        view.spot = blocked(view.spot); view.perp = blocked(view.perp);
+        const blocked = (leg: ChainArbView['spot'], source: typeof book.spot): ChainArbView['spot'] => {
+          if ('error' in leg && !leg.error.includes('转账模拟未确认')) return leg;
+          if ('error' in source) return source;
+          return { error: noRecipient, ...('error' in leg && leg.rateLimited ? { rateLimited: true as const } : {}) };
+        };
+        view.spot = blocked(view.spot, book.spot);
+        view.perp = blocked(view.perp, 'error' in book.perp ? book.perp : book.spot);
         return view;
       }
       view.dex.execution.depositVenue = venue;

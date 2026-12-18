@@ -6,9 +6,9 @@ import {
   BOOLEAN_SETTING_FIELDS, DEFAULT_ETH_BUILDERS, MEV_TABS, OPTIONAL_ETH_BUILDERS, SETTING_FIELDS, SETTING_GROUPS,
   TX_STATUS_LABELS, age, bps, compactUsd, commitSettingsSave, editSettingsSync, eth, explorerAddress, explorerTx,
   feePercent, hasBuilderEndpoint, initSettingsSync, mevHref, outcomeTone, receiveServerSettings, revertSettingsSync,
-  settingsChanged, settingsForm, settingsRequest, shortAddress, startBlocker, startConfirmText, toggleBuilderEndpoint,
-  tokenAmount, txTone, usd, REDEPLOY_AFTER_MS, deployBlocker, deployConfirmText, insecurePage, resetConfirmText,
-  setupRequest,
+  settingsChanged, settingsForm, settingsRequest, shortAddress, startBlocker, startConfirmText, startSnapshotUnchanged,
+  summarizeTodayProfits, toggleBuilderEndpoint, tokenAmount, txTone, usd, REDEPLOY_AFTER_MS, deployBlocker,
+  deployConfirmText, insecurePage, resetConfirmText, setupRequest,
 } from '../src/mev/mev-form.ts';
 import { REDEPLOY_AFTER_MS as SERVER_REDEPLOY_AFTER_MS } from '../../src/mev/setup.ts';
 import {
@@ -249,4 +249,67 @@ test('部署指南命令生成器：IPC 与外部 RPC 模式、私网/公网协�
   assert.match(ops.forkCheck, /mev-fork-check\.ts --rpc https:\/\/eth-mainnet\.example\.com\/v2\/key/);
   assert.match(ops.unbindAndUninstall, /--unset-mev/);
   assert.match(ops.unbindAndUninstall, /--uninstall/);
+});
+
+test('P1-17 startSnapshotUnchanged 全字段比对：任一风控、钱包、远端 Worker 实例或故障变化均判定变更', () => {
+  const base = view({ chainId: 1 });
+  assert.equal(startSnapshotUnchanged(base, view({ chainId: 1, head: { number: 22_000_005, ageSec: 1, baseFeeGwei: 3 }, wallet: { eth: 0.25, nonce: 4 } })), true, '仅区块头或钱包余额刷新不应误判变更');
+  const settingMutations = [
+    { maxNotionalUsd: base.settings.maxNotionalUsd + 100 },
+    { minWalletEth: base.settings.minWalletEth + 0.01 },
+    { maxGasLimit: base.settings.maxGasLimit + 10_000 },
+    { minProfitRatio: base.settings.minProfitRatio + 0.01 },
+    { bundleBlockSpan: base.settings.bundleBlockSpan === 1 ? 2 : 1 },
+    { builderEndpoints: [...base.settings.builderEndpoints, OPTIONAL_ETH_BUILDERS[0].url] },
+    { mevShareEnabled: !base.settings.mevShareEnabled },
+    { mempoolBackrunEnabled: !base.settings.mempoolBackrunEnabled },
+    { longTailDiscoveryEnabled: !base.settings.longTailDiscoveryEnabled },
+  ];
+  for (const patch of settingMutations) {
+    assert.equal(startSnapshotUnchanged(base, view({ chainId: 1, settings: { ...base.settings, ...patch } })), false, JSON.stringify(patch));
+  }
+  assert.equal(startSnapshotUnchanged(base, view({ chainId: 1, operator: OWNER })), false, '热钱包变更必须拦截');
+  assert.equal(startSnapshotUnchanged(base, view({ chainId: 1, executor: OWNER })), false, '执行合约变更必须拦截');
+  assert.equal(startSnapshotUnchanged(base, view({ chainId: 1, owner: OPERATOR })), false, '收款地址变更必须拦截');
+  assert.equal(startSnapshotUnchanged(base, view({ chainId: 1, fault: '新故障' })), false);
+  assert.equal(startSnapshotUnchanged(base, view({ chainId: 1, haltReason: '新停机原因' })), false);
+  assert.equal(startSnapshotUnchanged(base, view({ chainId: 1, worker: { ...base.worker, mode: 'remote' } })), false);
+  assert.equal(startSnapshotUnchanged(base, view({ chainId: 1, worker: { ...base.worker, workerId: 'node-2' } })), false);
+  assert.equal(startSnapshotUnchanged(base, view({ chainId: 1, worker: { ...base.worker, urlHost: '100.64.0.9' } })), false);
+  assert.equal(startSnapshotUnchanged(base, view({ chainId: 1, worker: { ...base.worker, instanceId: 'inst-2' } })), false);
+});
+
+test('P1-18 summarizeTodayProfits 区分空利润、全缺价（显 — 非 $0.00）与部分缺价明确标注', () => {
+  assert.deepEqual(summarizeTodayProfits([]), {
+    totalUsd: null, value: '—', tone: '', missingSymbols: [], missingNote: null,
+  });
+
+  const allMissing = summarizeTodayProfits([
+    { token: '0x1', symbol: 'AAA', amount: '10', usd: null },
+    { token: '0x2', symbol: 'BBB', amount: '5', usd: null },
+  ]);
+  assert.equal(allMissing.totalUsd, null);
+  assert.equal(allMissing.value, '—', '全部缺价严禁显示 $0.00');
+  assert.equal(allMissing.tone, '');
+  assert.deepEqual(allMissing.missingSymbols, ['AAA', 'BBB']);
+  assert.match(allMissing.missingNote ?? '', /缺价.*AAA.*BBB/);
+
+  const partial = summarizeTodayProfits([
+    { token: '0x1', symbol: 'WETH', amount: '0.01', usd: 34.5 },
+    { token: '0x2', symbol: 'NEW', amount: '12', usd: null },
+  ]);
+  assert.equal(partial.totalUsd, 34.5);
+  assert.equal(partial.value, '$34.50（部分）');
+  assert.equal(partial.tone, 'up');
+  assert.deepEqual(partial.missingSymbols, ['NEW']);
+  assert.match(partial.missingNote ?? '', /部分资产缺价未计入.*NEW/);
+
+  const full = summarizeTodayProfits([
+    { token: '0x1', symbol: 'WETH', amount: '0.01', usd: 34.5 },
+    { token: '0x2', symbol: 'USDC', amount: '10', usd: 10 },
+  ]);
+  assert.equal(full.totalUsd, 44.5);
+  assert.equal(full.value, '$44.50');
+  assert.equal(full.tone, 'up');
+  assert.equal(full.missingNote, null);
 });

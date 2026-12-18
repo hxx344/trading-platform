@@ -17,12 +17,13 @@ import {
 } from 'node:fs';
 import { join, sep } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { decodeRecordingBuffer, extractWatermarks, legMapKey } from './format.ts';
+import { decodeRecordingBuffer, extractWatermarks, legMapKey, streamTypeOf } from './format.ts';
 import {
   REPLAY_FORMAT_VERSION,
   type ReplayEvent,
   type ReplayLegWatermark,
   type ReplayMeta,
+  type ReplayStreamType,
 } from './types.ts';
 
 export const RECORDING_FILENAME_RE = /^[A-Za-z0-9._-]{1,100}\.jsonl(?:\.gz)?$/;
@@ -192,33 +193,40 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
     try {
       const key = legMapKey(input.venue, input.symbol);
       const prev = watermarks.get(key);
-      // L214: reject regression in sourceTs after restart or within active stream.
-      if (prev && input.type !== 'gap' && input.sourceTs < prev.lastSourceTs) {
+      const stream = streamTypeOf(input.type);
+      // L214: enforce per-stream monotonic sourceTs so mark/funding ticks never drop quote/depth frames.
+      const prevStreamTs = stream !== null ? prev?.streamSourceTs?.[stream] : undefined;
+      if (prevStreamTs !== undefined && input.sourceTs < prevStreamTs) {
         droppedEvents++;
         droppedOutOfOrder++;
         return false;
       }
 
-      let seq = input.seq !== undefined && Number.isSafeInteger(input.seq) && input.seq > 0
-        ? input.seq
-        : (prev ? prev.lastSeq + 1 : 1);
-      if (prev && seq <= prev.lastSeq) {
-        if (input.seq !== undefined) {
-          droppedEvents++;
-          droppedOutOfOrder++;
-          return false;
-        }
-        seq = prev.lastSeq + 1;
+      // L214: separate upstream external seq (per streamType) from internal recorded seq so restart_resume gaps and multi-stream feeds never swallow frames.
+      const hasExternalSeq = input.seq !== undefined && Number.isSafeInteger(input.seq) && input.seq > 0;
+      const externalSeq = hasExternalSeq ? input.seq! : undefined;
+      const prevLastSeq = prev?.lastSeq ?? 0;
+      const prevExternalSeq = stream !== null
+        ? prev?.streamExternalSeq?.[stream]
+        : prev?.lastExternalSeq;
+      if (externalSeq !== undefined && prevExternalSeq !== undefined && externalSeq <= prevExternalSeq) {
+        droppedEvents++;
+        droppedOutOfOrder++;
+        return false;
       }
 
       // L214: keep per-leg recvTs monotonic across wall-clock rollbacks and emit a restart gap before the first resumed event.
       const pendingLines: string[] = [];
-      let nextSeq = seq;
       const shouldEmitResumeGap = resumedLegs.has(key) && input.type !== 'gap';
-      const effectiveRecvTs = Math.max(prev?.lastRecvTs ?? 0, input.recvTs);
+      let effectiveRecvTs = Math.max(prev?.lastRecvTs ?? 0, input.recvTs);
+      if (shouldEmitResumeGap && prev && effectiveRecvTs === prev.lastRecvTs && input.sourceTs < prev.lastSourceTs) {
+        effectiveRecvTs = prev.lastRecvTs + 1;
+      }
+      let minNextRecordedSeq = prevLastSeq + 1;
       if (shouldEmitResumeGap) {
-        const gapSeq = prev ? prev.lastSeq + 1 : 1;
-        const gapTs = Math.max(prev?.lastSourceTs ?? 0, Math.min(input.sourceTs, now()));
+        const gapSeq = prevLastSeq + 1;
+        const clampedNow = Math.max(0, Math.min(input.sourceTs, now()));
+        const gapTs = prevStreamTs !== undefined ? Math.max(prevStreamTs, clampedNow) : clampedNow;
         const gapEvent: ReplayEvent = {
           type: 'gap',
           venue: input.venue,
@@ -229,10 +237,19 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
           reason: 'restart_resume',
         };
         pendingLines.push(JSON.stringify(gapEvent));
-        nextSeq = Math.max(seq, gapSeq + 1);
+        minNextRecordedSeq = gapSeq + 1;
       }
 
-      const fullEvent: ReplayEvent = { ...input, recvTs: effectiveRecvTs, seq: nextSeq } as ReplayEvent;
+      const nextSeq = externalSeq !== undefined
+        ? Math.max(externalSeq, minNextRecordedSeq)
+        : minNextRecordedSeq;
+
+      const fullEvent: ReplayEvent = {
+        ...input,
+        recvTs: effectiveRecvTs,
+        seq: nextSeq,
+        ...(externalSeq !== undefined && nextSeq !== externalSeq ? { externalSeq } : {}),
+      } as ReplayEvent;
       pendingLines.push(JSON.stringify(fullEvent));
 
       // Quick O(1) uncompressed budget pre-check before growing buffer.
@@ -254,10 +271,27 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
         resumedLegs.delete(key);
       }
       plainBytes = estimatedPlainBytes;
+      const nextStreamSourceTs: Partial<Record<ReplayStreamType, number>> = { ...(prev?.streamSourceTs ?? {}) };
+      const nextStreamLastSeq: Partial<Record<ReplayStreamType, number>> = { ...(prev?.streamLastSeq ?? {}) };
+      const nextStreamExternalSeq: Partial<Record<ReplayStreamType, number>> = { ...(prev?.streamExternalSeq ?? {}) };
+      if (stream !== null) {
+        nextStreamSourceTs[stream] = Math.max(nextStreamSourceTs[stream] ?? 0, fullEvent.sourceTs);
+        nextStreamLastSeq[stream] = Math.max(nextStreamLastSeq[stream] ?? 0, fullEvent.seq);
+        if (externalSeq !== undefined) {
+          nextStreamExternalSeq[stream] = externalSeq;
+        }
+      }
+      const nextExternalSeq = externalSeq !== undefined
+        ? Math.max(prev?.lastExternalSeq ?? 0, externalSeq)
+        : prev?.lastExternalSeq;
       watermarks.set(key, {
         lastSourceTs: Math.max(prev?.lastSourceTs ?? 0, fullEvent.sourceTs),
         lastRecvTs: Math.max(prev?.lastRecvTs ?? 0, fullEvent.recvTs),
         lastSeq: fullEvent.seq,
+        streamSourceTs: nextStreamSourceTs,
+        streamLastSeq: nextStreamLastSeq,
+        streamExternalSeq: nextStreamExternalSeq,
+        ...(nextExternalSeq !== undefined ? { lastExternalSeq: nextExternalSeq } : {}),
       });
       writtenEvents++;
       dirty = true;

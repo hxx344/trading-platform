@@ -13,11 +13,13 @@ import { tokenPricesUsd } from '../src/mev/cycles.ts';
 import { DEADLINE_BLOCKS, FEE_FLOOR_WINDOW_MS, MAX_HEAD_LAG_SEC, MevError, REVERIFY_MS, RPC_DOWN_HALT_MS, createMevEngine } from '../src/mev/engine.ts';
 import { createFakeChain, type FakeExecute, type FakePool } from '../src/mev/fake-chain.ts';
 import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/mev/risk.ts';
-import { createRpc, RpcError } from '../src/mev/rpc.ts';
-import { EXPIRE_GRACE_BLOCKS, MISSING_LIMIT, RECEIPT_RECHECK_MS, settleOpen } from '../src/mev/sender.ts';
+import { createRpc, RpcError, type FetchLike } from '../src/mev/rpc.ts';
+import { EXPIRE_GRACE_BLOCKS, MISSING_LIMIT, RECEIPT_RECHECK_MS, sendRecorded, settleOpen } from '../src/mev/sender.ts';
 import { MEV_FILE, openMevStore } from '../src/mev/store.ts';
-import { BATCH_CHUNKS, MAX_TOKENS, MULTICALL_CHUNK, multicall } from '../src/mev/pools.ts';
+import { BATCH_CHUNKS, MAX_TOKENS, MULTICALL_CHUNK, multicall, readPoolSnapshot, type Pool } from '../src/mev/pools.ts';
 import { callData, selector } from '../src/mev/codec.ts';
+import { POOL_CREATED_TOPICS } from '../src/mev/discovery.ts';
+import type { WebSocketLike } from '../src/eth/node-stream.ts';
 
 const KEY = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318';
 const OPERATOR = addressOf(KEY), EXECUTOR = '0x00000000000000000000000000000000004d4556', OWNER = '0x000000000000000000000000000000000000b0b0';
@@ -341,7 +343,7 @@ test('升级时同 nonce 已有 16 条过期替换，观察模式仍推进更早
   for (let i = 1; i <= 16; i++) {
     const hash = '0x' + i.toString(16).padStart(64, '0');
     s.store.recordTx({ ...first, hash, nonce: 1, deadlineBlock: 900 });
-    s.store.setTxStatus(hash, 'expired');
+    s.store.expireTx(hash);
   }
   await s.step();
   assert.equal(s.store.hasLegacyReceipts(), false);
@@ -683,7 +685,7 @@ test('替换费用按 nonce 取最大值；另一个 nonce 单独预留，实际
     const hash = '0x' + '01'.repeat(32);
     s.store.recordTx({ hash, raw: '0x', nonce, deadlineBlock: 900, createdAt: Date.UTC(2026, 10, 25, 9), maxFeePerGas: 1n,
       maxPriorityFeePerGas: 1n, worstCostWei: old, start: WETH, expectedProfit: 1n, path: '', opportunityId: null });
-    s.store.setTxStatus(hash, 'expired');
+    s.store.expireTx(hash);
     await s.step();
     assert.equal(sends(s.chain), nonce === 0 && !walletShort ? 1 : 0);
   }
@@ -873,7 +875,7 @@ test('MEV 恢复矩阵：underpriced 跨重启分别取同 nonce 历史两项最
   for (const [index, fee] of oldFees.entries()) {
     const hash = '0x' + String(index + 1).repeat(64);
     s.store.recordTx({ ...walletTx(KEY, 0, at), hash, maxFeePerGas: fee.cap, maxPriorityFeePerGas: fee.tip });
-    s.store.setTxStatus(hash, 'expired');
+    s.store.expireTx(hash);
   }
   await s.goLive();
   const request = s.rpc.request;
@@ -2546,7 +2548,7 @@ test('过期私有 Bundle 在 nonce 未被消费时不触发每块 eth_getTransa
       path: 'WETH -> USDC -> WETH',
       expectedProfit: 10n ** 15n,
     });
-    s.store.setTxStatus(`0x${(i + 100).toString(16).padStart(64, '0')}`, 'expired', 'missed auction');
+    s.store.expireTx(`0x${(i + 100).toString(16).padStart(64, '0')}`, 'missed auction');
   }
   const beforeCalls = s.chain.state.calls.filter(c => c === 'eth_getTransactionReceipt').length;
   await settleOpen(s.rpc, s.store, OPERATOR, nowMs);
@@ -2565,7 +2567,7 @@ test('同一 nonce 累积 20 笔过期 Bundle 且被外部交易占号最终确�
       maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n, worstCostWei: 10n ** 14n,
       opportunityId: null, start: WETH, path: 'WETH -> USDC -> WETH', expectedProfit: 10n ** 15n,
     });
-    s.store.setTxStatus(h, 'expired', 'missed auction');
+    s.store.expireTx(h, 'missed auction');
   }
   const externalHash = '0x' + 'ee'.repeat(32);
   s.chain.advance(1);
@@ -2599,7 +2601,7 @@ test('同一 nonce 累积 20 笔过期 Bundle 且最早被推迟的 1 笔实际�
       maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n, worstCostWei: 10n ** 14n,
       opportunityId: null, start: WETH, path: 'WETH -> USDC -> WETH', expectedProfit: 10n ** 15n,
     });
-    s.store.setTxStatus(h, 'expired', 'missed auction');
+    s.store.expireTx(h, 'missed auction');
   }
   // 最早那笔（在 deferredExpired 中）实际被 Builder 打包上链
   s.chain.advance(1);
@@ -2629,4 +2631,377 @@ test('tokenPricesUsd 仅从 V2/V3/V4 池推导美元参考价，不被倾斜的 
   const prices = tokenPricesUsd([v3Pool, curvePool], states, USDC, 6);
   const daiUsd = (prices.get(DAI) ?? 0) * 1e18;
   assert.ok(Math.abs(daiUsd - 1) < 1e-6, `期望 DAI=1 USD，实际 ${daiUsd}`);
+});
+
+test('P1-4 markSendOutcome 与 expireTx 条件守卫：慢 Builder/RPC 回调不得覆写已观察回执或已结清行', async t => {
+  const s = setup(t);
+  const nowMs = Date.UTC(2026, 11, 1);
+  const mkTx = (n: number) => ({
+    hash: `0x${(0x4100 + n).toString(16).padStart(64, '0')}`,
+    nonce: n,
+    raw: `0x02${n.toString(16).padStart(8, '0')}`,
+    createdAt: nowMs,
+    deadlineBlock: s.chain.state.block + 2,
+    submitMode: 'bundle' as const,
+    maxFeePerGas: 10n ** 9n,
+    maxPriorityFeePerGas: 0n,
+    worstCostWei: 10n ** 14n,
+    opportunityId: null,
+    start: WETH,
+    path: 'WETH -> USDC -> WETH',
+    expectedProfit: 10n ** 15n,
+  });
+
+  // 1) markSendOutcome 仅对 status='recorded' 且 block IS NULL 生效
+  const tx1 = mkTx(1);
+  s.store.recordTx(tx1);
+  assert.equal(s.store.markSendOutcome(tx1.hash, 'sent', null, '0x' + 'aa'.repeat(32)), true);
+  assert.equal(s.store.markSendOutcome(tx1.hash, 'unknown', 'late error'), false, '已离开 recorded 状态后 markSendOutcome 必须无操作');
+  assert.equal(s.store.recentTxs(5).find(x => x.hash === tx1.hash)?.status, 'sent');
+
+  // 2) observeReceipt (block IS NOT NULL) 后，markSendOutcome 与 expireTx 均不得覆盖
+  const tx2 = mkTx(2);
+  s.store.recordTx(tx2);
+  s.store.observeReceipt(tx2.hash, 100, '0x' + 'bb'.repeat(32), 'success', 500n, '等待最终确认');
+  assert.equal(s.store.markSendOutcome(tx2.hash, 'unknown', 'late timeout'), false);
+  assert.equal(s.store.expireTx(tx2.hash, 'expired'), false, '已有区块回执的行不得被 expireTx 改回 expired');
+  assert.equal(s.store.recentTxs(5).find(x => x.hash === tx2.hash)?.block, 100);
+
+  // 3) 终态 success/reverted/lost/replaced 行，markSendOutcome 与 expireTx 均返回 false 且不改动状态
+  const tx3 = mkTx(3);
+  s.store.recordTx(tx3);
+  s.store.settleTx(tx3.hash, 'success', nowMs, { block: 101, blockHash: '0x' + 'cc'.repeat(32), feeWei: 800n, profit: 9000n });
+  assert.equal(s.store.markSendOutcome(tx3.hash, 'unknown', 'late callback'), false);
+  assert.equal(s.store.expireTx(tx3.hash, 'late expire'), false);
+  assert.equal(s.store.recentTxs(5).find(x => x.hash === tx3.hash)?.status, 'success');
+
+  // 4) 端到端并发竞态：sendRecorded 慢 Builder 超时回调晚于 settleTx 返回，绝不覆写已结清行
+  const tx4 = mkTx(4);
+  s.store.recordTx(tx4);
+  const recorded4 = s.store.openTxs().find(x => x.hash === tx4.hash)!;
+  let releaseBuilder!: () => void;
+  let builderEntered!: () => void;
+  const entered = new Promise<void>(r => { builderEntered = r; });
+  const sendPromise = sendRecorded(s.rpc, s.store, recorded4, {
+    submitMode: 'bundle',
+    targetBlockNumber: s.chain.state.block + 1,
+    builderEndpoints: ['https://builder.example.invalid'],
+    identityPrivateKey: '0x' + '22'.repeat(32),
+    fetchImpl: async () => {
+      builderEntered();
+      await new Promise<void>(r => { releaseBuilder = r; });
+      throw new Error('slow builder timeout');
+    },
+  });
+  await entered;
+  s.store.settleTx(tx4.hash, 'success', nowMs, { block: 105, blockHash: '0x' + 'dd'.repeat(32), feeWei: 900n, profit: 7000n });
+  releaseBuilder();
+  await sendPromise;
+  const row4 = s.store.recentTxs(10).find(x => x.hash === tx4.hash)!;
+  assert.equal(row4.status, 'success', '慢 Builder 回调绝不能覆写已结清行');
+  assert.equal(row4.block, 105);
+  assert.equal(s.store.openTxs().some(x => x.hash === tx4.hash), false);
+});
+
+test('P1-5 非归档节点防死锁：轮转探测 deferredExpired 找回旧块胜出单 + 近期窗口与向下指数回退定位外部占号', async t => {
+  const wrapNonArchiveRpc = (baseFetch: FetchLike, getHead: () => number, stateWindow: number, seenCountHeights: number[]) => createRpc({
+    url: 'https://non-archive.invalid',
+    fetchImpl: async (url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}'));
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      const checkPruned = (req: { id: number; method: string; params?: unknown[] }) => {
+        if (req.method !== 'eth_getTransactionCount') return null;
+        const tag = req.params?.[1];
+        if (typeof tag !== 'string' || !tag.startsWith('0x')) return null;
+        const h = Number(BigInt(tag));
+        seenCountHeights.push(h);
+        if (h < getHead() - stateWindow) {
+          return { jsonrpc: '2.0', id: req.id, error: { code: -32000, message: `missing trie node at block ${h}` } };
+        }
+        return null;
+      };
+      if (!Array.isArray(parsed)) {
+        const err = checkPruned(parsed);
+        if (err) return Response.json(err);
+        return baseFetch(url, init);
+      }
+      // 批请求中如有裁剪高度，逐条转发并替换错误
+      const baseRes = await baseFetch(url, init);
+      const replies = await baseRes.json() as Record<string, unknown>[];
+      const patched = items.map((req, idx) => checkPruned(req) ?? replies[idx]!);
+      return Response.json(patched);
+    },
+  });
+
+  // 场景 A：20 笔过期 Bundle 积压在 nonce 0，早期 deferredExpired 第 6 笔在 250 块前（远超非归档 128 块 state window）已上链，
+  // 通过慢轮询轮转探测与 eth_getTransactionByHash 线索 O(1) 定位，全组结清且不触发 activePerNonce 泄漏。
+  {
+    const s = setup(t);
+    const baseAt = Date.UTC(2026, 11, 1);
+    const winnerHash = `0x${(0x5100 + 6).toString(16).padStart(64, '0')}`;
+    for (let i = 0; i < 20; i++) {
+      const h = `0x${(0x5100 + i).toString(16).padStart(64, '0')}`;
+      s.store.recordTx({
+        hash: h, nonce: 0, raw: `0x02${(i + 1).toString(16).padStart(8, '0')}`,
+        createdAt: baseAt + i, deadlineBlock: s.chain.state.block - 1, submitMode: 'bundle',
+        maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n, worstCostWei: 10n ** 14n,
+        opportunityId: null, start: WETH, path: 'WETH -> USDC -> WETH', expectedProfit: 10n ** 15n,
+      });
+      s.store.expireTx(h, 'missed auction');
+    }
+    s.chain.advance(1);
+    s.chain.mine(winnerHash, 'success', { profit: 3n * 10n ** 15n, bribeWei: 5n * 10n ** 14n });
+    s.chain.advance(250); // 超出 128 块非归档状态窗
+    const countHeights: number[] = [];
+    const nonArchiveRpc = wrapNonArchiveRpc(s.chain.fetchImpl, () => s.chain.state.block, 128, countHeights);
+    let clock = baseAt + 10_000;
+    for (let round = 0; round < MISSING_LIMIT + 10; round++) {
+      await settleOpen(nonArchiveRpc, s.store, OPERATOR, clock);
+      if (!s.store.openTxs().length) break;
+      clock += RECEIPT_RECHECK_MS + 1_000;
+    }
+    assert.equal(s.store.openTxs().length, 0, '非归档节点下早期 deferredExpired 胜出单必须经轮转探测结清');
+    assert.deepEqual(s.store.txTotals(), { success: 1, replaced: 19 });
+    assert.ok(!countHeights.includes(0), '严禁向非归档节点盲查 low=0');
+  }
+
+  // 场景 B：20 笔过期 Bundle 的旧 deadlineBlock 已被裁剪（>500 块前），外部交易在窄状态窗（32 块）内及精确裁剪边界上占号，
+  // finalizedOccupant 自 finalized.number 向下指数回退并在边界核查规范块，绝不死锁。
+  for (const ageBehindFinal of [10, 32]) {
+    const s = setup(t);
+    const baseAt = Date.UTC(2026, 11, 2);
+    for (let i = 0; i < 20; i++) {
+      const h = `0x${(0x5200 + ageBehindFinal * 100 + i).toString(16).padStart(64, '0')}`;
+      s.store.recordTx({
+        hash: h, nonce: 0, raw: `0x02${(i + 1).toString(16).padStart(8, '0')}`,
+        createdAt: baseAt + i, deadlineBlock: s.chain.state.block, submitMode: 'bundle',
+        maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n, worstCostWei: 10n ** 14n,
+        opportunityId: null, start: WETH, path: 'WETH -> USDC -> WETH', expectedProfit: 10n ** 15n,
+      });
+      s.store.expireTx(h, 'missed auction');
+    }
+    s.chain.advance(500); // 使旧 deadlineBlock 全部落入已裁剪历史区
+    const externalHash = `0x${(0xee00 + ageBehindFinal).toString(16).padStart(64, '0')}`;
+    s.chain.mine(externalHash, 'success');
+    // advance(ageBehindFinal + 1) 使 final.number = minedBlock + ageBehindFinal（fake-chain finalized = head - 1）
+    s.chain.advance(ageBehindFinal + 1);
+    const countHeights: number[] = [];
+    // stateWindow = 32（相对于 final.number 而言精确覆盖到 minedBlock）
+    const nonArchiveRpc = wrapNonArchiveRpc(s.chain.fetchImpl, () => s.chain.state.block - 1, 32, countHeights);
+    let clock = baseAt + 10_000;
+    let lastFault: string | null = null;
+    for (let round = 0; round < MISSING_LIMIT + 6; round++) {
+      const res = await settleOpen(nonArchiveRpc, s.store, OPERATOR, clock);
+      if (res.fault) lastFault = res.fault;
+      if (!s.store.openTxs().length) break;
+      clock += RECEIPT_RECHECK_MS + 1_000;
+    }
+    assert.equal(s.store.openTxs().length, 0, `窄状态窗（age=${ageBehindFinal}）外部占号须一次性结清全部 20 笔`);
+    assert.equal(s.store.txTotals().lost, 20);
+    assert.ok(lastFault && lastFault.includes(externalHash), `须记录外部占号故障（age=${ageBehindFinal}）`);
+    assert.ok(!countHeights.includes(0), `绝不能盲查 low=0（age=${ageBehindFinal}）`);
+  }
+});
+
+test('P1-6 Curve NG 池 balances 已读通时 get_dy 返 0n 或单池回滚按空池跳过不计 unread，畸形数据仍计 unread', async () => {
+  const DAI = '0x6b175474e89094c44da98b954eedeac495271d0f';
+  const healthyAddr = '0x00000000000000000000000000000000c0010001';
+  const dustAddr = '0x00000000000000000000000000000000c0010002';
+  const pausedAddr = '0x00000000000000000000000000000000c0010003';
+  const corruptAddr = '0x00000000000000000000000000000000c0010004';
+  const mkCurvePool = (address: string): Pool => ({
+    id: `curve:${address}`, address, factory: '0x0000000000000000000000000000000000000001',
+    kind: KIND_CURVE_STABLE, token0: DAI, token1: USDC, feePpm: 400, curveIndices: [0, 1],
+  });
+  const healthy = mkCurvePool(healthyAddr);
+  const dust = mkCurvePool(dustAddr);
+  const paused = mkCurvePool(pausedAddr);
+  const corrupt = mkCurvePool(corruptAddr);
+
+  const balancesSel = selector('balances(uint256)');
+  const getDySel = selector('get_dy(int128,int128,uint256)');
+  const rpc = createRpc({
+    url: 'https://fake-curve.invalid',
+    fetchImpl: async (_url, init) => {
+      const req = JSON.parse(String(init?.body ?? '{}'));
+      const items = Array.isArray(req) ? req : [req];
+      const handle = (call: { id: number; method: string; params: unknown[] }) => {
+        const tx = call.params[0] as { data: string };
+        const reader = new AbiReader('0x' + tx.data.slice(10));
+        const start = reader.index(0), count = reader.index(start), base = start + 32;
+        const results = Array.from({ length: count }, (_, idx) => {
+          const item = base + reader.index(base + idx * 32);
+          const target = reader.address(item);
+          const sub = reader.bytesAt(item + reader.index(item + 64));
+          const sel = sub.slice(0, 10);
+          if (sel === balancesSel) {
+            return [true, abiEncode(['uint'], [1_000_000n * 10n ** 6n])];
+          }
+          if (sel === getDySel) {
+            if (target === healthyAddr) return [true, abiEncode(['uint'], [100_000_000n])];
+            if (target === dustAddr) return [true, abiEncode(['uint'], [0n])];
+            if (target === pausedAddr) return [false, '0x'];
+            if (target === corruptAddr) return [true, '0x1234']; // success=true 但非 32 字节解码失败
+          }
+          return [false, '0x'];
+        });
+        return { jsonrpc: '2.0', id: call.id, result: abiEncode([{ array: { tuple: ['bool', 'bytes'] } }], [results]) };
+      };
+      return Response.json(Array.isArray(req) ? items.map(handle) : handle(items[0]!));
+    },
+  });
+
+  const clean = await readPoolSnapshot(rpc, [healthy, dust, paused], 'latest');
+  assert.equal(clean.unread, 0, '粉尘池 get_dy=0n 与暂停池 get_dy 回滚不得计入 unread 中止目录刷新');
+  assert.equal(clean.states.has(healthy.id), true);
+  assert.equal(clean.states.has(dust.id), false);
+  assert.equal(clean.states.has(paused.id), false);
+
+  const malformed = await readPoolSnapshot(rpc, [healthy, corrupt], 'latest');
+  assert.equal(malformed.unread, 1, 'get_dy success=true 但返回畸形字节流仍须计入 unread');
+  assert.equal(malformed.states.has(healthy.id), true);
+  assert.equal(malformed.states.has(corrupt.id), false);
+});
+
+test('P1-7 长尾发现 inspectCandidate 异步回调重核开关与白名单代次，已关停或已移出代币绝不写回 tokens/目录', async t => {
+  const v2Factory = FACTORIES.find(f => f.kind === KIND_V2)!;
+  const topicAddr = (addr: string) => '0x' + addr.slice(2).padStart(64, '0');
+  const CANDIDATE = '0x000000000000000000000000000000000000cafe';
+  const NEW_PAIR = '0x000000000000000000000000000000000000d777';
+
+  // 构造可触发自定义 logs 推送的假 WebSocket
+  type Listener = (ev: unknown) => void;
+  let activeWs: { pushLog: (log: Record<string, unknown>) => void } | null = null;
+  class FakeWs implements WebSocketLike {
+    readyState = 0;
+    private listeners = new Map<string, Set<Listener>>();
+    private logSubId: string | null = null;
+    constructor(_url: string) {
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.emit('open', {});
+      });
+      activeWs = {
+        pushLog: log => {
+          if (!this.logSubId) throw new Error('logs 尚未订阅');
+          this.emit('message', {
+            data: JSON.stringify({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: this.logSubId, result: log } }),
+          });
+        },
+      };
+    }
+    send(data: string): void {
+      const msg = JSON.parse(data) as { id: number; method: string; params?: unknown[] };
+      if (msg.method === 'eth_subscribe') {
+        const subId = `0xsub_${msg.id}`;
+        if (msg.params?.[0] === 'logs') this.logSubId = subId;
+        queueMicrotask(() => this.emit('message', { data: JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: subId }) }));
+      } else {
+        queueMicrotask(() => this.emit('message', { data: JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: true }) }));
+      }
+    }
+    close(): void { this.readyState = 3; this.emit('close', {}); }
+    addEventListener(type: string, fn: Listener): void {
+      let set = this.listeners.get(type);
+      if (!set) { set = new Set(); this.listeners.set(type, set); }
+      set.add(fn);
+    }
+    removeEventListener(type: string, fn: Listener): void { this.listeners.get(type)?.delete(fn); }
+    private emit(type: string, ev: unknown): void { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
+  }
+
+  for (const mode of ['disable-toggle', 'remove-token'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `tp-mev-p17-${mode}-`));
+    let clock = Date.UTC(2026, 11, 3, 12);
+    const now = () => clock;
+    const candidateTokens: TokenInfo[] = [...TOKENS, { address: CANDIDATE, symbol: 'CAFE', decimals: 18 }];
+    const basePools = makePools();
+    const [t0, t1] = WETH < CANDIDATE ? [WETH, CANDIDATE] : [CANDIDATE, WETH];
+    const refPool: FakePool = {
+      address: '0x00000000000000000000000000000000feed0099',
+      factory: uniswap, token0: t0, token1: t1, tier: 500n, fee: 500n,
+      price: t0 === WETH ? 3400 : 1 / 3400, depth: 1e22,
+    };
+    const chain = createFakeChain({
+      executor: EXECUTOR, owner: OWNER, operator: OPERATOR,
+      tokens: candidateTokens, pools: [...basePools, refPool], now, profit: () => 100n,
+    });
+    let releaseHoneypot!: () => void;
+    let honeypotEntered!: () => void;
+    const entered = new Promise<void>(r => { honeypotEntered = r; });
+    let holdHoneypot = false;
+
+    const gatedFetch: FetchLike = async (url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}'));
+      // inspectCandidate -> verifyPoolNotHoneypot 调用 eth_call 且带第 3 个参数 stateOverride
+      if (holdHoneypot && !Array.isArray(parsed) && parsed.method === 'eth_call' && Array.isArray(parsed.params) && parsed.params.length >= 3) {
+        holdHoneypot = false;
+        honeypotEntered();
+        await new Promise<void>(r => { releaseHoneypot = r; });
+      }
+      return chain.fetchImpl(url, init);
+    };
+
+    const store = openMevStore(join(dir, MEV_FILE));
+    for (const tok of candidateTokens) store.putToken(tok, now());
+    store.writeState('seeded', true, now());
+    store.writeState('seededTokens', [...DEFAULT_MIDDLE_TOKENS], now());
+    store.writeState('settings', { ...TEST_SETTINGS, longTailDiscoveryEnabled: true }, now());
+    const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: gatedFetch });
+    const engine = createMevEngine({
+      store, rpc, sendRpc: rpc, chainId: ETH_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey: KEY,
+      wsUrl: 'ws://127.0.0.1:8546', WebSocketImpl: FakeWs, now, pollMs: 60_000,
+    });
+    let loopStopped = false;
+    let wakeLoop: (() => void) | null = null;
+    const loopDone = engine.loop({
+      stopped: () => loopStopped,
+      pause: () => new Promise<void>(resolve => {
+        if (loopStopped) { resolve(); return; }
+        wakeLoop = resolve;
+      }),
+    });
+    t.after(async () => {
+      loopStopped = true;
+      wakeLoop?.();
+      await loopDone;
+      engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // 等 WS 完成 logs 订阅且引擎完成首轮 tick
+    for (let i = 0; i < 100 && (!engine.views.state().worker.logsSubscribed || !engine.views.state().head); i++) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+    assert.equal(engine.views.state().worker.logsSubscribed, true);
+
+    holdHoneypot = true;
+    activeWs!.pushLog({
+      address: v2Factory.address,
+      topics: [POOL_CREATED_TOPICS.v2PairCreated, topicAddr(WETH), topicAddr(CANDIDATE)],
+      data: abiEncode(['address', 'uint'], [NEW_PAIR, 1n]),
+      blockNumber: '0x' + chain.state.block.toString(16),
+      blockHash: '0x' + 'aa'.repeat(32),
+      transactionHash: '0x' + 'bb'.repeat(32),
+      logIndex: '0x0',
+      removed: false,
+    });
+    await entered;
+
+    // 在 inspectCandidate 飞行途中改变发现开关或移除白名单代币
+    if (mode === 'disable-toggle') {
+      engine.views.settings({ settings: { ...engine.views.state().settings, longTailDiscoveryEnabled: false } });
+    } else {
+      await engine.views.tokens({ action: 'remove', address: CANDIDATE });
+      assert.equal(store.tokens().some(tok => tok.address === CANDIDATE), false);
+    }
+
+    releaseHoneypot();
+    await new Promise(r => setTimeout(r, 30));
+
+    assert.equal(engine.views.state().worker.discovery.discoveredPools, 0, `${mode} 后竞态回调不得准入候选池`);
+    if (mode === 'remove-token') {
+      assert.equal(store.tokens().some(tok => tok.address === CANDIDATE), false, '已移出白名单的代币绝不能被回调写回 tokens 表');
+    }
+  }
 });

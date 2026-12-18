@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { Transaction } from 'ethers';
+import { ContractError } from '../src/contracts.ts';
 import { USDC, WETH } from '../src/mev/chain.ts';
 import { addressOf } from '../src/mev/codec.ts';
 import { deploymentData } from '../src/mev/deploy-data.ts';
@@ -715,4 +716,44 @@ test('钱包文件损坏：模块回到未录入并说明原因，重新录入�
   assert.deepEqual(readWallet(dir), { privateKey: KEY, owner: OWNER });
   assert.equal(JSON.parse(readFileSync(file(), 'utf8')).owner, OWNER);
   mev.shutdown();
+});
+
+test('P1-8 无 requestId 停止实盘仍校验并透传 liveSession，旧会话号返回 stale 且不误停新实盘', async t => {
+  const executor = contractAddress(OPERATOR, 0);
+  const f = setup(t, { config: { executor, owner: OWNER }, secrets: { rpcUrl: SECRET_RPC, privateKey: KEY } });
+  f.chain.state.deployed = true;
+  f.start();
+  await f.until(view => view.mode === 'observe' && view.head !== null && view.wallet !== null, '引擎就绪');
+
+  // 开启实盘会话 S1 -> 停止 -> 开启实盘会话 S2
+  await f.views().start({ confirm: OPERATOR });
+  assert.equal(f.state().mode, 'live');
+  const session1 = f.state().liveSession!;
+  assert.ok(session1);
+  await f.views().stop({ liveSession: session1 });
+  assert.equal(f.state().mode, 'observe');
+
+  await f.views().start({ confirm: OPERATOR, haltReason: f.state().haltReason });
+  assert.equal(f.state().mode, 'live');
+  const session2 = f.state().liveSession!;
+  assert.notEqual(session2, session1);
+
+  // 不带 requestId 传旧会话 S1：必须返回 409 stale，且 S2 继续处于 live
+  assert.equal(await code(() => f.views().stop({ liveSession: session1 })), 'stale');
+  assert.equal(f.state().mode, 'live');
+  assert.equal(f.state().liveSession, session2);
+
+  // 非法格式 liveSession 返回 400 ContractError，不误停
+  let badErr: unknown = null;
+  try { await f.views().stop({ liveSession: 'not-a-uuid' }); } catch (err) { badErr = err; }
+  assert.ok(badErr instanceof ContractError && badErr.status === 400, `非法 liveSession 须抛 400 ContractError，实得 ${String(badErr)}`);
+  assert.equal(f.state().mode, 'live');
+
+  // 传入当前会话 S2 正常停止；省略 liveSession 仍作为紧急停止无条件生效
+  await f.views().stop({ liveSession: session2 });
+  assert.equal(f.state().mode, 'observe');
+  await f.views().start({ confirm: OPERATOR, haltReason: f.state().haltReason });
+  assert.equal(f.state().mode, 'live');
+  await f.views().stop({});
+  assert.equal(f.state().mode, 'observe');
 });

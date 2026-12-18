@@ -640,3 +640,73 @@ test('Worker 未配 executor 不落盘私钥，远端 URL 拒绝路径前缀，�
     (err: unknown) => err instanceof MevWorkerOutcomeUnknown && err.requestId === reqId,
   );
 });
+
+test('P1-8 Worker 写接口带 requestId 强制校验非空 subject；无 requestId 传旧 liveSession 返回 409 stale', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-mev-worker-p18-'));
+  let clock = Date.UTC(2026, 11, 1, 12);
+  const now = () => clock;
+  const chain = createFakeChain({
+    executor: EXECUTOR, owner: OWNER, operator: OPERATOR, now, profit: () => null,
+    tokens: [{ address: WETH, symbol: 'WETH', decimals: 18 }, { address: USDC, symbol: 'USDC', decimals: 6 }],
+    pools: [],
+  });
+  const worker = createMevWorkerServer({
+    config: { listenHost: '127.0.0.1', listenPort: 0, dataDir: dir, workerId: 'p18-node', executor: EXECUTOR, owner: OWNER, rpcUrl: 'http://127.0.0.1:8545', pollMs: 25 },
+    secrets: { controlToken: TOKEN, privateKey: KEY },
+    mevOptions: { fetchImpl: chain.fetchImpl, now, pollMs: 25 },
+    now,
+    log() {},
+  });
+  const bound = await worker.start();
+  t.after(async () => { await worker.stop(); rmSync(dir, { recursive: true, force: true }); });
+  for (let i = 0; i < 200; i++) {
+    const st = worker.manager.views.state() as { verification?: { ok: boolean }; head?: unknown };
+    if (st.verification?.ok && st.head) break;
+    await pause(20);
+  }
+
+  let nonceSeq = 0;
+  const signedPost = async (path: string, bodyObj: unknown, tradeSubject?: string) => {
+    const body = JSON.stringify(bodyObj);
+    const headers = buildWorkerAuthHeaders({
+      token: TOKEN, method: 'POST', path, body, timestampMs: clock,
+      nonce: `p18-nonce-${++nonceSeq}-${randomUUID().slice(0, 8)}`,
+      ...(tradeSubject ? { tradeSubject } : {}),
+    });
+    return fetch(`http://127.0.0.1:${bound.port}${path}`, {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body,
+    });
+  };
+
+  // 1) 开启实盘后，直调 /worker/v1/live/stop 携带 requestId 但省略 x-mev-trade-subject：必须 400 invalid_request 且不误停实盘
+  const startRes = await signedPost('/worker/v1/live/start', { confirm: OPERATOR }, 'op-1');
+  assert.equal(startRes.status, 200);
+  const liveSession = (worker.manager.views.state() as { liveSession?: string }).liveSession!;
+  assert.ok(liveSession);
+
+  const missingSubjStop = await signedPost('/worker/v1/live/stop', { requestId: randomUUID(), liveSession });
+  assert.equal(missingSubjStop.status, 400);
+  assert.equal(((await missingSubjStop.json()) as { code: string }).code, 'invalid_request');
+  assert.equal(worker.manager.engine()?.isLive(), true, '缺 subject 拒绝后不得停掉实盘');
+
+  const missingSubjStart = await signedPost('/worker/v1/live/start', { requestId: randomUUID(), confirm: OPERATOR });
+  assert.equal(missingSubjStart.status, 400);
+  assert.equal(((await missingSubjStart.json()) as { code: string }).code, 'invalid_request');
+
+  const missingSubjDeploy = await signedPost('/worker/v1/setup/deploy', { requestId: randomUUID(), confirm: OPERATOR });
+  assert.equal(missingSubjDeploy.status, 400);
+  assert.equal(((await missingSubjDeploy.json()) as { code: string }).code, 'invalid_request');
+
+  // 2) 不带 requestId 传入过期 liveSession：必须 409 stale 且实盘继续运行
+  const staleStop = await signedPost('/worker/v1/live/stop', { liveSession: randomUUID() });
+  assert.equal(staleStop.status, 409);
+  assert.equal(((await staleStop.json()) as { code: string }).code, 'stale');
+  assert.equal(worker.manager.engine()?.isLive(), true);
+
+  // 传入当前 liveSession 成功停止
+  const okStop = await signedPost('/worker/v1/live/stop', { liveSession });
+  assert.equal(okStop.status, 200);
+  assert.equal(worker.manager.engine()?.isLive(), false);
+});

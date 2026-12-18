@@ -4,6 +4,7 @@
 export const REPLAY_FORMAT_VERSION = 'tp-rec-v1' as const;
 
 export type ReplayEventType = 'quote' | 'depth' | 'funding' | 'mark' | 'gap';
+export type ReplayStreamType = 'book' | 'mark' | 'funding';
 export type ReplayStrategyId = 'dual-leg' | 'native-spread';
 export type ReplaySourceFormat = 'tp-rec-v1' | 'dex-sample' | 'dex-tick';
 
@@ -43,6 +44,8 @@ export interface ReplayBaseEvent {
   recvTs: number;
   /** Monotonic per-leg sequence number within the recording (L214). */
   seq: number;
+  /** Optional upstream external sequence when shifted by restart_resume gaps (L214). */
+  externalSeq?: number;
 }
 
 export interface ReplayQuoteEvent extends ReplayBaseEvent {
@@ -88,6 +91,14 @@ export interface ReplayLegWatermark {
   lastSourceTs: number;
   lastRecvTs: number;
   lastSeq: number;
+  /** Independent sourceTs watermarks per streamType so mark/funding ticks do not drop quote/depth (L214). */
+  streamSourceTs?: Partial<Record<ReplayStreamType, number>>;
+  /** Independent recorded seq watermarks per streamType for parser L214 deduplication. */
+  streamLastSeq?: Partial<Record<ReplayStreamType, number>>;
+  /** Last accepted upstream external seq per streamType (separated from internal recorded seq across restart gaps). */
+  streamExternalSeq?: Partial<Record<ReplayStreamType, number>>;
+  /** Last accepted upstream external seq (separated from internal recorded seq across restart gaps). */
+  lastExternalSeq?: number;
 }
 
 export interface ReplayParsedDataset {
@@ -224,7 +235,7 @@ export interface ReplayReportStats {
   returnPct: number;
   maxDrawdownUsd: number;
   maxDrawdownPct: number;
-  sharpeRatio: number;
+  sharpeRatio: number | null;
   profitFactor: number | null;
   avgHoldMs: number;
   totalRejections: number;
@@ -263,7 +274,7 @@ export interface ReplayRunSummary {
   netPnlUsd: number;
   returnPct: number;
   maxDrawdownPct: number;
-  sharpeRatio: number;
+  sharpeRatio: number | null;
   totalRejections: number;
 }
 

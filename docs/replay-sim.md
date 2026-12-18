@@ -101,6 +101,16 @@ node scripts/replay-sim.mjs --dataset ./recordings/sample.jsonl.gz --strategy du
 
 ## 5. 回滚说明
 
-回滚基线为 `v0.311.0`。执行常规降级流程即可安全回退：
+回滚基线为 `v0.326.1`（历史首次引入基线 `v0.311.0`）。执行常规降级流程即可安全回退：
 - 不改动 `executor-live.sqlite`、`config.json` 或 `secrets.json`。
-- 数据目录下的 `replay-sim.sqlite` 与 `recordings/` 目录保留不动，旧版服务不读取它们。
+- 数据目录下的 `replay-sim.sqlite` 与 `recordings/` 目录保留不动；`replay_runs.sharpe_ratio` 放宽为可空（保留 `user_version=1`），降级至 `v0.326.1` 前若存在 `sharpe_ratio IS NULL` 行，旧版 `numField` 会按 `0` 读出而不阻塞启动。
+
+## 6. 指标年化、多仓延迟平仓与录制水位修复（2026-12-19，R2）
+
+- **用户可见行为**：
+  - `sharpeRatio` 改为按实际回放时间跨度折算年化交易频次（样本 `<2` 或收益标准差为 `0` 时返回 `null`，页面与对比表安全渲染 `—`），消除笔数虚增与零样本假 `0`。
+  - 多仓且 `latencyMs > 0` 时透出 `pendingCloseIds` 并允许单 tick 返回多条平仓意图，在途平仓仓位不再饿死后续仓位的止损或回归平仓（同时保留 `ctx.positions` 完整名义敞口约束）。
+  - 录制器分离内部单调录制 `seq` 与上游外部 `seq`（按流保留 `externalSeq`），跨一次或多次 `restart_resume` 续录不再丢失后续连续帧；录制器与解析器按 `(venue, symbol, streamType)`（`book` / `mark` / `funding`）独立维护 `sourceTs` 与外部序号水位，`mark`/`funding` 不再误杀稍晚到达的 `quote`/`depth`。
+- **影响面与改动文件**：`src/replay/{types,engine,strategies,format,recorder,store}.ts`、`web/src/research/{replay-model.ts,ReplayPage.tsx}` 及测试 `test/replay-sim.test.ts`。
+- **失败路径与回滚版本**：旧版 `sharpe_ratio REAL NOT NULL` 表在打开 `replay-sim.sqlite` 时事务内原地重建迁移，不触发内存降级；同一流内 `sourceTs` 回退或重复外部序号仍按 L214 拒收。回滚基线 **v0.326.1**。
+- **范围外**：不修改 `scripts/replay-sim.mjs` 与其他交易模块。

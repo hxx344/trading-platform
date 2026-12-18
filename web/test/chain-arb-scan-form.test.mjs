@@ -4,7 +4,7 @@ import { SCAN_HISTORY_MS, parseChainArbScan } from '../../src/chain-arb/scan-mod
 import { chainArbQuery } from '../src/chain-arb/chain-arb-form.ts';
 import { ALL_SCAN_VENUES, DEFAULT_BACKGROUND_SETTINGS } from '../../src/chain-arb/background-model.ts';
 import { backgroundBands, backgroundDraft, initialScanForm, readTimedScan, reviewScanRow, saveBackgroundDraft, scanBands,
-  scanQuery, venueScanForm } from '../src/chain-arb/chain-arb-scan-form.ts';
+  scanQuery, toggleScanVenue, venueScanForm } from '../src/chain-arb/chain-arb-scan-form.ts';
 
 test('an all-chain scan needs no token identifiers and normalizes budgets, fees and explicit extra costs', () => {
   const { path, input } = scanQuery({ ...initialScanForm, amount: ' 2345.00 ', perpCosts: '0.9' });
@@ -192,4 +192,54 @@ test('后台单腿限流时保留同所仍新鲜的另一条路线，失效或�
   assert.deepEqual(backgroundBands(sample, false, 1000).live, [valid]);
   assert.deepEqual(backgroundBands(sample, true, 1000).history, [valid]);
   assert.deepEqual(backgroundBands(sample, false, 15_100).history, [valid]);
+});
+
+test('P1-19 取消勾选交易所同时清理该所自定义费率，保存时仅校验并提交已选交易所的费率', () => {
+  const base = backgroundDraft({
+    ...DEFAULT_BACKGROUND_SETTINGS,
+    venues: ['gate', 'binance', 'bitget'],
+    fees: {
+      gate: { spotFeeBps: '9', perpFeeBps: '4' },
+      binance: { spotFeeBps: '8', perpFeeBps: '5' },
+    },
+  });
+
+  // 1. 取消勾选 gate 须同步移除 venues 与 fees.gate，保留仍勾选交易所的自定义费率
+  const unchecked = toggleScanVenue(base, 'gate', false);
+  assert.deepEqual(unchecked.venues, ['binance', 'bitget']);
+  assert.equal(unchecked.fees?.gate, undefined);
+  assert.deepEqual(unchecked.fees?.binance, { spotFeeBps: '8', perpFeeBps: '5' });
+
+  // 取消勾选最后一个带自定义费率的交易所时，fees 应清空为 undefined
+  const uncheckedAllFees = toggleScanVenue(unchecked, 'binance', false);
+  assert.deepEqual(uncheckedAllFees.venues, ['bitget']);
+  assert.equal(uncheckedAllFees.fees, undefined);
+
+  // 重新勾选去重
+  const rechecked = toggleScanVenue(unchecked, 'gate', true);
+  assert.deepEqual(rechecked.venues, ['binance', 'bitget', 'gate']);
+  assert.deepEqual(toggleScanVenue(rechecked, 'gate', true).venues, ['binance', 'bitget', 'gate']);
+
+  // 2. 即使草稿中残留未勾选交易所的非法或过期费率，saveBackgroundDraft 也不得阻断保存或将其静默落盘
+  const withHiddenInvalid = {
+    ...base,
+    venues: ['binance'],
+    fees: {
+      gate: { spotFeeBps: 'bad-rate', perpFeeBps: '' },
+      okx: { spotFeeBps: '12', perpFeeBps: '6' },
+      binance: { spotFeeBps: ' 8.5 ', perpFeeBps: ' 4.5 ' },
+    },
+  };
+  const saved = saveBackgroundDraft(withHiddenInvalid);
+  assert.deepEqual(saved.venues, ['binance']);
+  assert.deepEqual(saved.fees, { binance: { spotFeeBps: '8.5', perpFeeBps: '4.5' } });
+  assert.equal(saved.fees?.gate, undefined);
+  assert.equal(saved.fees?.okx, undefined);
+
+  // 已勾选交易所的非法费率仍必须被拦截
+  assert.throws(() => saveBackgroundDraft({
+    ...base,
+    venues: ['binance'],
+    fees: { binance: { spotFeeBps: 'bad', perpFeeBps: '4' } },
+  }), /费率/);
 });

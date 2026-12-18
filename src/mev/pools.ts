@@ -463,8 +463,13 @@ export async function readPoolSnapshot(
     const quoteResults = await multicall(rpc, quoteCalls, block, timeoutMs);
     for (let i = 0; i < curveQuoteCandidates.length; i++) {
       const { pool, b0, b1, dx } = curveQuoteCandidates[i]!;
-      const dy = word(quoteResults[i]!, 256, 0);
-      if (dy === null || dy <= 0n) { unread++; continue; }
+      const res = quoteResults[i]!;
+      // 同一池 balances 已读通时，get_dy 单池回滚（暂停/失衡/粉尘池）或正常返回 0n 按不可报价空池跳过，不计 unread；
+      // 仅在 success === true 但返回数据解码异常时计 unread。
+      if (!res.success) continue;
+      const dy = word(res, 256, 0);
+      if (dy === null) { unread++; continue; }
+      if (dy === 0n) continue;
       const price = Number(dy) / Number(dx);
       if (Number.isFinite(price) && price > 0) states.set(pool.id, { price, reserve0: Number(b0), reserve1: Number(b1) });
     }

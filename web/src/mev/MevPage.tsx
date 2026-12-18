@@ -23,7 +23,8 @@ import {
   WORKER_TRANSPORT_LABELS, age, bps, compactUsd, commitSettingsSave, editSettingsSync, eth, explorerAddress,
   explorerTx, feePercent, hasBuilderEndpoint, initSettingsSync, mevHref, outcomeTone, receiveServerSettings,
   revertSettingsSync, settingsChanged, settingsRequest, shortAddress, startBlocker, startConfirmText,
-  toggleBuilderEndpoint, tokenAmount, txTone, usd, type MevTab, type SettingsSyncState,
+  startSnapshotUnchanged, summarizeTodayProfits, toggleBuilderEndpoint, tokenAmount, txTone, usd, type MevTab,
+  type SettingsSyncState,
 } from './mev-form.ts';
 
 const STATE_PATH = `${MEV_BASE}/state`;
@@ -48,6 +49,7 @@ const workerChipTone = (worker: MevWorkerView): 'ok' | 'warn' | 'bad' =>
 export function MevPage({ tab, onExpired }: { tab: MevTab; onExpired: () => void }) {
   const live = useLiveResource<PageState>(STATE_PATH, { intervalMs: 3_000, timeoutMs: 10_000, parse: parseState, onExpired });
   const { data: page, error, status, receivedAt } = live, data = page?.engine ?? null;
+  const refreshFailed = Boolean(error) || status === 'offline';
   const write = useWrite();
   return <div className="vl-page" data-mev>
     <header className="wb-heading"><div><h1>MEV 套利</h1>
@@ -56,18 +58,18 @@ export function MevPage({ tab, onExpired }: { tab: MevTab; onExpired: () => void
     {data ? <nav className="vl-tabs" aria-label="MEV 套利页签">
       {MEV_TABS.map(item => <a key={item.id} href={mevHref(item.id)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>)}
     </nav> : null}
-    {error && page ? <p className="vl-note err" role="status">刷新失败：{error.message}（数据停留在 {receivedAt ? new Date(receivedAt).toLocaleTimeString() : '—'}）</p> : null}
+    {refreshFailed && page ? <p className="vl-note err" role="status">{error ? `刷新失败：${error.message}` : '网络已离线'}（数据停留在 {receivedAt ? new Date(receivedAt).toLocaleTimeString() : '—'}）</p> : null}
     <DomainTradeRecovery domain="mev" onAcknowledged={() => { write.clear(); void live.refresh(); }} />
     {write.message ? <Callout tone={write.message.tone} action={{ label: '知道了', onClick: write.clear }}>{write.message.text}</Callout> : null}
     {!page
       ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取 MEV 套利模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
-      : !data ? <SetupPanel setup={page.setup} write={write} onChanged={live.refresh} />
-      : tab === 'overview' ? <Overview view={data} write={write} refreshFailed={Boolean(error)} onChanged={live.refresh} />
+      : !data ? <SetupPanel setup={page.setup} write={write} refreshFailed={refreshFailed} onChanged={live.refresh} />
+      : tab === 'overview' ? <Overview view={data} write={write} refreshFailed={refreshFailed} onChanged={live.refresh} />
         : tab === 'opportunities' ? <Opportunities view={data} />
           : tab === 'transactions' ? <Transactions view={data} />
-            : tab === 'pools' ? <Pools view={data} write={write} refreshFailed={Boolean(error)} onChanged={live.refresh} />
+            : tab === 'pools' ? <Pools view={data} write={write} refreshFailed={refreshFailed} onChanged={live.refresh} />
               : tab === 'deploy' ? <MevDeployGuide setup={page.setup} worker={data.worker} variant="page" mode={data.worker.mode} />
-                : <><SettingsTab view={data} write={write} refreshFailed={Boolean(error)} onChanged={live.refresh} /><WalletCard setup={page.setup} live={data.mode === 'live'} write={write} onChanged={live.refresh} /></>}
+                : <><SettingsTab view={data} write={write} refreshFailed={refreshFailed} onChanged={live.refresh} /><WalletCard setup={page.setup} live={data.mode === 'live'} write={write} refreshFailed={refreshFailed} onChanged={live.refresh} /></>}
   </div>;
 }
 
@@ -89,27 +91,24 @@ function Overview({ view, write, refreshFailed, onChanged }: { view: MevStateVie
   const dialog = useDialogGuard();
   const viewRef = useRef(view);
   viewRef.current = view;
-  const writeBusyRef = useRef(write.busy);
-  writeBusyRef.current = write.busy;
-  const live = view.mode === 'live', blocker = refreshFailed ? '主平台状态刷新失败，等待恢复后再操作' : startBlocker(view), today = view.today, w = view.worker;
+  const refreshFailedRef = useRef(refreshFailed);
+  refreshFailedRef.current = refreshFailed;
+  const live = view.mode === 'live', blocker = refreshFailed ? '主平台状态刷新失败或网络离线，等待恢复后再操作' : startBlocker(view), today = view.today, w = view.worker;
   const open = view.transactions.filter(tx => ['recorded', 'sent', 'unknown', 'expired'].includes(tx.status)).length;
-  const profitUsd = today.profits.reduce((sum, item) => sum + (item.usd ?? 0), 0);
+  const profitSummary = summarizeTodayProfits(today.profits);
 
   const start = async () => {
     const seen = viewRef.current;
-    if (writeBusyRef.current !== null || seen.mode === 'live' || startBlocker(seen) !== null) return;
+    if (write.busyRef.current !== null || refreshFailedRef.current || seen.mode === 'live' || startBlocker(seen) !== null) return;
     if (!await dialog.confirm(startConfirmText(seen), { title: '确认开始实盘套利', confirmLabel: '确认开始', tone: 'danger' })) return;
     const latest = viewRef.current;
-    if (!dialog.isAlive() || writeBusyRef.current !== null || latest.mode === 'live' || startBlocker(latest) !== null) return;
-    const unchanged = latest.operator === seen.operator && latest.executor === seen.executor && latest.owner === seen.owner
-      && (latest.fault ?? null) === (seen.fault ?? null) && (latest.haltReason ?? null) === (seen.haltReason ?? null)
-      && latest.settings.dailyGasBudgetEth === seen.settings.dailyGasBudgetEth
-      && latest.settings.minNetUsd === seen.settings.minNetUsd
-      && latest.settings.bribeShare === seen.settings.bribeShare
-      && latest.settings.submitMode === seen.settings.submitMode
-      && latest.settings.maxConsecutiveReverts === seen.settings.maxConsecutiveReverts;
-    if (!unchanged) {
-      void dialog.alert('运行状态或风控参数在确认期间已发生变化，已取消开启实盘，请核对后再试', { title: '状态已变更', tone: 'warning' });
+    if (!dialog.isAlive() || write.busyRef.current !== null || latest.mode === 'live') return;
+    if (refreshFailedRef.current || startBlocker(latest) !== null) {
+      void dialog.alert('确认期间主平台离线、状态刷新失败或启动条件已不再满足，已取消开启实盘，请恢复并核对后再试', { title: '无法开启实盘', tone: 'warning' });
+      return;
+    }
+    if (!startSnapshotUnchanged(seen, latest)) {
+      void dialog.alert('运行状态、钱包或风控参数在确认期间已发生变化，已取消开启实盘，请核对后再试', { title: '状态已变更', tone: 'warning' });
       return;
     }
     void write.run('start', () => submitDomainTrade('mev', 'live-start', requestId =>
@@ -167,8 +166,10 @@ function Overview({ view, write, refreshFailed, onChanged }: { view: MevStateVie
       {!live && blocker ? <p className="vl-note">暂不能开始实盘：{blocker}</p> : null}
     </section>
     <section className="vl-metrics" aria-label="今日">
-      <Metric label="今日归 owner 净利（UTC）" value={today.profits.length ? usd(profitUsd) : '—'} tone={profitUsd > 0 ? 'up' : ''}
-        foot={today.profits.length ? today.profits.map(item => tokenAmount(item.amount, item.symbol)).join(' · ') : `成功 ${today.success} 笔 · 回滚 ${today.reverted} 笔`} />
+      <Metric label="今日归 owner 净利（UTC）" value={profitSummary.value} tone={profitSummary.tone}
+        foot={today.profits.length
+          ? `${today.profits.map(item => tokenAmount(item.amount, item.symbol)).join(' · ')}${profitSummary.missingNote ? ` · ${profitSummary.missingNote}` : ''}`
+          : `成功 ${today.success} 笔 · 回滚 ${today.reverted} 笔`} />
       <Metric label="今日 Builder 贿赂" value={eth(today.bribeEth)} foot={`PBS 条件支付 · 贿赂比例 ${Math.round(view.settings.bribeShare * 100)}%`} />
       <Metric label="今日 Gas 支出" value={eth(today.gasSpentEth)} foot={`预算 ${today.budgetEth} ETH · 未结清预留 ${eth(today.reservedEth)}`} />
       <Metric label="热钱包余额" value={eth(view.wallet?.eth)} tone={view.wallet && view.wallet.eth < view.settings.minWalletEth ? 'down' : ''} foot={`下限 ${view.settings.minWalletEth} ETH · nonce ${view.wallet?.nonce ?? '—'}`} />
@@ -271,16 +272,19 @@ function Pools({ view, write, refreshFailed, onChanged }: { view: MevStateView; 
   const dialog = useDialogGuard();
   const tokensRef = useRef(view.tokens);
   tokensRef.current = view.tokens;
-  const writeBusyRef = useRef(write.busy);
-  writeBusyRef.current = write.busy;
   const [address, setAddress] = useState('');
   const valid = /^0x[0-9a-fA-F]{40}$/.test(address.trim());
   const writeBlocked = refreshFailed || view.worker.status === 'incompatible' || (view.worker.mode === 'remote' && (view.worker.status === 'offline' || view.worker.stale));
-  const add = () => { void write.run('token:add', () => api(`${MEV_BASE}/tokens`, { body: { action: 'add', address: address.trim() } }), () => { setAddress(''); void onChanged(); return '代币已加入白名单，池子目录在下一个区块刷新'; }); };
+  const writeBlockedRef = useRef(writeBlocked);
+  writeBlockedRef.current = writeBlocked;
+  const add = () => {
+    if (writeBlockedRef.current) return;
+    void write.run('token:add', () => api(`${MEV_BASE}/tokens`, { body: { action: 'add', address: address.trim() } }), () => { setAddress(''); void onChanged(); return '代币已加入白名单，池子目录在下一个区块刷新'; });
+  };
   const remove = async (token: MevStateView['tokens'][number]) => {
-    if (writeBusyRef.current !== null || token.start) return;
+    if (write.busyRef.current !== null || writeBlockedRef.current || token.start) return;
     if (!await dialog.confirm(`把 ${token.symbol}（${token.address}）移出白名单？经过它的环路不再参与。`, { title: '移出代币白名单', confirmLabel: '确认移除', tone: 'danger' })) return;
-    if (!dialog.isAlive() || writeBusyRef.current !== null || !tokensRef.current.some(item => item.address === token.address && !item.start)) return;
+    if (!dialog.isAlive() || write.busyRef.current !== null || writeBlockedRef.current || !tokensRef.current.some(item => item.address === token.address && !item.start)) return;
     void write.run(`token:${token.address}`, () => api(`${MEV_BASE}/tokens`, { body: { action: 'remove', address: token.address } }), () => { void onChanged(); return `${token.symbol} 已移出白名单`; });
   };
   return <>
@@ -327,6 +331,7 @@ function SettingsTab({ view, write, refreshFailed, onChanged }: { view: MevState
   }, [view.settings, sync.touched]);
   const dirty = settingsChanged(sync.form, sync.baseline);
   const save = () => {
+    if (writeBlocked) return;
     const request = settingsRequest(sync.form);
     if (!request.ok) { setProblem(request.message); return; }
     setProblem(null);

@@ -216,11 +216,21 @@ export function createMevWorkerServer(options: MevWorkerServerOptions): MevWorke
         replyJson(res, 200, await manager.views.settings(body));
         return;
       }
+      const requireSubjectForRequestId = (): boolean => {
+        const rec = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : null;
+        if (rec && rec.requestId !== undefined && !subject) {
+          replyJson(res, 400, { code: 'invalid_request', message: '携带请求编号时须提供会话标识' });
+          return false;
+        }
+        return true;
+      };
       if (method === 'POST' && pathname === '/worker/v1/live/start') {
+        if (!requireSubjectForRequestId()) return;
         replyJson(res, 200, await manager.views.start(body, subject));
         return;
       }
       if (method === 'POST' && pathname === '/worker/v1/live/stop') {
+        if (!requireSubjectForRequestId()) return;
         replyJson(res, 200, await manager.views.stop(body, subject));
         return;
       }
@@ -229,6 +239,7 @@ export function createMevWorkerServer(options: MevWorkerServerOptions): MevWorke
         return;
       }
       if (method === 'POST' && pathname === '/worker/v1/setup/deploy') {
+        if (!requireSubjectForRequestId()) return;
         replyJson(res, 200, await manager.views.deploy(body, subject));
         return;
       }

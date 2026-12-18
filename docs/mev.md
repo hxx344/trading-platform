@@ -198,3 +198,15 @@ sudo bash install-mev-worker.sh --uninstall # 节点机执行
 - 常规套利的 8 秒报价窗口仍从轮询开始计算。常规套利、MEV-Share 和本地 Mempool 反跑在签名前均重查区块高度、哈希与时效，本地反跑在已签名 Bundle 的异步模拟后再次核对。已提交的 Bundle 仍沿用原投递窗口。
 - 区块滞后期间保留原实盘会话和在途账本，迟到的新块与同高度重组仍核对回执。RPC 持续失联的 60 秒停机规则不变。回退至 **v0.287.0** 前停实盘、核清在途交易，主平台与 Worker 配套回退，无配置或账本迁移。
 - 涉及 `src/mev/{engine,risk,backrun,mempool}.ts`，本地与 Worker 共用执行引擎。`test/mev-engine.test.ts` 与 `test/mev-backrun.test.ts` 用替身节点覆盖停块、回退、重组、异步过期与旧单结清。不改链上合约、广播结果归类、部署与控制协议。真实节点延迟仍待实测。
+
+## 结清状态守卫、非归档占号恢复、目录/发现收敛与页面写门禁（2026-12-19，R3）
+
+- **用户可见行为**：
+  - 慢 Builder/RPC 回调晚于链上结清或观察回执返回时不再把已结清记录改回 `sent`/`unknown`，也不再把已有区块回执的行误标 `expired`。
+  - 非归档节点在同 nonce 积压多笔过期私有 Bundle 时，慢轮询轮转探测历史 `deferredExpired` 哈希并自 `finalized.number` 向下指数回退查占号，不再因盲查 `low=0` 遇 `missing trie node` 而长期锁死发单。
+  - Curve NG 粉尘/暂停池在 `balances` 已读通但 `get_dy` 返回 `0n` 或单池回滚时按不可报价空池跳过，不再中止整轮 `refreshDirectory()`；长尾池发现异步回调在入池前重核发现开关与白名单代次，已关停或移出白名单的代币不再写回 `tokens` 表。
+  - 无 `requestId` 停止实盘仍校验并透传 `liveSession`（过期会话返回 `409 stale`、不误停新实盘）；远端 Worker 写接口携带 `requestId` 时强制要求非空 `x-mev-trade-subject`（缺失返回 `400 invalid_request`）。
+  - 页面离线与拉取失败统一纳入 `refreshFailed` 阻断全部非停机写入口并在启动确认后重核（停止实盘入口始终保留）；启动确认改为全字段快照比对；今日利润全缺价显示 `—`、部分缺价显式标注 `（部分）` 与缺价资产。
+- **影响面与改动文件**：`src/mev/{store,sender,backrun,pools,discovery,engine}.ts`、`src/service/mev.ts`、`src/mev-worker/server.ts`、`web/src/mev/{mev-form.ts,MevPage.tsx,MevSetup.tsx}` 及对应测试 `test/mev-{engine,backrun,setup,worker-remote}.test.ts`、`web/test/mev-form.test.mjs`。
+- **失败路径与回滚版本**：沿用既有 SQLite 表结构、私钥隔离与控制协议，无配置或库迁移；`get_dy` `success=true` 但解码畸形仍计 `unread` 触发刷新重试；状态窗外历史占号无法证实则继续保留预留待核。回滚基线为 **v0.326.1**（回滚前先停实盘并核清在途交易，主平台与 Worker 配套回退）。
+- **范围外**：不修改链上合约、`src/security/step-up.ts` 与其他业务模块。

@@ -518,7 +518,7 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
         </div>
         <div className="replay-kpi">
           <span>夏普比率 / 盈亏比</span>
-          <strong>{activeReport.stats.sharpeRatio.toFixed(2)}</strong>
+          <strong>{activeReport.stats.sharpeRatio === null ? '—' : activeReport.stats.sharpeRatio.toFixed(2)}</strong>
           <small>盈亏比 {activeReport.stats.profitFactor === null ? '—' : activeReport.stats.profitFactor.toFixed(2)}</small>
         </div>
         <div className="replay-kpi">
@@ -702,7 +702,7 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
                 <td className="num">{item.winRate.toFixed(1)}%</td>
                 <td className={`num ${item.netPnlUsd > 0 ? 'ok' : item.netPnlUsd < 0 ? 'err' : ''}`}>{formatSignedUsd(item.netPnlUsd)}</td>
                 <td className="num">{item.maxDrawdownPct.toFixed(2)}%</td>
-                <td className="num">{item.sharpeRatio.toFixed(2)}</td>
+                <td className="num">{item.sharpeRatio === null ? '—' : item.sharpeRatio.toFixed(2)}</td>
                 <td>
                   <div className="replay-run-actions">
                     <button type="button" className="button secondary" disabled={loadingRunId === item.id || isSelected} onClick={() => void openSavedRun(item.id, 'active')}>

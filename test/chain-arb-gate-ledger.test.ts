@@ -129,3 +129,80 @@ test('公开买一的乐观上界已亏损时正常略过，不读私有地址�
   const view = await service.scanChainArb(form, 'scan', signal, true);
   assert.deepEqual([view.rows,view.checked,view.failed,reads], [[],1,0,0]);
 });
+
+test('P1-9 盘口或目录限流在未确认模拟与目录拒收路径均保留 rateLimited 与原错，后台扫描进入冷却退避', async t => {
+  const base = chainArbFixture(() => start);
+
+  // 1) spot 429 + deposit:true：withChainArbLedger 不得覆盖为 noRecipient 抹除 rateLimited，扫描须进入 cooldown
+  {
+    const now = () => start;
+    const ledger = testGateLedger(now);
+    const reader = {
+      catalog: async () => [{ symbol: 'ARB', chain: 'arbitrum' as const, address: ARB_ADDRESS, spot: true, perp: true }],
+      read: async () => ({
+        deposit: true,
+        withdraw: true,
+        spot: { error: 'Gate 现货盘口请求受限', rateLimited: true as const },
+        perp: { bids: [['0.15', '100000']] as [string, string][], at: start, step: 1 },
+      }),
+    };
+    const market = createChainArbMarket({ now, fetchImpl: base, venueReaders: { gate: reader, binance: reader, bitget: reader } });
+    const service = withChainArbLedger(market, undefined, now, ledger, base);
+    t.after(() => { market.closeChainArb(); service.close(); });
+
+    const single = await service.chainArb(manual, signal);
+    assert.ok('error' in single.spot && single.spot.rateLimited === true);
+    assert.match(single.spot.error, /现货盘口请求受限/);
+    assert.ok('error' in single.perp && single.perp.rateLimited === true);
+
+    const scanView = await service.scanChainArb(form, 'scan-spot-429', signal, true);
+    assert.equal(scanView.phase, 'cooldown', 'spot 429 须触发扫描 30s 冷却退避');
+  }
+
+  // 2) perp 429 + spot 买一乐观上界亏损（scanning:true 早退）：perp 原错与 rateLimited 仍须保留并触发 cooldown
+  {
+    const now = () => start;
+    const ledger = testGateLedger(now);
+    const reader = {
+      catalog: async () => [{ symbol: 'ARB', chain: 'arbitrum' as const, address: ARB_ADDRESS, spot: true, perp: true }],
+      read: async () => ({
+        deposit: true,
+        withdraw: true,
+        spot: { bids: [['0.05', '100000']] as [string, string][], at: start, step: 1 },
+        perp: { error: 'Gate 永续盘口请求受限', rateLimited: true as const },
+      }),
+    };
+    const market = createChainArbMarket({ now, fetchImpl: base, venueReaders: { gate: reader, binance: reader, bitget: reader } });
+    const service = withChainArbLedger(market, undefined, now, ledger, base);
+    t.after(() => { market.closeChainArb(); service.close(); });
+
+    const scanView = await service.scanChainArb(form, 'scan-perp-429', signal, true);
+    assert.equal(scanView.phase, 'cooldown', 'spot 亏损早退时 perp 429 仍须触发冷却退避');
+  }
+
+  // 3) 手工单币查询 spot 非限流报错（如停牌/超时）保留原错，不误报为缺少充值地址；chainArbBook 目录拒收同样保留既有错误与 rateLimited
+  {
+    const now = () => start;
+    const ledger = testGateLedger(now);
+    const reader = {
+      catalog: async () => [], // 目录未核实该标的
+      read: async () => ({
+        deposit: true,
+        withdraw: true,
+        spot: { error: 'Gate 现货已暂停交易' },
+        perp: { error: 'Gate 永续请求受限', rateLimited: true as const },
+      }),
+    };
+    const market = createChainArbMarket({ now, fetchImpl: base, venueReaders: { gate: reader, binance: reader, bitget: reader } });
+    const service = withChainArbLedger(market, undefined, now, ledger, base);
+    t.after(() => { market.closeChainArb(); service.close(); });
+
+    const book = await market.chainArbBook(manual, signal);
+    assert.ok('error' in book.spot && book.spot.error === 'Gate 现货已暂停交易');
+    assert.ok('error' in book.perp && book.perp.error === 'Gate 永续请求受限' && book.perp.rateLimited === true);
+
+    const single = await service.chainArb(manual, signal);
+    assert.ok('error' in single.spot && single.spot.error === 'Gate 现货已暂停交易');
+    assert.ok('error' in single.perp && single.perp.error === 'Gate 永续请求受限' && single.perp.rateLimited === true);
+  }
+});

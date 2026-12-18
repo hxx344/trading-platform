@@ -49,6 +49,11 @@ function numField(row: Record<string, unknown>, key: string): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : 0;
 }
 
+function nullableNumField(row: Record<string, unknown>, key: string): number | null {
+  const v = row[key];
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
 function rowToSummary(row: Record<string, unknown>): ReplayRunSummary {
   const strategy: ReplayStrategyId = row.strategy === 'native-spread' ? 'native-spread' : 'dual-leg';
   const status: 'completed' | 'aborted_limit' = row.status === 'aborted_limit' ? 'aborted_limit' : 'completed';
@@ -68,7 +73,7 @@ function rowToSummary(row: Record<string, unknown>): ReplayRunSummary {
     netPnlUsd: numField(row, 'net_pnl_usd'),
     returnPct: numField(row, 'return_pct'),
     maxDrawdownPct: numField(row, 'max_drawdown_pct'),
-    sharpeRatio: numField(row, 'sharpe_ratio'),
+    sharpeRatio: nullableNumField(row, 'sharpe_ratio'),
     totalRejections: numField(row, 'total_rejections'),
   };
 }
@@ -130,12 +135,47 @@ export function openReplayStore(
         net_pnl_usd REAL NOT NULL,
         return_pct REAL NOT NULL,
         max_drawdown_pct REAL NOT NULL,
-        sharpe_ratio REAL NOT NULL,
+        sharpe_ratio REAL,
         total_rejections INTEGER NOT NULL,
         report_json TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_replay_runs_created ON replay_runs(created_at DESC);
     `);
+    // Migrate pre-existing tables where sharpe_ratio had NOT NULL so null Sharpe persists without degrading SQLite.
+    const sharpeCol = conn.prepare("SELECT \"notnull\" AS nn FROM pragma_table_info('replay_runs') WHERE name = 'sharpe_ratio'").get() as { nn?: number } | undefined;
+    if (sharpeCol?.nn === 1) {
+      conn.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE replay_runs_new (
+          id TEXT PRIMARY KEY,
+          created_at INTEGER NOT NULL,
+          dataset_id TEXT NOT NULL,
+          dataset_title TEXT NOT NULL,
+          input_hash TEXT NOT NULL,
+          strategy TEXT NOT NULL,
+          status TEXT NOT NULL,
+          abort_reason TEXT,
+          elapsed_ms INTEGER NOT NULL,
+          trade_count INTEGER NOT NULL,
+          win_rate REAL NOT NULL,
+          net_pnl_usd REAL NOT NULL,
+          return_pct REAL NOT NULL,
+          max_drawdown_pct REAL NOT NULL,
+          sharpe_ratio REAL,
+          total_rejections INTEGER NOT NULL,
+          report_json TEXT NOT NULL
+        );
+        INSERT INTO replay_runs_new SELECT
+          id, created_at, dataset_id, dataset_title, input_hash, strategy, status, abort_reason,
+          elapsed_ms, trade_count, win_rate, net_pnl_usd, return_pct, max_drawdown_pct,
+          sharpe_ratio, total_rejections, report_json
+        FROM replay_runs;
+        DROP TABLE replay_runs;
+        ALTER TABLE replay_runs_new RENAME TO replay_runs;
+        CREATE INDEX IF NOT EXISTS idx_replay_runs_created ON replay_runs(created_at DESC);
+        COMMIT;
+      `);
+    }
     conn.exec('PRAGMA user_version = 1;');
     // Quick integrity probe on existing table.
     conn.prepare('SELECT id FROM replay_runs LIMIT 1').get();

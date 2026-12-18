@@ -304,6 +304,13 @@ export function createLongTailDiscovery(options: {
   return {
     inspectCandidate,
     pools(): Pool[] { prune(); return [...discovered.values()].map(e => e.pool); },
+    forgetPool(id: string): void { discovered.delete(id); },
+    removeTokenPools(token: string): void {
+      const target = lower(token);
+      for (const [id, entry] of discovered) {
+        if (entry.pool.token0 === target || entry.pool.token1 === target) discovered.delete(id);
+      }
+    },
     stats: () => ({ discoveredPools: discovered.size, rejectedHoneypots }),
     clear: () => { discovered.clear(); },
   };

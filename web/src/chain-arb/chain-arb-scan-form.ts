@@ -69,11 +69,35 @@ export type BackgroundDraft = ScanForm & Pick<BackgroundSettings, 'enabled' | 'v
 export function backgroundDraft(settings: BackgroundSettings): BackgroundDraft {
   return { ...settings, thresholdBps: String(settings.thresholdBps) };
 }
+export function toggleScanVenue(draft: BackgroundDraft, venue: ChainArbVenue, enabled: boolean): BackgroundDraft {
+  const venues = enabled
+    ? (draft.venues.includes(venue) ? draft.venues : [...draft.venues, venue])
+    : draft.venues.filter(v => v !== venue);
+  if (enabled || !draft.fees || !Object.hasOwn(draft.fees, venue)) {
+    return { ...draft, venues };
+  }
+  const fees = { ...draft.fees };
+  delete fees[venue];
+  return { ...draft, venues, fees: Object.keys(fees).length ? fees : undefined };
+}
 export function saveBackgroundDraft(draft: BackgroundDraft) {
   const threshold = draft.thresholdBps.trim();
   if (!/^(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i.test(threshold)
     || Number(threshold) === 0 && /[1-9]/.test(threshold.split(/e/i)[0])) throw new Error('请输入非负的通知阈值（bp）');
-  return parseBackgroundSettings({ ...draft, thresholdBps: Number(threshold) });
+  const activeVenues = new Set(draft.venues);
+  let activeFees: BackgroundDraft['fees'];
+  if (draft.fees) {
+    const filtered: NonNullable<BackgroundDraft['fees']> = {};
+    for (const [venue, rates] of Object.entries(draft.fees)) {
+      if (!activeVenues.has(venue as ChainArbVenue) || !rates) continue;
+      filtered[venue as ChainArbVenue] = {
+        spotFeeBps: rates.spotFeeBps.trim(),
+        perpFeeBps: rates.perpFeeBps.trim(),
+      };
+    }
+    if (Object.keys(filtered).length) activeFees = filtered;
+  }
+  return parseBackgroundSettings({ ...draft, fees: activeFees, thresholdBps: Number(threshold) });
 }
 
 export function backgroundBands(sample: TimedBackground | null, samplingOnly: boolean, now: number) {

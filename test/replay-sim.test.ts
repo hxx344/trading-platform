@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { gzipSync } from 'node:zlib';
 import { test } from 'node:test';
 import { createExecutorServer } from '../src/http.ts';
@@ -1075,4 +1076,374 @@ test('P1-6/P2-2/P2-3 合约乘数核算、流末 gap 估值、期末价差口径
   assert.equal(formatReplayPrice('0.12340'), '0.1234');
   assert.equal(formatReplayPrice('73.700000'), '73.70');
   assert.equal(formatReplayPrice('96200.500000'), '96200.50');
+});
+
+test('P1-27 sharpeRatio 按时间跨度年化、样本不足/零方差返 null、旧库 NOT NULL 迁移与对比空安全', async () => {
+  const baseTs = 1_765_000_000_000;
+  const meta: ReplayMeta = {
+    type: 'meta',
+    format: REPLAY_FORMAT_VERSION,
+    datasetId: 'sharpe-test',
+    title: 'Sharpe Annualization',
+    createdAt: baseTs,
+    instruments: [
+      { venue: 'binance', symbol: 'BTCUSDT', priceStep: '0.1', qtyStep: '0.01', minQty: '0.01', minNotional: '5' },
+      { venue: 'okx', symbol: 'BTCUSDT', priceStep: '0.1', qtyStep: '0.01', minQty: '0.01', minNotional: '5' },
+    ],
+  };
+  const params: NativeSpreadStrategyParams = {
+    symbol: 'BTCUSDT',
+    longVenue: 'binance',
+    shortVenue: 'okx',
+    openSpreadBps: 50,
+    closeSpreadBps: 5,
+    stopLossBps: 0,
+    orderNotionalUsd: 1_000,
+    maxPositionNotionalUsd: 2_000,
+    hedgeDelayMs: 0,
+    minHoldMs: 0,
+    cooldownMs: 0,
+    sustainedMs: 0,
+    maxBatches: 1,
+  };
+  const runEvents = (events: ReplayEvent[]) => runReplaySimulation({
+    dataset: { meta, events, malformedLines: 0, duplicateDropped: 0, outOfOrderDropped: 0, sourceFormat: 'tp-rec-v1', truncated: false },
+    strategy: createReplayStrategy('native-spread', params),
+    execution: { ...DEFAULT_EXECUTION_PARAMS, latencyMs: 0, slippageBps: 0, takerFeeBps: 2 },
+    strategyParams: params,
+  });
+
+  // 1) 0 笔成交、1 笔成交、零方差（全部相同收益）均必须返回 null
+  const zeroReport = await runEvents([
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '1000.0', ask: '1000.1' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '1000.0', ask: '1000.1' },
+  ]);
+  assert.equal(zeroReport.stats.tradeCount, 0);
+  assert.equal(zeroReport.stats.sharpeRatio, null);
+
+  const oneReport = await runEvents([
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '1000.0', ask: '1000.1' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '1010.0', ask: '1010.1' },
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 10_000, recvTs: baseTs + 10_000, seq: 2, bid: '1005.0', ask: '1005.1' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 10_000, recvTs: baseTs + 10_000, seq: 2, bid: '1005.0', ask: '1005.1' },
+  ]);
+  assert.equal(oneReport.stats.tradeCount, 1);
+  assert.equal(oneReport.stats.sharpeRatio, null);
+
+  const buildPattern = (repeats: number, okxBids: readonly string[]): ReplayEvent[] => {
+    const out: ReplayEvent[] = [];
+    let seq = 0;
+    let idx = 0;
+    for (let r = 0; r < repeats; r++) {
+      for (const bid of okxBids) {
+        const tOpen = baseTs + idx * 60_000;
+        const tClose = tOpen + 30_000;
+        seq++;
+        out.push(
+          { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: tOpen, recvTs: tOpen, seq, bid: '1000.0', ask: '1000.1' },
+          { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: tOpen, recvTs: tOpen, seq, bid, ask: `${Number(bid) + 0.1}` },
+        );
+        seq++;
+        out.push(
+          { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: tClose, recvTs: tClose, seq, bid: '1005.0', ask: '1005.1' },
+          { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: tClose, recvTs: tClose, seq, bid: '1005.0', ask: '1005.1' },
+        );
+        idx++;
+      }
+    }
+    // Anchor end timestamp so span scales cleanly with repeat count
+    const tEnd = baseTs + idx * 60_000;
+    seq++;
+    out.push(
+      { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: tEnd, recvTs: tEnd, seq, bid: '1005.0', ask: '1005.1' },
+      { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: tEnd, recvTs: tEnd, seq, bid: '1005.0', ask: '1005.1' },
+    );
+    return out;
+  };
+
+  const constReport = await runEvents(buildPattern(1, ['1010.0', '1010.0', '1010.0', '1010.0']));
+  assert.equal(constReport.stats.tradeCount, 4);
+  assert.equal(constReport.stats.sharpeRatio, null, '零方差收益必须返回 null 而非 0 或 Infinity');
+
+  // 2) 相同收益分布按时间等比例重复 10 倍，年化夏普比率应保持尺度不变（不得被 √10 虚增）
+  const pattern = ['1008.0', '1014.0', '1006.0', '1018.0', '1010.0', '1012.0'];
+  const r1x = await runEvents(buildPattern(1, pattern));
+  const r10x = await runEvents(buildPattern(10, pattern));
+  assert.equal(r1x.stats.tradeCount, 6);
+  assert.equal(r10x.stats.tradeCount, 60);
+  assert.ok(r1x.stats.sharpeRatio !== null && r10x.stats.sharpeRatio !== null);
+  const ratio = r10x.stats.sharpeRatio! / r1x.stats.sharpeRatio!;
+  assert.ok(ratio > 0.9 && ratio < 1.15, `等频重复 10 倍时间跨度年化夏普须近似不变（实际比值 ${ratio.toFixed(3)}，r1x=${r1x.stats.sharpeRatio}，r10x=${r10x.stats.sharpeRatio}）`);
+
+  // 3) 旧版 SQLite schema（sharpe_ratio REAL NOT NULL）须平滑迁移且允许写入/读回 null，不降级
+  const dir = makeTempDir('tp-replay-sharpe-mig-');
+  try {
+    const dbPath = join(dir, REPLAY_DB_FILE);
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      PRAGMA user_version = 1;
+      CREATE TABLE replay_runs (
+        id TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        dataset_id TEXT NOT NULL,
+        dataset_title TEXT NOT NULL,
+        input_hash TEXT NOT NULL,
+        strategy TEXT NOT NULL,
+        status TEXT NOT NULL,
+        abort_reason TEXT,
+        elapsed_ms INTEGER NOT NULL,
+        trade_count INTEGER NOT NULL,
+        win_rate REAL NOT NULL,
+        net_pnl_usd REAL NOT NULL,
+        return_pct REAL NOT NULL,
+        max_drawdown_pct REAL NOT NULL,
+        sharpe_ratio REAL NOT NULL,
+        total_rejections INTEGER NOT NULL,
+        report_json TEXT NOT NULL
+      );
+      CREATE INDEX idx_replay_runs_created ON replay_runs(created_at DESC);
+    `);
+    legacyDb.prepare(`
+      INSERT INTO replay_runs(
+        id, created_at, dataset_id, dataset_title, input_hash, strategy, status, abort_reason,
+        elapsed_ms, trade_count, win_rate, net_pnl_usd, return_pct, max_drawdown_pct, sharpe_ratio, total_rejections, report_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run('legacy-1', baseTs - 1000, 'ds', 'Legacy', 'h0', 'dual-leg', 'completed', null, 12, 3, 66.7, 12.5, 0.125, 0.5, 1.42, 0, JSON.stringify(r1x));
+    legacyDb.close();
+
+    const store = openReplayStore(dir);
+    try {
+      assert.equal(store.error(), null, '旧表迁移不得降级');
+      store.save(zeroReport);
+      const runs = store.list(10);
+      assert.equal(runs.length, 2);
+      assert.equal(runs.find(r => r.id === zeroReport.id)?.sharpeRatio, null);
+      assert.equal(runs.find(r => r.id === 'legacy-1')?.sharpeRatio, 1.42);
+    } finally {
+      store.close();
+    }
+  } finally {
+    removeTempDir(dir);
+  }
+
+  // 4) 前端对比模型遇到 sharpeRatio === null 须输出 — 与 flat，不抛错
+  const cmpNull = buildComparisonRows(zeroReport, r1x);
+  const sharpeRow = cmpNull.find(row => row.label === '夏普比率')!;
+  assert.equal(sharpeRow.primaryText, '—');
+  assert.equal(sharpeRow.deltaText, '—');
+  assert.equal(sharpeRow.tone, 'flat');
+});
+
+test('P1-28 多仓且 latencyMs>0 时在途平仓不饿死后续仓位止损（dual-leg 与 native-spread）', async () => {
+  const baseTs = 1_765_000_000_000;
+  const meta: ReplayMeta = {
+    type: 'meta',
+    format: REPLAY_FORMAT_VERSION,
+    datasetId: 'pending-close-starvation',
+    title: 'Pending Close Multi-Position',
+    createdAt: baseTs,
+    instruments: [
+      { venue: 'binance', symbol: 'BTCUSDT', priceStep: '0.1', qtyStep: '0.01', minQty: '0.01', minNotional: '5' },
+      { venue: 'okx', symbol: 'BTCUSDT', priceStep: '0.1', qtyStep: '0.01', minQty: '0.01', minNotional: '5' },
+    ],
+  };
+
+  // 1) dual-leg: pos #1 enters stop-loss close at t=200 (settles at t=260); while pos #1 is pending,
+  //    pos #2 hits stop-loss at t=220 and MUST close at t=280 (at 105.1), NOT be starved until after t=300 (115.1)!
+  const dualEvents: ReplayEvent[] = [
+    // t=0: open pos #1 (short-spread: sell A @ 101.5, buy B @ 100.0, spread = 1.5 >= 1.0), fills at t=60
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '101.5', ask: '101.6' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '99.9', ask: '100.0' },
+    // t=100: open pos #2 (sell A @ 103.5, buy B @ 100.0, spread = 3.5 >= 1.0), fills at t=160
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 100, recvTs: baseTs + 100, seq: 2, bid: '103.5', ask: '103.6' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 100, recvTs: baseTs + 100, seq: 2, bid: '99.9', ask: '100.0' },
+    // t=160: settle pos #2 (spread still 3.5, no stop-loss)
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 160, recvTs: baseTs + 160, seq: 3, bid: '103.5', ask: '103.6' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 160, recvTs: baseTs + 160, seq: 3, bid: '99.9', ask: '100.0' },
+    // t=200: A=102.8/102.9 -> pos #1 (-74 bps <= -50 bps) triggers stop-loss (pending until t=260), pos #2 still profitable
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 200, recvTs: baseTs + 200, seq: 4, bid: '102.8', ask: '102.9' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 200, recvTs: baseTs + 200, seq: 4, bid: '99.9', ask: '100.0' },
+    // t=220: while pos #1 close is still pending, A jumps to 105.0/105.1 -> pos #2 (-83 bps <= -50 bps) MUST trigger stop-loss NOW (settles at t=280)
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 220, recvTs: baseTs + 220, seq: 5, bid: '105.0', ask: '105.1' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 220, recvTs: baseTs + 220, seq: 5, bid: '99.9', ask: '100.0' },
+    // t=260: pos #1 settles
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 260, recvTs: baseTs + 260, seq: 6, bid: '105.0', ask: '105.1' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 260, recvTs: baseTs + 260, seq: 6, bid: '99.9', ask: '100.0' },
+    // t=280: pos #2 MUST settle here at 105.1
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 280, recvTs: baseTs + 280, seq: 7, bid: '105.0', ask: '105.1' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 280, recvTs: baseTs + 280, seq: 7, bid: '99.9', ask: '100.0' },
+    // t=300: adverse spike to 115.1 (if pos #2 was starved until t=260, it would fill here at 115.1!)
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 300, recvTs: baseTs + 300, seq: 8, bid: '115.0', ask: '115.1' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 300, recvTs: baseTs + 300, seq: 8, bid: '99.9', ask: '100.0' },
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 400, recvTs: baseTs + 400, seq: 9, bid: '115.0', ask: '115.1' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 400, recvTs: baseTs + 400, seq: 9, bid: '99.9', ask: '100.0' },
+  ];
+  const dualParams: DualLegStrategyParams = {
+    legA: { venue: 'binance', symbol: 'BTCUSDT' },
+    legB: { venue: 'okx', symbol: 'BTCUSDT' },
+    spreadMode: 'absolute',
+    direction: 'short-spread',
+    anchorSpread: 0,
+    openThreshold: 1.0,
+    closeThreshold: 0.2,
+    orderNotionalUsd: 1_000,
+    maxPositionNotionalUsd: 2_500,
+    minHoldMs: 0,
+    cooldownMs: 0,
+    stopLossBps: 50,
+    useMakerLead: false,
+  };
+  const dualReport = await runReplaySimulation({
+    dataset: { meta, events: dualEvents, malformedLines: 0, duplicateDropped: 0, outOfOrderDropped: 0, sourceFormat: 'tp-rec-v1', truncated: false },
+    strategy: createReplayStrategy('dual-leg', dualParams),
+    execution: { ...DEFAULT_EXECUTION_PARAMS, latencyMs: 60, slippageBps: 0, takerFeeBps: 0 },
+    strategyParams: dualParams,
+  });
+  const dualPos2 = dualReport.trades.find(t => t.id === 2)!;
+  assert.ok(dualPos2, '仓位 #2 必须成功开仓并平仓');
+  assert.equal(dualPos2.exitReason, 'stop-loss');
+  assert.equal(dualPos2.closeTs, baseTs + 280, '仓位 #1 在途平仓期间不得饿死仓位 #2 的止损（须于 t+280 结清）');
+  assert.equal(Number(dualPos2.legA.closePrice), 105.1);
+
+  // 2) native-spread: 2 batches open; pos #1 triggers stop-loss at t=200 (pending until t=260),
+  //    pos #2 triggers stop-loss at t=220 and MUST close at t=280 without being starved by pos #1.
+  const nsEvents: ReplayEvent[] = [
+    // t=0: binance ask 100.0, okx bid 101.0 (openSpread = +100 bps >= 50) -> open pos #1 (fills at t=60)
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '99.9', ask: '100.0' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '101.0', ask: '101.1' },
+    // t=100: binance ask 100.0, okx bid 103.0 (openSpread = +300 bps) -> open pos #2 (fills at t=160)
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 100, recvTs: baseTs + 100, seq: 2, bid: '99.9', ask: '100.0' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 100, recvTs: baseTs + 100, seq: 2, bid: '103.0', ask: '103.1' },
+    // t=160: settle pos #2
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 160, recvTs: baseTs + 160, seq: 3, bid: '99.9', ask: '100.0' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 160, recvTs: baseTs + 160, seq: 3, bid: '103.0', ask: '103.1' },
+    // t=200: okx jumps to 102.4/102.5 -> pos #1 (short okx @ 101.0, buy back @ 102.5 -> -79 bps <= -50 bps) hits stop-loss (pending until t=260), pos #2 still profitable
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 200, recvTs: baseTs + 200, seq: 4, bid: '99.9', ask: '100.0' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 200, recvTs: baseTs + 200, seq: 4, bid: '102.4', ask: '102.5' },
+    // t=220: okx jumps to 104.5/104.6 -> pos #2 (short okx @ 103.0, buy back @ 104.6 -> -84 bps <= -50 bps) hits stop-loss (MUST settle at t=280)
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 220, recvTs: baseTs + 220, seq: 5, bid: '99.9', ask: '100.0' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 220, recvTs: baseTs + 220, seq: 5, bid: '104.5', ask: '104.6' },
+    // t=260 & t=280: settle both pending closes before spike
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 260, recvTs: baseTs + 260, seq: 6, bid: '99.9', ask: '100.0' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 260, recvTs: baseTs + 260, seq: 6, bid: '104.5', ask: '104.6' },
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 280, recvTs: baseTs + 280, seq: 7, bid: '99.9', ask: '100.0' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 280, recvTs: baseTs + 280, seq: 7, bid: '104.5', ask: '104.6' },
+    // t=300: adverse spike
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 300, recvTs: baseTs + 300, seq: 8, bid: '99.9', ask: '100.0' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 300, recvTs: baseTs + 300, seq: 8, bid: '115.0', ask: '115.1' },
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 400, recvTs: baseTs + 400, seq: 9, bid: '99.9', ask: '100.0' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 400, recvTs: baseTs + 400, seq: 9, bid: '115.0', ask: '115.1' },
+  ];
+  const nsParams: NativeSpreadStrategyParams = {
+    symbol: 'BTCUSDT',
+    longVenue: 'binance',
+    shortVenue: 'okx',
+    openSpreadBps: 50,
+    closeSpreadBps: 5,
+    stopLossBps: 50,
+    orderNotionalUsd: 1_000,
+    maxPositionNotionalUsd: 2_500,
+    hedgeDelayMs: 0,
+    minHoldMs: 0,
+    cooldownMs: 0,
+    sustainedMs: 0,
+    maxBatches: 2,
+  };
+  const nsReport = await runReplaySimulation({
+    dataset: { meta, events: nsEvents, malformedLines: 0, duplicateDropped: 0, outOfOrderDropped: 0, sourceFormat: 'tp-rec-v1', truncated: false },
+    strategy: createReplayStrategy('native-spread', nsParams),
+    execution: { ...DEFAULT_EXECUTION_PARAMS, latencyMs: 60, slippageBps: 0, takerFeeBps: 0 },
+    strategyParams: nsParams,
+  });
+  const nsPos2 = nsReport.trades.find(t => t.id === 2)!;
+  assert.ok(nsPos2, 'native-spread 仓位 #2 必须开平仓');
+  assert.equal(nsPos2.exitReason, 'stop-loss');
+  assert.equal(nsPos2.closeTs, baseTs + 280, 'native-spread 仓位 #2 止损须于 t+280 结清而非被仓位 #1 饿死');
+  assert.equal(Number(nsPos2.legB.closePrice), 104.6);
+});
+
+test('P1-29/P1-30 带外部 seq 多次重启续录不丢帧，且按 (venue,symbol,streamType) 独立水位', () => {
+  const dir = makeTempDir('tp-replay-seq-stream-');
+  try {
+    const recDir = join(dir, 'recordings');
+    const baseTs = 1_765_000_000_000;
+
+    // P1-29: 外部 seq=10 -> 重启 -> 连续 seq=11,12(重复12拒收),13 -> 第二次重启 -> seq=14
+    const r1 = createBoundedRecorder({
+      dir: recDir,
+      fileName: 'ext-seq.jsonl',
+      meta: { datasetId: 'ext-seq', title: 'External Seq Resume', createdAt: baseTs, instruments: sampleMeta().instruments },
+      now: () => baseTs,
+    });
+    assert.equal(r1.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 10, bid: '74.10', ask: '74.12' }), true);
+    assert.equal(r1.close(), true);
+
+    const r2 = createBoundedRecorder({
+      dir: recDir,
+      fileName: 'ext-seq.jsonl',
+      meta: { datasetId: 'ext-seq', title: 'External Seq Resume', createdAt: baseTs, instruments: sampleMeta().instruments },
+      now: () => baseTs + 1_000,
+    });
+    assert.equal(r2.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 1_000, recvTs: baseTs + 1_000, seq: 11, bid: '74.11', ask: '74.13' }), true, '重启后连续外部 seq=11 不得被 gap 吞掉');
+    assert.equal(r2.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 2_000, recvTs: baseTs + 2_000, seq: 12, bid: '74.12', ask: '74.14' }), true, '重启后连续外部 seq=12 不得丢帧');
+    assert.equal(r2.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 2_100, recvTs: baseTs + 2_100, seq: 12, bid: '74.12', ask: '74.14' }), false, '重复外部 seq=12 仍须拒收');
+    assert.equal(r2.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 3_000, recvTs: baseTs + 3_000, seq: 13, bid: '74.13', ask: '74.15' }), true);
+    assert.equal(r2.close(), true);
+
+    const r3 = createBoundedRecorder({
+      dir: recDir,
+      fileName: 'ext-seq.jsonl',
+      meta: { datasetId: 'ext-seq', title: 'External Seq Resume', createdAt: baseTs, instruments: sampleMeta().instruments },
+      now: () => baseTs + 4_000,
+    });
+    assert.equal(r3.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 4_000, recvTs: baseTs + 4_000, seq: 14, bid: '74.14', ask: '74.16' }), true, '二次重启后连续外部 seq=14 仍不得丢帧');
+    assert.equal(r3.close(), true);
+
+    const parsedSeq = parseRecordingBuffer(readFileSync(join(recDir, 'ext-seq.jsonl')));
+    assert.equal(parsedSeq.malformedLines, 0);
+    assert.equal(parsedSeq.duplicateDropped, 0);
+    assert.equal(parsedSeq.outOfOrderDropped, 0);
+    const quotes = parsedSeq.events.filter(e => e.type === 'quote');
+    const gaps = parsedSeq.events.filter(e => e.type === 'gap');
+    assert.equal(gaps.length, 2, '两次重启须保留两条 restart_resume gap');
+    assert.deepEqual(quotes.map(q => q.bid), ['74.1', '74.11', '74.12', '74.13', '74.14']);
+
+    // P1-30: 录制器与解析器按 (venue,symbol,streamType) 独立维护水位，mark/funding 不得误杀稍晚抵达的 quote/depth
+    const rStream = createBoundedRecorder({
+      dir: recDir,
+      fileName: 'multi-stream.jsonl',
+      meta: { datasetId: 'multi-stream', title: 'Multi Stream Watermarks', createdAt: baseTs, instruments: sampleMeta().instruments },
+      now: () => baseTs + 500,
+    });
+    assert.equal(rStream.record({ type: 'mark', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 100, recvTs: baseTs + 110, seq: 1, markPrice: '74.11' }), true);
+    assert.equal(rStream.record({ type: 'funding', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 200, recvTs: baseTs + 210, seq: 1, rate: '0.0001', intervalHours: 8 }), true);
+    assert.equal(rStream.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 80, recvTs: baseTs + 220, seq: 10, bid: '74.10', ask: '74.12' }), true, 'mark/funding 之后到来的 quote（sourceTs 更小）不得被误丢');
+    assert.equal(rStream.record({ type: 'depth', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 85, recvTs: baseTs + 230, seq: 11, bids: [{ price: '74.10', qty: '5' }], asks: [{ price: '74.12', qty: '5' }] }), true);
+    assert.equal(rStream.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 70, recvTs: baseTs + 240, seq: 12, bid: '74.09', ask: '74.11' }), false, '同 book 流内 sourceTs 回退仍须拦截');
+    assert.equal(rStream.record({ type: 'mark', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 90, recvTs: baseTs + 250, seq: 2, markPrice: '74.10' }), false, '同 mark 流内 sourceTs 回退仍须拦截');
+    assert.equal(rStream.close(), true);
+    assert.equal(rStream.stats().droppedOutOfOrder, 2);
+
+    const parsedStream = parseRecordingBuffer(readFileSync(join(recDir, 'multi-stream.jsonl')));
+    assert.equal(parsedStream.malformedLines, 0);
+    assert.equal(parsedStream.duplicateDropped, 0);
+    assert.equal(parsedStream.outOfOrderDropped, 0);
+    assert.deepEqual(parsedStream.events.map(e => e.type), ['mark', 'funding', 'quote', 'depth']);
+
+    // 直接测试 parseRecordingText 独立水位（含跨流不丢帧 + 同流回退拒收）
+    const directText = [
+      JSON.stringify(sampleMeta('direct-stream')),
+      JSON.stringify({ type: 'mark', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 100, recvTs: baseTs + 105, seq: 1, markPrice: '74.11' }),
+      JSON.stringify({ type: 'funding', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 150, recvTs: baseTs + 155, seq: 2, rate: '0.0001', intervalHours: 8 }),
+      JSON.stringify({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 85, recvTs: baseTs + 160, seq: 3, bid: '74.10', ask: '74.12' }),
+      JSON.stringify({ type: 'depth', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 90, recvTs: baseTs + 165, seq: 4, bids: [{ price: '74.10', qty: '5' }], asks: [{ price: '74.12', qty: '5' }] }),
+      JSON.stringify({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 80, recvTs: baseTs + 170, seq: 5, bid: '74.09', ask: '74.11' }), // 同流回退 -> 拒收
+    ].join('\n');
+    const parsedDirect = parseRecordingText(directText);
+    assert.equal(parsedDirect.outOfOrderDropped, 1);
+    assert.equal(parsedDirect.duplicateDropped, 0);
+    assert.equal(parsedDirect.events.length, 4);
+  } finally {
+    removeTempDir(dir);
+  }
 });

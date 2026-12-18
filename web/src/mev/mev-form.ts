@@ -303,6 +303,72 @@ export function revertSettingsSync(state: SettingsSyncState, server: Settings): 
   return { form: settingsForm(server), baseline: server, lastServerJson: settingsKey(server), pendingSavedJson: null, touched: false };
 }
 
+/** 确认弹窗期间核验状态、身份与全量风控/二期参数是否发生任何变化。 */
+export function startSnapshotUnchanged(seen: MevStateView, latest: MevStateView): boolean {
+  return latest.chainId === seen.chainId
+    && latest.operator === seen.operator
+    && latest.executor === seen.executor
+    && latest.owner === seen.owner
+    && (latest.fault ?? null) === (seen.fault ?? null)
+    && (latest.haltReason ?? null) === (seen.haltReason ?? null)
+    && latest.worker.mode === seen.worker.mode
+    && latest.worker.workerId === seen.worker.workerId
+    && latest.worker.urlHost === seen.worker.urlHost
+    && latest.worker.instanceId === seen.worker.instanceId
+    && settingsKey(latest.settings) === settingsKey(seen.settings);
+}
+
+export interface TodayProfitSummary {
+  totalUsd: number | null;
+  value: string;
+  tone: 'up' | '';
+  missingSymbols: string[];
+  missingNote: string | null;
+}
+
+/** 汇总今日归 owner 净利（L228）：全缺价显 —，部分缺价明确标注不静默当 0 累加。 */
+export function summarizeTodayProfits(profits: MevStateView['today']['profits']): TodayProfitSummary {
+  if (!profits.length) {
+    return { totalUsd: null, value: '—', tone: '', missingSymbols: [], missingNote: null };
+  }
+  let sum = 0;
+  let priced = 0;
+  const missingSymbols: string[] = [];
+  for (const item of profits) {
+    if (typeof item.usd === 'number' && Number.isFinite(item.usd)) {
+      sum += item.usd;
+      priced++;
+    } else {
+      missingSymbols.push(item.symbol);
+    }
+  }
+  if (priced === 0) {
+    return {
+      totalUsd: null,
+      value: '—',
+      tone: '',
+      missingSymbols,
+      missingNote: `缺价暂无法折算美元（${missingSymbols.join('、')}）`,
+    };
+  }
+  if (missingSymbols.length > 0) {
+    return {
+      totalUsd: sum,
+      value: `${usd(sum)}（部分）`,
+      tone: sum > 0 ? 'up' : '',
+      missingSymbols,
+      missingNote: `部分资产缺价未计入（${missingSymbols.join('、')}）`,
+    };
+  }
+  return {
+    totalUsd: sum,
+    value: usd(sum),
+    tone: sum > 0 ? 'up' : '',
+    missingSymbols: [],
+    missingNote: null,
+  };
+}
+
 /** 现在能不能开始实盘；不能时给出原因（服务端和远端 Worker 还会再核对一遍）。 */
 export function startBlocker(view: MevStateView): string | null {
   if (view.worker?.status === 'incompatible') return '远端 Worker 协议版本不兼容，请先升级主平台或节点 Worker';

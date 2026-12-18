@@ -533,3 +533,72 @@ test('本地 IPC JSON-RPC 客户端（node:net Unix socket / Windows Named Pipe�
   assert.equal(batch[0]?.ok, true);
   assert.equal(batch[1]?.ok, false);
 });
+
+test('P1-4 MEV-Share 慢 Relay 回调落于已结清行之后不得覆写终态（markSendOutcome 条件守卫）', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-mev-backrun-p14-'));
+  const store = openMevStore(join(dir, MEV_FILE));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const poolAddr = '0x00000000000000000000000000000000feed0011';
+  const [uniswap, sushiV3] = FACTORIES.filter(f => f.kind === KIND_V3);
+  const p1: Pool = { id: poolAddr, address: poolAddr, factory: uniswap!.address, kind: KIND_V3, token0: USDC, token1: WETH, feePpm: 500 };
+  const p2: Pool = { id: '0x00000000000000000000000000000000feed0012', address: '0x00000000000000000000000000000000feed0012', factory: sushiV3!.address, kind: KIND_V3, token0: USDC, token1: WETH, feePpm: 500 };
+  const cycle: Cycle = { id: `${p1.id}>${p2.id}`, start: WETH, hops: [{ pool: p1, tokenIn: WETH, tokenOut: USDC }, { pool: p2, tokenIn: USDC, tokenOut: WETH }] };
+  const chain = createFakeChain({
+    executor: EXECUTOR, owner: OWNER, operator: OPERATOR,
+    tokens: [{ address: WETH, symbol: 'WETH', decimals: 18 }, { address: USDC, symbol: 'USDC', decimals: 6 }],
+    pools: [],
+    profit: call => call.amountIn / 50n,
+  });
+  const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
+  let releaseRelay!: () => void;
+  let relayEntered!: () => void;
+  const entered = new Promise<void>(r => { relayEntered = r; });
+  const backrunner = createMevShareBackrunner({
+    rpc, store, chainId: ETH_CHAIN_ID, executor: EXECUTOR, operator: OPERATOR, privateKey: HOT_KEY, identityPrivateKey: ID_KEY,
+    now: () => chain.state.timestamp * 1000,
+    sign: signTransaction,
+    getHead: () => ({ number: chain.state.block, hash: '0x' + 'aa'.repeat(32), timestamp: chain.state.timestamp, baseFee: 500_000_000n }),
+    getAccount: () => ({ head: chain.state.block, nonce: 0, balance: 2n * 10n ** 17n }),
+    getSettings: () => ({ ...DEFAULT_SETTINGS, mevShareEnabled: true, submitMode: 'bundle', minNetUsd: 1 }),
+    getCycles: () => [cycle],
+    getTokens: () => new Map([[WETH, { address: WETH, symbol: 'WETH', decimals: 18 }], [USDC, { address: USDC, symbol: 'USDC', decimals: 6 }]]),
+    getPrices: () => new Map([[WETH, 3_400 / 1e18], [USDC, 1 / 1e6]]),
+    getUsable: () => new Set([p1.id, p2.id]),
+    isLive: () => true,
+    canSend: () => null,
+    pathText: () => 'WETH -> USDC -> WETH',
+    relayUrl: 'https://relay.flashbots.net',
+    fetchImpl: async () => {
+      relayEntered();
+      await new Promise<void>(r => { releaseRelay = r; });
+      throw new Error('relay response timeout');
+    },
+  });
+
+  const hintPromise = backrunner.handleHint({
+    hash: '0x' + 'ef'.repeat(32),
+    txs: [],
+    logs: [{ address: poolAddr, topics: ['0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67'], data: '0x' }],
+    matchedAddresses: [poolAddr],
+    matchedPoolIds: [],
+    hasSwapTopic: true,
+    mevGasPrice: null,
+    gasUsed: null,
+    receivedAt: Date.now(),
+  });
+  await entered;
+  const open = store.openTxs();
+  assert.equal(open.length, 1);
+  const hash = open[0]!.hash;
+  // 并发结清（模拟链上已先于慢 Relay 超时回包完成最终确认）
+  store.settleTx(hash, 'success', chain.state.timestamp * 1000, {
+    block: chain.state.block + 1, blockHash: '0x' + '99'.repeat(32), feeWei: 1000n, profit: 5000n, bribeWei: 2000n,
+  });
+  releaseRelay();
+  await hintPromise;
+
+  const after = store.recentTxs(5).find(tx => tx.hash === hash)!;
+  assert.equal(after.status, 'success', '慢 Relay 超时回调绝不能将已结清行覆写回 unknown');
+  assert.equal(after.block, chain.state.block + 1);
+  assert.equal(store.openTxs().length, 0);
+});

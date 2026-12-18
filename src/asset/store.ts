@@ -9,6 +9,7 @@
 // fills-service.ts): they read the saved connections of the open file on every use and live as long as the store.
 import { lstatSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { anySignal } from '../any-signal.mjs';
 import type { AssetDb, SnapshotDb } from './db.ts';
 import type { DexAccountsState } from '../dex/keys.ts';
 import { assertOwnFiles, openAssetDb } from './db.ts';
@@ -134,7 +135,7 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
    * exchange's message (nothing saved); a credential that cannot be opened, the network and the database are errors the
    * HTTP layer answers with 503. The sync answers the ledger as it is when the last attempt was less than 30 s ago.
    */
-  sync(body: unknown): Promise<AssetLedgerView>;
+  sync(body: unknown, options?: { signal?: AbortSignal }): Promise<AssetLedgerView>;
   connect(body: unknown, generation?: string): Promise<AssetLedgerView>;
   disconnect(body: unknown, generation?: string): Promise<AssetLedgerView>;
   saveAsterAccount(body: unknown, editing: boolean, generation?: string): Promise<AssetLedgerView>;
@@ -200,8 +201,17 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
   const vault = dataDirVault(dirname(file));
   const positionsService = createPositionsService({ now, fetcher: shared.fetcher, ...(variationalSession ? { variationalSession } : {}), ...positionsOptions });
   const fillsService = createFillsService({ now, fetcher, ...fillsOptions });
+  const abortableFetcher = (base: Fetcher, signal: AbortSignal): Fetcher => (input, init) => {
+    const combined = init?.signal ? anySignal([init.signal, signal]) : signal;
+    return base(input, { ...init, signal: combined });
+  };
   // Other ledger writes only peek. An asset sync refreshes the same cache alongside balance reads.
-  const context = (database: AssetDb, lease: SyncLease): SyncContext => ({ database, lease, vault, sources, now, positions: positionsService.peek, ...(dexAccounts ? { dexAccounts } : {}), ...(dexSpreadInactive ? { dexSpreadInactive } : {}), ...(variationalSession ? { variationalSession } : {}), ...(evm ? { evm } : {}), ...(capRewards ? { capRewards } : {}) });
+  const context = (database: AssetDb, lease: SyncLease, signal?: AbortSignal): SyncContext => {
+    const roundSources = signal
+      ? { ...liveSources(abortableFetcher(fetcher, signal), { fetcher: abortableFetcher(shared.fetcher, signal), reset: shared.reset }), ...replaced }
+      : sources;
+    return { database, lease, vault, sources: roundSources, now, positions: positionsService.peek, ...(dexAccounts ? { dexAccounts } : {}), ...(dexSpreadInactive ? { dexSpreadInactive } : {}), ...(variationalSession ? { variationalSession } : {}), ...(evm ? { evm } : {}), ...(capRewards ? { capRewards } : {}), ...(signal ? { signal } : {}) };
+  };
   const peek = positionsService.peek;
   // Why the open handle is read-only: the files are not the service's to write, or another writer held the file too long.
   let handle: AssetDb | null = null, opened = '', writable = false, busy = false;
@@ -415,9 +425,12 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       await locked(generation, async (database, lease) => writes.editFx(database, lease, await readLedger(database, false, now(), sharedVarView()), fx, now(), peek));
       return ledger();
     },
-    async sync() {
+    async sync(_body?: unknown, options?: { signal?: AbortSignal }) {
+      const signal = options?.signal;
+      if (signal?.aborted) return ledger();
       await locked(undefined, async (database, lease) => {
-        await sync.refresh(context(database, lease), () => positionsService.refreshForSnapshot(() => handle, vault.unseal));
+        if (signal?.aborted) return;
+        await sync.refresh(context(database, lease, signal), () => positionsService.refreshForSnapshot(() => handle, vault.unseal, signal));
       });
       return ledger();
     },

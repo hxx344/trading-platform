@@ -1258,8 +1258,8 @@ test('全局风险总览：模拟/观察/影子模块不计入健康度计数与
         attentionCount: 1,
       }),
     },
-    mevState: () => ({ mode: 'observe', haltReason: '观察期日亏损触限' }),
-    fundingbookState: () => ({ settings: { enabled: true }, running: true, solving: true }),
+    mevState: () => ({ mode: 'observe', haltReason: '用户停止' }),
+    fundingbookState: () => ({ settings: { enabled: true }, running: true, solving: true, roundError: '模拟回测拉取超时' }),
   });
 
   const byKey = (key: string) => overview.strategies.find(s => s.key === key);
@@ -1278,8 +1278,9 @@ test('全局风险总览：模拟/观察/影子模块不计入健康度计数与
   const mev = byKey('mev');
   assert.equal(mev?.simulated, true);
   assert.equal(mev?.attentionCount, 0);
-  assert.equal(mev?.level, 'warn');
+  assert.equal(mev?.level, 'normal');
   assert.equal(byKey('fundingbook')?.simulated, true);
+  assert.equal(byKey('fundingbook')?.level, 'warn', '模拟资金费出错不标红');
 
   const sum = overview.strategySummary;
   assert.equal(sum.attentionTotal, 0);
@@ -1322,4 +1323,120 @@ test('全局风险总览：实盘 Apyx 的嵌套 kyber.activeOrders 计入未决
   const apyx = overview.strategies.find(s => s.key === 'apyx-exec');
   assert.equal(apyx?.pendingCount, 2, '两处 Kyber 列表按哈希去重，观察单不计');
   assert.equal(apyx?.simulated, undefined);
+});
+
+test('全局风险总览：模拟/观察模式下出现真实风险（MEV异常停机/未结交易、接针实盘残留、Apyx停机/链上在途）不得被排除', async () => {
+  const now = Date.UTC(2026, 11, 18, 13, 0, 0);
+  const overview = await collectGlobalRiskOverview({
+    now: () => now,
+    mevState: () => ({
+      mode: 'observe',
+      haltReason: '连续回滚达上限',
+      transactions: [{ hash: '0x1', status: 'sent' }],
+      today: { reservedEth: 0.05 },
+    }),
+    cexWickState: () => ({
+      status: 'halted',
+      mode: 'shadow',
+      marginGuarded: true,
+      venues: { gate: { configured: true, activeOrders: 7, freeRatio: 0.05, marginGuarded: true } },
+      positions: [{ id: 'w-live', mode: 'live', symbol: 'ETHUSDT', direction: 'long_catch', status: 'hedged', catchQty: '2', catchAvgPrice: '2000' }],
+    }),
+    apyx: {
+      view: () => ({}),
+      execState: () => ({
+        status: 'running',
+        mode: 'observe',
+        activeOrders: [{ id: 'obs-1', mode: 'observe' }],
+        activePositions: [],
+        wallet: { pendingApproves: [{ hash: '0xa' }], pendingVaultTxs: [{ hash: '0xb' }] },
+      }),
+      flashLoopState: () => ({
+        status: 'halted',
+        mode: 'observe',
+        activePositions: [{ id: 'fl-obs', mode: 'observe', status: 'open' }],
+        wallet: { pendingFinalityTxCount: 1, onchain: { error: 'RPC 节点超时', checkedAt: now } },
+      }),
+    },
+  });
+  const byKey = (key: string) => overview.strategies.find(s => s.key === key);
+  const mev = byKey('mev');
+  assert.equal(mev?.simulated, undefined, 'MEV 异常停机或有未结链上交易必须计入');
+  assert.equal(mev?.state, 'error');
+  assert.equal(mev?.level, 'danger');
+  assert.equal(mev?.attentionCount, 1);
+  assert.equal(mev?.pendingCount, 1);
+
+  const wick = byKey('cex-wick');
+  assert.equal(wick?.simulated, undefined, '接针影子模式仍有实盘仓时必须计入');
+  assert.equal(wick?.state, 'error');
+  assert.equal(wick?.level, 'danger');
+  assert.equal(wick?.pendingCount, 0, '影子模式不计虚拟挂单');
+  assert.equal(overview.risk.venueMargins.length, 1, '有实盘仓残留时保留保证金水位');
+
+  const apyx = byKey('apyx-exec');
+  assert.equal(apyx?.simulated, undefined, '观察模式有链上在途交易时必须计入');
+  assert.equal(apyx?.pendingCount, 2);
+
+  const loop = byKey('apyx-flash-loop');
+  assert.equal(loop?.simulated, undefined, '循环贷 halted/链上在途/链上错误必须计入');
+  assert.equal(loop?.state, 'error');
+  assert.equal(loop?.pendingCount, 1);
+  assert.match(loop?.summary ?? '', /仓位 0/);
+
+  // Pure observe flash-loop with observe-only position is excluded and shows live position count 0.
+  const pureLoop = await collectGlobalRiskOverview({
+    now: () => now,
+    apyx: {
+      view: () => ({}),
+      flashLoopState: () => ({
+        status: 'running',
+        mode: 'observe',
+        activePositions: [{ id: 'fl-obs', mode: 'observe', status: 'open' }],
+        wallet: { pendingFinalityTxCount: 0, onchain: { checkedAt: now } },
+      }),
+    },
+  });
+  const pureLoopCard = pureLoop.strategies.find(s => s.key === 'apyx-flash-loop');
+  assert.equal(pureLoopCard?.simulated, true);
+  assert.match(pureLoopCard?.summary ?? '', /仓位 0.*（观察，不计入）/);
+});
+
+test('全局风险总览：hl-xyz 手动单腿与资产账本 hyperliquid/xyz 缓存同所同向去重', async () => {
+  const now = Date.UTC(2026, 11, 18, 13, 0, 0);
+  const overview = await collectGlobalRiskOverview({
+    now: () => now,
+    nativeState: () => ({
+      rules: [],
+      jobs: [],
+      portfolio: {
+        summary: { complete: true, balanceComplete: true },
+        pairs: [],
+        unmatched: [
+          { symbol: 'NVDA', venue: 'hl-xyz', side: 'short', notional: 40_000, manual: true },
+        ],
+        accounts: [],
+      },
+    }),
+    asset: {
+      ledger: async () => ({ imported: false }),
+      dailyChanges: async () => ({}),
+      cachedPositions: async () => ({
+        exchanges: [{
+          exchange: 'hyperliquid',
+          scopes: [{
+            id: 'xyz',
+            status: 'live',
+            positions: [{ symbol: 'xyz:NVDA', side: 'short', notionalUsd: 40_000 }],
+          }],
+        }],
+      }),
+    },
+  });
+  const nvda = overview.risk.symbolExposures.find(s => s.symbol === 'NVDA');
+  assert.equal(nvda?.grossNotionalUsd, 40_000, '资产账本 hyperliquid/xyz 映射为 hl-xyz 后应去重而非重复叠加');
+  assert.equal(nvda?.netDeltaUsd, -40_000);
+  assert.equal(nvda?.manualNetUsd, -40_000);
+  assert.equal(nvda?.level, 'normal');
+  assert.equal(overview.risk.level, 'normal');
 });

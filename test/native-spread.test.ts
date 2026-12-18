@@ -3896,6 +3896,26 @@ test('原生未配平单腿的手动标记：数量内为手动，加仓后待�
   const occupied = summarizeNativePortfolio([account('0.03'), short], [rule], ['binance', 'bybit'], 1, undefined, 1, marks);
   assert.equal(occupied.unmatched[0]!.ruleId, 'rule-1');
   assert.deepEqual([occupied.unmatched[0]!.manual, occupied.summary.unmatchedCount, occupied.summary.manualCount], [false, 1, 0]);
+
+  // Active rule with 0 position on the opposite venue (single-leg residual) still owns this leg and must never be hidden as manual.
+  const singleLegRule = summarizeNativePortfolio([account('0.03')], [rule], ['binance', 'bybit'], 1, undefined, 1, marks);
+  assert.equal(singleLegRule.unmatched[0]!.ruleId, 'rule-1');
+  assert.deepEqual([singleLegRule.unmatched[0]!.manual, singleLegRule.unmatched[0]!.manualStale, singleLegRule.summary.unmatchedCount, singleLegRule.summary.manualCount], [false, false, 1, 0]);
+
+  // Equity symbol rule (NVDAUSDT) matches hl-xyz xyz:NVDA even when opposite venue has 0 position.
+  const eqAccount: NativeAccountPortfolioView = {
+    venue: 'hl-xyz', accountId: '***1001', accountMode: 'standard',
+    balance: { data: null, receivedAt: null, failedAt: null, error: null },
+    positions: {
+      data: [{ ...position('2'), symbol: 'xyz:NVDA', venueSymbol: 'xyz:NVDA', canonicalBase: 'NVDA', assetClass: 'equity', tradableNative: true }],
+      receivedAt: 1, failedAt: null, error: null,
+    },
+  };
+  const eqMarks = new Map([['hl-xyz:***1001:xyz:NVDA:long:', '5']]);
+  const eqRule = { id: 'rule-eq', phase: 'holding', ticket: { symbol: 'NVDAUSDT', longVenue: 'hl-xyz' as const, shortVenue: 'binance' as const } };
+  const eqOccupied = summarizeNativePortfolio([eqAccount], [eqRule], ['hl-xyz', 'binance'], 1, undefined, 1, eqMarks);
+  assert.equal(eqOccupied.unmatched[0]!.ruleId, 'rule-eq');
+  assert.deepEqual([eqOccupied.unmatched[0]!.manual, eqOccupied.unmatched[0]!.manualStale], [false, false]);
 });
 
 test('原生手动持仓标记按当前账户落盘，减仓保留，加仓待重新确认，平仓后自动失效', () => fixture(async h => {
@@ -3915,7 +3935,12 @@ test('原生手动持仓标记按当前账户落盘，减仓保留，加仓待�
 
   h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.02');
   state = await h.ex.refreshNativePortfolio();
-  assert.deepEqual([state.portfolio.unmatched[0]!.manual, rows().length], [true, 1]);
+  assert.deepEqual([state.portfolio.unmatched[0]!.manual, rows().length, rows()[0]!.quantity], [true, 1, '0.02'], '减仓时同步收紧已确认数量');
+
+  // Re-growing above the tightened cap (0.025 < original 0.03) must still require re-confirmation.
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.025');
+  state = await h.ex.refreshNativePortfolio();
+  assert.deepEqual([state.portfolio.unmatched[0]!.manual, state.portfolio.unmatched[0]!.manualStale], [false, true]);
 
   h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.05');
   state = await h.ex.refreshNativePortfolio();
@@ -3938,4 +3963,86 @@ test('原生手动持仓标记按当前账户落盘，减仓保留，加仓待�
   state = await h.ex.refreshNativePortfolio();
   assert.equal(state.portfolio.unmatched.length, 0);
   assert.deepEqual(rows(), []);
+}));
+
+test('原生手动持仓边界：不完整快照禁止新标但可取消、余量归零清理、活跃单腿规则拒标、失锁不越权、建表失败不拖垮规则', () => fixture(async h => {
+  const rows = () => h.store.db.prepare('SELECT account_key,venue_symbol,side,margin_mode,quantity FROM native_manual_positions').all().map(row => ({ ...row }));
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.03', '98000');
+  let state = await h.ex.refreshNativePortfolio();
+  const leg = state.portfolio.unmatched[0]!;
+  const body = { venue: 'binance', accountId: leg.accountId, venueSymbol: leg.venueSymbol, side: 'long', marginMode: leg.marginMode, manual: true };
+  h.ex.markNativeManual(body, SESSION);
+
+  // 1) Incomplete snapshot (bybit failed) blocks manual=true (409 native_portfolio_incomplete), allows manual=false.
+  const bybitVenue = h.bybit as VenueConnector, readBybit = bybitVenue.nativePositions;
+  bybitVenue.nativePositions = async () => { throw new Error('Bybit 暂时超时'); };
+  state = await h.ex.refreshNativePortfolio();
+  assert.equal(state.portfolio.summary.complete, false);
+  assert.throws(() => h.ex.markNativeManual(body, SESSION), { code: 'native_portfolio_incomplete', status: 409 });
+  state = h.ex.markNativeManual({ ...body, manual: false }, SESSION);
+  assert.deepEqual(rows(), []);
+  bybitVenue.nativePositions = readBybit;
+
+  // 2) Paired (0.5 long + 0.5 short) + manual (0.5 long): closing the manual 0.5 leaves unmatched=0 (gross still 0.5) -> mark deleted.
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '1.0', '98000');
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, 'BTCUSDT', 'short', '0.5', '98500');
+  state = await h.ex.refreshNativePortfolio();
+  assert.equal(state.portfolio.unmatched.length, 1);
+  assert.equal(state.portfolio.unmatched[0]!.quantity, '0.5');
+  h.ex.markNativeManual(body, SESSION);
+  assert.equal(rows()[0]!.quantity, '0.5');
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.5', '98000');
+  state = await h.ex.refreshNativePortfolio();
+  assert.equal(state.portfolio.unmatched.length, 0);
+  assert.deepEqual(rows(), [], '未配对余量归零后即使总持仓仍大于零也必须清掉手动标记');
+  // Later short leg closes: remaining 0.5 long is a residual, NOT hidden as manual.
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, 'BTCUSDT', 'short', '0');
+  state = await h.ex.refreshNativePortfolio();
+  assert.deepEqual([state.portfolio.unmatched[0]!.manual, state.portfolio.unmatched[0]!.manualStale], [false, false]);
+
+  // 3) Active rule with 0 opposite position owns the single-leg residual and blocks manual mark.
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0');
+  h.binance.setBook('BTCUSDT', { bid: '98999', ask: '99000' });
+  h.bybit.setBook('BTCUSDT', { bid: '99010', ask: '99011' });
+  const plan = await h.ex.nativePreview(auto, SESSION);
+  h.ex.startNative(confirm(plan.id), SESSION);
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.5', '98000');
+  state = await h.ex.refreshNativePortfolio();
+  assert.ok(state.portfolio.unmatched[0]!.ruleId);
+  assert.throws(() => h.ex.markNativeManual(body, SESSION), { code: 'native_manual', status: 409 });
+  h.ex.stopNative(state.rules[0]!.id);
+  state = await h.ex.refreshNativePortfolio();
+  assert.equal(state.portfolio.unmatched[0]!.ruleId, null);
+  h.ex.markNativeManual(body, SESSION);
+  assert.equal(rows().length, 1);
+
+  // 4) Writer lease lost mid-refresh skips pruning cleanly; subsequent markNativeManual fails with 503 writer_lost.
+  const bnVenue = h.binance as VenueConnector, readBn = bnVenue.nativePositions!;
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0');
+  bnVenue.nativePositions = async (...args) => {
+    const out = await readBn.apply(bnVenue, args);
+    h.store.db.prepare("UPDATE writer SET owner = 'other-writer', generation = generation + 1 WHERE id = 1").run();
+    return out;
+  };
+  await h.ex.refreshNativePortfolio();
+  bnVenue.nativePositions = readBn;
+  assert.equal(rows().length, 1, '刷新途中失锁时不得越权修改 native_manual_positions');
+  assert.throws(() => h.ex.markNativeManual({ ...body, manual: false }, SESSION), { code: 'writer_lost', status: 503 });
+
+  // 5) Manual table init failure must not disable nativeRules.
+  h.ex.close();
+  h.store.db.prepare('DELETE FROM writer').run();
+  const origExec = h.store.db.exec.bind(h.store.db);
+  h.store.db.exec = (sql: string) => {
+    if (sql.includes('native_manual_positions')) throw new Error('injected table init failure');
+    return origExec(sql);
+  };
+  try {
+    h.ex = createExecutor({ store: h.store, connectors: [h.binance, h.bybit], now: () => h.clock.now, nativeRules: createNativeRules });
+    assert.equal(h.ex.acquire(), true);
+    assert.equal(h.ex.nativeState().error, null, '手动标记表初始化失败不影响自动规则加载');
+    assert.throws(() => h.ex.markNativeManual(body, SESSION), { code: 'native_unavailable', status: 503 });
+  } finally {
+    h.store.db.exec = origExec;
+  }
 }));

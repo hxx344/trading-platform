@@ -81,11 +81,11 @@ async function usdcQuote(fetcher: typeof fetch): Promise<{ price: number; at: nu
   }
 }
 
-export async function syncVariational(c: VariationalCredential, fetcher: typeof fetch = fetch, portfolioReader: (c: VariationalCredential) => Promise<number | string> = readVariationalPythonBalance): Promise<{ total: number; details: Balance[]; updatedAt: string }> {
+export async function syncVariational(c: VariationalCredential, fetcher: typeof fetch = fetch, portfolioReader: (c: VariationalCredential, signal?: AbortSignal) => Promise<number | string> = readVariationalPythonBalance, signal?: AbortSignal): Promise<{ total: number; details: Balance[]; updatedAt: string }> {
   // vr-token is a full web session, not a read-only API key. The application only reads this portfolio.
   validateVariationalCredential(c);
   let balance: number | string;
-  try { balance = await portfolioReader(c); }
+  try { balance = await portfolioReader(c, signal); }
   catch (error) {
     if (error instanceof Error && SAFE_ERRORS.has(error.message)) throw error;
     throw new Error(FAILED);

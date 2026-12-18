@@ -156,9 +156,9 @@ C2 将即时开仓判断接入生产规则与离线回放。生产先核验两�
 
 「未配平单腿敞口」表的每行有「标记为手动」/「取消标记」按钮，用来确认这条单腿是有意保留的，不再计入待核。只改记录，不下单。
 - **存储**：模块专用表 `native_manual_positions`，主键为（`account_key`、`venue_symbol`、`side`、`margin_mode`），另存确认时的未配对数量 `quantity`、操作会话和时间。`account_key` 是服务端的完整账户键，页面只看到打码账户。只有当前已绑定账户的记录会生效，换绑账户后旧记录不再匹配。
-- **口径**：`unmatched` 每项新增 `manual` 和 `manualStale`。未配对数量不超过确认数量且没有规则占用时 `manual: true`；超过确认数量时 `manualStale: true`（页面显示「加仓后需重新确认」），这种情况仍算待核。`summary.unmatchedCount` 只数非手动条数，日报和变化提醒随之变化；`summary.manualCount` 是已标记的条数。
-- **失效**：每次刷新持仓后，按完整且无错误的读取结果检查。该账户同一合约、同方向、同保证金模式的持仓已不存在（平仓或反向）时删除标记，减仓保留。读取失败不删。
-- **接口**：`POST /api/native-spread/manual-position`，请求体 `{ venue, accountId（打码值）, venueSymbol, side, marginMode?, manual }`，需要登录会话，只读令牌和缺少执行器头的请求被拒。打码账户和当前绑定不一致时返回 409 `native_account_changed`。标记时该单腿须在当前未配平列表中且没有规则占用，否则返回 409 `native_manual`。成功返回最新的 `/api/native-spread/state` 内容。
+- **口径**：`unmatched` 每项新增 `manual` 和 `manualStale`。未配对数量不超过确认数量且没有活跃规则占用时 `manual: true`；超过确认数量时 `manualStale: true`（页面显示「加仓后需重新确认」，同时提供「按当前数量重新确认」和「取消标记」），这种情况仍算待核。活跃规则即使对侧仓位为 0（单腿残仓）也会归属到该规则的 `ruleId`，不视为手动仓位。`summary.unmatchedCount` 只数非手动条数，日报和变化提醒随之变化；`summary.manualCount` 是已标记的条数。
+- **失效与收紧**：每次刷新持仓后在单写者租约围栏下检查。全部绑定账户完整且无错误读取时，按当前未配对余量校对：余量归零（平仓、反向或已被配对消化）时删除标记，减仓时把已确认 `quantity` 同步收紧到当前余量，防止后续再加仓时被旧上限掩盖。若部分账户本次读取失败，只对无错误账户按总持仓清理或收紧；读取失败的账户不删标记。
+- **接口**：`POST /api/native-spread/manual-position`，请求体 `{ venue, accountId（打码值）, venueSymbol, side, marginMode?, manual }`，需要登录会话，只读令牌和缺少执行器头的请求被拒，写入受单写者围栏保护（失锁返回 503 `writer_lost`）。打码账户和当前绑定不一致时返回 409 `native_account_changed`。标记（`manual: true`）要求当前全部绑定账户的持仓快照完整（否则返回 409 `native_portfolio_incomplete`），且该单腿须在当前未配平列表中且没有规则占用（否则返回 409 `native_manual`）；取消标记（`manual: false`）不受快照不完整限制。成功返回最新的 `/api/native-spread/state` 内容。
 - **回滚**：旧版本不读这张表，可直接回退，无需迁移；回退后单腿重新全部计入待核。回滚版本 v0.318.2。
 - **影响面与范围外**（R3：模块状态库新增表）：只影响组合视图口径、日报未配对计数和全平台总览，不改下单、平仓、对冲、恢复和规则触发。标记接口不要求二次认证（只改展示口径，不动资金）；不提供批量标记。
 

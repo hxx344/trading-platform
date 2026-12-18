@@ -386,8 +386,13 @@ export function summarizeNativePortfolio(
   };
 
   for (const rule of activeRules) {
-    const longs = rawLegs.filter(leg => (leg.assetClass === 'crypto' || leg.assetClass === 'equity') && leg.tradableNative && leg.row.symbol === rule.ticket.symbol && leg.row.side === 'long' && leg.account.venue === rule.ticket.longVenue && cmp(leg.rem, '0') > 0);
-    const shorts = rawLegs.filter(leg => (leg.assetClass === 'crypto' || leg.assetClass === 'equity') && leg.tradableNative && leg.row.symbol === rule.ticket.symbol && leg.row.side === 'short' && leg.account.venue === rule.ticket.shortVenue && cmp(leg.rem, '0') > 0);
+    const matchesRuleSymbol = (leg: MutableLeg) => leg.row.symbol === rule.ticket.symbol
+      || (leg.assetClass === 'equity' && `${leg.base}USDT` === rule.ticket.symbol);
+    const longs = rawLegs.filter(leg => (leg.assetClass === 'crypto' || leg.assetClass === 'equity') && leg.tradableNative && matchesRuleSymbol(leg) && leg.row.side === 'long' && leg.account.venue === rule.ticket.longVenue && cmp(leg.rem, '0') > 0);
+    const shorts = rawLegs.filter(leg => (leg.assetClass === 'crypto' || leg.assetClass === 'equity') && leg.tradableNative && matchesRuleSymbol(leg) && leg.row.side === 'short' && leg.account.venue === rule.ticket.shortVenue && cmp(leg.rem, '0') > 0);
+    // Mark single-leg rule ownership even when the opposite leg has zero position, so a residual leg can never be masked as manual.
+    for (const long of longs) long.ruleId ??= rule.id;
+    for (const short of shorts) short.ruleId ??= rule.id;
     for (const long of longs) {
       for (const short of shorts) {
         if (short.assetClass !== long.assetClass) continue;
@@ -461,12 +466,13 @@ export function summarizeNativePortfolio(
       ...manualState(leg),
     }));
   function manualState(leg: MutableLeg): { manual: boolean; manualStale: boolean } {
+    if (leg.ruleId !== null) return { manual: false, manualStale: false };
     const mark = manualMarks.get(nativeManualKey({
       venue: leg.account.venue, accountId: leg.account.accountId, venueSymbol: leg.venueSymbol, side: leg.row.side, marginMode: leg.row.marginMode,
     }));
     if (mark === undefined) return { manual: false, manualStale: false };
     const within = cmp(leg.rem, mark) <= 0;
-    return { manual: within && leg.ruleId === null, manualStale: !within };
+    return { manual: within, manualStale: !within };
   }
   const manualCount = unmatched.filter(item => item.manual).length;
 

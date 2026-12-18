@@ -122,11 +122,14 @@ test('原生跨所零成交的暂时性失败只算进度（P2），有成交、
     assert.match(message.text, /^【原生跨所任务零成交结束】MUUSDT 平仓/, code);
     assert.equal(resolveAlertSeverity(message.text, message.category), 'P2', code);
   }
-  for (const [code, filled, market] of [[null, '0', 'native'], ['native_non_ioc', '0', 'native'], ['native_not_created', '0', 'native'], ['price_moved', '1', 'native'], ['price_moved', '0', 'oil']] as const) {
+  for (const [code, filled, market] of [[null, '0', 'native'], ['native_non_ioc', '0', 'native'], ['native_not_created', '0', 'native'], ['price_moved', '1', 'native'], ['price_moved', '', 'native'], ['price_moved', '.', 'native'], ['price_moved', '0', 'oil']] as const) {
     const message = describeEvent(row, native(code, filled, market))!;
     assert.equal(message.category, 'job-fault', `${code} ${filled} ${market}`);
     assert.equal(resolveAlertSeverity(message.text, message.category), 'P0', `${code} ${filled} ${market}`);
   }
+  const emptyLegs = describeEvent(row, () => ({ id: 'job-1', preset: 'cross-exchange', action: 'close', status: 'failed', reason: null, market: 'native', endCode: 'price_moved', legs: [] }))!;
+  assert.equal(emptyLegs.category, 'job-fault', '缺少两腿明细不得降级为 P2');
+  assert.equal(resolveAlertSeverity(emptyLegs.text, emptyLegs.category), 'P0');
 });
 
 test('设置库：默认全开；关闭后立即生效并在重开后保留；同值不重写；非法请求被拒；只列出已接入模块的分组', () => {

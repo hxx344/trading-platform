@@ -97,9 +97,9 @@
 
 ### 4.1 不计入的模拟模块与手动仓位
 
-- 模拟、观察、影子运行的模块仍列在健康度矩阵里，灰显并标“不计入”（`simulated: true`），不进入 `strategySummary` 的各项计数，也不参与策略定级；`strategySummary.simulated` 是这类模块的个数。判定口径：CEX 接针 `mode !== 'live'` 或 `observeOnly` 且无实盘仓；Apyx 脱锚与循环贷为观察模式且无实盘仓、无实盘挂单、无读取错误（循环贷另需链上健康因子正常）；MEV 非实盘；资金费组合始终是模拟组合。仍有实盘残留时照常计入。
-- 影子、观察模式下的挂单、持仓、规则和任务一律不计未决、待人工或敞口；CEX 接针影子模式不上报保证金水位，停用的交易所不计。除息套利只统计 `mode !== 'shadow'` 的仓位、规则和任务。
-- 原生跨所在页面标记为手动的未配对仓位（`unmatched[].manual === true`），仍计入分标的净 Delta 和总敞口，在 `symbolExposures[].manualNetUsd` 单列，但敞口定级按扣除手动部分后的净额计算，也不计入“未配对/待核”。资产账本缓存同所同向的仓位照常去重，不会把手动仓位再补回来。
+- 模拟、观察、影子运行的模块仍列在健康度矩阵里，灰显并标“不计入”（`simulated: true`），不进入 `strategySummary` 的各项计数，也不参与策略定级；`strategySummary.simulated` 是这类模块的个数。判定口径：CEX 接针 `mode !== 'live'` 或 `observeOnly` 且无实盘仓；Apyx 脱锚与循环贷为观察模式、未 `halted` 且无实盘仓、无实盘挂单、无在途链上交易（`pendingApproves`/`pendingVaultTxs`/`pendingFinalityTxCount`）、无读取或链上错误（循环贷另需链上健康因子正常且未陈旧）；MEV 非实盘且无故障、无非手动停机（`haltReason` 为空或「用户停止」）、无未结链上交易或预留 Gas；资金费组合始终是模拟组合。仍有实盘残留、真实停机或链上未决时照常计入并保留保证金/守卫/错误告警。
+- 影子、观察模式下的挂单、持仓、规则和任务一律不计未决、待人工或敞口；CEX 接针无实盘残留的影子模式不上报保证金水位，停用的交易所不计。除息套利只统计 `mode !== 'shadow'` 的仓位、规则和任务。
+- 原生跨所在页面标记为手动的未配对仓位（`unmatched[].manual === true`），仍计入分标的净 Delta 和总敞口，在 `symbolExposures[].manualNetUsd` 单列，但敞口定级按扣除手动部分后的净额计算，也不计入“未配对/待核”。资产账本缓存同所同向的仓位照常去重（含将 `hyperliquid` 的 `xyz` / `io` 范围分别映射为 `hl-xyz` / `entropy`），不会把手动仓位再补回来。
 
 ---
 

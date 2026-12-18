@@ -463,10 +463,11 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       return readSnapshot(database, unseal, { triggerRefresh: false });
     },
     /** Share the live reads, but cap how long the ledger waits and leave cycle reads in the background. */
-    async refreshForSnapshot(database: DatabaseSource, unseal: Unseal): Promise<void> {
+    async refreshForSnapshot(database: DatabaseSource, unseal: Unseal, signal?: AbortSignal): Promise<void> {
+      if (signal?.aborted) return;
       const pending = new Set<Promise<void>>();
       await readSnapshot(database, unseal, { pending, triggerRefresh: true });
-      await waitPending(pending, options.waitMs ?? SNAPSHOT_WAIT);
+      await waitPending(pending, options.waitMs ?? SNAPSHOT_WAIT, signal);
     },
     /** Cached scopes for daily snapshots; never starts a read and does not keep idle entries alive. */
     peek(database: Database | null): SnapshotScope[] {

@@ -340,7 +340,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
     }, monitorModule),
     fundingRanking: declareExecutorModule('executor', monitor?.perpetual ? { http: 'fundingRanking' } : {}, fundingRanking),
     asset: declareExecutorModule('executor',
-      { http: 'asset', configKey: 'asset', switchKey: 'asset', shell: 'asset', run: when(asset) },
+      { http: 'asset', configKey: 'asset', switchKey: 'asset', shell: 'asset', run: when(asset), beginStop: when(asset) },
       assetModule(asset && {
         state: asset.state, ledger: asset.ledger, history: asset.history, dailyChanges: asset.dailyChanges,
         withdrawals: asset.withdrawals, cashFlows: asset.cashFlows, period: asset.period, positions: asset.positions, fills: asset.fills,

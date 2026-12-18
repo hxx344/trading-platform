@@ -415,6 +415,9 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, stale, now, for
               const rowKey = `${item.assetClass}:${item.base}:${item.venue}:${item.accountId}:${item.venueSymbol}:${item.side}:${item.marginMode ?? ''}`;
               const manualDisabled = item.ruleId ? '自动规则占用的单腿不能标记为手动持仓'
                 : stale ? '执行状态已过期，请等待连接恢复'
+                : !item.manual && !summary.complete ? '部分账户持仓尚未同步完成，请等待完整后再标记'
+                : manualPending ? '正在提交上一条标记' : undefined;
+              const clearStaleDisabled = stale ? '执行状态已过期，请等待连接恢复'
                 : manualPending ? '正在提交上一条标记' : undefined;
               return <tr key={rowKey}>
                 <th scope="row" className="trading-leg-name">
@@ -459,10 +462,16 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, stale, now, for
                 <td data-label="敞口名义">{moneyWithCurrency(item.notional, item.quoteCurrency)}</td>
                 <td data-label="未实现盈亏" className={polarity(item.unrealizedPnl)}>{moneyWithCurrency(item.unrealizedPnl, item.quoteCurrency, true)}</td>
                 <td data-label="操作" className="native-wide-col">
-                  <button type="button" className="button secondary" disabled={!!manualDisabled} title={manualDisabled}
-                    onClick={() => void setManual(item, rowKey, !item.manual)}>
-                    {manualPending === rowKey ? '提交中…' : item.manual ? '取消标记' : item.manualStale ? '按当前数量重新确认' : '标记为手动'}
-                  </button>
+                  <div className="native-cell-tags">
+                    <button type="button" className="button secondary" disabled={!!manualDisabled} title={manualDisabled}
+                      onClick={() => void setManual(item, rowKey, !item.manual)}>
+                      {manualPending === rowKey ? '提交中…' : item.manual ? '取消标记' : item.manualStale ? '按当前数量重新确认' : '标记为手动'}
+                    </button>
+                    {item.manualStale ? <button type="button" className="button secondary" disabled={!!clearStaleDisabled} title={clearStaleDisabled}
+                      onClick={() => void setManual(item, `${rowKey}:clear`, false)}>
+                      {manualPending === `${rowKey}:clear` ? '提交中…' : '取消标记'}
+                    </button> : null}
+                  </div>
                 </td>
               </tr>;
             })}</tbody>

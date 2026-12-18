@@ -47,5 +47,57 @@ test('后台同步：锁忙或未导入静默跳过；其他失败记日志并�
 
 test('后台同步：未启用资产账本时不挂后台循环', () => {
   assert.equal(assetModule(null).run, undefined);
-  assert.equal(typeof assetModule({ sync: async () => ({}) } as unknown as AssetHttpViews, () => {}).run, 'function');
+  assert.equal(assetModule(null).beginStop, undefined);
+  const mod = assetModule({ sync: async () => ({}) } as unknown as AssetHttpViews, () => {});
+  assert.equal(typeof mod.run, 'function');
+  assert.equal(typeof mod.beginStop, 'function');
+});
+
+test('后台同步：停机 beginStop 中止在途 sync 且不误记错误日志；普通失败日志做 URL/凭据/IP 脱敏', async () => {
+  const logs: string[] = [];
+  let aborted = false;
+  let syncEntered!: () => void;
+  const entered = new Promise<void>(resolve => { syncEntered = resolve; });
+  const asset = {
+    async sync(_body?: unknown, options?: { signal?: AbortSignal }) {
+      syncEntered();
+      return await new Promise<never>((_resolve, reject) => {
+        options?.signal?.addEventListener('abort', () => {
+          aborted = true;
+          reject(new DOMException('aborted', 'AbortError'));
+        }, { once: true });
+      });
+    },
+  } as unknown as AssetHttpViews;
+  let stopped = false;
+  const mod = assetModule(asset, line => logs.push(line));
+  const running = mod.run!({
+    stopped: () => stopped,
+    pause: async () => {},
+    notReady: () => null,
+  });
+  await entered;
+  stopped = true;
+  mod.beginStop!();
+  await running;
+  assert.equal(aborted, true, 'beginStop 应通过 AbortSignal 立即中止在途 sync');
+  assert.deepEqual(logs, [], '停机中止不记失败日志');
+
+  const redactedLogs: string[] = [];
+  let calls = 0;
+  let stop2 = false;
+  await runAssetAutoSync({
+    async sync() {
+      calls += 1;
+      throw new Error('请求 https://user:secret@example.com/api?k=1 失败 vr-token=abc123456 来源 192.168.1.20');
+    },
+  }, {
+    stopped: () => stop2,
+    async pause() { if (calls >= 1) stop2 = true; },
+  }, line => redactedLogs.push(line), 1_000, 0);
+  assert.equal(redactedLogs.length, 1);
+  assert.doesNotMatch(redactedLogs[0]!, /secret|abc123456|192\.168\.1\.20/);
+  assert.match(redactedLogs[0]!, /\[URL\]/);
+  assert.match(redactedLogs[0]!, /vr-token=\[隐藏\]/);
+  assert.match(redactedLogs[0]!, /\[IP\]/);
 });

@@ -463,3 +463,46 @@ test('连接与同步接口：POST 成功返回 GET 账本同形；403、400、4
     for (const secret of secrets) assert.ok(!texts.some(text => text.includes(secret)), `回应含 ${secret.slice(0, 10)}…`);
   } finally { await new Promise(resolve => server.close(resolve)); h.dispose(); }
 });
+
+test('同步取消：AbortSignal 中止挂起的网络读取，不把健康交易所写成失败并释放同步锁', async t => {
+  const w = imported(t);
+  w.control.okx = 123;
+  await w.store.connect({ exchange: 'okx', apiKey: 'okx-key-0001', apiSecret: 'okx-secret-0001', passphrase: 'pass' });
+  const beforeOkx = w.full().assets.find(a => a.mode === 'okx')!;
+  assert.equal(beforeOkx.value, 123);
+
+  let entered = 0;
+  let seenSignal: AbortSignal | undefined;
+  const hangingFetch: typeof fetch = (_input, init) => {
+    entered += 1;
+    const signal = init?.signal ?? undefined;
+    if (!seenSignal && signal) seenSignal = signal;
+    return new Promise((_resolve, reject) => {
+      if (signal?.aborted) { reject(signal.reason ?? new DOMException('aborted', 'AbortError')); return; }
+      signal?.addEventListener('abort', () => reject(signal.reason ?? new DOMException('aborted', 'AbortError')), { once: true });
+    });
+  };
+  const liveStore = createAssetStore(w.file, {
+    now: () => NOW + 60_000,
+    fetch: hangingFetch,
+    sources: {
+      async quotes() { const at = new Date(NOW + 60_000).toISOString(); return { VIRTUAL: { price: 1, at, source: 'test' }, USDC: { price: 1, at, source: 'test' } }; },
+      async yuanQuote() { return { rate: 7.25, status: { source: 'Frankfurter', fetchedAt: new Date(NOW + 60_000).toISOString(), rateDate: null, error: null } }; },
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const syncing = liveStore.sync({}, { signal: controller.signal });
+    await until(() => entered > 0);
+    controller.abort();
+    await syncing;
+
+    assert.equal(seenSignal?.aborted, true, 'abortableFetcher 应向挂起的 fetch 传递取消信号');
+    assert.equal(w.lockRow(), null, '取消后应立即释放同步锁');
+    const afterOkx = w.full().assets.find(a => a.mode === 'okx')!;
+    assert.equal(afterOkx.value, 123);
+    assert.notEqual(afterOkx.status, '同步失败 · 保留旧值', '停机取消不得把正常交易所写成同步失败');
+  } finally {
+    liveStore.close();
+  }
+});

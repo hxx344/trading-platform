@@ -19,7 +19,7 @@ function emptyVenueView() {
   return { available: true, configured: false, status: 'missing', savedAt: null, credentialVersion: 0, warnings: [], error: '' };
 }
 
-async function mountMockApi(page, { okxManaged = false, unmatched = [], manualPosts = null } = {}) {
+async function mountMockApi(page, { okxManaged = false, unmatched = [], manualPosts = null, complete = true } = {}) {
   let okxState = okxManaged
     ? {
         available: true, configured: true, status: 'ready', managed: true, managedBy: 'oil', oilDisabled: false,
@@ -40,7 +40,7 @@ async function mountMockApi(page, { okxManaged = false, unmatched = [], manualPo
   }));
   let unmatchedRows = unmatched;
   const portfolioSummary = () => ({
-    configuredAccounts: boundVenues().length, complete: true, balanceComplete: true, byPositionCurrency: [], pairCount: 0, legCount: 0,
+    configuredAccounts: boundVenues().length, complete, balanceComplete: true, byPositionCurrency: [], pairCount: 0, legCount: 0,
     unmatchedCount: unmatchedRows.filter(u => !u.manual).length, manualCount: unmatchedRows.filter(u => u.manual).length, byCurrency: [],
   });
   await page.route('**/api/native-spread/manual-position', route => {
@@ -206,11 +206,18 @@ describe('standalone native accounts module & streamlined native spread page', {
       const ethRow = table.locator('tr', { hasText: 'ETHUSDT' });
       assert.equal(await ethRow.getByRole('button', { name: '标记为手动' }).isDisabled(), true, '规则占用的单腿不能标记');
 
+      const grvtRow = table.locator('tr', { hasText: 'GRVTUSDT' });
+      await grvtRow.getByRole('button', { name: '按当前数量重新确认' }).waitFor();
+      await grvtRow.getByRole('button', { name: '取消标记' }).click();
+      assert.equal(manualPosts.length, 1);
+      assert.deepEqual(manualPosts[0].body, { venue: 'binance', accountId: 'bn12…7890', venueSymbol: 'GRVTUSDT', side: 'short', marginMode: 'cross', manual: false });
+      await grvtRow.getByRole('button', { name: '标记为手动' }).waitFor();
+
       await table.locator('tr', { hasText: 'BTCUSDT' }).getByRole('button', { name: '标记为手动' }).click();
       await page.getByText('2 条待核 · 2 条已标记手动').waitFor();
-      assert.equal(manualPosts.length, 1);
-      assert.deepEqual(manualPosts[0].body, { venue: 'binance', accountId: 'bn12…7890', venueSymbol: 'BTCUSDT', side: 'short', marginMode: 'cross', manual: true });
-      assert.equal(manualPosts[0].headers['x-pa-executor'], '1');
+      assert.equal(manualPosts.length, 2);
+      assert.deepEqual(manualPosts[1].body, { venue: 'binance', accountId: 'bn12…7890', venueSymbol: 'BTCUSDT', side: 'short', marginMode: 'cross', manual: true });
+      assert.equal(manualPosts[1].headers['x-pa-executor'], '1');
       await table.locator('tr', { hasText: 'BTCUSDT' }).getByRole('button', { name: '取消标记' }).waitFor();
 
       if (process.env.TP_NATIVE_MANUAL_SHOT) {
@@ -225,4 +232,24 @@ describe('standalone native accounts module & streamlined native spread page', {
       assert.deepEqual(errors.filter(e => /Content Security Policy/i.test(e)), []);
     });
   }
+
+  test('desktop-1280：快照不完整时禁用标记为手动但允许取消标记', async t => {
+    const site = await serve(t);
+    const page = await openPage(t, browser, site, viewport);
+    const leg = (venueSymbol, extra) => ({
+      venue: 'binance', accountId: 'bn12…7890', accountMode: 'standard', symbol: venueSymbol, venueSymbol, base: venueSymbol.replace(/USDT$/, ''),
+      assetClass: 'crypto', tradableNative: true, side: 'short', quantity: '1', totalQuantity: '1', entryPrice: '44500', markPrice: '44500',
+      notional: '44500', unrealizedPnl: '0', leverage: '5', liquidationPrice: null, updatedAt: Date.now(), quoteCurrency: 'USDT',
+      marginMode: 'cross', ruleId: null, manual: false, manualStale: false, ...extra,
+    });
+    await mountMockApi(page, {
+      complete: false,
+      unmatched: [leg('BTCUSDT'), leg('CAPUSDT', { manual: true })],
+    });
+    await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/okx');
+    const table = page.getByRole('table', { name: '未配平单腿敞口' });
+    await table.waitFor();
+    assert.equal(await table.locator('tr', { hasText: 'BTCUSDT' }).getByRole('button', { name: '标记为手动' }).isDisabled(), true, '快照不完整时应禁用新标');
+    assert.equal(await table.locator('tr', { hasText: 'CAPUSDT' }).getByRole('button', { name: '取消标记' }).isDisabled(), false, '快照不完整时仍允许取消标记');
+  });
 });

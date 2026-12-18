@@ -299,11 +299,12 @@ const NATIVE_TRANSIENT_ENDS: Readonly<Record<string, string>> = {
   native_pre_send: '发送前临时条件不满足',
   native_budget: '发送前名义额超出额度',
 };
-const zeroFill = (value: string | undefined): boolean => value === undefined || /^0*(?:\.0*)?$/.test(value);
+const zeroFill = (value: string | undefined): boolean => value === undefined || /^0+(?:\.0+)?$/.test(value);
 function nativeTransientEnd(summary: JobSummary | null, status: string): string | null {
   if (!summary || summary.market !== 'native' || status !== 'failed' || !summary.endCode) return null;
+  if (summary.legs.length !== 2) return null;
   const label = NATIVE_TRANSIENT_ENDS[summary.endCode];
-  if (!label || !summary.legs.every(leg => zeroFill(leg.filledBarrels) && zeroFill(leg.filledQuantity))) return null;
+  if (!label || !summary.legs.every(leg => typeof leg.filledBarrels === 'string' && zeroFill(leg.filledBarrels) && zeroFill(leg.filledQuantity))) return null;
   return label;
 }
 /** A job's confirmation and its ordinary ends go by product; anything else, or a job whose details cannot be read, is a fault. */

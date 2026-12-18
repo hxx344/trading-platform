@@ -25,6 +25,7 @@
 // - a source's result and its failure are written by one statement list (the workbench writes the failure from the
 //   catch around both the read and the write); a refusal of the write itself (lease lost, imported again, database
 //   error) is not recorded as the source's failure but ends the sync with that refusal.
+import { anySignal } from '../any-signal.mjs';
 import type { AssetDb } from './db.ts';
 import type { DexAccountsState } from '../dex/keys.ts';
 import { historyGeneration } from './history-cache.ts';
@@ -84,7 +85,7 @@ export interface AssetSources {
   validateAsterWallet(c: AsterCredential): Pick<AsterWallet, 'address'>;
   syncOkx(c: OkxCredential): Promise<DatedRead>;
   syncGate(c: GateCredential): Promise<DatedRead>;
-  syncVariational(c: VariationalCredential): Promise<DatedRead>;
+  syncVariational(c: VariationalCredential, signal?: AbortSignal): Promise<DatedRead>;
   syncHyperliquid(c: HyperliquidCredential, options: { verifyRole?: boolean }): Promise<DatedRead>;
   syncRhLighter(c: RhLighterCredential): Promise<DatedRead>;
   syncLighterAccount?(accountIndex: number): Promise<LighterIndexRead>;
@@ -107,7 +108,7 @@ export function liveSources(source: Fetcher = fetch, shared = sharePublicReads(s
     validateAsterWallet,
     syncOkx: c => syncOkx(c, fetcher),
     syncGate: c => syncGate(c, fetcher),
-    syncVariational: c => syncVariational(c, fetcher),
+    syncVariational: (c, signal) => syncVariational(c, fetcher, undefined, signal),
     syncHyperliquid: (c, options) => syncHyperliquid(c, fetcher, options),
     syncRhLighter: c => syncRhLighter(c, fetcher),
     syncLighterAccount: accountIndex => syncLighterAccount(accountIndex, fetcher),
@@ -137,6 +138,8 @@ export interface SyncContext {
   evm?: Partial<EvmPacing>;
   /** Each EVM wallet's accrued Cap Pendle YT `$CAP` from the Cap YT module (docs/cap-yt.md); null or absent skips it. */
   capRewards?: () => EvmCapRewardsRead | null;
+  /** Optional cancellation signal (used by background auto-sync on service shutdown). */
+  signal?: AbortSignal;
 }
 type Run = () => void;
 const iso = (at: number) => new Date(at).toISOString();
@@ -322,8 +325,17 @@ export async function deleteAsterAccount(ctx: SyncContext, id: string, action: '
 
 /** How the EVM wallet reads are paced (tests shorten them): the pause between two Zerion requests, the budget and the wait. */
 export type EvmPacing = { spacingMs: number; budgetMs: number; sleep: (ms: number) => Promise<void> };
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise(resolve => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 const pacing = (ctx: SyncContext): EvmPacing => ({
-  spacingMs: EVM_SPACING_MS, budgetMs: EVM_BUDGET_MS, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), ...ctx.evm,
+  spacingMs: EVM_SPACING_MS, budgetMs: EVM_BUDGET_MS, sleep: ms => abortableSleep(ms, ctx.signal), ...ctx.evm,
 });
 const EVM_KEY_UNREADABLE = 'Zerion API Key 无法读取，请重新保存 Key';
 const EVM_WALLET_UNREADABLE = '地址无法读取，请删除后重新添加';
@@ -496,7 +508,7 @@ async function readEvmWalletsBatch(ctx: SyncContext, stored: readonly Stored[], 
   const { sources, vault } = ctx;
   const started = ctx.now();
   const { spacingMs, budgetMs, sleep } = pacing(ctx);
-  const signal = AbortSignal.timeout(budgetMs);
+  const signal = ctx.signal ? anySignal([ctx.signal], budgetMs) : AbortSignal.timeout(budgetMs);
   const results: EvmRefresh[] = [];
   let keyPatch: Partial<EvmKeyState> | null = null, refused = false, timedOut = false, succeeded = false;
   let rateLimitedUntil: number | null = null, unauthorizedAttempt: { id: string; at: number } | null = null;
@@ -589,6 +601,7 @@ function mergeEvmBatch(database: AssetDb, current: EvmWalletsState, batch: EvmBa
  * while its sealed address is the one read.
  */
 async function evmSync(ctx: SyncContext, stored: readonly Stored[]): Promise<void> {
+  if (ctx.signal?.aborted) return;
   const { database, lease } = ctx;
   const keyRow = stored.find(row => row.exchange === ZERION_CONNECTION);
   if (!keyRow) return;
@@ -601,7 +614,7 @@ async function evmSync(ctx: SyncContext, stored: readonly Stored[]): Promise<voi
     .sort((a, b) => evmAttemptOf(a) - evmAttemptOf(b));
   if (!due.length) return;
   const batch = await readEvmWalletsBatch(ctx, stored, due, keyRow);
-  if (!batch.results.length && !batch.keyPatch) return;
+  if (ctx.signal?.aborted || (!batch.results.length && !batch.keyPatch)) return;
   const at = ctx.now();
   lease.write(() => {
     if (storedConnection(database, ZERION_CONNECTION)?.encrypted !== keyRow.encrypted) return;
@@ -614,6 +627,7 @@ async function evmSync(ctx: SyncContext, stored: readonly Stored[]): Promise<voi
  * when a quantity or price changed. A wallet the Cap YT read does not know keeps its old reward.
  */
 export function syncEvmCapRewards(ctx: SyncContext): void {
+  if (ctx.signal?.aborted) return;
   let read: EvmCapRewardsRead | null = null;
   try { read = ctx.capRewards?.() ?? null; } catch { read = null; }
   if (!read) return;
@@ -777,7 +791,8 @@ async function syncSharedVariationalSource(ctx: SyncContext, ledger: Ledger, com
   }
 
   try {
-    const result = await sources.syncVariational({ vrToken: startSession.token });
+    const result = await sources.syncVariational({ vrToken: startSession.token }, ctx.signal);
+    if (ctx.signal?.aborted) return;
     session.report?.(startSession.revision, 'ready');
     const at = ctx.now(), syncedAt = iso(at);
     lease.write(() => {
@@ -823,6 +838,8 @@ async function syncSharedVariationalSource(ctx: SyncContext, ledger: Ledger, com
       if (commitSnapshot) snapshotNow(ctx, at);
     });
   } catch (error) {
+    // Shutdown cancellation must not mark a healthy shared session as failed or rejected.
+    if (ctx.signal?.aborted) return;
     if (error instanceof Error && error.message === VARIATIONAL_ERRORS.unauthorized) {
       session.report?.(startSession.revision, 'rejected');
     }
@@ -846,6 +863,7 @@ export async function markSharedVariationalDisconnected(ctx: SyncContext): Promi
 
 /** The workbench's refresh(): false when it was skipped (an attempt less than 30 s ago). */
 export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise<void>): Promise<boolean> {
+  if (ctx.signal?.aborted) return false;
   const { database, lease, sources, vault } = ctx;
   const ledger = ledgerReader(database, ctx.now(), ctx.variationalSession);
   const last = database.prepare("SELECT value FROM settings WHERE key = 'last-attempt'").get<{ value: string }>();
@@ -894,9 +912,11 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
       if (!asset) throw new Error(exchange in DATED ? DATED[exchange as DatedSource].missing : '未找到交易所资产，请更新连接');
       outcome = { ...(await read(row, asset)), at: ctx.now() };
     } catch (error) {
+      if (ctx.signal?.aborted) return;
       if (error instanceof PositionsPermissionError && permission && storedConnection(database, exchange)?.encrypted === row.encrypted) permission.deny(error);
       outcome = { error: failure(error) };
     }
+    if (ctx.signal?.aborted) return;
     const connection = ledger.connections[exchange];
     sourceWrite(row, 'error' in outcome
       ? [...(asset ? [assetStatement(database, { ...asset, status: '同步失败 · 保留旧值', error: outcome.error })] : []), settingStatement(database, exchange + '-status', { ...connection, error: outcome.error })]
@@ -915,6 +935,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
 
   await settleIndependent([async () => {
     const [marketResult] = await Promise.allSettled([sources.quotes()]);
+    if (ctx.signal?.aborted) return;
     const prices = marketResult.status === 'fulfilled' ? marketResult.value : undefined;
     const marketError = marketResult.status === 'rejected' ? message(marketResult.reason, '无法获取行情') : undefined;
     const virtual = ledger.assets.find(a => a.mode === 'market');
@@ -941,7 +962,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
         } catch (error) { return { id: account.id, credential: row.encrypted, patch: { error: message(error, '同步暂时失败') } }; }
       });
       const asterRow = ledger.assets.find(a => a.mode === 'aster');
-      if (!asterRow) return;
+      if (!asterRow || ctx.signal?.aborted) return;
       // Rebuild from the current account list, not the one read at the start, so removed, added or re-keyed accounts keep their newer state.
       lease.write(() => {
         const saved = database.prepare("SELECT value FROM settings WHERE key = 'aster-accounts'").get<{ value: string }>()?.value;
@@ -959,7 +980,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
   },
   () => dated('okx', c => sources.syncOkx(c)),
   () => dated('gate', c => sources.syncGate(c)),
-  () => ctx.variationalSession ? syncSharedVariationalSource(ctx, ledger, false) : dated('variational', c => sources.syncVariational(c)),
+  () => ctx.variationalSession ? syncSharedVariationalSource(ctx, ledger, false) : dated('variational', c => sources.syncVariational(c, ctx.signal)),
   () => dated('hyperliquid', c => sources.syncHyperliquid(c, {}), hlIdentity.status === 'ok' ? [() => updateDedupIdentity(database, 'hyperliquid', { walletHash: hlIdentity.walletHash })] : []),
   async () => {
     if (rhIdentity.status !== 'ok') {
@@ -1016,6 +1037,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
     try {
       dexState = await ctx.dexAccounts();
     } catch (error) {
+      if (ctx.signal?.aborted) return;
       const reason = safeDexServiceError(error);
       lease.write(() => {
         const rows = database.prepare('SELECT data FROM assets').rows<{ data: string }>();
@@ -1152,6 +1174,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
     ]);
     const hlEncryptedAtStart = hlConn?.encrypted ?? null;
     const rhEncryptedAtStart = rhConn?.encrypted ?? null;
+    if (ctx.signal?.aborted) return;
     lease.write(() => {
       const currentHl = storedConnection(database, 'hyperliquid')?.encrypted ?? null;
       const currentRh = storedConnection(database, 'rh-lighter')?.encrypted ?? null;
@@ -1191,9 +1214,11 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
   },
   async () => {
     const [fxResult] = await Promise.allSettled([sources.yuanQuote(ctx.now())]);
+    if (ctx.signal?.aborted) return;
     if (fxResult.status === 'fulfilled') lease.write(() => { saveSetting(database, 'fx', String(fxResult.value.rate)); saveSetting(database, 'fx-status', fxResult.value.status); });
     else lease.write(() => saveSetting(database, 'fx-status', { ...ledger.fxStatus, error: '人民币汇率更新失败，保留上次汇率' }));
   }]);
+  if (ctx.signal?.aborted) return false;
   const at = ctx.now();
   lease.write(() => snapshotNow(ctx, at));
   return true;

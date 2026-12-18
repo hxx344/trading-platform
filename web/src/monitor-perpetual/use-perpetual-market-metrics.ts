@@ -30,7 +30,8 @@ export function usePerpetualMarketMetrics(pairs: FundingHistoryPairRequest[], ac
         } catch (cause) {
           // 401 clears cached legs and keeps the feed instance's bounded 60 s retry: the panel stays mounted behind
           // the login notice and resumes once the session is back. A timeout or network failure drops any older reason.
-          if (!signal.aborted) setReason(cause instanceof ApiError && cause.status && cause.status !== 401 ? cause.message : '');
+          if (cause instanceof ApiError && cause.status === 401) setReason('');
+          else if (!signal.aborted) setReason(cause instanceof ApiError && cause.status ? cause.message : '');
           throw cause;
         }
       },

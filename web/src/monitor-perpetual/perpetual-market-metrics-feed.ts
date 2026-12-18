@@ -6,11 +6,11 @@ import { READ_SESSION_EXPIRED } from '../shared/read-cache-events.ts';
 export const marketMetricsRequestKey = perpetualContractRequestKey;
 export const createPerpetualMarketMetricsCache = () => createPerpetualContractDataCache<PerpetualMarketMetricsLeg>();
 let browserCache: ReturnType<typeof createPerpetualMarketMetricsCache> | undefined;
-export function clearPerpetualMarketMetricsCache() {
-  if (browserCache) clearPerpetualContractDataCache(browserCache);
+export function clearPerpetualMarketMetricsCache(event?: Event) {
+  if (browserCache) clearPerpetualContractDataCache(browserCache, event ? { expired: true, event } : undefined);
 }
-(globalThis as { addEventListener?: (type: string, listener: () => void) => void })
-  .addEventListener?.(READ_SESSION_EXPIRED, clearPerpetualMarketMetricsCache);
+(globalThis as { addEventListener?: (type: string, listener: (event: Event) => void) => void })
+  .addEventListener?.(READ_SESSION_EXPIRED, event => clearPerpetualMarketMetricsCache(event));
 function defaultCache() {
   if (typeof window === "undefined") return createPerpetualMarketMetricsCache();
   return browserCache ??= createPerpetualMarketMetricsCache();

@@ -349,5 +349,60 @@ test('审计回归[#77 §七 P1-22]：401/403/404/423 与会话失效立即清�
   assert.equal(shared.entries.size, 0, 'READ_SESSION_EXPIRED 必须清空共享缓存');
   assert.equal(shared.report, null);
   assert.equal(f.results.at(-1), null);
+  assert.match(f.errors.at(-1), /当前无法读取/, '会话过期后不得把错误提示抹为空白');
   f.feed.stop();
+
+  // Verifier P1-3：真实 api.ts 401 时序（load 内先同步派发 READ_SESSION_EXPIRED 再抛 ApiError 401）
+  // 须清槽、回调 onData(null)、保留非空拒绝提示，并精确触发一次 onExpired（含双订阅共享缓存去重）
+  const sharedApi401 = createPerpetualFundingHistoryCache();
+  let triggerApi401 = false;
+  let expiredCallsA = 0, expiredCallsB = 0;
+  let loadingA = false;
+  const resultsA = [], errorsA = [], resultsB = [], errorsB = [];
+  const loadApi401 = async pairs => {
+    if (triggerApi401) {
+      await Promise.resolve();
+      notifyReadSessionExpired();
+      throw new ApiError('未登录', 401);
+    }
+    return report(pairs);
+  };
+  let apiNow = 10_000, apiTid = 0;
+  const apiTimers = new Map();
+  const makeSub = (results, errors, onExp, onLoad = () => {}) => startPerpetualFundingHistoryFeed({
+    cache: sharedApi401, now: () => apiNow, load: loadApi401,
+    onData: v => results.push(v), onError: e => errors.push(e), onLoading: onLoad, onExpired: onExp,
+    schedule: (cb, delay) => { const id = ++apiTid; apiTimers.set(id, { cb, at: apiNow + delay }); return id; },
+    cancel: id => apiTimers.delete(id),
+  });
+  const subA = makeSub(resultsA, errorsA, () => {
+    expiredCallsA += 1;
+    assert.equal(sharedApi401.entries.size, 0);
+    assert.equal(resultsA.at(-1), null);
+  }, v => { loadingA = v; });
+  const subB = makeSub(resultsB, errorsB, () => { expiredCallsB += 1; });
+  subA.setPairs([pair()]); subA.setActive(true);
+  subB.setPairs([pair()]); subB.setActive(true);
+  await settle();
+  assert.ok(resultsA.at(-1)?.legs['a:BTC']);
+  assert.ok(resultsB.at(-1)?.legs['a:BTC']);
+
+  triggerApi401 = true;
+  apiNow += 300_000;
+  for (const [tid, task] of [...apiTimers.entries()]) {
+    if (!apiTimers.has(tid)) continue;
+    if (task.at <= apiNow) { apiTimers.delete(tid); task.cb(); }
+  }
+  await settle();
+  assert.equal(sharedApi401.entries.size, 0, '真实 api.ts 401 时序须清空共享缓存');
+  assert.equal(sharedApi401.report, null);
+  assert.equal(resultsA.at(-1), null);
+  assert.equal(resultsB.at(-1), null);
+  assert.equal(loadingA, false);
+  assert.equal(expiredCallsA, 1, '真实 api.ts 401 时序须可靠触发一次 onExpired');
+  assert.equal(expiredCallsB, 1, '共享缓存第二订阅者也仅触发一次 onExpired');
+  assert.match(errorsA.at(-1), /当前无法读取/, '真实 api.ts 401 时序须保留明确拒绝提示');
+  assert.match(errorsB.at(-1), /当前无法读取/);
+  assert.equal(apiTimers.size, 0, '会话过期后停表不后台空转 401');
+  subA.stop(); subB.stop();
 });

@@ -6,7 +6,8 @@ import { backgroundReadDelay } from '../shared/read-activity.ts';
 import { READ_SESSION_EXPIRED } from '../shared/read-cache-events.ts';
 
 const errorStatus = (cause: unknown) => (cause as { status?: number } | null)?.status;
-type CacheEvent = 'denied' | 'cleared';
+type CacheEvent = 'denied' | 'cleared' | 'expired';
+const handledCacheEvents = new WeakMap<PerpetualContractDataCache<unknown>, WeakSet<Event>>();
 
 interface ContractLeg { key: string; identity: string; status: string; error: string }
 interface ContractReport<Leg> { schemaVersion: 1; generatedAt: number; legs: Record<string, Leg>; storageError?: string }
@@ -29,7 +30,19 @@ export function createPerpetualContractDataCache<Leg>(): PerpetualContractDataCa
 }
 
 /** Evict all cached contract legs and abort any shared read (e.g. on session expiry/logout). */
-export function clearPerpetualContractDataCache<Leg>(cache: PerpetualContractDataCache<Leg>): void {
+export function clearPerpetualContractDataCache<Leg>(
+  cache: PerpetualContractDataCache<Leg>,
+  options?: { expired?: boolean; event?: Event },
+): void {
+  if (options?.event) {
+    let seen = handledCacheEvents.get(cache as PerpetualContractDataCache<unknown>);
+    if (!seen) {
+      seen = new WeakSet<Event>();
+      handledCacheEvents.set(cache as PerpetualContractDataCache<unknown>, seen);
+    }
+    if (seen.has(options.event)) return;
+    seen.add(options.event);
+  }
   if (cache.request) {
     const request = cache.request;
     cache.request = null;
@@ -40,7 +53,8 @@ export function clearPerpetualContractDataCache<Leg>(cache: PerpetualContractDat
   cache.report = null;
   cache.failure = null;
   cache.lastReadAt = -Infinity;
-  for (const listener of [...cache.listeners]) listener('cleared');
+  const kind: CacheEvent = options?.expired ? 'expired' : 'cleared';
+  for (const listener of [...cache.listeners]) listener(kind);
 }
 
 /** Prices, quote times and ranking order do not change the requested contracts. */
@@ -96,8 +110,14 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
   let refreshTimer: unknown, debounceTimer: unknown, deadlineTimer: unknown;
   let delivered: ContractReport<Leg> | null = null;
   let retryAt = 0;
+  let notifyingExpired = false;
   const clear = (timer: unknown) => { if (timer !== undefined) cancel(timer); };
   const legKeys = () => new Set(pairs.flatMap(pair => [pair.longKey, pair.shortKey]));
+  function triggerExpired() {
+    if (notifyingExpired) return;
+    notifyingExpired = true;
+    try { options.onExpired?.(); } finally { notifyingExpired = false; }
+  }
   function clearSelectionTimers() { clear(debounceTimer); clear(deadlineTimer); debounceTimer = deadlineTimer = undefined; selecting = false; }
   function clearTimers() { clearSelectionTimers(); clear(refreshTimer); refreshTimer = undefined; }
   function notify(event?: CacheEvent) { for (const listener of [...cache.listeners]) listener(event); }
@@ -119,11 +139,22 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
     cache.report = { schemaVersion: 1, generatedAt: Math.max(report.generatedAt, cache.report?.generatedAt ?? 0), legs: Object.fromEntries([...cache.entries].flatMap(([key, entry]) => entry.leg ? [[key, entry.leg]] : [])), ...(report.storageError ? { storageError: report.storageError } : {}) };
   }
   function synchronize(event?: CacheEvent) {
-    if (event === 'cleared') {
+    if (event === 'cleared' || event === 'expired') {
       clearTimers();
       retryAt = 0;
       if (!active || stopped) { delivered = null; return; }
-      publish();
+      if (delivered !== cache.report) { delivered = cache.report; options.onData(cache.report); }
+      options.onLoading(false);
+      if (event === 'expired') {
+        if (pairs.length > 0) {
+          options.onError(policy.deniedMessage ?? policy.failureMessage);
+          triggerExpired();
+        } else {
+          options.onError("");
+        }
+      } else {
+        options.onError("");
+      }
       return;
     }
     if (event === 'denied') retryAt = Math.max(retryAt, now() + 60_000);
@@ -190,15 +221,15 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
       if (cache.request === request) {
         cache.request = null;
         notify(denied ? 'denied' : undefined);
-        if (expired) options.onExpired?.();
+        if (expired) triggerExpired();
       }
     }
   }
   function requestLatest() { clearSelectionTimers(); synchronize(); }
-  const onSessionExpired = () => { clearPerpetualContractDataCache(cache); };
+  const onSessionExpired = (event: Event) => { clearPerpetualContractDataCache(cache, { expired: true, event }); };
   const sessionTarget = globalThis as {
-    addEventListener?: (type: string, listener: () => void) => void;
-    removeEventListener?: (type: string, listener: () => void) => void;
+    addEventListener?: (type: string, listener: (event: Event) => void) => void;
+    removeEventListener?: (type: string, listener: (event: Event) => void) => void;
   };
   sessionTarget.addEventListener?.(READ_SESSION_EXPIRED, onSessionExpired);
   cache.listeners.add(synchronize);

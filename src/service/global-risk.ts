@@ -340,11 +340,9 @@ function resolveCrossExPrices(
   now: number,
 ): {
   byVenue: Partial<Record<'GATE' | 'BINANCE' | 'OKX', number>>;
-  notionalByVenue: Partial<Record<'GATE' | 'BINANCE' | 'OKX', number>>;
   fallback: number | null;
 } {
   const byVenue: Partial<Record<'GATE' | 'BINANCE' | 'OKX', number>> = {};
-  const notionalByVenue: Partial<Record<'GATE' | 'BINANCE' | 'OKX', number>> = {};
   let fallback: number | null = null;
   let fallbackAt = -Infinity;
   const recordVenue = (venue: 'GATE' | 'BINANCE' | 'OKX', px: number | null, at: number) => {
@@ -356,7 +354,7 @@ function resolveCrossExPrices(
     }
   };
 
-  // 1. 账户持仓详情（带新鲜 account.at）
+  // 1. 账户持仓详情（带新鲜 account.at）：仅提取参考单价，绝不用整户 notional 覆盖策略 owned 敞口（L205）
   const account = isObj(raw.account) ? raw.account : null;
   const accountAt = account ? numOrNull(account.at) : null;
   if (account && isFreshTimestamp(accountAt, now, CROSSEX_PRICE_FRESH_MS)) {
@@ -366,9 +364,12 @@ function resolveCrossExPrices(
         const d = isObj(details[venue]) ? details[venue] : null;
         if (!d) continue;
         const notional = numOrNull(d.notional);
-        if (notional !== null && Math.abs(notional) > 0) notionalByVenue[venue] = Math.abs(notional);
-        const mark = numOrNull(d.markPrice) ?? numOrNull(d.entryPrice);
-        if (mark !== null && mark > 0) recordVenue(venue, mark, accountAt!);
+        const qty = numOrNull(d.qty) ?? numOrNull(d.quantity) ?? numOrNull(d.size);
+        const derivedPx = notional !== null && qty !== null && Math.abs(qty) > 1e-9 && Math.abs(notional) > 0
+          ? Math.abs(notional) / Math.abs(qty)
+          : null;
+        const unitPx = numOrNull(d.markPrice) ?? derivedPx ?? numOrNull(d.entryPrice);
+        if (unitPx !== null && unitPx > 0) recordVenue(venue, unitPx, accountAt!);
       }
     }
   }
@@ -463,7 +464,7 @@ function resolveCrossExPrices(
               break;
             }
             const notional = numOrNull(p.notional);
-            const qty = numOrNull(p.size) ?? numOrNull(p.qty);
+            const qty = numOrNull(p.quantity) ?? numOrNull(p.size) ?? numOrNull(p.qty);
             if (notional !== null && qty !== null && Math.abs(qty) > 1e-9 && Math.abs(notional) > 0) {
               fallback = Math.abs(notional) / Math.abs(qty);
               break;
@@ -477,7 +478,7 @@ function resolveCrossExPrices(
     }
   }
 
-  return { byVenue, notionalByVenue, fallback };
+  return { byVenue, fallback };
 }
 
 function safeSync<T>(fn: (() => T) | undefined, onError?: (err: string) => void): T | null {
@@ -1353,11 +1354,8 @@ export async function collectGlobalRiskOverview(
         const prices = resolveCrossExPrices(raw, job, cachedAssetPositions, now);
         let unpriced = false;
         for (const leg of nonZeroOwned) {
-          const directNotional = prices.notionalByVenue[leg.venue];
           const unitPx = prices.byVenue[leg.venue] ?? prices.fallback;
-          const notionalUsd = directNotional !== undefined
-            ? directNotional
-            : (unitPx !== null ? Math.abs(leg.qty) * unitPx : null);
+          const notionalUsd = unitPx !== null ? Math.abs(leg.qty) * unitPx : null;
           if (notionalUsd === null || !Number.isFinite(notionalUsd) || notionalUsd < 0.01) {
             unpriced = true;
             continue;

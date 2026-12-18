@@ -27,7 +27,8 @@ export function usePerpetualFundingHistory(pairs: FundingHistoryPairRequest[], a
           if (!signal.aborted) setReason('');
           return result;
         } catch (cause) {
-          if (!signal.aborted) setReason(cause instanceof ApiError && cause.status && cause.status !== 401 ? cause.message : '');
+          if (cause instanceof ApiError && cause.status === 401) setReason('');
+          else if (!signal.aborted) setReason(cause instanceof ApiError && cause.status ? cause.message : '');
           throw cause;
         }
       },

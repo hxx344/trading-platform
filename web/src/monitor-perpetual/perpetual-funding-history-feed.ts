@@ -51,11 +51,11 @@ export function selectedFundingReport(report: PerpetualFundingHistoryReport | nu
 
 export const createPerpetualFundingHistoryCache = () => createPerpetualContractDataCache<PerpetualFundingLeg>();
 let browserCache: ReturnType<typeof createPerpetualFundingHistoryCache> | undefined;
-export function clearPerpetualFundingHistoryCache() {
-  if (browserCache) clearPerpetualContractDataCache(browserCache);
+export function clearPerpetualFundingHistoryCache(event?: Event) {
+  if (browserCache) clearPerpetualContractDataCache(browserCache, event ? { expired: true, event } : undefined);
 }
-(globalThis as { addEventListener?: (type: string, listener: () => void) => void })
-  .addEventListener?.(READ_SESSION_EXPIRED, clearPerpetualFundingHistoryCache);
+(globalThis as { addEventListener?: (type: string, listener: (event: Event) => void) => void })
+  .addEventListener?.(READ_SESSION_EXPIRED, event => clearPerpetualFundingHistoryCache(event));
 function defaultCache() {
   if (typeof window === "undefined") return createPerpetualFundingHistoryCache();
   return browserCache ??= createPerpetualFundingHistoryCache();

@@ -2582,4 +2582,62 @@ test('审计回归[#51 P1-6 & #77 P1-3]：CrossEx 异常/在途/残腿/持仓敞
   });
   assert.equal(ov3.strategies.find(s => s.key === 'crossex')?.state, 'error');
   assert.ok(ov3.risk.dataQuality.missingSources.includes('CrossEx 跨所全仓'));
+
+  // 4. Verifier P1-1（L205 共用账户）：整户 positionDetails.notional 不得覆盖策略 owned * unitPx
+  const ovL205 = await collectGlobalRiskOverview({
+    now: () => now,
+    crossExState: () => ({
+      configured: true,
+      ledgerBlocked: false,
+      job: null,
+      owned: { GATE: '10', BINANCE: '-10', OKX: '0' },
+      account: {
+        at: now - 1_000,
+        positionDetails: {
+          GATE: { qty: '1010', markPrice: '50', notional: '50500' },
+          BINANCE: { qty: '-10', notional: '500' }, // 缺 markPrice 时按 notional/|qty| 反推单价 50
+        },
+      },
+    }),
+  });
+  const l205Koru = ovL205.risk.symbolExposures.find(s => s.symbol === 'KORU')!;
+  assert.ok(l205Koru, 'L205 共用账户应仅按 owned 计入 CrossEx 策略敞口');
+  assert.equal(l205Koru.longNotionalUsd, 500, '绝不得将整户 $50,500 误算入策略 owned 敞口');
+  assert.equal(l205Koru.shortNotionalUsd, 500);
+  assert.equal(l205Koru.netDeltaUsd, 0);
+  assert.equal(l205Koru.level, 'normal');
+
+  // 5. Verifier P1-2：真实 HubPositions.Position 使用 quantity 字段（无 size/qty）且缺 markPrice 时须正常反推参考价
+  const ovPosQty = await collectGlobalRiskOverview({
+    now: () => now,
+    asset: {
+      ledger: async () => ({ imported: false }),
+      dailyChanges: async () => ({ days: [] }),
+      cachedPositions: async () => ({
+        exchanges: [{
+          id: 'binance',
+          accounts: [{
+            configured: true,
+            scopes: [{
+              status: 'live',
+              positions: [
+                { symbol: 'KORUUSDT', side: 'long', quantity: '100', markPrice: null, notional: '5000' },
+              ],
+            }],
+          }],
+        }],
+      }),
+    },
+    crossExState: () => ({
+      configured: true,
+      ledgerBlocked: false,
+      job: null,
+      owned: { GATE: '10', BINANCE: '-10', OKX: '0' },
+    }),
+  });
+  const qtyKoru = ovPosQty.risk.symbolExposures.find(s => s.symbol === 'KORU')!;
+  assert.ok(qtyKoru, '真实 Position.quantity 字段须成功反推参考单价 $50');
+  assert.equal(qtyKoru.longNotionalUsd, 5_500);
+  assert.equal(qtyKoru.shortNotionalUsd, 500);
+  assert.equal(ovPosQty.risk.dataQuality.missingSources.includes('CrossEx 持仓参考价'), false);
 });

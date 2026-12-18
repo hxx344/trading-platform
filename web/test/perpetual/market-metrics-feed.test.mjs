@@ -189,5 +189,52 @@ test('审计回归[#77 §七 P1-22]：市场指标 401/403/404/423 与 READ_SESS
   assert.equal(shared.entries.size, 0);
   assert.equal(shared.report, null);
   assert.equal(f.results.at(-1), null);
+  assert.match(f.errors.at(-1), /当前无法读取/);
   f.feed.stop();
+
+  // Verifier P1-3：真实 api.ts 401 时序（load 内先同步派发 READ_SESSION_EXPIRED 再抛 ApiError 401）
+  const sharedApi401 = createPerpetualMarketMetricsCache();
+  let triggerApi401 = false;
+  let expiredCalls = 0;
+  let loading = false;
+  const results = [], errors = [];
+  let apiNow = 10_000, apiTid = 0;
+  const apiTimers = new Map();
+  const feed401 = startPerpetualMarketMetricsFeed({
+    cache: sharedApi401, now: () => apiNow,
+    load: async pairs => {
+      if (triggerApi401) {
+        await Promise.resolve();
+        notifyReadSessionExpired();
+        throw new ApiError('未登录', 401);
+      }
+      return report(pairs);
+    },
+    onData: v => results.push(v), onError: e => errors.push(e), onLoading: v => { loading = v; },
+    onExpired: () => {
+      expiredCalls += 1;
+      assert.equal(sharedApi401.entries.size, 0);
+      assert.equal(results.at(-1), null);
+    },
+    schedule: (cb, delay) => { const id = ++apiTid; apiTimers.set(id, { cb, at: apiNow + delay }); return id; },
+    cancel: id => apiTimers.delete(id),
+  });
+  feed401.setPairs([pair()]); feed401.setActive(true); await settle();
+  assert.equal(results.at(-1).legs['a:BTC'].openInterest.value, 12_500_000);
+
+  triggerApi401 = true;
+  apiNow += 300_000;
+  for (const [tid, task] of [...apiTimers.entries()]) {
+    if (!apiTimers.has(tid)) continue;
+    if (task.at <= apiNow) { apiTimers.delete(tid); task.cb(); }
+  }
+  await settle();
+  assert.equal(sharedApi401.entries.size, 0);
+  assert.equal(sharedApi401.report, null);
+  assert.equal(results.at(-1), null);
+  assert.equal(loading, false);
+  assert.equal(expiredCalls, 1);
+  assert.match(errors.at(-1), /当前无法读取/);
+  assert.equal(apiTimers.size, 0);
+  feed401.stop();
 });

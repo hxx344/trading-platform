@@ -1,7 +1,7 @@
 // Morpho Blue 公开 REST Read API（https://api.morpho.org/v0）共享客户端（零外部运行时依赖）。
 // 供 cap-yt 与 apyx 共用，替代将于 2027-01-31 退役的 blue-api.morpho.org/graphql：
 // - GET /v0/blue/markets（游标分页 + listed=true 白名单流，遵循 L093 校验不前进与截断）；
-// - GET /v0/blue/markets/{chainId}:{marketId}/state（复用 src/apyx/abi.ts 离线复算 AdaptiveCurveIrm APY）；
+// - GET /v0/blue/markets/{chainId}:{marketId}/state（复用 src/eth/morpho-irm.ts 离线复算 AdaptiveCurveIrm APY）；
 // - GET /v0/tokens/{chainId}:{address} 与 /price（有界内存缓存 + 404/null 合法无价区分 + 单轮唯一去重）；
 // - 单轮共享 anySignal 超时预算（L206）、有界并发、HTTP 429 队列短路与冷却。
 import { anySignal } from '../any-signal.mjs';
@@ -12,7 +12,7 @@ import {
   parseRawBigInt,
   scaleBigInt,
   type MorphoOnchainMarket,
-} from '../apyx/abi.ts';
+} from './morpho-irm.ts';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import { createKeepAliveFetch, type EthFetchImpl } from './http-pool.ts';
 

@@ -47,3 +47,8 @@
 
 - **Linux 全量回归与部署测试**：本机为 Windows，未执行全量 `pnpm test` 及 POSIX / `install.sh` / systemd 专项检查，交由发布提交对应的 GitHub Actions 主线 CI（`ci.yml`）与签名发布工作流（`release.yml`）验证。
 - **线上服务运行验收**：本次未连接或改动生产服务器，发布正式版后由用户自行更新服务器，并确认 `cap-yt` 健康卡片 Morpho 恢复绿色正常状态。
+
+### 3. `v0.328.3` 主线 CI 检出架构基线环与 `v0.328.4` 补充修复
+
+- `v0.328.3`（`dc96b231`）主线 CI（运行 `50497066029`）除 `test (6)` 的 `test/architecture.test.ts` 外其余任务全部通过；该用例检出跨模块运行期循环边 `src/apyx/abi.ts -> src/apyx/contracts.ts -> src/eth/morpho-rest.ts -> src/apyx/abi.ts`（因此 `v0.328.3` 未创建正式版附件）。
+- 补充修复（R1，零逻辑变更）：将纯无依赖的 Morpho AdaptiveCurveIrm 利率公式与 `scaleBigInt` / `parseRawBigInt` 抽离至 `src/eth/morpho-irm.ts`，由 `src/eth/morpho-rest.ts` 直接引用、`src/apyx/abi.ts` 原样重导出，彻底消除 `src/eth/` 对 `src/apyx/` 的反向依赖；本地验证 `node --test test/architecture.test.ts test/morpho-rest.test.ts test/apyx-abi.test.ts test/cap-yt.test.ts test/apyx.test.ts`、`pnpm check` 与 `pnpm lint:ts` 全部通过，以新版本 **`v0.328.4`** 发布（回滚版本仍为 **`v0.328.2`**）。

@@ -7,7 +7,7 @@ import Decimal from '../../../src/vendor/decimal.mjs';
 import { Account, History, PendingLeverage, Positions, Progress } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
-import { availableToCloseForPair, type Draft, modeLabel, num, previewLimits, summary, toClose, VENUE } from './crossex-form.ts';
+import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, modeLabel, num, previewLimits, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { clock } from '../labels.ts';
 import { Callout, StatePanel } from '../StateViews.tsx';
@@ -75,13 +75,17 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   }
   const previewMakerPx = makerLeg === 'A' ? p?.gateLimit : p?.shortLimit;
   const previewHedgePx = marketHedge ? p?.shortEstimate : (makerLeg === 'A' ? p?.shortLimit : p?.gateLimit);
+  const amountDisplay = amount ? estimateAmountDisplay({
+    draft, pair: activePair, market: state.market, account: state.account, preview,
+    plan: estimate?.plan, pricing: p,
+  }) : null;
   return <section className="panel cx-ticket">
     <div className="panel-heading"><h2>双腿委托{vm.busyJob ? '草稿' : ''}</h2><small className={live ? 'cx-warn' : 'muted'}>{live ? '实盘' : '公开试算'} · {modeLabel(draft.mode, draft.short, undefined, makerLeg, activePair)}</small></div>
     <div className="panel-body">
       <fieldset disabled={busy} aria-label="委托参数">
         <div className="cx-seg">
           <button aria-pressed={opening} onClick={() => { if (!opening) edit({ action: 'open', unit: 'amount', qty: '' }); }}>开仓</button>
-          <button aria-pressed={!opening} onClick={() => { if (opening) edit(isLegacyPair ? toClose(state, draft.short) : { action: 'close', unit: 'quantity', qty: canClose }); }}>只减平仓</button>
+          <button aria-pressed={!opening} onClick={() => { if (opening) edit(closeSwitchPatch(state, draft, activePair, estimate?.plan)); }}>只减平仓</button>
         </div>
         {isLegacyPair ? <div className="cx-line"><b>多 Gate / 空腿</b>
           <div className="cx-seg">{(['BINANCE', 'OKX'] as const).map(v =>
@@ -120,7 +124,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         <div className="cx-line">
           {opening ? <div className="cx-seg">
             <button aria-pressed={amount} onClick={() => edit({ unit: 'amount' })}>按金额折算</button>
-            <button aria-pressed={!amount} onClick={() => { if (amount) edit({ unit: 'quantity', qty: estimate?.plan?.qty ?? '' }); }}>按股数</button>
+            <button aria-pressed={!amount} onClick={() => { if (amount) edit(switchToQuantityPatch(draft, state.market, state.account, estimate?.plan)); }}>按股数</button>
           </div> : <button className="button secondary" disabled={!canClose} onClick={() => edit({ qty: canClose })}>全部可平 {canClose || '—'} 股</button>}
           <div className="cx-seg">
             <button aria-pressed={!draft.timed} onClick={() => edit({ timed: false })}>单次</button>
@@ -128,8 +132,9 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
           </div>
         </div>
         {amount ? field('amount', isLegacyPair ? '每腿参考金额' : '主腿参考金额', isLegacyPair ? 'USDT' : 'USD') : field('qty', isLegacyPair ? '每腿总股数' : '主腿总股数', legABase)}
-        {amount && <small className="muted">{preview ? '预览锁定' : '当前'}主腿 <b>{estimate?.plan?.qty ?? '—'}</b> 股{maker && makerLeg === 'B' && p?.nextB ? `（挂单腿 ${p.nextB} 股）` : notionalPair ? `（对冲腿按 1:${activePair.ratio} 名义自动配算）` : ''}。实际金额随成交价变化。</small>}
-        {draft.timed && <div className="cx-two">{field('slice', '每批上限', '股')}{field('intervalSec', '批次间隔', '秒')}</div>}
+        {amountDisplay && <small className="muted">{amountDisplay.totalLead} <b>{amountDisplay.totalQty}</b> {amountDisplay.totalUnit}{amountDisplay.totalSuffix}</small>}
+        {draft.timed && <div className="cx-two">{amount ? field('sliceAmount', '每批上限', isLegacyPair ? 'USDT' : 'USD') : field('slice', '每批上限', '股')}{field('intervalSec', '批次间隔', '秒')}</div>}
+        {amountDisplay && draft.timed && <small className="muted">{amountDisplay.batchLead} <b>{amountDisplay.batchQty}</b> {amountDisplay.batchUnit}{amountDisplay.batchSuffix}</small>}
         {notionalPair ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', '最低价差', 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
         {!live && <div className="cx-two">{field('gateLeverage', isLegacyPair ? 'Gate 模拟杠杆' : '主腿模拟杠杆', '×')}{field('shortLeverage', isLegacyPair ? '空腿模拟杠杆' : '对冲腿模拟杠杆', '×')}</div>}
         <details className="cx-advanced">

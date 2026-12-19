@@ -5,12 +5,12 @@ import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import {
   allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
-  checkRemainingMargin, classifyRiskLevel, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
-  costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
+  checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
+  costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, matchedBase, modeLabel,
   ownershipError, positionMetrics, positionRiskThermometer, previewLimits, refusalHint, remainingMargin, residualSummary,
   resolveConflictTarget, resolveConflictTargets, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summarizeLegFunding,
-  summary, toClose, toPlan, truncatedReasonText, unmatchedReasonText,
+  summary, switchToQuantityPatch, toClose, toPlan, truncatedReasonText, tryConvertAmountToShares, unmatchedReasonText,
 } from '../src/crossex/crossex-form.ts';
 
 const market = {
@@ -170,7 +170,9 @@ test('普通 Maker 分时开仓和平仓预览、启动、继续确认携带原�
 
 test('空输入、越界、组合切换期间的旧盘口均不生成计划', () => {
   for (const patch of [
-    { amount: '' }, { amount: '1e5' }, { short: 'OKX' }, { slice: '0' },
+    { amount: '' }, { amount: '1e5' }, { short: 'OKX' },
+    { sliceAmount: '' }, { sliceAmount: '0' }, { sliceAmount: '-0' }, { sliceAmount: '-1' }, { sliceAmount: '1e5' }, { sliceAmount: '0.5' },
+    { unit: 'quantity', qty: '5', slice: '0' }, { unit: 'quantity', qty: '5', slice: '' },
     { intervalSec: '1.5' }, { intervalSec: '86401' }, { spreadBps: '-10001' }, { slippageBps: '501' },
     { capital: '' }, { gateLeverage: '0' }, { dividend: '-1' }, { feeBps: '' },
   ]) assert.throws(() => toPlan({ ...DEFAULT_DRAFT, ...patch }, market, null), Error);
@@ -1086,4 +1088,202 @@ test('双向选 Maker：toPlan、confirmMode、modeLabel、summary、previewLimi
     ...conflictState,
     account: { ...conflictState.account, positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '0', GATE_FUTURE_EWY_USDT: '0' } },
   }, now), true);
+});
+
+test('按金额折算分批、切换补丁与总量/单批提示分离（含失败路径与预览锁定防漂移）', () => {
+  const ewyPreset = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x');
+  const legacyBn = PAIR_PRESETS.find(p => p.id === 'gate-bn-koru-1x');
+  assert.ok(ewyPreset && legacyBn);
+
+  // 1. 传统 KORU 金额分批折算、超总量封顶、单次忽略 sliceAmount，以及 legacy 切 BN Maker（!isLegacyExecution）
+  const legacyTimed = toPlan({ ...DEFAULT_DRAFT, amount: '100', sliceAmount: '25', timed: true }, market, null);
+  assert.equal(legacyTimed.qty, '9.9');
+  assert.equal(legacyTimed.slice, '2.4');
+  const legacyCapped = toPlan({ ...DEFAULT_DRAFT, amount: '100', sliceAmount: '500', timed: true }, market, null);
+  assert.equal(legacyCapped.qty, '9.9');
+  assert.equal(legacyCapped.slice, '9.9');
+  const legacySingle = toPlan({ ...DEFAULT_DRAFT, amount: '100', sliceAmount: '', timed: false }, market, null);
+  assert.equal(legacySingle.qty, '9.9');
+  assert.equal(legacySingle.slice, '9.9');
+  const legacyMakerB = toPlan({
+    ...DEFAULT_DRAFT, mode: 'maker', makerLeg: 'B', amount: '100', sliceAmount: '25', timed: true,
+  }, market, null);
+  assert.equal(legacyMakerB.qty, '10');
+  assert.equal(legacyMakerB.slice, '2.5');
+  assert.throws(
+    () => toPlan({ ...DEFAULT_DRAFT, amount: '100', sliceAmount: '0.5', timed: true }, market, null),
+    /每批上限金额过小/,
+  );
+
+  // 2. 通用双腿（BN KORU 空 + Gate EWY 多 1:3）金额分批、失败路径与非 USDT 缺汇率 fail-closed
+  const ewyMarket = {
+    gate: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', mark: '6.5', rule: { step: '0.1', tiers: [{ min: '0', max: '100000', leverage: '20', maintenance: '0.02', deduction: '0' }] } },
+    short: { venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', mark: '130', rule: { step: '0.1', tiers: [{ min: '0', max: '100000', leverage: '25', maintenance: '0.02', deduction: '0' }] } },
+  };
+  const ewyDraft = {
+    ...DEFAULT_DRAFT, pair: ewyPreset, mode: 'maker', makerLeg: 'B', unit: 'amount',
+    amount: '2000', sliceAmount: '100', timed: true,
+  };
+  const ewyPlan = toPlan(ewyDraft, ewyMarket, null);
+  assert.equal(ewyPlan.qty, '307.6');
+  assert.equal(ewyPlan.slice, '15.3');
+  assert.throws(
+    () => toPlan({ ...ewyDraft, sliceAmount: '0.5' }, ewyMarket, null),
+    /每批上限金额过小/,
+  );
+  assert.throws(
+    () => toPlan({ ...ewyDraft, sliceAmount: '-0' }, ewyMarket, null),
+    /每批上限金额必须大于 0/,
+  );
+  const usdcPair = {
+    ...ewyPreset,
+    id: 'bn-koru-hl-ewy-usdc',
+    legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', side: 'LONG' },
+  };
+  const usdcMarket = {
+    gate: ewyMarket.gate,
+    short: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', mark: '130', rule: { step: '0.01' } },
+  };
+  const usdcDraft = { ...ewyDraft, pair: usdcPair };
+  const usdcPlan = toPlan(usdcDraft, usdcMarket, null);
+  assert.equal(usdcPlan.qty, '307.6');
+  assert.equal(usdcPlan.slice, '15.3');
+  // legA 为 USDC 且无汇率时 fail-closed
+  const legAUsdcPair = {
+    ...ewyPreset,
+    id: 'hl-ewy-usdc-bn-koru',
+    legA: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SHORT' },
+  };
+  const legAUsdcMarket = {
+    gate: usdcMarket.short,
+    short: ewyMarket.gate,
+  };
+  assert.equal(tryConvertAmountToShares({ ...ewyDraft, pair: legAUsdcPair }, legAUsdcMarket, null, '100'), null);
+  assert.throws(() => toPlan({ ...ewyDraft, pair: legAUsdcPair }, legAUsdcMarket, null), /计价币汇率/);
+
+  // 3. 金额 → 股数 / 平仓切换补丁（含单次模式不灌总量、失效不清空、盘口切换错配防误算）
+  assert.deepEqual(
+    switchToQuantityPatch(ewyDraft, ewyMarket, null, ewyPlan),
+    { unit: 'quantity', qty: '307.6', slice: '15.3' },
+  );
+  // 单次模式切按股数：slice 应从 sliceAmount 折算，不能误用 plan.slice（总量 307.6）
+  const singleEwyPlan = toPlan({ ...ewyDraft, timed: false }, ewyMarket, null);
+  assert.equal(singleEwyPlan.slice, '307.6');
+  assert.deepEqual(
+    switchToQuantityPatch({ ...ewyDraft, timed: false }, ewyMarket, null, singleEwyPlan),
+    { unit: 'quantity', qty: '307.6', slice: '15.3' },
+  );
+  // sliceAmount 无效导致 plan=null 时，仍折算 qty 并保留原 slice 兜底
+  assert.deepEqual(
+    switchToQuantityPatch({ ...ewyDraft, sliceAmount: '0', slice: '42' }, ewyMarket, null, null),
+    { unit: 'quantity', qty: '307.6', slice: '42' },
+  );
+  // 切换组合过渡期盘口错配时不误算
+  assert.equal(tryConvertAmountToShares(ewyDraft, market, null, '100'), null);
+  assert.deepEqual(
+    switchToQuantityPatch({ ...ewyDraft, slice: '42' }, market, null, null),
+    { unit: 'quantity', qty: '', slice: '42' },
+  );
+  // 开仓 → 只减平仓：同步 slice，不覆写 sliceAmount
+  const closePatch = closeSwitchPatch(
+    {
+      market: ewyMarket,
+      account: null,
+      owned: { GATE: '0', BINANCE: '-20', OKX: '0' },
+      ownedBySymbol: { BINANCE_FUTURE_KORU_USDT: '-20', GATE_FUTURE_EWY_USDT: '3' },
+    },
+    ewyDraft,
+    ewyPreset,
+    ewyPlan,
+  );
+  assert.deepEqual(closePatch, { action: 'close', unit: 'quantity', qty: '20', slice: '15.3' });
+  assert.equal('sliceAmount' in closePatch, false);
+
+  // 4. estimateAmountDisplay：总量与单批严格分离、缺汇率降级与预览锁定零漂移
+  const liveView = estimateAmountDisplay({
+    draft: ewyDraft,
+    pair: ewyPreset,
+    market: ewyMarket,
+    account: null,
+    preview: null,
+    plan: ewyPlan,
+    pricing: { next: '15.3', nextB: '2.2' },
+  });
+  assert.equal(liveView.totalLead, '当前总计主腿');
+  assert.equal(liveView.totalQty, '307.6');
+  assert.equal(liveView.totalUnit, '股 KORU');
+  assert.equal(liveView.totalSuffix, '（挂单腿总计约 46.1 股 EWY，按 1:3 名义）。实际金额随成交价变化。');
+  assert.equal(liveView.batchLead, '当前每批上限折算主腿');
+  assert.equal(liveView.batchQty, '15.3');
+  assert.equal(liveView.batchSuffix, '，单批挂单腿 2.2 股 EWY。');
+
+  // legB 为 USDC 且缺汇率时，总计约估严格 fail-closed 回退配比说明
+  const usdcView = estimateAmountDisplay({
+    draft: usdcDraft,
+    pair: usdcPair,
+    market: usdcMarket,
+    account: null,
+    preview: null,
+    plan: usdcPlan,
+    pricing: { next: '15.3', nextB: undefined },
+  });
+  assert.equal(usdcView.totalSuffix, '（挂单腿按 1:3 名义自动配算）。实际金额随成交价变化。');
+  assert.equal(usdcView.batchSuffix, '。');
+
+  // 预览锁定期间：即使实时盘口标记价暴涨暴跌，展示仍完全锚定 preview 快照不漂移
+  const mutatedMarket = {
+    gate: { ...ewyMarket.gate, mark: '25' },
+    short: { ...ewyMarket.short, mark: '60' },
+  };
+  const lockedView = estimateAmountDisplay({
+    draft: ewyDraft,
+    pair: ewyPreset,
+    market: mutatedMarket,
+    account: null,
+    preview: { plan: ewyPlan, pricing: { next: '15.3', nextB: '2.2' } },
+    plan: ewyPlan,
+    pricing: { next: '15.3', nextB: '9.9' },
+  });
+  assert.equal(lockedView.totalLead, '预览锁定总计主腿');
+  assert.equal(lockedView.totalQty, '307.6');
+  assert.equal(lockedView.totalSuffix, '（挂单腿按 1:3 名义逐批配算）。实际金额随成交价变化。');
+  assert.equal(lockedView.batchLead, '预览锁定每批上限主腿');
+  assert.equal(lockedView.batchQty, '15.3');
+  assert.equal(lockedView.batchSuffix, '，首批挂单腿 2.2 股 EWY。');
+
+  // 超总量封顶与尾批首批调整提示
+  const cappedView = estimateAmountDisplay({
+    draft: { ...DEFAULT_DRAFT, amount: '100', sliceAmount: '500', timed: true },
+    pair: legacyBn,
+    market,
+    account: null,
+    preview: null,
+    plan: legacyCapped,
+    pricing: { next: '9.9' },
+  });
+  assert.equal(cappedView.batchSuffix, '（已按总量封顶，等效单次）。');
+  const adjustedView = estimateAmountDisplay({
+    draft: { ...DEFAULT_DRAFT, amount: '13', sliceAmount: '8', timed: true },
+    pair: legacyBn,
+    market,
+    account: null,
+    preview: null,
+    plan: { ...legacyTimed, qty: '1.3', slice: '0.8' },
+    pricing: { next: '0.7' },
+  });
+  assert.equal(adjustedView.batchSuffix, '（首批 0.7 股）。');
+
+  // 表单无效（plan=null）时降级占位不抛错
+  const emptyView = estimateAmountDisplay({
+    draft: ewyDraft,
+    pair: ewyPreset,
+    market: ewyMarket,
+    account: null,
+    preview: null,
+    plan: null,
+    pricing: null,
+  });
+  assert.equal(emptyView.totalQty, '—');
+  assert.equal(emptyView.batchQty, '—');
 });

@@ -2,14 +2,14 @@ import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilt
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, LEGACY_VENUES, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
-import { pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
+import { computeLegBTargetQty, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf,
   resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
-import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type PricingBase } from '../../../src/crossex/pricing.ts';
+import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 
 export const VENUE: Record<Venue, string> = {
@@ -295,13 +295,14 @@ export type Draft = Omit<Plan, 'intervalSec' | 'mode' | 'makerLeg'> & {
   makerLeg: MakerLeg;
   unit: 'quantity' | 'amount';
   amount: string;
+  sliceAmount: string;
   timed: boolean;
   intervalSec: string;
   pair?: PairConfig;
 };
 
 export const DEFAULT_DRAFT: Draft = {
-  action: 'open', short: 'BINANCE', mode: 'fok', makerLeg: 'A', unit: 'amount', amount: '500000', qty: '',
+  action: 'open', short: 'BINANCE', mode: 'fok', makerLeg: 'A', unit: 'amount', amount: '500000', sliceAmount: '5000', qty: '',
   timed: true, slice: '1000', intervalSec: '60', spreadBps: '0', slippageBps: '10',
   capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
 };
@@ -1086,22 +1087,234 @@ function field(text: string, title: string, low: number, high?: number, integer 
   return value;
 }
 
+function marketMatchesDraft(
+  draft: Pick<Draft, 'short' | 'pair' | 'mode' | 'makerLeg'>,
+  market: State['market'],
+): { pair: PairConfig; isLegacy: boolean; error: string | null } {
+  const pair = activePairOfDraft(draft);
+  const isLegacy = isLegacyExecution({ pair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
+  if (isLegacy) {
+    if (market.short.venue !== draft.short || market.gate.venue !== 'GATE') {
+      return { pair, isLegacy, error: '等待当前组合的盘口' };
+    }
+    return { pair, isLegacy, error: null };
+  }
+  if ((market.gate.symbol ? market.gate.symbol !== pair.legA.symbol : market.gate.venue !== pair.legA.venue) ||
+      (market.short.symbol ? market.short.symbol !== pair.legB.symbol : market.short.venue !== pair.legB.venue)) {
+    return { pair, isLegacy, error: '等待所选组合的最新盘口' };
+  }
+  return { pair, isLegacy, error: null };
+}
+
+export function tryConvertAmountToShares(
+  draft: Pick<Draft, 'short' | 'pair' | 'mode' | 'makerLeg'>,
+  market: State['market'],
+  account: Account | null,
+  rawAmount: string | undefined,
+): string | null {
+  const value = (rawAmount ?? '').trim();
+  if (!/^\d{1,12}(\.\d{1,8})?$/.test(value)) return null;
+  if (!new Decimal(value).gt(0)) return null;
+  const { pair, isLegacy, error } = marketMatchesDraft(draft, market);
+  if (error) return null;
+  const qty = isLegacy
+    ? qtyForAmount(market, value)
+    : qtyForPairAmount(market, pair, value, account?.assetPrices);
+  return qty && new Decimal(qty).gt(0) ? qty : null;
+}
+
+export function switchToQuantityPatch(
+  draft: Draft,
+  market: State['market'],
+  account: Account | null,
+  plan: Plan | null | undefined,
+): Partial<Draft> {
+  const qty = plan?.qty ?? tryConvertAmountToShares(draft, market, account, draft.amount) ?? '';
+  const slice = draft.timed
+    ? (plan?.slice ?? tryConvertAmountToShares(draft, market, account, draft.sliceAmount) ?? draft.slice)
+    : (tryConvertAmountToShares(draft, market, account, draft.sliceAmount) ?? draft.slice);
+  return { unit: 'quantity', qty, slice };
+}
+
+export function closeSwitchPatch(
+  state: Pick<State, 'owned' | 'ownedBySymbol' | 'market' | 'account'>,
+  draft: Draft,
+  pair: PairConfig,
+  plan: Plan | null | undefined,
+): Partial<Draft> {
+  const base: Partial<Draft> = isLegacyKoruPair(pair)
+    ? toClose(state, draft.short)
+    : { action: 'close', unit: 'quantity', qty: availableToCloseForPair(state, pair) };
+  if (draft.action === 'open' && draft.unit === 'amount') {
+    const convertedSlice = draft.timed
+      ? (plan?.slice ?? tryConvertAmountToShares(draft, state.market, state.account, draft.sliceAmount))
+      : tryConvertAmountToShares(draft, state.market, state.account, draft.sliceAmount);
+    if (convertedSlice) return { ...base, slice: convertedSlice };
+  }
+  return base;
+}
+
+export interface AmountDisplay {
+  totalLead: string;
+  totalQty: string;
+  totalUnit: string;
+  totalSuffix: string;
+  batchLead: string;
+  batchQty: string;
+  batchUnit: string;
+  batchSuffix: string;
+}
+
+function positiveQtyText(value: string | null | undefined): string | null {
+  if (value == null || value === '' || !/^\d+(?:\.\d+)?$/.test(value)) return null;
+  const d = new Decimal(value);
+  return d.isFinite() && d.gt(0) ? value : null;
+}
+
+export function estimateAmountDisplay(input: {
+  draft: Draft;
+  pair: PairConfig;
+  market: State['market'];
+  account: Account | null;
+  preview: Preview | null;
+  plan: Plan | null | undefined;
+  pricing: Pricing | null | undefined;
+}): AmountDisplay {
+  const { draft, pair, market, account, preview, plan, pricing } = input;
+  const locked = Boolean(preview);
+  const activePlan = preview?.plan ?? plan ?? null;
+  const activePricing = preview?.pricing ?? pricing ?? null;
+  const isLegacyPair = isLegacyKoruPair(pair);
+  const notionalPair = !isLegacyPair && pair.ratioMode === 'notional';
+  const effectiveMode = activePlan?.mode ?? draft.mode;
+  const maker = isMakerMode(effectiveMode);
+  const makerLeg: MakerLeg = maker ? (activePlan ? resolveMakerLeg(activePlan) : draft.makerLeg) : 'A';
+  const legBRole = maker && makerLeg === 'B' ? '挂单腿' : '对冲腿';
+  const baseA = baseCoinOf(pair.legA.symbol) ?? 'KORU';
+  const baseB = baseCoinOf(pair.legB.symbol) ?? pair.legB.symbol;
+  const legALabel = isLegacyPair ? '每腿' : '主腿';
+  const totalLead = `${locked ? '预览锁定' : '当前'}总计${legALabel}`;
+  const totalQty = activePlan?.qty ?? '—';
+  const totalUnit = `股 ${baseA}`;
+  const batchLead = locked ? `预览锁定每批上限${legALabel}` : `当前每批上限折算${legALabel}`;
+  const batchQty = activePlan?.slice ?? '—';
+  const batchUnit = `股 ${baseA}`;
+
+  if (!activePlan) {
+    return {
+      totalLead, totalQty, totalUnit, totalSuffix: '。实际金额随成交价变化。',
+      batchLead, batchQty, batchUnit, batchSuffix: '。',
+    };
+  }
+
+  const nextA = positiveQtyText(activePricing?.next);
+  const nextB = positiveQtyText(activePricing?.nextB);
+  let totalSuffix = '。实际金额随成交价变化。';
+  if (!isLegacyPair) {
+    const ratioLabel = notionalPair ? `按 1:${pair.ratio} 名义` : `按 1:${pair.ratio} 等股`;
+    const singleBatchExact = Boolean(nextA && nextB && new Decimal(nextA).eq(activePlan.qty));
+    if (singleBatchExact) {
+      totalSuffix = locked
+        ? `（${legBRole} ${nextB} 股 ${baseB}，${ratioLabel}）。实际金额随成交价变化。`
+        : `（${legBRole}总计${notionalPair ? '约 ' : ''}${nextB} 股 ${baseB}，${ratioLabel}）。实际金额随成交价变化。`;
+    } else if (locked) {
+      totalSuffix = `（${legBRole}${ratioLabel}逐批配算）。实际金额随成交价变化。`;
+    } else {
+      let totalB: string | null = null;
+      const { error } = marketMatchesDraft(draft, market);
+      const stepB = market.short.rule?.step;
+      if (!error && stepB) {
+        try {
+          if (pair.ratioMode === 'qty') {
+            const b = computeLegBTargetQty(pair, new Decimal(activePlan.qty), new Decimal(1), new Decimal(1), new Decimal(1), new Decimal(1), stepB);
+            if (b.isFinite() && b.gt(0)) totalB = b.toFixed();
+          } else {
+            const markA = positiveQtyText(market.gate.mark);
+            const markB = positiveQtyText(market.short.mark);
+            const fxA = fxRateForCoin(quoteCoinOf(pair.legA.symbol), account?.assetPrices);
+            const fxB = fxRateForCoin(quoteCoinOf(pair.legB.symbol), account?.assetPrices);
+            if (markA && markB && fxA && fxB) {
+              const b = computeLegBTargetQty(
+                pair, new Decimal(activePlan.qty), new Decimal(markA), new Decimal(markB),
+                new Decimal(fxA), new Decimal(fxB), stepB,
+              );
+              if (b.isFinite() && b.gt(0)) totalB = b.toFixed();
+            }
+          }
+        } catch {
+          totalB = null;
+        }
+      }
+      totalSuffix = totalB
+        ? `（${legBRole}总计${notionalPair ? '约 ' : ''}${totalB} 股 ${baseB}，${ratioLabel}）。实际金额随成交价变化。`
+        : `（${legBRole}${ratioLabel}自动配算）。实际金额随成交价变化。`;
+    }
+  }
+
+  let capNote = '';
+  if (locked) {
+    if (new Decimal(activePlan.slice).gte(activePlan.qty)) capNote = '（等效单次）';
+  } else {
+    const rawSlice = tryConvertAmountToShares(draft, market, account, draft.sliceAmount);
+    if (rawSlice && new Decimal(rawSlice).gt(activePlan.qty)) capNote = '（已按总量封顶，等效单次）';
+    else if (new Decimal(activePlan.slice).gte(activePlan.qty)) capNote = '（等效单次）';
+  }
+
+  const firstBatchAdjusted = Boolean(nextA && !new Decimal(nextA).eq(activePlan.slice));
+  let batchSuffix: string;
+  if (isLegacyPair) {
+    batchSuffix = firstBatchAdjusted ? `（首批 ${nextA} 股）${capNote}。` : `${capNote}。`;
+  } else if (firstBatchAdjusted) {
+    batchSuffix = `（首批主腿 ${nextA} 股${nextB ? `，${legBRole} ${nextB} 股 ${baseB}` : ''}）${capNote}。`;
+  } else if (nextB) {
+    batchSuffix = `，${locked ? '首批' : '单批'}${legBRole} ${nextB} 股 ${baseB}${capNote}。`;
+  } else {
+    batchSuffix = `${capNote}。`;
+  }
+
+  return { totalLead, totalQty, totalUnit, totalSuffix, batchLead, batchQty, batchUnit, batchSuffix };
+}
+
+function resolveSlice(
+  draft: Draft,
+  market: State['market'],
+  pair: PairConfig,
+  isLegacy: boolean,
+  account: Account | null,
+  amountMode: boolean,
+  qty: string,
+): string {
+  if (!draft.timed) return qty;
+  if (amountMode) {
+    const sliceAmt = field(draft.sliceAmount ?? '', '每批上限金额', 0);
+    if (!new Decimal(sliceAmt).gt(0)) throw new Error('每批上限金额必须大于 0');
+    const converted = isLegacy
+      ? qtyForAmount(market, sliceAmt)
+      : qtyForPairAmount(market, pair, sliceAmt, account?.assetPrices);
+    if (!converted || !new Decimal(converted).gt(0)) {
+      throw new Error('每批上限金额过小，无法折算有效股数，请适当提高每批上限金额');
+    }
+    return Decimal.min(converted, qty).toFixed();
+  }
+  const slice = field(draft.slice, '每批上限', 0);
+  if (!new Decimal(slice).gt(0)) throw new Error('每批股数必须大于 0');
+  return Decimal.min(slice, qty).toFixed();
+}
+
 export function toPlan(draft: Draft, market: State['market'], account: Account | null): Plan {
   const { action, short } = draft;
-  const pair = activePairOfDraft(draft);
-  const isLegacy = isLegacyExecution({ pair, short, mode: draft.mode, makerLeg: draft.makerLeg });
+  const { pair, isLegacy, error } = marketMatchesDraft(draft, market);
+  if (error) throw new Error(error);
+  const amountMode = action === 'open' && draft.unit === 'amount';
   if (isLegacy) {
-    if (market.short.venue !== short || market.gate.venue !== 'GATE') throw new Error('等待当前组合的盘口');
-    const amountMode = action === 'open' && draft.unit === 'amount';
     const qty = amountMode
       ? qtyForAmount(market, field(draft.amount, '每腿参考金额', 0))
       : field(draft.qty, '每腿股数', 0);
     if (!qty || !new Decimal(qty).gt(0)) throw new Error(amountMode ? '无法折算股数，请核对标记价、步长和金额' : '每腿股数必须大于 0');
-    const slice = draft.timed ? field(draft.slice, '每批上限', 0) : qty;
-    if (!new Decimal(slice).gt(0)) throw new Error('每批股数必须大于 0');
+    const slice = resolveSlice(draft, market, pair, true, account, amountMode, qty);
     const intervalSec = draft.timed ? Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)) : 1;
     return {
-      action, short, ...confirmMode(draft), qty, slice: Decimal.min(slice, qty).toFixed(), intervalSec,
+      action, short, ...confirmMode(draft), qty, slice, intervalSec,
       spreadBps: field(draft.spreadBps, '最低价差', -10000, 10000),
       slippageBps: field(draft.slippageBps, usesMarketHedge(draft) ? '挂单前对冲滑点上限' : isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
       capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
@@ -1111,19 +1324,13 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
       dividend: field(draft.dividend, '每股股息差', 0),
     };
   }
-  if ((market.gate.symbol && market.gate.symbol !== pair.legA.symbol) ||
-      (market.short.symbol && market.short.symbol !== pair.legB.symbol)) {
-    throw new Error('等待所选组合的最新盘口');
-  }
-  const amountMode = action === 'open' && draft.unit === 'amount';
   const qty = amountMode
     ? qtyForPairAmount(market, pair, field(draft.amount, '主腿参考金额', 0), account?.assetPrices)
     : field(draft.qty, '主腿股数', 0);
   if (!qty || !new Decimal(qty).gt(0)) {
     throw new Error(amountMode ? '无法折算股数，请核对标记价、步长与计价币汇率' : '主腿股数必须大于 0');
   }
-  const slice = draft.timed ? field(draft.slice, '每批上限', 0) : qty;
-  if (!new Decimal(slice).gt(0)) throw new Error('每批股数必须大于 0');
+  const slice = resolveSlice(draft, market, pair, false, account, amountMode, qty);
   const intervalSec = draft.timed ? Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)) : 1;
   const levA = (account ? accountLevFor(account, pair.legA.symbol) : undefined) ?? field(draft.gateLeverage, '主腿杠杆', 1, undefined, true);
   const levB = (account ? accountLevFor(account, pair.legB.symbol) : undefined) ?? field(draft.shortLeverage, '对冲腿杠杆', 1, undefined, true);
@@ -1133,7 +1340,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
     pair,
     ...confirmMode(draft),
     qty,
-    slice: Decimal.min(slice, qty).toFixed(),
+    slice,
     intervalSec,
     spreadBps: pair.ratioMode === 'notional' ? '0' : field(draft.spreadBps, '最低价差', -10000, 10000),
     slippageBps: field(draft.slippageBps, isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),

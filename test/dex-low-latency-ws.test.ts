@@ -690,3 +690,97 @@ test('P1-10 低延迟 WS：对端 TCP 半关闭（FIN / !writable）窗口调用
   assert.equal(ws.readyState, 3);
   assert.doesNotThrow(() => ws.send('after-halfclose'));
 });
+
+test('P2-22 低延迟 WS：允许合法少量 0 字节续传帧，超限连续空续传帧与过量分片帧必须立即报错断连', { timeout: 10_000 }, async t => {
+  const modeRef = { mode: 'valid' as 'valid' | 'empty_flood' | 'frag_flood' };
+  const server = net.createServer(conn => {
+    let buf: Buffer = Buffer.alloc(0);
+    conn.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      const req = buf.subarray(0, end).toString('latin1');
+      const keyMatch = /sec-websocket-key:\s*([^\r\n]+)/i.exec(req);
+      if (!keyMatch) return;
+      buf = Buffer.alloc(0);
+      const accept = createHash('sha1').update(`${keyMatch[1]!.trim()}${WS_GUID}`).digest('base64');
+      const resp = Buffer.from(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+        'latin1',
+      );
+      if (modeRef.mode === 'valid') {
+        const parts = [
+          resp,
+          encodeServerFrame(0x1, Buffer.from('{"ok":'), { fin: false }),
+          encodeServerFrame(0x0, Buffer.alloc(0), { fin: false }),
+          encodeServerFrame(0x0, Buffer.from('true}'), { fin: false }),
+          encodeServerFrame(0x0, Buffer.alloc(0), { fin: true }),
+        ];
+        conn.write(Buffer.concat(parts));
+      } else if (modeRef.mode === 'empty_flood') {
+        const parts: Buffer[] = [resp, encodeServerFrame(0x1, Buffer.alloc(0), { fin: false })];
+        for (let i = 0; i < 33; i++) parts.push(encodeServerFrame(0x0, Buffer.alloc(0), { fin: false }));
+        parts.push(encodeServerFrame(0x0, Buffer.from('never'), { fin: true }));
+        conn.write(Buffer.concat(parts));
+      } else {
+        const parts: Buffer[] = [resp, encodeServerFrame(0x1, Buffer.from('a'), { fin: false })];
+        for (let i = 0; i < 4096; i++) parts.push(encodeServerFrame(0x0, Buffer.from('b'), { fin: false }));
+        parts.push(encodeServerFrame(0x0, Buffer.from('c'), { fin: true }));
+        conn.write(Buffer.concat(parts));
+      }
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  trackServer(t, server);
+  const port = (server.address() as net.AddressInfo).port;
+
+  // 1) 合法的少量 0 字节续传帧（含末尾 fin=1 空帧）正常重组投递
+  modeRef.mode = 'valid';
+  const delivered: string[] = [];
+  let validErr = 0;
+  await new Promise<void>((resolve, reject) => {
+    const ws = createLowLatencyWs(`ws://127.0.0.1:${port}/frag`, { env: {} });
+    ws.onerror = err => { validErr++; reject(new Error(String((err as { message?: string })?.message ?? 'err'))); };
+    ws.onmessage = ev => {
+      delivered.push(String(ev.data));
+      ws.close();
+    };
+    ws.onclose = () => resolve();
+  });
+  assert.equal(validErr, 0);
+  assert.deepEqual(delivered, ['{"ok":true}']);
+
+  // 2) 超过 32 个连续 0 字节续传帧立即拒绝并断连，不投递消息
+  modeRef.mode = 'empty_flood';
+  let emptyErrMsg = '';
+  let emptyErrCount = 0;
+  let emptyCloseCount = 0;
+  let emptyMsgCount = 0;
+  await new Promise<void>(resolve => {
+    const ws = createLowLatencyWs(`ws://127.0.0.1:${port}/empty-flood`, { env: {} });
+    ws.onmessage = () => { emptyMsgCount++; };
+    ws.onerror = err => { emptyErrCount++; emptyErrMsg = String((err as { message?: string })?.message ?? ''); };
+    ws.onclose = () => { emptyCloseCount++; resolve(); };
+  });
+  assert.equal(emptyMsgCount, 0);
+  assert.equal(emptyErrCount, 1);
+  assert.equal(emptyCloseCount, 1);
+  assert.match(emptyErrMsg, /连续空续传帧数超限/);
+
+  // 3) 超过 4096 帧的非空分片消息立即拒绝并断连，不投递消息
+  modeRef.mode = 'frag_flood';
+  let fragErrMsg = '';
+  let fragErrCount = 0;
+  let fragCloseCount = 0;
+  let fragMsgCount = 0;
+  await new Promise<void>(resolve => {
+    const ws = createLowLatencyWs(`ws://127.0.0.1:${port}/frag-flood`, { env: {} });
+    ws.onmessage = () => { fragMsgCount++; };
+    ws.onerror = err => { fragErrCount++; fragErrMsg = String((err as { message?: string })?.message ?? ''); };
+    ws.onclose = () => { fragCloseCount++; resolve(); };
+  });
+  assert.equal(fragMsgCount, 0);
+  assert.equal(fragErrCount, 1);
+  assert.equal(fragCloseCount, 1);
+  assert.match(fragErrMsg, /分片帧数超限/);
+});

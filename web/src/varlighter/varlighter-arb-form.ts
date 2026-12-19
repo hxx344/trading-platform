@@ -58,7 +58,7 @@ export const ARB_NUMBER_FIELDS: readonly ArbNumberField[] = [
   { key: 'refreshSec', label: '自适应重算周期', min: 60, max: 1_800, integer: true, unit: '秒', hint: '旧档位结合 EMA 平滑滞后防抖动（默认 300 秒）' },
   { key: 'guardianTriggerPct', label: '保证金触发减仓阈值', min: 40, max: 95, unit: '%', hint: '任一实盘场所保证金使用率 ≥ 此阈值时拦新开仓并逐片平仓（默认 75%）' },
   { key: 'guardianRecoverPct', label: '保证金恢复阈值', min: 20, max: 90, unit: '%', hint: '回落 ≤ 此阈值时解除拦截，须严格小于触发阈值（默认 65%）' },
-  { key: 'guardianIntervalSec', label: '保证金巡检间隔', min: 10, max: 300, integer: true, unit: '秒', hint: 'Guardian 强制刷新账户快照并巡检的间隔（默认 30 秒）' },
+  { key: 'guardianIntervalSec', label: '保证金巡检间隔', min: 10, max: 150, integer: true, unit: '秒', hint: 'Guardian 强制刷新账户快照并巡检的间隔（默认 30 秒，上限 150 秒）' },
   { key: 'l2TakeFraction', label: 'L2 穿档吃单比例', min: 0.1, max: 1.0, unit: '倍', hint: '按双边可穿档总量 qMax 的比例下单（默认 0.5）' },
   { key: 'l2MinOrderUsd', label: 'L2 最小下单金额', min: 10, max: 500, unit: '美元', hint: 'L2 穿档与部分减仓后保留残仓的最小名义金额（默认 10）' },
   { key: 'l2InvFloorFrac', label: 'L2 库存加价起点', min: 0, max: 0.9, unit: '比例', hint: '净仓占比超过该比例后启动线性加价（默认 0.25）' },

@@ -94,6 +94,8 @@ function buildExtraHeaderLines(headers?: Readonly<Record<string, string>>): stri
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_HANDSHAKE_BYTES = 16 * 1024;
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
+const MAX_FRAG_FRAMES = 4096;
+const MAX_EMPTY_CONTINUATIONS = 32;
 const CLOSE_DRAIN_MS = 300;
 
 const nonEmptyEnv = (env: NodeJS.ProcessEnv, keys: readonly string[]): boolean =>
@@ -381,6 +383,8 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
   let fragOpcode: number | null = null;
   let fragChunks: Buffer[] = [];
   let fragBytes = 0;
+  let fragCount = 0;
+  let emptyContinuations = 0;
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
   let closeDrainTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -553,6 +557,8 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
     fragOpcode = null;
     fragChunks = [];
     fragBytes = 0;
+    fragCount = 0;
+    emptyContinuations = 0;
     state = 3;
     const ev = {};
     try { wrapper.onclose?.(ev); } catch { /* 隔离回调异常 */ }
@@ -742,8 +748,10 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
           }
         } else {
           fragOpcode = opcode;
-          fragChunks = [Buffer.from(payload)];
+          fragChunks = payload.length > 0 ? [Buffer.from(payload)] : [];
           fragBytes = payload.length;
+          fragCount = 1;
+          emptyContinuations = 0;
         }
         continue;
       }
@@ -753,18 +761,36 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
           failAndClose(new Error('收到未启动分片的续传帧'));
           return;
         }
+        fragCount++;
+        if (payload.length === 0) {
+          emptyContinuations++;
+        } else {
+          emptyContinuations = 0;
+        }
+        if (emptyContinuations > MAX_EMPTY_CONTINUATIONS) {
+          failAndClose(new Error('WebSocket 连续空续传帧数超限'));
+          return;
+        }
+        if (fragCount > MAX_FRAG_FRAMES) {
+          failAndClose(new Error('WebSocket 分片帧数超限'));
+          return;
+        }
         fragBytes += payload.length;
         if (fragBytes > MAX_FRAME_BYTES) {
           failAndClose(new Error('WebSocket 分片消息体积超限'));
           return;
         }
-        fragChunks.push(Buffer.from(payload));
+        if (payload.length > 0) {
+          fragChunks.push(Buffer.from(payload));
+        }
         if (fin) {
           const full = Buffer.concat(fragChunks, fragBytes);
           const kind = fragOpcode;
           fragOpcode = null;
           fragChunks = [];
           fragBytes = 0;
+          fragCount = 0;
+          emptyContinuations = 0;
           if (!closedByCaller && state === 1) {
             const data: unknown = kind === 0x1 ? full.toString('utf8') : full;
             const ev = { data };

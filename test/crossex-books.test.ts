@@ -427,3 +427,117 @@ test('空盘或单边撤盘标记后断线必须将盘口置为 null，同时持
   assert.equal(page.last().rpi, null, '撤盘帧后断线不得残留非 null 空对象');
   assert.equal(page.last().withdrawn.rpi, at + 200);
 });
+
+test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、空盘不污染 dex 缓存并回退主盘、books.ts 隔离 xyz/主盘并捕获 close 异常、拒绝未接盘口交易所', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: at });
+  let metaCalls = 0;
+  let bookCalls = 0;
+  let markPx = '100.0';
+  const fetchMock: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/crossex/rule/symbols')) {
+      return Response.json([{
+        symbol: 'HYPERLIQUID_FUTURE_BTC_USDC', exchange_type: 'HYPERLIQUID', business_type: 'FUTURE',
+        state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'false',
+        lot_size: '0.01', tick_size: '0.1', min_size: '0.01', min_notional: '10',
+        max_limit_size: '100', max_market_size: '50', default_leverage: '20',
+      }]);
+    }
+    if (url.includes('/crossex/rule/risk_limits')) {
+      return Response.json([{
+        symbol: 'HYPERLIQUID_FUTURE_BTC_USDC',
+        tiers: [{
+          tier: '1', min_risk_limit_value: '0', max_risk_limit_value: '100000',
+          leverage_max: '20', maintenance_rate: '0.005', quick_cal_amount: '0',
+        }],
+      }]);
+    }
+    if (url.includes('/crossex/rule/open_capacity')) {
+      return Response.json([{ symbol: 'HYPERLIQUID_FUTURE_BTC_USDC', position_side: 'LONG', available_to_open_notional: '50000' }]);
+    }
+    if (url.includes('api.hyperliquid.xyz/info')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { type: string; coin?: string; dex?: string };
+      if (body.type === 'l2Book') {
+        bookCalls++;
+        // xyz:BTC 返回空双侧，不得污染 hlDexCache，须自动回退主盘 BTC
+        if (body.coin === 'xyz:BTC') {
+          return Response.json({ levels: [[], []], time: Date.now() });
+        }
+        return Response.json({
+          levels: [[{ px: '99.9', sz: '5' }], [{ px: '100.1', sz: '5' }]],
+          time: Date.now(),
+        });
+      }
+      if (body.type === 'metaAndAssetCtxs') {
+        metaCalls++;
+        if (body.dex === 'xyz') {
+          return Response.json([{ universe: [{ name: 'xyz:EWY' }] }, [{ markPx: '50', funding: '0' }]]);
+        }
+        return Response.json([{ universe: [{ name: 'BTC' }] }, [{ markPx, funding: '0.0001' }]]);
+      }
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const mkt = createMarket(fetchMock);
+  const q1 = await mkt.readQuoteBySymbol!('HYPERLIQUID_FUTURE_BTC_USDC', 'LONG', { fresh: true, capacity: false, funding: false });
+  assert.equal(q1.error, null);
+  assert.equal(q1.mark, '100');
+  assert.equal(q1.bid, '99.9');
+  assert.equal(q1.ask, '100.1');
+  const prevMeta = metaCalls;
+  const prevBook = bookCalls;
+
+  // fresh: true (ttl=0) 必须在 100ms 后绕过 1s ruleTtl，重新拉取最新 markPx
+  t.mock.timers.tick(100);
+  markPx = '102.5';
+  const q2 = await mkt.readQuoteBySymbol!('HYPERLIQUID_FUTURE_BTC_USDC', 'LONG', { fresh: true, capacity: false, funding: false });
+  assert.equal(q2.mark, '102.5');
+  assert.ok(metaCalls > prevMeta, 'fresh: true 必须绕过 mark 缓存');
+  assert.ok(bookCalls > prevBook, 'fresh: true 必须绕过盘口缓存');
+
+  // P1-11: 未接入公开盘口的交易所（DERIBIT/LIGHTER/ASTER/KRAKEN）须明确拒绝
+  for (const sym of ['DERIBIT_FUTURE_EWY_USDC', 'LIGHTER_FUTURE_BTC_USDT', 'ASTER_FUTURE_ETH_USDT', 'KRAKEN_FUTURE_BTC_USD']) {
+    const bad = await mkt.readQuoteBySymbol!(sym, 'LONG', { fresh: true, capacity: false, funding: false });
+    assert.ok(bad.error?.includes('暂未接入公开盘口行情'), `${sym} 须显式拒绝`);
+  }
+
+  // P1-19: books.ts 隔离 xyz:BTC 与 BTC 帧，且 previous.close() 抛错不影响重连
+  class HlSocket extends Socket {
+    sent: string[] = [];
+    throwOnClose = false;
+    override send(raw: string) { this.sent.push(raw); this.subscription = raw; }
+    override close() {
+      this.closed = true;
+      if (this.throwOnClose) throw new Error('close boom');
+    }
+  }
+  const hlSockets: HlSocket[] = [];
+  const bs = createBookStream(url => {
+    const s = new HlSocket();
+    s.subscription = url;
+    hlSockets.push(s);
+    queueMicrotask(() => s.onopen?.());
+    return s as unknown as WebSocket;
+  }, fetchMock);
+  t.after(() => bs.stop());
+  const page = new Page();
+  bs.start('BINANCE', page, { legASymbol: 'HYPERLIQUID_FUTURE_BTC_USDC', legBSymbol: 'HYPERLIQUID_FUTURE_BTC_USDC' });
+  await setImmediate();
+  const hlWs = hlSockets.find(s => s.sent.some(m => m.includes('l2Book')))!;
+  assert.ok(hlWs);
+  // 首帧有效双侧来自主盘 BTC -> 锁定 hlActiveCoin = 'BTC'，后续 xyz:BTC 帧必须被隔离丢弃
+  hlWs.push(JSON.stringify({
+    channel: 'l2Book',
+    data: { coin: 'BTC', time: Date.now() + 10, levels: [[{ px: '100', sz: '2' }], [{ px: '100.2', sz: '2' }]] },
+  }));
+  hlWs.push(JSON.stringify({
+    channel: 'l2Book',
+    data: { coin: 'xyz:BTC', time: Date.now() + 20, levels: [[{ px: '50', sz: '9' }], [{ px: '50.2', sz: '9' }]] },
+  }));
+  t.mock.timers.tick(200);
+  assert.equal(page.last().gate?.bids[0]?.[0], '100');
+  assert.ok(hlWs.sent.some(m => m.includes('"unsubscribe"') && m.includes('xyz:BTC')));
+  // previous.close() 抛错时断线重连不崩溃
+  hlWs.throwOnClose = true;
+  assert.doesNotThrow(() => hlWs.onclose?.());
+});

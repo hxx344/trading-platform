@@ -784,3 +784,54 @@ test('cx- 前缀与非 GATE Maker 腿（makerLeg=B）按批次精确配对，不
   ], []);
   assert.equal(diffBase.pairs.length, 0);
 });
+
+test('P1-17 回归：历史配对还原 legacy symbol、强校 base+quote 一致、时间回退按币种分桶且非 USDT 计价币不按 USDT 汇总', () => {
+  // 1. 无 symbol 的 legacy 订单与明确 EWY 同量异标的订单不误配（时间回退 & 关联均拦截）
+  const legacyNoSym = makeOrder({
+    id: 'p17-1', venue: 'GATE', side: 'BUY', qty: '10', filled: '10', average: '10',
+    fee: '0.02', feeCoin: 'USDT', at: T0,
+  });
+  const ewySameQty = makeOrder({
+    id: 'p17-2', venue: 'BINANCE', side: 'SELL', symbol: 'BINANCE_FUTURE_EWY_USDT',
+    qty: '10', filled: '10', average: '10.1', fee: '0.02', feeCoin: 'USDT', at: T0 + 50,
+  });
+  const diffBaseFallback = analyzeCrossExHistory([legacyNoSym, ewySameQty], []);
+  assert.equal(diffBaseFallback.pairs.length, 0);
+  assert.equal(diffBaseFallback.unmatched.length, 2);
+
+  // 2. 同标的但异计价币（USDT vs USDC）无论批次关联还是时间回退均拒绝配对
+  const bid = '55555555-6666-4777-8888-999999999999';
+  const crossQuoteLinked = analyzeCrossExHistory([
+    makeOrder({ id: 'p17-q1', venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', side: 'BUY', tif: 'POC', text: `cx-m-${bid}`, qty: '10', filled: '10', average: '50', fee: '0.05', feeCoin: 'USDT', at: T0 }),
+    makeOrder({ id: 'p17-q2', venue: 'BYBIT', symbol: 'BYBIT_FUTURE_EWY_USDC', side: 'SELL', tif: 'IOC', text: `cx-i-${bid}-0123456789abcdef`, qty: '10', filled: '10', average: '50.1', fee: '0.05', feeCoin: 'USDC', at: T0 + 100 }),
+  ], []);
+  assert.equal(crossQuoteLinked.pairs.length, 0);
+  assert.equal(crossQuoteLinked.unmatched.length, 2);
+
+  const crossQuoteTime = analyzeCrossExHistory([
+    makeOrder({ id: 'p17-t1', venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', side: 'BUY', qty: '10', filled: '10', average: '50', at: T0 }),
+    makeOrder({ id: 'p17-t2', venue: 'BYBIT', symbol: 'BYBIT_FUTURE_EWY_USDC', side: 'SELL', qty: '10', filled: '10', average: '50.1', at: T0 + 100 }),
+  ], []);
+  assert.equal(crossQuoteTime.pairs.length, 0);
+
+  // 3. 双腿同为 USDC 计价可正常配对，但 costUnavailableReason = 'non-usdt-quote' 且不按 USDT 汇总 totalCostUsdt / totalSpreadLoss
+  const bidUsdc = '66666666-7777-4888-9999-aaaaaaaaaaaa';
+  const usdcPairRes = analyzeCrossExHistory([
+    makeOrder({ id: 'p17-u1', venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDC', side: 'BUY', tif: 'POC', text: `cx-m-${bidUsdc}`, qty: '10', filled: '10', average: '50', fee: '0.05', feeCoin: 'USDC', at: T0 }),
+    makeOrder({ id: 'p17-u2', venue: 'BINANCE', symbol: 'BINANCE_FUTURE_EWY_USDC', side: 'SELL', tif: 'IOC', text: `cx-i-${bidUsdc}-abcdef0123456789`, qty: '10', filled: '10', average: '50.2', fee: '0.05', feeCoin: 'USDC', at: T0 + 100 }),
+  ], []);
+  assert.equal(usdcPairRes.pairs.length, 1);
+  assert.equal(usdcPairRes.pairs[0].costUnavailableReason, 'non-usdt-quote');
+  assert.equal(usdcPairRes.pairs[0].totalCostUsdt, null);
+  assert.equal(usdcPairRes.summary.totalCostUsdt, null);
+  assert.equal(usdcPairRes.summary.totalSpreadLoss, null);
+  assert.equal(usdcPairRes.summary.totalSpreadPnl, null);
+
+  // 4. text 匹配无 orderId 成交时，若 symbol 不一致标 inconsistent
+  const textSymMismatch = analyzeCrossExHistory([
+    makeOrder({ id: 'p17-tm1', venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', text: 'cx-same-txt', qty: '5', filled: '5', average: '10', at: T0 }),
+  ], [
+    makeTrade({ id: 'p17-tr1', venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', side: 'BUY', text: 'cx-same-txt', qty: '5', price: '10', at: T0 }),
+  ]);
+  assert.equal(textSymMismatch.unmatched.find(u => u.orderId === 'p17-tm1')?.reason, 'inconsistent');
+});

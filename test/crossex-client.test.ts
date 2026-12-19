@@ -1912,3 +1912,84 @@ test('validateReport 满成 10s 跨通道时间偏移边界及冲突/非满成 f
   assert.throws(() => validateReport(mkBook({ pendingFill: '5', pendingUpdate: at + 1 }), { ...fullOrder, status: 'CANCELLED', filled: '5' }, 'pending'), /委托身份/);
   assert.throws(() => validateReport(mkBook({ pendingFill: '10', pendingUpdate: at + 1 }), { ...fullOrder, status: 'CANCELLED', filled: '10' }, 'pending'), /委托身份/);
 });
+
+test('P1-12/P0-7/P2-25 回归：cancel 429/502 瞬时错与身份冲突分离、proveMissing 支持 cx-reb- IOC、非必需 legacy 合约下架不瘫痪其他组合', async () => {
+  // 1. P1-12: cancel 遇 HTTP 429 / 502（无 orderSignal）抛普通瞬时错误而非 OrderEvidence，也不写 identityConflict
+  const poc: Intent = {
+    venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', tif: 'POC', side: 'BUY', qty: '10', price: '6.547',
+    reduceOnly: false, text: 'cx-m-11111111-1111-4111-8111-111111111111',
+  };
+  for (const status of [429, 502, 503]) {
+    const records: Observation[] = [];
+    const watch: EvidenceWatch = {
+      uid: '19', intent: poc, orderId: '2245',
+      record(rows) { records.push(...rows); },
+    };
+    await assert.rejects(
+      fixture({ 'orders/2245': new Response(JSON.stringify({ label: 'TOO_MANY_REQUESTS' }), { status }) }, () => {}, '19').client.cancel!(poc, '2245', watch),
+      (err: unknown) => err instanceof Error && !(err instanceof OrderEvidence) && err.message === 'CrossEx 写入结果未知，请按原请求核对',
+    );
+    assert.equal(records.some(r => r.identityConflict), false);
+  }
+  // 真实身份冲突（HTTP 200 但 order_id/text/uid 不符）仍写 identityConflict 并抛 OrderEvidence
+  {
+    const records: Observation[] = [];
+    const watch: EvidenceWatch = {
+      uid: '19', intent: poc, orderId: '2245',
+      record(rows) { records.push(...rows); },
+    };
+    await assert.rejects(
+      fixture({ 'orders/2245': { order_id: '9999', text: poc.text, user_id: '19' } }, () => {}, '19').client.cancel!(poc, '2245', watch),
+      OrderEvidence,
+    );
+    assert.equal(records.some(r => r.conflict && r.identityConflict), true);
+  }
+
+  // 2. P0-7: proveMissing 允许 cx-reb- IOC 查无归档，仍拒绝普通非调仓 IOC
+  const rebIntent: Intent = {
+    venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', tif: 'IOC', side: 'BUY', qty: '10', price: '50.1',
+    reduceOnly: false, orderType: 'LIMIT', text: 'cx-reb-11111111-1111-4111-8111-111111111111',
+  };
+  const nowSpy = Date.now;
+  Date.now = () => Number(stamp) + 180_000;
+  try {
+    await fixture({
+      [`orders/${rebIntent.text}`]: Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'missing' }, { status: 404 }),
+      history_orders: [],
+      history_trades: [],
+    }, undefined, '19').client.proveMissing(rebIntent, Number(stamp));
+
+    await assert.rejects(
+      fixture({
+        history_orders: [], history_trades: [],
+      }, undefined, '19').client.proveMissing({ ...rebIntent, text: 'cx-i-11111111-1111-4111-8111-111111111111-0000000000000001' }, Number(stamp)),
+      /仅限双 FOK/,
+    );
+  } finally {
+    Date.now = nowSpy;
+  }
+
+  // 3. P2-25: trackedSymbols 仅要求 BN KORU + Gate EWY 时，OKX KORU 下架（杠杆查询 404）不瘫痪账户读取
+  const delistedOkxClient = createClient(creds, async input => {
+    const url = new URL(String(input));
+    const path = url.pathname.replace('/api/v4/crossex/', '');
+    if (path === 'accounts') return Response.json(fixtures.accounts);
+    if (path === 'positions') return Response.json([]);
+    if (path === 'open_orders') return Response.json([]);
+    if (path === 'positions/leverage') {
+      const syms = (url.searchParams.get('symbols') ?? '').split(',');
+      if (syms.includes('OKX_FUTURE_KORU_USDT')) {
+        return Response.json({ label: 'INVALID_PARAM_VALUE', message: 'delisted' }, { status: 400 });
+      }
+      return Response.json({
+        BINANCE_FUTURE_KORU_USDT: '20',
+        GATE_FUTURE_EWY_USDT: '25',
+      });
+    }
+    return new Response('not found', { status: 404 });
+  }, undefined, '19', undefined, () => ['BINANCE_FUTURE_KORU_USDT', 'GATE_FUTURE_EWY_USDT']);
+  const acc = await delistedOkxClient.account();
+  assert.equal(acc.leverage.BINANCE, '20');
+  assert.equal(acc.leverageBySymbol?.GATE_FUTURE_EWY_USDT, '25');
+  assert.equal(acc.leverage.OKX, '');
+});

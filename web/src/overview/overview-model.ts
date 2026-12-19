@@ -210,3 +210,42 @@ export function effectiveOverallLevel(overview: GlobalRiskOverview, l205: L205Ov
   if (l205.available && l205.degradedProviderCount > 0) return 'warn';
   return 'normal';
 }
+
+export type OverviewStrategyItem = GlobalRiskOverview['strategies'][number];
+
+/** 策略卡是否属于异常/待关注状态（模拟/观察模块不计入实盘异常）。 */
+export function isAbnormalStrategy(item: OverviewStrategyItem): boolean {
+  if (item.simulated) return false;
+  return item.level === 'danger'
+    || item.level === 'warn'
+    || item.state === 'error'
+    || item.state === 'attention'
+    || item.attentionCount > 0
+    || item.pendingCount > 0;
+}
+
+/** 策略卡默认风险排序权重（数值越小越靠前）：高危待人工 > 高危运行 > 故障/待人工 > 警告/未决 > 运行中 > 暂停 > 空闲 > 模拟。 */
+export function strategyRiskRank(item: OverviewStrategyItem): number {
+  if (item.simulated) return 7;
+  const needsAttention = item.state === 'error' || item.state === 'attention' || item.attentionCount > 0;
+  if (item.level === 'danger' && needsAttention) return 0;
+  if (item.level === 'danger') return 1;
+  if (needsAttention) return 2;
+  if (item.level === 'warn' || item.pendingCount > 0) return 3;
+  if (item.state === 'running') return 4;
+  if (item.state === 'paused') return 5;
+  return 6;
+}
+
+/** 总览驾驶舱策略矩阵按风险水位置顶稳定排序（UX-4）。 */
+export function sortStrategiesByRisk(strategies: readonly OverviewStrategyItem[]): OverviewStrategyItem[] {
+  return strategies
+    .map((item, index) => ({ item, index, rank: strategyRiskRank(item) }))
+    .sort((a, b) => (
+      a.rank - b.rank
+      || (b.item.attentionCount - a.item.attentionCount)
+      || (b.item.pendingCount - a.item.pendingCount)
+      || (a.index - b.index)
+    ))
+    .map(entry => entry.item);
+}

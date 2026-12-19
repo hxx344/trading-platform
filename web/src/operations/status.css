@@ -74,6 +74,10 @@
   .status-grid .status-loops{grid-row:3}
   .status-desk .status-host .panel-body{padding:var(--space-lg);gap:var(--space-md)}
 }
+@media(max-width:760px){
+  .aster-desk .status-desk .account-controls button,
+  .status-desk .wb-heading button{min-height:36px;padding:6px 11px}
+}
 @media(max-width:560px){
   .status-desk .dep-history-filters small{margin-left:0}
   .status-desk .section-head .account-controls{width:100%;justify-content:space-between}

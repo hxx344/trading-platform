@@ -14,11 +14,7 @@ import type { ApyxRefreshResult } from '../../src/apyx/feed.ts';
 import { api, ApiError } from './api.ts';
 import { ApyxAlertsPanel } from './ApyxAlertsPanel.tsx';
 import { ApyxCharts } from './ApyxCharts.tsx';
-import { ApyxHistoryTab } from './ApyxHistoryTab.tsx';
-import { ApyxTradeTab } from './ApyxTradeTab.tsx';
 import { EMPTY_DEPLOY_SESSION, type DeploySessionMemory } from './apyx-vault-deploy.ts';
-import { ApyxVaultOwnerPanel } from './ApyxVaultOwnerPanel.tsx';
-import { ApyxWalletTab } from './ApyxWalletTab.tsx';
 import {
   clearFlashLoopBinding,
   readFlashLoopBinding,
@@ -83,6 +79,10 @@ import { copyTextSafe } from './apyx-browser-utils.ts';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 
+const ApyxTradeTab = lazy(() => import('./ApyxTradeTab.tsx').then(m => ({ default: m.ApyxTradeTab })));
+const ApyxWalletTab = lazy(() => import('./ApyxWalletTab.tsx').then(m => ({ default: m.ApyxWalletTab })));
+const ApyxHistoryTab = lazy(() => import('./ApyxHistoryTab.tsx').then(m => ({ default: m.ApyxHistoryTab })));
+const ApyxVaultOwnerPanel = lazy(() => import('./ApyxVaultOwnerPanel.tsx').then(m => ({ default: m.ApyxVaultOwnerPanel })));
 const ApyxFlashLoopTab = lazy(() => import('./ApyxFlashLoopTab.tsx').then(m => ({ default: m.ApyxFlashLoopTab })));
 const ApyxLoopVaultPanel = lazy(() => import('./ApyxLoopVaultPanel.tsx').then(m => ({ default: m.ApyxLoopVaultPanel })));
 const ApyxDeployMemoryBackup = lazy(() => import('./ApyxVaultDeployPanel.tsx').then(m => ({ default: m.ApyxDeployMemoryBackup })));
@@ -605,7 +605,11 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       ) : <StatePanel kind="loading" title="正在加载 apyUSD 循环贷状态…" />
     ) : tab === 'trade' ? (
       execState ? (
-        <ApyxTradeTab state={execState} liveError={execLive.error?.message ?? null} onRefresh={async () => { await execLive.refresh(); }} onCommit={execLive.commit} onExpired={onExpired} />
+        <LazyBoundary what="Apyx CoW 执行页签" className="panel-note err">
+          <Suspense fallback={<StatePanel kind="loading" title="正在加载 Apyx CoW 执行工作台…" />}>
+            <ApyxTradeTab state={execState} liveError={execLive.error?.message ?? null} onRefresh={async () => { await execLive.refresh(); }} onCommit={execLive.commit} onExpired={onExpired} />
+          </Suspense>
+        </LazyBoundary>
       ) : execLive.status === 'error' || execLive.status === 'offline' ? (
         <StatePanel kind="error" title="无法读取 Apyx 执行状态" detail={execLive.error?.message ?? '执行面不可用或网络离线'}>
           <button type="button" className="button secondary" onClick={() => void execLive.refresh()}>重试</button>
@@ -613,17 +617,21 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       ) : <StatePanel kind="loading" title="正在加载 Apyx CoW 执行状态…" />
     ) : tab === 'wallet' ? (
       execState ? (
-        <ApyxWalletTab
-          state={execState}
-          apyVaultRate={snap?.protocol.apyVaultRate ?? null}
-          liveError={execLive.error?.message ?? null}
-          otherModuleOperators={cowOtherModuleOperators}
-          deploySession={cowDeploySession}
-          onDeploySessionChange={setCowDeploySession}
-          onRefresh={async () => { await execLive.refresh(); }}
-          onCommit={execLive.commit}
-          onExpired={onExpired}
-        />
+        <LazyBoundary what="Apyx 热钱包与授权页签" className="panel-note err">
+          <Suspense fallback={<StatePanel kind="loading" title="正在加载热钱包与授权工作台…" />}>
+            <ApyxWalletTab
+              state={execState}
+              apyVaultRate={snap?.protocol.apyVaultRate ?? null}
+              liveError={execLive.error?.message ?? null}
+              otherModuleOperators={cowOtherModuleOperators}
+              deploySession={cowDeploySession}
+              onDeploySessionChange={setCowDeploySession}
+              onRefresh={async () => { await execLive.refresh(); }}
+              onCommit={execLive.commit}
+              onExpired={onExpired}
+            />
+          </Suspense>
+        </LazyBoundary>
       ) : execLive.status === 'error' || execLive.status === 'offline' ? (
         <div className="apyx-body">
           <StatePanel kind="error" title="无法读取 Apyx 热钱包状态" detail={execLive.error?.message ?? '执行面不可用'}>
@@ -633,21 +641,29 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
             <ApyxDeployMemoryBackup kind="cow" session={cowDeploySession} onRetryRefresh={() => void execLive.refresh()} />
           </Suspense>
           {offlineVaultPin ? (
-            <ApyxVaultOwnerPanel
-              key={`offline-${JSON.stringify(offlineVaultPin)}`}
-              state={makeOfflineExecState(offlineVaultPin)}
-              binding={offlineVaultPin}
-              liveError={execLive.error?.message ?? '后端服务不可达'}
-              offlineEmergency
-              onRefresh={async () => { await execLive.refresh(); }}
-              onExpired={onExpired}
-              onCopy={copyTextSafe}
-            />
+            <LazyBoundary what="CoW 冷钱包应急恢复台" className="panel-note err">
+              <Suspense fallback={<StatePanel kind="loading" title="正在载入 CoW 冷钱包应急恢复台…" />}>
+                <ApyxVaultOwnerPanel
+                  key={`offline-${JSON.stringify(offlineVaultPin)}`}
+                  state={makeOfflineExecState(offlineVaultPin)}
+                  binding={offlineVaultPin}
+                  liveError={execLive.error?.message ?? '后端服务不可达'}
+                  offlineEmergency
+                  onRefresh={async () => { await execLive.refresh(); }}
+                  onExpired={onExpired}
+                  onCopy={copyTextSafe}
+                />
+              </Suspense>
+            </LazyBoundary>
           ) : null}
         </div>
       ) : <StatePanel kind="loading" title="正在加载热钱包与授权状态…" />
     ) : tab === 'history' ? (
-      <ApyxHistoryTab onExpired={onExpired} />
+      <LazyBoundary what="Apyx 成交记录页签" className="panel-note err">
+        <Suspense fallback={<StatePanel kind="loading" title="正在加载成交记录…" />}>
+          <ApyxHistoryTab onExpired={onExpired} />
+        </Suspense>
+      </LazyBoundary>
     ) : snap ? <>
 
     {live.error ? <p className="panel-note err">页面轮询失败：{live.error.message}（停留在 {clock(live.receivedAt)}）</p> : null}

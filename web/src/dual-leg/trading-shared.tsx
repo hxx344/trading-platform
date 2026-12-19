@@ -772,16 +772,24 @@ export function useDualLegOrder<
 /** Shared outer shell for dual-leg order forms: empty account guard, preview area, form fieldset and submit footer. */
 export function DualLegOrderFormShell({
   idPrefix, formLabel, emptyText, hasVenues, previewNode, hasPreview, busy, message, action, previewDisabled, reviewRef,
-  onSubmit, children,
+  onSubmit, onLeave, children,
 }: {
   idPrefix: string; formLabel: string; emptyText: string; hasVenues: boolean; previewNode: ReactNode; hasPreview: boolean;
   busy: boolean; message: OrderMessage; action: string; previewDisabled?: boolean;
-  reviewRef: React.RefObject<HTMLDivElement | null>; onSubmit: () => void; children: ReactNode;
+  reviewRef: React.RefObject<HTMLDivElement | null>; onSubmit: () => void; onLeave?: () => void; children: ReactNode;
 }) {
   if (!hasVenues) return <p className="execution-message warning" role="status">{emptyText}</p>;
   const messageView = message ? <p id={`${idPrefix}OrderMsg`} className={message.tone === 'err' ? 'execution-warning' : message.tone === 'ok' ? 'oil-ok' : undefined} role="status">{message.text}</p> : null;
   return <>
-    <div ref={reviewRef}>{previewNode}</div>
+    <div
+      ref={reviewRef}
+      onKeyDown={event => {
+        if (event.key === 'Escape' && hasPreview && !busy && onLeave) {
+          event.preventDefault();
+          onLeave();
+        }
+      }}
+    >{previewNode}</div>
     <form className="execution-builder" id={`${idPrefix}Order`} aria-label={formLabel} onSubmit={event => { event.preventDefault(); onSubmit(); }}>
       {hasPreview && messageView ? <div className="oil-review-message">{messageView}</div> : null}
       <fieldset disabled={busy || hasPreview}>

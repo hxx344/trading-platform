@@ -1,0 +1,176 @@
+import { useMemo } from 'react';
+import type { Job, LegacyVenue, State } from '../../../src/crossex/types.ts';
+import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
+import {
+  accountPosFor, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair,
+  ownedSymbolMap, resolveMakerLeg, resolvePair, resolveRoleSpecs,
+} from '../../../src/crossex/pair.ts';
+import Decimal from '../../../src/vendor/decimal.mjs';
+import { stamp } from '../labels.ts';
+import { Callout } from '../StateViews.tsx';
+import {
+  allUnsettledConflicted, availableToCloseForPair, canArchiveMissing, canHandoffConflict,
+  checkRemainingMargin, computeRemainingMargin, conflictResolveBarrier, formatDecimal,
+  inferGateAvgPrice, modeLabel, num, residualSummary, resumeHedgeScope, resumeScope, summary, VENUE,
+  type ConflictSlot,
+} from './crossex-form.ts';
+import { OrderRows } from './CrossExOrderRows.tsx';
+import type { CrossExVM } from './use-crossex.ts';
+
+const VENUES: LegacyVenue[] = ['GATE', 'BINANCE', 'OKX'];
+const STATUS = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
+const side = { BUY: '买', SELL: '卖' };
+const hasOwned = (state: State) => Object.values(ownedSymbolMap(state.owned, state.ownedBySymbol)).some(q => !new Decimal(q).isZero());
+
+function MakerProgress({ job, state }: { job: Job; state: State }) {
+  const { pending, ioc, status, makerFilled } = job;
+  if (!isMakerMode(job.plan.mode) || (!pending && !ioc)) return null;
+  const conflict = state.pendingConflict || state.iocConflict;
+  const isLegacy = isLegacyExecution(job.plan);
+  const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  const pair = resolvePair(job.plan);
+  const net = isLegacy ? new Decimal(state.owned.GATE).plus(state.owned[job.plan.short]) : null;
+  return <Callout tone={conflict || status === 'review' ? 'error' : 'warning'}>
+    {pending && <>
+      <p>{pending.symbol ? pending.symbol : VENUE[pending.venue]} {MAKER_MODES[job.plan.mode].label} {side[pending.side]} {pending.qty} 股，挂单价 {pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
+      <p>{state.pendingConflict ? '挂单回报冲突，实际成交量待核' : state.pendingPositive && state.pendingFill === '0'
+        ? '挂单有成交迹象，数量待核' : '挂单已知成交下限 ' + state.pendingFill + ' 股'}{isLegacy ? `，本单已入账 ${makerFilled ?? '—'} 股` : ''}。</p>
+    </>}
+    {ioc && <>
+      <p>{isMarketOrder(ioc)
+        ? `${VENUE[ioc.venue]} 市价 ${side[ioc.side]} ${ioc.qty} 股，市价单（无保护限价），原号 ${ioc.text}，订单号 ${state.iocId ?? '待核实'}。`
+        : `${VENUE[ioc.venue]} IOC ${side[ioc.side]} ${ioc.qty} 股，保护价 ${ioc.price}，原号 ${ioc.text}，订单号 ${state.iocId ?? '待核实'}。`}</p>
+      <p>{state.iocConflict ? '对冲回报冲突，实际成交量待核' : state.iocPositive && state.iocFill === '0'
+        ? '对冲有成交迹象，数量待核' : '对冲已知成交下限 ' + (state.iocFill ?? '—') + ' 股'}，终态待核。</p>
+    </>}
+    <p>{net !== null
+      ? `已入账净敞口 ${formatDecimal(net.toFixed(), 8, { signed: true })} 股`
+      : `已入账 ${formatLegShort(pair.legA)} ${ownedMap[pair.legA.symbol] ?? '0'} / ${formatLegShort(pair.legB)} ${ownedMap[pair.legB.symbol] ?? '0'} 股`}，实际敞口待核。{conflict
+      ? '系统不会自动解除冲突或撤单；请先在 CrossEx 核实原委托终态、撤清余单并对照实仓，再使用下方「核实并结清冲突委托」或外部全平满 120 秒后交接。'
+      : status === 'review'
+        ? '请在 CrossEx 按原号核查挂单、末笔成交和持仓，若仍有余单请撤销，再核对订单与持仓。'
+        : '撤单期间仍可能成交，请勿重复发送。'}</p>
+  </Callout>;
+}
+
+export function CrossExProgressPanel({ vm, job, state }: { vm: CrossExVM; job: Job; state: State }) {
+  const { plan, status, pending } = job;
+  const pair = resolvePair(plan);
+  const isLegacyPair = isLegacyKoruPair(pair);
+  const isLegacy = isLegacyExecution(plan);
+  const makerLeg = resolveMakerLeg(plan);
+  const { makerSpec } = resolveRoleSpecs(pair, makerLeg);
+  const maker = isMakerMode(plan.mode), unsettled = !!pending || !!job.ioc;
+  const locked = vm.unavailable || vm.busy;
+  const review = status === 'review';
+  const waitingHedge = status === 'running' && Boolean(job.pendingHedge) && !unsettled;
+  const computedRemaining = useMemo(() => computeRemainingMargin(state), [state]);
+  const remaining = vm.unavailable ? null : checkRemainingMargin(computedRemaining, state, vm.now);
+  const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  const residual = isLegacyPair ? new Decimal(state.owned.GATE).plus(state.owned[plan.short]) : new Decimal(0);
+  const ownedRes = isLegacyPair ? residualSummary(state.owned, plan.short) : { kind: 'matched' as const, pairedQty: '0', shortVenue: null };
+  const canResume = status === 'paused' ? resumeScope(state, vm.now) : null;
+  const canResumeHedge = isLegacy && (status === 'paused' || review) && !unsettled && !residual.isZero()
+    ? resumeHedgeScope(state, vm.now) : null;
+  const showResumeHedge = Boolean(
+    isLegacy && (status === 'paused' || review) && !unsettled && !job.stopRequested &&
+    ownedRes.kind === 'residual' && ownedRes.shortVenue === plan.short &&
+    ownedRes.residualSide === (plan.action === 'open' ? 'long' : 'short') && inferGateAvgPrice(job),
+  );
+  const canClose = !vm.busyJob && availableToCloseForPair(state, pair);
+  const allConflicted = allUnsettledConflicted(state);
+  const conflictSlots: ConflictSlot[] = isLegacy && review
+    ? ([
+      ...(pending && state.pendingConflict ? (['pending'] as const) : []),
+      ...(job.ioc && state.iocConflict ? (['ioc'] as const) : []),
+    ])
+    : [];
+  const fokArchiveVisible = review && !!pending && !job.ioc &&
+    isJobFok(plan.mode, pending) &&
+    !state.pendingPositive && !state.pendingConflict && state.absentAfter != null;
+  function fillClose() {
+    vm.edit({
+      action: 'close', unit: 'quantity', qty: availableToCloseForPair(state, pair),
+      ...(isLegacyPair ? { pair: undefined, short: plan.short } : { pair, short: plan.short }),
+      mode: plan.mode ?? 'fok',
+      makerLeg,
+      timed: plan.qty !== plan.slice,
+      slice: plan.slice,
+      intervalSec: String(plan.intervalSec),
+      spreadBps: '0',
+      slippageBps: plan.slippageBps,
+    });
+    document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
+  }
+  function jumpBalance() {
+    document.querySelector('.cx-balance')?.scrollIntoView({ block: 'center' });
+  }
+  return <section className="panel cx-progress">
+    <div className="panel-heading">
+      <h2>{plan.action === 'open' ? '开仓' : '只减平仓'} · {isLegacyPair ? `Gate / ${VENUE[plan.short]}` : formatPairLabel(pair)} · {modeLabel(plan.mode, plan.short, undefined, plan.makerLeg, pair)} <span className={review ? 'err' : 'cx-warn'}>{waitingHedge ? '待补对冲' : STATUS[status]}</span></h2>
+      <div className="toolbar">
+        {status === 'running' && <button type="button" className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}>暂停</button>}
+        {status === 'paused' && !showResumeHedge && <button type="button" className="button primary" disabled={locked || !canResume} onClick={() => void vm.control('resume')}>继续执行</button>}
+        {showResumeHedge && <button type="button" className="button primary" disabled={locked || !canResumeHedge} onClick={() => void vm.control('resume-hedge')}>继续等价差补对冲</button>}
+        {(status === 'running' || status === 'paused') && <button type="button" className="button danger" disabled={vm.stopBusy} onClick={() => void vm.control('stop')}>停止任务</button>}
+        {isLegacyPair && status !== 'running' && !unsettled && !residual.isZero() && <button type="button" className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
+        {(review && !allConflicted || (!vm.busyJob && hasOwned(state))) && <button type="button" className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
+        {status !== 'running' && !unsettled && hasOwned(state) && <button type="button" className="button danger" disabled={locked} onClick={() => void vm.control('handoff')}>已在外部全平</button>}
+        {canClose && <button type="button" className="button primary" disabled={locked} onClick={fillClose}>填入平仓计划</button>}
+      </div>
+    </div>
+    <div className="panel-body">
+      <div className="cx-line"><b>已配对 {job.done} / {plan.qty} 股{plan.action === 'open' && job.startOwned && !new Decimal(job.startOwned).isZero() ? '（起仓 ' + job.startOwned + ' 股）' : ''} · {maker ? `${formatLegShort(makerSpec)} 已结成交单 ${job.batches} 笔` : job.batches + ' 批'}</b>
+        <span>每批最多 {plan.slice} 股 · 间隔 {plan.intervalSec} 秒{pair.ratioMode === 'qty' ? ` · 最低价差 ${plan.spreadBps} bp` : ''} · {usesMarketHedge(plan) ? '挂单前滑点 ' : '滑点 '}{plan.slippageBps} bp</span>
+        {status === 'running' && <span>{!unsettled && job.nextAt ? '下次检查 ' + stamp(job.nextAt) + ' · ' : ''}有效至 {stamp(job.validUntil)}</span>}
+      </div>
+      <progress aria-label="双腿成交进度" value={Number(job.done)} max={Number(plan.qty)} />
+      {remaining && <p>本任务剩余 {remaining.qty} 股，含缓冲所需保证金 {num(remaining.margin, 2)} USDT。</p>}
+      <p className={review ? 'err' : ''} role="status">{job.message}</p>
+      {waitingHedge && job.pendingHedge && <Callout tone="warning">
+        <p>正在自动等待价差补对冲。本轮目标 {job.pendingHedge.gateFilled} 股（Gate 均价 {job.pendingHedge.gateAvgPrice} USDT），本轮已补 {job.pendingHedge.hedgedQty} 股，当前待补 {residual.abs().toFixed()} 股。未配平前不会开启下一批。</p>
+        <p>已尝试 {job.pendingHedge.attempts} 次{job.pendingHedge.lastReason ? ' · ' + job.pendingHedge.lastReason : ''}。可随时暂停，并在下方「当前持仓情况」使用双腿一键平衡。</p>
+      </Callout>}
+      {status === 'paused' && !canResume && !canResumeHedge && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
+      {status === 'paused' && canResumeHedge && <Callout tone="warning">已暂停自动补对冲，当前仍有未对冲残腿 {canResumeHedge.residualQty} 股。可点击「继续等价差补对冲」，或在下方「当前持仓情况」使用一键平衡。</Callout>}
+      {review && !unsettled && !isLegacyPair && <Callout tone="error">本任务处于待核对状态（无未决委托），请核对两腿持仓是否符合目标比例；可点击「核对订单与持仓」，或在 CrossEx 人工平仓全部归属合约后选择「已在外部全平」。</Callout>}
+      {review && !unsettled && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在下方「当前持仓情况」使用「双腿一键平衡」立即拉平；如已在 CrossEx 人工全平{isLegacyPair ? '三腿' : '全部归属合约'}，确认后选择「已在外部全平」。</Callout>}
+      {maker && (isMakerTif(pending?.tif) || !!job.ioc) ? <MakerProgress job={job} state={state} /> : pending && <Callout tone={state.pendingConflict ? 'error' : 'warning'}>
+        <p>待查 {VENUE[pending.venue]} {side[pending.side]} {pending.qty} 股，{isMarketOrder(pending) ? '市价单（无保护限价）' : '限价 ' + pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
+        <p>{state.pendingConflict ? '委托或成交回报冲突，无法确认成交数量，不能结清，请到 CrossEx 核实'
+          : state.pendingPositive && state.pendingFill === '0' ? '有成交迹象，数量待核'
+            : '已知成交下限 ' + state.pendingFill + ' 股'}。此委托未计入本模块已确认持仓。净敞口待核，核对前请勿重复发送。</p>
+      </Callout>}
+      {conflictSlots.length > 0 && <div className="cx-line">
+        {conflictSlots.map(slot => {
+          const barrier = conflictResolveBarrier(state, vm.now, slot);
+          const label = conflictSlots.length === 1
+            ? '核实并结清冲突委托'
+            : slot === 'pending' ? `核实并结清 ${VENUE[pending!.venue]} 挂单冲突` : `核实并结清 ${VENUE[job.ioc!.venue]} 对冲冲突`;
+          return <span key={slot} className="toolbar">
+            <button type="button" className="button danger" disabled={locked || Boolean(barrier)}
+              onClick={() => void vm.resolveConflict(slot)}>{label}</button>
+            {barrier && <small className="cx-warn" role="status">{barrier}</small>}
+          </span>;
+        })}
+      </div>}
+      {allConflicted && state.conflictHandoffAfter != null && <div className="cx-line">
+        <span>{stamp(state.conflictHandoffAfter)} 起，若原单无法按终态结清且{isLegacyPair ? '三腿' : '全部归属合约'}已外部全平至 0 股无挂单，可执行冲突交接。</span>
+        <button type="button" className="button danger" disabled={locked || !canHandoffConflict(state, vm.now)}
+          onClick={() => void vm.handoffConflict()}>冲突已在外部全平交接</button>
+      </div>}
+      {fokArchiveVisible && <div className="cx-line">
+        <span>{stamp(state.absentAfter!)} 起可尝试归档。须在委托发出 24 小时内核实从未创建、三腿全空且无挂单。</span>
+        <button type="button" className="button danger" disabled={locked || !canArchiveMissing(state, vm.now)}
+          onClick={() => void vm.control('archive-missing')}>归档查无委托</button>
+      </div>}
+      <div className="cx-line">{isLegacyPair
+        ? VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> / 实仓 <b>{state.account?.positions[v] ?? '—'}</b> 股</span>)
+        : [pair.legA, pair.legB].map(leg => <span key={leg.symbol}>{formatLegShort(leg)} 本模块 <b>{ownedMap[leg.symbol] ?? '0'}</b> / 实仓 <b>{state.account ? accountPosFor(state.account, leg.symbol) : '—'}</b> 股</span>)}</div>
+      <details><summary>任务 {job.id} · 更新于 {stamp(job.updatedAt)}</summary>
+        <p className="cx-pre">{summary(plan)}</p>
+        <OrderRows rows={job.lastOrders} />
+      </details>
+    </div>
+  </section>;
+}

@@ -347,6 +347,8 @@ test('分包与公共提取：trading-shared 不含样式与原油专属代码�
     { file: 'options/OptionsPage.tsx', forbiddenStatic: ['./OptionsPerformance.tsx', './OptionsRfq.tsx', './OptionsIv.tsx'], requiredDynamic: ['./OptionsPerformance.tsx', './OptionsRfq.tsx', './OptionsIv.tsx'] },
     { file: 'monitor-perpetual/MonitorPerpetual.tsx', forbiddenStatic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualPreferencesTransfer.tsx'], requiredDynamic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualPreferencesTransfer.tsx'] },
     { file: 'asset/AssetPage.tsx', forbiddenStatic: ['./AssetConnections.tsx', './AssetImport.tsx'], requiredDynamic: ['./AssetConnections.tsx', './AssetImport.tsx'] },
+    { file: 'crossex/CrossExPage.tsx', forbiddenStatic: ['./CrossExAccountPanel.tsx', './CrossExProgressPanel.tsx', './CrossExHistoryPanel.tsx', './CrossExAllTrades.tsx', './CrossExRebalanceCard.tsx'], requiredDynamic: ['./CrossExAccountPanel.tsx', './CrossExProgressPanel.tsx', './CrossExHistoryPanel.tsx'] },
+    { file: 'ApyxPage.tsx', forbiddenStatic: ['./ApyxTradeTab.tsx', './ApyxWalletTab.tsx', './ApyxHistoryTab.tsx', './ApyxVaultOwnerPanel.tsx', './ApyxFlashLoopTab.tsx', './ApyxLoopVaultPanel.tsx'], requiredDynamic: ['./ApyxTradeTab.tsx', './ApyxWalletTab.tsx', './ApyxHistoryTab.tsx', './ApyxVaultOwnerPanel.tsx', './ApyxFlashLoopTab.tsx', './ApyxLoopVaultPanel.tsx'] },
   ];
 
   for (const item of cases) {
@@ -406,6 +408,8 @@ test('构建产物分包：目标页面静态依赖不包含已拆出的懒加�
   checkIsolation('OptionsPage-', ['crypto-', 'OptionsRfq-', 'OptionsIv-', 'OptionsPerformance-']);
   checkIsolation('MonitorPerpetual-', ['PerpetualManualPairs-', 'PerpetualFeeSettings-', 'PerpetualPreferencesTransfer-', 'PerpetualExecution-', 'PerpetualExit-', 'PerpetualQuality-']);
   checkIsolation('AssetPage-', ['AssetConnections-', 'AssetImport-', 'MonitorVariationalSession-']);
+  checkIsolation('CrossExPage-', ['CrossExAccountPanel-', 'CrossExProgressPanel-', 'CrossExHistoryPanel-', 'CrossExAllTrades-', 'CrossExRebalanceCard-', 'CrossExCustomPairPanel-']);
+  checkIsolation('ApyxPage-', ['ApyxTradeTab-', 'ApyxWalletTab-', 'ApyxHistoryTab-', 'ApyxVaultOwnerPanel-', 'ApyxFlashLoopTab-', 'ApyxLoopVaultPanel-']);
 });
 
 test('页面 CSP connect-src 精确白名单：仅放行同源与 4 个预设只读以太坊主网公开 RPC，禁止通配符与其他指令放宽', () => {

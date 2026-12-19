@@ -3,7 +3,7 @@ import type { CrossExHistoryPage, HistoryVenueFilter, HistoryView } from '../../
 import { api, ApiError } from '../api.ts';
 import { stamp } from '../labels.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
-import { HistoryMetric } from './CrossExAccount.tsx';
+import { HistoryMetric } from './CrossExOrderRows.tsx';
 import {
   costTone, costUnavailableText, formatDecimal, formatFee, formatFeeSummary,
   historyModeLabel, historyPagePath, spreadTone, truncatedReasonText, unmatchedReasonText, VENUE,

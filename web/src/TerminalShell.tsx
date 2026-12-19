@@ -1,11 +1,12 @@
 import {
   Activity, ArrowLeftRight, BarChart3, BellRing, CalendarClock, ChevronRight, Coins, Compass, Cpu, FileText,
   FlaskConical, Gauge, History, KeyRound, Landmark, Layers, LayoutGrid, Link2, Lock, Menu, Newspaper, OctagonAlert,
-  PanelLeftClose, PanelLeftOpen, Percent, Plus, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma,
+  PanelLeftClose, PanelLeftOpen, Percent, Plus, Scale, ScrollText, Search, Server, Settings2, ShieldCheck, Sigma,
   SlidersHorizontal, TrendingUp, Wallet, Waves, X, Zap, type LucideIcon,
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Route } from './route.ts';
+import { CommandPalette } from './CommandPalette.tsx';
 import { UpdateStatus } from './operations/UpdateStatus.tsx';
 import { TickerTape } from './TickerTape.tsx';
 import { navEntries, tabHref, workspaceGroups, workspaceLabels, type NavEntry, type WorkspaceId } from './workspace-nav.ts';
@@ -208,6 +209,7 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
   const [tickerCollapsed, setTickerCollapsed] = useState(tickerCollapsedByDefault);
   const [tickerUnavailable, setTickerUnavailable] = useState(false);
   const [menu, setMenu] = useState<MenuSection | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const opener = useRef<HTMLElement | null>(null);
   const menuRef = useRef<MenuSection | null>(null);
   menuRef.current = menu;
@@ -269,6 +271,20 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
         <OpenPages route={route} available={available} />
         {compact && <button type="button" aria-label="打开全部模块" title="打开全部模块" className="icon-button module-launcher"
           aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><Plus size={18} /></button>}
+        <button
+          type="button"
+          className="cmd-trigger"
+          data-cmd-trigger=""
+          aria-label="打开快捷命令面板（Ctrl+K）"
+          aria-haspopup="dialog"
+          aria-expanded={paletteOpen}
+          title="快捷跳转与命令搜索（Ctrl+K 或 /）"
+          onClick={() => setPaletteOpen(true)}
+        >
+          <Search size={14} aria-hidden="true" />
+          <span className="cmd-trigger-text">速搜</span>
+          <kbd className="cmd-trigger-kbd">Ctrl+K</kbd>
+        </button>
         <a className="icon-button alert-shortcut" href="#/feishu-alerts" title="飞书告警" aria-label="飞书告警"><BellRing size={17} /></a>
         {onOpenKillSwitch && <button type="button" className="kill-switch-top" data-kill-switch-trigger="topbar" aria-label="全局急停" title="一键全局急停（暂停全部自动策略并撤销在途挂单）" onClick={onOpenKillSwitch}><OctagonAlert size={15} aria-hidden="true" /><span>急停</span></button>}
         <div className="topbar-right">
@@ -294,6 +310,13 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
     <TerminalMobileQuick
       route={route} available={available} activeSection={activeSection}
       tokenNotice={tokenNotice} optionsNotice={optionsNotice} onOpenKillSwitch={onOpenKillSwitch} show={show}
+    />
+    <CommandPalette
+      available={available}
+      currentPage={route.page}
+      open={paletteOpen}
+      onOpenChange={setPaletteOpen}
+      onOpenKillSwitch={onOpenKillSwitch}
     />
   </div>;
 }

@@ -69,7 +69,7 @@ function OrderForm({ state, onAccepted, onExpired }: { state: OilState; onAccept
   return <DualLegOrderFormShell
     idPrefix="oil" formLabel="原油组合交易参数" emptyText="没有配置原油执行账户，不能下单。"
     hasVenues={twoLegVenues.length > 0} previewNode={previewNode} hasPreview={!!preview} busy={busy}
-    message={message} action={action} previewDisabled={four && !form.fourSpread} reviewRef={reviewRef} onSubmit={() => void runPreview()}
+    message={message} action={action} previewDisabled={four && !form.fourSpread} reviewRef={reviewRef} onSubmit={() => void runPreview()} onLeave={() => void leave()}
   >
     <DualLegPresets idPrefix="oil" preset={form.preset} venues={twoLegVenues} fourVenues={fourVenues} sameLabel="同所价差" sameSub="单所 · BZ 对 CL · 两腿同一账户" fourSub="BZ 对 CL" crossLabel="跨所同合约" crossDetail="同一合约" onChange={next => set('preset', next)} />
     <DualLegVenueRow idPrefix="oil" form={form} venues={venues} four={four} same={same} crossed={crossed} swapNote={swapNote} onUpdate={update} setPair={setPair}>

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { isDexTradeStatus, type DexOperation } from '../../../src/dex/trade-commands.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
+import { DOMAIN_VERIFY_GUIDES } from '../shared/pending-trade-labels.ts';
+import { PendingTradeReceipt, type ReceiptStatus } from '../shared/PendingTradeReceipt.tsx';
 import { Callout } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import { dexCommandStatusUrl, dexPendingCommands, type PendingDexCommand } from './dex-trade-requests.ts';
@@ -41,16 +43,42 @@ function PendingCommand({ item, onRecovered, onExpired }: {
       title: '清除 DEX 待查标记', confirmLabel: '已核对，清除标记', tone: 'danger',
     }) && dialog.isAlive()) dexPendingCommands.clear(requestId);
   };
-  return <div className="vl-bench-pending">
-    <p>{labels[operation]}{target ? ` · ${target}` : ''}</p>
-    <p><code>{requestId}</code></p>
-    <p role="status">{sending ? '等待 DEX 返回受理记录。' : accepted ? '已查到受理记录，请核对业务状态。'
-      : rejected ? 'DEX 已确认未受理。' : status.status === 'loading' ? '正在查询原编号。' : status.error ? '暂时无法查询原编号。' : '暂未查到受理记录，请核对业务状态。'}</p>
-    <div className="vl-actions vl-bench-head-actions">
+  const receiptStatus: ReceiptStatus = sending
+    ? 'sending'
+    : accepted
+      ? 'accepted'
+      : rejected
+        ? 'rejected'
+        : status.status === 'loading'
+          ? 'checking'
+          : status.error
+            ? 'unavailable'
+            : 'unknown';
+  const statusText = sending
+    ? '等待 DEX 返回受理记录。'
+    : accepted
+      ? '已查到受理记录，请核对业务状态。'
+      : rejected
+        ? 'DEX 已确认未受理。'
+        : status.status === 'loading'
+          ? '正在查询原编号。'
+          : status.error
+            ? '暂时无法查询原编号。'
+            : '暂未查到受理记录，请核对业务状态。';
+
+  return <PendingTradeReceipt
+    title={labels[operation]}
+    target={target || undefined}
+    requestId={requestId}
+    referenceId={accepted?.receipt.reference.id}
+    status={receiptStatus}
+    statusText={statusText}
+    checklist={DOMAIN_VERIFY_GUIDES.dex}
+    actions={<>
       <button type="button" className="button secondary" onClick={() => void status.refresh()} disabled={sending || status.status === 'loading'}>查询原请求</button>
       <button type="button" className="button secondary" onClick={() => void clear()} disabled={sending}>核对后清除标记</button>
-    </div>
-  </div>;
+    </>}
+  />;
 }
 
 export function DexCommandRecovery({ onChanged, onExpired }: { onChanged: () => Promise<unknown>; onExpired: () => void }) {
@@ -69,8 +97,7 @@ export function DexCommandRecovery({ onChanged, onExpired }: { onChanged: () => 
         .then(ok => { if (ok && dialog.isAlive()) dexPendingCommands.resetInvalid(); });
     } }}>页面保存的 DEX 待查编号无法读取。仅可提交单独的停用或停止操作。</Callout> : null;
   if (!items.length && !recovered.length) return storageWarning;
-  return <section className="panel" aria-label="DEX 交易请求核对">
-    <div className="panel-heading"><h2>DEX 交易请求核对</h2></div>
+  return <section className="tp-receipt-stack" aria-label="DEX 交易请求核对">
     {storageWarning}
     {recovered.map(({ text, tone }) => <Callout key={text} tone={tone} role="status" action={{
       label: '收起', onClick: () => setRecovered(current => current.filter(item => item.text !== text)),

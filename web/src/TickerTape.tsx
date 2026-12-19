@@ -262,10 +262,24 @@ export const TickerTape = memo(function TickerTape({
     data-tone={tone}
     data-paused={effectivePaused ? 'true' : 'false'}
   >
-    <div className={`ticker-status ${tone}`} title={statusTitle}>
-      <span className="ticker-dot" role="img" aria-label={statusTitle} />
-      <span className="ticker-status-text">{statusText}</span>
-    </div>
+    {hasItems ? (
+      <button
+        type="button"
+        className={`ticker-status ticker-status-toggle ${tone}`}
+        aria-pressed={paused}
+        aria-label="点按切换行情滚动"
+        title={`${statusTitle}（点按切换暂停或继续）`}
+        onClick={togglePaused}
+      >
+        <span className="ticker-dot" aria-hidden="true" />
+        <span className="ticker-status-text">{statusText}</span>
+      </button>
+    ) : (
+      <div className={`ticker-status ${tone}`} title={statusTitle}>
+        <span className="ticker-dot" role="img" aria-label={statusTitle} />
+        <span className="ticker-status-text">{statusText}</span>
+      </div>
+    )}
     <div className="ticker-viewport">
       {hasItems ? (
         <div className="ticker-track" data-speed={speed} data-pace={pace}>
@@ -280,7 +294,7 @@ export const TickerTape = memo(function TickerTape({
       {failed || readStale ? (
         <button
           type="button"
-          className="ticker-btn"
+          className="ticker-btn ticker-btn-refresh"
           aria-label="刷新行情滚动条"
           title="立即重试读取行情"
           onClick={retry}
@@ -291,7 +305,7 @@ export const TickerTape = memo(function TickerTape({
       {hasItems ? (
         <button
           type="button"
-          className="ticker-btn"
+          className="ticker-btn ticker-btn-pause"
           aria-pressed={paused}
           aria-label={paused ? '继续行情滚动' : '暂停行情滚动'}
           title={paused ? '继续行情滚动' : '暂停行情滚动'}
@@ -303,7 +317,7 @@ export const TickerTape = memo(function TickerTape({
       <button
         ref={settingsBtnRef}
         type="button"
-        className="ticker-btn"
+        className="ticker-btn ticker-btn-settings"
         aria-label="底栏行情设置"
         aria-haspopup="dialog"
         aria-expanded={settingsOpen}
@@ -314,7 +328,7 @@ export const TickerTape = memo(function TickerTape({
       </button>
       <button
         type="button"
-        className="ticker-btn"
+        className="ticker-btn ticker-btn-collapse"
         aria-label="收起行情滚动条"
         title="收起行情滚动条"
         onClick={onCollapse}

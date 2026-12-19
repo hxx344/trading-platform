@@ -151,3 +151,28 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 @media(min-width:901px) and (max-height:840px){
   .app-shell:not(.sidebar-collapsed)>.sidebar nav:has(.nav-group:nth-child(8)) .nav-item{min-height:24px;padding-block:2px}
 }
+/* 统一未决交易回执条（UX-5）：三套恢复面板共用 .callout 视觉、一键复制原号与核对指引。 */
+.tp-receipt-stack{display:flex;flex-direction:column;gap:var(--space-sm);min-width:0}
+.tp-receipt-note{margin:0}
+.tp-receipt-body{display:flex;flex-direction:column;gap:6px}
+.tp-receipt-head{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm);flex-wrap:wrap}
+.tp-receipt-title{font-size:.8125rem;color:var(--text-primary)}
+.tp-receipt-target{font-weight:400;color:var(--text-secondary)}
+.tp-receipt-badge{display:inline-flex;align-items:center;padding:1px 8px;border-radius:var(--radius-pill);font-size:.6875rem;font-weight:600;border:1px solid var(--surface-5);background:var(--surface-3);color:var(--text-secondary);white-space:nowrap}
+.tp-receipt-badge.info{border-color:var(--info-border);background:var(--info-soft);color:var(--info)}
+.tp-receipt-badge.success{border-color:var(--emerald-border);background:var(--emerald-soft);color:var(--emerald)}
+.tp-receipt-badge.warning{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
+.tp-receipt-badge.error{border-color:var(--error-border);background:var(--error-soft);color:var(--error)}
+.tp-receipt-status{margin:0;color:var(--text-secondary)}
+.tp-receipt-id-row{display:flex;align-items:center;gap:6px var(--space-sm);flex-wrap:wrap}
+.tp-receipt-id-label{display:inline-flex;align-items:center;gap:5px;min-width:0;color:var(--text-secondary)}
+.tp-receipt-code{padding:1px 6px;border-radius:var(--radius-sm);background:var(--surface-2);border:1px solid var(--surface-4);color:var(--text-primary);font-size:.71875rem;overflow-wrap:anywhere}
+.tp-receipt-copy{min-height:26px;padding:2px 8px;font-size:.71875rem}
+.tp-receipt-guide{font-size:.71875rem;color:var(--text-secondary)}
+.tp-receipt-guide>summary{color:var(--accent);font-weight:500}
+.tp-receipt-guide ol{margin:4px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:2px}
+.tp-receipt-actions{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;margin-top:2px}
+.ks-boundary-fallback{position:fixed;inset:auto 16px 16px auto;z-index:60;max-width:min(480px,calc(100vw - 32px));align-items:center;flex-wrap:wrap;box-shadow:var(--shadow-lg)}
+@media(max-width:760px){
+  .tp-receipt-copy,.tp-receipt-actions .button{min-height:36px}
+}

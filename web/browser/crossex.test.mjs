@@ -2096,8 +2096,11 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
 
   await page.getByLabel('双腿组合切换').waitFor();
   assert.equal(await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).count(), 1);
-  assert.equal(await page.getByRole('button', { name: 'BN KORU 空 + Deribit EWY 多 (1:3)' }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: 'BN KORU 空 + Deribit EWY 多 (1:3)' }).count(), 0);
   assert.equal(await page.getByRole('button', { name: /HL EWY/ }).count(), 0);
+  // 空仓静默态默认收敛为单行紧凑状态条，点击「展开详情」再懒加载自动调仓卡片
+  await page.locator('.cx-positions-panel[data-positions-compact="true"]').waitFor();
+  await page.getByRole('button', { name: '展开详情' }).click();
   await page.locator('.cx-rebalance').waitFor();
   await page.getByRole('button', { name: '一键立即对齐' }).waitFor();
   await page.getByText('调仓规则设置（收盘窗口 / 偏离阈值 / 超档保护）').waitFor();

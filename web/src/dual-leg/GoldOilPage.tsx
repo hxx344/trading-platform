@@ -91,7 +91,7 @@ function OrderForm({ state, onAccepted }: { state: GoldOilState; onAccepted: (jo
   return <DualLegOrderFormShell
     idPrefix="goldoil" formLabel="金油组合交易参数" emptyText="没有配置执行账户，不能下单。"
     hasVenues={venues.length > 0} previewNode={previewNode} hasPreview={!!preview} busy={busy}
-    message={message} action={action} reviewRef={reviewRef} onSubmit={() => void runPreview()}
+    message={message} action={action} reviewRef={reviewRef} onSubmit={() => void runPreview()} onLeave={() => void leave()}
   >
     <DualLegPresets idPrefix="goldoil" preset={form.preset} venues={venues} sameLabel="同所金油比" sameSub="单所 · XAU 对 CL 或 BZ · 两腿同一账户" crossLabel="跨所 XAU" crossDetail="XAUUSDT" onChange={next => { if (next !== 'four-leg') set('preset', next); }} />
     <DualLegVenueRow

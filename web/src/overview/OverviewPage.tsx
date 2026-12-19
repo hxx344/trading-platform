@@ -22,6 +22,7 @@ import {
   formatSignedUsd,
   formatUsd,
   formatVenueModeLabel,
+  isAbnormalStrategy,
   KILL_EVENT_STATUS_LABELS,
   KILL_MODULE_STATUS_LABELS,
   L205_RISK_PATH,
@@ -30,6 +31,7 @@ import {
   OVERVIEW_TIMEOUT_MS,
   parseExternalL205,
   RISK_LEVEL_LABELS,
+  sortStrategiesByRisk,
   STRATEGY_STATE_LABELS,
   type GlobalRiskOverview,
   type L205OverviewSummary,
@@ -55,6 +57,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
 
   // 兼容外部独立挂载的 GET /api/risk/l205：当 overview.l205 尚未内置接入时温和探测一次，遇 404/403 立即静默降级不重复刷屏。
   const [externalL205, setExternalL205] = useState<L205OverviewSummary | null>(null);
+  const [abnormalOnly, setAbnormalOnly] = useState(false);
   const l205ProbedRef = useRef<'idle' | 'available' | 'absent'>('idle');
   const prevNonceRef = useRef(refreshNonce);
 
@@ -138,6 +141,19 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
       m => m.permissionDenied || (Boolean(m.error) && m.maintMarginRatePct === null && m.marginUsagePct === null),
     ).length;
   }, [data]);
+
+  const sortedStrategies = useMemo(
+    () => (data ? sortStrategiesByRisk(data.strategies) : []),
+    [data],
+  );
+  const abnormalStrategyCount = useMemo(
+    () => sortedStrategies.filter(isAbnormalStrategy).length,
+    [sortedStrategies],
+  );
+  const visibleStrategies = useMemo(
+    () => (abnormalOnly ? sortedStrategies.filter(isAbnormalStrategy) : sortedStrategies),
+    [abnormalOnly, sortedStrategies],
+  );
 
   if (!data) {
     if (status === 'error' || status === 'offline') {
@@ -318,33 +334,52 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
             <span>已启用 {strategySummary.totalEnabled} 个模块{strategySummary.simulated ? `（另有模拟/观察 ${strategySummary.simulated} 个不计入）` : ''}</span>
             <span>· 残腿/待人工 {strategySummary.attentionTotal}</span>
             <span>· 未决任务/挂单 {strategySummary.pendingTotal}</span>
+            <button
+              type="button"
+              className="ov-filter-btn"
+              data-overview-abnormal-filter=""
+              aria-pressed={abnormalOnly}
+              onClick={() => setAbnormalOnly(prev => !prev)}
+            >
+              仅看异常（{abnormalStrategyCount}）
+            </button>
           </div>
         </header>
         {strategies.length > 0 ? (
-          <div className="ov-strategy-grid">
-            {strategies.map(item => (
-              <a
-                key={item.key}
-                href={item.href}
-                className={`ov-strategy-card ${item.simulated ? 'simulated' : item.level === 'normal' ? '' : item.level}`}
-                data-strategy-card={item.key}
-              >
-                <div className="ov-strategy-top">
-                  <span className="ov-strategy-name">{item.label}</span>
-                  <span className="ov-strategy-badges">
-                    {item.simulated ? <span className="ov-pill idle">不计入</span> : null}
-                    <span className={`ov-pill ${item.state}`}>{STRATEGY_STATE_LABELS[item.state]}</span>
-                  </span>
-                </div>
-                <div className="ov-strategy-summary">{item.summary}</div>
-                <div className="ov-strategy-counts">
-                  <span>活动 {item.activeCount}</span>
-                  <span className={item.attentionCount > 0 ? 'err-count' : ''}>待人工 {item.attentionCount}</span>
-                  <span className={item.pendingCount > 0 ? 'warn-count' : ''}>未决 {item.pendingCount}</span>
-                </div>
-              </a>
-            ))}
-          </div>
+          visibleStrategies.length > 0 ? (
+            <div className="ov-strategy-grid">
+              {visibleStrategies.map(item => (
+                <a
+                  key={item.key}
+                  href={item.href}
+                  className={`ov-strategy-card ${item.simulated ? 'simulated' : item.level === 'normal' ? '' : item.level}`}
+                  data-strategy-card={item.key}
+                  data-strategy-level={item.level}
+                >
+                  <div className="ov-strategy-top">
+                    <span className="ov-strategy-name">{item.label}</span>
+                    <span className="ov-strategy-badges">
+                      {item.simulated ? <span className="ov-pill idle">不计入</span> : null}
+                      {!item.simulated && item.level === 'danger' ? (
+                        <span className="ov-pill danger" data-strategy-risk="danger">高危</span>
+                      ) : !item.simulated && item.level === 'warn' ? (
+                        <span className="ov-pill warn" data-strategy-risk="warn">预警</span>
+                      ) : null}
+                      <span className={`ov-pill ${item.state}`}>{STRATEGY_STATE_LABELS[item.state]}</span>
+                    </span>
+                  </div>
+                  <div className="ov-strategy-summary">{item.summary}</div>
+                  <div className="ov-strategy-counts">
+                    <span>活动 {item.activeCount}</span>
+                    <span className={item.attentionCount > 0 ? 'err-count' : ''}>待人工 {item.attentionCount}</span>
+                    <span className={item.pendingCount > 0 ? 'warn-count' : ''}>未决 {item.pendingCount}</span>
+                  </div>
+                </a>
+              ))}
+            </div>
+          ) : (
+            <TableEmpty>当前所有已启用策略均运行正常，无异常或待处理项。</TableEmpty>
+          )
         ) : (
           <TableEmpty>当前服务未挂载活跃策略模块，可前往设置页启用。</TableEmpty>
         )}

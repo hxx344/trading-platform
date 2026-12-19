@@ -1,5 +1,5 @@
 /* 全平台总览驾驶舱独立懒加载样式表（仅在进入 #/overview 时加载，0 内联 style=，全用全局设计令牌）。 */
-.ov-page{display:flex;flex-direction:column;gap:var(--space-lg);min-width:0}
+.ov-page{display:flex;flex-direction:column;gap:var(--space-lg);min-width:0;container-type:inline-size;container-name:ov-cockpit}
 .ov-header{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--space-md);flex-wrap:wrap}
 .ov-title-group{display:flex;flex-direction:column;gap:4px;min-width:0}
 .ov-title-row{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap}
@@ -49,6 +49,9 @@
 /* 双栏与风险聚合区 */
 .ov-two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-lg);min-width:0}
 .ov-panel-meta{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;font-size:.71875rem;color:var(--text-tertiary)}
+.ov-filter-btn{display:inline-flex;align-items:center;gap:4px;min-height:26px;padding:2px 9px;border-radius:var(--radius-pill);border:1px solid var(--surface-5);background:var(--surface-3);color:var(--text-secondary);font-size:.71875rem;font-weight:500;white-space:nowrap}
+.ov-filter-btn:hover{background:var(--surface-4);color:var(--text-primary)}
+.ov-filter-btn[aria-pressed="true"]{background:var(--error-soft);border-color:var(--error-border);color:var(--error);font-weight:600}
 .ov-source-tags{display:flex;flex-wrap:wrap;gap:4px}
 .ov-source-tag{display:inline-block;padding:1px 6px;border-radius:var(--radius-sm);background:var(--surface-3);color:var(--text-secondary);font-size:.6875rem;font-family:var(--font-mono)}
 .ov-margin-cell{min-width:190px;white-space:normal}
@@ -88,11 +91,20 @@
 .ov-ks-mod-row{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm);font-size:.71875rem;flex-wrap:wrap}
 .ov-ks-mod-err{color:var(--error);font-size:.6875rem;overflow-wrap:anywhere}
 
-/* 窄屏与移动适配 */
+/* 窄屏、容器查询与移动适配（P2-6：1280px 展开侧栏下风控双栏自动切单列，保证最右「水位」列零裁切） */
 table.data.ov-risk-table{min-width:520px}
+@container ov-cockpit (max-width: 1180px){
+  .ov-two-col{grid-template-columns:1fr}
+}
+@media(max-width:1380px){
+  .app-shell:not(.sidebar-collapsed) .ov-two-col{grid-template-columns:1fr}
+}
 @media(max-width:1100px){
   .ov-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .ov-two-col{grid-template-columns:1fr}
+}
+@media(max-width:760px){
+  .ov-filter-btn{min-height:36px;padding:4px 12px}
 }
 @media(max-width:640px){
   .ov-kpi-grid{grid-template-columns:1fr}

@@ -1,0 +1,34 @@
+import type { ReactNode } from 'react';
+import type { FeeSummary } from '../../../src/crossex/history.ts';
+import { isMarketOrder, isRebalanceOrderText, type Order } from '../../../src/crossex/types.ts';
+import { stamp } from '../labels.ts';
+import { TableEmpty } from '../StateViews.tsx';
+import { formatFee, formatFeeSummary, VENUE } from './crossex-form.ts';
+
+const SIDE_LABEL = { BUY: '买', SELL: '卖' } as const;
+
+export function HistoryMetric({ name, value, note, tone }: { name: string; value: ReactNode; note?: ReactNode; tone?: 'up' | 'down' | 'warn' }) {
+  return <div className="cx-metric">
+    <span>{name}</span>
+    <strong className={tone && 'cx-' + tone}>{value}</strong>
+    {note ? <small>{note}</small> : null}
+  </div>;
+}
+
+export function OrderRows({ rows, fees }: { rows: Order[]; fees?: ReadonlyMap<string, FeeSummary> }) {
+  if (!rows.length) return <TableEmpty>暂无委托记录</TableEmpty>;
+  return <div className="table-wrap"><table className="data">
+    <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>委托 / 已成（股）</th><th>委托价 / 均价</th><th>手续费</th><th>状态</th><th>订单号 / 原号</th></tr></thead>
+    <tbody>{rows.map(o => {
+      const resolved = fees?.get(o.id);
+      const feeText = resolved ? formatFeeSummary(resolved) : o.filled === '0' ? '—' : formatFee(o.fee, o.feeCoin);
+      const market = isMarketOrder(o);
+      const note = [o.rejection, o.rejectionCode ? '代码：' + o.rejectionCode : ''].filter(Boolean).join(' · ');
+      const rebTag = isRebalanceOrderText(o.text) ? ' · 调仓' : '';
+      return <tr key={o.venue + o.id}>
+        <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}{o.symbol && <small className="cx-cell-note">{o.symbol}</small>}</td><td>{SIDE_LABEL[o.side]}{o.reduceOnly ? ' · 只减' : ''}{market ? ' · 市价' : o.tif && ' · ' + o.tif}{rebTag}</td>
+        <td>{o.qty} / {o.filled}</td><td>{market ? '市价' : (o.price || '—')} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}{note ? <small className="cx-cell-note">{note}</small> : null}</td><td>{o.id} / {o.text}</td>
+      </tr>;
+    })}</tbody>
+  </table></div>;
+}

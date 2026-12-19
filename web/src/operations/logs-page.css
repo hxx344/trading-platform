@@ -40,10 +40,11 @@
   .logs-toolbar{padding:10px 12px 0}
   .logs-sources-bar{padding:8px 12px 0}
   .logs-field,.logs-field.logs-field-compact,.logs-field.logs-field-trace,.logs-field.logs-field-time{flex:1 1 100%}
+  .logs-presets .button,.logs-head-actions .button,.logs-actions-group .button{min-height:36px;padding:6px 10px}
   .logs-actions-group{margin-left:0;width:100%}
   .logs-actions-group .button{flex:1 1 auto}
   .log-trace-panel{margin:10px 12px 0;padding:10px}
   .log-trace-step{grid-template-columns:auto auto minmax(0,1fr);gap:4px 8px}
   .log-trace-step-text{grid-column:1/-1}
-  .log-trace-chip{max-width:120px}
+  .log-trace-chip{max-width:120px;min-height:32px;padding:4px 8px}
 }

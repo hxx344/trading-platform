@@ -441,6 +441,12 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
 // Last-resort escape when every unsettled order is conflicted and cannot be settled by an
 // authoritative terminal lookup. Never fabricates an order or zero fill (L039): requires
 // 120s cooldown plus two 3s-separated flat zero-open-order reads, then permanently stops.
+const LEGACY_KORU_SYMBOLS = new Set(venues.map(legacyKoruSymbol));
+const nonFlatMessage = (positionsBySymbol?: Record<string, string>) =>
+  Object.keys(positionsBySymbol ?? {}).some(sym => !LEGACY_KORU_SYMBOLS.has(sym))
+    ? '尚未核实全部合约已空仓'
+    : '尚未核实三个合约全部平仓';
+
 export async function verifyHandoffConflict(runtime: Runtime, input: Record<string, unknown>) {
   const { book, now, client, pause } = runtime;
   const { binding, job } = book.state;
@@ -468,7 +474,7 @@ export async function verifyHandoffConflict(runtime: Runtime, input: Record<stri
     if (snapshot.uid !== binding.uid) throw conflict('账户身份不符');
     if (book.revision !== expectedRevision) throw conflict('核实期间委托或账本已变化，请重新核对');
     if (snapshot.at < after) throw conflict('空仓现场早于 120 秒等待期结束时间，请刷新后重试');
-    if (!isFlat(snapshot.positions, snapshot.positionsBySymbol)) throw conflict('尚未核实全部合约已空仓');
+    if (!isFlat(snapshot.positions, snapshot.positionsBySymbol)) throw conflict(nonFlatMessage(snapshot.positionsBySymbol));
     return snapshot.at;
   };
   const first = await flatRead();
@@ -594,9 +600,8 @@ export async function verifyHandoff({ book, now, client, pause }: Runtime) {
   const flatRead = async () => {
     const snapshot = await api.account();
     requireCurrent(snapshot, now());
-    const hasExtra = Object.keys(snapshot.positionsBySymbol ?? {}).some(sym => !['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT'].includes(sym));
     if (snapshot.uid !== binding?.uid || !isFlat(snapshot.positions, snapshot.positionsBySymbol)) {
-      throw conflict(hasExtra ? '尚未核实全部合约已空仓' : '尚未核实三个合约全部平仓');
+      throw conflict(nonFlatMessage(snapshot.positionsBySymbol));
     }
     return snapshot.at;
   };

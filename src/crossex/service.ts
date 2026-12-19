@@ -1434,17 +1434,22 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const job = book.state.job;
     return job?.status === 'review' && isLegacyExecution(job.plan) && isMakerMode(job.plan.mode) && (isMakerTif(job.pending?.tif) || Boolean(job.ioc));
   }
+  function hasGenericRecoveryBudget() {
+    const pendingText = book.state.job?.pending?.text ?? '';
+    return genericRecoveryText !== pendingText || genericRecoveryAttempts < MAX_GENERIC_RECOVERY_ATTEMPTS;
+  }
   function needsGenericMakerRecovery() {
     const job = book.state.job;
     const e = book.evidence;
     return Boolean(
       job?.status === 'review' && !isLegacyExecution(job.plan) &&
       isMakerMode(job.plan.mode) && job.pending && isMakerTif(job.pending.tif) &&
-      !e.pendingConflict && !e.pendingIdentityConflict,
+      !e.pendingConflict && !e.pendingIdentityConflict &&
+      hasGenericRecoveryBudget(),
     );
   }
   function needsRecovery() {
-    return needsLegacyRecovery() || (needsGenericMakerRecovery() && (genericRecoveryText !== book.state.job?.pending?.text || genericRecoveryAttempts < MAX_GENERIC_RECOVERY_ATTEMPTS));
+    return needsLegacyRecovery() || needsGenericMakerRecovery();
   }
   // A retired writer may still be draining when this instance acquires its lease.
   // Only reacquire the persisted UID for recovery, never switch accounts or resume.

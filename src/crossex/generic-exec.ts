@@ -1,6 +1,7 @@
 // 通用双腿跨所全仓定价与执行模块（覆盖非 legacy KORU 1:1 组合，如 BN KORU 空 + HL/Gate/BN/OKX EWY 多 1:3 及任意 9 所永续）。
 // 严格保留资金安全底线：发单前落盘意图、按原号核对、平仓强制 reduceOnly、FX 折算缺失 fail-closed、未知结果禁盲重发。
 import { randomBytes, randomUUID } from 'node:crypto';
+import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
 import { isFatalOrderRejection, OrderEvidence, OrderRejected } from './client.ts';
 import { rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
@@ -116,7 +117,7 @@ async function resolvePendingOrder(
           try {
             await runtime.cancelMaker(watch.intent, order.id);
           } catch (error) {
-            if (error instanceof OrderEvidence || book.evidence.pendingIdentityConflict) {
+            if (error instanceof OrderEvidence || error instanceof ContractError || book.evidence.pendingIdentityConflict) {
               cancelAttempts = MAX_CANCEL_ATTEMPTS;
             }
             // 撤单失败或超时不代表未成交，继续按原号有界重试撤单与回查

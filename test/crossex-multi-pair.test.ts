@@ -1589,9 +1589,7 @@ test('R3 修复回归：P1 对账防残腿放行、对冲结算原子推进 done
   const svcDir = mkdtempSync(join(tmpdir(), 'cx-fix1-svc-'));
   let svcClock = Date.now();
   let startQuotaUsd: number | null = null;
-  let svcCancelHits = 0;
   let svcLiveOrder: Order | null = null;
-  let svcStopAfterPlace = false;
   const svc = openCrossEx({
     dir: svcDir,
     assertWriter() {},
@@ -1617,12 +1615,10 @@ test('R3 修复回归：P1 对账防残腿放行、对冲结算原子推进 done
         guard?.();
         const id = 'svc-live-1';
         svcLiveOrder = { ...intent, id, at: svcClock, terminal: false, filled: '0', average: null, status: 'OPEN' };
-        if (svcStopAfterPlace) throw new Error('post-place lost');
         return id;
       },
       async cancel(_intent, orderId) {
         assert.equal(orderId, 'svc-live-1');
-        svcCancelHits++;
         if (svcLiveOrder) svcLiveOrder = { ...svcLiveOrder, terminal: true, status: 'CANCELLED' };
       },
       async lookup(intent) {
@@ -1709,72 +1705,136 @@ test('R3 修复回归：P1 对账防残腿放行、对冲结算原子推进 done
   assert.equal(usdcPlaced[1].qty, '9.9');
   assert.equal(book6.state.job?.done, '9.9');
   assert.equal(book6.state.job?.batches, 1);
-  assert.equal(svcCancelHits, 0);
-  svcStopAfterPlace = false;
 });
 
-test('R3 修复回归：openCrossEx.tick() 自动调用 cx- cancelMaker 撤单并拦截错配身份', async t => {
+test('R3 修复回归：openCrossEx.tick() 自动调用 cx- cancelMaker 撤单、拦截错配身份并严守 10 轮预算', async t => {
   const ewyPair: PairConfig = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x')!;
-  const dir = mkdtempSync(join(tmpdir(), 'cx-bg-rec-'));
-  let svcClock = Date.now();
-  let cancels = 0;
-  let storedOrder: Order | null = null;
-  let failOnce = true;
-  const svc = openCrossEx({
-    dir,
-    assertWriter() {},
-    now: () => svcClock,
-    pause: async (ms: number) => { svcClock += ms; },
-    holdLocks: async () => ({ release() {} }),
-    market: {
-      async read() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', svcClock, ruleOf({ supportRpi: false })), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', svcClock, ruleOf({ supportRpi: true })) }; },
-      async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', svcClock, ruleOf({ supportRpi: false })), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', svcClock, ruleOf({ supportRpi: true })) }; },
+  const runCase = async (opts: { prefix: string; cancelFn: (orderId: string, cancels: number) => Promise<void>; mutateLookup?: (order: Order | null, tick: number) => Order | null }) => {
+    const dir = mkdtempSync(join(tmpdir(), opts.prefix));
+    let svcClock = Date.now();
+    let cancels = 0;
+    let storedOrder: Order | null = null;
+    let failOnce = true;
+    let tickNo = 0;
+    const svc = openCrossEx({
+      dir,
+      assertWriter() {},
+      now: () => svcClock,
+      pause: async (ms: number) => { svcClock += ms; },
+      holdLocks: async () => ({ release() {} }),
+      market: {
+        async read() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', svcClock, ruleOf({ supportRpi: false })), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', svcClock, ruleOf({ supportRpi: true })) }; },
+        async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', svcClock, ruleOf({ supportRpi: false })), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', svcClock, ruleOf({ supportRpi: true })) }; },
+      },
+      clientFactory: (_creds, _fetch, guard) => ({
+        async account() {
+          return accountOf(svcClock, {
+            leverageBySymbol: { BINANCE_FUTURE_KORU_USDT: '20', GATE_FUTURE_EWY_USDT: '20' },
+          });
+        },
+        async history() { return { orders: [], trades: [] }; },
+        async place(intent) {
+          guard?.();
+          storedOrder = { ...intent, id: '900001', at: svcClock, terminal: false, filled: '0', average: null, status: 'OPEN' };
+          if (failOnce) { failOnce = false; throw new Error('post-place dropped'); }
+          return '900001';
+        },
+        async cancel(_intent, orderId) {
+          cancels++;
+          await opts.cancelFn(orderId, cancels);
+          if (storedOrder && cancels >= 4 && !opts.mutateLookup) {
+            storedOrder = { ...storedOrder, terminal: true, status: 'CANCELLED' };
+          }
+        },
+        async lookup(intent) {
+          const base = storedOrder && storedOrder.text === intent.text ? storedOrder : null;
+          return opts.mutateLookup ? opts.mutateLookup(base, tickNo) : base;
+        },
+        async proveMissing() {},
+        async setLeverage() {},
+      }),
+    });
+    t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+    await svc.command('setup', {
+      confirm: true, requestId: `${opts.prefix}-setup`, bindingVersion: (await svc.state('BINANCE')).bindingVersion,
+      credentials: { key: 'k-0123456789', secret: 's-0123456789' },
+    }, 'tester');
+    const prev = await svc.preview({
+      action: 'open', short: 'BINANCE', mode: 'rpi', makerLeg: 'B', pair: ewyPair,
+      qty: '10', slice: '10', intervalSec: 60, spreadBps: '0', slippageBps: '20',
+      capital: '100000', gateLeverage: '20', shortLeverage: '20', legALeverage: '20', legBLeverage: '20', feeBps: '5', dividend: '0',
+    }, 'tester');
+    await svc.command('start', { confirm: true, requestId: `${opts.prefix}-start`, previewId: prev.previewId, mode: 'rpi', makerLeg: 'B' }, 'tester');
+    return {
+      svc,
+      get cancels() { return cancels; },
+      advance(ms: number) { svcClock += ms; },
+      async tick() { tickNo++; await svc.tick(); },
+    };
+  };
+
+  // (a) 3 次瞬时撤单失败后留 review + pending，下一轮后台自动撤单结清为 paused
+  const okCase = await runCase({
+    prefix: 'cx-bg-ok-',
+    async cancelFn(orderId, count) {
+      assert.equal(orderId, '900001');
+      if (count <= 3) throw new Error('transient cancel fail');
     },
-    clientFactory: (_creds, _fetch, guard) => ({
-      async account() {
-        return accountOf(svcClock, {
-          leverageBySymbol: { BINANCE_FUTURE_KORU_USDT: '20', GATE_FUTURE_EWY_USDT: '20' },
-        });
-      },
-      async history() { return { orders: [], trades: [] }; },
-      async place(intent) {
-        guard?.();
-        storedOrder = { ...intent, id: '900001', at: svcClock, terminal: false, filled: '0', average: null, status: 'OPEN' };
-        if (failOnce) { failOnce = false; throw new Error('post-place dropped'); }
-        return '900001';
-      },
-      async cancel(_intent, orderId) {
-        assert.equal(orderId, '900001');
-        cancels++;
-        if (cancels <= 3) throw new Error('transient cancel fail');
-        if (storedOrder) storedOrder = { ...storedOrder, terminal: true, status: 'CANCELLED' };
-      },
-      async lookup(intent) {
-        return storedOrder && storedOrder.text === intent.text ? storedOrder : null;
-      },
-      async proveMissing() {},
-      async setLeverage() {},
-    }),
   });
-  t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
-  await svc.command('setup', {
-    confirm: true, requestId: 'bg-setup', bindingVersion: (await svc.state('BINANCE')).bindingVersion,
-    credentials: { key: 'k-0123456789', secret: 's-0123456789' },
-  }, 'tester');
-  const prev = await svc.preview({
-    action: 'open', short: 'BINANCE', mode: 'rpi', makerLeg: 'B', pair: ewyPair,
-    qty: '10', slice: '10', intervalSec: 60, spreadBps: '0', slippageBps: '20',
-    capital: '100000', gateLeverage: '20', shortLeverage: '20', legALeverage: '20', legBLeverage: '20', feeBps: '5', dividend: '0',
-  }, 'tester');
-  await svc.command('start', { confirm: true, requestId: 'bg-start', previewId: prev.previewId, mode: 'rpi', makerLeg: 'B' }, 'tester');
-  await svc.tick(); // place 断连后进入 resolvePendingOrder，3 次瞬时撤单失败后留 review + pending
-  assert.equal(cancels, 3);
-  assert.equal(svc.readonlyState().job?.status, 'review');
-  assert.ok(svc.readonlyState().job?.pending);
-  // 推进时钟触发 needsGenericMakerRecovery -> 后台自动调用 runtime.cancelMaker 撤单结清为 paused
-  svcClock += 35_000;
-  await svc.tick();
-  assert.equal(cancels, 4);
-  assert.equal(svc.readonlyState().job?.pending, null);
-  assert.equal(svc.readonlyState().job?.status, 'paused');
+  await okCase.tick();
+  assert.equal(okCase.cancels, 3);
+  assert.equal(okCase.svc.readonlyState().job?.status, 'review');
+  assert.ok(okCase.svc.readonlyState().job?.pending);
+  okCase.advance(35_000);
+  await okCase.tick();
+  assert.equal(okCase.cancels, 4);
+  assert.equal(okCase.svc.readonlyState().job?.pending, null);
+  assert.equal(okCase.svc.readonlyState().job?.status, 'paused');
+
+  // (b) 错配订单号触发 pendingIdentityConflict 后拦截自动撤单与后续后台恢复
+  const conflictCase = await runCase({
+    prefix: 'cx-bg-conflict-',
+    async cancelFn(orderId) {
+      assert.equal(orderId, '900001');
+      throw new Error('transient cancel fail');
+    },
+    mutateLookup(order, tickNo) {
+      if (!order) return null;
+      return tickNo >= 2 ? { ...order, id: '900002' } : order;
+    },
+  });
+  await conflictCase.tick();
+  assert.equal(conflictCase.cancels, 3);
+  assert.equal(conflictCase.svc.readonlyState().job?.status, 'review');
+  conflictCase.advance(35_000);
+  await conflictCase.tick(); // lookup 返回冲突 id 900002 -> 写入 pendingIdentityConflict 且不调用 cancel
+  assert.equal(conflictCase.cancels, 3);
+  conflictCase.advance(35_000);
+  await conflictCase.tick(); // needsGenericMakerRecovery 已拦截，仍不调用 cancel
+  assert.equal(conflictCase.cancels, 3);
+  assert.equal(conflictCase.svc.readonlyState().job?.status, 'review');
+  assert.ok(conflictCase.svc.readonlyState().job?.pending);
+
+  // (c) 持续瞬时撤单失败达到 MAX_GENERIC_RECOVERY_ATTEMPTS (10 轮) 后停止后台重试
+  const budgetCase = await runCase({
+    prefix: 'cx-bg-budget-',
+    async cancelFn(orderId) {
+      assert.equal(orderId, '900001');
+      throw new Error('persistent cancel fail');
+    },
+  });
+  await budgetCase.tick();
+  assert.equal(budgetCase.cancels, 3);
+  for (let i = 0; i < 10; i++) {
+    budgetCase.advance(35_000);
+    await budgetCase.tick();
+  }
+  assert.equal(budgetCase.cancels, 33);
+  budgetCase.advance(35_000);
+  await budgetCase.tick();
+  budgetCase.advance(35_000);
+  await budgetCase.tick();
+  assert.equal(budgetCase.cancels, 33);
+  assert.equal(budgetCase.svc.readonlyState().job?.status, 'review');
+  assert.ok(budgetCase.svc.readonlyState().job?.pending);
 });

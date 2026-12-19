@@ -266,6 +266,12 @@ export interface Operation {
   /** Withdrawal attempts while the job waits for a person, bounded by cancelAttempts. */
   manualStops?: number;
   manualStopAt?: number | null;
+  /** Consecutive not-sent stop failures while waiting on a person; reset once transport is entered. */
+  manualNotSentStops?: number;
+  /** Post-acknowledge bounded reconciliation attempts and convergence marker. */
+  ackReconcileChecks?: number;
+  ackReconcileAt?: number | null;
+  ackSettledAt?: number | null;
   /** Strategy only: the id the create's answer named, written before it is checked so a takeover mid-check still shows it to a person. */
   ackStrategyId?: string | null;
   /** Strategy only: when that answer arrived. The venue makes a strategy before answering, so none made later can be this create's. */
@@ -487,6 +493,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
   const externalQuotaReleases = new Map<string, (() => void)[]>();
   let pendingQuotaReleases: { jobId: string; release: () => void }[] | null = null;
+  let pendingPostCommit: (() => void)[] | null = null;
+  function afterCommit(action: () => void): void {
+    if (pendingPostCommit) pendingPostCommit.push(action);
+    else action();
+  }
   function attachExternalQuotaRelease(jobId: string, release: () => void): void {
     const list = externalQuotaReleases.get(jobId) ?? [];
     list.push(release);
@@ -500,44 +511,71 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
   const write = <T>(operation: () => T): T => {
     const outer = pendingQuotaReleases;
+    const outerPost = pendingPostCommit;
     const local: { jobId: string; release: () => void }[] = [];
+    const localPost: (() => void)[] = [];
     pendingQuotaReleases = local;
+    pendingPostCommit = localPost;
+    let committed = false;
+    let result!: T;
     try {
-      const result = store.tx(() => { assertWriter(); return operation(); });
+      result = store.tx(() => { assertWriter(); return operation(); });
+      committed = true;
       if (outer) {
         outer.push(...local);
       } else {
         for (const entry of local) attachExternalQuotaRelease(entry.jobId, entry.release);
       }
-      return result;
+      if (outerPost) outerPost.push(...localPost);
     } catch (error) {
-      for (const entry of local) { try { entry.release(); } catch { /* best effort */ } }
+      if (!committed) {
+        for (const entry of local) { try { entry.release(); } catch { /* best effort */ } }
+      }
       throw error;
     } finally {
       pendingQuotaReleases = outer;
+      pendingPostCommit = outerPost;
     }
+    if (!outerPost) {
+      for (const action of localPost) action();
+    }
+    return result;
   };
 
   /** Takes or renews the single-writer lease. A lapsed lease is never revived by the same instance. */
   function acquire(): boolean {
     if (closed || retired) return false;
-    const lease = store.tx(() => {
-      const row = readWriter();
-      const at = now(), expiresAt = at + budgets.leaseTtlMs, initial = !held;
-      if (held) {
-        if (!checkHeldLease(row, at)) return null;
-        db.prepare('UPDATE writer SET expires_at = ? WHERE id = 1').run(expiresAt);
-      } else {
-        if (row && row.expires_at > at) return null;
-        installCommandReceipts(db);
-        generation = (row?.generation ?? 0) + 1;
-        db.prepare('INSERT INTO writer(id, owner, generation, expires_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, generation = excluded.generation, expires_at = excluded.expires_at')
-          .run(owner, generation, expiresAt);
-        held = true; heldSince = now();
-        recoverAfterTakeover();
-      }
-      return { at, expiresAt, initial };
-    });
+    const outerPost = pendingPostCommit;
+    const localPost: (() => void)[] = [];
+    pendingPostCommit = localPost;
+    let committed = false;
+    let lease: { at: number; expiresAt: number; initial: boolean } | null = null;
+    try {
+      lease = store.tx(() => {
+        const row = readWriter();
+        const at = now(), expiresAt = at + budgets.leaseTtlMs, initial = !held;
+        if (held) {
+          if (!checkHeldLease(row, at)) return null;
+          db.prepare('UPDATE writer SET expires_at = ? WHERE id = 1').run(expiresAt);
+        } else {
+          if (row && row.expires_at > at) return null;
+          installCommandReceipts(db);
+          generation = (row?.generation ?? 0) + 1;
+          db.prepare('INSERT INTO writer(id, owner, generation, expires_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, generation = excluded.generation, expires_at = excluded.expires_at')
+            .run(owner, generation, expiresAt);
+          held = true; heldSince = now();
+          recoverAfterTakeover();
+        }
+        return { at, expiresAt, initial };
+      });
+      committed = true;
+      if (outerPost) outerPost.push(...localPost);
+    } finally {
+      pendingPostCommit = outerPost;
+    }
+    if (committed && !outerPost) {
+      for (const action of localPost) action();
+    }
     if (!lease) return false;
     lastLease = lease; // Only report grants and renewals that actually committed.
     return !retired;
@@ -586,7 +624,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   const readOp = (id: string): Operation => JSON.parse((db.prepare('SELECT json FROM operations WHERE id = ?').get(id) as { json: string }).json) as Operation;
   function saveJob(job: Job): void {
     db.prepare('UPDATE jobs SET status = ?, final = ?, version = version + 1, updated_at = ?, json = ? WHERE id = ?').run(job.status, FINAL_JOB.has(job.status) ? 1 : 0, now(), JSON.stringify(job), job.id);
-    if (FINAL_JOB.has(job.status)) lifecycle.jobFinalized(job);
+    if (FINAL_JOB.has(job.status)) {
+      const snapshot = { ...job };
+      afterCommit(() => lifecycle.jobFinalized(snapshot));
+    }
   }
   function saveOp(op: Operation): void {
     db.prepare('UPDATE operations SET state = ?, settled = ?, version = version + 1, json = ? WHERE id = ?').run(op.state, SETTLED.has(op.state) ? 1 : 0, JSON.stringify(op), op.id);
@@ -608,7 +649,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // An unhedged or unverified exposure must not let a new job trade the same symbol on that account.
     if (status !== 'attention') {
       db.prepare('DELETE FROM locks WHERE job_id = ?').run(job.id);
-      releaseExternalQuota(job.id);
+      const id = job.id;
+      afterCommit(() => releaseExternalQuota(id));
     }
     event(job.id, 'job-finished', { status, reason });
     if (job.group && isPair(job)) {
@@ -813,7 +855,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         ON CONFLICT(account_key) DO UPDATE SET account_mode = excluded.account_mode, credential_version = excluded.credential_version, updated_at = excluded.updated_at`)
         .run(key, binding.venue, binding.environment, binding.accountId, binding.accountMode, binding.credentialVersion, now());
       event(null, 'account-bound', { accountKey: key, credentialVersion: binding.credentialVersion });
-      lifecycle.accountChanged();
+      afterCommit(() => lifecycle.accountChanged());
       return { accountKey: key, credentialVersion: binding.credentialVersion };
     });
   }
@@ -826,7 +868,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (lockedBy(current.account_key)) return false;
       db.prepare('DELETE FROM accounts WHERE account_key = ?').run(current.account_key);
       event(null, 'account-removed', { accountKey: current.account_key });
-      lifecycle.accountChanged();
+      afterCommit(() => lifecycle.accountChanged());
       return true;
     });
   }
@@ -842,7 +884,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         abortWithParent = () => { fail(parentSignal.reason); controller.abort(parentSignal.reason); };
         parentSignal.addEventListener('abort', abortWithParent, { once: true });
       }
-      timer = setTimeout(() => { controller.abort(); fail(new VenueError(kind === 'write' ? 'uncertain' : 'read-failed', `交易所调用超过 ${timeoutMs} 毫秒`)); }, timeoutMs);
+      timer = setTimeout(() => { fail(new VenueError(kind === 'write' ? 'uncertain' : 'read-failed', `交易所调用超过 ${timeoutMs} 毫秒`)); controller.abort(); }, timeoutMs);
       (timer as { unref?: () => void }).unref?.();
     });
     try { return await Promise.race([operation(controller.signal), deadline]); }
@@ -1285,6 +1327,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const parts = settled.map(item => (item as PromiseFulfilledResult<PairPlan>).value.plan) as [PairPreview, PairPreview];
     if (parts[0].barrels !== parts[1].barrels) reject('unbalanced', `两个交易所每腿桶数不相等：${parts[0].barrels} 与 ${parts[1].barrels}`);
     const totalNotionalStr = add(parts[0].notional, parts[1].notional);
+    if (limits && intent.action === 'open') {
+      const used = openNotionalUsed();
+      if (cmp(add(used, totalNotionalStr), limits.totalOpen) > 0) {
+        reject('notional_total_cap', `累计开仓名义金额已用 ${used} USDT，加上本组四腿任务 ${totalNotionalStr} USDT 超过累计上限 ${limits.totalOpen} USDT`, 409);
+      }
+    }
     const totalNotionalNum = Number(totalNotionalStr);
     if (intent.action === 'open' && Number.isFinite(totalNotionalNum) && totalNotionalNum > 0) {
       checkExternalConflict?.({
@@ -1356,7 +1404,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
       job.acknowledgedAt = now(); saveJob(job);
       db.prepare('DELETE FROM locks WHERE job_id = ?').run(jobId);
-      releaseExternalQuota(jobId);
+      afterCommit(() => releaseExternalQuota(jobId));
       event(jobId, 'attention-acknowledged', { requestId });
       return jobView(jobId);
     });
@@ -1402,26 +1450,28 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // createdAt is the venue's clock; the window is the local prepare-to-send span widened by the skew.
     const from = op.preparedAt - budgets.adoptSkewMs, to = (op.sentAt ?? op.preparedAt) + budgets.callTimeoutMs + budgets.adoptSkewMs;
     if (report.createdAt < from || report.createdAt > to) reject('strategy_window', `${name} 该策略的创建时间不在本委托发送时段内，不能认领`, 409);
-    const accepted = write(() => {
-      if (replayedCommand(db, requestId, kind, payload, session)) return false;
-      const current = readOp(op.id);
-      if (readJob(jobId).status !== 'attention' || !isOrphanStrategy(current)) reject('operation_changed', '待核对委托已变化，请刷新后重试', 409);
-      if (claimedStrategies().has(strategyId)) reject('strategy_claimed', '该策略编号已被其他委托认领', 409);
-      recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
-      applyStrategy(current, report);
-      current.adoptedAt = now(); current.note = '人工认领的追价策略';
-      saveOp(current);
-      // The reason that called for a person no longer describes the job.
-      resolvedBy(jobId, `已人工认领 ${name} 追价策略 ${strategyId}（首腿成交 ${current.filledQuantity}），未结束的部分由执行器有界停止，停止情况见委托备注；对冲腿不自动补发，敞口须人工处理后确认`);
-      event(jobId, 'strategy-adopted', { op: op.id, requestId, strategyId, state: current.state, strategyStatus: report.status, filled: report.filledQuantity });
-      return true;
-    });
-    if (accepted) {
-      const latest = readOp(op.id);
-      if (latest.state === 'open' && latest.strategyStatus !== 'terminal') {
-        try { await cancel(readJob(jobId), latest); } catch (error) { if (error instanceof WriterLostError) throw error; }
+    await runSerialized(async () => {
+      const accepted = write(() => {
+        if (replayedCommand(db, requestId, kind, payload, session)) return false;
+        const current = readOp(op.id);
+        if (readJob(jobId).status !== 'attention' || !isOrphanStrategy(current)) reject('operation_changed', '待核对委托已变化，请刷新后重试', 409);
+        if (claimedStrategies().has(strategyId)) reject('strategy_claimed', '该策略编号已被其他委托认领', 409);
+        recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
+        applyStrategy(current, report);
+        current.adoptedAt = now(); current.note = '人工认领的追价策略';
+        saveOp(current);
+        // The reason that called for a person no longer describes the job.
+        resolvedBy(jobId, `已人工认领 ${name} 追价策略 ${strategyId}（首腿成交 ${current.filledQuantity}），未结束的部分由执行器有界停止，停止情况见委托备注；对冲腿不自动补发，敞口须人工处理后确认`);
+        event(jobId, 'strategy-adopted', { op: op.id, requestId, strategyId, state: current.state, strategyStatus: report.status, filled: report.filledQuantity });
+        return true;
+      });
+      if (accepted) {
+        const latest = readOp(op.id);
+        if (latest.state === 'open' && latest.strategyStatus !== 'terminal') {
+          try { await cancel(readJob(jobId), latest); } catch (error) { if (error instanceof WriterLostError) throw error; }
+        }
       }
-    }
+    });
     return jobView(jobId);
   }
 
@@ -1942,12 +1992,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       });
       return;
     }
-    // A damaged ledger cannot prove that the account has no trace of an unknown order.
-    if (op.state !== 'unknown' || job.fourLegQuantityIssue) return;
+    // A damaged ledger or an already-acknowledged job (symbol lock released) cannot infer not-created from flat positions.
+    if (op.state !== 'unknown' || job.fourLegQuantityIssue || readJob(job.id).acknowledgedAt != null) return;
     // A miss is not proof (L039/L093): wait out the request validity window, count spaced misses, then require the account to show no trace.
     const counted = write(() => {
       const current = readOp(op.id);
-      if (current.state !== 'unknown') return null;
+      if (current.state !== 'unknown' || readJob(job.id).acknowledgedAt != null) return null;
       if (now() < createSettledAt(current)) { current.absentChecks = 0; current.lastCheckedAt = now(); saveOp(current); return null; }
       if (current.absentAt !== null && now() - current.absentAt < budgets.absentSpacingMs) return null;
       current.absentChecks += 1; current.absentAt = now(); current.lastCheckedAt = now(); saveOp(current);
@@ -1966,7 +2016,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const traceFree = cmp(positionOf(snapshot, leg.symbol, leg.side), expected) === 0 && !snapshot.openOrders.some(order => order.symbol === leg.symbol);
     write(() => {
       const current = readOp(op.id);
-      if (current.state !== 'unknown') return;
+      if (current.state !== 'unknown' || readJob(job.id).acknowledgedAt != null) return;
       if (!traceFree || current.positionMismatchAt != null) {
         if (current.positionMismatchAt == null) { current.positionMismatchAt = now(); event(job.id, 'operation-mismatch', { op: op.id }); }
         current.note = '查无原委托，但曾观测到持仓或挂单与已知成交不一致，保留待核对'; saveOp(current); return;
@@ -2010,9 +2060,15 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     });
   }
   const strategyNote = (op: Operation): string | null => {
-    if (op.adoptedAt == null) return null;
-    const tries = Math.max(op.manualStops ?? 0, op.cancelSent);
-    return tries >= budgets.cancelAttempts && op.strategyStatus !== 'terminal' ? `人工认领的追价策略：已尝试停止 ${tries} 次仍未结束，不再自动停止；需人工在交易所处理` : '人工认领的追价策略';
+    const tries = Math.max(op.manualStops ?? 0, op.manualNotSentStops ?? 0, op.cancelSent);
+    if (op.adoptedAt == null) {
+      return tries >= budgets.cancelAttempts && op.strategyStatus !== 'terminal'
+        ? `追价策略：已尝试停止 ${tries} 次仍未结束，不再自动停止；需人工在交易所处理`
+        : null;
+    }
+    return tries >= budgets.cancelAttempts && op.strategyStatus !== 'terminal'
+      ? `人工认领的追价策略：已尝试停止 ${tries} 次仍未结束，不再自动停止；需人工在交易所处理`
+      : '人工认领的追价策略';
   };
   /**
    * The id answered for something else. One never verified did not name this create, which is then as unknown as one
@@ -2066,7 +2122,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   };
   const cancelDue = (op: Operation): boolean => op.cancelSent < budgets.cancelAttempts && (op.cancelRequestedAt === null || now() - op.cancelRequestedAt >= budgets.cancelRetryMs);
   /** For a strategy this is a stop, which only proves the venue accepted it; the strategy is read again whatever the answer. */
-  async function cancel(job: Job, op: Operation, reason?: string): Promise<void> {
+  async function cancel(job: Job, op: Operation, reason?: string, manualStop = false): Promise<void> {
     if (!cancelDue(op) || op.identityMismatchAt != null || !canCancel(op)) return;
     const strategyId = isStrategy(op) ? op.remoteId : undefined;
     // Checked here too, so no caller can stop a strategy id that no read has shown to be this create's.
@@ -2088,13 +2144,16 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (strategyId !== undefined) {
         const ack = parseStrategyAck(await callVenue('write', signal => chaseConnector(op.venue).stopStrategy(binding, strategyId, { signal, beforeSend })));
         if (ack.strategyId !== strategyId) reject('strategy_identity', '停止回报的策略编号与本操作不一致', 502);
+        if (manualStop) {
+          write(() => { const current = readOp(op.id); if (current.manualNotSentStops) { current.manualNotSentStops = 0; saveOp(current); } });
+        }
       } else {
         const request = op.request as OrderRequest;
         const report = parseOrderReport(await callVenue('write', signal => connectorFor(op.venue).cancel(binding, request, {
           signal, beforeSend, remoteId: op.remoteId, positionMode: leg.positionMode,
           ...(op.venue === 'gate' ? { expectedGateSpec: leg.instrument } : {}),
         })), request, op.remoteId);
-        write(() => { const current = readOp(op.id); if (SETTLED.has(current.state)) return; applyReport(current, report); saveOp(current); });
+        write(() => { const current = readOp(op.id); if (manualStop && current.manualNotSentStops) current.manualNotSentStops = 0; if (!SETTLED.has(current.state)) applyReport(current, report); saveOp(current); });
       }
     } catch (error) {
       const note = `撤单未确认：${error instanceof Error ? error.message.slice(0, 160) : '未知'}`;
@@ -2103,8 +2162,14 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         const current = readOp(op.id);
         if (error instanceof OrderOwnerConflict) return holdOrderOwnerConflict(job, current);
         if (error instanceof VenueError && error.kind === 'not-sent') {
-          current.cancelSent -= 1;
+          current.cancelSent = Math.max(0, current.cancelSent - 1);
           current.cancelNotSentSince = priorNotSentSince ?? now();
+          if (manualStop) {
+            current.manualStops = Math.max(0, (current.manualStops ?? 1) - 1);
+            current.manualNotSentStops = (current.manualNotSentStops ?? 0) + 1;
+          }
+        } else if (manualStop && current.manualNotSentStops) {
+          current.manualNotSentStops = 0;
         }
         current.note = note; saveOp(current);
       });
@@ -2306,7 +2371,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       }
       // Its time is up: withdrawn first, and the next pass sends the rest to market. Otherwise it follows the book and the lead's fills.
       if (!hedgeChasing) await cancel(job, postedHedge, `对冲腿追价${hedgeChaseTimedOut(job, now()) ? `超过 ${(hedgeLeg.chaseTimeoutMs ?? HEDGE_CHASE_TIMEOUT_MS) / 1000} 秒` : '结束'}，撤单后剩余按市价补齐`);
-      else await repriceHedge(job, postedHedge, hedgeNow);
+      else await repriceHedge(job, postedHedge, hedgeNow, leadGoesOn);
       return;
     }
     if (!refused && !stop && cmp(hedgeNow, hedgeLeg.instrument.minQuantity) >= 0) {
@@ -2498,12 +2563,15 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
    * A chasing hedge order that rested chaseRepriceMs is withdrawn once its target price moved or the lead's fills changed
    * what it should hedge; the next pass posts the gap afresh. A book that cannot be read leaves it.
    */
-  async function repriceHedge(job: PairJob, op: Operation, wanted: string): Promise<void> {
+  async function repriceHedge(job: PairJob, op: Operation, wanted: string, leadGoesOn: boolean): Promise<void> {
     if (op.sentAt === null || now() - op.sentAt < budgets.chaseRepriceMs) return;
     const leg = job.legs[1], request = op.request as OrderRequest, posted = request.limitPrice as string, left = sub(request.quantity, op.filledQuantity);
-    // An opening post partly filled down to less than the venue's minimum notional could not be posted again: it rests where it is
-    // until it fills or its chase time is up (docs/oil.md 13.3); only more to hedge (the lead filled again) replaces it.
-    const tooSmall = job.action === 'open' && cmp(mul(exposure(left, leg.instrument), leg.quote.bid), leg.instrument.minNotional) < 0;
+    // An opening post partly filled down to less than the active posting threshold (1.2x minNotional while lead goes on,
+    // aligned with hedgeNow; 1.0x minNotional once lead stopped) or below minQuantity could not be posted again: it rests
+    // where it is until it fills or its chase time is up (docs/oil.md 13.3); only more to hedge replaces it.
+    const minNotionalThreshold = leadGoesOn ? mul(leg.instrument.minNotional, MIN_NOTIONAL_MARGIN) : leg.instrument.minNotional;
+    const tooSmall = cmp(left, leg.instrument.minQuantity) < 0
+      || (job.action === 'open' && cmp(mul(exposure(left, leg.instrument), leg.quote.bid), minNotionalThreshold) < 0);
     if (tooSmall && cmp(wanted, left) <= 0) return;
     let price: string;
     try {
@@ -2515,7 +2583,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       return;
     }
     if (cmp(price, posted) !== 0) await cancel(job, op, `对冲追价改价 ${posted} → ${price}`);
-    else if (cmp(wanted, left) !== 0) await cancel(job, op, `对冲追价改量 ${left} → ${wanted}`);
+    else if (cmp(wanted, left) !== 0 && cmp(wanted, leg.instrument.minQuantity) >= 0) await cancel(job, op, `对冲追价改量 ${left} → ${wanted}`);
   }
   /**
    * Whether a chasing hedge must give up posting and send the rest to market: its gap chased past chaseTimeoutMs, its last
@@ -2646,11 +2714,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   // ---- retention ---------------------------------------------------------------
-  // Only history of jobs that are over, have every order settled and need no one's attention is removed;
-  // an unknown order or an unacknowledged exposure keeps its evidence (plan 6.1).
+  const ACK_RECONCILE_MAX_ATTEMPTS = 3;
+  // Only history of jobs that are over, have every order settled (or converged after bounded post-acknowledge checks)
+  // and need no one's attention is removed; force-released strategies and unacknowledged exposures keep their evidence (plan 6.1).
   const DONE_JOB = `SELECT id FROM jobs j WHERE j.final = 1 AND j.updated_at < ?
     AND NOT (j.status = 'attention' AND json_extract(j.json, '$.acknowledgedAt') IS NULL)
-    AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.job_id = j.id AND o.settled = 0)`;
+    AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.job_id = j.id AND o.settled = 0
+      AND (json_extract(o.json, '$.ackSettledAt') IS NULL OR json_extract(o.json, '$.releasedAt') IS NOT NULL))`;
   let prunedAt = 0;
   /** Deletes at most pruneBatch rows per table in one short transaction; returns what it removed. */
   function prune() {
@@ -2695,26 +2765,83 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       try {
         recoverIdle(op);
         const current = readOp(op.id);
+        if (job.acknowledgedAt != null) {
+          if (current.releasedAt != null || current.ackSettledAt != null) continue;
+          const irreconcilable = current.identityMismatchAt != null
+            || (isStrategy(current) ? current.remoteId === null : !hasClientOrderId(current.venue) && current.remoteId === null);
+          if (irreconcilable) {
+            write(() => {
+              const cur = readOp(op.id);
+              if (!SETTLED.has(cur.state) && cur.releasedAt == null && cur.ackSettledAt == null) {
+                cur.ackSettledAt = now();
+                saveOp(cur);
+              }
+            });
+            continue;
+          }
+          const checks = current.ackReconcileChecks ?? 0;
+          if (checks >= ACK_RECONCILE_MAX_ATTEMPTS) {
+            write(() => {
+              const cur = readOp(op.id);
+              if (!SETTLED.has(cur.state) && cur.releasedAt == null && cur.ackSettledAt == null) {
+                cur.ackSettledAt = now();
+                saveOp(cur);
+              }
+            });
+            continue;
+          }
+          if (checks > 0 && current.ackReconcileAt != null) {
+            const delay = Math.min(budgets.absentSpacingMs * (2 ** (checks - 1)), 60_000);
+            const elapsed = now() - current.ackReconcileAt;
+            if (elapsed >= 0 && elapsed < delay) continue;
+          }
+          if (current.state === 'unknown' || current.state === 'open') {
+            await reconcile(job, current);
+          }
+          const latest = readOp(op.id);
+          if (!SETTLED.has(latest.state) && latest.releasedAt == null && readJob(op.jobId).acknowledgedAt != null) {
+            write(() => {
+              const cur = readOp(op.id);
+              if (SETTLED.has(cur.state) || cur.releasedAt != null || cur.ackSettledAt != null) return;
+              const nextChecks = (cur.ackReconcileChecks ?? 0) + 1;
+              cur.ackReconcileChecks = nextChecks;
+              cur.ackReconcileAt = now();
+              if (nextChecks >= ACK_RECONCILE_MAX_ATTEMPTS) {
+                cur.ackSettledAt = now();
+                cur.note = `${cur.note ? `${cur.note}；` : ''}人工接管后已完成 ${nextChecks} 次复核仍未结清，停止后台轮询`;
+              }
+              saveOp(cur);
+            });
+          }
+          continue;
+        }
         const verifyWithdrawal = !!job.fourLegQuantityIssue || disputedJobs.has(job.id) || !isStrategy(current);
         if (verifyWithdrawal && (current.identityMismatchAt != null || !originalOrder(job, current))) continue;
         const verifiedOpen = (current.state === 'unknown' || current.state === 'open') && await reconcile(job, current);
         const latest = readOp(op.id);
         // Read again: a person may have acknowledged the job while the reconcile above was waiting on the venue.
-        const shouldWithdraw = verifyWithdrawal ? verifiedOpen === true : latest.adoptedAt != null;
+        const shouldWithdraw = verifyWithdrawal ? verifiedOpen === true : (latest.adoptedAt != null || verifiedOpen === true);
         if (shouldWithdraw && readJob(op.jobId).acknowledgedAt == null && latest.state === 'open' && wantsStop(latest, true) && canCancel(latest)
           && cancelDue(latest) && (latest.manualStopAt == null || now() - latest.manualStopAt >= budgets.cancelRetryMs)) {
-          if ((latest.manualStops ?? 0) >= budgets.cancelAttempts) {
-            const note = verifyWithdrawal ? `原委托已尝试撤销 ${latest.manualStops} 次，需人工核对` : strategyNote(latest);
+          const stopTries = Math.max(latest.manualStops ?? 0, latest.manualNotSentStops ?? 0);
+          if (stopTries >= budgets.cancelAttempts) {
+            const note = verifyWithdrawal ? `原委托已尝试撤销 ${stopTries} 次，需人工核对` : strategyNote(latest);
             if (latest.note !== note) write(() => { const current = readOp(op.id); current.note = note; saveOp(current); });
           } else {
             write(() => { const current = readOp(op.id); current.manualStops = (current.manualStops ?? 0) + 1; current.manualStopAt = now(); saveOp(current); });
-            await cancel(job, readOp(op.id));
+            await cancel(job, readOp(op.id), undefined, true);
           }
         }
       } catch (error) { if (error instanceof WriterLostError) throw error; }
     }
   }
-  const tickJobs = singleFlight(runJobs);
+  let runChain: Promise<unknown> = Promise.resolve();
+  const runSerialized = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = runChain.then(work, work);
+    runChain = next.catch(() => undefined);
+    return next;
+  };
+  const tickJobs = singleFlight(() => runSerialized(runJobs));
 
   const history = createJobHistory(db, id => {
     const job = readJob(id), ops = opsOf(id), final = FINAL_JOB.has(job.status);

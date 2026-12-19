@@ -549,3 +549,32 @@ test('对冲挂单撤单用尽、首腿撤单一直发不出去：等待有上�
   // cancelAttempts × cancelRetryMs + unresolvedGraceMs after the hedge's last cancel, well before the 600 s deadline.
   assert.ok(h.clock.now - start < 300_000, `等待 ${h.clock.now - start} 毫秒`);
 }));
+
+test('P2-4 repriceHedge 最小名义金额门槛与 hedgeNow 对齐（1.2x）：部分成交余量落入 1.0x~1.2x 时不撤掉在簿有效对冲挂单', () => withHarness(async h => {
+  // 设 minNotional = 100（1.2x = 120），报价 bid=70；首腿挂单 6 桶，先成 4 桶（280 USDT），留存 reserveFor(1.2x)=1.8 桶，对冲挂出 2.2 桶（154 >= 120）
+  const cl = h.binance.instruments.get('CLUSDT')!;
+  h.binance.listInstrument({ ...cl, minNotional: '100', quantityStep: '0.1', minQuantity: '0.1' }, { bid: '70', ask: '70.02' });
+  const { jobId } = await previewAndConfirm(h, {
+    market: 'oil', preset: 'cross-exchange', symbol: 'CLUSDT', action: 'open', timeoutMs: 60_000,
+    legs: [
+      { venue: 'bybit', side: 'long', quantity: '6', orderType: 'limit', limitPrice: '69.00' },
+      { venue: 'binance', side: 'short', quantity: '6', orderType: 'local-chase', chaseTimeoutMs: 60_000 },
+    ],
+  });
+  await tick(h, 1_000);
+  const lead = lastOrder(h.bybit, 'CLUSDT');
+  assert.equal(lead.status, 'new');
+  h.bybit.fillResting(lead.request.clientOrderId, '4');
+  await tick(h, 1_000);
+  const hedge = lastOrder(h.binance, 'CLUSDT');
+  assert.equal(hedge.status, 'new');
+  assert.equal(hedge.request.quantity, '2.2'); // remaining 4 - reserve 1.8 = 2.2 (154 USDT >= 120)
+  // 对冲单部分成交 0.6 桶 -> 剩余 left = 1.6 桶（1.6 * 70 = 112 USDT，恰好介于 1.0x=100 与 1.2x=120 之间，hedgeNow 变为 0）
+  h.binance.fillResting(hedge.request.clientOrderId, '0.6');
+  const cancelsBefore = h.binance.calls.cancel;
+  await tick(h, h.ex.budgets.chaseRepriceMs + 500);
+  await tick(h, h.ex.budgets.chaseRepriceMs + 500);
+  assert.equal(h.binance.calls.cancel, cancelsBefore, '余量落入 1.0x~1.2x minNotional 时不得撤掉在簿有效对冲挂单');
+  assert.equal(hedge.status, 'partially-filled');
+  assert.equal(h.ex.jobView(jobId).status, 'running');
+}, { chaseRepriceMs: 1_000 }));

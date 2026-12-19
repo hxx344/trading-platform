@@ -281,12 +281,20 @@ export function withImmediateTransaction<T>(
     },
   };
 
+  const assertSyncResult = (value: unknown): void => {
+    if (value !== null && (typeof value === 'object' || typeof value === 'function') && typeof (value as { then?: unknown }).then === 'function') {
+      Promise.resolve(value).catch(() => undefined);
+      throw new TypeError('SQLite 写事务回调不能是异步函数');
+    }
+  };
+
   if (db.isTransaction) {
     const sp = `tp_sp_${++savepointCounter}`;
     db.exec(`SAVEPOINT ${sp}`);
     let result: T;
     try {
       result = fn(control);
+      assertSyncResult(result);
     } catch (originalError) {
       try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}`); } catch { /* never mask originalError */ }
       try { db.exec(`RELEASE SAVEPOINT ${sp}`); } catch { /* never mask originalError */ }
@@ -311,6 +319,7 @@ export function withImmediateTransaction<T>(
   let result: T;
   try {
     result = fn(control);
+    assertSyncResult(result);
   } catch (originalError) {
     if (db.isTransaction) {
       try { db.exec('ROLLBACK'); } catch { /* never mask originalError */ }

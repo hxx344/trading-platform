@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { ContractError } from '../src/contracts.ts';
 import { createExecutor, type Operation } from '../src/executor.ts';
-import { OrderOwnerConflict, type OrderRequest } from '../src/connector.ts';
+import { createHynixExecution } from '../src/hynix/execution-module.ts';
+import { createExecutorCore } from '../src/legs/executor.ts';
+import { legacyPairRecords } from '../src/legs/legacy-pair-records.ts';
+import { oilExecution } from '../src/oil/execution-module.ts';
+import { OrderOwnerConflict, VenueError, type OrderRequest } from '../src/connector.ts';
 import { SIM_BINDINGS } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import { SESSION, bindAccounts, createHarness, openIntent, previewAndConfirm, settle, type Harness } from './harness.ts';
@@ -1116,3 +1120,149 @@ test('P1-2 市价首腿零成交带 reasonCode=non_ioc 撤单时不得归为 lea
   assert.equal(view.status, 'failed');
   assert.notEqual(view.endCode, 'lead_unfilled');
 }));
+
+test('P1-1 人工接管后禁止按平仓持仓将 unknown 篡改为 not-created，且后台复核 3 次有界收敛并放行 DONE_JOB 清理', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h);
+  // 首腿发出后回执丢失（交易所实际已成交），持续查无进入 attention
+  h.binance.inject({ operation: 'place', mode: 'lost-response' });
+  h.binance.inject({ operation: 'query', mode: 'not-found', times: 100 });
+  for (let i = 0; i < 20 && h.ex.jobView(jobId).status !== 'attention'; i++) {
+    await h.ex.tickJobs();
+    h.advance(1_000);
+  }
+  const att = h.ex.jobView(jobId);
+  assert.deepEqual([att.status, att.locked, opState(h, jobId, 0)], ['attention', true, 'unknown']);
+  assert.equal(h.binance.position('BN1001', 'CLUSDT', 'long'), '1');
+
+  // 人工接管释放合约锁，并模拟操作员在交易所手动平回基线 0
+  h.ex.acknowledge(jobId, randomUUID(), SESSION);
+  assert.equal(h.ex.jobView(jobId).locked, false);
+  h.binance.setPosition('BN1001', 'CLUSDT', 'long', '0');
+
+  // 越过请求有效窗，连续多轮 tickJobs：绝不能反推为 not-created，且最多查单 3 次后停止后台轮询，不触发账户反推读取
+  h.advance(10_000);
+  const queriesBefore = h.binance.calls.query;
+  const accountsBefore = h.binance.calls.account;
+  for (let i = 0; i < 10; i++) {
+    await h.ex.tickJobs();
+    h.advance(5_000);
+  }
+  assert.equal(opState(h, jobId, 0), 'unknown', '已人工接管的 unknown 绝不能被持仓归零反推为 not-created');
+  assert.equal(h.binance.calls.account, accountsBefore, '已人工接管后不再调用 readAccount 反推无痕迹');
+  assert.equal(h.binance.calls.query - queriesBefore, 3, '已人工接管后最多有界复核 3 次即收敛');
+  const row = JSON.parse((h.store.db.prepare('SELECT json FROM operations WHERE job_id = ? AND leg = 0').get(jobId) as { json: string }).json) as Operation;
+  assert.ok(row.ackSettledAt != null, '有界收敛后应写入 ackSettledAt');
+
+  // 超过历史保留期后，已收敛任务允许 DONE_JOB 清理，不再永久阻塞历史回收
+  h.advance(h.ex.budgets.historyRetentionMs + 1_000);
+  const pruned = h.ex.prune();
+  assert.ok(pruned.events > 0 && pruned.commands > 0, '已收敛的人工接管任务应可被 prune 回收');
+}, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, absentSpacingMs: 500, absentChecks: 2, unresolvedGraceMs: 1_000, historyRetentionMs: 60_000 } }));
+
+test('P2-1 attention 自动撤单遇间歇 not-sent 回退 manualStops，网络恢复后仍能撤单完成', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69.00' }));
+  h.binance.inject({ operation: 'place', mode: 'lost-response' });
+  h.binance.inject({ operation: 'query', mode: 'read-fail', times: 10 });
+  for (let i = 0; i < 12 && h.ex.jobView(jobId).status !== 'attention'; i++) {
+    await h.ex.tickJobs();
+    h.advance(1_000);
+  }
+  assert.equal(h.ex.jobView(jobId).status, 'attention');
+  h.binance.clearFaults();
+  // 连续 2 次 not-sent -> 1 次实际进入传输的 lost-request -> 再次 2 次 not-sent -> 最终成功撤单
+  // 若 not-sent 不回退 manualStops，在 cancelAttempts=3 下第 4 次就耗尽并永久停撤
+  h.binance.inject({ operation: 'cancel', mode: 'not-sent', times: 2 });
+  h.binance.inject({ operation: 'cancel', mode: 'lost-request', times: 1 });
+  h.binance.inject({ operation: 'cancel', mode: 'not-sent', times: 2 });
+  for (let i = 0; i < 10 && opState(h, jobId, 0) !== 'canceled'; i++) {
+    await h.ex.tickJobs();
+    h.advance(1_000);
+  }
+  assert.equal(opState(h, jobId, 0), 'canceled', '间歇 not-sent 不应耗尽 manualStops 导致永久停撤');
+}, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, unresolvedGraceMs: 1_000, cancelAttempts: 3, cancelRetryMs: 500 } }));
+
+test('P2-3 releaseExternalQuota 与 lifecycle 回调延后至 store.tx COMMIT 之后，事务回滚绝不提前触发', () => withHarness(async h => {
+  let released = 0;
+  let accountChanged = 0;
+  const finalized: string[] = [];
+  h.ex.close();
+  const hynixRebalance = createHynixExecution({ environment: 'simulated' }, {}).rebalance!;
+  const core = createExecutorCore({
+    store: h.store,
+    connectors: [h.binance, h.bybit],
+    now: () => h.clock.now,
+    budgets: h.ex.budgets,
+    checkExternalConflict: request => request.stage === 'confirm' ? () => { released += 1; } : undefined,
+  }, {
+    pairs: { oil: oilExecution.pair, hynix: oilExecution.pair, native: oilExecution.pair, goldoil: oilExecution.pair },
+    rebalance: hynixRebalance.policy,
+    requireRebalanceAuthority: hynixRebalance.requireAuthority,
+    records: legacyPairRecords,
+  }, {
+    accountChanged() { accountChanged += 1; },
+    jobFinalized(job) { finalized.push(`${job.id}:${job.status}`); },
+    sendingStopped() {},
+    close() {},
+  }, () => ({ api: {}, recover() {}, retainedCommandKinds: [], prune: () => ({}), close() {} }));
+  try {
+    assert.equal(core.executor.acquire(), true);
+    for (const binding of SIM_BINDINGS) core.executor.registerAccount(binding);
+    const preview = await core.executor.preview(openIntent(), SESSION);
+    const { job: { id: jobId } } = core.executor.confirm({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+    assert.equal(released, 0);
+    // 首腿挂单转 attention（保留锁与外部额度）
+    h.binance.inject({ operation: 'place', mode: 'lost-response' });
+    h.binance.inject({ operation: 'query', mode: 'read-fail', times: 10 });
+    for (let i = 0; i < 12 && core.executor.jobView(jobId).status !== 'attention'; i++) {
+      await core.executor.tickJobs();
+      h.advance(1_000);
+    }
+    assert.equal(core.executor.jobView(jobId).status, 'attention');
+    assert.equal(released, 0);
+    const finalizedBefore = finalized.length;
+    const accountChangedBefore = accountChanged;
+
+    // 模拟 acknowledge 事务在操作体完成后、提交前失败回滚：外部额度与 jobFinalized 均不得触发
+    const origTx = h.store.tx;
+    h.store.tx = op => origTx(() => { op(); throw new Error('模拟 COMMIT 失败'); });
+    try {
+      assert.throws(() => core.executor.acknowledge(jobId, randomUUID(), SESSION), /模拟 COMMIT 失败/);
+    } finally {
+      h.store.tx = origTx;
+    }
+    assert.equal(released, 0, '事务回滚时绝不能提前释放 L205 外部额度');
+    assert.equal(finalized.length, finalizedBefore, '事务回滚时绝不能提前派发 jobFinalized');
+    assert.equal(core.executor.jobView(jobId).locked, true);
+
+    // 正常提交 acknowledge 后释放一次额度并派发 jobFinalized
+    core.executor.acknowledge(jobId, randomUUID(), SESSION);
+    assert.equal(released, 1);
+    assert.equal(finalized.length, finalizedBefore + 1);
+
+    // 解锁后模拟 registerAccount 事务回滚：accountChanged 不得提前触发，正常提交后才触发
+    h.store.tx = op => origTx(() => { op(); throw new Error('模拟 COMMIT 失败'); });
+    try {
+      assert.throws(() => core.executor.registerAccount({ ...SIM_BINDINGS[0], credentialVersion: SIM_BINDINGS[0].credentialVersion + 1 }), /模拟 COMMIT 失败/);
+    } finally {
+      h.store.tx = origTx;
+    }
+    assert.equal(accountChanged, accountChangedBefore, '事务回滚时绝不能提前派发 accountChanged');
+    core.executor.registerAccount({ ...SIM_BINDINGS[0], credentialVersion: SIM_BINDINGS[0].credentialVersion + 1 });
+    assert.equal(accountChanged, accountChangedBefore + 1);
+  } finally {
+    core.executor.close();
+  }
+}, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, unresolvedGraceMs: 1_000 } }));
+
+test('P2-5 callVenue 超时时即使连接器同步监听 abort 抛 not-sent 仍必须按 uncertain 处理', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h);
+  h.binance.place = (_binding, _request, options) => new Promise((_resolve, reject) => {
+    options.beforeSend();
+    options.signal.addEventListener('abort', () => reject(new VenueError('not-sent', 'sync abort as not-sent')), { once: true });
+  });
+  await h.ex.tickJobs();
+  assert.equal(opState(h, jobId, 0), 'unknown', '超时必须先按 uncertain 落盘 unknown，不得被同步 abort 监听器的 not-sent 抢占');
+}, { budgets: { callTimeoutMs: 25 } }));

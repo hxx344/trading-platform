@@ -156,3 +156,30 @@ test('P1-19 单进程无 marketEpoch 时，推送流失效或撤销后 slot() �
   isLive = false;
   assert.match(book().error ?? '', /原盘口来源已失效/);
 });
+
+test('P2-8 oldest 计入 sourceAt 防止过期源盘误判新鲜；crossExchange 任一槽位出错时不得继续产出价差与时间戳', async () => {
+  const clock = { now: start };
+  const now = () => clock.now;
+  const { binance, bybit } = createSimulatedVenues(now);
+  let bnSourceTime = start - 4_000;
+  let byFail = false;
+  const connectors: MarketReadConnector[] = [
+    { venue: 'binance', quote: async (...args) => ({ ...(await binance.quote(...args)), sourceTime: bnSourceTime }), account: binance.account.bind(binance) },
+    { venue: 'bybit', quote: async (...args) => { if (byFail) throw new Error('bybit down'); return { ...(await bybit.quote(...args)), sourceTime: clock.now }; }, account: bybit.account.bind(bybit) },
+  ];
+  const reader = createMarketReader({ connectors, accounts: [SIM_BINDINGS[0], SIM_BINDINGS[1]], symbols: [symbol], now });
+  await reader.refreshQuotes();
+  assert.equal(reader.oldest(reader.slot('binance', symbol), reader.slot('bybit', symbol)), start - 4_000, 'oldest 须取 sourceAt 与 receivedAt 较早值');
+  const goodCross = reader.crossExchange();
+  assert.equal(goodCross.length, 1);
+  assert.equal(goodCross[0]!.receivedAt, start - 4_000);
+  assert.notEqual(goodCross[0]!.firstOverSecond, null);
+
+  // 任一腿出现错误后，crossExchange 必须立即置空价差与 receivedAt，不复用旧槽位产出过时价差
+  clock.now += 500;
+  bnSourceTime = clock.now - 100;
+  byFail = true;
+  await reader.refreshQuotes();
+  const erroredCross = reader.crossExchange();
+  assert.deepEqual([erroredCross[0]!.firstOverSecond, erroredCross[0]!.secondOverFirst, erroredCross[0]!.receivedAt], [null, null, null]);
+});

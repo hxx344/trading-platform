@@ -665,3 +665,53 @@ test('追价认领：同号并发只让成功受理的一份主动发出停策�
     h.bybit.queryStrategy = query;
   }
 }, { budgets: { callTimeoutMs: 1_000 } }));
+
+test('P2-2 非认领原生追价策略因停策略连续 not-sent 入 attention 后，网络恢复须继续自动停策略', () => withHarness(async h => {
+  h.bybit.inject({ operation: 'strategy-place', mode: 'partial', filled: '0.2' });
+  h.bybit.inject({ operation: 'strategy-stop', mode: 'not-sent', times: 10 });
+  const { jobId } = await previewAndConfirm(h, chaseIntent());
+  await h.ex.tick();
+  h.ex.requestStop(jobId, randomUUID(), SESSION);
+  for (let i = 0; i < 8 && h.ex.jobView(jobId).status !== 'attention'; i++) {
+    await h.ex.tick();
+    h.advance(1_000);
+  }
+  const att = h.ex.jobView(jobId);
+  assert.equal(att.status, 'attention');
+  assert.equal(lead(h, jobId).adoptedAt ?? null, null, '原生自建策略不是人工认领');
+  assert.equal(lead(h, jobId).state, 'open');
+
+  // 停策略恢复连通：后续 tick 必须继续尝试停止该非认领策略直至结束
+  h.bybit.clearFaults();
+  for (let i = 0; i < 6 && lead(h, jobId).state === 'open'; i++) {
+    h.advance(h.ex.budgets.cancelRetryMs + 1);
+    await h.ex.tick();
+  }
+  assert.equal(lead(h, jobId).state, 'canceled', '网络恢复后非认领策略应被自动停止并结清');
+}, { budgets: { cancelAttempts: 3, cancelRetryMs: 500, unresolvedGraceMs: 1_500 } }));
+
+test('P2-6 adoptStrategy 与 tickJobs 串行化，避免并发双发 stopStrategy', () => withHarness(async h => {
+  h.bybit.inject({ operation: 'strategy-place', mode: 'lost-response', filled: '0.3' });
+  const { jobId } = await previewAndConfirm(h, chaseIntent());
+  await h.ex.tick();
+  const [strategy] = h.bybit.strategiesOf('BY2002');
+  const origStop = h.bybit.stopStrategy.bind(h.bybit);
+  let activeStops = 0, maxConcurrentStops = 0;
+  h.bybit.stopStrategy = async (...args) => {
+    activeStops += 1;
+    maxConcurrentStops = Math.max(maxConcurrentStops, activeStops);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    try { return await origStop(...args); }
+    finally { activeStops -= 1; }
+  };
+  try {
+    await Promise.all([
+      h.ex.adoptStrategy({ jobId, requestId: randomUUID(), strategyId: strategy.strategyId }, SESSION),
+      h.ex.tickJobs(),
+    ]);
+    assert.equal(maxConcurrentStops, 1, 'adoptStrategy 与 tickJobs 不得并发执行 stopStrategy');
+    assert.equal(h.bybit.calls['strategy-stop'], 1);
+  } finally {
+    h.bybit.stopStrategy = origStop;
+  }
+}, { budgets: { callTimeoutMs: 1_000 } }));

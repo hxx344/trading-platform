@@ -1179,3 +1179,79 @@ test('sqlite-base 与 http-guard：确保高风险模块支持并发重入与真
     }
   });
 });
+
+test('P2-9 基础原语边界：withImmediateTransaction 拒 async 并回滚；alert-hysteresis 拒重复同快照虚增防抖；CommandOutbox 禁未核单 unknown->in_flight', async () => {
+  // 1) P2-9(a): withImmediateTransaction 顶层与嵌套 SAVEPOINT 均拒绝异步回调并回滚写入
+  await withTempDirAsync('tp-p2-9-tx-', async dir => {
+    const file = join(dir, 'tx.sqlite');
+    const managed = openManagedSqlite(file, {
+      initSql: 'CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);',
+    });
+    try {
+      assert.throws(() => {
+        managed.withImmediateTransaction((async () => {
+          managed.db.prepare('INSERT INTO items (id, name) VALUES (1, ?)').run('async-top');
+        }) as unknown as () => void);
+      }, TypeError);
+      assert.equal((managed.db.prepare('SELECT COUNT(*) AS n FROM items').get() as { n: number }).n, 0, '顶层 async 回调写入必须回滚');
+
+      managed.withImmediateTransaction(() => {
+        managed.db.prepare('INSERT INTO items (id, name) VALUES (2, ?)').run('outer-ok');
+        assert.throws(() => {
+          managed.withImmediateTransaction((async () => {
+            managed.db.prepare('INSERT INTO items (id, name) VALUES (3, ?)').run('async-nested');
+          }) as unknown as () => void);
+        }, TypeError);
+      });
+      const rows = managed.db.prepare('SELECT id FROM items ORDER BY id').all() as { id: number }[];
+      assert.deepEqual(rows.map(r => r.id), [2], '嵌套 SAVEPOINT 的 async 回调必须回滚而不破坏外层事务');
+    } finally {
+      managed.close();
+    }
+  });
+
+  // 2) P2-9(b): createAlertHysteresis 同 snapshotTs 重复样本返回 duplicate_snapshot，不虚增 triggerStreak/recoverStreak
+  const alert = createAlertHysteresis({
+    triggerThreshold: 100,
+    recoverThreshold: 50,
+    minConsecutiveHits: 2,
+    minRecoverConsecutiveHits: 2,
+    maxSnapshotAgeMs: 60_000,
+  });
+  const baseTs = 1_800_000_000_000;
+  const hit1 = alert.evaluate({ value: 120, observedAt: baseTs, snapshotTs: baseTs });
+  assert.deepEqual([hit1.action, hit1.snapshot.triggerStreak, hit1.active], ['suppressed', 1, false]);
+  const dupHit = alert.evaluate({ value: 120, observedAt: baseTs + 5_000, snapshotTs: baseTs });
+  assert.deepEqual([dupHit.action, dupHit.reason, dupHit.snapshot.triggerStreak, dupHit.active], ['stale_ignored', 'duplicate_snapshot', 1, false]);
+  const hit2 = alert.evaluate({ value: 120, observedAt: baseTs + 6_000, snapshotTs: baseTs + 6_000 });
+  assert.deepEqual([hit2.action, hit2.active], ['triggered', true]);
+
+  const rec1 = alert.evaluate({ value: 20, observedAt: baseTs + 10_000, snapshotTs: baseTs + 10_000 });
+  assert.deepEqual([rec1.action, rec1.snapshot.recoverStreak, rec1.active], ['suppressed', 1, true]);
+  const dupRec = alert.evaluate({ value: 20, observedAt: baseTs + 12_000, snapshotTs: baseTs + 10_000 });
+  assert.deepEqual([dupRec.action, dupRec.reason, dupRec.snapshot.recoverStreak, dupRec.active], ['stale_ignored', 'duplicate_snapshot', 1, true]);
+  const rec2 = alert.evaluate({ value: 20, observedAt: baseTs + 15_000, snapshotTs: baseTs + 15_000 });
+  assert.deepEqual([rec2.action, rec2.active], ['recovered', false]);
+
+  // 3) P2-9(c): CommandOutbox.markInFlight 禁止在未满连续空读时直接从 unknown 转回 in_flight
+  await withTempDirAsync('tp-p2-9-outbox-', async dir => {
+    const ob = openCommandOutbox(join(dir, 'outbox.sqlite'), { minEmptyReadsForNotFound: 3 });
+    try {
+      ob.register({ key: 'k-unverified', clientOrderId: 'cid-u1', requestId: 'req-u1', payloadHash: 'h-u1' });
+      ob.markInFlight('k-unverified');
+      ob.markUnknown('k-unverified', { failureKind: 'network_timeout', error: 'timeout' });
+      assert.equal(ob.prepareRetry('k-unverified').canSend, false, '0 次空读时禁止重发');
+      assert.throws(() => ob.markInFlight('k-unverified'), OutboxInvariantError);
+      ob.recordQueryProbe('k-unverified', { found: false, readComplete: true });
+      ob.recordQueryProbe('k-unverified', { found: false, readComplete: true });
+      assert.equal(ob.prepareRetry('k-unverified').canSend, false, '仅 2 次空读仍禁止重发');
+      assert.throws(() => ob.markInFlight('k-unverified'), OutboxInvariantError);
+      ob.recordQueryProbe('k-unverified', { found: false, readComplete: true });
+      assert.equal(ob.prepareRetry('k-unverified').canSend, true, '满 3 次完整空读后才允许原号重发');
+      const retry = ob.markInFlight('k-unverified');
+      assert.deepEqual([retry.state, retry.attemptCount, retry.consecutiveEmptyReads], ['in_flight', 2, 0]);
+    } finally {
+      ob.close();
+    }
+  });
+});

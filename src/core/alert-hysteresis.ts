@@ -22,6 +22,7 @@ export type AlertStaleReason =
   | 'snapshot_stale'
   | 'snapshot_future'
   | 'clock_regression'
+  | 'duplicate_snapshot'
   | 'evidence_incomplete'
   | 'source_mismatch';
 
@@ -142,6 +143,7 @@ const VALID_STALE_REASONS = new Set<AlertStaleReason>([
   'snapshot_stale',
   'snapshot_future',
   'clock_regression',
+  'duplicate_snapshot',
   'evidence_incomplete',
   'source_mismatch',
 ]);
@@ -384,9 +386,9 @@ export function createAlertHysteresis(
     snapshotTs: number | null,
     value: number | null,
   ): AlertHysteresisEvaluation {
-    // L228 核心不变量：过期/断源/缺证/异源样本绝不清除 active 状态且绝不推进 lastFreshSnapshotTs；
-    // 同源缺证/过期样本清零未完成防抖计数防止拼接断裂样本；异源样本（source_mismatch）不干扰当前源的恢复连续计数。
-    const keepRecoverStreak = reason === 'source_mismatch';
+    // L228 核心不变量：过期/断源/缺证/异源/重复快照绝不清除 active 状态且绝不推进 lastFreshSnapshotTs；
+    // 同源缺证/过期样本清零未完成防抖计数防止拼接断裂样本；异源样本（source_mismatch）与同时间戳重复快照（duplicate_snapshot）不干扰当前连续计数。
+    const keepRecoverStreak = reason === 'source_mismatch' || reason === 'duplicate_snapshot';
     state = {
       ...state,
       lastObservedAt: Number.isFinite(observedAt) ? observedAt : state.lastObservedAt,
@@ -442,6 +444,9 @@ export function createAlertHysteresis(
     }
     if (state.lastFreshSnapshotTs !== null && snapshotTs < state.lastFreshSnapshotTs) {
       return staleOutcome('clock_regression', observedAt, snapshotTs, rawValue);
+    }
+    if (state.lastFreshSnapshotTs !== null && snapshotTs === state.lastFreshSnapshotTs) {
+      return staleOutcome('duplicate_snapshot', observedAt, snapshotTs, rawValue);
     }
     if (sample.evidenceComplete === false) {
       return staleOutcome('evidence_incomplete', observedAt, snapshotTs, rawValue);

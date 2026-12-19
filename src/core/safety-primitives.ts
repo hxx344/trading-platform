@@ -406,6 +406,12 @@ export function openCommandOutbox(
           `指令 ${safeKey} 已观测到交易所活动/成交/冲突证据（L039/L093/L212），禁止再次发单，须继续按原号核对结案`,
         );
       }
+      if (current.state === 'unknown' && current.consecutiveEmptyReads < defaultMinEmptyReads) {
+        throw new OutboxInvariantError(
+          safeKey,
+          `指令 ${safeKey} 处于 unknown 且连续完整空读仅 ${current.consecutiveEmptyReads} 次（需 >= ${defaultMinEmptyReads} 次，L039/L093/L212），禁止直接重入 in_flight`,
+        );
+      }
       stmts.updateInFlight.run(at, at, safeKey);
       return requireRow(safeKey);
     });
@@ -662,7 +668,7 @@ export function openCommandOutbox(
       requestId: current.requestId,
       payloadHash: current.payloadHash,
       attemptCount: current.attemptCount,
-      canSend: !current.hasSeenEvidence,
+      canSend: !current.hasSeenEvidence && (current.state === 'not_sent' || current.consecutiveEmptyReads >= defaultMinEmptyReads),
       alreadySettled: false,
       reuseOriginalId: true,
       mustReconcileFirst: current.state === 'unknown',

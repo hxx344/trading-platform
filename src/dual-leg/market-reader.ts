@@ -130,7 +130,9 @@ export function createMarketReader({ connectors, accounts, symbols, now = Date.n
   }
   const header = () => ({ now: now(), readAt: quotesReadAt, readEveryMs: MARKET_READ_MS, timeoutMs: quoteTimeoutMs });
   const book = (venue: Venue, symbol: string) => ({ venue, symbol, ...slot(venue, symbol) });
-  const oldest = (...slots: BookSlot[]): number | null => slots.some(item => item.receivedAt === null) ? null : Math.min(...slots.map(item => item.receivedAt as number));
+  const oldest = (...slots: BookSlot[]): number | null => slots.some(item => item.receivedAt === null)
+    ? null
+    : Math.min(...slots.map(item => Math.min(item.sourceAt ?? (item.receivedAt as number), item.receivedAt as number)));
   /**
    * One contract across every two configured venues, in VENUES order (Binance–Bybit, Binance–OKX, Bybit–OKX):
    * firstOverSecond = first bid − second ask (sell on the first, buy on the second), secondOverFirst the other way.
@@ -138,10 +140,11 @@ export function createMarketReader({ connectors, accounts, symbols, now = Date.n
   const crossExchange = () => {
     const configured = CEX_VENUES.filter(venue => venues.includes(venue));
     const pairs = configured.flatMap((first, index) => configured.slice(index + 1).map(second => [first, second] as const));
-    const spread = (high: BookSlot, low: BookSlot) => high.bid !== null && low.ask !== null ? sub(high.bid, low.ask) : null;
+    const spread = (high: BookSlot, low: BookSlot) => high.error === null && low.error === null && high.bid !== null && low.ask !== null ? sub(high.bid, low.ask) : null;
     return pairs.flatMap(([first, second]) => symbols.map(symbol => {
       const a = slot(first, symbol), b = slot(second, symbol);
-      return { symbol, first, second, firstOverSecond: spread(a, b), secondOverFirst: spread(b, a), receivedAt: oldest(a, b) };
+      const valid = a.error === null && b.error === null;
+      return { symbol, first, second, firstOverSecond: spread(a, b), secondOverFirst: spread(b, a), receivedAt: valid ? oldest(a, b) : null };
     }));
   };
   return { venues, symbols, slot, book, oldest, header, crossExchange, refreshQuotes, refreshPositions, positionsView };

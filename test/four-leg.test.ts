@@ -250,21 +250,42 @@ test('四腿第二个任务写入失败：第一组的任务、事件和锁全�
   assert.equal(locks(h).length, 4);
 }));
 
+test('P2-7 四腿预览即核对两组合计 totalOpen；确认期间并发占用导致第二组超限时回滚整个确认', () => withHarness(async h => {
+  // 1) 单组两腿 < 100 但两组合计 ~148.66 > totalOpen(120)：previewFourLeg 直接拒绝，不再让预览通过而确认必败
+  await assert.rejects(
+    h.ex.previewFourLeg(fourIntent(), SESSION),
+    (error: unknown) => error instanceof ContractError && error.status === 409 && error.code === 'notional_total_cap',
+  );
+}, { notionalLimits: { perJob: '100', totalOpen: '120' } }));
+
 test('四腿第二组受理时累计限额计入第一组，超限后回滚整个确认', () => withHarness(async h => {
+  // 预览时总限额 180 足够容纳两组合计 ~148.66；随后在确认前另有一笔已入账开仓占用 50，确认四腿时第二组超限并完整回滚
   const preview = await h.ex.previewFourLeg(fourIntent(), SESSION);
   assert.ok(preview.parts.every(part => Number(part.notional) < 100));
-  assert.ok(Number(preview.notional) > 120);
+  assert.ok(Number(preview.notional) > 120 && Number(preview.notional) < 180);
+  const existing = {
+    id: randomUUID(), status: 'completed', reason: null, createdAt: h.clock.now, deadlineAt: h.clock.now + 60_000,
+    previewId: randomUUID(), requestId: randomUUID(), action: 'open', holdNewSends: false, acknowledgedAt: null,
+    legs: [
+      { index: 0, venue: 'binance', accountKey: 'binance:simulated:BN1001', accountMode: 'standard', symbol: 'ETHUSDT', side: 'long', orderType: 'market', quantity: '1', limitPrice: null, priceBound: '50', baseline: '0', positionMode: 'one-way', instrument: h.binance.instruments.get('CLUSDT')!, quote: { venue: 'binance', symbol: 'ETHUSDT', bid: '50', ask: '50', sourceTime: h.clock.now, receivedAt: h.clock.now, connectionGeneration: 1, sequence: 1, complete: true } },
+      { index: 1, venue: 'bybit', accountKey: 'bybit:simulated:BY2002', accountMode: 'unified', symbol: 'ETHUSDT', side: 'short', orderType: 'market', quantity: '1', limitPrice: null, priceBound: '50', baseline: '0', positionMode: 'one-way', instrument: h.bybit.instruments.get('CLUSDT')!, quote: { venue: 'bybit', symbol: 'ETHUSDT', bid: '50', ask: '50', sourceTime: h.clock.now, receivedAt: h.clock.now, connectionGeneration: 1, sequence: 1, complete: true } },
+    ],
+  };
+  h.store.db.prepare('INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, ?, 1, 1, ?, ?, ?)').run(existing.id, 'completed', h.clock.now, h.clock.now, JSON.stringify(existing));
+  h.store.db.prepare('INSERT INTO operations(id, job_id, leg, venue, client_order_id, state, settled, version, json) VALUES (?, ?, 0, ?, ?, ?, 1, 1, ?)').run(randomUUID(), existing.id, 'binance', `existing-${randomUUID()}`, 'filled', JSON.stringify({ state: 'filled' }));
+  assert.equal(h.ex.notionalLimits()!.openUsed, '50');
+
   const body = { previewId: preview.id, requestId: randomUUID(), confirmLive: true };
   const capped = (error: unknown) => error instanceof ContractError
     && error.status === 409 && error.code === 'notional_total_cap'
-    && error.message.includes(`已用 ${preview.parts[0].notional} USDT`);
+    && error.message.includes(`已用 ${Number(preview.parts[0].notional) + 50}`);
   assert.throws(() => h.ex.confirmFourLeg(body, SESSION), capped);
-  assert.equal(h.ex.notionalLimits()!.openUsed, '0');
-  assert.equal(jobCount(h), 0);
+  assert.equal(h.ex.notionalLimits()!.openUsed, '50');
+  assert.equal(jobCount(h), 1);
   assert.equal(locks(h).length, 0);
   assert.equal(h.store.db.prepare('SELECT consumed_job FROM previews WHERE id=?').get(preview.id)!.consumed_job, null);
   assert.throws(() => h.ex.confirmFourLeg(body, SESSION), capped, '同编号仍按原限额确认');
-}, { notionalLimits: { perJob: '100', totalOpen: '120' } }));
+}, { notionalLimits: { perJob: '100', totalOpen: '180' } }));
 
 test('四腿一边失败：先推进的交易所盘口越过界限未发送，另一边联动停止、不再发送首腿；锁各自释放', () => withHarness(async h => {
   // After the preview Binance's BZ book moves past the lead's bound, so that job fails before sending; Bybit's job, processed

@@ -19,7 +19,6 @@ import {
   FUNDING_ARB_VAR_QUOTE_STALE_MS,
   FUNDING_ARB_VAR_SNAPSHOT_STALE_MS,
   FUNDING_ARB_VENUES,
-  VENUE_ORDER_MAP,
   isFundingArbTimestampFresh,
   isFundingArbVenueId,
   parseAssetKey,
@@ -469,11 +468,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
     }
   }
 
-  for (const list of byAsset.values()) {
-    if (list.length > 1) {
-      list.sort((a, b) => (VENUE_ORDER_MAP.get(a.venue) ?? 999) - (VENUE_ORDER_MAP.get(b.venue) ?? 999));
-    }
-  }
+  // byAsset 各腿已按 FUNDING_ARB_VENUES（即 VENUE_ORDER_MAP 顺序）插入，无需额外排序。
 
   return {
     capturedAt: now,
@@ -482,4 +477,67 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
     venues,
     byAsset,
   };
+}
+
+/** 计算当前快照内所有腿资金费/盘口/标记价与未来时钟边界中最早的过期时间戳（含）。 */
+export function snapshotExpiryAt(snapshot: FundingArbMarketSnapshot, now: number): number {
+  let until = Infinity;
+  const bound = (edge: number) => { if (edge >= now && edge < until) until = edge; };
+  for (const legs of snapshot.byAsset.values()) {
+    for (const leg of legs) {
+      const isVar = leg.venue === 'variational';
+      const fundingTtl = isVar ? VAR_SNAPSHOT_STALE_MS : EXTERNAL_FUNDING_STALE_MS;
+      if (leg.fundingAt <= now + 5_000 && now - leg.fundingAt <= fundingTtl) bound(leg.fundingAt + fundingTtl);
+      else if (leg.fundingAt > now + 5_000) bound(leg.fundingAt - 5_001);
+      if (leg.bidAskAt !== null) {
+        const bookTtl = isVar ? VAR_QUOTE_STALE_MS : EXTERNAL_BOOK_STALE_MS;
+        if (leg.bidAskAt <= now + 5_000 && now - leg.bidAskAt <= bookTtl) bound(leg.bidAskAt + bookTtl);
+        else if (leg.bidAskAt > now + 5_000) bound(leg.bidAskAt - 5_001);
+      }
+      if (leg.spreadAt != null && leg.spreadAt !== leg.bidAskAt) {
+        const spreadTtl = isVar ? VAR_QUOTE_STALE_MS : EXTERNAL_BOOK_STALE_MS;
+        if (leg.spreadAt <= now + 5_000 && now - leg.spreadAt <= spreadTtl) bound(leg.spreadAt + spreadTtl);
+        else if (leg.spreadAt > now + 5_000) bound(leg.spreadAt - 5_001);
+      }
+      if (leg.markAt != null) {
+        const markTtl = isVar ? VAR_SNAPSHOT_STALE_MS : EXTERNAL_FUNDING_STALE_MS;
+        if (leg.markAt <= now + 5_000 && now - leg.markAt <= markTtl) bound(leg.markAt + markTtl);
+        else if (leg.markAt > now + 5_000) bound(leg.markAt - 5_001);
+      }
+      if (leg.nextFundingAt !== null && leg.nextFundingAt > now) {
+        bound(leg.nextFundingAt - 1);
+      }
+    }
+  }
+  return until;
+}
+
+/** 比较两份市场快照（不含 capturedAt）的行情数据、时间戳与场所健康状态是否完全一致。 */
+export function snapshotsDataEqual(a: FundingArbMarketSnapshot, b: FundingArbMarketSnapshot): boolean {
+  if (a === b) return true;
+  if (a.monitorSource !== b.monitorSource || a.varSource !== b.varSource) return false;
+  if (a.venues.length !== b.venues.length || a.byAsset.size !== b.byAsset.size) return false;
+  for (let i = 0; i < a.venues.length; i++) {
+    const va = a.venues[i]!, vb = b.venues[i]!;
+    if (va.id !== vb.id || va.ok !== vb.ok || va.source !== vb.source || va.count !== vb.count
+      || va.updatedAt !== vb.updatedAt || va.error !== vb.error) return false;
+  }
+  for (const [key, la] of a.byAsset) {
+    const lb = b.byAsset.get(key);
+    if (!lb || la.length !== lb.length) return false;
+    for (let i = 0; i < la.length; i++) {
+      const x = la[i]!, y = lb[i]!;
+      if (
+        x.venue !== y.venue || x.contractSymbol !== y.contractSymbol || x.quoteCurrency !== y.quoteCurrency
+        || x.annualized !== y.annualized || x.rate !== y.rate || x.intervalHours !== y.intervalHours
+        || x.nextFundingAt !== y.nextFundingAt || x.fundingAt !== y.fundingAt
+        || x.bid !== y.bid || x.ask !== y.ask || x.mark !== y.mark
+        || x.bidAskAt !== y.bidAskAt || x.spreadAt !== y.spreadAt || x.markAt !== y.markAt
+        || x.spreadBps !== y.spreadBps || x.spread1kBps !== y.spread1kBps || x.spread100kBps !== y.spread100kBps
+        || x.takerFeeBps !== y.takerFeeBps || x.marketStatus !== y.marketStatus
+        || x.scaled !== y.scaled || x.historyIdentity !== y.historyIdentity || x.listedAt !== y.listedAt
+      ) return false;
+    }
+  }
+  return true;
 }

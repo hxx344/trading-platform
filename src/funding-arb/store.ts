@@ -272,6 +272,8 @@ class CompactLegSeries extends FundingSeries {
 export interface FundingArbStore {
   isAvailable(): boolean;
   storageError(): string | null;
+  revision(): number;
+  hasAsset(assetKey: string): boolean;
   meta(): FundingArbHistoryMeta;
   recordBuckets(samples: readonly LegBucketSample[], at: number): number;
   pairBasis(long: FundingArbVenueLeg, short: FundingArbVenueLeg, window: FundingArbWindow, now: number): FundingArbBasisHistory;
@@ -390,6 +392,7 @@ export function openFundingArbStore({
   let latestBucketAt: number | null = null;
   let lastPruneAt = 0;
   let cacheVersion = 0;
+  let trackVersion = 0;
 
   // 窗口级规范对稳定性缓存（key = assetKey\0venueA\0venueB，满足 venueA < venueB）
   const stabilityCache = new Map<
@@ -828,6 +831,11 @@ export function openFundingArbStore({
   return {
     isAvailable: () => !closed && (dbPath === null ? true : !openFailed),
     storageError: () => dbError,
+    revision: () => cacheVersion + trackVersion,
+    hasAsset(assetKey: string): boolean {
+      if (hydrating) finishHydrateSync();
+      return legsByAsset.has(assetKey);
+    },
 
     meta(): FundingArbHistoryMeta {
       return {
@@ -1289,6 +1297,7 @@ export function openFundingArbStore({
       if (!db) ensureDb(false);
       try {
         await tracker?.track(snapshot, rows, watchlistCache, records, depth, signal);
+        trackVersion++;
       } catch (error) {
         if (!closed && !openFailed) dropDb('前向跟踪写入失败，已降级为只读内存模式', error);
       }

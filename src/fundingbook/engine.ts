@@ -9,6 +9,7 @@ import { DAY, fundingStats, HOUR, riskAnchor, riskModel, type FundingRecord, typ
 import { matchesContract, missingFunding } from './history.ts';
 import { settlementSchedule, settlementSlot } from '../vendor/funding-schedule.ts';
 import { confirmedListing, perpetualPriceIdentity } from '../vendor/perpetual-price-history.ts';
+import { markImmutableView } from '../read-view-server.ts';
 import type { Coverage, FundingBookStore } from './store.ts';
 import type { BookView, LegView, RoundAccount, RoundBase, RoundSummary, RoundView, StateView } from './views.ts';
 
@@ -133,8 +134,12 @@ export function createFundingBookEngine(options: EngineOptions) {
   const savedAccounts = savedRoundAccounts(lastRound);
   let rounds = listRounds();
   let lastUpdatedAt: number | null = latest?.at ?? null;
+  let stateVersion = 0;
+  let cachedIdleState: { key: string; value: StateView } | null = null;
   const markUpdated = (at: number): void => {
     lastUpdatedAt = lastUpdatedAt === null ? at : Math.max(lastUpdatedAt, at);
+    stateVersion++;
+    cachedIdleState = null;
   };
 
   const recovery: StateView['recovery'] = {
@@ -750,13 +755,26 @@ export function createFundingBookEngine(options: EngineOptions) {
       if (market && pick && (risk || lastRound) && historySources(pick) !== viewSources) refreshViews(market, pick);
       const problem = recoveryError(), unavailable = problem ?? heldRiskError(risk) ?? heldPriceError(pick) ?? roundError
         ?? (lastRound && store.historyReplanPending() ? '合约身份或参考来源已变化，等待重新采集规划' : null);
-      const checkedAt = !problem && settings.enabled && running ? now() : (lastUpdatedAt ?? (lastUpdatedAt = now()));
-      return {
+      const liveClock = !problem && settings.enabled && running;
+      const checkedAt = liveClock ? now() : (lastUpdatedAt ?? (lastUpdatedAt = now()));
+      if (!liveClock && !book) {
+        const key = `${stateVersion}|${running ? 1 : 0}|${solving ? 1 : 0}|${unavailable ?? ''}|${checkedAt}`;
+        if (cachedIdleState && cachedIdleState.key === key) return cachedIdleState.value;
+        const value = markImmutableView<StateView>({
+          running, settings, venues: VENUE_SPECS, collect, roundError: unavailable, recovery: { ...recovery }, solving,
+          lastRoundAt: lastRound?.at ?? null, nextRoundAt: null,
+          legs: legsView, risk: risk ? { bases: risk.bases, vol: risk.vol, corr: risk.corr, samples: risk.samples } : null,
+          round: unavailable ? null : lastRound, rounds, book: null, checkedAt,
+        });
+        cachedIdleState = { key, value };
+        return value;
+      }
+      return markImmutableView<StateView>({
         running, settings, venues: VENUE_SPECS, collect, roundError: unavailable, recovery: { ...recovery }, solving,
-        lastRoundAt: lastRound?.at ?? null, nextRoundAt: !problem && settings.enabled && running ? nextRoundAt : null,
+        lastRoundAt: lastRound?.at ?? null, nextRoundAt: liveClock ? nextRoundAt : null,
         legs: legsView, risk: risk ? { bases: risk.bases, vol: risk.vol, corr: risk.corr, samples: risk.samples } : null,
         round: unavailable ? null : lastRound, rounds, book: recovery.book ? null : bookView(pick), checkedAt,
-      };
+      });
     },
     settings(body: unknown): StateView {
       const request = record(body);

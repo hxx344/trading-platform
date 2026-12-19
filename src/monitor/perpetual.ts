@@ -132,6 +132,12 @@ export function acceptsGzip(header: string | string[] | undefined): boolean {
 
 const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 200);
 
+const immutableQuotesSnapshots = new WeakSet<readonly unknown[]>();
+/** 标记由 PerpetualMonitor.liveQuotes() 生成的不可变只读快照数组，供下游按引用零扫描复用。 */
+export function isImmutableQuotesSnapshot(quotes: readonly unknown[]): boolean {
+  return immutableQuotesSnapshots.has(quotes);
+}
+
 export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   const {
     exchanges = EXCHANGES, now: clock = Date.now, log = line => process.stderr.write(`${line}\n`),
@@ -159,6 +165,8 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   const venueLive = (id: string) => feed ? feed.online(id) : !!feedEpoch && remote?.epoch() === feedEpoch && states.get(id)?.online === true;
   let feedHealth: FeedHealth | undefined, lastPublishMs: number | null = null, visitedQuotes: number | null = null;
   let healthEventId = 0;
+  let quotesVer = 0;
+  let liveQuotesCache: { version: number; booksAfter: number; builtAt: number; validUntil: number; quotes: PerpetualQuote[] } | null = null;
   const healthEvents: { id: number; exchange: string; at: number; reason: string }[] = [];
   function receive(event: FeedEvent): void {
     switch (event.type) {
@@ -168,6 +176,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         feedEpoch = remote?.epoch() ?? null;
         for (const key of quotes.keys()) if (clients.size) publishDirty.add(key);
         quotes.clear(); bookTimes.clear(); fundingTimes.clear(); catalogs.clear(); assembling.clear(); states = fresh(); connectionCount = 0;
+        quotesVer++; liveQuotesCache = null;
         break;
       case 'catalog': {
         if (event.first) assembling.set(event.exchange, new Map());
@@ -178,6 +187,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
           catalogs.set(event.exchange, group);
           assembling.delete(event.exchange);
           archive?.catalog(event.exchange, group);
+          quotesVer++; liveQuotesCache = null;
         }
         break;
       }
@@ -191,24 +201,30 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
           quotes.set(key, quote); if (clients.size) publishDirty.add(key);
         }
         for (const key of event.removed) { quotes.delete(key); bookTimes.delete(key); fundingTimes.delete(key); if (clients.size) publishDirty.add(key); }
+        if (event.quotes.length || event.removed.length) { quotesVer++; liveQuotesCache = null; }
         break;
-      case 'venues':
+      case 'venues': {
         feedHealth = event.health;
+        let onlineChanged = event.venues.length !== states.size;
         for (const venue of event.venues) {
           const previous = states.get(venue.id);
+          if (!previous || previous.online !== venue.online) onlineChanged = true;
           if (previous && (previous.online !== venue.online || previous.error !== venue.error)) {
             healthEvents.unshift({ id: ++healthEventId, exchange: venue.id, at: clock(), reason: venue.error ?? (venue.online ? '连接已建立' : '连接已关闭') });
           }
         }
         healthEvents.length = Math.min(60, healthEvents.length);
         states = new Map(event.venues.map(state => [state.id, state])); connectionCount = event.connections;
+        if (onlineChanged) { quotesVer++; liveQuotesCache = null; }
         break;
+      }
     }
   }
   function disconnected(): void {
     archive?.clear();
     feedHealth = undefined; feedEpoch = null; fundingTimes.clear(); booksAfter = clock(); connectionCount = 0; assembling.clear();
     for (const [id, state] of states) states.set(id, { ...state, online: false, error: '行情服务连接中断，等待重新订阅。' });
+    quotesVer++; liveQuotesCache = null;
   }
   let running = false, sequence = 0, streamId = randomUUID();
   let legReads: AbortController;
@@ -420,7 +436,8 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
 
   return {
     running: (): boolean => running,
-    ...(archive ? { fundingArchive: archive.fundingArchive, fundingPriority: archive.fundingPriority,
+    quotesVersion: (): number => quotesVer,
+    ...(archive ? { fundingArchive: archive.fundingArchive, fundingArchiveVersion: archive.version, fundingPriority: archive.fundingPriority,
       fundingIssues: archive.fundingIssues, retryFunding: archive.retryFunding } : {}),
     /**
      * O7 (docs/oil.md section 12): one contract's committed best bid and ask with their time (the earlier of the venue's bid and
@@ -443,6 +460,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       if (running) return;
       legReads = new AbortController();
       running = true;
+      quotesVer++; liveQuotesCache = null;
       const generation = ++feedRun;
       const subscribe = remote?.subscribe ?? feed!.subscribe;
       unsubscribe = subscribe(event => { if (running && generation === feedRun) receive(event); }, () => { if (running && generation === feedRun) disconnected(); });
@@ -484,6 +502,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       feedRun++; unsubscribe?.(); unsubscribe = undefined; clearInterval(broadcastTimer);
       quotes.clear(); bookTimes.clear(); fundingTimes.clear(); catalogs.clear(); assembling.clear(); connectionCount = 0; booksAfter = -Infinity;
       states = fresh(); feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0; sequence = 0; streamId = randomUUID();
+      quotesVer++; liveQuotesCache = null;
     },
     snapshot,
     alerts: opportunityAlerts.view,
@@ -661,14 +680,32 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     /** 资金费组合（docs/fundingbook.md）：场所在线的合约报价，过期的标记价与盘口置空（最新成交价没有时间，一并置空）；断连分片的旧费率与标记价同步置空；未运行时为空。 */
     liveQuotes(): PerpetualQuote[] {
       if (!running) return [];
-      const now = clock(), fresh = (time: number | undefined) => Number.isFinite(time) && time! >= now - staleAfterMs && time! <= now + MAX_FUTURE_MS;
+      const now = clock();
+      // 仅当无本地 feed 分片状态旁路且版本/时效边界未变时命中只读缓存；存在本地 feed 时，分片断连会立刻改写 isFundingLive/isMarkLive 并发出 quotes 事件推进 quotesVer。
+      if (
+        liveQuotesCache
+        && liveQuotesCache.version === quotesVer
+        && liveQuotesCache.booksAfter === booksAfter
+        && now >= liveQuotesCache.builtAt
+        && now <= liveQuotesCache.validUntil
+      ) {
+        return liveQuotesCache.quotes;
+      }
+      const fresh = (time: number | undefined) => Number.isFinite(time) && time! >= now - staleAfterMs && time! <= now + MAX_FUTURE_MS;
       const online = new Set([...states.keys()].filter(venueLive)), live: PerpetualQuote[] = [];
+      let validUntil = Infinity;
+      const bound = (edge: number) => { if (edge >= now && edge < validUntil) validUntil = edge; };
       for (const [key, quote] of quotes) {
         if (!online.has(quote.exchange)) continue;
         const at = connectedBookTime(key, quote, now), book = fresh(at);
+        if (book && at !== undefined) bound(at + staleAfterMs);
+        else if (at !== undefined && at > now + MAX_FUTURE_MS) bound(at - MAX_FUTURE_MS - 1);
+        const rawBook = bookTimes.get(key);
+        if (rawBook && rawBook[1] > now + 1_000) bound(rawBook[1] - 1_001);
         // L231 / P1-1: verify shard-level funding liveness (positive venue clock or negative clockless WS receipt) and booksAfter.
         const rawFunding = fundingTimes.get(key);
         const fundingSource = rawFunding ? Math.abs(rawFunding) : 0;
+        if (fundingSource > now + 1_000) bound(fundingSource - 1_001);
         const market = getMarket(quote.exchange, quote.symbol);
         const identityOk = !!market && !!quote.historyIdentity && perpetualPriceIdentity(market) === quote.historyIdentity;
         const fundingShardLive = fundingSource > 0
@@ -681,12 +718,15 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
           && (!feed || feed.isFundingLive(key));
         // 结算整点后即使场所在线，未收到新一小时的 ticker 也不能延用上一期费率。
         const krakenCurrent = quote.exchange !== 'kraken' || Boolean(quote.nextFundingAt && quote.nextFundingAt > now);
+        if (quote.exchange === 'kraken' && quote.nextFundingAt && quote.nextFundingAt > now) bound(quote.nextFundingAt - 1);
         const funding = fundingShardLive && krakenCurrent;
         // Shard-level mark liveness: local feed checks owning connection; remote checks booksAfter and co-delivered disconnected mark+funding frames.
         const markShardLive = feed
           ? feed.isMarkLive(key)
           : !(quote.fundingAt !== undefined && !fundingShardLive && quote.markAt === quote.fundingAt);
         const mark = fresh(quote.markAt) && quote.markAt! > booksAfter && markShardLive;
+        if (mark && quote.markAt !== undefined) bound(quote.markAt + staleAfterMs);
+        else if (quote.markAt !== undefined && quote.markAt > now + MAX_FUTURE_MS) bound(quote.markAt - MAX_FUTURE_MS - 1);
         if (mark && book && funding && at === quote.bidAskAt && quote.last === null) {
           live.push(quote);
         } else {
@@ -704,6 +744,8 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
           });
         }
       }
+      immutableQuotesSnapshots.add(live);
+      liveQuotesCache = { version: quotesVer, booksAfter, builtAt: now, validUntil, quotes: live };
       return live;
     },
     /**

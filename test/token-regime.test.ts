@@ -10,6 +10,8 @@ import { encodeAddress, encodeCall, encodeUint256 } from '../src/apyx/abi.ts';
 import { ContractError } from '../src/contracts.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens, READ_SCOPES, READ_TOKEN_FILE } from '../src/read-token.ts';
+import { READ_VERSION, ReadViewCache } from '../src/read-view.ts';
+import { readViewReply } from '../src/read-view-server.ts';
 import { createTokenRegimeClients } from '../src/token-regime/clients.ts';
 import { BUILTIN_CEX_SEEDS, TOKEN_REGIME_DB_FILE, validBlockscoutUrl } from '../src/token-regime/contracts.ts';
 import { createTokenRegimeFeed } from '../src/token-regime/feed.ts';
@@ -1266,6 +1268,51 @@ test('P1-22 持仓快照绑定 token_address，旧空地址行隔离，换合约
       const refreshed = store.getLatestHolderSnapshots('cap');
       assert.equal(refreshed.length, 1);
       assert.deepEqual([refreshed[0]!.chainId, refreshed[0]!.tokenAddress, refreshed[0]!.top10Pct], [1, addrB, 25]);
+    } finally {
+      feed.close();
+    }
+  });
+});
+
+test('token-regime stateView 未变更时复用不可变缓存命中 204，写入与变更立即失效', async () => {
+  await withTempDir('tp-token-regime-cache-', async dir => {
+    let clock = Date.UTC(2026, 11, 20, 12, 0, 0);
+    const store = createTokenRegimeStore({ dir });
+    const feed = createTokenRegimeFeed({
+      dir,
+      store,
+      now: () => clock,
+      log: () => {},
+      clients: {
+        fetchBulkPerpMarkets: async () => ({ rows: [], venueStatus: {} }),
+        fetchBinanceOpenInterestBatch: async () => new Map(),
+        fetchTokenPerpHistory: async () => [],
+        scanErc20Transfers: async () => ({ ok: true, events: [], lastBlock: 1, lastBlockHash: null, reorgDetected: false, truncated: false, endpointLabel: 'mock', error: null }),
+        fetchHolders: async () => ({ ok: true, sourceMode: 'blockscout_v2', top10Pct: null, top20Pct: null, totalSupply: null, holders: [], error: null, blockscoutCooldownUntil: null }),
+        fetchDexScreenerBatch: async () => ({ byAddress: new Map(), error: null }),
+        fetchLlamaValuation: async () => ({ ok: true, tvlUsd: null, fdvUsd: null, mcapUsd: null, source: 'mock', error: null }),
+        searchCandidates: async q => ({ query: q, contracts: [], protocols: [], errors: [] }),
+        getCooldownSnapshot: () => ({}),
+        close: async () => {},
+      },
+    });
+    try {
+      await feed.pollOnce();
+      const cache = new ReadViewCache();
+      const v1 = feed.stateView();
+      const r1 = readViewReply(cache, 'token-regime-state', '1', v1);
+      assert.equal(r1.status, 200);
+      const ver1 = r1.headers[READ_VERSION]!;
+
+      clock += 3_000;
+      const v2 = feed.stateView();
+      assert.equal(v2, v1, '未变更 stateView 应返回同一不可变缓存对象');
+      assert.equal(readViewReply(cache, 'token-regime-state', ver1, v2).status, 204);
+
+      feed.saveWatchedToken({ id: 'btc', symbol: 'BTC', chains: [] });
+      const v3 = feed.stateView();
+      assert.notEqual(v3, v1);
+      assert.equal(readViewReply(cache, 'token-regime-state', ver1, v3).status, 200);
     } finally {
       feed.close();
     }

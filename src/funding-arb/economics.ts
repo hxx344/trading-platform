@@ -65,7 +65,7 @@ const fundingFresh = (leg: FundingArbVenueLeg, now: number) =>
 
 type Depth = Pick<FundingArbEconomics, 'depthStatus' | 'depthAt' | 'depthSlipBps' | 'depthCapacityUsd'>;
 
-function inspectDepth(
+export function inspectDepth(
   long: FundingArbVenueLeg, short: FundingArbVenueLeg, notional: number, now: number,
   lookup: FundingArbEconomicsOptions['lookupDepth'],
 ): Depth {

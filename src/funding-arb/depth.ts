@@ -33,10 +33,29 @@ const eligible = (reader: DepthReader, a: Leg, b: Leg) => reader.running()
 export function createArbDepth(source: () => DepthReader | null | undefined, now: () => number, stop: AbortSignal) {
   const cache = new Map<string, PerpetualDepthEstimate>();
   const pending = new Map<string, Promise<void>>();
+  let rev = 0;
   const lookup = (a: Leg, b: Leg, usd: number) => {
     const hit = cache.size ? cache.get(key(a, b, usd)) : null;
     return hit && now() - hit.generatedAt < 30_000 ? hit : null;
   };
+  function earliestExpiryAt(ts: number): number {
+    let until = Infinity;
+    for (const hit of cache.values()) {
+      const age = Math.min(hit.staleAfterMs, 10_000);
+      const edges = [
+        hit.generatedAt + age,
+        hit.generatedAt + 30_000,
+        hit.long?.sourceTime ? hit.long.sourceTime + age : Infinity,
+        hit.short?.sourceTime ? hit.short.sourceTime + age : Infinity,
+        hit.long?.receivedAt ? hit.long.receivedAt + age : Infinity,
+        hit.short?.receivedAt ? hit.short.receivedAt + age : Infinity,
+      ];
+      for (const edge of edges) {
+        if (edge >= ts && edge < until) until = edge;
+      }
+    }
+    return until;
+  }
   function inspect(a: Leg, b: Leg, usd: number) {
     const reader = source();
     if (stop.aborted || !reader?.depth || !eligible(reader, a, b)) return;
@@ -51,7 +70,8 @@ export function createArbDepth(source: () => DepthReader | null | undefined, now
       cache.delete(k);
       if (cache.size >= 64) cache.delete(cache.keys().next().value!);
       cache.set(k, result);
-    }).catch(() => { cache.delete(k); }).finally(() => pending.delete(k));
+      rev++;
+    }).catch(() => { if (cache.delete(k)) rev++; }).finally(() => pending.delete(k));
     pending.set(k, request);
     return request;
   }
@@ -89,5 +109,5 @@ export function createArbDepth(source: () => DepthReader | null | undefined, now
         : { longPrice: long.vwap, shortPrice: short.vwap, at };
     } catch { return null; }
   };
-  return { lookup, inspect, tracking };
+  return { lookup, inspect, tracking, revision: () => rev, hasEntries: () => cache.size > 0, earliestExpiryAt };
 }

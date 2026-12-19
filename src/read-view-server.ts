@@ -34,7 +34,7 @@ function viewDelta(old: string, next: string): string | undefined {
   return Buffer.byteLength(patch) + 64 < Buffer.byteLength(next) ? patch : undefined;
 }
 
-const immutableSnapshots = new WeakMap<object, { text: string; version: string } | null>();
+const immutableSnapshots = new WeakMap<object, { text: string; version: string | null } | null>();
 
 /** 声明一个只读视图对象构建完成后不再原地修改，使 readViewReply 在重复轮询时跳过 JSON.stringify 与 SHA-256。 */
 export function markImmutableView<T extends object>(view: T): T {
@@ -47,7 +47,7 @@ export function readViewReply(cache: ReadViewCache, key: string, known: string, 
   const tracked = isObj && immutableSnapshots.has(body);
   const memo = tracked ? immutableSnapshots.get(body) : undefined;
   let text: string;
-  let version: string | undefined;
+  let version: string | null | undefined;
   if (memo) {
     text = memo.text;
     version = memo.version;
@@ -55,9 +55,13 @@ export function readViewReply(cache: ReadViewCache, key: string, known: string, 
     text = JSON.stringify(body);
   }
   const headers: Record<string, string> = {};
-  if (!text || text.length > MAX_VIEW_LENGTH) { cache.delete(key); return { status: 200, text, headers }; }
+  if (!text || text.length > MAX_VIEW_LENGTH) {
+    if (tracked && !memo) immutableSnapshots.set(body, { text, version: null });
+    cache.delete(key);
+    return { status: 200, text, headers };
+  }
   const previous = cache.get(key);
-  if (version === undefined) {
+  if (version === undefined || version === null) {
     version = previous?.text === text ? previous.version :
       readVersion(createHash('sha256').update(text).digest('hex'), text.length);
     if (tracked) immutableSnapshots.set(body, { text, version });

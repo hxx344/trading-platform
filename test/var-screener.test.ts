@@ -9,6 +9,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
 import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { READ_TOKEN_TTL_MS } from '../src/read-token.ts';
+import { READ_VERSION, ReadViewCache } from '../src/read-view.ts';
+import { readViewReply } from '../src/read-view-server.ts';
+import { DEFAULT_VAR_SCREENER_FILTERS } from '../src/var-screener/analytics.ts';
+import { buildVarScreenerScreenView } from '../src/var-screener/view.ts';
 import {
   VAR_WS_MARKET_STATUS_URL,
   VAR_WS_PRICES_URL,
@@ -2400,4 +2404,71 @@ test('var-screener：下架且不再关注的标的在下次目录同步时清�
   const relisted = feed.view({ touch: true }).items.find(i => i.ticker === 'DELIST-PERP');
   assert.ok(relisted);
   assert.equal(relisted.livePrice.markPrice, null, '下架后清理过 priceEntries，重新上架前不得带回历史旧实时价');
+});
+
+test('var-screener 连续未变更 GET 不递增 directoryRevision、不重扫外所行情并稳定命中 204', async t => {
+  let clock = T0;
+  let extVer = 1;
+  let extQuotesCalls = 0;
+  const listings = [
+    makeListing('BTC-PERP', { name: 'Bitcoin', updatedAt: new Date(clock).toISOString() }),
+    makeListing('ETH-PERP', { name: 'Ethereum', updatedAt: new Date(clock).toISOString() }),
+  ];
+  let extRate = 0.0004;
+  const feed = createVarScreenerFeed({
+    now: () => clock,
+    fetchImpl: async () => new Response(JSON.stringify({ listings }), { status: 200 }),
+    connect: url => new FakeSocket(url),
+    externalFundingFallback: false,
+    externalFunding: () => ({
+      running: () => true,
+      version: () => extVer,
+      quotes: () => {
+        extQuotesCalls++;
+        return [
+          {
+            exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT',
+            fundingRate: extRate, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 1_000,
+            bid: 60_000, ask: 60_010, bidAskAt: clock - 1_000, mark: 60_005, markAt: clock - 1_000,
+          },
+        ];
+      },
+    }),
+    log: () => {},
+  });
+  t.after(() => feed.close());
+  await settle();
+
+  const cache = new ReadViewCache();
+  const v1 = feed.view({ touch: true });
+  const dir1 = feed.directory();
+  const callsAfterFirst = extQuotesCalls;
+  const r1 = readViewReply(cache, 'var-full', '1', v1);
+  assert.equal(r1.status, 200);
+  const fullVer = r1.headers[READ_VERSION]!;
+  const s1 = buildVarScreenerScreenView(v1, null, DEFAULT_VAR_SCREENER_FILTERS);
+  const sr1 = readViewReply(cache, 'var-screen', '1', s1);
+  assert.equal(sr1.status, 200);
+  const screenVer = sr1.headers[READ_VERSION]!;
+
+  // 连续 10 次未变更 touch GET（间隔 2s）：不递增 directoryRevision、不重扫外所行情、稳定命中 204
+  for (let i = 0; i < 10; i++) {
+    clock += 2_000;
+    const vi = feed.view({ touch: true });
+    assert.equal(vi, v1, '未变更 GET 必须复用不可变 VarScreenerView');
+    assert.equal(feed.directory(), dir1, '未变更 GET 不得递增 directoryRevision 重建目录');
+    assert.equal(readViewReply(cache, 'var-full', fullVer, vi).status, 204);
+    const si = buildVarScreenerScreenView(vi, null, DEFAULT_VAR_SCREENER_FILTERS);
+    assert.equal(si, s1, '同参数 /screen 必须命中 WeakMap 不可变视图缓存');
+    assert.equal(readViewReply(cache, 'var-screen', screenVer, si).status, 204);
+  }
+  assert.equal(extQuotesCalls, callsAfterFirst, '外所 quotesVersion 未变时不得重扫全量报价');
+
+  // 外所行情版本推进后立即失效并反映新费率
+  extRate = 0.0015;
+  extVer++;
+  const vNext = feed.view({ touch: true });
+  assert.notEqual(vNext, v1);
+  assert.equal(extQuotesCalls, callsAfterFirst + 1);
+  assert.equal(readViewReply(cache, 'var-full', fullVer, vNext).status, 200);
 });

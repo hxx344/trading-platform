@@ -38,6 +38,7 @@ export function createArbLiquidity(source: () => LiquidityReader | null | undefi
   const cache = new Map<string, Cached>();
   let inflight: Promise<void> | null = null;
   let lastRequestAt = 0;
+  let rev = 0;
 
   /** Variational 用目录自带的数字，其他场所读指标缓存。合约换代或过期时留空。 */
   function leg(l: Leg): { volume24hUsd: number | null; openInterestUsd: number | null } {
@@ -70,6 +71,7 @@ export function createArbLiquidity(source: () => LiquidityReader | null | undefi
       cache.set(keyOf(l), {
         identity: legIdentity(l), volume: dollars(row.volume24h, ts), openInterest: dollars(row.openInterest, ts),
       });
+      rev++;
     }
   }
 
@@ -141,5 +143,19 @@ export function createArbLiquidity(source: () => LiquidityReader | null | undefi
     return inflight;
   }
 
-  return { leg, pair, request };
+  function earliestExpiryAt(ts: number): number {
+    let until = Infinity;
+    for (const item of cache.values()) {
+      for (const r of [item.volume, item.openInterest]) {
+        if (!r) continue;
+        if (r.at <= ts + 5_000 && ts - r.at <= PERPETUAL_MARKET_METRICS_STALE_MS) {
+          const edge = r.at + PERPETUAL_MARKET_METRICS_STALE_MS;
+          if (edge >= ts && edge < until) until = edge;
+        }
+      }
+    }
+    return until;
+  }
+
+  return { leg, pair, request, revision: () => rev, earliestExpiryAt };
 }

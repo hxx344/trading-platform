@@ -782,4 +782,20 @@ test('markImmutableView 跳过重复序列化与哈希，未标记对象原地�
   const m2 = readViewReply(cache, 'mutable-view', m1.headers[READ_VERSION], mutable);
   assert.equal(m2.status, 200, '未标记对象原地修改后必须重新计算差异而非误返 204');
   assert.equal(JSON.parse(restoreView(m1.text, JSON.parse(m2.text), versionLength(m2.headers[READ_VERSION]!))).count, 2);
+
+  // 超出 MAX_VIEW_LENGTH 的不可变大视图：仍遵守客户端上限（返回 200 无 READ_VERSION 且不写 ReadViewCache），但复用已序列化文本
+  let largeCalls = 0;
+  const big = 'y'.repeat(MAX_VIEW_LENGTH + 64);
+  const largeImmutable = markImmutableView({
+    toJSON() { largeCalls++; return { payload: big }; },
+  });
+  const l1 = readViewReply(cache, 'large-immutable', '1', largeImmutable);
+  assert.equal(l1.status, 200);
+  assert.deepEqual(l1.headers, {});
+  assert.equal(cache.get('large-immutable'), undefined);
+  const l2 = readViewReply(cache, 'large-immutable', '1', largeImmutable);
+  assert.equal(l2.status, 200);
+  assert.deepEqual(l2.headers, {});
+  assert.equal(l2.text, l1.text);
+  assert.equal(largeCalls, 1, '超限不可变大视图仍应复用缓存文本，避免重复 JSON.stringify');
 });

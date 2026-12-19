@@ -4,6 +4,7 @@
 // - 后台向归档调度提供合约优先级，列表同步读近期投影，历史均值与稳定度均优先使用已结算历史。
 import { anySignal } from '../any-signal.mjs';
 import { ContractError } from '../contracts.ts';
+import { markImmutableView } from '../read-view-server.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
 import type { PerpetualFundingHistoryReport, PerpetualFundingLeg } from '../vendor/perpetual-funding-history.ts';
 import { fundingBackfill } from './backfill.ts';
@@ -26,7 +27,7 @@ import {
   type FundingArbAlertConfig,
   type FundingArbAlertsView,
 } from './alerts.ts';
-import { buildFundingArbSnapshot, type FundingArbRawPerpetualQuote } from './snapshot.ts';
+import { buildFundingArbSnapshot, snapshotExpiryAt, snapshotsDataEqual, type FundingArbRawPerpetualQuote } from './snapshot.ts';
 import {
   openFundingArbStore,
   type FundingArbStore,
@@ -37,14 +38,16 @@ import {
 } from './store.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY,
+  FUNDING_ARB_STEP_MS,
   type BackfillQuery, type BackfillDetails, type BackfillRetry, type BackfillRetryResult,
   VENUE_META_MAP,
   buildAllCandidatePairs,
   buildOpportunityRow,
   compareOpportunityRows,
   evaluateBetterLegRecommendation,
-  filterAndPaginateOpportunities,
+  fundingArbBucketFloor,
   parseAssetKey,
+  queryStateOpportunities,
   reageSnapshot,
   round2,
   round6,
@@ -83,10 +86,12 @@ const LIQUIDITY_PAGE_ROWS = 15;
 export interface FundingArbPerpetualReader extends DepthReader, LiquidityReader {
   running(): boolean;
   liveQuotes(): readonly FundingArbRawPerpetualQuote[];
+  quotesVersion?(): number;
   fundingProgress?: () => PerpetualFundingProgress | null;
   fundingIssues?: (query: BackfillQuery) => BackfillDetails;
   retryFunding?: (input: BackfillRetry) => BackfillRetryResult;
   fundingArchive?: (key: string, full?: boolean) => PerpetualFundingLeg | undefined;
+  fundingArchiveVersion?: () => number;
   fundingPriority?: (keys: ReadonlyMap<string, number>) => void;
   fundingHistory?: (input: unknown) => Promise<PerpetualFundingHistoryReport>;
   legFunding?: (
@@ -211,9 +216,17 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
   const stopController = new AbortController();
   let latestSnapshot: FundingArbMarketSnapshot | null = null;
+  let lastViewCheckAt = 0;
   let lastVarScreener: VarScreenerView | null = null;
   let sampleSeq = 0;
   let writeEpoch = 0;
+  let cachedStateView: {
+    key: string;
+    snapshot: FundingArbMarketSnapshot;
+    evalTs: number;
+    validUntil: number;
+    view: FundingArbStateView;
+  } | null = null;
   const alertFailureLoggedAt = new Map<string, number>();
   let lastRefreshAt = 0;
   let inflightRefresh: Promise<FundingArbRefreshResult> | null = null;
@@ -257,15 +270,42 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     history.setTracking(store.trackingTargets(snapshot.capturedAt));
     history.sync(snapshot, store.listWatchlist());
     latestSnapshot = snapshot;
+    lastViewCheckAt = ts;
+    cachedStateView = null;
     return snapshot;
   }
 
-  /** 页面和自选告警用的快照：超过 5 秒就从内存行情重取，不等下一轮采样。 */
+  /** 页面和自选告警用的快照：超过 5 秒就从内存行情重取，不等下一轮采样；若行情与时间戳均未变化则保持原快照与 capturedAt。 */
   function viewSnapshot(): FundingArbMarketSnapshot {
     const current = latestSnapshot;
     const ts = now();
-    if (current && ts >= current.capturedAt && ts - current.capturedAt < FUNDING_ARB_VIEW_SNAPSHOT_MS) return current;
-    return captureSyncSnapshot(lastVarScreener);
+    if (current && ts >= lastViewCheckAt && ts - lastViewCheckAt < FUNDING_ARB_VIEW_SNAPSHOT_MS && ts >= current.capturedAt) {
+      return current;
+    }
+    const perp = options.perpetual?.() ?? null;
+    const monitorRunning = Boolean(perp?.running());
+    const monitorQuotes = monitorRunning && perp ? perp.liveQuotes() : [];
+    const fallbackExternal = !monitorRunning && enableFallback ? fallbackCollector.snapshot() : null;
+    const varDir = options.varDirectory?.() ?? null;
+    const next = buildFundingArbSnapshot({
+      now: ts,
+      monitorRunning,
+      monitorQuotes,
+      fallbackExternal,
+      varDirectory: varDir,
+      varScreenerView: varDir ? null : lastVarScreener,
+    });
+    if (current && snapshotsDataEqual(next, current)) {
+      lastViewCheckAt = ts;
+      return current;
+    }
+    store.bindWatchlist(next);
+    history.setTracking(store.trackingTargets(next.capturedAt));
+    history.sync(next, store.listWatchlist());
+    latestSnapshot = next;
+    lastViewCheckAt = ts;
+    cachedStateView = null;
+    return next;
   }
 
   function attachLiquidity(row: FundingArbOpportunityRow, long: FundingArbVenueLeg, short: FundingArbVenueLeg, notional: number) {
@@ -411,6 +451,9 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         varTier: '1k',
         paybackBasis: 'hist',
         now: ts,
+        alreadyAged: true,
+        hasLocalAsset: ak => store.hasAsset(ak),
+        onlyAssetsWithHistory: !history.hasAnyData(),
         lookupStability,
         lookupSettled,
         lookupSettledStatus,
@@ -520,14 +563,22 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       history.setPositions(held);
     }
     const snapshot = captureSyncSnapshot(varScreenerFallback);
+    // 分段让出事件循环，避免采样、落盘、告警评估与复盘连续阻塞交易主循环
+    const yieldTick = () => new Promise<void>(resolve => setImmediate(resolve));
+    await yieldTick();
+    if (stopController.signal.aborted || signal?.aborted) return snapshot;
     persistSnapshotBuckets(snapshot);
     await history.poll();
     // 页面读取会在等待期间换新快照，只有更新的一轮采样才让本轮让位。
     if (seq === sampleSeq && !stopController.signal.aborted && !signal?.aborted) {
+      await yieldTick();
+      if (seq !== sampleSeq || stopController.signal.aborted || signal?.aborted) return snapshot;
       runAlertEvaluation(snapshot);
       const ts = snapshot.capturedAt;
       void store.track(snapshot, () => buildAllCandidatePairs(snapshot, {
         ...DEFAULT_FUNDING_ARB_QUERY, now: ts,
+        alreadyAged: true,
+        hasLocalAsset: ak => store.hasAsset(ak),
         lookupStability: (key, a, b, w) => store.pairStability(key, a, b, w, ts),
         lookupSettled: history.lookup(ts),
       }).allPairs, history.records, options.perpetual?.()?.exit ? depth.tracking : undefined, stopController.signal)
@@ -555,10 +606,47 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       ...(partialQuery ?? {}),
     };
     const ts = now();
-    if (viewOpts?.touch && !options.perpetual?.()?.running() && enableFallback) {
+    const perp = options.perpetual?.();
+    const perpRunning = Boolean(perp?.running());
+    if (viewOpts?.touch && !perpRunning && enableFallback) {
       fallbackCollector.touch();
     }
     const rawSnapshot = viewSnapshot();
+    const progress = rawSnapshot.monitorSource === 'monitor' && perpRunning ? perp?.fundingProgress?.() ?? null : null;
+    const canCache = !progress && (!perp?.fundingArchive || typeof perp.fundingArchiveVersion === 'function');
+    const archiveVer = perp?.fundingArchiveVersion?.() ?? 0;
+    const queryKey = `${query.viewMode}|${query.category}|${query.venue}|${query.window}|${query.execMode}|${query.varTier}|${query.paybackBasis}|${query.stability}|${query.sort}|${query.search}|${query.minGapAnnPct ?? ''}|${query.maxPaybackDays ?? ''}|${query.page}|${query.pageSize}|${query.notional}|${query.holdingHours}|${query.leverage}|${query.bufferPct}|${query.slippageBps}`;
+    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${depth.revision()}|${liquidity.revision()}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
+    // 未开归档进度（无实时进度变化）且在精确有效窗口内命中不可变缓存视图，使重复 GET 跳过全市场计算与 JSON 序列化。
+    if (
+      canCache
+      && cachedStateView
+      && cachedStateView.snapshot === rawSnapshot
+      && cachedStateView.key === cacheKey
+      && ts >= cachedStateView.evalTs
+      && ts <= cachedStateView.validUntil
+    ) {
+      if (viewOpts?.touch) {
+        const snap = reageSnapshot(rawSnapshot, ts);
+        history.prioritize(cachedStateView.view.rows, query.window);
+        const liquidityLegs: FundingArbVenueLeg[] = [];
+        for (let idx = 0; idx < cachedStateView.view.rows.length && idx < LIQUIDITY_PAGE_ROWS; idx++) {
+          const r = cachedStateView.view.rows[idx]!;
+          const legs = snap.byAsset.get(r.assetKey);
+          const a = legs?.find(leg => leg.venue === r.longVenue), b = legs?.find(leg => leg.venue === r.shortVenue);
+          if (a && b) liquidityLegs.push(a, b);
+        }
+        for (const item of cachedStateView.view.watchlist) {
+          if (!item.opportunity) continue;
+          const legs = snap.byAsset.get(item.record.assetKey);
+          const a = legs?.find(l => l.venue === item.record.longVenue), b = legs?.find(l => l.venue === item.record.shortVenue);
+          if (a && b) liquidityLegs.push(a, b);
+        }
+        liquidity.request(liquidityLegs);
+      }
+      return cachedStateView.view;
+    }
+
     const snapshot = reageSnapshot(rawSnapshot, ts);
 
     const watchlistRecords = matchingWatches(snapshot);
@@ -572,16 +660,21 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
     const lookupSettled = history.lookup(ts);
     const lookupSettledStatus = history.status(ts);
-    // 已结算状态随历史服务在线与否、归档内容实时变化，逐次重算（全市场约 16 毫秒），不缓存配对结果。
-    const { allPairs, multiVenueAssets } = buildAllCandidatePairs(snapshot, {
-      ...query, now: ts, lookupDepth: depth.lookup,
+    const evaluated = queryStateOpportunities(snapshot, query, {
+      ...query,
+      now: ts,
+      alreadyAged: true,
+      hasLocalAsset: ak => store.hasAsset(ak),
+      hasSettledEntries: history.hasAnyData(),
+      hasDepthEntries: depth.hasEntries(),
+      lookupDepth: depth.lookup,
       lookupStability,
       lookupSettled,
       lookupSettledStatus,
       watchlistMap,
     });
+    const { totalFiltered, totalPages, rows, multiVenueAssets, totalCandidatePairs, highStabilityPairs, strongGapPairs, bestPair } = evaluated;
 
-    const { totalFiltered, totalPages, rows } = filterAndPaginateOpportunities(allPairs, query);
     if (viewOpts?.touch) history.prioritize(rows, query.window);
     // 每次读取最多复核 4 组：前两行，加上排在前面的待核行（含到龄退回待核的行）。
     let topProbes = 0, pendingProbes = 0;
@@ -617,34 +710,21 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       liquidity.request(liquidityLegs);
     }
 
-    // 计算 KPI 汇总（全市场维度，不受分页影响）
-    let highStabilityPairs = 0;
-    let strongGapPairs = 0;
-    let bestRow: FundingArbOpportunityRow | null = null;
-    for (const pair of allPairs) {
-      if (pair.stability?.grade === 'high' && !pair.stability.directionFlipped) highStabilityPairs++;
-      if (!pair.anyClosed && pair.netAnn >= 0.30) strongGapPairs++;
-      // 「仅观察」的组合可能缺费用、身份或结算信息，不拿来当最高净年化。
-      if (!pair.anyClosed && pair.economics.status !== 'observe' && (!bestRow || pair.netAnn > bestRow.netAnn)) bestRow = pair;
-    }
-
     const kpi: FundingArbKpiSummary = {
       multiVenueAssets,
-      totalCandidatePairs: allPairs.length,
+      totalCandidatePairs,
       highStabilityPairs,
       strongGapPairs,
-      bestNetAnn: bestRow ? bestRow.netAnn : null,
-      bestPairLabel: bestRow
-        ? `${bestRow.symbol}（多 ${VENUE_META_MAP.get(bestRow.longVenue)?.name ?? bestRow.longVenue} / 空 ${VENUE_META_MAP.get(bestRow.shortVenue)?.name ?? bestRow.shortVenue}）`
+      bestNetAnn: bestPair ? bestPair.netAnn : null,
+      bestPairLabel: bestPair
+        ? `${bestPair.symbol}（多 ${VENUE_META_MAP.get(bestPair.longVenue)?.name ?? bestPair.longVenue} / 空 ${VENUE_META_MAP.get(bestPair.shortVenue)?.name ?? bestPair.shortVenue}）`
         : null,
       watchlistCount: watchlist.length,
       watchlistAlertCount: watchlist.filter(w => w.record.alertEnabled).length,
     };
 
     const historyMeta = store.meta();
-    const perp = options.perpetual?.();
-    const progress = snapshot.monitorSource === 'monitor' && perp?.running() ? perp.fundingProgress?.() : null;
-    return {
+    const built = markImmutableView<FundingArbStateView>({
       generatedAt: ts,
       capturedAt: snapshot.capturedAt,
       writeEpoch,
@@ -662,7 +742,21 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       watchlist,
       storageAvailable: store.isAvailable(),
       storageError: store.storageError(),
-    };
+    });
+    if (canCache) {
+      const nextBucket = fundingArbBucketFloor(ts) + FUNDING_ARB_STEP_MS - 1;
+      const validUntil = Math.min(
+        snapshotExpiryAt(rawSnapshot, ts),
+        history.earliestExpiryAt(ts),
+        depth.earliestExpiryAt(ts),
+        liquidity.earliestExpiryAt(ts),
+        nextBucket,
+      );
+      cachedStateView = { key: cacheKey, snapshot: rawSnapshot, evalTs: ts, validUntil, view: built };
+    } else {
+      cachedStateView = null;
+    }
+    return built;
   }
 
   return {

@@ -4,6 +4,7 @@
 // - L206 使用 anySignal 组合停机信号与超时；L214 续录保护交由 store 层执行。
 import { anySignal } from '../any-signal.mjs';
 import { ContractError } from '../contracts.ts';
+import { markImmutableView } from '../read-view-server.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
 import { untilAborted } from '../until-aborted.ts';
 import { createOnchainTracker, transferTags } from './onchain.ts';
@@ -305,6 +306,13 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   let stopped = false;
   let closed = false;
   let writeEpoch = 0;
+  let stateVersion = 0;
+  let cachedStateView: {
+    key: string;
+    builtAt: number;
+    validUntil: number;
+    value: TokenRegimeStateView;
+  } | null = null;
   let lastViewerAt = 0;
   let lastManualRefreshAt = 0;
   let lastPruneAt = 0;
@@ -1018,11 +1026,22 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   }
 
   function buildStateView(at: number): TokenRegimeStateView {
+    const st = store.status();
+    const samplingEnabled = store.samplingEnabled();
+    const alertSummary = alerts.summary();
+    const cacheKey = `${writeEpoch}|${stateVersion}|${samplingEnabled ? 1 : 0}|${st.degraded ? 1 : 0}|${st.error ?? ''}|${perpSourceMode}|${lastPollAt ?? ''}|${alertSummary.enabled ? 1 : 0}|${alertSummary.activeRuleCount}|${alertSummary.recent24hCount}`;
+    if (
+      cachedStateView
+      && cachedStateView.key === cacheKey
+      && at >= cachedStateView.builtAt
+      && at <= cachedStateView.validUntil
+    ) {
+      return cachedStateView.value;
+    }
+
     const watched = store.listWatchedTokens();
     const currentRadar = radarRows.filter(r => isFreshPerpTime(r.updatedAt, at));
     const summaries = watched.map(t => evaluateAndSyncToken(t, at, false));
-    const st = store.status();
-    const alertSummary = alerts.summary();
     const highRiskOrSqueezeCount = summaries.filter(
       s => s.regime === 'distribution_warning' || s.regime === 'accumulation_squeeze',
     ).length;
@@ -1056,10 +1075,25 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       },
     ];
 
-    return {
+    let validUntil = Infinity;
+    const boundExpiry = (edge: number) => { if (edge >= at && edge < validUntil) validUntil = edge; };
+    for (const s of sourceHealth) {
+      if (s.at !== null && at - s.at <= 5 * 60_000) boundExpiry(s.at + 5 * 60_000);
+    }
+    for (const r of radarRows) {
+      if (isFreshPerpTime(r.updatedAt, at)) boundExpiry(r.updatedAt + 5 * 60_000);
+    }
+    if (watched.length > 0) {
+      // 有观察币时，实时永续报价或小时桶推进会导致视图变化，限制短期缓存窗口以保证实时性。
+      const nextHour = (Math.floor(at / 3_600_000) + 1) * 3_600_000 - 1;
+      boundExpiry(nextHour);
+      if (samplingEnabled && options.perpetualQuotes) boundExpiry(at + 1_000);
+    }
+
+    const view = markImmutableView<TokenRegimeStateView>({
       generatedAt: at,
       lastPollAt,
-      samplingEnabled: store.samplingEnabled(),
+      samplingEnabled,
       storageAvailable: !st.degraded,
       storageError: st.error,
       perpSourceMode,
@@ -1074,7 +1108,9 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       radar: currentRadar.slice(0, 120),
       watchlist: summaries,
       alerts: alertSummary,
-    };
+    });
+    cachedStateView = { key: cacheKey, builtAt: at, validUntil, value: view };
+    return view;
   }
 
   async function runPoll(opts: { targetTokenId?: string | null; forceSlow?: boolean } = {}): Promise<boolean> {
@@ -1089,6 +1125,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
           key: 'poll', label: '采样进度', ok: false, degraded: true, at: now(), cooldownUntil: null,
           detail: '本轮超时，部分数据未更新', error: '已保留完成的样本，下轮继续采集',
         }];
+        stateVersion++;
       }
       return false;
     };
@@ -1380,6 +1417,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     }
     sourceHealth = health;
     lastPollAt = at;
+    stateVersion++;
     return true;
   }
 
@@ -1449,6 +1487,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     if (tokenId === undefined) {
       sourceHealth = [];
       lastPollAt = null;
+      stateVersion++;
       searchController.abort();
       searchController = new AbortController();
     }

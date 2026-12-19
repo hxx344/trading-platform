@@ -4,6 +4,7 @@ import type { FundingArbBasisProjection } from './basis.ts';
 import {
   DEFAULT_FUNDING_ARB_ECONOMICS,
   computeFundingArbEconomics,
+  inspectDepth,
   type FundingArbEconomics,
   type FundingArbEconomicsOptions,
   type FundingArbEconomicsParams,
@@ -1026,24 +1027,28 @@ export function reageLegAt(leg: FundingArbVenueLeg, now: number): FundingArbVenu
 
 /** 读取时按真实来源期限重新判龄整份快照：保留原 capturedAt，绝不用读取时刻续鲜。 */
 export function reageSnapshot(snapshot: FundingArbMarketSnapshot, now: number): FundingArbMarketSnapshot {
+  let changed = false;
+  outer: for (const legs of snapshot.byAsset.values()) {
+    for (const leg of legs) {
+      if (reageLegAt(leg, now) !== leg) {
+        changed = true;
+        break outer;
+      }
+    }
+  }
+  if (!changed) return snapshot;
   const byAsset = new Map<string, FundingArbVenueLeg[]>();
   const counts = new Map<FundingArbVenueId, number>();
-  let changed = false;
   for (const [assetKey, legs] of snapshot.byAsset) {
     const aged: FundingArbVenueLeg[] = [];
     for (const leg of legs) {
       const next = reageLegAt(leg, now);
-      if (!next) {
-        changed = true;
-        continue;
-      }
-      if (next !== leg) changed = true;
+      if (!next) continue;
       aged.push(next);
       counts.set(next.venue, (counts.get(next.venue) ?? 0) + 1);
     }
     if (aged.length > 0) byAsset.set(assetKey, aged);
   }
-  if (!changed) return snapshot;
   const venues = snapshot.venues.map(v => {
     const count = counts.get(v.id) ?? 0;
     if (count > 0) return count === v.count ? v : { ...v, count, ok: true };
@@ -1551,18 +1556,24 @@ export function buildAllCandidatePairs(
     lookupSettled?: PairSettledLookup;
     lookupSettledStatus?: PairSettledStatusLookup;
     watchlistMap?: ReadonlyMap<string, string>;
+    alreadyAged?: boolean;
+    hasLocalAsset?: (assetKey: string) => boolean;
+    onlyAssetsWithHistory?: boolean;
   },
 ): { allPairs: FundingArbOpportunityRow[]; multiVenueAssets: number } {
   const allPairs: FundingArbOpportunityRow[] = [];
   let multiVenueAssets = 0;
   const evalNow = options.now ?? snapshot.capturedAt;
-  const agedSnapshot = reageSnapshot(snapshot, evalNow);
+  const agedSnapshot = options.alreadyAged ? snapshot : reageSnapshot(snapshot, evalNow);
   const pairOptions = { ...options, now: evalNow, watchedId: null as string | null };
   const watches = options.watchlistMap;
 
-  for (const legs of agedSnapshot.byAsset.values()) {
+  for (const [assetKey, legs] of agedSnapshot.byAsset) {
     if (legs.length < 2) continue;
     multiVenueAssets++;
+    const hasLocal = options.hasLocalAsset ? options.hasLocalAsset(assetKey) : true;
+    if (options.onlyAssetsWithHistory && !hasLocal && !options.lookupSettled) continue;
+    pairOptions.lookupStability = hasLocal ? options.lookupStability : undefined;
     const n = legs.length;
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
@@ -1580,6 +1591,409 @@ export function buildAllCandidatePairs(
   }
 
   return { allPairs, multiVenueAssets };
+}
+
+interface LightweightCandidate {
+  longLeg: FundingArbVenueLeg;
+  shortLeg: FundingArbVenueLeg;
+  venueCount: number;
+  oppRank: number;
+  netUsd: number;
+  netAnn: number;
+  historyMeanAnn: number;
+  paybackValid: number;
+  paybackDays: number;
+  gradeRank: number;
+  dirFlipped: number;
+  sameDirPct: number;
+  meanDiff: number;
+  openValid: number;
+  openSpreadBps: number;
+}
+
+function compareLightweight(a: LightweightCandidate, b: LightweightCandidate, sort: FundingArbSortKey): number {
+  const tieBreak = (): number => (
+    b.netAnn - a.netAnn
+    || a.longLeg.symbol.localeCompare(b.longLeg.symbol)
+    || a.longLeg.venue.localeCompare(b.longLeg.venue)
+    || a.shortLeg.venue.localeCompare(b.shortLeg.venue)
+  );
+  if (sort === 'netDesc') {
+    return (b.oppRank - a.oppRank) || (b.netUsd - a.netUsd) || tieBreak();
+  }
+  if (sort === 'gapDesc') {
+    return (b.netAnn - a.netAnn) || tieBreak();
+  }
+  if (sort === 'histGapDesc') {
+    return (b.historyMeanAnn - a.historyMeanAnn) || tieBreak();
+  }
+  if (sort === 'paybackAsc') {
+    if (a.paybackValid !== b.paybackValid) return b.paybackValid - a.paybackValid;
+    return (a.paybackDays - b.paybackDays) || tieBreak();
+  }
+  if (sort === 'stabilityDesc') {
+    return (b.gradeRank - a.gradeRank)
+      || (a.dirFlipped - b.dirFlipped)
+      || (b.sameDirPct - a.sameDirPct)
+      || (b.meanDiff - a.meanDiff)
+      || tieBreak();
+  }
+  if (a.openValid !== b.openValid) return b.openValid - a.openValid;
+  return (b.openSpreadBps - a.openSpreadBps) || tieBreak();
+}
+
+export interface StateOpportunitiesResult {
+  multiVenueAssets: number;
+  totalCandidatePairs: number;
+  highStabilityPairs: number;
+  strongGapPairs: number;
+  bestPair: { symbol: string; longVenue: FundingArbVenueId; shortVenue: FundingArbVenueId; netAnn: number } | null;
+  totalFiltered: number;
+  totalPages: number;
+  rows: FundingArbOpportunityRow[];
+}
+
+/**
+ * 状态视图两阶段候选扫描：对全市场 O(N^2) 配对以零对象分配标量运算完成 KPI、筛选、分资产择优与排序，
+ * 仅对当前分页的 <= pageSize 行构造完整 FundingArbOpportunityRow，保证数值、排序与边界与全量构造 100% 等价。
+ */
+export function queryStateOpportunities(
+  snapshot: FundingArbMarketSnapshot,
+  query: FundingArbStateQuery,
+  options: FundingArbEconomicsOptions & {
+    now?: number;
+    lookupStability?: PairStabilityLookup;
+    lookupSettled?: PairSettledLookup;
+    lookupSettledStatus?: PairSettledStatusLookup;
+    watchlistMap?: ReadonlyMap<string, string>;
+    alreadyAged?: boolean;
+    hasLocalAsset?: (assetKey: string) => boolean;
+    hasSettledEntries?: boolean;
+    hasDepthEntries?: boolean;
+  },
+): StateOpportunitiesResult {
+  const evalNow = options.now ?? snapshot.capturedAt;
+  const agedSnapshot = options.alreadyAged ? snapshot : reageSnapshot(snapshot, evalNow);
+  const HOUR = 3_600_000;
+  const {
+    window, execMode, varTier, paybackBasis,
+    notional, holdingHours, slippageBps,
+    category, venue, stability: stabilityFilter, minGapAnnPct, maxPaybackDays, viewMode, sort,
+  } = query;
+  const holdMs = holdingHours * HOUR;
+  const searchUpper = query.search.trim().toUpperCase();
+  const minGapDec = minGapAnnPct !== null ? minGapAnnPct / 100 : null;
+  const hasSettled = Boolean(options.lookupSettled && options.hasSettledEntries !== false);
+  const hasDepth = Boolean(options.lookupDepth && options.hasDepthEntries !== false);
+  const watches = options.watchlistMap;
+
+  let multiVenueAssets = 0;
+  let totalCandidatePairs = 0;
+  let highStabilityPairs = 0;
+  let strongGapPairs = 0;
+  let bestPair: StateOpportunitiesResult['bestPair'] = null;
+  const selected: LightweightCandidate[] = [];
+
+  for (const [assetKey, legs] of agedSnapshot.byAsset) {
+    const n = legs.length;
+    if (n < 2) continue;
+    multiVenueAssets++;
+    totalCandidatePairs += (n * (n - 1)) / 2;
+
+    const hasLocal = Boolean(options.lookupStability && (options.hasLocalAsset ? options.hasLocalAsset(assetKey) : true));
+    const assetCategoryMatch = category === 'all' || legs[0]!.category === category;
+    const symBaseMatch = !searchUpper || legs[0]!.symbol.toUpperCase().includes(searchUpper);
+
+    // Per-leg O(n) precomputation (eliminates O(n^2) redundant cost/book/schedule work)
+    const legTotalBps = new Float64Array(n);
+    const legCostOk = new Uint8Array(n);
+    const legBid = new Float64Array(n);
+    const legAsk = new Float64Array(n);
+    const legMid = new Float64Array(n);
+    const legBookOk = new Uint8Array(n);
+    const legBookFresh60 = new Uint8Array(n);
+    const legOpen = new Uint8Array(n);
+    const legClosed = new Uint8Array(n);
+    const legHasId = new Uint8Array(n);
+    const legIsVar = new Uint8Array(n);
+    const legSchedOk = new Uint8Array(n);
+    const legSchedRate = new Float64Array(n);
+    const legHoldPay = new Float64Array(n);
+    const legSearchHit = searchUpper ? new Uint8Array(n) : null;
+
+    for (let k = 0; k < n; k++) {
+      const leg = legs[k]!;
+      const c = computeLegRoundTripCostBps(leg, execMode, varTier);
+      if (c.totalBps !== null) {
+        legCostOk[k] = 1;
+        legTotalBps[k] = c.totalBps;
+      }
+      const ba = selectLegBidAsk(leg, varTier);
+      const b = ba.bid, a = ba.ask;
+      if (b !== null && a !== null && b > 0 && a >= b && leg.bidAskAt !== null) {
+        legBookOk[k] = 1;
+        legBid[k] = b;
+        legAsk[k] = a;
+        legMid[k] = (b + a) / 2;
+      }
+      if (leg.bidAskAt !== null && Number.isFinite(leg.bidAskAt) && leg.bidAskAt > 0
+        && leg.bidAskAt <= evalNow + 5_000 && evalNow - leg.bidAskAt <= 60_000) {
+        legBookFresh60[k] = 1;
+      }
+      legOpen[k] = leg.marketStatus === 'open' ? 1 : 0;
+      legClosed[k] = leg.marketStatus === 'closed' ? 1 : 0;
+      legHasId[k] = leg.historyIdentity !== null ? 1 : 0;
+      legIsVar[k] = leg.venue === 'variational' ? 1 : 0;
+      if (legSearchHit) {
+        legSearchHit[k] = symBaseMatch || leg.contractSymbol.toUpperCase().includes(searchUpper) ? 1 : 0;
+      }
+
+      const iv = leg.intervalHours;
+      const nxt = leg.nextFundingAt;
+      if (iv !== null && Number.isFinite(iv) && iv > 0 && iv <= 168
+        && nxt !== null && Number.isFinite(nxt) && nxt > evalNow && nxt <= evalNow + iv * HOUR + 5_000
+        && Number.isFinite(leg.annualized) && (leg.rate === null || Number.isFinite(leg.rate))) {
+        const step = Math.round(iv * HOUR);
+        if (step > 0 && Number.isFinite(leg.fundingAt) && leg.fundingAt >= nxt - step) {
+          const first = nxt - evalNow;
+          legSchedOk[k] = 1;
+          legSchedRate[k] = leg.rate ?? (leg.annualized * iv) / 8760;
+          legHoldPay[k] = holdMs < first ? 0 : 1 + Math.floor((holdMs - first) / step);
+        }
+      }
+    }
+
+    let assetBest: LightweightCandidate | null = null;
+
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const legA = legs[i]!;
+        const legB = legs[j]!;
+        const li = legA.annualized <= legB.annualized ? i : j;
+        const si = li === i ? j : i;
+        const longLeg = legs[li]!;
+        const shortLeg = legs[si]!;
+
+        const netAnn = round6(shortLeg.annualized - longLeg.annualized);
+        const anyClosed = legClosed[li] === 1 || legClosed[si] === 1;
+        if (!anyClosed && netAnn >= 0.30) strongGapPairs++;
+
+        // Fast skip when asset has no local or settled history AND fails category/venue/search/minGap/stability filters
+        const localStability = hasLocal ? options.lookupStability!(assetKey, longLeg.venue, shortLeg.venue, window) : null;
+        const settled = hasSettled ? (options.lookupSettled!(longLeg, shortLeg, window) ?? null) : null;
+
+        let stability: FundingArbPairStability | null = null;
+        if (localStability || settled) {
+          const rawStab = settled?.stability?.sufficient
+            ? settled.stability
+            : localStability?.sufficient
+              ? localStability
+              : (settled?.stability ?? localStability);
+          stability = attachCurrentDirectionFlip(rawStab, netAnn);
+        }
+        const sampled = localStability?.sufficient ? localStability : null;
+        const historyMeanAnn = settled?.ann ?? sampled?.meanDiff ?? null;
+        const dirFlipped = stability?.directionFlipped ? 1 : 0;
+
+        if (stability?.grade === 'high' && !dirFlipped) highStabilityPairs++;
+
+        // Check query-independent KPI bestRow and query filters
+        const mayMatchFilter = assetCategoryMatch
+          && (venue === 'all' || longLeg.venue === venue || shortLeg.venue === venue)
+          && (!legSearchHit || legSearchHit[li] === 1 || legSearchHit[si] === 1)
+          && (minGapDec === null || netAnn >= minGapDec)
+          && (stabilityFilter === 'all'
+            || (stabilityFilter === 'high' && stability?.grade === 'high')
+            || (stabilityFilter === 'medium_plus' && (stability?.grade === 'high' || stability?.grade === 'medium'))
+            || (stabilityFilter === 'sufficient' && Boolean(stability?.sufficient)));
+
+        // If this pair cannot pass filter AND cannot be KPI bestRow (no history -> status is always 'observe'), skip economics completely!
+        const histAnn = settled?.ann ?? sampled?.meanDiff;
+        const cannotBeBestKpi = anyClosed || histAnn === undefined;
+        if (!mayMatchFilter && cannotBeBestKpi) continue;
+
+        // Cost
+        const costComplete = legCostOk[li] === 1 && legCostOk[si] === 1;
+        const roundTripBps = costComplete ? round2(legTotalBps[li]! + legTotalBps[si]!) : null;
+        let basisAnn: number | null = netAnn;
+        if (paybackBasis === 'hist' && settled !== null) basisAnn = settled.ann;
+        else if (paybackBasis === 'hist' && stability?.sufficient) basisAnn = stability.meanDiff;
+        let paybackDays: number | null = null;
+        if (costComplete && roundTripBps !== null && basisAnn !== null && basisAnn > 0) {
+          if (roundTripBps === 0) paybackDays = 0;
+          else {
+            const days = (roundTripBps / 10_000) / (basisAnn / 365);
+            paybackDays = Number.isFinite(days) && days >= 0 ? round2(days) : null;
+          }
+        }
+
+        // Open/close spread
+        const crossCurrency = longLeg.quoteCurrency !== shortLeg.quoteCurrency;
+        let openSpreadBps: number | null = null;
+        let closeSpreadBps: number | null = null;
+        if (legBookOk[li] === 1 && legBookOk[si] === 1
+          && Math.abs(longLeg.bidAskAt! - shortLeg.bidAskAt!) <= 5_000) {
+          const lMid = legMid[li]!;
+          const sMid = legMid[si]!;
+          const ratio = sMid / lMid;
+          if (Number.isFinite(ratio) && ratio >= FUNDING_ARB_MID_RATIO_MIN && ratio <= FUNDING_ARB_MID_RATIO_MAX) {
+            const midRef = (lMid + sMid) / 2;
+            const o = round2(((legBid[si]! - legAsk[li]!) / midRef) * 10_000);
+            const c = round2(((legBid[li]! - legAsk[si]!) / midRef) * 10_000);
+            if (Number.isFinite(o)) openSpreadBps = o;
+            if (Number.isFinite(c)) closeSpreadBps = c;
+          }
+        }
+
+        // Depth
+        let depthStatus: FundingArbEconomics['depthStatus'];
+        let depthSlipBps: number | null = null;
+        if (legIsVar[li] === 1 || legIsVar[si] === 1) {
+          depthStatus = 'unsupported';
+        } else if (!hasDepth) {
+          depthStatus = 'pending';
+        } else {
+          const d = inspectDepth(longLeg, shortLeg, notional, evalNow, options.lookupDepth);
+          depthStatus = d.depthStatus;
+          depthSlipBps = d.depthSlipBps;
+        }
+
+        // Economics core (exact match with computeFundingArbEconomics)
+        const costBps = roundTripBps === null ? null
+          : execMode === 'maker' ? 0 : roundTripBps + slippageBps + (depthSlipBps ?? 0);
+        const costUsd = costBps === null ? null : (costBps * notional) / 10_000;
+        const schedBothOk = legSchedOk[li] === 1 && legSchedOk[si] === 1;
+        let currentFundingUsd: number | null = null;
+        let historyFundingUsd: number | null = null;
+        if (schedBothOk) {
+          const lp = legHoldPay[li]!;
+          const sp = legHoldPay[si]!;
+          currentFundingUsd = (sp * legSchedRate[si]! - lp * legSchedRate[li]!) * notional;
+          const histObj = settled ? settled.stability : sampled;
+          const lHistAnn = settled?.longAnn ?? histObj?.meanLongAnn;
+          const sHistAnn = settled?.shortAnn ?? histObj?.meanShortAnn;
+          if (typeof lHistAnn === 'number' && Number.isFinite(lHistAnn)
+            && typeof sHistAnn === 'number' && Number.isFinite(sHistAnn)) {
+            const lHistRate = (lHistAnn * longLeg.intervalHours!) / 8760;
+            const sHistRate = (sHistAnn * shortLeg.intervalHours!) / 8760;
+            historyFundingUsd = (sp * sHistRate - lp * lHistRate) * notional;
+          }
+        }
+        const fundingUsd = currentFundingUsd === null || historyFundingUsd === null
+          ? currentFundingUsd : Math.min(currentFundingUsd, historyFundingUsd);
+        const netUsd = costUsd !== null && fundingUsd !== null ? fundingUsd - costUsd : null;
+
+        const identityVerified = legHasId[li] === 1 && legHasId[si] === 1 && longLeg.venue !== shortLeg.venue;
+        const screenable = legOpen[li] === 1 && legOpen[si] === 1
+          && identityVerified
+          && netAnn > 0 && !dirFlipped && !(histAnn !== undefined && histAnn <= 0)
+          && execMode !== 'maker'
+          && costComplete
+          && openSpreadBps !== null && closeSpreadBps !== null
+          && !crossCurrency
+          && (longLeg.quoteCurrency === 'USDT' || depthStatus === 'verified')
+          && legBookFresh60[li] === 1 && legBookFresh60[si] === 1
+          && schedBothOk
+          && depthStatus !== 'stale' && depthStatus !== 'insufficient' && depthStatus !== 'unsupported';
+
+        let statusObserve = !screenable || histAnn === undefined || (schedBothOk && historyFundingUsd === null);
+        if (!statusObserve && !settled && sampled?.shortSample) statusObserve = true;
+        if (!statusObserve && !settled && sampled) {
+          const lat = sampled.latestAt;
+          if (!(typeof lat === 'number' && Number.isFinite(lat) && lat > 0 && lat <= evalNow + 5_000 && evalNow - lat <= 30 * 60_000)) {
+            statusObserve = true;
+          }
+        }
+        const econStatus: FundingArbEconomics['status'] = statusObserve
+          ? 'observe' : depthStatus === 'verified' ? 'verified' : 'estimated';
+        const feasible = econStatus === 'verified' && netUsd !== null && netUsd > 0;
+
+        if (!anyClosed && econStatus !== 'observe' && (!bestPair || netAnn > bestPair.netAnn)) {
+          bestPair = { symbol: longLeg.symbol, longVenue: longLeg.venue, shortVenue: shortLeg.venue, netAnn };
+        }
+
+        if (!mayMatchFilter) continue;
+        if (maxPaybackDays !== null && (!costComplete || paybackDays === null || paybackDays > maxPaybackDays)) {
+          continue;
+        }
+
+        let oppRank: number;
+        if (feasible) oppRank = 5;
+        else if (econStatus === 'estimated' && (netUsd ?? 0) > 0) oppRank = 4;
+        else if (econStatus !== 'observe') oppRank = 3;
+        else if (screenable) oppRank = 2;
+        else if (anyClosed || !costComplete || openSpreadBps === null || dirFlipped
+          || (historyMeanAnn !== null && historyMeanAnn <= 0)
+          || depthStatus === 'stale' || depthStatus === 'insufficient') oppRank = 0;
+        else oppRank = 1;
+
+        const cand: LightweightCandidate = {
+          longLeg,
+          shortLeg,
+          venueCount: n,
+          oppRank,
+          netUsd: netUsd ?? -Infinity,
+          netAnn,
+          historyMeanAnn: historyMeanAnn ?? -Infinity,
+          paybackValid: costComplete && paybackDays !== null ? 1 : 0,
+          paybackDays: paybackDays ?? Infinity,
+          gradeRank: stabilityGradeRank(stability?.grade),
+          dirFlipped,
+          sameDirPct: stability?.sameDirPct ?? -1,
+          meanDiff: stability?.meanDiff ?? -Infinity,
+          openValid: openSpreadBps !== null ? 1 : 0,
+          openSpreadBps: openSpreadBps ?? -Infinity,
+        };
+
+        if (viewMode === 'bestPerAsset') {
+          if (!assetBest || ((assetBest.oppRank - cand.oppRank) || compareLightweight(cand, assetBest, sort)) < 0) {
+            assetBest = cand;
+          }
+        } else {
+          selected.push(cand);
+        }
+      }
+    }
+    if (viewMode === 'bestPerAsset' && assetBest) {
+      selected.push(assetBest);
+    }
+  }
+
+  selected.sort((a, b) => compareLightweight(a, b, sort));
+
+  const pageSize = Math.max(10, Math.min(200, Math.floor(query.pageSize)));
+  const totalFiltered = selected.length;
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+  const page = Math.max(1, Math.min(totalPages, Math.floor(query.page)));
+  const start = (page - 1) * pageSize;
+  const pageSlice = selected.slice(start, start + pageSize);
+
+  const rowOpts = {
+    ...query,
+    now: evalNow,
+    lookupDepth: options.lookupDepth,
+    lookupStability: options.lookupStability,
+    lookupSettled: options.lookupSettled,
+    lookupSettledStatus: options.lookupSettledStatus,
+    watchedId: null as string | null,
+  };
+  const rows = pageSlice.map(c => {
+    rowOpts.watchedId = watches?.size
+      ? (watches.get(`${c.longLeg.assetKey}\0${c.longLeg.venue}\0${c.shortLeg.venue}`) ?? null)
+      : null;
+    return buildOpportunityRow(c.longLeg, c.shortLeg, c.venueCount, rowOpts);
+  });
+
+  return {
+    multiVenueAssets,
+    totalCandidatePairs,
+    highStabilityPairs,
+    strongGapPairs,
+    bestPair,
+    totalFiltered,
+    totalPages,
+    rows,
+  };
 }
 
 export function filterAndPaginateOpportunities(

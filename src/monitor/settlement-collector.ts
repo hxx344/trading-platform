@@ -105,7 +105,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
   const jobs = new Set<Promise<void>>(), hostLast = new Map<string, number>(), turns = new Map<string, number>();
   const samples = new Map<string, Sample[]>(), pendingSince = new Map<string, number>();
   let priorities: ReadonlyMap<string, number> = new Map();
-  let running = false, timer: NodeJS.Timeout | undefined, serial = 0, ioRetry = 0;
+  let running = false, timer: NodeJS.Timeout | undefined, serial = 0, ioRetry = 0, archiveVer = 0;
   let restoring = false;
 
   function current(e: Entry) {
@@ -117,6 +117,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     entries.delete(e.key);
     restore.delete(e);
     full.delete(e);
+    archiveVer++;
   }
   function clear() {
     for (const e of entries.values()) remove(e);
@@ -138,6 +139,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       const e = newEntry(market, now);
       e.last = serial;
       entries.set(e.key, e);
+      archiveVer++;
       if (!e.loaded) {
         if (e.listedAt !== null) listings.set(e.identity, e.listedAt);
         restore.add(e);
@@ -178,6 +180,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     e.covered = !failed && !e.late && total?.status === 'ready';
     e.data = { ...data, records: records.filter(r => r.time >= to - 9 * DAY) };
     full.delete(e);
+    archiveVer++;
   }
   function month(e: Entry) {
     const s = e.state;
@@ -197,6 +200,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     e.broken = true;
     ioRetry = clock() + 5_000;
     restore.add(e);
+    archiveVer++;
   }
   function read(key: string, expanded = false): PerpetualFundingLeg | undefined {
     const e = entries.get(key);
@@ -261,6 +265,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
             if (e.listedAt === null && store.hasListing(e.identity)) {
               // 曾经有明确上市代次，目录暂缺日期时不能重新启用同名旧约的未知代次。
               e.ambiguous = true;
+              archiveVer++;
               continue;
             }
             const saved = store.load(e.identity, e.listedAt);
@@ -279,6 +284,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
           } catch {
             // 单条损坏不能阻塞其余目录的恢复。等下一次完整目录再核查。
             e.broken = true;
+            archiveVer++;
           }
           if (performance.now() - started >= 4) break;
         }
@@ -686,6 +692,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
   }
   return {
     catalog, clear, progress, collect, fundingArchive: read, fundingIssues, retryFunding,
+    version: () => archiveVer,
     fundingPriority(hints: ReadonlyMap<string, number>) { priorities = hints; },
     start() {
       if (running) return;

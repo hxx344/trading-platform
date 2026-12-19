@@ -12,7 +12,8 @@ import {
 } from '../core/http-guard.ts';
 import { canonicalBase } from '../vendor/asset-identity.mjs';
 import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
-import { resolveTakerFee } from '../vendor/perpetual-fees.ts';
+import { contractFeeMaxAgeMs, resolveTakerFee } from '../vendor/perpetual-fees.ts';
+import { isImmutableQuotesSnapshot } from '../monitor/perpetual.ts';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import type {
   ExternalFundingSourceKind,
@@ -100,6 +101,8 @@ export interface ExternalFundingQuote {
 export interface ExternalFundingSource {
   running(): boolean;
   quotes(): readonly ExternalFundingQuote[];
+  quotesVersion?(): number;
+  version?(): number;
 }
 
 export interface ExternalFundingSnapshot {
@@ -829,11 +832,55 @@ export function createExternalFundingCollector({
     } finally {
       if (inflightController === batch) inflightController = null;
       polling = false;
+      fallbackRevision++;
+      cachedFallback = null;
       if (!closedController.signal.aborted && active && !isMonitorRunning()) {
         const elapsed = Math.max(0, now() - lastPollAttemptAt);
         scheduleNextPoll(Math.max(1_000, EXTERNAL_POLL_MS - elapsed));
       }
     }
+  }
+
+  let fallbackRevision = 0;
+  let cachedMonitor: {
+    version: number | null;
+    quotesRef: readonly ExternalFundingQuote[] | null;
+    builtAt: number;
+    validUntil: number;
+    snapshot: ExternalFundingSnapshot;
+  } | null = null;
+  let cachedFallback: {
+    rev: number;
+    builtAt: number;
+    validUntil: number;
+    snapshot: ExternalFundingSnapshot;
+  } | null = null;
+
+  function computeMonitorValidUntil(quotes: readonly ExternalFundingQuote[], currentNow: number): number {
+    let validUntil = Infinity;
+    const bound = (edge: number) => { if (edge >= currentNow && edge < validUntil) validUntil = edge; };
+    for (const q of quotes) {
+      if (typeof q.fundingAt === 'number' && Number.isFinite(q.fundingAt)) {
+        if (q.fundingAt <= currentNow + MAX_FUTURE_SKEW_MS && currentNow - q.fundingAt <= EXTERNAL_FUNDING_STALE_MS) {
+          bound(q.fundingAt + EXTERNAL_FUNDING_STALE_MS);
+        } else if (q.fundingAt > currentNow + MAX_FUTURE_SKEW_MS) {
+          bound(q.fundingAt - MAX_FUTURE_SKEW_MS - 1);
+        }
+      }
+      if (typeof q.bidAskAt === 'number' && Number.isFinite(q.bidAskAt)) {
+        if (q.bidAskAt <= currentNow + MAX_FUTURE_SKEW_MS && currentNow - q.bidAskAt <= EXTERNAL_BOOK_STALE_MS) {
+          bound(q.bidAskAt + EXTERNAL_BOOK_STALE_MS);
+        } else if (q.bidAskAt > currentNow + MAX_FUTURE_SKEW_MS) {
+          bound(q.bidAskAt - MAX_FUTURE_SKEW_MS - 1);
+        }
+      }
+      if (typeof q.takerFeeAt === 'number' && Number.isFinite(q.takerFeeAt)) {
+        if (q.takerFeeAt <= currentNow + MAX_FUTURE_SKEW_MS && currentNow - q.takerFeeAt <= contractFeeMaxAgeMs) {
+          bound(q.takerFeeAt + contractFeeMaxAgeMs);
+        }
+      }
+    }
+    return validUntil;
   }
 
   function hasFreshFallbackData(currentNow: number): boolean {
@@ -881,13 +928,59 @@ export function createExternalFundingCollector({
       const currentNow = now();
       if (src?.running()) {
         stopFallback();
-        return indexMonitorQuotes(src.quotes(), currentNow);
+        const verFn = src.quotesVersion ?? src.version;
+        if (typeof verFn === 'function') {
+          const ver = verFn();
+          if (
+            cachedMonitor
+            && cachedMonitor.version === ver
+            && currentNow >= cachedMonitor.builtAt
+            && currentNow <= cachedMonitor.validUntil
+          ) {
+            return cachedMonitor.snapshot;
+          }
+          const quotes = src.quotes();
+          const snapshot = indexMonitorQuotes(quotes, currentNow);
+          const validUntil = computeMonitorValidUntil(quotes, currentNow);
+          cachedMonitor = { version: ver, quotesRef: quotes, builtAt: currentNow, validUntil, snapshot };
+          return snapshot;
+        }
+        const quotes = src.quotes();
+        if (
+          isImmutableQuotesSnapshot(quotes)
+          && cachedMonitor
+          && cachedMonitor.quotesRef === quotes
+          && currentNow >= cachedMonitor.builtAt
+          && currentNow <= cachedMonitor.validUntil
+        ) {
+          return cachedMonitor.snapshot;
+        }
+        const snapshot = indexMonitorQuotes(quotes, currentNow);
+        if (isImmutableQuotesSnapshot(quotes)) {
+          const validUntil = computeMonitorValidUntil(quotes, currentNow);
+          cachedMonitor = { version: null, quotesRef: quotes, builtAt: currentNow, validUntil, snapshot };
+        } else {
+          cachedMonitor = null;
+        }
+        return snapshot;
+      }
+      cachedMonitor = null;
+
+      if (
+        cachedFallback
+        && cachedFallback.rev === fallbackRevision
+        && currentNow >= cachedFallback.builtAt
+        && currentNow <= cachedFallback.validUntil
+      ) {
+        return cachedFallback.snapshot;
       }
 
       const freshMaps: Map<string, ExternalVenueFunding>[] = [];
       const venues: ExternalFundingVenueStatus[] = [];
       let updatedAt: number | null = null;
       let anyAttempted = active || lastPollAttemptAt > 0;
+      let fbValidUntil = Infinity;
+      const boundFb = (edge: number) => { if (edge >= currentNow && edge < fbValidUntil) fbValidUntil = edge; };
 
       for (const meta of EXTERNAL_VENUE_META) {
         const state = venueCache.get(meta.id as FallbackVenueId);
@@ -897,6 +990,11 @@ export function createExternalFundingCollector({
         }
         const fresh = isTimestampFresh(state.updatedAt, currentNow, EXTERNAL_FUNDING_STALE_MS);
         const bookFresh = isTimestampFresh(state.updatedAt, currentNow, EXTERNAL_BOOK_STALE_MS);
+        if (state.updatedAt !== null && Number.isFinite(state.updatedAt)) {
+          if (fresh) boundFb(state.updatedAt + EXTERNAL_FUNDING_STALE_MS);
+          else if (state.updatedAt > currentNow + MAX_FUTURE_SKEW_MS) boundFb(state.updatedAt - MAX_FUTURE_SKEW_MS - 1);
+          if (bookFresh) boundFb(state.updatedAt + EXTERNAL_BOOK_STALE_MS);
+        }
         if (fresh) {
           anyAttempted = true;
           if (bookFresh) {
@@ -937,10 +1035,12 @@ export function createExternalFundingCollector({
       }
 
       const sourceKind: ExternalFundingSourceKind = enableFallback && anyAttempted ? 'public_rest' : 'idle';
-      return {
+      const fallbackSnap: ExternalFundingSnapshot = {
         summary: { source: sourceKind, updatedAt, matchedSymbols: 0, venues },
         byKey: buildByKeyMap(freshMaps),
       };
+      cachedFallback = { rev: fallbackRevision, builtAt: currentNow, validUntil: fbValidUntil, snapshot: fallbackSnap };
+      return fallbackSnap;
     },
 
     close(): void {

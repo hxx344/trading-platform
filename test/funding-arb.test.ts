@@ -14,14 +14,20 @@ import {
   DEFAULT_FUNDING_ARB_QUERY,
   FUNDING_ARB_MAX_WATCHLIST,
   FUNDING_ARB_STEP_MS,
+  buildAllCandidatePairs,
   buildOpportunityRow,
   computeOpenCloseSpread,
   computePairStabilityFromArrays,
   evaluateBetterLegRecommendation,
   filterAndPaginateOpportunities,
   fundingArbBucketFloor,
+  queryStateOpportunities,
+  type FundingArbSortKey,
+  type FundingArbStateQuery,
   type FundingArbVenueLeg,
 } from '../src/funding-arb/types.ts';
+import { READ_VERSION, ReadViewCache } from '../src/read-view.ts';
+import { readViewReply } from '../src/read-view-server.ts';
 import { createPerpetualFundingHistoryService } from '../src/vendor/perpetual-funding-history-service.mjs';
 import { perpetualPriceIdentity } from '../src/vendor/perpetual-price-history.ts';
 import type { PerpetualFundingLeg } from '../src/vendor/perpetual-funding-history.ts';
@@ -1944,6 +1950,265 @@ test('funding-arb 告警失败限频日志过期清理，删除旧自选后长�
       clock += 11 * 60_000;
       await feed.sampleOnce();
       assert.equal(feed.alertsView().history.filter(h => h.delivered === 'failed').length, 2, '过期失败限频条目应被清理并在新窗口再次记入历史');
+    } finally {
+      feed.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('queryStateOpportunities 与 buildAllCandidatePairs + filterAndPaginateOpportunities 全维度逐字段等价', () => {
+  const now = 1_760_000_000_000;
+  const rawQuotes: FundingArbRawPerpetualQuote[] = [
+    // BTC: 4 个场所，正常、跨计价、高费差
+    makeQuote({ exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', fundingRate: -0.0003, bid: 60_000, ask: 60_010, mark: 60_005, fundingAt: now - 1_000, bidAskAt: now - 1_000, markAt: now - 1_000 }),
+    makeQuote({ exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', fundingRate: 0.0009, bid: 60_020, ask: 60_030, mark: 60_025, fundingAt: now - 1_000, bidAskAt: now - 1_000, markAt: now - 1_000 }),
+    makeQuote({ exchange: 'okx', symbol: 'BTC-USDT-SWAP', base: 'BTC', quoteCurrency: 'USDT', fundingRate: 0.0004, bid: 60_012, ask: 60_024, mark: 60_018, fundingAt: now - 1_000, bidAskAt: now - 1_000, markAt: now - 1_000 }),
+    makeQuote({ exchange: 'hyperliquid', symbol: 'BTC', base: 'BTC', quoteCurrency: 'USDC', fundingRate: 0.0012, fundingIntervalHours: 1, bid: 60_015, ask: 60_025, mark: 60_020, fundingAt: now - 1_000, bidAskAt: now - 1_000, markAt: now - 1_000 }),
+    // ETH: 3 个场所，含一个盘口陈旧
+    makeQuote({ exchange: 'binance', symbol: 'ETHUSDT', base: 'ETH', quoteCurrency: 'USDT', fundingRate: 0.0001, bid: 3_000, ask: 3_001, mark: 3_000.5, fundingAt: now - 1_000, bidAskAt: now - 1_000, markAt: now - 1_000 }),
+    makeQuote({ exchange: 'gate', symbol: 'ETH_USDT', base: 'ETH', quoteCurrency: 'USDT', fundingRate: 0.0007, bid: 3_003, ask: 3_004, mark: 3_003.5, fundingAt: now - 1_000, bidAskAt: now - 1_000, markAt: now - 1_000 }),
+    makeQuote({ exchange: 'bitget', symbol: 'ETHUSDT', base: 'ETH', quoteCurrency: 'USDT', fundingRate: -0.0005, bid: 2_999, ask: 3_002, mark: 3_000, fundingAt: now - 1_000, bidAskAt: now - 120_000, markAt: now - 1_000 }),
+    // SOL: 2 个场所
+    makeQuote({ exchange: 'aster', symbol: 'SOLUSDT', base: 'SOL', quoteCurrency: 'USDT', fundingRate: -0.0002, bid: 150, ask: 150.1, mark: 150.05, fundingAt: now - 1_000, bidAskAt: now - 1_000, markAt: now - 1_000 }),
+    makeQuote({ exchange: 'lighter', symbol: 'SOL', base: 'SOL', quoteCurrency: 'USDC', fundingRate: 0.0008, fundingIntervalHours: 1, bid: 150.2, ask: 150.3, mark: 150.25, fundingAt: now - 1_000, bidAskAt: now - 1_000, markAt: now - 1_000 }),
+    // 股票永续：NVDA（equity 分类）
+    makeQuote({ exchange: 'hyperliquid', symbol: 'NVDA', base: 'NVDA', quoteCurrency: 'USDC', assetClass: 'equity', fundingRate: 0.0003, fundingIntervalHours: 1, bid: 120, ask: 120.1, mark: 120.05, fundingAt: now - 1_000, bidAskAt: now - 1_000, markAt: now - 1_000 }),
+  ];
+  const varDetails: VarListingDetail[] = [
+    makeVarDetail({ symbol: 'BTC', ticker: 'BTC-PERP', category: 'crypto', fundingAnnualized: 1.5, fundingIntervalS: 28_800, markPrice: 60_022, quoteUpdatedAt: now - 1_000 }, {
+      quotes: {
+        updatedAt: now - 1_000,
+        base: { bid: '60018', ask: '60026', spreadBps: 1.33 },
+        size1k: { bid: '60016', ask: '60028', spreadBps: 2.0 },
+        size100k: { bid: '60005', ask: '60040', spreadBps: 5.83 },
+      },
+      marketStatus: 'open',
+    }),
+    makeVarDetail({ symbol: 'NVDA', ticker: 'NVDA-PERP', category: 'equity', fundingAnnualized: -0.6, fundingIntervalS: 28_800, markPrice: 120.0, quoteUpdatedAt: now - 1_000 }, {
+      quotes: {
+        updatedAt: now - 1_000,
+        base: { bid: '119.95', ask: '120.05', spreadBps: 8.33 },
+        size1k: { bid: '119.9', ask: '120.1', spreadBps: 16.66 },
+        size100k: { bid: '119.5', ask: '120.5', spreadBps: 83.33 },
+      },
+      marketStatus: 'closed',
+    }),
+  ];
+  const snapshot = buildFundingArbSnapshot({
+    now,
+    monitorRunning: true,
+    monitorQuotes: rawQuotes,
+    varDirectory: { fetchedAt: now - 1_000, rows: varDetails },
+  });
+  const watchlistMap = new Map<string, string>([['crypto:BTC\0binance\0bybit', 'w-1']]);
+  const makeSampledStab = (window: FundingArbStateQuery['window']) => {
+    const count = 24;
+    const ats = new Float64Array(count);
+    const l = new Float64Array(count);
+    const s = new Float64Array(count);
+    for (let k = 0; k < count; k++) {
+      ats[k] = now - (count - k) * 3_600_000;
+      l[k] = -0.25;
+      s[k] = 1.0;
+    }
+    return computePairStabilityFromArrays(ats, l, s, count, window, null);
+  };
+  const makeSettledStab = (window: FundingArbStateQuery['window']) => {
+    const count = 12;
+    const ats = new Float64Array(count);
+    const l = new Float64Array(count);
+    const s = new Float64Array(count);
+    for (let k = 0; k < count; k++) {
+      ats[k] = now - (count - k) * 2 * 3_600_000;
+      l[k] = 0.11;
+      s[k] = 0.73;
+    }
+    return computePairStabilityFromArrays(ats, l, s, count, window, null, {
+      source: 'settled',
+      stepHours: 2,
+      minSamples: 6,
+      spanHoursOverride: 24,
+    });
+  };
+  const lookupStability = (assetKey: string, longVenue: string, shortVenue: string, window: FundingArbStateQuery['window']) => {
+    if (assetKey === 'crypto:BTC' && longVenue === 'binance' && shortVenue === 'bybit') {
+      return makeSampledStab(window);
+    }
+    return null;
+  };
+  const lookupSettled = (long: FundingArbVenueLeg, short: FundingArbVenueLeg, window: FundingArbStateQuery['window']) => {
+    if (long.assetKey === 'crypto:ETH' && long.venue === 'binance' && short.venue === 'gate') {
+      return {
+        ann: 0.62,
+        longAnn: 0.11,
+        shortAnn: 0.73,
+        asOf: now - 60_000,
+        stability: makeSettledStab(window),
+      };
+    }
+    return null;
+  };
+  const lookupSettledStatus = (long: FundingArbVenueLeg, short: FundingArbVenueLeg) => {
+    if (long.assetKey === 'crypto:ETH' && long.venue === 'binance' && short.venue === 'gate') return 'ready' as const;
+    return 'pending' as const;
+  };
+  const lookupDepth = (long: FundingArbVenueLeg, short: FundingArbVenueLeg, notional: number) => {
+    if (long.assetKey === 'crypto:BTC' && long.venue === 'binance' && short.venue === 'bybit') {
+      return {
+        notional,
+        notionalCurrency: 'USDT' as const,
+        generatedAt: now - 1_000,
+        staleAfterMs: 10_000,
+        complete: true,
+        estimatedSpreadPct: 0.02,
+        entrySlippagePct: 0.03,
+        quantity: notional / 60_000,
+        reasons: [],
+        long: {
+          exchange: long.venue,
+          symbol: long.contractSymbol,
+          quoteCurrency: long.quoteCurrency,
+          sourceTime: now - 1_000,
+          receivedAt: now - 1_000,
+          transport: 'rest' as const,
+          source: 'book',
+          levels: 10,
+          complete: true,
+          filledQuantity: notional / 60_022,
+          filledNotional: notional,
+          vwap: 60_022,
+          capacityQuantity: 100_000 / 60_022,
+          capacityNotional: 100_000,
+        },
+        short: {
+          exchange: short.venue,
+          symbol: short.contractSymbol,
+          quoteCurrency: short.quoteCurrency,
+          sourceTime: now - 1_000,
+          receivedAt: now - 1_000,
+          transport: 'rest' as const,
+          source: 'book',
+          levels: 10,
+          complete: true,
+          filledQuantity: notional / 60_008,
+          filledNotional: notional,
+          vwap: 60_008,
+          capacityQuantity: 80_000 / 60_008,
+          capacityNotional: 80_000,
+        },
+      };
+    }
+    return null;
+  };
+
+  const sorts: FundingArbSortKey[] = ['netDesc', 'gapDesc', 'histGapDesc', 'paybackAsc', 'stabilityDesc', 'openSpreadDesc'];
+  const queries: Partial<FundingArbStateQuery>[] = [];
+  for (const sort of sorts) {
+    for (const viewMode of ['bestPerAsset', 'allPairs'] as const) {
+      queries.push({ sort, viewMode, execMode: 'taker', varTier: '1k', paybackBasis: 'hist', page: 1, pageSize: 3 });
+      queries.push({ sort, viewMode, execMode: 'maker', varTier: '100k', paybackBasis: 'current', page: 2, pageSize: 2 });
+    }
+  }
+  queries.push(
+    { category: 'equity', viewMode: 'allPairs', sort: 'netDesc' },
+    { venue: 'binance', stability: 'high', viewMode: 'allPairs', sort: 'stabilityDesc' },
+    { minGapAnnPct: 20, maxPaybackDays: 30, search: 'bt', viewMode: 'allPairs', sort: 'paybackAsc' },
+    { stability: 'medium_plus', viewMode: 'bestPerAsset', sort: 'histGapDesc' },
+    { stability: 'sufficient', viewMode: 'allPairs', sort: 'netDesc' },
+  );
+
+  for (const partial of queries) {
+    const query: FundingArbStateQuery = { ...DEFAULT_FUNDING_ARB_QUERY, ...partial };
+    const sharedOpts = {
+      ...query,
+      now,
+      lookupDepth,
+      lookupStability,
+      lookupSettled,
+      lookupSettledStatus,
+      watchlistMap,
+    };
+    const expectedAll = buildAllCandidatePairs(snapshot, sharedOpts);
+    const expectedFiltered = filterAndPaginateOpportunities(expectedAll.allPairs, query);
+    const expectedHigh = expectedAll.allPairs.filter(p => p.stability?.grade === 'high' && !p.stability.directionFlipped).length;
+    const expectedStrong = expectedAll.allPairs.filter(p => !p.anyClosed && p.netAnn >= 0.30).length;
+    const expectedOpen = expectedAll.allPairs.filter(p => !p.anyClosed && p.economics.status !== 'observe');
+    let expectedBest: { symbol: string; longVenue: string; shortVenue: string; netAnn: number } | null = null;
+    for (const p of expectedOpen) {
+      if (!expectedBest || p.netAnn > expectedBest.netAnn) {
+        expectedBest = { symbol: p.symbol, longVenue: p.longVenue, shortVenue: p.shortVenue, netAnn: p.netAnn };
+      }
+    }
+    const actual = queryStateOpportunities(snapshot, query, {
+      ...sharedOpts,
+      alreadyAged: true,
+      hasLocalAsset: ak => ak === 'crypto:BTC',
+      hasSettledEntries: true,
+      hasDepthEntries: true,
+    });
+    assert.deepEqual(actual.rows, expectedFiltered.rows, `rows 不一致: ${JSON.stringify(partial)}`);
+    assert.equal(actual.totalFiltered, expectedFiltered.totalFiltered, `totalFiltered 不一致: ${JSON.stringify(partial)}`);
+    assert.equal(actual.totalPages, expectedFiltered.totalPages, `totalPages 不一致: ${JSON.stringify(partial)}`);
+    assert.equal(actual.multiVenueAssets, expectedAll.multiVenueAssets);
+    assert.equal(actual.totalCandidatePairs, expectedAll.allPairs.length);
+    assert.equal(actual.highStabilityPairs, expectedHigh);
+    assert.equal(actual.strongGapPairs, expectedStrong);
+    assert.deepEqual(actual.bestPair, expectedBest);
+  }
+});
+
+test('funding-arb stateView 不可变缓存与 ReadViewCache 204 命中及变更/过期失效', async () => {
+  const dir = makeTempDir();
+  try {
+    let clock = 1_760_000_000_000;
+    let binanceRate = 0.0005;
+    let quotesVer = 1;
+    const feed = createFundingArbFeed({
+      dir,
+      now: () => clock,
+      perpetual: () => ({
+        running: () => true,
+        quotesVersion: () => quotesVer,
+        liveQuotes: () => [
+          makeQuote({ exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', fundingRate: binanceRate, fundingAt: 1_760_000_000_000 - 1_000, bidAskAt: 1_760_000_000_000 - 1_000, markAt: 1_760_000_000_000 - 1_000 }),
+          makeQuote({ exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', fundingRate: -0.0002, fundingAt: 1_760_000_000_000 - 1_000, bidAskAt: 1_760_000_000_000 - 1_000, markAt: 1_760_000_000_000 - 1_000 }),
+        ],
+      }),
+      log: () => {},
+    });
+    try {
+      await feed.sampleOnce();
+      const cache = new ReadViewCache();
+      const v1 = feed.stateView();
+      const r1 = readViewReply(cache, 'funding-arb', '1', v1);
+      assert.equal(r1.status, 200);
+      const ver1 = r1.headers[READ_VERSION]!;
+      assert.ok(ver1);
+
+      // 未变更且经过 6 秒（超过 5s viewSnapshot 周期但行情字段与时间戳完全未变）：复用不可变缓存并命中 204
+      clock += 6_000;
+      const v2 = feed.stateView();
+      assert.equal(v2, v1, '未变更读取应复用同一不可变缓存对象');
+      const r2 = readViewReply(cache, 'funding-arb', ver1, v2);
+      assert.equal(r2.status, 204, '未变更 stateView 须命中 HTTP 204');
+
+      // 行情变更后经过 5s 快照刷新立即失效
+      binanceRate = 0.0012;
+      quotesVer++;
+      clock += 5_000;
+      const v3 = feed.stateView();
+      assert.notEqual(v3, v1, '行情变更后必须重建视图');
+      const r3 = readViewReply(cache, 'funding-arb', ver1, v3);
+      assert.equal(r3.status, 200);
+      const ver3 = r3.headers[READ_VERSION]!;
+
+      // 写入自选立即失效
+      feed.saveWatchlist({ assetKey: 'crypto:BTC', longVenue: 'bybit', shortVenue: 'binance' });
+      const v4 = feed.stateView();
+      assert.notEqual(v4, v3);
+      assert.equal(readViewReply(cache, 'funding-arb', ver3, v4).status, 200);
     } finally {
       feed.close();
     }

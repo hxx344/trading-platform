@@ -3,6 +3,7 @@
 // 2) 常驻 WS /market_status 实时感知全市场开/休市状态；
 // 3) 按需 WS /prices 在页面查看期间订阅候选标的（最多 20 个 + BTC 哨兵）获取实时标记价与指数价。
 import { anySignal } from '../any-signal.mjs';
+import { markImmutableView } from '../read-view-server.ts';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import {
   VAR_STATS_V2_URL, normalizeSymbol, parseVarStatsWithQuotes,
@@ -196,7 +197,20 @@ export function createVarScreenerFeed({
   let lastPollAttemptAt = -Infinity;
   let settledPollBucketAt = -1;
   let directoryRevision = 0;
+  let viewRevision = 0;
+  let statusMapRevision = 0;
   let cachedDirectory: { rev: number; builtAt: number; validUntil: number; value: { fetchedAt: number; bases: string[]; rows: VarListingDetail[] } } | null = null;
+  let cachedDefaultCandidates: { snap: VarStatsSnapshot | null; statusRev: number; builtAt: number; validUntil: number; list: string[] } | null = null;
+  let cachedView: {
+    viewRev: number;
+    dirRev: number;
+    extRef: ReturnType<typeof extCollector.snapshot>;
+    histRev: number;
+    fundingMetaKey: string;
+    builtAt: number;
+    validUntil: number;
+    value: VarScreenerView;
+  } | null = null;
 
   function recordFundingBucket(at: number, fromFallback = false): void {
     if (stopped.signal.aborted || !snapshot) return;
@@ -295,6 +309,7 @@ export function createVarScreenerFeed({
     if (statusWs.state !== next) {
       statusWs.state = next;
       statusWs.since = now();
+      viewRevision++;
     }
   };
 
@@ -336,6 +351,7 @@ export function createVarScreenerFeed({
     current.addEventListener('message', event => {
       if (!mine()) return;
       statusWs.lastMessageAt = now();
+      viewRevision++;
       scheduleStatusSilence(id);
       if (typeof event.data !== 'string' || event.data.length > MAX_WS_FRAME_CHARS) return;
       let parsed: unknown;
@@ -351,6 +367,7 @@ export function createVarScreenerFeed({
       if (changed) {
         marketStatuses.clear();
         for (const [symbol, state] of map) marketStatuses.set(symbol, state);
+        statusMapRevision++;
         directoryRevision++;
       }
     });
@@ -369,6 +386,7 @@ export function createVarScreenerFeed({
     const wasOpen = statusWs.state === 'open';
     if (wasOpen && now() - statusOpenedAt >= STABLE_MS) statusAttempt = 0;
     statusWs.reconnects++;
+    viewRevision++;
     if (statusDownSince === null) {
       statusDownSince = now();
       log(`Var /market_status WS ${wasOpen ? '已断开' : '连接失败'}，自动重连`);
@@ -413,6 +431,7 @@ export function createVarScreenerFeed({
       pricesWs.state = next;
       pricesWs.since = now();
       directoryRevision++;
+      viewRevision++;
     }
   };
 
@@ -450,16 +469,42 @@ export function createVarScreenerFeed({
   function defaultCandidateSymbols(): string[] {
     if (!snapshot) return [];
     const currentNow = now();
+    if (
+      cachedDefaultCandidates
+      && cachedDefaultCandidates.snap === snapshot
+      && cachedDefaultCandidates.statusRev === statusMapRevision
+      && currentNow >= cachedDefaultCandidates.builtAt
+      && currentNow <= cachedDefaultCandidates.validUntil
+    ) {
+      return cachedDefaultCandidates.list;
+    }
     const candidates: { symbol: string; oi: number; spread: number }[] = [];
+    let validUntil = Infinity;
     for (const item of snapshot.listings) {
       const status = marketStatuses.get(item.symbol) ?? 'unknown';
       if (status === 'closed') continue;
       if (item.totalOiUsd === null || (item.spread1kBps === null && item.spreadBaseBps === null)) continue;
-      if (!isTimestampFresh(item.quoteUpdatedAt, currentNow, QUOTE_STALE_MS)) continue;
+      if (item.quoteUpdatedAt !== null) {
+        if (isTimestampFresh(item.quoteUpdatedAt, currentNow, QUOTE_STALE_MS)) {
+          const edge = item.quoteUpdatedAt + QUOTE_STALE_MS;
+          if (edge < validUntil) validUntil = edge;
+        } else {
+          if (item.quoteUpdatedAt > currentNow + MAX_FUTURE_SKEW_MS) {
+            const edge = item.quoteUpdatedAt - MAX_FUTURE_SKEW_MS - 1;
+            if (edge >= currentNow && edge < validUntil) validUntil = edge;
+          }
+          continue;
+        }
+      } else {
+        continue;
+      }
       const spread = item.spread1kBps ?? item.spreadBaseBps!;
       candidates.push({ symbol: item.symbol, oi: item.totalOiUsd, spread });
     }
-    if (candidates.length === 0) return [];
+    if (candidates.length === 0) {
+      cachedDefaultCandidates = { snap: snapshot, statusRev: statusMapRevision, builtAt: currentNow, validUntil, list: [] };
+      return [];
+    }
     const oiRank = buildLowPercentiles(candidates.map(c => ({ id: c.symbol, value: c.oi })));
     const spRank = buildLowPercentiles(candidates.map(c => ({ id: c.symbol, value: c.spread })));
     candidates.sort((a, b) => {
@@ -475,6 +520,7 @@ export function createVarScreenerFeed({
       out.push(c.symbol);
       if (out.length >= MAX_WATCH_SYMBOLS) break;
     }
+    cachedDefaultCandidates = { snap: snapshot, statusRev: statusMapRevision, builtAt: currentNow, validUntil, list: out };
     return out;
   }
 
@@ -498,8 +544,10 @@ export function createVarScreenerFeed({
       }
       targetList = targetList.filter(sym => listingBySymbol.has(sym));
     }
-    watchingSymbols = targetList.slice(0, MAX_WATCH_SYMBOLS);
-    directoryRevision++;
+    const nextWatching = targetList.slice(0, MAX_WATCH_SYMBOLS);
+    let stateChanged = nextWatching.length !== watchingSymbols.length
+      || nextWatching.some((sym, idx) => sym !== watchingSymbols[idx]);
+    watchingSymbols = nextWatching;
 
     const nextDesired = new Map<string, VarInstrumentSpec>();
     nextDesired.set(SENTINEL_KEY, SENTINEL_SPEC);
@@ -531,6 +579,7 @@ export function createVarScreenerFeed({
         entry.attemptIndex = 0;
         entry.confirmedKey = null;
         clearEntryQuote(entry);
+        stateChanged = true;
       }
       const spec = entry.confirmedKey
         ? entry.candidates.find(c => instrumentKeyOf(c) === entry.confirmedKey) ?? entry.candidates[entry.attemptIndex]
@@ -556,8 +605,15 @@ export function createVarScreenerFeed({
       }
     }
 
-    desiredSpecs.clear();
-    for (const [key, spec] of nextDesired) desiredSpecs.set(key, spec);
+    if (toUnsub.length > 0 || toSub.length > 0) {
+      stateChanged = true;
+      desiredSpecs.clear();
+      for (const [key, spec] of nextDesired) desiredSpecs.set(key, spec);
+    }
+    if (stateChanged) {
+      directoryRevision++;
+      viewRevision++;
+    }
 
     if (pricesWs.state === 'open' && pricesSocket) {
       const sendRemove = toUnsub.filter(spec => activeKeys.has(instrumentKeyOf(spec)));
@@ -581,6 +637,7 @@ export function createVarScreenerFeed({
     for (const entry of priceEntries.values()) clearEntryQuote(entry);
     pricesWs.lastTickAt = null;
     directoryRevision++;
+    viewRevision++;
   }
 
   function sleepPricesSocket(): void {
@@ -598,6 +655,7 @@ export function createVarScreenerFeed({
       try { sock.close(); } catch { /* ignore */ }
     }
     pricesWs.active = false;
+    viewRevision++;
     setPricesState('closed');
     extCollector.sleep();
   }
@@ -687,6 +745,7 @@ export function createVarScreenerFeed({
               entry.unsupportedUntil = now() + UNSUPPORTED_TTL_MS;
             }
             directoryRevision++;
+            viewRevision++;
           }
         }
         return;
@@ -723,6 +782,7 @@ export function createVarScreenerFeed({
       entry.receivedAt = now();
       pricesWs.lastTickAt = entry.receivedAt;
       directoryRevision++;
+      viewRevision++;
     });
     current.addEventListener('error', () => { /* close follows */ });
     current.addEventListener('close', () => {
@@ -741,6 +801,7 @@ export function createVarScreenerFeed({
     const wasOpen = pricesWs.state === 'open';
     if (wasOpen && now() - pricesOpenedAt >= STABLE_MS) pricesAttempt = 0;
     pricesWs.reconnects++;
+    viewRevision++;
     setPricesState('retrying');
     const delay = Math.min(RETRY_MAX_MS, 2_000 * 2 ** pricesAttempt++) * (0.8 + 0.4 * random());
     cancel(pricesRetryTimer);
@@ -753,6 +814,7 @@ export function createVarScreenerFeed({
     extCollector.touch();
     if (!pricesWs.active) {
       pricesWs.active = true;
+      viewRevision++;
       pricesAttempt = 0;
       syncPriceSubscriptions();
       openPricesSocket();
@@ -793,11 +855,13 @@ export function createVarScreenerFeed({
         cooldown?.save(cooldownUntil);
         await response.body?.cancel().catch(() => {});
         restError = `Var 统计接口限流（429），${Math.ceil(waitMs / 1_000)} 秒后重试`;
+        viewRevision++;
         return;
       }
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
         restError = `Var 统计接口返回 ${response.status}`;
+        viewRevision++;
         return;
       }
       const raw = await readJsonResponse(response, { maxBytes: MAX_STATS_BYTES, signal });
@@ -813,6 +877,7 @@ export function createVarScreenerFeed({
       restAt = parsed.fetchedAt;
       restError = null;
       directoryRevision++;
+      viewRevision++;
       history.record(parsed.listings, parsed.fetchedAt);
       for (let i = 0; i < parsed.listings.length; i++) {
         const item = parsed.listings[i]!;
@@ -919,15 +984,39 @@ export function createVarScreenerFeed({
     view(options?: { touch?: boolean }): VarScreenerView {
       if (options?.touch !== false) touchViewer();
       const currentNow = now();
+      const ext = extCollector.snapshot();
+      const histRev = history.revision();
+      const fundingMeta = fundingStore.meta();
+      const fundingMetaKey = `${fundingMeta.persisted ? 1 : 0}|${fundingMeta.bucketCount}|${fundingMeta.pairCount}|${fundingMeta.oldestAt ?? ''}|${fundingMeta.latestAt ?? ''}|${fundingMeta.error ?? ''}`;
+      if (
+        cachedView
+        && cachedView.viewRev === viewRevision
+        && cachedView.dirRev === directoryRevision
+        && cachedView.extRef === ext
+        && cachedView.histRev === histRev
+        && cachedView.fundingMetaKey === fundingMetaKey
+        && currentNow >= cachedView.builtAt
+        && currentNow <= cachedView.validUntil
+      ) {
+        return cachedView.value;
+      }
+
       const watchedSet = new Set(watchingSymbols);
       const listings = snapshot?.listings ?? [];
-      const ext = extCollector.snapshot();
       const matchedExternalSet = new Set<string>();
       let openCount = 0;
       let closedCount = 0;
       for (const status of marketStatuses.values()) {
         if (status === 'open') openCount++;
         else if (status === 'closed') closedCount++;
+      }
+
+      let validUntil = history.validUntil(currentNow);
+      const bound = (edge: number) => { if (edge >= currentNow && edge < validUntil) validUntil = edge; };
+      const restStaleAfterMs = STATS_POLL_MS * 3;
+      if (restAt !== null) {
+        if (isTimestampFresh(restAt, currentNow, restStaleAfterMs)) bound(restAt + restStaleAfterMs);
+        else if (restAt > currentNow + MAX_FUTURE_SKEW_MS) bound(restAt - MAX_FUTURE_SKEW_MS - 1);
       }
 
       const items: VarScreenerItem[] = listings.map((listing, idx) => {
@@ -937,10 +1026,15 @@ export function createVarScreenerFeed({
         const extKey = listingExtKeys[idx] ?? null;
         const extFundingList = extKey ? (ext.byKey.get(extKey) ?? []) : [];
         if (extFundingList.length > 0) matchedExternalSet.add(listing.symbol);
+        const quoteFresh = isTimestampFresh(listing.quoteUpdatedAt, currentNow, QUOTE_STALE_MS);
+        if (listing.quoteUpdatedAt !== null) {
+          if (quoteFresh) bound(listing.quoteUpdatedAt + QUOTE_STALE_MS);
+          else if (listing.quoteUpdatedAt > currentNow + MAX_FUTURE_SKEW_MS) bound(listing.quoteUpdatedAt - MAX_FUTURE_SKEW_MS - 1);
+        }
         return {
           ...listing,
           marketStatus,
-          quoteStale: !isTimestampFresh(listing.quoteUpdatedAt, currentNow, QUOTE_STALE_MS),
+          quoteStale: !quoteFresh,
           oiMedian24h: stats.oiMedian24h,
           spreadBaseMedian24h: stats.spreadBaseMedian24h,
           spread1kMedian24h: stats.spread1kMedian24h,
@@ -958,12 +1052,22 @@ export function createVarScreenerFeed({
       for (const sym of watchingSymbols) {
         const entry = priceEntries.get(sym);
         if (!entry) continue;
-        if (entry.unsupportedUntil > currentNow) unsupportedCount++;
-        else if (streamOpen && isEntryLivePriceFresh(entry, currentNow)) confirmedCount++;
+        if (entry.unsupportedUntil > currentNow) {
+          unsupportedCount++;
+          bound(entry.unsupportedUntil - 1);
+        } else if (streamOpen && isEntryLivePriceFresh(entry, currentNow)) {
+          confirmedCount++;
+          const exp = livePriceExpiresAt(entry);
+          if (exp !== null) bound(exp);
+        }
+      }
+      const sentinelEntry = priceEntries.get(SENTINEL_SYMBOL);
+      if (sentinelEntry && streamOpen && isEntryLivePriceFresh(sentinelEntry, currentNow)) {
+        const exp = livePriceExpiresAt(sentinelEntry);
+        if (exp !== null) bound(exp);
       }
 
-      const restStaleAfterMs = STATS_POLL_MS * 3;
-      return {
+      const value = markImmutableView<VarScreenerView>({
         rest: {
           at: restAt,
           error: restError,
@@ -991,14 +1095,25 @@ export function createVarScreenerFeed({
           limit: MAX_WATCH_SYMBOLS,
         },
         history: history.summary(currentNow),
-        fundingHistory: fundingStore.meta(),
+        fundingHistory: fundingMeta,
         externalFunding: {
           ...ext.summary,
           matchedSymbols: matchedExternalSet.size,
         },
         platform: snapshot?.platform ?? EMPTY_PLATFORM,
         items,
+      });
+      cachedView = {
+        viewRev: viewRevision,
+        dirRev: directoryRevision,
+        extRef: ext,
+        histRev,
+        fundingMetaKey,
+        builtAt: currentNow,
+        validUntil,
+        value,
       };
+      return value;
     },
 
     setWatch(symbols: readonly string[]): { watching: string[]; limit: number } {

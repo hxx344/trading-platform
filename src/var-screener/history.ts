@@ -194,6 +194,42 @@ export class VarScreenerHistory {
   private readonly byTicker = new Map<string, Series>();
   private snapshots = 0;
   private earliestAt: number | null = null;
+  private version = 0;
+
+  revision(): number {
+    return this.version;
+  }
+
+  /** 返回当前滚动统计与 summary.windowHours 保持不变的最晚时间戳（含）。 */
+  validUntil(now: number): number {
+    let until = Infinity;
+    const cutoff = now - HISTORY_WINDOW_MS;
+    for (const series of this.byTicker.values()) {
+      if (series.len === 0) continue;
+      const cached = series.cached;
+      const maxCutoff = cached && cutoff > cached.minCutoffExclusive && cutoff <= cached.maxCutoffInclusive
+        ? cached.maxCutoffInclusive
+        : (() => {
+            const idx = firstIndexAtOrAfter(series, cutoff);
+            return idx < series.len ? series.times[ringAt(series, idx)]! : Infinity;
+          })();
+      if (Number.isFinite(maxCutoff)) {
+        const edge = maxCutoff + HISTORY_WINDOW_MS;
+        if (edge >= now && edge < until) until = edge;
+      }
+    }
+    const oldestAt = this.earliestAt;
+    if (oldestAt !== null && this.snapshots > 0 && now >= oldestAt) {
+      const spanHours = (now - oldestAt) / 3_600_000;
+      if (spanHours < 24) {
+        const curTenths = Math.round(spanHours * 10);
+        // Math.round(x * 10) transitions at (curTenths + 0.5) / 10 hours.
+        const nextEdge = Math.floor(oldestAt + ((curTenths + 0.5) * 360_000)) - 1;
+        if (nextEdge >= now && nextEdge < until) until = nextEdge;
+      }
+    }
+    return until;
+  }
 
   record(listings: readonly VarStatsListing[], at: number): void {
     const cutoff = at - HISTORY_WINDOW_MS;
@@ -231,6 +267,7 @@ export class VarScreenerHistory {
       if (minTime === null || first < minTime) minTime = first;
     }
     this.earliestAt = minTime ?? at;
+    this.version++;
   }
 
   statsOf(ticker: string, now: number): VarScreenerHistoryStats {

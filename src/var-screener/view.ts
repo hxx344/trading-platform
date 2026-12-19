@@ -1,3 +1,4 @@
+import { markImmutableView } from '../read-view-server.ts';
 import {
   filterAndRankVarScreener,
   type PairPayback,
@@ -251,18 +252,29 @@ function serializeScreenRow(row: VarScreenerRow, includeVenues: boolean): VarScr
   return out;
 }
 
+const screenViewCache = new WeakMap<VarScreenerView, Map<string, { stats: VarScreenerFundingStatsView | null; value: VarScreenerScreenView }>>();
+
 export function buildVarScreenerScreenView(
   view: VarScreenerView,
   fundingStats: VarScreenerFundingStatsView | null,
   filters: VarScreenerFilters,
   { limit = 30, offset = 0, includeVenues = false, now = Date.now() }: { limit?: number; offset?: number; includeVenues?: boolean; now?: number } = {},
 ): VarScreenerScreenView {
+  const canCache = view.rest.at !== null;
+  let cacheBucket: Map<string, { stats: VarScreenerFundingStatsView | null; value: VarScreenerScreenView }> | undefined;
+  let cacheKey = '';
+  if (canCache) {
+    cacheBucket = screenViewCache.get(view);
+    cacheKey = `${limit}|${offset}|${includeVenues ? 1 : 0}|${JSON.stringify(filters)}`;
+    const hit = cacheBucket?.get(cacheKey);
+    if (hit && hit.stats === fundingStats) return hit.value;
+  }
   const result = filterAndRankVarScreener(view, filters, now, fundingStats);
   const start = Math.max(0, offset);
   const count = Math.max(0, limit);
   const slice = count === 0 ? [] : result.rows.slice(start, start + count);
   const fastest = result.fastestPayback ? serializePayback(result.fastestPayback.payback) : null;
-  return {
+  const built = markImmutableView<VarScreenerScreenView>({
     rest: view.rest,
     marketStatusWs: view.marketStatusWs,
     pricesWs: view.pricesWs,
@@ -293,5 +305,14 @@ export function buildVarScreenerScreenView(
       hasMore: start + slice.length < result.rows.length,
     },
     rows: slice.map(row => serializeScreenRow(row, includeVenues)),
-  };
+  });
+  if (canCache) {
+    if (!cacheBucket) {
+      cacheBucket = new Map();
+      screenViewCache.set(view, cacheBucket);
+    }
+    if (cacheBucket.size >= 32) cacheBucket.clear();
+    cacheBucket.set(cacheKey, { stats: fundingStats, value: built });
+  }
+  return built;
 }

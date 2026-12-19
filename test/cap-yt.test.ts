@@ -32,6 +32,8 @@ import { createCapYtClients, type CapPerpetualQuoteInput, type CapYtClients } fr
 import { capYtHttp } from '../src/cap-yt/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens, READ_SCOPES, readTokenAllows } from '../src/read-token.ts';
+import { READ_VERSION, ReadViewCache } from '../src/read-view.ts';
+import { readViewReply } from '../src/read-view-server.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { bindAccounts, createHarness } from './harness.ts';
@@ -1967,6 +1969,55 @@ test('cap-yt 循环：pause(ms, signal) 接收中止信号，页面唤醒或停�
       stopped = true;
       feed.shutdown();
       await loopPromise;
+    } finally {
+      feed.close();
+      store.close();
+    }
+  });
+});
+
+test('cap-yt 非外推状态下复用不可变缓存命中 204，写入或陈旧边界立即失效', async () => {
+  await withTempDir('tp-cap-yt-204-', async dir => {
+    // 活动已到期后不再逐秒外推 accruedCap，连续未变更读取应稳定复用不可变缓存并命中 204
+    let clock = CAP_YT_CAMPAIGN.maturityMs + 60_000;
+    const store = createCapYtStore({ dir, log: () => {} });
+    const stubClients: CapYtClients = {
+      fetchOnchainYt: async () => ({ endpointLabel: 'mock-rpc', totalSupply: 18_000_000, balances: new Map(), blockNumber: 100, blockTimestamp: clock, morphoCore: null }),
+      fetchCapCampaign: async () => ({ asOf: new Date(clock - 1_000).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 15_000_000, holders: 100, cumulativeCapAllocated: 15_000_000 }),
+      fetchCapAccount: async () => ({ asOf: new Date(clock - 1_000).toISOString(), ytBalance: 0, ytTotal: 15_000_000, allocatedShare: 0, cumulativeCapAllocated: 0 }),
+      fetchCapTimeseries: async () => [],
+      fetchPendleMarket: async () => ({ ytPriceUsd: 0.01, ptPriceUsd: 0.99, syPriceUsd: 1, impliedApy: 0.02, underlyingApy: 0.01, liquidityUsd: 1e6, volume24hUsd: 1e5, totalTvlUsd: 2e6 }),
+      fetchCapPriceAndFunding: async () => ({ capPriceUsd: 0.055, capPriceSource: 'Gate', capPriceAt: clock, funding: [], errors: [] }),
+      fetchMorphoMarkets: async () => ({ ok: true, discoveryComplete: true, markets: [], detail: 'ok', error: null }),
+    };
+    const feed = createCapYtFeed({ store, clients: stubClients, now: () => clock, log: () => {} });
+    try {
+      await feed.refreshNow();
+      const cache = new ReadViewCache();
+      const v1 = feed.view();
+      const r1 = readViewReply(cache, 'cap-yt', '1', v1);
+      assert.equal(r1.status, 200);
+      const ver1 = r1.headers[READ_VERSION]!;
+
+      clock += 5_000;
+      const v2 = feed.view();
+      assert.equal(v2, v1, '未变更且未跨时效边界时应复用不可变缓存对象');
+      assert.equal(readViewReply(cache, 'cap-yt', ver1, v2).status, 204);
+
+      // 修改成本配置立即失效
+      feed.saveCostBasis('w-test', 1234);
+      const v3 = feed.view();
+      assert.notEqual(v3, v1);
+      const r3 = readViewReply(cache, 'cap-yt', ver1, v3);
+      assert.equal(r3.status, 200);
+      const ver3 = r3.headers[READ_VERSION]!;
+
+      // 跨越陈旧边界后自动失效并更新 stale 标志
+      clock += CAP_YT_STALE_AFTER_MS + 10_000;
+      const v4 = feed.view();
+      assert.notEqual(v4, v3);
+      assert.equal(v4.stale, true);
+      assert.equal(readViewReply(cache, 'cap-yt', ver3, v4).status, 200);
     } finally {
       feed.close();
       store.close();

@@ -540,7 +540,7 @@ export function createSettledHistory(
       // 固定场所序后再做最少配对，保证同一批合约配对键稳定，C(n, 2) 方向组合在本地复用这些腿。
       for (const group of groups.values()) {
         if (group.length < 2) continue;
-        group.sort((x, y) => (VENUE_ORDER_MAP.get(x.leg.venue) ?? 99) - (VENUE_ORDER_MAP.get(y.leg.venue) ?? 99) || x.key.localeCompare(y.key));
+        group.sort((x, y) => (VENUE_ORDER_MAP.get(x.leg.venue) ?? 99) - (VENUE_ORDER_MAP.get(y.leg.venue) ?? 99) || (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
         for (let i = 0; i < group.length; i += 2) {
           const a = group[i]!, b = group[i + 1] ?? group[0]!;
           const key = a.key + '\0' + b.key;
@@ -555,6 +555,9 @@ export function createSettledHistory(
       }
     }
     entries = current;
+    let nextDataCount = 0;
+    for (const entry of entries.values()) if (entry.data !== undefined) nextDataCount++;
+    entriesWithData = nextDataCount;
     highYield = ranked.sort((a, b) => b.score - a.score).slice(0, MAX_TRACKED_LEGS).map(item => item.key);
     jobs = work;
     scheduledEntries = nextScheduled;
@@ -634,20 +637,63 @@ export function createSettledHistory(
     return result;
   }
 
+  let dataRev = 0;
+  let entriesWithData = 0;
+  const setEntryData = (entry: Entry, next: PerpetualFundingLeg | undefined) => {
+    const had = entry.data !== undefined;
+    const has = next !== undefined;
+    if (had !== has) entriesWithData += has ? 1 : -1;
+    entry.data = next;
+    dataRev++;
+  };
+
+  function hasAnyData(): boolean {
+    const perp = source();
+    if (stop.aborted || !perp?.running()) return false;
+    return Boolean(perp.fundingArchive) || entriesWithData > 0;
+  }
+
+  function earliestExpiryAt(ts: number): number {
+    const perp = source();
+    if (stop.aborted || !perp?.running()) return Infinity;
+    if (!perp.fundingArchive && entriesWithData <= 0) return Infinity;
+    let until = Infinity;
+    const bound = (edge: number) => { if (edge >= ts && edge < until) until = edge; };
+    for (const entry of entries.values()) {
+      const data = readData(perp, entry);
+      if (!data?.coverage) continue;
+      if (data.coverage.to > ts + 5_000) {
+        bound(data.coverage.to - 5_001);
+        continue;
+      }
+      const freshLimit = data.freshUntil ?? (data.coverage.to + PERPETUAL_FUNDING_REFRESH_MS);
+      if (freshLimit >= ts) bound(freshLimit);
+    }
+    return until;
+  }
+
   function lookup(ts: number): PairSettledLookup {
     const perp = source();
     if (stop.aborted || !perp?.running()) return () => null;
-    // 一轮排序只查每腿一次。全窗口只在展示行、详情和复盘中按需读取。
+    if (!perp.fundingArchive && entriesWithData <= 0) return () => null;
+    // 一轮排序按 leg 对象引用只查每腿一次，避免 C(n,2) 重复拼接 key 与校验 sameLeg。
     const seen = new Map<Entry, PerpetualFundingLeg | undefined>();
+    const legData = new Map<FundingArbVenueLeg, PerpetualFundingLeg | undefined>();
     const read = (entry: Entry) => {
       if (!seen.has(entry)) seen.set(entry, readData(perp, entry));
       return seen.get(entry);
     };
+    const readLeg = (leg: FundingArbVenueLeg): PerpetualFundingLeg | undefined => {
+      if (legData.has(leg)) return legData.get(leg);
+      const entry = entries.get(keyOf(leg));
+      const data = entry && sameLeg(entry.leg, leg) ? read(entry) : undefined;
+      legData.set(leg, data);
+      return data;
+    };
     return (long, short, window, through) => {
-      const a = entries.get(keyOf(long)), b = entries.get(keyOf(short));
-      if (!a || !b || !sameLeg(a.leg, long) || !sameLeg(b.leg, short)) return null;
+      const da = readLeg(long), db = readLeg(short);
+      if (!da || !db) return null;
       const hours = FUNDING_ARB_WINDOW_RULES[window].hours;
-      const da = read(a), db = read(b);
       const t = total(da, db, hours, ts, through);
       const ann = annualized(t);
       if (ann === null || t?.asOf == null) return null;
@@ -657,7 +703,7 @@ export function createSettledHistory(
       return {
         ann, longAnn, shortAnn,
         asOf: t.asOf,
-        stability: settledStability(da!, db!, hours, t.asOf),
+        stability: settledStability(da, db, hours, t.asOf),
       };
     };
   }
@@ -665,14 +711,27 @@ export function createSettledHistory(
   function status(ts: number): PairSettledStatusLookup {
     const perp = source();
     const running = !stop.aborted && Boolean(perp?.running());
+    const legEntry = new Map<FundingArbVenueLeg, Entry | null>();
+    const legData = new Map<Entry, PerpetualFundingLeg | undefined>();
+    const resolveEntry = (leg: FundingArbVenueLeg): Entry | null => {
+      if (legEntry.has(leg)) return legEntry.get(leg)!;
+      const e = entries.get(keyOf(leg));
+      const matched = e && sameLeg(e.leg, leg) ? e : null;
+      legEntry.set(leg, matched);
+      return matched;
+    };
+    const resolveData = (entry: Entry): PerpetualFundingLeg | undefined => {
+      if (!legData.has(entry)) legData.set(entry, readData(perp!, entry));
+      return legData.get(entry);
+    };
     return (long, short, window) => {
       if (!supported(long) || !supported(short) || long.historyIdentity === null || short.historyIdentity === null) {
         return 'unsupported';
       }
       if (!running || !perp) return 'unavailable';
-      const a = entries.get(keyOf(long)), b = entries.get(keyOf(short));
-      if (!a || !b || !sameLeg(a.leg, long) || !sameLeg(b.leg, short)) return 'unavailable';
-      const da = readData(perp, a), db = readData(perp, b);
+      const a = resolveEntry(long), b = resolveEntry(short);
+      if (!a || !b) return 'unavailable';
+      const da = resolveData(a), db = resolveData(b);
       if (!perp?.fundingHistory && (!da || !db)) return 'unavailable';
       if (da?.status === 'unsupported' || db?.status === 'unsupported') return 'unsupported';
       if (a.batchError || b.batchError || da?.status === 'error' || db?.status === 'error' || da?.error || db?.error) {
@@ -707,7 +766,7 @@ export function createSettledHistory(
         // 多对整批 400 进入逐对隔离时保留未过期的既有健康缓存，避免同批正常组合闪回 pending。
         const isBatch400 = (error as { status?: number })?.status === 400 && batch.length > 1;
         if (!isBatch400) {
-          for (const entry of requested) if (entry.serial === id) entry.data = undefined;
+          for (const entry of requested) if (entry.serial === id) setEntryData(entry, undefined);
         }
       }
       throw error;
@@ -719,7 +778,7 @@ export function createSettledHistory(
       const data = report.legs[entry.key];
       entry.directUntil = undefined;
       if (!data || !matches(entry.leg, data)) {
-        entry.data = undefined;
+        setEntryData(entry, undefined);
         continue;
       }
       const old = entry.data;
@@ -730,8 +789,9 @@ export function createSettledHistory(
       // 共享服务已将完整记录限制在 32 天内，9 天足够常规 7 天窗口和周期识别。
       const from = (data.coverage?.to ?? 0) - 9 * DAY;
       const snapshot = { ...data, records: data.records.map(r => ({ ...r })) };
-      entry.data = { ...snapshot, records: snapshot.records.filter(r => r.time >= from) };
-      fullRecords.set(entry.data, snapshot);
+      const trimmed = { ...snapshot, records: snapshot.records.filter(r => r.time >= from) };
+      setEntryData(entry, trimmed);
+      fullRecords.set(trimmed, snapshot);
     }
   }
 
@@ -906,11 +966,11 @@ export function createSettledHistory(
       if (stop.aborted || signal?.aborted || entry.serial !== id || entries.get(entry.key) !== entry) return;
       const unsupported = (error as { code?: string })?.code === 'UNSUPPORTED';
       entry.directUntil = ts + (unsupported ? PERPETUAL_FUNDING_REFRESH_MS : 60_000);
-      entry.data = {
+      setEntryData(entry, {
         key: entry.key, exchange: leg.venue, symbol: leg.contractSymbol, identity: leg.historyIdentity ?? entry.key,
         status: unsupported ? 'unsupported' : 'error', coverage: null, records: [], fetchedAt: null,
         error: unsupported ? '该合约暂不支持单腿已结算查询' : '单腿已结算历史读取失败，稍后重试',
-      };
+      });
       return;
     }
     const [older, newer] = result;
@@ -918,12 +978,12 @@ export function createSettledHistory(
     const records = [...older, ...newer].filter(r => r.time >= (leg.listedAt ?? 0)).sort((a, b) => a.time - b.time);
     entry.batchError = false;
     entry.directUntil = ts + PERPETUAL_FUNDING_REFRESH_MS;
-    entry.data = {
+    setEntryData(entry, {
       key: entry.key, exchange: leg.venue, symbol: leg.contractSymbol, identity: leg.historyIdentity ?? entry.key,
       listedAt: leg.listedAt, coverage: { from: Math.max(from, leg.listedAt ?? 0), to: ts }, records,
       schedule: settlementSchedule(records, leg.intervalHours, (leg.nextFundingAt ?? 0) > ts ? leg.nextFundingAt : null),
       status: 'ready', error: '', fetchedAt: ts, freshUntil: entry.directUntil,
-    };
+    });
   }
 
   async function detail(
@@ -988,6 +1048,9 @@ export function createSettledHistory(
 
   return {
     sync, poll, lookup, status, detail, records, trend,
+    revision: () => dataRev,
+    hasAnyData,
+    earliestExpiryAt,
     setPositions(keys: ReadonlySet<string> | undefined) { heldContracts = keys; },
     setTracking(targets: readonly { assetKey: string; longVenue: string; shortVenue: string }[]) {
       maturingLegs = new Set(targets.flatMap(t => [legTag(t.assetKey, t.longVenue), legTag(t.assetKey, t.shortVenue)]));

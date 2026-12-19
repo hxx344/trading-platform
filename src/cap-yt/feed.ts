@@ -4,6 +4,7 @@
 // - L206 使用 anySignal 组合停机信号与请求超时；
 // - 完整 42 位以太坊地址仅留存在服务端 pollOnce 局部变量中，绝不写入视图、缓存、SQLite 或错误文本。
 import { anySignal } from '../any-signal.mjs';
+import { markImmutableView } from '../read-view-server.ts';
 import { untilAborted } from '../until-aborted.ts';
 import type { AssetEvmWalletsResult } from '../asset/store.ts';
 import type { HubPositions } from '../asset/positions-types.ts';
@@ -217,7 +218,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       ...w,
       costUsd: costMap.get(w.walletId) ?? null,
     }));
-    return buildCapYtSnapshot({
+    return markImmutableView(buildCapYtSnapshot({
       now: snapshotAt,
       staleAfterMs,
       assetEnabled,
@@ -235,10 +236,62 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       alertsSummary: alerts.summary(),
       sources: collected.sources,
       storage: manualHedges === null ? { degraded: true, error: '读取手动对冲失败，等待本地库恢复' } : store.status(),
-    });
+    }));
+  }
+
+  function snapshotStaticValidUntil(at: number): number | null {
+    // 当活动外推生效（cap 源在线且在活动期内有有效发行量）时按 1s 粒度外推累计 $CAP，不冻结；
+    // 其余空闲/未采集/活动外时段，精确计算最早陈旧边界，使连续 GET 稳定命中 ReadViewCache 204。
+    const { cap } = collected.sources;
+    const { campaign } = collected;
+    const capFresh = cap.ok && cap.at !== null && at >= cap.at - 5_000 && at - cap.at <= staleAfterMs;
+    if (
+      capFresh
+      && campaign.ytTotal !== null
+      && campaign.ytTotal > 0
+      && at >= campaign.startMs
+      && at < campaign.maturityMs
+    ) {
+      return null;
+    }
+    let until = Infinity;
+    const bound = (edge: number) => { if (edge >= at && edge < until) until = edge; };
+    const priceMaxAge = Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS);
+    const sourceBounds: readonly [typeof collected.sources.cap, number][] = [
+      [collected.sources.cap, staleAfterMs],
+      [collected.sources.rpc, staleAfterMs],
+      [collected.sources.pendle, staleAfterMs],
+      [collected.sources.asset, staleAfterMs],
+      [collected.sources.price, priceMaxAge],
+      [collected.sources.funding, CAP_YT_FUNDING_MAX_AGE_MS],
+      [collected.sources.positions, Math.min(staleAfterMs, 59_999)],
+      [collected.sources.morpho, staleAfterMs],
+    ];
+    for (const [src, maxAge] of sourceBounds) {
+      if (src.ok && src.at !== null) {
+        if (at - src.at <= maxAge) bound(src.at + maxAge);
+        else if (src.at > at + 5_000) bound(src.at - 5_001);
+      }
+    }
+    for (const f of collected.funding) {
+      if (f.updatedAt !== null && at - f.updatedAt <= priceMaxAge) bound(f.updatedAt + priceMaxAge);
+      const rateAt = f.fundingAt === undefined ? f.updatedAt : f.fundingAt;
+      if (rateAt !== null && at - rateAt <= CAP_YT_FUNDING_MAX_AGE_MS) bound(rateAt + CAP_YT_FUNDING_MAX_AGE_MS);
+      if (f.openInterestAt != null && at - f.openInterestAt <= CAP_YT_OI_MAX_AGE_MS) bound(f.openInterestAt + CAP_YT_OI_MAX_AGE_MS);
+    }
+    return until;
   }
 
   let cachedSnapshot: CapYtSnapshotView = rebuildSnapshot(collected.collectedAt);
+  let cachedSnapshotEvalAt = collected.collectedAt;
+  let cachedSnapshotValidUntil: number | null = snapshotStaticValidUntil(collected.collectedAt);
+
+  function commitSnapshot(snapshotAt: number): CapYtSnapshotView {
+    cachedSnapshot = rebuildSnapshot(snapshotAt);
+    cachedSnapshotEvalAt = snapshotAt;
+    cachedSnapshotValidUntil = snapshotStaticValidUntil(snapshotAt);
+    return cachedSnapshot;
+  }
 
   function isActive(): boolean {
     return lastViewerAt > 0 && now() - lastViewerAt <= activeViewerTtlMs;
@@ -598,7 +651,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         morpho: nextMorphoHealth,
       },
     };
-    cachedSnapshot = rebuildSnapshot(finishedAt);
+    commitSnapshot(finishedAt);
 
     // 4. 同轮聚合评估飞书告警（Morpho 新池/放量、PT 大额买入、Pendle APY 阈值）
     alerts.beginPollBatch();
@@ -627,7 +680,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     } finally {
       alerts.flushPollBatch(cachedSnapshot, finishedAt);
     }
-    cachedSnapshot = rebuildSnapshot(finishedAt);
+    commitSnapshot(finishedAt);
 
     const rpcFresh = rpcRes.ok && !badBlock;
     const walletAccrualOk = walletsLoaded && capRes.ok && !cachedSnapshot.wallets.some(w => Boolean(w.error));
@@ -649,10 +702,17 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
 
   function liveSnapshot(): CapYtSnapshotView {
     const at = now();
-    if (at - cachedSnapshot.generatedAt >= CAP_YT_VIEW_REBUILD_MS) {
-      cachedSnapshot = rebuildSnapshot(at);
+    if (
+      cachedSnapshotValidUntil !== null
+      && at >= cachedSnapshotEvalAt
+      && at <= cachedSnapshotValidUntil
+    ) {
+      return cachedSnapshot;
     }
-    return cachedSnapshot;
+    if (cachedSnapshotValidUntil === null && at >= cachedSnapshot.generatedAt && at - cachedSnapshot.generatedAt < CAP_YT_VIEW_REBUILD_MS) {
+      return cachedSnapshot;
+    }
+    return commitSnapshot(at);
   }
 
   async function pollOnce(signal?: AbortSignal, pollOpts?: { forceMorpho?: boolean }): Promise<CapYtSnapshotView> {
@@ -765,27 +825,24 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     saveCostBasis(walletId, costUsd) {
       const at = now();
       store.saveCostBasis(walletId, costUsd, at);
-      cachedSnapshot = rebuildSnapshot(at);
-      return cachedSnapshot;
+      return commitSnapshot(at);
     },
     saveManualHedge(input) {
       const at = now();
       store.saveManualHedge(input, at);
-      cachedSnapshot = rebuildSnapshot(at);
-      return cachedSnapshot;
+      return commitSnapshot(at);
     },
     deleteManualHedge(id) {
       const at = now();
       store.deleteManualHedge(id);
-      cachedSnapshot = rebuildSnapshot(at);
-      return cachedSnapshot;
+      return commitSnapshot(at);
     },
     alertsView() {
       return alerts.view();
     },
     saveAlerts(body) {
       const next = alerts.save(body);
-      cachedSnapshot = rebuildSnapshot(now());
+      commitSnapshot(now());
       return next;
     },
     testAlert() {

@@ -7,7 +7,7 @@
 import { randomUUID } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import { FinalityProofPending, checkedBlockNumber, type FinalityBlockHeader } from '../chain-finality.ts';
-import { lower, type Hex } from '../mev/codec.ts';
+import { lower, quantity, type Hex } from '../mev/codec.ts';
 import type { RpcClient } from '../mev/rpc.ts';
 import { scaleBigInt } from './abi.ts';
 import {
@@ -80,7 +80,18 @@ const KYBER_DSLO_LOWER = lower(KYBER_DSLO_CONTRACTS.protocol);
 export const KYBER_FILL_SCAN_CURSOR_KEY = 'kyber_fill_scan_block';
 const KYBER_CANCEL_RESCANS_KEY = 'kyber_cancel_rescans';
 const cancelRescanProofKey = (orderHash: string) => `kyber_cancel_rescan_done:${orderHash}`;
+const fullRescanProofKey = (orderHash: string) => `kyber_full_rescan_done:${orderHash.toLowerCase()}`;
 type KyberCancelRescan = { orderHash: string; blockHash: string; nextBlock: number; endBlock: number; attention?: boolean };
+
+function parseFullRescanProof(raw: string | null): { endBlock: number; blockHash: string } | null {
+  if (!raw) return null;
+  const idx = raw.indexOf(':');
+  if (idx <= 0) return null;
+  const endBlock = Number(raw.slice(0, idx));
+  const blockHash = raw.slice(idx + 1).toLowerCase();
+  if (!Number.isSafeInteger(endBlock) || endBlock < 0 || !/^0x[0-9a-f]{64}$/.test(blockHash)) return null;
+  return { endBlock, blockHash };
+}
 
 function restoreCancelRescans(store: ApyxExecStore): KyberCancelRescan[] {
   try {
@@ -95,7 +106,7 @@ export const KYBER_MIN_TTL_SEC = 90;
 export const KYBER_MAX_CANCEL_BATCH = 8;
 export const KYBER_SCAN_REORG_OVERLAP_BLOCKS = 10;
 export const KYBER_SCAN_MAX_SPAN_BLOCKS = 2_000;
-export const KYBER_SCAN_CHUNK_BLOCKS = 100;
+export const KYBER_SCAN_CHUNK_BLOCKS = 50;
 export const KYBER_MAX_CONSECUTIVE_API_ERRORS = 3;
 export const KYBER_API_FREEZE_MS = 60_000;
 export const KYBER_MAX_EXPIRED_TAIL_ORDERS = 24;
@@ -393,6 +404,15 @@ export interface KyberEngineHost {
   hasPendingVaultKyberCancelFor?(order: ApyxKyberOrderRecord): boolean;
   triggerHalt(reason: string): Promise<void>;
   getCowActiveBuyUsdc(cfg: ApyxExecConfig, nowSec: number): number;
+  getCowActiveBuyGrossUsdc?(cfg: ApyxExecConfig, nowSec: number): number;
+  refreshWalletOnchainState?(signal: AbortSignal, force: boolean): Promise<{ onchain: ApyxOnchainWalletState; vault: ApyxOnchainVaultState | null } | null>;
+  getVaultSigningError?(vault: ApyxOnchainVaultState, wallet: ApyxOnchainWalletState, nowMs: number): string | null;
+  getBuyGasBlocker?(wallet: ApyxOnchainWalletState, minEthGas: number): string | null;
+  getBlockReason?(): string | null;
+  setBlockReason?(reason: string): void;
+  hasUnverifiedLiveBuyFills?(): boolean;
+  getLivePlacementGate?(params: { cfg: ApyxExecConfig; anchorCr: number; nowMs: number }): { ok: true; strcLivePrice: number; snap: ApyxSnapshotView } | { ok: false; haltReason?: string };
+  checkMarginPreflight?(cfg: ApyxExecConfig, nowSec: number, newTierUsdc: number, wallet: ApyxOnchainWalletState, signal: AbortSignal): Promise<{ ok: boolean; reason: string | null }>;
   isQuoteContextValid(): boolean;
   reserveOpenQuota?(input: {
     notionalUsd: number;
@@ -409,7 +429,7 @@ export class ApyxKyberChannel {
   private lastDustFreezeAlertAt = 0;
   private lastCancelFailAlertAt = 0;
 
-  private hasPendingCancel(host: KyberEngineHost, order: ApyxKyberOrderRecord): boolean {
+  hasPendingCancel(host: KyberEngineHost, order: ApyxKyberOrderRecord): boolean {
     if (host.hasPendingVaultKyberCancelFor) {
       return host.hasPendingVaultKyberCancelFor(order);
     }
@@ -479,13 +499,13 @@ export class ApyxKyberChannel {
     const isOrphanUndeliveredCancel = (o: ApyxKyberOrderRecord): boolean =>
       o.status === 'canceling' && o.cancelRequestedAt === null && !this.hasPendingCancel(host, o);
 
-    // 0) 若关闭 Kyber 通道，硬撤全部未过期 Kyber 活买单（含未送达孤儿 canceling 单）后返回
+    // 0) 若关闭 Kyber 通道，硬撤全部未过期 Kyber 活买单（含 unknown / 非本拍在途 prepared / 未送达孤儿 canceling 单，P1-D19）后返回
     if (!cfg.kyberEnabled || cfg.kyberSharePct <= 0) {
       const toDrop = activeOrders.filter(
         o => o.side === 'buy'
           && belongsToCurrentWallet(o)
           && nowSec < o.expiredAt
-          && (o.status === 'open' || o.status === 'partial' || isOrphanUndeliveredCancel(o)),
+          && (o.status === 'open' || o.status === 'partial' || o.status === 'unknown' || o.status === 'prepared' || isOrphanUndeliveredCancel(o)),
       );
       if (toDrop.length > 0) {
         await this.cancelOrderBatch(host, toDrop, 'Kyber 通道已关闭，自动撤销存量挂单', signal, { urgentGas: false });
@@ -493,15 +513,18 @@ export class ApyxKyberChannel {
       return;
     }
 
-    const vault = host.getOnchainVault();
-    const wallet = host.getOnchainWallet();
+    let vault = host.getOnchainVault();
+    let wallet = host.getOnchainWallet();
     const vaultAddr = host.getVaultAddress();
     const opAddr = host.getOperatorAddress();
     const vaultDomain = host.getVaultDomain();
 
     if (mode === 'live') {
       if (!vault || !wallet || !vaultAddr || !opAddr || !host.getOperatorPrivateKey() || !vaultDomain) return;
-      if (vault.vaultVersion !== 3 || !vault.kyberProtocolMatches || vault.paused !== false) {
+      if (vault.error || vault.vaultVersion !== 3 || !vault.kyberProtocolMatches || vault.paused !== false) {
+        return;
+      }
+      if (host.getVaultSigningError?.(vault, wallet, nowMs)) {
         return;
       }
     }
@@ -523,7 +546,7 @@ export class ApyxKyberChannel {
         toCancel.push(order);
         continue;
       }
-      if (order.status !== 'open' && order.status !== 'partial') continue;
+      if (order.status !== 'open' && order.status !== 'partial' && order.status !== 'unknown' && order.status !== 'prepared') continue;
       const tierList = order.baseAsset === 'apyUSD' ? cfg.apyUsdTiers : cfg.tiers;
       const assetEnabled = order.baseAsset === 'apyUSD'
         ? (cfg.apyUsdEnabled && (mode === 'observe' || Boolean(vault?.secondaryBaseMatches)))
@@ -587,7 +610,8 @@ export class ApyxKyberChannel {
       return;
     }
 
-    // 2) 检查 Kyber API 冻结或碎单熔断上限
+    // 2) 检查实盘全局门禁、Kyber API 冻结或碎单熔断上限（P0-3）
+    if (mode === 'live' && ((host.getBlockReason?.() ?? null) !== null || host.hasUnverifiedLiveBuyFills?.() === true)) return;
     if (this.isApiFrozen(nowMs)) return;
     const dustRecords = host.store.listKyberDust(ownerAddr);
     const dustUsdc = dustRecords.reduce((s, d) => s + scaleBigInt(BigInt(d.accumulatedUsdcRaw), APYX_DECIMALS.usdc, 4), 0);
@@ -630,6 +654,8 @@ export class ApyxKyberChannel {
     const activePositions = host.store.listActivePositions(mode);
     const heldUsdc = activePositions.reduce((s, p) => s + scaleBigInt(BigInt(p.entryUsdcRaw), APYX_DECIMALS.usdc, 4), 0);
     const cowBuyUsdc = host.getCowActiveBuyUsdc(cfg, nowSec);
+    // P2-45（L208/L089）：2x 毛敞口上限与钱包 USDC 余额校验须使用 CoW 实际活单毛额（而非折算有效额）
+    const cowBuyGrossUsdc = host.getCowActiveBuyGrossUsdc ? host.getCowActiveBuyGrossUsdc(cfg, nowSec) : cowBuyUsdc;
     let currentKyberOrders = host.store.listActiveKyberOrders(mode);
     let kyberCommitted = computeKyberCommittedUsdc(currentKyberOrders, dustRecords, nowSec, commitOpts);
     if (kyberCommitted.tailCapTripped) {
@@ -642,29 +668,30 @@ export class ApyxKyberChannel {
       : Math.max(KYBER_MIN_TTL_SEC, cfg.orderTtlSec);
 
     for (const group of assetsToSync) {
-      if (!host.isQuoteContextValid() || signal.aborted || this.isApiFrozen(host.now())) break;
+      if (!host.isQuoteContextValid() || signal.aborted || this.isApiFrozen(host.now())) return;
       const takerAsset = baseTokenAddressFor(group.baseAsset);
 
       for (let idx = 0; idx < group.tiers.length; idx++) {
-        if (!host.isQuoteContextValid() || signal.aborted || this.isApiFrozen(host.now())) break;
+        if (!host.isQuoteContextValid() || signal.aborted || this.isApiFrozen(host.now())) return;
         const tier = group.tiers[idx]!;
         if (!tier.enabled) continue;
         const { kyberUsdc } = splitTierAmounts(tier.amountUsdc, cfg);
         if (kyberUsdc < 50) continue;
 
+        const checkSec = Math.floor(host.now() / 1000);
         // 检查该 (baseAsset, tierIndex) 是否已有活跃挂单（仅当剩余寿命 <= refreshLeadSec 才允许临期接力）
         const sameSlot = currentKyberOrders.filter(
           o => o.side === 'buy'
             && o.baseAsset === group.baseAsset
             && o.tierIndex === idx
-            && nowSec < o.expiredAt
+            && checkSec < o.expiredAt
             && isTrackingKyberStatus(o.status)
             && (walletEqual(o.vaultAddress ?? o.owner, ownerAddr) || walletEqual(o.owner, ownerAddr)),
         );
         if (sameSlot.length >= 2) continue;
         if (sameSlot.length === 1) {
           const cur = sameSlot[0]!;
-          if (cur.status !== 'open' || cur.expiredAt - nowSec > cfg.refreshLeadSec) continue;
+          if (cur.status !== 'open' || cur.expiredAt - checkSec > cfg.refreshLeadSec) continue;
         }
 
         // 同槽位临期接力与到期尾巴共享 1.0x maxTotalUsdc 预算，同时严守 2.0x maxTotalUsdc 毛敞口硬顶
@@ -673,7 +700,7 @@ export class ApyxKyberChannel {
         const nextKyberEffective = Math.max(0, kyberCommitted.effectiveUsdc - prevSlotUsdc) + Math.max(prevSlotUsdc, kyberUsdc);
         const projectedTotal = heldUsdc + cowBuyUsdc + nextKyberEffective;
         if (projectedTotal > cfg.maxTotalUsdc + 1e-6) continue;
-        if (heldUsdc + cowBuyUsdc + kyberCommitted.liveGrossUsdc + kyberUsdc > cfg.maxTotalUsdc * 2 + 1e-6) continue;
+        if (heldUsdc + cowBuyGrossUsdc + kyberCommitted.liveGrossUsdc + kyberUsdc > cfg.maxTotalUsdc * 2 + 1e-6) continue;
 
         const rawLimit = group.refUsd * (1 - tier.discountPct / 100);
         const limitPriceUsd = mode === 'live' ? Math.floor(rawLimit * 1e8) / 1e8 : Math.round(rawLimit * 1e6) / 1e6;
@@ -683,12 +710,52 @@ export class ApyxKyberChannel {
         let makingAmountRaw = amounts.sellAmountRaw;
         let takingAmountRaw = amounts.buyAmountRaw;
         let effectiveLimitPrice = amounts.effectiveLimitPrice;
+        let tierVault = vault;
+        let tierWallet = wallet;
+        let tierMaxBuyPrice1e8 = group.maxBuyPrice1e8;
+        let stepStrcLivePrice = strcLivePrice;
+        let stepNowMs = host.now();
+        let stepNowSec = Math.floor(stepNowMs / 1000);
 
         if (mode === 'live') {
-          if (!vault || !wallet || !vaultAddr || !opAddr || !host.getOperatorPrivateKey() || !vaultDomain) break;
-          if (group.maxBuyPrice1e8 === null || group.maxBuyPrice1e8 <= 0n) continue;
-          if (!vaultBuyOrderSatisfiesGuard(makingAmountRaw, takingAmountRaw, group.maxBuyPrice1e8)) {
-            const minTake = (makingAmountRaw * 10n ** 20n + group.maxBuyPrice1e8 - 1n) / group.maxBuyPrice1e8;
+          // P0-3（L216/L100/L089）：每档签名前执行与 CoW 等价的实盘门禁（实时金库刷新、身份/区块/Gas、RPC/STRC/锚价、日亏与保证金预检）
+          if (host.refreshWalletOnchainState) {
+            const refreshed = await host.refreshWalletOnchainState(signal, true);
+            if (!refreshed || !refreshed.vault) return;
+            tierVault = refreshed.vault;
+            tierWallet = refreshed.onchain;
+            vault = tierVault;
+            wallet = tierWallet;
+          }
+          if (!host.isQuoteContextValid() || signal.aborted) return;
+          stepNowMs = host.now();
+          stepNowSec = Math.floor(stepNowMs / 1000);
+          if (!tierVault || !tierWallet || !vaultAddr || !opAddr || !host.getOperatorPrivateKey() || !vaultDomain) return;
+          if (tierVault.error || tierVault.vaultVersion !== 3 || !tierVault.kyberProtocolMatches || tierVault.paused !== false) return;
+          if (host.getVaultSigningError?.(tierVault, tierWallet, stepNowMs)) return;
+          const gasBlocker = host.getBuyGasBlocker?.(tierWallet, cfg.minEthGas) ?? null;
+          if (gasBlocker) {
+            host.setBlockReason?.(gasBlocker);
+            return;
+          }
+          if ((host.getBlockReason?.() ?? null) !== null || host.hasUnverifiedLiveBuyFills?.() === true) return;
+          if (host.getLivePlacementGate) {
+            const gate = host.getLivePlacementGate({ cfg, anchorCr, nowMs: stepNowMs });
+            if (!gate.ok) {
+              if (gate.haltReason) await host.triggerHalt(gate.haltReason);
+              return;
+            }
+            stepStrcLivePrice = gate.strcLivePrice;
+          }
+          if (group.baseAsset === 'apyUSD') {
+            if (!tierVault.secondaryBaseMatches || !tierVault.secondaryMaxBuyPriceRaw) continue;
+            tierMaxBuyPrice1e8 = BigInt(tierVault.secondaryMaxBuyPriceRaw);
+          } else {
+            tierMaxBuyPrice1e8 = tierVault.maxBuyPriceRaw ? BigInt(tierVault.maxBuyPriceRaw) : null;
+          }
+          if (tierMaxBuyPrice1e8 === null || tierMaxBuyPrice1e8 <= 0n) continue;
+          if (!vaultBuyOrderSatisfiesGuard(makingAmountRaw, takingAmountRaw, tierMaxBuyPrice1e8)) {
+            const minTake = (makingAmountRaw * 10n ** 20n + tierMaxBuyPrice1e8 - 1n) / tierMaxBuyPrice1e8;
             if (minTake > takingAmountRaw && minTake - takingAmountRaw <= (takingAmountRaw / 100_000n) + 1n) {
               takingAmountRaw = minTake;
               effectiveLimitPrice = (Number(makingAmountRaw) / 1e6) / (Number(takingAmountRaw) / 1e18);
@@ -696,15 +763,34 @@ export class ApyxKyberChannel {
               continue;
             }
           }
-          // 检查钱包余额（含 CoW 活单共同占用）与 Kyber DSLO 授权额度
-          const kyberAllowRaw = BigInt(wallet.kyberUsdcAllowanceRaw ?? '0');
-          const usdcBalRaw = BigInt(wallet.usdcBalanceRaw);
+          // 检查钱包余额（含 CoW 活单毛额共同占用）与 Kyber DSLO 授权额度
+          const kyberAllowRaw = BigInt(tierWallet.kyberUsdcAllowanceRaw ?? '0');
+          const usdcBalRaw = BigInt(tierWallet.usdcBalanceRaw);
           const kyberNeededRaw = BigInt(Math.round((kyberCommitted.liveGrossUsdc + kyberUsdc) * 1e6));
-          const combinedNeededRaw = BigInt(Math.round((cowBuyUsdc + kyberCommitted.liveGrossUsdc + kyberUsdc) * 1e6));
+          const combinedNeededRaw = BigInt(Math.round((cowBuyGrossUsdc + kyberCommitted.liveGrossUsdc + kyberUsdc) * 1e6));
           if (usdcBalRaw < combinedNeededRaw || kyberAllowRaw < kyberNeededRaw) continue;
 
+          if (host.checkMarginPreflight) {
+            const preflight = await host.checkMarginPreflight(cfg, stepNowSec, kyberUsdc, tierWallet, signal);
+            if (!host.isQuoteContextValid() || signal.aborted) return;
+            if (!preflight.ok) {
+              host.setBlockReason?.(preflight.reason ?? 'Binance 账户可用保证金不足以覆盖并发买单敞口，暂停挂 Kyber 买单');
+              return;
+            }
+            stepNowMs = host.now();
+            stepNowSec = Math.floor(stepNowMs / 1000);
+            if (host.getLivePlacementGate) {
+              const postGate = host.getLivePlacementGate({ cfg, anchorCr, nowMs: stepNowMs });
+              if (!postGate.ok) {
+                if (postGate.haltReason) await host.triggerHalt(postGate.haltReason);
+                return;
+              }
+              stepStrcLivePrice = postGate.strcLivePrice;
+            }
+          }
+
           // 检查 Binance 最小对冲门槛（支持 apyUSD vaultRate 缩放）
-          if (!strcRules || strcLivePrice === null) continue;
+          if (!strcRules || stepStrcLivePrice === null) continue;
           const hedgeCheck = host.hedger.checkTierHedgeable({
             baseAsset: group.baseAsset,
             apyVaultRate: group.vaultRate,
@@ -712,21 +798,19 @@ export class ApyxKyberChannel {
             limitPriceUsd: effectiveLimitPrice,
             anchorCr,
             hedgeRatio: effectiveHedgeRatio,
-            strcRefPrice: strcLivePrice.toFixed(4),
+            strcRefPrice: stepStrcLivePrice.toFixed(4),
             rules: strcRules,
           });
           if (!hedgeCheck.ok) continue;
         }
 
-        const stepNowMs = host.now();
-        const stepNowSec = Math.floor(stepNowMs / 1000);
         let validFrom = Math.max(0, stepNowSec - 30);
         let expiredAt = stepNowSec + ttlSec;
-        if (mode === 'live' && vault?.maxOrderDuration != null && wallet) {
-          const blockSec = Math.floor(wallet.blockTimestamp / 1000);
+        if (mode === 'live' && tierVault?.maxOrderDuration != null && tierWallet) {
+          const blockSec = Math.floor(tierWallet.blockTimestamp / 1000);
           validFrom = Math.max(0, blockSec - 30);
           // P1-5：链上 Vault v3 校验 expiry <= validFrom + maxOrderDuration，须联合 validFrom 约束上限
-          const maxAllowedExpiry = validFrom + vault.maxOrderDuration;
+          const maxAllowedExpiry = validFrom + tierVault.maxOrderDuration;
           if (expiredAt > maxAllowedExpiry) {
             if (maxAllowedExpiry - stepNowSec >= KYBER_MIN_TTL_SEC) {
               expiredAt = maxAllowedExpiry;
@@ -795,29 +879,30 @@ export class ApyxKyberChannel {
             expiredAt,
           }, reqSignal);
 
-          const protocolNonce = BigInt(vault!.protocolNonce ?? '0');
+          const protocolNonce = BigInt(tierVault!.protocolNonce ?? '0');
           const parsedPred = validateKyberOrderPolicy(signResp.order, {
             expectedMaker: vaultAddr!,
             expectedNonce: protocolNonce,
-            maxFeeUnits: vault!.maxProtocolFeeUnits ?? Number(KYBER_DSLO_DEFAULT_FEE_UNITS),
-            expectedFeeRecipient: vault!.protocolFeeRecipient ?? KYBER_DSLO_CONTRACTS.feeRecipient,
+            maxFeeUnits: tierVault!.maxProtocolFeeUnits ?? Number(KYBER_DSLO_DEFAULT_FEE_UNITS),
+            expectedFeeRecipient: tierVault!.protocolFeeRecipient ?? KYBER_DSLO_CONTRACTS.feeRecipient,
             nowSec: stepNowSec,
-            maxTtlSec: vault!.maxOrderDuration ?? Math.max(ttlSec, 300),
+            maxTtlSec: tierVault!.maxOrderDuration ?? Math.max(ttlSec, 300),
           });
-          if (vault!.maxOrderDuration != null && parsedPred.expiredAt > validFrom + vault!.maxOrderDuration) {
-            throw new Error(`Kyber 订单过期时间（${parsedPred.expiredAt}）超出金库窗口 validFrom(${validFrom}) + maxOrderDuration(${vault!.maxOrderDuration})`);
+          if (tierVault!.maxOrderDuration != null && parsedPred.expiredAt > validFrom + tierVault!.maxOrderDuration) {
+            throw new Error(`Kyber 订单过期时间（${parsedPred.expiredAt}）超出金库窗口 validFrom(${validFrom}) + maxOrderDuration(${tierVault!.maxOrderDuration})`);
           }
+          // P1-D20（L216/L208）：强校验 /sign-message 返回的 makingAmount 与请求量精确一致，拒绝缩水碎单与无限烧 Gas 硬撤循环
           if (
             lower(signResp.order.makerAsset) !== USDC_LOWER
             || lower(signResp.order.takerAsset) !== takerAsset
-            || signResp.order.makingAmount > makingAmountRaw
+            || signResp.order.makingAmount !== makingAmountRaw
             || signResp.order.takingAmount < takingAmountRaw
-            || !vaultBuyOrderSatisfiesGuard(signResp.order.makingAmount, signResp.order.takingAmount, group.maxBuyPrice1e8!)
+            || !vaultBuyOrderSatisfiesGuard(signResp.order.makingAmount, signResp.order.takingAmount, tierMaxBuyPrice1e8!)
           ) {
             throw new Error('Kyber 订单数量或价格超出本地与金库静态护栏上限');
           }
 
-          // L207：每次 await 后签名与广播前实时读取磁盘 Operator 私钥，严禁跨 await 缓存私钥引用
+          // L207：每次 await 后签名与广播前实时读取磁盘 Operator 私钥并复核门禁，严禁跨 await 缓存私钥引用
           const signingKey = host.getOperatorPrivateKey();
           const currentVaultAddr = host.getVaultAddress();
           const currentOpAddr = host.getOperatorAddress();
@@ -825,6 +910,7 @@ export class ApyxKyberChannel {
           if (
             !host.isQuoteContextValid()
             || signal.aborted
+            || (host.getBlockReason?.() ?? null) !== null
             || !signingKey
             || !currentVaultAddr
             || !currentOpAddr
@@ -834,7 +920,14 @@ export class ApyxKyberChannel {
           ) {
             return;
           }
-          const vaultEpoch = BigInt(vault!.orderEpoch!);
+          if (host.getLivePlacementGate) {
+            const signGate = host.getLivePlacementGate({ cfg, anchorCr, nowMs: host.now() });
+            if (!signGate.ok) {
+              if (signGate.haltReason) await host.triggerHalt(signGate.haltReason);
+              return;
+            }
+          }
+          const vaultEpoch = BigInt(tierVault!.orderEpoch!);
           const { orderHash, signature } = signVaultKyberOrder(signResp.order, {
             vaultAddress: currentVaultAddr,
             vaultEpoch,
@@ -899,7 +992,12 @@ export class ApyxKyberChannel {
             cancelRequestedAt: null,
             error: null,
           };
-          host.store.insertKyberOrder(prepared);
+          // P1-D17（L092/L212/L216）：检查 insertKyberOrder 返回值，拒绝以重复 orderHash 重发并覆写既有 unknown/canceling 活单
+          if (!host.store.insertKyberOrder(prepared)) {
+            host.log(`跳过重复 Kyber orderHash ${prepared.orderHash.slice(0, 12)}…（库中已存在，拒绝覆盖原单）`);
+            continue;
+          }
+          host.store.setMeta('kyber_channel_used', '1');
           insertedOrderHash = prepared.orderHash;
 
           const postSignal = anySignal([signal], 8_000);
@@ -971,12 +1069,13 @@ export class ApyxKyberChannel {
       strcRules: ApyxStrcRulesView | null;
       signal: AbortSignal;
     },
-  ): Promise<{ filledCount: number; dustCancelTriggered: boolean }> {
+  ): Promise<{ filledCount: number; dustCancelTriggered: boolean; liveBuyFills: Array<{ blockNumber: number; makingAmountRaw: bigint }> }> {
     const { cfg, effectiveHedgeRatio, strcLivePrice, strcRules, signal } = params;
     const nowMs = host.now();
     const nowSec = Math.floor(nowMs / 1000);
     let filledCount = 0;
     let dustCancelTriggered = false;
+    const liveBuyFills: Array<{ blockNumber: number; makingAmountRaw: bigint }> = [];
 
     // 会话模式只决定新挂单。历史观察单在本地过期，历史实盘风险在停止或观察期间也须按链上成交继续对账。
     for (const order of host.store.listActiveKyberOrders('observe')) {
@@ -986,31 +1085,40 @@ export class ApyxKyberChannel {
     }
     // 碎单在 2 确认时入桶，晋升终局后不会再经过入桶时的合仓判断：每拍对成员已全部终局的碎单桶重新判断合仓并对冲。
     await this.mergeFinalizedDustBuckets(host, { cfg, effectiveHedgeRatio, strcLivePrice, strcRules, signal });
-    if (signal.aborted) return { filledCount: 0, dustCancelTriggered: false };
+    if (signal.aborted) return { filledCount: 0, dustCancelTriggered: false, liveBuyFills };
 
     const activeOrders = host.store.listActiveKyberOrders('live');
     const attentionOrders = host.store.listLiveAttentionKyberOrders()
       .filter(order => isLiveKyberOrderInVault(order, host.getVaultAddress()) && !host.store.getMeta(kyberOrderConflictKey(order.orderHash)));
     const provisionalFills = host.store.listProvisionalKyberFillEvents();
     if (activeOrders.length === 0 && provisionalFills.length === 0 && attentionOrders.length === 0) {
-      return { filledCount: 0, dustCancelTriggered: false };
+      return { filledCount: 0, dustCancelTriggered: false, liveBuyFills };
     }
 
     const rpc = host.createRpc(signal);
-    if (!rpc) return { filledCount: 0, dustCancelTriggered: false };
+    if (!rpc) return { filledCount: 0, dustCancelTriggered: false, liveBuyFills };
 
     let latestBlock: ReturnType<typeof parseApyxBlockHeader>;
     let finalizedBlock: ReturnType<typeof parseApyxBlockHeader>;
     try {
-      const [latestRaw, finalizedRaw] = await Promise.all([
-        rpc.request('eth_getBlockByNumber', ['latest', false]),
-        rpc.request('eth_getBlockByNumber', ['finalized', false]),
+      // P2-43（L223）：同批原子读取 eth_chainId + latest + finalized 并强校验主网 chainId === 1n
+      const [chainReply, latestReply, finalizedReply] = await rpc.batch([
+        { method: 'eth_chainId', params: [] },
+        { method: 'eth_getBlockByNumber', params: ['latest', false] },
+        { method: 'eth_getBlockByNumber', params: ['finalized', false] },
       ]);
-      latestBlock = parseApyxBlockHeader(latestRaw);
-      finalizedBlock = parseApyxBlockHeader(finalizedRaw);
+      if (!chainReply?.ok || quantity(chainReply.result) !== ETH_MAINNET_CHAIN_ID) {
+        throw new Error('RPC 链编号非以太坊主网（1）');
+      }
+      if (!latestReply?.ok || !finalizedReply?.ok) {
+        throw (latestReply && !latestReply.ok ? latestReply.error : (!finalizedReply?.ok ? finalizedReply?.error : null))
+          ?? new Error('节点未返回 latest 或 finalized 区块头');
+      }
+      latestBlock = parseApyxBlockHeader(latestReply.result);
+      finalizedBlock = parseApyxBlockHeader(finalizedReply.result);
     } catch (err) {
       host.log(`Kyber 轮询读取区块头失败：${sanitizeExecError(err)}`);
-      return { filledCount: 0, dustCancelTriggered: false };
+      return { filledCount: 0, dustCancelTriggered: false, liveBuyFills };
     }
 
     // 1) 从最早未结订单起连续读取成交和撤单。旧版单一高度不能证明中断前已经完整扫过。
@@ -1018,7 +1126,7 @@ export class ApyxKyberChannel {
       || (latestBlock.number === finalizedBlock.number && latestBlock.hash !== finalizedBlock.hash)
       || (latestBlock.number === finalizedBlock.number + 1 && latestBlock.parentHash !== null && latestBlock.parentHash !== finalizedBlock.hash)) {
       host.log('Kyber latest 与 finalized 区块不一致，等待节点同步');
-      return { filledCount, dustCancelTriggered };
+      return { filledCount, dustCancelTriggered, liveBuyFills };
     }
     const trackedByHash = new Map([...activeOrders, ...attentionOrders].map(order => [order.orderHash.toLowerCase(), order]));
     for (const fill of provisionalFills) {
@@ -1062,10 +1170,17 @@ export class ApyxKyberChannel {
     const rescanOrders = new Set(rescans.map(task => task.orderHash));
     const saveRescans = (rows: KyberCancelRescan[]) => host.store.setMeta(KYBER_CANCEL_RESCANS_KEY, rows.length ? JSON.stringify(rows) : null);
     const finishRescanChunk = (task: KyberCancelRescan, nextBlock: number) => {
-      const remaining = rescans.filter(row => row !== task);
+      const remaining = rescans.filter(row => row.orderHash !== task.orderHash);
       if (nextBlock <= task.endBlock) remaining.push({ ...task, nextBlock });
       host.store.tx(() => {
-        if (nextBlock > task.endBlock && !task.attention) host.store.setMeta(cancelRescanProofKey(task.orderHash), task.blockHash);
+        if (nextBlock > task.endBlock) {
+          if (!task.attention) {
+            host.store.setMeta(cancelRescanProofKey(task.orderHash), task.blockHash);
+          } else {
+            // P0-5：完整补扫（含成交+撤单）结束时落盘有界终局证明，防止 remainingRaw===1n 缺撤单证据无限重试
+            host.store.setMeta(fullRescanProofKey(task.orderHash), `${task.endBlock}:${task.blockHash}`);
+          }
+        }
         saveRescans(remaining);
       });
       rescans = remaining;
@@ -1108,8 +1223,19 @@ export class ApyxKyberChannel {
       if (start === finalizedEnd + 1) ranges[0]!.end = end;
       else if (start <= end) ranges.push({ start, end });
     }
-    const chunks: { fromBlock: number; toBlock: number; rescan?: KyberCancelRescan }[] = rescans.filter(task => task.endBlock <= finalizedBlock.number).slice(0, 4)
-      .map(rescan => ({ fromBlock: rescan.nextBlock, toBlock: Math.min(rescan.endBlock, rescan.nextBlock + KYBER_SCAN_CHUNK_BLOCKS - 1), rescan }));
+    const eligibleRescans = rescans
+      .filter(task => task.endBlock <= finalizedBlock.number)
+      .sort((a, b) => Number(Boolean(a.attention)) - Number(Boolean(b.attention)))
+      .slice(0, 4);
+    const chunks: { fromBlock: number; toBlock: number; rescan?: KyberCancelRescan }[] = [];
+    // P2-43：单次 eth_getLogs 严格不超过 50 块，每个补扫任务每拍最多连续推进 2 片（100 块）保持原有收敛速度
+    for (const rescan of eligibleRescans) {
+      for (let step = 0; step < 2; step++) {
+        const fromBlock = rescan.nextBlock + step * KYBER_SCAN_CHUNK_BLOCKS;
+        if (fromBlock > rescan.endBlock) break;
+        chunks.push({ fromBlock, toBlock: Math.min(rescan.endBlock, fromBlock + KYBER_SCAN_CHUNK_BLOCKS - 1), rescan });
+      }
+    }
     for (const range of ranges) {
       for (let fromBlock = range.start; fromBlock <= range.end; fromBlock += KYBER_SCAN_CHUNK_BLOCKS) {
         chunks.push({ fromBlock, toBlock: Math.min(range.end, fromBlock + KYBER_SCAN_CHUNK_BLOCKS - 1) });
@@ -1118,15 +1244,42 @@ export class ApyxKyberChannel {
 
     let scanCoversFinalized = false;
     let discoveredOlderOrder = false;
-    for (const { fromBlock, toBlock, rescan } of chunks) {
+    // P2-43（L093）：eth_getLogs 遇区间限流/超限支持有界二分拆片，避免单次区间错误直接卡死整个扫描游标
+    const chunkQueue = [...chunks];
+    let splitBudget = 16;
+    while (chunkQueue.length > 0) {
       if (signal.aborted) break;
+      const item = chunkQueue.shift()!;
+      const { fromBlock, toBlock, rescan } = item;
+      let rawLogs: unknown;
       try {
-        const rawLogs = await rpc.request('eth_getLogs', [{
+        rawLogs = await rpc.request('eth_getLogs', [{
           address: KYBER_DSLO_LOWER,
           topics: rescan && !rescan.attention ? [KYBER_ORDER_FILLED_TOPIC, null, rescan.orderHash] : [[KYBER_ORDER_FILLED_TOPIC, KYBER_ORDER_CANCELED_TOPIC]],
           fromBlock: `0x${fromBlock.toString(16)}`,
           toBlock: `0x${toBlock.toString(16)}`,
         }]);
+      } catch (err) {
+        if (!signal.aborted && toBlock > fromBlock && splitBudget > 0) {
+          splitBudget -= 1;
+          const mid = fromBlock + Math.floor((toBlock - fromBlock) / 2);
+          chunkQueue.unshift(
+            { fromBlock, toBlock: mid, rescan },
+            { fromBlock: mid + 1, toBlock, rescan },
+          );
+          continue;
+        }
+        if (!signal.aborted) host.log(`读取 Kyber 区块 ${fromBlock}–${toBlock} 日志失败：${sanitizeExecError(err)}`);
+        if (rescan && !signal.aborted) {
+          finishRescanChunk(rescan, fromBlock);
+          for (let qi = chunkQueue.length - 1; qi >= 0; qi--) {
+            if (chunkQueue[qi]!.rescan?.orderHash === rescan.orderHash) chunkQueue.splice(qi, 1);
+          }
+          continue;
+        }
+        break;
+      }
+      try {
         signal.throwIfAborted();
         if (!Array.isArray(rawLogs)) throw new Error('eth_getLogs 未返回日志数组');
         const fills = [];
@@ -1192,6 +1345,7 @@ export class ApyxKyberChannel {
           if (existing) continue;
           // 迟到成交可能来自本拍起点以前的历史订单。下拍将按刚入账的待核成交回补完整有效期。
           if (orderSinceSec(order) < cursor.sinceSec) discoveredOlderOrder = true;
+          host.store.setMeta(fullRescanProofKey(order.orderHash), null);
 
           const orderFeeUnits = unpackKyberFeeConfig(BigInt(order.feeConfig)).feeUnits;
           const feeRaw = computeKyberMakerFeeRaw(decoded.makingAmount, orderFeeUnits);
@@ -1240,31 +1394,11 @@ export class ApyxKyberChannel {
             });
             if (claimed) {
               filledCount += 1;
+              liveBuyFills.push({ blockNumber: logBlockNum, makingAmountRaw: decoded.makingAmount });
               if (cfg.kyberProvisionalHedgeEnabled) await this.hedgeFill(host, cfg, signal, claimed.position.id, decoded, true);
             }
           } else {
-            // 碎单累加 + 立即对剩余挂单发起链上硬撤，防止被反复粉尘攻击
-            // P1-2：合并碎单开仓仅在当前碎单已达到 finalized 高度（将经 Step 2 EIP-2935 验真）时触发，避免多笔未终局碎单交叉重组
-            const prevDust = host.store.getKyberDust(order.baseAsset, order.owner);
-            const combinedUsdc = scaleBigInt(
-              BigInt(prevDust?.accumulatedUsdcRaw ?? '0') + decoded.makingAmount,
-              APYX_DECIMALS.usdc,
-              4,
-            );
-            let combinedHedgeable = false;
-            if (atOrBelowFinalized && strcRules && strcLivePrice && strcLivePrice > 0) {
-              const chk = host.hedger.checkTierHedgeable({
-                baseAsset: order.baseAsset,
-                apyVaultRate: order.entryVaultRate,
-                amountUsdc: combinedUsdc,
-                limitPriceUsd: fillPrice,
-                anchorCr: order.anchorCrAtCreate,
-                hedgeRatio: effectiveHedgeRatio,
-                strcRefPrice: strcLivePrice.toFixed(4),
-                rules: strcRules,
-              });
-              combinedHedgeable = chk.ok;
-            }
+            // P1-D18（L224）：碎单在 Step 1 统一仅入桶（dust_accumulated），待 Step 2 EIP-2935 将桶内全部成员晋升 finalized 后再由 mergeFinalizedDustBuckets 原子合仓对冲
             const dustRes = host.store.accumulateKyberDustAndMaybeOpenPosition({
               orderHash: order.orderHash,
               txHash: decoded.txHash,
@@ -1276,17 +1410,10 @@ export class ApyxKyberChannel {
               blockHash: decoded.blockHash,
               confirmations,
               updatedAt: claimNow,
-              openPosition: combinedHedgeable
-                ? {
-                  positionId: `kyb-dust-${randomUUID().slice(0, 12)}`,
-                  hedgeRatio: effectiveHedgeRatio,
-                  provisional: true,
-                }
-                : undefined,
             });
             if (dustRes) {
               filledCount += 1;
-              if (dustRes.position && cfg.kyberProvisionalHedgeEnabled) await this.hedgeFill(host, cfg, signal, dustRes.position.id, decoded, true);
+              liveBuyFills.push({ blockNumber: logBlockNum, makingAmountRaw: decoded.makingAmount });
               if (hasCancelableRemainder(dustRes.order, host) && nowSec < dustRes.order.expiredAt) {
                 dustCancelOrders.add(dustRes.order.orderHash);
               }
@@ -1314,6 +1441,7 @@ export class ApyxKyberChannel {
           const owner = trackedByHash.get(event.orderHash)?.owner.toLowerCase();
           if (event.blockNumber <= finalizedBlock.number && owner === event.owner) {
             host.store.setMeta(kyberCancelBlockKey(event.orderHash), String(event.blockNumber));
+            host.store.setMeta(fullRescanProofKey(event.orderHash), null);
           }
         }
         if (rescan) {
@@ -1333,6 +1461,9 @@ export class ApyxKyberChannel {
         if (!signal.aborted) host.log(`读取 Kyber 区块 ${fromBlock}–${toBlock} 日志失败：${sanitizeExecError(err)}`);
         if (rescan && !signal.aborted) {
           finishRescanChunk(rescan, fromBlock);
+          for (let qi = chunkQueue.length - 1; qi >= 0; qi--) {
+            if (chunkQueue[qi]!.rescan?.orderHash === rescan.orderHash) chunkQueue.splice(qi, 1);
+          }
           continue;
         }
         break;
@@ -1389,7 +1520,18 @@ export class ApyxKyberChannel {
             await checkCancelMismatch(order, verified.cancelMismatch, fill);
             continue;
           }
-          if (exactAmounts && verified.awaitingCancelEvidence) continue;
+          if (exactAmounts && verified.awaitingCancelEvidence) {
+            // P0-5（L039/L093/L212）：finalized 块 rem===1n 且缺撤单证据接入有界补扫闭环，补扫仍缺证据则停机待核
+            if (rescanOrders.has(order.orderHash)) continue;
+            const rescanProof = parseFullRescanProof(host.store.getMeta(fullRescanProofKey(order.orderHash)));
+            if (rescanProof && rescanProof.endBlock <= finalizedBlock.number) {
+              const reason = `Kyber 挂单 ${order.orderHash.slice(0, 12)}… 已补扫至最终块 #${rescanProof.endBlock}，链上 remainingRaw=1 但已核成交 ${verified.totalMakingRaw}/${order.makingAmountRaw} 且无规范撤单证据（疑似漏扫真实成交），保留对冲并停机待核`;
+              await this.handleConservationMismatch(host, order.orderHash, fill.txHash, fill.logIndex, fill.positionId, reason);
+              continue;
+            }
+            enqueueRescan(order, finalizedBlock, true);
+            continue;
+          }
           if (exactAmounts && verified.conservationOk) {
             if (await this.holdCrossOrderFill(host, match)) continue;
             if (!host.store.promoteKyberProvisionalFill(fill.txHash, fill.logIndex, host.now(), match)) continue;
@@ -1415,8 +1557,13 @@ export class ApyxKyberChannel {
       }
     }
 
+    // P1-D18（L224）：Step 2 EIP-2935 验真将碎单成员晋升 finalized 后，立即对成员全部终局的碎单桶合仓并对冲
+    if (!signal.aborted) {
+      await this.mergeFinalizedDustBuckets(host, { cfg, effectiveHedgeRatio, strcLivePrice, strcRules, signal });
+    }
+
     // 3) 到期只结束未来可成交的部分；先等成交扫描追平最终块，并核清已有预对冲及碎单。
-    if (!scanCoversFinalized || signal.aborted) return { filledCount, dustCancelTriggered };
+    if (!scanCoversFinalized || signal.aborted) return { filledCount, dustCancelTriggered, liveBuyFills };
     // 未够确认数的终笔可能已重组。须由规范祖先和最终块的协议余量共同证明，才能恢复撤单。
     for (const order of activeOrders) {
       const key = zeroRemainderGapKey(order.orderHash);
@@ -1492,10 +1639,24 @@ export class ApyxKyberChannel {
         } else if (rem === 1n && filledMaking < totalMaking) {
           const candidate = host.store.getMeta(kyberCancelBlockKey(order.orderHash));
           const evidence = await readFinalizedKyberOrderCancel(rpc, order, finalizedBlock, candidate, this.finalityProgress);
-          if (evidence.status === 'mismatch') await checkCancelMismatch(order, evidence);
-          if (evidence.status !== 'confirmed') continue;
-          host.store.setMeta(verifiedKyberCancelKey(order.orderHash), candidate ?? String(finalizedBlock.number));
-          nextStatus = 'canceled';
+          if (evidence.status === 'mismatch') {
+            await checkCancelMismatch(order, evidence);
+            continue;
+          }
+          if (evidence.status === 'confirmed') {
+            host.store.setMeta(verifiedKyberCancelKey(order.orderHash), candidate ?? String(finalizedBlock.number));
+            nextStatus = 'canceled';
+          } else {
+            // P0-5（L039/L093/L212）：rem===1n 且 filledMaking < totalMaking 缺规范撤单证据，先入队有界全量补扫，补扫后仍无证据则立即停机待核
+            const rescanProof = parseFullRescanProof(host.store.getMeta(fullRescanProofKey(order.orderHash)));
+            if (rescanProof && rescanProof.endBlock <= finalizedBlock.number) {
+              const reason = `过期 Kyber 挂单 ${order.orderHash.slice(0, 12)}… 已补扫至最终块 #${rescanProof.endBlock}，链上 remainingRaw=1 但本地成交 ${filledMaking}/${totalMaking} 且无规范撤单证据（疑似漏扫真实成交），保留对冲并停机待核`;
+              await this.handleConservationMismatch(host, order.orderHash, null, null, null, reason);
+              continue;
+            }
+            enqueueRescan(order, finalizedBlock, true);
+            continue;
+          }
         } else if (rem > 1n && filledMaking > 0n && rem - 1n === totalMaking - filledMaking) {
           nextStatus = 'expired';
         }
@@ -1520,7 +1681,7 @@ export class ApyxKyberChannel {
     }
     if (expiredOrders.length > expiryBatchSize) saveCursor();
 
-    return { filledCount, dustCancelTriggered };
+    return { filledCount, dustCancelTriggered, liveBuyFills };
   }
 
   /**
@@ -1744,7 +1905,7 @@ export class ApyxKyberChannel {
     orders: readonly ApyxKyberOrderRecord[],
     reason: string,
     signal: AbortSignal,
-    options: { urgentGas?: boolean; forceAdvanceNonce?: boolean; allowAfterTipReceipt?: boolean } = {},
+    options: { urgentGas?: boolean; forceAdvanceNonce?: boolean; allowAdvanceNonceFallback?: boolean; keepCancelingOnFailure?: boolean; allowAfterTipReceipt?: boolean } = {},
   ): Promise<void> {
     if (orders.length === 0) return;
     const nowMs = host.now();
@@ -1776,9 +1937,9 @@ export class ApyxKyberChannel {
       if (obj) parsed.push(obj);
     }
 
+    const allowAdvanceFallback = options.allowAdvanceNonceFallback !== false;
     const useAdvanceNonce = Boolean(options.forceAdvanceNonce)
-      || targetOrders.length > KYBER_MAX_CANCEL_BATCH
-      || parsed.length !== targetOrders.length;
+      || (allowAdvanceFallback && (targetOrders.length > KYBER_MAX_CANCEL_BATCH || parsed.length !== targetOrders.length));
     let actualAdvanceNonce = useAdvanceNonce;
 
     let res: KyberVaultTxResult;
@@ -1791,14 +1952,60 @@ export class ApyxKyberChannel {
         allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
       });
     } else {
-      res = await host.executeVaultOperatorTx({ kind: 'cancel_kyber_orders', orders: parsed }, {
-        reason,
-        signal,
-        throwOnError: false,
-        urgentGas: options.urgentGas ?? true,
-        allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
-      });
-      if (!res.tx && (res.errorCode === 'fee_too_high' || res.errorCode === 'gas_too_high' || res.errorCode === 'low_eth_gas')
+      const batchParsed = parsed.slice(0, KYBER_MAX_CANCEL_BATCH);
+      if (batchParsed.length === 0) {
+        res = { tx: null, errorCode: 'missing_order_json', error: 'Kyber 订单缺少有效链上结构（orderJson），无法逐单硬撤' };
+      } else {
+        res = await host.executeVaultOperatorTx({ kind: 'cancel_kyber_orders', orders: batchParsed }, {
+          reason,
+          signal,
+          throwOnError: false,
+          urgentGas: options.urgentGas ?? true,
+          allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
+        });
+      }
+      // P0-4（L222）：若同 nonce 已有在途 cancel_kyber_orders 且新批不相交被拒，按并集覆盖或（允许时）升级 advance_kyber_nonce
+      if (!res.tx && res.errorCode === 'vault_tx_pending' && (options.urgentGas ?? true) && vault) {
+        const pendingHashes = new Set<string>();
+        for (const tx of host.store.listPendingVaultTxs(vault)) {
+          if (tx.kind === 'cancel_kyber_orders') {
+            for (const h of tx.orderUids) pendingHashes.add(h.toLowerCase());
+          }
+        }
+        if (pendingHashes.size > 0) {
+          const unionByHash = new Map<string, KyberDsloOrder>();
+          let allDeserialized = true;
+          for (const h of pendingHashes) {
+            const rec = host.store.getKyberOrder(h);
+            const obj = rec ? deserializeKyberOrder(rec.orderJson) : null;
+            if (!obj) { allDeserialized = false; break; }
+            unionByHash.set(h, obj);
+          }
+          for (const o of targetOrders) {
+            const obj = deserializeKyberOrder(o.orderJson);
+            if (obj) unionByHash.set(o.orderHash.toLowerCase(), obj);
+          }
+          if (allDeserialized && unionByHash.size <= KYBER_MAX_CANCEL_BATCH) {
+            res = await host.executeVaultOperatorTx({ kind: 'cancel_kyber_orders', orders: [...unionByHash.values()] }, {
+              reason: `${reason}（同 nonce 并集覆盖在途 Kyber 撤单）`,
+              signal,
+              throwOnError: false,
+              urgentGas: true,
+              allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
+            });
+          } else if (allowAdvanceFallback) {
+            actualAdvanceNonce = true;
+            res = await host.executeVaultOperatorTx({ kind: 'advance_kyber_nonce' }, {
+              reason: `${reason}（同 nonce 撤单并集超批限或缺失结构，自动升级 advanceProtocolNonce）`,
+              signal,
+              throwOnError: false,
+              urgentGas: true,
+              allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
+            });
+          }
+        }
+      }
+      if (!res.tx && allowAdvanceFallback && (res.errorCode === 'fee_too_high' || res.errorCode === 'gas_too_high' || res.errorCode === 'low_eth_gas')
         && targetOrders.some(order => hasCancelableRemainder(host.store.getKyberOrder(order.orderHash), host))) {
         host.log(`Kyber cancelProtocolOrders 因 ${res.errorCode} 受阻，自动回退 O(1) advanceProtocolNonce() 硬撤`);
         actualAdvanceNonce = true;
@@ -1890,7 +2097,8 @@ export class ApyxKyberChannel {
     }
 
     // 预检/发送前失败（如 vault_tx_pending、Gas 超限、RPC 不可达）或节点明确 rejected：
-    // 若无其他在途 Vault 撤单交易覆盖本单且未写入 cancelRequestedAt，统一回滚到 open / partial，避免频道永久卡死
+    // 常规改价撤单若无其他在途 Vault 撤单交易覆盖本单且未写入 cancelRequestedAt，统一回滚到 open / partial，避免频道永久卡死；
+    // 停机或冷启动强制补撤（keepCancelingOnFailure=true）则保留 canceling 且 cancelRequestedAt=null 供后续重派，绝不回滚回 open。
     const failMs = host.now();
     const failDetail = res.error ? sanitizeExecError(res.error) : (res.errorCode ?? '交易未发出');
     const failMsg = `Kyber 链上硬撤失败（${reason}）：${failDetail}`;
@@ -1898,12 +2106,22 @@ export class ApyxKyberChannel {
       const cur = host.store.getKyberOrder(o.orderHash);
       if (!cur || cur.status !== 'canceling') continue;
       if (cur.cancelRequestedAt !== null || this.hasPendingCancel(host, cur)) continue;
-      host.store.rollbackKyberCancelingOrder({
-        orderHash: cur.orderHash,
-        updatedAt: failMs,
-        error: failMsg,
-        requireUndelivered: true,
-      });
+      if (options.keepCancelingOnFailure) {
+        host.store.updateKyberOrder({
+          orderHash: cur.orderHash,
+          status: 'canceling',
+          updatedAt: failMs,
+          cancelRequestedAt: null,
+          error: failMsg,
+        });
+      } else {
+        host.store.rollbackKyberCancelingOrder({
+          orderHash: cur.orderHash,
+          updatedAt: failMs,
+          error: failMsg,
+          requireUndelivered: true,
+        });
+      }
     }
     host.log(`${failMsg}（已回退未送达挂单状态，下拍按条件重评/重试）`);
     if (failMs - this.lastCancelFailAlertAt >= 60_000) {

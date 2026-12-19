@@ -141,7 +141,7 @@ export class ApyxExecEngine {
   private lastManualOnchainRefresh: { epoch: number; at: number } | null = null;
   private manualOnchainRefreshInflight: { epoch: number; promise: Promise<void> } | null = null;
   private lastViewedAt = 0;
-  private readonly vaultReadHistory = new Map<string, { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null }>();
+  private readonly vaultReadHistory = new Map<string, { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null; corroborated: boolean }>();
   private pendingAutoResume: {
     intent: ApyxExecRuntimeIntent;
     createdAt: number;
@@ -154,6 +154,8 @@ export class ApyxExecEngine {
   private l205BlockedReason: string | null = null;
   private lastL205CheckAt = 0;
   private lastL205HedgeVersion = -1;
+  private l205CheckSeq = 0;
+  private l205CheckAppliedSeq = 0;
   private readonly strcSamples: { at: number; price: number; venue: string }[] = [];
   private lastSeenCrRoundId: string | null = null;
   private lastSeenCrValue: number | null = null;
@@ -245,17 +247,56 @@ export class ApyxExecEngine {
         readLedger: accountKey => {
           const base = this.hedger.readLocalSubLedger(accountKey);
           const curKey = this.binanceBinding ? hedgeAccountKey(this.binanceBinding) : null;
-          const hasLiveTrack = curKey === accountKey && (
-            this.store.listTrackingCowOrders('live').some(
+          const liveCowOrders = this.store.listTrackingCowOrders('live');
+          const liveKyberOrders = this.store.listActiveKyberOrders('live');
+          const attentionKyberOrders = this.store.listLiveAttentionKyberOrders();
+          const provisionalKyberFills = this.store.listProvisionalKyberFillEvents();
+          const nonZeroKyberDust = this.store.listKyberDust().filter(
+            d => BigInt(d.accumulatedUsdcRaw) > 0n || BigInt(d.accumulatedQtyRaw) > 0n,
+          );
+          let hasKyberPendingOnAccount = false;
+          let hasUnknownKyberPendingBinding = false;
+          for (const o of attentionKyberOrders) {
+            if (!o.binanceAccountKey) {
+              hasUnknownKyberPendingBinding = true;
+              if (curKey === accountKey) hasKyberPendingOnAccount = true;
+            } else if (o.binanceAccountKey === accountKey) {
+              hasKyberPendingOnAccount = true;
+            }
+          }
+          for (const fill of provisionalKyberFills) {
+            const parent = this.store.getKyberOrder(fill.orderHash);
+            if (parent && parent.mode !== 'live') continue;
+            const bindingKey = parent?.binanceAccountKey ?? null;
+            if (!bindingKey) {
+              hasUnknownKyberPendingBinding = true;
+              if (curKey === accountKey) hasKyberPendingOnAccount = true;
+            } else if (bindingKey === accountKey) {
+              hasKyberPendingOnAccount = true;
+            }
+          }
+          for (const dust of nonZeroKyberDust) {
+            const anchor = this.store.kyberDustBucketAnchor(dust.baseAsset, dust.walletAddress);
+            const bindingKey = anchor?.order.mode === 'live' ? (anchor.order.binanceAccountKey ?? null) : null;
+            if (anchor && anchor.order.mode !== 'live') continue;
+            if (!bindingKey) {
+              hasUnknownKyberPendingBinding = true;
+              if (curKey === accountKey) hasKyberPendingOnAccount = true;
+            } else if (bindingKey === accountKey) {
+              hasKyberPendingOnAccount = true;
+            }
+          }
+          const hasLiveTrack = hasKyberPendingOnAccount || (curKey === accountKey && (
+            liveCowOrders.some(
               o => o.side === 'buy_apx' && (!o.binanceAccountKey || o.binanceAccountKey === accountKey),
             )
-            || this.store.listActiveKyberOrders('live').some(
+            || liveKyberOrders.some(
               o => o.side === 'buy' && (!o.binanceAccountKey || o.binanceAccountKey === accountKey),
             )
-          );
-          const hasUnknownOrderBinding = this.store.listTrackingCowOrders('live').some(
+          ));
+          const hasUnknownOrderBinding = hasUnknownKyberPendingBinding || liveCowOrders.some(
             o => o.side === 'buy_apx' && !o.binanceAccountKey,
-          ) || this.store.listActiveKyberOrders('live').some(
+          ) || liveKyberOrders.some(
             o => o.side === 'buy' && !o.binanceAccountKey,
           );
           return {
@@ -377,6 +418,8 @@ export class ApyxExecEngine {
       get l205BlockedReason() { return self.l205BlockedReason; }, set l205BlockedReason(v) { self.l205BlockedReason = v; },
       get lastL205CheckAt() { return self.lastL205CheckAt; }, set lastL205CheckAt(v) { self.lastL205CheckAt = v; },
       get lastL205HedgeVersion() { return self.lastL205HedgeVersion; }, set lastL205HedgeVersion(v) { self.lastL205HedgeVersion = v; },
+      get l205CheckSeq() { return self.l205CheckSeq; }, set l205CheckSeq(v) { self.l205CheckSeq = v; },
+      get l205CheckAppliedSeq() { return self.l205CheckAppliedSeq; }, set l205CheckAppliedSeq(v) { self.l205CheckAppliedSeq = v; },
       get strcSamples() { return self.strcSamples; },
       get lastSeenCrRoundId() { return self.lastSeenCrRoundId; }, set lastSeenCrRoundId(v) { self.lastSeenCrRoundId = v; },
       get lastSeenCrValue() { return self.lastSeenCrValue; }, set lastSeenCrValue(v) { self.lastSeenCrValue = v; },
@@ -553,7 +596,7 @@ export class ApyxExecEngine {
     };
   }
 
-  private getVaultReadHistory(wallet: ApyxVaultWalletFile | null | undefined): { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null } | undefined { return fn_getVaultReadHistory(this.eng, wallet); }
+  private getVaultReadHistory(wallet: ApyxVaultWalletFile | null | undefined): { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null; corroborated: boolean } | undefined { return fn_getVaultReadHistory(this.eng, wallet); }
   private rpcForWallet(wallet: ApyxWalletFile | null, signal: AbortSignal): RpcClient { return fn_rpcForWallet(this.eng, wallet, signal); }
   private l205ExternalChecks(): { readLocalL205?: () => ReadonlyMap<string, string>; peerBusySymbols?: () => ReadonlySet<string> } { return fn_l205ExternalChecks(this.eng); }
   private releaseL205ActiveClaim(): void { return fn_releaseL205ActiveClaim(this.eng); }

@@ -636,6 +636,13 @@ export function computeLiveBlockers(eng: ExecEngineHost): string[] {
   if (eng.store.hasAttentionKyberOrder('live')) {
     blockers.push('存在待人工核对的异常 KyberSwap 挂单');
   }
+  if (opAddr) {
+    // P1-D23（L213）：对齐 tryAutoResume，未定位历史部署同样阻断手动启动实盘（防止急停/撤单链路 409 瘫痪）
+    const pendingUnlocated = eng.store.unlocatedDeploys(opAddr, 1)[0];
+    if (pendingUnlocated) {
+      blockers.push(`旧金库部署 ${pendingUnlocated.txHash} 的原发送者或 nonce 尚待核实，请更换可读取原交易的主网 RPC 后重试`);
+    }
+  }
   if (mode && tradeAddr) {
     const foreignPos = activeLivePos.filter(p => p.walletMode !== mode || p.tradingAddress?.toLowerCase() !== tradeAddr);
     if (foreignPos.length > 0) blockers.push(`存在 ${foreignPos.length} 笔属于其他交易钱包的未平仓实盘持仓，请先结清或切回原钱包`);
@@ -917,26 +924,40 @@ export function stateView(eng: ExecEngineHost, options: { touch?: boolean } = {}
   const activeBuyNotionalUsdc = Math.round((buyBudget.effectiveUsdc + kyberCommittedView.effectiveUsdc) * 100) / 100;
   const grossBuyNotionalUsdc = Math.round((buyBudget.grossUsdc + kyberCommittedView.liveGrossUsdc) * 100) / 100;
   const rolloverOrderCount = buyBudget.rolloverOrderCount;
-  const heldApxRaw = activePositions.reduce((s, p) => s + (BigInt(p.apxQtyRaw) - BigInt(p.apxSoldRaw)), 0n);
+  // P2-48（D1）：汇总面板严格按当前 eng.mode 隔离，避免 observe 残留仓污染实盘 summary；apyUSD 按 apyVaultRate 折算 apxUSD 等效数量
+  const summaryPositions = activePositions.filter(p => p.mode === eng.mode);
+  const summaryOrders = activeOrders.filter(o => o.mode === eng.mode);
+  const summaryKyberOrders = activeKyberOrders.filter(o => o.mode === eng.mode);
+  const heldApxRaw = summaryPositions.reduce((s, p) => {
+    const rem = BigInt(p.apxQtyRaw) - BigInt(p.apxSoldRaw);
+    if (rem <= 0n) return s;
+    if (p.baseAsset === 'apyUSD') {
+      const rate = validSaneVaultRate(snap.protocol.apyVaultRate ?? p.entryVaultRate ?? null);
+      if (rate !== null) {
+        return s + (rem * BigInt(Math.round(rate * 1e8))) / 100_000_000n;
+      }
+    }
+    return s + rem;
+  }, 0n);
   const heldCostUsdc = Math.round(
-    activePositions.reduce((s, p) => s + scaleBigInt(BigInt(p.entryUsdcRaw), APYX_DECIMALS.usdc, 4), 0) * 100,
+    summaryPositions.reduce((s, p) => s + scaleBigInt(BigInt(p.entryUsdcRaw), APYX_DECIMALS.usdc, 4), 0) * 100,
   ) / 100;
-  const activePosIdsForSummary = new Set(activePositions.map(p => p.id));
+  const activePosIdsForSummary = new Set(summaryPositions.map(p => p.id));
   const provOrderByPosSummary = new Map<string, bigint>();
-  for (const o of activeOrders) {
+  for (const o of summaryOrders) {
     if (o.side === 'buy_apx' && isActiveProvisionalFill(o) && o.positionId !== null && activePosIdsForSummary.has(o.positionId)) {
       provOrderByPosSummary.set(o.positionId, (provOrderByPosSummary.get(o.positionId) ?? 0n) + BigInt(o.sellAmountRaw));
     }
   }
   let provisionalOverlapRaw = 0n;
-  for (const p of activePositions) {
+  for (const p of summaryPositions) {
     const overlap = provOrderByPosSummary.get(p.id) ?? 0n;
     const entryRaw = BigInt(p.entryUsdcRaw);
     if (overlap > 0n) provisionalOverlapRaw += overlap < entryRaw ? overlap : entryRaw;
   }
   const provisionalOverlapUsdc = scaleBigInt(provisionalOverlapRaw, APYX_DECIMALS.usdc, 4);
   let netShortStrcQty = '0';
-  for (const p of activePositions) {
+  for (const p of summaryPositions) {
     const net = sub(p.hedgedStrcQty, p.unwoundStrcQty);
     if (cmp(net, '0') > 0) netShortStrcQty = add(netShortStrcQty, net);
   }
@@ -1017,12 +1038,12 @@ export function stateView(eng: ExecEngineHost, options: { touch?: boolean } = {}
       l205BlockedReason: eng.l205BlockedReason,
     },
     summary: {
-      activeOrderCount: activeOrders.length + activeKyberOrders.length,
+      activeOrderCount: summaryOrders.length + summaryKyberOrders.length,
       activeBuyNotionalUsdc,
       grossBuyNotionalUsdc,
       rolloverOrderCount,
-      openPositionCount: activePositions.length,
-      attentionPositionCount: activePositions.filter(p => p.status === 'attention').length,
+      openPositionCount: summaryPositions.length,
+      attentionPositionCount: summaryPositions.filter(p => p.status === 'attention').length,
       heldApxUsd: Math.round(scaleBigInt(heldApxRaw, APYX_DECIMALS.apxUsd, 4) * 100) / 100,
       heldCostUsdc,
       netShortStrcQty,

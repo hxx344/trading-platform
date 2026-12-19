@@ -1187,10 +1187,11 @@ export class ApyxStrcHedger {
     let totalFilled = '0';
     let totalAvg: string | null = null;
     const waitForPeer = (error: unknown): ApyxHedgeOutcome | null => {
-      if (!(error instanceof ApyxPeerOrderPendingError) || fullUnwind || params.allowProvisionalHedge || provisionalSoldApxRaw > 0n) return null;
+      if (!(error instanceof ApyxPeerOrderPendingError) || fullUnwind) return null;
       const latest = this.store.getPosition(positionId);
-      if (!latest || !canSend(latest) || this.store.positionFillState(latest) !== 'verified' || this.store.hasManualShortClose(latest)
-          || (reduceOnly && !this.store.hasConfirmedSellTotal(latest)) || this.store.listUnsettledHedges().some(h => h.positionId === positionId)) return null;
+      if (!latest || !canSend(latest) || this.store.hasManualShortClose(latest)) return null;
+      if (this.positionExecutionIssue(latest, evidenceOptions) !== null || !sellTotalOk(latest)
+        || this.store.listUnsettledHedges().some(h => h.positionId === positionId)) return null;
       this.store.setMeta('strc_peer_wait:' + positionId, role);
       this.peerRetryAfter.set(positionId, this.now() + UNSETTLED_HEDGE_RECHECK_MS);
       return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: error.message };

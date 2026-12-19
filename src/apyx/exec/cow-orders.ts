@@ -1,7 +1,7 @@
 // Apyx CoW 买单阶梯同步、退出卖单构建与批量撤单调度子模块。
 import { anySignal } from '../../any-signal.mjs';
 import { ContractError } from '../../contracts.ts';
-import { cmp, sub } from '../../decimal.ts';
+import { cmp, isZero, sub } from '../../decimal.ts';
 import { lower } from '../../mev/codec.ts';
 import { scaleBigInt } from '../abi.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS } from '../contracts.ts';
@@ -38,15 +38,37 @@ export async function evaluateExitPositions(eng: ExecEngineHost,
     if (signal.aborted || eng.draining) break;
     if (isPositionApxCleared(pos)) {
       // apxUSD/apyUSD 已卖清（含 >=99.5% 残尘口径）但上次平空中断留有净空单时，按 positionId 串行互斥续平 STRC 空单
-      await eng.enqueuePositionWork(pos.id, async () => {
+      const adlHaltReason = await eng.enqueuePositionWork(pos.id, async (): Promise<string | null> => {
         const latest = eng.store.getPosition(pos.id);
-        if (!latest || latest.status === 'closed' || latest.status === 'hedging' || latest.status === 'provisional_hedging' || !isPositionApxCleared(latest)) return;
+        if (!latest || latest.status === 'closed' || latest.status === 'hedging' || latest.status === 'provisional_hedging' || !isPositionApxCleared(latest)) return null;
+        let adlDetected = false;
+        let adlDeficit = '0';
         const netShort = sub(latest.hedgedStrcQty, latest.unwoundStrcQty);
         if (cmp(netShort, '0') > 0) {
-          await eng.hedger.unwindShort(latest.id, cfg, signal, { preferMaker: !residualUnwindOnly });
+          const unwind = await eng.hedger.unwindShort(latest.id, cfg, signal, { preferMaker: !residualUnwindOnly });
+          if (unwind.adlDetected) {
+            adlDetected = true;
+            adlDeficit = unwind.adlDeficit ?? '0';
+          }
         }
         eng.tryFinalizePosition(latest.id, false);
+        // P2-31（L205）：检测到 Binance ADL 漂移截断且账本仍剩残余空单未能结仓时，立即转 attention 并停机告警
+        if (adlDetected) {
+          const after = eng.store.getPosition(latest.id);
+          if (after && after.status !== 'closed' && after.status !== 'attention') {
+            const remShort = sub(after.hedgedStrcQty, after.unwoundStrcQty);
+            const minStep = eng.hedger.lastRules()?.minQty ?? '0.01';
+            if (!isZero(remShort) && cmp(remShort, minStep) >= 0) {
+              const reason = `残余平空过程中检测到 Binance ADL 漂移（缺口 ${adlDeficit} STRC），已平清远端可平空仓但账本仍剩 ${remShort} STRC，须人工核对`;
+              eng.store.updatePosition({ ...after, status: 'attention', attentionReason: reason, updatedAt: eng.now() });
+              eng.onAlert?.('apyx-fault', `【Apyx ADL 漂移待核对】持仓 ${after.id.slice(0, 8)} ${reason}`);
+              return reason;
+            }
+          }
+        }
+        return null;
       });
+      if (adlHaltReason) await eng.triggerHalt(adlHaltReason);
       continue;
     }
     if (residualUnwindOnly) continue;
@@ -116,23 +138,28 @@ async function fetchCowExitQuotePrice(eng: ExecEngineHost,
     }, quoteSignal);
     if (!quote) return null;
     const qSell = BigInt(quote.sellAmount);
+    const qFee = quote.feeAmount ? BigInt(quote.feeAmount) : 0n;
     const qBuy = BigInt(quote.buyAmount);
-    if (qSell <= 0n || qBuy <= 0n) return null;
-    const price = (Number(qBuy) / 1e6) / (Number(qSell) / 1e18);
+    if (qSell <= 0n || qFee < 0n || qBuy <= 0n) return null;
+    // P1-D26（L208）：CoW 退出卖单提交 feeAmount=0 限价单，净价须用纯 BigInt 除以 (qSell + qFee) 避免高 Gas 虚高定限
+    const totalSell = qSell + qFee;
+    const price1e8 = (qBuy * 10n ** 20n) / totalSell;
+    const price = Number(price1e8) / 1e8;
     return Number.isFinite(price) && price > 0 ? price : null;
   } catch {
     return null;
   }
 }
 
-export function submitExitSellOrderForPosition(eng: ExecEngineHost,
+export async function submitExitSellOrderForPosition(eng: ExecEngineHost,
   positionId: string,
   urgent: boolean,
   signal: AbortSignal,
   markDispatched?: () => void,
   automaticConfig?: ApyxExecConfig,
 ): Promise<void> {
-  return eng.enqueuePositionWork(positionId, async () => {
+  let adlHaltReason: string | null = null;
+  await eng.enqueuePositionWork(positionId, async () => {
     const initialPos = eng.store.positionForExecution(positionId);
     if (!initialPos || initialPos.status === 'closed') {
       if (markDispatched && initialPos?.status === 'closed') {
@@ -155,11 +182,30 @@ export function submitExitSellOrderForPosition(eng: ExecEngineHost,
     const remainingApx = BigInt(initialPos.apxQtyRaw) - BigInt(initialPos.apxSoldRaw);
     if (isPositionApxCleared(initialPos) || remainingApx <= 0n) {
       const netShort = sub(initialPos.hedgedStrcQty, initialPos.unwoundStrcQty);
+      let adlDetected = false;
+      let adlDeficit = '0';
       if (cmp(netShort, '0') > 0) {
         markDispatched?.();
-        await eng.hedger.unwindShort(initialPos.id, cfg, signal);
+        const unwind = await eng.hedger.unwindShort(initialPos.id, cfg, signal);
+        if (unwind.adlDetected) {
+          adlDetected = true;
+          adlDeficit = unwind.adlDeficit ?? '0';
+        }
       }
       eng.tryFinalizePosition(initialPos.id, false);
+      if (adlDetected) {
+        const after = eng.store.getPosition(initialPos.id);
+        if (after && after.status !== 'closed' && after.status !== 'attention') {
+          const remShort = sub(after.hedgedStrcQty, after.unwoundStrcQty);
+          const minStep = eng.hedger.lastRules()?.minQty ?? '0.01';
+          if (!isZero(remShort) && cmp(remShort, minStep) >= 0) {
+            const reason = `退出平空过程中检测到 Binance ADL 漂移（缺口 ${adlDeficit} STRC），已平清远端可平空仓但账本仍剩 ${remShort} STRC，须人工核对`;
+            eng.store.updatePosition({ ...after, status: 'attention', attentionReason: reason, updatedAt: eng.now() });
+            eng.onAlert?.('apyx-fault', `【Apyx ADL 漂移待核对】持仓 ${after.id.slice(0, 8)} ${reason}`);
+            adlHaltReason = reason;
+          }
+        }
+      }
       return;
     }
     const existingSell = eng.store.listTrackingCowOrders(initialPos.mode)
@@ -508,14 +554,16 @@ export function submitExitSellOrderForPosition(eng: ExecEngineHost,
       eng.log(`忽略越界 CoW 退出报价（$${cowQuotePrice} 超出安全区间 [0.1, ${quoteMaxBound}]），回退本地定价 $${pricing.sellLimitPrice.toFixed(6)}`);
     }
     if (saneCowQuotePrice !== null) {
-      const quoteNetLimit = saneCowQuotePrice * (1 - latestCfg.exitDiscountBps / 10_000);
+      // P1-D26（L084/L210）：紧急退出保留至少 60 bps 让利，非紧急退出复用 pricing.floorTarget（已含 exitDiscountBps 折让）
+      const quoteDiscountBps = urgent ? Math.max(latestCfg.exitDiscountBps, 60) : latestCfg.exitDiscountBps;
+      const quoteNetLimit = saneCowQuotePrice * (1 - quoteDiscountBps / 10_000);
       if (urgent) {
         // 紧急退出：若 CoW quote 优于 Curve 现货则取更高价；若略低（<=1.5%）则贴近真实成交价提高成交率
         finalSellLimitPrice = quoteNetLimit >= pricing.sellLimitPrice
           ? quoteNetLimit
           : Math.max(pricing.sellLimitPrice * 0.985, quoteNetLimit);
       } else if (anchor.ok && navAnchor !== null) {
-        const floorTarget = navAnchor * targetRatio;
+        const floorTarget = pricing.floorTarget ?? (navAnchor * targetRatio * (1 - latestCfg.exitDiscountBps / 10_000));
         if (quoteNetLimit >= pricing.sellLimitPrice) {
           finalSellLimitPrice = quoteNetLimit;
         } else if (quoteNetLimit >= floorTarget) {
@@ -682,6 +730,9 @@ export function submitExitSellOrderForPosition(eng: ExecEngineHost,
       }
     }
   });
+  if (adlHaltReason) {
+    await eng.triggerHalt(adlHaltReason);
+  }
 }
 
 /** 按三档梯度与总上限同步 CoW 买单（含红线 #1 分级改价短 validTo=120s 0 Gas 接力、>80bps 急跌链上作废、L054 余额证明与超额回撤）。 */
@@ -791,7 +842,8 @@ export async function syncBuyLadder(eng: ExecEngineHost,
   const allowedOpenUsdc = Math.min(
     Math.max(0, cfg.maxTotalUsdc - heldUsdc - kyberCommittedNow.effectiveUsdc),
     eng.mode === 'live' && (trimWallet || postFill.conservativeUsdcBalRaw !== null)
-      ? Math.min(walletUsdcBal, walletUsdcAllow)
+      // P2-45（L208/L089）：CoW 核钱包共享 USDC 余额须先扣除 Kyber 在途未过期买单毛额
+      ? Math.max(0, Math.min(walletUsdcBal - kyberCommittedNow.liveGrossUsdc, walletUsdcAllow))
       : Infinity,
   );
   let nonCancelingBudget = computeBuyLadderBudget(remainingNonCanceling(), cfg, nowSec, scope, { allowUnknownRolloverPair: true });
@@ -805,7 +857,8 @@ export async function syncBuyLadder(eng: ExecEngineHost,
     }
     const openByGroup = new Map<string, { priority: number; tierOrder: number; orders: ApyxCowOrderRecord[] }>();
     for (const order of activePool) {
-      if (order.status !== 'open' || !isOrderInBuyScope(order, scope)) continue;
+      // P1-D16（L208/L212）：Step 2 超限回撤过滤已过期 open 买单，避免被跳过撤单的过期单抢先扣减预算导致未过期活单漏撤
+      if (order.status !== 'open' || !isOrderInBuyScope(order, scope) || !canCancelProvisionalState(order, nowSec)) continue;
       const key = order.tierIndex !== null ? `tier:${order.tierIndex}` : `orphan:${order.orderUid}`;
       const existing = openByGroup.get(key);
       if (existing) {
@@ -957,8 +1010,13 @@ export async function syncBuyLadder(eng: ExecEngineHost,
       }
     }
   }
+  const flushEoaRollover = async () => {
+    if (rolloverCancelTargets.length > 0 && !isVaultLive && eng.isQuoteContextValid(tickEpoch, tickSessionId)) {
+      await eng.cancelOrderBatch(rolloverCancelTargets, COW_ROLLOVER_CANCEL_REASON, signal, { rolloverCancel: true });
+    }
+  };
   for (const job of cowTierJobs) {
-    if (!eng.isQuoteContextValid(tickEpoch, tickSessionId)) break;
+    if (!eng.isQuoteContextValid(tickEpoch, tickSessionId)) return;
     const { baseAsset, slotIdx: idx, tier, cowUsdc, apyVaultRate, navPriceUsd } = job;
     if (!tier.enabled || cowUsdc < 50 || !navPriceUsd || navPriceUsd <= 0) continue;
     if (eng.mode === 'live' && postFill.erroredBuyTiers.has(idx)) continue;
@@ -969,12 +1027,12 @@ export async function syncBuyLadder(eng: ExecEngineHost,
     if (!planned || !fitsTotalBudget(planned.effectiveUsdc, planned.liveGrossUsdc, cowUsdc, beforeTracking)) continue;
     // 每笔实盘金库订单使用签名前的同一次角色、护栏和代次快照。
     const tierState = isVaultLive ? await eng.refreshWalletOnchainState(signal, true) : null;
-    if (!eng.isQuoteContextValid(tickEpoch, tickSessionId) || eng.wallet !== signingWallet) break;
-    if (isVaultLive && (!tierState || eng.onchainWallet !== tierState.onchain)) break;
-    const stepNowMs = eng.now();
-    const stepNowSec = Math.floor(stepNowMs / 1000);
+    if (!eng.isQuoteContextValid(tickEpoch, tickSessionId) || eng.wallet !== signingWallet) { await flushEoaRollover(); return; }
+    if (isVaultLive && (!tierState || eng.onchainWallet !== tierState.onchain)) return;
+    let stepNowMs = eng.now();
+    let stepNowSec = Math.floor(stepNowMs / 1000);
     if (eng.mode === 'live' && (eng.blockReason !== null || hasUndeliveredBuyCancel(stepNowSec)
-      || eng.currentUnverifiedBuyFills().length > 0)) break;
+      || eng.currentUnverifiedBuyFills().length > 0)) { await flushEoaRollover(); return; }
     const stepTracking = isVaultLive ? eng.store.listTrackingCowOrders(eng.mode) : beforeTracking;
     const plan = isVaultLive ? planBuyTier(stepTracking, cfg, scope, idx, stepNowSec, cowUsdc) : planned;
     if (!plan || plan.openRelayTail?.orderUid !== planned.openRelayTail?.orderUid
@@ -988,14 +1046,14 @@ export async function syncBuyLadder(eng: ExecEngineHost,
       const v = tierVault;
       const minHeight = signingWallet?.mode === 'vault' ? (eng.getVaultReadHistory(signingWallet)?.height ?? 0) : 0;
       if (!v || v.error || !signingWallet || !tierWallet || vaultSigningError(v, walletExpectedOwner(signingWallet), tierWallet, stepNowMs, minHeight) || v.maxBuyPriceRaw === null) {
-        break;
+        return;
       }
       const gasBlocker = eng.buyGasBlockers(tierWallet, 'vault', cfg.minEthGas)[0];
       if (gasBlocker) {
         eng.blockReason = gasBlocker;
-        break;
+        return;
       }
-      if (v.maxOrderDuration === null || v.maxOrderDuration < COW_MIN_TTL_SEC || cfg.orderTtlSec > v.maxOrderDuration) break;
+      if (v.maxOrderDuration === null || v.maxOrderDuration < COW_MIN_TTL_SEC || cfg.orderTtlSec > v.maxOrderDuration) return;
       if (baseAsset === 'apyUSD') {
         if (v.vaultVersion !== 3 || !v.secondaryBaseMatches || !v.secondaryMaxBuyPriceRaw) continue;
         effectiveMaxBuy1e8 = BigInt(v.secondaryMaxBuyPriceRaw);
@@ -1007,33 +1065,37 @@ export async function syncBuyLadder(eng: ExecEngineHost,
       // 传统 EOA 不开放 apyUSD 买单，仅限 v3 通用金库
       continue;
     }
-    // P2 #5（L100）：Vault、EOA 实盘与 observe 路径在每档挂单提交前统一复核主网行情与 STRC 盘口新鲜度及锚价稳定性
-    const market = eng.getMonitorSnapshot();
-    if (!market.sources.rpc.ok || market.sources.rpc.at === null
-      || stepNowMs - market.sources.rpc.at > cfg.maxRpcStaleSec * 1000) break;
-    if (eng.mode === 'live') {
-      const freshStrc = eng.resolveFreshStrcPrice('live', market, eng.hedger.lastBook(), stepNowMs, cfg.maxStrcStaleSec * 1000);
-      if (!freshStrc.fresh || freshStrc.price === null) break;
-      hedgePrice = freshStrc.price;
-      const stepAnchor = eng.computeAnchorForSnapshot(market, hedgePrice, cfg.minCappedCr, stepNowMs, true);
-      if (!stepAnchor.ok || stepAnchor.anchorCr !== anchorCr) break;
-    } else {
+    const validateStepMarketAndAnchor = (checkNowMs: number): { ok: true; hedgePrice: number | null } | { ok: false } => {
+      const market = eng.getMonitorSnapshot();
+      if (!market.sources.rpc.ok || market.sources.rpc.at === null
+        || checkNowMs - market.sources.rpc.at > cfg.maxRpcStaleSec * 1000) return { ok: false };
+      if (eng.mode === 'live') {
+        const freshStrc = eng.resolveFreshStrcPrice('live', market, eng.hedger.lastBook(), checkNowMs, cfg.maxStrcStaleSec * 1000);
+        if (!freshStrc.fresh || freshStrc.price === null) return { ok: false };
+        const stepAnchor = eng.computeAnchorForSnapshot(market, freshStrc.price, cfg.minCappedCr, checkNowMs, true);
+        if (!stepAnchor.ok || stepAnchor.anchorCr !== anchorCr) return { ok: false };
+        return { ok: true, hedgePrice: freshStrc.price };
+      }
       if (strcLiveSource === 'binance_connector') {
         const curBook = eng.hedger.lastBook();
-        if (!curBook || Math.max(0, stepNowMs - curBook.receivedAt) > cfg.maxStrcStaleSec * 1000) break;
+        if (!curBook || Math.max(0, checkNowMs - curBook.receivedAt) > cfg.maxStrcStaleSec * 1000) return { ok: false };
       }
-      const freshStrc = eng.resolveFreshStrcPrice('observe', market, eng.hedger.lastBook(), stepNowMs, cfg.maxStrcStaleSec * 1000);
-      if (strcLivePrice !== null && (!freshStrc.fresh || freshStrc.price === null)) break;
-      hedgePrice = freshStrc.price;
+      const freshStrc = eng.resolveFreshStrcPrice('observe', market, eng.hedger.lastBook(), checkNowMs, cfg.maxStrcStaleSec * 1000);
+      if (strcLivePrice !== null && (!freshStrc.fresh || freshStrc.price === null)) return { ok: false };
       const stepAnchor = eng.computeAnchorForSnapshot(
         market,
-        hedgePrice,
+        freshStrc.price,
         cfg.minCappedCr,
-        stepNowMs,
+        checkNowMs,
         freshStrc.source === 'binance_connector',
       );
-      if (!stepAnchor.ok || stepAnchor.anchorCr !== anchorCr) break;
-    }
+      if (!stepAnchor.ok || stepAnchor.anchorCr !== anchorCr) return { ok: false };
+      return { ok: true, hedgePrice: freshStrc.price };
+    };
+    // P2 #5（L100）+ P0-3：全局行情/锚价/金库异常一律 return 禁止穿透至 Kyber 通道
+    const marketCheck = validateStepMarketAndAnchor(stepNowMs);
+    if (!marketCheck.ok) { await flushEoaRollover(); return; }
+    hedgePrice = marketCheck.hedgePrice;
 
     const rawLimit = navPriceUsd * (1 - tier.discountPct / 100);
     const limitPriceUsd = isVaultLive
@@ -1042,14 +1104,23 @@ export async function syncBuyLadder(eng: ExecEngineHost,
     if (limitPriceUsd <= 0) continue;
 
     if (eng.mode === 'live') {
-      if (!tradeAddr || !opAddr || !eng.wallet) break;
+      if (!tradeAddr || !opAddr || !eng.wallet) { await flushEoaRollover(); return; }
       const { provisionalAccountedOrderRaw } = computeProvisionalBudgetOverlap(stepTracking);
       const effectiveRaw = BigInt(Math.round(plan.effectiveUsdc * 1e6));
       const openRequiredRaw = effectiveRaw > provisionalAccountedOrderRaw ? effectiveRaw - provisionalAccountedOrderRaw : 0n;
       const tierRaw = BigInt(Math.round(cowUsdc * 1e6));
       const requiredRaw = openRequiredRaw > tierRaw ? openRequiredRaw : tierRaw;
-      if (!tierWallet || BigInt(tierWallet.usdcBalanceRaw) < requiredRaw || BigInt(tierWallet.usdcAllowanceRaw) < requiredRaw
-        || (postFill.conservativeUsdcBalRaw !== null && postFill.conservativeUsdcBalRaw < requiredRaw)
+      // P2-45（L208/L089）：钱包共享 USDC 余额校验须同时扣除 Kyber 在途活买单毛额
+      const kyberLiveNow = computeKyberCommittedUsdc(
+        eng.store.listActiveKyberOrders(eng.mode),
+        eng.store.listKyberDust(eng.kyberDustWalletAddress()),
+        stepNowSec,
+        { scope: kyberScope, refreshLeadSec: cfg.refreshLeadSec },
+      );
+      const kyberLiveGrossRaw = BigInt(Math.round(kyberLiveNow.liveGrossUsdc * 1e6));
+      const requiredBalRaw = requiredRaw + kyberLiveGrossRaw;
+      if (!tierWallet || BigInt(tierWallet.usdcBalanceRaw) < requiredBalRaw || BigInt(tierWallet.usdcAllowanceRaw) < requiredRaw
+        || (postFill.conservativeUsdcBalRaw !== null && postFill.conservativeUsdcBalRaw < requiredBalRaw)
         || (postFill.conservativeUsdcAllowRaw !== null && postFill.conservativeUsdcAllowRaw < requiredRaw)) continue;
       // P0-2：接力新单导致毛敞口超过已预检敞口或 1x maxTotalUsdc（且无链上余额/授权物理封顶）时，按实际可同时成交总毛敞口复核 Binance 保证金
       if (eng.hedger.configured()) {
@@ -1063,11 +1134,29 @@ export async function syncBuyLadder(eng: ExecEngineHost,
           } catch (err) {
             eng.lastMarginPreflightResult = { ok: false, reason: `Binance 保证金预检失败：${sanitizeExecError(err)}` };
           }
-          if (!eng.isQuoteContextValid(tickEpoch, tickSessionId) || eng.wallet !== signingWallet) break;
+          if (!eng.isQuoteContextValid(tickEpoch, tickSessionId) || eng.wallet !== signingWallet) { await flushEoaRollover(); return; }
           if (!eng.lastMarginPreflightResult.ok) {
             eng.blockReason = eng.lastMarginPreflightResult.reason ?? 'Binance 账户可用保证金不足以覆盖重叠接力并发买单敞口，暂停挂接力新单';
-            continue;
+            await flushEoaRollover();
+            return;
           }
+          // P2-40（L091）：await checkOpenMarginPreflight 返回后重读时间、行情/锚价与链上金库态
+          stepNowMs = eng.now();
+          stepNowSec = Math.floor(stepNowMs / 1000);
+          if (eng.blockReason !== null || hasUndeliveredBuyCancel(stepNowSec) || eng.currentUnverifiedBuyFills().length > 0) {
+            await flushEoaRollover();
+            return;
+          }
+          if (isVaultLive) {
+            const minHeight = signingWallet?.mode === 'vault' ? (eng.getVaultReadHistory(signingWallet)?.height ?? 0) : 0;
+            if (eng.onchainWallet !== tierWallet || eng.onchainVault !== tierVault || !tierVault || tierVault.error
+              || vaultSigningError(tierVault, walletExpectedOwner(signingWallet!), tierWallet, stepNowMs, minHeight)) {
+              return;
+            }
+          }
+          const postPreflightMarket = validateStepMarketAndAnchor(stepNowMs);
+          if (!postPreflightMarket.ok) { await flushEoaRollover(); return; }
+          hedgePrice = postPreflightMarket.hedgePrice;
         }
       }
       if (!strcRules || hedgePrice === null) continue;
@@ -1124,7 +1213,7 @@ export async function syncBuyLadder(eng: ExecEngineHost,
     const buyTokenLower = baseAsset === 'apyUSD' ? APY_LOWER : APX_LOWER;
 
     if (eng.mode === 'observe') {
-      if (!eng.isQuoteContextValid(tickEpoch, tickSessionId)) break;
+      if (!eng.isQuoteContextValid(tickEpoch, tickSessionId)) { await flushEoaRollover(); return; }
       const uid = `obs-buy-${baseAsset === 'apyUSD' ? 'apy-' : ''}t${idx}-${stepNowMs}-${Math.floor(Math.random() * 1000)}`;
       const obsRec: ApyxCowOrderRecord = {
         orderUid: uid,
@@ -1163,13 +1252,16 @@ export async function syncBuyLadder(eng: ExecEngineHost,
     }
 
     // 实盘：再次复核控制代次 -> 签名 -> L095/L212 先落库 prepared -> POST /api/v1/orders（登记至 inFlightOrderSubmits 供急停/撤单同步等待）
-    if (!eng.isQuoteContextValid(tickEpoch, tickSessionId)) break;
+    if (!eng.isQuoteContextValid(tickEpoch, tickSessionId)) { await flushEoaRollover(); return; }
     const lossReason = eng.dailyLossReason(eng.now(), eng.configState.config);
     if (lossReason) {
       await eng.triggerHalt(lossReason);
-      break;
+      return;
     }
-    if (eng.configState.config !== cfg || eng.hedger.activeInFlightCount() > 0 || eng.hedger.executionVersion() !== hedgeVersion) break;
+    if (eng.configState.config !== cfg || eng.hedger.activeInFlightCount() > 0 || eng.hedger.executionVersion() !== hedgeVersion) {
+      await flushEoaRollover();
+      return;
+    }
     let releaseL205Quota: (() => void) | undefined;
     if (eng.l205Coordinator) {
       const orderNotionalUsd = cowUsdc * Math.max(effectiveHedgeRatio, 1);
@@ -1180,7 +1272,8 @@ export async function syncBuyLadder(eng: ExecEngineHost,
       });
       if (!quota.ok) {
         eng.blockReason = quota.reason;
-        continue;
+        await flushEoaRollover();
+        return;
       }
       releaseL205Quota = quota.release;
     }
@@ -1190,7 +1283,7 @@ export async function syncBuyLadder(eng: ExecEngineHost,
     } catch (err) {
       try { releaseL205Quota?.(); } catch { /* best effort */ }
       await eng.triggerHalt(sanitizeExecError(err));
-      break;
+      return;
     }
     const opKey = walletOperatorPrivateKey(diskWallet);
     const buyVaultDomain = isVaultLive ? walletVaultDomain(diskWallet)! : null;
@@ -1269,8 +1362,15 @@ export async function syncBuyLadder(eng: ExecEngineHost,
       operatorAddress: opAddr!,
       vaultEpoch: signed.vaultEpoch !== null ? signed.vaultEpoch.toString() : null,
     };
-    // UID 取决于完整签名条款及秒级 validTo，重启或同秒重挂可能再次得到相同 UID。
-    if (!eng.store.insertCowOrder(rec)) {
+    // UID 取决于完整签名条款及秒级 validTo，重启或同秒重挂可能再次得到相同 UID；P2-40 异常时必释放 L205 配额
+    let inserted = false;
+    try {
+      inserted = eng.store.insertCowOrder(rec);
+    } catch (err) {
+      try { releaseL205Quota?.(); } catch { /* best effort */ }
+      throw err;
+    }
+    if (!inserted) {
       try { releaseL205Quota?.(); } catch { /* best effort */ }
       continue;
     }
@@ -1332,11 +1432,11 @@ export async function syncBuyLadder(eng: ExecEngineHost,
     if (cowFreezeReason) {
       eng.freezeCowBuyLadder(cowFreezeReason);
       await eng.cancelAllActiveBuyOrders(cowFreezeReason, signal, 0);
-      break;
+      return;
     }
     if (vaultRejected) {
-      // 链上金库拒签说明 epoch/paused/护栏/owner 可能已变更，立即中断后续档位交由下一拍重跑完整 checkRiskAndMaybeHalt 与余额预检
-      break;
+      // 链上金库拒签说明 epoch/paused/护栏/owner 可能已变更，立即 return 禁止穿透至 Kyber 通道，交由下一拍重跑完整 checkRiskAndMaybeHalt 与余额预检
+      return;
     }
     // EOA 模式仅在接力新单确认 open 且未发生并发暂停/切态时，将原临期旧单纳入统一批量免费撤单队列（新单拒收/超时失败则保留旧单护航）
     if (postedOpen && openRelayTail && !isVaultLive) {
@@ -1345,12 +1445,10 @@ export async function syncBuyLadder(eng: ExecEngineHost,
   }
 
   // 4) EOA / 观察模式：所有档位接力新单落盘 open 后，合并 1 次批量撤掉被替换的临期旧单并原子落盘 eoa_rollover_canceled（Vault 保持 0 Gas 自然到期）
-  if (rolloverCancelTargets.length > 0 && !isVaultLive && eng.isQuoteContextValid(tickEpoch, tickSessionId)) {
-    await eng.cancelOrderBatch(rolloverCancelTargets, COW_ROLLOVER_CANCEL_REASON, signal, { rolloverCancel: true });
-  }
+  await flushEoaRollover();
 
   // 5) 同步并行 KyberSwap DSLO 买单梯队（与 CoW 共享 maxTotalUsdc 预算与 Binance 对冲额度，不阻塞 CoW）
-  if (eng.isQuoteContextValid(tickEpoch, tickSessionId)) {
+  if (eng.isQuoteContextValid(tickEpoch, tickSessionId) && (eng.mode !== 'live' || eng.blockReason === null)) {
     await eng.kyberChannel.syncBuyLadder(eng.kyberHost(tickEpoch, tickSessionId), {
       anchor,
       snap,
@@ -1393,6 +1491,27 @@ export async function cancelAllActiveBuyOrders(eng: ExecEngineHost,
   const scope = options.cowOrder;
   if (scope) {
     await eng.retryUidOnlyCowCancels(signal, scope);
+    // P1-D14（L225/L212）：CoW 预对冲终局盈余停机后同步按同 (vault, binanceAccountKey) 逐单硬撤活跃实盘 Kyber 买单与观察单
+    const vault = eng.vaultAddress();
+    const scopeVault = lower(scope.vaultAddress ?? scope.owner);
+    const scopeAccount = scope.binanceAccountKey ?? null;
+    const activeKyber = eng.store.listActiveKyberOrders().filter(o => o.side === 'buy' && nowSec < o.expiredAt);
+    const liveVaultAll = vault && scopeVault === vault
+      ? activeKyber.filter(o => isLiveKyberOrderInVault(o, vault) && !eng.hasProvenKyberCancel(o))
+      : [];
+    const scopedLiveKyber = liveVaultAll.filter(o => (o.binanceAccountKey ?? null) === scopeAccount);
+    const hasOtherAccountKyber = liveVaultAll.some(o => (o.binanceAccountKey ?? null) !== scopeAccount);
+    const observedKyber = activeKyber.filter(o => o.mode === 'observe');
+    for (const [mode, orders] of [['observe', observedKyber], ['live', scopedLiveKyber]] as const) {
+      if (orders.length === 0) continue;
+      await eng.kyberChannel.cancelOrderBatch({ ...eng.kyberHost(), getMode: () => mode }, orders, reason, signal, {
+        urgentGas: options.urgentGas,
+        forceAdvanceNonce: false,
+        allowAdvanceNonceFallback: !hasOtherAccountKyber,
+        keepCancelingOnFailure: true,
+        allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
+      });
+    }
     return;
   }
   const active = eng.store.listTrackingCowOrders().filter(
@@ -1547,12 +1666,48 @@ export async function retryUidOnlyCowCancels(eng: ExecEngineHost, signal: AbortS
     ...scope, limit: scope.walletMode === 'vault' ? VAULT_MAX_INVALIDATE_BATCH : COW_MAX_BATCH_CANCEL, retryMs: COW_UID_CANCEL_RETRY_MS,
   });
   try {
-    if (!orders.length) return;
-    const dispatchSignal = anySignal([signal, eng.loopStopCtrl.signal]);
-    eng.uidCancelDispatch = eng.cancelOrderBatch(orders, '终局到账与预对冲不同，按已登记的 CoW UID 撤单', dispatchSignal, {
-      cancelScope: 'uids', urgentGas: true, allowAfterTipReceipt: true,
-    });
-    await eng.uidCancelDispatch;
+    if (orders.length > 0) {
+      const dispatchSignal = anySignal([signal, eng.loopStopCtrl.signal]);
+      eng.uidCancelDispatch = eng.cancelOrderBatch(orders, '终局到账与预对冲不同，按已登记的 CoW UID 撤单', dispatchSignal, {
+        cancelScope: 'uids', urgentGas: true, allowAfterTipReceipt: true,
+      });
+      await eng.uidCancelDispatch;
+    } else if (scope.walletMode === 'vault' && scope.vaultAddress && eng.store.listPendingVaultTxs(scope.vaultAddress).length === 0) {
+      // P1-D14：同作用域停机若因先前高 Gas 或 CoW 撤单占 nonce 导致实盘 Kyber 撤单未发出，在 nonce 空闲时补派逐单硬撤
+      const nowSec = Math.floor(eng.now() / 1000);
+      const vaultLower = scope.vaultAddress.toLowerCase();
+      const host = { ...eng.kyberHost(), getMode: () => 'live' as const };
+      const allLiveVaultKyber = eng.store.listActiveKyberOrders('live')
+        .filter(o => o.side === 'buy' && nowSec < o.expiredAt && isLiveKyberOrderInVault(o, vaultLower) && !eng.hasProvenKyberCancel(o));
+      const pendingKyberCancels = allLiveVaultKyber.filter(o =>
+        o.status === 'canceling'
+        && o.cancelRequestedAt === null
+        && (scope.accountKey === undefined || (o.binanceAccountKey ?? null) === scope.accountKey)
+        && !eng.kyberChannel.hasPendingCancel(host, o),
+      );
+      if (pendingKyberCancels.length > 0) {
+        const cancelHashes = new Set(pendingKyberCancels.map(o => o.orderHash.toLowerCase()));
+        const cancelAccounts = new Set(pendingKyberCancels.map(o => o.binanceAccountKey ?? null));
+        const hasOtherAccountKyber = allLiveVaultKyber.some(
+          o => !cancelHashes.has(o.orderHash.toLowerCase()) && !cancelAccounts.has(o.binanceAccountKey ?? null),
+        );
+        const dispatchSignal = anySignal([signal, eng.loopStopCtrl.signal]);
+        eng.uidCancelDispatch = eng.kyberChannel.cancelOrderBatch(
+          host,
+          pendingKyberCancels,
+          '终局到账与预对冲不同，补撤同作用域 Kyber 活买单',
+          dispatchSignal,
+          {
+            urgentGas: true,
+            forceAdvanceNonce: false,
+            allowAdvanceNonceFallback: !hasOtherAccountKyber,
+            keepCancelingOnFailure: true,
+            allowAfterTipReceipt: true,
+          },
+        );
+        await eng.uidCancelDispatch;
+      }
+    }
   } finally {
     eng.uidCancelDispatch = null;
     eng.scheduleUidOnlyCowCancelWake(signal);
@@ -1826,6 +1981,38 @@ export async function cancelOrderBatch(eng: ExecEngineHost,
       || res.errorCode === 'gas_too_high'
       || (res.errorCode === 'low_eth_gas' && toCancelNow.length >= 2 && ethWeiNow >= VAULT_DRAIN_MIN_ETH_WEI)
     );
+    // P0-4（L222）：若因同 nonce 在途逐单撤单不相交被拒（vault_tx_pending），在允许范围内按并集覆盖或升级 bump_epoch
+    if (!res.tx && res.errorCode === 'vault_tx_pending' && options.urgentGas && !uidOnly) {
+      const pendingInvalidateUids = new Set<string>();
+      for (const tx of eng.store.listPendingVaultTxs(tradeAddr)) {
+        if (tx.kind === 'invalidate_orders') {
+          for (const u of tx.orderUids) pendingInvalidateUids.add(u.toLowerCase());
+        }
+      }
+      if (pendingInvalidateUids.size > 0) {
+        const unionUids = [...new Set([...pendingInvalidateUids, ...action.orderUids])];
+        if (unionUids.length <= VAULT_MAX_INVALIDATE_BATCH) {
+          res = await eng.executeVaultOperatorTx({ kind: 'invalidate_orders', orderUids: unionUids }, {
+            reason: `${reason}（同 nonce 并集覆盖在途撤单）`,
+            signal,
+            throwOnError: false,
+            urgentGas: true,
+            allowAfterTipReceipt,
+            scopedCowCancel: false,
+          });
+        } else if (!requiresUidInvalidation) {
+          usedBumpEpoch = true;
+          coveredOrders = toCancelNow;
+          res = await eng.executeVaultOperatorTx({ kind: 'bump_epoch' }, {
+            reason: `${reason}（同 nonce 撤单并集超批限，自动升级 bumpOrderEpoch）`,
+            signal,
+            throwOnError: false,
+            urgentGas: true,
+            allowAfterTipReceipt,
+          });
+        }
+      }
+    }
     if (canTryBumpFallback && !requiresUidInvalidation && (allowAfterTipReceipt || eng.store.listPendingVaultTxs(tradeAddr).length === 0)) {
       // P1-10 + L084：高 Gas / 费用超限（且 Operator 仍有非零 ETH）时自动回退省 8x Gas 的 O(1) bumpOrderEpoch（启用减险独立高 Gas 预算）
       eng.log(`Vault invalidateOrders 因 ${res.errorCode} 受阻，自动回退 O(1) bumpOrderEpoch() 全撤`);
@@ -1839,13 +2026,14 @@ export async function cancelOrderBatch(eng: ExecEngineHost,
         allowAfterTipReceipt,
       });
     } else if (canTryBumpFallback && requiresUidInvalidation && !options.urgentGas && res.errorCode === 'fee_too_high' && (allowAfterTipReceipt || eng.store.listPendingVaultTxs(tradeAddr).length === 0)) {
-      // 需要保留同金库其他订单时，启用减险 Gas 预算重试按 UID 作废。
+      // 需要保留同金库其他订单时，启用减险 Gas 预算重试按 UID 作废（P2-49 透传 scopedCowCancel）。
       res = await eng.executeVaultOperatorTx(action, {
         reason: `${reason}（L084 高 Gas 减险通道）`,
         signal,
         throwOnError: false,
         urgentGas: true,
         allowAfterTipReceipt,
+        scopedCowCancel: uidOnly,
       });
     }
   }

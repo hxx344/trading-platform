@@ -105,7 +105,7 @@ export interface ExecEngineHost {
   lastManualOnchainRefresh: { epoch: number; at: number } | null;
   manualOnchainRefreshInflight: { epoch: number; promise: Promise<void> } | null;
   lastViewedAt: number;
-  readonly vaultReadHistory: Map<string, { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null }>;
+  readonly vaultReadHistory: Map<string, { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null; corroborated: boolean }>;
   pendingAutoResume: {
     intent: ApyxExecRuntimeIntent;
     createdAt: number;
@@ -118,6 +118,8 @@ export interface ExecEngineHost {
   l205BlockedReason: string | null;
   lastL205CheckAt: number;
   lastL205HedgeVersion: number;
+  l205CheckSeq: number;
+  l205CheckAppliedSeq: number;
   readonly strcSamples: { at: number; price: number; venue: string }[];
   lastSeenCrRoundId: string | null;
   lastSeenCrValue: number | null;
@@ -134,7 +136,7 @@ export interface ExecEngineHost {
   readonly inFlightOrderSubmits: Set<Promise<void>>;
   readonly pendingHalts: Set<Promise<void>>;
   tickInflight: Promise<void> | null;
-  getVaultReadHistory(wallet: ApyxVaultWalletFile | null | undefined): { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null } | undefined;
+  getVaultReadHistory(wallet: ApyxVaultWalletFile | null | undefined): { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null; corroborated: boolean } | undefined;
   rpcForWallet(wallet: ApyxWalletFile | null, signal: AbortSignal): RpcClient;
   l205ExternalChecks(): { readLocalL205?: () => ReadonlyMap<string, string>; peerBusySymbols?: () => ReadonlySet<string> };
   releaseL205ActiveClaim(): void;

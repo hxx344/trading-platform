@@ -8,7 +8,7 @@ import { COW_CONTRACTS, ETH_MAINNET_CHAIN_ID, MAX_RPC_HEAD_JUMP_BLOCKS, isVaultR
 import { sanitizeExecError } from '../exec-types.ts';
 import type { ApyxApproveTxRecord, ApyxExecWalletFingerprint, ApyxWalletMode } from '../exec-types.ts';
 import { APYX_REMOVE_INVALID_WALLET_CONFIRM, broadcastSignedTransaction, buildVaultOwnerCalldata, checkLegacyNonceBeforeSigning, checkRotationNonce, cleanApyxWalletTemps, createFailoverEthMainnetRpc, hasApyxWalletFile, parseApyxWalletRpcConfig, parseApyxWalletSetup, parseDecimalToRaw, planApproveTransaction, readApyxWallet, readLegacyDeployIdentity, readOnchainVaultWalletState, readOnchainWalletState, removeApyxWallet, resetFailoverHeadState, resolveWalletRpcUrls, signApproveTransaction, tokenContractFor, walletExpectedCodeHash, walletExpectedOwner, walletModeOf, walletOperatorAddress, walletOperatorPrivateKey, walletRpcHost, walletTradingAddress, walletVaultAddress, walletVaultDomain, walletWithRotatedOperator, writeApyxWallet } from '../wallet.ts';
-import type { ApyxApproveToken, ApyxOnchainVaultState, ApyxOnchainWalletState, ApyxVaultWalletFile, ApyxWalletFile, VaultOwnerCalldataReply } from '../wallet.ts';
+import type { ApyxApproveToken, ApyxOnchainVaultState, ApyxOnchainWalletState, ApyxVaultWalletFile, ApyxWalletFile, FailoverEthMainnetRpc, VaultOwnerCalldataReply } from '../wallet.ts';
 import type { ExecEngineHost } from './context.ts';
 import { EMPTY_OWNER, MANUAL_ONCHAIN_REFRESH_COOLDOWN_MS, VAULT_REJECT_REFRESH_COOLDOWN_MS, VIEWER_ACTIVE_TTL_MS, WALLET_POLL_FAST_MS, WALLET_POLL_IDLE_MS, WALLET_POLL_RUNNING_MS, WALLET_POLL_VIEWER_MS, hashPayload, vaultIdentityError } from './types.ts';
 import type { ApyxExecStateView } from './types.ts';
@@ -17,22 +17,27 @@ function vaultHistoryKey(eng: ExecEngineHost, wallet: ApyxVaultWalletFile): stri
   return `${lower(wallet.vaultAddress)}:${walletOperatorAddress(wallet)}:${walletExpectedCodeHash(wallet) ?? ''}`;
 }
 
-export function getVaultReadHistory(eng: ExecEngineHost, wallet: ApyxVaultWalletFile | null | undefined): { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null } | undefined {
+export function getVaultReadHistory(eng: ExecEngineHost, wallet: ApyxVaultWalletFile | null | undefined): { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null; corroborated: boolean } | undefined {
   if (!wallet || wallet.mode !== 'vault') return undefined;
   return eng.vaultReadHistory.get(vaultHistoryKey(eng, wallet));
 }
 
-function setVaultReadHistory(eng: ExecEngineHost, wallet: ApyxVaultWalletFile, entry: { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null }): void {
+function setVaultReadHistory(eng: ExecEngineHost, wallet: ApyxVaultWalletFile, entry: { height: number; observedAtMs: number; budget: ApyxOnchainWalletState | null; corroborated: boolean }): void {
   eng.vaultReadHistory.set(vaultHistoryKey(eng, wallet), entry);
 }
 
 export function rpcForWallet(eng: ExecEngineHost, wallet: ApyxWalletFile | null, signal: AbortSignal): RpcClient {
   const urls = resolveWalletRpcUrls(wallet);
-  const onWatermarkHealed = (newHeight: number, observedAtMs: number): void => {
+  const onWatermarkHealed = (newHeight: number, observedAtMs: number, corroboratedCount?: number): void => {
     if (wallet?.mode !== 'vault') return;
     const prev = eng.getVaultReadHistory(wallet);
     if (prev && prev.height - newHeight > MAX_RPC_HEAD_JUMP_BLOCKS) {
-      setVaultReadHistory(eng, wallet, { height: newHeight, observedAtMs, budget: null });
+      setVaultReadHistory(eng, wallet, {
+        height: newHeight,
+        observedAtMs,
+        budget: null,
+        corroborated: (corroboratedCount ?? 0) >= 2,
+      });
       eng.log(`主网多 RPC 高水位自愈至 #${newHeight}，已同步下调金库已核实高度基线（原 #${prev.height}）`);
     }
   };
@@ -318,7 +323,13 @@ function bindWallet(eng: ExecEngineHost, body: unknown, rotate: boolean): Promis
       throw new ContractError(409, 'live_running', '实盘运行中禁止更换热钱包，请先停止实盘');
     }
     if (!rotate && eng.wallet) {
-      throw new ContractError(409, 'wallet_exists', '已录入热钱包，如需更换请先移除当前热钱包');
+      // P1-D2（L207）：首次录入前先核对磁盘钱包未被吊销或替换，防止已删除钱包误阻断重绑或静默覆盖新钱包
+      if (!hasApyxWalletFile(eng.dataDir)) {
+        purgeRevokedWalletMemory(eng);
+      } else {
+        eng.requireActiveWalletOnDisk();
+        throw new ContractError(409, 'wallet_exists', '已录入热钱包，如需更换请先移除当前热钱包');
+      }
     }
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
     const before = rotate ? requireRotationWallet(eng) : null;
@@ -388,10 +399,17 @@ function bindWallet(eng: ExecEngineHost, body: unknown, rotate: boolean): Promis
       const usable = !preOnchainVault.error
         && preOnchainVault.paused === false
         && !vaultIdentityError(preOnchainVault, walletExpectedOwner(parsed.wallet));
+      const consensus = (rpc as Partial<FailoverEthMainnetRpc>).getHeadConsensus?.();
+      const corroborated = Boolean(
+        consensus
+        && consensus.corroboratedCount >= 2
+        && Math.abs(preOnchainWallet.blockNumber - consensus.highestBlock) <= 2,
+      );
       setVaultReadHistory(eng, parsed.wallet, {
         height: preOnchainWallet.blockNumber,
         observedAtMs: eng.now(),
         budget: usable ? preOnchainWallet : null,
+        corroborated,
       });
     }
     eng.walletEpoch++;
@@ -486,6 +504,9 @@ export function requireActiveWalletOnDisk(eng: ExecEngineHost): ApyxWalletFile {
 
 export async function updateWalletRpc(eng: ExecEngineHost, body: unknown): Promise<ApyxExecStateView> {
   return eng.enqueueLifecycle(async () => {
+    if (eng.closed || eng.draining) {
+      throw new ContractError(503, 'stopping', '服务正在停止，禁止更换以太坊主网 RPC 节点');
+    }
     if (
       (eng.mode === 'live' && eng.status === 'running')
       || eng.pendingAutoResume?.intent.mode === 'live'
@@ -541,6 +562,8 @@ export async function resetWallet(eng: ExecEngineHost, body: unknown): Promise<A
       }
     } else {
       if (!tradeAddr || !eng.wallet) throw new ContractError(409, 'wallet_missing', '当前未录入热钱包');
+      // P1-D2（L207）：内存非空分支删除磁盘文件前必须先核对磁盘仍为同一钱包，严禁按旧地址误删替换后的新钱包
+      eng.requireActiveWalletOnDisk();
       if (typeof raw.confirm !== 'string' || lower(raw.confirm.trim()) !== tradeAddr) {
         throw new ContractError(400, 'confirm_mismatch', eng.walletMode() === 'vault' ? '确认地址与当前 Vault 金库地址不一致' : '确认地址与当前热钱包地址不一致');
       }
@@ -703,9 +726,33 @@ async function readBoundVault(eng: ExecEngineHost, rpc: RpcClient, wallet: ApyxV
     walletVaultDomain(wallet)!,
     eng.now,
   );
-  const prevHistory = eng.getVaultReadHistory(historyWallet);
-  const seenHeight = prevHistory?.height ?? 0;
   const nowMs = eng.now();
+  const consensus = (rpc as Partial<FailoverEthMainnetRpc>).getHeadConsensus?.();
+  const multiNodeFreshConsensus = Boolean(
+    consensus
+    && consensus.corroboratedCount >= 2
+    && Math.abs(state.onchain.blockNumber - consensus.highestBlock) <= 2
+    && vaultHeadIsCurrent(state.onchain.blockNumber, state.onchain.blockTimestamp, nowMs, 0),
+  );
+  let prevHistory = eng.getVaultReadHistory(historyWallet);
+  // P1-D3（L223）：若历史高水位仅由单源写入（未获多节点背书）且更换健康节点池后已有 >=2 节点新鲜共识，允许自愈下调，同时保留正常小幅滞后拦截
+  if (
+    prevHistory
+    && !prevHistory.corroborated
+    && prevHistory.height - state.onchain.blockNumber > MAX_RPC_HEAD_JUMP_BLOCKS
+    && multiNodeFreshConsensus
+  ) {
+    const healedEntry = {
+      height: state.onchain.blockNumber,
+      observedAtMs: nowMs,
+      budget: null,
+      corroborated: true,
+    };
+    if (recordHistory) setVaultReadHistory(eng, historyWallet, healedEntry);
+    eng.log(`金库多节点新鲜共识（${consensus!.corroboratedCount} 节点）自愈下调未背书高水位：#${prevHistory.height} -> #${state.onchain.blockNumber}`);
+    prevHistory = healedEntry;
+  }
+  const seenHeight = prevHistory?.height ?? 0;
   const maxHeight = prevHistory && prevHistory.height > 0
     ? prevHistory.height + Math.ceil(Math.max(0, nowMs - prevHistory.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
     : undefined;
@@ -721,21 +768,36 @@ async function readBoundVault(eng: ExecEngineHost, rpc: RpcClient, wallet: ApyxV
     const usable = !state.vault.error
       && state.vault.paused === false
       && !vaultIdentityError(state.vault, walletExpectedOwner(wallet));
-    setVaultReadHistory(eng, wallet, { height: state.onchain.blockNumber, observedAtMs: nowMs, budget: usable ? state.onchain : null });
+    const corroborated = multiNodeFreshConsensus || Boolean(
+      prevHistory?.corroborated
+      && state.onchain.blockNumber >= prevHistory.height
+      && state.onchain.blockNumber - prevHistory.height <= MAX_RPC_HEAD_JUMP_BLOCKS,
+    );
+    setVaultReadHistory(eng, wallet, {
+      height: state.onchain.blockNumber,
+      observedAtMs: nowMs,
+      budget: usable ? state.onchain : null,
+      corroborated,
+    });
   }
   return { ...state, headCurrent: currentHead, headBoundsValid };
 }
 
 export async function ownerCalldata(eng: ExecEngineHost, body: unknown): Promise<VaultOwnerCalldataReply> {
   const raw = body as Record<string, unknown> | null;
+  if (!eng.wallet) throw new ContractError(409, 'vault_mode_required', '请先绑定金库');
+  // P1-D2（L207）：生成冷钱包 Owner calldata 前后均核对磁盘钱包未被吊销或替换
+  const disk = eng.requireActiveWalletOnDisk();
+  if (disk.mode !== 'vault') throw new ContractError(409, 'vault_mode_required', '请先绑定金库');
   const wallet = eng.wallet;
-  if (wallet?.mode !== 'vault') throw new ContractError(409, 'vault_mode_required', '请先绑定金库');
+  if (wallet.mode !== 'vault') throw new ContractError(409, 'vault_mode_required', '请先绑定金库');
   if (raw?.vaultAddress !== undefined && (typeof raw.vaultAddress !== 'string' || lower(raw.vaultAddress.trim()) !== lower(wallet.vaultAddress))) {
     throw new ContractError(409, 'vault_mismatch', '交易目标与当前绑定金库不一致');
   }
   const rpc = eng.rpcForWallet(wallet, eng.ioStopCtrl.signal);
   const { vault } = await readBoundVault(eng, rpc, wallet);
   if (eng.closed || eng.wallet !== wallet) throw new ContractError(409, 'wallet_changed', '核验期间钱包已更换');
+  eng.requireActiveWalletOnDisk();
   if (!vault.codeVerified) throw new ContractError(409, 'vault_code_mismatch', vault.error ?? '无法核实金库字节码指纹');
   const reply = buildVaultOwnerCalldata(body, { vaultAddress: wallet.vaultAddress, operatorAddress: walletOperatorAddress(wallet) });
   const recovery = isVaultRecoveryAction({ action: reply.action, amount: raw?.amount, newOperator: raw?.newOperator });

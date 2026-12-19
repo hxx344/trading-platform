@@ -3,16 +3,26 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { AbiCoder, toQuantity } from 'ethers';
-import { APYX_CONTRACTS, COW_CONTRACTS } from '../src/apyx/contracts.ts';
+import { AbiCoder, Transaction, toQuantity } from 'ethers';
+import { APYX_CONTRACTS, COW_CONTRACTS, KYBER_DSLO_CONTRACTS } from '../src/apyx/contracts.ts';
 import { signCowOrder } from '../src/apyx/cow-eip712.ts';
 import { createCowClient, CowApiError, type CowClient } from '../src/apyx/cow-client.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
 import { cowProofKey } from '../src/apyx/exec-store.ts';
 import { restoreCowProof } from '../src/apyx/cow-finality.ts';
 import { DEFAULT_APYX_EXEC_CONFIG } from '../src/apyx/exec-types.ts';
+import {
+  computeKyberOrderDigest,
+  encodeKyberLinearGetters,
+  encodeKyberStandardPredicate,
+  packKyberFeeConfig,
+  type KyberDsloOrder,
+} from '../src/apyx/kyber-eip712.ts';
+import { serializeKyberOrder } from '../src/apyx/kyber-engine.ts';
 import { createApyxStrcClient } from '../src/apyx/strc.ts';
-import { matchesFinalizedCowTrade, readOnchainCowFilledAmount } from '../src/apyx/wallet.ts';
+import { encodeCancelProtocolOrdersCall, ZERO_ADDRESS } from '../src/apyx/vault-codec.ts';
+import { matchesFinalizedCowTrade, planVaultOperatorTx, readOnchainCowFilledAmount, signVaultOperatorTx } from '../src/apyx/wallet.ts';
+import { ContractError } from '../src/contracts.ts';
 import { type RpcCall, type RpcClient } from '../src/mev/rpc.ts';
 import {
   cowReport,
@@ -1151,22 +1161,82 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
     let historyUnavailable = false;
     const cow = makeFakeCow({ failList: () => historyUnavailable });
     const peerUids = new Set<string>();
-    let lookupFailures = 0, gasRefusals = 0, expensiveGas = preHedged;
+    let lookupFailures = 0, gasRefusals = 0, kyberGasRefusals = 0, expensiveGas = preHedged;
+    const kyberCancelTxs: string[] = [];
+    const getters54001 = encodeKyberLinearGetters(100n, 110n);
+    const kyberOrder54001: KyberDsloOrder = {
+      salt: 54001n,
+      makerAsset: APYX_CONTRACTS.usdc.toLowerCase(),
+      takerAsset: APYX_CONTRACTS.apxUsd.toLowerCase(),
+      maker: world.vaultAddress.toLowerCase(),
+      receiver: world.vaultAddress.toLowerCase(),
+      allowedSender: ZERO_ADDRESS,
+      makingAmount: 100n,
+      takingAmount: 110n,
+      feeConfig: packKyberFeeConfig(KYBER_DSLO_CONTRACTS.feeRecipient, 0, false),
+      makerAssetData: '0x',
+      takerAssetData: '0x',
+      getMakerAmount: getters54001.getMakerAmount,
+      getTakerAmount: getters54001.getTakerAmount,
+      predicate: encodeKyberStandardPredicate(world.vaultAddress, 0n, Math.floor(now / 1000) + 300),
+      interaction: '0x',
+    };
+    const cancelProtoSel = encodeCancelProtocolOrdersCall([kyberOrder54001]).slice(0, 10).toLowerCase();
+    const isCancelProtoCall = (params: readonly unknown[]) => {
+      const txObj = params[0] as { data?: string } | undefined;
+      return typeof txObj?.data === 'string' && txObj.data.toLowerCase().startsWith(cancelProtoSel);
+    };
     const getOrder = cow.client.getOrder;
     cow.client.getOrder = async (uid, signal) => {
       if (peerUids.has(uid)) { lookupFailures++; throw new Error('CoW 单查 503'); }
       return getOrder(uid, signal);
     };
-    const rpc: RpcClient = { ...world.rpc, async batch(calls) {
-      const replies = await world.rpc.batch(calls);
-      return calls.map((call, i) => {
-        if (expensiveGas && call.method === 'eth_estimateGas') {
-          gasRefusals++;
-          return { ok: true, result: toQuantity(8_000_000n) };
+    const rpc: RpcClient = {
+      async request(method, params = []) {
+        if (method === 'eth_call' && isCancelProtoCall(params)) return '0x';
+        if (method === 'eth_estimateGas' && isCancelProtoCall(params)) {
+          if (expensiveGas) { kyberGasRefusals++; return toQuantity(8_000_000n); }
+          return toQuantity(65_000n);
         }
-        return replies[i]!;
-      });
-    } };
+        if (method === 'eth_sendRawTransaction') {
+          const parsedTx = Transaction.from(String(params[0]));
+          if (parsedTx.data.toLowerCase().startsWith(cancelProtoSel)) {
+            const h = parsedTx.hash!.toLowerCase();
+            if (!kyberCancelTxs.includes(h)) kyberCancelTxs.push(h);
+            return h;
+          }
+        }
+        const res = await world.rpc.request(method, params);
+        if (method === 'eth_getTransactionCount' && String(params[0] ?? '').toLowerCase() === TEST_ADDR && kyberCancelTxs.length > 0) {
+          return toQuantity(BigInt(String(res)) + BigInt(kyberCancelTxs.length));
+        }
+        return res;
+      },
+      async batch(calls) {
+        const out = [];
+        for (const call of calls) {
+          if (call.method === 'eth_call' && isCancelProtoCall(call.params)) {
+            out.push({ ok: true as const, result: '0x' });
+            continue;
+          }
+          if (call.method === 'eth_estimateGas' && isCancelProtoCall(call.params)) {
+            if (expensiveGas) { kyberGasRefusals++; out.push({ ok: true as const, result: toQuantity(8_000_000n) }); }
+            else out.push({ ok: true as const, result: toQuantity(65_000n) });
+            continue;
+          }
+          const [reply] = await world.rpc.batch([call]);
+          if (expensiveGas && call.method === 'eth_estimateGas') {
+            gasRefusals++;
+            out.push({ ok: true as const, result: toQuantity(8_000_000n) });
+          } else if (call.method === 'eth_getTransactionCount' && String(call.params[0] ?? '').toLowerCase() === TEST_ADDR && kyberCancelTxs.length > 0 && reply?.ok) {
+            out.push({ ok: true as const, result: toQuantity(BigInt(String(reply.result)) + BigInt(kyberCancelTxs.length)) });
+          } else {
+            out.push(reply!);
+          }
+        }
+        return out;
+      },
+    };
     const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1', shortQty: '0' });
     const open = () => new ApyxExecEngine({ dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }),
       binance: bn.connector, binanceBinding: BINANCE_BINDING, cowClient: cow.client, createRpcClient: () => rpc,
@@ -1200,8 +1270,15 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
           peerUids.add(peer.uid);
           if (i === 0) expiringUid = peer.uid;
         }
-        kyberHashes.push(seedExecKyberOrder(engine.store, world.vaultAddress, 54001, now),
-          seedExecKyberOrder(engine.store, world.vaultAddress, 54002, now, { binanceAccountKey: 'another-account' }));
+        const kyberHash54001 = computeKyberOrderDigest(kyberOrder54001);
+        seedExecKyberOrder(engine.store, world.vaultAddress, 54001, now, {
+          orderHash: kyberHash54001,
+          orderJson: serializeKyberOrder(kyberOrder54001),
+        });
+        kyberHashes.push(
+          kyberHash54001,
+          seedExecKyberOrder(engine.store, world.vaultAddress, 54002, now, { binanceAccountKey: 'another-account' }),
+        );
       }
       const positionId = 'original-buy';
       assert.ok(engine.store.claimProvisionalBuyFill({ orderUid: remote.uid, positionId, hedgeRatio: 1,
@@ -1280,7 +1357,14 @@ test('CoW 金库同一 FOK 重入后按最终到账恢复，原预对冲与未�
       assert.equal(engine.stateView().bootRecovered, true);
       if (preHedged) {
         for (const uid of peerUids) if (uid !== expiringUid) assert.equal(engine.store.getCowOrder(uid)?.status, 'canceled');
-        for (const hash of kyberHashes) assert.equal(engine.store.getKyberOrder(hash)?.status, 'open');
+        // P1-D14：同 (vault, binanceAccountKey) 的 Kyber 活买单 54001 须同步逐单硬撤，而他账户 54002 保留 open 且不推进 protocolNonce
+        const sameAcctKyber = engine.store.getKyberOrder(kyberHashes[0]!)!;
+        const otherAcctKyber = engine.store.getKyberOrder(kyberHashes[1]!)!;
+        assert.equal(sameAcctKyber.status, 'canceling');
+        assert.notEqual(sameAcctKyber.cancelRequestedAt, null, '同账户 Kyber 买单须经 cancelProtocolOrders 送达链上硬撤');
+        assert.equal(kyberCancelTxs.length, 1);
+        assert.equal(otherAcctKyber.status, 'open', '不同 Binance 账户的 Kyber 买单不得误撤');
+        if (!crashAfterFinalize) assert.ok(kyberGasRefusals >= 1);
         const vault = await world.getVaultStateView();
         assert.equal(vault.orderEpoch, 1n);
         assert.equal(vault.protocolNonce, 0n);
@@ -1418,18 +1502,39 @@ test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并�
         const [missing, shared] = peerUids;
         const y = insert(100, validTo);
         if (overlap) {
-          // 已登记的同 nonce 签名可以部分覆盖原批次；使用相同执行入口生成真实签名和在途记录。
-          await (engine as unknown as { executeVaultOperatorTx(a: { kind: 'invalidate_orders'; orderUids: string[] },
-            o: { reason: string; signal: AbortSignal; urgentGas: boolean; allowAfterTipReceipt: boolean; throwOnError: boolean }): Promise<unknown>; })
-            .executeVaultOperatorTx({ kind: 'invalidate_orders', orderUids: [shared!, y.uid] },
-              { reason: '部分覆盖的同 nonce 撤单', signal: ctrl.signal, urgentGas: true, allowAfterTipReceipt: true, throwOnError: true });
+          // P0-4：executeVaultOperatorTx 严禁同 nonce 逐单撤单仅部分覆盖在途批次（防子集吞噬）
+          await assert.rejects(
+            (engine as unknown as { executeVaultOperatorTx(a: { kind: 'invalidate_orders'; orderUids: string[] },
+              o: { reason: string; signal: AbortSignal; urgentGas: boolean; allowAfterTipReceipt: boolean; throwOnError: boolean }): Promise<unknown>; })
+              .executeVaultOperatorTx({ kind: 'invalidate_orders', orderUids: [shared!, y.uid] },
+                { reason: '部分覆盖的同 nonce 撤单', signal: ctrl.signal, urgentGas: true, allowAfterTipReceipt: true, throwOnError: true }),
+            (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'vault_tx_pending',
+          );
+          // 仍验证历史/外部遗留的部分覆盖同 nonce 交易到达时，对账能准确只补撤交集以外的 missing
+          const planned = await planVaultOperatorTx(world.rpc, world.vaultAddress, TEST_ADDR, world.binding.expectedCodeHash,
+            { kind: 'invalidate_orders', orderUids: [shared!, y.uid] }, {
+              urgentGas: true,
+              overrideNonce: first!.nonce,
+              minMaxFeePerGas: BigInt(first!.maxFeePerGas) * 2n,
+              minPriorityFeePerGas: BigInt(first!.maxPriorityFeePerGas) * 2n,
+            });
+          const signed = signVaultOperatorTx(planned, TEST_PK);
+          engine.store.insertVaultTx({
+            txHash: signed.hash, vaultAddress: world.vaultAddress, operatorAddress: TEST_ADDR,
+            kind: 'invalidate_orders', orderUids: [shared!, y.uid], nonce: first!.nonce,
+            gasLimit: planned.gasLimit.toString(), maxFeePerGas: planned.maxFeePerGas.toString(),
+            maxPriorityFeePerGas: planned.maxPriorityFeePerGas.toString(), worstFeeWei: planned.worstFeeWei.toString(),
+            status: 'sent', blockNumber: null, blockHash: null, createdAt: Date.now(), updatedAt: Date.now(), error: null,
+          });
+          await world.rpc.request('eth_sendRawTransaction', [signed.raw]);
         } else {
           await engine.emergencyCancel({ requestId: 'other-live-buy' }, 'test');
           assert.equal(engine.stateView().status, 'halted');
         }
         const winner = engine.store.listPendingVaultTxs(world.vaultAddress).find(tx => tx.txHash !== first!.txHash)!;
         assert.equal(winner.nonce, first!.nonce);
-        assert.deepEqual(winner.orderUids.toSorted(), (overlap ? [shared!, y.uid] : [y.uid]).sort());
+        // P0-4：emergencyCancel 遇同 nonce 在途撤单时自动按并集 [missing, y.uid] 覆盖，绝不吞噬原批
+        assert.deepEqual(winner.orderUids.toSorted(), (overlap ? [shared!, y.uid] : [missing!, y.uid]).sort());
         winnerHash = winner.txHash;
         await world.settle(y, bought.toString());
         await world.minePending();
@@ -1448,12 +1553,19 @@ test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并�
           assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 2);
         }
         winnerView = 'current';
-        await waitFor(() => engine.store.listRecentVaultTxs().some(tx => tx.nonce === first!.nonce + 1));
-        assert.ok(matchingChecks > 0, '只有重新读到与原交易替代证明一致的最终回执才补撤');
-        const txs = engine.store.listRecentVaultTxs();
-        assert.deepEqual(txs.find(tx => tx.nonce === first!.nonce + 1)?.orderUids, [missing!]);
-        assert.equal(txs.find(tx => tx.txHash === first!.txHash)?.status, 'replaced');
-        assert.equal(txs.find(tx => tx.txHash === winner.txHash)?.status, 'sent', '保留胜者原记录待巡检结算');
+        if (overlap) {
+          await waitFor(() => engine.store.listRecentVaultTxs().some(tx => tx.nonce === first!.nonce + 1));
+          assert.ok(matchingChecks > 0, '只有重新读到与原交易替代证明一致的最终回执才补撤');
+          const txs = engine.store.listRecentVaultTxs();
+          assert.deepEqual(txs.find(tx => tx.nonce === first!.nonce + 1)?.orderUids, [missing!]);
+          assert.equal(txs.find(tx => tx.txHash === first!.txHash)?.status, 'replaced');
+          assert.equal(txs.find(tx => tx.txHash === winner.txHash)?.status, 'sent', '保留胜者原记录待巡检结算');
+        } else {
+          await waitFor(() => engine.store.listRecentVaultTxs().find(tx => tx.txHash === first!.txHash)?.status === 'replaced');
+          assert.ok(matchingChecks > 0);
+          assert.equal(engine.store.listRecentVaultTxs().some(tx => tx.nonce === first!.nonce + 1), false, 'P0-4 并集已覆盖原 UID，无需补发下一 nonce');
+          assert.equal(engine.store.listRecentVaultTxs().find(tx => tx.txHash === winner.txHash)?.status, 'sent', '保留胜者原记录待巡检结算');
+        }
         assert.equal(Date.now() < validTo * 1000, true);
         assert.equal(finished, false);
         assert.equal(bn.placed.length, 1);
@@ -1469,7 +1581,7 @@ test('CoW 订单簿长时间不返回，持久化撤单按真实时间唤醒并�
         if (shared) assert.equal(engine.store.getCowOrder(shared)?.status, 'canceled');
         assert.equal(engine.store.getPosition('wake-hedge')?.status, 'attention');
         assert.equal(bn.placed.length, 2);
-        assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, 3);
+        assert.equal(new Set(world.broadcastVaultCalls.map(tx => tx.txHash)).size, overlap ? 3 : 2);
         return;
       } else if (stop) {
         engine.shutdown();

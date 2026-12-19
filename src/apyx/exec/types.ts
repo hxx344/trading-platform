@@ -175,7 +175,7 @@ export function automaticExitTargetRatio(config: ApyxExecConfig, pos: ApyxPositi
   const netCarry = computeNetCarryDailyBps({ strcFundingAnnualized: snap.strc.fundingAnnualized, hedgeRatio: pos.hedgeRatio });
   const heldDays = Math.max(0, (nowMs - pos.openedAt) / 86_400_000);
   const discount = netCarry !== null && netCarry > 0 ? Math.min(0.015, netCarry / 10_000 * heldDays) : 0;
-  return Math.max(0.95, config.exitTargetRatio - discount);
+  return Math.max(Math.min(0.95, config.exitTargetRatio), config.exitTargetRatio - discount);
 }
 
 export function curveSpotPriceForAsset(snap: ApyxSnapshotView, baseAsset: ApyxBaseAsset, direction: 'sell' | 'buy'): number | null {

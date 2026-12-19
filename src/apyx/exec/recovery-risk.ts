@@ -12,7 +12,7 @@ import { COW_EXPIRE_CHAIN_GRACE_SEC, verifyStoredCowUid } from '../exec-store.ts
 import { APYX_SUPPLY_BASELINE_TTL_MS, anchorStrcRef, computeConservativeAnchor, evaluateProtocolFundamentals, hedgeAccountKey, isPositionApxCleared, isTrackingKyberStatus, sanitizeExecError } from '../exec-types.ts';
 import type { ApyxCowOrderRecord, ApyxExecConfig, ApyxExecMode, ApyxPositionRecord, ConservativeAnchorResult } from '../exec-types.ts';
 import { UNSETTLED_HEDGE_RECHECK_MS } from '../hedger.ts';
-import { computeKyberCommittedUsdc, kyberHedgeBindingMatches, splitTierAmounts } from '../kyber-engine.ts';
+import { computeKyberCommittedUsdc, hasPendingVaultKyberCancelFor, isLiveKyberOrderInVault, kyberHedgeBindingMatches, splitTierAmounts } from '../kyber-engine.ts';
 import type { ApyxSnapshotView } from '../model.ts';
 import { VAULT_MAX_INVALIDATE_BATCH } from '../vault-codec.ts';
 import { parseApyxBlockHeader, toQuantity, verifyCowOrphanApproval, walletExpectedOwner, walletModeOf, walletOperatorAddress, walletOperatorPrivateKey, walletTradingAddress, walletVaultAddress, walletVaultDomain } from '../wallet.ts';
@@ -311,6 +311,219 @@ export async function runRecoverOnBoot(eng: ExecEngineHost, signal: AbortSignal,
           eng.bootRecovered = false;
           return;
         }
+        // P1-D22（L095/L212/L224）：冷启动补撤未送达实盘 Kyber 硬撤单并纳入 bootRecovered 门禁；启用或曾使用 Kyber 的 v3 金库分页探测远端孤儿单
+        if (mode === 'vault') {
+          const findUnsubmittedLiveKyberCancels = () => {
+            const checkSec = Math.floor(eng.now() / 1000);
+            return eng.store.listActiveKyberOrders('live').filter(o => {
+              if (!isLiveKyberOrderInVault(o, tradeAddr)) return false;
+              if (o.status !== 'canceling' || o.cancelRequestedAt !== null) return false;
+              if (checkSec >= o.expiredAt) return false;
+              if (eng.hasProvenKyberCancel(o)) return false;
+              return !hasPendingVaultKyberCancelFor(eng.store, o);
+            });
+          };
+          const kyberToResubmit = findUnsubmittedLiveKyberCancels();
+          if (kyberToResubmit.length > 0) {
+            const activeVaultKyber = eng.store.listActiveKyberOrders('live').filter(o => isLiveKyberOrderInVault(o, tradeAddr));
+            const resubmitHashes = new Set(kyberToResubmit.map(o => o.orderHash.toLowerCase()));
+            const resubmitAccounts = new Set(kyberToResubmit.map(o => o.binanceAccountKey ?? null));
+            const hasOtherAccountKyber = activeVaultKyber.some(
+              o => !resubmitHashes.has(o.orderHash.toLowerCase()) && !resubmitAccounts.has(o.binanceAccountKey ?? null),
+            );
+            await eng.kyberChannel.cancelOrderBatch(
+              { ...eng.kyberHost(), getMode: () => 'live' },
+              kyberToResubmit,
+              '冷启动主动补撤未送达 Kyber 活单',
+              signal,
+              {
+                urgentGas: true,
+                forceAdvanceNonce: false,
+                allowAdvanceNonceFallback: !hasOtherAccountKyber,
+                keepCancelingOnFailure: true,
+                allowAfterTipReceipt: true,
+              },
+            );
+            if (epoch !== eng.walletEpoch) return;
+          }
+          const unsubmittedKyber = findUnsubmittedLiveKyberCancels();
+          if (unsubmittedKyber.length > 0) {
+            const msg = `冷启动仍有 ${unsubmittedKyber.length} 笔 Vault Kyber 待撤挂单尚未送达链上硬撤，已阻止启动实盘`;
+            eng.log(msg);
+            eng.bootRecoveryError = msg;
+            eng.bootRecovered = false;
+            return;
+          }
+          const shouldProbeRemoteKyber = Boolean(
+            eng.onchainVault?.vaultVersion === 3
+            && eng.onchainVault.kyberProtocolMatches
+            && (eng.configState.config.kyberEnabled || eng.store.getMeta('kyber_channel_used') === '1'),
+          );
+          if (shouldProbeRemoteKyber) {
+            const maxKyberPages = 10;
+            const pageSize = 50;
+            const seenKyberHashes = new Set<string>();
+            let sawKyberEnd = false;
+            const remoteKyberOrphans: Array<{
+              orderHash: string;
+              makerAsset: string;
+              takerAsset: string;
+              makingAmount: string;
+              takingAmount: string;
+              filledMakingAmount: string;
+              filledTakingAmount: string;
+              expiredAt: number;
+              status: string;
+            }> = [];
+            try {
+              for (let page = 1; page <= maxKyberPages; page++) {
+                const batch = await eng.kyber.listAccountOrders(tradeAddr, { page, pageSize }, signal);
+                if (epoch !== eng.walletEpoch) return;
+                for (const item of batch) {
+                  const h = item.orderHash.toLowerCase();
+                  if (seenKyberHashes.has(h)) continue;
+                  seenKyberHashes.add(h);
+                  if (lower(item.maker) !== tradeAddr) continue;
+                  const isSupportedBuy = lower(item.makerAsset) === USDC_LOWER
+                    && (lower(item.takerAsset) === APX_LOWER || lower(item.takerAsset) === APY_LOWER);
+                  if (!isSupportedBuy) continue;
+                  if (eng.store.getKyberOrder(h)) continue;
+                  remoteKyberOrphans.push({
+                    orderHash: h,
+                    makerAsset: lower(item.makerAsset),
+                    takerAsset: lower(item.takerAsset),
+                    makingAmount: item.makingAmount,
+                    takingAmount: item.takingAmount,
+                    filledMakingAmount: item.filledMakingAmount,
+                    filledTakingAmount: item.filledTakingAmount,
+                    expiredAt: item.expiredAt,
+                    status: item.status,
+                  });
+                }
+                if (batch.length < pageSize) {
+                  sawKyberEnd = true;
+                  break;
+                }
+              }
+            } catch (error) {
+              if (epoch !== eng.walletEpoch) return;
+              const msg = `冷启动拉取 Kyber 账户挂单失败，暂禁启动实盘：${sanitizeExecError(error)}`;
+              eng.log(msg);
+              eng.bootRecoveryError = msg;
+              eng.bootRecovered = false;
+              return;
+            }
+            if (!sawKyberEnd) {
+              const msg = `冷启动翻页拉取 Kyber 账户挂单超过 ${maxKyberPages * pageSize} 条仍未见尾（L093），已阻止启动实盘`;
+              eng.log(msg);
+              eng.bootRecoveryError = msg;
+              eng.bootRecovered = false;
+              return;
+            }
+            const checkSec = Math.floor(eng.now() / 1000);
+            const activeOrphanHashes: string[] = [];
+            let filledOrphanDetected = false;
+            for (const orph of remoteKyberOrphans) {
+              const filledMaking = BigInt(orph.filledMakingAmount || '0');
+              const isOpenRemote = orph.status !== 'cancelled' && orph.status !== 'canceled'
+                && orph.status !== 'expired' && orph.status !== 'filled'
+                && checkSec < orph.expiredAt;
+              if (filledMaking === 0n && !isOpenRemote) continue;
+              const nowMs = eng.now();
+              const baseAsset = orph.takerAsset === APY_LOWER ? 'apyUSD' : 'apxUSD';
+              const makeNum = scaleBigInt(BigInt(orph.makingAmount || '0'), APYX_DECIMALS.usdc, 6);
+              const takeNum = scaleBigInt(BigInt(orph.takingAmount || '0'), baseAsset === 'apyUSD' ? APYX_DECIMALS.apyUsd : APYX_DECIMALS.apxUsd, 6);
+              const inserted = eng.store.insertKyberOrder({
+                orderHash: orph.orderHash,
+                binanceAccountKey: hedgeAccountKey(eng.binanceBinding),
+                mode: 'live',
+                walletMode: 'vault',
+                vaultAddress: tradeAddr,
+                operatorAddress: opAddr,
+                baseAsset,
+                side: 'buy',
+                tierIndex: null,
+                positionId: null,
+                owner: tradeAddr,
+                makerAsset: orph.makerAsset,
+                takerAsset: orph.takerAsset,
+                makingAmountRaw: orph.makingAmount || '0',
+                takingAmountRaw: orph.takingAmount || '0',
+                filledMakingRaw: '0',
+                filledTakingRaw: '0',
+                accountedTakingRaw: '0',
+                feeBps: 10,
+                feeConfig: '0',
+                salt: '0',
+                predicateHex: '0x',
+                orderJson: '{}',
+                limitPriceUsd: takeNum > 0 ? makeNum / takeNum : 0,
+                anchorCrAtCreate: 0,
+                entryVaultRate: null,
+                discountPct: null,
+                expiredAt: orph.expiredAt,
+                protocolNonce: eng.onchainVault?.protocolNonce ?? '0',
+                status: filledMaking > 0n ? 'attention' : 'canceling',
+                createdAt: nowMs,
+                updatedAt: nowMs,
+                cancelRequestedAt: null,
+                error: filledMaking > 0n ? '冷启动发现已部分/全部成交的远端 Kyber 孤儿单，须人工核对' : '冷启动发现本地无记录的远端活跃 Kyber 孤儿单',
+              });
+              if (filledMaking > 0n) {
+                filledOrphanDetected = true;
+                if (inserted) {
+                  eng.store.markKyberConservationMismatch({
+                    orderHash: orph.orderHash,
+                    positionId: null,
+                    reason: `冷启动发现远端已成交 Kyber 孤儿单 ${orph.orderHash.slice(0, 12)}…（filledMaking=${filledMaking}），请人工核对敞口`,
+                    updatedAt: nowMs,
+                  });
+                }
+              }
+              if (isOpenRemote) activeOrphanHashes.push(orph.orderHash);
+            }
+            if (activeOrphanHashes.length > 0) {
+              const advRes = await eng.executeVaultOperatorTx({ kind: 'advance_kyber_nonce' }, {
+                reason: `冷启动发现 ${activeOrphanHashes.length} 笔远端 Kyber 孤儿活单，执行 advanceProtocolNonce 硬撤`,
+                signal,
+                throwOnError: false,
+                urgentGas: true,
+                allowAfterTipReceipt: true,
+              });
+              if (epoch !== eng.walletEpoch) return;
+              if (!advRes.tx || advRes.tx.status === 'rejected') {
+                const msg = `冷启动硬撤远端 Kyber 孤儿活单失败，已阻止启动实盘：${advRes.error ?? '未知错误'}`;
+                eng.log(msg);
+                eng.bootRecoveryError = msg;
+                eng.bootRecovered = false;
+                return;
+              }
+              if (advRes.tx.status === 'sent' && advRes.broadcastOutcome !== 'unknown') {
+                const ackMs = eng.now();
+                for (const h of activeOrphanHashes) {
+                  const cur = eng.store.getKyberOrder(h);
+                  if (cur && cur.status === 'canceling') {
+                    eng.store.updateKyberOrder({
+                      orderHash: cur.orderHash,
+                      status: 'canceling',
+                      cancelRequestedAt: ackMs,
+                      updatedAt: ackMs,
+                      error: cur.error,
+                    });
+                  }
+                }
+              }
+            }
+            if (filledOrphanDetected) {
+              const msg = '冷启动发现已成交的远端 Kyber 孤儿单，已转待人工核对并阻止启动实盘';
+              eng.log(msg);
+              await eng.triggerHalt(msg);
+              eng.bootRecoveryError = msg;
+              eng.bootRecovered = false;
+              return;
+            }
+          }
+        }
       } catch (error) {
         if (epoch !== eng.walletEpoch) return;
         const msg = `冷启动拉取 CoW 账户挂单失败，暂禁启动实盘（监控与观察模式不受影响）：${sanitizeExecError(error)}`;
@@ -480,17 +693,24 @@ export async function checkPositionForExecution(eng: ExecEngineHost,
 }
 
 async function recoverInterruptedPositions(eng: ExecEngineHost, signal: AbortSignal): Promise<void> {
-  // P1-3（Kyber）：先补完已标 reorg_reverted 但孤儿空单/异常标记/停机未闭环的 Kyber 成交事件
+  // P1-3（Kyber）+ P1-D22：先补完已标 reorg_reverted 但孤儿空单/异常标记/停机未闭环的 Kyber 成交事件（含未合仓碎单 !fill.positionId）
   for (const fill of eng.store.listKyberFillEventsByState('reorg_reverted')) {
     if (signal.aborted) break;
-    if (!fill.positionId) continue;
+    if (!fill.positionId) {
+      const parentOrder = eng.store.getKyberOrder(fill.orderHash);
+      if (parentOrder && parentOrder.mode === 'live' && (eng.haltReason === null || eng.status !== 'halted')) {
+        const dustReason = `Kyber 碎单成交 ${fill.txHash.slice(0, 12)}…#${fill.logIndex} 遭深重组否定：重启恢复补完停机与撤单`;
+        await eng.triggerHalt(dustReason);
+      }
+      continue;
+    }
     const pos = eng.store.getPosition(fill.positionId);
     if (!pos || pos.status === 'closed' || !kyberHedgeBindingMatches(pos, eng.vaultAddress(), hedgeAccountKey(eng.binanceBinding))) continue;
     const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
-    if (cmp(netShort, '0') > 0) {
+    if (cmp(netShort, '0') > 0 && eng.store.hasProvisionalReorgUnwind(pos)) {
       await eng.enqueuePositionWork(pos.id, async () => {
         const latestPos = eng.store.positionForExecution(pos.id);
-        if (!latestPos || latestPos.status === 'closed') return;
+        if (!latestPos || latestPos.status === 'closed' || !eng.store.hasProvisionalReorgUnwind(latestPos)) return;
         if (cmp(sub(latestPos.hedgedStrcQty, latestPos.unwoundStrcQty), '0') > 0) {
           await eng.hedger.unwindShort(latestPos.id, eng.configState.config, signal, { preferMaker: false, reorgUnwind: true });
         }
@@ -520,13 +740,23 @@ async function recoverInterruptedPositions(eng: ExecEngineHost, signal: AbortSig
     if (order.provisionalState === 'reorg_reverted' && order.positionId) {
       const pos = eng.store.getPosition(order.positionId);
       if (!pos || pos.status === 'closed') continue;
-      const hasOpenLiveBuys = eng.store.listTrackingCowOrders('live').some(o => o.side === 'buy_apx' && o.status === 'open');
+      // P1-D22：覆盖全部未证实撤单的 CoW（open/prepared/unknown/未送达 canceling）与 Kyber 买单
+      const checkSec = Math.floor(eng.now() / 1000);
+      const hasUncanceledLiveBuys = eng.store.listTrackingCowOrders('live').some(
+        o => o.side === 'buy_apx' && checkSec < o.validTo && canCancelProvisionalState(o, checkSec)
+          && (o.status === 'open' || o.status === 'prepared' || o.status === 'unknown'
+            || (o.status === 'canceling' && o.cancelRequestedAt === null && !(o.walletMode === 'vault' && eng.hasPendingVaultCancelFor(o)))),
+      ) || eng.store.listActiveKyberOrders('live').some(
+        o => o.side === 'buy' && checkSec < o.expiredAt && !eng.hasProvenKyberCancel(o)
+          && (o.status === 'open' || o.status === 'partial' || o.status === 'prepared' || o.status === 'unknown'
+            || (o.status === 'canceling' && o.cancelRequestedAt === null && !hasPendingVaultKyberCancelFor(eng.store, o))),
+      );
       const netShort = sub(pos.hedgedStrcQty, pos.unwoundStrcQty);
       const needsBuyUnwind = order.side === 'buy_apx' && cmp(netShort, '0') > 0;
       const needsCloseout = needsBuyUnwind
         || pos.status !== 'attention'
         || eng.haltReason === null
-        || (hasOpenLiveBuys && eng.status !== 'halted');
+        || hasUncanceledLiveBuys;
       if (!needsCloseout) continue;
       const fullReason = pos.attentionReason
         ?? `CoW 单 ${order.orderUid.slice(0, 12)} 预确认成交遭链上深重组否定：重启恢复补完${order.side === 'buy_apx' ? '孤儿空单平清、异常标记与停机' : '卖单重组异常标记与停机'}`;
@@ -559,25 +789,44 @@ async function recoverInterruptedPositions(eng: ExecEngineHost, signal: AbortSig
         }
         continue;
       }
-      // P1-3（Kyber）：冷启动恢复 Kyber 预对冲仓位，先核验预确认块哈希仍位于规范链上
+      // P1-3（Kyber）+ P1-D18（L224）：冷启动恢复 Kyber 预对冲仓位，校验关联全部非终局成员块哈希均位于规范链且无 reorg_reverted
       if (pos.venue === 'kyber') {
-        const fill = (pos.sourceFillTxHash && pos.sourceFillLogIndex != null)
-          ? eng.store.getKyberFillEvent(pos.sourceFillTxHash, pos.sourceFillLogIndex)
-          : (eng.store.listProvisionalKyberFillEvents().find(f => f.positionId === pos.id) ?? null);
-        if (!fill || !eng.wallet) continue;
-        const rpc = eng.rpcForWallet(eng.wallet, signal);
+        const memberFills = eng.store.listKyberFillEventsByPosition(pos.id);
+        const fallbackFill = memberFills.length === 0
+          ? ((pos.sourceFillTxHash && pos.sourceFillLogIndex != null)
+            ? eng.store.getKyberFillEvent(pos.sourceFillTxHash, pos.sourceFillLogIndex)
+            : (eng.store.listProvisionalKyberFillEvents().find(f => f.positionId === pos.id) ?? null))
+          : null;
+        const fills = memberFills.length > 0 ? memberFills : (fallbackFill ? [fallbackFill] : []);
+        if (fills.length === 0 || !eng.wallet) continue;
+        if (fills.some(f => f.state === 'reorg_reverted')) continue;
+        const nonFinalFills = fills.filter(f => f.state !== 'finalized');
         if (!eng.configState.config.kyberProvisionalHedgeEnabled) continue;
-        try {
-          const [chainReply, blockReply] = await rpc.batch([
-            { method: 'eth_chainId', params: [] },
-            { method: 'eth_getBlockByNumber', params: [toQuantity(fill.blockNumber), false] },
-          ]);
-          if (!chainReply?.ok || quantity(chainReply.result) !== ETH_MAINNET_CHAIN_ID || !blockReply?.ok) continue;
-          const blk = parseApyxBlockHeader(blockReply.result);
-          // 暂时离链仍可能重入。重启时仅续做规范块的预对冲，否定成交统一交给终局轮询。
-          if (blk.number !== fill.blockNumber || blk.hash !== lower(fill.blockHash)) continue;
-        } catch {
-          continue;
+        if (nonFinalFills.length > 0) {
+          const rpc = eng.rpcForWallet(eng.wallet, signal);
+          const uniqueHeights = [...new Set(nonFinalFills.map(f => f.blockNumber))];
+          try {
+            const replies = await rpc.batch([
+              { method: 'eth_chainId', params: [] },
+              ...uniqueHeights.map(h => ({ method: 'eth_getBlockByNumber', params: [toQuantity(h), false] })),
+            ]);
+            const chainReply = replies[0];
+            if (!chainReply?.ok || quantity(chainReply.result) !== ETH_MAINNET_CHAIN_ID) continue;
+            const canonByHeight = new Map<number, string>();
+            let allBlocksRead = true;
+            for (let idx = 0; idx < uniqueHeights.length; idx++) {
+              const rep = replies[idx + 1];
+              if (!rep?.ok) { allBlocksRead = false; break; }
+              const blk = parseApyxBlockHeader(rep.result);
+              if (blk.number !== uniqueHeights[idx]!) { allBlocksRead = false; break; }
+              canonByHeight.set(blk.number, blk.hash);
+            }
+            if (!allBlocksRead) continue;
+            // 全部非终局成员均须位于当前规范链，任一成员离链即拒绝续做整仓预对冲（L224）
+            if (!nonFinalFills.every(f => canonByHeight.get(f.blockNumber) === lower(f.blockHash))) continue;
+          } catch {
+            continue;
+          }
         }
         if (pos.status === 'provisional_hedging') {
           await eng.enqueuePositionWork(pos.id, async () => {
@@ -588,7 +837,9 @@ async function recoverInterruptedPositions(eng: ExecEngineHost, signal: AbortSig
             if (res.ok && latest && latest.status === 'provisional_hedging') {
               const t = eng.now();
               eng.store.tx(() => {
-                eng.store.markKyberFillProvisionalHedged(fill.txHash, fill.logIndex, t);
+                for (const f of fills) {
+                  eng.store.markKyberFillProvisionalHedged(f.txHash, f.logIndex, t);
+                }
                 eng.store.updatePosition({ ...latest, status: 'provisional_hedged', updatedAt: t });
               });
             }
@@ -683,8 +934,20 @@ async function recoverInterruptedPositions(eng: ExecEngineHost, signal: AbortSig
 
 export async function recoverConfirmedExposure(eng: ExecEngineHost, pos: ApyxPositionRecord, signal: AbortSignal): Promise<void> {
   if (eng.store.hasManualShortClose(pos) || (pos.venue === 'kyber' && !kyberHedgeBindingMatches(pos, eng.vaultAddress(), hedgeAccountKey(eng.binanceBinding)))
-      || (eng.tradingAddress() !== null && pos.tradingAddress && eng.tradingAddress() !== pos.tradingAddress.toLowerCase())
-      || !await eng.checkPositionForExecution(pos)) return;
+      || (eng.tradingAddress() !== null && pos.tradingAddress && eng.tradingAddress() !== pos.tradingAddress.toLowerCase())) return;
+  // P2-32（L205）：允许因兄弟引擎短暂占用而延期重试的预对冲/预平空持仓在下一拍续跑
+  if (pos.status === 'provisional_hedging') {
+    await recoverInterruptedPositions(eng, signal);
+    return;
+  }
+  const pendingProvSell = eng.store.listTrackingCowOrders('live').find(
+    o => o.side === 'sell_apx' && o.positionId === pos.id && o.provisionalState === 'provisional_hedging',
+  );
+  if (pendingProvSell && pendingProvSell.provisionalSellRaw != null) {
+    await recoverInterruptedPositions(eng, signal);
+    return;
+  }
+  if (!await eng.checkPositionForExecution(pos)) return;
   if (pos.status === 'hedging') {
     await eng.enqueuePositionWork(pos.id, async () => {
       const latestBefore = eng.store.positionForExecution(pos.id);
@@ -898,18 +1161,16 @@ export async function checkRiskAndMaybeHalt(eng: ExecEngineHost,
       } else if (canFallbackBinanceLive) {
         nextCrStrc = strcLive.price!;
       }
+      // P2-47（L217）：多键 CR 基线写入纳入单 SQLite 事务，防止崩溃导致新 CR 轮次继承旧 last_cr_strc_price
       const persistCrBaseline = () => {
+        eng.store.tx(() => {
+          eng.store.setMeta('last_cr_round_id', crRound);
+          eng.store.setMeta('last_cr_value', String(cr));
+          eng.store.setMeta('last_cr_strc_price', nextCrStrc !== null ? String(nextCrStrc) : null);
+        });
         eng.lastSeenCrRoundId = crRound;
         eng.lastSeenCrValue = cr;
-        eng.store.setMeta('last_cr_round_id', crRound);
-        eng.store.setMeta('last_cr_value', String(cr));
-        if (nextCrStrc !== null) {
-          eng.lastCrStrcPrice = nextCrStrc;
-          eng.store.setMeta('last_cr_strc_price', String(nextCrStrc));
-        } else {
-          eng.lastCrStrcPrice = null;
-          eng.store.setMeta('last_cr_strc_price', null);
-        }
+        eng.lastCrStrcPrice = nextCrStrc;
       };
       if (eng.lastSeenCrValue !== null && eng.lastSeenCrValue > 0) {
         const dropPct = ((eng.lastSeenCrValue - cr) / eng.lastSeenCrValue) * 100;
@@ -949,15 +1210,20 @@ export async function checkRiskAndMaybeHalt(eng: ExecEngineHost,
     || t < eng.baselineApxSupplyAt;
   if (localSupplyBaseStale) {
     if (snapSupplyBaseFresh && snapSupplyBase !== null) {
+      const nextAt = snapSupplyBaseAt ?? t;
+      eng.store.tx(() => {
+        eng.store.setMeta('baseline_apx_supply', String(snapSupplyBase));
+        eng.store.setMeta('baseline_apx_supply_at', String(nextAt));
+      });
       eng.baselineApxSupply = snapSupplyBase;
-      eng.baselineApxSupplyAt = snapSupplyBaseAt ?? t;
-      eng.store.setMeta('baseline_apx_supply', String(eng.baselineApxSupply));
-      eng.store.setMeta('baseline_apx_supply_at', String(eng.baselineApxSupplyAt));
+      eng.baselineApxSupplyAt = nextAt;
     } else if (curSupply !== null && Number.isFinite(curSupply) && curSupply > 0) {
+      eng.store.tx(() => {
+        eng.store.setMeta('baseline_apx_supply', String(curSupply));
+        eng.store.setMeta('baseline_apx_supply_at', String(t));
+      });
       eng.baselineApxSupply = curSupply;
       eng.baselineApxSupplyAt = t;
-      eng.store.setMeta('baseline_apx_supply', String(curSupply));
-      eng.store.setMeta('baseline_apx_supply_at', String(t));
     }
   }
   const effectiveSupplyBase = eng.baselineApxSupply ?? (snapSupplyBaseFresh ? snapSupplyBase : null);
@@ -1326,6 +1592,7 @@ export function dailyLossReason(eng: ExecEngineHost, at: number, cfg: ApyxExecCo
 
 export async function refreshL205Status(eng: ExecEngineHost, signal: AbortSignal, force: boolean): Promise<void> {
   if (!eng.binance || !eng.binanceBinding) {
+    eng.l205CheckAppliedSeq = ++eng.l205CheckSeq;
     eng.l205BlockedReason = '未配置 Binance 执行账户';
     return;
   }
@@ -1338,6 +1605,13 @@ export async function refreshL205Status(eng: ExecEngineHost, signal: AbortSignal
     ? eng.l205Coordinator.accountInFlightCount(acctKey)
     : eng.hedger.activeInFlightCount();
   if (!force && inFlight === 0 && eng.lastL205HedgeVersion === hedgeVersion && t - eng.lastL205CheckAt < L205_REFRESH_MS) return;
+  // P2-46（L089）：以单调序号屏蔽慢拍乱序覆写，防止后台旧快照清空随后 start(live) 写入的真实 l205BlockedReason
+  const seq = ++eng.l205CheckSeq;
+  const applyReason = (reason: string | null) => {
+    if (seq < eng.l205CheckAppliedSeq || eng.closed) return;
+    eng.l205CheckAppliedSeq = seq;
+    eng.l205BlockedReason = reason;
+  };
   eng.lastL205CheckAt = t;
   eng.lastL205HedgeVersion = hedgeVersion;
 
@@ -1346,7 +1620,7 @@ export async function refreshL205Status(eng: ExecEngineHost, signal: AbortSignal
       const activeLive = eng.store.listActivePositions('live');
       const issue = eng.binanceExposureIssue(activeLive);
       if (issue) {
-        eng.l205BlockedReason = issue;
+        applyReason(issue);
         return;
       }
       const check = await eng.l205Coordinator.verifyAccount({
@@ -1357,17 +1631,18 @@ export async function refreshL205Status(eng: ExecEngineHost, signal: AbortSignal
         queued: force,
         extraExternal: eng.l205ExternalChecks(),
       });
+      if (seq < eng.l205CheckAppliedSeq || eng.closed) return;
       if (check.status === 'busy_inflight') {
         // 严禁在同账户存在在途对冲时 fail-open 清空既有 l205BlockedReason！
         return;
       }
       if (check.status === 'blocked') {
-        eng.l205BlockedReason = check.reason ?? 'L205 共享账本校验未通过';
+        applyReason(check.reason ?? 'L205 共享账本校验未通过');
         return;
       }
-      eng.l205BlockedReason = null;
+      applyReason(null);
     } catch (error) {
-      eng.l205BlockedReason = `L205 隔离核验读取失败（fail-closed）：${sanitizeExecError(error)}`;
+      applyReason(`L205 隔离核验读取失败（fail-closed）：${sanitizeExecError(error)}`);
     }
     return;
   }
@@ -1378,27 +1653,28 @@ export async function refreshL205Status(eng: ExecEngineHost, signal: AbortSignal
       const local = eng.readLocalL205();
       const hit = local.get(APYX_HEDGE_SYMBOL);
       if (hit) {
-        eng.l205BlockedReason = `L205 本地冲突：${hit}`;
+        applyReason(`L205 本地冲突：${hit}`);
         return;
       }
     }
     // 2) 兄弟模块忙碌校验
     if (eng.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
-      eng.l205BlockedReason = `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被其他模块使用`;
+      applyReason(`L205 冲突：${APYX_HEDGE_SYMBOL} 正在被其他模块使用`);
       return;
     }
     // 3) 先核对原绑定，再以该 UID 的 STRCUSDT 快照检查外部多头、挂单和实际净仓。
     const activeLive = eng.store.listActivePositions('live');
     const issue = eng.binanceExposureIssue(activeLive);
     if (issue) {
-      eng.l205BlockedReason = issue;
+      applyReason(issue);
       return;
     }
     const account = await eng.hedger.readBoundAccount(signal);
+    if (seq < eng.l205CheckAppliedSeq || eng.closed) return;
     // 即使在途对冲中，外部多头也零容忍立即阻断
     const extLong = account.positions.find(p => p.symbol === APYX_HEDGE_SYMBOL && p.side === 'long' && !isZero(p.quantity));
     if (extLong) {
-      eng.l205BlockedReason = `L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${extLong.quantity}`;
+      applyReason(`L205 冲突：Binance 账户存在外部 ${APYX_HEDGE_SYMBOL} 多头 ${extLong.quantity}`);
       return;
     }
     if (!force && (inFlight > 0 || eng.hedger.activeInFlightCount() > 0)) {
@@ -1407,17 +1683,17 @@ export async function refreshL205Status(eng: ExecEngineHost, signal: AbortSignal
     }
     const netIssue = eng.hedger.netPositionIssue(account);
     if (netIssue) {
-      eng.l205BlockedReason = `L205 冲突：${netIssue}`;
+      applyReason(`L205 冲突：${netIssue}`);
       return;
     }
     if (account.openOrders.some(o => o.symbol === APYX_HEDGE_SYMBOL)) {
-      eng.l205BlockedReason = `L205 冲突：Binance 账户存在未成交的 ${APYX_HEDGE_SYMBOL} 挂单或条件单`;
+      applyReason(`L205 冲突：Binance 账户存在未成交的 ${APYX_HEDGE_SYMBOL} 挂单或条件单`);
       return;
     }
-    eng.l205BlockedReason = null;
+    applyReason(null);
   } catch (error) {
     // fail-closed：读取 L205 状态失败时拒绝开新单
-    eng.l205BlockedReason = `L205 隔离核验读取失败（fail-closed）：${sanitizeExecError(error)}`;
+    applyReason(`L205 隔离核验读取失败（fail-closed）：${sanitizeExecError(error)}`);
   }
 }
 

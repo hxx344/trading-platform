@@ -71,6 +71,20 @@ export function busy(eng: ExecEngineHost): string[] {
   if (liveKyberOrders.length > 0) {
     reasons.push(`Apyx 仍有 ${liveKyberOrders.length} 笔未结清实盘 KyberSwap 挂单`);
   }
+  // P1-D25（L205）：补齐待核异常 Kyber 挂单、未达 finalized 终局 Kyber 成交事件及非零碎单缓冲，防跨模块误判空闲
+  if (eng.store.hasAttentionKyberOrder('live')) {
+    reasons.push('Apyx 仍有待人工核对的异常实盘 KyberSwap 挂单');
+  }
+  const provisionalKyberFills = eng.store.listProvisionalKyberFillEvents();
+  if (provisionalKyberFills.length > 0) {
+    reasons.push(`Apyx 仍有 ${provisionalKyberFills.length} 笔等待主网 finalized 终局核验的 KyberSwap 成交事件`);
+  }
+  const nonZeroKyberDust = eng.store.listKyberDust().filter(
+    d => BigInt(d.accumulatedUsdcRaw) > 0n || BigInt(d.accumulatedQtyRaw) > 0n,
+  );
+  if (nonZeroKyberDust.length > 0) {
+    reasons.push(`Apyx 仍有 ${nonZeroKyberDust.length} 个未归并的实盘 KyberSwap 碎单缓冲余额`);
+  }
   const unsettledHedges = eng.store.listUnsettledHedges().filter(h => h.mode === 'live');
   if (unsettledHedges.length > 0) {
     reasons.push(`Apyx 仍有 ${unsettledHedges.length} 笔未结清实盘 STRC 对冲单`);
@@ -247,8 +261,8 @@ export function start(eng: ExecEngineHost, input: {
     if (eng.status === 'running' && eng.mode === input.mode) {
       return { referenceId: eng.sessionId ?? 'running', value: eng.stateView() };
     }
-    if (eng.status === 'running' && eng.mode !== input.mode) {
-      throw new ContractError(409, 'mode_conflict', '请先停止当前运行会话再切换观察/实盘模式');
+    if ((eng.status === 'running' || eng.status === 'paused') && eng.mode !== input.mode) {
+      throw new ContractError(409, 'mode_conflict', '请先停止当前运行或暂停会话再切换观察/实盘模式');
     }
 
     let liveClaimToken: symbol | null = null;
@@ -301,6 +315,7 @@ export function start(eng: ExecEngineHost, input: {
             Number.isFinite(activationQuotaUsd) && activationQuotaUsd > 0 ? activationQuotaUsd : null,
           );
           if (!claim.ok) {
+            eng.l205CheckAppliedSeq = ++eng.l205CheckSeq;
             eng.l205BlockedReason = claim.reason;
             throw new ContractError(409, 'l205_blocked', claim.reason);
           }
@@ -346,6 +361,7 @@ export function start(eng: ExecEngineHost, input: {
             Number.isFinite(commitQuotaUsd) && commitQuotaUsd > 0 ? commitQuotaUsd : null,
           );
           if (!committed.ok) {
+            eng.l205CheckAppliedSeq = ++eng.l205CheckSeq;
             eng.l205BlockedReason = committed.reason;
             throw new ContractError(409, 'l205_blocked', committed.reason);
           }
@@ -354,6 +370,10 @@ export function start(eng: ExecEngineHost, input: {
         }
       }
 
+      if (input.mode === 'observe') {
+        // P2-41（L205）：切入观察模式前释放可能遗留的实盘 L205 占号令牌
+        eng.releaseL205ActiveClaim();
+      }
       eng.mode = input.mode;
       eng.status = 'running';
       eng.sessionSeq++;
@@ -557,14 +577,23 @@ export function unwindPosition(eng: ExecEngineHost, input: {
         if (cmp(netShort, '0') > 0 && latestPos.mode === 'live' && !eng.hedger.configured()) {
           throw new ContractError(409, 'binance_missing', '未配置 Binance 执行账户，无法平清 STRC 空单');
         }
-        // 在首次 Binance 写入前记录人工决定。断电后的原单仍查证，余额留给人工续平，原有异常原因保留。
+        // P1-D15（L089/L212）：在事务内重读最新持仓再更新状态，防止 await 期间卖单认领写入的 apxSoldRaw/exitUsdcRaw 被过期快照抹零
+        let dispatchNetShort = netShort;
         eng.store.tx(() => {
-          eng.store.rememberManualShortClose(latestPos);
-          if (latestPos.status === 'hedged' || latestPos.status === 'unwinding') {
-            eng.store.updatePosition({ ...latestPos, status: 'attention', attentionReason: MANUAL_SHORT_CLOSE_REASON, updatedAt: eng.now() });
+          const freshPos = eng.store.positionForExecution(pos.id);
+          if (!freshPos || freshPos.status === 'closed') {
+            throw new ContractError(409, 'already_closed', '该持仓已平仓结清');
+          }
+          if (freshPos.status === 'hedging') {
+            throw new ContractError(409, 'hedging_in_progress', '该持仓正在执行 Binance 对冲，请稍后再操作');
+          }
+          dispatchNetShort = sub(freshPos.hedgedStrcQty, freshPos.unwoundStrcQty);
+          eng.store.rememberManualShortClose(freshPos);
+          if (freshPos.status === 'hedged' || freshPos.status === 'unwinding') {
+            eng.store.updatePosition({ ...freshPos, status: 'attention', attentionReason: MANUAL_SHORT_CLOSE_REASON, updatedAt: eng.now() });
           }
         });
-        if (cmp(netShort, '0') > 0) {
+        if (cmp(dispatchNetShort, '0') > 0) {
           // 一旦进入交易所下单阶段即标为已受理，即使减仓部分完成或转 attention 也绝不落盘 rejected（L204）
           markDispatched();
           await eng.hedger.unwindShort(latestPos.id, eng.configState.config, eng.ioStopCtrl.signal, {
@@ -695,9 +724,11 @@ export function dismissPosition(eng: ExecEngineHost, input: { requestId: string;
 
       const at = eng.now();
       const nowSec = Math.floor(at / 1000);
-      let archiveKyberOrder: { orderHash: string; nextStatus: 'canceled' | 'expired' } | null = null;
-      if (pos.kyberOrderHash) {
-        const kyberOrd = eng.store.getKyberOrder(pos.kyberOrderHash);
+      // P2-42（L224）：核查多单合仓在 apyx_kyber_fill_events 的全部来源 Kyber 订单，而不仅限 pos.kyberOrderHash 单一订单
+      const archiveKyberOrders: Array<{ orderHash: string; nextStatus: 'canceled' | 'expired' }> = [];
+      const kyberHashes = eng.store.listKyberOrderHashesForPosition(pos.id);
+      for (const kh of kyberHashes) {
+        const kyberOrd = eng.store.getKyberOrder(kh);
         if (pos.mode === 'live' && (!kyberOrd || !isLiveKyberOrderInVault(kyberOrd, pos.tradingAddress)
           || (pos.vaultAddress !== null && !isLiveKyberOrderInVault(kyberOrd, pos.vaultAddress)))) {
           throw new ContractError(409, 'open_orders', '无法核对 Kyber 挂单与持仓的金库归属，禁止归档');
@@ -723,11 +754,11 @@ export function dismissPosition(eng: ExecEngineHost, input: { requestId: string;
           if (kyberOrd.mode === 'live' && !cancelConfirmed) {
             throw new ContractError(409, 'open_orders', '异常 Kyber 挂单仍待连续扫描、最终区块及成交余量守恒核实，禁止归档');
           }
-          if (eng.store.countOpenPositionsByKyberOrder(pos.kyberOrderHash, pos.id) === 0) {
-            archiveKyberOrder = {
+          if (eng.store.countOpenPositionsByKyberOrder(kh, pos.id) === 0) {
+            archiveKyberOrders.push({
               orderHash: kyberOrd.orderHash,
               nextStatus: cancelConfirmed ? 'canceled' : 'expired',
-            };
+            });
           }
         }
       }
@@ -777,8 +808,8 @@ export function dismissPosition(eng: ExecEngineHost, input: { requestId: string;
           updatedAt: at,
           attentionReason,
         });
-        if (archiveKyberOrder) {
-          eng.store.archiveAttentionKyberOrder(archiveKyberOrder.orderHash, archiveKyberOrder.nextStatus, at);
+        for (const toArchive of archiveKyberOrders) {
+          eng.store.archiveAttentionKyberOrder(toArchive.orderHash, toArchive.nextStatus, at);
         }
       });
       if (hasPendingRisk) {
@@ -858,7 +889,7 @@ async function runTick(eng: ExecEngineHost, signal: AbortSignal): Promise<void> 
     for (const pos of eng.store.listActivePositions('live')) {
       if (signal.aborted || eng.closed) return;
       if (pos.status === 'attention' && eng.store.hasManualShortClose(pos)) eng.tryFinalizePosition(pos.id, true);
-      else if (eng.store.getMeta('strc_peer_wait:' + pos.id) && (pos.status === 'hedging' || pos.status === 'unwinding' || pos.status === 'hedged')) {
+      else if (eng.store.getMeta('strc_peer_wait:' + pos.id) && (pos.status === 'hedging' || pos.status === 'unwinding' || pos.status === 'hedged' || pos.status === 'provisional_hedging')) {
         await eng.recoverConfirmedExposure(pos, signal);
       }
     }
@@ -904,8 +935,17 @@ async function runTick(eng: ExecEngineHost, signal: AbortSignal): Promise<void> 
     signal,
   });
 
-  // L049 / L054：待本轮全部实盘成交的对冲/平空推进完成后统一强刷 1 次钱包状态，并跨拍保留尚未被区块高度覆盖的实盘买单成交证明
+  // L049 / L054 + P1-D21：将本拍新认领的实盘 Kyber 买单成交并入未验证买单队列，驱动块高证明与保守扣减
   const epochNow = eng.walletEpoch;
+  if (kyberPollRes.liveBuyFills && kyberPollRes.liveBuyFills.length > 0) {
+    for (const kf of kyberPollRes.liveBuyFills) {
+      eng.recordUnverifiedLiveBuyFill(epochNow, null, {
+        isLiveFill: true,
+        buyUsdcRaw: kf.makingAmountRaw,
+        blockNumber: kf.blockNumber,
+      });
+    }
+  }
   const hadUnverifiedBeforeRefresh = eng.currentUnverifiedBuyFills(epochNow).length > 0;
   const needsPostFillRefresh = trackingRes.hadAnyLiveFill || kyberPollRes.filledCount > 0 || hadUnverifiedBeforeRefresh;
   let postFillRefreshFailed = false;

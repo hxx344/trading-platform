@@ -325,9 +325,12 @@ async function accountCowFill(eng: ExecEngineHost, order: ApyxCowOrderRecord, so
   const effectiveRatio = eng.effectiveHedgeRatioForSnapshot(snap, cfg, anchorNow.liveEstimatedCr);
   let claim;
   try {
+    // P1-D15（L089/L212）：卖单认领写入 apxSoldRaw/exitUsdcRaw 必须走 positionId 互斥，防止与 unwindPosition(forceCloseShortOnly) 并发覆写清空
     claim = order.side === 'buy_apx'
       ? eng.store.claimBuyFillAndOpenPosition({ ...params, positionId: randomUUID(), hedgeRatio: effectiveRatio })
-      : eng.store.claimSellFillAndRecordExit(params);
+      : (order.positionId
+        ? await eng.enqueuePositionWork(order.positionId, async () => eng.store.claimSellFillAndRecordExit(params))
+        : eng.store.claimSellFillAndRecordExit(params));
   } catch (error) {
     await eng.markCowAttention(order, `认领 CoW 成交失败：${sanitizeExecError(error)}（卖出 ${sold}，买入 ${bought}）`);
     return NO_COW_FILL;
@@ -861,7 +864,10 @@ async function promoteFinalizedProvisionalOrder(eng: ExecEngineHost,
       }
       return { isLiveFill: current.mode === 'live', buyUsdcRaw: finalizedBuy.deltaUsdcRaw, blockNumber: fill.number };
     }
-    const finalizedSell = eng.store.finalizeProvisionalSellFill(claimParams);
+    const finalizedSell = current.positionId
+      ? await eng.enqueuePositionWork(current.positionId, async () =>
+        fill.walletEpoch === eng.walletEpoch && !signal.aborted ? eng.store.finalizeProvisionalSellFill(claimParams) : null)
+      : eng.store.finalizeProvisionalSellFill(claimParams);
     if (!finalizedSell) return NO_COW_FILL;
     await eng.unwindAfterSellFill(finalizedSell.position, signal);
     return { isLiveFill: current.mode === 'live', buyUsdcRaw: 0n, blockNumber: fill.number };
@@ -895,8 +901,10 @@ export async function reconcileCowWithoutDetails(eng: ExecEngineHost,
   if (current.status === 'attention' || (zeroOrInvalidated && exitFromAttention)) {
     if (!isExitForAttention(eng, current) || fill.orderUid !== current.orderUid) return NO_COW_FILL;
     if (zeroOrInvalidated) {
-      const id = eng.store.archiveUnfilledExitForAttention(current.orderUid, fill, eng.now());
-      if (id) eng.tryFinalizePosition(id, true);
+      await eng.enqueuePositionWork(current.positionId!, async () => {
+        const id = eng.store.archiveUnfilledExitForAttention(current.orderUid, fill, eng.now());
+        if (id) eng.tryFinalizePosition(id, true);
+      });
       return NO_COW_FILL;
     }
   }
@@ -923,10 +931,18 @@ export async function reconcileCowWithoutDetails(eng: ExecEngineHost,
       return NO_COW_FILL;
     }
     if (isExitForAttention(eng, latest)) {
-      const pos = eng.store.claimExitForAttention({ orderUid: latest.orderUid, executedSellRaw: sold.toString(),
-        executedBuyRaw: bought.toString(), updatedAt: eng.now(), finalized: fill });
+      const pos = await eng.enqueuePositionWork(latest.positionId!, async () => {
+        const claimed = eng.store.claimExitForAttention({
+          orderUid: latest.orderUid,
+          executedSellRaw: sold.toString(),
+          executedBuyRaw: bought.toString(),
+          updatedAt: eng.now(),
+          finalized: fill,
+        });
+        if (claimed) eng.tryFinalizePosition(claimed.id, true);
+        return claimed;
+      });
       if (pos) {
-        eng.tryFinalizePosition(pos.id, true);
         return { isLiveFill: true, buyUsdcRaw: 0n, blockNumber: fill.number };
       }
       await eng.markCowAttention(latest, '最终 Trade 与原仓累计或账户不一致，保留原账');

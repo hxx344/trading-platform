@@ -187,25 +187,54 @@ function restoreReceiptSearch(raw: unknown): ApyxReceiptSearch {
     const range = stored?.range;
     const validHeight = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
     const validHash = (s: unknown): s is string => typeof s === 'string' && /^0x[0-9a-f]{64}$/.test(s);
+    const validHeader = (h: unknown): boolean => {
+      if (!h || typeof h !== 'object') return false;
+      const b = h as { number?: unknown; hash?: unknown; timestamp?: unknown; parentHash?: unknown };
+      return validHeight(b.number) && validHash(b.hash) && validHeight(b.timestamp)
+        && (b.parentHash === null || validHash(b.parentHash));
+    };
+    const validAncestry = (value: unknown): boolean => {
+      if (!value || typeof value !== 'object') return false;
+      const path = value as { target?: unknown; height?: unknown; root?: unknown; hash?: unknown; rootHash?: unknown; parentHash?: unknown };
+      return validHeight(path.target) && validHeight(path.height) && validHeight(path.root)
+        && Number(path.target) < Number(path.height) && Number(path.height) <= Number(path.root)
+        && validHash(path.hash) && validHash(path.rootHash)
+        && (path.parentHash === null || validHash(path.parentHash));
+    };
+    const validAnchoredPath = (value: unknown): boolean => {
+      if (!value || typeof value !== 'object') return false;
+      const p = value as { anchor?: unknown; ancestry?: unknown };
+      return validHeader(p.anchor) && (p.ancestry === undefined || validAncestry(p.ancestry));
+    };
     if (validHeight(range?.low) && validHeight(range?.high) && range.high >= range.low) result.range = range;
     // 旧版仅存一个 ancestry；已校验的祖先路径按目标高度续用。
     type Path = NonNullable<ApyxReceiptSearch['paths']>[number];
     const paths: unknown[] = Array.isArray(stored?.paths) ? stored.paths.slice(-3) : [stored?.ancestry];
-    result.paths = paths.filter((value): value is Path => {
-      if (!value || typeof value !== 'object') return false;
-      const path = value as Partial<Path>;
-      return validHeight(path.target) && validHeight(path.height) && validHeight(path.root) &&
-        path.target < path.height && path.height <= path.root && validHash(path.hash) && validHash(path.rootHash) &&
-        (path.parentHash === null || validHash(path.parentHash));
-    });
+    result.paths = paths.filter((value): value is Path => validAncestry(value));
+    if (Array.isArray(stored?.currentPaths)) {
+      type CurrentWork = NonNullable<ApyxReceiptSearch['currentPaths']>[number];
+      const currentPaths = stored.currentPaths.slice(-3).filter((value: unknown): value is CurrentWork => {
+        if (!validAnchoredPath(value)) return false;
+        const w = value as { target?: unknown; block?: unknown; renewal?: unknown };
+        return validHeight(w.target)
+          && (w.block === undefined || validHeader(w.block))
+          && (w.renewal === undefined || validAnchoredPath(w.renewal));
+      });
+      if (currentPaths.length) result.currentPaths = currentPaths;
+    }
     if (['indexed', 'recorded', 'nonce'].includes(stored?.nextProof)) result.nextProof = stored.nextProof;
   } catch { /* 缺失或损坏的游标从原证据重建。 */ }
   return result;
 }
 
 function receiptSearchJson(search?: ApyxReceiptSearch): string | null {
-  if (!search || (!search.range && !search.paths?.length && !search.nextProof)) return null;
-  return JSON.stringify({ range: search.range, paths: search.paths, nextProof: search.nextProof });
+  if (!search || (!search.range && !search.paths?.length && !search.currentPaths?.length && !search.nextProof)) return null;
+  return JSON.stringify({
+    range: search.range,
+    paths: search.paths,
+    currentPaths: search.currentPaths,
+    nextProof: search.nextProof,
+  });
 }
 
 export type ApyxCowOrderInsert = Omit<
@@ -1187,7 +1216,7 @@ export class ApyxExecStore {
     const guard = 'WHERE tx_hash = ? AND status = ? AND receipt_recheck_at = ?';
     if (evidence.state === 'pending') {
       // 已取得的定位进度在下一轮继续；能力不足的旧行延后重试，仍可换节点重新核实。
-      const progress = search?.range || search?.paths?.length;
+      const progress = search?.range || search?.paths?.length || search?.currentPaths?.length;
       this.db.prepare(`UPDATE ${table} SET receipt_recheck_at = ?, receipt_search_json = ?, error = ? ${guard}`)
         .run(now + (progress ? 5000 : 60_000), receiptSearchJson(search),
           evidence.detail ?? '历史原交易仍待最终链证据，可更换支持历史读取的以太坊主网 RPC', row.hash, row.status, row.nextAt);
@@ -1282,7 +1311,7 @@ export class ApyxExecStore {
     return rows.map(ApyxExecStore.mapVaultTx);
   }
 
-  /** R3 P0：查询同 (vaultAddress, operatorAddress, nonce) 的己方已确认 Vault 交易，用于区分伴生 RBF 替换与异常外部替换。 */
+  /** R3 P0 + P1-D24：查询同 (vaultAddress, operatorAddress, nonce) 且回执已核实的己方确认 Vault 交易，排除旧库未核实回执。 */
   listConfirmedVaultTxsByNonce(vaultAddress: string, operatorAddress: string, nonce: number): ApyxVaultTxRecord[] {
     const rows = this.db.prepare(`
       SELECT * FROM apyx_vault_txs
@@ -1290,6 +1319,7 @@ export class ApyxExecStore {
         AND operator_address = ? COLLATE NOCASE
         AND nonce = ?
         AND status = 'confirmed'
+        AND receipt_recheck_at IS NULL
       ORDER BY created_at ASC
     `).all(vaultAddress.toLowerCase(), operatorAddress.toLowerCase(), nonce) as Record<string, unknown>[];
     return rows.map(ApyxExecStore.mapVaultTx);
@@ -2178,6 +2208,20 @@ export class ApyxExecStore {
               AND status IN ('prepared','open','unknown','canceling') AND (provisional_state IS NULL OR provisional_state = 'reorg_reverted')`)
             .run(params.updatedAt, haltReason, order.walletMode, lower(order.owner), order.vaultAddress?.toLowerCase() ?? null,
               order.binanceAccountKey ?? pos.binanceAccountKey ?? null, Math.floor(params.updatedAt / 1000));
+          // P1-D14：同 (vault, binanceAccountKey) 活跃实盘 Kyber 买单同步落盘 canceling，防止停机或崩溃重启期间继续成交扩大敞口
+          if (order.walletMode === 'vault') {
+            const scopeVault = (order.vaultAddress ?? order.owner).toLowerCase();
+            const scopeAcct = order.binanceAccountKey ?? pos.binanceAccountKey ?? null;
+            this.db.prepare(`UPDATE apyx_kyber_orders
+              SET cancel_origin_status = CASE WHEN status = 'canceling' THEN cancel_origin_status ELSE status END,
+                  status = 'canceling', updated_at = ?,
+                  error = CASE WHEN status = 'canceling' THEN error ELSE ? END
+              WHERE mode = 'live' AND side = 'buy' AND wallet_mode = 'vault'
+                AND (lower(owner) = ? OR lower(vault_address) = ?)
+                AND binance_account_key IS ? AND expired_at > ?
+                AND status IN ('prepared','open','partial','unknown')`)
+              .run(params.updatedAt, haltReason, scopeVault, scopeVault, scopeAcct, Math.floor(params.updatedAt / 1000));
+          }
         }
         nextPos = { ...pos, status: hedgeStarted ? 'attention' : 'hedging', apxQtyRaw: bought.toString(),
           entryAvgPriceUsd: cowEntryPrice(sold, bought, order.limitPriceUsd), targetStrcQty: hedgeStarted ? pos.targetStrcQty : '0',
@@ -2891,7 +2935,7 @@ export class ApyxExecStore {
     `).run(rec.status, rec.status, rec.updatedAt, rec.cancelRequestedAt, rec.error, rec.orderHash.toLowerCase(), rec.status);
   }
 
-  /** 提交响应可以晚于撤单请求。保留撤单锁和更强的部分成交证据，让后续撤单回滚采用实际响应。 */
+  /** 提交响应可以晚于撤单请求。保留撤单锁和更强的部分成交证据；P1-D17 限制 rejected 仅允许从 prepared（或 cancel_origin_status='prepared'）迁移。 */
   recordKyberSubmissionResult(rec: { orderHash: string; status: 'open' | 'unknown' | 'rejected'; updatedAt: number; error: string | null }): void {
     this.db.prepare(`
       UPDATE apyx_kyber_orders SET
@@ -2900,8 +2944,15 @@ export class ApyxExecStore {
         cancel_requested_at = CASE WHEN status = 'canceling' AND :result != 'rejected' THEN cancel_requested_at ELSE NULL END,
         error = CASE WHEN status = 'canceling' AND :result != 'rejected' THEN error ELSE :error END,
         updated_at = :updatedAt
-      WHERE order_hash = :hash AND (status IN ('prepared','unknown') OR
-        (status = 'canceling' AND COALESCE(cancel_origin_status, 'unknown') IN ('prepared','unknown')))
+      WHERE order_hash = :hash
+        AND (
+          status = 'prepared'
+          OR (status = 'canceling' AND cancel_origin_status = 'prepared')
+          OR (:result != 'rejected' AND (
+            status = 'unknown'
+            OR (status = 'canceling' AND COALESCE(cancel_origin_status, 'unknown') = 'unknown')
+          ))
+        )
         AND CAST(filled_making_raw AS INTEGER) = 0
     `).run({ result: rec.status, error: rec.error, updatedAt: rec.updatedAt, hash: rec.orderHash.toLowerCase() });
   }
@@ -2962,14 +3013,47 @@ export class ApyxExecStore {
 
   countOpenPositionsByKyberOrder(orderHash: string, excludePositionId?: string): number {
     const hashLower = orderHash.toLowerCase();
+    // P2-42（L224）：统计多单合仓在 apyx_kyber_fill_events 的全部来源关联持仓，防止误关仍有其他开放合仓的异常 Kyber 订单
     const row = (excludePositionId
-      ? this.db.prepare(
-        `SELECT COUNT(*) AS cnt FROM apyx_positions WHERE kyber_order_hash = ? COLLATE NOCASE AND status != 'closed' AND id != ?`,
-      ).get(hashLower, excludePositionId)
-      : this.db.prepare(
-        `SELECT COUNT(*) AS cnt FROM apyx_positions WHERE kyber_order_hash = ? COLLATE NOCASE AND status != 'closed'`,
-      ).get(hashLower)) as { cnt?: number } | undefined;
+      ? this.db.prepare(`
+        SELECT COUNT(DISTINCT p.id) AS cnt FROM apyx_positions p
+        WHERE p.status != 'closed' AND p.id != ?
+          AND (
+            p.kyber_order_hash = ? COLLATE NOCASE
+            OR EXISTS (SELECT 1 FROM apyx_kyber_fill_events f WHERE f.position_id = p.id AND f.order_hash = ? COLLATE NOCASE)
+          )
+      `).get(excludePositionId, hashLower, hashLower)
+      : this.db.prepare(`
+        SELECT COUNT(DISTINCT p.id) AS cnt FROM apyx_positions p
+        WHERE p.status != 'closed'
+          AND (
+            p.kyber_order_hash = ? COLLATE NOCASE
+            OR EXISTS (SELECT 1 FROM apyx_kyber_fill_events f WHERE f.position_id = p.id AND f.order_hash = ? COLLATE NOCASE)
+          )
+      `).get(hashLower, hashLower)) as { cnt?: number } | undefined;
     return Number(row?.cnt ?? 0);
+  }
+
+  /** P2-42 / P1-D18：返回持仓关联的全部 Kyber 订单哈希（涵盖主单与多单合仓在 apyx_kyber_fill_events 的全部来源订单）。 */
+  listKyberOrderHashesForPosition(positionId: string): string[] {
+    const hashes = new Set<string>();
+    const pos = this.getPosition(positionId);
+    if (pos?.kyberOrderHash) hashes.add(pos.kyberOrderHash.toLowerCase());
+    const rows = this.db.prepare(
+      'SELECT DISTINCT order_hash FROM apyx_kyber_fill_events WHERE position_id = ?',
+    ).all(positionId) as Array<{ order_hash?: unknown }>;
+    for (const r of rows) {
+      if (typeof r.order_hash === 'string' && r.order_hash) hashes.add(r.order_hash.toLowerCase());
+    }
+    return [...hashes];
+  }
+
+  /** P1-D18（L224）：按持仓查询全部关联的 Kyber 成交事件（用于重启恢复多成员块哈希验真）。 */
+  listKyberFillEventsByPosition(positionId: string): ApyxKyberFillEventRecord[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM apyx_kyber_fill_events WHERE position_id = ? ORDER BY block_number ASC, log_index ASC',
+    ).all(positionId) as Record<string, unknown>[];
+    return rows.map(r => this.mapKyberFillEvent(r));
   }
 
   hasProvisionalKyberFillForOrder(orderHash: string): boolean {
@@ -3454,12 +3538,49 @@ export class ApyxExecStore {
       if (!fill) return false;
       if (fill.state === 'finalized') return true;
       if (fill.state === 'reorg_reverted') return false;
+      const targetLogIndex = canonical?.logIndex ?? fill.logIndex;
+      const targetBlockNumber = canonical?.blockNumber ?? fill.blockNumber;
+      const targetBlockHash = canonical?.blockHash?.toLowerCase() ?? fill.blockHash;
+      if (targetLogIndex !== fill.logIndex) {
+        // P2-44（L224）：良性重组导致 log_index 平移时，先处置目标主键占用的旧 reorg_reverted 或避免抛 UNIQUE 死循环
+        const occupant = this.getKyberFillEvent(fill.txHash, targetLogIndex);
+        if (occupant) {
+          if (occupant.state === 'reorg_reverted' && occupant.orderHash === fill.orderHash) {
+            this.db.prepare(
+              `DELETE FROM apyx_kyber_fill_events WHERE tx_hash = ? AND log_index = ? AND state = 'reorg_reverted'`,
+            ).run(fill.txHash, targetLogIndex);
+          } else if (
+            occupant.state === 'finalized'
+            && occupant.orderHash === fill.orderHash
+            && occupant.blockHash === targetBlockHash
+            && occupant.makingAmountRaw === fill.makingAmountRaw
+            && occupant.takingAmountRaw === fill.takingAmountRaw
+          ) {
+            return false;
+          } else if (occupant.orderHash === fill.orderHash && occupant.state !== 'finalized') {
+            // 同交易同单多笔成交整体平移：将尚未晋升的相邻占位行临时移至空闲负序号，避免原地 UPDATE 触发主键冲突
+            const minRow = this.db.prepare(
+              'SELECT MIN(log_index) AS min_idx FROM apyx_kyber_fill_events WHERE tx_hash = ?',
+            ).get(fill.txHash) as { min_idx?: unknown } | undefined;
+            const tempIdx = Math.min(-1, Number(minRow?.min_idx ?? 0) - 1);
+            this.db.prepare(
+              'UPDATE apyx_kyber_fill_events SET log_index = ?, updated_at = ? WHERE tx_hash = ? AND log_index = ?',
+            ).run(tempIdx, updatedAt, fill.txHash, targetLogIndex);
+            if (occupant.positionId) {
+              this.db.prepare(
+                'UPDATE apyx_positions SET source_fill_log_index = ?, updated_at = ? WHERE id = ? AND source_fill_tx_hash = ? AND source_fill_log_index = ?',
+              ).run(tempIdx, updatedAt, occupant.positionId, fill.txHash, targetLogIndex);
+            }
+          } else {
+            return false;
+          }
+        }
+      }
       this.db.prepare(`
         UPDATE apyx_kyber_fill_events
         SET state = 'finalized', updated_at = ?, error = NULL, block_number = ?, block_hash = ?, log_index = ?
         WHERE tx_hash = ? AND log_index = ?
-      `).run(updatedAt, canonical?.blockNumber ?? fill.blockNumber, canonical?.blockHash ?? fill.blockHash,
-        canonical?.logIndex ?? fill.logIndex, fill.txHash, fill.logIndex);
+      `).run(updatedAt, targetBlockNumber, targetBlockHash, targetLogIndex, fill.txHash, fill.logIndex);
       if (fill.positionId) {
         const pos = this.getPosition(fill.positionId);
         if (canonical && canonical.logIndex !== fill.logIndex) {

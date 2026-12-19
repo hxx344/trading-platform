@@ -12,7 +12,8 @@ import { randomBytes } from 'node:crypto';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import {
   checkedBlockNumber as receiptBlockHeight, FinalityProofPending as ReceiptAncestryPending,
-  parseFinalityBlockHeader as parseApyxBlockHeader, resolveFinalizedAncestor, type FinalityBlockHeader as ReceiptBlock, type FinalityCursor,
+  parseFinalityBlockHeader as parseApyxBlockHeader, resolveCurrentFinalizedAncestor,
+  type CurrentFinalityCursor, type FinalityBlockHeader as ReceiptBlock, type FinalityCursor,
 } from '../chain-finality.ts';
 import { keccak256, recoverDigestAddress } from '../aster/eip712.ts';
 import {
@@ -827,6 +828,7 @@ export interface FailoverRpcHeadState {
 
 export interface FailoverEthMainnetRpc extends RpcClient {
   getHighWatermark(): number;
+  getHeadConsensus(): { highestBlock: number; corroboratedCount: number; observedAt: number };
   recordHighWatermark(blockNumber: number): void;
   broadcastRawTransaction(rawTx: Hex, expectedHash: string, timeoutMs?: number): Promise<FailoverBroadcastResult>;
 }
@@ -1016,7 +1018,7 @@ export function createFailoverEthMainnetRpc(
     poisonResetStaleMs?: number;
     headCompareIntervalMs?: number;
     probePeerHeads?: boolean;
-    onWatermarkHealed?: (newHeight: number, observedAtMs: number) => void;
+    onWatermarkHealed?: (newHeight: number, observedAtMs: number, corroboratedCount?: number) => void;
     now?: () => number;
     createClient?: (url: string) => RpcClient;
   } = {},
@@ -1201,7 +1203,9 @@ export function createFailoverEthMainnetRpc(
       headState.highestSourceUrl = ep.url;
       headState.corroboratedUrls = new Set(agreeing.map(a => a.url));
       headState.singleNodeRecoveryCandidate = null;
-      try { options.onWatermarkHealed?.(healedHeight, nowMs); } catch { /* ignore */ }
+      // P2-29（L223）：多节点共识自愈下调高水位后，立即解除健康背书节点的滞后冷却
+      for (const a of agreeing) cooldownMap.delete(a.url);
+      try { options.onWatermarkHealed?.(healedHeight, nowMs, agreeing.length); } catch { /* ignore */ }
       return true;
     }
 
@@ -1221,7 +1225,8 @@ export function createFailoverEthMainnetRpc(
         headState.highestSourceUrl = ep.url;
         headState.corroboratedUrls = new Set([ep.url]);
         headState.singleNodeRecoveryCandidate = null;
-        try { options.onWatermarkHealed?.(head.blockNumber, nowMs); } catch { /* ignore */ }
+        cooldownMap.delete(ep.url);
+        try { options.onWatermarkHealed?.(head.blockNumber, nowMs, 1); } catch { /* ignore */ }
         return true;
       }
       headState.singleNodeRecoveryCandidate = {
@@ -1405,12 +1410,21 @@ export function createFailoverEthMainnetRpc(
 
   return {
     getHighWatermark: () => headState.highestBlock,
+    getHeadConsensus: () => ({
+      highestBlock: headState.highestBlock,
+      corroboratedCount: headState.corroboratedUrls?.size ?? 0,
+      observedAt: headState.highestObservedAt ?? 0,
+    }),
     recordHighWatermark,
     broadcastRawTransaction,
     async request(method, params, timeoutMs) {
       if (method === 'eth_sendRawTransaction') {
         const rawTx = typeof params[0] === 'string' ? params[0] : '';
-        const br = await broadcastRawTransaction(rawTx as Hex, '', timeoutMs);
+        // P2-30（L213）：从已签原始交易派生期望哈希，防节点回显伪造或错号
+        const expectedHash = /^0x[0-9a-fA-F]{2,}$/.test(rawTx) && rawTx.length % 2 === 0
+          ? hexOf(keccak256(bytesOf(rawTx)))
+          : '';
+        const br = await broadcastRawTransaction(rawTx as Hex, expectedHash, timeoutMs);
         if (br.outcome === 'sent') return br.hash;
         const hasUnknownOutcome = br.attempts.some(a => a.disposition === 'unknown');
         const allDeterministicRejected = br.attempts.length > 0 && !hasUnknownOutcome && br.attempts.every(a => a.disposition === 'rejected');
@@ -1435,8 +1449,12 @@ export function createFailoverEthMainnetRpc(
       return runWithFailover(
         client => client.batch(calls, timeoutMs),
         async (ep, replies) => {
-          if (replies.length > 0 && replies.every(r => !r.ok && isFailoverRpcError(r.error))) {
-            return { error: replies[0]!.ok ? null : replies[0]!.error, throwIfExhausted: false };
+          // P1-D1（L220/L223/L084）：HTTP 200 批内任一非可选调用命中可重试 JSON-RPC 错即冷却并切备用，禁止因 eth_chainId 成功而清冷却
+          const retryable = replies.find(
+            (r, idx) => !r.ok && calls[idx]?.method !== 'eth_feeHistory' && isFailoverRpcError(r.error),
+          ) ?? (replies.length > 0 && replies.every(r => !r.ok && isFailoverRpcError(r.error)) ? replies[0] : undefined);
+          if (retryable && !retryable.ok) {
+            return { error: retryable.error, throwIfExhausted: false };
           }
           for (let idx = 0; idx < calls.length && idx < replies.length; idx++) {
             const reply = replies[idx]!;
@@ -3176,6 +3194,7 @@ type ReceiptProofSource = 'indexed' | 'recorded' | 'nonce';
 export interface ApyxReceiptSearch {
   range?: NonceRange;
   paths?: NonNullable<FinalityCursor['ancestry']>[];
+  currentPaths?: NonNullable<CurrentFinalityCursor['work']>[];
   nextProof?: ReceiptProofSource;
   retryAt?: number;
 }
@@ -3287,11 +3306,23 @@ function receiptBlockProof(rpc: RpcClient, final: ReceiptBlock, search: ApyxRece
     if (selected !== height) return undefined;
     if (!proof) {
       search.nextProof = sources[(sources.indexOf(source ?? 'nonce') + 1) % sources.length];
-      const cursor: FinalityCursor = { ancestry: search.paths?.find(path => path.target === height) };
-      proof = resolveFinalizedAncestor(rpc, height, final, cursor, ETH_HISTORY_STORAGE).finally(() => {
+      let existingWork = search.currentPaths?.find(work => work.target === height);
+      if (!existingWork) {
+        const legacy = search.paths?.find(path => path.target === height);
+        // 仅当旧单游标锚定与本轮完全一致的 finalized 块头时平滑升级，防止跨 RPC 分裂采信未证锚点（P2-28）
+        if (legacy && legacy.root === final.number && legacy.rootHash === final.hash) {
+          existingWork = { target: height, anchor: final, ancestry: { ...legacy } };
+        }
+      }
+      const cursor: CurrentFinalityCursor = { work: existingWork };
+      proof = resolveCurrentFinalizedAncestor(rpc, height, final, cursor, ETH_HISTORY_STORAGE).finally(() => {
+        const currentPaths = (search.currentPaths ?? []).filter(work => work.target !== height);
+        if (cursor.work) currentPaths.push(cursor.work);
+        search.currentPaths = currentPaths.length ? currentPaths.slice(-3) : undefined;
         const paths = (search.paths ?? []).filter(path => path.target !== height);
-        if (cursor.ancestry) paths.push(cursor.ancestry);
-        search.paths = paths.slice(-3);
+        const activeAncestry = cursor.work?.ancestry;
+        if (activeAncestry) paths.push(activeAncestry);
+        search.paths = paths.length ? paths.slice(-3) : undefined;
       });
     }
     return proof;

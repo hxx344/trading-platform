@@ -96,7 +96,7 @@ test('旧结论独立分批复核，跨重启沿原最终锚继续，CAS 保留�
     assert.equal(store.legacyReceipts(sender, null, now).length, 0);
     const first = store.legacyReceipts(sender, vault, now)[0]!;
     assert.equal(first.hash, original);
-    for (let i = 0; i < 9; i++) {
+    for (let i = 0; i < 18; i++) {
       const [row] = store.legacyReceipts(sender, vault, now);
       assert.ok(row);
       const searches: ApyxReceiptSearches = new Map([[original, row.search]]);
@@ -104,11 +104,12 @@ test('旧结论独立分批复核，跨重启沿原最终锚继续，CAS 保留�
       store.updateLegacyReceipt(row, result, searches.get(original), now);
       if (result.state === 'reverted') break;
       assert.equal(result.state, 'pending');
-      assert.equal(searches.get(original)?.paths?.find(path => path.target === 10)?.root, 60);
+      assert.equal(searches.get(original)?.currentPaths?.find(work => work.target === 10)?.anchor.number, 60);
       assert.equal(store.legacyReceipts(sender, vault, now).length, 0);
       store.close();
       store = ApyxExecStore.openInDir(dir);
-      now += 6000; final += 30;
+      now += 6000;
+      if (i < 2) final += 30;
     }
     const checked = ApyxExecStore.walletTxByHash(store.db, original) as ApyxVaultTxRecord;
     assert.equal(checked.status, 'reverted');
@@ -1426,5 +1427,204 @@ test('审计 P3：CoW 多 RPC 高水位拦截虚高块号跳变、冷却离群 p
     // 后续调用持续由健康备节点正常服务
     const second = await rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
     assert.equal(Number(BigInt(second.number)), 20_000_000);
+  }
+});
+
+test('全链路审计回归（P1-D1 / P2-28 / P2-29 / P2-30）：批内部分错误故障转移、分叉锚点拒收、自愈清冷却与广播哈希防伪', async () => {
+  let now = 1_805_000_000_000;
+  const nowSec = () => Math.floor(now / 1000);
+
+  // 1) P1-D1：HTTP 200 批内部分可重试错误（eth_chainId 成功 + eth_call -32005）须立即冷却主节点并切备节点；
+  //    确定性合约 revert (code: 3) 与可选 eth_feeHistory 失败不得触发故障转移。
+  {
+    const cooldowns = new Map<string, number>();
+    let backupCalls = 0;
+    const rpc = createFailoverEthMainnetRpc(
+      ['https://batch-primary.rpc.test', 'https://batch-backup.rpc.test'],
+      {
+        now: () => now,
+        cooldowns,
+        probePeerHeads: false,
+        createClient: url => ({
+          async request() { return '0x1'; },
+          async batch(calls) {
+            if (url.includes('backup')) {
+              backupCalls++;
+              return calls.map(c => ({ ok: true as const, result: c.method === 'eth_chainId' ? '0x1' : '0x1234' }));
+            }
+            return calls.map(c => {
+              if (c.method === 'eth_chainId') return { ok: true as const, result: '0x1' };
+              return { ok: false as const, error: new RpcError(-32005, 'rate limit exceeded', null) };
+            });
+          },
+        }),
+      },
+    );
+    const out = await rpc.batch([
+      { method: 'eth_chainId', params: [] },
+      { method: 'eth_call', params: [{ to: vault, data: '0x01' }, 'latest'] },
+    ]);
+    assert.equal(out[1]?.ok, true);
+    assert.equal(out[1]?.ok ? out[1].result : null, '0x1234');
+    assert.equal(backupCalls, 1, '批内非可选调用返 -32005 须切换到备节点');
+    assert.ok((cooldowns.get('https://batch-primary.rpc.test') ?? 0) > now, '主节点须进入冷却');
+
+    // 确定性 revert code: 3 与可选 eth_feeHistory 失败不得冷却切换
+    const cdNoFailover = new Map<string, number>();
+    let backupNoFailover = 0;
+    const rpcDet = createFailoverEthMainnetRpc(
+      ['https://det-primary.rpc.test', 'https://det-backup.rpc.test'],
+      {
+        now: () => now,
+        cooldowns: cdNoFailover,
+        probePeerHeads: false,
+        createClient: url => ({
+          async request() { return '0x1'; },
+          async batch(calls) {
+            if (url.includes('backup')) {
+              backupNoFailover++;
+              return calls.map(() => ({ ok: true as const, result: '0x1' }));
+            }
+            return calls.map(c => {
+              if (c.method === 'eth_chainId') return { ok: true as const, result: '0x1' };
+              if (c.method === 'eth_feeHistory') return { ok: false as const, error: new RpcError(-32601, 'method not found', null) };
+              return { ok: false as const, error: new RpcError(3, 'execution reverted', '0x08c379a0') };
+            });
+          },
+        }),
+      },
+    );
+    const detOut = await rpcDet.batch([
+      { method: 'eth_chainId', params: [] },
+      { method: 'eth_call', params: [{ to: vault, data: '0x02' }, 'latest'] },
+      { method: 'eth_feeHistory', params: ['0x4', 'latest', [50]] },
+    ]);
+    assert.equal(detOut[1]?.ok, false);
+    assert.equal(backupNoFailover, 0, '确定性 revert 与可选 eth_feeHistory 失败不得切换备节点');
+    assert.equal(cdNoFailover.has('https://det-primary.rpc.test'), false);
+  }
+
+  // 2) P2-28：checkApproveReceipt 切节点遇到分叉旧锚点（60 不是新 final=90 的祖先）时拒绝采信旧分支，改从规范新头重新核验
+  {
+    const forkHash = (h: number) => '0x' + (0x900000 + h).toString(16).padStart(64, '0');
+    const forkHeader = (h: number) => ({
+      number: toQuantity(h),
+      hash: forkHash(h),
+      parentHash: forkHash(Math.max(0, h - 1)),
+      timestamp: toQuantity(1700000000 + h * 12),
+    });
+    let onCanonical = false;
+    const rpc = isolatedRpc((method, params) => {
+      if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_getTransactionReceipt') {
+        return { transactionHash: original, from: sender, status: '0x1', blockNumber: toQuantity(10), blockHash: onCanonical ? blockHash(10) : forkHash(10) };
+      }
+      if (method === 'eth_getBlockByNumber') {
+        const tag = params[0];
+        const h = tag === 'finalized' ? (onCanonical ? 90 : 60) : Number(tag);
+        return onCanonical ? header(h) : forkHeader(h);
+      }
+      if (method === 'eth_getTransactionCount') return '0x0';
+      throw Error(method);
+    });
+    const searches: ApyxReceiptSearches = new Map();
+    // 轮 1–3 在分叉节点上推进至 block 10 之前，保留锚点 forkHash(60)
+    for (let i = 0; i < 3; i++) {
+      const r = await checkApproveReceipt(rpc, sender, original, 3, { searches });
+      assert.equal(r.state, 'pending');
+    }
+    assert.equal(searches.get(original)?.currentPaths?.[0]?.anchor.hash, forkHash(60));
+    // 切到规范链 final=90（不认 forkHash(60)）：checkApproveReceipt 须续证发现 60 哈希冲突并重置，最终按规范链 blockHash(10) 确认
+    onCanonical = true;
+    let finalRes: Awaited<ReturnType<typeof checkApproveReceipt>> | null = null;
+    for (let i = 0; i < 12; i++) {
+      finalRes = await checkApproveReceipt(rpc, sender, original, 3, { searches });
+      if (finalRes.state !== 'pending') break;
+    }
+    assert.equal(finalRes?.state, 'confirmed');
+    assert.equal(finalRes?.blockHash, blockHash(10), '绝不可采信旧分叉锚点的 blockHash');
+  }
+
+  // 3) P2-29：tryHealSingleSourcePoisonedWatermark 自愈下调高水位后立即清掉参与背书健康节点的 30s 冷却
+  {
+    const cooldowns = new Map<string, number>([
+      ['https://heal-a.rpc.test', now + 30_000],
+      ['https://heal-b.rpc.test', now + 30_000],
+    ]);
+    const healedEvents: Array<{ healedHeight: number; observedAtMs: number; corroboratedCount?: number }> = [];
+    const rpc = createFailoverEthMainnetRpc(
+      ['https://heal-a.rpc.test', 'https://heal-b.rpc.test'],
+      {
+        now: () => now,
+        cooldowns,
+        initialHighWatermark: 20_005_000,
+        maxHeadJumpBlocks: 64,
+        probePeerHeads: true,
+        onWatermarkHealed: (healedHeight, observedAtMs, corroboratedCount) => healedEvents.push({ healedHeight, observedAtMs, corroboratedCount }),
+        createClient: () => ({
+          async request(method) {
+            if (method === 'eth_chainId') return '0x1';
+            return { number: toQuantity(20_000_020), hash: blockHash(20_000_020), parentHash: blockHash(20_000_019), timestamp: toQuantity(nowSec() - 2) };
+          },
+          async batch(calls) {
+            return calls.map(c => ({
+              ok: true as const,
+              result: c.method === 'eth_chainId'
+                ? '0x1'
+                : { number: toQuantity(20_000_020), hash: blockHash(20_000_020), parentHash: blockHash(20_000_019), timestamp: toQuantity(nowSec() - 2) },
+            }));
+          },
+        }),
+      },
+    );
+    const res = await rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
+    assert.equal(Number(BigInt(res.number)), 20_000_020);
+    assert.equal(healedEvents.length, 1);
+    assert.equal(healedEvents[0]?.corroboratedCount, 2);
+    assert.equal(cooldowns.has('https://heal-a.rpc.test'), false, '自愈后健康背书节点 A 的冷却须立即清除');
+    assert.equal(cooldowns.has('https://heal-b.rpc.test'), false, '自愈后健康背书节点 B 的冷却须立即清除');
+  }
+
+  // 4) P2-30：failoverRpc.request('eth_sendRawTransaction', [raw]) 从 raw 派生 expectedHash，严拒伪造回显哈希并判 unknown
+  {
+    const testPk = '0x' + '42'.repeat(32);
+    const testAddr = addressOf(testPk);
+    const plan = await planApproveTransaction(
+      isolatedRpc((method) => {
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_getTransactionCount') return '0x1';
+        if (method === 'eth_getBalance') return toQuantity(10n ** 18n);
+        if (method === 'eth_gasPrice') return toQuantity(20_000_000_000n);
+        if (method === 'eth_getBlockByNumber') return { ...header(100), baseFeePerGas: toQuantity(10_000_000_000n) };
+        if (method === 'eth_maxPriorityFeePerGas') return toQuantity(1_000_000_000n);
+        if (method === 'eth_estimateGas') return toQuantity(55_000n);
+        if (method === 'eth_call') return '0x' + '0'.repeat(64);
+        throw Error(method);
+      }),
+      testAddr,
+      'USDC',
+      1_000_000n,
+    );
+    const signed = signApproveTransaction(plan, testPk);
+    const spoofedHash = '0x' + 'fe'.repeat(32);
+    const rpc = createFailoverEthMainnetRpc(
+      ['https://spoof-send.rpc.test'],
+      {
+        now: () => now,
+        probePeerHeads: false,
+        createClient: () => ({
+          async request(method) {
+            if (method === 'eth_sendRawTransaction') return spoofedHash;
+            return '0x1';
+          },
+          async batch() { return []; },
+        }),
+      },
+    );
+    await assert.rejects(
+      () => rpc.request('eth_sendRawTransaction', [signed.raw]),
+      (err: unknown) => err instanceof FailoverBroadcastError && err.disposition === 'unknown',
+      '节点返回与 keccak256(rawTx) 不符的伪造哈希必须 fail-closed 判为 unknown',
+    );
   }
 });

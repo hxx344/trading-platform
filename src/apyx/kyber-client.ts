@@ -227,6 +227,7 @@ export function createKyberClient(options: KyberClientOptions = {}): KyberClient
   ): Promise<unknown> {
     const timer = new AbortController();
     const handle = setTimeout(() => timer.abort(new Error('Kyber API 请求超时')), timeoutMs);
+    handle.unref?.();
     const merged = anySignal(signal ? [signal, timer.signal] : [timer.signal]);
     try {
       const headers: Record<string, string> = { accept: 'application/json' };
@@ -317,11 +318,18 @@ export function createKyberClient(options: KyberClientOptions = {}): KyberClient
       const data = (root.data && typeof root.data === 'object' && !Array.isArray(root.data)
         ? root.data
         : root) as Record<string, unknown>;
-      const list = Array.isArray(data.orders) ? data.orders : Array.isArray(root.orders) ? root.orders : [];
+      const list = Array.isArray(data.orders) ? data.orders : Array.isArray(root.orders) ? root.orders : null;
+      // P1-D22（L093）：缺失 orders 数组或含不可解析订单行必须 fail-closed 报错，严禁静默丢行假报空列表
+      if (list === null) {
+        throw new KyberApiError('uncertain', 'Kyber 订单列表返回缺少 orders 数组');
+      }
       const out: KyberRemoteOrder[] = [];
       for (const item of list) {
         const parsed = parseRemoteOrder(item);
-        if (parsed) out.push(parsed);
+        if (!parsed) {
+          throw new KyberApiError('uncertain', 'Kyber 订单列表包含无法解析的订单记录');
+        }
+        out.push(parsed);
       }
       return out;
     },

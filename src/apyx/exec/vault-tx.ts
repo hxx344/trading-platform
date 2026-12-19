@@ -10,12 +10,13 @@ import { hedgeAccountKey, idleAutoResumeView, isTrackingCowStatus, isTrackingKyb
 import type { ApyxKyberOrderRecord, ApyxVaultTxRecord } from '../exec-types.ts';
 import { KYBER_MAX_CANCEL_BATCH, deserializeKyberOrder, hasPendingVaultKyberCancelFor, isLiveKyberOrderInVault } from '../kyber-engine.ts';
 import type { KyberEngineHost } from '../kyber-engine.ts';
+import { computeKyberOrderDigest } from '../kyber-eip712.ts';
 import { readKyberNonceAtBlock, verifiedKyberCancelKey } from '../kyber-finality.ts';
 import { VAULT_MAX_INVALIDATE_BATCH } from '../vault-codec.ts';
-import { broadcastSignedTransaction, checkApproveReceipt, parseApyxBlockHeader, planVaultOperatorTx, signVaultOperatorTx, toQuantity, walletExpectedCodeHash, walletOperatorAddress, walletOperatorPrivateKey, walletVaultAddress, walletVaultDomain } from '../wallet.ts';
+import { broadcastSignedTransaction, checkApproveReceipt, parseApyxBlockHeader, planVaultOperatorTx, signVaultOperatorTx, toQuantity, walletExpectedCodeHash, walletExpectedOwner, walletOperatorAddress, walletOperatorPrivateKey, walletVaultAddress, walletVaultDomain } from '../wallet.ts';
 import type { ApyxReceiptSearches, VaultOperatorTxAction } from '../wallet.ts';
 import type { ExecEngineHost } from './context.ts';
-import { HASH_HEX_RE, VAULT_CANCEL_FAIL_ALERT_MS, canCancelProvisionalState, computeBuyLadderBudget, isActiveProvisionalFill, verifiedKyberNonceKey } from './types.ts';
+import { HASH_HEX_RE, VAULT_CANCEL_FAIL_ALERT_MS, canCancelProvisionalState, computeBuyLadderBudget, isActiveProvisionalFill, vaultSigningError, verifiedKyberNonceKey } from './types.ts';
 import type { ApyxExecStateView, BuyLadderScope } from './types.ts';
 
 export function vaultEmergencyPause(eng: ExecEngineHost, input: { requestId: string; confirmWallet?: unknown }, subject: string): Promise<ApyxExecStateView> {
@@ -204,6 +205,8 @@ export function vaultInvalidateOrders(eng: ExecEngineHost, input: {
 }
 
 export function kyberHost(eng: ExecEngineHost, tickEpoch?: number, tickSessionId?: string | null): KyberEngineHost {
+  const initialHedgeVersion = eng.hedger.executionVersion();
+  const initialWallet = eng.wallet;
   return {
     store: eng.store,
     hedger: eng.hedger,
@@ -239,6 +242,66 @@ export function kyberHost(eng: ExecEngineHost, tickEpoch?: number, tickSessionId
       };
       const trackingBuys = eng.store.listTrackingCowOrders(eng.mode).filter(o => o.side === 'buy_apx');
       return computeBuyLadderBudget(trackingBuys, cfg, nowSec, scope).effectiveUsdc;
+    },
+    getCowActiveBuyGrossUsdc: (cfg, nowSec) => {
+      const scope: BuyLadderScope = {
+        mode: eng.mode,
+        walletMode: eng.walletMode(),
+        tradingAddress: eng.tradingAddress(),
+      };
+      const trackingBuys = eng.store.listTrackingCowOrders(eng.mode).filter(o => o.side === 'buy_apx');
+      return computeBuyLadderBudget(trackingBuys, cfg, nowSec, scope).grossUsdc;
+    },
+    refreshWalletOnchainState: (signal, force) => eng.refreshWalletOnchainState(signal, force),
+    getVaultSigningError: (vault, wallet, nowMs) => {
+      const w = eng.wallet;
+      if (!w || w !== initialWallet || w.mode !== 'vault') return '金库配置已变化';
+      const minHeight = eng.getVaultReadHistory(w)?.height ?? 0;
+      return vaultSigningError(vault, walletExpectedOwner(w), wallet, nowMs, minHeight)?.message ?? null;
+    },
+    getBuyGasBlocker: (wallet, minEthGas) => eng.buyGasBlockers(wallet, 'vault', minEthGas)[0] ?? null,
+    getBlockReason: () => eng.blockReason,
+    setBlockReason: reason => { eng.blockReason = reason; },
+    hasUnverifiedLiveBuyFills: () => eng.currentUnverifiedBuyFills().length > 0,
+    getLivePlacementGate: ({ cfg, anchorCr, nowMs }) => {
+      if (eng.configState.config !== cfg || eng.hedger.activeInFlightCount() > 0 || eng.hedger.executionVersion() !== initialHedgeVersion) {
+        return { ok: false };
+      }
+      if (eng.blockReason !== null || eng.currentUnverifiedBuyFills().length > 0 || eng.onchainWalletError !== null) {
+        return { ok: false };
+      }
+      const lossReason = eng.dailyLossReason(nowMs, cfg);
+      if (lossReason) {
+        return { ok: false, haltReason: lossReason };
+      }
+      const market = eng.getMonitorSnapshot();
+      if (!market.sources.rpc.ok || market.sources.rpc.at === null || nowMs - market.sources.rpc.at > cfg.maxRpcStaleSec * 1000) {
+        return { ok: false };
+      }
+      const freshStrc = eng.resolveFreshStrcPrice('live', market, eng.hedger.lastBook(), nowMs, cfg.maxStrcStaleSec * 1000);
+      if (!freshStrc.fresh || freshStrc.price === null) {
+        return { ok: false };
+      }
+      const stepAnchor = eng.computeAnchorForSnapshot(market, freshStrc.price, cfg.minCappedCr, nowMs, true);
+      if (!stepAnchor.ok || stepAnchor.anchorCr !== anchorCr) {
+        return { ok: false };
+      }
+      return { ok: true, strcLivePrice: freshStrc.price, snap: market };
+    },
+    checkMarginPreflight: async (cfg, nowSec, newTierUsdc, wallet, signal) => {
+      if (!eng.hedger.configured()) return { ok: true, reason: null };
+      const stepExecutableGrossUsdc = eng.computeMaxConcurrentBuyExposureUsdc(cfg, nowSec, newTierUsdc, wallet);
+      const stepProjectedNotional = stepExecutableGrossUsdc * cfg.hedgeRatio;
+      if (stepProjectedNotional > eng.lastMarginPreflightNotional + 1e-6 || !eng.lastMarginPreflightResult.ok) {
+        eng.lastMarginPreflightAt = eng.now();
+        eng.lastMarginPreflightNotional = stepProjectedNotional;
+        try {
+          eng.lastMarginPreflightResult = await eng.hedger.checkOpenMarginPreflight(stepProjectedNotional, signal);
+        } catch (err) {
+          eng.lastMarginPreflightResult = { ok: false, reason: `Binance 保证金预检失败：${sanitizeExecError(err)}` };
+        }
+      }
+      return eng.lastMarginPreflightResult;
     },
     isQuoteContextValid: () => {
       if (eng.closed || eng.draining || eng.loopStopCtrl.signal.aborted) return false;
@@ -722,13 +785,36 @@ export function executeVaultOperatorTx(eng: ExecEngineHost,
           const hasBumpEpochInTargetNonce = targetNonceTxs.some(tx => tx.kind === 'bump_epoch');
           const hasKyberInTargetNonce = targetNonceTxs.some(tx => tx.kind === 'cancel_kyber_orders' || tx.kind === 'advance_kyber_nonce');
           const hasAdvanceKyberInTargetNonce = targetNonceTxs.some(tx => tx.kind === 'advance_kyber_nonce');
-          // P0-3（L222）：跨协议同 nonce RBF 严禁互相吞噬——只有 emergency_pause 可覆盖任意通道，
-          // CoW 动作（bump_epoch/invalidate_orders）与 Kyber 动作（advance_kyber_nonce/cancel_kyber_orders）互不替换，且低级逐单撤单不得覆盖全量 epoch/nonce 推进。
+          // P0-3（L222）+ P0-4：跨协议同 nonce RBF 严禁互相吞噬——只有 emergency_pause 可覆盖任意通道，
+          // CoW 动作（bump_epoch/invalidate_orders）与 Kyber 动作（advance_kyber_nonce/cancel_kyber_orders）互不替换，低级逐单撤单不得覆盖全量 epoch/nonce 推进，
+          // 且同类逐单撤单同 nonce RBF 必须严格包含 targetNonceTxs 全部同类 orderUids 并集（严禁不相交/子集吞噬在途撤单）。
+          const coversPendingInvalidateUnion = action.kind === 'invalidate_orders' && (() => {
+            const nextUids = new Set(action.orderUids.map(u => u.toLowerCase()));
+            for (const tx of targetNonceTxs) {
+              if (tx.kind === 'invalidate_orders') {
+                for (const u of tx.orderUids) {
+                  if (!nextUids.has(u.toLowerCase())) return false;
+                }
+              }
+            }
+            return true;
+          })();
+          const coversPendingKyberCancelUnion = action.kind === 'cancel_kyber_orders' && (() => {
+            const nextHashes = new Set(action.orders.map(o => computeKyberOrderDigest(o).toLowerCase()));
+            for (const tx of targetNonceTxs) {
+              if (tx.kind === 'cancel_kyber_orders') {
+                for (const h of tx.orderUids) {
+                  if (!nextHashes.has(h.toLowerCase())) return false;
+                }
+              }
+            }
+            return true;
+          })();
           const rbfPriorityAllowed = action.kind === 'emergency_pause'
             || (action.kind === 'bump_epoch' && !hasEmergencyPauseInTargetNonce && !hasKyberInTargetNonce)
-            || (action.kind === 'invalidate_orders' && !hasEmergencyPauseInTargetNonce && !hasKyberInTargetNonce && !hasBumpEpochInTargetNonce)
+            || (action.kind === 'invalidate_orders' && !hasEmergencyPauseInTargetNonce && !hasKyberInTargetNonce && !hasBumpEpochInTargetNonce && coversPendingInvalidateUnion)
             || (action.kind === 'advance_kyber_nonce' && !hasEmergencyPauseInTargetNonce && !hasCowInTargetNonce)
-            || (action.kind === 'cancel_kyber_orders' && !hasEmergencyPauseInTargetNonce && !hasCowInTargetNonce && !hasAdvanceKyberInTargetNonce);
+            || (action.kind === 'cancel_kyber_orders' && !hasEmergencyPauseInTargetNonce && !hasCowInTargetNonce && !hasAdvanceKyberInTargetNonce && coversPendingKyberCancelUnion);
           const lowerNonces = sortedUniqueNonces.slice(0, -1);
           const allLowerNoncesBypassed = lowerNonces.length === 0 || (
             bypass.latestNonce !== null
@@ -1259,7 +1345,8 @@ export async function reconcilePendingVaultTxs(eng: ExecEngineHost, signal: Abor
     for (const { tx, res } of deferredReplaced) {
       if (signal.aborted || eng.closed || epoch !== eng.walletEpoch) break;
       const nowMs = eng.now();
-      const confirmedSiblings = eng.store.listConfirmedVaultTxsByNonce(tx.vaultAddress, tx.operatorAddress, tx.nonce);
+      const confirmedSiblings = eng.store.listConfirmedVaultTxsByNonce(tx.vaultAddress, tx.operatorAddress, tx.nonce)
+        .filter(c => c.status === 'confirmed');
       const replHash = res.replacementTxHash ? lower(res.replacementTxHash) : null;
       let ownConfirmed = replHash
         ? confirmedSiblings.find(c => lower(c.txHash) === replHash) ?? null

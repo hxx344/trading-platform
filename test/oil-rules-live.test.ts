@@ -197,11 +197,10 @@ test('实盘：预览拒绝——合约被占、执行器失去写入权或同�
   assert.equal(ex.previews.length, 1, '等待期间不再预览');
   assert.match(first(rules).observation!.note!, /^等待重试/);
   r.now += RETRY_MS;
-  // An executor that lost its writer (stopping or replaced) waits the same way.
+  // An executor that lost its writer (stopping or replaced) must not write retryAt or overwrite oil-rules.sqlite (P1-1).
   ex.previewError = new ContractError(503, 'writer_lost', '执行器写入权已失去');
   await feed(r, rules, OPEN, 2);
-  assert.deepEqual([ex.previews.length, live(rules).failures, live(rules).retryAt !== null], [2, 0, true]);
-  r.now += RETRY_MS;
+  assert.deepEqual([ex.previews.length, live(rules).failures, live(rules).retryAt], [2, 0, null]);
   // The other side of the contract held on a one-way account (e.g. a gold-oil job's oil leg): waits, never disables, and
   // the same note is written once however long it lasts.
   ex.previewError = new ContractError(409, 'implicit_reduce', 'Binance CLUSDT 单向模式已有反向仓位，开仓会变成隐式减仓');
@@ -972,3 +971,100 @@ test('P1-18 act() 省略 requestId 时 live/enable 仍入事务并校验单写�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-1 oil-rules.sqlite 全写入口校验 assertWriter 与状态 CAS；失租禁写库且不抹除 live.blocked', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-oil-p1-1-'));
+  const file = join(dir, 'rules.sqlite');
+  const r = rig(), exA = new FakeExecutor(r), exB = new FakeExecutor(r);
+  let leaseA = true;
+  const rulesA = createOilRules({
+    file, venues: ['binance'], books: () => r.books, now: () => r.now, executor: exA,
+    assertWriter() { if (!leaseA) throw new ContractError(503, 'writer_lost', '写入租约已失去'); },
+  });
+  const rulesB = createOilRules({
+    file, venues: ['binance'], books: () => r.books, now: () => r.now, executor: exB,
+  });
+  try {
+    rulesA.create({ config: settings() });
+    const id = first(rulesA).id;
+    rulesA.act(id, 'live', { revision: first(rulesA).revision, confirmLive: true });
+
+    // 1) 失租状态下 HTTP create / update / act(disable|observe|reset|delete) / noticeSent 一律拒绝且不改库
+    leaseA = false;
+    assert.throws(() => rulesA.create({ config: settings({ name: 'other' }) }), code('writer_lost'));
+    assert.throws(() => rulesA.update(id, { revision: first(rulesA).revision, config: settings({ name: 'changed' }) }), code('writer_lost'));
+    assert.throws(() => rulesA.act(id, 'disable', { revision: first(rulesA).revision }), code('writer_lost'));
+    assert.throws(() => rulesA.act(id, 'disable', { revision: first(rulesA).revision, requestId: randomUUID() }, 'sess-a'), code('writer_lost'));
+    assert.equal(live(rulesA).enabled, true, '失租时 disable 不得落盘');
+
+    // 2) 建立 live.blocked 后在 trigger() 遇到 executor 返回 writer_lost：禁写库、保留 live.blocked 并退出本轮
+    leaseA = true;
+    exA.previewError = new ContractError(409, 'implicit_reduce', '同合约反向仓位');
+    await feed(r, rulesA, OPEN, 2);
+    const blockedBefore = blockedOf(rulesA);
+    assert.ok(blockedBefore !== null);
+    r.now += RETRY_MS;
+    exA.previewError = new ContractError(503, 'writer_lost', '执行器写入权已失去');
+    await feed(r, rulesA, OPEN, 2);
+    assert.deepEqual(blockedOf(rulesA), blockedBefore, '遇 writer_lost 不得清零 live.blocked');
+    assert.equal(live(rulesA).retryAt, null, '遇 writer_lost 不得写入新的 retryAt');
+
+    // 3) 脑裂 CAS：A 持旧状态调用 follow() 时 B 已以同 revision 改写库中 state，A 须被 CAS 拦截不得覆写 B
+    exA.previewError = null;
+    r.now += RETRY_MS;
+    await feed(r, rulesA, OPEN, 2);
+    const jobAId = live(rulesA).job!.id;
+    assert.equal(live(rulesA).phase, 'opening');
+    // B 完成任务并推进到 holding（同样保持 revision 不变，模拟脑裂中 B 接管并推进状态）
+    const rawJob = exA.jobs.get(jobAId)!;
+    exB.jobs.set(jobAId, { ...rawJob, status: 'completed', legs: [{ symbol: 'CLUSDT', filledQuantity: '1', filledBarrels: '1' }, { symbol: 'BZUSDT', filledQuantity: '1', filledBarrels: '1' }] });
+    await rulesB.tick();
+    assert.equal(live(rulesB).phase, 'holding');
+    // 失租的 A 调用 tick() 时被 assertWriter 阻断，绝不覆写 B 的 holding
+    exA.finish('failed', ['0', '0']);
+    leaseA = false;
+    await rulesA.tick();
+    assert.equal(live(rulesB).phase, 'holding', '失租实例 A 的 follow() 不得覆写接管实例 B 的持仓状态');
+
+    // 4) 失租时 reset / delete / observe / noticeSent 同样被 assertWriter 拦下
+    leaseA = true;
+    rulesA.act(id, 'disable', { revision: first(rulesA).revision });
+    leaseA = false;
+    assert.throws(() => rulesA.act(id, 'reset', { revision: first(rulesA).revision }), code('writer_lost'));
+    assert.equal(live(rulesB).phase, 'holding');
+    leaseA = true;
+    rulesA.act(id, 'reset', { revision: first(rulesA).revision });
+    leaseA = false;
+    assert.throws(() => rulesA.act(id, 'observe', { revision: first(rulesA).revision }), code('writer_lost'));
+    assert.throws(() => rulesA.act(id, 'delete', { revision: first(rulesA).revision }), code('writer_lost'));
+    assert.equal((rulesB.view() as { rules: RuleView[] }).rules.length, 1);
+  } finally {
+    rulesA.close();
+    rulesB.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-1 confirmSamples=30 被同合约反向仓位持续阻塞满 30 分钟不误重置且正常发通知', () => withLive(async ({ r, ex, rules }) => {
+  goLive(rules, { confirmSamples: 30 });
+  ex.previewError = new ContractError(409, 'implicit_reduce', 'Binance CLUSDT 单向模式已有反向仓位');
+  const feed30 = async () => {
+    for (let i = 0; i < 30; i++) {
+      r.now += 3_000;
+      r.set(OPEN[0], OPEN[1]);
+      await rules.tick();
+    }
+  };
+  await feed30();
+  const initialBlocked = blockedOf(rules)!;
+  assert.ok(initialBlocked !== null);
+  const initialEvents = first(rules).events.length;
+  // 每轮经历 RETRY_MS(60s) + 30*3s(90s) = 150s > 旧 BLOCKED_GAP_MS(120s)，须保持同一段连续等待直到满 30 分钟发出通知
+  for (let i = 0; i < 15 && rules.notices().length === 0; i++) {
+    r.now += RETRY_MS;
+    await feed30();
+  }
+  assert.equal(blockedOf(rules)!.since, initialBlocked.since, 'confirmSamples=30 连续受阻不应被误重置 since');
+  assert.equal(rules.notices().length, 1, '满 30 分钟应准确生成一条阻塞通知');
+  assert.ok(first(rules).events.length <= initialEvents + 2, '不得因误重置而刷事件表');
+}));

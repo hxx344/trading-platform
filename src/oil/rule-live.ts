@@ -1,6 +1,7 @@
 // Live mode of the spread rules (docs/oil.md 7.3, O2b; hynix docs/hynix.md 8.2): the stored live state, the executor intent
 // a rule sends, and what a finished job means for the rule. Orders go only through the executor's own preview and confirm, so its caps,
 // account checks and price protection apply to an automatic job exactly as to one sent from the page.
+import { MARKET_READ_MS } from '../dual-leg/read-timing.ts';
 import type { PositionSide, Venue } from '../contracts.ts';
 import { cmp, fromUnits, sub, units } from '../decimal.ts';
 import { HYNIX_RATIO } from '../hynix/sizing.ts';
@@ -18,8 +19,10 @@ export const RETRY_MS = 60_000;
  * row a person is notified, once per wait (docs/oil.md 7.3).
  */
 export const BLOCKED_NOTIFY_MS = 30 * 60_000;
-/** Refusals further apart than this are two waits, not one: the rule was judging (or not meeting its threshold) in between. */
+/** Base gap before two implicit_reduce refusals count as separate waits; rules with many confirmSamples scale this up. */
 export const BLOCKED_GAP_MS = 2 * RETRY_MS;
+/** Continuous-wait gap scales with confirmSamples so a rule needing up to 30 fresh 3 s samples does not falsely reset its wait. */
+export const blockedGapMs = (confirmSamples: number): number => BLOCKED_GAP_MS + Math.max(0, confirmSamples) * MARKET_READ_MS;
 /** An automatic job's longest run; the executor ends it at this deadline. */
 export const JOB_TIMEOUT_MS = 60_000;
 /** An automatic job's longest run including its batch intervals; the intent allows up to an hour. */

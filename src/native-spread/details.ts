@@ -64,6 +64,9 @@ export interface LegSpecDetail {
 export interface LegPositionDetail {
   side: 'long' | 'short';
   quantity: string;
+  /** Present when hedge-mode holds both long and short legs on the same contract (P2-5). */
+  longQuantity?: string;
+  shortQuantity?: string;
 }
 
 export type LegPositionStatus = 'ok' | 'unbound' | 'unavailable' | 'error';
@@ -202,7 +205,12 @@ export interface NativeVenueMarket {
     markPrice: string | null; indexPrice: string | null;
     fundingRate: string | null; fundingIntervalHours: number | null; nextFundingAt: number | null;
   }>;
-  book(symbol: string, signal: AbortSignal): Promise<{ bids: readonly { price: string; quantity: string }[]; asks: readonly { price: string; quantity: string }[]; sourceTime: number }>;
+  book(symbol: string, signal: AbortSignal): Promise<{
+    bids: readonly { price: string; quantity: string }[];
+    asks: readonly { price: string; quantity: string }[];
+    sourceTime: number | null;
+    rawSourceTime?: number | null;
+  }>;
 }
 
 export interface NativeSpreadDetailsDeps {
@@ -462,10 +470,12 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     : deps.connectors as ReadonlyMap<Venue, VenueConnector>;
 
   let binanceFundingInfoCache: { map: Map<string, number>; expiresAt: number } | null = null;
+  let binanceFundingInfoReading: Promise<void> | null = null;
+  const BINANCE_FUNDING_INFO_RETRY_MS = 30_000;
   const bybitInfoCache = new Map<string, { fundingIntervalHours: number | null; spec: Partial<LegSpecDetail>; expiresAt: number }>();
   const okxInfoCache = new Map<string, { contractSize: string; spec: Partial<LegSpecDetail>; expiresAt: number }>();
   const instrumentCache = new Map<string, { instrument: Instrument; expiresAt: number }>();
-  const positionCache = new Map<string, { position: LegPositionDetail | null; expiresAt: number }>();
+  const positionCache = new Map<string, { position: LegPositionDetail | null; dualSide: boolean; expiresAt: number }>();
   const varFundingCache = new Map<string, { funding: LegFundingDetail; expiresAt: number }>();
   let varStatsCache: { listings: Map<string, VarStatsListing>; quotes: Map<string, VarListingQuotes>; fetchedAt: number; expiresAt: number } | null = null;
 
@@ -506,28 +516,49 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     symbol: string,
     signal: AbortSignal,
     warnings: string[],
-  ): Promise<{ position: LegPositionDetail | null; status: LegPositionStatus }> {
+  ): Promise<{ position: LegPositionDetail | null; status: LegPositionStatus; dualSide?: boolean }> {
     if (!binding) return { position: null, status: 'unbound' };
     const connector = connectorMap.get(venue);
     if (!connector || connector.available?.() === false) return { position: null, status: 'unavailable' };
     const key = `${venue}:${binding.accountId}:${binding.credentialVersion}:${symbol}`;
     const time = now();
     const hit = positionCache.get(key);
-    if (hit && time < hit.expiresAt) return { position: hit.position, status: 'ok' };
+    if (hit && time < hit.expiresAt) return { position: hit.position, status: 'ok', dualSide: hit.dualSide };
     try {
       const snapshot = await connector.account(binding, [symbol], { signal: anySignal([signal], timeoutMs) });
       const matching = snapshot.positions.filter(p => p.symbol === symbol);
       let position: LegPositionDetail | null = null;
+      let dualSide = false;
       if (matching.length === 1) {
         position = { side: matching[0]!.side, quantity: matching[0]!.quantity };
       } else if (matching.length > 1) {
-        const net = matching.reduce((acc, row) => row.side === 'long' ? add(acc, row.quantity) : sub(acc, row.quantity), '0');
-        if (!isZero(net)) {
-          position = cmp(net, '0') > 0 ? { side: 'long', quantity: net } : { side: 'short', quantity: sub('0', net) };
+        let longQty = '0';
+        let shortQty = '0';
+        for (const row of matching) {
+          if (row.side === 'long') longQty = add(longQty, row.quantity);
+          else shortQty = add(shortQty, row.quantity);
+        }
+        const hasLong = !isZero(longQty);
+        const hasShort = !isZero(shortQty);
+        if (hasLong && hasShort) {
+          dualSide = true;
+          const net = sub(longQty, shortQty);
+          if (isZero(net)) {
+            // Hedge-mode equal long & short must NOT collapse to null/empty (P2-5).
+            position = { side: 'long', quantity: '0', longQuantity: longQty, shortQuantity: shortQty };
+          } else {
+            position = cmp(net, '0') > 0
+              ? { side: 'long', quantity: net, longQuantity: longQty, shortQuantity: shortQty }
+              : { side: 'short', quantity: sub('0', net), longQuantity: longQty, shortQuantity: shortQty };
+          }
+        } else if (hasLong) {
+          position = { side: 'long', quantity: longQty };
+        } else if (hasShort) {
+          position = { side: 'short', quantity: shortQty };
         }
       }
-      positionCache.set(key, { position, expiresAt: now() + ACCOUNT_POS_TTL_MS });
-      return { position, status: 'ok' };
+      positionCache.set(key, { position, dualSide, expiresAt: now() + ACCOUNT_POS_TTL_MS });
+      return { position, status: 'ok', dualSide };
     } catch (error) {
       warnings.push(`${VENUE_NAMES[venue]} 持仓读取失败：${describe(error)}`);
       return { position: null, status: 'error' };
@@ -546,27 +577,54 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     return null;
   }
 
-  async function binanceFundingInterval(symbol: string, signal: AbortSignal): Promise<number> {
-    const time = now();
-    if (binanceFundingInfoCache && time < binanceFundingInfoCache.expiresAt) {
-      return binanceFundingInfoCache.map.get(symbol) ?? 8;
-    }
-    try {
-      const data = await publicJson('https://fapi.binance.com/fapi/v1/fundingInfo', signal, 2 * 1024 * 1024);
-      const map = new Map<string, number>();
-      if (Array.isArray(data)) {
-        for (const item of data) {
-          const row = item && typeof item === 'object' ? item as Record<string, unknown> : null;
-          if (!row || typeof row.symbol !== 'string') continue;
-          const hours = finiteNumber(row.fundingIntervalHours);
-          if (hours !== null && Number.isInteger(hours) && hours >= 1 && hours <= 24) map.set(row.symbol, hours);
+  function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    return new Promise<T>((resolve, rejectPromise) => {
+      const onAbort = () => rejectPromise(new DOMException('Aborted', 'AbortError'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        error => { signal.removeEventListener('abort', onAbort); rejectPromise(error); },
+      );
+    });
+  }
+
+  async function binanceFundingInterval(symbol: string, signal: AbortSignal): Promise<number | null> {
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (!binanceFundingInfoCache || now() >= binanceFundingInfoCache.expiresAt) {
+      binanceFundingInfoReading ??= (async () => {
+        const own = anySignal([], timeoutMs);
+        try {
+          const reply = await exchange(fetchImpl, timeoutMs, {
+            url: 'https://fapi.binance.com/fapi/v1/fundingInfo',
+            method: 'GET',
+            maxBytes: 2 * 1024 * 1024,
+            headers: { Accept: 'application/json', 'User-Agent': VARIATIONAL_USER_AGENT },
+          }, { signal: own });
+          if (reply.status !== 200) throw new Error(`HTTP ${reply.status}`);
+          const data = reply.data;
+          if (!Array.isArray(data)) throw new ShapeError('Binance fundingInfo 格式无效');
+          const map = new Map<string, number>();
+          for (const item of data) {
+            const row = item && typeof item === 'object' ? item as Record<string, unknown> : null;
+            if (!row || typeof row.symbol !== 'string') continue;
+            const hours = finiteNumber(row.fundingIntervalHours);
+            if (hours !== null && Number.isInteger(hours) && hours >= 1 && hours <= 24) map.set(row.symbol, hours);
+          }
+          binanceFundingInfoCache = { map, expiresAt: now() + BINANCE_FUNDING_INFO_TTL_MS };
+        } catch (error) {
+          const aborted = own.aborted || (error instanceof Error && error.name === 'AbortError');
+          if (aborted) return;
+          if (binanceFundingInfoCache) {
+            binanceFundingInfoCache = { map: new Map(binanceFundingInfoCache.map), expiresAt: now() + BINANCE_FUNDING_INFO_RETRY_MS };
+          }
         }
-      }
-      binanceFundingInfoCache = { map, expiresAt: now() + BINANCE_FUNDING_INFO_TTL_MS };
-      return map.get(symbol) ?? 8;
-    } catch {
-      return 8;
+      })().finally(() => { binanceFundingInfoReading = null; });
+      await raceAbort(binanceFundingInfoReading, signal);
     }
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (!binanceFundingInfoCache) return null;
+    return binanceFundingInfoCache.map.get(symbol) ?? 8;
   }
 
   async function bybitInstrumentMeta(symbol: string, signal: AbortSignal) {
@@ -734,7 +792,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         const book = bookAndFund.bookRes.value;
         rawBids = book.bids.map(level => [level.price, level.quantity]);
         rawAsks = book.asks.map(level => [level.price, level.quantity]);
-        quoteTime = book.sourceTime;
+        quoteTime = 'rawSourceTime' in book ? (book.rawSourceTime ?? null) : book.sourceTime;
         quoteSource = `${name} REST L2`;
       } else {
         warnings.push(`${name} 盘口读取失败：${describe(bookAndFund.bookRes.reason)}`);
@@ -777,7 +835,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
           const d = record(bookAndFund.depthRes.value, 'Binance 深度');
           rawBids = d.bids;
           rawAsks = d.asks;
-          quoteTime = normalizeTimestampMs(d.E ?? d.T) ?? now();
+          quoteTime = normalizeTimestampMs(d.E ?? d.T);
           quoteSource = 'Binance REST L2';
         } catch (error) {
           warnings.push(`Binance 深度格式无效：${describe(error)}`);
@@ -794,10 +852,15 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
           const nt = normalizeTimestampMs(p.nextFundingTime);
           if (mp !== null) markPrice = formatPriceNumber(mp);
           if (ip !== null) indexPrice = formatPriceNumber(ip);
-          const hours = bookAndFund.intervalRes.status === 'fulfilled' ? bookAndFund.intervalRes.value : 8;
+          const freshMonitorHours = monitor && monitor.fundingIntervalHours !== null && now() - (monitor.fundingAt ?? monitor.receivedAt) <= MONITOR_FUNDING_MAX_AGE_MS
+            ? monitor.fundingIntervalHours
+            : null;
+          const hours = (bookAndFund.intervalRes.status === 'fulfilled' ? bookAndFund.intervalRes.value : null) ?? freshMonitorHours;
           const nums = fundingNumbers(fr, hours);
           if (nums.rate !== null) {
             funding = { ...nums, nextAt: nt, source: 'rest' };
+          } else if (fr !== null && hours === null) {
+            warnings.push('Binance 资金费结算周期暂不可用，已省略年化换算');
           }
         } catch (error) {
           warnings.push(`Binance 资金费解析失败：${describe(error)}`);
@@ -828,7 +891,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
           if (res.s !== venueSymbol) throw new ShapeError('合约代码不一致');
           rawBids = res.b;
           rawAsks = res.a;
-          quoteTime = normalizeTimestampMs(res.ts) ?? now();
+          quoteTime = normalizeTimestampMs(res.ts);
           quoteSource = 'Bybit REST L2';
         } catch (error) {
           warnings.push(`Bybit 深度解析失败：${describe(error)}`);
@@ -850,11 +913,16 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
             if (!rawBids && b1 !== null) bid = formatPriceNumber(b1);
             if (!rawAsks && a1 !== null) ask = formatPriceNumber(a1);
             const fr = finiteNumber(row.fundingRate);
-            const hours = finiteNumber(row.fundingIntervalHour) ?? infoMeta?.fundingIntervalHours ?? 8;
+            const freshMonitorHours = monitor && monitor.fundingIntervalHours !== null && now() - (monitor.fundingAt ?? monitor.receivedAt) <= MONITOR_FUNDING_MAX_AGE_MS
+              ? monitor.fundingIntervalHours
+              : null;
+            const hours = finiteNumber(row.fundingIntervalHour) ?? infoMeta?.fundingIntervalHours ?? freshMonitorHours;
             const nt = normalizeTimestampMs(row.nextFundingTime);
             const nums = fundingNumbers(fr, hours);
             if (nums.rate !== null) {
               funding = { ...nums, nextAt: nt, source: 'rest' };
+            } else if (fr !== null && hours === null) {
+              warnings.push('Bybit 资金费结算周期暂不可用，已省略年化换算');
             }
           }
         } catch (error) {
@@ -893,7 +961,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
           if (!row) throw new ShapeError('深度为空');
           rawBids = row.bids;
           rawAsks = row.asks;
-          quoteTime = normalizeTimestampMs(row.ts) ?? now();
+          quoteTime = normalizeTimestampMs(row.ts);
           quoteSource = 'OKX REST L2';
         } catch (error) {
           warnings.push(`OKX 深度解析失败：${describe(error)}`);
@@ -913,10 +981,15 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
             const nt = normalizeTimestampMs(row.nextFundingTime);
             let hours = ft !== null && nt !== null && nt > ft ? Math.round(((nt - ft) / 3_600_000) * 1000) / 1000 : null;
             if (hours !== null && (hours < 1 || hours > 24)) hours = null;
-            hours = hours ?? monitor?.fundingIntervalHours ?? 8;
+            const freshMonitorHours = monitor && monitor.fundingIntervalHours !== null && now() - (monitor.fundingAt ?? monitor.receivedAt) <= MONITOR_FUNDING_MAX_AGE_MS
+              ? monitor.fundingIntervalHours
+              : null;
+            hours = hours ?? freshMonitorHours;
             const nums = fundingNumbers(fr, hours);
             if (nums.rate !== null) {
               funding = { ...nums, nextAt: ft ?? nt, source: 'rest' };
+            } else if (fr !== null && hours === null) {
+              warnings.push('OKX 资金费结算周期暂不可用，已省略年化换算');
             }
           }
         } catch (error) {
@@ -952,12 +1025,24 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     let positionStatus: LegPositionStatus = posResult.status;
     if (venue === 'okx' && position !== null) {
       if (contractSize !== null) {
-        position = { side: position.side, quantity: mul(position.quantity, contractSize) };
+        position = {
+          side: position.side,
+          quantity: mul(position.quantity, contractSize),
+          ...(position.longQuantity !== undefined ? { longQuantity: mul(position.longQuantity, contractSize) } : {}),
+          ...(position.shortQuantity !== undefined ? { shortQuantity: mul(position.shortQuantity, contractSize) } : {}),
+        };
       } else {
         position = null;
         positionStatus = 'error';
         warnings.push('OKX 合约面值未确认，暂无法换算当前持仓数量');
       }
+    }
+    if (position !== null && posResult.dualSide && position.longQuantity && position.shortQuantity) {
+      warnings.push(
+        isZero(position.quantity)
+          ? `${VENUE_NAMES[venue]} 存在双向等量持仓（多 ${position.longQuantity} / 空 ${position.shortQuantity}，净额为 0），请勿误判为空仓`
+          : `${VENUE_NAMES[venue]} 存在双向持仓（多 ${position.longQuantity} / 空 ${position.shortQuantity}，净${position.side === 'long' ? '多' : '空'} ${position.quantity}）`,
+      );
     }
 
     const effectiveSize = contractSize ?? '1';
@@ -1183,7 +1268,9 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       warnings.push(`Variational 未上架 ${base} 永续合约，已跳过实时询价与资金费读取`);
     }
     const varTradable = varAssetClass !== null || !statsReadOk;
-    const varFundingInstType = varAssetClass === 'equity' ? 'perpetual_rwa_future' : 'perpetual_future';
+    const varFundingInstType = (varAssetClass === 'equity' || (!statsReadOk && knownEquityTickerOf(base) === base))
+      ? 'perpetual_rwa_future'
+      : 'perpetual_future';
 
     const knownMark = detail?.livePrice.markPrice ?? listing?.markPrice ?? undefined;
     const probeQty = targetQty ?? variationalProbeQty(knownMark);

@@ -55,8 +55,10 @@ export interface BalanceAlertOptions {
 }
 
 /**
- * judge(rows, settings) once per positions round. An unavailable row or a busy venue keeps its state as it is: no alert, no
- * recovery, neither count cleared. A send that throws changes nothing, so the next round tries again.
+ * judge(rows, settings) once per positions round. An unavailable row or a busy venue keeps any already-alerted state intact
+ * (no spurious recovery or repeat), while clearing unconfirmed pre-alert / recovery streaks so both initial alert and
+ * recovery require a fresh continuous BALANCE_ALERT_DELAY_MS of valid evidence after any gap (L228). A send that throws
+ * changes nothing, so the next round tries again.
  */
 export function createBalanceAlerts({ notify, busy, now = Date.now, log = line => process.stderr.write(`${line}\n`) }: BalanceAlertOptions) {
   const states = new Map<Venue, VenueState>(), failures = new Map<Venue, { reason: string; at: number }>();
@@ -72,7 +74,14 @@ export function createBalanceAlerts({ notify, busy, now = Date.now, log = line =
     }
   };
   function judgeRow(row: BalanceRow, settings: BalanceSettings): void {
-    if (row.status === 'unavailable' || busy(row.venue)) return;
+    if (row.status === 'unavailable' || busy(row.venue)) {
+      const existing = states.get(row.venue);
+      if (existing) {
+        existing.okSince = null;
+        if (existing.alerted === null) states.delete(row.venue);
+      }
+      return;
+    }
     const time = now(), state = states.get(row.venue), detail = describeBalance(row, settings);
     if (row.level === 'ok') {
       if (state?.alerted) {

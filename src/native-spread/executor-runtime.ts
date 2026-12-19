@@ -417,7 +417,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
         let lastRead = -Infinity;
         while (!context.stopped() && nativePortfolio && !executor.retired) {
           if (!pairExecution.draining && pairExecution.held) {
-            const current = now();
+            const current = performance.now();
             if (nativePortfolioDirty || current - lastRead >= NATIVE_PORTFOLIO_READ_MS) {
               nativePortfolioDirty = false;
               lastRead = current;

@@ -105,22 +105,29 @@ interface VenueMarketSource {
     indexPrice: string | null;
     fundingRate: string | null;
     fundingIntervalHours: number | null;
-    nextFundingTime: number | null;
+    nextFundingTime?: number | null;
+    nextFundingAt?: number | null;
   }>;
   book(symbol: string, signal: AbortSignal): Promise<{
     bids: readonly { price: string; quantity: string }[];
     asks: readonly { price: string; quantity: string }[];
-    sourceTime: number;
+    sourceTime: number | null;
+    rawSourceTime?: number | null;
   }>;
 }
 
 function nativeVenueMarket(market: VenueMarketSource): NativeVenueMarket {
   return {
     async contract(symbol, signal, maxAgeMs) {
-      const { markPrice, indexPrice, fundingRate, fundingIntervalHours, nextFundingTime } = await market.contract(symbol, signal, maxAgeMs);
-      return { markPrice, indexPrice, fundingRate, fundingIntervalHours, nextFundingAt: nextFundingTime };
+      const { markPrice, indexPrice, fundingRate, fundingIntervalHours, nextFundingTime, nextFundingAt } = await market.contract(symbol, signal, maxAgeMs);
+      return { markPrice, indexPrice, fundingRate, fundingIntervalHours, nextFundingAt: nextFundingAt ?? nextFundingTime ?? null };
     },
-    book: (symbol, signal) => market.book(symbol, signal),
+    async book(symbol, signal) {
+      const book = await market.book(symbol, signal);
+      // Do not disguise local receivedAt as exchange sourceTime when rawSourceTime is explicitly provided (#60 contract).
+      const sourceTime = 'rawSourceTime' in book ? (book.rawSourceTime ?? null) : book.sourceTime;
+      return { bids: book.bids, asks: book.asks, sourceTime };
+    },
   };
 }
 
@@ -424,8 +431,8 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
     aster: nativeVenueMarket(asterMarket),
     bitget: nativeVenueMarket(bitgetMarket),
     gate: nativeVenueMarket(gateMarket),
-    lighter: lighterMarket,
-    'rh-lighter': rhLighterMarket,
+    lighter: nativeVenueMarket(lighterMarket),
+    'rh-lighter': nativeVenueMarket(rhLighterMarket),
     'hl-xyz': hlXyzVenueMarket,
   };
   const venueConnectors: VenueConnector[] = [
@@ -440,6 +447,7 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
   const configuredExternalVenues = (): Venue[] => [
     ...(variationalSession.view().configured ? ['variational' as const] : []),
     ...(hyperliquidAccount.view().configured ? ['hyperliquid' as const] : []),
+    ...(okxAccount?.view().configured ? ['okx' as const] : []),
     ...(asterAccount.view().configured ? ['aster' as const] : []),
     ...(bitgetAccount.view().configured ? ['bitget' as const] : []),
     ...(gateAccount.view().configured ? ['gate' as const] : []),

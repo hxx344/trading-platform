@@ -115,7 +115,7 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     });
   }
 
-  async function binanceInterval(symbol: string, signal: AbortSignal): Promise<number> {
+  async function binanceInterval(symbol: string, signal: AbortSignal): Promise<number | null> {
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
     if (!binanceIntervals || now() >= binanceIntervals.expiresAt) {
       // One shared download with its own timeout, decoupled from caller signals; aborts never write a negative cache.
@@ -129,7 +129,8 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
           }, { signal: own });
           if (reply.status !== 200) throw new Error(`HTTP ${reply.status}`);
           const data = reply.data;
-          for (const item of Array.isArray(data) ? data : []) {
+          if (!Array.isArray(data)) throw new Error('Binance fundingInfo 格式无效');
+          for (const item of data) {
             const row = item && typeof item === 'object' ? item as Record<string, unknown> : null;
             const hours = row ? finiteNumber(row.fundingIntervalHours) : null;
             if (row && typeof row.symbol === 'string' && hours !== null && Number.isInteger(hours) && hours >= 1 && hours <= 24) map.set(row.symbol, hours);
@@ -138,7 +139,7 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
         } catch (error) {
           const aborted = own.aborted || (error instanceof Error && error.name === 'AbortError');
           if (aborted) return;
-          // Keep the previous table, if any, for the retry window; never write an empty negative cache.
+          // Keep the previous verified table, if any, for the retry window; never write an empty negative cache.
           if (binanceIntervals) {
             binanceIntervals = { map: new Map(binanceIntervals.map), expiresAt: now() + BINANCE_FUNDING_INFO_RETRY_MS };
           }
@@ -147,8 +148,10 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
       await raceAbort(binanceIntervalsReading, signal);
     }
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-    // Symbols absent from fundingInfo settle on the venue's default 8-hour schedule.
-    return binanceIntervals?.map.get(symbol) ?? 8;
+    // Never guess 8h when no verified fundingInfo table has been downloaded yet (P1-4).
+    if (!binanceIntervals) return null;
+    // Symbols absent from a verified fundingInfo table settle on the venue's default 8-hour schedule.
+    return binanceIntervals.map.get(symbol) ?? 8;
   }
 
   async function readCex(venue: 'binance' | 'bybit' | 'okx', venueSymbol: string, signal: AbortSignal): Promise<LegFundingDetail> {
@@ -159,6 +162,7 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
         binanceInterval(venueSymbol, signal),
       ]);
       const row = record(premium, 'Binance 溢价指数');
+      if (hours === null) return NO_FUNDING;
       return { ...fundingNumbers(finiteNumber(row.lastFundingRate), hours), nextAt: normalizeTimestampMs(row.nextFundingTime), source: 'rest' };
     }
     if (venue === 'bybit') {
@@ -166,7 +170,9 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
       if (root.retCode !== 0) throw new Error(`retCode ${String(root.retCode)}`);
       const row = list(record(root.result, 'Bybit result').list, 'Bybit list', 10).map(item => record(item, 'Bybit ticker row')).find(item => item.symbol === venueSymbol);
       if (!row) throw new Error('缺失合约');
-      return { ...fundingNumbers(finiteNumber(row.fundingRate), finiteNumber(row.fundingIntervalHour) ?? 8), nextAt: normalizeTimestampMs(row.nextFundingTime), source: 'rest' };
+      const hours = finiteNumber(row.fundingIntervalHour);
+      if (hours === null) return NO_FUNDING;
+      return { ...fundingNumbers(finiteNumber(row.fundingRate), hours), nextAt: normalizeTimestampMs(row.nextFundingTime), source: 'rest' };
     }
     const root = record(await publicJson(`https://www.okx.com/api/v5/public/funding-rate?instId=${id}`, signal, 256 * 1024), 'OKX 资金费');
     if (root.code !== '0') throw new Error(`code ${String(root.code)}`);
@@ -175,7 +181,8 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     const settleAt = normalizeTimestampMs(row.fundingTime), followingAt = normalizeTimestampMs(row.nextFundingTime);
     let hours = settleAt !== null && followingAt !== null && followingAt > settleAt ? Math.round(((followingAt - settleAt) / 3_600_000) * 1000) / 1000 : null;
     if (hours !== null && (hours < 1 || hours > 24)) hours = null;
-    return { ...fundingNumbers(finiteNumber(row.fundingRate), hours ?? 8), nextAt: settleAt ?? followingAt, source: 'rest' };
+    if (hours === null) return NO_FUNDING;
+    return { ...fundingNumbers(finiteNumber(row.fundingRate), hours), nextAt: settleAt ?? followingAt, source: 'rest' };
   }
 
   /** Hyperliquid 每小时结算一次，费率取合约上下文里的当前值；下次结算在下一个整点。 */
@@ -247,7 +254,7 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     } catch {
       return NO_FUNDING;
     }
-    if (funding.rate === null) return NO_FUNDING;
+    if (funding.rate === null || funding.intervalHours === null) return NO_FUNDING;
     // A statistics fallback is retried on the next read instead of standing in for the live rate.
     if (funding.source !== 'stats') legCache.set(key, { funding, expiresAt: now() + LEG_TTL_MS });
     return funding;

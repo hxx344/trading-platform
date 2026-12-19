@@ -15,7 +15,7 @@ import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestStatusReader } from '../t
 import { QUOTE_FUTURE_MS, QUOTE_MAX_AGE_MS } from '../dual-leg/read-timing.ts';
 import { comparePremium, premiumPercent } from '../hynix/sizing.ts';
 import {
-  BASE_LEG, BLOCKED_GAP_MS, BLOCKED_NOTIFY_MS, FAILURE_LIMIT, JOB_TIMEOUT_MS, LEG_LABELS, MARKET_LABELS, MAX_RULE_JOB_MS, PHASE_NAMES, PREMIUM_LEG, RETRY_MS, RULE_LEGS, RULE_MARKETS, actionName, beijingDay, idleLive, isFinal, liveOf, opensOn, planLegs, planRows, ruleIntent, ruleSession, sameAccount, settleJob, thresholdBounds,
+  BASE_LEG, BLOCKED_NOTIFY_MS, FAILURE_LIMIT, JOB_TIMEOUT_MS, LEG_LABELS, MARKET_LABELS, MAX_RULE_JOB_MS, PHASE_NAMES, PREMIUM_LEG, RETRY_MS, RULE_LEGS, RULE_MARKETS, actionName, beijingDay, blockedGapMs, idleLive, isFinal, liveOf, opensOn, planLegs, planRows, ruleIntent, ruleSession, sameAccount, settleJob, thresholdBounds,
   type LiveState, type RuleExecutor, type RuleMarket, type Tracked,
 } from './rule-live.ts';
 
@@ -72,7 +72,7 @@ interface PendingNotice { key: string; text: string }
  * Only noticeSent removes one. Older versions ignore the field (and drop it on their next write).
  */
 interface RuleState { mode: 'observe' | 'live'; observing: boolean; live: LiveState; events: RuleEvent[]; observations: RuleEvent[]; unsent: PendingNotice[] }
-interface Rule { id: string; revision: number; createdAt: number; config: RuleConfig; state: RuleState }
+interface Rule { id: string; revision: number; createdAt: number; config: RuleConfig; state: RuleState; rawState: string }
 
 /** The slice of the oil and hynix market views a rule reads: one row per venue and contract. */
 export interface BookRow { venue: Venue; symbol: string; bid: string | null; ask: string | null; receivedAt: number | null; sourceAt?: number; error: string | null }
@@ -298,12 +298,12 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
   const selectAll = db.prepare('SELECT id, revision, created_at AS createdAt, config, state FROM rules ORDER BY created_at, rowid');
   const selectOne = db.prepare('SELECT id, revision, created_at AS createdAt, config, state FROM rules WHERE id = ?');
   const insert = db.prepare('INSERT INTO rules (id, revision, created_at, config, state) VALUES (?, ?, ?, ?, ?)');
-  const write = db.prepare('UPDATE rules SET revision = ?, config = ?, state = ? WHERE id = ?');
-  // Rounds write state only onto the revision they read: a page action in between wins and the round's result is dropped.
-  const writeState = db.prepare('UPDATE rules SET state = ? WHERE id = ? AND revision = ?');
+  const write = db.prepare('UPDATE rules SET revision = ?, config = ?, state = ? WHERE id = ? AND revision = ? AND state = ?');
+  // Rounds write state only onto the exact revision and prior state they read (CAS), preventing split-brain overwrites.
+  const writeState = db.prepare('UPDATE rules SET state = ? WHERE id = ? AND revision = ? AND state = ?');
   // Page actions leave the stored settings as they are (a rule whose settings no longer parse keeps the original text).
-  const writeRevision = db.prepare('UPDATE rules SET revision = ?, state = ? WHERE id = ?');
-  const remove = db.prepare('DELETE FROM rules WHERE id = ?');
+  const writeRevision = db.prepare('UPDATE rules SET revision = ?, state = ? WHERE id = ? AND revision = ? AND state = ?');
+  const remove = db.prepare('DELETE FROM rules WHERE id = ? AND revision = ? AND state = ?');
   const count = db.prepare('SELECT COUNT(*) AS n FROM rules');
   const readDataVersion = db.prepare('PRAGMA data_version');
   let localWriteSeq = 0;
@@ -328,6 +328,26 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     };
   } | null = null;
   const bumpWrite = () => { localWriteSeq += 1; overviewCache = null; };
+  const isWriterLost = (error: unknown): boolean => error instanceof ContractError && error.code === 'writer_lost';
+  function withWriterTx<T>(fn: () => T): T {
+    if (db.isTransaction) {
+      assertWriter?.();
+      const result = fn();
+      assertWriter?.();
+      return result;
+    }
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      assertWriter?.();
+      const result = fn();
+      assertWriter?.();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    }
+  }
   function selectReceipt(requestId: string, scope: { action: string; session: string }, expected?: { digest: string; rule_id: string }) {
     const prior = db.prepare('SELECT action,digest,session,rule_id,accepted_at FROM rule_trade_identities WHERE request_id=?').get(requestId);
     if (!prior) return;
@@ -364,7 +384,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       const key = noticeKey(row.id, blocked.since);
       if (!state.unsent.some(item => item.key === key)) state.unsent = [...state.unsent, { key, text: blocked.notice }].slice(-MAX_UNSENT);
     }
-    return { id: row.id, revision: Number(row.revision), createdAt: Number(row.createdAt), config, state };
+    return { id: row.id, revision: Number(row.revision), createdAt: Number(row.createdAt), config, state, rawState: row.state };
   };
   const rows = (): Rule[] => (selectAll.all() as Row[]).map(row => parse(row)!);
   const find = (id: string): Rule | null => parse(selectOne.get(id) as Row | undefined);
@@ -377,7 +397,13 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
   const event = (state: RuleState, message: string) => { state.events = push(state.events, { kind: 'note', message }); };
   const observation = (state: RuleState, message: string, fields: Partial<RuleEvent> = {}) => { state.observations = push(state.observations, { kind: 'reset', message, ...fields }); };
   const save = (rule: Rule) => {
-    if (Number(writeState.run(JSON.stringify(rule.state), rule.id, rule.revision).changes) === 0) throw new Error('规则已被页面修改或删除，本轮结果没有写入');
+    const nextState = JSON.stringify(rule.state);
+    withWriterTx(() => {
+      if (Number(writeState.run(nextState, rule.id, rule.revision, rule.rawState).changes) === 0) {
+        throw new Error('规则已被页面或其他实例修改或删除，本轮结果没有写入');
+      }
+    });
+    rule.rawState = nextState;
     bumpWrite();
   };
   const checkRevision = (rule: Rule, revision: unknown) => { if (!Number.isSafeInteger(revision) || rule.revision !== revision) throw new ContractError(409, 'stale_revision', '规则已被更新，请刷新后重试'); };
@@ -451,19 +477,21 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
   /** After a rejection: a locked contract or another position on it waits, moved books count again, anything else is a failure (three disable). */
   function rejected(rule: Rule, action: RuleAction, step: string, error: unknown): void {
     const live = rule.state.live, code = error instanceof ContractError ? error.code : '';
+    // A deposed writer must never mutate or overwrite oil-rules.sqlite (e.g. clearing live.blocked or writing retryAt).
+    if (code === 'writer_lost') throw error;
     const text = `${actionName(action)}${step}未通过：${message(error)}`;
     // Refused for anything else: whatever blocked the rule before is not what stops it now.
     if (code !== 'implicit_reduce') live.blocked = null;
-    // A locked contract, or an executor that lost its writer (stopping or replaced), says nothing about the rule: wait.
-    if (code === 'symbol_locked' || code === 'writer_lost') { live.retryAt = now() + RETRY_MS; event(rule.state, `${text}；等待 ${RETRY_MS / 1000} 秒，不计失败`); }
+    // A locked contract says nothing about the rule: wait.
+    if (code === 'symbol_locked') { live.retryAt = now() + RETRY_MS; event(rule.state, `${text}；等待 ${RETRY_MS / 1000} 秒，不计失败`); }
     // A one-way account holding the other side of this contract, e.g. the oil leg of a gold-oil job (docs/goldoil.md 2):
     // not the rule's failure, and it may last as long as that position does, so it waits without disabling (L110); the
     // note is written once while the reason stays the same, so a long wait does not push the rule's other events out.
-    // Waiting BLOCKED_NOTIFY_MS in a row (refusals no more than BLOCKED_GAP_MS apart) writes one notice for a person,
-    // handed to the service's notifier (notices()).
+    // Waiting BLOCKED_NOTIFY_MS in a row (refusals no more than blockedGapMs(confirmSamples) apart) writes one notice
+    // for a person, handed to the service's notifier (notices()).
     else if (code === 'implicit_reduce') {
       const time = now();
-      if (live.blocked && time - live.blocked.lastAt > BLOCKED_GAP_MS) live.blocked = null;
+      if (live.blocked && time - live.blocked.lastAt > blockedGapMs(rule.config.confirmSamples)) live.blocked = null;
       const fresh = !live.blocked, blocked = live.blocked ??= { since: time, lastAt: time, notice: null, notified: false };
       blocked.lastAt = time;
       live.retryAt = time + RETRY_MS;
@@ -512,6 +540,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     let result: ReturnType<RuleExecutor['confirm']>;
     try { result = executor!.confirm({ previewId: pending.previewId, requestId: pending.requestId, confirmLive: true }, ruleSession(rule.id)); }
     catch (error) {
+      if (isWriterLost(error)) throw error;
       if (error instanceof ContractError && error.status < 500 && error.code !== 'request_reused') {
         live.phase = pending.action === 'open' ? 'idle' : 'holding';
         live.pending = null;
@@ -544,6 +573,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     let jobId: string | null;
     try { jobId = executor!.confirmedJob(pending.requestId, pending.previewId, ruleSession(rule.id)); }
     catch (error) {
+      if (isWriterLost(error)) throw error;
       if (error instanceof ContractError && error.code === 'request_reused') { toReview(rule, `${actionName(pending.action)}确认的请求编号被占用（${message(error)}）；规则已停用，请在执行进度核对后重置`); return; }
       throw error;
     }
@@ -567,16 +597,22 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     let plan: Awaited<ReturnType<RuleExecutor['preview']>>;
     try { plan = await executor!.preview(ruleIntent(rule.config, action, rule.state.live.held, bounds), ruleSession(id)); }
     catch (error) {
+      if (isWriterLost(error)) throw error;
       const current = unchanged(id, revision, phase);
       if (current) rejected(current, action, '预览', error);
-      hold(rule, `${actionName(action)}预览未通过`);
+      if (find(id)) hold(rule, `${actionName(action)}预览未通过`);
+      else { observed.delete(id); freshAfter.delete(id); }
       return;
     }
     // The page may have edited, disabled or deleted the rule while the preview read the venue: then this try is dropped
     // and the preview simply expires.
     const current = unchanged(id, revision, phase);
-    hold(rule, `${actionName(action)}已处理，等待新盘口`);
-    if (!current || stopped()) return;
+    if (!current || stopped()) {
+      if (find(id)) hold(rule, `${actionName(action)}已处理，等待新盘口`);
+      else { observed.delete(id); freshAfter.delete(id); }
+      return;
+    }
+    hold(current, `${actionName(action)}已处理，等待新盘口`);
     const live = current.state.live, legs = planLegs(plan, current.config.market);
     // A preview that passes ends a wait on another position: one record, written with whatever this try saves next.
     if (live.blocked) {
@@ -609,6 +645,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
 
   /** Follows the rule's job to its end and moves the rule on from what it filled. */
   function follow(rule: Rule): void {
+    assertWriter?.();
     const live = rule.state.live, tracked = live.job!;
     let job: ReturnType<RuleExecutor['jobView']>;
     try { job = executor!.jobView(tracked.id); }
@@ -659,6 +696,8 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
 
   let running: Promise<void> | null = null;
   async function round(stopped: () => boolean): Promise<void> {
+    try { assertWriter?.(); }
+    catch (error) { if (isWriterLost(error)) return; throw error; }
     const current = books(), active = new Set<string>();
     let cut = false;
     // One rule's failure (say a write) does not stop the others; the failures are thrown together for the loop's log.
@@ -673,7 +712,10 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       try {
         if (rule.state.mode === 'live') await liveStep(rule, current, stopped);
         else if (rule.state.observing) countOn(rule, current, ['open', 'close']);
-      } catch (error) { failed.push(`${ruleTitle(rule.config)}（${rule.id}）：${error instanceof Error ? error.message : String(error)}`); }
+      } catch (error) {
+        if (isWriterLost(error)) { cut = true; break; }
+        failed.push(`${ruleTitle(rule.config)}（${rule.id}）：${error instanceof Error ? error.message : String(error)}`);
+      }
     }
     if (!cut) for (const id of observed.keys()) if (!active.has(id)) observed.delete(id);
     if (failed.length) throw new Error(failed.join('；'));
@@ -754,35 +796,41 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     const raw = exactKeys(body, ['config'], ['observing']);
     const config = parseRuleConfig(raw.config, venues);
     if (raw.observing !== undefined && typeof raw.observing !== 'boolean') reject('invalid_value', '观察状态无效');
-    if ((count.get() as { n: number }).n >= MAX_RULES) throw new ContractError(409, 'too_many_rules', `最多保存 ${MAX_RULES} 条自动规则`);
     const observing = raw.observing === true, id = randomUUID();
     // Only observe rules are created: live is entered with its own confirmation and a revision, so a resent create can never
     // add a live rule.
     const state: RuleState = { mode: 'observe', observing, live: idleLive(), events: [], observations: [], unsent: [] };
     event(state, '规则已创建（观察模式，不下单）');
     observation(state, observing ? '开始只观察，等待新盘口' : '观察规则已保存，尚未开始');
-    insert.run(id, 0, now(), storedConfig(config), JSON.stringify(state));
+    withWriterTx(() => {
+      if ((count.get() as { n: number }).n >= MAX_RULES) throw new ContractError(409, 'too_many_rules', `最多保存 ${MAX_RULES} 条自动规则`);
+      insert.run(id, 0, now(), storedConfig(config), JSON.stringify(state));
+    });
     bumpWrite();
     restart(id);
     return view();
   }
   function update(id: string, body: unknown) {
     const raw = exactKeys(body, ['revision', 'config']);
-    const rule = ruleFor(id);
-    checkRevision(rule, raw.revision);
     const config = parseRuleConfig(raw.config, venues);
-    const live = rule.state.live;
-    // Contracts, units and the held record all follow the market: a rule keeps the market it was created with.
-    if (config.market !== rule.config.market) throw new ContractError(409, 'rule_market', '规则品种不能修改；请新建另一品种的规则');
-    if (rule.state.mode === 'live') {
-      if (busy(live)) throw new ContractError(409, 'rule_busy', '规则正在开仓或平仓，结束后再修改');
-      // Size, thresholds and limits were confirmed when the rule was enabled: changing them takes a disable and a new enable.
-      if (live.enabled) throw new ContractError(409, 'rule_enabled', '启用中的实盘规则请先停用再修改，改完重新启用确认');
-      if (live.phase !== 'idle' && (config.venue !== rule.config.venue || config.direction !== rule.config.direction)) throw new ContractError(409, 'rule_holding', '规则持仓或待核对时不能修改交易所与方向');
-    }
-    event(rule.state, '规则参数已修改');
-    if (rule.state.observing || judging(rule)) observation(rule.state, '规则参数已修改，连续次数已清零，等待新盘口');
-    write.run(rule.revision + 1, storedConfig(config), JSON.stringify(rule.state), id);
+    withWriterTx(() => {
+      const rule = ruleFor(id);
+      checkRevision(rule, raw.revision);
+      const live = rule.state.live;
+      // Contracts, units and the held record all follow the market: a rule keeps the market it was created with.
+      if (config.market !== rule.config.market) throw new ContractError(409, 'rule_market', '规则品种不能修改；请新建另一品种的规则');
+      if (rule.state.mode === 'live') {
+        if (busy(live)) throw new ContractError(409, 'rule_busy', '规则正在开仓或平仓，结束后再修改');
+        // Size, thresholds and limits were confirmed when the rule was enabled: changing them takes a disable and a new enable.
+        if (live.enabled) throw new ContractError(409, 'rule_enabled', '启用中的实盘规则请先停用再修改，改完重新启用确认');
+        if (live.phase !== 'idle' && (config.venue !== rule.config.venue || config.direction !== rule.config.direction)) throw new ContractError(409, 'rule_holding', '规则持仓或待核对时不能修改交易所与方向');
+      }
+      event(rule.state, '规则参数已修改');
+      if (rule.state.observing || judging(rule)) observation(rule.state, '规则参数已修改，连续次数已清零，等待新盘口');
+      if (Number(write.run(rule.revision + 1, storedConfig(config), JSON.stringify(rule.state), id, rule.revision, rule.rawState).changes) === 0) {
+        throw new ContractError(409, 'stale_revision', '规则已被更新，请刷新后重试');
+      }
+    });
     bumpWrite();
     invalid.delete(id);
     restart(id);
@@ -803,7 +851,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       if (isLive && (busy(live) || live.phase !== 'idle' || live.held)) refuse('rule_holding', '只有等待开仓且没有持仓的规则能删除');
       // Unsent blocked notices go with the rule: deleting it is a person acting on that very rule (only an idle one without a
       // position can be deleted), and a notice asking to check a rule that no longer exists has nothing left to act on.
-      remove.run(id);
+      if (Number(remove.run(id, rule.revision, rule.rawState).changes) === 0) refuse('stale_revision', '规则已被更新，请刷新后重试');
       bumpWrite();
       return () => { observed.delete(id); freshAfter.delete(id); invalid.delete(id); };
     }
@@ -851,7 +899,9 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       state.live = { ...idleLive(), opens: live.opens };
       event(state, `已从${was}重置为等待开仓（未启用）：规则不再记录之前的持仓，交易所上的仓位须已人工处理`);
     } else throw new ContractError(404, 'not_found', '自动规则操作不存在');
-    writeRevision.run(rule.revision + 1, JSON.stringify(state), id);
+    if (Number(writeRevision.run(rule.revision + 1, JSON.stringify(state), id, rule.revision, rule.rawState).changes) === 0) {
+      refuse('stale_revision', '规则已被更新，请刷新后重试');
+    }
     bumpWrite();
     return () => restart(id);
   }
@@ -861,17 +911,7 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     const numbered = OIL_RULE_TRADE_OPERATIONS.some(operation => operation === action);
     const raw = exactKeys(body, ['revision'], [...(confirming ? ['confirmLive'] : []), ...(numbered ? ['requestId'] : [])]);
     if (raw.requestId === undefined) {
-      let applied: (() => void) | undefined;
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        if (confirming) assertWriter?.();
-        applied = applyAction(id, action, raw, confirming);
-        if (confirming) assertWriter?.();
-        db.exec('COMMIT');
-      } catch (error) {
-        if (db.isTransaction) db.exec('ROLLBACK');
-        throw error;
-      }
+      const applied = withWriterTx(() => applyAction(id, action, raw, confirming));
       applied?.();
       return view();
     }
@@ -885,11 +925,11 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     db.exec('BEGIN IMMEDIATE');
     try {
       if (!selectReceipt(requestId, { action, session }, { digest, rule_id: id })) {
-        if (confirming) assertWriter?.();
+        assertWriter?.();
         db.prepare('INSERT INTO rule_trade_identities(request_id,action,digest,session,rule_id,accepted_at) VALUES (?,?,?,?,?,?)')
           .run(requestId, action, digest, session, id, now());
         applied = applyAction(id, action, raw, confirming);
-        if (confirming) assertWriter?.();
+        assertWriter?.();
       }
       db.exec('COMMIT');
     } catch (error) {
@@ -935,7 +975,10 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
       if (!current && !rule.state.unsent.some(item => item.key === key)) continue;
       rule.state.unsent = rule.state.unsent.filter(item => item.key !== key);
       if (current) blocked.notified = true;
-      writeState.run(JSON.stringify(rule.state), rule.id, rule.revision);
+      const nextState = JSON.stringify(rule.state);
+      withWriterTx(() => {
+        writeState.run(nextState, rule.id, rule.revision, rule.rawState);
+      });
       bumpWrite();
     }
   }

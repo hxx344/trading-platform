@@ -4151,3 +4151,62 @@ test('P1-17 非 CEX 规则持仓等待平仓时遭遇 NTP 墙钟回拨不得冻�
   const closingRule = h.ex.nativeState().rules.find(r => r.id === plan.id)!;
   assert.equal(closingRule.phase, 'working', '墙钟回拨后不得被节流冻结，应立即评估并触发平仓');
 }));
+
+test('P1-3 持仓原生规则遇 L205 瞬时拒单/symbol_locked 保持 holding 不转 review；遇 writer_lost 中止本轮不改态不转 review', () => fixture(async h => {
+  const { symbol } = manual;
+  h.binance.setBook(symbol, { bid: '99990', ask: '100000' });
+  h.bybit.setBook(symbol, { bid: '101100', ask: '101110' });
+  let injectedError: ContractError | null = null;
+  h.ex.close();
+  h.ex = createExecutor({
+    store: h.store,
+    connectors: [h.binance, h.bybit],
+    now: () => h.clock.now,
+    nativeRules: createNativeRules,
+    checkExternalNativeConflict() {
+      if (injectedError) throw injectedError;
+    },
+  });
+  assert.equal(h.ex.acquire(), true);
+
+  const plan = await h.ex.nativePreview(auto, SESSION);
+  h.ex.startNative(confirm(plan.id), SESSION);
+  await h.ex.tickNative();
+  const openedJobId = h.ex.nativeState().rules.find(r => r.id === plan.id)!.jobId!;
+  assert.equal((await settle(h, openedJobId)).status, 'completed');
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules.find(r => r.id === plan.id)!.phase, 'holding');
+
+  // 触发平仓条件（closePercent <= 0.2%）
+  h.binance.setBook(symbol, { bid: '100000', ask: '100010' });
+  h.bybit.setBook(symbol, { bid: '100000', ask: '100010' });
+
+  for (const transientCode of ['l205_quota_exceeded', 'l205_store_unavailable', 'l205_conflict', 'apyx_busy', 'exdiv_arb_busy', 'symbol_locked'] as const) {
+    injectedError = new ContractError(409, transientCode, `瞬时阻塞 ${transientCode}`);
+    h.clock.now += 5_000;
+    h.binance.setBook(symbol, { bid: '100000', ask: '100010' });
+    h.bybit.setBook(symbol, { bid: '100000', ask: '100010' });
+    await h.ex.tickNative();
+    const state = h.ex.nativeState().rules.find(r => r.id === plan.id)!;
+    assert.equal(state.phase, 'holding', `${transientCode} 应归为瞬态，持仓规则不得转 review 丧失平仓保护`);
+  }
+
+  // writer_lost 直接中止 pass()，既不转 review 也不覆写 note
+  const noteBeforeWriterLost = h.ex.nativeState().rules.find(r => r.id === plan.id)!.note;
+  injectedError = new ContractError(503, 'writer_lost', '写入租约已失去');
+  h.clock.now += 5_000;
+  h.binance.setBook(symbol, { bid: '100000', ask: '100010' });
+  h.bybit.setBook(symbol, { bid: '100000', ask: '100010' });
+  await h.ex.tickNative();
+  const afterWriterLost = h.ex.nativeState().rules.find(r => r.id === plan.id)!;
+  assert.equal(afterWriterLost.phase, 'holding', 'writer_lost 不得转 review');
+  assert.equal(afterWriterLost.note, noteBeforeWriterLost, 'writer_lost 不得写入规则状态');
+
+  // 瞬态冲突解除后，持仓规则照常触发平仓
+  injectedError = null;
+  h.clock.now += 5_000;
+  h.binance.setBook(symbol, { bid: '100000', ask: '100010' });
+  h.bybit.setBook(symbol, { bid: '100000', ask: '100010' });
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules.find(r => r.id === plan.id)!.phase, 'working', '瞬态解除后自动平仓保护恢复生效');
+}));

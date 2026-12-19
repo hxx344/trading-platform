@@ -1179,3 +1179,114 @@ test('P1-21 & Web P1-5：OKX 持仓按 contractSize 换算为基础币量，面�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-4 / P2-5 / #60 契约：fundingInfo 失败不猜 8h 不缓存空表、Var 失联股票查 perpetual_rwa_future、双向等量多空不误显空仓、缺盘口时间戳与 Lighter rawSourceTime=null 不伪装新鲜', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-ns-p1-4-p2-5-'));
+  let now = Date.UTC(2026, 11, 10, 8, 0);
+  let infoMode: 'non-array' | 'ok' = 'non-array';
+  let infoCalls = 0;
+  const varFundingQueries: string[] = [];
+
+  const fetchImpl = async (url: string) => {
+    const u = new URL(url);
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/depth') {
+      // 刻意省略 E / T 时间戳，验证不得伪造 now() 掩盖陈旧（P2-5）
+      return json({ bids: [['100', '10']], asks: [['101', '10']] });
+    }
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/premiumIndex') {
+      return json({ symbol: u.searchParams.get('symbol'), markPrice: '100.5', indexPrice: '100.5', lastFundingRate: '0.0001', nextFundingTime: now + 3_600_000 });
+    }
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/fundingInfo') {
+      infoCalls++;
+      if (infoMode === 'non-array') return json({ code: -1003, msg: 'too many requests' });
+      return json([{ symbol: 'TSLAUSDT', fundingIntervalHours: 1 }]);
+    }
+    if (u.hostname.includes('variational.io')) return json({ error: 'stats down' }, 503);
+    return json({}, 404);
+  };
+  const varFetch = async (url: string) => {
+    const u = new URL(url);
+    if (u.pathname === '/api/funding/v2') {
+      varFundingQueries.push(u.searchParams.get('instrument_type') ?? '');
+      return json({ predicted_funding_rate: '0.0876', funding_interval_s: 3600, next_funding_time: now + 3_600_000 });
+    }
+    return json({}, 404);
+  };
+
+  const session = createVariationalSession({ dir, fetcher: varFetch as never, now: () => now, log: () => {} });
+  const fakeBn = new bn.FakeBinance();
+  const bnBinding: AccountBinding = { venue: 'binance', environment: 'mainnet', accountId: bn.binding().accountId, accountMode: 'standard', credentialVersion: 1 };
+  const baseBnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fakeBn.fetch, now: () => now });
+  // 模拟双向持仓等量多空（多 10 + 空 10，净额 0），验证不得坍缩为 position: null
+  const hedgedBnConn = {
+    ...baseBnConn,
+    async instrument() {
+      return {
+        venue: 'binance' as const, symbol: 'TSLAUSDT', kind: 'linear-perpetual' as const,
+        contractSize: '1', quantityStep: '0.01', minQuantity: '0.01', maxQuantity: '1000',
+        maxMarketQuantity: '1000', tickSize: '0.01', minNotional: '5',
+        settleAsset: 'USDT' as const, assetClass: 'equity' as const, catalogVersion: '1',
+      };
+    },
+    async account() {
+      return {
+        venue: 'binance' as const, accountId: bnBinding.accountId, accountMode: 'standard',
+        positionModes: { TSLAUSDT: 'hedge' as const }, receivedAt: now, openOrders: [],
+        positions: [
+          { symbol: 'TSLAUSDT', side: 'long' as const, quantity: '10' },
+          { symbol: 'TSLAUSDT', side: 'short' as const, quantity: '10' },
+        ],
+      };
+    },
+  };
+
+  // Lighter 盘口 rawSourceTime=null 但兼容字段 sourceTime=now（#60 共享契约第 2 条）
+  const lighterVenueMarket = {
+    async contract() {
+      return { markPrice: '100.5', indexPrice: '100.5', fundingRate: '0.0001', fundingIntervalHours: 1, nextFundingAt: now + 3_600_000 };
+    },
+    async book() {
+      return {
+        bids: [{ price: '100', quantity: '10' }],
+        asks: [{ price: '101', quantity: '10' }],
+        rawSourceTime: null,
+        sourceTime: now,
+      };
+    },
+  };
+
+  try {
+    const readDetails = createNativeSpreadDetails({
+      fetchImpl: fetchImpl as never,
+      variationalFetch: varFetch as never,
+      variationalSession: session,
+      venueMarkets: { lighter: lighterVenueMarket },
+      connectors: [hedgedBnConn],
+      accounts: () => [bnBinding],
+      now: () => now,
+    });
+
+    // 1) fundingInfo 返回非数组 -> Binance funding 留空不猜 8h；Var stats 失败 -> TSLA 仍查 perpetual_rwa_future；缺 depth.E -> quoteTime=null/quoteStale=true；双向等量多空 -> position !== null + warning
+    const d1 = await readDetails({ symbol: 'TSLAUSDT', longVenue: 'binance', shortVenue: 'variational' });
+    assert.equal(d1.long.funding.rate, null, 'fundingInfo 异常时不得猜 8h 展示伪年化');
+    assert.equal(d1.long.funding.intervalHours, null);
+    assert.equal(d1.long.quoteTime, null, 'Binance 深度缺 E/T 时不得回退 now() 伪造新鲜时间');
+    assert.equal(d1.long.quoteStale, true);
+    assert.ok(d1.long.position !== null, '双向等量多空不得坍缩为空仓 null');
+    assert.equal(d1.long.position?.longQuantity, '10');
+    assert.equal(d1.long.position?.shortQuantity, '10');
+    assert.ok(d1.long.warnings.some(w => /双向等量持仓/.test(w)));
+    assert.deepEqual(varFundingQueries, ['perpetual_rwa_future'], 'Var stats 失联时已知股票标的必须按 perpetual_rwa_future 查资金费');
+
+    // 2) fundingInfo 恢复后立即重拉（上次非数组未写入 10m 缓存），准确拿到 1h
+    infoMode = 'ok';
+    const d2 = await readDetails({ symbol: 'TSLAUSDT', longVenue: 'binance', shortVenue: 'lighter' });
+    assert.equal(infoCalls, 2);
+    assert.equal(d2.long.funding.intervalHours, 1);
+    assert.equal(d2.short.quoteTime, null, 'Lighter rawSourceTime=null 时不得用 receivedAt 伪装成交易所源时间 (#60)');
+    assert.equal(d2.short.quoteStale, true);
+  } finally {
+    session.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

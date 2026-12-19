@@ -401,7 +401,7 @@ test('告警：满 60 秒才发，30 分钟重复，升到尽快处理立即再�
   assert.doesNotMatch(a.sent.join('\n'), new RegExp(`${SIM_ACCOUNTS.binance}|\\*\\*\\*`));
 });
 
-test('告警：没告警过就恢复不通知；不可用与有未结束任务时保持状态、不清零计时；不成对按尽快处理；各所分开计时', () => {
+test('告警：没告警过就恢复不通知；不可用与任务期间保活已告警态但断流后须重新连续 60 秒新鲜证据（L228）；不成对按尽快处理；各所分开计时', () => {
   const a = alerts();
   a.judge(pairedRow('rebalance'));
   a.clock.now += 30_000;
@@ -410,6 +410,7 @@ test('告警：没告警过就恢复不通知；不可用与有未结束任务�
   a.judge(pairedRow('ok'));
   assert.equal(a.sent.length, 0, '没告警过的恢复不通知');
 
+  // 断流前失衡 30s，经历 unavailable/busy 后恢复新鲜数据：首轮不得立即触发告警，须再持续 60s 新鲜证据（P2-2 / L228）
   a.judge(pairedRow('rebalance'));
   a.clock.now += 30_000;
   a.judge(unavailableRow());
@@ -418,9 +419,15 @@ test('告警：没告警过就恢复不通知；不可用与有未结束任务�
   a.busy.delete('binance');
   a.clock.now += 30_000;
   a.judge(pairedRow('rebalance'));
-  assert.equal(a.sent.length, 1, '不可用与任务期间不清零：从第一次看到算满 60 秒');
+  assert.equal(a.sent.length, 0, '不可用断流后首轮新鲜读数不得直接触发告警');
+  a.clock.now += BALANCE_ALERT_DELAY_MS - 1;
+  a.judge(pairedRow('rebalance'));
+  assert.equal(a.sent.length, 0, '断流后未满 60 秒新鲜证据不触发');
+  a.clock.now += 1;
+  a.judge(pairedRow('rebalance'));
+  assert.equal(a.sent.length, 1, '断流后连续满 60 秒新鲜失衡才触发');
 
-  // Alerted, then unreadable or busy for a long while: no recovery, no repeat.
+  // Alerted, then unreadable or busy for a long while: no recovery, no repeat; recovery also needs fresh 60s after unavailable.
   a.clock.now += BALANCE_ALERT_REPEAT_MS;
   a.judge(unavailableRow());
   a.busy.add('binance');
@@ -432,6 +439,12 @@ test('告警：没告警过就恢复不通知；不可用与有未结束任务�
   a.clock.now += BALANCE_ALERT_DELAY_MS;
   a.judge(unavailableRow());
   assert.equal(a.sent.length, 1, '不可用时不发恢复');
+  a.judge(pairedRow('ok'));
+  assert.equal(a.sent.length, 1, '长期不可用后首轮新鲜 ok 不得立即发恢复通知（P2-2）');
+  a.clock.now += BALANCE_ALERT_DELAY_MS - 1;
+  a.judge(pairedRow('ok'));
+  assert.equal(a.sent.length, 1);
+  a.clock.now += 1;
   a.judge(pairedRow('ok'));
   assert.match(a.sent[1]!, /^【海力士两腿已恢复平衡】/);
 
@@ -895,4 +908,71 @@ test('P1-20 三所共存时同向对家 C 不可用导致 A 出现虚假跨所�
   const rowA = row(v.market.balanceView(WIDE, [peerCDown]), 'binance');
   assert.equal(rowA.status, 'unavailable', '同向对家不可用使 B 错抵扣 A 时必须报 unavailable');
   assert.match(reason(rowA), /Variational（读取超时）/);
+});
+
+test('P1-2 动态 OKX 账户（okx-account.json）纳入海力士跨所抵扣、409 冲突拦截与断线 503 保护', async () => {
+  const v = venues();
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '150');
+  await v.read();
+
+  const dir = mkdtempSync(join(tmpdir(), 'pa-hynix-okx-p1-2-'));
+  const store = openStore(join(dir, 'executor.sqlite'));
+  try {
+    let okxAvailable = true;
+    let okxPositionsError: Error | null = null;
+    const okxConnector: VenueConnector = {
+      venue: 'okx',
+      capabilities: { ...v.binance.capabilities },
+      available: () => okxAvailable,
+      accountBalance: async () => ({ venue: 'okx', accountId: 'okx-dyn-1', currency: 'USDT', equity: '10000', available: '5000', walletBalance: '10000', unrealizedPnl: '0', initialMargin: '0', maintMargin: '0', usdt: null, receivedAt: v.clock.now }),
+      nativePositions: async () => {
+        if (okxPositionsError) throw okxPositionsError;
+        return {
+          venue: 'okx', accountId: 'okx-dyn-1', receivedAt: v.clock.now,
+          positions: [{ symbol: 'SKHYUSDT', venueSymbol: 'SKHY-USDT-SWAP', side: 'short', quantity: '150', contracts: '150', contractSize: '1', entryPrice: '41', markPrice: '41', notional: '6150', unrealizedPnl: '0', leverage: null, liquidationPrice: null, updatedAt: v.clock.now, quoteCurrency: 'USDT', marginMode: 'cross' }],
+        };
+      },
+      instrument: async () => { throw new Error('unused'); },
+      quote: async () => { throw new Error('unused'); },
+      account: async () => { throw new Error('unused'); },
+      place: async () => { throw new Error('unused'); },
+      query: async () => { throw new Error('unused'); },
+      cancel: async () => { throw new Error('unused'); },
+    };
+    const executor = createExecutor({ store, connectors: [v.binance, v.bybit, okxConnector], nativeRules: createNativeRules, now: () => v.clock.now });
+    assert.equal(executor.acquire(), true);
+    for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
+    executor.registerAccount({ venue: 'okx', environment: 'simulated', accountId: 'okx-dyn-1', accountMode: 'cross', credentialVersion: 1 });
+    await executor.refreshNativePortfolio();
+
+    const readPeers = executorHynixPeers({ config: { accounts: [...SIM_BINDINGS] } as OilRuntime['config'] }, executor, {
+      now: () => v.clock.now,
+      configuredExternalVenues: () => ['okx'],
+    });
+
+    // 1) 动态 OKX 持有反向 150 空仓 -> Binance 多 150 被跨所抵扣（none），且 checkCrossRebalance 报 409 rebalance_cross_conflict
+    const healthyPeers = readPeers();
+    assert.deepEqual(healthyPeers.map(p => [p.venue, p.ok, p.holdings?.SKHYUSDT]), [['okx', true, { long: '0', short: '150' }]]);
+    assert.equal(row(v.market.balanceView(WIDE, healthyPeers), 'binance').status, 'none');
+    assert.throws(() => v.market.checkCrossRebalance('binance', undefined, healthyPeers), code('rebalance_cross_conflict', 409));
+
+    // 2) 动态 OKX 读仓断线 -> balanceView 报 unavailable 且 checkCrossRebalance 报 503 rebalance_cross_unavailable
+    okxPositionsError = new Error('OKX 网关超时');
+    await executor.refreshNativePortfolio();
+    const downPeers = readPeers();
+    assert.equal(downPeers.find(p => p.venue === 'okx')?.ok, false);
+    assert.equal(row(v.market.balanceView(WIDE, downPeers), 'binance').status, 'unavailable');
+    assert.throws(() => v.market.checkCrossRebalance('binance', undefined, downPeers), code('rebalance_cross_unavailable', 503));
+
+    // 3) 动态 OKX 凭据失效（available=false 从 nativePortfolio 消失）-> 仍作为 unavailable peer 上报并触发 503
+    okxPositionsError = null;
+    okxAvailable = false;
+    const missingPeers = readPeers();
+    assert.deepEqual(missingPeers.map(p => [p.venue, p.ok, p.holdings]), [['okx', false, null]]);
+    assert.throws(() => v.market.checkCrossRebalance('binance', undefined, missingPeers), code('rebalance_cross_unavailable', 503));
+    executor.close();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

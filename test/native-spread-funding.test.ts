@@ -116,7 +116,7 @@ test('单腿读取失败只留空该腿，不缓存失败；Variational 失败�
 
 test('一次查询的对外读取并发不超过 6 个', async () => {
   let active = 0, peak = 0;
-  const fake = venues(0, { onRequest: async () => { active++; peak = Math.max(peak, active); await new Promise(resolve => setTimeout(resolve, 5)); active--; } });
+  const fake = venues(Date.UTC(2026, 11, 6), { onRequest: async () => { active++; peak = Math.max(peak, active); await new Promise(resolve => setTimeout(resolve, 5)); active--; } });
   const read = createNativeSpreadFunding({ fetchImpl: fake.publicFetch, variationalFetch: fake.variationalFetch });
   const view = await read({ pairs: NATIVE_SYMBOLS.map(symbol => `${symbol}:bybit:okx`).join(',') });
   assert.equal(view.pairs.length, NATIVE_SYMBOLS.length);
@@ -206,9 +206,55 @@ test('P1-22 Binance fundingInfo 共享下载与首请求 signal 解耦：首请�
   const readTimeout2 = createNativeSpreadFunding({ fetchImpl: timeoutFetch as never, variationalFetch: (async () => json({})) as never, now: () => now, timeoutMs: 30 });
   infoAttempt = 0;
   const first = await readTimeout2({ pairs: 'ETHUSDT:binance:bybit' });
-  assert.equal(first.pairs[0]!.long.intervalHours, 8);
-  // 紧接着查 BTCUSDT（未超过 30s，且未命中 BTCUSDT legCache）：由于超时未写 30s 空表负缓存，应立即重拉拿到 1h！
+  assert.equal(first.pairs[0]!.long.intervalHours, null, 'fundingInfo 失败时不得猜测 8h 周期');
+  assert.equal(first.pairs[0]!.long.rate, null, '缺少周期时不得缓存或输出伪年化费率');
+  // 紧接着查 BTCUSDT（未超过 30s，且未命中 BTCUSDT legCache）：由于超时未写负缓存，应立即重拉拿到 1h！
   const second = await readTimeout2({ pairs: 'BTCUSDT:binance:bybit' });
   assert.equal(infoAttempt, 2);
   assert.equal(second.pairs[0]!.long.intervalHours, 1);
+  // 紧接着再查 ETHUSDT 也因上次未缓存失败而立即拿到正确的 8h
+  const third = await readTimeout2({ pairs: 'ETHUSDT:binance:bybit' });
+  assert.equal(third.pairs[0]!.long.intervalHours, 8);
+});
+
+test('P1-4 fundingInfo 返回 500 或非数组时绝不猜 8h 且不写负缓存；Bybit/OKX 缺周期也不猜 8h', async () => {
+  const start = Date.UTC(2026, 11, 6);
+  let fundingInfoMode: 'error' | 'non-array' | 'ok' = 'non-array';
+  let fundingInfoCalls = 0;
+  const publicFetch = async (url: string) => {
+    const u = new URL(url);
+    const symbol = u.searchParams.get('symbol') ?? u.searchParams.get('instId')!;
+    if (u.pathname === '/fapi/v1/premiumIndex') return json({ symbol, lastFundingRate: '0.0001', nextFundingTime: start + HOUR });
+    if (u.pathname === '/fapi/v1/fundingInfo') {
+      fundingInfoCalls++;
+      if (fundingInfoMode === 'error') return json({ msg: 'down' }, 500);
+      if (fundingInfoMode === 'non-array') return json({ code: -1003, msg: 'rate limited' }, 200);
+      return json([{ symbol: 'BTCUSDT', fundingIntervalHours: 1 }]);
+    }
+    if (u.pathname === '/v5/market/tickers') {
+      return json({ retCode: 0, result: { list: [{ symbol, fundingRate: '0.00005', nextFundingTime: String(start + 2 * HOUR) }] } });
+    }
+    if (u.pathname === '/api/v5/public/funding-rate') {
+      return json({ code: '0', data: [{ instId: symbol, fundingRate: '0.0003', fundingTime: String(start + HOUR) }] });
+    }
+    return json({}, 404);
+  };
+  const read = createNativeSpreadFunding({ fetchImpl: publicFetch as never, variationalFetch: (async () => json({})) as never, now: () => start });
+
+  const r1 = await read({ pairs: 'BTCUSDT:binance:bybit,BTCUSDT:okx:bybit' });
+  assert.equal(r1.pairs[0]!.long.intervalHours, null, 'fundingInfo 返回非数组对象不得猜 8h');
+  assert.equal(r1.pairs[0]!.long.rate, null);
+  assert.equal(r1.pairs[0]!.short.intervalHours, null, 'Bybit 缺 fundingIntervalHour 不得猜 8h');
+  assert.equal(r1.pairs[1]!.long.intervalHours, null, 'OKX 缺 nextFundingTime 不得猜 8h');
+
+  fundingInfoMode = 'error';
+  const r2 = await read({ pairs: 'BTCUSDT:binance:bybit' });
+  assert.equal(r2.pairs[0]!.long.intervalHours, null, 'fundingInfo HTTP 500 不得猜 8h');
+  assert.equal(fundingInfoCalls, 2);
+
+  fundingInfoMode = 'ok';
+  const r3 = await read({ pairs: 'BTCUSDT:binance:bybit' });
+  assert.equal(fundingInfoCalls, 3);
+  assert.equal(r3.pairs[0]!.long.intervalHours, 1, '恢复后立即取回真实 1h 周期');
+  close(r3.pairs[0]!.long.rate8h, 0.0008);
 });

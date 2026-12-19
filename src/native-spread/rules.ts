@@ -200,12 +200,12 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       } : undefined);
   }
   function review(rule: Rule, reason: string) {
+    rule.phase = 'review'; rule.positionVerified = false; rule.stopping = false; rule.note = reason;
+    save(rule);
     timedDeadlines.delete(rule.id);
     liveTimedGrids.delete(rule.id);
     lastVarPollAt.delete(rule.id);
     openChecks.delete(rule.id); sources.delete(rule.id);
-    rule.phase = 'review'; rule.positionVerified = false; rule.stopping = false; rule.note = reason;
-    save(rule);
   }
   function reconcile(rule: Rule) {
     const pending = rule.pending!;
@@ -577,29 +577,39 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         await evaluate(rule, nativeOpenStrategy(automation.openStrategy), running);
       } catch (error) {
         if (!running()) return;
+        // Lost single-writer lease: abort pass immediately without mutating memory maps or writing review state.
+        if (error instanceof ContractError && error.code === 'writer_lost') return;
         openChecks.delete(rule.id);
         const latest = read(rule.id);
         if (latest.phase === 'ended' || latest.closeOnly !== rule.closeOnly) continue;
         const note = error instanceof Error ? error.message.slice(0, 200) : '规则核验失败';
-        if (error instanceof ContractError && error.code === 'job_missing') {
-          if (latest.ticket.automation.timed && latest.pending) {
-            latest.lastJob = latest.pending.jobId;
-            latest.pending = null;
+        try {
+          if (error instanceof ContractError && error.code === 'job_missing') {
+            if (latest.ticket.automation.timed && latest.pending) {
+              latest.lastJob = latest.pending.jobId;
+              latest.pending = null;
+            }
+            review(latest, '执行账本缺少已受理任务，请核对两家交易所及恢复的账本');
+            continue;
           }
-          review(latest, '执行账本缺少已受理任务，请核对两家交易所及恢复的账本');
-          continue;
+          if (inFlight(latest.phase)) {
+            // Journal reads may themselves be unavailable. Keep the accepted job ID for the next pass.
+            if (latest.note !== note) { latest.note = note; save(latest); }
+            continue;
+          }
+          const transient = error instanceof ContractError && ([
+            'quote_window', 'quote_stale', 'quote_incomplete', 'quote_future', 'price_moved', 'native_budget', 'venue_read_failed',
+            'quantity_range', 'price_step', 'min_notional', 'preview_invalid', 'preview_generation', 'shutting_down', 'native_preview_timeout',
+            'l205_quota_exceeded', 'l205_store_unavailable', 'l205_conflict', 'apyx_busy', 'exdiv_arb_busy', 'symbol_locked',
+          ].includes(error.code)
+            || (!!latest.ticket.automation.ladder && (error.code === 'notional_total_cap'
+              || (error.code === 'notional_job_cap' && observations.get(rule.id)?.action === 'open'))));
+          if (!transient) review(latest, note);
+          else if (latest.note !== note) { latest.note = note; save(latest); }
+        } catch (writeError) {
+          if (writeError instanceof ContractError && writeError.code === 'writer_lost') return;
+          throw writeError;
         }
-        if (inFlight(latest.phase)) {
-          // Journal reads may themselves be unavailable. Keep the accepted job ID for the next pass.
-          if (latest.note !== note) { latest.note = note; save(latest); }
-          continue;
-        }
-        const transient = error instanceof ContractError && (['quote_window', 'quote_stale', 'quote_incomplete', 'quote_future', 'price_moved', 'native_budget', 'venue_read_failed',
-          'quantity_range', 'price_step', 'min_notional', 'preview_invalid', 'preview_generation', 'shutting_down', 'native_preview_timeout'].includes(error.code)
-          || (!!latest.ticket.automation.ladder && (error.code === 'notional_total_cap'
-            || (error.code === 'notional_job_cap' && observations.get(rule.id)?.action === 'open'))));
-        if (!transient) review(latest, note);
-        else if (latest.note !== note) { latest.note = note; save(latest); }
       }
     }
   }

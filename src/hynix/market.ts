@@ -12,6 +12,8 @@ import { midOf, premiumPercent } from './sizing.ts';
 
 /** Contract rules change rarely: a good read is kept this long before it is read again (a failed one is retried next round). */
 export const RULES_READ_MS = 10 * 60_000;
+/** After this long with continuous refresh failures, cached rules are no longer trusted for balance or cross-rebalance. */
+export const RULES_MAX_STALE_MS = 6 * RULES_READ_MS;
 const CROSS_REBALANCE_DISABLED = '存在跨所对冲仓位，不能直接按单所原始持仓调平；请先人工核对';
 
 interface HynixMarketOptions extends MarketReadOptions {
@@ -105,10 +107,14 @@ export function createHynixMarket(options: HynixMarketOptions) {
   }
 
   const rules = new Map<string, RulesSlot>(options.connectors.flatMap(connector => HYNIX_SYMBOLS.map(symbol => [`${connector.venue}:${symbol}`, { rules: null, readAt: null, failedAt: null, error: null }] as const)));
+  const staleRulesError = (slot: RulesSlot | undefined, time: number): string | null => (
+    slot && slot.error !== null && slot.readAt !== null && time - slot.readAt >= RULES_MAX_STALE_MS ? slot.error : null
+  );
   async function refreshRules(): Promise<void> {
     await Promise.all(options.connectors.flatMap(connector => HYNIX_SYMBOLS.map(async symbol => {
       const target = rules.get(`${connector.venue}:${symbol}`)!;
-      if (target.readAt !== null && target.error === null && now() - target.readAt < RULES_READ_MS) return;
+      const age = target.readAt !== null ? now() - target.readAt : Infinity;
+      if (target.readAt !== null && target.error === null && age >= 0 && age < RULES_READ_MS) return;
       try {
         const { contractSize, quantityStep, minQuantity } = parseInstrument(await boundedRead(signal => connector.instrument(symbol, { signal }), positionsTimeoutMs), connector.venue, symbol);
         Object.assign(target, { rules: { contractSize, quantityStep, minQuantity }, readAt: now(), error: null });
@@ -132,8 +138,9 @@ export function createHynixMarket(options: HynixMarketOptions) {
     for (const symbol of HYNIX_SYMBOLS) {
       const longContracts = account.long[symbol] ?? '0', shortContracts = account.short[symbol] ?? '0';
       const hasPos = !isZero(longContracts) || !isZero(shortContracts);
-      const contractSize = rules.get(`${venue}:${symbol}`)?.rules?.contractSize ?? null;
-      if (hasPos && contractSize === null) {
+      const slotEntry = rules.get(`${venue}:${symbol}`);
+      const contractSize = slotEntry?.rules?.contractSize ?? null;
+      if (hasPos && (contractSize === null || staleRulesError(slotEntry, time) !== null)) {
         missingRule = symbol;
         break;
       }
@@ -199,9 +206,12 @@ export function createHynixMarket(options: HynixMarketOptions) {
         if (item.error !== null) return unavailable(`${symbol} 盘口最近一次读取失败：${item.error}`);
         if (time - item.receivedAt > quoteMaxAge) return unavailable(`${symbol} 盘口已过期`);
       }
-      const adrRules = rules.get(`${venue}:${HYNIX_ADR}`)?.rules, ordinaryRules = rules.get(`${venue}:${HYNIX_ORDINARY}`)?.rules;
-      for (const [symbol, item] of [[HYNIX_ADR, adrRules], [HYNIX_ORDINARY, ordinaryRules]] as const) {
-        if (!item) { const error = rules.get(`${venue}:${symbol}`)?.error; return unavailable(`${VENUE_NAMES[venue]} ${symbol} 合约规则未读到${error ? `（${error}）` : ''}`); }
+      const adrSlot = rules.get(`${venue}:${HYNIX_ADR}`), ordinarySlot = rules.get(`${venue}:${HYNIX_ORDINARY}`);
+      const adrRules = adrSlot?.rules, ordinaryRules = ordinarySlot?.rules;
+      for (const [symbol, slotEntry] of [[HYNIX_ADR, adrSlot], [HYNIX_ORDINARY, ordinarySlot]] as const) {
+        if (!slotEntry?.rules) { const error = slotEntry?.error; return unavailable(`${VENUE_NAMES[venue]} ${symbol} 合约规则未读到${error ? `（${error}）` : ''}`); }
+        const staleErr = staleRulesError(slotEntry, time);
+        if (staleErr !== null) return unavailable(`${VENUE_NAMES[venue]} ${symbol} 合约规则持续刷新失败（${staleErr}）`);
       }
       const rawHoldings = peerByVenue.get(venue)?.holdings;
       if (!rawHoldings || !hasAnyHolding(rawHoldings)) return { ...base, status: 'none', level: 'ok' };

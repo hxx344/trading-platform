@@ -263,10 +263,11 @@ export function hynixBusy(executor: Pick<Executor, 'unfinished' | 'jobView'>): (
 }
 
 /**
- * Projects non-CEX, non-oil venues from the native-spread portfolio into cross-venue hynix peer snapshots (in base units).
- * Historical CEX rows left in SQLite accounts are skipped because configured CEX venues are authoritatively read by
- * oil.hynix.positionsView(). Any expected external venue missing from portfolio.accounts (e.g. expired credentials or
- * unavailable connector) emits an unavailable snapshot with holdings: null so balance fails safe and rebalance fails closed.
+ * Projects non-oil venues (including dynamic page-configured OKX accounts) from the native-spread portfolio into
+ * cross-venue hynix peer snapshots (in base units). Historical removed CEX rows left in SQLite accounts without an active
+ * connector (not listed in expectedExternalVenues and returning no data) are skipped so they never poison active oil
+ * venues. Any expected external venue missing from portfolio.accounts (e.g. expired credentials or unavailable connector)
+ * emits an unavailable snapshot with holdings: null so balance fails safe and rebalance fails closed.
  */
 export function nativePortfolioHynixPeers(
   portfolio: Pick<NativePortfolioAccountsSnapshot, 'accounts' | 'readEveryMs' | 'timeoutMs'> | null | undefined,
@@ -276,12 +277,21 @@ export function nativePortfolioHynixPeers(
 ): CrossVenuePeerSnapshot[] {
   const peers: CrossVenuePeerSnapshot[] = [];
   const seen = new Set<Venue>();
+  const expectedSet = new Set<Venue>(expectedExternalVenues);
   if (portfolio) {
     const time = now();
     const maxAge = 2 * portfolio.readEveryMs + portfolio.timeoutMs;
     const hynixSet = new Set<string>(HYNIX_SYMBOLS);
     for (const account of portfolio.accounts) {
-      if (isCexVenue(account.venue) || oilVenues.has(account.venue)) continue;
+      if (oilVenues.has(account.venue)) continue;
+      // Skip legacy removed CEX rows lingering in SQLite without an active dynamic connector.
+      if (
+        isCexVenue(account.venue)
+        && !expectedSet.has(account.venue)
+        && account.positions.data === null
+        && account.positions.receivedAt === null
+        && (account.positions.error === null || account.positions.error.includes('连接器不支持读取原生持仓'))
+      ) continue;
       seen.add(account.venue);
       const { positions } = account;
       let holdings: Record<string, { long: string; short: string }> | null = null;
@@ -309,14 +319,14 @@ export function nativePortfolioHynixPeers(
     }
   }
   for (const venue of expectedExternalVenues) {
-    if (isCexVenue(venue) || oilVenues.has(venue) || seen.has(venue)) continue;
+    if (oilVenues.has(venue) || seen.has(venue)) continue;
     seen.add(venue);
     peers.push({ venue, ok: false, neverRead: false, reason: '账户连接不可用或凭据已失效', holdings: null });
   }
   return peers;
 }
 
-/** Reads extra cross-venue hynix peers (external non-CEX venues) from the executor's lightweight native portfolio snapshot. */
+/** Reads extra cross-venue hynix peers (external venues not managed by oil, including dynamic okx-account.json) from the executor's lightweight native portfolio snapshot. */
 export function executorHynixPeers(
   oil: Partial<Pick<OilRuntime, 'config'>>,
   executor: Partial<Pick<Executor, 'nativeConfigured' | 'nativePortfolioAccounts' | 'nativeState' | 'accounts'>>,
@@ -334,7 +344,7 @@ export function executorHynixPeers(
     }
     if (configuredExternalVenues) {
       for (const venue of configuredExternalVenues()) {
-        if (!isCexVenue(venue) && !oilVenues.has(venue)) expected.add(venue);
+        if (!oilVenues.has(venue)) expected.add(venue);
       }
     }
     const nativeOn = typeof executor.nativeConfigured === 'function' && executor.nativeConfigured();
@@ -423,10 +433,10 @@ export function oilLoops(
 ): Promise<void>[] {
   const every = (spacingMs: number, name: string, round: () => Promise<void>) => (async () => {
     while (!context.stopped()) {
-      const started = Date.now();
+      const started = performance.now();
       try { await round(); } catch (error) { log(`${name}失败：${error instanceof Error ? error.message : String(error)}`); }
       if (context.stopped()) break;
-      await context.pause(Math.max(MIN_GAP_MS, spacingMs - (Date.now() - started)));
+      await context.pause(Math.max(MIN_GAP_MS, Math.round(spacingMs - (performance.now() - started))));
     }
   })();
   // The rules judge each round's books as soon as they are read; their own failure is logged apart from the read's. A live

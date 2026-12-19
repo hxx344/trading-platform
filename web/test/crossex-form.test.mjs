@@ -171,7 +171,8 @@ test('普通 Maker 分时开仓和平仓预览、启动、继续确认携带原�
 test('空输入、越界、组合切换期间的旧盘口均不生成计划', () => {
   for (const patch of [
     { amount: '' }, { amount: '1e5' }, { short: 'OKX' },
-    { sliceAmount: '' }, { sliceAmount: '0' }, { sliceAmount: '-0' }, { sliceAmount: '-1' }, { sliceAmount: '1e5' }, { sliceAmount: '0.5' },
+    { sliceAmount: '' }, { sliceAmount: '   ' }, { sliceAmount: '0' }, { sliceAmount: '-0' },
+    { sliceAmount: '-1' }, { sliceAmount: '1e5' }, { sliceAmount: '10.123456789' }, { sliceAmount: '0.5' },
     { unit: 'quantity', qty: '5', slice: '0' }, { unit: 'quantity', qty: '5', slice: '' },
     { intervalSec: '1.5' }, { intervalSec: '86401' }, { spreadBps: '-10001' }, { slippageBps: '501' },
     { capital: '' }, { gateLeverage: '0' }, { dividend: '-1' }, { feeBps: '' },
@@ -1162,45 +1163,91 @@ test('按金额折算分批、切换补丁与总量/单批提示分离（含失�
   assert.equal(tryConvertAmountToShares({ ...ewyDraft, pair: legAUsdcPair }, legAUsdcMarket, null, '100'), null);
   assert.throws(() => toPlan({ ...ewyDraft, pair: legAUsdcPair }, legAUsdcMarket, null), /计价币汇率/);
 
-  // 3. 金额 → 股数 / 平仓切换补丁（含单次模式不灌总量、失效不清空、盘口切换错配防误算）
+  // 3. 金额 → 股数 / 平仓切换补丁（含未预览不截断、预览沿用锁定、单次不灌总量、失效不清空、盘口切换错配防误算）
   assert.deepEqual(
-    switchToQuantityPatch(ewyDraft, ewyMarket, null, ewyPlan),
+    switchToQuantityPatch(ewyDraft, ewyMarket, null, null),
     { unit: 'quantity', qty: '307.6', slice: '15.3' },
   );
-  // 单次模式切按股数：slice 应从 sliceAmount 折算，不能误用 plan.slice（总量 307.6）
+  // 未预览且 sliceAmount > amount（超总量封顶场景）：切按股数/切平仓保留独立折算的每批上限，不被较小开仓试算总量截断
+  const smallOpenDraft = { ...ewyDraft, amount: '100', sliceAmount: '5000', timed: true };
+  const smallOpenPlan = toPlan(smallOpenDraft, ewyMarket, null);
+  assert.equal(smallOpenPlan.qty, '15.3');
+  assert.equal(smallOpenPlan.slice, '15.3');
+  assert.deepEqual(
+    switchToQuantityPatch(smallOpenDraft, ewyMarket, null, null),
+    { unit: 'quantity', qty: '15.3', slice: '769.2' },
+  );
+  // 预览锁定时切按股数沿用 preview.plan 快照
+  assert.deepEqual(
+    switchToQuantityPatch(smallOpenDraft, ewyMarket, null, { plan: smallOpenPlan, pricing: { next: '15.3', nextB: '2.2' } }),
+    { unit: 'quantity', qty: '15.3', slice: '15.3' },
+  );
+  // 单次模式切按股数：slice 从 sliceAmount 折算，不误用总量 307.6
   const singleEwyPlan = toPlan({ ...ewyDraft, timed: false }, ewyMarket, null);
   assert.equal(singleEwyPlan.slice, '307.6');
   assert.deepEqual(
-    switchToQuantityPatch({ ...ewyDraft, timed: false }, ewyMarket, null, singleEwyPlan),
+    switchToQuantityPatch({ ...ewyDraft, timed: false }, ewyMarket, null, { plan: singleEwyPlan, pricing: { next: '307.6', nextB: '46.1' } }),
     { unit: 'quantity', qty: '307.6', slice: '15.3' },
   );
-  // sliceAmount 无效导致 plan=null 时，仍折算 qty 并保留原 slice 兜底
+  // sliceAmount 无效时仍折算 qty 并保留原 slice 兜底
   assert.deepEqual(
     switchToQuantityPatch({ ...ewyDraft, sliceAmount: '0', slice: '42' }, ewyMarket, null, null),
     { unit: 'quantity', qty: '307.6', slice: '42' },
   );
-  // 切换组合过渡期盘口错配时不误算
+  // 切换组合过渡期盘口错配（含同所异标切回传统 KORU，如 GATE/BINANCE 仍持 EWY 盘口）不误算且拒绝生成计划
   assert.equal(tryConvertAmountToShares(ewyDraft, market, null, '100'), null);
   assert.deepEqual(
     switchToQuantityPatch({ ...ewyDraft, slice: '42' }, market, null, null),
     { unit: 'quantity', qty: '', slice: '42' },
   );
-  // 开仓 → 只减平仓：同步 slice，不覆写 sliceAmount
-  const closePatch = closeSwitchPatch(
-    {
-      market: ewyMarket,
-      account: null,
-      owned: { GATE: '0', BINANCE: '-20', OKX: '0' },
-      ownedBySymbol: { BINANCE_FUTURE_KORU_USDT: '-20', GATE_FUTURE_EWY_USDT: '3' },
-    },
-    ewyDraft,
-    ewyPreset,
-    ewyPlan,
-  );
-  assert.deepEqual(closePatch, { action: 'close', unit: 'quantity', qty: '20', slice: '15.3' });
+  const sameVenueEwyMarket = {
+    gate: { venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', mark: '130', rule: { step: '0.1' } },
+    short: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_EWY_USDT', mark: '130', rule: { step: '0.1' } },
+  };
+  const partialShortEwyMarket = {
+    gate: { venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', mark: '10', rule: { step: '0.1' } },
+    short: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_EWY_USDT', mark: '130', rule: { step: '0.1' } },
+  };
+  for (const staleLegacyMkt of [sameVenueEwyMarket, partialShortEwyMarket]) {
+    assert.equal(tryConvertAmountToShares(DEFAULT_DRAFT, staleLegacyMkt, null, '100'), null);
+    assert.throws(() => toPlan(DEFAULT_DRAFT, staleLegacyMkt, null), /等待当前组合的盘口/);
+  }
+
+  // 开仓 → 只减平仓 & 持仓面板「填入平仓计划」：同步独立折算 slice，不被小额开仓封顶污染，不覆写 sliceAmount，异空腿不误算
+  const ewyOwnedState = {
+    market: ewyMarket,
+    account: null,
+    owned: { GATE: '0', BINANCE: '-200', OKX: '0' },
+    ownedBySymbol: { BINANCE_FUTURE_KORU_USDT: '-200', GATE_FUTURE_EWY_USDT: '30' },
+  };
+  const closePatch = closeSwitchPatch(ewyOwnedState, smallOpenDraft, ewyPreset);
+  assert.deepEqual(closePatch, { action: 'close', unit: 'quantity', qty: '200', slice: '769.2' });
   assert.equal('sliceAmount' in closePatch, false);
 
-  // 4. estimateAmountDisplay：总量与单批严格分离、缺汇率降级与预览锁定零漂移
+  const legacyOwnedState = {
+    market,
+    account: null,
+    owned: { GATE: '200', BINANCE: '-200', OKX: '0' },
+    ownedBySymbol: {},
+  };
+  const legacySmallOpen = { ...DEFAULT_DRAFT, amount: '100', sliceAmount: '5000', timed: true };
+  // 同空腿 Positions.fillClose：同步 5000 USDT -> 499.5 股（不被 amount=100 截成 9.9，也不留旧默认 1000）
+  assert.deepEqual(
+    closeSwitchPatch(legacyOwnedState, legacySmallOpen, legacyBn, 'BINANCE'),
+    { action: 'close', unit: 'quantity', qty: '200', pair: undefined, short: 'BINANCE', slice: '499.5' },
+  );
+  // 异空腿 Positions.fillClose（当前选 BINANCE 盘口，实际持仓在 OKX）：切正 OKX，不拿 BINANCE 盘口误算 slice
+  const okxOwnedState = {
+    market,
+    account: null,
+    owned: { GATE: '200', BINANCE: '0', OKX: '-200' },
+    ownedBySymbol: {},
+  };
+  const okxClosePatch = closeSwitchPatch(okxOwnedState, legacySmallOpen, legacyBn, 'OKX');
+  assert.deepEqual(okxClosePatch, { action: 'close', unit: 'quantity', qty: '200', pair: undefined, short: 'OKX' });
+  assert.equal('slice' in okxClosePatch, false);
+
+  // 4. estimateAmountDisplay：总量与单批严格分离、legacy 切 BN Maker（stepB > stepA）、通用等股、缺汇率降级与预览锁定零漂移
   const liveView = estimateAmountDisplay({
     draft: ewyDraft,
     pair: ewyPreset,
@@ -1217,6 +1264,58 @@ test('按金额折算分批、切换补丁与总量/单批提示分离（含失�
   assert.equal(liveView.batchLead, '当前每批上限折算主腿');
   assert.equal(liveView.batchQty, '15.3');
   assert.equal(liveView.batchSuffix, '，单批挂单腿 2.2 股 EWY。');
+
+  // 传统 KORU 切 BN Maker（isLegacyPair && !isLegacyExecution）且 stepB > stepA：展示主腿与挂单腿实际股数 nextB
+  const stepDiffMarket = {
+    gate: { venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', mark: '10', rule: { step: '0.01' } },
+    short: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', mark: '10', rule: { step: '0.1' } },
+  };
+  const legacyMakerBDraft = {
+    ...DEFAULT_DRAFT, mode: 'maker', makerLeg: 'B', amount: '100', sliceAmount: '25.5', timed: true,
+  };
+  const legacyMakerBPlan = toPlan(legacyMakerBDraft, stepDiffMarket, null);
+  assert.equal(legacyMakerBPlan.qty, '10');
+  assert.equal(legacyMakerBPlan.slice, '2.55');
+  const legacyMakerBView = estimateAmountDisplay({
+    draft: legacyMakerBDraft,
+    pair: legacyBn,
+    market: stepDiffMarket,
+    account: null,
+    preview: null,
+    plan: legacyMakerBPlan,
+    pricing: { next: '2.55', nextB: '2.5' },
+  });
+  assert.equal(legacyMakerBView.totalLead, '当前总计主腿');
+  assert.equal(legacyMakerBView.totalSuffix, '（挂单腿总计 10 股 KORU，按 1:1 等股）。实际金额随成交价变化。');
+  assert.equal(legacyMakerBView.batchLead, '当前每批上限折算主腿');
+  assert.equal(legacyMakerBView.batchQty, '2.55');
+  assert.equal(legacyMakerBView.batchSuffix, '，单批挂单腿 2.5 股 KORU。');
+
+  // 通用等股组合（!isLegacyPair && ratioMode === 'qty'）+ P3 显式传入与 draft.pair 不同的 pair 契约自洽
+  const customQtyPair = {
+    id: 'custom-ewy-1x',
+    label: 'Gate EWY 多 + BN EWY 空',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_EWY_USDT', side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: 1,
+  };
+  const customQtyPlan = toPlan({ ...DEFAULT_DRAFT, pair: customQtyPair, amount: '2600', sliceAmount: '650', timed: true }, sameVenueEwyMarket, null);
+  assert.equal(customQtyPlan.qty, '20');
+  assert.equal(customQtyPlan.slice, '5');
+  const customQtyView = estimateAmountDisplay({
+    draft: { ...DEFAULT_DRAFT, amount: '2600', sliceAmount: '650', timed: true },
+    pair: customQtyPair,
+    market: sameVenueEwyMarket,
+    account: null,
+    preview: null,
+    plan: customQtyPlan,
+    pricing: { next: '5', nextB: '5' },
+  });
+  assert.equal(customQtyView.totalLead, '当前总计主腿');
+  assert.equal(customQtyView.totalUnit, '股 EWY');
+  assert.equal(customQtyView.totalSuffix, '（对冲腿总计 20 股 EWY，按 1:1 等股）。实际金额随成交价变化。');
+  assert.equal(customQtyView.batchSuffix, '，单批对冲腿 5 股 EWY。');
 
   // legB 为 USDC 且缺汇率时，总计约估严格 fail-closed 回退配比说明
   const usdcView = estimateAmountDisplay({

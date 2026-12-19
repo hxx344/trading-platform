@@ -2209,7 +2209,7 @@ test('CrossEx 委托面板双边选 Maker 与 RPI 智能默认（含 Gate KORU �
 });
 
 test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定与金额股数切换，1280 / 390', { timeout: 30000 }, async t => {
-  const { site, service, books } = await tradingSite(t);
+  const { site, service, books, flags } = await tradingSite(t);
   await service.command('setup', {
     confirm: true, requestId: 'amount-slice-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' },
@@ -2231,6 +2231,14 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   await sliceInput.fill('0.5');
   await ticket.getByText(/每批上限金额过小/).waitFor();
   assert.equal(await ticket.getByRole('button', { name: '预览实盘开仓' }).isDisabled(), true);
+
+  // 传统 KORU 切 BN Maker（!isLegacyExecution）：金额口径切换为主腿 USD 并展示挂单腿股数
+  await sliceInput.fill('5000');
+  await ticket.getByRole('button', { name: /普通 Maker 挂单 \+ 市价 对冲/ }).click();
+  await ticket.getByRole('group', { name: '挂单腿' }).getByRole('button', { name: 'BN KORU 空' }).click();
+  assert.equal(await sliceLabel.locator('.cx-control span').innerText(), 'USD');
+  await ticket.getByText(/当前总计主腿 50000 股 KORU（挂单腿总计 50000 股 KORU，按 1:1 等股）。实际金额随成交价变化。/).waitFor();
+  await ticket.getByText(/当前每批上限折算主腿 500 股 KORU，单批挂单腿 500 股 KORU。/).waitFor();
 
   // 2. 切到 BN KORU 空 + Gate EWY 多 (1:3) + Maker + IOC（挂单腿 Gate EWY 多）
   const ewyBooksSub = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
@@ -2262,9 +2270,45 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   assert.equal(previewBody.plan?.makerLeg, 'B');
   await ticket.getByText(/预览锁定总计主腿 307\.6 股 KORU（挂单腿按 1:3 名义逐批配算）。实际金额随成交价变化。/).waitFor();
   await ticket.getByText(/预览锁定每批上限主腿 15\.3 股 KORU，首批挂单腿 2\.2 股 EWY。/).waitFor();
+
+  // 预览打开期间后台标记价剧烈变动（2 秒例行轮询带回新标记价），页面锁定总量/单批提示保持不变（零漂移）
+  flags.readPair = async pair => {
+    const at = Date.now();
+    const mk = (leg, px) => ({
+      ...quote(leg.venue, at),
+      symbol: leg.symbol,
+      bid: px, ask: px, mark: px,
+      bids: [[px, '100000']], asks: [[px, '100000']],
+      rule: {
+        min: '0.1', step: '0.1', minNotional: '5', tick: '0.01', maxLimit: '100000', maxMarket: '40000',
+        defaultLeverage: '5', supportRpi: leg.venue === 'GATE', supportCross: true,
+        tiers: [{ min: '0', max: '1000000', maintenance: '0.01', deduction: '0', leverage: leg.venue === 'GATE' ? '25' : '20' }],
+      },
+    });
+    return {
+      gate: mk(pair.legA, '25'),
+      short: mk(pair.legB, '60'),
+    };
+  };
+  const mutatedStateResp = await page.waitForResponse(async r => {
+    if (!r.url().includes('/api/crossex/state?') || !r.ok()) return false;
+    const body = await r.json().catch(() => null);
+    return body?.market?.gate?.mark === '25' && body?.market?.short?.mark === '60';
+  });
+  assert.ok(mutatedStateResp.ok());
+  await page.locator('.cx-quotes').getByText('25').first().waitFor();
+  assert.equal(await page.locator('.cx-preview').count(), 1);
+  await ticket.getByText(/预览锁定总计主腿 307\.6 股 KORU（挂单腿按 1:3 名义逐批配算）。实际金额随成交价变化。/).waitFor();
+  await ticket.getByText(/预览锁定每批上限主腿 15\.3 股 KORU，首批挂单腿 2\.2 股 EWY。/).waitFor();
+  flags.readPair = undefined;
+  await page.waitForResponse(async r => {
+    if (!r.url().includes('/api/crossex/state?') || !r.ok()) return false;
+    const body = await r.json().catch(() => null);
+    return body?.market?.gate?.mark === '6.5' && body?.market?.short?.mark === '130';
+  });
   await layout(page, '1280-amount-slice-preview');
 
-  // 3. 返回修改并验证金额 ↔ 股数切换同步以及超总量封顶提示
+  // 3. 返回修改并验证金额 ↔ 股数切换同步（含超总量封顶不截断每批上限）
   await ticket.getByRole('button', { name: '返回修改' }).click();
   await ticket.getByRole('button', { name: '按股数' }).click();
   assert.equal(await ticket.getByLabel('主腿总股数').inputValue(), '307.6');
@@ -2274,8 +2318,44 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   assert.equal(await ticket.getByLabel('主腿参考金额').inputValue(), '2000');
   assert.equal(await sliceInput.inputValue(), '100');
   assert.equal(await sliceLabel.locator('.cx-control span').innerText(), 'USD');
+  await ticket.getByLabel('主腿参考金额').fill('100');
   await sliceInput.fill('5000');
   await ticket.getByText(/已按总量封顶，等效单次/).waitFor();
+  await ticket.getByRole('button', { name: '按股数' }).click();
+  assert.equal(await ticket.getByLabel('主腿总股数').inputValue(), '15.3');
+  assert.equal(await sliceInput.inputValue(), '769.2');
+  await ticket.getByRole('button', { name: '按金额折算' }).click();
+
+  // 4. 持仓面板「填入平仓计划」同步金额模式折算的每批上限，不被小额开仓封顶污染
+  const legacySub = page.waitForResponse(r => r.url().includes('/api/crossex/books?short=BINANCE') && !r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
+  await page.getByRole('button', { name: 'Gate KORU 多 + BN KORU 空 (1:1)' }).click();
+  await legacySub;
+  await ticket.getByRole('button', { name: '双 FOK' }).click();
+  await ticket.getByLabel('每腿参考金额').fill('100');
+  await sliceInput.fill('500');
+  await ticket.getByText(/当前每批上限折算每腿 10 股 KORU（已按总量封顶，等效单次）。/).waitFor();
+  const stateGlob = '**/api/crossex/state?*';
+  await page.route(stateGlob, async route => {
+    const resp = await route.fetch();
+    const json = await resp.json();
+    json.job = null;
+    json.owned = { GATE: '200', BINANCE: '-200', OKX: '0' };
+    if (json.account) json.account.positions = { GATE: '200', BINANCE: '-200', OKX: '0' };
+    await route.fulfill({ response: resp, json });
+  });
+  try {
+    const posStateResp = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
+    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await posStateResp;
+    const fillCloseBtn = page.locator('.cx-positions-panel').getByRole('button', { name: '填入平仓计划' });
+    await fillCloseBtn.waitFor();
+    await fillCloseBtn.click();
+    assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), '200');
+    assert.equal(await sliceInput.inputValue(), '50');
+    assert.equal(await sliceLabel.locator('.cx-control span').innerText(), '股');
+  } finally {
+    await page.unroute(stateGlob);
+  }
 
   await page.setViewportSize(mobile);
   await layout(page, '390-amount-slice');

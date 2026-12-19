@@ -10,10 +10,10 @@ import {
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
   allUnsettledConflicted, availableToClose, availableToCloseForPair, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
-  checkRemainingMargin, computeRemainingMargin, conflictResolveBarrier, costTone, costUnavailableText, credentialsInputError,
+  checkRemainingMargin, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, costTone, costUnavailableText, credentialsInputError,
   formatDecimal, formatFee, formatFeeSummary, historyModeLabel, inferGateAvgPrice, legFundingInfo, leverageBarrier,
   leverageDraft, modeLabel, num, positionMetrics, positionRiskThermometer, residualSummary, resumeHedgeScope,
-  resumeScope, spreadTone, summarizeLegFunding, summary, toClose, VENUE,
+  resumeScope, spreadTone, summarizeLegFunding, summary, VENUE,
   type ConflictSlot, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
 } from './crossex-form.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
@@ -400,11 +400,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
     pairedShort !== null ? Boolean(availableToClose(state, pairedShort)) : Boolean(availableToCloseForPair(state, pair))
   );
   function fillClose() {
-    if (pairedShort) {
-      vm.edit({ ...toClose(state, pairedShort), short: pairedShort });
-    } else {
-      vm.edit({ action: 'close', unit: 'quantity', qty: availableToCloseForPair(state, pair) });
-    }
+    vm.edit(closeSwitchPatch(state, vm.draft, pair, pairedShort));
     document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
   }
   const mismatchNote = !accountResidual ? '请先核对订单与持仓'

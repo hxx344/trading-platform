@@ -75,7 +75,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     setLastBusyOrReview(current => (!busyJob ? false : current || needBusyHistory));
   }, [busyJob, needBusyHistory]);
   const switchingShort = Boolean(state && (isLegacyPair
-    ? state.market.short.venue !== draft.short || (state.market.gate.symbol && state.market.gate.symbol !== 'GATE_FUTURE_KORU_USDT')
+    ? state.market.short.venue !== draft.short ||
+      (state.market.gate.symbol && state.market.gate.symbol !== legacyKoruSymbol('GATE')) ||
+      (state.market.short.symbol && state.market.short.symbol !== legacyKoruSymbol(draft.short))
     : (state.market.gate.symbol !== activePair.legA.symbol || state.market.short.symbol !== activePair.legB.symbol)));
   const loadingHistory = Boolean(!resource.data && fallback && !switchingShort);
   const switching = switchingShort || loadingHistory;

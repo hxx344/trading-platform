@@ -1094,7 +1094,9 @@ function marketMatchesDraft(
   const pair = activePairOfDraft(draft);
   const isLegacy = isLegacyExecution({ pair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
   if (isLegacy) {
-    if (market.short.venue !== draft.short || market.gate.venue !== 'GATE') {
+    if (market.short.venue !== draft.short || market.gate.venue !== 'GATE' ||
+        (market.gate.symbol && market.gate.symbol !== legacyKoruSymbol('GATE')) ||
+        (market.short.symbol && market.short.symbol !== legacyKoruSymbol(draft.short))) {
       return { pair, isLegacy, error: '等待当前组合的盘口' };
     }
     return { pair, isLegacy, error: null };
@@ -1127,12 +1129,12 @@ export function switchToQuantityPatch(
   draft: Draft,
   market: State['market'],
   account: Account | null,
-  plan: Plan | null | undefined,
+  preview?: Preview | null,
 ): Partial<Draft> {
-  const qty = plan?.qty ?? tryConvertAmountToShares(draft, market, account, draft.amount) ?? '';
-  const slice = draft.timed
-    ? (plan?.slice ?? tryConvertAmountToShares(draft, market, account, draft.sliceAmount) ?? draft.slice)
-    : (tryConvertAmountToShares(draft, market, account, draft.sliceAmount) ?? draft.slice);
+  const qty = preview?.plan.qty ?? tryConvertAmountToShares(draft, market, account, draft.amount) ?? '';
+  const slice = (preview && draft.timed ? preview.plan.slice : null)
+    ?? tryConvertAmountToShares(draft, market, account, draft.sliceAmount)
+    ?? draft.slice;
   return { unit: 'quantity', qty, slice };
 }
 
@@ -1140,16 +1142,22 @@ export function closeSwitchPatch(
   state: Pick<State, 'owned' | 'ownedBySymbol' | 'market' | 'account'>,
   draft: Draft,
   pair: PairConfig,
-  plan: Plan | null | undefined,
+  pairedShort?: ShortVenue | null,
 ): Partial<Draft> {
-  const base: Partial<Draft> = isLegacyKoruPair(pair)
-    ? toClose(state, draft.short)
+  const isTargetLegacy = pairedShort ? true : isLegacyKoruPair(pair);
+  const targetShort = pairedShort ?? draft.short;
+  const targetPair = pairedShort ? legacyKoruPair(pairedShort) : pair;
+  const base: Partial<Draft> = isTargetLegacy
+    ? { ...toClose(state, targetShort), ...(pairedShort ? { pair: undefined, short: pairedShort } : {}) }
     : { action: 'close', unit: 'quantity', qty: availableToCloseForPair(state, pair) };
   if (draft.action === 'open' && draft.unit === 'amount') {
-    const convertedSlice = draft.timed
-      ? (plan?.slice ?? tryConvertAmountToShares(draft, state.market, state.account, draft.sliceAmount))
-      : tryConvertAmountToShares(draft, state.market, state.account, draft.sliceAmount);
-    if (convertedSlice) return { ...base, slice: convertedSlice };
+    const sameTarget = samePair(activePairOfDraft(draft), targetPair) && (!pairedShort || draft.short === pairedShort);
+    if (sameTarget) {
+      const convertedSlice = tryConvertAmountToShares(
+        { ...draft, pair: targetPair, short: targetShort }, state.market, state.account, draft.sliceAmount,
+      );
+      if (convertedSlice) return { ...base, slice: convertedSlice };
+    }
   }
   return base;
 }
@@ -1184,15 +1192,17 @@ export function estimateAmountDisplay(input: {
   const locked = Boolean(preview);
   const activePlan = preview?.plan ?? plan ?? null;
   const activePricing = preview?.pricing ?? pricing ?? null;
-  const isLegacyPair = isLegacyKoruPair(pair);
-  const notionalPair = !isLegacyPair && pair.ratioMode === 'notional';
   const effectiveMode = activePlan?.mode ?? draft.mode;
   const maker = isMakerMode(effectiveMode);
   const makerLeg: MakerLeg = maker ? (activePlan ? resolveMakerLeg(activePlan) : draft.makerLeg) : 'A';
+  const effectiveShort = activePlan?.short ?? draft.short;
+  const scopedDraft = { ...draft, pair, short: effectiveShort, mode: effectiveMode, makerLeg };
+  const isLegacyExec = isLegacyExecution({ pair, short: effectiveShort, mode: effectiveMode, makerLeg });
+  const notionalPair = !isLegacyExec && pair.ratioMode === 'notional';
   const legBRole = maker && makerLeg === 'B' ? '挂单腿' : '对冲腿';
   const baseA = baseCoinOf(pair.legA.symbol) ?? 'KORU';
   const baseB = baseCoinOf(pair.legB.symbol) ?? pair.legB.symbol;
-  const legALabel = isLegacyPair ? '每腿' : '主腿';
+  const legALabel = isLegacyExec ? '每腿' : '主腿';
   const totalLead = `${locked ? '预览锁定' : '当前'}总计${legALabel}`;
   const totalQty = activePlan?.qty ?? '—';
   const totalUnit = `股 ${baseA}`;
@@ -1210,18 +1220,18 @@ export function estimateAmountDisplay(input: {
   const nextA = positiveQtyText(activePricing?.next);
   const nextB = positiveQtyText(activePricing?.nextB);
   let totalSuffix = '。实际金额随成交价变化。';
-  if (!isLegacyPair) {
+  if (!isLegacyExec) {
     const ratioLabel = notionalPair ? `按 1:${pair.ratio} 名义` : `按 1:${pair.ratio} 等股`;
     const singleBatchExact = Boolean(nextA && nextB && new Decimal(nextA).eq(activePlan.qty));
     if (singleBatchExact) {
       totalSuffix = locked
         ? `（${legBRole} ${nextB} 股 ${baseB}，${ratioLabel}）。实际金额随成交价变化。`
-        : `（${legBRole}总计${notionalPair ? '约 ' : ''}${nextB} 股 ${baseB}，${ratioLabel}）。实际金额随成交价变化。`;
+        : `（${legBRole}总计${notionalPair ? '约 ' : ' '}${nextB} 股 ${baseB}，${ratioLabel}）。实际金额随成交价变化。`;
     } else if (locked) {
       totalSuffix = `（${legBRole}${ratioLabel}逐批配算）。实际金额随成交价变化。`;
     } else {
       let totalB: string | null = null;
-      const { error } = marketMatchesDraft(draft, market);
+      const { error } = marketMatchesDraft(scopedDraft, market);
       const stepB = market.short.rule?.step;
       if (!error && stepB) {
         try {
@@ -1246,7 +1256,7 @@ export function estimateAmountDisplay(input: {
         }
       }
       totalSuffix = totalB
-        ? `（${legBRole}总计${notionalPair ? '约 ' : ''}${totalB} 股 ${baseB}，${ratioLabel}）。实际金额随成交价变化。`
+        ? `（${legBRole}总计${notionalPair ? '约 ' : ' '}${totalB} 股 ${baseB}，${ratioLabel}）。实际金额随成交价变化。`
         : `（${legBRole}${ratioLabel}自动配算）。实际金额随成交价变化。`;
     }
   }
@@ -1255,14 +1265,14 @@ export function estimateAmountDisplay(input: {
   if (locked) {
     if (new Decimal(activePlan.slice).gte(activePlan.qty)) capNote = '（等效单次）';
   } else {
-    const rawSlice = tryConvertAmountToShares(draft, market, account, draft.sliceAmount);
+    const rawSlice = tryConvertAmountToShares(scopedDraft, market, account, draft.sliceAmount);
     if (rawSlice && new Decimal(rawSlice).gt(activePlan.qty)) capNote = '（已按总量封顶，等效单次）';
     else if (new Decimal(activePlan.slice).gte(activePlan.qty)) capNote = '（等效单次）';
   }
 
   const firstBatchAdjusted = Boolean(nextA && !new Decimal(nextA).eq(activePlan.slice));
   let batchSuffix: string;
-  if (isLegacyPair) {
+  if (isLegacyExec) {
     batchSuffix = firstBatchAdjusted ? `（首批 ${nextA} 股）${capNote}。` : `${capNote}。`;
   } else if (firstBatchAdjusted) {
     batchSuffix = `（首批主腿 ${nextA} 股${nextB ? `，${legBRole} ${nextB} 股 ${baseB}` : ''}）${capNote}。`;

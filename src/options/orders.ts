@@ -120,6 +120,8 @@ export interface FollowHooks extends ReconcileHooks {
   now(): number;
   deadline: number;
   pollMs: number;
+  /** Configured timeout window in milliseconds for user-facing timeout messages; falls back to deadline - started. */
+  timeoutMs?: number;
   /** Throws when a stop was asked for; the order is then cancelled and reconciled. */
   checkStop(): void;
   /** Reserves the price against the task's limits (null: only re-checks them); a throw stops this order. */
@@ -128,10 +130,26 @@ export interface FollowHooks extends ReconcileHooks {
   pause(ms: number): Promise<void>;
 }
 
+const DEADLINE_ERROR = '期权跟价已到截止时间';
+
+function formatFollowDuration(ms: number): string {
+  const safe = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  return safe >= 1_000 ? `${Math.round(safe / 1_000)} 秒` : `${Math.round(safe)} 毫秒`;
+}
+
+function timeoutCancelMessage(spec: Pick<OrderSpec, 'symbol' | 'side' | 'qty'>, outcome: OrderOutcome, durationMs: number): string | undefined {
+  if (!outcome.terminal || outcome.message) return undefined;
+  const bookSide = spec.side === 'Buy' ? '买一' : '卖一';
+  const duration = formatFollowDuration(durationMs);
+  if (outcome.status === 'timeout_cancelled') return `${spec.symbol} 挂${bookSide}跟价超时（${duration}）未成交，已撤单`;
+  if (outcome.status === 'partial') return `${spec.symbol} 挂${bookSide}跟价超时（${duration}）仅成交 ${outcome.filledQty} / ${spec.qty}，剩余已撤单`;
+  return undefined;
+}
+
 function atTransmission(client: OptionsClient, ticker: Row | null, price: string, hooks: FollowHooks | IocHooks, creating = true): () => void {
   return () => {
     hooks.checkStop();
-    if ('deadline' in hooks && hooks.now() >= hooks.deadline) throw new VenueError('not-sent', '期权跟价已到截止时间');
+    if ('deadline' in hooks && hooks.now() >= hooks.deadline) throw new VenueError('not-sent', DEADLINE_ERROR);
     if (ticker) client.publicAt?.(ticker);
     hooks.checkPrice(Number(price));
     if (creating) hooks.transmitted?.();
@@ -142,6 +160,10 @@ export async function followOrder(client: OptionsClient, spec: OrderSpec, hooks:
   let outcome: OrderOutcome = { orderId: '', status: 'unknown', terminal: false, filledQty: '0' };
   // Set before the create is awaited: a lost answer can hide an accepted order.
   let attempted = false, lastPrice: string | null = null;
+  const started = hooks.now();
+  const durationMs = () => hooks.timeoutMs !== undefined && Number.isFinite(hooks.timeoutMs) && hooks.timeoutMs > 0
+    ? hooks.timeoutMs
+    : Math.max(0, hooks.deadline - started);
   try {
     while (hooks.now() < hooks.deadline) {
       hooks.checkStop();
@@ -184,12 +206,23 @@ export async function followOrder(client: OptionsClient, spec: OrderSpec, hooks:
       }
       await hooks.pause(hooks.pollMs);
     }
-    if (attempted && !outcome.terminal) outcome = await reconcileOrder(client, spec, outcome, true, hooks);
-    else if (!attempted) outcome = { ...outcome, status: 'not_submitted', terminal: true, message: '没有可用的盘口价，未下单' };
+    if (attempted && !outcome.terminal) {
+      hooks.checkStop();
+      outcome = await reconcileOrder(client, spec, outcome, true, hooks);
+      const timeoutNote = timeoutCancelMessage(spec, outcome, durationMs());
+      if (timeoutNote) outcome = { ...outcome, message: timeoutNote };
+    } else if (!attempted) {
+      hooks.checkStop();
+      outcome = { ...outcome, status: 'not_submitted', terminal: true, message: '没有可用的盘口价，未下单' };
+    }
   } catch (error) {
     hooks.log(`期权订单 ${spec.link} 执行中断：${describe(error)}`);
     outcome = attempted ? await reconcileOrder(client, spec, outcome, true, hooks) : { ...outcome, status: 'not_submitted', terminal: true };
-    outcome = { ...outcome, message: describe(error) };
+    const deadlineHit = attempted && error instanceof VenueError && error.kind === 'not-sent' && error.message === DEADLINE_ERROR;
+    const timeoutNote = deadlineHit ? timeoutCancelMessage(spec, outcome, durationMs()) : undefined;
+    if (timeoutNote) outcome = { ...outcome, message: timeoutNote };
+    else if (deadlineHit && (!outcome.terminal || outcome.status === 'filled')) { /* keep reconcile message or no error on full fill */ }
+    else outcome = { ...outcome, message: describe(error) };
   }
   hooks.record(outcome);
   return outcome;

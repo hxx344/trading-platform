@@ -401,4 +401,198 @@ test('允许让步：平仓净收入组合支持正数让步与跨零翻号，pe
   const runtimeViolations = await page.evaluate(() => window.__cspViolations ?? []);
   assert.deepEqual([...cspViolations, ...runtimeViolations], [], '零 CSP 违例');
 });
+
+test('平仓对手价立即成交与跟价超时展示：弹窗勾选切换底线与平仓文案、pending 锁定、执行页展示超时已撤单与平仓 IOC', async t => {
+  const { page, risk, engine, fake, writes, openPlan, parts } = await desk(t);
+  const cspViolations = [];
+  page.on('console', msg => { if (/Content Security Policy/i.test(msg.text())) cspViolations.push(msg.text()); });
+  await page.evaluate(() => {
+    window.__cspViolations = [];
+    document.addEventListener('securitypolicyviolation', event => { window.__cspViolations.push(event.violatedDirective); });
+  });
+
+  // Open a real tracked position first so the close button is enabled.
+  await risk.check();
+  await openPlan();
+  const openParts = parts();
+  await openParts.confirm.check();
+  await openParts.submit.click();
+  await page.waitForURL('**/#/options/orders');
+  for (let i = 0; i < 60; i += 1) {
+    const st = engine.state();
+    if (!Object.values(st.tasks).some(item => ['accepted', 'running', 'stopping', 'recovering', 'recovery_needed'].includes(item.status))
+      && Object.keys(st.trackedGroups ?? {}).length > 0) break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  writes.length = 0;
+
+  // 1) Serve a credit-close plan carrying a far-side taker estimate (including one thin leg) to verify dialog behavior.
+  const planNow = Date.parse('2026-11-13T08:15:59Z');
+  const closePlan = {
+    planId: 'd'.repeat(32), operation: 'close', mode: 'ai_custom', closeGroupId: 'c5a21acc030b4d14',
+    createdAt: planNow, expiresAt: planNow + 30_000,
+    legs: [
+      { symbol: 'BTC-25DEC26-42000-P-USDT', side: 'Buy', qty: '0.08', expiry: Date.UTC(2026, 11, 25, 8), strike: 42_000, optionType: 'Put', referencePrice: 285 },
+      { symbol: 'BTC-25DEC26-46000-P-USDT', side: 'Sell', qty: '0.04', expiry: Date.UTC(2026, 11, 25, 8), strike: 46_000, optionType: 'Put', referencePrice: 1145 },
+    ],
+    estimatedGrossUsd: 23, estimatedFeeUsd: 1.68, estimatedNetUsd: 21.32, estimatedMarginUsd: 0,
+    unboundedLoss: false, minNetIncomeUsd: null, maxNetCostUsd: -21.32,
+    taker: {
+      prices: { 'BTC-25DEC26-42000-P-USDT': 290, 'BTC-25DEC26-46000-P-USDT': 1140 },
+      estimatedGrossUsd: 22.4, estimatedFeeUsd: 1.68, estimatedNetUsd: 20.72,
+      minNetIncomeUsd: null, maxNetCostUsd: -20.72, thin: ['BTC-25DEC26-42000-P-USDT'],
+    },
+  };
+  await page.route('**/api/options/plans', async route => {
+    if (route.request().postDataJSON()?.operation !== 'close') return route.continue();
+    await json(route, closePlan);
+  });
+
+  let accepted = false;
+  await page.unroute('**' + WRITE);
+  await page.route('**' + WRITE, async route => {
+    writes.push(route.request().postDataJSON());
+    await route.abort('failed');
+  });
+  await page.route('**' + TRADE_REQUEST_STATUS_PATH + '?*', route => {
+    const q = Object.fromEntries(new URL(route.request().url()).searchParams);
+    return json(route, {
+      ...q, version: 1, state: accepted ? 'accepted' : 'unknown',
+      ...(accepted ? { receipt: { acceptedAt: null, reference: { kind: 'task', id: 'close-taker-0001' } }, result: { state: 'unavailable' } } : {}),
+    });
+  });
+
+  await page.goto(page.url().replace(/#.*$/, '#/options'));
+  const closeButton = page.locator('button.close-button').first();
+  await closeButton.waitFor();
+  await closeButton.click();
+  const closeDialog = page.getByRole('dialog', { name: '核对平仓方案' });
+  await closeDialog.waitFor();
+
+  const takerBox = closeDialog.locator('#planTaker');
+  const allowance = closeDialog.locator('#planAllowance');
+  const floor = closeDialog.locator('#planFloor');
+  const note = closeDialog.locator('#planRisk');
+  const confirm = closeDialog.getByRole('checkbox', { name: /我确认/ });
+  const submit = closeDialog.getByRole('button', { name: '确认并平仓' });
+
+  assert.equal(await takerBox.count(), 1, '平仓弹窗应展示对手价立即成交复选框');
+  assert.equal(await takerBox.isChecked(), false, '默认不勾选对手价');
+  assert.equal(await closeDialog.getByText('预估保证金').count(), 0, '平仓弹窗不展示预估保证金行');
+  await visibleText(floor, /最低净收入 \+21\.32 USD/);
+
+  // Enter allowance & tick confirm, then enable taker -> resets allowance to 0, clears confirm, switches to taker figures & close caveat.
+  await allowance.fill('3');
+  await confirm.check();
+  await takerBox.check();
+  assert.equal(await allowance.inputValue(), '0', '勾选平仓对手价复位让步为 0');
+  assert.equal(await confirm.isChecked(), false, '勾选平仓对手价清空确认勾选');
+  await visibleText(floor, /最低净收入 \+20\.72 USD/);
+  assert.equal(await closeDialog.locator('.plan-leg small').filter({ hasText: /^对手价 / }).count(), 2);
+  const noteText = await note.innerText();
+  assert.match(noteText, /比被动挂单少收 \$0\.6/);
+  assert.match(noteText, /reduceOnly/);
+  assert.match(noteText, /第一档数量不足平仓数量：BTC-25DEC26-42000-P-USDT/);
+  assert.doesNotMatch(noteText, /保证金与最大亏损仍是被动价口径/);
+
+  // 1280px & 390px viewport hygiene on close taker dialog.
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const metrics = await closeDialog.evaluate(el => {
+      const input = el.querySelector('#planAllowance');
+      return {
+        dialogOverflow: el.scrollWidth - el.clientWidth,
+        pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        inputFontSize: input ? getComputedStyle(input).fontSize : '',
+      };
+    });
+    assert.ok(metrics.dialogOverflow <= 1, `${width}px 平仓对手价弹窗不应横向溢出：${metrics.dialogOverflow}`);
+    assert.ok(metrics.pageOverflow <= 1, `${width}px 页面不应横向溢出：${metrics.pageOverflow}`);
+    if (width === 390) assert.equal(metrics.inputFontSize, '16px');
+  }
+  await page.setViewportSize({ width: 1280, height: 844 });
+
+  // Submit with 1 USD allowance -> pending locks #planTaker & #planAllowance, payload has execution='taker' & maxNetCostUsd=-19.72.
+  await allowance.fill('1');
+  await confirm.check();
+  await submit.click();
+  await visibleText(closeDialog.locator('#planError'), /原请求|请求编号|结果未知/);
+  assert.equal(await takerBox.isDisabled(), true, 'pending 态锁定平仓对手价勾选框');
+  assert.equal(await allowance.getAttribute('readonly'), '', 'pending 态锁定让步输入框');
+  assert.equal(writes.length, 1);
+  assert.deepEqual(
+    { execution: writes[0].execution, maxNetCostUsd: writes[0].maxNetCostUsd, hasMin: 'minNetIncomeUsd' in writes[0] },
+    { execution: 'taker', maxNetCostUsd: -19.72, hasMin: false },
+  );
+
+  // 2) Verify orders tab renders both a passive timeout-cancelled close task and a completed taker close task clearly.
+  await page.route('**/api/options/state', async route => {
+    const response = await route.fetch();
+    const state = await response.json();
+    state.tasks = [
+      {
+        id: 'close-timeout-01', type: 'close', status: 'failed', planId: 'p1', requestId: 'r1',
+        acceptedAt: planNow - 281_000, startedAt: planNow - 281_000, finishedAt: planNow,
+        stopRequested: false, stopRequestedAt: null, mode: 'ai_custom',
+        legs: {
+          'BTC-25DEC26-42000-P-USDT': { symbol: 'BTC-25DEC26-42000-P-USDT', side: 'Buy', qty: '0.08', expiry: Date.UTC(2026, 11, 25, 8), strike: 42_000, optionType: 'Put', referencePrice: 285, chainPrice: 285 },
+          'BTC-25DEC26-46000-P-USDT': { symbol: 'BTC-25DEC26-46000-P-USDT', side: 'Sell', qty: '0.04', expiry: Date.UTC(2026, 11, 25, 8), strike: 46_000, optionType: 'Put', referencePrice: 1145, chainPrice: 1145 },
+        },
+        links: ['tpo-close-timeout-0', 'tpo-close-timeout-1'],
+        minNetIncomeUsd: null, maxNetCostUsd: -20.2497, netBlocked: false, riskBlocked: false,
+        openingGroup: 'c5a21acc030b4d14', strategyStatus: null, closedAt: null, closeReason: null,
+        error: 'BTC-25DEC26-42000-P-USDT 挂买一跟价超时（280 秒）未成交，已撤单；买入腿未全部成交，卖出腿未下单（避免留下无保护的卖出）',
+        amounts: { gross: 0, fee: 0, net: 0, currency: null },
+      },
+      {
+        id: 'close-taker-done', type: 'close', status: 'completed', planId: 'p2', requestId: 'r2',
+        acceptedAt: planNow + 1_000, startedAt: planNow + 1_000, finishedAt: planNow + 2_000,
+        stopRequested: false, stopRequestedAt: null, mode: 'ai_custom', execution: 'taker',
+        legs: {
+          'BTC-25DEC26-42000-P-USDT': { symbol: 'BTC-25DEC26-42000-P-USDT', side: 'Buy', qty: '0.08', expiry: Date.UTC(2026, 11, 25, 8), strike: 42_000, optionType: 'Put', referencePrice: 285, chainPrice: 285 },
+        },
+        links: ['tpo-close-taker-0'],
+        minNetIncomeUsd: null, maxNetCostUsd: 24, netBlocked: false, riskBlocked: false,
+        openingGroup: 'c5a21acc030b4d14', strategyStatus: null, closedAt: null, closeReason: null,
+        error: null, amounts: { gross: -23.2, fee: 1.12, net: -24.32, currency: 'USDT' },
+      },
+    ];
+    state.orders = [
+      {
+        link: 'tpo-close-timeout-0', taskId: 'close-timeout-01', symbol: 'BTC-25DEC26-42000-P-USDT', side: 'Buy', qty: '0.08',
+        reduceOnly: true, status: 'timeout_cancelled', terminal: true, filledQty: '0', orderId: 'o-timeout',
+        createdAt: planNow - 281_000, updatedAt: planNow - 1_000, price: '285',
+        message: 'BTC-25DEC26-42000-P-USDT 挂买一跟价超时（280 秒）未成交，已撤单',
+      },
+      {
+        link: 'tpo-close-taker-0', taskId: 'close-taker-done', symbol: 'BTC-25DEC26-42000-P-USDT', side: 'Buy', qty: '0.08',
+        reduceOnly: true, status: 'filled', terminal: true, filledQty: '0.08', orderId: 'o-taker',
+        createdAt: planNow + 1_000, updatedAt: planNow + 2_000, price: '290', kind: 'ioc',
+      },
+    ];
+    await route.fulfill({ response, json: state });
+  });
+
+  accepted = true;
+  await submit.click();
+  await page.waitForURL('**/#/options/orders');
+  const history = page.locator('details.execution-history');
+  const historySummary = history.locator('> summary');
+  await visibleText(historySummary, /最近结束的组合 · 2 笔/);
+  await historySummary.click();
+  const timeoutCard = history.locator('.execution-card').first();
+  const takerCard = history.locator('.execution-card').nth(1);
+  await visibleText(timeoutCard, /BTC-25DEC26-42000-P-USDT 挂买一跟价超时（280 秒）未成交，已撤单/);
+  await timeoutCard.locator('.execution-leg details > summary').first().click();
+  const timeoutPhase = timeoutCard.locator('.order-phase', { hasText: '超时已撤单' });
+  await visibleText(timeoutPhase, /超时已撤单/);
+  assert.equal(await timeoutPhase.getAttribute('data-tone'), 'warning');
+  await visibleText(takerCard.locator('.lock-badge', { hasText: '对手价' }), /对手价/);
+  await takerCard.locator('.execution-leg details > summary').click();
+  await visibleText(takerCard.locator('.order-operation'), /平仓\s*IOC/);
+
+  const runtimeViolations = await page.evaluate(() => window.__cspViolations ?? []);
+  assert.deepEqual([...cspViolations, ...runtimeViolations], [], '零 CSP 违例');
+  void fake;
+});
 });

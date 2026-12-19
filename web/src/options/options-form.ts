@@ -334,9 +334,13 @@ const normalizeZero = (value: number): number => Object.is(value, -0) || value =
  */
 const floorNet4 = (value: number): number => normalizeZero(Math.floor(value * 10_000 + 1e-6) / 10_000);
 
-/** 「对手价立即成交」 is offered for an opening whose plan carries the far-side estimate. */
-export const takerAvailable = (plan: Plan): boolean => plan.operation === 'open' && plan.taker !== undefined;
-export const planLimit = (plan: Plan, taker = false): number | null => plan.operation === 'open' ? (takerAvailable(plan) && taker ? plan.taker!.minNetIncomeUsd : plan.minNetIncomeUsd) : plan.maxNetCostUsd;
+/** 「对手价立即成交」 is offered whenever a manual opening or closing plan carries the far-side estimate. */
+export const takerAvailable = (plan: Plan): boolean => plan.taker !== undefined;
+export const planLimit = (plan: Plan, taker = false): number | null => {
+  const far = takerAvailable(plan) && taker ? plan.taker! : null;
+  if (plan.operation === 'open') return far ? (far.minNetIncomeUsd ?? far.estimatedNetUsd) : plan.minNetIncomeUsd;
+  return far ? (far.maxNetCostUsd ?? normalizeZero(-far.estimatedNetUsd)) : plan.maxNetCostUsd;
+};
 /** The prices and amounts the confirmation shows: the passive estimate, or the far-side one when taker is chosen. */
 export function planFigures(plan: Plan, taker: boolean): { price: (symbol: string, passive: number) => number; grossUsd: number; feeUsd: number; netUsd: number } {
   const far = takerAvailable(plan) && taker ? plan.taker! : null;
@@ -738,6 +742,9 @@ const ORDER_STATE: Record<string, { label: string; tone: string }> = {
 export function orderState(order: OrderRow, task: Pick<Task, 'status'> | undefined): { label: string; tone: string } {
   if (order.terminal) {
     if (order.status === 'timeout_cancelled' && Number(order.filledQty) > 0) return ORDER_STATE.partial!;
+    if (order.status === 'timeout_cancelled' && order.kind !== 'ioc' && order.kind !== 'rfq' && order.message?.includes('跟价超时')) {
+      return { label: '超时已撤单', tone: 'warning' };
+    }
     return ORDER_STATE[order.status] ?? { label: '已结束', tone: 'ended' };
   }
   return task && isActive(task) && task.status !== 'recovery_needed' ? { label: '挂单中', tone: 'working' } : { label: '状态未知 · 待核对', tone: 'warning' };

@@ -76,7 +76,8 @@ export interface FeeContext { index: number; feeRate: number; feeCapPct: number 
 export interface CustomRiskLimits { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean }
 /** The same legs taken at the far side of the book (ask 1 for a buy, bid 1 for a sell, rounded like an IOC). */
 export interface PlanTaker {
-  prices: Record<string, number>; estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number; minNetIncomeUsd: number;
+  prices: Record<string, number>; estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number;
+  minNetIncomeUsd: number | null; maxNetCostUsd: number | null;
   /** Legs whose first level holds less than the leg's quantity: the IOC would fill only in part. */
   thin: string[];
 }
@@ -84,7 +85,7 @@ export interface Plan {
   planId: string; operation: Operation; mode: TaskStrategyMode; createdAt: number; expiresAt: number; legs: PlanLeg[];
   estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number; estimatedMarginUsd: number; unboundedLoss: boolean;
   minNetIncomeUsd: number | null; maxNetCostUsd: number | null;
-  /** A manual opening only: the estimate when every leg is sent once as an IOC at the far side of the book. */
+  /** Manual opening or closing: the estimate when every leg is sent once as an IOC at the far side of the book. */
   taker?: PlanTaker;
   /** M50 opening with the BTC perpetual asked for: what would be sent if the option leg fills in full (hedge.ts). */
   hedge?: PlanHedge;
@@ -497,7 +498,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const size = leg.side === 'Buy' ? row.askSize : row.bidSize;
     return { price: Number(price), thin: !(size >= Number(leg.qty)) };
   }
-  function takerEstimate(legs: readonly PlanLeg[], context: FeeContext): PlanTaker | undefined {
+  function takerEstimate(legs: readonly PlanLeg[], context: FeeContext, operation: Operation): PlanTaker | undefined {
     const prices: Record<string, number> = {}, thin: string[] = [];
     for (const leg of legs) {
       const quote = takerQuote(leg);
@@ -506,7 +507,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       if (quote.thin) thin.push(leg.symbol);
     }
     const { gross, fee, net } = netEstimate(Object.fromEntries(legs.map(leg => [leg.symbol, { ...leg, referencePrice: prices[leg.symbol]!, priceBound: prices[leg.symbol]! }])), context);
-    return { prices, estimatedGrossUsd: gross, estimatedFeeUsd: fee, estimatedNetUsd: net, minNetIncomeUsd: net, thin };
+    return {
+      prices, estimatedGrossUsd: gross, estimatedFeeUsd: fee, estimatedNetUsd: net,
+      minNetIncomeUsd: operation === 'open' ? net : null,
+      maxNetCostUsd: operation === 'close' ? (net === 0 ? 0 : -net) : null,
+      thin,
+    };
   }
 
   function instrumentFingerprint(legs: readonly PlanLeg[]): string {
@@ -1091,13 +1097,13 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const context = feeContext();
       const bounds = Object.fromEntries(legs.map(leg => [leg.symbol, { ...leg, priceBound: leg.referencePrice }]));
       const { gross, fee, net } = netEstimate(bounds, context);
-      const taker = request.operation === 'open' ? takerEstimate(legs, context) : undefined;
+      const taker = takerEstimate(legs, context, request.operation);
       const created = now();
       if (signalDay && signalDay !== m50SignalDay(created)) conflict('signal_changed', 'M50 信号日已变化，请重新核对当天方案。');
       const plan: Plan = {
         planId: newId(), operation: request.operation, mode, createdAt: created, expiresAt: created + PLAN_TTL_MS, legs,
         estimatedGrossUsd: gross, estimatedFeeUsd: fee, estimatedNetUsd: net, estimatedMarginUsd: margin, unboundedLoss: unbounded,
-        minNetIncomeUsd: request.operation === 'open' ? net : null, maxNetCostUsd: request.operation === 'close' ? -net : null,
+        minNetIncomeUsd: request.operation === 'open' ? net : null, maxNetCostUsd: request.operation === 'close' ? (net === 0 ? 0 : -net) : null,
         ...(taker ? { taker } : {}),
         ...(hedge ? { hedge } : {}),
         ...(proposalId ? { proposalId } : {}),
@@ -1123,17 +1129,26 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     for (const leg of Object.values(task.legs)) {
       const quote = takerQuote(leg);
       if (!quote) return conflict('taker_limit', `${leg.symbol} 没有可用的对手价，请重新生成计划`);
-      if (quote.thin) conflict('taker_limit', `${leg.symbol} ${leg.side === 'Buy' ? '卖一' : '买一'}数量不足 ${leg.qty} BTC，对手价 IOC 只能成交一部分，未下单；请减小数量或改用被动挂单`);
+      if (quote.thin) conflict('taker_limit', `${leg.symbol} ${leg.side === 'Buy' ? '卖一' : '买一'}数量不足 ${leg.qty} BTC，对手价 IOC 只能成交一部分，未下单；${task.type === 'close' ? '请改用被动挂单或稍后重试' : '请减小数量或改用被动挂单'}`);
       prices[leg.symbol] = quote.price;
       const bound = proposed[leg.symbol]!;
       bound.priceBound = leg.side === 'Buy' ? Math.max(quote.price, bound.priceBound) : Math.min(quote.price, bound.priceBound);
       bound.feePriceCeiling = Math.max(quote.price, bound.referencePrice);
     }
     const { net } = netEstimate(proposed, task.feeContext);
-    if (net < task.minNetIncomeUsd! - EPSILON) conflict('taker_limit', `按当前对手价估算净收入 ${net.toFixed(4)} USD，低于最低净收入 ${task.minNetIncomeUsd}，未下单；请重新生成计划或调低限制`);
-    let refusal: string | null = null;
-    try { proposedRisk(task, prices); } catch (error) { refusal = describe(error); }
-    if (refusal !== null) conflict('taker_limit', `按当前对手价：${refusal}，未下单`);
+    if (task.type === 'open') {
+      if (net < task.minNetIncomeUsd! - EPSILON) conflict('taker_limit', `按当前对手价估算净收入 ${net.toFixed(4)} USD，低于最低净收入 ${task.minNetIncomeUsd}，未下单；请重新生成计划或调低限制`);
+      let refusal: string | null = null;
+      try { proposedRisk(task, prices); } catch (error) { refusal = describe(error); }
+      if (refusal !== null) conflict('taker_limit', `按当前对手价：${refusal}，未下单`);
+    } else {
+      const cost = net === 0 ? 0 : -net;
+      if (task.maxNetCostUsd === null || !Number.isFinite(task.maxNetCostUsd) || cost > task.maxNetCostUsd + EPSILON) {
+        const currentLabel = net >= 0 ? `净收入 +${net.toFixed(4)} USD` : `净支出 ${cost.toFixed(4)} USD`;
+        const limitLabel = task.maxNetCostUsd !== null && task.maxNetCostUsd < 0 ? `最低净收入 +${(-task.maxNetCostUsd).toFixed(4)} USD` : `最高净支出 ${task.maxNetCostUsd} USD`;
+        conflict('taker_limit', `按当前对手价估算${currentLabel}，差于确认限制（${limitLabel}），未下单；请重新生成计划或放宽允许让步`);
+      }
+    }
   }
 
   const taskResponse = (task: Task) => ({ taskId: task.id, status: task.status, operation: task.type, planId: task.planId });
@@ -1157,7 +1172,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const plan = saved.plan;
       if ((plan.operation === 'open' && request.maxNetCostUsd !== undefined) || (plan.operation === 'close' && request.minNetIncomeUsd !== undefined)) invalid('net_limit_mismatch', '净价限制与计划方向不符');
       const taker = request.execution === 'taker' ? plan.taker : undefined;
-      if (request.execution === 'taker' && (plan.operation !== 'open' || !taker)) invalid('execution', '这个计划不支持对手价立即成交');
+      if (request.execution === 'taker' && !taker) invalid('execution', '这个计划不支持对手价立即成交');
       let risk: Task['risk'] = null;
       let openingBaseline: PmBaseline | null = null;
       let resolvedCloseGroupId: string | null = null;
@@ -1235,7 +1250,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         // Taker: the limit starts from the far-side prices the confirmation showed, not the passive ones.
         netLegs: Object.fromEntries(plan.legs.map(leg => [leg.symbol, taker ? { ...leg, referencePrice: taker.prices[leg.symbol]!, priceBound: taker.prices[leg.symbol]! } : { ...leg, priceBound: leg.referencePrice }])), feeContext: saved.feeContext,
         minNetIncomeUsd: plan.operation === 'open' ? request.minNetIncomeUsd ?? (taker ?? plan).minNetIncomeUsd : null,
-        maxNetCostUsd: plan.operation === 'close' ? request.maxNetCostUsd ?? plan.maxNetCostUsd : null,
+        maxNetCostUsd: plan.operation === 'close' ? request.maxNetCostUsd ?? (taker ?? plan).maxNetCostUsd : null,
         netBlocked: false, reserved: null, risk, riskBlocked: false,
         openingGroup: plan.operation === 'close' ? resolvedCloseGroupId : null, strategyStatus: plan.operation === 'open' ? 'open' : null,
         closedAt: null, closeReason: null, closureEvidence: {}, error: null, notified: [],
@@ -1961,7 +1976,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     catch (error) { delete state.journal[link]; throw error; }
     awaitingFirstSend.add(link);
     return followOrder(client, { symbol: leg.symbol, side: leg.side, qty: leg.qty, link, reduceOnly: task.type === 'close', tick: row.tick }, {
-      now, deadline: created + settings.orderTimeoutMs, pollMs,
+      now, deadline: created + settings.orderTimeoutMs, pollMs, timeoutMs: settings.orderTimeoutMs,
       checkStop: () => checkStop(task),
       checkPrice: price => reservePrice(task, link, leg.symbol, price),
       transmitted: () => transmitted(link), seen: id => orderSeen(link, id),
@@ -1978,11 +1993,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (!row) throw new Error(`合约 ${leg.symbol} 已不在最新行情里`);
     if (state.journal[link]) throw new Error('订单编号已用过，只能核对不能重发');
     const created = now();
-    state.journal[link] = { taskId: task.id, symbol: leg.symbol, side: leg.side, qty: leg.qty, reduceOnly: false, tick: row.tick, status: 'unknown', terminal: false, filledQty: '0', orderId: '', createdAt: created, updatedAt: created, kind: 'ioc' };
+    const reduceOnly = task.type === 'close';
+    state.journal[link] = { taskId: task.id, symbol: leg.symbol, side: leg.side, qty: leg.qty, reduceOnly, tick: row.tick, status: 'unknown', terminal: false, filledQty: '0', orderId: '', createdAt: created, updatedAt: created, kind: 'ioc' };
     try { save(); } // The intent is durable before the order can exist.
     catch (error) { delete state.journal[link]; throw error; }
     awaitingFirstSend.add(link);
-    const outcome = await iocOrder(client, { symbol: leg.symbol, side: leg.side, qty: leg.qty, link, reduceOnly: false, tick: row.tick }, {
+    const outcome = await iocOrder(client, { symbol: leg.symbol, side: leg.side, qty: leg.qty, link, reduceOnly, tick: row.tick }, {
       checkStop: () => checkStop(task),
       checkPrice: price => reservePrice(task, link, leg.symbol, price),
       transmitted: () => transmitted(link), seen: id => orderSeen(link, id),

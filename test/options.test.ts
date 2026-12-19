@@ -740,7 +740,7 @@ test('期权对手价立即成交：计划带对手价估算，确认后每腿�
   } finally { s.dispose(); }
 });
 
-test('期权对手价立即成交：不勾选时任务不带标记、仍按被动价；平仓计划没有对手价估算、带 execution 被拒；执行方式非法被拒', async () => {
+test('期权对手价立即成交：不勾选时任务不带标记、仍按被动价；平仓计划带对手价估算并走 reduceOnly IOC（先买后卖），执行方式非法被拒', async () => {
   const s = setup();
   try {
     const { plan, started } = await open(s);
@@ -750,13 +750,46 @@ test('期权对手价立即成交：不勾选时任务不带标记、仍按被�
     assert.equal(opened.execution, undefined);
     assert.equal(opened.minNetIncomeUsd, plan.minNetIncomeUsd);
     assert.ok(opened.links.every(link => s.engine.state().journal[link]?.kind === undefined));
+
     const closing = await s.engine.createPlan({ operation: 'close' });
-    assert.equal(closing.taker, undefined);
-    const creates = s.fake.creates;
-    await assert.rejects(s.engine.startTask({ planId: closing.planId, requestId: 'req-taker-0002', confirmLive: true, execution: 'taker' }), refused('execution'));
+    const taker = closing.taker!;
+    assert.ok(taker, '平仓计划带对手价估算');
+    assert.deepEqual(taker.prices, Object.fromEntries(closing.legs.map(leg => [leg.symbol, farSide(s, leg)])));
+    assert.equal(taker.minNetIncomeUsd, null);
+    assert.equal(taker.maxNetCostUsd, taker.estimatedNetUsd === 0 ? 0 : -taker.estimatedNetUsd);
+    assert.ok(taker.estimatedNetUsd < closing.estimatedNetUsd, '对手价平仓净额低于被动价估算');
+
+    const beforeCreates = s.fake.creates;
     await assert.rejects(s.engine.startTask({ planId: closing.planId, requestId: 'req-taker-0003', confirmLive: true, execution: 'market' as 'taker' }), refused('execution'));
-    assert.equal(s.fake.creates, creates);
+    await assert.rejects(s.engine.startTask({ planId: closing.planId, requestId: 'req-taker-0003b', confirmLive: true, execution: 'taker', minNetIncomeUsd: 0 }), refused('net_limit_mismatch'));
+    assert.equal(s.fake.creates, beforeCreates);
     assert.equal(Object.keys(s.engine.state().tasks).length, 1);
+
+    const req = { planId: closing.planId, requestId: 'req-taker-close-0001', confirmLive: true, execution: 'taker' as const };
+    const closeStarted = await s.engine.startTask(req);
+    await finished(s, closeStarted.taskId);
+    const closedTask = s.engine.state().tasks[closeStarted.taskId]!;
+    assert.equal(closedTask.status, 'completed', closedTask.error ?? '');
+    assert.equal(closedTask.execution, 'taker');
+    assert.equal(closedTask.minNetIncomeUsd, null);
+    assert.equal(closedTask.maxNetCostUsd, taker.maxNetCostUsd);
+    const closeCreates = s.fake.calls.filter(call => call.path === '/v5/order/create' && String(call.body?.orderLinkId ?? '').startsWith('tpo-close-'));
+    assert.equal(closeCreates.length, closing.legs.length);
+    assert.ok(closeCreates.every(call => call.body?.timeInForce === 'IOC' && call.body?.reduceOnly === true), '平仓对手价每腿必带 IOC 与 reduceOnly: true');
+    assert.ok(closeCreates.every(call => call.body?.price === String(taker.prices[String(call.body?.symbol)])));
+    const closeSides = closeCreates.map(call => call.body?.side);
+    assert.ok(closeSides.lastIndexOf('Buy') < closeSides.indexOf('Sell'), '平仓对手价仍先买后卖');
+    assert.ok(closedTask.links.every(link => {
+      const entry = s.engine.state().journal[link];
+      return entry?.kind === 'ioc' && entry.reduceOnly === true && entry.terminal && entry.status === 'filled';
+    }));
+    assert.deepEqual(s.engine.state().tracked.sizes, {});
+    assert.equal(s.engine.state().tasks[started.taskId]!.strategyStatus, 'closed');
+    // Same requestId is idempotent; dropping execution or altering limit is refused.
+    assert.equal((await s.engine.startTask(req)).taskId, closeStarted.taskId);
+    await assert.rejects(s.engine.startTask({ planId: closing.planId, requestId: 'req-taker-close-0001', confirmLive: true }), refused('request_reused'));
+    await assert.rejects(s.engine.startTask({ ...req, maxNetCostUsd: 999 }), refused('request_reused'));
+    assert.equal(s.fake.creates, beforeCreates + closing.legs.length);
   } finally { s.dispose(); }
 });
 
@@ -882,6 +915,288 @@ test('期权对手价立即成交：IOC 应答丢失且读不到委托时任务�
     assert.equal(s.fake.creates, creates);
     assert.ok([...s.fake.orders.values()].every(order => order.side === 'Buy'));
   } finally { second.close(); s.dispose(); }
+});
+
+test('期权平仓对手价：深度不足与净价超限（含净收入与净支出平仓）受理前零副作用拒绝，平仓不受开仓风险预算误拦', async () => {
+  // 1) Depth insufficient (6 BTC > fake first level 5 BTC) -> 409 taker_limit, close-specific wording.
+  const thin = setup({ maxRiskUsd: 5_000_000, maxMarginUsd: 5_000_000 });
+  try {
+    const openedPlan = await thin.engine.createPlan({ operation: 'open', quantity: '6' });
+    const opened = await thin.engine.startTask({ planId: openedPlan.planId, requestId: 'req-close-thin-open', confirmLive: true });
+    await finished(thin, opened.taskId);
+    const closePlan = await thin.engine.createPlan({ operation: 'close' });
+    assert.deepEqual([...closePlan.taker!.thin].sort(), closePlan.legs.map(leg => leg.symbol).sort());
+    const creates = thin.fake.creates;
+    await assert.rejects(
+      thin.engine.startTask({ planId: closePlan.planId, requestId: 'req-close-thin-0001', confirmLive: true, execution: 'taker', maxNetCostUsd: 50_000 }),
+      (error: unknown) => error instanceof ContractError && error.code === 'taker_limit' && /数量不足/.test(error.message) && !/请减小数量/.test(error.message),
+    );
+    assert.equal(thin.fake.creates, creates);
+    assert.equal(Object.keys(thin.engine.state().tasks).length, 1);
+  } finally { thin.dispose(); }
+
+  // 2) Net-cost close + net-credit close preflight refusal and recovery with wider allowance; tight risk budget does not block close (L084).
+  const s = setup();
+  const tightStore = openOptionsStore(join(s.dir, 'tight.sqlite'));
+  try {
+    // Open a debit call spread so closing it yields net credit (maxNetCostUsd < 0).
+    const put96 = symbolOf(96_000, 'P'), put98 = symbolOf(98_000, 'P');
+    const openPlan = await s.engine.createPlan({
+      operation: 'open', mode: 'ai_custom', proposalId: 'c1d2e3f4a5b60708',
+      customLegs: [{ symbol: put98, side: 'Buy', qty: '1' }, { symbol: put96, side: 'Sell', qty: '1' }],
+      customLimits: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, allowNakedShort: false },
+    });
+    const openStarted = await s.engine.startTask({ planId: openPlan.planId, requestId: 'req-close-credit-open', confirmLive: true });
+    await finished(s, openStarted.taskId);
+
+    const creditClose = await s.engine.createPlan({ operation: 'close', groupId: openStarted.taskId });
+    assert.ok(creditClose.taker!.estimatedNetUsd > 0 && creditClose.taker!.maxNetCostUsd! < 0, '价差平仓应为净收入');
+    const createsBefore = s.fake.creates;
+    // Passive limit is tighter than taker estimate -> rejected before admission.
+    await assert.rejects(
+      s.engine.startTask({ planId: creditClose.planId, requestId: 'req-close-credit-0001', confirmLive: true, execution: 'taker', maxNetCostUsd: creditClose.maxNetCostUsd! }),
+      (error: unknown) => error instanceof ContractError && error.code === 'taker_limit' && /最低净收入/.test(error.message),
+    );
+    // Book worsens into net cost -> default taker limit rejected with net-cost wording, zero side effects.
+    s.fake.shifts.set(put96, 150);
+    s.fake.shifts.set(put98, -150);
+    await assert.rejects(
+      s.engine.startTask({ planId: creditClose.planId, requestId: 'req-close-credit-0002', confirmLive: true, execution: 'taker' }),
+      (error: unknown) => error instanceof ContractError && error.code === 'taker_limit' && /差于确认限制/.test(error.message),
+    );
+    assert.equal(s.fake.creates, createsBefore);
+    assert.equal(Object.keys(s.engine.state().tasks).length, 1);
+
+    // Reload with tight maxRiskUsd/maxMarginUsd (1 USD): close taker must still skip proposedRisk (L084) and succeed with wider maxNetCostUsd.
+    tightStore.save(structuredClone(s.store.load()));
+    const tightEngine = createOptionsEngine({
+      client: createOptionsClient({ credentials: CREDENTIALS, fetchImpl: s.fake.fetch }),
+      market: s.market, store: tightStore, uid: UID, now: s.now, notify: () => undefined, log: () => undefined,
+      sleep: () => new Promise(resolve => setTimeout(resolve, 2)), pollMs: 20, sampleMs: 40,
+      settings: { maxRiskUsd: 1, maxMarginUsd: 1, legQty: '1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+    });
+    const debitClose = await tightEngine.createPlan({ operation: 'close', groupId: openStarted.taskId });
+    assert.ok(debitClose.taker!.estimatedNetUsd < 0 && debitClose.taker!.maxNetCostUsd! > 0, '盘口恶化后平仓转为净支出');
+    await assert.rejects(
+      tightEngine.startTask({ planId: debitClose.planId, requestId: 'req-close-debit-0001', confirmLive: true, execution: 'taker', maxNetCostUsd: debitClose.taker!.maxNetCostUsd! - 10 }),
+      (error: unknown) => error instanceof ContractError && error.code === 'taker_limit' && /最高净支出/.test(error.message),
+    );
+    const closeStarted = await tightEngine.startTask({ planId: debitClose.planId, requestId: 'req-close-debit-0002', confirmLive: true, execution: 'taker' });
+    await until(() => TERMINAL.includes(tightEngine.state().tasks[closeStarted.taskId]!.status));
+    const task = tightEngine.state().tasks[closeStarted.taskId]!;
+    assert.equal(task.status, 'completed', task.error ?? '');
+    assert.deepEqual(tightEngine.state().tracked.sizes, {});
+  } finally { tightStore.close(); s.dispose(); }
+});
+
+test('期权平仓对手价：部分成交与零成交不发卖腿，盘口变差拦卖腿，应答丢失重启只核对不重发并按 reduceOnly 扣减原组', async () => {
+  // 1) Partial fill on buy-back leg: sells do not go out, only filled half is deducted from tracked group.
+  const partial = setup();
+  try {
+    const opened = await open(partial);
+    await finished(partial, opened.started.taskId);
+    const openCreates = partial.fake.creates;
+    partial.fake.iocMode = 'partial';
+    const plan = await partial.engine.createPlan({ operation: 'close' });
+    const buys = plan.legs.filter(leg => leg.side === 'Buy');
+    const started = await partial.engine.startTask({ planId: plan.planId, requestId: 'req-close-ioc-partial', confirmLive: true, execution: 'taker' });
+    await finished(partial, started.taskId);
+    const task = partial.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'partial');
+    assert.match(task.error ?? '', /对手价 IOC 只成交 0\.5 \/ 1，其余已撤销、不补单/);
+    assert.match(task.error ?? '', /买入腿未全部成交，卖出腿未下单/);
+    assert.equal(partial.fake.creates - openCreates, buys.length);
+    for (const leg of buys) assert.equal(partial.engine.state().trackedGroups[opened.started.taskId]?.[`${leg.symbol}|Sell`], '0.5');
+    for (const leg of plan.legs.filter(item => item.side === 'Sell')) assert.equal(partial.engine.state().trackedGroups[opened.started.taskId]?.[`${leg.symbol}|Buy`], '1');
+  } finally { partial.dispose(); }
+
+  // 2) Zero fill on buy-back leg: task fails, sells do not go out, tracked group stays intact.
+  const none = setup();
+  try {
+    const opened = await open(none);
+    await finished(none, opened.started.taskId);
+    const beforeTracked = structuredClone(none.engine.state().tracked.sizes);
+    none.fake.iocMode = 'rest';
+    const plan = await none.engine.createPlan({ operation: 'close' });
+    const started = await none.engine.startTask({ planId: plan.planId, requestId: 'req-close-ioc-none', confirmLive: true, execution: 'taker' });
+    await finished(none, started.taskId);
+    const task = none.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'failed');
+    assert.match(task.error ?? '', /对手价 IOC 只成交 0 \/ 1/);
+    assert.deepEqual(none.engine.state().tracked.sizes, beforeTracked);
+  } finally { none.dispose(); }
+
+  // 3) Book worsens after admission: buy-back fills, worsened sell wing is blocked by reserveNet.
+  const moved = setup();
+  try {
+    const opened = await open(moved);
+    await finished(moved, opened.started.taskId);
+    const plan = await moved.engine.createPlan({ operation: 'close' });
+    const sell = plan.legs.find(leg => leg.side === 'Sell')!;
+    moved.hooks.reply = (url, init) => {
+      if (init.method === 'POST' && url.pathname === '/v5/order/create') moved.fake.shifts.set(sell.symbol, -60);
+      return undefined;
+    };
+    const started = await moved.engine.startTask({ planId: plan.planId, requestId: 'req-close-ioc-moved', confirmLive: true, execution: 'taker' });
+    await finished(moved, started.taskId);
+    const task = moved.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'partial');
+    assert.equal(task.netBlocked, true);
+    assert.match(task.error ?? '', /净价限制/);
+    const closeOrders = [...moved.fake.orders.values()].filter(order => order.link.startsWith('tpo-close-'));
+    assert.ok(closeOrders.every(order => order.reduceOnly && order.symbol !== sell.symbol));
+  } finally { moved.dispose(); }
+
+  // 4) Lost IOC reply on close -> recovery_needed, sells not sent; after restart reconcileOnce deducts tracked group without resending.
+  const lost = setup();
+  const second = openOptionsStore(join(lost.dir, 'close-lost.sqlite'));
+  try {
+    const opened = await open(lost);
+    await finished(lost, opened.started.taskId);
+    const openCreates = lost.fake.creates;
+    lost.fake.iocMode = 'lost';
+    lost.fake.failExecutions = true;
+    const plan = await lost.engine.createPlan({ operation: 'close' });
+    const buys = plan.legs.filter(leg => leg.side === 'Buy');
+    const started = await lost.engine.startTask({ planId: plan.planId, requestId: 'req-close-ioc-lost', confirmLive: true, execution: 'taker' });
+    await finished(lost, started.taskId);
+    const task = lost.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'recovery_needed');
+    const createsAfterBuy = lost.fake.creates;
+    assert.equal(createsAfterBuy - openCreates, buys.length);
+    const buyLinks = task.links.filter(link => lost.engine.state().journal[link]);
+    assert.equal(buyLinks.length, buys.length);
+    for (const link of buyLinks) {
+      const entry = lost.engine.state().journal[link]!;
+      assert.deepEqual([entry.kind, entry.reduceOnly, entry.terminal], ['ioc', true, false]);
+    }
+    second.save(structuredClone(lost.store.load()));
+    lost.fake.failExecutions = false;
+    const restarted = lost.make(second);
+    await restarted.reconcileOnce();
+    assert.equal(restarted.state().tasks[started.taskId]!.status, 'recovery_needed');
+    assert.equal(lost.fake.creates, createsAfterBuy);
+    for (const order of lost.fake.orders.values()) order.visible = true;
+    await restarted.reconcileOnce();
+    assert.equal(restarted.state().tasks[started.taskId]!.status, 'partial');
+    assert.equal(lost.fake.creates, createsAfterBuy, '重启对账不重发委托');
+    for (const leg of buys) assert.equal(restarted.state().trackedGroups[opened.started.taskId]?.[`${leg.symbol}|Sell`], undefined, '已买回空头腿从跟踪组扣清');
+    for (const leg of plan.legs.filter(item => item.side === 'Sell')) assert.equal(restarted.state().trackedGroups[opened.started.taskId]?.[`${leg.symbol}|Buy`], '1', '未下卖腿仍保留在跟踪组');
+  } finally { second.close(); lost.dispose(); }
+});
+
+test('期权被动跟价超时：零成交与部分成交写入明确超时说明并透出至任务与告警，非超时撤单/停止/外部撤单/恰好成交/未知不串味', async () => {
+  // 1) Close buy leg times out unfilled (0 filled) -> explicit bid-1 timeout reason in journal, task.error and Feishu note.
+  const closeTimeout = setup({ orderTimeoutMs: 250 });
+  try {
+    const opened = await open(closeTimeout);
+    await finished(closeTimeout, opened.started.taskId);
+    closeTimeout.fake.fillMode = 'rest';
+    const plan = await closeTimeout.engine.createPlan({ operation: 'close' });
+    const started = await closeTimeout.engine.startTask({ planId: plan.planId, requestId: 'req-timeout-close-0', confirmLive: true });
+    await finished(closeTimeout, started.taskId);
+    const task = closeTimeout.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'failed');
+    assert.match(task.error ?? '', /挂买一跟价超时（250 毫秒）未成交，已撤单/);
+    assert.match(task.error ?? '', /买入腿未全部成交，卖出腿未下单/);
+    assert.ok(closeTimeout.notes.some(note => note.includes(task.id) && note.includes('挂买一跟价超时（250 毫秒）未成交，已撤单')));
+    const buyEntries = Object.values(closeTimeout.engine.state().journal).filter(entry => entry.taskId === task.id);
+    assert.ok(buyEntries.length > 0 && buyEntries.every(entry => entry.status === 'timeout_cancelled' && /挂买一跟价超时（250 毫秒）未成交，已撤单/.test(entry.message ?? '')));
+  } finally { closeTimeout.dispose(); }
+
+  // 2) Sell leg times out partially filled -> ask-1 partial timeout reason in journal and task.error.
+  const partialTimeout = setup({ orderTimeoutMs: 250 });
+  try {
+    const sellCall = symbolOf(102_000, 'C');
+    partialTimeout.fake.modes.set(sellCall, 'partial');
+    const { started } = await open(partialTimeout);
+    await finished(partialTimeout, started.taskId);
+    const task = partialTimeout.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'partial');
+    assert.match(task.error ?? '', new RegExp(`${sellCall} 挂卖一跟价超时（250 毫秒）仅成交 0\\.5 / 1，剩余已撤单`));
+    const entry = Object.values(partialTimeout.engine.state().journal).find(item => item.taskId === task.id && item.symbol === sellCall)!;
+    assert.equal(entry.status, 'partial');
+    assert.match(entry.message ?? '', /挂卖一跟价超时（250 毫秒）仅成交 0\.5 \/ 1，剩余已撤单/);
+  } finally { partialTimeout.dispose(); }
+
+  // 3) Manual stop must NOT be labelled as follow timeout.
+  const stopped = setup({ fill: 'rest', orderTimeoutMs: 30_000 });
+  try {
+    const { started } = await open(stopped);
+    await until(() => stopped.fake.orders.size === 2);
+    stopped.engine.stopTask(started.taskId);
+    await finished(stopped, started.taskId);
+    const task = stopped.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'stopped');
+    assert.doesNotMatch(task.error ?? '', /跟价超时/);
+    for (const entry of Object.values(stopped.engine.state().journal)) assert.doesNotMatch(entry.message ?? '', /跟价超时/);
+  } finally { stopped.dispose(); }
+
+  // 4) Net-limit breach must NOT be labelled as follow timeout.
+  const netBlocked = setup({ fill: 'rest', orderTimeoutMs: 30_000 });
+  try {
+    const plan = await netBlocked.engine.createPlan({ operation: 'open' });
+    const started = await netBlocked.engine.startTask({ planId: plan.planId, requestId: 'req-timeout-netblock', confirmLive: true, minNetIncomeUsd: plan.estimatedNetUsd + 1 });
+    await finished(netBlocked, started.taskId);
+    const task = netBlocked.engine.state().tasks[started.taskId]!;
+    assert.equal(task.netBlocked, true);
+    assert.doesNotMatch(task.error ?? '', /跟价超时/);
+    for (const entry of Object.values(netBlocked.engine.state().journal)) assert.doesNotMatch(entry.message ?? '', /跟价超时/);
+  } finally { netBlocked.dispose(); }
+
+  // 5) Externally cancelled on exchange during polling -> no timeout message.
+  const external = setup({ fill: 'rest', orderTimeoutMs: 30_000 });
+  try {
+    const { started } = await open(external);
+    await until(() => external.fake.orders.size === 2);
+    for (const order of external.fake.orders.values()) order.status = 'Cancelled';
+    await finished(external, started.taskId);
+    const task = external.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'failed');
+    assert.doesNotMatch(task.error ?? '', /跟价超时/);
+    for (const entry of Object.values(external.engine.state().journal)) {
+      assert.equal(entry.status, 'timeout_cancelled');
+      assert.equal(entry.message, undefined);
+    }
+  } finally { external.dispose(); }
+
+  // 6) Filled right as deadline cancel hits -> stays filled with no timeout message.
+  const filledAtCancel = setup({ fill: 'rest', orderTimeoutMs: 120 });
+  try {
+    filledAtCancel.hooks.reply = (url, init) => {
+      if (init.method === 'POST' && url.pathname === '/v5/order/cancel') {
+        const body = JSON.parse(String(init.body)) as { orderLinkId: string };
+        const order = filledAtCancel.fake.orders.get(body.orderLinkId);
+        if (order && order.status === 'New') filledAtCancel.fake.fillRemaining(order);
+        return ok({ orderId: order?.orderId ?? '', orderLinkId: body.orderLinkId });
+      }
+      return undefined;
+    };
+    const { started } = await open(filledAtCancel);
+    await finished(filledAtCancel, started.taskId);
+    const task = filledAtCancel.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'completed', task.error ?? '');
+    assert.equal(task.error, null);
+    for (const entry of Object.values(filledAtCancel.engine.state().journal)) {
+      assert.equal(entry.status, 'filled');
+      assert.equal(entry.message, undefined);
+    }
+  } finally { filledAtCancel.dispose(); }
+
+  // 7) Unknown after timeout reconcile -> keeps unknown message, not timeout message.
+  const unknown = setup({ fill: 'invisible', orderTimeoutMs: 120 });
+  try {
+    const { started } = await open(unknown);
+    await finished(unknown, started.taskId);
+    const task = unknown.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'recovery_needed');
+    assert.doesNotMatch(task.error ?? '', /跟价超时/);
+    for (const entry of Object.values(unknown.engine.state().journal)) {
+      assert.equal(entry.terminal, false);
+      assert.match(entry.message ?? '', /订单状态未知/);
+      assert.doesNotMatch(entry.message ?? '', /跟价超时/);
+    }
+  } finally { unknown.dispose(); }
 });
 
 /** Friday 2026-11-13 21:00 UTC (the default opening time), plus offsetMs. */

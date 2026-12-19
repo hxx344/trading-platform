@@ -452,3 +452,40 @@ test('结束回调抛错与服务停止时 AI 库已关闭：提案等重启补�
     w.dispose();
   }
 });
+
+test('平仓提案对手价 IOC：零成交失败后恢复可执行，部分成交不恢复', async () => {
+  const w = createWorld();
+  let p = boot(w);
+  try {
+    const opening = await p.propose('open');
+    const opened = await p.execute(opening.id);
+    await p.settled(opened);
+    assert.equal(p.task(opened).status, 'completed');
+
+    const { id } = await p.propose('close');
+    assert.equal(p.proposal(id).output.action, 'close');
+
+    // 1) Taker close IOC zero fill -> failed -> proposal reopens to active.
+    w.fake.iocMode = 'rest';
+    await p.market.refresh();
+    const firstPlan = await p.views.plan({ operation: 'close' }) as { planId: string; taker?: { maxNetCostUsd: number } };
+    assert.ok(firstPlan.taker);
+    const failedClose = (await p.views.start({ planId: firstPlan.planId, requestId: w.requestId('close-taker-0'), confirmLive: true, execution: 'taker' }, OWNER) as { taskId: string }).taskId;
+    await p.settled(failedClose);
+    assert.equal(p.task(failedClose).status, 'failed');
+    assert.deepEqual(statusOf(p, id), { status: 'active', taskId: null }, '对手价平仓零成交失败后应恢复平仓提案');
+
+    // 2) Taker close IOC partial fill -> partial -> proposal stays executed.
+    w.fake.iocMode = 'partial';
+    await p.market.refresh();
+    const secondPlan = await p.views.plan({ operation: 'close' }) as { planId: string; taker?: { maxNetCostUsd: number } };
+    assert.ok(secondPlan.taker);
+    const partialClose = (await p.views.start({ planId: secondPlan.planId, requestId: w.requestId('close-taker-half'), confirmLive: true, execution: 'taker' }, OWNER) as { taskId: string }).taskId;
+    await p.settled(partialClose);
+    assert.equal(p.task(partialClose).status, 'partial');
+    assert.deepEqual(statusOf(p, id), { status: 'executed', taskId: partialClose }, '对手价平仓部分成交后不得恢复提案');
+  } finally {
+    await p.close();
+    w.dispose();
+  }
+});

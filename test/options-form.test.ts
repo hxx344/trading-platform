@@ -278,12 +278,11 @@ test('期权页面表单：startBody 输出直连真实 createOptionsEngine / re
   assert.equal(crossCloseTask.status, 'completed');
 });
 
-test('期权页面表单：对手价立即成交只对带对手价估算的开仓计划可选，勾选后请求体带 execution、数字与默认底线换成对手价估算', async () => {
-  const far = { prices: { A: 110, B: 40 }, estimatedGrossUsd: 70, estimatedFeeUsd: 3, estimatedNetUsd: 67, minNetIncomeUsd: 66.99996, thin: ['B'] };
-  const plan: Plan = { ...PLAN, taker: far };
+test('期权页面表单：开仓与平仓带对手价估算时均可勾选对手价，数字、允许让步与请求体切换为对手价口径并兼容真实引擎', async t => {
+  const farOpen = { prices: { A: 110, B: 40 }, estimatedGrossUsd: 70, estimatedFeeUsd: 3, estimatedNetUsd: 67, minNetIncomeUsd: 66.99996, maxNetCostUsd: null, thin: ['B'] };
+  const plan: Plan = { ...PLAN, taker: farOpen };
   assert.equal(takerAvailable(PLAN), false);
   assert.equal(takerAvailable(plan), true);
-  assert.equal(takerAvailable({ ...plan, operation: 'close', minNetIncomeUsd: null, maxNetCostUsd: 40 }), false);
   assert.equal(planLimit(plan), 98);
   assert.equal(planLimit(plan, true), 66.99996);
   assert.equal(planLimit(PLAN, true), 98);
@@ -292,6 +291,34 @@ test('期权页面表单：对手价立即成交只对带对手价估算的开�
   assert.deepEqual([passive.price('A', 120), passive.grossUsd, passive.feeUsd, passive.netUsd], [120, 100, 2, 98]);
   assert.deepEqual([taker.price('A', 120), taker.price('C', 9), taker.grossUsd, taker.feeUsd, taker.netUsd], [110, 9, 70, 3, 67]);
   assert.deepEqual(planFigures(PLAN, true).netUsd, 98);
+
+  // Closing plan with taker estimate (credit close & debit close & legacy fallback without maxNetCostUsd).
+  const farCloseCredit = { prices: { A: 290, B: 1140 }, estimatedGrossUsd: 22.4, estimatedFeeUsd: 1.68, estimatedNetUsd: 20.72, minNetIncomeUsd: null, maxNetCostUsd: -20.72, thin: [] };
+  const closeCreditPlan: Plan = {
+    ...PLAN, operation: 'close', estimatedGrossUsd: 25, estimatedFeeUsd: 1.68, estimatedNetUsd: 23.32,
+    minNetIncomeUsd: null, maxNetCostUsd: -23.32, taker: farCloseCredit,
+  };
+  assert.equal(takerAvailable({ ...closeCreditPlan, taker: undefined }), false);
+  assert.equal(takerAvailable(closeCreditPlan), true);
+  assert.equal(planLimit(closeCreditPlan, false), -23.32);
+  assert.equal(planLimit(closeCreditPlan, true), -20.72);
+  assert.equal(planBaseNet(closeCreditPlan, true), 20.72);
+  assert.equal(planLimit({ ...closeCreditPlan, taker: { ...farCloseCredit, maxNetCostUsd: undefined } }, true), -20.72, '缺 maxNetCostUsd 时按 -estimatedNetUsd 兜底');
+
+  const closeTakerZero = startBody(closeCreditPlan, 'req-close-taker-0', '0', 'usd', true);
+  assert.ok('body' in closeTakerZero);
+  assert.deepEqual(closeTakerZero.body, { planId: closeCreditPlan.planId, requestId: 'req-close-taker-0', confirmLive: true, execution: 'taker', maxNetCostUsd: -20.72 });
+  const closeTakerPct = startBody(closeCreditPlan, 'req-close-taker-pct', '5', 'pct', true);
+  assert.ok('body' in closeTakerPct && closeTakerPct.body.execution === 'taker' && closeTakerPct.body.maxNetCostUsd === -19.684);
+  const closeTakerCross = startBody(closeCreditPlan, 'req-close-taker-cross', '25', 'usd', true);
+  assert.ok('body' in closeTakerCross && closeTakerCross.body.execution === 'taker' && closeTakerCross.body.maxNetCostUsd === 4.28);
+  const closePassive = startBody(closeCreditPlan, 'req-close-passive', '0', 'usd', false);
+  assert.ok('body' in closePassive && !('execution' in closePassive.body) && closePassive.body.maxNetCostUsd === -23.32);
+
+  // Zero-net taker close disables % allowance cleanly.
+  const zeroCloseTaker: Plan = { ...closeCreditPlan, taker: { ...farCloseCredit, estimatedNetUsd: 0, maxNetCostUsd: 0 } };
+  assert.equal(planPctAvailable(zeroCloseTaker, true), false);
+  assert.equal(resolvePlanAllowance(zeroCloseTaker, '1', 'pct', true).ok, false);
 
   const { calls, views } = captured();
   const chosen = startBody(plan, 'req-0000-0011', '0', 'usd', true);
@@ -314,6 +341,38 @@ test('期权页面表单：对手价立即成交只对带对手价估算的开�
   ]);
   await assert.rejects(async () => views.start({ planId: plan.planId, requestId: 'req-0000-0014', confirmLive: true, execution: 'market' }));
   await assert.rejects(async () => views.start({ planId: plan.planId, requestId: 'req-0000-0015', confirmLive: true, execution: true }));
+
+  // Live contract test: startBody close+taker output directly drives real createOptionsEngine takerPreflight & reserveNet.
+  const startedAt = Date.now();
+  const now = () => FRIDAY + (Date.now() - startedAt);
+  const fake = new FakeOptions(now);
+  const client = createOptionsClient({ credentials: { apiKey: 'form-taker-k', apiSecret: 'form-taker-s' }, fetchImpl: fake.fetch });
+  const market = createOptionMarket(client, { now });
+  const dir = mkdtempSync(join(tmpdir(), 'options-form-close-taker-'));
+  const store = openOptionsStore(join(dir, 'options.sqlite'));
+  const engine = createOptionsEngine({
+    client, market, store, uid: UID, now, notify: () => undefined, log: () => undefined,
+    sleep: () => new Promise(resolve => setTimeout(resolve, 2)), pollMs: 10, sampleMs: 20,
+    settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const liveViews = optionsViews(engine);
+  const openPlan = await engine.createPlan({ operation: 'open' });
+  const openBuilt = startBody(openPlan, 'req-e2e-close-taker-open', '0', 'usd');
+  assert.ok('body' in openBuilt);
+  const openTask = await liveViews.start(openBuilt.body) as { taskId: string };
+  for (let i = 0; i < 200 && !['completed', 'partial', 'stopped', 'failed'].includes(engine.state().tasks[openTask.taskId]!.status); i++) await new Promise(r => setTimeout(r, 10));
+  assert.equal(engine.state().tasks[openTask.taskId]!.status, 'completed');
+
+  const closePlan = await engine.createPlan({ operation: 'close' });
+  assert.ok(closePlan.taker);
+  const closeBuilt = startBody(closePlan, 'req-e2e-close-taker-go', '0', 'usd', true);
+  assert.ok('body' in closeBuilt && closeBuilt.body.execution === 'taker' && typeof closeBuilt.body.maxNetCostUsd === 'number');
+  const closeAccepted = await liveViews.start(closeBuilt.body) as { taskId: string };
+  for (let i = 0; i < 200 && !['completed', 'partial', 'stopped', 'failed'].includes(engine.state().tasks[closeAccepted.taskId]!.status); i++) await new Promise(r => setTimeout(r, 10));
+  const finishedClose = engine.state().tasks[closeAccepted.taskId]!;
+  assert.deepEqual([finishedClose.status, finishedClose.execution, finishedClose.netBlocked], ['completed', 'taker', false], finishedClose.error ?? '');
+  assert.ok(fake.calls.filter(c => c.path === '/v5/order/create' && String(c.body?.orderLinkId ?? '').startsWith('tpo-close-')).every(c => c.body?.timeInForce === 'IOC' && c.body?.reduceOnly === true));
 });
 
 test('期权页面表单：只有服务端对启动本身的拒绝才换请求编号；无应答、401/403 与 5xx 保留编号', () => {
@@ -473,6 +532,11 @@ test('期权页面：组合进度按委托成交数量，金额只在各腿成�
   assert.equal(orderState(orders[1]!, ended).label, '状态未知 · 待核对');
   assert.equal(orderState(order('A', '0.3', true, 'timeout_cancelled'), ended).label, '部分成交 · 已结束');
   assert.equal(orderState(order('A', '0', true, 'timeout_cancelled'), ended).label, '已撤单');
+  assert.deepEqual(orderState({ ...order('A', '0', true, 'timeout_cancelled'), message: 'A 挂买一跟价超时（280 秒）未成交，已撤单' }, ended), { label: '超时已撤单', tone: 'warning' });
+  assert.deepEqual(orderState({ ...order('A', '0.3', true, 'timeout_cancelled'), message: 'A 挂买一跟价超时（280 秒）仅成交 0.3 / 1，剩余已撤单' }, ended), { label: '部分成交 · 已结束', tone: 'warning' });
+  assert.deepEqual(orderState({ ...order('A', '0', true, 'timeout_cancelled'), message: '已请求停止' }, ended), { label: '已撤单', tone: 'ended' });
+  assert.deepEqual(orderState({ ...order('A', '0', true, 'timeout_cancelled'), message: '组合价格（含估算手续费）超出确认的净价限制' }, ended), { label: '已撤单', tone: 'ended' });
+  assert.deepEqual(orderState({ ...order('A', '0', true, 'timeout_cancelled'), kind: 'ioc', message: 'A 对手价 IOC 只成交 0 / 1，其余已撤销、不补单' }, ended), { label: '已撤单', tone: 'ended' });
 });
 
 test('the auto-open confirmation names the window, the strategy, the limits and what IOC can and cannot do', () => {

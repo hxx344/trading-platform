@@ -302,4 +302,94 @@ test('对手价入口：定时开仓带 execution 被拒，不建任务、不占
   assert.equal(s.engine.state().schedule.lastOpenWeek, isoWeek(s.now()));
   await finished(s.engine, started.taskId);
 });
+
+test('对手价平仓入口：经 HTTP 写入路由同编号带/不带 execution 或改 maxNetCostUsd 互报 409，幂等复用原任务', async t => {
+  const s = await setup();
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const options = optionsViews(s.engine), tradeRequests = { options: optionsTradeRequests(options) };
+  const server = createExecutorServer({ executor: h.ex, accessToken: 'options-close-taker-token', session: 'options-close-taker-session', views: { options }, tradeRequests, moduleHttp: registerModuleHttp([tradeRequestStatusHttp(tradeRequests)]), log: () => undefined });
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); h.dispose(); s.dispose(); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const cookie = ((await fetch(`${base}/login?token=options-close-taker-token`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(base + path, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() as Record<string, any> };
+  };
+  const write = tradeRequestWritePath('/api/options/tasks');
+
+  // Open one tracked strategy first.
+  const openPlan = (await post('/api/options/plans', { operation: 'open' })).body;
+  const openRes = await post(write, { planId: openPlan.planId, requestId: 'http-close-open-01', confirmLive: true });
+  assert.equal(openRes.status, 200);
+  await finished(s.engine, openRes.body.taskId);
+
+  const closePlan = (await post('/api/options/plans', { operation: 'close' })).body;
+  assert.ok(closePlan.taker && closePlan.taker.minNetIncomeUsd === null && typeof closePlan.taker.maxNetCostUsd === 'number');
+  const closeBody = { planId: closePlan.planId, requestId: 'http-close-taker-01', confirmLive: true, execution: 'taker', maxNetCostUsd: closePlan.taker.maxNetCostUsd + 5 };
+  const accepted = await post(write, closeBody);
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+  await finished(s.engine, accepted.body.taskId);
+  const task = s.engine.state().tasks[accepted.body.taskId]!;
+  assert.deepEqual([task.status, task.type, task.execution], ['completed', 'close', 'taker'], task.error ?? '');
+  const creates = s.fake.creates;
+
+  for (const mutated of [
+    { planId: closePlan.planId, requestId: 'http-close-taker-01', confirmLive: true, maxNetCostUsd: closePlan.taker.maxNetCostUsd + 5 },
+    { ...closeBody, maxNetCostUsd: closePlan.taker.maxNetCostUsd + 10 },
+  ]) {
+    const conflict = await post(write, mutated);
+    assert.deepEqual([conflict.status, conflict.body.code], [409, 'request_reused']);
+  }
+  const replay = await post(write, closeBody);
+  assert.deepEqual([replay.status, replay.body.taskId], [200, accepted.body.taskId]);
+  assert.equal(s.fake.creates, creates);
+});
+
+test('对手价平仓入口：带永续的 M50 对手价平仓只平期权腿并保留手动平永续提醒；无对手价估算的平仓计划拒绝 execution=taker', async t => {
+  const s = await setup({ mode: 'trend_m50' });
+  const notes: string[] = [];
+  const store = openOptionsStore(join(mkdtempSync(join(tmpdir(), 'options-m50-close-')), 'options.sqlite'));
+  const client = createOptionsClient({ credentials: CREDENTIALS, fetchImpl: async (url, init) => s.hooks.reply?.(new URL(url), init) ?? s.fake.fetch(url, init) });
+  const engine = createOptionsEngine({
+    client, market: s.market, store, uid: UID, now: s.now, notify: text => notes.push(text), log: () => undefined,
+    sleep: () => new Promise(resolve => setTimeout(resolve, 2)), pollMs: 20, sampleMs: 40,
+    settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '1', strategyMode: 'trend_m50', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+  });
+  t.after(() => { try { store.close(); } catch { /* closed */ } s.dispose(); });
+  await engine.trendTick();
+
+  const openPlan = await engine.createPlan({ operation: 'open', hedgeRatioPct: 50 });
+  const openStarted = await engine.startTask({ planId: openPlan.planId, requestId: 'm50-close-taker-open', confirmLive: true, execution: 'taker' });
+  await finished(engine, openStarted.taskId);
+  assert.equal(s.fake.perpCreates.length, 1);
+
+  // When buy-back ask1 rounds to tick on passive bid (3 -> 5) but floors to null on toTick(3, 5, 'down'), plan.taker is absent -> execution=taker refused.
+  const leg = openPlan.legs[0]!;
+  s.hooks.reply = (url) => {
+    if (url.pathname !== '/v5/market/tickers' || url.searchParams.get('category') !== 'option') return undefined;
+    const rows = s.fake.rows().map(row => {
+      const q = s.fake.quote(row.symbol as string);
+      return q.symbol === leg.symbol ? { ...q, bid1Price: '3', ask1Price: '3', markPrice: '3' } : q;
+    });
+    return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: { category: 'option', list: rows, nextPageCursor: '' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const noTakerClose = await engine.createPlan({ operation: 'close' });
+  assert.equal(noTakerClose.taker, undefined);
+  await assert.rejects(engine.startTask({ planId: noTakerClose.planId, requestId: 'm50-close-no-taker', confirmLive: true, execution: 'taker' }), refused('execution', /不支持对手价立即成交/));
+
+  // Restore normal book -> close with taker IOC closes only option leg with reduceOnly=true, leaves perp untouched and notifies heldHedgeNote.
+  s.hooks.reply = undefined;
+  const closePlan = await engine.createPlan({ operation: 'close' });
+  assert.ok(closePlan.taker);
+  const closeStarted = await engine.startTask({ planId: closePlan.planId, requestId: 'm50-close-taker-ok', confirmLive: true, execution: 'taker' });
+  await finished(engine, closeStarted.taskId);
+  const closed = engine.state().tasks[closeStarted.taskId]!;
+  assert.equal(closed.status, 'completed', closed.error ?? '');
+  assert.equal(s.fake.perpCreates.length, 1, '平仓对手价不额外下永续单');
+  const closeCreate = optionCreates(s).at(-1)!;
+  assert.deepEqual([closeCreate.body!.side, closeCreate.body!.timeInForce, closeCreate.body!.reduceOnly], ['Buy', 'IOC', true]);
+  assert.ok(notes.some(note => note.includes(closed.id) && note.includes('永续不会自动平仓')));
+});
 });

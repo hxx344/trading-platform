@@ -2,7 +2,7 @@
 // 0600 原子写入（O_CREAT | O_EXCL | O_NOFOLLOW + fsync + 改名前身份复核 + rename）、每次读写核对文件身份（不跟随符号链接，
 // 删除即吊销、内容/权限不对忽略、外来文件凭据版本只升不降）、租约后的同步写回与 5 秒退避、执行账户异步登记与 [1s, 5s, 15s] 重试、
 // 保存串行队列与节流。密钥只留在内存状态与连接器签名路径里，不进入日志、错误与视图。
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { open, rename, unlink } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -122,7 +122,12 @@ function readAccountFile<TSaved>(
     if (stamp(metadata) !== identity) return changed;
     if (!metadata.isFile() || metadata.size > maxBytes) return invalid;
     if (metadata.mode & 0o077n) return { saved: null, problem: `保存的 ${venueName} 账户文件权限不是 600，已忽略；请重新保存。` };
-    content = readFileSync(descriptor, 'utf8');
+    // Bounded read: the file could still grow after fstat (TOCTOU guard).
+    const buffer = Buffer.alloc(maxBytes + 1);
+    let length = 0;
+    for (let read; length < buffer.length && (read = readSync(descriptor, buffer, length, buffer.length - length, null)) > 0;) length += read;
+    if (length > maxBytes) return invalid;
+    content = buffer.toString('utf8', 0, length);
     if (identityOf(file) !== identity) return changed;
   } catch (error) {
     // O_NOFOLLOW 打开符号链接失败（ELOOP）：不是普通文件，不是正在变更。
@@ -343,6 +348,7 @@ export function createVenueAccountStore<
         beforeChange?.();
         saving = true;
         try {
+          if (identityOf(file) !== seen) throw new ContractError(409, codes.changed, `${venueName} 账户文件在移除前被改动，未删除；请刷新后重试`);
           await unlink(file).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new ContractError(500, codes.remove, `${venueName} 账户文件删除失败，请稍后重试`); });
           state = null; problem = ''; retryRead = false; unsaved = false; flushWarned = false; seen = identityOf(file);
         } finally { saving = false; }

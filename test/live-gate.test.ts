@@ -158,6 +158,7 @@ async function gatePair(dir: string) {
     if (path === '/accounts') return jsonReply(200, { in_dual_mode: false, user: UID });
     if (path === '/positions') return jsonReply(200, [{ contract: 'BTC_USDT', size: gate.net }]);
     if (path === '/orders' && init.method === 'GET') return jsonReply(200, []);
+    if (path === '/price_orders' && init.method === 'GET') return jsonReply(200, []);
     if (path === '/orders' && init.method === 'POST') {
       const order = JSON.parse(String(init.body)) as typeof gate.orders[number];
       const filled = Math.sign(order.size) * Math.min(Math.abs(order.size), gate.maxFill);
@@ -1132,6 +1133,9 @@ test('Gate 账户快照、全量持仓与余额：核对单向模式，还原压
     if (url.startsWith(`${GATE_HOST}${GATE_FUTURES_PREFIX}/orders?contract=BTC_USDT&status=open`)) {
       return jsonReply(200, [{ id: 5001, contract: 'BTC_USDT', status: 'open', text: encodeGateClientOrderId(openOrderClientId) }]);
     }
+    if (url.startsWith(`${GATE_HOST}${GATE_FUTURES_PREFIX}/price_orders?contract=BTC_USDT&status=open`)) {
+      return jsonReply(200, []);
+    }
     if (url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/positions`) return jsonReply(200, positions);
     throw new Error(`unexpected ${url}`);
   };
@@ -1452,4 +1456,86 @@ test('Gate 回归（P1-2/P1-4/P1-5/P1-6）：逐仓零值不遮蔽权益/保证�
   await assert.rejects(pWaiter, err => err instanceof VenueError && err.kind === 'read-failed');
   releaseSecond();
   assert.equal((await pOwner).contractSize, '0.0002');
+});
+
+test('P0-1/P1-6/P1-7/P2-15 Gate：全部写/撤拒单载荷冲突降级 uncertain，撤单归属冲突抛 OrderOwnerConflict，分页拉取 price_orders，nativePositions 显式标的缺目录报错', async () => {
+  const clientId = 'pa1-0123456789abcdef01234567-0';
+  const expectedText = encodeGateClientOrderId(clientId);
+  let placeReply: () => Response = () => jsonReply(400, { label: 'BALANCE_NOT_ENOUGH', message: 'not enough', id: 77701 });
+  let cancelReply: () => Response = () => jsonReply(400, { label: 'ORDER_FINISHED', message: 'done', id: 77702 });
+  const priceOrders: Record<string, unknown>[] = [];
+  let positions: Record<string, unknown>[] = [];
+  const fetchImpl: FetchLike = async (url, init) => {
+    if (url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/contracts`) return jsonReply(200, [btcRow()]);
+    if (url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/accounts`) {
+      return jsonReply(200, { user: Number(UID), in_dual_mode: false, total: '1000', unrealised_pnl: '0', available: '900', cross_margin_balance: '1000' });
+    }
+    if (init.method === 'POST' && url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/orders`) return placeReply();
+    if (init.method === 'DELETE' && url.includes('/orders/')) return cancelReply();
+    if (url.startsWith(`${GATE_HOST}${GATE_FUTURES_PREFIX}/orders?contract=BTC_USDT&status=open`)) return jsonReply(200, []);
+    if (url.startsWith(`${GATE_HOST}${GATE_FUTURES_PREFIX}/price_orders?contract=BTC_USDT&status=open`)) {
+      const parsed = new URL(url);
+      const offset = Number(parsed.searchParams.get('offset') ?? '0');
+      const limit = Number(parsed.searchParams.get('limit') ?? '100');
+      return jsonReply(200, priceOrders.slice(offset, offset + limit));
+    }
+    if (url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/positions`) return jsonReply(200, positions);
+    throw new Error(`unexpected ${init.method} ${url}`);
+  };
+  const connector = createGateConnector({ credentials: () => creds(), fetchImpl, now: () => NOW });
+
+  // P0-1: 非价格拒单夹带订单字段（id / left / 异单 text）一律降级 uncertain
+  for (const body of [
+    { label: 'BALANCE_NOT_ENOUGH', message: 'insufficient', id: 77701 },
+    { label: 'BALANCE_NOT_ENOUGH', message: 'insufficient', left: 0 },
+    { label: 'BALANCE_NOT_ENOUGH', message: 'insufficient', text: 't-other-order' },
+  ]) {
+    placeReply = () => jsonReply(400, body);
+    await assert.rejects(
+      connector.place(binding(), orderReq({ clientOrderId: clientId }), { signal: signal(), beforeSend: () => undefined }),
+      kind('uncertain'),
+      JSON.stringify(body),
+    );
+  }
+  // 撤单拒单夹带 id / fill_price 降级 uncertain
+  cancelReply = () => jsonReply(400, { label: 'ORDER_NOT_FOUND', message: 'missing', id: 77702, fill_price: '65000' });
+  await assert.rejects(
+    connector.cancel(binding(), orderReq({ clientOrderId: clientId }), { signal: signal(), beforeSend: () => undefined, remoteId: '77702' }),
+    kind('uncertain'),
+  );
+
+  // P1-6: 撤单回执带有其他订单的 text 必须直接抛 OrderOwnerConflict，绝不能降级 uncertain
+  cancelReply = () => jsonReply(200, {
+    id: 5002, contract: 'BTC_USDT', size: 25, left: 25, price: '65000.5', fill_price: '0',
+    status: 'finished', finish_as: 'cancelled', tif: 'ioc', is_reduce_only: false, text: 't-foreign-order',
+  });
+  await assert.rejects(
+    connector.cancel(binding(), orderReq({ clientOrderId: clientId }), { signal: signal(), beforeSend: () => undefined, remoteId: '5002' }),
+    err => err instanceof OrderOwnerConflict && err.kind === 'uncertain',
+  );
+  // 对比正常回执含己方 text 不抛冲突
+  assert.notEqual(expectedText, 't-foreign-order');
+
+  // P1-7: price_orders?status=open 跨页 >100 条全部纳入 openOrders
+  for (let i = 0; i < 125; i++) {
+    priceOrders.push({ id: 80000 + i, initial: { contract: 'BTC_USDT' }, status: 'open' });
+  }
+  const snap = await connector.account(binding(), ['BTCUSDT'], { signal: signal() });
+  assert.equal(snap.openOrders.length, 125);
+  assert.equal(snap.openOrders[0]!.remoteId, 'price-80000');
+  assert.equal(snap.openOrders[124]!.remoteId, 'price-80124');
+  // price_orders 重复 ID 或异合约直接拒绝
+  priceOrders.push({ id: 80000, initial: { contract: 'BTC_USDT' }, status: 'open' });
+  await assert.rejects(connector.account(binding(), ['BTCUSDT'], { signal: signal() }), kind('read-failed', /重复/));
+  priceOrders.length = 0;
+  priceOrders.push({ id: 81000, initial: { contract: 'ETH_USDT' }, status: 'open' });
+  await assert.rejects(connector.account(binding(), ['BTCUSDT'], { signal: signal() }), kind('read-failed', /合约与请求不一致/));
+
+  // P2-15: nativePositions 指定 symbols 时，若请求标的对应持仓缺合约目录条目必须报错
+  priceOrders.length = 0;
+  positions = [{ contract: 'ETH_USDT', size: 10, mode: 'single', entry_price: '3000', mark_price: '3010', unrealised_pnl: '1', leverage: '0' }];
+  await assert.rejects(
+    connector.nativePositions!(binding(), { signal: signal(), symbols: ['ETHUSDT'] }),
+    kind('read-failed', /缺少合约 ETH_USDT 的规格信息/),
+  );
 });

@@ -56,7 +56,10 @@ export async function exchange(fetchImpl: FetchLike, timeoutMs: number, request:
   const failure = (message: string): VenueError => new VenueError(mutation ? 'uncertain' : 'read-failed', message);
   if (signal.aborted) throw new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送');
   if (beforeSend) {
-    try { beforeSend(); } catch (error) { throw new VenueError('not-sent', `发送前守卫拒绝：${error instanceof Error ? error.message : '未知'}`); }
+    try { beforeSend(); } catch (error) {
+      const reasonCode = error instanceof VenueError ? error.reasonCode : undefined;
+      throw new VenueError('not-sent', `发送前守卫拒绝：${error instanceof Error ? error.message : '未知'}`, reasonCode ? { reasonCode } : undefined);
+    }
   }
   const controller = new AbortController();
   let timedOut = false;

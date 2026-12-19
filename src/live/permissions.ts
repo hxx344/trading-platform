@@ -2,6 +2,8 @@
 // (server/trading-execution-exchanges.mjs, permissionSnapshot): the key may read and trade futures and nothing else,
 // so a leaked key cannot withdraw, transfer or trade other products.
 
+import { isIP } from 'node:net';
+
 /** A key or account that must not be used; the message says what to change. */
 export class PreflightError extends Error {
   constructor(message: string) { super(message); this.name = 'PreflightError'; }
@@ -98,9 +100,25 @@ export function okxPermissionProblem(perm: unknown): string | null {
   const parts = [...missing.length ? [`请开启：${missing.map(label).join('、')}`] : [], ...extra.length ? [`请关闭：${extra.map(label).join('、')}`] : []];
   return parts.join('；') || '仅允许读取、交易权限';
 }
-/** OKX config ip: comma-separated bound addresses, empty when the key is not bound (stricter than the workbench, like the others). */
+/** Comma-separated explicit IPv4/IPv6 allowlist validator: rejects empty items, wildcards (*), CIDR ranges (0.0.0.0/0, ::/0), and invalid IPs. */
+export function strictIpListProblem(ip: unknown, message: string): string | null {
+  if (typeof ip !== 'string') return message;
+  const raw = ip.trim();
+  if (!raw) return message;
+  const items = raw.split(',');
+  for (const item of items) {
+    const entry = item.trim();
+    if (!entry || entry === '*' || entry.includes('/') || isIP(entry) === 0) return message;
+  }
+  return null;
+}
+/** OKX config ip: comma-separated bound addresses, empty or wildcard when not strictly bound (stricter than the workbench, like the others). */
 export function okxIpProblem(ip: unknown): string | null {
-  return typeof ip === 'string' && ip.split(',').some(item => item.trim() !== '') ? null : '密钥未绑定 IP，请在 OKX API 管理里只允许本机出口 IP';
+  return strictIpListProblem(ip, '密钥未绑定 IP，请在 OKX API 管理里只允许本机出口 IP');
+}
+/** Bitget /spot/account/info ips: comma-separated bound addresses; requires every entry to be a valid explicit IP. */
+export function bitgetIpProblem(ip: unknown): string | null {
+  return strictIpListProblem(ip, '密钥未绑定有效 IP 白名单，请在 Bitget API 管理里只允许本机出口 IP');
 }
 /** acctLv 2 (futures mode) or 3 (multi-currency margin); posMode net_mode or long_short_mode (workbench validateConfig, execution). */
 export function okxAccountProblem(acctLv: unknown, posMode: unknown): string | null {

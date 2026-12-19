@@ -517,3 +517,107 @@ test('Variational P1-12/P1-13：发单前中止返 not-sent 不标 unavailable�
     err => err instanceof VenueError && err.kind === 'read-failed' && /已变更/.test(err.message),
   );
 });
+
+test('Variational P0-1/P0-2/P2-10：非滑点 400/422 夹带订单字段归 uncertain，坏页矛盾终态与 regressedTerminal 必抛 VarTerminalConflict，非法标的 query 抛 read-failed', async t => {
+  // 1) P0-1: 400/422 非滑点拒单若夹带 order_id / rfq_id / filled_qty -> uncertain；纯 { error } -> rejected
+  for (const payload of [
+    { error: 'insufficient margin', order_id: 'ord-leak-1' },
+    { error: 'insufficient margin', rfq_id: 'rfq-leak-1' },
+    { message: 'bad request', filled_qty: '0.5' },
+  ]) {
+    const h = await fixture(t, { refusal: Response.json(payload, { status: 400 }) });
+    await assert.rejects(h.place(), (err: unknown) => err instanceof VenueError && err.kind === 'uncertain', JSON.stringify(payload));
+  }
+  const cleanRefusal = await fixture(t, { refusal: Response.json({ error: 'insufficient margin' }, { status: 400 }) });
+  await assert.rejects(cleanRefusal.place(), (err: unknown) => err instanceof VenueError && err.kind === 'rejected');
+
+  // 2) P0-2 + P2-10: 情形 A/B/C（同页无关坏行 + 跨滤镜矛盾终态 / regressedTerminal / unfinished 不得静默返 lowerBound）
+  const dir = await mkdtemp(join(tmpdir(), 'tp-var-p0-2-all-'));
+  const now = Date.UTC(2026, 11, 4);
+  const token = fakeVariationalToken(now + 3_600_000, 'p0-2-all', wallet);
+  let historyFn: (q: URLSearchParams) => unknown = () => ({ orders: [], total: 0 });
+  const fetcher: VariationalFetcher = async url => {
+    const u = new URL(url);
+    if (u.pathname === '/api/me') return Response.json({ token, address: wallet });
+    if (u.pathname === '/api/orders/v2') return Response.json(historyFn(u.searchParams));
+    throw new Error(`unexpected ${u.pathname}`);
+  };
+  const session = createVariationalSession({ dir, fetcher, now: () => now, log() {} });
+  t.after(async () => { session.stop(); await rm(dir, { recursive: true, force: true }); });
+  await session.update({ token, revision: 0 });
+  const creds = session.tradingCredentials()!;
+  const binding: AccountBinding = {
+    venue: 'variational', environment: 'mainnet', accountMode: 'one-way', accountId: wallet.toLowerCase(),
+    credentialVersion: creds.credentialVersion,
+  };
+  const connector = createVariationalConnector({
+    session, fetcher, now: () => now,
+    statsLookup: symbol => ({ symbol, contractType: 'perpetual', category: 'crypto', fundingIntervalS: 3600 }),
+  });
+
+  // P2-10: 非法标的名 query 必须抛 VenueError('read-failed')，不得静默返回 null
+  await assert.rejects(
+    connector.query(binding, { ...request, symbol: 'INVALID_SYM' }, { signal: new AbortController().signal, remoteId: 'ord-x' }),
+    err => err instanceof VenueError && err.kind === 'read-failed',
+  );
+
+  const row = {
+    order_id: 'ord-abc', rfq_id: 'rfq-abc', underlying: 'BTC', settlement_asset: 'USDC', instrument_type: 'perpetual_future',
+    side: 'buy', qty: '2', status: 'canceled', filled_qty: '1', execution_price: '100', updated_at: now,
+  };
+  const bad = { order_id: Number.MAX_SAFE_INTEGER + 1, status: 'cleared' };
+
+  // 情形 A: 无 varPersistedFill，order_id 坏页读到终态 1@100，rfq_id 读到 0.5@100 -> 必抛 VarTerminalConflict
+  historyFn = q => q.has('order_id')
+    ? { orders: [row, bad], total: 2 }
+    : { orders: [{ ...row, filled_qty: '0.5' }], total: 1 };
+  await assert.rejects(
+    connector.query(binding, request, {
+      signal: new AbortController().signal, remoteId: 'ord-abc',
+      varOrderIdentity: { source: 'order_id', order_id: 'ord-abc', rfq_id: 'rfq-abc' },
+      expectedAssetClass: 'crypto',
+    }),
+    err => err instanceof VarTerminalConflict && err.highestFill === '1',
+  );
+
+  // 情形 B: 无 varPersistedFill，order_id 坏页读到终态 1@100，underlying 读到终态 1.5@100 -> 必抛 VarTerminalConflict（不再静默按后源结案）
+  historyFn = q => q.has('order_id')
+    ? { orders: [row, bad], total: 2 }
+    : { orders: [{ ...row, filled_qty: '1.5' }], total: 1 };
+  await assert.rejects(
+    connector.query(binding, request, {
+      signal: new AbortController().signal, remoteId: 'ord-abc',
+      varOrderIdentity: { source: 'order_id', order_id: 'ord-abc' },
+      expectedAssetClass: 'crypto',
+    }),
+    err => err instanceof VarTerminalConflict && err.highestFill === '1.5',
+  );
+
+  // 情形 C: 存在 varPersistedFill=1@100，order_id 返回回退终态 0.5@100（regressedTerminal），次源坏页返回 1@100 -> 移除 && !damaged 后必抛 VarTerminalConflict
+  historyFn = q => q.has('order_id')
+    ? { orders: [{ ...row, filled_qty: '0.5' }], total: 1 }
+    : { orders: [row, bad], total: 2 };
+  await assert.rejects(
+    connector.query(binding, request, {
+      signal: new AbortController().signal, remoteId: 'ord-abc',
+      varOrderIdentity: { source: 'order_id', order_id: 'ord-abc' },
+      varPersistedFill: { filledQuantity: '1', averagePrice: '100' },
+      expectedAssetClass: 'crypto',
+    }),
+    err => err instanceof VarTerminalConflict && err.highestFill === '1',
+  );
+
+  // 情形 D: 存在 varPersistedFill=1@100，order_id 坏页返回回退终态 0.5@100 且次源查空 -> 必报错绝不静默返回 lowerBound
+  historyFn = q => q.has('order_id')
+    ? { orders: [{ ...row, filled_qty: '0.5' }, bad], total: 2 }
+    : { orders: [], total: 0 };
+  await assert.rejects(
+    connector.query(binding, request, {
+      signal: new AbortController().signal, remoteId: 'ord-abc',
+      varOrderIdentity: { source: 'order_id', order_id: 'ord-abc' },
+      varPersistedFill: { filledQuantity: '1', averagePrice: '100' },
+      expectedAssetClass: 'crypto',
+    }),
+    err => err instanceof VenueError && err.kind === 'read-failed' && /累计成交回退/.test(err.message),
+  );
+});

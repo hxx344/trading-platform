@@ -147,7 +147,7 @@ test('OKX 启动检查：权限恰为读取与交易、绑定 IP、acctLv 2 或 
     [{ ip: '' }, /未绑定 IP/],
     [{ acctLv: '4' }, /acctLv 2 或 3）.*当前为 4/],
     [{ acctLv: '1' }, /acctLv 2 或 3/],
-    [{ uid: '777' }, /属于用户 777，与配置的账户 5551234567 不一致/],
+    [{ uid: '777' }, /属于用户 \*\*\*，与配置的账户 \*\*\*4567 不一致/],
   ];
   for (const [change, pattern] of cases) {
     const { connector } = setup(venue => { venue.config = { ...venue.config, ...change }; });
@@ -535,7 +535,7 @@ test('原油行情：跨所价差按已配置交易所两两列出（Binance–B
   const market = createOilMarket({ connectors: [stub('bybit', '70.00', '70.05'), connector, stub('binance', '70.20', '70.22')] as never, accounts: [], now: () => venue.clock });
   await market.refreshQuotes();
   const rows = market.view().crossExchange.filter(row => row.symbol === 'CLUSDT').map(row => [row.first, row.second, row.firstOverSecond, row.secondOverFirst, row.receivedAt]);
-  assert.deepEqual(rows, [['binance', 'bybit', '0.15', '-0.22', venue.clock], ['binance', 'okx', '0.08', '-0.12', venue.clock], ['bybit', 'okx', '-0.12', '0.05', venue.clock]]);
+  assert.deepEqual(rows, [['binance', 'bybit', '0.15', '-0.22', venue.clock], ['binance', 'okx', '0.08', '-0.12', venue.clock - 250], ['bybit', 'okx', '-0.12', '0.05', venue.clock - 250]]);
   const two = createOilMarket({ connectors: [connector] as never, accounts: [], now: () => venue.clock });
   assert.deepEqual(two.view().crossExchange, []);
 });
@@ -616,4 +616,92 @@ test('OKX 回归（P1-8/P1-9）：交叉盘口统一抛 VenueError(read-failed)�
     data: [{ ordId: '', clOrdId: 'otherclientid999', sCode: '51400', sMsg: 'Cancel failed' }],
   }));
   await assert.rejects(connector.cancel(binding(), order(), send()), kind('uncertain'));
+});
+
+test('P1-4/P1-7/P1-9/P2-13/P2-14/P2-20 OKX：严格 IP 校验、UID 脱敏、algo 分页、paceBills 抗回拨、51000/51010 清缓存、重试保留 reasonCode', async () => {
+  // P1-4: okxIpProblem 严格 net.isIP 校验，拒绝通配符/CIDR/空项；允许合法 IPv4/IPv6 列表
+  for (const badIp of ['*', '0.0.0.0/0', '::/0', '*,1.2.3.4', '1.2.3.4,', '1.2.3.4,bad-ip', '203.0.113.0/24']) {
+    const { connector } = setup(v => { v.config = { ...v.config, ip: badIp }; });
+    await assert.rejects(connector.preflight!(binding(), { signal: signal() }), preflightError(/IP/), `ip=${badIp}`);
+  }
+  {
+    const { connector } = setup(v => { v.config = { ...v.config, ip: '203.0.113.7, 2001:db8::1' }; });
+    await connector.preflight!(binding(), { signal: signal() });
+  }
+  // P1-9: preflight UID 不匹配报错不得泄漏明文 UID
+  {
+    const { connector } = setup(v => { v.config = { ...v.config, uid: '9998887776' }; });
+    await assert.rejects(
+      connector.preflight!(binding(), { signal: signal() }),
+      err => err instanceof PreflightError && /\*\*\*7776.*\*\*\*4567/.test(err.message) && !err.message.includes('9998887776') && !err.message.includes('5551234567'),
+    );
+  }
+
+  // P1-7: orders-algo-pending >100 条跨页全部入 openOrders，重复 algoId 与超页报错
+  {
+    const { venue, connector } = setup();
+    for (let i = 0; i < 125; i++) venue.algos.push({ instId: 'CL-USDT-SWAP', ordType: 'trigger', algoId: String(10_000 + i) });
+    const snap = await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+    assert.equal(snap.openOrders.length, 125);
+    assert.ok(snap.openOrders.some(o => o.remoteId === 'algo-10000'));
+    assert.ok(snap.openOrders.some(o => o.remoteId === 'algo-10124'));
+    const algoCalls = venue.calls.filter(c => c.path === '/api/v5/trade/orders-algo-pending' && c.params.get('ordType') === 'trigger');
+    assert.equal(algoCalls.length, 2, '125 条策略委托应翻 2 页读全');
+    assert.ok(algoCalls[1]!.params.get('after'), '第 2 页必须携带 after 游标');
+
+    // 重复 algoId 报错
+    const dup = setup();
+    const dupPage = Array.from({ length: 100 }, (_, i) => ({ instId: 'CL-USDT-SWAP', ordType: 'trigger', algoId: String(20_000 + i) }));
+    dup.venue.script('GET /api/v5/trade/orders-algo-pending', () => json({ code: '0', msg: '', data: dupPage }));
+    dup.venue.script('GET /api/v5/trade/orders-algo-pending', () => json({ code: '0', msg: '', data: dupPage }));
+    await assert.rejects(dup.connector.account(binding(), ['CLUSDT'], { signal: signal() }), kind('read-failed', /重复/));
+  }
+
+  // P2-14: 51000 / 51010 拒单后立即失效 configs 缓存，下次发单重读 /api/v5/account/config
+  for (const code of ['51000', '51010']) {
+    const { venue, connector } = setup();
+    await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+    const cfgBefore = venue.count('GET /api/v5/account/config');
+    venue.script('POST /api/v5/trade/order', () => failWrite(code, 'Parameter posSide error'));
+    await assert.rejects(connector.place(binding(), order(), send()), kind('rejected'));
+    await connector.place(binding(), order({ clientOrderId: 'pa1-0123456789abcdef01234567-1' }), send());
+    assert.equal(venue.count('GET /api/v5/account/config'), cfgBefore + 1, `${code} 后必须重读 account/config`);
+  }
+
+  // P2-20: 50102 时间戳重试第 2 次被 beforeSend 拦截带 reasonCode 时，不得丢失 reasonCode
+  {
+    const { venue, connector } = setup();
+    await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+    venue.script('POST /api/v5/trade/order', () => fail('50102', 'Timestamp request expired', 401));
+    let beforeCalls = 0;
+    await assert.rejects(
+      connector.place(binding(), order(), send(() => {
+        beforeCalls++;
+        if (beforeCalls === 2) throw new VenueError('not-sent', 'pre-send gate transient', { reasonCode: 'pre_send_transient' });
+      })),
+      (err: unknown) => err instanceof VenueError && err.kind === 'rejected' && err.reasonCode === 'pre_send_transient',
+    );
+    assert.equal(venue.count('POST /api/v5/trade/order'), 1, '第 2 次被 beforeSend 拦截后不得发出二次写请求');
+  }
+
+  // P2-13: paceBills 使用单调时钟，墙钟大幅回拨不会导致长时间挂死等待
+  {
+    const venue = new FakeOkx();
+    let mono = 10_000;
+    const connector = createOkxConnector({
+      credentials: () => CREDENTIALS,
+      fetchImpl: venue.fetch,
+      now: () => venue.clock,
+      monotonic: () => mono,
+      billSpacingMs: 50,
+    });
+    const t0 = venue.clock;
+    venue.bills = [{ billId: '1', instType: 'SWAP', instId: 'CL-USDT-SWAP', ccy: 'USDT', ts: String(t0 - 1_000), type: '2', subType: '1', pnl: '1', fee: '0' }];
+    await connector.ledger!(binding(), 'CLUSDT', { from: t0 - 5_000, to: t0 }, { signal: signal() });
+    venue.clock -= 3_600_000; // 墙钟回拨 1 小时
+    mono += 60; // 单调时钟正常前进 60 ms（已超过 billSpacingMs）
+    const start = Date.now();
+    await connector.ledger!(binding(), 'CLUSDT', { from: t0 - 5_000, to: t0 }, { signal: signal() });
+    assert.ok(Date.now() - start < 500, '墙钟回拨 1 小时但单调时钟已前进，paceBills 不应阻塞等待');
+  }
 });

@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createExecutor, DEFAULT_BUDGETS, type PairPreview } from '../src/executor.ts';
 import { ContractError } from '../src/contracts.ts';
-import { VenueError, type QuoteOptions, type VenueConnector } from '../src/connector.ts';
+import { VarTerminalConflict, VenueError, type QuoteOptions, type VenueConnector } from '../src/connector.ts';
 import { createVariationalConnector } from '../src/live/variational.ts';
 import { VARIATIONAL_SESSION_FILE, createVariationalSession } from '../src/monitor/variational-session.ts';
 import { SimulatedVenue } from '../src/sim-venue.ts';
@@ -291,19 +291,40 @@ test('Variational 账户快照和原号查单要求完整数组，后续页的�
     await assert.rejects(connector.account(binding, [symbol], options), readFailed);
   });
 
-  await t.test('同页无关的坏编号不抹去已归属的成交，标的历史可以确认或增加累计量', async () => {
+  await t.test('同页无关的坏编号不抹去已归属的成交；终态冲突必抛 VarTerminalConflict，非终态可由标的历史确认或增加', async () => {
     const observed = { ...external, rfq_id: undefined, order_id: 'external', status: 'canceled', filled_qty: '0.003', execution_price: '99000' };
+    const pendingObserved = { ...observed, status: 'pending' };
     const unrelated = { order_id: Number.MAX_SAFE_INTEGER + 1, status: 'cleared' };
+    // P0-2：坏页上本单自身已校验通过且为终态（canceled 0.003@99000）时，跨滤镜出现任何矛盾终态必抛 VarTerminalConflict
     for (const exact of [[observed, unrelated], [unrelated, observed]]) {
+      for (const contradictory of [
+        [{ ...observed, filled_qty: '0', execution_price: undefined }],
+        [{ ...observed, execution_price: '98500' }],
+        [{ ...observed, filled_qty: '0.006' }],
+      ]) {
+        orders = q => q.has('order_id') ? { orders: exact, total: 2 } : { orders: contradictory, total: contradictory.length };
+        reads.length = 0;
+        await assert.rejects(lookup('external', 'order_id'), VarTerminalConflict);
+        assert.deepEqual(reads, ['external', '0']);
+      }
       for (const [fallback, status, quantity] of [
         [[], 'fill-observed', '0.003'],
         [[{ ...observed, filled_qty: -1 }], 'fill-observed', '0.003'],
-        [[{ ...observed, filled_qty: '0', execution_price: undefined }], 'fill-observed', '0.003'],
-        [[{ ...observed, execution_price: '98500' }], 'fill-observed', '0.003'],
+        [[observed], 'canceled', '0.003'],
+      ] as const) {
+        orders = q => q.has('order_id') ? { orders: exact, total: 2 } : { orders: fallback, total: fallback.length };
+        reads.length = 0;
+        const found = await lookup('external', 'order_id');
+        assert.deepEqual([found?.status, found?.terminal, found?.filledQuantity, found?.averagePrice], [status, status === 'canceled', quantity, '99000']);
+        assert.deepEqual(reads, ['external', '0']);
+      }
+      // 坏页上本单为非终态（pending 0.003）时，保留 fill-observed 下界且标的历史可确认或增加累计量
+      for (const [fallback, status, quantity] of [
+        [[], 'fill-observed', '0.003'],
         [[observed], 'canceled', '0.003'],
         [[{ ...observed, filled_qty: '0.006' }], 'canceled', '0.006'],
       ] as const) {
-        orders = q => q.has('order_id') ? { orders: exact, total: 2 } : { orders: fallback, total: fallback.length };
+        orders = q => q.has('order_id') ? { orders: exact.map(r => r === observed ? pendingObserved : r), total: 2 } : { orders: fallback, total: fallback.length };
         reads.length = 0;
         const found = await lookup('external', 'order_id');
         assert.deepEqual([found?.status, found?.terminal, found?.filledQuantity, found?.averagePrice], [status, status === 'canceled', quantity, '99000']);

@@ -266,7 +266,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
 
   async function getAuthToken(key: LighterKey, forceRefresh = false): Promise<string> {
     const currentNow = now();
-    if (!forceRefresh && authCache && sameKey(authCache.key, key) && currentNow - authCache.at < AUTH_RENEW_MS) {
+    if (!forceRefresh && authCache && sameKey(authCache.key, key) && currentNow >= authCache.at && currentNow - authCache.at < AUTH_RENEW_MS) {
       return authCache.token;
     }
     const signer = await getSigner(key);
@@ -343,23 +343,27 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     signal: AbortSignal,
   ): Promise<{ filledQuantity: string; averagePrice: string | null }> {
     let cursor = '';
-    const checkCursor = createPageCursorGuard('成交分页游标循环，无法确认读全');
+    const checkCursor = createPageCursorGuard('成交分页游标循环，无法确认读全', '成交分页游标循环或空页仍有下一页，无法确认读全');
     const seenTrades = new Set<string>();
     let totalSizeUnits = 0n;
     let totalNotionalUnits = 0n;
     const stopBeforeMs = orderAnchorMs !== null ? orderAnchorMs - TRADE_WINDOW_MARGIN_MS : null;
     let prevTradeMs: number | null = null;
     let descending = true;
+    let sawStrictDescent = false;
 
     for (let page = 0; page < MAX_TRADE_PAGES; page++) {
-      const qs = `account_index=${key.accountIndex}&market_id=${marketId}&sort_by=timestamp&limit=${PAGE_LIMIT}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+      const qs = `account_index=${key.accountIndex}&market_id=${marketId}&sort_by=timestamp&sort_dir=desc&limit=${PAGE_LIMIT}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
       const body = await authedGet(key, `/api/v1/trades?${qs}`, signal, 2 * 1024 * 1024);
       const trades = list(body.trades, '成交列表', 1_000);
       for (const item of trades) {
         const row = record(item, '成交记录');
         const tradeMs = normalizeLighterMillis(row.timestamp);
         if (tradeMs !== null) {
-          if (prevTradeMs !== null && tradeMs > prevTradeMs) descending = false;
+          if (prevTradeMs !== null) {
+            if (tradeMs > prevTradeMs) descending = false;
+            else if (tradeMs < prevTradeMs) sawStrictDescent = true;
+          }
           prevTradeMs = tradeMs;
         }
         const tradeMarket = row.market_id === undefined ? marketId : exactInt(row.market_id);
@@ -370,7 +374,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         );
         if (matchOrderId !== orderId) continue;
         const ownerAccount = side === 'buy' ? row.bid_account_id : row.ask_account_id;
-        if (ownerAccount !== undefined && exactInt(ownerAccount) !== key.accountIndex) continue;
+        if (ownerAccount !== undefined && ownerAccount !== null && exactInt(ownerAccount) !== key.accountIndex) continue;
         const rawClientId = side === 'buy' ? row.bid_client_id : row.ask_client_id;
         if (rawClientId !== undefined && rawClientId !== null && rawClientId !== '') {
           const tradeCoi = exactInt(rawClientId);
@@ -392,13 +396,13 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         totalNotionalUnits += sizeUnits * units(priceStr);
       }
       const nextCursor = typeof body.next_cursor === 'string' ? body.next_cursor.trim() : '';
-      if (!nextCursor || (descending && stopBeforeMs !== null && prevTradeMs !== null && prevTradeMs < stopBeforeMs)) {
+      if (!nextCursor || (descending && sawStrictDescent && stopBeforeMs !== null && prevTradeMs !== null && prevTradeMs < stopBeforeMs)) {
         return {
           filledQuantity: fromUnits(totalSizeUnits),
           averagePrice: totalSizeUnits === 0n ? null : fromUnits(totalNotionalUnits / totalSizeUnits),
         };
       }
-      checkCursor(nextCursor);
+      checkCursor(nextCursor, trades.length);
       cursor = nextCursor;
     }
     throw new ShapeError('成交记录达到分页上限，无法确认读全');
@@ -497,7 +501,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         symbol,
         bid: book.bids[0]!.price,
         ask: book.asks[0]!.price,
-        sourceTime: book.sourceTime,
+        sourceTime: book.rawSourceTime,
         receivedAt: book.receivedAt,
         connectionGeneration: 0,
         sequence: null,
@@ -806,6 +810,9 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       }
 
       const updatedAt = normalizeLighterMillis(row.timestamp ?? row.updated_at ?? row.created_at) ?? now();
+      // 滑点/普通 IOC 未成交撤单以外的 canceled-*（如保证金不足、只减仓冲突、自成交、风控）按 non_ioc 归因（P2-16）。
+      const iocOrPlainCancel = rawStatus === 'canceled' || rawStatus === 'canceled-too-much-slippage' || rawStatus === 'canceled-ioc' || rawStatus === 'canceled-fok';
+      const nonIoc = status === 'canceled' && isZero(filledQuantity) && rawStatus.startsWith('canceled-') && !iocOrPlainCancel;
       return {
         clientOrderId: request.clientOrderId,
         remoteId: expectedRemoteId,
@@ -817,6 +824,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         status,
         terminal,
         updatedAt,
+        ...(nonIoc ? { reasonCode: 'non_ioc' as const } : {}),
       };
     }),
 

@@ -505,3 +505,46 @@ test('Binance 写请求拒单核验与校时凭据轮换拦截：已知拒单码
   await assert.rejects(rotated.connector.place(binding(), order(), send()), kind('rejected'));
   assert.equal(rotated.venue.count('POST /fapi/v1/order'), 1, '校时期间凭据轮换后不得重发写请求');
 });
+
+test('P2-14/P2-20 Binance：-4061 失效持仓模式缓存，-1021 重试 beforeSend 保留 reasonCode，updateTime=0 回落 time', async () => {
+  // P2-14: -4061 持仓方向不符拒单后失效 modes 缓存，下次调用重查 accountConfig
+  {
+    const { venue, connector } = setup();
+    await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+    const dualBefore = venue.count('GET /fapi/v1/accountConfig');
+    venue.script('POST /fapi/v1/order', () => json({ code: -4061, msg: 'Order position side does not match user setting.' }, 400));
+    await assert.rejects(connector.place(binding(), order(), send()), kind('rejected'));
+    await connector.place(binding(), order({ clientOrderId: 'pa1-0123456789abcdef01234567-1' }), send());
+    assert.equal(venue.count('GET /fapi/v1/accountConfig'), dualBefore + 1, '-4061 后必须失效并重查持仓模式');
+  }
+
+  // P2-20a: -1021 校时重试第 2 次被 beforeSend 拦截带 reasonCode 时，不得丢失 reasonCode
+  {
+    const { venue, connector } = setup();
+    await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+    venue.script('POST /fapi/v1/order', () => json({ code: -1021, msg: 'Timestamp outside recvWindow' }, 400));
+    let beforeCalls = 0;
+    await assert.rejects(
+      connector.place(binding(), order(), send(() => {
+        beforeCalls++;
+        if (beforeCalls === 2) throw new VenueError('not-sent', 'pre-send gate transient', { reasonCode: 'pre_send_transient' });
+      })),
+      (err: unknown) => err instanceof VenueError && err.kind === 'rejected' && err.reasonCode === 'pre_send_transient',
+    );
+    assert.equal(venue.count('POST /fapi/v1/order'), 1);
+  }
+
+  // P2-20b: updateTime 为 0 时回落到 time
+  {
+    const { venue, connector } = setup();
+    const req = order();
+    const placed = await connector.place(binding(), req, send());
+    venue.script('GET /fapi/v1/order', () => new Response(JSON.stringify({
+      orderId: placed.remoteId, symbol: req.symbol, status: 'FILLED', clientOrderId: req.clientOrderId,
+      price: req.limitPrice, avgPrice: req.limitPrice, origQty: req.quantity, executedQty: req.quantity, timeInForce: 'IOC', type: 'LIMIT',
+      reduceOnly: req.reduceOnly, side: 'BUY', positionSide: 'BOTH', updateTime: 0, time: NOW - 456,
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const queried = await connector.query(binding(), req, { signal: signal(), remoteId: placed.remoteId });
+    assert.equal(queried?.updatedAt, NOW - 456);
+  }
+});

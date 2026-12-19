@@ -9,7 +9,7 @@ import { cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import type { OkxKey } from './okx-account.ts';
 import { PreflightError, okxAccountProblem, okxIpProblem, okxPermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, sameLiveCredentials, validCredentials, validPassphrase, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, createPageCursorGuard, describe, hedgeClose, identifier, list, maskAccountId, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, sameLiveCredentials, validCredentials, validPassphrase, type LiveCredentials } from './values.ts';
 
 export interface OkxConnectorOptions {
   nativeSpreads?: boolean;
@@ -243,7 +243,9 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       if (!mutation && attempt > 0) checkSigner();
       try { reply = await exchange(fetchImpl, timeoutMs, { url: `${HOST}${requestPath}`, method, headers, ...(mutation ? { body } : {}) }, { signal, ...(mutation ? { beforeSend: guard } : {}) }); }
       catch (error) {
-        if (attempt > 0 && error instanceof VenueError && error.kind === 'not-sent') throw new VenueError('rejected', `OKX 时间戳被拒后未重发：${error.message}`);
+        if (attempt > 0 && error instanceof VenueError && error.kind === 'not-sent') {
+          throw new VenueError('rejected', `OKX 时间戳被拒后未重发：${error.message}`, error.reasonCode ? { reasonCode: error.reasonCode } : undefined);
+        }
         throw error;
       }
       const failure = classify(reply);
@@ -264,6 +266,9 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
         const expectedCode = failure.kind === 'timestamp' ? TIMESTAMP_CODE : failure.code;
         if (!isWriteRefusal(reply.data, expectedCode, clOrdId)) {
           throw new VenueError('uncertain', 'OKX 拒单回报与委托信息冲突');
+        }
+        if (failure.kind === 'rejected' && (failure.code === '51000' || failure.code === '51010')) {
+          configs.delete(bindingKey(binding));
         }
         const priceMoved = path === '/api/v5/trade/order' && failure.kind === 'rejected' && failure.code === '51006';
         throw new VenueError('rejected', failure.message, priceMoved ? { reasonCode: 'price_moved' } : undefined);
@@ -400,9 +405,10 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
   }
 
   async function paceBills(signal: AbortSignal): Promise<void> {
-    const wait = lastBillAt + billSpacingMs - Date.now();
-    if (wait > 0) await sleep(wait, signal);
-    lastBillAt = Date.now();
+    const current = monotonic();
+    const wait = current < lastBillAt ? billSpacingMs : lastBillAt + billSpacingMs - current;
+    if (wait > 0) await sleep(Math.min(wait, billSpacingMs), signal);
+    lastBillAt = monotonic();
   }
 
   const capabilities: ConnectorCapabilities = {
@@ -428,7 +434,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       if (problem) throw new PreflightError(`OKX 密钥权限不符合要求：${problem}`);
       const accountProblem = okxAccountProblem(config.acctLv, config.posMode);
       if (accountProblem) throw new PreflightError(accountProblem);
-      if (config.uid !== binding.accountId) throw new PreflightError(`OKX 密钥属于用户 ${config.uid}，与配置的账户 ${binding.accountId} 不一致`);
+      if (config.uid !== binding.accountId) throw new PreflightError(`OKX 密钥属于用户 ${maskAccountId(config.uid)}，与配置的账户 ${maskAccountId(binding.accountId)} 不一致`);
     }),
 
     instrument: (symbol: string, { signal }: CallOptions) => reading(async (): Promise<Instrument> => {
@@ -496,11 +502,25 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
           after = identifier(record(data.at(-1), '活动委托').ordId, '分页编号');
         }
         // Any working strategy order may place orders at any time, so each one counts as foreign activity (workbench).
+        const seenAlgos = new Set<string>();
         for (const ordType of ALGO_TYPES) {
-          for (const item of list(await rows(binding, '/api/v5/trade/orders-algo-pending', { instType: 'SWAP', instId, ordType, limit: String(PAGE_SIZE) }, signal), '策略委托', PAGE_SIZE)) {
-            const row = record(item, '策略委托');
-            if (row.instId !== instId) throw new ShapeError('策略委托合约与请求不一致');
-            openOrders.push({ symbol, clientOrderId: null, remoteId: `algo-${identifier(row.algoId, '策略委托编号')}` });
+          const checkAlgoCursor = createPageCursorGuard('策略委托翻页不前进');
+          let algoAfter = '';
+          for (let page = 0; ; page++) {
+            if (page >= MAX_ORDER_PAGES) throw new ShapeError(`策略委托超过 ${MAX_ORDER_PAGES} 页`);
+            const data = list(await rows(binding, '/api/v5/trade/orders-algo-pending', { instType: 'SWAP', instId, ordType, limit: String(PAGE_SIZE), ...(algoAfter ? { after: algoAfter } : {}) }, signal), '策略委托', PAGE_SIZE);
+            for (const item of data) {
+              const row = record(item, '策略委托');
+              if (row.instId !== instId) throw new ShapeError('策略委托合约与请求不一致');
+              const id = identifier(row.algoId, '策略委托编号');
+              if (seenAlgos.has(id)) throw new ShapeError('策略委托重复');
+              seenAlgos.add(id);
+              openOrders.push({ symbol, clientOrderId: null, remoteId: `algo-${id}` });
+            }
+            if (data.length < PAGE_SIZE) break;
+            const next = identifier(record(data.at(-1), '策略委托').algoId, '策略委托分页编号');
+            checkAlgoCursor(next, data.length);
+            algoAfter = next;
           }
         }
         positionModes[symbol] = config.mode;

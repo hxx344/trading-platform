@@ -473,11 +473,24 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
       if (idx >= 0) list.splice(idx, 1);
     },
     send(data: string) {
-      if (state !== 1 || closedByCaller || !stream || stream.destroyed || !stream.writable) {
-        throw new Error('WebSocket 未处于已连接状态');
+      // 标准 WebSocket 语义：仅 CONNECTING (0) 态同步抛错；CLOSING/CLOSED (2/3) 静默丢弃；
+      // OPEN (1) 态若底层 TCP 已进入半关闭/不可写窗口，则安全触发异步关闭并静默丢弃，避免击溃心跳定时器（P1-10）。
+      if (state === 0) {
+        throw new Error('WebSocket 尚未处于已连接状态');
+      }
+      if (state >= 2 || closedByCaller) {
+        return;
+      }
+      if (!stream || stream.destroyed || !stream.writable) {
+        failAndClose(new Error('WebSocket 底层写入流已关闭'));
+        return;
       }
       const payload = Buffer.from(String(data), 'utf8');
-      stream.write(buildClientFrame(0x1, payload));
+      try {
+        stream.write(buildClientFrame(0x1, payload));
+      } catch (err) {
+        failAndClose(err);
+      }
     },
     close() {
       if (state === 3 || closedByCaller) return;
@@ -867,6 +880,10 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
   }
 
   stream.on('data', handleData);
+  stream.on('end', () => {
+    if (state < 2) state = 2;
+    destroyAll();
+  });
   stream.on('error', err => failAndClose(err));
   stream.on('close', emitCloseOnce);
 

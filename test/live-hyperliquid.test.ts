@@ -234,8 +234,8 @@ test('Hyperliquid 下单应答分类：明确拒绝是 rejected，读不懂、�
     ['外层混有成交', () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ error: unmatched(1) }], filled: { oid: 1, totalSz: '0.5', avgPx: '3000' } } } }), 'uncertain'],
     ['整体拒绝混有挂单', () => json({ status: 'err', response: unmatched(1), resting: { oid: 1 } }), 'uncertain'],
     ['HTTP 422 携带成交体', () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { oid: 1, totalSz: '0.5', avgPx: '3000' } }] } } }, 422), 'uncertain'],
-    ['HTTP 429 纯文本', () => text('rate limited', 429), 'rejected', /HTTP 429/],
-    ['HTTP 422 纯文本', () => text('Failed to deserialize the JSON body', 422), 'rejected'],
+    ['HTTP 429 纯文本', () => text('rate limited', 429), 'uncertain', /HTTP 429/],
+    ['HTTP 422 纯文本', () => text('Failed to deserialize the JSON body', 422), 'uncertain'],
     ['HTTP 400 JSON', () => json({ error: 'bad' }, 400), 'rejected'],
     ['HTTP 500', () => text('upstream', 500), 'uncertain'],
     ['HTTP 502 JSON', () => json({ status: 'ok' }, 502), 'uncertain'],
@@ -418,7 +418,7 @@ test('Hyperliquid 撤单：结局一律以查单为准；被拒且仍在挂才�
   await assert.rejects(odd.connector.cancel(binding(), order(), send()), kind('uncertain', /读不懂/));
   const limited = setup();
   limited.venue.exchangeReplies.push(() => text('rate limited', 429));
-  await assert.rejects(limited.connector.cancel(binding(), order(), send()), kind('rejected'));
+  await assert.rejects(limited.connector.cancel(binding(), order(), send()), kind('uncertain'));
   // 发送前不成立。
   const gated = setup();
   await assert.rejects(gated.connector.cancel(binding(), order(), send(() => { throw new Error('stop'); })), kind('not-sent'));
@@ -1080,5 +1080,106 @@ test('hl-xyz-account.json（POSIX）：600 权限与重启重读', posix, async 
   } finally {
     acc.stop();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-2 Hyperliquid place/cancel：HTTP 429（JSON/纯文本）与未解析反代 HTML 400/422 一律归 uncertain', async () => {
+  const replies: [string, () => Response][] = [
+    ['429 JSON', () => json({ error: 'rate limited' }, 429)],
+    ['429 纯文本', () => text('Too Many Requests', 429)],
+    ['反代 HTML 400', () => new Response('<html>400 Bad Request</html>', { status: 400, headers: { 'content-type': 'text/html' } })],
+    ['反代 HTML 422', () => new Response('<html>422 Unprocessable</html>', { status: 422, headers: { 'content-type': 'text/html' } })],
+  ];
+  for (const [label, reply] of replies) {
+    const pCtx = setup();
+    pCtx.venue.exchangeReplies.push(reply);
+    await assert.rejects(pCtx.connector.place(binding(), order(), send()), kind('uncertain'), `place ${label}`);
+
+    const cCtx = setup();
+    cCtx.venue.exchangeReplies.push(reply);
+    await assert.rejects(cCtx.connector.cancel(binding(), order(), { ...send(), remoteId: '999' }), kind('uncertain'), `cancel ${label}`);
+  }
+});
+
+test('P1-5 Hyperliquid dexSnapshot 单飞：领队 429 不惊群，waiter 中止抛 VenueError(read-failed) 非 DOMException', async () => {
+  let clock = START;
+  let infoCalls = 0;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const fetchImpl = async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body ?? '{}')) as { type?: string };
+    if (body.type === 'metaAndAssetCtxs') {
+      infoCalls++;
+      if (infoCalls === 1) {
+        await new Promise<void>((resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+          firstGate.then(resolve);
+        });
+        return text('Too Many Requests', 429);
+      }
+    }
+    return json([], 404);
+  };
+  const market = createHyperliquidMarket({ fetchImpl, now: () => clock });
+  const ac1 = new AbortController(), ac2 = new AbortController(), ac3 = new AbortController();
+  const p1 = market.contract('ETHUSDT', ac1.signal);
+  const p2 = market.contract('ETHUSDT', ac2.signal);
+  const p3 = market.contract('ETHUSDT', ac3.signal);
+  ac3.abort();
+  await assert.rejects(p3, err => err instanceof VenueError && err.kind === 'read-failed' && !(err instanceof DOMException));
+  releaseFirst();
+  const [r1, r2] = await Promise.allSettled([p1, p2]);
+  assert.equal(r1.status, 'rejected');
+  assert.equal(r2.status, 'rejected');
+  assert.equal(infoCalls, 1, '领队 429 失败时同批 waiter 不得惊群重打');
+});
+
+test('P2-17 Hyperliquid：64 位 oid/tid 文本保真，findOrder 校验 reduceOnly / limitPx / tif 冲突', async () => {
+  const bigOid = '9007199254740993';
+  const bigTid = '9007199254740995';
+  const { venue } = setup();
+  const rawFetch = async (url: string, init: RequestInit): Promise<Response> => {
+    if (url.endsWith('/exchange')) {
+      return new Response(
+        `{"status":"ok","response":{"type":"order","data":{"statuses":[{"filled":{"oid":${bigOid},"totalSz":"0.5","avgPx":"3000.5"}}]}}}`,
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    const body = JSON.parse(String(init.body ?? '{}')) as { type?: string };
+    if (body.type === 'orderStatus') {
+      return new Response(
+        `{"status":"order","order":{"status":"filled","statusTimestamp":${START},"order":{"coin":"ETH","side":"B","limitPx":"3000.5","sz":"0","oid":${bigOid},"timestamp":${START},"origSz":"0.5","cloid":"${CLOID}","reduceOnly":false,"tif":"Ioc"}}}`,
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (body.type === 'userFillsByTime') {
+      return new Response(
+        `[{"coin":"ETH","px":"3000.5","sz":"0.5","side":"B","time":${START},"oid":${bigOid},"tid":${bigTid}}]`,
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return venue.fetch(url, init);
+  };
+  const market = createHyperliquidMarket({ fetchImpl: rawFetch, now: () => venue.clock });
+  const connector = createHyperliquidConnector({ credentials: () => key(), market, fetchImpl: rawFetch, now: () => venue.clock });
+  const placed = await connector.place(binding(), order(), send());
+  assert.equal(placed.remoteId, bigOid, '64 位 oid 不得因 JSON.parse 浮点舍入丢失精度');
+  const queried = await connector.query(binding(), order(), { signal: signal(), remoteId: bigOid });
+  assert.equal(queried?.remoteId, bigOid);
+  assert.equal(queried?.filledQuantity, '0.5');
+
+  // findOrder 校验 reduceOnly / limitPx / tif 冲突（同 cloid 字段不一致 -> read-failed）
+  for (const [label, override, pattern] of [
+    ['reduceOnly 不一致', { reduceOnly: true }, /只减仓/],
+    ['limitPx 不一致', { limitPx: '2999.0' }, /限价|价格/],
+    ['tif 不一致', { tif: 'Gtc' }, /有效类型|IOC/],
+  ] as [string, Row, RegExp][]) {
+    const ctx = setup();
+    ctx.venue.addOrder(7001, { coin: 'ETH', origSz: '0.5', limitPx: '3000.5', reduceOnly: false, tif: 'Ioc', ...override }, 'open', '0.5');
+    await assert.rejects(
+      ctx.connector.query(binding(), order(), { signal: signal(), remoteId: '7001' }),
+      kind('read-failed', pattern),
+      label,
+    );
   }
 });

@@ -5,6 +5,7 @@
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import { isRecord } from './http.ts';
 import { BITGET_PRODUCT_TYPE, type BitgetCredentials } from './bitget-signing.ts';
+import { bitgetIpProblem } from './permissions.ts';
 import { createVenueAccountStore, type VenueAccountBaseOptions } from './venue-account-store.ts';
 
 export const BITGET_ACCOUNT_FILE = 'bitget-account.json';
@@ -34,8 +35,8 @@ export interface BitgetAccountView {
 /** 交易所明确答复凭据不能用（密钥无效、权限不足、IP 不在白名单、UTA 账户、双向持仓等）；其余错误只表示暂时无法核实。 */
 export class BitgetAccountDenied extends Error {}
 
-/** 一次已签名 GET 的应答：HTTP 状态、信封的 code / msg / data。 */
-export interface BitgetReply { status: number; code: string | null; msg: string; data: unknown; requestTime: number | null }
+/** 一次已签名 GET 的应答：HTTP 状态、信封的 code / msg / data（以及可选原始载荷用于写拒单校验）。 */
+export interface BitgetReply { status: number; code: string | null; msg: string; data: unknown; requestTime: number | null; raw?: unknown }
 export type BitgetSignedGet = (key: BitgetCredentials, path: string, params: Record<string, string>, signal: AbortSignal) => Promise<BitgetReply>;
 export interface BitgetVerified { userId: string; warnings: string[] }
 
@@ -70,6 +71,8 @@ export async function verifyBitgetAccount(request: BitgetSignedGet, key: BitgetC
   const authorities = new Set((info.authorities as string[]).map(item => item.trim().toLowerCase()));
   if (!authorities.has(ORDER_WRITE)) throw new BitgetAccountDenied('该 API Key 没有合约订单读写权限（只读 Key 不能下单），请在 Bitget 开启「合约订单 读写」后重新保存');
   if (!authorities.has(POSITION_WRITE) && !authorities.has(POSITION_READ)) throw new BitgetAccountDenied('该 API Key 没有合约持仓读取权限，请在 Bitget 开启「合约持仓」后重新保存');
+  const ipProblem = bitgetIpProblem(info.ips);
+  if (ipProblem) throw new BitgetAccountDenied(`Bitget 拒绝了这组凭据：${ipProblem}`);
   const warnings = authorities.has(WITHDRAW) ? ['该 API Key 开启了提现权限，本平台不使用提现，建议在 Bitget 关闭'] : [];
   const account = await read('/api/v2/mix/account/account', { symbol: 'BTCUSDT', productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, '合约账户');
   if (!isRecord(account)) throw new Error('暂时无法向 Bitget 核实合约账户');

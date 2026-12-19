@@ -9,7 +9,7 @@ import { createBinanceConnector } from './binance.ts';
 import { createBybitConnector } from './bybit.ts';
 import { createOkxConnector } from './okx.ts';
 import type { FetchLike } from './http.ts';
-import { describe, validCredentials, type LiveCredentials } from './values.ts';
+import { describe, maskAccountId, validCredentials, type LiveCredentials } from './values.ts';
 
 /** The canary trades one account on each of these. */
 export const LIVE_VENUES = ['binance', 'bybit'] as const satisfies readonly Venue[];
@@ -23,8 +23,8 @@ export function readPrivateFile(path: string, name: string, onRead?: (bytes: Buf
   if (!isAbsolute(path)) throw new Error(`${name}必须是绝对路径`);
   if (process.platform !== 'linux' || typeof process.getuid !== 'function') throw new Error('实盘模式只在 Linux 上运行（需要检查文件属主与权限、按账户加进程锁）');
   let fd: number;
-  // Non-blocking, so a FIFO in place of the file fails the regular-file check instead of hanging the start.
-  try { fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK); }
+  // Non-blocking + O_NOFOLLOW, so a FIFO or symlink in place of the file fails before reading.
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0)); }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     throw Object.assign(new Error(`${name}无法打开：${code ?? '未知错误'}`), { code });
@@ -100,7 +100,7 @@ export async function holdAccountLocks(accounts: readonly { venue: string; accou
     for (const account of accounts) {
       const server = createServer(socket => socket.destroy());
       await new Promise<void>((resolve, reject) => {
-        server.once('error', error => reject((error as NodeJS.ErrnoException).code === 'EADDRINUSE' ? new Error(`${account.venue} 账户 ${account.accountId} 已被本机另一个实盘执行器占用`) : error));
+        server.once('error', error => reject((error as NodeJS.ErrnoException).code === 'EADDRINUSE' ? new Error(`${account.venue} 账户 ${maskAccountId(account.accountId)} 已被本机另一个实盘执行器占用`) : error));
         server.listen(`\0${prefix}/${account.venue}/${account.accountId}`, () => resolve());
       });
       server.unref();
@@ -130,6 +130,6 @@ export async function preflightLive(config: Pick<LiveConfig, 'accounts'>, connec
     const connector = connectors.find(item => item.venue === account.venue);
     if (!connector?.preflight) throw new Error(`${account.venue} 连接器没有启动检查，拒绝实盘启动`);
     try { await connector.preflight(account, { signal: AbortSignal.timeout(timeoutMs) }); }
-    catch (error) { throw new Error(`${account.venue} 账户 ${account.accountId} 启动检查未通过：${describe(error)}`); }
+    catch (error) { throw new Error(`${account.venue} 账户 ${maskAccountId(account.accountId)} 启动检查未通过：${describe(error)}`); }
   }
 }

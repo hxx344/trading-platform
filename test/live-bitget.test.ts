@@ -58,10 +58,11 @@ class FakeBitget {
   orders = new Map<string, Row>();
   fills: Row[] = [];
   pending: Row[] = [];
+  planPending: Row[] = [];
   positions: Row[] = [];
   settings: Row = { marginCoin: 'USDT', posMode: 'one_way_mode', marginMode: 'crossed', assetMode: 'single', available: '800.25' };
   accounts: Row[] = [{ marginCoin: 'USDT', accountEquity: '1000.5', usdtEquity: '1000.5', available: '800.25', crossedMaxAvailable: '790', unrealizedPL: '12.5', crossedMargin: '120' }];
-  info: Row = { userId: USER_ID, authorities: ['coor', 'coow', 'cpor', 'cpow'], ips: '', traderType: 'not_trader' };
+  info: Row = { userId: USER_ID, authorities: ['coor', 'coow', 'cpor', 'cpow'], ips: '203.0.113.7', traderType: 'not_trader' };
 
   count(path: string): number { return this.calls.filter(call => call.path === path).length; }
   last(path: string): Call { return this.calls.filter(call => call.path === path).at(-1)!; }
@@ -127,6 +128,13 @@ class FakeBitget {
         case 'GET /api/v2/mix/order/orders-pending': {
           const before = q('idLessThan'), limit = Number(q('limit') ?? 100);
           const page = this.pending.filter(row => row.symbol === q('symbol')).sort((a, b) => Number(b.orderId) - Number(a.orderId))
+            .filter(row => before === null || Number(row.orderId) < Number(before)).slice(0, limit);
+          return this.ok({ entrustedList: page.length ? page : null, endId: page.at(-1)?.orderId ?? null });
+        }
+        case 'GET /api/v2/mix/order/orders-plan-pending': {
+          const before = q('idLessThan'), limit = Number(q('limit') ?? 100), planType = q('planType');
+          const page = this.planPending.filter(row => row.symbol === q('symbol') && row.planType === planType)
+            .sort((a, b) => Number(b.orderId) - Number(a.orderId))
             .filter(row => before === null || Number(row.orderId) < Number(before)).slice(0, limit);
           return this.ok({ entrustedList: page.length ? page : null, endId: page.at(-1)?.orderId ?? null });
         }
@@ -928,4 +936,117 @@ test('Bitget 目录读取（P1-6）：等待方按自身 signal 竞速并统一�
   assert.ok((await pWaiter2).has('BTCUSDT'));
   assert.equal(calls, 2);
   releaseSlow();
+});
+
+test('P0-1/P1-6/P1-7/P2-18/P2-20 Bitget：拒单载荷冲突降级 uncertain，撤单归属冲突抛 OrderOwnerConflict，计划委托分页入 openOrders，IP 严格校验与账户文件有界读取', async () => {
+  // P0-1: REJECTED_CODES / denied / timestamp 拒单若夹带 data.orderId、异单 clientOid 或额外顶层字段，一律降级 uncertain
+  for (const body of [
+    { code: '40762', msg: 'exceeds balance', requestTime: START, data: { orderId: '88801' } },
+    { code: '40762', msg: 'exceeds balance', requestTime: START, data: { clientOid: 'foreignoid' } },
+    { code: '40009', msg: 'sign signature error', requestTime: START, data: { orderId: '88802' } },
+    { code: '40762', msg: 'exceeds balance', requestTime: START, data: null, extra: 'unexpected' },
+  ]) {
+    const { venue, connector } = setup();
+    venue.queue('/api/v2/mix/order/place-order', () => json(body, 400));
+    await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'), JSON.stringify(body));
+  }
+  // 撤单拒单 22001 若夹带 data.orderId 也必须降级 uncertain
+  {
+    const { venue, connector } = setup();
+    venue.queue('/api/v2/mix/order/cancel-order', () => json({ code: '22001', msg: 'No order to cancel', requestTime: START, data: { orderId: '88803' } }, 400));
+    await assert.rejects(connector.cancel(binding(), order(), send()), kind('uncertain'));
+  }
+
+  // P1-6: 撤单回执带异单 clientOid 时必须先抛 OrderOwnerConflict，而非降级 uncertain
+  {
+    const { venue, connector } = setup();
+    venue.queue('/api/v2/mix/order/cancel-order', () => venue.ok({ orderId: '1001', clientOid: 'foreignoid999' }));
+    await assert.rejects(
+      connector.cancel(binding(), order(), { ...send(), remoteId: '1001' }),
+      err => err instanceof OrderOwnerConflict && err.kind === 'uncertain',
+    );
+  }
+
+  // P1-7: orders-plan-pending 分页（>100 条 + 多 planType）全部纳入 openOrders，游标卡死报错
+  {
+    const { venue, connector } = setup();
+    for (let i = 0; i < 120; i++) venue.planPending.push({ symbol: 'ETHUSDT', orderId: String(9000 + i), planType: 'normal_plan' });
+    venue.planPending.push({ symbol: 'ETHUSDT', orderId: '9999', planType: 'profit_loss' });
+    venue.planPending.push({ symbol: 'ETHUSDT', orderId: '9998', planType: 'track_plan' });
+    const snap = await connector.account(binding(), ['ETHUSDT'], { signal: signal() });
+    assert.equal(snap.openOrders.length, 122);
+    assert.ok(snap.openOrders.some(item => item.remoteId === 'plan-9999'));
+    assert.ok(snap.openOrders.some(item => item.remoteId === 'plan-9998'));
+
+    // 计划委托翻页游标卡死 -> read-failed
+    const stuck = setup();
+    const page100 = Array.from({ length: 100 }, (_, i) => ({ symbol: 'ETHUSDT', orderId: String(8000 + i), planType: 'normal_plan' }));
+    stuck.venue.queue('/api/v2/mix/order/orders-plan-pending', () => stuck.venue.ok({ entrustedList: page100, endId: '8000' }));
+    stuck.venue.queue('/api/v2/mix/order/orders-plan-pending', () => stuck.venue.ok({ entrustedList: page100, endId: '8000' }));
+    await assert.rejects(stuck.connector.account(binding(), ['ETHUSDT'], { signal: signal() }), kind('read-failed', /重复|不前进/));
+  }
+
+  // P2-20: uTime 为 '0' 或 '' 时回落到 cTime
+  {
+    const { venue, connector } = setup();
+    venue.addOrder('1005', { uTime: '0', cTime: String(START - 777) });
+    venue.addFill('1005', 't5', '0.5', '3000.5');
+    const report = await connector.query(binding(), order(), { signal: signal(), remoteId: '1005' });
+    assert.equal(report?.updatedAt, START - 777);
+  }
+
+  // P2-18: Bitget API Key IP 白名单严格 net.isIP 校验，拒绝空值/通配符/非法 IP
+  const credentials = { apiKey: API_KEY, apiSecret: SECRET, passphrase: PASSPHRASE };
+  for (const badIps of ['', '*', '0.0.0.0/0', '::/0', '203.0.113.7,', '203.0.113.7,not-an-ip', '203.0.113.0/24']) {
+    const venue = new FakeBitget();
+    venue.info = { ...venue.info, ips: badIps };
+    const req = createBitgetSignedGet({ fetchImpl: venue.fetch, now: () => venue.clock });
+    await assert.rejects(
+      verifyBitgetAccount(req, credentials, signal()),
+      err => err instanceof BitgetAccountDenied && /IP/.test(err.message),
+      `ips=${JSON.stringify(badIps)}`,
+    );
+  }
+  // 合法 IPv4/IPv6 逗号列表放行
+  {
+    const venue = new FakeBitget();
+    venue.info = { ...venue.info, ips: '203.0.113.7, 2001:db8::1' };
+    const req = createBitgetSignedGet({ fetchImpl: venue.fetch, now: () => venue.clock });
+    const res = await verifyBitgetAccount(req, credentials, signal());
+    assert.equal(res.userId, USER_ID);
+  }
+});
+
+test('P2-18 venue-account-store（POSIX）：超大账户文件有界拒绝，remove 前文件被并发替换返回 409 不误删新文件', posix, async () => {
+  const ctx = accountSetup();
+  const account = ctx.create();
+  try {
+    await account.update(credentialsBody());
+    // 1) 超大文件（>8192 字节）在有界读取路径上被忽略
+    const huge = `${' '.repeat(9000)}${readFileSync(ctx.file, 'utf8')}`;
+    writeFileSync(ctx.file, huge, { mode: 0o600 });
+    assert.equal(account.credentials(), null);
+    assert.match(account.view().error, /过大|不是普通文件/);
+
+    // 2) 重新写入有效文件并在 beforeChange 回调中模拟外部并发替换文件：remove() 必须返回 409 且保留新文件
+    unlinkSync(ctx.file);
+    ctx.state.clock += 5_000;
+    await account.update(credentialsBody());
+    let mutateOnBeforeChange = false;
+    const ctx2 = accountSetup({
+      beforeChange: () => {
+        if (!mutateOnBeforeChange) return;
+        const next = JSON.parse(readFileSync(ctx2.file, 'utf8')) as Row;
+        writeFileSync(ctx2.file, JSON.stringify({ ...next, apiSecret: OTHER_SECRET, credentialVersion: 99 }), { mode: 0o600 });
+      },
+    });
+    const acc2 = ctx2.create();
+    try {
+      await acc2.update(credentialsBody());
+      mutateOnBeforeChange = true;
+      await assert.rejects(acc2.remove({}), contract(409, 'bitget_account_changed'));
+      assert.equal(existsSync(ctx2.file), true, '文件已被并发替换时绝不可误删新文件');
+      assert.equal((JSON.parse(readFileSync(ctx2.file, 'utf8')) as Row).apiSecret, OTHER_SECRET);
+    } finally { acc2.stop(); ctx2.cleanup(); }
+  } finally { account.stop(); ctx.cleanup(); }
 });

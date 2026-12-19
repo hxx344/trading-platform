@@ -174,17 +174,25 @@ function classify(reply: ParsedReply): Outcome {
 const failureText = (reply: ParsedReply): string =>
   `HTTP ${reply.status}${reply.label ? ` ${reply.label}` : ''}${reply.message ? `：${reply.message}` : ''}`;
 
-function writeFailure(reply: ParsedReply, outcome: Outcome, order?: { contract: string; text: string }): VenueError {
-  const what = order ? '委托' : '撤单';
+function isGateWriteRefusal(data: unknown, order?: { contract?: string; text?: string }): boolean {
+  if (!isRecord(data) || typeof data.label !== 'string') return false;
+  return Object.entries(data).every(([key, value]) =>
+    key === 'label'
+    || ((key === 'message' || key === 'detail') && typeof value === 'string')
+    || (key === 'text' && (value === '' || (order?.text !== undefined && value === order.text)))
+    || (key === 'contract' && (value === '' || (order?.contract !== undefined && value === order.contract))));
+}
+
+function writeFailure(reply: ParsedReply, outcome: Outcome, order?: { contract: string; text: string }, isPlace = false): VenueError {
+  const what = isPlace ? '委托' : '撤单';
   const definite = outcome === 'denied' || outcome === 'timestamp' || outcome === 'rejected';
-  const priceMoved = order && reply.label !== null && PRICE_REJECTIONS.has(reply.label);
-  if (priceMoved && (outcome !== 'rejected' || !isRecord(reply.data) || !Object.entries(reply.data).every(([key, value]) =>
-    key === 'label' || ((key === 'message' || key === 'detail') && typeof value === 'string')
-    || (key === 'text' && value === order.text) || (key === 'contract' && value === order.contract)))) {
-    return new VenueError('uncertain', 'Gate 价格拒单回报与委托信息冲突');
+  const priceMoved = isPlace && reply.label !== null && PRICE_REJECTIONS.has(reply.label);
+  // 全部明确拒单（含非价格拒单与撤单拒单）均须通过载荷白名单核验，有冲突或额外委托/成交字段一律降级 uncertain（P0-1/L039）。
+  if (definite && (!isGateWriteRefusal(reply.data, order) || (priceMoved && outcome !== 'rejected'))) {
+    return new VenueError('uncertain', `Gate ${what}拒单回报与委托信息冲突`);
   }
   return new VenueError(definite ? 'rejected' : 'uncertain', `Gate ${definite ? '拒绝' : '未确认'}${what}（${failureText(reply)}）`,
-    priceMoved ? { reasonCode: 'price_moved' } : undefined);
+    definite && priceMoved ? { reasonCode: 'price_moved' } : undefined);
 }
 
 const positionSideOf = (side: 'buy' | 'sell', reduceOnly: boolean): PositionSide =>
@@ -627,6 +635,25 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
             }
             if (rows.length < PAGE_SIZE) break;
           }
+          // 外部条件单/止盈止损（price_orders）可能在执行窗内触发成交，同样按活动委托纳入隔离（P1-7）。
+          const seenPriceOrders = new Set<string>();
+          for (let page = 0; ; page++) {
+            if (page >= MAX_ORDER_PAGES) throw new ShapeError(`条件委托超过 ${MAX_ORDER_PAGES} 页`);
+            const query = `contract=${encodeURIComponent(venueSymbol)}&status=open&limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`;
+            const rows = list(await read(key, `${GATE_FUTURES_PREFIX}/price_orders`, query, signal), '条件委托', PAGE_SIZE);
+            for (const item of rows) {
+              const row = record(item, '条件委托');
+              const initial = isRecord(row.initial) ? row.initial : null;
+              const contract = typeof initial?.contract === 'string' ? initial.contract : row.contract;
+              if (contract !== venueSymbol) throw new ShapeError('条件委托合约与请求不一致');
+              if (row.status !== undefined && row.status !== 'open') throw new ShapeError('条件委托状态不是 open');
+              const id = identifier(row.id, '条件委托编号');
+              if (seenPriceOrders.has(id)) throw new ShapeError('条件委托重复（翻页不前进）');
+              seenPriceOrders.add(id);
+              openOrders.push({ symbol, clientOrderId: null, remoteId: `price-${id}` });
+            }
+            if (rows.length < PAGE_SIZE) break;
+          }
         }
 
         const [rawPositions, catalog] = await Promise.all([
@@ -725,7 +752,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
         signal,
         guard(binding, key, beforeSend),
       );
-      if (outcome !== 'ok') throw writeFailure(reply, outcome, body);
+      if (outcome !== 'ok') throw writeFailure(reply, outcome, body, true);
 
       let orderId: string;
       try {
@@ -773,7 +800,8 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
 
     async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, expectedGateSpec }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
       const encodedText = encodeGateClientOrderId(request.clientOrderId);
-      if (!gateSymbolOf(request.symbol)) throw new VenueError('not-sent', 'Gate 撤单未发送：合约无效');
+      const resolved = gateSymbolOf(request.symbol);
+      if (!resolved) throw new VenueError('not-sent', 'Gate 撤单未发送：合约无效');
       const key = credentialsOf(binding, true);
       const byId = remoteId != null && /^\d{1,30}$/.test(remoteId);
       const lookupKey = byId ? remoteId! : encodedText;
@@ -789,16 +817,21 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       );
       let refused: string | null = null;
       if (outcome === 'nothing-to-cancel' || outcome === 'not-found') {
+        if (!isGateWriteRefusal(reply.data, { contract: resolved.venueSymbol, text: encodedText })) {
+          throw new VenueError('uncertain', 'Gate 撤单拒单回报与委托信息冲突');
+        }
         refused = failureText(reply);
       } else if (outcome !== 'ok') {
-        throw writeFailure(reply, outcome);
+        throw writeFailure(reply, outcome, { contract: resolved.venueSymbol, text: encodedText }, false);
       } else {
         const data = isRecord(reply.data) ? reply.data : null;
-        if (
-          !data
-          || (data.text !== undefined && data.text !== null && data.text !== '' && data.text !== encodedText)
-          || (byId && data.id !== undefined && data.id !== null && String(data.id) !== remoteId)
-        ) {
+        if (!data) throw new VenueError('uncertain', 'Gate 撤单应答读不懂');
+        let canceledId: string;
+        try { canceledId = checkedOrderId(data.id, byId ? remoteId : null); }
+        catch { throw new VenueError('uncertain', 'Gate 撤单应答读不懂'); }
+        // 泛化校验前先核对归属，避免把他人订单的 text 降级成普通 uncertain（P1-6）。
+        checkOrderOwner(canceledId, data.text, byId ? remoteId : null, encodedText, 'uncertain', GATE_TEXT_PATTERN);
+        if (data.text !== undefined && data.text !== null && data.text !== '' && data.text !== encodedText) {
           throw new VenueError('uncertain', 'Gate 撤单应答读不懂');
         }
       }
@@ -858,8 +891,11 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
           if (wanted && !wanted.has(symbol)) continue;
 
           const meta = catalog.get(venueSymbol);
-          // 交割/目录外非标合约不在永续目录中，无法换算合约乘数；跳过单条以免拖垮整个持仓视图。
-          if (!meta) continue;
+          // 指定合约查询时缺目录必须报错（防伪造空仓，P2-15）；全量视图跳过交割/目录外非标合约以免拖垮视图。
+          if (!meta) {
+            if (wanted !== null) throw new ShapeError(`缺少合约 ${venueSymbol} 的规格信息`);
+            continue;
+          }
           const contractSize = gateDecimal(meta.quanto_multiplier, '合约乘数', 'positive');
           const quantity = mul(absContracts, contractSize);
 

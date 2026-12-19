@@ -210,7 +210,7 @@ test('服务进程：配置 oil 时启动检查失败则拒绝启动并释放账
   const start = () => startService({ config, secrets, dir: join(dir, 'data'), port, app, oilFetch: binance.fetch });
   try {
     binance.restrictions = { ...binance.restrictions, enableWithdrawals: true };
-    await assert.rejects(start(), /原油执行账户启动检查未通过，拒绝启动：binance 账户 123456789 启动检查未通过：.*允许提现/);
+    await assert.rejects(start(), /原油执行账户启动检查未通过，拒绝启动：binance 账户 \*\*\*6789 启动检查未通过：.*允许提现/);
     binance.restrictions = { ...binance.restrictions, enableWithdrawals: false };
     // The failed start let go of the account lock and the database: a corrected start goes through.
     const run = await start();

@@ -289,3 +289,20 @@ test('nativeDetails 接入动态 okxConnector：无 oil 配置时详情正确返
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-4 verifyOkxAccount：严格 net.isIP 校验拒绝通配符/CIDR/空项，允许合法 IPv4/IPv6 列表', async () => {
+  const signal = AbortSignal.timeout(5_000);
+  for (const badIp of ['*', '0.0.0.0/0', '::/0', '*,1.2.3.4', '1.2.3.4,', '1.2.3.4,not-ip']) {
+    await assert.rejects(
+      verifyOkxAccount(VALID_INPUT, signal, {
+        fetchImpl: async () => okxJson({ code: '0', data: [{ uid: '12345678', perm: 'read_only,trade', ip: badIp, acctLv: '2', posMode: 'net_mode' }] }),
+      }),
+      err => err instanceof OkxAccountDenied && /IP/.test(err.message),
+      `ip=${badIp}`,
+    );
+  }
+  const ok = await verifyOkxAccount(VALID_INPUT, signal, {
+    fetchImpl: async () => okxJson({ code: '0', data: [{ uid: '12345678', perm: 'read_only,trade', ip: '1.2.3.4, 2001:db8::1', acctLv: '2', posMode: 'net_mode' }] }),
+  });
+  assert.equal(ok.userId, '12345678');
+});

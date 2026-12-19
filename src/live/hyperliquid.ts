@@ -140,7 +140,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       body = JSON.stringify({ action, nonce, signature: signL1Action(action, nonce, key.privateKey, true, vault, expiresAfter), vaultAddress: vault ?? null, expiresAfter });
     } catch { throw new VenueError('not-sent', `${profile.label} 请求签名失败，未发送`); }
     return exchange(fetchImpl, timeoutMs, {
-      url: HYPERLIQUID_EXCHANGE_URL, method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body, maxBytes: 256 * 1024, allowUnparsed: true,
+      url: HYPERLIQUID_EXCHANGE_URL, method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body, maxBytes: 256 * 1024, idKeys: ['oid', 'tid'], allowUnparsed: true,
     }, {
       signal,
       beforeSend: () => {
@@ -170,10 +170,9 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       }
       return data.statuses;
     }
-    // 400、422（格式）、429（限流）是交易所明确没有受理；其余读不懂的应答（含中间层的 408、499、5xx）结果未知。
-    const refusal = reply.data === undefined || typeof reply.data === 'string' || explicitError ||
-      (body && typeof body.error === 'string' && Object.keys(body).length === 1);
-    if (refusal && (reply.status === 400 || reply.status === 422 || reply.status === 429)) throw new VenueError('rejected', `${profile.label} 没有受理${what}（HTTP ${reply.status}）`);
+    // HTTP 429 限流与未解析的非 JSON 400/422/429（含代理/CDN HTML 或坏 JSON）一律按结果未知 uncertain（P1-2/L039/L212）。
+    const refusal = explicitError || (body !== null && typeof body.error === 'string' && Object.keys(body).length === 1);
+    if (refusal && (reply.status === 400 || reply.status === 422)) throw new VenueError('rejected', `${profile.label} 没有受理${what}（HTTP ${reply.status}）`);
     throw new VenueError('uncertain', `${profile.label} ${what}应答读不懂（HTTP ${reply.status}）`);
   }
 
@@ -218,6 +217,15 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       const id = checkedOrderId(inner.oid, byId ? remoteId : null);
       checkOrderOwner(id, inner.cloid, byId ? remoteId : null, cloid, kind, CLOID);
       if (inner.cloid !== cloid || inner.coin !== resolved.coin || inner.side !== (request.side === 'buy' ? 'B' : 'A')) throw new ShapeError('委托的自编号、合约或方向与请求不一致');
+      if (inner.reduceOnly !== undefined && (typeof inner.reduceOnly !== 'boolean' || inner.reduceOnly !== request.reduceOnly)) {
+        throw new ShapeError('委托的只减仓标记与请求不一致');
+      }
+      if (request.type === 'limit' && request.limitPrice !== null && inner.limitPx !== undefined) {
+        if (cmp(amount(inner.limitPx, '委托价格'), request.limitPrice) !== 0) throw new ShapeError('委托的限价与请求不一致');
+      }
+      if (inner.tif !== undefined && inner.tif !== null) {
+        if (inner.tif !== 'Ioc' && inner.tif !== 'FrontendMarket') throw new ShapeError('委托的有效方式不是 IOC');
+      }
       const quantity = amount(inner.origSz, '委托数量'), remaining = amount(inner.sz, '剩余数量', 'nonnegative');
       if (cmp(quantity, request.quantity) !== 0 || cmp(remaining, quantity) > 0) throw new ShapeError('委托数量与请求不一致');
       const state = typeof wrapper.status === 'string' ? wrapper.status : '';

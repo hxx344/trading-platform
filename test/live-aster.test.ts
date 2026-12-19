@@ -473,7 +473,8 @@ test('Aster 凭据核对：可交易、单向持仓、多资产关闭才通过�
   assert.match(await check(venue => venue.queue('GET /fapi/v3/accountWithJoinMargin', failure(-1000, 'busy', 503))), /^later:暂时无法/);
   assert.match(await check(venue => { venue.account.canTrade = 'yes'; }), /^later:暂时无法/);
   assert.match(await check(venue => venue.queue('GET /fapi/v3/positionSide/dual', failure(-1000, 'busy', 500))), /^later:暂时无法/);
-  assert.equal(await check(venue => venue.queue('GET /fapi/v3/multiAssetsMargin', failure(-1000, 'busy', 500))), 'ok', '多资产模式读不到时不阻止');
+  assert.match(await check(venue => venue.queue('GET /fapi/v3/multiAssetsMargin', failure(-1000, 'busy', 500))), /^later:暂时无法/, 'P2-18 多资产模式瞬时失败必须 fail-closed');
+  assert.match(await check(venue => { venue.multiAssets = 'no'; }), /^later:暂时无法/, 'P2-18 多资产模式非布尔值必须 fail-closed');
   const { venue, connector } = setup();
   venue.dual = true;
   await assert.rejects(connector.preflight!(binding(), { signal: signal() }), (error: unknown) => error instanceof PreflightError && /单向/.test((error as Error).message));
@@ -636,4 +637,127 @@ test('Aster 账户文件：权限不是 600 或内容无效时忽略，换成另
     assert.equal(ctx.account.credentials(), null);
     assert.match(ctx.account.view().error, /内容无效/);
   } finally { ctx.cleanup(); }
+});
+
+test('P0-1/P2-16/P2-20 Aster：-2010 与夹带订单字段的写/撤拒单归 uncertain，-4016/-4024 标 price_moved，EXPIRED_IN_MATCH 标 non_ioc，updateTime=0 回落 time', async () => {
+  // -2010 已移出 ORDER_REJECTIONS：必须归 uncertain，禁止当 rejected 重发
+  assert.equal(liveClient.ORDER_REJECTIONS.has(-2010), false);
+  const { venue, connector } = setup();
+  venue.queue('POST /fapi/v3/order', failure(-2010, 'NEW_ORDER_REJECTED'));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
+
+  // 明确拒单码（如 -2019 保证金不足）夹带 orderId / executedQty / 异单 clientOrderId 时必须降级 uncertain
+  for (const payload of [
+    { code: -2019, msg: 'Margin is insufficient.', orderId: 99901 },
+    { code: -2019, msg: 'Margin is insufficient.', executedQty: '0.1' },
+    { code: -2019, msg: 'Margin is insufficient.', clientOrderId: 'other-order' },
+  ]) {
+    venue.queue('POST /fapi/v3/order', () => json(payload, 400));
+    await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'), JSON.stringify(payload));
+  }
+
+  // 撤单拒单 -2011 夹带 orderId 时同样降级 uncertain
+  venue.queue('DELETE /fapi/v3/order', () => json({ code: -2011, msg: 'Unknown order sent.', orderId: 99902 }, 400));
+  await assert.rejects(connector.cancel(binding(), order(), send()), kind('uncertain'));
+
+  // P2-16: -4016 / -4024 归 price_moved；EXPIRED_IN_MATCH 归 non_ioc
+  for (const code of [-4016, -4024]) {
+    venue.queue('POST /fapi/v3/order', failure(code, 'Limit price limit exceeded'));
+    await assert.rejects(
+      connector.place(binding(), order(), send()),
+      (err: unknown) => err instanceof VenueError && err.kind === 'rejected' && err.reasonCode === 'price_moved',
+      String(code),
+    );
+  }
+  venue.addOrder({ status: 'EXPIRED_IN_MATCH', executedQty: '0', avgPrice: '0', updateTime: 0, time: START - 300 });
+  const queried = await connector.query(binding(), order(), { signal: signal() });
+  assert.equal(queried?.status, 'expired');
+  assert.equal(queried?.reasonCode, 'non_ioc');
+  assert.equal(queried?.updatedAt, START - 300, 'P2-20 updateTime=0 应回落至 time');
+});
+
+test('P1-3 Aster account()：无论 account.positions 还是 positionRisk 出现 LONG/SHORT 行即使零仓一律拒绝为非单向持仓', async () => {
+  const { venue, connector } = setup();
+  venue.risk = [{ symbol: 'ETHUSDT', positionSide: 'LONG', positionAmt: '0', entryPrice: '0', markPrice: '3000', unRealizedProfit: '0', leverage: '5', marginType: 'cross', liquidationPrice: '0', updateTime: START }];
+  await assert.rejects(connector.account(binding(), ['ETHUSDT'], { signal: signal() }), kind('read-failed', /单向持仓/));
+  venue.risk = [];
+  venue.account.positions = [{ symbol: 'BTCUSDT', positionSide: 'SHORT', positionAmt: '0.000' }];
+  await assert.rejects(connector.account(binding(), ['ETHUSDT'], { signal: signal() }), kind('read-failed', /单向持仓/));
+});
+
+test('P1-5 Aster 目录与资金费周期单飞：领队 429 不惊群，waiter 中止统一抛 VenueError(read-failed) 非 DOMException', async () => {
+  let clock = START;
+  let infoCalls = 0;
+  let fundingCalls = 0;
+  let releaseInfo!: () => void;
+  let releaseFunding!: () => void;
+  const infoGate = new Promise<void>(resolve => { releaseInfo = resolve; });
+  const fundingGate = new Promise<void>(resolve => { releaseFunding = resolve; });
+  const fetchImpl = async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === '/fapi/v3/exchangeInfo') {
+      infoCalls++;
+      if (infoCalls === 1) {
+        await new Promise<void>((resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+          infoGate.then(resolve);
+        });
+        return json({ code: -1003, msg: 'Too many requests' }, 429);
+      }
+      return json({ timezone: 'UTC', serverTime: clock, symbols: [cryptoRow('BTCUSDT', 'BTC')] });
+    }
+    if (path === '/fapi/v3/fundingInfo') {
+      fundingCalls++;
+      await new Promise<void>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        fundingGate.then(resolve);
+      });
+      return json([{ symbol: 'BTCUSDT', fundingIntervalHours: 8 }]);
+    }
+    if (path === '/fapi/v3/premiumIndex') {
+      return json({ symbol: 'BTCUSDT', markPrice: '65000', indexPrice: '65000', lastFundingRate: '0.0001', nextFundingTime: clock + 3_600_000, time: clock });
+    }
+    return json({}, 404);
+  };
+  const client = new AsterClient({ budget: new RequestBudget({ limitPerMinute: 2_400, now: () => clock }), fetchImpl, timeoutMs: 1_000 });
+  const market = createAsterMarket({ client, now: () => clock });
+
+  // 1) 三个并发 waiter 共享同一在途 catalog 请求；领队遇 429 失败时仅发出 1 次请求，绝不惊群重试
+  const ac1 = new AbortController(), ac2 = new AbortController(), ac3 = new AbortController();
+  const p1 = market.catalog(ac1.signal);
+  const p2 = market.catalog(ac2.signal);
+  const p3 = market.catalog(ac3.signal);
+  ac3.abort();
+  await assert.rejects(p3, err => err instanceof VenueError && err.kind === 'read-failed' && !(err instanceof DOMException));
+  releaseInfo();
+  const [r1, r2] = await Promise.allSettled([p1, p2]);
+  assert.equal(r1.status, 'rejected');
+  assert.equal(r2.status, 'rejected');
+  assert.equal(infoCalls, 1, '领队 429 失败时同批 waiter 不得触发惊群二次请求');
+
+  // 2) fundingInfo 单飞：waiter 中止立返 VenueError('read-failed')（不泄漏 DOMException）
+  clock += 180_000;
+  const f1 = new AbortController(), f2 = new AbortController();
+  const c1 = market.contract('BTCUSDT', f1.signal);
+  const c2 = market.contract('BTCUSDT', f2.signal);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  f2.abort();
+  await assert.rejects(c2, err => err instanceof VenueError && err.kind === 'read-failed' && !(err instanceof DOMException));
+  releaseFunding();
+  assert.equal((await c1).fundingIntervalHours, 8);
+  assert.equal(fundingCalls, 1);
+});
+
+test('P2-19 Aster RequestBudget 时钟回拨保护：冷却期与已用权重随回拨平移不失真不冻结', () => {
+  let clock = START;
+  const budget = new RequestBudget({ limitPerMinute: 100, now: () => clock });
+  assert.equal(budget.take(40, 'normal'), null);
+  budget.cooldown(10_000, 'HTTP 429');
+  assert.equal(budget.state().coolingUntil, START + 10_000);
+  // 时钟回拨 60 秒：冷却期剩余仍为 10 秒（不会变成 70 秒冻结），已用权重仍在 1 分钟窗内
+  clock -= 60_000;
+  assert.equal(budget.state().coolingUntil, clock + 10_000);
+  assert.equal(budget.state().usedLastMinute, 40);
+  clock += 10_000;
+  assert.equal(budget.state().coolingUntil, null);
 });

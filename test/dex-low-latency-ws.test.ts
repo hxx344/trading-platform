@@ -171,6 +171,7 @@ test('低延迟 WS：禁压缩握手、101 同包尾随帧、拆包黏包、分�
   const ws = createLowLatencyWs(`ws://127.0.0.1:${addr.port}/public/ws`, { env: {} });
   assert.equal(ws.lowLatency, true);
   assert.equal(ws.readyState, 0);
+  assert.throws(() => ws.send('before-open'), /尚未处于已连接状态/);
   states.push(ws.readyState);
 
   ws.onopen = () => {
@@ -222,7 +223,7 @@ test('低延迟 WS：禁压缩握手、101 同包尾随帧、拆包黏包、分�
   assert.equal(closes, 1);
   assert.equal(errors, 0);
   assert.deepEqual(states, [0, 1, 3]);
-  assert.throws(() => ws.send('after-close'));
+  assert.doesNotThrow(() => ws.send('after-close'), 'P1-10: CLOSED 态 send 不应同步抛错');
 });
 
 test('低延迟 WS：拒绝违规扩展与 RSV1、拒绝错误 Accept、连接被拒不漏错误', { timeout: 10_000 }, async t => {
@@ -648,4 +649,44 @@ test('游标接收缓冲区与预填充掩码池：高频多帧 (>260 帧) 与�
   } finally {
     server.close();
   }
+});
+
+test('P1-10 低延迟 WS：对端 TCP 半关闭（FIN / !writable）窗口调用 send() 绝不同步抛错且安全收口 CLOSED', { timeout: 10_000 }, async t => {
+  let serverConn: net.Socket | null = null;
+  const server = net.createServer(conn => {
+    serverConn = conn;
+    let buf = Buffer.alloc(0);
+    conn.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      const req = buf.subarray(0, end).toString('latin1');
+      const keyMatch = /sec-websocket-key:\s*([^\r\n]+)/i.exec(req);
+      const accept = createHash('sha1').update(`${keyMatch![1]!.trim()}${WS_GUID}`).digest('base64');
+      conn.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`, 'latin1');
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  trackServer(t, server);
+  const port = (server.address() as net.AddressInfo).port;
+
+  let opened!: () => void;
+  const openDone = new Promise<void>(resolve => { opened = resolve; });
+  let closed = 0;
+  const ws = createLowLatencyWs(`ws://127.0.0.1:${port}/halfclose`, { env: {} });
+  ws.onopen = () => { opened(); };
+  ws.onclose = () => { closed++; };
+  await openDone;
+  assert.equal(ws.readyState, 1);
+
+  // 对端发送 TCP FIN（半关闭），随后在微任务/定时器窗口连续调用 ws.send() 模拟心跳：绝不得同步抛出未捕异常
+  serverConn!.end();
+  for (let i = 0; i < 5; i++) {
+    assert.doesNotThrow(() => ws.send(`heartbeat-${i}`), `半关闭窗口第 ${i} 次 send 不可同步抛错`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await waitUntil(() => closed >= 1 && ws.readyState === 3);
+  assert.equal(closed, 1);
+  assert.equal(ws.readyState, 3);
+  assert.doesNotThrow(() => ws.send('after-halfclose'));
 });

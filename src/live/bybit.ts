@@ -12,7 +12,7 @@ import {
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, bybitAccountProblem, bybitIpProblem, bybitPermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, createPageCursorGuard, describe, hedgeClose, identifier, isBybitWriteRefusal, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, sameLiveCredentials, validCredentials, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, createPageCursorGuard, describe, firstTimestamp, hedgeClose, identifier, isBybitWriteRefusal, list, maskAccountId, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, sameLiveCredentials, validCredentials, type LiveCredentials } from './values.ts';
 
 export interface BybitConnectorOptions {
   nativeSpreads?: boolean;
@@ -191,7 +191,9 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       try { reply = await exchange(fetchImpl, timeoutMs, { url: `${HOST}${path}${query ? `?${query}` : ''}`, method, headers, ...(body === undefined ? {} : { body }) }, { signal, ...(mutation ? { beforeSend: guard } : {}) }); }
       catch (error) {
         // The first transmission was already refused; a retry stopped before sending leaves that refusal as the answer.
-        if (attempt > 0 && error instanceof VenueError && error.kind === 'not-sent') throw new VenueError('rejected', `Bybit 时间戳被拒后未重发：${error.message}`);
+        if (attempt > 0 && error instanceof VenueError && error.kind === 'not-sent') {
+          throw new VenueError('rejected', `Bybit 时间戳被拒后未重发：${error.message}`, error.reasonCode ? { reasonCode: error.reasonCode } : undefined);
+        }
         throw error;
       }
       const failure = classify(reply);
@@ -209,6 +211,9 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       if (mutation && (failure.kind === 'rejected' || failure.kind === 'timestamp')) {
         if (!isBybitWriteRefusal(reply.data, params.orderLinkId)) {
           throw new VenueError('uncertain', 'Bybit 拒单回报与委托信息冲突');
+        }
+        if (failure.kind === 'rejected' && failure.code === 10001 && typeof params.symbol === 'string') {
+          modes.delete(bindingKey(binding, params.symbol));
         }
         const priceMoved = path === '/v5/order/create' && failure.kind === 'rejected' && failure.code === 110003;
         throw new VenueError('rejected', failure.message, priceMoved ? { reasonCode: 'price_moved' } : undefined);
@@ -322,7 +327,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
         || row.rejectReason === 'EC_BySelfMatch' || row.rejectReason === 'EC_StopBySelfMatch' || row.rejectReason === 'EC_CancelByMMP';
       return {
         clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side: request.side, quantity, filledQuantity, averagePrice,
-        status, terminal: Object.hasOwn(ORDER_TERMINAL, statusText), updatedAt: millis(row.updatedTime ?? row.createdTime, '委托更新时间'),
+        status, terminal: Object.hasOwn(ORDER_TERMINAL, statusText), updatedAt: millis(firstTimestamp(row.updatedTime, row.createdTime), '委托更新时间'),
         ...(status === 'canceled' && isZero(filledQuantity) && nonIoc ? { reasonCode: 'non_ioc' as const } : {}),
       };
     } catch (error) {
@@ -335,7 +340,8 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
   async function chaseOrderOpen(binding: AccountBinding, symbol: string, side: 'buy' | 'sell', signal: AbortSignal): Promise<boolean> {
     for (const item of await pages(binding, '/v5/order/realtime', { category: 'linear', symbol, openOnly: '0', limit: String(PAGE_SIZE) }, 'nextPageCursor', signal, 'linear')) {
       const row = record(item, '活动委托');
-      if (row.symbol !== symbol || Object.hasOwn(ORDER_TERMINAL, row.orderStatus as string) || sideOf(row.side) !== side) continue;
+      if (row.symbol !== symbol) throw new ShapeError('活动委托合约与请求不一致');
+      if (Object.hasOwn(ORDER_TERMINAL, row.orderStatus as string) || sideOf(row.side) !== side) continue;
       if (row.createType === 'CreateByChaseOrder' || typeof row.orderLinkId !== 'string' || row.orderLinkId === '') return true;
     }
     return false;
@@ -597,7 +603,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
 
     ledger: (binding: AccountBinding, symbol: string, window: { from: number; to: number }, { signal }: CallOptions) => reading(async (): Promise<LedgerEntry[]> => {
       const baseCoin = BASE_COINS[symbol];
-      if (!baseCoin || !Number.isSafeInteger(window.from) || !Number.isSafeInteger(window.to) || window.from < 0 || window.to <= window.from) throw new VenueError('read-failed', '账单读取的合约或时间窗无效');
+      if (!baseCoin || !Number.isSafeInteger(window.from) || !Number.isSafeInteger(window.to) || window.from < 0 || window.to <= window.from || window.to - window.from > MAX_STRATEGY_WINDOW_MS) throw new VenueError('read-failed', '账单读取的合约或时间窗无效');
       const entries = new Map<string, LedgerEntry>();
       // Absent or empty means none: a trade row carries no funding, a settlement no fee.
       const cash = (value: unknown, name: string): string => value === undefined || value === null || value === '' ? '0' : cashAmount(value, name);
@@ -651,7 +657,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       const accountProblem = bybitAccountProblem((await signed(binding, 'GET', '/v5/account/info', {}, { signal })).unifiedMarginStatus);
       if (accountProblem) throw new PreflightError(accountProblem);
       const uid = await readIdentity(binding, signal);
-      if (uid !== binding.accountId) throw new PreflightError(`Bybit 密钥属于用户 ${uid}，与配置的账户 ${binding.accountId} 不一致`);
+      if (uid !== binding.accountId) throw new PreflightError(`Bybit 密钥属于用户 ${maskAccountId(uid)}，与配置的账户 ${maskAccountId(binding.accountId)} 不一致`);
     }),
 
     instrument: (symbol: string, { signal }: CallOptions) => reading(async (): Promise<Instrument> => {
@@ -857,7 +863,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       }
       for (let from = window.from; from <= window.to; from += STRATEGY_SEGMENT_MS) {
         const to = Math.min(from + STRATEGY_SEGMENT_MS, window.to);
-        const range = { beginTimeE0: String(Math.floor((from + offset) / 1000) - 1), endTimeE0: String(Math.ceil((to + offset) / 1000)) };
+        const range = { beginTimeE0: String(Math.floor((from + offset) / 1000) - 1), endTimeE0: String(Math.floor((to + offset) / 1000) + 1) };
         for (const item of await pages(binding, '/v5/strategy/list', strategyQuery(symbol, { status: '3', ...range }), 'nextCursor', signal)) {
           const report = strategyReport(item, null);
           if (inWindow(report)) keep(report);

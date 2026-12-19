@@ -8,7 +8,7 @@ import { VenueError, checkOrderOwner, nativePositionAssetClass, type AccountBala
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, binanceIpProblem, binancePermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cacheBounded, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, isPlainCodeMsgRefusal, sameLiveCredentials, validCredentials, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, checkedOrderId, describe, firstTimestamp, hedgeClose, identifier, list, maskAccountId, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, isPlainCodeMsgRefusal, sameLiveCredentials, validCredentials, type LiveCredentials } from './values.ts';
 
 export type { LiveCredentials } from './values.ts';
 export interface BinanceConnectorOptions {
@@ -196,7 +196,9 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       try { reply = await exchange(fetchImpl, timeoutMs, request, { signal, ...(mutation ? { beforeSend: guard } : {}) }); }
       catch (error) {
         // The first transmission was already refused; a retry stopped before sending leaves that refusal as the answer.
-        if (attempt > 0 && error instanceof VenueError && error.kind === 'not-sent') throw new VenueError('rejected', `Binance 时间戳被拒后未重发：${error.message}`);
+        if (attempt > 0 && error instanceof VenueError && error.kind === 'not-sent') {
+          throw new VenueError('rejected', `Binance 时间戳被拒后未重发：${error.message}`, error.reasonCode ? { reasonCode: error.reasonCode } : undefined);
+        }
         throw error;
       }
       const failure = classify(reply);
@@ -214,6 +216,9 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         // 只认纯拒单应答。夹带订单号、成交信息或其他订单的标识时，仍须按原号核对（L039）。
         if (!isPlainCodeMsgRefusal(reply.data, allowedEcho)) {
           throw new VenueError('uncertain', 'Binance 拒单回报与委托信息冲突');
+        }
+        if (failure.kind === 'rejected' && failure.code === -4061) {
+          modes.delete(bindingKey(binding));
         }
         const priceMoved = endpoint.method === 'POST' && failure.kind === 'rejected' && (failure.code === -4016 || failure.code === -4024);
         throw new VenueError('rejected', failure.message, priceMoved ? { reasonCode: 'price_moved' } : undefined);
@@ -268,7 +273,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       if (!isZero(filledQuantity) && averagePrice === null) throw new ShapeError('有成交但没有成交均价');
       return {
         clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side, quantity, filledQuantity, averagePrice,
-        status, terminal: Object.hasOwn(TERMINAL, row.status as string), updatedAt: millis(row.updateTime ?? row.time, '委托更新时间'),
+        status, terminal: Object.hasOwn(TERMINAL, row.status as string), updatedAt: millis(firstTimestamp(row.updateTime, row.time), '委托更新时间'),
         // EXPIRED_IN_MATCH 是自成交保护，普通 IOC 到期为 EXPIRED。
         ...(row.status === 'EXPIRED_IN_MATCH' && isZero(filledQuantity) ? { reasonCode: 'non_ioc' as const } : {}),
       };
@@ -705,7 +710,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       if (record(await signed(binding, routes.config, {}, { signal }), '账户配置').canTrade !== true) throw new PreflightError('Binance 合约账户当前不可交易');
       await readMode(binding, signal);
       const uid = await readIdentity(binding, signal);
-      if (uid !== binding.accountId) throw new PreflightError(`Binance 密钥属于 UID ${uid}，与配置的账户 ${binding.accountId} 不一致`);
+      if (uid !== binding.accountId) throw new PreflightError(`Binance 密钥属于 UID ${maskAccountId(uid)}，与配置的账户 ${maskAccountId(binding.accountId)} 不一致`);
     }),
 
     instrument: (symbol: string, { signal }: CallOptions) => reading(async () => {

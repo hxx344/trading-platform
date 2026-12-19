@@ -1,5 +1,6 @@
 // Field readers for venue answers. A malformed field throws a ShapeError; each call site decides what it means
 // (read-failed for a read, uncertain for the answer to a write).
+import { VenueError } from '../connector.ts';
 import { cmp, decimal, type Sign } from '../decimal.ts';
 import { isRecord } from './http.ts';
 
@@ -98,6 +99,26 @@ export function checkedOrderId(value: unknown, expected?: string | null): string
 }
 export const describe = (error: unknown): string => error instanceof Error ? error.message.slice(0, 160) : '未知错误';
 
+/** Masks a live account UID or identifier for error/log output (`***1234`, or `***` when short/empty). */
+export function maskAccountId(id: string | null | undefined): string {
+  if (!id) return '***';
+  const trimmed = id.trim();
+  return trimmed.length > 4 ? `***${trimmed.slice(-4)}` : '***';
+}
+
+/** Waits on a shared single-flight promise while respecting this caller's AbortSignal (never leaks DOMException, L206). */
+export function untilAborted<T>(flight: Promise<T>, signal: AbortSignal, message = '读取已取消'): Promise<T> {
+  if (signal.aborted) return Promise.reject(new VenueError('read-failed', message));
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new VenueError('read-failed', message));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race([flight, aborted]).finally(() => {
+    signal.removeEventListener('abort', onAbort);
+  });
+}
+
 /** passphrase: OKX only (docs/oil.md section 10); the other venues' keys never carry one. */
 export interface LiveCredentials { apiKey: string; apiSecret: string; passphrase?: string }
 /**
@@ -136,6 +157,11 @@ export const hedgeClose = (side: 'buy' | 'sell', positionSide: 'long' | 'short')
 export function sameLiveCredentials(a: LiveCredentials, b: LiveCredentials): boolean {
   return a.apiKey === b.apiKey && a.apiSecret === b.apiSecret && (a.passphrase ?? '') === (b.passphrase ?? '');
 }
+
+/** Returns the first present non-zero timestamp value (treating '', 0, '0', null, undefined as absent, P2-20). */
+export const firstTimestamp = (primary: unknown, fallback: unknown): unknown => (
+  primary !== undefined && primary !== null && primary !== '' && primary !== 0 && primary !== '0' ? primary : fallback
+);
 
 /** Tracks seen pagination cursors across a multi-page listing so oscillating or stalled cursors fail fast (L093). */
 export function createPageCursorGuard(
@@ -178,4 +204,25 @@ export function isBybitWriteRefusal(data: unknown, orderLinkId?: unknown): boole
   if (data.retExtInfo != null && (!isRecord(data.retExtInfo) || Object.keys(data.retExtInfo).length > 0)) return false;
   return data.result == null || (isRecord(data.result) && Object.entries(data.result).every(([key, value]) =>
     (key === 'orderId' && value === '') || (key === 'orderLinkId' && (value === '' || (orderLinkId !== undefined && value === orderLinkId)))));
+}
+
+/** Verifies a Bitget V2 refusal envelope carries no non-empty orderId, fill, or foreign clientOid (L039/L212). */
+export function isBitgetWriteRefusal(
+  raw: unknown,
+  allowedEcho?: Readonly<{ clientOid?: string; symbol?: string }>,
+): boolean {
+  if (!isRecord(raw) || typeof raw.code !== 'string' || !/^\d{1,8}$/.test(raw.code)) return false;
+  if (!Object.keys(raw).every(key => ['code', 'msg', 'requestTime', 'data'].includes(key))) return false;
+  if (raw.msg !== undefined && typeof raw.msg !== 'string') return false;
+  if (raw.requestTime !== undefined && !(typeof raw.requestTime === 'number' && Number.isSafeInteger(raw.requestTime)) && !(typeof raw.requestTime === 'string' && /^\d{1,16}$/.test(raw.requestTime))) return false;
+  const payload = raw.data;
+  if (payload === undefined || payload === null || payload === '') return true;
+  if (Array.isArray(payload)) return payload.length === 0;
+  if (!isRecord(payload)) return false;
+  return Object.entries(payload).every(([key, value]) => {
+    if (key === 'orderId') return value === '' || value === null || value === undefined;
+    if (key === 'clientOid') return value === '' || value === null || value === undefined || (allowedEcho?.clientOid !== undefined && value === allowedEcho.clientOid);
+    if (key === 'symbol') return value === '' || value === null || value === undefined || (allowedEcho?.symbol !== undefined && value === allowedEcho.symbol);
+    return false;
+  });
 }

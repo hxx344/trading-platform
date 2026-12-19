@@ -12,7 +12,7 @@ import { ASTER_NATIVE_DEFAULT_LIMIT, asterContractRule, asterInstrument, asterLi
 import type { FetchLike } from './http.ts';
 import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from './native-symbols.ts';
 import { PreflightError } from './permissions.ts';
-import { ShapeError, amount, cashAmount, checkedOrderId, describe, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record } from './values.ts';
+import { ShapeError, amount, cashAmount, checkedOrderId, describe, firstTimestamp, identifier, isPlainCodeMsgRefusal, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record } from './values.ts';
 
 export interface AsterConnectorOptions {
   /** 当前可用的凭据；null 表示未配置、已移除或与别的 ASTER 模块共用。每次调用都重新取，连接器不留私钥。 */
@@ -32,8 +32,8 @@ export const ASTER_NATIVE_REQUEST_VALIDITY_MS = 120_000;
 /** 官方 v3 文档的 newClientOrderId 规则。 */
 const CLIENT_ID = /^[.A-Z:/a-z0-9_-]{1,36}$/;
 const ORDER_ID = /^\d{1,30}$/;
-/** 下单与撤单的明确拒绝：拆单用的集合（含只减仓、最小名义金额）加上持仓方向与账户设置不符（-4061）。 */
-const NATIVE_ORDER_REJECTIONS: ReadonlySet<number> = new Set([...UNWIND_ORDER_REJECTIONS, -4061]);
+/** 下单与撤单的明确拒绝：拆单用的集合（含只减仓、最小名义金额）加上持仓方向不符（-4061）与价格上限/下限保护（-4016/-4024）。 */
+const NATIVE_ORDER_REJECTIONS: ReadonlySet<number> = new Set([...UNWIND_ORDER_REJECTIONS, -4061, -4016, -4024]);
 const TERMINAL: Record<string, OrderStatus> = { FILLED: 'filled', CANCELED: 'canceled', EXPIRED: 'expired', EXPIRED_IN_MATCH: 'expired', REJECTED: 'rejected' };
 const WORKING: Record<string, OrderStatus> = { NEW: 'new', PENDING_NEW: 'new', PARTIALLY_FILLED: 'partially-filled' };
 /** 超过这么多个合约就一次读全部活动委托（权重 40），否则逐个合约读（各 1）。 */
@@ -115,7 +115,9 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
       if (!isZero(filledQuantity) && averagePrice === null) throw new ShapeError('有成交但没有成交均价');
       return {
         clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side, quantity, filledQuantity, averagePrice,
-        status, terminal: Object.hasOwn(TERMINAL, state), updatedAt: millis(row.updateTime ?? row.time, '委托更新时间'),
+        status, terminal: Object.hasOwn(TERMINAL, state), updatedAt: millis(firstTimestamp(row.updateTime, row.time), '委托更新时间'),
+        // EXPIRED_IN_MATCH 是自成交保护，普通 IOC 到期为 EXPIRED。
+        ...(state === 'EXPIRED_IN_MATCH' && isZero(filledQuantity) ? { reasonCode: 'non_ioc' as const } : {}),
       };
     } catch (error) {
       if (error instanceof ShapeError) throw new VenueError(kind, `Aster 委托回报无法使用：${error.message}`);
@@ -196,11 +198,14 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
         const out = new Map<string, string>();
         for (const item of rows) {
           const row = record(item, name);
+          // 只要出现 LONG/SHORT 双向持仓行（即使零仓），账户就不是单向持仓（P1-3）。
+          if (row.positionSide === 'LONG' || row.positionSide === 'SHORT') {
+            throw new ShapeError('账户不是单向持仓');
+          }
           if (typeof row.symbol !== 'string' || !wanted.has(row.symbol)) continue;
           const size = cashAmount(row.positionAmt, `${name}数量`);
           if (row.positionSide !== 'BOTH') {
-            if (!isZero(size)) throw new ShapeError('账户不是单向持仓');
-            continue;
+            throw new ShapeError('账户不是单向持仓');
           }
           if (out.has(row.symbol)) throw new ShapeError(`${name}重复`);
           out.set(row.symbol, size);
@@ -251,7 +256,13 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
         reduceOnly: String(request.reduceOnly), newClientOrderId: request.clientOrderId, newOrderRespType: 'RESULT',
       };
       const { data, failure } = await signedWrite(binding, key, 'POST', params, '下单', { signal, beforeSend });
-      if (failure?.kind === 'rejected') throw new VenueError('rejected', `Aster 拒绝委托：${failure.message}`);
+      if (failure?.kind === 'rejected') {
+        if (!isPlainCodeMsgRefusal(data, { clientOrderId: request.clientOrderId, symbol: request.symbol })) {
+          throw new VenueError('uncertain', 'Aster 拒单回报与委托信息冲突');
+        }
+        const priceMoved = failure.code === -4016 || failure.code === -4024;
+        throw new VenueError('rejected', `Aster 拒绝委托：${failure.message}`, priceMoved ? { reasonCode: 'price_moved' } : undefined);
+      }
       if (failure) throw new VenueError('uncertain', `Aster 委托结果未知：${failure.message}`);
       return orderReport(data, request, 'uncertain');
     },
@@ -268,6 +279,9 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
       if (!failure) return orderReport(data, request, 'uncertain', remoteId);
       // -2011 与其余明确拒绝只说明撤单没被受理（委托可能已成交或已撤，也可能还在）；结局以查单为准。
       if (failure.kind !== 'rejected' && failure.code !== CANCEL_UNKNOWN_ORDER_CODE) throw new VenueError('uncertain', `Aster 撤单结果未知：${failure.message}`);
+      if (!isPlainCodeMsgRefusal(data, { clientOrderId: request.clientOrderId, symbol: request.symbol })) {
+        throw new VenueError('uncertain', 'Aster 撤单拒单回报与委托信息冲突');
+      }
       let report: OrderReport | null;
       try { report = await findOrder(key, request, signal, 'uncertain', remoteId); }
       catch (error) {

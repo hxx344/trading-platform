@@ -54,10 +54,9 @@ export async function verifyAsterAccount(client: AsterClient, credentials: Aster
   const mode = await read('/fapi/v3/positionSide/dual', 30, '持仓模式');
   if (mode.dualSidePosition === true) throw new AsterAccountDenied('Aster 账户须为单向持仓模式，请在 Aster 关闭双向持仓后再保存');
   if (mode.dualSidePosition !== false) throw new Error('暂时无法向 Aster 核实持仓模式');
-  let assets: Record<string, unknown> | null = null;
-  try { assets = await read('/fapi/v3/multiAssetsMargin', 30, '保证金模式'); }
-  catch (error) { if (error instanceof AsterAccountDenied) throw error; }
-  if (assets?.multiAssetsMargin === true) throw new AsterAccountDenied('Aster 账户须关闭多资产保证金模式（以 USDT 单独结算），请在 Aster 关闭后再保存');
+  const assets = await read('/fapi/v3/multiAssetsMargin', 30, '保证金模式');
+  if (assets.multiAssetsMargin === true) throw new AsterAccountDenied('Aster 账户须关闭多资产保证金模式（以 USDT 单独结算），请在 Aster 关闭后再保存');
+  if (assets.multiAssetsMargin !== false) throw new Error('暂时无法向 Aster 核实保证金模式');
 }
 
 function parseSaved(content: string): Saved {

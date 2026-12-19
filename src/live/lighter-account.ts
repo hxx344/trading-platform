@@ -228,8 +228,7 @@ export async function verifyLighterAccount(options: VerifyLighterAccountOptions)
       throw new Error(`暂时无法向 ${config.name} 核实账户信息`);
     }
   } else if (
-    acctReply.status === 404
-    || (acctReply.status < 500 && acctReply.status !== 429 && acctBody && typeof acctBody.code === 'number' && acctBody.code !== 200)
+    acctReply.status < 500 && acctReply.status !== 429 && acctBody !== null && typeof acctBody.code === 'number' && acctBody.code !== 200
   ) {
     throw new LighterAccountDenied(`${config.name} 未确认所填账户存在`);
   } else {
@@ -254,8 +253,7 @@ export async function verifyLighterAccount(options: VerifyLighterAccountOptions)
       throw new LighterAccountDenied(`${config.name} 该账户下未注册 API 密钥编号 ${key.apiKeyIndex}`);
     }
   } else if (
-    keysReply.status === 404
-    || (keysReply.status < 500 && keysReply.status !== 429 && keysBody && typeof keysBody.code === 'number' && keysBody.code !== 200)
+    keysReply.status < 500 && keysReply.status !== 429 && keysBody !== null && typeof keysBody.code === 'number' && keysBody.code !== 200
   ) {
     throw new LighterAccountDenied(`${config.name} 未确认 API 密钥编号 ${key.apiKeyIndex} 已注册`);
   } else {
@@ -279,9 +277,7 @@ export async function verifyLighterAccount(options: VerifyLighterAccountOptions)
     return { accountId: String(key.accountIndex), warnings: [] };
   }
   if (
-    nonceReply.status === 401
-    || nonceReply.status === 403
-    || (nonceReply.status < 500 && nonceReply.status !== 429 && nonceBody && typeof nonceBody.code === 'number' && nonceBody.code !== 200)
+    nonceReply.status < 500 && nonceReply.status !== 429 && nonceBody !== null && typeof nonceBody.code === 'number' && nonceBody.code !== 200
   ) {
     throw new LighterAccountDenied(`${config.name} 拒绝了该 API 私钥鉴权，请核对私钥、账户编号与 API 密钥编号`);
   }

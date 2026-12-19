@@ -11,7 +11,7 @@ import { bitgetDecimal, bitgetInstrument, bitgetSpecOf, bitgetSymbolOf, createBi
 import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetHeaders, bitgetQuery, type BitgetCredentials } from './bitget-signing.ts';
 import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase, verifiedEquityUnderlyingOf } from './native-symbols.ts';
 import { PreflightError } from './permissions.ts';
-import { ShapeError, checkedOrderId, createPageCursorGuard, describe, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, record } from './values.ts';
+import { ShapeError, checkedOrderId, createPageCursorGuard, describe, firstTimestamp, identifier, isBitgetWriteRefusal, list, millis, optionalCash, optionalMillis, optionalPositiveCash, record } from './values.ts';
 
 /** Bitget 只受理 ACCESS-TIMESTAMP 在服务器时间 30 秒内的请求（官方签名说明；过期答 40008）。 */
 const TIMESTAMP_WINDOW_MS = 30_000;
@@ -53,6 +53,8 @@ const NOT_FOUND: unique symbol = Symbol('bitget-not-found');
 const ORDER_STATES: Record<string, OrderStatus> = { live: 'new', partially_filled: 'partially-filled', filled: 'filled', canceled: 'canceled' };
 const TERMINAL_STATES = new Set(['filled', 'canceled']);
 const WORKING_STATES = new Set(['live', 'partially_filled']);
+/** 计划委托类型：普通计划委托、止盈止损、追踪委托，任意挂单均按外部活动委托隔离（P1-7）。 */
+const PLAN_TYPES = ['normal_plan', 'profit_loss', 'track_plan'] as const;
 
 type Outcome = 'ok' | 'rate' | 'denied' | 'timestamp' | 'not-found' | 'duplicate' | 'nothing-to-cancel' | 'rejected' | 'unknown';
 function classify(reply: BitgetReply): Outcome {
@@ -74,12 +76,15 @@ function toBitgetReply(reply: HttpReply): BitgetReply {
   const code = typeof body?.code === 'string' && /^\d{1,8}$/.test(body.code) ? body.code : null;
   let requestTime: number | null = null;
   try { requestTime = body ? optionalMillis(body.requestTime, '服务器时间') : null; } catch { requestTime = null; }
-  return { status: reply.status, code, msg: scrub(body?.msg), data: body?.data, requestTime };
+  return { status: reply.status, code, msg: scrub(body?.msg), data: body?.data, requestTime, raw: reply.data };
 }
 const failureText = (reply: BitgetReply): string => `HTTP ${reply.status}${reply.code === null ? '' : ` 错误码 ${reply.code}`}${reply.msg ? `：${reply.msg}` : ''}`;
-/** 写请求失败的归类：能证明没有执行的是 rejected，其余（含限流与 clientOid 重复）一律 uncertain。 */
-function writeFailure(reply: BitgetReply, outcome: Outcome, what: string): VenueError {
+/** 写请求失败的归类：能证明没有执行且响应载荷无冲突委托/成交字段的是 rejected，其余一律 uncertain（P0-1/L039）。 */
+function writeFailure(reply: BitgetReply, outcome: Outcome, what: string, allowedEcho?: { clientOid?: string; symbol?: string }): VenueError {
   const definite = outcome === 'denied' || outcome === 'timestamp' || outcome === 'rejected';
+  if (definite && !isBitgetWriteRefusal(reply.raw, allowedEcho)) {
+    return new VenueError('uncertain', `Bitget ${what}拒单回报与委托信息冲突`);
+  }
   return new VenueError(definite ? 'rejected' : 'uncertain', `Bitget ${definite ? '拒绝' : '未确认'}${what}（${failureText(reply)}）`);
 }
 const positionSideOf = (side: 'buy' | 'sell', reduceOnly: boolean): PositionSide => (side === 'buy') !== reduceOnly ? 'long' : 'short';
@@ -285,7 +290,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       if (!terminal) status = isZero(filled) ? 'new' : 'partially-filled';
       return {
         clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side: request.side, quantity, filledQuantity: filled, averagePrice,
-        status, terminal, updatedAt: millis(row.uTime ?? row.cTime, '委托更新时间'),
+        status, terminal, updatedAt: millis(firstTimestamp(row.uTime, row.cTime), '委托更新时间'),
       };
     } catch (error) {
       if (error instanceof ShapeError) throw new VenueError(kind, `Bitget 委托回报无法使用：${error.message}`);
@@ -377,6 +382,34 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
           checkCursor(next);
           cursor = next;
         }
+        // 计划委托（条件单/止盈止损/追踪委托）随时可能触发成交，分页纳入外部活动委托（P1-7）。
+        const seenPlanOrders = new Set<string>();
+        for (const planType of PLAN_TYPES) {
+          const checkPlanCursor = createPageCursorGuard('计划委托翻页不前进');
+          const seenInPlanType = new Set<string>();
+          let planCursor: string | undefined;
+          for (let page = 0; ; page++) {
+            if (page >= MAX_ORDER_PAGES) throw new ShapeError(`计划委托超过 ${MAX_ORDER_PAGES} 页`);
+            const data = record(await read(key, '/api/v2/mix/order/orders-plan-pending', {
+              productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, planType, limit: String(PAGE_SIZE), ...(planCursor ? { idLessThan: planCursor } : {}),
+            }, signal), '计划委托');
+            const rows = data.entrustedList === null || data.entrustedList === undefined ? [] : list(data.entrustedList, '计划委托', PAGE_SIZE);
+            for (const item of rows) {
+              const row = record(item, '计划委托');
+              if (row.symbol !== venueSymbol) throw new ShapeError('计划委托合约与请求不一致');
+              const id = identifier(row.orderId, '计划委托编号');
+              if (seenInPlanType.has(id)) throw new ShapeError('计划委托重复（翻页不前进）');
+              seenInPlanType.add(id);
+              if (seenPlanOrders.has(id)) continue;
+              seenPlanOrders.add(id);
+              openOrders.push({ symbol, clientOrderId: null, remoteId: `plan-${id}` });
+            }
+            if (rows.length < PAGE_SIZE) break;
+            const next = identifier(data.endId, '计划委托分页游标');
+            checkPlanCursor(next);
+            planCursor = next;
+          }
+        }
       }
       const seen = new Set<string>();
       for (const line of await allPositions(key, signal)) {
@@ -415,7 +448,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         orderType: request.type, ...(request.type === 'limit' ? { price: request.limitPrice!, force: 'ioc' } : {}), clientOid, reduceOnly: request.reduceOnly ? 'YES' : 'NO',
       };
       const { reply, outcome } = await call(key, 'POST', '/api/v2/mix/order/place-order', body, signal, guard(binding, key, beforeSend));
-      if (outcome !== 'ok') throw writeFailure(reply, outcome, '委托');
+      if (outcome !== 'ok') throw writeFailure(reply, outcome, '委托', { clientOid, symbol: spec.venueSymbol });
       let orderId: string | null;
       try {
         const data = record(reply.data, '下单回执');
@@ -457,12 +490,23 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       const { reply, outcome } = await call(key, 'POST', '/api/v2/mix/order/cancel-order', body, signal, guard(binding, key, beforeSend));
       // 撤单应答只说明是否受理（已成交或已撤的单答「无单可撤」）；委托的结局一律以查单为准。
       let refused: string | null = null;
-      if (outcome === 'nothing-to-cancel' || outcome === 'not-found') refused = failureText(reply);
-      else if (outcome !== 'ok') throw writeFailure(reply, outcome, '撤单');
+      if (outcome === 'nothing-to-cancel' || outcome === 'not-found') {
+        if (!isBitgetWriteRefusal(reply.raw, { clientOid, symbol: resolved.venueSymbol })) {
+          throw new VenueError('uncertain', 'Bitget 撤单拒单回报与委托信息冲突');
+        }
+        refused = failureText(reply);
+      } else if (outcome !== 'ok') throw writeFailure(reply, outcome, '撤单', { clientOid, symbol: resolved.venueSymbol });
       else {
         const data = isRecord(reply.data) ? reply.data : null;
-        if (!data || (data.clientOid !== undefined && data.clientOid !== null && data.clientOid !== '' && data.clientOid !== clientOid)
-          || (byId && data.orderId !== undefined && data.orderId !== null && String(data.orderId) !== remoteId)) throw new VenueError('uncertain', 'Bitget 撤单应答读不懂');
+        if (!data) throw new VenueError('uncertain', 'Bitget 撤单应答读不懂');
+        let canceledId: string;
+        try { canceledId = checkedOrderId(data.orderId, byId ? remoteId : null); }
+        catch { throw new VenueError('uncertain', 'Bitget 撤单应答读不懂'); }
+        // 泛化校验前先核对归属，避免把他人订单的 clientOid 降级成普通 uncertain（P1-6）。
+        checkOrderOwner(canceledId, data.clientOid, byId ? remoteId : null, clientOid, 'uncertain', CLIENT_ID);
+        if (data.clientOid !== undefined && data.clientOid !== null && data.clientOid !== '' && data.clientOid !== clientOid) {
+          throw new VenueError('uncertain', 'Bitget 撤单应答读不懂');
+        }
       }
       let report: OrderReport | null;
       try { report = await findOrder(key, request, signal, 'uncertain', remoteId); }

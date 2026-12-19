@@ -1220,3 +1220,155 @@ test('Lighter 回归（P0-1/P1-14/P1-15/P1-16）：64 位 bid_id/ask_id 成交�
     );
   }
 });
+
+test('P1-5/P1-8/P2-16/P2-18/P2-19 Lighter：单飞 429 防惊群与防 DOMException、fillsForOrder 倒序早停/空页游标/null账户、non_ioc、HTML 403 瞬态与时钟回拨', async () => {
+  // 1) P1-5: lighter-market readCatalog 单飞领队 429 不惊群，waiter 中止抛 VenueError('read-failed') 非 DOMException
+  let catalogCalls = 0;
+  let releaseCatalog!: () => void;
+  const catalogGate = new Promise<void>(resolve => { releaseCatalog = resolve; });
+  const market429 = createLighterMarket({
+    venue: 'lighter',
+    now: () => NOW_MS,
+    fetchImpl: async (_url, init) => {
+      catalogCalls++;
+      await new Promise<void>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        catalogGate.then(resolve);
+      });
+      return new Response('rate limited', { status: 429 });
+    },
+  });
+  const ac1 = new AbortController(), ac2 = new AbortController(), ac3 = new AbortController();
+  const c1 = market429.contract('BTCUSDT', ac1.signal);
+  const c2 = market429.contract('BTCUSDT', ac2.signal);
+  const c3 = market429.contract('BTCUSDT', ac3.signal);
+  ac3.abort();
+  await assert.rejects(c3, err => err instanceof VenueError && err.kind === 'read-failed' && !(err instanceof DOMException));
+  releaseCatalog();
+  const [rc1, rc2] = await Promise.allSettled([c1, c2]);
+  assert.equal(rc1.status, 'rejected');
+  assert.equal(rc2.status, 'rejected');
+  assert.equal(catalogCalls, 1, '领队 429 失败时同批 waiter 不得触发惊群二次请求');
+
+  // 2) P1-8: fillsForOrder 显式 sort_dir=desc、单条旧成交不得早停、空页带 cursor 拒绝、bid_account_id=null 不跳过
+  const req: OrderRequest = {
+    clientOrderId: 'pa1-111122223333444455556666-0',
+    symbol: 'BTCUSDT', side: 'buy', positionSide: 'long',
+    quantity: '0.5', type: 'limit', limitPrice: '80000', timeInForce: 'ioc', reduceOnly: false,
+  };
+  const coi = clientOrderIndexOf(req.clientOrderId);
+  const seenTradeUrls: string[] = [];
+  let tradeMode: 'single-old-then-fill' | 'empty-with-cursor' = 'single-old-then-fill';
+  let inactiveStatus = 'filled';
+  let inactiveFilled = '0.5';
+  let clock = NOW_MS;
+  const authDeadlines: number[] = [];
+
+  const qConnector = createLighterConnector({
+    venue: 'lighter',
+    credentials: () => keyOf('lighter'),
+    now: () => clock,
+    signerFactory: async cfg => {
+      const base = createStubSigner(cfg);
+      return {
+        ...base,
+        createAuthToken(deadlineSec) {
+          authDeadlines.push(deadlineSec);
+          return base.createAuthToken(deadlineSec);
+        },
+      };
+    },
+    signerProblem: () => null,
+    fetchImpl: async url => {
+      if (url.includes('/orderBookDetails')) return jsonResponse(sampleOrderBookDetails('lighter'));
+      if (url.includes('/orderBookOrders')) {
+        return jsonResponse({ code: 200, bids: [{ price: '80000', remaining_base_amount: '5' }], asks: [{ price: '80010', remaining_base_amount: '5' }] });
+      }
+      if (url.includes('/accountActiveOrders')) return jsonResponse({ code: 200, orders: [] });
+      if (url.includes('/accountOrders')) {
+        return jsonResponse({
+          code: 200,
+          orders: [{
+            order_id: '9001', market_index: 1, client_order_index: coi, owner_account_index: 123456,
+            is_ask: false, reduce_only: false, type: 'market', time_in_force: 'ioc', price: '80000',
+            initial_base_amount: '0.5', filled_base_amount: inactiveFilled,
+            status: inactiveStatus, created_at: clock, timestamp: clock,
+          }],
+        });
+      }
+      if (url.includes('/trades?')) {
+        seenTradeUrls.push(url);
+        const u = new URL(url);
+        assert.equal(u.searchParams.get('sort_dir'), 'desc', '必须显式请求倒序 sort_dir=desc');
+        if (tradeMode === 'empty-with-cursor') {
+          return jsonResponse({ code: 200, trades: [], next_cursor: 'stuck-empty' });
+        }
+        if (!u.searchParams.get('cursor')) {
+          // 首页仅 1 条远早于 orderAnchorMs 的无关成交：缺少两条严格递减时间戳，绝不可早停，必须翻下一页
+          return jsonResponse({
+            code: 200,
+            trades: [{ trade_id: '100', market_id: 1, bid_id: '7777', bid_account_id: 123456, size: '0.1', price: '79000', timestamp: clock - 3_600_000 }],
+            next_cursor: 'page-2',
+          });
+        }
+        // 第 2 页包含本单成交且 bid_account_id 为 null（不跳过）
+        return jsonResponse({
+          code: 200,
+          trades: [{ trade_id: '200', market_id: 1, bid_id: '9001', bid_account_id: null, bid_client_id: coi, size: '0.5', price: '80000', timestamp: clock }],
+          next_cursor: '',
+        });
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+
+  const filled = await qConnector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(filled?.status, 'filled');
+  assert.equal(filled?.filledQuantity, '0.5');
+  assert.equal(filled?.averagePrice, '80000');
+  assert.equal(seenTradeUrls.length, 2, '首页单条旧成交不得触发早停，应继续读取第 2 页');
+
+  tradeMode = 'empty-with-cursor';
+  await assert.rejects(
+    qConnector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) }),
+    err => err instanceof VenueError && err.kind === 'read-failed' && /游标循环|空页/.test(err.message),
+  );
+
+  // 3) P2-16: canceled-margin-not-allowed / canceled-reduce-only -> reasonCode='non_ioc'；canceled-too-much-slippage -> undefined
+  inactiveFilled = '0';
+  for (const [st, expectedReason] of [
+    ['canceled-margin-not-allowed', 'non_ioc'],
+    ['canceled-reduce-only', 'non_ioc'],
+    ['canceled-too-much-slippage', undefined],
+  ] as const) {
+    inactiveStatus = st;
+    const report = await qConnector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) });
+    assert.equal(report?.status, 'canceled', st);
+    assert.equal(report?.reasonCode, expectedReason, st);
+  }
+
+  // 4) P2-19: authCache 遇时钟回拨后刷新令牌，不沿用未来时刻签发的旧缓存；缺源时间戳的 REST 盘口不伪造 Quote.sourceTime
+  const authCountBeforeRollback = authDeadlines.length;
+  clock -= 60_000;
+  await qConnector.query(bindingOf('lighter'), req, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(authDeadlines.length, authCountBeforeRollback + 1, '时钟回拨时必须失效 authCache 重新签发令牌');
+  const quote = await qConnector.quote('BTCUSDT', { signal: AbortSignal.timeout(5_000) });
+  assert.equal(quote.sourceTime, null, 'REST 盘口缺少来源时间戳时 Quote.sourceTime 须为 null，绝不伪造 receivedAt');
+
+  // 5) P2-18: verifyLighterAccount 遇到反代 HTML 401/403/404 视为瞬态错误，绝不误判为永久 LighterAccountDenied
+  for (const status of [401, 403, 404]) {
+    await assert.rejects(
+      verifyLighterAccount({
+        venue: 'lighter',
+        key: keyOf('lighter'),
+        signal: AbortSignal.timeout(5_000),
+        now: () => NOW_MS,
+        signerFactory: async cfg => createStubSigner(cfg),
+        signerProblem: () => null,
+        fetchImpl: async () => new Response(`<html>${status} gateway</html>`, { status, headers: { 'content-type': 'text/html' } }),
+      }),
+      err => err instanceof Error && !(err instanceof LighterAccountDenied),
+      `HTML ${status} 不应误判为 LighterAccountDenied`,
+    );
+  }
+});

@@ -7,7 +7,7 @@ import { bandEdge, cmp, fromUnits, mul, units } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike } from './http.ts';
 import { adaptNativeWebSocket } from './low-latency-ws.ts';
 import { isNativeSymbol, knownEquityTickerOf, verifiedEquityBase } from './native-symbols.ts';
-import { ShapeError, cacheBounded, cashAmount, list, record } from './values.ts';
+import { ShapeError, cacheBounded, cashAmount, list, record, untilAborted } from './values.ts';
 
 export type LighterVenue = 'lighter' | 'rh-lighter';
 
@@ -198,6 +198,9 @@ export interface LighterBook {
   marketId: number;
   bids: LighterBookLevel[];
   asks: LighterBookLevel[];
+  /** 盘口原始来源时间戳（交易所未提供时为 null，绝不伪造 receivedAt）。 */
+  rawSourceTime: number | null;
+  /** 兼容 NativeVenueMarket 数值契约的展示时间（存在真实来源时间时等同 rawSourceTime，否则回落到 receivedAt）。 */
   sourceTime: number;
   receivedAt: number;
 }
@@ -371,7 +374,7 @@ export function createLighterMarket(options: LighterMarketOptions) {
     ?? (url => adaptNativeWebSocket(new globalThis.WebSocket(url)));
 
   let catalogCache: CatalogSnapshot | null = null;
-  let catalogLoading: Promise<CatalogSnapshot> | null = null;
+  let catalogFlight: { read: Promise<CatalogSnapshot>; owner: AbortSignal } | null = null;
   const contractCache = new Map<string, { contract: LighterContract; expiresAt: number }>();
 
   async function loadCatalog(signal: AbortSignal): Promise<CatalogSnapshot> {
@@ -405,20 +408,30 @@ export function createLighterMarket(options: LighterMarketOptions) {
   }
 
   async function readCatalog(signal: AbortSignal, maxAgeMs = catalogTtlMs): Promise<CatalogSnapshot> {
-    const time = now();
-    if (catalogCache && time >= catalogCache.receivedAt && time - catalogCache.receivedAt < Math.min(maxAgeMs, catalogTtlMs)) {
-      return catalogCache;
-    }
-    if (catalogLoading) {
-      try { return await catalogLoading; } catch { signal.throwIfAborted(); }
-    }
-    const pending = loadCatalog(signal);
-    catalogLoading = pending;
-    try {
-      catalogCache = await pending;
-      return catalogCache;
-    } finally {
-      if (catalogLoading === pending) catalogLoading = null;
+    const cancelMessage = `${config.name} 合约目录读取已取消`;
+    for (;;) {
+      if (signal.aborted) throw new VenueError('read-failed', cancelMessage);
+      const time = now();
+      if (catalogCache && time >= catalogCache.receivedAt && time - catalogCache.receivedAt < Math.min(maxAgeMs, catalogTtlMs)) {
+        return catalogCache;
+      }
+      const joined = catalogFlight;
+      if (joined) {
+        try { return await untilAborted(joined.read, signal, cancelMessage); }
+        catch (error) {
+          if (joined.owner.aborted && !signal.aborted) continue;
+          throw error;
+        }
+      }
+      const flight = { read: loadCatalog(signal), owner: signal };
+      flight.read.catch(() => undefined);
+      catalogFlight = flight;
+      try {
+        catalogCache = await flight.read;
+        return catalogCache;
+      } finally {
+        if (catalogFlight === flight) catalogFlight = null;
+      }
     }
   }
 
@@ -507,8 +520,9 @@ export function createLighterMarket(options: LighterMarketOptions) {
             const asks = aggregateLighterBookSide(bookObj.asks, '卖盘', false);
             if (cmp(bids[0]!.price, asks[0]!.price) >= 0) throw new ShapeError('盘口交叉');
             const receivedAt = now();
-            const sourceTime = normalizeLighterMillis(payload.timestamp) ?? receivedAt;
-            succeed({ venue, symbol: spec.symbol, marketId: spec.marketId, bids, asks, sourceTime, receivedAt });
+            const rawSourceTime = normalizeLighterMillis(payload.timestamp);
+            const sourceTime = rawSourceTime ?? receivedAt;
+            succeed({ venue, symbol: spec.symbol, marketId: spec.marketId, bids, asks, rawSourceTime, sourceTime, receivedAt });
           } catch (error) {
             fail(error instanceof Error ? error : new ShapeError('盘口解析失败'));
           }
@@ -534,8 +548,9 @@ export function createLighterMarket(options: LighterMarketOptions) {
           const asks = aggregateLighterBookSide(body.asks, '卖盘', false);
           if (cmp(bids[0]!.price, asks[0]!.price) >= 0) throw new ShapeError('盘口交叉');
           const receivedAt = now();
-          const sourceTime = normalizeLighterMillis(body.timestamp ?? body.last_updated_at) ?? receivedAt;
-          return { venue, symbol: spec.symbol, marketId: spec.marketId, bids, asks, sourceTime, receivedAt };
+          const rawSourceTime = normalizeLighterMillis(body.timestamp ?? body.last_updated_at);
+          const sourceTime = rawSourceTime ?? receivedAt;
+          return { venue, symbol: spec.symbol, marketId: spec.marketId, bids, asks, rawSourceTime, sourceTime, receivedAt };
         }
       } else {
         restError = new VenueError('read-failed', `${config.name} 盘口读取失败（HTTP ${reply.status}）`);

@@ -62,11 +62,27 @@ export class RequestBudget {
   private reported: { minute: number; weight: number } | null = null;
   private coolUntil = 0;
   private coolReason = '';
+  private lastNow = -Infinity;
   readonly limitPerMinute: number;
   private readonly now: () => number;
   constructor({ limitPerMinute, now = Date.now }: BudgetOptions) {
     if (!Number.isSafeInteger(limitPerMinute) || limitPerMinute < 100 || limitPerMinute > 2400) throw new Error('ASTER 每分钟请求权重上限须为 100–2400');
     this.limitPerMinute = limitPerMinute; this.now = now;
+  }
+  /** Protects sliding-window weights and cooldown against wall-clock rollback (NTP step backward, P2-19). */
+  private normalizeClock(at: number): void {
+    if (this.lastNow !== -Infinity && at < this.lastNow) {
+      const rollback = this.lastNow - at;
+      for (const item of this.spent) item.at -= rollback;
+      if (this.coolUntil > 0) {
+        const remaining = this.coolUntil - this.lastNow;
+        this.coolUntil = remaining > 0 ? at + remaining : 0;
+      }
+      if (this.reported && this.reported.minute > Math.floor(at / 60_000)) {
+        this.reported = null;
+      }
+    }
+    this.lastNow = at;
   }
   private used(at: number): number {
     while (this.spent.length && this.spent[0]!.at <= at - 60_000) this.spent.shift();
@@ -75,6 +91,7 @@ export class RequestBudget {
   /** Returns the refusal message, or null after recording the weight as spent. */
   take(weight: number, _priority: Priority): string | null {
     const at = this.now();
+    this.normalizeClock(at);
     if (at < this.coolUntil) return `ASTER 接口冷却中（${this.coolReason}），约 ${Math.ceil((this.coolUntil - at) / 1000)} 秒后恢复`;
     const ceiling = this.limitPerMinute;
     if (this.used(at) + weight > ceiling) return `本进程 ASTER 请求额度已用完（每分钟 ${ceiling}），稍后重试`;
@@ -87,17 +104,22 @@ export class RequestBudget {
   /** Records the IP's usage the venue reported with an answer; within a minute the highest report counts (answers arrive out of order). */
   observe(weight: number): void {
     if (!Number.isSafeInteger(weight) || weight < 0) return;
-    const minute = Math.floor(this.now() / 60_000);
+    const at = this.now();
+    this.normalizeClock(at);
+    const minute = Math.floor(at / 60_000);
     if (this.reported?.minute === minute && this.reported.weight >= weight) return;
     this.reported = { minute, weight };
   }
   cooldown(ms: number, reason: string): void {
-    const until = this.now() + ms;
+    const at = this.now();
+    this.normalizeClock(at);
+    const until = at + ms;
     if (until > this.coolUntil) { this.coolUntil = until; this.coolReason = reason; }
   }
   /** ipUsedThisMinute: the venue's last report for the current minute (workbench use included), null without one. */
   state(): { usedLastMinute: number; limitPerMinute: number; ipUsedThisMinute: number | null; ipCeiling: number; coolingUntil: number | null; reason: string | null } {
     const at = this.now();
+    this.normalizeClock(at);
     return {
       usedLastMinute: this.used(at), limitPerMinute: this.limitPerMinute,
       ipUsedThisMinute: this.reported && this.reported.minute === Math.floor(at / 60_000) ? this.reported.weight : null, ipCeiling: IP_CEILING,
@@ -109,10 +131,10 @@ export class RequestBudget {
 // ---- answer classification -----------------------------------------------------------------------
 /** Codes ASTER answers when a request was refused before it changed anything (Python REJECTION_CODES, transfers). */
 export const TRANSFER_REJECTIONS: ReadonlySet<number> = new Set([-1002, -1003, -1011, -1015, -1020, -1022, -1100, -1101, -1102, -1103, -1104, -1105, -1106, -1111, -1130, -2014, -2015, -2019]);
-/** Order POST/DELETE refusals (Python ORDER_REJECTION_CODES). Every other code leaves a write uncertain. */
+/** Order POST/DELETE refusals. -2010 (generic NEW_ORDER_REJECTED, may cover Duplicate order sent) stays uncertain (L039/P0-1). */
 export const ORDER_REJECTIONS: ReadonlySet<number> = new Set([
   -1002, -1003, -1011, -1015, -1020, -1022, -1100, -1101, -1102, -1103, -1104, -1105, -1106, -1111, -1121, -1130,
-  -2014, -2015, -2019, -2027, -2028, -4028, -2010, -2029, -5018,
+  -2014, -2015, -2019, -2027, -2028, -4028, -2029, -5018,
 ]);
 export const POST_ONLY_REJECT_CODE = -5022;
 export const CANCEL_UNKNOWN_ORDER_CODE = -2011;

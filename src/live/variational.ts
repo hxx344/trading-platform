@@ -199,6 +199,7 @@ async function lookupKnownOrder(known: VarOrderIdentity, filters: Record<string,
   persistedFill?: OrderLookupOptions['varPersistedFill'], disputed?: string) {
   let lowerBound: VarOrderReport | undefined, increasedTerminal: VarOrderReport | undefined, increaseSource = '', incomplete: unknown, unfinished: unknown;
   let terminal: VarOrderReport | undefined, firstSource = '', remainingPages = TERMINAL_RECHECK_PAGES;
+  let observedTerminal: VarOrderReport | undefined, observedSource = '';
   let regressedTerminal: VarOrderReport | undefined, regressedSource = '';
   const sources = new Set<string>();
   const beforeRequest = () => {
@@ -220,7 +221,7 @@ async function lookupKnownOrder(known: VarOrderIdentity, filters: Record<string,
           if (page.more) continue;
           break;
         }
-        if (lowerBound && !terminal && disputed === undefined) return lowerBound;
+        if (lowerBound && !terminal && !unfinished && !regressedTerminal && disputed === undefined) return lowerBound;
         throw invalidReport;
       }
       if (damaged) {
@@ -230,9 +231,15 @@ async function lookupKnownOrder(known: VarOrderIdentity, filters: Record<string,
       if (found) {
         known = { ...known, ...found.varOrderIdentity, source: known.source };
         if (found.terminal) {
+          // 只要本单自身通过校验且为终态，无论同页是否存在无关坏行均记录并执行 compareTerminals（P0-2/L093/L212）。
+          if (observedTerminal) compareTerminals(observedTerminal, observedSource, found, source);
           if (increasedTerminal) compareTerminals(increasedTerminal, increaseSource, found, source);
           if (terminal) compareTerminals(terminal, firstSource, found, source);
-          if (regressedTerminal && !damaged) compareTerminals(regressedTerminal, regressedSource, found, source);
+          if (regressedTerminal) compareTerminals(regressedTerminal, regressedSource, found, source);
+          if (!observedTerminal) {
+            observedTerminal = found;
+            observedSource = source;
+          }
         }
         const previous = lowerBound ?? persistedFill;
         if (previous) {
@@ -244,7 +251,7 @@ async function lookupKnownOrder(known: VarOrderIdentity, filters: Record<string,
               regressedTerminal = found;
               regressedSource = source;
             }
-            if (found.terminal || terminal || increasedTerminal || disputed !== undefined) unfinished = conflict;
+            if (found.terminal || terminal || increasedTerminal || observedTerminal || disputed !== undefined) unfinished = conflict;
             if (page.more) continue;
             break;
           }
@@ -262,6 +269,7 @@ async function lookupKnownOrder(known: VarOrderIdentity, filters: Record<string,
           if (moreCandidates) continue;
           break;
         }
+        if (observedTerminal && cmp(found.filledQuantity, observedTerminal.filledQuantity) > 0) compareTerminals(observedTerminal, observedSource, found, source);
         if (terminal && cmp(found.filledQuantity, terminal.filledQuantity) > 0) compareTerminals(terminal, firstSource, found, source);
         if (increasedTerminal && cmp(found.filledQuantity, increasedTerminal.filledQuantity) > 0) compareTerminals(increasedTerminal, increaseSource, found, source);
         if (!damaged && !terminal && disputed === undefined) return found;
@@ -279,14 +287,15 @@ async function lookupKnownOrder(known: VarOrderIdentity, filters: Record<string,
     }
   }
   if (unfinished && (terminal || disputed !== undefined)) {
-    if (lowerBound && !increasedTerminal && disputed === undefined) return lowerBound;
+    if (lowerBound && !increasedTerminal && !regressedTerminal && disputed === undefined) return lowerBound;
     throw unfinished;
   }
   if (disputed !== undefined && (!terminal || sources.size < 2 || cmp(terminal.filledQuantity, disputed) < 0)) {
     throw new ShapeError('Variational 原单终态争议尚缺独立、足量的一致回报');
   }
   if (terminal) return { ...terminal, varOrderIdentity: known };
-  if (lowerBound) return lowerBound;
+  if (lowerBound && !unfinished && !regressedTerminal) return lowerBound;
+  if (unfinished) throw unfinished;
   if (incomplete) throw incomplete;
   return null;
 }
@@ -1575,7 +1584,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
 
     async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId, varOrderIdentity, varCreateWindow, varPersistedFill, varDisputedFill, expectedAssetClass }: OrderLookupOptions): Promise<OrderReport | null> {
       const base = variationalBase(request.symbol);
-      if (remoteId == null || !base) return null;
+      if (!base) throw new VenueError('read-failed', `Variational 查单：${request.symbol} 不是有效合约`);
+      if (remoteId == null) return null;
       let expectedInstrumentType: ExpectedOrderInstrumentType = expectedAssetClass === 'crypto'
         ? 'perpetual_future'
         : expectedAssetClass === 'equity' || expectedAssetClass === 'commodity' || isOilCommodityBase(base)

@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createExecutor } from '../src/executor.ts';
@@ -15,6 +15,7 @@ import { createBinanceConnector } from '../src/live/binance.ts';
 import { createBybitConnector } from '../src/live/bybit.ts';
 import { PreflightError, binancePermissionProblem, bybitPermissionProblem } from '../src/live/permissions.ts';
 import { createLiveConnectors, holdAccountLocks, loadLiveConfig, loadLiveCredentials, preflightLive, type LiveConfig } from '../src/live/setup.ts';
+import { maskAccountId } from '../src/live/values.ts';
 import { openStore } from '../src/store.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import type { AddressInfo } from 'node:net';
@@ -74,7 +75,10 @@ test('实盘启动检查（Binance）：只开读取与合约的密钥通过；�
   venue.canTrade = false;
   await assert.rejects(connector.preflight!(binanceBinding(), { signal: signal() }), preflightError(/不可交易/));
   venue.canTrade = true;
-  await assert.rejects(connector.preflight!(binanceBinding({ accountId: '987654321' }), { signal: signal() }), preflightError(/UID 123456789.*987654321/));
+  await assert.rejects(
+    connector.preflight!(binanceBinding({ accountId: '987654321' }), { signal: signal() }),
+    err => err instanceof PreflightError && /UID \*\*\*6789.*\*\*\*4321/.test(err.message) && !err.message.includes('123456789') && !err.message.includes('987654321'),
+  );
   venue.script('GET /sapi/v1/account/apiRestrictions', () => new Response('{}', { status: 500 }));
   await assert.rejects(connector.preflight!(binanceBinding(), { signal: signal() }), (error: unknown) => error instanceof VenueError && error.kind === 'read-failed');
 });
@@ -115,7 +119,10 @@ test('实盘启动检查（Bybit）：只开合约订单与持仓的读写密钥
   }
   venue.unifiedMarginStatus = 3;
   await connector.preflight!(bybitBinding(), { signal: signal() });
-  await assert.rejects(connector.preflight!(bybitBinding({ accountId: '42' }), { signal: signal() }), preflightError(/9007199254740993.*42/));
+  await assert.rejects(
+    connector.preflight!(bybitBinding({ accountId: '42' }), { signal: signal() }),
+    err => err instanceof PreflightError && /\*\*\*0993.*\*\*\*/.test(err.message) && !err.message.includes('9007199254740993'),
+  );
   assert.equal(bybitPermissionProblem({ readOnly: 0, permissions: { ContractTrade: ['Order'], Derivatives: [], Wallet: [], Spot: [], Options: [] } }), null);
 });
 
@@ -149,6 +156,10 @@ test('实盘配置与密钥文件：只认属主本人且 600 权限的文件；
     const fifo = join(dir, 'fifo.json');
     execFileSync('mkfifo', ['-m', '600', fifo]);
     assert.throws(() => loadLiveCredentials(fifo), /不是普通文件/);
+    // P2-18: O_NOFOLLOW 拒绝符号链接指向的密钥文件
+    const sym = join(dir, 'sym.json');
+    symlinkSync(keysPath, sym);
+    assert.throws(() => loadLiveCredentials(sym), /不是普通文件|无法打开/);
 
     for (const [change, pattern] of [
       [{ accounts: config.accounts.slice(0, 1) }, /各一个账户/],
@@ -174,7 +185,10 @@ test('实盘连接器的密钥只给配置里的账户与凭据版本；启动�
   assert.equal(binance.calls.length, before, '密钥不对应时不发任何请求');
 
   bybit.unifiedMarginStatus = 1;
-  await assert.rejects(preflightLive(config, connectors), /bybit 账户 9007199254740993 启动检查未通过：Bybit 账户为经典账户/);
+  await assert.rejects(
+    preflightLive(config, connectors),
+    err => err instanceof Error && /bybit 账户 \*\*\*0993 启动检查未通过：Bybit 账户为经典账户/.test(err.message) && !err.message.includes('9007199254740993'),
+  );
   await assert.rejects(preflightLive(config, [connectors[0]]), /bybit 连接器没有启动检查/);
 });
 
@@ -315,7 +329,11 @@ test('实盘账户进程锁：同一账户在本机只能有一个实盘执行�
   const accounts = [binanceBinding({ accountId: `lock-${process.pid}` }), bybitBinding({ accountId: `lock-${process.pid}` })];
   const first = await holdAccountLocks(accounts);
   try {
-    await assert.rejects(holdAccountLocks([accounts[1]]), new RegExp(`bybit 账户 lock-${process.pid} 已被本机另一个实盘执行器占用`));
+    const bybitLockId = `lock-${process.pid}`;
+    await assert.rejects(
+      holdAccountLocks([accounts[1]]),
+      err => err instanceof Error && err.message.includes(`bybit 账户 ${maskAccountId(bybitLockId)} 已被本机另一个实盘执行器占用`) && !err.message.includes(bybitLockId),
+    );
     // A partly taken set is handed back: the binance lock of a second account must be free again afterwards.
     const other = binanceBinding({ accountId: `lock-other-${process.pid}` });
     await assert.rejects(holdAccountLocks([other, accounts[0]]), /binance 账户 .* 已被本机另一个实盘执行器占用/);

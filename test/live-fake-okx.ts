@@ -89,7 +89,13 @@ export class FakeOkx extends FakeVenueBase<Call> {
         return ok(size === 0 ? [] : [{ instType: 'SWAP', instId, mgnMode: 'cross', posSide: 'net', pos: String(size), avgPx: '70.11', markPx: '70.2', upl: '0.5', ccy: 'USDT' }]);
       }
       case 'GET /api/v5/trade/orders-pending': return ok([...this.orders.values()].filter(row => row.instId === p.get('instId') && ['live', 'partially_filled'].includes(row.state as string)));
-      case 'GET /api/v5/trade/orders-algo-pending': return ok(this.algos.filter(row => row.instId === p.get('instId') && row.ordType === p.get('ordType')));
+      case 'GET /api/v5/trade/orders-algo-pending': {
+        const after = p.get('after'), limit = Number(p.get('limit') ?? 100);
+        const rows = this.algos
+          .filter(row => row.instId === p.get('instId') && row.ordType === p.get('ordType') && (after === null || BigInt(row.algoId as string) < BigInt(after)))
+          .sort((a, b) => (BigInt(b.algoId as string) > BigInt(a.algoId as string) ? 1 : -1));
+        return ok(rows.slice(0, limit));
+      }
       case 'GET /api/v5/trade/order': {
         const row = this.findOrder(p.get('instId'), p.get('ordId'), p.get('clOrdId'));
         // The first read after an asynchronous cancel still shows the order live; the one after it shows the cancel.

@@ -266,9 +266,9 @@ export async function requestVariationalWrite(path, token, { fetcher, body, sign
         const errBody = await readBoundedJson(response);
         const msg = errBody && typeof errBody === 'object' ? (errBody.message ?? errBody.error ?? errBody.detail) : '';
         slippageRejected = isVariationalSlippageRejection(msg);
-        // An error string mixed with a receipt or fill is not proof the write failed.
-        if (slippageRejected && !Object.entries(errBody).every(([key, value]) =>
-          (['message', 'error', 'detail'].includes(key) && isVariationalSlippageRejection(value)) ||
+        // Any 400/422 write refusal mixed with extra order/receipt/fill keys is not proof the write failed (P0-1/L039).
+        if (!errBody || typeof errBody !== 'object' || Array.isArray(errBody) || !Object.entries(errBody).every(([key, value]) =>
+          (['message', 'error', 'detail'].includes(key) && typeof value === 'string' && (!slippageRejected || isVariationalSlippageRejection(value))) ||
           (['code', 'status_code'].includes(key) && (value === response.status || value === String(response.status))))) {
           throw Error('Variational 拒单回报包含未核实字段');
         }

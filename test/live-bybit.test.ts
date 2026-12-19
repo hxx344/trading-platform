@@ -372,7 +372,7 @@ test('Bybit 连接器：策略列表含全部运行中、暂停与结束中的�
     ['ended-in', 'terminal', false], ['ending-in', 'terminal', false], ['paused-1', 'paused', false], ['running-old', 'working', false],
   ]);
   const ended = venue.calls.find(call => call.path === '/v5/strategy/list' && call.params.get('status') === '3')!;
-  assert.deepEqual([ended.params.get('beginTimeE0'), ended.params.get('endTimeE0')], [String(Math.floor(from / 1000) - 1), String(Math.ceil(to / 1000))]);
+  assert.deepEqual([ended.params.get('beginTimeE0'), ended.params.get('endTimeE0')], [String(Math.floor(from / 1000) - 1), String(Math.floor(to / 1000) + 1)]);
   assert.ok(venue.calls.filter(call => call.path === '/v5/strategy/list' && call.params.get('status') !== '3').every(call => !call.params.has('beginTimeE0')));
   // Longer windows are read in segments of 7 days less 2 s (the venue's limit), as the production client does.
   const segmented = setup(), long = { from: NOW - 10 * 86_400_000, to: NOW };
@@ -380,7 +380,7 @@ test('Bybit 连接器：策略列表含全部运行中、暂停与结束中的�
   assert.deepEqual((await segmented.connector.listStrategies(binding(), 'CLUSDT', long, { signal: signal() })).map(report => report.strategyId).sort(), ['ended-1d', 'ended-9d']);
   const segments = segmented.venue.calls.filter(call => call.path === '/v5/strategy/list' && call.params.get('status') === '3').map(call => [Number(call.params.get('beginTimeE0')), Number(call.params.get('endTimeE0'))]);
   const step = 7 * 86_400 - 2;
-  assert.deepEqual(segments, [[long.from / 1000 - 1, long.from / 1000 + step], [long.from / 1000 + step - 1, long.to / 1000]]);
+  assert.deepEqual(segments, [[long.from / 1000 - 1, long.from / 1000 + step + 1], [long.from / 1000 + step - 1, long.to / 1000 + 1]]);
   await assert.rejects(connector.listStrategies(binding(), 'CLUSDT', { from: NOW - 367 * 86_400_000, to: NOW }, { signal: signal() }), kind('read-failed'));
   await assert.rejects(connector.listStrategies(binding(), 'CLUSDT', { from: NOW, to: NOW - 1 }, { signal: signal() }), kind('read-failed'));
 });
@@ -412,7 +412,7 @@ test('Bybit 连接器 #12：存在时钟偏移时，strategyReport 与 listStrat
   const listed = await connector.listStrategies(binding(), 'CLUSDT', { from: NOW - 5_000, to: NOW }, { signal: signal() });
   assert.equal(listed.find(item => item.strategyId === 'ended-skew')?.createdAt, endedServerCreated + 20_000);
   const endedCall = venue.calls.filter(call => call.path === '/v5/strategy/list' && call.params.get('status') === '3').at(-1)!;
-  assert.deepEqual([endedCall.params.get('beginTimeE0'), endedCall.params.get('endTimeE0')], [String(Math.floor((NOW - 25_000) / 1000) - 1), String(Math.ceil((NOW - 20_000) / 1000))]);
+  assert.deepEqual([endedCall.params.get('beginTimeE0'), endedCall.params.get('endTimeE0')], [String(Math.floor((NOW - 25_000) / 1000) - 1), String(Math.floor((NOW - 20_000) / 1000) + 1)]);
 });
 
 test('Bybit 连接器（P1-8）：交叉盘口统一抛 VenueError(read-failed) 而非 ContractError(502)', async () => {
@@ -455,4 +455,71 @@ test('Bybit 写请求拒单核验与校时凭据轮换拦截：普通非零 retC
   });
   await assert.rejects(rotConnector.place(binding(), order(), send()), kind('rejected'));
   assert.equal(rotVenue.count('POST /v5/order/create'), 1, '校时期间凭据轮换后不得重发写请求');
+});
+
+test('P2-11/P2-12/P2-14/P2-20 Bybit：endTimeE0 右开+1、chaseOrderOpen 异合约报错、ledger 窗长上限、10001 清缓存、重试保留 reasonCode、updatedTime="0" 回落', async () => {
+  // P2-12a: chaseOrderOpen 收到不同 symbol 的活动单必须报 read-failed（不得静默当无挂单）
+  {
+    const { venue, connector } = setup();
+    venue.strategies.push(strategyRow({ strategyId: 'chase-mismatch', status: 3 }));
+    venue.script('GET /v5/order/realtime', () => ok({ category: 'linear', list: [{ orderId: 'other-1', symbol: 'BZUSDT', orderStatus: 'New', createType: 'CreateByChaseOrder' }] }));
+    await assert.rejects(
+      connector.queryStrategy(binding(), 'chase-mismatch', { signal: signal(), symbol: 'CLUSDT' }),
+      err => err instanceof VenueError && err.kind === 'read-failed' && /合约与请求不一致/.test(err.message),
+    );
+  }
+
+  // P2-12b: ledger 超过 366 天窗口必须直接拒绝
+  {
+    const { connector } = setup();
+    await assert.rejects(
+      connector.ledger!(binding(), 'CLUSDT', { from: NOW - 367 * 86_400_000, to: NOW }, { signal: signal() }),
+      kind('read-failed'),
+    );
+  }
+
+  // P2-14: 10001 拒单后失效 modes 缓存，下次调用重查 /v5/position/list
+  {
+    const { venue, connector } = setup();
+    await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+    const posBefore = venue.count('GET /v5/position/list');
+    venue.script('POST /v5/order/create', () => fail(10001, 'position idx not match position mode'));
+    await assert.rejects(connector.place(binding(), order(), send()), kind('rejected'));
+    await connector.place(binding(), order({ clientOrderId: 'pa1-0123456789abcdef01234567-1' }), send());
+    assert.equal(venue.count('GET /v5/position/list'), posBefore + 1, '10001 后必须失效并重查持仓模式');
+  }
+
+  // P2-20a: 10002 时间戳重试第 2 次被 beforeSend 拦截带 reasonCode 时，不得丢失 reasonCode
+  {
+    const { venue, connector } = setup();
+    await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+    venue.script('POST /v5/order/create', () => fail(10002, 'timestamp'));
+    let beforeCalls = 0;
+    await assert.rejects(
+      connector.place(binding(), order(), send(() => {
+        beforeCalls++;
+        if (beforeCalls === 2) throw new VenueError('not-sent', 'pre-send gate transient', { reasonCode: 'pre_send_transient' });
+      })),
+      (err: unknown) => err instanceof VenueError && err.kind === 'rejected' && err.reasonCode === 'pre_send_transient',
+    );
+    assert.equal(venue.count('POST /v5/order/create'), 1);
+  }
+
+  // P2-20b: updatedTime 为 '0' 时回落至 createdTime
+  {
+    const { venue, connector } = setup();
+    const req = order();
+    const placed = await connector.place(binding(), req, send());
+    venue.script('GET /v5/order/realtime', () => ok({ category: 'linear', list: [] }));
+    venue.script('GET /v5/order/history', () => ok({
+      category: 'linear',
+      list: [{
+        orderId: placed.remoteId, orderLinkId: req.clientOrderId, symbol: req.symbol, side: 'Buy', positionIdx: 0,
+        orderType: 'Limit', timeInForce: 'IOC', price: req.limitPrice, qty: req.quantity, cumExecQty: req.quantity, avgPrice: req.limitPrice,
+        orderStatus: 'Filled', reduceOnly: req.reduceOnly, updatedTime: '0', createdTime: String(NOW - 321),
+      }],
+    }));
+    const queried = await connector.query(binding(), req, { signal: signal(), remoteId: placed.remoteId });
+    assert.equal(queried?.updatedAt, NOW - 321);
+  }
 });

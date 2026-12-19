@@ -8,7 +8,7 @@ import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
 import { exchange, type FetchLike } from './http.ts';
 import { hip3Asset } from './hyperliquid-signing.ts';
 import { isNativeBase, isNativeSymbol, knownEquityTickerOf, verifiedEquityBase } from './native-symbols.ts';
-import { ShapeError, amount, cacheBounded, list, millis, record } from './values.ts';
+import { ShapeError, amount, cacheBounded, list, millis, record, untilAborted } from './values.ts';
 
 export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
 export const HYPERLIQUID_EXCHANGE_URL = 'https://api.hyperliquid.xyz/exchange';
@@ -132,13 +132,13 @@ export function createHyperliquidMarket(options: HyperliquidMarketOptions = {}) 
   const fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = options.now ?? Date.now, timeoutMs = options.timeoutMs ?? 8_000, metaTtlMs = options.metaTtlMs ?? 60_000;
   const snapshots = new Map<string, DexSnapshot>();
-  const inFlight = new Map<string, Promise<DexSnapshot>>();
+  const inFlight = new Map<string, { read: Promise<DexSnapshot>; owner: AbortSignal }>();
   let dexIndices: { byName: Map<string, number>; expiresAt: number } | null = null;
 
   /** 一次 info 读取；HTTP 非 200 或读不懂都按读取失败。 */
   async function info(body: Record<string, unknown>, signal: AbortSignal, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
     const reply = await exchange(fetchImpl, timeoutMs, {
-      url: HYPERLIQUID_INFO_URL, method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(body), maxBytes,
+      url: HYPERLIQUID_INFO_URL, method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(body), maxBytes, idKeys: ['oid', 'tid'],
     }, { signal });
     if (reply.status !== 200) throw new VenueError('read-failed', `Hyperliquid 读取失败（HTTP ${reply.status}）`);
     return reply.data;
@@ -188,22 +188,29 @@ export function createHyperliquidMarket(options: HyperliquidMarketOptions = {}) 
     return { rows, dexIndex, receivedAt, expiresAt: receivedAt + metaTtlMs };
   }
 
-  /** 一个盘的目录与行情；`maxAgeMs` 内读过就复用（合约规则 60 秒，详情与资金费几秒）。并发读取合并成一次。 */
+  /** 一个盘的目录与行情；`maxAgeMs` 内读过就复用（合约规则 60 秒，详情与资金费几秒）。并发读取合并成一次，按各自 signal 竞速且禁 429 惊群（P1-5）。 */
   async function dexSnapshot(dex: HyperliquidAnyDex, signal: AbortSignal, maxAgeMs: number): Promise<DexSnapshot> {
-    const cached = snapshots.get(dex), time = now();
-    if (cached && time >= cached.receivedAt && time - cached.receivedAt < Math.min(maxAgeMs, metaTtlMs)) return cached;
-    const pending = inFlight.get(dex);
-    if (pending) {
-      // 别人发起的读取被它自己的调用方取消时，这里不跟着失败，自己再读一次。
-      try { return await pending; } catch { signal.throwIfAborted(); }
+    for (;;) {
+      if (signal.aborted) throw new VenueError('read-failed', 'Hyperliquid 合约目录读取已取消');
+      const cached = snapshots.get(dex), time = now();
+      if (cached && time >= cached.receivedAt && time - cached.receivedAt < Math.min(maxAgeMs, metaTtlMs)) return cached;
+      const joined = inFlight.get(dex);
+      if (joined) {
+        try { return await untilAborted(joined.read, signal, 'Hyperliquid 合约目录读取已取消'); }
+        catch (error) {
+          if (joined.owner.aborted && !signal.aborted) continue;
+          throw error;
+        }
+      }
+      const flight = { read: loadDex(dex, signal), owner: signal };
+      flight.read.catch(() => undefined);
+      inFlight.set(dex, flight);
+      try {
+        const snapshot = await flight.read;
+        cacheBounded(snapshots, dex, snapshot, now());
+        return snapshot;
+      } finally { if (inFlight.get(dex) === flight) inFlight.delete(dex); }
     }
-    const loading = loadDex(dex, signal);
-    inFlight.set(dex, loading);
-    try {
-      const snapshot = await loading;
-      cacheBounded(snapshots, dex, snapshot, now());
-      return snapshot;
-    } finally { if (inFlight.get(dex) === loading) inFlight.delete(dex); }
   }
 
   function contractOf(symbol: string, resolved: { base: string; coin: string; dex: HyperliquidAnyDex; assetClass: 'crypto' | 'equity' }, snapshot: DexSnapshot): HyperliquidContract {

@@ -7,7 +7,7 @@ import { cmp, isMultiple, isZero } from '../decimal.ts';
 import { AsterClient, RequestBudget, TRANSFER_REJECTIONS, classify, type Priority } from './aster-client.ts';
 import type { FetchLike } from './http.ts';
 import { isNativeBase, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, verifiedEquityBase } from './native-symbols.ts';
-import { ShapeError, amount, cacheBounded, describe, list, millis, record } from './values.ts';
+import { ShapeError, amount, cacheBounded, describe, list, millis, record, untilAborted } from './values.ts';
 
 /** exchangeInfo 里永续合约的 deliveryDate 占位值（2100-12-25）；其余值是真实交割或下架时间。 */
 export const ASTER_PERPETUAL_DELIVERY = 4_133_404_800_000;
@@ -151,7 +151,8 @@ export function createAsterMarket(options: AsterMarketOptions = {}) {
     budget: new RequestBudget({ limitPerMinute: ASTER_NATIVE_DEFAULT_LIMIT, now }), ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}), timeoutMs: options.timeoutMs ?? 8_000,
   });
   let catalog: Catalog | null = null, funding: FundingCatalog | null = null;
-  let catalogLoading: Promise<Catalog> | null = null, fundingLoading: Promise<FundingCatalog> | null = null;
+  let catalogFlight: { read: Promise<Catalog>; owner: AbortSignal } | null = null;
+  let fundingFlight: { read: Promise<FundingCatalog>; owner: AbortSignal } | null = null;
   const premiums = new Map<string, Premium>();
 
   /** 一次公开读取；HTTP 或交易所错误码、读不懂的应答都按读取失败。 */
@@ -168,59 +169,69 @@ export function createAsterMarket(options: AsterMarketOptions = {}) {
       throw error;
     }
   };
-  /** 合并并发读取：别人发起的读取被它自己的调用方取消时，这里不跟着失败，自己再读一次。 */
-  async function shared<T>(pending: Promise<T> | null, start: () => Promise<T>, signal: AbortSignal): Promise<T> {
-    if (pending) {
-      try { return await pending; } catch { signal.throwIfAborted(); }
+  /** 合并并发读取：按调用方自身 signal 竞速退出；仅当领队因自身取消中止时才由未取消等待方接力，避免 429 惊群（P1-5）。 */
+  async function shared<T>(
+    get: () => { read: Promise<T>; owner: AbortSignal } | null,
+    set: (flight: { read: Promise<T>; owner: AbortSignal } | null) => void,
+    start: (signal: AbortSignal) => Promise<T>,
+    signal: AbortSignal,
+    cancelMessage: string,
+  ): Promise<T> {
+    for (;;) {
+      if (signal.aborted) throw new VenueError('read-failed', cancelMessage);
+      const joined = get();
+      if (joined) {
+        try { return await untilAborted(joined.read, signal, cancelMessage); }
+        catch (error) {
+          if (joined.owner.aborted && !signal.aborted) continue;
+          throw error;
+        }
+      }
+      const flight = { read: start(signal), owner: signal };
+      flight.read.catch(() => undefined);
+      set(flight);
+      try { return await flight.read; }
+      finally { if (get() === flight) set(null); }
     }
-    return start();
   }
   const fresh = (receivedAt: number, maxAgeMs: number): boolean => { const time = now(); return time >= receivedAt && time - receivedAt < Math.min(maxAgeMs, metaTtlMs); };
 
   async function loadCatalog(signal: AbortSignal, maxAgeMs: number): Promise<Catalog> {
     if (catalog && fresh(catalog.receivedAt, maxAgeMs)) return catalog;
-    return shared(catalogLoading, async () => {
+    return shared(() => catalogFlight, next => { catalogFlight = next; }, async flightSignal => {
       const receivedAt = now();
-      const loading = (async () => {
-        const data = await read('/fapi/v3/exchangeInfo', {}, 1, 'exchangeInfo', signal);
-        return shaped(() => {
-          const rows = new Map<string, Record<string, unknown>>();
-          for (const item of list(record(data, '交易规则').symbols, '合约列表', 5_000)) {
-            const row = record(item, '合约规则');
-            if (typeof row.symbol !== 'string' || rows.has(row.symbol)) throw new ShapeError('合约规则缺少代码或重复');
-            rows.set(row.symbol, row);
-          }
-          return { rows, receivedAt };
-        });
-      })();
-      catalogLoading = loading;
-      try { return catalog = await loading; } finally { if (catalogLoading === loading) catalogLoading = null; }
-    }, signal);
+      const data = await read('/fapi/v3/exchangeInfo', {}, 1, 'exchangeInfo', flightSignal);
+      return catalog = shaped(() => {
+        const rows = new Map<string, Record<string, unknown>>();
+        for (const item of list(record(data, '交易规则').symbols, '合约列表', 5_000)) {
+          const row = record(item, '合约规则');
+          if (typeof row.symbol !== 'string' || rows.has(row.symbol)) throw new ShapeError('合约规则缺少代码或重复');
+          rows.set(row.symbol, row);
+        }
+        return { rows, receivedAt };
+      });
+    }, signal, 'Aster 合约目录读取已取消');
   }
 
   /** 各合约的资金费周期；读不到时整体为空（不缓存失败），合约的周期报 null。 */
   async function loadFunding(signal: AbortSignal, maxAgeMs: number): Promise<FundingCatalog | null> {
     if (funding && fresh(funding.receivedAt, maxAgeMs)) return funding;
     try {
-      return await shared(fundingLoading, async () => {
+      return await shared(() => fundingFlight, next => { fundingFlight = next; }, async flightSignal => {
         const receivedAt = now();
-        const loading = (async () => {
-          const data = await read('/fapi/v3/fundingInfo', {}, 1, 'fundingInfo', signal);
-          return shaped(() => {
-            const hours = new Map<string, number>();
-            for (const item of list(data, '资金费周期', 5_000)) {
-              const row = record(item, '资金费周期');
-              const value = typeof row.fundingIntervalHours === 'string' && /^\d{1,2}$/.test(row.fundingIntervalHours) ? Number(row.fundingIntervalHours) : row.fundingIntervalHours;
-              if (typeof row.symbol === 'string' && typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 24) hours.set(row.symbol, value);
-            }
-            return { hours, receivedAt };
-          });
-        })();
-        fundingLoading = loading;
-        try { return funding = await loading; } finally { if (fundingLoading === loading) fundingLoading = null; }
-      }, signal);
+        const data = await read('/fapi/v3/fundingInfo', {}, 1, 'fundingInfo', flightSignal);
+        return funding = shaped(() => {
+          const hours = new Map<string, number>();
+          for (const item of list(data, '资金费周期', 5_000)) {
+            const row = record(item, '资金费周期');
+            const value = typeof row.fundingIntervalHours === 'string' && /^\d{1,2}$/.test(row.fundingIntervalHours) ? Number(row.fundingIntervalHours) : row.fundingIntervalHours;
+            if (typeof row.symbol === 'string' && typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 24) hours.set(row.symbol, value);
+          }
+          return { hours, receivedAt };
+        });
+      }, signal, 'Aster 资金费周期读取已取消');
     } catch {
-      signal.throwIfAborted();
+      if (signal.aborted) throw new VenueError('read-failed', 'Aster 资金费周期读取已取消');
       return null;
     }
   }

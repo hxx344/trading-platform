@@ -20,6 +20,7 @@ import {
   MAKER_PAPER_RANGES,
   MAKER_PATH,
   MAKER_TELEMETRY_RANGES,
+  buildMakerConfigPayload,
   formatFunnelSummary,
   formatHedgeSlipSummary,
   formatMarkoutRow,
@@ -126,15 +127,36 @@ export function VarLighterMaker({
     const targetForm = override ?? form;
     const checked = parseMakerConfigForm(targetForm);
     if (!checked.ok) return;
+    const snap = { ...sessionRef.current };
+    const built = buildMakerConfigPayload(checked.value, snap);
+    if (!built.ok) {
+      void saveWrite.dialog.alert(built.error, { title: '无法关闭运行中策略', tone: 'warning' });
+      return;
+    }
     await saveWrite.confirmAndRun({
       key: 'maker-save',
+      ...(built.stopping ? {
+        confirm: {
+          title: '关闭策略总开关并保存配置',
+          message: `将核对当前会话 ${snap.sessionId}（${snap.mode}）并保存配置同时关闭预测挂单总开关，撤回全部活动挂单；在途撤单若被穿透仍按真实成交结清。确认保存并停机？`,
+          confirmLabel: '确认保存并停机',
+          tone: 'danger' as const,
+        },
+        afterConfirm: () => {
+          if (sessionRef.current.on && sessionRef.current.sessionId === snap.sessionId && sessionRef.current.mode === snap.mode) {
+            return true;
+          }
+          void saveWrite.dialog.alert('当前运行会话或模式在确认期间已变更，请核对新状态后再试。', { title: '会话已变更', tone: 'warning' });
+          return false;
+        },
+      } : {}),
       send: async () => {
-        const res = await dexCommand('maker-config', checked.value);
+        const res = await dexCommand('maker-config', built.payload);
         setDraft({ serverText: JSON.stringify(checked.value), base: targetForm, form: targetForm, diverged: false });
         await Promise.all([live.refresh().catch(() => {}), telemetry.refresh().catch(() => {}), onStateChanged().catch(() => {})]);
         return res;
       },
-      done: () => label,
+      done: () => (built.stopping ? '已验证会话停机并保存预测挂单配置' : label),
     });
   };
 

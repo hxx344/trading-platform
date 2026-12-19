@@ -11,7 +11,7 @@ import {
   parseState, directionSides, entryProgress, isLegacyUnlinked, isVarPair, overviewRowMatchesEnabled, pairLabel, pairModeBody, pairModeConfirmOptions, pairStrategyMode, partitionLivePairs, rebateAudit,
   settingsBody, signal, sortRows, toggleConfirmed, usd, varLighterHref, VARLIGHTER_TABS, reasonLabel, formatRatePct, liveExecFields, liveExecForm,
   parseLiveExec, tradeTelemetrySummary, RECORD_VENUE_OPTIONS, RECORD_SYMBOLS_MAX, recordCandidates, recordSymbolInput, recordSymbolLegs, recordingStatus, recordingToggleBody, baselineMissing,
-  breakdownRows, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, groupLivePositions, hasLiveKeyForVenue, liveCandidateStatus, liveLimitsForm, liveOutcomes,
+  breakdownRows, buildLiveResumePayload, canManualClosePosition, firstLegMissRate, firstLegMissed, firstLegSent, followServerForm, gateNote, groupLivePositions, hasLiveKeyForVenue, liveCandidateStatus, liveLimitsForm, liveOutcomes,
   liveSwitchForm, msText, netCloseBody, orderTelemetryStats, outcomeCounts, outcomeText, parseLiveLimits, positionMarkCells, quantile, rangeFieldErrors, sameLiveForm, summarizeLivePositionMetric, tradedPositions, untradedPositions,
   BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
   refRecordingConnection, formatDbBytes,
@@ -825,4 +825,15 @@ test('资产页签：路由、只取资产与曲线、金额格式、曲线断�
   assert.match(venueEquityEmpty({ venue: 'lighter' }), /5 分钟/);
   assert.deepEqual(accountHealthBadge({ configured: true, at: null, stale: true, error: '超时' }), { tone: 'bad', label: '读取失败' });
   assert.deepEqual(accountHealthBadge({ configured: true, at: 1, stale: false, error: null }), { tone: 'ok', label: '正常' });
+});
+
+test('#89 P2-2：buildLiveResumePayload 仅在 haltSeq 为有效非负整数时附带 expectedHaltSeq', () => {
+  assert.deepEqual(buildLiveResumePayload(0), { expectedHaltSeq: 0 });
+  assert.deepEqual(buildLiveResumePayload(7), { expectedHaltSeq: 7 });
+  assert.deepEqual(buildLiveResumePayload(undefined), {});
+  assert.deepEqual(buildLiveResumePayload(null), {});
+  assert.deepEqual(buildLiveResumePayload(-1), {});
+  assert.deepEqual(buildLiveResumePayload(1.5), {});
+  assert.deepEqual(buildLiveResumePayload(Number.NaN), {});
+  assert.deepEqual(buildLiveResumePayload(Number.POSITIVE_INFINITY), {});
 });

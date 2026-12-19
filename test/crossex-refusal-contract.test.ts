@@ -68,6 +68,7 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
   for (const file of [
     'src/crossex/guards.ts',
     'src/crossex/service.ts',
+    'src/crossex/rebalance.ts',
     'src/crossex/execution.ts',
     'src/crossex/evidence.ts',
     'src/crossex/ledger.ts',
@@ -75,6 +76,26 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
     for (const msg of extractLiterals(file, conflictRe)) {
       if (!nonCommandOnly.has(msg)) backendMessages.add(msg);
     }
+  }
+  // #85 P2-1：rebalance.ts 中 parseRebalanceConfig 的 ContractError(400) 与 blockedReason/cappedReason 经 service.ts:1123/rebalance.ts:852 转为 HTTP 409
+  for (const msg of extractLiterals('src/crossex/rebalance.ts', /new ContractError\(\s*400\s*,\s*'invalid_rebalance_config'\s*,\s*'([^']+)'\s*\)/g)) {
+    backendMessages.add(msg);
+  }
+  for (const msg of extractLiterals('src/crossex/rebalance.ts', /\b(?:blockedReason|cappedReason)\s*[:=]\s*'([^']+)'/g)) {
+    backendMessages.add(msg);
+  }
+  for (const msg of extractLiterals('src/crossex/rebalance.ts', /\?\?\s*'(偏离度在死区内，无需调仓|当前偏离度在死区内，无需调仓|对冲腿开仓容量已过期)'/g)) {
+    backendMessages.add(msg);
+  }
+  // rebalance.ts:219-220 条件表达式静态阻断文案与 market.ts:487 capacityError
+  for (const msg of [
+    '当前组合空仓',
+    '单腿持仓残缺，请先使用一键平衡处理残腿',
+    '单腿持仓残缺，请核对持仓并手动平仓或补齐',
+    '触及单腿杠杆降档红线，已安全封顶',
+    '开仓容量不可用',
+  ]) {
+    backendMessages.add(msg);
   }
   for (const msg of extractLiterals('src/crossex/client.ts', /\b(?:new OrderRejected|new ReadFailure|super)\(\s*'([^']+)'/g)) {
     backendMessages.add(msg);
@@ -117,6 +138,79 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
     if (!refusalHint(409, 'precondition_failed', msg)) missing.push(msg);
   }
   assert.deepEqual(missing, [], `后端可达 409 文案缺失前端 refusalHints 映射：\n${missing.join('\n')}`);
+});
+
+test('#85 P2-1 契约：src/crossex 全部反引号模板字面量 409/rebalance 阻断与封顶样本均被 refusalHint 精确覆盖且防反射', () => {
+  // 静态扫描确保未出现未登记到下方样本表的新增反引号 conflict/invalid_rebalance_config 模板
+  const templateFiles = [
+    'src/crossex/guards.ts',
+    'src/crossex/service.ts',
+    'src/crossex/rebalance.ts',
+    'src/crossex/execution.ts',
+    'src/crossex/evidence.ts',
+    'src/crossex/ledger.ts',
+  ];
+  const discoveredTemplates: string[] = [];
+  for (const file of templateFiles) {
+    for (const tpl of extractLiterals(file, /\bconflict\(\s*`([^`]+)`\s*\)/g)) {
+      discoveredTemplates.push(`${file}: ${tpl}`);
+    }
+    for (const tpl of extractLiterals(file, /new ContractError\(\s*400\s*,\s*'invalid_rebalance_config'\s*,\s*`([^`]+)`\s*\)/g)) {
+      discoveredTemplates.push(`${file}: ${tpl}`);
+    }
+  }
+  const expectedTemplateKeys = [
+    'src/crossex/guards.ts: 实际持仓（${sym}）与本模块成交不符，禁止操作外部仓位',
+    'src/crossex/guards.ts: 缺少 ${qA !== \'USDT\' ? qA : qB} 折 USD 实时估值，暂不支持异标的开仓',
+    'src/crossex/service.ts: 目标杠杆 ${target}× 超过当前档位上限 ${maxLev.toFixed()}×',
+    'src/crossex/service.ts: 可用保证金不足以降低杠杆：需补约 ${addIM.toFixed(2)}，当前 ${new D(account.available).toFixed(2)}',
+    'src/crossex/rebalance.ts: 调仓参数 ${key} 超出合法范围（${min}–${max}）',
+  ];
+  assert.deepEqual([...discoveredTemplates].sort(), [...expectedTemplateKeys].sort(), '后端新增或修改了反引号 409 模板，请同步更新前端正则与下方样本');
+
+  const concreteSamples = [
+    // guards.ts:86, 137
+    '实际持仓（BINANCE_FUTURE_KORU_USDT）与本模块成交不符，禁止操作外部仓位',
+    '缺少 USDC 折 USD 实时估值，暂不支持异标的开仓',
+    // service.ts:1319, 1323
+    '目标杠杆 25× 超过当前档位上限 20×',
+    '可用保证金不足以降低杠杆：需补约 1234.56，当前 800.00',
+    '可用保证金不足以降低杠杆：需补约 500.00，当前 -12.34',
+    // rebalance.ts:99, 233, 285, 292, 319, 354, 361, 374, 407, 851
+    '偏离度在死区内，无需调仓',
+    '当前偏离度在死区内，无需调仓',
+    '调仓参数 intervalMin 超出合法范围（5–1440）',
+    '调仓参数 minDriftPct 超出合法范围（0.5–50）',
+    '缺少 USDC 折 USD 实时估值，已暂停调仓计算',
+    '缺少 计价币 折 USD 实时估值，已暂停调仓计算',
+    '建议减仓量 0.05 低于最小下单量 0.1',
+    '对冲腿盘口在滑点保护价 50.12 内深度不足（可成交 12.5 / 需 30）',
+    '锚腿盘口在滑点保护价 99.5 内深度不足（可成交 5 / 需 10）',
+    '加满将进入第 2 档（上限 10×，当前 20×），已按安全缓冲封顶',
+    '加满将进入第 2 档（上限 10×，当前 20×），已按安全缓冲封顶，且锚腿可减量不足起订量',
+    '受账户可用保证金限制，已自动封顶，已按策略改为减锚腿对齐',
+    '触及风险红线，且锚腿可减量不足起订量',
+    '触及风险红线，已按策略改为减锚腿对齐',
+    '封顶后可加量 0.05 低于最小下单量 0.2',
+    // parsePairConfig -> service.ts:1126-1127
+    '主腿 合约代码与交易所不匹配',
+    '对冲腿 方向须为做多或做空',
+    '配比倍数须在 0 到 100 之间',
+  ];
+  for (const sample of concreteSamples) {
+    assert.ok(refusalHint(409, 'precondition_failed', sample), `模板样本未命中 refusalHint：${sample}`);
+  }
+
+  // 反反射负例：篡改前后缀或未知模板键不得命中
+  for (const tampered of [
+    '目标杠杆 25× 超过当前档位上限 20× secret-leak',
+    '实际持仓（BAD SYMBOL!）与本模块成交不符，禁止操作外部仓位',
+    '调仓参数 unknownKey 超出合法范围（1–10）',
+    'arbitrary proxy text，且锚腿可减量不足起订量',
+    'arbitrary proxy text，已按策略改为减锚腿对齐',
+  ]) {
+    assert.equal(refusalHint(409, 'precondition_failed', tampered), undefined, `伪造/反射输入不得命中：${tampered}`);
+  }
 });
 
 function quoteOf(venue: Venue, now: number, patch: Partial<Quote> = {}): Quote {

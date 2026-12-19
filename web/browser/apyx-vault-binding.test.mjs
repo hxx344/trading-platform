@@ -575,4 +575,77 @@ describe('apyx-vault-binding', { concurrency: 2 }, () => {
       }
     }
   });
+
+  test('#85 P1-1：ApyxPage 4 页签 LazyBoundary key={tab} 隔离与离线分包不可达时静态最小冷钱包应急恢复入口', async t => {
+    const now = Date.now();
+    const apyxStubHttp = {
+      key: 'apyx',
+      enabled: () => true,
+      routes: [
+        { method: 'GET', path: '/api/apyx', handle: () => ({ status: 200, body: makeMinimalSnapshot(now) }) },
+        { method: 'GET', path: '/api/apyx/history', handle: () => ({ status: 200, body: { range: '7d', points: [] } }) },
+        { method: 'GET', path: '/api/apyx/exec/state', handle: () => ({ status: 200, body: makeExecState(PINNED_VAULT, PINNED_OWNER, now) }) },
+        { method: 'GET', path: '/api/apyx/flash-loop/state', handle: () => ({ status: 200, body: makeFlashState(PINNED_VAULT, PINNED_OWNER, now) }) },
+        { method: 'GET', path: '/api/apyx/exec/history', handle: () => ({ status: 200, body: { items: [], nextCursor: null } }) },
+      ],
+      fallbacks: [],
+    };
+    const site = await serve(t, () => ({
+      moduleHttp: registerModuleHttp([apyxStubHttp]),
+      shell: () => ({ modules: { apyx: true }, monitor: null }),
+    }));
+
+    const cowPin = {
+      vaultAddress: PINNED_VAULT,
+      owner: PINNED_OWNER,
+      operator: PINNED_OPERATOR,
+      expectedCodeHash: COW_CODE_HASH,
+      domainName: 'VaultCore',
+      domainVersion: '1',
+    };
+
+    // 场景 A：ApyxTradeTab 分包加载失败后，LazyBoundary key={tab} 仅隔离 trade 页签，切往 history 页签立即恢复，不卸载 ApyxPage
+    {
+      const page = await openPage(t, browser, site, viewport);
+      await page.route('**/assets/ApyxTradeTab-*.js', route => route.abort('failed'));
+      await page.goto(`${site.origin}/#/apyx/trade`);
+      await page.locator('[data-apyx]').waitFor();
+      await page.getByText(/Apyx CoW 执行页签加载失败/).waitFor();
+      await page.evaluate(() => { window.__apyxRoot = document.querySelector('[data-apyx]'); });
+
+      await page.locator('nav[aria-label="Apyx 功能页签"] a', { hasText: '成交记录' }).click();
+      await page.getByText(/成交记录|暂无/).first().waitFor();
+      assert.equal(await page.getByText(/Apyx CoW 执行页签加载失败/).count(), 0, '切页签后旧页签错误边界不得串染');
+      assert.equal(
+        await page.evaluate(() => document.querySelector('[data-apyx]') === window.__apyxRoot),
+        true,
+        '切页签与懒包失败不得卸载 ApyxPage 主组件',
+      );
+      await checkApyxLayout(page, 'desktop-1280:tab-isolation');
+    }
+
+    // 场景 B：后端 502 + 应急台懒分包不可达时，静态 ApyxOfflineEmergencyFallback 保底展示本机固定金库身份与 pause() calldata
+    {
+      const page = await openPage(t, browser, site, viewport);
+      await page.addInitScript(({ cowKey, cowVal }) => {
+        localStorage.setItem(cowKey, JSON.stringify(cowVal));
+      }, { cowKey: VAULT_BINDING_STORAGE_KEY, cowVal: cowPin });
+      await page.route('**/api/apyx/exec/state', route => route.fulfill({
+        status: 502,
+        json: { message: '后端服务离线' },
+      }));
+      await page.route('**/assets/ApyxVaultOwnerPanel-*.js', route => route.abort('failed'));
+
+      await page.goto(`${site.origin}/#/apyx/wallet`);
+      await page.locator('[data-apyx]').waitFor();
+      const fallback = page.locator('[data-apyx-offline-fallback="cow"]');
+      await fallback.waitFor();
+      const text = await fallback.innerText();
+      assert.ok(text.includes(PINNED_VAULT), '静态保底入口必须展示本机固定金库地址');
+      assert.ok(text.includes(PINNED_OWNER), '静态保底入口必须展示本机固定 Owner 地址');
+      assert.ok(text.includes('0x8456cb59'), '静态保底入口必须提供 pause() 标准 calldata 0x8456cb59');
+      await fallback.getByRole('button', { name: /导出 Safe 紧急暂停 JSON/ }).waitFor();
+      await checkApyxLayout(page, 'desktop-1280:offline-fallback');
+    }
+  });
 });

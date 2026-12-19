@@ -684,6 +684,13 @@ export function netCloseBody(symbol: string, direction: Direction, ids: readonly
   return { symbol, direction, ids: [...new Set(ids)].sort() };
 }
 
+/** 构造实盘恢复请求体（#89 P2-2 / L202）：haltSeq 为有限非负整数时附带 expectedHaltSeq，防止误恢复新发生的停机事件。 */
+export function buildLiveResumePayload(haltSeq: unknown): { expectedHaltSeq?: number } {
+  return typeof haltSeq === 'number' && Number.isSafeInteger(haltSeq) && haltSeq >= 0
+    ? { expectedHaltSeq: haltSeq }
+    : {};
+}
+
 export interface LivePositionMetricSummary {
   value: string;
   foot: string;

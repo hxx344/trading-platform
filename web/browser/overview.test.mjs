@@ -640,4 +640,132 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
     await assertCleanLayout(page, 'desktop-1280:overview-instant-return');
     assert.deepEqual(consoleErrors, [], `零控制台报错：${consoleErrors.join('; ')}`);
   });
+
+  test('断网/懒包失败下 KillSwitchDialog + StepUpModal 秒开与重试；CommandPalette 输入框内不劫持 Ctrl+K（#85 P1-4 / P2-4）', async t => {
+    const now = Date.UTC(2026, 11, 19, 10, 0, 0);
+    const site = await serve(t, () => {
+      const statusViews = homeViews('nonempty', now);
+      return {
+        views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory, metricsHistory: statusViews.metricsHistory },
+        moduleHttp: registerModuleHttp([cockpitHttp({
+          overview: async () => buildCockpitOverview(now, {
+            available: true, inProgress: false, lastEvent: null, recentEvents: [], storeError: null,
+          }),
+          killSwitch: async () => { throw new Error('intercepted in test'); },
+          killSwitchHistory: () => ({ items: [], storeError: null }),
+        })]),
+      };
+    });
+
+    const page = await openPage(t, browser, site, viewport);
+    await page.route('**/api/host', route => route.fulfill({
+      status: 200,
+      json: { generatedAt: now, cpu: { usagePercent: 10, cores: 4, loadAverage: [] }, memory: { totalBytes: 8 * 2 ** 30, availableBytes: 4 * 2 ** 30, usedBytes: 4 * 2 ** 30, usedPercent: 50, swap: null }, disks: [], uptimeSeconds: 100, process: { rssBytes: 80, heapUsedBytes: 40, uptimeSeconds: 100, loopDelayMs: 1 }, connections: [] },
+    }));
+    await page.route('**/api/read-token', route => route.fulfill({ status: 200, json: { tokens: [], max: 5, error: null } }));
+    await page.route('**/api/update', route => route.fulfill({ status: 200, json: { available: false, attention: false, checkedAt: new Date(now).toISOString(), current: { version: '0.319.1' }, latest: { version: '0.319.1' }, job: null } }));
+
+    let ksAttempts = 0;
+    let stepUpAccepted = false;
+    await page.route('**/api/security/step-up', route => {
+      stepUpAccepted = true;
+      return route.fulfill({
+        status: 200,
+        json: { token: 'stepup-offline-ok', expiresAt: now + 300_000, ttlMs: 300_000, method: 'totp' },
+      });
+    });
+    await page.route('**/api/risk/kill-switch', route => {
+      ksAttempts += 1;
+      const headers = route.request().headers();
+      if (!headers['x-pa-stepup-token']) {
+        return route.fulfill({
+          status: 403,
+          json: {
+            code: 'step_up_required',
+            message: '高危急停操作需要二次校验',
+            category: 'kill_switch',
+            methods: ['totp'],
+          },
+        });
+      }
+      const body = route.request().postDataJSON();
+      return route.fulfill({
+        status: 200,
+        json: {
+          id: 'ks-stepup-ok',
+          requestId: body.requestId,
+          sessionHash: 's',
+          reason: body.reason ?? '',
+          targetModules: null,
+          status: 'completed',
+          allConfirmedStopped: true,
+          startedAt: now,
+          finishedAt: now + 20,
+          summary: { total: 1, paused: 1, cancelled: 0, idle: 0, failed: 0, unknown: 0 },
+          modules: [{ module: 'oil-rules', label: '原油规则', enabled: true, status: 'paused', pausedCount: 1, cancelledCount: 0, durationMs: 10, message: '已暂停', error: null }],
+          alertSent: true,
+          persisted: true,
+          persistError: null,
+          replayed: false,
+        },
+      });
+    });
+
+    await page.goto(site.origin + '/#/overview');
+    await page.locator('[data-overview-cockpit]').waitFor();
+
+    // 1. 首屏完成后立即切断全部 /assets/* 分包请求，验证 KillSwitchDialog 与 StepUpModal 零懒加载依赖秒开
+    const blockedAssets = [];
+    await page.route('**/assets/*', route => {
+      blockedAssets.push(route.request().url());
+      return route.abort('failed');
+    });
+
+    // 2. CommandPalette（#85 P2-4）：打开 KillSwitchDialog 聚焦输入框时 Ctrl+K 不劫持
+    await page.locator('[data-kill-switch-trigger="topbar"]').click();
+    const ksDialog = page.locator('[data-kill-switch-dialog]');
+    await ksDialog.waitFor();
+    const ksInput = ksDialog.locator('[data-ks-confirm-input]');
+    await ksInput.focus();
+    await page.keyboard.press('Control+k');
+    assert.equal(await page.locator('[data-command-palette]').evaluate(el => el.open), false, '聚焦输入框时关闭态 CommandPalette 不得劫持 Ctrl+K');
+
+    // 3. 触发急停 -> 命中 403 step_up_required -> 静态打入主包的 StepUpModal 秒开，零 /assets/* 请求
+    await ksInput.fill('EMERGENCY-STOP');
+    await ksDialog.locator('[data-ks-submit]').click();
+    const stepUpModal = page.locator('[data-stepup-modal]');
+    await stepUpModal.waitFor({ state: 'visible' });
+    assert.deepEqual(blockedAssets, [], `急停与 StepUpModal 须随主包静态加载，不得触发额外分包请求：${blockedAssets.join(', ')}`);
+
+    // 4. 取消 2FA 不自锁，仍可再次发起并完成校验
+    await stepUpModal.locator('[data-stepup-modal-cancel]').click();
+    await stepUpModal.waitFor({ state: 'hidden' });
+    await ksDialog.getByText(/已取消高危操作二次校验/).waitFor();
+    assert.equal(await ksDialog.locator('[data-ks-submit]').isDisabled(), false, '取消二次校验后急停按钮须保持可重试');
+
+    await ksDialog.locator('[data-ks-submit]').click();
+    await stepUpModal.waitFor({ state: 'visible' });
+    await stepUpModal.locator('[data-stepup-modal-input]').fill('123456');
+    await stepUpModal.locator('[data-stepup-modal-submit]').click();
+    await stepUpModal.waitFor({ state: 'hidden' });
+    await ksDialog.getByText(/全部目标模块已确认停止或处于空闲/).waitFor();
+    assert.equal(stepUpAccepted, true);
+    assert.equal(ksAttempts, 3, '1 次 403+取消、1 次 403+校验、1 次携带令牌重放');
+    assert.deepEqual(blockedAssets, [], '整个急停+二次校验闭环不得请求任何懒分包');
+    await ksDialog.getByRole('button', { name: '关闭' }).first().click();
+
+    // 5. 非编辑态 Ctrl+K 正常打开 CommandPalette 且补齐 ARIA combobox 属性，打开态再次 Ctrl+K 可关闭
+    await page.locator('body').click({ position: { x: 10, y: 10 } });
+    await page.keyboard.press('Control+k');
+    const palette = page.locator('[data-command-palette]');
+    assert.equal(await palette.evaluate(el => el.open), true, '非编辑态 Ctrl+K 应正常打开命令面板');
+    const combo = palette.locator('input.cmd-input');
+    assert.equal(await combo.getAttribute('role'), 'combobox');
+    assert.equal(await combo.getAttribute('aria-expanded'), 'true');
+    assert.equal(await combo.getAttribute('aria-autocomplete'), 'list');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Control+k');
+    assert.equal(await palette.evaluate(el => el.open), false, '打开态即使聚焦搜索框，再次 Ctrl+K 仍可关闭');
+    await assertCleanLayout(page, 'desktop-1280:offline-stepup-and-cmd-palette');
+  });
 });

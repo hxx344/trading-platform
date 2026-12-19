@@ -1,5 +1,6 @@
 // 自适应套利页签（#/varlighter/arb，docs/dexspread.md 第 37 节）不依赖 DOM 的表单转换、脏草稿保护、候选排序与格式化。
 import { DEFAULT_ARB_CONFIG, type ArbConfig, type ArbInventoryMode, type ArbL2HedgeMode, type ArbOpenMode, type ArbProfile } from '../../../src/varlighter/arb-adaptive.ts';
+import { isHyperliquidVenue, type VenueId } from '../../../src/varlighter/model.ts';
 import type { ArbCandidateView, ArbLiveExecSummary } from '../../../src/varlighter/views.ts';
 import {
   normalizeFormValue,
@@ -596,8 +597,39 @@ export const arbMinOrderFloorUsd = (
   return Math.max(minBase, Math.ceil(minQuoteA * 1.2), Math.ceil(minQuoteB * 1.2));
 };
 
-export function growthModeLabel(mode: 'enabled' | 'disabled' | null): { text: string; tone: 'ok' | 'bad' | '' } {
+export function growthModeLabel(
+  mode: 'enabled' | 'disabled' | null,
+  venue?: VenueId,
+): { text: string; tone: 'ok' | 'warn' | 'bad' | '' } {
   if (mode === 'disabled') return { text: '10× 费率拦截', tone: 'bad' };
   if (mode === 'enabled') return { text: 'growth', tone: 'ok' };
+  if (venue && isHyperliquidVenue(venue)) return { text: '费率未知（拦截）', tone: 'warn' };
   return { text: '标准', tone: '' };
+}
+
+/**
+ * 汇总配对行内 Hyperliquid growthMode 徽章（与后端 arb-adaptive.ts:678 fail-closed 对齐，#85 P3-1）：
+ * - 任一腿为 disabled -> 红色「10× 费率」；
+ * - 否则任一 Hyperliquid 腿（entropy / xyz）growthMode !== 'enabled'（含 null）-> 警告「growth 未知」；
+ * - 仅全部 Hyperliquid 腿均为 enabled 时渲染绿色「growth」。
+ */
+export function pairGrowthModeBadge(
+  a: { venue: VenueId; growthMode: 'enabled' | 'disabled' | null },
+  b: { venue: VenueId; growthMode: 'enabled' | 'disabled' | null },
+): { text: string; tone: 'ok' | 'warn' | 'bad' } | null {
+  const legs = [a, b];
+  if (legs.some(leg => leg.growthMode === 'disabled')) {
+    return { text: '10× 费率', tone: 'bad' };
+  }
+  const hlLegs = legs.filter(leg => isHyperliquidVenue(leg.venue));
+  if (hlLegs.some(leg => leg.growthMode !== 'enabled')) {
+    return { text: 'growth 未知', tone: 'warn' };
+  }
+  if (hlLegs.length > 0 && hlLegs.every(leg => leg.growthMode === 'enabled')) {
+    return { text: 'growth', tone: 'ok' };
+  }
+  if (legs.some(leg => leg.growthMode === 'enabled')) {
+    return { text: 'growth', tone: 'ok' };
+  }
+  return null;
 }

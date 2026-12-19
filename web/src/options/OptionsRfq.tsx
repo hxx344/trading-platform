@@ -242,7 +242,8 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged, refreshRef }
       setNotice(answer.status === 'Active' ? { tone: 'error', text: answer.error ?? '取消未生效', key: rfqKey(answer) } : { tone: 'info', text: '取消已提交，等待交易所确认。', key: rfqKey(answer) });
     } catch (error) {
       if (!dialog.isAlive()) return;
-      setNotice({ tone: 'error', text: `取消请求未确认：${errorText(error)}；页面会继续核对状态` });
+      const pending = hasPendingDomainTrade('options', 'rfq-cancel');
+      setNotice({ tone: 'error', text: pending ? `取消请求未确认：${errorText(error)}；页面会继续核对状态` : errorText(error) });
       if (error instanceof ApiError && error.status === 401) onExpired();
     } finally {
       cancelingRef.current = false;

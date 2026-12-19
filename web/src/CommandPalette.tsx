@@ -79,6 +79,7 @@ export const CommandPalette = memo(function CommandPalette({
       const key = event.key.toLowerCase();
       if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'k') {
         if (hasOtherOpenDialog(dialogRef.current)) return;
+        if (!openRef.current && isEditableTarget(event.target)) return;
         event.preventDefault();
         if (openRef.current) {
           closePalette(true);
@@ -123,6 +124,13 @@ export const CommandPalette = memo(function CommandPalette({
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, [open, closePalette]);
+
+  // #85 P2-4：键盘导航时保持当前高亮项处于列表可见视口内
+  useEffect(() => {
+    if (!open || !activeItem) return;
+    const node = document.getElementById(`cmd-opt-${activeItem.id}`);
+    node?.scrollIntoView({ block: 'nearest' });
+  }, [open, activeItem]);
 
   function handleInputKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
     if (event.nativeEvent.isComposing) return;
@@ -176,6 +184,9 @@ export const CommandPalette = memo(function CommandPalette({
           onKeyDown={handleInputKeyDown}
           placeholder="搜索页面、策略、品种或动作（如 crossex / 原油 / 急停）…"
           aria-label="搜索命令或页面"
+          role="combobox"
+          aria-expanded={open}
+          aria-autocomplete="list"
           aria-controls="cmd-palette-list"
           aria-activedescendant={activeItem ? `cmd-opt-${activeItem.id}` : undefined}
           autoComplete="off"

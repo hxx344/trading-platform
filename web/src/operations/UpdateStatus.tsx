@@ -10,7 +10,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronRight, Download, LoaderCircle, X } from 'lucide-react';
 import { api, ApiError } from '../api.ts';
-import { StepUpCancelledError } from '../shared/step-up-client.ts';
+import { StepUpCancelledError, StepUpUnavailableError } from '../shared/step-up-client.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { StatePanel } from '../StateViews.tsx';
 import {
@@ -112,7 +112,7 @@ export function UpdateStatus({ onExpired, onOpen }: { onExpired: () => void; onO
       return true;
     } catch (error) {
       if (failed(error)) return false;
-      if (error instanceof ApiError || error instanceof StepUpCancelledError) setNotice(error.message);
+      if (error instanceof ApiError || error instanceof StepUpCancelledError || error instanceof StepUpUnavailableError) setNotice(error.message);
       else {
         // No usable answer: the request may have been written. Confirming stays blocked until a read shows what the server has.
         setUncertainAt(Date.now());

@@ -23,7 +23,7 @@ import {
   resumeHedgeScope, resumeScope, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
 import {
-  classifyStepUpFailure, confirmedStepUpRefusal, createWriteReadFence, sealUnreachedStepUpRequest,
+  confirmedStepUpRefusal, createWriteReadFence, handleCrossExSendError,
   type StepUpFailure,
 } from './crossex-write.ts';
 import type { CalloutTone } from '../StateViews.tsx';
@@ -234,23 +234,16 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       try {
         return await writeTradeRequest<Receipt>(`/api/crossex/${operation}`, { ...body, requestId, sessionScope, confirm: true }, { timeoutMs: 30000 });
       } catch (error) {
-        const stepUpFailure = classifyStepUpFailure(error);
-        if (stepUpFailure) {
-          stepUp = stepUpFailure;
-          await sealUnreachedStepUpRequest({
-            operation,
-            requestId,
-            sessionScope,
-            isCurrentSession: () => latest.current.state?.sessionScope === sessionScope,
-            onExpired,
-          });
-          throw new Error(stepUpFailure.message);
-        }
-        if (error instanceof ApiError) {
-          if (error.status === 401) onExpired();
-          hint = refusalHint(error.status, error.code, error.message);
-        }
-        throw new Error('等待核对原请求');
+        return await handleCrossExSendError({
+          error,
+          operation,
+          requestId,
+          sessionScope,
+          isCurrentSession: () => latest.current.state?.sessionScope === sessionScope,
+          onExpired,
+          onStepUp: failure => { stepUp = failure; },
+          onRefusalHint: apiErr => { hint = refusalHint(apiErr.status, apiErr.code, apiErr.message); },
+        });
       }
     };
     try {

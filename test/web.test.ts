@@ -348,7 +348,7 @@ test('分包与公共提取：trading-shared 不含样式与原油专属代码�
     { file: 'monitor-perpetual/MonitorPerpetual.tsx', forbiddenStatic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualPreferencesTransfer.tsx'], requiredDynamic: ['./PerpetualQuality.tsx', './PerpetualFeeSettings.tsx', './PerpetualExecution.tsx', './PerpetualExit.tsx', './PerpetualManualPairs.tsx', './PerpetualPreferencesTransfer.tsx'] },
     { file: 'asset/AssetPage.tsx', forbiddenStatic: ['./AssetConnections.tsx', './AssetImport.tsx'], requiredDynamic: ['./AssetConnections.tsx', './AssetImport.tsx'] },
     { file: 'crossex/CrossExPage.tsx', forbiddenStatic: ['./CrossExAccountPanel.tsx', './CrossExProgressPanel.tsx', './CrossExHistoryPanel.tsx', './CrossExAllTrades.tsx', './CrossExRebalanceCard.tsx'], requiredDynamic: ['./CrossExAccountPanel.tsx', './CrossExProgressPanel.tsx', './CrossExHistoryPanel.tsx'] },
-    { file: 'ApyxPage.tsx', forbiddenStatic: ['./ApyxTradeTab.tsx', './ApyxWalletTab.tsx', './ApyxHistoryTab.tsx', './ApyxVaultOwnerPanel.tsx', './ApyxFlashLoopTab.tsx', './ApyxLoopVaultPanel.tsx'], requiredDynamic: ['./ApyxTradeTab.tsx', './ApyxWalletTab.tsx', './ApyxHistoryTab.tsx', './ApyxVaultOwnerPanel.tsx', './ApyxFlashLoopTab.tsx', './ApyxLoopVaultPanel.tsx'] },
+    { file: 'ApyxPage.tsx', forbiddenStatic: ['./ApyxTradeTab.tsx', './ApyxWalletTab.tsx', './ApyxHistoryTab.tsx', './ApyxVaultOwnerPanel.tsx', './ApyxFlashLoopTab.tsx', './ApyxLoopVaultPanel.tsx', './ApyxVaultDeployPanel.tsx'], requiredDynamic: ['./ApyxTradeTab.tsx', './ApyxWalletTab.tsx', './ApyxHistoryTab.tsx', './ApyxVaultOwnerPanel.tsx', './ApyxFlashLoopTab.tsx', './ApyxLoopVaultPanel.tsx'] },
   ];
 
   for (const item of cases) {
@@ -371,6 +371,27 @@ test('分包与公共提取：trading-shared 不含样式与原油专属代码�
   assert.doesNotMatch(optionsSrc, /OptionsRfq\.tsx[^\r\n]*memo\(/, 'OptionsRfq 含 2 秒/过期时间渲染，不应套 memo');
   const perpSrc = readWebSrc('monitor-perpetual/MonitorPerpetual.tsx');
   assert.ok(perpSrc.includes('toolsVisited'), 'MonitorPerpetual 折叠工具区须按 toolsVisited 延后挂载');
+
+  // #85 P1-1：ApyxPage 静态保留内存私钥备份与离线应急保底入口、4 页签 LazyBoundary 全部带 key、存在本机 pin 时预加载应急分包
+  const apyxSrc = readWebSrc('ApyxPage.tsx');
+  const apyxStatic = staticModuleImports(apyxSrc);
+  assert.ok(apyxStatic.includes('./ApyxDeployMemoryBackup.tsx'), 'ApyxPage 须静态导入轻量级 ApyxDeployMemoryBackup');
+  assert.ok(apyxStatic.includes('./ApyxOfflineEmergencyFallback.tsx'), 'ApyxPage 须静态导入最小离线冷钱包应急保底组件');
+  assert.doesNotMatch(apyxSrc, /import\('\.\/ApyxVaultDeployPanel\.tsx'\)/, 'ApyxPage 不得懒挂载重型 ApyxVaultDeployPanel 承担内存备份');
+  const apyxBoundaries = apyxSrc.match(/<LazyBoundary\b[^>]*>/g) ?? [];
+  assert.ok(apyxBoundaries.length >= 6, 'ApyxPage 应包含全部 4 个页签与 2 个离线应急 LazyBoundary');
+  for (const tag of apyxBoundaries) {
+    assert.match(tag, /\bkey=/, `ApyxPage 每个 LazyBoundary 必须显式传 key 防跨页签错误串染：${tag}`);
+  }
+  assert.match(apyxSrc, /if \(offlineVaultPin\)\s+void import\('\.\/ApyxVaultOwnerPanel\.tsx'\)/, '存在 offlineVaultPin 时须后台预加载 CoW 应急台');
+  assert.match(apyxSrc, /if \(offlineFlashPin\)\s+void import\('\.\/ApyxLoopVaultPanel\.tsx'\)/, '存在 offlineFlashPin 时须后台预加载循环贷应急台');
+
+  // #85 P1-4：StepUpModal 随 KillSwitchDialog 静态打入主包，断网/版本切换时急停 2FA 仍秒开
+  const appSrc = readWebSrc('App.tsx');
+  const appStatic = staticModuleImports(appSrc);
+  assert.ok(appStatic.includes('./shared/StepUpModal.tsx'), 'App.tsx 须静态导入 StepUpModal 防急停 2FA 断网失联');
+  assert.doesNotMatch(appSrc, /import\('\.\/shared\/StepUpModal\.tsx'\)/, 'App.tsx 不得动态导入 StepUpModal');
+  assert.match(appSrc, /StepUpUnavailableError/, 'StepUpModal 错误边界失败须抛具名 StepUpUnavailableError');
 });
 
 test('构建产物分包：目标页面静态依赖不包含已拆出的懒加载与重型子模块', { skip: existsSync(join(WEB_DIST, 'assets')) ? false : '未构建（pnpm build:web）' }, () => {
@@ -409,7 +430,7 @@ test('构建产物分包：目标页面静态依赖不包含已拆出的懒加�
   checkIsolation('MonitorPerpetual-', ['PerpetualManualPairs-', 'PerpetualFeeSettings-', 'PerpetualPreferencesTransfer-', 'PerpetualExecution-', 'PerpetualExit-', 'PerpetualQuality-']);
   checkIsolation('AssetPage-', ['AssetConnections-', 'AssetImport-', 'MonitorVariationalSession-']);
   checkIsolation('CrossExPage-', ['CrossExAccountPanel-', 'CrossExProgressPanel-', 'CrossExHistoryPanel-', 'CrossExAllTrades-', 'CrossExRebalanceCard-', 'CrossExCustomPairPanel-']);
-  checkIsolation('ApyxPage-', ['ApyxTradeTab-', 'ApyxWalletTab-', 'ApyxHistoryTab-', 'ApyxVaultOwnerPanel-', 'ApyxFlashLoopTab-', 'ApyxLoopVaultPanel-']);
+  checkIsolation('ApyxPage-', ['ApyxTradeTab-', 'ApyxWalletTab-', 'ApyxHistoryTab-', 'ApyxVaultOwnerPanel-', 'ApyxFlashLoopTab-', 'ApyxLoopVaultPanel-', 'ApyxVaultDeployPanel-']);
 });
 
 test('页面 CSP connect-src 精确白名单：仅放行同源与 4 个预设只读以太坊主网公开 RPC，禁止通配符与其他指令放宽', () => {

@@ -5,7 +5,7 @@ import {
   ARB_COLLAPSED_KEYS, ARB_GUARDIAN_KEYS, ARB_INVENTORY_MODE_OPTIONS, ARB_LEGACY_KEYS, ARB_NUMBER_FIELDS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS,
   KUANGE_IO_XYZ_PRESET_NOTE, KUANGE_IO_XYZ_TIERS, KUANGE_LIVE_EXEC_PRESET, applyKuangeIoXyzPreset, arbCollapsedConflictCount, arbCollapsedErrorCount,
   arbConfigForm, arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields, computeKuangeLiveLimits,
-  followServerArbForm, growthModeLabel, hasArbErrorsIn, inspectKuangeAlignment, parseArbConfigForm, sameArbForm, sortArbCandidates,
+  followServerArbForm, growthModeLabel, hasArbErrorsIn, inspectKuangeAlignment, pairGrowthModeBadge, parseArbConfigForm, sameArbForm, sortArbCandidates,
 } from '../src/varlighter/varlighter-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { pairLabel } from '../src/varlighter/varlighter-form.ts';
@@ -103,6 +103,32 @@ test('adaptive arb L089 dirty draft guard and candidate helpers', () => {
   assert.equal(arbFundingCarryBpsPerHour(null, 0.00005), null);
   assert.deepEqual(growthModeLabel('disabled'), { text: '10× 费率拦截', tone: 'bad' });
   assert.deepEqual(growthModeLabel('enabled'), { text: 'growth', tone: 'ok' });
+  assert.deepEqual(growthModeLabel(null), { text: '标准', tone: '' });
+  assert.deepEqual(growthModeLabel(null, 'lighter'), { text: '标准', tone: '' });
+  assert.deepEqual(growthModeLabel(null, 'entropy'), { text: '费率未知（拦截）', tone: 'warn' });
+  assert.deepEqual(growthModeLabel(null, 'xyz'), { text: '费率未知（拦截）', tone: 'warn' });
+  // #85 P3-1：双 HL 腿一为 enabled 一为 null 时严禁渲染绿色 growth，须显 warn 对齐后端 fail-closed
+  assert.deepEqual(
+    pairGrowthModeBadge({ venue: 'xyz', growthMode: 'enabled' }, { venue: 'entropy', growthMode: null }),
+    { text: 'growth 未知', tone: 'warn' },
+  );
+  assert.deepEqual(
+    pairGrowthModeBadge({ venue: 'xyz', growthMode: 'enabled' }, { venue: 'entropy', growthMode: 'enabled' }),
+    { text: 'growth', tone: 'ok' },
+  );
+  assert.deepEqual(
+    pairGrowthModeBadge({ venue: 'lighter', growthMode: null }, { venue: 'entropy', growthMode: 'enabled' }),
+    { text: 'growth', tone: 'ok' },
+  );
+  assert.deepEqual(
+    pairGrowthModeBadge({ venue: 'lighter', growthMode: null }, { venue: 'entropy', growthMode: null }),
+    { text: 'growth 未知', tone: 'warn' },
+  );
+  assert.deepEqual(
+    pairGrowthModeBadge({ venue: 'xyz', growthMode: 'disabled' }, { venue: 'entropy', growthMode: 'enabled' }),
+    { text: '10× 费率', tone: 'bad' },
+  );
+  assert.equal(pairGrowthModeBadge({ venue: 'lighter', growthMode: null }, { venue: 'rh', growthMode: null }), null);
 
   assert.deepEqual(parseRoute('#/varlighter/arb'), { page: 'varlighter', tab: 'arb' });
   assert.equal(pairLabel('xyz:NVDA|entropy:NVDA').short, 'XYZ↔Entropy');

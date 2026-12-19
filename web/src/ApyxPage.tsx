@@ -14,6 +14,8 @@ import type { ApyxRefreshResult } from '../../src/apyx/feed.ts';
 import { api, ApiError } from './api.ts';
 import { ApyxAlertsPanel } from './ApyxAlertsPanel.tsx';
 import { ApyxCharts } from './ApyxCharts.tsx';
+import { ApyxDeployMemoryBackup } from './ApyxDeployMemoryBackup.tsx';
+import { ApyxOfflineEmergencyFallback } from './ApyxOfflineEmergencyFallback.tsx';
 import { EMPTY_DEPLOY_SESSION, type DeploySessionMemory } from './apyx-vault-deploy.ts';
 import {
   clearFlashLoopBinding,
@@ -85,7 +87,6 @@ const ApyxHistoryTab = lazy(() => import('./ApyxHistoryTab.tsx').then(m => ({ de
 const ApyxVaultOwnerPanel = lazy(() => import('./ApyxVaultOwnerPanel.tsx').then(m => ({ default: m.ApyxVaultOwnerPanel })));
 const ApyxFlashLoopTab = lazy(() => import('./ApyxFlashLoopTab.tsx').then(m => ({ default: m.ApyxFlashLoopTab })));
 const ApyxLoopVaultPanel = lazy(() => import('./ApyxLoopVaultPanel.tsx').then(m => ({ default: m.ApyxLoopVaultPanel })));
-const ApyxDeployMemoryBackup = lazy(() => import('./ApyxVaultDeployPanel.tsx').then(m => ({ default: m.ApyxDeployMemoryBackup })));
 
 /** P2-7：后端宕机时按本机固定身份构造最小离线的 CoW 金库应急视图，供冷钱包执行暂停/撤权/提资。 */
 function makeOfflineExecState(pin: VaultBinding): ApyxExecStateView {
@@ -347,6 +348,15 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
     };
   }, []);
 
+  // #85 P1-1：若本机存在已固定冷钱包身份，在在线且已鉴权时后台预加载对应离线应急台分包，
+  // 确保后续服务端宕机或 401 过期后切入 wallet/flash-loop 可直接命中模块缓存；即使未能预加载亦由静态保底入口兜底。
+  useEffect(() => {
+    if (offlineVaultPin) void import('./ApyxVaultOwnerPanel.tsx').catch(() => {});
+  }, [offlineVaultPin]);
+  useEffect(() => {
+    if (offlineFlashPin) void import('./ApyxLoopVaultPanel.tsx').catch(() => {});
+  }, [offlineFlashPin]);
+
   const live = useLiveResource<ApyxSnapshotView>(APYX_SNAPSHOT_PATH, {
     intervalMs: APYX_POLL_MS,
     timeoutMs: APYX_READ_TIMEOUT_MS,
@@ -553,7 +563,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
 
     {tab === 'flash-loop' ? (
       flashState ? (
-        <LazyBoundary what="apyUSD 循环贷页签" className="panel-note err">
+        <LazyBoundary key={tab} what="apyUSD 循环贷页签" className="panel-note err">
           <Suspense fallback={<StatePanel kind="loading" title="正在加载 apyUSD 循环贷工作台…" />}>
             <ApyxFlashLoopTab
               state={flashState}
@@ -572,11 +582,14 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
           <StatePanel kind="error" title="无法读取 apyUSD 循环贷状态" detail={flashLive.error?.message ?? '循环贷引擎不可用或网络离线'}>
             <button type="button" className="button secondary" onClick={() => void flashLive.refresh()}>重试</button>
           </StatePanel>
-          <Suspense fallback={null}>
-            <ApyxDeployMemoryBackup kind="loop" session={loopDeploySession} onRetryRefresh={() => void flashLive.refresh()} />
-          </Suspense>
+          <ApyxDeployMemoryBackup kind="loop" session={loopDeploySession} onRetryRefresh={() => void flashLive.refresh()} />
           {offlineFlashPin ? (
-            <LazyBoundary what="循环贷冷钱包应急恢复台" className="panel-note err">
+            <LazyBoundary
+              key={`${tab}-offline`}
+              what="循环贷冷钱包应急恢复台"
+              className="panel-note err"
+              fallback={<ApyxOfflineEmergencyFallback kind="loop" binding={offlineFlashPin} />}
+            >
               <Suspense fallback={<StatePanel kind="loading" title="正在载入循环贷冷钱包应急恢复台…" />}>
                 <ApyxLoopVaultPanel
                   key={`offline-${JSON.stringify(offlineFlashPin)}`}
@@ -605,7 +618,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       ) : <StatePanel kind="loading" title="正在加载 apyUSD 循环贷状态…" />
     ) : tab === 'trade' ? (
       execState ? (
-        <LazyBoundary what="Apyx CoW 执行页签" className="panel-note err">
+        <LazyBoundary key={tab} what="Apyx CoW 执行页签" className="panel-note err">
           <Suspense fallback={<StatePanel kind="loading" title="正在加载 Apyx CoW 执行工作台…" />}>
             <ApyxTradeTab state={execState} liveError={execLive.error?.message ?? null} onRefresh={async () => { await execLive.refresh(); }} onCommit={execLive.commit} onExpired={onExpired} />
           </Suspense>
@@ -617,7 +630,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
       ) : <StatePanel kind="loading" title="正在加载 Apyx CoW 执行状态…" />
     ) : tab === 'wallet' ? (
       execState ? (
-        <LazyBoundary what="Apyx 热钱包与授权页签" className="panel-note err">
+        <LazyBoundary key={tab} what="Apyx 热钱包与授权页签" className="panel-note err">
           <Suspense fallback={<StatePanel kind="loading" title="正在加载热钱包与授权工作台…" />}>
             <ApyxWalletTab
               state={execState}
@@ -637,11 +650,14 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
           <StatePanel kind="error" title="无法读取 Apyx 热钱包状态" detail={execLive.error?.message ?? '执行面不可用'}>
             <button type="button" className="button secondary" onClick={() => void execLive.refresh()}>重试</button>
           </StatePanel>
-          <Suspense fallback={null}>
-            <ApyxDeployMemoryBackup kind="cow" session={cowDeploySession} onRetryRefresh={() => void execLive.refresh()} />
-          </Suspense>
+          <ApyxDeployMemoryBackup kind="cow" session={cowDeploySession} onRetryRefresh={() => void execLive.refresh()} />
           {offlineVaultPin ? (
-            <LazyBoundary what="CoW 冷钱包应急恢复台" className="panel-note err">
+            <LazyBoundary
+              key={`${tab}-offline`}
+              what="CoW 冷钱包应急恢复台"
+              className="panel-note err"
+              fallback={<ApyxOfflineEmergencyFallback kind="cow" binding={offlineVaultPin} />}
+            >
               <Suspense fallback={<StatePanel kind="loading" title="正在载入 CoW 冷钱包应急恢复台…" />}>
                 <ApyxVaultOwnerPanel
                   key={`offline-${JSON.stringify(offlineVaultPin)}`}
@@ -659,7 +675,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
         </div>
       ) : <StatePanel kind="loading" title="正在加载热钱包与授权状态…" />
     ) : tab === 'history' ? (
-      <LazyBoundary what="Apyx 成交记录页签" className="panel-note err">
+      <LazyBoundary key={tab} what="Apyx 成交记录页签" className="panel-note err">
         <Suspense fallback={<StatePanel kind="loading" title="正在加载成交记录…" />}>
           <ApyxHistoryTab onExpired={onExpired} />
         </Suspense>

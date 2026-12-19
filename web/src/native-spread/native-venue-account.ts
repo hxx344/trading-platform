@@ -1,4 +1,6 @@
 import { CEX_VENUES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset } from '../../../src/contracts.ts';
+import { ApiError } from '../api.ts';
+import { StepUpCancelledError, StepUpUnavailableError } from '../shared/step-up-client.ts';
 
 // 「交易账户」页面录入的下单账户（OKX / Aster / Bitget / Gate / Lighter / Lighter RH / Hyperliquid XYZ）：
 // 页面只读到打码标识与状态，私钥与 API 密钥只在保存时从密码框发给服务端一次，不进 React 状态、浏览器存储或网址。
@@ -349,4 +351,18 @@ export function parseCexAccountsView(raw: unknown): CexAccountsView {
 /** 仅非 408 的 4xx 且带错误码才属于明确拒收；5xx / 408 / 无错误码按结果未确认处理（L204）。 */
 export function isDefinitiveAccountRejection(status: number, code: string | undefined): boolean {
   return Boolean(code) && status >= 400 && status < 500 && status !== 408;
+}
+
+/** 统一分类原生跨所账户写操作失败：401 过期、Step-Up 取消/不可用与明确 4xx 拒收不置 needsReload 自锁（#85 P1-2 / P1-4）。 */
+export function classifyNativeAccountWriteFailure(
+  reason: unknown,
+): { expired: true } | { expired: false; message: string; needsReload: boolean } {
+  if (reason instanceof ApiError && reason.status === 401) return { expired: true };
+  if (reason instanceof StepUpCancelledError || reason instanceof StepUpUnavailableError) {
+    return { expired: false, message: reason.message, needsReload: false };
+  }
+  if (reason instanceof ApiError && isDefinitiveAccountRejection(reason.status, reason.code)) {
+    return { expired: false, message: reason.message || '操作失败，请稍后重试。', needsReload: false };
+  }
+  return { expired: false, message: '操作结果未确认，请刷新状态后再重试。', needsReload: true };
 }

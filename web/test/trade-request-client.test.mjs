@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApiError } from '../src/api.ts';
-import { StepUpCancelledError } from '../src/shared/step-up-client.ts';
-import { createTradeRequestTracker, pendingTradeRequests, readTradeRequest, storedTradeRequests } from '../src/shared/trade-request-client.ts';
+import { StepUpCancelledError, StepUpUnavailableError } from '../src/shared/step-up-client.ts';
+import { createTradeRequestTracker, pendingTradeRequests, readTradeRequest, storedTradeRequests, TradeRequestRejected } from '../src/shared/trade-request-client.ts';
 
 const KEY = 'trading-platform:trade-requests:v1';
 const retired = () => [
@@ -106,6 +106,7 @@ test('P1-1：trade-request-client 对 Step-Up 取消与前置 401/403 释放槽�
 
   for (const err of [
     new StepUpCancelledError('已取消二次校验'),
+    new StepUpUnavailableError('二次校验弹窗渲染异常'),
     new ApiError('未登录', 401, 'unauthorized'),
     new ApiError('需二次验证', 403, 'step_up_required'),
     new ApiError('csrf', 403, 'csrf'),
@@ -132,4 +133,36 @@ test('P1-1：trade-request-client 对 Step-Up 取消与前置 401/403 释放槽�
   );
   assert.equal(tracker.has(spec.slot), true);
   assert.equal(reads.length, 1);
+});
+
+test('#85 P2-2：TradeRequestRejected 在权威 rejected 回执时保留 4xx ApiError 具体业务拒因，5xx 保持通用文案', async () => {
+  const { storage } = store();
+  const tracker = createTradeRequestTracker({
+    storage,
+    makeId: () => crypto.randomUUID(),
+    read: async () => ({ state: 'rejected', code: 'precondition_failed' }),
+  });
+
+  await assert.rejects(
+    tracker.submit(
+      { slot: 'oil-confirm-409', label: '原油双腿确认', domain: 'execution', operation: 'confirm' },
+      async () => { throw new ApiError('预览已过期，当前价差超出保护范围', 409, 'preview_expired'); },
+    ),
+    error => error instanceof TradeRequestRejected
+      && error.status === 409
+      && error.code === 'preview_expired'
+      && error.detail === '预览已过期，当前价差超出保护范围'
+      && /提交条件未满足。预览已过期，当前价差超出保护范围/.test(error.message),
+  );
+
+  // 5xx 或非 ApiError 不把内部/网关报错当作业务拒因拼入
+  await assert.rejects(
+    tracker.submit(
+      { slot: 'oil-confirm-500', label: '原油双腿确认', domain: 'execution', operation: 'confirm' },
+      async () => { throw new ApiError('Internal Server Error', 500, 'internal'); },
+    ),
+    error => error instanceof TradeRequestRejected
+      && error.detail === undefined
+      && error.message === '已核实原请求被拒绝，未派发。提交条件未满足。',
+  );
 });

@@ -2363,3 +2363,37 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   await page.setViewportSize(mobile);
   await layout(page, '390-amount-slice');
 });
+
+test('#85 P2-5：CrossEx 空仓收起/展开持仓详情保留未保存调仓草稿并在摘要条提示', { timeout: 30000 }, async t => {
+  const { site, service } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true,
+    requestId: 'rebalance-draft-setup',
+    bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+
+  const compactPanel = page.locator('[data-positions-compact="true"]');
+  await compactPanel.waitFor();
+  await compactPanel.getByRole('button', { name: '展开详情' }).click();
+
+  const fullPanel = page.locator('[data-positions-compact="false"]');
+  await fullPanel.waitFor();
+  await fullPanel.locator('summary', { hasText: '调仓规则设置' }).click();
+  const driftInput = fullPanel.getByLabel('最小偏离 (%)');
+  await driftInput.fill('4.25');
+  await fullPanel.getByText('有未保存修改').waitFor();
+
+  await fullPanel.getByRole('button', { name: '收起详情' }).click();
+  await compactPanel.waitFor();
+  await compactPanel.getByText('有未保存草稿').waitFor();
+
+  await compactPanel.getByRole('button', { name: '展开详情' }).click();
+  await fullPanel.waitFor();
+  assert.equal(await fullPanel.getByLabel('最小偏离 (%)').inputValue(), '4.25', '空仓收起后再展开必须保留未保存调仓草稿');
+  await layout(page, '1280-rebalance-draft-preserve');
+});

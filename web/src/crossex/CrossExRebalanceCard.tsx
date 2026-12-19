@@ -7,8 +7,9 @@ import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
 import { Callout } from '../StateViews.tsx';
 import {
-  num, parseRebalanceConfigDraft, rebalanceDraftDirty, rebalanceDraftFromConfig,
-  type RebalanceConfigDraft,
+  checkRebalanceConfirmDrift, num, parseRebalanceConfigDraft, rebalanceConfigSignature,
+  rebalanceDraftDirty, rebalanceDraftFromConfig,
+  type RebalanceConfigDraft, type RebalanceDraftEnvelope,
 } from './crossex-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 
@@ -18,17 +19,6 @@ const ACTION_LABEL = {
   reduce: '减仓对齐',
   trim_anchor: '减锚腿对齐（避开降档）',
 } as const;
-
-function configSignature(cfg: RebalanceConfig): string {
-  return JSON.stringify([
-    cfg.mode,
-    cfg.intervalMin,
-    cfg.minDriftPct,
-    cfg.minDeltaUsd,
-    cfg.slippageBps,
-    cfg.tierGuard,
-  ]);
-}
 
 function summarizeRebalanceRules(cfg: RebalanceConfig, pair: PairConfig): string {
   const trigger = cfg.mode === 'close'
@@ -47,28 +37,67 @@ export function CrossExRebalanceCard({
   vm,
   state,
   pair,
+  persistedDraft,
+  onPersistedDraftChange,
 }: {
   vm: CrossExVM;
   state: State;
   pair: PairConfig;
+  persistedDraft?: RebalanceDraftEnvelope | null;
+  onPersistedDraftChange?: (next: RebalanceDraftEnvelope | null) => void;
 }) {
   const dialog = useDialogGuard();
   const reb = state.rebalance;
   const metrics = reb?.metrics ?? null;
   const cfg: RebalanceConfig = reb?.config ?? DEFAULT_REBALANCE_CONFIG;
-  const cfgSig = configSignature(cfg);
+  const cfgSig = rebalanceConfigSignature(cfg);
 
-  const [draft, setDraft] = useState<RebalanceConfigDraft>(() => rebalanceDraftFromConfig(cfg));
+  const [draft, setDraft] = useState<RebalanceConfigDraft>(() => (
+    persistedDraft?.dirty ? persistedDraft.draft : rebalanceDraftFromConfig(cfg)
+  ));
   const [formError, setFormError] = useState<string | null>(null);
-  const [serverUpdated, setServerUpdated] = useState(false);
+  const [serverUpdated, setServerUpdated] = useState(() => (
+    persistedDraft?.dirty ? (persistedDraft.serverUpdated || persistedDraft.syncedSig !== cfgSig) : false
+  ));
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const lastSyncedSigRef = useRef(cfgSig);
-  const lastSyncedCfgRef = useRef(cfg);
+  const lastSyncedSigRef = useRef(persistedDraft?.dirty ? persistedDraft.syncedSig : cfgSig);
+  const lastSyncedCfgRef = useRef(persistedDraft?.dirty ? persistedDraft.syncedCfg : cfg);
   const dirtyRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onPersistedRef = useRef(onPersistedDraftChange);
+  onPersistedRef.current = onPersistedDraftChange;
 
   const dirty = rebalanceDraftDirty(draft, lastSyncedCfgRef.current);
   dirtyRef.current = dirty;
+
+  // L091 / #85 P2-5：持有最新服务端配置、组合与可用性快照，确认弹窗返回后二次核对防覆盖。
+  const latestRef = useRef({
+    cfg,
+    cfgSig,
+    pair,
+    busy: vm.busy,
+    unavailable: vm.unavailable,
+    configured: state.configured,
+  });
+  latestRef.current = {
+    cfg,
+    cfgSig,
+    pair,
+    busy: vm.busy,
+    unavailable: vm.unavailable,
+    configured: state.configured,
+  };
+
+  // #85 P2-5：将未保存草稿同步到父组件 Positions，避免空仓收起详情卸载本卡片时静默丢失草稿。
+  useEffect(() => {
+    onPersistedRef.current?.(dirty ? {
+      draft,
+      syncedSig: lastSyncedSigRef.current,
+      syncedCfg: lastSyncedCfgRef.current,
+      serverUpdated,
+      dirty: true,
+    } : null);
+  }, [draft, dirty, serverUpdated]);
 
   // L089：后台轮询更新配置时，若用户正在编辑本地草稿则禁止静默覆盖，提示手动载入最新。
   useEffect(() => {
@@ -105,13 +134,14 @@ export function CrossExRebalanceCard({
     setFormError(null);
   }
 
-  // P2-2：顶部自动调仓开关只切换已保存配置的 enabled，绝不夹带未保存的折叠草稿；开启前强制二次确认。
+  // P2-2 / #85 P2-5：顶部自动调仓开关只切换已保存配置的 enabled，绝不夹带未保存的折叠草稿；开启前强制二次确认并校验弹窗期间零漂移（L091）。
   async function toggleEnabled(nextEnabled: boolean) {
     if (vm.busy || vm.unavailable || !state.configured) return;
+    const snap = { cfg, cfgSig, enabled: cfg.enabled, pair };
     if (nextEnabled) {
       const prompt = [
         '开启后服务将按以下已保存规则自动发起实盘 IOC 调仓委托：',
-        summarizeRebalanceRules(cfg, pair),
+        summarizeRebalanceRules(snap.cfg, snap.pair),
         ...(dirty ? ['注意：折叠区尚有未保存的规则草稿，本次仅按上方已保存规则生效。'] : []),
       ].join('\n');
       const ok = await dialog.confirm(prompt, {
@@ -120,32 +150,60 @@ export function CrossExRebalanceCard({
         tone: 'danger',
       });
       if (!ok || !dialog.isAlive()) return;
+      const cur = latestRef.current;
+      const drift = checkRebalanceConfirmDrift(snap, {
+        cfgSig: cur.cfgSig,
+        enabled: cur.cfg.enabled,
+        pair: cur.pair,
+        busy: cur.busy,
+        unavailable: cur.unavailable,
+        configured: cur.configured,
+      });
+      if (drift) {
+        setFormError(drift);
+        return;
+      }
     }
-    await vm.saveRebalanceConfig({ ...cfg, enabled: nextEnabled }, pair);
+    await vm.saveRebalanceConfig({ ...snap.cfg, enabled: nextEnabled }, snap.pair);
   }
 
   async function saveDraftRules() {
     if (vm.busy || vm.unavailable || !state.configured) return;
-    const parsed = parseRebalanceConfigDraft(draft, cfg, cfg.enabled);
+    const snap = { cfg, cfgSig, enabled: cfg.enabled, pair };
+    const parsed = parseRebalanceConfigDraft(draft, snap.cfg, snap.cfg.enabled);
     if ('error' in parsed) {
       setFormError(parsed.error);
       return;
     }
     setFormError(null);
-    if (cfg.enabled) {
+    if (snap.cfg.enabled) {
       const ok = await dialog.confirm(
-        ['当前自动调仓处于开启状态，保存后将立即按新规则执行实盘调仓：', summarizeRebalanceRules(parsed.config, pair)].join('\n'),
+        ['当前自动调仓处于开启状态，保存后将立即按新规则执行实盘调仓：', summarizeRebalanceRules(parsed.config, snap.pair)].join('\n'),
         { title: '确认更新已启用的调仓规则', confirmLabel: '确认保存规则', tone: 'danger' },
       );
       if (!ok || !dialog.isAlive()) return;
+      const cur = latestRef.current;
+      const drift = checkRebalanceConfirmDrift(snap, {
+        cfgSig: cur.cfgSig,
+        enabled: cur.cfg.enabled,
+        pair: cur.pair,
+        busy: cur.busy,
+        unavailable: cur.unavailable,
+        configured: cur.configured,
+      });
+      if (drift) {
+        setFormError(drift);
+        return;
+      }
     }
-    const saved = await vm.saveRebalanceConfig(parsed.config, pair);
+    const saved = await vm.saveRebalanceConfig(parsed.config, snap.pair);
     if (saved && dialog.isAlive()) {
-      lastSyncedSigRef.current = configSignature(parsed.config);
+      lastSyncedSigRef.current = rebalanceConfigSignature(parsed.config);
       lastSyncedCfgRef.current = parsed.config;
       setDraft(rebalanceDraftFromConfig(parsed.config));
       setServerUpdated(false);
       setFormError(null);
+      onPersistedRef.current?.(null);
     }
   }
 
@@ -266,7 +324,7 @@ export function CrossExRebalanceCard({
       </div>
     </div>}
 
-    <details className="cx-advanced">
+    <details className="cx-advanced" open={persistedDraft?.dirty ? true : undefined}>
       <summary>
         调仓规则设置（收盘窗口 / 偏离阈值 / 超档保护）
         {dirty ? <span className="cx-warn"> · 有未保存修改</span> : null}

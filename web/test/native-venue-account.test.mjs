@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { NATIVE_ACCOUNT_VENUES, VENUE_ACCOUNT_SPECS, isDefinitiveAccountRejection, parseCexAccountsView, parseVenueAccountView, venueAccountSummary } from '../src/native-spread/native-venue-account.ts';
+import { ApiError } from '../src/api.ts';
+import { StepUpCancelledError, StepUpUnavailableError } from '../src/shared/step-up-client.ts';
+import { NATIVE_ACCOUNT_VENUES, VENUE_ACCOUNT_SPECS, classifyNativeAccountWriteFailure, isDefinitiveAccountRejection, parseCexAccountsView, parseVenueAccountView, venueAccountSummary } from '../src/native-spread/native-venue-account.ts';
 
 const USER = `0x${'Ab'.repeat(20)}`, SIGNER = `0x${'cd'.repeat(20)}`, KEY = '11'.repeat(32);
 const asterReady = { available: true, configured: true, status: 'ready', userMasked: '0xabab…abab', signerMasked: '0xcdcd…cdcd', savedAt: 1_796_700_000_000, credentialVersion: 2, error: '' };
@@ -157,4 +159,23 @@ test('Web P1-6：isDefinitiveAccountRejection 仅非 408 的 4xx 且带 code 判
   assert.equal(isDefinitiveAccountRejection(408, 'request_timeout'), false);
   assert.equal(isDefinitiveAccountRejection(400, undefined), false);
   assert.equal(isDefinitiveAccountRejection(400, ''), false);
+});
+
+test('#85 P1-2 / P1-4：classifyNativeAccountWriteFailure 放行 Step-Up 取消/不可用与明确 4xx，不触发 needsReload 自锁', () => {
+  const cancelled = classifyNativeAccountWriteFailure(new StepUpCancelledError('已取消高危操作二次校验，未重发请求'));
+  assert.deepEqual(cancelled, { expired: false, message: '已取消高危操作二次校验，未重发请求', needsReload: false });
+
+  const unavailable = classifyNativeAccountWriteFailure(new StepUpUnavailableError('二次校验弹窗渲染异常'));
+  assert.deepEqual(unavailable, { expired: false, message: '二次校验弹窗渲染异常', needsReload: false });
+
+  assert.deepEqual(classifyNativeAccountWriteFailure(new ApiError('登录失效', 401, 'unauthorized')), { expired: true });
+  assert.deepEqual(classifyNativeAccountWriteFailure(new ApiError('密钥无效', 400, 'invalid_key')), {
+    expired: false, message: '密钥无效', needsReload: false,
+  });
+  assert.deepEqual(classifyNativeAccountWriteFailure(new ApiError('网关超时', 504, 'gateway_timeout')), {
+    expired: false, message: '操作结果未确认，请刷新状态后再重试。', needsReload: true,
+  });
+  assert.deepEqual(classifyNativeAccountWriteFailure(new Error('network reset')), {
+    expired: false, message: '操作结果未确认，请刷新状态后再重试。', needsReload: true,
+  });
 });

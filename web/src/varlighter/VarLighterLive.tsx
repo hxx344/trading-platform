@@ -12,7 +12,7 @@ import type { EntropyCostAccountFilter, EntropyCostView, LiveView, StateView } f
 import { Badge, Metric, stampText, useGuardedWrite, useWrite } from './parts.tsx';
 import { RebateLedgerPanel } from './VarLighterRebateLedger.tsx';
 import {
-  BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, breakdownRows, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, groupLivePositions, hasLiveKeyForVenue, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, netCloseBody, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
+  BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_FIRST_LEG_OPTIONS, LIVE_LIMIT_FIELDS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, breakdownRows, buildLiveResumePayload, canManualClosePosition, directionLabel, duration, firstLegMissRate, firstLegMissed, followServerForm, groupLivePositions, hasLiveKeyForVenue, liveCandidateStatus, liveExecFields, liveOutcomes, liveSwitchForm, msText, netCloseBody, orderTelemetryStats, outcomeText, pairLabel, pairModeBody, pairModeConfirmOptions, parseLiveExec, sameLiveForm, parseLiveLimits, partitionLivePairs, percent, plain,
   positionMarkCells, price, rangeFieldErrors, reasonLabel, rebateAudit, signedUsd, summarizeLivePositionMetric, tone, tradeTelemetrySummary, tradedPositions, untradedPositions, usd, varLighterHref, venueShort, type BreakdownKind, type LivePositionGroup, type LiveSwitchForm,
 } from './varlighter-form.ts';
 
@@ -80,23 +80,32 @@ export function VarLighterLive({ part, stateView, onStateChanged, onExpired }: {
 function ResumeBar({ view, liveReady, onChanged }: { view: LiveView; liveReady: boolean; onChanged: () => Promise<void> }) {
   const haltRef = useRef(view.halt);
   haltRef.current = view.halt;
+  const haltSeqRef = useRef(view.haltSeq);
+  haltSeqRef.current = view.haltSeq;
   const liveReadyRef = useRef(liveReady);
   liveReadyRef.current = liveReady;
   const write = useGuardedWrite();
-  const resume = () => write.confirmAndRun({
-    key: 'resume',
-    canRun: () => Boolean(haltRef.current) && liveReadyRef.current,
-    confirm: { message: '确认已在交易所核对过账户持仓，恢复实盘开仓？', title: '恢复实盘开仓', confirmLabel: '确认恢复', tone: 'danger' },
-    afterConfirm: () => {
-      if (!liveReadyRef.current) {
-        void write.dialog.alert('实盘状态当前未就绪或刷新失败，已取消恢复，请等待刷新成功后再试', { title: '数据未就绪', tone: 'warning' });
-        return false;
-      }
-      return Boolean(haltRef.current);
-    },
-    send: () => dexCommand('live-resume', {}),
-    done: () => { void onChanged(); return '实盘已恢复'; },
-  });
+  const resume = () => {
+    const seqAtClick = haltSeqRef.current;
+    return write.confirmAndRun({
+      key: 'resume',
+      canRun: () => Boolean(haltRef.current) && liveReadyRef.current,
+      confirm: { message: '确认已在交易所核对过账户持仓，恢复实盘开仓？', title: '恢复实盘开仓', confirmLabel: '确认恢复', tone: 'danger' },
+      afterConfirm: () => {
+        if (!liveReadyRef.current) {
+          void write.dialog.alert('实盘状态当前未就绪或刷新失败，已取消恢复，请等待刷新成功后再试', { title: '数据未就绪', tone: 'warning' });
+          return false;
+        }
+        if (haltSeqRef.current !== seqAtClick) {
+          void write.dialog.alert('实盘停机事件在确认期间已更新，已取消恢复，请重新核对最新停机原因后再试', { title: '停机状态已变化', tone: 'warning' });
+          return false;
+        }
+        return Boolean(haltRef.current);
+      },
+      send: () => dexCommand('live-resume', buildLiveResumePayload(seqAtClick)),
+      done: () => { void onChanged(); return '实盘已恢复'; },
+    });
+  };
   return <Callout tone="error">实盘已停止，不再开新仓：{view.halt}
     <div className="vl-live-inline"><button type="button" className="button secondary" disabled={write.busy !== null || !liveReady} onClick={() => void resume()}>{write.busy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}核对后恢复</button>
       {write.message ? <span className={write.message.tone === 'success' ? 'muted' : 'vl-down'}>{write.message.text}</span> : null}</div>

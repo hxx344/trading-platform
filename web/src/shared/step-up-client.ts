@@ -44,6 +44,19 @@ export class StepUpCancelledError extends Error {
   }
 }
 
+/**
+ * 全局二次校验弹窗不可用或渲染异常时抛出的具名错误（前置门禁已拦截，零副作用）。
+ * 刻意不继承 ApiError 且不带数字 status，确保 RequestIds.run() 等幂等容器保留原 requestId（L229），
+ * 同时纳入 isPreDispatchAuthRejection() 立即释放待核对槽位，防止自锁（#85 P1-4）。
+ */
+export class StepUpUnavailableError extends Error {
+  readonly code = 'step_up_unavailable' as const;
+  constructor(message = '二次校验弹窗暂不可用，请刷新页面后重试') {
+    super(message);
+    this.name = 'StepUpUnavailableError';
+  }
+}
+
 /** 校验已签发的 step-up 令牌方式是否满足目标接口允许的方式集合。 */
 export function methodSatisfies(method: StepUpMethod, allowed: readonly StepUpFactor[]): boolean {
   if (method === 'totp' || method === 'recovery') return allowed.includes('totp');
@@ -221,7 +234,7 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
       return Promise.reject(reason);
     }
     if (!hostListener && !hasDocument()) {
-      return Promise.reject(new Error(challenge.message ?? '当前环境无法打开高危二次校验弹窗'));
+      return Promise.reject(new StepUpUnavailableError(challenge.message ?? '当前环境无法打开高危二次校验弹窗'));
     }
 
     const requiredMethods: StepUpFactor[] = challenge.methods.length > 0 ? [...challenge.methods] : ['totp', 'password'];

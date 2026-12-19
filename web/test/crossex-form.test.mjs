@@ -5,10 +5,10 @@ import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import {
   allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
-  checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
+  checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, matchedBase, modeLabel,
-  ownershipError, parseRebalanceConfigDraft, positionMetrics, positionRiskThermometer, previewLimits, rebalanceDraftDirty,
+  ownershipError, parseRebalanceConfigDraft, positionMetrics, positionRiskThermometer, previewLimits, rebalanceConfigSignature, rebalanceDraftDirty,
   rebalanceDraftFromConfig, refusalHint, remainingMargin, residualSummary,
   resolveConflictTarget, resolveConflictTargets, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summarizeLegFunding,
   summary, switchToQuantityPatch, toClose, toPlan, truncatedReasonText, tryConvertAmountToShares, unmatchedReasonText,
@@ -1482,4 +1482,22 @@ test('P2-2：自动调仓草稿严格校验（空值/非法值/越界显式报�
     const res = parseRebalanceConfigDraft({ ...initial, ...patch }, base, false);
     assert.ok('error' in res, `${label} 必须报错而非静默截断`);
   }
+});
+
+test('#85 P2-5：checkRebalanceConfirmDrift 拦截确认弹窗期间规则/开关/组合/状态漂移（L091）', () => {
+  const pairA = PAIR_PRESETS[0];
+  const pairB = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x');
+  assert.ok(pairA && pairB);
+  const cfg1 = { ...DEFAULT_REBALANCE_CONFIG };
+  const cfg2 = { ...DEFAULT_REBALANCE_CONFIG, minDriftPct: cfg1.minDriftPct + 1 };
+  const before = { cfgSig: rebalanceConfigSignature(cfg1), enabled: false, pair: pairA };
+  const stable = { cfgSig: rebalanceConfigSignature(cfg1), enabled: false, pair: pairA, busy: false, unavailable: false, configured: true };
+
+  assert.equal(checkRebalanceConfirmDrift(before, stable), null);
+  assert.match(checkRebalanceConfirmDrift(before, { ...stable, cfgSig: rebalanceConfigSignature(cfg2) }) ?? '', /规则或开关已变更/);
+  assert.match(checkRebalanceConfirmDrift(before, { ...stable, enabled: true }) ?? '', /规则或开关已变更/);
+  assert.match(checkRebalanceConfirmDrift(before, { ...stable, pair: pairB }) ?? '', /组合已切换/);
+  assert.match(checkRebalanceConfirmDrift(before, { ...stable, busy: true }) ?? '', /服务状态或连接已变化/);
+  assert.match(checkRebalanceConfirmDrift(before, { ...stable, unavailable: true }) ?? '', /服务状态或连接已变化/);
+  assert.match(checkRebalanceConfirmDrift(before, { ...stable, configured: false }) ?? '', /服务状态或连接已变化/);
 });

@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp } from 'lucide-react';
-import { lazy, Suspense, useId, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { BalanceStrategy, LegacyVenue, State } from '../../../src/crossex/types.ts';
 import {
   accountDetailFor, accountLevFor, accountPosFor, isLegacyKoruPair, isLegacyVenue,
@@ -10,7 +10,7 @@ import {
   availableToClose, availableToCloseForPair, balanceBarrier, canSettleLeverage, closeSwitchPatch,
   formatDecimal, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer,
   spreadTone, summarizeLegFunding, VENUE,
-  type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
+  type RebalanceDraftEnvelope, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
 } from './crossex-form.ts';
 import { Callout } from '../StateViews.tsx';
 import { clock, stamp } from '../labels.ts';
@@ -212,6 +212,8 @@ function RiskThermometer({
 export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
   const { account } = state;
   const [expanded, setExpanded] = useState(false);
+  const [rebalanceDraft, setRebalanceDraft] = useState<RebalanceDraftEnvelope | null>(null);
+  const prevFlatQuietRef = useRef<boolean | null>(null);
   const metrics = useMemo(() => positionMetrics(state, vm.draft.short), [state, vm.draft.short]);
   const thermo = useMemo(() => account ? positionRiskThermometer(account) : null, [account]);
   const { residual, accountResidual, hasMismatch, totalUnrealizedPnl, pnlPartial, totalNotional, notionalPartial, imrText, mmrText } = metrics;
@@ -249,6 +251,14 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
     && !account.openBlocked
     && account.openOrders.length === 0,
   );
+  const hasUnsavedRebalanceDraft = Boolean(rebalanceDraft?.dirty);
+  // #85 P2-5：有未保存调仓草稿期间若持仓归零切入空仓静默态，自动保持展开避免编辑途中突然收起。
+  useEffect(() => {
+    if (prevFlatQuietRef.current === false && isFlatQuiet && hasUnsavedRebalanceDraft) {
+      setExpanded(true);
+    }
+    prevFlatQuietRef.current = isFlatQuiet;
+  }, [isFlatQuiet, hasUnsavedRebalanceDraft]);
   const showFull = !isFlatQuiet || expanded;
 
   const legFundings = account && showFull
@@ -311,7 +321,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
           <span>可用 <b>{num(account.available, 2)}</b></span>
           <span>杠杆 <b>{levA}× / {levB}×</b></span>
           <span>MMR <b>{thermo?.mmr.pct != null ? `${thermo.mmr.pct.toFixed(1)}%` : mmrText}</b></span>
-          <span>自动调仓 <b>{state.rebalance?.config.enabled ? '开' : '关'}</b></span>
+          <span>自动调仓 <b>{state.rebalance?.config.enabled ? '开' : '关'}</b>{hasUnsavedRebalanceDraft ? <em className="cx-warn"> · 有未保存草稿</em> : null}</span>
         </div>
         <button
           type="button"
@@ -432,7 +442,13 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
         </table></div>
         <LazyBoundary what="自动调仓卡片" className="panel-note err">
           <Suspense fallback={<small className="muted" role="status">正在载入调仓面板…</small>}>
-            <CrossExRebalanceCard vm={vm} state={state} pair={pair} />
+            <CrossExRebalanceCard
+              vm={vm}
+              state={state}
+              pair={pair}
+              persistedDraft={rebalanceDraft}
+              onPersistedDraftChange={setRebalanceDraft}
+            />
           </Suspense>
         </LazyBoundary>
       </> : <div className="cx-line">

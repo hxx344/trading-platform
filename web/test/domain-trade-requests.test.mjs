@@ -11,7 +11,7 @@ import {
 } from '../src/domain-trade-requests.ts';
 import { api, ApiError } from '../src/api.ts';
 import { DOMAIN_OPERATION_LABELS, domainOperationLabel } from '../src/shared/pending-trade-labels.ts';
-import { StepUpCancelledError } from '../src/shared/step-up-client.ts';
+import { StepUpCancelledError, StepUpUnavailableError } from '../src/shared/step-up-client.ts';
 
 function fixture(t) {
   const values = new Map();
@@ -302,4 +302,28 @@ test('P2-3：按域隔离操作名称覆盖全部 5 域后端 TradeRequestStatus
   assert.equal(domainOperationLabel('crossex', 'rebalance-config'), '自动调仓设置');
   assert.equal(domainOperationLabel('apyx', 'kyber-cancel-orders'), 'Kyber 批量撤单');
   assert.equal(domainOperationLabel('apyx', 'kyber-advance-nonce'), 'Kyber 推进 Nonce 作废');
+});
+
+test('#85 P1-4 & #90 P0-2：exdiv-arb settings 遇 StepUpCancelledError / StepUpUnavailableError 立即释放槽位并可重试', async t => {
+  const f = fixture(t);
+  let statusChecks = 0;
+  f.setResolution(() => { statusChecks++; return { state: 'unknown' }; });
+
+  for (const err of [
+    new StepUpCancelledError('已取消二次校验'),
+    new StepUpUnavailableError('二次校验弹窗渲染异常'),
+  ]) {
+    await assert.rejects(
+      submitDomainTrade('exdiv-arb', 'settings', async () => { throw err; }, { accepts: () => true }),
+      caught => caught === err,
+    );
+    assert.deepEqual(f.pending('exdiv-arb'), [], '前置拒绝不得锁住 exdiv-arb settings 槽位');
+  }
+  assert.equal(statusChecks, 0);
+
+  const ok = await submitDomainTrade('exdiv-arb', 'settings', async () => ({ revision: 2 }), {
+    accepts: r => typeof r?.revision === 'number',
+  });
+  assert.equal(ok.state, 'submitted');
+  assert.deepEqual(f.pending('exdiv-arb'), []);
 });

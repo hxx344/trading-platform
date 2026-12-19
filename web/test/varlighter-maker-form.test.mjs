@@ -8,11 +8,13 @@ import {
   MAKER_PAIR_RANGES as BACKEND_PAIR_RANGES,
   MAKER_PAPER_RANGES as BACKEND_PAPER_RANGES,
 } from '../../src/varlighter/maker-types.ts';
+import { dexReductionInput } from '../../src/dex/trade-commands.ts';
 import {
   MAKER_ADAPTIVE_MANAGED_KEYS,
   MAKER_LIMIT_RANGES,
   MAKER_PAIR_RANGES,
   MAKER_PAPER_RANGES,
+  buildMakerConfigPayload,
   formatFunnelSummary,
   formatHedgeSlipSummary,
   formatMarkoutRow,
@@ -159,4 +161,41 @@ test('遥测 URL、视图解析与漏斗/Markout/滑点格式化', () => {
 
   assert.throws(() => parseMakerView({ bad: true }), /格式不对/);
   assert.throws(() => parseMakerTelemetryView({ hours: 'x' }), /格式不对/);
+});
+
+test('#89 P1-1：buildMakerConfigPayload 运行中取消勾选总开关保存附带 sessionId 且满足 dexReductionInput 停机契约', () => {
+  const stopCfg = { ...DEFAULT_MAKER_CONFIG, on: false, mode: 'observe' };
+  const startCfg = { ...DEFAULT_MAKER_CONFIG, on: true, mode: 'observe' };
+
+  // 运行中 -> 关闭：附带 sessionId，满足后端 assertConfigStopSession 与 dexReductionInput('maker-config')
+  const stopping = buildMakerConfigPayload(stopCfg, { on: true, sessionId: 'mk-abc123456789', mode: 'observe' });
+  assert.equal(stopping.ok, true);
+  if (stopping.ok) {
+    assert.equal(stopping.stopping, true);
+    assert.equal(stopping.payload.on, false);
+    assert.equal(stopping.payload.sessionId, 'mk-abc123456789');
+    assert.equal(stopping.payload.mode, 'observe');
+    assert.deepEqual(
+      dexReductionInput('maker-config', stopping.payload),
+      { on: false, sessionId: 'mk-abc123456789', mode: 'observe' },
+    );
+  }
+
+  // 运行中 -> 仍开启，或已停止 -> 仍关闭 / 开启：不附带 sessionId，不触发停机确认
+  const keepOn = buildMakerConfigPayload(startCfg, { on: true, sessionId: 'mk-abc123456789', mode: 'observe' });
+  assert.equal(keepOn.ok, true);
+  if (keepOn.ok) {
+    assert.equal(keepOn.stopping, false);
+    assert.equal('sessionId' in keepOn.payload, false);
+  }
+  const alreadyOff = buildMakerConfigPayload(stopCfg, { on: false, sessionId: 'mk-abc123456789', mode: 'observe' });
+  assert.equal(alreadyOff.ok, true);
+  if (alreadyOff.ok) {
+    assert.equal(alreadyOff.stopping, false);
+    assert.equal('sessionId' in alreadyOff.payload, false);
+  }
+
+  // 缺失 sessionId 或模式不一致时显式拦截（L202）
+  assert.equal(buildMakerConfigPayload(stopCfg, { on: true, sessionId: '   ', mode: 'observe' }).ok, false);
+  assert.equal(buildMakerConfigPayload(stopCfg, { on: true, sessionId: 'mk-abc', mode: 'live' }).ok, false);
 });

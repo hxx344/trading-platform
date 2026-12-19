@@ -332,6 +332,31 @@ export function parseMakerConfigForm(form: MakerConfigForm): Parsed<MakerConfig>
   };
 }
 
+export type MakerConfigCommandPayload = MakerConfig & { sessionId?: string };
+
+/**
+ * 构造 maker-config 提交负载（#89 P1-1 / L202）：
+ * 当服务端运行中（serverSession.on === true）且本次保存将总开关置为关闭（next.on === false）时，
+ * 必须附带匹配的 sessionId 与 mode，满足后端 assertConfigStopSession 与 dexReductionInput('maker-config') 停机契约。
+ */
+export function buildMakerConfigPayload(
+  next: MakerConfig,
+  serverSession: { on: boolean; sessionId: string; mode: MakerConfig['mode'] },
+): { ok: true; payload: MakerConfigCommandPayload; stopping: boolean } | { ok: false; error: string } {
+  const stopping = serverSession.on && !next.on;
+  if (!stopping) return { ok: true, payload: next, stopping: false };
+  const sid = serverSession.sessionId.trim();
+  if (!sid) return { ok: false, error: '当前运行会话编号缺失，请刷新页面后再关闭策略总开关' };
+  if (next.mode !== serverSession.mode) {
+    return { ok: false, error: '当前运行模式已变化，请刷新页面核对后再关闭策略总开关' };
+  }
+  return {
+    ok: true,
+    stopping: true,
+    payload: { ...next, sessionId: sid },
+  };
+}
+
 export function formatPct(ratio: number | null | undefined, digits = 1): string {
   if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) return '—';
   return `${(ratio * 100).toFixed(digits)}%`;

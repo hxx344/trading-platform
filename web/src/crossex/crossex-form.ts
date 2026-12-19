@@ -103,8 +103,29 @@ const refusalHints = new Map([
   ['当前连接无法撤销挂单', '当前连接无法撤销挂单。'],
   ['请重新确认挂单腿', '请重新确认挂单腿。'],
   ['当前执行模式不支持自动等价差补对冲，请使用一键平衡或核对后处理', '当前执行模式不支持自动等价差补对冲，请使用一键平衡或核对后处理。'],
-  // 批次一 #57 rebalance / pair-pricing / generic-exec 新增固定 409/阻断文案
+  // 批次一 #57 & #85 P2-1 rebalance / pair-pricing / generic-exec / parseRebalanceConfig 409/阻断/封顶文案
   ['当前偏离度在死区内，无需调仓', '当前偏离度在死区内，无需调仓。'],
+  ['偏离度在死区内，无需调仓', '偏离度在死区内，无需调仓。'],
+  ['当前组合空仓', '当前组合空仓，无需调仓。'],
+  ['单腿持仓残缺，请先使用一键平衡处理残腿', '单腿持仓残缺，请先使用一键平衡处理残腿。'],
+  ['当前持仓与所选组合不匹配，请先切换回对应组合', '当前持仓与所选组合不匹配，请先切换回对应组合。'],
+  ['两腿标记价缺失或已过期，暂不计算调仓量', '两腿标记价缺失或已过期，暂不计算调仓量。'],
+  ['对冲腿盘口或规则缺失或已过期', '对冲腿盘口或规则缺失或已过期。'],
+  ['锚腿盘口或规则缺失或已过期', '锚腿盘口或规则缺失或已过期。'],
+  ['对冲腿开仓容量已过期', '对冲腿开仓容量已过期。'],
+  ['开仓容量不可用', '开仓容量不可用。'],
+  ['触及单腿杠杆降档红线，已安全封顶', '触及单腿杠杆降档红线，已安全封顶。'],
+  ['受对冲腿当前可开额度限制，已自动封顶', '受对冲腿当前可开额度限制，已自动封顶。'],
+  ['受账户可用保证金限制，已自动封顶', '受账户可用保证金限制，已自动封顶。'],
+  ['调仓配置须为对象', '调仓配置须为对象。'],
+  ['自动调仓开关须为布尔值', '自动调仓开关须为布尔值。'],
+  ['触发模式仅支持美股收盘或定时', '触发模式仅支持美股收盘或定时。'],
+  ['超档位保护仅支持安全封顶（cap）或减锚腿对齐（trim_anchor）', '超档位保护仅支持安全封顶（cap）或减锚腿对齐（trim_anchor）。'],
+  ['收盘前开启分钟须大于结束分钟', '收盘前开启分钟须大于结束分钟。'],
+  ['组合参数无效', '组合参数无效。'],
+  ['两条腿不能选择完全相同的合约', '两条腿不能选择完全相同的合约。'],
+  ['配比模式仅支持同量（qty）或名义（notional）', '配比模式仅支持同量（qty）或名义（notional）。'],
+  ['配比倍数格式无效', '配比倍数格式无效。'],
   ['缺少账户、对冲腿实时杠杆或风险档位，禁止加仓调仓', '缺少账户、对冲腿实时杠杆或风险档位，禁止加仓调仓。'],
   ['调仓委托身份、数量或回执与本地记录不符，请人工核对', '调仓委托身份、数量或回执与本地记录不符，请人工核对。'],
   ['调仓委托存在冲突证据，不能自动结清，请人工核对或在外部全平满 120 秒后交接', '调仓委托存在冲突证据，不能自动结清，请人工核对或在外部全平满 120 秒后交接。'],
@@ -253,6 +274,17 @@ const L205_SHARED_BINANCE_RE = /^[A-Z0-9_:-]{1,32} 正在「(?:Apyx 脱锚执行
 
 const DYNAMIC_LEVERAGE_REJECT_RE = /^([A-Z0-9_]+) 杠杆未调整，(CrossEx (?:发送前检查未通过，请求未发出|拒绝授权，请检查密钥、交易权限与时间|拒绝调整杠杆，请核对风险档位和可用保证金))$/;
 const REBALANCE_DEPTH_RE = /^(对冲腿|锚腿)盘口在滑点保护价 (\d{1,18}(?:\.\d{1,12})?) 内深度不足（可成交 (\d{1,18}(?:\.\d{1,12})?) \/ 需 (\d{1,18}(?:\.\d{1,12})?)）$/;
+const REBALANCE_PARAM_RANGE_RE = /^调仓参数 (windowStartBeforeCloseMin|windowEndBeforeCloseMin|intervalMin|minDriftPct|minDeltaUsd|forceDeltaUsd|slippageBps) 超出合法范围（(\d{1,10}(?:\.\d{1,6})?)–(\d{1,10}(?:\.\d{1,6})?)）$/;
+const REBALANCE_FX_MISSING_RE = /^缺少 ([A-Z0-9]{1,16}|计价币) 折 USD 实时估值，已暂停调仓计算$/;
+const REBALANCE_REDUCE_MIN_RE = /^建议减仓量 (\d{1,18}(?:\.\d{1,12})?) 低于最小下单量 (\d{1,18}(?:\.\d{1,12})?)$/;
+const REBALANCE_TIER_CAP_RE = /^加满将进入第 (\d{1,4}) 档（上限 (\d{1,6}(?:\.\d{1,4})?)×，当前 (\d{1,6}(?:\.\d{1,4})?)×），已按安全缓冲封顶$/;
+const REBALANCE_ADD_MIN_RE = /^封顶后可加量 (\d{1,18}(?:\.\d{1,12})?) 低于最小下单量 (\d{1,18}(?:\.\d{1,12})?)$/;
+const TARGET_LEV_EXCEEDS_TIER_RE = /^目标杠杆 ([1-9]\d{0,2})× 超过当前档位上限 (\d{1,6}(?:\.\d{1,4})?)×$/;
+const LOWER_LEV_MARGIN_SHORT_RE = /^可用保证金不足以降低杠杆：需补约 (\d{1,18}(?:\.\d{1,4})?)，当前 (-?\d{1,18}(?:\.\d{1,4})?)$/;
+const OWNED_SYM_MISMATCH_RE = /^实际持仓（([A-Z0-9_]{1,40})）与本模块成交不符，禁止操作外部仓位$/;
+const OPEN_FX_MISSING_RE = /^缺少 ([A-Z0-9]{1,16}) 折 USD 实时估值，暂不支持异标的开仓$/;
+const PAIR_LEG_INVALID_RE = /^(主腿|对冲腿) (参数无效|交易所不受 CrossEx 支持|合约代码与交易所不匹配|方向须为做多或做空)$/;
+const PAIR_RATIO_RANGE_RE = /^配比倍数须在 0 到 (\d{1,6}) 之间$/;
 const VENUE_ENUM_SRC = 'GATE|BINANCE|OKX|BYBIT|HYPERLIQUID|DERIBIT|LIGHTER|ASTER|KRAKEN';
 const PAIR_LABEL_SRC = `(?:${VENUE_ENUM_SRC}) [A-Z0-9_]{1,32}`;
 const UNSUPPORTED_VENUE_PAIR_RE = new RegExp(`^(主腿|对冲腿) 交易所 (${VENUE_ENUM_SRC}) 暂未接入公开盘口行情，暂不支持选择或交易$`);
@@ -277,6 +309,39 @@ function singlePartRefusalHint(part: string): string | undefined {
   if (m) return `残腿股数低于合约最小委托量 ${m[1]} 股。`;
   m = REBALANCE_DEPTH_RE.exec(part);
   if (m) return `${m[1]}盘口在滑点保护价 ${m[2]} 内深度不足（可成交 ${m[3]} / 需 ${m[4]}）。`;
+  m = REBALANCE_PARAM_RANGE_RE.exec(part);
+  if (m) return `调仓参数 ${m[1]} 超出合法范围（${m[2]}–${m[3]}）。`;
+  m = REBALANCE_FX_MISSING_RE.exec(part);
+  if (m) return `缺少 ${m[1]} 折 USD 实时估值，已暂停调仓计算。`;
+  m = REBALANCE_REDUCE_MIN_RE.exec(part);
+  if (m) return `建议减仓量 ${m[1]} 低于最小下单量 ${m[2]}。`;
+  m = REBALANCE_TIER_CAP_RE.exec(part);
+  if (m) return `加满将进入第 ${m[1]} 档（上限 ${m[2]}×，当前 ${m[3]}×），已按安全缓冲封顶。`;
+  m = REBALANCE_ADD_MIN_RE.exec(part);
+  if (m) return `封顶后可加量 ${m[1]} 低于最小下单量 ${m[2]}。`;
+  for (const suffix of ['，且锚腿可减量不足起订量', '，已按策略改为减锚腿对齐'] as const) {
+    if (part.endsWith(suffix)) {
+      const prefix = part.slice(0, -suffix.length);
+      if (prefix === '触及风险红线') return `${prefix}${suffix}。`;
+      const mappedPrefix = singlePartRefusalHint(prefix);
+      if (mappedPrefix) {
+        const cleanPrefix = mappedPrefix.endsWith('。') ? mappedPrefix.slice(0, -1) : mappedPrefix;
+        return `${cleanPrefix}${suffix}。`;
+      }
+    }
+  }
+  m = TARGET_LEV_EXCEEDS_TIER_RE.exec(part);
+  if (m) return `目标杠杆 ${m[1]}× 超过当前档位上限 ${m[2]}×。`;
+  m = LOWER_LEV_MARGIN_SHORT_RE.exec(part);
+  if (m) return `可用保证金不足以降低杠杆：需补约 ${m[1]}，当前 ${m[2]}。`;
+  m = OWNED_SYM_MISMATCH_RE.exec(part);
+  if (m) return `实际持仓（${m[1]}）与本模块成交不符，禁止操作外部仓位。`;
+  m = OPEN_FX_MISSING_RE.exec(part);
+  if (m) return `缺少 ${m[1]} 折 USD 实时估值，暂不支持异标的开仓。`;
+  m = PAIR_LEG_INVALID_RE.exec(part);
+  if (m) return `${m[1]} ${m[2]}。`;
+  m = PAIR_RATIO_RANGE_RE.exec(part);
+  if (m) return `配比倍数须在 0 到 ${m[1]} 之间。`;
   m = UNSUPPORTED_VENUE_PAIR_RE.exec(part);
   if (m) return `${m[1]}交易所 ${VENUE[m[2] as Venue]} 暂未接入公开盘口行情，暂不支持选择或交易。`;
   m = UNSUPPORTED_VENUE_MARKET_RE.exec(part);
@@ -419,6 +484,57 @@ export interface RebalanceConfigDraft {
   minDeltaUsd: string;
   slippageBps: string;
   tierGuard: RebalanceConfig['tierGuard'];
+}
+
+export interface RebalanceDraftEnvelope {
+  draft: RebalanceConfigDraft;
+  syncedSig: string;
+  syncedCfg: RebalanceConfig;
+  serverUpdated: boolean;
+  dirty: boolean;
+}
+
+export function rebalanceConfigSignature(cfg: RebalanceConfig): string {
+  return JSON.stringify([
+    cfg.mode,
+    cfg.intervalMin,
+    cfg.minDriftPct,
+    cfg.minDeltaUsd,
+    cfg.slippageBps,
+    cfg.tierGuard,
+  ]);
+}
+
+export interface RebalanceConfirmSnapshot {
+  cfgSig: string;
+  enabled: boolean;
+  pair: PairConfig;
+}
+
+export interface RebalanceLiveGuardState {
+  cfgSig: string;
+  enabled: boolean;
+  pair: PairConfig;
+  busy: boolean;
+  unavailable: boolean;
+  configured: boolean;
+}
+
+/** L091 / #85 P2-5：确认弹窗返回后用最新 ref 状态二次核对，防止弹窗期间 2s 轮询变更规则/组合被旧值覆盖。 */
+export function checkRebalanceConfirmDrift(
+  before: RebalanceConfirmSnapshot,
+  after: RebalanceLiveGuardState,
+): string | null {
+  if (after.busy || after.unavailable || !after.configured) {
+    return '确认期间服务状态或连接已变化，已取消提交，请刷新核对后再试。';
+  }
+  if (after.cfgSig !== before.cfgSig || after.enabled !== before.enabled) {
+    return '确认期间服务端调仓规则或开关已变更，已取消提交，请核对最新规则后重试。';
+  }
+  if (!samePair(after.pair, before.pair)) {
+    return '确认期间所选组合已切换，已取消提交，请重新核对后再试。';
+  }
+  return null;
 }
 
 export function rebalanceDraftFromConfig(cfg: RebalanceConfig): RebalanceConfigDraft {

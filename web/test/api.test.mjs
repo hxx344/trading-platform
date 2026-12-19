@@ -27,7 +27,6 @@ test('api：只读预览与反查 POST 路由超时不误报实盘未知，空�
     '/api/exdiv-arb/preview/rebalance',
     '/api/exdiv-arb/refresh',
     '/api/funding-arb/refresh',
-    '/api/replay/run',
     '/api/security/audit/verify',
     '/api/update/check',
   ];
@@ -168,11 +167,12 @@ test('api：版本化四腿确认须有组和两笔不同的任务，旧确认�
   await withFetch(async () => Response.json(valid), async () => assert.deepEqual(await writeTradeRequest(path, body), valid));
 });
 
-test('F-P2-3: 除息套利调仓、配置与远端实仓同步路由归类为写操作，超时严格报结果未知', async () => {
+test('F-P2-3 & #85 P2-3: 除息套利调仓/同步与状态写入型 /api/replay/run 归类为写操作，超时严格报结果未知', async () => {
   const writePaths = [
     '/api/exdiv-arb/rebalance',
     '/api/exdiv-arb/koru-rebalance/config',
     '/api/exdiv-arb/positions/exp-deadbeef0001/sync-remote',
+    '/api/replay/run',
   ];
 
   for (const path of writePaths) {
@@ -184,11 +184,13 @@ test('F-P2-3: 除息套利调仓、配置与远端实仓同步路由归类为写
         error => !(error instanceof ApiError) && error.name === 'TimeoutError' && /请求超时，结果未知/.test(error.message),
         `${path} api timeout must be write-unknown`,
       );
-      await assert.rejects(
-        writeTradeRequest(path, { requestId: '12345678-0000-0000-0000-123456789abc', sample: true }, { timeoutMs: 5 }),
-        error => !(error instanceof ApiError) && error.name === 'TimeoutError' && /请求超时，结果未知/.test(error.message),
-        `${path} writeTradeRequest timeout must be write-unknown`,
-      );
+      if (path.startsWith('/api/exdiv-arb/')) {
+        await assert.rejects(
+          writeTradeRequest(path, { requestId: '12345678-0000-0000-0000-123456789abc', sample: true }, { timeoutMs: 5 }),
+          error => !(error instanceof ApiError) && error.name === 'TimeoutError' && /请求超时，结果未知/.test(error.message),
+          `${path} writeTradeRequest timeout must be write-unknown`,
+        );
+      }
     });
   }
 });

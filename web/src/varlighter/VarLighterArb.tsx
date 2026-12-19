@@ -16,7 +16,7 @@ import {
   ARB_INVENTORY_MODE_OPTIONS, ARB_L2_HEDGE_MODE_OPTIONS, ARB_OPEN_MODE_OPTIONS, ARB_PROFILE_OPTIONS, KUANGE_IO_XYZ_PRESET_NOTE,
   KUANGE_IO_XYZ_TIERS, KUANGE_LIVE_EXEC_PRESET, applyKuangeIoXyzPreset, arbCollapsedConflictCount, arbCollapsedErrorCount, arbConfigForm,
   arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields, computeKuangeLiveLimits,
-  growthModeLabel, inspectKuangeAlignment, kuangeTierSpec, parseArbConfigForm, sameArbForm, sortArbCandidates,
+  inspectKuangeAlignment, kuangeTierSpec, pairGrowthModeBadge, parseArbConfigForm, sameArbForm, sortArbCandidates,
   type ArbCandidateFilter, type ArbConfigForm, type ArbNumberField, type KuangeScaleTier,
 } from './varlighter-arb-form.ts';
 import { IDENTITY_LABELS, REGIME_LABELS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, settingsBody, signedUsd, usd, varLighterHref, venueShort } from './varlighter-form.ts';
@@ -752,8 +752,7 @@ export function VarLighterArb({
                 const activeArb = data.config.enabled && row.arbSelected;
                 const adapt = row.adaptive;
                 const carry = arbFundingCarryBpsPerHour(row.aFundingHourly, row.bFundingHourly);
-                const aGrowth = growthModeLabel(row.a.growthMode);
-                const bGrowth = growthModeLabel(row.b.growthMode);
+                const growthBadge = pairGrowthModeBadge(row.a, row.b);
                 const isExpanded = expandedKey === row.key;
                 const isInspected = selectedVizKey === row.key;
                 const rowWithSpark = (!row.spark || row.spark.length < 2) && hydratedSparks[row.key]?.length
@@ -771,9 +770,7 @@ export function VarLighterArb({
                         <span className="vl-symbol">{row.symbol}</span>
                         <Badge>{venueShort(row.a.venue)}↔{venueShort(row.b.venue)}</Badge>
                         {activeArb ? <Badge tone="info">运行中</Badge> : row.strategyEnabled ? <Badge>普通策略</Badge> : null}
-                        {aGrowth.tone === 'bad' || bGrowth.tone === 'bad'
-                          ? <Badge tone="bad">10× 费率</Badge>
-                          : (aGrowth.tone === 'ok' || bGrowth.tone === 'ok') ? <Badge tone="ok">growth</Badge> : null}
+                        {growthBadge ? <Badge tone={growthBadge.tone}>{growthBadge.text}</Badge> : null}
                         {!row.eligible ? <Badge tone="warn">{IDENTITY_LABELS[row.identity]}</Badge> : null}
                         <small>{row.kindName} · {REGIME_LABELS[row.regime]}{activeArb ? (row.liveSelected ? ' · 已入实盘' : ' · 未入实盘') : ''}</small>
                       </td>

@@ -1,6 +1,7 @@
 import { api, ApiError } from '../api.ts';
 import { readAccessDenied } from '../live-resource.ts';
-import { parseStepUpChallenge, StepUpCancelledError } from '../shared/step-up-client.ts';
+import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts';
+import { parseStepUpChallenge, StepUpCancelledError, StepUpUnavailableError } from '../shared/step-up-client.ts';
 
 export interface WriteReadFence {
   /** 写操作开始或结束时推进代次，作废此前发出的在途状态读取（L089）。 */
@@ -35,16 +36,22 @@ export function createWriteReadFence(maxRetries = 3): WriteReadFence {
 }
 
 export type StepUpFailure = {
-  readonly kind: 'cancelled' | 'unrecoverable' | 'required';
+  readonly kind: 'cancelled' | 'unavailable' | 'unrecoverable' | 'required';
   readonly message: string;
 };
 
-/** 区分 Step-Up 弹窗取消与 403 step_up_required（含 totp.json 异常 fail-closed 等不可恢复场景）。 */
+/** 区分 Step-Up 弹窗取消、弹窗不可用与 403 step_up_required（含 totp.json 异常 fail-closed 等不可恢复场景）。 */
 export function classifyStepUpFailure(error: unknown): StepUpFailure | null {
   if (error instanceof StepUpCancelledError) {
     return {
       kind: 'cancelled',
       message: error.message.trim() || '已取消高危操作二次校验，未重发请求',
+    };
+  }
+  if (error instanceof StepUpUnavailableError) {
+    return {
+      kind: 'unavailable',
+      message: error.message.trim() || '二次校验弹窗暂不可用，请刷新页面后重试',
     };
   }
   if (error instanceof ApiError && error.status === 403 && error.code === 'step_up_required') {
@@ -61,6 +68,54 @@ export function classifyStepUpFailure(error: unknown): StepUpFailure | null {
     };
   }
   return null;
+}
+
+/**
+ * 统一处理 CrossEx 写通道异常（#85 P1-3 / P1-4）：
+ * - 401 触发 onExpired 并原样重抛 ApiError；
+ * - Step-Up 取消/不可用/403 step_up_required 先尝试原子封存原号：若服务端已受理（accepted）转交领域恢复，否则原样重抛前置拒单错误以便 submitDomainTrade 立即释放槽位；
+ * - 403 csrf / 403 read_only 等其他前置门禁原样重抛，绝不吞掉成普通 Error 导致槽位自锁；
+ * - 其余异常才交回 submitDomainTrade 走权威状态查询。
+ */
+export async function handleCrossExSendError(opts: {
+  error: unknown;
+  operation: string;
+  requestId: string;
+  sessionScope: string;
+  isCurrentSession: () => boolean;
+  onExpired: () => void;
+  onStepUp: (failure: StepUpFailure) => void;
+  onRefusalHint: (error: ApiError) => void;
+  postSeal?: SealStepUpOptions['postSeal'];
+}): Promise<never> {
+  const { error, operation, requestId, sessionScope, isCurrentSession, onExpired, onStepUp, onRefusalHint, postSeal } = opts;
+  if (error instanceof ApiError && error.status === 401) {
+    onExpired();
+    throw error;
+  }
+  const stepUpFailure = classifyStepUpFailure(error);
+  if (stepUpFailure) {
+    onStepUp(stepUpFailure);
+    const sealed = await sealUnreachedStepUpRequest({
+      operation,
+      requestId,
+      sessionScope,
+      isCurrentSession,
+      onExpired,
+      postSeal,
+    });
+    if (sealed === 'accepted') {
+      throw new Error(stepUpFailure.message);
+    }
+    throw error;
+  }
+  if (isPreDispatchAuthRejection(error)) {
+    throw error;
+  }
+  if (error instanceof ApiError) {
+    onRefusalHint(error);
+  }
+  throw new Error('等待核对原请求');
 }
 
 /**

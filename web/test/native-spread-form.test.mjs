@@ -548,3 +548,18 @@ test('Web P1-5：formatNativeLegPosition 区分正常空仓 0、未绑定与读�
   assert.equal(formatNativeLegPosition({ bound: true, position: null, positionStatus: 'unavailable' }, 'BTC'), '读取失败');
   assert.equal(formatNativeLegPosition({ bound: false, position: null, positionStatus: 'unbound' }, 'BTC'), '未绑定');
 });
+
+test('#89 P2-5：formatNativeLegPosition 清晰展示双向持仓（含等量净 0 与非等量净多/净空）', () => {
+  assert.equal(
+    formatNativeLegPosition({ bound: true, position: { side: 'long', quantity: '0', longQuantity: '5', shortQuantity: '5' }, positionStatus: 'ok' }, 'BTC'),
+    '双向 多 5 / 空 5 BTC（净 0）',
+  );
+  assert.equal(
+    formatNativeLegPosition({ bound: true, position: { side: 'long', quantity: '2', longQuantity: '5', shortQuantity: '3' }, positionStatus: 'ok' }, 'BTC'),
+    '双向 多 5 / 空 3 BTC（净多 2）',
+  );
+  assert.equal(
+    formatNativeLegPosition({ bound: true, position: { side: 'short', quantity: '1.5', longQuantity: '1', shortQuantity: '2.5' }, positionStatus: 'ok' }, 'ETH'),
+    '双向 多 1 / 空 2.5 ETH（净空 1.5）',
+  );
+});

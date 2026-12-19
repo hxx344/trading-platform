@@ -6,6 +6,8 @@ import type {
 import { api, ApiError, writeTradeRequest } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { submitDomainTrade } from '../domain-trade-requests.ts';
+import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts';
+import { StepUpCancelledError, StepUpUnavailableError } from '../shared/step-up-client.ts';
 import {
   autoRuleToDraft, defaultEventDraft, filterAndSortEvents, type AutoRuleDraft, type EventDraft,
   type ExDivSortMode, type ExDivTab, koruRebalanceConfigToDraft, type KoruRebalanceConfigDraft,
@@ -207,9 +209,11 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
   }, [rebalancePreview, state]);
 
   const handleError = useCallback((err: unknown, fallback: string) => {
+    if (err instanceof ApiError && err.status === 401) onExpired();
     const msg = err instanceof ApiError || err instanceof Error ? err.message : fallback;
-    setBanner({ tone: 'error', text: msg });
-  }, []);
+    const tone = err instanceof StepUpCancelledError || err instanceof StepUpUnavailableError ? 'warning' : 'error';
+    setBanner({ tone, text: msg });
+  }, [onExpired]);
 
   const onRefreshQuotes = async () => {
     if (busyRef.current) return;
@@ -714,7 +718,7 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实调仓配置保存` });
       }
     } catch (err) {
-      void refresh();
+      if (!isPreDispatchAuthRejection(err)) void refresh();
       handleError(err, '保存自动调仓设置失败');
     } finally {
       setBusySync(null);
@@ -857,7 +861,7 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实设置保存，已同步最新配置` });
       }
     } catch (err) {
-      void refresh();
+      if (!isPreDispatchAuthRejection(err)) void refresh();
       handleError(err, '保存设置失败');
     } finally {
       setBusySync(null);

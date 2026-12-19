@@ -580,7 +580,8 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       void state.refresh();
     } catch (error) {
       if (!dialog.isAlive()) return;
-      setNotice({ tone: 'error', text: `定时开仓开关未确认：${errorText(error)}；请刷新核对后再试` });
+      const pending = hasPendingDomainTrade('options', 'auto-open');
+      setNotice({ tone: 'error', text: pending ? `定时开仓开关未确认：${errorText(error)}；请刷新核对后再试` : errorText(error) });
       if (error instanceof ApiError && error.status === 401) onExpired();
     } finally { togglingRef.current = false; if (dialog.isAlive()) setToggling(false); }
   }
@@ -613,7 +614,13 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
         if (result.state === 'recovered') setNotice({ tone: 'info', text: confirmedDomainTrade(result.requestId) });
         void state.refresh();
       }
-    } catch (error) { if (dialog.isAlive()) setNotice({ tone: 'error', text: `停止请求未确认：${errorText(error)}；请刷新核对后再试` }); }
+    } catch (error) {
+      if (dialog.isAlive()) {
+        const pending = hasPendingDomainTrade('options', 'task-stop');
+        setNotice({ tone: 'error', text: pending ? `停止请求未确认：${errorText(error)}；请刷新核对后再试` : errorText(error) });
+        if (error instanceof ApiError && error.status === 401) onExpired();
+      }
+    }
     finally {
       stopsRef.current.delete(task.id);
       if (dialog.isAlive()) setStops(new Set(stopsRef.current));

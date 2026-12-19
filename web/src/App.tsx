@@ -1,6 +1,6 @@
 import { RefreshCw } from 'lucide-react';
 import { TerminalShell } from './TerminalShell.tsx';
-import { Component, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
+import { Component, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
 import { LazyBoundary } from './LazyBoundary.tsx';
@@ -20,7 +20,8 @@ import { OverviewPage as OverviewPageBase } from './overview/OverviewPage.tsx';
 import { KillSwitchDialog } from './overview/KillSwitchDialog.tsx';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
-import { attachStepUpHost, failStepUp, type ActiveStepUpPrompt } from './shared/step-up-client.ts';
+import { attachStepUpHost, failStepUp, StepUpUnavailableError, type ActiveStepUpPrompt } from './shared/step-up-client.ts';
+import { StepUpModal } from './shared/StepUpModal.tsx';
 import { TradeRequestsPanel } from './shared/TradeRequestsPanel.tsx';
 import { breadcrumbOf, entryOf, type NavEntry } from './workspace-nav.ts';
 
@@ -28,8 +29,8 @@ const REFRESH_MS = 2_000;
 const READ_TIMEOUT_MS = 10_000;
 
 // The default page (#/, an empty hash and unknown addresses) is 总览驾驶舱 (#/overview, route-parse.ts).
-// OverviewPage and KillSwitchDialog are statically bundled so cold open skips extra chunk waterfalls and
-// emergency kill-switch can never fail due to chunk fetch/hash switch errors (P1-2).
+// OverviewPage, KillSwitchDialog and StepUpModal are statically bundled so cold open skips extra chunk waterfalls and
+// emergency kill-switch (including 2FA Step-Up) can never fail due to chunk fetch/hash switch errors (P1-2 / #85 P1-4).
 // The shell read below refreshes App every two seconds, and un-memoized pages with it. Trading desks
 // rely on that 2s tick for live countdowns/previews; pure display/status/settings pages are memoized
 // (their props stay stable, and any local time-dependent text uses server timestamps or its own timer).
@@ -84,8 +85,7 @@ const RETAINED_MODULES = [
 
 const ALWAYS: readonly NavEntry[] = ['overview', 'native-accounts', 'chain-arb', 'xyz-lab', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
 
-type StepUpModalComponent = ComponentType<{ readonly prompt: ActiveStepUpPrompt }>;
-const STEP_UP_LOAD_ERROR = '二次校验弹窗加载失败，可能是服务刚升级或网络中断，请刷新页面后重试';
+const STEP_UP_RENDER_ERROR = '二次校验弹窗渲染异常，请刷新页面后重试';
 
 /** 专用错误边界：绝不在顶层 <dialog> 背后渲染不可达降级 div，立即 failStepUp 结算并把错误交回原调用方。 */
 class StepUpModalErrorBoundary extends Component<
@@ -127,33 +127,16 @@ class KillSwitchErrorBoundary extends Component<
 
 const StepUpModalHost = memo(function StepUpModalHost() {
   const [prompt, setPrompt] = useState<ActiveStepUpPrompt | null>(null);
-  const [ModalComponent, setModalComponent] = useState<StepUpModalComponent | null>(null);
 
   useEffect(() => attachStepUpHost(setPrompt), []);
 
-  // 按需动态加载 StepUpModal（不走模块级 React.lazy 永久缓存失败）：首次或瞬时断网失败每次都干净 failStepUp，
-  // 且下次触发可重新尝试 import()，彻底避免顶层 KillSwitchDialog 永久死锁。
-  const promptId = prompt?.id ?? null;
-  useEffect(() => {
-    if (promptId === null || ModalComponent) return undefined;
-    let cancelled = false;
-    import('./shared/StepUpModal.tsx')
-      .then(mod => {
-        if (!cancelled) setModalComponent(() => mod.StepUpModal);
-      })
-      .catch(() => {
-        if (!cancelled) failStepUp(new Error(STEP_UP_LOAD_ERROR), promptId);
-      });
-    return () => { cancelled = true; };
-  }, [promptId, ModalComponent]);
-
   const handleBoundaryFailure = useCallback((failedPromptId: number) => {
-    failStepUp(new Error(STEP_UP_LOAD_ERROR), failedPromptId);
+    failStepUp(new StepUpUnavailableError(STEP_UP_RENDER_ERROR), failedPromptId);
   }, []);
 
-  if (!prompt || !ModalComponent) return null;
+  if (!prompt) return null;
   return <StepUpModalErrorBoundary key={prompt.id} promptId={prompt.id} onFailure={handleBoundaryFailure}>
-    <ModalComponent prompt={prompt} />
+    <StepUpModal prompt={prompt} />
   </StepUpModalErrorBoundary>;
 });
 

@@ -132,6 +132,22 @@ test('预测挂单 M1 页签：1280/390 零溢出零 CSP、双路由可达、M2 
       await page.getByText('当前运行会话或模式在确认期间已变更').first().waitFor();
       assert.equal(holder.engine.views.maker({ touch: false }).config.on, true, '新会话绝不能被过期停机弹框关停');
       await page.getByRole('button', { name: '关闭对话框' }).click();
+
+      // #89 P1-1 验证：表单取消勾选「启用策略总开关」并点「保存全部配置」时，自动携带当前 sessionId 走二次确认停机而不被 409 拒绝
+      const masterSwitch = page.getByLabel('启用策略总开关');
+      assert.equal(await masterSwitch.isChecked(), true);
+      await masterSwitch.uncheck();
+      const saveReqPromise = page.waitForRequest(r => r.url().includes('maker-config') && r.method() === 'POST');
+      await page.getByRole('button', { name: '保存全部配置' }).click();
+      await page.getByText(`将核对当前会话 ${newSession}`).first().waitFor();
+      await page.getByRole('button', { name: '确认保存并停机' }).click();
+      const saveReq = await saveReqPromise;
+      const saveBody = JSON.parse(saveReq.postData() ?? '{}');
+      assert.equal(saveBody.input?.on, false);
+      assert.equal(saveBody.input?.sessionId, newSession, '表单停机必须附带当前 sessionId 与后端 assertConfigStopSession 对齐');
+      await page.getByText('已验证会话停机并保存预测挂单配置').first().waitFor();
+      assert.equal(holder.engine.views.maker({ touch: false }).config.on, false, '表单停机后后端总开关应为 false');
+      await checkMakerLayout(page, `${label}:form-stop-ok`);
     }
   }
 });

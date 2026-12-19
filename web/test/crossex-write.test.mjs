@@ -7,9 +7,10 @@ import {
   confirmedDomainTrade, parsePendingTradeRequests, pendingTradeRequests, submitDomainTrade,
 } from '../src/domain-trade-requests.ts';
 import { createResourceStore } from '../src/live-resource.ts';
-import { attachStepUpHost, cancelStepUp, clearStepUpToken, StepUpCancelledError } from '../src/shared/step-up-client.ts';
+import { attachStepUpHost, cancelStepUp, clearStepUpToken, StepUpCancelledError, StepUpUnavailableError } from '../src/shared/step-up-client.ts';
+import { domainOperationLabel } from '../src/shared/pending-trade-labels.ts';
 import {
-  classifyStepUpFailure, confirmedStepUpRefusal, createWriteReadFence, sealUnreachedStepUpRequest,
+  classifyStepUpFailure, confirmedStepUpRefusal, createWriteReadFence, handleCrossExSendError, sealUnreachedStepUpRequest,
 } from '../src/crossex/crossex-write.ts';
 import { confirmedRefusal, refusalHint, STATE_PATH } from '../src/crossex/crossex-form.ts';
 
@@ -399,5 +400,91 @@ test('P1-10/P2-6/P2-7 源码契约：use-crossex 使用 latest.current.refresh/p
   assert.doesNotMatch(useCrossExSrc, /api<State>\(path\)/, 'ScopedTradeStop.current 不得绑定旧闭包 path');
 
   const recoverySrc = readFileSync(join(import.meta.dirname, '../src/DomainTradeRecovery.tsx'), 'utf8');
-  assert.match(recoverySrc, /balance:\s*'一键平衡'/);
+  assert.match(recoverySrc, /domainOperationLabel\(/, 'DomainTradeRecovery 须统一委托 domainOperationLabel 单一真源（#85 P2-6）');
+  assert.doesNotMatch(recoverySrc, /const DOMAIN_OPERATIONS\b/, 'DomainTradeRecovery 不得维护重复操作名映射');
+  assert.equal(domainOperationLabel('crossex', 'balance'), '一键平衡');
+});
+
+test('#85 P1-3 / P1-4: CrossEx handleCrossExSendError 原样传播 401/403(csrf|read_only)/StepUp*，seal 失败也不锁本地槽位', async t => {
+  const storage = browserStorageFixture(t);
+  const scope = 'd'.repeat(64);
+  let statusCalls = 0;
+  let expiredCalls = 0;
+
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = String(input);
+    if (url.startsWith('/api/trade-requests/v1/status?')) {
+      statusCalls++;
+      return Response.json({ version: 1, state: 'unavailable' });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  });
+
+  const preDispatchErrors = [
+    new ApiError('登录会话已过期', 401, 'unauthorized'),
+    new ApiError('CSRF 校验失败', 403, 'csrf'),
+    new ApiError('当前为只读令牌', 403, 'read_only'),
+    new StepUpCancelledError('已取消高危操作二次校验'),
+    new StepUpUnavailableError('二次校验弹窗渲染异常'),
+    new ApiError('需要二次校验', 403, 'step_up_required', { methods: [] }),
+  ];
+
+  for (const simulatedError of preDispatchErrors) {
+    let capturedStepUp;
+    await assert.rejects(
+      submitDomainTrade('crossex', 'start', async requestId => {
+        return await handleCrossExSendError({
+          error: simulatedError,
+          operation: 'start',
+          requestId,
+          sessionScope: scope,
+          isCurrentSession: () => true,
+          onExpired: () => { expiredCalls++; },
+          onStepUp: f => { capturedStepUp = f; },
+          onRefusalHint: () => {},
+          // 模拟 seal 失败（网络断连/503）：仍不得将前置门禁错误吞成普通 Error 导致槽位自锁
+          postSeal: async () => { throw new Error('seal network down'); },
+        });
+      }, { accepts: () => true, sessionScope: scope }),
+      caught => caught === simulatedError,
+      `前置拒绝 ${simulatedError.message} 须原样透传给 submitDomainTrade`,
+    );
+    assert.deepEqual(storage.pending(), [], `命中 ${simulatedError.message} 后不得滞留本地槽位`);
+    if (simulatedError instanceof StepUpUnavailableError) {
+      assert.equal(capturedStepUp?.kind, 'unavailable');
+    }
+  }
+  assert.equal(expiredCalls, 1, '仅 401 触发 onExpired');
+  assert.equal(statusCalls, 0, '前置拒单不得无谓查询 /api/trade-requests/v1/status');
+
+  // 若 /api/crossex/seal 返回 accepted，则仍走领域恢复确保不误弃已受理原请求（L204）
+  let acceptedId = '';
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = String(input);
+    if (url.startsWith('/api/trade-requests/v1/status?')) {
+      const params = Object.fromEntries(new URL(url, 'http://test.invalid').searchParams);
+      return Response.json({
+        version: 1, ...params, state: 'accepted',
+        receipt: { acceptedAt: 1, reference: { kind: 'crossex', id: params.requestId } },
+        result: { state: 'available', value: { message: 'ok' } },
+      });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  });
+  const recovered = await submitDomainTrade('crossex', 'start', async requestId => {
+    acceptedId = requestId;
+    return await handleCrossExSendError({
+      error: new StepUpCancelledError(),
+      operation: 'start',
+      requestId,
+      sessionScope: scope,
+      isCurrentSession: () => true,
+      onExpired: () => {},
+      onStepUp: () => {},
+      onRefusalHint: () => {},
+      postSeal: async () => ({ state: 'accepted' }),
+    });
+  }, { accepts: () => true, sessionScope: scope });
+  assert.deepEqual(recovered, { state: 'recovered', requestId: acceptedId });
+  assert.deepEqual(storage.pending(), []);
 });

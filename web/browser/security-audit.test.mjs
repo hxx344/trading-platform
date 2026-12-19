@@ -372,9 +372,9 @@ for (const size of [viewport, mobile]) {
   });
 }
 
-test('P1 回归：StepUpModal 分块 404 连续两次重试不锁死顶层急停弹窗、保留原 requestId 且恢复后可完成', async t => {
+test('#85 P1-4 回归：StepUpModal 静态随急停打包，首屏后全部 /assets/* 404 时零分块请求秒开、取消保留 requestId 并可验证完成', async t => {
   let clockMs = Date.now();
-  const secDir = mkdtempSync(join(tmpdir(), 'tp-stepup-chunk404-'));
+  const secDir = mkdtempSync(join(tmpdir(), 'tp-stepup-static-'));
   const runtime = createSecurityRuntime({
     dir: secDir,
     password: PASSWORD_HASH,
@@ -436,46 +436,46 @@ test('P1 回归：StepUpModal 分块 404 连续两次重试不锁死顶层急停
     ksLog.push({ requestId: body?.requestId ?? null, status: res.status() });
   });
 
-  const stepUpChunkPattern = /\/assets\/StepUpModal-[\w-]+\.js$/;
-  const failChunk = route => route.fulfill({ status: 404, body: 'missing chunk' });
-  await page.route(stepUpChunkPattern, failChunk);
-
   await page.goto(site.origin + '/#/overview');
   await page.locator('[data-overview-cockpit]').waitFor();
+
+  // 首屏加载完成后模拟服务升级换哈希 / 断网导致全部 /assets/* 返回 404
+  const postLoadAssetRequests = [];
+  await page.route('**/assets/*', route => {
+    postLoadAssetRequests.push(route.request().url());
+    return route.fulfill({ status: 404, body: 'missing chunk' });
+  });
+
   await page.locator('[data-kill-switch-trigger="topbar"]').click();
   const ksDialog = page.locator('[data-kill-switch-dialog]');
   await ksDialog.waitFor({ state: 'visible' });
   await ksDialog.locator('[data-ks-confirm-input]').fill('EMERGENCY-STOP');
 
-  // 第 1 次点击：分块 404 -> 立即报错收口，提交按钮恢复可用，保留原 requestId。
+  // 第 1 次点击：即使 /assets/* 全 404，StepUpModal 随主包静态打入仍零请求秒开；取消后不锁死且保留原 requestId
   const submitBtn = ksDialog.locator('[data-ks-submit]');
+  const stepUpModal = page.locator('[data-stepup-modal]');
   await submitBtn.click();
-  await ksDialog.getByText(/二次校验弹窗加载失败/).waitFor();
-  assert.equal(await submitBtn.isDisabled(), false, '首次分块加载失败后急停弹窗不得锁死');
+  await stepUpModal.waitFor({ state: 'visible' });
+  assert.deepEqual(postLoadAssetRequests, [], 'StepUpModal 静态打包后不得再请求任何 /assets/* 分块');
+  await stepUpModal.locator('[data-stepup-modal-cancel]').click();
+  await stepUpModal.waitFor({ state: 'hidden' });
+  await ksDialog.getByText(/已取消高危操作二次校验/).waitFor();
+  assert.equal(await submitBtn.isDisabled(), false, '取消二次校验后急停弹窗不得锁死');
   assert.equal(ksLog.length, 1);
   const keptRequestId = ksLog[0].requestId;
   assert.ok(typeof keptRequestId === 'string' && keptRequestId.length >= 16);
 
-  // 第 2 次点击（分块仍 404）：必须再次干净收口报错、绝不死锁顶层急停弹窗、仍保留同一 requestId！
+  // 第 2 次点击：仍在 /assets/* 全 404 条件下直接完成 TOTP 校验并以同一 requestId 放行急停
   await submitBtn.click();
-  await ksDialog.getByText(/二次校验弹窗加载失败/).waitFor();
-  await page.waitForTimeout(150);
-  assert.equal(await submitBtn.isDisabled(), false, '二次重试分块加载失败后急停弹窗必须仍可交互不死锁');
-  assert.equal(ksLog.length, 2);
-  assert.equal(ksLog[1].requestId, keptRequestId, '二次重试仍须保留原 requestId');
-
-  // 解除分块故障模拟瞬时网络恢复，第 3 次点击可重新 import() 加载弹窗并以同一 requestId 完成急停！
-  await page.unroute(stepUpChunkPattern, failChunk);
-  await submitBtn.click();
-  const stepUpModal = page.locator('[data-stepup-modal]');
   await stepUpModal.waitFor({ state: 'visible' });
   await stepUpModal.locator('[data-stepup-modal-input]').fill(generateTotp(secretBase32, clockMs));
   await stepUpModal.locator('[data-stepup-modal-submit]').click();
   await stepUpModal.waitFor({ state: 'hidden' });
   await ksDialog.getByText(/全部目标模块已确认停止或处于空闲/).waitFor();
 
-  assert.equal(ksLog.length, 4);
-  assert.equal(ksLog[2].requestId, keptRequestId);
-  assert.equal(ksLog[3].requestId, keptRequestId, '恢复后自动重放必须仍使用最初的 requestId');
-  assert.equal(ksLog[3].status, 200);
+  assert.deepEqual(postLoadAssetRequests, [], '全流程不得发出任何额外 /assets/* 请求');
+  assert.equal(ksLog.length, 3);
+  assert.equal(ksLog[1].requestId, keptRequestId);
+  assert.equal(ksLog[2].requestId, keptRequestId, '二次校验通过后自动重放必须仍使用最初的 requestId');
+  assert.equal(ksLog[2].status, 200);
 });

@@ -502,12 +502,26 @@ export function nativeAssetClassLabel(assetClass: NativePositionAssetClass | nul
 
 export type NativeLegPositionStatus = 'ok' | 'unbound' | 'unavailable' | 'error';
 
-/** 区分正常空仓（0）、未绑定与读取失败/连接器不可用，避免把持仓读取异常误显示为 0（L228）。 */
+/** 区分正常空仓（0）、双向持仓、未绑定与读取失败/连接器不可用，避免把持仓读取异常或等量双向持仓误显示为 0（L228 / #89 P2-5）。 */
 export function formatNativeLegPosition(
-  leg: { bound: boolean; position: { side: 'long' | 'short'; quantity: string } | null; positionStatus?: NativeLegPositionStatus },
+  leg: {
+    bound: boolean;
+    position: { side: 'long' | 'short'; quantity: string; longQuantity?: string; shortQuantity?: string } | null;
+    positionStatus?: NativeLegPositionStatus;
+  },
   base: string,
 ): string {
-  if (leg.position) return `${leg.position.side === 'long' ? '多' : '空'} ${leg.position.quantity} ${base}`;
+  if (leg.position) {
+    const longQty = leg.position.longQuantity?.trim();
+    const shortQty = leg.position.shortQuantity?.trim();
+    if (longQty && shortQty) {
+      const netLabel = leg.position.quantity === '0'
+        ? '净 0'
+        : `净${leg.position.side === 'long' ? '多' : '空'} ${leg.position.quantity}`;
+      return `双向 多 ${longQty} / 空 ${shortQty} ${base}（${netLabel}）`;
+    }
+    return `${leg.position.side === 'long' ? '多' : '空'} ${leg.position.quantity} ${base}`;
+  }
   if (leg.positionStatus === 'unbound') return '未绑定';
   if (leg.positionStatus === 'unavailable' || leg.positionStatus === 'error') return '读取失败';
   if (leg.positionStatus === 'ok') return '0';

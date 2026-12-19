@@ -3,7 +3,7 @@ import {
   tradeRequestIdForDomain, tradeRequestResolution, usesExecutionRequestIds, UUID,
   type TradeRequestDomain, type TradeRequestRejectionCode, type TradeRequestResolution,
 } from '../../../src/trade-request.ts';
-import { api } from '../api.ts';
+import { api, ApiError } from '../api.ts';
 import { isPreDispatchAuthRejection } from './pre-dispatch-rejection.ts';
 import { newRequestId } from './request-ids.ts';
 
@@ -85,15 +85,28 @@ const REJECTION_MESSAGES: Record<TradeRequestRejectionCode, string> = {
   not_permitted: '该操作未获许可',
 };
 
-export function tradeRejectionText(code: TradeRequestRejectionCode): string {
-  return `已核实原请求被拒绝，未派发。${REJECTION_MESSAGES[code]}。`;
+export function tradeRejectionText(code: TradeRequestRejectionCode, detail?: string): string {
+  const base = `已核实原请求被拒绝，未派发。${REJECTION_MESSAGES[code]}。`;
+  return detail ? `${base}${detail}` : base;
 }
 
 export class TradeRequestRejected extends Error {
   readonly request?: PendingTradeRequest;
-  constructor(code: TradeRequestRejectionCode, request?: PendingTradeRequest) {
-    super(tradeRejectionText(code));
+  readonly detail?: string;
+  readonly status?: number;
+  readonly code?: string;
+  constructor(
+    code: TradeRequestRejectionCode,
+    request?: PendingTradeRequest,
+    detail?: string,
+    status?: number,
+    apiCode?: string,
+  ) {
+    super(tradeRejectionText(code, detail));
     this.request = request;
+    this.detail = detail;
+    this.status = status;
+    this.code = apiCode;
   }
 }
 
@@ -112,7 +125,14 @@ export function createTradeRequestTracker({
   const changes = new EventTarget();
   const pending = new Map<string, PendingTradeRequest>();
   const settledIds = new Set<string>();
-  type FinishedRequest = { record: PendingTradeRequest; outcome: FinalOutcome; cleanupPending: boolean };
+  type FinishedRequest = {
+    record: PendingTradeRequest;
+    outcome: FinalOutcome;
+    cleanupPending: boolean;
+    detail?: string;
+    status?: number;
+    apiCode?: string;
+  };
   const finished = new Map<string, FinishedRequest>();
 
   const active = (list: PendingTradeRequest[], slot: string) => list.find(item => item.slot === slot && !item.retained);
@@ -163,10 +183,23 @@ export function createTradeRequestTracker({
     return { list: [...pending.values()], readable: true, invalidRaw: null, stored };
   }
 
-  function finish(request: PendingTradeRequest, outcome: FinalOutcome) {
+  function extractBusinessRefusal(writeError?: unknown): { detail?: string; status?: number; apiCode?: string } {
+    if (writeError instanceof ApiError && writeError.status >= 400 && writeError.status < 500) {
+      const detail = writeError.message.trim() || undefined;
+      if (detail) return { detail, status: writeError.status, apiCode: writeError.code };
+    }
+    return {};
+  }
+
+  function finish(request: PendingTradeRequest, outcome: FinalOutcome, refusal?: { detail?: string; status?: number; apiCode?: string }) {
     if (settledIds.has(request.requestId)) return;
     const record = pending.get(request.requestId) ?? request;
-    const state = { record, outcome, cleanupPending: true };
+    const state: FinishedRequest = {
+      record,
+      outcome,
+      cleanupPending: true,
+      ...(refusal?.detail ? { detail: refusal.detail, status: refusal.status, apiCode: refusal.apiCode } : {}),
+    };
     settledIds.add(record.requestId);
     pending.delete(record.requestId);
     finished.set(record.requestId, state);
@@ -176,8 +209,15 @@ export function createTradeRequestTracker({
     notify();
   }
 
-  function finalAcceptance({ record, outcome }: FinishedRequest): KnownAcceptance {
-    if (outcome.state === 'rejected') throw new TradeRequestRejected(outcome.code, record);
+  function finalAcceptance(entry: FinishedRequest, writeError?: unknown): KnownAcceptance {
+    const { record, outcome } = entry;
+    if (outcome.state === 'rejected') {
+      const fallback = extractBusinessRefusal(writeError);
+      const detail = entry.detail ?? fallback.detail;
+      const status = entry.detail ? entry.status : fallback.status;
+      const apiCode = entry.detail ? entry.apiCode : fallback.apiCode;
+      throw new TradeRequestRejected(outcome.code, record, detail, status, apiCode);
+    }
     return outcome;
   }
 
@@ -185,16 +225,17 @@ export function createTradeRequestTracker({
     const saved = finished.get(record.requestId);
     if (saved) {
       records();
-      return finalAcceptance(saved);
+      return finalAcceptance(saved, writeError);
     }
     let answer: TradeRequestResolution;
     try { answer = await read(record.domain, record.operation, record.requestId); }
     catch (error) { throw new TradeRequestPending(record.requestId, 'unavailable', writeError ?? error); }
     const concurrent = finished.get(record.requestId);
-    if (concurrent) return finalAcceptance(concurrent);
+    if (concurrent) return finalAcceptance(concurrent, writeError);
     if (answer.state === 'rejected') {
-      finish(record, answer);
-      throw new TradeRequestRejected(answer.code, record);
+      const refusal = extractBusinessRefusal(writeError);
+      finish(record, answer, refusal);
+      throw new TradeRequestRejected(answer.code, record, refusal.detail, refusal.status, refusal.apiCode);
     }
     if (answer.state !== 'accepted') throw new TradeRequestPending(record.requestId, answer.state, writeError);
     finish(record, answer);

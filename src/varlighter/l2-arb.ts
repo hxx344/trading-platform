@@ -1,6 +1,6 @@
 // 双边 L2 穿档动态算量与线性库存加价（docs/dexspread.md 第 68 节，对标 entropy-arb plan_arb / crossable_base）。
 // 纯函数模块：按双边完整盘口逐档推进，剔除双边 taker 手续费、中线偏置与线性库存惩罚后算出可穿档最大数量、VWAP 与滑点参考限价。
-import { floorTo } from './plan.ts';
+import { floorTo, roundTo } from './plan.ts';
 import type { Direction } from './strategy.ts';
 
 export type L2BookSide = readonly (readonly [number, number])[];
@@ -207,9 +207,9 @@ export function quantizePairQty(rawA: number, ratio: number, aDecimals: number |
   if (bDecimals === null) return { aQty, bQty: aQty * ratio };
   const bQty = floorTo(aQty * ratio, bDecimals);
   if (bQty <= 0) return { aQty: 0, bQty: 0 };
-  // Re-floor A side so residual ratio mismatch stays strictly <= 1 A step without exceeding rawA.
-  const exactA = floorTo(bQty / ratio, aDec);
-  if (exactA > 0 && floorTo(exactA * ratio, bDecimals) >= bQty) aQty = exactA;
+  // 按 bQty / ratio 向上取整收窄 A 侧（与 plan.ts 对齐），防止非 1 比率配对残留 ~5% 裸 delta（L208）。
+  const exactA = roundTo(bQty / ratio, aDec, true);
+  if (exactA > 0 && exactA < aQty && floorTo(exactA * ratio, bDecimals) >= bQty) aQty = exactA;
   return { aQty, bQty };
 }
 
@@ -284,17 +284,20 @@ export function planL2BandArb(input: L2BandPlanInput): L2BandPlanResult {
   const bSideBook = rich ? bBook.asks : bBook.bids;
   const aFee = aFeeBps / 10_000;
   const bFee = bFeeBps / 10_000;
-  const reqBps = rich ? (midlineBps + bandBps + invAddBps) : (bandBps + invAddBps - midlineBps);
-  const mult = 1 + reqBps / 10_000;
-  if (!(mult > 0)) return { ok: false, reason: '等效门槛乘数非正' };
+  // 相对平衡点 (1 + m) 归一化（model.ts 定义 a = (1 + m) * k * b），消除大基线下的 m²/(1+m) 凸性偏置。
+  const eqMult = 1 + midlineBps / 10_000;
+  if (!(eqMult > 0)) return { ok: false, reason: '中枢基准乘数非正' };
+  const bandMult = 1 + (bandBps + invAddBps) / 10_000;
+  if (!(bandMult > 0)) return { ok: false, reason: '等效门槛乘数非正' };
+  const reqBps = rich ? (eqMult * bandMult - 1) * 10_000 : (bandMult / eqMult - 1) * 10_000;
 
   const isSliceCrossable = (aPx: number, bPx: number): boolean => rich
-    ? aPx * (1 - aFee) >= (k * bPx) * (1 + bFee) * mult
-    : (k * bPx) * (1 - bFee) >= aPx * (1 + aFee) * mult;
+    ? aPx * (1 - aFee) >= (k * bPx) * (1 + bFee) * eqMult * bandMult
+    : (k * bPx) * (1 - bFee) * eqMult >= aPx * (1 + aFee) * bandMult;
 
   const sliceNetEdgeBps = (aPx: number, bPx: number): number => rich
-    ? ((aPx * (1 - aFee)) / ((k * bPx) * (1 + bFee)) - 1) * 10_000 - midlineBps
-    : (((k * bPx) * (1 - bFee)) / (aPx * (1 + aFee)) - 1) * 10_000 + midlineBps;
+    ? ((aPx * (1 - aFee)) / ((k * bPx) * (1 + bFee) * eqMult) - 1) * 10_000
+    : (((k * bPx) * (1 - bFee) * eqMult) / (aPx * (1 + aFee)) - 1) * 10_000;
 
   // Dual-pointer cursor across both L2 books to compute max crossable base qty (in A units).
   let i = 0;

@@ -451,24 +451,29 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     }
     if (queue.length) incomplete = true;
 
-    // 历史成交补查交易小时 HYPE 收盘价（绝不用当前价冒充历史价格）。
+    // 历史成交补查交易小时 HYPE 收盘价（绝不用当前价冒充历史价格）；同时纳入此前缺失 hype_price_usd 的有界回填批次（P1-37）。
     const fillsList = [...collected.values()];
-    const historicalTimes = fillsList.filter(fill => fill.time < tNow - RECENT_FILL_MS).map(fill => fill.time);
+    const missingHypeRows = store.entropyFillsMissingHype?.(hash, tNow - MAX_CANDLE_SPAN_MS, 500) ?? [];
+    let minHistT = Infinity, maxHistT = -Infinity;
+    const noteHistTime = (t: number) => {
+      if (t < tNow - RECENT_FILL_MS && t >= tNow - MAX_CANDLE_SPAN_MS) {
+        if (t < minHistT) minHistT = t;
+        if (t > maxHistT) maxHistT = t;
+      }
+    };
+    for (const fill of fillsList) noteHistTime(fill.time);
+    for (const row of missingHypeRows) noteHistTime(row.time);
     let hourlyHype = new Map<number, number>();
-    if (historicalTimes.length) {
-      const minT = Math.max(tNow - MAX_CANDLE_SPAN_MS, Math.min(...historicalTimes));
-      const maxT = Math.max(...historicalTimes);
-      if (minT <= maxT) {
-        const startTime = Math.floor(minT / HOUR_MS) * HOUR_MS;
-        const endTime = Math.floor(maxT / HOUR_MS) * HOUR_MS + HOUR_MS;
-        try {
-          const raw = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signalFor(), INFO_LIMIT, {}, {
-            type: 'candleSnapshot', req: { coin: 'HYPE', interval: '1h', startTime, endTime },
-          });
-          hourlyHype = parseHypeHourlyCandles(raw);
-        } catch (error) {
-          errors.push(safeErr('历史 HYPE 价格读取失败', error));
-        }
+    if (minHistT <= maxHistT) {
+      const startTime = Math.floor(minHistT / HOUR_MS) * HOUR_MS;
+      const endTime = Math.floor(maxHistT / HOUR_MS) * HOUR_MS + HOUR_MS;
+      try {
+        const raw = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signalFor(), INFO_LIMIT, {}, {
+          type: 'candleSnapshot', req: { coin: 'HYPE', interval: '1h', startTime, endTime },
+        });
+        hourlyHype = parseHypeHourlyCandles(raw);
+      } catch (error) {
+        errors.push(safeErr('历史 HYPE 价格读取失败', error));
       }
     }
 
@@ -497,8 +502,19 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
       };
     });
     const added = store.upsertEntropyFills(toStore);
+    if (missingHypeRows.length && store.backfillEntropyFillHypeBatch) {
+      const backfillUpdates: { tid: number; hypePriceUsd: number }[] = [];
+      for (const row of missingHypeRows) {
+        const px = row.time >= tNow - RECENT_FILL_MS
+          ? hypeMid
+          : (hourlyHype.get(Math.floor(row.time / HOUR_MS) * HOUR_MS) ?? null);
+        if (px !== null && px > 0) backfillUpdates.push({ tid: row.tid, hypePriceUsd: px });
+      }
+      if (backfillUpdates.length) store.backfillEntropyFillHypeBatch(hash, backfillUpdates);
+    }
 
-    const nextCursor = !sawInvalid && prefixIntact ? Math.max(prevSync.cursorMs, safeCoveredUntil) : prevSync.cursorMs;
+    // safeCoveredUntil 仅在队首完整且无坏行/无失败时推进，因此即使后段拆分失败也须保留已出队的干净前缀游标，保证 pendingQueue[0][0] <= nextCursor + 1（L093）。
+    const nextCursor = Math.max(prevSync.cursorMs, safeCoveredUntil);
     const pendingHead = queue[0] ?? null;
     const nextProbeStartMs = pendingHead ? pendingHead[0] : null;
     const nextProbeEndMs = pendingHead && pendingHead[1] < tNow ? pendingHead[1] : null;
@@ -613,15 +629,19 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
   function summarizeFills(rows: readonly StoredEntropyFill[], assumedFeeBps: number | null): EntropyCostSummary {
     let takerFills = 0, makerFills = 0, platformFills = 0, externalFills = 0;
     let notionalUsd = 0, usdcFeeUsd = 0, usdcNotionalUsd = 0, builderFeeUsd = 0, nonUsdcFeeCount = 0;
-    let assumedFeeUsd = 0, expectedSelfRebateUsd = 0, expectedReferrerRebateUsd = 0, hypeWeighted = 0, hypeNotional = 0;
+    let assumedFeeUsd = 0, usdcAssumedFeeUsd = 0, expectedSelfRebateUsd = 0, expectedReferrerRebateUsd = 0, hypeWeighted = 0, hypeNotional = 0;
     for (const fill of rows) {
       if (fill.crossed) takerFills++; else makerFills++;
       if (fill.livePositionId) platformFills++; else externalFills++;
       notionalUsd += fill.notionalUsd;
       builderFeeUsd += fill.builderFeeUsd;
+      const feeBps = fill.assumedFeeBps ?? assumedFeeBps ?? fill.catalogFeeBps ?? 0;
+      const fillAssumed = fill.notionalUsd * feeBps / 10_000;
+      assumedFeeUsd += fillAssumed;
       if (fill.feeToken === 'USDC') {
         usdcFeeUsd += fill.feeUsd;
         usdcNotionalUsd += fill.notionalUsd;
+        usdcAssumedFeeUsd += fillAssumed;
         if (fill.feeUsd > 0) {
           expectedSelfRebateUsd += fill.feeUsd * ENTROPY_T3_SELF_REBATE_RATE;
           expectedReferrerRebateUsd += fill.feeUsd * ENTROPY_REFERRER_REBATE_RATE;
@@ -629,8 +649,6 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
       } else {
         nonUsdcFeeCount++;
       }
-      const feeBps = fill.assumedFeeBps ?? assumedFeeBps ?? fill.catalogFeeBps ?? 0;
-      assumedFeeUsd += fill.notionalUsd * feeBps / 10_000;
       if (fill.hypePriceUsd !== null && fill.hypePriceUsd > 0) {
         hypeWeighted += fill.notionalUsd * fill.hypePriceUsd;
         hypeNotional += fill.notionalUsd;
@@ -646,7 +664,8 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
       actualFeeBps,
       actualRoundTripBps: actualFeeBps !== null ? 2 * actualFeeBps : null,
       assumedFeeUsd,
-      rebateGapUsd: usdcFeeUsd - assumedFeeUsd,
+      // 仅对同币种 USDC 成交计算差额，避免把非 USDC 成交的假定费混减进 usdcFeeUsd（D1）。
+      rebateGapUsd: usdcFeeUsd - usdcAssumedFeeUsd,
       expectedTier3RebateUsd,
       expectedSelfRebateUsd,
       expectedReferrerRebateUsd,
@@ -840,7 +859,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
       snapshot: snapshotView(primarySnap),
       sync: {
         lastSyncAt: lastSyncTimes.length ? Math.max(...lastSyncTimes) : null,
-        lastOkAt: lastOkTimes.length === syncStates.length ? Math.min(...lastOkTimes) : lastOkTimes.length ? Math.max(...lastOkTimes) : null,
+        lastOkAt: lastOkTimes.length === syncStates.length && syncStates.length > 0 ? Math.min(...lastOkTimes) : null,
         incomplete: syncStates.some(s => s.state.incomplete),
         error: errors.length ? errors.join('；') : null,
       },
@@ -871,7 +890,7 @@ export function createEntropyCostCollector(deps: EntropyCostCollectorDeps) {
     const sync = readSync(hash);
     const state: RebateCoverageState = !known ? 'no_sync'
       : toExclusive > tNow ? 'open'
-      : sync.cursorMs < toExclusive - 1 ? 'syncing'
+      : sync.cursorMs < toExclusive - 1 + CURSOR_OVERLAP_MS ? 'syncing'
       : sync.coveredFromMs === null || sync.coveredFromMs === undefined || sync.coveredFromMs > from ? 'unknown_start'
       : 'complete';
     return {

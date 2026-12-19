@@ -15,7 +15,7 @@ import { median, quantile } from './lead.ts';
 import type { LiveAlert } from './live.ts';
 import { accountHashOf, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, type MarketSpec } from './model.ts';
-import { cloidOf, scrub, type AloPlaceOutcome, type CancelOutcome, type OrderConfirmSource, type OrderOutcome, type OrderStatusInspect, type OrderSubmitTransport, type VenueOrder, type VenueTrader } from './orders.ts';
+import { cloidOf, IOC_MISS_TEXT, scrub, type AloPlaceOutcome, type CancelOutcome, type OrderConfirmSource, type OrderOutcome, type OrderStatusInspect, type OrderSubmitTransport, type VenueOrder, type VenueTrader } from './orders.ts';
 import { roundHyperliquidPrice, roundTo } from './plan.ts';
 import type {
   OrderBenchClassification,
@@ -281,7 +281,7 @@ export function classifyBenchOutcome(venue: OrderBenchVenue, outcome: OrderOutco
   if (outcome.kind === 'unknown') return 'unknown';
   if (outcome.filledQty > 0) return 'filled';
   if (venue === 'entropy') {
-    return outcome.note.startsWith('未成交：') && /Order could not immediately match/i.test(outcome.note)
+    return outcome.note.startsWith('未成交：') && IOC_MISS_TEXT.test(outcome.note)
       ? 'ok'
       : 'rejected';
   }
@@ -667,6 +667,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     };
     writeDexChange(command, String(item.clientId), () => together(commit));
     pending = next;
+    const alertIdx = benchAlerts.findIndex(alert => alert.key === `orderbench:pending:${item.clientId}`);
+    if (alertIdx !== -1) benchAlerts.splice(alertIdx, 1);
   }
   try {
     let stored = store.state<unknown>(ORDER_BENCH_PENDING_KEY);
@@ -1428,8 +1430,10 @@ export function createOrderBencher(deps: OrderBenchDeps) {
             const current = deps.keys?.read().keys;
             if (!current || accountHashOf(req.venue, current) !== accountHash || current[req.venue]?.privateKey !== curKeys.keys[req.venue]?.privateKey) throw new Error('发送前交易凭据已变化');
             const quote = deps.quote(req.venue, curMarket.symbol);
+            const minSafeMarginBps = Math.max(50, req.offsetBps * 0.5);
+            const maxSafeLimit = quote ? quote.bid * (1 - minSafeMarginBps / 10_000) : 0;
             if (runStop.signal.aborted || stopSignal.aborted || deps.hasActivePosition(req.venue, curMarket.symbol)
-              || !quote || now() - quote.at > ORDER_BENCH_QUOTE_MAX_AGE_MS || !(quote.ask > quote.bid && quote.bid > orderSpec.limit)) throw new Error('发送前测速条件或远价盘口已变化');
+              || !quote || now() - quote.at > ORDER_BENCH_QUOTE_MAX_AGE_MS || !(quote.ask > quote.bid && quote.bid > orderSpec.limit && orderSpec.limit <= maxSafeLimit)) throw new Error('发送前测速条件或远价盘口已变化');
           },
         };
         const sentAt = now();
@@ -1819,6 +1823,9 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     activeStop?.abort();
     armShutdownGrace(activeRun, activeShutdownStop, immediate);
     if (activePromise) await activePromise;
+    while (activeChecks.size > 0) {
+      await Promise.allSettled([...activeChecks]);
+    }
     clearShutdownGraceTimer();
   }
 
@@ -1840,6 +1847,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
   }
 
   const checking = new Set<number>();
+  const activeChecks = new Set<Promise<unknown>>();
   async function resolveProbe(raw: unknown, manual: boolean, command?: DexCommandWrite): Promise<OrderBenchView> {
     if (ledgerProblem) fail(503, 'storage_unavailable', ledgerProblem);
     if (manual && isRecord(raw) && raw.legacy === true) {
@@ -1877,46 +1885,53 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     const trader = deps.trader(item.venue, keys);
     if (cancel && !trader.cancelByCloid) fail(400, 'cancel_unsupported', '当前场所暂不支持按自编号撤单，请在交易所手动处理后再核对');
     checking.add(item.clientId);
-    try {
-      const orderReq: VenueOrder = { market, side: 'buy', qty: item.qty, limit: item.limit, reduceOnly: false, clientId: item.clientId, verifyIdentity: true };
-      let cancelNote: string | null = null;
-      if (cancel) {
-        const cancelRes = await trader.cancelByCloid!({
-          market,
-          clientId: item.clientId,
-          beforeSend() {
-            const current = deps.keys?.read().keys;
-            if (!current || accountHashOf(item.venue, current) !== item.accountHash || current[item.venue]?.privateKey !== keys[item.venue]?.privateKey) {
-              throw new Error('撤单前交易凭据已变化');
-            }
-            if (stopSignal.aborted) throw new Error('服务正在停止');
-          },
-        }, () => anySignal([stopSignal], PROBE_TIMEOUT_MS));
-        cancelNote = cancelRes.kind === 'canceled'
-          ? '已收到撤单确认'
-          : cancelRes.kind === 'rejected'
-            ? cancelRes.note
-            : cancelRes.reason;
-      }
-      const result = await trader.resolve(orderReq, item.sentAt, () => anySignal([stopSignal], PROBE_TIMEOUT_MS));
-      if (accountHashOf(item.venue, deps.keys?.read().keys ?? {}) !== item.accountHash) fail(409, 'account_mismatch', '核对期间账户已变化，请重新配置原账户');
-      if (result.kind !== 'done' || !(result.filledQty >= 0 && result.filledQty <= item.qty)) {
-        const detail = result.kind === 'done' ? '回报成交量超出委托量' : result.reason;
-        const stillOpen = result.kind === 'unknown' && (result.active === true || /这笔单还挂着|尚未确认订单终态/.test(result.reason));
-        if (stillOpen) {
-          const msg = cancelNote
-            ? `原订单仍未终结（${cancelNote}；当前查单：${detail}），请重试撤单或到交易所处理`
-            : `${detail}，未到终态，请先撤单后再核对`;
-          fail(409, 'order_still_open', msg);
+    const runCheck = (async (): Promise<OrderBenchView> => {
+      try {
+        const orderReq: VenueOrder = { market, side: 'buy', qty: item.qty, limit: item.limit, reduceOnly: false, clientId: item.clientId, verifyIdentity: true };
+        let cancelNote: string | null = null;
+        if (cancel) {
+          const cancelRes = await trader.cancelByCloid!({
+            market,
+            clientId: item.clientId,
+            beforeSend() {
+              const current = deps.keys?.read().keys;
+              if (!current || accountHashOf(item.venue, current) !== item.accountHash || current[item.venue]?.privateKey !== keys[item.venue]?.privateKey) {
+                throw new Error('撤单前交易凭据已变化');
+              }
+              if (stopSignal.aborted) throw new Error('服务正在停止');
+            },
+          }, () => anySignal([stopSignal], PROBE_TIMEOUT_MS));
+          cancelNote = cancelRes.kind === 'canceled'
+            ? '已收到撤单确认'
+            : cancelRes.kind === 'rejected'
+              ? cancelRes.note
+              : cancelRes.reason;
         }
-        const prefix = cancelNote ? `${cancelNote}，但` : '';
-        fail(409, 'order_unconfirmed', `${prefix}未取得原订单的明确终态（${detail}），请继续核对原账户`);
+        const result = await trader.resolve(orderReq, item.sentAt, () => anySignal([stopSignal], PROBE_TIMEOUT_MS));
+        if (accountHashOf(item.venue, deps.keys?.read().keys ?? {}) !== item.accountHash) fail(409, 'account_mismatch', '核对期间账户已变化，请重新配置原账户');
+        if (result.kind !== 'done' || !(result.filledQty >= 0 && result.filledQty <= item.qty)) {
+          const detail = result.kind === 'done' ? '回报成交量超出委托量' : result.reason;
+          const stillOpen = result.kind === 'unknown' && (result.active === true || /这笔单还挂着|尚未确认订单终态/.test(result.reason));
+          if (stillOpen) {
+            const msg = cancelNote
+              ? `原订单仍未终结（${cancelNote}；当前查单：${detail}），请重试撤单或到交易所处理`
+              : `${detail}，未到终态，请先撤单后再核对`;
+            fail(409, 'order_still_open', msg);
+          }
+          const prefix = cancelNote ? `${cancelNote}，但` : '';
+          fail(409, 'order_unconfirmed', `${prefix}未取得原订单的明确终态（${detail}），请继续核对原账户`);
+        }
+        if (result.filledQty > 0) savePending([...without(), { ...item, status: 'filled', filledQty: Math.max(item.filledQty ?? 0, result.filledQty) }], command, String(item.clientId));
+        else if (item.status === 'filled') fail(409, 'fill_recorded', '已有成交记录，请在交易所处理敞口后人工结清');
+        else settlePending(item, cancel ? '撤单并核对确认原订单零成交' : '原订单终态确认零成交', command);
+        return view();
+      } finally {
+        checking.delete(item.clientId);
       }
-      if (result.filledQty > 0) savePending([...without(), { ...item, status: 'filled', filledQty: Math.max(item.filledQty ?? 0, result.filledQty) }], command, String(item.clientId));
-      else if (item.status === 'filled') fail(409, 'fill_recorded', '已有成交记录，请在交易所处理敞口后人工结清');
-      else settlePending(item, cancel ? '撤单并核对确认原订单零成交' : '原订单终态确认零成交', command);
-      return view();
-    } finally { checking.delete(item.clientId); }
+    })();
+    activeChecks.add(runCheck);
+    void runCheck.then(() => { activeChecks.delete(runCheck); }, () => { activeChecks.delete(runCheck); });
+    return runCheck;
   }
 
   return {

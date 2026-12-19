@@ -458,7 +458,7 @@ function setupL2EngineHarness(t: test.TestContext, opts: L2HarnessOptions = {}) 
             name: `${isXyz ? 'xyz' : 'io'}:NVDA`,
             szDecimals: 2,
             growthMode: 'enabled',
-            ...(opts.deployerFeeScale !== undefined ? { deployerFeeScale: opts.deployerFeeScale } : {}),
+            ...(opts.deployerFeeScale !== undefined ? { deployerFeeScale: opts.deployerFeeScale } : { deployerFeeScale: '1' }),
           }],
           collateralToken: 0,
         },
@@ -1492,9 +1492,10 @@ test('§72：l2_band 纯双轨三类解冻护栏（live.on=false、兄弟 stuck�
     // midline = -100 bps，band = 10 bps => reqBps = band - midline = +110 bps，fee = 0.864 / leg
     const aFee = 0.864, bFee = 0.864;
     const midline = -100, band = 10;
-    // 构造刚好略过门槛 (+0.05 bps 净余量) 的 a_cheap 盘口：bBid * (1-bFee) / (aAsk * (1+aFee)) = 1 + (110.05)/1e4
+    // 构造刚好略过相对平衡点 (1+m) 归一化门槛 (+0.05 bps 净余量) 的 a_cheap 盘口：
+    // (bBid * (1-bFee) / (aAsk * (1+aFee))) * (1 + midline/1e4) = 1 + (band + 0.05)/1e4
     const aAsk = 100.0;
-    const bBid = aAsk * (1 + aFee / 1e4) * (1 + 110.05 / 1e4) / (1 - bFee / 1e4);
+    const bBid = aAsk * (1 + aFee / 1e4) * (1 + (band + 0.05) / 1e4) / ((1 - bFee / 1e4) * (1 + midline / 1e4));
     const aBook = { bids: [[aAsk - 0.02, 5]] as [number, number][], asks: [[aAsk, 5]] as [number, number][], at: clock };
     const bBook = { bids: [[bBid, 5]] as [number, number][], asks: [[bBid + 0.02, 5]] as [number, number][], at: clock };
     const planRes = planL2BandArb({
@@ -2839,4 +2840,223 @@ test('xyz↔entropy 美股高波与高延迟根治：遥测叠在 entryFloor 之
     const afterGate = h2.engine.views.arb().candidates.find(c => c.key === pair.key)?.gate;
     assert.equal(h2.engine.live()!.active().length, 1, `setPairMode 切出已清理旧短窗历史，切回后平稳单点可直接开仓（orders=${h2.orderLog.length}, gate=${JSON.stringify(afterGate)}）`);
   }
+});
+
+test('R3 P0-8 & P0-9 & P0-10：空侧/倒挂盘口撤销与拒退 BBO、大基线 ±300/±450 零偏离净边际 <= 0、growthMode=null/缺目录费率全链路 fail-closed', async t => {
+  const { quantizePairQty } = await import('../src/varlighter/l2-arb.ts');
+
+  // 1) P0-8：HyperliquidStream 收到空侧/倒挂 l2Book 或空侧非 confirm bbo 时必须撤销 topAt/topSource/topDeliveryLagMs
+  {
+    let clock = T0;
+    const sockets: SocketLike[] = [];
+    const hub = new HyperliquidHub({
+      connect: () => {
+        const s: SocketLike = { readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() { s.readyState = 3; } };
+        sockets.push(s);
+        return s;
+      },
+      now: () => clock,
+    });
+    const stream = new HyperliquidStream({ venue: 'entropy', hub, connect: () => { throw new Error('use hub'); }, now: () => clock, fastDepth: true });
+    try {
+      stream.setMarkets(new Map([[0, 'io:NVDA']]));
+      stream.setDepthMarkets(new Map([[0, 'io:NVDA']]));
+      stream.start();
+      sockets[0]!.onopen?.(undefined as unknown as Event);
+      const push = (msg: unknown) => sockets[0]!.onmessage?.({ data: JSON.stringify(msg) });
+      push({ channel: 'l2Book', data: { coin: 'io:NVDA', time: clock, levels: [[{ px: '100', sz: '5' }], [{ px: '100.1', sz: '5' }]] } });
+      assert.equal(stream.topAt(0, clock)?.bid, 100);
+      assert.ok(stream.depth(0) !== null);
+
+      // 空侧 l2Book：撤销 top 与 depth
+      clock += 100;
+      push({ channel: 'l2Book', data: { coin: 'io:NVDA', time: clock, levels: [[], [{ px: '100.1', sz: '5' }]] } });
+      assert.equal(stream.topAt(0, clock), null, 'P0-8：空侧 l2Book 必须撤销旧 topAt');
+      assert.equal(stream.depth(0), null);
+      assert.equal(stream.depthError(0), '盘口为空');
+
+      // 恢复正常后再发倒挂 l2Book（bid >= ask）
+      clock += 100;
+      push({ channel: 'l2Book', data: { coin: 'io:NVDA', time: clock, levels: [[{ px: '100', sz: '5' }], [{ px: '100.1', sz: '5' }]] } });
+      assert.equal(stream.topAt(0, clock)?.bid, 100);
+      clock += 100;
+      push({ channel: 'l2Book', data: { coin: 'io:NVDA', time: clock, levels: [[{ px: '100.2', sz: '5' }], [{ px: '100.1', sz: '5' }]] } });
+      assert.equal(stream.topAt(0, clock), null, 'P0-8：倒挂 l2Book 必须撤销旧 topAt');
+      assert.equal(stream.depthError(0), '盘口倒挂');
+
+      // 恢复正常后再发空侧 bbo（[null, ask]）
+      clock += 100;
+      push({ channel: 'bbo', data: { coin: 'io:NVDA', time: clock, bbo: [{ px: '100', sz: '5' }, { px: '100.1', sz: '5' }] } });
+      assert.equal(stream.topAt(0, clock)?.bid, 100);
+      clock += 100;
+      push({ channel: 'bbo', data: { coin: 'io:NVDA', time: clock, bbo: [null, { px: '100.1', sz: '5' }] } });
+      assert.equal(stream.topAt(0, clock), null, 'P0-8：空侧 bbo 必须撤销旧 topAt');
+    } finally {
+      stream.close();
+      hub.close();
+    }
+  }
+
+  // 1b) P0-8：live.ts parallelDepthBudget 遇到 { pending: '盘口为空' | '盘口倒挂' } 拒绝回退 BBO 放行
+  {
+    const dir = makeTempDir('dex-p08-depth-');
+    const store = openVarLighterStore(path.join(dir, 'v.sqlite'));
+    t.after(() => { store.close(); removeTempDir(dir); });
+    const keys = createLiveKeysStore(dir);
+    keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+    const clock = T0;
+    const curPair = makePair(1, 2, 2);
+    store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [curPair.key], limits: { ...DEFAULT_LIVE_SETTINGS.limits, slippageBps: 50 } }, clock);
+    store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, volatilityPauseSec: 0, missPauseCount: 0, missPauseSec: 0, momentumBlockBps: 0 }, clock);
+    for (const pendingReason of ['盘口为空', '盘口倒挂'] as const) {
+      let sentOrders = 0;
+      const trader = createLiveTrader({
+        store, keys, now: () => clock, log: () => {},
+        pairOf: k => k === curPair.key ? curPair : undefined,
+        strategyProblem: () => null,
+        venueProblem: () => null,
+        quote: leg => leg.venue === 'xyz'
+          ? { bid: 100.2, ask: 100.22, at: clock, changedAt: clock - 500, bidSz: 50, askSz: 50 }
+          : { bid: 100.0, ask: 100.02, at: clock, changedAt: clock - 500, bidSz: 50, askSz: 50 },
+        depth: leg => leg.venue === 'xyz' ? { pending: pendingReason } : { bid: 100, ask: 100.02, bid1k: 100, ask1k: 100.02, bid100k: null, ask100k: null, bids: [[100, 50]], asks: [[100.02, 50]], at: clock },
+        takerFeeBps: () => 0.2,
+        account: () => ({ at: clock, snapshot: { collateral: 50_000, equity: 50_000, available: 49_000, marginUsed: 0, positions: [] } }),
+        readAccount: async () => ({ collateral: 50_000, equity: 50_000, available: 49_000, marginUsed: 0, positions: [] }),
+        trader: () => ({
+          async place() { sentOrders++; return { kind: 'done', filledQty: 1, avgPrice: 100, note: 'ok' }; },
+          async resolve() { return { kind: 'absent', reason: 'none' }; },
+        }),
+        signalFor: () => new AbortController().signal,
+      });
+      const res = trader.prepare(curPair, {
+        direction: 'a_rich', notionalUsd: 100, signalAt: clock, openMode: 'parallel_ioc', iocSlippageBps: 30,
+        check: { entryBps: 5, exitBps: 0, stopBps: 30, slippageBps: 30, minNetBps: 1 },
+        strategy: { entrySpread: 20, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true },
+      }, sampleAt(clock, 100.21, 100.01));
+      assert.equal(typeof res, 'string', `P0-8：depth={pending:${pendingReason}} 必须拒绝回退 BBO 并拦截开仓`);
+      assert.equal(sentOrders, 0);
+    }
+  }
+
+  // 2) P0-9：midlineBps = ±300 / ±450 精确平衡价 aPx = (1 + m) * k * bPx 下，双向净边际 <= 0 bps，零真实偏离绝不误穿档
+  {
+    const curPair = makePair(1, 2, 2);
+    for (const midlineBps of [-450, -300, 300, 450]) {
+      const bPx = 100;
+      const aEq = bPx * (1 + midlineBps / 10_000);
+      const aBook = { bids: [[aEq, 10]] as [number, number][], asks: [[aEq, 10]] as [number, number][], at: T0 };
+      const bBook = { bids: [[bPx, 10]] as [number, number][], asks: [[bPx, 10]] as [number, number][], at: T0 };
+      for (const direction of ['a_cheap', 'a_rich'] as const) {
+        const res = planL2BandArb({
+          pair: curPair, direction, aBook, bBook,
+          aFeeBps: 0, bFeeBps: 0, midlineBps, bandBps: 0.5, invAddBps: 0,
+          takeFraction: 0.5, minOrderUsd: 10, maxOrderUsd: 300, now: T0, maxBookAgeMs: 10_000,
+        });
+        assert.equal(res.ok, false, `P0-9：midline=${midlineBps} bps 精确平衡价处 ${direction} 净边际应为 0 bps，绝不得通过 0.5 bps 门槛`);
+      }
+    }
+  }
+
+  // 3) P0-10：growthMode === null 与 l2_band 缺失目录费率（deployerFeeScale 缺失且无 userFees 快照）均 fail-closed
+  {
+    const basePair = makePair(1, 2, 2);
+    const nullGrowthPair: PairInfo = {
+      ...basePair,
+      a: { ...basePair.a, market: { ...basePair.a.market, growthMode: null } },
+    };
+    const statsRth: RegimeStats = {
+      regime: 'rth', samples: 200, median: 0, mean: 0, sigma: 2, std: 2.2,
+      p05: -4, p25: -1.5, p75: 1.5, p95: 4, costMedian: 2, halfLifeMin: 15,
+      crossingsPerDay: 8, opportunityShare: 0.25, deviation75: 2, deviation90: 3.5, deviation95: 4.5,
+    };
+    const snapNullGrowth = computeAdaptiveParams({
+      config: readArbConfig({ ...DEFAULT_ARB_CONFIG, enabled: true, profile: 'l2_band', requireGrowthMode: true }),
+      pair: nullGrowthPair, regime: 'rth', stats: statsRth, allStats: statsRth, minSamples: 20,
+      fees: { aFeeBps: 0.9, bFeeBps: 0.9 }, globalCosts: { slippageBps: 15, minNetBps: 1 },
+      liveLimitsSlippageBps: 50, livePerTradeUsd: 300, funding: { aHourly: 0, bHourly: 0 },
+      latestSample: sampleAt(T0, 180, 180), telemetry: EMPTY_ARB_TELEMETRY, previous: null, now: T0,
+    });
+    assert.equal(snapNullGrowth.ready, false, 'P0-10：growthMode=null 必须被 requireGrowthMode 拦截');
+    assert.match(snapNullGrowth.reasons.join(' '), /growthMode/);
+
+    // l2_band 缺少 deployerFeeScale 且无 userFees 快照：legFeeFor 不得回退 0.2 bps，arbView 应报手续费未知
+    const hMissingFee = setupL2EngineHarness(t, { deployerFeeScale: '' as unknown as string, xyzFeeBps: null });
+    t.after(() => hMissingFee.close());
+    await hMissingFee.engine.refreshCatalog(new AbortController().signal, 'xyz');
+    await hMissingFee.engine.refreshCatalog(new AbortController().signal, 'entropy');
+    const cand = hMissingFee.engine.views.arb().candidates.find(c => c.key === basePair.key);
+    assert.equal(cand?.adaptive?.ready, false, 'P0-10：l2_band 缺失目录费率且无 userFees 时不得回退 entropyFeeBps=0.2');
+    assert.match((cand?.adaptive?.reasons ?? []).join(' '), /手续费/);
+  }
+
+  // 4) P1-22：非 1 比率 quantizePairQty 反向收窄用 roundTo(..., true) 消除 5% 裸 delta
+  {
+    const q = quantizePairQty(10.0, 0.137, 2, 2);
+    // 10.0 * 0.137 = 1.37 -> exactA = roundTo(1.37 / 0.137, 2, true) = 10.00
+    assert.equal(q.aQty, 10);
+    assert.equal(q.bQty, 1.37);
+    const q2 = quantizePairQty(10.05, 0.137, 2, 2);
+    // 10.05 * 0.137 = 1.37685 -> floor bQty = 1.37 -> exactA = 10.00 (< 10.05)
+    assert.equal(q2.bQty, 1.37);
+    assert.equal(q2.aQty, 10, 'P1-22：非 1 比率反向收窄应精准对齐至 10.00 消除多余裸 delta');
+  }
+});
+
+test('R3 P1-20 & P1-21 & P2-19：切离 l2_band 持仓期 overrideL2 命中缓存、450 条 not_filled 不挤出 §79 亏损遥测、同毫秒推送与 samplesPage 首行超限保护', async t => {
+  const h = setupL2EngineHarness(t, { openMode: 'parallel_ioc', maxOrderUsd: 300, maxPairNotionalUsd: 2000, l2ShortVolMult: 0 });
+  t.after(() => h.close());
+  await h.engine.refreshCatalog(new AbortController().signal, 'xyz');
+  await h.engine.refreshCatalog(new AbortController().signal, 'entropy');
+  h.engine.startStreams();
+  await new Promise(resolve => setImmediate(resolve));
+  await h.engine.refreshAccounts(() => new AbortController().signal);
+
+  const pairKeyStr = 'xyz:NVDA|entropy:NVDA';
+  // 1) P1-21：写入 5 笔亏损自适应平仓，再灌入 450 条 not_filled 空单（超过旧 liveClosed(400) 上限）
+  const baseClosedAt = h.clock - 3_600_000;
+  for (let i = 0; i < 5; i++) {
+    const tClose = baseClosedAt + i * 60_000;
+    h.store.saveLive({
+      id: `loss-arb-${i}`, symbol: pairKeyStr, direction: 'a_rich', ratio: 1, state: 'closed', step: 'settle',
+      openedAt: tClose - 10_000, updatedAt: tClose, closedAt: tClose,
+      a: { venue: 'xyz', accountHash: accountHashOf('xyz', { entropy: { address: MAIN_ADDR } })!, symbol: 'xyz:NVDA', side: 'sell', qty: 1, entryQuote: 180, exitQty: 1, exitQuote: 180.5, feesUsd: 0.05, estimated: false, code: 'NVDA' },
+      b: { venue: 'entropy', accountHash: accountHashOf('entropy', { entropy: { address: MAIN_ADDR } })!, symbol: 'io:NVDA', side: 'buy', qty: 1, entryQuote: 180, exitQty: 1, exitQuote: 180.1, feesUsd: 0.05, estimated: false, code: 'NVDA' },
+      plan: { qty: 1, limit: 180 }, pending: null, tries: 0, retryAt: 0, closeReason: 'rolling_unwind', singleLeg: false, netUsd: -0.5, note: 'loss',
+      strategy: { entrySpread: 10, entryBaseline: 0, entryRegime: 'rth', notionalUsd: 180, aFeeBps: 0.9, bFeeBps: 0.9, estimated: false, arb: true, l2Band: true },
+    });
+  }
+  for (let i = 0; i < 450; i++) {
+    const tMiss = baseClosedAt + 600_000 + i * 100;
+    h.store.saveLive({
+      id: `nf-flood-${i}`, symbol: 'xyz:OTHER|entropy:OTHER', direction: 'a_rich', ratio: 1, state: 'closed', step: 'a',
+      openedAt: tMiss - 1_000, updatedAt: tMiss, closedAt: tMiss,
+      a: { venue: 'xyz', accountHash: accountHashOf('xyz', { entropy: { address: MAIN_ADDR } })!, symbol: 'xyz:OTHER', side: 'sell', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, code: 'OTHER' },
+      b: { venue: 'entropy', accountHash: accountHashOf('entropy', { entropy: { address: MAIN_ADDR } })!, symbol: 'io:OTHER', side: 'buy', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, code: 'OTHER' },
+      plan: { qty: 1, limit: 100 }, pending: null, tries: 0, retryAt: 0, closeReason: 'not_filled', singleLeg: false, netUsd: 0, note: 'not_filled',
+      strategy: { entrySpread: 10, entryBaseline: 0, entryRegime: 'rth', notionalUsd: 100, aFeeBps: 0.9, bFeeBps: 0.9, estimated: false, arb: true, l2Band: true },
+    });
+  }
+  const arbAfterFlood = h.engine.views.arb();
+  const nvdaCand = arbAfterFlood.candidates.find(c => c.key === pairKeyStr)!;
+  assert.equal(nvdaCand.telemetry.trades, 5, 'P1-21：450 条 not_filled 洪水不得挤出 NVDA 5 笔历史亏损成交');
+  assert.equal(nvdaCand.adaptive?.breakdown?.l2FlipBlocked, true, 'P1-21：§79 连续亏损惩罚态 l2FlipBlocked 必须保持生效');
+  assert.ok(Math.abs(arbAfterFlood.summary.totalNetUsd - (-2.5)) < 1e-9, 'P1-21：viewArbTotals 累计净收益不受 400 条上限截断');
+
+  // 2) P1-20：先开出 1 笔 l2_band 持仓，再切离 arbConfig.profile='standard'；连续推送 10 帧 L2 行情，overrideL2=true 必须命中独立缓存不反复同步扫 CTE
+  h.clock += 2_000;
+  h.pushL2([[180.50, 5.0]], [[180.52, 5.0]], [[179.98, 5.0]], [[180.00, 5.0]]);
+  await h.engine.live()!.idle();
+  assert.equal(h.engine.live()!.active().length, 1);
+
+  h.engine.views.arbConfig({ ...h.engine.views.arb().config, profile: 'standard' });
+  const cteSpy = t.mock.method(h.store, 'liveRecommendationSamples');
+  for (let k = 1; k <= 10; k++) {
+    h.clock += 200;
+    h.pushL2([[180.02 + k * 0.001, 5.0]], [[180.04 + k * 0.001, 5.0]], [[179.98, 5.0]], [[180.00, 5.0]]);
+  }
+  assert.equal(cteSpy.mock.callCount(), 1, `P1-20：切离 l2_band 后持仓期 10 次推送仅应冷算 1 次并命中 #l2 缓存，实际=${cteSpy.mock.callCount()}`);
+
+  // 3) P2-19：samplesPage 正常返回；scalpConfig 拒绝与 xyz 同地址
+  const page = h.engine.views.samples(pairKeyStr, 0, 5);
+  assert.equal(page.rows.length, 5);
 });

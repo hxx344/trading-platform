@@ -264,7 +264,7 @@ export interface LiveOutcomeCounts {
   unsent?: number;
 }
 export interface LiveView {
-  now: number; settings: LiveSettings; exec: LiveExecSettings; halt: string | null; paused: Record<string, string>;
+  now: number; settings: LiveSettings; exec: LiveExecSettings; halt: string | null; haltSeq?: number; paused: Record<string, string>;
   /** v0.119.0 起：内存中的开仓自动暂停（旧服务没有）。 */
   brakes?: Record<string, { reason: string; until: number }>;
   lastSkip: { at: number; symbol: string; reason: string } | null;

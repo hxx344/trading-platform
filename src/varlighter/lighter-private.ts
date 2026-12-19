@@ -50,6 +50,7 @@ export interface LighterPrivateOptions {
   connect: Connect;
   signer: () => Promise<LighterSigner>;
   now?: () => number;
+  monoNow?: () => number;
   url?: string;
   log?: (line: string) => void;
 }
@@ -95,7 +96,9 @@ export class LighterPrivateStream {
   private connectingAt: number | null = null;
   private subscribeRequestedAt: number | null = null;
   private lastPingAt: number | null = null;
+  private lastMessageMono: number | null = null;
   private subscribedAt: number | null = null;
+  private wsSendDisabledUntilMono: number | null = null;
   private auth: { token: string; at: number } | null = null;
   private authPromise: Promise<string> | null = null;
   private txSeq = 0;
@@ -125,6 +128,12 @@ export class LighterPrivateStream {
     return (this.options.now ?? Date.now)();
   }
 
+  private mono(): number {
+    if (this.options.monoNow) return this.options.monoNow();
+    if (this.options.now && this.options.now !== Date.now) return this.options.now();
+    return performance.now();
+  }
+
   get venue(): LighterPrivateVenue {
     return this.options.venue;
   }
@@ -135,7 +144,14 @@ export class LighterPrivateStream {
 
   canSendTx(): boolean {
     if (!this.isSubscribed() || this.socket?.readyState !== 1) return false;
-    return this.state.wsSendDisabledUntil === null || this.state.wsSendDisabledUntil === undefined || this.now() >= this.state.wsSendDisabledUntil;
+    if (this.wsSendDisabledUntilMono === null) return true;
+    const mono = this.mono();
+    if (mono >= this.wsSendDisabledUntilMono) {
+      this.wsSendDisabledUntilMono = null;
+      this.state.wsSendDisabledUntil = null;
+      return true;
+    }
+    return false;
   }
 
   status(): LighterPrivateStatus {
@@ -151,8 +167,11 @@ export class LighterPrivateStream {
   }
 
   tripWsSendBreaker(durationMs = WS_SEND_BREAKER_MS, reason?: string): void {
-    const until = this.now() + Math.max(1_000, durationMs);
-    this.state.wsSendDisabledUntil = this.state.wsSendDisabledUntil != null ? Math.max(this.state.wsSendDisabledUntil, until) : until;
+    const duration = Math.max(1_000, durationMs);
+    const monoUntil = this.mono() + duration;
+    this.wsSendDisabledUntilMono = this.wsSendDisabledUntilMono !== null ? Math.max(this.wsSendDisabledUntilMono, monoUntil) : monoUntil;
+    const wallUntil = this.now() + duration;
+    this.state.wsSendDisabledUntil = this.state.wsSendDisabledUntil != null ? Math.max(this.state.wsSendDisabledUntil, wallUntil) : wallUntil;
     if (reason) this.state.lastError = this.cleanText(reason);
   }
 
@@ -170,15 +189,17 @@ export class LighterPrivateStream {
       return;
     }
     this.socket = socket;
-    this.connectingAt = this.now();
+    this.connectingAt = this.mono();
     this.state.subscribed = false;
     socket.onopen = () => {
       if (this.socket !== socket || this.closed) return;
-      const time = this.now();
+      const wall = this.now();
+      const mono = this.mono();
       this.state.connected = true;
-      this.state.connectedAt = time;
-      this.state.lastMessageAt = time;
-      this.subscribeRequestedAt = time;
+      this.state.connectedAt = wall;
+      this.state.lastMessageAt = wall;
+      this.lastMessageMono = mono;
+      this.subscribeRequestedAt = mono;
       this.attempt = 0;
       void this.subscribeSocket(socket);
     };
@@ -343,12 +364,15 @@ export class LighterPrivateStream {
   }
 
   private async getToken(forceRefresh = false): Promise<string> {
-    const time = this.now();
-    if (!forceRefresh && this.auth && time - this.auth.at < AUTH_RENEW_MS) return this.auth.token;
+    const mono = this.mono();
+    if (!forceRefresh && this.auth) {
+      const elapsed = mono - this.auth.at;
+      if (elapsed >= 0 && elapsed < AUTH_RENEW_MS) return this.auth.token;
+    }
     if (this.authPromise) return this.authPromise;
     const job = (async () => {
       const token = (await this.options.signer()).createAuthToken(Math.floor(this.now() / 1000) + AUTH_TTL_SEC);
-      if (!this.closed) this.auth = { token, at: this.now() };
+      if (!this.closed) this.auth = { token, at: this.mono() };
       return token;
     })();
     this.authPromise = job;
@@ -361,13 +385,14 @@ export class LighterPrivateStream {
 
   private async subscribeSocket(socket: SocketLike, forceRefresh = false): Promise<void> {
     try {
-      const token = !forceRefresh && this.auth && this.now() - this.auth.at < AUTH_RENEW_MS
+      const authElapsed = this.auth ? this.mono() - this.auth.at : -1;
+      const token = !forceRefresh && this.auth && authElapsed >= 0 && authElapsed < AUTH_RENEW_MS
         ? this.auth.token
         : await this.getToken(forceRefresh);
       if (this.socket !== socket || this.closed || socket.readyState !== 1) return;
-      const nowAt = this.now();
-      this.subscribedAt = nowAt;
-      this.subscribeRequestedAt ??= nowAt;
+      const mono = this.mono();
+      this.subscribedAt = mono;
+      this.subscribeRequestedAt ??= mono;
       socket.send(JSON.stringify({
         type: 'subscribe',
         channel: `account_all_orders/${this.options.accountIndex}`,
@@ -383,6 +408,16 @@ export class LighterPrivateStream {
     }
   }
 
+  private wakeWaitersForFallback(): void {
+    for (const waiter of [...this.waiters.values()]) {
+      waiter.settled = true;
+      const wake = waiter.wake;
+      waiter.wake = null;
+      wake?.();
+    }
+    this.waiters.clear();
+  }
+
   private send(payload: unknown): void {
     if (this.socket?.readyState !== 1) return;
     try {
@@ -394,31 +429,48 @@ export class LighterPrivateStream {
 
   private tick(): void {
     if (this.closed) return;
-    const time = this.now();
-    if (this.state.connected && this.state.lastMessageAt !== null && time - this.state.lastMessageAt > SILENCE_MS) {
-      this.drop('长时间没有消息');
-      return;
+    const mono = this.mono();
+    if (this.state.connected && this.lastMessageMono !== null) {
+      if (mono < this.lastMessageMono) this.lastMessageMono = mono;
+      else if (mono - this.lastMessageMono > SILENCE_MS) {
+        this.drop('长时间没有消息');
+        return;
+      }
     }
-    if (!this.state.connected && this.socket && this.connectingAt !== null && time - this.connectingAt > CONNECT_TIMEOUT_MS) {
-      this.drop('连接超时');
-      return;
+    if (!this.state.connected && this.socket && this.connectingAt !== null) {
+      if (mono < this.connectingAt) this.connectingAt = mono;
+      else if (mono - this.connectingAt > CONNECT_TIMEOUT_MS) {
+        this.drop('连接超时');
+        return;
+      }
     }
-    if (this.state.connected && !this.state.subscribed && this.subscribeRequestedAt !== null && time - this.subscribeRequestedAt > SUBSCRIBE_TIMEOUT_MS) {
-      this.drop('私有流订阅超时，准备重连');
-      return;
+    if (this.state.connected && !this.state.subscribed && this.subscribeRequestedAt !== null) {
+      if (mono < this.subscribeRequestedAt) this.subscribeRequestedAt = mono;
+      else if (mono - this.subscribeRequestedAt > SUBSCRIBE_TIMEOUT_MS) {
+        this.drop('私有流订阅超时，准备重连');
+        return;
+      }
     }
-    if (this.state.connected && time - (this.lastPingAt ?? 0) >= PING_MS) {
-      this.lastPingAt = time;
-      this.send({ type: 'ping' });
+    if (this.state.connected) {
+      if (this.lastPingAt !== null && mono < this.lastPingAt) this.lastPingAt = mono;
+      if (this.lastPingAt === null || mono - this.lastPingAt >= PING_MS) {
+        this.lastPingAt = mono;
+        this.send({ type: 'ping' });
+      }
     }
-    if (this.state.connected && this.state.subscribed && this.subscribedAt !== null && time - this.subscribedAt >= AUTH_RENEW_MS) {
-      this.state.subscribed = false;
-      this.subscribedAt = time;
-      this.subscribeRequestedAt = time;
-      const socket = this.socket;
-      if (socket) {
-        this.send({ type: 'unsubscribe', channel: `account_all_orders/${this.options.accountIndex}` });
-        if (this.socket === socket) void this.subscribeSocket(socket, true);
+    if (this.state.connected && this.state.subscribed && this.subscribedAt !== null) {
+      const subElapsed = mono - this.subscribedAt;
+      if (subElapsed < 0 || subElapsed >= AUTH_RENEW_MS) {
+        this.state.subscribed = false;
+        this.subscribedAt = mono;
+        this.subscribeRequestedAt = mono;
+        // 50m 鉴权续订切换订阅窗口时立即唤醒在途 waiter 回退 REST，避免无谓等待超时。
+        this.wakeWaitersForFallback();
+        const socket = this.socket;
+        if (socket) {
+          this.send({ type: 'unsubscribe', channel: `account_all_orders/${this.options.accountIndex}` });
+          if (this.socket === socket) void this.subscribeSocket(socket, true);
+        }
       }
     }
   }
@@ -426,7 +478,9 @@ export class LighterPrivateStream {
   private receive(data: unknown): void {
     if (typeof data !== 'string') return;
     const time = this.now();
+    const mono = this.mono();
     this.state.lastMessageAt = time;
+    this.lastMessageMono = mono;
     const parsed = JSON.parse(data) as unknown;
     if (!isRecord(parsed)) return;
     const type = parsed.type;
@@ -494,26 +548,51 @@ export class LighterPrivateStream {
       if (channel !== `account_all_orders:${this.options.accountIndex}` && channel !== `account_all_orders/${this.options.accountIndex}`) return;
       if (type === 'subscribed/account_all_orders') {
         this.state.subscribed = true;
-        this.subscribedAt = time;
+        this.subscribedAt = mono;
         this.subscribeRequestedAt = null;
         this.state.lastError = null;
       }
       const rawOrders = parsed.orders;
       const groups = Array.isArray(rawOrders) ? [['', rawOrders]] : isRecord(rawOrders) ? Object.entries(rawOrders) : [];
+      // 先整帧按 client_order_index 聚合计数（含非终态与身份不符行），同帧重号一律不采信 WS、唤醒 waiter 回退 REST 触发 conflict 保护（L093/L212/§93）。
+      const counts = new Map<number, number>();
+      for (const [, group] of groups) {
+        if (!Array.isArray(group)) continue;
+        for (const row of group) {
+          if (!isRecord(row)) continue;
+          const clientId = numberOf(row.client_order_index);
+          if (clientId === null || !Number.isSafeInteger(clientId) || clientId <= 0) continue;
+          counts.set(clientId, (counts.get(clientId) ?? 0) + 1);
+        }
+      }
+      for (const [clientId, count] of counts) {
+        if (count <= 1) continue;
+        this.recent.delete(clientId);
+        const waiter = this.waiters.get(clientId);
+        if (waiter) {
+          waiter.event = null;
+          waiter.settled = true;
+          this.waiters.delete(clientId);
+          const wake = waiter.wake;
+          waiter.wake = null;
+          wake?.();
+        }
+      }
       for (const [key, group] of groups) {
         if (!Array.isArray(group)) continue;
         for (const row of group) {
           if (!isRecord(row) || !lighterFinal(row.status)) continue;
+          const clientId = numberOf(row.client_order_index);
+          if (clientId === null || !Number.isSafeInteger(clientId) || clientId <= 0) continue;
+          if ((counts.get(clientId) ?? 0) > 1) continue;
           const groupMarket = numberOf(key), rowMarket = numberOf(row.market_index);
           if (groupMarket !== null && rowMarket !== null && rowMarket !== groupMarket) continue;
           const ownerAccountIndex = numberOf(row.owner_account_index);
           if (row.owner_account_index !== undefined && ownerAccountIndex !== this.options.accountIndex) continue;
           const isAsk = typeof row.is_ask === 'boolean' ? row.is_ask : null;
           const initialBaseAmount = numberOf(row.initial_base_amount);
-          const clientId = numberOf(row.client_order_index);
           const filled = numberOf(row.filled_base_amount);
           const quote = numberOf(row.filled_quote_amount);
-          if (clientId === null || !Number.isSafeInteger(clientId) || clientId <= 0) continue;
           if (filled === null || filled < 0) continue;
           const event: PrivateOrderEvent = {
             clientId,
@@ -575,6 +654,8 @@ export class LighterPrivateStream {
     this.state.subscribed = false;
     this.connectingAt = null;
     this.subscribeRequestedAt = null;
+    this.lastPingAt = null;
+    this.lastMessageMono = null;
     this.subscribedAt = null;
     if (reason) {
       this.state.lastError = this.cleanText(reason);

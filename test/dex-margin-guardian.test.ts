@@ -634,7 +634,7 @@ test('Margin Guardian P0-2：未首轮评估、快照超龄（interval>180s）�
   const closedCalls: string[] = [];
   let hangEntropy = false;
 
-  const cfgLongInterval = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65, guardianIntervalSec: 300 });
+  const cfgLongInterval = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65, guardianIntervalSec: 150 });
   const guardian = createMarginGuardian({
     now: () => clock,
     maxAgeMs: 180_000,
@@ -765,4 +765,139 @@ test('Margin Guardian P1-6：HL unified <-> separate 切换模式协同迁移触
   assert.equal(guardian.blockReason(cfg, 'entropy'), null);
   assert.equal(guardian.blockReason(cfg, 'xyz'), null);
   assert.deepEqual(persistedKeys, []);
+});
+
+test('R3 P1-13 & P1-14 & P2-12：单所挂起不拖死健康高危所、HL 切分账旧错缓存不卡死 modeConflict、剩余名义选片与旧 300s 配置兼容收敛', async t => {
+  // 1) P1-14：HL 同址从 unifiedAccount 切回 default，xyz 持续失败留旧 unifiedAccount 缓存，entropy 90% 照常触发减仓不卡 modeConflict
+  {
+    let clock = T0;
+    const closed: string[] = [];
+    const entRead = {
+      at: clock,
+      error: null as string | null,
+      snapshot: { collateral: 1000, available: 100, equity: 1000, marginUsed: 900, accountMode: 'default', positions: [] },
+    };
+    const xyzRead = {
+      at: clock - 30_000,
+      error: 'HTTP 503' as string | null,
+      snapshot: { collateral: 1000, available: 500, equity: 1000, marginUsed: 500, accountMode: 'unifiedAccount', positions: [] },
+    };
+    const cfg = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65, guardianIntervalSec: 30 });
+    const guardian = createMarginGuardian({
+      now: () => clock,
+      maxAgeMs: 180_000,
+      activeVenues: () => ['entropy', 'xyz'],
+      accounts: () => ({ entropy: { address: MAIN_ADDR }, xyz: { address: MAIN_ADDR } }),
+      readAccount: v => v === 'entropy' ? entRead : xyzRead,
+      refreshAccounts: async () => { entRead.at = clock; },
+      openPositions: () => [makePos('ent-high', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 500, T0)],
+      requestClosePosition: id => { closed.push(id); return true; },
+    });
+    const view = await guardian.runCycle(cfg, new AbortController().signal);
+    assert.equal(view.activeVenues.find(v => v.venue === 'entropy')?.status, 'triggered', 'P1-14：失败的 xyz 旧 unifiedAccount 缓存不得将健康分账 entropy 拖入 modeConflict');
+    assert.deepEqual(closed, ['ent-high'], 'entropy 90% 必须照常触发自动减仓');
+  }
+
+  // 2) P2-12：pickGuardianUnwindClip 按剩余名义而非开仓名义选片；guardianIntervalSec > 150 拒绝
+  {
+    assert.throws(() => readArbConfig({ guardianIntervalSec: 180 }), /guardianIntervalSec/);
+    assert.equal(readArbConfig({ guardianIntervalSec: 150 }).guardianIntervalSec, 150);
+    const bigOrigSmallRem = makePos('p-partial', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 1000, T0);
+    bigOrigSmallRem.a.qty = 10; bigOrigSmallRem.a.entryQuote = 1000; bigOrigSmallRem.a.exitQty = 9; // 仅剩 $100
+    bigOrigSmallRem.b.qty = 10; bigOrigSmallRem.b.entryQuote = 1000; bigOrigSmallRem.b.exitQty = 9;
+    const medFull = makePos('p-full', 'lighter:AAPL|entropy:AAPL', 'lighter', 'entropy', 400, T0 + 1000);
+    medFull.a.qty = 4; medFull.a.entryQuote = 400; medFull.a.exitQty = 0; // 剩余 $400
+    medFull.b.qty = 4; medFull.b.entryQuote = 400; medFull.b.exitQty = 0;
+    const picked = pickGuardianUnwindClip([bigOrigSmallRem, medFull], ['entropy']);
+    assert.equal(picked?.id, 'p-full', 'P2-12：应优先减剩余名义 $400 的切片，而非开仓名义 $1000 但已平剩 $100 的切片');
+  }
+
+  // 3) P1-13 & v0.330.0 兼容：引擎端到端 — 旧库 guardianIntervalSec=300 收敛至 150；后台账户轮询挂起 Lighter 时 Guardian 同轮立刻刷新健康 HL 85% 减仓且不写错 HL entry.error
+  {
+    const dir = makeTempDir('dex-p1-13-');
+    const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+    const keys = createLiveKeysStore(dir);
+    keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+    keys.set('lighter', { accountIndex: 1001, apiKeyIndex: 5, privateKey: 'ab'.repeat(40) });
+    let clock = T0;
+    // 写入 v0.330.0 遗留 guardianIntervalSec=300
+    store.setState(ARB_CONFIG_KEY, { ...DEFAULT_ARB_CONFIG, enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65, guardianIntervalSec: 300 }, clock);
+    store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: ['lighter:NVDA|entropy:NVDA'] }, clock);
+    const openPos = makePos('hl-pos-1', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 500, clock - 5_000);
+    openPos.a.accountHash = accountHashOf('lighter', keys.read().keys)!;
+    openPos.b.accountHash = accountHashOf('entropy', keys.read().keys)!;
+    store.saveLive(openPos);
+
+    let releaseLighter!: () => void;
+    let lighterEntered!: () => void;
+    const lighterEnteredP = new Promise<void>(resolve => { lighterEntered = resolve; });
+    const lighterGate = new Promise<void>(resolve => { releaseLighter = resolve; });
+    let lighterCalls = 0;
+    let hlUsagePct = 85;
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes('/api/v1/account')) {
+        lighterCalls++;
+        if (lighterCalls === 1) {
+          lighterEntered();
+          // 模拟后台 60s 轮询挂起 Lighter，直到信号中止或手动释放
+          await Promise.race([
+            lighterGate,
+            new Promise<void>(resolve => { init?.signal?.addEventListener('abort', () => resolve(), { once: true }); }),
+          ]);
+          if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
+        }
+        return Response.json({ code: 200, accounts: [{ account_index: 1001, collateral: '1000', available_balance: '500', total_asset_value: '1000', assets: [], positions: [] }] });
+      }
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { type?: string } : {};
+      if (body.type === 'userAbstraction') return Response.json('unifiedAccount');
+      if (body.type === 'spotClearinghouseState') {
+        const hold = String(hlUsagePct * 10);
+        return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '1000', hold }] });
+      }
+      if (body.type === 'clearinghouseState') {
+        return Response.json({ marginSummary: { accountValue: '1000', totalMarginUsed: String(hlUsagePct * 10) }, withdrawable: String(1000 - hlUsagePct * 10), assetPositions: [] });
+      }
+      return agentResponse(body.type, MAIN_ADDR, addressOf(AGENT_PK)) ?? Response.json({});
+    }) as typeof fetch;
+
+    const engine = createVarLighterEngine({
+      store,
+      fetchImpl,
+      now: () => clock,
+      liveKeys: keys,
+      signerProblem: () => null,
+      connect: () => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} } as SocketLike),
+      traders: () => ({
+        async place(o) { return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok' }; },
+        async resolve() { return { kind: 'absent', reason: 'none' }; },
+      }),
+    });
+    t.after(() => { engine.close(); removeTempDir(dir); });
+
+    // 确认 v0.330.0 guardianIntervalSec=300 兼容加载并收敛至 150
+    assert.equal(engine.views.arb().config.guardianIntervalSec, 150, 'v0.330.0 guardianIntervalSec=300 应兼容加载并收敛到 150');
+
+    // 启动后台账户轮询：Lighter 挂起，HL 立刻完成
+    const bgAc = new AbortController();
+    const bgPoll = engine.refreshAccounts(() => bgAc.signal);
+    await lighterEnteredP;
+
+    // 1s 后触发 Guardian：虽 Lighter 仍挂起在旧轮询中，健康 HL 须按场所单飞立即刷新、在同轮触发 85% 减仓且不留错
+    clock += 1_000;
+    const guardP = engine.guardianTick();
+    // 稍后释放后台 Lighter 挂起（模拟旧轮询最终结束）
+    await new Promise(resolve => setTimeout(resolve, 25));
+    bgAc.abort();
+    releaseLighter();
+    const gView = await guardP;
+    await bgPoll;
+
+    const entStatus = gView.activeVenues.find(v => v.venue === 'entropy');
+    assert.equal(entStatus?.status, 'triggered', 'P1-13：Lighter 挂起期间健康高危 HL 85% 必须在同轮触发');
+    const entAcct = engine.views.accounts().venues.find(v => v.venue === 'entropy');
+    assert.equal(entAcct?.error, null, 'P1-13：健康 HL 的 entry.error 不得被他所挂起污染');
+    const posAfter = engine.live()!.active().find(p => p.id === 'hl-pos-1');
+    assert.ok(!posAfter || posAfter.state === 'closing', 'HL 85% 已在同轮下发 margin_guardian 减仓信号');
+  }
 });

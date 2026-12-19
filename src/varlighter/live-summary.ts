@@ -16,7 +16,7 @@ const dayName = (day: number) => new Date(day * DAY_MS).toISOString().slice(0, 1
  * 其余没成交的是发单前就放弃的（意图过期、发单前的报价或实时价差复核没过、凭据不在）。store.liveSummaryRows 的 SQL 与页面的 firstLegSent 同口径。
  */
 export const firstLegSent = (position: Pick<LivePosition, 'a' | 'b' | 'orders' | 'note'>): boolean =>
-  position.a.qty > 0 || position.b.qty > 0 || position.orders?.some(order => order.role === 'openA') === true || (position.note ?? '').includes(FIRST_LEG_MISSED_NOTE);
+  position.a.qty > 0 || position.b.qty > 0 || position.orders?.some(order => order.role === 'openA' && !order.notSent) === true || (position.note ?? '').includes(FIRST_LEG_MISSED_NOTE);
 
 /** 一笔已结束的持仓对应的汇总行；口径与 store.liveSummaryRows 的分组相同（有成交按任一条腿开仓量大于 0：先发 B 腿、A 腿没对冲上的单腿也算，日期按结束时刻的 UTC 日）。 */
 export function summaryRowOf(position: LivePosition): LiveSummaryRow | null {

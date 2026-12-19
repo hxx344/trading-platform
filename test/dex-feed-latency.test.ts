@@ -3,7 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BINANCE_FAPI_TIME, SCALP_LEAD_CLOCK_PROBE_MS, SCALP_LEAD_LAG_WINDOW_MS, createBinanceScalpFeed } from '../src/varlighter/binance-scalp-feed.ts';
 import { EntropyExecStream } from '../src/varlighter/entropy-exec.ts';
-import type { SocketLike } from '../src/varlighter/feeds.ts';
+import {
+  HyperliquidHub, HyperliquidStream, LighterStream, type SocketLike,
+} from '../src/varlighter/feeds.ts';
+import { BaselineTracker, regimeStats } from '../src/varlighter/stats.ts';
 import { createLatencyWindow } from '../src/varlighter/latency-window.ts';
 import type { MarketSpec } from '../src/varlighter/model.ts';
 
@@ -237,6 +240,7 @@ test('Entropy 下单连接：ping 到 pong 的往返进统计，没有在途 pin
     assert.equal(stream.status().pingRttMs?.n, 0, '没有在途 ping');
 
     clock += 15_000;
+    mono += 15_000;
     tick();
     assert.deepEqual(socket.sent.at(-1), { method: 'ping' });
     mono += 42.46;
@@ -245,6 +249,7 @@ test('Entropy 下单连接：ping 到 pong 的往返进统计，没有在途 pin
     assert.deepEqual([stream.status().pingRttMs, stream.status().lastPingRttMs], [{ n: 1, min: 42.5, p50: 42.5, p90: 42.5, max: 42.5 }, 42.5]);
 
     clock += 15_000;
+    mono += 15_000;
     tick();
     mono += 80;
     socket.push({ channel: 'pong' });
@@ -252,6 +257,7 @@ test('Entropy 下单连接：ping 到 pong 的往返进统计，没有在途 pin
 
     // 发出 ping 后断线：这次往返作废。
     clock += 15_000;
+    mono += 15_000;
     tick();
     socket.onclose?.({});
     assert.equal(stream.status().connected, false);
@@ -265,5 +271,166 @@ test('Entropy 下单连接：ping 到 pong 的往返进统计，没有在途 pin
     assert.deepEqual([stream.status().connected, stream.status().pingRttMs?.n, stream.status().lastPingRttMs], [true, 2, 80]);
   } finally {
     stream.close();
+  }
+});
+
+test('R3 P1-23..P1-28 & P2-20 & P2-22：TCP 半关闭发包异常收口、Lighter 丢首包 15s 重连、同价 l2Book 保留 lag、未归属/初帧 bbo 不污染、错误帧不保活、墙钟回拨 300s 免疫与 NaN/null 防护', () => {
+  // 1) P1-23 & P1-24 & P1-27 & P1-28 & P2-22：LighterStream
+  {
+    let wall = Date.parse('2026-12-04T12:00:00Z');
+    let mono = 10_000;
+    let throwOnSend = false;
+    class ThrowSocket extends FakeSocket {
+      override send(data: string) {
+        if (throwOnSend) throw new Error('write after end (TCP FIN)');
+        super.send(data);
+      }
+    }
+    const sockets: ThrowSocket[] = [];
+    const ls = new LighterStream({
+      venue: 'lighter',
+      connect: () => { const s = new ThrowSocket(); sockets.push(s); return s; },
+      now: () => wall,
+      monoNow: () => mono,
+    });
+    const tick = () => (ls as unknown as { tick(): void }).tick();
+    try {
+      ls.start();
+      const s1 = sockets[0]!;
+      s1.open();
+      // P1-27：畸形 JSON 与 error 帧绝不刷新 lastMessageAt 或重置 attempt
+      const openMsgAt = ls.status(wall).lastMessageAt;
+      wall += 5_000; mono += 5_000;
+      s1.onmessage?.({ data: '{bad-json' });
+      s1.push({ type: 'error', error: { message: 'rate limit' } });
+      assert.equal(ls.status(wall).lastMessageAt, openMsgAt, 'P1-27：畸形帧/error 帧不得刷新 lastMessageAt');
+
+      // P1-24：持续只收 pong 但 15s 未收到 subscribed/market_stats -> 主动断开重连
+      mono += 5_000; wall += 5_000;
+      s1.push({ type: 'pong' });
+      tick();
+      assert.equal(s1.readyState, 1);
+      mono += 6_000; wall += 6_000;
+      tick();
+      assert.equal(s1.readyState, 3, 'P1-24：Lighter 建连 15s 未收到首帧 market_stats 即使有 pong 也必须主动断开');
+
+      // 重连后收到首帧 market_stats
+      ls.start();
+      const s2 = sockets[1]!;
+      s2.open();
+      s2.push({ type: 'subscribed/market_stats', channel: 'market_stats:all', market_stats: { 1: { market_id: 1, best_bid_price: '100', best_ask_price: '100.1' } } });
+      assert.equal(ls.topAt(1, wall)?.bid, 100);
+
+      // P2-22：mergeTop 显式收到 null/"" 清空该侧报价而非留旧价
+      mono += 500; wall += 500;
+      s2.push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 1: { market_id: 1, best_bid_price: null, best_ask_price: '100.1' } } });
+      assert.equal(ls.topAt(1, wall), null, 'P2-22：best_bid_price:null 必须撤销旧一档，不可保留旧买一');
+
+      // 恢复有效一档后测试 P1-28（墙钟回拨 300s 不误断流）和 P1-23（send() 同步抛错安全 drop）
+      mono += 500; wall += 500;
+      s2.push({ type: 'update/market_stats', channel: 'market_stats:all', market_stats: { 1: { market_id: 1, best_bid_price: '100', best_ask_price: '100.1' } } });
+      wall -= 300_000;
+      mono += 12_000;
+      assert.doesNotThrow(() => tick(), 'P1-28：墙钟回拨 300s tick 不应异常');
+      assert.equal(s2.readyState, 1, 'P1-28：墙钟回拨 300s 仍按单调时钟正常保活发 ping');
+
+      // P1-23：TCP 半关闭瞬间 send() 同步抛错 -> 安全 drop() 零未捕获异常
+      throwOnSend = true;
+      mono += 12_000;
+      assert.doesNotThrow(() => tick(), 'P1-23：send() 同步抛错必须被安全捕获并 drop，不得击溃进程');
+      assert.equal(s2.readyState, 3);
+    } finally {
+      ls.close();
+    }
+  }
+
+  // 2) P1-23 & P1-25 & P1-26 & P1-27 & P1-28：HyperliquidHub + HyperliquidStream
+  {
+    let wall = Date.parse('2026-12-04T12:00:00Z');
+    let mono = 20_000;
+    let throwOnSend = false;
+    class HubThrowSocket extends FakeSocket {
+      override send(data: string) {
+        if (throwOnSend) throw new Error('TCP half-close write error');
+        super.send(data);
+      }
+    }
+    const sockets: HubThrowSocket[] = [];
+    const hub = new HyperliquidHub({
+      connect: () => { const s = new HubThrowSocket(); sockets.push(s); return s; },
+      now: () => wall,
+      monoNow: () => mono,
+    });
+    const stream = new HyperliquidStream({ venue: 'entropy', hub, connect: () => { throw new Error('use hub'); }, now: () => wall, monoNow: () => mono, fastDepth: true });
+    try {
+      stream.setMarkets(new Map([[1, 'io:NVDA']]));
+      stream.setDepthMarkets(new Map([[1, 'io:NVDA']]));
+      stream.start();
+      const s1 = sockets[0]!;
+      s1.open();
+
+      // P1-27：error 帧不刷新 lastMessageAt
+      const hlOpenMsgAt = stream.status(wall).lastMessageAt;
+      wall += 1_000; mono += 1_000;
+      s1.push({ channel: 'error', data: 'bad request' });
+      assert.equal(stream.status(wall).lastMessageAt, hlOpenMsgAt, 'P1-27：HL error 帧不得刷新 lastMessageAt');
+
+      // P1-26：未归属币种残帧与订阅首 5s 内的缓存初帧 bbo 均不污染 recentSourceLagMs
+      s1.push({ channel: 'bbo', data: { coin: 'io:UNOWNED', time: wall - 50_000, bbo: [{ px: '10', sz: '1' }, { px: '10.1', sz: '1' }] } });
+      assert.equal(stream.recentSourceLagMs(wall), null, 'P1-26：未归属币种残帧不得写入共享延迟样本');
+      s1.push({ channel: 'bbo', data: { coin: 'io:NVDA', time: wall - 50_000, bbo: [{ px: '100', sz: '1' }, { px: '100.1', sz: '1' }] } });
+      assert.equal(stream.recentSourceLagMs(wall), null, 'P1-26：订阅初帧缓存 bbo 不得污染共享延迟门禁');
+
+      // P1-25：同价 l2Book 在 10s 内复用 top.at 时，topDeliveryLagMs(1, top.at) 仍能对齐命中
+      mono += 1_000; wall += 1_000;
+      s1.push({ channel: 'l2Book', data: { coin: 'io:NVDA', time: wall - 25, levels: [[{ px: '100', sz: '2' }], [{ px: '100.1', sz: '2' }]] } });
+      const top1 = stream.topAt(1, wall)!;
+      assert.ok(top1);
+      mono += 4_000; wall += 4_000;
+      s1.push({ channel: 'l2Book', data: { coin: 'io:NVDA', time: wall - 30, levels: [[{ px: '100', sz: '4' }], [{ px: '100.1', sz: '4' }]] } });
+      const top2 = stream.topAt(1, wall)!;
+      assert.equal(top2.at, top1.at, '同价 l2Book 10s 内保留原 top.at');
+      assert.notEqual(stream.topDeliveryLagMs(1, top2.at), null, 'P1-25：同价 l2Book 后 topDeliveryLagMs(id, top.at) 不得返回 null');
+
+      // P1-28：墙钟回拨 300s 不误断流
+      wall -= 300_000;
+      mono += 5_000;
+      hub.tickTransport(wall);
+      assert.equal(s1.readyState, 1, 'P1-28：墙钟回拨 300s 共享 Hub 保持连接健康');
+
+      // P1-23：sendRaw() 遇 socket.send() 同步抛错安全 dropAll 不崩进程
+      throwOnSend = true;
+      assert.doesNotThrow(() => hub.sendRaw({ method: 'ping' }), 'P1-23：Hub sendRaw() 抛错须安全捕获并 dropAll');
+      assert.equal(s1.readyState, 3);
+    } finally {
+      stream.close();
+      hub.close();
+    }
+  }
+
+  // 3) P1-28 & P2-20：BaselineTracker 墙钟回拨恢复 + computeRegimeStats 非有限 midBasis 不污染 NaN
+  {
+    const tracker = new BaselineTracker('equity', 24 * 3_600_000, 1, 60_000);
+    const t0 = Date.parse('2026-12-04T15:00:00Z');
+    const mkSample = (t: number, aMid: number, bMid: number) => ({
+      symbol: 'xyz:NVDA|entropy:NVDA', t, receivedAt: t, regime: 'rth' as const, ratio: 1,
+      aAt: t, aMark: aMid, aIndex: null, aFunding: 0, aBid0: aMid - 0.01, aAsk0: aMid + 0.01, aBid1k: aMid - 0.01, aAsk1k: aMid + 0.01, aBid100k: null, aAsk100k: null,
+      bAt: t, bMark: bMid, bIndex: null, bFunding: 0, bBid0: bMid - 0.01, bAsk0: bMid + 0.01, bBid1k: bMid - 0.01, bAsk1k: bMid + 0.01, bBid100k: null, bAsk100k: null,
+    });
+    tracker.push(mkSample(t0, 100.1, 100));
+    // 墙钟回拨 -300s 后新样本仍能被接纳而不被永久静默丢弃
+    tracker.push(mkSample(t0 - 300_000, 100.2, 100));
+    assert.ok(tracker.valueForL2(t0 - 299_000) !== null, 'P1-28：墙钟回拨后 BaselineTracker 必须继续接纳新样本');
+
+    // P2-20：样本中混入 0/NaN 异常价差时 computeRegimeStats 不得产出 NaN halfLifeMin
+    const rows = [
+      mkSample(t0, 100.1, 100),
+      mkSample(t0 + 60_000, Number.NaN, 100),
+      mkSample(t0 + 120_000, 100.2, 100),
+      mkSample(t0 + 180_000, 100.05, 100),
+      mkSample(t0 + 240_000, 100.15, 100),
+    ];
+    const stats = regimeStats('rth', rows, 10, '1k');
+    assert.ok(stats.halfLifeMin === null || Number.isFinite(stats.halfLifeMin), 'P2-20：非有限 midBasis 不得把 halfLifeMin 污染为 NaN');
   }
 });

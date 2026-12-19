@@ -106,7 +106,8 @@ export const ARB_CONFIG_RANGES = {
   refreshSec: [60, 1_800],
   guardianTriggerPct: [40, 95],
   guardianRecoverPct: [20, 90],
-  guardianIntervalSec: [10, 300],
+  // 严格小于 ACCOUNT_STALE_MS (180s)，避免巡检周期超过快照有效期产生周期性假 stale 窗口（L049）。
+  guardianIntervalSec: [10, 150],
   l2TakeFraction: [0.1, 1.0],
   l2MinOrderUsd: [10, 500],
   l2InvFloorFrac: [0, 0.9],
@@ -674,8 +675,8 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   }
   if (config.requireGrowthMode) {
     for (const leg of [pair.a, pair.b]) {
-      if (isHyperliquidVenue(leg.venue) && leg.market.growthMode === 'disabled') {
-        return failSnapshot(input, regime, false, stats?.samples ?? 0, `${VENUE_NAMES[leg.venue]} ${leg.symbol} 为非 growthMode 合约（10× 手续费），已自动拦截`);
+      if (isHyperliquidVenue(leg.venue) && leg.market.growthMode !== 'enabled') {
+        return failSnapshot(input, regime, false, stats?.samples ?? 0, `${VENUE_NAMES[leg.venue]} ${leg.symbol} 为非 growthMode 合约或费率状态未知（10× 手续费风险），已自动拦截`);
       }
     }
   }

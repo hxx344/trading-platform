@@ -35,6 +35,7 @@ export type OrderOutcome =
       kind: 'done'; filledQty: number; /** 成交均价；交易所没给时为 null（上层按限价估）。 */ avgPrice: number | null; note: string;
       /** IOC 到达时没有可成交的对手价（正常的没对上，不是拒单）。只有交易所的同步应答明确这样说时才为 true；拒单、没有受理与查单得到的零成交都不带。 */ iocMiss?: boolean;
       /** 交易所同步明确拒绝或没有受理。查单确认的零成交、正常 IOC 未撮合和本地未发出都不带。 */ rejected?: true;
+      /** 本地发单前即被拦截或准备失败，请求未离开本进程。 */ notSent?: true;
       ackAt?: number; confirmAt?: number; confirmSource?: OrderConfirmSource;
       prepMs?: number; httpMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport;
     }
@@ -147,9 +148,9 @@ const elapsedMs = (start: number, end: number) => Math.max(0, Math.round(end - s
 
 function notSent(error: unknown, started: number, monoNow?: () => number): OrderOutcome {
   const note = `没有发出：${reasonOf(error)}`;
-  if (!monoNow) return done(0, null, note);
+  if (!monoNow) return { ...done(0, null, note), notSent: true };
   const totalMs = elapsedMs(started, monoNow());
-  return done(0, null, note, { prepMs: totalMs, totalMs });
+  return { ...done(0, null, note, { prepMs: totalMs, totalMs }), notSent: true };
 }
 
 // ---- Entropy（Hyperliquid HIP-3 io 盘） ----
@@ -255,11 +256,28 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     | { kind: 'wsError'; message: string; sendAt: number; ackAt: number; timings?: ActionTimings; submitTransport: 'ws' }
     | { kind: 'transportError'; reason: string; sendAt?: number; prepMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport };
   const rejected = (note: string, meta: OutcomeMeta): OrderOutcome => ({ ...done(0, null, note, meta), rejected: true });
+  const isHttpOk = (httpStatus: number | null) => httpStatus === null || httpStatus === 200;
+  const isHttpClientReject = (httpStatus: number | null) => httpStatus === null || httpStatus === 200 || httpStatus === 400 || httpStatus === 422 || httpStatus === 429;
+  const hasOrderLiveTrace = (body: unknown): boolean => {
+    if (!isRecord(body)) return false;
+    if (body.status === 'ok') return true;
+    const response = isRecord(body.response) ? body.response : null;
+    const data = response && isRecord(response.data) ? response.data : null;
+    const statuses = data && Array.isArray(data.statuses) ? data.statuses as unknown[] : null;
+    if (!statuses) return false;
+    return statuses.some(item => item === 'success' || (isRecord(item) && (item.filled !== undefined || item.resting !== undefined)));
+  };
   function parseStatusItem(item: unknown, meta: OutcomeMeta): OrderOutcome | null {
     if (!isRecord(item)) return null;
-    if (typeof item.error === 'string') {
-      const note = `未成交：${scrub(item.error)}`;
-      return IOC_MISS_TEXT.test(item.error) ? { ...done(0, null, note, meta), iocMiss: true } : rejected(note, meta);
+    const hasError = typeof item.error === 'string';
+    const hasFilled = item.filled !== undefined;
+    const hasResting = item.resting !== undefined;
+    // 矛盾状态项（error 与 filled/resting 并存，或 filled 与 resting 并存）一律按 unknown 交上层核对（L039/L212）。
+    if ((hasError && (hasFilled || hasResting)) || (hasFilled && hasResting)) return null;
+    if (hasError) {
+      const errorText = item.error as string;
+      const note = `未成交：${scrub(errorText)}`;
+      return IOC_MISS_TEXT.test(errorText) ? { ...done(0, null, note, meta), iocMiss: true } : rejected(note, meta);
     }
     if (isRecord(item.filled)) {
       const size = numberOf(item.filled.totalSz), price = numberOf(item.filled.avgPx);
@@ -268,14 +286,18 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     // IOC 单不会挂着；真出现了按结果未知处理，由上层去查。
     return null;
   }
-  function parseBatchStatuses(body: unknown, count: number, ackAt: number, timings: ActionTimings | undefined, submitTransport: OrderSubmitTransport | undefined, unknownReason: string, unknownMeta: UnknownMeta | undefined): OrderOutcome[] | null {
+  function parseBatchStatuses(body: unknown, httpStatus: number | null, count: number, ackAt: number, timings: ActionTimings | undefined, submitTransport: OrderSubmitTransport | undefined, unknownReason: string, unknownMeta: UnknownMeta | undefined): OrderOutcome[] | null {
     if (!isRecord(body)) return null;
     const meta: OutcomeMeta = { ackAt, confirmAt: ackAt, confirmSource: 'sync', ...(timings ?? {}), ...(submitTransport ? { submitTransport } : {}) };
     if (body.status === 'err') {
+      // 仅允许 WS 或 HTTP 200/400/422/429 的确定拒单；408/499/5xx 等中间层或服务端异常一律 unknown（L039/L212）。
+      if (!isHttpClientReject(httpStatus)) return null;
       const note = `交易所拒绝：${scrub(typeof body.response === 'string' ? body.response : '未说明原因')}`;
       return Array.from({ length: count }, () => rejected(note, meta));
     }
+    if (!isHttpOk(httpStatus)) return null;
     const response = isRecord(body.response) ? body.response : null, data = response && isRecord(response.data) ? response.data : null;
+    if (response && response.type !== undefined && response.type !== 'order') return null;
     const statuses = body.status === 'ok' && data && Array.isArray(data.statuses) ? data.statuses as unknown[] : null;
     if (!statuses || statuses.length !== count) return null;
     const parsed = statuses.map(item => parseStatusItem(item, meta));
@@ -287,6 +309,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     buildAction: (dexMap: Map<string, number>) => Parameters<typeof signL1Action>[0],
     signalFor: () => AbortSignal,
     extraBeforeSend?: () => void,
+    options?: { skipAgentVerify?: boolean },
   ): Promise<L1SendResult> {
     const t0 = monoNow ? monoNow() : 0;
     const includeTransport = Boolean(monoNow || execStream);
@@ -300,7 +323,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
         const cached = dexIndices.get(target);
         dexMap.set(target, cached !== undefined ? cached : await indexOfDex(target, signalFor()));
       }
-      requireAgent = await verifyAgent(key, signalFor());
+      requireAgent = options?.skipAgentVerify ? () => {} : await verifyAgent(key, signalFor());
       const action = buildAction(dexMap);
       const nonce = nextNonce ? nextNonce() : (lastNonce = Math.max(lastNonce + 1, now()));
       // 子账户：签名里的金库标记与请求体的 vaultAddress 都是子账户地址，签名者仍是主账户授权的 API 钱包。
@@ -420,7 +443,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     if (sent.kind === 'notSent') {
       const note = `没有发出：${reasonOf(sent.error)}`;
       const meta = sent.totalMs !== undefined ? { prepMs: sent.prepMs, totalMs: sent.totalMs } : undefined;
-      return orders.map(() => done(0, null, note, meta));
+      return orders.map(() => ({ ...done(0, null, note, meta), notSent: true }));
     }
     if (sent.kind === 'transportError') {
       const meta: UnknownMeta | undefined = sent.totalMs !== undefined
@@ -446,10 +469,10 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     const unknownMeta: UnknownMeta | undefined = sent.timings
       ? { prepMs: sent.timings.prepMs, totalMs: sent.timings.totalMs, ...(sent.submitTransport ? { submitTransport: sent.submitTransport } : {}) }
       : (sent.submitTransport ? { submitTransport: sent.submitTransport } : undefined);
-    const outcomes = parseBatchStatuses(sent.body, orders.length, sent.ackAt, sent.timings, sent.submitTransport, unknownReason, unknownMeta);
+    const outcomes = parseBatchStatuses(sent.body, sent.httpStatus, orders.length, sent.ackAt, sent.timings, sent.submitTransport, unknownReason, unknownMeta);
     if (outcomes) return outcomes;
-    // 400、422（格式）、429（限流）是交易所明确没有受理；其余读不懂的应答（含中间层的 408、499、5xx）按未知处理。
-    if (sent.httpStatus === 400 || sent.httpStatus === 422 || sent.httpStatus === 429) {
+    // 400、422（格式）、429（限流）在响应体不含 status='ok'/filled/resting 痕迹时才是交易所明确未受理；其余（含 408、499、5xx）按未知处理。
+    if ((sent.httpStatus === 400 || sent.httpStatus === 422 || sent.httpStatus === 429) && !hasOrderLiveTrace(sent.body)) {
       const note = `交易所没有受理（HTTP ${sent.httpStatus}）`;
       const meta: OutcomeMeta = { ackAt: sent.ackAt, confirmAt: sent.ackAt, confirmSource: 'sync', ...(sent.timings ?? {}), ...(sent.submitTransport ? { submitTransport: sent.submitTransport } : {}) };
       return orders.map(() => rejected(note, meta));
@@ -515,45 +538,56 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     const body = sent.body;
     if (isRecord(body)) {
       if (body.status === 'err') {
-        const rawResp = typeof body.response === 'string' ? body.response : '未说明原因';
-        const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(rawResp);
-        const note = `交易所拒绝：${scrub(rawResp)}`;
-        return { kind: 'rejected', note, ...(rateLimited ? { rateLimited: true } : {}), ...commonMeta };
-      }
-      const response = isRecord(body.response) ? body.response : null;
-      const data = response && isRecord(response.data) ? response.data : null;
-      const statuses = body.status === 'ok' && data && Array.isArray(data.statuses) ? data.statuses as unknown[] : null;
-      if (statuses && statuses.length === 1 && isRecord(statuses[0])) {
-        const item = statuses[0];
-        if (typeof item.error === 'string') {
-          const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(item.error);
-          return {
-            kind: 'rejected',
-            note: `未挂入簿：${scrub(item.error)}`,
-            aloRejected: ALO_REJECT_TEXT.test(item.error),
-            ...(rateLimited ? { rateLimited: true } : {}),
-            ...commonMeta,
-          };
+        if (isHttpClientReject(sent.httpStatus)) {
+          const rawResp = typeof body.response === 'string' ? body.response : '未说明原因';
+          const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(rawResp);
+          const note = `交易所拒绝：${scrub(rawResp)}`;
+          return { kind: 'rejected', note, ...(rateLimited ? { rateLimited: true } : {}), ...commonMeta };
         }
-        if (isRecord(item.resting)) {
-          return { kind: 'resting', oid: numberOf(item.resting.oid), note: '已挂入簿', ...commonMeta };
-        }
-        if (isRecord(item.filled)) {
-          const size = numberOf(item.filled.totalSz), price = numberOf(item.filled.avgPx);
-          if (size !== null && size >= 0) {
-            return {
-              kind: 'filled',
-              filledQty: size,
-              avgPrice: price !== null && price > 0 ? price : null,
-              oid: numberOf(item.filled.oid),
-              note: '意外成交',
-              ...commonMeta,
-            };
+      } else if (isHttpOk(sent.httpStatus) && body.status === 'ok') {
+        const response = isRecord(body.response) ? body.response : null;
+        const data = response && isRecord(response.data) ? response.data : null;
+        const typeOk = !response || response.type === undefined || response.type === 'order';
+        const statuses = typeOk && data && Array.isArray(data.statuses) ? data.statuses as unknown[] : null;
+        if (statuses && statuses.length === 1 && isRecord(statuses[0])) {
+          const item = statuses[0];
+          const hasError = typeof item.error === 'string';
+          const hasResting = item.resting !== undefined;
+          const hasFilled = item.filled !== undefined;
+          const contradictory = (hasError && (hasResting || hasFilled)) || (hasResting && hasFilled);
+          if (!contradictory) {
+            if (hasError) {
+              const errorText = item.error as string;
+              const rateLimited = RATE_LIMIT_TEXT.test(errorText);
+              return {
+                kind: 'rejected',
+                note: `未挂入簿：${scrub(errorText)}`,
+                aloRejected: ALO_REJECT_TEXT.test(errorText),
+                ...(rateLimited ? { rateLimited: true } : {}),
+                ...commonMeta,
+              };
+            }
+            if (isRecord(item.resting)) {
+              return { kind: 'resting', oid: numberOf(item.resting.oid), note: '已挂入簿', ...commonMeta };
+            }
+            if (isRecord(item.filled)) {
+              const size = numberOf(item.filled.totalSz), price = numberOf(item.filled.avgPx);
+              if (size !== null && size >= 0) {
+                return {
+                  kind: 'filled',
+                  filledQty: size,
+                  avgPrice: price !== null && price > 0 ? price : null,
+                  oid: numberOf(item.filled.oid),
+                  note: '意外成交',
+                  ...commonMeta,
+                };
+              }
+            }
           }
         }
       }
     }
-    if (sent.httpStatus === 400 || sent.httpStatus === 422 || sent.httpStatus === 429) {
+    if ((sent.httpStatus === 400 || sent.httpStatus === 422 || sent.httpStatus === 429) && !hasOrderLiveTrace(body)) {
       return {
         kind: 'rejected',
         note: `交易所没有受理（HTTP ${sent.httpStatus}）`,
@@ -565,11 +599,13 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     return { kind: 'unknown', reason, ...unknownMeta };
   }
   async function cancelByCloid(order: Pick<VenueOrder, 'market' | 'clientId' | 'beforeSend'>, signalFor: () => AbortSignal): Promise<CancelOutcome> {
+    // 撤单属纯减险操作（L084）：跳过 /info 侧 verifyAgent 门禁，避免优雅停服保护窗或 /info 限流阻断撤单；仍执行 order.beforeSend 凭据指纹与信号校验。
     const sent = await sendL1Action(
       [dex],
       dexMap => cancelByCloidAction(hip3Asset(dexMap.get(dex)!, order.market.id), cloidOf(order.clientId)),
       signalFor,
       order.beforeSend,
+      { skipAgentVerify: true },
     );
     if (sent.kind === 'notSent') {
       return {
@@ -616,26 +652,30 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     const body = sent.body;
     if (isRecord(body)) {
       if (body.status === 'err') {
-        const rawResp = typeof body.response === 'string' ? body.response : '未说明原因';
-        const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(rawResp);
-        const note = `撤单被拒绝：${scrub(rawResp)}`;
-        return { kind: 'rejected', note, ...(rateLimited ? { rateLimited: true } : {}), ...commonMeta };
-      }
-      const response = isRecord(body.response) ? body.response : null;
-      const data = response && isRecord(response.data) ? response.data : null;
-      const statuses = body.status === 'ok' && data && Array.isArray(data.statuses) ? data.statuses as unknown[] : null;
-      if (statuses && statuses.length === 1) {
-        const item = statuses[0];
-        if (item === 'success') {
-          return { kind: 'canceled', note: '已撤单', ...commonMeta };
+        if (isHttpClientReject(sent.httpStatus)) {
+          const rawResp = typeof body.response === 'string' ? body.response : '未说明原因';
+          const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(rawResp);
+          const note = `撤单被拒绝：${scrub(rawResp)}`;
+          return { kind: 'rejected', note, ...(rateLimited ? { rateLimited: true } : {}), ...commonMeta };
         }
-        if (isRecord(item) && typeof item.error === 'string') {
-          const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(item.error);
-          return { kind: 'rejected', note: `撤单失败：${scrub(item.error)}`, ...(rateLimited ? { rateLimited: true } : {}), ...commonMeta };
+      } else if (isHttpOk(sent.httpStatus) && body.status === 'ok') {
+        const response = isRecord(body.response) ? body.response : null;
+        const data = response && isRecord(response.data) ? response.data : null;
+        const typeOk = !response || response.type === undefined || response.type === 'cancel';
+        const statuses = typeOk && data && Array.isArray(data.statuses) ? data.statuses as unknown[] : null;
+        if (statuses && statuses.length === 1) {
+          const item = statuses[0];
+          if (item === 'success') {
+            return { kind: 'canceled', note: '已撤单', ...commonMeta };
+          }
+          if (isRecord(item) && typeof item.error === 'string' && item.success === undefined) {
+            const rateLimited = RATE_LIMIT_TEXT.test(item.error);
+            return { kind: 'rejected', note: `撤单失败：${scrub(item.error)}`, ...(rateLimited ? { rateLimited: true } : {}), ...commonMeta };
+          }
         }
       }
     }
-    if (sent.httpStatus === 400 || sent.httpStatus === 422 || sent.httpStatus === 429) {
+    if ((sent.httpStatus === 400 || sent.httpStatus === 422 || sent.httpStatus === 429) && !hasOrderLiveTrace(body)) {
       return {
         kind: 'rejected',
         note: `撤单未受理（HTTP ${sent.httpStatus}）`,
@@ -664,8 +704,10 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
       return { kind: 'unknown', reason: '查单应答缺少数量' };
     }
     const status = typeof wrapper.status === 'string' ? wrapper.status : '';
-    const working = status === 'open' || status === 'triggered';
-    const terminalCanceled = /^(?:canceled|[A-Za-z]+Canceled)$/.test(status);
+    const terminalCanceled = /^(?:canceled|[A-Za-z]+Canceled|scheduledCancel)$/.test(status);
+    const terminalDone = /^(?:filled|canceled|rejected|scheduledCancel|[A-Za-z]+(?:Canceled|Rejected))$/.test(status);
+    // 未识别状态按 working: true（fail-closed）处理，避免在簿挂单漏发防御性补撤（L039/L212）。
+    const working = !terminalDone;
     const rawPlaceAt = numberOf(inner.timestamp);
     const rawStatusAt = numberOf(wrapper.statusTimestamp);
     return {
@@ -709,7 +751,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
         || inner.side !== (order.side === 'buy' ? 'B' : 'A') || original !== order.qty)) return unknown('查单应答与原订单标的、自编号或委托不符', { conflict: true });
       // 还挂着说明这笔单还活着、随时可能成交：不是「查不到」，保持不明，不进入判零。
       if (wrapper.status === 'open' || wrapper.status === 'triggered') return unknown('这笔单还挂着', { active: true });
-      if (typeof wrapper.status !== 'string' || !/^(?:filled|canceled|rejected|[A-Za-z]+(?:Canceled|Rejected))$/.test(wrapper.status)) return unknown('交易所尚未确认订单终态', { active: true });
+      if (typeof wrapper.status !== 'string' || !/^(?:filled|canceled|rejected|scheduledCancel|[A-Za-z]+(?:Canceled|Rejected))$/.test(wrapper.status)) return unknown('交易所尚未确认订单终态', { active: true });
       if (original === null || remaining === null || remaining < 0 || remaining > original) return unknown('查单应答缺少数量');
       return done(original - remaining, null, `查单结果：${scrub(String(wrapper.status))}`, { confirmAt: now(), confirmSource: 'rest' });
     },
@@ -726,8 +768,9 @@ export const isLighterClientRejectCode = (code: number): boolean =>
 export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signer, privateStream = null, wsWaitMs = LIGHTER_WS_WAIT_MS, wsSendTx = false, pause = ms => new Promise<void>(resolve => { setTimeout(resolve, ms); }) }:
   { venue: 'lighter' | 'rh'; key: LighterKey; fetchImpl: FetchLike; now: () => number; monoNow?: () => number; signer: () => Promise<LighterSigner>; privateStream?: LighterPrivateStream | null; wsWaitMs?: number; wsSendTx?: boolean; pause?: (ms: number) => Promise<void> }): VenueTrader {
   const rest = LIGHTER_ENDPOINTS[venue].rest;
+  const mono = () => (monoNow ? monoNow() : (now !== Date.now ? now() : performance.now()));
   let nonce: number | null = null, queue: Promise<unknown> = Promise.resolve();
-  let auth: { token: string; at: number } | null = null;
+  let auth: { token: string; monoAt: number } | null = null;
   /** 同一个 API 密钥的交易按 nonce 排队，一次只发一笔。 */
   const serial = <T>(job: () => Promise<T>): Promise<T> => { const next = queue.then(job, job); queue = next.catch(() => undefined); return next; };
   async function nextNonce(signal: AbortSignal): Promise<number> {
@@ -738,9 +781,13 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
     return nonce = value;
   }
   async function token(): Promise<string> {
-    if (auth && now() - auth.at < AUTH_RENEW_MS) return auth.token;
+    const m = mono();
+    if (auth) {
+      const elapsed = m - auth.monoAt;
+      if (elapsed >= 0 && elapsed < AUTH_RENEW_MS) return auth.token;
+    }
     const value = (await signer()).createAuthToken(Math.floor(now() / 1000) + AUTH_TTL_SEC);
-    auth = { token: value, at: now() };
+    auth = { token: value, monoAt: mono() };
     return value;
   }
   /** 按自编号查单：先核身份与查重，区分 done / absent（查无此单）/ unknown（非终态、身份冲突或重号）；没读成抛错。 */
@@ -748,10 +795,16 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
     const { status, body } = await call(fetchImpl, `${rest}/accountOrders?account_index=${key.accountIndex}&client_order_indexes=${order.clientId}`, { headers: { accept: 'application/json', authorization: await token() }, signal });
     if (status === 401 || status === 403) { auth = null; throw new Error(`查单鉴权失败（HTTP ${status}）`); }
     if (status !== 200 || !isRecord(body) || body.code !== 200 || !Array.isArray(body.orders)) throw new Error(`查单应答读不懂（HTTP ${status}）`);
-    const matches = (body.orders as unknown[]).filter(item => isRecord(item) && Number(item.client_order_index) === order.clientId);
+    const matches: Record<string, unknown>[] = [];
+    for (const item of body.orders as unknown[]) {
+      if (!isRecord(item)) throw new Error('查单应答包含格式无效的订单记录');
+      const cid = numberOf(item.client_order_index);
+      if (cid === null || !Number.isSafeInteger(cid)) throw new Error('查单应答包含缺少自编号的订单记录');
+      if (cid === order.clientId) matches.push(item);
+    }
     if (matches.length === 0) return absent('交易所查无此单');
     if (matches.length > 1) return unknown('查单应答存在多笔同自编号订单', { conflict: true });
-    const found = matches[0] as Record<string, unknown>;
+    const found = matches[0]!;
     if (order.verifyIdentity && (numberOf(found.market_index) !== order.market.id || numberOf(found.owner_account_index) !== key.accountIndex
       || found.is_ask !== (order.side === 'sell') || numberOf(found.initial_base_amount) !== order.qty)) {
       return unknown('查单应答与原账户、市场或委托不符', { conflict: true });
@@ -766,23 +819,27 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
     if (filled === null || filled < 0) throw new Error('查单应答缺少成交数量');
     return done(filled, filled > 0 && quote !== null && quote > 0 ? quote / filled : null, found.status === 'filled' ? '已成交' : `交易所撤销：${scrub(found.status)}`);
   }
-  /** 查几次：有最终结果就返回；否则按最后一次读的情况返回 absent（查无此单）或 unknown（非终态、冲突或没读成）。 */
+  /** 查几次：有最终结果或重号/身份冲突立即返回；曾观测到 active 反证时不被后续 absent 或临时错覆盖（L039/L093/L212）。 */
   async function poll(order: VenueOrder, signalFor: () => AbortSignal, tries: number, initialPauseMs = 0): Promise<ResolveOutcome> {
     let last: ResolveOutcome = unknown('还没有查');
+    let sawActive: ResolveOutcome | null = null;
     for (let attempt = 0; attempt < tries; attempt++) {
       const waitMs = attempt === 0 ? initialPauseMs : LIGHTER_POLL_MS;
+      const sig = signalFor();
+      if (sig.aborted) break;
       if (waitMs > 0) {
-        if (signalFor().aborted) break;
         await pause(waitMs);
+        if (sig.aborted) break;
       }
-      if (signalFor().aborted) break;
       try {
-        const outcome = await lookup(order, signalFor());
+        const outcome = await lookup(order, sig);
         if (outcome.kind === 'done') return { ...outcome, confirmAt: now(), confirmSource: 'rest' };
+        if (outcome.kind === 'unknown' && outcome.conflict) return outcome;
+        if (outcome.kind === 'unknown' && outcome.active) sawActive = outcome;
         last = outcome;
       } catch (error) { last = unknown(`查单失败：${reasonOf(error)}`); }
     }
-    return last;
+    return sawActive ?? last;
   }
   return {
     warm: signalFor => serial(async () => {
@@ -806,13 +863,29 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
       // serial() 仅串行化 nextNonce -> 签名 -> sendTx -> 更新 nonce，确认等待移出队列消除队头阻塞（L084）。
       const submitted = await serial<SerialSubmission>(async () => {
         const includeTransport = Boolean(monoNow || wsSendTx);
-        const sizeDecimals = order.market.sizeDecimals ?? 0, priceDecimals = order.market.priceDecimals ?? 0;
+        const sizeDecimals = order.market.sizeDecimals, priceDecimals = order.market.priceDecimals;
+        if (
+          sizeDecimals === null || sizeDecimals === undefined || !Number.isInteger(sizeDecimals) || sizeDecimals < 0 || sizeDecimals > 12
+          || priceDecimals === null || priceDecimals === undefined || !Number.isInteger(priceDecimals) || priceDecimals < 0 || priceDecimals > 12
+        ) {
+          return { settled: notSent(new Error('市场缺少有效数量或价格精度'), t0, monoNow) };
+        }
+        const rawBaseAmount = order.qty * 10 ** sizeDecimals;
+        const rawPrice = order.limit * 10 ** priceDecimals;
+        const baseAmount = Math.round(rawBaseAmount);
+        const price = Math.round(rawPrice);
+        if (
+          !Number.isSafeInteger(baseAmount) || baseAmount <= 0 || Math.abs(baseAmount - rawBaseAmount) > 1e-4
+          || !Number.isSafeInteger(price) || price <= 0 || Math.abs(price - rawPrice) > 1e-4
+        ) {
+          return { settled: notSent(new Error('委托数量或限价偏离市场步长精度'), t0, monoNow) };
+        }
         let used: number;
         let signedTxType: number, signedTxInfo: string;
         try {
           used = await nextNonce(signalFor());
           const signed = (await signer()).signCreateOrder({
-            marketIndex: order.market.id, clientOrderIndex: order.clientId, baseAmount: Math.round(order.qty * 10 ** sizeDecimals), price: Math.round(order.limit * 10 ** priceDecimals),
+            marketIndex: order.market.id, clientOrderIndex: order.clientId, baseAmount, price,
             isAsk: order.side === 'sell', orderType: 1, timeInForce: 0, reduceOnly: order.reduceOnly, triggerPrice: 0, orderExpiry: 0, nonce: used,
           });
           signedTxType = signed.txType;
@@ -855,11 +928,14 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
                 waiter?.cancel();
                 nonce = null;
                 const ackAt = now();
-                rejectedResult = done(0, null, `交易所拒绝（${wsRes.code}）：${scrub(wsRes.message)}`, {
-                  ackAt, confirmAt: ackAt, confirmSource: 'sync',
-                  ...(monoNow ? { prepMs, httpMs: elapsedMs(sendStart, ackHttpEnd), totalMs: elapsedMs(t0, ackHttpEnd) } : {}),
-                  submitTransport: 'ws',
-                });
+                rejectedResult = {
+                  ...done(0, null, `交易所拒绝（${wsRes.code}）：${scrub(wsRes.message)}`, {
+                    ackAt, confirmAt: ackAt, confirmSource: 'sync',
+                    ...(monoNow ? { prepMs, httpMs: elapsedMs(sendStart, ackHttpEnd), totalMs: elapsedMs(t0, ackHttpEnd) } : {}),
+                    submitTransport: 'ws',
+                  }),
+                  rejected: true,
+                };
               } else {
                 waiter?.cancel();
                 nonce = null;
@@ -914,11 +990,14 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
               const ackAt = now();
               const httpMs = monoNow ? elapsedMs(sendStart, ackHttpEnd) : 0;
               return {
-                settled: done(0, null, `交易所拒绝（${body.code}）：${scrub(typeof body.message === 'string' ? body.message : '')}`, {
-                  ackAt, confirmAt: ackAt, confirmSource: 'sync',
-                  ...(monoNow ? { prepMs, httpMs, totalMs: elapsedMs(t0, ackHttpEnd) } : {}),
-                  ...(includeTransport ? { submitTransport: 'http' } : {}),
-                }),
+                settled: {
+                  ...done(0, null, `交易所拒绝（${body.code}）：${scrub(typeof body.message === 'string' ? body.message : '')}`, {
+                    ackAt, confirmAt: ackAt, confirmSource: 'sync',
+                    ...(monoNow ? { prepMs, httpMs, totalMs: elapsedMs(t0, ackHttpEnd) } : {}),
+                    ...(includeTransport ? { submitTransport: 'http' } : {}),
+                  }),
+                  rejected: true,
+                },
               };
             }
             return {

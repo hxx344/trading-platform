@@ -89,7 +89,15 @@ const MAX_RECENT_EVENTS = 20;
 const TRIGGERED_POOLS_KEY = 'guardianTriggeredPools';
 const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
 const round2 = (value: number): number => Math.round(value * 100) / 100;
-const positionNotional = (pos: LivePosition): number => pos.strategy?.notionalUsd ?? (pos.plan.qty * pos.plan.limit);
+const legRemainingNotional = (leg: LivePosition['a']): number => {
+  const rem = Math.max(0, leg.qty - leg.exitQty);
+  if (!(rem > 0)) return 0;
+  return leg.qty > 0 && leg.entryQuote > 0 ? rem * (leg.entryQuote / leg.qty) : 0;
+};
+const positionNotional = (pos: LivePosition): number => {
+  const remMax = Math.max(legRemainingNotional(pos.a), legRemainingNotional(pos.b));
+  return remMax > 0 ? remMax : (pos.strategy?.notionalUsd ?? (pos.plan.qty * pos.plan.limit));
+};
 /** 将 Hyperliquid 钱包地址转为单向短哈希，确保 poolKey 与告警键不暴露明文 0x 地址（L215）。 */
 const hlPoolHash = (address: string): string => createHash('sha256').update(`hl-pool:${address.toLowerCase()}`).digest('hex').slice(0, 12);
 
@@ -268,11 +276,18 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
   }
 
   // 对外 poolKey 保持原样。内部按真实账户区分 Lighter/RH；同址 Hyperliquid 统一与分账双键协同识别防绕迟滞与幽灵键。
-  function resolvePoolsNow(): ResolvedPool[] {
+  function resolvePoolsNow(time = deps.now()): ResolvedPool[] {
     const accounts = deps.accounts(), venues = deps.activeVenues();
+    // 仅从新鲜且无错的快照读取 accountMode，避免切回分账期间单所报错的旧 unifiedAccount 缓存拖垮另一健康高危所（L084/L228）。
+    const freshModeOf = (venue: 'entropy' | 'xyz'): string | undefined => {
+      const read = deps.readAccount(venue);
+      if (!read || read.snapshot === null || read.at === null || read.error !== null) return undefined;
+      if (read.at > time || time - read.at > deps.maxAgeMs) return undefined;
+      return read.snapshot.accountMode ?? undefined;
+    };
     const modes = {
-      entropy: deps.readAccount('entropy')?.snapshot?.accountMode,
-      xyz: deps.readAccount('xyz')?.snapshot?.accountMode,
+      entropy: freshModeOf('entropy'),
+      xyz: freshModeOf('xyz'),
     };
     const ent = accounts.entropy?.address, xyz = accounts.xyz?.address ?? ent;
     const sameHlAddr = Boolean(ent && xyz && ent.toLowerCase() === xyz.toLowerCase());
@@ -489,7 +504,7 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
 
       const time = deps.now();
       lastCheckAt = time;
-      const pools = resolvePoolsNow();
+      const pools = resolvePoolsNow(time);
       const activePoolKeys = new Set(pools.map(p => p.stateKey));
       for (const key of poolState.keys()) {
         if (!activePoolKeys.has(key)) poolState.delete(key);
@@ -503,17 +518,19 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
         const wasTriggered = wasTriggeredByKey.get(pool.stateKey) ?? false;
         const prevStatus: GuardianVenueStatus = prev?.status ?? 'normal';
         const candidateReads = pool.venues.map(v => ({ venue: v, read: deps.readAccount(v) }));
-        const freshReads = candidateReads
-          .filter(item =>
-            !refreshFailed
-            && item.read !== null
-            && item.read.snapshot !== null
-            && item.read.at !== null
-            && item.read.error === null
-            && item.read.at <= time
-            && time - item.read.at <= deps.maxAgeMs
-            && item.read.at >= cycleStartedAt - 1)
-          .sort((a, b) => (a.venue === pool.primaryVenue ? -1 : b.venue === pool.primaryVenue ? 1 : b.read!.at! - a.read!.at!));
+        // 当整轮 refreshAccounts 抛错时仍 fail-closed；按场所隔离刷新完成时，各池独立按本轮无错新鲜快照判定（L084/§93）。
+        const freshReads = !refreshFailed
+          ? candidateReads
+            .filter(item =>
+              item.read !== null
+              && item.read.snapshot !== null
+              && item.read.at !== null
+              && item.read.error === null
+              && item.read.at <= time
+              && time - item.read.at <= deps.maxAgeMs
+              && item.read.at >= cycleStartedAt - 1)
+            .sort((a, b) => (a.venue === pool.primaryVenue ? -1 : b.venue === pool.primaryVenue ? 1 : b.read!.at! - a.read!.at!))
+          : [];
 
         // 同地址的两个读取可能刚好跨过账户模式切换。不能单取统一盘决定释放风险或减另一个独立盘。
         const modeConflict = pool.unified && freshReads.some(item => {
@@ -532,9 +549,9 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
           });
         const best = evaluated[0];
         const chosen = best?.item;
-        const fallbackErr = refreshErrMsg
-          ?? (modeConflict ? '同址账户模式不一致，等待重新核对' : null)
+        const fallbackErr = (modeConflict ? '同址账户模式不一致，等待重新核对' : null)
           ?? candidateReads.map(c => c.read?.error).find(Boolean)
+          ?? (refreshFailed ? refreshErrMsg : null)
           ?? '账户快照过期或未就绪';
 
         if (!chosen || !chosen.read?.snapshot) {

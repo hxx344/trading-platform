@@ -3990,3 +3990,101 @@ test('P1-7：活动单、身份冲突与查无叠加外部仓位变化时，严�
     assert.ok(h.position(live).pending !== null);
   }
 });
+
+test('R3 P0-5 & P1-12 & P2-10/11/12：兄弟 stuck/pending 隔离账户恢复、opening->open 写库回滚重试、notSent 隔离与 haltSeq 绑定', async t => {
+  // 1) P0-5：同标的同所存在 stuck 兄弟切片（实盘持仓未计净）时，另一切片满 ORDER_EXPIRY_MS 严禁走 recoverFromAccount 盗计成交
+  {
+    const h = harness(t), s = h.s;
+    const live = h.boot();
+    h.enable(live, [NVDA]);
+    // 预置一个 stuck 兄弟切片（lighter:NVDA 实际多出 -1 仓位，本地未记 qty）
+    h.store.saveLive({
+      id: 'p1-stuck-sibling', symbol: NVDA.key, direction: 'a_rich', ratio: 1, state: 'stuck', step: 'settle',
+      openedAt: T0 - 20 * 60_000, updatedAt: T0 - 5 * 60_000, closedAt: null,
+      a: { venue: 'lighter', accountHash: accountHashOf('lighter', ALL_KEYS)!, symbol: 'NVDA', side: 'sell', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: NVDA.a.market, code: 'NVDA' },
+      b: { venue: 'entropy', accountHash: accountHashOf('entropy', ALL_KEYS)!, symbol: 'io:NVDA', side: 'buy', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: NVDA.b.market, code: 'NVDA' },
+      plan: { qty: 1, limit: 100.3 }, pending: null, tries: 1, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '前笔转人工',
+    });
+    // 预置第二笔 P2：pending 在 lighter:NVDA，实际 0 成交，但交易所账户上挂着属于 P1 的 -1 仓位！
+    h.store.saveLive({
+      id: 'p2-unknown-slice', symbol: NVDA.key, direction: 'a_rich', ratio: 1, state: 'opening', step: 'a',
+      openedAt: T0, updatedAt: T0, closedAt: null,
+      a: { venue: 'lighter', accountHash: accountHashOf('lighter', ALL_KEYS)!, symbol: 'NVDA', side: 'sell', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: NVDA.a.market, code: 'NVDA' },
+      b: { venue: 'entropy', accountHash: accountHashOf('entropy', ALL_KEYS)!, symbol: 'io:NVDA', side: 'buy', qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: NVDA.b.market, code: 'NVDA' },
+      plan: { qty: 1, limit: 100.3 },
+      pending: { leg: 'a', purpose: 'open', side: 'sell', qty: 1, limit: 100.3, reduceOnly: false, accountHash: accountHashOf('lighter', ALL_KEYS)!, clientId: 90001, sentAt: T0 },
+      tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+    });
+    s.book.set('lighter:NVDA', -1); // 交易所实际仓位属于 P1
+    const reborn = h.boot();
+    for (let i = 0; i < 40; i++) s.resolve.lighter.push(unknown('timeout'));
+    await h.run(reborn, ORDER_EXPIRY_MS.lighter + 60_000, 60_000);
+    const p2 = reborn.active().find(p => p.id === 'p2-unknown-slice')!;
+    assert.ok(p2);
+    assert.equal(p2.a.qty, 0, 'P0-5：存在同所同标的 stuck 兄弟切片时，P2 绝不得盗计账户持仓差额为自身成交');
+    assert.equal(s.reads.length, 0, 'P0-5：检测到兄弟歧义切片前应直接拒绝走账户差额恢复');
+  }
+
+  // 2) P1-12：opening -> open 时 saveLive 抛 SQLite 瞬态错误，内存须回滚到 opening 并在下轮 drive() 重试落盘
+  {
+    const h = harness(t), s = h.s;
+    const origSave = h.store.saveLive.bind(h.store);
+    let failOpenSaveOnce = true;
+    (h.store as { saveLive: (p: LivePosition) => void }).saveLive = pos => {
+      if (failOpenSaveOnce && pos.state === 'open') {
+        failOpenSaveOnce = false;
+        throw new Error('SQLITE_BUSY simulated on open transition');
+      }
+      origSave(pos);
+    };
+    const live = h.boot();
+    h.enable(live, [NVDA]);
+    await h.open(live, NVDA);
+    assert.equal(failOpenSaveOnce, false, '已触发一次 opening->open 写库异常');
+    assert.equal(h.position(live).state, 'opening', 'P1-12：save() 失败后内存必须回滚到 opening，不得停留在虚假 open');
+    assert.equal(h.store.liveActive()[0]?.state, 'opening', 'SQLite 此时仍为 opening');
+    await h.step(live, RETRY_MS);
+    assert.equal(h.position(live).state, 'open', 'P1-12：重试后成功落盘转为 open');
+    assert.equal(h.store.liveActive()[0]?.state, 'open', 'SQLite 已同步落盘为 open');
+    (h.store as { saveLive: (p: LivePosition) => void }).saveLive = origSave;
+  }
+
+  // 3) P2-10：notSent 保留审计订单记录，但不触发 5m 漏单暂停且 liveSummaryRows 记为 sent:false (unsent)
+  {
+    const { h, live, s } = modern(t);
+    live.update({ exec: { missPauseCount: 2, missPauseSec: 300 } }, () => true);
+    s.place.entropy.push(
+      { outcome: { kind: 'done', filledQty: 0, avgPrice: null, notSent: true, note: '没有发出：本地预检拦截' } },
+      { outcome: { kind: 'done', filledQty: 0, avgPrice: null, notSent: true, note: '没有发出：本地预检拦截' } },
+    );
+    await h.open(live, NVDA);
+    await h.open(live, NVDA);
+    assert.equal(live.view().brakes?.[NVDA.key], undefined, 'P2-10：两次 notSent 绝不触发第一腿漏单 5 分钟自动暂停');
+    assert.equal(live.view().outcomes?.total.unsent, 2, 'P2-10：notSent 应归类为 unsent 而非 sent');
+    const summaryRows = h.store.liveSummaryRows();
+    assert.equal(summaryRows.every(r => r.sent === false), true, 'P2-10：SQL liveSummaryRows 同样排除 notSent:true');
+  }
+
+  // 4) P2-12：resume(command?, expectedHaltSeq?) 绑定 haltSeq 防过期恢复误清后续新停机
+  {
+    const h = harness(t), s = h.s;
+    const live = h.boot();
+    h.enable(live, [NVDA]);
+    s.place.lighter.push(lost(0));
+    await h.open(live, NVDA);
+    s.readFails = true;
+    await h.step(live, UNKNOWN_STUCK_MS);
+    const v1 = live.view();
+    assert.ok(v1.halt !== null);
+    assert.ok((v1.haltSeq ?? 0) >= 1, 'LiveView 暴露单调递增 haltSeq');
+    assert.throws(
+      () => live.resume(undefined, (v1.haltSeq ?? 0) - 1),
+      (err: unknown) => err instanceof LiveError && err.status === 409 && err.code === 'halt_changed',
+      'P2-12：过期 haltSeq 必须返回 409 halt_changed',
+    );
+    assert.ok(live.view().halt !== null);
+    live.dismiss({ id: live.active()[0]!.id, confirm: 'DISMISS' });
+    live.resume(undefined, v1.haltSeq);
+    assert.equal(live.view().halt, null, '匹配当前 haltSeq 允许恢复');
+  }
+});

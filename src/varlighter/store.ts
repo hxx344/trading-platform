@@ -259,6 +259,7 @@ export function openVarLighterStore(file: string) {
     CREATE INDEX IF NOT EXISTS leg_trades_symbol ON leg_trades(symbol, closed_at);
     CREATE TABLE IF NOT EXISTS live_positions (id TEXT PRIMARY KEY, symbol TEXT NOT NULL, state TEXT NOT NULL, opened_at INTEGER NOT NULL, closed_at INTEGER, net_usd REAL, json TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS live_positions_state ON live_positions(state, closed_at);
+    CREATE INDEX IF NOT EXISTS live_positions_symbol_closed ON live_positions(state, symbol, closed_at);
     CREATE TABLE IF NOT EXISTS account_snapshots (
       venue TEXT NOT NULL,
       account_hash TEXT NOT NULL,
@@ -444,10 +445,9 @@ export function openVarLighterStore(file: string) {
       if (!legColumns.has(column)) db.exec(`ALTER TABLE leg_samples ADD COLUMN ${column} ${columnType(field)}`);
     }
     db.exec('COMMIT');
-  } catch (error) { db.close(); throw error; }
-  // 返佣对账凭证表独立建立：建表失败只让该功能显示不可用，不拖垮主库。
-  let rebateTables: RebateLedgerTables | null = null, rebateTablesError: string | null = null;
-  try { rebateTables = openRebateLedgerTables(db); } catch (error) { rebateTablesError = error instanceof Error ? error.message : String(error); }
+    // 返佣对账凭证表独立建立：建表失败只让该功能显示不可用，不拖垮主库。
+    let rebateTables: RebateLedgerTables | null = null, rebateTablesError: string | null = null;
+    try { rebateTables = openRebateLedgerTables(db); } catch (error) { rebateTablesError = error instanceof Error ? error.message : String(error); }
   const insertSample = db.prepare(`INSERT OR IGNORE INTO leg_samples(${LEG_COLUMNS.join(', ')}) VALUES (${LEG_COLUMNS.map(() => '?').join(', ')})`);
   const sampleRange = prepareSampleRange(db);
   // 双流配对只存在于 leg_samples。每次沿主键找上一行 + gap 以后的第一行；不把中间样本或整行成交字段送到 JS。
@@ -475,7 +475,7 @@ export function openVarLighterStore(file: string) {
   const pruneBatch = db.prepare('DELETE FROM leg_samples WHERE (symbol, t) IN (SELECT symbol, t FROM leg_samples WHERE t < ? ORDER BY t LIMIT ?)');
   const oldAfter = db.prepare(`SELECT ${OLD_COLUMNS.join(', ')} FROM samples WHERE symbol = ? AND t > ? ORDER BY t LIMIT ?`);
   const oldLatest = db.prepare(`SELECT ${OLD_COLUMNS.join(', ')} FROM samples WHERE symbol = ? ORDER BY t DESC LIMIT 1`);
-  const oldCount = db.prepare('SELECT COUNT(*) AS n FROM samples WHERE symbol = ? AND t >= ?');
+  const oldCount = db.prepare('SELECT COUNT(*) AS n FROM samples WHERE symbol = ? AND t >= ? AND NOT EXISTS (SELECT 1 FROM leg_samples WHERE symbol = ? AND t = samples.t)');
   const oldFirst = db.prepare('SELECT MIN(t) AS first FROM samples');
   const oldFirstOf = db.prepare('SELECT MIN(t) AS first FROM samples WHERE symbol = ?');
   const oldPrune = db.prepare('DELETE FROM samples WHERE (symbol, t) IN (SELECT symbol, t FROM samples WHERE t < ? ORDER BY t LIMIT ?)');
@@ -494,19 +494,42 @@ export function openVarLighterStore(file: string) {
   const liveActive = db.prepare("SELECT json FROM live_positions WHERE state <> 'closed' ORDER BY opened_at");
   const liveStatus = db.prepare('SELECT state FROM live_positions WHERE id = ?');
   const liveClosed = db.prepare("SELECT json FROM live_positions WHERE state = 'closed' ORDER BY closed_at DESC LIMIT ?");
+  // §79 24h 单配对遥测专项查询：全部成交记录不受 not_filled 或他配对 400 条上限挤出，仅对未成交空单做有界截断。
+  const liveArbSymbolSince = db.prepare(`SELECT json FROM (
+    SELECT closed_at, json FROM live_positions
+    WHERE state = 'closed' AND symbol = ? AND closed_at >= ? AND json_extract(json, '$.strategy.arb') = 1
+      AND (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0)
+    UNION ALL
+    SELECT closed_at, json FROM (
+      SELECT closed_at, json FROM live_positions
+      WHERE state = 'closed' AND symbol = ? AND closed_at >= ? AND json_extract(json, '$.strategy.arb') = 1
+        AND NOT (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0)
+      ORDER BY closed_at DESC LIMIT 500
+    )
+  ) ORDER BY closed_at ASC`);
+  const liveArbTotalsStmt = db.prepare(`SELECT
+    COALESCE(SUM(CASE WHEN closed_at >= ? THEN net_usd ELSE 0 END), 0) AS today_net,
+    COALESCE(SUM(net_usd), 0) AS total_net,
+    COALESCE(SUM(CASE WHEN json_extract(json, '$.a.qty') > 0 AND json_extract(json, '$.b.qty') > 0 AND json_extract(json, '$.a.exitQty') > 0 AND json_extract(json, '$.b.exitQty') > 0 THEN 1 ELSE 0 END), 0) AS trades,
+    COALESCE(SUM(CASE WHEN json_extract(json, '$.a.qty') > 0 AND json_extract(json, '$.b.qty') > 0 AND json_extract(json, '$.a.exitQty') > 0 AND json_extract(json, '$.b.exitQty') > 0 AND net_usd > 0 THEN 1 ELSE 0 END), 0) AS wins
+    FROM live_positions
+    WHERE state = 'closed' AND closed_at IS NOT NULL
+      AND json_extract(json, '$.strategy.arb') = 1
+      AND (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0)
+      AND net_usd IS NOT NULL`);
   const liveNetSince = db.prepare("SELECT COALESCE(SUM(net_usd), 0) AS net FROM live_positions WHERE state = 'closed' AND closed_at >= ?");
   const liveTotals = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(net_usd), 0) AS net, SUM(CASE WHEN net_usd > 0 THEN 1 ELSE 0 END) AS wins FROM live_positions WHERE state = 'closed' AND (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0)");
   const liveTradedClosed = db.prepare("SELECT json FROM live_positions WHERE state = 'closed' AND (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0) ORDER BY closed_at DESC LIMIT ?");
   const liveSummary = db.prepare(`SELECT symbol, CAST(closed_at / 86400000 AS INTEGER) AS day, COALESCE(json_extract(json, '$.closeReason'), '') AS reason,
     (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0) AS traded, COALESCE(json_extract(json, '$.singleLeg'), 0) AS single,
     (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0 OR instr(COALESCE(json_extract(json, '$.note'), ''), '${FIRST_LEG_MISSED_NOTE}') > 0
-      OR EXISTS (SELECT 1 FROM json_each(live_positions.json, '$.orders') AS sent_order WHERE json_extract(sent_order.value, '$.role') = 'openA')) AS sent,
+      OR EXISTS (SELECT 1 FROM json_each(live_positions.json, '$.orders') AS sent_order WHERE json_extract(sent_order.value, '$.role') = 'openA' AND COALESCE(json_extract(sent_order.value, '$.notSent'), 0) != 1)) AS sent,
     COUNT(*) AS n, COALESCE(SUM(net_usd), 0) AS net, SUM(CASE WHEN net_usd > 0 THEN 1 ELSE 0 END) AS wins
     FROM live_positions WHERE state = 'closed' AND closed_at IS NOT NULL GROUP BY 1, 2, 3, 4, 5, 6`);
   const insertEvent = db.prepare('INSERT INTO events(at, kind, symbol, message) VALUES (?, ?, ?, ?)');
   const recentEvents = db.prepare('SELECT id, at, kind, symbol, message FROM events ORDER BY id DESC LIMIT ?');
   const recentEventsByKind = db.prepare('SELECT id, at, kind, symbol, message FROM events WHERE kind = ? ORDER BY id DESC LIMIT ?');
-  const pruneEvents = db.prepare('DELETE FROM events WHERE at < ?');
+  const pruneEventsBatch = db.prepare('DELETE FROM events WHERE id IN (SELECT id FROM events WHERE at < ? LIMIT ?)');
   const insertSnapshot = db.prepare('INSERT OR IGNORE INTO account_snapshots(venue, account_hash, at, equity, collateral, available, unrealized_pnl, positions) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const selectSnapshots = db.prepare('SELECT venue, account_hash AS accountHash, at, equity, collateral, available, unrealized_pnl AS unrealizedPnl, positions FROM account_snapshots WHERE venue = ? AND account_hash = ? AND at >= ? ORDER BY at');
   const selectEquity = db.prepare('SELECT at AS t, equity FROM account_snapshots WHERE venue = ? AND account_hash = ? AND at >= ? ORDER BY at');
@@ -559,6 +582,7 @@ export function openVarLighterStore(file: string) {
     hl_cross_rate, hl_referral_discount, hl_staking_discount, hype_price_usd, recorded_at
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const backfillEntropyFillHype = db.prepare('UPDATE entropy_fills SET hype_price_usd = ? WHERE account_hash = ? AND tid = ? AND hype_price_usd IS NULL');
+  const selectEntropyFillsMissingHype = db.prepare('SELECT tid, time FROM entropy_fills WHERE account_hash = ? AND hype_price_usd IS NULL AND time >= ? ORDER BY time DESC LIMIT ?');
   const selectEntropyFills = db.prepare(`SELECT account_hash, tid, oid, cloid, time, coin, side, dir, crossed, px, sz, notional_usd, fee_usd, fee_token, builder_fee_usd, closed_pnl,
     live_position_id, live_purpose, assumed_fee_bps, catalog_fee_bps, deployer_fee_scale, growth_mode,
     hl_cross_rate, hl_referral_discount, hl_staking_discount, hype_price_usd, recorded_at
@@ -901,7 +925,7 @@ export function openVarLighterStore(file: string) {
   const transaction = <T>(work: () => T): T => {
     if (db.isTransaction) return work();
     db.exec('BEGIN IMMEDIATE');
-    try { const result = work(); db.exec('COMMIT'); return result; } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
+    try { const result = work(); db.exec('COMMIT'); return result; } catch (error) { if (db.isTransaction) try { db.exec('ROLLBACK'); } catch { /* ignore */ } throw error; }
   };
   const durableTransaction = <T>(work: () => T): T => {
     if (db.isTransaction) return work();
@@ -982,10 +1006,10 @@ export function openVarLighterStore(file: string) {
       const old = legacyKeyOf(symbol), oldRow = old ? oldLatest.get(old) as OldRow | undefined : undefined, older = oldRow ? fromOldRow(oldRow, symbol) : null;
       return newer && (!older || newer.t >= older.t) ? newer : older;
     },
-    /** 某配对某时刻以来的样本数（走主键；满量时合计约 100 ms，引擎缓存 10 分钟）。 */
+    /** 某配对某时刻以来的样本数（走主键；满量时合计约 100 ms，引擎缓存 10 分钟；旧表去重边界时刻）。 */
     countSince(symbol: string, since: number): number {
       const old = legacyKeyOf(symbol);
-      return (countSince.get(symbol, since) as { n: number }).n + (old ? (oldCount.get(old, since) as { n: number }).n : 0);
+      return (countSince.get(symbol, since) as { n: number }).n + (old ? (oldCount.get(old, since, symbol) as { n: number }).n : 0);
     },
     /** 最早的样本时刻（走 t 索引）。 */
     firstSampleAt(): number | null { return minimum((firstSample.get() as { first: number | null } | undefined)?.first, (oldFirst.get() as { first: number | null } | undefined)?.first); },
@@ -999,8 +1023,17 @@ export function openVarLighterStore(file: string) {
       const cutoff = now - SAMPLE_RETENTION_DAYS * 86_400_000, old = Number(oldPrune.run(cutoff, limit).changes);
       return old >= limit ? old : old + Number(pruneBatch.run(cutoff, limit - old).changes);
     },
-    /** 删掉 30 天前的事件。 */
-    pruneEvents(now: number): void { pruneEvents.run(now - 30 * 86_400_000); },
+    /** 分批删掉 30 天前的事件，避免单次大表 DELETE 长时间锁库。 */
+    pruneEvents(now: number, chunkLimit = 2_000): number {
+      const cutoff = now - 30 * 86_400_000;
+      let total = 0;
+      for (let round = 0; round < 10; round++) {
+        const deleted = Number(pruneEventsBatch.run(cutoff, chunkLimit).changes);
+        total += deleted;
+        if (deleted < chunkLimit) break;
+      }
+      return total;
+    },
     addAccountSnapshot(row: AccountSnapshotRow): void {
       const inserted = insertSnapshot.run(row.venue, row.accountHash, row.at, row.equity, row.collateral, row.available, row.unrealizedPnl, row.positions);
       if (inserted.changes) {
@@ -1067,6 +1100,15 @@ export function openVarLighterStore(file: string) {
     liveActive(): LivePosition[] { return parse<LivePosition>(liveActive.all()); },
     liveStatus(id: string): string | undefined { return liveStatus.get(id)?.state as string | undefined; },
     liveClosed(limit: number): LivePosition[] { return parse<LivePosition>(liveClosed.all(limit)); },
+    /** §79 单配对 24h 遥测查询：已成交记录全量保留不被 not_filled 或其他配对挤出。 */
+    liveArbClosedForSymbolSince(symbol: string, since: number): LivePosition[] {
+      return parse<LivePosition>(liveArbSymbolSince.all(symbol, since, symbol, since));
+    },
+    /** 自适应套利累计/当日实盘汇总（直接 SQL 聚合，不受 400 条列表上限截断）。 */
+    liveArbTotals(dayStartMs: number): { todayNetUsd: number; totalNetUsd: number; trades: number; wins: number } {
+      const row = liveArbTotalsStmt.get(dayStartMs) as { today_net: number; total_net: number; trades: number; wins: number };
+      return { todayNetUsd: row.today_net, totalNetUsd: row.total_net, trades: row.trades, wins: row.wins };
+    },
     liveClosedVersion(): string { return `${externalVersion.get()!.data_version}:${closedLiveRev}`; },
     liveNetSince(since: number): number { return (liveNetSince.get(since) as { net: number }).net; },
     /** 实盘成交过的笔数（第一腿没成交、什么都没发生的不算）与净盈亏。 */
@@ -1140,6 +1182,25 @@ export function openVarLighterStore(file: string) {
       return result.added;
     },
     entropyFillVersion(): string { return `${externalVersion.get()!.data_version}:${entropyFillRev}`; },
+    /** 查询缺失历史 HYPE 估值的成交记录（有界，供定时回填任务补齐）。 */
+    entropyFillsMissingHype(accountHash: string, since: number, limit = 500): { tid: number; time: number }[] {
+      return selectEntropyFillsMissingHype.all(accountHash, since, limit) as { tid: number; time: number }[];
+    },
+    /** 批量回填历史成交缺失的 hype_price_usd（仅填 NULL 行），返回实际更新行数。 */
+    backfillEntropyFillHypeBatch(accountHash: string, updates: readonly { tid: number; hypePriceUsd: number }[]): number {
+      if (!updates.length) return 0;
+      const changed = transaction(() => {
+        let count = 0;
+        for (const item of updates) {
+          if (Number.isFinite(item.hypePriceUsd) && item.hypePriceUsd > 0) {
+            count += Number(backfillEntropyFillHype.run(item.hypePriceUsd, accountHash, item.tid).changes);
+          }
+        }
+        return count;
+      });
+      if (changed > 0) entropyFillRev++;
+      return changed;
+    },
     entropyFills(accountHash: string, from: number, to: number, limit: number): StoredEntropyFill[] {
       return (selectEntropyFills.all(accountHash, from, to, limit) as Record<string, unknown>[]).map(mapEntropyFill);
     },
@@ -1442,4 +1503,8 @@ export function openVarLighterStore(file: string) {
     close(): void { db.close(); },
   };
   return store;
+  } catch (error) {
+    try { db.close(); } catch { /* ignore */ }
+    throw error;
+  }
 }

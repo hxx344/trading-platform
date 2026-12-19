@@ -149,6 +149,7 @@ class MarketDataHealth {
   received(now: number, segment: Segment | undefined): void {
     if (segment?.end !== null) return;
     if (this.last === null || now - this.last > STREAM_GAP_MS) this.since = now;
+    else if (now < this.last) this.since = this.since !== null ? Math.min(this.since, now) : now;
     this.last = now;
     this.seenOnConnection = true;
   }
@@ -157,10 +158,13 @@ class MarketDataHealth {
 
   continuousSince(segment: Segment | undefined, now: number): number | null {
     return this.seenOnConnection && segment?.end === null && this.last !== null && this.last >= segment.start
-      && now - this.last <= STREAM_GAP_MS ? this.since : null;
+      && now >= this.last - STREAM_GAP_MS && now - this.last <= STREAM_GAP_MS ? this.since : null;
   }
 }
-const PING_MS = 25_000;
+/** 必须严格小于 SILENCE_MS (20s)，确保主动保活早于静默断连。 */
+const PING_MS = 12_000;
+/** 建连后等待首包 subscribed/market_stats 的最长时间，超时主动断连重连。 */
+const STATS_FIRST_SNAPSHOT_TIMEOUT_MS = 15_000;
 const LIVE_SLACK_MS = 5_000;
 const decimal = (value: unknown): number | null => {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
@@ -280,6 +284,9 @@ function lastAtOrBefore<T extends { at: number } | number>(points: readonly T[],
   let low = 0, high = points.length;
   while (low < high) { const middle = (low + high) >>> 1; if (timeOf(points[middle]) <= t) low = middle + 1; else high = middle; }
   return low ? points[low - 1] : null;
+}
+function trimFuture<T extends { at: number } | number>(points: T[], now: number): void {
+  while (points.length > 0 && timeOf(points[points.length - 1]!) > now) points.pop();
 }
 function prune<T extends { at: number } | number>(points: T[], cutoff: number): void {
   let index = 0;
@@ -420,13 +427,16 @@ export class LighterStream implements LiveStream {
   private readonly topSegments: Segment[] = [];
   private readonly marketHealth = new MarketDataHealth();
   private state: Omit<StreamStatus, 'markets'> = { connected: false, connectedAt: null, lastMessageAt: null, reconnects: 0, lastError: null, bytes: 0, bytesSince: null };
-  private lastPing: number | null = null;
-  private lastRefresh: number | null = null;
-  /** 本次连接发起的时刻；握手迟迟不完成也不报错时按它超时重连。 */
-  private connectingAt: number | null = null;
+  private lastPingMono: number | null = null;
+  private lastRefreshMono: number | null = null;
+  private lastMessageMono: number | null = null;
+  private connectedMono: number | null = null;
+  /** 本次连接发起的单调时刻；握手迟迟不完成也不报错时按它超时重连。 */
+  private connectingMono: number | null = null;
+  private lastWallAt: number | null = null;
   /** 订阅完整盘口的市场编号与各自的盘口（断线清空，连上后重新订阅）。 */
   private depthIds = new Set<number>();
-  private readonly books = new Map<number, LighterBook>();
+  private readonly books = new Map<number, LighterBook & { askedMono: number; lastMono: number; dueMono: number | null }>();
   /** 一档买卖价当前取自盘口的市场；其余取自 market_stats。 */
   private readonly bookTops = new Set<number>();
   /** market_stats 最近报的买卖价：盘口作废时退回用（断线清空）。 */
@@ -439,12 +449,17 @@ export class LighterStream implements LiveStream {
   private readonly liveTopSizes = new Map<number, LiveTopSize>();
   private historyMs = HISTORY_MS;
 
-  private readonly options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; wantsDepthPush?: (marketId: number) => boolean };
-  constructor(options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; wantsDepthPush?: (marketId: number) => boolean }) { this.options = options; }
+  private readonly options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; monoNow?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; wantsDepthPush?: (marketId: number) => boolean };
+  constructor(options: { url?: string; venue?: Venue; connect: Connect; now?: () => number; monoNow?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; wantsDepthPush?: (marketId: number) => boolean }) { this.options = options; }
   setHistoryMs(ms: number): void {
     if (Number.isFinite(ms)) this.historyMs = Math.max(60_000, Math.min(HISTORY_MS, Math.trunc(ms)));
   }
   private now(): number { return (this.options.now ?? Date.now)(); }
+  private mono(): number {
+    if (this.options.monoNow) return this.options.monoNow();
+    if (this.options.now && this.options.now !== Date.now) return this.options.now();
+    return performance.now();
+  }
   get venueName(): string { return VENUE_NAMES[this.options.venue ?? 'rh']; }
   get running(): boolean { return !this.closed && (this.socket !== null || this.retry !== null); }
 
@@ -453,11 +468,18 @@ export class LighterStream implements LiveStream {
     let socket: SocketLike;
     try { socket = this.options.connect(this.options.url ?? LIGHTER_ENDPOINTS[this.options.venue ?? 'rh'].stream); } catch (error) { this.fail(error); return; }
     this.socket = socket;
-    this.connectingAt = this.now();
-    this.state.bytesSince ??= this.now();
+    const wall = this.now();
+    this.connectingMono = this.mono();
+    this.state.bytesSince ??= wall;
     socket.onopen = () => {
       if (this.socket !== socket) return;
-      this.state.connected = true; this.state.connectedAt = this.now(); this.state.lastMessageAt = this.now();
+      const openWall = this.now(), openMono = this.mono();
+      this.state.connected = true; this.state.connectedAt = openWall; this.state.lastMessageAt = openWall;
+      this.connectedMono = openMono;
+      this.lastMessageMono = openMono;
+      this.lastPingMono = openMono;
+      this.lastRefreshMono = openMono;
+      this.lastWallAt = openWall;
       this.send({ type: 'subscribe', channel: 'market_stats/all' });
       for (const id of this.depthIds) { this.subscribeBook(id); this.send({ type: 'subscribe', channel: `ticker/${id}` }); }
     };
@@ -537,10 +559,10 @@ export class LighterStream implements LiveStream {
   }
   depth(marketId: number, reuseMs = 0): DepthSnapshot | null {
     const book = this.books.get(marketId);
-    const now = this.now();
-    if (!book?.synced || !this.state.connected || this.topSegments.at(-1)?.end !== null || now - book.lastAt > DEPTH_MAX_GAP_MS) return null;
+    const now = this.now(), mono = this.mono();
+    if (!book?.synced || !this.state.connected || this.topSegments.at(-1)?.end !== null || mono - book.lastMono > DEPTH_MAX_GAP_MS) return null;
     const cached = book.cachedDepth;
-    if (cached && (cached.current || now - cached.snapshot.at < Math.min(reuseMs, DEPTH_MAX_GAP_MS))) return { ...cached.snapshot };
+    if (cached && (cached.current || (now >= cached.snapshot.at && now - cached.snapshot.at < Math.min(reuseMs, DEPTH_MAX_GAP_MS)))) return { ...cached.snapshot };
     try {
       const snapshot = depthSnapshot({ bids: sortedLevels(book.bids, true), asks: sortedLevels(book.asks, false) }, book.lastAt);
       book.cachedDepth = { snapshot, current: true };
@@ -556,19 +578,20 @@ export class LighterStream implements LiveStream {
   }
   depthUpdatedAt(marketId: number): number | null {
     const book = this.books.get(marketId);
-    if (!book?.synced || !this.state.connected || this.topSegments.at(-1)?.end !== null || this.now() - book.lastAt > DEPTH_MAX_GAP_MS) return null;
+    if (!book?.synced || !this.state.connected || this.topSegments.at(-1)?.end !== null || this.mono() - book.lastMono > DEPTH_MAX_GAP_MS) return null;
     return book.lastAt;
   }
   depthError(marketId: number): string | null {
     if (!this.depthIds.has(marketId)) return '未订阅盘口';
     if (!this.state.connected) return '行情流未连接';
     const book = this.books.get(marketId);
-    if (book?.synced && this.now() - book.lastAt > DEPTH_MAX_GAP_MS) return DEPTH_EXPIRED;
+    if (book?.synced && this.mono() - book.lastMono > DEPTH_MAX_GAP_MS) return DEPTH_EXPIRED;
     if (book?.synced && this.topSegments.at(-1)?.end !== null) return '等待行情流快照';
     return book?.synced ? book.error : book?.error ?? '等待盘口快照';
   }
   private subscribeBook(id: number, error: string | null = null, retries = 0): void {
-    this.books.set(id, { bids: new Map(), asks: new Map(), synced: false, nonce: null, askedAt: this.now(), error, retries, due: null, bidFloor: null, askCeil: null, cachedDepth: null, bestBid: null, bestAsk: null, lastAt: this.now(), updatedAt: null });
+    const wall = this.now(), mono = this.mono();
+    this.books.set(id, { bids: new Map(), asks: new Map(), synced: false, nonce: null, askedAt: wall, askedMono: mono, error, retries, due: null, dueMono: null, bidFloor: null, askCeil: null, cachedDepth: null, bestBid: null, bestAsk: null, lastAt: wall, lastMono: mono, updatedAt: null });
     this.releaseBookTop(id);
     this.send({ type: 'subscribe', channel: `order_book/${id}` });
   }
@@ -580,10 +603,12 @@ export class LighterStream implements LiveStream {
     const book = this.books.get(id);
     if (!book || !this.depthIds.has(id)) return;
     const wait = Math.min(BOOK_RESYNC_MIN_MS * 2 ** book.retries, BOOK_RESYNC_MAX_MS);
-    if (this.now() - book.askedAt < wait) {
+    const mono = this.mono();
+    if (mono >= book.askedMono && mono - book.askedMono < wait) {
       book.synced = false; book.bids.clear(); book.asks.clear(); book.nonce = null; book.error = reason; book.bidFloor = book.askCeil = null; book.cachedDepth = null;
       book.bestBid = book.bestAsk = null; book.updatedAt = null;
       book.due ??= book.askedAt + wait;
+      book.dueMono ??= book.askedMono + wait;
       this.releaseBookTop(id);
       return;
     }
@@ -602,25 +627,70 @@ export class LighterStream implements LiveStream {
     return null;
   }
 
+  private handleWallRollback(now: number): void {
+    if (this.lastWallAt !== null && now < this.lastWallAt) {
+      const prevWall = this.lastWallAt;
+      const lastSeg = this.topSegments.at(-1);
+      if (lastSeg && lastSeg.end === null) {
+        lastSeg.end = prevWall;
+        this.topSegments.push({ start: now, end: null });
+      }
+      for (const points of this.top.values()) {
+        trimFuture(points, now);
+        const confirmations = points.at(-1)?.confirmations;
+        if (confirmations) trimFuture(confirmations, now);
+      }
+      for (const points of this.topChanges.values()) trimFuture(points, now);
+    }
+    this.lastWallAt = now;
+  }
+
   private send(message: unknown): void {
-    if (this.socket?.readyState === 1) this.socket.send(JSON.stringify(message));
+    if (this.socket?.readyState !== 1) return;
+    try {
+      this.socket.send(JSON.stringify(message));
+    } catch (error) {
+      this.drop(`发送异常：${errorText(error)}`);
+    }
   }
 
   private tick(): void {
-    const now = this.now();
-    if (this.state.connected && this.state.lastMessageAt !== null && now - this.state.lastMessageAt > SILENCE_MS) { this.drop('长时间没有消息'); return; }
-    if (!this.state.connected && this.socket && this.connectingAt !== null && now - this.connectingAt > CONNECT_TIMEOUT_MS) { this.drop('连接超时'); return; }
-    if (this.state.connected && now - (this.lastPing ?? 0) >= PING_MS) { this.lastPing = now; this.send({ type: 'ping' }); }
-    if (this.state.connected && now - (this.lastRefresh ?? now) >= STATS_REFRESH_MS) {
-      this.lastRefresh = now;
-      this.send({ type: 'unsubscribe', channel: 'market_stats/all' });
-      this.send({ type: 'subscribe', channel: 'market_stats/all' });
+    const now = this.now(), mono = this.mono();
+    if (this.state.connected && this.lastMessageMono !== null) {
+      if (mono < this.lastMessageMono) this.lastMessageMono = mono;
+      else if (mono - this.lastMessageMono > SILENCE_MS) { this.drop('长时间没有消息'); return; }
+    }
+    if (!this.state.connected && this.socket && this.connectingMono !== null) {
+      if (mono < this.connectingMono) this.connectingMono = mono;
+      else if (mono - this.connectingMono > CONNECT_TIMEOUT_MS) { this.drop('连接超时'); return; }
+    }
+    // 建连后若一直未收到首包 subscribed/market_stats，15s 超时主动断连防永久僵死（L100/L228）。
+    if (this.state.connected && this.topSegments.at(-1)?.end !== null && this.connectedMono !== null) {
+      if (mono < this.connectedMono) this.connectedMono = mono;
+      else if (mono - this.connectedMono > STATS_FIRST_SNAPSHOT_TIMEOUT_MS) { this.drop('等待 market_stats 初始快照超时'); return; }
+    }
+    if (this.state.connected) {
+      if (this.lastPingMono !== null && mono < this.lastPingMono) this.lastPingMono = mono;
+      if (this.lastPingMono === null || mono - this.lastPingMono >= PING_MS) {
+        this.lastPingMono = mono;
+        this.send({ type: 'ping' });
+      }
+    }
+    if (this.state.connected && this.lastRefreshMono !== null) {
+      if (mono < this.lastRefreshMono) this.lastRefreshMono = mono;
+      else if (mono - this.lastRefreshMono >= STATS_REFRESH_MS) {
+        this.lastRefreshMono = mono;
+        this.send({ type: 'unsubscribe', channel: 'market_stats/all' });
+        this.send({ type: 'subscribe', channel: 'market_stats/all' });
+      }
     }
     if (this.state.connected) {
       for (const [id, book] of this.books) {
-        if (book.due !== null && now >= book.due) this.resyncBook(id, book.error ?? '重新订阅盘口');
-        else if (book.due === null && !book.synced && now - book.askedAt > BOOK_SYNC_TIMEOUT_MS) this.resyncBook(id, '盘口快照超时，重新订阅');
-        else if (book.synced && now - book.lastAt > DEPTH_MAX_GAP_MS) this.resyncBook(id, DEPTH_EXPIRED);
+        if (mono < book.askedMono) book.askedMono = mono;
+        if (mono < book.lastMono) book.lastMono = mono;
+        if (book.dueMono !== null && mono >= book.dueMono) this.resyncBook(id, book.error ?? '重新订阅盘口');
+        else if (book.dueMono === null && !book.synced && mono - book.askedMono > BOOK_SYNC_TIMEOUT_MS) this.resyncBook(id, '盘口快照超时，重新订阅');
+        else if (book.synced && mono - book.lastMono > DEPTH_MAX_GAP_MS) this.resyncBook(id, DEPTH_EXPIRED);
       }
       for (const id of [...this.tickers.keys()]) this.expireTicker(id, now);
     }
@@ -636,17 +706,21 @@ export class LighterStream implements LiveStream {
 
   private receive(data: unknown): void {
     if (typeof data !== 'string') return;
-    const now = this.now();
-    this.state.lastMessageAt = now;
-    this.state.bytes += data.length;
-    const message = object(JSON.parse(data));
+    let parsed: unknown;
+    try { parsed = JSON.parse(data); } catch (error) { this.state.lastError = errorText(error); return; }
+    const message = object(parsed);
     if (!message) return;
     const type = message.type, channel = typeof message.channel === 'string' ? message.channel : '';
-    if (type === 'ping') { this.send({ type: 'pong' }); return; }
     if (type === 'error' || object(message.error)) { this.state.lastError = JSON.stringify(message).slice(0, 200); return; }
+    const now = this.now(), mono = this.mono();
+    this.handleWallRollback(now);
+    this.state.lastMessageAt = now;
+    this.lastMessageMono = mono;
+    this.state.bytes += data.length;
+    if (type === 'ping') { this.send({ type: 'pong' }); return; }
     if ((type === 'subscribed/order_book' || type === 'update/order_book') && channel.startsWith('order_book:')) {
       const id = Number(channel.slice('order_book:'.length));
-      if (Number.isSafeInteger(id)) this.mergeBook(id, object(message.order_book), type === 'subscribed/order_book', now);
+      if (Number.isSafeInteger(id)) this.mergeBook(id, object(message.order_book), type === 'subscribed/order_book', now, mono);
       return;
     }
     if ((type === 'subscribed/ticker' || type === 'update/ticker') && channel.startsWith('ticker:')) {
@@ -662,7 +736,7 @@ export class LighterStream implements LiveStream {
       if (snapshot) {
         // 快照之后的状态才可用；首个快照开新区间，定期重订阅的快照延续当前区间。
         if (firstSnapshot) this.topSegments.push({ start: now, end: null });
-        this.lastRefresh = now;
+        this.lastRefreshMono = mono;
         this.attempt = 0;
       }
       if (!this.topSegments.length || this.topSegments.at(-1)!.end !== null) return;
@@ -675,16 +749,16 @@ export class LighterStream implements LiveStream {
     }
   }
 
-  private mergeBook(id: number, value: Record<string, unknown> | null, snapshot: boolean, now: number): void {
+  private mergeBook(id: number, value: Record<string, unknown> | null, snapshot: boolean, now: number, mono = this.mono()): void {
     const book = this.books.get(id);
     if (!book || !value || (!snapshot && !book.synced)) return;
     if (value.code !== undefined && value.code !== 0) { this.resyncBook(id, `盘口消息无效（code ${String(value.code).slice(0, 20)}）`); return; }
     const nonce = Number.isSafeInteger(value.nonce) ? value.nonce as number : null;
     if (snapshot) {
-      book.bids.clear(); book.asks.clear(); book.synced = true; book.error = null; book.due = null; book.bidFloor = book.askCeil = null;
+      book.bids.clear(); book.asks.clear(); book.synced = true; book.error = null; book.due = null; book.dueMono = null; book.bidFloor = book.askCeil = null;
       book.bestBid = book.bestAsk = null; book.cachedDepth = null; book.updatedAt = null;
     } else {
-      if (now - book.lastAt > DEPTH_MAX_GAP_MS) { this.resyncBook(id, DEPTH_EXPIRED); return; }
+      if (mono - book.lastMono > DEPTH_MAX_GAP_MS) { this.resyncBook(id, DEPTH_EXPIRED); return; }
       // begin_nonce 应等于上一条的 nonce；对不上说明漏了增量。
       if (book.nonce !== null && (value.begin_nonce !== book.nonce || nonce === null || nonce < book.nonce)) { this.resyncBook(id, '盘口增量不连续，重新订阅'); return; }
     }
@@ -728,6 +802,7 @@ export class LighterStream implements LiveStream {
     if (book.bidFloor !== null && book.bids.size < BOOK_KEEP_LEVELS / 2 || book.askCeil !== null && book.asks.size < BOOK_KEEP_LEVELS / 2) { this.resyncBook(id, '裁剪后的盘口变浅，重新订阅'); return; }
     if (book.bestBid !== null && book.bestAsk !== null && book.bestBid < book.bestAsk) {
       book.lastAt = now;
+      book.lastMono = mono;
       this.marketHealth.received(now, this.topSegments.at(-1));
       book.error = null;
       if (book.cachedDepth) book.cachedDepth.current = false;
@@ -848,8 +923,12 @@ export class LighterStream implements LiveStream {
     const seen = this.statsTop.get(id);
     const bid = field('best_bid_price'), ask = field('best_ask_price');
     const mark = positiveDecimal(item.mark_price), index = positiveDecimal(item.index_price), rate = field('current_funding_rate');
-    const bidAt = bid != null ? now : seen?.bidAt ?? -Infinity, askAt = ask != null ? now : seen?.askAt ?? -Infinity;
-    const quoted = { bid: bid ?? seen?.bid ?? 0, ask: ask ?? seen?.ask ?? 0, bidAt, askAt, at: Math.min(bidAt, askAt) };
+    // 显式携带 null/""/<=0 表示该侧价格已清空，绝不沿用旧买/卖一；仅缺省字段（undefined）沿用上次值。
+    const bidVal = bid === undefined ? (seen?.bid ?? 0) : (bid !== null && bid > 0 ? bid : 0);
+    const askVal = ask === undefined ? (seen?.ask ?? 0) : (ask !== null && ask > 0 ? ask : 0);
+    const bidAt = bid === undefined ? (seen?.bidAt ?? -Infinity) : (bidVal > 0 ? now : -Infinity);
+    const askAt = ask === undefined ? (seen?.askAt ?? -Infinity) : (askVal > 0 ? now : -Infinity);
+    const quoted = { bid: bidVal, ask: askVal, bidAt, askAt, at: Math.min(bidAt, askAt) };
     this.statsTop.set(id, quoted);
     const validQuote = bid != null && ask != null ? bid > 0 && ask >= bid : (bid ?? ask ?? 0) > 0;
     if (validQuote || mark !== null || index !== null || rate != null) this.marketHealth.received(now, this.topSegments.at(-1));
@@ -901,7 +980,12 @@ export class LighterStream implements LiveStream {
     }
     this.state.connected = false;
     this.marketHealth.disconnect();
-    this.lastRefresh = null;
+    this.lastPingMono = null;
+    this.lastRefreshMono = null;
+    this.lastMessageMono = null;
+    this.connectedMono = null;
+    this.connectingMono = null;
+    this.lastWallAt = null;
     if (socket) { socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null; try { socket.close(); } catch { /* 已关闭 */ } }
     if (reason) { this.state.lastError = reason; this.state.reconnects++; }
     if (!this.closed && reason !== null) this.schedule();
@@ -1017,40 +1101,50 @@ export class HyperliquidHub {
   private attempt = 0;
   private connected = false;
   private connectingAt: number | null = null;
-  private connectedAt: number | null = null;
+  private connectingMono: number | null = null;
+  private connectedMono: number | null = null;
   private lastMessageAt: number | null = null;
-  private lastPing: number | null = null;
-  private pendingPingAt: number | null = null;
-  private pendingSubscribes: { key: string; at: number }[] = [];
-  private lastPong: { at: number; rtt: number } | null = null;
-  private verifiedLowRtt: { at: number; rtt: number } | null = null;
+  private lastMessageMono: number | null = null;
+  private lastPingMono: number | null = null;
+  private pendingPingMono: number | null = null;
+  private pendingSubscribes: { key: string; monoAt: number }[] = [];
+  private lastPong: { monoAt: number; rtt: number } | null = null;
+  private verifiedLowRtt: { monoAt: number; rtt: number } | null = null;
   private verifiedPositiveBiasMs: number | null = null;
   private minSegmentRawLagMs: number | null = null;
-  private historicalMinRawLag: { value: number; at: number } | null = null;
-  private latestRawLag: { at: number; rawLag: number } | null = null;
-  private recentDeliveryLags: { at: number; lag: number; rawLag: number }[] = [];
-  private highLagSince: number | null = null;
-  private lastHighLagAt: number | null = null;
+  private historicalMinRawLag: { value: number; monoAt: number } | null = null;
+  private latestRawLag: { monoAt: number; rawLag: number } | null = null;
+  private recentDeliveryLags: { monoAt: number; lag: number; rawLag: number }[] = [];
+  private highLagSinceMono: number | null = null;
+  private lastHighLagMono: number | null = null;
   private highLagSamples = 0;
   private pendingHighLagMs: number | null = null;
-  private lastLagReconnectAt = -Infinity;
+  private lastLagReconnectMono = -Infinity;
+  private readonly seenBboCoins = new Set<string>();
+  private readonly bboSubMono = new Map<string, number>();
   private wirePostId = 0;
   private readonly wirePosts = new Map<number, { stream: HyperliquidStream; localId: number }>();
-  private confirms: number[] = [];
+  private confirmsMono: number[] = [];
   private readonly streams = new Set<HyperliquidStream>();
-  private readonly options: { url?: string; connect: Connect; now?: () => number; log?: (line: string) => void };
+  private readonly options: { url?: string; connect: Connect; now?: () => number; monoNow?: () => number; log?: (line: string) => void };
 
-  constructor(options: { url?: string; connect: Connect; now?: () => number; log?: (line: string) => void }) {
+  constructor(options: { url?: string; connect: Connect; now?: () => number; monoNow?: () => number; log?: (line: string) => void }) {
     this.options = options;
     this.url = options.url ?? ENTROPY_ENDPOINTS.stream;
   }
 
   private now(): number { return (this.options.now ?? Date.now)(); }
+  private mono(): number {
+    if (this.options.monoNow) return this.options.monoNow();
+    if (this.options.now && this.options.now !== Date.now) return this.options.now();
+    return performance.now();
+  }
   hasActiveTransport(): boolean { return this.socket !== null || this.retry !== null; }
   isConnected(): boolean { return this.connected; }
+  resetCoinBboWarm(coin: string): void { this.seenBboCoins.delete(coin); }
 
   private resetLagState(): void {
-    this.pendingPingAt = null;
+    this.pendingPingMono = null;
     this.pendingSubscribes = [];
     this.lastPong = null;
     this.verifiedLowRtt = null;
@@ -1058,10 +1152,12 @@ export class HyperliquidHub {
     this.minSegmentRawLagMs = null;
     this.latestRawLag = null;
     this.recentDeliveryLags = [];
-    this.highLagSince = null;
-    this.lastHighLagAt = null;
+    this.highLagSinceMono = null;
+    this.lastHighLagMono = null;
     this.highLagSamples = 0;
     this.pendingHighLagMs = null;
+    this.seenBboCoins.clear();
+    this.bboSubMono.clear();
   }
 
   attach(stream: HyperliquidStream): void {
@@ -1123,26 +1219,37 @@ export class HyperliquidHub {
     if (this.socket?.readyState === 1) {
       const m = object(message);
       if (m?.method === 'subscribe' || m?.method === 'unsubscribe') {
-        const now = this.now();
-        while (this.pendingSubscribes.length > 0 && now - this.pendingSubscribes[0]!.at > TOP_MAX_AGE_MS) {
+        const mono = this.mono();
+        while (this.pendingSubscribes.length > 0 && mono - this.pendingSubscribes[0]!.monoAt > TOP_MAX_AGE_MS) {
           this.pendingSubscribes.shift();
         }
         if (this.pendingSubscribes.length >= 256) this.pendingSubscribes.shift();
-        this.pendingSubscribes.push({ key: controlSubscriptionKey(m.method, m.subscription), at: now });
+        this.pendingSubscribes.push({ key: controlSubscriptionKey(m.method, m.subscription), monoAt: mono });
+        const sub = object(m.subscription);
+        if (sub?.type === 'bbo' && typeof sub.coin === 'string') {
+          this.seenBboCoins.delete(sub.coin);
+          if (m.method === 'subscribe') this.bboSubMono.set(sub.coin, mono);
+          else this.bboSubMono.delete(sub.coin);
+        }
       }
-      this.socket.send(JSON.stringify(message));
+      try {
+        this.socket.send(JSON.stringify(message));
+      } catch (error) {
+        this.dropAll(`发送异常：${errorText(error)}`);
+      }
     }
   }
 
-  canSendConfirm(now: number): boolean {
-    this.confirms = this.confirms.filter(at => now - at < 60_000);
-    return this.confirms.length < ENTROPY_CONFIRM_PER_MIN;
+  canSendConfirm(_now?: number): boolean {
+    const mono = this.mono();
+    this.confirmsMono = this.confirmsMono.filter(at => mono >= at && mono - at < 60_000);
+    return this.confirmsMono.length < ENTROPY_CONFIRM_PER_MIN;
   }
 
-  sendPost(stream: HyperliquidStream, localId: number, coin: string, now: number): void {
+  sendPost(stream: HyperliquidStream, localId: number, coin: string, _now?: number): void {
     const wireId = ++this.wirePostId;
     this.wirePosts.set(wireId, { stream, localId });
-    this.confirms.push(now);
+    this.confirmsMono.push(this.mono());
     this.sendRaw({ method: 'post', id: wireId, request: { type: 'info', payload: { type: 'l2Book', coin } } });
   }
 
@@ -1155,14 +1262,14 @@ export class HyperliquidHub {
     }
   }
 
-  private clockBiasMs(now = this.now()): number {
+  private clockBiasMs(mono = this.mono()): number {
     if (this.minSegmentRawLagMs !== null && this.minSegmentRawLagMs < 0) {
       return Math.max(-HL_MAX_POSITIVE_CLOCK_BIAS_MS, this.minSegmentRawLagMs);
     }
     if (this.verifiedPositiveBiasMs !== null && this.minSegmentRawLagMs !== null) {
       let cap = Math.min(HL_MAX_POSITIVE_CLOCK_BIAS_MS, Math.max(0, this.minSegmentRawLagMs), this.verifiedPositiveBiasMs);
-      if (this.historicalMinRawLag !== null && now - this.historicalMinRawLag.at <= HL_MIN_RAW_LAG_TTL_MS) {
-        const driftAllowance = Math.round(Math.max(0, now - this.historicalMinRawLag.at) * 0.0001);
+      if (this.historicalMinRawLag !== null && mono >= this.historicalMinRawLag.monoAt && mono - this.historicalMinRawLag.monoAt <= HL_MIN_RAW_LAG_TTL_MS) {
+        const driftAllowance = Math.round(Math.max(0, mono - this.historicalMinRawLag.monoAt) * 0.0001);
         cap = Math.min(cap, Math.max(0, this.historicalMinRawLag.value + driftAllowance));
       }
       return cap;
@@ -1170,26 +1277,26 @@ export class HyperliquidHub {
     return 0;
   }
 
-  noteControlRtt(now: number, rtt: number, isPong = false): void {
+  noteControlRtt(_now: number, rtt: number, isPong = false, mono = this.mono()): void {
     if (!Number.isFinite(rtt) || rtt < 0 || rtt > ENTROPY_SILENCE_MS) return;
     if (isPong) {
-      this.lastPong = { at: now, rtt };
-      this.observeLagSample(now, rtt);
+      this.lastPong = { monoAt: mono, rtt };
+      this.observeLagSample(mono, rtt);
     }
     if (rtt <= HL_CLOCK_VERIFY_MAX_RTT_MS) {
-      this.verifiedLowRtt = { at: now, rtt };
-      if (this.latestRawLag && Math.abs(now - this.latestRawLag.at) <= HL_CLOCK_PAIR_WINDOW_MS && this.latestRawLag.rawLag > rtt) {
-        const prevBias = this.clockBiasMs(now);
+      this.verifiedLowRtt = { monoAt: mono, rtt };
+      if (this.latestRawLag && Math.abs(mono - this.latestRawLag.monoAt) <= HL_CLOCK_PAIR_WINDOW_MS && this.latestRawLag.rawLag > rtt) {
+        const prevBias = this.clockBiasMs(mono);
         const candidate = Math.min(HL_MAX_POSITIVE_CLOCK_BIAS_MS, Math.max(0, this.latestRawLag.rawLag - rtt));
         this.verifiedPositiveBiasMs = this.verifiedPositiveBiasMs === null ? candidate : Math.min(this.verifiedPositiveBiasMs, candidate);
-        const nextBias = this.clockBiasMs(now);
+        const nextBias = this.clockBiasMs(mono);
         if (nextBias > prevBias) {
           for (const sample of this.recentDeliveryLags) {
             sample.lag = Math.max(0, sample.rawLag - nextBias);
           }
           if (Math.max(0, this.latestRawLag.rawLag - nextBias) < HL_LAG_RECOVER_MS && (!isPong || rtt < HL_LAG_RECOVER_MS)) {
-            this.highLagSince = null;
-            this.lastHighLagAt = null;
+            this.highLagSinceMono = null;
+            this.lastHighLagMono = null;
             this.highLagSamples = 0;
             this.pendingHighLagMs = null;
           }
@@ -1198,101 +1305,116 @@ export class HyperliquidHub {
     }
   }
 
-  private observeLagSample(now: number, lagMs: number): void {
+  private observeLagSample(mono: number, lagMs: number): void {
     if (!Number.isFinite(lagMs)) return;
     if (lagMs >= HL_LAG_HIGH_MS) {
-      if (this.lastHighLagAt !== null && now - this.lastHighLagAt > HL_LAG_SPIKE_GAP_MS) {
-        this.highLagSince = now;
+      if (this.lastHighLagMono !== null && (mono < this.lastHighLagMono || mono - this.lastHighLagMono > HL_LAG_SPIKE_GAP_MS)) {
+        this.highLagSinceMono = mono;
         this.highLagSamples = 1;
       } else {
-        this.highLagSince ??= now;
+        this.highLagSinceMono ??= mono;
         this.highLagSamples++;
       }
-      this.lastHighLagAt = now;
+      this.lastHighLagMono = mono;
       this.pendingHighLagMs = lagMs;
-    } else if (lagMs < HL_LAG_RECOVER_MS || (this.lastHighLagAt !== null && now - this.lastHighLagAt > HL_RECENT_LAG_WINDOW_MS)) {
-      this.highLagSince = null;
-      this.lastHighLagAt = null;
+    } else if (lagMs < HL_LAG_RECOVER_MS || (this.lastHighLagMono !== null && mono - this.lastHighLagMono > HL_RECENT_LAG_WINDOW_MS)) {
+      this.highLagSinceMono = null;
+      this.lastHighLagMono = null;
       this.highLagSamples = 0;
       this.pendingHighLagMs = null;
     }
   }
 
-  private maybeReconnectOnHighLag(now: number): boolean {
-    if (!this.connected || this.connectedAt === null || this.highLagSince === null) return false;
-    if (now - this.connectedAt < HL_LAG_GRACE_MS) return false;
-    if (now - this.lastLagReconnectAt < HL_LAG_RECONNECT_COOLDOWN_MS) return false;
-    if (this.highLagSamples < HL_LAG_MIN_SAMPLES || now - this.highLagSince < HL_LAG_SUSTAIN_MS) return false;
+  private maybeReconnectOnHighLag(mono: number): boolean {
+    if (!this.connected || this.connectedMono === null || this.highLagSinceMono === null) return false;
+    if (mono - this.connectedMono < HL_LAG_GRACE_MS) return false;
+    if (mono - this.lastLagReconnectMono < HL_LAG_RECONNECT_COOLDOWN_MS) return false;
+    if (this.highLagSamples < HL_LAG_MIN_SAMPLES || mono - this.highLagSinceMono < HL_LAG_SUSTAIN_MS) return false;
     const lagMs = Math.round(this.pendingHighLagMs ?? HL_LAG_HIGH_MS);
-    this.lastLagReconnectAt = now;
+    this.lastLagReconnectMono = mono;
     this.options.log?.(`varlighter: Hyperliquid 共享行情流延迟持续过高（${lagMs} ms），主动重连`);
     this.dropAll('行情推送延迟过高，主动重连');
     return true;
   }
 
-  noteSourceTime(now: number, time: unknown, allowPositiveCalibration = false): CalibratedSourceTime | null {
+  noteSourceTime(now: number, time: unknown, allowPositiveCalibration = false, recordForLagGate = true, mono = this.mono()): CalibratedSourceTime | null {
     if (typeof time !== 'number' || !Number.isSafeInteger(time) || time <= 0) return null;
     const rawLag = now - time;
     if (Math.abs(rawLag) > 600_000) return null;
+    if (!recordForLagGate) {
+      // 建连后每币种首条缓存 bbo 仅计算交付延迟，不写入共享门禁样本、不触发慢流重连（§77.1）。
+      const deliveryLagMs = Math.max(0, rawLag - this.clockBiasMs(mono));
+      return { src: time, rawLag, deliveryLagMs };
+    }
     this.minSegmentRawLagMs = this.minSegmentRawLagMs === null ? rawLag : Math.min(this.minSegmentRawLagMs, rawLag);
     if (
       this.historicalMinRawLag === null
-      || now - this.historicalMinRawLag.at > HL_MIN_RAW_LAG_TTL_MS
+      || mono < this.historicalMinRawLag.monoAt
+      || mono - this.historicalMinRawLag.monoAt > HL_MIN_RAW_LAG_TTL_MS
       || rawLag <= this.historicalMinRawLag.value
     ) {
-      this.historicalMinRawLag = { value: rawLag, at: now };
+      this.historicalMinRawLag = { value: rawLag, monoAt: mono };
     }
     if (allowPositiveCalibration) {
-      this.latestRawLag = { at: now, rawLag };
-      if (rawLag > 0 && this.verifiedLowRtt && Math.abs(now - this.verifiedLowRtt.at) <= HL_CLOCK_PAIR_WINDOW_MS && rawLag > this.verifiedLowRtt.rtt) {
+      this.latestRawLag = { monoAt: mono, rawLag };
+      if (rawLag > 0 && this.verifiedLowRtt && Math.abs(mono - this.verifiedLowRtt.monoAt) <= HL_CLOCK_PAIR_WINDOW_MS && rawLag > this.verifiedLowRtt.rtt) {
         const candidate = Math.min(HL_MAX_POSITIVE_CLOCK_BIAS_MS, Math.max(0, rawLag - this.verifiedLowRtt.rtt));
         this.verifiedPositiveBiasMs = this.verifiedPositiveBiasMs === null ? candidate : Math.min(this.verifiedPositiveBiasMs, candidate);
       }
     }
-    const deliveryLagMs = Math.max(0, rawLag - this.clockBiasMs(now));
-    this.recentDeliveryLags.push({ at: now, lag: deliveryLagMs, rawLag });
-    const cutoff = now - HL_RECENT_LAG_WINDOW_MS;
-    while (this.recentDeliveryLags.length > 8 || (this.recentDeliveryLags.length > 0 && this.recentDeliveryLags[0]!.at < cutoff)) {
+    const deliveryLagMs = Math.max(0, rawLag - this.clockBiasMs(mono));
+    this.recentDeliveryLags.push({ monoAt: mono, lag: deliveryLagMs, rawLag });
+    const cutoff = mono - HL_RECENT_LAG_WINDOW_MS;
+    while (this.recentDeliveryLags.length > 8 || (this.recentDeliveryLags.length > 0 && this.recentDeliveryLags[0]!.monoAt < cutoff)) {
       this.recentDeliveryLags.shift();
     }
-    this.observeLagSample(now, deliveryLagMs);
+    this.observeLagSample(mono, deliveryLagMs);
     return { src: time, rawLag, deliveryLagMs };
   }
 
-  recentSourceLagMs(now = this.now()): number | null {
+  recentSourceLagMs(_now?: number): number | null {
     if (!this.connected) return null;
-    const cutoff = now - HL_RECENT_LAG_WINDOW_MS;
-    while (this.recentDeliveryLags.length > 0 && this.recentDeliveryLags[0]!.at < cutoff) {
+    const mono = this.mono();
+    const cutoff = mono - HL_RECENT_LAG_WINDOW_MS;
+    while (this.recentDeliveryLags.length > 0 && (this.recentDeliveryLags[0]!.monoAt < cutoff || this.recentDeliveryLags[0]!.monoAt > mono)) {
       this.recentDeliveryLags.shift();
     }
     const latestMarketLag = this.recentDeliveryLags.at(-1)?.lag ?? null;
-    const pongLag = this.lastPong && this.lastPong.at >= cutoff ? this.lastPong.rtt : null;
+    const pongLag = this.lastPong && this.lastPong.monoAt >= cutoff && this.lastPong.monoAt <= mono ? this.lastPong.rtt : null;
     if (latestMarketLag !== null && pongLag !== null) return Math.max(latestMarketLag, pongLag);
     return latestMarketLag ?? pongLag;
   }
 
-  tickTransport(now: number): boolean {
-    if (this.connected && this.lastMessageAt !== null && now - this.lastMessageAt > ENTROPY_SILENCE_MS) {
-      this.dropAll('长时间没有消息');
-      return false;
+  tickTransport(_now?: number): boolean {
+    const mono = this.mono();
+    if (this.connected && this.lastMessageMono !== null) {
+      if (mono < this.lastMessageMono) this.lastMessageMono = mono;
+      else if (mono - this.lastMessageMono > ENTROPY_SILENCE_MS) {
+        this.dropAll('长时间没有消息');
+        return false;
+      }
     }
-    if (!this.connected && this.socket && this.connectingAt !== null && now - this.connectingAt > CONNECT_TIMEOUT_MS) {
-      this.dropAll('连接超时');
-      return false;
+    if (!this.connected && this.socket && this.connectingMono !== null) {
+      if (mono < this.connectingMono) this.connectingMono = mono;
+      else if (mono - this.connectingMono > CONNECT_TIMEOUT_MS) {
+        this.dropAll('连接超时');
+        return false;
+      }
     }
     if (!this.connected) return false;
-    if (this.maybeReconnectOnHighLag(now)) return false;
-    const idlePing = this.lastMessageAt !== null
-      && now - this.lastMessageAt >= ENTROPY_IDLE_PING_MS
-      && now - (this.lastPing ?? 0) >= ENTROPY_IDLE_PING_MS;
-    const clockVerifyPing = this.pendingPingAt === null
+    if (this.maybeReconnectOnHighLag(mono)) return false;
+    if (this.lastPingMono !== null && mono < this.lastPingMono) this.lastPingMono = mono;
+    const idlePing = this.lastMessageMono !== null
+      && mono - this.lastMessageMono >= ENTROPY_IDLE_PING_MS
+      && (this.lastPingMono === null || mono - this.lastPingMono >= ENTROPY_IDLE_PING_MS);
+    const clockVerifyPing = this.pendingPingMono === null
       && this.verifiedPositiveBiasMs === null
       && this.minSegmentRawLagMs !== null
       && this.minSegmentRawLagMs > MAX_L2_SRC_LAG_MS
-      && (this.lastPing === null || now - this.lastPing >= ENTROPY_IDLE_PING_MS);
-    if (now - (this.lastPing ?? 0) >= ENTROPY_PING_MS || idlePing || clockVerifyPing) {
-      this.lastPing = now;
-      this.pendingPingAt = now;
+      && (this.lastPingMono === null || mono - this.lastPingMono >= ENTROPY_IDLE_PING_MS);
+    if (this.lastPingMono === null || mono - this.lastPingMono >= ENTROPY_PING_MS || idlePing || clockVerifyPing) {
+      this.lastPingMono = mono;
+      this.pendingPingMono = mono;
       this.sendRaw({ method: 'ping' });
     }
     return true;
@@ -1314,20 +1436,22 @@ export class HyperliquidHub {
       this.schedule();
       return;
     }
-    const now = this.now();
+    const now = this.now(), mono = this.mono();
     this.socket = socket;
     this.connectingAt = now;
+    this.connectingMono = mono;
     this.connected = false;
-    this.connectedAt = null;
-    this.lastPing = null;
+    this.connectedMono = null;
+    this.lastPingMono = null;
     this.resetLagState();
     for (const stream of this.streams) stream._onHubConnecting(now);
     socket.onopen = () => {
       if (this.socket !== socket) return;
-      const t = this.now();
+      const t = this.now(), m = this.mono();
       this.connected = true;
-      this.connectedAt = t;
+      this.connectedMono = m;
       this.lastMessageAt = t;
+      this.lastMessageMono = m;
       this.resetLagState();
       for (const stream of this.streams) stream._onHubOpen(t);
     };
@@ -1349,12 +1473,27 @@ export class HyperliquidHub {
     }
   }
 
+  private markHubAlive(now: number, mono: number, byteLen: number, byteReceivers?: readonly HyperliquidStream[]): void {
+    this.lastMessageAt = now;
+    this.lastMessageMono = mono;
+    this.attempt = 0;
+    if (byteReceivers && byteReceivers.length > 0) {
+      // 共享 Hub 下按归属流记入站字节，避免 io/xyz 双计同一物理帧字节数；未归属流仅更新存活与连接段。
+      const primary = byteReceivers[0]!;
+      for (const stream of this.streams) {
+        stream._onHubFrameMeta(now, stream === primary ? byteLen : 0);
+      }
+      return;
+    }
+    let first = true;
+    for (const stream of this.streams) {
+      stream._onHubFrameMeta(now, first ? byteLen : 0);
+      first = false;
+    }
+  }
+
   private receive(data: unknown): void {
     if (typeof data !== 'string') return;
-    const now = this.now();
-    this.lastMessageAt = now;
-    this.attempt = 0;
-    for (const stream of this.streams) stream._onHubFrameMeta(now, data.length);
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);
@@ -1366,25 +1505,29 @@ export class HyperliquidHub {
     const message = object(parsed);
     if (!message) return;
     const channel = message.channel, payload = object(message.data);
+    // 畸形帧与 error 帧绝不刷新 lastMessageAt、不开 Segment、不清零重连退避 attempt（L228）。
     if (channel === 'error') {
       const errText = String(message.data).slice(0, 200);
       for (const stream of this.streams) stream._onHubError(errText);
       return;
     }
+    const now = this.now(), mono = this.mono();
     if (channel === 'pong') {
-      if (this.pendingPingAt !== null) {
-        const rtt = now - this.pendingPingAt;
-        this.pendingPingAt = null;
-        this.noteControlRtt(now, rtt, true);
+      this.markHubAlive(now, mono, data.length);
+      if (this.pendingPingMono !== null) {
+        const rtt = mono - this.pendingPingMono;
+        this.pendingPingMono = null;
+        this.noteControlRtt(now, rtt, true, mono);
       }
-      this.maybeReconnectOnHighLag(now);
+      this.maybeReconnectOnHighLag(mono);
       return;
     }
     if (channel === 'subscriptionResponse') {
-      while (this.pendingSubscribes.length > 0 && now - this.pendingSubscribes[0]!.at > TOP_MAX_AGE_MS) {
+      this.markHubAlive(now, mono, data.length);
+      while (this.pendingSubscribes.length > 0 && mono - this.pendingSubscribes[0]!.monoAt > TOP_MAX_AGE_MS) {
         this.pendingSubscribes.shift();
       }
-      let matched: { key: string; at: number } | undefined;
+      let matched: { key: string; monoAt: number } | undefined;
       if (payload?.subscription !== undefined) {
         const key = controlSubscriptionKey(typeof payload.method === 'string' ? payload.method : 'subscribe', payload.subscription);
         const idx = this.pendingSubscribes.findIndex(item => item.key === key);
@@ -1392,28 +1535,30 @@ export class HyperliquidHub {
       } else {
         matched = this.pendingSubscribes.shift();
       }
-      if (matched) this.noteControlRtt(now, now - matched.at, false);
+      if (matched) this.noteControlRtt(now, mono - matched.monoAt, false, mono);
       return;
     }
     if (channel === 'post' && payload) {
       const wireId = typeof payload.id === 'number' ? payload.id : undefined;
       const entry = wireId !== undefined ? this.wirePosts.get(wireId) : undefined;
+      this.markHubAlive(now, mono, data.length, entry ? [entry.stream] : undefined);
       if (!entry) return;
       this.wirePosts.delete(wireId!);
       try {
-        entry.stream._onHubPost(now, entry.localId, payload);
+        entry.stream._onHubPost(now, entry.localId, payload, mono);
       } catch (error) {
         entry.stream._onHubError(errorText(error));
       }
-      this.maybeReconnectOnHighLag(now);
+      this.maybeReconnectOnHighLag(mono);
       return;
     }
     if (channel === 'trades' && Array.isArray(message.data)) {
-      const parsed = parseHyperliquidTrades(message.data, now);
-      if (!parsed.length) return;
+      this.markHubAlive(now, mono, data.length);
+      const parsedTrades = parseHyperliquidTrades(message.data, now);
+      if (!parsedTrades.length) return;
       for (const stream of this.streams) {
         try {
-          stream._onHubTrades(parsed);
+          stream._onHubTrades(parsedTrades);
         } catch (error) {
           stream._onHubError(errorText(error));
         }
@@ -1423,16 +1568,33 @@ export class HyperliquidHub {
     if ((channel === 'bbo' || channel === 'activeAssetCtx' || channel === 'l2Book') && payload) {
       const coin = typeof payload.coin === 'string' ? payload.coin : '';
       if (!coin) return;
-      const calibrated = (channel === 'bbo' || channel === 'l2Book') ? this.noteSourceTime(now, payload.time, channel === 'l2Book') : null;
+      // 先过滤币种归属再采样延迟；未归属币种残帧与每连接段每币种首条缓存 bbo 绝不污染共享门禁（§77.1）。
+      const owners: HyperliquidStream[] = [];
       for (const stream of this.streams) {
-        if (!stream._ownsCoin(coin)) continue;
+        if (stream._ownsCoin(coin)) owners.push(stream);
+      }
+      if (!owners.length) return;
+      this.markHubAlive(now, mono, data.length, owners);
+      let isInitialCachedBbo = false;
+      if (channel === 'bbo') {
+        if (!this.seenBboCoins.has(coin)) {
+          this.seenBboCoins.add(coin);
+          const subMono = this.bboSubMono.get(coin) ?? this.connectedMono;
+          // 仅跳过订阅后首 5s 内到达的交易所缓存初帧 bbo；长连超过 5s 后到来的慢帧属真实高延迟，须纳入慢流门禁。
+          isInitialCachedBbo = subMono !== null && mono >= subMono && mono - subMono <= 5_000;
+        }
+      }
+      const calibrated = (channel === 'bbo' || channel === 'l2Book')
+        ? this.noteSourceTime(now, payload.time, channel === 'l2Book', !isInitialCachedBbo, mono)
+        : null;
+      for (const stream of owners) {
         try {
-          stream._onHubMarket(channel, coin, payload, now, calibrated);
+          stream._onHubMarket(channel, coin, payload, now, calibrated, mono);
         } catch (error) {
           stream._onHubError(errorText(error));
         }
       }
-      this.maybeReconnectOnHighLag(now);
+      if (!isInitialCachedBbo) this.maybeReconnectOnHighLag(mono);
     }
   }
 
@@ -1443,8 +1605,10 @@ export class HyperliquidHub {
     if (this.retry) { clearTimeout(this.retry); this.retry = null; }
     this.connected = false;
     this.connectingAt = null;
-    this.connectedAt = null;
-    this.lastPing = null;
+    this.connectingMono = null;
+    this.connectedMono = null;
+    this.lastMessageMono = null;
+    this.lastPingMono = null;
     this.wirePosts.clear();
     this.resetLagState();
     if (socket) {
@@ -1479,7 +1643,8 @@ export class HyperliquidStream implements LiveStream {
   private readonly hub: HyperliquidHub;
   private attached = false;
   private closed = false;
-  private readonly top = new Map<number, TopPoint[]>();
+  /** 支持显式撤销事件（quote: null）：全量 l2Book 空侧/倒挂或非确认空侧 bbo 立即撤销旧一档（L100）。 */
+  private readonly top = new Map<number, { at: number; quote: TopPoint | null }[]>();
   private readonly topChanges = new Map<number, number[]>();
   private readonly ctx = new Map<number, CtxPoint[]>();
   private readonly liveTopSizes = new Map<number, LiveTopSize>();
@@ -1489,6 +1654,8 @@ export class HyperliquidStream implements LiveStream {
   private cachedMedianLag: number | null = null;
   private medianLagDirty = false;
   private readonly segments: Segment[] = [];
+  private lastWallAt: number | null = null;
+  private confirmCursor = 0;
   private readonly marketHealth = new MarketDataHealth();
   private state: Omit<StreamStatus, 'markets'> = { connected: false, connectedAt: null, lastMessageAt: null, reconnects: 0, lastError: null, bytes: 0, bytesSince: null };
   /** 订阅的市场：编号 → 完整代码（io:AAPL / xyz:AAPL）。 */
@@ -1501,28 +1668,33 @@ export class HyperliquidStream implements LiveStream {
   private readonly tradeIdByCoin = new Map<string, number>();
   /** 每个币种最近已见成交 tid（断线重连保留以过滤重推快照，仅退订时清理）。 */
   private readonly seenTids = new Map<string, Set<number>>();
-  private readonly books = new Map<string, { snapshot: DepthSnapshot | null; error: string | null; askedAt: number }>();
+  private readonly books = new Map<string, { snapshot: DepthSnapshot | null; snapshotMono: number | null; error: string | null; askedAt: number; askedMono: number }>();
   /** 已发出的订阅：`类型|代码` -> 当时下发的订阅对象（退订时原样带回 fast 等可选字段）。 */
   private readonly subscribed = new Map<string, { type: Subscription; coin: string; fast?: boolean }>();
   private fastDepth = false;
   /** 每个市场最近的确认请求，同时用于限频和识别请求期间独立到达的买卖档。 */
-  private readonly confirmations = new Map<string, BookConfirmation>();
+  private readonly confirmations = new Map<string, BookConfirmation & { monoAt: number }>();
   private postId = 0;
-  private readonly posts = new Map<number, BookConfirmation>();
+  private readonly posts = new Map<number, BookConfirmation & { monoAt: number }>();
   private historyMs = HISTORY_MS;
-  private readonly options: { url?: string; venue?: HyperliquidVenue; hub?: HyperliquidHub; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; onTrades?: TradeListener; fastDepth?: boolean };
-  constructor(options: { url?: string; venue?: HyperliquidVenue; hub?: HyperliquidHub; connect: Connect; now?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; onTrades?: TradeListener; fastDepth?: boolean }) {
+  private readonly options: { url?: string; venue?: HyperliquidVenue; hub?: HyperliquidHub; connect: Connect; now?: () => number; monoNow?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; onTrades?: TradeListener; fastDepth?: boolean };
+  constructor(options: { url?: string; venue?: HyperliquidVenue; hub?: HyperliquidHub; connect: Connect; now?: () => number; monoNow?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; onTrades?: TradeListener; fastDepth?: boolean }) {
     this.options = options;
     this.fastDepth = Boolean(options.fastDepth);
     const wantedUrl = options.url ?? ENTROPY_ENDPOINTS.stream;
     this.hub = options.hub && options.hub.url === wantedUrl
       ? options.hub
-      : new HyperliquidHub({ url: options.url, connect: options.connect, now: options.now, log: options.log });
+      : new HyperliquidHub({ url: options.url, connect: options.connect, now: options.now, monoNow: options.monoNow, log: options.log });
   }
   setHistoryMs(ms: number): void {
     if (Number.isFinite(ms)) this.historyMs = Math.max(60_000, Math.min(HISTORY_MS, Math.trunc(ms)));
   }
   private now(): number { return (this.options.now ?? Date.now)(); }
+  private mono(): number {
+    if (this.options.monoNow) return this.options.monoNow();
+    if (this.options.now && this.options.now !== Date.now) return this.options.now();
+    return performance.now();
+  }
   get venueName(): string { return VENUE_NAMES[this.options.venue ?? 'entropy']; }
   get running(): boolean { return !this.closed && this.attached && this.hub.hasActiveTransport(); }
   get marketCount(): number { return this.coins.size; }
@@ -1584,10 +1756,11 @@ export class HyperliquidStream implements LiveStream {
     for (const [type, coin] of wanted) {
       const key = `${type}|${coin}`;
       if (this.subscribed.has(key)) continue;
+      if (type === 'bbo') this.hub.resetCoinBboWarm(coin);
       const sub = this.subscriptionOf(type, coin);
       this.send({ method: 'subscribe', subscription: sub });
       this.subscribed.set(key, sub);
-      if (type === 'l2Book') this.books.set(coin, { snapshot: null, error: null, askedAt: this.now() });
+      if (type === 'l2Book') this.books.set(coin, { snapshot: null, snapshotMono: null, error: null, askedAt: this.now(), askedMono: this.mono() });
     }
   }
 
@@ -1614,12 +1787,13 @@ export class HyperliquidStream implements LiveStream {
     const segment = this.segmentAt(t);
     if (!segment) return null;
     const list = this.top.get(marketId) ?? [];
-    const point = lastAtOrBefore(list, t);
-    if (!point || point.at < segment.start || t - point.at > TOP_MAX_AGE_MS) return null;
+    const entry = lastAtOrBefore(list, t);
+    if (!entry?.quote || entry.at < segment.start || t - entry.quote.at > TOP_MAX_AGE_MS) return null;
+    const point = entry.quote;
     const ctx = lastAtOrBefore(this.ctx.get(marketId) ?? [], t);
     const withCtx = ctx && ctx.at >= segment.start ? { ...point, mark: ctx.mark, index: ctx.index, funding: ctx.funding } : point;
     const sizes = this.liveTopSizes.get(marketId);
-    if (point === list.at(-1) && sizes && sizes.bid === withCtx.bid && sizes.ask === withCtx.ask && t >= sizes.at && sizes.at >= withCtx.at) {
+    if (entry === list.at(-1) && sizes && sizes.bid === withCtx.bid && sizes.ask === withCtx.ask && t >= sizes.at && sizes.at >= withCtx.at) {
       return { ...withCtx, bidSz: sizes.bidSz, askSz: sizes.askSz };
     }
     return withCtx;
@@ -1663,13 +1837,13 @@ export class HyperliquidStream implements LiveStream {
     return Math.min(t, Math.max(segment.start, alive));
   }
   depth(marketId: number): DepthSnapshot | null {
-    const coin = this.depthCoins.get(marketId), snapshot = coin && this.books.get(coin)?.snapshot;
-    if (!snapshot || !this.state.connected || this.now() - snapshot.at > DEPTH_MAX_GAP_MS) return null;
+    const coin = this.depthCoins.get(marketId), book = coin ? this.books.get(coin) : undefined, snapshot = book?.snapshot;
+    if (!snapshot || !this.state.connected || book!.snapshotMono === null || this.mono() - book!.snapshotMono > DEPTH_MAX_GAP_MS) return null;
     return { ...snapshot };
   }
   depthUpdatedAt(marketId: number): number | null {
-    const coin = this.depthCoins.get(marketId), snapshot = coin && this.books.get(coin)?.snapshot;
-    if (!snapshot || !this.state.connected || this.now() - snapshot.at > DEPTH_MAX_GAP_MS) return null;
+    const coin = this.depthCoins.get(marketId), book = coin ? this.books.get(coin) : undefined, snapshot = book?.snapshot;
+    if (!snapshot || !this.state.connected || book!.snapshotMono === null || this.mono() - book!.snapshotMono > DEPTH_MAX_GAP_MS) return null;
     return snapshot.at;
   }
   depthError(marketId: number): string | null {
@@ -1677,7 +1851,7 @@ export class HyperliquidStream implements LiveStream {
     if (!coin) return '未订阅盘口';
     if (!this.state.connected) return '行情流未连接';
     const book = this.books.get(coin);
-    if (book?.snapshot && this.now() - book.snapshot.at > DEPTH_MAX_GAP_MS) return DEPTH_EXPIRED;
+    if (book?.snapshot && book.snapshotMono !== null && this.mono() - book.snapshotMono > DEPTH_MAX_GAP_MS) return DEPTH_EXPIRED;
     return book?.error ?? (book?.snapshot ? null : '等待盘口推送');
   }
   private segmentAt(t: number): Segment | null {
@@ -1702,12 +1876,19 @@ export class HyperliquidStream implements LiveStream {
   /** @internal */
   _tickStream(now: number): void {
     if (!this.state.connected) return;
+    const mono = this.mono();
     for (const [coin, book] of this.books) {
-      const expired = book.snapshot ? now - book.snapshot.at > DEPTH_MAX_GAP_MS : now - book.askedAt > BOOK_RESYNC_MAX_MS;
+      if (mono < book.askedMono) book.askedMono = mono;
+      if (book.snapshotMono !== null && mono < book.snapshotMono) book.snapshotMono = mono;
+      const expired = book.snapshot
+        ? (book.snapshotMono !== null && mono - book.snapshotMono > DEPTH_MAX_GAP_MS)
+        : (mono - book.askedMono > BOOK_RESYNC_MAX_MS);
       if (!expired) continue;
       book.error = book.snapshot ? DEPTH_EXPIRED : book.error ?? '等待盘口推送超时，重新订阅';
       book.snapshot = null;
+      book.snapshotMono = null;
       book.askedAt = now;
+      book.askedMono = mono;
       const key = `l2Book|${coin}`;
       const oldSub = this.subscribed.get(key) ?? this.subscriptionOf('l2Book', coin);
       const nextSub = this.subscriptionOf('l2Book', coin);
@@ -1715,20 +1896,31 @@ export class HyperliquidStream implements LiveStream {
       this.send({ method: 'unsubscribe', subscription: oldSub });
       this.send({ method: 'subscribe', subscription: nextSub });
     }
-    // 长时间没变化（或刚连上还没有一档）的市场发一次 l2Book 确认，每个市场每分钟最多一次，总数在共享连接上限流。
+    // 长时间没变化（或刚连上还没有一档）的市场发一次 l2Book 确认，轮询游标防止 >60 市场尾部分配饥饿。
     const segmentStart = this.segments.at(-1)?.end === null ? this.segments.at(-1)!.start : Infinity;
-    for (const [id, coin] of this.coins) {
-      if (!this.hub.canSendConfirm(now)) break;
-      const last = this.top.get(id)?.at(-1)?.at ?? -Infinity, previous = this.confirmations.get(coin);
-      if ((last >= segmentStart && now - last < ENTROPY_CONFIRM_MS) || (previous && now - previous.at < 60_000)) continue;
-      if (previous) {
-        this.posts.delete(previous.id);
-        this.hub.cancelPost(this, previous.id);
+    const entries = [...this.coins.entries()];
+    const total = entries.length;
+    if (total > 0) {
+      const start = this.confirmCursor % total;
+      let advanced = 0;
+      for (let i = 0; i < total; i++) {
+        if (!this.hub.canSendConfirm(now)) break;
+        const [id, coin] = entries[(start + i) % total]!;
+        advanced = i + 1;
+        const lastEntry = this.top.get(id)?.at(-1);
+        const last = lastEntry?.quote ? lastEntry.quote.at : -Infinity;
+        const previous = this.confirmations.get(coin);
+        if ((last >= segmentStart && now - last >= 0 && now - last < ENTROPY_CONFIRM_MS) || (previous && mono >= previous.monoAt && mono - previous.monoAt < 60_000)) continue;
+        if (previous) {
+          this.posts.delete(previous.id);
+          this.hub.cancelPost(this, previous.id);
+        }
+        const request = { id: ++this.postId, coin, at: now, monoAt: mono };
+        this.confirmations.set(coin, request);
+        this.posts.set(request.id, request);
+        this.hub.sendPost(this, request.id, coin, now);
       }
-      const request: BookConfirmation = { id: ++this.postId, coin, at: now };
-      this.confirmations.set(coin, request);
-      this.posts.set(request.id, request);
-      this.hub.sendPost(this, request.id, coin, now);
+      this.confirmCursor = (start + advanced) % total;
     }
     const cutoff = now - this.historyMs;
     for (const points of this.top.values()) prune(points, cutoff);
@@ -1771,9 +1963,22 @@ export class HyperliquidStream implements LiveStream {
   }
   /** @internal */
   _onHubFrameMeta(now: number, byteLen: number): void {
+    // 墙钟回拨时切分连接段并裁剪未来时间点，避免 segmentAt 恒 null 与二分失序（L100）。
+    if (this.lastWallAt !== null && now < this.lastWallAt) {
+      const prevWall = this.lastWallAt;
+      const last = this.segments.at(-1);
+      if (last && last.end === null) {
+        last.end = prevWall;
+        this.segments.push({ start: now, end: null });
+      }
+      for (const points of this.top.values()) trimFuture(points, now);
+      for (const points of this.topChanges.values()) trimFuture(points, now);
+      for (const points of this.ctx.values()) trimFuture(points, now);
+    }
+    this.lastWallAt = now;
     this.state.lastMessageAt = now;
     this.state.bytes += byteLen;
-    // 第一条消息打开连接区间。失联归因另按有效市场消息计时。
+    // 第一条有效消息打开连接区间。失联归因另按有效市场消息计时。
     const last = this.segments.at(-1);
     if (!last || last.end !== null) {
       this.segments.push({ start: now, end: null });
@@ -1811,12 +2016,22 @@ export class HyperliquidStream implements LiveStream {
     payload: Record<string, unknown>,
     now: number,
     calibrated: CalibratedSourceTime | null,
+    mono = this.mono(),
   ): void {
     if (channel === 'bbo') {
       const id = this.byCoin.get(coin);
       if (id === undefined) return;
       const top = readHyperliquidBbo(payload.bbo);
-      if (top) this.pushedTop(id, now, top.bid, top.ask, top.bidSz, top.askSz, calibrated);
+      if (top) {
+        this.pushedTop(id, now, top.bid, top.ask, top.bidSz, top.askSz, calibrated, false, mono);
+      } else if (Array.isArray(payload.bbo)) {
+        // 显式倒挂或畸形 bbo 数组：立即撤销旧一档，防止沿用历史报价（L100）。
+        const rawBid = positiveDecimal(object(payload.bbo[0])?.px);
+        const rawAsk = positiveDecimal(object(payload.bbo[1])?.px);
+        if (rawBid !== null && rawAsk !== null && rawBid > rawAsk) {
+          this.revokeTop(id, now);
+        }
+      }
       return;
     }
     if (channel === 'activeAssetCtx') {
@@ -1841,16 +2056,18 @@ export class HyperliquidStream implements LiveStream {
         levels = parseL2Levels(payload);
         if (book) {
           book.snapshot = depthSnapshot(levels, now, noted?.src, noted?.deliveryLagMs);
+          book.snapshotMono = mono;
           book.error = null;
         }
       } catch (error) {
-        if (book) { book.snapshot = null; book.error = errorText(error); }
-        // 单边仍可更新在途确认；先让读取深度的调用方看到快照已失效。
-        if (!levels || (levels.bids.length && levels.asks.length)) return;
+        if (book) { book.snapshot = null; book.snapshotMono = null; book.error = errorText(error); }
+        // 全量 l2Book 倒挂或空侧时必须同步撤销旧 top、liveTopSizes 与 topSources，严禁回落 BBO 或继续放行实盘（L100）。
+        if (topId !== undefined) this.revokeTop(topId, now);
+        return;
       }
       if (topId !== undefined) {
         const bid = levels.bids[0], ask = levels.asks[0];
-        this.pushedTop(topId, now, bid?.[0] ?? null, ask?.[0] ?? null, bid?.[1] ?? null, ask?.[1] ?? null, calibrated, true);
+        this.pushedTop(topId, now, bid?.[0] ?? null, ask?.[0] ?? null, bid?.[1] ?? null, ask?.[1] ?? null, calibrated, true, mono);
         if (this.options.onDepth && book?.snapshot) {
           try { this.options.onDepth(topId, { ...book.snapshot }); } catch { /* 订阅方自行防御 */ }
         }
@@ -1858,11 +2075,11 @@ export class HyperliquidStream implements LiveStream {
     }
   }
   /** @internal */
-  _onHubPost(now: number, localId: number, payload: Record<string, unknown>): void {
+  _onHubPost(now: number, localId: number, payload: Record<string, unknown>, mono = this.mono()): void {
     const request = this.posts.get(localId);
     if (!request) return;
     this.posts.delete(request.id);
-    if (now < request.at || now - request.at > TOP_MAX_AGE_MS) return;
+    if (mono < request.monoAt || mono - request.monoAt > TOP_MAX_AGE_MS) return;
     const { coin } = request;
     const id = this.byCoin.get(coin);
     if (id === undefined) return;
@@ -1870,16 +2087,32 @@ export class HyperliquidStream implements LiveStream {
     if (response?.type === 'error') { this.state.lastError = String(response.payload).slice(0, 200); return; }
     const top = confirmedBookTop(request, object(object(response?.payload)?.data));
     if (top) {
-      this.hub.noteControlRtt(now, now - request.at, false);
-      const calibrated = this.hub.noteSourceTime(now, top.time, true);
+      this.hub.noteControlRtt(now, mono - request.monoAt, false, mono);
+      const calibrated = this.hub.noteSourceTime(now, top.time, true, true, mono);
       this.record(id, now, top.bid[0], top.ask[0], top.bid[1], top.ask[1], calibrated);
     }
   }
-  private pushedTop(id: number, now: number, bid: number | null, ask: number | null, bidSz: number | null, askSz: number | null, calibrated: CalibratedSourceTime | null, depth = false): void {
-    if (bid !== null && ask !== null && bid > ask) return;
+  private revokeTop(id: number, now: number): void {
+    this.liveTopSizes.delete(id);
+    this.topSources.delete(id);
+    const points = this.top.get(id) ?? [];
+    if (points.at(-1)?.quote) {
+      points.push({ at: now, quote: null });
+      this.top.set(id, points);
+    }
+  }
+  private pushedTop(id: number, now: number, bid: number | null, ask: number | null, bidSz: number | null, askSz: number | null, calibrated: CalibratedSourceTime | null, depth = false, mono = this.mono()): void {
+    if (bid !== null && ask !== null && bid > ask) {
+      this.revokeTop(id, now);
+      return;
+    }
     const request = this.confirmations.get(this.coins.get(id)!);
     if (bid === null || ask === null) {
-      if (!request || !this.posts.has(request.id) || now - request.at > TOP_MAX_AGE_MS) return;
+      // 全量 l2Book 空侧，或无在途确认时的空侧 bbo：立即撤销旧一档（L100）。
+      if (depth || !request || !this.posts.has(request.id) || mono < request.monoAt || mono - request.monoAt > TOP_MAX_AGE_MS) {
+        this.revokeTop(id, now);
+        return;
+      }
       const top = updateConfirmationSides(request, bid, ask, bidSz, askSz);
       if (!top) return;
       this.posts.delete(request.id);
@@ -1893,9 +2126,10 @@ export class HyperliquidStream implements LiveStream {
     }
     if (depth) {
       const previous = this.top.get(id)?.at(-1);
-      if (previous?.bid === bid && previous.ask === ask && previous.at >= this.segments.at(-1)!.start && now - previous.at < ENTROPY_BOOK_TOP_MS) {
+      if (previous?.quote && previous.quote.bid === bid && previous.quote.ask === ask && previous.at >= this.segments.at(-1)!.start && now >= previous.at && now - previous.at < ENTROPY_BOOK_TOP_MS) {
         this.liveTopSizes.set(id, { bid, ask, bidSz, askSz, at: now });
-        if (calibrated) this.topSources.set(id, { at: now, src: calibrated.src, deliveryLagMs: calibrated.deliveryLagMs });
+        // 保持 topSources.at 与 top.at 对齐，确保同价 l2Book 刷新时 topDeliveryLagMs/topSource 不恒返 null（§77）。
+        if (calibrated) this.topSources.set(id, { at: previous.quote.at, src: calibrated.src, deliveryLagMs: calibrated.deliveryLagMs });
         return;
       }
     }
@@ -1909,11 +2143,12 @@ export class HyperliquidStream implements LiveStream {
     const noted = recordLag ? this.noteLocalLag(calibrated) : calibrated;
     if (noted !== null) this.topSources.set(id, { at: now, src: noted.src, deliveryLagMs: noted.deliveryLagMs }); else this.topSources.delete(id);
     const points = this.top.get(id) ?? [], previous = points.at(-1);
-    points.push({ at: now, bid, ask, mark: null, index: null, funding: null });
+    const prevQuote = previous?.quote ?? null;
+    points.push({ at: now, quote: { at: now, bid, ask, mark: null, index: null, funding: null } });
     this.top.set(id, points);
     const segmentStart = this.segments.at(-1)?.end === null ? this.segments.at(-1)!.start : Infinity;
-    // 每个连接区间的首个有效一档、或上一条已超 TOP_MAX_AGE_MS 失活后恢复的一档，即使同价也按新点通知。
-    if (!previous || previous.at < segmentStart || now - previous.at > TOP_MAX_AGE_MS || previous.bid !== bid || previous.ask !== ask) {
+    // 每个连接区间的首个有效一档、或上一条已撤销/超 TOP_MAX_AGE_MS 失活后恢复的一档，即使同价也按新点通知。
+    if (!prevQuote || previous!.at < segmentStart || now - prevQuote.at > TOP_MAX_AGE_MS || prevQuote.bid !== bid || prevQuote.ask !== ask) {
       const changes = this.topChanges.get(id) ?? [];
       changes.push(now);
       this.topChanges.set(id, changes);
@@ -1927,6 +2162,7 @@ export class HyperliquidStream implements LiveStream {
       if (last && last.end === null) last.end = this.state.lastMessageAt ?? now;
     }
     this.state.connected = false;
+    this.lastWallAt = null;
     this.marketHealth.disconnect();
     this.subscribed.clear(); this.posts.clear(); this.confirmations.clear(); this.books.clear(); this.liveTopSizes.clear(); this.topSources.clear(); this.lagSamples.length = 0; this.cachedMedianLag = null; this.medianLagDirty = false;
     if (reason) { this.state.lastError = reason; this.state.reconnects++; }

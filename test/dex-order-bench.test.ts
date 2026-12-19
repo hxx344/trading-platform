@@ -1944,3 +1944,250 @@ test('P1-8：ALO 停服撤单超时有界退出保留 pending；reconcile 透出
   }
   store.close();
 }));
+
+test('R3 P0-7 & P1-18 & P2-14：真实 EntropyTrader + AgentProofCache 停服 4s 窗 ALO 真实撤单、idle 等待在途 reconcile、settle 清告警与远价安全边际', () => withTempDir('tp-dex-bench-p07-', async dir => {
+  const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
+  const ac = new AbortController();
+  const ac2 = new AbortController();
+  const ac3 = new AbortController();
+  try {
+  const keys = setupKeys(dir);
+  let wall = T0;
+  let mono = 20_000;
+  const { createAgentProofCache } = await import('../src/varlighter/agent-proof.ts');
+  const { verifyEntropyAgent } = await import('../src/varlighter/orders.ts');
+  const entKey = { address: ADDRESS, privateKey: ENTROPY_KEY };
+  const proofCache = createAgentProofCache<{ address: string; privateKey: string }>({
+    same: (a, b) => a?.address === b?.address && a?.privateKey === b?.privateKey,
+    current: () => entKey,
+    revision: () => 1,
+    failed: () => false,
+    stopped: () => ac.signal.aborted,
+    now: () => wall,
+  }, { freshMs: 60_000, refreshMs: 30_000 });
+  ac.signal.addEventListener('abort', () => proofCache.clear(), { once: true });
+
+  let info429 = false;
+  let agentVerifyCallsDuringCancel = 0;
+  let cancelExchangePosts = 0;
+  let cancelSeenActionType: string | null = null;
+  let dwellEntered = () => {};
+  const dwellPromise = new Promise<void>(resolve => { dwellEntered = resolve; });
+
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = String(input instanceof Request ? input.url : input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { type?: string; action?: { type?: string } } : {};
+    if (url.endsWith('/info')) {
+      if (info429) {
+        if (body.type === 'userRole' || body.type === 'extraAgents') agentVerifyCallsDuringCancel++;
+        return new Response('rate limited', { status: 429 });
+      }
+      const idResp = agentResponse(body.type, ADDRESS);
+      if (idResp) return idResp;
+      if (body.type === 'perpDexs') return Response.json([null, { name: ENTROPY_ENDPOINTS.dex }]);
+      if (body.type === 'userAbstraction') return Response.json('default');
+      if (body.type === 'orderStatus') {
+        return Response.json({ status: 'order', order: { status: 'canceled', order: { coin: 'io:NVDA', oid: 8801, sz: '0.1', origSz: '0.1', timestamp: wall }, statusTimestamp: wall + 5 } });
+      }
+      return Response.json({});
+    }
+    if (url.endsWith('/exchange')) {
+      const actionType = body.action?.type ?? '';
+      if (actionType === 'order') {
+        return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: [{ resting: { oid: 8801 } }] } } });
+      }
+      if (actionType === 'cancelByCloid') {
+        cancelExchangePosts++;
+        cancelSeenActionType = actionType;
+        return Response.json({ status: 'ok', response: { type: 'cancel', data: { statuses: ['success'] } } });
+      }
+    }
+    return Response.json({});
+  }) as typeof fetch;
+
+  const verifyAgent = (key: { address: string; privateKey: string }, signal: AbortSignal) =>
+    proofCache.acquire(key, () => verifyEntropyAgent(key, fetchImpl, signal, () => wall), () => {}, signal);
+
+  const realEntropyTrader = createEntropyTrader({
+    key: entKey,
+    fetchImpl,
+    now: () => wall,
+    monoNow: () => mono,
+    verifyAgent,
+  });
+
+  let quoteBid = 182.1;
+  const bencher = createOrderBencher({
+    store,
+    keys,
+    now: () => wall,
+    monoNow: () => mono,
+    log: () => {},
+    fetchImpl,
+    trader: () => realEntropyTrader,
+    venueProblem: () => null,
+    markets: () => [MARKET_NVDA('entropy')],
+    market: () => MARKET_NVDA('entropy'),
+    quote: () => ({ bid: quoteBid, ask: quoteBid + 0.1, at: wall }),
+    hasActivePosition: () => false,
+    privateWsSubscribed: () => false,
+    stopped: () => ac.signal.aborted,
+    stopSignal: ac.signal,
+    pause: async (ms, signal) => {
+      if (ms === 300) {
+        dwellEntered();
+        await new Promise<void>(resolve => {
+          if (signal.aborted) { resolve(); return; }
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return !signal.aborted;
+      }
+      wall += ms;
+      mono += ms;
+      return !signal.aborted;
+    },
+  });
+
+  // 1) P0-7：ALO 驻留中触发停服（liveStop.abort -> proofCache.clear）且 /info 返回 429 -> 4s 窗内真实发出 cancelByCloid（不调 /info 验代理）
+  bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+  await dwellPromise;
+  info429 = true;
+  ac.abort();
+  await bencher.idle();
+  assert.equal(cancelExchangePosts, 1, '停服 4s 撤单窗必须绕过已清空的 AgentProofCache 真实发出签名 cancelByCloid');
+  assert.equal(cancelSeenActionType, 'cancelByCloid');
+  assert.equal(agentVerifyCallsDuringCancel, 0, 'cancelByCloid 不得在停服撤单窗内被 /info 代理核验（userRole/extraAgents）卡死');
+  // 结清停服撤单窗可能遗留的 pending（因 /info 429 查不到 orderStatus 终态，但撤单请求已真实发出）
+  for (const p of bencher.view().pending) {
+    await bencher.settle({ ...p, confirm: String(p.clientId) });
+  }
+
+  // 2) P1-18 & P2-14：idle() 等待在途 reconcile；settle 清 benchAlerts；远价复核强制最小安全边际
+  let releaseReconcile!: () => void;
+  const reconcileGate = new Promise<void>(resolve => { releaseReconcile = resolve; });
+  let reconcileResolved = false;
+  let resolveEntered!: () => void;
+  const resolveEnteredP = new Promise<void>(resolve => { resolveEntered = resolve; });
+  let placeDropBid = false;
+  let placedToExchange = 0;
+
+  const bencher2 = createOrderBencher({
+    store,
+    keys,
+    now: () => wall,
+    monoNow: () => mono,
+    log: () => {},
+    fetchImpl: (async () => Response.json('default')) as typeof fetch,
+    trader: () => ({
+      async place(ord) {
+        if (placeDropBid) {
+          // 买单限价在 offsetBps=300 下约 176.64；若此时盘口跌到 177.2（距限价仅 ~31 bps < 安全边际 150 bps），beforeSend 须拦截！
+          quoteBid = 177.2;
+        }
+        try {
+          ord.beforeSend?.();
+        } catch (err) {
+          return { kind: 'done', filledQty: 0, avgPrice: null, notSent: true, note: `没有发出：${err instanceof Error ? err.message : String(err)}` };
+        }
+        placedToExchange++;
+        return { kind: 'unknown', reason: 'simulated timeout' };
+      },
+      async resolve() {
+        resolveEntered();
+        await reconcileGate;
+        reconcileResolved = true;
+        return { kind: 'done', filledQty: 0, avgPrice: null, note: '已撤单' };
+      },
+    }),
+    venueProblem: () => null,
+    markets: () => [MARKET_NVDA('entropy')],
+    market: () => MARKET_NVDA('entropy'),
+    quote: () => ({ bid: quoteBid, ask: quoteBid + 0.1, at: wall }),
+    hasActivePosition: () => false,
+    privateWsSubscribed: () => false,
+    stopped: () => ac2.signal.aborted,
+    stopSignal: ac2.signal,
+  });
+
+  // 2a) 远价最小安全边际：盘口逼近限价（不足 max(50, offsetBps*0.5) bps）时 beforeSend 拒发
+  quoteBid = 182.1;
+  placeDropBid = true;
+  bencher2.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500, offsetBps: 300 });
+  const vMargin = await waitDone(() => bencher2.view());
+  assert.equal(placedToExchange, 0, '距 live bid 不足最小安全边际时 beforeSend 必须拦截拒发');
+  assert.equal(vMargin.history[0]!.probes[0]!.classification, 'rejected');
+  assert.match(vMargin.history[0]!.probes[0]!.status, /远价盘口已变化/);
+
+  // 2b) 产生 unknown pending 后：测试 idle() 等待在途 reconcile()，以及 settle() 清掉 orderbench:pending:* 告警
+  quoteBid = 182.1;
+  placeDropBid = false;
+  bencher2.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500, offsetBps: 300 });
+  const vUnk = await waitDone(() => bencher2.view());
+  const pend = vUnk.pending[0]!;
+  assert.ok(pend);
+  assert.ok(bencher2.alerts().some(a => a.text.includes(String(pend.clientId))));
+
+  const recP = bencher2.reconcile({ venue: pend.venue, symbol: pend.symbol, clientId: pend.clientId });
+  await resolveEnteredP;
+  let idleDone = false;
+  const idleP = bencher2.idle().then(() => { idleDone = true; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(idleDone, false, 'P1-18：reconcile 仍在途时 idle() 不得提前返回');
+  releaseReconcile();
+  await Promise.all([recP, idleP]);
+  assert.equal(reconcileResolved, true);
+  assert.equal(idleDone, true);
+
+  // 再造一笔 pending 走人工 settle()，验证 orderbench:pending:* 告警一并清理
+  const bencher3 = createOrderBencher({
+    store,
+    keys,
+    now: () => wall,
+    monoNow: () => mono,
+    log: () => {},
+    fetchImpl: (async () => Response.json('default')) as typeof fetch,
+    trader: () => ({
+      async place() { return { kind: 'unknown', reason: 'timeout' }; },
+      async resolve() { return { kind: 'absent', reason: 'none' }; },
+    }),
+    venueProblem: () => null,
+    markets: () => [MARKET_NVDA('entropy')],
+    market: () => MARKET_NVDA('entropy'),
+    quote: () => ({ bid: 182.1, ask: 182.2, at: wall }),
+    hasActivePosition: () => false,
+    privateWsSubscribed: () => false,
+    stopped: () => ac3.signal.aborted,
+    stopSignal: ac3.signal,
+  });
+  bencher3.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500, offsetBps: 300 });
+  const vUnk3 = await waitDone(() => bencher3.view());
+  const pend3 = vUnk3.pending[0]!;
+  // 重启重建 bencher4 加载持久化 pending -> 生成 orderbench:pending:${clientId} 告警；人工 settle 后须一并清理
+  const ac4 = new AbortController();
+  const bencher4 = createOrderBencher({
+    store, keys, now: () => wall, monoNow: () => mono, log: () => {},
+    fetchImpl: (async () => Response.json('default')) as typeof fetch,
+    trader: () => ({
+      async place() { return { kind: 'unknown', reason: 'timeout' }; },
+      async resolve() { return { kind: 'absent', reason: 'none' }; },
+    }),
+    venueProblem: () => null, markets: () => [MARKET_NVDA('entropy')], market: () => MARKET_NVDA('entropy'),
+    quote: () => ({ bid: 182.1, ask: 182.2, at: wall }), hasActivePosition: () => false,
+    privateWsSubscribed: () => false, stopped: () => ac4.signal.aborted, stopSignal: ac4.signal,
+  });
+  assert.equal(bencher4.alerts().some(a => a.key === `orderbench:pending:${pend3.clientId}`), true, '重启后应生成 orderbench:pending:* 告警');
+  await bencher4.settle({ ...pend3, confirm: String(pend3.clientId) });
+  assert.equal(bencher4.alerts().some(a => a.key === `orderbench:pending:${pend3.clientId}`), false, 'P2-14：settle 后必须同步清除 orderbench:pending:* 告警');
+  ac4.abort();
+  await bencher4.idle();
+  ac3.abort();
+  await bencher3.idle();
+  ac2.abort();
+  await bencher2.idle();
+  } finally {
+    ac.abort();
+    ac2.abort();
+    ac3.abort();
+    store.close();
+  }
+}));

@@ -134,10 +134,10 @@ function setupNetEngineHarness(opts: {
       const prefix = body.dex === 'xyz' ? 'xyz' : 'io';
       const universe = opts.tslaPair
         ? [
-            { name: `${prefix}:NVDA`, szDecimals: 2, growthMode: growthEnabled ? 'enabled' : 'disabled' },
-            { name: `${prefix}:TSLA`, szDecimals: 2, growthMode: growthEnabled ? 'enabled' : 'disabled' },
+            { name: `${prefix}:NVDA`, szDecimals: 2, deployerFeeScale: '1', growthMode: growthEnabled ? 'enabled' : 'disabled' },
+            { name: `${prefix}:TSLA`, szDecimals: 2, deployerFeeScale: '1', growthMode: growthEnabled ? 'enabled' : 'disabled' },
           ]
-        : [{ name: `${prefix}:NVDA`, szDecimals: 2, growthMode: growthEnabled ? 'enabled' : 'disabled' }];
+        : [{ name: `${prefix}:NVDA`, szDecimals: 2, deployerFeeScale: '1', growthMode: growthEnabled ? 'enabled' : 'disabled' }];
       const ctxs = universe.map(() => ({ markPx: '100', oraclePx: '100', funding: '0' }));
       return Response.json([{ universe, collateralToken: 0 }, ctxs]);
     }

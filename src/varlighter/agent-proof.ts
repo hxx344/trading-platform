@@ -48,9 +48,9 @@ export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, r
     record(key: K, revision: number | undefined, at: number, seq: number, requireValid: () => void): void {
       proof = seq <= deniedSeq ? null : { key, revision, at, requireValid };
     },
-    clear(): void { proof = null; },
-    /** 观测到明确拒绝：清掉记住的结果；序号不大于 seq（此刻已发出）的核对即使随后成功也不再记下。 */
-    deny(seq: number): void { proof = null; deniedSeq = Math.max(deniedSeq, seq); },
+    clear(): void { proof = null; flight = null; },
+    /** 观测到明确拒绝：清掉记住的结果与在途核对；序号不大于 seq（此刻已发出）的核对即使随后成功也不再记下。 */
+    deny(seq: number): void { proof = null; flight = null; deniedSeq = Math.max(deniedSeq, seq); },
     /** 登记一次现用凭据的核对在途，结束后自动撤下。 */
     track(key: K, verified: Promise<() => void>): void {
       const entry = { key, verified };
@@ -64,13 +64,38 @@ export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, r
     /**
      * 下单要的守卫：结果可用就直接给（满 refreshMs 时顺带 refresh 一次），否则等同一凭据在途的那次，再否则 start 当场核对。
      */
-    acquire(key: K, start: () => Promise<() => void>, refresh: () => void): Promise<() => void> {
+    acquire(key: K, start: () => Promise<() => void>, refresh: () => void, signal?: AbortSignal): Promise<() => void> {
+      if (signal?.aborted) {
+        return Promise.reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'));
+      }
       if (usable(key)) {
         if (needsRefresh(key)) refresh();
         return Promise.resolve(guard(key));
       }
       const pending = flight;
-      if (pending && ctx.same(pending.key, key) && ctx.same(ctx.current(), key)) return pending.verified;
+      if (pending && ctx.same(pending.key, key) && ctx.same(ctx.current(), key)) {
+        if (!signal) return pending.verified;
+        return new Promise<() => void>((resolve, reject) => {
+          const onAbort = () => {
+            reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'));
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+          pending.verified.then(
+            value => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(value);
+            },
+            error => {
+              signal.removeEventListener('abort', onAbort);
+              reject(error);
+            },
+          );
+        });
+      }
       return start();
     },
   };

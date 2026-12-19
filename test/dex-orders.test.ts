@@ -419,14 +419,14 @@ test('Lighter 下单：接口明确拒绝是确定的 0 并重新取 nonce；说
   const h = lighterHarness();
   h.sendAnswer = () => json({ code: 21104, message: `invalid nonce 39 for account ${ACCOUNT} key ${LIGHTER_KEY}` }, 400);
   const rejected = await h.trader.place(order(M7, 701), signalFor);
-  assert.deepEqual(rejected, { kind: 'done', filledQty: 0, avgPrice: null, note: '交易所拒绝（21104）：invalid nonce 39 for account … key …', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
+  assert.deepEqual(rejected, { kind: 'done', filledQty: 0, avgPrice: null, rejected: true, note: '交易所拒绝（21104）：invalid nonce 39 for account … key …', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
   clean(rejected, '拒绝');
   assert.equal(h.count('accountOrders'), 0, '被拒的交易不用查单');
   // HTTP 200 里带错误码同样是拒绝。
   h.sendAnswer = () => json({ code: 21502, message: 'margin not enough' });
-  assert.deepEqual(await h.trader.place(order(M7, 702), signalFor), { kind: 'done', filledQty: 0, avgPrice: null, note: '交易所拒绝（21502）：margin not enough', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
+  assert.deepEqual(await h.trader.place(order(M7, 702), signalFor), { kind: 'done', filledQty: 0, avgPrice: null, rejected: true, note: '交易所拒绝（21502）：margin not enough', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
   h.sendAnswer = () => json({ code: 23000 }, 429);
-  assert.deepEqual(await h.trader.place(order(M7, 703), signalFor), { kind: 'done', filledQty: 0, avgPrice: null, note: '交易所拒绝（23000）：', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
+  assert.deepEqual(await h.trader.place(order(M7, 703), signalFor), { kind: 'done', filledQty: 0, avgPrice: null, rejected: true, note: '交易所拒绝（23000）：', ackAt: T0, confirmAt: T0, confirmSource: 'sync' });
   // 每次被拒后 nonce 缓存作废：下一笔重新读 nextNonce，用服务器给的值。
   assert.equal(h.count('nextNonce'), 3);
   h.serverNonce = 77;
@@ -476,10 +476,10 @@ test('Lighter 下单：发出之前就失败（读不到 nonce、签名器不可
   h.nonceAnswer = () => json({ code: 200, nonce: 40 });
   h.signerFault = () => { throw new Error(`签名失败 key=${LIGHTER_KEY} account=${ACCOUNT}`); };
   const fault = await h.trader.place(order(M7, 1002), signalFor);
-  assert.deepEqual(fault, { kind: 'done', filledQty: 0, avgPrice: null, note: '没有发出：签名失败 key=… account=…' });
+  assert.deepEqual(fault, { kind: 'done', filledQty: 0, avgPrice: null, notSent: true, note: '没有发出：签名失败 key=… account=…' });
   h.signerFault = null;
   h.signerLoad = new Error('签名器文件不存在');
-  assert.deepEqual(await h.trader.place(order(M7, 1003), signalFor), { kind: 'done', filledQty: 0, avgPrice: null, note: '没有发出：签名器文件不存在' });
+  assert.deepEqual(await h.trader.place(order(M7, 1003), signalFor), { kind: 'done', filledQty: 0, avgPrice: null, notSent: true, note: '没有发出：签名器文件不存在' });
   assert.deepEqual([h.count('sendTx'), h.count('accountOrders')], [0, 0], '没有发出任何交易');
   // 签名失败后 nonce 缓存也作废。
   h.signerLoad = null;
@@ -2363,4 +2363,198 @@ test('P1-5：LighterPrivateStream 已连未订阅超时 15s 与 !subscribed 收�
   assert.equal(s2.closed, true, '!subscribed 期间收到非鉴权错误必须主动断开重连，不能死锁在 connected=true/subscribed=false');
   assert.equal(priv2.status().connected, false);
   assert.equal(priv2.status().reconnects, 1);
+});
+
+test('R3 P0-6：Entropy HTTP 5xx/408/499 错误体、429 成功体与矛盾项一律判 unknown，禁止误判零成交', async () => {
+  const h = entropyHarness();
+  const M_IO = IO;
+  let cid = T0 + 10_000;
+
+  // 1) place() / placeBatch() / placeAlo() / cancelByCloid() 遇 HTTP 500/502/504/408/499 + { status: 'err' } 全返 unknown
+  for (const code of [500, 502, 504, 408, 499]) {
+    h.exchange = () => json({ status: 'err', response: `upstream ${code}` }, code);
+    const p = await h.trader.place(order(M_IO, ++cid), signalFor);
+    assert.equal(p.kind, 'unknown', `place HTTP ${code} + status:err 必须返回 unknown`);
+
+    const batch = await h.trader.placeBatch!([order(M_IO, ++cid)], signalFor);
+    assert.equal(batch[0]!.kind, 'unknown', `placeBatch HTTP ${code} + status:err 必须返回 unknown`);
+
+    const alo = await h.trader.placeAlo!(order(M_IO, ++cid), signalFor);
+    assert.equal(alo.kind, 'unknown', `placeAlo HTTP ${code} + status:err 必须返回 unknown`);
+
+    const cancel = await h.trader.cancelByCloid!({ market: M_IO, clientId: ++cid }, signalFor);
+    assert.equal(cancel.kind, 'unknown', `cancelByCloid HTTP ${code} + status:err 必须返回 unknown`);
+  }
+
+  // 2) HTTP 429 但 JSON 含 status:'ok' / filled / resting 活单痕迹 -> 必须返回 unknown
+  h.exchange = () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '0.5', avgPx: '100', oid: 88 } }] } } }, 429);
+  assert.equal((await h.trader.place(order(M_IO, ++cid), signalFor)).kind, 'unknown', '429 + status:ok 含成交痕迹不得误判拒绝');
+  assert.equal((await h.trader.placeAlo!(order(M_IO, ++cid), signalFor)).kind, 'unknown', '429 + status:ok placeAlo 须返 unknown');
+
+  // 3) HTTP 200 单项同时含 error 与 filled/resting 矛盾字段 -> 必须返回 unknown
+  for (const contradictory of [
+    { error: 'rate limit', filled: { totalSz: '0.5', avgPx: '100', oid: 91 } },
+    { error: 'ambiguous', resting: { oid: 92 } },
+    { filled: { totalSz: '0.5', avgPx: '100', oid: 93 }, resting: { oid: 93 } },
+  ]) {
+    h.exchange = () => json({ status: 'ok', response: { type: 'order', data: { statuses: [contradictory] } } }, 200);
+    assert.equal((await h.trader.place(order(M_IO, ++cid), signalFor)).kind, 'unknown', `矛盾项 ${JSON.stringify(contradictory)} 须返 unknown`);
+  }
+
+  // 4) 明确客户端拒绝（400/422 无活单痕迹）仍正确识别为 done(0) / rejected
+  h.exchange = () => json({ status: 'err', response: 'Order price cannot be more than 80% away from reference' }, 422);
+  const rejected = await h.trader.place(order(M_IO, ++cid), signalFor);
+  assert.equal(rejected.kind, 'done');
+  assert.equal(rejected.kind === 'done' ? rejected.filledQty : -1, 0);
+});
+
+test('R3 P1-15 & P1-16：Lighter poll() 保留 active/conflict 反证、lookup() 拒绝坏行、WS 同帧重号回退 REST conflict', async () => {
+  // 1) poll() 首轮见 active，次轮遇空页或 HTTP 500：不得被覆盖为 absent/无 active
+  {
+    const h = lighterHarness();
+    h.lookups.push(
+      orders(lighterOrder(3001, 'open', '0', '50')),
+      orders(),
+    );
+    const res = await h.trader.resolve(order(M7, 3001), T0, signalFor);
+    assert.equal(res.kind, 'unknown');
+    assert.equal(res.kind === 'unknown' ? res.active : false, true, '首轮 active 后次轮空页仍须保留 active:true');
+  }
+  {
+    const h = lighterHarness();
+    h.lookups.push(
+      orders(lighterOrder(3002, 'open', '0', '50')),
+      () => text('Internal Error', 500),
+    );
+    const res = await h.trader.resolve(order(M7, 3002), T0, signalFor);
+    assert.equal(res.kind, 'unknown');
+    assert.equal(res.kind === 'unknown' ? res.active : false, true, '首轮 active 后次轮 HTTP 500 仍须保留 active:true');
+  }
+
+  // 2) poll() 首轮见 conflict（重复 client_order_index）：立即返回 conflict:true 不被次轮空页冲掉
+  {
+    const h = lighterHarness();
+    h.lookups.push(
+      orders(lighterOrder(3003, 'filled', '0.5', '50'), lighterOrder(3003, 'filled', '0.5', '50')),
+      orders(),
+    );
+    const res = await h.trader.resolve(order(M7, 3003), T0, signalFor);
+    assert.equal(res.kind, 'unknown');
+    assert.equal(res.kind === 'unknown' ? res.conflict : false, true, '首轮 conflict 须立即返回 conflict:true');
+    assert.equal(h.count('accountOrders'), 1, '见 conflict 立即停止轮询');
+  }
+
+  // 3) lookup() 遇到缺少/非法 client_order_index 的坏行：返回 unknown 绝不静默跳过误判 absent
+  {
+    const h = lighterHarness();
+    h.fallback = () => json({ code: 200, orders: [{ market_index: 7, status: 'filled', filled_base_amount: '0.5' }] });
+    const res = await h.trader.resolve(order(M7, 3004), T0, signalFor);
+    assert.equal(res.kind, 'unknown', '缺少 client_order_index 的坏行须抛错转 unknown 而非 absent');
+  }
+
+  // 4) LighterPrivateStream 同帧两条记录共享同一 client_order_index：不入 recent 缓存、唤醒 waiter(null) 走 REST 查出 conflict
+  {
+    let clock = T0;
+    let mono = 10_000;
+    const sockets: FakeSocket[] = [];
+    class FakeSocket implements SocketLike {
+      readyState = 0;
+      onopen: ((e: unknown) => void) | null = null;
+      onmessage: ((e: { data: unknown }) => void) | null = null;
+      onclose: ((e: unknown) => void) | null = null;
+      onerror: ((e: unknown) => void) | null = null;
+      send() {}
+      close() { this.readyState = 3; this.onclose?.({}); }
+      open() { this.readyState = 1; this.onopen?.({}); }
+      push(v: unknown) { this.onmessage?.({ data: JSON.stringify(v) }); }
+    }
+    const priv = new LighterPrivateStream({
+      venue: 'lighter',
+      accountIndex: ACCOUNT,
+      connect: () => { const s = new FakeSocket(); sockets.push(s); return s; },
+      signer: async () => ({
+        signCreateOrder: () => ({ txType: 14, txInfo: '{}', txHash: '0x1' }),
+        createAuthToken: d => `t-${d}`,
+      }),
+      now: () => clock,
+      monoNow: () => mono,
+    });
+    try {
+      priv.start();
+      const sock = sockets[0]!;
+      sock.open();
+      await new Promise(resolve => setImmediate(resolve));
+      sock.push({ type: 'subscribed/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: {} });
+      const waiter = priv.prepareWait(4001);
+      const waitP = waiter.wait(5_000, signalFor);
+      sock.push({
+        type: 'update/account_all_orders',
+        channel: `account_all_orders:${ACCOUNT}`,
+        orders: {
+          '7': [
+            { client_order_index: 4001, market_index: 7, status: 'filled', filled_base_amount: '0.5', filled_quote_amount: '50', is_ask: false, reduce_only: false },
+            { client_order_index: 4001, market_index: 7, status: 'open', filled_base_amount: '0', filled_quote_amount: '0', is_ask: false, reduce_only: false },
+          ],
+        },
+      });
+      const waited = await waitP;
+      assert.equal(waited, null, 'WS 同帧重号须返回 null 回退 REST，禁止把首条填单当权威缓存');
+      assert.equal((priv as unknown as { recent: Map<number, unknown> }).recent.has(4001), false, '同帧重号不得留在 recent 缓存中');
+    } finally {
+      priv.close();
+    }
+  }
+});
+
+test('R3 P2-13 & P2-14：queryOrderStatus fail-closed + scheduledCancel、Lighter 精度/步长校验与单调时钟防回拨', async () => {
+  // 1) Entropy queryOrderStatus：未识别状态 fail-closed (working: true)；scheduledCancel 识别为终态撤单
+  const h = entropyHarness();
+  h.status = () => json({ status: 'order', order: { status: 'mysteryExchangeState', order: { coin: 'io:NVDA', oid: 501, sz: '0.5', origSz: '0.5', timestamp: T0 }, statusTimestamp: T0 + 10 } });
+  const unkStatus = await h.trader.queryOrderStatus!(order(IO, T0 + 501), signalFor);
+  assert.equal(unkStatus.kind, 'order');
+  assert.equal(unkStatus.kind === 'order' ? unkStatus.working : false, true, '未识别状态必须按 working:true fail-closed 处理');
+
+  h.status = () => json({ status: 'order', order: { status: 'scheduledCancel', order: { coin: 'io:NVDA', oid: 502, sz: '0.5', origSz: '0.5', timestamp: T0 }, statusTimestamp: T0 + 20 } });
+  const schedStatus = await h.trader.queryOrderStatus!(order(IO, T0 + 502), signalFor);
+  assert.equal(schedStatus.kind, 'order');
+  assert.equal(schedStatus.kind === 'order' ? schedStatus.working : true, false);
+  assert.equal(schedStatus.kind === 'order' ? schedStatus.terminalCanceled : false, true);
+  const schedResolve = await h.trader.resolve(order(IO, T0 + 502), T0, signalFor);
+  assert.equal(schedResolve.kind, 'done');
+  assert.equal(schedResolve.kind === 'done' ? schedResolve.filledQty : -1, 0);
+
+  // 2) Lighter place() 缺失 sizeDecimals/priceDecimals 或步长舍入偏离 > 1e-4 时拒发（notSent: true）
+  const lh = lighterHarness();
+  const noDec = market('lighter', 7, { sizeDecimals: null });
+  const noDecRes = await lh.trader.place(order(noDec, 6001), signalFor);
+  assert.equal(noDecRes.kind, 'done');
+  assert.equal(noDecRes.kind === 'done' ? noDecRes.notSent : false, true, '缺失精度规格须返回 notSent:true');
+  assert.equal(lh.count('sendTx'), 0);
+
+  const coarse = market('lighter', 7, { sizeDecimals: 0, priceDecimals: 2 });
+  const stepDriftRes = await lh.trader.place(order(coarse, 6002, { qty: 1.4 }), signalFor);
+  assert.equal(stepDriftRes.kind, 'done');
+  assert.equal(stepDriftRes.kind === 'done' ? stepDriftRes.notSent : false, true, '步长舍入偏离超 1e-4 须拒发返回 notSent:true');
+  assert.equal(lh.count('sendTx'), 0);
+
+  // 3) Lighter token() 在墙钟回拨 300s 后仍按单调时钟正常续期，不被拖延
+  let wall = T0, mono = 50_000, tokenBuilds = 0;
+  const monoTrader = createLighterTrader({
+    venue: 'lighter',
+    key: { accountIndex: ACCOUNT, apiKeyIndex: 5, privateKey: LIGHTER_KEY },
+    now: () => wall,
+    monoNow: () => mono,
+    signer: async () => ({
+      signCreateOrder: () => ({ txType: 14, txInfo: '{}', txHash: '0x1' }),
+      createAuthToken: () => `tok-${++tokenBuilds}`,
+    }),
+    fetchImpl: async () => json({ code: 200, orders: [] }),
+  });
+  await monoTrader.resolve(order(M7, 6010), wall, signalFor);
+  assert.equal(tokenBuilds, 1);
+  // 墙钟大幅回拨 -300s，同时单调时钟前进 51 分钟（超 50m AUTH_RENEW_MS 续期阈值）-> 必须续期！
+  wall -= 300_000;
+  mono += 51 * 60_000;
+  await monoTrader.resolve(order(M7, 6011), wall, signalFor);
+  assert.equal(tokenBuilds, 2, '墙钟回拨后仍应按单调时钟正常续期 auth token');
 });

@@ -196,6 +196,8 @@ export interface LiveOrderTelemetry {
   confirmAt: number;
   confirmSource: OrderConfirmSource | 'account';
   status: string;
+  /** 本地发单前即拦截未发出：保留审计记录，但不计入漏单暂停、已发汇总或阻断协调单 deleteLive。 */
+  notSent?: true;
   prepMs?: number;
   httpMs?: number;
   totalMs?: number;
@@ -817,6 +819,10 @@ export function createLiveTrader(deps: LiveDeps) {
     const inspectLeg = (leg: LegInfo, side: Side, quote: { bid: number; ask: number; at: number; bidSz?: number | null; askSz?: number | null }) => {
       const raw = deps.depth?.(leg) ?? null;
       if (raw && 'pending' in raw) {
+        // 盘口为空或倒挂属确定异常态，严禁回落 BBO 放行并发 IOC（L100）。
+        if (raw.pending === '盘口为空' || raw.pending === '盘口倒挂') {
+          return { leg, blocked: `${VENUE_NAMES[leg.venue]} 实时盘口异常（${raw.pending}），禁止并发 IOC 开仓` };
+        }
         const res = effectiveBookDepth(side, quote, null, time, maxDepthAge, PARALLEL_DEPTH_BAND_BPS);
         if (res.status === 'ok') return { leg, res };
         return { leg, blocked: `${VENUE_NAMES[leg.venue]} 实时盘口深度未就绪（${raw.pending}），暂缓并发 IOC 开仓` };
@@ -1215,11 +1221,17 @@ export function createLiveTrader(deps: LiveDeps) {
     };
 
     const traded = position.a.qty > 0 || position.b.qty > 0;
-    const noOrdersEverSent = !traded && !position.orders?.length;
+    const noOrdersEverSent = !traded && !(position.orders?.some(order => !order.notSent));
     const isZeroExec = execQtyA < stepA / 2 && execQtyB < stepB / 2;
+    const markSettleFinishPending = (noteText: string) => {
+      position.finishPending ??= { reason, note: noteText, at: time, cooldownUntil };
+      position.retryAt = time + RETRY_MS;
+    };
 
     if (isZeroExec || !targetPositions.length) {
-      const unlocked = targetPositions.map(item => (isManual && targetPositions.length > 0 ? fallbackToClosing(item.pos) : unlockCopy(item.pos)));
+      // 仅解锁确实由本载体单加锁（closingBy === position.id）的目标切片，严禁撤销或抹除并发人工/Guardian 平仓及在途 pending（L084/L212/L229）。
+      const lockedTargets = targetPositions.filter(item => item.pos.closingBy === position.id);
+      const unlocked = lockedTargets.map(item => (isManual && lockedTargets.length > 0 ? fallbackToClosing(item.pos) : unlockCopy(item.pos)));
       const skipOpenStats = isManual && !traded;
       if ((noOrdersEverSent || skipOpenStats) && store.deleteLive) {
         try {
@@ -1234,11 +1246,12 @@ export function createLiveTrader(deps: LiveDeps) {
             }
           });
         } catch (error) {
-          position.retryAt = time + RETRY_MS;
+          markSettleFinishPending(abortNote || '协调单释放等待落盘');
           if (!alerts.some(item => item.key === `finish:${position.id}`)) log(`varlighter: 实盘 ${position.symbol} 协调单释放等待落盘：${message(error)}`);
           finishAlert(position);
           return false;
         }
+        delete position.finishPending;
         for (const copy of unlocked) active.set(copy.id, copy);
         active.delete(position.id);
         hedgeFailSince.delete(position.id);
@@ -1293,11 +1306,12 @@ export function createLiveTrader(deps: LiveDeps) {
           if (pause) store.event(time, 'live', symbol, '连续两次单腿，已暂停这个配对的实盘');
         });
       } catch (error) {
-        position.retryAt = time + RETRY_MS;
+        markSettleFinishPending(note);
         if (!alerts.some(item => item.key === `finish:${position.id}`)) log(`varlighter: 实盘 ${symbol} 等待保存结算：${message(error)}`);
         finishAlert(position);
         return false;
       }
+      delete position.finishPending;
       runtime = nextRuntime;
       for (const copy of unlocked) active.set(copy.id, copy);
       active.delete(position.id);
@@ -1522,12 +1536,13 @@ export function createLiveTrader(deps: LiveDeps) {
         if (pause) store.event(time, 'live', symbol, '连续两次单腿，已暂停这个配对的实盘');
       });
     } catch (error) {
-      position.retryAt = time + RETRY_MS;
+      markSettleFinishPending(abortNote || '协调结算等待保存');
       if (!alerts.some(item => item.key === `finish:${position.id}`)) log(`varlighter: 实盘 ${symbol} 等待保存协调结算：${message(error)}`);
       finishAlert(position);
       return false;
     }
 
+    delete position.finishPending;
     runtime = nextRuntime;
     for (const copy of openedTargets) active.set(copy.id, copy);
     for (const closed of closedTargets) {
@@ -1585,6 +1600,7 @@ export function createLiveTrader(deps: LiveDeps) {
     const slippageBps = filled > 0 && pending.expectedPrice && pending.expectedPrice > 0
       ? (pending.side === 'buy' ? price - pending.expectedPrice : pending.expectedPrice - price) / pending.expectedPrice * 1e4
       : null;
+    const isNotSent = outcome.notSent === true && filled === 0;
     (position.orders ??= []).push({
       role: orderRoleOf(pending),
       leg: pending.leg,
@@ -1603,11 +1619,15 @@ export function createLiveTrader(deps: LiveDeps) {
       confirmAt,
       confirmSource: outcome.confirmSource ?? confirmSourceFallback,
       status: outcome.note,
+      ...(isNotSent && { notSent: true as const }),
       ...(outcome.prepMs !== undefined && { prepMs: outcome.prepMs + prePlaceMs }),
       ...(outcome.httpMs !== undefined && { httpMs: outcome.httpMs }),
       ...(outcome.totalMs !== undefined && { totalMs: outcome.totalMs + prePlaceMs }),
       ...(outcome.submitTransport !== undefined && { submitTransport: outcome.submitTransport }),
     });
+    if (isNotSent && !position.note) {
+      position.note = outcome.note;
+    }
     position[slot] = null;
     lastOperationAt = now();
     // 落库失败不往外抛：单已经发出并成交，往外抛会被当成「没发出」退回进度、再发一遍。内存里已经记了这笔成交，下一次保存会补上；
@@ -1821,6 +1841,17 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   const actual = (snapshot: AccountSnapshot, symbol: string) => snapshot.positions.filter(item => item.symbol === symbol).reduce((sum, item) => sum + item.size, 0);
 
+  function hasSiblingAmbiguousOnLeg(position: LivePosition, venue: LiveVenue, symbol: string): boolean {
+    for (const other of active.values()) {
+      if (other.id === position.id || other.state === 'closed') continue;
+      const sharesLeg = (other.a.venue === venue && other.a.symbol === symbol)
+        || (other.b.venue === venue && other.b.symbol === symbol);
+      if (!sharesLeg) continue;
+      if (other.state === 'stuck' || other.pending !== null || (other.pendingB ?? null) !== null) return true;
+    }
+    return false;
+  }
+
   /** 查已有的订单，登记已确认成交。超时先停开新仓，等同批查询结束后再把持仓交给人工。 */
   async function resolvePending(position: LivePosition, slot: 'pending' | 'pendingB', pending: PendingOrder, info: LegInfo): Promise<string | null> {
     const keys = deps.keys.read().keys, leg = position[pending.leg], venue = leg.venue, age = now() - pending.sentAt;
@@ -1831,11 +1862,20 @@ export function createLiveTrader(deps: LiveDeps) {
     catch (error) { queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` }; }
     let outcome: OrderOutcome = queried.kind === 'done' ? queried : { kind: 'unknown', reason: queried.reason };
     if (queried.kind !== 'done' && !isAccountRecoveryBlocked(queried) && age >= Math.max(POSITION_CHECK_MS[venue], ORDER_EXPIRY_MS[venue])) {
-      // 账户读回后才计算账本当前净仓，同批另一腿的确认可能已在等待期间入账。
-      try {
-        const snapshot = await deps.readAccount(venue, deps.signalFor(), keys);
-        outcome = recoverFromAccount(pending, info, venue, actual(snapshot, leg.symbol) - expected(venue, leg.symbol), queried, now);
-      } catch (error) { outcome = { kind: 'unknown', reason: `读账户失败：${scrub(error instanceof Error ? error.message : String(error))}` }; }
+      if (hasSiblingAmbiguousOnLeg(position, venue, leg.symbol)) {
+        // 同合约存在其他 stuck 或带在途 pending/pendingB 的切片时，禁止按账户净仓差额反推成交量（L039/L093/L205/L212）。
+        outcome = { kind: 'unknown', reason: `${queried.reason}（同标的另有未决或卡住切片，禁止按账户净仓反推）` };
+      } else {
+        // 账户读回后才计算账本当前净仓，同批另一腿的确认可能已在等待期间入账。
+        try {
+          const snapshot = await deps.readAccount(venue, deps.signalFor(), keys);
+          if (hasSiblingAmbiguousOnLeg(position, venue, leg.symbol)) {
+            outcome = { kind: 'unknown', reason: `${queried.reason}（查仓期间同标的另有未决或卡住切片，禁止按账户净仓反推）` };
+          } else {
+            outcome = recoverFromAccount(pending, info, venue, actual(snapshot, leg.symbol) - expected(venue, leg.symbol), queried, now);
+          }
+        } catch (error) { outcome = { kind: 'unknown', reason: `读账户失败：${scrub(error instanceof Error ? error.message : String(error))}` }; }
+      }
     }
     const changed = bindingProblem(position, deps.keys.read().keys);
     if (changed) return changed;
@@ -1867,9 +1907,12 @@ export function createLiveTrader(deps: LiveDeps) {
       if (strategy.l2Band || strategy.clipPolicy?.profile === 'l2_band') {
         const feeOneWay = strategy.aFeeBps + strategy.bFeeBps;
         const reqBandBps = Math.max(0, check.entryBps - feeOneWay);
+        const eqMult = 1 + strategy.entryBaseline / 1e4;
+        if (!(eqMult > 0)) return '基线乘数无效';
+        // 与 l2-arb.ts 统一相对平衡点 (1 + m) 归一化，消除大基线下的 m²/(1+m) 凸性偏置。
         const netEdgeBps = direction === 'a_rich'
-          ? ((qa.bid * (1 - strategy.aFeeBps / 1e4)) / (ratio * qb.ask * (1 + strategy.bFeeBps / 1e4)) - 1) * 1e4 - strategy.entryBaseline
-          : ((ratio * qb.bid * (1 - strategy.bFeeBps / 1e4)) / (qa.ask * (1 + strategy.aFeeBps / 1e4)) - 1) * 1e4 + strategy.entryBaseline;
+          ? ((qa.bid * (1 - strategy.aFeeBps / 1e4)) / (ratio * qb.ask * (1 + strategy.bFeeBps / 1e4) * eqMult) - 1) * 1e4
+          : ((ratio * qb.bid * (1 - strategy.bFeeBps / 1e4) * eqMult) / (qa.ask * (1 + strategy.aFeeBps / 1e4)) - 1) * 1e4;
         if (!Number.isFinite(netEdgeBps) || netEdgeBps < reqBandBps - 1e-6) {
           return `实时净溢价 ${fmt(netEdgeBps, 1)} 基点低于轨道门槛 ${fmt(reqBandBps, 1)}`;
         }
@@ -1974,7 +2017,11 @@ export function createLiveTrader(deps: LiveDeps) {
       for (let guard = 0; guard < 40; guard++) {
         if (deps.stopped?.()) return;
         if (active.get(position.id) !== position) return;
-        if (position.finishPending) { finish(position, position.finishPending.reason, position.finishPending.note); return; }
+        if (position.finishPending) {
+          if (position.l2NetExec) settleL2NetExec(position, position.finishPending.note);
+          else finish(position, position.finishPending.reason, position.finishPending.note);
+          return;
+        }
         if (position.state === 'closed' || position.state === 'stuck') return;
         if (position.closingBy) {
           if (active.has(position.closingBy)) return;
@@ -2042,6 +2089,12 @@ export function createLiveTrader(deps: LiveDeps) {
             const otherRem = excessName === 'a' ? bRem / position.ratio : aRem * position.ratio;
             const excessQty = floorTo(remainingOf(excessLeg) - otherRem, excessInfo.market.sizeDecimals ?? 0);
             if (excessQty >= stepOf(excessInfo)) {
+              const siblingPendingOpen = [...active.values()].some(other => other.id !== position.id
+                && other.state !== 'stuck' && other.state !== 'closed'
+                && (other.pending !== null || (other.pendingB ?? null) !== null)
+                && ((other.a.venue === excessLeg.venue && other.a.symbol === excessLeg.symbol)
+                  || (other.b.venue === excessLeg.venue && other.b.symbol === excessLeg.symbol)));
+              if (siblingPendingOpen) { position.retryAt = now() + 200; deps.wake?.(200); return; }
               position.singleLeg = true;
               if (position.tries >= MAX_FLATTEN_TRIES) {
                 stuck(position, `${VENUE_NAMES[excessLeg.venue]} 持有状态失衡多出的 ${excessQty} 平不掉`);
@@ -2054,6 +2107,7 @@ export function createLiveTrader(deps: LiveDeps) {
               const expectedPrice = side === 'buy' ? quote.ask : quote.bid;
               const [limit] = limitPrice(excessInfo, side, expectedPrice, flattenSlippage(position.tries));
               const beforeTries = position.tries;
+              const beforeExit = excessLeg.exitQty;
               let sentFlatten: boolean;
               try {
                 sentFlatten = await send(
@@ -2069,6 +2123,10 @@ export function createLiveTrader(deps: LiveDeps) {
               }
               hedgeFailSince.delete(position.id);
               if (!sentFlatten) return;
+              if (excessLeg.exitQty === beforeExit) {
+                position.retryAt = now() + RETRY_MS;
+                return;
+              }
               continue;
             }
           }
@@ -2315,7 +2373,10 @@ export function createLiveTrader(deps: LiveDeps) {
             return;
           }
         } else if (leadLeg.qty <= 0) {
-          const missNote = `${VENUE_NAMES[leadLeg.venue]} ${FIRST_LEG_MISSED_NOTE}，放弃`;
+          const sentAnyOrder = Boolean(position.orders?.some(order => (order.role === 'openA' || order.role === 'openB') && !order.notSent));
+          const missNote = sentAnyOrder
+            ? `${VENUE_NAMES[leadLeg.venue]} ${FIRST_LEG_MISSED_NOTE}，放弃`
+            : (position.note || `${VENUE_NAMES[leadLeg.venue]} 发单前被拦截，未发出`);
           if (meta) settleL2NetExec(position, missNote);
           else finish(position, 'not_filled', missNote);
           return;
@@ -2565,8 +2626,17 @@ export function createLiveTrader(deps: LiveDeps) {
           finish(position, 'single_leg', parallel ? `${VENUE_NAMES[hedgeLeg.venue]} 对冲腿没有成交，${VENUE_NAMES[leadLeg.venue]} 已平掉` : `${VENUE_NAMES[hedgeLeg.venue]} 第二腿没有成交，第一腿已平掉`);
           return;
         }
+        const prevTries = position.tries, prevWaitSince = position.waitSince;
         position.state = 'open'; position.tries = 0; position.waitSince = null;
-        save(position);
+        try {
+          save(position);
+        } catch (error) {
+          // 写盘失败必须回滚内存态为 opening，由 drive() 持续按 5s 重试落稳（L095/L212）。
+          position.state = 'opening';
+          position.tries = prevTries;
+          position.waitSince = prevWaitSince;
+          throw error;
+        }
         event(position.symbol, `实盘开仓${parallel ? '（并发 IOC）' : ''}：${VENUE_NAMES[position.a.venue]} ${position.a.side === 'buy' ? '买' : '卖'} ${fmt(remainingOf(position.a), 6)}，${VENUE_NAMES[position.b.venue]} ${position.b.side === 'buy' ? '买' : '卖'} ${fmt(remainingOf(position.b), 6)}${position.singleLeg ? (parallel ? '（对冲腿只成交了一部分，多出的已平掉）' : '（第二腿只成交了一部分，多出的已平掉）') : ''}`);
         return;
       }
@@ -2985,11 +3055,15 @@ export function createLiveTrader(deps: LiveDeps) {
       if (position.l2NetExec?.mode === 'cross_unwind') continue;
       const leg = position.a.venue === venue ? position.a : position.b;
       if (position.state !== 'opening' && leg.qty <= 0) continue;
+      const hasInFlightOpen = [position.pending, position.pendingB].some(order =>
+        order !== null && order !== undefined
+        && position[order.leg].venue === venue
+        && (order.purpose === 'open' || order.purpose === 'hedge'));
       let latestOpenConfirm = -Infinity;
       for (const item of position.orders ?? []) {
         if (item.venue === venue && (item.role === 'openA' || item.role === 'openB') && item.confirmAt > latestOpenConfirm) latestOpenConfirm = item.confirmAt;
       }
-      const reflectedByRead = latestOpenConfirm > -Infinity ? latestOpenConfirm < readAt : position.state !== 'opening' && position.openedAt < readAt;
+      const reflectedByRead = !hasInFlightOpen && (latestOpenConfirm > -Infinity ? latestOpenConfirm < readAt : position.state !== 'opening' && position.openedAt < readAt);
       if (reflectedByRead) continue;
       const rawUsd = position.strategy?.notionalUsd ?? position.plan.qty * position.plan.limit;
       const usd = position.l2NetExec?.mode === 'cross_zero_flip'
@@ -3181,7 +3255,7 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   function noteFirstLegMiss(position: LivePosition): void {
     const limit = execSettings.missPauseCount;
-    if (limit <= 0 || isL2BandPosition(position) || position.closeReason !== 'not_filled' || !position.orders?.some(order => order.role === 'openA')) return;
+    if (limit <= 0 || isL2BandPosition(position) || position.closeReason !== 'not_filled' || !position.orders?.some(order => order.role === 'openA' && !order.notSent)) return;
     const time = now(), points = (missHistory.get(position.symbol) ?? []).filter(at => time - at < MISS_WINDOW_MS);
     points.push(time);
     if (points.length < limit) {
@@ -3351,6 +3425,8 @@ export function createLiveTrader(deps: LiveDeps) {
     partialTarget?: { aQty: number; bQty: number; aExpected?: number; bExpected?: number; iocSlippageBps?: number },
   ): boolean {
     if (position.l2NetExec || isClosingLocked(position)) return false;
+    if ((reason === 'revert' || reason === 'rolling_unwind') && [...active.values()].some(other =>
+      other.l2NetExec?.targets.some(t => t.id === position.id))) return false;
     const isPaced = position.closeReason === 'revert' || position.closeReason === 'rolling_unwind';
     if (position.state === 'closing' && isPaced && reason !== position.closeReason && reason !== 'revert' && reason !== 'rolling_unwind') {
       saveCloseTransition(position, () => {
@@ -4187,12 +4263,14 @@ export function createLiveTrader(deps: LiveDeps) {
           revertCooldownUntil.delete(c.id);
           const row = summaryRowOf(c);
           if (row) summary?.add(row);
+          try { deps.onFinished?.(c, {}); } catch (error) { log(`varlighter: 实盘人工结清后的状态刷新失败：${message(error)}`); }
         }
         active.delete(position.id);
         hedgeFailSince.delete(position.id);
         revertCooldownUntil.delete(position.id);
         const coordRow = summaryRowOf(closedCoord);
         if (coordRow) summary?.add(coordRow);
+        try { deps.onFinished?.(closedCoord, {}); } catch (error) { log(`varlighter: 实盘人工结清后的状态刷新失败：${message(error)}`); }
         closedCache = null;
         todayNetCache = null;
         return { ok: true };
@@ -4200,8 +4278,11 @@ export function createLiveTrader(deps: LiveDeps) {
       if (!finish(position, 'dismissed', '已人工处理，按记录到的成交结算', command)) throw new LiveError('storage_unavailable', FINISH_WAIT_NOTE, 503);
       return { ok: true };
     },
-    /** 清除停止与配对暂停。有卡住的持仓时不能恢复。 */
-    resume(command?: DexCommandWrite): { ok: true } {
+    /** 清除停止与配对暂停。有卡住的持仓时不能恢复；提供 expectedHaltSeq 时强校验停止序号（L202）。 */
+    resume(command?: DexCommandWrite, expectedHaltSeq?: number): { ok: true } {
+      if (expectedHaltSeq !== undefined && expectedHaltSeq !== (runtime.haltSeq ?? 0)) {
+        throw new LiveError('halt_changed', '停止状态已变化，请刷新确认后再恢复', 409);
+      }
       if ([...active.values()].some(position => position.state === 'stuck')) throw new LiveError('busy', '还有需要人工处理的实盘持仓，先处理并结束它', 409);
       if (runtime.halt && [...active.values()].some(position => [position.pending, position.pendingB].some(order => order && now() - order.sentAt >= UNKNOWN_STUCK_MS))) {
         throw new LiveError('busy', '还有超时订单正在核对，请稍后再恢复', 409);
@@ -4255,7 +4336,7 @@ export function createLiveTrader(deps: LiveDeps) {
         todayNetUsd = store.liveNetSince(today);
       }
       return {
-        now: time, settings, exec: execSettings, halt: runtime.halt, paused: runtime.paused, brakes, lastSkip, skipStats,
+        now: time, settings, exec: execSettings, halt: runtime.halt, haltSeq: runtime.haltSeq ?? 0, paused: runtime.paused, brakes, lastSkip, skipStats,
         privateStreams: deps.privateStreams?.() ?? {},
         ...(deps.entropyExec && { entropyExec: deps.entropyExec() }),
         positions: [...active.values()].sort((x, y) => x.openedAt - y.openedAt),

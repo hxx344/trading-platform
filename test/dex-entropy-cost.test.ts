@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { withTempDir } from './helpers/temp-dir.ts';
-import { ENTROPY_MAX_REBATE_RATE, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf, createEntropyCostCollector, entropyMakerExchangeFeeBps, entropyTier3Fee, entropyTier3MakerFee, parseEntropyFills, parseHypeHourlyCandles, parseHypeMid, parseHyperliquidUserFees } from '../src/varlighter/entropy-cost.ts';
+import { ENTROPY_COST_SYNC_KEY, ENTROPY_MAX_REBATE_RATE, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf, createEntropyCostCollector, entropyMakerExchangeFeeBps, entropyTier3Fee, entropyTier3MakerFee, parseEntropyFills, parseHypeHourlyCandles, parseHypeMid, parseHyperliquidUserFees } from '../src/varlighter/entropy-cost.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
 import type { MarketSpec } from '../src/varlighter/model.ts';
@@ -751,3 +751,111 @@ test('Entropy Maker 挂单费率与负实扣/zero-fee T3 返佣边界', () => {
   assert.equal(negMaker.rebateBps, 0);
   assert.equal(negMaker.netFeeBps, negMaker.grossFeeBps);
 });
+
+test('R3 P1-37 & P2-24：满页拆分后段失败保留 safeCoveredUntil 连续覆盖、HYPE 历史价缺失定时回填、非 USDC 不混入 rebateGapUsd 及重叠窗边界', () => withStore('tp-entropy-cost-p137-', async store => {
+  // 1) P1-37：首次满页（2000 条）拆出 [A, B] 与 [B+1, C]，前段成功、后段失败 -> cursorMs 保留 B 且 coveredFromMs 保留 A；次轮补齐后 rebateBasis 达 complete（不降级 unknown_start）
+  let clock = T0;
+  const winStart = T0 - 2 * 3_600_000;
+  // syncAccount 从 Math.max(0, cursorMs - 60_000) 拉起（CURSOR_OVERLAP_MS=60s）
+  const actualStart = winStart - 60_000;
+  const splitMid = Math.floor((actualStart + T0) / 2);
+  let failRightHalf = true;
+  let failCandles = true;
+  const fullPageRows = Array.from({ length: 2_000 }, (_, i) => fillRow(50_000 + i, {
+    coin: i < 10 ? 'io:SNDK' : 'BTC',
+    time: winStart + Math.floor((i * (T0 - winStart)) / 2_000),
+    px: '100',
+    sz: '1',
+    fee: i === 0 ? '0.01' : '0.009',
+    feeToken: i === 0 ? 'HYPE' : 'USDC',
+  }));
+  const leftRows = fullPageRows.filter(r => r.coin === 'io:SNDK' && r.time <= splitMid);
+  const rightRows = [fillRow(60_001, { coin: 'io:SNDK', time: splitMid + 5_000, px: '100', sz: '1', fee: '0.009', feeToken: 'USDC' })];
+
+  const collector = createEntropyCostCollector({
+    store,
+    fetchImpl: (async (_u: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { type: string; startTime?: number; endTime?: number; req?: { startTime?: number; endTime?: number } };
+      if (body.type === 'userFees') return Response.json({ userCrossRate: '0.00045', userAddRate: '0', activeReferralDiscount: '0', activeStakingDiscount: { discount: '0' } });
+      if (body.type === 'allMids') return Response.json(failCandles ? {} : { HYPE: '40.0' });
+      if (body.type === 'candleSnapshot') {
+        if (failCandles) return new Response('503', { status: 503 });
+        const hourStart = Math.floor(winStart / 3_600_000) * 3_600_000;
+        return Response.json([
+          { t: hourStart, c: '38.5' },
+          { t: hourStart + 3_600_000, c: '39.0' },
+          { t: hourStart + 2 * 3_600_000, c: '40.0' },
+        ]);
+      }
+      if (body.type === 'userFillsByTime') {
+        const st = body.startTime ?? 0;
+        const et = body.endTime ?? clock;
+        // 首次大跨度窗口返回 2000 条触发二分拆分
+        if (st <= actualStart && et >= T0) return Response.json(fullPageRows);
+        // 左半段成功
+        if (et <= splitMid) return Response.json(leftRows);
+        // 右半段首轮失败，次轮成功
+        if (st === splitMid + 1 && et >= T0) {
+          if (failRightHalf) return new Response('upstream error', { status: 502 });
+          return Response.json(rightRows);
+        }
+        return Response.json([]);
+      }
+      return Response.json({});
+    }) as typeof fetch,
+    now: () => clock,
+    signalFor: () => AbortSignal.timeout(2_000),
+    entropyAccounts: () => ({ entropy: ADDR_A }),
+    assumedFeeBps: () => 0.2,
+    markets: () => [MARKET_SNDK],
+  });
+
+  // 预置起点同步状态，使首轮以 [winStart, T0] 拉取并命中 2000 条拆分
+  const hashA = accountHashOf(ADDR_A);
+  store.setState(ENTROPY_COST_SYNC_KEY, {
+    [hashA]: {
+      cursorMs: winStart,
+      coveredFromMs: winStart,
+      pendingQueue: [],
+      lastSyncAt: null,
+      lastOkAt: null,
+      lastError: null,
+    },
+  }, clock);
+
+  // 第 1 轮：左半段成功、右半段 502 失败，同时 candleSnapshot 503 导致 hypePriceUsd=null
+  await collector.sync(true);
+  const allSync = store.state<Record<string, { cursorMs: number; coveredFromMs: number | null; pendingQueue: [number, number][] }>>(ENTROPY_COST_SYNC_KEY)!;
+  const stateAfterPartial = allSync[hashA]!;
+  assert.ok(stateAfterPartial.cursorMs >= splitMid, `P1-37：前段成功出队后 cursorMs(${stateAfterPartial.cursorMs}) 必须推进到 splitMid(${splitMid}) 保持覆盖连续`);
+  assert.equal(stateAfterPartial.coveredFromMs, winStart, 'P1-37：coveredFromMs 不得因后段失败丢失');
+  assert.equal(stateAfterPartial.pendingQueue.length >= 1, true);
+  assert.ok(stateAfterPartial.pendingQueue[0]![0] <= stateAfterPartial.cursorMs + 1, '待补队列左界须与 cursorMs 连续衔接');
+
+  // 2) P2-24：校验非 USDC 手续费（tid=50000 feeToken=HYPE）不混入 rebateGapUsd
+  const viewMid = collector.view(winStart, T0, 50, 'entropy');
+  const usdcFills = viewMid.fills.filter(f => f.feeToken.toUpperCase() === 'USDC');
+  const expectedUsdcFee = usdcFills.reduce((s, f) => s + f.feeUsd, 0);
+  const expectedUsdcAssumed = usdcFills.reduce((s, f) => s + (f.notionalUsd * 0.2) / 10_000, 0);
+  assert.equal(viewMid.summary.nonUsdcFeeCount, 1);
+  assert.ok(Math.abs((viewMid.summary.rebateGapUsd ?? 999) - (expectedUsdcFee - expectedUsdcAssumed)) < 1e-9, 'P2-24：rebateGapUsd 必须仅按 USDC 成交净差计算，不混减 HYPE/非 USDC 成交');
+  assert.ok(Math.abs((viewMid.summary.rebateGapUsd ?? 0) - (viewMid.summary.usdcFeeUsd - viewMid.summary.assumedFeeUsd)) > 1e-6, 'P2-24：rebateGapUsd 不得等于 usdcFeeUsd - 含非USDC总assumedFeeUsd');
+
+  // 第 2 轮：右半段恢复 + HYPE K 线恢复；推进时钟 65s 越过 CURSOR_OVERLAP_MS(60s)
+  failRightHalf = false;
+  failCandles = false;
+  clock = T0 + 10_000;
+  await collector.sync(true);
+
+  // P2-24：此时 cursorMs = T0 + 10s，未越过 (T0 + 1) - 1 + 60s 重叠窗 -> rebateBasis 仍应为 syncing 而非 complete
+  const basisBeforeOverlap = collector.rebateBasis(hashA, winStart, T0 + 1);
+  assert.equal(basisBeforeOverlap.coverage.state, 'syncing', 'P2-24：cursorMs 未跨过 60s CURSOR_OVERLAP_MS 前不得过早宣称 complete');
+
+  // 推进时钟过重叠窗后再同步 -> rebateBasis 达到 complete，且历史缺失的 hype_price_usd 已全部回填！
+  clock = T0 + 70_000;
+  await collector.sync(true);
+  const basisComplete = collector.rebateBasis(hashA, winStart, T0 + 1);
+  assert.equal(basisComplete.coverage.state, 'complete', 'P1-37 & P2-24：补齐后段并跨过重叠窗后覆盖完整达到 complete');
+  const missingAfterBackfill = store.entropyFillsMissingHype(hashA, winStart, 100);
+  assert.equal(missingAfterBackfill.length, 0, 'P1-37：后续同步应自动有界回填历史缺失的 hype_price_usd');
+}));

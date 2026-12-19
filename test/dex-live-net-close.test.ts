@@ -771,3 +771,131 @@ test('closing(revert/rolling_unwind) 带 partialClose 升级一键平净仓（�
   assert.deepEqual(closed.map(item => item.id).sort(), ['fb1', 'fb2', 'r1', 'r2']);
   assert.equal(closed.every(item => item.closeReason === 'manual'), true);
 });
+
+test('R3 P0-4：l2NetExec 未加锁载体挂起 verifyEntropy 期间并发人工/Guardian 平仓，载体放弃绝不覆写目标 closing 态或抹除在途 pending', async t => {
+  const dir = makeTempDir('dex-p04-race-');
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  t.after(() => { store.close(); removeTempDir(dir); });
+  let clock = T0 + 10_000;
+  store.setState(LIVE_SETTINGS_KEY, {
+    ...DEFAULT_LIVE_SETTINGS,
+    on: true,
+    pairs: [NVDA.key],
+    limits: { ...DEFAULT_LIVE_SETTINGS.limits, perTradeUsd: 500, maxOpen: 4, slippageBps: 40 },
+  }, T0);
+  store.saveLive(makeSlice('t1', { openedAt: T0, qtyA: 2, qtyB: 2, priceA: 100, priceB: 100 }));
+  store.saveLive(makeSlice('t2', { openedAt: T0 + 1000, qtyA: 2, qtyB: 2, priceA: 100, priceB: 100 }));
+
+  let verifyEntered!: () => void;
+  const verifyEnteredP = new Promise<void>(resolve => { verifyEntered = resolve; });
+  let rejectVerify!: (err: Error) => void;
+  const verifyGate = new Promise<() => void>((_resolve, reject) => { rejectVerify = reject; });
+  let verifyCalls = 0;
+  let finishedIds: string[] = [];
+
+  const live = createLiveTrader({
+    store,
+    keys: { read: () => ({ keys: KEYS, problem: null }), view: () => ({ lighter: false, rh: false, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+    now: () => clock,
+    log: () => {},
+    signalFor: () => new AbortController().signal,
+    pairOf: k => k === NVDA.key ? NVDA : undefined,
+    quote: leg => leg.venue === 'xyz'
+      ? { bid: 100.1, ask: 100.12, at: clock, changedAt: clock - 1000, bidSz: 20, askSz: 20 }
+      : { bid: 99.95, ask: 99.97, at: clock, changedAt: clock - 1000, bidSz: 20, askSz: 20 },
+    takerFeeBps: () => 0.5,
+    account: () => ({ at: clock, snapshot: { equity: 50_000, collateral: 50_000, available: 49_000, unrealizedPnl: 0, accountMode: 'unifiedAccount', positions: [] } }),
+    readAccount: async () => ({ equity: 50_000, collateral: 50_000, available: 49_000, unrealizedPnl: 0, accountMode: 'unifiedAccount', positions: [] }),
+    venueProblem: () => null,
+    verifyEntropy: async () => {
+      verifyCalls++;
+      if (verifyCalls === 1) {
+        verifyEntered();
+        return verifyGate;
+      }
+      return () => {};
+    },
+    trader: () => ({
+      // 并发人工平仓发出的单返回 unknown，令 T1 在库中留存真实在途 pending
+      async place() { return { kind: 'unknown', reason: 'network_lost' }; },
+      async resolve() { return { kind: 'unknown', reason: 'still_checking' }; },
+    }),
+    onFinished: pos => { finishedIds.push(pos.id); },
+  });
+
+  // 1) 提交未加锁的 l2NetExec 载体单（closingBy 尚未写入 T1/T2），挂起在 verifyEntropy
+  const commit = live.prepare(NVDA, {
+    direction: 'a_rich', notionalUsd: 400, signalAt: clock, openMode: 'parallel_ioc', iocSlippageBps: 40, l2Band: true,
+    clipPolicy: { isArb: true, maxClipsPerPair: 4, maxPairNotionalUsd: 2000, clipCooldownMs: 1000, inventoryMode: 'rolling', profile: 'l2_band', l2HedgeMode: 'wide_ioc' },
+    exactPlan: { aQty: 4, bQty: 4, aExpected: 100.1, bExpected: 99.97, notionalUsd: 400 },
+    l2NetExec: {
+      mode: 'cross_unwind',
+      targets: [
+        { id: 't1', remA: 2, remB: 2, oldNotionalUsd: 200 },
+        { id: 't2', remA: 2, remB: 2, oldNotionalUsd: 200 },
+      ],
+      oldTotalA: 4, oldTotalB: 4, oldTotalNotionalUsd: 400, oldDirection: 'a_cheap',
+    },
+    strategy: { entrySpread: 15, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true },
+  }, {
+    symbol: NVDA.key, t: clock, receivedAt: clock, regime: 'rth', ratio: 1, captureKind: 'decision', decisionAt: clock,
+    aRxAt: clock, bRxAt: clock, aTkQty: null, bTkQty: null, aTkReceivedAt: null, bTkReceivedAt: null,
+    aAt: clock, aMark: 100.11, aIndex: null, aFunding: 0, aBid0: 100.1, aAsk0: 100.12, aBid1k: 100.1, aAsk1k: 100.12, aBid100k: null, aAsk100k: null, aBidRx: 100.1, aAskRx: 100.12, aBidTk: null, aAskTk: null, aTkAt: null,
+    bAt: clock, bMark: 99.96, bIndex: null, bFunding: 0, bBid0: 99.95, bAsk0: 99.97, bBid1k: 99.95, bAsk1k: 99.97, bBid100k: null, bAsk100k: null, bBidRx: 99.95, bAskRx: 99.97, bBidTk: null, bAskTk: null, bTkAt: null,
+  });
+  assert.equal(typeof commit, 'function');
+  (commit as () => void)();
+  await verifyEnteredP;
+
+  // 2) 非紧急 revert / rolling_unwind 在活跃载体引用 T1 期间必须被拦截
+  assert.equal(live.signalClosePosition('t1', 'revert', clock), false, '活跃 l2NetExec 载体引用期间应拦非紧急 revert');
+  assert.equal(live.signalClosePosition('t1', 'rolling_unwind', clock), false, '活跃 l2NetExec 载体引用期间应拦非紧急 rolling_unwind');
+
+  // 3) 紧急人工平仓抢占尚未加锁的 T1（并留下真实在途 pending）
+  live.close({ id: 't1' });
+  const t1Closing = live.active().find(p => p.id === 't1')!;
+  assert.equal(t1Closing.state, 'closing');
+  assert.equal(t1Closing.closeReason, 'manual');
+
+  // 4) 令挂起载体在 verifyEntropy 失败放弃并走 settleL2NetExec(isZeroExec)
+  rejectVerify(new Error('agent verify temporary failure'));
+  await live.idle();
+
+  // 5) 断言：载体已通过 deleteLive 清除；T1 依然保持 closing(manual) 且真实在途 pending 完好无损！
+  const t1After = live.active().find(p => p.id === 't1');
+  assert.ok(t1After, 'T1 仍应处于活跃平仓中');
+  assert.equal(t1After.state, 'closing', '载体放弃绝不能把并发人工平仓中的 T1 改回 open');
+  assert.equal(t1After.closeReason, 'manual', '载体放弃绝不能清空 T1 的 manual closeReason');
+  assert.ok(t1After.pending !== null || t1After.pendingB !== null, '载体放弃绝不能抹除 T1 的在途 pending');
+  assert.equal(live.active().some(p => Boolean(p.l2NetExec)), false, '未发单的载体单应已通过 deleteLive 删除');
+  // 同样验证 T2（仍为 open 且未被锁定）保持干净 open
+  const t2After = live.active().find(p => p.id === 't2');
+  assert.equal(t2After?.state, 'open');
+  assert.equal(t2After?.closingBy, undefined);
+
+  // 6) P2-12：dismiss stuck 协调单必须为已关闭子片和协调单触发 onFinished
+  const stuckChild = makeSlice('sc-1', { openedAt: T0, qtyA: 1, qtyB: 1, state: 'closing', closeReason: 'rolling_unwind' });
+  stuckChild.closingBy = 'sc-coord';
+  const stuckCoord = makeSlice('sc-coord', { openedAt: T0, qtyA: 0.5, qtyB: 0, state: 'stuck' });
+  stuckCoord.l2NetExec = { mode: 'cross_unwind', targets: [{ id: 'sc-1', remA: 1, remB: 1, oldNotionalUsd: 100 }], oldTotalA: 1, oldTotalB: 1, oldTotalNotionalUsd: 100, oldDirection: 'a_cheap', phase: 'executing' };
+  store.saveLive(stuckChild);
+  store.saveLive(stuckCoord);
+  finishedIds = [];
+  const live2 = createLiveTrader({
+    store,
+    keys: { read: () => ({ keys: KEYS, problem: null }), view: () => ({ lighter: false, rh: false, entropy: true, entropy_scalp: false }), accounts: () => ({ entropy: { address: MAIN_ADDR } }), set() {}, remove() {} },
+    now: () => clock,
+    log: () => {},
+    signalFor: () => new AbortController().signal,
+    pairOf: k => k === NVDA.key ? NVDA : undefined,
+    quote: () => null,
+    takerFeeBps: () => 0.5,
+    account: () => null,
+    readAccount: async () => ({ equity: 50_000, collateral: 50_000, available: 49_000, unrealizedPnl: 0, accountMode: 'unifiedAccount', positions: [] }),
+    venueProblem: () => null,
+    trader: () => ({ async place() { return { kind: 'done', filledQty: 0, avgPrice: null, note: 'noop' }; }, async resolve() { return { kind: 'absent', reason: 'noop' }; } }),
+    onFinished: pos => { finishedIds.push(pos.id); },
+  });
+  live2.dismiss({ id: 'sc-coord', confirm: 'DISMISS' });
+  assert.ok(finishedIds.includes('sc-1') && finishedIds.includes('sc-coord'), `P2-12：协调单 dismiss 须为子片与协调单均触发 onFinished，实际=${JSON.stringify(finishedIds)}`);
+});

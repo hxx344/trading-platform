@@ -473,7 +473,10 @@ export class BaselineTracker {
   /** 返回这条有没有计入：基差算不出，或离上一条计入的不足 minGapMs 时不计。 */
   push(sample: BaselinePoint): boolean {
     const value = midBasis(sample);
-    if (!Number.isFinite(value) || sample.t - this.last < this.minGapMs) return false;
+    if (!Number.isFinite(value)) return false;
+    // 墙钟向后回拨时重置 last，防止回拨窗口内拒绝一切新样本（L100）。
+    if (sample.t < this.last) this.last = -Infinity;
+    if (sample.t - this.last < this.minGapMs) return false;
     this.last = sample.t;
     this.all.push(sample.t, value);
     this.l2All.push(sample.t, value);
@@ -618,17 +621,21 @@ function computeRegimeStats(
       if (median !== null && (sellA - median >= entryBps || median - buyA >= entryBps)) opportunities++;
     }
     if (median !== null) {
-      if (hasPrev) {
-        const gap = sample.t - prevTime;
-        if (gap > 0 && gap <= CONTIGUOUS_MS) {
-          const x0 = prevMid - median, x1 = m - median;
-          sxy += x0 * x1; sxx += x0 * x0; pairs++; gapSum += gap; spanMs += gap;
-          if (x0 !== 0 && x1 !== 0 && Math.sign(x0) !== Math.sign(x1)) crossings++;
+      if (!Number.isFinite(m)) {
+        hasPrev = false;
+      } else {
+        if (hasPrev) {
+          const gap = sample.t - prevTime;
+          if (gap > 0 && gap <= CONTIGUOUS_MS) {
+            const x0 = prevMid - median, x1 = m - median;
+            sxy += x0 * x1; sxx += x0 * x0; pairs++; gapSum += gap; spanMs += gap;
+            if (x0 !== 0 && x1 !== 0 && Math.sign(x0) !== Math.sign(x1)) crossings++;
+          }
         }
+        prevTime = sample.t;
+        prevMid = m;
+        hasPrev = true;
       }
-      prevTime = sample.t;
-      prevMid = m;
-      hasPrev = true;
     }
   }
 

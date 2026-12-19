@@ -62,8 +62,10 @@ export class EntropyExecStream {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private attempt = 0;
-  private connectingAt: number | null = null;
-  private lastPingAt: number | null = null;
+  private connectingMono: number | null = null;
+  private lastPingMono: number | null = null;
+  private lastMessageMono: number | null = null;
+  private wsSendDisabledUntilMono: number | null = null;
   private pingSentMono: number | null = null;
   private lastPingRttMs: number | null = null;
   private readonly pingRtt = createLatencyWindow(PING_RTT_WINDOW_MS, PING_RTT_SAMPLES);
@@ -90,7 +92,9 @@ export class EntropyExecStream {
   }
 
   private mono(): number {
-    return (this.options.monoNow ?? this.options.now ?? (() => performance.now()))();
+    if (this.options.monoNow) return this.options.monoNow();
+    if (this.options.now && this.options.now !== Date.now) return this.options.now();
+    return performance.now();
   }
 
   status(): EntropyExecStatus {
@@ -99,7 +103,13 @@ export class EntropyExecStream {
 
   isReady(): boolean {
     if (this.closed || !this.state.connected || this.socket?.readyState !== 1) return false;
-    return this.state.wsSendDisabledUntil === null || this.now() >= this.state.wsSendDisabledUntil;
+    if (this.wsSendDisabledUntilMono === null) return true;
+    if (this.mono() >= this.wsSendDisabledUntilMono) {
+      this.wsSendDisabledUntilMono = null;
+      this.state.wsSendDisabledUntil = null;
+      return true;
+    }
+    return false;
   }
 
   noteHttpFallback(): void {
@@ -107,7 +117,10 @@ export class EntropyExecStream {
   }
 
   tripCircuitBreaker(durationMs = DEFAULT_BREAKER_MS, reason?: string): void {
-    const until = this.now() + Math.max(1_000, durationMs);
+    const duration = Math.max(1_000, durationMs);
+    const monoUntil = this.mono() + duration;
+    this.wsSendDisabledUntilMono = this.wsSendDisabledUntilMono !== null ? Math.max(this.wsSendDisabledUntilMono, monoUntil) : monoUntil;
+    const until = this.now() + duration;
     this.state.wsSendDisabledUntil = this.state.wsSendDisabledUntil !== null ? Math.max(this.state.wsSendDisabledUntil, until) : until;
     if (reason) this.state.lastError = cleanText(reason);
   }
@@ -122,15 +135,17 @@ export class EntropyExecStream {
       return;
     }
     this.socket = socket;
-    this.connectingAt = this.now();
+    this.connectingMono = this.mono();
     socket.onopen = () => {
       if (this.socket !== socket || this.closed) return;
-      const time = this.now();
+      const wall = this.now();
+      const mono = this.mono();
       this.state.connected = true;
-      this.state.connectedAt = time;
-      this.state.lastMessageAt = time;
+      this.state.connectedAt = wall;
+      this.state.lastMessageAt = wall;
+      this.lastMessageMono = mono;
       this.attempt = 0;
-      this.lastPingAt = time;
+      this.lastPingMono = mono;
     };
     socket.onmessage = event => {
       if (this.socket !== socket || this.closed) return;
@@ -216,19 +231,28 @@ export class EntropyExecStream {
 
   private tick(): void {
     if (this.closed) return;
-    const time = this.now();
-    if (this.state.connected && this.state.lastMessageAt !== null && time - this.state.lastMessageAt > SILENCE_MS) {
-      this.drop('长时间没有消息');
-      return;
+    const mono = this.mono();
+    if (this.state.connected && this.lastMessageMono !== null) {
+      if (mono < this.lastMessageMono) this.lastMessageMono = mono;
+      else if (mono - this.lastMessageMono > SILENCE_MS) {
+        this.drop('长时间没有消息');
+        return;
+      }
     }
-    if (!this.state.connected && this.socket && this.connectingAt !== null && time - this.connectingAt > CONNECT_TIMEOUT_MS) {
-      this.drop('连接超时');
-      return;
+    if (!this.state.connected && this.socket && this.connectingMono !== null) {
+      if (mono < this.connectingMono) this.connectingMono = mono;
+      else if (mono - this.connectingMono > CONNECT_TIMEOUT_MS) {
+        this.drop('连接超时');
+        return;
+      }
     }
-    if (this.state.connected && time - (this.lastPingAt ?? 0) >= PING_MS) {
-      this.lastPingAt = time;
-      this.pingSentMono = this.mono();
-      this.send({ method: 'ping' });
+    if (this.state.connected) {
+      if (this.lastPingMono !== null && mono < this.lastPingMono) this.lastPingMono = mono;
+      if (this.lastPingMono === null || mono - this.lastPingMono >= PING_MS) {
+        this.lastPingMono = mono;
+        this.pingSentMono = mono;
+        this.send({ method: 'ping' });
+      }
     }
   }
 
@@ -236,6 +260,7 @@ export class EntropyExecStream {
     if (typeof data !== 'string') return;
     const time = this.now();
     this.state.lastMessageAt = time;
+    this.lastMessageMono = this.mono();
     const parsed = JSON.parse(data) as unknown;
     if (!isRecord(parsed)) return;
     const channel = parsed.channel;
@@ -296,8 +321,9 @@ export class EntropyExecStream {
       try { socket.close(); } catch { /* 已关闭 */ }
     }
     this.state.connected = false;
-    this.connectingAt = null;
-    this.lastPingAt = null;
+    this.connectingMono = null;
+    this.lastPingMono = null;
+    this.lastMessageMono = null;
     this.pingSentMono = null;
     if (reason) {
       this.state.lastError = cleanText(reason);

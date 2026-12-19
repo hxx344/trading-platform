@@ -553,6 +553,8 @@ test('5s 热路径缓存：live_positions 写版本号 + 跨 UTC 日 + 24h 滑�
 
   const spies = {
     closed: t.mock.method(store, 'liveClosed'),
+    arbSymbol: t.mock.method(store, 'liveArbClosedForSymbolSince'),
+    arbTotals: t.mock.method(store, 'liveArbTotals'),
     net: t.mock.method(store, 'liveNetSince'),
     events: t.mock.method(store, 'events'),
     count: t.mock.method(store, 'countSince'),
@@ -560,12 +562,14 @@ test('5s 热路径缓存：live_positions 写版本号 + 跨 UTC 日 + 24h 滑�
     scan: t.mock.method(store, 'baselineScan'),
   };
 
-  // 同日连续调用 state() / arb()：liveClosed(400) 与 liveNetSince(dayStart) 各自仅查 1 次
+  // 同日连续调用 state() / arb()：走专项单配对遥测与 SQL 聚合（不再扫全局 liveClosed(400)），各自仅查 1 次
   const s1 = engine.views.state();
   const a1 = engine.views.arb();
   const s2 = engine.views.state();
   const a2 = engine.views.arb();
-  assert.equal(spies.closed.mock.callCount(), 1, '同版本号同日内 state/arb 共用 liveClosed(400) 缓存');
+  assert.equal(spies.closed.mock.callCount(), 0, 'state/arb 热路径不再依赖全局 liveClosed(400)');
+  assert.equal(spies.arbSymbol.mock.callCount(), 1, '同版本号同日内单配对 24h 遥测命中缓存');
+  assert.equal(spies.arbTotals.mock.callCount(), 1, '同版本号同日内 arbTotals 命中缓存');
   assert.equal(spies.net.mock.callCount(), 1, '同版本号同日内 state/arb 共用 liveNetSince 缓存');
   assert.ok(Math.abs(s1.trading.todayNetUsd - 3.0) < 1e-9);
   assert.ok(Math.abs(a1.summary.todayNetUsd - 3.0) < 1e-9);
@@ -578,15 +582,17 @@ test('5s 热路径缓存：live_positions 写版本号 + 跨 UTC 日 + 24h 滑�
   clock += 2_000;
   const s3 = engine.views.state();
   const a3 = engine.views.arb();
-  assert.equal(spies.closed.mock.callCount(), 2);
+  assert.equal(spies.arbSymbol.mock.callCount(), 2);
+  assert.equal(spies.arbTotals.mock.callCount(), 2);
   assert.equal(spies.net.mock.callCount(), 2);
   assert.ok(Math.abs(s3.trading.todayNetUsd - 7.5) < 1e-9);
   assert.equal(a3.candidates[0]!.telemetry.trades, 3);
 
-  // 跨 UTC 零点且 arb-yest-win 跨出 24h 窗口：无需新写库，缓存键精确感知 dayStart 与 24h 上界
+  // 跨 UTC 零点且 arb-yest-win 跨出 24h 窗口：缓存键精确感知 dayStart 与 24h 上界
   clock = utcDay0 + DAY + 1_000;
   const aMidnight = engine.views.arb();
-  assert.equal(spies.closed.mock.callCount(), 2, '跨日无需重查 liveClosed，仅重算今日/24h 归集');
+  assert.equal(spies.arbSymbol.mock.callCount(), 3, '跨 UTC 日且旧单越出 24h 窗口须重新查询单配对遥测');
+  assert.equal(spies.arbTotals.mock.callCount(), 3, '跨 UTC 日须重新查询当日 arbTotals');
   assert.equal(spies.net.mock.callCount(), 3, '跨 UTC 日须重新查询当天 liveNetSince');
   assert.equal(aMidnight.summary.todayNetUsd, 0);
   assert.ok(Math.abs(aMidnight.summary.totalNetUsd - 10.5) < 1e-9);
@@ -602,6 +608,8 @@ test('5s 热路径缓存：live_positions 写版本号 + 跨 UTC 日 + 24h 滑�
 
   // readiness() 不触发完整 state() 的重查库操作
   const closedBefore = spies.closed.mock.callCount();
+  const arbSymBefore = spies.arbSymbol.mock.callCount();
+  const arbTotBefore = spies.arbTotals.mock.callCount();
   const netBefore = spies.net.mock.callCount();
   const countBefore = spies.count.mock.callCount();
   const firstBefore = spies.firstAt.mock.callCount();
@@ -611,8 +619,8 @@ test('5s 热路径缓存：live_positions 写版本号 + 跨 UTC 日 + 24h 滑�
   assert.ok(rd.items.some(item => item.key === 'identity' && item.status === 'ok'));
   assert.ok(rd.items.some(item => item.key === 'live'));
   assert.deepEqual(
-    [spies.closed.mock.callCount(), spies.net.mock.callCount(), spies.count.mock.callCount(), spies.firstAt.mock.callCount(), spies.scan.mock.callCount()],
-    [closedBefore, netBefore, countBefore, firstBefore, scanBefore],
+    [spies.closed.mock.callCount(), spies.arbSymbol.mock.callCount(), spies.arbTotals.mock.callCount(), spies.net.mock.callCount(), spies.count.mock.callCount(), spies.firstAt.mock.callCount(), spies.scan.mock.callCount()],
+    [closedBefore, arbSymBefore, arbTotBefore, netBefore, countBefore, firstBefore, scanBefore],
     'readiness() 不得再调用完整 state() 引发查库',
   );
 
@@ -625,7 +633,9 @@ test('5s 热路径缓存：live_positions 写版本号 + 跨 UTC 日 + 24h 滑�
   }
   const sExt = engine.views.state();
   const aExt = engine.views.arb();
-  assert.equal(spies.closed.mock.callCount(), closedBefore + 1, '跨连接写入后 state()/arb() 仅刷新 1 次 liveClosed');
+  assert.equal(spies.closed.mock.callCount(), closedBefore, '跨连接写入后 state()/arb() 仍不扫描全局 liveClosed(400)');
+  assert.equal(spies.arbSymbol.mock.callCount(), arbSymBefore + 1, '跨连接写入后单配对 24h 遥测立即刷新 1 次');
+  assert.equal(spies.arbTotals.mock.callCount(), arbTotBefore + 1, '跨连接写入后 arbTotals 立即刷新 1 次');
   assert.equal(spies.net.mock.callCount(), netBefore + 1, '跨连接写入后须重算当日净盈亏');
   assert.ok(Math.abs(sExt.trading.todayNetUsd - 5.5) < 1e-9);
   assert.ok(Math.abs(aExt.summary.todayNetUsd - 5.5) < 1e-9);

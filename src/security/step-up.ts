@@ -52,6 +52,7 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/crossex/rebalance-config',
   '/api/exdiv-arb/open',
   '/api/exdiv-arb/rebalance',
+  '/api/exdiv-arb/settings',
   '/api/exdiv-arb/auto-rules',
   '/api/exdiv-arb/koru-rebalance/config',
   '/api/options/tasks',

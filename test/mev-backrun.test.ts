@@ -1198,3 +1198,204 @@ test('P2-18：private_tx 拒绝非 32B 字符串判 unknown（严守 L213），v
     assert.equal(validBuilderUrl(allowed), true, `合法公网 Builder URL 应放行：${allowed}`);
   }
 });
+
+test('R3 #90 P1-5: MEV-Share 反跑在途中止 liveSignal 后仍落库 markSendOutcome（sent/bundleHash、unknown、expired 及已关库容错）', async t => {
+  const poolAddr = '0x00000000000000000000000000000000feed0099';
+  const [uniswap, sushiV3] = FACTORIES.filter(f => f.kind === KIND_V3);
+  const p1: Pool = { id: poolAddr, address: poolAddr, factory: uniswap!.address, kind: KIND_V3, token0: USDC, token1: WETH, feePpm: 500 };
+  const p2: Pool = { id: '0x00000000000000000000000000000000feed009a', address: '0x00000000000000000000000000000000feed009a', factory: sushiV3!.address, kind: KIND_V3, token0: USDC, token1: WETH, feePpm: 500 };
+  const cycle: Cycle = { id: `${p1.id}>${p2.id}`, start: WETH, hops: [{ pool: p1, tokenIn: WETH, tokenOut: USDC }, { pool: p2, tokenIn: USDC, tokenOut: WETH }] };
+
+  const makeHint = (hash: `0x${string}`) => ({
+    hash,
+    txs: [],
+    logs: [{ address: poolAddr, topics: ['0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67'], data: '0x' }],
+    matchedAddresses: [poolAddr],
+    matchedPoolIds: [],
+    hasSwapTopic: true,
+    mevGasPrice: null,
+    gasUsed: null,
+    receivedAt: Date.now(),
+  });
+
+  // 1) 在途收到 stop/halt 中止信号，但 Relay 已受理返回 bundleHash -> 必须落库 sent 与 bundleHash，不得停留在 recorded
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-mev-p15-ok-'));
+    const store = openMevStore(join(dir, MEV_FILE));
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const chain = createFakeChain({
+      executor: EXECUTOR, owner: OWNER, operator: OPERATOR,
+      tokens: [{ address: WETH, symbol: 'WETH', decimals: 18 }, { address: USDC, symbol: 'USDC', decimals: 6 }],
+      pools: [],
+      profit: call => call.amountIn / 50n,
+    });
+    const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
+    const ac = new AbortController();
+    let fetchReturned = false;
+    const expectedBundle = '0x' + 'ab'.repeat(32);
+    const runner = createMevShareBackrunner({
+      rpc, store, chainId: ETH_CHAIN_ID, executor: EXECUTOR, operator: OPERATOR, privateKey: HOT_KEY, identityPrivateKey: ID_KEY,
+      sign: signTransaction,
+      now: () => {
+        if (fetchReturned) ac.abort(); // 模拟应答刚落微任务队列时 stop()/halt() 中止 liveSignal
+        return chain.state.timestamp * 1000;
+      },
+      getHead: () => ({ number: chain.state.block, hash: '0x' + 'aa'.repeat(32), timestamp: chain.state.timestamp, baseFee: 500_000_000n }),
+      getAccount: () => ({ head: chain.state.block, nonce: 0, balance: 2n * 10n ** 17n }),
+      getSettings: () => ({ ...DEFAULT_SETTINGS, mevShareEnabled: true, submitMode: 'bundle', minNetUsd: 1 }),
+      getCycles: () => [cycle],
+      getTokens: () => new Map([[WETH, { address: WETH, symbol: 'WETH', decimals: 18 }], [USDC, { address: USDC, symbol: 'USDC', decimals: 6 }]]),
+      getPrices: () => new Map([[WETH, 3_400 / 1e18], [USDC, 1 / 1e6]]),
+      getUsable: () => new Set([p1.id, p2.id]),
+      isLive: () => !ac.signal.aborted,
+      canSend: () => null,
+      pathText: () => 'WETH -> USDC -> WETH',
+      relayUrl: 'https://relay.flashbots.net',
+      getSignal: () => ac.signal,
+      fetchImpl: async () => {
+        fetchReturned = true;
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { bundleHash: expectedBundle } });
+      },
+    });
+    const res = await runner.handleHint(makeHint(('0x' + '11'.repeat(32)) as `0x${string}`));
+    assert.equal(ac.signal.aborted, true, '本用例须确实覆盖 liveSignal 已中止路径');
+    assert.equal(res.submitted, true);
+    const txs = store.openTxs();
+    assert.equal(txs.length, 1);
+    assert.equal(txs[0]!.status, 'sent', 'liveSignal 中止后已受理交易仍须由 recorded 转为 sent');
+    assert.equal(txs[0]!.bundleHash, expectedBundle, 'liveSignal 中止后不得丢失已受理 bundleHash');
+  }
+
+  // 2) 在途收到 stop/halt 中止信号且投递异常（!res.ok && !res.notSent）-> 必须落库 unknown 并保留 error
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-mev-p15-unk-'));
+    const store = openMevStore(join(dir, MEV_FILE));
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const chain = createFakeChain({
+      executor: EXECUTOR, owner: OWNER, operator: OPERATOR,
+      tokens: [{ address: WETH, symbol: 'WETH', decimals: 18 }, { address: USDC, symbol: 'USDC', decimals: 6 }],
+      pools: [],
+      profit: call => call.amountIn / 50n,
+    });
+    const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
+    const ac = new AbortController();
+    const runner = createMevShareBackrunner({
+      rpc, store, chainId: ETH_CHAIN_ID, executor: EXECUTOR, operator: OPERATOR, privateKey: HOT_KEY, identityPrivateKey: ID_KEY,
+      sign: signTransaction,
+      now: () => chain.state.timestamp * 1000,
+      getHead: () => ({ number: chain.state.block, hash: '0x' + 'aa'.repeat(32), timestamp: chain.state.timestamp, baseFee: 500_000_000n }),
+      getAccount: () => ({ head: chain.state.block, nonce: 1, balance: 2n * 10n ** 17n }),
+      getSettings: () => ({ ...DEFAULT_SETTINGS, mevShareEnabled: true, submitMode: 'bundle', minNetUsd: 1 }),
+      getCycles: () => [cycle],
+      getTokens: () => new Map([[WETH, { address: WETH, symbol: 'WETH', decimals: 18 }], [USDC, { address: USDC, symbol: 'USDC', decimals: 6 }]]),
+      getPrices: () => new Map([[WETH, 3_400 / 1e18], [USDC, 1 / 1e6]]),
+      getUsable: () => new Set([p1.id, p2.id]),
+      isLive: () => !ac.signal.aborted,
+      canSend: () => null,
+      pathText: () => 'WETH -> USDC -> WETH',
+      relayUrl: 'https://relay.flashbots.net',
+      getSignal: () => ac.signal,
+      fetchImpl: async () => {
+        ac.abort();
+        throw new Error('request aborted in flight');
+      },
+    });
+    const res = await runner.handleHint(makeHint(('0x' + '22'.repeat(32)) as `0x${string}`));
+    assert.equal(res.submitted, false);
+    const txs = store.openTxs();
+    assert.equal(txs.length, 1);
+    assert.equal(txs[0]!.status, 'unknown', '中止后网络失败须由 recorded 转为 unknown');
+    assert.ok(txs[0]!.error && txs[0]!.error.length > 0, '中止后网络失败须落库错误详情');
+  }
+
+  // 3) 投递未发出（notSent=true，例如无效 relayUrl）且中止信号同步触发 -> 必须立即标 expired 释放 nonce
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-mev-p15-exp-'));
+    const store = openMevStore(join(dir, MEV_FILE));
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const chain = createFakeChain({
+      executor: EXECUTOR, owner: OWNER, operator: OPERATOR,
+      tokens: [{ address: WETH, symbol: 'WETH', decimals: 18 }, { address: USDC, symbol: 'USDC', decimals: 6 }],
+      pools: [],
+      profit: call => call.amountIn / 50n,
+    });
+    const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
+    const ac = new AbortController();
+    const origRecordTx = store.recordTx.bind(store);
+    const wrappedStore: typeof store = {
+      ...store,
+      recordTx(tx) {
+        origRecordTx(tx);
+        ac.abort(); // recordTx 后立即模拟 stop() 中止信号
+      },
+    };
+    const runner = createMevShareBackrunner({
+      rpc, store: wrappedStore, chainId: ETH_CHAIN_ID, executor: EXECUTOR, operator: OPERATOR, privateKey: HOT_KEY, identityPrivateKey: ID_KEY,
+      sign: signTransaction,
+      now: () => chain.state.timestamp * 1000,
+      getHead: () => ({ number: chain.state.block, hash: '0x' + 'aa'.repeat(32), timestamp: chain.state.timestamp, baseFee: 500_000_000n }),
+      getAccount: () => ({ head: chain.state.block, nonce: 2, balance: 2n * 10n ** 17n }),
+      getSettings: () => ({ ...DEFAULT_SETTINGS, mevShareEnabled: true, submitMode: 'bundle', minNetUsd: 1 }),
+      getCycles: () => [cycle],
+      getTokens: () => new Map([[WETH, { address: WETH, symbol: 'WETH', decimals: 18 }], [USDC, { address: USDC, symbol: 'USDC', decimals: 6 }]]),
+      getPrices: () => new Map([[WETH, 3_400 / 1e18], [USDC, 1 / 1e6]]),
+      getUsable: () => new Set([p1.id, p2.id]),
+      isLive: () => !ac.signal.aborted,
+      canSend: () => null,
+      pathText: () => 'WETH -> USDC -> WETH',
+      relayUrl: 'http://127.0.0.1:9999', // 触发 submitMevShareBackrunBundle 本地校验 failLocal(notSent=true)
+      getSignal: () => ac.signal,
+    });
+    const res = await runner.handleHint(makeHint(('0x' + '33'.repeat(32)) as `0x${string}`));
+    assert.equal(ac.signal.aborted, true, '本用例须确实覆盖 liveSignal 已中止路径');
+    assert.equal(res.submitted, false);
+    const recent = store.recentTxs(5);
+    assert.equal(recent.length, 1);
+    assert.equal(recent[0]!.status, 'expired', 'notSent=true 即使已中止也须由 recorded 转为 expired 释放 nonce');
+  }
+
+  // 4) 停服期间 store 已关闭 -> markSendOutcome 容错吞错，不抛未捕获异常
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-mev-p15-closed-'));
+    const store = openMevStore(join(dir, MEV_FILE));
+    t.after(() => { try { store.close(); } catch {} rmSync(dir, { recursive: true, force: true }); });
+    const chain = createFakeChain({
+      executor: EXECUTOR, owner: OWNER, operator: OPERATOR,
+      tokens: [{ address: WETH, symbol: 'WETH', decimals: 18 }, { address: USDC, symbol: 'USDC', decimals: 6 }],
+      pools: [],
+      profit: call => call.amountIn / 50n,
+    });
+    const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
+    const ac = new AbortController();
+    let closedAfterFetch = false;
+    const runner = createMevShareBackrunner({
+      rpc, store, chainId: ETH_CHAIN_ID, executor: EXECUTOR, operator: OPERATOR, privateKey: HOT_KEY, identityPrivateKey: ID_KEY,
+      sign: signTransaction,
+      now: () => {
+        if (closedAfterFetch) {
+          ac.abort();
+          try { store.close(); } catch {}
+        }
+        return chain.state.timestamp * 1000;
+      },
+      getHead: () => ({ number: chain.state.block, hash: '0x' + 'aa'.repeat(32), timestamp: chain.state.timestamp, baseFee: 500_000_000n }),
+      getAccount: () => ({ head: chain.state.block, nonce: 3, balance: 2n * 10n ** 17n }),
+      getSettings: () => ({ ...DEFAULT_SETTINGS, mevShareEnabled: true, submitMode: 'bundle', minNetUsd: 1 }),
+      getCycles: () => [cycle],
+      getTokens: () => new Map([[WETH, { address: WETH, symbol: 'WETH', decimals: 18 }], [USDC, { address: USDC, symbol: 'USDC', decimals: 6 }]]),
+      getPrices: () => new Map([[WETH, 3_400 / 1e18], [USDC, 1 / 1e6]]),
+      getUsable: () => new Set([p1.id, p2.id]),
+      isLive: () => !ac.signal.aborted,
+      canSend: () => null,
+      pathText: () => 'WETH -> USDC -> WETH',
+      relayUrl: 'https://relay.flashbots.net',
+      getSignal: () => ac.signal,
+      fetchImpl: async () => {
+        closedAfterFetch = true;
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { bundleHash: '0x' + 'ef'.repeat(32) } });
+      },
+    });
+    const res = await runner.handleHint(makeHint(('0x' + '44'.repeat(32)) as `0x${string}`));
+    assert.equal(res.submitted, true);
+  }
+});

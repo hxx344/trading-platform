@@ -698,7 +698,16 @@ async function recoverInterruptedPositions(eng: ExecEngineHost, signal: AbortSig
     if (signal.aborted) break;
     if (!fill.positionId) {
       const parentOrder = eng.store.getKyberOrder(fill.orderHash);
-      if (parentOrder && parentOrder.mode === 'live' && (eng.haltReason === null || eng.status !== 'halted')) {
+      const curAccount = hedgeAccountKey(eng.binanceBinding);
+      // #90 P1-1：仅对尚未人工结案（原单仍处于 attention 或仍有未关闭关联仓位）且归属当前金库/账户的碎单重组补完停机，
+      // 防止人工 dismissPosition 结案并重开实盘后，重启恢复或 recoverConfirmedExposure 永久反复 triggerHalt。
+      if (
+        parentOrder
+        && isLiveKyberOrderInVault(parentOrder, eng.vaultAddress())
+        && (parentOrder.binanceAccountKey === null || (curAccount !== null && parentOrder.binanceAccountKey === curAccount))
+        && (parentOrder.status === 'attention' || eng.store.countOpenPositionsByKyberOrder(parentOrder.orderHash) > 0)
+        && (eng.haltReason === null || eng.status !== 'halted')
+      ) {
         const dustReason = `Kyber 碎单成交 ${fill.txHash.slice(0, 12)}…#${fill.logIndex} 遭深重组否定：重启恢复补完停机与撤单`;
         await eng.triggerHalt(dustReason);
       }

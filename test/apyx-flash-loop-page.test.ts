@@ -901,14 +901,16 @@ test('实盘启动预检、3 步清单、二次确认文案、UnlockReceipt 3–
     assert.equal(tsxRaw.includes('ApyxCowVault'), false, `${rel} 严禁残留旧合约名 ApyxCowVault`);
   }
 
-  // DomainTradeRecovery 登记全部 10 项 fl-* 编号写操作（含 fl-live-test-open 与 fl-reset-reverts，已移除 fl-vault-deploy）
+  // DomainTradeRecovery 经 shared/pending-trade-labels.ts 登记全部 10 项 fl-* 编号写操作（含 fl-live-test-open 与 fl-reset-reverts，已移除 fl-vault-deploy）
+  const labelsRaw = readFileSync(join(process.cwd(), 'web/src/shared/pending-trade-labels.ts'), 'utf8');
   const recoveryRaw = readFileSync(join(process.cwd(), 'web/src/DomainTradeRecovery.tsx'), 'utf8');
   for (const op of [
     'fl-config', 'fl-start', 'fl-pause', 'fl-stop', 'fl-trigger',
     'fl-live-test-open', 'fl-deloop', 'fl-emergency-pause', 'fl-dismiss', 'fl-reset-reverts',
   ]) {
-    assert.ok(recoveryRaw.includes(`'${op}'`), `DomainTradeRecovery 应登记 ${op}`);
+    assert.ok(labelsRaw.includes(`'${op}'`), `pending-trade-labels 应登记 ${op}`);
   }
+  assert.equal(labelsRaw.includes("'fl-vault-deploy'"), false);
   assert.equal(recoveryRaw.includes("'fl-vault-deploy'"), false);
 });
 

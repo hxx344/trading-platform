@@ -41,6 +41,7 @@ import type { ApyxStrcHedger, ApyxStrcRulesView } from './hedger.ts';
 import { KyberApiError, type KyberClient } from './kyber-client.ts';
 import {
   computeKyberMakerFeeRaw,
+  computeKyberOrderDigest,
   decodeKyberOrderFilledLog,
   KYBER_ORDER_FILLED_TOPIC,
   signVaultKyberOrder,
@@ -81,7 +82,7 @@ export const KYBER_FILL_SCAN_CURSOR_KEY = 'kyber_fill_scan_block';
 const KYBER_CANCEL_RESCANS_KEY = 'kyber_cancel_rescans';
 const cancelRescanProofKey = (orderHash: string) => `kyber_cancel_rescan_done:${orderHash}`;
 const fullRescanProofKey = (orderHash: string) => `kyber_full_rescan_done:${orderHash.toLowerCase()}`;
-type KyberCancelRescan = { orderHash: string; blockHash: string; nextBlock: number; endBlock: number; attention?: boolean };
+type KyberCancelRescan = { orderHash: string; blockHash: string; nextBlock: number; endBlock: number; attention?: boolean; forMissingCancel?: boolean };
 
 function parseFullRescanProof(raw: string | null): { endBlock: number; blockHash: string } | null {
   if (!raw) return null;
@@ -98,7 +99,8 @@ function restoreCancelRescans(store: ApyxExecStore): KyberCancelRescan[] {
     const rows: unknown = JSON.parse(store.getMeta(KYBER_CANCEL_RESCANS_KEY) ?? '[]');
     if (Array.isArray(rows)) return rows.filter((r): r is KyberCancelRescan => r && /^0x[0-9a-f]{64}$/.test(r.orderHash)
       && /^0x[0-9a-f]{64}$/.test(r.blockHash) && Number.isSafeInteger(r.nextBlock) && r.nextBlock >= 0
-      && Number.isSafeInteger(r.endBlock) && r.endBlock >= r.nextBlock);
+      && Number.isSafeInteger(r.endBlock) && r.endBlock >= r.nextBlock
+      && (r.forMissingCancel === undefined || typeof r.forMissingCancel === 'boolean'));
   } catch { /* 缺失的补扫进度会在下一次规范撤单核对时重建 */ }
   return [];
 }
@@ -779,6 +781,18 @@ export class ApyxKyberChannel {
             }
             stepNowMs = host.now();
             stepNowSec = Math.floor(stepNowMs / 1000);
+            // #90 P2-3（L091/L216）：跨 checkMarginPreflight await 后复核金库/钱包快照引用与签发门禁
+            if (
+              host.getOnchainVault() !== tierVault
+              || host.getOnchainWallet() !== tierWallet
+              || tierVault.error
+              || tierVault.vaultVersion !== 3
+              || !tierVault.kyberProtocolMatches
+              || tierVault.paused !== false
+              || (host.getVaultSigningError?.(tierVault, tierWallet, stepNowMs) ?? null) !== null
+            ) {
+              return;
+            }
             if (host.getLivePlacementGate) {
               const postGate = host.getLivePlacementGate({ cfg, anchorCr, nowMs: stepNowMs });
               if (!postGate.ok) {
@@ -902,7 +916,8 @@ export class ApyxKyberChannel {
             throw new Error('Kyber 订单数量或价格超出本地与金库静态护栏上限');
           }
 
-          // L207：每次 await 后签名与广播前实时读取磁盘 Operator 私钥并复核门禁，严禁跨 await 缓存私钥引用
+          // L207 + #90 P2-3（L091/L216）：每次 await 后签名与广播前实时读取磁盘 Operator 私钥并复核金库/钱包引用与签发门禁
+          const signNowMs = host.now();
           const signingKey = host.getOperatorPrivateKey();
           const currentVaultAddr = host.getVaultAddress();
           const currentOpAddr = host.getOperatorAddress();
@@ -917,11 +932,20 @@ export class ApyxKyberChannel {
             || !currentVaultDomain
             || !walletEqual(currentVaultAddr, vaultAddr)
             || !walletEqual(currentOpAddr, opAddr)
+            || !tierVault
+            || !tierWallet
+            || host.getOnchainVault() !== tierVault
+            || host.getOnchainWallet() !== tierWallet
+            || tierVault.error
+            || tierVault.vaultVersion !== 3
+            || !tierVault.kyberProtocolMatches
+            || tierVault.paused !== false
+            || (host.getVaultSigningError?.(tierVault, tierWallet, signNowMs) ?? null) !== null
           ) {
             return;
           }
           if (host.getLivePlacementGate) {
-            const signGate = host.getLivePlacementGate({ cfg, anchorCr, nowMs: host.now() });
+            const signGate = host.getLivePlacementGate({ cfg, anchorCr, nowMs: signNowMs });
             if (!signGate.ok) {
               if (signGate.haltReason) await host.triggerHalt(signGate.haltReason);
               return;
@@ -1176,8 +1200,8 @@ export class ApyxKyberChannel {
         if (nextBlock > task.endBlock) {
           if (!task.attention) {
             host.store.setMeta(cancelRescanProofKey(task.orderHash), task.blockHash);
-          } else {
-            // P0-5：完整补扫（含成交+撤单）结束时落盘有界终局证明，防止 remainingRaw===1n 缺撤单证据无限重试
+          } else if (task.forMissingCancel) {
+            // P0-5 + #90 P2-2：仅当观测到 remainingRaw===1n 缺撤单证据发起的完整补扫结束时落盘有界终局证明，避免历史普通补扫污染后续硬撤核验
             host.store.setMeta(fullRescanProofKey(task.orderHash), `${task.endBlock}:${task.blockHash}`);
           }
         }
@@ -1186,12 +1210,23 @@ export class ApyxKyberChannel {
       rescans = remaining;
       if (nextBlock > task.endBlock) rescanOrders.delete(task.orderHash);
     };
-    const enqueueRescan = (order: ApyxKyberOrderRecord, block: FinalityBlockHeader, includeCancels: boolean) => {
+    const enqueueRescan = (
+      order: ApyxKyberOrderRecord,
+      block: FinalityBlockHeader,
+      includeCancels: boolean,
+      options?: { forMissingCancel?: boolean },
+    ) => {
       if (signal.aborted || rescanOrders.has(order.orderHash) || !isLiveKyberOrderInVault(order, host.getVaultAddress())) return;
       // 按规范块时间回到原单有效期起点。待核单可能同时缺成交和撤单，按原单只排一次。
       const span = Math.max(KYBER_SCAN_REORG_OVERLAP_BLOCKS, Math.ceil((block.timestamp - orderSinceSec(order)) / 12));
-      const next = [...rescans, { orderHash: order.orderHash, blockHash: block.hash, attention: includeCancels,
-        nextBlock: Math.max(0, block.number - span), endBlock: block.number }];
+      const next = [...rescans, {
+        orderHash: order.orderHash,
+        blockHash: block.hash,
+        attention: includeCancels,
+        ...(options?.forMissingCancel ? { forMissingCancel: true } : {}),
+        nextBlock: Math.max(0, block.number - span),
+        endBlock: block.number,
+      }];
       saveRescans(next);
       rescans = next;
       rescanOrders.add(order.orderHash);
@@ -1529,7 +1564,7 @@ export class ApyxKyberChannel {
               await this.handleConservationMismatch(host, order.orderHash, fill.txHash, fill.logIndex, fill.positionId, reason);
               continue;
             }
-            enqueueRescan(order, finalizedBlock, true);
+            enqueueRescan(order, finalizedBlock, true, { forMissingCancel: true });
             continue;
           }
           if (exactAmounts && verified.conservationOk) {
@@ -1654,7 +1689,7 @@ export class ApyxKyberChannel {
               await this.handleConservationMismatch(host, order.orderHash, null, null, null, reason);
               continue;
             }
-            enqueueRescan(order, finalizedBlock, true);
+            enqueueRescan(order, finalizedBlock, true, { forMissingCancel: true });
             continue;
           }
         } else if (rem > 1n && filledMaking > 0n && rem - 1n === totalMaking - filledMaking) {
@@ -1941,6 +1976,7 @@ export class ApyxKyberChannel {
     const useAdvanceNonce = Boolean(options.forceAdvanceNonce)
       || (allowAdvanceFallback && (targetOrders.length > KYBER_MAX_CANCEL_BATCH || parsed.length !== targetOrders.length));
     let actualAdvanceNonce = useAdvanceNonce;
+    let sentHashes = new Set<string>();
 
     let res: KyberVaultTxResult;
     if (useAdvanceNonce) {
@@ -1956,6 +1992,7 @@ export class ApyxKyberChannel {
       if (batchParsed.length === 0) {
         res = { tx: null, errorCode: 'missing_order_json', error: 'Kyber 订单缺少有效链上结构（orderJson），无法逐单硬撤' };
       } else {
+        sentHashes = new Set(batchParsed.map(o => computeKyberOrderDigest(o).toLowerCase()));
         res = await host.executeVaultOperatorTx({ kind: 'cancel_kyber_orders', orders: batchParsed }, {
           reason,
           signal,
@@ -1964,11 +2001,16 @@ export class ApyxKyberChannel {
           allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
         });
       }
-      // P0-4（L222）：若同 nonce 已有在途 cancel_kyber_orders 且新批不相交被拒，按并集覆盖或（允许时）升级 advance_kyber_nonce
+      // P0-4（L222）+ #90 P2-1：若同 nonce 已有在途 cancel_kyber_orders 且新批不相交被拒，仅聚合当前 operator 最高 nonce 的同类在途撤单按并集覆盖
       if (!res.tx && res.errorCode === 'vault_tx_pending' && (options.urgentGas ?? true) && vault) {
+        const opAddr = host.getOperatorAddress()?.toLowerCase() ?? null;
+        const pendingForOp = opAddr
+          ? host.store.listPendingVaultTxs(vault).filter(tx => lower(tx.operatorAddress) === opAddr)
+          : [];
+        const maxPendingNonce = pendingForOp.reduce((max, tx) => Math.max(max, tx.nonce), -1);
         const pendingHashes = new Set<string>();
-        for (const tx of host.store.listPendingVaultTxs(vault)) {
-          if (tx.kind === 'cancel_kyber_orders') {
+        for (const tx of pendingForOp) {
+          if (tx.kind === 'cancel_kyber_orders' && tx.nonce === maxPendingNonce) {
             for (const h of tx.orderUids) pendingHashes.add(h.toLowerCase());
           }
         }
@@ -1983,10 +2025,16 @@ export class ApyxKyberChannel {
           }
           for (const o of targetOrders) {
             const obj = deserializeKyberOrder(o.orderJson);
-            if (obj) unionByHash.set(o.orderHash.toLowerCase(), obj);
+            const hashLower = o.orderHash.toLowerCase();
+            if (obj) {
+              if (!allowAdvanceFallback && !unionByHash.has(hashLower) && unionByHash.size >= KYBER_MAX_CANCEL_BATCH) continue;
+              unionByHash.set(hashLower, obj);
+            }
           }
-          if (allDeserialized && unionByHash.size <= KYBER_MAX_CANCEL_BATCH) {
-            res = await host.executeVaultOperatorTx({ kind: 'cancel_kyber_orders', orders: [...unionByHash.values()] }, {
+          if (allDeserialized && unionByHash.size <= KYBER_MAX_CANCEL_BATCH && unionByHash.size > pendingHashes.size) {
+            const unionOrders = [...unionByHash.values()];
+            sentHashes = new Set(unionOrders.map(o => computeKyberOrderDigest(o).toLowerCase()));
+            res = await host.executeVaultOperatorTx({ kind: 'cancel_kyber_orders', orders: unionOrders }, {
               reason: `${reason}（同 nonce 并集覆盖在途 Kyber 撤单）`,
               signal,
               throwOnError: false,
@@ -1995,6 +2043,7 @@ export class ApyxKyberChannel {
             });
           } else if (allowAdvanceFallback) {
             actualAdvanceNonce = true;
+            sentHashes = new Set();
             res = await host.executeVaultOperatorTx({ kind: 'advance_kyber_nonce' }, {
               reason: `${reason}（同 nonce 撤单并集超批限或缺失结构，自动升级 advanceProtocolNonce）`,
               signal,
@@ -2009,6 +2058,7 @@ export class ApyxKyberChannel {
         && targetOrders.some(order => hasCancelableRemainder(host.store.getKyberOrder(order.orderHash), host))) {
         host.log(`Kyber cancelProtocolOrders 因 ${res.errorCode} 受阻，自动回退 O(1) advanceProtocolNonce() 硬撤`);
         actualAdvanceNonce = true;
+        sentHashes = new Set();
         res = await host.executeVaultOperatorTx({ kind: 'advance_kyber_nonce' }, {
           reason: `${reason}（高 Gas 自动回退 advanceProtocolNonce）`,
           signal,
@@ -2023,7 +2073,11 @@ export class ApyxKyberChannel {
       const ackMs = host.now();
       const targetHashes = new Set<string>();
       for (const o of targetOrders) {
-        targetHashes.add(o.orderHash.toLowerCase());
+        const hashLower = o.orderHash.toLowerCase();
+        targetHashes.add(hashLower);
+        // #90 P0-1（L095/L212/L222）：仅对实际送入链上交易（或 advanceProtocolNonce 全量覆盖）的订单写 cancelRequestedAt，
+        // 超 8 单溢出与缺失有效 orderJson 的订单保持 cancelRequestedAt: null 待续批补撤或冷启动阻断。
+        if (!actualAdvanceNonce && !sentHashes.has(hashLower)) continue;
         const cur = host.store.getKyberOrder(o.orderHash);
         if (!cur || !isTrackingKyberStatus(cur.status)) continue;
         host.store.updateKyberOrder({

@@ -299,16 +299,18 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
             latencyMs: res.latencyMs,
             error: res.error,
           };
-          if (!isAborted()) {
-            if (res.ok) {
-              submittedCount += 1;
-              ctx.store.markSendOutcome(signed.hash, 'sent', null, res.bundleHash);
-              ctx.log?.(`mev: MEV-Share 同块反跑已提交 ${signed.hash}（目标 ${hint.hash.slice(0, 10)}…，预期净利 ${plan.netUsd.toFixed(2)} 美元）`);
-            } else {
-              ctx.store.markSendOutcome(signed.hash, res.notSent ? 'expired' : 'unknown', res.error);
-            }
-          } else if (res.ok) {
+          if (res.ok) {
             submittedCount += 1;
+            try {
+              ctx.store.markSendOutcome(signed.hash, 'sent', null, res.bundleHash);
+            } catch { /* store 已关闭时容错跳过，避免在途中止阶段抛错覆盖结果 */ }
+            if (!isAborted()) {
+              ctx.log?.(`mev: MEV-Share 同块反跑已提交 ${signed.hash}（目标 ${hint.hash.slice(0, 10)}…，预期净利 ${plan.netUsd.toFixed(2)} 美元）`);
+            }
+          } else {
+            try {
+              ctx.store.markSendOutcome(signed.hash, res.notSent ? 'expired' : 'unknown', res.error);
+            } catch { /* store 已关闭时容错跳过，避免在途中止阶段抛错覆盖结果 */ }
           }
           ctx.onSendOutcome?.({
             session: capturedSession,

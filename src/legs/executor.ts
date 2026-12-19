@@ -494,9 +494,18 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   const externalQuotaReleases = new Map<string, (() => void)[]>();
   let pendingQuotaReleases: { jobId: string; release: () => void }[] | null = null;
   let pendingPostCommit: (() => void)[] | null = null;
+  function runPostCommit(actions: readonly (() => void)[]): void {
+    for (const action of actions) {
+      try {
+        action();
+      } catch {
+        /* 事务已提交，隔离单条后置回调异常，避免跳过后续配额释放或租约更新 */
+      }
+    }
+  }
   function afterCommit(action: () => void): void {
     if (pendingPostCommit) pendingPostCommit.push(action);
-    else action();
+    else runPostCommit([action]);
   }
   function attachExternalQuotaRelease(jobId: string, release: () => void): void {
     const list = externalQuotaReleases.get(jobId) ?? [];
@@ -537,7 +546,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       pendingPostCommit = outerPost;
     }
     if (!outerPost) {
-      for (const action of localPost) action();
+      runPostCommit(localPost);
     }
     return result;
   };
@@ -573,11 +582,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     } finally {
       pendingPostCommit = outerPost;
     }
+    if (lease) lastLease = lease; // Only report grants and renewals that actually committed.
     if (committed && !outerPost) {
-      for (const action of localPost) action();
+      runPostCommit(localPost);
     }
     if (!lease) return false;
-    lastLease = lease; // Only report grants and renewals that actually committed.
     return !retired;
   }
 

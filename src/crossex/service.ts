@@ -323,6 +323,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const vs = [...new Set<Venue>([activeP.legA.venue, activeP.legB.venue])];
     return checkL205({ action: 'open', uid, venues: vs, symbol: syms[0] ?? 'KORUUSDT', symbols: syms, notionalUsd, reserve });
   };
+  const realPause = (ms: number) => (ms > 0 ? new Promise<void>(resolve => setTimeout(resolve, ms)) : Promise.resolve());
   const reads = privateReads(book);
   const runtime: Runtime = {
     book, market, client, now, reads,
@@ -339,7 +340,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       });
       assertActive();
     },
-    pause: pause ?? (ms => context ? context.pause(ms) : new Promise(resolve => setTimeout(resolve, ms))),
+    pause: pause ?? (ms => (context && !stopping && !context.stopped()) ? context.pause(ms) : realPause(ms)),
     stopping: () => stopping || Boolean(context?.stopped()),
     killFence: () => killFence,
     ...(checkL205 ? { checkL205BeforeOpen: (plan, notionalUsd, reserve = true) => guardL205Open(plan.short, notionalUsd, reserve, resolvePair(plan)) } : {}),
@@ -2105,13 +2106,18 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         const ordersTruncated = [...orderStreams.values()].some(st => !st.complete);
         const tradesTruncated = [...tradeStreams.values()].some(st => !st.complete);
         const truncatedTailByVenue: Partial<Record<Venue, number>> = {};
-        for (const st of tradeStreams.values()) {
+        const truncatedTailBySymbol: Record<string, number> = {};
+        for (const [sym, st] of tradeStreams) {
           if (!st.complete && st.rows.size > 0) {
-            let minAt = truncatedTailByVenue[st.venue] ?? Infinity;
+            let streamMinAt = Infinity;
             for (const trade of st.rows.values()) {
-              if (trade.at < minAt) minAt = trade.at;
+              if (trade.at < streamMinAt) streamMinAt = trade.at;
             }
-            if (Number.isFinite(minAt)) truncatedTailByVenue[st.venue] = minAt;
+            if (Number.isFinite(streamMinAt)) {
+              truncatedTailBySymbol[sym] = streamMinAt;
+              const prev = truncatedTailByVenue[st.venue];
+              truncatedTailByVenue[st.venue] = prev === undefined ? streamMinAt : Math.max(prev, streamMinAt);
+            }
           }
         }
         const acct = latestAccount();
@@ -2124,6 +2130,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           ordersTruncated,
           tradesTruncated,
           truncatedTailByVenue,
+          truncatedTailBySymbol,
           openOrders,
           makerJob: isMakerMode(book.state.job?.plan.mode),
         });
@@ -2213,12 +2220,13 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           });
         } finally { commandDone = undefined; clearTimeout(timer); }
       }
+      const drainRuntime: Runtime = pause ? runtime : { ...runtime, pause: realPause };
       if (needsLegacyRecovery() && !commanding && !working) {
-        try { await acquireRecoveryLock(true); await recoverMaker(runtime); } catch { /* Original IDs survive into the next lease. */ }
+        try { await acquireRecoveryLock(true); await recoverMaker(drainRuntime); } catch { /* Original IDs survive into the next lease. */ }
       } else if (needsGenericPendingRecovery() && !commanding && !working) {
-        try { await acquireRecoveryLock(true); await reconcileGenericPending(runtime); } catch { /* Original IDs survive into the next lease. */ }
+        try { await acquireRecoveryLock(true); await reconcileGenericPending(drainRuntime); } catch { /* Original IDs survive into the next lease. */ }
       } else if (needsRebalanceRecovery() && !commanding && !working) {
-        try { await acquireRecoveryLock(true); await resolvePendingRebalance(runtime); } catch { /* Original IDs survive into the next lease. */ }
+        try { await acquireRecoveryLock(true); await resolvePendingRebalance(drainRuntime); } catch { /* Original IDs survive into the next lease. */ }
       }
     },
     beginStop() { stopping = true; killFence += 1; clearHistoryCache(); runtime.stopMaker?.(); retireIdleLink(); wake(); },

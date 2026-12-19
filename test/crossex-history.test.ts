@@ -835,3 +835,43 @@ test('P1-17 回归：历史配对还原 legacy symbol、强校 base+quote 一致
   ]);
   assert.equal(textSymMismatch.unmatched.find(u => u.orderId === 'p17-tm1')?.reason, 'inconsistent');
 });
+
+test('R3 #88 P2-1: truncatedTailBySymbol 按合约精确标记 truncated-boundary，不被同场所更旧截断流收缩保护窗', () => {
+  const koruTail = T0 + 50_000;
+  const ewyTail = T0 + 1_000;
+  const koruOrphan = makeTrade({
+    id: 'tr-koru-tail', venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT',
+    side: 'SELL', text: 'cx-orphan-koru', qty: '5', price: '10', at: koruTail,
+  });
+  const ewyMid = makeTrade({
+    id: 'tr-ewy-mid', venue: 'BINANCE', symbol: 'BINANCE_FUTURE_EWY_USDT',
+    side: 'BUY', text: 'cx-orphan-ewy-mid', qty: '5', price: '50', at: T0 + 25_000,
+  });
+  const ewyTailTrade = makeTrade({
+    id: 'tr-ewy-tail', venue: 'BINANCE', symbol: 'BINANCE_FUTURE_EWY_USDT',
+    side: 'BUY', text: 'cx-orphan-ewy-tail', qty: '5', price: '50', at: ewyTail,
+  });
+  const res = analyzeCrossExHistory([], [koruOrphan, ewyMid, ewyTailTrade], {
+    tradesTruncated: true,
+    truncatedTailByVenue: { BINANCE: koruTail },
+    truncatedTailBySymbol: {
+      BINANCE_FUTURE_KORU_USDT: koruTail,
+      BINANCE_FUTURE_EWY_USDT: ewyTail,
+    },
+  });
+  assert.equal(
+    res.unmatched.find(u => u.text === 'cx-orphan-koru')?.reason,
+    'truncated-boundary',
+    '较新截断的 KORU 尾成交必须标 truncated-boundary',
+  );
+  assert.equal(
+    res.unmatched.find(u => u.text === 'cx-orphan-ewy-tail')?.reason,
+    'truncated-boundary',
+    '较旧截断的 EWY 尾成交必须标 truncated-boundary',
+  );
+  assert.notEqual(
+    res.unmatched.find(u => u.text === 'cx-orphan-ewy-mid')?.reason,
+    'truncated-boundary',
+    '远新于 EWY 截断尾的 EWY 成交不得因 KORU 更晚截断被误标为 truncated-boundary',
+  );
+});

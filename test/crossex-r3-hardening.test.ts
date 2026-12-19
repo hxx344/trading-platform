@@ -12,8 +12,20 @@ import { computePairPricing, estimatePairBatchUsd, executePairBatch, reconcileGe
 import { D, requireBalanceReady, requireLeverageReady, requirePlan } from '../src/crossex/guards.ts';
 import { openLedger } from '../src/crossex/ledger.ts';
 import type { Market, Quote, Rule, Tier } from '../src/crossex/market.ts';
-import { isLegacyKoruPair, PAIR_PRESETS, parsePairConfig } from '../src/crossex/pair.ts';
-import { computeRebalanceMetrics, computeSafeTierCapUsd, DEFAULT_REBALANCE_CONFIG, emptyRebalanceState, executeRebalance, MAX_CONSECUTIVE_ZERO_FILLS, resolvePendingRebalance } from '../src/crossex/rebalance.ts';
+import { accountLevFor, isLegacyKoruPair, PAIR_PRESETS, parsePairConfig } from '../src/crossex/pair.ts';
+import {
+  computeRebalanceMetrics,
+  computeSafeTierCapUsd,
+  DEFAULT_REBALANCE_CONFIG,
+  emptyRebalanceState,
+  executeRebalance,
+  MAX_CONSECUTIVE_ZERO_FILLS,
+  rebalanceAbsentAfter,
+  rebalanceConflictHandoffAfter,
+  resolvePendingRebalance,
+  verifyHandoffRebalanceConflict,
+  verifyMissingRebalance,
+} from '../src/crossex/rebalance.ts';
 import { openCrossEx, type CrossExL205CheckInput } from '../src/crossex/service.ts';
 import type { Account, CrossExClient, Intent, Order, PairConfig, Plan, Venue } from '../src/crossex/types.ts';
 
@@ -1992,4 +2004,453 @@ test('P2-21~P2-30: 首批读盘异常不误熔断、对冲拒单不误清 inBatc
       ratioMode: 'qty', ratio: '1',
     }), false);
   }
+});
+
+test('R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SIGTERM drain 后走真实定时退避，不发生 0ms 查单风暴', async t => {
+  // 1) 挂单期间并发 pause（stopSignal=true）且 cancel 延迟 3 轮后才落终态 -> 必须经 runtime.pause(250) 退避，lookup 次数严格有界
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-p11-pause-'));
+    let clock = Date.parse('2026-12-20T01:00:00Z');
+    let liveMaker: Order | null = null;
+    let lookupCalls = 0;
+    let cancelAtLookup = -1;
+    let releaseResting: (() => void) | null = null;
+    const pauseIntervals: number[] = [];
+
+    const svc = openCrossEx({
+      dir,
+      assertWriter() {},
+      now: () => clock,
+      pause: async ms => {
+        pauseIntervals.push(ms);
+        clock += ms;
+        await new Promise<void>(r => setTimeout(r, 2));
+      },
+      holdLocks: async () => ({ release() {} }),
+      market: {
+        async read() { return { gate: quoteOf('GATE', 'GATE_FUTURE_KORU_USDT', '100', clock), short: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', clock) }; },
+        async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', clock), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', clock) }; },
+      },
+      clientFactory: (_creds, _fetch, guard) => ({
+        async account() { return accountOf(clock); },
+        async history() { return { orders: [], trades: [] }; },
+        async place(intent) {
+          guard?.();
+          liveMaker = { ...intent, id: '99101', at: clock, terminal: false, filled: '0', average: null, status: 'OPEN' };
+          return '99101';
+        },
+        async lookup(intent) {
+          lookupCalls += 1;
+          if (lookupCalls === 1) releaseResting?.();
+          if (cancelAtLookup > 0 && lookupCalls >= cancelAtLookup + 3 && liveMaker) {
+            liveMaker = { ...liveMaker, terminal: true, status: 'CANCELLED', at: clock };
+          }
+          return liveMaker && liveMaker.text === intent.text ? liveMaker : null;
+        },
+        async cancel() {
+          if (cancelAtLookup < 0) cancelAtLookup = lookupCalls;
+          // 刻意不同步置 terminal=true，验证撤单后等待终态期间必须走 250ms 真实退避而非 0ms 紧循环
+        },
+        async proveMissing() {},
+        async setLeverage() {},
+      }),
+    });
+    t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+
+    await svc.command('setup', {
+      confirm: true, requestId: 'p11-setup', bindingVersion: (await svc.state('BINANCE')).bindingVersion,
+      credentials: { key: 'k-0123456789', secret: 's-0123456789' },
+    }, 'tester');
+    const prev = await svc.preview(basePlan({ mode: 'maker', makerLeg: 'B', qty: '10', slice: '10' }), 'tester');
+    const started = await svc.command('start', { confirm: true, requestId: 'p11-start', previewId: prev.previewId, mode: 'maker', makerLeg: 'B' }, 'tester');
+    const waitRest = new Promise<void>(r => { releaseResting = r; });
+    const tickTask = svc.tick();
+    await waitRest;
+    await svc.command('control', { confirm: true, requestId: 'p11-pause', jobId: started.jobId!, action: 'pause' }, 'tester');
+    await tickTask;
+
+    assert.equal(svc.readonlyState().job?.status, 'paused');
+    assert.ok(lookupCalls <= 6, `撤单延迟 3 拍落终态后 lookup 次数应严格有界（实为 ${lookupCalls}）`);
+    assert.ok(pauseIntervals.filter(ms => ms === 250).length >= 3, `stopNow 后每拍必须等待 250ms（实录 ${JSON.stringify(pauseIntervals)}）`);
+  }
+
+  // 2) preemptInFlight + lookup 持续网络失败 -> 每次失败后必须走 500ms 定时退避，且在 3s 超时内退出（绝不空转）
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-p11-lookupfail-'));
+    const book = openLedger(dir, () => {});
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    let clock = Date.parse('2026-12-20T01:10:00Z');
+    let fence = 0;
+    let lookupCalls = 0;
+    const pauseIntervals: number[] = [];
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: 'fp' };
+      s.activePair = EWY_PAIR;
+      s.job = {
+        id: 'job-p11-fail',
+        status: 'running',
+        plan: basePlan({ mode: 'maker', makerLeg: 'B', qty: '10', slice: '10' }),
+        done: '0',
+        batches: 0,
+        nextAt: clock,
+        createdAt: clock,
+        validUntil: clock + 86_400_000,
+        updatedAt: clock,
+        message: '',
+        pending: null,
+        ioc: null,
+        lastOrders: [],
+      };
+    });
+    const rt: Runtime = {
+      book,
+      market: {
+        async read() { throw new Error('unused'); },
+        async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', clock), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', clock) }; },
+      },
+      client: () => ({
+        async account() { return accountOf(clock); },
+        async history() { return { orders: [], trades: [] }; },
+        async place() { return '99102'; },
+        async lookup() {
+          lookupCalls += 1;
+          if (lookupCalls === 1) fence += 1; // 模拟急停 preemptInFlight
+          throw new Error('429 rate limited');
+        },
+        async cancel() {},
+        async proveMissing() {},
+        async setLeverage() {},
+      }),
+      now: () => clock,
+      pause: async ms => { pauseIntervals.push(ms); clock += ms; },
+      stopping: () => false,
+      killFence: () => fence,
+      reads: privateReads(book),
+      cancelMaker: async () => {},
+    };
+    await executePairBatch(rt);
+    assert.equal(book.state.job?.status, 'review');
+    assert.equal(lookupCalls, 11, `lookup 持续失败 3 次撤单 + 3s 超时窗口内应精确查单 11 次（实为 ${lookupCalls}）`);
+    assert.equal(pauseIntervals.length, 10, `每次失败间隔 500ms，共 10 次退避（实录 ${JSON.stringify(pauseIntervals)}）`);
+    assert.ok(pauseIntervals.every(ms => ms === 500), `lookupFailed 退避须全为 500ms（实录 ${JSON.stringify(pauseIntervals)}）`);
+  }
+
+  // 3) SIGTERM drain（不向 openCrossEx 注入自定义 pause，context.stopped()===true 且 context.pause 0ms 短路）：
+  //    reconcileGenericPending 在 drain 期间必须改用真实 setTimeout 定时等待，不发生 0ms 查单风暴
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-p11-drain-'));
+    let lookupCalls = 0;
+    const lookupAt: number[] = [];
+    let ctxPauseCalls = 0;
+    const pendingIntent: Intent = {
+      venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', side: 'BUY', qty: '10', price: '50',
+      reduceOnly: false, orderType: 'LIMIT', tif: 'POC', text: 'cx-m-44444444-4444-4444-8444-444444444444',
+    };
+    const svc = openCrossEx({
+      dir,
+      assertWriter() {},
+      holdLocks: async () => ({ release() {} }),
+      market: {
+        async read() { return { gate: quoteOf('GATE', 'GATE_FUTURE_KORU_USDT', '100', Date.now()), short: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', Date.now()) }; },
+        async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', Date.now()), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', Date.now()) }; },
+      },
+      clientFactory: () => ({
+        async account() { return accountOf(Date.now()); },
+        async history() { return { orders: [], trades: [] }; },
+        async place() { return '99103'; },
+        async lookup(intent) {
+          lookupCalls += 1;
+          lookupAt.push(Date.now());
+          const terminal = lookupCalls >= 3;
+          return {
+            ...intent, id: '99103', at: Date.now(), terminal,
+            filled: '0', average: null, status: terminal ? 'CANCELLED' : 'OPEN',
+          };
+        },
+        async cancel() {},
+        async proveMissing() {},
+        async setLeverage() {},
+      }),
+    });
+    let svc2: ReturnType<typeof openCrossEx> | null = null;
+    t.after(() => {
+      svc2?.close();
+      svc.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    await svc.command('setup', {
+      confirm: true, requestId: 'p11-drain-setup', bindingVersion: (await svc.state('BINANCE')).bindingVersion,
+      credentials: { key: 'k-0123456789', secret: 's-0123456789' },
+    }, 'tester');
+    // 写入在途通用 Maker 挂单以触发 drain 阶段的 reconcileGenericPending
+    const ledger = openLedger(dir, () => {});
+    ledger.update(s => {
+      const tNow = Date.now();
+      s.activePair = EWY_PAIR;
+      s.inBatch = true;
+      s.pendingId = '99103';
+      s.pendingAt = tNow;
+      s.job = {
+        id: 'job-p11-drain',
+        status: 'running',
+        plan: basePlan({ mode: 'maker', makerLeg: 'B', qty: '10', slice: '10' }),
+        done: '0',
+        batches: 0,
+        nextAt: null,
+        createdAt: tNow,
+        validUntil: tNow + 86_400_000,
+        updatedAt: tNow,
+        message: '',
+        pending: pendingIntent,
+        ioc: null,
+        lastOrders: [],
+      };
+    });
+    ledger.close();
+    // 重开服务加载待恢复账本，并用 stopped()===true & 0ms context.pause 模拟 SIGTERM drain
+    svc.close();
+    svc2 = openCrossEx({
+      dir,
+      assertWriter() {},
+      holdLocks: async () => ({ release() {} }),
+      market: {
+        async read() { return { gate: quoteOf('GATE', 'GATE_FUTURE_KORU_USDT', '100', Date.now()), short: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', Date.now()) }; },
+        async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', Date.now()), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', Date.now()) }; },
+      },
+      clientFactory: () => ({
+        async account() { return accountOf(Date.now()); },
+        async history() { return { orders: [], trades: [] }; },
+        async place() { return '99103'; },
+        async lookup(intent) {
+          lookupCalls += 1;
+          lookupAt.push(Date.now());
+          const terminal = lookupCalls >= 3;
+          return {
+            ...intent, id: '99103', at: Date.now(), terminal,
+            filled: '0', average: null, status: terminal ? 'CANCELLED' : 'OPEN',
+          };
+        },
+        async cancel() {},
+        async proveMissing() {},
+        async setLeverage() {},
+      }),
+    });
+    await svc2.run({
+      stopped: () => true,
+      pause: async () => { ctxPauseCalls += 1; },
+      notReady: () => null,
+    });
+    assert.equal(ctxPauseCalls, 0, 'SIGTERM drain 不得委托会在 stopping 态 0ms 短路的 context.pause');
+    assert.equal(lookupCalls, 3);
+    const totalElapsed = lookupAt[lookupAt.length - 1]! - lookupAt[0]!;
+    assert.ok(totalElapsed >= 350, `drain 期间两次 250ms 轮询须走真实定时等待（实际耗时 ${totalElapsed}ms）`);
+    assert.equal(svc2.readonlyState().job?.pending, null);
+  }
+});
+
+test('R3 #88 P1-2: verifyMissingRebalance 捕获无 orderId 的 OrderEvidence 时置 conflict=true 并刷新 updatedAt，保留 120s handoff-conflict 出口', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-p12-rebal-'));
+  const book = openLedger(dir, () => {});
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+  const t0 = Date.parse('2026-12-20T02:00:00Z');
+  let clock = t0;
+  const intent: Intent = {
+    venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', side: 'BUY', qty: '10', price: '50.1',
+    reduceOnly: false, orderType: 'LIMIT', tif: 'IOC', text: 'cx-reb-55555555-5555-4555-8555-555555555555',
+  };
+  book.update(s => {
+    s.binding = { uid: '1001', fingerprint: 'fp' };
+    s.owned = { GATE: '0', BINANCE: '-10', OKX: '0' };
+    s.ownedBySymbol = { BINANCE_FUTURE_KORU_USDT: '-10', GATE_FUTURE_EWY_USDT: '40' };
+    s.rebalance = {
+      ...emptyRebalanceState(),
+      pending: {
+        intent, pair: EWY_PAIR, targetLeg: 'legB', reason: 'timeout', sentAt: t0,
+        orderId: null, filled: '0', updatedAt: t0, orderUpdateAt: 0, evidenceSeen: false,
+        positive: false, conflict: false, reads: 0, baseOwned: '40', action: 'add', auto: false,
+      },
+    };
+  });
+  let flatAccount = false;
+  const rt: Runtime = {
+    book,
+    market: { async read() { throw new Error('unused'); } },
+    client: () => ({
+      async account() {
+        return accountOf(clock, flatAccount
+          ? { positions: { GATE: '0', BINANCE: '0', OKX: '0' }, positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '0', GATE_FUTURE_EWY_USDT: '0' } }
+          : { positions: { GATE: '0', BINANCE: '-10', OKX: '0' }, positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '-10', GATE_FUTURE_EWY_USDT: '40' } });
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async place() { return 'unused'; },
+      async lookup() { return null; },
+      async proveMissing() {
+        // 模拟 ±120s 窗内存在缺 text 成交或分页头异常（抛出非无关 OrderEvidence 且未记录 orderId）
+        throw new OrderEvidence();
+      },
+      async setLeverage() {},
+    }),
+    now: () => clock,
+    pause: async ms => { clock += ms; },
+    stopping: () => false,
+    reads: privateReads(book),
+    cancelMaker: async () => {},
+  };
+
+  const readPending = () => book.state.rebalance?.pending ?? null;
+
+  // 1) 满 120s 后调用 verifyMissingRebalance 遇到无 orderId 的 OrderEvidence -> 必须同步置 conflict=true、evidenceSeen=true 并刷新 updatedAt
+  clock = t0 + 125_000;
+  await assert.rejects(() => verifyMissingRebalance(rt, intent.text), /无法完整证明原委托未创建/);
+  const pendingAfter = readPending();
+  assert.ok(pendingAfter);
+  assert.equal(pendingAfter.orderId, null);
+  assert.equal(pendingAfter.evidenceSeen, true);
+  assert.equal(pendingAfter.conflict, true, '无 orderId 的非无关 OrderEvidence 必须置 conflict=true 避免永久死锁');
+  assert.equal(pendingAfter.updatedAt, t0 + 125_000, '检出冲突时必须刷新 updatedAt=now() 以重算 120s 冲突观察窗');
+  assert.equal(rebalanceAbsentAfter(book.state), null, '已见冲突证据后禁止再走 archive-missing');
+  assert.equal(rebalanceConflictHandoffAfter(book.state), t0 + 245_000, '必须保留自检出冲突起满 120s 的 handoff-conflict 出口');
+
+  // 2) 未满 120s 冲突观察窗 -> handoff-conflict 拒绝
+  flatAccount = true;
+  clock = t0 + 200_000;
+  await assert.rejects(
+    () => verifyHandoffRebalanceConflict(rt, { uid: '1001', revision: book.revision, pendingText: intent.text }),
+    /尚未过 120 秒冲突观察等待期/,
+  );
+
+  // 3) 满 120s 且交易所侧已全平 -> handoff-conflict 成功解锁账户
+  clock = t0 + 245_000;
+  const handoff = await verifyHandoffRebalanceConflict(rt, { uid: '1001', revision: book.revision, pendingText: intent.text });
+  book.update(handoff.change);
+  assert.equal(readPending(), null, '冲突交接后必须清除 rebalance.pending 解锁账户');
+
+  // 4) 补充验证 resolvePendingRebalance 捕获 OrderEvidence 时同样刷新 updatedAt=now()
+  const t1 = t0 + 400_000;
+  clock = t1 + 90_000;
+  book.update(s => {
+    s.rebalance = {
+      ...emptyRebalanceState(),
+      pending: {
+        intent, pair: EWY_PAIR, targetLeg: 'legB', reason: 'timeout2', sentAt: t1,
+        orderId: null, filled: '0', updatedAt: t1, orderUpdateAt: 0, evidenceSeen: false,
+        positive: false, conflict: false, reads: 0, baseOwned: '0', action: 'add', auto: false,
+      },
+    };
+  });
+  const rtLookupErr: Runtime = {
+    ...rt,
+    client: () => ({
+      async account() { return accountOf(clock); },
+      async history() { return { orders: [], trades: [] }; },
+      async place() { return 'unused'; },
+      async lookup() { throw new OrderEvidence(); },
+      async proveMissing() {},
+      async setLeverage() {},
+    }),
+  };
+  await assert.rejects(() => resolvePendingRebalance(rtLookupErr), OrderEvidence);
+  const pendingAfterLookup = readPending();
+  assert.equal(pendingAfterLookup?.conflict, true);
+  assert.equal(pendingAfterLookup?.updatedAt, t1 + 90_000, 'resolvePendingRebalance 置 conflict 时须刷新 updatedAt');
+});
+
+test('R3 #88 P2-1 & P2-2: service.history 多合约截断按合约保留尾窗 + accountLevFor 空串返回 undefined 避免 DecimalError', async t => {
+  // 1) P2-2: accountLevFor 对 leverage[venue] === '' 或 leverageBySymbol[sym] === '' 返回 undefined，允许 ?? fallback
+  const accEmptyLegacy = accountOf(Date.now(), {
+    leverage: { GATE: '', BINANCE: '', OKX: '' },
+    leverageBySymbol: undefined,
+  });
+  assert.equal(accountLevFor(accEmptyLegacy, 'BINANCE_FUTURE_KORU_USDT'), undefined);
+  assert.equal(accountLevFor(accEmptyLegacy, 'GATE_FUTURE_KORU_USDT') ?? '5', '5');
+  assert.doesNotThrow(() => new D(accountLevFor(accEmptyLegacy, 'BINANCE_FUTURE_KORU_USDT') ?? '5'));
+
+  const accEmptyBySym = accountOf(Date.now(), {
+    leverage: { GATE: '5', BINANCE: '5', OKX: '5' },
+    leverageBySymbol: { BINANCE_FUTURE_EWY_USDT: '', BINANCE_FUTURE_KORU_USDT: '' },
+  });
+  assert.equal(accountLevFor(accEmptyBySym, 'BINANCE_FUTURE_EWY_USDT'), undefined);
+  assert.equal(accountLevFor(accEmptyBySym, 'BINANCE_FUTURE_KORU_USDT'), undefined);
+
+  // 2) P2-1: 同场所 BINANCE 同时存在 KORU（较新截断 tail=T0+50000）与 EWY（较旧截断 tail=T0+1000）两个未读完流，
+  //    KORU 截断尾孤儿成交不得因 EWY 更早尾时间而漏标 truncated-boundary
+  const dir = mkdtempSync(join(tmpdir(), 'cx-p21-hist-'));
+  const t0 = Date.parse('2026-12-20T03:00:00Z');
+  let hasOpenPositions = false;
+  const svc = openCrossEx({
+    dir,
+    assertWriter() {},
+    now: () => t0 + 100_000,
+    pause: async () => {},
+    holdLocks: async () => ({ release() {} }),
+    market: {
+      async read() { return { gate: quoteOf('GATE', 'GATE_FUTURE_KORU_USDT', '100', t0 + 100_000), short: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', t0 + 100_000) }; },
+      async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', t0 + 100_000), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', t0 + 100_000) }; },
+    },
+    clientFactory: () => ({
+      async account() {
+        return accountOf(t0 + 100_000, hasOpenPositions
+          ? {
+            positions: { GATE: '0', BINANCE: '-10', OKX: '0' },
+            positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '-10', BINANCE_FUTURE_EWY_USDT: '20' },
+          }
+          : {
+            positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+            positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '0', BINANCE_FUTURE_EWY_USDT: '0' },
+          });
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async historyPage(kind, venue, _page, sym) {
+        if (kind === 'orders') {
+          return {
+            rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0,
+            headers: { total: 0, offset: 0, limit: 100, headerInvalid: false, hasContentRange: false },
+          };
+        }
+        // 让 BINANCE KORU 与 BINANCE EWY 两条成交流均因 pagination-mismatch 变为 complete=false（未读完）
+        if (venue === 'BINANCE' && sym === 'BINANCE_FUTURE_KORU_USDT') {
+          return {
+            rows: [{ id: 'tr-bn-koru-1', venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SELL', qty: '5', price: '100', at: t0 + 50_000, text: 'cx-k-tail' }] as never,
+            rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0,
+            headers: { total: 999, offset: 0, limit: 100, headerInvalid: false, hasContentRange: false },
+          };
+        }
+        if (venue === 'BINANCE' && sym === 'BINANCE_FUTURE_EWY_USDT') {
+          return {
+            rows: [{ id: 'tr-bn-ewy-1', venue: 'BINANCE', symbol: 'BINANCE_FUTURE_EWY_USDT', side: 'BUY', qty: '5', price: '50', at: t0 + 1_000, text: 'cx-e-tail' }] as never,
+            rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0,
+            headers: { total: 999, offset: 0, limit: 100, headerInvalid: false, hasContentRange: false },
+          };
+        }
+        return {
+          rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0,
+          headers: { total: 0, offset: 0, limit: 100, headerInvalid: false, hasContentRange: false },
+        };
+      },
+      async place() { return 'unused'; },
+      async lookup() { return null; },
+      async proveMissing() {},
+      async setLeverage() {},
+    }),
+  });
+  t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+  await svc.command('setup', {
+    confirm: true, requestId: 'p21-setup', bindingVersion: (await svc.state('BINANCE')).bindingVersion,
+    credentials: { key: 'k-0123456789', secret: 's-0123456789' },
+  }, 'tester');
+  // 通过 rebalance-config 将 activePair 切换为 BN KORU + BN EWY，使 historyTargetSymbols 同时拉取 BINANCE 的 KORU 与 EWY 两条流
+  const bnEwyPair = PAIR_PRESETS.find(p => p.id === 'bn-koru-bn-ewy-3x')!;
+  await svc.command('rebalance-config', {
+    confirm: true,
+    requestId: 'p21-rc',
+    config: DEFAULT_REBALANCE_CONFIG,
+    activePair: bnEwyPair,
+  }, 'tester');
+  hasOpenPositions = true;
+  await svc.state('BINANCE', 'tester', { pair: bnEwyPair });
+  const hist = await svc.history({ view: 'unmatched', venue: 'BINANCE', refresh: true });
+  const koruRow = hist.unmatched.find(u => u.text === 'cx-k-tail');
+  const ewyRow = hist.unmatched.find(u => u.text === 'cx-e-tail');
+  assert.equal(koruRow?.reason, 'truncated-boundary', 'KORU 较晚截断尾成交须保留 truncated-boundary 标记');
+  assert.equal(ewyRow?.reason, 'truncated-boundary', 'EWY 截断尾成交须保留 truncated-boundary 标记');
 });

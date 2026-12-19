@@ -223,7 +223,7 @@ rollback_armed=0
 
 restore_atomic() {
   local src=$1 dst=$2 tmp
-  if [[ ! -f "$src" ]]; then rm -f -- "$dst"; return 0; fi
+  if [[ ! -f "$src" ]]; then rm -f -- "$dst"; return $?; fi
   tmp=$(mktemp "${dst%/*}/.restore.XXXXXXXX") || return 1
   if cp --preserve=all -- "$src" "$tmp" && sync "$tmp" && mv -Tf -- "$tmp" "$dst"; then return 0; fi
   rm -f -- "$tmp" || true
@@ -235,6 +235,15 @@ rollback_worker() {
   [[ -n "$backup_dir" && -d "$backup_dir" ]] || return 0
   local restore_failed=0
   log '正在原子回滚 MEV Worker 至切换前版本与配置...'
+  if [[ "$TEST_MODE" != 1 ]] && ! ((was_active)) && [[ ! -f "$backup_dir/unit.service" ]] && [[ -f "$UNIT_FILE" ]]; then
+    # 首次安装回滚：必须在删除 $UNIT_FILE 之前先停止并取消启用服务，否则 systemd daemon-reload 后 disable --now 必因 Unit file 不存在报错；
+    # 若回滚发生在 systemd 尚未加载/启用该单元之前，容忍 disable --now 退出码但仍校验服务未处于运行或启用态。
+    steady systemctl disable --now "$SERVICE" >/dev/null 2>&1 || {
+      if systemctl is-active --quiet "$SERVICE" || systemctl is-enabled --quiet "$SERVICE" 2>/dev/null; then
+        restore_failed=1
+      fi
+    }
+  fi
   restore_atomic "$backup_dir/config.json" "$CONF_DIR/config.json" || restore_failed=1
   restore_atomic "$backup_dir/secrets.json" "$CONF_DIR/secrets.json" || restore_failed=1
   restore_atomic "$backup_dir/unit.service" "$UNIT_FILE" || restore_failed=1
@@ -249,7 +258,7 @@ rollback_worker() {
     steady systemctl daemon-reload || restore_failed=1
     if ((was_active)); then
       steady systemctl restart "$SERVICE" || restore_failed=1
-    else
+    elif [[ -f "$backup_dir/unit.service" ]]; then
       steady systemctl disable --now "$SERVICE" >/dev/null 2>&1 || restore_failed=1
     fi
   fi

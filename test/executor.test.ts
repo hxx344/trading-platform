@@ -1266,3 +1266,85 @@ test('P2-5 callVenue 超时时即使连接器同步监听 abort 抛 not-sent 仍
   await h.ex.tickJobs();
   assert.equal(opState(h, jobId, 0), 'unknown', '超时必须先按 uncertain 落盘 unknown，不得被同步 abort 监听器的 not-sent 抢占');
 }, { budgets: { callTimeoutMs: 25 } }));
+
+test('R3 #88 P3-1: localPost 回调异常相互隔离，write() 仍释放外部配额且 acquire() 仍更新 lastLease', () => withHarness(async h => {
+  let released = 0;
+  let throwInJobFinalized = true;
+  h.ex.close();
+  const hynixRebalance = createHynixExecution({ environment: 'simulated' }, {}).rebalance!;
+  const core1 = createExecutorCore({
+    store: h.store,
+    connectors: [h.binance, h.bybit],
+    now: () => h.clock.now,
+    budgets: h.ex.budgets,
+    checkExternalConflict: request => request.stage === 'confirm' ? () => { released += 1; } : undefined,
+  }, {
+    pairs: { oil: oilExecution.pair, hynix: oilExecution.pair, native: oilExecution.pair, goldoil: oilExecution.pair },
+    rebalance: hynixRebalance.policy,
+    requireRebalanceAuthority: hynixRebalance.requireAuthority,
+    records: legacyPairRecords,
+  }, {
+    accountChanged() {},
+    jobFinalized() {
+      if (throwInJobFinalized) throw new Error('模拟监听回调异常');
+    },
+    sendingStopped() {},
+    close() {},
+  }, () => ({ api: {}, recover() {}, retainedCommandKinds: [], prune: () => ({}), close() {} }));
+  try {
+    assert.equal(core1.executor.acquire(), true);
+    for (const binding of SIM_BINDINGS) core1.executor.registerAccount(binding);
+    const preview = await core1.executor.preview(openIntent(), SESSION);
+    const { job: { id: jobId } } = core1.executor.confirm({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+    h.binance.inject({ operation: 'place', mode: 'lost-response' });
+    h.binance.inject({ operation: 'query', mode: 'read-fail', times: 10 });
+    for (let i = 0; i < 12 && core1.executor.jobView(jobId).status !== 'attention'; i++) {
+      await core1.executor.tickJobs();
+      h.advance(1_000);
+    }
+    assert.equal(core1.executor.jobView(jobId).status, 'attention');
+    // 1) write() 事务提交后 jobFinalized 抛异常，不得跳过同批 releaseExternalQuota
+    assert.doesNotThrow(() => core1.executor.acknowledge(jobId, randomUUID(), SESSION));
+    assert.equal(released, 1, 'jobFinalized 异常不得阻断同批 releaseExternalQuota 释放');
+
+    // 2) 创建一笔 prepared 挂单任务并直接停掉旧实例，模拟新实例 acquire() 接管恢复触发 jobFinalized 异常：
+    //    新实例仍须正常完成 lastLease = lease 并返回 true，且后续写入正常。
+    const preview2 = await core1.executor.preview(openIntent(), SESSION);
+    core1.executor.confirm({ previewId: preview2.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+  } finally {
+    core1.executor.close();
+  }
+
+  // 让原租约过期后由 core2 接管，并在 recoverAfterTakeover 终结 prepared 任务时令 jobFinalized 抛异常
+  h.advance(h.ex.budgets.leaseTtlMs + 5_000);
+  let jobFinalizedCalls = 0;
+  const core2 = createExecutorCore({
+    store: h.store,
+    connectors: [h.binance, h.bybit],
+    now: () => h.clock.now,
+    budgets: h.ex.budgets,
+  }, {
+    pairs: { oil: oilExecution.pair, hynix: oilExecution.pair, native: oilExecution.pair, goldoil: oilExecution.pair },
+    rebalance: hynixRebalance.policy,
+    requireRebalanceAuthority: hynixRebalance.requireAuthority,
+    records: legacyPairRecords,
+  }, {
+    accountChanged() {},
+    jobFinalized() {
+      jobFinalizedCalls += 1;
+      throw new Error('接管恢复 jobFinalized 异常');
+    },
+    sendingStopped() {},
+    close() {},
+  }, () => ({ api: {}, recover() {}, retainedCommandKinds: [], prune: () => ({}), close() {} }));
+  try {
+    assert.equal(core2.executor.acquire(), true, 'acquire() 即使 localPost 抛错仍须完成 lastLease 更新并返回 true');
+    assert.ok(jobFinalizedCalls >= 1, '接管恢复应触发 jobFinalized');
+    // 随后让另一个写者抢走租约并检查 leaseLossDetail：能打印首次获租时间说明 lastLease 已正确落盘
+    h.store.db.prepare('UPDATE writer SET owner = ?, generation = generation + 1 WHERE id = 1').run('other-owner');
+    assert.equal(core2.executor.acquire(), false);
+    assert.doesNotMatch(core2.executor.leaseLossDetail ?? '', /上次成功续租 无成功记录/);
+  } finally {
+    core2.executor.close();
+  }
+}, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, unresolvedGraceMs: 1_000 } }));

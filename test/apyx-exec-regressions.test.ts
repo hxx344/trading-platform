@@ -7730,3 +7730,416 @@ test('全链路审计回归（P1-D18 / P1-D22 / P2-32 / P2-41 / P2-42 / P2-46 / 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('R3 #90 复审闭环（P1-1 / P1-2 / P1-3 / P2-1 CoW）：历史已结案碎单不反复停机、停机态 Kyber 失败/回滚/替换保 canceling、>=2 链尖确认放行 Kyber 补撤与 CoW 同 nonce 精准 RBF', async () => {
+  const OP_PK = '0x' + '95'.repeat(32);
+  const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+  const OWNER_ADDR = '0x0000000000000000000000000000000000009501';
+
+  // ---- 1) P1-1：已人工结案的历史 Kyber 碎单重组（!fill.positionId）在重启恢复/recoverConfirmedExposure 时不再反复 triggerHalt；未结案或归属匹配仍补完停机，异金库/异账户不误停 ----
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-p11-'));
+    const now = 1_807_000_000_000;
+    const nowSec = Math.floor(now / 1000);
+    const world = await createVmVaultWorld({ ownerAddr: OWNER_ADDR, operatorAddr: OP_ADDR, vaultVersion: 3, nowSec });
+    const cow = makeFakeCow();
+    const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1' });
+    const eng = new ApyxExecEngine({
+      dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), binance: bn.connector, binanceBinding: BINANCE_BINDING,
+      cowClient: cow.client, createRpcClient: () => world.rpc, now: () => now, sleep: async () => {}, log: () => {},
+    });
+    try {
+      await eng.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+      const hostObj = (eng as unknown as {
+        eng: {
+          status: string;
+          haltReason: string | null;
+        };
+      }).eng;
+
+      // 1a) 同金库异账户未结案碎单重组 -> 不得误停当前账户
+      const foreignAcctHash = seedExecKyberOrder(eng.store, world.vaultAddress, 9801, now, {
+        status: 'attention', binanceAccountKey: 'other-binance-acct', expiredAt: nowSec - 60,
+      });
+      eng.store.accumulateKyberDustAndMaybeOpenPosition({
+        orderHash: foreignAcctHash, txHash: '0x' + 'f1'.repeat(32), logIndex: 0,
+        makingAmountRaw: '5000000', takingAmountRaw: String(5n * 10n ** 18n), feeAmountRaw: '0',
+        blockNumber: 100, blockHash: fakeBlockHash(100), confirmations: 2, updatedAt: now,
+      });
+      eng.store.revertKyberProvisionalReorg({
+        txHash: '0x' + 'f1'.repeat(32), logIndex: 0, reason: 'foreign dust reorg', updatedAt: now,
+      });
+      eng.store.setMeta('halt_reason', null);
+      hostObj.haltReason = null;
+      hostObj.status = 'running';
+      await eng.recoverOnBoot(new AbortController().signal);
+      assert.equal(hostObj.status, 'running', '异 Binance 账户的历史碎单重组不得误停当前账户');
+      assert.equal(hostObj.haltReason, null);
+
+      // 1b) 当前金库 + 当前账户未结案碎单重组 -> 首次恢复必须补完 triggerHalt
+      const ownHash = seedExecKyberOrder(eng.store, world.vaultAddress, 9802, now, {
+        status: 'open', binanceAccountKey: TEST_BINANCE_KEY, expiredAt: nowSec - 60,
+      });
+      const ownTx = '0x' + 'f2'.repeat(32);
+      eng.store.accumulateKyberDustAndMaybeOpenPosition({
+        orderHash: ownHash, txHash: ownTx, logIndex: 0,
+        makingAmountRaw: '5000000', takingAmountRaw: String(5n * 10n ** 18n), feeAmountRaw: '0',
+        blockNumber: 101, blockHash: fakeBlockHash(101), confirmations: 2, updatedAt: now,
+      });
+      eng.store.revertKyberProvisionalReorg({
+        txHash: ownTx, logIndex: 0, reason: 'own dust reorg', updatedAt: now,
+      });
+      // 模拟崩溃前未完成 triggerHalt
+      eng.store.setMeta('halt_reason', null);
+      hostObj.haltReason = null;
+      hostObj.status = 'running';
+      await eng.recoverOnBoot(new AbortController().signal);
+      assert.equal(hostObj.status, 'halted', '未人工结案的当前金库/账户碎单重组必须补完 triggerHalt');
+      assert.match(hostObj.haltReason ?? '', /Kyber 碎单成交/);
+
+      // 1c) 人工 dismissPosition 结案（占位仓转 closed + 原单归档 canceled）并重开实盘后，重启/恢复绝不再反复 triggerHalt
+      const placeholder = eng.store.listActivePositions('live').find(p => p.kyberOrderHash === ownHash);
+      assert.ok(placeholder, 'revertKyberProvisionalReorg 应已创建占位异常仓');
+      eng.store.setMeta(verifiedKyberCancelKey(ownHash), '102');
+      await eng.dismissPosition({ requestId: 'p11-dismiss', positionId: placeholder.id, note: '已人工核实结案' }, 's1');
+      assert.equal(eng.store.getPosition(placeholder.id)?.status, 'closed');
+      assert.equal(eng.store.getKyberOrder(ownHash)?.status, 'canceled');
+      eng.store.setMeta('halt_reason', null);
+      hostObj.haltReason = null;
+      hostObj.status = 'running';
+      await eng.recoverOnBoot(new AbortController().signal);
+      assert.equal(hostObj.status, 'running', '已人工结案的历史 Kyber 碎单重组重启恢复后绝不可再次触发 triggerHalt');
+      assert.equal(hostObj.haltReason, null);
+    } finally {
+      await eng.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 2) P1-2：停机/急停下 Kyber 硬撤预检失败、reverted、replaced 全部保持 status='canceling' 且仅清 cancelRequestedAt=null ----
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-p12-'));
+    const now = 1_807_100_000_000;
+    const nowSec = Math.floor(now / 1000);
+    const world = await createVmVaultWorld({ ownerAddr: OWNER_ADDR, operatorAddr: OP_ADDR, vaultVersion: 3, nowSec });
+    const cow = makeFakeCow();
+    const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1' });
+    const eng = new ApyxExecEngine({
+      dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), binance: bn.connector, binanceBinding: BINANCE_BINDING,
+      cowClient: cow.client, createRpcClient: () => world.rpc, now: () => now, sleep: async () => {}, log: () => {},
+    });
+    try {
+      await eng.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+      const hostObj = (eng as unknown as {
+        eng: {
+          status: string;
+          haltReason: string | null;
+          cancelAllActiveBuyOrders: (reason: string, signal: AbortSignal, waitMs?: number, opts?: { urgentGas?: boolean }) => Promise<void>;
+          executeVaultOperatorTx: (...args: unknown[]) => Promise<unknown>;
+          reconcilePendingVaultTxs: (s: AbortSignal) => Promise<Set<number>>;
+        };
+      }).eng;
+      const origExecTx = hostObj.executeVaultOperatorTx;
+      const mkKyber = (salt: number, status: 'open' | 'canceling', cancelRequestedAt: number | null = null) => {
+        const g = encodeKyberLinearGetters(500_000_000n, 550n * 10n ** 18n);
+        const ord: KyberDsloOrder = {
+          salt: BigInt(salt), makerAsset: APYX_CONTRACTS.usdc.toLowerCase(), takerAsset: APYX_CONTRACTS.apxUsd.toLowerCase(),
+          maker: world.vaultAddress.toLowerCase(), receiver: world.vaultAddress.toLowerCase(), allowedSender: ZERO_ADDR,
+          makingAmount: 500_000_000n, takingAmount: 550n * 10n ** 18n,
+          feeConfig: packKyberFeeConfig(KYBER_DSLO_CONTRACTS.feeRecipient, 0, false),
+          makerAssetData: '0x', takerAssetData: '0x', getMakerAmount: g.getMakerAmount, getTakerAmount: g.getTakerAmount,
+          predicate: encodeKyberStandardPredicate(world.vaultAddress.toLowerCase(), 0n, nowSec + 300), interaction: '0x',
+        };
+        const h = computeKyberOrderDigest(ord);
+        eng.store.insertKyberOrder({
+          orderHash: h, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+          binanceAccountKey: TEST_BINANCE_KEY, baseAsset: 'apxUSD', side: 'buy', tierIndex: 0, positionId: null,
+          owner: world.vaultAddress, makerAsset: APYX_CONTRACTS.usdc, takerAsset: APYX_CONTRACTS.apxUsd,
+          makingAmountRaw: '500000000', takingAmountRaw: String(550n * 10n ** 18n),
+          filledMakingRaw: '0', filledTakingRaw: '0', accountedTakingRaw: '0', feeBps: 0, feeConfig: ord.feeConfig.toString(),
+          salt: String(salt), predicateHex: ord.predicate, orderJson: serializeKyberOrder(ord),
+          limitPriceUsd: 0.9, anchorCrAtCreate: 1, entryVaultRate: null, discountPct: 10,
+          expiredAt: nowSec + 300, protocolNonce: '0', status, createdAt: now, updatedAt: now, cancelRequestedAt, error: null,
+        });
+        return h;
+      };
+
+      // 2a) cancelAllActiveBuyOrders(urgentGas: true) 遇 vault_tx_pending -> 必须透传 keepCancelingOnFailure 保持 canceling + cancelRequestedAt=null
+      const koUrgent = mkKyber(9811, 'open', null);
+      hostObj.status = 'halted';
+      hostObj.haltReason = '测试熔断停机';
+      hostObj.executeVaultOperatorTx = async () => ({ tx: null, errorCode: 'vault_tx_pending', error: 'busy' });
+      await hostObj.cancelAllActiveBuyOrders('急停全撤', new AbortController().signal, 0, { urgentGas: true });
+      hostObj.executeVaultOperatorTx = origExecTx;
+      assert.equal(eng.store.getKyberOrder(koUrgent)?.status, 'canceling', 'P1-2：停机/急停硬撤失败不得误回退 open');
+      assert.equal(eng.store.getKyberOrder(koUrgent)?.cancelRequestedAt, null);
+
+      // 2b) reconcilePendingVaultTxs 停机态下：reverted 与 replaced（含 ownConfirmed 未覆盖替换与外部替换）全部保持 canceling 仅清 cancelRequestedAt=null
+      const koReverted = mkKyber(9812, 'canceling', now);
+      const koOwnReplaced = mkKyber(9813, 'canceling', now);
+      const koExtReplaced = mkKyber(9814, 'canceling', now);
+      const revertedTx = '0x' + 'b1'.repeat(32);
+      const ownConfirmedTx = '0x' + 'b2'.repeat(32);
+      const replacedByOwnTx = '0x' + 'b3'.repeat(32);
+      const replacedByExtTx = '0x' + 'b4'.repeat(32);
+      const extWinnerTx = '0x' + 'b5'.repeat(32);
+      const baseH = 20_001_000;
+      eng.store.insertVaultTx({
+        txHash: revertedTx, vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+        kind: 'cancel_kyber_orders', orderUids: [koReverted], nonce: 10, gasLimit: '120000',
+        maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '240000000000000',
+        status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
+      });
+      eng.store.insertVaultTx({
+        txHash: ownConfirmedTx, vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+        kind: 'cancel_kyber_orders', orderUids: ['0x' + '99'.repeat(32)], nonce: 11, gasLimit: '120000',
+        maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '240000000000000',
+        status: 'confirmed', blockNumber: baseH + 1, blockHash: fakeBlockHash(baseH + 1), createdAt: now, updatedAt: now, error: null,
+      });
+      eng.store.insertVaultTx({
+        txHash: replacedByOwnTx, vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+        kind: 'cancel_kyber_orders', orderUids: [koOwnReplaced], nonce: 11, gasLimit: '120000',
+        maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '240000000000000',
+        status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
+      });
+      eng.store.insertVaultTx({
+        txHash: replacedByExtTx, vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+        kind: 'cancel_kyber_orders', orderUids: [koExtReplaced], nonce: 12, gasLimit: '120000',
+        maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '240000000000000',
+        status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
+      });
+      const finalizedH = baseH + 5;
+      const fakeRpc: RpcClient = {
+        async request(method, params) {
+          if (method === 'eth_chainId') return '0x1';
+          if (method === 'eth_getBlockByNumber') {
+            const tag = params[0];
+            const includeTxs = Boolean(params[1]);
+            const h = tag === 'finalized' || tag === 'latest' ? finalizedH : Number(BigInt(String(tag)));
+            const base = { number: toQuantity(h), hash: fakeBlockHash(h), parentHash: fakeBlockHash(h - 1), timestamp: toQuantity(nowSec) };
+            if (!includeTxs) return base;
+            if (h === baseH) return { ...base, transactions: [{ hash: revertedTx, from: OP_ADDR, nonce: toQuantity(10) }] };
+            if (h === baseH + 1) return { ...base, transactions: [{ hash: ownConfirmedTx, from: OP_ADDR, nonce: toQuantity(11) }] };
+            if (h === baseH + 2) return { ...base, transactions: [{ hash: extWinnerTx, from: OP_ADDR, nonce: toQuantity(12) }] };
+            return { ...base, transactions: [] };
+          }
+          if (method === 'eth_getTransactionReceipt') {
+            const reqHash = String(params[0]).toLowerCase();
+            if (reqHash === revertedTx) {
+              return { transactionHash: revertedTx, from: OP_ADDR, status: '0x0', blockNumber: toQuantity(baseH), blockHash: fakeBlockHash(baseH), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00' };
+            }
+            if (reqHash === ownConfirmedTx) {
+              return { transactionHash: ownConfirmedTx, from: OP_ADDR, status: '0x1', blockNumber: toQuantity(baseH + 1), blockHash: fakeBlockHash(baseH + 1), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00' };
+            }
+            if (reqHash === extWinnerTx) {
+              return { transactionHash: extWinnerTx, from: OP_ADDR, status: '0x1', blockNumber: toQuantity(baseH + 2), blockHash: fakeBlockHash(baseH + 2), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00' };
+            }
+            return null;
+          }
+          if (method === 'eth_getBlockReceipts') {
+            const h = Number(BigInt(String(params[0])));
+            if (h === baseH) return [{ transactionHash: revertedTx, from: OP_ADDR, status: '0x0', blockNumber: toQuantity(baseH), blockHash: fakeBlockHash(baseH), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00' }];
+            if (h === baseH + 1) return [{ transactionHash: ownConfirmedTx, from: OP_ADDR, status: '0x1', blockNumber: toQuantity(baseH + 1), blockHash: fakeBlockHash(baseH + 1), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00' }];
+            if (h === baseH + 2) return [{ transactionHash: extWinnerTx, from: OP_ADDR, status: '0x1', blockNumber: toQuantity(baseH + 2), blockHash: fakeBlockHash(baseH + 2), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00' }];
+            return [];
+          }
+          if (method === 'eth_getTransactionCount') {
+            const tag = params[1];
+            const h = tag === 'latest' || tag === 'finalized' ? finalizedH : Number(BigInt(String(tag)));
+            if (h >= baseH + 2) return toQuantity(13);
+            if (h >= baseH + 1) return toQuantity(12);
+            if (h >= baseH) return toQuantity(11);
+            return toQuantity(10);
+          }
+          if (method === 'eth_call') {
+            const to = String((params[0] as { to?: string }).to ?? '').toLowerCase();
+            if (to === '0x0000f90827f1c53a10cb7a02335b175320002935') {
+              const data = String((params[0] as { data?: string }).data ?? '');
+              return fakeBlockHash(Number(BigInt(data)));
+            }
+          }
+          return world.rpc.request(method, params);
+        },
+        async batch(calls) {
+          const out: RpcOutcome[] = [];
+          for (const c of calls) {
+            try { out.push({ ok: true, result: await this.request(c.method, c.params) }); }
+            catch (err) { out.push({ ok: false, error: err instanceof RpcError ? err : new RpcError(-32000, String(err), undefined) }); }
+          }
+          return out;
+        },
+      };
+      const origCreateRpc = (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient;
+      (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient = () => fakeRpc;
+      await hostObj.reconcilePendingVaultTxs(new AbortController().signal);
+      (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient = origCreateRpc;
+
+      for (const [label, h] of [
+        ['reverted', koReverted],
+        ['ownConfirmed 未覆盖替换', koOwnReplaced],
+        ['外部替换', koExtReplaced],
+      ] as const) {
+        const rec = eng.store.getKyberOrder(h)!;
+        assert.equal(rec.status, 'canceling', `P1-2(${label})：停机态下必须保持 status='canceling' 留在补撤与冷启动门禁集合`);
+        assert.equal(rec.cancelRequestedAt, null, `P1-2(${label})：必须清 cancelRequestedAt=null 以便后续补撤`);
+      }
+    } finally {
+      await eng.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- 3) P1-3 + P2-1(CoW)：retryUidOnlyCowCancels 不再被 listPendingVaultTxs.length===0 阻塞 13 分钟，且 CoW RBF 仅聚合当前 operator 最高 nonce ----
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-r3-p13-'));
+    let now = 1_807_200_000_000;
+    const nowSec = Math.floor(now / 1000);
+    const world = await createVmVaultWorld({ ownerAddr: OWNER_ADDR, operatorAddr: OP_ADDR, vaultVersion: 3, nowSec });
+    const cow = makeFakeCow();
+    const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1' });
+    const eng = new ApyxExecEngine({
+      dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), binance: bn.connector, binanceBinding: BINANCE_BINDING,
+      cowClient: cow.client, createRpcClient: () => world.rpc, now: () => now, sleep: async () => {}, log: () => {},
+    });
+    try {
+      await eng.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+      const hostObj = (eng as unknown as {
+        eng: {
+          retryUidOnlyCowCancels: (s: AbortSignal) => Promise<void>;
+          cancelOrderBatch: (orders: readonly unknown[], reason: string, signal: AbortSignal, opts?: { urgentGas?: boolean }) => Promise<void>;
+          executeVaultOperatorTx: (action: { kind: string; orderUids?: string[]; orders?: KyberDsloOrder[] }, opts: { allowAfterTipReceipt?: boolean }) => Promise<unknown>;
+        };
+      }).eng;
+
+      // 3a) P1-3：在途 CoW invalidate_orders（nonce 0）仍留在 listPendingVaultTxs 等待 finalized；
+      //     未送达 Kyber canceling 单先遇 0 确认 vault_tx_pending（并进入短冷却防刷），冷却过后 >=2 链尖确认时由 allowAfterTipReceipt=true 立即放行！
+      const g = encodeKyberLinearGetters(500_000_000n, 550n * 10n ** 18n);
+      const ord: KyberDsloOrder = {
+        salt: 9831n, makerAsset: APYX_CONTRACTS.usdc.toLowerCase(), takerAsset: APYX_CONTRACTS.apxUsd.toLowerCase(),
+        maker: world.vaultAddress.toLowerCase(), receiver: world.vaultAddress.toLowerCase(), allowedSender: ZERO_ADDR,
+        makingAmount: 500_000_000n, takingAmount: 550n * 10n ** 18n,
+        feeConfig: packKyberFeeConfig(KYBER_DSLO_CONTRACTS.feeRecipient, 0, false),
+        makerAssetData: '0x', takerAssetData: '0x', getMakerAmount: g.getMakerAmount, getTakerAmount: g.getTakerAmount,
+        predicate: encodeKyberStandardPredicate(world.vaultAddress.toLowerCase(), 0n, nowSec + 300), interaction: '0x',
+      };
+      const kHash = computeKyberOrderDigest(ord);
+      eng.store.insertKyberOrder({
+        orderHash: kHash, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+        binanceAccountKey: TEST_BINANCE_KEY, baseAsset: 'apxUSD', side: 'buy', tierIndex: 0, positionId: null,
+        owner: world.vaultAddress, makerAsset: APYX_CONTRACTS.usdc, takerAsset: APYX_CONTRACTS.apxUsd,
+        makingAmountRaw: '500000000', takingAmountRaw: String(550n * 10n ** 18n),
+        filledMakingRaw: '0', filledTakingRaw: '0', accountedTakingRaw: '0', feeBps: 0, feeConfig: ord.feeConfig.toString(),
+        salt: '9831', predicateHex: ord.predicate, orderJson: serializeKyberOrder(ord),
+        limitPriceUsd: 0.9, anchorCrAtCreate: 1, entryVaultRate: null, discountPct: 10,
+        expiredAt: nowSec + 300, protocolNonce: '0', status: 'canceling', createdAt: now, updatedAt: now,
+        cancelRequestedAt: null, error: 'waiting nonce',
+      });
+      eng.store.insertVaultTx({
+        txHash: '0x' + 'c1'.repeat(32), vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+        kind: 'invalidate_orders', orderUids: ['0x' + '11'.repeat(56)], nonce: 0, gasLimit: '120000',
+        maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '240000000000000',
+        status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
+      });
+      assert.equal(eng.store.listPendingVaultTxs(world.vaultAddress).length, 1);
+
+      let tipConfirmed = false;
+      const kyberTxCalls: Array<{ kind: string; allowAfterTipReceipt?: boolean }> = [];
+      const origExecTx = hostObj.executeVaultOperatorTx;
+      hostObj.executeVaultOperatorTx = async (action, opts) => {
+        kyberTxCalls.push({ kind: action.kind, allowAfterTipReceipt: opts.allowAfterTipReceipt });
+        if (!tipConfirmed) {
+          return { tx: null, errorCode: 'vault_tx_pending', error: 'nonce 0 尚为 0 确认' };
+        }
+        return {
+          tx: {
+            txHash: '0x' + 'c2'.repeat(32), vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+            kind: 'cancel_kyber_orders', orderUids: [kHash], nonce: 1, gasLimit: '120000',
+            maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '240000000000000',
+            status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
+          },
+          broadcastOutcome: 'sent',
+        };
+      };
+      // 首次调用：即使 listPendingVaultTxs.length===1 也不再被硬拦截，透传 allowAfterTipReceipt=true
+      await hostObj.retryUidOnlyCowCancels(new AbortController().signal);
+      assert.equal(kyberTxCalls.length, 1);
+      assert.equal(kyberTxCalls[0]!.kind, 'cancel_kyber_orders');
+      assert.equal(kyberTxCalls[0]!.allowAfterTipReceipt, true);
+      assert.equal(eng.store.getKyberOrder(kHash)?.cancelRequestedAt, null);
+
+      // 冷却窗口内再次调用（仅推进 2s < 10s 冷却）-> 抑制重复刷日志
+      now += 2_000;
+      await hostObj.retryUidOnlyCowCancels(new AbortController().signal);
+      assert.equal(kyberTxCalls.length, 1, '0 确认短冷却期内不得刷日志重发');
+
+      // 冷却结束后且 nonce 0 已获 >=2 链尖确认（仍留在 listPendingVaultTxs 等 finalized）-> 立即放行 nonce 1 补撤！
+      now += 10_000;
+      tipConfirmed = true;
+      await hostObj.retryUidOnlyCowCancels(new AbortController().signal);
+      assert.equal(kyberTxCalls.length, 2);
+      assert.notEqual(eng.store.getKyberOrder(kHash)?.cancelRequestedAt, null, 'P1-3：>=2 链尖确认后须立即放行 Kyber 补撤，不得等 13 分钟 finalized');
+
+      // 3b) P2-1(CoW)：cancelOrderBatch 同 nonce 并集 RBF 仅聚合当前 operator 最高 nonce 的 invalidate_orders
+      eng.store.db.prepare('DELETE FROM apyx_vault_txs').run();
+      const OLD_OP = '0x8888888888888888888888888888888888888888';
+      const oldNonceUids = Array.from({ length: 5 }, (_, i) => `0x${(10 + i).toString(16).padStart(112, '0')}`);
+      const oldOpUids = Array.from({ length: 5 }, (_, i) => `0x${(20 + i).toString(16).padStart(112, '0')}`);
+      const curMaxUid = `0x${'31'.repeat(56)}`;
+      const newCow = historicalCowOrder(world.vaultAddress, nowSec + 300, 400_000_000n, 450n * 10n ** 18n, false, OP_PK);
+      eng.store.insertCowOrder({
+        orderUid: newCow.uid, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress,
+        owner: world.vaultAddress, operatorAddress: OP_ADDR, vaultEpoch: '1', signingScheme: 'eip1271',
+        binanceAccountKey: TEST_BINANCE_KEY, side: 'buy_apx', tierIndex: 0, positionId: null,
+        sellToken: newCow.sellToken, buyToken: newCow.buyToken,
+        sellAmountRaw: newCow.sellAmount, buyAmountRaw: newCow.buyAmount,
+        executedSellRaw: '0', executedBuyRaw: '0', accountedApxRaw: '0',
+        limitPriceUsd: 0.88, anchorCrAtCreate: 1, discountPct: 12, validTo: newCow.validTo,
+        status: 'open', createdAt: now, updatedAt: now, cancelRequestedAt: null, error: null,
+      });
+      eng.store.insertVaultTx({
+        txHash: '0x' + 'e1'.repeat(32), vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+        kind: 'invalidate_orders', orderUids: oldNonceUids, nonce: 1, gasLimit: '120000',
+        maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '240000000000000',
+        status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
+      });
+      eng.store.insertVaultTx({
+        txHash: '0x' + 'e2'.repeat(32), vaultAddress: world.vaultAddress, operatorAddress: OLD_OP,
+        kind: 'invalidate_orders', orderUids: oldOpUids, nonce: 50, gasLimit: '120000',
+        maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '240000000000000',
+        status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
+      });
+      eng.store.insertVaultTx({
+        txHash: '0x' + 'e3'.repeat(32), vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+        kind: 'invalidate_orders', orderUids: [curMaxUid], nonce: 2, gasLimit: '120000',
+        maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '240000000000000',
+        status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
+      });
+      const cowDispatches: Array<{ kind: string; orderUids?: string[] }> = [];
+      hostObj.executeVaultOperatorTx = async action => {
+        cowDispatches.push({ kind: action.kind, orderUids: action.orderUids ? [...action.orderUids].sort() : undefined });
+        if (cowDispatches.length === 1) return { tx: null, errorCode: 'vault_tx_pending', error: '同 nonce 逐单撤单未覆盖原批' };
+        return {
+          tx: {
+            txHash: '0x' + 'e4'.repeat(32), vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+            kind: action.kind, orderUids: action.orderUids ?? [], nonce: 2, gasLimit: '140000',
+            maxFeePerGas: '3000000000', maxPriorityFeePerGas: '2000000000', worstFeeWei: '420000000000000',
+            status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
+          },
+          broadcastOutcome: 'sent',
+        };
+      };
+      await hostObj.cancelOrderBatch([eng.store.getCowOrder(newCow.uid)!], 'CoW 精准 RBF 聚合', new AbortController().signal, { urgentGas: true });
+      hostObj.executeVaultOperatorTx = origExecTx;
+      assert.equal(cowDispatches.length, 2);
+      assert.equal(cowDispatches[1]!.kind, 'invalidate_orders', '若错误聚合低 nonce/旧 operator 超过 8 单会无谓升级 bump_epoch');
+      assert.deepEqual(
+        cowDispatches[1]!.orderUids,
+        [curMaxUid.toLowerCase(), newCow.uid.toLowerCase()].sort(),
+        'P2-1(CoW)：RBF 并集只能聚合当前 operator 最高 nonce(2) 的在途 invalidate_orders',
+      );
+    } finally {
+      await eng.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

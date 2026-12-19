@@ -135,12 +135,14 @@ async function resolvePendingOrder(
     cancelNow?: boolean;
     shouldStop?: () => boolean;
     sleep?: (ms: number) => Promise<void>;
+    pollSleep?: (ms: number) => Promise<void>;
   },
 ): Promise<Order> {
   const { book, now } = runtime;
   const watch = watchEvidence(book)!;
   const waitMs = opts?.waitMs ?? 0;
-  const sleep = opts?.sleep ?? runtime.pause;
+  const interruptibleSleep = opts?.sleep ?? runtime.pause;
+  const pollSleep = opts?.pollSleep ?? runtime.pause;
   const tryCancel = async (orderId: string) => {
     if (!orderId || !runtime.cancelMaker || book.evidence.pendingId !== orderId || book.evidence.pendingIdentityConflict) {
       return 'skip' as const;
@@ -211,13 +213,16 @@ async function resolvePendingOrder(
         }
         break;
       }
-      await sleep(lookupFailed ? 500 : (lastCancelAt > 0 ? 250 : 500));
+      const waitStepMs = lookupFailed ? 500 : (lastCancelAt > 0 ? 250 : 500);
+      // 仅在尚未进入撤单/停止且本轮查单正常时使用可打断睡眠以便即时唤醒首次撤单；
+      // 进入 stopNow 或 lookupFailed 后的轮询必须走真实定时等待，避免 0ms 空转刷查单（#88 P1-1）。
+      await (stopNow || lookupFailed ? pollSleep(waitStepMs) : interruptibleSleep(waitStepMs));
     }
     throw conflict('委托结果未确认，请按原编号核对，未重发');
   }
   let lastError: unknown;
   for (let i = 0; i < 3; i++) {
-    if (i) await sleep(i * 250);
+    if (i) await pollSleep(i * 250);
     let order: Order | null = null;
     try {
       order = await client.lookup(watch.intent, watch.orderId, watch);

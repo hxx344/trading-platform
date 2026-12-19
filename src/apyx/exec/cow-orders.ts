@@ -1579,11 +1579,13 @@ export async function cancelAllActiveBuyOrders(eng: ExecEngineHost,
   }
   // 冷启动后的会话模式可能与历史挂单不同。观察单只在本地撤，当前金库的实盘单保留链上硬撤语义。
   const observedKyber = activeKyber.filter(o => o.mode === 'observe');
+  const keepCancelingOnFailure = Boolean(options.urgentGas || eng.status === 'halted' || eng.haltReason !== null);
   for (const [mode, orders] of [['observe', observedKyber], ['live', pauseInFlight ? [] : liveVaultKyber]] as const) {
     if (orders.length === 0) continue;
     await eng.kyberChannel.cancelOrderBatch({ ...eng.kyberHost(), getMode: () => mode }, orders, reason, signal, {
       urgentGas: options.urgentGas,
       forceAdvanceNonce: Boolean(options.urgentGas),
+      keepCancelingOnFailure,
       allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
     });
   }
@@ -1657,14 +1659,26 @@ export function scheduleUidOnlyCowCancelWake(eng: ExecEngineHost, signal: AbortS
   signal.addEventListener('abort', clear, { once: true });
 }
 
+const kyberUidRetryState = new WeakMap<ExecEngineHost, { nextAt: number; pendingKey: string }>();
+
 export async function retryUidOnlyCowCancels(eng: ExecEngineHost, signal: AbortSignal, orderScope?: ApyxCowOrderRecord): Promise<void> {
   if (signal.aborted) return;
   if (eng.uidCancelDispatch) return eng.uidCancelDispatch;
   const scope = uidOnlyCowCancelScope(eng, orderScope);
-  if (!scope) { eng.scheduleUidOnlyCowCancelWake(signal); return; }
-  const orders = eng.store.claimUidOnlyCowCancelBatch({
-    ...scope, limit: scope.walletMode === 'vault' ? VAULT_MAX_INVALIDATE_BATCH : COW_MAX_BATCH_CANCEL, retryMs: COW_UID_CANCEL_RETRY_MS,
-  });
+  const vaultAddr = eng.vaultAddress();
+  const walletMode = eng.walletMode();
+  const canTryKyber = walletMode === 'vault'
+    && Boolean(vaultAddr)
+    && !eng.closed
+    && !eng.draining
+    && !eng.rotatingOperator
+    && (!orderScope || (orderScope.walletMode === 'vault' && (orderScope.vaultAddress?.toLowerCase() ?? null) === vaultAddr));
+  if (!scope && !canTryKyber) { eng.scheduleUidOnlyCowCancelWake(signal); return; }
+  const orders = scope
+    ? eng.store.claimUidOnlyCowCancelBatch({
+      ...scope, limit: scope.walletMode === 'vault' ? VAULT_MAX_INVALIDATE_BATCH : COW_MAX_BATCH_CANCEL, retryMs: COW_UID_CANCEL_RETRY_MS,
+    })
+    : [];
   try {
     if (orders.length > 0) {
       const dispatchSignal = anySignal([signal, eng.loopStopCtrl.signal]);
@@ -1672,40 +1686,72 @@ export async function retryUidOnlyCowCancels(eng: ExecEngineHost, signal: AbortS
         cancelScope: 'uids', urgentGas: true, allowAfterTipReceipt: true,
       });
       await eng.uidCancelDispatch;
-    } else if (scope.walletMode === 'vault' && scope.vaultAddress && eng.store.listPendingVaultTxs(scope.vaultAddress).length === 0) {
-      // P1-D14：同作用域停机若因先前高 Gas 或 CoW 撤单占 nonce 导致实盘 Kyber 撤单未发出，在 nonce 空闲时补派逐单硬撤
-      const nowSec = Math.floor(eng.now() / 1000);
-      const vaultLower = scope.vaultAddress.toLowerCase();
+    } else if (canTryKyber && vaultAddr) {
+      // P1-D14 + #90 P1-3（L222）：移除 listPendingVaultTxs.length === 0 硬拦截，交由 executeVaultOperatorTx(allowAfterTipReceipt: true)
+      // 在前序 Vault 交易获 >=2 链尖确认后直接放行 nonce N+1，并配短冷却防 0 确认期刷日志与告警。
+      const nowMs = eng.now();
+      const nowSec = Math.floor(nowMs / 1000);
+      const vaultLower = vaultAddr.toLowerCase();
+      const scopeAccountKey = orderScope ? (orderScope.binanceAccountKey ?? null) : undefined;
       const host = { ...eng.kyberHost(), getMode: () => 'live' as const };
       const allLiveVaultKyber = eng.store.listActiveKyberOrders('live')
         .filter(o => o.side === 'buy' && nowSec < o.expiredAt && isLiveKyberOrderInVault(o, vaultLower) && !eng.hasProvenKyberCancel(o));
       const pendingKyberCancels = allLiveVaultKyber.filter(o =>
         o.status === 'canceling'
         && o.cancelRequestedAt === null
-        && (scope.accountKey === undefined || (o.binanceAccountKey ?? null) === scope.accountKey)
+        && (scopeAccountKey === undefined || (o.binanceAccountKey ?? null) === scopeAccountKey)
         && !eng.kyberChannel.hasPendingCancel(host, o),
       );
       if (pendingKyberCancels.length > 0) {
-        const cancelHashes = new Set(pendingKyberCancels.map(o => o.orderHash.toLowerCase()));
-        const cancelAccounts = new Set(pendingKyberCancels.map(o => o.binanceAccountKey ?? null));
-        const hasOtherAccountKyber = allLiveVaultKyber.some(
-          o => !cancelHashes.has(o.orderHash.toLowerCase()) && !cancelAccounts.has(o.binanceAccountKey ?? null),
-        );
-        const dispatchSignal = anySignal([signal, eng.loopStopCtrl.signal]);
-        eng.uidCancelDispatch = eng.kyberChannel.cancelOrderBatch(
-          host,
-          pendingKyberCancels,
-          '终局到账与预对冲不同，补撤同作用域 Kyber 活买单',
-          dispatchSignal,
-          {
-            urgentGas: true,
-            forceAdvanceNonce: false,
-            allowAdvanceNonceFallback: !hasOtherAccountKyber,
-            keepCancelingOnFailure: true,
-            allowAfterTipReceipt: true,
-          },
-        );
-        await eng.uidCancelDispatch;
+        const pendingVaultTxs = eng.store.listPendingVaultTxs(vaultAddr);
+        const pendingKey = pendingVaultTxs.map(tx => tx.txHash.toLowerCase()).sort().join(',');
+        const retryState = kyberUidRetryState.get(eng);
+        const cooledDown = pendingVaultTxs.length === 0
+          || !retryState
+          || retryState.pendingKey !== pendingKey
+          || nowMs >= retryState.nextAt
+          || nowMs < retryState.nextAt - COW_UID_CANCEL_RETRY_MS * 2;
+        if (cooledDown) {
+          const cancelHashes = new Set(pendingKyberCancels.map(o => o.orderHash.toLowerCase()));
+          const cancelAccounts = new Set(pendingKyberCancels.map(o => o.binanceAccountKey ?? null));
+          const hasOtherAccountKyber = allLiveVaultKyber.some(
+            o => !cancelHashes.has(o.orderHash.toLowerCase()) && !cancelAccounts.has(o.binanceAccountKey ?? null),
+          );
+          const dispatchSignal = anySignal([signal, eng.loopStopCtrl.signal]);
+          eng.uidCancelDispatch = eng.kyberChannel.cancelOrderBatch(
+            host,
+            pendingKyberCancels,
+            '终局到账与预对冲不同，补撤同作用域 Kyber 活买单',
+            dispatchSignal,
+            {
+              urgentGas: true,
+              forceAdvanceNonce: false,
+              allowAdvanceNonceFallback: !hasOtherAccountKyber,
+              keepCancelingOnFailure: true,
+              allowAfterTipReceipt: true,
+            },
+          );
+          await eng.uidCancelDispatch;
+          const remaining = pendingKyberCancels.filter(o => {
+            const latest = eng.store.getKyberOrder(o.orderHash);
+            return latest && latest.status === 'canceling' && latest.cancelRequestedAt === null
+              && !eng.kyberChannel.hasPendingCancel(host, latest) && !eng.hasProvenKyberCancel(latest);
+          });
+          const afterPending = eng.store.listPendingVaultTxs(vaultAddr);
+          if (remaining.length > 0 && afterPending.length > 0) {
+            const afterMs = eng.now();
+            const minExpireMs = remaining.reduce((min, o) => Math.min(min, o.expiredAt * 1000), Infinity);
+            const cooldownMs = Math.max(1_000, Math.min(COW_UID_CANCEL_RETRY_MS, Math.floor((minExpireMs - afterMs) / 2)));
+            kyberUidRetryState.set(eng, {
+              nextAt: afterMs + cooldownMs,
+              pendingKey: afterPending.map(tx => tx.txHash.toLowerCase()).sort().join(','),
+            });
+          } else {
+            kyberUidRetryState.delete(eng);
+          }
+        }
+      } else {
+        kyberUidRetryState.delete(eng);
       }
     }
   } finally {
@@ -1981,11 +2027,16 @@ export async function cancelOrderBatch(eng: ExecEngineHost,
       || res.errorCode === 'gas_too_high'
       || (res.errorCode === 'low_eth_gas' && toCancelNow.length >= 2 && ethWeiNow >= VAULT_DRAIN_MIN_ETH_WEI)
     );
-    // P0-4（L222）：若因同 nonce 在途逐单撤单不相交被拒（vault_tx_pending），在允许范围内按并集覆盖或升级 bump_epoch
+    // P0-4（L222）+ #90 P2-1：若因同 nonce 在途逐单撤单不相交被拒（vault_tx_pending），仅聚合当前 operator 最高 nonce 的同类在途撤单
     if (!res.tx && res.errorCode === 'vault_tx_pending' && options.urgentGas && !uidOnly) {
+      const opAddr = eng.operatorAddress()?.toLowerCase() ?? null;
+      const pendingForOp = opAddr
+        ? eng.store.listPendingVaultTxs(tradeAddr).filter(tx => lower(tx.operatorAddress) === opAddr)
+        : [];
+      const maxPendingNonce = pendingForOp.reduce((max, tx) => Math.max(max, tx.nonce), -1);
       const pendingInvalidateUids = new Set<string>();
-      for (const tx of eng.store.listPendingVaultTxs(tradeAddr)) {
-        if (tx.kind === 'invalidate_orders') {
+      for (const tx of pendingForOp) {
+        if (tx.kind === 'invalidate_orders' && tx.nonce === maxPendingNonce) {
           for (const u of tx.orderUids) pendingInvalidateUids.add(u.toLowerCase());
         }
       }

@@ -1732,6 +1732,7 @@ test('锚价急跌 >=150 bps 触发链上硬撤单（>8 笔切换 O(1) advance_k
     const txActions: VaultOperatorTxAction[] = [];
     let currentVault = makeVaultState(2); // 先测试 v2 金库向后兼容
 
+    const currentWallet = makeWalletState();
     const host: KyberEngineHost = {
       store,
       hedger,
@@ -1745,7 +1746,7 @@ test('锚价急跌 >=150 bps 触发链上硬撤单（>8 笔切换 O(1) advance_k
       getOperatorPrivateKey: () => OP_PK,
       getVaultDomain: () => ({ domainName: 'VaultCore', domainVersion: '1' }),
       getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
-      getOnchainWallet: () => makeWalletState(),
+      getOnchainWallet: () => currentWallet,
       getOnchainVault: () => currentVault,
       createRpc: () => null,
       executeVaultOperatorTx: async (action) => {
@@ -2845,15 +2846,22 @@ test('全链路审计回归（P0-3 / P0-4 / P0-5 / P1-D17~D21 / P2-43~45）：Ky
     let gateOk = true;
     let marginOk = true;
 
+    let currentWallet = makeWalletState();
+    let currentVault = makeVaultState(3, '0');
     const host: KyberEngineHost = {
       store, hedger, kyber: fakeKyber.client, now: () => nowRef.ms, provisionalConfirmations: 2, log: () => {},
       getMode: () => 'live', getVaultAddress: () => VAULT_ADDR, getOperatorAddress: () => OP_ADDR,
       getOperatorPrivateKey: () => OP_PK, getVaultDomain: () => ({ domainName: 'VaultCore', domainVersion: '1' }),
       getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
-      getOnchainWallet: () => makeWalletState(), getOnchainVault: () => makeVaultState(3, '0'),
+      getOnchainWallet: () => currentWallet, getOnchainVault: () => currentVault,
       createRpc: () => null, executeVaultOperatorTx: async () => ({ tx: null, broadcastOutcome: 'sent' }),
       triggerHalt: async () => {}, getCowActiveBuyUsdc: () => 0, isQuoteContextValid: () => true,
-      refreshWalletOnchainState: async () => { refreshCalls++; return { onchain: makeWalletState(), vault: makeVaultState(3, '0') }; },
+      refreshWalletOnchainState: async () => {
+        refreshCalls++;
+        currentWallet = makeWalletState();
+        currentVault = makeVaultState(3, '0');
+        return { onchain: currentWallet, vault: currentVault };
+      },
       getVaultSigningError: () => vaultErr,
       getBuyGasBlocker: () => gasErr,
       getBlockReason: () => blockReason,
@@ -3184,4 +3192,299 @@ test('全链路审计回归（P1-D22 client）：createKyberClient listAccountOr
     () => clientCorrupt.listAccountOrders(VAULT_ADDR, { page: 1, pageSize: 10 }),
     (err: unknown) => err instanceof KyberApiError && err.kind === 'uncertain',
   );
+});
+
+test('R3 #90 P0-1 & P2-1(Kyber): 超 8 单溢出与缺 orderJson 孤儿单保持 cancelRequestedAt=null；RBF 仅聚合当前 operator 最高 nonce', async t => {
+  const store = new ApyxExecStore(':memory:');
+  t.after(() => store.close());
+  const nowRef = { ms: 1_800_000_000_000 };
+  const mkOrd = (salt: bigint): KyberDsloOrder => {
+    const g = encodeKyberLinearGetters(500_000_000n, 550n * 10n ** 18n);
+    return {
+      salt, makerAsset: APYX_CONTRACTS.usdc.toLowerCase(), takerAsset: APYX_CONTRACTS.apxUsd.toLowerCase(),
+      maker: VAULT_ADDR, receiver: VAULT_ADDR, allowedSender: ZERO_ADDRESS,
+      makingAmount: 500_000_000n, takingAmount: 550n * 10n ** 18n,
+      feeConfig: packKyberFeeConfig(KYBER_DSLO_CONTRACTS.feeRecipient, 0, false),
+      makerAssetData: '0x', takerAssetData: '0x', getMakerAmount: g.getMakerAmount, getTakerAmount: g.getTakerAmount,
+      predicate: encodeKyberStandardPredicate(VAULT_ADDR, 0n, Math.floor(nowRef.ms / 1000) + 300), interaction: '0x',
+    };
+  };
+  const insertValid = (salt: bigint, status: 'open' | 'canceling' = 'open', cancelRequestedAt: number | null = null) => {
+    const ord = mkOrd(salt);
+    const hash = computeKyberOrderDigest(ord);
+    store.insertKyberOrder({
+      orderHash: hash, mode: 'live', walletMode: 'vault', vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+      binanceAccountKey: hedgeAccountKey(BINANCE_BINDING), baseAsset: 'apxUSD', side: 'buy', tierIndex: 0, positionId: null,
+      owner: VAULT_ADDR, makerAsset: APYX_CONTRACTS.usdc, takerAsset: APYX_CONTRACTS.apxUsd,
+      makingAmountRaw: '500000000', takingAmountRaw: String(550n * 10n ** 18n),
+      filledMakingRaw: '0', filledTakingRaw: '0', accountedTakingRaw: '0', feeBps: 0, feeConfig: ord.feeConfig.toString(),
+      salt: salt.toString(), predicateHex: ord.predicate, orderJson: serializeKyberOrder(ord),
+      limitPriceUsd: 0.9, anchorCrAtCreate: 1, entryVaultRate: null, discountPct: 10,
+      expiredAt: Math.floor(nowRef.ms / 1000) + 300, protocolNonce: '0', status,
+      createdAt: nowRef.ms, updatedAt: nowRef.ms, cancelRequestedAt, error: null,
+    });
+    return { hash, ord };
+  };
+
+  // 1) P0-1: 10 笔有效买单 + 1 笔缺 orderJson 孤儿单，在 allowAdvanceNonceFallback=false 下仅前 8 笔入链上交易
+  const valid10 = Array.from({ length: 10 }, (_, i) => insertValid(BigInt(9100 + i)));
+  const orphanHash = blockHashFor(99_101);
+  store.insertKyberOrder({
+    orderHash: orphanHash, mode: 'live', walletMode: 'vault', vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+    binanceAccountKey: hedgeAccountKey(BINANCE_BINDING), baseAsset: 'apxUSD', side: 'buy', tierIndex: 0, positionId: null,
+    owner: VAULT_ADDR, makerAsset: APYX_CONTRACTS.usdc, takerAsset: APYX_CONTRACTS.apxUsd,
+    makingAmountRaw: '500000000', takingAmountRaw: String(550n * 10n ** 18n),
+    filledMakingRaw: '0', filledTakingRaw: '0', accountedTakingRaw: '0', feeBps: 0, feeConfig: '0',
+    salt: '9999', predicateHex: '0x', orderJson: '{}',
+    limitPriceUsd: 0.9, anchorCrAtCreate: 1, entryVaultRate: null, discountPct: 10,
+    expiredAt: Math.floor(nowRef.ms / 1000) + 300, protocolNonce: '0', status: 'open',
+    createdAt: nowRef.ms, updatedAt: nowRef.ms, cancelRequestedAt: null, error: null,
+  });
+
+  const sentBatches: string[][] = [];
+  const binance = makeFakeBinance();
+  const hedger = new ApyxStrcHedger({ store, binance: binance.connector, binanceBinding: BINANCE_BINDING, now: () => nowRef.ms, sleep: async () => {}, log: () => {} });
+  const walletState = makeWalletState();
+  const vaultState = makeVaultState(3, '0');
+  const host: KyberEngineHost = {
+    store, hedger, kyber: makeFakeKyberClient(0n).client, now: () => nowRef.ms, provisionalConfirmations: 2, log: () => {},
+    getMode: () => 'live', getVaultAddress: () => VAULT_ADDR, getOperatorAddress: () => OP_ADDR,
+    getOperatorPrivateKey: () => OP_PK, getVaultDomain: () => ({ domainName: 'VaultCore', domainVersion: '1' }),
+    getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
+    getOnchainWallet: () => walletState, getOnchainVault: () => vaultState,
+    createRpc: () => null, triggerHalt: async () => {}, getCowActiveBuyUsdc: () => 0, isQuoteContextValid: () => true,
+    executeVaultOperatorTx: async action => {
+      if (action.kind === 'cancel_kyber_orders') {
+        const hs = action.orders.map(o => computeKyberOrderDigest(o).toLowerCase());
+        sentBatches.push(hs);
+        return {
+          tx: {
+            txHash: '0x' + 'd1'.repeat(32), vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+            kind: 'cancel_kyber_orders', orderUids: hs, nonce: 10, gasLimit: '200000',
+            maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '400000000000000',
+            status: 'sent', blockNumber: null, blockHash: null, createdAt: nowRef.ms, updatedAt: nowRef.ms, error: null,
+          },
+          broadcastOutcome: 'sent',
+        };
+      }
+      throw new Error(`allowAdvanceNonceFallback=false 不得升级为 ${action.kind}`);
+    },
+  };
+
+  const channel = new ApyxKyberChannel();
+  const targetList = [
+    ...valid10.map(v => store.getKyberOrder(v.hash)!),
+    store.getKyberOrder(orphanHash)!,
+  ];
+  await channel.cancelOrderBatch(host, targetList, '多账户隔离分批硬撤', new AbortController().signal, {
+    urgentGas: true,
+    forceAdvanceNonce: false,
+    allowAdvanceNonceFallback: false,
+    keepCancelingOnFailure: true,
+  });
+
+  assert.equal(sentBatches.length, 1);
+  assert.equal(sentBatches[0]!.length, 8, '首批应精确发送 8 单');
+  const sentSet = new Set(sentBatches[0]!);
+  for (let i = 0; i < 8; i++) {
+    const rec = store.getKyberOrder(valid10[i]!.hash)!;
+    assert.ok(sentSet.has(rec.orderHash.toLowerCase()));
+    assert.equal(rec.status, 'canceling');
+    assert.notEqual(rec.cancelRequestedAt, null, `已送入链上的第 ${i + 1} 单须写 cancelRequestedAt`);
+  }
+  for (let i = 8; i < 10; i++) {
+    const rec = store.getKyberOrder(valid10[i]!.hash)!;
+    assert.equal(rec.status, 'canceling');
+    assert.equal(rec.cancelRequestedAt, null, `超 8 单溢出的第 ${i + 1} 单未入交易，必须保持 cancelRequestedAt=null 待续批补撤`);
+  }
+  const orphanRec = store.getKyberOrder(orphanHash)!;
+  assert.equal(orphanRec.status, 'canceling');
+  assert.equal(orphanRec.cancelRequestedAt, null, '缺失 orderJson 的孤儿单未入交易，必须保持 cancelRequestedAt=null');
+
+  // 2) P2-1(Kyber): RBF 并集仅聚合当前 operator 最高 nonce 的在途 cancel_kyber_orders，忽略低 nonce 与旧 operator
+  const oldNonceItem = insertValid(9201n, 'canceling', nowRef.ms);
+  const oldOpItem = insertValid(9202n, 'canceling', nowRef.ms);
+  const curMaxNonceItem = insertValid(9203n, 'canceling', nowRef.ms);
+  const newTarget = insertValid(9204n, 'open', null);
+  const OLD_OP = '0x9999999999999999999999999999999999999999';
+  store.insertVaultTx({
+    txHash: '0x' + 'a1'.repeat(32), vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+    kind: 'cancel_kyber_orders', orderUids: [oldNonceItem.hash], nonce: 1, gasLimit: '100000',
+    maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '200000000000000',
+    status: 'sent', blockNumber: null, blockHash: null, createdAt: nowRef.ms, updatedAt: nowRef.ms, error: null,
+  });
+  store.insertVaultTx({
+    txHash: '0x' + 'a2'.repeat(32), vaultAddress: VAULT_ADDR, operatorAddress: OLD_OP,
+    kind: 'cancel_kyber_orders', orderUids: [oldOpItem.hash], nonce: 99, gasLimit: '100000',
+    maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '200000000000000',
+    status: 'sent', blockNumber: null, blockHash: null, createdAt: nowRef.ms, updatedAt: nowRef.ms, error: null,
+  });
+  store.insertVaultTx({
+    txHash: '0x' + 'a3'.repeat(32), vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+    kind: 'cancel_kyber_orders', orderUids: [curMaxNonceItem.hash], nonce: 2, gasLimit: '100000',
+    maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '200000000000000',
+    status: 'sent', blockNumber: null, blockHash: null, createdAt: nowRef.ms, updatedAt: nowRef.ms, error: null,
+  });
+  const rbfSent: string[][] = [];
+  host.executeVaultOperatorTx = async action => {
+    if (action.kind === 'cancel_kyber_orders') {
+      const hs = action.orders.map(o => computeKyberOrderDigest(o).toLowerCase()).sort();
+      rbfSent.push(hs);
+      if (rbfSent.length === 1) return { tx: null, errorCode: 'vault_tx_pending', error: '同 nonce 逐单撤单未覆盖原批' };
+      return {
+        tx: {
+          txHash: '0x' + 'a4'.repeat(32), vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+          kind: 'cancel_kyber_orders', orderUids: hs, nonce: 2, gasLimit: '120000',
+          maxFeePerGas: '3000000000', maxPriorityFeePerGas: '2000000000', worstFeeWei: '360000000000000',
+          status: 'sent', blockNumber: null, blockHash: null, createdAt: nowRef.ms, updatedAt: nowRef.ms, error: null,
+        },
+        broadcastOutcome: 'sent',
+      };
+    }
+    throw new Error(`不应升级 ${action.kind}`);
+  };
+  await channel.cancelOrderBatch(host, [store.getKyberOrder(newTarget.hash)!], 'RBF 精准聚合', new AbortController().signal, { urgentGas: true });
+  assert.equal(rbfSent.length, 2);
+  assert.deepEqual(
+    rbfSent[1],
+    [curMaxNonceItem.hash.toLowerCase(), newTarget.hash.toLowerCase()].sort(),
+    'RBF 并集只能聚合当前 operator 最高 nonce(2) 的在途撤单，绝不混入低 nonce(1) 或旧 operator(99)',
+  );
+});
+
+test('R3 #90 P2-2: 普通 attention 补扫不写 fullRescanProofKey，后续硬撤漏扫日志可补扫收敛而不误熔断', async t => {
+  const f = makeKyberRecoveryFixture(t);
+  const startBlock = f.chain.finalized - 40;
+  const ordHash = f.addOrder(9601, startBlock, 400_000_001n, {
+    makingAmountRaw: '500000000',
+    takingAmountRaw: String(500n * 10n ** 18n),
+    expiredAt: f.timestamp(f.chain.latest) + 600,
+  });
+  // 1) 先因 zeroRemainderGapKey 触发一次普通 attention:true 补扫（并非 remainingRaw===1n 缺撤单证据），在当前 finalized 完成补扫
+  const gapBlock = f.chain.finalized - 10;
+  f.store.setMeta(`kyber_zero_remainder_gap:${ordHash}`, `${gapBlock}:${blockHashFor(gapBlock)}`);
+  await f.poll(); // 入队普通 attention 补扫（forMissingCancel 未置位）
+  await f.poll(); // 推进并完成该补扫
+  assert.equal(
+    f.store.getMeta(`kyber_full_rescan_done:${ordHash.toLowerCase()}`),
+    null,
+    '普通 zeroRemainderGap/attention 补扫完成时绝不能写入 kyber_full_rescan_done 终局证明',
+  );
+  assert.equal(f.halts.length, 0);
+
+  // 2) 稍后该单在更高块被硬撤（remainingRaw 变为 1n，且假定主窗口扫描漏过了撤单块），到期后进入 Step 3 rem===1n 缺撤单证据分支：
+  //    因无旧块 fullRescanProofKey 污染，应发起新的 forMissingCancel 补扫找回 OrderCanceled 日志并干净归档 canceled（零误停机）
+  f.store.setMeta(`kyber_zero_remainder_gap:${ordHash}`, null);
+  const cancelBlock = f.chain.finalized + 5;
+  f.chain.finalized += 30;
+  f.chain.latest += 30;
+  // 把订单改为已到期，并设置 finalized 块 remainingRaw = 1n
+  f.store.db.prepare('UPDATE apyx_kyber_orders SET expired_at = ? WHERE order_hash = ?').run(
+    f.timestamp(f.chain.finalized) - 120,
+    ordHash,
+  );
+  f.remaining.set(ordHash, 1n);
+  // 让主扫描先跳过 cancelBlock（游标提前推进至 finalized），模拟正常硬撤日志漏扫，再把真实撤单日志放入历史块供补扫拾取
+  f.store.setMeta(KYBER_FILL_SCAN_CURSOR_KEY, JSON.stringify({
+    version: 2,
+    sinceSec: f.timestamp(startBlock) - 60,
+    finalized: f.chain.finalized,
+    observed: f.chain.latest,
+    expiryAfter: '',
+    attention: [],
+  }));
+  f.logs.push({
+    address: KYBER_DSLO_CONTRACTS.protocol,
+    topics: [KYBER_ORDER_CANCELED_TOPIC, abiCoder.encode(['address'], [VAULT_ADDR])],
+    data: abiCoder.encode(['bytes32', 'uint256'], [ordHash, 0n]),
+    blockNumber: cancelBlock,
+    blockHash: blockHashFor(cancelBlock),
+    transactionHash: blockHashFor(96_010),
+    logIndex: 0,
+  });
+  await f.poll(); // Step 3 观察到 rem=1n 无撤单证据 -> 未被旧证明误熔断，正常入队 forMissingCancel 补扫
+  assert.equal(f.halts.length, 0, '不得因先前普通补扫被直接误熔断');
+  for (let i = 0; i < 4; i++) await f.poll(); // 执行补扫并拾取 cancelBlock 日志后核清为 canceled
+  assert.equal(f.halts.length, 0, '补扫找回真实撤单日志后应零停机');
+  assert.equal(f.store.getKyberOrder(ordHash)?.status, 'canceled', '补扫找回撤单日志后应干净归档 canceled');
+});
+
+test('R3 #90 P2-3: syncBuyLadder 跨 checkMarginPreflight 与 requestSignMessage await 后复核金库/钱包引用与 getVaultSigningError', async t => {
+  const runCase = async (scenario: 'vault-paused-preflight' | 'signing-err-preflight' | 'vault-epoch-sign' | 'wallet-replaced-sign' | 'signing-err-sign') => {
+    const store = new ApyxExecStore(':memory:');
+    t.after(() => store.close());
+    const nowRef = { ms: 1_800_000_000_000 };
+    const fakeKyber = makeFakeKyberClient(0n);
+    const binance = makeFakeBinance();
+    const hedger = new ApyxStrcHedger({ store, binance: binance.connector, binanceBinding: BINANCE_BINDING, now: () => nowRef.ms, sleep: async () => {}, log: () => {} });
+    let currentWallet = makeWalletState();
+    let currentVault = makeVaultState(3, '0');
+    let signingErr: string | null = null;
+    let signMsgCalls = 0;
+
+    const origSignMsg = fakeKyber.client.requestSignMessage;
+    fakeKyber.client.requestSignMessage = async (req, sig) => {
+      signMsgCalls += 1;
+      const resp = await origSignMsg(req, sig);
+      if (scenario === 'vault-epoch-sign') {
+        currentVault = { ...currentVault, orderEpoch: '2', paused: true };
+      } else if (scenario === 'wallet-replaced-sign') {
+        currentWallet = { ...currentWallet, blockNumber: currentWallet.blockNumber + 1 };
+      } else if (scenario === 'signing-err-sign') {
+        signingErr = '区块时间戳已过期';
+      }
+      return resp;
+    };
+
+    const host: KyberEngineHost = {
+      store, hedger, kyber: fakeKyber.client, now: () => nowRef.ms, provisionalConfirmations: 2, log: () => {},
+      getMode: () => 'live', getVaultAddress: () => VAULT_ADDR, getOperatorAddress: () => OP_ADDR,
+      getOperatorPrivateKey: () => OP_PK, getVaultDomain: () => ({ domainName: 'VaultCore', domainVersion: '1' }),
+      getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
+      getOnchainWallet: () => currentWallet, getOnchainVault: () => currentVault,
+      createRpc: () => null, executeVaultOperatorTx: async () => ({ tx: null, broadcastOutcome: 'sent' }),
+      triggerHalt: async () => {}, getCowActiveBuyUsdc: () => 0, isQuoteContextValid: () => true,
+      refreshWalletOnchainState: async () => {
+        currentWallet = makeWalletState();
+        currentVault = makeVaultState(3, '0');
+        return { onchain: currentWallet, vault: currentVault };
+      },
+      getVaultSigningError: () => signingErr,
+      getLivePlacementGate: () => ({ ok: true, strcLivePrice: 100, snap: makeMockSnap(1.08) }),
+      checkMarginPreflight: async () => {
+        if (scenario === 'vault-paused-preflight') {
+          currentVault = { ...currentVault, paused: true };
+        } else if (scenario === 'signing-err-preflight') {
+          signingErr = '金库快照已陈旧';
+        }
+        return { ok: true, reason: null };
+      },
+    };
+    const cfg: ApyxExecConfig = {
+      ...DEFAULT_APYX_EXEC_CONFIG,
+      kyberEnabled: true,
+      kyberSharePct: 100,
+      maxTotalUsdc: 2000,
+      tiers: [{ discountPct: 6, amountUsdc: 500, enabled: true }],
+    };
+    const channel = new ApyxKyberChannel();
+    await channel.syncBuyLadder(host, {
+      anchor: { ok: true, anchorCr: 1.0, cappedCr: 1.0, liveEstimatedCr: 1.0, strcAdjusted: false, reason: null },
+      snap: makeMockSnap(1.08), strcLivePrice: 100, cfg, effectiveHedgeRatio: 0.75, strcRules: STRC_RULES,
+      signal: new AbortController().signal,
+    });
+    assert.equal(fakeKyber.posted.length, 0, `${scenario}: 异步窗口金库/钱包变化或签发门禁失效后绝不可签发并提交订单`);
+    assert.equal(store.listActiveKyberOrders('live').length, 0, `${scenario}: 绝不可落盘 prepared/open 订单`);
+    if (scenario === 'vault-paused-preflight' || scenario === 'signing-err-preflight') {
+      assert.equal(signMsgCalls, 0, `${scenario}: preflight 后即应中止，不继续请求 /sign-message`);
+    } else {
+      assert.equal(signMsgCalls, 1, `${scenario}: 应在 requestSignMessage 返回后、signVaultKyberOrder 前中止`);
+    }
+  };
+
+  await runCase('vault-paused-preflight');
+  await runCase('signing-err-preflight');
+  await runCase('vault-epoch-sign');
+  await runCase('wallet-replaced-sign');
+  await runCase('signing-err-sign');
 });

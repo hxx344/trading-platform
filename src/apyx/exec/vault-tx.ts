@@ -1303,18 +1303,30 @@ export async function reconcilePendingVaultTxs(eng: ExecEngineHost, signal: Abor
           }
         }
       } else {
-        // reverted：解除已送达锁以便下拍重试或人工介入（含 emergency_pause 双通道恢复）
+        // reverted：解除已送达锁以便下拍重试或人工介入（含 emergency_pause 双通道恢复）；
+        // #90 P1-2：停机态下保持 status='canceling' 仅清 cancelRequestedAt=null，避免脱离自动补撤与冷启动阻断。
         const resetUids = new Set(uids);
+        const keepKyberCanceling = eng.status === 'halted' || eng.haltReason !== null;
         if (tx.kind === 'cancel_kyber_orders' || tx.kind === 'advance_kyber_nonce' || tx.kind === 'emergency_pause') {
           for (const kOrder of eng.store.listActiveKyberOrders('live')) {
             if (kOrder.status === 'canceling' && isLiveKyberOrderInVault(kOrder, lower(tx.vaultAddress)) && kOrder.createdAt <= tx.createdAt) {
               if (tx.kind !== 'cancel_kyber_orders' || resetUids.has(kOrder.orderHash.toLowerCase())) {
                 if (hasPendingVaultKyberCancelFor(eng.store, kOrder) || eng.hasProvenKyberCancel(kOrder)) continue;
-                eng.store.rollbackKyberCancelingOrder({
-                  orderHash: kOrder.orderHash,
-                  updatedAt: nowMs,
-                  error: `Vault 链上 Kyber 撤单交易（${tx.kind}）回滚，已回退原状态待重发`,
-                });
+                if (keepKyberCanceling) {
+                  eng.store.updateKyberOrder({
+                    orderHash: kOrder.orderHash,
+                    status: 'canceling',
+                    cancelRequestedAt: null,
+                    updatedAt: nowMs,
+                    error: `Vault 链上 Kyber 撤单交易（${tx.kind}）回滚，停机态保持 canceling 待重发`,
+                  });
+                } else {
+                  eng.store.rollbackKyberCancelingOrder({
+                    orderHash: kOrder.orderHash,
+                    updatedAt: nowMs,
+                    error: `Vault 链上 Kyber 撤单交易（${tx.kind}）回滚，已回退原状态待重发`,
+                  });
+                }
               }
             }
           }
@@ -1413,6 +1425,7 @@ export async function reconcilePendingVaultTxs(eng: ExecEngineHost, signal: Abor
           }
         }
         if (ownConfirmed.kind !== 'advance_kyber_nonce' && ownConfirmed.kind !== 'emergency_pause') {
+          const keepKyberCanceling = eng.status === 'halted' || eng.haltReason !== null;
           for (const ko of eng.store.listActiveKyberOrders('live')) {
             if (ko.status === 'canceling' && isLiveKyberOrderInVault(ko, lower(tx.vaultAddress)) && ko.createdAt <= tx.createdAt) {
               const hashLower = ko.orderHash.toLowerCase();
@@ -1422,11 +1435,21 @@ export async function reconcilePendingVaultTxs(eng: ExecEngineHost, signal: Abor
                 && !hasPendingVaultKyberCancelFor(eng.store, ko)
                 && !eng.hasProvenKyberCancel(ko)
               ) {
-                eng.store.rollbackKyberCancelingOrder({
-                  orderHash: ko.orderHash,
-                  updatedAt: nowMs,
-                  error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）已被同 nonce 伴生交易替换且未覆盖本单，已回退原状态待重发`,
-                });
+                if (keepKyberCanceling) {
+                  eng.store.updateKyberOrder({
+                    orderHash: ko.orderHash,
+                    status: 'canceling',
+                    cancelRequestedAt: null,
+                    updatedAt: nowMs,
+                    error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）已被同 nonce 伴生交易替换且未覆盖本单，停机态保持 canceling 待重发`,
+                  });
+                } else {
+                  eng.store.rollbackKyberCancelingOrder({
+                    orderHash: ko.orderHash,
+                    updatedAt: nowMs,
+                    error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）已被同 nonce 伴生交易替换且未覆盖本单，已回退原状态待重发`,
+                  });
+                }
               }
             }
           }
@@ -1450,6 +1473,7 @@ export async function reconcilePendingVaultTxs(eng: ExecEngineHost, signal: Abor
           }
         }
       }
+      const keepKyberCanceling = eng.status === 'halted' || eng.haltReason !== null;
       for (const ko of eng.store.listActiveKyberOrders('live')) {
         if (ko.status === 'canceling' && isLiveKyberOrderInVault(ko, lower(tx.vaultAddress)) && ko.createdAt <= tx.createdAt) {
           if (
@@ -1457,11 +1481,21 @@ export async function reconcilePendingVaultTxs(eng: ExecEngineHost, signal: Abor
             && !hasPendingVaultKyberCancelFor(eng.store, ko)
             && !eng.hasProvenKyberCancel(ko)
           ) {
-            eng.store.rollbackKyberCancelingOrder({
-              orderHash: ko.orderHash,
-              updatedAt: nowMs,
-              error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）被替换，已回退原状态待重发`,
-            });
+            if (keepKyberCanceling) {
+              eng.store.updateKyberOrder({
+                orderHash: ko.orderHash,
+                status: 'canceling',
+                cancelRequestedAt: null,
+                updatedAt: nowMs,
+                error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）被替换，停机态保持 canceling 待重发`,
+              });
+            } else {
+              eng.store.rollbackKyberCancelingOrder({
+                orderHash: ko.orderHash,
+                updatedAt: nowMs,
+                error: `Vault 链上 Kyber 硬撤交易（${tx.kind}）被替换，已回退原状态待重发`,
+              });
+            }
           }
         }
       }

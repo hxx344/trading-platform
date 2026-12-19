@@ -355,11 +355,11 @@ export function accountPosFor(account: Account, symbol: string): string {
 
 export function accountLevFor(account: Account, symbol: string): string | undefined {
   if (account.leverageBySymbol && symbol in account.leverageBySymbol) {
-    return account.leverageBySymbol[symbol];
+    return account.leverageBySymbol[symbol] || undefined;
   }
   const info = parseSymbolInfo(symbol);
   if (info && isLegacyVenue(info.venue) && info.symbol === legacyKoruSymbol(info.venue)) {
-    return account.leverage[info.venue];
+    return account.leverage[info.venue] || undefined;
   }
   return undefined;
 }

@@ -102,6 +102,7 @@ export interface AnalyzeOptions {
   ordersTruncated?: boolean;
   tradesTruncated?: boolean;
   truncatedTailByVenue?: Partial<Record<Venue, number>>;
+  truncatedTailBySymbol?: Readonly<Record<string, number>>;
   openOrders?: readonly Order[];
 }
 
@@ -960,11 +961,16 @@ export function analyzeCrossExHistory(
       || (!f.orderId && Boolean(f.text) && openOrdersByVenueSideText.has(`${f.venue}:${f.side}:${f.text}`))
       || (!f.orderId && !f.text && openFilledVenueSides.has(`${f.venue}:${f.side}`)),
     );
+    const symbolTruncatedTail = firstSym !== undefined ? opts.truncatedTailBySymbol?.[firstSym] : undefined;
     const venueTruncatedTail = opts.truncatedTailByVenue?.[first.venue];
+    const hasScopedTruncatedTail = Boolean(opts.truncatedTailBySymbol || opts.truncatedTailByVenue);
+    const effectiveTruncatedTail = opts.truncatedTailBySymbol && firstSym !== undefined
+      ? symbolTruncatedTail
+      : venueTruncatedTail;
     const truncatedBoundary = Boolean(
       !fromOpenOrder && (
-        opts.truncatedTailByVenue
-          ? venueTruncatedTail !== undefined && summed.earliestAt <= venueTruncatedTail + TRUNCATED_TAIL_GUARD_MS
+        hasScopedTruncatedTail
+          ? effectiveTruncatedTail !== undefined && summed.earliestAt <= effectiveTruncatedTail + TRUNCATED_TAIL_GUARD_MS
           : tradesTruncated && minKoruTradeAt !== null && summed.earliestAt <= minKoruTradeAt + TRUNCATED_TAIL_GUARD_MS
       ),
     );

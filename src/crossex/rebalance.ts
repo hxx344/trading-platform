@@ -582,7 +582,17 @@ export async function verifyMissingRebalance({ book, now, client, pause }: Runti
     if (now() < after || now() - sentAt > 86_400_000) throw conflict('已超出委托查无核实窗口');
     try { await api.proveMissing(intent, sentAt, watch); }
     catch (error) {
-      if (error instanceof OrderEvidence && !error.unrelated) watch.record([{}]);
+      if (error instanceof OrderEvidence && !error.unrelated) {
+        watch.record([{}]);
+        book.update(s => {
+          const cur = s.rebalance?.pending;
+          if (cur && cur.intent.text === intent.text) {
+            cur.evidenceSeen = true;
+            if (!cur.orderId) cur.conflict = true;
+            if (cur.conflict) cur.updatedAt = now();
+          }
+        });
+      }
       throw conflict('无法完整证明原委托未创建，请保留原号并继续核对');
     }
     const account = await api.account(watch);
@@ -753,6 +763,7 @@ export async function resolvePendingRebalance(runtime: Runtime): Promise<string>
           if (s.rebalance?.pending) {
             s.rebalance.pending.conflict = true;
             s.rebalance.pending.evidenceSeen = true;
+            s.rebalance.pending.updatedAt = now();
           }
         });
       }
@@ -1022,6 +1033,7 @@ export async function executeRebalance(
           if (s.rebalance?.pending) {
             s.rebalance.pending.conflict = true;
             s.rebalance.pending.evidenceSeen = true;
+            s.rebalance.pending.updatedAt = now();
           }
         });
       }

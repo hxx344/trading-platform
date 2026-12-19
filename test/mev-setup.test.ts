@@ -815,3 +815,25 @@ test('P2-19：mev-worker-deploy.json 严格结构校验、原子写落盘且启�
   assert.equal(recovered.setup.error, null);
   mev2.shutdown();
 });
+
+test('R3 #90 P1-4: install-mev-worker.sh 首次安装回滚先 disable --now 再删 unit 与 daemon-reload，restore_atomic 保留 rm 退出码', () => {
+  const scriptPath = join(process.cwd(), 'deploy', 'install-mev-worker.sh');
+  const script = readFileSync(scriptPath, 'utf8').replace(/\r\n/g, '\n');
+
+  // 1) restore_atomic 必须透传 rm 真实退出码，不得以 return 0 掩盖删除失败
+  assert.match(script, /if \[\[ ! -f "\$src" \]\]; then rm -f -- "\$dst"; return \$\?; fi/);
+  assert.doesNotMatch(script, /if \[\[ ! -f "\$src" \]\]; then rm -f -- "\$dst"; return 0; fi/);
+
+  // 2) rollback_worker 首次安装回滚（!was_active 且无 backup_dir/unit.service）：
+  //    先于 restore_atomic "$backup_dir/unit.service" "$UNIT_FILE" 执行 systemctl disable --now "$SERVICE"，
+  //    且删 unit 并 daemon-reload 后仅在存在备份 unit 时才再次执行 disable --now。
+  const fnMatch = script.match(/rollback_worker\(\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(fnMatch, '未找到 rollback_worker() 函数定义');
+  const body = fnMatch[0];
+  const preDisableIdx = body.indexOf('steady systemctl disable --now "$SERVICE"');
+  const restoreUnitIdx = body.indexOf('restore_atomic "$backup_dir/unit.service" "$UNIT_FILE"');
+  const daemonReloadIdx = body.indexOf('steady systemctl daemon-reload');
+  assert.ok(preDisableIdx > 0 && restoreUnitIdx > preDisableIdx, '首次安装回滚必须在删除 $UNIT_FILE 前执行 systemctl disable --now');
+  assert.ok(daemonReloadIdx > restoreUnitIdx, 'daemon-reload 必须在恢复/删除 $UNIT_FILE 之后执行');
+  assert.match(body, /elif \[\[ -f "\$backup_dir\/unit\.service" \]\]; then\s+steady systemctl disable --now "\$SERVICE"/);
+});

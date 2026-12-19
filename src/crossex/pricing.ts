@@ -120,19 +120,19 @@ export function compareDepth(
     };
   }
   const ordinary = depth(gate, qty), reference = depth(rpi, rpiQty), short = depth(hedge, hedgeQty);
-  function pair(book: Book | null, long: ReturnType<typeof depth>) {
+  function pair(book: Book | null, long: ReturnType<typeof depth>, longQty: Decimal) {
     const skew = !!book && !!hedge && Math.abs(book.at - hedge.at) > 2000;
-    if (!long || !short || skew) return { skew, open: null, close: null };
+    if (!long || !short || skew || !longQty.eq(qty) || !hedgeQty.eq(qty)) return { skew, open: null, close: null };
     return {
       skew, open: trade(long.buy, short.sell, true, qty, feeBps),
       close: trade(long.sell, short.buy, false, qty, feeBps),
     };
   }
-  const regular = pair(gate, ordinary);
+  const regular = pair(gate, ordinary, qty);
   const { open, close } = regular;
   const fee = open && close ? new D(open.fee).plus(close.fee) : null;
   return {
-    ordinary, reference, short, regular, inclusive: pair(rpi, reference),
+    ordinary, reference, short, regular, inclusive: pair(rpi, reference, rpiQty),
     fee: fee?.toFixed(), pnl: fee && open && close ? new D(open.gross).plus(close.gross).minus(fee).toFixed() : null,
   };
 }

@@ -820,60 +820,114 @@ test('通用双腿盘口与杠杆回归：pricing.nextB、Gate 对冲腿订阅 R
   // 1000 * 6.5 * 3 / 130 = 150
   assert.equal(pricing.nextB, '150');
 
-  // 2. createBookStream 在 Gate 位于 legB 时也订阅 futures.rpi_order_book
+  // 2. createBookStream 在 Gate 位于 legB 时也订阅 futures.rpi_order_book，且 RPI 撤盘与普通盘隔离
   const sent: Array<{ url: string; msg: string }> = [];
+  const sockets: Array<{ url: string; channel?: string; onopen: null | (() => void); onmessage: null | ((e: { data: string }) => void) }> = [];
   const fakeSocket = (url: string) => {
     const ws = {
+      url,
+      channel: undefined as string | undefined,
       onopen: null as null | (() => void),
       onclose: null as null | (() => void),
       onerror: null as null | (() => void),
       onmessage: null as null | ((e: { data: string }) => void),
-      send(msg: string) { sent.push({ url, msg }); },
+      send(msg: string) {
+        sent.push({ url, msg });
+        try { ws.channel = (JSON.parse(msg) as { channel?: string }).channel; } catch {}
+      },
       close() {},
     };
+    sockets.push(ws);
     queueMicrotask(() => ws.onopen?.());
     return ws as unknown as WebSocket;
   };
-  const bs = createBookStream(fakeSocket, async () => Response.json({ quanto_multiplier: '0.01', enable_decimal: false }));
+  const bs = createBookStream(fakeSocket, async () => Response.json({
+    name: 'EWY_USDT', type: 'direct', status: 'trading', in_delisting: false,
+    quanto_multiplier: '0.01', enable_decimal: false,
+  }));
   t.after(() => bs.stop());
+  const frames: Array<Record<string, unknown>> = [];
   const ac = new AbortController();
   bs.start('BINANCE', {
     closed: false, signal: ac.signal, needsDrain: false, pendingBytes: 0,
-    write() {}, end() {}, destroy() {},
+    write(chunk: string) {
+      if (chunk.startsWith('data: ')) frames.push(JSON.parse(chunk.slice(6)) as Record<string, unknown>);
+    },
+    end() {}, destroy() {},
   } as unknown as Parameters<typeof bs.start>[1], {
     legASymbol: 'BINANCE_FUTURE_KORU_USDT',
     legBSymbol: 'GATE_FUTURE_EWY_USDT',
   });
-  await new Promise(r => setTimeout(r, 20));
-  ac.abort();
-  bs.stop();
+  await new Promise(r => setTimeout(r, 30));
   assert.ok(sent.some(x => x.msg.includes('futures.order_book') && x.msg.includes('EWY_USDT')));
   assert.ok(sent.some(x => x.msg.includes('futures.rpi_order_book') && x.msg.includes('EWY_USDT')));
+  // 推送 Gate legB 普通盘有效帧 + Gate legB RPI 撤盘空帧，核验 withdrawn.rpi 独立记录且不污染 hedge
+  const liveTs = Date.now();
+  const gateOrdSocket = sockets.find(s => s.channel === 'futures.order_book');
+  const gateRpiSocket = sockets.find(s => s.channel === 'futures.rpi_order_book');
+  assert.ok(gateOrdSocket && gateRpiSocket);
+  gateOrdSocket.onmessage?.({
+    data: JSON.stringify({
+      channel: 'futures.order_book', event: 'all',
+      result: { t: liveTs, id: 101, contract: 'EWY_USDT', l: '100', bids: [{ p: '129.9', s: 100 }], asks: [{ p: '130', s: 100 }] },
+    }),
+  });
+  gateRpiSocket.onmessage?.({
+    data: JSON.stringify({
+      channel: 'futures.rpi_order_book', event: 'all',
+      result: { t: liveTs, id: 102, contract: 'EWY_USDT', l: '100', bids: [], asks: [] },
+    }),
+  });
+  await new Promise(r => setTimeout(r, 240));
+  ac.abort();
+  bs.stop();
+  const lastFrame = frames.at(-1) as { hedge: { bids: unknown[] } | null; rpi: { bids: unknown[] } | null; withdrawn: { gate: number; rpi: number; hedge: number } } | undefined;
+  assert.ok(lastFrame?.hedge?.bids.length);
+  assert.equal(lastFrame?.rpi?.bids.length, 0);
+  assert.equal(lastFrame?.withdrawn.rpi, liveTs);
+  assert.equal(lastFrame?.withdrawn.hedge, 0);
 
-  // 3. service.state(..., { pair }) 未持久化 activePair 时也向 trackedSymbols 传入 viewPair 合约，读出 Gate EWY 杠杆
+  // 3. service.state(..., { pair }) / leverage / rebalancePreview / rebalance 均向 trackedSymbols 传入目标合约，且保留 pending leverage 合约
   const dir = mkdtempSync(join(tmpdir(), 'cx-tracked-view-'));
   const seenTracked: string[][] = [];
+  let setLevCalled = 0;
+  let placeCalled = 0;
+  const liveMkt = () => {
+    const tNow = Date.now();
+    return {
+      gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '6.5', tNow),
+      short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '130', tNow),
+    };
+  };
   const svc = openCrossEx({
     dir,
     assertWriter() {},
     holdLocks: async () => ({ release() {} }),
     market: {
-      async read() { return mkt; },
-      async readPair() { return mkt; },
+      async read() { return liveMkt(); },
+      async readPair() { return liveMkt(); },
+      async readQuoteBySymbol(sym) { return quoteOf(sym.startsWith('GATE_') ? 'GATE' : 'BINANCE', sym, sym.includes('EWY') ? '130' : '6.5', Date.now()); },
     },
-    clientFactory: (_creds, _fetch, _guard, _uid, _sock, trackedSymbols) => ({
+    clientFactory: (_creds, _fetch, guard, _uid, _sock, trackedSymbols) => ({
       async account() {
         const syms = trackedSymbols ? [...trackedSymbols()] : [];
         seenTracked.push(syms);
         return accountOf(Date.now(), {
-          leverageBySymbol: Object.fromEntries(syms.map(s => [s, s.includes('EWY') ? '25' : '20'])),
+          leverageBySymbol: Object.fromEntries(syms.map(s => [s, s.includes('EWY') ? (setLevCalled ? '15' : '25') : '20'])),
         });
       },
       async history() { return { orders: [], trades: [] }; },
-      async place() { return '1'; },
+      async place(intent) {
+        guard?.();
+        placeCalled++;
+        return 'ord-' + intent.text;
+      },
       async lookup() { return null; },
       async proveMissing() {},
-      async setLeverage() {},
+      async setLeverage() {
+        guard?.();
+        setLevCalled++;
+      },
     }),
   });
   t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -884,4 +938,21 @@ test('通用双腿盘口与杠杆回归：pricing.nextB、Gate 对冲腿订阅 R
   const st = await svc.state('BINANCE', 'tester', { pair });
   assert.equal(st.account?.leverageBySymbol?.GATE_FUTURE_EWY_USDT, '25');
   assert.ok(seenTracked.some(list => list.includes('GATE_FUTURE_EWY_USDT') && list.includes('BINANCE_FUTURE_KORU_USDT')));
+  // 未持久化 activePair 时调整非 legacy 合约杠杆：查询、写前守卫与回读刷新均跟踪 GATE_FUTURE_EWY_USDT
+  seenTracked.length = 0;
+  const levReceipt = await svc.command('leverage', {
+    confirm: true, requestId: 'lev-ewy', uid: st.account!.uid,
+    venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', leverage: '15',
+    expectedLeverage: '25', expectedPosition: '0', revision: st.revision,
+    positionVersion: st.account!.positionVersion,
+  }, 'tester');
+  assert.equal(setLevCalled, 1);
+  assert.match(levReceipt.message, /15 倍/);
+  assert.ok(seenTracked.length >= 2 && seenTracked.every(list => list.includes('GATE_FUTURE_EWY_USDT')));
+  // rebalancePreview 在未持久化 activePair 时也跟踪目标 pair
+  seenTracked.length = 0;
+  const rebPrev = await svc.rebalancePreview({ pair }, 'tester');
+  assert.equal(rebPrev.metrics.pair.legB.symbol, 'GATE_FUTURE_EWY_USDT');
+  assert.ok(seenTracked.some(list => list.includes('GATE_FUTURE_EWY_USDT')));
+  assert.equal(placeCalled, 0);
 });

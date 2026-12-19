@@ -81,12 +81,16 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
     { name: legBTitle, feed: hedge, depth: other, limit: WS_LIMIT[legBVenue] ?? 100, qty: legBQty },
     ...(showRpiB ? [{ name: 'Gate 含 RPI', feed: rpi, depth: reference, limit: 100, qty: legBQty }] : []),
   ];
-  const skew = regular.skew || inclusive.skew;
+  const notionalPair = Boolean(!isLegacy && pair?.ratioMode === 'notional');
+  const showSpreadRows = isLegacy || Boolean(
+    pair && pair.ratioMode === 'qty' && Number(pair.ratio) === 1
+    && pair.legA.side === 'LONG' && pair.legB.side === 'SHORT',
+  );
+  const skew = showSpreadRows && (regular.skew || (showRpiA && inclusive.skew));
   const gateRefBook = showRpiA ? gate.book : hedge.book;
   const gateSkew = showRpiCol && gateRefBook && rpi.book && Math.abs(gateRefBook.at - rpi.book.at) > 2000;
   const value = (v?: string | null) => num(v, 2);
   const spread = (v?: string) => v ? value(v) + ' bp' : '—';
-  const notionalPair = Boolean(!isLegacy && pair?.ratioMode === 'notional');
   return <section className="panel cx-quotes">
     <div className="panel-heading"><h2>双腿盘口</h2>
       <small className={status ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}{isLegacy ? 'USDT / 股' : '各腿原计价币 / 股'} · 本地时间</small>
@@ -110,7 +114,7 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
                 {depth && qty !== '0' && !depth[side] ? <span className="cx-warn">深度不足</span> : num(depth?.[side], 6)}
               </td>)}
             </tr>)}
-          {!notionalPair && (['open', 'close'] as const).map(side =>
+          {showSpreadRows && (['open', 'close'] as const).map(side =>
             <tr key={side} className="cx-pair"><th scope="row">{side === 'open' ? '开仓' : '平仓'}价差</th>
               <td><b>{spread(regular[side]?.spreadBps)}</b></td>
               {showRpiA && <td>{spread(inclusive[side]?.spreadBps)}</td>}
@@ -126,7 +130,7 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
       {expired && <small className="cx-warn">本批试算快照已过期，等待状态刷新。</small>}
       {showRpiCol && <small className="muted">含 RPI 为完整盘口，已含普通量，仅供参考。CrossEx 实盘按普通盘复核。</small>}
     </div>
-    {!notionalPair && <>
+    {showSpreadRows && <>
       <div className="cx-line cx-fee-title"><b>普通盘 · 本批费用与净额</b><span>USDT</span></div>
       <div className="cx-metrics cx-summary">
         <Metric name="开仓手续费" value={value(regular.open?.fee)} />

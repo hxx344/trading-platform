@@ -508,6 +508,7 @@ export function allUnsettledConflicted(state: State): boolean {
 export function conflictResolveBarrier(state: State, now: number, slot: ConflictSlot): string | null {
   const { job, account } = state;
   if (!job || job.status !== 'review') return '当前状态不能核实冲突委托';
+  if (job.plan && !isLegacyExecution(job.plan)) return '当前执行模式冲突请使用通用对账或外部全平交接';
   const intent = job[slot];
   const hasConflict = slot === 'ioc' ? Boolean(state.iocConflict) : state.pendingConflict;
   if (!intent || !hasConflict) return '该委托无冲突标记';
@@ -554,7 +555,8 @@ export function canHandoffConflict(state: State, now: number): boolean {
   if (!Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000) return false;
   if (account.at < conflictHandoffAfter) return false;
   if (account.openOrders.length > 0) return false;
-  return LEGACY_VENUES.every(v => new Decimal(account.positions[v]).isZero());
+  if (!LEGACY_VENUES.every(v => new Decimal(account.positions[v]).isZero())) return false;
+  return Object.values(account.positionsBySymbol ?? {}).every(q => new Decimal(q).isZero());
 }
 
 export type ResidualSummary =

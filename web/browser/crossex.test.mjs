@@ -2191,6 +2191,16 @@ test('CrossEx 委托面板双边选 Maker 与 RPI 智能默认（含 Gate KORU �
   await btnLegB.click();
   assert.equal(await btnLegB.getAttribute('aria-pressed'), 'true');
   await ticket.getByText(/在 Gate EWY 多 挂普通限价单（POC）.*立即在 BN KORU 空 限价 IOC 对冲/).waitFor();
+  // 真实点击预览，核实请求载荷携带 makerLeg: 'B' 且确认卡片反映反向挂单
+  await ticket.getByRole('button', { name: '按股数' }).click();
+  await ticket.getByLabel('主腿总股数').fill('10');
+  await ticket.getByRole('button', { name: '单次' }).click();
+  const previewReqPromise = page.waitForRequest(r => r.url().includes('/api/crossex/preview') && r.method() === 'POST');
+  await ticket.getByRole('button', { name: '预览实盘开仓' }).click();
+  const previewReq = await previewReqPromise;
+  const previewBody = JSON.parse(previewReq.postData() ?? '{}');
+  assert.equal(previewBody.plan?.makerLeg, 'B');
+  await page.locator('.cx-preview').getByText(/Gate EWY 多.*挂单价.*BN KORU 空 IOC 保护价/).waitFor();
   await layout(page, '1280-ewy-maker-leg-b');
 
   await page.setViewportSize(mobile);

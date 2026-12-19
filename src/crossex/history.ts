@@ -1,4 +1,5 @@
 import Decimal from '../vendor/decimal.mjs';
+import { baseCoinOf } from './pair.ts';
 import { incremental, iocBatch, isMarketOrder, makerBatch, type MakerMode, type Order, type OrderType, type ShortVenue, type Trade, type Venue } from './types.ts';
 
 const D = Decimal.clone({ precision: 64 });
@@ -422,7 +423,9 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   const makers = group.filter(l => l.orderId && makerBatch(l.text ?? '', orders.get(l.orderId)?.tif) !== undefined);
   const makerLeg = makers.length === 1
     ? makers[0]
-    : (makers.length === 0 ? group.find(l => l.venue === 'GATE') : undefined);
+    : (makers.length === 0
+      ? (group.find(l => /^(?:koru|cx)-f-/.test(l.text ?? '')) ?? group.find(l => l.venue === 'GATE'))
+      : undefined);
   if (!makerLeg || makers.length > 1) return;
   const hedges = group.filter(l => l !== makerLeg);
   if (!hedges.length || group.some(l => l.incomplete || !l.orderId || live.has(l.orderId))) return;
@@ -430,6 +433,8 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   if (makerLeg.venue !== 'GATE' && first.venue !== 'GATE') return;
   const closing = makerLeg.venue === 'GATE' ? makerLeg.side === 'SELL' : first.side === 'SELL';
   const makerOrder = orders.get(makerLeg.orderId!);
+  const firstOrder = orders.get(first.orderId!);
+  if (makerOrder?.symbol && firstOrder?.symbol && baseCoinOf(makerOrder.symbol) !== baseCoinOf(firstOrder.symbol)) return;
   if (isMarketOrder(makerOrder)) return;
   const tif = makerOrder?.tif;
   const maker = makerBatch(makerLeg.text ?? '', tif);

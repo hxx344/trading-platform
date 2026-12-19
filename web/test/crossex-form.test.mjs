@@ -1062,4 +1062,28 @@ test('双向选 Maker：toPlan、confirmMode、modeLabel、summary、previewLimi
   assert.equal(resumeHedgeScope(st, now), null);
   assert.equal(computeRemainingMargin(st), null);
   assert.match(refusalHint(409, 'precondition_failed', '请重新确认挂单腿') ?? '', /挂单腿/);
+
+  // 非 legacy 冲突禁用结清按钮，且 canHandoffConflict 检查 positionsBySymbol 全空仓
+  const conflictState = {
+    ...st,
+    conflictHandoffAfter: now - 1000,
+    pendingConflict: true,
+    owned: { GATE: '0', BINANCE: '0', OKX: '0' },
+    account: {
+      ...st.account,
+      positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+      positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '0', GATE_FUTURE_EWY_USDT: '1' },
+    },
+    job: {
+      ...st.job,
+      status: 'review',
+      pending: { venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', side: 'BUY', qty: '30', price: '50', reduceOnly: false, tif: 'RPI', text: 'cx-r-11111111-1111-4111-8111-111111111111' },
+    },
+  };
+  assert.match(conflictResolveBarrier(conflictState, now, 'pending') ?? '', /通用对账或外部全平交接/);
+  assert.equal(canHandoffConflict(conflictState, now), false);
+  assert.equal(canHandoffConflict({
+    ...conflictState,
+    account: { ...conflictState.account, positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '0', GATE_FUTURE_EWY_USDT: '0' } },
+  }, now), true);
 });

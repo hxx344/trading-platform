@@ -85,7 +85,7 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
   );
   const canClose = !vm.busyJob && availableToCloseForPair(state, pair);
   const allConflicted = allUnsettledConflicted(state);
-  const conflictSlots: ConflictSlot[] = review
+  const conflictSlots: ConflictSlot[] = isLegacy && review
     ? ([
       ...(pending && state.pendingConflict ? (['pending'] as const) : []),
       ...(job.ioc && state.iocConflict ? (['ioc'] as const) : []),
@@ -139,7 +139,8 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
       </Callout>}
       {status === 'paused' && !canResume && !canResumeHedge && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
       {status === 'paused' && canResumeHedge && <Callout tone="warning">已暂停自动补对冲，当前仍有未对冲残腿 {canResumeHedge.residualQty} 股。可点击「继续等价差补对冲」，或在下方「当前持仓情况」使用一键平衡。</Callout>}
-      {review && !unsettled && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在下方「当前持仓情况」使用「双腿一键平衡」立即拉平；如已在 CrossEx 人工全平三腿，确认后选择「已在外部全平」。</Callout>}
+      {review && !unsettled && !isLegacyPair && <Callout tone="error">本任务处于待核对状态（无未决委托），请核对两腿持仓是否符合目标比例；可点击「核对订单与持仓」，或在 CrossEx 人工平仓全部归属合约后选择「已在外部全平」。</Callout>}
+      {review && !unsettled && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在下方「当前持仓情况」使用「双腿一键平衡」立即拉平；如已在 CrossEx 人工全平{isLegacyPair ? '三腿' : '全部归属合约'}，确认后选择「已在外部全平」。</Callout>}
       {maker && (isMakerTif(pending?.tif) || !!job.ioc) ? <MakerProgress job={job} state={state} /> : pending && <Callout tone={state.pendingConflict ? 'error' : 'warning'}>
         <p>待查 {VENUE[pending.venue]} {side[pending.side]} {pending.qty} 股，{isMarketOrder(pending) ? '市价单（无保护限价）' : '限价 ' + pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
         <p>{state.pendingConflict ? '委托或成交回报冲突，无法确认成交数量，不能结清，请到 CrossEx 核实'
@@ -160,7 +161,7 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
         })}
       </div>}
       {allConflicted && state.conflictHandoffAfter != null && <div className="cx-line">
-        <span>{stamp(state.conflictHandoffAfter)} 起，若原单无法按终态结清且三腿已外部全平至 0 股无挂单，可执行冲突交接。</span>
+        <span>{stamp(state.conflictHandoffAfter)} 起，若原单无法按终态结清且{isLegacyPair ? '三腿' : '全部归属合约'}已外部全平至 0 股无挂单，可执行冲突交接。</span>
         <button className="button danger" disabled={locked || !canHandoffConflict(state, vm.now)}
           onClick={() => void vm.handoffConflict()}>冲突已在外部全平交接</button>
       </div>}

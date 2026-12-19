@@ -302,7 +302,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const message = [
       `CrossEx 账户 ${livePreview.account.uid} · ${isLegacyKoruPair(planPair) ? 'KORU/USDT' : formatPairLabel(planPair)}`,
       summary(plan),
-      ...(base.gt(0) ? ['当前持仓 ' + base.toFixed() + ' 股，完成后每腿合计 ' + base.plus(plan.qty).toFixed() + ' 股。'] : []),
+      ...(base.gt(0) ? ['当前持仓 ' + base.toFixed() + (isLegacyKoruPair(planPair) ? ' 股，完成后每腿合计 ' : ' 股，完成后主腿合计 ') + base.plus(plan.qty).toFixed() + ' 股。'] : []),
       previewLimits(livePreview),
       isMakerMode(plan.mode)
         ? (isLegacyExecution(plan)
@@ -579,7 +579,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       if (resume) {
         const fresh = resumeScope(current.state, current.serverNow());
         if (current.state.bindingVersion !== state?.bindingVersion || resume.uid !== fresh?.uid ||
-            resume.remaining !== fresh.remaining || resume.revision !== fresh.revision || resume.mode !== fresh.mode) {
+            resume.remaining !== fresh.remaining || resume.revision !== fresh.revision ||
+            resume.mode !== fresh.mode || resume.makerLeg !== fresh.makerLeg) {
           throw new Error('账户、任务或剩余股数已变化，请重新核对');
         }
       }

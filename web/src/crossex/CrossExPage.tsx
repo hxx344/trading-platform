@@ -33,9 +33,11 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
     ? '当前组合两条腿均不支持 RPI，已禁用该选项。'
     : draft.mode === 'rpi' && !makerRpiSupported
       ? `${formatLegShort(makerSpec)} 不支持 RPI，请切换至支持 RPI 的腿。`
-      : anyRpiSupported && (!isLegacyPair || rpiSupportedA) && (!rpiSupportedA || !rpiSupportedB)
+      : draft.mode !== 'rpi' && (!isLegacyPair || rpiSupportedA) && (!rpiSupportedA || !rpiSupportedB)
         ? `${formatLegShort(!rpiSupportedA ? activePair.legA : activePair.legB)} 不支持 RPI，点 RPI + ${hedgeTag} 将自动选用支持 RPI 的腿。`
-        : null;
+        : draft.mode === 'rpi' && (!rpiSupportedA || !rpiSupportedB)
+          ? `${formatLegShort(!rpiSupportedA ? activePair.legA : activePair.legB)} 不支持 RPI，已仅开放支持 RPI 的挂单腿。`
+          : null;
   const live = !!state.account;
   const p = estimate?.pricing;
   const remaining = preview ? Math.min(30, Math.ceil((preview.expiresAt - now) / 1000)) : 0;
@@ -67,7 +69,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   function selectRpi() {
     if (switchingShort || !anyRpiSupported) return;
     let nextMakerLeg = draft.makerLeg;
-    if (nextMakerLeg === 'A' && state.market.gate.rule?.supportRpi !== true && rpiSupportedB) nextMakerLeg = 'B';
+    if (nextMakerLeg === 'A' && (isLegacyPair ? !rpiSupportedA : state.market.gate.rule?.supportRpi !== true) && rpiSupportedB) nextMakerLeg = 'B';
     else if (nextMakerLeg === 'B' && !rpiSupportedB && (isLegacyPair || rpiSupportedA)) nextMakerLeg = 'A';
     edit({ mode: 'rpi', makerLeg: nextMakerLeg });
   }
@@ -128,7 +130,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         {amount ? field('amount', isLegacyPair ? '每腿参考金额' : '主腿参考金额', isLegacyPair ? 'USDT' : 'USD') : field('qty', isLegacyPair ? '每腿总股数' : '主腿总股数', legABase)}
         {amount && <small className="muted">{preview ? '预览锁定' : '当前'}主腿 <b>{estimate?.plan?.qty ?? '—'}</b> 股{maker && makerLeg === 'B' && p?.nextB ? `（挂单腿 ${p.nextB} 股）` : notionalPair ? `（对冲腿按 1:${activePair.ratio} 名义自动配算）` : ''}。实际金额随成交价变化。</small>}
         {draft.timed && <div className="cx-two">{field('slice', '每批上限', '股')}{field('intervalSec', '批次间隔', '秒')}</div>}
-        {notionalPair ? field('slippageBps', '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', '最低价差', 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
+        {notionalPair ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', '最低价差', 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
         {!live && <div className="cx-two">{field('gateLeverage', isLegacyPair ? 'Gate 模拟杠杆' : '主腿模拟杠杆', '×')}{field('shortLeverage', isLegacyPair ? '空腿模拟杠杆' : '对冲腿模拟杠杆', '×')}</div>}
         <details className="cx-advanced">
           <summary>高级选项（费率 / 股息 / 模拟本金）</summary>

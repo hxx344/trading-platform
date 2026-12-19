@@ -9,7 +9,7 @@ import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
 import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
-import { computePairPricing, pickTierForNotional } from './generic-exec.ts';
+import { computePairPricing, estimatePairBatchUsd, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
 import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { analyzeCrossExHistory, type HistoryAnalysis } from './history.ts';
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type Ledger } from './ledger.ts';
@@ -1148,9 +1148,12 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
             }
           }
           const fxA = fxRateForCoin(quoteCoinOf(pair.legA.symbol), item.view.account.assetPrices);
-          const est = item.view.pricing.gateLimit && fxA
-            ? Number(new D(item.view.plan.slice).times(item.view.pricing.gateLimit).times(fxA).toFixed(2))
-            : null;
+          const fxB = fxRateForCoin(quoteCoinOf(pair.legB.symbol), item.view.account.assetPrices);
+          const est = isLegacy
+            ? (item.view.pricing.gateLimit && fxA
+              ? Number(new D(item.view.plan.slice).times(item.view.pricing.gateLimit).times(fxA).toFixed(2))
+              : null)
+            : estimatePairBatchUsd(pair, item.view.plan.slice, item.view.pricing.gateLimit, item.view.pricing.shortLimit, fxA, fxB);
           guardL205Open(item.view.plan.short, est !== null && Number.isFinite(est) && est > 0 ? est : null, false, pair);
         }
         const jobId = randomUUID(), at = now();
@@ -1313,10 +1316,27 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         try { await acquireRecoveryLock(); await resolvePendingRebalance(runtime); }
         catch { /* Keep pending rebalance order for manual reconcile */ }
         nextCheck = now() + (held ? 30_000 : 3000);
-      } else if (needsRecovery() && now() >= nextCheck) {
+      } else if (needsLegacyRecovery() && now() >= nextCheck) {
         try { await acquireRecoveryLock(); await recoverMaker(runtime); }
         catch { /* Keep review and original IDs. Each pass must re-identify the live order. */ }
         nextCheck = now() + (held ? 30_000 : 3000);
+      } else if (needsGenericMakerRecovery() && now() >= nextCheck) {
+        const pendingText = book.state.job?.pending?.text ?? '';
+        if (genericRecoveryText !== pendingText) {
+          genericRecoveryText = pendingText;
+          genericRecoveryAttempts = 0;
+        }
+        if (genericRecoveryAttempts < MAX_GENERIC_RECOVERY_ATTEMPTS) {
+          genericRecoveryAttempts++;
+          try {
+            await acquireRecoveryLock();
+            await reconcileGenericPending(runtime);
+            genericRecoveryText = '';
+            genericRecoveryAttempts = 0;
+          } catch { /* Keep review and original IDs; bounded retry below. */ }
+        }
+        const backoff = Math.min(30_000, 3000 * (2 ** Math.min(4, Math.max(0, genericRecoveryAttempts - 1))));
+        nextCheck = now() + (held ? Math.max(backoff, 30_000) : backoff);
       } else if (leverage && !active(book.state) && now() >= nextCheck) {
         try { await acquireRecoveryLock(); await refreshLeverage(); } catch { /* Only a matching read-back clears the hold. */ }
         nextCheck = now() + (held ? 30_000 : 3000);
@@ -1407,9 +1427,24 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       halted = true;
     } finally { working = false; retireIdleLink(); }
   }
-  function needsRecovery() {
+  let genericRecoveryText = '';
+  let genericRecoveryAttempts = 0;
+  const MAX_GENERIC_RECOVERY_ATTEMPTS = 10;
+  function needsLegacyRecovery() {
     const job = book.state.job;
     return job?.status === 'review' && isLegacyExecution(job.plan) && isMakerMode(job.plan.mode) && (isMakerTif(job.pending?.tif) || Boolean(job.ioc));
+  }
+  function needsGenericMakerRecovery() {
+    const job = book.state.job;
+    const e = book.evidence;
+    return Boolean(
+      job?.status === 'review' && !isLegacyExecution(job.plan) &&
+      isMakerMode(job.plan.mode) && job.pending && isMakerTif(job.pending.tif) &&
+      !e.pendingConflict && !e.pendingIdentityConflict,
+    );
+  }
+  function needsRecovery() {
+    return needsLegacyRecovery() || (needsGenericMakerRecovery() && (genericRecoveryText !== book.state.job?.pending?.text || genericRecoveryAttempts < MAX_GENERIC_RECOVERY_ATTEMPTS));
   }
   // A retired writer may still be draining when this instance acquires its lease.
   // Only reacquire the persisted UID for recovery, never switch accounts or resume.
@@ -2027,8 +2062,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           });
         } finally { commandDone = undefined; clearTimeout(timer); }
       }
-      if (needsRecovery() && !commanding && !working) {
+      if (needsLegacyRecovery() && !commanding && !working) {
         try { await recoverMaker(runtime); } catch { /* Original IDs survive into the next lease. */ }
+      } else if (needsGenericMakerRecovery() && !commanding && !working) {
+        try { await reconcileGenericPending(runtime); } catch { /* Original IDs survive into the next lease. */ }
       }
     },
     beginStop() { stopping = true; killFence += 1; clearHistoryCache(); runtime.stopMaker?.(); retireIdleLink(); wake(); },

@@ -28,21 +28,48 @@ import {
   signedFactor,
 } from './pair.ts';
 import type { Margin, Pricing } from './pricing.ts';
-import { computeLegATargetQty, computeLegBTargetQty, computePairPricing, pickTierForNotional, qtyForPairAmount } from './pair-pricing.ts';
-export { computeLegATargetQty, computeLegBTargetQty, computePairPricing, pickTierForNotional, qtyForPairAmount };
+import { computeLegATargetQty, computeLegBTargetQty, computePairPricing, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from './pair-pricing.ts';
+export { computeLegATargetQty, computeLegBTargetQty, computePairPricing, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount };
 import { isMakerMode, isMakerTif, MAKER_MODES, MAKER_TTL_MS, type Account, type CrossExClient, type Intent, type Order, type PairConfig, type Plan } from './types.ts';
 
 const down = (v: Decimal, step: string) => v.div(step).floor().times(step);
 const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
+const isGenericHedgeText = (text: string) => /^cx-[ih]-/.test(text);
+const isGenericFirstText = (text: string) => /^cx-[mrf]-/.test(text);
+const MAX_CANCEL_ATTEMPTS = 3;
+
+function isPairCleanlyMatched(s: Ledger, pair: PairConfig, settledOrder?: Order): boolean {
+  const ownedMap = ownedSymbolMap(s.owned, s.ownedBySymbol);
+  if (pair.ratioMode === 'qty') {
+    return matchedPairPositions(ownedMap, pair, { allowRatioDrift: false });
+  }
+  if (!matchedPairPositions(ownedMap, pair, { allowRatioDrift: true })) return false;
+  if (new D(ownedMap[pair.legA.symbol] ?? '0').isZero() && new D(ownedMap[pair.legB.symbol] ?? '0').isZero()) {
+    return true;
+  }
+  const ref = settledOrder ?? s.job?.lastOrders[0];
+  if (ref) {
+    if (isGenericHedgeText(ref.text)) return new D(ref.filled).eq(ref.qty);
+    if (isGenericFirstText(ref.text) && new D(ref.filled).gt(0)) return false;
+  }
+  return true;
+}
 
 function applyGenericTerminal(s: Ledger, order: Order, now: number) {
   const job = s.job!;
+  const pair = resolvePair(job.plan);
   const sym = intentSymbol(order);
   const filled = new D(order.filled);
   if (filled.gt(0)) {
     const prev = new D(ownedQtyFor(s, sym));
     const delta = order.side === 'BUY' ? filled : filled.neg();
     setOwnedSymbol(s, sym, prev.plus(delta).toFixed());
+    if (sym === pair.legA.symbol) {
+      job.done = new D(job.done).plus(filled).toFixed();
+    }
+  }
+  if (isGenericHedgeText(order.text)) {
+    job.batches += 1;
   }
   job.pending = null;
   Object.assign(s, emptyEvidence());
@@ -61,8 +88,9 @@ async function resolvePendingOrder(
   const waitMs = opts?.waitMs ?? 0;
   if (waitMs > 0) {
     const deadline = now() + waitMs;
-    let cancelSent = false;
-    let cancelSentAt = 0;
+    let cancelAttempts = 0;
+    let cancelNextAt = 0;
+    let lastCancelAt = 0;
     while (true) {
       const order = await client.lookup(watch.intent, watch.orderId, watch).catch(error => {
         if (error instanceof OrderEvidence && !error.unrelated) watch.record([{}]);
@@ -79,19 +107,24 @@ async function resolvePendingOrder(
         }
         validateReport(book, order);
         const shouldStop = Boolean(opts?.cancelNow) || runtime.stopping() || Boolean(book.state.job?.stopRequested) || now() >= deadline;
-        if (shouldStop && !cancelSent && order.id && runtime.cancelMaker &&
+        if (shouldStop && cancelAttempts < MAX_CANCEL_ATTEMPTS && now() >= cancelNextAt &&
+            order.id && runtime.cancelMaker &&
             book.evidence.pendingId === order.id && !book.evidence.pendingIdentityConflict) {
-          cancelSent = true;
-          cancelSentAt = now();
+          cancelAttempts++;
+          lastCancelAt = now();
+          cancelNextAt = lastCancelAt + 1000;
           try {
             await runtime.cancelMaker(watch.intent, order.id);
-          } catch {
-            // 撤单失败或超时不代表未成交，继续按原号回查
+          } catch (error) {
+            if (error instanceof OrderEvidence || book.evidence.pendingIdentityConflict) {
+              cancelAttempts = MAX_CANCEL_ATTEMPTS;
+            }
+            // 撤单失败或超时不代表未成交，继续按原号有界重试撤单与回查
           }
         }
       }
-      if ((cancelSent && now() >= cancelSentAt + 3000) || now() >= deadline + 3000) break;
-      await runtime.pause(cancelSent ? 250 : 500);
+      if ((lastCancelAt > 0 && now() >= lastCancelAt + 3000) || now() >= deadline + 3000) break;
+      await runtime.pause(lastCancelAt > 0 ? 250 : 500);
     }
     throw conflict('委托结果未确认，请按原编号核对，未重发');
   }
@@ -162,7 +195,16 @@ async function submitAndWait(
 export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs?: number }> {
   const { book, market, client, now } = runtime;
   const job = book.state.job!;
-  if (job.pending || job.ioc) throw conflict('存在未决委托，请先核对订单与持仓');
+  if (job.pending || job.ioc) {
+    book.update(s => {
+      s.inBatch = true;
+      s.job!.status = 'review';
+      s.job!.message = '存在未决委托，请先核对订单与持仓';
+      s.job!.nextAt = null;
+      s.job!.updatedAt = now();
+    });
+    return {};
+  }
   const pair = resolvePair(job.plan);
   const { legA, legB } = pair;
   const opening = job.plan.action === 'open';
@@ -170,7 +212,18 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
   const api = client();
   const readPairMarket = () => market.readPair ? market.readPair(pair, true) : market.read(job.plan.short, true);
   const [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
-  requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned);
+  try {
+    requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
+  } catch (error) {
+    book.update(s => {
+      s.inBatch = false;
+      s.job!.status = 'paused';
+      s.job!.message = error instanceof Error ? error.message : '账户或持仓条件未满足，已暂停';
+      s.job!.nextAt = null;
+      s.job!.updatedAt = now();
+    });
+    return {};
+  }
 
   const ownedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
   const pricing = computePairPricing(freshMarket, job.plan, account, ownedMap, now(), job.done);
@@ -195,16 +248,21 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
   // L205 配额检查与预留（仅开仓，含两腿折 USD 总名义额）
   let releaseQuota: (() => void) | void = undefined;
   if (opening && runtime.checkL205BeforeOpen) {
-    const fxAStr = fxRateForCoin(quoteCoinOf(legA.symbol), account.assetPrices);
-    const fxBStr = fxRateForCoin(quoteCoinOf(legB.symbol), account.assetPrices);
-    const estLegA = fxAStr && freshMarket.gate.mark ? new D(pricing.next).times(freshMarket.gate.mark).times(fxAStr) : new D(0);
-    const estLegB = fxBStr && freshMarket.gate.mark && freshMarket.short.mark
-      ? (pair.ratioMode === 'notional'
-        ? estLegA.times(pair.ratio)
-        : new D(pricing.next).times(pair.ratio).times(freshMarket.short.mark).times(fxBStr))
-      : new D(0);
-    const totalEstUsd = Number(estLegA.plus(estLegB).toFixed(2));
-    releaseQuota = runtime.checkL205BeforeOpen(job.plan, Number.isFinite(totalEstUsd) && totalEstUsd > 0 ? totalEstUsd : null, true);
+    try {
+      const fxAStr = fxRateForCoin(quoteCoinOf(legA.symbol), account.assetPrices);
+      const fxBStr = fxRateForCoin(quoteCoinOf(legB.symbol), account.assetPrices);
+      const totalEstUsd = estimatePairBatchUsd(pair, pricing.next, freshMarket.gate.mark, freshMarket.short.mark, fxAStr, fxBStr);
+      releaseQuota = runtime.checkL205BeforeOpen(job.plan, totalEstUsd, true);
+    } catch (error) {
+      book.update(s => {
+        s.inBatch = false;
+        s.job!.status = 'paused';
+        s.job!.message = error instanceof Error ? error.message : 'L205 配额或隔离检查未通过，已暂停';
+        s.job!.nextAt = null;
+        s.job!.updatedAt = now();
+      });
+      return {};
+    }
   }
 
   const jobId = job.id;
@@ -237,10 +295,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         if (runtime.stopping() || book.state.job?.id !== jobId || book.state.job?.stopRequested) {
           throw conflict('任务已停止或变化，取消发单');
         }
-        requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned);
+        requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
       }, makerMode ? { waitMs: MAKER_TTL_MS } : undefined);
     } catch (error) {
-      if (error instanceof OrderRejected) {
+      if (error instanceof OrderRejected && !book.state.job?.pending) {
         const halt = isFatalOrderRejection(error.message) || runtime.stopping() || Boolean(book.state.job?.stopRequested);
         book.update(s => {
           s.inBatch = false;
@@ -297,7 +355,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const ruleSecond = qSecondAfter.rule;
     const markFirst = qFirstAfter.mark;
     const markSecond = qSecondAfter.mark;
-    if (!ruleSecond || !markFirst || !markSecond || !qSecondAfter.bid || !qSecondAfter.ask ||
+    if (!ruleSecond || !markFirst || !markSecond || !new D(markFirst).gt(0) || !new D(markSecond).gt(0) ||
+        !qSecondAfter.bid || !qSecondAfter.ask ||
         staleAt(qFirstAfter.markAt, tCheck, 12_000) ||
         staleAt(qSecondAfter.at, tCheck, 6000) ||
         staleAt(qSecondAfter.ruleAt, tCheck, 30_000) ||
@@ -362,17 +421,14 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const afterAcc = await api.account();
     requireOwned(book.state, afterAcc, now());
 
-    const filledLegA = makerLeg === 'A' ? filledFirst : new D(orderSecond.filled);
-    const doneAfter = new D(book.state.job!.done).plus(filledLegA);
+    const doneAfter = new D(book.state.job!.done);
     const bothFlatAfterClose = closing
       && new D(ownedQtyFor(book.state, legA.symbol)).isZero()
       && new D(ownedQtyFor(book.state, legB.symbol)).isZero();
-    const fullyMatched = matchedPairPositions(ownedSymbolMap(book.state.owned, book.state.ownedBySymbol), pair, { allowRatioDrift: true });
+    const fullyMatched = isPairCleanlyMatched(book.state, pair, orderSecond);
     const hedgeOk = new D(orderSecond.filled).eq(intentSecond.qty) && fullyMatched;
     book.update(s => {
       s.inBatch = false;
-      s.job!.done = doneAfter.toFixed();
-      s.job!.batches += 1;
       s.job!.updatedAt = now();
       if (!hedgeOk) {
         s.job!.status = 'review';
@@ -415,18 +471,28 @@ export async function reconcileGenericPending(runtime: Runtime): Promise<string>
   const { book, client, now } = runtime;
   const api = client();
   if (book.state.job?.pending) {
-    const isMaker = isMakerTif(book.state.job.pending.tif);
-    const order = await resolvePendingOrder(runtime, api, isMaker ? { waitMs: 5000, cancelNow: true } : undefined);
+    const canAutoCancel = isMakerTif(book.state.job.pending.tif)
+      && !book.evidence.pendingConflict && !book.evidence.pendingIdentityConflict;
+    const order = await resolvePendingOrder(runtime, api, canAutoCancel ? { waitMs: 5000, cancelNow: true } : undefined);
     const acc = await api.account();
     requireOwned(book.state, acc, now());
     const pair = book.state.job ? resolvePair(book.state.job.plan) : null;
-    const isMatched = !pair || matchedPairPositions(ownedSymbolMap(book.state.owned, book.state.ownedBySymbol), pair, { allowRatioDrift: true });
+    const isMatched = !pair || isPairCleanlyMatched(book.state, pair, order);
+    const doneAfter = book.state.job ? new D(book.state.job.done) : new D(0);
+    const bothFlatAfterClose = Boolean(
+      book.state.job && pair && book.state.job.plan.action === 'close'
+      && new D(ownedQtyFor(book.state, pair.legA.symbol)).isZero()
+      && new D(ownedQtyFor(book.state, pair.legB.symbol)).isZero(),
+    );
+    const finished = Boolean(isMatched && book.state.job && (doneAfter.gte(book.state.job.plan.qty) || bothFlatAfterClose));
     book.update(s => {
       s.inBatch = false;
-      s.job!.status = isMatched ? 'paused' : 'review';
-      s.job!.message = isMatched
-        ? `已核清委托 ${order.id}（成交 ${order.filled}），请核对两腿持仓后决定继续或对齐`
-        : `已核清委托 ${order.id}（成交 ${order.filled}），当前存在残腿，请对齐或平仓`;
+      s.job!.status = finished ? 'completed' : isMatched ? 'paused' : 'review';
+      s.job!.message = finished
+        ? `已核清委托 ${order.id}（成交 ${order.filled}），双腿计划已完成`
+        : isMatched
+          ? `已核清委托 ${order.id}（成交 ${order.filled}），请核对两腿持仓后决定继续或对齐`
+          : `已核清委托 ${order.id}（成交 ${order.filled}），当前存在残腿，请对齐或平仓`;
       s.job!.nextAt = null;
       s.job!.updatedAt = now();
     });
@@ -435,12 +501,21 @@ export async function reconcileGenericPending(runtime: Runtime): Promise<string>
   const acc = await api.account();
   requireOwned(book.state, acc, now());
   const pair = book.state.job ? resolvePair(book.state.job.plan) : null;
-  const isMatched = !pair || matchedPairPositions(ownedSymbolMap(book.state.owned, book.state.ownedBySymbol), pair, { allowRatioDrift: true });
+  const isMatched = !pair || isPairCleanlyMatched(book.state, pair);
+  const doneAfter = book.state.job ? new D(book.state.job.done) : new D(0);
+  const bothFlatAfterClose = Boolean(
+    book.state.job && pair && book.state.job.plan.action === 'close'
+    && new D(ownedQtyFor(book.state, pair.legA.symbol)).isZero()
+    && new D(ownedQtyFor(book.state, pair.legB.symbol)).isZero(),
+  );
+  const finished = Boolean(isMatched && book.state.job && (doneAfter.gte(book.state.job.plan.qty) || bothFlatAfterClose));
   book.update(s => {
     s.inBatch = false;
     if (s.job && s.job.status === 'review') {
-      s.job.status = isMatched ? 'paused' : 'review';
-      s.job.message = isMatched ? '实仓与账本一致，已解除待核状态' : '实仓与账本一致，但存在残腿，请对齐或平仓';
+      s.job.status = finished ? 'completed' : isMatched ? 'paused' : 'review';
+      s.job.message = finished
+        ? '实仓与账本一致，双腿计划已完成'
+        : isMatched ? '实仓与账本一致，已解除待核状态' : '实仓与账本一致，但存在残腿，请对齐或平仓';
       s.job.nextAt = null;
       s.job.updatedAt = now();
     }

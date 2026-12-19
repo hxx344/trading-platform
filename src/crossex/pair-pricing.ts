@@ -133,6 +133,29 @@ export function computeLegATargetQty(
   return down(targetAUsd.div(priceA.times(fxA)), stepA);
 }
 
+export function estimatePairBatchUsd(
+  pair: PairConfig,
+  legAQty: string | Decimal,
+  priceA: string | null | undefined,
+  priceB: string | null | undefined,
+  fxA: string | null | undefined,
+  fxB: string | null | undefined,
+): number | null {
+  if (!fxA || !fxB || !priceA || !priceB) return null;
+  try {
+    const pA = new D(priceA), pB = new D(priceB), qA = new D(legAQty);
+    if (!pA.gt(0) || !pB.gt(0) || !qA.gt(0)) return null;
+    const estA = qA.times(pA).times(fxA);
+    const estB = pair.ratioMode === 'notional'
+      ? estA.times(pair.ratio)
+      : qA.times(pair.ratio).times(pB).times(fxB);
+    const total = Number(estA.plus(estB).toFixed(2));
+    return Number.isFinite(total) && total > 0 ? total : null;
+  } catch {
+    return null;
+  }
+}
+
 export function qtyForPairAmount(
   market: Market,
   pair: PairConfig,
@@ -211,11 +234,11 @@ export function computePairPricing(
   const refPriceA = new D(sideA === 'BUY' ? qA.ask : qA.bid);
   const refPriceB = new D(sideB === 'BUY' ? qB.ask : qB.bid);
   const makerPxA = sideA === 'BUY'
-    ? D.min(up(new D(qA.bid), qA.rule.tick), new D(qA.ask).minus(qA.rule.tick))
-    : D.max(down(new D(qA.ask), qA.rule.tick), new D(qA.bid).plus(qA.rule.tick));
+    ? D.min(up(new D(qA.bid), qA.rule.tick), down(new D(qA.ask).minus(qA.rule.tick), qA.rule.tick))
+    : D.max(down(new D(qA.ask), qA.rule.tick), up(new D(qA.bid).plus(qA.rule.tick), qA.rule.tick));
   const makerPxB = sideB === 'BUY'
-    ? D.min(up(new D(qB.bid), qB.rule.tick), new D(qB.ask).minus(qB.rule.tick))
-    : D.max(down(new D(qB.ask), qB.rule.tick), new D(qB.bid).plus(qB.rule.tick));
+    ? D.min(up(new D(qB.bid), qB.rule.tick), down(new D(qB.ask).minus(qB.rule.tick), qB.rule.tick))
+    : D.max(down(new D(qB.ask), qB.rule.tick), up(new D(qB.bid).plus(qB.rule.tick), qB.rule.tick));
   const effMinPriceA = opening && makerMode && makerLeg === 'A' && makerPxA.gt(0) ? D.min(refPriceA, makerPxA) : refPriceA;
   const effMinPriceB = opening && makerMode && makerLeg === 'B' && makerPxB.gt(0) ? D.min(refPriceB, makerPxB) : refPriceB;
   const minA = up(minQty(qA.rule, effMinPriceA, opening), qA.rule.step);

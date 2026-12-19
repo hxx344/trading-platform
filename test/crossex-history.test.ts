@@ -755,4 +755,32 @@ test('cx- 前缀与非 GATE Maker 腿（makerLeg=B）按批次精确配对，不
   const mismatch = analyzeCrossExHistory([bnMakerOpen, { ...gateIocOpen, qty: '60', filled: '60' }], []);
   assert.equal(mismatch.pairs.length, 0);
   assert.equal(mismatch.unmatched.length, 2);
+
+  // makerLeg=B 平仓 + cx-r- + cx-h- fokRepair
+  const idClose = '33333333-3333-4333-8333-333333333333';
+  const rpiCloseRes = analyzeCrossExHistory([
+    makeOrder({ id: 'cxrc-1', venue: 'OKX', side: 'BUY', tif: 'RPI', text: `cx-r-${idClose}`, qty: '4', filled: '4', average: '10.0', price: '10.0', reduceOnly: true, at: T0 }),
+    makeOrder({ id: 'cxhc-1', venue: 'GATE', side: 'SELL', tif: 'FOK', text: `cx-h-${idClose}-1111222233334444`, qty: '4', filled: '4', average: '10.2', price: '10.1', reduceOnly: true, at: T0 + 20 }),
+  ], []);
+  assert.equal(rpiCloseRes.pairs.length, 1);
+  assert.equal(rpiCloseRes.pairs[0]?.action, 'close');
+  assert.equal(rpiCloseRes.pairs[0]?.mode, 'rpi');
+  assert.equal(rpiCloseRes.pairs[0]?.fokRepair, 'full');
+  assert.equal(rpiCloseRes.pairs[0]?.shortVenue, 'OKX');
+
+  // 非 GATE cx-f- + GATE cx-h- 双 FOK 不误选 GATE 为首腿；异标的（KORU vs EWY）不误配
+  const idRevFok = '44444444-4444-4444-8444-444444444444';
+  const revFokRes = analyzeCrossExHistory([
+    makeOrder({ id: 'rf-1', venue: 'BINANCE', side: 'SELL', tif: 'FOK', text: `cx-f-${idRevFok}`, qty: '5', filled: '5', average: '10.2', price: '10.1', reduceOnly: false, at: T0 }),
+    makeOrder({ id: 'rf-2', venue: 'GATE', side: 'BUY', tif: 'FOK', text: `cx-h-${idRevFok}-5555666677778888`, qty: '5', filled: '5', average: '10.0', price: '10.1', reduceOnly: false, at: T0 + 30 }),
+  ], []);
+  assert.equal(revFokRes.pairs.length, 1);
+  assert.equal(revFokRes.pairs[0]?.action, 'open');
+  assert.equal(revFokRes.pairs[0]?.shortVenue, 'BINANCE');
+
+  const diffBase = analyzeCrossExHistory([
+    { ...bnMakerOpen, symbol: 'BINANCE_FUTURE_KORU_USDT' },
+    { ...gateIocOpen, symbol: 'GATE_FUTURE_EWY_USDT' },
+  ], []);
+  assert.equal(diffBase.pairs.length, 0);
 });

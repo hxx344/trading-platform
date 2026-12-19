@@ -48,7 +48,7 @@ export interface VarLighterViews {
   liveSettings(body: unknown, command?: DexCommandWrite): unknown;
   liveClose(body: unknown, command?: DexCommandWrite): unknown;
   liveDismiss(body: unknown, command?: DexCommandWrite): unknown;
-  liveResume(command?: DexCommandWrite): unknown;
+  liveResume(body?: unknown, command?: DexCommandWrite): unknown;
   scalp(options?: { touch?: boolean }): unknown;
   scalpTelemetry(hours: string | null, limit: string | null, symbol: string | null): unknown;
   scalpProfit(hours: string | null, points: string | null, symbol: string | null): unknown;
@@ -134,7 +134,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     liveSettings: (body, command) => engine().views.liveSettings(body, command),
     liveClose: (body, command) => engine().views.liveClose(body, command),
     liveDismiss: (body, command) => engine().views.liveDismiss(body, command),
-    liveResume: command => engine().views.liveResume(command),
+    liveResume: (body, command) => engine().views.liveResume(body, command),
     scalp: options => engine().views.scalp(options),
     scalpTelemetry: (hours, limit, symbol) => engine().views.scalpTelemetry(hours, limit, symbol),
     scalpProfit: (hours, points, symbol) => engine().views.scalpProfit(hours, points, symbol),
@@ -315,7 +315,7 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'live/settings') return { status: 200, body: await views.liveSettings(body, command) };
     if (method === 'POST' && path === 'live/close') return { status: 200, body: views.liveClose(body, command) };
     if (method === 'POST' && path === 'live/dismiss') return { status: 200, body: views.liveDismiss(body, command) };
-    if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume(command) };
+    if (method === 'POST' && path === 'live/resume') return { status: 200, body: views.liveResume(body, command) };
     if (method === 'GET' && path === 'scalp') return { status: 200, body: views.scalp({ touch: request.noFetch !== true }) };
     if (method === 'GET' && path === 'scalp/telemetry') {
       const q = parseScalpTelemetryQuery(query);

@@ -14,14 +14,15 @@ const BZ = 'BZUSDT', CL = 'CLUSDT';
 export function createOilMarket(options: MarketReadOptions) {
   const reader = createMarketReader({ ...options, symbols: OIL_SYMBOLS });
   const { venues, slot, book, oldest } = reader;
-  const spread = (high: BookSlot, low: BookSlot) => high.bid !== null && low.ask !== null ? sub(high.bid, low.ask) : null;
+  const spread = (high: BookSlot, low: BookSlot) => high.error === null && low.error === null && high.bid !== null && low.ask !== null ? sub(high.bid, low.ask) : null;
   function view() {
     return {
       ...reader.header(),
       books: venues.flatMap(venue => OIL_SYMBOLS.map(symbol => book(venue, symbol))),
       sameExchange: venues.map(venue => {
         const bz = slot(venue, BZ), cl = slot(venue, CL);
-        return { venue, sell: spread(bz, cl), buy: bz.ask !== null && cl.bid !== null ? sub(bz.ask, cl.bid) : null, receivedAt: oldest(bz, cl) };
+        const valid = bz.error === null && cl.error === null;
+        return { venue, sell: spread(bz, cl), buy: valid && bz.ask !== null && cl.bid !== null ? sub(bz.ask, cl.bid) : null, receivedAt: valid ? oldest(bz, cl) : null };
       }),
       crossExchange: reader.crossExchange(),
     };

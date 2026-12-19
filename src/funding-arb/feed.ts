@@ -348,10 +348,14 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     optionsEval: Partial<FundingArbEconomicsParams> & { window: FundingArbWindow; execMode: FundingArbExecMode; varTier: FundingArbVarTier; paybackBasis: FundingArbPaybackBasis },
     ts: number,
     rawSnapshot: FundingArbMarketSnapshot = snapshot,
+    onSampled?: (latestAt: number) => void,
   ): WatchlistPairEvalView[] {
     const records = store.listWatchlist();
-    const lookupStability = (assetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId, window: FundingArbWindow) =>
-      store.pairStability(assetKey, longVenue, shortVenue, window, ts);
+    const lookupStability = (assetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId, window: FundingArbWindow) => {
+      const stability = store.pairStability(assetKey, longVenue, shortVenue, window, ts);
+      if (stability && onSampled) onSampled(stability.latestAt);
+      return stability;
+    };
 
     const lookupSettled = history.lookup(ts);
     const lookupSettledStatus = history.status(ts);
@@ -590,6 +594,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   function attachReturns(
     row: FundingArbOpportunityRow, long: FundingArbVenueLeg, short: FundingArbVenueLeg,
     window: FundingArbWindow, tier: FundingArbVarTier, ts: number,
+    onSampled?: (latestAt: number) => void,
   ) {
     row.trend = history.trend(long, short, ts);
     // Var 的单腿历史买卖价只记录 1k 档，其他档位的点差无法还原中价。
@@ -597,7 +602,30 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const samples = otherTier
       ? { window, samples: 0, latestAt: null, meanBps: null, note: 'Var 仅有 1k 档历史盘口' }
       : store.pairBasis(long, short, window, ts);
+    if (samples.latestAt !== null && onSampled) onSampled(samples.latestAt);
     row.basis = projectBasis(row, samples, ts, long.historyIdentity !== null && short.historyIdentity !== null);
+  }
+
+  function triggerDepthProbes(
+    rows: readonly FundingArbOpportunityRow[],
+    snap: FundingArbMarketSnapshot,
+    query: FundingArbStateQuery,
+  ): void {
+    if (query.execMode !== 'taker') return;
+    // 每次读取最多复核 4 组：前两行，加上排在前面的待核行（含到龄退回待核的行）。
+    let topProbes = 0, pendingProbes = 0;
+    for (const row of rows) {
+      const legs = snap.byAsset.get(row.assetKey);
+      const a = legs?.find(leg => leg.venue === row.longVenue), b = legs?.find(leg => leg.venue === row.shortVenue);
+      if (!a || !b) continue;
+      if (row.anyClosed || !row.cost.complete || row.book.crossCurrency
+        || row.stability?.directionFlipped || a.venue === 'variational' || b.venue === 'variational') continue;
+      const top = topProbes < 2;
+      if (!top && (pendingProbes >= 2 || row.economics.depthStatus !== 'pending')) continue;
+      if (top) topProbes++;
+      else pendingProbes++;
+      void depth.inspect(a, b, query.notional);
+    }
   }
 
   function buildStateView(partialQuery?: Partial<FundingArbStateQuery>, viewOpts?: { touch?: boolean }): FundingArbStateView {
@@ -629,6 +657,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       if (viewOpts?.touch) {
         const snap = reageSnapshot(rawSnapshot, ts);
         history.prioritize(cachedStateView.view.rows, query.window);
+        triggerDepthProbes(cachedStateView.view.rows, snap, query);
         const liquidityLegs: FundingArbVenueLeg[] = [];
         for (let idx = 0; idx < cachedStateView.view.rows.length && idx < LIQUIDITY_PAGE_ROWS; idx++) {
           const r = cachedStateView.view.rows[idx]!;
@@ -655,8 +684,20 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       watchlistMap.set(`${r.assetKey}\0${r.longVenue}\0${r.shortVenue}`, r.id);
     }
 
-    const lookupStability = (assetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId, window: FundingArbWindow) =>
-      store.pairStability(assetKey, longVenue, shortVenue, window, ts);
+    const SAMPLED_STALE_MS = 30 * 60_000;
+    let sampledValidUntil = Infinity;
+    const boundSampled = (latestAt: number) => {
+      if (!Number.isFinite(latestAt) || latestAt <= 0) return;
+      let edge: number | null = null;
+      if (latestAt <= ts + 5_000 && ts - latestAt <= SAMPLED_STALE_MS) edge = latestAt + SAMPLED_STALE_MS;
+      else if (latestAt > ts + 5_000) edge = latestAt - 5_001;
+      if (edge !== null && edge >= ts && edge < sampledValidUntil) sampledValidUntil = edge;
+    };
+    const lookupStability = (assetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId, window: FundingArbWindow) => {
+      const stability = store.pairStability(assetKey, longVenue, shortVenue, window, ts);
+      if (stability) boundSampled(stability.latestAt);
+      return stability;
+    };
 
     const lookupSettled = history.lookup(ts);
     const lookupSettledStatus = history.status(ts);
@@ -676,29 +717,22 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const { totalFiltered, totalPages, rows, multiVenueAssets, totalCandidatePairs, highStabilityPairs, strongGapPairs, bestPair } = evaluated;
 
     if (viewOpts?.touch) history.prioritize(rows, query.window);
-    // 每次读取最多复核 4 组：前两行，加上排在前面的待核行（含到龄退回待核的行）。
-    let topProbes = 0, pendingProbes = 0;
     const liquidityLegs: FundingArbVenueLeg[] = [];
     for (const [index, row] of rows.entries()) {
       const legs = snapshot.byAsset.get(row.assetKey);
       const a = legs?.find(leg => leg.venue === row.longVenue), b = legs?.find(leg => leg.venue === row.shortVenue);
       if (!a || !b) continue;
-      attachReturns(row, a, b, query.window, query.varTier, ts);
+      attachReturns(row, a, b, query.window, query.varTier, ts, boundSampled);
       attachLiquidity(row, a, b, query.notional);
       if (index < LIQUIDITY_PAGE_ROWS) liquidityLegs.push(a, b);
-      if (!viewOpts?.touch || query.execMode !== 'taker' || row.anyClosed || !row.cost.complete || row.book.crossCurrency
-        || row.stability?.directionFlipped || a.venue === 'variational' || b.venue === 'variational') continue;
-      const top = topProbes < 2;
-      if (!top && (pendingProbes >= 2 || row.economics.depthStatus !== 'pending')) continue;
-      if (top) topProbes++;
-      else pendingProbes++;
-      void depth.inspect(a, b, query.notional);
     }
+    if (viewOpts?.touch) triggerDepthProbes(rows, snapshot, query);
     const watchlist = evaluateWatchlist(
       snapshot,
       query,
       ts,
       rawSnapshot,
+      boundSampled,
     );
     if (viewOpts?.touch) {
       for (const item of watchlist) {
@@ -746,7 +780,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     if (canCache) {
       const nextBucket = fundingArbBucketFloor(ts) + FUNDING_ARB_STEP_MS - 1;
       const validUntil = Math.min(
-        snapshotExpiryAt(rawSnapshot, ts),
+        snapshotExpiryAt(rawSnapshot, ts, query.holdingHours),
+        sampledValidUntil,
         history.earliestExpiryAt(ts),
         depth.earliestExpiryAt(ts),
         liquidity.earliestExpiryAt(ts),

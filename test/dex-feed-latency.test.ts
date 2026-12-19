@@ -435,3 +435,84 @@ test('R3 P1-23..P1-28 & P2-20 & P2-22：TCP 半关闭发包异常收口、Lighte
     assert.ok(stats.halfLifeMin === null || Number.isFinite(stats.halfLifeMin), 'P2-20：非有限 midBasis 不得把 halfLifeMin 污染为 NaN');
   }
 });
+
+test('#89 P1-3：LighterStream.handleWallRollback 墙钟回拨后，同价 order_book 与非 book market_stats 立即恢复非空 topAt()', () => {
+  let wall = 10_000;
+  let mono = 10_000;
+  const sockets: FakeSocket[] = [];
+  const ls = new LighterStream({
+    venue: 'lighter',
+    connect: () => { const s = new FakeSocket(); sockets.push(s); return s; },
+    now: () => wall,
+    monoNow: () => mono,
+  });
+  try {
+    ls.setDepthMarkets(new Map([[1, 'BTC']]));
+    ls.start();
+    const s = sockets[0]!;
+    s.open();
+
+    // t = 10_000：建立 book 市场（market 1）和非 book 市场（market 2）的一档
+    s.push({
+      type: 'subscribed/market_stats',
+      channel: 'market_stats:all',
+      market_stats: {
+        1: { market_id: 1, best_bid_price: '100', best_ask_price: '100.1', mark_price: '100.05' },
+        2: { market_id: 2, best_bid_price: '50', best_ask_price: '50.1', mark_price: '50.05' },
+      },
+    });
+    s.push({
+      type: 'subscribed/order_book',
+      channel: 'order_book:1',
+      order_book: { nonce: 1, bids: [{ price: '100', size: '5' }], asks: [{ price: '100.1', size: '5' }] },
+    });
+    assert.equal(ls.topAt(1, wall)?.bid, 100);
+    assert.equal(ls.topAt(2, wall)?.bid, 50);
+
+    // 推进至 10_050（此时旧段记录到 lastWallAt = 10_050，旧事件仍在 t = 10_000）
+    wall = 10_050; mono = 10_050;
+    s.push({ type: 'pong' });
+
+    // 场景 A：NTP 墙钟回拨至 10_020（旧事件 10_000 < 新段起点 10_020），随后收到同价 order_book 与同价 market_stats
+    wall = 10_020; mono = 10_060;
+    s.push({
+      type: 'update/order_book',
+      channel: 'order_book:1',
+      order_book: { begin_nonce: 1, nonce: 2, bids: [{ price: '100', size: '6' }], asks: [{ price: '100.1', size: '6' }] },
+    });
+    const bookTopAfterRollback = ls.topAt(1, wall);
+    assert.ok(bookTopAfterRollback !== null, '墙钟回拨后同价 order_book 更新不得令 topAt() 持续返回 null');
+    assert.equal(bookTopAfterRollback.bid, 100);
+    assert.equal(bookTopAfterRollback.ask, 100.1);
+    assert.equal(bookTopAfterRollback.bidSz, 6);
+    assert.equal(bookTopAfterRollback.mark, 100.05);
+
+    wall = 10_021; mono = 10_061;
+    s.push({
+      type: 'update/market_stats',
+      channel: 'market_stats:all',
+      market_stats: { 2: { market_id: 2, best_bid_price: '50', best_ask_price: '50.1' } },
+    });
+    const statsTopAfterRollback = ls.topAt(2, wall);
+    assert.ok(statsTopAfterRollback !== null, '墙钟回拨后同价非 book market_stats 更新不得令 topAt() 持续返回 null');
+    assert.equal(statsTopAfterRollback.bid, 50);
+    assert.equal(statsTopAfterRollback.ask, 50.1);
+
+    // 场景 B：大回拨把旧事件全部截断（wall = 9_900 < 10_000，points 变空）后同价更新同样立即恢复
+    wall = 9_900; mono = 10_070;
+    s.push({
+      type: 'update/order_book',
+      channel: 'order_book:1',
+      order_book: { begin_nonce: 2, nonce: 3, bids: [{ price: '100', size: '7' }], asks: [{ price: '100.1', size: '7' }] },
+    });
+    assert.equal(ls.topAt(1, wall)?.bid, 100, '截断全部旧点后的同价 order_book 更新须立即恢复 topAt()');
+    s.push({
+      type: 'update/market_stats',
+      channel: 'market_stats:all',
+      market_stats: { 2: { market_id: 2, best_bid_price: '50', best_ask_price: '50.1' } },
+    });
+    assert.equal(ls.topAt(2, wall)?.bid, 50, '截断全部旧点后的同价 market_stats 更新须立即恢复 topAt()');
+  } finally {
+    ls.close();
+  }
+});

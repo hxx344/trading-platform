@@ -1084,9 +1084,18 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       if (isFreshPerpTime(r.updatedAt, at)) boundExpiry(r.updatedAt + 5 * 60_000);
     }
     if (watched.length > 0) {
-      // 有观察币时，实时永续报价或小时桶推进会导致视图变化，限制短期缓存窗口以保证实时性。
+      // 有观察币时，实时永续报价、估值过期、DefiLlama 冷却结束或小时桶推进会导致视图变化，均须纳入缓存过期边界。
       const nextHour = (Math.floor(at / 3_600_000) + 1) * 3_600_000 - 1;
       boundExpiry(nextHour);
+      const defillamaCooldown = clients.getCooldownSnapshot().defillama ?? null;
+      if (defillamaCooldown && defillamaCooldown > at) boundExpiry(defillamaCooldown - 1);
+      for (const token of watched) {
+        if (!token.enabled || !token.llamaSlug) continue;
+        const rt = runtimeByTokenId.get(token.id);
+        if (!rt?.lastValuationAt || rt.valuationSlug !== token.llamaSlug || rt.valuationError) continue;
+        if (rt.lastValuationAt > at) boundExpiry(rt.lastValuationAt - 1);
+        else if (at - rt.lastValuationAt <= VALUATION_FRESH_MS) boundExpiry(rt.lastValuationAt + VALUATION_FRESH_MS);
+      }
       if (samplingEnabled && options.perpetualQuotes) boundExpiry(at + 1_000);
     }
 

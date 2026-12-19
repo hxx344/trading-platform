@@ -1318,3 +1318,60 @@ test('token-regime stateView 未变更时复用不可变缓存命中 204，写�
     }
   });
 });
+
+test('#90 P2-5：token-regime 暂停采样或无 perpetualQuotes 时，cachedStateView 覆盖 DefiLlama 估值过期与冷却结束边界', async () => {
+  await withTempDir('tp-token-regime-p25-', async dir => {
+    let clock = Date.UTC(2026, 11, 20, 12, 5, 0); // 距下一整点 13:00 有 55 分钟
+    let defillamaCooldown: number | null = null;
+    const store = createTokenRegimeStore({ dir });
+    store.saveWatchedToken({ id: 'aave', symbol: 'AAVE', llamaSlug: 'aave', chains: [] }, clock);
+    const feed = createTokenRegimeFeed({
+      dir,
+      store,
+      now: () => clock,
+      log: () => {},
+      clients: {
+        fetchBulkPerpMarkets: async () => ({ rows: [], venueStatus: {} }),
+        fetchBinanceOpenInterestBatch: async () => new Map(),
+        fetchTokenPerpHistory: async () => [],
+        scanErc20Transfers: async () => ({ ok: true, events: [], lastBlock: 1, lastBlockHash: null, reorgDetected: false, truncated: false, endpointLabel: 'mock', error: null }),
+        fetchHolders: async () => ({ ok: true, sourceMode: 'blockscout_v2', top10Pct: null, top20Pct: null, totalSupply: null, holders: [], error: null, blockscoutCooldownUntil: null }),
+        fetchDexScreenerBatch: async () => ({ byAddress: new Map(), error: null }),
+        fetchLlamaValuation: async () => ({ ok: true, tvlUsd: 10_000_000, fdvUsd: 50_000_000, mcapUsd: 40_000_000, source: 'mock', error: null }),
+        searchCandidates: async q => ({ query: q, contracts: [], protocols: [], errors: [] }),
+        getCooldownSnapshot: (): Record<string, number> => (defillamaCooldown !== null ? { defillama: defillamaCooldown } : {}),
+        close: async () => {},
+      },
+    });
+    try {
+      // 完成一次采样获得新鲜估值（lastValuationAt = 12:05:00），再暂停采样并进入 DefiLlama 冷却（无 perpetualQuotes）
+      await feed.pollOnce();
+      store.saveSampling({ samplingEnabled: false }, clock);
+      defillamaCooldown = clock + 10_000;
+
+      // 1) 冷却结束边界：12:05:00 时处于冷却期 -> 12:05:11 越过 cooldownUntil，须立即失效缓存并清除冷却错误
+      const vCool = feed.stateView();
+      const valCool = vCool.sources.find(s => s.key === 'defillama')!;
+      assert.equal(valCool.ok, false);
+      assert.match(valCool.error ?? '', /DefiLlama 冷却中/);
+
+      clock += 11_000; // 12:05:11 > 12:05:10（仍在同一小时内）
+      defillamaCooldown = null;
+      const vAfterCool = feed.stateView();
+      assert.notEqual(vAfterCool, vCool, '越过 DefiLlama 冷却结束边界时必须失效缓存');
+      const valFresh = vAfterCool.sources.find(s => s.key === 'defillama')!;
+      assert.equal(valFresh.ok, true);
+      assert.equal(valFresh.error, null);
+
+      // 2) 估值过期边界（VALUATION_FRESH_MS = 20m）：12:25:01 越过 12:05:00 + 20m（仍在 12:xx 同一小时内），须立即失效缓存并报估值已过期
+      clock = Date.UTC(2026, 11, 20, 12, 25, 1);
+      const vExpired = feed.stateView();
+      assert.notEqual(vExpired, vAfterCool, '越过 DefiLlama 估值有效期时必须失效缓存');
+      const valExpired = vExpired.sources.find(s => s.key === 'defillama')!;
+      assert.equal(valExpired.ok, false);
+      assert.match(valExpired.error ?? '', /估值已过期/);
+    } finally {
+      feed.close();
+    }
+  });
+});

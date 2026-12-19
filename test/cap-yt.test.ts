@@ -2024,3 +2024,76 @@ test('cap-yt 非外推状态下复用不可变缓存命中 204，写入或陈旧
     }
   });
 });
+
+test('#90 P2-4：cap-yt snapshotStaticValidUntil 正确覆盖超前未来时间戳追平与 campaign.startMs 启动边界', async () => {
+  // 1) 超前 >5s 的时间戳（如轮询于 t0 写入后发生 20s 墙钟回拨，使 src.at > at + 5_000）：
+  //    时钟追平至 <=5s 及追平至 t0 时必须失效静态缓存，不得冻结至 src.at + maxAge
+  await withTempDir('tp-cap-yt-p24-future-', async dir => {
+    const t0 = CAP_YT_CAMPAIGN.maturityMs + 60_000;
+    let clock = t0;
+    const store = createCapYtStore({ dir, log: () => {} });
+    const stubClients: CapYtClients = {
+      fetchOnchainYt: async () => ({ endpointLabel: 'mock-rpc', totalSupply: 18_000_000, balances: new Map(), blockNumber: 100, blockTimestamp: clock, morphoCore: null }),
+      fetchCapCampaign: async () => ({ asOf: new Date(clock - 1_000).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 15_000_000, holders: 100, cumulativeCapAllocated: 15_000_000 }),
+      fetchCapAccount: async () => ({ asOf: new Date(clock - 1_000).toISOString(), ytBalance: 0, ytTotal: 15_000_000, allocatedShare: 0, cumulativeCapAllocated: 0 }),
+      fetchCapTimeseries: async () => [],
+      fetchPendleMarket: async () => ({ ytPriceUsd: 0.01, ptPriceUsd: 0.99, syPriceUsd: 1, impliedApy: 0.02, underlyingApy: 0.01, liquidityUsd: 1e6, volume24hUsd: 1e5, totalTvlUsd: 2e6 }),
+      fetchCapPriceAndFunding: async () => ({ capPriceUsd: 0.055, capPriceSource: 'Gate', capPriceAt: clock, funding: [], errors: [] }),
+      fetchMorphoMarkets: async () => ({ ok: true, discoveryComplete: true, markets: [], detail: 'ok', error: null }),
+    };
+    const feed = createCapYtFeed({ store, clients: stubClients, now: () => clock, log: () => {} });
+    try {
+      await feed.refreshNow();
+      // 模拟时钟回拨 20s（此时所有 src.at === t0 > clock + 5_000）
+      clock = t0 - 20_000;
+      const vRollback = feed.view();
+      assert.equal(vRollback.sources.price.ok, false, '超前 >5s 时 CAP 价格源应标不可用');
+      assert.equal(vRollback.stale, true);
+
+      // 推进 16s（现为 t0 - 4s，越过 src.at - 5_001 边界）：静态缓存必须失效
+      clock = t0 - 4_000;
+      const vCaught5s = feed.view();
+      assert.notEqual(vCaught5s, vRollback, '未来时间戳追平进 <=5s 窗口后必须失效静态缓存');
+
+      // 推进至 t0（at === src.at）：capYtFreshAt 恢复新鲜，price/cap 恢复 ok=true、stale=false
+      clock = t0;
+      const vRecovered = feed.view();
+      assert.notEqual(vRecovered, vCaught5s, '追平至未来时间戳本身时必须失效静态缓存并恢复新鲜');
+      assert.equal(vRecovered.sources.price.ok, true);
+      assert.equal(vRecovered.stale, false);
+    } finally {
+      feed.close();
+      store.close();
+    }
+  });
+
+  // 2) 活动开始前（at < campaign.startMs）：跨越 campaign.startMs 时必须失效静态缓存并切入活动外推态
+  await withTempDir('tp-cap-yt-p24-start-', async dir => {
+    let clock = CAP_YT_CAMPAIGN.startMs - 5_000;
+    const store = createCapYtStore({ dir, log: () => {} });
+    const stubClients: CapYtClients = {
+      fetchOnchainYt: async () => ({ endpointLabel: 'mock-rpc', totalSupply: 18_000_000, balances: new Map(), blockNumber: 100, blockTimestamp: clock, morphoCore: null }),
+      fetchCapCampaign: async () => ({ asOf: new Date(clock - 1_000).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 15_000_000, holders: 100, cumulativeCapAllocated: 0 }),
+      fetchCapAccount: async () => ({ asOf: new Date(clock - 1_000).toISOString(), ytBalance: 0, ytTotal: 15_000_000, allocatedShare: 0, cumulativeCapAllocated: 0 }),
+      fetchCapTimeseries: async () => [],
+      fetchPendleMarket: async () => ({ ytPriceUsd: 0.04, ptPriceUsd: 0.96, syPriceUsd: 1, impliedApy: 0.12, underlyingApy: 0.07, liquidityUsd: 1e6, volume24hUsd: 1e5, totalTvlUsd: 2e6 }),
+      fetchCapPriceAndFunding: async () => ({ capPriceUsd: 0.055, capPriceSource: 'Gate', capPriceAt: clock, funding: [], errors: [] }),
+      fetchMorphoMarkets: async () => ({ ok: true, discoveryComplete: true, markets: [], detail: 'ok', error: null }),
+    };
+    const feed = createCapYtFeed({ store, clients: stubClients, now: () => clock, log: () => {} });
+    try {
+      await feed.refreshNow();
+      const vBefore = feed.view();
+      clock += 2_000; // 仍在 startMs 之前（startMs - 3s）：命中静态缓存
+      assert.equal(feed.view(), vBefore);
+
+      clock = CAP_YT_CAMPAIGN.startMs + 2_000; // 跨越 campaign.startMs
+      const vAfter = feed.view();
+      assert.notEqual(vAfter, vBefore, '跨越 campaign.startMs 后必须失效静态缓存');
+      assert.equal(vAfter.generatedAt, clock);
+    } finally {
+      feed.close();
+      store.close();
+    }
+  });
+});

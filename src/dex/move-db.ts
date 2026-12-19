@@ -20,10 +20,19 @@ export interface Header { missing: boolean; bytes: number; sha256: string; count
 function openOwned(path: string, flags: number): number | null {
   let fd: number;
   try { fd = openSync(path, flags | constants.O_NOFOLLOW); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw new Error(`${path} 无法安全打开：${(error as Error).message}`); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return null;
+    if (code === 'ELOOP' || code === 'EMLINK') throw new Error(`${path} 是符号链接，无法安全打开：${(error as Error).message}`);
+    throw new Error(`${path} 无法安全打开：${(error as Error).message}`);
+  }
   const stat = fstatSync(fd);
   const uid = typeof process.getuid === 'function' ? process.getuid() : stat.uid;
-  if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== uid) { closeSync(fd); throw new Error(`${path} 不是本账户独有的普通文件，已拒绝`); }
+  if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== uid) {
+    closeSync(fd);
+    if (stat.isFile() && stat.nlink !== 1) throw new Error(`${path} 存在硬链接（链接数 ${stat.nlink}），不是本账户独有的普通文件，已拒绝`);
+    throw new Error(`${path} 不是本账户独有的普通文件，已拒绝`);
+  }
   return fd;
 }
 

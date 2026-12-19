@@ -15,7 +15,7 @@ import { DEX_CRASH_REPORT_MS, startDex } from '../src/dex/main.ts';
 import { CRASH_FILE } from '../src/crash-guard.ts';
 import { DEX_ALERT_FORWARD_MAX, createDexLink } from '../src/service/dex.ts';
 import { mergeLiveAlerts } from '../src/varlighter/engine.ts';
-import { routePage, type VarLighterViews } from '../src/dex/host.ts';
+import { openVarLighter, routeDexTrade, routePage, varLighterViews, type VarLighterViews } from '../src/dex/host.ts';
 import { createVarLighterModule } from '../src/dex/modules.ts';
 import { DB_FILE, KEEP_BACKUPS, exportDb, importDb, tableCounts } from '../src/dex/move-db.ts';
 import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DEX_RECONCILE_TIMEOUT_MS, DEX_TOKEN_LEASE_MS, DexError, tokenDigest, type DexStatus, type DexTokenPush } from '../src/dex/protocol.ts';
@@ -706,15 +706,66 @@ test('R3 P2-18：reconcile 超时 >30s、client.close() 立刻中止 status()、
   const logs: string[] = [];
   const secretKey = '0x' + 'ab'.repeat(32);
   const secretAddr = '0x1234567890abcdef1234567890abcdef12345678';
+  let liveKeysCalled = false;
   const fakeViews = {
-    liveKeysSave: async () => { throw new Error(`save failed key=${secretKey} addr=${secretAddr}`); },
+    liveKeys: async () => {
+      liveKeysCalled = true;
+      throw new Error(`save failed key=${secretKey} addr=${secretAddr}`);
+    },
     failure: () => ({ status: 500, body: { code: 'internal', message: '内部错误' }, internal: true }),
   } as unknown as VarLighterViews;
   const errRes = await routePage(fakeViews, { method: 'POST', path: 'live/keys', query: [], body: {} }, line => logs.push(line));
+  assert.equal(liveKeysCalled, true, '必须真实命中 views.liveKeys 路径');
   assert.equal(errRes.status, 500);
-  assert.ok(logs.length > 0);
+  assert.ok(logs.some(line => line.includes('凭据保存发生内部错误（细节已脱敏）')), '日志应包含脱敏固定文案');
   for (const line of logs) {
     assert.ok(!line.includes(secretKey), '日志不得泄露私钥');
     assert.ok(!line.includes(secretAddr), '日志不得泄露地址');
   }
+});
+
+test('#89 P2-2：DEX host/engine liveResume 向后兼容并透传可选整数 expectedHaltSeq', async t => {
+  const dir = makeTempDir('dex-live-resume-seq-');
+  const holder = openVarLighter(dir, offline, () => {});
+  assert.ok(holder.engine, '应成功初始化 VarLighter 引擎');
+  t.after(() => { holder.engine?.close(); removeTempDir(dir); });
+  const views = varLighterViews(holder);
+
+  // 1) 无 body / 空对象向后兼容成功返回 200
+  const okEmpty = await routePage(views, { method: 'POST', path: 'live/resume', query: [], body: {} }, () => {});
+  assert.equal(okEmpty.status, 200);
+
+  // 2) 非法 expectedHaltSeq（负数/小数/字符串/非对象请求体）返回 400 invalid_param
+  for (const badBody of [{ expectedHaltSeq: -1 }, { expectedHaltSeq: 1.5 }, { expectedHaltSeq: '0' }, 'bad']) {
+    const badRes = await routePage(views, { method: 'POST', path: 'live/resume', query: [], body: badBody }, () => {});
+    assert.equal(badRes.status, 400);
+    assert.equal((badRes.body as { code?: string }).code, 'invalid_param');
+  }
+
+  // 3) 过期的 expectedHaltSeq（当前 haltSeq = 0，传 99）经直连与 commands/v1/live-resume 均返回 409 halt_changed
+  const staleDirect = await routePage(views, { method: 'POST', path: 'live/resume', query: [], body: { expectedHaltSeq: 99 } }, () => {});
+  assert.equal(staleDirect.status, 409);
+  assert.equal((staleDirect.body as { code?: string }).code, 'halt_changed');
+
+  const staleCmdInput = { expectedHaltSeq: 99 };
+  const staleCmdRes = await routeDexTrade(views, {
+    method: 'POST',
+    path: 'commands/v1/live-resume',
+    query: [],
+    tradeSubject: 's'.repeat(43),
+    body: { requestId: dexCommandFixtureId('live-resume', staleCmdInput), input: staleCmdInput },
+  }, () => {});
+  assert.equal(staleCmdRes.status, 409);
+  assert.equal((staleCmdRes.body as { code?: string }).code, 'halt_changed');
+
+  // 4) 匹配当前 haltSeq = 0 时经 commands/v1/live-resume 成功恢复 200
+  const okCmdInput = { expectedHaltSeq: 0 };
+  const okCmdRes = await routeDexTrade(views, {
+    method: 'POST',
+    path: 'commands/v1/live-resume',
+    query: [],
+    tradeSubject: 's'.repeat(43),
+    body: { requestId: dexCommandFixtureId('live-resume', okCmdInput), input: okCmdInput },
+  }, () => {});
+  assert.equal(okCmdRes.status, 200);
 });

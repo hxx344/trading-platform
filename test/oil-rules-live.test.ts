@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ContractError } from '../src/contracts.ts';
+import { ContractError, HYNIX_ADR, HYNIX_ORDINARY } from '../src/contracts.ts';
 import { cmp } from '../src/decimal.ts';
 import { createOilRules, type BookRow, type RuleConfig } from '../src/oil/rules.ts';
 import { BLOCKED_NOTIFY_MS, RETRY_MS, beijingDay, type RuleExecutor, type RulePlan } from '../src/oil/rule-live.ts';
@@ -1009,22 +1009,40 @@ test('P1-1 oil-rules.sqlite 全写入口校验 assertWriter 与状态 CAS；失�
     assert.deepEqual(blockedOf(rulesA), blockedBefore, '遇 writer_lost 不得清零 live.blocked');
     assert.equal(live(rulesA).retryAt, null, '遇 writer_lost 不得写入新的 retryAt');
 
-    // 3) 脑裂 CAS：A 持旧状态调用 follow() 时 B 已以同 revision 改写库中 state，A 须被 CAS 拦截不得覆写 B
+    // 3) 脑裂 CAS：
+    // 3a) A 在 follow() 查 jobView 期间（leaseA 仍为 true），B 以同 revision 并发推进库中 state（opening -> holding），
+    //     A 随后执行 save(rule) 直接命中 SQLite `WHERE id=? AND revision=? AND state=?` (changes=0) 拒写，不覆写 B
     exA.previewError = null;
     r.now += RETRY_MS;
     await feed(r, rulesA, OPEN, 2);
     const jobAId = live(rulesA).job!.id;
+    const revBeforeCas = first(rulesA).revision;
     assert.equal(live(rulesA).phase, 'opening');
-    // B 完成任务并推进到 holding（同样保持 revision 不变，模拟脑裂中 B 接管并推进状态）
     const rawJob = exA.jobs.get(jobAId)!;
     exB.jobs.set(jobAId, { ...rawJob, status: 'completed', legs: [{ symbol: 'CLUSDT', filledQuantity: '1', filledBarrels: '1' }, { symbol: 'BZUSDT', filledQuantity: '1', filledBarrels: '1' }] });
-    await rulesB.tick();
-    assert.equal(live(rulesB).phase, 'holding');
-    // 失租的 A 调用 tick() 时被 assertWriter 阻断，绝不覆写 B 的 holding
+    // A 侧认为任务失败（试图退回 idle），但在 A 的 jobView() 返回前 B 同步完成并推进为 holding（保持同 revision）
     exA.finish('failed', ['0', '0']);
+    const origJobViewA = exA.jobView.bind(exA);
+    let racedOnce = false;
+    exA.jobView = (jid: string) => {
+      const res = origJobViewA(jid);
+      if (!racedOnce) {
+        racedOnce = true;
+        // 同步通过独立连接推进 B：模拟双写竞态窗口内同 revision 的 state 已被 B 改写
+        void rulesB.tick();
+      }
+      return res;
+    };
+    await assert.rejects(rulesA.tick(), /规则已被页面或其他实例修改或删除，本轮结果没有写入/);
+    exA.jobView = origJobViewA;
+    assert.equal(racedOnce, true);
+    assert.equal(first(rulesB).revision, revBeforeCas, 'B 状态推进保持同 revision');
+    assert.equal(live(rulesB).phase, 'holding', 'A 被 SQLite CAS (changes=0) 拒写，不得覆写 B 的 holding');
+
+    // 3b) 失租时 round() 入口立即返回不覆写 B 的状态
     leaseA = false;
     await rulesA.tick();
-    assert.equal(live(rulesB).phase, 'holding', '失租实例 A 的 follow() 不得覆写接管实例 B 的持仓状态');
+    assert.equal(live(rulesB).phase, 'holding', '失租实例 A 不得覆写接管实例 B 的持仓状态');
 
     // 4) 失租时 reset / delete / observe / noticeSent 同样被 assertWriter 拦下
     leaseA = true;
@@ -1068,3 +1086,94 @@ test('P2-1 confirmSamples=30 被同合约反向仓位持续阻塞满 30 分钟�
   assert.equal(rules.notices().length, 1, '满 30 分钟应准确生成一条阻塞通知');
   assert.ok(first(rules).events.length <= initialEvents + 2, '不得因误重置而刷事件表');
 }));
+
+test('#89 P2-4：oil/hynix/goldoil sameExchange 校验 error===null，且 hynix balanceView 盘口年龄计入 sourceAt', async () => {
+  let now = Date.UTC(2026, 11, 20, 12, 0, 0);
+  const clock = () => now;
+  let failSymbol: string | null = null;
+  let staleSourceSymbol: string | null = null;
+
+  const makeConn = (prices: Record<string, [string, string]>) => ({
+    venue: 'binance' as const,
+    async quote(symbol: string) {
+      if (symbol === failSymbol) throw new Error(`${symbol} down`);
+      const [bid, ask] = prices[symbol] ?? ['100', '101'];
+      const sourceTime = symbol === staleSourceSymbol ? now - 5_000 : now - 100;
+      return { venue: 'binance' as const, symbol, bid, ask, sourceTime, receivedAt: now, connectionGeneration: 1, sequence: null, complete: true };
+    },
+    async account() {
+      return { venue: 'binance' as const, accountId: SIM_BINDINGS[0].accountId, positionModes: {}, receivedAt: now, positions: [], openOrders: [] };
+    },
+    async instrument(symbol: string) {
+      return {
+        venue: 'binance' as const, symbol, kind: 'linear-perpetual' as const,
+        contractSize: '1', quantityStep: '0.01', minQuantity: '0.01', maxQuantity: '1000',
+        maxMarketQuantity: '1000', tickSize: '0.01', minNotional: '5', settleAsset: 'USDT' as const, catalogVersion: '1',
+      };
+    },
+  });
+
+  // 1) oil sameExchange: 单腿失败后 sell/buy/receivedAt 全置 null
+  const oilMarket = createOilMarket({
+    connectors: [makeConn({ BZUSDT: ['75', '75.1'], CLUSDT: ['70', '70.1'] })],
+    accounts: [SIM_BINDINGS[0]],
+    now: clock,
+  });
+  await oilMarket.refreshQuotes();
+  assert.notEqual(oilMarket.view().sameExchange[0]!.sell, null);
+  assert.notEqual(oilMarket.view().sameExchange[0]!.buy, null);
+  assert.notEqual(oilMarket.view().sameExchange[0]!.receivedAt, null);
+  failSymbol = 'CLUSDT';
+  now += 1_000;
+  await oilMarket.refreshQuotes();
+  assert.deepEqual(
+    [oilMarket.view().sameExchange[0]!.sell, oilMarket.view().sameExchange[0]!.buy, oilMarket.view().sameExchange[0]!.receivedAt],
+    [null, null, null],
+    'oil sameExchange 任一腿失败后不得复用旧槽位产出价差',
+  );
+
+  // 2) goldoil sameExchange: 单腿失败后 ratio/sell/buy/receivedAt 全置 null
+  failSymbol = null;
+  const goldOilMarket = createGoldOilMarket({
+    connectors: [makeConn({ XAUUSDT: ['2600', '2601'], CLUSDT: ['70', '70.1'], BZUSDT: ['75', '75.1'] })],
+    accounts: [SIM_BINDINGS[0]],
+    now: clock,
+  });
+  await goldOilMarket.refreshQuotes();
+  assert.notEqual(goldOilMarket.view().sameExchange[0]!.ratio, null);
+  failSymbol = 'XAUUSDT';
+  now += 1_000;
+  await goldOilMarket.refreshQuotes();
+  for (const row of goldOilMarket.view().sameExchange) {
+    assert.deepEqual([row.ratio, row.sell, row.buy, row.receivedAt], [null, null, null, null], 'goldoil sameExchange 任一腿失败后必须置空');
+  }
+
+  // 3) hynix sameExchange error===null 校验 & balanceView 盘口年龄计入 sourceAt
+  failSymbol = null;
+  const hynixMarket = createHynixMarket({
+    connectors: [makeConn({ [HYNIX_ADR]: ['150', '150.5'], [HYNIX_ORDINARY]: ['1500', '1505'] })],
+    accounts: [SIM_BINDINGS[0]],
+    now: clock,
+  });
+  await Promise.all([hynixMarket.refreshQuotes(), hynixMarket.refreshPositions()]);
+  assert.notEqual(hynixMarket.view().sameExchange[0]!.premium, null);
+  assert.equal(hynixMarket.balanceView({ rebalancePercent: '2', hardPercent: '5', minGapUsdt: '100' })[0]!.status, 'none');
+
+  // 3a) 单腿失败 -> hynix sameExchange 全部置 null
+  failSymbol = HYNIX_ADR;
+  now += 1_000;
+  await hynixMarket.refreshQuotes();
+  const hynixErrRow = hynixMarket.view().sameExchange[0]!;
+  assert.deepEqual([hynixErrRow.premium, hynixErrRow.sell, hynixErrRow.buy, hynixErrRow.receivedAt], [null, null, null, null]);
+
+  // 3b) receivedAt 仍在有效期内（5s <= quoteMaxAge 8.5s），但 sourceAt 比 receivedAt 早 5s（合计 10s > 8.5s）-> 须判为盘口已过期
+  failSymbol = null;
+  staleSourceSymbol = HYNIX_ADR;
+  now += 10_000;
+  await hynixMarket.refreshQuotes();
+  // 此时 ADR: receivedAt = now, sourceAt = now - 5_000; 推进 5_000ms 后 receivedAt 仅 5s（未过期）但 sourceAt 已 10s（> quoteMaxAge）
+  now += 5_000;
+  const balRow = hynixMarket.balanceView({ rebalancePercent: '2', hardPercent: '5', minGapUsdt: '100' })[0]!;
+  assert.equal(balRow.status, 'unavailable');
+  assert.match(balRow.reason ?? '', /盘口已过期/);
+});

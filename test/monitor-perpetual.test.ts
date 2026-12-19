@@ -558,3 +558,164 @@ test('perpetualPriceIdentity 缓存感知原地字段变更，createPerpetualCha
   assert.deepEqual(frame.removed, ['alpha:ETH-PERP']);
   assert.equal(previous.has('alpha:ETH-PERP'), false);
 });
+
+test('#90 P1-6：大分片（>256 合约）断连拆批期间，本地 isBookLive 与远程 IPC 轻量 invalidate 令第 257+ 条合约立即可见失活', async () => {
+  const SHARD1_COUNT = 270;
+  const makeBigShardSetup = () => {
+    let clock = Date.UTC(2026, 11, 20, 12, 0, 0);
+    const sockets: { url: string; readyState: number; closed: boolean; emit(type: string, data?: unknown): void; drop(): void }[] = [];
+    class ShardSocket {
+      readyState = 0; binaryType = 'blob'; closed = false;
+      readonly listeners = new Map<string, ((event: { data: unknown }) => void)[]>();
+      readonly url: string;
+      constructor(url: string) {
+        this.url = url;
+        sockets.push(this);
+        setTimeout(() => { if (!this.closed) { this.readyState = 1; this.emit('open'); } }, 0);
+      }
+      addEventListener(type: string, listener: (event: { data: unknown }) => void): void {
+        this.listeners.set(type, [...this.listeners.get(type) ?? [], listener]);
+      }
+      emit(type: string, data?: unknown): void { for (const listener of this.listeners.get(type) ?? []) listener({ data }); }
+      send(): void {}
+      close(): void { this.closed = true; this.readyState = 3; }
+      drop(): void { this.readyState = 3; this.emit('close'); }
+    }
+    const shard1Markets: PerpetualMarket[] = Array.from({ length: SHARD1_COUNT }, (_, i) => ({
+      id: `alpha:S${i}USDT`, exchange: 'alpha', symbol: `S${i}USDT`, base: `S${i}`, quoteCurrency: 'USDT', multiplier: 1,
+    }));
+    const shard2Market: PerpetualMarket = {
+      id: 'alpha:KEEPUSDT', exchange: 'alpha', symbol: 'KEEPUSDT', base: 'KEEP', quoteCurrency: 'USDT', multiplier: 1,
+    };
+    const options: PerpetualOptions = {
+      exchanges: [{ id: 'alpha', name: 'Alpha', kind: 'cex' }],
+      discover: async () => [...shard1Markets, shard2Market],
+      subscriptions: () => [
+        { url: 'wss://alpha.test/shard-1', markets: shard1Markets, subscribe: [], sendIntervalMs: 1 },
+        { url: 'wss://alpha.test/shard-2', markets: [shard2Market], subscribe: [], sendIntervalMs: 1 },
+      ],
+      parse: ((_ex: string, payload: unknown) => (payload as { updates?: PerpetualUpdate[] }).updates ?? []) as PerpetualOptions['parse'],
+      control: (() => null) as PerpetualOptions['control'],
+      WebSocketImpl: ShardSocket,
+      now: () => clock,
+      retryMs: 60_000,
+      observationIntervalMs: 10,
+      broadcastIntervalMs: 60_000,
+      log: () => {},
+    };
+    const pushAll = () => {
+      const s1 = sockets.find(s => s.url.endsWith('/shard-1') && !s.closed && s.readyState === 1)!;
+      const s2 = sockets.find(s => s.url.endsWith('/shard-2') && !s.closed && s.readyState === 1)!;
+      s1.emit('message', JSON.stringify({
+        updates: shard1Markets.map((m, i) => ({
+          exchange: 'alpha', symbol: m.symbol, base: m.base, quoteCurrency: 'USDT',
+          bid: 100 + i * 0.01, ask: 100.1 + i * 0.01, mark: 100.05 + i * 0.01,
+          fundingRate: 0.0001, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000,
+          sourceTime: clock,
+        })),
+      }));
+      s2.emit('message', JSON.stringify({
+        updates: [{
+          exchange: 'alpha', symbol: 'KEEPUSDT', base: 'KEEP', quoteCurrency: 'USDT',
+          bid: 50, ask: 50.1, mark: 50.05,
+          fundingRate: 0.0002, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000,
+          sourceTime: clock,
+        }],
+      }));
+      return { s1, s2 };
+    };
+    return { options, sockets, pushAll, clock: () => clock, advance: (ms: number) => { clock += ms; } };
+  };
+
+  // 1) 本地模式：270 条合约的大分片断连瞬间（任何 setImmediate 拆批执行之前），第 270 条合约的 book()/liveQuotes() 立即可见失活
+  {
+    const setup = makeBigShardSetup();
+    const perpetual = createPerpetualMonitor(setup.options);
+    try {
+      perpetual.start();
+      await until(() => setup.sockets.filter(s => !s.closed && s.readyState === 1).length === 2, '双分片连接就绪');
+      const { s1 } = setup.pushAll();
+      await until(() => perpetual.book('alpha', 'S269USDT') !== null && perpetual.book('alpha', 'KEEPUSDT') !== null, '全量合约盘口入库');
+      assert.equal(perpetual.liveQuotes().find(q => q.symbol === 'S269USDT')?.bid !== null, true);
+
+      // 断连 shard-1（shard-2 仍在线，venueLive('alpha') === true），同步立即断言第 270 条合约
+      s1.drop();
+      assert.equal(perpetual.book('alpha', 'S269USDT'), null, '本地模式大分片断连瞬间第 257+ 条合约 book() 必须立即返回 null');
+      const liveAfterDrop = perpetual.liveQuotes();
+      const q269 = liveAfterDrop.find(q => q.symbol === 'S269USDT');
+      assert.ok(q269);
+      assert.equal(q269.bid, null, '第 257+ 条合约断连瞬间 bid 必须置空');
+      assert.equal(q269.ask, null, '第 257+ 条合约断连瞬间 ask 必须置空');
+      assert.equal(q269.fundingRate, null, '第 257+ 条合约断连瞬间 fundingRate 必须置空');
+      assert.equal(q269.mark, null, '第 257+ 条合约断连瞬间 mark 必须置空');
+      assert.notEqual(perpetual.book('alpha', 'KEEPUSDT'), null, '在线分片 shard-2 合约不受影响');
+    } finally {
+      perpetual.stop();
+    }
+  }
+
+  // 2) 远程 IPC 模式（feed === null）：同步推送的轻量 invalidate 键列表使第 257+ 条合约在拆批完成前立即可见失活，且后续拆批不会复活旧 mark
+  {
+    const setup = makeBigShardSetup();
+    const feed = createPerpetualFeed(setup.options);
+    const seenEvents: Array<{ type: string; book?: string[]; funding?: string[]; mark?: string[] }> = [];
+    const remote = createPerpetualMonitor({
+      exchanges: setup.options.exchanges,
+      now: setup.clock,
+      log: () => {},
+      remote: {
+        epoch: () => 'remote-epoch-1',
+        subscribe: (receive) => feed.subscribe(event => {
+          seenEvents.push(event as { type: string; book?: string[]; funding?: string[]; mark?: string[] });
+          receive(event);
+        }),
+        execution: () => ({
+          fx: async () => { throw new Error('unused'); },
+          depth: async () => { throw new Error('unused'); },
+          exit: async () => { throw new Error('unused'); },
+          stop: () => {},
+        }),
+        metrics: async () => { throw new Error('unused'); },
+        funding: async () => { throw new Error('unused'); },
+        price: async () => { throw new Error('unused'); },
+        fundamentals: {
+          refresh: async () => {},
+          get: () => null,
+          describe: (base: string) => ({ base, coinId: null, status: 'pending', reason: 'unused' }),
+        },
+        positioning: async () => { throw new Error('unused'); },
+      },
+    });
+    try {
+      remote.start();
+      await until(() => setup.sockets.filter(s => !s.closed && s.readyState === 1).length === 2, '远程模式双分片连接就绪');
+      const { s1 } = setup.pushAll();
+      await until(() => remote.book('alpha', 'S269USDT') !== null && remote.book('alpha', 'KEEPUSDT') !== null, '远程全量合约盘口入库');
+      assert.equal(feed.isBookLive('alpha:S269USDT'), true);
+
+      seenEvents.length = 0;
+      s1.drop();
+      assert.equal(feed.isBookLive('alpha:S269USDT'), false, '断连后 isBookLive 立即返回 false');
+      const inv = seenEvents.find(e => e.type === 'invalidate');
+      assert.ok(inv, '大分片断连须同步发出轻量 invalidate 事件');
+      assert.equal(inv.book?.includes('alpha:S269USDT'), true);
+      assert.equal(inv.funding?.includes('alpha:S269USDT'), true);
+      assert.equal(inv.mark?.includes('alpha:S269USDT'), true);
+
+      // 拆批 setImmediate 尚未执行前，远程下游第 270 条合约已立即失活
+      assert.equal(remote.book('alpha', 'S269USDT'), null, '远程模式断连瞬间第 257+ 条合约 book() 必须立即返回 null');
+      const q269Sync = remote.liveQuotes().find(q => q.symbol === 'S269USDT')!;
+      assert.deepEqual([q269Sync.bid, q269Sync.ask, q269Sync.fundingRate, q269Sync.mark], [null, null, null, null]);
+      assert.notEqual(remote.book('alpha', 'KEEPUSDT'), null);
+
+      // 待后台 setImmediate 拆批推送完成后，第 270 条合约仍保持失活（不会被旧 quote 复活）
+      await settle();
+      await settle();
+      const q269AfterDrain = remote.liveQuotes().find(q => q.symbol === 'S269USDT')!;
+      assert.deepEqual([q269AfterDrain.bid, q269AfterDrain.ask, q269AfterDrain.fundingRate, q269AfterDrain.mark], [null, null, null, null]);
+    } finally {
+      remote.stop();
+      feed.close();
+    }
+  }
+});

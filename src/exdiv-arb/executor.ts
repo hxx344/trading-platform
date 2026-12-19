@@ -1698,6 +1698,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   async function buildPreview(params: {
     action: 'open' | 'close';
     autoOpen?: ExDivAutoRule;
+    autoCloseFallback?: boolean;
     eventId?: string;
     positionId?: string;
     notionalLeg1Usd?: number;
@@ -1780,9 +1781,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
     if (params.action === 'close' && position) {
       const leg2Step = requirePositiveRule(quote.leg2.stepSize, event.leg2.symbol, 'stepSize');
-      if (event.leg1.venue === 'binance') {
-        requirePositiveRule(quote.leg1.stepSize, event.leg1.symbol, 'stepSize');
-      }
+      const leg1Step = event.leg1.venue === 'hyperliquid-xyz'
+        ? fromUnits(10n ** BigInt(Math.max(0, 18 - Math.max(0, Math.min(8, Math.floor(quote.leg1.szDecimals ?? 2))))))
+        : requirePositiveRule(quote.leg1.stepSize, event.leg1.symbol, 'stepSize');
       const fullLeg1Notional = Number(position.leg1Qty) * leg1Ref;
       const reqNotional = params.notionalLeg1Usd;
       if (reqNotional !== undefined) {
@@ -1794,13 +1795,22 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         leg1Qty = position.leg1Qty;
         leg2Qty = position.leg2Qty;
       } else {
+        const ceilUnitsToStep = (valU: bigint, stepU: bigint): bigint => ((valU + stepU - 1n) / stepU) * stepU;
         let candidateLeg1 = event.leg1.venue === 'hyperliquid-xyz'
           ? formatHlSize(reqNotional / leg1Ref, quote.leg1.szDecimals ?? 2)
           : floorStep(reqNotional / leg1Ref, quote.leg1.stepSize, event.leg1.symbol);
         if (cmp(candidateLeg1, position.leg1Qty) > 0) candidateLeg1 = position.leg1Qty;
-        // P1-7: 分批平仓目标量按步长/minQty 取整后归零或不足最小下单量时必须拒单，严禁静默放大为 100% 全平
+        // P1-7: 手动分批平仓目标量按步长/minQty 取整后归零或不足最小下单量时必须拒单，严禁静默放大为 100% 全平；
+        // L084 / P1-2: 除息后自动减险平仓（autoCloseFallback）退回最小可平量或全平，防止被拆单下限永久死锁。
         if (units(candidateLeg1) <= 0n || (cmp(candidateLeg1, position.leg1Qty) < 0 && belowMinQty(candidateLeg1, quote.leg1.minQty))) {
-          throw new ContractError(400, 'qty_too_small', `分批平仓金额 $${reqNotional} 按 ${event.leg1.symbol} 步长或最小数量取整后过小，请增大分批金额或直接发起全平`);
+          if (!params.autoCloseFallback) {
+            throw new ContractError(400, 'qty_too_small', `分批平仓金额 $${reqNotional} 按 ${event.leg1.symbol} 步长或最小数量取整后过小，请增大分批金额或直接发起全平`);
+          }
+          const step1U = units(leg1Step);
+          const min1Norm = normalizePositiveDecimal(quote.leg1.minQty);
+          const min1U = min1Norm ? units(min1Norm) : step1U;
+          const floorValid1U = ceilUnitsToStep(min1U > step1U ? min1U : step1U, step1U);
+          candidateLeg1 = floorValid1U >= units(position.leg1Qty) ? position.leg1Qty : fromUnits(floorValid1U);
         }
         let candidateLeg2 = floorToStep(
           fromUnits(units(position.leg2Qty) * units(candidateLeg1) / units(position.leg1Qty)),
@@ -1808,48 +1818,79 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         );
         if (cmp(candidateLeg2, position.leg2Qty) > 0) candidateLeg2 = position.leg2Qty;
         if (units(candidateLeg2) <= 0n || (cmp(candidateLeg2, position.leg2Qty) < 0 && belowMinQty(candidateLeg2, quote.leg2.minQty))) {
-          throw new ContractError(400, 'qty_too_small', `分批平仓金额 $${reqNotional} 折算 ${event.leg2.symbol} 数量为 0 或低于最小下单数量，请增大分批金额或直接发起全平`);
-        }
-        const rem1 = sub(position.leg1Qty, candidateLeg1);
-        const rem2 = sub(position.leg2Qty, candidateLeg2);
-        const leg1RemTooSmall = units(rem1) === 0n
-          || belowMinQty(rem1, quote.leg1.minQty)
-          || (quote.leg1.minNotional !== null && quote.leg1.minNotional > 0 && Number(rem1) * leg1MinNotionalPx < quote.leg1.minNotional);
-        const leg2RemTooSmall = units(rem2) === 0n
-          || belowMinQty(rem2, quote.leg2.minQty)
-          || (quote.leg2.minNotional !== null && quote.leg2.minNotional > 0 && Number(rem2) * leg2MinNotionalPx < quote.leg2.minNotional);
-        if (leg1RemTooSmall || leg2RemTooSmall) {
-          // 残余防尘守卫（L227）：若拆单后会留下无法再平的零头，则优先归并全平（整仓在合理上限内）或回退保底残余
-          if (fullLeg1Notional <= Math.max(settings.maxSingleNotionalUsd, reqNotional * 1.5)) {
-            leg1Qty = position.leg1Qty;
-            leg2Qty = position.leg2Qty;
+          if (!params.autoCloseFallback) {
+            throw new ContractError(400, 'qty_too_small', `分批平仓金额 $${reqNotional} 折算 ${event.leg2.symbol} 数量为 0 或低于最小下单数量，请增大分批金额或直接发起全平`);
+          }
+          const step1U = units(leg1Step);
+          const step2U = units(leg2Step);
+          const min2Norm = normalizePositiveDecimal(quote.leg2.minQty);
+          const min2U = min2Norm ? units(min2Norm) : step2U;
+          const floorValid2U = ceilUnitsToStep(min2U > step2U ? min2U : step2U, step2U);
+          const pos1U = units(position.leg1Qty);
+          const pos2U = units(position.leg2Qty);
+          const needed1U = pos2U > 0n ? (floorValid2U * pos1U + pos2U - 1n) / pos2U : pos1U;
+          const raised1U = ceilUnitsToStep(needed1U, step1U);
+          if (raised1U >= pos1U) {
+            candidateLeg1 = position.leg1Qty;
+            candidateLeg2 = position.leg2Qty;
           } else {
-            const reserve1Usd = Math.max(quote.leg1.minNotional ?? 0, Number(normalizePositiveDecimal(quote.leg1.minQty) ?? '0') * leg1Ref, 10) * 1.1;
-            const reserve2Usd = Math.max(quote.leg2.minNotional ?? 0, Number(normalizePositiveDecimal(quote.leg2.minQty) ?? '0') * leg2Ref, 10) * 1.1;
-            const maxNotionalKeep1 = fullLeg1Notional - reserve1Usd;
-            const fullLeg2Notional = Number(position.leg2Qty) * leg2Ref;
-            const maxRatioKeep2 = fullLeg2Notional > 0 ? Math.max(0, (fullLeg2Notional - reserve2Usd) / fullLeg2Notional) : 0;
-            const safeNotional = Math.min(reqNotional, maxNotionalKeep1, fullLeg1Notional * maxRatioKeep2);
-            const shrunkLeg1 = safeNotional > 0
-              ? (event.leg1.venue === 'hyperliquid-xyz'
-                ? formatHlSize(safeNotional / leg1Ref, quote.leg1.szDecimals ?? 2)
-                : floorStep(safeNotional / leg1Ref, quote.leg1.stepSize, event.leg1.symbol))
-              : '0';
-            const shrunkLeg2 = units(shrunkLeg1) > 0n
-              ? floorToStep(fromUnits(units(position.leg2Qty) * units(shrunkLeg1) / units(position.leg1Qty)), leg2Step)
-              : '0';
-            if (units(shrunkLeg1) > 0n && units(shrunkLeg2) > 0n
-              && !belowMinQty(shrunkLeg1, quote.leg1.minQty) && !belowMinQty(shrunkLeg2, quote.leg2.minQty)
-              && cmp(shrunkLeg1, position.leg1Qty) < 0 && cmp(shrunkLeg2, position.leg2Qty) < 0) {
-              leg1Qty = shrunkLeg1;
-              leg2Qty = shrunkLeg2;
-            } else {
-              throw new ContractError(400, 'qty_too_small', '该分批平仓金额无法在不遗留不可平零头的前提下拆分，请调整分批金额或直接发起全平');
+            candidateLeg1 = fromUnits(raised1U);
+            candidateLeg2 = floorToStep(fromUnits(pos2U * raised1U / pos1U), leg2Step);
+            if (cmp(candidateLeg2, position.leg2Qty) > 0) candidateLeg2 = position.leg2Qty;
+            if (units(candidateLeg2) <= 0n || (cmp(candidateLeg2, position.leg2Qty) < 0 && belowMinQty(candidateLeg2, quote.leg2.minQty))) {
+              candidateLeg1 = position.leg1Qty;
+              candidateLeg2 = position.leg2Qty;
             }
           }
+        }
+        if (params.autoCloseFallback && (cmp(candidateLeg1, position.leg1Qty) >= 0 || cmp(candidateLeg2, position.leg2Qty) >= 0)) {
+          leg1Qty = position.leg1Qty;
+          leg2Qty = position.leg2Qty;
         } else {
-          leg1Qty = candidateLeg1;
-          leg2Qty = candidateLeg2;
+          const rem1 = sub(position.leg1Qty, candidateLeg1);
+          const rem2 = sub(position.leg2Qty, candidateLeg2);
+          const leg1RemTooSmall = units(rem1) === 0n
+            || belowMinQty(rem1, quote.leg1.minQty)
+            || (quote.leg1.minNotional !== null && quote.leg1.minNotional > 0 && Number(rem1) * leg1MinNotionalPx < quote.leg1.minNotional);
+          const leg2RemTooSmall = units(rem2) === 0n
+            || belowMinQty(rem2, quote.leg2.minQty)
+            || (quote.leg2.minNotional !== null && quote.leg2.minNotional > 0 && Number(rem2) * leg2MinNotionalPx < quote.leg2.minNotional);
+          if (leg1RemTooSmall || leg2RemTooSmall) {
+            // 残余防尘守卫（L227）：若拆单后会留下无法再平的零头，则优先归并全平（整仓在合理上限内）或回退保底残余
+            if (fullLeg1Notional <= Math.max(settings.maxSingleNotionalUsd, reqNotional * 1.5)) {
+              leg1Qty = position.leg1Qty;
+              leg2Qty = position.leg2Qty;
+            } else {
+              const reserve1Usd = Math.max(quote.leg1.minNotional ?? 0, Number(normalizePositiveDecimal(quote.leg1.minQty) ?? '0') * leg1Ref, 10) * 1.1;
+              const reserve2Usd = Math.max(quote.leg2.minNotional ?? 0, Number(normalizePositiveDecimal(quote.leg2.minQty) ?? '0') * leg2Ref, 10) * 1.1;
+              const maxNotionalKeep1 = fullLeg1Notional - reserve1Usd;
+              const fullLeg2Notional = Number(position.leg2Qty) * leg2Ref;
+              const maxRatioKeep2 = fullLeg2Notional > 0 ? Math.max(0, (fullLeg2Notional - reserve2Usd) / fullLeg2Notional) : 0;
+              const safeNotional = Math.min(reqNotional, maxNotionalKeep1, fullLeg1Notional * maxRatioKeep2);
+              const shrunkLeg1 = safeNotional > 0
+                ? (event.leg1.venue === 'hyperliquid-xyz'
+                  ? formatHlSize(safeNotional / leg1Ref, quote.leg1.szDecimals ?? 2)
+                  : floorStep(safeNotional / leg1Ref, quote.leg1.stepSize, event.leg1.symbol))
+                : '0';
+              const shrunkLeg2 = units(shrunkLeg1) > 0n
+                ? floorToStep(fromUnits(units(position.leg2Qty) * units(shrunkLeg1) / units(position.leg1Qty)), leg2Step)
+                : '0';
+              if (units(shrunkLeg1) > 0n && units(shrunkLeg2) > 0n
+                && !belowMinQty(shrunkLeg1, quote.leg1.minQty) && !belowMinQty(shrunkLeg2, quote.leg2.minQty)
+                && cmp(shrunkLeg1, position.leg1Qty) < 0 && cmp(shrunkLeg2, position.leg2Qty) < 0) {
+                leg1Qty = shrunkLeg1;
+                leg2Qty = shrunkLeg2;
+              } else if (params.autoCloseFallback) {
+                leg1Qty = position.leg1Qty;
+                leg2Qty = position.leg2Qty;
+              } else {
+                throw new ContractError(400, 'qty_too_small', '该分批平仓金额无法在不遗留不可平零头的前提下拆分，请调整分批金额或直接发起全平');
+              }
+            }
+          } else {
+            leg1Qty = candidateLeg1;
+            leg2Qty = candidateLeg2;
+          }
         }
       }
     } else {
@@ -4773,7 +4814,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
                   const openOrdersValid = Array.isArray(openOrdersRaw)
                     && !(openOrdersRaw as Record<string, unknown>[]).some(o => {
                       if (!o || typeof o !== 'object') return true;
-                      const coin = typeof o.coin === 'string' ? o.coin : '';
+                      const coin = typeof o.coin === 'string' ? o.coin.trim() : '';
+                      if (!coin) return true;
                       const cloid = typeof o.cloid === 'string' ? o.cloid.toLowerCase() : '';
                       return coin === pos.leg1Symbol
                         || stillUncertain.some(l => cloid !== '' && cloid === l.clientOrderId.toLowerCase());
@@ -5114,13 +5156,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         if (ruleNow >= exitTimeMs && openPositions.length > 0 && !hasAttention) {
           let completedCount = 0;
           let attentionCount = 0;
-          const closeSliceCap = effectiveSliceCap;
+          // L084 / P1-2: 自动减险平仓不受全局开仓上限 maxSingleNotionalUsd 压低，且分批遇 qty_too_small 退回最小可平量或全平
+          const closeSliceCap = rule.sliceNotionalUsd;
           for (const pos of openPositions) {
-            const needSliceClose = pos.notionalLeg1Usd > closeSliceCap + 1e-6;
+            const needSliceClose = closeSliceCap >= 10 && pos.notionalLeg1Usd > closeSliceCap + 1e-6;
             const checked = await buildPreview({
               action: 'close',
               positionId: pos.id,
-              ...(needSliceClose ? { notionalLeg1Usd: closeSliceCap } : {}),
+              ...(needSliceClose ? { notionalLeg1Usd: closeSliceCap, autoCloseFallback: true } : {}),
               signal,
             });
             const res = await executePreview({

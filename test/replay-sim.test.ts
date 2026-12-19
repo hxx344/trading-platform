@@ -1504,3 +1504,89 @@ test('有界录制器异步 gzip 背压合并、非阻塞落盘与停服 closeAs
     removeTempDir(dir);
   }
 });
+
+test('#90 P1-9：同步 close() 与在途异步 gzip 落盘竞态不丢尾部事件，且配额降级后在途异步写入绝不落盘', async () => {
+  const dir = makeTempDir('tp-replay-p19-race-');
+  try {
+    const recDir = join(dir, 'recordings');
+    const baseTs = 1_766_100_000_000;
+
+    // 1) 多轮交错时序（立即 close / setImmediate 延迟 1..4 拍后 close）：在途异步 gzip 落盘绝不覆写同步 close() 终版
+    for (let delayTicks = 0; delayTicks <= 4; delayTicks++) {
+      const fileName = `race-close-${delayTicks}.jsonl.gz`;
+      const rec = createBoundedRecorder({
+        dir: recDir,
+        fileName,
+        meta: { datasetId: `race-${delayTicks}`, title: 'Sync Close Race', createdAt: baseTs, instruments: sampleMeta().instruments },
+        maxFileBytes: 16 * 1024 * 1024,
+        maxTotalBytes: 64 * 1024 * 1024,
+      });
+      for (let i = 0; i < 1_500; i++) {
+        assert.equal(rec.record({
+          type: 'quote',
+          venue: 'binance',
+          symbol: 'BZUSDT',
+          sourceTs: baseTs + i,
+          recvTs: baseTs + i,
+          bid: (74 + (i % 40) * 0.01).toFixed(2),
+          ask: (74.02 + (i % 40) * 0.01).toFixed(2),
+        }), true);
+      }
+      assert.equal(rec.flush(), true); // 启动在途异步 gzip 落盘（targetCount = 1501 含 meta）
+      for (let t = 0; t < delayTicks; t++) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      // 主线程同步追加 5 条尾部事件并立刻同步 close()
+      for (let k = 0; k < 5; k++) {
+        assert.equal(rec.record({
+          type: 'quote',
+          venue: 'binance',
+          symbol: 'BZUSDT',
+          sourceTs: baseTs + 2_000 + k,
+          recvTs: baseTs + 2_000 + k,
+          bid: (88 + k * 0.01).toFixed(2),
+          ask: (88.02 + k * 0.01).toFixed(2),
+        }), true);
+      }
+      assert.equal(rec.close(), true);
+      assert.equal(await rec.drain(), true);
+
+      const parsed = parseRecordingBuffer(readFileSync(join(recDir, fileName)));
+      assert.equal(parsed.malformedLines, 0);
+      assert.equal(parsed.events.length, 1_505, `delayTicks=${delayTicks}: 同步 close() 终版不得被在途旧 flush 覆写丢数据`);
+      const last = parsed.events[parsed.events.length - 1]!;
+      assert.equal(last.type === 'quote' ? last.bid : null, '88.04');
+    }
+
+    // 2) 配额降级后在途异步写入绝不落盘或篡改 fileBytes：
+    //    先录 2 条小事件启动异步 flush（此时未超 1024B，committedLineCount=0），再写大文件超过 maxTotalBytes 触发同步 close() 降级
+    const degradeDir = makeTempDir('tp-replay-p19-degrade-');
+    try {
+      const degRecDir = join(degradeDir, 'recordings');
+      const recDeg = createBoundedRecorder({
+        dir: degRecDir,
+        fileName: 'race-degrade.jsonl',
+        meta: { datasetId: 'deg', title: 'Degrade Race', createdAt: baseTs, instruments: [] },
+        maxFileBytes: 1_024,
+        maxTotalBytes: 1_024,
+      });
+      assert.equal(recDeg.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 1, recvTs: baseTs + 1, bid: '74.10', ask: '74.12' }), true);
+      assert.equal(recDeg.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 2, recvTs: baseTs + 2, bid: '74.20', ask: '74.22' }), true);
+      assert.equal(recDeg.flush(), true); // 启动在途异步写（targetCount = 3，未超 1024B）
+      // 模拟目录中瞬间出现另一个已占满总配额的旧录制文件，随后同步 close() -> flushSync() 命中目录配额降级（committedLineCount 保持 0）
+      writeFileSync(join(degRecDir, 'existing.jsonl'), Buffer.alloc(1_024, 0x61));
+      assert.equal(recDeg.close(), false, '总配额超限时同步 close() 应降级返回 false');
+      assert.ok(recDeg.stats().degradedReason !== null);
+      // 删掉占位文件后让在途异步 flush 恢复运行：因 degradedReason !== null，绝不可把先前 2 条落盘或改写 fileBytes
+      rmSync(join(degRecDir, 'existing.jsonl'), { force: true });
+      await recDeg.drain();
+      assert.ok(recDeg.stats().degradedReason !== null);
+      assert.equal(recDeg.stats().fileBytes, 0, '降级后在途异步 flush 不得篡改 fileBytes');
+      assert.equal(existsSync(join(degRecDir, 'race-degrade.jsonl')), false, '降级后在途异步 flush 不得把部分录制文件落盘');
+    } finally {
+      removeTempDir(degradeDir);
+    }
+  } finally {
+    removeTempDir(dir);
+  }
+});

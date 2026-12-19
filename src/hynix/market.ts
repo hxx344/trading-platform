@@ -86,20 +86,21 @@ export function createHynixMarket(options: HynixMarketOptions) {
   const { venues, slot, book, oldest } = reader;
   const now = options.now ?? Date.now;
   const quoteTimeoutMs = options.quoteTimeoutMs ?? MARKET_TIMEOUT_MS, positionsTimeoutMs = options.positionsTimeoutMs ?? POSITIONS_TIMEOUT_MS;
-  const mid = (item: BookSlot): string | null => item.bid !== null && item.ask !== null ? midOf(item.bid, item.ask) : null;
+  const mid = (item: BookSlot): string | null => item.error === null && item.bid !== null && item.ask !== null ? midOf(item.bid, item.ask) : null;
   function view() {
     return {
       ...reader.header(),
       books: venues.flatMap(venue => HYNIX_SYMBOLS.map(symbol => book(venue, symbol))),
       sameExchange: venues.map(venue => {
         const adr = slot(venue, HYNIX_ADR), ordinary = slot(venue, HYNIX_ORDINARY);
+        const valid = adr.error === null && ordinary.error === null;
         const adrMid = mid(adr), ordinaryMid = mid(ordinary);
         return {
           venue,
-          premium: adrMid !== null && ordinaryMid !== null ? premiumPercent(adrMid, ordinaryMid) : null,
-          sell: adr.bid !== null && ordinary.ask !== null ? premiumPercent(adr.bid, ordinary.ask) : null,
-          buy: adr.ask !== null && ordinary.bid !== null ? premiumPercent(adr.ask, ordinary.bid) : null,
-          receivedAt: oldest(adr, ordinary),
+          premium: valid && adrMid !== null && ordinaryMid !== null ? premiumPercent(adrMid, ordinaryMid) : null,
+          sell: valid && adr.bid !== null && ordinary.ask !== null ? premiumPercent(adr.bid, ordinary.ask) : null,
+          buy: valid && adr.ask !== null && ordinary.bid !== null ? premiumPercent(adr.ask, ordinary.bid) : null,
+          receivedAt: valid ? oldest(adr, ordinary) : null,
         };
       }),
       crossExchange: reader.crossExchange(),
@@ -204,7 +205,8 @@ export function createHynixMarket(options: HynixMarketOptions) {
       for (const [symbol, item] of [[HYNIX_ADR, adr], [HYNIX_ORDINARY, ordinary]] as const) {
         if (item.bid === null || item.ask === null || item.receivedAt === null) return unavailable(item.error ? `${symbol} 盘口未取得（${item.error}）` : `${symbol} 盘口未取得`);
         if (item.error !== null) return unavailable(`${symbol} 盘口最近一次读取失败：${item.error}`);
-        if (time - item.receivedAt > quoteMaxAge) return unavailable(`${symbol} 盘口已过期`);
+        const quoteAt = Math.min(item.sourceAt ?? item.receivedAt, item.receivedAt);
+        if (time - quoteAt > quoteMaxAge) return unavailable(`${symbol} 盘口已过期`);
       }
       const adrSlot = rules.get(`${venue}:${HYNIX_ADR}`), ordinarySlot = rules.get(`${venue}:${HYNIX_ORDINARY}`);
       const adrRules = adrSlot?.rules, ordinaryRules = ordinarySlot?.rules;

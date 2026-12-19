@@ -15,7 +15,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { lstat, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { gzip as gzipCallback, gzipSync } from 'node:zlib';
 import { decodeRecordingBuffer, extractWatermarks, legMapKey, streamTypeOf } from './format.ts';
@@ -195,7 +195,8 @@ async function atomicWriteFileAsync(
       await rm(tempPath, { force: true }).catch(() => {});
       return false;
     }
-    await rename(tempPath, targetPath);
+    // 同一微任务内同步完成 renameSync，避免异步 rename 在 libuv 线程池排队期间被同步 close()->flushSync() 插队后覆写终版（#90 P1-9）。
+    renameSync(tempPath, targetPath);
     return true;
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => {});
@@ -407,25 +408,28 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
     if (degradedReason !== null || !realDir || !targetPath) return false;
     if (!dirty) return true;
     const targetCount = lines.length;
+    const isAborted = (): boolean => degradedReason !== null || (closed && targetCount <= committedLineCount);
     try {
       await yieldTick();
-      if (closed && targetCount <= committedLineCount) return degradedReason === null;
+      if (isAborted()) return degradedReason === null;
       const verifiedDir = await assertSafeDirAsync(options.dir);
       if (verifiedDir !== realDir) {
         throw new Error('录制目录路径发生变更');
       }
       await resolveContainedTargetAsync(realDir, options.fileName);
+      if (isAborted()) return degradedReason === null;
 
       const plain = await buildPlainChunked(targetCount);
-      if (closed && targetCount <= committedLineCount) return degradedReason === null;
+      if (isAborted()) return degradedReason === null;
       const out = gzip ? await gzipBufferAsync(plain) : plain;
-      if (closed && targetCount <= committedLineCount) return degradedReason === null;
+      if (isAborted()) return degradedReason === null;
       if (out.byteLength > maxFileBytes) {
         droppedQuota++;
         degrade(`单文件大小 ${out.byteLength} 超过配额上限 ${maxFileBytes}`);
         return false;
       }
       const otherBytes = await directoryUsageBytesAsync(realDir, options.fileName);
+      if (isAborted()) return degradedReason === null;
       if (otherBytes + out.byteLength > maxTotalBytes) {
         droppedQuota++;
         degrade(`录制目录总大小超过配额上限 ${maxTotalBytes}`);
@@ -435,18 +439,18 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
         realDir,
         targetPath,
         out,
-        () => closed && targetCount <= committedLineCount,
+        isAborted,
       );
-      if (written && targetCount >= committedLineCount) {
+      if (written && degradedReason === null && targetCount >= committedLineCount) {
         committedLineCount = targetCount;
         fileBytes = out.byteLength;
         if (lines.length === targetCount) {
           dirty = false;
         }
       }
-      return true;
+      return degradedReason === null;
     } catch (error) {
-      if (closed && targetCount <= committedLineCount) return degradedReason === null;
+      if (isAborted()) return degradedReason === null;
       degrade(error instanceof Error ? error.message : String(error));
       return false;
     }

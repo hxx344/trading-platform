@@ -2908,7 +2908,7 @@ test('R3 P0-8 & P0-9 & P0-10：空侧/倒挂盘口撤销与拒退 BBO、大基�
     const curPair = makePair(1, 2, 2);
     store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [curPair.key], limits: { ...DEFAULT_LIVE_SETTINGS.limits, slippageBps: 50 } }, clock);
     store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 15_000, openSignalMaxLagMs: 5_000, volatilityPauseBps: 0, volatilityPauseSec: 0, missPauseCount: 0, missPauseSec: 0, momentumBlockBps: 0 }, clock);
-    for (const pendingReason of ['盘口为空', '盘口倒挂'] as const) {
+    for (const pendingReason of ['盘口为空', '盘口倒挂', '盘口倒挂，重新订阅'] as const) {
       let sentOrders = 0;
       const trader = createLiveTrader({
         store, keys, now: () => clock, log: () => {},

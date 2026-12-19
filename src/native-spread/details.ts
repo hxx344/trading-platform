@@ -232,6 +232,15 @@ const REQUEST_TIMEOUT_MS = 8_000;
 const VAR_STALE_MS = 10 * 60_000;
 const CEX_STALE_MS = 30_000;
 const MONITOR_FUNDING_MAX_AGE_MS = 120_000;
+const MONITOR_FUNDING_MAX_FUTURE_MS = 5_000;
+
+function isFreshMonitorFunding(monitor: PerpetualQuoteSnapshot | null | undefined, at: number): monitor is PerpetualQuoteSnapshot {
+  if (!monitor) return false;
+  const ts = monitor.fundingAt ?? monitor.receivedAt;
+  if (typeof ts !== 'number' || !Number.isFinite(ts)) return false;
+  const age = at - ts;
+  return age >= -MONITOR_FUNDING_MAX_FUTURE_MS && age <= MONITOR_FUNDING_MAX_AGE_MS;
+}
 const VAR_STATS_TTL_MS = 30_000;
 const VAR_FUNDING_TTL_MS = 15_000;
 const BINANCE_FUNDING_INFO_TTL_MS = 600_000;
@@ -729,8 +738,8 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
           return { kind: 'market' as const, name: VENUE_NAMES[venue], bookRes, contractRes };
         }
         if (venue === 'binance') {
-          const monitorHasFunding = monitor && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null
-            && now() - (monitor.fundingAt ?? monitor.receivedAt) <= MONITOR_FUNDING_MAX_AGE_MS;
+          const monitorHasFunding = isFreshMonitorFunding(monitor, now())
+            && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null;
           const [depthRes, premRes, intervalRes] = await Promise.allSettled([
             publicJson(`https://fapi.binance.com/fapi/v1/depth?symbol=${encodeURIComponent(venueSymbol)}&limit=20`, signal, 1024 * 1024),
             publicJson(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(venueSymbol)}`, signal, 256 * 1024),
@@ -852,7 +861,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
           const nt = normalizeTimestampMs(p.nextFundingTime);
           if (mp !== null) markPrice = formatPriceNumber(mp);
           if (ip !== null) indexPrice = formatPriceNumber(ip);
-          const freshMonitorHours = monitor && monitor.fundingIntervalHours !== null && now() - (monitor.fundingAt ?? monitor.receivedAt) <= MONITOR_FUNDING_MAX_AGE_MS
+          const freshMonitorHours = isFreshMonitorFunding(monitor, now()) && monitor.fundingIntervalHours !== null
             ? monitor.fundingIntervalHours
             : null;
           const hours = (bookAndFund.intervalRes.status === 'fulfilled' ? bookAndFund.intervalRes.value : null) ?? freshMonitorHours;
@@ -865,7 +874,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         } catch (error) {
           warnings.push(`Binance 资金费解析失败：${describe(error)}`);
         }
-      } else if (monitor && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null) {
+      } else if (isFreshMonitorFunding(monitor, now()) && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null) {
         const nums = fundingNumbers(monitor.fundingRate, monitor.fundingIntervalHours);
         funding = { ...nums, nextAt: monitor.nextFundingAt, source: 'monitor' };
       } else {
@@ -913,7 +922,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
             if (!rawBids && b1 !== null) bid = formatPriceNumber(b1);
             if (!rawAsks && a1 !== null) ask = formatPriceNumber(a1);
             const fr = finiteNumber(row.fundingRate);
-            const freshMonitorHours = monitor && monitor.fundingIntervalHours !== null && now() - (monitor.fundingAt ?? monitor.receivedAt) <= MONITOR_FUNDING_MAX_AGE_MS
+            const freshMonitorHours = isFreshMonitorFunding(monitor, now()) && monitor.fundingIntervalHours !== null
               ? monitor.fundingIntervalHours
               : null;
             const hours = finiteNumber(row.fundingIntervalHour) ?? infoMeta?.fundingIntervalHours ?? freshMonitorHours;
@@ -928,7 +937,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         } catch (error) {
           warnings.push(`Bybit 行情/资金费解析失败：${describe(error)}`);
         }
-      } else if (monitor && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null) {
+      } else if (isFreshMonitorFunding(monitor, now()) && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null) {
         const nums = fundingNumbers(monitor.fundingRate, monitor.fundingIntervalHours);
         funding = { ...nums, nextAt: monitor.nextFundingAt, source: 'monitor' };
       } else {
@@ -981,7 +990,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
             const nt = normalizeTimestampMs(row.nextFundingTime);
             let hours = ft !== null && nt !== null && nt > ft ? Math.round(((nt - ft) / 3_600_000) * 1000) / 1000 : null;
             if (hours !== null && (hours < 1 || hours > 24)) hours = null;
-            const freshMonitorHours = monitor && monitor.fundingIntervalHours !== null && now() - (monitor.fundingAt ?? monitor.receivedAt) <= MONITOR_FUNDING_MAX_AGE_MS
+            const freshMonitorHours = isFreshMonitorFunding(monitor, now()) && monitor.fundingIntervalHours !== null
               ? monitor.fundingIntervalHours
               : null;
             hours = hours ?? freshMonitorHours;
@@ -995,7 +1004,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         } catch (error) {
           warnings.push(`OKX 资金费解析失败：${describe(error)}`);
         }
-      } else if (monitor && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null) {
+      } else if (isFreshMonitorFunding(monitor, now()) && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null) {
         const nums = fundingNumbers(monitor.fundingRate, monitor.fundingIntervalHours);
         funding = { ...nums, nextAt: monitor.nextFundingAt, source: 'monitor' };
       } else {
@@ -1015,7 +1024,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     }
 
     // Prefer fresh monitor funding when REST funding missed
-    if (funding.rate === null && monitor && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null) {
+    if (funding.rate === null && isFreshMonitorFunding(monitor, now()) && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null) {
       const nums = fundingNumbers(monitor.fundingRate, monitor.fundingIntervalHours);
       funding = { ...nums, nextAt: monitor.nextFundingAt, source: 'monitor' };
     }

@@ -2472,3 +2472,45 @@ test('var-screener 连续未变更 GET 不递增 directoryRevision、不重扫�
   assert.equal(extQuotesCalls, callsAfterFirst + 1);
   assert.equal(readViewReply(cache, 'var-full', fullVer, vNext).status, 200);
 });
+
+test('#90 P1-8：pollStats() catch 分支网络错误与非法 JSON 均递增 viewRevision，立即可见 rest.error 不被缓存/204 遮蔽', async t => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  let mode: 'ok' | 'network' | 'bad_json' = 'ok';
+  const feed = createVarScreenerFeed({
+    fetchImpl: async () => {
+      if (mode === 'network') throw new Error('ECONNRESET simulated');
+      if (mode === 'bad_json') return new Response('{not-valid-json', { status: 200 });
+      return new Response(JSON.stringify({ listings: [makeListing('BTC-PERP', { name: 'Bitcoin', updatedAt: new Date(Date.now()).toISOString() })] }), { status: 200 });
+    },
+    connect: url => new FakeSocket(url),
+    externalFundingFallback: false,
+    log: () => {},
+  });
+  t.after(() => { feed.close(); mock.timers.reset(); });
+  await settle();
+
+  const cache = new ReadViewCache();
+  const v1 = feed.view({ touch: true });
+  assert.equal(v1.rest.error, null);
+  const r1 = readViewReply(cache, 'var-p18', '1', v1);
+  assert.equal(r1.status, 200);
+  const ver1 = r1.headers[READ_VERSION]!;
+
+  // 1) pollStats() 抛出网络错误进入 catch 分支 -> viewRevision 递增，立即可见 rest.error 且不回 204
+  mode = 'network';
+  await advance(STATS_POLL_MS + 1);
+  const v2 = feed.view({ touch: true });
+  assert.notEqual(v2, v1, 'catch 分支更新 restError 后必须失效 cachedView');
+  assert.equal(v2.rest.error, 'Var 公开统计接口暂不可用，稍后自动重试');
+  const r2 = readViewReply(cache, 'var-p18', ver1, v2);
+  assert.equal(r2.status, 200);
+  const ver2 = r2.headers[READ_VERSION]!;
+
+  // 2) pollStats() 返回非法 JSON 进入 ExchangeResponseError catch 分支 -> 再次递增 viewRevision 并反映新文案
+  mode = 'bad_json';
+  await advance(STATS_POLL_MS + 1);
+  const v3 = feed.view({ touch: true });
+  assert.notEqual(v3, v2);
+  assert.equal(v3.rest.error, 'Var 统计响应不是有效的 JSON');
+  assert.equal(readViewReply(cache, 'var-p18', ver2, v3).status, 200);
+});

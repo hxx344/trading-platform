@@ -2216,3 +2216,172 @@ test('funding-arb stateView 不可变缓存与 ReadViewCache 204 命中及变更
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('#90 P1-7：funding-arb 命中缓存 touch:false→true 触发 depth.inspect，且 validUntil 覆盖 Var 60s 盘口、30m 采样中断与非整倍 holdingHours 结算阶跃', async t => {
+  // 1) touch: false 写入缓存后，touch: true 命中同一缓存时必须触发 depth.inspect
+  {
+    let clock = START;
+    let depthCalls = 0;
+    const feed = createFundingArbFeed({
+      now: () => clock,
+      asyncHydrate: false,
+      enableExternalFallback: false,
+      perpetual: () => ({
+        running: () => true,
+        quotesVersion: () => 1,
+        liveQuotes: () => [
+          makeQuote({ exchange: 'bybit', base: 'BTC', symbol: 'BTCUSDT', fundingRate: 0.0001, takerFeeRate: 0.0005, takerFeeAt: clock - 1_000, takerFeeSource: 'bybit-standard', nextFundingAt: clock + 3_600_000, fundingAt: clock - 1_000, bidAskAt: clock - 1_000, markAt: clock - 1_000 }),
+          makeQuote({ exchange: 'binance', base: 'BTC', symbol: 'BTCUSDT', fundingRate: 0.0006, takerFeeRate: 0.0005, takerFeeAt: clock - 1_000, takerFeeSource: 'binance-standard', nextFundingAt: clock + 3_600_000, fundingAt: clock - 1_000, bidAskAt: clock - 1_000, markAt: clock - 1_000 }),
+        ],
+        async depth() {
+          depthCalls++;
+          return {
+            generatedAt: clock, staleAfterMs: 10_000, notional: 1_000, notionalCurrency: 'USDT', complete: true,
+            quantity: 0.01, entrySlippagePct: 0.01, estimatedSpreadPct: 0.02, reasons: [],
+            long: { exchange: 'bybit', symbol: 'BTCUSDT', quoteCurrency: 'USDT', transport: 'rest' as const, source: 'book', levels: 10, complete: true, sourceTime: clock, receivedAt: clock, vwap: 100_000, filledQuantity: 0.01, filledNotional: 1_000, capacityQuantity: 1, capacityNotional: 100_000 },
+            short: { exchange: 'binance', symbol: 'BTCUSDT', quoteCurrency: 'USDT', transport: 'rest' as const, source: 'book', levels: 10, complete: true, sourceTime: clock, receivedAt: clock, vwap: 100_000, filledQuantity: 0.01, filledNotional: 1_000, capacityQuantity: 1, capacityNotional: 100_000 },
+          };
+        },
+      }),
+      log: () => {},
+    });
+    t.after(() => feed.close());
+    await feed.sampleOnce();
+    const vReadOnly = feed.stateView({}, { touch: false });
+    assert.equal(depthCalls, 0, 'touch: false 不得发起 depth 探测');
+    const vBrowser = feed.stateView({}, { touch: true });
+    assert.equal(vBrowser, vReadOnly, '未变更且有效期内命中缓存');
+    assert.ok(depthCalls >= 1, 'touch: false → touch: true 命中缓存时必须触发 depth.inspect');
+  }
+
+  // 2) Variational 60s 盘口边界：Var bidAskAt=55s、外所 bidAskAt=53s（无 5s 错位）；推进 6s 后外所仍新鲜(59s<=60s)，仅 Var 越过 60s(61s，远小于 600s) 时缓存必须失效并报盘口已过期
+  {
+    let clock = START;
+    const varQuoteAt = START - 55_000;
+    const hlBookAt = START - 53_000;
+    const varFetchedAt = START - 1_000;
+    const hlFundingAt = START - 1_000;
+    const feed = createFundingArbFeed({
+      now: () => clock,
+      asyncHydrate: false,
+      enableExternalFallback: false,
+      perpetual: () => ({
+        running: () => true,
+        quotesVersion: () => 1,
+        liveQuotes: () => [
+          makeQuote({ exchange: 'hyperliquid', base: 'CAP', symbol: 'CAP', quoteCurrency: 'USDC', fundingRate: 0.0001, fundingIntervalHours: 1, takerFeeRate: 0.00045, takerFeeAt: hlFundingAt, takerFeeSource: 'hyperliquid-standard', fundingAt: hlFundingAt, bidAskAt: hlBookAt, markAt: hlFundingAt, nextFundingAt: START + 3_600_000 }),
+        ],
+      }),
+      varDirectory: () => ({
+        fetchedAt: varFetchedAt,
+        rows: [
+          makeVarDetail({ ticker: 'CAP', symbol: 'CAP', category: 'crypto', fundingAnnualized: 0.05, quoteUpdatedAt: varQuoteAt, nextFundingAt: START + 3_600_000 }, {
+            fetchedAt: varFetchedAt,
+            quotes: {
+              updatedAt: varQuoteAt,
+              base: { bid: '0.9999', ask: '1.0003', spreadBps: 4 },
+              size1k: { bid: '0.9998', ask: '1.00035', spreadBps: 5.5 },
+              size100k: { bid: '0.9993', ask: '1.0009', spreadBps: 16 },
+            },
+          }),
+        ],
+      }),
+      log: () => {},
+    });
+    t.after(() => feed.close());
+    await feed.sampleOnce();
+    const v1 = feed.stateView({}, { touch: false });
+    const row1 = v1.rows.find(r => r.longVenue === 'variational' || r.shortVenue === 'variational')!;
+    assert.ok(row1);
+    assert.notEqual(row1.book.openSpreadBps, null);
+    assert.equal(row1.economics.reasons.includes('盘口已过期'), false, '55s 内 Variational 盘口尚未过期');
+
+    clock += 6_000; // varQuoteAt 现为 61s > 60s，hlBookAt 仍为 59s <= 60s（不触发外所盘口过期、不跨 15m 桶、行情对象未变）
+    const v2 = feed.stateView({}, { touch: false });
+    assert.notEqual(v2, v1, 'Variational 盘口跨越 60s 后缓存必须失效');
+    const row2 = v2.rows.find(r => r.longVenue === 'variational' || r.shortVenue === 'variational')!;
+    assert.equal(row2.economics.screenable, false);
+    assert.equal(row2.economics.reasons.includes('盘口已过期'), true);
+  }
+
+  // 3) sampled.latestAt + 30m 边界：在 latestAt + 30m 整点（此时 nextBucket 远在 15m 后的 +45m），推进 1s 越过 30m 边界时必须失效缓存并翻为 observe / 本地采样中断
+  {
+    const dir = makeTempDir();
+    let feed: ReturnType<typeof createFundingArbFeed> | null = null;
+    try {
+      const lastSampleAt = START;
+      const seed = openFundingArbStore({ dir, now: () => lastSampleAt, asyncHydrate: false, log: () => {} });
+      try {
+        const bnId = legIdentity({ assetKey: 'crypto:CAP', venue: 'binance', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false });
+        const byId = legIdentity({ assetKey: 'crypto:CAP', venue: 'bybit', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false });
+        for (let i = 19; i >= 0; i--) {
+          seed.recordBuckets([
+            { assetKey: 'crypto:CAP', venue: 'bybit', identity: byId, annRate: 0.05, rate: 0.05 / 1095, intervalH: 8, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5, bid: 1, ask: 1.0002, bidAskAt: lastSampleAt - i * FUNDING_ARB_STEP_MS },
+            { assetKey: 'crypto:CAP', venue: 'binance', identity: bnId, annRate: 0.50, rate: 0.50 / 1095, intervalH: 8, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5, bid: 1, ask: 1.0002, bidAskAt: lastSampleAt - i * FUNDING_ARB_STEP_MS },
+          ], lastSampleAt - i * FUNDING_ARB_STEP_MS);
+        }
+      } finally {
+        seed.close();
+      }
+      let clock = lastSampleAt + 30 * 60_000; // 恰好等于 latestAt + 30m：仍有效，且 nextBucket 远在 START + 45m - 1
+      const quoteTs = clock;
+      feed = createFundingArbFeed({
+        dir,
+        now: () => clock,
+        asyncHydrate: false,
+        enableExternalFallback: false,
+        perpetual: () => ({
+          running: () => true,
+          quotesVersion: () => 1,
+          liveQuotes: () => [
+            makeQuote({ exchange: 'bybit', base: 'CAP', symbol: 'CAPUSDT', fundingRate: 0.00005, fundingAt: quoteTs, bidAskAt: quoteTs, markAt: quoteTs, nextFundingAt: quoteTs + 3_600_000 }),
+            makeQuote({ exchange: 'binance', base: 'CAP', symbol: 'CAPUSDT', fundingRate: 0.0005, fundingAt: quoteTs, bidAskAt: quoteTs, markAt: quoteTs, nextFundingAt: quoteTs + 3_600_000 }),
+          ],
+        }),
+        log: () => {},
+      });
+      const v1 = feed.stateView({ window: '24h' }, { touch: false });
+      assert.equal(v1.rows[0]!.economics.reasons.includes('本地采样中断'), false);
+
+      clock += 1_000; // START + 30m01s（仍在 [30m, 45m) 同一 15m 桶内、行情未过期，仅越过 latestAt + 30m）
+      const v2 = feed.stateView({ window: '24h' }, { touch: false });
+      assert.notEqual(v2, v1, '同 15m 桶内越过 sampled.latestAt + 30m 时必须失效缓存');
+      assert.equal(v2.rows[0]!.economics.reasons.includes('本地采样中断'), true);
+      assert.equal(v2.rows[0]!.economics.status, 'observe');
+    } finally {
+      feed?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 4) 非整倍 holdingHours=12 与 8h 周期的结算次数阶跃边界：first 从 4h+5s 变为 4h-1s，次数从 1 跃升为 2 时必须失效缓存
+  {
+    const nextFundingAt = START + 8 * HOUR;
+    let clock = nextFundingAt - 4 * HOUR - 5_000; // first = 4h+5s, holdingHours=12 -> ms-first = 8h-5s -> 1 次结算
+    const quoteTs = clock;
+    const feed = createFundingArbFeed({
+      now: () => clock,
+      asyncHydrate: false,
+      enableExternalFallback: false,
+      perpetual: () => ({
+        running: () => true,
+        quotesVersion: () => 1,
+        liveQuotes: () => [
+          makeQuote({ exchange: 'bybit', base: 'ETH', symbol: 'ETHUSDT', fundingRate: 0.0001, fundingIntervalHours: 8, nextFundingAt, fundingAt: quoteTs, bidAskAt: quoteTs, markAt: quoteTs }),
+          makeQuote({ exchange: 'binance', base: 'ETH', symbol: 'ETHUSDT', fundingRate: 0.0006, fundingIntervalHours: 8, nextFundingAt, fundingAt: quoteTs, bidAskAt: quoteTs, markAt: quoteTs }),
+        ],
+      }),
+      log: () => {},
+    });
+    t.after(() => feed.close());
+    const v1 = feed.stateView({ holdingHours: 12 }, { touch: false });
+    assert.equal(v1.rows[0]!.economics.longPayments, 1);
+    assert.equal(v1.rows[0]!.economics.shortPayments, 1);
+
+    clock += 6_000; // first = 4h-1s, ms-first = 8h+1s -> 2 次结算（未跨 15m 桶、行情未过期）
+    const v2 = feed.stateView({ holdingHours: 12 }, { touch: false });
+    assert.notEqual(v2, v1, '跨越结算次数阶跃边界时必须失效缓存');
+    assert.equal(v2.rows[0]!.economics.longPayments, 2);
+    assert.equal(v2.rows[0]!.economics.shortPayments, 2);
+  }
+});

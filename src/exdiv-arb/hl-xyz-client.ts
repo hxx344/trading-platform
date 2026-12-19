@@ -457,18 +457,24 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         let unknownFillNotional = 0;
         let unknownOidStr: string | null = null;
         let hasUnattributedCoinFill = false;
+        let hasMalformedFill = false;
         for (const item of fillsRaw) {
+          const itemCoin = typeof item.coin === 'string' && item.coin.trim() ? item.coin.trim() : null;
           const itemCloid = typeof item.cloid === 'string' && item.cloid.trim() ? item.cloid.trim() : null;
+          if (!itemCoin) {
+            hasMalformedFill = true;
+            continue;
+          }
           if (!itemCloid) {
             // P0-2: 同标的且时间窗内存在无 cloid 成交，无法排除归属本单，一律禁止判查无
-            if (item.coin === params.coin) {
+            if (itemCoin === params.coin) {
               hasUnattributedCoinFill = true;
             }
             continue;
           }
           if (!sameClientId(itemCloid, params.cloid)) continue;
           const itemOid = orderId(item.oid);
-          if (item.coin !== params.coin || (item.oid != null && !itemOid) || (unknownOidStr && itemOid && unknownOidStr !== itemOid)) {
+          if (itemCoin !== params.coin || (item.oid != null && !itemOid) || (unknownOidStr && itemOid && unknownOidStr !== itemOid)) {
             return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: unknownOidStr, error: 'Hyperliquid 成交编号或合约与原单不符' };
           }
           const sz = units(String(item.sz));
@@ -489,6 +495,15 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
             avgPrice: stripTrailingZeros(avg.toFixed(6)),
             remoteOrderId: unknownOidStr,
             error: 'Hyperliquid orderStatus 暂查无此单，但成交历史已检出该 cloid 成交，请核对持仓',
+          };
+        }
+        if (hasMalformedFill) {
+          return {
+            outcome: 'uncertain',
+            filledQty: '0',
+            avgPrice: null,
+            remoteOrderId: null,
+            error: 'Hyperliquid 成交历史中存在缺少有效合约字段的损坏条目，无法确认查无此单',
           };
         }
         if (hasUnattributedCoinFill) {
@@ -533,7 +548,17 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
                 error: 'Hyperliquid 活动挂单中仍存在该 cloid 委托，请先撤单或核对',
               };
             }
-            if (ord.coin === params.coin) {
+            const ordCoin = typeof ord.coin === 'string' && ord.coin.trim() ? ord.coin.trim() : null;
+            if (!ordCoin) {
+              return {
+                outcome: 'uncertain',
+                filledQty: '0',
+                avgPrice: null,
+                remoteOrderId: null,
+                error: 'Hyperliquid 活动挂单缺少有效合约字段，暂无法确认查无此单',
+              };
+            }
+            if (ordCoin === params.coin) {
               return {
                 outcome: 'uncertain',
                 filledQty: '0',
@@ -686,8 +711,11 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         throw new Error('Hyperliquid clearinghouseState 持仓缺少 position 字段');
       }
       const p = pos as { coin?: unknown; szi?: unknown; entryPx?: unknown; unrealizedPnl?: unknown };
-      const coin = typeof p.coin === 'string' ? p.coin : '';
-      const szi = Number(p.szi);
+      const coin = typeof p.coin === 'string' ? p.coin.trim() : '';
+      const rawSzi = p.szi;
+      const validSziInput = (typeof rawSzi === 'number' && Number.isFinite(rawSzi))
+        || (typeof rawSzi === 'string' && rawSzi.trim() !== '' && Number.isFinite(Number(rawSzi)));
+      const szi = validSziInput ? Number(rawSzi) : NaN;
       if (!coin || !Number.isFinite(szi)) {
         throw new Error('Hyperliquid clearinghouseState 持仓合约或数量无效');
       }

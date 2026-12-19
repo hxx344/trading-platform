@@ -14,20 +14,21 @@ import { goldOilRatio } from './ratio.ts';
 export function createGoldOilMarket(options: MarketReadOptions) {
   const reader = createMarketReader({ ...options, symbols: GOLDOIL_SYMBOLS });
   const { venues, slot, book, oldest } = reader;
-  const mid = (item: BookSlot): string | null => item.bid !== null && item.ask !== null ? midOf(item.bid, item.ask) : null;
+  const mid = (item: BookSlot): string | null => item.error === null && item.bid !== null && item.ask !== null ? midOf(item.bid, item.ask) : null;
   function view() {
     return {
       ...reader.header(),
       books: venues.flatMap(venue => GOLDOIL_SYMBOLS.map(symbol => book(venue, symbol))),
       sameExchange: venues.flatMap(venue => OIL_SYMBOLS.map(oilSymbol => {
         const gold = slot(venue, GOLD_SYMBOL), oil = slot(venue, oilSymbol);
+        const valid = gold.error === null && oil.error === null;
         const goldMid = mid(gold), oilMid = mid(oil);
         return {
           venue, oilSymbol,
-          ratio: goldMid !== null && oilMid !== null ? goldOilRatio(goldMid, oilMid) : null,
-          sell: gold.bid !== null && oil.ask !== null ? goldOilRatio(gold.bid, oil.ask) : null,
-          buy: gold.ask !== null && oil.bid !== null ? goldOilRatio(gold.ask, oil.bid) : null,
-          receivedAt: oldest(gold, oil),
+          ratio: valid && goldMid !== null && oilMid !== null ? goldOilRatio(goldMid, oilMid) : null,
+          sell: valid && gold.bid !== null && oil.ask !== null ? goldOilRatio(gold.bid, oil.ask) : null,
+          buy: valid && gold.ask !== null && oil.bid !== null ? goldOilRatio(gold.ask, oil.bid) : null,
+          receivedAt: valid ? oldest(gold, oil) : null,
         };
       })),
       crossExchange: reader.crossExchange().filter(row => row.symbol === GOLD_SYMBOL),

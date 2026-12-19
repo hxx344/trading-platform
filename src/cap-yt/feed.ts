@@ -256,6 +256,16 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     }
     let until = Infinity;
     const bound = (edge: number) => { if (edge >= at && edge < until) until = edge; };
+    const boundFresh = (ts: number | null | undefined, maxAge: number) => {
+      if (ts === null || ts === undefined) return;
+      if (ts > at) {
+        bound(ts - 1);
+        if (ts > at + 5_000) bound(ts - 5_001);
+      } else if (at - ts <= maxAge) {
+        bound(ts + maxAge);
+      }
+    };
+    if (at < campaign.startMs) bound(campaign.startMs - 1);
     const priceMaxAge = Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS);
     const sourceBounds: readonly [typeof collected.sources.cap, number][] = [
       [collected.sources.cap, staleAfterMs],
@@ -269,15 +279,14 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     ];
     for (const [src, maxAge] of sourceBounds) {
       if (src.ok && src.at !== null) {
-        if (at - src.at <= maxAge) bound(src.at + maxAge);
-        else if (src.at > at + 5_000) bound(src.at - 5_001);
+        boundFresh(src.at, maxAge);
       }
     }
     for (const f of collected.funding) {
-      if (f.updatedAt !== null && at - f.updatedAt <= priceMaxAge) bound(f.updatedAt + priceMaxAge);
+      boundFresh(f.updatedAt, priceMaxAge);
       const rateAt = f.fundingAt === undefined ? f.updatedAt : f.fundingAt;
-      if (rateAt !== null && at - rateAt <= CAP_YT_FUNDING_MAX_AGE_MS) bound(rateAt + CAP_YT_FUNDING_MAX_AGE_MS);
-      if (f.openInterestAt != null && at - f.openInterestAt <= CAP_YT_OI_MAX_AGE_MS) bound(f.openInterestAt + CAP_YT_OI_MAX_AGE_MS);
+      boundFresh(rateAt, CAP_YT_FUNDING_MAX_AGE_MS);
+      boundFresh(f.openInterestAt, CAP_YT_OI_MAX_AGE_MS);
     }
     return until;
   }

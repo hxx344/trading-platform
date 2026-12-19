@@ -1290,3 +1290,101 @@ test('P1-4 / P2-5 / #60 契约：fundingInfo 失败不猜 8h 不缓存空表、V
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('#89 P1-4：native-spread/details 过期或超前监控资金费不得击穿缺周期/REST失败的 fail-closed 保护', async () => {
+  const now = Date.UTC(2026, 11, 20, 12, 0, 0);
+  let premStatus = 200;
+  let infoStatus = 500;
+  let monitorFundingAt = now - 180_000; // 180s > MONITOR_FUNDING_MAX_AGE_MS (120s)
+
+  const fetchImpl = async (url: string) => {
+    const u = new URL(url);
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/depth') {
+      return json({ E: now - 100, bids: [['100', '50']], asks: [['100.1', '50']] });
+    }
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/premiumIndex') {
+      if (premStatus !== 200) return new Response('prem down', { status: premStatus });
+      return json({ symbol: 'BTCUSDT', markPrice: '100.05', indexPrice: '100.05', lastFundingRate: '0.0002', nextFundingTime: now + 3_600_000, time: now });
+    }
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/fundingInfo') {
+      if (infoStatus !== 200) return new Response('info down', { status: infoStatus });
+      return json([{ symbol: 'BTCUSDT', fundingIntervalHours: 8 }]);
+    }
+    if (u.hostname === 'api.bybit.com' && u.pathname === '/v5/market/instruments-info') {
+      return json({ retCode: 0, result: { list: [{ symbol: 'BTCUSDT', lotSizeFilter: { qtyStep: '0.001', minOrderQty: '0.001', maxOrderQty: '100' }, priceFilter: { tickSize: '0.1' }, fundingInterval: 480 }] } });
+    }
+    if (u.hostname === 'api.bybit.com' && u.pathname === '/v5/market/orderbook') {
+      return json({ retCode: 0, result: { s: 'BTCUSDT', ts: now - 100, b: [['100', '50']], a: [['100.1', '50']] } });
+    }
+    if (u.hostname === 'api.bybit.com' && u.pathname === '/v5/market/tickers') {
+      return new Response('bybit ticker down', { status: 500 });
+    }
+    return json({}, 404);
+  };
+
+  const dir = mkdtempSync(join(tmpdir(), 'tp-native-spread-p1-4-'));
+  const session = createVariationalSession({
+    dir,
+    now: () => now,
+    fetcher: async () => json({}, 404),
+    log: () => {},
+  });
+  try {
+    const readDetails = createNativeSpreadDetails({
+      fetchImpl: fetchImpl as never,
+      variationalFetch: fetchImpl as never,
+      variationalSession: session,
+      connectors: [],
+      accounts: () => [],
+      now: () => now,
+      perpetualQuotes: () => [
+        {
+          exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT',
+          bid: 100, ask: 100.1, mark: 100.05,
+          fundingRate: 0.0009, fundingIntervalHours: 8, nextFundingAt: now + 3_600_000,
+          receivedAt: monitorFundingAt, fundingAt: monitorFundingAt,
+        },
+        {
+          exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT',
+          bid: 100, ask: 100.1, mark: 100.05,
+          fundingRate: 0.0007, fundingIntervalHours: 8, nextFundingAt: now + 3_600_000,
+          receivedAt: monitorFundingAt, fundingAt: monitorFundingAt,
+        },
+      ],
+    });
+
+    // 1) 过期监控快照 (>120s) + Binance fundingInfo 500 -> L855 & L1018 均拒绝过期快照，funding.rate 必须保持 null
+    //    Bybit ticker 500 -> L931 & L1018 同样拒绝过期快照，funding.rate 保持 null
+    const stale = await readDetails({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit' });
+    assert.equal(stale.long.funding.rate, null, '过期 monitor 不得通过 L1018 兜底击穿 Binance 缺周期 fail-closed');
+    assert.equal(stale.long.funding.intervalHours, null);
+    assert.equal(stale.long.funding.source, null);
+    assert.ok(stale.long.warnings.some(w => /结算周期暂不可用/.test(w)));
+    assert.equal(stale.short.funding.rate, null, '过期 monitor 不得通过 L931/L1018 回退为 Bybit 伪资金费');
+    assert.equal(stale.short.funding.source, null);
+
+    // 2) 超前未来监控快照 (age < -5s) 同样 fail-closed
+    monitorFundingAt = now + 10_000;
+    const future = await readDetails({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit' });
+    assert.equal(future.long.funding.rate, null, '超前 >5s 的监控资金费不得被当作新鲜数据使用');
+    assert.equal(future.short.funding.rate, null);
+
+    // 3) Binance REST 彻底失败 + 过期监控快照 -> L868 & L1018 均拒绝
+    premStatus = 500;
+    monitorFundingAt = now - 150_000;
+    const restFailStale = await readDetails({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit' });
+    assert.equal(restFailStale.long.funding.rate, null);
+    assert.equal(restFailStale.long.funding.source, null);
+
+    // 4) 监控快照在新鲜窗口内（age = 10s <= 120s）且 REST 失败 -> 允许正常回退 source: 'monitor'
+    monitorFundingAt = now - 10_000;
+    const freshFallback = await readDetails({ symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit' });
+    assert.equal(freshFallback.long.funding.source, 'monitor');
+    assert.equal(freshFallback.long.funding.rate, 0.0009);
+    assert.equal(freshFallback.short.funding.source, 'monitor');
+    assert.equal(freshFallback.short.funding.rate, 0.0007);
+  } finally {
+    session.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

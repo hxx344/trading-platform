@@ -635,6 +635,20 @@ export class LighterStream implements LiveStream {
         lastSeg.end = prevWall;
         this.topSegments.push({ start: now, end: null });
       }
+      this.statsChecked.clear();
+      this.liveTopSizes.clear();
+      for (const book of this.books.values()) {
+        book.cachedDepth = null;
+        if (book.lastAt > now) book.lastAt = now;
+      }
+      for (const quoted of this.statsTop.values()) {
+        if (quoted.bidAt > now) quoted.bidAt = now;
+        if (quoted.askAt > now) quoted.askAt = now;
+        quoted.at = Math.min(quoted.bidAt, quoted.askAt);
+      }
+      for (const ticker of this.tickers.values()) {
+        if (ticker.at > now) ticker.at = now;
+      }
       for (const points of this.top.values()) {
         trimFuture(points, now);
         const confirmations = points.at(-1)?.confirmations;
@@ -872,9 +886,10 @@ export class LighterStream implements LiveStream {
     const fromBook = this.bookTops.has(id);
     this.bookTops.add(id);
     const previous = this.current.get(id);
-    if (fromBook && !ahead && !this.top.get(id)?.at(-1)?.afterTicker && previous?.bid === bid && previous.ask === ask) {
-      const event = this.top.get(id)?.at(-1);
-      if (event?.quote && confirmedAt > (event.confirmations?.at(-1) ?? event.quote.at)) (event.confirmations ??= []).push(confirmedAt);
+    const segStart = this.topSegments.at(-1)?.start ?? -Infinity;
+    const lastEvent = this.top.get(id)?.at(-1);
+    if (fromBook && !ahead && !lastEvent?.afterTicker && lastEvent?.quote && lastEvent.at >= segStart && previous?.bid === bid && previous.ask === ask) {
+      if (confirmedAt > (lastEvent.confirmations?.at(-1) ?? lastEvent.quote.at)) (lastEvent.confirmations ??= []).push(confirmedAt);
       return;
     }
     this.recordTop(id, { bid, ask, mark: previous?.mark ?? null, index: previous?.index ?? null, funding: previous?.funding ?? null }, now, confirmedAt);
@@ -897,7 +912,9 @@ export class LighterStream implements LiveStream {
       if (points.at(-1)?.quote) points.push({ at: now, quote: null });
       return;
     }
-    const expired = points.at(-1)?.afterTicker;
+    const segStart = this.topSegments.at(-1)?.end === null ? this.topSegments.at(-1)!.start : Infinity;
+    const prevEvent = points.at(-1);
+    const expired = prevEvent?.afterTicker;
     const returnedToBook = previous && expired && expired.until < now && (expired.bid !== previous.bid || expired.ask !== previous.ask);
     const priorPrice = returnedToBook ? expired : previous;
     const book = this.bookTops.has(id) ? this.books.get(id) : undefined;
@@ -906,11 +923,12 @@ export class LighterStream implements LiveStream {
       ? { until: ticker.at + TICKER_AHEAD_MS, at: book.lastAt, bid: book.bestBid, ask: book.bestAsk } : undefined;
     points.push({ at: now, quote: { at: confirmedAt, ...next }, afterTicker });
     this.top.set(id, points);
+    const freshInSegment = !prevEvent?.quote || prevEvent.at < segStart;
     const changed = !priorPrice || priorPrice.bid !== next.bid || priorPrice.ask !== next.ask;
-    if (returnedToBook || changed) {
+    if (returnedToBook || changed || freshInSegment) {
       const changes = this.topChanges.get(id) ?? [];
       if (returnedToBook) changes.push(expired.until + 1);
-      if (changed && changes.at(-1) !== now) changes.push(now);
+      if ((changed || freshInSegment) && changes.at(-1) !== now) changes.push(now);
       this.topChanges.set(id, changes);
       this.options.onTop?.(id);
     }
@@ -954,10 +972,13 @@ export class LighterStream implements LiveStream {
     const changed = !previous || previous.bid !== next.bid || previous.ask !== next.ask || previous.mark !== next.mark || previous.index !== next.index || previous.funding !== next.funding;
     // A second side can confirm a top with an older timestamp. It only became usable when that side arrived.
     const caughtUp = seen && quoted.at > seen.at && quoted.at < now;
-    if (changed || (!fromBook && (snapshot || caughtUp))) this.recordTop(id, next, now, fromBook ? this.aheadTicker(id, book!, now)?.at ?? book!.lastAt : quoted.at);
-    else if (!fromBook && quoted.at === now) {
-      const event = this.top.get(id)?.at(-1);
-      if (event?.quote && now > (event.confirmations?.at(-1) ?? event.quote.at)) (event.confirmations ??= []).push(now);
+    const segStart = this.topSegments.at(-1)?.start ?? -Infinity;
+    const lastEvent = this.top.get(id)?.at(-1);
+    const needSegmentPoint = !lastEvent?.quote || lastEvent.at < segStart;
+    if (changed || (!fromBook && (snapshot || caughtUp || (needSegmentPoint && quoted.at === now)))) {
+      this.recordTop(id, next, now, fromBook ? this.aheadTicker(id, book!, now)?.at ?? book!.lastAt : quoted.at);
+    } else if (!fromBook && quoted.at === now) {
+      if (lastEvent?.quote && lastEvent.at >= segStart && now > (lastEvent.confirmations?.at(-1) ?? lastEvent.quote.at)) (lastEvent.confirmations ??= []).push(now);
     }
   }
 

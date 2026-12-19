@@ -820,7 +820,7 @@ export function createLiveTrader(deps: LiveDeps) {
       const raw = deps.depth?.(leg) ?? null;
       if (raw && 'pending' in raw) {
         // 盘口为空或倒挂属确定异常态，严禁回落 BBO 放行并发 IOC（L100）。
-        if (raw.pending === '盘口为空' || raw.pending === '盘口倒挂') {
+        if (raw.pending === '盘口为空' || raw.pending.startsWith('盘口倒挂')) {
           return { leg, blocked: `${VENUE_NAMES[leg.venue]} 实时盘口异常（${raw.pending}），禁止并发 IOC 开仓` };
         }
         const res = effectiveBookDepth(side, quote, null, time, maxDepthAge, PARALLEL_DEPTH_BAND_BPS);

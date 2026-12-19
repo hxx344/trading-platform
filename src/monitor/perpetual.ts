@@ -156,6 +156,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   const catalogs = new Map<string, Map<string, PerpetualMarket>>(), assembling = new Map<string, Map<string, PerpetualMarket>>();
   const fundingTimes = new Map<string, number>();
   const bookTimes = new Map<string, [number, number]>();
+  const deadMarks = new Map<string, number | undefined>();
   const getMarket = (exchange: string, symbol: string) => catalogs.get(exchange)?.get(symbol);
   const connected = () => {
     const out = new Set<string>();
@@ -175,7 +176,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0;
         feedEpoch = remote?.epoch() ?? null;
         for (const key of quotes.keys()) if (clients.size) publishDirty.add(key);
-        quotes.clear(); bookTimes.clear(); fundingTimes.clear(); catalogs.clear(); assembling.clear(); states = fresh(); connectionCount = 0;
+        quotes.clear(); bookTimes.clear(); fundingTimes.clear(); deadMarks.clear(); catalogs.clear(); assembling.clear(); states = fresh(); connectionCount = 0;
         quotesVer++; liveQuotesCache = null;
         break;
       case 'catalog': {
@@ -198,11 +199,30 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
           if (source && Number.isSafeInteger(source)) fundingTimes.set(key, source); else fundingTimes.delete(key);
           const times = event.bookTimes[index];
           if (times) bookTimes.set(key, times); else bookTimes.delete(key);
+          if (deadMarks.has(key) && (quote.mark === null || quote.markAt !== deadMarks.get(key))) {
+            deadMarks.delete(key);
+          }
           quotes.set(key, quote); if (clients.size) publishDirty.add(key);
         }
-        for (const key of event.removed) { quotes.delete(key); bookTimes.delete(key); fundingTimes.delete(key); if (clients.size) publishDirty.add(key); }
+        for (const key of event.removed) { quotes.delete(key); bookTimes.delete(key); fundingTimes.delete(key); deadMarks.delete(key); if (clients.size) publishDirty.add(key); }
         if (event.quotes.length || event.removed.length) { quotesVer++; liveQuotesCache = null; }
         break;
+      case 'invalidate': {
+        let changed = false;
+        for (const key of event.book) {
+          if (bookTimes.delete(key)) changed = true;
+        }
+        for (const key of event.funding) {
+          if (fundingTimes.delete(key)) changed = true;
+        }
+        for (const key of event.mark) {
+          const existing = quotes.get(key);
+          deadMarks.set(key, existing?.markAt);
+          changed = true;
+        }
+        if (changed) { quotesVer++; liveQuotesCache = null; }
+        break;
+      }
       case 'venues': {
         feedHealth = event.health;
         let onlineChanged = event.venues.length !== states.size;
@@ -222,7 +242,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   }
   function disconnected(): void {
     archive?.clear();
-    feedHealth = undefined; feedEpoch = null; fundingTimes.clear(); booksAfter = clock(); connectionCount = 0; assembling.clear();
+    feedHealth = undefined; feedEpoch = null; fundingTimes.clear(); deadMarks.clear(); booksAfter = clock(); connectionCount = 0; assembling.clear();
     for (const [id, state] of states) states.set(id, { ...state, online: false, error: '行情服务连接中断，等待重新订阅。' });
     quotesVer++; liveQuotesCache = null;
   }
@@ -300,6 +320,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   // Both book sides must still belong to current, connected subscriptions. Display quotes may remain after one
   // contract's socket was lost while the venue's other sockets are still online.
   function connectedBookTime(key: string, quote: PerpetualQuote, now: number): number | undefined {
+    if (feed && !feed.isBookLive(key)) return;
     const times = bookTimes.get(key);
     if (!times || quote.bid === null || quote.ask === null || times[0] <= booksAfter || times[1] > now + 1_000) return;
     const market = getMarket(quote.exchange, quote.symbol);
@@ -502,7 +523,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       const paperStopping = adopting ? adopting.then(() => (running ? undefined : paper.stop())) : paper.stop();
       metricsStopping = Promise.all([marketMetrics.stop(), fundingHistory.stop(), priceHistory.stop(), quality.stop(), opportunityAlerts.stop(), paperStopping].map(stopping => stopping.catch(() => undefined))).then(() => undefined);
       feedRun++; unsubscribe?.(); unsubscribe = undefined; clearInterval(broadcastTimer);
-      quotes.clear(); bookTimes.clear(); fundingTimes.clear(); catalogs.clear(); assembling.clear(); connectionCount = 0; booksAfter = -Infinity;
+      quotes.clear(); bookTimes.clear(); fundingTimes.clear(); deadMarks.clear(); catalogs.clear(); assembling.clear(); connectionCount = 0; booksAfter = -Infinity;
       states = fresh(); feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0; sequence = 0; streamId = randomUUID();
       quotesVer++; liveQuotesCache = null;
     },
@@ -722,10 +743,10 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         const krakenCurrent = quote.exchange !== 'kraken' || Boolean(quote.nextFundingAt && quote.nextFundingAt > now);
         if (quote.exchange === 'kraken' && quote.nextFundingAt && quote.nextFundingAt > now) bound(quote.nextFundingAt - 1);
         const funding = fundingShardLive && krakenCurrent;
-        // Shard-level mark liveness: local feed checks owning connection; remote checks booksAfter and co-delivered disconnected mark+funding frames.
+        // Shard-level mark liveness: local feed checks owning connection; remote checks invalidate deadMarks, booksAfter and co-delivered disconnected mark+funding frames.
         const markShardLive = feed
           ? feed.isMarkLive(key)
-          : !(quote.fundingAt !== undefined && !fundingShardLive && quote.markAt === quote.fundingAt);
+          : !deadMarks.has(key) && !(quote.fundingAt !== undefined && !fundingShardLive && quote.markAt === quote.fundingAt);
         const mark = fresh(quote.markAt) && quote.markAt! > booksAfter && markShardLive;
         if (mark && quote.markAt !== undefined) bound(quote.markAt + staleAfterMs);
         else if (quote.markAt !== undefined && quote.markAt > now + MAX_FUTURE_MS) bound(quote.markAt - MAX_FUTURE_MS - 1);

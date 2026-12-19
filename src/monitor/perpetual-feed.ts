@@ -58,6 +58,7 @@ export type FeedEvent =
   | { type: 'reset' }
   | { type: 'catalog'; exchange: string; first: boolean; last: boolean; markets: PerpetualMarket[] }
   | { type: 'quotes'; quotes: PerpetualQuote[]; removed: string[]; bookTimes: ([number, number] | null)[]; fundingTimes?: (number | null)[] }
+  | { type: 'invalidate'; book: string[]; funding: string[]; mark: string[] }
   | { type: 'venues'; venues: FeedVenue[]; connections: number; health?: FeedHealth };
 export type SubscribeFeed = (receive: (event: FeedEvent) => void, down: () => void) => () => void;
 
@@ -309,18 +310,23 @@ export function createPerpetualFeed({
       if (!running) return;
       venuesDirty = true;
       const lost = new Set<string>();
+      const lostBook = new Set<string>();
+      const lostFunding = new Set<string>();
+      const lostMark = new Set<string>();
       for (const [symbol, saved] of state.funding) {
         if (saved.connectionId === connection.id) state.funding.delete(symbol);
       }
       for (const [key, saved] of committedFunding) {
         if (saved.connectionId === connection.id) {
           committedFunding.delete(key);
+          lostFunding.add(key);
           lost.add(key);
         }
       }
       for (const [key, connId] of markOwners) {
         if (connId === connection.id) {
           markOwners.delete(key);
+          lostMark.add(key);
           lost.add(key);
         }
       }
@@ -332,13 +338,19 @@ export function createPerpetualFeed({
         if (owner.bid?.connection === connection) delete owner.bid;
         if (owner.ask?.connection === connection) delete owner.ask;
         if (!owner.bid && !owner.ask) sides.delete(key);
+        lostBook.add(key);
         lost.add(key);
       }
       if (lost.size > BATCH_SIZE && observationIntervalMs > 0) {
-        // 大分片断连时状态位已同步清空，推送拆批到后续事件循环，避免单次同步发出千条报价阻塞主循环。
+        // L231 / #90 P1-6: 大分片断连时先同步推送轻量 invalidate 键列表（单帧数 KB），确保本地与远程 IPC 对第 257+ 条合约立即可见失活；
+        // 再将 lost 拆批推送给下游收敛 quotePatches 缓存状态。
+        publish({ type: 'invalidate', book: [...lostBook], funding: [...lostFunding], mark: [...lostMark] });
         for (const key of lost) dirty.add(key);
         drainDirty(false);
       } else {
+        if (lostMark.size > 0) {
+          publish({ type: 'invalidate', book: [], funding: [], mark: [...lostMark] });
+        }
         for (const key of lost) dirty.delete(key);
         publishQuotes(lost, publish);
       }
@@ -628,6 +640,18 @@ export function createPerpetualFeed({
     online(exchange: string): boolean {
       for (const item of connections) if (item.exchange === exchange && item.socket?.readyState === 1) return true;
       return false;
+    },
+    isBookLive(key: string): boolean {
+      const quote = quotes.get(key);
+      const owner = sides.get(key);
+      const bid = owner?.bid, ask = owner?.ask;
+      return Boolean(
+        quote && bid && ask
+        && !bid.connection.closed && bid.connection.socket?.readyState === 1
+        && !ask.connection.closed && ask.connection.socket?.readyState === 1
+        && bid.at === quote.bidAt && ask.at === quote.askAt
+        && bid.source !== null && ask.source !== null,
+      );
     },
     isFundingLive(key: string): boolean {
       const saved = committedFunding.get(key);

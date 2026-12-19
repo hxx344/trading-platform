@@ -1740,7 +1740,24 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const liveSettings = (body: unknown, command?: DexCommandWrite) => applyLiveSettings(body, { command });
   const liveClose = (body: unknown, command?: DexCommandWrite) => liveCall(trader => trader.close(body, command));
   const liveDismiss = (body: unknown, command?: DexCommandWrite) => liveCall(trader => trader.dismiss(body, command));
-  const liveResume = (command?: DexCommandWrite) => liveCall(trader => trader.resume(command));
+  const liveResume = (bodyOrCommand?: unknown, command?: DexCommandWrite) => {
+    const cmd = typeof bodyOrCommand === 'function' ? (bodyOrCommand as DexCommandWrite) : command;
+    const body = typeof bodyOrCommand === 'function' ? undefined : bodyOrCommand;
+    let expectedHaltSeq: number | undefined;
+    if (body !== undefined && body !== null) {
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        throw new VarLighterError(400, 'invalid_param', '恢复参数须为 JSON 对象');
+      }
+      const raw = (body as Record<string, unknown>).expectedHaltSeq;
+      if (raw !== undefined && raw !== null) {
+        if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+          throw new VarLighterError(400, 'invalid_param', 'expectedHaltSeq 须为非负整数');
+        }
+        expectedHaltSeq = raw;
+      }
+    }
+    return liveCall(trader => trader.resume(cmd, expectedHaltSeq));
+  };
 
   // 剥头皮订单的撮合时刻：按自编号对交易所成交明细取最早一笔，只读本地库，10 秒内复用（docs/dexspread.md 第 53 节）。
   // 查询与汇总都在交易所在的线程上同步执行，所以：查询只取两列并限行数，失败也按空结果缓存一个周期，汇总同样 10 秒内复用。

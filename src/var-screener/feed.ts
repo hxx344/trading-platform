@@ -908,6 +908,7 @@ export function createVarScreenerFeed({
       } else {
         restError = statsFailureMessage(error);
       }
+      viewRevision++;
     } finally {
       statsReading = false;
       if (!stopped.signal.aborted) {

@@ -479,10 +479,13 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
   };
 }
 
-/** 计算当前快照内所有腿资金费/盘口/标记价与未来时钟边界中最早的过期时间戳（含）。 */
-export function snapshotExpiryAt(snapshot: FundingArbMarketSnapshot, now: number): number {
+/** 计算当前快照内所有腿资金费/盘口/标记价、结算次数阶跃与未来时钟边界中最早的过期时间戳（含）。 */
+export function snapshotExpiryAt(snapshot: FundingArbMarketSnapshot, now: number, holdingHours?: number): number {
   let until = Infinity;
   const bound = (edge: number) => { if (edge >= now && edge < until) until = edge; };
+  const horizons = holdingHours !== undefined && Number.isFinite(holdingHours) && holdingHours > 0
+    ? [holdingHours, 24, 72, 168]
+    : [24, 72, 168];
   for (const legs of snapshot.byAsset.values()) {
     for (const leg of legs) {
       const isVar = leg.venue === 'variational';
@@ -493,6 +496,9 @@ export function snapshotExpiryAt(snapshot: FundingArbMarketSnapshot, now: number
         const bookTtl = isVar ? VAR_QUOTE_STALE_MS : EXTERNAL_BOOK_STALE_MS;
         if (leg.bidAskAt <= now + 5_000 && now - leg.bidAskAt <= bookTtl) bound(leg.bidAskAt + bookTtl);
         else if (leg.bidAskAt > now + 5_000) bound(leg.bidAskAt - 5_001);
+        // economics.ts 对所有场所统一按 60_000ms 校验盘口新鲜度；Variational 在 60s 处即触发 screenable 翻转。
+        const econBookTtl = Math.min(bookTtl, 60_000);
+        if (leg.bidAskAt <= now + 5_000 && now - leg.bidAskAt <= econBookTtl) bound(leg.bidAskAt + econBookTtl);
       }
       if (leg.spreadAt != null && leg.spreadAt !== leg.bidAskAt) {
         const spreadTtl = isVar ? VAR_QUOTE_STALE_MS : EXTERNAL_BOOK_STALE_MS;
@@ -506,6 +512,24 @@ export function snapshotExpiryAt(snapshot: FundingArbMarketSnapshot, now: number
       }
       if (leg.nextFundingAt !== null && leg.nextFundingAt > now) {
         bound(leg.nextFundingAt - 1);
+        if (leg.intervalHours !== null && Number.isFinite(leg.intervalHours) && leg.intervalHours > 0 && leg.intervalHours <= 168) {
+          const step = Math.round(leg.intervalHours * 3_600_000);
+          if (step > 0) {
+            if (leg.nextFundingAt > now + step + 5_000) {
+              bound(leg.nextFundingAt - step - 5_001);
+            } else {
+              const first = leg.nextFundingAt - now;
+              for (const hours of horizons) {
+                const ms = hours * 3_600_000;
+                const nextStepAt = ms < first
+                  ? leg.nextFundingAt - ms
+                  : leg.nextFundingAt + (1 + Math.floor((ms - first) / step)) * step - ms;
+                const edge = Math.ceil(nextStepAt) - 1;
+                if (edge >= now) bound(edge);
+              }
+            }
+          }
+        }
       }
     }
   }

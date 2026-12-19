@@ -4,9 +4,9 @@ import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { alreadyCaptured, classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, TerminalOpenOrdersError } from '../src/crossex/client.ts';
+import { alreadyCaptured, classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, pushedOrder, ReadFailure, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
-import { capturePush, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
+import { capturePush, FULL_FILL_TIME_SKEW_MS, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
 import type { EvidenceWatch, Intent, Observation, ReadBatch } from '../src/crossex/types.ts';
 
@@ -1722,4 +1722,193 @@ test('双 FOK 回号前已结束读取保留无 text 候选，去重、上限、
     assert.equal(book.evidence.pendingFill, '0.04');
     assert.equal(book.evidence.pendingPositive, true);
   }
+});
+
+test('parseOrder/pushedOrder 容忍 NEW/OPEN 空 executed_qty 与 client_order_id 回退，并严守终态与执行字段 fail-closed 红线', async () => {
+  const makerIntent: Intent = {
+    venue: 'GATE', side: 'BUY', qty: '10', price: '6.565', text: 'koru-m-11111111-1111-4111-8111-111111111111', reduceOnly: false, tif: 'POC',
+  };
+  const baseRow = {
+    user_id: '19', order_id: '2245425742497536', text: makerIntent.text, symbol: gate,
+    exchange_type: 'GATE', business_type: 'FUTURE', attribute: 'COMMON',
+    type: 'LIMIT', time_in_force: 'POC', reduce_only: 'false', position_side: 'NONE', side: 'BUY',
+    qty: '10', price: '6.565', executed_qty: '0', executed_avg_price: '0', state: 'OPEN', update_time: stamp,
+  };
+  const watch: EvidenceWatch = { uid: '19', intent: makerIntent, orderId: baseRow.order_id, record() {} };
+
+  // 1) 正向：NEW/OPEN 缺省或空字符串 executed_qty 正常解析为 0；text 缺失或空字符串时按 client_order_id 匹配
+  for (const state of ['NEW', 'OPEN'] as const) {
+    for (const executed_qty of ['', undefined]) {
+      const parsed = pushedOrder({ ...baseRow, state, executed_qty, executed_avg_price: '' }, watch);
+      assert.equal(parsed.status, state);
+      assert.equal(parsed.filled, '0');
+      assert.equal(parsed.average, null);
+      const { client } = fixture({ ['orders/' + baseRow.order_id]: { ...baseRow, state, executed_qty, executed_avg_price: '' } }, () => {}, '19');
+      const looked = await client.lookup(makerIntent, baseRow.order_id);
+      assert.equal(looked?.filled, '0');
+      assert.equal(looked?.average, null);
+    }
+  }
+  for (const text of ['', undefined]) {
+    const viaClientId = pushedOrder({ ...baseRow, text, client_order_id: makerIntent.text, state: 'NEW', executed_qty: '' }, watch);
+    assert.equal(viaClientId.text, makerIntent.text);
+    assert.equal(viaClientId.filled, '0');
+  }
+  const mktIntent: Intent = {
+    venue: 'BINANCE', side: 'SELL', qty: '10', price: '', text: 'koru-i-11111111-1111-4111-8111-111111111111-0123456789abcdef', reduceOnly: false, orderType: 'MARKET', tif: 'IOC',
+  };
+  const mktWatch: EvidenceWatch = { uid: '19', intent: mktIntent, orderId: '3345', record() {} };
+  const mktViaClientId = pushedOrder({
+    ...baseRow, order_id: '3345', symbol: binance, exchange_type: 'BINANCE', side: 'SELL',
+    type: 'MARKET', time_in_force: 'IOC', price: '6.564', text: '', client_order_id: mktIntent.text,
+    state: 'NEW', executed_qty: '', executed_avg_price: '',
+  }, mktWatch);
+  assert.equal(mktViaClientId.orderType, 'MARKET');
+  assert.equal(mktViaClientId.filled, '0');
+
+  // 2) 失败路径：NEW/OPEN 空 executed_qty 若携带非零 EXECUTION_FIELDS 或畸形 executed_qty 必抛错
+  for (const patch of [
+    { executed_avg_price: '6.565' },
+    { executed_amount: '65.65' },
+    { last_executed_qty: '1' },
+    { fee: '0.01' },
+    { executed_qty: 'bad' },
+  ]) {
+    assert.throws(() => pushedOrder({ ...baseRow, state: 'NEW', executed_qty: '', ...patch }, watch));
+  }
+  // 3) 失败路径（L212）：PARTIALLY_FILLED / FILLED / CANCELLED / FAIL / REJECT 空或缺省 executed_qty 必抛错
+  for (const state of ['PARTIALLY_FILLED', 'FILLED', 'CANCELLED', 'FAIL', 'REJECT'] as const) {
+    for (const executed_qty of ['', undefined]) {
+      assert.throws(() => pushedOrder({ ...baseRow, state, executed_qty }, watch));
+    }
+  }
+  // 4) 失败路径：text 冲突、client_order_id 冲突或两者均缺失必抛错
+  assert.throws(() => pushedOrder({ ...baseRow, text: 'other-text', client_order_id: makerIntent.text }, watch));
+  assert.throws(() => pushedOrder({ ...baseRow, text: makerIntent.text, client_order_id: 'other-text' }, watch));
+  assert.throws(() => pushedOrder({ ...baseRow, text: '', client_order_id: '' }, watch));
+  assert.throws(() => pushedOrder({ ...baseRow, text: undefined, client_order_id: undefined }, watch));
+});
+
+test('WS command 将空字符串 payload 视为无载荷并维持错误载荷/超时/重号 fail-closed 边界', async () => {
+  const makerIntent: Intent = {
+    venue: 'GATE', side: 'BUY', qty: '10', price: '6.565', text: 'koru-m-22222222-2222-4222-8222-222222222222', reduceOnly: false, tif: 'POC',
+  };
+  async function runWsCommand(action: 'place' | 'cancel', replyFrame: Record<string, unknown>) {
+    const records: Observation[] = [];
+    const watch: EvidenceWatch = {
+      uid: '19', intent: makerIntent, orderId: action === 'cancel' ? '2245' : null,
+      record(rows) { records.push(...rows); },
+    };
+    let privSocket!: {
+      readyState: number; bufferedAmount: number;
+      onmessage?: (e: { data: string }) => void; onopen?: () => void; onclose?: () => void;
+      send(data: string): void; close(): void;
+    };
+    const socketCtor = (url: string) => {
+      if (url.includes('/public')) {
+        const pub = { readyState: 1, bufferedAmount: 0, onopen: undefined as (() => void) | undefined, send() {}, close() { this.readyState = 3; } };
+        queueMicrotask(() => pub.onopen?.());
+        return pub as unknown as WebSocket;
+      }
+      privSocket = {
+        readyState: 1, bufferedAmount: 0,
+        send(data: string) {
+          const msg = JSON.parse(data);
+          if (msg.event === 'login') {
+            this.onmessage?.({ data: JSON.stringify({ event: 'login', result: { code: '100000' }, payload: { conn_id: 'c1', user_id: '19' } }) });
+          } else if (msg.event === 'subscribe') {
+            this.onmessage?.({ data: JSON.stringify({ event: 'subscribe', channel: msg.channel, result: { code: '100000' }, payload: msg.payload }) });
+          } else if (msg.event === 'api') {
+            this.onmessage?.({ data: JSON.stringify({ event: 'api', channel: msg.channel, request_id: msg.request_id, ...replyFrame }) });
+          }
+        },
+        close() { this.readyState = 3; this.onclose?.(); },
+      };
+      queueMicrotask(() => privSocket.onopen?.());
+      return privSocket as unknown as WebSocket;
+    };
+    const client = createClient(creds, async () => { throw new Error('unexpected REST'); }, () => {}, '19', socketCtor);
+    const opened = await client.openMaker!(() => {}, () => {});
+    try {
+      let caught: unknown;
+      try {
+        if (action === 'cancel') await client.cancel!(makerIntent, '2245', watch, opened.ws);
+        else await client.place(makerIntent, watch, opened.ws);
+      } catch (e) { caught = e; }
+      return { caught, records };
+    } finally {
+      opened.ws.close();
+      opened.prices.close();
+    }
+  }
+
+  // 1) 正向：cancel_order 返回 100001 + payload: '' 仅抛 OrderEvidence，不记录 conflict/identityConflict
+  {
+    const { caught, records } = await runWsCommand('cancel', { result: { code: '100001', label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, payload: '' });
+    assert.ok(caught instanceof OrderEvidence);
+    assert.deepEqual(records, []);
+  }
+  // 2) 正向：cancel_order 返回 100000 + payload: '' 正常完成不记冲突
+  {
+    const { caught, records } = await runWsCommand('cancel', { result: { code: '100000' }, payload: '' });
+    assert.equal(caught, undefined);
+    assert.deepEqual(records, []);
+  }
+  // 3) 正向：place_order 返回 100005 ORDER_POC_IMMEDIATE + payload: '' 正常归类为 OrderRejected，不写 identityConflict
+  {
+    const { caught, records } = await runWsCommand('place', { result: { code: '100005', label: 'ORDER_POC_IMMEDIATE' }, payload: '' });
+    assert.ok(caught instanceof OrderRejected);
+    assert.equal((caught as OrderRejected).message, POST_ONLY_REJECTION);
+    assert.deepEqual(records, []);
+  }
+  // 4) 失败路径：cancel_order 携带非空错号/空格/数字/数组/矛盾对象必记 identityConflict
+  for (const badPayload of ['999999', ' ', 123, [], { order_id: '999999', text: makerIntent.text }, { user_id: '73', order_id: '2245', text: makerIntent.text }]) {
+    const { caught, records } = await runWsCommand('cancel', { result: { code: '100001', label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, payload: badPayload });
+    assert.ok(caught instanceof OrderEvidence);
+    assert.ok(records.some(r => r.conflict && r.identityConflict), `expected identityConflict for ${JSON.stringify(badPayload)}`);
+  }
+  // 5) 失败路径：place_order 携带任意非空字符串必记 identityConflict；100004/100007 即使 payload: '' 仍抛 OrderEvidence；重号仍记 identityConflict
+  {
+    const { caught, records } = await runWsCommand('place', { result: { code: '100000' }, payload: '2245' });
+    assert.ok(caught instanceof OrderEvidence);
+    assert.ok(records.some(r => r.conflict && r.identityConflict));
+  }
+  for (const code of ['100004', '100007']) {
+    const { caught, records } = await runWsCommand('place', { result: { code, label: 'ORDER_POC_IMMEDIATE' }, payload: '' });
+    assert.ok(caught instanceof OrderEvidence, `code ${code} must remain OrderEvidence`);
+    assert.deepEqual(records, []);
+  }
+  {
+    const { caught, records } = await runWsCommand('place', { result: { code: '100001', label: 'TRADE_ORDER_DUPLICATE_ERROR' }, payload: '' });
+    assert.ok(caught instanceof OrderEvidence);
+    assert.ok(records.some(r => r.conflict && r.identityConflict));
+  }
+});
+
+test('validateReport 满成 10s 跨通道时间偏移边界及冲突/非满成 fail-closed 红线', () => {
+  const makerIntent: Intent = {
+    venue: 'GATE', side: 'BUY', qty: '10', price: '6.565', text: 'koru-m-33333333-3333-4333-8333-333333333333', reduceOnly: false, tif: 'POC',
+  };
+  const at = Number(stamp);
+  const mkBook = (ev: Partial<PendingEvidence>) => ({
+    blocked: false,
+    evidence: { ...emptyEvidence(), pendingId: '2245', pendingFill: '10', pendingPositive: true, pendingUpdate: at, ...ev },
+    state: { job: { pending: makerIntent } },
+  } as unknown as Book);
+  const fullOrder = {
+    ...makerIntent, id: '2245', status: 'FILLED', terminal: true, filled: '10', average: '6.565', at,
+  };
+
+  // 正向：无冲突满成（含 creditOnly 暂留 terminal: false）在 <= 10s 偏移内通过
+  assert.doesNotThrow(() => validateReport(mkBook({ pendingUpdate: at + 50 }), fullOrder, 'pending'));
+  assert.doesNotThrow(() => validateReport(mkBook({ pendingUpdate: at + FULL_FILL_TIME_SKEW_MS }), fullOrder, 'pending'));
+  assert.doesNotThrow(() => validateReport(mkBook({ pendingUpdate: at + 50 }), { ...fullOrder, terminal: false }, 'pending'));
+
+  // 失败路径：pendingConflict=true 无 allowConflict 仍拒；超 10s 无 allowConflict 仍拒（有 allowConflict 仍可人工解困）；CANCELLED / 部分成交严格禁止 < pendingUpdate
+  assert.throws(() => validateReport(mkBook({ pendingUpdate: at + 50, pendingConflict: true }), fullOrder, 'pending'), /委托身份/);
+  assert.throws(() => validateReport(mkBook({ pendingUpdate: at + FULL_FILL_TIME_SKEW_MS + 1 }), fullOrder, 'pending'), /委托身份/);
+  assert.doesNotThrow(() => validateReport(mkBook({ pendingUpdate: at + FULL_FILL_TIME_SKEW_MS + 1, pendingConflict: true }), fullOrder, 'pending', { allowConflict: true }));
+  assert.throws(() => validateReport(mkBook({ pendingFill: '5', pendingUpdate: at + 1 }), { ...fullOrder, status: 'PARTIALLY_FILLED', terminal: false, filled: '5' }, 'pending'), /委托身份/);
+  assert.throws(() => validateReport(mkBook({ pendingFill: '5', pendingUpdate: at + 1 }), { ...fullOrder, status: 'CANCELLED', filled: '5' }, 'pending'), /委托身份/);
+  assert.throws(() => validateReport(mkBook({ pendingFill: '10', pendingUpdate: at + 1 }), { ...fullOrder, status: 'CANCELLED', filled: '10' }, 'pending'), /委托身份/);
 });

@@ -1,5 +1,5 @@
 import { classify, makerBase, pushedOrder } from './client.ts';
-import { capturePush, validateReport, watchEvidence } from './evidence.ts';
+import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
 import type { Market, Quote } from './market.ts';
@@ -38,6 +38,9 @@ function decimal(x: unknown) {
 function stamp(x: unknown) {
   if (typeof x !== 'string' || !/^\d{13}$/.test(x)) throw new Error();
   return Number(x);
+}
+function sameDecimal(a: string | null, b: string | null) {
+  return a === b || (a !== null && b !== null && new D(a).eq(b));
 }
 
 // Only a reconciled single-asset account can tighten the REST margin budget
@@ -231,9 +234,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const key = 'trade-' + trade, old = known[key];
     if (old && ((old.filled && old.filled !== qty) || (old.tradePrice && old.tradePrice !== price) ||
         (old.at && old.at !== at) || (old.orderId && old.orderId !== order.id))) return false;
-    known[key] = { ...old, filled: qty, tradePrice: price, at };
-    fills.set(order.text, known);
-    return Object.values(known).reduce((n, v) => n.plus(v.filled ?? '0'), new D(0)).lte(order.filled);
+    const next = { ...known, [key]: { ...old, orderId: order.id, filled: qty, tradePrice: price, at } };
+    if (Object.values(next).reduce((n, v) => n.plus(v.filled ?? '0'), new D(0)).gt(order.filled)) return false;
+    fills.set(order.text, next);
+    return true;
   }
   function orderEvent(row: Row, trade: boolean) {
     capturePush(book, row, trade);
@@ -266,14 +270,26 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         const watch = { uid: base.uid, intent: known, orderId: known.id, record() {} };
         const { seen, conflict } = classify(watch, [{ row, trade }]);
         const [fact] = seen;
-        if (!conflict && fact?.at && fact.at <= known.at && fact.filled && new D(fact.filled).lte(known.filled)) {
-          if (trade && fact.tradeId && fact.tradePrice && new D(fact.filled).gt(0) &&
+        const fullFilled = known.terminal && known.status === 'FILLED' && new D(known.filled).eq(known.qty);
+        const maxSkewAt = Math.max(known.at, Date.now()) + 1000;
+        if (!conflict && fact?.at && Number.isSafeInteger(fact.at)) {
+          if (trade && fact.tradeId && fact.tradePrice && fact.filled &&
+              new D(fact.filled).gt(0) && new D(fact.filled).lte(known.filled) &&
+              (fact.at <= known.at || (fullFilled && fact.at <= known.at + FULL_FILL_TIME_SKEW_MS && fact.at <= maxSkewAt)) &&
               tradeMatches(known, fact.tradeId, fact.filled, fact.tradePrice, fact.at)) return;
           if (!trade) {
             try {
               const past = pushedOrder(row, watch);
-              if (past.terminal ? past.status === known.status && past.filled === known.filled && past.average === known.average :
-                past.at < known.at) return;
+              if (new D(past.filled).lte(known.filled)) {
+                if (past.terminal) {
+                  if (past.status === known.status && new D(past.filled).eq(known.filled) &&
+                      sameDecimal(past.average, known.average) &&
+                      (past.at <= known.at || (past.at <= known.at + FULL_FILL_TIME_SKEW_MS && past.at <= maxSkewAt))) return;
+                } else if (past.at <= known.at &&
+                    (!new D(past.filled).eq(known.filled) || known.average === null || sameDecimal(past.average, known.average))) {
+                  return;
+                }
+              }
             } catch { /* Not a verified duplicate. */ }
           }
         }
@@ -291,10 +307,11 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     if (!fresh(order.at)) throw new Error();
     validateReport(book, order, slot);
     const prior = reports.get(order.text)?.order;
-    if (prior?.terminal && (prior.status !== order.status || prior.filled !== order.filled || prior.average !== order.average)) {
+    if (prior?.terminal && (prior.status !== order.status || !new D(prior.filled).eq(order.filled) || !sameDecimal(prior.average, order.average))) {
       watch.record([{ conflict: true }]);
       throw new Error();
     }
+    if (prior?.terminal && order.terminal && order.at <= prior.at) return;
     const covered = reports.get(order.text)?.trades;
     const advanced = new D(order.filled).gt(prior?.filled ?? (slot === 'pending' ? book.state.job!.makerFilled! : '0'));
     if (advanced) fillRevision = revision;

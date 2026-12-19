@@ -264,7 +264,9 @@ function parseOrder(row: Row, venue: Venue): Order {
   check(side === 'BUY' || side === 'SELL');
   check(reduce_only === 'true' || reduce_only === 'false');
   const qty = amount(row.qty, 'positive');
-  const filled = amount(row.executed_qty, 'nonnegative');
+  const filled = (state === 'NEW' || state === 'OPEN') && absent(row.executed_qty)
+    ? '0'
+    : amount(row.executed_qty, 'nonnegative');
   const average = filled === '0' ? null : amount(row.executed_avg_price, 'positive');
   check(cmp(filled, qty) <= 0 && (state !== 'FILLED' || qty === filled));
   check((state !== 'FAIL' && state !== 'REJECT') || filled === '0');
@@ -576,7 +578,8 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
 }
 
 export function pushedOrder(raw: Row, watch: EvidenceWatch) {
-  check(raw.text === watch.intent.text && raw.exchange_type === watch.intent.venue &&
+  const textMatch = raw.text === watch.intent.text || (absent(raw.text) && raw.client_order_id === watch.intent.text);
+  check(textMatch && raw.exchange_type === watch.intent.venue &&
     raw.business_type === 'FUTURE' && raw.attribute === 'COMMON' && watch.orderId);
   const order = matchOrder(raw, watch.intent, watch.uid, watch.orderId);
   check(!['NEW', 'OPEN'].includes(order.status) || order.filled === '0');
@@ -954,10 +957,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         throw new OrderEvidence();
       }
       if (isRecord(data) && typeof data.reduce_only === 'boolean') data.reduce_only = String(data.reduce_only);
-      if (data != null) {
+      if (!absent(data)) {
         // A correlated response has one owner. Do not ignore a contradictory
         // identity even if neither its text nor its ID matches the request.
-        if ((!isRecord(data) && !(typeof data === 'string' && data === watch.orderId)) ||
+        if ((!isRecord(data) && !(!placing && typeof data === 'string' && data === watch.orderId)) ||
             (isRecord(data) && ((data.user_id != null && data.user_id !== uid) ||
               paramConflict(data, watch.intent, false) || (!absent(data.order_id) &&
               (!usable(() => id(data.order_id)) || (watch.orderId && watch.orderId !== data.order_id)))))) {
@@ -976,7 +979,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         const refusal = orderRefusal(result, watch.intent.orderType === 'MARKET' ? undefined : watch.intent.tif);
         if (placing && refusal && typeof result.code === 'string' &&
             ['100001', '100002', '100005', '100006'].includes(result.code) &&
-            (data == null || (isRecord(data) && !Object.keys(data).length))) {
+            (absent(data) || (isRecord(data) && !Object.keys(data).length))) {
           throw new OrderRejected(refusal.message, refusal.fatal);
         }
         throw new OrderEvidence();

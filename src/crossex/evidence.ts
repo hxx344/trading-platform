@@ -9,6 +9,7 @@ type ActiveRead = { jobId: string; slot: Slot; aliases(orderId: string): Observa
 const evidence = (book: Book, slot: Slot) => slot === 'ioc' ? book.iocEvidence : book.evidence;
 const inFlight = new WeakMap<Book, Map<Promise<void>, ActiveRead>>();
 const MAX_ALIASES = 2048; // Full open orders and two 100-row history pages, plus concurrent pushes.
+export const FULL_FILL_TIME_SKEW_MS = 10_000;
 
 // One intent owns this set. New information may only raise either bound or veto settlement.
 // Never add the cumulative order report to the per-trade total.
@@ -305,9 +306,10 @@ export function validateReport(book: Book, order: Order, slot: Slot = 'pending',
   const priceOk = !intent ? false : market
     ? intent.price === '' && (order.price === '' || (/^\d{1,30}(?:\.\d{1,36})?$/.test(order.price) && new D(order.price).gte(0)))
     : order.price !== '' && intent.price !== '' && new D(order.price).eq(intent.price);
+  const fullFilled = order.status === 'FILLED' && Boolean(intent) && new D(order.filled).eq(intent!.qty);
   const timeOk = Boolean(current) && Number.isSafeInteger(order.at) && (
     order.at >= current!.pendingUpdate ||
-    (allowConflict && order.status === 'FILLED' && Boolean(intent) && new D(order.filled).eq(intent!.qty))
+    (fullFilled && (allowConflict || current!.pendingUpdate - order.at <= FULL_FILL_TIME_SKEW_MS))
   );
   if (!intent || !current || book.blocked || (!allowConflict && current.pendingConflict) || order.text !== intent.text || order.venue !== intent.venue
     || (order.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT')

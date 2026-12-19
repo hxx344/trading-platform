@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import { OrderEvidence, OrderRejected, POST_ONLY_REJECTION, TerminalOpenOrdersError } from './client.ts';
-import { capturePush, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
+import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
@@ -1181,8 +1181,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               fetched = await lookupOrder(rt, 'pending');
             }
             const e = book.evidence;
+            const fetchedFullFill = Boolean(fetched && fetched.terminal && fetched.status === 'FILLED' && new D(fetched.filled).eq(maker.qty));
+            const staleTime = Boolean(fetched && fetched.at < e.pendingUpdate &&
+              (!fetchedFullFill || e.pendingUpdate - fetched.at > FULL_FILL_TIME_SKEW_MS));
             if (fetched && !e.pendingConflict && sameMaker(maker, fetched, e.pendingId) &&
-                (new D(fetched.filled).lt(requiredFill()) || fetched.at < e.pendingUpdate || trades().length > checkedTrades)) {
+                (new D(fetched.filled).lt(requiredFill()) || staleTime || trades().length > checkedTrades)) {
               fetched = undefined;
               terminalPush = undefined;
               prefetched = undefined;
@@ -1212,11 +1215,21 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             evaluateLiveMarket();
           }, 10);
         }
-        if (terminalPush && !withdrawing && !needsLookup() && fast?.report('pending') === terminalPush) {
+        const matchingTerminal = () => {
+          if (!terminalPush) return undefined;
+          const latest = fast?.report('pending');
+          const sameAvg = latest && (latest.average === terminalPush.average ||
+            (latest.average !== null && terminalPush.average !== null && new D(latest.average).eq(terminalPush.average)));
+          if (!latest || !latest.terminal || latest.id !== terminalPush.id || latest.status !== terminalPush.status ||
+              !new D(latest.filled).eq(terminalPush.filled) || !sameAvg || latest.at < terminalPush.at) return undefined;
+          return latest;
+        };
+        if (terminalPush && !withdrawing && !needsLookup() && matchingTerminal()) {
           if (pendingTrack) await pendingTrack;
           if (trackingError) throw trackingError;
-          if (withdrawing || needsLookup() || fast?.report('pending') !== terminalPush) continue;
-          const report = await readOrder(rt, 'pending', identified, terminalPush, () => !!cancellation, false, recordSettled);
+          const latest = matchingTerminal();
+          if (withdrawing || needsLookup() || !latest) continue;
+          const report = await readOrder(rt, 'pending', identified, latest, () => !!cancellation, false, recordSettled);
           recordGateCapacity(report.filled, report.average);
           if (report.terminal) final = report;
         }

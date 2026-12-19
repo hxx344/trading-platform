@@ -722,3 +722,37 @@ test('P2-9: 非终态订单即便当前 100 条逐笔恰凑齐已成交量，手
   assert.equal(terminal.unmatched[0].fee.complete, true);
   assert.equal(terminal.summary.allFees.complete, true);
 });
+
+test('cx- 前缀与非 GATE Maker 腿（makerLeg=B）按批次精确配对，不截断 UUID、不误认 GATE 为 Maker', () => {
+  const id = '12345678-1234-4234-8234-1234567890ab';
+  const bnMakerOpen = makeOrder({
+    id: 'cxm-1', venue: 'BINANCE', side: 'SELL', tif: 'POC', text: `cx-m-${id}`,
+    qty: '10', filled: '10', average: '10.1', price: '10.1', reduceOnly: false, fee: '-0.02', feeCoin: 'USDT', at: T0,
+  });
+  const gateIocOpen = makeOrder({
+    id: 'cxi-1', venue: 'GATE', side: 'BUY', tif: 'IOC', text: `cx-i-${id}-abcdef0123456789`,
+    qty: '10', filled: '10', average: '10.0', price: '10.05', reduceOnly: false, fee: '0.05', feeCoin: 'USDT', at: T0 + 100,
+  });
+  const resOpen = analyzeCrossExHistory([bnMakerOpen, gateIocOpen], []);
+  assert.equal(resOpen.pairs.length, 1);
+  assert.equal(resOpen.pairs[0]?.action, 'open');
+  assert.equal(resOpen.pairs[0]?.mode, 'maker');
+  assert.equal(resOpen.pairs[0]?.shortVenue, 'BINANCE');
+  assert.equal(resOpen.pairs[0]?.hedgeOrderType, 'LIMIT');
+  assert.equal(resOpen.unmatched.length, 0);
+
+  // cx-f- / cx-h- 同样不截断 UUID
+  const idFok = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const fokRes = analyzeCrossExHistory([
+    makeOrder({ id: 'cxf-1', venue: 'GATE', side: 'SELL', tif: 'FOK', text: `cx-f-${idFok}`, qty: '5', filled: '5', average: '10.2', price: '10.1', reduceOnly: true, at: T0 }),
+    makeOrder({ id: 'cxh-1', venue: 'OKX', side: 'BUY', tif: 'FOK', text: `cx-h-${idFok}-0123456789abcdef`, qty: '5', filled: '5', average: '10.1', price: '10.2', reduceOnly: true, at: T0 + 50 }),
+  ], []);
+  assert.equal(fokRes.pairs.length, 1);
+  assert.equal(fokRes.pairs[0]?.action, 'close');
+  assert.equal(fokRes.pairs[0]?.shortVenue, 'OKX');
+
+  // 异量不误配对
+  const mismatch = analyzeCrossExHistory([bnMakerOpen, { ...gateIocOpen, qty: '60', filled: '60' }], []);
+  assert.equal(mismatch.pairs.length, 0);
+  assert.equal(mismatch.unmatched.length, 2);
+});

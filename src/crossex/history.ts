@@ -419,23 +419,30 @@ function matchAction(
 const linkedPrefix = /^(?:koru|cx)-[mrifh]-/;
 const balancePrefix = /^(?:koru|cx)-b[rh]-|^cx-reb-/;
 function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<string>): PairedExecution | undefined {
-  const makers = group.filter(l => l.venue === 'GATE');
-  const hedges = group.filter(l => l.venue !== 'GATE');
-  if (makers.length !== 1 || !hedges.length || group.some(l => l.incomplete || !l.orderId || live.has(l.orderId))) return;
-  const gate = makers[0], first = hedges[0], closing = gate.side === 'SELL';
-  const gateOrder = orders.get(gate.orderId!);
-  if (isMarketOrder(gateOrder)) return;
-  const tif = gateOrder?.tif;
-  const maker = makerBatch(gate.text ?? '', tif);
-  const fokId = gate.text?.match(/^koru-f-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/)?.[1];
+  const makers = group.filter(l => l.orderId && makerBatch(l.text ?? '', orders.get(l.orderId)?.tif) !== undefined);
+  const makerLeg = makers.length === 1
+    ? makers[0]
+    : (makers.length === 0 ? group.find(l => l.venue === 'GATE') : undefined);
+  if (!makerLeg || makers.length > 1) return;
+  const hedges = group.filter(l => l !== makerLeg);
+  if (!hedges.length || group.some(l => l.incomplete || !l.orderId || live.has(l.orderId))) return;
+  const first = hedges[0];
+  if (makerLeg.venue !== 'GATE' && first.venue !== 'GATE') return;
+  const closing = makerLeg.venue === 'GATE' ? makerLeg.side === 'SELL' : first.side === 'SELL';
+  const makerOrder = orders.get(makerLeg.orderId!);
+  if (isMarketOrder(makerOrder)) return;
+  const tif = makerOrder?.tif;
+  const maker = makerBatch(makerLeg.text ?? '', tif);
+  const fokId = makerLeg.text?.match(/^(?:koru|cx)-f-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/)?.[1];
   const id = maker?.id ?? fokId;
   const mode = maker?.mode ?? 'fok';
-  if (!id || (!maker && (tif ?? 'FOK') !== 'FOK') || gate.reduceOnly !== closing ||
+  if (!id || (!maker && (tif ?? 'FOK') !== 'FOK') || makerLeg.reduceOnly !== closing ||
       new Set(hedges.map(h => h.text)).size !== hedges.length) return;
   let sawMarket = false;
   let sawLimitIoc = false;
+  const fokHedgeRe = new RegExp(`^(?:koru|cx)-h-${id}-[0-9a-f]{16}$`);
   if (hedges.some(h => {
-    if (h.venue !== first.venue || h.side === gate.side || h.reduceOnly !== closing) return true;
+    if (h.venue !== first.venue || h.side === makerLeg.side || h.reduceOnly !== closing) return true;
     const hedgeOrder = orders.get(h.orderId!);
     if (isMarketOrder(hedgeOrder)) {
       sawMarket = true;
@@ -446,12 +453,12 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
       sawLimitIoc = true;
       return !maker || iocBatch(h.text ?? '') !== id;
     }
-    return hedgeTif !== 'FOK' || !h.text?.startsWith('koru-h-' + id + '-') || !/^[0-9a-f]{16}$/.test(h.text.slice(44));
+    return hedgeTif !== 'FOK' || !fokHedgeRe.test(h.text ?? '');
   })) return;
   const qty = hedges.reduce((n, h) => n.plus(h.qtyDec), new D(0));
-  if (!qty.eq(gate.qtyDec)) return;
+  if (!qty.eq(makerLeg.qtyDec)) return;
   const value = hedges.reduce((n, h) => n.plus(h.notionalDec), new D(0));
-  const short: InternalLeg = hedges.length === 1 ? first : {
+  const hedgeCombined: InternalLeg = hedges.length === 1 ? first : {
     ...first, key: 'hedge:' + id, text: undefined, orderId: undefined,
     qty: qty.toFixed(), qtyDec: qty, notional: value.toFixed(), notionalDec: value,
     vwap: value.div(qty).toDecimalPlaces(12).toFixed(), fee: combineFeeSummaries(hedges.map(h => h.fee)),
@@ -459,12 +466,14 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
     at: Math.max(...hedges.map(h => h.at)), earliestAt: Math.min(...hedges.map(h => h.earliestAt)),
     source: hedges.every(h => h.source === 'trades') ? 'trades' : 'order',
   };
+  const gate = makerLeg.venue === 'GATE' ? makerLeg : hedgeCombined;
+  const short = makerLeg.venue === 'GATE' ? hedgeCombined : makerLeg;
   const hedgeOrderType: OrderType | undefined = maker
     ? (sawMarket ? 'MARKET' : sawLimitIoc ? 'LIMIT' : undefined)
     : undefined;
   const pair = matchSameQty(closing ? 'close' : 'open', [gate], [short], mode, hedgeOrderType).pairs[0];
   if (pair && maker) {
-    const repairs = hedges.filter(h => h.text?.startsWith('koru-h-')).length;
+    const repairs = hedges.filter(h => /^(?:koru|cx)-h-/.test(h.text ?? '')).length;
     if (repairs) pair.fokRepair = repairs === hedges.length ? 'full' : 'partial';
   }
   return pair;
@@ -947,7 +956,10 @@ export function analyzeCrossExHistory(
       continue;
     }
     if (linkedPrefix.test(leg.text ?? '') || incremental(tif) || isMarketOrder(order)) {
-      const key = leg.text?.slice(7, 43) ?? '';
+      const key = makerBatch(leg.text ?? '', tif)?.id
+        ?? iocBatch(leg.text ?? '')
+        ?? leg.text?.match(/^(?:koru|cx)-[fh]-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(?:-[0-9a-f]{16})?$/)?.[1]
+        ?? '';
       const group = groups.get(key) ?? [];
       group.push(leg);
       groups.set(key, group);

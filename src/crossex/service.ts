@@ -21,22 +21,28 @@ import {
   accountRisksFor,
   activeOwnedSymbols,
   baseCoinOf,
+  closeOrderSide,
   collectTrackedSymbols,
   defaultPair,
   fxRateForCoin,
+  intentSymbol,
+  isLegacyExecution,
   isLegacyKoruPair,
   isLegacyVenue,
   isValidCrossExSymbol,
   isVenue,
   legacyKoruPair,
   legacyKoruSymbol,
+  openOrderSide,
   ownedQtyFor,
   ownedSymbolMap,
   pairKey,
   parsePairConfig,
   parseSymbolInfo,
   quoteCoinOf,
+  resolveMakerLeg,
   resolvePair,
+  resolveRoleSpecs,
 } from './pair.ts';
 import { leverageCheck, priceBalance, pricePlan } from './pricing.ts';
 import {
@@ -50,8 +56,8 @@ import {
 } from './rebalance.ts';
 import { matchesMaker, recoverMaker } from './rpi.ts';
 import { connectMaker } from './maker-state.ts';
-import { isFokMode, isMakerMode, isMakerTif } from './types.ts';
-import type { Account, BalancePreview, Credentials, CrossExHistoryPage, HistoryKind, HistoryQuery, HistoryStreamStatus, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Intent, LegacyVenue, Order, PairConfig, Preview, RebalancePreview, Receipt, ShortVenue, State, Trade, Venue } from './types.ts';
+import { isFokMode, isMakerMode, isMakerTif, makerBatch, MAKER_MODES } from './types.ts';
+import type { Account, BalancePreview, Credentials, CrossExHistoryPage, HistoryKind, HistoryQuery, HistoryStreamStatus, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Intent, Job, LegacyVenue, Order, PairConfig, Preview, RebalancePreview, Receipt, ShortVenue, State, Trade, Venue } from './types.ts';
 
 const HISTORY_PAGE_SIZE = 100;
 const HISTORY_BATCH_PAGES = 5;
@@ -324,20 +330,41 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     // are still required, even after a disk failure or the stop signal.
     async cancelMaker(intent, orderId) {
       const credentials = connected(), uid = held!.uid;
+      const matchesGenericMaker = (job: Job, target: Intent) => {
+        if (!isMakerMode(job.plan.mode) || !isMakerTif(target.tif)) return false;
+        if (target.tif !== MAKER_MODES[job.plan.mode].tif) return false;
+        const batch = makerBatch(target.text, target.tif);
+        if (!batch || batch.mode !== job.plan.mode || batch.prefix !== 'cx') return false;
+        const pair = resolvePair(job.plan);
+        const { makerSpec } = resolveRoleSpecs(pair, resolveMakerLeg(job.plan));
+        const closing = job.plan.action === 'close';
+        const expectedSide = closing ? closeOrderSide(makerSpec.side) : openOrderSide(makerSpec.side);
+        return target.venue === makerSpec.venue
+          && intentSymbol(target) === makerSpec.symbol
+          && target.side === expectedSide
+          && target.reduceOnly === closing
+          && (target.orderType === undefined || target.orderType === 'LIMIT');
+      };
       const guard = () => {
         assertWriter();
         const job = book.state.job;
-        if (!job?.pending || !matchesMaker(job, intent) || !matchesMaker(job, job.pending) ||
+        const legacy = Boolean(job && isLegacyExecution(job.plan));
+        const matchedIntent = Boolean(job?.pending && (legacy
+          ? matchesMaker(job, intent) && matchesMaker(job, job.pending)
+          : matchesGenericMaker(job, intent) && matchesGenericMaker(job, job.pending)));
+        if (!job?.pending || !matchedIntent ||
+            job.pending.venue !== intent.venue || intentSymbol(job.pending) !== intentSymbol(intent) ||
             job.pending.text !== intent.text || job.pending.price !== intent.price || job.pending.qty !== intent.qty ||
             book.evidence.pendingId !== orderId || book.evidence.pendingIdentityConflict ||
             fingerprint(connected()) !== fingerprint(credentials) || held?.uid !== uid) {
-          throw conflict('Gate 挂单身份已变化，不能撤单');
+          throw conflict(legacy ? 'Gate 挂单身份已变化，不能撤单' : '挂单身份已变化，不能撤单');
         }
       };
       guard();
       const api = clientFactory(credentials, undefined, guard, uid);
-      if (!api.cancel) throw conflict('当前连接无法撤销 Gate 挂单');
-      await api.cancel(intent, orderId, watchEvidence(book), runtime.link?.ws);
+      if (!api.cancel) throw conflict('当前连接无法撤销挂单');
+      const ws = book.state.job && isLegacyExecution(book.state.job.plan) ? runtime.link?.ws : undefined;
+      await api.cancel(intent, orderId, watchEvidence(book), ws);
     },
   };
 
@@ -499,16 +526,17 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     if (blocked() || active(book.state) || commanding || working) throw conflict('请先停止或核对当前任务');
     const revision = book.revision, plan = parsePlan(raw);
     const pair = resolvePair(plan);
-    const isLegacy = isLegacyKoruPair(pair);
+    const isLegacyPair = isLegacyKoruPair(pair);
+    const isLegacy = isLegacyExecution(plan);
     const [quotes, account] = await Promise.all([
-      !isLegacy && market.readPair ? market.readPair(pair, true) : market.read(plan.short, true),
+      !isLegacyPair && market.readPair ? market.readPair(pair, true) : market.read(plan.short, true),
       client(undefined, [pair.legA.symbol, pair.legB.symbol]).account(),
     ]);
     if (book.revision !== revision || commanding || working) throw conflict('账户或任务有变更，请重新预览');
     requirePlan(book.state, account, plan, now());
     plan.capital = account.available;
     if (plan.action === 'close') {
-      if (isLegacy) {
+      if (isLegacyPair) {
         plan.gateLeverage = account.leverage.GATE;
         plan.shortLeverage = account.leverage[plan.short];
       } else {
@@ -693,7 +721,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         : operation === 'rebalance-config' ? ['activePair']
           : action === 'resolve-conflict' ? ['positionVersion']
             : action === 'handoff-conflict' ? ['pendingText', 'iocText'] : [];
-    const mode = operation === 'start' || action === 'resume' || action === 'resume-hedge' ? ['mode'] : [];
+    const mode = operation === 'start' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg'] : [];
     const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', ...scope, ...mode]);
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
@@ -710,6 +738,12 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const confirmMode = (expected: Preview['plan']['mode']) => {
       if (isFokMode(expected) ? !isFokMode(body.mode) : !isMakerMode(expected) || body.mode !== expected) {
         throw conflict('请重新确认执行模式');
+      }
+    };
+    const confirmMakerLeg = (plan: Preview['plan']) => {
+      const expected = resolveMakerLeg(plan);
+      if (expected === 'B' ? body.makerLeg !== 'B' : (body.makerLeg !== undefined && body.makerLeg !== 'A')) {
+        throw conflict('请重新确认挂单腿');
       }
     };
     assertActive();
@@ -820,6 +854,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           if (working || job.pending || job.ioc || job.stopRequested || !['paused', 'review'].includes(job.status)) {
             throw conflict('当前状态不能继续等价差补对冲');
           }
+          if (!isLegacyExecution(job.plan)) {
+            throw conflict('当前执行模式不支持自动等价差补对冲，请使用一键平衡或核对后处理');
+          }
           confirmMode(job.plan.mode);
           const account = await client().account();
           assertNotPreempted();
@@ -865,6 +902,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
             : action !== 'stop' || !['running', 'paused'].includes(job.status)) throw conflict('当前状态不能执行此操作');
         if (resume) {
           confirmMode(job.plan.mode);
+          confirmMakerLeg(job.plan);
           const account = await client().account();
           assertNotPreempted();
           if (body.uid !== account.uid || body.remaining !== new D(job.plan.qty).minus(job.done).toFixed()) {
@@ -1093,9 +1131,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         }
         if (s.leverage && item.view.plan.action !== 'close') throw conflict('杠杆变更结果待核对，暂不能开仓');
         confirmMode(item.view.plan.mode);
+        confirmMakerLeg(item.view.plan);
         connected();
         const pair = resolvePair(item.view.plan);
-        const isLegacy = isLegacyKoruPair(pair);
+        const isLegacy = isLegacyExecution(item.view.plan);
         if (item.view.plan.action === 'open') {
           if (isLegacy) {
             if (!matched(s.owned, item.view.plan.short) || !new D(s.owned.GATE).eq(item.view.account.positions.GATE)) {
@@ -1108,8 +1147,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
               throw conflict('持仓状态已变化，请重新预览');
             }
           }
-          const est = item.view.pricing.gateLimit
-            ? Number(new D(item.view.plan.slice).times(item.view.pricing.gateLimit).toFixed(2))
+          const fxA = fxRateForCoin(quoteCoinOf(pair.legA.symbol), item.view.account.assetPrices);
+          const est = item.view.pricing.gateLimit && fxA
+            ? Number(new D(item.view.plan.slice).times(item.view.pricing.gateLimit).times(fxA).toFixed(2))
             : null;
           guardL205Open(item.view.plan.short, est !== null && Number.isFinite(est) && est > 0 ? est : null, false, pair);
         }
@@ -1369,7 +1409,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   }
   function needsRecovery() {
     const job = book.state.job;
-    return job?.status === 'review' && isMakerMode(job.plan.mode) && (isMakerTif(job.pending?.tif) || Boolean(job.ioc));
+    return job?.status === 'review' && isLegacyExecution(job.plan) && isMakerMode(job.plan.mode) && (isMakerTif(job.pending?.tif) || Boolean(job.ioc));
   }
   // A retired writer may still be draining when this instance acquires its lease.
   // Only reacquire the persisted UID for recovery, never switch accounts or resume.

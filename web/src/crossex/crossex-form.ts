@@ -1,13 +1,13 @@
-import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, OrderType, PairConfig, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, LEGACY_VENUES, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
 import { pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
-  baseCoinOf, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyKoruPair, isLegacyVenue,
+  baseCoinOf, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf,
-  resolvePair, samePair, signedFactor, VENUE_SHORT_NAME,
+  resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type PricingBase } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -95,6 +95,13 @@ const refusalHints = new Map([
   ['当前无待核调仓委托', '当前无待核调仓委托。'],
   ['调仓状态已变化或服务正在停止，拒绝发单', '调仓状态已变化或服务正在停止，拒绝发单。'],
   ['自动调仓已停用或服务正在停止，拒绝发单', '自动调仓已停用或服务正在停止，拒绝发单。'],
+  ['挂单腿仅支持主腿（A）或对冲腿（B）', '挂单腿仅支持主腿（A）或对冲腿（B）。'],
+  ['仅 Maker 或 RPI 模式支持切换挂单腿', '仅 Maker 或 RPI 模式支持切换挂单腿。'],
+  ['挂单身份已变化，不能撤单', '挂单身份已变化，不能撤单。'],
+  ['当前执行模式冲突请使用通用对账或外部全平交接', '当前执行模式冲突请使用通用对账或外部全平交接。'],
+  ['当前连接无法撤销挂单', '当前连接无法撤销挂单。'],
+  ['请重新确认挂单腿', '请重新确认挂单腿。'],
+  ['当前执行模式不支持自动等价差补对冲，请使用一键平衡或核对后处理', '当前执行模式不支持自动等价差补对冲，请使用一键平衡或核对后处理。'],
 ]);
 for (const message of [
   '账户、任务或持仓已变化，请重新确认杠杆', '请先切换到目标合约对应的空腿行情', '账户现场已过期，请重新核对',
@@ -283,8 +290,9 @@ export function confirmedRefusal(requestId: string, hint: string | undefined, er
   return hint && error instanceof Error && error.message === '原请求 ' + requestId + ' 已被拒绝，未派发。'
     ? error.message + hint : null;
 }
-export type Draft = Omit<Plan, 'intervalSec' | 'mode'> & {
+export type Draft = Omit<Plan, 'intervalSec' | 'mode' | 'makerLeg'> & {
   mode: NonNullable<Plan['mode']>;
+  makerLeg: MakerLeg;
   unit: 'quantity' | 'amount';
   amount: string;
   timed: boolean;
@@ -293,7 +301,7 @@ export type Draft = Omit<Plan, 'intervalSec' | 'mode'> & {
 };
 
 export const DEFAULT_DRAFT: Draft = {
-  action: 'open', short: 'BINANCE', mode: 'fok', unit: 'amount', amount: '500000', qty: '',
+  action: 'open', short: 'BINANCE', mode: 'fok', makerLeg: 'A', unit: 'amount', amount: '500000', qty: '',
   timed: true, slice: '1000', intervalSec: '60', spreadBps: '0', slippageBps: '10',
   capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
 };
@@ -619,7 +627,7 @@ export function inferGateAvgPrice(job: Job): string | null {
 
 export function resumeHedgeScope(state: State, now: number) {
   const { job, account } = state;
-  if (!job || !['paused', 'review'].includes(job.status) || job.pending || job.ioc || job.stopRequested ||
+  if (!job || !isLegacyExecution(job.plan) || !['paused', 'review'].includes(job.status) || job.pending || job.ioc || job.stopRequested ||
       !account?.uid || state.accountError || !Number.isSafeInteger(state.revision) || state.revision < 0 ||
       !Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000 ||
       account.openOrders.length) return null;
@@ -1003,7 +1011,7 @@ export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
 /** Only a synchronized, reconciled pair can describe the next batch of this exact job. */
 export function computeRemainingMargin(state: State): { qty: string; base: PricingBase } | null {
   const { job, account, market } = state;
-  if (!job || job.plan.action !== 'open' || !['running', 'paused'].includes(job.status) ||
+  if (!job || !isLegacyExecution(job.plan) || job.plan.action !== 'open' || !['running', 'paused'].includes(job.status) ||
       job.pending || job.ioc || !account || state.accountError || market.short.venue !== job.plan.short ||
       ownershipError(state, job.plan)) return null;
   return {
@@ -1045,7 +1053,11 @@ export function resumeScope(state: State, now: number) {
   if (job.plan.action === 'open') {
     if (state.pendingLeverage || account.openBlocked) return null;
     const base = new Decimal(job.startOwned ?? '0');
-    if (base.lt(0) || !new Decimal(state.owned.GATE).eq(base.plus(job.done))) return null;
+    const pair = resolvePair(job.plan);
+    const legAQty = isLegacyExecution(job.plan)
+      ? new Decimal(state.owned.GATE)
+      : new Decimal(ownedSymbolMap(state.owned, state.ownedBySymbol)[pair.legA.symbol] ?? '0').abs();
+    if (base.lt(0) || !legAQty.eq(base.plus(job.done))) return null;
   }
   const remaining = new Decimal(job.plan.qty).minus(job.done);
   if (!remaining.gt(0) || ownershipError(state, { ...job.plan, qty: remaining.toFixed() })) return null;
@@ -1053,10 +1065,10 @@ export function resumeScope(state: State, now: number) {
 }
 
 // Preserve the original request and receipt shape for FOK, including plans from earlier versions.
-export function confirmMode(plan: Pick<Plan, 'mode'>) {
+export function confirmMode(plan: Pick<Plan, 'mode' | 'makerLeg'>) {
   if (isFokMode(plan.mode)) return {};
   if (!isMakerMode(plan.mode)) throw new Error('委托模式无效，请重新核对');
-  return { mode: plan.mode };
+  return plan.makerLeg === 'B' ? { mode: plan.mode, makerLeg: 'B' as const } : { mode: plan.mode };
 }
 
 export function toClose(state: Pick<State, 'owned'>, short: ShortVenue): Partial<Draft> {
@@ -1075,7 +1087,7 @@ function field(text: string, title: string, low: number, high?: number, integer 
 export function toPlan(draft: Draft, market: State['market'], account: Account | null): Plan {
   const { action, short } = draft;
   const pair = activePairOfDraft(draft);
-  const isLegacy = isLegacyKoruPair(pair);
+  const isLegacy = isLegacyExecution({ pair, short, mode: draft.mode, makerLeg: draft.makerLeg });
   if (isLegacy) {
     if (market.short.venue !== short || market.gate.venue !== 'GATE') throw new Error('等待当前组合的盘口');
     const amountMode = action === 'open' && draft.unit === 'amount';
@@ -1122,7 +1134,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
     slice: Decimal.min(slice, qty).toFixed(),
     intervalSec,
     spreadBps: pair.ratioMode === 'notional' ? '0' : field(draft.spreadBps, '最低价差', -10000, 10000),
-    slippageBps: field(draft.slippageBps, '单腿滑点上限', 0, 500),
+    slippageBps: field(draft.slippageBps, isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
     capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
     gateLeverage: levA,
     shortLeverage: levB,
@@ -1291,9 +1303,9 @@ export function spreadTone(value: string | null | undefined): 'up' | 'down' | un
   } catch { return undefined; }
 }
 
-export function modeLabel(mode: Plan['mode'], short?: ShortVenue, hedgeOrderType?: OrderType) {
+export function modeLabel(mode: Plan['mode'], short?: ShortVenue, hedgeOrderType?: OrderType, makerLeg?: MakerLeg, pair?: PairConfig) {
   if (isMakerMode(mode)) {
-    const market = hedgeOrderType === 'MARKET' || (hedgeOrderType === undefined && short === 'BINANCE');
+    const market = hedgeOrderType === 'MARKET' || (hedgeOrderType === undefined && usesMarketHedge({ mode, short: short ?? 'BINANCE', pair, makerLeg }));
     return MAKER_MODES[mode].label + (market ? ' + 市价' : ' + IOC');
   }
   return isFokMode(mode) ? '双 FOK' : '未知模式';
@@ -1316,17 +1328,19 @@ export function historyModeLabel(pair: {
 export function summary(plan: Plan) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
-  if (plan.pair && !isLegacyKoruPair(plan.pair)) {
-    const p = plan.pair;
+  if (!isLegacyExecution(plan)) {
+    const p = resolvePair(plan);
+    const makerLeg = resolveMakerLeg(plan);
+    const { makerSpec, hedgeSpec } = resolveRoleSpecs(p, makerLeg);
     const baseA = baseCoinOf(p.legA.symbol) ?? p.legA.symbol;
     return [
       `${opening ? '开仓' : '只减平仓'} · ${formatPairLabel(p)}`,
       maker
-        ? `${VENUE_SHORT_NAME[p.legA.venue]} ${maker} 挂单，${VENUE_SHORT_NAME[p.legB.venue]} 按实际成交 IOC 对冲`
+        ? `${formatLegShort(makerSpec)} ${maker} 挂单，${formatLegShort(hedgeSpec)} 按实际成交限价 IOC 对冲（45 秒挂单，无批内 WS 追价）`
         : '双腿限价 FOK',
-      `主腿 ${plan.qty} 股 ${baseA}，${new Decimal(plan.qty).gt(plan.slice)
+      `主腿 ${plan.qty} 股 ${baseA}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，${new Decimal(plan.qty).gt(plan.slice)
         ? `每批最多 ${plan.slice} 股，间隔 ${plan.intervalSec} 秒` : '单次委托'}`,
-      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按等股 1:${p.ratio}`}，滑点上限 ${plan.slippageBps} bp`,
+      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按等股 1:${p.ratio}`}${p.ratioMode === 'qty' ? `，最低价差 ${plan.spreadBps} bp` : ''}，滑点上限 ${plan.slippageBps} bp`,
     ].join('\n');
   }
   const marketHedge = usesMarketHedge(plan);
@@ -1345,11 +1359,21 @@ export function summary(plan: Plan) {
 
 export function previewLimits({ plan, pricing }: Preview) {
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
-  if (plan.pair && !isLegacyKoruPair(plan.pair)) {
-    const p = plan.pair;
+  if (!isLegacyExecution(plan)) {
+    const p = resolvePair(plan);
+    const makerLeg = resolveMakerLeg(plan);
+    const { makerSpec, hedgeSpec } = resolveRoleSpecs(p, makerLeg);
+    if (maker) {
+      const qMaker = quoteCoinOf(makerSpec.symbol) ?? 'USD';
+      const qHedge = quoteCoinOf(hedgeSpec.symbol) ?? 'USD';
+      const makerQty = makerLeg === 'A' ? pricing.next : (pricing.nextB ?? '—');
+      const makerPx = makerLeg === 'A' ? (pricing.gateLimit ?? '—') : (pricing.shortLimit ?? '—');
+      const hedgePx = makerLeg === 'A' ? (pricing.shortLimit ?? '—') : (pricing.gateLimit ?? '—');
+      return `预览首批 ${formatLegShort(makerSpec)} ${makerQty} 股（${maker} 挂单价 ${makerPx} ${qMaker}），${formatLegShort(hedgeSpec)} IOC 保护价 ${hedgePx} ${qHedge}。`;
+    }
     const qa = quoteCoinOf(p.legA.symbol) ?? 'USD';
     const qb = quoteCoinOf(p.legB.symbol) ?? 'USD';
-    return `预览首批主腿 ${pricing.next} 股，${formatLegShort(p.legA)} ${maker ? maker + ' 挂单价 ' : '限价 '}${pricing.gateLimit ?? '—'} ${qa}，${formatLegShort(p.legB)} ${maker ? 'IOC 保护价 ' : '限价 '}${pricing.shortLimit ?? '—'} ${qb}。`;
+    return `预览首批主腿 ${pricing.next} 股，${formatLegShort(p.legA)} 限价 ${pricing.gateLimit ?? '—'} ${qa}，${formatLegShort(p.legB)} 限价 ${pricing.shortLimit ?? '—'} ${qb}。`;
   }
   if (maker && usesMarketHedge(plan)) {
     return '预览首批 ' + pricing.next + ' 股，Gate ' + maker + ' 挂单价 ' + pricing.gateLimit +

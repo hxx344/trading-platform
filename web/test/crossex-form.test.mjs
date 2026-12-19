@@ -1008,3 +1008,58 @@ test('通用双腿组合 STATE_PATH、toPlan 1:3 名义配比、refusalHint 新�
   assert.match(refusalHint(409, 'precondition_failed', '调仓预览已失效，请重新预览') ?? '', /调仓预览已失效/);
   assert.match(refusalHint(409, 'precondition_failed', 'DERIBIT_FUTURE_EWY_USDC 杠杆未调整，CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金') ?? '', /DERIBIT_FUTURE_EWY_USDC/);
 });
+
+test('双向选 Maker：toPlan、confirmMode、modeLabel、summary、previewLimits、resumeScope、resumeHedgeScope 与 refusalHints', () => {
+  const ewyPreset = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x');
+  const legacyBn = PAIR_PRESETS.find(p => p.id === 'gate-bn-koru-1x');
+  const ewyMarket = {
+    gate: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', mark: '100', rule: { step: '0.1', supportRpi: false, tiers: [{ min: '0', max: '100000', leverage: '20', maintenance: '0.02', deduction: '0' }] } },
+    short: { venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', mark: '50', rule: { step: '0.1', supportRpi: true, tiers: [{ min: '0', max: '100000', leverage: '25', maintenance: '0.02', deduction: '0' }] } },
+  };
+  const planFok = toPlan({ ...DEFAULT_DRAFT, pair: ewyPreset, mode: 'fok', makerLeg: 'B', unit: 'quantity', qty: '10', slice: '10', timed: false }, ewyMarket, null);
+  assert.equal('makerLeg' in planFok, false);
+  const planRpiB = toPlan({ ...DEFAULT_DRAFT, pair: ewyPreset, mode: 'rpi', makerLeg: 'B', unit: 'quantity', qty: '10', slice: '10', timed: false }, ewyMarket, null);
+  assert.equal(planRpiB.makerLeg, 'B');
+  assert.deepEqual(confirmMode(planRpiB), { mode: 'rpi', makerLeg: 'B' });
+  assert.deepEqual(confirmMode({ mode: 'maker', makerLeg: 'A' }), { mode: 'maker' });
+
+  assert.equal(modeLabel('maker', 'BINANCE', undefined, 'A', legacyBn), '普通 Maker + 市价');
+  assert.equal(modeLabel('maker', 'BINANCE', undefined, 'B', legacyBn), '普通 Maker + IOC');
+  assert.equal(modeLabel('maker', 'BINANCE', undefined, 'A', PAIR_PRESETS.find(p => p.id === 'bn-koru-bn-ewy-3x')), '普通 Maker + IOC');
+
+  assert.match(summary(planRpiB), /Gate EWY 多 RPI 挂单.*BN KORU 空 按实际成交限价 IOC 对冲/);
+  assert.match(summary(planRpiB), /锚定 BN KORU 空/);
+  const limitsText = previewLimits({
+    plan: planRpiB,
+    pricing: { next: '10', nextB: '60', gateLimit: '99.8', shortLimit: '49.99', shortEstimate: '99.9' },
+  });
+  assert.match(limitsText, /Gate EWY 多 60 股（RPI 挂单价 49\.99 USDT）/);
+  assert.match(limitsText, /BN KORU 空 IOC 保护价 99\.8 USDT/);
+
+  const now = 1800000000000;
+  const st = {
+    configured: true,
+    revision: 5,
+    accountError: null,
+    pendingLeverage: null,
+    owned: { GATE: '0', BINANCE: '-5', OKX: '0' },
+    ownedBySymbol: { BINANCE_FUTURE_KORU_USDT: '-5', GATE_FUTURE_EWY_USDT: '30' },
+    account: {
+      uid: '42', at: now, available: '100000', openBlocked: null,
+      leverage: { GATE: '25', BINANCE: '20', OKX: '12' },
+      positions: { GATE: '0', BINANCE: '-5', OKX: '0' },
+      positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '-5', GATE_FUTURE_EWY_USDT: '30' },
+      leverageBySymbol: { BINANCE_FUTURE_KORU_USDT: '20', GATE_FUTURE_EWY_USDT: '25' },
+      assetPrices: { USDT: '1' },
+      openOrders: [], risks: {},
+    },
+    job: {
+      id: 'j1', status: 'paused', done: '5', startOwned: '0', pending: null, ioc: null, stopRequested: false,
+      plan: planRpiB, lastOrders: [],
+    },
+  };
+  assert.deepEqual(resumeScope(st, now), { uid: '42', remaining: '5', revision: 5, mode: 'rpi', makerLeg: 'B' });
+  assert.equal(resumeHedgeScope(st, now), null);
+  assert.equal(computeRemainingMargin(st), null);
+  assert.match(refusalHint(409, 'precondition_failed', '请重新确认挂单腿') ?? '', /挂单腿/);
+});

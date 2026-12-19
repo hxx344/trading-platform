@@ -279,7 +279,7 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
   await preview.getByText(/双腿限价 FOK/).waitFor();
   await click(maker);
   assert.equal(await preview.count(), 0);
-  await page.getByText(/普通限价只挂单（POC），无需 RPI 权限/).waitFor();
+  await page.getByText(/在 Gate KORU 多 挂普通限价单（POC），无需 RPI 权限/).waitFor();
   await page.locator('.cx-ticket').getByText(/Binance 市价对冲（末档参考/).waitFor();
   await click('预览实盘开仓');
   await preview.getByText(/普通 Maker 挂单价.*Binance 市价立即对冲（当前吃单末档 .*无保护限价）/).waitFor();
@@ -459,7 +459,7 @@ test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平�
   flags.supportRpi = true;
   await click('OKX');
   assert.equal(await button('RPI 挂单 + IOC 对冲').getAttribute('aria-pressed'), 'true');
-  await page.locator('.cx-ticket').getByText(/OKX IOC 保护价/).waitFor();
+  await page.locator('.cx-ticket').getByText(/OKX KORU 空 IOC 保护价/).waitFor();
   await page.route('**/api/crossex/preview', async route => {
     const body = await (await route.fetch()).json();
     assert.equal(body.plan.mode, 'rpi');
@@ -2139,4 +2139,60 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
 
   await page.setViewportSize(mobile);
   await layout(page, '390-multi-pair-custom');
+});
+
+test('CrossEx 委托面板双边选 Maker 与 RPI 智能默认（含 Gate KORU 切 BN Maker），1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, books } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'maker-leg-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  await page.getByLabel('双腿组合切换').waitFor();
+
+  // 1. 传统 KORU 组合：默认 Gate Maker + 市价，切到 BN KORU 空做 Maker 后角标变为 + IOC 且确认文案反映反向挂单
+  const ticket = page.locator('.cx-ticket');
+  await ticket.getByRole('button', { name: /普通 Maker 挂单 \+ 市价 对冲/ }).click();
+  await ticket.getByText('普通 Maker + 市价').waitFor();
+  const makerLegGroup = ticket.getByRole('group', { name: '挂单腿' });
+  await makerLegGroup.getByRole('button', { name: 'BN KORU 空' }).click();
+  await ticket.getByText('普通 Maker + IOC').waitFor();
+  await ticket.getByText(/在 BN KORU 空 挂普通限价单（POC）.*立即在 Gate KORU 多 限价 IOC 对冲/).waitFor();
+  await layout(page, '1280-legacy-maker-leg-b');
+
+  // 2. 预设 BN KORU 空 + Gate EWY 多 (1:3)：点击 RPI + IOC 自动选用支持 RPI 的 Gate EWY 多，禁用 BN KORU 空
+  const ewyBooksSub = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
+  await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
+  await ewyBooksSub;
+  const now = Date.now();
+  books.push('BINANCE', {
+    gate: { at: now, bids: [['6.5', '1000']], asks: [['6.51', '1000']] },
+    hedge: { at: now, bids: [['129.9', '200']], asks: [['130', '200']] },
+    rpi: { at: now, bids: [['129.95', '200']], asks: [['129.98', '200']] },
+    withdrawn: { gate: 0, rpi: 0, hedge: 0 },
+  }, { legASymbol: 'BINANCE_FUTURE_KORU_USDT', legBSymbol: 'GATE_FUTURE_EWY_USDT' });
+  await ticket.getByRole('button', { name: /RPI 挂单 \+ IOC 对冲/ }).click();
+  const btnLegA = makerLegGroup.getByRole('button', { name: 'BN KORU 空' });
+  const btnLegB = makerLegGroup.getByRole('button', { name: 'Gate EWY 多' });
+  await btnLegB.waitFor();
+  assert.equal(await btnLegB.getAttribute('aria-pressed'), 'true');
+  assert.equal(await btnLegA.isDisabled(), true);
+  await ticket.getByText(/在 Gate EWY 多 挂 RPI 单.*立即在 BN KORU 空 限价 IOC 对冲/).waitFor();
+
+  // 切回 Maker + IOC 后两腿均可点，切回 BN KORU 空立即同步文案
+  await ticket.getByRole('button', { name: /普通 Maker 挂单 \+ IOC 对冲/ }).click();
+  assert.equal(await btnLegA.isDisabled(), false);
+  await btnLegA.click();
+  assert.equal(await btnLegA.getAttribute('aria-pressed'), 'true');
+  await ticket.getByText(/在 BN KORU 空 挂普通限价单（POC）.*立即在 Gate EWY 多 限价 IOC 对冲/).waitFor();
+  await btnLegB.click();
+  assert.equal(await btnLegB.getAttribute('aria-pressed'), 'true');
+  await ticket.getByText(/在 Gate EWY 多 挂普通限价单（POC）.*立即在 BN KORU 空 限价 IOC 对冲/).waitFor();
+  await layout(page, '1280-ewy-maker-leg-b');
+
+  await page.setViewportSize(mobile);
+  await layout(page, '390-ewy-maker-leg-b');
 });

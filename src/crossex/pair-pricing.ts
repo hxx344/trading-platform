@@ -10,6 +10,7 @@ import {
   fxRateForCoin,
   openOrderSide,
   quoteCoinOf,
+  resolveMakerLeg,
   resolvePair,
 } from './pair.ts';
 import type { Margin, Pricing } from './pricing.ts';
@@ -115,6 +116,23 @@ export function computeLegBTargetQty(
   return down(targetBUsd.div(priceB.times(fxB)), stepB);
 }
 
+export function computeLegATargetQty(
+  pair: PairConfig,
+  legBQty: Decimal,
+  priceA: Decimal,
+  priceB: Decimal,
+  fxA: Decimal,
+  fxB: Decimal,
+  stepA: string,
+): Decimal {
+  if (pair.ratioMode === 'qty') {
+    return down(legBQty.div(pair.ratio), stepA);
+  }
+  const notionalBUsd = legBQty.times(priceB).times(fxB);
+  const targetAUsd = notionalBUsd.div(pair.ratio);
+  return down(targetAUsd.div(priceA.times(fxA)), stepA);
+}
+
 export function qtyForPairAmount(
   market: Market,
   pair: PairConfig,
@@ -141,8 +159,12 @@ export function computePairPricing(
   const { legA, legB } = pair;
   const { gate: qA, short: qB } = market;
   const opening = plan.action === 'open';
+  const makerMode = isMakerMode(plan.mode);
+  const makerLeg = resolveMakerLeg(plan);
+  const qMaker = makerLeg === 'A' ? qA : qB;
   const labelA = `${legA.venue} ${baseCoinOf(legA.symbol) ?? legA.symbol}`;
   const labelB = `${legB.venue} ${baseCoinOf(legB.symbol) ?? legB.symbol}`;
+  const makerLabel = makerLeg === 'A' ? labelA : labelB;
 
   const expiresAt = Math.min(
     qA.at + 6000, qA.ruleAt + 30_000, qA.markAt + 12_000, opening ? qA.capacityAt + 6000 : Infinity,
@@ -159,8 +181,8 @@ export function computePairPricing(
   };
 
   result.errors.push(...legQuoteErrors(qA, labelA, now, opening), ...legQuoteErrors(qB, labelB, now, opening));
-  if (plan.mode === 'rpi' && qA.rule && !qA.rule.supportRpi) {
-    result.errors.push(`${labelA} 不支持 RPI 挂单，请改选普通 Maker 或双 FOK`);
+  if (plan.mode === 'rpi' && qMaker.rule && qMaker.rule.supportRpi !== true) {
+    result.errors.push(`${makerLabel} 不支持 RPI 挂单，请切换挂单腿或改选普通 Maker / 双 FOK`);
   }
   const fxAStr = fxRateForCoin(quoteCoinOf(legA.symbol), account?.assetPrices);
   const fxBStr = fxRateForCoin(quoteCoinOf(legB.symbol), account?.assetPrices);
@@ -188,7 +210,15 @@ export function computePairPricing(
   const sideB = opening ? openOrderSide(legB.side) : closeOrderSide(legB.side);
   const refPriceA = new D(sideA === 'BUY' ? qA.ask : qA.bid);
   const refPriceB = new D(sideB === 'BUY' ? qB.ask : qB.bid);
-  const minA = up(minQty(qA.rule, refPriceA, opening), qA.rule.step);
+  const makerPxA = sideA === 'BUY'
+    ? D.min(up(new D(qA.bid), qA.rule.tick), new D(qA.ask).minus(qA.rule.tick))
+    : D.max(down(new D(qA.ask), qA.rule.tick), new D(qA.bid).plus(qA.rule.tick));
+  const makerPxB = sideB === 'BUY'
+    ? D.min(up(new D(qB.bid), qB.rule.tick), new D(qB.ask).minus(qB.rule.tick))
+    : D.max(down(new D(qB.ask), qB.rule.tick), new D(qB.bid).plus(qB.rule.tick));
+  const effMinPriceA = opening && makerMode && makerLeg === 'A' && makerPxA.gt(0) ? D.min(refPriceA, makerPxA) : refPriceA;
+  const effMinPriceB = opening && makerMode && makerLeg === 'B' && makerPxB.gt(0) ? D.min(refPriceB, makerPxB) : refPriceB;
+  const minA = up(minQty(qA.rule, effMinPriceA, opening), qA.rule.step);
   const count = remaining.div(slice).ceil();
   if (count.times(minA).gt(remaining) || count.gt(Number.MAX_SAFE_INTEGER)) {
     result.errors.push(`无法按每批上限拆分，主腿每批至少 ${minA.toFixed()} 股（含最低名义额）`);
@@ -221,12 +251,12 @@ export function computePairPricing(
     }
   }
   result.nextB = nextB.toFixed();
-  const minB = minQty(qB.rule, refPriceB, opening);
+  const minB = minQty(qB.rule, effMinPriceB, opening);
   if (nextB.lt(minB)) {
-    result.errors.push(`对冲腿计算量 ${nextB.toFixed()} 低于最小下单量 ${minB.toFixed()}，请适当增大本批金额`);
+    result.errors.push(`${labelB} 计算量 ${nextB.toFixed()} 低于最小下单量 ${minB.toFixed()}，请适当增大本批金额`);
   }
   if (nextB.gt(qB.rule.maxLimit)) {
-    result.errors.push(`对冲腿单笔超过限价上限 ${qB.rule.maxLimit}，请调低每批数量`);
+    result.errors.push(`${labelB} 单笔超过限价上限 ${qB.rule.maxLimit}，请调低每批数量`);
   }
 
   const levelsA = sideA === 'BUY' ? qA.asks : qA.bids;
@@ -244,25 +274,29 @@ export function computePairPricing(
     ? down(new D(qB.ask).times(new D(1).plus(slip)), qB.rule.tick)
     : up(new D(qB.bid).times(new D(1).minus(slip)), qB.rule.tick);
 
-  if (isMakerMode(plan.mode)) {
-    const makerPx = sideA === 'BUY'
-      ? D.min(up(new D(qA.bid), qA.rule.tick), new D(qA.ask).minus(qA.rule.tick))
-      : D.max(down(new D(qA.ask), qA.rule.tick), new D(qA.bid).plus(qA.rule.tick));
-    if (makerPx.gt(0)) result.gateLimit = makerPx.toFixed();
+  if (makerMode && makerLeg === 'A') {
+    if (makerPxA.gt(0)) result.gateLimit = makerPxA.toFixed();
     else result.errors.push(`${labelA} 无法计算安全 Maker 挂单价`);
+    result.shortLimit = limitB.toFixed();
+    result.shortEstimate = fillB?.last.toFixed() ?? null;
+  } else if (makerMode && makerLeg === 'B') {
+    result.gateLimit = limitA.toFixed();
+    if (makerPxB.gt(0)) result.shortLimit = makerPxB.toFixed();
+    else result.errors.push(`${labelB} 无法计算安全 Maker 挂单价`);
+    result.shortEstimate = fillA?.last.toFixed() ?? null;
   } else {
     result.gateLimit = limitA.toFixed();
+    result.shortLimit = limitB.toFixed();
+    result.shortEstimate = fillB?.last.toFixed() ?? null;
   }
-  result.shortLimit = limitB.toFixed();
-  result.shortEstimate = fillB?.last.toFixed() ?? null;
 
-  if (!isMakerMode(plan.mode) && fillA) {
+  if ((!makerMode || makerLeg === 'B') && fillA) {
     const reqA = sideA === 'BUY' ? up(fillA.last, qA.rule.tick) : down(fillA.last, qA.rule.tick);
     if (sideA === 'BUY' ? reqA.gt(limitA) : reqA.lt(limitA)) {
       result.errors.push(`${labelA} 吃单滑点超出 ${plan.slippageBps} bp 上限`);
     }
   }
-  if (fillB) {
+  if ((!makerMode || makerLeg === 'A') && fillB) {
     const reqB = sideB === 'BUY' ? up(fillB.last, qB.rule.tick) : down(fillB.last, qB.rule.tick);
     if (sideB === 'BUY' ? reqB.gt(limitB) : reqB.lt(limitB)) {
       result.errors.push(`${labelB} 吃单滑点超出 ${plan.slippageBps} bp 上限`);

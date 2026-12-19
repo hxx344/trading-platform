@@ -234,8 +234,10 @@ export function parseShort(raw: unknown): ShortVenue {
 }
 export function parsePlan(raw: unknown): Plan {
   const p = exactKeys(raw, ['action', 'short', 'qty', 'slice', 'intervalSec', 'slippageBps', 'spreadBps',
-    'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode', 'pair', 'legALeverage', 'legBLeverage']);
+    'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode', 'makerLeg', 'pair', 'legALeverage', 'legBLeverage']);
   if (!isFokMode(p.mode) && !isMakerMode(p.mode)) throw conflict('执行模式仅支持双 FOK、普通 Maker 或 RPI');
+  if (p.makerLeg !== undefined && p.makerLeg !== 'A' && p.makerLeg !== 'B') throw conflict('挂单腿仅支持主腿（A）或对冲腿（B）');
+  if (p.makerLeg === 'B' && !isMakerMode(p.mode)) throw conflict('仅 Maker 或 RPI 模式支持切换挂单腿');
   if (p.action !== 'open' && p.action !== 'close') throw conflict('须指定开仓或平仓');
   if (typeof p.intervalSec !== 'number' || !Number.isInteger(p.intervalSec) || p.intervalSec < 1 || p.intervalSec > 86400) {
     throw conflict('间隔须为 1 至 86400 秒的整数');
@@ -261,6 +263,7 @@ export function parsePlan(raw: unknown): Plan {
   const legBLeverage = p.legBLeverage !== undefined ? numeric('legBLeverage', 1, 1000) : undefined;
   return {
     ...(p.mode === undefined ? {} : { mode: p.mode }),
+    ...(p.makerLeg === 'B' ? { makerLeg: 'B' as const } : {}),
     action: p.action,
     short: isLegacyKoruPair(resolvedPair) ? (resolvedPair.legB.venue as ShortVenue) : short,
     ...(pair ? { pair } : {}),

@@ -4,11 +4,13 @@ import Decimal from '../vendor/decimal.mjs';
 import {
   ALL_VENUES,
   LEGACY_VENUES,
+  isMakerMode,
   type Account,
   type Intent,
   type LegacyVenue,
   type LegSide,
   type LegSpec,
+  type MakerLeg,
   type PairConfig,
   type Plan,
   type PositionDetail,
@@ -132,6 +134,20 @@ export function isLegacyKoruPair(pair: PairConfig): boolean {
 export function resolvePair(plan: Pick<Plan, 'pair' | 'short'>): PairConfig {
   if (plan.pair) return plan.pair;
   return legacyKoruPair(plan.short === 'OKX' ? 'OKX' : 'BINANCE');
+}
+
+export function resolveMakerLeg(plan: Pick<Plan, 'mode' | 'makerLeg'>): MakerLeg {
+  return isMakerMode(plan.mode) && plan.makerLeg === 'B' ? 'B' : 'A';
+}
+
+export function isLegacyExecution(plan: Pick<Plan, 'pair' | 'short' | 'mode' | 'makerLeg'>): boolean {
+  return isLegacyKoruPair(resolvePair(plan)) && resolveMakerLeg(plan) === 'A';
+}
+
+export function resolveRoleSpecs(pair: PairConfig, makerLeg: MakerLeg): { makerLeg: MakerLeg; makerSpec: LegSpec; hedgeSpec: LegSpec } {
+  return makerLeg === 'B'
+    ? { makerLeg: 'B', makerSpec: pair.legB, hedgeSpec: pair.legA }
+    : { makerLeg: 'A', makerSpec: pair.legA, hedgeSpec: pair.legB };
 }
 
 export function pairKey(pair: PairConfig): string {

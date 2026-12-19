@@ -12,6 +12,7 @@ export type Venue = typeof ALL_VENUES[number];
 export type LegacyVenue = typeof LEGACY_VENUES[number];
 export type ShortVenue = 'BINANCE' | 'OKX';
 export type LegSide = 'LONG' | 'SHORT';
+export type MakerLeg = 'A' | 'B';
 export interface LegSpec {
   venue: Venue;
   symbol: string;
@@ -173,8 +174,14 @@ export const isFokMode = (mode: unknown): mode is 'fok' | undefined => mode === 
 export const isMakerTif = (tif: unknown): tif is MakerTif => tif === 'POC' || tif === 'RPI';
 export const incremental = (tif: unknown): tif is MakerTif | 'IOC' => isMakerTif(tif) || tif === 'IOC';
 export const isMarketOrder = (intent?: Pick<Intent, 'orderType'> | null) => intent?.orderType === 'MARKET';
-export const usesMarketHedge = (plan: Pick<Plan, 'mode' | 'short' | 'pair'>) =>
-  isMakerMode(plan.mode) && (plan.pair ? plan.pair.legB.venue === 'BINANCE' : plan.short === 'BINANCE');
+export const usesMarketHedge = (plan: Pick<Plan, 'mode' | 'short' | 'pair' | 'makerLeg'>) => {
+  if (!isMakerMode(plan.mode) || plan.makerLeg === 'B') return false;
+  if (!plan.pair) return plan.short === 'BINANCE';
+  const p = plan.pair;
+  return p.legA.venue === 'GATE' && p.legA.symbol === 'GATE_FUTURE_KORU_USDT' && p.legA.side === 'LONG'
+    && p.legB.venue === 'BINANCE' && p.legB.symbol === 'BINANCE_FUTURE_KORU_USDT' && p.legB.side === 'SHORT'
+    && p.ratioMode === 'qty' && /^1(?:\.0+)?$/.test(p.ratio);
+};
 export const isIncrementalOrder = (intent?: Pick<Intent, 'tif' | 'orderType'> | null) =>
   incremental(intent?.tif) || isMarketOrder(intent);
 
@@ -377,6 +384,7 @@ export interface CrossExClient {
 }
 export interface Plan {
   mode?: 'fok' | MakerMode;
+  makerLeg?: MakerLeg;
   action: 'open' | 'close';
   short: ShortVenue;
   pair?: PairConfig;

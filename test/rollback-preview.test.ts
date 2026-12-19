@@ -256,7 +256,7 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
   // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
   // range between stays an unreviewed item until it is reviewed one by one.
-  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['crossex-multi-pair-rebalance', 'crossex-maker-jobs', 'disabled-default-modules', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['crossex-maker-leg-b', 'crossex-multi-pair-rebalance', 'crossex-maker-jobs', 'disabled-default-modules', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
 });
 
 test('回退到 v0.302.1 前识别 CrossEx 新开关与专用连接，不接管历史 CrossEx', () => {
@@ -273,7 +273,7 @@ test('回退到 v0.302.1 前识别 CrossEx 新开关与专用连接，不接管�
   assert.equal(item(old, 'crossex-koru-page').verdict, 'compatible');
   assert.ok(ROLLBACK_KNOWN_RELEASES.includes('v0.303.1'));
   assert.ok(ROLLBACK_KNOWN_RELEASES.includes('v0.304.0'));
-  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.329.3');
+  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.330.0');
   const patchBack = report('v0.304.1', 'v0.304.0', facts({ config: { crossExKoru: false }, dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } }));
   assert.equal(patchBack.items.some(row => row.id.startsWith('crossex-koru-')), false);
   const back303 = report('v0.304.1', 'v0.303.1', facts({ config: { crossExKoru: false }, dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } }));

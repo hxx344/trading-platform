@@ -6,7 +6,7 @@ import { rememberEvidence, validateReport, watchEvidence, type privateReads } fr
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
-import { accountLevFor, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair } from './pair.ts';
+import { accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair } from './pair.ts';
 import { planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
@@ -253,7 +253,7 @@ export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => 
   }
   const client = runtime.client();
   const job = book.state.job!;
-  if (!isLegacyKoruPair(resolvePair(job.plan))) {
+  if (!isLegacyExecution(job.plan)) {
     const msg = await reconcileGenericPending(runtime);
     return (s: Ledger) => {
       s.inBatch = false;
@@ -351,6 +351,7 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
     BINANCE: parseExpectedPosition(input.expectedBinance),
     OKX: parseExpectedPosition(input.expectedOkx),
   };
+  if (!isLegacyExecution(job.plan)) throw conflict('当前执行模式冲突请使用通用对账或外部全平交接');
   const makerSlot = slot === 'ioc' || (isMakerMode(job.plan.mode) && isMakerTif(intent.tif));
   if (slot === 'ioc') {
     if (job.pending) throw conflict('请先核清 Gate 挂单，再结清对冲冲突');
@@ -958,7 +959,7 @@ export async function executeAcceptedBalance(
 export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> {
   const { book, market, client, now } = runtime;
   const job = book.state.job!;
-  if (!isLegacyKoruPair(resolvePair(job.plan))) {
+  if (!isLegacyExecution(job.plan)) {
     return await executePairBatch(runtime);
   }
   const { plan } = job, closing = plan.action === 'close';

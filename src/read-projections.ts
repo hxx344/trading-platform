@@ -188,6 +188,7 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
         action: job.plan.action,
         short: job.plan.short,
         ...(job.plan.mode !== undefined ? { mode: job.plan.mode } : {}),
+        ...(job.plan.makerLeg !== undefined ? { makerLeg: job.plan.makerLeg } : {}),
         qty: job.plan.qty,
         slice: job.plan.slice,
         intervalSec: job.plan.intervalSec,

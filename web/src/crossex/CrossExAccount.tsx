@@ -3,8 +3,9 @@ import { analyzeCrossExHistory, type FeeSummary } from '../../../src/crossex/his
 import type { BalanceStrategy, Job, LegacyVenue, Order, State, Venue } from '../../../src/crossex/types.ts';
 import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, isRebalanceOrderText, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import {
-  accountDetailFor, accountLevFor, accountPosFor, isLegacyKoruPair, isLegacyVenue,
-  legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo,
+  accountDetailFor, accountLevFor, accountPosFor, formatLegShort, formatPairLabel, isLegacyExecution,
+  isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolveMakerLeg,
+  resolvePair, resolveRoleSpecs,
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
@@ -31,12 +32,15 @@ function MakerProgress({ job, state }: { job: Job; state: State }) {
   const { pending, ioc, status, makerFilled } = job;
   if (!isMakerMode(job.plan.mode) || (!pending && !ioc)) return null;
   const conflict = state.pendingConflict || state.iocConflict;
-  const net = new Decimal(state.owned.GATE).plus(state.owned[job.plan.short]);
+  const isLegacy = isLegacyExecution(job.plan);
+  const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  const pair = resolvePair(job.plan);
+  const net = isLegacy ? new Decimal(state.owned.GATE).plus(state.owned[job.plan.short]) : null;
   return <Callout tone={conflict || status === 'review' ? 'error' : 'warning'}>
     {pending && <>
-      <p>Gate {MAKER_MODES[job.plan.mode].label} {side[pending.side]} {pending.qty} 股，挂单价 {pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
+      <p>{pending.symbol ? pending.symbol : VENUE[pending.venue]} {MAKER_MODES[job.plan.mode].label} {side[pending.side]} {pending.qty} 股，挂单价 {pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
       <p>{state.pendingConflict ? '挂单回报冲突，实际成交量待核' : state.pendingPositive && state.pendingFill === '0'
-        ? '挂单有成交迹象，数量待核' : '挂单已知成交下限 ' + state.pendingFill + ' 股'}，本单已入账 {makerFilled ?? '—'} 股。</p>
+        ? '挂单有成交迹象，数量待核' : '挂单已知成交下限 ' + state.pendingFill + ' 股'}{isLegacy ? `，本单已入账 ${makerFilled ?? '—'} 股` : ''}。</p>
     </>}
     {ioc && <>
       <p>{isMarketOrder(ioc)
@@ -45,8 +49,10 @@ function MakerProgress({ job, state }: { job: Job; state: State }) {
       <p>{state.iocConflict ? '对冲回报冲突，实际成交量待核' : state.iocPositive && state.iocFill === '0'
         ? '对冲有成交迹象，数量待核' : '对冲已知成交下限 ' + (state.iocFill ?? '—') + ' 股'}，终态待核。</p>
     </>}
-    <p>已入账净敞口 {formatDecimal(net.toFixed(), 8, { signed: true })} 股，实际敞口待核。{conflict
-      ? '系统不会自动解除冲突或撤单；请先在 CrossEx 核实原委托终态、撤清余单并对照三腿实仓，再使用下方「核实并结清冲突委托」或外部全平满 120 秒后交接。'
+    <p>{net !== null
+      ? `已入账净敞口 ${formatDecimal(net.toFixed(), 8, { signed: true })} 股`
+      : `已入账 ${formatLegShort(pair.legA)} ${ownedMap[pair.legA.symbol] ?? '0'} / ${formatLegShort(pair.legB)} ${ownedMap[pair.legB.symbol] ?? '0'} 股`}，实际敞口待核。{conflict
+      ? '系统不会自动解除冲突或撤单；请先在 CrossEx 核实原委托终态、撤清余单并对照实仓，再使用下方「核实并结清冲突委托」或外部全平满 120 秒后交接。'
       : status === 'review'
         ? '请在 CrossEx 按原号核查挂单、末笔成交和持仓，若仍有余单请撤销，再核对订单与持仓。'
         : '撤单期间仍可能成交，请勿重复发送。'}</p>
@@ -55,23 +61,29 @@ function MakerProgress({ job, state }: { job: Job; state: State }) {
 
 export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: State }) {
   const { plan, status, pending } = job;
+  const pair = resolvePair(plan);
+  const isLegacyPair = isLegacyKoruPair(pair);
+  const isLegacy = isLegacyExecution(plan);
+  const makerLeg = resolveMakerLeg(plan);
+  const { makerSpec } = resolveRoleSpecs(pair, makerLeg);
   const maker = isMakerMode(plan.mode), unsettled = !!pending || !!job.ioc;
   const locked = vm.unavailable || vm.busy;
   const review = status === 'review';
   const waitingHedge = status === 'running' && Boolean(job.pendingHedge) && !unsettled;
   const computedRemaining = useMemo(() => computeRemainingMargin(state), [state]);
   const remaining = vm.unavailable ? null : checkRemainingMargin(computedRemaining, state, vm.now);
-  const residual = new Decimal(state.owned.GATE).plus(state.owned[plan.short]);
-  const ownedRes = residualSummary(state.owned, plan.short);
+  const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  const residual = isLegacyPair ? new Decimal(state.owned.GATE).plus(state.owned[plan.short]) : new Decimal(0);
+  const ownedRes = isLegacyPair ? residualSummary(state.owned, plan.short) : { kind: 'matched' as const, pairedQty: '0', shortVenue: null };
   const canResume = status === 'paused' ? resumeScope(state, vm.now) : null;
-  const canResumeHedge = (status === 'paused' || review) && !unsettled && !residual.isZero()
+  const canResumeHedge = isLegacy && (status === 'paused' || review) && !unsettled && !residual.isZero()
     ? resumeHedgeScope(state, vm.now) : null;
   const showResumeHedge = Boolean(
-    (status === 'paused' || review) && !unsettled && !job.stopRequested &&
+    isLegacy && (status === 'paused' || review) && !unsettled && !job.stopRequested &&
     ownedRes.kind === 'residual' && ownedRes.shortVenue === plan.short &&
     ownedRes.residualSide === (plan.action === 'open' ? 'long' : 'short') && inferGateAvgPrice(job),
   );
-  const canClose = !vm.busyJob && availableToClose(state, plan.short);
+  const canClose = !vm.busyJob && availableToCloseForPair(state, pair);
   const allConflicted = allUnsettledConflicted(state);
   const conflictSlots: ConflictSlot[] = review
     ? ([
@@ -83,8 +95,17 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
     isJobFok(plan.mode, pending) &&
     !state.pendingPositive && !state.pendingConflict && state.absentAfter != null;
   function fillClose() {
-    vm.edit({ ...toClose(state, plan.short), short: plan.short, mode: plan.mode ?? 'fok', timed: plan.qty !== plan.slice,
-      slice: plan.slice, intervalSec: String(plan.intervalSec), spreadBps: '0', slippageBps: plan.slippageBps });
+    vm.edit({
+      action: 'close', unit: 'quantity', qty: availableToCloseForPair(state, pair),
+      ...(isLegacyPair ? { pair: undefined, short: plan.short } : { pair, short: plan.short }),
+      mode: plan.mode ?? 'fok',
+      makerLeg,
+      timed: plan.qty !== plan.slice,
+      slice: plan.slice,
+      intervalSec: String(plan.intervalSec),
+      spreadBps: '0',
+      slippageBps: plan.slippageBps,
+    });
     document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
   }
   function jumpBalance() {
@@ -92,21 +113,21 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
   }
   return <section className="panel cx-progress">
     <div className="panel-heading">
-      <h2>{plan.action === 'open' ? '开仓' : '只减平仓'} · Gate / {VENUE[plan.short]} · {modeLabel(plan.mode, plan.short)} <span className={review ? 'err' : 'cx-warn'}>{waitingHedge ? '待补对冲' : STATUS[status]}</span></h2>
+      <h2>{plan.action === 'open' ? '开仓' : '只减平仓'} · {isLegacyPair ? `Gate / ${VENUE[plan.short]}` : formatPairLabel(pair)} · {modeLabel(plan.mode, plan.short, undefined, plan.makerLeg, pair)} <span className={review ? 'err' : 'cx-warn'}>{waitingHedge ? '待补对冲' : STATUS[status]}</span></h2>
       <div className="toolbar">
         {status === 'running' && <button className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}>暂停</button>}
         {status === 'paused' && !showResumeHedge && <button className="button primary" disabled={locked || !canResume} onClick={() => void vm.control('resume')}>继续执行</button>}
         {showResumeHedge && <button className="button primary" disabled={locked || !canResumeHedge} onClick={() => void vm.control('resume-hedge')}>继续等价差补对冲</button>}
         {(status === 'running' || status === 'paused') && <button className="button danger" disabled={vm.stopBusy} onClick={() => void vm.control('stop')}>停止任务</button>}
-        {status !== 'running' && !unsettled && !residual.isZero() && <button className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
+        {isLegacyPair && status !== 'running' && !unsettled && !residual.isZero() && <button className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
         {(review && !allConflicted || (!vm.busyJob && hasOwned(state))) && <button className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
         {status !== 'running' && !unsettled && hasOwned(state) && <button className="button danger" disabled={locked} onClick={() => void vm.control('handoff')}>已在外部全平</button>}
         {canClose && <button className="button primary" disabled={locked} onClick={fillClose}>填入平仓计划</button>}
       </div>
     </div>
     <div className="panel-body">
-      <div className="cx-line"><b>已配对 {job.done} / {plan.qty} 股{plan.action === 'open' && job.startOwned && !new Decimal(job.startOwned).isZero() ? '（起仓 ' + job.startOwned + ' 股）' : ''} · {maker ? 'Gate 已结成交单 ' + job.batches + ' 笔' : job.batches + ' 批'}</b>
-        <span>每批最多 {plan.slice} 股 · 间隔 {plan.intervalSec} 秒 · 最低价差 {plan.spreadBps} bp · {usesMarketHedge(plan) ? '挂单前滑点 ' : '滑点 '}{plan.slippageBps} bp</span>
+      <div className="cx-line"><b>已配对 {job.done} / {plan.qty} 股{plan.action === 'open' && job.startOwned && !new Decimal(job.startOwned).isZero() ? '（起仓 ' + job.startOwned + ' 股）' : ''} · {maker ? `${formatLegShort(makerSpec)} 已结成交单 ${job.batches} 笔` : job.batches + ' 批'}</b>
+        <span>每批最多 {plan.slice} 股 · 间隔 {plan.intervalSec} 秒{pair.ratioMode === 'qty' ? ` · 最低价差 ${plan.spreadBps} bp` : ''} · {usesMarketHedge(plan) ? '挂单前滑点 ' : '滑点 '}{plan.slippageBps} bp</span>
         {status === 'running' && <span>{!unsettled && job.nextAt ? '下次检查 ' + stamp(job.nextAt) + ' · ' : ''}有效至 {stamp(job.validUntil)}</span>}
       </div>
       <progress aria-label="双腿成交进度" value={Number(job.done)} max={Number(plan.qty)} />
@@ -130,7 +151,7 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
           const barrier = conflictResolveBarrier(state, vm.now, slot);
           const label = conflictSlots.length === 1
             ? '核实并结清冲突委托'
-            : slot === 'pending' ? '核实并结清 Gate 挂单冲突' : `核实并结清 ${VENUE[job.ioc!.venue]} 对冲冲突`;
+            : slot === 'pending' ? `核实并结清 ${VENUE[pending!.venue]} 挂单冲突` : `核实并结清 ${VENUE[job.ioc!.venue]} 对冲冲突`;
           return <span key={slot} className="toolbar">
             <button className="button danger" disabled={locked || Boolean(barrier)}
               onClick={() => void vm.resolveConflict(slot)}>{label}</button>
@@ -148,7 +169,9 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
         <button className="button danger" disabled={locked || !canArchiveMissing(state, vm.now)}
           onClick={() => void vm.control('archive-missing')}>归档查无委托</button>
       </div>}
-      <div className="cx-line">{VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> / 实仓 <b>{state.account?.positions[v] ?? '—'}</b> 股</span>)}</div>
+      <div className="cx-line">{isLegacyPair
+        ? VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> / 实仓 <b>{state.account?.positions[v] ?? '—'}</b> 股</span>)
+        : [pair.legA, pair.legB].map(leg => <span key={leg.symbol}>{formatLegShort(leg)} 本模块 <b>{ownedMap[leg.symbol] ?? '0'}</b> / 实仓 <b>{state.account ? accountPosFor(state.account, leg.symbol) : '—'}</b> 股</span>)}</div>
       <details><summary>任务 {job.id} · 更新于 {stamp(job.updatedAt)}</summary>
         <p className="cx-pre">{summary(plan)}</p>
         <OrderRows rows={job.lastOrders} />

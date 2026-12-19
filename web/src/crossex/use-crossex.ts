@@ -3,8 +3,8 @@ import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairCo
 import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
 import {
-  accountLevFor, accountPosFor, formatPairLabel, isLegacyKoruPair, isLegacyVenue,
-  legacyKoruSymbol, ownedSymbolMap, pairKey, samePair,
+  accountLevFor, accountPosFor, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  legacyKoruSymbol, ownedSymbolMap, pairKey, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -48,6 +48,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const wantHistory = showHistory || lastBusyOrReview;
   const activePair = activePairOfDraft(draft);
   const isLegacyPair = isLegacyKoruPair(activePair);
+  const isLegacyExec = isLegacyExecution({ pair: activePair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
   const path = STATE_PATH(draft.short, wantHistory, activePair);
   const readFence = useRef(createWriteReadFence());
   const readState = useCallback((signal: AbortSignal) =>
@@ -123,6 +124,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
           ...current,
           pair: nextPair,
           short,
+          makerLeg: 'A',
           shortLeverage: short === 'BINANCE' ? '20' : '12',
           gateLeverage: '25',
           ...(current.action === 'close' && state ? { qty: availableToCloseForPair(state, nextPair) } : {}),
@@ -132,6 +134,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         ...current,
         pair: nextPair,
         short: nextPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
+        makerLeg: 'A',
         mode: current.mode === 'rpi' ? 'fok' : current.mode,
         ...(current.action === 'close' && state ? { qty: availableToCloseForPair(state, nextPair) } : {}),
       };
@@ -141,14 +144,16 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   // A changing mark must not resize a plan that is already waiting for confirmation.
   const livePreview = preview && preview.account.uid === accountId &&
     samePair(preview.plan.pair ?? activePairOfDraft({ short: preview.plan.short }), activePair) &&
-    preview.plan.action === draft.action && (preview.plan.mode ?? 'fok') === draft.mode ? preview : null;
+    preview.plan.action === draft.action &&
+    (preview.plan.mode ?? 'fok') === draft.mode &&
+    resolveMakerLeg(preview.plan) === (isMakerMode(draft.mode) ? draft.makerLeg : 'A') ? preview : null;
   const liveBalancePreview = balancePreview?.account.uid === accountId && balancePreview?.revision === state?.revision
     ? balancePreview : null;
   const liveRebalancePreview = rebalancePreview && rebalancePreview.revision === state?.revision &&
     samePair(rebalancePreview.metrics.pair, activePair) ? rebalancePreview : null;
   const ownedMap = useMemo(() => state ? ownedSymbolMap(state.owned, state.ownedBySymbol) : {}, [state]);
   const draftBase = !account || draft.action !== 'open' ? '0'
-    : !isLegacyPair ? (ownedMap[activePair.legA.symbol] ?? '0')
+    : !isLegacyExec ? (ownedMap[activePair.legA.symbol] ?? '0')
       : livePreview ? livePreview.account.positions.GATE
         : (matchedBase(state!.owned, draft.short) ?? '0');
   const existingQty = !new Decimal(draftBase).isZero() ? new Decimal(draftBase).abs().toFixed() : null;
@@ -156,17 +161,17 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (!state) return null;
     try {
       const plan = livePreview?.plan ?? toPlan(draft, state.market, account);
-      if (!isLegacyPair) {
+      if (!isLegacyExec) {
         return { plan, base: null, error: ownershipError(state, plan) };
       }
       const base = computePricing(state.market, plan, account, '0', draftBase);
       return { plan, base, error: ownershipError(state, plan) };
     } catch (error) { return { plan: null, base: null, error: errorText(error) }; }
-  }, [draft, state, account, livePreview, draftBase, isLegacyPair]);
+  }, [draft, state, account, livePreview, draftBase, isLegacyExec]);
   const estimate = useMemo(() => {
     if (!baseEstimate || !state) return null;
     if (!baseEstimate.plan) return { plan: null, pricing: null, error: baseEstimate.error };
-    if (!isLegacyPair) {
+    if (!isLegacyExec) {
       return {
         plan: baseEstimate.plan,
         pricing: computePairPricing(state.market, baseEstimate.plan, account, ownedMap, now),
@@ -179,7 +184,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       pricing: evaluatePricing(baseEstimate.base, state.market, account, now),
       error: baseEstimate.error,
     };
-  }, [baseEstimate, state, account, now, isLegacyPair, ownedMap]);
+  }, [baseEstimate, state, account, now, isLegacyExec, ownedMap]);
 
   const deny = retired ? '等待服务刷新'
     : switchingShort ? '正在切换空腿盘口'
@@ -278,8 +283,10 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         latest.current.state?.bindingVersion !== state?.bindingVersion ||
         !samePair(response.plan.pair ?? activePairOfDraft({ short: response.plan.short }), activePair) ||
         response.plan.action !== draft.action ||
-        (response.plan.mode ?? 'fok') !== draft.mode || !Number.isFinite(response.expiresAt)) {
-      throw new Error('预览与当前账户、组合或执行模式不一致，请重新预览');
+        (response.plan.mode ?? 'fok') !== draft.mode ||
+        resolveMakerLeg(response.plan) !== (isMakerMode(draft.mode) ? draft.makerLeg : 'A') ||
+        !Number.isFinite(response.expiresAt)) {
+      throw new Error('预览与当前账户、组合、挂单腿或执行模式不一致，请重新预览');
     }
     if (response.pricing.errors.length && !response.pricing.waitForSpread) throw new Error(response.pricing.errors.join(' · '));
     setPreview(response);
@@ -298,9 +305,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       ...(base.gt(0) ? ['当前持仓 ' + base.toFixed() + ' 股，完成后每腿合计 ' + base.plus(plan.qty).toFixed() + ' 股。'] : []),
       previewLimits(livePreview),
       isMakerMode(plan.mode)
-        ? (usesMarketHedge(plan)
-          ? '盘口变化时批内自动撤单核实并追价重挂，单批可能多次挂单并对冲。Gate 成交后 Binance 立即发送市价对冲（无保护限价），成交价随盘口波动；未足额成交、深度不足或零头不足起订时，可能留下单腿敞口。'
-          : '盘口变化时批内自动撤单核实并追价重挂，单批可能多次挂单和对冲。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
+        ? (isLegacyExecution(plan)
+          ? (usesMarketHedge(plan)
+            ? '盘口变化时批内自动撤单核实并追价重挂，单批可能多次挂单并对冲。Gate 成交后 Binance 立即发送市价对冲（无保护限价），成交价随盘口波动；未足额成交、深度不足或零头不足起订时，可能留下单腿敞口。'
+            : '盘口变化时批内自动撤单核实并追价重挂，单批可能多次挂单和对冲。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
+          : '单笔挂单最长 45 秒，超时或停止自动撤单；成交后立即按限价 IOC 对冲（REST 轮询核单，无批内 WS 追价）。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
         : '两腿依次发送，可能只成交一腿。',
       '每批按最新盘口定价。确认后 24 小时内有效，超时暂停。关闭页面不会停止任务。',
     ].join('\n');
@@ -545,11 +554,14 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       stop: '停止任务', reconcile: '核对订单与持仓', handoff: '确认外部全平',
     }[action];
     const maker = isMakerMode(job.plan.mode) && MAKER_MODES[job.plan.mode].label;
-    const what = resume ? '账户 ' + resume.uid + ' · 每腿剩余 ' + resume.remaining + ' 股。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan)
+    const jobPair = resolvePair(job.plan);
+    const { makerSpec: jobMakerSpec } = resolveRoleSpecs(jobPair, resolveMakerLeg(job.plan));
+    const jobMakerLabel = isLegacyExecution(job.plan) ? 'Gate' : formatLegShort(jobMakerSpec);
+    const what = resume ? '账户 ' + resume.uid + (isLegacyExecution(job.plan) ? ' · 每腿剩余 ' : ' · 主腿剩余 ') + resume.remaining + ' 股。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan)
       : resumeHedge ? '账户 ' + resumeHedge.uid + ' · 未对冲残腿 ' + resumeHedge.residualQty + ' 股（参考 Gate 成交均价 ' + resumeHedge.gateAvgPrice + ' USDT）。\n恢复后将按每 2 秒自动巡检 ' + VENUE[job.plan.short] + ' 盘口，待价差与深度达标后用 FOK 自动补对冲，有效期重新计为 24 小时。' + (maker ? maker + ' 任务补齐残腿后会自动暂停，不会自动挂出下一笔 ' + maker + ' 委托。' : '在残腿完全配平前不会开启新批次。')
-        : action === 'handoff' ? '仅在已人工平掉三个场所全部 KORU 仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
-          : action === 'reconcile' ? (maker ? '如本任务仍有 ' + maker + ' 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
-            : '停止追加新批次。' + (maker ? '将尝试撤销 Gate ' + maker + ' 余单，撤单期间仍可能成交并触发' + (usesMarketHedge(job.plan) ? '市价' : ' IOC ') + '对冲。' : '当前批次可能继续发出对冲腿。') +
+        : action === 'handoff' ? '仅在已人工平掉全部归属合约仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
+          : action === 'reconcile' ? (maker ? '如本任务仍有 ' + jobMakerLabel + ' ' + maker + ' 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
+            : '停止追加新批次。' + (maker ? '将尝试撤销 ' + jobMakerLabel + ' ' + maker + ' 余单，撤单期间仍可能成交并触发' + (usesMarketHedge(job.plan) ? '市价' : ' IOC ') + '对冲。' : '当前批次可能继续发出对冲腿。') +
               '已有仓位不会自动平仓。' + (action === 'pause' ? '核实后可继续。' : '此任务不能恢复。');
     const confirm = (original?: string) => dialog.confirm(scopedStopQuestion(original, '任务 ' + job.id + '\n' + what), {
       title: 'CrossEx · ' + label, confirmLabel: action === 'handoff' ? '确认已全平并交接' : '确认' + label,
@@ -645,7 +657,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   return {
-    draft, activePair, isLegacyPair, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    draft, activePair, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, resolveConflict, handoffConflict, seal,

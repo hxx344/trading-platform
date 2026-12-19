@@ -9,7 +9,7 @@ import { cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import type { OkxKey } from './okx-account.ts';
 import { PreflightError, okxAccountProblem, okxIpProblem, okxPermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, validCredentials, validPassphrase, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, sameLiveCredentials, validCredentials, validPassphrase, type LiveCredentials } from './values.ts';
 
 export interface OkxConnectorOptions {
   nativeSpreads?: boolean;
@@ -214,7 +214,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     const credentials = { ...credentialsOf(binding, mutation) };
     const checkSigner = () => {
       const current = credentialsOf(binding, mutation);
-      if (current.apiKey !== credentials.apiKey || current.apiSecret !== credentials.apiSecret || current.passphrase !== credentials.passphrase) {
+      if (!sameLiveCredentials(current, credentials)) {
         throw new VenueError(mutation ? 'not-sent' : 'read-failed', 'OKX 签名凭据已变化');
       }
     };

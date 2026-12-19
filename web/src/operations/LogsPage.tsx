@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Download, GitBranch, Search, X } from 'lucide-react';
+import { api, ApiError } from '../api.ts';
 import { More } from '../shared/HistoryMore.tsx';
 import { StatePanel, TableEmpty } from '../StateViews.tsx';
 import { stamp } from '../labels.ts';
+import { useLiveResource } from '../use-live-resource.ts';
 import { isUnreadable, usePagedHistory, type HistoryRow } from '../shared/paged-history.ts';
 import {
   LOG_EXPORT_MAX_BYTES,
@@ -78,66 +80,57 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
   const [timeError, setTimeError] = useState<string | null>(null);
   const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
-  const [controlState, setControlState] = useState<ControlFetchState>({ status: 'idle', items: [] });
+  const [controlUnsupported, setControlUnsupported] = useState(false);
+  const lastControlItems = useRef<{ items: LogLine[]; lastSyncAt: number | null }>({ items: [], lastSyncAt: null });
   const exportLock = useRef(false);
 
-  // Pull recent control-plane logs over the same authenticated browser session (split deployment returns available: true;
-  // standalone executor returns available: false; older builds return 404 and smoothly downgrade).
-  useEffect(() => {
-    let active = true;
-    let controller: AbortController | null = null;
-    const pull = async () => {
-      controller?.abort();
-      const next = new AbortController();
-      controller = next;
-      try {
-        const res = await fetch(`/api/logs/control?limit=${CONTROL_LOG_LIMIT}`, {
-          credentials: 'same-origin',
-          signal: next.signal,
-        });
-        if (!active || next.signal.aborted) return;
-        if (res.status === 401) {
-          onExpired();
-          return;
-        }
-        if (res.status === 404) {
-          setControlState({ status: 'unsupported', items: [] });
-          return;
-        }
-        if (!res.ok) {
-          setControlState(prev => ({
-            status: 'unavailable',
-            items: prev.items,
-            error: `HTTP ${res.status}`,
-            lastSyncAt: prev.status === 'ok' ? prev.lastSyncAt : prev.status === 'unavailable' ? prev.lastSyncAt : null,
-          }));
-          return;
-        }
-        const body = await res.json().catch(() => null) as ControlLogsResponse | null;
-        if (!active || next.signal.aborted) return;
-        if (body && body.available === true && Array.isArray(body.items)) {
-          setControlState({ status: 'ok', items: toControlLogLines(body.items), lastSyncAt: Date.now() });
-        } else {
-          setControlState({ status: 'unconfigured', items: [] });
-        }
-      } catch (failure) {
-        if (!active || next.signal.aborted) return;
-        setControlState(prev => ({
-          status: 'unavailable',
-          items: prev.items,
-          error: failure instanceof Error ? failure.message : String(failure),
-          lastSyncAt: prev.status === 'ok' ? prev.lastSyncAt : prev.status === 'unavailable' ? prev.lastSyncAt : null,
-        }));
+  // Pull recent control-plane logs via shared useLiveResource (pauses in hidden tabs, backs off on errors,
+  // inherits api()'s bounded timeout & 401 session invalidation, and stops polling permanently on 404).
+  const readControlLogs = useCallback(async (signal: AbortSignal): Promise<ControlFetchState> => {
+    try {
+      const body = await api<ControlLogsResponse>(`/api/logs/control?limit=${CONTROL_LOG_LIMIT}`, {
+        signal,
+        timeoutMs: 10_000,
+      });
+      if (body && body.available === true && Array.isArray(body.items)) {
+        const items = toControlLogLines(body.items);
+        const lastSyncAt = Date.now();
+        if (!signal.aborted) lastControlItems.current = { items, lastSyncAt };
+        return { status: 'ok', items, lastSyncAt };
       }
-    };
-    void pull();
-    const timer = setInterval(() => { void pull(); }, REFRESH_MS);
-    return () => {
-      active = false;
-      clearInterval(timer);
-      controller?.abort();
-    };
-  }, [onExpired]);
+      if (!signal.aborted) lastControlItems.current = { items: [], lastSyncAt: null };
+      return { status: 'unconfigured', items: [] };
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        if (!signal.aborted) {
+          setControlUnsupported(true);
+          lastControlItems.current = { items: [], lastSyncAt: null };
+        }
+        return { status: 'unsupported', items: [] };
+      }
+      throw error;
+    }
+  }, []);
+
+  const controlResource = useLiveResource<ControlFetchState>(`/api/logs/control?limit=${CONTROL_LOG_LIMIT}`, {
+    intervalMs: controlUnsupported ? null : REFRESH_MS,
+    read: readControlLogs,
+    enabled: !controlUnsupported,
+    onExpired,
+  });
+
+  const controlState = useMemo<ControlFetchState>(() => {
+    if (controlUnsupported) return { status: 'unsupported', items: [] };
+    if (controlResource.error) {
+      return {
+        status: 'unavailable',
+        items: lastControlItems.current.items,
+        error: controlResource.error.message,
+        lastSyncAt: lastControlItems.current.lastSyncAt,
+      };
+    }
+    return controlResource.data ?? { status: 'idle', items: [] };
+  }, [controlUnsupported, controlResource.data, controlResource.error]);
 
   const { fromMs, toMs } = useMemo(() => {
     if (preset === 'custom') {

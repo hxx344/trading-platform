@@ -44,12 +44,15 @@ export function openPerpetualCache(file: string): PerpetualCache {
     const insertSample = db.prepare('INSERT INTO quality_samples(bucket,payload) VALUES (?,?) ON CONFLICT(bucket) DO NOTHING');
     const pruneSamples = db.prepare(`DELETE FROM quality_samples WHERE bucket<=? OR bucket NOT IN (SELECT bucket FROM quality_samples ORDER BY bucket DESC LIMIT ${QUALITY_MAX_ROWS})`);
     function publicCache(table: string): PerpetualCacheTable {
+      const TRIM_HYSTERESIS = 64;
       db.exec(`CREATE INDEX IF NOT EXISTS ${table}_updated_at ON ${table}(updated_at DESC)`);
       const selectOne = db.prepare(`SELECT payload FROM ${table} WHERE id=?`);
       const selectRecent = db.prepare(`SELECT payload FROM ${table} ORDER BY updated_at DESC LIMIT ?`);
       const write = db.prepare(`INSERT INTO ${table}(id,updated_at,payload) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,payload=excluded.payload`);
       const trim = db.prepare(`DELETE FROM ${table} WHERE id NOT IN (SELECT id FROM ${table} ORDER BY updated_at DESC LIMIT ${MAX_ROWS})`);
       const size = db.prepare(`SELECT COUNT(*) AS count FROM ${table}`);
+      let knownRows = Number((size.get() as { count: number }).count);
+      let writesSinceCheck = 0;
       return {
         load(key, limit = 500) {
           const rows = key === undefined ? selectRecent.all(Math.max(1, Math.min(MAX_ROWS, Math.trunc(limit) || 500))) : selectOne.all(key);
@@ -64,8 +67,25 @@ export function openPerpetualCache(file: string): PerpetualCache {
           if (Buffer.byteLength(json) > MAX_ENTRY_BYTES) throw new Error('Contract cache entry exceeds size limit');
           const payload = gzipSync(json, { level: 1 });
           db.exec('BEGIN IMMEDIATE');
-          try { write.run(entry.key, entry.lastAccessAt, payload); if ((size.get() as { count: number }).count > MAX_ROWS) trim.run(); db.exec('COMMIT'); }
-          catch (error) { db.exec('ROLLBACK'); throw error; }
+          try {
+            write.run(entry.key, entry.lastAccessAt, payload);
+            let nextKnownRows = knownRows;
+            let nextWritesSinceCheck = writesSinceCheck + 1;
+            if (nextKnownRows + nextWritesSinceCheck > MAX_ROWS + TRIM_HYSTERESIS) {
+              nextWritesSinceCheck = 0;
+              nextKnownRows = Number((size.get() as { count: number }).count);
+              if (nextKnownRows > MAX_ROWS + TRIM_HYSTERESIS) {
+                trim.run();
+                nextKnownRows = MAX_ROWS;
+              }
+            }
+            db.exec('COMMIT');
+            knownRows = nextKnownRows;
+            writesSinceCheck = nextWritesSinceCheck;
+          } catch (error) {
+            try { db.exec('ROLLBACK'); } catch { /* SQLite may have auto-rolled back */ }
+            throw error;
+          }
         },
       };
     }
@@ -89,7 +109,10 @@ export function openPerpetualCache(file: string): PerpetualCache {
         const payload = gzipSync(JSON.stringify(rows), { level: 1 });
         db.exec('BEGIN IMMEDIATE');
         try { insertSample.run(bucket, payload); pruneSamples.run(bucket - QUALITY_WINDOW_MS); db.exec('COMMIT'); }
-        catch (error) { db.exec('ROLLBACK'); throw error; }
+        catch (error) {
+          try { db.exec('ROLLBACK'); } catch { /* SQLite may have auto-rolled back */ }
+          throw error;
+        }
       },
       close() { if (!closed) { closed = true; db.close(); } },
     };

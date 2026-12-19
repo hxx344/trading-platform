@@ -30,27 +30,30 @@ ${FILL_CACHE_TABLE}
 ${POSITION_SNAPSHOT_TABLE}
 ${HISTORY_TABLE}`;
 
+type PreparedSync = ReturnType<DatabaseSync['prepare']>;
+const MAX_CACHED_STATEMENTS = 256;
+
 class Statement implements QueryStatement {
-  private connection: DatabaseSync;
+  private prepareSql: (sql: string) => PreparedSync;
   private sql: string;
   private values: QueryValue[];
-  constructor(connection: DatabaseSync, sql: string, values: QueryValue[] = []) {
-    this.connection = connection; this.sql = sql; this.values = values;
+  constructor(prepareSql: (sql: string) => PreparedSync, sql: string, values: QueryValue[] = []) {
+    this.prepareSql = prepareSql; this.sql = sql; this.values = values;
   }
-  bind(...values: QueryValue[]): Statement { return new Statement(this.connection, this.sql, values); }
+  bind(...values: QueryValue[]): Statement { return new Statement(this.prepareSql, this.sql, values); }
   async first<T = Record<string, unknown>>(): Promise<T | null> {
-    return (this.connection.prepare(this.sql).get(...this.values) as T | undefined) ?? null;
+    return (this.prepareSql(this.sql).get(...this.values) as T | undefined) ?? null;
   }
   async all<T = Record<string, unknown>>(): Promise<{ results: T[] }> {
-    return { results: this.connection.prepare(this.sql).all(...this.values) as T[] };
+    return { results: this.prepareSql(this.sql).all(...this.values) as T[] };
   }
   /** Synchronous reads for code inside a transaction (the sync lock), which must not await. */
   get<T = Record<string, unknown>>(): T | null {
-    return (this.connection.prepare(this.sql).get(...this.values) as T | undefined) ?? null;
+    return (this.prepareSql(this.sql).get(...this.values) as T | undefined) ?? null;
   }
   /** Synchronous form of all() for code inside a transaction. */
-  rows<T = Record<string, unknown>>(): T[] { return this.connection.prepare(this.sql).all(...this.values) as T[]; }
-  run(): number { return Number(this.connection.prepare(this.sql).run(...this.values).changes); }
+  rows<T = Record<string, unknown>>(): T[] { return this.prepareSql(this.sql).all(...this.values) as T[]; }
+  run(): number { return Number(this.prepareSql(this.sql).run(...this.values).changes); }
 }
 
 /** Thrown by a statement of a snapshot read started after its transaction ended (a reader that awaited before a query). */
@@ -98,16 +101,32 @@ export interface AssetDb extends QueryDatabase {
 export type AssetDbMode = 'import' | 'read' | 'service' | 'snapshot';
 const SETUP: Record<AssetDbMode, string> = {
   import: `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -512; PRAGMA temp_store = FILE; ${SCHEMA}`,
-  read: 'PRAGMA busy_timeout = 5000; PRAGMA cache_size = -512; PRAGMA temp_store = FILE;',
-  snapshot: 'PRAGMA busy_timeout = 1000; PRAGMA cache_size = -512; PRAGMA temp_store = FILE;',
+  read: 'PRAGMA busy_timeout = 5000; PRAGMA cache_size = -2048; PRAGMA temp_store = FILE;',
+  snapshot: 'PRAGMA busy_timeout = 1000; PRAGMA cache_size = -2048; PRAGMA temp_store = FILE;',
   // node:sqlite waits synchronously, so the service, which also runs ADL and transfers, waits at most a second for an
   // import's transaction (the import itself waits 5 s); a write that cannot get the file in time answers 503.
-  service: `PRAGMA busy_timeout = 1000; PRAGMA cache_size = -512; PRAGMA temp_store = FILE; ${LOCK_TABLE} ${CONNECTIONS_TABLE} ${FILL_CACHE_TABLE} ${POSITION_SNAPSHOT_TABLE} ${HISTORY_TABLE} DELETE FROM sync_locks WHERE 0;`,
+  service: `PRAGMA busy_timeout = 1000; PRAGMA cache_size = -2048; PRAGMA temp_store = FILE; ${LOCK_TABLE} ${CONNECTIONS_TABLE} ${FILL_CACHE_TABLE} ${POSITION_SNAPSHOT_TABLE} ${HISTORY_TABLE} DELETE FROM sync_locks WHERE 0;`,
 };
 
 export function openAssetDb(file: string, { readOnly = false, mode = readOnly ? 'read' : 'import' }: { readOnly?: boolean; mode?: AssetDbMode } = {}): AssetDb {
   const connection = mode === 'read' || mode === 'snapshot' ? new DatabaseSync(file, { readOnly: true }) : new DatabaseSync(file);
   try { connection.exec(SETUP[mode]); } catch (error) { connection.close(); throw error; }
+  const statements = new Map<string, PreparedSync>();
+  const prepareCached = (sql: string): PreparedSync => {
+    const hit = statements.get(sql);
+    if (hit !== undefined) {
+      statements.delete(sql);
+      statements.set(sql, hit);
+      return hit;
+    }
+    const compiled = connection.prepare(sql);
+    if (statements.size >= MAX_CACHED_STATEMENTS) {
+      const oldest = statements.keys().next().value;
+      if (oldest !== undefined) statements.delete(oldest);
+    }
+    statements.set(sql, compiled);
+    return compiled;
+  };
   const transaction = <T>(run: () => T): T => {
     connection.exec('BEGIN IMMEDIATE');
     try { const result = run(); connection.exec('COMMIT'); return result; }
@@ -122,7 +141,7 @@ export function openAssetDb(file: string, { readOnly = false, mode = readOnly ? 
     let open = true;
     const live = () => { if (!open) throw new Error(SNAPSHOT_CLOSED); };
     try {
-      const result = read({ prepare: sql => new SnapshotStatement(new Statement(connection, sql), live) });
+      const result = read({ prepare: sql => new SnapshotStatement(new Statement(prepareCached, sql), live) });
       open = false;
       connection.exec('COMMIT');
       return result;
@@ -133,11 +152,11 @@ export function openAssetDb(file: string, { readOnly = false, mode = readOnly ? 
     }
   };
   return {
-    prepare: sql => new Statement(connection, sql),
+    prepare: sql => new Statement(prepareCached, sql),
     snapshot,
     transaction,
     replace: write => transaction(write),
-    close: () => connection.close(),
+    close: () => { statements.clear(); connection.close(); },
   };
 }
 

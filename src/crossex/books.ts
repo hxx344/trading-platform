@@ -94,7 +94,7 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
   let lastSequence = -1n, lastAt = 0, lastMultiplier = '', withdrawn = 0;
   let deadline = 0, retry = 1000, retryAt = 0;
   function disconnect() {
-    if (book?.bids.length) book = null;
+    book = null;
     const previous = ws;
     ws = undefined;
     retryAt = Date.now() + retry;
@@ -138,7 +138,7 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
       if (book.bids.length) {
         retry = 1000;
         deadline = received + 15_000;
-      } else withdrawn = book.at;
+      } else withdrawn = Math.max(withdrawn, book.at);
     };
   }
   return {

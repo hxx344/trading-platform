@@ -6,6 +6,13 @@ import { revisionOf, type Unseal } from './positions-service.ts';
 import { PositionsPermissionError } from './positions-values.ts';
 import { GateDepositThrottle, GATE_DEPOSIT_UNAVAILABLE, readGateDeposit } from './sources/gate-deposit.ts';
 import { untilAborted } from '../until-aborted.ts';
+import {
+  MAX_DEPOSIT_CACHE_SLOTS,
+  MAX_DEPOSIT_JOB_WAITERS,
+  createDepositRateWindow,
+  detachSharedWork,
+  ensureBoundedDepositSlot,
+} from './deposit-proof-guard.ts';
 import { parseConnection } from './validation.ts';
 import type { GateCredential } from './sources/gate.ts';
 
@@ -15,7 +22,7 @@ type Job = { controller: AbortController; work: Promise<Deposit>; waiters: numbe
 type Entry = { latest?: Deposit; job?: Job; retryAt: number };
 type Scope = Connection & { entries: Map<string, Entry>; stop: AbortController; permission: ReturnType<typeof historyGeneration> };
 const invalid = () => new Error(GATE_DEPOSIT_UNAVAILABLE);
-const MAX_COINS = 256, MAX_CONCURRENT = 2, MAX_PER_SECOND = 4;
+const MAX_CONCURRENT = 2, MAX_PER_SECOND = 4;
 function sameConnection(a: Connection, b: Connection): boolean {
   return a.database === b.database && a.encrypted === b.encrypted && a.importedAt === b.importedAt && a.keyFile === b.keyFile;
 }
@@ -23,7 +30,7 @@ function sameConnection(a: Connection, b: Connection): boolean {
 export function createGateDepositSource(connection: () => Connection | null, unseal: Unseal, fetcher: typeof fetch, now: () => number):
   GateDepositSource & { watchReconnect(candidate: GateCredential): (() => void) | undefined; reset(): void; close(): void } {
   let scope: Scope | undefined, closed = false, changedAt = 0, nextAllowed = 0, running = 0;
-  const recent: number[] = [];
+  const allowRate = createDepositRateWindow(MAX_PER_SECOND, 1000);
   function reset() {
     const old = scope;
     scope = undefined;
@@ -57,18 +64,9 @@ export function createGateDepositSource(connection: () => Connection | null, uns
   }
   function start(saved: Scope, symbol: string, entry: Entry) {
     const started = now();
-    while (recent.length && started - recent[0] >= 1000) recent.shift();
-    if (running >= MAX_CONCURRENT || started < nextAllowed || recent.length >= MAX_PER_SECOND || started < entry.retryAt) throw invalid();
-    if (!saved.entries.has(symbol)) {
-      if (saved.entries.size >= MAX_COINS) {
-        const oldest = [...saved.entries].find(([, value]) => !value.job);
-        if (!oldest) throw invalid();
-        saved.entries.delete(oldest[0]);
-      }
-      saved.entries.set(symbol, entry);
-    }
+    if (running >= MAX_CONCURRENT || started < nextAllowed || started < entry.retryAt || !allowRate(started)) throw invalid();
+    ensureBoundedDepositSlot(saved.entries, symbol, () => entry, value => !value.job, invalid, MAX_DEPOSIT_CACHE_SLOTS);
     delete entry.latest;
-    recent.push(started);
     running++;
     const controller = new AbortController(), signal = anySignal([saved.stop.signal, saved.permission.signal, controller.signal], 8_000);
     const check = () => {
@@ -86,7 +84,7 @@ export function createGateDepositSource(connection: () => Connection | null, uns
         return result;
       } catch (error) {
         if (!saved.stop.signal.aborted && observed() === saved) {
-          if (error instanceof GateDepositThrottle) nextAllowed = now() + 60_000;
+          if (error instanceof GateDepositThrottle) nextAllowed = Math.max(nextAllowed, now() + 60_000);
           if (error instanceof PositionsPermissionError) { nextAllowed = Math.max(nextAllowed, now() + 3000); saved.permission.deny(); }
         }
         check();
@@ -94,8 +92,7 @@ export function createGateDepositSource(connection: () => Connection | null, uns
         throw invalid();
       }
     };
-    const work = untilAborted(read(), signal).finally(() => { running--; });
-    work.catch(() => {});
+    const work = detachSharedWork(untilAborted(read(), signal).finally(() => { running--; }));
     return { controller, work, waiters: 0 };
   }
   return {
@@ -124,7 +121,7 @@ export function createGateDepositSource(connection: () => Connection | null, uns
         if (!fresh(value)) {
           if (!entry.job || entry.job.controller.signal.aborted) entry.job = start(saved, symbol, entry);
           const job = entry.job;
-          if (job.waiters >= 16) throw invalid();
+          if (job.waiters >= MAX_DEPOSIT_JOB_WAITERS) throw invalid();
           job.waiters++;
           try { value = await untilAborted(job.work, signal); }
           finally {

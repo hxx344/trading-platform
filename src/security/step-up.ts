@@ -12,6 +12,7 @@ import { STEP_UP_TTL_MS, type StepUpMethod, type StepUpStatusView } from './type
 
 const SETTING_REQUIRE_WITHOUT_2FA = 'step_up_require_without_2fa';
 const MAX_ACTIVE_TOKENS = 128;
+const MAX_CONCURRENT_STEP_UP = 4;
 const TOKEN_PATTERN = /^tps_[A-Za-z0-9_-]{43}$/;
 
 export interface HighRiskRule {
@@ -360,6 +361,8 @@ export function createStepUpManager({
     };
   }
 
+  const verifyingIps = new Set<string>();
+
   return {
     status,
     isActive,
@@ -393,34 +396,47 @@ export function createStepUpManager({
         throw new ContractError(400, 'step_up_input', '请提供 6 位 TOTP 验证码 / 恢复码，或当前登录密码');
       }
 
+      if (hasCode && !totp.isEnabled()) {
+        throw new ContractError(400, 'totp_not_enabled', '两步验证尚未开启，请改用登录密码进行二次校验');
+      }
+      if (!hasCode && hasPass && (!verifyLoginPassword || !hasLoginPassword())) {
+        throw new ContractError(400, 'step_up_no_password', '当前服务未设置登录密码，请使用 TOTP 验证码或恢复码');
+      }
+      if (verifyingIps.has(ipKey) || verifyingIps.size >= MAX_CONCURRENT_STEP_UP) {
+        throw new ContractError(429, 'step_up_locked', '二次校验正在处理中，请稍后再试');
+      }
+
+      verifyingIps.add(ipKey);
       let verifiedMethod: StepUpMethod | null = null;
-      if (hasCode) {
-        if (!totp.isEnabled()) {
-          throw new ContractError(400, 'totp_not_enabled', '两步验证尚未开启，请改用登录密码进行二次校验');
+      try {
+        const latestWaitMs = throttle.stepUpWaitMs(ipKey);
+        if (latestWaitMs > 0) {
+          throw new ContractError(429, 'step_up_locked', `二次校验失败次数过多，请 ${Math.max(1, Math.ceil(latestWaitMs / 1000))} 秒后再试`);
         }
-        const check = await totp.verify(code!);
-        if (!check.ok) {
-          throttle.stepUpFailed(ipKey);
-          const locked = throttle.stepUpWaitMs(ipKey);
-          const detail = check.reason === 'replayed'
-            ? '该 6 位验证码已使用过，请等待下一周期新验证码'
-            : check.reason === 'load_error'
-              ? 'totp.json 状态异常，请检查文件权限与内容'
-              : 'TOTP 验证码或恢复码无效';
-          throw new ContractError(401, 'step_up_failed', locked > 0 ? `${detail}，已锁定 ${Math.ceil(locked / 1000)} 秒` : detail);
+        if (hasCode) {
+          const check = await totp.verify(code!);
+          if (!check.ok) {
+            throttle.stepUpFailed(ipKey);
+            const locked = throttle.stepUpWaitMs(ipKey);
+            const detail = check.reason === 'replayed'
+              ? '该 6 位验证码已使用过，请等待下一周期新验证码'
+              : check.reason === 'load_error'
+                ? 'totp.json 状态异常，请检查文件权限与内容'
+                : 'TOTP 验证码或恢复码无效';
+            throw new ContractError(401, 'step_up_failed', locked > 0 ? `${detail}，已锁定 ${Math.ceil(locked / 1000)} 秒` : detail);
+          }
+          verifiedMethod = check.method;
+        } else if (hasPass) {
+          const ok = await verifyLoginPassword!(password!);
+          if (!ok) {
+            throttle.stepUpFailed(ipKey);
+            const locked = throttle.stepUpWaitMs(ipKey);
+            throw new ContractError(401, 'step_up_failed', locked > 0 ? `登录密码错误，已锁定 ${Math.ceil(locked / 1000)} 秒` : '登录密码错误');
+          }
+          verifiedMethod = 'password';
         }
-        verifiedMethod = check.method;
-      } else if (hasPass) {
-        if (!verifyLoginPassword || !hasLoginPassword()) {
-          throw new ContractError(400, 'step_up_no_password', '当前服务未设置登录密码，请使用 TOTP 验证码或恢复码');
-        }
-        const ok = await verifyLoginPassword(password!);
-        if (!ok) {
-          throttle.stepUpFailed(ipKey);
-          const locked = throttle.stepUpWaitMs(ipKey);
-          throw new ContractError(401, 'step_up_failed', locked > 0 ? `登录密码错误，已锁定 ${Math.ceil(locked / 1000)} 秒` : '登录密码错误');
-        }
-        verifiedMethod = 'password';
+      } finally {
+        verifyingIps.delete(ipKey);
       }
 
       if (!verifiedMethod) {

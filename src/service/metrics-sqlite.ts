@@ -2,6 +2,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const MAX_SCAN_ENTRIES = 512;
+const STAT_BATCH_SIZE = 16;
 export const SQLITE_TOP_LIMIT = 5;
 const SAFE_NAME = /^[A-Za-z0-9._-]{1,120}$/;
 const isDatabase = (name: unknown): name is string =>
@@ -20,18 +21,26 @@ export async function scanSqliteFootprint(dataDir: string) {
   const unavailable = { totalBytes: null, files: [], top: [] };
   try {
     const entries = await readdir(dataDir, { withFileTypes: true });
-    const totals = new Map<string, number>();
-    let totalBytes = 0;
-    let scanned = 0;
+    const candidates: { name: string; base: string }[] = [];
     for (const entry of entries) {
       if (!entry.isFile()) continue;
       const base = entry.name.replace(/-(wal|shm)$/i, '');
       if (!isDatabase(base)) continue;
-      if (++scanned > MAX_SCAN_ENTRIES) return unavailable;
-      const info = await stat(join(dataDir, entry.name));
-      if (!info.isFile()) return unavailable;
-      totalBytes += info.size;
-      totals.set(base, (totals.get(base) ?? 0) + info.size);
+      if (candidates.length >= MAX_SCAN_ENTRIES) return unavailable;
+      candidates.push({ name: entry.name, base });
+    }
+    const totals = new Map<string, number>();
+    let totalBytes = 0;
+    for (let i = 0; i < candidates.length; i += STAT_BATCH_SIZE) {
+      const slice = candidates.slice(i, i + STAT_BATCH_SIZE);
+      const infos = await Promise.all(slice.map(item => stat(join(dataDir, item.name))));
+      for (let j = 0; j < slice.length; j++) {
+        const info = infos[j]!;
+        if (!info.isFile()) return unavailable;
+        const base = slice[j]!.base;
+        totalBytes += info.size;
+        totals.set(base, (totals.get(base) ?? 0) + info.size);
+      }
     }
     const files = [...totals].map(([name, bytes]) => ({ name, bytes })).sort(bySize);
     return { totalBytes, files, top: files.slice(0, SQLITE_TOP_LIMIT) };

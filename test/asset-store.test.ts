@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { ASSET_DB_FILE, openAssetDb, SNAPSHOT_CLOSED } from '../src/asset/db.ts';
 import { importLedger } from '../src/asset/import.ts';
 import { createAssetStore, parseImportInfo } from '../src/asset/store.ts';
@@ -136,14 +136,30 @@ test('资产读取：导入记录损坏时读取报错，不当作未导入', as
  * another process landing between the metadata and the data of one answer (issue #11).
  */
 function commitAfterImportInfo(commit: () => void) {
-  const original = DatabaseSync.prototype.prepare;
+  const originalGet = StatementSync.prototype.get;
+  const originalAll = StatementSync.prototype.all;
   let armed = false, fired = false;
-  DatabaseSync.prototype.prepare = function (this: DatabaseSync, ...args: Parameters<typeof original>) {
-    if (armed) { armed = false; fired = true; commit(); }
-    else if (!fired && /^SELECT value FROM settings WHERE key = 'import-info'$/.test(args[0])) armed = true;
-    return original.apply(this, args);
-  } as typeof original;
-  return { fired: () => fired, restore: () => { DatabaseSync.prototype.prepare = original; } };
+  const wrap = <T extends typeof originalGet | typeof originalAll>(original: T): T =>
+    function (this: StatementSync, ...args: Parameters<T>) {
+      if (armed) {
+        armed = false;
+        fired = true;
+        commit();
+        return (original as (...a: unknown[]) => unknown).apply(this, args);
+      }
+      const result = (original as (...a: unknown[]) => unknown).apply(this, args);
+      if (!fired && /^SELECT value FROM settings WHERE key = 'import-info'$/.test(this.sourceSQL)) armed = true;
+      return result;
+    } as T;
+  StatementSync.prototype.get = wrap(originalGet);
+  StatementSync.prototype.all = wrap(originalAll);
+  return {
+    fired: () => fired,
+    restore: () => {
+      StatementSync.prototype.get = originalGet;
+      StatementSync.prototype.all = originalAll;
+    },
+  };
 }
 
 test('资产读取：另一连接在导入记录与数据之间提交整体替换，每个接口只给完整的一代（#11）', async () => {

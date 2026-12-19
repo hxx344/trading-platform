@@ -119,11 +119,17 @@ export function runExecutor({ executor, store, dir, port, socketPath, executionB
   }, WAL_CHECK_MS);
   let loops: Promise<void>[] = [];
   const sleepers = new Set<() => void>();
-  const pause = (ms: number) => new Promise<void>(resolve => {
-    if (stopping) { resolve(); return; }
-    const wake = () => { clearTimeout(timer); sleepers.delete(wake); resolve(); };
+  const pause = (ms: number, signal?: AbortSignal) => new Promise<void>(resolve => {
+    if (stopping || signal?.aborted) { resolve(); return; }
+    const wake = () => {
+      clearTimeout(timer);
+      sleepers.delete(wake);
+      signal?.removeEventListener('abort', wake);
+      resolve();
+    };
     const timer = setTimeout(wake, ms);
     sleepers.add(wake);
+    signal?.addEventListener('abort', wake, { once: true });
   });
   const startedAt = Date.now();
   /** Per loop, for the status page: its last good round and its failures in a row; okTick is that round on the monotonic clock. */

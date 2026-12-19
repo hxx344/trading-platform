@@ -652,18 +652,28 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (isWriteRequest && security?.audit) {
       const writeMethod = request.method ?? 'POST';
       const canonicalAuditPath = tradeRequestOriginalWritePath(url.pathname) ?? url.pathname;
-      response.once('finish', () => {
+      let recorded = false;
+      const recordWriteAudit = (closedEarly: boolean) => {
+        if (recorded) return;
+        recorded = true;
+        const aborted = closedEarly && !response.writableEnded;
         const errCode = responseErrorCodes.get(response);
-        const statusCode = response.statusCode;
+        const statusCode = aborted ? 0 : response.statusCode;
+        const detail = aborted
+          ? (errCode ? `aborted ${errCode}` : 'aborted')
+          : (errCode ? `${statusCode} ${errCode}` : `${statusCode}`);
         security.audit!.record({
           sessionId: activeSession.id,
           ip: reqAddress,
           method: writeMethod,
           path: canonicalAuditPath,
-          summary: errCode ? `${writeMethod} ${canonicalAuditPath} (${statusCode} ${errCode})` : `${writeMethod} ${canonicalAuditPath} (${statusCode})`,
+          summary: `${writeMethod} ${canonicalAuditPath} (${detail})`,
+          ...(aborted ? { outcome: 'error' as const } : {}),
           statusCode,
         });
-      });
+      };
+      response.once('finish', () => recordWriteAudit(false));
+      response.once('close', () => recordWriteAudit(true));
     }
     if (isWriteRequest && (request.headers['x-pa-executor'] !== '1' || !String(request.headers['content-type'] ?? '').startsWith('application/json'))) return send(response, 403, { code: 'csrf', message: '缺少本页面请求标记' });
     if (isWriteRequest && security?.stepUp) {

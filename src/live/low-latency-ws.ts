@@ -176,8 +176,26 @@ function parseHeaderLines(rawHeaderBlock: string): { statusCode: number; headers
   return { statusCode, headers };
 }
 
+const MASK_POOL_BYTES = 1024;
+let maskPool = Buffer.alloc(0);
+let maskPoolOffset = MASK_POOL_BYTES;
+
+function nextMaskOffset(): number {
+  if (maskPoolOffset + 4 > maskPool.length) {
+    maskPool = randomBytes(MASK_POOL_BYTES);
+    maskPoolOffset = 0;
+  }
+  const off = maskPoolOffset;
+  maskPoolOffset += 4;
+  return off;
+}
+
 function buildClientFrame(opcode: number, payload: Buffer): Buffer {
-  const mask = randomBytes(4);
+  const mOff = nextMaskOffset();
+  const m0 = maskPool[mOff]!;
+  const m1 = maskPool[mOff + 1]!;
+  const m2 = maskPool[mOff + 2]!;
+  const m3 = maskPool[mOff + 3]!;
   const len = payload.length;
   let headerLen = 2 + 4;
   if (len >= 126 && len <= 0xffff) headerLen += 2;
@@ -200,10 +218,14 @@ function buildClientFrame(opcode: number, payload: Buffer): Buffer {
     frame.writeUInt32BE(lo, 6);
     offset = 10;
   }
-  mask.copy(frame, offset);
+  frame[offset] = m0;
+  frame[offset + 1] = m1;
+  frame[offset + 2] = m2;
+  frame[offset + 3] = m3;
+  const maskBase = offset;
   offset += 4;
   for (let i = 0; i < len; i++) {
-    frame[offset + i] = payload[i]! ^ mask[i & 3]!;
+    frame[offset + i] = payload[i]! ^ frame[maskBase + (i & 3)]!;
   }
   return frame;
 }
@@ -354,6 +376,8 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
   let handshakeSent = false;
   let handshakeBuf: Buffer = Buffer.alloc(0);
   let rxBuf: Buffer = Buffer.alloc(0);
+  let rxStart = 0;
+  let rxEnd = 0;
   let fragOpcode: number | null = null;
   let fragChunks: Buffer[] = [];
   let fragBytes = 0;
@@ -511,6 +535,8 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
     clearTimers();
     handshakeBuf = Buffer.alloc(0);
     rxBuf = Buffer.alloc(0);
+    rxStart = 0;
+    rxEnd = 0;
     fragOpcode = null;
     fragChunks = [];
     fragBytes = 0;
@@ -581,12 +607,51 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
     }
   }
 
+  const RX_STEADY_CAP = 65_536;
+
+  function appendRx(chunk: Buffer): void {
+    const unread = rxEnd - rxStart;
+    if (unread === 0) {
+      rxStart = 0;
+      if (rxBuf.length < chunk.length) {
+        let cap = Math.max(4096, rxBuf.length * 2);
+        while (cap < chunk.length) cap *= 2;
+        rxBuf = Buffer.allocUnsafe(cap);
+      }
+      chunk.copy(rxBuf, 0);
+      rxEnd = chunk.length;
+      return;
+    }
+    if (rxEnd + chunk.length <= rxBuf.length) {
+      chunk.copy(rxBuf, rxEnd);
+      rxEnd += chunk.length;
+      return;
+    }
+    const needed = unread + chunk.length;
+    if (needed <= rxBuf.length) {
+      rxBuf.copy(rxBuf, 0, rxStart, rxEnd);
+      rxStart = 0;
+      rxEnd = unread;
+      chunk.copy(rxBuf, rxEnd);
+      rxEnd += chunk.length;
+      return;
+    }
+    let nextCap = Math.max(4096, rxBuf.length * 2);
+    while (nextCap < needed) nextCap *= 2;
+    const nextBuf = Buffer.allocUnsafe(nextCap);
+    rxBuf.copy(nextBuf, 0, rxStart, rxEnd);
+    chunk.copy(nextBuf, unread);
+    rxBuf = nextBuf;
+    rxStart = 0;
+    rxEnd = needed;
+  }
+
   function processFrames(chunk: Buffer): void {
     if (!chunk.length || closedByCaller || state !== 1) return;
-    rxBuf = rxBuf.length > 0 ? Buffer.concat([rxBuf, chunk]) : chunk;
-    let offset = 0;
+    appendRx(chunk);
+    let offset = rxStart;
 
-    while (state === 1 && !closedByCaller && rxBuf.length - offset >= 2) {
+    while (state === 1 && !closedByCaller && rxEnd - offset >= 2) {
       const b0 = rxBuf[offset]!;
       const b1 = rxBuf[offset + 1]!;
       const fin = (b0 & 0x80) !== 0;
@@ -605,11 +670,11 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
       let headerSize = 2;
       let payloadLen = len7;
       if (len7 === 126) {
-        if (rxBuf.length - offset < 4) break;
+        if (rxEnd - offset < 4) break;
         payloadLen = rxBuf.readUInt16BE(offset + 2);
         headerSize = 4;
       } else if (len7 === 127) {
-        if (rxBuf.length - offset < 10) break;
+        if (rxEnd - offset < 10) break;
         const hi = rxBuf.readUInt32BE(offset + 2);
         const lo = rxBuf.readUInt32BE(offset + 6);
         payloadLen = hi * 0x1_0000_0000 + lo;
@@ -627,7 +692,7 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
         return;
       }
 
-      if (rxBuf.length - offset < headerSize + payloadLen) break;
+      if (rxEnd - offset < headerSize + payloadLen) break;
       const payload = rxBuf.subarray(offset + headerSize, offset + headerSize + payloadLen);
       offset += headerSize + payloadLen;
 
@@ -701,7 +766,13 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
       return;
     }
 
-    rxBuf = offset >= rxBuf.length ? Buffer.alloc(0) : Buffer.from(rxBuf.subarray(offset));
+    if (offset >= rxEnd) {
+      rxStart = 0;
+      rxEnd = 0;
+      if (rxBuf.length > RX_STEADY_CAP) rxBuf = Buffer.alloc(0);
+    } else {
+      rxStart = offset;
+    }
   }
 
   function handleData(chunk: Buffer): void {

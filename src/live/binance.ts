@@ -8,7 +8,7 @@ import { VenueError, checkOrderOwner, nativePositionAssetClass, type AccountBala
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, binanceIpProblem, binancePermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cacheBounded, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, isPlainCodeMsgRefusal, sameLiveCredentials, validCredentials, type LiveCredentials } from './values.ts';
 
 export type { LiveCredentials } from './values.ts';
 export interface BinanceConnectorOptions {
@@ -168,20 +168,32 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
    */
   async function signed(binding: AccountBinding, endpoint: Endpoint, params: Record<string, string>, { signal, beforeSend }: { signal: AbortSignal; beforeSend?: () => void }): Promise<unknown> {
     const mutation = endpoint.method !== 'GET';
-    const { apiKey, apiSecret } = credentialsOf(binding, mutation);
+    const credentials = { ...credentialsOf(binding, mutation) };
+    const checkSigner = () => {
+      const current = credentialsOf(binding, mutation);
+      if (!sameLiveCredentials(current, credentials)) {
+        throw new VenueError(mutation ? 'not-sent' : 'read-failed', 'Binance 校时期间凭据已变更');
+      }
+    };
+    const guard = () => {
+      beforeSend?.();
+      checkSigner();
+    };
+    const allowedEcho = {
+      clientOrderId: params.newClientOrderId ?? params.origClientOrderId,
+      symbol: params.symbol,
+    };
     for (let attempt = 0; ; attempt++) {
       let request;
       try {
-        if (attempt > 0) {
-          const current = credentialsOf(binding, mutation);
-          if (current.apiKey !== apiKey || current.apiSecret !== apiSecret) throw new Error('Binance 校时期间凭据已变更');
-        }
-        const signedQuery = binanceSignedQuery({ apiKey, apiSecret }, params, { timestamp: String(now() + offset), recvWindow: RECV_WINDOW });
+        if (!mutation && attempt > 0) checkSigner();
+        const signedQuery = binanceSignedQuery({ apiKey: credentials.apiKey, apiSecret: credentials.apiSecret }, params, { timestamp: String(now() + offset), recvWindow: RECV_WINDOW });
         request = { url: `${endpoint.host}${endpoint.path}?${signedQuery.query}`, method: endpoint.method, headers: { ...signedQuery.headers } };
       } catch (error) { // A resend follows a refusal of the first transmission, so that refusal is the answer.
+        if (error instanceof VenueError && !mutation) throw error;
         throw new VenueError(!mutation ? 'read-failed' : attempt > 0 ? 'rejected' : 'not-sent', `Binance 请求签名失败：${describe(error)}`); }
       let reply: HttpReply;
-      try { reply = await exchange(fetchImpl, timeoutMs, request, { signal, ...(mutation ? { beforeSend: beforeSend ?? (() => undefined) } : {}) }); }
+      try { reply = await exchange(fetchImpl, timeoutMs, request, { signal, ...(mutation ? { beforeSend: guard } : {}) }); }
       catch (error) {
         // The first transmission was already refused; a retry stopped before sending leaves that refusal as the answer.
         if (attempt > 0 && error instanceof VenueError && error.kind === 'not-sent') throw new VenueError('rejected', `Binance 时间戳被拒后未重发：${error.message}`);
@@ -190,21 +202,23 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       const failure = classify(reply);
       if (!failure) return reply.data;
       if (failure.kind === 'timestamp' && attempt === 0) {
+        if (mutation && !isPlainCodeMsgRefusal(reply.data, allowedEcho)) {
+          throw new VenueError('uncertain', 'Binance 时间戳拒单回报与委托信息冲突');
+        }
         // The refused request did not execute. A failed sync leaves that refusal as the answer.
         try { await syncClock(signal); } catch (error) { throw new VenueError(mutation ? 'rejected' : 'read-failed', `${failure.message}；时钟同步失败：${describe(error)}`); }
         continue;
       }
       if (failure.kind === 'not-found' && !mutation) return null;
-      if (endpoint.method === 'POST' && failure.kind === 'rejected' && (failure.code === -4016 || failure.code === -4024)) {
-        // 只认拒单应答。夹带订单号、成交信息或其他订单的标识时，仍须按原号核对。
-        if (!isRecord(reply.data) || !Object.entries(reply.data).every(([key, value]) =>
-          key === 'code' || (key === 'msg' && typeof value === 'string')
-          || (key === 'clientOrderId' && value === params.newClientOrderId) || (key === 'symbol' && value === params.symbol))) {
-          throw new VenueError('uncertain', 'Binance 价格拒单回报与委托信息冲突');
+      if (mutation && (failure.kind === 'rejected' || failure.kind === 'timestamp')) {
+        // 只认纯拒单应答。夹带订单号、成交信息或其他订单的标识时，仍须按原号核对（L039）。
+        if (!isPlainCodeMsgRefusal(reply.data, allowedEcho)) {
+          throw new VenueError('uncertain', 'Binance 拒单回报与委托信息冲突');
         }
-        throw new VenueError('rejected', failure.message, { reasonCode: 'price_moved' });
+        const priceMoved = endpoint.method === 'POST' && failure.kind === 'rejected' && (failure.code === -4016 || failure.code === -4024);
+        throw new VenueError('rejected', failure.message, priceMoved ? { reasonCode: 'price_moved' } : undefined);
       }
-      throw new VenueError(mutation ? (failure.kind === 'rejected' || failure.kind === 'timestamp' ? 'rejected' : 'uncertain') : 'read-failed', failure.message);
+      throw new VenueError(mutation ? 'uncertain' : 'read-failed', failure.message);
     }
   }
 

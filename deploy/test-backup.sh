@@ -222,6 +222,13 @@ chmod 644 "$bad_conf"
 run_backup --config "$bad_conf" --stamp 20261218T010003Z && status=0 || status=$?
 check '权限过宽（0644）的 backup.conf 被拒绝' '[[ $status -ne 0 ]] && grep -q "权限过宽" "$tmp/out"'
 
+ro_work="$tmp/ro-work-tmpdir"
+mkdir -p "$ro_work"
+chmod 500 "$ro_work"
+TP_BACKUP_WORK_TMPDIR="$ro_work" run_backup --stamp 20261218T010004Z && status=0 || status=$?
+chmod 700 "$ro_work"
+check 'TP_BACKUP_WORK_TMPDIR 不可写时拒绝静默回退 /tmp' '[[ $status -ne 0 ]] && grep -Eq "禁止静默回退 /tmp|无法在 .* 创建私有暂存目录" "$tmp/out"'
+
 # 5. Retention rotation (--keep 2) preserves unrelated files
 printf 'keep-me\n' >"$backup_dir/unrelated-note.txt"
 chmod 600 "$backup_dir/unrelated-note.txt"

@@ -181,16 +181,20 @@ export function teeProcessLogStream(stream: NodeJS.WriteStream, ring: ProcessLog
 }
 
 /**
- * Neutralizes CSV formula injection (OWASP: leading =, +, -, @, tab, CR — including after leading spaces)
- * and RFC 4180 quotes cells containing separators, quotes, or neutralized prefixes.
+ * Collapses embedded CR/LF and prefixes a leading apostrophe on OWASP spreadsheet formula triggers
+ * (including leading whitespace before =, +, -, @, tab, or CR).
  */
-export function sanitizeCsvCell(value: unknown): string {
+export function neutralizeCsvFormulaText(value: unknown): string {
   const raw = value === null || value === undefined ? '' : String(value);
-  // Collapse embedded CR/LF to single spaces so a log line can never forge extra CSV rows.
-  let safe = raw.replace(/\r\n|\r|\n/g, ' ');
-  if (/^[\t\r]/.test(safe) || /^[ \t]*[=+\-@]/.test(safe)) {
-    safe = `'${safe}`;
+  const safe = raw.replace(/\r\n|\r|\n/g, ' ');
+  if (/^[ \t]*[\t=+\-@]/.test(safe)) {
+    return `'${safe}`;
   }
+  return safe;
+}
+
+export function sanitizeCsvCell(value: unknown): string {
+  const safe = neutralizeCsvFormulaText(value);
   if (/[",\t]/.test(safe) || safe.startsWith(' ') || safe.endsWith(' ') || safe.startsWith("'")) {
     return `"${safe.replace(/"/g, '""')}"`;
   }

@@ -6,9 +6,11 @@
 // - 密钥与热钱包轮换元数据发现、超期按周期去重飞书提醒、只读令牌全 403 与前端纯逻辑单测。
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { ContractError } from '../src/contracts.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
 import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
@@ -26,8 +28,9 @@ import {
 } from '../src/security/totp.ts';
 import { openSecurityDatabase } from '../src/security/db.ts';
 import { createPersistentLoginThrottle } from '../src/security/login-throttle.ts';
+import { sanitizeCsvCell } from '../src/core/log-ring.ts';
 import { createAuditLogStore, redactAuditText } from '../src/security/audit-log.ts';
-import { classifyHighRiskWrite } from '../src/security/step-up.ts';
+import { classifyHighRiskWrite, createStepUpManager } from '../src/security/step-up.ts';
 import { createKeyRotationTracker } from '../src/security/key-rotation.ts';
 import { STEP_UP_HEADER, TOTP_FILE } from '../src/security/types.ts';
 import {
@@ -1407,6 +1410,112 @@ test('R3-P1-1 & P2-1: 补齐 7 个高危写接口 Step-Up 白名单与密钥轮�
     assert.equal(items.some(i => i.id === 'file:exdiv-arb-accounts.json'), false, '不应匹配不存在的旧 exdiv-arb-accounts.json');
   } finally {
     runtime?.close();
+    removeTempDir(dir);
+  }
+});
+
+test('Step-Up 并发防爆破互斥与审计 CSV 前导空白/换行注入中和', async () => {
+  const dir = makeDir('tp-sec-concurrency-');
+  const secDb = openSecurityDatabase(dir);
+  try {
+    const audit = createAuditLogStore(secDb.db);
+    audit.append({
+      sessionId: 'sess-1',
+      ip: '127.0.0.1',
+      method: 'POST',
+      path: '/api/ping',
+      summary: '  =CMD|\' /C calc\'!A0\r\ninjected-row',
+      statusCode: 400,
+    });
+    const csv = audit.exportEntries({}, 'csv');
+    const lines = csv.content.trimEnd().split('\n');
+    assert.equal(lines.length, 2, '审计 CSV 导出须折叠内嵌换行防止伪造新行');
+    assert.ok(csv.content.includes(`"'=CMD|`), '审计 CSV 导出须对公式字符加单引号中和');
+    assert.equal(sanitizeCsvCell("  =CMD|' /C calc'!A0\r\ninjected-row"), `"'  =CMD|' /C calc'!A0 injected-row"`, 'sanitizeCsvCell 须拦截前导空格后的公式字符并折叠换行');
+    assert.equal(sanitizeCsvCell('  \tfoo'), `"'  \tfoo"`, 'sanitizeCsvCell 须拦截前导空格后的制表符');
+
+    const throttle = createPersistentLoginThrottle(secDb.db, { now: () => 1_700_000_000_000 });
+    const totp = openTotpManager({ dir, now: () => 1_700_000_000_000, log() {} });
+    let releaseVerify!: () => void;
+    const gate = new Promise<void>(resolve => { releaseVerify = resolve; });
+    const stepUp = createStepUpManager({
+      db: secDb.db,
+      totp,
+      throttle,
+      hasLoginPassword: () => true,
+      verifyLoginPassword: async () => {
+        await gate;
+        return false;
+      },
+    });
+    const first = stepUp.issue({ sessionId: 's1', ipKey: '10.0.0.1', password: 'wrong-1' });
+    await assert.rejects(
+      stepUp.issue({ sessionId: 's1', ipKey: '10.0.0.1', password: 'wrong-2' }),
+      (err: unknown) => err instanceof ContractError && err.status === 429 && err.code === 'step_up_locked',
+      '同一 ipKey 在途异步校验期间并发猜测必须立即 429 拒绝',
+    );
+    releaseVerify();
+    await assert.rejects(
+      first,
+      (err: unknown) => err instanceof ContractError && err.status === 401 && err.code === 'step_up_failed',
+    );
+  } finally {
+    secDb.close();
+    removeTempDir(dir);
+  }
+});
+
+test('写请求未响应前客户端提前断连仍记录单条 aborted 错误审计日志', async () => {
+  const dir = makeDir('tp-sec-aborted-write-');
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const security = createSecurityRuntime({ dir, password: PASSWORD_HASH, log() {} });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  try {
+    const cookie = await loginCookie(base, ACCESS_TOKEN);
+    const port = Number(new URL(base).port);
+    const before = security.audit.head().totalEntries;
+
+    await new Promise<void>((resolve, reject) => {
+      const socket = net.connect({ host: '127.0.0.1', port }, () => {
+        socket.write(
+          `POST /api/preview HTTP/1.1\r\n`
+          + `Host: 127.0.0.1:${port}\r\n`
+          + `Cookie: ${cookie}\r\n`
+          + `Content-Type: application/json\r\n`
+          + `x-pa-executor: 1\r\n`
+          + `Content-Length: 120\r\n\r\n`
+          + `{"partial":`,
+        );
+        setTimeout(() => {
+          socket.destroy();
+          resolve();
+        }, 40);
+      });
+      socket.on('error', reject);
+    });
+
+    // 等待服务端 socket close 事件落盘审计
+    const deadline = Date.now() + 2_000;
+    while (security.audit.head().totalEntries <= before && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const entries = security.audit.query({ q: '/api/preview', limit: 10 }).items.filter(e => e.path === '/api/preview');
+    assert.equal(entries.length, 1, '客户端提前断连必须记录且仅记录一条审计日志');
+    assert.equal(entries[0]!.statusCode, 0);
+    assert.equal(entries[0]!.outcome, 'error');
+    assert.match(entries[0]!.summaryRedacted, /\(aborted/);
+    assert.equal(security.audit.verifyChain().ok, true);
+  } finally {
+    await closeServer(server);
+    security.close();
     removeTempDir(dir);
   }
 });

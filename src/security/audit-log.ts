@@ -4,6 +4,7 @@
 // - 支持多维筛选查询、游标分页与防公式注入的 CSV / JSON 导出。
 import { createHash } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { sanitizeCsvCell } from '../core/log-ring.ts';
 import { withImmediateTransaction } from '../core/sqlite-base.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 import type {
@@ -147,16 +148,9 @@ function escapeLike(raw: string): string {
   return raw.replace(/[\\%_]/g, ch => `\\${ch}`);
 }
 
-/** CSV 单元格转义并中和公式注入（=、+、-、@、Tab、CR 开头加单引号前缀）。 */
+/** CSV 单元格转义并中和公式注入（复用 log-ring 的前导空白公式拦截与换行折叠）。 */
 function csvCell(value: string | number): string {
-  let str = String(value);
-  if (/^[=+\-@\t\r]/.test(str)) {
-    str = `'${str}`;
-  }
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
+  return sanitizeCsvCell(value);
 }
 
 export interface AppendAuditInput {

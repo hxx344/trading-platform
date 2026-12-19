@@ -79,17 +79,26 @@ export async function simulateSizes(rpc: RpcClient, target: SimulationTarget, si
   });
 }
 
+const INT256_MAX = (1n << 255n) - 1n;
+
 export function gridSizes(startUsd: number, decimals: number, maxNotionalUsd: number): bigint[] {
   if (!(startUsd > 0)) return [];
-  return [100, 300, 1_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000]
-    .filter(usd => usd <= maxNotionalUsd)
-    .map(usd => BigInt(Math.floor(usd / startUsd * 10 ** decimals)))
-    .filter(amount => amount > 0n);
+  const scale = 10 ** decimals;
+  const amounts: bigint[] = [];
+  for (const usd of [100, 300, 1_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000]) {
+    if (usd > maxNotionalUsd) continue;
+    const raw = Math.floor(usd / startUsd * scale);
+    if (!Number.isFinite(raw) || raw <= 0) continue;
+    const amount = BigInt(raw);
+    if (amount > 0n && amount <= INT256_MAX) amounts.push(amount);
+  }
+  return amounts;
 }
 
 export function refineSizes(best: bigint, maxAmount: bigint): bigint[] {
+  const cap = maxAmount < INT256_MAX ? maxAmount : INT256_MAX;
   return [...new Set([best * 6n / 10n, best * 8n / 10n, best * 5n / 4n, best * 8n / 5n]
-    .filter(amount => amount > 0n && amount <= maxAmount && amount !== best))];
+    .filter(amount => amount > 0n && amount <= cap && amount !== best))];
 }
 
 export interface Sized { amountIn: bigint; profit: bigint }
@@ -116,7 +125,11 @@ export async function bestSize(
   };
   await run(grid);
   const first = best as Sized | null;
-  if (first) await run(refineSizes(first.amountIn, BigInt(Math.floor(maxNotionalUsd / startUsd * 10 ** decimals))));
+  if (first) {
+    const rawMax = Math.floor(maxNotionalUsd / startUsd * 10 ** decimals);
+    const maxAmount = Number.isFinite(rawMax) && rawMax > 0 ? BigInt(rawMax) : INT256_MAX;
+    await run(refineSizes(first.amountIn, maxAmount));
+  }
   return { best, tried };
 }
 

@@ -442,5 +442,22 @@ class HeartbeatEndToEndTests(unittest.TestCase):
         self.assertIn(b' 408 ', read_response(slow_body))
 
 
+    def test_save_state_fsync_and_atomic_replace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, 'state.json')
+            fsynced = []
+            real_fsync = os.fsync
+
+            def record_fsync(fd):
+                fsynced.append(fd)
+                return real_fsync(fd)
+
+            with patch('os.fsync', side_effect=record_fsync):
+                watch.save_state(target, {'round': 7, 'ok': True})
+            self.assertGreaterEqual(len(fsynced), 1)
+            self.assertFalse(os.path.exists(target + '.tmp'))
+            self.assertEqual(watch.load_state(target), {'round': 7, 'ok': True})
+
+
 if __name__ == '__main__':
     unittest.main()

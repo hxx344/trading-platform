@@ -53,7 +53,7 @@ import {
 } from './lighter-market.ts';
 import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from './native-symbols.ts';
 import { PreflightError } from './permissions.ts';
-import { ShapeError, describe, identifier, list, optionalCash, optionalPositiveCash, record } from './values.ts';
+import { ShapeError, createPageCursorGuard, describe, identifier, list, optionalCash, optionalPositiveCash, record } from './values.ts';
 
 export interface LighterConnectorOptions {
   venue: LighterVenue;
@@ -343,7 +343,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     signal: AbortSignal,
   ): Promise<{ filledQuantity: string; averagePrice: string | null }> {
     let cursor = '';
-    const seenCursors = new Set<string>();
+    const checkCursor = createPageCursorGuard('成交分页游标循环，无法确认读全');
     const seenTrades = new Set<string>();
     let totalSizeUnits = 0n;
     let totalNotionalUnits = 0n;
@@ -398,8 +398,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
           averagePrice: totalSizeUnits === 0n ? null : fromUnits(totalNotionalUnits / totalSizeUnits),
         };
       }
-      if (seenCursors.has(nextCursor)) throw new ShapeError('成交分页游标循环，无法确认读全');
-      seenCursors.add(nextCursor);
+      checkCursor(nextCursor);
       cursor = nextCursor;
     }
     throw new ShapeError('成交记录达到分页上限，无法确认读全');

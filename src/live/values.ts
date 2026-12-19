@@ -131,3 +131,51 @@ export function cacheBounded<V extends { expiresAt: number }>(
 
 /** In hedge mode the position side alone says whether an order opens or closes: selling a long or buying a short closes. */
 export const hedgeClose = (side: 'buy' | 'sell', positionSide: 'long' | 'short'): boolean => (positionSide === 'long') === (side === 'sell');
+
+/** Compares full credential material (including optional passphrase) to detect rotation across async clock syncs. */
+export function sameLiveCredentials(a: LiveCredentials, b: LiveCredentials): boolean {
+  return a.apiKey === b.apiKey && a.apiSecret === b.apiSecret && (a.passphrase ?? '') === (b.passphrase ?? '');
+}
+
+/** Tracks seen pagination cursors across a multi-page listing so oscillating or stalled cursors fail fast (L093). */
+export function createPageCursorGuard(
+  duplicateMessage = '分页游标重复，无法确认读全',
+  emptyPageMessage = '分页游标重复或空页仍有下一页',
+): (next: string, pageItems?: number) => void {
+  const seen = new Set<string>();
+  return (next: string, pageItems?: number): void => {
+    if (pageItems !== undefined && pageItems === 0) throw new ShapeError(emptyPageMessage);
+    if (seen.has(next)) throw new ShapeError(duplicateMessage);
+    seen.add(next);
+  };
+}
+
+/**
+ * Verifies a plain `{ code, msg }` refusal body carries no unexpected orderId, fill quantity, or mismatched client echo
+ * before retrying a timestamp failure or treating a write failure as deterministically rejected (L039).
+ */
+export function isPlainCodeMsgRefusal(
+  data: unknown,
+  allowedEcho?: Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (!isRecord(data) || !Object.hasOwn(data, 'code') || !Number.isSafeInteger(data.code)) return false;
+  return Object.entries(data).every(([key, value]) => {
+    if (key === 'code') return Number.isSafeInteger(value);
+    if (key === 'msg') return typeof value === 'string';
+    if (allowedEcho && Object.hasOwn(allowedEcho, key)) {
+      const expected = allowedEcho[key];
+      return expected !== undefined ? value === expected : value === '';
+    }
+    return false;
+  });
+}
+
+/** Verifies a Bybit V5 refusal envelope contains no accepted orderId or execution evidence (L039). */
+export function isBybitWriteRefusal(data: unknown, orderLinkId?: unknown): boolean {
+  if (!isRecord(data) || !Object.hasOwn(data, 'retCode') || !Number.isSafeInteger(data.retCode)) return false;
+  if (!Object.keys(data).every(key => ['retCode', 'retMsg', 'time', 'retExtInfo', 'result'].includes(key))) return false;
+  if ((data.retMsg !== undefined && typeof data.retMsg !== 'string') || (data.time !== undefined && !Number.isSafeInteger(data.time))) return false;
+  if (data.retExtInfo != null && (!isRecord(data.retExtInfo) || Object.keys(data.retExtInfo).length > 0)) return false;
+  return data.result == null || (isRecord(data.result) && Object.entries(data.result).every(([key, value]) =>
+    (key === 'orderId' && value === '') || (key === 'orderLinkId' && (value === '' || (orderLinkId !== undefined && value === orderLinkId)))));
+}

@@ -401,3 +401,29 @@ test('P2-8: 安静盘口满 15s 重连后等序号首包（OKX books5）正确�
   tick();
   assert.equal(page.last().hedge?.at, recoveredAt);
 });
+
+test('空盘或单边撤盘标记后断线必须将盘口置为 null，同时持续保留 withdrawn 时刻', async t => {
+  const { stream, latest, tick } = fixture(t);
+  const page = new Page();
+  stream.start('BINANCE', page);
+  await setImmediate();
+
+  const rpi = latest('futures.rpi_order_book');
+  rpi.push(gate(10, at, true));
+  tick();
+  assert.equal(page.last().rpi?.asks[0]?.[1], '1489.4');
+
+  // 推入卖盘为空的单边快照 -> parseBook 归一化为双空撤盘帧
+  const askWithdrawn = JSON.parse(gate(11, at + 200, true));
+  askWithdrawn.result.bids = [];
+  rpi.push(JSON.stringify(askWithdrawn));
+  tick();
+  assert.deepEqual(page.last().rpi, { at: at + 200, bids: [], asks: [] });
+  assert.equal(page.last().withdrawn.rpi, at + 200);
+
+  // 断线后 rpi 必须置为 null（表示断源），而 withdrawn.rpi 继续保留
+  rpi.onclose!();
+  tick();
+  assert.equal(page.last().rpi, null, '撤盘帧后断线不得残留非 null 空对象');
+  assert.equal(page.last().withdrawn.rpi, at + 200);
+});

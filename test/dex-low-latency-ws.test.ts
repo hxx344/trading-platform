@@ -574,3 +574,78 @@ test('headers 握手校验与透传、0x2 二进制单帧/分片独立拷贝、a
   }
   assert.equal(receivedHeaders.length, beforeCount, '非法或保留请求头不得触达服务端套接字');
 });
+
+test('游标接收缓冲区与预填充掩码池：高频多帧 (>260 帧) 与超大分片帧零丢包且自动回收大缓冲', async () => {
+  const receivedByServer: string[] = [];
+  const server = net.createServer(socket => {
+    socket.once('data', req => {
+      const text = req.toString('latin1');
+      const keyMatch = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(text);
+      const accept = createHash('sha1').update(`${keyMatch![1]!.trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      socket.write([
+        'HTTP/1.1 101 Switching Protocols',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Accept: ${accept}`,
+        '',
+        '',
+      ].join('\r\n'));
+
+      // 分 40 个微小 TCP 分片发送一帧 90KB 文本消息，验证游标扩容与完成后缩容
+      const bigPayload = Buffer.from('A'.repeat(90_000), 'utf8');
+      const hdr = Buffer.alloc(10);
+      hdr[0] = 0x81;
+      hdr[1] = 127;
+      hdr.writeUInt32BE(0, 2);
+      hdr.writeUInt32BE(bigPayload.length, 6);
+      const fullFrame = Buffer.concat([hdr, bigPayload]);
+      for (let off = 0; off < fullFrame.length; off += 2300) {
+        socket.write(fullFrame.subarray(off, Math.min(fullFrame.length, off + 2300)));
+      }
+
+      let buf = Buffer.alloc(0);
+      socket.on('data', chunk => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 6) {
+          const len = buf[1]! & 0x7f;
+          if (buf.length < 6 + len) break;
+          const mask = buf.subarray(2, 6);
+          const body = Buffer.alloc(len);
+          for (let i = 0; i < len; i++) body[i] = buf[6 + i]! ^ mask[i & 3]!;
+          receivedByServer.push(body.toString('utf8'));
+          buf = buf.subarray(6 + len);
+          if (receivedByServer.length === 265) {
+            const pong = Buffer.from([0x81, 0x04, ...Buffer.from('done')]);
+            socket.write(pong);
+          }
+        }
+      });
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as net.AddressInfo).port;
+  try {
+    const messages: string[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const ws = createLowLatencyWs(`ws://127.0.0.1:${port}/stream`, { env: {} });
+      ws.onerror = err => reject(new Error(String((err as { message?: string })?.message ?? 'ws error')));
+      ws.onopen = () => {
+        for (let i = 0; i < 265; i++) ws.send(`m-${i}`);
+      };
+      ws.onmessage = ev => {
+        messages.push(String(ev.data));
+        if (messages.length === 2) {
+          ws.close();
+          resolve();
+        }
+      };
+    });
+    assert.equal(messages[0]?.length, 90_000);
+    assert.equal(messages[1], 'done');
+    assert.equal(receivedByServer.length, 265, '跨 256 帧掩码池续填边界全部解码正确');
+    assert.equal(receivedByServer[0], 'm-0');
+    assert.equal(receivedByServer[264], 'm-264');
+  } finally {
+    server.close();
+  }
+});

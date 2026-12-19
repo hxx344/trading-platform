@@ -88,13 +88,15 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
   const buildStatus = (sessionId: string): SecurityStatusView => {
     const head = audit.head();
     const kr = keyRotation.view();
+    // 小规模审计表保持 30 秒全量复核周期；超大表随规模平滑放宽至最多 5 分钟，避免高频状态轮询长时间阻塞主线程。
+    const verifyTtlMs = Math.min(300_000, Math.max(30_000, Math.floor(head.totalEntries / 2_000) * 30_000));
     return {
       totp: totp.status(sessionId),
       stepUp: stepUp.status(sessionId),
       throttle: { ...throttle.summary(), persistent: true },
       audit: {
         ...head,
-        chain: audit.cachedChainStatus(30_000),
+        chain: audit.cachedChainStatus(verifyTtlMs),
       },
       keyRotation: kr.summary,
     };

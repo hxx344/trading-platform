@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createBybitConnector } from '../src/live/bybit.ts';
+import { isBybitWriteRefusal } from '../src/live/values.ts';
 import { VenueError, parseOrderReport, parseStrategyReport } from '../src/connector.ts';
 import { ContractError, parseAccountSnapshot, parseInstrument, parseQuote } from '../src/contracts.ts';
 import { createExecutor } from '../src/executor.ts';
@@ -421,4 +422,24 @@ test('Bybit 连接器（P1-8）：交叉盘口统一抛 VenueError(read-failed) 
     connector.quote('CLUSDT', { signal: signal() }),
     (error: unknown) => error instanceof VenueError && error.kind === 'read-failed' && !(error instanceof ContractError),
   );
+});
+
+test('Bybit 写请求收到 10002 时间戳错误但 result 含非空 orderId 时按结果未知拦截，禁止自动重发', async () => {
+  const { venue, connector } = setup();
+  await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+  venue.script('POST /v5/order/create', () => json({ retCode: 10002, retMsg: 'timestamp', result: { orderId: 'ord-1' }, retExtInfo: {}, time: NOW }));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
+  assert.equal(venue.count('POST /v5/order/create'), 1, '夹带订单证据的异常时间戳响应不得重发');
+  assert.equal(venue.count('GET /v5/market/time'), 0);
+});
+
+test('Bybit 写请求拒单核验：普通非零 retCode 夹带 result.orderId 判 uncertain，空对象不为明确拒单', async () => {
+  assert.equal(isBybitWriteRefusal({}), false, '缺少整数 retCode 的空对象不得判定为明确拒单');
+  assert.equal(isBybitWriteRefusal({ retCode: 110007, retMsg: 'Insufficient', result: {} }), true);
+  assert.equal(isBybitWriteRefusal({ retCode: 110007, retMsg: 'Insufficient', result: { orderId: 'ord-9' } }), false);
+
+  const { venue, connector } = setup();
+  await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+  venue.script('POST /v5/order/create', () => json({ retCode: 110007, retMsg: 'Insufficient', result: { orderId: 'ord-9' }, retExtInfo: {}, time: NOW }));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
 });

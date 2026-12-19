@@ -254,6 +254,14 @@ export function createMakerEngine(options: MakerEngineOptions) {
     }
   };
 
+  const enqueueMarkoutRetry = (tradeId: string, patch: { markout1sBps: number | null; markout3sBps: number | null; markout10sBps: number | null }) => {
+    pendingMarkoutPatches.delete(tradeId);
+    pendingMarkoutPatches.set(tradeId, patch);
+    while (pendingMarkoutPatches.size > RETRY_QUEUE_MAX) {
+      pendingMarkoutPatches.delete(pendingMarkoutPatches.keys().next().value!);
+    }
+  };
+
   let booting = true;
   const sim = createMakerPaperSimulator(
     {
@@ -282,7 +290,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       },
       onTradeMarkout: (tradeId, patch) => {
         dataEpoch++;
-        pendingMarkoutPatches.set(tradeId, patch);
+        enqueueMarkoutRetry(tradeId, patch);
       },
       onTradeClosed: trade => {
         dataEpoch++;

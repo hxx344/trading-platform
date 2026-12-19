@@ -60,6 +60,18 @@ async function markTxFinalizedReverted(eng: FlashLoopEngineHost,
 }
 
 /** P0-3：串行单飞收编所有并发触发（newHeads / maintenanceTick / recoverOnBoot）的链上对账。 */
+function parseTxContextRecord(raw: string | null | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function reconcilePendingTxs(eng: FlashLoopEngineHost, signal: AbortSignal): Promise<void> {
   const next = eng.reconcileQueue.then(
     () => eng.runReconcilePendingTxs(signal),
@@ -236,7 +248,13 @@ export async function runReconcilePendingTxs(eng: FlashLoopEngineHost, signal: A
         continue;
       }
 
-      const pendingReceipt = curTx.contextJson && (JSON.parse(curTx.contextJson) as { pendingReceipt?: { blockNumber: number; blockHash: string } }).pendingReceipt;
+      const parsedCtx = parseTxContextRecord(curTx.contextJson);
+      const rawPending = parsedCtx?.pendingReceipt;
+      const pendingReceipt = rawPending !== null && typeof rawPending === 'object'
+        && typeof (rawPending as { blockNumber?: unknown }).blockNumber === 'number'
+        && typeof (rawPending as { blockHash?: unknown }).blockHash === 'string'
+        ? (rawPending as { blockNumber: number; blockHash: string })
+        : undefined;
       // Receipt is null：P0-2 (L213) 绝不凭 'latest' nonce 提前判 replaced，统一经 checkApproveReceipt finalized 规范块验证
       const finalCheck = await checkApproveReceipt(rpc, sender, tx.txHash, tx.nonce, {
         submittedAt: tx.createdAt,
@@ -345,17 +363,12 @@ export async function runReconcilePendingTxs(eng: FlashLoopEngineHost, signal: A
       if (latestNonce === curTx.nonce) {
         if (curTx.submitMode === 'bundle') {
           // P0-2 + P1-5：私有 Bundle 须过截止块/多块窗口末块 + 2 且连续 2 轮**跨块推进且满足时间间隔**的空回执后方可标 dropped
-          let ctxBundleEndBlock: number | null = null;
-          if (curTx.contextJson) {
-            try {
-              const parsed = JSON.parse(curTx.contextJson) as { bundleEndBlock?: unknown };
-              if (typeof parsed.bundleEndBlock === 'number' && Number.isSafeInteger(parsed.bundleEndBlock) && parsed.bundleEndBlock > 0) {
-                ctxBundleEndBlock = parsed.bundleEndBlock;
-              }
-            } catch {
-              // ignore malformed contextJson
-            }
-          }
+          const bundleEndCandidate = parseTxContextRecord(curTx.contextJson)?.bundleEndBlock;
+          const ctxBundleEndBlock = typeof bundleEndCandidate === 'number'
+            && Number.isSafeInteger(bundleEndCandidate)
+            && bundleEndCandidate > 0
+            ? bundleEndCandidate
+            : null;
           const bundleExpireBlock = curTx.deadlineBlock ?? ctxBundleEndBlock ?? (curTx.targetBlock !== null ? curTx.targetBlock + 1 : null);
           if (bundleExpireBlock !== null && latestBlockNum > bundleExpireBlock + 2) {
             const nowMs = eng.now();

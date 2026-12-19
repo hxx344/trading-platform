@@ -7,8 +7,8 @@ import type { SwitchKey } from './service/module-switch.ts';
 export interface RunContext {
   /** True once shutdown has begun or the lease is gone. */
   stopped(): boolean;
-  /** A wait that shutdown cuts short. */
-  pause(ms: number): Promise<void>;
+  /** A wait that shutdown or an optional module stop signal cuts short. */
+  pause(ms: number, signal?: AbortSignal): Promise<void>;
   /** Why the executor is currently unready, or null once it is ready. */
   notReady(): string | null;
 }

@@ -30,7 +30,7 @@ import { abiEncode, addressOf, signTransaction } from '../src/mev/codec.ts';
 import { createFakeChain } from '../src/mev/fake-chain.ts';
 import { DEFAULT_SETTINGS } from '../src/mev/risk.ts';
 import { createRpc } from '../src/mev/rpc.ts';
-import { simulateBundleLocal } from '../src/mev/simulate.ts';
+import { gridSizes, refineSizes, simulateBundleLocal } from '../src/mev/simulate.ts';
 import { MEV_FILE, openMevStore } from '../src/mev/store.ts';
 import type { Cycle } from '../src/mev/cycles.ts';
 import type { Pool } from '../src/mev/pools.ts';
@@ -601,4 +601,15 @@ test('P1-4 MEV-Share 慢 Relay 回调落于已结清行之后不得覆写终态�
   assert.equal(after.status, 'success', '慢 Relay 超时回调绝不能将已结清行覆写回 unknown');
   assert.equal(after.block, chain.state.block + 1);
   assert.equal(store.openTxs().length, 0);
+});
+
+test('MEV 模拟定量网格与细化挡位：极小币价不抛 RangeError 且全部不超过 int256.max', () => {
+  const int256Max = (1n << 255n) - 1n;
+  const extreme = gridSizes(1e-320, 18, 1_000_000);
+  assert.deepEqual(extreme, [], '溢出为 Infinity 的网格挡位必须被安全忽略');
+  const refined = refineSizes(int256Max, int256Max * 2n);
+  assert.ok(refined.length > 0);
+  for (const s of refined) {
+    assert.ok(s > 0n && s <= int256Max, `细化挡位不得超过 int256.max：${s}`);
+  }
 });

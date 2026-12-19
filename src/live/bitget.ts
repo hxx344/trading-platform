@@ -11,7 +11,7 @@ import { bitgetDecimal, bitgetInstrument, bitgetSpecOf, bitgetSymbolOf, createBi
 import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetHeaders, bitgetQuery, type BitgetCredentials } from './bitget-signing.ts';
 import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase, verifiedEquityUnderlyingOf } from './native-symbols.ts';
 import { PreflightError } from './permissions.ts';
-import { ShapeError, checkedOrderId, describe, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, record } from './values.ts';
+import { ShapeError, checkedOrderId, createPageCursorGuard, describe, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, record } from './values.ts';
 
 /** Bitget 只受理 ACCESS-TIMESTAMP 在服务器时间 30 秒内的请求（官方签名说明；过期答 40008）。 */
 const TIMESTAMP_WINDOW_MS = 30_000;
@@ -221,6 +221,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
   async function fillsOf(key: BitgetKey, venueSymbol: string, orderId: string, side: 'buy' | 'sell', signal: AbortSignal): Promise<{ quantity: string; averagePrice: string | null }> {
     let size = 0n, value = 0n, cursor: string | undefined;
     const seen = new Set<string>();
+    const checkCursor = createPageCursorGuard('成交明细翻页不前进');
     for (let page = 0; page < MAX_FILL_PAGES; page++) {
       const data = record(await read(key, '/api/v2/mix/order/fills', { productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, orderId, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal), '成交明细');
       const rows = data.fillList === null || data.fillList === undefined ? [] : list(data.fillList, '成交明细', PAGE_SIZE);
@@ -236,7 +237,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       }
       if (rows.length < PAGE_SIZE) return { quantity: fromUnits(size), averagePrice: size === 0n ? null : fromUnits(value / size) };
       const next = identifier(data.endId, '分页游标');
-      if (next === cursor) throw new ShapeError('成交明细翻页不前进');
+      checkCursor(next);
       cursor = next;
     }
     throw new ShapeError(`成交明细超过 ${MAX_FILL_PAGES} 页，无法确认读全`);

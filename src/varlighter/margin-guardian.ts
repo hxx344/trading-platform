@@ -745,8 +745,7 @@ export function startMarginGuardianTimer(options: {
       timer = undefined;
       if (stopped || options.signal.aborted) return;
       try {
-        const tickSig = anySignal([options.signal]);
-        await options.onTick(tickSig);
+        await options.onTick(options.signal);
       } catch (error) {
         if (!stopped && !options.signal.aborted) options.onError?.(error);
       } finally {

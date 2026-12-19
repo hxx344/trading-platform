@@ -555,7 +555,11 @@ def cmd_snapshot_sqlite(args):
     fd_check, _ = open_regular_nofollow(src_path, expected_uids=expected_uids)
     os.close(fd_check)
 
-    if work_tmpdir and os.path.isdir(work_tmpdir) and not os.path.islink(work_tmpdir) and os.access(work_tmpdir, os.W_OK | os.X_OK):
+    if work_tmpdir:
+        if not (os.path.isdir(work_tmpdir) and not os.path.islink(work_tmpdir) and os.access(work_tmpdir, os.W_OK | os.X_OK)):
+            raise RuntimeError(
+                f"TP_BACKUP_WORK_TMPDIR 对降权服务账户不可写或不是普通目录（禁止静默回退 /tmp）：{work_tmpdir}"
+            )
         tmp_base = work_tmpdir
     else:
         tmp_base = tempfile.gettempdir()
@@ -1180,8 +1184,9 @@ pack_result=$(run_as_root_py pack-archive "$work_dir/stage" "$backup_id" "$archi
   rm -f -- "$archive_tmp" "$sha_tmp" 2>/dev/null || true
   fail '打包备份归档失败'
 }
-if ! mv -Tf -- "$archive_tmp" "$final_archive" || ! mv -Tf -- "$sha_tmp" "$final_sha" || ! sync "$BACKUP_DIR"; then
-  rm -f -- "$archive_tmp" "$sha_tmp" 2>/dev/null || true
+# 先落盘 .sha256 再落盘 .tar.gz，若中途失败一并清理目标文件，防止残留无校验孤儿 .tar.gz 挤占保留配额
+if ! mv -Tf -- "$sha_tmp" "$final_sha" || ! mv -Tf -- "$archive_tmp" "$final_archive" || ! sync "$BACKUP_DIR"; then
+  rm -f -- "$archive_tmp" "$sha_tmp" "$final_archive" "$final_sha" 2>/dev/null || true
   fail '原子落盘备份归档失败'
 fi
 archive_tmp=''

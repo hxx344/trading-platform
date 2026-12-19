@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createBinanceConnector } from '../src/live/binance.ts';
+import { createPageCursorGuard, isPlainCodeMsgRefusal } from '../src/live/values.ts';
 import { OrderOwnerConflict, VenueError, parseOrderReport } from '../src/connector.ts';
 import { ContractError, parseAccountSnapshot, parseInstrument, parseQuote } from '../src/contracts.ts';
 import { createExecutor } from '../src/executor.ts';
@@ -460,4 +461,30 @@ test('Binance 连接器（P1-8）：开启 allowMultiplierCrypto 时可正常读
   });
   const q = await connector.quote('1000PEPEUSDT', { signal: signal() });
   assert.deepEqual([q.symbol, q.bid, q.ask], ['1000PEPEUSDT', '0.0101', '0.0102']);
+});
+
+test('Binance 写请求收到 -1021 时间戳错误但响应夹带 orderId 时按结果未知拦截，禁止自动重发', async () => {
+  const { venue, connector } = setup();
+  await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+  venue.script('POST /fapi/v1/order', () => json({ code: -1021, msg: 'Timestamp outside recvWindow', orderId: 987654 }, 400));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
+  assert.equal(venue.count('POST /fapi/v1/order'), 1, '夹带订单证据的异常时间戳响应不得重发');
+  assert.equal(venue.count('GET /fapi/v1/time'), 0);
+});
+
+test('Binance 写请求拒单核验：普通业务码夹带 orderId 判 uncertain，空对象不为纯拒单，分页游标环检测生效', async () => {
+  assert.equal(isPlainCodeMsgRefusal({}), false, '缺少整数 code 的空对象不得判定为明确拒单');
+  assert.equal(isPlainCodeMsgRefusal({ code: -2010, msg: 'rejected' }), true);
+  assert.equal(isPlainCodeMsgRefusal({ code: -2010, msg: 'rejected', orderId: 123 }), false);
+
+  const guard = createPageCursorGuard();
+  guard('cursor-a', 1);
+  guard('cursor-b', 1);
+  assert.throws(() => guard('cursor-a', 1), /游标重复/, 'A->B->A 多步游标环必须被阻断');
+  assert.throws(() => guard('cursor-c', 0), /空页/, '空页仍有下一页必须被阻断');
+
+  const { venue, connector } = setup();
+  await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+  venue.script('POST /fapi/v1/order', () => json({ code: -2010, msg: 'Order rejected', orderId: 555 }, 400));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
 });

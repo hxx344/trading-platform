@@ -278,7 +278,11 @@ export function openMevStore(file: string, expectedChainId: bigint = ETH_CHAIN_I
   const transaction = <T>(work: () => T): T => {
     db.exec('BEGIN IMMEDIATE');
     try { const result = work(); db.exec('COMMIT'); return result; }
-    catch (error) { db.exec('ROLLBACK'); reverts = null; bumpToken(); bumpOpp(); bumpTx(); throw error; }
+    catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* SQLite may have auto-rolled back */ }
+      reverts = null; bumpToken(); bumpOpp(); bumpTx();
+      throw error;
+    }
   };
 
   const placeholders = OPEN_STATUSES.map(() => '?').join(', ');

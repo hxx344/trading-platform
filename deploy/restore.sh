@@ -1128,7 +1128,7 @@ market_uid=$(resolve_uid "$MARKET_USER")
 market_gid=$(resolve_gid "$MARKET_USER")
 
 # Runs restore_helper.py as the given service account without exposing root-private work_dir.
-# Pass stdin_mode=pipe when the caller pipes payload data on stdin (uses python -c),
+# Pass stdin_mode=pipe when the caller pipes payload data on stdin (passes helper_py via inherited fd 3),
 # or stdin_mode=file when stdin is unused (redirects helper_py onto fd 0).
 run_py_as_owner() {
   local owner_user=$1 owner_uid=$2 owner_gid=$3 stdin_mode=$4
@@ -1142,12 +1142,11 @@ run_py_as_owner() {
     return
   fi
   if [[ "$stdin_mode" == pipe ]]; then
-    local py_src
-    py_src=$(cat "$helper_py")
+    local fd_boot='import os; h = os.fdopen(3, encoding="utf-8"); src = h.read(); h.close(); exec(compile(src, "restore_helper.py", "exec"), {"__name__": "__main__"})'
     if command -v setpriv >/dev/null; then
-      (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B -c "$py_src" "$@")
+      (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B -c "$fd_boot" "$@") 3<"$helper_py"
     else
-      (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$owner_user" -- "$PYTHON_BIN" -I -B -c "$py_src" "$@")
+      (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$owner_user" -- "$PYTHON_BIN" -I -B -c "$fd_boot" "$@") 3<"$helper_py"
     fi
   else
     if command -v setpriv >/dev/null; then

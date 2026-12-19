@@ -17,7 +17,7 @@ async function pauseOrAbort(ctx: RunContext, ms: number, signal: AbortSignal): P
   let onAbort: (() => void) | null = null;
   try {
     await Promise.race([
-      ctx.pause(ms),
+      ctx.pause(ms, signal),
       new Promise<void>(resolve => {
         onAbort = () => resolve();
         signal.addEventListener('abort', onAbort, { once: true });

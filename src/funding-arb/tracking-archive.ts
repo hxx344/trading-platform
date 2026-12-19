@@ -270,7 +270,7 @@ export function createTracker(db: DatabaseSync, now: () => number, stopped: () =
       fn();
       db.exec('COMMIT');
     } catch (error) {
-      db.exec('ROLLBACK');
+      try { db.exec('ROLLBACK'); } catch { /* SQLite may have auto-rolled back */ }
       throw error;
     }
   }

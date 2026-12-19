@@ -3,6 +3,7 @@
 // - POST /api/replay/run enforces x-pa-executor: 1 (via src/http.ts) + concurrency limit to prevent CPU DoS
 // - Export enforces CSV formula neutralization and a hard 2 MiB payload cap
 import { ContractError, exactKeys } from '../contracts.ts';
+import { neutralizeCsvFormulaText } from '../core/log-ring.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleTextReply } from '../module-routes.ts';
 import type {
   ReplayDatasetsResponse,
@@ -14,7 +15,6 @@ import type {
 export const MAX_REPLAY_RUN_BODY_BYTES = 32 * 1024;
 export const MAX_REPLAY_EXPORT_BYTES = 2 * 1024 * 1024;
 const RUN_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
-const FORMULA_TRIGGER_RE = /^[\s]*[=+\-@\t\r]/;
 
 export interface ReplayHttpViews {
   datasets(): ReplayDatasetsResponse;
@@ -36,13 +36,10 @@ function requireSession(request: ModuleRequest): void {
 
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
 
-/** RFC-4180 CSV cell escaping with spreadsheet formula injection neutralization. */
+/** RFC-4180 CSV cell escaping with shared spreadsheet formula injection and newline neutralization. */
 export function csvCell(value: unknown): string {
   if (value === null || value === undefined) return '';
-  let text = String(value);
-  if (FORMULA_TRIGGER_RE.test(text)) {
-    text = `'${text}`;
-  }
+  const text = neutralizeCsvFormulaText(value);
   if (/[",\r\n]/.test(text)) {
     return `"${text.replaceAll('"', '""')}"`;
   }

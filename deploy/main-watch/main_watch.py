@@ -659,7 +659,22 @@ def save_state(path, state):
     temporary = path + '.tmp'
     with open(temporary, 'w', encoding='utf-8') as handle:
         json.dump(state, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(temporary, path)
+    if os.name == 'posix':
+        parent = os.path.dirname(os.path.abspath(path))
+        try:
+            dir_fd = os.open(parent, os.O_RDONLY)
+        except OSError:
+            dir_fd = None
+        if dir_fd is not None:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(dir_fd)
 
 
 def main(argv=None):

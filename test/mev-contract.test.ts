@@ -406,4 +406,12 @@ test('安全边界：恶意回调全拒绝、未登记 Curve/Balancer 池拒绝�
   assert.ok((await w.send(OWNER, w.executor, 'rescue(address)', ['address'], [w.weth])).ok);
   assert.equal(await w.balance(w.weth, OWNER), 5n * UNIT);
   assert.equal(await w.balance(w.weth, w.executor), 0n);
+
+  // amountIn 超过 int256.max 须在入口主动以 BadPath() 回滚，防止有符号强转翻转方向
+  const overflow = await w.execute(OPERATOR, [
+    [w.v3Pool, w.v3Factory, w.weth, w.usdt, ZERO_BYTES32],
+    [w.v2Pool, w.v2Factory, w.usdt, w.weth, ZERO_BYTES32],
+  ], { amountIn: 1n << 255n });
+  assert.equal(overflow.ok, false);
+  assert.equal(errorOf(overflow), selector('BadPath()'));
 });

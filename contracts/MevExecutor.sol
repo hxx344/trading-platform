@@ -413,6 +413,7 @@ contract MevExecutor {
     function _swap(Hop memory hop, uint256 amountIn, bool flash, bytes memory data) private returns (uint256 amountOut) {
         uint8 kind = _kindOf(hop);
         if (kind == KIND_V3) {
+            if (amountIn > uint256(type(int256).max)) revert BadPool();
             bool zeroForOne = hop.tokenIn < hop.tokenOut;
             _expected = hop.pool;
             (int256 amount0, int256 amount1) = IV3Pool(hop.pool).swap(
@@ -486,6 +487,7 @@ contract MevExecutor {
     }
 
     function _v4ExecSwap(Hop memory hop, uint256 amountIn) private returns (address cIn, address cOut, uint256 owed, uint256 outAmount) {
+        if (amountIn > uint256(type(int256).max)) revert BadPool();
         uint256 packed = uint256(hop.extra);
         uint24 fee = uint24(packed);
         int24 tickSpacing = int24(uint24(packed >> 24));

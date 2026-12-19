@@ -12,7 +12,7 @@ import {
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, bybitAccountProblem, bybitIpProblem, bybitPermissionProblem } from './permissions.ts';
-import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
+import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, createPageCursorGuard, describe, hedgeClose, identifier, isBybitWriteRefusal, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, sameLiveCredentials, validCredentials, type LiveCredentials } from './values.ts';
 
 export interface BybitConnectorOptions {
   nativeSpreads?: boolean;
@@ -104,14 +104,7 @@ function classify(reply: HttpReply): Failure | null {
   if (code === TIMESTAMP_CODE) return { kind: 'timestamp', message };
   return { kind: KNOWN_REJECTIONS.has(code) ? 'rejected' : 'unknown', message, code };
 }
-function isPriceRefusal(data: unknown, orderLinkId: unknown): boolean {
-  if (!isRecord(data) || !Object.keys(data).every(key => ['retCode', 'retMsg', 'time', 'retExtInfo', 'result'].includes(key))) return false;
-  if ((data.retMsg !== undefined && typeof data.retMsg !== 'string') || (data.time !== undefined && !Number.isSafeInteger(data.time))) return false;
-  if (data.retExtInfo != null && (!isRecord(data.retExtInfo) || Object.keys(data.retExtInfo).length)) return false;
-  // 拒单通常返回空 result。允许回显本次客户订单号，不能同时包含受理或成交证据。
-  return data.result == null || (isRecord(data.result) && Object.entries(data.result).every(([key, value]) =>
-    (key === 'orderId' && value === '') || (key === 'orderLinkId' && (value === '' || value === orderLinkId))));
-}
+// 写拒单空载荷校验已收敛至 src/live/values.ts (isBybitWriteRefusal)。
 const sideText = (side: 'buy' | 'sell'): string => side === 'buy' ? 'Buy' : 'Sell';
 const sideOf = (value: unknown): 'buy' | 'sell' => value === 'Buy' ? 'buy' : value === 'Sell' ? 'sell' : (() => { throw new ShapeError('方向无效'); })();
 function numeric<T extends number>(value: unknown, allowed: readonly T[], name: string): T {
@@ -173,15 +166,29 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
    */
   async function signed(binding: AccountBinding, method: 'GET' | 'POST', path: string, params: Record<string, unknown>, { signal, beforeSend }: { signal: AbortSignal; beforeSend?: () => void }): Promise<Record<string, unknown>> {
     const mutation = method === 'POST';
-    const credentials = credentialsOf(binding, mutation);
+    const credentials = { ...credentialsOf(binding, mutation) };
+    const checkSigner = () => {
+      const current = credentialsOf(binding, mutation);
+      if (!sameLiveCredentials(current, credentials)) {
+        throw new VenueError(mutation ? 'not-sent' : 'read-failed', 'Bybit 校时期间凭据已变更');
+      }
+    };
+    const guard = () => {
+      beforeSend?.();
+      checkSigner();
+    };
     const query = mutation ? '' : new URLSearchParams(params as Record<string, string>).toString(), body = mutation ? JSON.stringify(params) : undefined;
     for (let attempt = 0; ; attempt++) {
       let headers: Record<string, string>;
-      try { headers = { ...bybitAuthHeaders(credentials, { timestamp: String(now() + offset), recvWindow: RECV_WINDOW, payload: body ?? query }), ...(mutation ? { 'Content-Type': 'application/json' } : {}) }; }
+      try {
+        if (!mutation && attempt > 0) checkSigner();
+        headers = { ...bybitAuthHeaders(credentials, { timestamp: String(now() + offset), recvWindow: RECV_WINDOW, payload: body ?? query }), ...(mutation ? { 'Content-Type': 'application/json' } : {}) };
+      }
       catch (error) { // A resend follows a refusal of the first transmission, so that refusal is the answer.
+        if (error instanceof VenueError && !mutation) throw error;
         throw new VenueError(!mutation ? 'read-failed' : attempt > 0 ? 'rejected' : 'not-sent', `Bybit 请求签名失败：${describe(error)}`); }
       let reply: HttpReply;
-      try { reply = await exchange(fetchImpl, timeoutMs, { url: `${HOST}${path}${query ? `?${query}` : ''}`, method, headers, ...(body === undefined ? {} : { body }) }, { signal, ...(mutation ? { beforeSend: beforeSend ?? (() => undefined) } : {}) }); }
+      try { reply = await exchange(fetchImpl, timeoutMs, { url: `${HOST}${path}${query ? `?${query}` : ''}`, method, headers, ...(body === undefined ? {} : { body }) }, { signal, ...(mutation ? { beforeSend: guard } : {}) }); }
       catch (error) {
         // The first transmission was already refused; a retry stopped before sending leaves that refusal as the answer.
         if (attempt > 0 && error instanceof VenueError && error.kind === 'not-sent') throw new VenueError('rejected', `Bybit 时间戳被拒后未重发：${error.message}`);
@@ -193,14 +200,20 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
         catch (error) { throw new VenueError(mutation ? 'uncertain' : 'read-failed', `Bybit 应答无法使用：${describe(error)}`); }
       }
       if (failure.kind === 'timestamp' && attempt === 0) {
+        if (mutation && !isBybitWriteRefusal(reply.data, params.orderLinkId)) {
+          throw new VenueError('uncertain', 'Bybit 时间戳拒单回报与委托信息冲突');
+        }
         try { await syncClock(signal); } catch (error) { throw new VenueError(mutation ? 'rejected' : 'read-failed', `${failure.message}；时钟同步失败：${describe(error)}`); }
         continue;
       }
-      if (mutation && path === '/v5/order/create' && failure.kind === 'rejected' && failure.code === 110003) {
-        if (!isPriceRefusal(reply.data, params.orderLinkId)) throw new VenueError('uncertain', 'Bybit 价格拒单回报与委托信息冲突');
-        throw new VenueError('rejected', failure.message, { reasonCode: 'price_moved' });
+      if (mutation && (failure.kind === 'rejected' || failure.kind === 'timestamp')) {
+        if (!isBybitWriteRefusal(reply.data, params.orderLinkId)) {
+          throw new VenueError('uncertain', 'Bybit 拒单回报与委托信息冲突');
+        }
+        const priceMoved = path === '/v5/order/create' && failure.kind === 'rejected' && failure.code === 110003;
+        throw new VenueError('rejected', failure.message, priceMoved ? { reasonCode: 'price_moved' } : undefined);
       }
-      throw new VenueError(mutation ? (failure.kind === 'unknown' ? 'uncertain' : 'rejected') : 'read-failed', failure.message);
+      throw new VenueError(mutation ? 'uncertain' : 'read-failed', failure.message);
     }
   }
 
@@ -209,7 +222,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
    * absent cursor ends the listing only on a short page (the order-list outer keys are not verified on a real account).
    */
   async function pages(binding: AccountBinding, path: string, params: Record<string, string>, cursorField: string, signal: AbortSignal, category?: string): Promise<unknown[]> {
-    const rows: unknown[] = [], seen = new Set<string>();
+    const rows: unknown[] = [], checkCursor = createPageCursorGuard('分页游标重复或空页仍有下一页', '分页游标重复或空页仍有下一页');
     let cursor = '';
     for (let page = 0; page < MAX_PAGES; page++) {
       const result = await signed(binding, 'GET', path, { ...params, ...(cursor ? { cursor } : {}) }, { signal });
@@ -220,8 +233,8 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       const next = result[cursorField];
       if (typeof next !== 'string' || next.length > 2000 || /[\r\n\0]/.test(next)) throw new ShapeError('分页游标无效');
       if (!next) return rows;
-      if (items.length === 0 || seen.has(next)) throw new ShapeError('分页游标重复或空页仍有下一页');
-      seen.add(next); cursor = next;
+      checkCursor(next, items.length);
+      cursor = next;
     }
     throw new ShapeError(`列表超过 ${MAX_PAGES} 页`);
   }

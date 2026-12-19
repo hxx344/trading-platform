@@ -6,6 +6,13 @@ import type { AssetDb } from './db.ts';
 import { historyGeneration } from './history-cache.ts';
 import { revisionOf, type Unseal } from './positions-service.ts';
 import { PositionsPermissionError } from './positions-values.ts';
+import {
+  MAX_DEPOSIT_CACHE_SLOTS,
+  MAX_DEPOSIT_JOB_WAITERS,
+  createDepositRateWindow,
+  detachSharedWork,
+  ensureBoundedDepositSlot,
+} from './deposit-proof-guard.ts';
 import { untilAborted } from '../until-aborted.ts';
 
 export type WalletConnection = { database: AssetDb; importedAt: string; encrypted: string; keyFile: string };
@@ -35,7 +42,7 @@ interface WalletReader<C> {
 export function createWalletDepositSource<C>(reader: WalletReader<C>, connection: () => WalletConnection | null, unseal: Unseal, fetcher: typeof fetch, now: () => number) {
   const invalid = reader.invalid;
   let scope: Scope | undefined, closed = false, changedAt = 0, retryAt = 0, permissionRetryAt = 0, running = 0;
-  const starts: number[] = [];
+  const allowRate = createDepositRateWindow(6, 1000);
   function recordThrottle(error: unknown) {
     const delay = reader.throttleDelay(error);
     if (delay > 0) retryAt = Math.max(retryAt, now() + delay);
@@ -86,9 +93,8 @@ export function createWalletDepositSource<C>(reader: WalletReader<C>, connection
     if (value) return value;
     if (!slot.job || slot.job.stop.signal.aborted) {
       const started = now();
-      while (starts.length && started - starts[0] >= 1000) starts.shift();
-      if (running >= 3 || starts.length >= 6 || started < Math.max(retryAt, permissionRetryAt, slot.retryAt ?? 0)) throw invalid();
-      starts.push(started); running++;
+      if (running >= 3 || started < Math.max(retryAt, permissionRetryAt, slot.retryAt ?? 0) || !allowRate(started)) throw invalid();
+      running++;
       const stop = new AbortController(), signal = anySignal([stop.signal, saved.stop.signal, saved.permission.signal], 8_000);
       const check = () => {
         signal.throwIfAborted();
@@ -111,10 +117,10 @@ export function createWalletDepositSource<C>(reader: WalletReader<C>, connection
           throw invalid();
         }
       };
-      slot.job = { stop, waiters: 0, work: untilAborted(run(), signal).finally(() => { running--; }) };
+      slot.job = { stop, waiters: 0, work: detachSharedWork(untilAborted(run(), signal).finally(() => { running--; })) };
     }
     const job = slot.job;
-    if (job.waiters >= 16) throw invalid();
+    if (job.waiters >= MAX_DEPOSIT_JOB_WAITERS) throw invalid();
     job.waiters++;
     try { return await untilAborted(job.work, caller); }
     finally {
@@ -136,8 +142,7 @@ export function createWalletDepositSource<C>(reader: WalletReader<C>, connection
         });
         const key = symbol + ':' + chain, row = directory.rows.get(key);
         if (!row || row.contract !== contract.toLowerCase() || observe() !== saved || fresh(saved.directory) !== directory) throw invalid();
-        let slot = saved.deposits.get(key);
-        if (!slot) saved.deposits.set(key, slot = {});
+        const slot = ensureBoundedDepositSlot(saved.deposits, key, () => ({}), value => !value.job, invalid, MAX_DEPOSIT_CACHE_SLOTS);
         const result = await load(saved, slot, signal, async ctx => {
           const answer = await reader.address(ctx, row);
           if (fresh(saved.directory) !== directory) throw invalid();

@@ -2169,3 +2169,150 @@ test('P0-6: KORU/EWY 实盘加多严格接入 L205 配额仲裁（预览校验�
   assert.equal(execReduce.job.status, 'completed');
   assert.equal(quotaCalls.length, 0);
 });
+
+test('#48 P1-5 & P0-1: 无关模块 L205 故障豁免跌市减多与恢复路径（阻断涨市加多），且调仓查无收敛严格按 <= step/2', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-reb-p15-'));
+  let clock = Date.UTC(2026, 6, 15, 19, 45, 0); // 美东 15:45 交易日收盘窗内
+  const store = openExDivStore(dir, () => clock);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  let koruIdx = 5.0;
+  let ewyIdx = 100.0;
+  let remoteKoru = 1000;
+  let remoteEwy = 200; // current = 20,000；koruIdx=5 -> target = 15,000（跌市减多）
+  const externalActions: (string | undefined)[] = [];
+  let placeMode: 'fill' | 'timeout' = 'fill';
+
+  const makeQ = (sym: string, px: number): ExDivLegQuote => ({
+    venue: 'binance', symbol: sym, bid: px - 0.05, ask: px + 0.05, mid: px, markPrice: px, indexPrice: px,
+    fundingRate: 0, fundingIntervalHours: 8, nextFundingTimeMs: null, volume24hUsd: 80_000_000, openInterestUsd: 20_000_000,
+    bids: [{ price: px - 0.05, size: 10_000 }], asks: [{ price: px + 0.05, size: 10_000 }],
+    stepSize: '0.01', tickSize: '0.01', minQty: '0.01', minNotional: 5, szDecimals: null, hlAssetId: null,
+    receivedAt: clock,
+  });
+  const feed: ExDivMarketFeed = {
+    async refreshEvents() { return new Map(); },
+    async fetchEventQuote(event) {
+      return { eventId: event.id, leg1: makeQ('KORUUSDT', koruIdx), leg2: makeQ('EWYUSDT', ewyIdx), fetchedAt: clock, stale: false, error: null };
+    },
+    async fetchBinanceQuote(symbol) {
+      return symbol === 'KORUUSDT' ? makeQ('KORUUSDT', koruIdx) : makeQ('EWYUSDT', ewyIdx);
+    },
+    getCachedQuote: () => ({ eventId: KORU_EVENT_ID, leg1: makeQ('KORUUSDT', koruIdx), leg2: makeQ('EWYUSDT', ewyIdx), fetchedAt: clock, stale: false, error: null }),
+    getCachedBinanceQuote: sym => (sym === 'KORUUSDT' ? makeQ('KORUUSDT', koruIdx) : makeQ('EWYUSDT', ewyIdx)),
+    async resolveHlXyzAsset() { return { assetId: 110_001, szDecimals: 2 }; },
+    async resolveBinanceRule() { return { stepSize: '0.01', tickSize: '0.01', minQty: '0.01', minNotional: 5 }; },
+  };
+  const accounts = createExDivAccounts({
+    dataDir: dir, hlClient: makeFakeHlClient(), now: () => clock,
+    oilBinanceBinding: OIL_BINDING, oilBinanceCredentials: { apiKey: 'k-p15', apiSecret: 's-p15' },
+  });
+  const binance: ExDivBinanceAdapter = {
+    async placeIoc(p) {
+      if (placeMode === 'timeout') {
+        return { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'timeout' };
+      }
+      const q = Number(p.quantity);
+      remoteEwy = p.side === 'long' ? remoteEwy + q : remoteEwy - q;
+      return { status: 'filled', filledQty: p.quantity, avgPrice: String(ewyIdx), remoteOrderId: `ord-${Date.now()}`, error: null };
+    },
+    async queryOrder() {
+      return { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, notFound: true, error: '-2013' };
+    },
+    async readAccountSnapshot() {
+      return {
+        venue: 'binance', accountId: OIL_BINDING.accountId,
+        positionModes: { KORUUSDT: 'one-way', EWYUSDT: 'one-way' },
+        positions: [
+          { symbol: 'KORUUSDT', side: 'short', quantity: String(remoteKoru) },
+          { symbol: 'EWYUSDT', side: 'long', quantity: String(remoteEwy) },
+        ],
+        openOrders: [], receivedAt: clock,
+      };
+    },
+    async readAccountBalance() {
+      return {
+        venue: 'binance', accountId: OIL_BINDING.accountId, currency: 'USDT',
+        equity: '50000', available: '25000', walletBalance: '50000', unrealizedPnl: '0',
+        initialMargin: '2000', maintMargin: '200', usdt: null, receivedAt: clock,
+      };
+    },
+  };
+
+  // 模拟 L205 无关模块存储故障：仅拦截 action === 'open'，对 action === 'close' 豁免返回 []
+  const engine = createExDivEngine({
+    store, feed, accounts, hlClient: makeFakeHlClient(), binanceAdapter: binance, now: () => clock,
+    externalOilConflicts: (_syms, action) => {
+      externalActions.push(action);
+      return action === 'close' ? [] : ['unrelated module store degraded'];
+    },
+  });
+  engine.saveSettings({ expectedRevision: 1, settings: { mode: 'live', binanceSource: 'oil', maxSingleNotionalUsd: 50_000 } }, 'p15-set', 's1');
+  engine.saveKoruRebalanceConfig({
+    expectedRevision: 0,
+    config: { enabled: true, maxOrderNotionalUsd: 10_000, maxEwyNotionalUsd: 500_000, positionMismatchTolerancePct: 2 },
+  }, 'p15-cfg', 's1');
+
+  const posId = 'exp-koru-p15';
+  store.upsertPosition({
+    id: posId, eventId: KORU_EVENT_ID, eventName: 'KORU/EWY', path: 'A', mode: 'live', status: 'open',
+    leg1Venue: 'binance', leg1Symbol: 'KORUUSDT', leg1Side: 'short', leg1Qty: '1000', leg1EntryPrice: 5, leg1ClosePrice: null,
+    leg2Venue: 'binance', leg2Symbol: 'EWYUSDT', leg2Side: 'long', leg2Qty: '200', leg2EntryPrice: 100, leg2ClosePrice: null,
+    notionalLeg1Usd: 5000, initialLeg2NotionalUsd: 20_000, mergedSlices: 1, estimatedPnlUsd: 0, realizedPnlUsd: null,
+    attentionReason: null, openedAt: clock - 86_400_000, closedAt: null, updatedAt: clock - 3_600_000,
+  });
+  const bnKeyHash = createHash('sha256')
+    .update(JSON.stringify(['oil', OIL_BINDING.accountId, OIL_BINDING.accountMode, OIL_BINDING.environment, 'k-p15']))
+    .digest('hex').slice(0, 32);
+  store.saveAccountKey('binance', bnKeyHash);
+
+  // 1. 跌市减多（reduceOnly: true）在无关模块故障时必须放行（preview + execute）
+  const prvReduce = await engine.previewRebalance({ positionId: posId }, signal);
+  assert.equal(prvReduce.reduceOnly, true);
+  assert.ok(externalActions.every(a => a === 'close'));
+  const execReduce = await engine.executeRebalance({ requestId: 'p15-red', previewId: prvReduce.previewId }, 'p15-red', 's1', signal) as { job: ExDivJob; position: ExDivPosition };
+  assert.equal(execReduce.job.status, 'completed');
+  assert.equal(execReduce.position.leg2Qty, '150');
+  assert.equal(remoteEwy, 150);
+
+  // 2. 涨市加多（reduceOnly: false）在无关模块故障时必须按 open 口径被阻断
+  koruIdx = 8.0; // target = 24,000 > current 15,000（涨市加多）
+  await assert.rejects(
+    engine.previewRebalance({ positionId: posId }, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && (err.code === 'external_conflict' || err.code === 'l205_conflict'),
+  );
+  const autoAddBlocked = await engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(autoAddBlocked.outcome, 'blocked_l205');
+
+  // 3. 自动跌市减多同样豁免无关模块故障并放行
+  koruIdx = 4.0; // target = 12,000 < current 15,000
+  clock += 65_000; // 避开 lastBlockedCheck 60s 节流
+  const autoReduce = await engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(autoReduce.outcome, 'completed');
+  assert.equal(autoReduce.position?.leg2Qty, '120');
+
+  // 4. 异常恢复路径（syncPositionFromRemote 与无任务 reconcilePosition）同样传 action='close' 豁免无关模块故障
+  const curPos = store.getPosition(posId)!;
+  store.upsertPosition({ ...curPos, status: 'attention', attentionReason: 'mismatch', updatedAt: clock });
+  const synced = await engine.syncPositionFromRemote(posId, 'p15-sync', 's1', signal);
+  assert.equal(synced.status, 'open');
+
+  // 5. P0-1 调仓查无收敛：大仓（1000 EWY）小额调仓（10 EWY = 1% < 2% tolPct）实际已成交 -> strictHalfStep 拒绝误收敛
+  const bigPos = store.getPosition(posId)!;
+  store.upsertPosition({ ...bigPos, leg1Qty: '1000', leg2Qty: '1000', status: 'open', revision: (bigPos.revision ?? 0) + 1, updatedAt: clock });
+  remoteKoru = 1000;
+  remoteEwy = 1000;
+  koruIdx = 33.0; // target = 99,000 < current 100,000 -> 减多 10 股（占 1000 股的 1%，小于 2% positionMismatchTolerancePct）
+  const prvSmall = await engine.previewRebalance({ positionId: posId }, signal);
+  assert.equal(prvSmall.plannedQty, '10');
+  placeMode = 'timeout';
+  const attnReb = await engine.executeRebalance({ requestId: 'p01-reb', previewId: prvSmall.previewId }, 'p01-reb', 's1', signal) as { position: ExDivPosition; job: ExDivJob };
+  assert.equal(attnReb.position.status, 'attention');
+  remoteEwy = 990; // 交易所实际已减多成交 10 股
+  clock += 30_000;
+  await engine.reconcilePosition(posId, 'p01-reb-rec-2', 's1', signal);
+  clock += 100_000;
+  const rebRec3 = await engine.reconcilePosition(posId, 'p01-reb-rec-3', 's1', signal);
+  assert.equal(rebRec3.status, 'attention', '调仓查无收敛禁止使用 2% 百分比容差抹除 1% 真成交');
+  assert.equal(store.getJob(attnReb.job.id)?.legs[0]?.status, 'uncertain');
+});

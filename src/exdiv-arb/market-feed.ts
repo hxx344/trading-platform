@@ -11,6 +11,8 @@ const BN_FAPI = 'https://fapi.binance.com';
 const HL_INFO = 'https://api.hyperliquid.xyz/info';
 const REQUEST_TIMEOUT_MS = 8_000;
 const CATALOG_TTL_MS = 10 * 60_000;
+/** 缓存盘口时间允许相对当前墙钟的最大超前容差；超过此值视为墙钟回拨或未来跳变（P2-9）。 */
+const FUTURE_CLOCK_TOLERANCE_MS = 5_000;
 
 interface BnRule {
   stepSize: string;
@@ -120,7 +122,8 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
   }
 
   async function loadBinanceCatalog(signal: AbortSignal): Promise<{ rules: Map<string, BnRule>; fundingIntervals: Map<string, number> }> {
-    if (bnCatalog && now() - bnCatalog.fetchedAt < CATALOG_TTL_MS) {
+    const catalogAge = bnCatalog ? now() - bnCatalog.fetchedAt : Infinity;
+    if (bnCatalog && catalogAge >= 0 && catalogAge < CATALOG_TTL_MS) {
       if (bnCatalog.fundingInfoStale) {
         try {
           const fundingRaw = await fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/fundingInfo`, { method: 'GET' }, signal, timeoutMs);
@@ -155,7 +158,9 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       const stepSize = typeof lot?.stepSize === 'string' && lot.stepSize.trim() ? lot.stepSize.trim() : null;
       const tickSize = typeof price?.tickSize === 'string' && price.tickSize.trim() ? price.tickSize.trim() : null;
       if (!stepSize || !tickSize) continue;
-      const minQty = typeof lot?.minQty === 'string' && lot.minQty.trim() ? lot.minQty.trim() : stepSize;
+      const minQtyRaw = typeof lot?.minQty === 'string' && lot.minQty.trim() ? lot.minQty.trim() : null;
+      const minQtyNum = minQtyRaw !== null ? Number(minQtyRaw) : NaN;
+      const minQty = minQtyRaw !== null && Number.isFinite(minQtyNum) && minQtyNum > 0 ? minQtyRaw : stepSize;
       const minNotional = asNumber(notional?.notional) ?? 5;
       rules.set(symbol, { stepSize, tickSize, minQty, minNotional });
     }
@@ -171,7 +176,8 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
 
   async function loadHlXyzMeta(signal: AbortSignal): Promise<HlXyzMeta> {
     let dexIndex: number;
-    if (hlDexIndexCache && now() - hlDexIndexCache.fetchedAt < CATALOG_TTL_MS) {
+    const dexAge = hlDexIndexCache ? now() - hlDexIndexCache.fetchedAt : Infinity;
+    if (hlDexIndexCache && dexAge >= 0 && dexAge < CATALOG_TTL_MS) {
       dexIndex = hlDexIndexCache.dexIndex;
     } else {
       const dexs = await fetchJson(
@@ -298,7 +304,10 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       indexSourceTimeMs,
     };
     const prevCached = bnSymbolCache.get(symbol);
-    if (!prevCached || effectiveLegQuoteAt(quote) >= effectiveLegQuoteAt(prevCached)) {
+    const curNow = now();
+    const prevEffective = prevCached ? effectiveLegQuoteAt(prevCached) : -Infinity;
+    const prevInFuture = prevCached !== undefined && prevEffective > curNow + FUTURE_CLOCK_TOLERANCE_MS;
+    if (!prevCached || prevInFuture || effectiveLegQuoteAt(quote) >= prevEffective) {
       bnSymbolCache.set(symbol, quote);
     }
     return quote;
@@ -447,7 +456,8 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
         if (!prev) {
           quoteCache.set(evt.id, item);
         } else if (err === null && leg1 && leg2) {
-          if (!prev.leg1 || !prev.leg2 || prev.error !== null || fetchedAt >= prev.fetchedAt) {
+          const prevInFuture = prev.fetchedAt > now() + FUTURE_CLOCK_TOLERANCE_MS;
+          if (!prev.leg1 || !prev.leg2 || prev.error !== null || prevInFuture || fetchedAt >= prev.fetchedAt) {
             quoteCache.set(evt.id, item);
           }
         } else if (prev.leg1 && prev.leg2) {
@@ -488,8 +498,20 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       const cat = await loadBinanceCatalog(signal);
       return await fetchBinanceLegQuote(symbol, cat, signal);
     },
-    getCachedQuote: eventId => quoteCache.get(eventId) ?? null,
-    getCachedBinanceQuote: symbol => bnSymbolCache.get(symbol) ?? null,
+    getCachedQuote(eventId) {
+      const cached = quoteCache.get(eventId);
+      if (!cached) return null;
+      const limit = now() + FUTURE_CLOCK_TOLERANCE_MS;
+      const future = cached.fetchedAt > limit
+        || (cached.leg1 !== null && effectiveLegQuoteAt(cached.leg1) > limit)
+        || (cached.leg2 !== null && effectiveLegQuoteAt(cached.leg2) > limit);
+      return future && !cached.stale ? { ...cached, stale: true } : cached;
+    },
+    getCachedBinanceQuote(symbol) {
+      const cached = bnSymbolCache.get(symbol);
+      if (!cached) return null;
+      return effectiveLegQuoteAt(cached) > now() + FUTURE_CLOCK_TOLERANCE_MS ? null : cached;
+    },
     async resolveHlXyzAsset(coin, signal) {
       const meta = await loadHlXyzMeta(signal);
       const found = meta.byCoin.get(coin);

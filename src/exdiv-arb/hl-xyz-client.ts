@@ -14,6 +14,9 @@ const HL_INFO_URL = 'https://api.hyperliquid.xyz/info';
 const HL_EXCHANGE_URL = 'https://api.hyperliquid.xyz/exchange';
 const REQUEST_TIMEOUT_MS = 10_000;
 const EXPIRES_AFTER_MS = 30_000;
+const HL_INFO_429_MAX_RETRIES = 2;
+const HL_INFO_429_BASE_BACKOFF_MS = 150;
+const HL_INFO_429_MAX_BACKOFF_MS = 1_500;
 
 export interface HlXyzCredentials {
   address: string;
@@ -153,12 +156,31 @@ export interface HlXyzClientOptions {
   fetchImpl?: FetchLike;
   now?: () => number;
   timeoutMs?: number;
+  /** 可注入退避等待（单测用），默认使用定时器。 */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+}
+
+function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient {
   const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = options.now ?? Date.now;
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const sleep = options.sleep ?? defaultSleep;
 
   // 单调递增 nonce，防止同毫秒双发碰撞
   let lastNonce = 0;
@@ -168,30 +190,55 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
     return lastNonce;
   };
 
-  async function postJson(url: string, body: unknown, parentSignal: AbortSignal): Promise<{ status: number; data: unknown }> {
+  async function postJson(url: string, body: unknown, parentSignal: AbortSignal): Promise<{ status: number; data: unknown; retryAfterMs: number | null }> {
     const combined = anySignal([parentSignal], timeoutMs);
-    try {
-      const response = await fetchImpl(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: combined,
-      });
-      const text = await response.text();
-      let data: unknown = null;
-      try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text.slice(0, 200) }; }
-      return { status: response.status, data };
-    } finally {
-      // anySignal 带 timeoutMs 时由内部 timer 自行释放，无需手动 cleanup
+    const response = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: combined,
+    });
+    const retryAfterHeader = response.headers?.get?.('retry-after');
+    let retryAfterMs: number | null = null;
+    if (retryAfterHeader) {
+      const secs = Number(retryAfterHeader.trim());
+      if (Number.isFinite(secs) && secs >= 0) {
+        retryAfterMs = Math.min(HL_INFO_429_MAX_BACKOFF_MS, Math.round(secs * 1_000));
+      }
     }
+    const text = await response.text();
+    const isOk = response.status >= 200 && response.status < 300;
+    let data: unknown;
+    try {
+      if (!text.trim()) {
+        throw new Error('空响应体');
+      }
+      data = JSON.parse(text);
+    } catch (parseErr) {
+      if (isOk) {
+        // P0-2: 2xx 响应体非有效 JSON 立即抛错，绝不返回 status=200 { raw } 导致上游误判空仓
+        throw new Error(`Hyperliquid 响应体非有效 JSON（HTTP ${response.status}）：${sanitizeErrorText(parseErr)}`);
+      }
+      // 非 2xx（如 429 网关纯文本限流 / 502 HTML）保留 HTTP 状态码供 info() 429 退避或写路径转 uncertain
+      data = { raw: text.slice(0, 200) };
+    }
+    return { status: response.status, data, retryAfterMs };
   }
 
   async function info(body: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
-    const { status, data } = await postJson(HL_INFO_URL, body, signal);
-    if (status < 200 || status >= 300) {
+    // P2-7: 只读 /info 遭遇 HTTP 429 限流执行有界指数退避 + 随机抖动（写接口绝不自动重试）
+    for (let attempt = 0; ; attempt++) {
+      const { status, data, retryAfterMs } = await postJson(HL_INFO_URL, body, signal);
+      if (status >= 200 && status < 300) return data;
+      if (status === 429 && attempt < HL_INFO_429_MAX_RETRIES && !signal.aborted) {
+        const expDelay = Math.min(HL_INFO_429_MAX_BACKOFF_MS, HL_INFO_429_BASE_BACKOFF_MS * (2 ** attempt));
+        const jitter = Math.floor(Math.random() * Math.max(25, Math.floor(expDelay * 0.35)));
+        const waitMs = Math.min(HL_INFO_429_MAX_BACKOFF_MS, Math.max(retryAfterMs ?? 0, expDelay + jitter));
+        await sleep(waitMs, signal);
+        continue;
+      }
       throw new Error(`Hyperliquid info HTTP ${status}`);
     }
-    return data;
   }
 
   async function placeIocOrder(params: HlOrderSubmitParams): Promise<HlOrderResult> {
@@ -409,8 +456,17 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         let unknownFillQty = 0n;
         let unknownFillNotional = 0;
         let unknownOidStr: string | null = null;
+        let hasUnattributedCoinFill = false;
         for (const item of fillsRaw) {
-          if (!sameClientId(item.cloid, params.cloid)) continue;
+          const itemCloid = typeof item.cloid === 'string' && item.cloid.trim() ? item.cloid.trim() : null;
+          if (!itemCloid) {
+            // P0-2: 同标的且时间窗内存在无 cloid 成交，无法排除归属本单，一律禁止判查无
+            if (item.coin === params.coin) {
+              hasUnattributedCoinFill = true;
+            }
+            continue;
+          }
+          if (!sameClientId(itemCloid, params.cloid)) continue;
           const itemOid = orderId(item.oid);
           if (item.coin !== params.coin || (item.oid != null && !itemOid) || (unknownOidStr && itemOid && unknownOidStr !== itemOid)) {
             return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: unknownOidStr, error: 'Hyperliquid 成交编号或合约与原单不符' };
@@ -435,13 +491,67 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
             error: 'Hyperliquid orderStatus 暂查无此单，但成交历史已检出该 cloid 成交，请核对持仓',
           };
         }
+        if (hasUnattributedCoinFill) {
+          return {
+            outcome: 'uncertain',
+            filledQty: '0',
+            avgPrice: null,
+            remoteOrderId: null,
+            error: `Hyperliquid 成交历史中存在 ${params.coin} 无 cloid 成交，无法排除归属本单，请人工核对`,
+          };
+        }
+        let openOrdersClean = false;
+        if (statusObj?.status === 'unknownOid' && fillsComplete) {
+          // P0-2: unknownOid 时同步核查 frontendOpenOrders，活动挂单中若存在原 cloid 或同标的未结挂单均禁止判查无
+          const openOrdersRaw = await info({ type: 'frontendOpenOrders', user, dex: 'xyz' }, params.signal);
+          if (!Array.isArray(openOrdersRaw)) {
+            return {
+              outcome: 'uncertain',
+              filledQty: '0',
+              avgPrice: null,
+              remoteOrderId: null,
+              error: 'Hyperliquid 活动挂单列表返回格式异常，暂无法确认查无此单',
+            };
+          }
+          for (const rawOrd of openOrdersRaw) {
+            const ord = rawOrd && typeof rawOrd === 'object' ? rawOrd as Record<string, unknown> : null;
+            if (!ord) {
+              return {
+                outcome: 'uncertain',
+                filledQty: '0',
+                avgPrice: null,
+                remoteOrderId: null,
+                error: 'Hyperliquid 活动挂单记录损坏，暂无法确认查无此单',
+              };
+            }
+            if (sameClientId(ord.cloid, params.cloid)) {
+              return {
+                outcome: 'uncertain',
+                filledQty: '0',
+                avgPrice: null,
+                remoteOrderId: orderId(ord.oid),
+                error: 'Hyperliquid 活动挂单中仍存在该 cloid 委托，请先撤单或核对',
+              };
+            }
+            if (ord.coin === params.coin) {
+              return {
+                outcome: 'uncertain',
+                filledQty: '0',
+                avgPrice: null,
+                remoteOrderId: null,
+                error: `Hyperliquid 活动挂单中存在同标的 ${params.coin} 未结挂单，无法确认查无此单`,
+              };
+            }
+          }
+          openOrdersClean = true;
+        }
         const error = statusObj?.status === 'unknownOid' ? 'Hyperliquid 暂查无该 cloid，请结合账户实际持仓核对' : '查单结果未明';
         return {
           outcome: 'uncertain',
           filledQty: '0',
           avgPrice: null,
           remoteOrderId: null,
-          ...(statusObj?.status === 'unknownOid' && fillsComplete ? { notFound: true } : {}),
+          ...(statusObj?.status === 'unknownOid' && fillsComplete && openOrdersClean ? { notFound: true } : {}),
           error,
         };
       }
@@ -551,25 +661,43 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
   }
 
   async function readClearinghouse(address: string, signal: AbortSignal): Promise<HlXyzClearinghouseSummary> {
-    const raw = await info({ type: 'clearinghouseState', user: address, dex: 'xyz' }, signal) as {
+    const raw = await info({ type: 'clearinghouseState', user: address, dex: 'xyz' }, signal);
+    // P0-2: 强校验 clearinghouseState 响应结构与 assetPositions 数组，杜绝损坏/畸形响应被静默当作空仓
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('Hyperliquid clearinghouseState 返回格式异常');
+    }
+    const obj = raw as {
       marginSummary?: { accountValue?: unknown };
       withdrawable?: unknown;
-      assetPositions?: { position?: { coin?: unknown; szi?: unknown; entryPx?: unknown; unrealizedPnl?: unknown } }[];
+      assetPositions?: unknown;
     };
-    const accountValueUsd = Number(raw?.marginSummary?.accountValue ?? 0);
-    const withdrawableUsd = Number(raw?.withdrawable ?? 0);
+    if (!Array.isArray(obj.assetPositions)) {
+      throw new Error('Hyperliquid clearinghouseState 缺少 assetPositions 数组');
+    }
+    const accountValueUsd = Number(obj.marginSummary?.accountValue ?? 0);
+    const withdrawableUsd = Number(obj.withdrawable ?? 0);
     const positions: HlXyzPositionSummary[] = [];
-    for (const item of raw?.assetPositions ?? []) {
-      const pos = item?.position;
-      const coin = typeof pos?.coin === 'string' ? pos.coin : '';
-      const szi = Number(pos?.szi ?? 0);
-      if (!coin || !Number.isFinite(szi) || szi === 0) continue;
+    for (const item of obj.assetPositions) {
+      if (!item || typeof item !== 'object') {
+        throw new Error('Hyperliquid clearinghouseState 持仓条目结构无效');
+      }
+      const pos = (item as { position?: unknown }).position;
+      if (!pos || typeof pos !== 'object') {
+        throw new Error('Hyperliquid clearinghouseState 持仓缺少 position 字段');
+      }
+      const p = pos as { coin?: unknown; szi?: unknown; entryPx?: unknown; unrealizedPnl?: unknown };
+      const coin = typeof p.coin === 'string' ? p.coin : '';
+      const szi = Number(p.szi);
+      if (!coin || !Number.isFinite(szi)) {
+        throw new Error('Hyperliquid clearinghouseState 持仓合约或数量无效');
+      }
+      if (szi === 0) continue;
       positions.push({
         coin,
         side: szi > 0 ? 'long' : 'short',
         size: stripTrailingZeros(Math.abs(szi).toFixed(8)),
-        entryPrice: Number.isFinite(Number(pos?.entryPx)) ? Number(pos?.entryPx) : null,
-        unrealizedPnl: Number.isFinite(Number(pos?.unrealizedPnl)) ? Number(pos?.unrealizedPnl) : null,
+        entryPrice: Number.isFinite(Number(p.entryPx)) ? Number(p.entryPx) : null,
+        unrealizedPnl: Number.isFinite(Number(p.unrealizedPnl)) ? Number(p.unrealizedPnl) : null,
       });
     }
     return {

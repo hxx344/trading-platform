@@ -2,8 +2,8 @@
 // - Binance：默认复用工作台/原油模块已配置的 oil Binance 账户，也支持页面录入独立子账号（exdiv-binance-account.json，600 权限）。
 // - Hyperliquid xyz:：页面录入独立 API 钱包凭据（exdiv-hl-account.json，600 权限），保存时核验 userRole/extraAgents 并防 signer 与其他模块撞车。
 // - 严格遵循 L207：每次读取前核对磁盘文件身份（dev/ino/mode/mtimeMs/size），磁盘删除文件后立即清空内存缓存。
-import { chmodSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { addressOf } from '../core/secp256k1.ts';
 import { ContractError, exactSecretKeys, type AccountBinding } from '../contracts.ts';
@@ -59,6 +59,8 @@ export interface ExDivAccountsOptions {
   otherWallets?: () => readonly string[];
   /** 检查是否允许修改/移除独立凭据；返回非空说明时返回 409 拒绝变更。 */
   activeLiveGuard?: (target: 'binance-dedicated' | 'hl-xyz') => string | null;
+  /** 当磁盘 HL 凭据缺失或损坏时，核对候选 (address, master) 是否匹配活跃持仓/任务持久化的原账户（P1-8）。 */
+  matchesActiveHlAccount?: (candidate: { address: string; master?: string }) => boolean;
   now?: () => number;
 }
 
@@ -106,15 +108,39 @@ function sameStamp(a: FileStamp | null, b: FileStamp | null): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.mtimeMs === b.mtimeMs && a.size === b.size;
 }
 
+function syncParentDir(filePath: string): void {
+  if (process.platform === 'win32') return;
+  let dirFd: number | null = null;
+  try {
+    dirFd = openSync(dirname(filePath), 'r');
+    fsyncSync(dirFd);
+  } catch {
+    // 某些虚拟文件系统不支持目录 fsync，忽略即可
+  } finally {
+    if (dirFd !== null) {
+      try { closeSync(dirFd); } catch { /* ignore */ }
+    }
+  }
+}
+
 function writeAtomic600(filePath: string, content: string): void {
   const tmp = `${filePath}.tmp.${randomBytes(6).toString('hex')}`;
+  let fd: number | null = null;
   try {
-    writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
+    fd = openSync(tmp, 'wx', 0o600);
+    writeFileSync(fd, content, 'utf8');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
     if (process.platform !== 'win32') {
       try { chmodSync(tmp, 0o600); } catch { /* ignore */ }
     }
     renameSync(tmp, filePath);
+    syncParentDir(filePath);
   } catch (err) {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
     try { unlinkSync(tmp); } catch { /* ignore */ }
     throw err;
   }
@@ -328,7 +354,7 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
     resetDedicatedBinance() {
       const busyReason = options.activeLiveGuard?.('binance-dedicated');
       if (busyReason) throw new ContractError(409, 'account_busy', busyReason);
-      try { unlinkSync(bnFile); } catch { /* already absent */ }
+      try { unlinkSync(bnFile); syncParentDir(bnFile); } catch { /* already absent */ }
       bnCache = null;
       bnError = null;
       return dedicatedBinanceStatus();
@@ -353,10 +379,13 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
         throw new ContractError(400, 'invalid_hl_key', 'API 钱包私钥须为 64 位十六进制字符串');
       }
 
-      // 活跃实盘持仓/未决任务期间禁止切换交易账户 (address/master)，但允许为同一交易账户轮换/续期 API 钱包（避免授权过期锁死平仓）
+      // 活跃实盘持仓/未决任务期间禁止切换交易账户 (address/master)，但允许为同一交易账户轮换/续期或恢复已删/损坏凭据（P1-8）
       const isSameAccountRotation = (): boolean => {
         const existing = loadHl();
-        return existing !== null && existing.address === address && (existing.master ?? undefined) === masterRaw;
+        if (existing !== null) {
+          return existing.address === address && (existing.master ?? undefined) === masterRaw;
+        }
+        return options.matchesActiveHlAccount?.({ address, ...(masterRaw ? { master: masterRaw } : {}) }) === true;
       };
       const busyReason = options.activeLiveGuard?.('hl-xyz');
       if (busyReason && !isSameAccountRotation()) {
@@ -405,7 +434,7 @@ export function createExDivAccounts(options: ExDivAccountsOptions): ExDivAccount
     resetHyperliquidXyz() {
       const busyReason = options.activeLiveGuard?.('hl-xyz');
       if (busyReason) throw new ContractError(409, 'account_busy', busyReason);
-      try { unlinkSync(hlFile); } catch { /* already absent */ }
+      try { unlinkSync(hlFile); syncParentDir(hlFile); } catch { /* already absent */ }
       hlCache = null;
       hlError = null;
       return hlStatus();

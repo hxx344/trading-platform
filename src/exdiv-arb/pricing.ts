@@ -207,7 +207,7 @@ export function computeEventPricing(
   const leg2Q = quote.leg2;
   const age1 = nowMs - effectiveLegQuoteAt(leg1Q);
   const age2 = nowMs - effectiveLegQuoteAt(leg2Q);
-  if (quote.stale || age1 > maxQuoteAgeMs || age2 > maxQuoteAgeMs) {
+  if (quote.stale || age1 > maxQuoteAgeMs || age2 > maxQuoteAgeMs || age1 < -5_000 || age2 < -5_000) {
     warnings.push('quote_stale');
     blockReasons.push('双腿盘口行情已过期');
   }

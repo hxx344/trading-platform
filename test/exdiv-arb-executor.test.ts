@@ -2686,6 +2686,7 @@ test('P1-9: Binance -2013 有界收敛与 syncPositionFromRemote 允许收口已
 
   // 第 2 次核单且未过 120s：仍保持 attention，syncPositionFromRemote 仍拒绝 409 unsettled_job
   clock += 30_000;
+  h.setClock(clock);
   const r2 = await engine2.reconcilePosition(opened.position.id, 'p19-rec-2', 's1', signal);
   assert.equal(r2.status, 'attention');
   await assert.rejects(
@@ -2695,6 +2696,7 @@ test('P1-9: Binance -2013 有界收敛与 syncPositionFromRemote 允许收口已
 
   // 过 120s 后远端仍有活动挂单时，第 3 次查无仍不能收敛（fail-closed）
   clock += 100_000;
+  h.setClock(clock);
   remoteOrders = [{ symbol: 'AAAUSDT', clientOrderId: null, remoteId: 'ord-open' }];
   const r3OpenOrd = await engine2.reconcilePosition(opened.position.id, 'p19-rec-3-ord', 's1', signal);
   assert.equal(r3OpenOrd.status, 'attention');
@@ -2904,4 +2906,888 @@ test('P1-17: MarketFeed 空目录不缓存、fundingInfo 失败保旧并重试�
   assert.equal(cachedStale.leg1?.symbol, 'AAAUSDT');
   assert.equal(cachedStale.leg2?.symbol, 'BBBUSDT');
   assert.ok(cachedStale.error);
+});
+
+test('#48 P0-1: reconcilePosition 查无收敛严格按 <= step/2 绝对容差、单腿 lastSentAt 与 >=5s 间隔计数，绝不抹除小额真成交', async t => {
+  const h = liveHarness(t);
+  let clock = Date.UTC(2026, 11, 28, 22, 0, 0);
+  h.setClock(clock);
+  h.engine.saveSettings({ expectedRevision: 2, settings: { maxSingleNotionalUsd: 50_000 } }, 'p01-cap', 's1');
+
+  let remoteA = 1000.2;
+  let remoteB = 1000.2;
+  const binance2: ExDivBinanceAdapter = {
+    placeIoc: async p => {
+      h.placed.push(p);
+      return await h.api.fill(p);
+    },
+    queryOrder: async p => await h.api.query(p.clientOrderId),
+    readAccountSnapshot: async () => ({
+      venue: 'binance',
+      accountId: OIL_BINDING.accountId,
+      positionModes: { AAAUSDT: 'one-way', BBBUSDT: 'one-way' },
+      positions: [
+        ...(remoteA > 0 ? [{ symbol: 'AAAUSDT', side: 'short' as const, quantity: String(remoteA) }] : []),
+        ...(remoteB > 0 ? [{ symbol: 'BBBUSDT', side: 'short' as const, quantity: String(remoteB) }] : []),
+      ],
+      openOrders: [],
+      receivedAt: clock,
+    }),
+  };
+  const engine2 = createExDivEngine({
+    store: h.store, feed: h.feed, accounts: h.accounts, hlClient: h.hlClient,
+    binanceAdapter: binance2, now: () => clock,
+  });
+
+  // 1. 开大底仓 1000.2/1000.2 股（$25,000 / bid 24.995）
+  const pOpenPrv = await engine2.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 25_000 }, signal);
+  const opened = await engine2.executeOpen(
+    { requestId: 'p01-open', previewId: pOpenPrv.previewId, confirmUnverifiedExemption: true },
+    'p01-open', 's1', signal,
+  ) as { position: ExDivPosition };
+  assert.equal(opened.position.leg1Qty, '1000.2');
+
+  // 2. 分批平仓 10 股（占底仓 ~1%，远小于 2% positionMismatchTolerancePct）；首腿超时查无，但交易所实际已成交 10 股（remoteA=990.2）
+  const pClosePrv = await engine2.previewClose({ positionId: opened.position.id, notionalLeg1Usd: 250 }, signal);
+  h.api.fill = async () => ({ status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'timeout' });
+  h.api.query = async () => ({ status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, notFound: true, error: '-2013' });
+  const attnClose = await engine2.executeClose({ requestId: 'p01-close', previewId: pClosePrv.previewId }, 'p01-close', 's1', signal) as { position: ExDivPosition; job: ExDivJob };
+  assert.equal(attnClose.position.status, 'attention');
+  assert.equal(attnClose.job.legs[0]?.lastSentAt, clock);
+
+  remoteA = 990.2; // ~1% 真实成交，落在旧 2% 百分比容差内，但超出 step/2 = 0.005
+  // 2a. 125s 后连续 3 次在 1s 内连点核单（间隔 < 5s）：notFoundChecks 不得刷满 3
+  clock += 125_000;
+  h.setClock(clock);
+  await engine2.reconcilePosition(opened.position.id, 'p01-burst-1', 's1', signal);
+  clock += 1_000;
+  await engine2.reconcilePosition(opened.position.id, 'p01-burst-2', 's1', signal);
+  clock += 1_000;
+  const afterBurst = await engine2.reconcilePosition(opened.position.id, 'p01-burst-3', 's1', signal);
+  assert.equal(afterBurst.status, 'attention');
+  assert.equal(h.store.getJob(attnClose.job.id)?.legs[0]?.notFoundChecks, 2);
+
+  // 2b. 满足 >= 5s 间隔刷满第 3 次查无且超过 120s，但因 remoteA=990.2 != 1000.2（差 10 > step/2=0.005），严禁误收敛为 canceled
+  clock += 6_000;
+  h.setClock(clock);
+  const blockedRealFill = await engine2.reconcilePosition(opened.position.id, 'p01-real-fill', 's1', signal);
+  assert.equal(blockedRealFill.status, 'attention');
+  assert.equal(h.store.getJob(attnClose.job.id)?.legs[0]?.status, 'uncertain');
+
+  // 2c. 若远端实仓严格等于 1000.2/1000.2（差 0 <= step/2），才允许有界收敛恢复 open
+  remoteA = 1000.2;
+  clock += 6_000;
+  h.setClock(clock);
+  const exactOk = await engine2.reconcilePosition(opened.position.id, 'p01-exact-ok', 's1', signal);
+  assert.equal(exactOk.status, 'open');
+  assert.equal(exactOk.leg1Qty, '1000.2');
+
+  // 3. 验证单腿 lastSentAt 计时：Leg 1 已成，Leg 2 晚于 job.createdAt 100s 才发出，在 createdAt+130s（leg2 发出仅 30s）时禁止收敛
+  const pClose2 = await engine2.previewClose({ positionId: opened.position.id, notionalLeg1Usd: 250 }, signal);
+  h.api.fill = async req => {
+    if (req.symbol === 'AAAUSDT') {
+      clock += 100_000;
+      h.setClock(clock);
+      return { status: 'filled', filledQty: req.quantity, avgPrice: '25', remoteOrderId: 'bn-l1', error: null };
+    }
+    return { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'timeout' };
+  };
+  h.api.query = async () => ({ status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, notFound: true, error: '-2013' });
+  const attnLeg2 = await engine2.executeClose({ requestId: 'p01-close-l2', previewId: pClose2.previewId }, 'p01-close-l2', 's1', signal) as { position: ExDivPosition; job: ExDivJob };
+  assert.equal(attnLeg2.position.status, 'attention');
+  remoteA = Number((1000.2 - Number(pClose2.leg1.quantity)).toFixed(2));
+  remoteB = 1000.2;
+  // 此时距 job.createdAt 已过 100s，再推进 30s（距 job.createdAt=130s，但距 leg2.lastSentAt 仅 30s < 120s）并间隔查无 2 次
+  clock += 15_000;
+  await engine2.reconcilePosition(opened.position.id, 'p01-l2-rec-1', 's1', signal);
+  clock += 15_000;
+  const stillEarly = await engine2.reconcilePosition(opened.position.id, 'p01-l2-rec-2', 's1', signal);
+  assert.equal(stillEarly.status, 'attention');
+  const leg2AfterEarly = h.store.getJob(attnLeg2.job.id)?.legs.find(l => l.legIndex === 2);
+  assert.equal(leg2AfterEarly?.status, 'uncertain');
+  assert.equal(leg2AfterEarly?.notFoundChecks, 3);
+});
+
+test('#48 P0-2: HlXyzClient 畸形体/非数组 clearinghouse 必抛错，reconcileOrder 拒跳过无 cloid 成交并核查 openOrders，Path C 严格半步长收敛', async t => {
+  const key = { address: TEST_USER_ADDR, agent: TEST_AGENT_ADDR, privateKey: TEST_AGENT_KEY, validUntil: Date.now() + 86_400_000 };
+
+  // 1. 非 JSON HTTP 200（网关 HTML 错误页）直接抛错，严禁返 { status: 200, data: { raw } }
+  const htmlCli = createHlXyzClient({
+    fetchImpl: (async () => new Response('<html>502 Bad Gateway</html>', { status: 200 })) as typeof fetch,
+  });
+  await assert.rejects(htmlCli.info({ type: 'clearinghouseState', user: TEST_USER_ADDR, dex: 'xyz' }, signal), /非有效 JSON/);
+
+  // 2. readClearinghouse 缺 assetPositions 数组或字段异常时必抛错，严禁空仓回退
+  const badChCli = createHlXyzClient({
+    fetchImpl: (async () => new Response(JSON.stringify({ marginSummary: { accountValue: '100' } }), { status: 200 })) as typeof fetch,
+  });
+  await assert.rejects(badChCli.readClearinghouse(TEST_USER_ADDR, signal), /assetPositions/);
+
+  // 3. reconcileOrder: unknownOid 遇同标的缺 cloid 成交 -> uncertain 且不设 notFound
+  const cloid = '0x' + 'aa'.repeat(16);
+  const noCloidFillCli = createHlXyzClient({
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+      if (body.type === 'orderStatus') return new Response(JSON.stringify({ status: 'unknownOid' }), { status: 200 });
+      if (body.type === 'userFillsByTime') {
+        return new Response(JSON.stringify([{ coin: 'xyz:URNM', sz: '2', px: '48', oid: 99, time: Date.now() }]), { status: 200 });
+      }
+      if (body.type === 'frontendOpenOrders') return new Response(JSON.stringify([]), { status: 200 });
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch,
+  });
+  const rNoCloid = await noCloidFillCli.reconcileOrder({
+    key, coin: 'xyz:URNM', cloid, sinceMs: Date.now() - 5_000, requestedQty: '2', signal,
+  });
+  assert.equal(rNoCloid.outcome, 'uncertain');
+  assert.equal(rNoCloid.notFound, undefined);
+
+  // 4. reconcileOrder: unknownOid + 零成交，但 frontendOpenOrders 存在同标的挂单 -> 不得设 notFound: true
+  let openOrdersResp: unknown = [{ coin: 'xyz:URNM', cloid: '0xother', oid: 88 }];
+  const openOrdCli = createHlXyzClient({
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+      if (body.type === 'orderStatus') return new Response(JSON.stringify({ status: 'unknownOid' }), { status: 200 });
+      if (body.type === 'userFillsByTime') return new Response(JSON.stringify([]), { status: 200 });
+      if (body.type === 'frontendOpenOrders') return new Response(JSON.stringify(openOrdersResp), { status: 200 });
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch,
+  });
+  const rWithOpen = await openOrdCli.reconcileOrder({
+    key, coin: 'xyz:URNM', cloid, sinceMs: Date.now() - 5_000, requestedQty: '2', signal,
+  });
+  assert.equal(rWithOpen.outcome, 'uncertain');
+  assert.equal(rWithOpen.notFound, undefined);
+  openOrdersResp = [];
+  const rClean = await openOrdCli.reconcileOrder({
+    key, coin: 'xyz:URNM', cloid, sinceMs: Date.now() - 5_000, requestedQty: '2', signal,
+  });
+  assert.equal(rClean.outcome, 'uncertain');
+  assert.equal(rClean.notFound, true);
+
+  // 5. Path C reconcilePosition: 1000 股大底仓平仓 0.5 股（0.05% < 旧 0.1% 容差）真实成交或仍有 frontendOpenOrders，严禁误收敛
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-p02-'));
+  let clock = Date.UTC(2026, 11, 16, 22, 0, 0);
+  const store = openExDivStore(dir, () => clock);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  let hlRemoteSize = '1000';
+  let hlOpenOrders: unknown = [];
+  let hlPlaceMode: 'fill' | 'timeout' = 'fill';
+  const hlClient = makeFakeHlClient({
+    async info(body) {
+      if (body.type === 'userRole') {
+        if (String(body.user).toLowerCase() === TEST_AGENT_ADDR) return { role: 'agent', data: { user: TEST_USER_ADDR } };
+        return { role: 'user' };
+      }
+      if (body.type === 'extraAgents') return [{ address: TEST_AGENT_ADDR, validUntil: clock + 86_400_000 * 30 }];
+      if (body.type === 'frontendOpenOrders') return hlOpenOrders;
+      return {};
+    },
+    async placeIocOrder(params) {
+      if (hlPlaceMode === 'timeout') {
+        return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'timeout' };
+      }
+      return { outcome: 'filled', filledQty: String(params.size), avgPrice: '48', remoteOrderId: 'hl-open-1', error: null };
+    },
+    async reconcileOrder() {
+      return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, notFound: true, error: 'unknownOid' };
+    },
+    async readClearinghouse() {
+      return {
+        accountValueUsd: 100_000, withdrawableUsd: 80_000,
+        positions: [{ coin: 'xyz:URNM', side: 'short', size: hlRemoteSize, entryPrice: 48, unrealizedPnl: 0 }],
+      };
+    },
+  });
+  const accounts = createExDivAccounts({
+    dataDir: dir, hlClient, now: () => clock,
+    oilBinanceBinding: OIL_BINDING, oilBinanceCredentials: { apiKey: 'k-p02', apiSecret: 's-p02' },
+  });
+  await accounts.saveHyperliquidXyz({ address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY }, signal);
+  const feed = makeFakeFeed(() => clock);
+  const binance: ExDivBinanceAdapter = {
+    placeIoc: async p => ({ status: 'filled', filledQty: p.quantity, avgPrice: '48', remoteOrderId: 'bn-1', error: null }),
+    queryOrder: async p => ({ status: 'canceled', filledQty: '0', avgPrice: null, remoteOrderId: p.remoteOrderId, error: null }),
+  };
+  const engine = createExDivEngine({ store, feed, accounts, hlClient, binanceAdapter: binance, now: () => clock });
+  engine.saveSettings({ expectedRevision: 1, settings: { mode: 'live', maxSingleNotionalUsd: 100_000 } }, 'p02-set', 's1');
+  const urnmEvt = store.getEvent('seed-c-urnm-2026-12-17')!;
+  store.upsertEvent({ ...urnmEvt, binanceDividendUsd: 2.0 });
+  const openPrv = await engine.previewOpen({ eventId: urnmEvt.id, notionalLeg1Usd: 48_000 }, signal);
+  const opened = await engine.executeOpen({ requestId: 'p02-open', previewId: openPrv.previewId }, 'p02-open', 's1', signal) as { position: ExDivPosition };
+  const origQty = Number(opened.position.leg1Qty);
+  assert.ok(origQty >= 999);
+
+  // 平仓 0.5 股（$24），HL 查无，实际远端减少 0.5 股（仅 ~0.05% 差，远小于旧 0.1% 容差）
+  hlPlaceMode = 'timeout';
+  const closePrv = await engine.previewClose({ positionId: opened.position.id, notionalLeg1Usd: 24 }, signal);
+  const closeQty = Number(closePrv.leg1.quantity);
+  assert.ok(closeQty > 0 && closeQty < 1);
+  const attn = await engine.executeClose({ requestId: 'p02-close', previewId: closePrv.previewId }, 'p02-close', 's1', signal) as { position: ExDivPosition };
+  assert.equal(attn.position.status, 'attention');
+  hlRemoteSize = (origQty - closeQty).toFixed(2);
+  clock += 30_000;
+  await engine.reconcilePosition(opened.position.id, 'p02-rec-2', 's1', signal);
+  clock += 100_000;
+  const blockedDiff = await engine.reconcilePosition(opened.position.id, 'p02-rec-3-diff', 's1', signal);
+  assert.equal(blockedDiff.status, 'attention', 'HL 0.05% 真成交超出 step/2(0.005)，严禁误收敛');
+
+  // 即使数量完全等于 origQty，若 frontendOpenOrders 仍有活动挂单，亦不得收敛
+  hlRemoteSize = opened.position.leg1Qty;
+  hlOpenOrders = [{ coin: 'xyz:URNM', cloid: '0x1234', oid: 77 }];
+  clock += 6_000;
+  const blockedOrd = await engine.reconcilePosition(opened.position.id, 'p02-rec-4-ord', 's1', signal);
+  assert.equal(blockedOrd.status, 'attention', 'HL 存在同标的挂单时严禁误收敛');
+
+  // 清空挂单且数量严格等于 1000 才收敛
+  hlOpenOrders = [];
+  clock += 6_000;
+  const ok = await engine.reconcilePosition(opened.position.id, 'p02-rec-5-ok', 's1', signal);
+  assert.equal(ok.status, 'open');
+});
+
+test('#48 P0-3: reconcilePosition 异步查仓期间发生 L205 冲突、持仓变更或凭据变更，提交事务内必拦截绝不误收敛', async t => {
+  const h = liveHarness(t);
+  let clock = Date.UTC(2026, 11, 28, 22, 0, 0);
+  h.setClock(clock);
+  let externalConflict: string[] = [];
+  let onSnapshotRead: (() => void) | null = null;
+  const binance2: ExDivBinanceAdapter = {
+    placeIoc: async p => {
+      h.placed.push(p);
+      return await h.api.fill(p);
+    },
+    queryOrder: async p => await h.api.query(p.clientOrderId),
+    readAccountSnapshot: async () => {
+      onSnapshotRead?.();
+      return {
+        venue: 'binance',
+        accountId: OIL_BINDING.accountId,
+        positionModes: { AAAUSDT: 'one-way', BBBUSDT: 'one-way' },
+        positions: [
+          { symbol: 'AAAUSDT', side: 'short', quantity: '10' },
+          { symbol: 'BBBUSDT', side: 'short', quantity: '10' },
+        ],
+        openOrders: [],
+        receivedAt: clock,
+      };
+    },
+  };
+  const engine2 = createExDivEngine({
+    store: h.store, feed: h.feed, accounts: h.accounts, hlClient: h.hlClient,
+    binanceAdapter: binance2, now: () => clock,
+    externalOilConflicts: () => externalConflict,
+  });
+
+  const pOpen = await engine2.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 250 }, signal);
+  const opened = await engine2.executeOpen(
+    { requestId: 'p03-open', previewId: pOpen.previewId, confirmUnverifiedExemption: true },
+    'p03-open', 's1', signal,
+  ) as { position: ExDivPosition };
+  const pClose = await engine2.previewClose({ positionId: opened.position.id }, signal);
+  h.api.fill = async () => ({ status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'timeout' });
+  h.api.query = async () => ({ status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, notFound: true, error: '-2013' });
+  const attn = await engine2.executeClose({ requestId: 'p03-close', previewId: pClose.previewId }, 'p03-close', 's1', signal) as { position: ExDivPosition; job: ExDivJob };
+  clock += 30_000;
+  h.setClock(clock);
+  await engine2.reconcilePosition(opened.position.id, 'p03-rec-2', 's1', signal);
+  clock += 100_000;
+  h.setClock(clock);
+
+  // Case 1: 异步查仓返回前其他模块通过 L205 占用同合约 -> 提交事务清空 boundedNotFoundVerifiedIds，保持 attention
+  onSnapshotRead = () => { externalConflict = ['oil 占用 AAAUSDT']; };
+  const blockedL205 = await engine2.reconcilePosition(opened.position.id, 'p03-rec-l205', 's1', signal);
+  assert.equal(blockedL205.status, 'attention');
+  assert.equal(h.store.getJob(attn.job.id)?.legs[0]?.status, 'uncertain');
+  externalConflict = [];
+
+  // Case 2: 异步查仓期间持仓版本被并发修改 -> 抛 409 position_changed 且绝不把腿改为 canceled
+  onSnapshotRead = () => {
+    const cur = h.store.getPosition(opened.position.id)!;
+    h.store.upsertPosition({ ...cur, revision: (cur.revision ?? 0) + 1, attentionReason: 'concurrent-edit' });
+  };
+  clock += 6_000;
+  await assert.rejects(
+    engine2.reconcilePosition(opened.position.id, 'p03-rec-poschg', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'position_changed',
+  );
+  assert.equal(h.store.getJob(attn.job.id)?.legs[0]?.status, 'uncertain');
+
+  // Case 3: 异步查仓期间凭据被替换 -> 抛 409 account_changed 且绝不收敛
+  const origKey = h.credentials.apiKey;
+  onSnapshotRead = () => { h.credentials.apiKey = 'rotated-during-reconcile'; };
+  clock += 6_000;
+  await assert.rejects(
+    engine2.reconcilePosition(opened.position.id, 'p03-rec-acct', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'account_changed',
+  );
+  h.credentials.apiKey = origKey;
+  onSnapshotRead = null;
+  assert.equal(h.store.getJob(attn.job.id)?.legs[0]?.status, 'uncertain');
+});
+
+test('#48 P1-6: remoteOilConflicts 改读全量未过滤 Binance account() 且瞬态 503 不毒化 trade_requests', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-p16-'));
+  const clock = Date.UTC(2026, 11, 28, 22, 0, 0);
+  let failRemotePosition = true;
+  let remotePositions: unknown[] = [];
+
+  const fetchImpl = (async (urlRaw: string | URL) => {
+    const url = String(urlRaw);
+    if (url.includes('/fapi/v1/exchangeInfo')) {
+      return new Response(JSON.stringify({
+        symbols: [{
+          symbol: 'AAAUSDT', status: 'BREAK', // 非 TRADING 合约，过滤版 nativePositions 会漏掉，未过滤 account() 必能检出
+          filters: [
+            { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
+            { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+            { filterType: 'MIN_NOTIONAL', notional: '5' },
+          ],
+        }, {
+          symbol: 'BBBUSDT', status: 'TRADING',
+          filters: [
+            { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
+            { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+            { filterType: 'MIN_NOTIONAL', notional: '5' },
+          ],
+        }],
+      }), { status: 200 });
+    }
+    if (url.includes('/fapi/v1/fundingInfo')) return new Response(JSON.stringify([]), { status: 200 });
+    if (url.includes('/fapi/v1/depth')) return new Response(JSON.stringify({ bids: [['25', '500']], asks: [['25.01', '500']], E: clock }), { status: 200 });
+    if (url.includes('/fapi/v1/premiumIndex')) {
+      return new Response(JSON.stringify({ markPrice: '25', indexPrice: '25', lastFundingRate: '0', nextFundingTime: clock + 3_600_000, time: clock }), { status: 200 });
+    }
+    if (url.includes('/fapi/v1/ticker/24hr')) return new Response(JSON.stringify({ quoteVolume: '50000000' }), { status: 200 });
+    if (url.includes('/api/v3/account')) return new Response(JSON.stringify({ uid: 123456 }), { status: 200 });
+    if (url.includes('/fapi/v1/accountConfig') || url.includes('/fapi/v1/positionSide/dual')) {
+      return new Response(JSON.stringify({ dualSidePosition: false, canTrade: true }), { status: 200 });
+    }
+    if (url.includes('/fapi/v3/positionRisk') || url.includes('/fapi/v2/positionRisk')) {
+      if (failRemotePosition) return new Response('upstream 502', { status: 502 });
+      const symParam = new URL(url).searchParams.get('symbol');
+      const filtered = symParam
+        ? (remotePositions as { symbol?: string }[]).filter(r => r.symbol === symParam)
+        : remotePositions;
+      return new Response(JSON.stringify(filtered), { status: 200 });
+    }
+    if (url.includes('/fapi/v1/openOrders') || url.includes('/fapi/v1/openAlgoOrders')) {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const svc = openExDivArb({
+    dataDir: dir,
+    oilBinanceBinding: { ...OIL_BINDING, accountId: '123456' },
+    oilBinanceCredentials: { apiKey: 'k-p16', apiSecret: 's-p16' },
+    binanceAdapter: {
+      placeIoc: async p => ({ status: 'filled', filledQty: p.quantity, avgPrice: '25', remoteOrderId: `bn-${p.symbol}`, error: null }),
+      queryOrder: async p => ({ status: 'canceled', filledQty: '0', avgPrice: null, remoteOrderId: p.remoteOrderId, error: null }),
+    },
+    fetchImpl,
+    now: () => clock,
+    checkRemoteBinanceL205: true,
+    intervalMs: 600_000,
+  });
+  t.after(async () => { svc.beginStop(); await svc.drain(); rmSync(dir, { recursive: true, force: true }); });
+  const eng = svc.engine!;
+  eng.saveSettings({ expectedRevision: 1, settings: { mode: 'live', binanceSource: 'oil' } }, 'p16-set', 's1');
+  eng.upsertEvent({
+    id: 'ev-p16', path: 'B', name: 'P16 Pair', exDate: '2026-12-29',
+    leg1Symbol: 'AAAUSDT', leg1DividendUsd: 1, leg2Symbol: 'BBBUSDT', leg2DividendUsd: 0, hedgeRatio: 1,
+  });
+
+  // 1. 远端 Binance 502 读错：返回 503 l205_store_unavailable，严禁压成 409 或毒化 trade_requests
+  await assert.rejects(
+    eng.previewOpen({ eventId: 'ev-p16', notionalLeg1Usd: 250 }, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 503 && err.code === 'l205_store_unavailable',
+  );
+
+  // 2. 先在远端恢复且无冲突下生成预览，再在 confirm 时注入远端 502 -> 返回 503 且不写 rejected，原 requestId 恢复后可正常成交
+  failRemotePosition = false;
+  const prv = await eng.previewOpen({ eventId: 'ev-p16', notionalLeg1Usd: 250 }, signal);
+  failRemotePosition = true;
+  const reqId = 'p16-retry-same-req';
+  await assert.rejects(
+    eng.executeOpen({ requestId: reqId, previewId: prv.previewId, confirmUnverifiedExemption: true }, reqId, 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 503 && err.code === 'l205_store_unavailable',
+  );
+  assert.equal(eng.tradeRequest(reqId, 's1'), null, '503 瞬态错不得毒化 trade_requests');
+
+  // 3. 远端存在非 TRADING 的 AAAUSDT 仓位 -> 必须被未过滤 account() 拦为 409 l205_conflict
+  failRemotePosition = false;
+  remotePositions = [{ symbol: 'AAAUSDT', marginAsset: 'USDT', positionAmt: '-5', positionSide: 'BOTH' }];
+  await assert.rejects(
+    eng.previewOpen({ eventId: 'ev-p16', notionalLeg1Usd: 250 }, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'l205_conflict',
+  );
+
+  // 4. 清除冲突后，使用同一 reqId 重新确认预览可成功落单
+  remotePositions = [];
+  const prv2 = await eng.previewOpen({ eventId: 'ev-p16', notionalLeg1Usd: 250 }, signal);
+  const done = await eng.executeOpen(
+    { requestId: reqId, previewId: prv2.previewId, confirmUnverifiedExemption: true },
+    reqId, 's1', signal,
+  ) as { position: ExDivPosition };
+  assert.equal(done.position.status, 'open');
+});
+
+test('#48 P1-7: 校验 LOT_SIZE.minQty、做空按保护限价校验 minNotional、分批平仓 floorStep===0 拒单不放大全平', async t => {
+  const h = liveHarness(t);
+  let customLeg1: Partial<ExDivLegQuote> = {};
+  let customLeg2: Partial<ExDivLegQuote> = {};
+  const origFetch = h.feed.fetchEventQuote.bind(h.feed);
+  h.feed.fetchEventQuote = async (ev, sig) => {
+    const q = await origFetch(ev, sig);
+    return {
+      ...q,
+      leg1: q.leg1 ? { ...q.leg1, ...customLeg1 } : null,
+      leg2: q.leg2 ? { ...q.leg2, ...customLeg2 } : null,
+    };
+  };
+
+  // 1. 开仓数量低于 LOT_SIZE.minQty（stepSize=1, minQty=5, 4 股 @ $25 = $100）-> 400 qty_too_small
+  customLeg1 = { bid: 25, ask: 25, mid: 25, stepSize: '1', minQty: '5', minNotional: 5 };
+  await assert.rejects(
+    h.engine.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 100 }, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'qty_too_small',
+  );
+
+  // 2. 做空保护限价低于 bid：bid=100, qty=1, minNotional=100, maxSlippageBp=50 -> limit=99.50 -> 99.50 < 100 必拒
+  customLeg1 = { bid: 100, ask: 100.02, mid: 100.01, stepSize: '1', tickSize: '0.01', minQty: '1', minNotional: 100 };
+  customLeg2 = { bid: 100, ask: 100.02, mid: 100.01, stepSize: '1', tickSize: '0.01', minQty: '1', minNotional: 5 };
+  await assert.rejects(
+    h.engine.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 100 }, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'below_min_notional',
+  );
+
+  // 3. 分批平仓 floorStep === 0 时返回 400 qty_too_small，严禁静默放大为 100% 全平
+  customLeg1 = { bid: 25, ask: 25, mid: 25, stepSize: '1', tickSize: '0.01', minQty: '1', minNotional: 5 };
+  customLeg2 = { bid: 25, ask: 25, mid: 25, stepSize: '1', tickSize: '0.01', minQty: '1', minNotional: 5 };
+  h.engine.saveSettings({ expectedRevision: 2, settings: { maxSingleNotionalUsd: 10_000 } }, 'p17-cap', 's1');
+  const openPrv = await h.engine.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 2500 }, signal);
+  const opened = await h.engine.executeOpen(
+    { requestId: 'p17-open', previewId: openPrv.previewId, confirmUnverifiedExemption: true },
+    'p17-open', 's1', signal,
+  ) as { position: ExDivPosition };
+  assert.equal(opened.position.leg1Qty, '100');
+
+  // 3a. 请求分批平仓 $15，按 stepSize=1 @ $25 -> floorStep(15/25, 1) === '0' -> 必拒 400（而非放大为 100 股全平）
+  await assert.rejects(
+    h.engine.previewClose({ positionId: opened.position.id, notionalLeg1Usd: 15 }, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'qty_too_small',
+  );
+
+  // 3b. Leg 1 合法（1 股）但 Leg 2 步长粗（stepSize=10 -> candidateLeg2=0）-> 亦必拒 400 而非放大为 100 股全平
+  customLeg2 = { bid: 25, ask: 25, mid: 25, stepSize: '10', tickSize: '0.01', minQty: '10', minNotional: 5 };
+  await assert.rejects(
+    h.engine.previewClose({ positionId: opened.position.id, notionalLeg1Usd: 25 }, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'qty_too_small',
+  );
+});
+
+test('#48 P1-8: 活跃 Path C 持仓期删除 exdiv-hl-account.json 后重录同 (address, master) 允许恢复，换户仍报 409', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-p18-'));
+  const clock = Date.UTC(2026, 11, 16, 22, 0, 0);
+  const key2 = '0x' + '33'.repeat(32);
+  const agent2 = addressOf(key2).toLowerCase();
+  const otherUser = '0x' + '99'.repeat(20);
+  const store = openExDivStore(dir, () => clock);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const hlClient = makeFakeHlClient({
+    async info(body) {
+      if (body.type === 'userRole') {
+        const u = String(body.user).toLowerCase();
+        if (u === TEST_AGENT_ADDR || u === agent2) return { role: 'agent', data: { user: TEST_USER_ADDR } };
+        return { role: 'user' };
+      }
+      if (body.type === 'extraAgents') {
+        return [
+          { address: TEST_AGENT_ADDR, validUntil: clock + 86_400_000 * 30 },
+          { address: agent2, validUntil: clock + 86_400_000 * 30 },
+        ];
+      }
+      return {};
+    },
+  });
+  let engineRef: ReturnType<typeof createExDivEngine> | null = null;
+  const accounts = createExDivAccounts({
+    dataDir: dir, hlClient, now: () => clock,
+    oilBinanceBinding: OIL_BINDING, oilBinanceCredentials: { apiKey: 'k-p18', apiSecret: 's-p18' },
+    activeLiveGuard: target => engineRef?.activeLiveAccountGuard(target) ?? null,
+    matchesActiveHlAccount: candidate => engineRef?.matchesActiveHlAccount(candidate) ?? false,
+  });
+  await accounts.saveHyperliquidXyz({ address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY }, signal);
+  const feed = makeFakeFeed(() => clock);
+  const binance: ExDivBinanceAdapter = {
+    placeIoc: async p => ({ status: 'filled', filledQty: p.quantity, avgPrice: '48', remoteOrderId: 'bn-1', error: null }),
+    queryOrder: async p => ({ status: 'canceled', filledQty: '0', avgPrice: null, remoteOrderId: p.remoteOrderId, error: null }),
+  };
+  const engine = createExDivEngine({ store, feed, accounts, hlClient, binanceAdapter: binance, now: () => clock });
+  engineRef = engine;
+  engine.saveSettings({ expectedRevision: 1, settings: { mode: 'live' } }, 'p18-set', 's1');
+  const urnmEvt = store.getEvent('seed-c-urnm-2026-12-17')!;
+  store.upsertEvent({ ...urnmEvt, binanceDividendUsd: 2.0 });
+  const openPrv = await engine.previewOpen({ eventId: urnmEvt.id, notionalLeg1Usd: 240 }, signal);
+  const opened = await engine.executeOpen({ requestId: 'p18-open', previewId: openPrv.previewId }, 'p18-open', 's1', signal) as { position: ExDivPosition };
+  assert.equal(opened.position.status, 'open');
+
+  // 删除盘上 HL 凭据文件（模拟损坏/误删）
+  unlinkSync(join(dir, EXDIV_HL_ACCOUNT_FILE));
+  assert.equal(accounts.resolveHl(), null);
+
+  // 录入不同交易账户地址仍被 409 account_busy 拦截
+  await assert.rejects(
+    accounts.saveHyperliquidXyz({ address: otherUser, privateKey: key2 }, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'account_busy',
+  );
+
+  // 重录原同一 (address, master) 允许恢复凭据并继续平仓
+  const restored = await accounts.saveHyperliquidXyz({ address: TEST_USER_ADDR, privateKey: key2 }, signal);
+  assert.equal(restored.status, 'ready');
+  assert.equal(accounts.resolveHl()?.agent, agent2);
+  const closePrv = await engine.previewClose({ positionId: opened.position.id }, signal);
+  const closed = await engine.executeClose({ requestId: 'p18-close', previewId: closePrv.previewId }, 'p18-close', 's1', signal) as { position: ExDivPosition };
+  assert.equal(closed.position.status, 'closed');
+});
+
+test('#48 P1-9: recoverInFlight 汇总多笔 Leg 2 累计成交，且 notify 抛错不阻断启动恢复或将已成交请求转 500', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-p19-'));
+  const clock = Date.UTC(2026, 11, 28, 22, 0, 0);
+  const store = openExDivStore(dir, () => clock);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  store.upsertEvent({
+    id: liveEvent.id, path: 'B', name: liveEvent.name, issuer: 'test', exDate: liveEvent.exDate,
+    cutoffUtcMs: clock + 3 * 3_600_000,
+    leg1: { venue: 'binance', symbol: 'AAAUSDT', openSide: 'short', dividendUsd: 1, notionalRatio: 1 },
+    leg2: { venue: 'binance', symbol: 'BBBUSDT', openSide: 'short', dividendUsd: 0, notionalRatio: 1 },
+    exemptionStatus: 'verified', notes: '', builtin: false, enabled: true, createdAt: clock, updatedAt: clock,
+  });
+
+  // 写入一个含两笔 Leg 2 的在途 running 开仓任务（Leg 2 #1 部分成交 4 @ 24，Leg 2 #2 仍 submitted 0）
+  const interruptedJob: ExDivJob = {
+    id: 'exj-p19-crash', requestId: 'req-p19-crash', eventId: liveEvent.id, positionId: null,
+    action: 'open', mode: 'live', source: 'manual', status: 'running', notionalLeg1Usd: 250, message: null,
+    createdAt: clock - 10_000, updatedAt: clock - 5_000,
+    legs: [
+      {
+        id: 'exj-p19-crash-1', jobId: 'exj-p19-crash', legIndex: 1, venue: 'binance', symbol: 'AAAUSDT', side: 'short',
+        reduceOnly: false, clientOrderId: 'cl-l1', remoteOrderId: 'rm-l1', requestedQty: '10', filledQty: '10',
+        limitPrice: '24.8', avgPrice: '25', feeUsd: null, status: 'filled', error: null, updatedAt: clock - 9_000,
+      },
+      {
+        id: 'exj-p19-crash-2', jobId: 'exj-p19-crash', legIndex: 2, venue: 'binance', symbol: 'BBBUSDT', side: 'short',
+        reduceOnly: false, clientOrderId: 'cl-l2-1', remoteOrderId: 'rm-l2-1', requestedQty: '10', filledQty: '4',
+        limitPrice: '24.8', avgPrice: '24', feeUsd: null, status: 'partial', error: null, updatedAt: clock - 8_000,
+      },
+      {
+        id: 'exj-p19-crash-2-a2', jobId: 'exj-p19-crash', legIndex: 2, venue: 'binance', symbol: 'BBBUSDT', side: 'short',
+        reduceOnly: false, clientOrderId: 'cl-l2-2', remoteOrderId: null, requestedQty: '6', filledQty: '0',
+        limitPrice: '24.6', avgPrice: null, feeUsd: null, status: 'submitted', error: null, updatedAt: clock - 6_000,
+      },
+    ],
+  };
+  store.upsertJob(interruptedJob);
+
+  const logs: string[] = [];
+  const accounts = createExDivAccounts({
+    dataDir: dir, hlClient: makeFakeHlClient(), now: () => clock,
+    oilBinanceBinding: OIL_BINDING, oilBinanceCredentials: { apiKey: 'k-p19', apiSecret: 's-p19' },
+  });
+  const feed = makeFakeFeed(() => clock);
+  const binance: ExDivBinanceAdapter = {
+    placeIoc: async p => ({ status: 'filled', filledQty: p.quantity, avgPrice: '25', remoteOrderId: `bn-${p.symbol}`, error: null }),
+    queryOrder: async p => ({ status: 'canceled', filledQty: '0', avgPrice: null, remoteOrderId: p.remoteOrderId, error: null }),
+  };
+
+  // notify 同步抛错：启动 recoverInFlight(true) 绝不崩溃，且恢复出的 attention 持仓正确累计 leg2Qty='4' / leg2EntryPrice=24
+  const engine = createExDivEngine({
+    store, feed, accounts, hlClient: makeFakeHlClient(), binanceAdapter: binance, now: () => clock,
+    notify: () => { throw new Error('feishu webhook down'); },
+    log: line => logs.push(line),
+  });
+  const recoveredJob = store.getJob('exj-p19-crash')!;
+  assert.equal(recoveredJob.status, 'attention');
+  const recoveredPos = store.getPosition(recoveredJob.positionId!)!;
+  assert.equal(recoveredPos.status, 'attention');
+  assert.equal(recoveredPos.leg1Qty, '10');
+  assert.equal(recoveredPos.leg2Qty, '4', 'recoverInFlight 必须通过 summarizeLeg2 累计前序 Leg 2 成交');
+  assert.equal(recoveredPos.leg2EntryPrice, 24);
+  assert.ok(logs.some(l => l.includes('告警发送异常')));
+
+  // 解除该异常仓后再正常开仓，即便 notify 抛错，executeOpen 仍正常返回 completed 持仓（不转 500）
+  engine.dismissPosition(recoveredPos.id, 'p19-dismiss', 's1', 'resolved');
+  engine.saveSettings({ expectedRevision: 1, settings: { mode: 'live' } }, 'p19-set', 's1');
+  const prv = await engine.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 250 }, signal);
+  const ok = await engine.executeOpen(
+    { requestId: 'p19-ok', previewId: prv.previewId, confirmUnverifiedExemption: true },
+    'p19-ok', 's1', signal,
+  ) as { job: ExDivJob; position: ExDivPosition };
+  assert.equal(ok.job.status, 'completed');
+  assert.equal(ok.position.status, 'open');
+});
+
+test('#48 P1-10: runPreview 统一核验 quoteValidUntil（maxQuoteAgeMs < 20s 时 Shadow 与 Live 均拒 409 quote_stale 且不落任务）', async t => {
+  const h = liveHarness(t);
+  let clock = Date.UTC(2026, 11, 28, 22, 0, 0);
+  h.setClock(clock);
+  const engine2 = createExDivEngine({
+    store: h.store, feed: h.feed, accounts: h.accounts, hlClient: h.hlClient,
+    binanceAdapter: {
+      placeIoc: async p => { h.placed.push(p); return await h.api.fill(p); },
+      queryOrder: async p => await h.api.query(p.clientOrderId),
+    },
+    now: () => clock,
+  });
+  engine2.saveSettings({ expectedRevision: 2, settings: { maxQuoteAgeMs: 5_000 } }, 'p110-age', 's1');
+
+  const prvShadow = await engine2.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 250, mode: 'shadow' }, signal);
+  const prvLive = await engine2.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 250, mode: 'live' }, signal);
+
+  // 推进 8s：仍在 20s preview TTL 内，但已超过 5s quoteValidUntil
+  clock += 8_000;
+  h.setClock(clock);
+  await assert.rejects(
+    engine2.executeOpen({ requestId: 'p110-sh', previewId: prvShadow.previewId }, 'p110-sh', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'quote_stale',
+  );
+  await assert.rejects(
+    engine2.executeOpen({ requestId: 'p110-lv', previewId: prvLive.previewId, confirmUnverifiedExemption: true }, 'p110-lv', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'quote_stale',
+  );
+  assert.equal(h.store.listJobs().length, 0, '过期预览拒绝时不得落无效任务');
+  assert.equal(h.placed.length, 0);
+});
+
+test('#48 P1-11 & P2-8: evaluateAutoRules 按 maxSingleNotionalUsd 钳制 slice、逐规则刷新 now() 并限频重复日志与状态写盘', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-p111-'));
+  let clock = Date.UTC(2026, 11, 28, 23, 30, 0); // 距 20:00 ET (01:00 UTC) 90 分钟
+  const store = openExDivStore(dir, () => clock);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const evt1: ExDivEvent = {
+    id: 'ev-p111-1', path: 'B', name: 'Rule1', issuer: 'test', exDate: '2026-12-29',
+    cutoffUtcMs: Date.UTC(2026, 11, 29, 1, 0, 0),
+    leg1: { venue: 'binance', symbol: 'AAAUSDT', openSide: 'short', dividendUsd: 2.0, notionalRatio: 1 },
+    leg2: { venue: 'binance', symbol: 'BBBUSDT', openSide: 'short', dividendUsd: 0, notionalRatio: 1 },
+    exemptionStatus: 'verified', notes: '', builtin: false, enabled: true, createdAt: clock, updatedAt: clock,
+  };
+  const evt2: ExDivEvent = {
+    ...evt1, id: 'ev-p111-2', name: 'Rule2',
+    leg1: { ...evt1.leg1, symbol: 'CCCUSDT' },
+    leg2: { ...evt1.leg2, symbol: 'DDDUSDT' },
+  };
+  store.upsertEvent(evt1);
+  store.upsertEvent(evt2);
+
+  let statusWrites = 0;
+  const origUpdateStatus = store.updateAutoRuleStatus.bind(store);
+  store.updateAutoRuleStatus = (eventId, st) => {
+    statusWrites++;
+    return origUpdateStatus(eventId, st);
+  };
+
+  let advanceOnFirstFetch = false;
+  let forceFetchError = false;
+  const baseFeed = makeFakeFeed(() => clock);
+  const feed: ExDivMarketFeed = {
+    ...baseFeed,
+    async fetchEventQuote(ev, sig) {
+      if (forceFetchError) throw new Error('temporary network glitch');
+      if (advanceOnFirstFetch && ev.id === evt1.id) {
+        // 模拟规则 1 拉盘/执行耗时 40s 后拿到当前新鲜盘口，导致后续规则 2 在循环中读取最新 now() 时发现缓存已过期
+        clock += 40_000;
+      }
+      return await baseFeed.fetchEventQuote(ev, sig);
+    },
+  };
+  const logs: string[] = [];
+  const engine = createExDivEngine({
+    store, feed,
+    accounts: createExDivAccounts({ dataDir: dir, hlClient: makeFakeHlClient(), now: () => clock }),
+    hlClient: makeFakeHlClient(),
+    now: () => clock,
+    log: line => logs.push(line),
+  });
+  engine.saveSettings({ expectedRevision: 1, settings: { mode: 'shadow', maxSingleNotionalUsd: 500, maxQuoteAgeMs: 15_000 } }, 'p111-s1', 's1');
+  // 先保存 evt2 再保存 evt1（updatedAt 更大），确保 listAutoRules() ORDER BY updated_at DESC 时 evt1 排在第一位执行
+  engine.saveAutoRule({
+    eventId: evt2.id, enabled: true, mode: 'shadow', expectedEntryTerms: autoEntryTerms(evt2),
+    sliceNotionalUsd: 400, maxTotalNotionalUsd: 800, minNetYieldBp: 10, entryLeadMinutes: 180,
+  }, 'p111-r2', 's1');
+  clock += 1_000;
+  engine.saveAutoRule({
+    eventId: evt1.id, enabled: true, mode: 'shadow', expectedEntryTerms: autoEntryTerms(evt1),
+    sliceNotionalUsd: 400, maxTotalNotionalUsd: 800, minNetYieldBp: 10, entryLeadMinutes: 180,
+  }, 'p111-r1', 's1');
+
+  // 1. 调低全局 maxSingleNotionalUsd 至 200（低于既有规则 sliceNotionalUsd=400），且规则 1 执行耗时推进时钟 40s
+  engine.saveSettings({ expectedRevision: 2, settings: { maxSingleNotionalUsd: 200 } }, 'p111-s2', 's1');
+  await engine.refreshQuotes(signal);
+  advanceOnFirstFetch = true;
+  await engine.evaluateAutoRules(signal);
+  advanceOnFirstFetch = false;
+
+  // 规则 1 必须按 200 钳制成功建仓（而非 400 invalid_notional 卡死）
+  const p1 = store.listActivePositions().find(p => p.eventId === evt1.id);
+  assert.ok(p1, '调低 maxSingleNotionalUsd 后自动规则必须钳制 slice 并成功建仓');
+  assert.ok(p1.notionalLeg1Usd <= 200.01);
+  // 规则 2 在规则 1 耗时 40s 后使用最新 now() 评估，缓存行情已过期 40s > 15s，因此不会用陈旧行情开仓
+  assert.equal(store.listActivePositions().some(p => p.eventId === evt2.id), false);
+  assert.match(store.getAutoRuleByEvent(evt2.id)?.lastAction ?? '', /过期/);
+
+  // 2. P2-8: 相同受阻/异常在 30s/60s 内连续多轮调度 -> 日志 60s 内仅记 1 次、状态写盘 30s 内节流
+  engine.saveAutoRule({ eventId: evt1.id, enabled: false }, 'p111-off1', 's1');
+  await engine.refreshQuotes(signal);
+  forceFetchError = true;
+  logs.length = 0;
+  statusWrites = 0;
+  await engine.evaluateAutoRules(signal);
+  const logsAfterFirst = logs.length;
+  const writesAfterFirst = statusWrites;
+  assert.equal(logsAfterFirst, 1);
+  assert.equal(writesAfterFirst, 1);
+
+  clock += 5_000;
+  await engine.refreshQuotes(signal);
+  await engine.evaluateAutoRules(signal);
+  clock += 5_000;
+  await engine.refreshQuotes(signal);
+  await engine.evaluateAutoRules(signal);
+  assert.equal(logs.length, 1, '相同异常日志 60s 内不得重复刷屏');
+  assert.equal(statusWrites, 1, '相同受阻状态 30s 内不得重复写 SQLite');
+
+  clock += 31_000;
+  await engine.refreshQuotes(signal);
+  await engine.evaluateAutoRules(signal);
+  assert.equal(statusWrites, 2, '超过 30s 后应允许刷新状态心跳');
+  assert.equal(logs.length, 1, '未满 60s 日志仍受限频');
+
+  clock += 30_000;
+  await engine.refreshQuotes(signal);
+  await engine.evaluateAutoRules(signal);
+  assert.equal(logs.length, 2, '超过 60s 后应再次记录持续异常日志');
+});
+
+test('#48 P2-6, P2-7 & P2-9: Shadow L2 滑点/部分成交、HL 429 指数退避（写接口不重试）与 MarketFeed 未来时钟跳变回拨恢复', async t => {
+  // 1. P2-6: Shadow L2 多档 VWAP 滑点、薄盘部分成交按比例对冲及无深度拒单
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-p26-'));
+  let clock = Date.UTC(2026, 11, 28, 22, 0, 0);
+  const store = openExDivStore(dir, () => clock);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  store.upsertEvent({
+    id: 'ev-p26', path: 'B', name: 'Shadow L2', issuer: 'test', exDate: '2026-12-29',
+    cutoffUtcMs: clock + 3 * 3_600_000,
+    leg1: { venue: 'binance', symbol: 'AAAUSDT', openSide: 'short', dividendUsd: 2.0, notionalRatio: 1 },
+    leg2: { venue: 'binance', symbol: 'BBBUSDT', openSide: 'short', dividendUsd: 0, notionalRatio: 1 },
+    exemptionStatus: 'verified', notes: '', builtin: false, enabled: true, createdAt: clock, updatedAt: clock,
+  });
+  let leg1Bids = [{ price: 25.00, size: 4 }, { price: 24.95, size: 6 }];
+  const leg2Bids = [{ price: 25.00, size: 100 }];
+  const baseFeed = makeFakeFeed(() => clock);
+  const feed: ExDivMarketFeed = {
+    ...baseFeed,
+    async fetchEventQuote(ev, sig) {
+      const q = await baseFeed.fetchEventQuote(ev, sig);
+      return {
+        ...q,
+        leg1: { ...q.leg1!, bid: 25.00, ask: 25.02, mid: 25.01, bids: leg1Bids, asks: [{ price: 25.02, size: 100 }] },
+        leg2: { ...q.leg2!, bid: 25.00, ask: 25.02, mid: 25.01, bids: leg2Bids, asks: [{ price: 25.02, size: 100 }] },
+      };
+    },
+  };
+  const engine = createExDivEngine({
+    store, feed,
+    accounts: createExDivAccounts({ dataDir: dir, hlClient: makeFakeHlClient(), now: () => clock }),
+    hlClient: makeFakeHlClient(),
+    now: () => clock,
+  });
+
+  // 1a. 多档 VWAP：卖 10 股，4@25.00 + 6@24.95 -> 均价 24.97
+  const prvVwap = await engine.previewOpen({ eventId: 'ev-p26', notionalLeg1Usd: 250, mode: 'shadow' }, signal);
+  const resVwap = await engine.executeOpen({ requestId: 'p26-vwap', previewId: prvVwap.previewId }, 'p26-vwap', 's1', signal) as { position: ExDivPosition };
+  assert.equal(resVwap.position.leg1Qty, '10');
+  assert.ok(Math.abs(resVwap.position.leg1EntryPrice - 24.97) < 1e-6);
+
+  // 1b. 薄盘部分成交：保护价内仅 4 股，后档跌出保护限价 -> Leg1 部分成交 4 股，Leg2 按比例对冲
+  leg1Bids = [{ price: 25.00, size: 4 }, { price: 20.00, size: 100 }];
+  const prvPart = await engine.previewOpen({ eventId: 'ev-p26', notionalLeg1Usd: 250, mode: 'shadow' }, signal);
+  const resPart = await engine.executeOpen({ requestId: 'p26-part', previewId: prvPart.previewId }, 'p26-part', 's1', signal) as { job: ExDivJob };
+  assert.equal(resPart.job.status, 'completed');
+  assert.equal(resPart.job.legs[0]?.status, 'partial');
+  assert.equal(resPart.job.legs[0]?.filledQty, '4');
+  assert.equal(resPart.job.legs[1]?.filledQty, '4');
+
+  // 2. P2-7: HL 只读 info() 遇 429 指数退避重试成功；写接口 placeIocOrder 遇 429 绝不重试
+  let infoAttempts = 0;
+  let writeAttempts = 0;
+  const delays: number[] = [];
+  const cli429 = createHlXyzClient({
+    sleep: async ms => { delays.push(ms); },
+    fetchImpl: (async (urlRaw: string | URL) => {
+      const url = String(urlRaw);
+      if (url.includes('/info')) {
+        infoAttempts++;
+        if (infoAttempts <= 2) return new Response('rate limited', { status: 429, headers: { 'retry-after': '1' } });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      writeAttempts++;
+      return new Response('rate limited', { status: 429 });
+    }) as typeof fetch,
+  });
+  const infoRes = await cli429.info({ type: 'perpDexs' }, signal);
+  assert.deepEqual(infoRes, { ok: true });
+  assert.equal(infoAttempts, 3);
+  assert.equal(delays.length, 2);
+  const key = { address: TEST_USER_ADDR, agent: TEST_AGENT_ADDR, privateKey: TEST_AGENT_KEY, validUntil: clock + 86_400_000 };
+  const writeRes = await cli429.placeIocOrder({
+    key, assetId: 110_001, szDecimals: 2, coin: 'xyz:URNM', side: 'short', price: 48, size: 1, reduceOnly: false,
+    cloid: '0x' + 'bb'.repeat(16), signal,
+  });
+  assert.equal(writeAttempts, 1, '下单写接口遇 429 绝不可自动重试');
+  assert.equal(writeRes.outcome, 'uncertain');
+
+  // 3. P2-9: MarketFeed 遭遇墙钟前跳 +60s 后再回拨 -60s：缓存立即标 stale / 清出，下次刷新立即覆写恢复新鲜
+  let feedClock = Date.UTC(2026, 11, 28, 22, 0, 0) + 60_000;
+  const realFeed = createExDivMarketFeed({
+    now: () => feedClock,
+    fetchImpl: (async (urlRaw: string | URL) => {
+      const url = String(urlRaw);
+      if (url.includes('/fapi/v1/exchangeInfo')) {
+        return new Response(JSON.stringify({
+          symbols: [
+            { symbol: 'AAAUSDT', filters: [{ filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' }, { filterType: 'PRICE_FILTER', tickSize: '0.01' }, { filterType: 'MIN_NOTIONAL', notional: '5' }] },
+            { symbol: 'BBBUSDT', filters: [{ filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' }, { filterType: 'PRICE_FILTER', tickSize: '0.01' }, { filterType: 'MIN_NOTIONAL', notional: '5' }] },
+          ],
+        }), { status: 200 });
+      }
+      if (url.includes('/fapi/v1/fundingInfo')) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes('/fapi/v1/depth')) return new Response(JSON.stringify({ bids: [['25', '100']], asks: [['25.02', '100']], E: feedClock }), { status: 200 });
+      if (url.includes('/fapi/v1/premiumIndex')) {
+        return new Response(JSON.stringify({ markPrice: '25.01', indexPrice: '25', lastFundingRate: '0', nextFundingTime: feedClock + 3_600_000, time: feedClock }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ quoteVolume: '1000000' }), { status: 200 });
+    }) as typeof fetch,
+  });
+  const evtP29: ExDivEvent = {
+    id: 'ev-p29', path: 'B', name: 'Clock Jump', issuer: 'test', exDate: '2026-12-29',
+    cutoffUtcMs: feedClock + 86_400_000,
+    leg1: { venue: 'binance', symbol: 'AAAUSDT', openSide: 'short', dividendUsd: 1, notionalRatio: 1 },
+    leg2: { venue: 'binance', symbol: 'BBBUSDT', openSide: 'short', dividendUsd: 0, notionalRatio: 1 },
+    exemptionStatus: 'verified', notes: '', builtin: false, enabled: true, createdAt: feedClock, updatedAt: feedClock,
+  };
+  await realFeed.refreshEvents([evtP29], signal);
+  assert.equal(realFeed.getCachedQuote(evtP29.id)?.stale, false);
+
+  // NTP 墙钟回拨 60s：缓存中未来时间戳报价不得继续被当作新鲜报价
+  feedClock -= 60_000;
+  assert.equal(realFeed.getCachedQuote(evtP29.id)?.stale, true);
+  assert.equal(realFeed.getCachedBinanceQuote?.('AAAUSDT'), null);
+
+  // 下一轮刷新必须立即覆写旧未来缓存并恢复 stale: false
+  await realFeed.refreshEvents([evtP29], signal);
+  assert.equal(realFeed.getCachedQuote(evtP29.id)?.stale, false);
+  assert.equal(realFeed.getCachedQuote(evtP29.id)?.fetchedAt, feedClock);
+  assert.ok(realFeed.getCachedBinanceQuote?.('AAAUSDT') !== null);
 });

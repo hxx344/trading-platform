@@ -1,7 +1,8 @@
 // 除息套利服务生命周期管理器（docs/exdiv-arb.md）。
 // 常驻挂载，不依赖 config.json 配置；独立 SQLite（exdiv-arb.sqlite）与 600 权限凭据文件，
 // 暴露 L205 隔离接口（usesOilBinance / busySymbols / oilSwitchBlockers / hlSignerAddresses）供主服务双向互锁。
-import type { AccountBinding } from '../contracts.ts';
+import { ContractError, type AccountBinding } from '../contracts.ts';
+import { isZero } from '../decimal.ts';
 import type { RunContext } from '../executor-module.ts';
 import { createBinanceConnector } from '../live/binance.ts';
 import type { FetchLike } from '../live/http.ts';
@@ -52,7 +53,14 @@ export interface ExDivArbManager {
 export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
   const now = options.now ?? Date.now;
   const log = options.log ?? (() => {});
-  const notify = options.notify ?? (() => {});
+  const rawNotify = options.notify ?? (() => {});
+  const safeNotify = (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string): void => {
+    try {
+      rawNotify(category, text);
+    } catch (err) {
+      log(`除息套利通知发送失败（已隔离）：${sanitizeErrorText(err)}`);
+    }
+  };
 
   // BP1-4: 建库异常严格 fail-closed 降级本模块，绝不拖垮主服务其余交易/监控模块
   let store: ExDivStore;
@@ -61,7 +69,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
   } catch (err) {
     const reason = sanitizeErrorText(err);
     log(`除息套利状态库打开失败，模块以降级模式运行（不影响其他模块）：${reason}`);
-    notify('exdiv-arb-fault', `【除息套利降级】状态库 exdiv-arb.sqlite 无法打开，本模块已停用写入：${reason}`);
+    safeNotify('exdiv-arb-fault', `【除息套利降级】状态库 exdiv-arb.sqlite 无法打开，本模块已停用写入：${reason}`);
     return {
       engine: undefined,
       degradedReason: reason,
@@ -111,6 +119,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
     verifyBinance,
     ...(options.otherWallets ? { otherWallets: options.otherWallets } : {}),
     activeLiveGuard: target => engineRef?.activeLiveAccountGuard(target) ?? null,
+    matchesActiveHlAccount: candidate => engineRef?.matchesActiveHlAccount(candidate) ?? false,
     now,
   });
 
@@ -131,24 +140,23 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
         if (targetSet.size === 0) return [];
         const conflicts: string[] = [];
         try {
-          if (oilL205Connector.nativePositions) {
-            const snap = await oilL205Connector.nativePositions(options.oilBinanceBinding!, { symbols: [...targetSet], signal });
-            for (const pos of snap.positions) {
-              if (targetSet.has(pos.symbol) && Number(pos.quantity) !== 0) {
-                conflicts.push(`${pos.symbol} 在共享 Binance 账户已有远端持仓（${pos.side} ${pos.quantity}）`);
-              }
+          // P1-6: 使用未过滤的 account() 读取目标合约全部实盘持仓与活动/条件挂单，防止跳过非 TRADING 或白名单外实盘仓（fail-open）
+          const snap = await oilL205Connector.account(options.oilBinanceBinding!, [...targetSet], { signal });
+          for (const pos of snap.positions) {
+            if (targetSet.has(pos.symbol) && !isZero(pos.quantity)) {
+              conflicts.push(`${pos.symbol} 在共享 Binance 账户已有远端持仓（${pos.side} ${pos.quantity}）`);
             }
           }
-          if (oilL205Connector.allOpenOrderSymbols) {
-            const openSyms = await oilL205Connector.allOpenOrderSymbols(options.oilBinanceBinding!, { signal });
-            for (const sym of openSyms) {
-              if (targetSet.has(sym)) {
-                conflicts.push(`${sym} 在共享 Binance 账户已有未结远端挂单`);
-              }
-            }
+          const openSyms = new Set<string>();
+          for (const ord of snap.openOrders) {
+            if (targetSet.has(ord.symbol)) openSyms.add(ord.symbol);
+          }
+          for (const sym of openSyms) {
+            conflicts.push(`${sym} 在共享 Binance 账户已有未结远端挂单`);
           }
         } catch (err) {
-          conflicts.push(`无法核查共享 Binance 远端持仓/挂单（fail-closed）：${sanitizeErrorText(err)}`);
+          // P1-6: 瞬态读错/超时/5xx 返回 503 l205_store_unavailable，严禁压成 409 l205_conflict 永久毒化 trade_requests
+          throw new ContractError(503, 'l205_store_unavailable', `无法核查共享 Binance 远端持仓/挂单（fail-closed）：${sanitizeErrorText(err)}`);
         }
         return conflicts;
       }

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { ContractError } from '../src/contracts.ts';
 import type { OptionsEngine } from '../src/options/engine.ts';
 import { optionsViews } from '../src/service/options.ts';
-import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatDte, formatExpiryOption, hedgePlanLines, hedgeTaskLine, isOptionsMarketStale, isOptionsReadStale, isRfqExecutionPending, marketPath, normalizeTrackedGroups, OPTIONS_QUOTE_STALE_MS, optionsReadProblem, parseHedgeRatio, legWord, m50Summary, rfqEstimatedServerNow, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, expiryBound, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, planFigures, planLimit, taskSummary, validateFetchedExpiryRows } from '../web/src/options/options-form.ts';
+import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatAllowanceNumber, formatDte, formatExpiryOption, formatPlanFloor, hedgePlanLines, hedgeTaskLine, isOptionsMarketStale, isOptionsReadStale, isRfqExecutionPending, marketPath, normalizeTrackedGroups, OPTIONS_QUOTE_STALE_MS, optionsReadProblem, parseHedgeRatio, legWord, m50Summary, planBaseNet, planPctAvailable, planPctBase, resolvePlanAllowance, rfqEstimatedServerNow, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, expiryBound, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, planFigures, planLimit, taskSummary, validateFetchedExpiryRows } from '../web/src/options/options-form.ts';
 import type { ChainRow, Execution, OrderRow, PerformanceGroup, PerformanceView, Plan, PreviewLeg, RfqQuote, Task } from '../web/src/options/options-types.ts';
 
 const PLAN: Plan = {
@@ -36,19 +36,134 @@ test('期权页面表单：数量只收正数（最多 8 位小数），计划�
   assert.equal(normalizeTrackedGroups({ tracked: { groupId: 'legacy01', mode: 'ai_custom', legs: [{ symbol: 'BTC-15NOV26-100000-C', side: 'Buy', size: '0.1' }] } }).length, 1);
 
   const kept = startBody(PLAN, 'req-0000-0001', '');
-  assert.ok('body' in kept);
+  assert.ok('body' in kept && kept.body.minNetIncomeUsd === 98 && !('maxNetCostUsd' in kept.body));
   await views.start(kept.body);
-  const typed = startBody(PLAN, 'req-0000-0002', ' 90.5 ');
+  const typed = startBody(PLAN, 'req-0000-0002', ' 7.5 ', 'usd');
   assert.ok('body' in typed && typed.body.minNetIncomeUsd === 90.5);
   await views.start(typed.body);
-  const closing = startBody({ ...PLAN, operation: 'close', minNetIncomeUsd: null, maxNetCostUsd: 40 }, 'req-0000-0003', '-5');
-  assert.ok('body' in closing && closing.body.maxNetCostUsd === -5 && !('minNetIncomeUsd' in closing.body));
-  await views.start(closing.body);
-  assert.equal(calls.length, 6);
-  for (const bad of ['abc', '1e3', '99999999', '--1']) assert.ok('error' in startBody(PLAN, 'req-0000-0004', bad));
+  const openPct = startBody(PLAN, 'req-0000-0002b', '10', 'pct');
+  assert.ok('body' in openPct && openPct.body.minNetIncomeUsd === 88.2);
+  await views.start(openPct.body);
+
+  // Close with net income (+23.32 USD): allowance reduces min net income and can cross into net cost without user typing negatives.
+  const creditClose: Plan = { ...PLAN, operation: 'close', estimatedGrossUsd: 25, estimatedFeeUsd: 1.68, estimatedNetUsd: 23.32, minNetIncomeUsd: null, maxNetCostUsd: -23.32 };
+  const closeZero = startBody(creditClose, 'req-0000-0003a', '0', 'usd');
+  assert.ok('body' in closeZero && closeZero.body.maxNetCostUsd === -23.32 && !('minNetIncomeUsd' in closeZero.body));
+  await views.start(closeZero.body);
+  const closeSlip = startBody(creditClose, 'req-0000-0003b', '5', 'usd');
+  assert.ok('body' in closeSlip && closeSlip.body.maxNetCostUsd === -18.32);
+  await views.start(closeSlip.body);
+  const closeCross = startBody(creditClose, 'req-0000-0003c', '30', 'usd');
+  assert.ok('body' in closeCross && closeCross.body.maxNetCostUsd === 6.68);
+  await views.start(closeCross.body);
+  const closePct = startBody(creditClose, 'req-0000-0003d', '10', 'pct');
+  assert.ok('body' in closePct && closePct.body.maxNetCostUsd === -20.988);
+  await views.start(closePct.body);
+
+  // Close with net cost (-40 USD): allowance increases accepted maxNetCostUsd.
+  const debitClose: Plan = { ...PLAN, operation: 'close', estimatedNetUsd: -40, minNetIncomeUsd: null, maxNetCostUsd: 40 };
+  const closeDebit = startBody(debitClose, 'req-0000-0003e', '5', 'usd');
+  assert.ok('body' in closeDebit && closeDebit.body.maxNetCostUsd === 45);
+  await views.start(closeDebit.body);
+  const closeDebitPct = startBody(debitClose, 'req-0000-0003f', '5', 'pct');
+  assert.ok('body' in closeDebitPct && closeDebitPct.body.maxNetCostUsd === 42);
+  await views.start(closeDebitPct.body);
+  assert.equal(calls.length, 12);
+
+  for (const bad of ['-1', '−5', 'abc', '1e3', '99999999', '--1', '.5', '5.']) {
+    assert.ok('error' in startBody(PLAN, 'req-0000-0004', bad, 'usd'), `USD 模式应拒绝 ${bad}`);
+  }
+  for (const bad of ['-1', '−2', '100.01', '150', 'abc', '1e2']) {
+    assert.ok('error' in startBody(PLAN, 'req-0000-0005', bad, 'pct'), `% 模式应拒绝 ${bad}`);
+  }
 });
 
-test('期权页面表单：对手价立即成交只对带对手价估算的开仓计划可选，勾选后请求体带 execution、数字与默认限制换成对手价估算', async () => {
+test('期权页面表单：允许让步纯函数处理 IEEE-754 边界、零净额禁用 %、底线文案与上下限拦截', () => {
+  const creditClose: Plan = { ...PLAN, operation: 'close', estimatedGrossUsd: 25, estimatedFeeUsd: 1.68, estimatedNetUsd: 23.32, minNetIncomeUsd: null, maxNetCostUsd: -23.32 };
+  assert.equal(planBaseNet(creditClose), 23.32);
+  assert.equal(planPctBase(creditClose), 23.32);
+  assert.equal(planPctAvailable(creditClose), true);
+
+  // 23.32 - 0.03 = 23.289999999999999 in IEEE-754; must resolve cleanly to 23.29 rather than 23.2899.
+  const ieee = resolvePlanAllowance(creditClose, '0.03', 'usd');
+  assert.equal(ieee.ok, true);
+  if (ieee.ok) {
+    assert.equal(ieee.resultingNetUsd, 23.29);
+    assert.equal(ieee.limitValue, -23.29);
+  }
+
+  // Exact breakeven floor: 23.32 - 23.32 = 0 (never -0).
+  const exactZero = resolvePlanAllowance(creditClose, '23.32', 'usd');
+  assert.equal(exactZero.ok, true);
+  if (exactZero.ok) {
+    assert.equal(Object.is(exactZero.resultingNetUsd, 0), true);
+    assert.equal(Object.is(exactZero.limitValue, 0), true);
+    const floor = formatPlanFloor(exactZero);
+    assert.equal(floor.headline, '不低于 0 USD（不接受净支出）');
+    assert.equal(floor.tone, 'neutral');
+  }
+
+  // Crossing from net income to net cost renders natural wording without negative sign.
+  const flipped = resolvePlanAllowance(creditClose, '30', 'usd');
+  assert.equal(flipped.ok, true);
+  if (flipped.ok) {
+    const floor = formatPlanFloor(flipped);
+    assert.equal(floor.headline, '最多净支出 6.68 USD');
+    assert.equal(floor.tone, 'loss');
+    assert.match(floor.detail, /预估 \+23\.32 USD 最多让步 30 USD/);
+  }
+
+  // Percentage mode renders transparent base & converted USD allowance.
+  const pct = resolvePlanAllowance(creditClose, '10', 'pct');
+  assert.equal(pct.ok, true);
+  if (pct.ok) {
+    assert.equal(pct.resultingNetUsd, 20.988);
+    assert.equal(pct.limitValue, -20.988);
+    const floor = formatPlanFloor(pct);
+    assert.equal(floor.headline, '最低净收入 +20.988 USD');
+    assert.equal(floor.tone, 'profit');
+    assert.match(floor.detail, /23\.32 USD × 10% = 让步 2\.332 USD/);
+  }
+
+  // Tiny positive allowance (< 0.0001) never displays misleading "让步 0 USD".
+  const tiny = resolvePlanAllowance(creditClose, '0.00001', 'usd');
+  assert.equal(tiny.ok, true);
+  if (tiny.ok) {
+    assert.equal(tiny.resultingNetUsd, 23.3199);
+    assert.match(formatPlanFloor(tiny).detail, /< 0\.0001 USD/);
+  }
+  assert.equal(formatAllowanceNumber(-0), '0');
+
+  // Zero-net and sub-0.0001 floating dust plans disable % mode but still allow USD mode.
+  for (const zeroPlan of [
+    { ...PLAN, estimatedNetUsd: 0, minNetIncomeUsd: 0 },
+    { ...PLAN, estimatedNetUsd: 1e-13, minNetIncomeUsd: 1e-13 },
+  ]) {
+    assert.equal(planPctAvailable(zeroPlan), false);
+    const pctDenied = resolvePlanAllowance(zeroPlan, '5', 'pct');
+    assert.equal(pctDenied.ok, false);
+    if (!pctDenied.ok) assert.match(pctDenied.error, /预估净额为 0/);
+    const usdOk = resolvePlanAllowance(zeroPlan, '5', 'usd');
+    assert.equal(usdOk.ok, true);
+    if (usdOk.ok) assert.equal(usdOk.limitValue, -5);
+  }
+
+  // Explicit error messages for negatives, >100%, resulting floor > 10M, and NaN plan net.
+  const neg = resolvePlanAllowance(PLAN, '-5', 'usd');
+  assert.equal(neg.ok, false);
+  if (!neg.ok) assert.match(neg.error, /不能为负数/);
+  const overPct = resolvePlanAllowance(PLAN, '101', 'pct');
+  assert.equal(overPct.ok, false);
+  if (!overPct.ok) assert.match(overPct.error, /100%/);
+  const hugeDebit: Plan = { ...PLAN, estimatedNetUsd: -9_999_995, minNetIncomeUsd: -9_999_995 };
+  const overflow = resolvePlanAllowance(hugeDebit, '10', 'usd');
+  assert.equal(overflow.ok, false);
+  if (!overflow.ok) assert.match(overflow.error, /10,000,000 USD/);
+  const badPlan: Plan = { ...PLAN, estimatedNetUsd: Number.NaN, minNetIncomeUsd: null };
+  assert.equal(resolvePlanAllowance(badPlan, '0', 'usd').ok, false);
+});
+
+test('期权页面表单：对手价立即成交只对带对手价估算的开仓计划可选，勾选后请求体带 execution、数字与默认底线换成对手价估算', async () => {
   const far = { prices: { A: 110, B: 40 }, estimatedGrossUsd: 70, estimatedFeeUsd: 3, estimatedNetUsd: 67, minNetIncomeUsd: 66.99996, thin: ['B'] };
   const plan: Plan = { ...PLAN, taker: far };
   assert.equal(takerAvailable(PLAN), false);
@@ -57,24 +172,31 @@ test('期权页面表单：对手价立即成交只对带对手价估算的开�
   assert.equal(planLimit(plan), 98);
   assert.equal(planLimit(plan, true), 66.99996);
   assert.equal(planLimit(PLAN, true), 98);
+  assert.equal(planBaseNet(plan, true), 66.99996);
   const passive = planFigures(plan, false), taker = planFigures(plan, true);
   assert.deepEqual([passive.price('A', 120), passive.grossUsd, passive.feeUsd, passive.netUsd], [120, 100, 2, 98]);
   assert.deepEqual([taker.price('A', 120), taker.price('C', 9), taker.grossUsd, taker.feeUsd, taker.netUsd], [110, 9, 70, 3, 67]);
   assert.deepEqual(planFigures(PLAN, true).netUsd, 98);
 
   const { calls, views } = captured();
-  const chosen = startBody(plan, 'req-0000-0011', '66.9999', true);
+  const chosen = startBody(plan, 'req-0000-0011', '0', 'usd', true);
   assert.ok('body' in chosen);
   assert.deepEqual(chosen.body, { planId: plan.planId, requestId: 'req-0000-0011', confirmLive: true, execution: 'taker', minNetIncomeUsd: 66.9999 });
   await views.start(chosen.body);
-  const untouched = startBody(plan, 'req-0000-0012', '', true);
-  assert.ok('body' in untouched && untouched.body.execution === 'taker');
-  // Not ticked, or a plan without the estimate: the request is exactly what it was before the option existed.
-  for (const built of [startBody(plan, 'req-0000-0013', '', false), startBody(PLAN, 'req-0000-0013', '', true)]) {
+  const takerPct = startBody(plan, 'req-0000-0011b', '2', 'pct', true);
+  assert.ok('body' in takerPct && takerPct.body.execution === 'taker' && takerPct.body.minNetIncomeUsd === 65.6599);
+  await views.start(takerPct.body);
+  const untouched = startBody(plan, 'req-0000-0012', '', 'usd', true);
+  assert.ok('body' in untouched && untouched.body.execution === 'taker' && untouched.body.minNetIncomeUsd === 66.9999);
+  // Not ticked, or a plan without the estimate: no execution field, and passive floor is sent.
+  for (const built of [startBody(plan, 'req-0000-0013', '', 'usd', false), startBody(PLAN, 'req-0000-0013', '', 'usd', true)]) {
     assert.ok('body' in built);
-    assert.deepEqual(built.body, { planId: plan.planId, requestId: 'req-0000-0013', confirmLive: true });
+    assert.deepEqual(built.body, { planId: plan.planId, requestId: 'req-0000-0013', confirmLive: true, minNetIncomeUsd: 98 });
   }
-  assert.deepEqual(calls, [{ planId: plan.planId, requestId: 'req-0000-0011', confirmLive: true, execution: 'taker', minNetIncomeUsd: 66.9999 }]);
+  assert.deepEqual(calls, [
+    { planId: plan.planId, requestId: 'req-0000-0011', confirmLive: true, execution: 'taker', minNetIncomeUsd: 66.9999 },
+    { planId: plan.planId, requestId: 'req-0000-0011b', confirmLive: true, execution: 'taker', minNetIncomeUsd: 65.6599 },
+  ]);
   await assert.rejects(async () => views.start({ planId: plan.planId, requestId: 'req-0000-0014', confirmLive: true, execution: 'market' }));
   await assert.rejects(async () => views.start({ planId: plan.planId, requestId: 'req-0000-0015', confirmLive: true, execution: true }));
 });

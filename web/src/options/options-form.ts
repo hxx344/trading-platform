@@ -320,18 +320,20 @@ export function hedgeTaskLine(hedge: Hedge): { label: string; tone: 'profit' | '
   return { label, tone, detail: parts.join(' · ') };
 }
 
+export type AllowanceUnit = 'usd' | 'pct';
+export const PCT_ALLOWANCE_PRESETS = ['0', '1', '2', '5', '10'] as const;
+const MAX_NET_LIMIT_USD = 10_000_000;
+const PCT_BASE_MIN_USD = 1e-4;
+
+const normalizeZero = (value: number): number => Object.is(value, -0) || value === 0 ? 0 : value;
+
 /**
- * The net limit typed in the confirmation: an opening's lowest accepted net income, a closing's highest accepted net
- * cost (both after the estimated fees). Empty keeps the plan's own limit; anything else must be a finite number.
+ * Floors toward the looser net side (lower net income / higher net cost) to 4 decimals.
+ * The +1e-6 scaled offset absorbs IEEE-754 decimal arithmetic noise (1e-10 USD < engine EPSILON 1e-9)
+ * without making the resulting limit stricter than the plan's own estimate.
  */
-export function startBody(plan: Plan, requestId: string, limitText: string, taker = false): { body: Record<string, unknown> } | { error: string } {
-  const text = limitText.trim().replace(/^−/, '-');
-  const body: Record<string, unknown> = { planId: plan.planId, requestId, confirmLive: true, ...(takerAvailable(plan) && taker ? { execution: 'taker' } : {}) };
-  if (text === '') return { body };
-  if (!/^-?\d+(\.\d+)?$/.test(text) || !Number.isFinite(Number(text)) || Math.abs(Number(text)) > 10_000_000) return { error: '净价限制须为数字（USD）' };
-  body[plan.operation === 'open' ? 'minNetIncomeUsd' : 'maxNetCostUsd'] = Number(text);
-  return { body };
-}
+const floorNet4 = (value: number): number => normalizeZero(Math.floor(value * 10_000 + 1e-6) / 10_000);
+
 /** 「对手价立即成交」 is offered for an opening whose plan carries the far-side estimate. */
 export const takerAvailable = (plan: Plan): boolean => plan.operation === 'open' && plan.taker !== undefined;
 export const planLimit = (plan: Plan, taker = false): number | null => plan.operation === 'open' ? (takerAvailable(plan) && taker ? plan.taker!.minNetIncomeUsd : plan.minNetIncomeUsd) : plan.maxNetCostUsd;
@@ -342,16 +344,128 @@ export function planFigures(plan: Plan, taker: boolean): { price: (symbol: strin
     ? { price: (symbol, passive) => far.prices[symbol] ?? passive, grossUsd: far.estimatedGrossUsd, feeUsd: far.estimatedFeeUsd, netUsd: far.estimatedNetUsd }
     : { price: (_symbol, passive) => passive, grossUsd: plan.estimatedGrossUsd, feeUsd: plan.estimatedFeeUsd, netUsd: plan.estimatedNetUsd };
 }
+
 /**
- * Formats a numeric net limit to 4 decimals without scientific notation, so startBody always accepts untouched defaults.
- * Rounds away from the plan's own estimate (an opening's lowest income down, a closing's highest cost up): a default
- * rounded the other way is stricter than the plan it came from and the engine refuses the first order.
+ * Signed estimated net USD (positive = net income, negative = net cost) shared by opening and closing plans.
+ * Anchors to the plan's own numeric limit when present (negated for close) so UI floor and backend reserveNet stay aligned.
  */
-export function formatPlanLimit(value: number | null, operation: Plan['operation']): string {
-  if (value === null || !Number.isFinite(value)) return '';
-  const rounded = (operation === 'open' ? Math.floor(value * 10_000) : Math.ceil(value * 10_000)) / 10_000;
-  const fixed = rounded.toFixed(4).replace(/\.?0+$/, '');
-  return fixed === '-0' ? '0' : fixed;
+export function planBaseNet(plan: Plan, taker = false): number {
+  const limit = planLimit(plan, taker);
+  if (limit !== null && Number.isFinite(limit)) return normalizeZero(plan.operation === 'open' ? limit : -limit);
+  return normalizeZero(planFigures(plan, taker).netUsd);
+}
+
+export const planPctBase = (plan: Plan, taker = false): number => {
+  const base = planBaseNet(plan, taker);
+  return Number.isFinite(base) ? Math.abs(base) : 0;
+};
+
+export const planPctAvailable = (plan: Plan, taker = false): boolean => {
+  const base = planPctBase(plan, taker);
+  return Number.isFinite(base) && base >= PCT_BASE_MIN_USD;
+};
+
+export interface PlanAllowanceOk {
+  ok: true;
+  unit: AllowanceUnit;
+  inputValue: number;
+  baseNetUsd: number;
+  pctBaseUsd: number;
+  allowanceUsd: number;
+  resultingNetUsd: number;
+  limitField: 'minNetIncomeUsd' | 'maxNetCostUsd';
+  limitValue: number;
+}
+
+export type PlanAllowanceResult = PlanAllowanceOk | { ok: false; error: string };
+
+/**
+ * Converts a non-negative slippage/concession allowance (USD or % of |baseNetUsd|) into the signed resulting net floor
+ * and the exact backend wire limit (`minNetIncomeUsd` for open, `maxNetCostUsd` for close). Single source of truth for
+ * both the dialog preview and submission body.
+ */
+export function resolvePlanAllowance(
+  plan: Plan,
+  allowanceText: string,
+  unit: AllowanceUnit = 'usd',
+  taker = false,
+): PlanAllowanceResult {
+  const baseNetUsd = planBaseNet(plan, taker);
+  if (!Number.isFinite(baseNetUsd)) return { ok: false, error: '当前方案缺少有效预估净额，请重新核对' };
+  const pctBaseUsd = Math.abs(baseNetUsd);
+  const pctOk = pctBaseUsd >= PCT_BASE_MIN_USD;
+  if (unit === 'pct' && !pctOk) return { ok: false, error: '预估净额为 0，请改用 USD 输入允许让步' };
+
+  const text = allowanceText.trim();
+  let inputValue = 0;
+  if (text !== '') {
+    if (/^[-−]/.test(text)) return { ok: false, error: '允许让步不能为负数' };
+    if (!/^\d+(\.\d+)?$/.test(text)) return { ok: false, error: unit === 'pct' ? '允许让步比例须为非负数字（%）' : '允许让步须为非负数字（USD）' };
+    inputValue = Number(text);
+    if (!Number.isFinite(inputValue)) return { ok: false, error: unit === 'pct' ? '允许让步比例无效' : '允许让步无效' };
+    if (unit === 'pct' && inputValue > 100) return { ok: false, error: '允许让步比例不能超过 100%，更大让步请改用 USD 输入' };
+    if (unit === 'usd' && inputValue > MAX_NET_LIMIT_USD) return { ok: false, error: '允许让步不能超过 10,000,000 USD' };
+  }
+
+  const allowanceUsd = normalizeZero(unit === 'pct' ? pctBaseUsd * (inputValue / 100) : inputValue);
+  if (!Number.isFinite(allowanceUsd)) return { ok: false, error: '允许让步换算超出有效范围' };
+
+  const rawNetUsd = baseNetUsd - allowanceUsd;
+  const resultingNetUsd = floorNet4(rawNetUsd);
+  if (!Number.isFinite(resultingNetUsd) || Math.abs(resultingNetUsd) > MAX_NET_LIMIT_USD) {
+    return { ok: false, error: '允许让步过大，换算后的成交底线超出上限（10,000,000 USD）' };
+  }
+
+  const limitField = plan.operation === 'open' ? 'minNetIncomeUsd' : 'maxNetCostUsd';
+  const limitValue = normalizeZero(plan.operation === 'open' ? resultingNetUsd : -resultingNetUsd);
+  return { ok: true, unit, inputValue, baseNetUsd, pctBaseUsd, allowanceUsd, resultingNetUsd, limitField, limitValue };
+}
+
+export const formatAllowanceNumber = (value: number): string => normalizeZero(value).toLocaleString('en-US', { maximumFractionDigits: 4 });
+const formatPositiveMagnitude = (value: number): string => value > 0 && value < 0.0001 ? '< 0.0001' : formatAllowanceNumber(value);
+
+export function formatPlanFloor(resolved: PlanAllowanceOk, taker = false): { headline: string; detail: string; tone: 'profit' | 'loss' | 'neutral' } {
+  const { resultingNetUsd, baseNetUsd, pctBaseUsd, allowanceUsd, unit, inputValue } = resolved;
+  const absText = formatAllowanceNumber(Math.abs(resultingNetUsd));
+  const headline = resultingNetUsd > 0
+    ? `最低净收入 +${absText} USD`
+    : resultingNetUsd < 0
+      ? `最多净支出 ${absText} USD`
+      : '不低于 0 USD（不接受净支出）';
+  const tone = resultingNetUsd > 0 ? 'profit' : resultingNetUsd < 0 ? 'loss' : 'neutral';
+  const basisLabel = taker ? '对手价预估' : '当前预估';
+  const detail = unit === 'pct'
+    ? inputValue === 0
+      ? `含预估手续费 · 按${basisLabel}净额基数 ${formatAllowanceNumber(pctBaseUsd)} USD，当前不让步`
+      : `含预估手续费 · 按${basisLabel}净额基数 ${formatAllowanceNumber(pctBaseUsd)} USD × ${formatPositiveMagnitude(inputValue)}% = 让步 ${formatPositiveMagnitude(allowanceUsd)} USD`
+    : allowanceUsd === 0
+      ? `含预估手续费 · 按${basisLabel}净额不让步`
+      : `含预估手续费 · ${basisLabel} ${signedMoney(baseNetUsd)} 最多让步 ${formatPositiveMagnitude(allowanceUsd)} USD`;
+  return { headline, detail, tone };
+}
+
+/**
+ * Builds the task-start request body from the confirmation dialog's non-negative allowance (USD or %).
+ * Empty input is treated as 0 allowance; the wire field stays `minNetIncomeUsd` (open) / `maxNetCostUsd` (close).
+ */
+export function startBody(
+  plan: Plan,
+  requestId: string,
+  allowanceText: string,
+  unit: AllowanceUnit = 'usd',
+  taker = false,
+): { body: Record<string, unknown> } | { error: string } {
+  const takerOn = takerAvailable(plan) && taker;
+  const resolved = resolvePlanAllowance(plan, allowanceText, unit, takerOn);
+  if (!resolved.ok) return { error: resolved.error };
+  const body: Record<string, unknown> = {
+    planId: plan.planId,
+    requestId,
+    confirmLive: true,
+    ...(takerOn ? { execution: 'taker' } : {}),
+    [resolved.limitField]: resolved.limitValue,
+  };
+  return { body };
 }
 
 type PayoffInputLeg = Pick<PreviewLeg, 'side' | 'optionType' | 'strike' | 'qty'> & Partial<Omit<PreviewLeg, 'delta'>> & { delta?: number | null };

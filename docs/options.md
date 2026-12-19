@@ -523,3 +523,22 @@
   - SQLite 瞬时 `SQLITE_BUSY` 或磁盘写入错误时内存状态完整回滚，恢复后 `reconcileOnce()` 可无损续作并释放 L205 配额；浏览器离线、读错或快照超龄时前端 fail-closed 拦截开平仓与 RFQ 提交；目标到期日下线时拒绝污染缓存并提示重选。
   - **回滚版本**：**`v0.326.1`**（基线提交 `3729d78e`，`sudo bash install.sh --version v0.326.1`）。停盘并核清在途任务后可直接回退，无需迁移数据或改配置。
 - **范围外事项**：不修改 `src/service/options.ts` / `src/service/l205-wiring.ts`、不连接真实 Bybit 账户，验证基于本地替身与单元测试完成。
+
+## 确认弹窗净价限制改为「允许让步（USD / %）」（2026-12-20，R3，回滚版本 `v0.329.3`）
+
+### R3 变更前对齐
+
+- **风险定级**：**R3（高风险）** — 直接决定实盘开仓与平仓提交到 `/api/options/tasks` 的 `minNetIncomeUsd` / `maxNetCostUsd` 净价限制；任何方向反号、舍入偏严、百分比基数误算或待核态解锁都可能造成实盘滑点失控或异常拦单。
+- **用户可见行为**：
+  1. **开仓与平仓确认框统一改为「允许让步」**：取消原来的「最低接受的开仓净收入（负数表示最多净支出）」与「最多接受的平仓净支出（负数表示净收入）」反号输入，改为填写相对当前预估成交净额（含费）**最多接受变差多少**，支持切换 `USD` 与 `%` 两种单位，默认 `0 USD`（不自动放宽实盘滑点）。
+  2. **实时自然语言成交底线**：页面实时换算并醒目展示最终成交底线（如「最低净收入 +18.32 USD」「最多净支出 6.68 USD」「不低于 0 USD（不接受净支出）」）及换算明细，消除手算正负号；`%` 模式以 `|当前预估成交净额（含费）|` 为基数（上限 `100%`，并附 `0% / 1% / 2% / 5% / 10%` 快捷档位），预估净额为 0（`< 0.0001 USD`）时禁用 `%` 模式并提示改用 `USD`。
+  3. **单一数据源与宽松舍入**：界面展示的成交底线与提交给服务端的 `minNetIncomeUsd`（开仓）/ `maxNetCostUsd`（平仓）出自同一换算函数 `resolvePlanAllowance`；统一按 `floor((baseNetUsd - allowanceUsd) * 10000 + 1e-6) / 10000` 向宽松一侧保留 4 位小数，兼顾消除 IEEE-754 乘法抖动（偏差 `1e-10 USD` 低于引擎 `EPSILON = 1e-9 USD`）与 `0` 让步时不比计划估算更严。
+  4. **安全联动与待核态锁定**：修改让步值、点击快捷档位、切换 `USD / %` 或切换「对手价立即成交」均清空确认勾选；切换单位或切换对手价时同步将让步复位为 `0`（避免 `$50` 切到 `%` 变成 `50%` 或在对手价点差上静默叠加旧让步）；上次提交结果未知（`pending`）期间锁定让步输入、单位切换、快捷档位与对手价选项，保证用同一 `requestId` 重试时参数与指纹完全一致。
+- **影响面与待改文件**：
+  - 前端：`web/src/options/options-form.ts`、`web/src/options/OptionsPlanDialog.tsx`、`web/src/options/OptionsPage.tsx`、`web/src/options/options.css`。
+  - 测试与文档：`test/options-form.test.ts`、`test/options-ai-form.test.ts`、`web/browser/options-taker.test.mjs`、`docs/options.md`、`docs/reviews/2026-12-20-options-plan-allowance.md`。
+  - **保持不变**：不改 `src/options/*` 与 `src/service/options.ts` 后端契约、`reserveNet` / `takerPreflight` 校验、`options.sqlite` 表结构、定时开仓与 RFQ 流程。
+- **失败路径与回滚**：
+  - 负数（含 `-` / `−`）、非数字、科学计数法、`%` 超过 `100%`、零净额切 `%` 或换算底线超过 `±10,000,000 USD` 均在前端实时标错并禁用提交按钮，提交函数与后端 `optionsViews.start` 双重拦截；`pending` 态按原参数复发，不漂移请求指纹。
+  - **回滚版本**：**`v0.329.3`**（`sudo bash install.sh --version v0.329.3`）。仅改前端构建产物，回退无需停仓、改配置或迁移数据，刷新页面即可恢复旧版确认框。
+- **范围外事项**：不修改后端拒绝提示文案、不新增「不设净价限制」或平仓「对手价立即成交」模式、不改定时开仓与 RFQ、不连接真实 Bybit 账户实测。

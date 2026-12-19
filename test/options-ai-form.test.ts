@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRoute } from '../web/src/route-parse.ts';
-import { formatPlanLimit, payoffCurve, startBody, strategyName } from '../web/src/options/options-form.ts';
+import { formatPlanFloor, payoffCurve, resolvePlanAllowance, startBody, strategyName } from '../web/src/options/options-form.ts';
 import { parseAiSettingsInput } from '../src/options/ai-schema.ts';
 import {
   aiCanShowPayoff,
@@ -250,18 +250,7 @@ test('aiSettingsToDraft 与 parseAiSettingsDraft：校验范围、上限与非�
   assert.equal(aiDraftDirty({ ...draft, intervalMinutes: '120' }, baseSettings), true);
 });
 
-test('formatPlanLimit、负净收入 startBody（含 Unicode 负号）与同行权价跨式 payoffCurve', () => {
-  assert.equal(formatPlanLimit(0, 'open'), '0');
-  assert.equal(formatPlanLimit(-1500.25, 'open'), '-1500.25');
-  assert.equal(formatPlanLimit(null, 'open'), '');
-  // The default never ends up stricter than the plan's own estimate: income rounds down, cost rounds up.
-  assert.equal(formatPlanLimit(-193.90084, 'open'), '-193.9009');
-  assert.equal(formatPlanLimit(98.12346, 'open'), '98.1234');
-  assert.equal(formatPlanLimit(-5e-7, 'open'), '-0.0001');
-  assert.equal(formatPlanLimit(40.00001, 'close'), '40.0001');
-  assert.equal(formatPlanLimit(-5.00009, 'close'), '-5');
-  assert.equal(formatPlanLimit(5e-7, 'close'), '0.0001');
-
+test('允许让步宽松取整、净支出开仓与平仓 startBody 及同行权价跨式 payoffCurve', () => {
   const aiPlan: Plan = {
     planId: 'a'.repeat(32),
     operation: 'open',
@@ -281,12 +270,36 @@ test('formatPlanLimit、负净收入 startBody（含 Unicode 负号）与同行�
     minNetIncomeUsd: -412,
     maxNetCostUsd: null,
   };
-  const negOk = startBody(aiPlan, 'req-ai-0001', '−450.5');
-  assert.ok('body' in negOk);
-  if ('body' in negOk) assert.equal(negOk.body.minNetIncomeUsd, -450.5);
-  const tinyDefault = startBody({ ...aiPlan, minNetIncomeUsd: -5e-7 }, 'req-ai-0002', formatPlanLimit(-5e-7, 'open'));
-  assert.ok('body' in tinyDefault);
-  if ('body' in tinyDefault) assert.equal(tinyDefault.body.minNetIncomeUsd, -0.0001);
+  const limitAtZero = (patch: Partial<Plan>) => {
+    const res = resolvePlanAllowance({ ...aiPlan, ...patch }, '0', 'usd');
+    assert.equal(res.ok, true);
+    return res.ok ? res.limitValue : Number.NaN;
+  };
+  // Default 0 allowance never ends up stricter than the plan's own estimate: income rounds down, cost rounds up.
+  assert.equal(limitAtZero({ estimatedNetUsd: 0, minNetIncomeUsd: 0 }), 0);
+  assert.equal(limitAtZero({ estimatedNetUsd: -1500.25, minNetIncomeUsd: -1500.25 }), -1500.25);
+  assert.equal(limitAtZero({ estimatedNetUsd: -193.90084, minNetIncomeUsd: -193.90084 }), -193.9009);
+  assert.equal(limitAtZero({ estimatedNetUsd: 98.12346, minNetIncomeUsd: 98.12346 }), 98.1234);
+  assert.equal(limitAtZero({ estimatedNetUsd: -5e-7, minNetIncomeUsd: -5e-7 }), -0.0001);
+  assert.equal(limitAtZero({ operation: 'close', estimatedNetUsd: -40.00001, minNetIncomeUsd: null, maxNetCostUsd: 40.00001 }), 40.0001);
+  assert.equal(limitAtZero({ operation: 'close', estimatedNetUsd: 5.00009, minNetIncomeUsd: null, maxNetCostUsd: -5.00009 }), -5);
+  assert.equal(limitAtZero({ operation: 'close', estimatedNetUsd: -5e-7, minNetIncomeUsd: null, maxNetCostUsd: 5e-7 }), 0.0001);
+
+  // Debit open with positive USD / % allowance computes deeper negative minNetIncomeUsd while showing natural "最多净支出".
+  const debitUsd = resolvePlanAllowance(aiPlan, '38.5', 'usd');
+  assert.equal(debitUsd.ok, true);
+  if (debitUsd.ok) {
+    assert.equal(debitUsd.limitValue, -450.5);
+    assert.equal(formatPlanFloor(debitUsd).headline, '最多净支出 450.5 USD');
+  }
+  const debitBody = startBody(aiPlan, 'req-ai-0001', '38.5', 'usd');
+  assert.ok('body' in debitBody && debitBody.body.minNetIncomeUsd === -450.5);
+  const debitPct = startBody(aiPlan, 'req-ai-0001b', '5', 'pct');
+  assert.ok('body' in debitPct && debitPct.body.minNetIncomeUsd === -432.6);
+  // Negative allowance (including Unicode minus) is rejected.
+  assert.ok('error' in startBody(aiPlan, 'req-ai-0001c', '−10', 'usd'));
+  const tinyDefault = startBody({ ...aiPlan, estimatedNetUsd: -5e-7, minNetIncomeUsd: -5e-7 }, 'req-ai-0002', '0', 'usd');
+  assert.ok('body' in tinyDefault && tinyDefault.body.minNetIncomeUsd === -0.0001);
 
   // Same-strike straddle (2 legs at 100,000) must span ±8%+ and find 2 breakevens
   const straddle = payoffCurve({

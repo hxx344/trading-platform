@@ -7,6 +7,7 @@ import { useDialogGuard } from '../AppDialog.tsx';
 import {
   autoOpenConfirm, customPreviewBody, fallbackStrategyExpiry, isActive, isOptionsMarketStale, marketPath, monotonicNow, normalizeTrackedGroups, optionsReadProblem, parseCustomStrategyJson, parseHedgeRatio, money, planBody, parseQuantity,
   resolveChainRequestExpiry, resolveViewingExpiry, startBody, sumCustomOptionQty, STATUS_TEXT, stickyStrategyExpiry, scheduleTime, m50Summary, utcDate, utcTime, validateCustomDraft, validateFetchedExpiryRows,
+  type AllowanceUnit,
 } from './options-form.ts';
 import type { ChainRow, CustomPreviewView, DeskStrategyMode, OptionsMarket, OptionsState, OptionType, Plan, PreviewView, ScheduleView, Side, Task, TaskAccepted } from './options-types.ts';
 import { tradeRequestWritePath } from '../../../src/trade-request.ts';
@@ -502,11 +503,11 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       if (dialog.isAlive()) setPreparing(null);
     }
   }
-  async function submit(limit: string, taker: boolean) {
+  async function submit(allowance: string, unit: AllowanceUnit, taker: boolean) {
     if (!plan || sendingRef.current) return;
     const submittedFrom = location.hash;
     const revision = openingRevision.current;
-    const built = startBody(plan, '', limit, taker);
+    const built = startBody(plan, '', allowance, unit, taker);
     if ('error' in built) { setPlanError(built.error); return; }
     sendingRef.current = true;
     setSending(true);
@@ -795,6 +796,6 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
         return;
       }
       setPlan(null); setPlanError(null); setUnanswered(null); void state.refresh();
-    }} onSubmit={(limit, taker) => void submit(limit, taker)} />
+    }} onSubmit={(allowance, unit, taker) => void submit(allowance, unit, taker)} />
   </div>;
 }

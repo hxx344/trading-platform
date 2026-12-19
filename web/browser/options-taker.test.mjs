@@ -7,7 +7,7 @@ import { createOptionMarket } from '../../src/options/market.ts';
 import { openOptionsStore } from '../../src/options/store.ts';
 import { DEFAULT_ESTIMATES } from '../../src/options/strategy.ts';
 import { optionsViews } from '../../src/service/options.ts';
-import { tradeRequestWritePath } from '../../src/trade-request.ts';
+import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath } from '../../src/trade-request.ts';
 import { FakeOptions, UID } from '../../test/options-fake.ts';
 import { freeze, json, launchBrowser, openPage, serve, visibleText } from './fixture.mjs';
 
@@ -61,7 +61,11 @@ async function desk(t) {
   const parts = () => ({
     taker: dialog.locator('#planTaker'),
     confirm: dialog.getByRole('checkbox', { name: /我确认/ }),
-    limit: dialog.locator('#planNetLimit'),
+    allowance: dialog.locator('#planAllowance'),
+    usdUnit: dialog.getByRole('group', { name: '让步单位' }).getByRole('button', { name: 'USD', exact: true }),
+    pctUnit: dialog.getByRole('group', { name: '让步单位' }).getByRole('button', { name: '%', exact: true }),
+    presets: dialog.getByRole('group', { name: '常用让步比例' }),
+    floor: dialog.locator('#planFloor'),
     note: dialog.locator('#planRisk'),
     submit: dialog.getByRole('button', { name: '确认并开仓' }),
   });
@@ -69,11 +73,18 @@ async function desk(t) {
 }
 
 const near = (text, value) => Math.abs(Number(text) - value) < 1e-4;
+const floorTextFor = (netUsd) => {
+  const floored = Math.floor(netUsd * 10_000 + 1e-6) / 10_000;
+  const abs = Math.abs(floored).toLocaleString('en-US', { maximumFractionDigits: 4 });
+  return floored > 0 ? `最低净收入 +${abs} USD` : floored < 0 ? `最多净支出 ${abs} USD` : '不低于 0 USD（不接受净支出）';
+};
 
 async function assertPassive(dialog, parts, plan) {
-  const { taker, limit, note } = parts;
+  const { taker, allowance, usdUnit, floor, note } = parts;
   assert.equal(await taker.isChecked(), false);
-  assert.ok(near(await limit.inputValue(), plan.minNetIncomeUsd), '被动价默认限制');
+  assert.equal(await allowance.inputValue(), '0', '被动价默认不让步');
+  assert.equal(await usdUnit.getAttribute('aria-pressed'), 'true');
+  assert.match(await floor.innerText(), new RegExp(floorTextFor(plan.minNetIncomeUsd).replace(/[+.$()]/g, '\\$&')));
   assert.equal(await dialog.locator('.plan-leg small').filter({ hasText: /^对手价 / }).count(), 0);
   assert.ok(await dialog.locator('.plan-leg small').filter({ hasText: /^参考价 / }).count() >= 1);
   assert.equal(await dialog.getByText('预估保证金（按被动价）').count(), 0);
@@ -81,7 +92,7 @@ async function assertPassive(dialog, parts, plan) {
 }
 
 describe('options taker', { concurrency: 2 }, () => {
-test('#156 对手价勾选框默认未勾，切换改预估与默认限制、清除确认，提交带 execution', async t => {
+test('#156 对手价勾选框默认未勾，切换改预估与底线、复位让步并清除确认，提交带 execution', async t => {
   const { page, risk, dialog, engine, fake, writes, openPlan, parts } = await desk(t);
   await risk.check();
   const plan = await openPlan();
@@ -98,14 +109,17 @@ test('#156 对手价勾选框默认未勾，切换改预估与默认限制、清
   await assertPassive(dialog, p, plan);
   assert.ok(await p.submit.isDisabled());
 
+  await p.allowance.fill('25');
   await p.confirm.check();
   assert.ok(await p.submit.isEnabled());
   await p.taker.check();
   assert.equal(await p.taker.isChecked(), true);
   assert.equal(await p.confirm.isChecked(), false, '切换执行方式须重新确认');
+  assert.equal(await p.allowance.inputValue(), '0', '切换执行方式复位让步避免叠加滑点');
+  assert.equal(await p.usdUnit.getAttribute('aria-pressed'), 'true');
   assert.ok(await p.submit.isDisabled());
   assert.equal(await risk.isChecked(), true, '执行台的 M50 核对框不受影响');
-  assert.ok(near(await p.limit.inputValue(), plan.taker.minNetIncomeUsd), '换成对手价默认限制');
+  assert.match(await p.floor.innerText(), new RegExp(floorTextFor(plan.taker.minNetIncomeUsd).replace(/[+.$()]/g, '\\$&')), '换成对手价默认底线');
   assert.ok(await dialog.locator('.plan-leg small').filter({ hasText: /^对手价 / }).count() >= 1);
   assert.equal(await dialog.locator('.plan-leg small').filter({ hasText: /^参考价 / }).count(), 0);
   await dialog.getByText('预估保证金（按被动价）').waitFor();
@@ -145,7 +159,7 @@ test('#156 勾选后关闭再开恢复被动默认，不勾提交不带 executio
   const p = parts();
   await p.taker.check();
   await p.confirm.check();
-  assert.ok(near(await p.limit.inputValue(), first.taker.minNetIncomeUsd));
+  assert.match(await p.floor.innerText(), new RegExp(floorTextFor(first.taker.minNetIncomeUsd).replace(/[+.$()]/g, '\\$&')));
   await dialog.getByRole('button', { name: '关闭' }).click();
   await dialog.waitFor({ state: 'hidden' });
   assert.deepEqual(writes, []);
@@ -184,5 +198,188 @@ test('#156 方案没有对手价估算时不显示勾选框，提交不带 execu
   await page.waitForURL('**/#/options/orders');
   assert.equal(writes.length, 1);
   assert.equal('execution' in writes[0], false);
+});
+
+test('允许让步：开仓 USD / % 切换复位、快捷档位、负数拦截与重置确认', async t => {
+  const { page, risk, dialog, writes, openPlan, parts } = await desk(t);
+  await risk.check();
+  const plan = await openPlan();
+  const p = parts();
+
+  // USD allowance updates floor and clears confirmation on edit.
+  await p.allowance.fill('20');
+  assert.match(await p.floor.innerText(), new RegExp(floorTextFor(plan.minNetIncomeUsd - 20).replace(/[+.$()]/g, '\\$&')));
+  await p.confirm.check();
+  assert.ok(await p.submit.isEnabled());
+
+  // Switching USD -> % resets allowance to 0 and clears confirmation so $20 never turns into 20%.
+  await p.pctUnit.click();
+  assert.equal(await p.pctUnit.getAttribute('aria-pressed'), 'true');
+  assert.equal(await p.allowance.inputValue(), '0');
+  assert.equal(await p.confirm.isChecked(), false);
+  await p.presets.getByRole('button', { name: '5%', exact: true }).click();
+  assert.equal(await p.allowance.inputValue(), '5');
+  const expectedPctFloor = plan.minNetIncomeUsd - Math.abs(plan.minNetIncomeUsd) * 0.05;
+  assert.match(await p.floor.innerText(), new RegExp(floorTextFor(expectedPctFloor).replace(/[+.$()]/g, '\\$&')));
+
+  // Negative input blocks submission even if confirmation checkbox is ticked.
+  await p.allowance.fill('-5');
+  await visibleText(p.floor, /允许让步不能为负数/);
+  await p.confirm.check();
+  assert.ok(await p.submit.isDisabled(), '非法让步须禁用提交');
+
+  // Switch back to USD, enter valid allowance, and verify exact wire value.
+  await p.usdUnit.click();
+  assert.equal(await p.allowance.inputValue(), '0');
+  assert.equal(await p.confirm.isChecked(), false);
+  await p.allowance.fill('15');
+  await p.confirm.check();
+  await p.submit.click();
+  await page.waitForURL('**/#/options/orders');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].minNetIncomeUsd, Math.floor((plan.minNetIncomeUsd - 15) * 10_000 + 1e-6) / 10_000);
+});
+
+test('允许让步：平仓净收入组合支持正数让步与跨零翻号，pending 待核态锁定输入与单位切换，且 1280 / 390 无溢出无 CSP 违例', async t => {
+  const { page, risk, engine, writes, openPlan, parts } = await desk(t);
+  const cspViolations = [];
+  page.on('console', msg => { if (/Content Security Policy/i.test(msg.text())) cspViolations.push(msg.text()); });
+  await page.evaluate(() => {
+    window.__cspViolations = [];
+    document.addEventListener('securitypolicyviolation', event => { window.__cspViolations.push(event.violatedDirective); });
+  });
+
+  // First open one real tracked position on the fake engine so the real close button (prepare('close')) is enabled.
+  await risk.check();
+  await openPlan();
+  const openParts = parts();
+  await openParts.confirm.check();
+  await openParts.submit.click();
+  await page.waitForURL('**/#/options/orders');
+  for (let i = 0; i < 60; i += 1) {
+    const st = engine.state();
+    if (!Object.values(st.tasks).some(item => ['accepted', 'running', 'stopping', 'recovering', 'recovery_needed'].includes(item.status))
+      && Object.keys(st.trackedGroups ?? {}).length > 0) break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  writes.length = 0;
+
+  // Return a credit-close plan matching the real close scenario (+23.32 USD net income after $1.68 fee), then a zero-net plan.
+  const planNow = Date.parse('2026-11-13T08:14:59Z');
+  let closePlanIndex = 0;
+  const closePlanId = 'b'.repeat(32);
+  await page.route('**/api/options/plans', async route => {
+    const body = route.request().postDataJSON();
+    if (body?.operation !== 'close') return route.continue();
+    closePlanIndex += 1;
+    if (closePlanIndex === 1) {
+      await json(route, {
+        planId: closePlanId, operation: 'close', mode: 'ai_custom', closeGroupId: 'c5a21acc030b4d14',
+        createdAt: planNow, expiresAt: planNow + 30_000,
+        legs: [
+          { symbol: 'BTC-25DEC26-42000-P-USDT', side: 'Buy', qty: '0.08', expiry: Date.UTC(2026, 11, 25, 8), strike: 42_000, optionType: 'Put', referencePrice: 290 },
+          { symbol: 'BTC-25DEC26-46000-P-USDT', side: 'Sell', qty: '0.04', expiry: Date.UTC(2026, 11, 25, 8), strike: 46_000, optionType: 'Put', referencePrice: 1205 },
+        ],
+        estimatedGrossUsd: 25, estimatedFeeUsd: 1.68, estimatedNetUsd: 23.32, estimatedMarginUsd: 0,
+        unboundedLoss: false, minNetIncomeUsd: null, maxNetCostUsd: -23.32,
+      });
+      return;
+    }
+    await json(route, {
+      planId: 'c'.repeat(32), operation: 'close', mode: 'ai_custom', closeGroupId: 'c5a21acc030b4d14',
+      createdAt: planNow, expiresAt: planNow + 30_000,
+      legs: [{ symbol: 'BTC-25DEC26-42000-P-USDT', side: 'Buy', qty: '0.08', expiry: Date.UTC(2026, 11, 25, 8), strike: 42_000, optionType: 'Put', referencePrice: 290 }],
+      estimatedGrossUsd: 1.68, estimatedFeeUsd: 1.68, estimatedNetUsd: 0, estimatedMarginUsd: 0,
+      unboundedLoss: false, minNetIncomeUsd: null, maxNetCostUsd: 0,
+    });
+  });
+
+  // First close submission loses response -> pending state; retry resolves accepted on same requestId.
+  let accepted = false;
+  await page.unroute('**' + WRITE);
+  await page.route('**' + WRITE, async route => {
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    await route.abort('failed');
+  });
+  await page.route('**' + TRADE_REQUEST_STATUS_PATH + '?*', route => {
+    const q = Object.fromEntries(new URL(route.request().url()).searchParams);
+    return json(route, {
+      ...q, version: 1, state: accepted ? 'accepted' : 'unknown',
+      ...(accepted ? { receipt: { acceptedAt: null, reference: { kind: 'task', id: 'close-task-0001' } }, result: { state: 'unavailable' } } : {}),
+    });
+  });
+
+  await page.goto(page.url().replace(/#.*$/, '#/options'));
+  const closeButton = page.locator('button.close-button').first();
+  await closeButton.waitFor();
+  await closeButton.click();
+  const closeDialog = page.getByRole('dialog', { name: '核对平仓方案' });
+  await closeDialog.waitFor();
+  const allowance = closeDialog.locator('#planAllowance');
+  const floor = closeDialog.locator('#planFloor');
+  const usdUnit = closeDialog.getByRole('group', { name: '让步单位' }).getByRole('button', { name: 'USD', exact: true });
+  const pctUnit = closeDialog.getByRole('group', { name: '让步单位' }).getByRole('button', { name: '%', exact: true });
+  const confirm = closeDialog.getByRole('checkbox', { name: /我确认/ });
+  const submit = closeDialog.getByRole('button', { name: '确认并平仓' });
+
+  // No negative default, no confusing "净支出为负数表示" copy.
+  assert.equal(await allowance.inputValue(), '0');
+  await visibleText(floor, /最低净收入 \+23\.32 USD/);
+  assert.doesNotMatch(await closeDialog.innerText(), /净支出为负数表示/);
+
+  // 5 USD allowance -> min net income +18.32 USD; 30 USD allowance -> crosses to max net cost 6.68 USD.
+  await allowance.fill('5');
+  await visibleText(floor, /最低净收入 \+18\.32 USD/);
+  await allowance.fill('30');
+  await visibleText(floor, /最多净支出 6\.68 USD/);
+
+  // Switch to % and pick 10% -> allowance 2.332 USD -> min net income +20.988 USD (maxNetCostUsd = -20.988).
+  await pctUnit.click();
+  await closeDialog.getByRole('group', { name: '常用让步比例' }).getByRole('button', { name: '10%', exact: true }).click();
+  await visibleText(floor, /最低净收入 \+20\.988 USD/);
+  await visibleText(floor, /23\.32 USD × 10% = 让步 2\.332 USD/);
+
+  // Check 1280px and 390px viewports have zero horizontal overflow inside the dialog and page.
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const metrics = await closeDialog.evaluate(el => ({
+      dialogOverflow: el.scrollWidth - el.clientWidth,
+      pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    }));
+    assert.ok(metrics.dialogOverflow <= 1, `${width}px 下弹窗不应横向溢出：${metrics.dialogOverflow}`);
+    assert.ok(metrics.pageOverflow <= 1, `${width}px 下页面不应横向溢出：${metrics.pageOverflow}`);
+  }
+  await page.setViewportSize({ width: 1280, height: 844 });
+
+  // Submit -> network abort -> enters pending state -> input, unit buttons and presets must be locked.
+  await confirm.check();
+  await submit.click();
+  await visibleText(closeDialog.locator('#planError'), /原请求|请求编号|结果未知/);
+  assert.equal(await allowance.getAttribute('readonly'), '', 'pending 态锁定让步输入框');
+  assert.equal(await usdUnit.isDisabled(), true, 'pending 态锁定 USD 单位切换');
+  assert.equal(await pctUnit.isDisabled(), true, 'pending 态锁定 % 单位切换');
+  assert.equal(await closeDialog.getByRole('group', { name: '常用让步比例' }).getByRole('button', { name: '5%', exact: true }).isDisabled(), true);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].maxNetCostUsd, -20.988);
+  assert.equal('minNetIncomeUsd' in writes[0], false);
+
+  // Retry succeeds via trade-request status recovery without changing requestId or payload.
+  accepted = true;
+  await submit.click();
+  await page.waitForURL('**/#/options/orders');
+  assert.equal(writes.length, 1, '待核态重试只查状态，不重发不同参数');
+
+  // Reopen desk and test zero-net plan disables % unit cleanly.
+  await page.goto(page.url().replace(/#.*$/, '#/options'));
+  await closeButton.waitFor();
+  await closeButton.click();
+  await closeDialog.waitFor();
+  assert.equal(await pctUnit.isDisabled(), true, '预估净额为 0 时禁用 % 单位');
+  await visibleText(closeDialog, /预估净额为 0，仅支持按 USD 填写允许让步/);
+  await visibleText(floor, /不低于 0 USD（不接受净支出）/);
+
+  const runtimeViolations = await page.evaluate(() => window.__cspViolations ?? []);
+  assert.deepEqual([...cspViolations, ...runtimeViolations], [], '零 CSP 违例');
 });
 });

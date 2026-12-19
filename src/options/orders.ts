@@ -137,7 +137,7 @@ function formatFollowDuration(ms: number): string {
   return safe >= 1_000 ? `${Math.round(safe / 1_000)} 秒` : `${Math.round(safe)} 毫秒`;
 }
 
-function timeoutCancelMessage(spec: Pick<OrderSpec, 'symbol' | 'side' | 'qty'>, outcome: OrderOutcome, durationMs: number): string | undefined {
+export function timeoutCancelMessage(spec: Pick<OrderSpec, 'symbol' | 'side' | 'qty'>, outcome: OrderOutcome, durationMs: number): string | undefined {
   if (!outcome.terminal || outcome.message) return undefined;
   const bookSide = spec.side === 'Buy' ? '买一' : '卖一';
   const duration = formatFollowDuration(durationMs);

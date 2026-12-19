@@ -15,7 +15,7 @@ import { QUOTE_STALE_MS, isSunday, type ChainSnapshot, type OptionMarket, type O
 import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeOpen, hedgePrice, hedgeSide, hedgeText, isHedgeTerminal, parsePerpInstrument, perpHeld, perpOutcome, sizeFixedHedge, sizeHedge, validHedgeRatio, type Hedge, type HedgeSizing, type PerpInstrument, type PlanHedge } from './hedge.ts';
 import { failedHedgePage, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage } from './hedge-evidence.ts';
 import { MAX_PAGES } from './listing.ts';
-import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, toTick, type OrderOutcome, type OrderStatus } from './orders.ts';
+import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, timeoutCancelMessage, toTick, type OrderOutcome, type OrderStatus } from './orders.ts';
 import { amount, amountText, buildPerformance, closureRowIdentity, exact, settlementCurrency, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
 import type { OptionsStore } from './store.ts';
@@ -1917,10 +1917,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   function saveOrderOutcome(link: string, entry: JournalEntry, outcome: OrderOutcome): void {
     const filled = cmp(outcome.filledQty, entry.filledQty) < 0 ? entry.filledQty : decimal(outcome.filledQty);
+    const clearMessage = outcome.message === ''
+      || (outcome.message === undefined && entry.message !== undefined && (outcome.status === 'filled' || (cmp(filled, entry.filledQty) > 0 && entry.message.includes('跟价超时'))));
     const next: Partial<JournalEntry> = { status: outcome.status, terminal: outcome.terminal, filledQty: filled, orderId: outcome.orderId || entry.orderId };
-    if (outcome.message !== undefined) next.message = outcome.message;
+    if (outcome.message !== undefined && outcome.message !== '') next.message = outcome.message;
     if (outcome.price !== undefined) next.price = outcome.price;
-    if (Object.entries(next).every(([key, value]) => entry[key as keyof JournalEntry] === value)) return;
+    if (!(clearMessage && entry.message !== undefined) && Object.entries(next).every(([key, value]) => entry[key as keyof JournalEntry] === value)) return;
     const prevEntry = { ...entry };
     const prevTrackedGroups: Record<string, Record<string, string>> = Object.fromEntries(
       Object.entries(state.trackedGroups).map(([groupId, sizes]) => [groupId, { ...sizes }]),
@@ -1929,6 +1931,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const orderIdChanged = next.orderId !== entry.orderId;
     const delta = sub(filled, entry.filledQty);
     Object.assign(entry, next, { updatedAt: now() });
+    if (clearMessage) delete entry.message;
     const task = state.tasks[entry.taskId];
     if (cmp(delta, '0') > 0 && task) {
       const key = `${entry.symbol}|${entry.reduceOnly ? opposite(entry.side) : entry.side}`;
@@ -2022,11 +2025,16 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     try {
       if (task.netBlocked || task.riskBlocked) return outcome;
       await pause(task, FALLBACK_DELAY_MS);
+      const prevFilled = entry.filledQty;
+      const hadTimeoutNote = Boolean(entry.message?.includes('跟价超时'));
       const previous: OrderOutcome = { orderId: entry.orderId, status: entry.status, terminal: entry.terminal, filledQty: entry.filledQty, ...(entry.price ? { price: entry.price } : {}) };
       const confirmed = await reconcileOrder(client, { ...entry, link }, previous, false, { record: item => recordOrder(link, item), seen: id => orderSeen(link, id), sleep, log });
       // A read that failed proves nothing new: the order stays as it ended, and nothing more is sent.
       if (!confirmed.terminal) return { ...outcome, message: '兜底前未能再次读到原订单，未发 IOC 兜底' };
-      recordOrder(link, confirmed);
+      const refreshedNote = hadTimeoutNote && confirmed.status === 'partial' && cmp(confirmed.filledQty, prevFilled) > 0
+        ? timeoutCancelMessage(entry, confirmed, settings.orderTimeoutMs)
+        : undefined;
+      recordOrder(link, refreshedNote ? { ...confirmed, message: refreshedNote } : confirmed);
       const remaining = sub(leg.qty, confirmed.filledQty);
       if (cmp(remaining, '0') <= 0) return confirmed;
       const row = rowOf(leg.symbol);

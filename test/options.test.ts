@@ -8,8 +8,9 @@ import type { AddressInfo } from 'node:net';
 import { ContractError } from '../src/contracts.ts';
 import { createExecutorServer, sessionCookieName } from './executor-http-fixture.ts';
 import { bybitPermissionProblem } from '../src/live/permissions.ts';
-import { createOptionsClient } from '../src/options/client.ts';
+import { createOptionsClient, type OptionsClient } from '../src/options/client.ts';
 import { createOptionsEngine, isoWeek, MISSING_SETTLE_MAX_AGE_MS, type AutoOpenSettings, type OptionsEngine, type OptionsState, type TaskStatus } from '../src/options/engine.ts';
+import { followOrder } from '../src/options/orders.ts';
 import { createOptionMarket } from '../src/options/market.ts';
 import { openOptionsStore, type OptionsStore } from '../src/options/store.ts';
 import { DEFAULT_ESTIMATES, type StrategyMode } from '../src/options/strategy.ts';
@@ -1197,6 +1198,136 @@ test('期权被动跟价超时：零成交与部分成交写入明确超时说�
       assert.doesNotMatch(entry.message ?? '', /跟价超时/);
     }
   } finally { unknown.dispose(); }
+});
+
+test('期权 IOC 兜底延迟重查晚到成交：原单升为满成清除超时说明，升为更高部分成交刷新成交量说明', async () => {
+  const wingSymbol = symbolOf(116_000, 'C');
+  const wingOf = (s: Setup) => Object.entries(s.engine.state().journal).find(([, entry]) => entry.symbol === wingSymbol && entry.kind !== 'ioc');
+
+  // 1) Late full fill arrives during FALLBACK_DELAY_MS -> clears stale timeout note and skips IOC fallback.
+  const lateFull = setup({ marketFallback: true, orderTimeoutMs: 250 });
+  lateFull.fake.modes.set(wingSymbol, 'rest');
+  try {
+    const plan = await lateFull.engine.createPlan({ operation: 'open' });
+    const started = await lateFull.engine.startTask({ planId: plan.planId, requestId: 'req-fallback-late-full', confirmLive: true, minNetIncomeUsd: plan.estimatedNetUsd - 500 });
+    await until(() => wingOf(lateFull)?.[1].terminal === true);
+    const [link, timedOutEntry] = wingOf(lateFull)!;
+    assert.match(timedOutEntry.message ?? '', /挂买一跟价超时（250 毫秒）未成交，已撤单/);
+    lateFull.fake.fillRemaining(lateFull.fake.orders.get(link)!);
+    await finished(lateFull, started.taskId);
+    const task = lateFull.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'completed', task.error ?? '');
+    assert.equal(task.error, null);
+    const finalEntry = lateFull.engine.state().journal[link]!;
+    assert.deepEqual([finalEntry.status, finalEntry.filledQty, finalEntry.message], ['filled', '1', undefined]);
+    assert.equal([...lateFull.fake.orders.values()].some(order => order.link.startsWith('tpo-ioc-')), false);
+  } finally { lateFull.dispose(); }
+
+  // 2) Late partial fill (0 -> 0.4) arrives during FALLBACK_DELAY_MS -> refreshes timeout note to 0.4 / 1 and IOC fills remaining 0.6.
+  const latePartial = setup({ marketFallback: true, orderTimeoutMs: 250 });
+  latePartial.fake.modes.set(wingSymbol, 'rest');
+  try {
+    const plan = await latePartial.engine.createPlan({ operation: 'open' });
+    const started = await latePartial.engine.startTask({ planId: plan.planId, requestId: 'req-fallback-late-partial', confirmLive: true, minNetIncomeUsd: plan.estimatedNetUsd - 500 });
+    await until(() => wingOf(latePartial)?.[1].terminal === true);
+    const [link, timedOutEntry] = wingOf(latePartial)!;
+    assert.match(timedOutEntry.message ?? '', /挂买一跟价超时（250 毫秒）未成交，已撤单/);
+    const order = latePartial.fake.orders.get(link)!;
+    order.cumExecQty = '0.4';
+    order.status = 'PartiallyFilledCanceled';
+    await finished(latePartial, started.taskId);
+    const task = latePartial.engine.state().tasks[started.taskId]!;
+    assert.equal(task.status, 'completed', task.error ?? '');
+    const finalEntry = latePartial.engine.state().journal[link]!;
+    assert.equal(finalEntry.status, 'partial');
+    assert.equal(finalEntry.filledQty, '0.4');
+    assert.match(finalEntry.message ?? '', /挂买一跟价超时（250 毫秒）仅成交 0\.4 \/ 1，剩余已撤单/);
+    const ioc = [...latePartial.fake.orders.values()].find(item => item.link.startsWith('tpo-ioc-'))!;
+    assert.deepEqual([ioc.symbol, ioc.qty, ioc.status], [wingSymbol, '0.6', 'Filled']);
+  } finally { latePartial.dispose(); }
+});
+
+test('期权跟价 amend / create 撞截止时间与秒级时长文案：超时撤单、部分成交、撤单满成、未知状态与未下单严格分流', async () => {
+  const spec = { symbol: 'BTC-25DEC26-42000-P-USDT', side: 'Buy' as const, qty: '0.08', link: 'tpo-close-deadline-0', reduceOnly: true, tick: '5' };
+  const runAmendAtDeadline = async (reconcileRow: Row | null) => {
+    let clock = 0;
+    let poll = 0;
+    let cancelled = 0;
+    const client = {
+      async ticker() { return { bid1Price: poll === 0 ? '285' : '290', ask1Price: '295' }; },
+      async create(_spec: unknown, _signal: AbortSignal, beforeSend?: () => void) { beforeSend?.(); return { orderId: 'ord-amend-1', orderLinkId: spec.link }; },
+      async amend(_sym: string, _link: string, _price: string, _signal: AbortSignal, beforeSend?: () => void) {
+        clock = 280_000;
+        beforeSend?.();
+        throw new Error('should have thrown DEADLINE_ERROR in beforeSend');
+      },
+      async cancel() { cancelled += 1; return { orderId: 'ord-amend-1', orderLinkId: spec.link }; },
+      async order() {
+        if (cancelled === 0) return { orderId: 'ord-amend-1', orderLinkId: spec.link, side: 'Buy', qty: '0.08', cumExecQty: '0', orderStatus: 'New' };
+        return reconcileRow;
+      },
+    } as unknown as OptionsClient;
+    const recorded: Array<{ status: string; terminal: boolean; filledQty: string; message?: string }> = [];
+    const outcome = await followOrder(client, spec, {
+      now: () => clock,
+      deadline: 280_000,
+      timeoutMs: 280_000,
+      pollMs: 1_000,
+      checkStop() {},
+      checkPrice() {},
+      async pause() { poll += 1; clock += 1_000; },
+      record(item) { recorded.push(item); },
+      async sleep() {},
+      log() {},
+    });
+    return { outcome, cancelled, recorded };
+  };
+
+  // 1) amend hits deadline -> cancels to zero-fill with second-level duration ("280 秒").
+  const zero = await runAmendAtDeadline({ orderId: 'ord-amend-1', orderLinkId: spec.link, side: 'Buy', qty: '0.08', cumExecQty: '0', orderStatus: 'Cancelled' });
+  assert.equal(zero.cancelled, 1);
+  assert.deepEqual([zero.outcome.status, zero.outcome.terminal, zero.outcome.filledQty], ['timeout_cancelled', true, '0']);
+  assert.equal(zero.outcome.message, 'BTC-25DEC26-42000-P-USDT 挂买一跟价超时（280 秒）未成交，已撤单');
+
+  // 2) amend hits deadline -> cancels to partial fill with exact filled / target count.
+  const partial = await runAmendAtDeadline({ orderId: 'ord-amend-1', orderLinkId: spec.link, side: 'Buy', qty: '0.08', cumExecQty: '0.03', orderStatus: 'PartiallyFilledCanceled' });
+  assert.deepEqual([partial.outcome.status, partial.outcome.terminal, partial.outcome.filledQty], ['partial', true, '0.03']);
+  assert.equal(partial.outcome.message, 'BTC-25DEC26-42000-P-USDT 挂买一跟价超时（280 秒）仅成交 0.03 / 0.08，剩余已撤单');
+
+  // 3) amend hits deadline -> already filled at cancel -> stays filled with no error message.
+  const full = await runAmendAtDeadline({ orderId: 'ord-amend-1', orderLinkId: spec.link, side: 'Buy', qty: '0.08', cumExecQty: '0.08', orderStatus: 'Filled' });
+  assert.deepEqual([full.outcome.status, full.outcome.terminal, full.outcome.filledQty, full.outcome.message], ['filled', true, '0.08', undefined]);
+
+  // 4) amend hits deadline -> reconcile stays unknown across 5 checks -> preserves unknown message, never overwritten.
+  const unknown = await runAmendAtDeadline(null);
+  assert.deepEqual([unknown.outcome.status, unknown.outcome.terminal, unknown.outcome.message], ['unknown', false, '订单状态未知，已禁止自动重试']);
+
+  // 5) create hits deadline before transmission -> not_submitted, never cancels or attaches timeout-cancel message.
+  let createClock = 0;
+  let createCancels = 0;
+  const createOutcome = await followOrder({
+    async ticker() { return { bid1Price: '285', ask1Price: '295' }; },
+    async create(_spec: unknown, _signal: AbortSignal, beforeSend?: () => void) {
+      createClock = 280_000;
+      beforeSend?.();
+      throw new Error('unreachable');
+    },
+    async cancel() { createCancels += 1; return {}; },
+    async order() { return null; },
+  } as unknown as OptionsClient, spec, {
+    now: () => createClock,
+    deadline: 280_000,
+    timeoutMs: 280_000,
+    pollMs: 1_000,
+    checkStop() {},
+    checkPrice() {},
+    async pause() {},
+    record() {},
+    async sleep() {},
+    log() {},
+  });
+  assert.equal(createCancels, 0);
+  assert.deepEqual([createOutcome.status, createOutcome.terminal, createOutcome.message], ['not_submitted', true, '期权跟价已到截止时间']);
 });
 
 /** Friday 2026-11-13 21:00 UTC (the default opening time), plus offsetMs. */

@@ -1330,7 +1330,15 @@ export async function collectGlobalRiskOverview(
         }
       }
       const hasAnyOwned = nonZeroOwned.length > 0 || extraSymbolLegs.length > 0;
-      const hasResidualOwned = nonZeroOwned.length > 0 && (
+      const activePairObj = isObj(raw) && isObj(raw.activePair) ? raw.activePair : null;
+      const pairLegASym = activePairObj && isObj(activePairObj.legA) && typeof activePairObj.legA.symbol === 'string' ? activePairObj.legA.symbol : '';
+      const pairLegBSym = activePairObj && isObj(activePairObj.legB) && typeof activePairObj.legB.symbol === 'string' ? activePairObj.legB.symbol : '';
+      const activePairSyms = new Set([pairLegASym, pairLegBSym].filter(Boolean));
+      const allLegsMatchNonLegacyPair = extraSymbolLegs.length > 0
+        && activePairSyms.size === 2
+        && nonZeroOwned.every(leg => activePairSyms.has(`${leg.venue}_FUTURE_KORU_USDT`))
+        && extraSymbolLegs.every(leg => activePairSyms.has(leg.symbol));
+      const hasResidualOwned = nonZeroOwned.length > 0 && !allLegsMatchNonLegacyPair && (
         gateQty < -1e-9
         || bnQty > 1e-9
         || okxQty > 1e-9

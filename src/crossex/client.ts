@@ -894,11 +894,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   expectedUid?: string, socket?: (url: string) => WebSocket, trackedSymbols?: () => readonly string[]): CrossExClient {
   const { key, secret } = validateCredentials(credentials);
   let uid = expectedUid;
-  const resolveTracked = () => {
-    const extra = trackedSymbols?.() ?? [];
-    if (extra.includes('*')) return ['*'];
-    return [...new Set([...legacySymbols, ...extra])];
-  };
+  const isWildcardTracked = () => (trackedSymbols?.() ?? []).includes('*');
+  const resolveTracked = () => [...new Set([...legacySymbols, ...(trackedSymbols?.() ?? []).filter(s => s !== '*')])];
   function bound(watch?: ReadWatch, intent?: Intent, orderId?: string | null) {
     if (!watch) return;
     const samePrice = (a: Intent, b: Intent) =>
@@ -1106,11 +1103,11 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     async account(watch) {
       bound(watch);
       const at = Date.now();
-      const tracked = resolveTracked();
-      const trackedSet = new Set(tracked);
+      const leverageSyms = resolveTracked();
+      const trackedSet = new Set(isWildcardTracked() ? ['*'] : leverageSyms);
       const accountReads = watch && !uid ? candidateAccount(watch) :
         collect([list('open_orders', '', watch), get('accounts')]);
-      const [pair, positions, leverage] = await collect([accountReads, get('positions'), readLeverage(tracked)]);
+      const [pair, positions, leverage] = await collect([accountReads, get('positions'), readLeverage(leverageSyms)]);
       const [open, balance] = pair as unknown[];
       let account: Account;
       try {

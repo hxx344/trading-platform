@@ -565,14 +565,13 @@ export async function executeRebalance(
 
     try {
       opts.assertCanSend?.();
-      opts.onDispatched?.();
       book.update(s => {
         const reb = s.rebalance ?? emptyRebalanceState();
         reb.pending = pending;
         s.rebalance = reb;
         s.inBatch = true;
       });
-      anySent = true;
+      anySent = sliceIdx > 0;
 
       const orderId = await client(() => {
         opts.assertCanSend?.();
@@ -580,20 +579,32 @@ export async function executeRebalance(
           throw conflict('调仓状态已变化或服务正在停止，拒绝发单');
         }
       }).place(intent);
+      anySent = true;
+      opts.onDispatched?.();
       book.update(s => {
         if (s.rebalance?.pending) {
           s.rebalance.pending.orderId = orderId;
           s.rebalance.pending.updatedAt = now();
         }
       });
+      lastMessage = await resolvePendingRebalance(runtime);
     } catch (error) {
       if (error instanceof OrderRejected) {
         book.update(s => {
           const reb = s.rebalance ?? emptyRebalanceState();
           reb.pending = null;
           s.inBatch = false;
-          reb.lastResult = { at: now(), status: 'failed', message: error.message, symbol: metrics.targetSymbol!, auto };
           reb.cooldownUntil = now() + REBALANCE_COOLDOWN_MS;
+          if (sliceIdx > 0 && anySent && reb.lastResult) {
+            reb.lastResult = {
+              ...reb.lastResult,
+              at: now(),
+              status: 'partial',
+              message: `${reb.lastResult.message}；后续切片被拒绝：${error.message}`,
+            };
+          } else {
+            reb.lastResult = { at: now(), status: 'failed', message: error.message, symbol: metrics.targetSymbol!, auto };
+          }
           s.rebalance = reb;
         });
         if (sliceIdx > 0 && anySent) {
@@ -602,6 +613,7 @@ export async function executeRebalance(
         throw conflict(error.message);
       }
       if (!book.state.rebalance?.pending) throw error;
+      opts.onDispatched?.();
       if (error instanceof OrderEvidence && !error.unrelated) {
         book.update(s => { if (s.rebalance?.pending) s.rebalance.pending.conflict = true; });
       }
@@ -609,10 +621,10 @@ export async function executeRebalance(
     } finally {
       if (releaseQuota && !book.state.rebalance?.pending) {
         try { releaseQuota(); } catch { /* best effort */ }
+        releaseQuota = undefined;
       }
     }
 
-    lastMessage = await resolvePendingRebalance(runtime);
     const afterResult = book.state.rebalance?.lastResult;
     if (!afterResult || afterResult.status === 'skipped' || afterResult.status === 'partial') break;
     if (runtime.stopping()) break;

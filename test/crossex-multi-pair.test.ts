@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { nyseMarketCloseInfo } from '../src/market/nyse-calendar.ts';
 import { createCatalog, filterCatalogRows } from '../src/crossex/catalog.ts';
-import { OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
+import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { executePairBatch } from '../src/crossex/generic-exec.ts';
 import { computePairPricing } from '../src/crossex/pair-pricing.ts';
 import { PAIR_PRESETS, isLegacyKoruPair, ownedQtyFor, setOwnedSymbol } from '../src/crossex/pair.ts';
@@ -713,4 +713,86 @@ test('R3 审查回归：openBlocked 严禁 add、调仓与 legB 盘口/规则过
   }), /killFence/);
   assert.equal(fencedPlaced, 0);
   assert.equal(rebBook.state.rebalance?.pending ?? null, null);
+});
+
+test('R3 增量复审回归：setup 通配符不向 readLeverage 传 * 且首片拒单不触发 onDispatched', async t => {
+  // 1. [P0] createClient(..., () => ['*']).account() 查询真实具体合约杠杆，并拦下非 legacy 持仓
+  const seenUrls: string[] = [];
+  const client = createClient(
+    { key: 'test-key-0123456789', secret: 'test-secret-0123456789' },
+    async (input) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes('open_orders')) return Response.json([]);
+      if (url.includes('positions/leverage')) {
+        return Response.json({
+          GATE_FUTURE_KORU_USDT: '25',
+          BINANCE_FUTURE_KORU_USDT: '20',
+          OKX_FUTURE_KORU_USDT: '12',
+        });
+      }
+      if (url.includes('/positions')) {
+        return Response.json([
+          { user_id: '42', symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', exchange_type: 'HYPERLIQUID', business_type: 'FUTURE', margin_mode: 'ISOLATED', position_side: 'LONG', position_qty: '5', leverage: '10', update_time: String(Date.now()) },
+        ]);
+      }
+      if (url.includes('/accounts')) {
+        return Response.json({
+          user_id: '42', position_mode: 'SINGLE', account_mode: 'CROSS_EXCHANGE', exchange_type: 'CROSSEX',
+          margin_balance: '10000', available_margin: '9000', initial_margin: '500', maintenance_margin: '100',
+          initial_margin_rate: '20', maintenance_margin_rate: '100',
+        });
+      }
+      return Response.json({});
+    },
+    () => {},
+    undefined,
+    undefined,
+    () => ['*'],
+  );
+  const acc = await client.account();
+  assert.ok(seenUrls.some(u => u.includes('positions/leverage?symbols=GATE_FUTURE_KORU_USDT')));
+  assert.equal(seenUrls.some(u => u.includes('symbols=*')), false);
+  assert.equal(acc.positionsBySymbol?.HYPERLIQUID_FUTURE_EWY_USDC, '5');
+
+  // 2. [P1] 首片 OrderRejected 时 onDispatched 不被调用
+  const dir = mkdtempSync(join(tmpdir(), 'cx-r3-rej-'));
+  const book = openLedger(dir, () => {});
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+  const now = Date.parse('2026-12-24T17:50:00Z');
+  const pair: PairConfig = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x')!;
+  const freshMkt: Market = {
+    gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', now),
+    short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', now),
+  };
+  book.update(s => {
+    s.binding = { uid: '1001', fingerprint: 'fp' };
+    s.activePair = pair;
+    setOwnedSymbol(s, 'BINANCE_FUTURE_KORU_USDT', '-30');
+    setOwnedSymbol(s, 'GATE_FUTURE_EWY_USDT', '120');
+  });
+  let dispatched = false;
+  await assert.rejects(executeRebalance({
+    book,
+    market: { async read() { return freshMkt; }, async readPair() { return freshMkt; } },
+    client: () => ({
+      async account() { return accountOf(now, { positions: { GATE: '0', BINANCE: '-30', OKX: '0' }, positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '-30', GATE_FUTURE_EWY_USDT: '120' } }); },
+      async history() { return { orders: [], trades: [] }; },
+      async place() { throw new OrderRejected('拒单'); },
+      async lookup() { return null; },
+      async proveMissing() {},
+      async setLeverage() {},
+    }),
+    now: () => now,
+    pause: async () => {},
+    stopping: () => false,
+    reads: privateReads(book),
+    prepareMaker: async () => undefined,
+    cancelMaker: async () => {},
+  }, pair, {
+    onDispatched: () => { dispatched = true; },
+  }), /拒单/);
+  assert.equal(dispatched, false);
+  assert.equal(book.state.rebalance?.pending ?? null, null);
+  assert.equal(book.state.rebalance?.lastResult?.status, 'failed');
 });

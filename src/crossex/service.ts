@@ -1298,8 +1298,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
               now: now(),
             });
             if (isDueAutoRebalance(reb, metrics, now())) {
+              const autoFence = killFence;
               await executeRebalance(runtime, autoPair, {
                 auto: true,
+                assertCanSend: () => {
+                  if (killFence !== autoFence || !book.state.rebalance?.config.enabled) {
+                    throw conflict('自动调仓已停用或服务正在停止，拒绝发单');
+                  }
+                },
                 checkL205: (notionalUsd, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', notionalUsd, reserve, p),
               });
             } else if (reb.config.mode === 'close' && inCloseWindow && metrics.ready && !metrics.needsRebalance && !metrics.blockedReason) {

@@ -3348,11 +3348,42 @@ test('WS cancel_order 空字符串载荷竞态满成与活单满成跨通道偏�
     };
     f.flags.onCancel = o => {
       f.cancel(o);
+      f.push('order', { ...o });
       if (partial) {
         f.push('order', { ...o, state: 'PARTIALLY_FILLED', executed_qty: '4', update_time: o.update_time });
       } else {
         f.push('order', { ...o, state: 'NEW', text: '', client_order_id: o.text, executed_qty: '', executed_avg_price: '', update_time: o.update_time });
       }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(gateCount, 2, String(partial));
+    assert.equal(s.job?.status, 'completed', `${partial}: ${s.job?.message}`);
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    assert.equal(f.ledger().pendingConflict, false, String(partial));
+  }
+
+  // 3e) 活单非满成终态（CANCELLED 0/10 与 4/10）收到更晚时间戳（T+50）的一致终态重复推且交易所订单时间戳同步推进至 T+50：
+  //     更新 reports 与 pendingUpdate 对齐，REST 回查通过且子单 #2 顺利完成，不误入 review
+  for (const partial of [false, true]) {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        if (partial) f.fill(o, '4');
+        else f.push('order', o);
+        setTimeout(() => { f.flags.shortBid = '10.01'; f.publish('BINANCE'); }, 30);
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    f.flags.onCancel = o => {
+      f.cancel(o);
+      o.update_time = String(Number(o.update_time) + 50);
+      f.push('order', { ...o });
     };
     await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
     const s = await f.tick();
@@ -3566,6 +3597,24 @@ test('已结清延迟推送与活单重复推 fail-closed 红线：越界时间/
     const s = await f.tick();
     assert.equal(s.job?.status, 'review', `${kind}: ${s.job?.message}`);
     assert.equal(f.ledger().pendingConflict, true, kind);
+  }
+  // D.4 活单非满成终态（CANCELLED 4/10，时间戳 T）收到更晚时间戳（T+50）的重复 CANCELLED 推，
+  //     而 REST 回查仍返回旧时间戳 T：validateReport 严守非满成 order.at >= pendingUpdate 红线，必入 review
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    f.flags.onMaker = o => {
+      f.fill(o, '4');
+      setTimeout(() => { f.flags.shortBid = '10.01'; f.publish('BINANCE'); }, 30);
+    };
+    f.flags.onCancel = o => {
+      f.cancel(o);
+      f.push('order', { ...o, update_time: String(Number(o.update_time) + 50) });
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'review', s.job?.message);
   }
   {
     const f = await exchange(t);

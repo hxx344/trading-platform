@@ -315,6 +315,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         }
         const ev = slot === 'pending' ? book.evidence : book.iocEvidence;
         if (!book.blocked && ev && !ev.pendingConflict && order.at === prior.at) return false;
+        validateReport(book, order, slot);
       } else {
         if (prior.status !== order.status || !new D(prior.filled).eq(order.filled) || !sameDecimal(prior.average, order.average)) {
           watch.record([{ conflict: true }]);
@@ -322,11 +323,16 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         }
         validateReport(book, order, slot);
         const ev = slot === 'pending' ? book.evidence : book.iocEvidence;
-        if (ev && order.at <= prior.at + FULL_FILL_TIME_SKEW_MS && ev.pendingUpdate - prior.at <= FULL_FILL_TIME_SKEW_MS) return false;
-        throw new Error();
+        const fullFilled = prior.status === 'FILLED' && new D(prior.filled).eq(prior.qty);
+        if (order.at === prior.at || (fullFilled && ev &&
+            order.at <= prior.at + FULL_FILL_TIME_SKEW_MS && ev.pendingUpdate - prior.at <= FULL_FILL_TIME_SKEW_MS)) {
+          return false;
+        }
+        if (fullFilled) throw new Error();
       }
+    } else {
+      validateReport(book, order, slot);
     }
-    validateReport(book, order, slot);
     const covered = reports.get(order.text)?.trades;
     const advanced = new D(order.filled).gt(prior?.filled ?? (slot === 'pending' ? book.state.job!.makerFilled! : '0'));
     if (advanced) fillRevision = revision;

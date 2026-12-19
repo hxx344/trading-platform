@@ -47,7 +47,7 @@
 - **明确不做（本期范围边界）**：
   1. 不接实盘/模拟盘自动下单，不读写执行锁（L205）；
   2. 不新增 `config.json` / `secrets.json` 必填配置，不进设置页「从工作台导入」或「模块开关」（可通过页面内「后台采样/告警开关」停用采集与通知）；
-  3. **一期全部 `/api/token-regime/*` 接口仅限已登录网页会话**（显式校验 `request.access === 'session'`，只读令牌返回 `403 read_only`），不加入 `src/read-token.ts` `READ_TOKEN_ROUTES`；后续若需供 MCP 读取缓存快照，另开 R2 增量按 `public` + `touch: false` + 512 KiB 上限接入；
+  3. 写接口与需外网查询的 `/api/token-regime/search` 仅限已登录网页会话（只读令牌返回 `403 read_only`）；本地缓存快照与详情（`GET /api/token-regime/state`、`/detail`）已在 `src/read-token.ts` 以 `public` 范围（`touch: false`、0 外网请求、脱敏投影）向只读令牌开放；
   4. 链上追踪本期仅覆盖 **EVM 主网 (`1`)、BSC (`56`)、Base (`8453`)**，暂不含 Solana、Arbitrum 等其他链；
   5. 不引入黑盒评分模型、LLM 调用或付费 API（DefiLlama Pro / Nansen / Arkham）；观察池活跃币种上限 **20 个**。
 

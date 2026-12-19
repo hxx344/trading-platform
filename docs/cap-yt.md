@@ -72,8 +72,8 @@
   - `AssetStore.evmWalletAddresses()` 在 `asset.sqlite` 只读快照事务中读取 `evm-wallets` 设置并经本地 `vault.unseal()` 解出完整 42 位地址；
   - 完整地址**仅留存服务端内存**用于向以太坊 RPC 与 `api.cap.app` 发起查询；
   - 所有 HTTP 响应、SQLite 持久化记录、日志与前端 DOM **严禁包含完整 42 位地址**，仅返回 `{ walletId, name, label }`（`label` 为末 4 位十六进制）；任何错误字符串经正则清洗剔除 `0x[0-9a-fA-F]{40}`。
-- **全路由仅限网页会话**：
-  - 因 `/api/cap-yt*` 返回用户私有钱包仓位、奖励与对冲状态，**不加入** `src/read-token.ts` 的 `READ_TOKEN_ROUTES`，并在 `src/cap-yt/http.ts` 显式校验 `request.access === 'session'`（只读令牌访问一律返回 `403 read_only`）。
+- **写接口仅限会话，只读令牌仅开放脱敏缓存投影**：
+  - 本地仓位与历史缓存读取（`GET /api/cap-yt`、`/api/cap-yt/history`）已在 `src/read-token.ts` 以 `portfolio` 范围（`touch: false` / `noFetch: true`、0 外网请求、经 `src/read-projections.ts` 脱敏投影且零完整 42 位地址）向只读令牌开放；全部写接口（`POST /api/cap-yt/*`）仍仅限已登录网页会话，只读令牌返回 `403 read_only`。
   - 所有写接口（`POST /api/cap-yt/refresh`、`/cost-basis`、`/hedges/save`、`/hedges/delete`）沿用 `x-pa-executor: 1`、JSON 与 `exactKeys` 严格校验，写成功后递增 `writeEpoch` 使在途旧轮询结果失效（L089）。
 
 ## 4. 轮询、持久化与降级

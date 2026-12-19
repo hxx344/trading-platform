@@ -86,7 +86,7 @@
 - 风险等级为 R3，涉及持仓显示、持久化和原生规则条件。回滚基线为 `v0.291.0`，按上节先核对规则归属和在途任务。
 - 账户数据只进入已登录用户按需打开的持仓与分配页签。模拟与分配均不占用执行账户，只有在原生交易页明确确认后才会启动规则。
   - 不为每一个候选组合直连交易所。后台复用合约行情监控已有的按合约限速、持久化和增量回补，详情可按需核验；
-  - 不把 `/api/funding-arb/*` 加入 `src/read-token.ts`；全部接口仅限已登录网页会话（`request.access === 'session'`），只读令牌一律返回 `403 read_only`。
+  - 全部写接口及私有持仓/分配数据仅限已登录网页会话（`request.access === 'session'`，只读令牌返回 `403 read_only`）；只读公开行情与回补路由（`GET /api/funding-arb/state`、`/detail`、`/backfill`）已在 `src/read-token.ts` 以 `public` 范围开放脱敏投影（`touch: false` / `noFetch: true`、0 外网请求，非 `portfolio` 令牌隐藏自选）。
 
 ### 四个工作区的使用范围
 

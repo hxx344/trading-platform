@@ -17,9 +17,13 @@
    - 登录密码、2FA 验证码与高危二次校验失败计数及退避锁定持久化至独立库 `<dataDir>/security-audit.sqlite`（`login_throttle` 表），服务重启后不丢失未到期的锁定状态。
    - 保留既有按来源 IP（IPv6 归并 `/64`，IPv4-mapped 归并 IPv4）与全局退避语义，以及 `access-url` 立即解除锁定能力。
 3. **高危写操作后端分级二次校验与前端全局弹窗闭环（Step-Up）**：
-   - 开启 2FA 后，后端对高危写接口（开实盘/确认实盘下单含 `/api/exdiv-arb/auto-rules` 与 `/api/exdiv-arb/koru-rebalance/config`、调杠杆、人工强平、急停、修改跨策略 L205 保证金配额 `POST /api/risk/l205/quotas`、钱包/私钥/RPC 与交易所凭据导入及移除含 `/api/varlighter/live/keys*`、`/api/apyx/{flash-loop,exec}/wallet/rpc`、`/api/mev/setup/rpc`、授权/部署金库、关闭 2FA/重置恢复码、已激活二次校验时的 `/api/security/totp/{setup,confirm}` 与 `/api/security/settings`、修改备用告警通道）强制校验请求头 `x-pa-stepup-token`（含版本化写入口 `/api/trade-requests/v1/write/*` 规范化拦截）。
-   - 该令牌通过 `POST /api/security/step-up` 验证一次 TOTP 码 / 恢复码或当前登录密码签发，有效期 5 分钟，严格绑定当前登录会话并在登出、确认绑定 2FA 或关闭 2FA 时吊销；关闭 2FA 与重置恢复码要求由 TOTP 或恢复码签发的二次校验令牌。
-   - 前端提供全局零存储内存令牌客户端与按需懒加载验证弹窗（`web/src/step-up-client.ts`、`web/src/StepUpModal.tsx`、`web/src/step-up-modal.css`）：`web/src/api.ts` 对非 GET `/api/` 写请求自动附带内存有效令牌；命中 `403 step_up_required` 时单飞唤起全局弹窗（并发请求仅弹一窗），验证成功后严格保留完全相同的 `method`/`body`/`requestId`/`headers`/`signal` 自动原号重放（单次调用最多重放 1 次，遵守 L229 幂等红线）；用户取消时抛出不带 HTTP 状态码的 `StepUpCancelledError` 保留原 `requestId` 且不重发；遇 `totp_file_invalid` 或空 `methods` 等 fail-closed 响应直接报错，绝不循环弹窗；收到 `401`、登出或关闭/重置 2FA 时立即清空内存令牌。
+   - 开启 2FA 后，后端对高危写接口强制校验请求头 `x-pa-stepup-token`（含版本化写入口 `/api/trade-requests/v1/write/*` 规范化拦截），覆盖：
+     - **实盘开平与配置（`live_start`）**：开实盘/确认实盘下单含 `/api/exdiv-arb/auto-rules`、`/api/exdiv-arb/koru-rebalance/config` 与 `/api/exdiv-arb/settings`，实盘配置含 `POST /api/apyx/exec/config`、`POST /api/apyx/flash-loop/config`、`POST /api/mev/settings`、`POST /api/mev/tokens`、`POST /api/varlighter/settings`、`POST /api/varlighter/commands/settings`、`POST /api/varlighter/commands/v1/settings`，调杠杆，以及任务接管 `POST /api/jobs/:id/adopt-strategy`；
+     - **强平与急停/释放（`force_unwind`）**：人工强平、急停、修改跨策略 L205 保证金配额 `POST /api/risk/l205/quotas`，以及 `POST /api/jobs/:id/release-strategy`、`POST /api/jobs/:id/confirm-not-created`；
+     - **凭据、更新与安全策略（`wallet_credential` / `security_policy`）**：钱包/私钥/RPC 与交易所凭据导入及移除含 `/api/varlighter/live/keys*`、`/api/apyx/{flash-loop,exec}/wallet/rpc`、`/api/mev/setup/rpc`，Variational 会话录入与刷新（`POST /api/monitor/oil/exchanges/variational/session`、`POST /api/monitor/oil/exchanges/variational/session/refresh`、`POST /api/native-spread/var-session/refresh`、`POST /api/asset/variational/session/refresh`），在线更新应用 `POST /api/update/apply`，授权/部署金库，关闭 2FA/重置恢复码，已激活二次校验时的 `/api/security/totp/{setup,confirm}` 与 `/api/security/settings`，以及修改备用告警通道。
+   - 该令牌通过 `POST /api/security/step-up` 验证一次 TOTP 码 / 恢复码或当前登录密码签发，有效期 5 分钟，严格绑定当前登录会话并在登出、确认绑定 2FA、关闭 2FA 或重置恢复码（`POST /api/security/totp/regenerate-recovery`）时立即吊销既有令牌；关闭 2FA 与重置恢复码要求由 TOTP 或恢复码签发的二次校验令牌；登录阶段正确密码加错误 TOTP 复用单挑战尝试计数（连续 3 次失效，防绕过爆破）。
+   - 前端提供全局零存储内存令牌客户端与随急停静态打入主包的全局验证弹窗（`web/src/step-up-client.ts`、`web/src/StepUpModal.tsx`、`web/src/step-up-modal.css`）：`web/src/api.ts` 对非 GET `/api/` 写请求自动附带内存有效令牌；命中 `403 step_up_required` 时单飞唤起全局弹窗（并发请求仅弹一窗，即使断网/懒包不可达也可随急停秒开），验证成功后严格保留完全相同的 `method`/`body`/`requestId`/`headers`/`signal` 自动原号重放（单次调用最多重放 1 次，遵守 L229 幂等红线）；用户取消时抛出 `StepUpCancelledError`、弹窗宿主不可用时抛出 `StepUpUnavailableError`，全站前置拒单路径统一释放预派发槽位并保留原 `requestId`；遇 `totp_file_invalid` 或空 `methods` 等 fail-closed 响应直接报错，绝不循环弹窗；收到 `401`、登出或关闭/重置 2FA 时立即清空内存令牌。
+   - 只读令牌对 `GET /api/mev/state` 同步脱敏远端 MEV Worker 的 `urlHost` 与 `workerId`（`src/read-redact.ts`），诊断脱敏（`src/redact-diagnostic.ts`）与 `statusNote` 一并清洗平台令牌。
    - 未开启 2FA 时默认平滑放行；可在设置页勾选「未开启 2FA 时也要求登录密码二次校验」（需已配置登录密码，防止无密码环境自锁）。
 4. **不可篡改操作审计流水与「操作审计」页（`#/audit`）**：
    - 所有 `/api/*` 写操作（`POST`/`PUT`/`DELETE`/`PATCH`）及登录认证事件自动落盘至 `security-audit.sqlite` 的只追加表 `audit_log`，逐行计算 `prev_hash → entry_hash` SHA-256 哈希链（涵盖 `seq` 与全字段），落库前强制清洗密码、API Key、私钥、Webhook、Token、`otpauth://` 与 URL 凭据。
@@ -48,7 +52,7 @@
 - **前端新增与登记**：
   - `web/src/security-audit.css`、`web/src/step-up-modal.css`（均为懒加载独立 CSS，`index.css` / `styles.css` / `shell.css` 0 增量，0 内联 `style=`）。
   - `web/src/step-up-client.ts`（仅 JS 内存短期令牌、单飞弹窗协调器、fail-closed 挑战解析与 `StepUpCancelledError`）。
-  - `web/src/StepUpModal.tsx`（懒加载全局二次校验弹窗，支持 6 位 TOTP/恢复码与登录密码切换、限流倒计时、取消/Esc 关闭与顶层 `<dialog>` 堆叠）。
+  - `web/src/StepUpModal.tsx`（随 `KillSwitchDialog` 静态打入主包的全局二次校验弹窗，支持 6 位 TOTP/恢复码与登录密码切换、限流倒计时、取消/Esc 关闭与顶层 `<dialog>` 堆叠）。
   - `web/src/security-audit-form.ts`（无 DOM 依赖纯逻辑与格式化/筛选/导出辅助，共享 `step-up-client.ts` 内存令牌）。
   - `web/src/SecuritySettingsPanel.tsx`（嵌入 `web/src/SettingsPage.tsx`，复用共享内存令牌并在开启/关闭/重置恢复码时清空旧令牌）。
   - `web/src/AuditLogPage.tsx`（`#/audit` 懒加载页面）。
@@ -113,7 +117,7 @@ entry_hash = SHA-256(JSON.stringify([
 | `POST /api/security/totp/setup` | 生成 10 分钟有效的待绑定 TOTP 密钥与 `otpauth://` URI（仅内存） | `x-pa-executor: 1`（已激活二次校验时须带 `x-pa-stepup-token`） |
 | `POST /api/security/totp/confirm` | 校验首个 6 位 TOTP 码、落盘 `totp.json`、吊销旧 Step-Up 令牌并一次性返回 8 个恢复码 | `x-pa-executor: 1`（已激活二次校验时须带 `x-pa-stepup-token`） |
 | `POST /api/security/totp/disable` | 关闭 2FA 并删除 `totp.json` | `x-pa-executor: 1` + TOTP/恢复码 `x-pa-stepup-token` |
-| `POST /api/security/totp/regenerate-recovery` | 重置 8 个一次性恢复码 | `x-pa-executor: 1` + TOTP/恢复码 `x-pa-stepup-token` |
+| `POST /api/security/totp/regenerate-recovery` | 重置 8 个一次性恢复码并立即吊销既有 Step-Up 令牌 | `x-pa-executor: 1` + TOTP/恢复码 `x-pa-stepup-token` |
 | `POST /api/security/step-up` | 校验 TOTP/恢复码或登录密码，签发 5 分钟会话绑定令牌 | `x-pa-executor: 1` + 持久化限速 |
 | `POST /api/security/settings` | 开关未启用 2FA 时的密码二次校验策略 | `x-pa-executor: 1`（已激活二次校验时须带 `x-pa-stepup-token`） |
 | `GET /api/security/key-rotation` | 密钥与热钱包轮换元数据与超期提醒列表 | 会话 |

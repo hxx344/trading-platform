@@ -2859,7 +2859,7 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
      - `guardianEnabled?: boolean`（默认 `false`）
      - `guardianTriggerPct?: number`（范围 `[40, 95]`，默认 `75`）
      - `guardianRecoverPct?: number`（范围 `[20, 90]`，默认 `65`，严格要求 `< guardianTriggerPct`）
-     - `guardianIntervalSec?: number`（范围 `[10, 300]`，默认 `30`）
+     - `guardianIntervalSec?: number`（范围 `[10, 150]`，默认 `30`，严格小于 `ACCOUNT_STALE_MS = 180s`；启动时对 `v0.330.0` 及更早版本已落盘的 `(150, 300]` 自动兼容钳位至 `150`）
    - **纯函数决策与滞回状态机（`margin-guardian.ts`）**：
      - 依据各实盘场所（`lighter`、`rh`、`entropy`、`xyz`）最新账户快照计算保证金使用率 `usagePct = equity > 0 ? clamp((marginUsed ?? (equity - available)) / equity * 100, 0, 100) : null`；当 `xyz` 与 `entropy` 共享同一账户地址时按同一保证金池合并判定不重复计算。
      - **触发与恢复**：任一活跃场所 `usagePct >= guardianTriggerPct` 时置该场所为 `triggered`：

@@ -545,9 +545,10 @@
 
 ## 平仓「对手价立即成交（IOC）」与跟价超时原因展示（2026-12-20，R3，回滚版本 `v0.332.0`）
 
-### R3 变更前对齐
+### R3 对齐与实装
 
 - **风险定级**：**R3（高风险）** — 直接涉及期权实盘平仓 IOC 下单路径（`reduceOnly: true` 强约束、平仓第一档深度与 `maxNetCostUsd` 净价预检、确认框对手价与允许让步联动换算），以及被动跟价超时撤单原因落盘与任务/委托状态展示。
+- **独立审查**：已通过两轮独立只读审查（首轮高深度审 `00f4db40` 发现 2 项 P2，次轮增量复审 `00f4db40..158c45c5` PASS，P0/P1/P2 清零），详见 [审查记录](reviews/2026-12-20-options-close-taker-timeout.md)。
 - **用户可见行为**：
   1. **手动平仓开放「对手价立即成交（IOC）」**：执行台平仓、持仓页「平仓此组」、AI 提案平仓及多组平仓在生成平仓计划（`POST /api/options/plans`）时同步生成对手价估算 `plan.taker`（买入腿按卖一向下取整、卖出腿按买一向上取整，`minNetIncomeUsd: null`、`maxNetCostUsd: -estimatedNetUsd`，并标出第一档数量不足的腿 `thin`）。确认弹窗显示默认未勾选的「对手价立即成交」复选框；勾选后预估价格/净额与「允许让步（USD / %）」基数切换为对手价口径、让步复位为 `0 USD` 并清除二次确认勾选；`pending` 待核态继续锁死对手价切换与让步控件。平仓确认框不再展示无意义的「预估保证金」行，对手价风险提示明示相对被动挂单的差额、平仓委托全部带 `reduceOnly` 与部分成交后的处理方式。
   2. **平仓对手价风控与执行语义**：提交带 `execution: 'taker'` 的平仓任务时，每腿只发一张 IOC 限价单且强制 **`reduceOnly: true`**（同时落盘 `journal.reduceOnly` 并随单发往 Bybit），订单号沿用 `tpo-close-<任务>-<序号>`，保持先买后卖、不跟随、不重发、不走 IOC 兜底。受理前 `takerPreflight` 按最新盘口第一档同时核对每腿数量深度与平仓净价限制（`-net > maxNetCostUsd + EPSILON`），任一不满足即以 `409 taker_limit` 拒绝、零发单；平仓跳过开仓保证金/最大亏损风险模型（L084，避免误拦减仓单）。定时开仓及不带 `plan.taker` 的计划仍拒绝 `execution: 'taker'`。
@@ -559,6 +560,6 @@
   - **保持不变**：`src/service/options.ts`、`src/options/module-http.ts`、`src/trade-request*.ts`、`config.json` / `secrets.json` 格式、`options.sqlite` / `options-ai.sqlite` 表结构与版本号、定时开仓、RFQ、`marketFallback`（仅限开仓）及平仓不自动平 BTC 永续语义。
 - **失败路径与回滚**：
   - 平仓对手价第一档数量不足或当前对手价突破 `maxNetCostUsd` 时受理前直接拒绝，不建任务、不发单；买腿 IOC 部分成交或零成交时不发卖腿，剩余跟踪数量留在原组合；买腿成交后卖腿发单前盘口变差触发 `reserveNet` 拦单，任务以 `partial` + `netBlocked: true` 结束；IOC 应答丢失转 `recovery_needed` 拦截新单，重启后只核对不重发并按 `reduceOnly: true` 扣减原组合；AI 提案平仓零成交失败后仍由 `reopenUnfilled` 恢复为可执行。
-  - 跟价超时撤单瞬间若交易所已全部成交或 5 次核对仍未知，不覆盖为超时未成交；临近截止的人工停止仍按停止归因。
+  - 跟价超时撤单瞬间若交易所已全部成交或 5 次核对仍未知，不覆盖为超时未成交；临近截止的人工停止仍按停止归因；开启 `marketFallback` 的开仓任务若延迟重查读到晚到满成则清除过期超时说明，若读到更高部分成交则按最新成交量刷新超时说明。
   - **回滚版本**：**`v0.332.0`**（基线提交 `7c3d7418`，`sudo bash install.sh --version v0.332.0`）。停新单并核清在途/待核对任务后可直接回退，无需改配置或迁移数据库；旧版兼容读取已结束任务的 `execution`、`kind: 'ioc'`、`reduceOnly: true` 与 `journal.message`，新前端遇旧版平仓计划（无 `plan.taker`）自动隐藏对手价勾选框。
 - **范围外事项**：不开放定时开仓对手价、不做跨档深度吃单、不做 IOC 未满成自动补单/自动回退、不新增平仓 `marketFallback`、不自动平开仓附带的 BTC 永续、不连接真实 Bybit 账户或部署服务器。

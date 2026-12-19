@@ -217,6 +217,7 @@ export interface SaveUnlockEventInput {
 
 export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
   status(): { degraded: boolean; error: string | null };
+  revision(): number;
   saveSampling(change: TokenRegimeSamplingChange, now: number): boolean;
   listWatchedTokens(): WatchedTokenRecord[];
   getWatchedToken(id: string): WatchedTokenRecord | null;
@@ -327,6 +328,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
   const { dir, log } = options;
   let managed: ManagedSqlite | null = null;
   let db: DatabaseSync | null = null;
+  let totalChangesStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   let degraded = false;
   let lastError: string | null = null;
   let closed = false;
@@ -586,6 +588,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         maxBucketByKey.set(`${row.token_id}|${row.exchange}|${row.interval}`, row.max_ts);
       }
     }
+    totalChangesStmt = db.prepare('SELECT total_changes() AS n');
   } catch (error) {
     degraded = true;
     lastError = sanitizeTokenRegimeError(error, 'token-regime.sqlite 打开失败');
@@ -593,6 +596,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
     managed?.close();
     managed = null;
     db = null;
+    totalChangesStmt = null;
   }
 
   const requireDb = (): DatabaseSync => {
@@ -660,6 +664,14 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
   return {
     status() {
       return { degraded: degraded || closed || !db, error: lastError };
+    },
+    revision() {
+      if (!db || !totalChangesStmt || degraded || closed) return -1;
+      try {
+        return Number((totalChangesStmt.get() as { n: number | bigint }).n);
+      } catch {
+        return -1;
+      }
     },
     samplingEnabled() {
       return samplingEnabled && !degraded && !closed;
@@ -1883,6 +1895,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
     close() {
       if (closed) return;
       closed = true;
+      totalChangesStmt = null;
       managed?.close();
       managed = null;
       db = null;

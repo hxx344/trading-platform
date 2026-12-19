@@ -36,7 +36,7 @@ function shellPath(p: string): string {
 }
 
 function makeSandbox(t: TestContext): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'tp-install-237-')));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'tp-install-237-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -94,7 +94,7 @@ test('#237: resolve_installed_root 与 keep_installed 严格核对 .deployment/c
   const shaB = 'b'.repeat(64);
 
   const runCase = (setupBash: string, flags: Record<string, string | number>) => {
-    const caseDir = realpathSync(mkdtempSync(join(root, 'case-')));
+    const caseDir = realpathSync.native(mkdtempSync(join(root, 'case-')));
     const appDir = join(caseDir, 'opt');
     const confDir = join(caseDir, 'etc');
     mkdirSync(join(appDir, 'releases', 'relA', 'src', 'service'), { recursive: true });
@@ -298,13 +298,13 @@ test('#237: resolve_installed_root 与 keep_installed 严格核对 .deployment/c
   assert.notEqual(missingSha.status, 0);
   assert.match(missingSha.stderr, /缺少有效的程序包摘要/);
 
-  // 11. page_upgrade 守卫同样拦截过时 current 与 .deployment/current 不一致
+  // 11. page_upgrade 守卫同样拦截过时 current 与 .deployment/current 不一致，并覆盖平台目录路径校验
   const pageStart = installSrc.indexOf('page_upgrade=0');
   const pageEnd = installSrc.indexOf('\nDEX_KEYS_FILE=', pageStart);
   assert.ok(pageStart > 0 && pageEnd > pageStart, '未找到 page_upgrade 守卫段落');
   const pageGuardBlock = installSrc.slice(pageStart, pageEnd);
-  const runPageGuard = (setupBash: string) => {
-    const caseDir = realpathSync(mkdtempSync(join(root, 'page-')));
+  const runPageGuard = (setupBash: string, dirOverrides: Record<string, string> = {}) => {
+    const caseDir = realpathSync.native(mkdtempSync(join(root, 'page-')));
     const appDir = join(caseDir, 'opt');
     mkdirSync(join(appDir, 'releases', 'relA'), { recursive: true });
     mkdirSync(join(appDir, 'releases', 'relB'), { recursive: true });
@@ -316,6 +316,17 @@ test('#237: resolve_installed_root 与 keep_installed 严格核对 .deployment/c
     writeFileSync(join(appDir, 'releases', 'relB', 'VERSION'), 'v9999.0.2\n');
     writeFileSync(join(appDir, 'releases', 'relB', '.package-sha256'), `${shaB}\n`);
     writeFileSync(join(appDir, '.deployments', 'state.B', 'current'), `${relBPosix}\n`);
+    const casePosix = shellPath(caseDir);
+    const dirs: Record<string, string> = {
+      APP_DIR: shellPath(appDir),
+      CONF_DIR: `${casePosix}/etc`,
+      DATA_DIR: `${casePosix}/var-data`,
+      IMPORT_DIR: `${casePosix}/var-import`,
+      DEX_CONF_DIR: `${casePosix}/etc-dex`,
+      UPDATE_DIR: `${casePosix}/var-update`,
+      ...dirOverrides,
+    };
+    const dirAssigns = Object.entries(dirs).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('\n');
     const script = [
       'set -euo pipefail',
       'fail() { printf "FAIL:%s\\n" "$*" >&2; exit 1; }',
@@ -323,7 +334,7 @@ test('#237: resolve_installed_root 与 keep_installed 严格核对 .deployment/c
       'lock_install() { return 0; }',
       'confirm_page_directories() { return 0; }',
       'in_legacy_update_unit() { return 1; }',
-      `APP_DIR=${JSON.stringify(shellPath(appDir))}`,
+      dirAssigns,
       `REL_A=${JSON.stringify(relAPosix)}`,
       `REL_B=${JSON.stringify(relBPosix)}`,
       'upgrade_from=v9999.0.2',
@@ -342,10 +353,21 @@ test('#237: resolve_installed_root 与 keep_installed 严格核对 .deployment/c
   const pageStale = runPageGuard('ln -s "$REL_A" "$APP_DIR/current"\nln -s "$APP_DIR/.deployments/state.B" "$APP_DIR/.deployment"');
   assert.notEqual(pageStale.status, 0);
   assert.match(pageStale.stderr, /部署记录与当前程序链接不一致/);
-  const pageSplitMissingDep = runPageGuard('ln -s "$REL_B" "$APP_DIR/current"\nln -s "$REL_B" "$APP_DIR/executor"');
+  const pageSplitMissingDep = runPageGuard('ln -s "$REL_B" "$APP_DIR/current"\nln -s "$APP_DIR/releases/relB" "$APP_DIR/executor"');
   assert.notEqual(pageSplitMissingDep.status, 0);
   assert.match(pageSplitMissingDep.stderr, /已装拆分组件缺少部署记录/);
   const pageHealthy = runPageGuard('ln -s "$REL_B" "$APP_DIR/current"\nln -s "$APP_DIR/.deployments/state.B" "$APP_DIR/.deployment"');
   assert.equal(pageHealthy.status, 0, pageHealthy.stderr);
   assert.match(pageHealthy.stdout, /page_ok=v9999\.0\.2/);
+  const pageBadDir = runPageGuard(
+    'ln -s "$REL_B" "$APP_DIR/current"\nln -s "$APP_DIR/.deployments/state.B" "$APP_DIR/.deployment"',
+    { CONF_DIR: '/etc/trading-platform/../evil' },
+  );
+  assert.notEqual(pageBadDir.status, 0);
+  assert.match(pageBadDir.stderr, /平台目录须为规范绝对路径/);
+  const pageSymlinkDir = runPageGuard(
+    'ln -s "$REL_B" "$APP_DIR/current"\nln -s "$APP_DIR/.deployments/state.B" "$APP_DIR/.deployment"\nmkdir -p "$DATA_DIR"\nln -s "$DATA_DIR" "$CONF_DIR"',
+  );
+  assert.notEqual(pageSymlinkDir.status, 0);
+  assert.match(pageSymlinkDir.stderr, /平台目录不能是符号链接/);
 });

@@ -3,7 +3,8 @@
 // check as the live canary files, and no message built here carries a key or a webhook.
 import { parseListenConfig, urlHost } from './listen-config.ts';
 export { DEFAULT_PORT, parseListenHost, urlHost } from './listen-config.ts';
-import { isAbsolute } from 'node:path';
+import { lstatSync, readlinkSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { ContractError, VENUES, exactKeys, exactSecretKeys, integer } from '../contracts.ts';
 import { IP_CEILING, parseAsterCredentials, type AsterCredentials } from '../aster/client.ts';
 import { parsePrivateJson, readPrivateFile } from '../live/setup.ts';
@@ -268,8 +269,35 @@ function parseFeishu(raw: unknown, name: string): FeishuSecret | null {
   return { webhook: hook.webhook, secret: typeof hook.secret === 'string' ? hook.secret : null };
 }
 
+const PASSWORD_CHECK_DIR_RE = /^\.password-check\.[0-9A-Za-z_-]{1,64}$/;
+
+/**
+ * `install.sh --set-password` validates candidate login-password beside a staged symlink
+ * `<confDir>/.password-check.<id>/config.json -> ../config.json` (L201: root never copies config.json).
+ * Resolve ONLY that exact staged symlink to `<confDir>/config.json` so `readPrivateFile` still enforces
+ * `O_NOFOLLOW` on the real config file and rejects all other symlinks.
+ */
+function resolveStagedServiceConfigPath(path: string): string {
+  if (!isAbsolute(path) || basename(path) !== 'config.json') return path;
+  const stageDir = dirname(path);
+  if (!PASSWORD_CHECK_DIR_RE.test(basename(stageDir))) return path;
+  const parentDir = dirname(stageDir);
+  if (parentDir === stageDir) return path;
+  try {
+    const dirStat = lstatSync(stageDir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return path;
+    const entryStat = lstatSync(path);
+    if (!entryStat.isSymbolicLink()) return path;
+    if (readlinkSync(path) !== '../config.json') return path;
+    return join(parentDir, 'config.json');
+  } catch {
+    return path;
+  }
+}
+
 export function loadServiceConfig(path: string, read = readPrivateFile): ServiceConfig {
-  const raw = parsePrivateJson(read(path, '服务配置文件'), '服务配置文件');
+  const resolved = resolveStagedServiceConfigPath(path);
+  const raw = parsePrivateJson(read(resolved, '服务配置文件'), '服务配置文件');
   try { return parseServiceConfig(raw); } catch (error) { throw fail('服务配置文件', error); }
 }
 

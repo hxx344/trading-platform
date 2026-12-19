@@ -140,7 +140,7 @@ export function createLiveKeysStore(dir: string, options?: LiveKeysStoreOptions)
       info = lstat(file);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code === 'ENOENT') return { kind: 'missing' };
+      if (code === 'ENOENT' || code === 'ENOTDIR') return { kind: 'missing' };
       return { kind: 'problem', problem: `无法读取实盘凭据文件状态（${code ?? 'I/O 错误'}），未使用` };
     }
     if (info.isSymbolicLink()) return { kind: 'problem', problem: '实盘凭据文件不能是符号链接，已拒绝使用' };

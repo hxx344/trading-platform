@@ -3,13 +3,13 @@
 // secrets.json, and a config without any module starts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
 import { IP_CEILING } from '../src/aster/client.ts';
-import { DEFAULT_ASTER_LIMIT_PER_MINUTE, activeConfig, formatConfigSummary, loadServiceSecrets, parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
+import { DEFAULT_ASTER_LIMIT_PER_MINUTE, activeConfig, formatConfigSummary, loadServiceConfig, loadServiceSecrets, parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
 import { ALERT_CATEGORIES, openAlertSettings, type AlertGroup } from '../src/service/feishu-alerts.ts';
 import { LONG, MAIN, OTHER_WALLETS, SHORT } from './aster-fake.ts';
 import { KEY, SECRET } from './live-fake-binance.ts';
@@ -178,4 +178,63 @@ test('formatConfigSummary：精简单行摘要，不含模块细项与已下线�
 
   const dexOff = parseServiceConfig({ secretsFile, varLighter: false });
   assert.match(formatConfigSummary(dexOff, { accountCount: 0, feishu: false, password: false, assetCount: 10 }), /，DEX 已关闭$/);
+});
+
+test('loadServiceConfig：仅放行 install.sh --set-password 预检目录 .password-check.*/config.json -> ../config.json 软链，其余软链保持 O_NOFOLLOW 拒绝', { skip: process.platform !== 'linux' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-password-check-cfg-'));
+  try {
+    const realConfig = join(dir, 'config.json');
+    const otherConfig = join(dir, 'other.json');
+    const payload = JSON.stringify({ secretsFile, port: 4721 });
+    writeFileSync(realConfig, payload, { mode: 0o600 });
+    chmodSync(realConfig, 0o600);
+    writeFileSync(otherConfig, JSON.stringify({ secretsFile, port: 4722 }), { mode: 0o600 });
+    chmodSync(otherConfig, 0o600);
+
+    // 1) 合法预检目录 <confDir>/.password-check.<id>/config.json -> ../config.json：解析至父目录真实文件并走 readPrivateFile (O_NOFOLLOW)
+    const stageOk = join(dir, '.password-check.Ab12Cd34');
+    mkdirSync(stageOk, { mode: 0o750 });
+    const stageOkConfig = join(stageOk, 'config.json');
+    symlinkSync('../config.json', stageOkConfig);
+    const loaded = loadServiceConfig(stageOkConfig);
+    assert.equal(loaded.port, 4721);
+    assert.equal(loaded.secretsFile, secretsFile);
+
+    // 2) 目标不是精确 '../config.json'（例如 '../other.json' 或绝对路径）：保持原路径并被 O_NOFOLLOW 拒绝 (ELOOP)
+    const stageOther = join(dir, '.password-check.Other001');
+    mkdirSync(stageOther, { mode: 0o750 });
+    const stageOtherConfig = join(stageOther, 'config.json');
+    symlinkSync('../other.json', stageOtherConfig);
+    assert.throws(() => loadServiceConfig(stageOtherConfig), /服务配置文件无法打开：ELOOP/);
+
+    const stageAbs = join(dir, '.password-check.Abs00001');
+    mkdirSync(stageAbs, { mode: 0o750 });
+    const stageAbsConfig = join(stageAbs, 'config.json');
+    symlinkSync(realConfig, stageAbsConfig);
+    assert.throws(() => loadServiceConfig(stageAbsConfig), /服务配置文件无法打开：ELOOP/);
+
+    // 3) 非 .password-check.* 目录下的 ../config.json 软链：拒绝 (ELOOP)
+    const nonStage = join(dir, 'custom-stage');
+    mkdirSync(nonStage, { mode: 0o750 });
+    const nonStageConfig = join(nonStage, 'config.json');
+    symlinkSync('../config.json', nonStageConfig);
+    assert.throws(() => loadServiceConfig(nonStageConfig), /服务配置文件无法打开：ELOOP/);
+
+    // 4) .password-check.* 目录本身是符号链接：拒绝 (ELOOP)
+    const stageSymDir = join(dir, '.password-check.SymDir01');
+    symlinkSync(stageOk, stageSymDir);
+    assert.throws(() => loadServiceConfig(join(stageSymDir, 'config.json')), /服务配置文件无法打开：ELOOP/);
+
+    // 5) 父目录 config.json 本身也是符号链接：解析一层后仍被 readPrivateFile 的 O_NOFOLLOW 拒绝 (ELOOP)
+    const nested = join(dir, 'nested');
+    mkdirSync(nested, { mode: 0o750 });
+    symlinkSync(realConfig, join(nested, 'config.json'));
+    const nestedStage = join(nested, '.password-check.Chain001');
+    mkdirSync(nestedStage, { mode: 0o750 });
+    const nestedStageConfig = join(nestedStage, 'config.json');
+    symlinkSync('../config.json', nestedStageConfig);
+    assert.throws(() => loadServiceConfig(nestedStageConfig), /服务配置文件无法打开：ELOOP/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

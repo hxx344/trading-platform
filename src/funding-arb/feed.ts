@@ -769,7 +769,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       kpi,
       query: { ...query, page: Math.max(1, Math.min(totalPages, query.page)) },
       tracking: store.trackingReport(),
-      backfill: fundingBackfill(snapshot, progress, ts),
+      backfill: fundingBackfill(snapshot, progress, ts, lastViewCheckAt || snapshot.capturedAt),
       totalFiltered,
       totalPages,
       rows,

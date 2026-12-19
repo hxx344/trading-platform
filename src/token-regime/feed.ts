@@ -7,7 +7,7 @@ import { ContractError } from '../contracts.ts';
 import { markImmutableView } from '../read-view-server.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
 import { untilAborted } from '../until-aborted.ts';
-import { createOnchainTracker, transferTags } from './onchain.ts';
+import { createOnchainTracker, HEAD_FRESH_MS, ONCHAIN_HEAD_FUTURE_SKEW_MS, transferTags } from './onchain.ts';
 import type { PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { annualizedFundingPct, isFreshPerpTime, normalizeFunding } from './perp.ts';
 import {
@@ -1029,7 +1029,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     const st = store.status();
     const samplingEnabled = store.samplingEnabled();
     const alertSummary = alerts.summary();
-    const cacheKey = `${writeEpoch}|${stateVersion}|${samplingEnabled ? 1 : 0}|${st.degraded ? 1 : 0}|${st.error ?? ''}|${perpSourceMode}|${lastPollAt ?? ''}|${alertSummary.enabled ? 1 : 0}|${alertSummary.activeRuleCount}|${alertSummary.recent24hCount}`;
+    const cacheKey = `${writeEpoch}|${stateVersion}|${store.revision()}|${samplingEnabled ? 1 : 0}|${st.degraded ? 1 : 0}|${st.error ?? ''}|${perpSourceMode}|${lastPollAt ?? ''}|${alertSummary.enabled ? 1 : 0}|${alertSummary.activeRuleCount}|${alertSummary.recent24hCount}`;
     if (
       cachedStateView
       && cachedStateView.key === cacheKey
@@ -1089,7 +1089,22 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       boundExpiry(nextHour);
       const defillamaCooldown = clients.getCooldownSnapshot().defillama ?? null;
       if (defillamaCooldown && defillamaCooldown > at) boundExpiry(defillamaCooldown - 1);
+      for (const summary of summaries) {
+        const through = summary.flowCoverage.through;
+        if (through === null) continue;
+        if (through > at + ONCHAIN_HEAD_FUTURE_SKEW_MS) {
+          boundExpiry(through - ONCHAIN_HEAD_FUTURE_SKEW_MS - 1);
+        } else if (at - through <= HEAD_FRESH_MS) {
+          boundExpiry(through + HEAD_FRESH_MS);
+        }
+      }
       for (const token of watched) {
+        for (const ch of token.chains) {
+          const cursor = store.getOnchainCursor(ch.chainId, ch.tokenAddress);
+          if (cursor?.coveredTo && cursor.coveredTo > at + ONCHAIN_HEAD_FUTURE_SKEW_MS) {
+            boundExpiry(cursor.coveredTo - ONCHAIN_HEAD_FUTURE_SKEW_MS - 1);
+          }
+        }
         if (!token.enabled || !token.llamaSlug) continue;
         const rt = runtimeByTokenId.get(token.id);
         if (!rt?.lastValuationAt || rt.valuationSlug !== token.llamaSlug || rt.valuationError) continue;

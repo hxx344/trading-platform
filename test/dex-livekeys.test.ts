@@ -656,4 +656,12 @@ test('R3 P2-16：markOf 遇非 ENOENT 错误或符号链接拒绝静默视为空
   assert.match(symRead.problem ?? '', /符号链接/);
   refusal(() => symStore.set('entropy', entropy()), '符号链接路径下 set() 必须拒绝');
   assert.equal(readFileSync(file, 'utf8'), snapshot);
+
+  // 3) 数据目录路径本身为非目录文件时，Linux 下 lstat 返回 ENOTDIR，须与 ENOENT 一致视为缺失而不报误故障
+  const notDirStore = createLiveKeysStore(dir, {
+    lstat: (() => {
+      throw Object.assign(new Error('not a directory'), { code: 'ENOTDIR' });
+    }) as typeof statSync,
+  });
+  assert.deepEqual(notDirStore.read(), { keys: {}, problem: null });
 });

@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { closeSync, existsSync, globSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, globSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as requestHttp } from 'node:http';
 import { createServer, type AddressInfo, type Socket } from 'node:net';
 import path from 'node:path';
@@ -596,12 +596,12 @@ test('R3 P1-18：DEX 停服有界排空在途写请求并拒绝新请求，卡�
   assert.equal(dex1.inflightCount(), 1);
   const closing = dex1.close(1_500);
   // 停服排空期间拒绝新请求（Windows 命名管道待排空完关闭后拒绝，Unix 立即拒绝），同时允许在途请求写完返回 200
-  const rejectedNew = client1.status();
+  const rejectedNew = assert.rejects(client1.status());
   release();
   const res = await inflightReq;
   assert.deepEqual(res, { status: 200, body: { committed: true } });
   await closing;
-  await assert.rejects(rejectedNew);
+  await rejectedNew;
   assert.equal(dex1.inflightCount(), 0);
 
   // 卡死请求必须在 drainMs 上限后被强制关闭，不永久阻塞停服
@@ -650,9 +650,14 @@ test('R3 P1-19：move-db 拒绝符号链接或硬链接 -wal/-shm，且 backupEx
   initDst();
   const decoyFile = path.join(decoyDir, 'secret');
   writeFileSync(decoyFile, 'decoy');
-  symlinkSync(decoyFile, path.join(dstDir, `${DB_FILE}-wal`));
+  const walLink = path.join(dstDir, `${DB_FILE}-wal`);
+  symlinkSync(decoyFile, walLink);
   assert.throws(() => importFrom(archive, dstDir, '20261126T000001Z'), /符号链接/);
   assert.equal(existsSync(path.join(dstDir, DB_FILE)), true, '原主库未被提前改名破坏');
+  assert.equal(lstatSync(walLink).isSymbolicLink(), true, '预检拒绝后未改动或覆盖原软链旁路');
+  assert.equal(readFileSync(decoyFile, 'utf8'), 'decoy', '软链目标文件未被改写');
+  // 清理测试自建的非法诱饵 -wal 软链，再只读打开原主库核对数据完好
+  rmSync(walLink, { force: true });
   assert.equal(countT(), 1);
   assert.equal(readdirSync(dstDir).some(name => name.endsWith('.tmp')), false);
 
@@ -660,9 +665,13 @@ test('R3 P1-19：move-db 拒绝符号链接或硬链接 -wal/-shm，且 backupEx
   initDst();
   const hardSrc = path.join(decoyDir, 'hard');
   writeFileSync(hardSrc, 'shared');
-  linkSync(hardSrc, path.join(dstDir, `${DB_FILE}-shm`));
+  const shmLink = path.join(dstDir, `${DB_FILE}-shm`);
+  linkSync(hardSrc, shmLink);
   assert.throws(() => importFrom(archive, dstDir, '20261126T000002Z'), /硬链接/);
   assert.equal(existsSync(path.join(dstDir, DB_FILE)), true);
+  assert.equal(lstatSync(shmLink).nlink, 2, '预检拒绝后硬链接未被拆分或改写');
+  assert.equal(readFileSync(hardSrc, 'utf8'), 'shared', '硬链接共享目标内容未变');
+  rmSync(shmLink, { force: true });
   assert.equal(countT(), 1);
   assert.equal(readdirSync(dstDir).some(name => name.endsWith('.tmp')), false);
 });

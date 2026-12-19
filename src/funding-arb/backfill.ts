@@ -153,7 +153,10 @@ function totalProgress(venues: FundingArbBackfillVenue[], source: PerpetualFundi
 }
 
 export function fundingBackfill(
-  snapshot: FundingArbMarketSnapshot, source: PerpetualFundingProgress | null | undefined, now: number,
+  snapshot: FundingArbMarketSnapshot,
+  source: PerpetualFundingProgress | null | undefined,
+  now: number,
+  snapshotObservedAt?: number,
 ): FundingArbBackfill {
   const tasks = new Map(FUNDING_ARB_VENUES.map(v => [v.id, [] as FundingArchiveProgress[]]));
   const legacy = new Map(FUNDING_ARB_VENUES.map(v => [v.id, new Map<string, FundingArbVenueLeg>()]));
@@ -168,7 +171,8 @@ export function fundingBackfill(
       }
     }
   }
-  const stale = now - snapshot.capturedAt > 90_000 || snapshot.capturedAt > now + 5_000;
+  const observedAt = snapshotObservedAt ?? snapshot.capturedAt;
+  const stale = now - observedAt > 90_000 || observedAt > now + 5_000;
   const venues = FUNDING_ARB_VENUES.map(({ id, settledSupported }) => {
     const rows = tasks.get(id)!, legs = legacy.get(id)!;
     if (!settledSupported || !source) {

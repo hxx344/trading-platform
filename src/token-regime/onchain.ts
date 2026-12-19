@@ -14,7 +14,8 @@ import {
 } from './types.ts';
 
 const HOUR = 3_600_000;
-const HEAD_FRESH_MS = 5 * 60_000;
+export const HEAD_FRESH_MS = 5 * 60_000;
+export const ONCHAIN_HEAD_FUTURE_SKEW_MS = 60_000;
 
 // 失败时从 120 块逐级降至 40、10、3。恢复时对 3 块和 10 块两档都先增加同跨度分片数量至上限（9 块 / 30 块），
 // 再向更大单片（10 块 / 40 块）探测；若探测失败则直接回到已验证上限并对下次探测做指数退避（4→8→16 轮），
@@ -267,7 +268,7 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
         error ??= writeFailures.get(`${ch.chainId}:${ch.tokenAddress}`) ?? cursor.lastError;
         if (!cursor.firstBlock || !cursor.lastBlock || !cursor.coveredFrom || !cursor.coveredTo
           || !cursor.lastBlockHash || !cursor.lastScanAt || cursor.coveredFrom > cursor.coveredTo
-          || cursor.coveredTo > at + 60_000) {
+          || cursor.coveredTo > at + ONCHAIN_HEAD_FUTURE_SKEW_MS) {
           return unavailable(error || '尚无完整区块时间');
         }
         from = Math.max(from, cursor.coveredFrom);
@@ -278,7 +279,7 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
       coverage.through = through;
       if (error) return unavailable(`扫描失败 · ${error}`);
       if (pending) return unavailable('正在补扫历史区块');
-      if (at - through > HEAD_FRESH_MS || through > at + 60_000) return unavailable('区块时间过期或异常');
+      if (at - through > HEAD_FRESH_MS || through > at + ONCHAIN_HEAD_FUTURE_SKEW_MS) return unavailable('区块时间过期或异常');
       if (through - from < HOUR) return unavailable('连续覆盖不足 1h');
       const config = emit ? store.getAlertConfig().config : null;
       const window = store.queryOnchainWindow(token.id, through, recipients, config?.enabled ? config.cexInflowSingleMinUsd : null);

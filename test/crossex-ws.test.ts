@@ -13,7 +13,7 @@ import { conflict, flat, venues, type Ledger } from '../src/crossex/ledger.ts';
 import { createMarket } from '../src/crossex/market.ts';
 import { executionPrices } from '../src/crossex/maker-market.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
-import type { Plan, Venue } from '../src/crossex/types.ts';
+import type { LegacyVenue, Plan, Venue } from '../src/crossex/types.ts';
 
 type Row = Record<string, string>;
 const uid = '42', credentials = { key: 'isolated-key', secret: 'fictional-secret' };
@@ -62,7 +62,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     cancelReply: undefined as undefined | ((o: Row) => Record<string, unknown> | undefined),
     openOrders: (active: Row[]) => active,
   };
-  const position = (v: Venue) => ({
+  const position = (v: LegacyVenue) => ({
     user_id: uid, symbol: symbol(v), position_id: ids[v], position_side: 'NONE', position_qty: qty[v],
     position_value: new D(qty[v]).times(10).abs().toFixed(), margin_mode: 'CROSS', isolated_margin: '0',
     leverage: '10', max_leverage: '25', create_time: created, update_time: String(Date.now()),
@@ -92,7 +92,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     publicWs.push({ event: 'update', channel: 'mark_price', time_ms: at, result: { s: symbol(v), mp: '10' } });
   }
   function fill(o: Row, filled: string, at = Date.now()) {
-    const v = o.exchange_type as Venue;
+    const v = o.exchange_type as LegacyVenue;
     const change = new D(filled).minus(o.executed_qty).times(o.side === 'BUY' ? 1 : -1);
     qty[v] = new D(qty[v]).plus(change).toFixed();
     const fillPrice = o.price ?? (o.side === 'BUY' ? depth(v).asks[0][0] : depth(v).bids[0][0]);

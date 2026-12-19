@@ -43,6 +43,8 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/apyx/flash-loop/live-test/open',
   '/api/mev/live/start',
   '/api/crossex/start',
+  '/api/crossex/rebalance',
+  '/api/crossex/rebalance-config',
   '/api/exdiv-arb/open',
   '/api/exdiv-arb/rebalance',
   '/api/exdiv-arb/auto-rules',

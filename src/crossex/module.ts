@@ -5,11 +5,20 @@ import { readTokenCrossExStateView } from '../read-token.ts';
 import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { parseShort } from './guards.ts';
 import { createBookStream } from './books.ts';
+import { isValidCrossExSymbol, isVenue, PAIR_PRESETS, parsePairConfig } from './pair.ts';
 import type { CrossExService, Operation } from './service.ts';
-import type { HistoryVenueFilter, HistoryView } from './types.ts';
+import type { HistoryVenueFilter, HistoryView, PairConfig } from './types.ts';
 
-const operations: Operation[] = ['setup', 'leverage', 'settle-leverage', 'start', 'control', 'balance'];
+const operations: Operation[] = ['setup', 'leverage', 'settle-leverage', 'start', 'control', 'balance', 'rebalance', 'rebalance-config'];
 const path = (operation: Operation) => `/api/crossex/${operation}` as const;
+
+function parsePairParam(raw: string | null): PairConfig | undefined {
+  if (!raw) return undefined;
+  const preset = PAIR_PRESETS.find(p => p.id === raw);
+  if (preset) return preset;
+  try { return parsePairConfig(JSON.parse(raw)); }
+  catch (err) { throw new ContractError(400, 'invalid_pair', (err as Error).message); }
+}
 
 export function crossExTradeRequests(service?: CrossExService): TradeRequestStatusReader {
   return {
@@ -31,11 +40,32 @@ export function crossExModule(service?: CrossExService, books = createBookStream
     key: 'crossExKoru', enabled: () => Boolean(service),
     routes: [
       {
+        method: 'GET', path: '/api/crossex/catalog', timeoutMs: 20_000,
+        async handle(request) {
+          const { service: active } = session(request);
+          const params = request.url.searchParams;
+          const q = params.get('q') ?? undefined;
+          const rawVenue = params.get('venue');
+          const venue = !rawVenue || rawVenue === 'ALL'
+            ? 'ALL'
+            : isVenue(rawVenue) ? rawVenue : (() => { throw new ContractError(400, 'invalid_param', 'venue 参数无效'); })();
+          const rawLimit = params.get('limit');
+          const limit = rawLimit ? Math.max(1, Math.min(200, Number(rawLimit) || 80)) : 80;
+          const refresh = params.get('refresh') === '1';
+          return { status: 200, body: await active.catalog({ q, venue, limit, refresh }) };
+        },
+      },
+      {
         method: 'GET', path: '/api/crossex/books',
         handle(request) {
           session(request);
-          const short = parseShort(request.url.searchParams.get('short'));
-          return { kind: 'sse', start: stream => books.start(short, stream) };
+          const short = parseShort(request.url.searchParams.get('short') ?? 'BINANCE');
+          const legA = request.url.searchParams.get('legA');
+          const legB = request.url.searchParams.get('legB');
+          const pair = legA && legB && isValidCrossExSymbol(legA) && isValidCrossExSymbol(legB)
+            ? { legASymbol: legA, legBSymbol: legB }
+            : undefined;
+          return { kind: 'sse', start: stream => books.start(short, stream, pair) };
         },
       },
       {
@@ -47,11 +77,12 @@ export function crossExModule(service?: CrossExService, books = createBookStream
           }
           const { service: active, subject } = session(request);
           const short = parseShort(request.url.searchParams.get('short') ?? 'BINANCE');
+          const pair = parsePairParam(request.url.searchParams.get('pair'));
           const rawHistory = request.url.searchParams.get('history');
           if (rawHistory !== null && rawHistory !== '0' && rawHistory !== '1') {
             throw new ContractError(400, 'invalid_param', 'history 仅支持 0 或 1');
           }
-          return { status: 200, body: await active.state(short, subject, { history: rawHistory !== '0' }) };
+          return { status: 200, body: await active.state(short, subject, { history: rawHistory !== '0', ...(pair ? { pair } : {}) }) };
         },
       },
       {
@@ -124,6 +155,17 @@ export function crossExModule(service?: CrossExService, books = createBookStream
           catch (error) {
             if (error instanceof ContractError) throw error;
             throw new ContractError(409, 'balance_preview_failed', '无法核实 CrossEx 账户或盘口数据，请检查页面状态');
+          }
+        },
+      },
+      {
+        method: 'POST', path: '/api/crossex/rebalance-preview', timeoutMs: 20_000,
+        async handle(request) {
+          const { service, subject } = session(request);
+          try { return { status: 200, body: await service.rebalancePreview(await request.readJson(), subject) }; }
+          catch (error) {
+            if (error instanceof ContractError) throw error;
+            throw new ContractError(409, 'rebalance_preview_failed', '无法核实 CrossEx 账户或调仓行情数据，请检查页面状态');
           }
         },
       },

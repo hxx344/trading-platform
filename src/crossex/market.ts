@@ -1,7 +1,8 @@
-// Gate CrossEx 规则以 KORU 计量；只有原生 Gate / OKX 深度要从张数换算。
+// Gate CrossEx 规则支持 9 家永续所全仓合约；原生 Gate / OKX 深度按张数乘数换算。
 import Decimal from '../vendor/decimal.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
-import type { ShortVenue, Venue } from './types.ts';
+import { legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
+import type { LegacyVenue, LegSide, PairConfig, ShortVenue, Venue } from './types.ts';
 
 export interface Tier {
   min: string; max: string; leverage: string; maintenance: string; deduction: string;
@@ -10,6 +11,7 @@ export interface Rule {
   step: string; min: string; minNotional: string | null; tick: string;
   maxLimit: string; maxMarket: string; defaultLeverage: string; tiers: Tier[];
   supportRpi?: boolean;
+  supportCross?: boolean;
 }
 type Level = [price: string, shares: string];
 export interface Book {
@@ -18,6 +20,7 @@ export interface Book {
 }
 export interface BookFrame {
   now: number; short: ShortVenue;
+  legASymbol?: string; legBSymbol?: string;
   // 合并推送或背压可能跳过空盘帧，后续每帧仍须携带撤销证据。
   withdrawn: { gate: number; rpi: number; hedge: number };
   // null 表示断源。双侧为空的快照表示该源时刻已撤销之前的深度。
@@ -25,6 +28,8 @@ export interface BookFrame {
 }
 export interface Quote extends Book {
   venue: Venue;
+  symbol?: string;
+  quoteCoin?: string;
   bid: string | null; ask: string | null;
   mark: string | null; markAt: number;
   funding: string | null; nextFunding: number | null;
@@ -37,16 +42,22 @@ export interface Market { gate: Quote; short: Quote }
 export interface QuoteReadOptions { fresh?: boolean; capacity?: boolean; funding?: boolean }
 export interface MarketFeed {
   read(short: ShortVenue, fresh: boolean): Promise<Market>;
+  readPair?(pair: PairConfig, fresh: boolean): Promise<Market>;
   protection?(short: ShortVenue, opening: boolean): Promise<Market>;
+  protectionPair?(pair: PairConfig, opening: boolean): Promise<Market>;
   readQuote?(venue: Venue, opts?: QuoteReadOptions): Promise<Quote>;
+  readQuoteBySymbol?(symbol: string, side: LegSide, opts?: QuoteReadOptions): Promise<Quote>;
   readRule?(venue: Venue, fresh: boolean): Promise<{ rule: Rule | null; ruleAt: number }>;
+  readRuleBySymbol?(symbol: string, fresh: boolean): Promise<{ rule: Rule | null; ruleAt: number }>;
 }
 
 const D = Decimal.clone({ precision: 96 });
 const GATE = 'https://api.gateio.ws/api/v4';
 const BN = 'https://fapi.binance.com/fapi/v1';
 const OKX = 'https://www.okx.com/api/v5';
-const symbol = (venue: Venue) => `${venue}_FUTURE_KORU_USDT`;
+const BYBIT = 'https://api.bybit.com/v5/market';
+const HL = 'https://api.hyperliquid.xyz/info';
+const symbol = (venue: LegacyVenue) => legacyKoruSymbol(venue);
 const symbols = [symbol('GATE'), symbol('BINANCE'), symbol('OKX')].join(',');
 type Row = Record<string, unknown>;
 
@@ -88,25 +99,27 @@ export function parseTiers(raw: unknown): Tier[] {
     return { min, max, maintenance, deduction, leverage };
   });
 }
-function ruleOf(venue: Venue, contracts: unknown, risks: unknown): Rule {
-  const match = (r: Row) => r.symbol === symbol(venue);
+function ruleOfSymbol(targetSymbol: string, contracts: unknown, risks: unknown): Rule {
+  const parsed = parseSymbolInfo(targetSymbol);
+  requireData(parsed);
+  const match = (r: Row) => r.symbol === targetSymbol;
   const info = unique(contracts, match);
-  requireData(info.exchange_type === venue && info.business_type === 'FUTURE' && info.state === 'live'
-    && (info.support_cross === 'true' || info.support_cross === true) && String(info.delist_time) === '0');
+  requireData(info.exchange_type === parsed.venue && info.business_type === 'FUTURE' && info.state === 'live'
+    && String(info.delist_time) === '0');
   return {
     supportRpi: info.support_rpi === 'true' || info.support_rpi === true,
+    supportCross: info.support_cross === 'true' || info.support_cross === true,
     step: decimal(info.lot_size), tick: decimal(info.tick_size), min: decimal(info.min_size),
     minNotional: info.min_notional === null ? null : decimal(info.min_notional, 'nonnegative'),
     maxLimit: decimal(info.max_limit_size), maxMarket: decimal(info.max_market_size),
     defaultLeverage: decimal(info.default_leverage), tiers: parseTiers(unique(risks, match).tiers),
   };
 }
-function capacityOf(venue: Venue, data: unknown): string | null {
+function capacityOfSymbol(targetSymbol: string, side: LegSide, data: unknown): string | null {
   requireData(Array.isArray(data));
-  const side = venue === 'GATE' ? 'LONG' : 'SHORT';
   const matches = data.map(row).filter(item => {
     requireData(typeof item.symbol === 'string' && (item.position_side === 'LONG' || item.position_side === 'SHORT'));
-    return item.symbol === symbol(venue) && item.position_side === side;
+    return item.symbol === targetSymbol && item.position_side === side;
   });
   requireData(matches.length <= 1);
   return matches.length === 0 ? null : decimal(matches[0].available_to_open_notional, 'nonnegative');
@@ -122,12 +135,31 @@ function levels(raw: unknown, multiplier: string, bids: boolean): Level[] {
     return [px, new D(decimal(size)).times(multiplier).toFixed()];
   });
 }
-function okxRow(raw: unknown, book = false): Row {
+function okxRow(raw: unknown, book = false, instId = 'KORU-USDT-SWAP'): Row {
   const data = row(raw);
   requireData(data.code === '0');
-  return unique(data.data, item => book || item.instId === 'KORU-USDT-SWAP');
+  return unique(data.data, item => book || item.instId === instId);
 }
 type Result = { data: unknown; at: number };
+async function postJson(fetchImpl: typeof fetch, url: string, body: unknown): Promise<Result | null> {
+  const start = Date.now();
+  const signal = AbortSignal.timeout(4000);
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST', redirect: 'error', cache: 'no-store', signal,
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) { void res.body?.cancel().catch(() => {}); return null; }
+    const data = await readJsonResponse(res, {
+      maxBytes: 2 * 1024 * 1024, signal,
+      reviver: (_key, value, context) => typeof value === 'number' ? context?.source ?? value : value,
+    });
+    return { data, at: start };
+  } catch {
+    return null;
+  }
+}
 async function get(fetchImpl: typeof fetch, url: string): Promise<Result | null> {
   const start = Date.now();
   const signal = AbortSignal.timeout(4000);
@@ -153,14 +185,18 @@ async function get(fetchImpl: typeof fetch, url: string): Promise<Result | null>
   }
 }
 
-function contractMultiplier(venue: Venue, meta: unknown): string {
-  if (venue === 'GATE') {
+function contractMultiplierFor(targetSymbol: string, meta: unknown): string {
+  const parsed = parseSymbolInfo(targetSymbol);
+  requireData(parsed);
+  if (parsed.venue === 'GATE') {
     const info = row(meta);
-    requireData(info.name === 'KORU_USDT' && info.type === 'direct' && info.status === 'trading' && info.in_delisting === false);
+    const native = `${parsed.base}_${parsed.quote}`;
+    requireData(info.name === native && info.type === 'direct' && info.status === 'trading' && info.in_delisting === false);
     return decimal(info.quanto_multiplier);
-  } else if (venue === 'OKX') {
-    const info = okxRow(meta);
-    requireData(info.ctType === 'linear' && info.ctValCcy === 'KORU' && info.state === 'live'
+  } else if (parsed.venue === 'OKX') {
+    const instId = `${parsed.base}-${parsed.quote}-SWAP`;
+    const info = okxRow(meta, false, instId);
+    requireData(info.ctType === 'linear' && info.ctValCcy === parsed.base && info.state === 'live'
       && (!info.ctMult || decimal(info.ctMult) === '1'));
     return decimal(info.ctVal);
   }
@@ -168,13 +204,17 @@ function contractMultiplier(venue: Venue, meta: unknown): string {
 }
 
 // 页面行情独立读取公开合约规格，不占用执行器的缓存或在途请求。
-export async function loadBookMultiplier(venue: 'GATE' | 'OKX', fetchImpl: typeof fetch) {
-  const meta = await get(fetchImpl, venue === 'GATE' ? `${GATE}/futures/usdt/contracts/KORU_USDT`
-    : `${OKX}/public/instruments?instType=SWAP&instId=KORU-USDT-SWAP`);
+export async function loadBookMultiplier(venue: 'GATE' | 'OKX', fetchImpl: typeof fetch, targetSymbol?: string) {
+  const sym = targetSymbol ?? legacyKoruSymbol(venue);
+  const parsed = parseSymbolInfo(sym);
+  requireData(parsed && parsed.venue === venue);
+  const meta = await get(fetchImpl, venue === 'GATE'
+    ? `${GATE}/futures/${parsed.quote.toLowerCase()}/contracts/${parsed.base}_${parsed.quote}`
+    : `${OKX}/public/instruments?instType=SWAP&instId=${parsed.base}-${parsed.quote}-SWAP`);
   requireData(meta);
   // 原生 WebSocket 未协商 Gate 小数张协议，若合约切换规格不可继续按整数张展示。
   if (venue === 'GATE') requireData(row(meta.data).enable_decimal === false);
-  return { value: contractMultiplier(venue, meta.data), at: meta.at };
+  return { value: contractMultiplierFor(sym, meta.data), at: meta.at };
 }
 
 export function bookDepth(rawBids: unknown, rawAsks: unknown, multiplier: string) {
@@ -183,29 +223,101 @@ export function bookDepth(rawBids: unknown, rawAsks: unknown, multiplier: string
   return { bids, asks };
 }
 
-function readBook(q: Quote, raw: unknown, meta: unknown): void {
-  const book = q.venue === 'OKX' ? okxRow(raw, true) : row(raw);
-  const multiplier = contractMultiplier(q.venue, meta);
+function readBook(q: Quote, targetSymbol: string, raw: unknown, meta: unknown): void {
+  const parsed = parseSymbolInfo(targetSymbol);
+  requireData(parsed);
+  if (parsed.venue === 'BYBIT') {
+    const wrapper = row(raw);
+    requireData(wrapper.retCode === 0);
+    const data = row(wrapper.result);
+    requireData(data.s === `${parsed.base}${parsed.quote}`);
+    const at = timestamp(data.ts ?? wrapper.time);
+    const { bids, asks } = bookDepth(data.b, data.a, '1');
+    Object.assign(q, { at, bids, asks, bid: bids[0][0], ask: asks[0][0] });
+    return;
+  }
+  if (parsed.venue === 'HYPERLIQUID') {
+    const data = row(raw);
+    const bookLevels = data.levels;
+    requireData(Array.isArray(bookLevels) && bookLevels.length === 2);
+    const toPair = (side: unknown) => {
+      requireData(Array.isArray(side));
+      return side.map(lvl => {
+        const entry = row(lvl);
+        return [entry.px, entry.sz];
+      });
+    };
+    const at = timestamp(data.time);
+    const { bids, asks } = bookDepth(toPair(bookLevels[0]), toPair(bookLevels[1]), '1');
+    Object.assign(q, { at, bids, asks, bid: bids[0][0], ask: asks[0][0] });
+    return;
+  }
+  const instId = `${parsed.base}-${parsed.quote}-SWAP`;
+  const book = parsed.venue === 'OKX' ? okxRow(raw, true, instId) : row(raw);
+  const multiplier = contractMultiplierFor(targetSymbol, meta);
   // update 与 T 才是行情源时刻，current / E 或收到 HTTP 响应的时刻都不能给旧深度续期。
-  const at = q.venue === 'GATE' ? timestamp(book.update, true) : timestamp(q.venue === 'BINANCE' ? book.T : book.ts);
+  const at = parsed.venue === 'GATE' ? timestamp(book.update, true) : timestamp(parsed.venue === 'BINANCE' ? book.T : book.ts);
   const { bids, asks } = bookDepth(book.bids, book.asks, multiplier);
   Object.assign(q, { at, bids, asks, bid: bids[0][0], ask: asks[0][0] });
 }
-function readMark(q: Quote, res: Result | null, funding: Result | null): void {
-  requireData(res);
-  const info = q.venue === 'OKX' ? okxRow(res.data) : row(res.data);
-  if (q.venue === 'GATE') requireData(info.name === 'KORU_USDT');
-  if (q.venue === 'BINANCE') requireData(info.symbol === 'KORUUSDT');
-  q.markAt = q.venue === 'GATE' ? res.at : timestamp(q.venue === 'BINANCE' ? info.time : info.ts);
-  q.mark = decimal(q.venue === 'GATE' ? info.mark_price : q.venue === 'BINANCE' ? info.markPrice : info.markPx);
-  // 结算切换期不可把空字符串或上一期费率显示成下一期的 0；此项不参与保护价。
-  if (q.venue !== 'OKX' || funding) {
+function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: Result | null): void {
+  const parsed = parseSymbolInfo(targetSymbol);
+  requireData(parsed && res);
+  if (parsed.venue === 'BYBIT') {
+    const wrapper = row(res.data);
+    requireData(wrapper.retCode === 0);
+    const list = row(wrapper.result).list;
+    const info = unique(list, item => item.symbol === `${parsed.base}${parsed.quote}`);
+    q.markAt = timestamp(wrapper.time);
+    q.mark = decimal(info.markPrice);
     try {
-      const f = q.venue === 'OKX' ? okxRow(funding!.data) : info;
-      const next = q.venue === 'GATE' ? timestamp(f.funding_next_apply, true)
-        : timestamp(q.venue === 'BINANCE' ? f.nextFundingTime : f.fundingTime);
-      const rate = decimal(q.venue === 'GATE' ? f.funding_rate : q.venue === 'BINANCE' ? f.lastFundingRate : f.fundingRate, 'signed');
-      const at = q.venue === 'OKX' ? timestamp(f.ts) : q.markAt;
+      const next = timestamp(info.nextFundingTime);
+      const rate = decimal(info.fundingRate, 'signed');
+      const now = Date.now();
+      if (q.markAt <= now + 1000 && now - q.markAt < 120_000 && next > now) {
+        q.nextFunding = next;
+        q.funding = rate;
+      }
+    } catch { /* missing */ }
+    return;
+  }
+  if (parsed.venue === 'HYPERLIQUID') {
+    const pair = res.data;
+    requireData(Array.isArray(pair) && pair.length === 2);
+    const meta = row(pair[0]);
+    const ctxs = pair[1];
+    requireData(Array.isArray(meta.universe) && Array.isArray(ctxs));
+    const idx = meta.universe.findIndex(item => {
+      if (!item || typeof item !== 'object') return false;
+      const name = String((item as Row).name ?? '');
+      return name === parsed.base || name === `xyz:${parsed.base}`;
+    });
+    requireData(idx >= 0 && idx < ctxs.length);
+    const ctx = row(ctxs[idx]);
+    q.markAt = res.at;
+    q.mark = decimal(ctx.markPx);
+    try {
+      const rate = decimal(ctx.funding, 'signed');
+      const nextHour = (Math.floor(Date.now() / 3_600_000) + 1) * 3_600_000;
+      q.funding = rate;
+      q.nextFunding = nextHour;
+    } catch { /* missing */ }
+    return;
+  }
+  const instId = `${parsed.base}-${parsed.quote}-SWAP`;
+  const info = parsed.venue === 'OKX' ? okxRow(res.data, false, instId) : row(res.data);
+  if (parsed.venue === 'GATE') requireData(info.name === `${parsed.base}_${parsed.quote}`);
+  if (parsed.venue === 'BINANCE') requireData(info.symbol === `${parsed.base}${parsed.quote}`);
+  q.markAt = parsed.venue === 'GATE' ? res.at : timestamp(parsed.venue === 'BINANCE' ? info.time : info.ts);
+  q.mark = decimal(parsed.venue === 'GATE' ? info.mark_price : parsed.venue === 'BINANCE' ? info.markPrice : info.markPx);
+  // 结算切换期不可把空字符串或上一期费率显示成下一期的 0；此项不参与保护价。
+  if (parsed.venue !== 'OKX' || funding) {
+    try {
+      const f = parsed.venue === 'OKX' ? okxRow(funding!.data, false, instId) : info;
+      const next = parsed.venue === 'GATE' ? timestamp(f.funding_next_apply, true)
+        : timestamp(parsed.venue === 'BINANCE' ? f.nextFundingTime : f.fundingTime);
+      const rate = decimal(parsed.venue === 'GATE' ? f.funding_rate : parsed.venue === 'BINANCE' ? f.lastFundingRate : f.fundingRate, 'signed');
+      const at = parsed.venue === 'OKX' ? timestamp(f.ts) : q.markAt;
       const now = Date.now();
       if (at <= now + 1000 && now - at < 120_000 && next > now) {
         q.nextFunding = next;
@@ -215,11 +327,11 @@ function readMark(q: Quote, res: Result | null, funding: Result | null): void {
   }
 }
 
-function parseRule(venue: Venue, catalog: Result | null, tiers: Result | null, meta?: Result | null): { rule: Rule | null; ruleAt: number } {
+function parseRule(targetSymbol: string, catalog: Result | null, tiers: Result | null, meta?: Result | null): { rule: Rule | null; ruleAt: number } {
   try {
     requireData(catalog && tiers);
     return {
-      rule: ruleOf(venue, catalog.data, tiers.data),
+      rule: ruleOfSymbol(targetSymbol, catalog.data, tiers.data),
       ruleAt: Math.min(catalog.at, tiers.at, meta?.at ?? Infinity),
     };
   } catch {
@@ -228,8 +340,9 @@ function parseRule(venue: Venue, catalog: Result | null, tiers: Result | null, m
 }
 
 export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
-  // 只有两个固定组合。页面并发读取合并；临发复核不复用页面规则、行情、容量或其在途请求。
   const cache = new Map<string, { until: number; result: Promise<Result | null> }>();
+  const hlDexCache = new Map<string, '' | 'xyz'>();
+
   function load(url: string, ttl: number): Promise<Result | null> {
     if (ttl <= 0) return get(fetchImpl, url);
     const hit = cache.get(url);
@@ -243,8 +356,43 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     });
     return entry.result;
   }
-  async function quote(
-    venue: Venue,
+
+  function loadPost(key: string, url: string, body: unknown, ttl: number): Promise<Result | null> {
+    if (ttl <= 0) return postJson(fetchImpl, url, body);
+    const hit = cache.get(key);
+    if (hit && hit.until > Date.now()) return hit.result;
+    const entry = { until: Infinity, result: postJson(fetchImpl, url, body) };
+    cache.set(key, entry);
+    void entry.result.then(res => {
+      const now = Date.now();
+      const floor = Math.min(ttl, 500);
+      entry.until = res ? Math.max(now + floor, Math.min(now + ttl, res.at + ttl)) : now + floor;
+    });
+    return entry.result;
+  }
+
+  async function fetchHyperliquid(base: string, ttl: number, ruleTtl: number): Promise<[Result | null, Result | null]> {
+    const known = hlDexCache.get(base);
+    const tryOrder: ('' | 'xyz')[] = known !== undefined ? [known] : ['xyz', ''];
+    for (const dex of tryOrder) {
+      const coin = dex ? `${dex}:${base}` : base;
+      const metaBody = dex ? { type: 'metaAndAssetCtxs', dex } : { type: 'metaAndAssetCtxs' };
+      const [book, mark] = await Promise.all([
+        loadPost(`hl:book:${coin}`, HL, { type: 'l2Book', coin }, ttl),
+        loadPost(`hl:mark:${dex || 'main'}`, HL, metaBody, Math.min(ruleTtl || 1000, ttl || 1000) || 0),
+      ]);
+      const validBook = book && book.data && typeof book.data === 'object' && Array.isArray((book.data as Row).levels);
+      if (validBook && mark) {
+        hlDexCache.set(base, dex);
+        return [book, mark];
+      }
+    }
+    return [null, null];
+  }
+
+  async function quoteSymbol(
+    targetSymbol: string,
+    side: LegSide,
     contracts: Promise<Result | null>,
     risks: Promise<Result | null>,
     capacity: Promise<Result | null> | null,
@@ -252,39 +400,97 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     ruleTtl: number,
     wantFunding: boolean,
   ): Promise<Quote> {
-    const gate = venue === 'GATE', okx = venue === 'OKX';
-    const [catalog, tiers, cap, book, mark, meta, funding] = await Promise.all([
-      contracts, risks, capacity,
-      load(gate ? `${GATE}/futures/usdt/order_book?contract=KORU_USDT&limit=100`
-        : okx ? `${OKX}/market/books?instId=KORU-USDT-SWAP&sz=100` : `${BN}/depth?symbol=KORUUSDT&limit=100`, ttl),
-      load(gate ? `${GATE}/futures/usdt/contracts/KORU_USDT`
-        : okx ? `${OKX}/public/mark-price?instType=SWAP&instId=KORU-USDT-SWAP` : `${BN}/premiumIndex?symbol=KORUUSDT`, ttl),
-      okx ? load(`${OKX}/public/instruments?instType=SWAP&instId=KORU-USDT-SWAP`, ruleTtl) : null,
-      okx && wantFunding ? load(`${OKX}/public/funding-rate?instId=KORU-USDT-SWAP`, ttl) : null,
-    ]);
+    const parsed = parseSymbolInfo(targetSymbol);
+    const venue: Venue = parsed?.venue ?? 'GATE';
+    const quoteCoin = parsed?.quote ?? 'USDT';
+    const base = parsed?.base ?? 'KORU';
+    const settle = quoteCoin.toLowerCase();
+
     const q: Quote = {
-      venue, at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0, funding: null, nextFunding: null,
-      rule: null, ruleAt: 0, capacity: null, capacityAt: cap?.at ?? 0, capacityError: null, error: null,
+      venue, symbol: targetSymbol, quoteCoin, at: 0, bids: [], asks: [], bid: null, ask: null,
+      mark: null, markAt: 0, funding: null, nextFunding: null,
+      rule: null, ruleAt: 0, capacity: null, capacityAt: 0, capacityError: null, error: null,
     };
     const errors: string[] = [];
-    const parsed = parseRule(venue, catalog, tiers, meta);
-    if (parsed.rule) {
-      q.rule = parsed.rule;
-      q.ruleAt = parsed.ruleAt;
+
+    let book: Result | null = null;
+    let mark: Result | null = null;
+    let meta: Result | null = null;
+    let funding: Result | null = null;
+    let catalog: Result | null = null;
+    let tiers: Result | null = null;
+    let cap: Result | null = null;
+
+    if (venue === 'GATE') {
+      const native = `${base}_${quoteCoin}`;
+      [catalog, tiers, cap, book, mark] = await Promise.all([
+        contracts, risks, capacity,
+        load(`${GATE}/futures/${settle}/order_book?contract=${native}&limit=100`, ttl),
+        load(`${GATE}/futures/${settle}/contracts/${native}`, ttl),
+      ]);
+    } else if (venue === 'BINANCE') {
+      const native = `${base}${quoteCoin}`;
+      [catalog, tiers, cap, book, mark] = await Promise.all([
+        contracts, risks, capacity,
+        load(`${BN}/depth?symbol=${native}&limit=100`, ttl),
+        load(`${BN}/premiumIndex?symbol=${native}`, ttl),
+      ]);
+    } else if (venue === 'OKX') {
+      const instId = `${base}-${quoteCoin}-SWAP`;
+      [catalog, tiers, cap, book, mark, meta, funding] = await Promise.all([
+        contracts, risks, capacity,
+        load(`${OKX}/market/books?instId=${instId}&sz=100`, ttl),
+        load(`${OKX}/public/mark-price?instType=SWAP&instId=${instId}`, ttl),
+        load(`${OKX}/public/instruments?instType=SWAP&instId=${instId}`, ruleTtl),
+        wantFunding ? load(`${OKX}/public/funding-rate?instId=${instId}`, ttl) : null,
+      ]);
+    } else if (venue === 'BYBIT') {
+      const native = `${base}${quoteCoin}`;
+      [catalog, tiers, cap, [book, mark]] = await Promise.all([
+        contracts, risks, capacity,
+        Promise.all([
+          load(`${BYBIT}/orderbook?category=linear&symbol=${native}&limit=50`, ttl),
+          load(`${BYBIT}/tickers?category=linear&symbol=${native}`, ttl),
+        ]),
+      ]);
+    } else if (venue === 'HYPERLIQUID') {
+      [catalog, tiers, cap, [book, mark]] = await Promise.all([
+        contracts, risks, capacity,
+        fetchHyperliquid(base, ttl, ruleTtl),
+      ]);
+    } else {
+      [catalog, tiers, cap] = await Promise.all([contracts, risks, capacity]);
+    }
+
+    q.capacityAt = cap?.at ?? 0;
+    const parsedRule = parseRule(targetSymbol, catalog, tiers, meta);
+    if (parsedRule.rule) {
+      q.rule = parsedRule.rule;
+      q.ruleAt = parsedRule.ruleAt;
     } else {
       errors.push('全仓合约规则或风险档位不可用');
     }
     if (capacity !== null) {
-      try { q.capacity = capacityOf(venue, cap?.data); }
+      try { q.capacity = capacityOfSymbol(targetSymbol, side, cap?.data); }
       catch { q.capacityError = '开仓容量不可用'; }
     }
-    try { readBook(q, book?.data, gate ? mark?.data : meta?.data); }
-    catch { errors.push('盘口或合约乘数不可用'); }
-    try { readMark(q, mark, funding); }
-    catch { errors.push('标记价不可用'); }
+    if (venue === 'GATE' || venue === 'BINANCE' || venue === 'OKX' || venue === 'BYBIT' || venue === 'HYPERLIQUID') {
+      try { readBook(q, targetSymbol, book?.data, venue === 'GATE' ? mark?.data : meta?.data); }
+      catch { errors.push('盘口或合约乘数不可用'); }
+      try { readMark(q, targetSymbol, mark, funding); }
+      catch { errors.push('标记价不可用'); }
+    } else {
+      errors.push(`${venue} 公开 REST 盘口暂未接入，请等待 CrossEx 统一行情流`);
+    }
     q.error = errors.join('、') || null;
     return q;
   }
+
+  function ruleQuery(list: readonly string[]): string {
+    const uniqueSyms = [...new Set(list)].sort();
+    return uniqueSyms.join(',');
+  }
+
   return {
     async protection(short, opening) {
       const [catalog, tiers, cap] = await Promise.all([
@@ -292,16 +498,38 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         get(fetchImpl, `${GATE}/crossex/rule/risk_limits?symbols=${symbols}`),
         opening ? get(fetchImpl, `${GATE}/crossex/rule/open_capacity`) : null,
       ]);
-      function base(venue: Venue): Quote {
-        const rule = parseRule(venue, catalog, tiers);
+      function base(venue: LegacyVenue): Quote {
+        const target = symbol(venue);
+        const rule = parseRule(target, catalog, tiers);
         requireData(rule.rule);
         return {
-          ...rule, venue, at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0,
-          funding: null, nextFunding: null, capacity: opening ? capacityOf(venue, cap?.data) : null,
+          ...rule, venue, symbol: target, quoteCoin: 'USDT', at: 0, bids: [], asks: [], bid: null, ask: null,
+          mark: null, markAt: 0, funding: null, nextFunding: null,
+          capacity: opening ? capacityOfSymbol(target, venue === 'GATE' ? 'LONG' : 'SHORT', cap?.data) : null,
           capacityAt: cap?.at ?? 0, capacityError: null, error: null,
         };
       }
       return { gate: base('GATE'), short: base(short) };
+    },
+    async protectionPair(pair, opening) {
+      const syms = ruleQuery([pair.legA.symbol, pair.legB.symbol]);
+      const [catalog, tiers, cap] = await Promise.all([
+        get(fetchImpl, `${GATE}/crossex/rule/symbols?symbols=${syms}`),
+        get(fetchImpl, `${GATE}/crossex/rule/risk_limits?symbols=${syms}`),
+        opening ? get(fetchImpl, `${GATE}/crossex/rule/open_capacity`) : null,
+      ]);
+      function base(leg: PairConfig['legA']): Quote {
+        const rule = parseRule(leg.symbol, catalog, tiers);
+        requireData(rule.rule);
+        return {
+          ...rule, venue: leg.venue, symbol: leg.symbol, quoteCoin: parseSymbolInfo(leg.symbol)?.quote ?? 'USDT',
+          at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0,
+          funding: null, nextFunding: null,
+          capacity: opening ? capacityOfSymbol(leg.symbol, leg.side, cap?.data) : null,
+          capacityAt: cap?.at ?? 0, capacityError: null, error: null,
+        };
+      }
+      return { gate: base(pair.legA), short: base(pair.legB) };
     },
     async read(short, fresh) {
       const ttl = fresh ? 0 : 1000;
@@ -310,26 +538,57 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const risks = load(`${GATE}/crossex/rule/risk_limits?symbols=${symbols}`, ruleTtl);
       const capacity = load(`${GATE}/crossex/rule/open_capacity`, ttl);
       const [gate, other] = await Promise.all([
-        quote('GATE', contracts, risks, capacity, ttl, ruleTtl, true),
-        quote(short, contracts, risks, capacity, ttl, ruleTtl, true),
+        quoteSymbol(symbol('GATE'), 'LONG', contracts, risks, capacity, ttl, ruleTtl, true),
+        quoteSymbol(symbol(short), 'SHORT', contracts, risks, capacity, ttl, ruleTtl, true),
       ]);
       return { gate, short: other };
+    },
+    async readPair(pair, fresh) {
+      const ttl = fresh ? 0 : 1000;
+      const ruleTtl = fresh ? 0 : 15_000;
+      const syms = ruleQuery([pair.legA.symbol, pair.legB.symbol]);
+      const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${syms}`, ruleTtl);
+      const risks = load(`${GATE}/crossex/rule/risk_limits?symbols=${syms}`, ruleTtl);
+      const capacity = load(`${GATE}/crossex/rule/open_capacity`, ttl);
+      const [legA, legB] = await Promise.all([
+        quoteSymbol(pair.legA.symbol, pair.legA.side, contracts, risks, capacity, ttl, ruleTtl, true),
+        quoteSymbol(pair.legB.symbol, pair.legB.side, contracts, risks, capacity, ttl, ruleTtl, true),
+      ]);
+      return { gate: legA, short: legB };
     },
     async readQuote(venue, { fresh = false, capacity: wantCapacity = true, funding = true } = {}) {
       const ttl = fresh ? 0 : 1000;
       const ruleTtl = fresh ? 0 : 15_000;
+      const target = legacyKoruSymbol(venue as LegacyVenue);
       const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${symbols}`, ruleTtl);
       const risks = load(`${GATE}/crossex/rule/risk_limits?symbols=${symbols}`, ruleTtl);
       const cap = wantCapacity ? load(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
-      return quote(venue, contracts, risks, cap, ttl, ruleTtl, funding);
+      return quoteSymbol(target, venue === 'GATE' ? 'LONG' : 'SHORT', contracts, risks, cap, ttl, ruleTtl, funding);
+    },
+    async readQuoteBySymbol(targetSymbol, side, { fresh = false, capacity: wantCapacity = true, funding = true } = {}) {
+      const ttl = fresh ? 0 : 1000;
+      const ruleTtl = fresh ? 0 : 15_000;
+      const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${targetSymbol}`, ruleTtl);
+      const risks = load(`${GATE}/crossex/rule/risk_limits?symbols=${targetSymbol}`, ruleTtl);
+      const cap = wantCapacity ? load(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
+      return quoteSymbol(targetSymbol, side, contracts, risks, cap, ttl, ruleTtl, funding);
     },
     async readRule(venue, fresh) {
       const ruleTtl = fresh ? 0 : 15_000;
+      const target = legacyKoruSymbol(venue as LegacyVenue);
       const [catalog, tiers] = await Promise.all([
         load(`${GATE}/crossex/rule/symbols?symbols=${symbols}`, ruleTtl),
         load(`${GATE}/crossex/rule/risk_limits?symbols=${symbols}`, ruleTtl),
       ]);
-      return parseRule(venue, catalog, tiers);
+      return parseRule(target, catalog, tiers);
+    },
+    async readRuleBySymbol(targetSymbol, fresh) {
+      const ruleTtl = fresh ? 0 : 15_000;
+      const [catalog, tiers] = await Promise.all([
+        load(`${GATE}/crossex/rule/symbols?symbols=${targetSymbol}`, ruleTtl),
+        load(`${GATE}/crossex/rule/risk_limits?symbols=${targetSymbol}`, ruleTtl),
+      ]);
+      return parseRule(targetSymbol, catalog, tiers);
     },
   };
 }

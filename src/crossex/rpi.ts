@@ -7,6 +7,7 @@ import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { makerState } from './maker-state.ts';
 import type { Market, Quote } from './market.ts';
+import { isLegacyVenue, legacyKoruSymbol } from './pair.ts';
 import {
   checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, makerHedgeLimit,
   marketHedgeDebit, marketHedgeSize, priceMakerOrder, type Pricing,
@@ -130,7 +131,9 @@ export function applyMakerTerminalDraft(s: Ledger, slot: Slot, order: Order, at:
   const job = s.job!;
   const delta = new D(order.filled).minus(maker ? (job.makerFilled ?? '0') : '0');
   if (delta.lt(0) || (!maker && delta.gt(gap(s)))) throw conflict('成交回退或对冲量超出未配对数量');
+  if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 Maker/RPI 归属');
   s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
+  if (s.ownedBySymbol) s.ownedBySymbol[legacyKoruSymbol(order.venue)] = s.owned[order.venue];
   job.updatedAt = at;
   if (maker) {
     job.makerFilled = order.filled;
@@ -172,7 +175,9 @@ function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order, onS
       return;
     }
     const job = s.job!;
+    if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 Maker/RPI 归属');
     s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
+    if (s.ownedBySymbol) s.ownedBySymbol[legacyKoruSymbol(order.venue)] = s.owned[order.venue];
     job.updatedAt = at;
     job.makerFilled = order.filled;
   }, undefined, order.terminal ? order : undefined);

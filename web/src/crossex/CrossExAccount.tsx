@@ -1,10 +1,14 @@
 import { useId, useMemo, useState, type ReactNode } from 'react';
 import { analyzeCrossExHistory, type FeeSummary } from '../../../src/crossex/history.ts';
-import type { BalanceStrategy, Job, Order, State, Venue } from '../../../src/crossex/types.ts';
-import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
+import type { BalanceStrategy, Job, LegacyVenue, Order, State, Venue } from '../../../src/crossex/types.ts';
+import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, isRebalanceOrderText, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
+import {
+  accountDetailFor, accountLevFor, accountPosFor, isLegacyKoruPair, isLegacyVenue,
+  legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo,
+} from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
-  allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  allUnsettledConflicted, availableToClose, availableToCloseForPair, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRemainingMargin, computeRemainingMargin, conflictResolveBarrier, costTone, costUnavailableText, credentialsInputError,
   formatDecimal, formatFee, formatFeeSummary, historyModeLabel, inferGateAvgPrice, legFundingInfo, leverageBarrier,
   leverageDraft, modeLabel, num, positionMetrics, positionRiskThermometer, residualSummary, resumeHedgeScope,
@@ -15,12 +19,13 @@ import { Callout, TableEmpty } from '../StateViews.tsx';
 import { clock, stamp } from '../labels.ts';
 import { CrossExAllTrades } from './CrossExAllTrades.tsx';
 import { Metric } from './CrossExMarket.tsx';
+import { CrossExRebalanceCard } from './CrossExRebalanceCard.tsx';
 import type { CrossExVM } from './use-crossex.ts';
 
-const VENUES: Venue[] = ['GATE', 'BINANCE', 'OKX'];
+const VENUES: LegacyVenue[] = ['GATE', 'BINANCE', 'OKX'];
 const STATUS = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
 const side = { BUY: '买', SELL: '卖' };
-const hasOwned = (state: State) => VENUES.some(v => !new Decimal(state.owned[v]).isZero());
+const hasOwned = (state: State) => Object.values(ownedSymbolMap(state.owned, state.ownedBySymbol)).some(q => !new Decimal(q).isZero());
 
 function MakerProgress({ job, state }: { job: Job; state: State }) {
   const { pending, ioc, status, makerFilled } = job;
@@ -351,12 +356,31 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
   const fundingSummary = account
     ? summarizeLegFunding(legFundings, account.positions, hasMismatch)
     : null;
-  const showBalance = residual.kind === 'residual' || accountResidual?.kind === 'residual';
+  const pair = vm.activePair;
+  const ownedMap = useMemo(() => ownedSymbolMap(state.owned, state.ownedBySymbol), [state.owned, state.ownedBySymbol]);
+  const extraSymbols = useMemo(() => {
+    const legacy = new Set(VENUES.map(legacyKoruSymbol));
+    const all = new Set<string>([
+      ...Object.entries(ownedMap).filter(([, q]) => !new Decimal(q).isZero()).map(([s]) => s),
+      ...Object.entries(account?.positionsBySymbol ?? {}).filter(([, q]) => !new Decimal(q).isZero()).map(([s]) => s),
+    ]);
+    if (!isLegacyKoruPair(pair)) {
+      all.add(pair.legA.symbol);
+      all.add(pair.legB.symbol);
+    }
+    return [...all].filter(s => !legacy.has(s)).sort();
+  }, [ownedMap, account?.positionsBySymbol, pair]);
+  const showBalance = isLegacyKoruPair(pair) && (residual.kind === 'residual' || accountResidual?.kind === 'residual');
   const pairedShort = !hasMismatch && residual.kind === 'matched' ? residual.shortVenue : null;
-  const canFillClose = !state.job && !vm.busyJob && pairedShort !== null && Boolean(availableToClose(state, pairedShort));
+  const canFillClose = !state.job && !vm.busyJob && (
+    pairedShort !== null ? Boolean(availableToClose(state, pairedShort)) : Boolean(availableToCloseForPair(state, pair))
+  );
   function fillClose() {
-    if (!pairedShort) return;
-    vm.edit({ ...toClose(state, pairedShort), short: pairedShort });
+    if (pairedShort) {
+      vm.edit({ ...toClose(state, pairedShort), short: pairedShort });
+    } else {
+      vm.edit({ action: 'close', unit: 'quantity', qty: availableToCloseForPair(state, pair) });
+    }
     document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
   }
   const mismatchNote = !accountResidual ? '请先核对订单与持仓'
@@ -458,10 +482,35 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
                 {fund.estimatedFee === null && fund.status === 'ok' && fund.note ? <small className="cx-cell-note">{fund.note}</small> : null}
               </td>
             </tr>;
+          })}{extraSymbols.map(sym => {
+            const parsed = parseSymbolInfo(sym);
+            const posQty = accountPosFor(account, sym);
+            const ownedQty = ownedMap[sym] ?? '0';
+            const mismatch = !new Decimal(posQty).eq(ownedQty);
+            const detail = accountDetailFor(account, sym);
+            const lev = accountLevFor(account, sym) ?? '—';
+            const mark = detail?.markPrice ?? (state.market.gate.symbol === sym ? state.market.gate.mark : state.market.short.symbol === sym ? state.market.short.mark : null);
+            const notional = detail?.notional ?? (!new Decimal(posQty).isZero() && mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);
+            const uTone = spreadTone(detail?.unrealizedPnl);
+            const qCoin = parsed?.quote ?? 'USD';
+            return <tr key={sym}>
+              <td><b>{parsed ? `${VENUE[parsed.venue]} ${parsed.base}` : sym}</b><small className="cx-cell-note">{sym}</small></td>
+              <td>{lev}×</td>
+              <td className={mismatch ? 'cx-warn' : undefined}>{posQty} / {ownedQty}{mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}</td>
+              <td>{detail?.entryPrice ? formatDecimal(detail.entryPrice, 6) : '—'}</td>
+              <td>{mark ? formatDecimal(mark, 6) : '—'}</td>
+              <td>{notional !== null ? `${num(notional, 2)} ${qCoin}` : '—'}</td>
+              <td className={uTone && 'cx-' + uTone}>{detail?.unrealizedPnl !== undefined ? `${formatDecimal(detail.unrealizedPnl, 4, { signed: true })} ${qCoin}` : '—'}</td>
+              <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, 6) : '—'}</td>
+              <td>—</td>
+              <td>—</td>
+            </tr>;
           })}</tbody>
         </table></div>
+        <CrossExRebalanceCard vm={vm} state={state} pair={pair} />
       </> : <div className="cx-line">
         {VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> 股</span>)}
+        {extraSymbols.map(sym => <span key={sym}>{sym} 本模块 <b>{ownedMap[sym] ?? '0'}</b> 股</span>)}
       </div>}
       {showBalance && <BalanceBox key={state.job?.id ?? 'none'} vm={vm} state={state} residual={residual} />}
     </div>
@@ -477,8 +526,9 @@ function OrderRows({ rows, fees }: { rows: Order[]; fees?: ReadonlyMap<string, F
       const feeText = resolved ? formatFeeSummary(resolved) : o.filled === '0' ? '—' : formatFee(o.fee, o.feeCoin);
       const market = isMarketOrder(o);
       const note = [o.rejection, o.rejectionCode ? '代码：' + o.rejectionCode : ''].filter(Boolean).join(' · ');
+      const rebTag = isRebalanceOrderText(o.text) ? ' · 调仓' : '';
       return <tr key={o.venue + o.id}>
-        <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}</td><td>{side[o.side]}{o.reduceOnly ? ' · 只减' : ''}{market ? ' · 市价' : o.tif && ' · ' + o.tif}</td>
+        <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}{o.symbol && <small className="cx-cell-note">{o.symbol}</small>}</td><td>{side[o.side]}{o.reduceOnly ? ' · 只减' : ''}{market ? ' · 市价' : o.tif && ' · ' + o.tif}{rebTag}</td>
         <td>{o.qty} / {o.filled}</td><td>{market ? '市价' : (o.price || '—')} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}{note ? <small className="cx-cell-note">{note}</small> : null}</td><td>{o.id} / {o.text}</td>
       </tr>;
     })}</tbody>
@@ -521,8 +571,10 @@ function CredentialsForm({ vm, version }: { vm: CrossExVM; version: string }) {
 export function PendingLeverage({ vm, state }: { vm: CrossExVM; state: State }) {
   const pending = state.pendingLeverage;
   if (!pending) return null;
+  const sym = pending.symbol ?? (isLegacyVenue(pending.venue) ? legacyKoruSymbol(pending.venue) : pending.venue);
+  const currentLev = state.account ? (accountLevFor(state.account, sym) ?? '—') : '—';
   return <Callout tone="warning">
-    <p>{VENUE[pending.venue]} 杠杆待核实，目标 {pending.target}×，当前 {state.account?.leverage[pending.venue] ?? '—'}×。暂不能开仓、移除连接或再次调整。可只减平仓或更换同一账户的密钥。</p>
+    <p>{VENUE[pending.venue]}（{sym}）杠杆待核实，目标 {pending.target}×，当前 {currentLev}×。暂不能开仓、移除连接或再次调整。可只减平仓或更换同一账户的密钥。</p>
     <div className="toolbar">
       <span>{leverageBarrier(state, vm.now) ?? stamp(pending.requestedAt + 120000) + ' 起可在 CrossEx 核实后手动结清。'}</span>
       <button className="button danger" disabled={vm.busy || vm.unavailable || !canSettleLeverage(state, vm.now)}
@@ -532,19 +584,34 @@ export function PendingLeverage({ vm, state }: { vm: CrossExVM; state: State }) 
 }
 
 export function Account({ vm, state }: { vm: CrossExVM; state: State }) {
-  const [venue, setVenue] = useState<Venue>('GATE');
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('GATE_FUTURE_KORU_USDT');
   const [value, setValue] = useState('');
   const { account } = state;
   // The parent mounts a fresh editor on each binding revision, including same-UID key rotation.
   const [version] = useState(state.bindingVersion);
+  const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  const levOptions = useMemo(() => {
+    const syms = new Set<string>([
+      ...VENUES.map(legacyKoruSymbol),
+      vm.activePair.legA.symbol,
+      vm.activePair.legB.symbol,
+      ...Object.entries(ownedMap).filter(([, q]) => !new Decimal(q).isZero()).map(([s]) => s),
+      ...Object.entries(account?.positionsBySymbol ?? {}).filter(([, q]) => !new Decimal(q).isZero()).map(([s]) => s),
+    ]);
+    return [...syms].filter(s => parseSymbolInfo(s) !== null);
+  }, [vm.activePair, ownedMap, account?.positionsBySymbol]);
+  const effectiveSym = levOptions.includes(selectedSymbol) ? selectedSymbol : levOptions[0] ?? 'GATE_FUTURE_KORU_USDT';
+  const venue: Venue = parseSymbolInfo(effectiveSym)?.venue ?? 'GATE';
   const removeLocked = vm.busyJob || vm.busy || vm.unavailable || hasOwned(state) || !!state.pendingLeverage;
-  const exposure = account && (account.openOrders.length > 0 || VENUES.some(v => !new Decimal(account.positions[v]).isZero()));
-  const change = leverageDraft(state, venue, value, vm.now);
+  const exposure = account && (account.openOrders.length > 0 ||
+    VENUES.some(v => !new Decimal(account.positions[v]).isZero()) ||
+    Object.values(account.positionsBySymbol ?? {}).some(q => !new Decimal(q).isZero()));
+  const change = leverageDraft(state, venue, value, vm.now, effectiveSym);
   const blocked = vm.unavailable ? '等待服务刷新' : vm.busy ? '正在处理操作，请稍候' : change.error;
   if (!state.configured) return <section className="panel cx-setup">
     <div className="panel-heading"><h2>连接专用 Gate CrossEx 账户</h2></div>
     <div className="panel-body">
-      <p>使用跨所全仓、单向持仓的专用 Gate API Key。三份 KORU 合约仅由本模块交易。无需原生 Binance 或 OKX 密钥。</p>
+      <p>使用跨所全仓、单向持仓的专用 Gate API Key。无需原生其他所密钥。</p>
       <CredentialsForm vm={vm} version={version} />
     </div>
   </section>;
@@ -555,22 +622,38 @@ export function Account({ vm, state }: { vm: CrossExVM; state: State }) {
     <div className="panel-body">
       {account && <>
         <div className="cx-line">
-          <span>账户净值 <b>{num(account.equity, 2)} USDT</b></span>
-          <span>初始保证金 <b>{num(account.initialMargin, 2)} USDT</b></span>
-          <span>可用保证金 <b>{num(account.available, 2)} USDT</b></span>
+          <span>账户净值 <b>{num(account.equity, 2)} {vm.isLegacyPair ? 'USDT' : 'USD'}</b></span>
+          <span>初始保证金 <b>{num(account.initialMargin, 2)} {vm.isLegacyPair ? 'USDT' : 'USD'}</b></span>
+          <span>可用保证金 <b>{num(account.available, 2)} {vm.isLegacyPair ? 'USDT' : 'USD'}</b></span>
           <span>读取于 {stamp(account.at)}</span>
         </div>
         <div className="cx-positions">
-          {VENUES.map(v => <Metric key={v} name={VENUE[v] + ' · ' + account.leverage[v] + '× · 实仓 / 本模块（股）'} value={account.positions[v] + ' / ' + state.owned[v]} />)}
+          {levOptions.slice(0, 6).map(sym => {
+            const p = parseSymbolInfo(sym);
+            const pos = accountPosFor(account, sym);
+            const own = ownedMap[sym] ?? '0';
+            const lev = accountLevFor(account, sym) ?? '—';
+            const isLegSym = Boolean(p && isLegacyVenue(p.venue) && sym === legacyKoruSymbol(p.venue));
+            const label = isLegSym && p ? `${VENUE[p.venue]} · ${lev}× · 实仓 / 本模块（股）` : `${p ? `${VENUE[p.venue]} ${p.base}` : sym} · ${lev}× · 实仓 / 本模块`;
+            return <Metric key={sym} name={label} value={`${pos} / ${own}`} />;
+          })}
         </div>
         <form className="cx-config" onSubmit={async event => {
           event.preventDefault();
           if (blocked || !change.request) return;
           const submittedValue = value;
-          if (await vm.leverage(venue, submittedValue)) setValue(cur => cur === submittedValue ? '' : cur);
+          if (await vm.leverage(venue, submittedValue, effectiveSym)) setValue(cur => cur === submittedValue ? '' : cur);
         }}>
-          <label>调整实盘杠杆<select disabled={vm.busy} value={venue} onChange={e => { setVenue(e.target.value as Venue); setValue(''); }}>
-            {VENUES.map(v => <option key={v} value={v}>{VENUE[v]} KORU / USDT</option>)}
+          <label>调整实盘杠杆<select disabled={vm.busy} value={isLegacyVenue(venue) && effectiveSym === legacyKoruSymbol(venue) ? venue : effectiveSym} onChange={e => {
+            const raw = e.target.value;
+            setSelectedSymbol(isLegacyVenue(raw) ? legacyKoruSymbol(raw) : raw);
+            setValue('');
+          }}>
+            {levOptions.map(sym => {
+              const p = parseSymbolInfo(sym);
+              const optVal = p && isLegacyVenue(p.venue) && sym === legacyKoruSymbol(p.venue) ? p.venue : sym;
+              return <option key={sym} value={optVal}>{p ? `${VENUE[p.venue]} ${p.base}/${p.quote}` : sym}</option>;
+            })}
           </select></label>
           <label>目标倍数<input disabled={vm.busy} required inputMode="numeric" value={value} onChange={e => setValue(e.target.value)} maxLength={3} /></label>
           <button className="button secondary" disabled={!!blocked || !change.request}>修改杠杆</button>

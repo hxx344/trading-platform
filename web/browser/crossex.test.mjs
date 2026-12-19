@@ -2036,3 +2036,52 @@ test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费
   assert.equal(await posPanel.locator('.cx-pos-table tbody tr').nth(0).getByText('结算中').count(), 1);
   assert.equal(await thermo.locator('.cx-funding-net').count(), 0);
 });
+
+test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与自动调仓卡片，1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'multi-pair-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.route('**/api/crossex/catalog*', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        updatedAt: Date.now(),
+        stale: false,
+        error: null,
+        totalCrossPerps: 2,
+        totalMatches: 2,
+        items: [
+          { symbol: 'GATE_FUTURE_EWY_USDT', venue: 'GATE', base: 'EWY', quote: 'USDT', step: '0.1', tick: '0.01', min: '0.1', minNotional: '5', maxLimit: '50000', maxMarket: '10000', defaultLeverage: '25', supportRpi: true, supportCross: true },
+          { symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', venue: 'HYPERLIQUID', base: 'EWY', quote: 'USDC', step: '0.001', tick: '0.01', min: '0.001', minNotional: '10', maxLimit: '1000', maxMarket: '500', defaultLeverage: '20', supportRpi: false, supportCross: false },
+        ],
+      }),
+    });
+  });
+  await page.goto(site.origin + '/#/crossex');
+
+  await page.getByLabel('双腿组合切换').waitFor();
+  assert.equal(await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: 'BN KORU 空 + Deribit EWY 多 (1:3)' }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: /HL EWY/ }).count(), 0);
+  await page.locator('.cx-rebalance').waitFor();
+  await page.getByRole('button', { name: '一键立即对齐' }).waitFor();
+  await page.getByText('调仓规则设置（收盘窗口 / 偏离阈值 / 超档保护）').waitFor();
+
+  // 打开自定义选择器并选择仅逐仓 Hyperliquid 合约，验证清晰提示
+  await page.getByRole('button', { name: /自定义/ }).click();
+  await page.getByLabel('对冲腿 B（自动配平腿） 交易所').selectOption('HYPERLIQUID');
+  const legBSelect = page.getByLabel('对冲腿 B（自动配平腿） 合约');
+  await legBSelect.locator('option[value="HYPERLIQUID_FUTURE_EWY_USDC"]').waitFor({ state: 'attached' });
+  await legBSelect.selectOption('HYPERLIQUID_FUTURE_EWY_USDC');
+  await page.getByText('仅逐仓，不与全仓互抵保证金').waitFor();
+  await layout(page, '1280-multi-pair-custom');
+
+  await page.setViewportSize(mobile);
+  await layout(page, '390-multi-pair-custom');
+});

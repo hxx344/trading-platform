@@ -1,18 +1,70 @@
 import { exactKeys } from '../contracts.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { conflict, venues, type Ledger } from './ledger.ts';
-import { isFokMode, isMakerMode, type Account, type BalanceStrategy, type Plan, type ShortVenue, type Venue } from './types.ts';
+import {
+  accountLevFor,
+  accountPosFor,
+  activeOwnedSymbols,
+  fxRateForCoin,
+  isLegacyKoruPair,
+  isLegacyVenue,
+  legacyKoruPair,
+  legacyKoruSymbol,
+  ownedQtyFor,
+  ownedSymbolMap,
+  parsePairConfig,
+  quoteCoinOf,
+  resolvePair,
+  signedFactor,
+} from './pair.ts';
+import { isFokMode, isMakerMode, type Account, type BalanceStrategy, type LegacyVenue, type PairConfig, type Plan, type ShortVenue, type Venue } from './types.ts';
 
 export const D = Decimal.clone({ precision: 64 });
-export const active = (s: Ledger) => s.inBatch || !!s.job?.pending || ['running', 'review', 'paused'].includes(s.job?.status ?? '');
-export const isFlat = (positions: Record<Venue, string>) => venues.every(venue => new D(positions[venue]).isZero());
-export const matched = (positions: Record<Venue, string>, short: ShortVenue) =>
+export const active = (s: Ledger) =>
+  s.inBatch || !!s.job?.pending || !!s.rebalance?.pending || ['running', 'review', 'paused'].includes(s.job?.status ?? '');
+export const isFlat = (positions: Readonly<Record<LegacyVenue, string>>, bySymbol?: Readonly<Record<string, string>>) => {
+  if (bySymbol) {
+    const merged = ownedSymbolMap(positions, bySymbol);
+    return Object.values(merged).every(q => new D(q).isZero());
+  }
+  return venues.every(venue => new D(positions[venue]).isZero());
+};
+export const matched = (positions: Readonly<Record<LegacyVenue, string>>, short: ShortVenue) =>
   new D(positions.GATE).gte(0) && new D(positions.GATE).neg().eq(positions[short])
   && new D(positions[short === 'OKX' ? 'BINANCE' : 'OKX']).isZero();
 
+/** 检查通用双腿持仓归属：非目标合约全为 0，且目标两腿方向符合 pair 定义（同量模式下精确满足 ratio）。 */
+export function matchedPairPositions(
+  ownedMap: Readonly<Record<string, string>>,
+  pair: PairConfig,
+  opts?: { allowRatioDrift?: boolean },
+): boolean {
+  const { legA, legB } = pair;
+  for (const [sym, raw] of Object.entries(ownedMap)) {
+    if (sym === legA.symbol || sym === legB.symbol) continue;
+    if (!new D(raw).isZero()) return false;
+  }
+  const a = new D(ownedMap[legA.symbol] ?? '0');
+  const b = new D(ownedMap[legB.symbol] ?? '0');
+  if (a.isZero() && b.isZero()) return true;
+  if (a.isZero() || b.isZero()) return false;
+  const signA = signedFactor(legA.side);
+  const signB = signedFactor(legB.side);
+  if (signA > 0 ? a.lte(0) : a.gte(0)) return false;
+  if (signB > 0 ? b.lte(0) : b.gte(0)) return false;
+  if (pair.ratioMode === 'qty' && !opts?.allowRatioDrift) {
+    return a.abs().times(pair.ratio).eq(b.abs());
+  }
+  // 异标的名义配比受价格波动影响，允许存在偏离（由自动/手动调仓对齐）
+  return true;
+}
+
 export function requireCurrent(account: Account, now: number) {
   if (!Number.isSafeInteger(account.at) || now - account.at < 0 || now - account.at >= 6000) throw conflict('账户现场已过期，请重新核对');
-  if (account.openOrders.length) throw conflict('KORU 仍有挂单，请先核对');
+  if (account.openOrders.length) {
+    const allLegacy = account.openOrders.every(o => !o.symbol || (isLegacyVenue(o.venue) && o.symbol === legacyKoruSymbol(o.venue)));
+    throw conflict(allLegacy ? 'KORU 仍有挂单，请先核对' : 'CrossEx 仍有挂单，请先核对');
+  }
 }
 export function requireOwned(state: Ledger, account: Account, now: number) {
   requireCurrent(account, now);
@@ -20,34 +72,67 @@ export function requireOwned(state: Ledger, account: Account, now: number) {
   if (venues.some(v => !new D(account.positions[v]).eq(state.owned[v]))) {
     throw conflict('实际持仓与本模块成交不符，禁止操作外部仓位');
   }
+  const expectedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  const allSyms = new Set([...Object.keys(expectedMap), ...Object.keys(account.positionsBySymbol ?? {})]);
+  for (const sym of allSyms) {
+    if (!new D(accountPosFor(account, sym)).eq(expectedMap[sym] ?? '0')) {
+      throw conflict(`实际持仓（${sym}）与本模块成交不符，禁止操作外部仓位`);
+    }
+  }
 }
 
 // 调整与核实都须看到专户的完整配对或空仓。只减平仓可改变配对数量，不能沿用调整前的数量。
 export function requireLeverageReady(state: Ledger, account: Account, now: number) {
-  if (state.inBatch || state.job?.pending) throw conflict('请先核清在途批次、未决委托和残腿');
+  if (state.inBatch || state.job?.pending || state.rebalance?.pending) throw conflict('请先核清在途批次、未决委托和残腿');
   if (active(state)) throw conflict('请先完成或停止当前任务，待核对任务须先核实');
   requireOwned(state, account, now);
-  if (!isFlat(state.owned) && (!state.job || !matched(state.owned, state.job.plan.short))) {
+  const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  if (isFlat(state.owned, ownedMap)) return;
+  const pair = state.job ? resolvePair(state.job.plan) : state.activePair;
+  if (!pair || !matchedPairPositions(ownedMap, pair, { allowRatioDrift: true })) {
     throw conflict('两腿持仓不匹配，请先处理残腿');
   }
 }
 
 export function requirePlan(state: Ledger, account: Account, plan: Plan, now: number, done = '0', base?: string) {
   requireOwned(state, account, now);
-  if (!matched(state.owned, plan.short)) throw conflict('两腿持仓不匹配，请核对空腿场所及残腿');
+  const pair = resolvePair(plan);
+  const legacy = isLegacyKoruPair(pair);
+  const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  if (legacy) {
+    if (!matched(state.owned, plan.short)) throw conflict('两腿持仓不匹配，请核对空腿场所及残腿');
+  } else {
+    if (!matchedPairPositions(ownedMap, pair, { allowRatioDrift: true })) {
+      throw conflict('当前持仓与目标组合不匹配，请先平仓或切换回原组合');
+    }
+  }
+  const legAOwned = new D(ownedQtyFor(state, pair.legA.symbol)).abs();
+  const legALev = plan.legALeverage ?? plan.gateLeverage;
+  const legBLev = plan.legBLeverage ?? plan.shortLeverage;
   if (plan.action === 'open') {
     if (base !== undefined) {
       const prior = new D(base);
-      if (!prior.isFinite() || prior.lt(0) || !new D(state.owned.GATE).eq(prior.plus(done))) {
+      if (!prior.isFinite() || prior.lt(0) || !legAOwned.eq(prior.plus(done))) {
         throw conflict('实际持仓与本次开仓进度不一致');
       }
     }
     if (state.leverage) throw conflict('杠杆变更结果待核对');
     if (account.openBlocked) throw conflict(account.openBlocked);
-    if (!new D(plan.gateLeverage).eq(account.leverage.GATE) || !new D(plan.shortLeverage).eq(account.leverage[plan.short])) {
+    const liveLevA = accountLevFor(account, pair.legA.symbol);
+    const liveLevB = accountLevFor(account, pair.legB.symbol);
+    if (!liveLevA || !liveLevB) throw conflict('未能读取组合两腿实时杠杆，请刷新核对');
+    if (!new D(legALev).eq(liveLevA) || !new D(legBLev).eq(liveLevB)) {
       throw conflict('实际杠杆已变化，请重新预览');
     }
-  } else if (new D(plan.qty).minus(done).gt(state.owned.GATE)) throw conflict('超出本模块可平股数');
+    if (pair.ratioMode === 'notional') {
+      const qA = quoteCoinOf(pair.legA.symbol), qB = quoteCoinOf(pair.legB.symbol);
+      if (!fxRateForCoin(qA, account.assetPrices) || !fxRateForCoin(qB, account.assetPrices)) {
+        throw conflict(`缺少 ${qA !== 'USDT' ? qA : qB} 折 USD 实时估值，暂不支持异标的开仓`);
+      }
+    }
+  } else if (new D(plan.qty).minus(done).gt(legAOwned)) {
+    throw conflict('超出本模块可平股数');
+  }
 }
 
 export type ResidualState =
@@ -58,14 +143,16 @@ export type ResidualState =
     pairedQty: string;
     residualQty: string;
     residualSide: 'long' | 'short';
-    excessVenue: Venue;
-    missingVenue: Venue;
+    excessVenue: LegacyVenue;
+    excessSymbol?: string;
+    missingVenue: LegacyVenue;
+    missingSymbol?: string;
     shortVenue: ShortVenue;
-    reduceOrder: { venue: Venue; side: 'BUY' | 'SELL'; reduceOnly: true };
-    hedgeOrder: { venue: Venue; side: 'BUY' | 'SELL'; reduceOnly: false };
+    reduceOrder: { venue: LegacyVenue; symbol?: string; side: 'BUY' | 'SELL'; reduceOnly: true };
+    hedgeOrder: { venue: LegacyVenue; symbol?: string; side: 'BUY' | 'SELL'; reduceOnly: false };
   };
 
-export function residualInfo(positions: Record<Venue, string>, fallbackShort?: ShortVenue): ResidualState {
+export function residualInfo(positions: Record<LegacyVenue, string>, fallbackShort?: ShortVenue): ResidualState {
   const gate = new D(positions.GATE);
   const bn = new D(positions.BINANCE);
   const okx = new D(positions.OKX);
@@ -147,7 +234,7 @@ export function parseShort(raw: unknown): ShortVenue {
 }
 export function parsePlan(raw: unknown): Plan {
   const p = exactKeys(raw, ['action', 'short', 'qty', 'slice', 'intervalSec', 'slippageBps', 'spreadBps',
-    'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode']);
+    'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode', 'pair', 'legALeverage', 'legBLeverage']);
   if (!isFokMode(p.mode) && !isMakerMode(p.mode)) throw conflict('执行模式仅支持双 FOK、普通 Maker 或 RPI');
   if (p.action !== 'open' && p.action !== 'close') throw conflict('须指定开仓或平仓');
   if (typeof p.intervalSec !== 'number' || !Number.isInteger(p.intervalSec) || p.intervalSec < 1 || p.intervalSec > 86400) {
@@ -161,12 +248,31 @@ export function parsePlan(raw: unknown): Plan {
   }
   const qty = numeric('qty', 0, 1e12), slice = numeric('slice', 0, 1e12);
   if (!new D(qty).gt(0) || !new D(slice).gt(0) || new D(slice).gt(qty)) throw conflict('总股数和每批股数须大于零且每批不超总量');
+  let pair: PairConfig | undefined;
+  if (p.pair !== undefined) {
+    try { pair = parsePairConfig(p.pair); }
+    catch (err) { throw conflict((err as Error).message); }
+  }
+  const short = parseShort(p.short);
+  const resolvedPair = pair ?? legacyKoruPair(short);
+  const gateLeverage = numeric('gateLeverage', 1, 1000);
+  const shortLeverage = numeric('shortLeverage', 1, 1000);
+  const legALeverage = p.legALeverage !== undefined ? numeric('legALeverage', 1, 1000) : undefined;
+  const legBLeverage = p.legBLeverage !== undefined ? numeric('legBLeverage', 1, 1000) : undefined;
   return {
     ...(p.mode === undefined ? {} : { mode: p.mode }),
-    action: p.action, short: parseShort(p.short), qty, slice, intervalSec: p.intervalSec,
+    action: p.action,
+    short: isLegacyKoruPair(resolvedPair) ? (resolvedPair.legB.venue as ShortVenue) : short,
+    ...(pair ? { pair } : {}),
+    qty, slice, intervalSec: p.intervalSec,
     spreadBps: numeric('spreadBps', -10000, 10000), slippageBps: numeric('slippageBps', 0, 500),
-    capital: numeric('capital', -1e18, 1e18), gateLeverage: numeric('gateLeverage', 1, 1000),
-    shortLeverage: numeric('shortLeverage', 1, 1000), feeBps: numeric('feeBps', 0, 10000),
+    capital: numeric('capital', -1e18, 1e18),
+    gateLeverage,
+    shortLeverage,
+    ...(legALeverage !== undefined ? { legALeverage } : {}),
+    ...(legBLeverage !== undefined ? { legBLeverage } : {}),
+    feeBps: numeric('feeBps', 0, 10000),
     dividend: numeric('dividend', 0, 1e12),
   };
 }
+export { activeOwnedSymbols };

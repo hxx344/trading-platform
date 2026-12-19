@@ -2,19 +2,32 @@
 // Never borrow a browser book, a native contract multiplier or a delta frame.
 import { isRecord } from '../live/http.ts';
 import { bookDepth, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
+import { legacyKoruSymbol, parseSymbolInfo, resolvePair } from './pair.ts';
 import { freshHedgeQuote } from './pricing.ts';
-import type { Plan, Venue } from './types.ts';
+import type { LegacyVenue, Plan, Venue } from './types.ts';
 
 const endpoint = 'wss://api.gateio.ws/ws/crossex/public';
-const symbols = ['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT'];
-const byChannel = new Map([
-  ['mark_price', symbols], ['order_book_20', symbols.slice(0, 2)], ['order_book_5', symbols.slice(2)],
-]);
+const DEFAULT_SYMBOLS = ['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT'];
+function channelsFor(symbols: readonly string[]): Map<string, string[]> {
+  const unique = [...new Set(symbols)];
+  const depth20 = unique.filter(s => !s.startsWith('OKX_'));
+  const depth5 = unique.filter(s => s.startsWith('OKX_'));
+  const map = new Map<string, string[]>();
+  map.set('mark_price', unique);
+  if (depth20.length) map.set('order_book_20', depth20);
+  if (depth5.length) map.set('order_book_5', depth5);
+  return map;
+}
 export type ExecutionPrices = ReturnType<typeof executionPrices>;
-export function executionPrices(socket: (url: string) => WebSocket = url => new WebSocket(url)) {
-  const books = new Map<Venue, Book>(), marks = new Map<Venue, { mark: string; markAt: number }>();
+export function executionPrices(
+  socket: (url: string) => WebSocket = url => new WebSocket(url),
+  symbols: readonly string[] = DEFAULT_SYMBOLS,
+) {
+  const byChannel = channelsFor(symbols);
+  const books = new Map<string, Book>(), marks = new Map<string, { mark: string; markAt: number }>();
   const pushed = new WeakSet<Quote>();
   const listeners = new Set<(event: Venue | 'disconnect') => void>();
+  const keyOf = (q: Pick<Quote, 'venue' | 'symbol'>) => q.symbol ?? legacyKoruSymbol(q.venue as LegacyVenue);
   let ws: WebSocket | undefined, heartbeat: ReturnType<typeof setInterval> | undefined;
   let protection: Market | undefined;
   let generation = 0;
@@ -66,22 +79,24 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
         const row = msg.result;
         if (msg.event !== 'update' || !isRecord(row) || typeof row.s !== 'string' ||
             !byChannel.get(msg.channel)?.includes(row.s)) return disconnect();
-        const venue = row.s.split('_')[0] as Venue;
+        const parsedSym = parseSymbolInfo(row.s);
+        if (!parsedSym) return disconnect();
+        const venue = parsedSym.venue;
         const mark = msg.channel === 'mark_price';
         const at = mark ? msg.time_ms : row.ts;
         if (typeof at !== 'number' || !Number.isSafeInteger(at) || at > Date.now() + 1000) return disconnect();
         until = Date.now() + 15_000;
         if (mark) {
-          if (at < (marks.get(venue)?.markAt ?? 0)) return;
+          if (at < (marks.get(row.s)?.markAt ?? 0)) return;
           if (typeof row.mp !== 'string' || !/^\d{1,18}(?:\.\d{1,24})?$/.test(row.mp) || !(Number(row.mp) > 0)) return disconnect();
-          marks.set(venue, { mark: row.mp, markAt: at });
+          marks.set(row.s, { mark: row.mp, markAt: at });
           emit(venue);
         } else {
-          if (at < (books.get(venue)?.at ?? 0)) return;
+          if (at < (books.get(row.s)?.at ?? 0)) return;
           const valid = (side: unknown) => Array.isArray(side) && side.length <= (venue === 'OKX' ? 5 : 20) &&
             side.every(entry => Array.isArray(entry) && entry.length === 2 && entry.every(v => typeof v === 'string'));
           if (!valid(row.b) || !valid(row.a)) return disconnect();
-          books.set(venue, { at, ...bookDepth(row.b, row.a, '1') });
+          books.set(row.s, { at, ...bookDepth(row.b, row.a, '1') });
           emit(venue);
         }
       } catch { disconnect(); }
@@ -89,7 +104,8 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
   }
   function quote(q: Quote | undefined, opening: boolean): Quote | undefined {
     if (!q || !q.rule || q.error) return;
-    const depth = books.get(q.venue), mark = marks.get(q.venue), now = Date.now();
+    const key = keyOf(q);
+    const depth = books.get(key), mark = marks.get(key), now = Date.now();
     if (!depth || !mark || now - depth.at >= 1000 || now - mark.markAt >= 12_000 ||
         now - q.ruleAt >= 30_000 || (opening && (q.capacityError || now - q.capacityAt >= 6000))) return;
     const current = { ...q, ...depth, ...mark, bid: depth.bids[0][0], ask: depth.asks[0][0] };
@@ -111,8 +127,9 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
     },
     snapshot(plan: Plan, maxBookAgeMs = 1000): Market | undefined {
       const opening = plan.action === 'open';
+      const pair = resolvePair(plan);
       const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
-      if (!gate || !short || short.venue !== plan.short) return undefined;
+      if (!gate || !short || keyOf(gate) !== pair.legA.symbol || keyOf(short) !== pair.legB.symbol) return undefined;
       if (maxBookAgeMs < 1000) {
         const now = Date.now();
         if (now - gate.at >= maxBookAgeMs || now - short.at >= maxBookAgeMs) return undefined;
@@ -121,7 +138,8 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
     },
     needsProtection(plan: Plan): boolean {
       const opening = plan.action === 'open';
-      return !protection || protection.short.venue !== plan.short || [protection.gate, protection.short].some(q =>
+      const pair = resolvePair(plan);
+      return !protection || keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol || [protection.gate, protection.short].some(q =>
         Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500));
     },
     latest(m: Market, plan: Plan) {
@@ -131,7 +149,8 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
     guard(...quotes: Quote[]) {
       for (const q of quotes) {
         if (!pushed.has(q)) continue;
-        const depth = books.get(q.venue), mark = marks.get(q.venue);
+        const key = keyOf(q);
+        const depth = books.get(key), mark = marks.get(key);
         if (depth?.bids !== q.bids || mark?.mark !== q.mark || Date.now() - q.at >= 1000) {
           throw new Error('CrossEx 执行盘口已变化');
         }
@@ -141,20 +160,26 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
       const ticket = ++generation;
       connect();
       const opening = plan.action === 'open';
+      const pair = resolvePair(plan);
       if (initial) protection = undefined;
-      if (feed.protection) {
-        if (forceProtection || !protection || protection.short.venue !== plan.short || [protection.gate, protection.short].some(q =>
+      const protectFn = pair.id.startsWith('gate-') && feed.protection
+        ? () => feed.protection!(plan.short, opening)
+        : feed.protectionPair ? () => feed.protectionPair!(pair, opening) : undefined;
+      if (protectFn) {
+        if (forceProtection || !protection || keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol || [protection.gate, protection.short].some(q =>
           Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500))) {
-          const next = await feed.protection(plan.short, opening).catch(() => undefined);
+          const next = await protectFn().catch(() => undefined);
           if (next && ticket === generation) protection = next;
         }
         const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
-        if (gate && short && short.venue === plan.short) return { gate, short };
+        if (gate && short && keyOf(gate) === pair.legA.symbol && keyOf(short) === pair.legB.symbol) return { gate, short };
       } else if (!forceProtection) {
         const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
-        if (gate && short && short.venue === plan.short) return { gate, short };
+        if (gate && short && keyOf(gate) === pair.legA.symbol && keyOf(short) === pair.legB.symbol) return { gate, short };
       }
-      const snapshot = await feed.read(plan.short, true);
+      const snapshot = (!pair.id.startsWith('gate-') && feed.readPair)
+        ? await feed.readPair(pair, true)
+        : await feed.read(plan.short, true);
       if (ticket === generation) protection = snapshot;
       return snapshot;
     },
@@ -165,7 +190,9 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
     // A filled maker no longer needs Gate depth to hedge. Its live mark
     // and risk tiers still affect the amount reserved for that leg.
     reservation() {
-      const gate = protection?.gate, mark = marks.get('GATE');
+      const gate = protection?.gate;
+      const gateKey = gate ? keyOf(gate) : 'GATE_FUTURE_KORU_USDT';
+      const mark = marks.get(gateKey);
       const short = quote(protection?.short, true);
       if (!gate?.rule || !mark || !short?.rule || short.venue !== 'BINANCE' ||
           Date.now() - gate.ruleAt >= 30_000 || Date.now() - mark.markAt >= 12_000) return;

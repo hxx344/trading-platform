@@ -97,7 +97,8 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
           status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
         };
         orders.push(order);
-        a.positions[intent.venue] = String(Number(a.positions[intent.venue]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+        const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
+        a.positions[lv] = String(Number(a.positions[lv]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
         await flags.onPlace?.();
         if (flags.unknown) throw new Error('connection lost');
         return order.id;
@@ -120,7 +121,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
         await flags.onSetLeverage?.();
         if (flags.setting === 'reject') throw new OrderRejected('拒绝调整');
         if (flags.setting === 'lost') throw new Error('lost');
-        a.leverage[venue] = leverage;
+        a.leverage[venue as 'GATE' | 'BINANCE' | 'OKX'] = leverage;
       },
     }),
     ...extraOpts,
@@ -996,7 +997,7 @@ test('CrossEx 仅 GET /api/crossex/state 向只读令牌提供纯本地投影（
       assert.ok('status' in reply);
       assert.equal(reply.status, 200);
       assert.equal(f.service.status('start', 'unseen', subject).state, 'rejected');
-    } else if (route.method === 'POST' && !String(route.path).endsWith('/preview') && !String(route.path).endsWith('/balance-preview')) {
+    } else if (route.method === 'POST' && !String(route.path).endsWith('/preview') && !String(route.path).endsWith('/balance-preview') && !String(route.path).endsWith('/rebalance-preview')) {
       await assert.rejects(async () => route.handle({ access: 'session', sessionId: subject } as ModuleRequest), /原编号/);
     }
   }
@@ -1408,7 +1409,7 @@ test('CrossEx 原始或已解析的同单成交超量、买卖越价均保留冲
     assert.equal(held.job?.status, 'review');
     assert.equal(held.job?.pending?.text, order.text);
     assert.equal(held.absentAfter, null);
-    assert.equal(held.owned[order.venue], '0');
+    assert.equal(held.owned[order.venue as 'GATE' | 'BINANCE' | 'OKX'], '0');
   }
 });
 
@@ -2497,7 +2498,7 @@ test('CrossEx 调杠杆优先调用单腿 readQuote 跳过对腿、容量与资�
       async place() { throw new Error('unused'); },
       async lookup() { return null; },
       async proveMissing() {},
-      async setLeverage(venue, leverage) { a.leverage[venue] = leverage; },
+      async setLeverage(venue, leverage) { a.leverage[venue as 'GATE' | 'BINANCE' | 'OKX'] = leverage; },
     }),
   });
   t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });

@@ -51,7 +51,8 @@ async function fixture(t: TestContext) {
   const maker = () => orders.filter(o => o.venue === 'GATE').at(-1)!;
   function fill(o: Order, qty: string, terminal = qty === o.qty) {
     const delta = new D(qty).minus(o.filled);
-    a.positions[o.venue] = new D(a.positions[o.venue]).plus(o.side === 'BUY' ? delta : delta.neg()).toFixed();
+    const ov = o.venue as 'GATE' | 'BINANCE' | 'OKX';
+    a.positions[ov] = new D(a.positions[ov]).plus(o.side === 'BUY' ? delta : delta.neg()).toFixed();
     const execPrice = o.price || (o.side === 'SELL' ? flags.bid : '10.02');
     Object.assign(o, { terminal, filled: qty, average: qty === '0' ? null : execPrice, at: flags.now,
       status: terminal ? qty === o.qty ? 'FILLED' : 'CANCELLED' : 'PARTIALLY_FILLED' });

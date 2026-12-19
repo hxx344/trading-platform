@@ -8,13 +8,19 @@ import { validateCredentials } from './credentials.ts';
 import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
-import { batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, makerBatch } from './types.ts';
-import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, Observation, Order, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
+import { intentSymbol, isLegacyVenue, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
+import { ALL_VENUES, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch } from './types.ts';
+import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
 const PREFIX = '/api/v4/crossex/';
-const VENUES: Venue[] = ['GATE', 'BINANCE', 'OKX'];
-const symbol = (venue: Venue) => `${venue}_FUTURE_KORU_USDT`;
+const VENUES: readonly Venue[] = ALL_VENUES;
+const symbol = (venue: LegacyVenue) => legacyKoruSymbol(venue);
+const legacySymbols = LEGACY_VENUES.map(legacyKoruSymbol);
+const isLegacySym = (sym: string) => {
+  const info = parseSymbolInfo(sym);
+  return Boolean(info && isLegacyVenue(info.venue) && info.symbol === legacyKoruSymbol(info.venue));
+};
 const FINISHED = new Set(['FILLED', 'FAIL', 'REJECT', 'CANCELLED']);
 const PENDING = new Set(['NEW', 'OPEN', 'PARTIALLY_FILLED']);
 const HISTORY_LIMIT = 100;
@@ -162,15 +168,20 @@ function rows(raw: unknown, max: number): Row[] {
 }
 
 /** Check identity before filtering out other contracts on a mixed account. */
-function koru(row: Row, uid: string | undefined): Venue | undefined {
+function contractInfo(row: Row, uid: string | undefined, allowed?: ReadonlySet<string>): { venue: Venue; symbol: string } | undefined {
   check(typeof row.symbol === 'string' && /^[A-Z]+_[A-Z]+_\S+_[A-Z0-9]+$/.test(row.symbol));
   if (row.user_id != null) check(!uid || id(row.user_id) === uid, 'CrossEx 账户与请求不一致');
-  const venue = VENUES.find(v => symbol(v) === row.symbol);
-  if (venue) {
-    check(row.exchange_type == null || row.exchange_type === venue);
-    check(row.business_type == null || row.business_type === 'FUTURE');
-  }
-  return venue;
+  const parsed = parseSymbolInfo(row.symbol);
+  if (!parsed) return undefined;
+  const accepted = allowed ? allowed.has(parsed.symbol) : isLegacySym(parsed.symbol);
+  if (!accepted) return undefined;
+  check(row.exchange_type == null || row.exchange_type === parsed.venue);
+  check(row.business_type == null || row.business_type === 'FUTURE');
+  return { venue: parsed.venue, symbol: parsed.symbol };
+}
+function koru(row: Row, uid: string | undefined): LegacyVenue | undefined {
+  const found = contractInfo(row, uid);
+  return found && isLegacyVenue(found.venue) ? found.venue : undefined;
 }
 
 const EXECUTION_FIELDS = ['executed_amount', 'executed_avg_price', 'last_executed_qty',
@@ -255,7 +266,7 @@ export function isFatalOrderRejection(rejection?: string): boolean {
   return Boolean(rejection && rejection !== NON_FATAL_REJECTION);
 }
 
-function parseOrder(row: Row, venue: Venue): Order {
+function parseOrder(row: Row, venue: Venue, sym?: string): Order {
   const { state, side, reduce_only } = row;
   const text = row.text === '' ? row.client_order_id ?? '' : row.text ?? row.client_order_id;
   check(typeof text === 'string' && /^[A-Za-z0-9_-]{0,128}$/.test(text));
@@ -303,10 +314,13 @@ function parseOrder(row: Row, venue: Venue): Order {
   const refusal = failedOrder ? orderRefusal(row.reason, market ? undefined : tif, true) : undefined;
   const rejection = refusal?.message;
   const rejectionCode = failedOrder ? (refusal?.code ?? safeRejectionCode(row.reason)) : undefined;
+  const resolvedSym = sym ?? (typeof row.symbol === 'string' ? row.symbol : undefined);
+  const includeSym = resolvedSym && !isLegacySym(resolvedSym);
   return {
     venue, side, text, id: id(row.order_id), qty, filled, average,
     price, reduceOnly: reduce_only === 'true',
     status: state, terminal: FINISHED.has(state), at: timestamp(row.update_time),
+    ...(includeSym ? { symbol: resolvedSym } : {}),
     ...(market ? { orderType: 'MARKET' as const } : {}),
     ...(verifiedLimit ? { tif } : verifiedMarket ? { tif: 'IOC' as const } : {}),
     ...(rejection ? { rejection } : {}),
@@ -317,7 +331,7 @@ function parseOrder(row: Row, venue: Venue): Order {
   };
 }
 
-function parseTrade(row: Row, venue: Venue): Trade {
+function parseTrade(row: Row, venue: Venue, sym?: string): Trade {
   const { side } = row;
   check(side === 'BUY' || side === 'SELL');
   const text = row.text === '' ? row.client_order_id ?? '' : row.text ?? row.client_order_id;
@@ -327,8 +341,11 @@ function parseTrade(row: Row, venue: Venue): Trade {
   const feeCoin = fee !== undefined ? optionalCoin(row.fee_coin) : undefined;
   const feeRate = optionalDecimal(row.fee_rate);
   const role = optionalRole(row.match_role);
+  const resolvedSym = sym ?? (typeof row.symbol === 'string' ? row.symbol : undefined);
+  const includeSym = resolvedSym && !isLegacySym(resolvedSym);
   return {
     id: id(row.transaction_id), venue, side, qty: amount(row.qty, 'positive'),
+    ...(includeSym ? { symbol: resolvedSym } : {}),
     ...(text ? { text } : {}), ...(row.order_id == null ? {} : { orderId: id(row.order_id) }),
     price: amount(row.price, 'positive'), at: timestamp(row.create_time),
     ...(fee !== undefined ? { fee } : {}),
@@ -339,13 +356,13 @@ function parseTrade(row: Row, venue: Venue): Trade {
 }
 
 function readRows<T extends Order | Trade>(rawRows: readonly Row[], uid: string | undefined,
-  parse: (row: Row, venue: Venue) => T): T[] {
+  parse: (row: Row, venue: Venue, sym?: string) => T, allowed?: ReadonlySet<string>): T[] {
   const records: T[] = [];
   const seen = new Set<string>();
   for (const row of rawRows) {
-    const venue = koru(row, uid);
-    if (!venue) continue;
-    const record = parse(row, venue);
+    const info = contractInfo(row, uid, allowed);
+    if (!info) continue;
+    const record = parse(row, info.venue, info.symbol);
     check(!seen.has(record.id));
     seen.add(record.id);
     records.push(record);
@@ -354,22 +371,29 @@ function readRows<T extends Order | Trade>(rawRows: readonly Row[], uid: string 
 }
 
 function readVenueRows<T extends Order | Trade>(rawRows: readonly Row[], uid: string | undefined,
-  targetVenue: Venue, parse: (row: Row, venue: Venue) => T): { rows: T[]; foreignVenueCount: number; nonKoruCount: number } {
+  targetVenue: Venue, parse: (row: Row, venue: Venue, sym?: string) => T, targetSymbol?: string): { rows: T[]; foreignVenueCount: number; nonKoruCount: number } {
+  const resolvedTarget = targetSymbol ?? (isLegacyVenue(targetVenue) ? legacyKoruSymbol(targetVenue) : undefined);
   const records: T[] = [];
   const seen = new Set<string>();
   let foreignVenueCount = 0;
   let nonKoruCount = 0;
   for (const row of rawRows) {
-    const venue = koru(row, uid);
-    if (!venue) {
-      nonKoruCount++;
+    const info = contractInfo(row, uid, resolvedTarget ? new Set([resolvedTarget]) : undefined);
+    if (!info) {
+      const anyInfo = parseSymbolInfo(row.symbol);
+      const targetParsed = resolvedTarget ? parseSymbolInfo(resolvedTarget) : null;
+      if (anyInfo && targetParsed && anyInfo.base === targetParsed.base && anyInfo.venue !== targetVenue) {
+        foreignVenueCount++;
+      } else {
+        nonKoruCount++;
+      }
       continue;
     }
-    if (venue !== targetVenue) {
+    if (info.venue !== targetVenue || (resolvedTarget && info.symbol !== resolvedTarget)) {
       foreignVenueCount++;
       continue;
     }
-    const record = parse(row, venue);
+    const record = parse(row, info.venue, info.symbol);
     check(!seen.has(record.id));
     seen.add(record.id);
     records.push(record);
@@ -399,8 +423,8 @@ function parsePageHeaders(headers: Headers): HistoryPageHeaders {
 }
 
 function readList<T extends Order | Trade>(raw: unknown, uid: string | undefined, max: number,
-  parse: (row: Row, venue: Venue) => T): T[] {
-  return readRows(rows(raw, max), uid, parse);
+  parse: (row: Row, venue: Venue, sym?: string) => T, allowed?: ReadonlySet<string>): T[] {
+  return readRows(rows(raw, max), uid, parse, allowed);
 }
 
 function isTruncated(rawCount: number, headers: Headers, limit: number): boolean {
@@ -417,12 +441,13 @@ function isTruncated(rawCount: number, headers: Headers, limit: number): boolean
 
 // Private metadata must not become part of the account view or the ledger.
 const makerBases = new WeakMap<Account, {
-  singleUsdt: boolean; positions: Partial<Record<Venue, [string, string]>>;
+  singleUsdt: boolean; positions: Partial<Record<LegacyVenue, [string, string]>>;
+  positionsBySymbol: Record<string, [string, string]>;
 }>();
 export const makerBase = (account: Account) => makerBases.get(account);
 
 function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
-  open: unknown, leverage: unknown): Account {
+  open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>): Account {
   check(isRecord(account) && isRecord(leverage));
   const user = id(account.user_id);
   check(!uid || user === uid, 'CrossEx 账户发生变化，请人工核对');
@@ -436,6 +461,12 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   const maintenance = amount(account.maintenance_margin, 'nonnegative');
   const imRate = amount(account.initial_margin_rate);
   const mmRate = amount(account.maintenance_margin_rate);
+  const leverageBySymbol: Record<string, string> = {};
+  for (const [sym, val] of Object.entries(leverage)) {
+    if (!parseSymbolInfo(sym)) continue;
+    try { leverageBySymbol[sym] = amount(val, 'positive'); } catch { /* ignore unreadable unrelated symbol */ }
+  }
+  const effectiveAllowed = trackedSet ?? new Set(legacySymbols);
   const result: Account = {
     at, uid: user, equity: amount(account.margin_balance), initialMargin: initial,
     maintenanceMargin: maintenance, initialMarginRate: imRate, maintenanceMarginRate: mmRate,
@@ -445,31 +476,52 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
       BINANCE: amount(leverage[symbol('BINANCE')], 'positive'),
       OKX: amount(leverage[symbol('OKX')], 'positive'),
     },
+    leverageBySymbol,
     openBlocked: maintenance !== '0' && cmp(mmRate, '1') <= 0 ? '维持保证金率不高于 100%，禁止开仓'
       : initial !== '0' && cmp(imRate, '1') < 0 ? '初始保证金率低于 100%，禁止开仓' : null,
-    positions: { GATE: '0', BINANCE: '0', OKX: '0' }, risks: {},
-    // No page/limit parameters. Refuse a saturated list before filtering for KORU.
-    openOrders: readList(open, user, 999, parseOrder),
+    positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+    positionsBySymbol: {
+      [symbol('GATE')]: '0',
+      [symbol('BINANCE')]: '0',
+      [symbol('OKX')]: '0',
+    },
+    risks: {},
+    risksBySymbol: {},
+    // No page/limit parameters. Refuse a saturated list before filtering.
+    openOrders: readList(open, user, 999, parseOrder, effectiveAllowed),
   };
   if (result.openOrders.some(order => order.terminal)) {
     throw new TerminalOpenOrdersError(user, result.openOrders);
   }
-  const seen = new Set<Venue>();
-  const identities: Partial<Record<Venue, [string, string]>> = {};
+  const seenSyms = new Set<string>();
+  const identities: Partial<Record<LegacyVenue, [string, string]>> = {};
+  const identitiesBySymbol: Record<string, [string, string]> = {};
   for (const row of rows(positions, 9999)) {
-    const venue = koru(row, user);
-    if (!venue) continue;
-    check(!seen.has(venue), '同一 CrossEx 合约返回多条持仓');
-    seen.add(venue);
-    check((absent(row.margin_mode) || row.margin_mode === 'CROSS') &&
-      (absent(row.isolated_margin) || amount(row.isolated_margin) === '0'), 'CrossEx 持仓并非全仓');
-    check(absent(row.leverage) || amount(row.leverage) === result.leverage[venue], '持仓与实时杠杆不一致，请重新核对');
+    const info = contractInfo(row, user, effectiveAllowed);
+    if (!info) continue;
+    const { venue, symbol: sym } = info;
+    const isLegacy = isLegacySym(sym) && isLegacyVenue(venue);
+    check(!seenSyms.has(sym), '同一 CrossEx 合约返回多条持仓');
+    seenSyms.add(sym);
+    if (isLegacy) {
+      check((absent(row.margin_mode) || row.margin_mode === 'CROSS') &&
+        (absent(row.isolated_margin) || amount(row.isolated_margin) === '0'), 'CrossEx 持仓并非全仓');
+    } else {
+      check(absent(row.margin_mode) || row.margin_mode === 'CROSS' || row.margin_mode === 'ISOLATED', 'CrossEx 持仓保证金模式无效');
+    }
+    const symLev = leverageBySymbol[sym];
+    if (symLev !== undefined) {
+      check(absent(row.leverage) || amount(row.leverage) === symLev, '持仓与实时杠杆不一致，请重新核对');
+    } else if (!absent(row.leverage)) {
+      leverageBySymbol[sym] = amount(row.leverage, 'positive');
+    }
     const qty = amount(row.position_qty);
     if (qty === '0' && !absent(row.position_value)) check(amount(row.position_value) === '0');
     const side = row.position_side;
     check(side === 'NONE' || side === 'SHORT' || (side === 'LONG' && !qty.startsWith('-')));
     const signedQty = side === 'SHORT' && !qty.startsWith('-') && qty !== '0' ? `-${qty}` : qty;
-    result.positions[venue] = signedQty;
+    result.positionsBySymbol![sym] = signedQty;
+    if (isLegacy) result.positions[venue] = signedQty;
     if (qty !== '0') {
       const first = (parse: (value: unknown) => string | undefined, ...keys: string[]) => {
         for (const key of keys) {
@@ -497,30 +549,67 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
         ...(maintenanceMargin !== undefined ? { maintenanceMargin } : {}),
         ...(liqPrice !== undefined ? { liqPrice } : {}),
       };
-      result.positionDetails ??= {};
-      result.positionDetails[venue] = detail;
+      result.positionDetailsBySymbol ??= {};
+      result.positionDetailsBySymbol[sym] = detail;
+      if (isLegacy) {
+        result.positionDetails ??= {};
+        result.positionDetails[venue] = detail;
+      }
       const ref = typeof row.position_id === 'string' ? row.position_id : '';
       const created = typeof row.create_time === 'string' ? row.create_time : '';
-      if (ref || created) identities[venue] = [ref, created];
+      if (ref || created) {
+        identitiesBySymbol[sym] = [ref, created];
+        if (isLegacy) identities[venue] = [ref, created];
+      }
       if (!absent(row.max_leverage)) {
-        // A bad limit blocks changes to this leg, never the account read needed for a reduce-only exit.
-        result.positionMaxLeverage ??= {};
-        try { result.positionMaxLeverage[venue] = amount(row.max_leverage, 'positive'); }
-        catch { result.positionMaxLeverage[venue] = null; }
+        result.positionMaxLeverageBySymbol ??= {};
+        let maxLev: string | null;
+        try { maxLev = amount(row.max_leverage, 'positive'); }
+        catch { maxLev = null; }
+        result.positionMaxLeverageBySymbol[sym] = maxLev;
+        if (isLegacy) {
+          result.positionMaxLeverage ??= {};
+          result.positionMaxLeverage[venue] = maxLev;
+        }
       }
     }
     if (row.risk_limits !== undefined) {
       const [limit] = rows(row.risk_limits, 1);
       if (limit) {
         check(limit.symbol === row.symbol);
-        try { result.risks[venue] = parseTiers(limit.tiers); }
+        let parsedTiers;
+        try { parsedTiers = parseTiers(limit.tiers); }
         catch { throw new Error('CrossEx 持仓专属风险档位无效'); }
+        result.risksBySymbol![sym] = parsedTiers;
+        if (isLegacy) result.risks[venue] = parsedTiers;
       }
     }
   }
   // Stable across row reordering, price updates and partial closes. Do not expose exchange position IDs.
-  if (Object.keys(identities).length) {
-    result.positionVersion = createHash('sha256').update(JSON.stringify(VENUES.map(v => identities[v]))).digest('hex');
+  if (Object.keys(identitiesBySymbol).length) {
+    const keys = Object.keys(identitiesBySymbol).sort();
+    result.positionVersion = createHash('sha256').update(JSON.stringify(
+      keys.every(isLegacySym)
+        ? LEGACY_VENUES.map(v => identities[v])
+        : keys.map(k => [k, identitiesBySymbol[k]]),
+    )).digest('hex');
+  }
+  // 提取账户全部币种及折 USD 估值价（USDC 等跨币种计价严格依赖此价格，不盲按 1:1 折算）
+  if (Array.isArray(account.assets) && account.assets.length <= 128) {
+    const prices: Record<string, string> = {};
+    const coins = new Set<string>();
+    for (const item of account.assets) {
+      if (!isRecord(item)) continue;
+      const coin = optionalCoin(item.coin);
+      if (!coin) continue;
+      coins.add(coin);
+      const px = optionalPositiveDecimal(item.price);
+      if (px !== undefined) prices[coin] = px;
+    }
+    if (coins.size) {
+      result.assetCoins = [...coins].sort();
+      result.assetPrices = prices;
+    }
   }
   const asset = Array.isArray(account.assets) && account.assets.length === 1 ? account.assets[0] : undefined;
   const singleUsdt = isRecord(asset) && asset.coin === 'USDT' && asset.exchange_type === 'CROSSEX' &&
@@ -528,30 +617,46 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
       amount(asset.price) === '1' && amount(asset.equity) === result.equity &&
       amount(asset.futures_initial_margin) === initial && amount(asset.futures_maintenance_margin) === maintenance &&
       [asset.borrowing_initial_margin, asset.borrowing_maintenance_margin, asset.liability].every(x => amount(x) === '0')) === true;
-  makerBases.set(result, { singleUsdt, positions: identities });
+  makerBases.set(result, { singleUsdt, positions: identities, positionsBySymbol: identitiesBySymbol });
   return result;
 }
 
 function validIntent(intent: Intent): void {
-  check(VENUES.includes(intent.venue) && typeof intent.reduceOnly === 'boolean');
+  const sym = intentSymbol(intent);
+  const parsed = parseSymbolInfo(sym);
+  check(parsed && parsed.venue === intent.venue && VENUES.includes(intent.venue) && typeof intent.reduceOnly === 'boolean');
   check(intent.orderType === undefined || intent.orderType === 'LIMIT' || intent.orderType === 'MARKET');
-  const buy = (intent.venue === 'GATE') !== intent.reduceOnly;
-  check(intent.side === (buy ? 'BUY' : 'SELL'));
+  check(intent.side === 'BUY' || intent.side === 'SELL');
   check(typeof intent.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(intent.text));
+  if (isRebalanceOrderText(intent.text)) {
+    check(!isMarketOrder(intent) && (intent.tif === 'IOC' || intent.tif === 'FOK'));
+    amount(intent.qty, 'positive');
+    amount(intent.price, 'positive');
+    return;
+  }
+  if (isLegacySym(sym) && !intent.text.startsWith('cx-')) {
+    const buy = (intent.venue === 'GATE') !== intent.reduceOnly;
+    check(intent.side === (buy ? 'BUY' : 'SELL'));
+    if (isMakerTif(intent.tif)) check(intent.venue === 'GATE');
+    else if (intent.tif === 'IOC') check(intent.venue !== 'GATE');
+  }
   if (isMarketOrder(intent)) {
     check(intent.venue === 'BINANCE' && intent.tif === 'IOC' && iocBatch(intent.text) && intent.price === '');
     amount(intent.qty, 'positive');
     return;
   }
   if (intent.tif === undefined || intent.tif === 'FOK') check(!batchPrefix.test(intent.text));
-  else if (intent.venue === 'GATE') check(makerBatch(intent.text, intent.tif));
+  else if (isMakerTif(intent.tif)) check(makerBatch(intent.text, intent.tif));
   else check(intent.tif === 'IOC' && iocBatch(intent.text));
   amount(intent.qty, 'positive');
   amount(intent.price, 'positive');
 }
 
 function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string | null): Order {
-  check(isRecord(raw) && koru(raw, uid) === intent.venue);
+  const targetSym = intentSymbol(intent);
+  check(isRecord(raw));
+  const info = contractInfo(raw, uid, new Set([targetSym]));
+  check(info && info.venue === intent.venue && info.symbol === targetSym);
   check(!uid || raw.user_id === uid, 'CrossEx 委托账户不一致');
   const market = isMarketOrder(intent);
   if (market) {
@@ -560,7 +665,7 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
   } else {
     check(raw.type === 'LIMIT' && raw.time_in_force === (intent.tif ?? 'FOK') && raw.position_side === 'NONE');
   }
-  const order = parseOrder(raw, intent.venue);
+  const order = parseOrder(raw, intent.venue, targetSym);
   if (market) {
     check(order.orderType === 'MARKET' && order.tif === 'IOC');
     check((orderId == null || order.id === orderId) && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
@@ -629,7 +734,7 @@ function paramConflict(row: Row, intent: Intent, trade: boolean) {
   const market = isMarketOrder(intent);
   if ((!absent(row.text) && row.text !== intent.text) ||
       (!absent(row.client_order_id) && row.client_order_id !== intent.text) ||
-      (row.symbol != null && row.symbol !== symbol(intent.venue)) || (row.side != null && row.side !== intent.side) ||
+      (row.symbol != null && row.symbol !== intentSymbol(intent)) || (row.side != null && row.side !== intent.side) ||
       (row.exchange_type != null && row.exchange_type !== intent.venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
       (inc && !absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
       (row.position_side != null && row.position_side !== 'NONE' && !(inc && trade && row.position_side === '')) ||
@@ -766,15 +871,18 @@ async function collect(reads: Promise<unknown>[]) {
 // history_trades supports symbol/time filters, but not text. Every row must independently
 // and unambiguously identify a different order. A full page cannot prove completeness.
 function excludeTrades(data: unknown, intent: Intent, uid: string, from: number, to: number) {
+  const targetSym = intentSymbol(intent);
   check(Array.isArray(data), 'CrossEx 成交历史不完整');
   const seen = new Set<string>();
   try {
     for (const row of data) {
-      check(isRecord(row) && koru(row, uid) === intent.venue && row.user_id === uid);
-      check(typeof row.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(row.text) && row.text !== intent.text);
-      check(row.client_order_id == null || row.client_order_id === row.text);
-      id(row.order_id);
-      const trade = parseTrade(row, intent.venue);
+      const info = isRecord(row) ? contractInfo(row, uid, new Set([targetSym])) : undefined;
+      check(info && info.venue === intent.venue && info.symbol === targetSym && (row as Row).user_id === uid);
+      const r = row as Row;
+      check(typeof r.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(r.text) && r.text !== intent.text);
+      check(r.client_order_id == null || r.client_order_id === r.text);
+      id(r.order_id);
+      const trade = parseTrade(r, intent.venue, targetSym);
       check(trade.at >= from && trade.at <= to && !seen.has(trade.id));
       seen.add(trade.id);
     }
@@ -783,15 +891,17 @@ function excludeTrades(data: unknown, intent: Intent, uid: string, from: number,
 }
 
 export function createClient(credentials: Credentials, fetchImpl: typeof fetch = fetch, beforeSubmit?: () => void,
-  expectedUid?: string, socket?: (url: string) => WebSocket): CrossExClient {
+  expectedUid?: string, socket?: (url: string) => WebSocket, trackedSymbols?: () => readonly string[]): CrossExClient {
   const { key, secret } = validateCredentials(credentials);
   let uid = expectedUid;
+  const resolveTracked = () => [...new Set([...legacySymbols, ...(trackedSymbols?.() ?? [])])];
   function bound(watch?: ReadWatch, intent?: Intent, orderId?: string | null) {
     if (!watch) return;
     const samePrice = (a: Intent, b: Intent) =>
       isMarketOrder(a) ? a.price === '' && b.price === '' : cmp(a.price, b.price) === 0;
     if ((uid && uid !== watch.uid) || (intent && (!('intent' in watch) || watch.intent.text !== intent.text ||
-        watch.intent.venue !== intent.venue || watch.intent.side !== intent.side ||
+        watch.intent.venue !== intent.venue || intentSymbol(watch.intent) !== intentSymbol(intent) ||
+        watch.intent.side !== intent.side ||
         (watch.intent.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT') ||
         (watch.intent.tif ?? 'FOK') !== (intent.tif ?? 'FOK') ||
         watch.intent.reduceOnly !== intent.reduceOnly || !samePrice(watch.intent, intent) ||
@@ -926,14 +1036,14 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if ('capture' in watch) watch.openOrdersDone();
     }
   }
-  async function readLeverage() {
-    const symbols = VENUES.map(symbol);
-    const result = await get('positions/leverage', 'symbols=' + symbols.join(','));
+  async function readLeverage(symbols: readonly string[]) {
+    const uniqueSyms = [...new Set(symbols)];
+    const result = await get('positions/leverage', 'symbols=' + uniqueSyms.join(','));
     check(isRecord(result));
     // A missing map entry is not proof that the account uses the contract default.
-    await Promise.all(symbols.filter(k => !Object.hasOwn(result, k)).map(async k => {
+    await Promise.all(uniqueSyms.filter(k => !Object.hasOwn(result, k)).map(async k => {
       const single = await get('positions/leverage', 'symbols=' + k);
-      check(isRecord(single) && Object.hasOwn(single, k), '未取得 CrossEx 合约实时杠杆，请核对账户设置');
+      check(isRecord(single) && Object.hasOwn(single, k), `未取得 CrossEx ${k} 实时杠杆，请核对账户设置`);
       result[k] = single[k];
     }));
     return result;
@@ -992,13 +1102,15 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     async account(watch) {
       bound(watch);
       const at = Date.now();
+      const tracked = resolveTracked();
+      const trackedSet = new Set(tracked);
       const accountReads = watch && !uid ? candidateAccount(watch) :
         collect([list('open_orders', '', watch), get('accounts')]);
-      const [pair, positions, leverage] = await collect([accountReads, get('positions'), readLeverage()]);
+      const [pair, positions, leverage] = await collect([accountReads, get('positions'), readLeverage(tracked)]);
       const [open, balance] = pair as unknown[];
       let account: Account;
       try {
-        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage);
+        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet);
       } catch (error) {
         if (error instanceof TerminalOpenOrdersError && watch) capturedLists.set(error.openOrders, watch);
         throw error;
@@ -1009,6 +1121,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     },
     async history(watch) {
       bound(watch);
+      const trackedSet = new Set(resolveTracked());
       // A bounded display window only. An absent row here cannot settle an outstanding order.
       const query = 'page=1&limit=' + HISTORY_LIMIT;
       const [orderReply, tradeReply] = await collect([
@@ -1018,8 +1131,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const rawOrders = rows(orderReply.data, HISTORY_LIMIT);
       const rawTrades = rows(tradeReply.data, HISTORY_LIMIT);
       const result = {
-        orders: readRows(rawOrders, uid, parseOrder),
-        trades: readRows(rawTrades, uid, parseTrade),
+        orders: readRows(rawOrders, uid, parseOrder, trackedSet),
+        trades: readRows(rawTrades, uid, parseTrade, trackedSet),
         ordersTruncated: isTruncated(rawOrders.length, orderReply.headers, HISTORY_LIMIT),
         tradesTruncated: isTruncated(rawTrades.length, tradeReply.headers, HISTORY_LIMIT),
       };
@@ -1029,27 +1142,30 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       return result;
     },
-    async historyPage<K extends HistoryKind>(kind: K, venue: Venue, page: number) {
+    async historyPage<K extends HistoryKind>(kind: K, venue: Venue, page: number, symbolOverride?: string) {
       check(kind === 'orders' || kind === 'trades', 'CrossEx 历史类型无效');
       check(VENUES.includes(venue), 'CrossEx 场所参数无效');
       check(Number.isInteger(page) && page >= 1 && page <= 10_000, 'CrossEx 分页参数无效');
+      const targetSym = symbolOverride ?? (isLegacyVenue(venue) ? symbol(venue) : undefined);
+      check(targetSym && parseSymbolInfo(targetSym)?.venue === venue, 'CrossEx 合约参数无效');
       // Never attach watch here so paginated browsing cannot block settlement or overflow MAX_ALIASES.
       const path = kind === 'orders' ? 'history_orders' : 'history_trades';
-      const query = `symbol=${symbol(venue)}&page=${page}&limit=${HISTORY_LIMIT}`;
+      const query = `symbol=${targetSym}&page=${page}&limit=${HISTORY_LIMIT}`;
       const reply = await listReply(path, query, undefined, 4000, true);
       const rawRows = rows(reply.data, HISTORY_LIMIT);
       const headers = parsePageHeaders(reply.headers);
       if (kind === 'orders') {
-        const parsed = readVenueRows(rawRows, uid, venue, parseOrder);
+        const parsed = readVenueRows(rawRows, uid, venue, parseOrder, targetSym);
         return { ...parsed, rawCount: rawRows.length, headers } as HistoryPageReply<K extends 'orders' ? Order : Trade>;
       }
-      const parsed = readVenueRows(rawRows, uid, venue, parseTrade);
+      const parsed = readVenueRows(rawRows, uid, venue, parseTrade, targetSym);
       return { ...parsed, rawCount: rawRows.length, headers } as HistoryPageReply<K extends 'orders' ? Order : Trade>;
     },
     async openMaker(notify, lost) {
       const owner = id(uid);
-      const ws = await openPrivate({ key, secret }, owner, VENUES.map(symbol), notify, lost, socket);
-      return { ws, prices: executionPrices(socket) };
+      const tracked = resolveTracked();
+      const ws = await openPrivate({ key, secret }, owner, tracked, notify, lost, socket);
+      return { ws, prices: executionPrices(socket, tracked) };
     },
     async place(intent, watch, ws) {
       try {
@@ -1057,10 +1173,11 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         if (isIncrementalOrder(intent)) check(id(uid) && beforeSubmit);
       } catch { throw new OrderRejected('CrossEx 委托参数不合法，委托未发出'); }
       bound(watch, intent);
-      const { side, qty, price, venue, text, reduceOnly } = intent;
+      const { side, qty, price, text, reduceOnly } = intent;
+      const targetSym = intentSymbol(intent);
       const payload: Row = isMarketOrder(intent)
-        ? { symbol: symbol(venue), text, side, qty, type: 'MARKET', time_in_force: 'IOC', position_side: 'NONE', reduce_only: reduceOnly }
-        : { symbol: symbol(venue), text, side, qty, price, type: 'LIMIT', time_in_force: intent.tif ?? 'FOK', position_side: 'NONE', reduce_only: reduceOnly };
+        ? { symbol: targetSym, text, side, qty, type: 'MARKET', time_in_force: 'IOC', position_side: 'NONE', reduce_only: reduceOnly }
+        : { symbol: targetSym, text, side, qty, price, type: 'LIMIT', time_in_force: intent.tif ?? 'FOK', position_side: 'NONE', reduce_only: reduceOnly };
       const sent = isIncrementalOrder(intent) ? command(ws, 'place_order', payload, watch) : undefined;
       const result = await (sent ?? post('orders', { ...payload, reduce_only: String(reduceOnly) }, watch));
       try {
@@ -1070,12 +1187,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     },
     async cancel(intent, orderId, watch, ws) {
       validIntent(intent);
-      check(!isMarketOrder(intent) && isMakerTif(intent.tif) && id(uid) && beforeSubmit, 'CrossEx 仅可撤销本任务的 Gate 挂单');
+      check(!isMarketOrder(intent) && isMakerTif(intent.tif) && id(uid) && beforeSubmit, 'CrossEx 仅可撤销本任务的挂单');
       bound(watch, intent, orderId);
       const sent = command(ws, 'cancel_order', id(orderId), watch);
       if (sent) { await sent; return; }
-      // The caller binds this exchange ID to the exact intent before authorizing
-      // DELETE. The acknowledgement alone never proves cancellation or zero fill.
       const { status, data } = await request('DELETE', 'orders/' + id(orderId), '', undefined, LIVE_LEG_TIMEOUT);
       observe(watch, data, 'exact');
       if (status !== 200 || !isRecord(data) || data.order_id !== orderId || data.text !== intent.text
@@ -1083,7 +1198,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     },
     async subscribe(owner, notify, lost) {
       check(id(uid) === owner, 'CrossEx 私有推送账户不符');
-      return subscribePrivate({ key, secret }, owner, VENUES.map(symbol), notify, lost, socket);
+      return subscribePrivate({ key, secret }, owner, resolveTracked(), notify, lost, socket);
     },
     async lookup(intent, orderId, watch) {
       validIntent(intent);
@@ -1121,16 +1236,20 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       check(Array.isArray(orders), 'CrossEx 委托历史不完整');
       if (orders.length) throw new OrderEvidence();
       clock();
-      const trades = await historyRows('history_trades', page + '&to=' + to + '&symbol=' + symbol(intent.venue), watch);
+      const trades = await historyRows('history_trades', page + '&to=' + to + '&symbol=' + intentSymbol(intent), watch);
       excludeTrades(trades, intent, user, from, to);
       clock();
     },
-    async setLeverage(venue, leverage) {
+    async setLeverage(venue, leverage, symbolOverride?: string) {
       if (!VENUES.includes(venue) || typeof leverage !== 'string' || !/^[1-9]\d{0,2}$/.test(leverage)) {
         throw new OrderRejected('CrossEx 杠杆参数无效');
       }
-      const result = await post('positions/leverage', { symbol: symbol(venue), leverage });
-      check(isRecord(result) && result.symbol === symbol(venue) && amount(result.leverage) === leverage,
+      const targetSym = symbolOverride ?? (isLegacyVenue(venue) ? symbol(venue) : undefined);
+      if (!targetSym || parseSymbolInfo(targetSym)?.venue !== venue) {
+        throw new OrderRejected('CrossEx 合约参数无效');
+      }
+      const result = await post('positions/leverage', { symbol: targetSym, leverage });
+      check(isRecord(result) && result.symbol === targetSym && amount(result.leverage) === leverage,
         'CrossEx 杠杆变更回执与请求不符，请核对实时杠杆');
     },
   };

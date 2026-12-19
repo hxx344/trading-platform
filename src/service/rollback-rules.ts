@@ -67,6 +67,7 @@ export interface RollbackRule {
 export const ROLLBACK_RULES_REVIEWED_THROUGH = 'v0.210.0';
 /** The newest tag in ROLLBACK_KNOWN_RELEASES; independent of the rule review above. */
 export const ROLLBACK_KNOWN_RELEASES_THROUGH = 'v0.328.1';
+export const CROSS_EX_MULTI_IN = 'v0.329.0';
 export const CROSS_EX_MAKER_IN = 'v0.315.0';
 export const DISABLED_DEFAULT_MODULES_IN = 'v0.313.0';
 export const CROSS_EX_RPI_IN = 'v0.307.0';
@@ -296,6 +297,14 @@ function retiredPairAccounts(facts: RollbackFacts): RollbackCheck {
 }
 
 export const ROLLBACK_RULES: readonly RollbackRule[] = [
+  {
+    id: 'crossex-multi-pair-rebalance', before: CROSS_EX_MULTI_IN, verdict: 'manual', title: 'CrossEx 通用双腿组合与自动调仓',
+    detail: 'v0.328.5 及更早版本仅管理 GATE/BINANCE/OKX 三个 KORU 合约，不认识非 KORU 持仓（ownedBySymbol）、cx- 前缀未决任务及自动调仓开关',
+    steps: ['在 CrossEx 页面关闭自动调仓开关，停止全部 cx- 前缀任务与在途调仓委托，平仓或人工核清全部非 KORU 持仓', '仅剩旧 3 个 KORU 合约持仓时保留 crossex-koru.sqlite 即可无损回退至 v0.328.5'],
+    unknownHint: '在 CrossEx 页面核对是否存在非 KORU 持仓、cx- 任务、cx-reb- 待核委托或已开启的自动调仓',
+    when: filesState(['crossex-koru-credentials.json', 'crossex-koru.sqlite'], 'CrossEx 通用双腿组合持仓与自动调仓'),
+    sources: [src('docs/crossex.md', '通用跨所双腿组合与精简自动调仓合入（2026-12-19，R3，回滚 v0.328.5）')],
+  },
   {
     id: 'crossex-maker-jobs', before: CROSS_EX_MAKER_IN, verdict: 'manual', title: 'CrossEx 普通 Maker 任务与未决委托',
     detail: 'v0.314.0 及更早版本不认识普通 Maker 任务模式，无法继续或核对在途普通 Maker 挂单与对冲',

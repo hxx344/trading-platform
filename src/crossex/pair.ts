@@ -1,0 +1,377 @@
+// CrossEx 通用双腿组合模型、常用预设、符号解析、FX 折算与账本归属兼容层。
+// 零破坏兼容既有 GATE/BINANCE/OKX KORU 账本（owned 仅镜像 3 个旧 KORU 合约，ownedBySymbol 覆盖全量 9 所合约）。
+import Decimal from '../vendor/decimal.mjs';
+import {
+  ALL_VENUES,
+  LEGACY_VENUES,
+  type Account,
+  type Intent,
+  type LegacyVenue,
+  type LegSide,
+  type LegSpec,
+  type PairConfig,
+  type Plan,
+  type PositionDetail,
+  type ShortVenue,
+  type Venue,
+} from './types.ts';
+import type { Tier } from './market.ts';
+
+const D = Decimal.clone({ precision: 64 });
+const SYMBOL_RE = /^([A-Z]+)_FUTURE_([A-Z0-9]+)_([A-Z0-9]+)$/;
+const VENUE_SET: ReadonlySet<string> = new Set(ALL_VENUES);
+const LEGACY_SET: ReadonlySet<string> = new Set(LEGACY_VENUES);
+
+export const legacyKoruSymbol = (venue: LegacyVenue): string => `${venue}_FUTURE_KORU_USDT`;
+
+export const isVenue = (raw: unknown): raw is Venue => typeof raw === 'string' && VENUE_SET.has(raw);
+export const isLegacyVenue = (raw: unknown): raw is LegacyVenue => typeof raw === 'string' && LEGACY_SET.has(raw);
+
+export interface ParsedSymbol {
+  symbol: string;
+  venue: Venue;
+  base: string;
+  quote: string;
+}
+
+export function parseSymbolInfo(symbol: unknown): ParsedSymbol | null {
+  if (typeof symbol !== 'string') return null;
+  const match = SYMBOL_RE.exec(symbol);
+  if (!match) return null;
+  const venue = match[1];
+  if (!isVenue(venue)) return null;
+  return { symbol, venue, base: match[2], quote: match[3] };
+}
+
+export const isValidCrossExSymbol = (symbol: unknown): symbol is string => parseSymbolInfo(symbol) !== null;
+export const baseCoinOf = (symbol: string): string | null => parseSymbolInfo(symbol)?.base ?? null;
+export const quoteCoinOf = (symbol: string): string | null => parseSymbolInfo(symbol)?.quote ?? null;
+
+export function intentSymbol(intent: Pick<Intent, 'venue' | 'symbol'>): string {
+  if (intent.symbol) return intent.symbol;
+  if (isLegacyVenue(intent.venue)) return legacyKoruSymbol(intent.venue);
+  throw new Error(`委托缺少合约代码（${intent.venue}）`);
+}
+
+export const openOrderSide = (side: LegSide): 'BUY' | 'SELL' => side === 'LONG' ? 'BUY' : 'SELL';
+export const closeOrderSide = (side: LegSide): 'BUY' | 'SELL' => side === 'LONG' ? 'SELL' : 'BUY';
+export const signedFactor = (side: LegSide): 1 | -1 => side === 'LONG' ? 1 : -1;
+
+export const PAIR_PRESETS: readonly PairConfig[] = [
+  {
+    id: 'gate-bn-koru-1x',
+    label: 'Gate KORU 多 + BN KORU 空 (1:1)',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: '1',
+  },
+  {
+    id: 'gate-okx-koru-1x',
+    label: 'Gate KORU 多 + OKX KORU 空 (1:1)',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', side: 'LONG' },
+    legB: { venue: 'OKX', symbol: 'OKX_FUTURE_KORU_USDT', side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: '1',
+  },
+  {
+    id: 'bn-koru-gate-ewy-3x',
+    label: 'BN KORU 空 + Gate EWY 多 (1:3)',
+    legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SHORT' },
+    legB: { venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', side: 'LONG' },
+    ratioMode: 'notional',
+    ratio: '3',
+  },
+  {
+    id: 'bn-koru-bn-ewy-3x',
+    label: 'BN KORU 空 + BN EWY 多 (1:3)',
+    legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SHORT' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_EWY_USDT', side: 'LONG' },
+    ratioMode: 'notional',
+    ratio: '3',
+  },
+  {
+    id: 'bn-koru-okx-ewy-3x',
+    label: 'BN KORU 空 + OKX EWY 多 (1:3)',
+    legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SHORT' },
+    legB: { venue: 'OKX', symbol: 'OKX_FUTURE_EWY_USDT', side: 'LONG' },
+    ratioMode: 'notional',
+    ratio: '3',
+  },
+  {
+    id: 'bn-koru-deribit-ewy-3x',
+    label: 'BN KORU 空 + Deribit EWY 多 (1:3)',
+    legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SHORT' },
+    legB: { venue: 'DERIBIT', symbol: 'DERIBIT_FUTURE_EWY_USDC', side: 'LONG' },
+    ratioMode: 'notional',
+    ratio: '3',
+  },
+];
+
+export function legacyKoruPair(short: ShortVenue): PairConfig {
+  return PAIR_PRESETS.find(p => p.legB.venue === short && p.id.startsWith('gate-')) ?? PAIR_PRESETS[0];
+}
+
+export const defaultPair = (): PairConfig => PAIR_PRESETS[0];
+
+export function isLegacyKoruPair(pair: PairConfig): boolean {
+  try {
+    return pair.legA.venue === 'GATE'
+      && pair.legA.symbol === 'GATE_FUTURE_KORU_USDT'
+      && pair.legA.side === 'LONG'
+      && (pair.legB.venue === 'BINANCE' || pair.legB.venue === 'OKX')
+      && pair.legB.symbol === `${pair.legB.venue}_FUTURE_KORU_USDT`
+      && pair.legB.side === 'SHORT'
+      && pair.ratioMode === 'qty'
+      && new D(pair.ratio).eq(1);
+  } catch {
+    return false;
+  }
+}
+
+export function resolvePair(plan: Pick<Plan, 'pair' | 'short'>): PairConfig {
+  if (plan.pair) return plan.pair;
+  return legacyKoruPair(plan.short === 'OKX' ? 'OKX' : 'BINANCE');
+}
+
+export function pairKey(pair: PairConfig): string {
+  const ratio = (() => { try { return new D(pair.ratio).toFixed(); } catch { return pair.ratio; } })();
+  return `${pair.legA.symbol}:${pair.legA.side}|${pair.legB.symbol}:${pair.legB.side}|${pair.ratioMode}:${ratio}`;
+}
+
+export const samePair = (a: PairConfig, b: PairConfig): boolean => pairKey(a) === pairKey(b);
+
+export const orderPrefixFor = (pair: PairConfig): 'koru' | 'cx' => isLegacyKoruPair(pair) ? 'koru' : 'cx';
+
+export const VENUE_SHORT_NAME: Record<Venue, string> = {
+  GATE: 'Gate',
+  BINANCE: 'BN',
+  OKX: 'OKX',
+  BYBIT: 'Bybit',
+  HYPERLIQUID: 'HL',
+  DERIBIT: 'Deribit',
+  LIGHTER: 'Lighter',
+  ASTER: 'Aster',
+  KRAKEN: 'Kraken',
+};
+
+export function formatLegShort(leg: LegSpec): string {
+  const info = parseSymbolInfo(leg.symbol);
+  const base = info?.base ?? leg.symbol;
+  return `${VENUE_SHORT_NAME[leg.venue] ?? leg.venue} ${base} ${leg.side === 'LONG' ? '多' : '空'}`;
+}
+
+export function formatPairLabel(pair: PairConfig): string {
+  const ratio = (() => { try { return new D(pair.ratio).toFixed(); } catch { return pair.ratio; } })();
+  const tag = pair.ratioMode === 'notional' ? `1:${ratio} 名义` : `1:${ratio} 同量`;
+  return `${formatLegShort(pair.legA)} + ${formatLegShort(pair.legB)} · ${tag}`;
+}
+
+export function parseLegSpec(raw: unknown, label: string): LegSpec {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${label} 参数无效`);
+  const row = raw as Record<string, unknown>;
+  const venue = row.venue;
+  const symbol = row.symbol;
+  const side = row.side;
+  if (!isVenue(venue)) throw new Error(`${label} 交易所不受 CrossEx 支持`);
+  const parsed = parseSymbolInfo(symbol);
+  if (!parsed || parsed.venue !== venue) throw new Error(`${label} 合约代码与交易所不匹配`);
+  if (side !== 'LONG' && side !== 'SHORT') throw new Error(`${label} 方向须为做多或做空`);
+  return { venue, symbol: parsed.symbol, side };
+}
+
+export function parsePairConfig(raw: unknown): PairConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('组合参数无效');
+  const row = raw as Record<string, unknown>;
+  const legA = parseLegSpec(row.legA, '主腿');
+  const legB = parseLegSpec(row.legB, '对冲腿');
+  if (legA.symbol === legB.symbol) throw new Error('两条腿不能选择完全相同的合约');
+  const ratioMode = row.ratioMode;
+  if (ratioMode !== 'qty' && ratioMode !== 'notional') throw new Error('配比模式仅支持同量（qty）或名义（notional）');
+  const rawRatio = typeof row.ratio === 'number' ? String(row.ratio) : row.ratio;
+  if (typeof rawRatio !== 'string' || !/^\d{1,4}(?:\.\d{1,8})?$/.test(rawRatio)) {
+    throw new Error('配比倍数格式无效');
+  }
+  const ratioDec = new D(rawRatio);
+  if (!ratioDec.isFinite() || ratioDec.lte(0) || ratioDec.gt(100)) {
+    throw new Error('配比倍数须在 0 到 100 之间');
+  }
+  const id = typeof row.id === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(row.id) ? row.id : 'custom';
+  const preset = PAIR_PRESETS.find(p =>
+    p.legA.symbol === legA.symbol && p.legA.side === legA.side
+    && p.legB.symbol === legB.symbol && p.legB.side === legB.side
+    && p.ratioMode === ratioMode && new D(p.ratio).eq(ratioDec));
+  const label = typeof row.label === 'string' && row.label.trim() ? row.label.trim().slice(0, 80) : preset?.label;
+  return {
+    id: preset?.id ?? id,
+    ...(label ? { label } : {}),
+    legA,
+    legB,
+    ratioMode,
+    ratio: ratioDec.toFixed(),
+  };
+}
+
+/**
+ * 计价币折 USD 汇率：USDT 缺省基准为 1；其他币种（如 USDC）必须来自账户资产列表的新鲜有效正值。
+ * 缺失时返回 null（上层 fail-closed 拦截异标的开仓/调仓，只减平仓仍可按自身股数放行）。
+ */
+export function fxRateForCoin(coin: string | null, assetPrices?: Readonly<Record<string, string>>): string | null {
+  if (!coin) return null;
+  const upper = coin.toUpperCase();
+  const raw = assetPrices?.[upper];
+  if (raw !== undefined) {
+    try {
+      const val = new D(raw);
+      if (val.isFinite() && val.gt(0)) return val.toFixed();
+    } catch { /* fall through */ }
+    return null;
+  }
+  if (upper === 'USDT') return '1';
+  return null;
+}
+
+export function ownedSymbolMap(
+  owned: Readonly<Record<LegacyVenue, string>>,
+  ownedBySymbol?: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (ownedBySymbol) {
+    for (const [sym, qty] of Object.entries(ownedBySymbol)) {
+      if (!isValidCrossExSymbol(sym)) continue;
+      out[sym] = qty;
+    }
+  }
+  for (const venue of LEGACY_VENUES) {
+    const sym = legacyKoruSymbol(venue);
+    if (out[sym] === undefined || owned[venue] !== undefined) {
+      out[sym] = owned[venue] ?? '0';
+    }
+  }
+  return out;
+}
+
+export function ownedQtyFor(
+  state: { owned: Readonly<Record<LegacyVenue, string>>; ownedBySymbol?: Readonly<Record<string, string>> },
+  symbol: string,
+): string {
+  const info = parseSymbolInfo(symbol);
+  if (info && isLegacyVenue(info.venue) && info.symbol === legacyKoruSymbol(info.venue)) {
+    return state.owned[info.venue] ?? state.ownedBySymbol?.[symbol] ?? '0';
+  }
+  return state.ownedBySymbol?.[symbol] ?? '0';
+}
+
+export function setOwnedSymbol(
+  draft: { owned: Record<LegacyVenue, string>; ownedBySymbol?: Record<string, string> },
+  symbol: string,
+  qty: string,
+): void {
+  const normalized = new D(qty).isZero() ? '0' : new D(qty).toFixed();
+  const map = draft.ownedBySymbol ?? ownedSymbolMap(draft.owned);
+  map[symbol] = normalized;
+  draft.ownedBySymbol = map;
+  const info = parseSymbolInfo(symbol);
+  if (info && isLegacyVenue(info.venue) && info.symbol === legacyKoruSymbol(info.venue)) {
+    draft.owned[info.venue] = normalized;
+  }
+}
+
+export function activeOwnedSymbols(
+  state: { owned: Readonly<Record<LegacyVenue, string>>; ownedBySymbol?: Readonly<Record<string, string>> },
+): string[] {
+  const map = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  const out: string[] = [];
+  for (const [sym, qty] of Object.entries(map)) {
+    try {
+      if (!new D(qty).isZero()) out.push(sym);
+    } catch { /* ignore malformed */ }
+  }
+  return out.sort();
+}
+
+export function accountPosFor(account: Account, symbol: string): string {
+  if (account.positionsBySymbol && symbol in account.positionsBySymbol) {
+    return account.positionsBySymbol[symbol]!;
+  }
+  const info = parseSymbolInfo(symbol);
+  if (info && isLegacyVenue(info.venue) && info.symbol === legacyKoruSymbol(info.venue)) {
+    return account.positions[info.venue] ?? '0';
+  }
+  return '0';
+}
+
+export function accountLevFor(account: Account, symbol: string): string | undefined {
+  if (account.leverageBySymbol && symbol in account.leverageBySymbol) {
+    return account.leverageBySymbol[symbol];
+  }
+  const info = parseSymbolInfo(symbol);
+  if (info && isLegacyVenue(info.venue) && info.symbol === legacyKoruSymbol(info.venue)) {
+    return account.leverage[info.venue];
+  }
+  return undefined;
+}
+
+export function accountRisksFor(account: Account, symbol: string): Tier[] | undefined {
+  if (account.risksBySymbol && symbol in account.risksBySymbol) {
+    return account.risksBySymbol[symbol];
+  }
+  const info = parseSymbolInfo(symbol);
+  if (info && isLegacyVenue(info.venue) && info.symbol === legacyKoruSymbol(info.venue)) {
+    return account.risks[info.venue];
+  }
+  return undefined;
+}
+
+export function accountMaxLevFor(account: Account, symbol: string): string | null | undefined {
+  if (account.positionMaxLeverageBySymbol && symbol in account.positionMaxLeverageBySymbol) {
+    return account.positionMaxLeverageBySymbol[symbol];
+  }
+  const info = parseSymbolInfo(symbol);
+  if (info && isLegacyVenue(info.venue) && info.symbol === legacyKoruSymbol(info.venue)) {
+    return account.positionMaxLeverage?.[info.venue];
+  }
+  return undefined;
+}
+
+export function accountDetailFor(account: Account, symbol: string): PositionDetail | undefined {
+  if (account.positionDetailsBySymbol && symbol in account.positionDetailsBySymbol) {
+    return account.positionDetailsBySymbol[symbol];
+  }
+  const info = parseSymbolInfo(symbol);
+  if (info && isLegacyVenue(info.venue) && info.symbol === legacyKoruSymbol(info.venue)) {
+    return account.positionDetails?.[info.venue];
+  }
+  return undefined;
+}
+
+export function sameOwnedMaps(
+  a: Readonly<Record<string, string>>,
+  b: Readonly<Record<string, string>>,
+): boolean {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) {
+    if (!new D(a[key] ?? '0').eq(b[key] ?? '0')) return false;
+  }
+  return true;
+}
+
+/** 从账户与归属中汇总全部涉及的合约（至少包含 pair 两腿和 legacy 3 腿 + 所有非零持仓合约）。 */
+export function collectTrackedSymbols(
+  pair: PairConfig,
+  owned: Readonly<Record<LegacyVenue, string>>,
+  ownedBySymbol?: Readonly<Record<string, string>>,
+  extra: readonly string[] = [],
+): string[] {
+  const set = new Set<string>([
+    pair.legA.symbol,
+    pair.legB.symbol,
+    ...LEGACY_VENUES.map(legacyKoruSymbol),
+    ...extra,
+  ]);
+  const map = ownedSymbolMap(owned, ownedBySymbol);
+  for (const [sym, qty] of Object.entries(map)) {
+    try { if (!new D(qty).isZero()) set.add(sym); } catch { /* ignore */ }
+  }
+  return [...set].sort();
+}

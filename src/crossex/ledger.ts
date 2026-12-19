@@ -4,10 +4,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
-import { isIncrementalOrder, isMakerMode, type Job, type Observation, type Order, type Receipt, type State, type Venue } from './types.ts';
+import { isIncrementalOrder, isMakerMode, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
+import { ownedSymbolMap } from './pair.ts';
 
 export const venues = ['GATE', 'BINANCE', 'OKX'] as const;
-export const flat = () => ({ GATE: '0', BINANCE: '0', OKX: '0' });
+export const flat = (): Record<LegacyVenue, string> => ({ GATE: '0', BINANCE: '0', OKX: '0' });
 export const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 
 export interface PendingEvidence {
@@ -32,7 +33,10 @@ export interface Ledger extends PendingEvidence {
   bindingVersion: string;
   leverage: State['pendingLeverage'];
   notice: string | null;
-  owned: Record<Venue, string>;
+  owned: Record<LegacyVenue, string>;
+  ownedBySymbol?: Record<string, string>;
+  activePair?: PairConfig;
+  rebalance?: RebalanceState;
   job: Job | null;
   // Persisted from before the first dispatch through BOTH terminal fills and the subsequent position read.
   inBatch: boolean;
@@ -261,6 +265,24 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
           });
           if (interrupted) {
             try { unlinkSync(marker(text)); } catch { /* ignore */ }
+          }
+        }
+      }
+      if (!state.ownedBySymbol) state.ownedBySymbol = ownedSymbolMap(state.owned);
+      if (state.rebalance?.pending?.intent?.text) {
+        const rebText = state.rebalance.pending.intent.text;
+        let interrupted = false;
+        try { lstatSync(marker(rebText)); interrupted = true; }
+        catch (error) { interrupted = (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
+        if (interrupted || state.rebalance.pending.reads > 0) {
+          update(draft => {
+            if (draft.rebalance?.pending) {
+              draft.rebalance.pending.reads = 0;
+              draft.rebalance.pending.conflict = true;
+            }
+          });
+          if (interrupted) {
+            try { unlinkSync(marker(rebText)); } catch { /* ignore */ }
           }
         }
       }

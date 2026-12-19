@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, Preview, Receipt, State, Venue } from '../../../src/crossex/types.ts';
+import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairConfig, Preview, RebalanceConfig, RebalancePreview, Receipt, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
+import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
+import {
+  accountLevFor, accountPosFor, formatPairLabel, isLegacyKoruPair, isLegacyVenue,
+  legacyKoruSymbol, ownedSymbolMap, pairKey, samePair,
+} from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
@@ -12,8 +17,8 @@ import {
 import { readAccessDenied } from '../live-resource.ts';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import {
-  balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage, confirmedRefusal, confirmMode,
-  conflictResolveBarrier, DEFAULT_DRAFT, type ConflictSlot, type Draft,
+  activePairOfDraft, availableToCloseForPair, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  confirmedRefusal, confirmMode, conflictResolveBarrier, DEFAULT_DRAFT, type ConflictSlot, type Draft,
   leverageDraft, matchedBase, num, ownershipError, previewLimits, refusalHint, resolveConflictTarget,
   resumeHedgeScope, resumeScope, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
@@ -23,7 +28,7 @@ import {
 } from './crossex-write.ts';
 import type { CalloutTone } from '../StateViews.tsx';
 
-type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance';
+type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance' | 'rebalance' | 'rebalance-config';
 type Banner = { tone: CalloutTone; text: string; untilRevisionChanges?: number };
 const errorText = (e: unknown) => e instanceof Error ? e.message : '请求失败，请核对服务状态';
 const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 'review'].includes(job.status) || !!job.pending || !!job.ioc);
@@ -41,7 +46,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const retained = useRef<{ data: State; receivedAt: number | null } | null>(null);
   const [lastBusyOrReview, setLastBusyOrReview] = useState(false);
   const wantHistory = showHistory || lastBusyOrReview;
-  const path = STATE_PATH(draft.short, wantHistory);
+  const activePair = activePairOfDraft(draft);
+  const isLegacyPair = isLegacyKoruPair(activePair);
+  const path = STATE_PATH(draft.short, wantHistory, activePair);
   const readFence = useRef(createWriteReadFence());
   const readState = useCallback((signal: AbortSignal) =>
     readFence.current.read(s => api<State>(path, { signal: s, timeoutMs: 15000 }), signal), [path]);
@@ -66,13 +73,16 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   useEffect(() => {
     setLastBusyOrReview(current => (!busyJob ? false : current || needBusyHistory));
   }, [busyJob, needBusyHistory]);
-  const switchingShort = Boolean(state && state.market.short.venue !== draft.short);
-  const loadingHistory = Boolean(!resource.data && fallback && fallback.data.market.short.venue === draft.short);
+  const switchingShort = Boolean(state && (isLegacyPair
+    ? state.market.short.venue !== draft.short || (state.market.gate.symbol && state.market.gate.symbol !== 'GATE_FUTURE_KORU_USDT')
+    : (state.market.gate.symbol !== activePair.legA.symbol || state.market.short.symbol !== activePair.legB.symbol)));
+  const loadingHistory = Boolean(!resource.data && fallback && !switchingShort);
   const switching = switchingShort || loadingHistory;
   const sessionScope = state?.sessionScope;
   const unavailable = retired || status !== 'ready' || stale || !validSessionScope(sessionScope);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [balancePreview, setBalancePreview] = useState<BalancePreview | null>(null);
+  const [rebalancePreview, setRebalancePreview] = useState<RebalancePreview | null>(null);
   const previousScope = useRef(sessionScope);
   useLayoutEffect(() => {
     if (!sessionScope || sessionScope === previousScope.current) return;
@@ -81,15 +91,18 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     setBanner(null);
     setPreview(null);
     setBalancePreview(null);
+    setRebalancePreview(null);
   }, [sessionScope]);
   useEffect(() => {
     setPreview(null);
     setBalancePreview(null);
+    setRebalancePreview(null);
   }, [accountId, state?.bindingVersion, state?.pendingLeverage?.requestId, job?.id, state?.revision]);
   useEffect(() => {
     if (unavailable && (!loadingHistory || stale)) {
       setPreview(null);
       setBalancePreview(null);
+      setRebalancePreview(null);
     }
   }, [unavailable, loadingHistory, stale]);
 
@@ -99,32 +112,74 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     updateDraft(current => ({ ...current, ...patch }));
   }
 
+  function selectPair(nextPair: PairConfig) {
+    if (lock.current || stopLock.current) return;
+    setPreview(null);
+    setRebalancePreview(null);
+    updateDraft(current => {
+      if (isLegacyKoruPair(nextPair)) {
+        const short = nextPair.legB.venue as ShortVenue;
+        return {
+          ...current,
+          pair: nextPair,
+          short,
+          shortLeverage: short === 'BINANCE' ? '20' : '12',
+          gateLeverage: '25',
+          ...(current.action === 'close' && state ? { qty: availableToCloseForPair(state, nextPair) } : {}),
+        };
+      }
+      return {
+        ...current,
+        pair: nextPair,
+        short: nextPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
+        mode: current.mode === 'rpi' ? 'fok' : current.mode,
+        ...(current.action === 'close' && state ? { qty: availableToCloseForPair(state, nextPair) } : {}),
+      };
+    });
+  }
+
   // A changing mark must not resize a plan that is already waiting for confirmation.
-  const livePreview = preview?.account.uid === accountId && preview?.plan.short === draft.short &&
+  const livePreview = preview && preview.account.uid === accountId &&
+    samePair(preview.plan.pair ?? activePairOfDraft({ short: preview.plan.short }), activePair) &&
     preview.plan.action === draft.action && (preview.plan.mode ?? 'fok') === draft.mode ? preview : null;
   const liveBalancePreview = balancePreview?.account.uid === accountId && balancePreview?.revision === state?.revision
     ? balancePreview : null;
+  const liveRebalancePreview = rebalancePreview && rebalancePreview.revision === state?.revision &&
+    samePair(rebalancePreview.metrics.pair, activePair) ? rebalancePreview : null;
+  const ownedMap = useMemo(() => state ? ownedSymbolMap(state.owned, state.ownedBySymbol) : {}, [state]);
   const draftBase = !account || draft.action !== 'open' ? '0'
-    : livePreview ? livePreview.account.positions.GATE
-      : (matchedBase(state!.owned, draft.short) ?? '0');
-  const existingQty = !new Decimal(draftBase).isZero() ? draftBase : null;
+    : !isLegacyPair ? (ownedMap[activePair.legA.symbol] ?? '0')
+      : livePreview ? livePreview.account.positions.GATE
+        : (matchedBase(state!.owned, draft.short) ?? '0');
+  const existingQty = !new Decimal(draftBase).isZero() ? new Decimal(draftBase).abs().toFixed() : null;
   const baseEstimate = useMemo(() => {
     if (!state) return null;
     try {
       const plan = livePreview?.plan ?? toPlan(draft, state.market, account);
+      if (!isLegacyPair) {
+        return { plan, base: null, error: ownershipError(state, plan) };
+      }
       const base = computePricing(state.market, plan, account, '0', draftBase);
       return { plan, base, error: ownershipError(state, plan) };
     } catch (error) { return { plan: null, base: null, error: errorText(error) }; }
-  }, [draft, state, account, livePreview, draftBase]);
+  }, [draft, state, account, livePreview, draftBase, isLegacyPair]);
   const estimate = useMemo(() => {
     if (!baseEstimate || !state) return null;
-    if (!baseEstimate.plan || !baseEstimate.base) return { plan: null, pricing: null, error: baseEstimate.error };
+    if (!baseEstimate.plan) return { plan: null, pricing: null, error: baseEstimate.error };
+    if (!isLegacyPair) {
+      return {
+        plan: baseEstimate.plan,
+        pricing: computePairPricing(state.market, baseEstimate.plan, account, ownedMap, now),
+        error: baseEstimate.error,
+      };
+    }
+    if (!baseEstimate.base) return { plan: null, pricing: null, error: baseEstimate.error };
     return {
       plan: baseEstimate.plan,
       pricing: evaluatePricing(baseEstimate.base, state.market, account, now),
       error: baseEstimate.error,
     };
-  }, [baseEstimate, state, account, now]);
+  }, [baseEstimate, state, account, now, isLegacyPair, ownedMap]);
 
   const deny = retired ? '等待服务刷新'
     : switchingShort ? '正在切换空腿盘口'
@@ -221,7 +276,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (token !== revision.current) return;
     if (!response?.previewId || response.account.uid !== latest.current.state?.account?.uid ||
         latest.current.state?.bindingVersion !== state?.bindingVersion ||
-        response.plan.short !== draft.short || response.plan.action !== draft.action ||
+        !samePair(response.plan.pair ?? activePairOfDraft({ short: response.plan.short }), activePair) ||
+        response.plan.action !== draft.action ||
         (response.plan.mode ?? 'fok') !== draft.mode || !Number.isFinite(response.expiresAt)) {
       throw new Error('预览与当前账户、组合或执行模式不一致，请重新预览');
     }
@@ -232,9 +288,12 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const start = () => perform(async () => {
     if (!livePreview || deny) return;
     const { previewId, plan, expiresAt } = livePreview;
-    const base = plan.action === 'open' ? new Decimal(livePreview.account.positions.GATE) : new Decimal(0);
+    const planPair = plan.pair ?? activePairOfDraft({ short: plan.short });
+    const base = plan.action === 'open'
+      ? new Decimal(isLegacyKoruPair(planPair) ? livePreview.account.positions.GATE : accountPosFor(livePreview.account, planPair.legA.symbol)).abs()
+      : new Decimal(0);
     const message = [
-      'CrossEx 账户 ' + livePreview.account.uid + ' · KORU/USDT',
+      `CrossEx 账户 ${livePreview.account.uid} · ${isLegacyKoruPair(planPair) ? 'KORU/USDT' : formatPairLabel(planPair)}`,
       summary(plan),
       ...(base.gt(0) ? ['当前持仓 ' + base.toFixed() + ' 股，完成后每腿合计 ' + base.plus(plan.qty).toFixed() + ' 股。'] : []),
       previewLimits(livePreview),
@@ -333,21 +392,61 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     await write('setup', { credentials, bindingVersion });
   });
 
-  const leverage = async (venue: Venue, value: string): Promise<boolean> => {
+  const getRebalancePreview = (pair: PairConfig) => perform(async () => {
+    if (!state || !account || unavailable) return;
+    const token = revision.current;
+    const res = await api<RebalancePreview>('/api/crossex/rebalance-preview', {
+      body: { pair },
+      timeoutMs: 25_000,
+    });
+    if (token !== revision.current || latest.current.unavailable) return;
+    if (!res?.previewId || res.revision !== latest.current.state?.revision || !Number.isFinite(res.expiresAt)) {
+      throw new Error('调仓预览已过期或状态变化，请重新预览');
+    }
+    setRebalancePreview(res);
+  });
+
+  const executeRebalance = () => perform(async () => {
+    const rp = liveRebalancePreview;
+    if (!rp || !state || !account || unavailable || !rp.metrics.orderQty || !rp.metrics.targetSymbol) return;
+    const text = [
+      `CrossEx 账户 ${account.uid} · 一键调仓对齐`,
+      `组合：${formatPairLabel(rp.metrics.pair)}`,
+      `委托：${rp.metrics.targetSymbol} ${rp.metrics.orderSide === 'BUY' ? '买入' : '卖出'} ${rp.metrics.orderQty} 股${rp.metrics.reduceOnly ? '（只减）' : '（开仓）'} · 限价 IOC ${rp.metrics.limitPrice}`,
+      `预计名义 $${num(rp.metrics.estimatedNotionalUsd, 0)}，当前偏离 ${num(rp.metrics.driftPct, 2)}%`,
+    ].join('\n');
+    if (!await dialog.confirm(text, { title: '确认一键调仓对齐', confirmLabel: '确认发送调仓委托', tone: 'danger' })) return;
+    const current = latest.current;
+    if (current.unavailable || current.state?.revision !== rp.revision || rp.expiresAt <= current.serverNow()) {
+      setRebalancePreview(null);
+      throw new Error('调仓预览已失效，请重新预览');
+    }
+    setRebalancePreview(null);
+    await write('rebalance', { previewId: rp.previewId });
+  });
+
+  const saveRebalanceConfig = (config: RebalanceConfig, pair: PairConfig) => perform(async () => {
+    if (!state || !account || unavailable) return;
+    await write('rebalance-config', { config, activePair: pair });
+  });
+
+  const leverage = async (venue: Venue, value: string, symbol?: string): Promise<boolean> => {
     let submitted = false;
     await perform(async () => {
       if (!state || !account || unavailable) return;
-      const { request, error, detail } = leverageDraft(state, venue, value, serverNow());
+      const { request, error, detail } = leverageDraft(state, venue, value, serverNow(), symbol);
       if (!request) throw new Error(error ?? '请核对最新账户和杠杆');
+      const displaySym = symbol ?? (isLegacyVenue(venue) ? legacyKoruSymbol(venue) : venue);
+      const isLegacyLev = isLegacyVenue(venue) && displaySym === legacyKoruSymbol(venue);
       const question = [
-        'CrossEx 账户 ' + request.uid + ' · ' + VENUE[venue] + ' KORU/USDT',
-        '实仓 ' + request.expectedPosition + ' 股，杠杆从 ' + request.expectedLeverage + '× 调至 ' + value + '×。',
-        detail, '当前可用保证金 ' + num(account.available, 4) + ' USDT。',
+        'CrossEx 账户 ' + request.uid + ' · ' + VENUE[venue] + ' ' + displaySym,
+        '实仓 ' + request.expectedPosition + ' 股，杠杆从 ' + (request.expectedLeverage || '—') + '× 调至 ' + value + '×。',
+        detail, '当前可用保证金 ' + num(account.available, 4) + (isLegacyLev ? ' USDT。' : ' USD。'),
         '只修改该合约的交易所杠杆，不改变持仓股数。实际保证金以交易所回读为准。',
       ].filter(Boolean).join('\n');
       if (!await dialog.confirm(question, { title: '修改实盘杠杆', confirmLabel: '确认修改杠杆', tone: 'danger' })) return;
       const current = latest.current;
-      const fresh = current.state && leverageDraft(current.state, venue, value, current.serverNow());
+      const fresh = current.state && leverageDraft(current.state, venue, value, current.serverNow(), symbol);
       if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
           fresh?.request?.uid !== request.uid || fresh.request.revision !== request.revision ||
           fresh.request.positionVersion !== request.positionVersion ||
@@ -363,16 +462,19 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const settleLeverage = () => perform(async () => {
     const pending = state?.pendingLeverage;
     if (unavailable || !pending || !account || !canSettleLeverage(state, serverNow())) return;
-    const { venue, target, requestId } = pending;
-    const observed = account.leverage[venue];
-    const prompt = '账户 ' + account.uid + ' 的 ' + VENUE[venue] + ' KORU/USDT 实仓 ' + account.positions[venue] + ' 股，目标 ' + target + '×，当前读数 ' +
+    const { venue, target, requestId, symbol: pendingSym } = pending;
+    const sym = pendingSym ?? (isLegacyVenue(venue) ? legacyKoruSymbol(venue) : '');
+    const observed = sym ? (accountLevFor(account, sym) ?? '') : '';
+    const pos = sym ? accountPosFor(account, sym) : '0';
+    const prompt = '账户 ' + account.uid + ' 的 ' + (sym || VENUE[venue]) + ' 实仓 ' + pos + ' 股，目标 ' + target + '×，当前读数 ' +
       observed + '×。\n仅在已到 CrossEx 核实最终杠杆，确认原请求不再执行后继续。将按现场结果结清原号，不再修改杠杆。\n原号 ' + requestId;
     if (!await dialog.confirm(prompt, { title: '核实未决杠杆', confirmLabel: '确认按现场杠杆结清', tone: 'danger' })) return;
     const current = latest.current;
+    const curAcc = current.state?.account;
     if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion || current.state.revision !== state.revision ||
-        current.state.pendingLeverage?.requestId !== requestId || current.state.account?.uid !== account.uid ||
-        current.state.account.positionVersion !== account.positionVersion || current.state.account.positions[venue] !== account.positions[venue] ||
-        current.state.account.leverage[venue] !== observed || !canSettleLeverage(current.state, current.serverNow())) {
+        current.state.pendingLeverage?.requestId !== requestId || curAcc?.uid !== account.uid ||
+        curAcc.positionVersion !== account.positionVersion || (sym && accountPosFor(curAcc, sym) !== pos) ||
+        (sym && accountLevFor(curAcc, sym) !== observed) || !canSettleLeverage(current.state, current.serverNow())) {
       throw new Error('账户、任务、持仓或实际杠杆已变化，请重新核对');
     }
     await write('settle-leverage', { pendingRequestId: requestId, uid: account.uid, observed,
@@ -538,8 +640,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   return {
-    draft, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    draft, activePair, isLegacyPair, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
+    rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, resolveConflict, handoffConflict, seal,
     banner: banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision ? banner : null,
   };

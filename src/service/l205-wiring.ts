@@ -546,11 +546,15 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
         };
       }
       if (!snap.busy) return { status: 'ok', claims: [] };
-      const reason = snap.reason ?? 'CrossEx 持有 KORUUSDT 仓位或进行中任务（L205 隔离）';
-      const claims: L205Claim[] = [
-        { venue: 'gate', accountKey: gateKey, symbol: snap.symbol, kind: 'position', reason },
-        { venue: 'gate-crossex', accountKey: crossExKey, symbol: snap.symbol, kind: 'position', reason },
-      ];
+      const reason = snap.reason ?? 'CrossEx 持有仓位或进行中任务（L205 隔离）';
+      const syms = snap.symbols && snap.symbols.length ? snap.symbols : [snap.symbol];
+      const claims: L205Claim[] = [];
+      for (const sym of syms) {
+        claims.push(
+          { venue: 'gate', accountKey: gateKey, symbol: sym, kind: 'position', reason },
+          { venue: 'gate-crossex', accountKey: crossExKey, symbol: sym, kind: 'position', reason },
+        );
+      }
       return { status: 'ok', claims };
     },
   });
@@ -798,18 +802,22 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
   const crossExCheck = (input: CrossExL205CheckInput): (() => void) | void => {
     const gateAcc = normalizeL205AccountKey('gate', input.uid || '*');
     const crossAcc = normalizeL205AccountKey('gate-crossex', input.uid || '*');
-    for (const [venue, acc] of [['gate', gateAcc], ['gate-crossex', crossAcc]] as const) {
-      const check = arbiter.checkSymbolConflict('crossex', venue, acc, input.symbol, { action: input.action });
-      if (!check.ok) {
-        throw new ContractError(409, 'l205_conflict', check.reason ?? `CrossEx ${input.symbol} 存在跨策略 L205 冲突`);
+    const syms = input.symbols && input.symbols.length ? input.symbols : [input.symbol];
+    for (const sym of syms) {
+      for (const [venue, acc] of [['gate', gateAcc], ['gate-crossex', crossAcc]] as const) {
+        const check = arbiter.checkSymbolConflict('crossex', venue, acc, sym, { action: input.action });
+        if (!check.ok) {
+          throw new ContractError(409, 'l205_conflict', check.reason ?? `CrossEx ${sym} 存在跨策略 L205 冲突`);
+        }
       }
     }
     if (input.action !== 'open' || input.notionalUsd === null || !Number.isFinite(input.notionalUsd) || input.notionalUsd <= 0) {
       return;
     }
+    const primarySym = syms[0]!;
     const legs = [
-      { venue: 'gate', accountKey: gateAcc, symbol: input.symbol, notionalUsd: input.notionalUsd },
-      { venue: 'gate-crossex', accountKey: crossAcc, symbol: input.symbol, notionalUsd: input.notionalUsd },
+      { venue: 'gate', accountKey: gateAcc, symbol: primarySym, notionalUsd: input.notionalUsd },
+      { venue: 'gate-crossex', accountKey: crossAcc, symbol: primarySym, notionalUsd: input.notionalUsd },
     ];
     if (input.reserve) {
       const r = arbiter.reserveOrderQuota({

@@ -2322,7 +2322,7 @@ test('P0-1 全局急停 CrossEx：扩展 hasInFlight 全覆盖，并抢占中止
     pause: async ms => { nowMs += ms; },
     market: {
       async read(short) { return { gate: quote('GATE'), short: quote(short) }; },
-      async readQuote(venue) { return quote(venue); },
+      async readQuote(venue) { return quote(venue as 'GATE' | 'BINANCE' | 'OKX'); },
     },
     holdLocks: async () => ({ release: () => {} }),
     clientFactory: (_creds, _fetch, guard) => ({
@@ -2348,7 +2348,8 @@ test('P0-1 全局急停 CrossEx：扩展 hasInFlight 全覆盖，并抢占中止
           average: intent.price, status: 'FILLED',
         };
         orders.push(order);
-        positions[intent.venue] = String(Number(positions[intent.venue]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
+        const iv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
+        positions[iv] = String(Number(positions[iv]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
         return order.id;
       },
       async lookup(intent) { return (orders.find(o => o.text === intent.text) ?? null) as never; },

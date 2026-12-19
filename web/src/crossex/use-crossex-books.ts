@@ -22,11 +22,17 @@ export function displayBook(ws: Book | null, rest: Quote | null, now: number, wi
 }
 
 // 独立于状态与预览。SSE 每帧都是完整视图，重连和切腿都从空值开始。
-export function useCrossExBooks(short: ShortVenue, now: number, enabled: boolean) {
+export function useCrossExBooks(
+  short: ShortVenue,
+  now: number,
+  enabled: boolean,
+  pair?: { legASymbol: string; legBSymbol: string },
+) {
+  const pairId = pair ? `${pair.legASymbol}|${pair.legBSymbol}` : `legacy:${short}`;
   const [received, setReceived] = useState<BookFrame | null>(null);
   // 断线只清快照，不能撤回校时或空盘证据，否则较早到达的 REST 会重新生效。
   const clockOffset = useRef(-Infinity);
-  const withdrawn = useRef({ gate: 0, rpi: 0, BINANCE: 0, OKX: 0 });
+  const withdrawn = useRef<Record<string, number>>({ gate: 0, rpi: 0, BINANCE: 0, OKX: 0 });
   const [status, setStatus] = useState('连接中');
   useEffect(() => {
     let source: EventSource | undefined;
@@ -49,22 +55,37 @@ export function useCrossExBooks(short: ShortVenue, now: number, enabled: boolean
       setReceived(null);
       if (!enabled || document.hidden || !navigator.onLine) { setStatus('已暂停'); return; }
       setStatus('连接中');
-      const current = source = new EventSource('/api/crossex/books?short=' + short);
+      const qs = new URLSearchParams({ short });
+      if (pair) {
+        qs.set('legA', pair.legASymbol);
+        qs.set('legB', pair.legBSymbol);
+      }
+      const current = source = new EventSource('/api/crossex/books?' + qs.toString());
       timer = setTimeout(retry, 8000);
       current.onerror = () => { if (source === current) retry(); };
       current.onmessage = event => {
         if (source !== current) return;
         try {
           const frame: BookFrame = JSON.parse(event.data);
-          if (frame.short !== short || !Number.isSafeInteger(frame.now)
+          const matchPair = pair
+            ? frame.legASymbol === pair.legASymbol && frame.legBSymbol === pair.legBSymbol
+            : frame.short === short && !frame.legASymbol;
+          if (!matchPair || !Number.isSafeInteger(frame.now)
             || ![frame.gate, frame.rpi, frame.hedge].every(validBook)) return;
           // 缓冲的旧帧不能把行情时钟拨回。页面时钟也会在推送停滞时继续推进。
           clockOffset.current = Math.max(clockOffset.current, frame.now - Date.now());
           for (const key of ['gate', 'rpi', 'hedge'] as const) {
-            const book = frame[key], venue = key === 'hedge' ? short : key;
+            const book = frame[key];
+            const bucket = pair
+              ? (key === 'gate' ? `A:${pair.legASymbol}` : key === 'rpi' ? `R:${pair.legASymbol}` : `B:${pair.legBSymbol}`)
+              : (key === 'hedge' ? short : key);
             const at = frame.withdrawn?.[key];
-            if (Number.isSafeInteger(at) && at <= frame.now + 1000) withdrawn.current[venue] = Math.max(withdrawn.current[venue], at);
-            if (book && !book.bids.length) withdrawn.current[venue] = Math.max(withdrawn.current[venue], book.at);
+            if (Number.isSafeInteger(at) && at <= frame.now + 1000) {
+              withdrawn.current[bucket] = Math.max(withdrawn.current[bucket] ?? 0, at);
+            }
+            if (book && !book.bids.length) {
+              withdrawn.current[bucket] = Math.max(withdrawn.current[bucket] ?? 0, book.at);
+            }
           }
           clearTimeout(timer);
           timer = setTimeout(retry, 6000);
@@ -84,9 +105,11 @@ export function useCrossExBooks(short: ShortVenue, now: number, enabled: boolean
       window.removeEventListener('offline', connect);
       window.removeEventListener('online', connect);
     };
-  }, [short, enabled]);
+  }, [short, enabled, pairId]);
   const local = Date.now();
   clockOffset.current = Math.max(clockOffset.current, now - local);
-  const frame = enabled && received?.short === short ? received : null;
+  const frame = enabled && received && (pair
+    ? received.legASymbol === pair.legASymbol && received.legBSymbol === pair.legBSymbol
+    : received.short === short && !received.legASymbol) ? received : null;
   return { frame, time: local + clockOffset.current, status, withdrawn: withdrawn.current };
 }

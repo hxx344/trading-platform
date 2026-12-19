@@ -1,12 +1,38 @@
-import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, OrderType, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, OrderType, PairConfig, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
-import { isFokMode, isJobFok, isMakerMode, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
+import { isFokMode, isJobFok, isMakerMode, LEGACY_VENUES, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
+import { pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
+import {
+  accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
+  baseCoinOf, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyKoruPair, isLegacyVenue,
+  legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf,
+  resolvePair, samePair, signedFactor, VENUE_SHORT_NAME,
+} from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type PricingBase } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 
-export const VENUE: Record<Venue, string> = { GATE: 'Gate', BINANCE: 'Binance', OKX: 'OKX' };
-export const STATE_PATH = (short: ShortVenue, history = true) => '/api/crossex/state?short=' + short + (history ? '' : '&history=0');
+export const VENUE: Record<Venue, string> = {
+  GATE: 'Gate',
+  BINANCE: 'Binance',
+  OKX: 'OKX',
+  BYBIT: 'Bybit',
+  HYPERLIQUID: 'Hyperliquid',
+  DERIBIT: 'Deribit',
+  LIGHTER: 'Lighter',
+  ASTER: 'Aster',
+  KRAKEN: 'Kraken',
+};
+export const LEGACY_VENUE_LIST: readonly LegacyVenue[] = LEGACY_VENUES;
+export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig) => {
+  const qs = new URLSearchParams({ short });
+  if (!history) qs.set('history', '0');
+  if (pair && !isLegacyKoruPair(pair)) {
+    const preset = PAIR_PRESETS.find(p => samePair(p, pair));
+    qs.set('pair', preset ? preset.id : JSON.stringify(pair));
+  }
+  return '/api/crossex/state?' + qs.toString();
+};
 
 // Exact matches only. A proxy's response may contain reflected input. Keep only our own hint
 // until submitDomainTrade resolves this specific original as rejected.
@@ -46,6 +72,24 @@ const refusalHints = new Map([
   ['存在残腿，可使用一键平衡、继续等价差补对冲，或到 CrossEx 处理至空仓后交接', '存在残腿，可使用一键平衡或继续等价差补对冲。'],
   ['委托身份、数量或回执与本地记录不符，请人工核对', '委托身份、数量或回执与本地记录不符（存在冲突标记时普通核对不会自动解除，请核实后使用「核实并结清冲突委托」或外部全平交接）。'],
   ['CrossEx 已有委托或成交证据，不能按查无处理，请核对原委托', 'CrossEx 返回了冲突或无法匹配的委托/成交证据，不能自动结清，请到 CrossEx 核对原委托。'],
+  ['调仓预览已失效，请重新预览', '调仓预览已失效，请重新预览。'],
+  ['存在在途任务或未决委托，暂不执行调仓', '存在在途任务或未决委托，暂不执行调仓。'],
+  ['调仓委托结果未确认，请按原编号核对，未重发', '调仓委托结果仍未确认，后台会按原号继续核对，未重复发单。'],
+  ['CrossEx 仍有挂单，请先核对', 'CrossEx 仍有挂单，请先核对。'],
+  ['当前持仓与目标组合不匹配，请先平仓或切换回原组合', '当前持仓与目标组合不匹配，请先平仓或切换回原组合。'],
+  ['未能读取组合两腿实时杠杆，请刷新核对', '未能读取组合两腿实时杠杆，请刷新核对。'],
+  ['尚未核实全部合约已空仓', '尚未核实全部合约已空仓。'],
+  ['存在在途任务或待核委托，暂不能预览调仓', '存在在途任务或待核委托，暂不能预览调仓。'],
+  ['账户或持仓已变更，请重新预览', '账户或持仓已变更，请重新预览。'],
+  ['专用账户须无未平 CrossEx 持仓', '专用账户须无未平 CrossEx 持仓。'],
+  ['杠杆参数、合约或账户身份无效', '杠杆参数、合约或账户身份无效。'],
+  ['标记价缺失或过期，暂不能带仓调整杠杆', '标记价缺失或过期，暂不能带仓调整杠杆。'],
+  ['缺少计价币折 USD 汇率，暂不能带仓调整杠杆', '缺少计价币折 USD 汇率，暂不能带仓调整杠杆。'],
+  ['非 legacy 合约委托不能写入 legacy 归属', '非 legacy 合约委托不能写入 legacy 归属。'],
+  ['非 legacy 合约冲突请使用通用对账核清', '非 legacy 合约冲突请使用通用对账核清。'],
+  ['CrossEx 合约参数无效', 'CrossEx 合约参数无效。'],
+  ['CrossEx 持仓保证金模式无效', 'CrossEx 持仓保证金模式无效。'],
+  ['CrossEx 仅可撤销本任务的挂单', 'CrossEx 仅可撤销本任务的挂单。'],
 ]);
 for (const message of [
   '账户、任务或持仓已变化，请重新确认杠杆', '请先切换到目标合约对应的空腿行情', '账户现场已过期，请重新核对',
@@ -180,10 +224,13 @@ const L205_EXDIV_DB_RE = /^除息套利状态库不可用（fail-closed）：/;
 const L205_OPT_DEGRADED_RE = /^期权对账异常且存在未决永续对冲单（/;
 const L205_SHARED_BINANCE_RE = /^[A-Z0-9_:-]{1,32} 正在「(?:Apyx 脱锚执行|除息套利)」中使用(?:同一 )?Binance 账户(?:对冲或挂单|持仓或待核对异常)（L205 隔离）$/;
 
+const DYNAMIC_LEVERAGE_REJECT_RE = /^([A-Z0-9_]+) 杠杆未调整，(CrossEx (?:发送前检查未通过，请求未发出|拒绝授权，请检查密钥、交易权限与时间|拒绝调整杠杆，请核对风险档位和可用保证金))$/;
 function singlePartRefusalHint(part: string): string | undefined {
   const exact = refusalHints.get(part);
   if (exact) return exact;
-  let m = BALANCE_MIN_OPEN_RE.exec(part);
+  let m = DYNAMIC_LEVERAGE_REJECT_RE.exec(part);
+  if (m) return `${m[1]} 杠杆未调整，${m[2]}。`;
+  m = BALANCE_MIN_OPEN_RE.exec(part);
   if (m) return `补齐股数低于最小委托量 ${m[1]} 股（含最低名义额），请改用只减平仓模式。`;
   m = BALANCE_MIN_CLOSE_RE.exec(part);
   if (m) return `残腿股数低于合约最小委托量 ${m[1]} 股。`;
@@ -237,6 +284,7 @@ export type Draft = Omit<Plan, 'intervalSec' | 'mode'> & {
   amount: string;
   timed: boolean;
   intervalSec: string;
+  pair?: PairConfig;
 };
 
 export const DEFAULT_DRAFT: Draft = {
@@ -244,6 +292,55 @@ export const DEFAULT_DRAFT: Draft = {
   timed: true, slice: '1000', intervalSec: '60', spreadBps: '0', slippageBps: '10',
   capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
 };
+
+export function activePairOfDraft(draft: Pick<Draft, 'pair' | 'short'>): PairConfig {
+  return draft.pair ?? legacyKoruPair(draft.short);
+}
+
+export function availableToCloseForPair(state: Pick<State, 'owned' | 'ownedBySymbol'>, pair: PairConfig): string {
+  if (isLegacyKoruPair(pair)) return availableToClose(state, pair.legB.venue as ShortVenue);
+  const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  const legAQty = new Decimal(ownedMap[pair.legA.symbol] ?? '0');
+  const expectedSign = signedFactor(pair.legA.side);
+  if (legAQty.isZero() || legAQty.times(expectedSign).lte(0)) return '';
+  return legAQty.abs().toFixed();
+}
+
+export function genericOwnershipError(
+  state: State,
+  pair: PairConfig,
+  action: 'open' | 'close',
+  qty: string,
+): string | null {
+  const { account } = state;
+  if (!account) return null;
+  const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  const tracked = new Set<string>([...Object.keys(ownedMap), pair.legA.symbol, pair.legB.symbol]);
+  for (const sym of tracked) {
+    const owned = new Decimal(ownedMap[sym] ?? '0');
+    const actual = new Decimal(accountPosFor(account, sym));
+    if (!actual.eq(owned)) return `实仓与本模块记录不一致（${sym}），请先核对订单与持仓`;
+  }
+  for (const [sym, raw] of Object.entries(ownedMap)) {
+    if (sym === pair.legA.symbol || sym === pair.legB.symbol) continue;
+    if (!new Decimal(raw).isZero()) {
+      return `当前持有其他合约仓位（${sym}），请先切回对应组合或平仓后再开新组合`;
+    }
+  }
+  const legA = new Decimal(ownedMap[pair.legA.symbol] ?? '0');
+  const legB = new Decimal(ownedMap[pair.legB.symbol] ?? '0');
+  if (!legA.isZero() && legA.times(signedFactor(pair.legA.side)).lt(0)) {
+    return `${pair.legA.symbol} 方向与所选组合相反，请核对组合方向`;
+  }
+  if (!legB.isZero() && legB.times(signedFactor(pair.legB.side)).lt(0)) {
+    return `${pair.legB.symbol} 方向与所选组合相反，请核对组合方向`;
+  }
+  if (action === 'close') {
+    const avail = legA.abs();
+    if (avail.isZero() || new Decimal(qty).gt(avail)) return '超出本模块主腿可平股数';
+  }
+  return null;
+}
 
 export function matchedBase(owned: State['owned'], short: ShortVenue): string | null {
   const long = new Decimal(owned.GATE);
@@ -258,9 +355,11 @@ export function availableToClose(state: Pick<State, 'owned'>, short: ShortVenue)
 }
 
 export function ownershipError(state: State, plan: Plan) {
+  const pair = resolvePair(plan);
+  if (!isLegacyKoruPair(pair)) return genericOwnershipError(state, pair, plan.action, plan.qty);
   const { account, owned } = state;
   if (!account) return null;
-  for (const venue of Object.keys(VENUE) as Venue[]) {
+  for (const venue of LEGACY_VENUES) {
     if (!new Decimal(account.positions[venue]).eq(owned[venue])) return '实仓与本模块持仓不符，请先核对';
   }
   const base = matchedBase(owned, plan.short);
@@ -287,10 +386,54 @@ export function leverageBarrier(state: State, now: number) {
   return null;
 }
 
-export function leverageDraft(state: State, venue: Venue, target: string, now: number) {
+export function leverageDraft(state: State, venue: Venue, target: string, now: number, symbol?: string) {
   const { account, market, revision } = state;
   const blocked = state.pendingLeverage ? '请先核实上次杠杆调整' : leverageBarrier(state, now);
   if (!account || blocked) return { error: blocked, detail: '', request: null };
+  const effectiveSymbol = symbol && parseSymbolInfo(symbol) ? symbol : (isLegacyVenue(venue) ? legacyKoruSymbol(venue) : '');
+  const isLegacy = isLegacyVenue(venue) && effectiveSymbol === legacyKoruSymbol(venue);
+  if (!isLegacy) {
+    if (!effectiveSymbol) return { error: '请选择有效合约', detail: '', request: null };
+    const expectedPosition = accountPosFor(account, effectiveSymbol);
+    const expectedLeverage = accountLevFor(account, effectiveSymbol) ?? '';
+    const valid = /^[1-9]\d{0,2}$/.test(target);
+    let maxLev: string | null = null;
+    let additionalIM: string | null = null;
+    let tierErr: string | null = valid ? null : '目标杠杆须为 1 至 999 的整数';
+    const q = market.gate.symbol === effectiveSymbol ? market.gate : market.short.symbol === effectiveSymbol ? market.short : null;
+    const tiers = accountRisksFor(account, effectiveSymbol) ?? q?.rule?.tiers;
+    if (!tierErr && tiers?.length) {
+      const shares = new Decimal(expectedPosition).abs();
+      let notUsd = new Decimal(0);
+      if (!shares.isZero() && q?.mark) {
+        const fx = fxRateForCoin(quoteCoinOf(effectiveSymbol), account.assetPrices);
+        if (fx) notUsd = shares.times(q.mark).times(fx);
+      }
+      const picked = pickTierForNotional(tiers, notUsd);
+      const posMax = !shares.isZero() ? accountMaxLevFor(account, effectiveSymbol) : undefined;
+      if (picked) {
+        const cap = posMax ? Decimal.min(picked.maxLeverage, posMax) : new Decimal(picked.maxLeverage);
+        maxLev = cap.toFixed();
+        if (new Decimal(target).gt(cap)) tierErr = `目标杠杆超过当前档位上限 ${maxLev}×`;
+        if (!shares.isZero() && expectedLeverage && new Decimal(target).lt(expectedLeverage)) {
+          additionalIM = notUsd.times(new Decimal(1).div(target).minus(new Decimal(1).div(expectedLeverage))).toFixed();
+        }
+      }
+    }
+    const error = tierErr ?? (expectedLeverage === target ? '目标倍数与当前杠杆相同' : null);
+    const detail = [
+      maxLev ? `当前档位上限 ${maxLev}×` : (new Decimal(expectedPosition).isZero() ? '空仓，提交时核对首档上限' : ''),
+      additionalIM && new Decimal(additionalIM).gt(0)
+        ? '预计新增初始保证金 ' + new Decimal(additionalIM).toDecimalPlaces(4, Decimal.ROUND_CEIL).toFixed() + ' USD'
+        : '',
+    ].filter(Boolean).join(' · ');
+    const request = error ? null : {
+      venue, symbol: effectiveSymbol, leverage: target, uid: account.uid,
+      expectedLeverage, expectedPosition, revision,
+      ...(account.positionVersion && { positionVersion: account.positionVersion }),
+    };
+    return { error, detail, request };
+  }
   const expectedPosition = account.positions[venue], expectedLeverage = account.leverage[venue];
   // A flat, unselected short has no quote on this page. Keep its original server-side tier check.
   const offscreen = venue !== 'GATE' && venue !== market.short.venue && new Decimal(expectedPosition).isZero();
@@ -310,9 +453,9 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
 
 export function canSettleLeverage(state: State, now: number) {
   const { pendingLeverage, account } = state;
-  return !!pendingLeverage && !!account && !leverageBarrier(state, now) &&
-    account.at >= pendingLeverage.requestedAt + 120000 &&
-    !!account.leverage[pendingLeverage.venue];
+  if (!pendingLeverage || !account || leverageBarrier(state, now) || account.at < pendingLeverage.requestedAt + 120000) return false;
+  const sym = pendingLeverage.symbol ?? (isLegacyVenue(pendingLeverage.venue) ? legacyKoruSymbol(pendingLeverage.venue) : '');
+  return Boolean(sym && accountLevFor(account, sym));
 }
 
 export function canArchiveMissing(state: State, now: number) {
@@ -325,7 +468,7 @@ export function canArchiveMissing(state: State, now: number) {
     now >= absentAfter && now < absentAfter - 120000 + 86400000 &&
     !!account && !state.accountError && Number.isSafeInteger(account.at) &&
     account.at >= absentAfter && now >= account.at && now < account.at + 6000 && account.openOrders.length === 0 &&
-    (Object.keys(VENUE) as Venue[]).every(v => new Decimal(account.positions[v]).isZero());
+    LEGACY_VENUES.every(v => new Decimal(account.positions[v]).isZero());
 }
 
 export type ConflictSlot = 'pending' | 'ioc';
@@ -398,7 +541,7 @@ export function canHandoffConflict(state: State, now: number): boolean {
   if (!Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000) return false;
   if (account.at < conflictHandoffAfter) return false;
   if (account.openOrders.length > 0) return false;
-  return (Object.keys(VENUE) as Venue[]).every(v => new Decimal(account.positions[v]).isZero());
+  return LEGACY_VENUES.every(v => new Decimal(account.positions[v]).isZero());
 }
 
 export type ResidualSummary =
@@ -409,12 +552,12 @@ export type ResidualSummary =
     pairedQty: string;
     residualQty: string;
     residualSide: 'long' | 'short';
-    excessVenue: Venue;
-    missingVenue: Venue;
+    excessVenue: LegacyVenue;
+    missingVenue: LegacyVenue;
     shortVenue: ShortVenue;
   };
 
-export function residualSummary(positions: Record<Venue, string>, fallbackShort?: ShortVenue): ResidualSummary {
+export function residualSummary(positions: Record<LegacyVenue, string>, fallbackShort?: ShortVenue): ResidualSummary {
   const gate = new Decimal(positions.GATE);
   const bn = new Decimal(positions.BINANCE);
   const okx = new Decimal(positions.OKX);
@@ -475,7 +618,7 @@ export function resumeHedgeScope(state: State, now: number) {
       !account?.uid || state.accountError || !Number.isSafeInteger(state.revision) || state.revision < 0 ||
       !Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000 ||
       account.openOrders.length) return null;
-  for (const v of Object.keys(VENUE) as Venue[]) {
+  for (const v of LEGACY_VENUES) {
     if (!new Decimal(account.positions[v]).eq(state.owned[v])) return null;
   }
   const res = residualSummary(state.owned, job.plan.short);
@@ -501,7 +644,7 @@ export function balanceBarrier(state: State, now: number, strategy: BalanceStrat
   if (!job) return '未找到对应任务记录，请刷新核对';
   if (job.status === 'running') return '请先暂停或停止当前任务后再一键平衡';
   if (job.pending || job.ioc) return '存在未决委托，请先核对订单与持仓';
-  for (const v of Object.keys(VENUE) as Venue[]) {
+  for (const v of LEGACY_VENUES) {
     if (!new Decimal(account.positions[v]).eq(state.owned[v])) return '实仓与本模块持仓不符，请先核对';
   }
   if (strategy === 'hedge' && state.pendingLeverage) return '杠杆变更结果待核对，暂不能补齐缺失腿';
@@ -759,11 +902,12 @@ export interface FundingSummary {
 
 export function summarizeLegFunding(
   legs: readonly LegFundingInfo[],
-  positions: Record<Venue, string>,
+  positions: Record<LegacyVenue, string>,
   hasMismatch: boolean,
 ): { summary: FundingSummary; note: string } {
   const activeLegs = legs.filter(leg => {
     try {
+      if (!isLegacyVenue(leg.venue)) return false;
       const q = new Decimal(positions[leg.venue]);
       return q.isFinite() && !q.isZero();
     } catch { return false; }
@@ -812,7 +956,7 @@ export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
   const shortHint = job?.plan.short ?? fallbackShort;
   const residual = residualSummary(owned, shortHint);
   const accountResidual = account ? residualSummary(account.positions, shortHint) : null;
-  const venuesList: Venue[] = ['GATE', 'BINANCE', 'OKX'];
+  const venuesList: LegacyVenue[] = ['GATE', 'BINANCE', 'OKX'];
   const hasMismatch = Boolean(account && venuesList.some(v => !new Decimal(account.positions[v]).eq(owned[v])));
   let pnlSum = new Decimal(0), pnlCount = 0, activeCount = 0;
   let notionalSum = new Decimal(0), notionalCount = 0;
@@ -925,22 +1069,60 @@ function field(text: string, title: string, low: number, high?: number, integer 
 
 export function toPlan(draft: Draft, market: State['market'], account: Account | null): Plan {
   const { action, short } = draft;
-  if (market.short.venue !== short || market.gate.venue !== 'GATE') throw new Error('等待当前组合的盘口');
+  const pair = activePairOfDraft(draft);
+  const isLegacy = isLegacyKoruPair(pair);
+  if (isLegacy) {
+    if (market.short.venue !== short || market.gate.venue !== 'GATE') throw new Error('等待当前组合的盘口');
+    const amountMode = action === 'open' && draft.unit === 'amount';
+    const qty = amountMode
+      ? qtyForAmount(market, field(draft.amount, '每腿参考金额', 0))
+      : field(draft.qty, '每腿股数', 0);
+    if (!qty || !new Decimal(qty).gt(0)) throw new Error(amountMode ? '无法折算股数，请核对标记价、步长和金额' : '每腿股数必须大于 0');
+    const slice = draft.timed ? field(draft.slice, '每批上限', 0) : qty;
+    if (!new Decimal(slice).gt(0)) throw new Error('每批股数必须大于 0');
+    const intervalSec = draft.timed ? Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)) : 1;
+    return {
+      action, short, ...confirmMode(draft), qty, slice: Decimal.min(slice, qty).toFixed(), intervalSec,
+      spreadBps: field(draft.spreadBps, '最低价差', -10000, 10000),
+      slippageBps: field(draft.slippageBps, usesMarketHedge(draft) ? '挂单前对冲滑点上限' : isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
+      capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
+      gateLeverage: account?.leverage.GATE ?? field(draft.gateLeverage, 'Gate 模拟杠杆', 1, undefined, true),
+      shortLeverage: account?.leverage[short] ?? field(draft.shortLeverage, '空腿模拟杠杆', 1, undefined, true),
+      feeBps: field(draft.feeBps, '手续费率', 0, 10000),
+      dividend: field(draft.dividend, '每股股息差', 0),
+    };
+  }
+  if ((market.gate.symbol && market.gate.symbol !== pair.legA.symbol) ||
+      (market.short.symbol && market.short.symbol !== pair.legB.symbol)) {
+    throw new Error('等待所选组合的最新盘口');
+  }
   const amountMode = action === 'open' && draft.unit === 'amount';
   const qty = amountMode
-    ? qtyForAmount(market, field(draft.amount, '每腿参考金额', 0))
-    : field(draft.qty, '每腿股数', 0);
-  if (!qty || !new Decimal(qty).gt(0)) throw new Error(amountMode ? '无法折算股数，请核对标记价、步长和金额' : '每腿股数必须大于 0');
+    ? qtyForPairAmount(market, pair, field(draft.amount, '主腿参考金额', 0), account?.assetPrices)
+    : field(draft.qty, '主腿股数', 0);
+  if (!qty || !new Decimal(qty).gt(0)) {
+    throw new Error(amountMode ? '无法折算股数，请核对标记价、步长与计价币汇率' : '主腿股数必须大于 0');
+  }
   const slice = draft.timed ? field(draft.slice, '每批上限', 0) : qty;
   if (!new Decimal(slice).gt(0)) throw new Error('每批股数必须大于 0');
   const intervalSec = draft.timed ? Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)) : 1;
+  const levA = (account ? accountLevFor(account, pair.legA.symbol) : undefined) ?? field(draft.gateLeverage, '主腿杠杆', 1, undefined, true);
+  const levB = (account ? accountLevFor(account, pair.legB.symbol) : undefined) ?? field(draft.shortLeverage, '对冲腿杠杆', 1, undefined, true);
   return {
-    action, short, ...confirmMode(draft), qty, slice: Decimal.min(slice, qty).toFixed(), intervalSec,
-    spreadBps: field(draft.spreadBps, '最低价差', -10000, 10000),
-    slippageBps: field(draft.slippageBps, usesMarketHedge(draft) ? '挂单前对冲滑点上限' : isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
+    action,
+    short: pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
+    pair,
+    ...confirmMode(draft),
+    qty,
+    slice: Decimal.min(slice, qty).toFixed(),
+    intervalSec,
+    spreadBps: pair.ratioMode === 'notional' ? '0' : field(draft.spreadBps, '最低价差', -10000, 10000),
+    slippageBps: field(draft.slippageBps, '单腿滑点上限', 0, 500),
     capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
-    gateLeverage: account?.leverage.GATE ?? field(draft.gateLeverage, 'Gate 模拟杠杆', 1, undefined, true),
-    shortLeverage: account?.leverage[short] ?? field(draft.shortLeverage, '空腿模拟杠杆', 1, undefined, true),
+    gateLeverage: levA,
+    shortLeverage: levB,
+    legALeverage: levA,
+    legBLeverage: levB,
     feeBps: field(draft.feeBps, '手续费率', 0, 10000),
     dividend: field(draft.dividend, '每股股息差', 0),
   };
@@ -1129,6 +1311,19 @@ export function historyModeLabel(pair: {
 export function summary(plan: Plan) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
+  if (plan.pair && !isLegacyKoruPair(plan.pair)) {
+    const p = plan.pair;
+    const baseA = baseCoinOf(p.legA.symbol) ?? p.legA.symbol;
+    return [
+      `${opening ? '开仓' : '只减平仓'} · ${formatPairLabel(p)}`,
+      maker
+        ? `${VENUE_SHORT_NAME[p.legA.venue]} ${maker} 挂单，${VENUE_SHORT_NAME[p.legB.venue]} 按实际成交 IOC 对冲`
+        : '双腿限价 FOK',
+      `主腿 ${plan.qty} 股 ${baseA}，${new Decimal(plan.qty).gt(plan.slice)
+        ? `每批最多 ${plan.slice} 股，间隔 ${plan.intervalSec} 秒` : '单次委托'}`,
+      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按等股 1:${p.ratio}`}，滑点上限 ${plan.slippageBps} bp`,
+    ].join('\n');
+  }
   const marketHedge = usesMarketHedge(plan);
   return [
     opening ? '开仓 · 买入 Gate，卖出 ' + VENUE[plan.short] : '只减平仓 · 卖出 Gate，买入 ' + VENUE[plan.short],
@@ -1145,6 +1340,12 @@ export function summary(plan: Plan) {
 
 export function previewLimits({ plan, pricing }: Preview) {
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
+  if (plan.pair && !isLegacyKoruPair(plan.pair)) {
+    const p = plan.pair;
+    const qa = quoteCoinOf(p.legA.symbol) ?? 'USD';
+    const qb = quoteCoinOf(p.legB.symbol) ?? 'USD';
+    return `预览首批主腿 ${pricing.next} 股，${formatLegShort(p.legA)} ${maker ? maker + ' 挂单价 ' : '限价 '}${pricing.gateLimit ?? '—'} ${qa}，${formatLegShort(p.legB)} ${maker ? 'IOC 保护价 ' : '限价 '}${pricing.shortLimit ?? '—'} ${qb}。`;
+  }
   if (maker && usesMarketHedge(plan)) {
     return '预览首批 ' + pricing.next + ' 股，Gate ' + maker + ' 挂单价 ' + pricing.gateLimit +
       ' USDT，' + VENUE[plan.short] + ' 市价立即对冲（当前吃单末档 ' + (pricing.shortEstimate ?? '—') + ' USDT，无保护限价）。';

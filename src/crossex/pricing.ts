@@ -1,7 +1,8 @@
 // 仅做十进制计算，页面和执行进程共用。委托保护与数量判断都不依赖格式化后的展示值。
 import Decimal from '../vendor/decimal.mjs';
 import type { Book, Market, Quote, Rule, Tier } from './market.ts';
-import { isFokMode, isMakerMode, usesMarketHedge, type Account, type BalanceStrategy, type Plan, type Venue } from './types.ts';
+import { isLegacyVenue } from './pair.ts';
+import { isFokMode, isMakerMode, usesMarketHedge, type Account, type BalanceStrategy, type LegacyVenue, type Plan, type Venue } from './types.ts';
 
 export interface Trade {
   gateVwap: string; shortVwap: string; spreadBps: string; gross: string; fee: string;
@@ -295,6 +296,7 @@ export function leverageCheck(market: Market | Quote, account: Account, venue: V
   error: string | null; maxLeverage: string | null; additionalIM: string | null;
 } {
   const deny = (error: string, maxLeverage: string | null = null) => ({ error, maxLeverage, additionalIM: null });
+  if (!isLegacyVenue(venue)) return deny('请使用通用杠杆校验');
   const quote = 'short' in market ? (venue === 'GATE' ? market.gate : market.short) : market;
   if (quote.venue !== venue) return deny('请先切换到目标合约对应的空腿行情');
   if (account.at > now || stale(account.at, now, 6000)) return deny('账户现场已过期，请重新核对');
@@ -355,25 +357,30 @@ function requiredForMarketShort(q: Quote, refPrice: Decimal, shares: Decimal, he
 function margin(q: Quote, limit: string | null, plan: Plan, account: Account | null,
   remaining: Decimal, errors: string[], prior = new D(0), marketRef?: string | null): Margin | null {
   if (!q.rule || !q.mark) return null;
+  if (!isLegacyVenue(q.venue)) {
+    if (plan.action === 'open') errors.push(q.venue + ' 须使用通用双腿定价');
+    return null;
+  }
+  const venue: LegacyVenue = q.venue;
   const opening = plan.action === 'open';
   const orderShares = new D(plan.qty);
   const totalShares = opening ? prior.plus(orderShares) : orderShares;
   const value = totalShares.times(q.mark);
-  const tiers = account?.risks[q.venue] ?? q.rule.tiers;
+  const tiers = account?.risks[venue] ?? q.rule.tiers;
   const index = tierAt(tiers, value);
   if (index === -1) {
-    if (opening) errors.push(q.venue + ' 总仓位超出风险档位');
+    if (opening) errors.push(venue + ' 总仓位超出风险档位');
     return null;
   }
   const tier = tiers[index];
-  const leverage = account ? account.leverage[q.venue] : q.venue === 'GATE' ? plan.gateLeverage : plan.shortLeverage;
+  const leverage = account ? account.leverage[venue] : venue === 'GATE' ? plan.gateLeverage : plan.shortLeverage;
   const multiple = new D(leverage);
   if (!multiple.isInteger() || multiple.lt(1)) {
-    if (opening) errors.push(q.venue + ' 杠杆无效');
+    if (opening) errors.push(venue + ' 杠杆无效');
     return null;
   }
-  const hasPosition = !!account && !new D(account.positions[q.venue]).isZero();
-  const positionMax = hasPosition ? account.positionMaxLeverage?.[q.venue] : undefined;
+  const hasPosition = !!account && !new D(account.positions[venue]).isZero();
+  const positionMax = hasPosition ? account.positionMaxLeverage?.[venue] : undefined;
   if (opening && positionMax === null) errors.push(q.venue + ' 持仓杠杆上限无效，请刷新后核对');
   const maxLeverage = positionMax ? D.min(tier.leverage, positionMax).toFixed() : tier.leverage;
   const marketShort = q.venue === plan.short && usesMarketHedge(plan);
@@ -413,7 +420,7 @@ function checkMargin(result: Pricing, market: Market, plan: Plan, account: Accou
     market.gate, new D(result.gateLimit!), remaining, held, new D(gate.leverage),
     account?.risks.GATE ?? market.gate.rule!.tiers, plan.feeBps,
   );
-  const shortTiers = account?.risks[market.short.venue] ?? market.short.rule!.tiers;
+  const shortTiers = (isLegacyVenue(market.short.venue) ? account?.risks[market.short.venue] : undefined) ?? market.short.rule!.tiers;
   const shortNeed = usesMarketHedge(plan)
     ? requiredForMarketShort(
       market.short, new D(result.shortEstimate!), remaining, held, new D(short.leverage),
@@ -891,7 +898,7 @@ export function reserveChange(m: Market, base: Account, priorGate: string, lowSh
     [m.gate, priorGate, new D(base.positions.GATE)], [m.short, lowShort, new D(heldShort).neg()],
   ] as const) {
     if (shares.isZero()) continue;
-    if (!q.mark || !q.rule || shares.lt(0)) return null;
+    if (!q.mark || !q.rule || shares.lt(0) || !isLegacyVenue(q.venue)) return null;
     const from = shares.times(prior), to = shares.times(q.mark);
     if (from.eq(to)) continue;
     const tiers = base.risks[q.venue] ?? q.rule.tiers;
@@ -1173,23 +1180,28 @@ export function priceBalance(
     return empty();
   }
   let requiredMargin: string | null = '0';
+  if (!isLegacyVenue(q.venue)) {
+    errors.push(q.venue + ' 请使用通用调仓而非 legacy 一键平衡');
+    return empty();
+  }
+  const venue: LegacyVenue = q.venue;
   if (opts.reduceOnly) {
-    const held = q.venue === 'GATE' ? new D(account.positions.GATE) : new D(account.positions[q.venue]).neg();
+    const held = venue === 'GATE' ? new D(account.positions.GATE) : new D(account.positions[venue]).neg();
     if (held.lt(qty)) errors.push('实际可平仓位不足');
   } else {
     if (account.openBlocked) errors.push(account.openBlocked);
-    const held = q.venue === 'GATE' ? new D(account.positions.GATE) : new D(account.positions[q.venue]).neg();
-    const multiple = new D(account.leverage[q.venue]);
-    const tiers = account.risks[q.venue] ?? q.rule.tiers;
-    const positionMax = !held.isZero() ? account.positionMaxLeverage?.[q.venue] : undefined;
+    const held = venue === 'GATE' ? new D(account.positions.GATE) : new D(account.positions[venue]).neg();
+    const multiple = new D(account.leverage[venue]);
+    const tiers = account.risks[venue] ?? q.rule.tiers;
+    const positionMax = !held.isZero() ? account.positionMaxLeverage?.[venue] : undefined;
     const worstNotional = qty.times(D.max(q.mark, buying ? q.ask : q.bid, slipLimit));
-    if (q.capacity !== null && worstNotional.gt(q.capacity)) errors.push(q.venue + ' 剩余开仓容量不足');
+    if (q.capacity !== null && worstNotional.gt(q.capacity)) errors.push(venue + ' 剩余开仓容量不足');
     const first = tierAt(tiers, held.plus(qty).times(q.mark));
     const last = tierAt(tiers, held.times(q.mark).plus(worstNotional));
     if (held.lt(0) || first < 0 || last < 0 || positionMax === null
       || (positionMax && multiple.gt(positionMax))
       || tiers.slice(first, last + 1).some(t => multiple.gt(t.leverage))) {
-      errors.push(q.venue + ' 杠杆或委托名义额超出风险档位上限');
+      errors.push(venue + ' 杠杆或委托名义额超出风险档位上限');
     }
     const required = requiredForLeg(q, slipLimit, qty, held, multiple, tiers, opts.feeBps);
     if (!required) {

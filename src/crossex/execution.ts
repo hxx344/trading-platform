@@ -3,15 +3,18 @@ import { ContractError } from '../contracts.ts';
 import { isFatalOrderRejection, OrderEvidence, OrderRejected } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
+import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
+import { accountLevFor, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair } from './pair.ts';
 import { planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
+import { resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import type { MakerLink } from './maker-state.ts';
 import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesMarketHedge } from './types.ts';
-import type { Account, BalancePreview, CrossExClient, Intent, Job, Order, PendingHedge, Venue } from './types.ts';
+import type { Account, BalancePreview, CrossExClient, Intent, Job, LegacyVenue, Order, PendingHedge, Venue } from './types.ts';
 
-const samePositions = (a: Record<Venue, string>, b: Record<Venue, string>) =>
+const samePositions = (a: Record<LegacyVenue, string>, b: Record<LegacyVenue, string>) =>
   venues.every(v => new D(a[v]).eq(b[v]));
 
 const HEDGE_POLL_MS = 2000;
@@ -50,7 +53,7 @@ export function markRestart(book: Book, now: number) {
   }
 }
 
-export function postMatchedStatus(job: Job, owned: Record<Venue, string>): 'completed' | 'paused' | 'stopped' {
+export function postMatchedStatus(job: Job, owned: Record<LegacyVenue, string>): 'completed' | 'paused' | 'stopped' {
   if (new D(job.done).eq(job.plan.qty)) return 'completed';
   if (job.stopRequested || job.status === 'stopped') return 'stopped';
   if (job.plan.action === 'open') {
@@ -97,9 +100,11 @@ export function inferPendingHedge(state: Ledger, now: number): PendingHedge | nu
 }
 
 function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
+  if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 legacy 归属');
   const job = s.job!;
   const filled = new D(order.filled);
   s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? filled : filled.neg()).toFixed();
+  if (s.ownedBySymbol) s.ownedBySymbol[legacyKoruSymbol(order.venue)] = s.owned[order.venue];
   job.pending = null;
   Object.assign(s, emptyEvidence());
   s.pendingAt = null;
@@ -239,8 +244,22 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
 
 export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => void> {
   const { book, now } = runtime;
+  if (book.state.rebalance?.pending) {
+    const msg = await resolvePendingRebalance(runtime);
+    return (s: Ledger) => {
+      s.notice = msg;
+      if (!s.job) s.inBatch = false;
+    };
+  }
   const client = runtime.client();
   const job = book.state.job!;
+  if (!isLegacyKoruPair(resolvePair(job.plan))) {
+    const msg = await reconcileGenericPending(runtime);
+    return (s: Ledger) => {
+      s.inBatch = false;
+      s.notice = msg;
+    };
+  }
   let settled: SettledOrder[] = [];
   if (isMakerMode(job.plan.mode) && (job.ioc || isMakerTif(job.pending?.tif))) {
     settled = await recoverMaker(runtime);
@@ -327,7 +346,7 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
   if (input.positionVersion !== undefined && typeof input.positionVersion !== 'string') {
     throw conflict('持仓身份格式无效，请刷新后重新确认');
   }
-  const expected: Record<Venue, string> = {
+  const expected: Record<LegacyVenue, string> = {
     GATE: parseExpectedPosition(input.expectedGate),
     BINANCE: parseExpectedPosition(input.expectedBinance),
     OKX: parseExpectedPosition(input.expectedOkx),
@@ -354,10 +373,11 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
   if (delta.lt(0) || (slot === 'ioc' && delta.gt(makerGap(book.state)))) {
     throw conflict('成交回退或对冲量超出未配对数量');
   }
-  const projected: Record<Venue, string> = { ...book.state.owned };
+  if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约冲突请使用通用对账核清');
+  const projected: Record<LegacyVenue, string> = { ...book.state.owned };
   projected[order.venue] = new D(projected[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
   const otherIoc = slot === 'pending' ? book.state.job?.ioc ?? null : null;
-  const positionsExplainable = (actual: Record<Venue, string>) => {
+  const positionsExplainable = (actual: Record<LegacyVenue, string>) => {
     if (!otherIoc) return samePositions(actual, projected);
     return venues.every(v => {
       if (v !== otherIoc.venue) return new D(actual[v]).eq(projected[v]);
@@ -548,8 +568,10 @@ export async function verifyLeverage({ book, now, client, pause }: Runtime, inpu
   const verify = async () => {
     const account = await client().account();
     requireLeverageReady(book.state, account, now());
+    const levSymbol = leverage.symbol ?? (isLegacyVenue(venue) ? legacyKoruSymbol(venue) : '');
+    const actualLev = levSymbol ? accountLevFor(account, levSymbol) : undefined;
     if (book.revision !== revision || book.state.leverage?.requestId !== requestId || input.positionVersion !== account.positionVersion ||
-        account.at < requestedAt + SETTLEMENT_DELAY || !new D(account.leverage[venue]).eq(observed)) {
+        account.at < requestedAt + SETTLEMENT_DELAY || !actualLev || !new D(actualLev).eq(observed)) {
       throw conflict('实际杠杆已变化，请重新核对');
     }
     return account.at;
@@ -564,13 +586,16 @@ export async function verifyLeverage({ book, now, client, pause }: Runtime, inpu
 // Delayed position snapshots can be empty immediately after a fill. A regular reconciliation
 // never erases ownership. Only an explicit handoff with two independent, flat reads may do so.
 export async function verifyHandoff({ book, now, client, pause }: Runtime) {
-  const { job, owned, binding } = book.state;
-  if (!job || job.pending || job.ioc || job.status === 'running' || isFlat(owned)) throw conflict('请先停止计划并查清全部在途委托');
+  const { job, owned, ownedBySymbol, binding } = book.state;
+  if (!job || job.pending || job.ioc || book.state.rebalance?.pending || job.status === 'running' || isFlat(owned, ownedBySymbol)) throw conflict('请先停止计划并查清全部在途委托');
   const api = client();
   const flatRead = async () => {
     const snapshot = await api.account();
     requireCurrent(snapshot, now());
-    if (snapshot.uid !== binding?.uid || !isFlat(snapshot.positions)) throw conflict('尚未核实三个合约全部平仓');
+    const hasExtra = Object.keys(snapshot.positionsBySymbol ?? {}).some(sym => !['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT'].includes(sym));
+    if (snapshot.uid !== binding?.uid || !isFlat(snapshot.positions, snapshot.positionsBySymbol)) {
+      throw conflict(hasExtra ? '尚未核实全部合约已空仓' : '尚未核实三个合约全部平仓');
+    }
     return snapshot.at;
   };
   if (now() - job.updatedAt < 10_000) throw conflict('成交或任务刚有变化，请等待至少 10 秒再交接');
@@ -581,6 +606,7 @@ export async function verifyHandoff({ book, now, client, pause }: Runtime) {
   return (s: Ledger) => {
     s.inBatch = false;
     s.owned = flat();
+    s.ownedBySymbol = {};
     if (s.job) s.job.pendingHedge = null;
     transition(s, 'stopped', '已人工确认外部全平，空仓复核时间 ' + first + ' / ' + second, now());
   };
@@ -588,7 +614,7 @@ export async function verifyHandoff({ book, now, client, pause }: Runtime) {
 
 async function waitOwned(
   runtime: Runtime,
-  before: Record<Venue, string>,
+  before: Record<LegacyVenue, string>,
   initialAccount: Account,
   delays: readonly number[],
   deadline: number,
@@ -622,7 +648,7 @@ export interface HedgeTickOutcome {
 
 export async function executeHedgeTick(
   runtime: Runtime,
-  opts: { immediate?: boolean; beforeGate?: Record<Venue, string>; startedAt?: number } = {},
+  opts: { immediate?: boolean; beforeGate?: Record<LegacyVenue, string>; startedAt?: number } = {},
 ): Promise<HedgeTickOutcome> {
   const { book, market, client, now } = runtime;
   const job = book.state.job;
@@ -842,7 +868,7 @@ export async function executeAcceptedBalance(
   runtime: Runtime,
   preview: BalancePreview,
   intent: Intent,
-  beforeBalance: Record<Venue, string>,
+  beforeBalance: Record<LegacyVenue, string>,
   guardDispatch: () => void,
   onRejected?: (message: string) => void,
 ): Promise<{ status: 'rejected'; message: string } | { status: 'pending'; message: string } | { status: 'done'; matched: boolean; message: string }> {
@@ -925,6 +951,9 @@ export async function executeAcceptedBalance(
 export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> {
   const { book, market, client, now } = runtime;
   const job = book.state.job!;
+  if (!isLegacyKoruPair(resolvePair(job.plan))) {
+    return await executePairBatch(runtime);
+  }
   const { plan } = job, closing = plan.action === 'close';
   const sameJob = () => book.state.job?.id === job.id && book.state.job.status === 'running';
   const requireWindow = () => {

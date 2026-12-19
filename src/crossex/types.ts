@@ -4,8 +4,155 @@ import type { PrivatePush, PrivateSocket } from './private-stream.ts';
 import type { ExecutionPrices } from './maker-market.ts';
 import type { HistorySummary, LegExecution, PairedExecution } from './history.ts';
 
-export type Venue = 'GATE' | 'BINANCE' | 'OKX';
-export type ShortVenue = Exclude<Venue, 'GATE'>;
+export const ALL_VENUES = [
+  'GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID', 'DERIBIT', 'LIGHTER', 'ASTER', 'KRAKEN',
+] as const;
+export const LEGACY_VENUES = ['GATE', 'BINANCE', 'OKX'] as const;
+export type Venue = typeof ALL_VENUES[number];
+export type LegacyVenue = typeof LEGACY_VENUES[number];
+export type ShortVenue = 'BINANCE' | 'OKX';
+export type LegSide = 'LONG' | 'SHORT';
+export interface LegSpec {
+  venue: Venue;
+  symbol: string;
+  side: LegSide;
+}
+export interface PairConfig {
+  id: string;
+  label?: string;
+  legA: LegSpec;
+  legB: LegSpec;
+  ratioMode: 'qty' | 'notional';
+  ratio: string;
+}
+export interface CatalogItem {
+  symbol: string;
+  venue: Venue;
+  base: string;
+  quote: string;
+  step: string;
+  tick: string;
+  min: string;
+  minNotional: string | null;
+  maxLimit: string;
+  maxMarket: string;
+  defaultLeverage: string;
+  supportRpi: boolean;
+  supportCross: boolean;
+}
+export interface CatalogResponse {
+  updatedAt: number;
+  stale: boolean;
+  error: string | null;
+  totalCrossPerps: number;
+  totalMatches: number;
+  items: CatalogItem[];
+}
+export interface RebalanceConfig {
+  enabled: boolean;
+  mode: 'close' | 'interval';
+  windowStartBeforeCloseMin: number;
+  windowEndBeforeCloseMin: number;
+  intervalMin: number;
+  minDriftPct: number;
+  minDeltaUsd: number;
+  forceDeltaUsd: number;
+  slippageBps: number;
+  tierGuard: 'cap' | 'trim_anchor';
+}
+export interface RebalancePending {
+  intent: Intent;
+  pair: PairConfig;
+  targetLeg: 'legA' | 'legB';
+  reason: string;
+  sentAt: number;
+  orderId: string | null;
+  filled: string;
+  updatedAt: number;
+  positive: boolean;
+  conflict: boolean;
+  reads: number;
+  baseOwned: string;
+  action: 'add' | 'reduce' | 'trim_anchor';
+  nyDate?: string;
+  auto?: boolean;
+}
+export interface RebalanceResult {
+  at: number;
+  status: 'aligned' | 'skipped' | 'capped' | 'partial' | 'failed' | 'unknown';
+  message: string;
+  orderId?: string | null;
+  symbol?: string;
+  side?: 'BUY' | 'SELL';
+  filledQty?: string;
+  notionalUsd?: string;
+  auto?: boolean;
+}
+export interface RebalanceState {
+  config: RebalanceConfig;
+  lastAutoNyDate: string | null;
+  lastAutoAt: number | null;
+  lastResult: RebalanceResult | null;
+  pending: RebalancePending | null;
+  cooldownUntil: number | null;
+  consecutiveZeroFills: number;
+}
+export interface RebalanceMetrics {
+  ready: boolean;
+  blockedReason: string | null;
+  pair: PairConfig;
+  legAQty: string;
+  legBQty: string;
+  legANotionalUsd: string | null;
+  legBNotionalUsd: string | null;
+  targetBNotionalUsd: string | null;
+  currentRatio: string | null;
+  deltaBUsd: string | null;
+  driftPct: string | null;
+  needsRebalance: boolean;
+  action: 'none' | 'add' | 'reduce' | 'trim_anchor';
+  targetLeg: 'legA' | 'legB' | null;
+  targetSymbol: string | null;
+  orderSide: 'BUY' | 'SELL' | null;
+  reduceOnly: boolean;
+  orderQty: string | null;
+  estimatedNotionalUsd: string | null;
+  limitPrice: string | null;
+  tierCapUsd: string | null;
+  tierHeadroomUsd: string | null;
+  cappedByRisk: boolean;
+  cappedReason: string | null;
+  nyDate: string;
+  isTradingDay: boolean;
+  isEarlyClose: boolean;
+  nextCloseUtcMs: number;
+  inCloseWindow: boolean;
+}
+export interface RebalanceStatusView {
+  config: RebalanceConfig;
+  lastAutoNyDate: string | null;
+  lastAutoAt: number | null;
+  lastResult: RebalanceResult | null;
+  pending: {
+    symbol: string;
+    side: 'BUY' | 'SELL';
+    qty: string;
+    filled: string;
+    orderId: string | null;
+    clientOrderId: string;
+    reduceOnly: boolean;
+    conflict: boolean;
+    sentAt: number;
+    action: 'add' | 'reduce' | 'trim_anchor';
+  } | null;
+  metrics: RebalanceMetrics | null;
+}
+export interface RebalancePreview {
+  previewId: string;
+  expiresAt: number;
+  revision: number;
+  metrics: RebalanceMetrics;
+}
 export type OrderType = 'LIMIT' | 'MARKET';
 export const MAKER_TTL_MS = 45_000, MAKER_DUST_MS = 2000;
 export const MAKER_CHASE_COOLDOWN_MS = 300, MAKER_CHASE_DEBOUNCE_MS = 150;
@@ -16,8 +163,8 @@ export const MAKER_WAIT_MARKET_MS = 15_000;
 export const MAKER_MAX_ORDERS_PER_BATCH = 40, MAKER_BATCH_MAX_MS = 180_000;
 export const MAKER_MAX_ENTRY_BOUNCES = 3, MAKER_POST_ONLY_BOUNCE_WINDOW_MS = 2000;
 export const MAKER_MODES = {
-  maker: { tif: 'POC', prefix: 'koru-m-', label: '普通 Maker' },
-  rpi: { tif: 'RPI', prefix: 'koru-r-', label: 'RPI' },
+  maker: { tif: 'POC', prefix: 'koru-m-', cxPrefix: 'cx-m-', label: '普通 Maker' },
+  rpi: { tif: 'RPI', prefix: 'koru-r-', cxPrefix: 'cx-r-', label: 'RPI' },
 } as const;
 export type MakerMode = keyof typeof MAKER_MODES;
 type MakerTif = typeof MAKER_MODES[MakerMode]['tif'];
@@ -26,34 +173,41 @@ export const isFokMode = (mode: unknown): mode is 'fok' | undefined => mode === 
 export const isMakerTif = (tif: unknown): tif is MakerTif => tif === 'POC' || tif === 'RPI';
 export const incremental = (tif: unknown): tif is MakerTif | 'IOC' => isMakerTif(tif) || tif === 'IOC';
 export const isMarketOrder = (intent?: Pick<Intent, 'orderType'> | null) => intent?.orderType === 'MARKET';
-export const usesMarketHedge = (plan: Pick<Plan, 'mode' | 'short'>) => isMakerMode(plan.mode) && plan.short === 'BINANCE';
+export const usesMarketHedge = (plan: Pick<Plan, 'mode' | 'short' | 'pair'>) =>
+  isMakerMode(plan.mode) && (plan.pair ? plan.pair.legB.venue === 'BINANCE' : plan.short === 'BINANCE');
 export const isIncrementalOrder = (intent?: Pick<Intent, 'tif' | 'orderType'> | null) =>
   incremental(intent?.tif) || isMarketOrder(intent);
 
 // Reserve even malformed batch references so they never fall through to FOK matching.
-export const batchPrefix = /^koru-[mri]-/;
+export const batchPrefix = /^(?:koru|cx)-[mri]-/;
+export const rebalancePrefix = /^cx-reb-/;
+export const isRebalanceOrderText = (text: string) => rebalancePrefix.test(text);
 // Delayed hedges and balance orders are FOK even on a maker job. Legacy
-// dual-FOK jobs may omit the TIF. Never archive a maker/IOC/market hedge as missing FOK.
+// dual-FOK jobs may omit the TIF. Never archive a maker/IOC/market hedge or rebalance as missing FOK.
 export function isJobFok(mode: unknown, intent: Pick<Intent, 'tif' | 'text' | 'orderType'>) {
-  if (isMarketOrder(intent) || batchPrefix.test(intent.text)) return false;
+  if (isMarketOrder(intent) || batchPrefix.test(intent.text) || rebalancePrefix.test(intent.text)) return false;
   if (isFokMode(mode)) return intent.tif === undefined || intent.tif === 'FOK';
-  return isMakerMode(mode) && intent.tif === 'FOK' && /^koru-(?:h|br|bh)-/.test(intent.text);
+  return isMakerMode(mode) && intent.tif === 'FOK' && /^(?:koru|cx)-(?:h|br|bh)-/.test(intent.text);
 }
 export function makerBatch(text: string, tif: unknown) {
   if (!isMakerTif(tif)) return;
   const mode = tif === 'POC' ? 'maker' : 'rpi';
-  const { prefix } = MAKER_MODES[mode];
-  const id = text.slice(prefix.length);
-  if (text.startsWith(prefix) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) return { mode, id } as const;
+  const { prefix, cxPrefix } = MAKER_MODES[mode];
+  for (const p of [prefix, cxPrefix]) {
+    if (!text.startsWith(p)) continue;
+    const id = text.slice(p.length);
+    if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) return { mode, id, prefix: p.startsWith('cx-') ? 'cx' : 'koru' } as const;
+  }
 }
 export const iocBatch = (text: string) =>
-  text.match(/^koru-i-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})-[0-9a-f]{16}$/)?.[1];
+  text.match(/^(?:koru|cx)-i-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})-[0-9a-f]{16}$/)?.[1];
 
 export interface Credentials { key: string; secret: string }
 export interface Intent {
   orderType?: OrderType;
   tif?: 'FOK' | 'IOC' | MakerTif;
   venue: Venue;
+  symbol?: string;
   side: 'BUY' | 'SELL';
   qty: string;
   price: string;
@@ -74,7 +228,7 @@ export interface Order extends Intent {
   feeCoin?: string;
 }
 export interface Trade {
-  id: string; venue: Venue; side: 'BUY' | 'SELL'; qty: string; price: string; at: number;
+  id: string; venue: Venue; symbol?: string; side: 'BUY' | 'SELL'; qty: string; price: string; at: number;
   text?: string; orderId?: string;
   fee?: string; feeCoin?: string; feeRate?: string; role?: 'MAKER' | 'TAKER';
 }
@@ -98,13 +252,20 @@ export interface Account {
   initialMarginRate?: string;
   maintenanceMarginRate?: string;
   available: string;
-  leverage: Record<Venue, string>;
-  positions: Record<Venue, string>;
-  positionDetails?: Partial<Record<Venue, PositionDetail>>;
+  leverage: Record<LegacyVenue, string>;
+  positions: Record<LegacyVenue, string>;
+  positionDetails?: Partial<Record<LegacyVenue, PositionDetail>>;
   positionVersion?: string;
-  positionMaxLeverage?: Partial<Record<Venue, string | null>>;
+  positionMaxLeverage?: Partial<Record<LegacyVenue, string | null>>;
+  leverageBySymbol?: Record<string, string>;
+  positionsBySymbol?: Record<string, string>;
+  positionDetailsBySymbol?: Record<string, PositionDetail>;
+  positionMaxLeverageBySymbol?: Record<string, string | null>;
+  risksBySymbol?: Record<string, Tier[]>;
+  assetPrices?: Record<string, string>;
+  assetCoins?: string[];
   openOrders: Order[];
-  risks: Partial<Record<Venue, Tier[]>>;
+  risks: Partial<Record<LegacyVenue, Tier[]>>;
   openBlocked: string | null;
 }
 export interface Observation {
@@ -204,6 +365,7 @@ export interface CrossExClient {
     kind: K,
     venue: Venue,
     page: number,
+    symbol?: string,
   ): Promise<HistoryPageReply<K extends 'orders' ? Order : Trade>>;
   place(intent: Intent, watch?: EvidenceWatch, ws?: PrivateSocket): Promise<string>;
   cancel?(intent: Intent, orderId: string, watch?: EvidenceWatch, ws?: PrivateSocket): Promise<void>;
@@ -211,12 +373,13 @@ export interface CrossExClient {
   subscribe?(uid: string, notify: (data: unknown, trade: boolean) => void, lost: () => void): Promise<() => void>;
   lookup(intent: Intent, orderId?: string | null, watch?: EvidenceWatch): Promise<Order | null>;
   proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch): Promise<void>;
-  setLeverage(venue: Venue, leverage: string): Promise<void>;
+  setLeverage(venue: Venue, leverage: string, symbol?: string): Promise<void>;
 }
 export interface Plan {
   mode?: 'fok' | MakerMode;
   action: 'open' | 'close';
   short: ShortVenue;
+  pair?: PairConfig;
   qty: string;
   slice: string;
   intervalSec: number;
@@ -225,6 +388,8 @@ export interface Plan {
   capital: string;
   gateLeverage: string;
   shortLeverage: string;
+  legALeverage?: string;
+  legBLeverage?: string;
   feeBps: string;
   dividend: string;
 }
@@ -252,7 +417,8 @@ export interface BalancePreview {
   expiresAt: number;
   revision: number;
   strategy: BalanceStrategy;
-  venue: Venue;
+  venue: LegacyVenue;
+  symbol?: string;
   side: 'BUY' | 'SELL';
   qty: string;
   reduceOnly: boolean;
@@ -263,8 +429,10 @@ export interface BalancePreview {
   estimatedNotional: string;
   requiredMargin: string | null;
   residualSide: 'long' | 'short';
-  residualVenue: Venue;
+  residualVenue: LegacyVenue;
+  residualSymbol?: string;
   shortVenue: ShortVenue;
+  pair?: PairConfig;
   residualQty: string;
   account: Account;
 }
@@ -294,7 +462,7 @@ export interface State {
   configured: boolean;
   bindingVersion: string;
   leverageBlocked: string | null;
-  pendingLeverage: { venue: Venue; target: string; requestedAt: number; requestId: string } | null;
+  pendingLeverage: { venue: Venue; symbol?: string; target: string; requestedAt: number; requestId: string } | null;
   absentAfter: number | null;
   conflictHandoffAfter?: number | null;
   pendingFill: string;
@@ -314,7 +482,10 @@ export interface State {
   trades: Trade[];
   ordersTruncated?: boolean;
   tradesTruncated?: boolean;
-  owned: Record<Venue, string>;
+  owned: Record<LegacyVenue, string>;
+  ownedBySymbol?: Record<string, string>;
+  activePair?: PairConfig;
+  rebalance?: RebalanceStatusView;
   job: Job | null;
   notice: string | null;
 }

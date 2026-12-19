@@ -3,9 +3,10 @@ import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } fr
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
 import type { Market, Quote } from './market.ts';
+import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair } from './pair.ts';
 import { makerFilledGateCost, makerOrderIM, makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
 import type { PrivatePush } from './private-stream.ts';
-import { usesMarketHedge, type Account, type CrossExClient, type Intent, type Order, type Venue } from './types.ts';
+import { usesMarketHedge, type Account, type CrossExClient, type Intent, type LegacyVenue, type Order } from './types.ts';
 
 type Open = NonNullable<CrossExClient['openMaker']>;
 export type MakerLink = Awaited<ReturnType<Open>> & {
@@ -63,8 +64,10 @@ function margin(row: Row, at: number, base: Account): Margin | null {
 
 export function makerState(link: MakerLink, book: Book, initialBase: Account, signal: () => void, lost: () => void) {
   const plan = book.state.job!.plan;
+  const pair = resolvePair(plan);
+  const legacyPair = isLegacyKoruPair(pair);
   const closing = plan.action === 'close', batchDirection = closing ? -1 : 1;
-  const direct = usesMarketHedge(plan);
+  const direct = usesMarketHedge(plan) && legacyPair;
   const batchStartOwned = { ...initialBase.positions };
   let base: Account = { ...initialBase, openOrders: [] };
   let baseHasOpenOrder = false;
@@ -85,7 +88,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const identities = { ...meta?.positions };
   const uncertainOrigin = venues.some(v => !new D(initialBase.positions[v]).isZero() && !identities[v]);
   let changedPosition = false, fillRevision = -1, assetRevision = -1;
-  function bindPosition(venue: Venue, pair?: [string, string]) {
+  function bindPosition(venue: LegacyVenue, pair?: [string, string]) {
     const old = identities[venue];
     if (old && old.some((value, i) => value && value !== pair?.[i])) changedPosition = true;
     if (pair) identities[venue] = [old?.[0] || pair[0], old?.[1] || pair[1]];
@@ -110,7 +113,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         (a.risks[v] !== undefined && tiers !== undefined && JSON.stringify(a.risks[v]) !== JSON.stringify(tiers));
     });
   }
-  const positions = new Map<Venue, Position>();
+  const positions = new Map<LegacyVenue, Position>();
   const reports = new Map<string, { order: Order; trades: number }>();
   const aliases = new Set<string>();
   const fills = new Map<string, PendingEvidence['pendingTrades']>();
@@ -127,7 +130,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   // their own source clock: a poll must neither erase them nor renew their TTL.
   const recent = (t: number) => Number.isSafeInteger(t) && t > 0 && t <= Date.now() + 1000 && Date.now() - t < 6000;
   const fresh = (t: number) => recent(t) && t >= base.at - 1000;
-  type Limit = Venue | 'available';
+  type Limit = LegacyVenue | 'available';
   const limits = new Map<Limit, { newest: number; values: Map<number, { value: string; rev: number }> }>();
   const available = () => link.ws.alive && !streamDisabled && !orderDisabled;
   function observeLimit(key: Limit, at: number, value: string, accept: () => void) {
@@ -153,8 +156,11 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     reports.clear();
   }
   function position(row: Row): boolean {
-    const venue = venues.find(v => row.symbol === v + '_FUTURE_KORU_USDT');
-    if (!venue) throw new Error();
+    const venue = venues.find(v => row.symbol === legacyKoruSymbol(v));
+    if (!venue) {
+      if (!legacyPair) { assetDisabled = true; return false; }
+      throw new Error();
+    }
     const qty = decimal(row.position_qty);
     const direction = venue === 'GATE' ? 1 : -1;
     const sign = direction * batchDirection;
@@ -250,8 +256,9 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       // A delayed duplicate of a settled fill is harmless. Unknown orders or
       // trades cannot participate in a fast account snapshot.
       const settled = typeof row.order_id === 'string' ? settledOrders.get(row.order_id) : undefined;
-      const known = (settled && row.symbol === settled.venue + '_FUTURE_KORU_USDT' ? settled : undefined)
-        ?? book.state.job?.lastOrders.find(o => o.id === row.order_id && row.symbol === o.venue + '_FUTURE_KORU_USDT');
+      const symOf = (o: Order) => intentSymbol(o);
+      const known = (settled && row.symbol === symOf(settled) ? settled : undefined)
+        ?? book.state.job?.lastOrders.find(o => o.id === row.order_id && row.symbol === symOf(o));
       if (!known && !row.text && !row.client_order_id && typeof row.order_id === 'string' &&
           (['pending', 'ioc'] as const).some(slot => watchEvidence(book, slot)?.orderId === null)) {
         // Missing text before the ACK: capturePush has already staged aliases
@@ -259,14 +266,14 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         aliases.add(row.order_id);
         for (const slot of ['pending', 'ioc'] as const) {
           const unbound = watchEvidence(book, slot);
-          if (unbound?.orderId === null && row.symbol === unbound.intent.venue + '_FUTURE_KORU_USDT') {
+          if (unbound?.orderId === null && row.symbol === intentSymbol(unbound.intent)) {
             unbound.record([{}]); // A rejection cannot clear a potentially matching unbound execution.
           }
         }
         invalidate();
         return true;
       }
-      if (known && row.symbol === known.venue + '_FUTURE_KORU_USDT' && row.side === known.side) {
+      if (known && row.symbol === symOf(known) && row.side === known.side) {
         const watch = { uid: base.uid, intent: known, orderId: known.id, record() {} };
         const { seen, conflict } = classify(watch, [{ row, trade }]);
         const [fact] = seen;
@@ -398,8 +405,14 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     catch { return; }
   }
   function account(): Account | undefined {
+    if (!legacyPair) return;
     if (!available() || uncertainOrigin || !gateAt || Date.now() - base.at >= 6000 || base.at > Date.now()) return;
-    const a = { ...base, positions: { ...base.positions }, positionMaxLeverage: { ...base.positionMaxLeverage } };
+    const a = {
+      ...base,
+      positions: { ...base.positions },
+      ...(base.positionsBySymbol ? { positionsBySymbol: { ...base.positionsBySymbol } } : {}),
+      positionMaxLeverage: { ...base.positionMaxLeverage },
+    };
     for (const venue of venues) {
       const at = venue === 'GATE' ? gateAt : venue === plan.short ? shortAt : 0;
       const p = positions.get(venue);
@@ -407,6 +420,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (p) {
         if (!fresh(p.at)) return;
         a.positions[venue] = p.qty;
+        if (a.positionsBySymbol) a.positionsBySymbol[legacyKoruSymbol(venue)] = p.qty;
         a.positionMaxLeverage[venue] = D.min(p.max, base.positionMaxLeverage?.[venue] ?? p.max).toFixed();
         if (new D(p.max).lt(a.leverage[venue])) a.openBlocked = '推送的实时杠杆上限不足';
       }
@@ -523,7 +537,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     reports.clear();
   }
   function canReuseBase(now: number, maxAgeMs: number) {
-    if (!available() || changedPosition || external || blockedByRead || uncertainOrigin) return false;
+    if (!legacyPair || !available() || changedPosition || external || blockedByRead || uncertainOrigin) return false;
     if (!closing && baseHasOpenOrder) return false;
     if (debits.length !== baseDebitCount) return false;
     if (!Number.isSafeInteger(base.at) || base.at > now || now - base.at >= maxAgeMs) return false;
@@ -537,7 +551,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     return true;
   }
   function trackingAccount(now: number): Account | undefined {
-    if (!available() || changedPosition || external || !currentMaker) return undefined;
+    if (!legacyPair || !available() || changedPosition || external || !currentMaker) return undefined;
     const wsAcc = account();
     if (wsAcc) return restrict(wsAcc);
     if (base.at > now || now - base.at >= 6000) return undefined;

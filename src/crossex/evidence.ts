@@ -1,6 +1,7 @@
 import { alreadyCaptured, candidateAliases, classify, collectEvidence, evidenceRows, type EvidenceRow } from './client.ts';
 import { D } from './guards.ts';
 import { conflict, type Book, type PendingEvidence } from './ledger.ts';
+import { intentSymbol } from './pair.ts';
 import { isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
@@ -129,12 +130,14 @@ export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly 
   if (!watch) return;
   const rows = (alreadyCaptured(watch, orders) ? [] : orders).map(o => ({
     text: o.text, order_id: o.id, side: o.side, exchange_type: o.venue, reduce_only: String(o.reduceOnly),
+    symbol: intentSymbol(o),
     type: o.orderType ?? 'LIMIT',
     time_in_force: o.orderType === 'MARKET' ? (o.tif ?? 'UNVERIFIED') : o.tif,
     qty: o.qty, price: o.price, executed_qty: o.filled, executed_avg_price: o.average, update_time: String(o.at),
   }));
   const fills = (alreadyCaptured(watch, trades) ? [] : trades).map(t => ({
     text: t.text, order_id: t.orderId, side: t.side, exchange_type: t.venue,
+    symbol: intentSymbol(t),
     transaction_id: t.id, qty: t.qty, price: t.price, create_time: String(t.at),
   }));
   if ('capture' in watch) {
@@ -312,6 +315,7 @@ export function validateReport(book: Book, order: Order, slot: Slot = 'pending',
     (fullFilled && (allowConflict || current!.pendingUpdate - order.at <= FULL_FILL_TIME_SKEW_MS))
   );
   if (!intent || !current || book.blocked || (!allowConflict && current.pendingConflict) || order.text !== intent.text || order.venue !== intent.venue
+    || intentSymbol(order) !== intentSymbol(intent)
     || (order.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT')
     || (order.tif ?? 'FOK') !== (intent.tif ?? 'FOK')
     || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly

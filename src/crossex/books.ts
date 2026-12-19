@@ -2,14 +2,21 @@
 import { isObject } from '../contracts.ts';
 import type { ModuleSse } from '../module-routes.ts';
 import { bookDepth, loadBookMultiplier, type Book, type BookFrame } from './market.ts';
-import type { ShortVenue, Venue } from './types.ts';
+import { legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
+import type { ShortVenue } from './types.ts';
 
-type Source = Venue | 'RPI';
-const binanceStream = 'koruusdt@depth20@100ms';
+type Source = 'GATE' | 'BINANCE' | 'OKX' | 'RPI' | 'BYBIT' | 'HYPERLIQUID';
 const gateChannel = (source: Source) => source === 'RPI' ? 'futures.rpi_order_book' : 'futures.order_book';
-const instrument = { channel: 'books5', instId: 'KORU-USDT-SWAP' };
-const url = (source: Source) => source === 'BINANCE' ? 'wss://fstream.binance.com/public/stream?streams=' + binanceStream
-  : source === 'OKX' ? 'wss://ws.okx.com/ws/v5/public' : 'wss://fx-ws.gateio.ws/v4/ws/usdt';
+const urlOf = (source: Source, targetSymbol: string) => {
+  const info = parseSymbolInfo(targetSymbol);
+  const nativeBn = info ? `${info.base}${info.quote}`.toLowerCase() : 'koruusdt';
+  if (source === 'BINANCE') return `wss://fstream.binance.com/public/stream?streams=${nativeBn}@depth20@100ms`;
+  if (source === 'OKX') return 'wss://ws.okx.com/ws/v5/public';
+  if (source === 'BYBIT') return 'wss://stream.bybit.com/v5/public/linear';
+  if (source === 'HYPERLIQUID') return 'wss://api.hyperliquid.xyz/ws';
+  const settle = info?.quote.toLowerCase() ?? 'usdt';
+  return `wss://fx-ws.gateio.ws/v4/ws/${settle}`;
+};
 
 function snapshot(at: unknown, id: unknown, bids: unknown, asks: unknown, limit: number, multiplier: string) {
   if (typeof at !== 'string' || !/^\d{13}$/.test(at) || typeof id !== 'string' || !/^\d{1,20}$/.test(id)) return null;
@@ -23,35 +30,66 @@ function snapshot(at: unknown, id: unknown, bids: unknown, asks: unknown, limit:
 }
 
 // 仅接收有界全量快照。币安的增量频道也叫 depthUpdate，必须核实外层 stream。
-export function parseBook(source: Source, raw: unknown, multiplier: string) {
+export function parseBook(source: Source, raw: unknown, multiplier: string, targetSymbol?: string) {
   if (typeof raw !== 'string' || raw.length > 65536) return null;
+  const resolved = targetSymbol ?? legacyKoruSymbol(source === 'RPI' ? 'GATE' : source === 'BINANCE' || source === 'OKX' ? source : 'GATE');
+  const info = parseSymbolInfo(resolved);
+  const base = info?.base ?? 'KORU';
+  const quote = info?.quote ?? 'USDT';
+  const bnUpper = `${base}${quote}`;
+  const bnStream = `${bnUpper.toLowerCase()}@depth20@100ms`;
+  const okxInst = `${base}-${quote}-SWAP`;
+  const gateContract = `${base}_${quote}`;
   try {
     const msg: unknown = JSON.parse(raw, (_key, value, context?: { source?: string }) =>
       typeof value === 'number' ? context?.source : value);
     if (!isObject(msg) || msg.error != null) return null;
     if (source === 'BINANCE') {
       const d = msg.data;
-      if (msg.stream !== binanceStream || !isObject(d) || d.e !== 'depthUpdate' || d.s !== 'KORUUSDT'
+      if (msg.stream !== bnStream || !isObject(d) || d.e !== 'depthUpdate' || d.s !== bnUpper
         || (d.st !== undefined && d.st !== '1')) return null;
       return snapshot(d.T, d.u, d.b, d.a, 20, '1');
     }
     if (source === 'OKX') {
-      if (!isObject(msg.arg) || msg.arg.channel !== instrument.channel || msg.arg.instId !== instrument.instId
+      if (!isObject(msg.arg) || msg.arg.channel !== 'books5' || msg.arg.instId !== okxInst
         || (msg.action !== undefined && msg.action !== 'snapshot') || !Array.isArray(msg.data) || msg.data.length !== 1) return null;
       const d = msg.data[0];
-      if (!isObject(d) || (d.instId !== undefined && d.instId !== instrument.instId)) return null;
+      if (!isObject(d) || (d.instId !== undefined && d.instId !== okxInst)) return null;
       return snapshot(d.ts, d.seqId, d.bids, d.asks, 5, multiplier);
+    }
+    if (source === 'BYBIT') {
+      if (msg.topic !== `orderbook.50.${bnUpper}` || msg.type !== 'snapshot' || !isObject(msg.data)) return null;
+      const d = msg.data;
+      if (d.s !== bnUpper) return null;
+      return snapshot(String(msg.ts ?? ''), String(d.seq ?? d.u ?? ''), d.b, d.a, 50, '1');
+    }
+    if (source === 'HYPERLIQUID') {
+      if (msg.channel !== 'l2Book' || !isObject(msg.data)) return null;
+      const d = msg.data;
+      const coin = typeof d.coin === 'string' ? d.coin : '';
+      if (coin !== base && coin !== `xyz:${base}`) return null;
+      const levels = d.levels;
+      if (!Array.isArray(levels) || levels.length !== 2 || !Array.isArray(levels[0]) || !Array.isArray(levels[1])) return null;
+      const norm = (side: unknown[]) => side.map(lvl => isObject(lvl) ? [lvl.px, lvl.sz] : []);
+      const ts = String(d.time ?? '');
+      return snapshot(ts, ts, norm(levels[0]), norm(levels[1]), 40, '1');
     }
     const d = msg.result;
     if (msg.channel !== gateChannel(source) || msg.event !== 'all' || !isObject(d)
-      || d.contract !== 'KORU_USDT' || d.l !== '100') return null;
+      || d.contract !== gateContract || d.l !== '100') return null;
     return snapshot(d.t, d.id, d.bids, d.asks, 100, multiplier);
   } catch { return null; }
 }
 
 type SocketFactory = (url: string) => WebSocket;
 type Spec = { at: number; value: string };
-function subscribe(source: Source, socket: SocketFactory, spec: () => Spec | null) {
+function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, spec: () => Spec | null) {
+  const info = parseSymbolInfo(targetSymbol);
+  const base = info?.base ?? 'KORU';
+  const quote = info?.quote ?? 'USDT';
+  const okxInst = { channel: 'books5', instId: `${base}-${quote}-SWAP` };
+  const gateContract = `${base}_${quote}`;
+  const bybitTopic = `orderbook.50.${base}${quote}`;
   let ws: WebSocket | undefined, book: Book | null = null;
   let lastSequence = -1n, lastAt = 0, lastMultiplier = '', withdrawn = 0;
   let deadline = 0, retry = 1000, retryAt = 0;
@@ -69,14 +107,18 @@ function subscribe(source: Source, socket: SocketFactory, spec: () => Spec | nul
   function connect(now: number) {
     deadline = now + 8000;
     let first = true;
-    const current = ws = socket(url(source));
+    const current = ws = socket(urlOf(source, targetSymbol));
     current.onclose = current.onerror = () => { if (ws === current) disconnect(); };
     current.onopen = () => {
       if (ws !== current) return;
       try {
-        if (source === 'OKX') current.send(JSON.stringify({ op: 'subscribe', args: [instrument] }));
-        else if (source !== 'BINANCE') current.send(JSON.stringify({
-          time: Math.floor(Date.now() / 1000), channel: gateChannel(source), event: 'subscribe', payload: ['KORU_USDT', '100', '0'],
+        if (source === 'OKX') current.send(JSON.stringify({ op: 'subscribe', args: [okxInst] }));
+        else if (source === 'BYBIT') current.send(JSON.stringify({ op: 'subscribe', args: [bybitTopic] }));
+        else if (source === 'HYPERLIQUID') {
+          current.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: `xyz:${base}` } }));
+          current.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: base } }));
+        } else if (source !== 'BINANCE') current.send(JSON.stringify({
+          time: Math.floor(Date.now() / 1000), channel: gateChannel(source), event: 'subscribe', payload: [gateContract, '100', '0'],
         }));
       } catch { disconnect(); }
     };
@@ -85,10 +127,8 @@ function subscribe(source: Source, socket: SocketFactory, spec: () => Spec | nul
       const multiplier = spec();
       const received = Date.now();
       if (!multiplier || received - multiplier.at >= 30_000) return;
-      const next = parseBook(source, event.data, multiplier.value);
+      const next = parseBook(source, event.data, multiplier.value, targetSymbol);
       if (!next || next.book.at > received + 1000 || received - next.book.at >= 6000 || next.book.at < lastAt) return;
-      // 维护后序号可能重置，安静盘口重连后的初始全量快照也可能沿用原序号。
-      // 只在重连首包、旧快照已失效且有更新源时间时重新建立基准。
       if (next.sequence <= lastSequence && (!first || received - lastAt < 6000 || next.book.at <= lastAt)) return;
       first = false;
       lastMultiplier = multiplier.value;
@@ -120,27 +160,35 @@ function subscribe(source: Source, socket: SocketFactory, spec: () => Spec | nul
 }
 
 export interface BookStream {
-  start(short: ShortVenue, stream: ModuleSse): void;
+  start(short: ShortVenue, stream: ModuleSse, pair?: { legASymbol: string; legBSymbol: string }): void;
   stop(): void;
 }
 
+const isSupportedWsVenue = (v: string): v is Exclude<Source, 'RPI'> =>
+  v === 'GATE' || v === 'BINANCE' || v === 'OKX' || v === 'BYBIT' || v === 'HYPERLIQUID';
+
 export function createBookStream(socket: SocketFactory = url => new WebSocket(url), fetchImpl = fetch): BookStream {
-  const clients = new Map<ModuleSse, { short: ShortVenue; remove(): void; blocked: number }>();
-  const feeds = new Map<Source, ReturnType<typeof subscribe>>();
-  const specs = new Map<Venue, { spec: Spec | null; refreshAt: number }>();
+  const clients = new Map<ModuleSse, { short: ShortVenue; legA: string; legB: string; key: string; remove(): void; blocked: number }>();
+  const feeds = new Map<string, ReturnType<typeof subscribe>>();
+  const specs = new Map<string, { spec: Spec | null; refreshAt: number }>();
   let timer: ReturnType<typeof setInterval> | undefined, stopped = false;
 
-  function read(source: Source, now: number) {
+  const feedKey = (source: Source, sym: string) => `${source}:${sym}`;
+
+  function read(source: Source, targetSymbol: string, now: number) {
     const venue = source === 'RPI' ? 'GATE' : source;
-    let meta = specs.get(venue);
+    const specKey = `${venue}:${targetSymbol}`;
+    let meta = specs.get(specKey);
     if (!meta) {
-      meta = venue === 'BINANCE' ? { spec: { value: '1', at: Infinity }, refreshAt: Infinity } : { spec: null, refreshAt: 0 };
-      specs.set(venue, meta);
+      meta = (venue === 'BINANCE' || venue === 'BYBIT' || venue === 'HYPERLIQUID')
+        ? { spec: { value: '1', at: Infinity }, refreshAt: Infinity }
+        : { spec: null, refreshAt: 0 };
+      specs.set(specKey, meta);
     }
-    if (venue !== 'BINANCE' && now >= meta.refreshAt) {
+    if ((venue === 'GATE' || venue === 'OKX') && now >= meta.refreshAt) {
       meta.refreshAt = now + 15_000;
       const current = meta;
-      void loadBookMultiplier(venue, fetchImpl).then(value => {
+      void loadBookMultiplier(venue, fetchImpl, targetSymbol).then(value => {
         current.spec = value;
         const done = Date.now();
         current.refreshAt = Math.max(done + 1000, Math.min(done + 15_000, value.at + 15_000));
@@ -149,27 +197,41 @@ export function createBookStream(socket: SocketFactory = url => new WebSocket(ur
         current.refreshAt = Date.now() + 3000;
       });
     }
-    let feed = feeds.get(source);
+    const key = feedKey(source, targetSymbol);
+    let feed = feeds.get(key);
     if (!feed) {
-      feed = subscribe(source, socket, () => meta.spec);
-      feeds.set(source, feed);
+      feed = subscribe(source, targetSymbol, socket, () => meta!.spec);
+      feeds.set(key, feed);
     }
     return feed.read(now);
   }
   function prune() {
-    const needed = new Set(Array.from(clients.values(), c => c.short));
-    for (const [source, feed] of feeds) {
-      if (needed.size && (source === 'GATE' || source === 'RPI' || needed.has(source))) continue;
+    const needed = new Set<string>();
+    for (const client of clients.values()) {
+      const pA = parseSymbolInfo(client.legA);
+      const pB = parseSymbolInfo(client.legB);
+      if (pA && isSupportedWsVenue(pA.venue)) {
+        needed.add(feedKey(pA.venue, client.legA));
+        if (pA.venue === 'GATE') needed.add(feedKey('RPI', client.legA));
+      }
+      if (pB && isSupportedWsVenue(pB.venue)) {
+        needed.add(feedKey(pB.venue, client.legB));
+      }
+    }
+    for (const [key, feed] of feeds) {
+      if (needed.has(key)) continue;
       feed.disconnect();
-      feeds.delete(source);
-      specs.delete(source === 'RPI' ? 'GATE' : source);
+      feeds.delete(key);
+      const specKey = key.startsWith('RPI:') ? 'GATE:' + key.slice(4) : key;
+      if (![...needed].some(k => k === specKey || (specKey.startsWith('GATE:') && k === 'RPI:' + specKey.slice(5)))) {
+        specs.delete(specKey);
+      }
     }
     if (!clients.size) { clearInterval(timer); timer = undefined; }
   }
   // 每 200ms 每组最多序列化一帧。慢客户端跳过中间值，持续阻塞则断开。
   function publish() {
-    const now = Date.now(), frames = new Map<ShortVenue, string>();
-    const gate = read('GATE', now), rpi = read('RPI', now);
+    const now = Date.now(), frames = new Map<string, string>();
     for (const [stream, client] of clients) {
       if (stream.closed || stream.signal.aborted) { client.remove(); continue; }
       if (stream.needsDrain || stream.pendingBytes > 128 * 1024) {
@@ -177,31 +239,42 @@ export function createBookStream(socket: SocketFactory = url => new WebSocket(ur
         continue;
       }
       client.blocked = 0;
-      const { short } = client;
-      let frame = frames.get(short);
+      let frame = frames.get(client.key);
       if (!frame) {
+        const pA = parseSymbolInfo(client.legA);
+        const pB = parseSymbolInfo(client.legB);
+        const gateBook = pA && isSupportedWsVenue(pA.venue) ? read(pA.venue, client.legA, now) : null;
+        const rpiBook = pA?.venue === 'GATE' ? read('RPI', client.legA, now) : null;
+        const hedgeBook = pB && isSupportedWsVenue(pB.venue) ? read(pB.venue, client.legB, now) : null;
         const data: BookFrame = {
-          now, short, gate, rpi, hedge: read(short, now),
+          now, short: client.short,
+          legASymbol: client.legA, legBSymbol: client.legB,
+          gate: gateBook, rpi: rpiBook, hedge: hedgeBook,
           withdrawn: {
-            gate: feeds.get('GATE')!.withdrawn, rpi: feeds.get('RPI')!.withdrawn, hedge: feeds.get(short)!.withdrawn,
+            gate: pA && isSupportedWsVenue(pA.venue) ? feeds.get(feedKey(pA.venue, client.legA))?.withdrawn ?? 0 : 0,
+            rpi: pA?.venue === 'GATE' ? feeds.get(feedKey('RPI', client.legA))?.withdrawn ?? 0 : 0,
+            hedge: pB && isSupportedWsVenue(pB.venue) ? feeds.get(feedKey(pB.venue, client.legB))?.withdrawn ?? 0 : 0,
           },
         };
         frame = 'data: ' + JSON.stringify(data) + '\n\n';
-        frames.set(short, frame);
+        frames.set(client.key, frame);
       }
       try { stream.write(frame); } catch { client.remove(); stream.destroy(); }
     }
   }
   return {
-    start(short, stream) {
+    start(short, stream, pair) {
       if (stream.closed || stream.signal.aborted) return;
       if (stopped || clients.size >= 32) { stream.end(); return; }
+      const legA = pair?.legASymbol ?? legacyKoruSymbol('GATE');
+      const legB = pair?.legBSymbol ?? legacyKoruSymbol(short);
+      const key = `${short}|${legA}|${legB}`;
       function remove() {
         stream.signal.removeEventListener('abort', remove);
         clients.delete(stream);
         prune();
       }
-      clients.set(stream, { short, remove, blocked: 0 });
+      clients.set(stream, { short, legA, legB, key, remove, blocked: 0 });
       stream.signal.addEventListener('abort', remove, { once: true });
       if (!timer) {
         timer = setInterval(publish, 200);

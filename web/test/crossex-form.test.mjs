@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import {
@@ -940,4 +941,48 @@ test('historyPagePath、truncatedReasonText 与 unmatchedReasonText 输出准确
   assert.equal(unmatchedReasonText('inconsistent'), '记录字段不一致');
   assert.equal(unmatchedReasonText('direction-mismatch'), '方向或只减不匹配');
   assert.equal(unmatchedReasonText(undefined), '未配对单腿');
+});
+
+test('通用双腿组合 STATE_PATH、toPlan 1:3 名义配比、refusalHint 新提示与非 legacy 杠杆请求', () => {
+  const ewyPreset = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x');
+  assert.ok(ewyPreset);
+  assert.equal(STATE_PATH('BINANCE', true, ewyPreset), '/api/crossex/state?short=BINANCE&pair=bn-koru-gate-ewy-3x');
+  assert.equal(STATE_PATH('BINANCE', true, PAIR_PRESETS[0]), '/api/crossex/state?short=BINANCE');
+
+  const now = 1800000000000;
+  const ewyMarket = {
+    gate: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', mark: '100', rule: { step: '0.1', tiers: [{ min: '0', max: '100000', leverage: '20', maintenance: '0.02', deduction: '0' }] } },
+    short: { venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', mark: '50', rule: { step: '0.1', tiers: [{ min: '0', max: '100000', leverage: '25', maintenance: '0.02', deduction: '0' }] } },
+  };
+  const plan = toPlan({ ...DEFAULT_DRAFT, pair: ewyPreset, unit: 'quantity', qty: '10', slice: '10', timed: false }, ewyMarket, null);
+  assert.equal(plan.pair?.id, 'bn-koru-gate-ewy-3x');
+  assert.equal(plan.spreadBps, '0');
+  assert.match(summary(plan), /BN KORU 空 \+ Gate EWY 多/);
+
+  const state = {
+    configured: true,
+    revision: 3,
+    leverageBlocked: null,
+    accountError: null,
+    pendingLeverage: null,
+    market: ewyMarket,
+    owned: { GATE: '0', BINANCE: '-10', OKX: '0' },
+    ownedBySymbol: { BINANCE_FUTURE_KORU_USDT: '-10', GATE_FUTURE_EWY_USDT: '60' },
+    account: {
+      uid: '42', at: now, available: '100000', openBlocked: null, positionVersion: 'pv-1',
+      leverage: { GATE: '25', BINANCE: '20', OKX: '12' },
+      positions: { GATE: '0', BINANCE: '-10', OKX: '0' },
+      positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '-10', GATE_FUTURE_EWY_USDT: '60' },
+      leverageBySymbol: { BINANCE_FUTURE_KORU_USDT: '20', GATE_FUTURE_EWY_USDT: '25' },
+      assetPrices: { USDT: '1' },
+      openOrders: [], risks: {},
+    },
+  };
+  assert.equal(ownershipError(state, plan), null);
+  const lev = leverageDraft(state, 'GATE', '10', now, 'GATE_FUTURE_EWY_USDT');
+  assert.equal(lev.error, null);
+  assert.equal(lev.request?.symbol, 'GATE_FUTURE_EWY_USDT');
+  assert.equal(lev.request?.leverage, '10');
+  assert.match(refusalHint(409, 'precondition_failed', '调仓预览已失效，请重新预览') ?? '', /调仓预览已失效/);
+  assert.match(refusalHint(409, 'precondition_failed', 'DERIBIT_FUTURE_EWY_USDC 杠杆未调整，CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金') ?? '', /DERIBIT_FUTURE_EWY_USDC/);
 });

@@ -1,0 +1,503 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { nyseMarketCloseInfo } from '../src/market/nyse-calendar.ts';
+import { createCatalog, filterCatalogRows } from '../src/crossex/catalog.ts';
+import { OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
+import { executePairBatch } from '../src/crossex/generic-exec.ts';
+import { computePairPricing } from '../src/crossex/pair-pricing.ts';
+import { PAIR_PRESETS, isLegacyKoruPair, ownedQtyFor, setOwnedSymbol } from '../src/crossex/pair.ts';
+import {
+  DEFAULT_REBALANCE_CONFIG,
+  computeRebalanceMetrics,
+  computeSafeTierCapUsd,
+  emptyRebalanceState,
+  executeRebalance,
+  isDueAutoRebalance,
+  parseRebalanceConfig,
+  resolvePendingRebalance,
+} from '../src/crossex/rebalance.ts';
+import { openLedger, flat } from '../src/crossex/ledger.ts';
+import { privateReads } from '../src/crossex/evidence.ts';
+import { openCrossEx } from '../src/crossex/service.ts';
+import { D } from '../src/crossex/guards.ts';
+import type { Market, Quote, Rule } from '../src/crossex/market.ts';
+import type { Account, CrossExClient, Intent, Order, PairConfig, Plan } from '../src/crossex/types.ts';
+
+function ruleOf(opts: Partial<Rule> = {}): Rule {
+  return {
+    step: '0.1',
+    tick: '0.01',
+    min: '0.1',
+    minNotional: '5',
+    maxLimit: '10000',
+    maxMarket: '5000',
+    defaultLeverage: '10',
+    supportRpi: true,
+    supportCross: true,
+    tiers: [
+      { min: '0', max: '100000', leverage: '20', maintenance: '0.02', deduction: '0' },
+      { min: '100000', max: '500000', leverage: '10', maintenance: '0.05', deduction: '3000' },
+    ],
+    ...opts,
+  };
+}
+
+function quoteOf(venue: Quote['venue'], symbol: string, mark: string, now: number, rule: Rule = ruleOf()): Quote {
+  const m = Number(mark);
+  const bid = (m - 0.01).toFixed(2);
+  const ask = (m + 0.01).toFixed(2);
+  return {
+    venue,
+    symbol,
+    quoteCoin: symbol.split('_').at(-1),
+    at: now,
+    bids: [[bid, '5000'], [(m - 0.02).toFixed(2), '5000']],
+    asks: [[ask, '5000'], [(m + 0.02).toFixed(2), '5000']],
+    bid,
+    ask,
+    mark,
+    markAt: now,
+    funding: '0.0001',
+    nextFunding: now + 3600_000,
+    rule,
+    ruleAt: now,
+    capacity: null,
+    capacityAt: now,
+    capacityError: null,
+    error: null,
+  };
+}
+
+function accountOf(now: number, extra: Partial<Account> = {}): Account {
+  return {
+    uid: '1001',
+    at: now,
+    equity: '500000',
+    initialMargin: '10000',
+    maintenanceMargin: '2000',
+    available: '400000',
+    leverage: { GATE: '20', BINANCE: '20', OKX: '12' },
+    positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+    positionsBySymbol: {},
+    leverageBySymbol: {
+      BINANCE_FUTURE_KORU_USDT: '20',
+      GATE_FUTURE_EWY_USDT: '20',
+      DERIBIT_FUTURE_EWY_USDC: '20',
+      HYPERLIQUID_FUTURE_EWY_USDC: '20',
+    },
+    assetPrices: { USDT: '1', USDC: '1.0002' },
+    assetCoins: ['USDT', 'USDC'],
+    openOrders: [],
+    risks: {},
+    openBlocked: null,
+    positionVersion: 'pv-1',
+    ...extra,
+  };
+}
+
+test('nyse-calendar 精确处理夏令时、2026-12-24 半日市 13:00 ET 与圣诞节休市', () => {
+  const summer = nyseMarketCloseInfo(Date.parse('2026-07-01T18:00:00Z')); // 14:00 EDT
+  assert.equal(summer.nyDate, '2026-07-01');
+  assert.equal(summer.isTradingDay, true);
+  assert.equal(summer.isEarlyClose, false);
+  assert.equal(summer.closeUtcMs, Date.parse('2026-07-01T20:00:00Z'));
+
+  const earlyClose = nyseMarketCloseInfo(Date.parse('2026-12-24T17:00:00Z')); // 12:00 EST
+  assert.equal(earlyClose.nyDate, '2026-12-24');
+  assert.equal(earlyClose.isTradingDay, true);
+  assert.equal(earlyClose.isEarlyClose, true);
+  assert.equal(earlyClose.closeUtcMs, Date.parse('2026-12-24T18:00:00Z'));
+
+  const holiday = nyseMarketCloseInfo(Date.parse('2026-12-25T16:00:00Z'));
+  assert.equal(holiday.isTradingDay, false);
+  assert.equal(holiday.closeUtcMs, null);
+  assert.equal(holiday.nextCloseUtcMs, Date.parse('2026-12-28T21:00:00Z'));
+});
+
+test('catalog 过滤 9 所合约、保留逐仓标识并全仓优先排序，支持缓存与过期回退', async () => {
+  const sample = [
+    { symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', exchange_type: 'HYPERLIQUID', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'false', support_rpi: 'false', lot_size: '0.001', tick_size: '0.01', min_size: '0.001', min_notional: '10', max_limit_size: '1000', max_market_size: '500', default_leverage: '20' },
+    { symbol: 'GATE_FUTURE_EWY_USDT', exchange_type: 'GATE', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'true', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '5', max_limit_size: '50000', max_market_size: '10000', default_leverage: '25' },
+    { symbol: 'DERIBIT_FUTURE_EWY_USDC', exchange_type: 'DERIBIT', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'false', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '10', max_limit_size: '5000', max_market_size: '2000', default_leverage: '20' },
+    { symbol: 'BITGET_FUTURE_EWY_USDT', exchange_type: 'BITGET', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'false', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '5', max_limit_size: '5000', max_market_size: '2000', default_leverage: '20' },
+    { symbol: 'GATE_FUTURE_OLD_USDT', exchange_type: 'GATE', business_type: 'FUTURE', state: 'live', delist_time: '12345', support_cross: 'true', support_rpi: 'false', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '5', max_limit_size: '5000', max_market_size: '2000', default_leverage: '20' },
+  ];
+  const filtered = filterCatalogRows(sample);
+  assert.deepEqual(filtered.map(i => i.symbol), [
+    'DERIBIT_FUTURE_EWY_USDC',
+    'GATE_FUTURE_EWY_USDT',
+    'HYPERLIQUID_FUTURE_EWY_USDC',
+  ]);
+  assert.equal(filtered[0].supportCross, true);
+  assert.equal(filtered[2].supportCross, false);
+
+  let calls = 0;
+  let fail = false;
+  const catalog = createCatalog(async () => {
+    calls++;
+    if (fail) throw new Error('network down');
+    return new Response(JSON.stringify(sample), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  const first = await catalog.search({ q: 'EWY' });
+  assert.equal(first.stale, false);
+  assert.equal(first.items.length, 3);
+  const cached = await catalog.search({ q: 'GATE' });
+  assert.equal(calls, 1);
+  assert.equal(cached.items.length, 1);
+
+  fail = true;
+  const staleRes = await catalog.search({ q: 'EWY', refresh: true });
+  assert.equal(staleRes.stale, true);
+  assert.equal(staleRes.items.length, 3);
+});
+
+test('预设组合均不含逐仓 HL EWY，且 1:3 名义定价对缺失 USDC 汇率开仓 fail-closed', () => {
+  assert.equal(PAIR_PRESETS.some(p => p.legA.venue === 'HYPERLIQUID' || p.legB.venue === 'HYPERLIQUID'), false);
+  const deribitPreset = PAIR_PRESETS.find(p => p.id === 'bn-koru-deribit-ewy-3x')!;
+  assert.ok(deribitPreset);
+  assert.equal(isLegacyKoruPair(deribitPreset), false);
+
+  const now = 1_797_690_000_000;
+  const market: Market = {
+    gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', now),
+    short: quoteOf('DERIBIT', 'DERIBIT_FUTURE_EWY_USDC', '50', now),
+  };
+  const plan: Plan = {
+    mode: 'fok',
+    action: 'open',
+    short: 'BINANCE',
+    pair: deribitPreset,
+    qty: '10',
+    slice: '10',
+    intervalSec: 60,
+    spreadBps: '0',
+    slippageBps: '15',
+    capital: '100000',
+    gateLeverage: '20',
+    shortLeverage: '20',
+    legALeverage: '20',
+    legBLeverage: '20',
+    feeBps: '5',
+    dividend: '0',
+  };
+  const noFx = computePairPricing(market, plan, accountOf(now, { assetPrices: { USDT: '1' } }), {}, now);
+  assert.ok(noFx.errors.some(e => e.includes('USDC')));
+
+  const withFx = computePairPricing(market, plan, accountOf(now, { assetPrices: { USDT: '1', USDC: '1' } }), {}, now);
+  assert.deepEqual(withFx.errors, []);
+  assert.equal(withFx.next, '10');
+});
+
+test('generic-exec 双 FOK、Maker 挂单撤单等待与未知结果不盲重发（保留 beforeSend guard）', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-multi-'));
+  const book = openLedger(dir, () => {});
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  let now = Date.parse('2026-12-19T14:00:00Z');
+  const pair: PairConfig = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x')!;
+  const placed: Intent[] = [];
+  const orders = new Map<string, Order>();
+  const positions: Record<string, string> = { BINANCE_FUTURE_KORU_USDT: '0', GATE_FUTURE_EWY_USDT: '0' };
+  let mode: 'fill' | 'unknown' | 'resting-cancel' = 'fill';
+  let cancelCount = 0;
+
+  book.update(s => {
+    s.binding = { uid: '1001', fingerprint: 'fp' };
+    s.activePair = pair;
+    s.job = {
+      id: 'job-1',
+      plan: {
+        mode: 'fok', action: 'open', short: 'BINANCE', pair, qty: '10', slice: '10', intervalSec: 60,
+        spreadBps: '0', slippageBps: '20', capital: '100000', gateLeverage: '20', shortLeverage: '20',
+        legALeverage: '20', legBLeverage: '20', feeBps: '5', dividend: '0',
+      },
+      status: 'running', message: '', done: '0', batches: 0, nextAt: now, createdAt: now, validUntil: now + 86_400_000, updatedAt: now,
+      pending: null, lastOrders: [],
+    };
+  });
+
+  const makeClient = (guard?: () => void): CrossExClient => ({
+    async account() {
+      return accountOf(now, {
+        positions: { GATE: '0', BINANCE: positions.BINANCE_FUTURE_KORU_USDT ?? '0', OKX: '0' },
+        positionsBySymbol: { ...positions },
+      });
+    },
+    async history() { return { orders: [], trades: [] }; },
+    async place(intent) {
+      if (!guard) throw new Error('missing guard');
+      guard();
+      placed.push(intent);
+      const id = `ord-${placed.length}`;
+      if (mode === 'unknown') {
+        orders.set(intent.text, { ...intent, id, at: now, terminal: false, filled: '0', average: null, status: 'OPEN' });
+        throw new Error('socket timeout');
+      }
+      if (mode === 'resting-cancel' && placed.length === 1) {
+        orders.set(intent.text, { ...intent, id, at: now, terminal: false, filled: '0', average: null, status: 'OPEN' });
+        return id;
+      }
+      const order: Order = { ...intent, id, at: now, terminal: true, filled: intent.qty, average: intent.price, status: 'FILLED' };
+      orders.set(intent.text, order);
+      const delta = intent.side === 'BUY' ? new D(intent.qty) : new D(intent.qty).neg();
+      positions[intent.symbol!] = new D(positions[intent.symbol!] ?? '0').plus(delta).toFixed();
+      return id;
+    },
+    async cancel(intent) {
+      cancelCount++;
+      const cur = orders.get(intent.text);
+      if (cur && !cur.terminal) {
+        const partial = '4';
+        const delta = cur.side === 'BUY' ? new D(partial) : new D(partial).neg();
+        positions[cur.symbol!] = new D(positions[cur.symbol!] ?? '0').plus(delta).toFixed();
+        orders.set(intent.text, { ...cur, terminal: true, filled: partial, average: cur.price, status: 'CANCELLED' });
+      }
+    },
+    async lookup(intent) { return orders.get(intent.text) ?? null; },
+    async proveMissing() {},
+    async setLeverage() {},
+  });
+
+  const market = {
+    async read() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', now), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', now) }; },
+    async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', now), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', now) }; },
+  };
+  const runtime = {
+    book,
+    market,
+    client: makeClient,
+    now: () => now,
+    pause: async (ms: number) => { now += ms; },
+    stopping: () => false,
+    reads: privateReads(book),
+    prepareMaker: async () => undefined,
+    cancelMaker: async () => {},
+  };
+
+  // 1. 双 FOK：腿A 空 10 KORU 按限价保护价 99.79 成交（$997.90），腿B 多 3× 名义 / $50 向下取 0.1 = 59.8 EWY
+  await executePairBatch(runtime);
+  assert.equal(placed.length, 2);
+  assert.match(placed[0].text, /^cx-f-/);
+  assert.match(placed[1].text, /^cx-h-/);
+  assert.equal(placed[0].side, 'SELL');
+  assert.equal(placed[0].qty, '10');
+  assert.equal(placed[1].side, 'BUY');
+  assert.equal(placed[1].qty, '59.8');
+  assert.equal(book.state.job?.status, 'completed', book.state.job?.message);
+  assert.equal(ownedQtyFor(book.state, 'BINANCE_FUTURE_KORU_USDT'), '-10');
+  assert.equal(ownedQtyFor(book.state, 'GATE_FUTURE_EWY_USDT'), '59.8');
+
+  // 2. Unknown 场景：绝不盲重发，保留 review 与 pending
+  placed.length = 0;
+  orders.clear();
+  mode = 'unknown';
+  book.update(s => {
+    s.job!.status = 'running';
+    s.job!.done = '0';
+    s.job!.pending = null;
+    s.inBatch = false;
+  });
+  await executePairBatch(runtime);
+  assert.equal(placed.length, 1);
+  assert.equal(book.state.job?.status, 'review');
+  assert.ok(book.state.job?.pending);
+
+  // 3. Maker 挂单 -> TTL 到期自动撤单 -> 按部分成交 4 股对冲腿B 24 股
+  placed.length = 0;
+  orders.clear();
+  cancelCount = 0;
+  positions.BINANCE_FUTURE_KORU_USDT = '0';
+  positions.GATE_FUTURE_EWY_USDT = '0';
+  mode = 'resting-cancel';
+  book.update(s => {
+    s.owned = flat();
+    s.ownedBySymbol = {};
+    s.inBatch = false;
+    s.job!.plan.mode = 'maker';
+    s.job!.status = 'running';
+    s.job!.done = '0';
+    s.job!.pending = null;
+  });
+  await executePairBatch(runtime);
+  assert.equal(cancelCount, 1);
+  assert.equal(placed.length, 2);
+  assert.match(placed[0].text, /^cx-m-/);
+  assert.match(placed[1].text, /^cx-i-/);
+  assert.equal(placed[1].qty, '24');
+});
+
+test('rebalance 计算安全封顶、trim_anchor、cx-reb- 未知结果锁与半日市收盘幂等', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-reb-'));
+  const book = openLedger(dir, () => {});
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const tiers = [
+    { min: '0', max: '10000', leverage: '20', maintenance: '0.02', deduction: '0' },
+    { min: '10000', max: '50000', leverage: '10', maintenance: '0.05', deduction: '300' },
+  ];
+  assert.equal(computeSafeTierCapUsd(tiers, '20')?.toFixed(), '9800');
+  assert.equal(computeSafeTierCapUsd(tiers, '20', '15')?.toFixed(), '0');
+
+  const pair: PairConfig = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x')!;
+  const now = Date.parse('2026-12-24T17:50:00Z'); // 半日市收盘前 10 分钟（窗口 15..2 分钟内）
+  const mkt: Market = {
+    gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', now, ruleOf({ tiers })),
+    short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', now, ruleOf({ tiers })),
+  };
+  // 腿A 30 股 = $3000，目标腿B = $9000（安全上限 $9800），当前腿B 120 股 = $6000（需补 $3000）
+  const capMetrics = computeRebalanceMetrics({
+    pair,
+    owned: { GATE: '0', BINANCE: '-30', OKX: '0' },
+    ownedBySymbol: { BINANCE_FUTURE_KORU_USDT: '-30', GATE_FUTURE_EWY_USDT: '120' },
+    account: accountOf(now, { positions: { GATE: '0', BINANCE: '-30', OKX: '0' }, positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '-30', GATE_FUTURE_EWY_USDT: '120' } }),
+    market: mkt,
+    config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true, mode: 'close', minDriftPct: 2, minDeltaUsd: 100, tierGuard: 'cap' },
+    now,
+  });
+  assert.equal(capMetrics.inCloseWindow, true);
+  assert.equal(capMetrics.isEarlyClose, true);
+  assert.equal(capMetrics.needsRebalance, true);
+  assert.equal(capMetrics.action, 'add');
+  assert.equal(capMetrics.targetSymbol, 'GATE_FUTURE_EWY_USDT');
+  assert.equal(capMetrics.reduceOnly, false);
+
+  // 腿A 40 股 = $4000，目标腿B = $12000 > 上限 $9800，当前腿B 已达上限 196 股 = $9800（余量 0）
+  const trimMetrics = computeRebalanceMetrics({
+    pair,
+    owned: { GATE: '0', BINANCE: '-40', OKX: '0' },
+    ownedBySymbol: { BINANCE_FUTURE_KORU_USDT: '-40', GATE_FUTURE_EWY_USDT: '196' },
+    account: accountOf(now, { positions: { GATE: '0', BINANCE: '-40', OKX: '0' }, positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '-40', GATE_FUTURE_EWY_USDT: '196' } }),
+    market: mkt,
+    config: parseRebalanceConfig({ enabled: true, tierGuard: 'trim_anchor', minDriftPct: 2, minDeltaUsd: 100 }),
+    now,
+  });
+  assert.equal(trimMetrics.cappedByRisk, true);
+  assert.equal(trimMetrics.action, 'trim_anchor');
+  assert.equal(trimMetrics.targetSymbol, 'BINANCE_FUTURE_KORU_USDT');
+  assert.equal(trimMetrics.reduceOnly, true);
+
+  const rebState = emptyRebalanceState();
+  rebState.config = { ...DEFAULT_REBALANCE_CONFIG, enabled: true, mode: 'close' };
+  assert.equal(isDueAutoRebalance(rebState, capMetrics, now), true);
+  rebState.lastAutoNyDate = '2026-12-24';
+  assert.equal(isDueAutoRebalance(rebState, capMetrics, now), false);
+
+  // 执行未知结果测试：cx-reb- 保持 pending，只按原号 lookup 结清
+  book.update(s => {
+    s.binding = { uid: '1001', fingerprint: 'fp' };
+    s.activePair = pair;
+    setOwnedSymbol(s, 'BINANCE_FUTURE_KORU_USDT', '-30');
+    setOwnedSymbol(s, 'GATE_FUTURE_EWY_USDT', '120');
+    s.rebalance = rebState;
+  });
+  const livePos: Record<string, string> = { BINANCE_FUTURE_KORU_USDT: '-30', GATE_FUTURE_EWY_USDT: '120' };
+  let lookupOrder: Order | null = null;
+  let placeCount = 0;
+  const runtime = {
+    book,
+    market: { async read() { return mkt; }, async readPair() { return mkt; } },
+    client: (guard?: () => void): CrossExClient => ({
+      async account() { return accountOf(now, { positions: { GATE: '0', BINANCE: '-30', OKX: '0' }, positionsBySymbol: { ...livePos } }); },
+      async history() { return { orders: [], trades: [] }; },
+      async place(intent) {
+        if (!guard) throw new Error('missing guard');
+        guard();
+        placeCount++;
+        assert.match(intent.text, /^cx-reb-/);
+        lookupOrder = { ...intent, id: 'reb-1', at: now, terminal: false, filled: '0', average: null, status: 'OPEN' };
+        throw new Error('timeout');
+      },
+      async lookup() { return lookupOrder; },
+      async proveMissing() {},
+      async setLeverage() {},
+    }),
+    now: () => now,
+    pause: async () => {},
+    stopping: () => false,
+    reads: privateReads(book),
+    prepareMaker: async () => undefined,
+    cancelMaker: async () => {},
+  };
+  await assert.rejects(executeRebalance(runtime, pair, { auto: true }), /未确认/);
+  assert.equal(placeCount, 1);
+  assert.ok(book.state.rebalance?.pending);
+  assert.equal(book.state.inBatch, true);
+
+  // 终态核清
+  lookupOrder = { ...lookupOrder!, terminal: true, filled: lookupOrder!.qty, average: '50', status: 'FILLED' };
+  livePos.GATE_FUTURE_EWY_USDT = new D(livePos.GATE_FUTURE_EWY_USDT).plus(lookupOrder.filled).toFixed();
+  await resolvePendingRebalance(runtime);
+  assert.equal(book.state.rebalance?.pending, null);
+  assert.equal(book.state.inBatch, false);
+  assert.equal(book.state.rebalance?.lastAutoNyDate, '2026-12-24');
+
+  // 明确拒绝不应留下 pending
+  await assert.rejects(
+    executeRebalance({
+      ...runtime,
+      client: () => ({
+        async account() { return accountOf(now, { positionsBySymbol: { ...livePos } }); },
+        async history() { return { orders: [], trades: [] }; },
+        async place() { throw new OrderRejected('拒单'); },
+        async lookup() { throw new OrderEvidence(false); },
+        async proveMissing() {},
+        async setLeverage() {},
+      }),
+    }, pair, { auto: false }),
+  );
+  assert.equal(book.state.rebalance?.pending, null);
+});
+
+test('存量 GATE +785.8 / BINANCE -785.8 账本无缝兼容并保留原归属与 l205 多标的上报', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-legacy-compat-'));
+  const ledger = openLedger(dir, () => {});
+  ledger.update(s => {
+    s.binding = { uid: '42', fingerprint: 'legacy-fp' };
+    s.owned = { GATE: '785.8', BINANCE: '-785.8', OKX: '0' };
+  });
+  ledger.close();
+
+  const now = Date.now();
+  const service = openCrossEx({
+    dir,
+    assertWriter: () => {},
+    now: () => now,
+    pause: async () => {},
+    holdLocks: async () => ({ release: () => {} }),
+    market: {
+      async read(short) {
+        return {
+          gate: quoteOf('GATE', 'GATE_FUTURE_KORU_USDT', '10', now),
+          short: quoteOf(short, `${short}_FUTURE_KORU_USDT`, '10', now),
+        };
+      },
+    },
+    clientFactory: () => ({
+      async account() {
+        return accountOf(now, {
+          uid: '42',
+          positions: { GATE: '785.8', BINANCE: '-785.8', OKX: '0' },
+          positionsBySymbol: { GATE_FUTURE_KORU_USDT: '785.8', BINANCE_FUTURE_KORU_USDT: '-785.8' },
+        });
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async place() { throw new Error('unused'); },
+      async lookup() { return null; },
+      async proveMissing() {},
+      async setLeverage() {},
+    }),
+  });
+  t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const readonly = service.readonlyState();
+  assert.deepEqual(readonly.owned, { GATE: '785.8', BINANCE: '-785.8', OKX: '0' });
+  assert.equal(readonly.ownedBySymbol?.GATE_FUTURE_KORU_USDT, '785.8');
+  assert.equal(readonly.ownedBySymbol?.BINANCE_FUTURE_KORU_USDT, '-785.8');
+
+  const claims = service.l205Claims();
+  assert.equal(claims.symbol, 'KORUUSDT');
+  assert.ok(claims.symbols?.includes('KORUUSDT'));
+});

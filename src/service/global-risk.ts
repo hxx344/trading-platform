@@ -1307,6 +1307,7 @@ export async function collectGlobalRiskOverview(
       const jobInReview = jobStatus === 'review';
 
       const ownedObj = isObj(raw) && isObj(raw.owned) ? raw.owned : null;
+      const ownedBySymbolObj = isObj(raw) && isObj(raw.ownedBySymbol) ? raw.ownedBySymbol : null;
       const ownedLegs = (['GATE', 'BINANCE', 'OKX'] as const).map(venue => ({
         venue,
         venueKey: venue.toLowerCase(),
@@ -1316,8 +1317,20 @@ export async function collectGlobalRiskOverview(
       const bnQty = ownedLegs[1]!.qty;
       const okxQty = ownedLegs[2]!.qty;
       const nonZeroOwned = ownedLegs.filter(leg => Math.abs(leg.qty) > 1e-9);
-      const hasAnyOwned = nonZeroOwned.length > 0;
-      const hasResidualOwned = hasAnyOwned && (
+      const extraSymbolLegs: { symbol: string; base: string; venueKey: string; qty: number }[] = [];
+      if (ownedBySymbolObj) {
+        const legacySet = new Set(['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT']);
+        for (const [sym, val] of Object.entries(ownedBySymbolObj)) {
+          if (legacySet.has(sym)) continue;
+          const q = numOrNull(val) ?? 0;
+          if (Math.abs(q) <= 1e-9) continue;
+          const parts = sym.split('_');
+          if (parts.length < 4) continue;
+          extraSymbolLegs.push({ symbol: sym, base: parts[2]!, venueKey: parts[0]!.toLowerCase(), qty: q });
+        }
+      }
+      const hasAnyOwned = nonZeroOwned.length > 0 || extraSymbolLegs.length > 0;
+      const hasResidualOwned = nonZeroOwned.length > 0 && extraSymbolLegs.length === 0 && (
         gateQty < -1e-9
         || bnQty > 1e-9
         || okxQty > 1e-9
@@ -1326,8 +1339,11 @@ export async function collectGlobalRiskOverview(
       );
       const nonRunningResidual = jobStatus !== 'running' && hasResidualOwned;
 
+      const rebObj = isObj(raw) && isObj(raw.rebalance) ? raw.rebalance : null;
+      const rebPendingConflict = Boolean(rebObj && isObj(rebObj.pending) && rebObj.pending.conflict === true);
       const attention = (pendingConflict ? 1 : 0)
         + (iocConflict ? 1 : 0)
+        + (rebPendingConflict ? 1 : 0)
         + (leverageBlocked ? 1 : 0)
         + (jobInReview ? 1 : 0)
         + (nonRunningResidual ? 1 : 0);
@@ -1363,6 +1379,26 @@ export async function collectGlobalRiskOverview(
           const side: 'long' | 'short' = leg.qty > 0 ? 'long' : 'short';
           // 使用独立的 gate-crossex:* 场所去重键，避免误去重用户独立 Binance / OKX 账户的 KORU 持仓
           exposure.addLeg('KORU', side, notionalUsd, `crossex:${leg.venueKey}`, `gate-crossex:${leg.venueKey}`);
+        }
+        // 非 legacy KORU 合约按真实 base 资产独立归集敞口（防止 EWY 误计入 KORU）
+        for (const extra of extraSymbolLegs) {
+          let unitPx: number | null = null;
+          if (job && Array.isArray(job.lastOrders)) {
+            for (const o of job.lastOrders) {
+              if (isObj(o) && o.symbol === extra.symbol) {
+                const avg = numOrNull(o.average) ?? numOrNull(o.price);
+                if (avg !== null && avg > 0) { unitPx = avg; break; }
+              }
+            }
+          }
+          if (unitPx === null) {
+            unpriced = true;
+            continue;
+          }
+          const notionalUsd = Math.abs(extra.qty) * unitPx;
+          if (!Number.isFinite(notionalUsd) || notionalUsd < 0.01) continue;
+          const side: 'long' | 'short' = extra.qty > 0 ? 'long' : 'short';
+          exposure.addLeg(extra.base, side, notionalUsd, `crossex:${extra.venueKey}`, `gate-crossex:${extra.venueKey}:${extra.base}`);
         }
         if (unpriced) missingSources.push('CrossEx 持仓参考价');
       }

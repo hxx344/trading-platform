@@ -180,7 +180,7 @@ function makeMorphoMarket(p: Partial<MorphoMarket> & Pick<MorphoMarket, 'marketI
   const borrow = p.borrowAssets ?? 800_000;
   const liq = p.liquidityAssets ?? Math.max(0, supply - borrow);
   return {
-    source: 'graphql',
+    source: 'rest',
     listed: true,
     collateralSymbol: 'apyUSD',
     collateralAddress: APYX_CONTRACTS.apyUsd,
@@ -354,12 +354,12 @@ export function makeAlertsSnapshot(o: AlertsSnapshotOverrides = {}): ApyxSnapsho
         utilization: o.morphoApxUtil ?? 0.80, borrowApy: 0.11, borrowApySource: 'onchain_irm', supplyApy: 0.09,
       }),
       ...(extra ? [makeMorphoMarket({
-        marketId: extra.marketId, label: extra.label, source: 'graphql',
+        marketId: extra.marketId, label: extra.label, source: 'rest',
         collateralSymbol: 'apxUSD', collateralAddress: APYX_CONTRACTS.apxUsd,
         oraclePrice: 0.99, oracleVsSpotPct: extra.oracleVsSpotPct ?? 0.5,
         supplyAssets: extra.supplyUsd, borrowAssets: extra.supplyUsd * extra.utilization,
         liquidityAssets: extra.supplyUsd * (1 - extra.utilization),
-        utilization: extra.utilization, borrowApy: extra.borrowApy, borrowApySource: 'graphql',
+        utilization: extra.utilization, borrowApy: extra.borrowApy, borrowApySource: 'rest',
         supplyApy: extra.borrowApy * extra.utilization,
       })] : []),
     ],

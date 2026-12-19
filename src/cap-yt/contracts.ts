@@ -1,5 +1,6 @@
 // Cap Pendle YT-stcUSD (Ethereum 主网 2027-03-18) 合约、活动参数与安全清洗常量（docs/cap-yt.md）。
 // 全程仅包含公开只读合约与端点，不含任何私钥或账户凭据。
+import { MORPHO_REST_API_BASE } from '../eth/morpho-rest.ts';
 
 export const CAP_YT_DB_FILE = 'cap-yt.sqlite';
 
@@ -71,7 +72,7 @@ export const CAP_YT_URLS = {
   lighterFundingUrl: 'https://mainnet.zklighter.elliot.ai/api/v1/funding-rates',
   lighterBooksUrl: 'https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails',
   variationalStatsUrl: 'https://omni-client-api.prod.ap-northeast-1.variational.io/metadata/stats',
-  morphoGraphqlUrl: 'https://blue-api.morpho.org/graphql',
+  morphoRestBaseUrl: MORPHO_REST_API_BASE,
 } as const;
 
 const ETH_ADDR_RE = /0x[0-9a-fA-F]{40,}/g;

@@ -256,6 +256,7 @@ const REQUIRED_CONFIG_KEYS = [
 ] as const;
 
 const ALLOWED_CONFIG_KEYS = new Set<string>(REQUIRED_CONFIG_KEYS);
+const MORPHO_API_SOURCE_LABEL = 'Morpho REST';
 
 function roundDigits(value: number, digits: number): number {
   const f = 10 ** digits;
@@ -820,7 +821,7 @@ export interface CapYtAlertEngine {
   recordPtScanFailure(error: string, at: number, epoch?: number): void;
   recordMorphoCreateResult(result: MorphoCreateScanResult, snapshot: CapYtSnapshotView, at: number, epoch?: number): void;
   recordMorphoCreateFailure(error: string, at: number, epoch?: number): void;
-  evaluateSnapshot(snapshot: CapYtSnapshotView, morphoMarkets: readonly CapYtMorphoMarketInput[], morphoGraphqlOk: boolean, at: number): void;
+  evaluateSnapshot(snapshot: CapYtSnapshotView, morphoMarkets: readonly CapYtMorphoMarketInput[], morphoDiscoveryComplete: boolean, at: number): void;
   summary(): CapYtAlertsSummary;
   view(): CapYtAlertsView;
   save(body: unknown): CapYtAlertsView;
@@ -1262,7 +1263,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       const sources = new Set([...(prev?.sourceLabel.split(' + ') ?? []), item.sourceLabel]);
       batchMarkets.set(item.marketId, {
         ...item,
-        label: item.sourceLabel === 'Morpho GraphQL' ? item.label : prev?.label ?? item.label,
+        label: item.sourceLabel === MORPHO_API_SOURCE_LABEL ? item.label : prev?.label ?? item.label,
         lltvPct: item.lltvPct ?? prev?.lltvPct ?? null,
         supplyUsd: item.supplyUsd ?? prev?.supplyUsd ?? null,
         oracleShort: item.oracleShort ?? prev?.oracleShort ?? null,
@@ -1535,11 +1536,11 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       morphoCreateOk = false;
       morphoCreateError = error.slice(0, 180);
     },
-    evaluateSnapshot(snapshot, morphoMarkets, morphoGraphqlOk, at) {
+    evaluateSnapshot(snapshot, morphoMarkets, morphoDiscoveryComplete, at) {
       if (!ensureStatesLoaded(at)) return;
       const cfg = configRecord.config;
-      // 首次成功读取 Morpho GraphQL 时静默纳入既有市场建立基线，避免对已部署的测试池或历史池误报“新池上线”
-      if (morphoGraphqlOk && !knownMorphoMeta.initialized) {
+      // 首次成功读取 Morpho REST 时静默纳入既有市场建立基线，避免对已部署的测试池或历史池误报“新池上线”
+      if (morphoDiscoveryComplete && !knownMorphoMeta.initialized) {
         for (const m of morphoMarkets) {
           const id = m.marketId.toLowerCase();
           if (!batchMarkets.has(id) && !pendingNewMarketRetries.has(id)) knownMorphoSet.add(id);
@@ -1554,7 +1555,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       const cooldownMs = cfg.cooldownMinutes * 60_000;
       const hyst = cfg.hysteresisPct;
 
-      // 1a. Morpho 新借贷池（GraphQL 发现路径，补充链上 CreateMarket；源失效时不凭旧缓存误报）
+      // 1a. Morpho 新借贷池（Morpho REST 发现路径，补充链上 CreateMarket；源失效时不凭旧缓存误报）
       if (cfg.morphoNewMarketEnabled && knownMorphoMeta.initialized && snapshot.sources.morpho.ok) {
         for (const m of morphoMarkets) {
           const idLower = m.marketId.toLowerCase();
@@ -1565,18 +1566,18 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
             lltvPct: m.lltv !== null ? roundDigits(m.lltv * 100, 2) : null,
             supplyUsd: m.supplyUsd,
             oracleShort: m.oracle ? shortHex(m.oracle, 6, 4) : null,
-            sourceLabel: m.source === 'onchain' ? '链上核心池' : 'Morpho GraphQL',
+            sourceLabel: m.source === 'onchain' ? '链上核心池' : MORPHO_API_SOURCE_LABEL,
           }, snapshot, at);
         }
       }
 
-      // 1b. Morpho 借贷池流动性激活（总存款 USD 达标；仅当 Morpho 数据源有效时评估，GraphQL 降级时仅评估链上实时核心池）
+      // 1b. Morpho 借贷池流动性激活（总存款 USD 达标；仅当 Morpho 数据源有效时评估，API 降级时仅评估链上实时核心池）
       if (cfg.morphoSupplyMinUsd !== null && snapshot.sources.morpho.ok) {
-        const graphqlFresh = morphoGraphqlOk || !snapshot.sources.morpho.error;
+        const discoveryFresh = morphoDiscoveryComplete || !snapshot.sources.morpho.error;
         const threshold = cfg.morphoSupplyMinUsd;
         const rearm = hyst > 0 ? threshold * (1 - Math.min(50, hyst) / 100) : threshold - 0.01;
         for (const m of morphoMarkets) {
-          if (!graphqlFresh && (!m.isCore || !snapshot.sources.rpc.ok)) continue;
+          if (!discoveryFresh && (!m.isCore || !snapshot.sources.rpc.ok)) continue;
           if (m.supplyUsd === null || !Number.isFinite(m.supplyUsd)) continue;
           const idShort = shortHex(m.marketId, 6, 4);
           const lltvText = m.lltv !== null ? `${(m.lltv * 100).toFixed(0)}%` : '--';

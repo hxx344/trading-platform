@@ -276,17 +276,17 @@ test('createCapYtAlertEngine：Morpho 冷启动基线、新池上线、放量激
       // 开启告警
       engine.save({ expectedRevision: 0, config: { ...DEFAULT_CAP_YT_ALERT_CONFIG, enabled: true } });
 
-      const coreMarket = makeMorphoMarket({ source: 'onchain_graphql', supplyUsd: 10 });
+      const coreMarket = makeMorphoMarket({ source: 'onchain_rest', supplyUsd: 10 });
 
-      // 首次 GraphQL 成功静默建立基线，不误报既有核心测试池
+      // 首次 Morpho REST 成功静默建立基线，不误报既有核心测试池
       engine.beginPollBatch();
       engine.evaluateSnapshot(makeSnapshot({ now, morphoMarkets: [coreMarket] }), [coreMarket], true, now);
       engine.flushPollBatch(makeSnapshot({ now, morphoMarkets: [coreMarket] }), now);
       assert.equal(sent.length, 0);
 
-      // 核心池总存款达到 $150,000（>= $100,000）+ GraphQL 发现新池 -> 单拍合并为一张卡片
+      // 核心池总存款达到 $150,000（>= $100,000）+ Morpho REST 发现新池 -> 单拍合并为一张卡片
       now += 60_000;
-      const activeCore = makeMorphoMarket({ source: 'onchain_graphql', supplyUsd: 150_000, borrowUsd: 90_000, utilization: 0.6 });
+      const activeCore = makeMorphoMarket({ source: 'onchain_rest', supplyUsd: 150_000, borrowUsd: 90_000, utilization: 0.6 });
       const newMarket = makeMorphoMarket({
         marketId: NEW_MARKET_ID,
         label: 'PT-stcUSD / USDT',
@@ -295,7 +295,7 @@ test('createCapYtAlertEngine：Morpho 冷启动基线、新池上线、放量激
         lltv: 0.915,
         supplyUsd: 50_000,
         oracle: NEW_ORACLE,
-        source: 'graphql',
+        source: 'rest',
       });
       const snap2 = makeSnapshot({ now, morphoMarkets: [activeCore, newMarket] });
       engine.beginPollBatch();
@@ -378,7 +378,7 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
       const snap = makeSnapshot({ now });
       const buyTx1 = txHashOf('aa11');
       const blockTime = now - 5_000;
-      // 首轮 GraphQL 失败。下一轮有链上建池证据的市场不能被首次成功的静默基线吞掉。
+      // 首轮 Morpho REST 失败。下一轮有链上建池证据的市场不能被首次成功的静默基线吞掉。
       engine.evaluateSnapshot(snap, [], false, now);
       engine.beginPollBatch();
       engine.recordPtScanResult({
@@ -410,9 +410,9 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
         droppedBlocks: 0,
         endpointLabel: 'mock-rpc',
       }, snap, now, morphoRange!.epoch);
-      engine.evaluateSnapshot(snap, [makeMorphoMarket({ marketId: NEW_MARKET_ID.toUpperCase(), source: 'graphql', supplyUsd: 12500 })], true, now);
+      engine.evaluateSnapshot(snap, [makeMorphoMarket({ marketId: NEW_MARKET_ID.toUpperCase(), source: 'rest', supplyUsd: 12500 })], true, now);
       engine.flushPollBatch(snap, now);
-      assert.equal(engine.view().history.filter(item => item.kind === 'morpho_new_market').length, 1, '同轮链上与 GraphQL 发现的同一池只入队一次');
+      assert.equal(engine.view().history.filter(item => item.kind === 'morpho_new_market').length, 1, '同轮链上与 Morpho REST 发现的同一池只入队一次');
       assert.equal(engine.view().history.find(item => item.kind === 'morpho_new_market')!.value, 12500);
 
       assert.equal(sent.length, 0);
@@ -461,7 +461,7 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
       assert.equal(sent.length, 1);
       assert.equal(engine.view().history.length, histCountBeforeRetry + 2, '重叠重扫与重试队列合并，每种事件只记一次');
       assert.match(JSON.stringify(sent[0]), /CreateMarket/);
-      assert.match(JSON.stringify(sent[0]), /Morpho GraphQL/);
+      assert.match(JSON.stringify(sent[0]), /Morpho REST/);
       assert.equal(engine.view().history[0]!.delivered, 'sent');
 
       // 5 分钟内再买 260,000 PT -> 累计 560,000 PT >= 500,000 PT 触发单笔 + 5m 窗口告警
@@ -537,7 +537,7 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
 
       const secondId = '0x' + '57'.repeat(32);
       engine.beginPollBatch();
-      engine.evaluateSnapshot(snap, [makeMorphoMarket({ marketId: secondId, source: 'graphql', supplyUsd: 7300 })], true, now);
+      engine.evaluateSnapshot(snap, [makeMorphoMarket({ marketId: secondId, source: 'rest', supplyUsd: 7300 })], true, now);
       engine.recordMorphoCreateResult({
         events: [{
           blockNumber: 22_000_025, logIndex: 1, txHash: txHashOf('cc44'), marketId: secondId,
@@ -549,7 +549,7 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
       engine.flushPollBatch(snap, now);
       assert.equal(engine.view().history.filter(item => item.kind === 'morpho_new_market' && item.value === 7300).length, 1);
       assert.match(JSON.stringify(sent.at(-1)), /CreateMarket/);
-      assert.match(JSON.stringify(sent.at(-1)), /Morpho GraphQL/);
+      assert.match(JSON.stringify(sent.at(-1)), /Morpho REST/);
     } finally {
       store.close();
     }
@@ -1034,8 +1034,8 @@ test('capYtHttp 告警三路由端到端：只读令牌 403、会话读写、409
         async fetchMorphoMarkets() {
           return {
             ok: true,
-            graphqlOk: true,
-            markets: [makeMorphoMarket({ source: 'onchain_graphql' })],
+            discoveryComplete: true,
+            markets: [makeMorphoMarket({ source: 'onchain_rest' })],
             detail: 'mock',
             error: null,
           };
@@ -1162,9 +1162,12 @@ function encodeAggregate3Return(items: Array<{ success: boolean; dataHex: string
   return '0x' + abiWordUint(32n) + abiWordUint(BigInt(n)) + heads.join('') + tails.join('');
 }
 
-test('createCapYtClients：Multicall3 解码、Morpho GraphQL 正常/429 降级与 eth_getLogs 截断/ABI 解码', async () => {
+test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST 正常/429 降级与 eth_getLogs 截断/ABI 解码', async () => {
   let now = Date.UTC(2026, 11, 10, 16, 0, 0);
-  let graphqlMode: 'ok' | '429' = 'ok';
+  let restMode: 'ok' | '429' = 'ok';
+  let irmOk = true;
+  const USDT_ADDR = '0xdac17f958d2ee523a2206206994597c13d831ec7';
+  const coreIdLower = CAP_YT_MORPHO_CORE_MARKET.marketId.toLowerCase();
   const logChunks: Array<{ from: string; to: string; topic0: string }> = [];
 
   const clients = createCapYtClients({
@@ -1172,56 +1175,77 @@ test('createCapYtClients：Multicall3 解码、Morpho GraphQL 正常/429 降级�
     now: () => now,
     fetchImpl: async (url, init) => {
       const urlStr = String(url);
-      if (urlStr === CAP_YT_URLS.morphoGraphqlUrl) {
-        if (graphqlMode === '429') {
+      if (urlStr.startsWith(CAP_YT_URLS.morphoRestBaseUrl)) {
+        if (restMode === '429') {
           return new Response('rate limited', { status: 429 });
         }
-        return new Response(JSON.stringify({
-          data: {
-            markets: {
-              items: [
-                {
-                  marketId: CAP_YT_MORPHO_CORE_MARKET.marketId,
-                  listed: true,
-                  lltv: '860000000000000000',
-                  oracleAddress: CAP_YT_CONTRACTS.morphoPtUsdcOracle,
-                  collateralAsset: { address: CAP_YT_CONTRACTS.pt, symbol: 'PT-stcUSD', decimals: 18 },
-                  loanAsset: { address: CAP_YT_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
-                  state: {
-                    supplyAssets: '150000000000',
-                    borrowAssets: '60000000000',
-                    liquidityAssets: '90000000000',
-                    supplyAssetsUsd: 150_000,
-                    borrowAssetsUsd: 60_000,
-                    liquidityAssetsUsd: 90_000,
-                    utilization: 0.4,
-                    supplyApy: 0.032,
-                    borrowApy: 0.085,
-                  },
-                },
-                {
-                  marketId: NEW_MARKET_ID,
-                  listed: false,
-                  lltv: '915000000000000000',
-                  oracleAddress: NEW_ORACLE,
-                  collateralAsset: { address: CAP_YT_CONTRACTS.pt, symbol: 'PT-stcUSD', decimals: 18 },
-                  loanAsset: { address: '0xdac17f958d2ee523a2206206994597c13d831ec7', symbol: 'USDT', decimals: 6 },
-                  state: {
-                    supplyAssets: '20000000000',
-                    borrowAssets: '0',
-                    liquidityAssets: '20000000000',
-                    supplyAssetsUsd: 20_000,
-                    borrowAssetsUsd: 0,
-                    liquidityAssetsUsd: 20_000,
-                    utilization: 0,
-                    supplyApy: 0,
-                    borrowApy: 0,
-                  },
-                },
-              ],
+        const u = new URL(urlStr);
+        if (u.pathname === '/v0/blue/markets') {
+          const coreItem = {
+            chain_id: 1,
+            market_id: coreIdLower,
+            loan_token: CAP_YT_CONTRACTS.usdc,
+            collateral_token: CAP_YT_CONTRACTS.pt,
+            oracle_address: CAP_YT_CONTRACTS.morphoPtUsdcOracle,
+            irm_address: CAP_YT_MORPHO_CORE_MARKET.irm,
+            lltv_wad: '860000000000000000',
+          };
+          const extraItem = {
+            chain_id: 1,
+            market_id: NEW_MARKET_ID,
+            loan_token: USDT_ADDR,
+            collateral_token: CAP_YT_CONTRACTS.pt,
+            oracle_address: NEW_ORACLE,
+            irm_address: CAP_YT_MORPHO_CORE_MARKET.irm,
+            lltv_wad: '915000000000000000',
+          };
+          const data = u.searchParams.get('listed') === 'true' ? [coreItem] : [coreItem, extraItem];
+          return new Response(JSON.stringify({ data, cursor: null }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.pathname === `/v0/blue/markets/1:${coreIdLower}/state`) {
+          return new Response(JSON.stringify({
+            data: {
+              chain_id: 1,
+              market_id: coreIdLower,
+              last_accrual_timestamp: Math.floor(now / 1000),
+              total_supply_assets: '150000000000',
+              total_supply_shares: '150000000000',
+              total_borrow_assets: '60000000000',
+              total_borrow_shares: '60000000000',
+              fee_wad: '0',
+              rate_at_target_per_second_wad: '2000000000',
             },
-          },
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.pathname === `/v0/blue/markets/1:${NEW_MARKET_ID}/state`) {
+          return new Response(JSON.stringify({
+            data: {
+              chain_id: 1,
+              market_id: NEW_MARKET_ID,
+              last_accrual_timestamp: Math.floor(now / 1000),
+              total_supply_assets: '20000000000',
+              total_supply_shares: '20000000000',
+              total_borrow_assets: '0',
+              total_borrow_shares: '0',
+              fee_wad: '0',
+              rate_at_target_per_second_wad: '0',
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.pathname === `/v0/tokens/1:${USDT_ADDR}`) {
+          return new Response(JSON.stringify({
+            data: { chain_id: 1, address: USDT_ADDR, symbol: 'USDT', decimals: 6 },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.pathname === `/v0/tokens/1:${USDT_ADDR}/price` || u.pathname === `/v0/tokens/1:${CAP_YT_CONTRACTS.usdc.toLowerCase()}/price`) {
+          return new Response(JSON.stringify({
+            data: { chain_id: 1, price: 1 },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        throw new Error(`unexpected Morpho REST path: ${u.pathname}`);
       }
 
       const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] };
@@ -1239,6 +1263,9 @@ test('createCapYtClients：Multicall3 解码、Morpho GraphQL 正常/429 降级�
           { success: true, dataHex: '0x' + abiWordUint(22_000_500n) }, // blockNumber
           { success: true, dataHex: '0x' + abiWordUint(1_796_918_400n) }, // blockTimestamp
           { success: true, dataHex: '0x' + morphoTuple }, // MorphoBlue.market(coreId)
+          irmOk
+            ? { success: true, dataHex: '0x' + abiWordUint(2_536_783_358n) } // AdaptiveCurveIrm.rateAtTarget(coreId)
+            : { success: false, dataHex: '0x' },
           { success: true, dataHex: '0x' + abiWordUint(500_000n * 10n ** 18n) }, // balanceOf(BUYER_A)
         ]);
         return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: encoded }), {
@@ -1315,7 +1342,7 @@ test('createCapYtClients：Multicall3 解码、Morpho GraphQL 正常/429 降级�
     },
   });
 
-  // 1. Multicall3 一次解码 totalSupply + blockNumber + blockTimestamp + morphoCore + balanceOf
+  // 1. Multicall3 一次解码 totalSupply + blockNumber + blockTimestamp + morphoCore + rateAtTarget + balanceOf
   const onchain = await clients.fetchOnchainYt([BUYER_A]);
   assert.equal(onchain.totalSupply, 18_860_000);
   assert.equal(onchain.blockNumber, 22_000_500);
@@ -1325,29 +1352,48 @@ test('createCapYtClients：Multicall3 解码、Morpho GraphQL 正常/429 降级�
   assert.equal(onchain.morphoCore!.supplyUsd, 250_000);
   assert.equal(onchain.morphoCore!.borrowUsd, 100_000);
   assert.equal(onchain.morphoCore!.utilization, 0.4);
+  assert.ok((onchain.morphoCore!.borrowApy ?? 0) > 0, '链上 rateAtTarget 应算得有效借款 APY');
+  assert.ok((onchain.morphoCore!.supplyApy ?? 0) > 0, '链上 rateAtTarget 应算得有效存款 APY');
 
-  // 2. Morpho GraphQL 正常合并链上核心池实时数据 + 发现额外市场
+  // 1b. 若 slot[4] rateAtTarget 失败，balances 与 morphoCore 余额仍正常解码，APY 优雅退回 null
+  irmOk = false;
+  const onchainNoIrm = await clients.fetchOnchainYt([BUYER_A]);
+  assert.equal(onchainNoIrm.balances.get(BUYER_A), 500_000);
+  assert.equal(onchainNoIrm.morphoCore!.supplyUsd, 250_000);
+  assert.equal(onchainNoIrm.morphoCore!.borrowApy, null);
+  assert.equal(onchainNoIrm.morphoCore!.supplyApy, null);
+  irmOk = true;
+
+  // 2. Morpho REST 正常合并链上核心池实时数据 + 发现额外市场（链上 IRM 优先，缺失时由 REST 回填）
   const morphoOk = await clients.fetchMorphoMarkets!(onchain.morphoCore!);
   assert.equal(morphoOk.ok, true);
-  assert.equal(morphoOk.graphqlOk, true);
+  assert.equal(morphoOk.discoveryComplete, true);
   assert.equal(morphoOk.markets.length, 2);
   const coreMerged = morphoOk.markets.find(m => m.isCore)!;
-  assert.equal(coreMerged.source, 'onchain_graphql');
-  assert.equal(coreMerged.supplyUsd, 250_000, '链上实时存款优先于延迟 GraphQL 存款');
-  assert.equal(coreMerged.borrowApy, 0.085);
+  assert.equal(coreMerged.source, 'onchain_rest');
+  assert.equal(coreMerged.supplyUsd, 250_000, '链上实时存款优先于延迟 REST 存款');
+  assert.equal(coreMerged.borrowApy, onchain.morphoCore!.borrowApy);
+  const extraMerged = morphoOk.markets.find(m => !m.isCore)!;
+  assert.equal(extraMerged.source, 'rest');
+  assert.equal(extraMerged.loanSymbol, 'USDT');
+  assert.equal(extraMerged.supplyUsd, 20_000);
 
-  // 3. Morpho GraphQL 429 限流 -> 降级保留链上核心池并进入冷却
-  graphqlMode = '429';
+  const morphoFallbackApy = await clients.fetchMorphoMarkets!(onchainNoIrm.morphoCore!);
+  assert.ok((morphoFallbackApy.markets.find(m => m.isCore)!.borrowApy ?? 0) > 0, '链上 IRM 缺省时由 REST 回填 APY');
+
+  // 3. Morpho REST 429 限流 -> 降级保留链上核心池并进入冷却
+  restMode = '429';
   const morpho429 = await clients.fetchMorphoMarkets!(onchain.morphoCore!);
   assert.equal(morpho429.ok, true);
-  assert.equal(morpho429.graphqlOk, false);
+  assert.equal(morpho429.discoveryComplete, false);
   assert.equal(morpho429.markets.length, 1);
   assert.equal(morpho429.markets[0]!.supplyUsd, 250_000);
+  assert.equal(morpho429.markets[0]!.borrowApy, onchain.morphoCore!.borrowApy, '纯链上降级仍保留链上实时 APY');
 
-  // 冷却期内不再打 GraphQL，直接回退链上核心池
-  graphqlMode = 'ok';
+  // 冷却期内不再打 Morpho REST，直接回退链上核心池
+  restMode = 'ok';
   const morphoCooldown = await clients.fetchMorphoMarkets!(onchain.morphoCore!);
-  assert.equal(morphoCooldown.graphqlOk, false);
+  assert.equal(morphoCooldown.discoveryComplete, false);
   assert.ok(morphoCooldown.detail.includes('冷却中'));
 
   // 4. PT Transfer 日志扫描：超出 120 块自动截断并分成 3 段 × 40 块
@@ -1371,7 +1417,7 @@ test('createCapYtClients：Multicall3 解码、Morpho GraphQL 正常/429 降级�
   assert.equal(createScan.events[0]!.oracle, NEW_ORACLE);
 });
 
-test('morpho_liquidity_active 源健康守卫：Morpho 断源/过期不触发也不误报恢复，GraphQL 降级时仅评估链上实时核心池', async () => {
+test('morpho_liquidity_active 源健康守卫：Morpho 断源/过期不触发也不误报恢复，API 降级时仅评估链上实时核心池', async () => {
   await withTempDir('tp-capyt-morpho-guard-', dir => {
     const t0 = CAP_YT_CAMPAIGN.startMs + 20 * 86_400_000;
     const notifications: string[] = [];
@@ -1404,7 +1450,7 @@ test('morpho_liquidity_active 源健康守卫：Morpho 断源/过期不触发也
       const coreLow = makeMorphoMarket({ marketId: CAP_YT_MORPHO_CORE_MARKET.marketId, isCore: true, supplyUsd: 20_000 });
       const coreHigh = makeMorphoMarket({ marketId: CAP_YT_MORPHO_CORE_MARKET.marketId, isCore: true, supplyUsd: 200_000 });
       const extraId = '0x' + 'ab'.repeat(32);
-      const extraHigh = makeMorphoMarket({ marketId: extraId, isCore: false, source: 'graphql', label: 'PT-stcUSD / USDT', supplyUsd: 250_000 });
+      const extraHigh = makeMorphoMarket({ marketId: extraId, isCore: false, source: 'rest', label: 'PT-stcUSD / USDT', supplyUsd: 250_000 });
 
       // 1) sources.morpho.ok === false 时即使缓存列表达标也严禁触发告警
       const deadSnap = makeSnapshot({ now: t0, morphoMarkets: [coreHigh, extraHigh] });
@@ -1414,9 +1460,9 @@ test('morpho_liquidity_active 源健康守卫：Morpho 断源/过期不触发也
       engine.flushPollBatch(deadSnap, t0);
       assert.equal(notifications.length, 0, 'Morpho 源失效时不得触发 morpho_liquidity_active');
 
-      // 2) GraphQL 降级（morpho.ok=true 但 error 非空、morphoGraphqlOk=false）：仅评估链上实时核心池，跳过旧非核心池
+      // 2) Morpho API 降级（morpho.ok=true 但 error 非空、morphoDiscoveryComplete=false）：仅评估链上实时核心池，跳过旧非核心池
       const degradedSnap = makeSnapshot({ now: t0 + 10_000, morphoMarkets: [coreHigh, extraHigh] });
-      degradedSnap.sources.morpho = { ok: true, at: t0 + 10_000, error: 'Morpho GraphQL 500' };
+      degradedSnap.sources.morpho = { ok: true, at: t0 + 10_000, error: 'Morpho REST HTTP 500' };
       engine.beginPollBatch();
       engine.evaluateSnapshot(degradedSnap, [coreHigh, extraHigh], false, t0 + 10_000);
       engine.flushPollBatch(degradedSnap, t0 + 10_000);

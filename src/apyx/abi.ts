@@ -291,7 +291,7 @@ export function scaleBigInt(raw: bigint, decimals: number, fracDigits = 8): numb
   return sign * num;
 }
 
-/** 从 JSON 数值或整数字符串安全解析 BigInt（兼容 Morpho GraphQL 6 位数值与 18 位字符串）。 */
+/** 从 JSON 数值或整数字符串安全解析 BigInt（兼容 Morpho API / 链上 6 位数值与 18 位字符串）。 */
 export function parseRawBigInt(value: unknown): bigint | null {
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number') {

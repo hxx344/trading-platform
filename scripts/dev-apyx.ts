@@ -262,7 +262,7 @@ const feed = createApyxFeed({
         {
           marketId: MORPHO_CORE_MARKETS[0].marketId.toLowerCase(),
           label: 'apyUSD / USDC',
-          source: 'graphql',
+          source: 'rest',
           listed: true,
           collateralSymbol: 'apyUSD',
           collateralAddress: APYX_CONTRACTS.apyUsd,
@@ -284,7 +284,7 @@ const feed = createApyxFeed({
         {
           marketId: MORPHO_CORE_MARKETS[1].marketId.toLowerCase(),
           label: 'apyUSD / apxUSD',
-          source: 'graphql',
+          source: 'rest',
           listed: true,
           collateralSymbol: 'apyUSD',
           collateralAddress: APYX_CONTRACTS.apyUsd,

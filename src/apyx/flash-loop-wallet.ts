@@ -1875,7 +1875,7 @@ export async function readFlashLoopOnchainState(
       }
     }
 
-    // 若未算得或调用方要求直读 AdaptiveCurveIrm.borrowRateView，同块补读一次（消除 GraphQL 退场单点）
+    // 若未算得或调用方要求直读 AdaptiveCurveIrm.borrowRateView，同块补读一次（消除外部 API 退场单点）
     if (inlineMorphoMarket && (inlineBorrowApyPct === null || options.directBorrowRateView) && marketSpec) {
       const mp = marketSpec.key === 'apyusd-apxusd' ? APYX_MORPHO_APY_APX_MARKET_PARAMS : APYX_MORPHO_MARKET_PARAMS;
       try {

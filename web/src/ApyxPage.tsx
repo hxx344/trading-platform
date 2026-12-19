@@ -781,7 +781,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
                     <div className="apyx-market-cell">
                       <strong>{m.label}</strong>
                       <span className={`apyx-pill ${m.source === 'onchain_fallback' ? 'warn' : m.source === 'onchain_irm' ? 'ok' : 'muted'}`}>
-                        {m.source === 'onchain_fallback' ? '链上兜底' : m.source === 'onchain_irm' ? '链上 IRM' : 'GraphQL'}
+                        {m.source === 'onchain_fallback' ? '链上兜底' : m.source === 'onchain_irm' ? '链上 IRM' : 'Morpho API'}
                       </span>
                     </div>
                     <small className="apyx-cell-sub">{fmtShortAddr(m.marketId)}</small>

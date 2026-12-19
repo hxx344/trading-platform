@@ -43,7 +43,7 @@ export const CAP_YT_STALE_AFTER_MS = CAP_YT_PRICE_MAX_AGE_MS;
 // 读取时按当前时刻重算按时间外推的字段（已累计 $CAP、全网累计已发、剩余池、剩余天数），避免两次采集之间数值冻结。
 const CAP_YT_VIEW_REBUILD_MS = 1_000;
 const CAP_YT_TIMESERIES_TTL_MS = 5 * 60_000;
-const CAP_YT_MORPHO_GRAPHQL_MIN_INTERVAL_MS = 60_000;
+const CAP_YT_MORPHO_MIN_INTERVAL_MS = 60_000;
 
 export interface CapYtLoopContext {
   stopped(): boolean;
@@ -67,7 +67,7 @@ export interface CapYtFeedOptions {
   activeViewerTtlMs?: number;
   refreshCooldownMs?: number;
   staleAfterMs?: number;
-  morphoGraphqlMinIntervalMs?: number;
+  morphoMinIntervalMs?: number;
 }
 
 export interface CapYtOverviewStatus {
@@ -151,7 +151,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   const activeViewerTtlMs = options.activeViewerTtlMs ?? CAP_YT_ACTIVE_VIEWER_TTL_MS;
   const refreshCooldownMs = options.refreshCooldownMs ?? CAP_YT_REFRESH_COOLDOWN_MS;
   const staleAfterMs = options.staleAfterMs ?? CAP_YT_STALE_AFTER_MS;
-  const morphoGraphqlMinIntervalMs = options.morphoGraphqlMinIntervalMs ?? CAP_YT_MORPHO_GRAPHQL_MIN_INTERVAL_MS;
+  const morphoMinIntervalMs = options.morphoMinIntervalMs ?? CAP_YT_MORPHO_MIN_INTERVAL_MS;
 
   const store = options.store ?? createCapYtStore({ dir: options.dir, log });
   const clients = options.clients ?? createCapYtClients({ now });
@@ -160,7 +160,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   const stopController = new AbortController();
   let lastViewerAt = 0;
   let lastManualRefreshAt = 0;
-  let lastMorphoGraphqlAt = 0;
+  let lastMorphoAt = 0;
   let inflightPoll: Promise<CapYtSnapshotView> | null = null;
   let wakeTimer: (() => void) | null = null;
 
@@ -257,7 +257,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       return {
         ...m,
         isCore: true,
-        source: (m.source === 'onchain' ? 'onchain' : 'onchain_graphql') as CapYtMorphoMarketInput['source'],
+        source: (m.source === 'onchain' ? 'onchain' : 'onchain_rest') as CapYtMorphoMarketInput['source'],
         supplyAssets: onchainCore.supplyAssets ?? m.supplyAssets,
         borrowAssets: onchainCore.borrowAssets ?? m.borrowAssets,
         liquidityAssets: onchainCore.liquidityAssets ?? m.liquidityAssets,
@@ -265,6 +265,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         borrowUsd: onchainCore.borrowUsd ?? m.borrowUsd,
         liquidityUsd: onchainCore.liquidityUsd ?? m.liquidityUsd,
         utilization: onchainCore.utilization ?? m.utilization,
+        borrowApy: onchainCore.borrowApy ?? m.borrowApy,
+        supplyApy: onchainCore.supplyApy ?? m.supplyApy,
       };
     });
     if (!matched) next.unshift({ ...onchainCore, marketId: idLower, isCore: true });
@@ -489,8 +491,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       ? rpcRes.value.blockNumber
       : null;
     const onchainMorphoCore = rpcRes.ok && !badBlock ? (rpcRes.value.morphoCore ?? null) : null;
-    const shouldFetchMorphoGraphql = Boolean(clients.fetchMorphoMarkets)
-      && (forceMorpho || lastMorphoGraphqlAt === 0 || startedAt - lastMorphoGraphqlAt >= morphoGraphqlMinIntervalMs);
+    const shouldFetchMorpho = Boolean(clients.fetchMorphoMarkets)
+      && (forceMorpho || lastMorphoAt === 0 || startedAt - lastMorphoAt >= morphoMinIntervalMs);
     // PT 日志只要求链头有效且新鲜，与钱包余额所需的 Cap 资格快照时间无关。
     const ptHeadMaxAgeMs = Math.min(staleAfterMs, CAP_YT_STALE_AFTER_MS);
     const ptHeadOk = rpcRes.ok && currentBlock !== null && Number.isSafeInteger(currentBlock)
@@ -504,7 +506,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       : null;
 
     const [morphoRes, ptScanRes, mcScanRes] = await Promise.all([
-      shouldFetchMorphoGraphql && clients.fetchMorphoMarkets
+      shouldFetchMorpho && clients.fetchMorphoMarkets
         ? clients.fetchMorphoMarkets(onchainMorphoCore, pollSignal).then(
             value => ({ ok: true as const, value }),
             error => ({ ok: false as const, error }),
@@ -529,14 +531,14 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     }
 
     let nextMorphoMarkets: CapYtMorphoMarketInput[] = overlayOnchainCore(collected.morphoMarkets, onchainMorphoCore);
-    let morphoGraphqlOk = false;
+    let morphoDiscoveryComplete = false;
     let nextMorphoHealth: CapYtSourceHealth = collected.sources.morpho;
     const morphoCoreAt = blockAt ?? startedAt;
     if (morphoRes) {
       if (morphoRes.ok) {
-        if (morphoRes.value.graphqlOk) {
-          lastMorphoGraphqlAt = startedAt;
-          morphoGraphqlOk = true;
+        if (morphoRes.value.discoveryComplete) {
+          lastMorphoAt = startedAt;
+          morphoDiscoveryComplete = true;
           nextMorphoMarkets = morphoRes.value.markets;
           nextMorphoHealth = {
             ok: morphoRes.value.ok,
@@ -545,13 +547,13 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
             detail: morphoRes.value.detail,
           };
         } else {
-          // GraphQL 降级或冷却时保留已发现的多池列表并用最新链上核心池覆盖，绝不以单池覆写多池，同时保留降级错误。
+          // Morpho API 降级或冷却时保留已发现的多池列表并用最新链上核心池覆盖，绝不以单池覆写多池，同时保留降级错误。
           const hasFreshCore = onchainMorphoCore !== null;
           nextMorphoHealth = {
             ok: hasFreshCore,
             at: hasFreshCore ? morphoCoreAt : collected.sources.morpho.at,
-            error: morphoRes.value.error ?? 'Morpho GraphQL 读取失败',
-            detail: hasFreshCore ? `链上核心池（${nextMorphoMarkets.length} 池，GraphQL 降级）` : morphoRes.value.detail,
+            error: morphoRes.value.error ?? 'Morpho REST API 读取失败',
+            detail: hasFreshCore ? `链上核心池（${nextMorphoMarkets.length} 池，Morpho API 降级）` : morphoRes.value.detail,
           };
         }
       } else {
@@ -560,7 +562,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
           ok: hasFreshCore,
           at: hasFreshCore ? morphoCoreAt : collected.sources.morpho.at,
           error: sanitizeCapYtError(morphoRes.error, 'Morpho 市场读取失败'),
-          detail: hasFreshCore ? `链上核心池（${nextMorphoMarkets.length} 池，GraphQL 降级）` : undefined,
+          detail: hasFreshCore ? `链上核心池（${nextMorphoMarkets.length} 池，Morpho API 降级）` : undefined,
         };
       }
     } else if (onchainMorphoCore) {
@@ -621,7 +623,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
           alerts.recordMorphoCreateFailure(sanitizeCapYtError(mcScanRes.error, 'Morpho 建池扫描失败'), finishedAt, mcRange.epoch);
         }
       }
-      alerts.evaluateSnapshot(cachedSnapshot, nextMorphoMarkets, morphoGraphqlOk, finishedAt);
+      alerts.evaluateSnapshot(cachedSnapshot, nextMorphoMarkets, morphoDiscoveryComplete, finishedAt);
     } finally {
       alerts.flushPollBatch(cachedSnapshot, finishedAt);
     }

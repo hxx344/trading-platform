@@ -1023,7 +1023,7 @@ test('P2：旧版 15 键 apyx.sqlite 告警配置向后兼容升级 + 6 类新�
   }), clock);
   assert.equal(sent.length, 0);
 
-  // 3) 同时触发 5 项数值前兆告警 + GraphQL 高 TVL 新池高利率（低 TVL 新池忽略）；
+  // 3) 同时触发 5 项数值前兆告警 + Morpho REST 高 TVL 新池高利率（低 TVL 新池忽略）；
   //    STRC 极端负资金费需连续 2 个不同时间戳样本确认，首轮不误报，次轮新样本确认触发
   clock += 30_000;
   const breachParams = {
@@ -1064,7 +1064,7 @@ test('P2：旧版 15 键 apyx.sqlite 告警配置向后兼容升级 + 6 类新�
   assert.equal(
     engine.view().history.filter(h => h.kind === 'morpho_borrow_apy_high').length,
     2,
-    '应同时覆盖核心池与 GraphQL 高 TVL 新池',
+    '应同时覆盖核心池与 Morpho REST 高 TVL 新池',
   );
   assert.equal(
     engine.view().history.find(h => h.kind === 'apy_vault_rate_drawdown')?.severity,
@@ -1679,7 +1679,7 @@ test('飞书卡片样式与同轮跨步骤合并：砸盘 + Morpho 偏离单卡�
   bigSnap.morpho.markets = Array.from({ length: 24 }, (_, idx) => ({
     marketId: `0x${String(idx + 1).padStart(64, '0')}`,
     label: `apyUSD / USDC 高 TVL 扩展测试市场 #${idx + 1}`,
-    source: 'graphql' as const,
+    source: 'rest' as const,
     listed: true,
     collateralSymbol: 'apyUSD',
     collateralAddress: APYX_CONTRACTS.apyUsd,
@@ -1696,7 +1696,7 @@ test('飞书卡片样式与同轮跨步骤合并：砸盘 + Morpho 偏离单卡�
     liquidityUsd: 40_000,
     utilization: 0.985,
     borrowApy: 0.95,
-    borrowApySource: 'graphql' as const,
+    borrowApySource: 'rest' as const,
     supplyApy: 0.9,
   }));
   bigEngine.evaluateSnapshot(bigSnap, clock);

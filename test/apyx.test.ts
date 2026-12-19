@@ -240,9 +240,53 @@ test('RPC Multicall3 正常解码、$500k 局部回退、币种校验、Curve �
   assert.equal(badSnap.curves.apxUsdc.math, null);
 });
 
-test('Morpho GraphQL 解析与故障时自动切回链上核心市场兜底', async () => {
+function restMarketRow(index: number, overrides: Partial<{
+  market_id: string;
+  collateral_token: string;
+  loan_token: string;
+  lltv_wad: string;
+  irm_address: string;
+  oracle_address: string;
+}> = {}) {
+  return {
+    chain_id: 1,
+    market_id: overrides.market_id ?? ('0x' + index.toString(16).padStart(64, '0')),
+    collateral_token: overrides.collateral_token ?? APYX_CONTRACTS.apyUsd,
+    loan_token: overrides.loan_token ?? APYX_CONTRACTS.apxUsd,
+    oracle_address: overrides.oracle_address ?? APYX_CONTRACTS.morphoApyApxOracle,
+    irm_address: overrides.irm_address ?? APYX_CONTRACTS.adaptiveCurveIrm,
+    lltv_wad: overrides.lltv_wad ?? '860000000000000000',
+  };
+}
+
+function restStatePayload(marketId: string, overrides: Partial<{
+  total_supply_assets: string;
+  total_borrow_assets: string;
+  rate_at_target_per_second_wad: string;
+  last_accrual_timestamp: number;
+  fee_wad: string;
+}> = {}) {
+  const sup = overrides.total_supply_assets ?? '1000000000000000000000';
+  const bor = overrides.total_borrow_assets ?? '500000000000000000000';
+  return {
+    data: {
+      chain_id: 1,
+      market_id: marketId.toLowerCase(),
+      last_accrual_timestamp: overrides.last_accrual_timestamp ?? 1_775_375_600,
+      total_supply_assets: sup,
+      total_supply_shares: sup,
+      total_borrow_assets: bor,
+      total_borrow_shares: bor,
+      fee_wad: overrides.fee_wad ?? '0',
+      rate_at_target_per_second_wad: overrides.rate_at_target_per_second_wad ?? '2500000000',
+    },
+  };
+}
+
+test('Morpho REST 解析与故障时自动切回链上核心市场兜底', async () => {
+  const coreId = MORPHO_CORE_MARKETS[0].marketId.toLowerCase();
   const onchainCore = new Map([
-    [MORPHO_CORE_MARKETS[0].marketId.toLowerCase(), {
+    [coreId, {
       totalSupplyAssets: 25_000_000_000_000n,
       totalSupplyShares: 25_000_000_000_000n,
       totalBorrowAssets: 24_750_000_000_000n,
@@ -252,48 +296,54 @@ test('Morpho GraphQL 解析与故障时自动切回链上核心市场兜底', as
     }],
   ]);
   const spots = { apxSpotMid: 0.85, apyInApxMid: 1.45, apyImpliedUsd: 1.2325 };
-
-  const gqlClient = createApyxMorphoClient({
-    fetchImpl: async () => jsonResponse({
-      data: {
-        byCollateral: {
-          items: [{
-            marketId: MORPHO_CORE_MARKETS[0].marketId,
-            listed: true,
-            lltv: '860000000000000000',
-            collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 18 },
-            loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
-            state: {
-              supplyAssets: 25_000_000_000_000,
-              borrowAssets: 24_750_000_000_000,
-              liquidityAssets: 250_000_000_000,
-              supplyAssetsUsd: 25_000_000,
-              borrowAssetsUsd: 24_750_000,
-              liquidityAssetsUsd: 250_000,
-              utilization: 0.99,
-              supplyApy: 0.312,
-              borrowApy: 0.345,
-              price: '1305610000000000000000000',
-            },
-          }],
-        },
-        byLoan: { items: [] },
-      },
-    }),
+  const coreRow = restMarketRow(1, {
+    market_id: coreId,
+    collateral_token: APYX_CONTRACTS.apyUsd,
+    loan_token: APYX_CONTRACTS.usdc,
   });
-  const okRes = await gqlClient.fetchMarkets(onchainCore, spots);
+
+  const restClient = createApyxMorphoClient({
+    now: () => 1_775_375_600_000,
+    fetchImpl: async url => {
+      const u = new URL(url);
+      if (u.pathname === '/v0/blue/markets') {
+        if (u.searchParams.has('collateral_tokens') || u.searchParams.has('collateral_token')) {
+          return jsonResponse({ data: [coreRow], cursor: null });
+        }
+        return jsonResponse({ data: [], cursor: null });
+      }
+      if (u.pathname === `/v0/blue/markets/1:${coreId}/state`) {
+        return jsonResponse(restStatePayload(coreId, {
+          total_supply_assets: '25000000000000',
+          total_borrow_assets: '24750000000000',
+          rate_at_target_per_second_wad: '2678897465',
+        }));
+      }
+      if (u.pathname.endsWith('/price')) {
+        return jsonResponse({ data: { price: 1 } });
+      }
+      throw new Error(`unexpected: ${url}`);
+    },
+  });
+  const okRes = await restClient.fetchMarkets(onchainCore, spots);
   assert.equal(okRes.ok, true);
+  assert.equal(okRes.discoveryComplete, true);
   assert.equal(okRes.markets.length, 1);
-  assert.equal(okRes.markets[0]!.source, 'graphql');
+  assert.equal(okRes.markets[0]!.source, 'rest');
+  assert.equal(okRes.markets[0]!.borrowApySource, 'rest');
   assert.equal(okRes.markets[0]!.lltv, 0.86);
-  assert.equal(okRes.markets[0]!.oraclePrice, 1.30561);
-  assert.ok((okRes.markets[0]!.oracleVsSpotPct ?? 0) > 5);
+  assert.equal(okRes.markets[0]!.supplyUsd, 25_000_000);
+  assert.equal(okRes.markets[0]!.utilization, 0.99);
+  assert.ok((okRes.markets[0]!.borrowApy ?? 0) > 0.2);
+  assert.equal(okRes.markets[0]!.oraclePrice, null);
+  assert.equal(okRes.markets[0]!.oracleVsSpotPct, null);
 
   const failClient = createApyxMorphoClient({
     fetchImpl: async () => new Response('down', { status: 503 }),
   });
   const fbRes = await failClient.fetchMarkets(onchainCore, spots);
   assert.equal(fbRes.ok, true);
+  assert.equal(fbRes.discoveryComplete, false);
   assert.equal(fbRes.markets.length, 1);
   assert.equal(fbRes.markets[0]!.source, 'onchain_fallback');
   assert.equal(fbRes.markets[0]!.utilization, 0.99);
@@ -301,92 +351,170 @@ test('Morpho GraphQL 解析与故障时自动切回链上核心市场兜底', as
   assert.ok(fbRes.error?.includes('链上核心市场'));
 });
 
-function graphqlMarket(index: number) {
-  return {
-    marketId: '0x' + index.toString(16).padStart(64, '0'),
-    collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 18 },
-    loanAsset: { address: APYX_CONTRACTS.apxUsd, symbol: 'apxUSD', decimals: 18 },
-  };
-}
-
-test('Morpho 市场发现只把两个有效空列表视作完整空结果，保留异常响应中的有效市场', async () => {
-  const spots = { apxSpotMid: null, apyInApxMid: null, apyImpliedUsd: null };
-  const empty = { items: [] };
-  const valid = { items: [graphqlMarket(1)] };
-  for (const [payload, complete, count] of [
-    [{ data: { byCollateral: empty, byLoan: empty } }, true, 0],
-    [{}, false, 0],
-    [{ data: null }, false, 0],
-    [{ data: { byLoan: empty } }, false, 0],
-    [{ data: { byCollateral: valid, byLoan: { items: null } } }, false, 1],
-    [{ data: { byCollateral: empty, byLoan: valid }, errors: [{ message: 'partial data' }] }, false, 1],
-  ] as const) {
-    const client = createApyxMorphoClient({ fetchImpl: async () => jsonResponse(payload) });
+test('Morpho 市场发现只把有效完整列表与状态视作完整结果，保留异常响应中的有效市场', async () => {
+  const spots = { apxSpotMid: 0.95, apyInApxMid: 1.45, apyImpliedUsd: 1.38 };
+  const row1 = restMarketRow(1);
+  const cases: Array<{
+    name: string;
+    handler: (u: URL) => Response;
+    complete: boolean;
+    count: number;
+    expectedListed?: boolean | null;
+  }> = [
+    {
+      name: '两个方向有效空列表',
+      handler: () => jsonResponse({ data: [], cursor: null }),
+      complete: true,
+      count: 0,
+    },
+    {
+      name: '空对象响应',
+      handler: () => jsonResponse({}),
+      complete: false,
+      count: 0,
+    },
+    {
+      name: 'data 为 null',
+      handler: () => jsonResponse({ data: null }),
+      complete: false,
+      count: 0,
+    },
+    {
+      name: 'loan 方向缺失列表，保留 collateral 有效市场',
+      handler: u => {
+        if (u.pathname === '/v0/blue/markets') {
+          if (u.searchParams.has('loan_token')) return jsonResponse({ data: null });
+          return jsonResponse({ data: [row1], cursor: null });
+        }
+        if (u.pathname.endsWith('/state')) return jsonResponse(restStatePayload(row1.market_id));
+        if (u.pathname.endsWith('/price')) return jsonResponse({ data: { price: 0.95 } });
+        throw new Error(u.href);
+      },
+      complete: false,
+      count: 1,
+    },
+    {
+      name: 'listed=true 流失败时不得把未知市场判为 unlisted',
+      handler: u => {
+        if (u.pathname === '/v0/blue/markets') {
+          if (u.searchParams.get('listed') === 'true') return new Response('boom', { status: 500 });
+          if (u.searchParams.has('loan_token')) return jsonResponse({ data: [], cursor: null });
+          return jsonResponse({ data: [row1], cursor: null });
+        }
+        if (u.pathname.endsWith('/state')) return jsonResponse(restStatePayload(row1.market_id));
+        if (u.pathname.endsWith('/price')) return jsonResponse({ data: { price: 0.95 } });
+        throw new Error(u.href);
+      },
+      complete: false,
+      count: 1,
+      expectedListed: null,
+    },
+  ];
+  for (const c of cases) {
+    const client = createApyxMorphoClient({ fetchImpl: async url => c.handler(new URL(url)) });
     const result = await client.fetchMarkets(new Map(), spots);
-    assert.equal(result.graphqlOk, complete);
-    assert.equal(result.graphqlError === null, complete);
-    assert.equal(result.ok, complete || count > 0);
-    assert.deepEqual(result.markets.map(m => m.marketId), count ? [valid.items[0]!.marketId] : []);
-    if (!complete) assert.match(result.detail, /市场发现不完整/);
+    assert.equal(result.discoveryComplete, c.complete, c.name);
+    assert.equal(result.discoveryError === null, c.complete, c.name);
+    assert.equal(result.ok, c.complete || c.count > 0, c.name);
+    assert.deepEqual(result.markets.map(m => m.marketId), c.count ? [row1.market_id] : [], c.name);
+    if (c.expectedListed !== undefined) assert.equal(result.markets[0]!.listed, c.expectedListed, c.name);
+    if (!c.complete) assert.match(result.detail, /市场发现不完整/, c.name);
   }
 });
 
-test('Morpho 双向分页合并重复市场；后页中断和达到上限时保留已读市场并标明覆盖不完整', async () => {
-  const spots = { apxSpotMid: null, apyInApxMid: null, apyImpliedUsd: null };
-  const markets = Array.from({ length: 205 }, (_, index) => graphqlMarket(index + 1));
+test('Morpho 双向游标分页合并重复市场；后页中断和达到上限时保留已读市场并标明覆盖不完整', async () => {
+  const spots = { apxSpotMid: 0.95, apyInApxMid: 1.45, apyImpliedUsd: 1.38 };
+  const markets = Array.from({ length: 205 }, (_, index) => restMarketRow(index + 1));
   async function discover(total: number, failAfterFirst = false) {
-    const offsets: number[] = [];
+    const cursors: Array<string | null> = [];
     const signals = new Set<AbortSignal | null | undefined>();
     const client = createApyxMorphoClient({
-      fetchImpl: async (_url, init) => {
-        const { variables: { first, skip } } = JSON.parse(String(init.body));
-        offsets.push(skip);
+      pageSize: 50,
+      maxPages: 4,
+      concurrency: 8,
+      fetchImpl: async (url, init) => {
         signals.add(init.signal);
-        if (skip > 0 && failAfterFirst) return new Response(null, { status: 503 });
-        return jsonResponse({ data: {
-          byCollateral: { items: markets.slice(skip, Math.min(skip + first, 2)) },
-          byLoan: { items: markets.slice(skip, Math.min(skip + first, total)) },
-        } });
+        const u = new URL(url);
+        if (u.pathname === '/v0/blue/markets') {
+          if (u.searchParams.get('listed') === 'true') {
+            return jsonResponse({ data: [], cursor: null });
+          }
+          if (u.searchParams.has('collateral_tokens') || u.searchParams.has('collateral_token')) {
+            return jsonResponse({ data: markets.slice(0, 2), cursor: null });
+          }
+          const cursor = u.searchParams.get('cursor');
+          cursors.push(cursor);
+          const skip = cursor ? Number(cursor) : 0;
+          if (skip > 0 && failAfterFirst) return new Response(null, { status: 503 });
+          const slice = markets.slice(skip, Math.min(skip + 50, total));
+          const nextSkip = skip + slice.length;
+          return jsonResponse({ data: slice, cursor: nextSkip < total ? String(nextSkip) : null });
+        }
+        if (u.pathname.endsWith('/state')) {
+          const id = u.pathname.split('/')[4]!.slice(2);
+          return jsonResponse(restStatePayload(id));
+        }
+        if (u.pathname.endsWith('/price')) {
+          return jsonResponse({ data: { price: 0.95 } });
+        }
+        throw new Error(`unexpected: ${url}`);
       },
     });
     const result = await client.fetchMarkets(new Map(), spots);
-    assert.equal(signals.size, 1, '全部页面共享本轮超时信号');
-    return { result, offsets };
+    assert.equal(signals.size, 1, '全部请求共享本轮超时信号');
+    return { result, cursors };
   }
+
   const complete = await discover(52);
-  assert.deepEqual(complete.offsets, [0, 50]);
-  assert.equal(complete.result.graphqlOk, true);
-  assert.deepEqual(complete.result.markets.map(m => m.marketId), markets.slice(0, 52).map(m => m.marketId));
+  assert.deepEqual(complete.cursors, [null, '50']);
+  assert.equal(complete.result.discoveryComplete, true);
+  assert.equal(complete.result.markets.length, 52);
 
   const interrupted = await discover(52, true);
   assert.equal(interrupted.result.ok, true);
-  assert.equal(interrupted.result.graphqlOk, false);
+  assert.equal(interrupted.result.discoveryComplete, false);
   assert.match(interrupted.result.detail, /市场发现不完整.*503/);
   assert.equal(interrupted.result.markets.length, 50);
 
   const limited = await discover(markets.length);
-  assert.deepEqual(limited.offsets, [0, 50, 100, 150]);
-  assert.equal(limited.result.graphqlOk, false);
-  assert.match(limited.result.detail, /市场发现不完整.*200.*上限/);
+  assert.deepEqual(limited.cursors, [null, '50', '100', '150']);
+  assert.equal(limited.result.discoveryComplete, false);
+  assert.match(limited.result.detail, /市场发现不完整.*上限/);
   assert.equal(limited.result.markets.length, 200);
 });
 
-test('Morpho 同一方向跨页未向前推进时保留有效记录并标出缺口', async () => {
-  const spots = { apxSpotMid: null, apyInApxMid: null, apyImpliedUsd: null };
-  const first = Array.from({ length: 50 }, (_, i) => graphqlMarket(i + 1));
-  for (const lastId of [50, 47]) {
-    const client = createApyxMorphoClient({ fetchImpl: async (_url, init) => {
-      const { variables: { skip } } = JSON.parse(String(init.body));
-      return jsonResponse({ data: {
-        byCollateral: { items: skip === 0 ? [graphqlMarket(1)] : [] },
-        byLoan: { items: skip === 0 ? first : [graphqlMarket(lastId), graphqlMarket(51)] },
-      } });
-    } });
+test('Morpho 同一方向跨页游标停滞或重复时保留有效记录并标出缺口', async () => {
+  const spots = { apxSpotMid: 0.95, apyInApxMid: 1.45, apyImpliedUsd: 1.38 };
+  const first = Array.from({ length: 50 }, (_, i) => restMarketRow(i + 1));
+  for (const mode of ['repeatCursor', 'noNewRows'] as const) {
+    const client = createApyxMorphoClient({
+      pageSize: 50,
+      maxPages: 4,
+      fetchImpl: async url => {
+        const u = new URL(url);
+        if (u.pathname === '/v0/blue/markets') {
+          if (u.searchParams.get('listed') === 'true') return jsonResponse({ data: [], cursor: null });
+          if (u.searchParams.has('collateral_tokens') || u.searchParams.has('collateral_token')) {
+            return jsonResponse({ data: [restMarketRow(1)], cursor: null });
+          }
+          const cursor = u.searchParams.get('cursor');
+          if (!cursor) return jsonResponse({ data: first, cursor: 'c1' });
+          if (mode === 'repeatCursor') return jsonResponse({ data: [restMarketRow(51)], cursor: 'c1' });
+          return jsonResponse({ data: [restMarketRow(50)], cursor: 'c2' });
+        }
+        if (u.pathname.endsWith('/state')) {
+          const id = u.pathname.split('/')[4]!.slice(2);
+          return jsonResponse(restStatePayload(id));
+        }
+        if (u.pathname.endsWith('/price')) return jsonResponse({ data: { price: 0.95 } });
+        throw new Error(`unexpected: ${url}`);
+      },
+    });
     const result = await client.fetchMarkets(new Map(), spots);
     assert.equal(result.ok, true);
-    assert.equal(result.graphqlOk, false);
-    assert.equal(result.markets.length, 51);
-    assert.match(result.detail, /市场发现不完整.*分页/);
+    assert.equal(result.discoveryComplete, false);
+    assert.ok(result.markets.length >= 50);
+    assert.match(result.detail, /市场发现不完整.*(游标|未前进)/);
   }
 });
 
@@ -677,12 +805,12 @@ test('P1-1：STRC 与 Morpho 采集失败过期后不复用旧价且绝不污染
     },
     morpho: {
       async fetchMarkets() {
-        if (morphoFail) return { ok: false, markets: [], error: 'GraphQL 故障', detail: '故障' };
+        if (morphoFail) return { ok: false, markets: [], error: 'Morpho API 故障', detail: '故障' };
         return {
           ok: true,
           markets: [{
             marketId: MORPHO_CORE_MARKETS[0].marketId.toLowerCase(),
-            label: 'apyUSD / USDC', source: 'graphql', listed: true,
+            label: 'apyUSD / USDC', source: 'rest', listed: true,
             collateralSymbol: 'apyUSD', collateralAddress: APYX_CONTRACTS.apyUsd,
             loanSymbol: 'USDC', loanAddress: APYX_CONTRACTS.usdc, lltv: 0.86,
             oraclePrice: 1.3, oracleVsSpotPct: 5,
@@ -691,7 +819,7 @@ test('P1-1：STRC 与 Morpho 采集失败过期后不复用旧价且绝不污染
             utilization: 0.99, borrowApy: 0.35, supplyApy: 0.32,
           }],
           error: null,
-          detail: 'GraphQL 1 池',
+          detail: 'Morpho API 1 池',
         };
       },
     },
@@ -1287,7 +1415,7 @@ test('P1-12：陈旧区块时间/超前时间/高度大幅回退触发 RPC 故�
   await assert.rejects(() => futureRpc.fetchOnchainSnapshot(), /超前/);
 });
 
-test('P1-12：Morpho GraphQL 宕机/超时/下线时无缝以链上 Multicall3+IRM 供数且绝不标异常；GraphQL 正常时仅作新池与元数据增强', async () => {
+test('P1-12：Morpho REST 宕机/超时/下线时无缝以链上 Multicall3+IRM 供数且绝不标异常；REST 正常时仅作新池与元数据增强', async () => {
   const nowSec = 1_775_375_600n;
   const usdcId = MORPHO_CORE_MARKETS[0].marketId.toLowerCase();
   const apxId = MORPHO_CORE_MARKETS[1].marketId.toLowerCase();
@@ -1330,14 +1458,14 @@ test('P1-12：Morpho GraphQL 宕机/超时/下线时无缝以链上 Multicall3+I
   ]);
   const spots = { apxSpotMid: 0.85, apyInApxMid: 1.45, apyImpliedUsd: 1.2325 };
 
-  // GraphQL 完全宕机 (HTTP 503) -> ok=true, error=null, graphqlOk=false, 两核心池均有精确链上 borrowApy 与 oraclePrice
+  // Morpho REST 完全宕机 (HTTP 503) -> ok=true, error=null, discoveryComplete=false, 两核心池均有精确链上 borrowApy 与 oraclePrice
   const downClient = createApyxMorphoClient({
     fetchImpl: async () => new Response('offline', { status: 503 }),
   });
   const resDown = await downClient.fetchMarkets(onchainCore, spots, undefined, onchainDetails);
   assert.equal(resDown.ok, true);
   assert.equal(resDown.error, null);
-  assert.equal(resDown.graphqlOk, false);
+  assert.equal(resDown.discoveryComplete, false);
   assert.equal(resDown.markets.length, 2);
   assert.equal(resDown.markets[0]!.source, 'onchain_irm');
   assert.equal(resDown.markets[0]!.borrowApySource, 'onchain_irm');
@@ -1353,76 +1481,77 @@ test('P1-12：Morpho GraphQL 宕机/超时/下线时无缝以链上 Multicall3+I
   assert.match(mixed.detail, /^链上核心池 2 池/);
   assert.deepEqual(mixed.markets.map(m => m.source), ['onchain_irm', 'onchain_fallback']);
 
-  // GraphQL 正常且返回旧 core borrowApy + 1 个新发现的高 TVL 池：核心池仍采信链上 IRM，同时保留新池
+  // Morpho REST 正常且返回核心池 + 1 个新发现的高 TVL 池：已具备 onchain_irm 的核心池跳过 /state 并采信链上 IRM，同时保留新池
   const extraId = '0x' + '99'.repeat(32);
+  const stateQueried: string[] = [];
+  const coreRow = restMarketRow(1, {
+    market_id: usdcId,
+    collateral_token: APYX_CONTRACTS.apyUsd,
+    loan_token: APYX_CONTRACTS.usdc,
+  });
+  const extraRow = restMarketRow(2, {
+    market_id: extraId,
+    collateral_token: APYX_CONTRACTS.apxUsd,
+    loan_token: APYX_CONTRACTS.usdc,
+  });
   const upClient = createApyxMorphoClient({
-    fetchImpl: async () => jsonResponse({
-      data: {
-        byCollateral: {
-          items: [
-            {
-              marketId: MORPHO_CORE_MARKETS[0].marketId,
-              listed: true,
-              lltv: '860000000000000000',
-              collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 18 },
-              loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
-              state: {
-                supplyAssets: 20_000_000_000_000,
-                borrowAssets: 10_000_000_000_000,
-                liquidityAssets: 10_000_000_000_000,
-                supplyAssetsUsd: 20_000_000,
-                borrowAssetsUsd: 10_000_000,
-                liquidityAssetsUsd: 10_000_000,
-                utilization: 0.5,
-                supplyApy: 0.05,
-                borrowApy: 0.10, // 陈旧 GraphQL 利率，应被链上 IRM 0.3157 覆盖
-                price: '1300000000000000000000000',
-              },
-            },
-            {
-              marketId: extraId,
-              listed: true,
-              lltv: '860000000000000000',
-              collateralAsset: { address: APYX_CONTRACTS.apxUsd, symbol: 'apxUSD', decimals: 18 },
-              loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
-              state: {
-                supplyAssets: 2_000_000_000_000,
-                borrowAssets: 1_500_000_000_000,
-                liquidityAssets: 500_000_000_000,
-                supplyAssetsUsd: 2_000_000,
-                borrowAssetsUsd: 1_500_000,
-                liquidityAssetsUsd: 500_000,
-                utilization: 0.75,
-                supplyApy: 0.08,
-                borrowApy: 0.12,
-                price: '990000000000000000000000',
-              },
-            },
-          ].sort((a, b) => a.marketId.localeCompare(b.marketId)),
-        },
-        byLoan: { items: [] },
-      },
-    }),
+    now: () => Number(nowSec) * 1_000,
+    fetchImpl: async url => {
+      const u = new URL(url);
+      if (u.pathname === '/v0/blue/markets') {
+        if (u.searchParams.has('collateral_tokens') || u.searchParams.has('collateral_token')) {
+          return jsonResponse({ data: [coreRow, extraRow], cursor: null });
+        }
+        return jsonResponse({ data: [], cursor: null });
+      }
+      if (u.pathname.endsWith('/state')) {
+        const id = u.pathname.split('/')[4]!.slice(2);
+        stateQueried.push(id);
+        return jsonResponse(restStatePayload(extraId, {
+          total_supply_assets: '2000000000000',
+          total_borrow_assets: '1500000000000',
+          rate_at_target_per_second_wad: '3500000000',
+        }));
+      }
+      if (u.pathname.endsWith('/price')) {
+        return jsonResponse({ data: { price: 1 } });
+      }
+      throw new Error(`unexpected: ${url}`);
+    },
   });
   const resUp = await upClient.fetchMarkets(onchainCore, spots, undefined, onchainDetails);
   assert.equal(resUp.ok, true);
-  assert.equal(resUp.graphqlOk, true);
+  assert.equal(resUp.discoveryComplete, true);
+  assert.deepEqual(stateQueried, [extraId], '已有完整 onchain_irm 的核心池须跳过 REST /state');
   assert.equal(resUp.markets.length, 3);
   assert.equal(resUp.markets[0]!.borrowApy, 0.3157);
   assert.equal(resUp.markets[0]!.borrowApySource, 'onchain_irm');
   assert.equal(resUp.markets[2]!.marketId, extraId);
-  assert.equal(resUp.markets[2]!.source, 'graphql');
-  assert.equal(resUp.markets[2]!.borrowApySource, 'graphql');
+  assert.equal(resUp.markets[2]!.source, 'rest');
+  assert.equal(resUp.markets[2]!.borrowApySource, 'rest');
+  assert.equal(resUp.markets[2]!.supplyUsd, 2_000_000);
+  assert.ok((resUp.markets[2]!.borrowApy ?? 0) > 0);
 
+  const partialRow = restMarketRow(1);
   const partialClient = createApyxMorphoClient({
-    fetchImpl: async () => jsonResponse({ data: { byLoan: { items: [graphqlMarket(1)] } } }),
+    now: () => Number(nowSec) * 1_000,
+    fetchImpl: async url => {
+      const u = new URL(url);
+      if (u.pathname === '/v0/blue/markets') {
+        if (u.searchParams.has('loan_token')) return jsonResponse({ data: null });
+        return jsonResponse({ data: [partialRow], cursor: null });
+      }
+      if (u.pathname.endsWith('/state')) return jsonResponse(restStatePayload(partialRow.market_id));
+      if (u.pathname.endsWith('/price')) return jsonResponse({ data: { price: 0.85 } });
+      throw new Error(`unexpected: ${url}`);
+    },
   });
   const partial = await partialClient.fetchMarkets(onchainCore, spots, undefined, onchainDetails);
   assert.equal(partial.ok, true);
   assert.equal(partial.error, null);
-  assert.equal(partial.graphqlOk, false);
+  assert.equal(partial.discoveryComplete, false);
   assert.match(partial.detail, /市场发现不完整/);
-  assert.deepEqual(partial.markets.map(m => m.source), ['onchain_irm', 'onchain_irm', 'graphql']);
+  assert.deepEqual(partial.markets.map(m => m.source), ['onchain_irm', 'onchain_irm', 'rest']);
 });
 
 test('P0-5：feed 快照暴露 apyVaultRate 历史峰值/回撤（跨重启恢复）、apxTotalSupply 增发变化率与预言机时差', async () => {
@@ -2432,69 +2561,53 @@ test('P1-16 + P2-7 scripts/apyx-rollback-config.ts：钱包清理、apyusd-apxus
   }
 });
 
-test('P2-1 morpho.ts：decimals 越界返回 null 且单条解析异常被 try/catch 隔离不阻断其他池', async () => {
+test('P2-1 morpho.ts：异常/越界 decimals 与无效市场记录被隔离不阻断其他池且不猜测 18 位精度', async () => {
   const logs: string[] = [];
+  const badTokenA = '0x1111111111111111111111111111111111111111';
+  const badTokenB = '0x2222222222222222222222222222222222222222';
+  const validId = '0x' + '33'.repeat(32);
+  const badDecId = '0x' + '44'.repeat(32);
   const client = createApyxMorphoClient({
     log: line => logs.push(line),
-    fetchImpl: async () => new Response(JSON.stringify({
-      data: {
-        byCollateral: {
-          items: [
-            {
-              marketId: '0x' + '11'.repeat(32),
-              listed: true,
-              lltv: '860000000000000000',
-              collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 99 },
-              loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
-              state: { supplyAssets: '1000000', borrowAssets: '500000', liquidityAssets: '500000' },
-            },
-            {
-              marketId: '0x' + '22'.repeat(32),
-              listed: true,
-              lltv: '860000000000000000',
-              collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 18 },
-              loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: -1 },
-              state: { supplyAssets: '1000000', borrowAssets: '500000', liquidityAssets: '500000' },
-            },
-            {
-              marketId: '0x' + '44'.repeat(32),
-              listed: true,
-              lltv: '860000000000000000',
-              collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 1.5 },
-              loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
-              state: { supplyAssets: '1000000', borrowAssets: '500000', liquidityAssets: '500000' },
-            },
-            {
-              marketId: '0x' + '33'.repeat(32),
-              listed: true,
-              lltv: '860000000000000000',
-              collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 18 },
-              loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
-              state: {
-                supplyAssets: '2000000000000',
-                borrowAssets: '1000000000000',
-                liquidityAssets: '1000000000000',
-                supplyAssetsUsd: 2_000_000,
-                borrowAssetsUsd: 1_000_000,
-                liquidityAssetsUsd: 1_000_000,
-                utilization: 0.5,
-                borrowApy: 0.12,
-                supplyApy: 0.06,
-                price: '1300000000000000000000000',
-              },
-            },
-          ],
-        },
-        byLoan: { items: [] },
-      },
-    }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    fetchImpl: async url => {
+      const u = new URL(url);
+      if (u.pathname === '/v0/blue/markets') {
+        if (u.searchParams.has('loan_token')) return jsonResponse({ data: [], cursor: null });
+        const rows = [
+          { chain_id: 1, market_id: 'not-a-hash', collateral_token: APYX_CONTRACTS.apyUsd, loan_token: APYX_CONTRACTS.usdc, lltv_wad: '860000000000000000' },
+          restMarketRow(4, { market_id: badDecId, collateral_token: badTokenA, loan_token: badTokenB }),
+          restMarketRow(3, { market_id: validId, collateral_token: APYX_CONTRACTS.apyUsd, loan_token: APYX_CONTRACTS.usdc }),
+        ];
+        return jsonResponse({ data: rows, cursor: null });
+      }
+      if (u.pathname === `/v0/blue/markets/1:${validId}/state`) {
+        return jsonResponse(restStatePayload(validId, { total_supply_assets: '2000000000000', total_borrow_assets: '1000000000000' }));
+      }
+      if (u.pathname === `/v0/blue/markets/1:${badDecId}/state`) {
+        return jsonResponse(restStatePayload(badDecId, { total_supply_assets: '1000000', total_borrow_assets: '500000' }));
+      }
+      if (u.pathname === `/v0/tokens/1:${badTokenA}`) {
+        return jsonResponse({ data: { chain_id: 1, address: badTokenA, symbol: 'BADA', decimals: 99 } });
+      }
+      if (u.pathname === `/v0/tokens/1:${badTokenB}`) {
+        return jsonResponse({ data: { chain_id: 1, address: badTokenB, symbol: 'BADB', decimals: -1 } });
+      }
+      if (u.pathname.endsWith('/price')) {
+        return jsonResponse({ data: { price: 1 } });
+      }
+      throw new Error(`unexpected: ${url}`);
+    },
   });
   const outcome = await client.fetchMarkets(new Map(), { apxSpotMid: 0.95, apyInApxMid: 1.48, apyImpliedUsd: 1.4 });
   assert.equal(outcome.ok, true);
-  assert.equal(outcome.graphqlOk, false);
+  assert.equal(outcome.discoveryComplete, false);
   assert.match(outcome.detail, /无效市场记录/);
-  assert.equal(outcome.markets.length, 1);
-  assert.equal(outcome.markets[0]!.marketId, '0x' + '33'.repeat(32));
+  const validMarket = outcome.markets.find(m => m.marketId === validId);
+  const badDecMarket = outcome.markets.find(m => m.marketId === badDecId);
+  assert.ok(validMarket);
+  assert.equal(validMarket!.supplyUsd, 2_000_000);
+  assert.ok(badDecMarket);
+  assert.equal(badDecMarket!.supplyAssets, null, 'decimals 越界绝不得猜测 18 位精度');
   assert.equal(logs.length, 0);
 });
 

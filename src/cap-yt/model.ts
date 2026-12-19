@@ -185,7 +185,7 @@ export interface CapYtMorphoMarketInput {
   label: string;
   isCore: boolean;
   listed: boolean | null;
-  source: 'onchain' | 'graphql' | 'onchain_graphql';
+  source: 'onchain' | 'rest' | 'onchain_rest';
   collateralSymbol: string;
   loanSymbol: string;
   lltv: number | null;
@@ -207,7 +207,7 @@ export interface CapYtMorphoMarketView {
   label: string;
   isCore: boolean;
   listed: boolean | null;
-  source: 'onchain' | 'graphql' | 'onchain_graphql';
+  source: 'onchain' | 'rest' | 'onchain_rest';
   collateralSymbol: string;
   loanSymbol: string;
   lltvPct: number | null;

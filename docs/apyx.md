@@ -58,11 +58,11 @@ node src/apyx/inspect-wallet-tx.ts --data-dir <数据目录> --hash <原交易�
 | `STRC / USD`（Chainlink） | `0xf4d2076277fff631EFC4385Ab36b1f7734218d23` | `latestRoundData()`（8 位小数，美股收盘/盘中预言机价） |
 | Curve `apxUSD / USDC` | `0x6F63deEDc9870D6c16FC644C6654748352cdc87c` | `coins(0/1)` 校验、`balances(0/1)`、`get_dy(int128,int128,uint256)` 计算现价（1k 小单）及买（投 `10k / 100k / 500k USDC`）/卖（出 `10k / 100k / 500k apxUSD`）含滑点均价（大额档位设 `allowFailure: true`，池子 revert 记为流动性不足） |
 | Curve `apyUSD / apxUSD` | `0xe41be7B340f7c2EDA4DA1e99b42Ee1b228b526b7` | `coins(0/1)` 校验、`balances(0/1)`、`get_dy(int128,int128,uint256)` 计算市场汇率（1k 小单）及买（投 `10k / 100k / 500k apxUSD`）/卖（出 `10k / 100k / 500k apyUSD`）档位均价 |
-| Morpho Blue 单例 | `0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb` | `market(bytes32)` 直读核心两池（`apyUSD/USDC`、`apyUSD/apxUSD`）链上供/借/可用流动性与利用率（GraphQL 故障或 2027-01-31 退场时兜底） |
+| Morpho Blue 单例 | `0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb` | `market(bytes32)` 直读核心两池（`apyUSD/USDC`、`apyUSD/apxUSD`）链上供/借/可用流动性与利用率（外部 API 故障时无缝主供数） |
 | Multicall3 | `0xcA11bde05977b3631167028862bE2a173976CA11` | `aggregate3` 同区块原子聚合读取（遵循 L100，避免跨块口径错位） |
 
 - **公开 RPC 故障转移**：内置公开以太坊 RPC 列表（`ethereum-rpc.publicnode.com`、`eth.llamarpc.com`、`1rpc.io/eth`、`eth.drpc.org`），支持通过环境变量 `APYX_ETH_RPC_URL`（仅允许 `https://`）指定首选节点；错误文案脱敏不暴露自定义 URL。单节点超时 8 秒，429/5xx 进入冷却并顺延切换。
-- **Morpho Blue 公开 GraphQL（`https://blue-api.morpho.org/graphql`）**：按抵押品和借贷资产两个方向分页发现主网 `apxUSD`/`apyUSD` 市场，按 `marketId` 去重。每页每方向 50 条，每轮最多 4 页，共享 8 秒请求期限。缺页、坏记录或达到上限时保留已读市场，页面提示“市场不全”。链上核心池的余额和利率仍可独立更新。[Morpho 分页说明](https://docs.morpho.org/developers/api/migrate-from-graphql/)
+- **Morpho Blue 官方 REST Read API（`https://api.morpho.org/v0`）**：通过共享客户端 `src/eth/morpho-rest.ts` 按抵押品（`collateral_tokens`）和借贷资产（`loan_token=1:<addr>`）双向游标分页发现主网 `apxUSD`/`apyUSD` 市场，并补充 `listed=true` 列表、`GET /v0/blue/markets/1:<id>/state` 与代币元数据/美元报价（离线用 `AdaptiveCurveIrm` 算 APY）；已由链上同块 Multicall3 + IRM 完整读取的核心两池跳过 REST `/state`，非核心空未收录池 5 分钟跳过 `/state` 缓存（手动刷新或 `listed` 变更立即穿透）。缺页、游标停滞、坏记录或达上限时保留已读市场并标 `discoveryComplete: false`（页面提示“市场不全”）；链上核心池的余额、利率与预言机价仍独立供数且不阻断实盘。非核心扩展池因 REST `/state` 不含预言机喂价，`oraclePrice` 与 `oracleVsSpotPct` 保持 `null`（核心两池由链上 Multicall3 `Oracle.price()` 直读）。
 - **STRC 永续合约对照**：优先复用本服务已运行的 `monitor.perpetual` 中 `STRC` 实时报价（核对盘口 60 秒、资金费 5 分钟新鲜度）；未配置行情监控时先公开读取 Binance `STRCUSDT`（`premiumIndex` + 10 分钟缓存 `fundingInfo`，缺失时拒绝猜测 8h 周期；418/429 冷却、451 地域受限优雅降级），Binance 不可用或 451 时只读回落至 Hyperliquid 公开 `POST https://api.hyperliquid.xyz/info`（`{"type":"metaAndAssetCtxs","dex":"xyz"}`）读取 `xyz:STRC` `markPx`/`midPx` 与 1h `funding`。**实盘自动对冲严格只采信 `oil` Binance 执行连接器自身新鲜盘口**，绝不用 Hyperliquid 公开回落替代实盘对冲盘口。
 
 ### 2.2 核心比率与口径说明
@@ -1237,3 +1237,12 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
   - 抢占中止返回 `409 session_changed` 且不签名、不落盘 `inflight`；未终局实盘平仓保持 `unwinding` 并阻断删钥与换库，遇链重组仍按既定流程回滚至 `attention`；L207 吊销或实盘运行态改 RPC 返 `409` 不回写文件；安全熔断调用 `reset-reverts` 返 `409` 保留原熔断现场；Kyber L205 配额超限跳过该档不记 API 故障、异常必在 `finally` 释放预留。
   - **回滚版本**：**`v0.326.1`**（基线提交 `3729d78e`，`sudo bash install.sh --version v0.326.1`）。停盘并等待在途及未终局交易收敛后可直接回退，无需迁移数据或改配置。
 - **范围外事项**：不修改 `src/security/step-up.ts` 白名单、不修改 `src/service/*`、不连接真实主网或实盘账户。
+
+## 31 Morpho REST Read API 迁移（2026-12-19，R2，回滚版本 `v0.328.2`）
+
+- **背景与范围**：Morpho 官方将于 `2027-01-31` 退役 `blue-api.morpho.org/graphql`。本批将 `apyx` 与 `cap-yt` 的外部 Morpho 市场发现统一迁移至官方 REST Read API（`https://api.morpho.org/v0`），共享零依赖客户端 `src/eth/morpho-rest.ts`。
+- **实际落地**：
+  - `src/apyx/morpho.ts` 委托 `createMorphoRestClient`，对已具备新鲜 `onchain_irm` 的核心两池通过 `skipStateMarketIds` 跳过冗余 `/state`；开启 `skipEmptyUnlistedCache` 对非核心空未收录池做 5 分钟缓存（`feed.ts` 手动刷新 `refreshNow` 透传 `bypassEmptyCache: true`）。
+  - 市场来源枚举与字段更新为 `source: 'onchain_irm' | 'rest' | 'onchain_fallback'`、`borrowApySource: 'onchain_irm' | 'rest' | null` 与 `discoveryComplete` / `discoveryError`；前端 `web/src/ApyxPage.tsx` 扩展池标签由 `GraphQL` 更新为 `Morpho API`，告警文案更新为 `Morpho REST`。
+  - **保持不变**：`src/apyx/exec/*`、`src/apyx/flash-loop/*`、链上核心两池 `Multicall3 + AdaptiveCurveIrm + Oracle.price()` 主供数与实盘路径、SQLite schema、配置及 `install.sh` 均零改动。
+- **回滚版本**：**`v0.328.2`**（基线提交 `5a4372a7`），无数据或配置迁移，可无损回滚。

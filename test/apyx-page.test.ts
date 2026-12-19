@@ -1049,16 +1049,46 @@ test('apyxRetention 与 apyxHistoryRetention：时钟保护、过期判定与切
 });
 
 test('Apyx 快照分别报告 Morpho 市场可用与发现完整，采集恢复或失败后清除旧状态', async t => {
-  const market = {
-    marketId: `0x${'a'.repeat(64)}`,
-    collateralAsset: { address: APYX_CONTRACTS.apyUsd, symbol: 'apyUSD', decimals: 18 },
-    loanAsset: { address: APYX_CONTRACTS.usdc, symbol: 'USDC', decimals: 6 },
+  const marketId = `0x${'a'.repeat(64)}`;
+  const marketRow = {
+    chain_id: 1,
+    market_id: marketId,
+    collateral_token: APYX_CONTRACTS.apyUsd,
+    loan_token: APYX_CONTRACTS.usdc,
+    oracle_address: APYX_CONTRACTS.morphoApyUsdcOracle,
+    irm_address: APYX_CONTRACTS.adaptiveCurveIrm,
+    lltv_wad: '860000000000000000',
   };
   let includeLoan = false;
   let fail = false;
-  const client = createApyxMorphoClient({ fetchImpl: async () => Response.json({
-    data: { byCollateral: { items: [market] }, ...(includeLoan ? { byLoan: { items: [] } } : {}) },
-  }) });
+  const client = createApyxMorphoClient({
+    fetchImpl: async url => {
+      const u = new URL(url);
+      if (u.pathname === '/v0/blue/markets') {
+        if (u.searchParams.has('loan_token')) {
+          return includeLoan ? Response.json({ data: [], cursor: null }) : Response.json({ data: null });
+        }
+        return Response.json({ data: [marketRow], cursor: null });
+      }
+      if (u.pathname === `/v0/blue/markets/1:${marketId}/state`) {
+        return Response.json({
+          data: {
+            chain_id: 1,
+            market_id: marketId,
+            last_accrual_timestamp: 1_775_386_000,
+            total_supply_assets: '1000000000',
+            total_supply_shares: '1000000000',
+            total_borrow_assets: '500000000',
+            total_borrow_shares: '500000000',
+            fee_wad: '0',
+            rate_at_target_per_second_wad: '2000000000',
+          },
+        });
+      }
+      if (u.pathname.endsWith('/price')) return Response.json({ data: { price: 1 } });
+      throw new Error(`unexpected: ${url}`);
+    },
+  });
   const feed = createApyxFeed({
     enableBackfill: false, log() {},
     fetchImpl: async () => { throw new Error('离线测试'); },
@@ -1073,7 +1103,7 @@ test('Apyx 快照分别报告 Morpho 市场可用与发现完整，采集恢复�
   assert.equal(partial.sources.morpho.ok, true);
   assert.equal(partial.sources.morpho.discoveryComplete, false);
   assert.match(partial.sources.morpho.detail!, /缺少市场列表/);
-  assert.deepEqual(partial.morpho.markets.map(m => m.marketId), [market.marketId]);
+  assert.deepEqual(partial.morpho.markets.map(m => m.marketId), [marketId]);
 
   includeLoan = true;
   const complete = await feed.pollOnce();

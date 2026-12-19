@@ -1744,7 +1744,7 @@ test('Cap YT 二批 P1 回归：空闲轮询<=150s、Morpho 降级留错与双�
     }
   });
 
-  // 2) P1-14 + P1-15: capYtSourcesAt 补齐 pendle/morpho 过期校验；badBlock 拒收 onchainMorphoCore；GraphQL 降级留错且不覆盖多池；双失败不标 ok:true；
+  // 2) P1-14 + P1-15: capYtSourcesAt 补齐 pendle/morpho 过期校验；badBlock 拒收 onchainMorphoCore；Morpho API 降级留错且不覆盖多池；双失败不标 ok:true；
   //    cap_yt_samples 同桶失败传 null 并 COALESCE 保留有效价，pendle 失败清空旧 ytPriceUsd / underlyingApy
   const expiredSources = capYtSourcesAt({
     rpc: { ok: true, at: baseAt, error: null },
@@ -1788,7 +1788,7 @@ test('Cap YT 二批 P1 回归：空闲轮询<=150s、Morpho 降级留错与双�
     const feed = createCapYtFeed({
       dir,
       now: () => clock,
-      morphoGraphqlMinIntervalMs: 1_000,
+      morphoMinIntervalMs: 1_000,
       clients: {
         fetchOnchainYt: async () => {
           if (rpcMode === 'fail') throw new Error('rpc down');
@@ -1816,24 +1816,24 @@ test('Cap YT 二批 P1 回归：空闲轮询<=150s、Morpho 降级留错与双�
           errors: [],
         }),
         fetchMorphoMarkets: async onchainCore => {
-          if (morphoMode === 'throw') throw new Error('graphql exploded');
+          if (morphoMode === 'throw') throw new Error('morpho rest exploded');
           if (morphoMode === 'degraded') {
             return {
               ok: Boolean(onchainCore),
-              graphqlOk: false,
+              discoveryComplete: false,
               markets: onchainCore ? [onchainCore] : [],
-              detail: onchainCore ? '链上核心池 1 池（GraphQL 降级）' : 'GraphQL 500',
-              error: 'Morpho GraphQL 500',
+              detail: onchainCore ? '链上核心池 1 池（Morpho API 降级）' : 'Morpho REST 500',
+              error: 'Morpho REST HTTP 500',
             };
           }
           return {
             ok: true,
-            graphqlOk: true,
+            discoveryComplete: true,
             markets: [
-              makePool(coreId, true, onchainCore?.supplyUsd ?? 250_000, 'onchain_graphql'),
-              makePool(secondId, false, 120_000, 'graphql'),
+              makePool(coreId, true, onchainCore?.supplyUsd ?? 250_000, 'onchain_rest'),
+              makePool(secondId, false, 120_000, 'rest'),
             ],
-            detail: '链上 + GraphQL 2 池',
+            detail: '链上 + Morpho API 2 池',
             error: null,
           };
         },
@@ -1848,20 +1848,20 @@ test('Cap YT 二批 P1 回归：空闲轮询<=150s、Morpho 降级留错与双�
       assert.equal(s1.market.ytPriceUsd, 0.042);
       assert.equal(s1.market.underlyingApyPct, 6);
 
-      // Poll 2（同 5 分钟桶内）：price 瞬断 + GraphQL 降级（RPC 正常）
+      // Poll 2（同 5 分钟桶内）：price 瞬断 + Morpho API 降级（RPC 正常）
       // -> 同桶 cap_price_usd 经 COALESCE 保留 0.055 不被 NULL 擦空；Morpho 仍保留 2 池且留存降级错误
       clock = baseAt + 30_000;
       priceOk = false;
       morphoMode = 'degraded';
       const s2 = await feed.pollOnce();
-      assert.equal(s2.morpho.markets.length, 2, 'GraphQL 降级不得以单池覆盖既有 2 池');
+      assert.equal(s2.morpho.markets.length, 2, 'Morpho API 降级不得以单池覆盖既有 2 池');
       assert.equal(s2.sources.morpho.ok, true);
-      assert.match(s2.sources.morpho.error ?? '', /GraphQL 500/, 'GraphQL 降级必须保留错误文本');
+      assert.match(s2.sources.morpho.error ?? '', /Morpho REST HTTP 500/, 'Morpho API 降级必须保留错误文本');
       const histSameBucket = await feed.history('7d', undefined, { noFetch: true });
       assert.equal(histSameBucket.localSamples.length, 1);
       assert.equal(histSameBucket.localSamples[0]?.capPriceUsd, 0.055, '同桶价格瞬断不得把已有 cap_price_usd 擦为 null');
 
-      // Poll 3（跨到下一个 5 分钟桶）：badBlock=true + GraphQL throw + Pendle 失败
+      // Poll 3（跨到下一个 5 分钟桶）：badBlock=true + Morpho REST throw + Pendle 失败
       // -> badBlock 拒收 9_999_999 核心池，双失败下 morpho.ok=false 且 at 不推进；
       //    pendle 失败后 snapshot.market.ytPriceUsd / underlyingApyPct 同步清空，且新桶 ytPriceUsd=null
       const atBeforeDualFail = s2.sources.morpho.at;

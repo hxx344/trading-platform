@@ -71,7 +71,7 @@ export interface ApyxAlertConfig {
   morphoUtilMaxPct: number | null;
   /** 主网 ETH RPC 连续异常或快照持续过期 >= 5 分钟时告警。 */
   sourceStaleEnabled: boolean;
-  /** STRC / Morpho 子数据源连续异常或断源 >= 5 分钟时告警（Morpho 链上 IRM 正常供数时不因 GraphQL 降级误报）。 */
+  /** STRC / Morpho 子数据源连续异常或断源 >= 5 分钟时告警（Morpho 链上 IRM 正常供数时不因 Morpho API 降级误报）。 */
   subSourceStaleEnabled: boolean;
   /** Morpho 市场借款年化上限（%，如 40 表示 >= 40.0%，null 关闭）。 */
   morphoBorrowApyMaxPct: number | null;
@@ -155,7 +155,7 @@ export const APYX_ALERT_HISTORY_MAX = 100;
 export const APYX_DUMP_WINDOW_MS = 5 * 60_000;
 export const APYX_SOURCE_STALE_ALERT_MS = 5 * 60_000;
 export const APYX_TEST_ALERT_COOLDOWN_MS = 60_000;
-/** 除核心两池外，GraphQL 新发现的高 TVL Morpho 市场纳入利用率/利率/预言机偏离告警的最低存款规模（USD）。 */
+/** 除核心两池外，Morpho REST API 新发现的高 TVL Morpho 市场纳入利用率/利率/预言机偏离告警的最低存款规模（USD）。 */
 export const APYX_MORPHO_ALERT_MIN_TVL_USD = 500_000;
 const APX_SUPPLY_BASELINE_WINDOW_MS = 24 * 3_600_000;
 const MAX_REPORTED_TXS = 200;
@@ -2128,7 +2128,7 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
           });
         }
 
-        // 10 & 14 & 15. Morpho 市场风险前兆告警（覆盖核心两池 + GraphQL 发现的高 TVL 市场，按 marketId 独立追踪）
+        // 10 & 14 & 15. Morpho 市场风险前兆告警（覆盖核心两池 + Morpho REST 发现的高 TVL 市场，按 marketId 独立追踪）
         if (snapshot.sources.morpho.ok) {
           const monitoredMarkets = snapshot.morpho.markets.filter(market => {
             const id = market.marketId.toLowerCase();
@@ -2189,7 +2189,7 @@ export function createApyxAlertEngine(options: ApyxAlertEngineOptions): ApyxAler
               const label = CORE_MORPHO_MAP.get(id) ?? market.label;
               const apyPct = roundDigits(market.borrowApy * 100, 2);
               const utilVal = market.utilization !== null ? `${(market.utilization * 100).toFixed(2)}%` : '--';
-              const srcText = market.borrowApySource === 'onchain_irm' ? '链上 IRM' : (market.source === 'graphql' ? 'GraphQL' : '链上');
+              const srcText = market.borrowApySource === 'onchain_irm' ? '链上 IRM' : (market.source === 'rest' ? 'Morpho REST' : '链上');
               const sev: ApyxAlertSeverity = apyPct >= Math.max(cfg.morphoBorrowApyMaxPct * 1.5, 80) ? 'critical' : 'warning';
               evaluateStateRule({
                 ruleKey: `morpho_borrow_apy_high:${id}`,

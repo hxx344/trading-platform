@@ -584,7 +584,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     };
   }
 
-  async function runPoll(signal?: AbortSignal): Promise<ApyxSnapshotView> {
+  async function runPoll(signal?: AbortSignal, bypassEmptyCache = false): Promise<ApyxSnapshotView> {
     const mergedSignal = anySignal([stopController.signal, signal]);
     const [rpcRes, strcRes] = await Promise.allSettled([
       rpc.fetchOnchainSnapshot(mergedSignal),
@@ -642,14 +642,20 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     let morphoSucceeded = false;
     if (!mergedSignal.aborted) {
       try {
-        const mOutcome = await morpho.fetchMarkets(coreMap, spots, mergedSignal, coreDetails);
+        const mOutcome = await morpho.fetchMarkets(
+          coreMap,
+          spots,
+          mergedSignal,
+          coreDetails,
+          bypassEmptyCache ? { bypassEmptyCache: true } : undefined,
+        );
         if (mOutcome.ok) {
           lastMorphoMarkets = mOutcome.markets;
           morphoSucceeded = true;
         }
         morphoHealth = {
           ok: mOutcome.ok,
-          discoveryComplete: mOutcome.ok && mOutcome.graphqlOk,
+          discoveryComplete: mOutcome.ok && mOutcome.discoveryComplete,
           at: mOutcome.ok ? now() : morphoHealth.at,
           error: mOutcome.error,
           detail: mOutcome.detail,
@@ -762,14 +768,18 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     return snapshot;
   }
 
-  function pollOnce(signal?: AbortSignal): Promise<ApyxSnapshotView> {
+  function triggerPoll(signal?: AbortSignal, bypassEmptyCache = false): Promise<ApyxSnapshotView> {
     if (!inflightPoll) {
-      const work = runPoll().finally(() => {
+      const work = runPoll(undefined, bypassEmptyCache).finally(() => {
         if (inflightPoll === work) inflightPoll = null;
       });
       inflightPoll = work;
     }
     return untilAborted(inflightPoll, signal);
+  }
+
+  function pollOnce(signal?: AbortSignal): Promise<ApyxSnapshotView> {
+    return triggerPoll(signal, false);
   }
 
   async function sleepAbortable(ms: number, context: ApyxLoopContext): Promise<void> {
@@ -889,7 +899,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
         };
       }
       lastManualRefreshAt = t;
-      const snapshot = await pollOnce(signal);
+      const snapshot = await triggerPoll(signal, true);
       return { refreshed: true, cooldownRemainingMs: 0, snapshot };
     },
 

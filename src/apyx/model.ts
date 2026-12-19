@@ -121,12 +121,12 @@ export interface CurvePoolMetrics {
   math?: CurvePoolMathParams | null;
 }
 
-export type MorphoBorrowApySource = 'onchain_irm' | 'graphql' | null;
+export type MorphoBorrowApySource = 'onchain_irm' | 'rest' | null;
 
 export interface MorphoMarketMetrics {
   marketId: string;
   label: string;
-  source: 'onchain_irm' | 'graphql' | 'onchain_fallback';
+  source: 'onchain_irm' | 'rest' | 'onchain_fallback';
   listed: boolean | null;
   collateralSymbol: string;
   collateralAddress: string;
@@ -147,7 +147,7 @@ export interface MorphoMarketMetrics {
   utilization: number | null;
   /** 借款年化（小数，如 0.325 = 32.5%）。 */
   borrowApy: number | null;
-  /** 借款年化来源：优先链上 AdaptiveCurveIrm（onchain_irm），其余扩展池取 graphql。 */
+  /** 借款年化来源：优先链上 AdaptiveCurveIrm（onchain_irm），其余扩展池取 rest。 */
   borrowApySource?: MorphoBorrowApySource;
   /** 存款年化（小数）。 */
   supplyApy: number | null;
@@ -251,7 +251,7 @@ export interface ApyxSnapshotView {
   sources: {
     rpc: ApyxSourceHealth;
     morpho: ApyxSourceHealth & {
-      /** GraphQL 是否读完市场列表，旧快照可能缺省。 */
+      /** Morpho API 是否读完市场列表，旧快照可能缺省。 */
       discoveryComplete?: boolean;
     };
     strc: ApyxSourceHealth;

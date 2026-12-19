@@ -1,6 +1,8 @@
 // 以太坊主网 Apyx 2.0 监控常量与公开只读数据源配置（docs/apyx.md）。
 // 全程只读公开链上状态与行情，不包含任何私钥或账户凭据。
 
+import { MORPHO_REST_API_BASE } from '../eth/morpho-rest.ts';
+
 /** 以太坊主网通用公共路由器与 Morpho Blue AdaptiveCurveIRM（主网已实证）。 */
 export const CURVE_ROUTER_NG = '0x16C6521Dff6baB339122a0FE25a9116693265353' as const;
 export const ADAPTIVE_CURVE_IRM = '0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC' as const;
@@ -197,7 +199,7 @@ export const MORPHO_APY_APX_MARKET_PARAMS: MorphoMarketParamsSpec = {
   lltv: MORPHO_APY_APX_LLTV_18,
 } as const;
 
-/** Morpho Blue 核心市场 bytes32 ID 与链上 IRM/预言机参数，供主网直读 market + borrowRateView 彻底消除 GraphQL 单点。 */
+/** Morpho Blue 核心市场 bytes32 ID 与链上 IRM/预言机参数，供主网直读 market + borrowRateView 彻底消除外部 API 单点。 */
 export const MORPHO_CORE_MARKETS = [
   {
     key: 'apyusd-usdc' as const,
@@ -242,7 +244,7 @@ export const DEFAULT_ETH_RPC_URLS = [
   'https://eth.drpc.org',
 ] as const;
 
-export const MORPHO_GRAPHQL_URL = 'https://blue-api.morpho.org/graphql';
+export { MORPHO_REST_API_BASE };
 export const BINANCE_FAPI_BASE = 'https://fapi.binance.com';
 
 /** Curve 深度与滑点探测档位（美元/等值名义金额）；现货探针 1,000 以避开 0 舍入与过小尘埃。 */

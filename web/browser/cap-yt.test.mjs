@@ -155,13 +155,13 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
         async fetchMorphoMarkets() {
           return {
             ok: true,
-            graphqlOk: true,
+            discoveryComplete: true,
             markets: [{
               marketId: CAP_YT_MORPHO_CORE_MARKET.marketId,
               label: CAP_YT_MORPHO_CORE_MARKET.label,
               isCore: true,
               listed: true,
-              source: 'onchain_graphql',
+              source: 'onchain_rest',
               collateralSymbol: 'PT-stcUSD',
               loanSymbol: 'USDC',
               lltv: 0.86,

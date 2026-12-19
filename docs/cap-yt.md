@@ -9,7 +9,7 @@
   4. **已对冲部分与资金费率**：自动读取资产模块已连接交易所的 `CAP` 永续空单持仓（`asset.positions()`），并支持在本模块独立库中补充/编辑手动外部对冲单与每钱包 YT 投入成本，实时汇总总对冲 `CAP` 数量、对已累计/预期总奖励的对冲覆盖率、净未对冲敞口、加权空单均价、已锁定盈亏与多所 `CAP` 资金费率（复用平台永续行情并回退公开接口，并发补拉 8 家交易所单边未平仓量）。
   5. **全网活动与行情趋势**：展示 Cap 官方活动全网参与计算奖励的合格 YT 数量、持有人数、全网累计已发 `$CAP`、日均释放速率、距 `$65M` 扩容门槛进度、链上 `YT.totalSupply()`、Pendle V2 `Implied APY` / `Underlying APY` / YT 价格 / 池流动性 / 24h 成交量，以及全网合格 YT 与累计释放曲线图。曲线另有「YT 日衰减 / 日 CAP 奖励」页签：按本模块 5 分钟本地采样（官方序列不含价格）计算 `全网 YT × YT 价格 / 剩余天数`（YT 线性衰减至到期归零的每日价值）占 `当期奖励池 / 活动总天数 × $CAP 价格` 的百分比，奖励池口径与快照日均释放一致（达 `$65M` 按 `25M` 扩容池），`100%` 参考线表示每日衰减恰好等于每日奖励。
   6. **Morpho Blue 借贷池与飞书监控告警（v0.260.0，R2 增量，回滚版本 `v0.259.2`）**：
-     - 监控以太坊主网 `PT-stcUSD-18MAR2027` 作为抵押品的 Morpho Blue 借贷池（GraphQL `blue-api.morpho.org` + 链上 `CreateMarket` 事件双通道发现新池，同块 Multicall3 实时读取已知核心池 `0x58b0…8181` 存款/借款），当新池部署或任一池总存款达到阈值（默认 `$100,000`）时推送飞书 Card 2.0 通知；
+     - 监控以太坊主网 `PT-stcUSD-18MAR2027` 作为抵押品的 Morpho Blue 借贷池（Morpho 官方 REST Read API `https://api.morpho.org/v0` + 链上 `CreateMarket` 事件双通道发现新池，同块 Multicall3 实时读取已知核心池 `0x58b0…8181` 存款/借款与 `AdaptiveCurveIrm.rateAtTarget` 计算实时 APY），当新池部署或任一池总存款达到阈值（默认 `$100,000`）时推送飞书 Card 2.0 通知；
      - 增量扫描链上 `PT-stcUSD` `Transfer` 日志（每次最多 3 段 × 40 块、2 块重叠，冷启动不回溯历史），按 `txHash` 聚合净变动，剔除加 LP、赎回、卖出、自转与普通转账，同时保留 Morpho Blue 作为循环贷/抵押买方，触发单笔大额买 PT（默认 `250,000 PT`）与 5 分钟滚动窗口累计买 PT（默认 `500,000 PT`）告警；
      - 监控 Pendle `Implied APY` 上下限（默认 `16% / 9.5%`）与可选 `Underlying APY` 上下限，支持冷却时间（默认 30 分钟）、恢复重武装回差（默认 `0.5%`）与恢复通知；所有飞书卡片与历史记录仅含公开市场数据及截断短十六进制（`shortHex`），零完整 42 位地址或 64 位哈希泄露。
 - **风险定级**：基础模块 **R3**（在 `AssetStore` 新增服务端只读 EVM 地址解密访问器、涉及隐私与会话鉴权边界、新增独立 SQLite 库 `cap-yt.sqlite` 并跨模块读取 `asset.positions()`）；本次 Morpho/PT/APY 告警增量为 **R2**（纯只读链上/GraphQL 监控、`cap-yt.sqlite` 增量三表、飞书监控机器人通知与页面配置面板，零实盘交易与凭据改动）。
@@ -79,7 +79,7 @@
 ## 4. 轮询、持久化与降级
 
 - **独立库 `cap-yt.sqlite`**：WAL 模式、`PRAGMA busy_timeout = 2000`，保存 `cap_yt_cost_basis`（按 `wallet_id`）、`cap_yt_manual_hedges`、`cap_yt_samples`（5 分钟桶本地历史）以及告警增量三表 `cap_yt_alert_config`（单行 JSON + 乐观锁 `revision`）、`cap_yt_alert_state`（规则武装/冷却与链上扫描游标/已知池基线）与 `cap_yt_alert_history`（最近 100 条触发记录）。打开失败时独立降级为只读内存模式，不阻断服务启动，写操作返回 `503`。
-- **双频轮询（L049 / L206）**：页面 120 秒内有查看**或飞书告警已启用**时每 30 秒刷新，否则每 5 分钟采样；Morpho GraphQL 常规按 60 秒节流（手动刷新强制拉取），`eth_getLogs` 仅在对应告警启用时按增量区块扫描。全部网络请求使用 `anySignal`（`src/any-signal.mjs`）组合停机信号与单源超时；手动刷新（`POST /api/cap-yt/refresh`）单飞且带 10 秒冷却。
+- **双频轮询（L049 / L206）**：页面 120 秒内有查看**或飞书告警已启用**时每 30 秒刷新，否则每 5 分钟采样；Morpho REST API 常规按 60 秒节流（手动刷新强制拉取），`eth_getLogs` 仅在对应告警启用时按增量区块扫描。全部网络请求使用 `anySignal`（`src/any-signal.mjs`）组合停机信号与单源超时；手动刷新（`POST /api/cap-yt/refresh`）单飞且带 10 秒冷却。
 - **读取时实时外推（v0.259.1）**：`GET /api/cap-yt` 距上次快照超过 1 秒即按当前时刻重建快照（不请求上游），已累计 `$CAP`、全网累计已发、剩余池与剩余天数不再冻结在上次采集时刻；`history` 在官方序列末尾补一个“当前”点（仅当 Cap 源正常且整点快照不早于序列末点）；页面按 `position.liveAccrualCapPerDay`（与 `accruedCap` 同口径，只算已计入快照的 YT，到期后为 0）逐秒外推已累计 `$CAP`，上限 120 秒。全网合格 YT 与参与地址数来自官方整点快照，只能每小时更新，页面已标注。
 - **局部降级**：以太坊 RPC、Cap API、Pendle API、`$CAP` 行情与资产持仓互不阻断；未导入资产账本或未添加 EVM 地址时仍可完整查看全网活动、Pendle 行情、资金费率与手动对冲，并引导前往「资产 → 交易所连接 → EVM 钱包」添加地址。
 - **反哺资产账本**：`CapYtManager.capRewards()` 把各地址已累计 `$CAP` 与现价交给资产同步，计入「EVM 钱包」汇总行（见 [asset.md](asset.md)《Cap YT 累计 `$CAP` 计入 EVM 钱包》）；只读内存快照，不触发活跃轮询。
@@ -223,3 +223,12 @@
 - **永续资金费周期与同源择优（`src/cap-yt/clients.ts`）**：Gate 合约规格拉取失败时 `intervalHours` 与年化保持 `null`（不再硬猜 `4h`）；`mergePublicVenue` 对 `(fundingRatePeriod, intervalHours, fundingAnnualizedPct, fundingAt)` 同源原子择优，禁止将平台 1h 费率与公开 8h 周期混拼导致 8× 偏差。
 - **前端写操作同步防重入（`web/src/cap-yt/CapYtPage.tsx`）**：为 `handleRefresh`、`handleSaveCost`、`handleSaveHedge`、`handleDeleteHedge` 补齐同步 `useRef` 锁（含保存/删除互斥），阻止同帧双击并发新建重复手动空单。
 - **验证与回滚**：覆盖 `test/cap-yt.test.ts`、`test/cap-yt-alerts.test.ts`、`web/test/cap-yt-form.test.mjs` 与无头 Chrome `web/browser/cap-yt.test.mjs`。无库表或配置迁移，可无损回滚至 `v0.327.0` / `v0.326.1`。
+
+## Morpho REST Read API 迁移与链上核心池 IRM 补齐（2026-12-19，R2，回滚版本 `v0.328.2`）
+
+- **背景与根因**：原 `src/cap-yt/clients.ts` 向即将于 `2027-01-31` 退役的旧 GraphQL 端点（`blue-api.morpho.org/graphql`）查询不存在的 `Market.oracleAddress` 字段导致持续 HTTP 400；`v0.328.2` 修复降级留错后在页面显露为“Morpho API 降级”。
+- **实际改动**：
+  - 接入共享零依赖客户端 `src/eth/morpho-rest.ts`（`GET https://api.morpho.org/v0/blue/markets`、`.../state`、`GET /v0/tokens/...` 与 `.../price`），复用 `src/apyx/abi.ts` 的 `AdaptiveCurveIrm` 离线复利公式计算借/存 APY，支持 `listed=true` 双流判定、游标防停滞、429 队列短路与 `Retry-After` 冷却、代币精度不猜测与 404 价格 5 分钟负缓存。
+  - `src/cap-yt/clients.ts` 在同块 Multicall3 补入 `AdaptiveCurveIrm.rateAtTarget(coreId)`（slot `[4]`），纯链上降级时核心池仍具备实时 `borrowApy` / `supplyApy`（若该槽失败则优雅回退 `null`，不影响余额解码）。
+  - 市场来源枚举与字段切换为 `'onchain' | 'rest' | 'onchain_rest'` 与 `discoveryComplete`，告警来源标签统一为 `Morpho REST`。
+- **回滚版本**：**`v0.328.2`**（基线提交 `5a4372a7`），无 SQLite schema、配置或实盘执行路径变更，可无损回滚。

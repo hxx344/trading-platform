@@ -90,9 +90,9 @@ const clients: CapYtClients = {
   async fetchMorphoMarkets(onchainCore) {
     return {
       ok: true,
-      graphqlOk: true,
-      markets: onchainCore ? [{ ...onchainCore, source: 'onchain_graphql', borrowApy: 0.0825, supplyApy: 0.071 }] : [],
-      detail: '链上 + GraphQL 1 池',
+      discoveryComplete: true,
+      markets: onchainCore ? [{ ...onchainCore, source: 'onchain_rest', borrowApy: 0.0825, supplyApy: 0.071 }] : [],
+      detail: '链上 + Morpho API 1 池',
       error: null,
     };
   },

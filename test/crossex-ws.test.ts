@@ -3212,42 +3212,161 @@ test('WS cancel_order 空字符串载荷竞态满成与活单满成跨通道偏�
     assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
   }
 
-  // 3) 活单满成后在暂留结清窗口收到较晚 Gate usertrades（T+20）、重复 FILLED（T-10 与 T+50），均平滑结清不进 review
+  // 3a) 活单满成后仅收到较晚 Gate usertrades（T+20，不推更晚 order），真实经过 fetchedFullFill/staleTime 分支且 0 REST 查单结清
   {
     const f = await exchange(t);
     let gateOrder!: Row;
-    let pushedDupes = false;
+    let pushedTrade = false;
     f.flags.onMaker = o => {
       gateOrder = o;
       f.fill(o, o.qty);
     };
     f.flags.onIoc = o => {
       const gateAt = Number(gateOrder.update_time);
-      if (!pushedDupes) {
-        pushedDupes = true;
+      if (!pushedTrade) {
+        pushedTrade = true;
         f.push('usertrades', {
           user_id: uid, order_id: gateOrder.order_id, text: gateOrder.text, symbol: gateOrder.symbol,
           exchange_type: 'GATE', business_type: 'FUTURE', position_side: '', side: gateOrder.side,
           transaction_id: '900002', qty: gateOrder.qty, price: gateOrder.executed_avg_price, create_time: String(gateAt + 20),
         });
-        f.push('order', { ...gateOrder, update_time: String(gateAt - 10) });
-        f.push('order', { ...gateOrder, update_time: String(gateAt + 50) });
       }
       f.fill(o, o.qty);
     };
     await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
     const s = await f.tick();
-    assert.equal(pushedDupes, true);
+    assert.equal(pushedTrade, true);
     assert.equal(s.job?.status, 'completed', s.job?.message);
     assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
     assert.equal(f.ledger().pendingConflict, false);
+    assert.deepEqual(f.rest.filter(r => r.includes('orders/')), []);
+  }
+
+  // 3b) 连续两笔增量对冲（5+5）期间：Binance 第 1 笔（5/5）结清微任务前收到自身重复 FILLED（T1+50），
+  //     Gate 10/10 满成后紧跟重复 FILLED（T2-10 与 T2+50）及同毫秒 NEW/PARTIALLY_FILLED，
+  //     第 2 笔对冲期间再收到已结清第 1 笔的延迟 usertrades（T1+5）与重复终态（T1+50），
+  //     验证 reports 引用、gateAt、dispatch()、fast.credit() 与 revision 全部稳定且 0 REST 查单完成
+  {
+    const f = await exchange(t);
+    let gateOrder!: Row;
+    let iocCount = 0;
+    let firstBn!: Row;
+    f.flags.onMaker = o => {
+      gateOrder = o;
+      f.fill(o, '5');
+    };
+    f.flags.onIoc = o => {
+      iocCount++;
+      f.fill(o, o.qty);
+      if (iocCount === 1) {
+        firstBn = o;
+        const bnAt = Number(o.update_time);
+        // 活单 ioc 结清微任务前注入重复终态（T1+50），验证 fast.credit 不误触发 invalidate()
+        f.push('order', { ...o, update_time: String(bnAt + 50) });
+        setImmediate(() => {
+          f.publish('GATE');
+          f.publish('BINANCE');
+          f.fill(gateOrder, '10');
+          const gateAt = Number(gateOrder.update_time);
+          // 活单 pending 满成后注入重复满成（T2-10/T2+50）与同毫秒历史非终态，验证 dispatch() 与 reports 引用稳定
+          f.push('order', { ...gateOrder, update_time: String(gateAt - 10) });
+          f.push('order', { ...gateOrder, update_time: String(gateAt + 50) });
+          f.push('order', { ...gateOrder, state: 'NEW', text: '', client_order_id: gateOrder.text, executed_qty: '', executed_avg_price: '', update_time: String(gateAt) });
+          f.push('order', { ...gateOrder, state: 'PARTIALLY_FILLED', executed_qty: '5', update_time: String(gateAt) });
+        });
+      } else if (iocCount === 2) {
+        // 第 2 笔对冲期间注入已结清第 1 笔的延迟 usertrades（T1+5）与重复终态（T1+50）
+        const bnAt = Number(firstBn.update_time);
+        f.push('usertrades', {
+          user_id: uid, order_id: firstBn.order_id, text: firstBn.text, symbol: firstBn.symbol,
+          exchange_type: 'BINANCE', business_type: 'FUTURE', position_side: '', side: firstBn.side,
+          transaction_id: '900003', qty: firstBn.qty, price: firstBn.executed_avg_price, create_time: String(bnAt + 5),
+        });
+        f.push('order', { ...firstBn, update_time: String(bnAt + 50) });
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(iocCount, 2);
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    assert.equal(f.ledger().pendingConflict, false);
+    assert.deepEqual(f.rest.filter(r => r.includes('orders/')), []);
+  }
+
+  // 3d) 在途 readAccount / guardHedge 期间收到已结清子单延迟推送不递增 revision，不会误触发重试或残腿
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    f.flags.skipPosition = true;
+    let gateCount = 0;
+    let firstGate!: Row;
+    let injectedDuringAccount = false;
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        firstGate = o;
+        f.push('order', o);
+        setTimeout(() => { f.flags.shortBid = '10.01'; f.publish('BINANCE'); }, 20);
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    f.hooks.beforeAccount = async () => {
+      if (gateCount === 2 && !injectedDuringAccount) {
+        injectedDuringAccount = true;
+        const t1 = Number(firstGate.update_time);
+        for (let i = 0; i < 4; i++) {
+          f.push('order', { ...firstGate, state: 'CANCELLED', update_time: String(t1 + 10 + i) });
+        }
+      }
+    };
+    await f.start({ mode: 'maker', short: 'OKX', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(injectedDuringAccount, true);
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '0', OKX: '-10' });
+  }
+
+  // 3c) 活单撤单终态（0 成交 CANCELLED 与部分成交 4/10 CANCELLED）后紧跟同毫秒非终态旧推（NEW 空 executed_qty / 同量同均价 PARTIALLY_FILLED），
+  //     不误写 pendingConflict、不禁用流，子单 #2 顺利重挂完成
+  for (const partial of [false, true]) {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        if (partial) f.fill(o, '4');
+        else f.push('order', o);
+        setTimeout(() => { f.flags.shortBid = '10.01'; f.publish('BINANCE'); }, 30);
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    f.flags.onCancel = o => {
+      f.cancel(o);
+      if (partial) {
+        f.push('order', { ...o, state: 'PARTIALLY_FILLED', executed_qty: '4', update_time: o.update_time });
+      } else {
+        f.push('order', { ...o, state: 'NEW', text: '', client_order_id: o.text, executed_qty: '', executed_avg_price: '', update_time: o.update_time });
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(gateCount, 2, String(partial));
+    assert.equal(s.job?.status, 'completed', `${partial}: ${s.job?.message}`);
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    assert.equal(f.ledger().pendingConflict, false, String(partial));
   }
 });
 
 test('已结清延迟推送与活单重复推 fail-closed 红线：越界时间/非满成延迟逐笔/矛盾均价或状态/超量逐笔/错号撤单均必入 review', async t => {
-  // A. 已结清 Binance FILLED 收到以下任一非法帧必置 pendingConflict=true 并进入 review：
+  // A. 已结清 Binance FILLED（6 股）收到以下任一非法帧必置 pendingConflict=true 并进入 review：
   //    1) 非终态 OPEN 且 update_time > known.at；2) 终态均价矛盾；3) 终态状态矛盾 CANCELLED；
-  //    4) usertrades 超过未来 1s；5) usertrades 超量（6+5 > 10）或同 tradeId 改价。
+  //    4) usertrades 超过未来 1s；5) usertrades 累计超量（4+3 > 6）或同 tradeId 改价。
   const settledCases: { name: string; inject: (f: Sim, bn: Row) => void }[] = [
     {
       name: 'non-terminal newer than settled',
@@ -3274,8 +3393,8 @@ test('已结清延迟推送与活单重复推 fail-closed 红线：越界时间/
       inject: (f, bn) => {
         const at = String(Number(bn.update_time) + 5);
         const baseTrade = { user_id: uid, order_id: bn.order_id, text: bn.text, symbol: bn.symbol, exchange_type: 'BINANCE', business_type: 'FUTURE', position_side: '', side: bn.side, price: bn.executed_avg_price, create_time: at };
-        f.push('usertrades', { ...baseTrade, transaction_id: '900021', qty: '6' });
-        f.push('usertrades', { ...baseTrade, transaction_id: '900022', qty: '5' });
+        f.push('usertrades', { ...baseTrade, transaction_id: '900021', qty: '4' });
+        f.push('usertrades', { ...baseTrade, transaction_id: '900022', qty: '3' });
       },
     },
     {
@@ -3386,7 +3505,11 @@ test('已结清延迟推送与活单重复推 fail-closed 红线：越界时间/
     assert.equal(f.ledger().pendingConflict, true, `over-10s(${isTrade})`);
   }
 
-  // D. 活单满成后收到矛盾均价的终态重复推（T-10）必写 pendingConflict 并进入 review；错号 cancel_order 载荷必写 pendingIdentityConflict
+  // D. 活单终态 fail-closed：
+  //    1) 满成后收到矛盾均价终态重复推（T-10）必写 pendingConflict；
+  //    2) 满成后仅收到超 10s 偏移窗的 Gate usertrades（T+10_001，非未来时间）必拒绝进入 review；
+  //    3) 活单撤单 CANCELLED(4/10, T) 后收到 update_time>T 的 OPEN、超量 PARTIALLY_FILLED(6/10) 或同毫秒均价矛盾 PARTIALLY_FILLED(4/10) 必写 pendingConflict；
+  //    4) 错号 cancel_order 载荷必写 pendingIdentityConflict。
   {
     const f = await exchange(t);
     let gateOrder!: Row;
@@ -3400,6 +3523,49 @@ test('已结清延迟推送与活单重复推 fail-closed 红线：越界时间/
     const s = await f.tick();
     assert.equal(s.job?.status, 'review', s.job?.message);
     assert.equal(f.ledger().pendingConflict, true);
+  }
+  {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    let gateOrder!: Row;
+    f.flags.onMaker = o => { gateOrder = o; f.fill(o, o.qty); };
+    f.flags.onIoc = o => {
+      const gateAt = Number(gateOrder.update_time);
+      t.mock.timers.tick(10_500);
+      f.push('usertrades', {
+        user_id: uid, order_id: gateOrder.order_id, text: gateOrder.text, symbol: gateOrder.symbol,
+        exchange_type: 'GATE', business_type: 'FUTURE', position_side: '', side: gateOrder.side,
+        transaction_id: '900061', qty: gateOrder.qty, price: gateOrder.executed_avg_price, create_time: String(gateAt + 10_001),
+      });
+      f.fill(o, o.qty);
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    t.mock.timers.reset();
+    assert.equal(s.job?.status, 'review', s.job?.message);
+  }
+  for (const kind of ['newer-open', 'overfill-partial', 'avg-mismatch'] as const) {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    f.flags.onMaker = o => {
+      f.fill(o, '4');
+      setTimeout(() => { f.flags.shortBid = '10.01'; f.publish('BINANCE'); }, 30);
+    };
+    f.flags.onCancel = o => {
+      f.cancel(o);
+      if (kind === 'newer-open') {
+        f.push('order', { ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', update_time: String(Number(o.update_time) + 1) });
+      } else if (kind === 'overfill-partial') {
+        f.push('order', { ...o, state: 'PARTIALLY_FILLED', executed_qty: '6', update_time: o.update_time });
+      } else {
+        f.push('order', { ...o, state: 'PARTIALLY_FILLED', executed_qty: '4', executed_avg_price: '9.98', update_time: o.update_time });
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'review', `${kind}: ${s.job?.message}`);
+    assert.equal(f.ledger().pendingConflict, true, kind);
   }
   {
     const f = await exchange(t);

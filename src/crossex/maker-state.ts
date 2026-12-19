@@ -239,7 +239,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     fills.set(order.text, next);
     return true;
   }
-  function orderEvent(row: Row, trade: boolean) {
+  function orderEvent(row: Row, trade: boolean): boolean {
     capturePush(book, row, trade);
     const slot = (['pending', 'ioc'] as const).find(slot => {
       const watch = watchEvidence(book, slot);
@@ -264,7 +264,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           }
         }
         invalidate();
-        return;
+        return true;
       }
       if (known && row.symbol === known.venue + '_FUTURE_KORU_USDT' && row.side === known.side) {
         const watch = { uid: base.uid, intent: known, orderId: known.id, record() {} };
@@ -276,7 +276,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           if (trade && fact.tradeId && fact.tradePrice && fact.filled &&
               new D(fact.filled).gt(0) && new D(fact.filled).lte(known.filled) &&
               (fact.at <= known.at || (fullFilled && fact.at <= known.at + FULL_FILL_TIME_SKEW_MS && fact.at <= maxSkewAt)) &&
-              tradeMatches(known, fact.tradeId, fact.filled, fact.tradePrice, fact.at)) return;
+              tradeMatches(known, fact.tradeId, fact.filled, fact.tradePrice, fact.at)) return false;
           if (!trade) {
             try {
               const past = pushedOrder(row, watch);
@@ -284,10 +284,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
                 if (past.terminal) {
                   if (past.status === known.status && new D(past.filled).eq(known.filled) &&
                       sameDecimal(past.average, known.average) &&
-                      (past.at <= known.at || (past.at <= known.at + FULL_FILL_TIME_SKEW_MS && past.at <= maxSkewAt))) return;
+                      (past.at <= known.at || (past.at <= known.at + FULL_FILL_TIME_SKEW_MS && past.at <= maxSkewAt))) return false;
                 } else if (past.at <= known.at &&
                     (!new D(past.filled).eq(known.filled) || known.average === null || sameDecimal(past.average, known.average))) {
-                  return;
+                  return false;
                 }
               }
             } catch { /* Not a verified duplicate. */ }
@@ -302,20 +302,36 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       throw new Error();
     }
     const watch = watchEvidence(book, slot)!;
-    if (trade) return; // The ledger owns all live trade IDs until terminal settlement.
+    if (trade) return true; // The ledger owns all live trade IDs until terminal settlement.
     const order = pushedOrder(row, watch);
     if (!fresh(order.at)) throw new Error();
-    validateReport(book, order, slot);
     const prior = reports.get(order.text)?.order;
-    if (prior?.terminal && (prior.status !== order.status || !new D(prior.filled).eq(order.filled) || !sameDecimal(prior.average, order.average))) {
-      watch.record([{ conflict: true }]);
-      throw new Error();
+    if (prior?.terminal) {
+      if (!order.terminal) {
+        if (order.at > prior.at || new D(order.filled).gt(prior.filled) ||
+            (new D(order.filled).eq(prior.filled) && prior.average !== null && !sameDecimal(order.average, prior.average))) {
+          watch.record([{ conflict: true }]);
+          throw new Error();
+        }
+        const ev = slot === 'pending' ? book.evidence : book.iocEvidence;
+        if (!book.blocked && ev && !ev.pendingConflict && order.at === prior.at) return false;
+      } else {
+        if (prior.status !== order.status || !new D(prior.filled).eq(order.filled) || !sameDecimal(prior.average, order.average)) {
+          watch.record([{ conflict: true }]);
+          throw new Error();
+        }
+        validateReport(book, order, slot);
+        const ev = slot === 'pending' ? book.evidence : book.iocEvidence;
+        if (ev && order.at <= prior.at + FULL_FILL_TIME_SKEW_MS && ev.pendingUpdate - prior.at <= FULL_FILL_TIME_SKEW_MS) return false;
+        throw new Error();
+      }
     }
-    if (prior?.terminal && order.terminal && order.at <= prior.at) return;
+    validateReport(book, order, slot);
     const covered = reports.get(order.text)?.trades;
     const advanced = new D(order.filled).gt(prior?.filled ?? (slot === 'pending' ? book.state.job!.makerFilled! : '0'));
     if (advanced) fillRevision = revision;
     reports.set(order.text, { order, trades: advanced ? count(slot) : covered ?? 0 });
+    return true;
   }
   function wake() {
     revision++;
@@ -353,7 +369,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
             assetDisabled = true;
           }
         }
-      } else orderEvent(row, channel === 'usertrades');
+      } else shouldWake = orderEvent(row, channel === 'usertrades');
     } catch {
       invalidate(true);
       if (changedPosition || external || book.blocked) lost();

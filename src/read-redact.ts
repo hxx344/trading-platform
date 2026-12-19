@@ -21,8 +21,8 @@ export const IDENTIFIER_FIELDS: ReadonlySet<string> = new Set([
   'maskedid', 'extramasked', 'oilbinancelabel',
   // DEX fills and pending probes can contain a 16-byte client order reference and an account/credential fingerprint.
   'cloid', 'accounthash', 'fingerprint', 'confirmtoken',
-  // Parts of credentials and where the setup is reached: API key ids and suffixes (Gate, `hint`), monitor login, RPC host, URLs.
-  'apikey', 'apikeyid', 'keysuffix', 'apikeysuffix', 'hint', 'monitorusername', 'monitorurl', 'rpchost', 'wsrpchost', 'blockscoutbaseurl', 'url',
+  // Parts of credentials and where the setup is reached: API key ids and suffixes (Gate, `hint`), monitor login, RPC host, Worker host/id, URLs.
+  'apikey', 'apikeyid', 'keysuffix', 'apikeysuffix', 'hint', 'monitorusername', 'monitorurl', 'rpchost', 'wsrpchost', 'urlhost', 'workerid', 'blockscoutbaseurl', 'url',
 ]);
 
 const fieldKey = (name: string): string => name.toLowerCase().replace(/[_-]/g, '');
@@ -64,7 +64,7 @@ export interface Redactor {
 }
 
 const cleanDiagnostic = (textValue: string): string => redactClientAddresses(redactDiagnostic(textValue));
-const DIAGNOSTIC_FIELD = /^(?:text|line|[a-z0-9]*message|[a-z0-9]*error|[a-z0-9]*reason|rejection|detail|stack|[a-z0-9]*problem|note|[a-z0-9]*halt|[a-z0-9]*fault|blocker|[a-z0-9]*blocked|entryblock|[a-z0-9]*notice|externalconflict|status)$/i;
+const DIAGNOSTIC_FIELD = /^(?:text|line|[a-z0-9]*message|[a-z0-9]*error|[a-z0-9]*reason|rejection|detail|stack|[a-z0-9]*problem|[a-z0-9]*note|[a-z0-9]*halt|[a-z0-9]*fault|blocker|[a-z0-9]*blocked|entryblock|[a-z0-9]*notice|externalconflict|status)$/i;
 const DIAGNOSTIC_LIST_FIELD = /^(?:[a-z0-9]*reasons|[a-z0-9]*errors|[a-z0-9]*problems|messages|notes|[a-z0-9]*blockers)$/i;
 // Fixed slot/filter literals on `account` in `/api/varlighter/entropy-cost` are static role enums, not user identifiers.
 const SCALP_ACCOUNT_ENUMS: ReadonlySet<string> = new Set(['all', 'entropy', 'entropy_scalp']);

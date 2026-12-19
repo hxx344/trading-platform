@@ -259,6 +259,18 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     pendingTotpChallenges.set(id, { key, expiresAt: Date.now() + TOTP_CHALLENGE_TTL_MS, attempts: 0 });
     return id;
   };
+  const findTotpChallengeForKey = (key: string): [string, { key: string; expiresAt: number; attempts: number }] | null => {
+    pruneChallenges();
+    for (const entry of pendingTotpChallenges) {
+      if (entry[1].key === key) return entry;
+    }
+    return null;
+  };
+  const deleteTotpChallengesForKey = (key: string): void => {
+    for (const [id, item] of pendingTotpChallenges) {
+      if (item.key === key) pendingTotpChallenges.delete(id);
+    }
+  };
   const wantsJson = (request: IncomingMessage): boolean => String(request.headers.accept ?? '').includes('application/json');
   // The form's own page sends its real Origin with the post (no-referrer would make it "null", as sandboxed pages send).
   const loginPage = (response: ServerResponse, status: number, notice = '') => {
@@ -377,12 +389,24 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         try { checked = await security.totp.verify(totpInput); } finally { verifying = false; }
         if (!checked.ok) {
           recordLoginFailure(key);
+          const existing = findTotpChallengeForKey(key);
+          const challengeId = existing ? existing[0] : issueTotpChallenge(key);
+          const pending = existing ? existing[1] : pendingTotpChallenges.get(challengeId)!;
+          pending.attempts += 1;
           const locked = loginWaitMs(key);
           const detail = checked.reason === 'replayed' ? '该验证码已使用，请等待下一周期新验证码' : '动态验证码或恢复码错误';
-          security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_totp_failed', target: 'login', summary: detail, outcome: 'denied', statusCode: locked ? 429 : 401 });
-          if (locked > 0) return replyLoginError(request, response, 429, 'login_locked', `${detail}，已锁定 ${Math.ceil(locked / 1000)} 秒`);
-          return replyTotpRequired(request, response, issueTotpChallenge(key), detail);
+          security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_totp_failed', target: 'login', summary: `${detail}${locked ? `，已锁定 ${Math.ceil(locked / 1000)} 秒` : ''}`, outcome: 'denied', statusCode: locked ? 429 : 401 });
+          if (locked > 0) {
+            deleteTotpChallengesForKey(key);
+            return replyLoginError(request, response, 429, 'login_locked', `${detail}，已锁定 ${Math.ceil(locked / 1000)} 秒`);
+          }
+          if (pending.attempts >= 3) {
+            pendingTotpChallenges.delete(challengeId);
+            return replyLoginError(request, response, 401, 'totp_challenge_expired', `${detail}，请重新输入登录密码`);
+          }
+          return replyTotpRequired(request, response, challengeId, detail);
         }
+        deleteTotpChallengesForKey(key);
         recordLoginSuccess(key);
         const cookie = sessionCookie(request);
         security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_success', target: 'login', summary: `密码 + ${checked.method === 'recovery' ? '恢复码' : 'TOTP'} 登录成功`, outcome: 'ok', statusCode: 303 });
@@ -391,7 +415,8 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         response.end();
         return;
       }
-      const nextChallenge = issueTotpChallenge(key);
+      const existing = findTotpChallengeForKey(key);
+      const nextChallenge = existing && existing[1].attempts > 0 ? existing[0] : issueTotpChallenge(key);
       security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_totp_challenge', target: 'login', summary: '密码核验通过，等待 2FA 动态验证码', outcome: 'denied', statusCode: 401 });
       return replyTotpRequired(request, response, nextChallenge, '');
     }

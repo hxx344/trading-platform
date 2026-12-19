@@ -23,6 +23,42 @@ const isObj = (v: unknown): v is JsonObj => v !== null && typeof v === 'object' 
 const strOrNull = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const numOrNull = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
+function extractApyxActiveOrders(view: unknown): {
+  cowOrders: JsonObj[];
+  kyberOrders: JsonObj[];
+  liveCowOrders: JsonObj[];
+  liveKyberOrders: JsonObj[];
+} {
+  if (!isObj(view)) return { cowOrders: [], kyberOrders: [], liveCowOrders: [], liveKyberOrders: [] };
+  const topMode = strOrNull(view.mode);
+  const cowOrders = Array.isArray(view.activeOrders) ? view.activeOrders.filter(isObj) : [];
+  // Align with global-risk.ts: production stateView() nests Kyber orders under kyber.activeOrders,
+  // while overview/legacy snapshots expose top-level activeKyberOrders. Merge & deduplicate both.
+  const kyberRaw = [
+    ...(Array.isArray(view.activeKyberOrders) ? view.activeKyberOrders : []),
+    ...(isObj(view.kyber) && Array.isArray(view.kyber.activeOrders) ? view.kyber.activeOrders : []),
+  ].filter(isObj);
+  const seenKyber = new Set<string>();
+  const kyberOrders = kyberRaw.filter(o => {
+    const id = strOrNull(o.orderHash) ?? strOrNull(o.orderUid) ?? strOrNull(o.id);
+    if (!id) return true;
+    if (seenKyber.has(id)) return false;
+    seenKyber.add(id);
+    return true;
+  });
+  // Fail-closed: only orders explicitly marked observe/shadow (or inheriting observe/shadow) are non-live.
+  const isLiveOrder = (o: JsonObj): boolean => {
+    const m = strOrNull(o.mode) ?? topMode;
+    return m !== 'observe' && m !== 'shadow';
+  };
+  return {
+    cowOrders,
+    kyberOrders,
+    liveCowOrders: cowOrders.filter(isLiveOrder),
+    liveKyberOrders: kyberOrders.filter(isLiveOrder),
+  };
+}
+
 export interface CockpitWiringInput {
   dir: string;
   now?: () => number;
@@ -303,8 +339,9 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       }
       const before = exec.stateView({ touch: false });
       const status = isObj(before) ? strOrNull(before.status) : null;
-      const beforeCowOrders = isObj(before) && Array.isArray(before.activeOrders) ? before.activeOrders.length : 0;
-      const beforeKyberOrders = isObj(before) && Array.isArray(before.activeKyberOrders) ? before.activeKyberOrders.length : 0;
+      const beforeOrders = extractApyxActiveOrders(before);
+      const beforeCowOrders = beforeOrders.cowOrders.length;
+      const beforeKyberOrders = beforeOrders.kyberOrders.length;
       const beforeTotalOrders = beforeCowOrders + beforeKyberOrders;
       const autoResume = isObj(before) && isObj(before.autoResume) ? strOrNull(before.autoResume.state) : null;
       const autoPending = autoResume === 'pending' || autoResume === 'retrying';
@@ -314,19 +351,26 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       await exec.emergencyCancel({ requestId: ctx.deriveUuid('emergency') }, ctx.sessionId);
       const after = exec.stateView({ touch: false });
       const afterStatus = isObj(after) ? strOrNull(after.status) : null;
-      const afterCowOrders = isObj(after) && Array.isArray(after.activeOrders) ? after.activeOrders.length : 0;
-      const afterKyberOrders = isObj(after) && Array.isArray(after.activeKyberOrders) ? after.activeKyberOrders.length : 0;
+      const afterOrders = extractApyxActiveOrders(after);
+      const afterCowOrders = afterOrders.cowOrders.length;
+      const afterKyberOrders = afterOrders.kyberOrders.length;
+      const afterLiveCowOrders = afterOrders.liveCowOrders.length;
+      const afterLiveKyberOrders = afterOrders.liveKyberOrders.length;
       const afterTotalOrders = afterCowOrders + afterKyberOrders;
+      const afterLiveTotalOrders = afterLiveCowOrders + afterLiveKyberOrders;
       if (afterStatus !== 'halted') {
         return { status: 'failed', message: `急停后状态仍为 ${afterStatus ?? 'unknown'}，请人工核对`, error: 'not_halted' };
       }
-      if (afterTotalOrders > 0) {
+      if (afterLiveTotalOrders > 0 || afterTotalOrders > 0) {
+        const liveDetail = afterLiveTotalOrders > 0
+          ? `实盘在途买单未撤清（CoW 实盘 ${afterLiveCowOrders}/${afterCowOrders} / Kyber 实盘 ${afterLiveKyberOrders}/${afterKyberOrders}）`
+          : `在途买单未撤清（CoW ${afterCowOrders} / Kyber ${afterKyberOrders}）`;
         return {
           status: 'failed',
           pausedCount: 1,
           cancelledCount: Math.max(0, beforeTotalOrders - afterTotalOrders),
-          message: `已熔断新开仓，但仍有在途买单未撤清（CoW ${afterCowOrders} / Kyber ${afterKyberOrders}），请立即核对`,
-          error: `remaining_cow=${afterCowOrders},remaining_kyber=${afterKyberOrders}`,
+          message: `已熔断新开仓，但仍有${liveDetail}，请立即核对`,
+          error: `remaining_cow=${afterCowOrders},remaining_kyber=${afterKyberOrders},remaining_live_cow=${afterLiveCowOrders},remaining_live_kyber=${afterLiveKyberOrders}`,
         };
       }
       return {
@@ -706,9 +750,10 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
         }
       };
 
-      const [summaryRes, makerRes] = await Promise.all([
+      const [summaryRes, makerRes, orderBenchRes] = await Promise.all([
         callDex('GET', 'report-summary'),
         callDex('GET', 'maker'),
+        callDex('GET', 'order-bench'),
       ]);
       if (summaryRes && summaryRes.status !== 200) {
         errors.push(`report-summary HTTP ${summaryRes.status}`);
@@ -716,12 +761,20 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       if (makerRes && makerRes.status !== 200) {
         errors.push(`maker HTTP ${makerRes.status}`);
       }
+      if (orderBenchRes && orderBenchRes.status !== 200) {
+        errors.push(`order-bench HTTP ${orderBenchRes.status}`);
+      }
 
       const summaryBody = summaryRes?.status === 200 && isObj(summaryRes.body) ? summaryRes.body : null;
       const liveBody = summaryBody && isObj(summaryBody.live) ? summaryBody.live : null;
       const scalpBody = summaryBody && isObj(summaryBody.scalp) ? summaryBody.scalp : null;
       const arbBody = summaryBody && isObj(summaryBody.arb) ? summaryBody.arb : null;
       const makerBody = makerRes?.status === 200 && isObj(makerRes.body) ? makerRes.body : null;
+      const orderBenchBody = orderBenchRes?.status === 200 && isObj(orderBenchRes.body) ? orderBenchRes.body : null;
+      const orderBenchActive = orderBenchBody && isObj(orderBenchBody.active) ? orderBenchBody.active : null;
+      const orderBenchStatus = orderBenchActive ? strOrNull(orderBenchActive.status) : null;
+      const orderBenchRunning = Boolean(orderBenchActive && (orderBenchStatus === 'running' || orderBenchStatus === null));
+      const orderBenchRunId = orderBenchActive ? strOrNull(orderBenchActive.id) : null;
 
       // 如果连只读状态都读不到，尝试直接发减险关停指令（fail-closed：不猜它是空闲）；
       // 若 report-summary 返回 200 且 live/scalp 为 null，表示对应子引擎未配置，不得误发写请求。
@@ -771,6 +824,17 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
           else if (r) errors.push(`maker/config HTTP ${r.status}`);
         })());
       }
+      if (orderBenchRunning) {
+        if (orderBenchRunId) {
+          ops.push((async () => {
+            const r = await callDex('POST', 'order-bench/stop', { runId: orderBenchRunId });
+            if (r && r.status === 200) cancelled += 1;
+            else if (r) errors.push(`order-bench/stop HTTP ${r.status}`);
+          })());
+        } else {
+          errors.push('order-bench 存在活动测速任务但缺少 runId');
+        }
+      }
 
       if (ops.length === 0 && errors.length === 0) {
         return { status: 'idle', message: 'DEX 价差各策略均未开启实盘' };
@@ -784,7 +848,7 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
         return { status: 'failed', pausedCount: paused, cancelledCount: cancelled, message: 'DEX 价差部分策略关停失败', error: errors.join('；') };
       }
       return cancelled > 0
-        ? { status: 'cancelled', pausedCount: paused, cancelledCount: cancelled, message: `已关停 DEX 策略 ${paused} 项并停止挂单会话` }
+        ? { status: 'cancelled', pausedCount: paused, cancelledCount: cancelled, message: `已关停 DEX 策略 ${paused} 项并停止挂单/测速会话 ${cancelled} 项` }
         : { status: 'paused', pausedCount: paused, message: `已关停 DEX 价差 ${paused} 项实盘/自动策略` };
     },
   });

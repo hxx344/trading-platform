@@ -203,6 +203,8 @@ interface OilRulesViewShape {
   available?: boolean;
   error?: string;
   rules?: readonly {
+    id?: string;
+    problem?: string | null;
     config?: { market?: string; venue?: string };
     live?: { enabled?: boolean; phase?: string; held?: unknown; pending?: unknown; job?: unknown } | null;
   }[];
@@ -302,7 +304,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       }
       const oilRules = sources.oilRules();
       if (oilRules) {
-        const view = (oilRules.overviewView ? oilRules.overviewView() : oilRules.view()) as OilRulesViewShape;
+        let view = (oilRules.overviewView ? oilRules.overviewView() : oilRules.view()) as OilRulesViewShape;
         if (view.available === false) {
           const affected: L205AffectedAccount[] = (sources.oil()?.config.accounts ?? []).map(acc => ({
             venue: acc.venue,
@@ -315,9 +317,43 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
             claims,
           };
         }
+        const isLiveActive = (live: NonNullable<OilRulesViewShape['rules']>[number]['live']): boolean =>
+          Boolean(live && (live.enabled || live.held || live.pending || live.job || live.phase === 'review'));
+        // If overviewView() omits `problem`, fall back to view() only when an active live rule exists
+        // so corrupted oil-rules configs (whose placeholderConfig defaults to binance/oil) still trigger wildcard protection.
+        if (
+          oilRules.overviewView
+          && typeof oilRules.view === 'function'
+          && (view.rules ?? []).some(rule => isLiveActive(rule.live) && !Object.hasOwn(rule, 'problem'))
+        ) {
+          const fullView = oilRules.view() as OilRulesViewShape;
+          if (fullView.available === false) {
+            const affected: L205AffectedAccount[] = (sources.oil()?.config.accounts ?? []).map(acc => ({
+              venue: acc.venue,
+              accountKey: accountKey(acc),
+            }));
+            return {
+              status: 'degraded',
+              error: malformedLockReason ?? fullView.error ?? '原油/海力士自动规则库不可用（L205 fail-closed）',
+              affectedAccounts: malformedLockReason ? [] : affected,
+              claims,
+            };
+          }
+          view = fullView;
+        }
         for (const rule of view.rules ?? []) {
-          const live = rule.live;
-          if (!live || !(live.enabled || live.held || live.pending || live.job || live.phase === 'review')) continue;
+          if (!isLiveActive(rule.live)) continue;
+          if (typeof rule.problem === 'string' && rule.problem.trim().length > 0) {
+            claims.push({
+              module: 'oil',
+              venue: '*',
+              accountKey: '*',
+              symbol: '*',
+              kind: 'rule',
+              reason: `原油/海力士实盘自动规则参数损坏（${rule.problem.trim()}），按通配符保护防止跨模块冲突（L205 fail-closed）`,
+            });
+            continue;
+          }
           const venue = rule.config?.venue ? normalizeL205Venue(rule.config.venue) : '*';
           const accKey = venue === '*' ? '*' : oilAccountKeyForVenue(venue);
           const subModule: L205ModuleKey = rule.config?.market === 'hynix' ? 'hynix' : 'oil';

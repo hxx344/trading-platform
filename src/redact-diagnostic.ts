@@ -3,6 +3,10 @@ import { isIP } from 'node:net';
 // Strip complete URL and credential tokens before truncation so partial secrets never reach a diagnostic.
 export function redactDiagnostic(text: string): string {
   return text.replace(/\b(?:https?|wss?|socks(?:4a?|5h?)?):\/\/[^\s<>"'`，。；（）]+/gi, '[URL]')
+    .replace(/\botpauth:\/\/[^\s<>"'`，。；（）]+/gi, '[OTPAUTH]')
+    .replace(/\bBearer\s+(?:"[^"]*"|'[^']*'|[^\s;,，。；）]+)/gi, 'Bearer [隐藏]')
+    .replace(/\btpr_[A-Za-z0-9_-]{12,}/g, '[令牌]')
+    .replace(/\btps_[A-Za-z0-9_-]{12,}/g, '[令牌]')
     .replace(/\bvr-token\s*=\s*(?:"[^"]*"|'[^']*'|[^\s;,，。；）]+)/gi, 'vr-token=[隐藏]')
     .replace(/\bvr-ll-token(?:-0x[0-9a-f]{40})?\s*=\s*(?:"[^"]*"|'[^']*'|[^\s;,，。；）]+)/gi, 'vr-ll-token=[隐藏]');
 }

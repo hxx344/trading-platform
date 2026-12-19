@@ -1521,3 +1521,249 @@ test('写请求未响应前客户端提前断连仍记录单条 aborted 错误�
     removeTempDir(dir);
   }
 });
+
+test('P1-A1 & P1-A2: 新增 Variational 会话/刷新、在线更新、实盘配置与任务接管/解策略写入口全量纳入 Step-Up 2FA', async () => {
+  const jobId = '11111111-2222-4333-8444-555555555555';
+  const requiredCases: readonly [string, string][] = [
+    ['/api/monitor/oil/exchanges/variational/session', 'wallet_credential'],
+    ['/api/monitor/oil/exchanges/variational/session/refresh', 'wallet_credential'],
+    ['/api/native-spread/var-session/refresh', 'wallet_credential'],
+    ['/api/asset/variational/session/refresh', 'wallet_credential'],
+    ['/api/update/apply', 'wallet_credential'],
+    ['/api/apyx/flash-loop/config', 'live_start'],
+    ['/api/apyx/exec/config', 'live_start'],
+    ['/api/trade-requests/v1/write/apyx/exec/config', 'live_start'],
+    ['/api/mev/settings', 'live_start'],
+    ['/api/mev/tokens', 'live_start'],
+    ['/api/varlighter/settings', 'live_start'],
+    ['/api/varlighter/commands/v1/settings', 'live_start'],
+    [`/api/jobs/${jobId}/adopt-strategy`, 'live_start'],
+    [`/api/jobs/${jobId}/ADOPT-STRATEGY`, 'live_start'],
+    [`/api/trade-requests/v1/write/jobs/${jobId}/adopt-strategy`, 'live_start'],
+    [`/api/jobs/${jobId}/release-strategy`, 'force_unwind'],
+    [`/api/jobs/${jobId}/confirm-not-created`, 'force_unwind'],
+  ];
+  for (const [path, expectedCategory] of requiredCases) {
+    const matched = classifyHighRiskWrite('POST', path);
+    assert.ok(matched !== null, `POST ${path} 须受 Step-Up 2FA 保护`);
+    assert.equal(matched.category, expectedCategory, `POST ${path} 分类应为 ${expectedCategory}`);
+    assert.equal(classifyHighRiskWrite('GET', path), null, `GET ${path} 不应触发 Step-Up`);
+  }
+
+  // Real HTTP gate verification with 2FA enabled.
+  const dir = makeDir('tp-sec-p1a12-');
+  const h = createHarness();
+  bindAccounts(h.ex);
+  let now = 1_700_300_000_000;
+  let updateApplied = 0;
+  const security = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => now, log() {} });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    views: {
+      update: {
+        status: () => ({ current: 'v0.330.0' }),
+        check: async () => ({ current: 'v0.330.0' }),
+        apply: () => { updateApplied += 1; return { ok: true }; },
+      },
+    },
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  try {
+    const cookie = await loginCookie(base, ACCESS_TOKEN);
+    const postJson = (path: string, body: unknown = {}, headers: Record<string, string> = {}) =>
+      fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1', ...headers },
+        body: JSON.stringify(body),
+      });
+
+    // Enable 2FA.
+    const setup = await (await postJson('/api/security/totp/setup', {})).json() as { secretBase32: string };
+    assert.equal((await postJson('/api/security/totp/confirm', { code: generateTotp(setup.secretBase32, now) })).status, 200);
+
+    // Without x-pa-stepup-token, every newly guarded write route MUST return 403 step_up_required before reaching handlers.
+    const httpBlockedPaths = [
+      '/api/monitor/oil/exchanges/variational/session',
+      '/api/monitor/oil/exchanges/variational/session/refresh',
+      '/api/native-spread/var-session/refresh',
+      '/api/asset/variational/session/refresh',
+      '/api/update/apply',
+      '/api/apyx/flash-loop/config',
+      '/api/apyx/exec/config',
+      '/api/mev/settings',
+      '/api/mev/tokens',
+      '/api/varlighter/settings',
+      '/api/varlighter/commands/v1/settings',
+      `/api/jobs/${jobId}/adopt-strategy`,
+      `/api/jobs/${jobId}/release-strategy`,
+      `/api/jobs/${jobId}/confirm-not-created`,
+    ];
+    for (const path of httpBlockedPaths) {
+      const r = await postJson(path, {});
+      assert.equal(r.status, 403, `开启 2FA 后无 Step-Up 令牌调用 POST ${path} 须返回 403`);
+      const body = await r.json() as { code: string };
+      assert.equal(body.code, 'step_up_required', `POST ${path} 须返回 step_up_required`);
+    }
+    assert.equal(updateApplied, 0, '未通过 Step-Up 时不得执行 update.apply');
+
+    // With valid step-up token, POST /api/update/apply reaches handler and succeeds.
+    now += 30_000;
+    const stepUpRes = await postJson('/api/security/step-up', { code: generateTotp(setup.secretBase32, now) });
+    assert.equal(stepUpRes.status, 200);
+    const { token } = await stepUpRes.json() as { token: string };
+    const applied = await postJson('/api/update/apply', { version: 'v0.330.0' }, { [STEP_UP_HEADER]: token });
+    assert.equal(applied.status, 200);
+    assert.equal(updateApplied, 1);
+  } finally {
+    await closeServer(server);
+    security.close();
+    h.dispose();
+    removeTempDir(dir);
+  }
+});
+
+test('P2-2: POST /api/security/totp/regenerate-recovery 立即吊销既有 Step-Up 令牌（含泄露恢复码签发的令牌）', async () => {
+  const dir = makeDir('tp-sec-p22-');
+  const h = createHarness();
+  bindAccounts(h.ex);
+  let now = 1_700_400_000_000;
+  let saved = 0;
+  const security = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => now, log() {} });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    views: {
+      feishuAlerts: {
+        view: () => ({}),
+        save: () => ({}),
+        saveFallback: () => { saved += 1; return { ok: true }; },
+      },
+    },
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  try {
+    const cookieA = await loginCookie(base, ACCESS_TOKEN);
+    const cookieB = await loginCookie(base, ACCESS_TOKEN);
+    const postJson = (path: string, cookie: string, body: unknown = {}, headers: Record<string, string> = {}) =>
+      fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1', ...headers },
+        body: JSON.stringify(body),
+      });
+
+    const setup = await (await postJson('/api/security/totp/setup', cookieA, {})).json() as { secretBase32: string };
+    const confirmed = await (await postJson('/api/security/totp/confirm', cookieA, {
+      code: generateTotp(setup.secretBase32, now),
+    })).json() as { recoveryCodes: string[] };
+
+    // Session B obtains a Step-Up token using a (leaked) recovery code.
+    const leakedStepUp = await postJson('/api/security/step-up', cookieB, { code: confirmed.recoveryCodes[0]! });
+    assert.equal(leakedStepUp.status, 200);
+    const leakedToken = ((await leakedStepUp.json()) as { token: string }).token;
+
+    // Session A rotates recovery codes with a fresh TOTP Step-Up token.
+    now += 30_000;
+    const ownerStepUp = await postJson('/api/security/step-up', cookieA, { code: generateTotp(setup.secretBase32, now) });
+    assert.equal(ownerStepUp.status, 200);
+    const ownerToken = ((await ownerStepUp.json()) as { token: string }).token;
+    const regen = await postJson('/api/security/totp/regenerate-recovery', cookieA, {}, { [STEP_UP_HEADER]: ownerToken });
+    assert.equal(regen.status, 200);
+    const regenBody = await regen.json() as { status: { stepUp: { sessionStepUpExpiresAt: number | null } } };
+    assert.equal(regenBody.status.stepUp.sessionStepUpExpiresAt, null, '重置恢复码响应中的活跃 Step-Up 状态须立即清空');
+
+    // Both the leaked recovery-code token AND the owner's previous token MUST be revoked immediately.
+    const replayLeaked = await postJson('/api/feishu-alerts/fallback', cookieB, {}, { [STEP_UP_HEADER]: leakedToken });
+    assert.equal(replayLeaked.status, 403);
+    assert.equal(((await replayLeaked.json()) as { code: string }).code, 'step_up_required');
+
+    const replayOwner = await postJson('/api/feishu-alerts/fallback', cookieA, {}, { [STEP_UP_HEADER]: ownerToken });
+    assert.equal(replayOwner.status, 403);
+    assert.equal(((await replayOwner.json()) as { code: string }).code, 'step_up_required');
+    assert.equal(saved, 0);
+  } finally {
+    await closeServer(server);
+    security.close();
+    h.dispose();
+    removeTempDir(dir);
+  }
+});
+
+test('P2-4: POST /login 携带正确密码 + 错误 TOTP 复用单挑战尝试计数，连续 3 次触发 totp_challenge_expired 不得绕过上限', async () => {
+  const dir = makeDir('tp-sec-p24-');
+  const h = createHarness();
+  bindAccounts(h.ex);
+  let now = 1_700_500_000_000;
+  const security = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => now, log() {} });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  try {
+    const cookie = await loginCookie(base, ACCESS_TOKEN);
+    const setup = await (await fetch(`${base}/api/security/totp/setup`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: '{}',
+    })).json() as { secretBase32: string };
+    assert.equal((await fetch(`${base}/api/security/totp/confirm`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ code: generateTotp(setup.secretBase32, now) }),
+    })).status, 200);
+
+    const postLogin = (body: Record<string, string>) =>
+      fetch(`${base}/login`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+        body: new URLSearchParams(body).toString(),
+      });
+
+    // Attempt 1: password + wrong totp -> creates challenge with attempts=1.
+    const r1 = await postLogin({ password: PASSWORD, totp: '000000' });
+    assert.equal(r1.status, 401);
+    const b1 = await r1.json() as { code: string; challenge: string };
+    assert.equal(b1.code, 'totp_required');
+    assert.ok(b1.challenge);
+
+    // Attempt 2: password + wrong totp (without challenge param) -> MUST reuse the SAME challenge (attempts=2).
+    const r2 = await postLogin({ password: PASSWORD, totp: '111111' });
+    assert.equal(r2.status, 401);
+    const b2 = await r2.json() as { code: string; challenge: string };
+    assert.equal(b2.code, 'totp_required');
+    assert.equal(b2.challenge, b1.challenge, '同来源连续密码+错 TOTP 须复用原挑战并累计尝试次数');
+
+    // Attempt 3: password + wrong totp -> hits 3-attempt cap -> totp_challenge_expired!
+    const r3 = await postLogin({ password: PASSWORD, totp: '222222' });
+    assert.equal(r3.status, 401);
+    const b3 = await r3.json() as { code: string };
+    assert.equal(b3.code, 'totp_challenge_expired', '第 3 次错误 TOTP 须耗尽挑战上限返回 totp_challenge_expired');
+
+    // Old challenge is now deleted and cannot be used even with a valid TOTP.
+    now += 30_000;
+    const validCode = generateTotp(setup.secretBase32, now);
+    const replayOldChallenge = await postLogin({ challenge: b1.challenge, totp: validCode });
+    assert.equal(replayOldChallenge.status, 401);
+    assert.equal(((await replayOldChallenge.json()) as { code: string }).code, 'totp_challenge_expired');
+
+    // Fresh login with valid password + valid TOTP succeeds cleanly.
+    const okLogin = await postLogin({ password: PASSWORD, totp: validCode });
+    assert.equal(okLogin.status, 303);
+  } finally {
+    await closeServer(server);
+    security.close();
+    h.dispose();
+    removeTempDir(dir);
+  }
+});

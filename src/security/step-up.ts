@@ -39,10 +39,14 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/four-leg/confirm',
   '/api/native-spread/start',
   '/api/apyx/exec/start',
+  '/api/apyx/exec/config',
   '/api/apyx/flash-loop/start',
+  '/api/apyx/flash-loop/config',
   '/api/apyx/flash-loop/trigger',
   '/api/apyx/flash-loop/live-test/open',
   '/api/mev/live/start',
+  '/api/mev/settings',
+  '/api/mev/tokens',
   '/api/crossex/start',
   '/api/crossex/rebalance',
   '/api/crossex/rebalance-config',
@@ -54,6 +58,8 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/options/auto-open',
   '/api/options/rfq/execute',
   // Var/Lighter DEX 实盘配置与启动（src/dex/trade-commands.ts：commands/v1/* 与直连兼容路径）
+  '/api/varlighter/commands/v1/settings',
+  '/api/varlighter/settings',
   '/api/varlighter/commands/v1/live-settings',
   '/api/varlighter/live/settings',
   '/api/varlighter/commands/v1/live-resume',
@@ -122,7 +128,10 @@ const EXACT_WALLET_CREDENTIAL = new Set<string>([
   '/api/exdiv-arb/accounts/hl',
   '/api/exdiv-arb/accounts/hl/reset',
   '/api/native-spread/var-session',
+  '/api/native-spread/var-session/refresh',
   '/api/native-spread/var-session/remove',
+  '/api/monitor/oil/exchanges/variational/session',
+  '/api/monitor/oil/exchanges/variational/session/refresh',
   // 资产账本真实交易所凭据与钱包管理路径（src/asset/http.ts）
   '/api/asset/connections',
   '/api/asset/connections/delete',
@@ -135,8 +144,10 @@ const EXACT_WALLET_CREDENTIAL = new Set<string>([
   '/api/asset/evm-wallets/edit',
   '/api/asset/evm-wallets/delete',
   '/api/asset/variational/session',
+  '/api/asset/variational/session/refresh',
   '/api/asset/variational/session/remove',
   '/api/import',
+  '/api/update/apply',
   '/api/read-token/generate',
   '/api/credential-reuse',
 ]);
@@ -203,6 +214,7 @@ const HIGH_RISK_RULES: readonly HighRiskRule[] = [
     label: '人工强平 / 平仓减险',
     match: p => EXACT_FORCE_UNWIND.has(p)
       || /^\/api\/apyx\/exec\/positions\/[^/]+\/unwind$/.test(p)
+      || /^\/api\/jobs\/[0-9a-f-]{36}\/(?:release-strategy|confirm-not-created)$/i.test(p)
       || /\/(?:force-unwind|force-close|liquidate)(?:\/|$)/.test(p),
   },
   {
@@ -221,7 +233,9 @@ const HIGH_RISK_RULES: readonly HighRiskRule[] = [
     id: 'live_start',
     label: '开实盘 / 确认实盘下单',
     match: p => EXACT_LIVE_START.has(p)
+      || /^\/api\/varlighter\/(?:commands\/(?:v1\/)?)?settings$/.test(p)
       || /^\/api\/varlighter\/(?:commands\/(?:v1\/)?)?(?:live|scalp|maker|arb)[/-](?:start|enable)$/.test(p)
+      || /^\/api\/jobs\/[0-9a-f-]{36}\/adopt-strategy$/i.test(p)
       || /^\/api\/oil\/rules\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/(?:live|start|enable)$/i.test(p),
   },
 ];

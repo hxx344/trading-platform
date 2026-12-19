@@ -1984,3 +1984,67 @@ test('P0-2 CrossEx crossExCheck 双账户配额校验：同时约束 gate 与 ga
     }
   });
 });
+
+test('#48 P2-4: 损坏参数的 oil-rules 实盘规则（含 overviewView 缺 problem 回退 view）按通配 * 保护全场所防跨模块冲突', async () => {
+  await withTempDir(async dir => {
+    const nowMs = 1_760_100_000_000;
+    const execDb = makeExecutorDb();
+    let overviewIncludesProblem = true;
+    const corruptedRule = {
+      id: 'corrupt-rule-1',
+      mode: 'live',
+      // placeholderConfig hardcodes venue='binance', market='oil' even if the real rule belonged to okx/hynix!
+      config: { market: 'oil', venue: 'binance' },
+      live: { enabled: false, phase: 'review', held: true, pending: null, job: null },
+      problem: '规则配置 JSON 已损坏，无法识别原场所与标的',
+    };
+    const wired = wireL205Arbiter({
+      executorDb: () => execDb,
+      oil: () => undefined,
+      oilRules: () => ({
+        overviewView: () => ({
+          available: true,
+          rules: [
+            overviewIncludesProblem
+              ? corruptedRule
+              : { id: corruptedRule.id, mode: corruptedRule.mode, config: corruptedRule.config, live: corruptedRule.live },
+          ],
+        }),
+        view: () => ({ available: true, rules: [corruptedRule] }),
+      } as never),
+      oilBinanceBinding: () => undefined,
+      platformGateAccountKey: () => 'gate:mainnet:777888',
+      apyx: () => undefined,
+      exdivArb: () => undefined,
+      crossEx: () => undefined,
+      options: () => undefined,
+      fundingbook: () => undefined,
+    }, { dir, now: () => nowMs });
+    try {
+      // Case 1: overviewView() includes `problem` -> emits wildcard `*` claim, blocking unrelated venues/symbols (e.g. okx / HYNIX & gate / KORUUSDT).
+      const snap1 = wired.arbiter.snapshot();
+      const oilProvider1 = snap1.providers.find(p => p.module === 'oil');
+      assert.equal(oilProvider1?.claimCount, 1);
+      assert.throws(
+        () => wired.checkExternalNativeConflict('HYNIX', ['okx'], 'open'),
+        (err: unknown) => err instanceof ContractError && err.status === 409,
+        '损坏参数的 oil-rules 必须通配阻断 okx/HYNIX，不得仅局限于 placeholderConfig 的 binance/oil',
+      );
+      assert.throws(
+        () => wired.crossExCheck({ action: 'open', uid: '777888', venues: ['GATE', 'BINANCE'], symbol: 'KORUUSDT', notionalUsd: 100, reserve: false }),
+        (err: unknown) => err instanceof ContractError && err.status === 409,
+      );
+
+      // Case 2: overviewView() omits `problem` -> l205-wiring automatically falls back to view() and STILL emits wildcard `*` protection!
+      overviewIncludesProblem = false;
+      assert.throws(
+        () => wired.checkExternalNativeConflict('HYNIX', ['okx'], 'open'),
+        (err: unknown) => err instanceof ContractError && err.status === 409,
+        'overviewView 缺少 problem 字段时须回退 view() 并按通配 * 保护',
+      );
+    } finally {
+      wired.close();
+      execDb.close();
+    }
+  });
+});

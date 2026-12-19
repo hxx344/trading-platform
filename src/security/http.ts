@@ -154,6 +154,7 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
           const sid = requireSession(request);
           exactKeys(await request.readJson(), []);
           const result = await totp.regenerateRecoveryCodes();
+          stepUp.revokeAll();
           return ok({ ...result, status: buildStatus(sid) });
         },
       },

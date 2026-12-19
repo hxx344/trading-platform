@@ -17,6 +17,7 @@ import { importLedger } from '../src/asset/import.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
 import { position as makeAssetPosition } from '../src/asset/positions-values.ts';
 import { createRedactor, identifierField } from '../src/read-redact.ts';
+import { redactDiagnostic } from '../src/redact-diagnostic.ts';
 import type { UpdateView } from '../src/service/update-types.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
 import { openTickStore, TICK_SEQ } from '../src/varlighter/tick-store.ts';
@@ -2056,4 +2057,70 @@ test('审计回归[#51 P1-7]：CrossEx 诊断消息/提示中 koru-* 原单号�
   assert.ok(masked.notice.includes('KORU-USDT-SWAP'), '合约名 KORU-USDT-SWAP 不得误打码');
   assert.ok(masked.notice.includes('koru-rebalance'), '模块/路径名 koru-rebalance 不得误打码');
   assert.ok(masked.job.message.includes('crossex-koru-credentials.json'), '文件名不含 koru-* 订单号不应误打码');
+});
+
+test('P1-A3 & P2-3: 只读令牌 GET /api/mev/state 脱敏远端 worker.urlHost/workerId，且 statusNote 与 redactDiagnostic 脱敏平台令牌', async () => {
+  // 1. Direct redactor + redactDiagnostic verification (urlHost, workerId, statusNote, Bearer/tpr_/tps_/otpauth://).
+  assert.equal(identifierField('urlHost'), true);
+  assert.equal(identifierField('workerId'), true);
+
+  const secretReadTok = `tpr_${'A'.repeat(43)}`;
+  const secretStepUp = `tps_${'B'.repeat(43)}`;
+  const secretBearer = 'eyJhbGciOiJIUzI1NiJ9.supersecret';
+  const secretOtpauth = 'otpauth://totp/TradingPlatform:op?secret=JBSWY3DPEHPK3PXP&issuer=TP';
+
+  const cleanedDiag = redactDiagnostic(
+    `auth Bearer ${secretBearer}; tok=${secretReadTok}; step=${secretStepUp}; uri=${secretOtpauth}; url=https://100.64.9.88:4735/worker`,
+  );
+  for (const leak of [secretReadTok, secretStepUp, secretBearer, 'JBSWY3DPEHPK3PXP', '100.64.9.88']) {
+    assert.equal(cleanedDiag.includes(leak), false, `redactDiagnostic 不得残留敏感值：${leak}`);
+  }
+  assert.ok(cleanedDiag.includes('Bearer [隐藏]'));
+  assert.ok(cleanedDiag.includes('[OTPAUTH]'));
+  assert.ok(cleanedDiag.includes('[URL]'));
+
+  const redact = createRedactor(Buffer.alloc(32, 0x42));
+  const maskedObj = redact({
+    worker: { mode: 'remote', urlHost: '100.64.9.88:4735', workerId: 'hetzner-node-01' },
+    watchlist: [{
+      status: 'ok',
+      statusNote: `上游 10.20.30.40 认证失败 Bearer ${secretBearer} ${secretReadTok} ${secretStepUp} ${secretOtpauth}`,
+    }],
+  }) as {
+    worker: { mode: string; urlHost: string; workerId: string };
+    watchlist: { status: string; statusNote: string }[];
+  };
+  assert.match(maskedObj.worker.urlHost, /^acct-[0-9a-f]{8}$/, 'worker.urlHost 须打码为别名');
+  assert.match(maskedObj.worker.workerId, /^acct-[0-9a-f]{8}$/, 'worker.workerId 须打码为别名');
+  const serializedObj = JSON.stringify(maskedObj);
+  for (const leak of ['100.64.9.88', 'hetzner-node-01', '10.20.30.40', secretBearer, secretReadTok, secretStepUp, 'JBSWY3DPEHPK3PXP']) {
+    assert.equal(serializedObj.includes(leak), false, `脱敏结果不得残留：${leak}`);
+  }
+
+  // 2. End-to-end HTTP test: portfolio read-only token calling GET /api/mev/state MUST mask worker.urlHost & workerId.
+  const s = await start({
+    extra: {
+      mev: {
+        state: () => ({
+          mode: 'observe',
+          setup: { stage: 'ready', remote: true, rpcHost: '100.64.9.88:4735', owner: ADDRESS },
+          worker: { mode: 'remote', status: 'online', urlHost: '100.64.9.88:4735', workerId: 'hetzner-eth-01', stale: false },
+          trades: [],
+        }),
+      } as never,
+    },
+  });
+  try {
+    const token = await s.generate(['portfolio'], 'mev-portfolio');
+    const res = await s.read(token, '/api/mev/state');
+    assert.equal(res.status, 200);
+    const body = await res.json() as { worker: { urlHost: string; workerId: string } };
+    const text = JSON.stringify(body);
+    assert.equal(text.includes('100.64.9.88'), false, 'GET /api/mev/state 严禁泄露远端 Worker IP');
+    assert.equal(text.includes('hetzner-eth-01'), false, 'GET /api/mev/state 严禁泄露远端 workerId');
+    assert.match(body.worker.urlHost, /^acct-[0-9a-f]{8}$/);
+    assert.match(body.worker.workerId, /^acct-[0-9a-f]{8}$/);
+  } finally {
+    await s.close();
+  }
 });

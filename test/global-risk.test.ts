@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { ContractError } from '../src/contracts.ts';
+import { DexOutcomeUnknown } from '../src/dex/ipc.ts';
 import { OrderRejected } from '../src/crossex/client.ts';
 import { openCrossEx } from '../src/crossex/service.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
@@ -2641,4 +2642,169 @@ test('审计回归[#51 P1-6 & #77 P1-3]：CrossEx 异常/在途/残腿/持仓敞
   assert.equal(qtyKoru.longNotionalUsd, 5_500);
   assert.equal(qtyKoru.shortNotionalUsd, 500);
   assert.equal(ovPosQty.risk.dataQuality.missingSources.includes('CrossEx 持仓参考价'), false);
+});
+
+test('P0-1 全局急停：真实 stateView() 嵌套 kyber.activeOrders 识别与去重、停机后残留实盘买单绝不报 allConfirmedStopped', async t => {
+  const tmp = makeTempDir();
+  let cancelCalls = 0;
+  let execStatus: 'stopped' | 'running' | 'halted' = 'stopped';
+  let topMode: 'live' | 'observe' = 'live';
+  let kyberNestedAfter: unknown[] = [{ orderHash: '0xkyber-live-1', mode: 'live', status: 'open' }];
+  let kyberTopAfter: unknown[] = [];
+
+  const runtime = openCockpit({
+    dir: tmp.dir,
+    log() {},
+    apyx: {
+      view: () => ({}),
+      exec: {
+        stateView: () => ({
+          status: cancelCalls > 0 ? 'halted' : execStatus,
+          mode: topMode,
+          activeOrders: [],
+          // Real production stateView() nests Kyber orders under kyber.activeOrders (no top-level activeKyberOrders).
+          kyber: {
+            activeOrders: cancelCalls > 0
+              ? kyberNestedAfter
+              : [{ orderHash: '0xkyber-live-1', mode: 'live', status: 'open' }],
+          },
+          ...(kyberTopAfter.length > 0 ? { activeKyberOrders: kyberTopAfter } : {}),
+        }),
+        emergencyCancel: async () => { cancelCalls += 1; return { ok: true }; },
+      },
+    },
+  });
+  t.after(() => { runtime.close(); tmp.cleanup(); });
+
+  // Scenario A & B: stopped engine with nested live Kyber order MUST invoke emergencyCancel,
+  // and if the live Kyber order remains after emergencyCancel, MUST fail-closed (allConfirmedStopped=false).
+  const r1 = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'p01-kyber-nested-stuck-01',
+    modules: ['apyx-exec'],
+  }, 'sess-p01');
+  assert.equal(cancelCalls, 1, '即使引擎为 stopped，嵌套 kyber.activeOrders 有实盘买单也必须触发 emergencyCancel');
+  assert.equal(r1.allConfirmedStopped, false, '实盘 Kyber 买单未撤清绝不得报 allConfirmedStopped=true');
+  assert.equal(r1.modules[0]?.status, 'failed');
+  assert.match(r1.modules[0]?.error ?? '', /remaining_kyber=1/);
+  assert.match(r1.modules[0]?.error ?? '', /remaining_live_kyber=1/);
+
+  // Scenario C: observe top-level mode with a leftover live Kyber order in kyber.activeOrders still fails closed.
+  cancelCalls = 0;
+  execStatus = 'running';
+  topMode = 'observe';
+  kyberNestedAfter = [{ orderHash: '0xkyber-live-leftover', mode: 'live', status: 'canceling' }];
+  const r2 = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'p01-kyber-observe-live-leftover-02',
+    modules: ['apyx-exec'],
+  }, 'sess-p01');
+  assert.equal(cancelCalls, 1);
+  assert.equal(r2.allConfirmedStopped, false);
+  assert.equal(r2.modules[0]?.status, 'failed');
+  assert.match(r2.modules[0]?.error ?? '', /remaining_live_kyber=1/);
+
+  // Scenario D: duplicate orderHash in both kyber.activeOrders and activeKyberOrders is deduplicated and clears cleanly.
+  const tmp2 = makeTempDir();
+  let dupCancels = 0;
+  const dupRuntime = openCockpit({
+    dir: tmp2.dir,
+    log() {},
+    apyx: {
+      view: () => ({}),
+      exec: {
+        stateView: () => ({
+          status: dupCancels > 0 ? 'halted' : 'stopped',
+          mode: 'live',
+          activeOrders: [],
+          activeKyberOrders: dupCancels > 0 ? [] : [{ orderHash: '0xdup-hash', mode: 'live', status: 'open' }],
+          kyber: { activeOrders: dupCancels > 0 ? [] : [{ orderHash: '0xdup-hash', mode: 'live', status: 'open' }] },
+        }),
+        emergencyCancel: async () => { dupCancels += 1; return { ok: true }; },
+      },
+    },
+  });
+  t.after(() => { dupRuntime.close(); tmp2.cleanup(); });
+
+  const r3 = await dupRuntime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'p01-kyber-dedup-clear-03',
+    modules: ['apyx-exec'],
+  }, 'sess-p01');
+  assert.equal(dupCancels, 1);
+  assert.equal(r3.allConfirmedStopped, true);
+  assert.equal(r3.modules[0]?.status, 'cancelled');
+  assert.equal(r3.modules[0]?.cancelledCount, 1, '双处同 orderHash 应去重记 1 笔');
+});
+
+test('P2-1 全局急停：DEX IPC 急停同步中止活动中的实盘 order-bench 测速会话，失败/应答丢失均 fail-closed', async t => {
+  const tmp = makeTempDir();
+  const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+  let benchMode: 'ok' | 'stop_500' | 'stop_unknown' | 'get_503' = 'ok';
+  const runtime = openCockpit({
+    dir: tmp.dir,
+    log() {},
+    dexForward: {
+      page: async req => {
+        calls.push({ method: req.method, path: req.path, ...(req.body !== undefined ? { body: req.body } : {}) });
+        if (req.method === 'GET' && req.path === 'report-summary') {
+          return { status: 200, body: { live: null, scalp: null, arb: { config: { enabled: false }, liveOn: false } } };
+        }
+        if (req.method === 'GET' && req.path === 'maker') {
+          return { status: 200, body: { sessionId: 'mk-idle', mode: 'paper', config: { on: false } } };
+        }
+        if (req.method === 'GET' && req.path === 'order-bench') {
+          if (benchMode === 'get_503') return { status: 503, body: { code: 'unavailable' } };
+          return { status: 200, body: { active: { id: 'bench-run-42', status: 'running' } } };
+        }
+        if (req.method === 'POST' && req.path === 'order-bench/stop') {
+          if (benchMode === 'stop_500') return { status: 500, body: { code: 'internal' } };
+          if (benchMode === 'stop_unknown') throw new DexOutcomeUnknown('order-bench stop lost');
+          return { status: 200, body: { active: null } };
+        }
+        return { status: 200, body: { ok: true } };
+      },
+    },
+  });
+  t.after(() => { runtime.close(); tmp.cleanup(); });
+
+  const rOk = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'p21-order-bench-stop-01',
+    modules: ['dex'],
+  }, 'sess-bench');
+  assert.equal(rOk.allConfirmedStopped, true);
+  assert.equal(rOk.modules[0]?.status, 'cancelled');
+  assert.equal(rOk.modules[0]?.cancelledCount, 1);
+  const stopCall = calls.find(c => c.method === 'POST' && c.path === 'order-bench/stop');
+  assert.deepEqual(stopCall?.body, { runId: 'bench-run-42' });
+
+  benchMode = 'stop_500';
+  const rFail = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'p21-order-bench-fail-02',
+    modules: ['dex'],
+  }, 'sess-bench');
+  assert.equal(rFail.allConfirmedStopped, false);
+  assert.equal(rFail.modules[0]?.status, 'failed');
+  assert.match(rFail.modules[0]?.error ?? '', /order-bench\/stop HTTP 500/);
+
+  benchMode = 'stop_unknown';
+  const rUnknown = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'p21-order-bench-unknown-03',
+    modules: ['dex'],
+  }, 'sess-bench');
+  assert.equal(rUnknown.allConfirmedStopped, false);
+  assert.equal(rUnknown.modules[0]?.status, 'unknown');
+
+  benchMode = 'get_503';
+  const rGet503 = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'p21-order-bench-get503-04',
+    modules: ['dex'],
+  }, 'sess-bench');
+  assert.equal(rGet503.allConfirmedStopped, false);
+  assert.equal(rGet503.modules[0]?.status, 'failed');
+  assert.match(rGet503.modules[0]?.error ?? '', /order-bench HTTP 503/);
 });

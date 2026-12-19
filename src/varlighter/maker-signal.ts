@@ -7,7 +7,7 @@
 import type { TimedTopQuote } from './binance-scalp-feed.ts';
 import type { DepthSnapshot } from './feeds.ts';
 import type { MakerOrderRole, MakerPairParams, MakerSide } from './maker-types.ts';
-import type { MarketSpec } from './model.ts';
+import { IDENTITY_MAX_GAP_BPS, type MarketSpec } from './model.ts';
 import { floorTo, roundHyperliquidPrice } from './plan.ts';
 
 export interface BinanceTickSample {
@@ -43,7 +43,11 @@ export class BinanceLeadTracker {
   private latestSrc: number | null = null;
 
   push(quote: TimedTopQuote): BinanceFeatureSnapshot | null {
-    if (!(quote.bid > 0 && quote.ask >= quote.bid && Number.isFinite(quote.at))) return null;
+    if (!(Number.isFinite(quote.bid) && Number.isFinite(quote.ask) && quote.bid > 0 && quote.ask >= quote.bid && Number.isFinite(quote.at))) {
+      return null;
+    }
+    const prev = this.samples.at(-1);
+    if (prev && quote.at < prev.at) return this.snapshot(prev.at);
     const bidQty = typeof quote.bidQty === 'number' && Number.isFinite(quote.bidQty) && quote.bidQty >= 0 ? quote.bidQty : 1;
     const askQty = typeof quote.askQty === 'number' && Number.isFinite(quote.askQty) && quote.askQty >= 0 ? quote.askQty : 1;
     const micro = computeMicroprice(quote.bid, quote.ask, bidQty, askQty);
@@ -51,7 +55,6 @@ export class BinanceLeadTracker {
     const imb = totalQty > 0 ? (bidQty - askQty) / totalQty : 0;
 
     let ofiDelta = 0;
-    const prev = this.samples.at(-1);
     if (prev) {
       const eBid = quote.bid > prev.bid ? bidQty : quote.bid === prev.bid ? bidQty - prev.bidQty : -prev.bidQty;
       const eAsk = quote.ask < prev.ask ? askQty : quote.ask === prev.ask ? askQty - prev.askQty : -prev.askQty;
@@ -113,6 +116,8 @@ export function computeBinanceFeatures(
   const longStart = nowMs - longWindowMs;
   let shortRef = latest;
   let longRef = latest;
+  let shortPredecessor: BinanceTickSample | null = null;
+  let longPredecessor: BinanceTickSample | null = null;
   let sumOfi = 0;
   let sumDepth = 0;
   let shortTransitions = 0;
@@ -121,16 +126,25 @@ export function computeBinanceFeatures(
     const item = samples[i]!;
     if (item.at >= shortStart) {
       shortRef = item;
+      if (item.at === shortStart && shortPredecessor === null) shortPredecessor = item;
       sumOfi += item.ofiDelta;
       sumDepth += item.depthVol;
       if (i > 0) shortTransitions++;
+    } else if (shortPredecessor === null) {
+      shortPredecessor = item;
     }
     if (item.at >= longStart) {
       longRef = item;
+      if (item.at === longStart && longPredecessor === null) longPredecessor = item;
     } else {
+      longPredecessor = item;
       break;
     }
   }
+  // 锚定 shortStart/longStart 时刻生效的最近前置样本（at <= shortStart/longStart），
+  // 修复稀疏行情单跳间隔 > shortWindowMs 时 velShortBps 恒算为 0 的毒流盲区。
+  if (latest.at >= shortStart && shortPredecessor !== null) shortRef = shortPredecessor;
+  if (latest.at >= longStart && longPredecessor !== null) longRef = longPredecessor;
 
   const velShortBps = shortRef.micro > 0 ? ((latest.micro - shortRef.micro) / shortRef.micro) * 10_000 : 0;
   const velLongBps = longRef.micro > 0 ? ((latest.micro - longRef.micro) / longRef.micro) * 10_000 : 0;
@@ -188,7 +202,7 @@ export class BasisDecompositionTracker {
   }
 
   updateEntropy(at: number, midE: number, microB: number): number {
-    if (!(midE > 0 && microB > 0)) return this.basisEbBps;
+    if (!(Number.isFinite(at) && Number.isFinite(midE) && Number.isFinite(microB) && midE > 0 && microB > 0)) return this.basisEbBps;
     const rawBps = ((midE - microB) / microB) * 10_000;
     if (this.lastEbAt === null) {
       this.ebCount++;
@@ -212,7 +226,7 @@ export class BasisDecompositionTracker {
   }
 
   updateLighter(at: number, midL: number, microB: number): number {
-    if (!(midL > 0 && microB > 0)) return this.basisLbBps;
+    if (!(Number.isFinite(at) && Number.isFinite(midL) && Number.isFinite(microB) && midL > 0 && microB > 0)) return this.basisLbBps;
     const rawBps = ((midL - microB) / microB) * 10_000;
     if (this.lastLbAt === null) {
       this.lbCount++;
@@ -290,7 +304,7 @@ export function alignMakerQty(
   entropy: Pick<MarketSpec, 'sizeDecimals' | 'minBase' | 'minQuote'>,
   lighter: Pick<MarketSpec, 'sizeDecimals' | 'minBase' | 'minQuote'>,
 ): { ok: true; qty: number } | { ok: false; reason: string } {
-  if (!(notionalUsd > 0 && refMid > 0)) return { ok: false, reason: '名义金额或参考价无效' };
+  if (!(Number.isFinite(notionalUsd) && Number.isFinite(refMid) && notionalUsd > 0 && refMid > 0)) return { ok: false, reason: '名义金额或参考价无效' };
   const decE = entropy.sizeDecimals ?? 2;
   const decL = lighter.sizeDecimals ?? 2;
   const sharedDec = Math.min(decE, decL);
@@ -713,7 +727,25 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
 
   const bidE = entropyDepth.bid;
   const askE = entropyDepth.ask;
+  if (!(Number.isFinite(bidE) && Number.isFinite(askE) && bidE > 0 && askE > bidE)) {
+    return empty('Entropy L2 盘口异常或倒挂');
+  }
+  const bidL = lighterDepth.bid;
+  const askL = lighterDepth.ask;
+  if (!(Number.isFinite(bidL) && Number.isFinite(askL) && bidL > 0 && askL > bidL)) {
+    return empty('Lighter L2 盘口异常或倒挂');
+  }
   const midE = (bidE + askE) / 2;
+  const midL = (bidL + askL) / 2;
+  if (!(Number.isFinite(binance.microB) && binance.microB > 0)) {
+    return empty('Binance 领先价无效');
+  }
+  if (
+    Math.abs(binance.microB - midE) / Math.min(binance.microB, midE) * 10_000 > IDENTITY_MAX_GAP_BPS
+    || Math.abs(midL - midE) / Math.min(midL, midE) * 10_000 > IDENTITY_MAX_GAP_BPS
+  ) {
+    return empty('行情价格偏差过大');
+  }
   const predFairE = predictEntropyFairPrice(
     binance.microB,
     input.basisEbBps,
@@ -796,6 +828,14 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
       const rawTarget = Math.min(bookCeiling, hedgeFloor, fairFloor);
       const quotePrice = roundEntropyPostOnlyPrice(rawTarget, 'buy', bidE, askE, priceDecimalsE);
       if (quotePrice === null) return { quote: null, reject: '无法在 Post-Only 边界内算出合法买价' };
+      if (role === 'open') {
+        if (entropySpec.minQuote > 0 && qty * quotePrice < entropySpec.minQuote) {
+          return { quote: null, reject: `低于 Entropy 最小下单额 $${entropySpec.minQuote}` };
+        }
+        if (lighterSpec.minQuote > 0 && qty * vwapSellL < lighterSpec.minQuote) {
+          return { quote: null, reject: `低于 Lighter 最小下单额 $${lighterSpec.minQuote}` };
+        }
+      }
 
       const offsetFromOppositeBps = ((askE - quotePrice) / askE) * 10_000;
       const offsetFromSameBps = ((bidE - quotePrice) / bidE) * 10_000;
@@ -840,6 +880,14 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
     const rawTarget = Math.max(bookFloor, hedgeCeil, fairCeil);
     const quotePrice = roundEntropyPostOnlyPrice(rawTarget, 'sell', bidE, askE, priceDecimalsE);
     if (quotePrice === null) return { quote: null, reject: '无法在 Post-Only 边界内算出合法卖价' };
+    if (role === 'open') {
+      if (entropySpec.minQuote > 0 && qty * quotePrice < entropySpec.minQuote) {
+        return { quote: null, reject: `低于 Entropy 最小下单额 $${entropySpec.minQuote}` };
+      }
+      if (lighterSpec.minQuote > 0 && qty * vwapBuyL < lighterSpec.minQuote) {
+        return { quote: null, reject: `低于 Lighter 最小下单额 $${lighterSpec.minQuote}` };
+      }
+    }
 
     const offsetFromOppositeBps = ((quotePrice - bidE) / bidE) * 10_000;
     const offsetFromSameBps = ((quotePrice - askE) / askE) * 10_000;

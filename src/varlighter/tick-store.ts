@@ -12,6 +12,10 @@ export const DAY_MS = 86_400_000;
 /** 缩短保留期的预览在主线程只读连接上计数，逐笔与信号各数到这么多行就停，超出时只报「至少」。 */
 export const TICK_PREVIEW_COUNT_MAX = 100_000;
 export const TICK_MAINTENANCE_MS = 60_000;
+/** 单次分批删除的最大行数，避免缩短保留期时单条 DELETE 长时间锁库与 WAL 暴涨。 */
+export const TICK_PRUNE_BATCH_SIZE = 5_000;
+/** 单轮维护周期最多清理的行数，超大规模积压跨周期渐进消化。 */
+export const TICK_PRUNE_MAX_PER_MAINTAIN = 100_000;
 /** 库的在用页超过这个字节数就停止写入逐笔一档，降到 90% 以下恢复。 */
 export const TICK_MAX_BYTES = 20 * 1024 ** 3;
 /** 库所在磁盘的剩余空间低于这个字节数也停止写入（同盘还有交易状态要落盘），回到 1.1 倍以上恢复。 */
@@ -100,7 +104,8 @@ export function openTickStore(file: string) {
   const addTick = db.prepare('INSERT OR IGNORE INTO ticks (leg, k, bid, ask, bid_qty, ask_qty, src_ms) VALUES (?, ?, ?, ?, ?, ?, ?)');
   const tail = db.prepare('SELECT max(k) AS k FROM ticks WHERE leg = ?');
   const addSignal = db.prepare('INSERT INTO signals (t, pair, direction, outcome, reason, deviation, baseline, entry_bps, a_bid, a_ask, b_bid, b_ask) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
-  const pruneTicks = db.prepare('DELETE FROM ticks WHERE leg = ? AND k < ?'), pruneSignals = db.prepare('DELETE FROM signals WHERE t < ?');
+  const pruneTicksBatch = db.prepare('DELETE FROM ticks WHERE leg = ? AND k IN (SELECT k FROM ticks WHERE leg = ? AND k < ? ORDER BY k LIMIT ?)');
+  const pruneSignalsBatch = db.prepare('DELETE FROM signals WHERE id IN (SELECT id FROM signals WHERE t < ? ORDER BY t LIMIT ?)');
   const addRef = db.prepare('INSERT INTO pair_refs (pair, leg, at) VALUES (?, ?, ?) ON CONFLICT(pair) DO UPDATE SET leg = excluded.leg, at = excluded.at');
   const pruneRefs = db.prepare('DELETE FROM pair_refs WHERE at < ?');
   const addSourceRef = db.prepare('INSERT INTO pair_ref_sources (pair, source, leg, at) VALUES (?, ?, ?, ?) ON CONFLICT(pair, source) DO UPDATE SET leg = excluded.leg, at = excluded.at');
@@ -192,12 +197,29 @@ export function openTickStore(file: string) {
       const refSource = String(source);
       transaction(() => { for (const row of rows) addSourceRef.run(String(row.pair), refSource, String(row.leg), Math.trunc(t)); });
     },
-    /** 删掉 cutoff（毫秒）之前的行；返回删除的逐笔与信号行数。 */
-    prune(cutoff: number): number {
+    /** 按有界批次删掉 cutoff（毫秒）之前的行，避免单次大删除长期锁库；返回删除的逐笔与信号行数。 */
+    prune(cutoff: number, options?: { batchSize?: number; maxDeleted?: number }): number {
+      const batchSize = Math.max(1, Math.trunc(options?.batchSize ?? TICK_PRUNE_BATCH_SIZE));
+      const maxDeleted = options?.maxDeleted !== undefined ? Math.max(1, Math.trunc(options.maxDeleted)) : Infinity;
       pruneRefs.run(cutoff);
       pruneSourceRefs.run(cutoff);
-      let deleted = Number(pruneSignals.run(cutoff).changes);
-      for (const row of allLegs.all() as { id: number }[]) deleted += Number(pruneTicks.run(row.id, cutoff * TICK_SEQ).changes);
+      let deleted = 0;
+      while (deleted < maxDeleted) {
+        const limit = Math.min(batchSize, maxDeleted - deleted);
+        const removed = Number(pruneSignalsBatch.run(cutoff, limit).changes);
+        deleted += removed;
+        if (removed < limit) break;
+      }
+      const bound = cutoff * TICK_SEQ;
+      for (const row of allLegs.all() as { id: number }[]) {
+        while (deleted < maxDeleted) {
+          const limit = Math.min(batchSize, maxDeleted - deleted);
+          const removed = Number(pruneTicksBatch.run(row.id, row.id, bound, limit).changes);
+          deleted += removed;
+          if (removed < limit) break;
+        }
+        if (deleted >= maxDeleted) break;
+      }
       return deleted;
     },
     /** 在用页的字节数（删除后空出来的页不计）。 */
@@ -384,7 +406,7 @@ export function createTickWriter(store: TickStore, log: (line: string) => void, 
       let error: string | null = null;
       try {
         const using = retention;
-        store.prune(t - using);
+        store.prune(t - using, { batchSize: TICK_PRUNE_BATCH_SIZE, maxDeleted: TICK_PRUNE_MAX_PER_MAINTAIN });
         appliedRetention = using;
         bytes = store.bytes();
         let free: number | null = null;

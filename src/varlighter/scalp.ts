@@ -322,18 +322,20 @@ export function parseScalpLiveConfig(body: unknown, current: ScalpLiveConfig = D
   return { on, limits, pairs };
 }
 
-/** 启动时读取持久化剥头皮配置：剔除升级前的旧领先源（如 lighter/rh）配对，若旧配对曾启用或总开关开着则强制关停并上报。 */
-export function loadScalpLiveConfig(raw: unknown): { config: ScalpLiveConfig; droppedPairs: string[]; forcedOff: boolean } {
+/** 启动时读取持久化剥头皮配置：剔除升级前的旧领先源（如 lighter/rh）配对；limits 损坏或旧配对曾启用时强制关停并上报。 */
+export function loadScalpLiveConfig(raw: unknown): { config: ScalpLiveConfig; droppedPairs: string[]; forcedOff: boolean; limitsInvalid: boolean } {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { config: { ...DEFAULT_SCALP_LIVE_CONFIG, limits: { ...DEFAULT_SCALP_LIVE_LIMITS }, pairs: {} }, droppedPairs: [], forcedOff: false };
+    return { config: { ...DEFAULT_SCALP_LIVE_CONFIG, limits: { ...DEFAULT_SCALP_LIVE_LIMITS }, pairs: {} }, droppedPairs: [], forcedOff: false, limitsInvalid: false };
   }
   const obj = raw as Record<string, unknown>;
   let limits: ScalpLiveLimits = { ...DEFAULT_SCALP_LIVE_LIMITS };
+  let limitsInvalid = false;
   if ('limits' in obj && obj.limits !== undefined) {
     try {
       limits = parseScalpLiveConfig({ on: false, limits: obj.limits, pairs: {} }, DEFAULT_SCALP_LIVE_CONFIG).limits;
     } catch {
       limits = { ...DEFAULT_SCALP_LIVE_LIMITS };
+      limitsInvalid = true;
     }
   }
   const droppedPairs: string[] = [];
@@ -369,9 +371,9 @@ export function loadScalpLiveConfig(raw: unknown): { config: ScalpLiveConfig; dr
     }
   }
   const rawOn = obj.on === true;
-  const forcedOff = (droppedPairs.length > 0 && (rawOn || anyDroppedEnabled)) || (dedupDisabled && rawOn);
+  const forcedOff = (droppedPairs.length > 0 && (rawOn || anyDroppedEnabled)) || (dedupDisabled && rawOn) || (limitsInvalid && rawOn);
   const on = rawOn && !forcedOff;
-  return { config: { on, limits, pairs }, droppedPairs, forcedOff };
+  return { config: { on, limits, pairs }, droppedPairs, forcedOff, limitsInvalid };
 }
 
 export interface ScalpRequest { symbol: string; hours: number; params: ScalpParams }
@@ -514,12 +516,21 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
     return (dir > 0 ? px > limit : px < limit) ? null : px;
   };
   const start = indexAt(lead, from) + 1;
+  let lastLeadBid = start > 0 ? lead.bid[start - 1]! : NaN;
+  let lastLeadAsk = start > 0 ? lead.ask[start - 1]! : NaN;
   for (let i = Math.max(0, start); i < lead.n; i++) {
     const t = lead.t[i]!;
     if (t > to) break;
+    const rowBid = lead.bid[i]!, rowAsk = lead.ask[i]!;
+    const isGap = Number.isNaN(rowBid) || Number.isNaN(rowAsk);
+    const samePrice = !isGap && rowBid === lastLeadBid && rowAsk === lastLeadAsk;
+    lastLeadBid = isGap ? NaN : rowBid;
+    lastLeadAsk = isGap ? NaN : rowAsk;
     if (t < busyUntil) continue;
     if (t > to - p.latencyMs) continue; // 撮合会落在回放区间之外（to 之后没有数据）：不再开、平或反手，持仓留到期末平
     if (pos && t - pos.at >= hold) { close(t, 'timeout'); continue; }
+    // 与实盘 §59.1 一致：同价仅挂单量变化/60s 关键帧行只负责超时平仓，不重复触发信号评估。
+    if (samePrice) continue;
     if (pos && p.exit === 'trail') {
       const a1 = scalpTop(lead, t);
       if (!a1) { unknown++; continue; }

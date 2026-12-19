@@ -91,7 +91,7 @@ test('Binance 参考腿：目录失败后重试，按代码对应合约并按标
   first.push(ticker('OTHERUSDT', '1', '2'));
   first.push({ result: null, id: 1 });
   state.clock += 400; first.push(ticker('NVDAUSDT', '149.90', '150.20'));
-  first.push(ticker('NVDAUSDT', '150.30', '150.20'));   // 倒挂的一档不记
+  first.push(ticker('NVDAUSDT', '150.30', '150.20'));   // P2-22：倒挂的一档须写入断点而非静默沿用旧价
   state.clock += 600; feed.tick();
   const reader = openTickReader(file);
   closing(() => reader.close());
@@ -100,10 +100,15 @@ test('Binance 参考腿：目录失败后重试，按代码对应合约并按标
     { k: k(tA), bid: null, ask: null, bidQty: null, askQty: null },
     { k: k(tA, 1), bid: 149.9, ask: 150.1, bidQty: 1, askQty: 1 },
     { k: k(tA + 400), bid: 149.9, ask: 150.2, bidQty: 1, askQty: 1 },
-  ], '第一行之前先记断点');
+    { k: k(tA + 400, 1), bid: null, ask: null, bidQty: null, askQty: null },
+  ], '第一行之前先记断点，倒挂后记断点');
   assert.deepEqual(reader.ticksAfter('binance:TUSDT', 0, 10), []);
   assert.deepEqual([reader.refOf(NVDA), reader.refOf(TPAIR), reader.refOf('rh:ZZZ|lighter:ZZZ')], ['binance:NVDAUSDT', null, null]);
-  assert.deepEqual([feed.status().matched, feed.status().symbols, feed.status().written, feed.status().lastTickAt], [1, 1, 3, tA + 400]);
+  assert.deepEqual([feed.status().matched, feed.status().symbols, feed.status().written, feed.status().lastTickAt], [1, 1, 4, tA + 400]);
+
+  // 倒挂断点后恢复有效一档，后续断线才会再记一条断线断点，且重连同价也应重新记下。
+  first.push(ticker('NVDAUSDT', '149.90', '150.20'));
+  state.clock += 200; feed.tick();
 
   // 保活：45 秒发一次 LIST_SUBSCRIPTIONS。
   state.clock += 45_000; feed.tick();
@@ -467,7 +472,7 @@ test('Binance 参考腿 B/A 挂单量录制：节流窗口内去重、20% 量变
   advance(120);
   push('180.02', '-1', '180.12', 'bad');
   advance(20);
-  push('180.20', '9', '180.10', '9'); // 倒挂忽略
+  push('180.20', '9', '180.10', '9'); // P2-22：倒挂写入断点撤销旧价
   advance(1_000);
   feed.tick();
 
@@ -485,6 +490,39 @@ test('Binance 参考腿 B/A 挂单量录制：节流窗口内去重、20% 量变
       [T0 + 380, 180.01, 180.11, 0, 0],
       [T0 + 380, 180.01, 180.11, 5, 0],
       [T0 + 380, 180.02, 180.12, null, null],
+      [T0 + 380, null, null, null, null],
     ],
+  );
+});
+
+test('R3 P2-22/P3：Binance 参考腿空价 "0" 记断点，显式 binanceSymbol 路径按 1000X 换算核价', async t => {
+  const { dir, closing } = tempDir(t), file = path.join(dir, 'ticks.sqlite');
+  const store = openTickStore(file), writer = createTickWriter(store, () => {});
+  closing(() => store.close());
+  const sockets: FakeSocket[] = [];
+  let clock = T0;
+  const feed = hostBinanceFeed({
+    now: () => clock, monoNow: () => clock, log: () => {},
+    connect: url => { const s = new FakeSocket(url); sockets.push(s); return s; },
+    fetchImpl: async () => Response.json({ symbols: [contract('1000PEPE')] }),
+  }, batch => writer.write(batch), (rows, at) => store.saveRefs(rows, at));
+  closing(() => feed.close());
+
+  const PEPE = 'lighter:PEPE|entropy:PEPE';
+  feed.setPairs([{ pair: PEPE, binanceSymbol: '1000PEPEUSDT', bases: [{ symbol: 'PEPE', mark: 0.00001 }] }]);
+  await settle();
+  const s = sockets[0]!;
+  s.open();
+  s.push(ticker('1000PEPEUSDT', '0.0100', '0.0101'));
+  assert.equal(feed.status().matched, 1, 'P3：显式 binanceSymbol 路径须做 1000X 单位折算');
+  clock += 100;
+  s.push(ticker('1000PEPEUSDT', '0', '0.0101')); // P2-22：单边空价 "0" 记断点
+  clock += 1_000;
+  feed.tick();
+  const reader = openTickReader(file);
+  closing(() => reader.close());
+  assert.deepEqual(
+    reader.ticksAfter('binance:1000PEPEUSDT', 0, 10).map(r => [r.bid, r.ask]),
+    [[null, null], [0.01, 0.0101], [null, null]],
   );
 });

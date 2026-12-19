@@ -34,93 +34,160 @@ if (!isMainThread && parentPort && workerData?.type === 'dex-checkpoint') {
 }
 
 const CHECKPOINT_WORKER_IDLE_MS = 5 * 60_000;
-type PendingCheckpoint = { resolve: (res: CheckpointResult) => void; reject: (err: Error) => void };
+export const CHECKPOINT_TIMEOUT_MS = 30_000;
+
+export interface CheckpointWorkerLike {
+  on(event: 'message', listener: (reply: CheckpointReply) => void): unknown;
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  on(event: 'exit', listener: (code: number) => void): unknown;
+  postMessage(message: CheckpointRequest): void;
+  ref(): void;
+  unref(): void;
+  terminate(): Promise<number>;
+}
+
+type PendingCheckpoint = {
+  resolve: (res: CheckpointResult) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
 interface ManagedCheckpointWorker {
-  worker: Worker;
+  worker: CheckpointWorkerLike;
   inflight: Map<number, PendingCheckpoint>;
   idleTimer: ReturnType<typeof setTimeout> | null;
-}
-let shared: ManagedCheckpointWorker | null = null;
-let reqSeq = 0;
-
-function clearIdleTimer(managed: ManagedCheckpointWorker): void {
-  if (managed.idleTimer) { clearTimeout(managed.idleTimer); managed.idleTimer = null; }
+  draining: boolean;
 }
 
-function rejectManaged(managed: ManagedCheckpointWorker, err: Error): void {
-  if (managed.inflight.size === 0) return;
-  const pending = [...managed.inflight.values()];
-  managed.inflight.clear();
-  for (const entry of pending) entry.reject(err);
+export interface CheckpointClientOptions {
+  timeoutMs?: number;
+  idleMs?: number;
+  createWorker?: () => CheckpointWorkerLike;
 }
 
-function terminateManaged(managed: ManagedCheckpointWorker, err: Error): void {
-  clearIdleTimer(managed);
-  if (shared === managed) shared = null;
-  rejectManaged(managed, err);
-  void managed.worker.terminate();
-}
+export function createCheckpointWorkerClient(options?: CheckpointClientOptions) {
+  const defaultTimeoutMs = options?.timeoutMs ?? CHECKPOINT_TIMEOUT_MS;
+  const idleMs = options?.idleMs ?? CHECKPOINT_WORKER_IDLE_MS;
+  const createWorker = options?.createWorker;
+  let shared: ManagedCheckpointWorker | null = null;
+  let reqSeq = 0;
 
-function scheduleIdleClose(managed: ManagedCheckpointWorker): void {
-  clearIdleTimer(managed);
-  if (shared !== managed || managed.inflight.size > 0) return;
-  managed.worker.unref();
-  managed.idleTimer = setTimeout(() => {
-    managed.idleTimer = null;
-    if (shared === managed && managed.inflight.size === 0) {
-      terminateManaged(managed, new Error('WAL 检查点线程已关闭'));
+  function clearIdleTimer(managed: ManagedCheckpointWorker): void {
+    if (managed.idleTimer) { clearTimeout(managed.idleTimer); managed.idleTimer = null; }
+  }
+
+  function rejectManaged(managed: ManagedCheckpointWorker, err: Error): void {
+    if (managed.inflight.size === 0) return;
+    const pending = [...managed.inflight.values()];
+    managed.inflight.clear();
+    for (const entry of pending) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
     }
-  }, CHECKPOINT_WORKER_IDLE_MS);
-  managed.idleTimer.unref?.();
-}
+  }
 
-function ensureWorker(): ManagedCheckpointWorker {
-  if (shared) return shared;
-  const worker = new Worker(new URL('./checkpoint-worker.ts', import.meta.url), {
-    workerData: { type: 'dex-checkpoint' },
-    env: {},
-    execArgv: [],
-    resourceLimits: { maxOldGenerationSizeMb: 64 },
-  });
-  const managed: ManagedCheckpointWorker = { worker, inflight: new Map(), idleTimer: null };
-  let lastError: Error | undefined;
-  shared = managed;
-  worker.on('message', (reply: CheckpointReply) => {
-    const entry = managed.inflight.get(reply.id);
-    if (!entry) return;
-    managed.inflight.delete(reply.id);
-    if (reply.ok) entry.resolve(reply.result);
-    else entry.reject(new Error(reply.message));
-    if (managed.inflight.size === 0) scheduleIdleClose(managed);
-  });
-  worker.on('error', err => { lastError = err; });
-  worker.on('exit', code => {
+  function terminateManaged(managed: ManagedCheckpointWorker, err: Error): void {
     clearIdleTimer(managed);
     if (shared === managed) shared = null;
-    rejectManaged(managed, lastError ?? new Error(`WAL 检查点线程退出（code ${code}）`));
-  });
-  return managed;
-}
+    rejectManaged(managed, err);
+    try { void managed.worker.terminate().catch(() => {}); } catch { /* 忽略终止错误 */ }
+  }
 
-export function closeCheckpointWorker(): void {
-  const current = shared;
-  if (!current) return;
-  terminateManaged(current, new Error('WAL 检查点线程已关闭'));
-}
-
-export function checkpointFile(file: string): Promise<CheckpointResult> {
-  return new Promise((resolve, reject) => {
-    const managed = ensureWorker();
+  function scheduleIdleClose(managed: ManagedCheckpointWorker): void {
     clearIdleTimer(managed);
-    const id = ++reqSeq;
-    managed.inflight.set(id, { resolve, reject });
-    managed.worker.ref();
-    try {
-      managed.worker.postMessage({ id, file } satisfies CheckpointRequest);
-    } catch (error) {
-      managed.inflight.delete(id);
-      if (managed.inflight.size === 0) scheduleIdleClose(managed);
-      reject(error instanceof Error ? error : new Error(String(error)));
+    if (managed.inflight.size > 0) return;
+    if (managed.draining) {
+      terminateManaged(managed, new Error('WAL 检查点线程已关闭'));
+      return;
     }
-  });
+    if (shared !== managed) return;
+    managed.worker.unref();
+    managed.idleTimer = setTimeout(() => {
+      managed.idleTimer = null;
+      if (shared === managed && managed.inflight.size === 0) {
+        terminateManaged(managed, new Error('WAL 检查点线程已关闭'));
+      }
+    }, idleMs);
+    managed.idleTimer.unref?.();
+  }
+
+  function ensureWorker(): ManagedCheckpointWorker {
+    if (shared) return shared;
+    const worker: CheckpointWorkerLike = createWorker
+      ? createWorker()
+      : new Worker(new URL('./checkpoint-worker.ts', import.meta.url), {
+          workerData: { type: 'dex-checkpoint' },
+          env: {},
+          execArgv: [],
+          resourceLimits: { maxOldGenerationSizeMb: 64 },
+        });
+    const managed: ManagedCheckpointWorker = { worker, inflight: new Map(), idleTimer: null, draining: false };
+    let lastError: Error | undefined;
+    shared = managed;
+    worker.on('message', (reply: CheckpointReply) => {
+      const entry = managed.inflight.get(reply.id);
+      if (!entry) return;
+      managed.inflight.delete(reply.id);
+      clearTimeout(entry.timer);
+      if (reply.ok) entry.resolve(reply.result);
+      else entry.reject(new Error(reply.message));
+      if (managed.inflight.size === 0) scheduleIdleClose(managed);
+    });
+    worker.on('error', err => { lastError = err; });
+    worker.on('exit', code => {
+      clearIdleTimer(managed);
+      if (shared === managed) shared = null;
+      rejectManaged(managed, lastError ?? new Error(`WAL 检查点线程退出（code ${code}）`));
+    });
+    return managed;
+  }
+
+  function closeCheckpointWorker(force = false): void {
+    const current = shared;
+    if (!current) return;
+    shared = null;
+    clearIdleTimer(current);
+    // 多引擎同进程下若尚有其他实例的在途检查点，脱离共享槽位并等待其自然排空后再销毁，避免关一杀全。
+    if (!force && current.inflight.size > 0) {
+      current.draining = true;
+      return;
+    }
+    terminateManaged(current, new Error('WAL 检查点线程已关闭'));
+  }
+
+  function checkpointFile(file: string, timeoutMs = defaultTimeoutMs): Promise<CheckpointResult> {
+    const effectiveTimeoutMs = Math.max(10, timeoutMs);
+    return new Promise((resolve, reject) => {
+      const managed = ensureWorker();
+      clearIdleTimer(managed);
+      const id = ++reqSeq;
+      const timer = setTimeout(() => {
+        if (!managed.inflight.has(id)) return;
+        terminateManaged(managed, new Error(`WAL 检查点超时（${effectiveTimeoutMs}ms）`));
+      }, effectiveTimeoutMs);
+      timer.unref?.();
+      managed.inflight.set(id, { resolve, reject, timer });
+      managed.worker.ref();
+      try {
+        managed.worker.postMessage({ id, file } satisfies CheckpointRequest);
+      } catch (error) {
+        managed.inflight.delete(id);
+        clearTimeout(timer);
+        if (managed.inflight.size === 0) scheduleIdleClose(managed);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  return { checkpointFile, closeCheckpointWorker };
+}
+
+const defaultClient = createCheckpointWorkerClient();
+
+export function closeCheckpointWorker(force = false): void {
+  defaultClient.closeCheckpointWorker(force);
+}
+
+export function checkpointFile(file: string, timeoutMs = CHECKPOINT_TIMEOUT_MS): Promise<CheckpointResult> {
+  return defaultClient.checkpointFile(file, timeoutMs);
 }

@@ -216,6 +216,8 @@ export interface MakerPairMarketContext {
   lighterSpec: MarketSpec;
   /** Entropy Maker 费用拆分（bps）。 */
   entropyMakerFee: { grossFeeBps: number; rebateRate: number; netFeeBps: number };
+  /** 目录费率缺失标记（fail-closed：为 true 时禁止开新仓，严禁回退 0 bps）。 */
+  entropyFeeUnknown?: boolean;
   /** Entropy Taker 费用拆分（仅紧急减险市价平仓时用）。 */
   entropyTakerFee: { grossFeeBps: number; rebateRate: number; netFeeBps: number };
   lighterTakerFeeBps: number;
@@ -349,10 +351,7 @@ function normalizeRuntime(raw: unknown, nowMs: number): MakerPaperRuntimeState {
 
 function sizeAtEntropyLevel(snapshot: DepthSnapshot, side: MakerSide, price: number, tick: number): number {
   const levels = side === 'buy' ? snapshot.bids : snapshot.asks;
-  if (!levels?.length) {
-    if (side === 'buy' && Math.abs(snapshot.bid - price) <= tick * 0.25) return 0;
-    return 0;
-  }
+  if (!levels?.length) return 0;
   let total = 0;
   for (const [px, sz] of levels) {
     if (Math.abs(px - price) <= tick * 0.25) return sz;
@@ -377,6 +376,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
   runtime?: unknown;
   positions?: unknown;
   storedOrder?: (order: MakerPaperOrder) => MakerOrderRecord | undefined;
+  reconciledStaleCount?: number;
 }) {
   const { now } = callbacks;
   let config: MakerConfig = initial?.config !== undefined ? loadMakerConfig(initial.config).config : { ...DEFAULT_MAKER_CONFIG, limits: { ...DEFAULT_MAKER_LIMITS }, paper: { ...DEFAULT_MAKER_PAPER }, pairs: {} };
@@ -452,11 +452,12 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
   let tradeSeq = 0;
   let eventSeq = runtime.events.reduce((max, ev) => Math.max(max, ev.id), 0);
   let stateDirty = false;
+  let configDirty = false;
 
   const orderSlotKey = (pairKey: string, side: MakerSide) => `${pairKey}:${side}`;
   const rollDay = (t: number) => {
     const today = dayStart(t);
-    if (runtime.day !== today) {
+    if (today > runtime.day) {
       runtime.day = today;
       runtime.dayNetUsd = 0;
       runtime.dayGrossFeesUsd = 0;
@@ -847,6 +848,12 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       appendOrderNote(order, `成交预期对冲 ${fillHedgeExpectedPx.toPrecision(6)}（挂单期漂移 ${sign}${restingDriftBps.toFixed(2)} bps）`);
     }
 
+    // 任何成交（含 recentCancelNotes 宽限窗迟到成交）都立即撤销同侧其余活跃替补单，防止双倍建仓或超量减仓。
+    const sameOrder = activeOrders.get(orderSlotKey(order.pairKey, order.side));
+    if (sameOrder && sameOrder.id !== order.id && sameOrder.status !== 'pending_cancel') {
+      requestCancel(sameOrder, fillAt, '同侧前序挂单已成交，撤单收敛');
+    }
+
     if (prevFilled <= QTY_EPS) {
       // 取消同标的另一方向活跃挂单（单仓管理，不双边叠加裸敞口）。
       const oppKey = orderSlotKey(order.pairKey, hedgeSide);
@@ -895,6 +902,17 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     pendingHedges.set(`${order.id}#${++order.fillSeq}`, hedge);
     if (order.role === 'open' && !netOnSettlement) {
       bookOpenSlice(order, hedge, fillQty);
+      // 建仓后立即检查跨标的全局 maxOpen / maxNotionalUsd 上限，主动撤离其余标的静置开仓单。
+      const openNotionalNow = [...positions.values()].reduce((s, p) => s + p.notionalUsd, 0);
+      for (const peerOrd of activeOrders.values()) {
+        if (peerOrd.role !== 'open' || peerOrd.pairKey === order.pairKey || peerOrd.status === 'pending_cancel') continue;
+        const peerPos = positions.get(peerOrd.pairKey);
+        if (peerPos && peerPos.entryOrderId === peerOrd.id) continue;
+        const peerCfg = config.pairs[peerOrd.pairKey] ?? DEFAULT_MAKER_PAIR;
+        if (positions.size >= config.limits.maxOpen || openNotionalNow + peerCfg.notionalUsd > config.limits.maxNotionalUsd) {
+          requestCancel(peerOrd, fillAt, '全局持仓上限已满，撤回其余标的开仓单');
+        }
+      }
     } else if (existingPos) {
       existingPos.closingPending = true;
     }
@@ -1007,12 +1025,25 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       : 0;
     const order = ordersById.get(hedge.orderId);
     let pos = positions.get(hedge.pairKey);
-    // 只有整笔能入账才允许更新订单对冲均价并出队。
-    if (hedge.netOnSettlement) {
-      if (!order) return false;
-    } else if (!pos || pos.id !== hedge.positionId || (hedge.role === 'open') !== (pos.side === hedge.entropySide)
-      || (hedge.role === 'close' && hedge.qty > pos.qty + QTY_EPS)) {
-      return false;
+    // 只有整笔能入账才允许更新订单对冲均价并出队；不变量冲突时必须移出队列并熔断，避免永久死锁该配对。
+    const invariantBroken = hedge.netOnSettlement
+      ? !order
+      : (!pos || pos.id !== hedge.positionId || (hedge.role === 'open') !== (pos.side === hedge.entropySide)
+          || (hedge.role === 'close' && hedge.qty > pos.qty + QTY_EPS));
+    if (invariantBroken) {
+      pendingHedges.delete(hedgeKey);
+      if (pos) {
+        pos.hedgePending = [...pendingHedges.values()].some(h => h.positionId === pos!.id && h.role === 'open' && !h.netOnSettlement);
+        pos.closingPending = hasPendingOffset(pos.pairKey);
+      }
+      const msg = `模拟对冲状态不变量异常（${hedge.pairKey} ${hedge.orderId}），已移出阻塞队列并熔断停发新单待人工核查`;
+      runtime.halt = msg;
+      config = { ...config, on: false };
+      configDirty = true;
+      cancelAllActive(nowMs, msg);
+      pushEvent(hedge.pairKey, msg, nowMs);
+      stateDirty = true;
+      return true;
     }
     const lighterTakerFeeBps = hedge.lighterTakerFeeBps > 0 || !ctx ? hedge.lighterTakerFeeBps : ctx.lighterTakerFeeBps;
     const sharedDec = order?.sharedSizeDecimals
@@ -1125,7 +1156,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         pos.hedgedQty = Math.min(remainQty, roundTo(Math.max(0, pos.hedgedQty - closeQty), sharedDec));
       }
       pos.notionalUsd = Math.max(0, pos.notionalUsd - sliceNotionalUsd);
-      pos.entryGrossFeeUsd = Math.max(0, pos.entryGrossFeeUsd - sliceEntryGrossFee);
+      pos.entryGrossFeeUsd -= sliceEntryGrossFee;
       pos.entryRebateUsd = Math.max(0, pos.entryRebateUsd - sliceEntryRebate);
       pos.entryNetFeeUsd -= sliceEntryNetFee;
       pos.closingPending = hasPendingOffset(pos.pairKey, settlingHedgeKey);
@@ -1185,7 +1216,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
 
     if (runtime.dayNetUsd <= -config.limits.dailyLossUsd) {
       runtime.halt = `观察盘当日累计亏损 $${Math.abs(runtime.dayNetUsd).toFixed(2)} 达到上限 $${config.limits.dailyLossUsd}`;
-      config.on = false;
+      config = { ...config, on: false };
+      configDirty = true;
       cancelAllActive(closedAt, runtime.halt);
       pushEvent(null, runtime.halt, closedAt);
     }
@@ -1482,6 +1514,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
   };
 
   const saved = (initial?.runtime as { pending?: ReturnType<typeof recoveryState> } | null)?.pending;
+  let recoveredOpenOrders = 0;
   if (saved?.version === 1 && Array.isArray(saved.orders) && Array.isArray(saved.hedges)
     && Array.isArray(saved.markouts) && Array.isArray(saved.cancelNotes) && Array.isArray(saved.slicedPositionIds)) {
     const bootAt = now();
@@ -1505,6 +1538,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       }
       ordersById.set(order.id, order);
       if (order.doneAt === null) {
+        recoveredOpenOrders++;
         // 与启动时 SQLite 收敛遗留挂单一致。仍可接受撤单前的有效逐笔，回填对冲价不能恢复活动状态。
         if (order.cancelEffectiveAt !== null) order.cancelEffectiveAt = Math.min(bootAt, order.cancelEffectiveAt);
         finishCancel(order, order.cancelEffectiveAt ?? bootAt, bootAt);
@@ -1529,6 +1563,12 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     pendingHedges.clear();
     for (const [key, h] of saved.hedges) pendingHedges.set(key, { ...h });
     for (const pos of positions.values()) pos.closingPending = hasPendingOffset(pos.pairKey);
+  }
+  const extraStaleCanceled = Math.max(0, (initial?.reconciledStaleCount ?? 0) - recoveredOpenOrders);
+  if (extraStaleCanceled > 0) {
+    runtime.funnel.canceled += extraStaleCanceled;
+    recomputeEscapeRate(runtime.funnel);
+    stateDirty = true;
   }
 
   const snapshot = () => ({
@@ -1556,6 +1596,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     tradeSeq,
     eventSeq,
     stateDirty,
+    configDirty,
     dbPaused,
     dbError,
   });
@@ -1609,12 +1650,19 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       dbPaused = nextPaused;
       dbError = error;
     },
+    hasDirty(): boolean { return stateDirty; },
     consumeDirty(): boolean {
       const was = stateDirty;
       stateDirty = false;
       return was;
     },
     markDirty(): void { stateDirty = true; },
+    hasConfigDirty(): boolean { return configDirty; },
+    consumeConfigDirty(): boolean {
+      const was = configDirty;
+      configDirty = false;
+      return was;
+    },
     activeOrders: (): MakerPaperOrder[] => [...activeOrders.values()],
     activePositions: (): MakerPosition[] => [...positions.values()],
     pendingHedgeCount: (): number => pendingHedges.size,
@@ -1649,6 +1697,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       tradeSeq = snap.tradeSeq;
       eventSeq = snap.eventSeq;
       stateDirty = snap.stateDirty;
+      configDirty = snap.configDirty;
       dbPaused = snap.dbPaused;
       dbError = snap.dbError;
       callbacks.onStateChanged?.();
@@ -1780,8 +1829,21 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       return tracker.resolve(pairCfg, nowMs, forceRefresh);
     },
 
+    /** L202：通过 maker-config 关闭运行中的策略时，必须携带匹配的 sessionId 与 mode，防止旧标签页误停新会话。 */
+    assertConfigStopSession(raw: unknown, next?: MakerConfig): void {
+      const resolved = next ?? parseMakerConfig(raw, config);
+      if (config.on && !resolved.on) {
+        const body = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+        if (!body || typeof body.sessionId !== 'string' || typeof body.mode !== 'string'
+          || body.sessionId !== runtime.sessionId || body.mode !== config.mode) {
+          throw new VarLighterError(409, 'session_conflict', '关闭运行中的预测挂单须核对当前会话与运行模式，请刷新页面或使用停机操作');
+        }
+      }
+    },
+
     updateConfig(raw: unknown, opts?: { allowLive?: boolean }): MakerConfig {
       const next = parseMakerConfig(raw, config, opts);
+      this.assertConfigStopSession(raw, next);
       const wasOn = config.on;
       config = next;
       for (const tracker of adaptiveTrackers.values()) tracker.invalidateCache();
@@ -1789,6 +1851,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       const t = now();
       if (!config.on) {
         cancelAllActive(t, '策略总开关已关闭');
+        if (wasOn) runtime.sessionId = `mk-${randomUUID().slice(0, 12)}`;
       } else if (!wasOn) {
         runtime.halt = null;
         runtime.sessionId = `mk-${randomUUID().slice(0, 12)}`;
@@ -1798,9 +1861,11 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       }
       for (const order of activeOrders.values()) {
         const pCfg = config.pairs[order.pairKey];
-        if (!pCfg?.enabled) requestCancel(order, t, '配对已停用');
+        // L084：减仓挂单（role === 'close'）不受单配对停用拦截或撤销。
+        if (!pCfg?.enabled && order.role !== 'close') requestCancel(order, t, '配对已停用');
       }
       stateDirty = true;
+      configDirty = false;
       callbacks.onStateChanged?.();
       return config;
     },
@@ -1887,6 +1952,13 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
           const exitSide: MakerSide = pos.side === 'buy' ? 'sell' : 'buy';
           const activeClose = activeOrders.get(orderSlotKey(ctx.pairKey, exitSide));
           const activeOwnOpen = hasOwnActiveOpenOrder(pos) ? activeOrders.get(orderSlotKey(ctx.pairKey, pos.side)) : undefined;
+          const hasGraceCancel = [...recentCancelNotes.keys()].some(id => {
+            const noteOrd = ordersById.get(id);
+            if (!noteOrd || noteOrd.pairKey !== pos.pairKey || noteOrd.cancelEffectiveAt === null) return false;
+            if (nowMs > noteOrd.cancelEffectiveAt + CANCEL_TRADE_GRACE_MS) return false;
+            return (noteOrd.role === 'close' && noteOrd.reducePositionId === pos.id)
+              || (noteOrd.role === 'open' && noteOrd.id === pos.entryOrderId);
+          });
           const emergencyMaxAgeMs = Math.max(EMERGENCY_CLOSE_MAX_QUOTE_AGE_MS, config.limits.maxQuoteAgeSec * 1_000);
           const booksReadyForUnwind = Boolean(
             hasBooks
@@ -1917,6 +1989,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
                   requestCancel(activeClose, nowMs, '触发减险平仓（max_hold）');
                   return null;
                 }
+                if (hasGraceCancel) return null;
                 pos.closeRetries = 0;
                 emergencyLastRetryAt.delete(pos.id);
                 closePositionWithLegs(pos, exitPxE, exitPxL, ctx.entropyTakerFee.grossFeeBps, ctx.entropyTakerFee.netFeeBps, ctx.lighterTakerFeeBps, nowMs, 'max_hold');
@@ -1932,6 +2005,10 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
             if (activeClose) {
               // 等待在途减仓挂单撤单结束（若期间被穿则走正常平仓路径），不与强平并发删仓。
               requestCancel(activeClose, nowMs, `触发减险平仓（${reason}）`);
+              return null;
+            }
+            if (hasGraceCancel) {
+              // 刚撤入 recentCancelNotes 的同仓减仓/开仓单仍处于 2s 迟到逐笔宽限窗内，等待宽限窗收敛再强平。
               return null;
             }
             if (booksReadyForUnwind && ctx.entropyDepth && ctx.lighterDepth) {
@@ -1954,6 +2031,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
                   const msg = `紧急减险平仓 ${pos.pairKey} 连续 ${EMERGENCY_CLOSE_MAX_RETRIES} 次失败（盘口缺失或超过 ${Math.round(emergencyMaxAgeMs / 1_000)}s），已熔断停发新单待人工核查`;
                   runtime.halt = msg;
                   config = { ...config, on: false };
+                  configDirty = true;
                   cancelAllActive(nowMs, msg);
                   pushEvent(pos.pairKey, msg, nowMs);
                 }
@@ -2009,9 +2087,10 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       }
 
       // 毒流撤单（立即触发，不受 minQuoteLifeMs 节流，仅冷却受影响单侧）+ 改价防抖 + 同标的互斥择优 + 新挂单
-      const growthBlocked = config.limits.requireGrowthMode && ctx.entropySpec.growthMode === 'disabled';
+      const growthBlocked = config.limits.requireGrowthMode && ctx.entropySpec.growthMode !== 'enabled';
+      const feeUnknown = Boolean(ctx.entropyFeeUnknown) || !Number.isFinite(ctx.entropyMakerFee.netFeeBps);
       const openNotional = [...positions.values()].reduce((s, p) => s + p.notionalUsd, 0);
-      const canOpenBase = config.on && !runtime.halt && !dbPaused && pairCfg.enabled && !growthBlocked && !hasPendingOffset(ctx.pairKey)
+      const canOpenBase = config.on && !runtime.halt && !dbPaused && pairCfg.enabled && !growthBlocked && !feeUnknown && !hasPendingOffset(ctx.pairKey)
         && positions.size < config.limits.maxOpen && openNotional + pairCfg.notionalUsd <= config.limits.maxNotionalUsd;
       const otherSymbolPos = otherPositionForSymbol(ctx.entropySymbol, ctx.pairKey);
       const bestOpenScoreBps = !pos && canOpenBase ? scoreOpenSignal(signal, ctx, adaptiveSnap, nowMs) : null;
@@ -2094,8 +2173,19 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
             }
           }
           const ownPartialOpen = Boolean(pos && ord.role === 'open' && pos.entryOrderId === ord.id);
-          if (!config.on || !pairCfg.enabled || dbPaused || runtime.halt || (pos && ord.role === 'open' && !ownPartialOpen)) {
-            requestCancel(ord, nowMs, dbPaused ? '写库暂停' : '策略已停用或持仓收敛');
+          if (ord.role === 'close') {
+            // L084：减仓单豁免 !pairCfg.enabled 与 runtime.halt（与提交门禁同源），但孤儿/超量/在途平仓锁定的减仓单必须立即撤清。
+            const orphanOrOversized = !pos
+              || pos.id !== ord.reducePositionId
+              || pos.side === ord.side
+              || pos.closingPending
+              || ordRemainingQty > pos.qty + QTY_EPS;
+            if (!config.on || dbPaused || orphanOrOversized) {
+              requestCancel(ord, nowMs, dbPaused ? '写库暂停' : orphanOrOversized ? '减仓挂单与持仓状态不匹配，撤单收敛' : '策略总开关已关闭');
+              continue;
+            }
+          } else if (!config.on || !pairCfg.enabled || dbPaused || runtime.halt || (pos && !ownPartialOpen) || (!ownPartialOpen && !canOpenBase)) {
+            requestCancel(ord, nowMs, dbPaused ? '写库暂停' : !canOpenBase ? '不满足开仓风控或限额条件，撤回开仓单' : '策略已停用或持仓收敛');
             continue;
           }
           if (ownPartialOpen && pos) {
@@ -2197,11 +2287,12 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       for (const ctx of ctxs) {
         if ((countsBySym.get(ctx.entropySymbol) ?? 0) < 2) continue;
         const rawPairCfg = config.pairs[ctx.pairKey] ?? DEFAULT_MAKER_PAIR;
-        const growthBlocked = config.limits.requireGrowthMode && ctx.entropySpec.growthMode === 'disabled';
+        const growthBlocked = config.limits.requireGrowthMode && ctx.entropySpec.growthMode !== 'enabled';
+        const feeUnknown = Boolean(ctx.entropyFeeUnknown) || !Number.isFinite(ctx.entropyMakerFee.netFeeBps);
         if (
           positions.has(ctx.pairKey)
           || !config.on || runtime.halt || dbPaused || !rawPairCfg.enabled
-          || growthBlocked || positions.size >= config.limits.maxOpen || openNotional + rawPairCfg.notionalUsd > config.limits.maxNotionalUsd
+          || growthBlocked || feeUnknown || positions.size >= config.limits.maxOpen || openNotional + rawPairCfg.notionalUsd > config.limits.maxNotionalUsd
         ) {
           openQuoteScoreByPair.delete(ctx.pairKey);
           continue;

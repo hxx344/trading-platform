@@ -1054,3 +1054,91 @@ test('computeOpenVenueScoreBps：剥离退远虚高边际、扣除平仓摩擦�
   });
   assert.ok(Number.isFinite(bad), `异常输入须返回有限数值，实得 ${bad}`);
 });
+
+test('R3 P1-36：稀疏跳空（间隔 > shortWindowMs）按最近前驱点准确算出 velShortBps 并触发毒流撤单', () => {
+  const tracker = new BinanceLeadTracker();
+  // t=1_000 收到 100.00，静默 350ms（> shortWindowMs=300ms）后 t=1_350 跳涨 +15 bps 到 100.15
+  tracker.push({ bid: 99.99, ask: 100.01, bidQty: 10, askQty: 10, at: 1_000 });
+  tracker.push({ bid: 100.14, ask: 100.16, bidQty: 10, askQty: 10, at: 1_350 });
+  const snap = tracker.snapshot(1_350, 300, 1_500);
+  assert.ok(snap !== null);
+  assert.ok(snap.velShortBps > 14 && snap.velShortBps < 16, `稀疏跳空 velShortBps 应约为 +15 bps，实得 ${snap.velShortBps}`);
+  assert.ok(snap.velLongBps > 14 && snap.velLongBps < 16);
+
+  const toxic = checkToxicCancelForOrder('sell', 100.10, 100.15, snap, { ...DEFAULT_MAKER_PAIR, toxicMoveBps: 3.0 });
+  assert.equal(toxic.toxic, true, '卖单面对稀疏跳涨 +15 bps 必须触发毒流撤单');
+
+  // 非有限价格或时间倒退报价不得污染环形缓冲
+  tracker.push({ bid: Number.NaN, ask: 100.2, bidQty: 1, askQty: 1, at: 1_400 });
+  tracker.push({ bid: 100.5, ask: 100.6, bidQty: 1, askQty: 1, at: 1_200 });
+  const afterBad = tracker.snapshot(1_400, 300, 1_500);
+  assert.equal(afterBad?.bid, 100.14);
+});
+
+test('R3 P1-34/P2-24：盘口倒挂、500 bps 价格错配、minQuote 实际成交价校验、NaN 防护与单字段配置修复', () => {
+  const t = 1_700_000_060_000;
+  const binance = {
+    at: t - 20, src: t - 30, bid: 182.00, ask: 182.04, microB: 182.02,
+    imbB: 0, velShortBps: 0, velLongBps: 0, ofiScore: 0,
+  };
+  const params = { ...DEFAULT_MAKER_PAIR, notionalUsd: 300, minEdgeBps: 0.5 };
+  const baseInput = {
+    now: t, params, maxQuoteAgeMs: 5_000, maxEntropyLagMs: 800,
+    binance, entropyDepth: makeBook(t - 20, 181.95, 182.05, 5, t - 30), entropySrcMs: t - 30,
+    lighterDepth: makeBook(t - 20, 182.10, 182.15, 10), basisEbBps: 0,
+    entropySpec: ENT_SPEC, lighterSpec: LIGHTER_SPEC,
+    entropyMakerNetFeeBps: -0.09, lighterTakerFeeBps: 0, openPosition: null,
+  };
+
+  // 1) Entropy 倒挂与 Lighter 倒挂立即撤单拦截
+  const invE = evaluateMakerSignal({ ...baseInput, entropyDepth: makeBook(t - 20, 182.10, 182.05, 5, t - 30) });
+  assert.equal(invE.ready, false);
+  assert.ok(invE.globalCancelReason?.includes('倒挂'));
+  const invL = evaluateMakerSignal({ ...baseInput, lighterDepth: makeBook(t - 20, 182.20, 182.10, 10) });
+  assert.equal(invL.ready, false);
+  assert.ok(invL.globalCancelReason?.includes('倒挂'));
+
+  // 2) >500 bps 价格错配（如拆股或同名错标）必须立即拦截并撤单
+  const mismatch = evaluateMakerSignal({ ...baseInput, lighterDepth: makeBook(t - 20, 200.00, 200.10, 10) });
+  assert.equal(mismatch.ready, false);
+  assert.equal(mismatch.globalCancelReason, '行情价格偏差过大');
+
+  // 3) 实际 quotePrice / hedgeExpectedPx 低于 minQuote 时拒绝开仓单（midE=182.5 处 qty=0.06 名义 $10.95 >= $10.94，但实际买挂价 181.99 处 $10.9194 < $10.94）
+  const tightMin = evaluateMakerSignal({
+    ...baseInput,
+    params: { ...params, notionalUsd: 11.0, minQuoteOffsetBps: 0, safetySkewBps: 0 },
+    entropyDepth: makeBook(t - 20, 180.00, 185.00, 5, t - 30),
+    lighterDepth: makeBook(t - 20, 182.00, 182.10, 10),
+    entropySpec: { ...ENT_SPEC, sizeDecimals: 2, minBase: 0.01, minQuote: 10.94 },
+    lighterSpec: { ...LIGHTER_SPEC, sizeDecimals: 2, minBase: 0.01, minQuote: 10.94 },
+  });
+  assert.equal(tightMin.buyQuote, null, '实际挂单或对冲名义低于 minQuote 时不得生成开仓单');
+  assert.ok(tightMin.buyRejectReason?.includes('最小下单额'), `应提示最小下单额，实际 ${tightMin.buyRejectReason}`);
+
+  // 4) NaN 防护：alignMakerQty、BasisDecompositionTracker、MakerAdaptiveTracker
+  assert.equal(alignMakerQty(Number.NaN, 182, ENT_SPEC, LIGHTER_SPEC).ok, false);
+  const basis = new BasisDecompositionTracker();
+  basis.updateEntropy(t, 182, 182);
+  basis.updateEntropy(Number.NaN, 182, 182);
+  assert.equal(basis.basisEbBps, 0);
+  const adaptive = new MakerAdaptiveTracker();
+  adaptive.observe({
+    nowMs: Number.NaN, tickBps: 0.5, spreadEBps: 2, spreadLBps: 1.5,
+    velShortBps: 0, basisElBps: 0, rawBasisElBps: 0, entropyLagMs: 100, netCostBps: 0, cycleMs: 500,
+  });
+  assert.equal(adaptive.resolve(params, t).samples, 0);
+
+  // 5) loadMakerConfig 局部单字段损坏仅修复该字段并标 repaired=true，不重置同组有效字段
+  const loaded = loadMakerConfig({
+    on: false,
+    limits: { maxOpen: 5, dailyLossUsd: 'bad-value' },
+    paper: { strictness: 'optimistic', simPlaceLatencyMs: -999 },
+    pairs: { 'lighter:NVDA|entropy:NVDA': { enabled: true, notionalUsd: 500, minEdgeBps: 'corrupt' } },
+  });
+  assert.equal(loaded.repaired, true);
+  assert.equal(loaded.config.limits.maxOpen, 5, '同组有效 maxOpen 应保留');
+  assert.equal(loaded.config.paper.strictness, 'optimistic', '同组有效 strictness 应保留');
+  assert.equal(loaded.config.pairs['lighter:NVDA|entropy:NVDA']?.enabled, true);
+  assert.equal(loaded.config.pairs['lighter:NVDA|entropy:NVDA']?.notionalUsd, 500, '同配对有效 notionalUsd 应保留');
+  assert.equal(loaded.config.pairs['lighter:NVDA|entropy:NVDA']?.minEdgeBps, DEFAULT_MAKER_PAIR.minEdgeBps);
+});

@@ -6,7 +6,7 @@ import { basename, join } from 'node:path';
 import test from 'node:test';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
 import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
-import { createDexCommandStore } from '../src/dex/command-store.ts';
+import { COMMAND_RETENTION_MS, MAX_NULL_ROW_CLAIMS, createDexCommandStore, type CommandStorage } from '../src/dex/command-store.ts';
 import { dexCommandKey, type DexCommandWrite } from '../src/dex/command-write.ts';
 import { dexHttp, dexTradeRequestReader } from '../src/dex/http.ts';
 import { createDexClient, pageTimeoutMs } from '../src/dex/ipc.ts';
@@ -534,7 +534,8 @@ test('预测挂单命令 maker-config / maker-stop（L202 冲突）/ maker-reset
   const tradeSubject = 's'.repeat(43);
 
   assert.equal(DEX_COMMANDS['maker-stop'].path, 'maker/stop');
-  assert.equal(isPureDexReduction('maker-config', { on: false }), true);
+  assert.equal(isPureDexReduction('maker-config', { on: false }), false, 'P2-17：缺少 sessionId+mode 时 maker-config 不算安全纯停发');
+  assert.equal(isPureDexReduction('maker-config', { on: false, sessionId: 'mk-1', mode: 'observe' }), true);
   assert.equal(isPureDexReduction('maker-config', { on: true }), false);
   assert.equal(isPureDexReduction('maker-stop', { sessionId: 'mk-1', mode: 'observe' }), true);
 
@@ -548,6 +549,16 @@ test('预测挂单命令 maker-config / maker-stop（L202 冲突）/ maker-reset
   const view1 = (await dex.handlers.page({ method: 'GET', path: 'maker', query: [] })).body as { config: { on: boolean }; sessionId: string };
   assert.equal(view1.config.on, true);
 
+  // P2-17：跨标签页经 maker-config { on: false }（缺 sessionId 或旧 sessionId）不得绕过 L202 会话绑定
+  const bareOffRes = await postCmd('maker-config', { on: false });
+  assert.equal(bareOffRes.status, 409);
+  assert.equal((bareOffRes.body as { code: string; rejectedRequestId?: string }).code, 'session_conflict');
+  assert.ok((bareOffRes.body as { rejectedRequestId?: string }).rejectedRequestId);
+  const staleOffRes = await postCmd('maker-config', { on: false, sessionId: 'mk-stale', mode: 'observe' });
+  assert.equal(staleOffRes.status, 409);
+  assert.equal((staleOffRes.body as { code: string; rejectedRequestId?: string }).code, 'session_conflict');
+  assert.equal(((await dex.handlers.page({ method: 'GET', path: 'maker', query: [] })).body as { config: { on: boolean } }).config.on, true, '被拒的跨会话停机不得关掉运行中的策略');
+
   // L202 sessionId 冲突 -> 返回 409 session_conflict + rejectedRequestId
   const badStop = { sessionId: 'mk-stale', mode: 'observe' };
   const badRes = await postCmd('maker-stop', badStop);
@@ -555,16 +566,93 @@ test('预测挂单命令 maker-config / maker-stop（L202 冲突）/ maker-reset
   assert.equal((badRes.body as { code: string; rejectedRequestId?: string }).code, 'session_conflict');
   assert.ok((badRes.body as { rejectedRequestId?: string }).rejectedRequestId);
 
-  // 精确 sessionId + mode -> 停机成功
-  const okRes = await postCmd('maker-stop', { sessionId: view1.sessionId, mode: 'observe' });
+  // 精确 sessionId + mode -> 经 maker-config 停机成功并轮转 sessionId
+  const cfgOffRes = await postCmd('maker-config', { on: false, sessionId: view1.sessionId, mode: 'observe' });
+  assert.equal(cfgOffRes.status, 200);
+  assert.equal((cfgOffRes.body as TradeRequestStatus).state, 'accepted');
+  const viewAfterCfgOff = (await dex.handlers.page({ method: 'GET', path: 'maker', query: [] })).body as { config: { on: boolean }; sessionId: string };
+  assert.equal(viewAfterCfgOff.config.on, false);
+  assert.notEqual(viewAfterCfgOff.sessionId, view1.sessionId);
+
+  // 再次启用，再走 maker-stop 精确停机
+  assert.equal((await postCmd('maker-config', { on: true })).status, 200);
+  const view1b = (await dex.handlers.page({ method: 'GET', path: 'maker', query: [] })).body as { config: { on: boolean }; sessionId: string };
+  const okRes = await postCmd('maker-stop', { sessionId: view1b.sessionId, mode: 'observe' });
   assert.equal(okRes.status, 200);
   assert.equal((okRes.body as TradeRequestStatus).state, 'accepted');
   const view2 = (await dex.handlers.page({ method: 'GET', path: 'maker', query: [] })).body as { config: { on: boolean }; sessionId: string };
   assert.equal(view2.config.on, false);
-  assert.notEqual(view2.sessionId, view1.sessionId);
+  assert.notEqual(view2.sessionId, view1b.sessionId);
 
   // 清空模拟盘状态
   const resetRes = await postCmd('maker-reset-paper', {});
   assert.equal(resetRes.status, 200);
   assert.equal((resetRes.body as TradeRequestStatus).state, 'accepted');
+});
+
+test('R3 P2-18：command-store 限制持续写库故障下的 null-row 兜底滞留上限并按 90 天裁剪过期载荷', async () => {
+  let clock = 1_700_000_000_000;
+  let dbBroken = true;
+  const rows = new Map<string, unknown>();
+  const prunedCalls: { olderThan: number; limit: number }[] = [];
+  const fakeStorage: CommandStorage = {
+    commandIdentity(primary, fallback) {
+      const hit = rows.has(primary) ? primary : rows.has(fallback) ? fallback : null;
+      if (!hit) return null;
+      const value = rows.get(hit) as Record<string, unknown>;
+      return { key: hit, subject: value.subject, operation: value.operation, fingerprint: value.fingerprint };
+    },
+    state: <T,>(key: string): T | null => (rows.get(key) as T | undefined) ?? null,
+    setState: (key, value) => {
+      if (dbBroken) throw new Error('disk full');
+      rows.set(key, value);
+    },
+    writeLiveTransaction: work => {
+      if (dbBroken) throw new Error('disk full');
+      return work();
+    },
+    pruneCommandStates: (olderThan, limit) => {
+      prunedCalls.push({ olderThan, limit });
+      return 3;
+    },
+  };
+  const cs = createDexCommandStore(fakeStorage, () => clock);
+  const subject = 's'.repeat(43);
+
+  // 1) 持续写库失败时，rowKey === null 的兜底条目必须受 MAX_NULL_ROW_CLAIMS 硬上限约束
+  for (let i = 0; i < MAX_NULL_ROW_CLAIMS + 25; i++) {
+    const input = { on: false };
+    const reqId = commandId('live-settings', input);
+    await cs.submit('live-settings', { requestId: reqId, input }, subject, async () => ({ status: 200, body: { ok: true } }), () => undefined);
+  }
+  assert.ok(cs.retainedCount().nullRows <= MAX_NULL_ROW_CLAIMS, `null-row 兜底滞留数不得超过 ${MAX_NULL_ROW_CLAIMS}，实得 ${cs.retainedCount().nullRows}`);
+
+  // 2) 恢复写库后提交大结果命令，90 天后 prune 触发底层清理钩子并裁剪过期 result 载荷同时保留编号身份
+  dbBroken = false;
+  const agedInput = { a: 1 };
+  const agedId = commandId('settings', agedInput);
+  const accepted = await cs.submit(
+    'settings',
+    { requestId: agedId, input: agedInput },
+    subject,
+    async (_input, commit) => {
+      commit?.(() => {}, '1', { big: 'x'.repeat(2048) });
+      return { status: 200, body: { big: 'x'.repeat(2048) } };
+    },
+    () => undefined,
+  );
+  assert.equal(accepted.status, 200);
+  const key = dexCommandKey(agedId);
+  assert.ok((rows.get(key) as { result?: unknown }).result !== undefined);
+
+  prunedCalls.length = 0;
+  clock += COMMAND_RETENTION_MS + 10_000;
+  const cleaned = cs.prune(clock);
+  assert.equal(cleaned, 4, '3 条底层过期行 + 1 条过期 result 载荷裁剪');
+  assert.equal(prunedCalls.length, 1);
+  assert.equal(prunedCalls[0]!.olderThan, clock - COMMAND_RETENTION_MS);
+  const afterRow = rows.get(key) as { operation: string; receipt?: { acceptedAt: number }; result?: unknown };
+  assert.equal(afterRow.operation, 'settings');
+  assert.ok(afterRow.receipt !== undefined, '裁剪载荷后须保留 receipt 证明');
+  assert.equal(afterRow.result, undefined, '过期回执的冗余 result 载荷应被裁剪');
 });

@@ -112,10 +112,11 @@ test('剥头皮统计：订单带 iocMiss 标记时不看回报文字；认不�
   const flagged = order(1, { role: 'flip', side: 'sell', filledQty: 0, avgPrice: null, status: '交易所换了说法', iocMiss: true, sentAt: 10 });
   const rejected = order(2, { role: 'flip', side: 'sell', filledQty: 0, avgPrice: null, status: '交易所换了说法', sentAt: 20 });
   const odd = order(3, { role: 'hedge' as never, sentAt: 30 });
-  const stats = scalpStats([trade('a', K1, 0, [flagged, rejected, odd])], [], () => null);
+  const protoRole = order(4, { role: 'constructor' as never, sentAt: 40 });
+  const stats = scalpStats([trade('a', K1, 0, [flagged, rejected, odd, protoRole])], [], () => null);
   assert.equal(stats.all.orders.iocMiss, 1);
   assert.equal(stats.all.orders.otherZero, 1);
-  assert.equal(stats.all.orders.sent, 3);
-  assert.equal(stats.all.orders.filled, 1);
+  assert.equal(stats.all.orders.sent, 4);
+  assert.equal(stats.all.orders.filled, 2);
   assert.deepEqual(stats.all.orders.byRole, { open: { sent: 0, filled: 0 }, flip: { sent: 2, filled: 0 }, close: { sent: 0, filled: 0 } });
 });

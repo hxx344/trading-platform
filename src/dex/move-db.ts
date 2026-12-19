@@ -57,11 +57,34 @@ function openReceived(file: string): DatabaseSync {
   } catch (error) { db.close(); throw error; }
 }
 
-/** 目标处已有库时先拿独占锁（不等待）：万一还有进程开着它，就不在它底下改名。 */
+/** 核验全部 4 个主库及旁路文件均安全（不跟随符号链接、单链接、属主匹配），并在 finally 中关闭所有已打开的 fd。 */
+function inspectSideFiles(dir: string): { presentSuffixes: string[]; totalSize: number; mainPresent: boolean } {
+  const main = join(dir, DB_FILE);
+  const opened: number[] = [];
+  const presentSuffixes: string[] = [];
+  let totalSize = 0;
+  let mainPresent = false;
+  try {
+    for (const suffix of SIDE_FILES) {
+      const fd = openOwned(main + suffix, constants.O_RDONLY);
+      if (fd === null) continue;
+      opened.push(fd);
+      totalSize += fstatSync(fd).size;
+      presentSuffixes.push(suffix);
+      if (suffix === '') mainPresent = true;
+    }
+    return { presentSuffixes, totalSize, mainPresent };
+  } finally {
+    for (const fd of opened) {
+      try { closeSync(fd); } catch { /* 忽略关闭错误 */ }
+    }
+  }
+}
+
+/** 目标处已有库时先完成全部 4 个主库与旁路文件安全核验并关闭 fd，再拿独占锁（不等待）：万一还有进程开着它，就不在它底下改名。 */
 function lockExisting(dir: string): DatabaseSync | null {
-  const fd = openOwned(join(dir, DB_FILE), constants.O_RDONLY);
-  if (fd === null) return null;
-  closeSync(fd);
+  const { mainPresent } = inspectSideFiles(dir);
+  if (!mainPresent) return null;
   const db = new DatabaseSync(join(dir, DB_FILE));
   try { db.exec('PRAGMA busy_timeout=0; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT'); return db; }
   catch (error) {
@@ -76,11 +99,9 @@ const temporary = (dir: string) => join(dir, `.${DB_FILE}.${randomBytes(6).toStr
 /** 源账户身份：返回要写到标准输出的头和临时文件（调用方写完后删除）。 */
 export function exportDb(dir: string): { header: Header; file: string | null } {
   const main = join(dir, DB_FILE);
-  // 主文件与旁路文件都先核对一遍：本账户放的链接或共享 inode 不跟随。
-  const fds = SIDE_FILES.map(suffix => openOwned(main + suffix, constants.O_RDONLY));
-  const size = fds.reduce<number>((sum, fd) => sum + (fd === null ? 0 : fstatSync(fd).size), 0);
-  for (const fd of fds) if (fd !== null) closeSync(fd);
-  if (fds[0] === null) return { header: { missing: true, bytes: 0, sha256: '', counts: {} }, file: null };
+  // 主文件与旁路文件都先核对一遍并在 finally 释放全部已开句柄：本账户放的链接或共享 inode 不跟随。
+  const { totalSize: size, mainPresent } = inspectSideFiles(dir);
+  if (!mainPresent) return { header: { missing: true, bytes: 0, sha256: '', counts: {} }, file: null };
   ensureSpace(dir, size);
   const out = temporary(dir);
   // 按 L063：以真实 WAL 打开（不用 immutable），在线备份会带上 WAL 里还没回写的页。
@@ -103,21 +124,32 @@ export function exportDb(dir: string): { header: Header; file: string | null } {
   } catch (error) { rmSync(out, { force: true }); throw error; }
 }
 
-function writeAll(fd: number, data: Buffer): void {
-  for (let offset = 0; offset < data.length;) offset += writeSync(fd, data, offset, data.length - offset);
+const EAGAIN_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+function waitEagain(spins: number): void {
+  Atomics.wait(EAGAIN_WAIT_BUF, 0, 0, Math.min(10, 1 << Math.min(spins, 3)));
 }
 
-/** 把一个文件写到标准输出（同步，管道满时等待）。 */
+function writeAll(fd: number, data: Buffer, start = 0, length = data.length - start): void {
+  let spins = 0;
+  for (let offset = 0; offset < length;) {
+    try {
+      offset += writeSync(fd, data, start + offset, length - offset);
+      spins = 0;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EAGAIN') throw error;
+      waitEagain(spins++);
+    }
+  }
+}
+
+/** 把一个文件写到标准输出（同步，管道满时退避等待）。 */
 function streamFile(file: string, out: number): void {
   const fd = openOwned(file, constants.O_RDONLY)!;
   const buffer = Buffer.alloc(CHUNK);
   try {
     let n: number;
     while ((n = readSync(fd, buffer, 0, CHUNK, null)) > 0) {
-      for (let offset = 0; offset < n;) {
-        try { offset += writeSync(out, buffer, offset, n - offset); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EAGAIN') throw error; }
-      }
+      writeAll(out, buffer, 0, n);
     }
   } finally { closeSync(fd); }
 }
@@ -125,11 +157,11 @@ function streamFile(file: string, out: number): void {
 /** 从输入读到第一个换行（头），返回头和已经多读到的字节。 */
 function readHeader(input: number): { header: Header; rest: Buffer } {
   const chunks: Buffer[] = []; const buffer = Buffer.alloc(64 * 1024);
-  let total = 0;
+  let total = 0, spins = 0;
   for (;;) {
     let n: number;
-    try { n = readSync(input, buffer, 0, buffer.length, null); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'EAGAIN') continue; throw error; }
+    try { n = readSync(input, buffer, 0, buffer.length, null); spins = 0; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'EAGAIN') { waitEagain(spins++); continue; } throw error; }
     if (n === 0) throw new Error('输入在头之前就结束了');
     chunks.push(Buffer.from(buffer.subarray(0, n))); total += n;
     const all = Buffer.concat(chunks, total), end = all.indexOf(10);
@@ -142,14 +174,12 @@ function readHeader(input: number): { header: Header; rest: Buffer } {
   }
 }
 
-/** 目标处原有的库与旁路文件改名为带时间戳的备份；只保留最近 KEEP_BACKUPS 份。 */
+/** 目标处原有的库与旁路文件改名为带时间戳的备份；先完成全部 4 个文件核验并关闭 fd 再改名，只保留最近 KEEP_BACKUPS 份。 */
 export function backupExisting(dir: string, stamp: string): string[] {
+  const { presentSuffixes } = inspectSideFiles(dir);
   const moved: string[] = [];
-  for (const suffix of SIDE_FILES) {
+  for (const suffix of presentSuffixes) {
     const from = join(dir, DB_FILE + suffix);
-    const fd = openOwned(from, constants.O_RDONLY);
-    if (fd === null) continue;
-    closeSync(fd);
     const to = join(dir, `${DB_FILE}.bak-${stamp}${suffix}`);
     renameSync(from, to);
     moved.push(to);
@@ -178,10 +208,11 @@ export function importDb(dir: string, input: number, stamp: string): string {
     const take = (data: Buffer) => { if (bytes + data.length > header.bytes) throw new Error('输入比头里写的长'); hash.update(data); writeAll(fd, data); bytes += data.length; };
     take(rest);
     const buffer = Buffer.alloc(CHUNK);
+    let spins = 0;
     for (;;) {
       let n: number;
-      try { n = readSync(input, buffer, 0, CHUNK, null); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === 'EAGAIN') continue; throw error; }
+      try { n = readSync(input, buffer, 0, CHUNK, null); spins = 0; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'EAGAIN') { waitEagain(spins++); continue; } throw error; }
       if (n === 0) break;
       take(buffer.subarray(0, n));
     }

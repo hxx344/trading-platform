@@ -216,6 +216,7 @@ export class MakerAdaptiveTracker {
   private cachedBaseSig = '';
 
   observe(obs: MakerAdaptiveObservation): void {
+    if (!Number.isFinite(obs.nowMs)) return;
     if (this.samples > 0 && this.lastObsAt !== null && obs.nowMs <= this.lastObsAt) return;
     const dtMs = this.lastObsAt !== null ? Math.max(0, obs.nowMs - this.lastObsAt) : 0;
     const isFirst = this.samples === 0;

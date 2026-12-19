@@ -2,7 +2,7 @@
 // （live-keys.json，服务账户所有、权限 600）。私钥只在本进程内存与这个文件里：不进环境变量（L211）、日志、接口应答与报错，
 // 页面只能看到「哪个场所已配置」。删除文件或在页面移除即吊销，每次取用都核对文件仍在（L207）。
 // 这里放的应当是不能提币的交易密钥：Lighter 的 API 私钥、Hyperliquid 的 API 钱包（agent）私钥，不是主钱包私钥。
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
+import { closeSync, fchmodSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { addressOf } from '../aster/eip712.ts';
@@ -110,36 +110,80 @@ export interface LiveKeysStore {
   remove(venue: KeyVenue): void;
 }
 
-export function createLiveKeysStore(dir: string): LiveKeysStore {
+function fsyncParentDir(file: string): void {
+  if (process.platform === 'win32') return;
+  let dirFd: number | null = null;
+  try {
+    dirFd = openSync(dirname(file), 'r');
+    fsyncSync(dirFd);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'EINVAL' && code !== 'EBADF' && code !== 'EPERM' && code !== 'EACCES' && code !== 'EROFS' && code !== 'EISDIR') {
+      throw error;
+    }
+  } finally {
+    if (dirFd !== null) try { closeSync(dirFd); } catch { /* 已关闭 */ }
+  }
+}
+
+export interface LiveKeysStoreOptions {
+  lstat?: typeof lstatSync;
+}
+
+export function createLiveKeysStore(dir: string, options?: LiveKeysStoreOptions): LiveKeysStore {
   const file = join(dir, LIVE_KEYS_FILE);
+  const lstat = options?.lstat ?? lstatSync;
   let cache: { mark: Mark; keys: LiveKeys } | null = null;
-  const markOf = (): Mark | null => {
-    try { const info = statSync(file); return info.isFile() ? { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs } : null; } catch { return null; }
+  const markOf = (): { kind: 'missing' } | { kind: 'file'; mark: Mark } | { kind: 'problem'; problem: string } => {
+    let info: ReturnType<typeof lstatSync>;
+    try {
+      info = lstat(file);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT') return { kind: 'missing' };
+      return { kind: 'problem', problem: `无法读取实盘凭据文件状态（${code ?? 'I/O 错误'}），未使用` };
+    }
+    if (info.isSymbolicLink()) return { kind: 'problem', problem: '实盘凭据文件不能是符号链接，已拒绝使用' };
+    if (!info.isFile()) return { kind: 'problem', problem: '实盘凭据路径不是普通文件，已拒绝使用' };
+    return { kind: 'file', mark: { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs } };
   };
   const same = (a: Mark, b: Mark) => a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
   function read(): { keys: LiveKeys; problem: string | null } {
-    const mark = markOf();
-    if (!mark) { cache = null; return { keys: {}, problem: null }; }
+    const state = markOf();
+    if (state.kind === 'missing') { cache = null; return { keys: {}, problem: null }; }
+    if (state.kind === 'problem') { cache = null; return { keys: {}, problem: state.problem }; }
+    const { mark } = state;
     if (cache && same(cache.mark, mark)) return { keys: cache.keys, problem: null };
     try {
       const keys = parseLiveKeys(JSON.parse(readFileSync(file, 'utf8')));
       // 读完再看一眼：读的过程中被换过就下次再读。
       const after = markOf();
-      if (after && same(after, mark)) cache = { mark, keys };
+      if (after.kind === 'file' && same(after.mark, mark)) cache = { mark, keys };
       return { keys, problem: null };
     } catch (error) {
       cache = null;
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code && code !== 'ENOENT') return { keys: {}, problem: `实盘凭据文件无法读取（${code}），未使用` };
       return { keys: {}, problem: `实盘凭据文件读不懂，未使用：${error instanceof LiveKeysError ? error.message : '不是有效的 JSON'}` };
     }
   }
   function write(keys: LiveKeys): void {
     cache = null;
-    if (!KEY_VENUES.some(venue => keys[venue] !== undefined)) { rmSync(file, { force: true }); return; }
+    if (!KEY_VENUES.some(venue => keys[venue] !== undefined)) {
+      rmSync(file, { force: true });
+      fsyncParentDir(file);
+      return;
+    }
     const temp = join(dirname(file), `.live-keys.${randomBytes(6).toString('hex')}.tmp`);
     const handle = openSync(temp, 'wx', 0o600);
     try {
-      try { writeSync(handle, JSON.stringify({ version: VERSION, ...keys }) + '\n'); fsyncSync(handle); } finally { closeSync(handle); }
+      try {
+        if (process.platform !== 'win32') fchmodSync(handle, 0o600);
+        writeSync(handle, JSON.stringify({ version: VERSION, ...keys }) + '\n');
+        fsyncSync(handle);
+      } finally { closeSync(handle); }
       renameSync(temp, file);
+      fsyncParentDir(file);
     } catch (error) { rmSync(temp, { force: true }); throw error; }
   }
   /** 改之前的现状：文件读不懂时拒绝改动，不悄悄丢掉其他场所的凭据。 */

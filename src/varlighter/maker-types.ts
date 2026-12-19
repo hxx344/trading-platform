@@ -289,8 +289,12 @@ export function readMakerPairParams(raw: unknown, base: MakerPairParams = DEFAUL
 
 export function parseMakerConfig(raw: unknown, base: MakerConfig = DEFAULT_MAKER_CONFIG, options?: { allowLive?: boolean }): MakerConfig {
   if (!isRecord(raw)) return fail('预测挂单配置须为对象');
-  const allowed = new Set(['on', 'mode', 'limits', 'paper', 'pairs']);
+  const allowed = new Set(['on', 'mode', 'limits', 'paper', 'pairs', 'sessionId']);
   for (const key of Object.keys(raw)) if (!allowed.has(key)) fail(`预测挂单配置包含未知字段 ${key.slice(0, 40)}`);
+
+  if ('sessionId' in raw && (typeof raw.sessionId !== 'string' || !raw.sessionId.trim())) {
+    fail('预测挂单会话标识须为非空字符串');
+  }
 
   let on = base.on;
   if ('on' in raw) {
@@ -333,45 +337,123 @@ export function parseMakerConfig(raw: unknown, base: MakerConfig = DEFAULT_MAKER
 export function loadMakerConfig(raw: unknown): { config: MakerConfig; repaired: boolean } {
   if (!isRecord(raw)) return { config: { ...DEFAULT_MAKER_CONFIG, limits: { ...DEFAULT_MAKER_LIMITS }, paper: { ...DEFAULT_MAKER_PAPER }, pairs: {} }, repaired: raw !== null && raw !== undefined };
   try {
-    const mode: MakerMode = raw.mode === 'observe' ? 'observe' : 'observe';
+    let repaired = false;
+    if (raw.mode !== undefined && raw.mode !== 'observe') repaired = true;
+    const mode: MakerMode = 'observe';
+    if (raw.on !== undefined && typeof raw.on !== 'boolean') repaired = true;
     const on = typeof raw.on === 'boolean' ? raw.on : false;
-    const limits = isRecord(raw.limits) ? readMakerLimitsSafe(raw.limits) : { ...DEFAULT_MAKER_LIMITS };
-    const paper = isRecord(raw.paper) ? readMakerPaperParamsSafe(raw.paper) : { ...DEFAULT_MAKER_PAPER };
+    let limits: MakerLimits;
+    if (raw.limits === undefined) {
+      limits = { ...DEFAULT_MAKER_LIMITS };
+    } else if (isRecord(raw.limits)) {
+      const res = readMakerLimitsSafe(raw.limits);
+      limits = res.value;
+      if (res.repaired) repaired = true;
+    } else {
+      limits = { ...DEFAULT_MAKER_LIMITS };
+      repaired = true;
+    }
+    let paper: MakerPaperParams;
+    if (raw.paper === undefined) {
+      paper = { ...DEFAULT_MAKER_PAPER };
+    } else if (isRecord(raw.paper)) {
+      const res = readMakerPaperParamsSafe(raw.paper);
+      paper = res.value;
+      if (res.repaired) repaired = true;
+    } else {
+      paper = { ...DEFAULT_MAKER_PAPER };
+      repaired = true;
+    }
     const pairs: Record<string, MakerPairParams> = {};
-    if (isRecord(raw.pairs)) {
-      for (const [key, val] of Object.entries(raw.pairs).slice(0, MAKER_MAX_PAIRS)) {
-        if (!parseMakerPairKey(key) || !isRecord(val)) continue;
-        pairs[key] = readMakerPairParamsSafe(val);
+    if (raw.pairs !== undefined) {
+      if (!isRecord(raw.pairs)) {
+        repaired = true;
+      } else {
+        const entries = Object.entries(raw.pairs);
+        if (entries.length > MAKER_MAX_PAIRS) repaired = true;
+        for (const [key, val] of entries.slice(0, MAKER_MAX_PAIRS)) {
+          if (!parseMakerPairKey(key) || !isRecord(val)) {
+            repaired = true;
+            continue;
+          }
+          const res = readMakerPairParamsSafe(val);
+          pairs[key] = res.value;
+          if (res.repaired) repaired = true;
+        }
       }
     }
-    return { config: { on, mode, limits, paper, pairs }, repaired: raw.mode === 'live' };
+    return { config: { on, mode, limits, paper, pairs }, repaired };
   } catch {
     return { config: { ...DEFAULT_MAKER_CONFIG, limits: { ...DEFAULT_MAKER_LIMITS }, paper: { ...DEFAULT_MAKER_PAPER }, pairs: {} }, repaired: true };
   }
 }
 
-function readMakerLimitsSafe(raw: Record<string, unknown>): MakerLimits {
-  const clean: Record<string, unknown> = {};
-  for (const key of Object.keys(DEFAULT_MAKER_LIMITS)) {
-    if (key in raw) clean[key] = raw[key];
-  }
-  try { return readMakerLimits(clean, DEFAULT_MAKER_LIMITS); } catch { return { ...DEFAULT_MAKER_LIMITS }; }
+function isValidBoundNum(value: unknown, min: number, max: number, integer: boolean): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max && (!integer || Number.isInteger(value));
 }
 
-function readMakerPaperParamsSafe(raw: Record<string, unknown>): MakerPaperParams {
-  const clean: Record<string, unknown> = {};
-  for (const key of Object.keys(DEFAULT_MAKER_PAPER)) {
-    if (key in raw) clean[key] = raw[key];
+function readMakerLimitsSafe(raw: Record<string, unknown>): { value: MakerLimits; repaired: boolean } {
+  const next: MakerLimits = { ...DEFAULT_MAKER_LIMITS };
+  let repaired = false;
+  if ('requireGrowthMode' in raw) {
+    if (typeof raw.requireGrowthMode === 'boolean') next.requireGrowthMode = raw.requireGrowthMode;
+    else repaired = true;
   }
-  try { return readMakerPaperParams(clean, DEFAULT_MAKER_PAPER); } catch { return { ...DEFAULT_MAKER_PAPER }; }
+  for (const [key, [min, max, integer]] of Object.entries(MAKER_LIMIT_RANGES) as [keyof typeof MAKER_LIMIT_RANGES, readonly [number, number, boolean, string]][]) {
+    if (!(key in raw)) continue;
+    if (isValidBoundNum(raw[key], min, max, integer)) next[key] = raw[key];
+    else repaired = true;
+  }
+  return { value: next, repaired };
 }
 
-function readMakerPairParamsSafe(raw: Record<string, unknown>): MakerPairParams {
-  const clean: Record<string, unknown> = {};
-  for (const key of Object.keys(DEFAULT_MAKER_PAIR)) {
-    if (key in raw) clean[key] = raw[key];
+function readMakerPaperParamsSafe(raw: Record<string, unknown>): { value: MakerPaperParams; repaired: boolean } {
+  const next: MakerPaperParams = { ...DEFAULT_MAKER_PAPER };
+  let repaired = false;
+  if ('strictness' in raw) {
+    if (typeof raw.strictness === 'string' && (MAKER_STRICTNESSES as readonly string[]).includes(raw.strictness)) {
+      next.strictness = raw.strictness as MakerPaperStrictness;
+    } else {
+      repaired = true;
+    }
   }
-  try { return readMakerPairParams(clean, DEFAULT_MAKER_PAIR); } catch { return { ...DEFAULT_MAKER_PAIR }; }
+  for (const [key, [min, max, integer]] of Object.entries(MAKER_PAPER_RANGES) as [keyof typeof MAKER_PAPER_RANGES, readonly [number, number, boolean, string]][]) {
+    if (!(key in raw)) continue;
+    if (isValidBoundNum(raw[key], min, max, integer)) next[key] = raw[key];
+    else repaired = true;
+  }
+  return { value: next, repaired };
+}
+
+function readMakerPairParamsSafe(raw: Record<string, unknown>): { value: MakerPairParams; repaired: boolean } {
+  const next: MakerPairParams = { ...DEFAULT_MAKER_PAIR };
+  let repaired = false;
+  if ('enabled' in raw) {
+    if (typeof raw.enabled === 'boolean') next.enabled = raw.enabled;
+    else repaired = true;
+  }
+  if ('adaptive' in raw) {
+    if (typeof raw.adaptive === 'boolean') next.adaptive = raw.adaptive;
+    else repaired = true;
+  }
+  for (const [key, [min, max, integer]] of Object.entries(MAKER_PAIR_RANGES) as [keyof typeof MAKER_PAIR_RANGES, readonly [number, number, boolean, string]][]) {
+    if (!(key in raw)) continue;
+    if (isValidBoundNum(raw[key], min, max, integer)) next[key] = raw[key];
+    else repaired = true;
+  }
+  if (next.minQuoteOffsetBps > next.maxQuoteOffsetBps) {
+    next.minQuoteOffsetBps = Math.min(next.minQuoteOffsetBps, next.maxQuoteOffsetBps);
+    repaired = true;
+  }
+  if (next.shortWindowMs > next.longWindowMs) {
+    next.shortWindowMs = Math.min(next.shortWindowMs, next.longWindowMs);
+    repaired = true;
+  }
+  if (next.exitEdgeBps > next.minEdgeBps) {
+    next.exitEdgeBps = Math.min(next.exitEdgeBps, next.minEdgeBps);
+    repaired = true;
+  }
+  return { value: next, repaired };
 }
 
 export interface MakerOrderRecord {

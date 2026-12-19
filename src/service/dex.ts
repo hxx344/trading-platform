@@ -25,10 +25,10 @@ export interface DexLink { client: DexClient; forward: DexForward; tick(): Promi
  * 每轮都推（也是 DEX 那边一分钟租约的续期），序号单调递增；推送失败只记一次日志，下一轮照推。
  * status 读失败（例如 DEX 忙于回测时超时）不跳过推送，沿用上一次的兼容判断：只有确知版本不兼容时才不推。
  */
-export function createDexLink({ socketPath, dir, notifyOnce, log, client = createDexClient(socketPath) }:
-  { socketPath: string; dir: string; notifyOnce: (key: string, text: string) => void; log: (line: string) => void; client?: DexClient }): DexLink {
+export function createDexLink({ socketPath, dir, notifyOnce, log, client = createDexClient(socketPath), now = Date.now }:
+  { socketPath: string; dir: string; notifyOnce: (key: string, text: string) => void; log: (line: string) => void; client?: DexClient; now?: () => number }): DexLink {
   let pushFailing = false, seq = 0, compatible = true;
-  const nextSeq = () => { seq = Math.max(seq + 1, Date.now()); return seq; };
+  const nextSeq = () => { seq = Math.max(seq + 1, now()); return seq; };
   return {
     client,
     forward: { page: (request, signal) => client.page(request, signal) },

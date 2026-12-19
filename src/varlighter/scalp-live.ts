@@ -43,6 +43,7 @@ export const SCALP_HISTORY_LIMIT = 200;
 const SCALP_ACCOUNT_FRESH_MS = 3 * 60_000;
 const SCALP_POSITION_CHECK_MS = 20_000;
 const SCALP_UNKNOWN_STUCK_MS = 15 * 60_000;
+const SCALP_UNKNOWN_MIN_CHECKS = 3;
 const SCALP_RETRY_MS = 5_000;
 const SCALP_REJECT_RETRY_MS = 1_000;
 const SCALP_CLOSE_MAX_TRIES = 10;
@@ -96,6 +97,8 @@ export interface ScalpPendingOrder {
   nextSide?: Side;
   nextQty?: number;
   nextPlan?: ScalpLivePosition['plan'];
+  /** 已完成的非停服有效查单次数（L039：满 15m 且至少完成 SCALP_UNKNOWN_MIN_CHECKS 次有效查单后才转 stuck）。 */
+  resolveAttempts?: number;
 }
 
 export interface ScalpLiveOrder {
@@ -273,6 +276,7 @@ export interface ScalpLiveDeps {
   store: LiveStore;
   keys: LiveKeysStore;
   mainEntropyAddress?: () => string | null;
+  xyzAddress?: () => string | null;
   now: () => number;
   monoNow?: () => number;
   log: (line: string) => void;
@@ -371,11 +375,13 @@ function normalizeSummary(raw: unknown, today: number): ScalpSummaryStorage {
   if (!isObject(raw) || !isObject(raw.totals)) return emptySummary(today);
   const finiteNum = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
   const day = finiteNum(raw.day) ?? today;
-  const sameDay = day === today;
-  const dayNetUsd = sameDay ? (finiteNum(raw.dayNetUsd) ?? 0) : 0;
-  const dayGrossFeesUsd = sameDay ? (finiteNum(raw.dayGrossFeesUsd) ?? 0) : 0;
-  const dayRebateUsd = sameDay ? (finiteNum(raw.dayRebateUsd) ?? 0) : 0;
-  const dayNetBeforeRebateUsd = sameDay ? (finiteNum(raw.dayNetBeforeRebateUsd) ?? (dayNetUsd - dayRebateUsd)) : 0;
+  // NTP 跨 UTC 午夜小幅回拨（today < day）时保留当日累计亏损与原 day，仅当真正跨入新一日（today > day）才清零。
+  const rolledForward = today > day;
+  const effectiveDay = rolledForward ? today : day;
+  const dayNetUsd = rolledForward ? 0 : (finiteNum(raw.dayNetUsd) ?? 0);
+  const dayGrossFeesUsd = rolledForward ? 0 : (finiteNum(raw.dayGrossFeesUsd) ?? 0);
+  const dayRebateUsd = rolledForward ? 0 : (finiteNum(raw.dayRebateUsd) ?? 0);
+  const dayNetBeforeRebateUsd = rolledForward ? 0 : (finiteNum(raw.dayNetBeforeRebateUsd) ?? (dayNetUsd - dayRebateUsd));
   const byPair: Record<string, ScalpPairSummaryRow> = {};
   if (isObject(raw.byPair)) {
     for (const [key, item] of Object.entries(raw.byPair)) {
@@ -413,7 +419,7 @@ function normalizeSummary(raw: unknown, today: number): ScalpSummaryStorage {
     rebateUsd: totalRebateUsd,
     netBeforeRebateUsd: finiteNum(totalsObj.netBeforeRebateUsd) ?? (totalNetUsd - totalRebateUsd),
   };
-  return { day: today, dayNetUsd, dayGrossFeesUsd, dayRebateUsd, dayNetBeforeRebateUsd, totals, byPair };
+  return { day: effectiveDay, dayNetUsd, dayGrossFeesUsd, dayRebateUsd, dayNetBeforeRebateUsd, totals, byPair };
 }
 
 function skipBucket(reason: string): string {
@@ -539,8 +545,10 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     flushIdleWaiters();
   };
   let posSeq = 0;
+  // persistDirty（dirtyKeys）仅记录真实落盘失败或未提交撤单意图；deferredActiveDirty 仅供 trail 热路径极值延迟落盘，不触发 hasDirty() 阻断开仓。
   // openMisses 只是统计用的旁路记录：随下一次状态写盘一起落库，不计入 hasDirty，写不进去不挡发单。
   const dirtyKeys = { runtime: false, active: false, history: false, summary: false, openMisses: false };
+  let deferredActiveDirty = false;
   const hasDirty = () => dirtyKeys.runtime || dirtyKeys.active || dirtyKeys.history || dirtyKeys.summary;
   let nextReconcileAt = now() + SCALP_RECONCILE_MS;
   let lastOperationAt = now();
@@ -566,7 +574,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
   };
   const rollSummaryDay = (time: number) => {
     const today = dayStart(time);
-    if (summary.day !== today) {
+    if (today > summary.day) {
       summary = { ...summary, day: today, dayNetUsd: 0, dayGrossFeesUsd: 0, dayRebateUsd: 0, dayNetBeforeRebateUsd: 0 };
     }
   };
@@ -585,7 +593,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
   const persistState = (keys: { runtime?: boolean; active?: boolean; history?: boolean; summary?: boolean }, at = now(), command?: DexCommandWrite, reference = 'scalp/runtime'): boolean => {
     const req = {
       runtime: Boolean(keys.runtime || dirtyKeys.runtime),
-      active: Boolean(keys.active || dirtyKeys.active),
+      active: Boolean(keys.active || dirtyKeys.active || deferredActiveDirty),
       history: Boolean(keys.history || dirtyKeys.history),
       summary: Boolean(keys.summary || dirtyKeys.summary),
     };
@@ -600,7 +608,10 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     };
     const clearDirty = () => {
       if (req.runtime) dirtyKeys.runtime = false;
-      if (req.active) dirtyKeys.active = false;
+      if (req.active) {
+        dirtyKeys.active = false;
+        deferredActiveDirty = false;
+      }
       if (req.history) dirtyKeys.history = false;
       if (req.summary) dirtyKeys.summary = false;
       if (withOpenMisses) dirtyKeys.openMisses = false;
@@ -612,7 +623,10 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       return true;
     } catch (error) {
       if (req.runtime) dirtyKeys.runtime = true;
-      if (req.active) dirtyKeys.active = true;
+      if (req.active) {
+        dirtyKeys.active = true;
+        deferredActiveDirty = false;
+      }
       if (req.history) dirtyKeys.history = true;
       if (req.summary) dirtyKeys.summary = true;
       log(`varlighter: 单边剥头皮状态写盘失败：${message(error)}`);
@@ -622,18 +636,26 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
   const persistActive = () => persistState({ active: true });
   const persistRuntime = () => persistState({ runtime: true });
 
-  if (loadedConfig.droppedPairs.length > 0 || loadedConfig.forcedOff) {
+  if (loadedConfig.droppedPairs.length > 0 || loadedConfig.limitsInvalid || loadedConfig.forcedOff) {
     const time = now();
     try {
       store.writeLiveTransaction(() => saveStateDirect(SCALP_LIVE_CONFIG_KEY, config, time));
     } catch (error) {
       log(`varlighter: 清理旧版剥头皮配置写盘失败：${message(error)}`);
     }
-    const detail = `已自动移除升级前旧领先源配对：${loadedConfig.droppedPairs.slice(0, 6).join('、') || '重复配对'}${loadedConfig.forcedOff ? '；总开关已自动关闭' : ''}`;
+    const reasons: string[] = [];
+    if (loadedConfig.droppedPairs.length > 0) reasons.push(`已自动移除升级前旧领先源配对：${loadedConfig.droppedPairs.slice(0, 6).join('、')}`);
+    if (loadedConfig.limitsInvalid) reasons.push('持久化风控限额 limits 损坏，已重置为默认值并禁止带默认限额自动运行');
+    const detail = `${reasons.join('；') || '配置异常已修复'}${loadedConfig.forcedOff ? '；总开关已自动关闭' : ''}`;
     log(`varlighter: ${detail}`);
     event(null, detail, time);
     if (loadedConfig.forcedOff) {
-      alert('scalp-legacy-config', '【Entropy 剥头皮】升级前旧领先源配置已清理并关闭总开关，请核对 Binance 配对与独立账户后重新开启');
+      alert(
+        loadedConfig.limitsInvalid ? 'scalp-invalid-limits' : 'scalp-legacy-config',
+        loadedConfig.limitsInvalid
+          ? '【Entropy 剥头皮】持久化风控限额损坏，已自动关闭总开关，请核对限额后重新开启'
+          : '【Entropy 剥头皮】升级前旧领先源配置已清理并关闭总开关，请核对 Binance 配对与独立账户后重新开启',
+      );
     }
   }
 
@@ -693,17 +715,20 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       .reduce((sum, item) => sum + item.size, 0);
   };
 
+  const isPositionReflected = (pos: ScalpLivePosition, readAt: number): boolean => {
+    let latestOpen = -Infinity;
+    for (const order of pos.orders) {
+      if ((order.role === 'open' || order.role === 'flip') && order.confirmAt > latestOpen) latestOpen = order.confirmAt;
+    }
+    return latestOpen > -Infinity ? latestOpen < readAt : pos.state !== 'opening' && pos.openedAt < readAt;
+  };
+
   const selfCommittedSince = (readAt: number, draft?: ScalpLivePosition): number => {
     let used = 0;
     for (const pos of active.values()) {
       if (pos === draft || isLegacyPosition(pos)) continue;
       if (pos.state !== 'opening' && pos.qty <= 0) continue;
-      let latestOpen = -Infinity;
-      for (const order of pos.orders) {
-        if ((order.role === 'open' || order.role === 'flip') && order.confirmAt > latestOpen) latestOpen = order.confirmAt;
-      }
-      const reflected = latestOpen > -Infinity ? latestOpen < readAt : pos.state !== 'opening' && pos.openedAt < readAt;
-      if (!reflected && pos.plan.notionalUsd > 0) used += pos.plan.notionalUsd;
+      if (!isPositionReflected(pos, readAt) && pos.plan.notionalUsd > 0) used += pos.plan.notionalUsd;
     }
     return used;
   };
@@ -751,7 +776,16 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     return { venue: 'entropy', symbol: position.entropyCode, market: position.market };
   }
 
-  function openGate(candidate: ScalpLiveCandidate, pairCfg: ScalpLivePairParams, draft?: ScalpLivePosition): LiveBlock | null {
+  function minOrderProblem(market: MarketSpec, qty: number, expectedPrice: number): string | null {
+    const step = stepOf(market);
+    const minBase = Math.max(step, market.minBase || 0);
+    if (!(qty >= minBase - step / 2)) return `折算数量 ${qty} 低于合约最小下单手数 ${minBase}`;
+    const minQuote = Math.max(10, market.minQuote || 0);
+    if (qty * expectedPrice < minQuote) return `取整后下单额 ${fmt(qty * expectedPrice, 2)} 美元低于合约最小名义 ${minQuote} 美元`;
+    return null;
+  }
+
+  function openGate(candidate: ScalpLiveCandidate, pairCfg: ScalpLivePairParams, draft?: ScalpLivePosition, signedNotionalUsd?: number): LiveBlock | null {
     const wait = (reason: string): LiveBlock => ({ reason, attention: false });
     const act = (reason: string): LiveBlock => ({ reason, attention: true });
     if (!config.on) return wait('剥头皮总开关未开');
@@ -759,7 +793,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     if (runtime.halt) return act(`剥头皮已停止：${runtime.halt}`);
     if (hasDirty()) return act('剥头皮账本或状态尚未完成落盘，暂不开新仓');
     if (runtime.paused[candidate.pairKey]) return act(`该配对已自动暂停：${runtime.paused[candidate.pairKey]}`);
-    if (config.limits.requireGrowthMode && candidate.entropy.market.growthMode === 'disabled') {
+    if (config.limits.requireGrowthMode && candidate.entropy.market.growthMode !== 'enabled') {
       return wait('Entropy 合约未开启 growthMode（10× 费率），禁止开仓');
     }
     const cd = runtime.cooldown[candidate.pairKey] ?? 0;
@@ -771,9 +805,15 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       return wait(`Entropy 合约 ${candidate.entropyCoin} 已被另一笔剥头皮持仓占用`);
     }
     if (otherActive.length >= config.limits.maxOpen) return wait(`同时持有已达上限 ${config.limits.maxOpen} 笔`);
+    if (signedNotionalUsd !== undefined && Number.isFinite(signedNotionalUsd) && signedNotionalUsd > pairCfg.notionalUsd * 1.001) {
+      return act(`已签名委托名义 ${fmt(signedNotionalUsd, 0)} 美元超过最新单笔名义上限 ${fmt(pairCfg.notionalUsd, 0)} 美元`);
+    }
+    const effectiveNotional = signedNotionalUsd !== undefined && Number.isFinite(signedNotionalUsd) && signedNotionalUsd > 0
+      ? Math.max(pairCfg.notionalUsd, signedNotionalUsd)
+      : pairCfg.notionalUsd;
     const usedNotional = otherActive.reduce((sum, pos) => sum + pos.plan.notionalUsd, 0);
-    if (usedNotional + pairCfg.notionalUsd > config.limits.maxNotionalUsd) {
-      return wait(`总名义将达 ${fmt(usedNotional + pairCfg.notionalUsd, 0)} 美元，超过上限 ${fmt(config.limits.maxNotionalUsd, 0)}`);
+    if (usedNotional + effectiveNotional > config.limits.maxNotionalUsd) {
+      return wait(`总名义将达 ${fmt(usedNotional + effectiveNotional, 0)} 美元，超过上限 ${fmt(config.limits.maxNotionalUsd, 0)}`);
     }
     const { keys, problem } = deps.keys.read();
     if (problem) return act(problem);
@@ -783,6 +823,12 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       || sameHlAddress(deps.mainEntropyAddress?.() ?? undefined, keys.entropy_scalp.address)
     ) {
       return act('剥头皮账户地址不能与主 Entropy 账户相同，请改用独立主钱包或子账户');
+    }
+    if (
+      sameHlAddress(keys.xyz?.address, keys.entropy_scalp.address)
+      || sameHlAddress(deps.xyzAddress?.() ?? undefined, keys.entropy_scalp.address)
+    ) {
+      return act('剥头皮账户地址不能与 XYZ 账户相同，请改用独立主钱包或子账户');
     }
     const venueProb = deps.venueProblem();
     if (venueProb) return act(venueProb);
@@ -794,14 +840,15 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     }
     const committed = selfCommittedSince(read.at, draft);
     const avail = Math.max(0, read.snapshot.available - committed);
-    if (draft && draft.state === 'open' && draft.qty > 0) {
+    // L054：仅当原持仓 draft 最新开仓确认严格早于账户快照时刻（已反映进余额）才允许按增量保证金放行 flip，否则按全额名义校验。
+    if (draft && draft.state === 'open' && draft.qty > 0 && isPositionReflected(draft, read.at)) {
       const heldNotional = draft.entryQuote > 0 ? remainingOf(draft) * (draft.entryQuote / draft.qty) : draft.plan.notionalUsd;
-      const incremental = Math.max(2, pairCfg.notionalUsd - heldNotional);
-      if (avail * 0.95 < Math.max(pairCfg.notionalUsd * 0.05 + 2, incremental)) {
+      const incremental = Math.max(2, effectiveNotional - heldNotional);
+      if (avail * 0.95 < Math.max(effectiveNotional * 0.05 + 2, incremental)) {
         return act(`Entropy 剥头皮账户可用余额 ${fmt(avail, 2)} 不足反手所需增量保证金`);
       }
-    } else if (avail * 0.95 < pairCfg.notionalUsd) {
-      return act(`Entropy 剥头皮账户可用余额 ${fmt(avail, 2)}（含 5% 缓冲上限 ${fmt(avail * 0.95, 2)}）不足单笔名义 ${fmt(pairCfg.notionalUsd, 0)}`);
+    } else if (avail * 0.95 < effectiveNotional) {
+      return act(`Entropy 剥头皮账户可用余额 ${fmt(avail, 2)}（含 5% 缓冲上限 ${fmt(avail * 0.95, 2)}）不足单笔名义 ${fmt(effectiveNotional, 0)}`);
     }
     rollSummaryDay(time);
     if (summary.dayNetUsd <= -config.limits.dailyLossUsd) {
@@ -955,8 +1002,8 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       target.rebateUsd = nextRebate;
       target.feesUsd = nextGross - nextRebate;
     };
-    const slippageBps = filled > 0 && pending.expectedPrice > 0
-      ? ((pending.side === 'buy' ? price - pending.expectedPrice : pending.expectedPrice - price) / pending.expectedPrice) * 10_000
+    const slippageBps = filled > 0 && outcome.avgPrice !== null && Number.isFinite(outcome.avgPrice) && pending.expectedPrice > 0
+      ? ((pending.side === 'buy' ? outcome.avgPrice - pending.expectedPrice : pending.expectedPrice - outcome.avgPrice) / pending.expectedPrice) * 10_000
       : null;
     // 只读行情历史的旁路记录：在成交量与价格都已确定之后取，任何异常都不影响入账。
     let telemetry: Pick<ScalpLiveOrder, 'quotes' | 'path'> = {};
@@ -1024,7 +1071,8 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
           return;
         }
         position.state = 'open';
-        position.openedAt = confirmAt;
+        // 事后经 REST/账户恢复的成交不得把 openedAt 重置为当前恢复时刻，以免静默延后 maxHoldSec 超时保护。
+        position.openedAt = fallbackSource === 'sync' ? confirmAt : pending.sentAt;
         position.qty = filled;
         position.entryQuote = filled * price;
         position.grossFeesUsd = grossFee;
@@ -1115,7 +1163,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         market: position.market,
         side: pending.nextSide ?? opposite(position.side),
         state: 'open',
-        openedAt: confirmAt,
+        openedAt: fallbackSource === 'sync' ? confirmAt : pending.sentAt,
         updatedAt: confirmAt,
         qty: newFill,
         entryQuote: newFill * price,
@@ -1198,6 +1246,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       });
       dirtyKeys.runtime = false;
       dirtyKeys.active = false;
+      deferredActiveDirty = false;
       if (flushHistory) dirtyKeys.history = false;
       if (flushSummary) dirtyKeys.summary = false;
       if (flushOpenMisses) dirtyKeys.openMisses = false;
@@ -1345,14 +1394,17 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         verifyIdentity: true,
       }, pending.sentAt, deps.signalFor), pending, position.market);
     } catch (error) {
+      if (deps.stopped?.()) return;
       queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` };
     }
+    if (deps.stopped?.()) return;
 
     const queryNote = queried.kind === 'done' ? '' : (queried.kind === 'unknown' ? queried.reason : '查无此单');
     let outcome: OrderOutcome = queried.kind === 'done' ? queried : { kind: 'unknown', reason: queryNote };
     if (queried.kind !== 'done' && !isAccountRecoveryBlocked(queried) && age >= Math.max(SCALP_POSITION_CHECK_MS, ORDER_EXPIRY_MS.entropy)) {
       try {
         const snapshot = await deps.readAccount(deps.signalFor(), keys);
+        if (deps.stopped?.()) return;
         const tol = stepOf(position.market) / 2;
         const delta = (actualOnExchange(snapshot, position.entropySymbol) - expectedOnExchange(position.entropySymbol)) * (pending.side === 'buy' ? 1 : -1);
         if (delta > tol && delta <= pending.qty + tol) {
@@ -1371,10 +1423,12 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
           outcome = { kind: 'unknown', reason: '账户持仓与记录不匹配' };
         }
       } catch (error) {
+        if (deps.stopped?.()) return;
         outcome = { kind: 'unknown', reason: `读账户失败：${scrub(message(error))}` };
       }
     }
 
+    if (deps.stopped?.()) return;
     const postBinding = bindingProblem(position, deps.keys.read().keys);
     if (postBinding) {
       stuck(position, postBinding);
@@ -1382,8 +1436,9 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     }
 
     if (outcome.kind === 'unknown') {
-      if (age >= SCALP_UNKNOWN_STUCK_MS) {
-        stuck(position, `Entropy 订单状态长期未确认（${outcome.reason}）`);
+      pending.resolveAttempts = (pending.resolveAttempts ?? 0) + 1;
+      if (age >= SCALP_UNKNOWN_STUCK_MS && pending.resolveAttempts >= SCALP_UNKNOWN_MIN_CHECKS) {
+        stuck(position, `Entropy 订单状态长期未确认（已有效核对 ${pending.resolveAttempts} 次：${outcome.reason}）`);
         return;
       }
       position.retryAt = now() + SCALP_RETRY_MS;
@@ -1551,7 +1606,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     if (curBest === null) {
       position.bestLeadMid = mid;
       position.bestLeadAt = at;
-      dirtyKeys.active = true;
+      deferredActiveDirty = true;
       return false;
     }
     const dir = position.side === 'buy' ? 1 : -1;
@@ -1560,7 +1615,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     if (improved) {
       position.bestLeadMid = peak;
       position.bestLeadAt = at;
-      dirtyKeys.active = true;
+      deferredActiveDirty = true;
     }
     const trailBps = position.plan.trailBps ?? DEFAULT_SCALP_TRAIL_BPS;
     const pullbackBps = dir * ((peak - mid) / peak) * 10_000;
@@ -1589,19 +1644,38 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         }
       }
     }
-    if (!checks.size) {
-      mismatches.reset();
-      blindSince = null;
+    const keys = deps.keys.read().keys;
+    if (!keys.entropy_scalp) {
+      if (!checks.size) {
+        mismatches.reset();
+        blindSince = null;
+      }
       return;
     }
-    const keys = deps.keys.read().keys;
-    if (!keys.entropy_scalp) return;
     const read = deps.account();
     if (!read || !freshAccountAt(read.at, time, SCALP_ACCOUNT_FRESH_MS)) {
+      if (!checks.size) {
+        mismatches.reset();
+        blindSince = null;
+        return;
+      }
       blindSince ??= time;
       if (positions.length && time - blindSince >= SCALP_ACCOUNT_BLIND_ALERT_MS) {
         alert(`scalp-blind:${Math.floor(blindSince / 60_000)}`, '【Entropy 剥头皮】剥头皮专用账户超过 10 分钟读不到，有实盘持仓无法对账');
       }
+      return;
+    }
+    // 对专用 entropy_scalp 账户同时扫描已禁用/未配置合约上的外部或残余非零持仓，防止野仓失察。
+    for (const item of read.snapshot.positions) {
+      if (!(Math.abs(item.size) > 1e-6)) continue;
+      const coin = normalizeHlCoin(item.symbol);
+      if (!checks.has(coin)) {
+        checks.set(coin, { coin: item.symbol, step: 1e-6 });
+      }
+    }
+    if (!checks.size) {
+      mismatches.reset();
+      blindSince = null;
       return;
     }
     if (read.at < lastOperationAt + SCALP_RECONCILE_SETTLE_MS) return;
@@ -1629,7 +1703,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     }
     busy = true;
     try {
-      if (hasDirty()) persistState({});
+      if (hasDirty() || deferredActiveDirty) persistState({});
       for (const position of [...active.values()]) {
         if (deps.stopped?.()) return;
         try {
@@ -1731,11 +1805,10 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         && !isLegacyPosition(position)
         && position.state === 'open'
         && position.pending === null
-        && position.plan.exit === 'trail'
       ) {
         if (at - position.openedAt >= position.plan.maxHoldSec * 1000) {
           reschedule = true;
-        } else if (at >= position.retryAt && updateAndCheckTrail(position, at)) {
+        } else if (position.plan.exit === 'trail' && at >= position.retryAt && updateAndCheckTrail(position, at)) {
           reschedule = true;
         }
       }
@@ -1830,10 +1903,12 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       }
       const expectedPrice = signal.side === 'buy' ? signal.entTop.ask : signal.entTop.bid;
       const qty = floorTo(cfg.notionalUsd / expectedPrice, entLeg.market.sizeDecimals ?? 0);
-      if (!(qty >= step)) {
-        skip(candidate.pairKey, '折算数量低于最小下单步长');
+      const sizeProb = minOrderProblem(entLeg.market, qty, expectedPrice);
+      if (sizeProb) {
+        skip(candidate.pairKey, sizeProb);
         return;
       }
+      const signedNotional = qty * expectedPrice;
       const [limit] = limitPrice(entLeg, signal.side, expectedPrice, cfg.limitBps);
       const keys = deps.keys.read().keys;
       const accountHash = accountHashOf('entropy_scalp', keys);
@@ -1907,7 +1982,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
           () => {
             const latestCfg = config.pairs[candidate.pairKey];
             if (!latestCfg) return '该配对已从剥头皮配置中移除';
-            return openGate(candidate, latestCfg, fresh)?.reason ?? gapGuardProblem();
+            return openGate(candidate, latestCfg, fresh, signedNotional)?.reason ?? gapGuardProblem();
           },
         );
       } catch (error) {
@@ -1940,7 +2015,8 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       const expectedPrice = signal.side === 'buy' ? signal.entTop.ask : signal.entTop.bid;
       const nextQty = floorTo(cfg.notionalUsd / expectedPrice, entLeg.market.sizeDecimals ?? 0);
       const totalQty = floorTo(priorRem + nextQty, entLeg.market.sizeDecimals ?? 0);
-      if (nextQty < step || totalQty < priorRem) {
+      const nextSizeProb = minOrderProblem(entLeg.market, nextQty, expectedPrice);
+      if (nextSizeProb || totalQty < priorRem) {
         position.state = 'closing';
         position.closeReason = 'reverse';
         position.closeSignalAt = signalAt;
@@ -1948,6 +2024,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         await sendCloseOrder(position, entLeg);
         return;
       }
+      const signedFlipNotional = nextQty * expectedPrice;
       const [limit] = limitPrice(entLeg, signal.side, expectedPrice, cfg.limitBps);
       const nextPlan: ScalpLivePosition['plan'] = {
         notionalUsd: cfg.notionalUsd,
@@ -1996,7 +2073,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
           () => {
             const latestCfg = config.pairs[candidate.pairKey];
             if (!latestCfg) return '该配对已从剥头皮配置中移除';
-            return openGate(candidate, latestCfg, position)?.reason ?? gapGuardProblem();
+            return openGate(candidate, latestCfg, position, signedFlipNotional)?.reason ?? gapGuardProblem();
           },
         );
       } catch (error) {
@@ -2071,6 +2148,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const time = now();
     const prevState = position.state, prevReason = position.closeReason, prevSignal = position.closeSignalAt, prevRetry = position.retryAt;
     const wasActiveDirty = dirtyKeys.active;
+    const wasDeferredDirty = deferredActiveDirty;
     position.state = 'closing';
     position.closeReason = 'manual';
     position.closeSignalAt = time;
@@ -2081,6 +2159,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       position.closeSignalAt = prevSignal;
       position.retryAt = prevRetry;
       dirtyKeys.active = wasActiveDirty;
+      deferredActiveDirty = wasDeferredDirty;
     };
     try {
       if (!persistState({ active: true }, time, command, position.id)) {
@@ -2108,6 +2187,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const prevHistory = history;
     const prevLastOp = lastOperationAt;
     const prevDirty = { ...dirtyKeys };
+    const prevDeferredDirty = deferredActiveDirty;
     const rollbackDismiss = () => {
       active.set(position.id, position);
       runtime = prevRuntime;
@@ -2115,6 +2195,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       history = prevHistory;
       lastOperationAt = prevLastOp;
       Object.assign(dirtyKeys, prevDirty);
+      deferredActiveDirty = prevDeferredDirty;
     };
     try {
       const committed = recordClosed(position, 'dismissed', time, undefined, { abortOnSaveFail: true, command });

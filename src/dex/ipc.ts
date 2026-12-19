@@ -2,7 +2,7 @@
 import { request, type IncomingMessage } from 'node:http';
 import { anySignal } from '../any-signal.mjs';
 import { normalizeTraceId, type LogLevel, type ProcessLogEntry } from '../core/log-ring.ts';
-import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_OUTPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DEX_TRADE_IPC, DexError,
+import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_OUTPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DEX_RECONCILE_TIMEOUT_MS, DEX_TRADE_IPC, DexError,
   type DexAccountsState, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush } from './protocol.ts';
 import { DEX_KEYS_VERSION, parseDexAccounts } from './keys.ts';
 import { isOrderBenchRequestId, orderBenchStartRequestId, orderBenchStartUnconfirmed } from './order-bench-receipt.ts';
@@ -11,12 +11,14 @@ import { DEX_COMMANDS, dexCommandOperation, isDexCommandId, isDexTradeStatus } f
 export { DEX_PROTOCOL } from './protocol.ts';
 export type { DexAccountsState, DexPageAnswer, DexPageRequest, DexStatus, DexTokenPush } from './protocol.ts';
 
-const DEX_AGENT_CHECK_PATHS = new Set(['scalp/config', 'live/settings', 'live/keys', 'pair-mode', 'arb/config', 'order-bench/reconcile']);
+const DEX_AGENT_CHECK_PATHS = new Set(['scalp/config', 'live/settings', 'live/keys', 'pair-mode', 'arb/config']);
 export function pageTimeoutMs(input: Pick<DexPageRequest, 'method' | 'path'>): number {
   if (input.method !== 'POST') return DEX_READ_TIMEOUT_MS;
   if (input.path === 'backtest' || input.path === 'arb/backtest') return DEX_BACKTEST_TIMEOUT_MS;
   const operation = dexCommandOperation(input.path);
-  return DEX_AGENT_CHECK_PATHS.has(operation ? DEX_COMMANDS[operation].path : input.path) ? DEX_AGENT_CHECK_TIMEOUT_MS : DEX_READ_TIMEOUT_MS;
+  const target = operation ? DEX_COMMANDS[operation].path : input.path;
+  if (target === 'order-bench/reconcile') return DEX_RECONCILE_TIMEOUT_MS;
+  return DEX_AGENT_CHECK_PATHS.has(target) ? DEX_AGENT_CHECK_TIMEOUT_MS : DEX_READ_TIMEOUT_MS;
 }
 
 /** POST 已经发到 DEX、应答丢了或超时：结果未知，调用方断开浏览器连接，不重试（L204）。 */
@@ -69,8 +71,8 @@ function parse(bytes: Buffer): unknown {
   try { return JSON.parse(bytes.toString('utf8')); } catch { throw new DexError('DEX 价差服务应答格式无效'); }
 }
 
-export async function dexStatus(socketPath: string, timeoutMs = 2500): Promise<DexStatus> {
-  const { res, body } = await exchange(socketPath, DEX_PATH + 'status', null, AbortSignal.timeout(timeoutMs), { sent: false });
+export async function dexStatus(socketPath: string, timeoutMs = 2500, signal?: AbortSignal): Promise<DexStatus> {
+  const { res, body } = await exchange(socketPath, DEX_PATH + 'status', null, anySignal(signal ? [signal] : [], timeoutMs), { sent: false });
   const value = parse(body) as DexStatus;
   if (res.statusCode !== 200 || !value || typeof value.instance !== 'string' || typeof value.build !== 'string') throw new DexError('DEX 价差服务状态应答无效');
   return value;
@@ -153,7 +155,12 @@ export function createDexClient(socketPath: string): DexClient {
     async page(input, signal) {
       if (!compatible) return unavailableBeforeSending(input, 'DEX 价差服务版本与执行服务不匹配');
       const body = Buffer.from(JSON.stringify(input));
-      if (body.length > DEX_INPUT_LIMIT) return { status: 413, body: { code: 'body_too_large', message: '请求体过大' } };
+      if (body.length > DEX_INPUT_LIMIT) {
+        const commandId = numberedCommandId(input);
+        const legacyId = commandId ? undefined : orderBenchStartRequestId(input);
+        const notSentRequestId = commandId ?? (isOrderBenchRequestId(legacyId) ? legacyId.toLowerCase() : undefined);
+        return { status: 413, body: { code: 'body_too_large', message: '请求体过大', ...(notSentRequestId ? { notSentRequestId } : {}) } };
+      }
       const timeout = pageTimeoutMs(input);
       const state = { sent: false };
       try {
@@ -197,7 +204,7 @@ export function createDexClient(socketPath: string): DexClient {
       if (res.statusCode !== 200 || (typeof value?.token !== 'string' && value?.token !== null) || typeof instance !== 'string') throw new DexError('DEX 价差服务没有确认 token');
       return { instance, token: value.token };
     },
-    status: () => dexStatus(socketPath),
+    status: () => dexStatus(socketPath, 2500, stopped.signal),
     async accounts(signal) {
       if (!compatible) throw new DexError('DEX 价差服务版本与执行服务不匹配');
       const { res, body } = await exchange(socketPath, DEX_PATH + 'accounts', null, anySignal(signal ? [stopped.signal, signal] : [stopped.signal], DEX_READ_TIMEOUT_MS), { sent: false });

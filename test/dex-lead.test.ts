@@ -3,9 +3,11 @@
 // 独立数据库 lead.sqlite 事务/清理/损坏降级、真实只读 Worker 离线分析、与 DEX 服务路由/引擎生命周期集成。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { createLeadTesterWorkerProxy, type LeadWorkerLike } from '../src/varlighter/lead-runtime-worker.ts';
 import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
 import {
@@ -1440,3 +1442,220 @@ test('VarLighterLead 存储摘要 1s 刷盘不击穿 30s TTL（轻量增量 + 30
     tester?.close();
   }
 }));
+
+test('R3 P1-23/P2-22：BaseLeadStream.send 抛错平滑重连、平价 60s 不断联、Bybit 删侧清缓存、Lighter 倒挂/错码重订、flushNow 失败保留缓冲', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  try {
+    let mono = 10_000;
+    const sockets: MockSocket[] = [];
+    const connect = (url: string) => { const s = new MockSocket(url); sockets.push(s); return s; };
+
+    // 1) P1-23：send() 在半关闭瞬间同步抛错不得抛出 uncaughtException，而是平滑 drop + 计划重连
+    const statuses: [boolean, string | null, number][] = [];
+    const flaky = new BinanceBookTickerStream({
+      symbol: 'BTCUSDT', connect, monoNow: () => mono,
+      callbacks: { onStatus: (c, e, r) => statuses.push([c, e, r]), onTick: () => {} },
+    });
+    flaky.start();
+    const s0 = sockets[0]!;
+    s0.send = () => { throw new Error('EPIPE half-closed'); };
+    assert.doesNotThrow(() => s0.open(), 'onConnected 内 send() 同步抛错必须被兜住');
+    assert.ok(statuses.some(x => x[0] === false && x[1]?.includes('发送失败') && x[2] === 1));
+    t.mock.timers.tick(1_000);
+    assert.equal(sockets.length, 2, 'send 失败后应按退避自动重连');
+    flaky.close();
+
+    // 2) P2-22：平价（同 bid/ask 仅量变）推送超 60s 持续触发 onHeartbeat 保活，不断链也不误判 no_data
+    let hbCount = 0;
+    let tickCount = 0;
+    const flat = new BinanceBookTickerStream({
+      symbol: 'ETHUSDT', connect, monoNow: () => mono,
+      callbacks: { onStatus: () => {}, onTick: () => { tickCount++; }, onHeartbeat: () => { hbCount++; } },
+    });
+    flat.start();
+    const sFlat = sockets.at(-1)!;
+    sFlat.open();
+    sFlat.push({ e: 'bookTicker', s: 'ETHUSDT', b: '3000', B: '1', a: '3001', A: '1' });
+    mono += 20_000;
+    sFlat.push({ e: 'bookTicker', s: 'ETHUSDT', b: '3000', B: '5', a: '3001', A: '2' });
+    mono += 25_000;
+    sFlat.push({ e: 'bookTicker', s: 'ETHUSDT', b: '3000', B: '9', a: '3001', A: '4' });
+    assert.equal(tickCount, 1);
+    assert.equal(hbCount, 2, '同价量变推送须节流触发 onHeartbeat 保持 LeadTracker 鲜度');
+    // Binance { code, msg } 错误帧上报状态
+    const binErrs: (string | null)[] = [];
+    const errStream = new BinanceBookTickerStream({
+      symbol: 'SOLUSDT', connect, monoNow: () => mono,
+      callbacks: { onStatus: (_c, e) => binErrs.push(e), onTick: () => {} },
+    });
+    errStream.start();
+    const sErr = sockets.at(-1)!;
+    sErr.open();
+    sErr.push({ code: -1121, msg: 'Invalid symbol.' });
+    assert.ok(binErrs.some(e => e?.includes('Invalid symbol')));
+    flat.close();
+    errStream.close();
+
+    // 3) Bybit 单边删空清除 lastBid/lastAsk 缓存，恢复同价时正常触发 onTick
+    const bybitTicks: [number, number][] = [];
+    const bybit = new BybitOrderBookTopStream({
+      symbol: 'NVDAUSDT', connect, monoNow: () => mono,
+      callbacks: { onStatus: () => {}, onTick: (b, a) => bybitTicks.push([b, a]) },
+    });
+    bybit.start();
+    const sBy = sockets.at(-1)!;
+    sBy.open();
+    sBy.push({ topic: 'orderbook.1.NVDAUSDT', type: 'snapshot', ts: 1000, data: { b: [['100', '1']], a: [['101', '1']], u: 1 } });
+    sBy.push({ topic: 'orderbook.1.NVDAUSDT', type: 'delta', ts: 1010, data: { b: [['100', '0']], a: [], u: 2 } });
+    sBy.push({ topic: 'orderbook.1.NVDAUSDT', type: 'delta', ts: 1020, data: { b: [['100', '2']], a: [], u: 3 } });
+    assert.deepEqual(bybitTicks, [[100, 101], [100, 101]], 'Bybit 删侧恢复同价不得被旧缓存静默吞掉');
+    bybit.close();
+
+    // 4) LighterOrderBookTopStream：增量非零 code、缺 begin_nonce 与盘口倒挂均触发重订
+    const lt = new LighterOrderBookTopStream({
+      venue: 'lighter', marketId: 12, connect, monoNow: () => mono,
+      callbacks: { onStatus: () => {}, onTick: () => {} },
+    });
+    lt.start();
+    const sLt = sockets.at(-1)!;
+    sLt.open();
+    sLt.push({ type: 'subscribed/order_book', channel: 'order_book:12', order_book: { code: 0, nonce: 1, bids: [{ price: '100', size: '1' }], asks: [{ price: '101', size: '1' }] } });
+    mono += 6_000;
+    sLt.push({ type: 'update/order_book', channel: 'order_book:12', order_book: { begin_nonce: 1, nonce: 2, bids: [{ price: '102', size: '1' }], asks: [] } }); // 倒挂
+    assert.ok(sLt.sent.some(m => m.includes('unsubscribe')), 'Lighter 增量盘口倒挂必须触发重订');
+    lt.close();
+
+    // 5) P2-22：flushNow() 在 SQLITE_BUSY/写库失败时不清空待写缓冲，恢复后补落全部事件与网格
+    withTempDir('tp-lead-flush-retain-', dir => {
+      const dbFile = path.join(dir, LEAD_DB_FILE);
+      let wall = 1_700_600_000_000;
+      let m = 5_000;
+      const runSockets: MockSocket[] = [];
+      const tester = createLeadTester({
+        leadStoreFile: dbFile,
+        fetchImpl: (async () => new Response('[]')) as typeof fetch,
+        connect: url => { const s = new MockSocket(url); runSockets.push(s); return s; },
+        now: () => wall,
+        monoNow: () => m,
+        log: () => {},
+        dexMarkets: () => ({ lighter: [spec('lighter', 'NVDA', 110)], rh: [], entropy: [] }),
+      });
+      try {
+        tester.addWatcher({ symbol: 'NVDA', leads: { binance_perp: 'NVDAUSDT' }, targets: { lighter: 'NVDA' }, thresholdBps: 5, followRatio: 0.5, maxWaitMs: 3_000 });
+        for (const s of runSockets) s.open();
+        runSockets[0]!.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '180.00', a: '180.02' });
+        runSockets[1]!.push({ type: 'subscribed/order_book', channel: 'order_book:110', order_book: { code: 0, nonce: 1, bids: [{ price: '180.00', size: '5' }], asks: [{ price: '180.02', size: '5' }] } });
+        m += 200; wall += 200;
+        runSockets[0]!.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '180.30', a: '180.32' });
+        m += 50; wall += 50;
+        runSockets[1]!.push({ type: 'update/order_book', channel: 'order_book:110', order_book: { begin_nonce: 1, nonce: 2, bids: [{ price: '180.30', size: '5' }], asks: [{ price: '180.32', size: '5' }] } });
+        // 推进超过 maxWaitMs (3000ms) 使事件完成采样并进入待落盘缓冲
+        m += 3_500; wall += 3_500;
+
+        // 注入临时写库失败触发器 -> flushNow() 失败但不得丢失待写事件
+        const faultDb = new DatabaseSync(dbFile);
+        try {
+          faultDb.exec(`CREATE TRIGGER tmp_fail_ev BEFORE INSERT ON lead_events BEGIN SELECT RAISE(ABORT, 'busy_sim'); END;`);
+          tester.tickMaintenance();
+          assert.ok(tester.view({ compact: true }).storage.error?.includes('busy_sim'));
+          assert.equal(tester.view({ compact: true }).storage.totalEvents, 0);
+        } finally {
+          faultDb.exec('DROP TRIGGER IF EXISTS tmp_fail_ev;');
+          faultDb.close();
+        }
+        // 故障恢复后的下一次 flushNow() 须把刚才保留在内存缓冲里的事件成功补落盘
+        m += 1_000; wall += 1_000;
+        tester.tickMaintenance();
+        const checkDb = new DatabaseSync(dbFile, { readOnly: true });
+        try {
+          const evCount = (checkDb.prepare('SELECT count(*) AS n FROM lead_events').get() as { n: number }).n;
+          assert.ok(evCount >= 1, '写库故障恢复后保留的缓冲事件必须成功补落库');
+        } finally {
+          checkDb.close();
+        }
+      } finally {
+        tester.close();
+      }
+    });
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test('R3 P1-29：lead-runtime-worker 异常退出自动指数退避重启，RPC 卡死按时限超时回收并恢复可用', async () => {
+  interface FakeWorker extends LeadWorkerLike {
+    terminated: boolean;
+    messages: unknown[];
+    hangRpc: boolean;
+    crash(code: number): void;
+  }
+  const spawned: FakeWorker[] = [];
+  const logs: string[] = [];
+  let watchersActive = true;
+  const makeWorker = (): FakeWorker => {
+    const ee = new EventEmitter();
+    const w: FakeWorker = {
+      terminated: false,
+      messages: [],
+      hangRpc: false,
+      on: ee.on.bind(ee),
+      once: ee.once.bind(ee),
+      crash(code: number) { ee.emit('exit', code); },
+      postMessage(msg: unknown) {
+        w.messages.push(msg);
+        const m = msg as { type?: string; id?: number; method?: string };
+        if (m.type === 'rpc' && m.method === 'close') {
+          queueMicrotask(() => ee.emit('exit', 0));
+          return;
+        }
+        if (m.type === 'rpc' && !w.hangRpc) {
+          queueMicrotask(() => ee.emit('message', { type: 'rpc', id: m.id, ok: true, result: { ok: true, workerIndex: spawned.indexOf(w) } }));
+        }
+      },
+      async terminate() {
+        w.terminated = true;
+        queueMicrotask(() => ee.emit('exit', 1));
+        return 1;
+      },
+    };
+    spawned.push(w);
+    return w;
+  };
+
+  const proxy = createLeadTesterWorkerProxy({
+    leadStoreFile: ':memory:',
+    log: line => logs.push(line),
+    dexMarkets: () => ({ lighter: [], rh: [], entropy: [] }),
+    rpcTimeoutMs: 40,
+    restartBaseMs: 25,
+    restartMaxMs: 200,
+    hasWatchers: () => watchersActive,
+    createWorker: () => makeWorker(),
+  });
+  try {
+    // 1) 启动期存在已启用 watcher -> 自动拉起第 1 个 Worker
+    assert.equal(spawned.length, 1);
+
+    // 2) 第 1 个 Worker 异常崩溃 -> 在途 RPC 失败且指数退避自动拉起第 2 个 Worker
+    spawned[0]!.hangRpc = true;
+    const inflight = proxy.view();
+    spawned[0]!.crash(137);
+    await assert.rejects(inflight, err => err instanceof LeadError && err.code === 'lead_worker_exited');
+    for (let i = 0; i < 40 && spawned.length < 2; i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(spawned.length, 2, '崩溃后有启用 watcher 必须自动重拉起');
+
+    // 3) 第 2 个 Worker RPC 卡死 -> 40ms 后超时拒单（504 lead_worker_timeout）并终止回收
+    spawned[1]!.hangRpc = true;
+    await assert.rejects(proxy.view(), err => err instanceof LeadError && err.status === 504 && err.code === 'lead_worker_timeout');
+    assert.equal(spawned[1]!.terminated, true, '卡死 Worker 必须被强制 terminate');
+
+    // 4) 后续 RPC 立即走新恢复的健康 Worker 并正常返回
+    const recovered = await proxy.view() as unknown as { ok: boolean; workerIndex: number };
+    assert.equal(recovered.ok, true);
+    assert.ok(recovered.workerIndex >= 2);
+  } finally {
+    watchersActive = false;
+    proxy.close();
+    await proxy.idle();
+  }
+});

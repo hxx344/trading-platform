@@ -87,8 +87,11 @@ export function dexReductionInput(operation: DexOperation, input: Record<string,
   switch (operation) {
     case 'live-settings':
     case 'scalp-config':
-    case 'maker-config':
       return input.on === false ? { on: false } : undefined;
+    case 'maker-config':
+      return input.on === false && typeof input.sessionId === 'string' && typeof input.mode === 'string'
+        ? { on: false, sessionId: input.sessionId, mode: input.mode }
+        : undefined;
     case 'maker-stop':
       return typeof input.sessionId === 'string' && typeof input.mode === 'string'
         ? { sessionId: input.sessionId, mode: input.mode }

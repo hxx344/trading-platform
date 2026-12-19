@@ -728,9 +728,19 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       const request = slot.subscriptions.get(sym);
       if (!request) return;
       const bid = positive(data.b), ask = positive(data.a);
-      if (bid === null || ask === null || ask < bid) return;
       if (!replayed) noteMessage(slot, mono, at);
       if (request.confirmByMono !== null && request.controlRequired) return;
+      const updateId = positiveInt(data.u);
+      const prevId = lastUpdateId.get(sym);
+      if (bid === null || ask === null || ask < bid) {
+        // 空侧或倒挂 bookTicker 必须立即撤销最新盘口并关闭连接段（L100），避免沿用旧价。
+        if (updateId !== null && prevId !== undefined && updateId <= prevId) return;
+        if (updateId !== null) lastUpdateId.set(sym, updateId);
+        if (gapRecovery?.candidate === slot) gapRecovery.books.delete(sym);
+        latestTops.delete(sym);
+        closeOpenSegments(at, [sym], true);
+        return;
+      }
       const tMatch = positive(data.T);
       const tEvent = positive(data.E);
       const exchangeAt = tMatch ?? tEvent;
@@ -740,8 +750,6 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
         if (gap.sourceFloor === undefined && clockEvidence && clockEvidence.id > gap.afterProbe) gap.sourceFloor = clockEvidence.serverTime;
         if (gap.sourceFloor === undefined || tMatch === null || tMatch <= gap.sourceFloor) return;
       }
-      const updateId = positiveInt(data.u);
-      const prevId = lastUpdateId.get(sym);
       const recovery = gapRecovery;
       if (recovery?.candidate === slot) {
         if (request.confirmByMono !== null) confirmSubscriptions(slot, [request]);
@@ -1029,7 +1037,8 @@ export function createBinanceScalpFeed(options: BinanceScalpFeedOptions) {
       }
     }
     recoverBlockedQuote(tNow, mono);
-    const needsGapClock = slots.some(slot => [...slot.quoteGaps.values()].some(gap => gap.afterProbe >= clockProbeId));
+    const evidenceId = clockEvidence?.id ?? 0;
+    const needsGapClock = slots.some(slot => [...slot.quoteGaps.values()].some(gap => gap.sourceFloor === undefined && evidenceId <= gap.afterProbe));
     if (connectedCount() > 0 && (needsGapClock || mono - lastClockProbeMono >= SCALP_LEAD_CLOCK_PROBE_MS)) void probeClock();
     syncSockets();
   }

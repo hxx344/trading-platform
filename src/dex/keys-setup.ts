@@ -60,16 +60,27 @@ export function readKeysFile(file: string): DexAccounts | null {
   } finally { closeSync(fd); }
 }
 
+function fsyncParentDir(file: string): void {
+  try {
+    const dir = openSync(dirname(file), 'r');
+    try { fsyncSync(dir); } finally { closeSync(dir); }
+  } catch { /* 目录不支持同步（Windows）时略过 */ }
+}
+
 /** 同目录临时文件写完落盘后改名；没有任何场所时删除文件。 */
 export function writeKeysFile(file: string, accounts: DexAccounts): void {
-  if (!configuredVenues(accounts).length) { rmSync(file, { force: true }); return; }
+  if (!configuredVenues(accounts).length) {
+    rmSync(file, { force: true });
+    fsyncParentDir(file);
+    return;
+  }
   const temp = join(dirname(file), `.keys.${randomBytes(8).toString('hex')}.tmp`);
   const fd = openSync(temp, 'wx', 0o600);
   try {
     try { writeSync(fd, encodeDexKeys(accounts)); fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(temp, file);
   } catch (error) { rmSync(temp, { force: true }); throw error; }
-  try { const dir = openSync(dirname(file), 'r'); try { fsyncSync(dir); } finally { closeSync(dir); } } catch { /* 目录不支持同步（Windows）时略过 */ }
+  fsyncParentDir(file);
 }
 
 async function main(): Promise<void> {
@@ -79,6 +90,7 @@ async function main(): Promise<void> {
     // 不解析内容：文件坏了也要能去掉。
     const had = existsSync(values.file);
     rmSync(values.file, { force: true });
+    fsyncParentDir(values.file);
     process.stdout.write(had ? 'DEX 价差实盘账户已去掉\n' : 'DEX 价差实盘账户本来就没有配置\n');
     return;
   }

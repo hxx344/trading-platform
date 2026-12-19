@@ -49,6 +49,7 @@ export interface LeadAnalyzeJob {
 }
 
 const MAX_GRID_READ_ROWS = 400_000;
+const MAX_EVENT_READ_ROWS = 200_000;
 // 配合 LeadTracker 最后锚点（30s）使单个静默窗口最大向前延续 30s，总外推严格不超过 LEAD_BASE_STALE_MS (60s)。
 const MAX_STALE_SLOTS = Math.round((LEAD_BASE_STALE_MS - LEAD_GRID_ANCHOR_MS) / LEAD_GRID_STEP_MS);
 
@@ -201,13 +202,32 @@ function reconstructDenseGrids(
   return { originWall, totalSlots, bySource };
 }
 
-/** 供测试直调与 Worker 线程执行的纯 SQLite 离线分析函数。 */
-export function analyzeLeadDatabase(db: DatabaseSync, job: LeadAnalyzeJob): LeadAnalyzeView {
-  const startedClock = Date.now();
-  const { symbol, from, to } = job;
-  const bucketMs = pickBucketMs(to - from);
+type RawLeadEventRow = {
+  id: number;
+  runId: number;
+  leadSource: number;
+  at: number;
+  direction: number;
+  baseMid: number;
+  triggerMid: number;
+  moveBps: number;
+  venuesJson: string;
+};
 
-  // 1. 整体可用时间范围与配置中各源原始代码映射
+interface LeadAnalyzeSnapshot {
+  dataRange: { firstAt: number | null; lastAt: number | null };
+  watcherConfig: LeadWatcherConfig | null;
+  eventRows: RawLeadEventRow[];
+  xcorrFrom: number;
+  xcorrTo: number;
+  xcorrTruncated: boolean;
+  gridRows: GridRow[];
+  gridTruncated: boolean;
+  runEndMap: Map<number, number | null>;
+}
+
+function readLeadAnalyzeSnapshot(db: DatabaseSync, job: LeadAnalyzeJob): LeadAnalyzeSnapshot {
+  const { symbol, from, to } = job;
   const evRange = db.prepare('SELECT MIN(at) AS minAt, MAX(at) AS maxAt FROM lead_events WHERE symbol = ?').get(symbol) as { minAt: number | null; maxAt: number | null };
   const grRange = db.prepare('SELECT MIN(at) AS minAt, MAX(at) AS maxAt FROM lead_grid WHERE symbol = ?').get(symbol) as { minAt: number | null; maxAt: number | null };
   const minCandidates = [evRange?.minAt, grRange?.minAt].filter((v): v is number => typeof v === 'number');
@@ -227,29 +247,64 @@ export function analyzeLeadDatabase(db: DatabaseSync, job: LeadAnalyzeJob): Lead
     try { watcherConfig = readLeadWatcherConfig(JSON.parse(latestRunRow.configJson)); } catch { /* 忽略 */ }
   }
 
+  // 有界查询全窗口事件（保留最新 MAX_EVENT_READ_ROWS 条，再恢复时间升序），避免 7 天极端高频行情撑爆 Worker 内存。
+  const rawEventDesc = db.prepare(`
+    SELECT id, run_id AS runId, lead_source AS leadSource, at, direction, base_mid AS baseMid, trigger_mid AS triggerMid, move_bps AS moveBps, venues_json AS venuesJson
+    FROM lead_events
+    WHERE symbol = ? AND at >= ? AND at <= ?
+    ORDER BY at DESC
+    LIMIT ?
+  `).all(symbol, from, to, MAX_EVENT_READ_ROWS + 1) as RawLeadEventRow[];
+  const eventRows = (rawEventDesc.length > MAX_EVENT_READ_ROWS ? rawEventDesc.slice(0, MAX_EVENT_READ_ROWS) : rawEventDesc).reverse();
+
+  const xcorrTo = to;
+  const xcorrFrom = Math.max(from, to - LEAD_XCORR_MAX_WINDOW_MS);
+  const xcorrTruncated = xcorrFrom > from;
+
+  const rawGridDesc = queryRows(
+    db.prepare(`
+      SELECT at, source, run_id AS runId, grid_idx AS gridIdx, seg_id AS segId, mid
+      FROM lead_grid
+      WHERE symbol = ? AND at >= ? AND at <= ?
+      ORDER BY at DESC
+      LIMIT ?
+    `),
+    (row: SqliteRow): GridRow => ({
+      at: expectSqliteNumber(row, 'at'),
+      source: expectSqliteNumber(row, 'source'),
+      runId: expectSqliteNumber(row, 'runId'),
+      gridIdx: expectSqliteNumber(row, 'gridIdx'),
+      segId: expectSqliteNumber(row, 'segId'),
+      mid: expectSqliteNullableNumber(row, 'mid'),
+    }),
+    symbol, xcorrFrom - (LEAD_BASE_STALE_MS + 5_000), xcorrTo, MAX_GRID_READ_ROWS + 1,
+  );
+  const gridTruncated = rawGridDesc.length > MAX_GRID_READ_ROWS;
+  const gridRows = (gridTruncated ? rawGridDesc.slice(0, MAX_GRID_READ_ROWS) : rawGridDesc).reverse();
+
+  const runEndMap = new Map<number, number | null>();
+  if (gridRows.length) {
+    const stmtRun = db.prepare('SELECT id, ended_at AS endedAt FROM lead_runs WHERE symbol = ?');
+    for (const rr of stmtRun.all(symbol) as { id: number; endedAt: number | null }[]) {
+      runEndMap.set(rr.id, rr.endedAt);
+    }
+  }
+
+  return { dataRange, watcherConfig, eventRows, xcorrFrom, xcorrTo, xcorrTruncated, gridRows, gridTruncated, runEndMap };
+}
+
+function computeLeadAnalyze(snapshot: LeadAnalyzeSnapshot, job: LeadAnalyzeJob): LeadAnalyzeView {
+  const startedClock = Date.now();
+  const { symbol, from, to } = job;
+  const { dataRange, watcherConfig, eventRows, xcorrFrom, xcorrTo, xcorrTruncated, gridRows, gridTruncated, runEndMap } = snapshot;
+  const bucketMs = pickBucketMs(to - from);
+
   const labelSymbolOf = (source: LeadSource): string => {
     if (isRef(source)) return watcherConfig?.leads[source] ?? symbol;
     return watcherConfig?.targets[source] ?? symbol;
   };
 
-  // 2. 查询全窗口事件并按 leadSource 分组累计
-  const eventRows = db.prepare(`
-    SELECT id, run_id AS runId, lead_source AS leadSource, at, direction, base_mid AS baseMid, trigger_mid AS triggerMid, move_bps AS moveBps, venues_json AS venuesJson
-    FROM lead_events
-    WHERE symbol = ? AND at >= ? AND at <= ?
-    ORDER BY at ASC
-  `).all(symbol, from, to) as {
-    id: number;
-    runId: number;
-    leadSource: number;
-    at: number;
-    direction: number;
-    baseMid: number;
-    triggerMid: number;
-    moveBps: number;
-    venuesJson: string;
-  }[];
-
+  // 2. 按 leadSource 分组累计全窗口事件
   const seenLeads = new Set<LeadRefSource>(Object.keys(watcherConfig?.leads ?? {}) as LeadRefSource[]);
   const seenVenues = new Set<LeadVenue>(Object.keys(watcherConfig?.targets ?? {}) as LeadVenue[]);
   const eventCounts = new Map<LeadRefSource, number>();
@@ -305,47 +360,12 @@ export function analyzeLeadDatabase(db: DatabaseSync, job: LeadAnalyzeJob): Lead
     });
   }
 
-  // 3. 查询末端最多 6 小时稀疏网格，无损还原并算出全部 Lead × Venue 与 Lead-vs-BinancePerp 互相关
-  const xcorrTo = to;
-  const xcorrFrom = Math.max(from, to - LEAD_XCORR_MAX_WINDOW_MS);
-  const xcorrTruncated = xcorrFrom > from;
-
-  const rawGridDesc = queryRows(
-    db.prepare(`
-      SELECT at, source, run_id AS runId, grid_idx AS gridIdx, seg_id AS segId, mid
-      FROM lead_grid
-      WHERE symbol = ? AND at >= ? AND at <= ?
-      ORDER BY at DESC
-      LIMIT ?
-    `),
-    (row: SqliteRow): GridRow => ({
-      at: expectSqliteNumber(row, 'at'),
-      source: expectSqliteNumber(row, 'source'),
-      runId: expectSqliteNumber(row, 'runId'),
-      gridIdx: expectSqliteNumber(row, 'gridIdx'),
-      segId: expectSqliteNumber(row, 'segId'),
-      mid: expectSqliteNullableNumber(row, 'mid'),
-    }),
-    symbol, xcorrFrom - (LEAD_BASE_STALE_MS + 5_000), xcorrTo, MAX_GRID_READ_ROWS + 1,
-  );
-
-  const gridTruncated = rawGridDesc.length > MAX_GRID_READ_ROWS;
-  const gridRows = (gridTruncated ? rawGridDesc.slice(0, MAX_GRID_READ_ROWS) : rawGridDesc).reverse();
-
-  const runIds = new Set<number>();
+  // 3. 无损还原稀疏网格并算出全部 Lead × Venue 与 Lead-vs-BinancePerp 互相关
   for (const r of gridRows) {
-    runIds.add(r.runId);
     const src = LEAD_CODE_TO_SOURCE[r.source];
     if (src) {
       if (isRef(src)) seenLeads.add(src);
       else seenVenues.add(src);
-    }
-  }
-  const runEndMap = new Map<number, number | null>();
-  if (runIds.size) {
-    const stmtRun = db.prepare('SELECT id, ended_at AS endedAt FROM lead_runs WHERE symbol = ?');
-    for (const rr of stmtRun.all(symbol) as { id: number; endedAt: number | null }[]) {
-      runEndMap.set(rr.id, rr.endedAt);
     }
   }
 
@@ -572,17 +592,22 @@ export function analyzeLeadDatabase(db: DatabaseSync, job: LeadAnalyzeJob): Lead
   };
 }
 
+/** 供测试直调与 `:memory:` 路径执行的离线分析函数。 */
+export function analyzeLeadDatabase(db: DatabaseSync, job: LeadAnalyzeJob): LeadAnalyzeView {
+  return computeLeadAnalyze(readLeadAnalyzeSnapshot(db, job), job);
+}
+
 const isAnalyzeJob = (data: unknown): data is LeadAnalyzeJob =>
   Boolean(data && typeof data === 'object' && typeof (data as LeadAnalyzeJob).file === 'string' && typeof (data as LeadAnalyzeJob).symbol === 'string' && !('leadStoreFile' in (data as object)));
 
 if (!isMainThread && parentPort && isAnalyzeJob(workerData)) {
   const job = workerData as LeadAnalyzeJob;
+  let snapshot: LeadAnalyzeSnapshot;
   const db = new DatabaseSync(job.file, { readOnly: true });
   try {
     db.exec('PRAGMA busy_timeout=2000; PRAGMA query_only=ON; BEGIN');
-    const result = analyzeLeadDatabase(db, job);
+    snapshot = readLeadAnalyzeSnapshot(db, job);
     db.exec('COMMIT');
-    parentPort.postMessage(result);
   } catch (error) {
     if (db.isTransaction) {
       try { db.exec('ROLLBACK'); } catch { /* 保留原始错误 */ }
@@ -591,4 +616,6 @@ if (!isMainThread && parentPort && isAnalyzeJob(workerData)) {
   } finally {
     db.close();
   }
+  // 离线网格还原与互相关计算在 SQLite 只读事务与连接完全关闭后执行，避免长读事务阻塞 WAL 检查点。
+  parentPort.postMessage(computeLeadAnalyze(snapshot, job));
 }

@@ -18,8 +18,17 @@ export const DEX_VARLIGHTER_MODULE = {
 
 /** The DEX process owns this module's token lease, signers, state and loop. */
 export function createVarLighterModule(host: ModuleHost, stateDir: string, options: VarLighterOptions, log: (line: string) => void, now: () => number) {
-  let token: DexTokenPush | null = null, receivedAt = 0;
-  const current = (): DexTokenPush | null => token && now() - receivedAt <= DEX_TOKEN_LEASE_MS ? token : null;
+  const leaseNow = options.monoNow ?? (now === Date.now ? () => performance.now() : now);
+  let token: DexTokenPush | null = null, receivedMonoAt = 0, receivedWallAt = 0;
+  const current = (): DexTokenPush | null => {
+    if (!token) return null;
+    const monoElapsed = leaseNow() - receivedMonoAt;
+    const wallElapsed = now() - receivedWallAt;
+    // 租约基于单调时钟严格校验 [0, DEX_TOKEN_LEASE_MS]；若墙钟回拨（wallElapsed < 0），
+    // 执行面重启后新序号可能小于旧 live.seq，立即 fail-closed 失效租约以放行新推送与吊销推送。
+    if (!(monoElapsed >= 0 && monoElapsed <= DEX_TOKEN_LEASE_MS) || !(wallElapsed >= 0)) return null;
+    return token;
+  };
   const tokenSource = () => {
     const live = current();
     if (live) return { token: live.token, problem: live.problem };
@@ -30,11 +39,11 @@ export function createVarLighterModule(host: ModuleHost, stateDir: string, optio
   const bindings = {
     page: request => routePage(views, request, log),
     trade: request => routeDexTrade(views, request, log),
-    // 空 token 立即生效。租约内只收更新序号，过期后允许执行服务用新的序列重连。
+    // 空 token 立即生效。租约内只收更新序号，过期或时钟回拨后允许执行服务用新的序列重连/吊销。
     token: push => {
       const live = current();
       if (live && push.seq <= live.seq) return false;
-      token = push; receivedAt = now();
+      token = push; receivedMonoAt = leaseNow(); receivedWallAt = now();
       return true;
     },
     tokenDigest: () => { const live = current(); return live ? tokenDigest(live) : null; },

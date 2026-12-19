@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { varLighterViews } from '../src/dex/host.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
-import { DEFAULT_SCALP_TRAIL_BPS, SCALP_HOURS_MAX, SCALP_SRC_AHEAD_MS, SCALP_SRC_ROWS_MIN, SCALP_STALE_MS, exchangeAxis, runScalp, scalpRequest, scalpTop, type ScalpLeg, type ScalpParams } from '../src/varlighter/scalp.ts';
+import { DEFAULT_SCALP_TRAIL_BPS, SCALP_HOURS_MAX, SCALP_SRC_AHEAD_MS, SCALP_SRC_ROWS_MIN, SCALP_STALE_MS, exchangeAxis, loadScalpLiveConfig, runScalp, scalpRequest, scalpTop, type ScalpLeg, type ScalpParams } from '../src/varlighter/scalp.ts';
 import { readLeg, scalpJob, type ScalpJob } from '../src/varlighter/scalp-worker.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { TICK_SEQ, openTickStore } from '../src/varlighter/tick-store.ts';
@@ -336,4 +336,31 @@ test('工作线程按交易所时间读库：带来源时间的行建时间轴�
   raw.exec('ALTER TABLE ticks DROP COLUMN src_ms'); raw.close();
   const legacy = scalpJob(job) as ScalpView;
   assert.deepEqual([legacy.clock, legacy.summary.sent, legacy.summary.filled], [{ used: 'local', srcRows: 0, lagMs: null }, 1, 1]);
+});
+
+test('R3 P2-23：loadScalpLiveConfig 限额损坏时强制关开关并标 limitsInvalid；runScalp 跳过仅量变同价行', () => {
+  // 1) 磁盘 limits 损坏且 raw.on=true -> 强制关开关，防止以默认值静默放宽限额实盘开仓
+  const corrupted = loadScalpLiveConfig({ on: true, limits: { maxNotionalUsd: 'corrupt', maxOpen: -5 } });
+  assert.equal(corrupted.limitsInvalid, true);
+  assert.equal(corrupted.forcedOff, true);
+  assert.equal(corrupted.config.on, false);
+
+  const validOn = loadScalpLiveConfig({ on: true, limits: { maxOpen: 2, maxNotionalUsd: 1000, dailyLossUsd: 50, maxConsecutiveErrors: 3, maxQuoteAgeSec: 5, requireGrowthMode: true } });
+  assert.equal(validOn.limitsInvalid, false);
+  assert.equal(validOn.forcedOff, false);
+  assert.equal(validOn.config.on, true);
+
+  // 2) 领先腿包含大量同价量变行（bid/ask 完全相同）：runScalp 不应在同一时刻区间重复产生多笔开仓/错失信号
+  const leadWithVolOnly: Row[] = [
+    [0, 100],
+    [10_000, 100.1],
+    [10_100, 100.1],
+    [10_200, 100.1],
+    [10_300, 100.1],
+    [40_000, 99.98],
+    [60_000, 99.98],
+  ];
+  const baseRes = run({ limitBps: 0.1 }, LEAD, ENT);
+  const volRes = run({ limitBps: 0.1 }, leadWithVolOnly, ENT);
+  assert.equal(volRes.summary.sent, baseRes.summary.sent, '同价量变行不应放大回测发单/未成交次数');
 });

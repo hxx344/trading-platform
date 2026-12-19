@@ -77,11 +77,31 @@ if (!isMainThread && parentPort && workerData && typeof (workerData as WorkerIni
   });
 }
 
+export const LEAD_WORKER_RPC_TIMEOUT_MS = 9_500;
+export const LEAD_WORKER_RESTART_BASE_MS = 1_000;
+export const LEAD_WORKER_RESTART_MAX_MS = 30_000;
+const LEAD_WORKER_STABLE_MS = 15_000;
+
+export interface LeadWorkerLike {
+  on(event: 'message', listener: (msg: WorkerMessage) => void): unknown;
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  on(event: 'exit', listener: (code: number) => void): unknown;
+  once(event: 'exit', listener: (code: number) => void): unknown;
+  postMessage(message: ParentMessage): void;
+  terminate(): Promise<number>;
+}
+
 export interface LeadTesterProxyOptions {
   leadStoreFile: string;
   log: (line: string) => void;
   dexMarkets: () => DexMarketsSnapshot;
   analyzeTimeoutMs?: number;
+  rpcTimeoutMs?: number;
+  restartBaseMs?: number;
+  restartMaxMs?: number;
+  restartStableMs?: number;
+  hasWatchers?: () => boolean;
+  createWorker?: (data: WorkerInitData) => LeadWorkerLike;
 }
 
 export function hasEnabledLeadWatcher(file: string): boolean {
@@ -102,42 +122,117 @@ export function hasEnabledLeadWatcher(file: string): boolean {
   }
 }
 
+interface PendingRpc {
+  resolve: (val: unknown) => void;
+  reject: (err: unknown) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface ActiveWorker {
+  worker: LeadWorkerLike;
+  spawnedAt: number;
+  inflight: Map<number, PendingRpc>;
+}
+
 export function createLeadTesterWorkerProxy(options: LeadTesterProxyOptions) {
-  const { leadStoreFile, log, dexMarkets, analyzeTimeoutMs } = options;
-  let worker: Worker | null = null;
+  const {
+    leadStoreFile,
+    log,
+    dexMarkets,
+    analyzeTimeoutMs,
+    rpcTimeoutMs,
+    restartBaseMs = LEAD_WORKER_RESTART_BASE_MS,
+    restartMaxMs = LEAD_WORKER_RESTART_MAX_MS,
+    restartStableMs = LEAD_WORKER_STABLE_MS,
+    hasWatchers = () => hasEnabledLeadWatcher(leadStoreFile),
+    createWorker,
+  } = options;
+  const effectiveRpcTimeoutMs = Math.max(10, rpcTimeoutMs ?? Math.max(LEAD_WORKER_RPC_TIMEOUT_MS, (analyzeTimeoutMs ?? 0) + 2_000));
+  let active: ActiveWorker | null = null;
   let closed = false;
   let rpcSeq = 0;
+  let restartAttempt = 0;
+  let restartTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastMarkets: DexMarketsSnapshot | null = null;
   let closingPromise: Promise<void> | null = null;
-  const inflight = new Map<number, { resolve: (val: unknown) => void; reject: (err: unknown) => void }>();
 
-  function rejectAll(error: Error): void {
-    for (const entry of inflight.values()) entry.reject(error);
-    inflight.clear();
+  function clearRestartTimer(): void {
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
   }
 
-  function spawn(): Worker {
-    if (worker) return worker;
+  function rejectAll(inst: ActiveWorker, error: Error): void {
+    if (!inst.inflight.size) return;
+    const entries = [...inst.inflight.values()];
+    inst.inflight.clear();
+    for (const entry of entries) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+  }
+
+  function scheduleRestart(reason: string): void {
+    if (closed || active || restartTimer) return;
+    if (!hasWatchers()) return;
+    const delay = Math.min(restartMaxMs, Math.max(1, restartBaseMs) * 2 ** Math.min(restartAttempt++, 5));
+    log(`varlighter: ${reason}，${delay}ms 后自动重启领先测速线程`);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      if (closed || active || !hasWatchers()) return;
+      try {
+        spawn();
+      } catch (error) {
+        scheduleRestart(`重启领先测速线程失败（${error instanceof Error ? error.message.slice(0, 120) : String(error)}）`);
+      }
+    }, delay);
+    restartTimer.unref?.();
+  }
+
+  function recycleHungWorker(inst: ActiveWorker, method: RpcMethod): void {
+    const err = new LeadError(504, 'lead_worker_timeout', `领先测速线程响应超时（${method}），已回收重启`);
+    if (active === inst) active = null;
+    rejectAll(inst, err);
+    if (!closed) {
+      log(`varlighter: 领先测速工作线程 RPC（${method}）超过 ${effectiveRpcTimeoutMs}ms 未响应，强制终止回收`);
+    }
+    try { void inst.worker.terminate().catch(() => {}); } catch { /* 忽略终止错误 */ }
+    if (!closed) {
+      if (performance.now() - inst.spawnedAt >= restartStableMs) restartAttempt = 0;
+      scheduleRestart(`领先测速工作线程超时（${method}）`);
+    }
+  }
+
+  function spawn(): ActiveWorker {
+    if (active) return active;
+    clearRestartTimer();
     const data: WorkerInitData = {
       leadStoreFile,
-      initialMarkets: dexMarkets(),
+      initialMarkets: lastMarkets ?? dexMarkets(),
       ...(analyzeTimeoutMs !== undefined && { analyzeTimeoutMs }),
     };
-    const w = new Worker(new URL('./lead-runtime-worker.ts', import.meta.url), {
-      workerData: data,
-      env: proxyEnvOnly(),
-      execArgv: [],
-      resourceLimits: { maxOldGenerationSizeMb: 192 },
-    });
-    worker = w;
+    const w: LeadWorkerLike = createWorker
+      ? createWorker(data)
+      : new Worker(new URL('./lead-runtime-worker.ts', import.meta.url), {
+          workerData: data,
+          env: proxyEnvOnly(),
+          execArgv: [],
+          resourceLimits: { maxOldGenerationSizeMb: 192 },
+        });
+    const inst: ActiveWorker = { worker: w, spawnedAt: performance.now(), inflight: new Map() };
+    active = inst;
     w.on('message', (msg: WorkerMessage) => {
       if (msg.type === 'log') {
         log(msg.line);
         return;
       }
       if (msg.type === 'rpc') {
-        const entry = inflight.get(msg.id);
+        const entry = inst.inflight.get(msg.id);
         if (!entry) return;
-        inflight.delete(msg.id);
+        inst.inflight.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (performance.now() - inst.spawnedAt >= restartStableMs) restartAttempt = 0;
         if (msg.ok) {
           entry.resolve(msg.result);
         } else if (msg.error.kind === 'lead') {
@@ -153,49 +248,67 @@ export function createLeadTesterWorkerProxy(options: LeadTesterProxyOptions) {
       log(`varlighter: 领先测速工作线程出错：${err instanceof Error ? err.message.slice(0, 200) : String(err)}`);
     });
     w.on('exit', code => {
-      if (worker === w) worker = null;
-      if (inflight.size) {
-        rejectAll(closed
+      const wasActive = active === inst;
+      if (wasActive) active = null;
+      if (inst.inflight.size) {
+        rejectAll(inst, closed
           ? new LeadError(503, 'unavailable', '测速服务已停止')
           : new LeadError(500, 'lead_worker_exited', `领先测速线程退出（code ${code}），请重试`));
       }
+      if (!closed && wasActive) {
+        if (performance.now() - inst.spawnedAt >= restartStableMs) restartAttempt = 0;
+        scheduleRestart(`领先测速工作线程意外退出（code ${code}）`);
+      }
     });
-    return w;
+    return inst;
   }
 
   // 仅当 lead.sqlite 中存在已启用的测速监视项时才在启动期拉起常驻 Worker，全部暂停时按需启动。
-  if (hasEnabledLeadWatcher(leadStoreFile)) {
+  if (hasWatchers()) {
     spawn();
   }
 
   function call<T>(method: RpcMethod, ...args: unknown[]): Promise<T> {
     if (closed) return Promise.reject(new LeadError(503, 'unavailable', '测速服务已停止'));
-    const w = spawn();
+    const inst = spawn();
     const id = ++rpcSeq;
     return new Promise<T>((resolve, reject) => {
-      inflight.set(id, { resolve: resolve as (val: unknown) => void, reject });
+      const timer = setTimeout(() => {
+        if (!inst.inflight.has(id)) return;
+        recycleHungWorker(inst, method);
+      }, effectiveRpcTimeoutMs);
+      timer.unref?.();
+      inst.inflight.set(id, { resolve: resolve as (val: unknown) => void, reject, timer });
       try {
-        w.postMessage({ type: 'rpc', id, method, args } satisfies ParentMessage);
+        inst.worker.postMessage({ type: 'rpc', id, method, args } satisfies ParentMessage);
       } catch (error) {
-        inflight.delete(id);
+        inst.inflight.delete(id);
+        clearTimeout(timer);
         reject(error);
       }
     });
   }
 
   function updateMarkets(markets: DexMarketsSnapshot): void {
-    if (closed || !worker) return;
-    worker.postMessage({ type: 'markets', markets } satisfies ParentMessage);
+    lastMarkets = markets;
+    if (closed || !active) return;
+    try {
+      active.worker.postMessage({ type: 'markets', markets } satisfies ParentMessage);
+    } catch { /* 线程退出中由 exit/重启流程接管 */ }
   }
 
   function close(): void {
     if (closed) return;
     closed = true;
-    const w = worker;
-    if (!w) {
+    clearRestartTimer();
+    const inst = active;
+    active = null;
+    if (!inst) {
       closingPromise = Promise.resolve();
       return;
     }
+    rejectAll(inst, new LeadError(503, 'unavailable', '测速服务已停止'));
+    const w = inst.worker;
     const id = ++rpcSeq;
     closingPromise = new Promise<void>(resolve => {
       let settled = false;
@@ -203,7 +316,6 @@ export function createLeadTesterWorkerProxy(options: LeadTesterProxyOptions) {
         if (settled) return;
         settled = true;
         clearTimeout(forceTimer);
-        if (worker === w) worker = null;
         resolve();
       };
       const forceTimer = setTimeout(() => {

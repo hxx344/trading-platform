@@ -27,6 +27,7 @@ import {
   MAKER_TELEMETRY_MAX_LIMIT,
   MAKER_TELEMETRY_MAX_SCAN,
   MAKER_TRADES_RETENTION_DAYS,
+  loadMakerConfig,
   parseMakerConfig,
   parseMakerPairKey,
   type MakerConfig,
@@ -184,12 +185,16 @@ export function createMakerEngine(options: MakerEngineOptions) {
   let savedConfig: unknown = null;
   let savedRuntime: unknown = null;
   let savedPositions: unknown = null;
+  let reconciledStaleCount = 0;
   try {
     savedConfig = store.state(MAKER_CONFIG_KEY);
+    if (savedConfig !== null && savedConfig !== undefined && loadMakerConfig(savedConfig).repaired) {
+      log('varlighter: 预测挂单已持久化配置存在损坏或过时字段，已按字段安全修复');
+    }
     savedRuntime = store.state(MAKER_RUNTIME_KEY);
     savedPositions = store.state(MAKER_ACTIVE_KEY);
     const bootAt = now();
-    store.reconcileStaleMakerOrders(bootAt);
+    reconciledStaleCount = store.reconcileStaleMakerOrders(bootAt);
     const storedSince = store.state<number>(MAKER_SINCE_KEY);
     if (typeof storedSince !== 'number' || !Number.isFinite(storedSince) || storedSince <= 0) {
       store.setState(MAKER_SINCE_KEY, bootAt, bootAt);
@@ -318,29 +323,33 @@ export function createMakerEngine(options: MakerEngineOptions) {
     {
       config: savedConfig, runtime: savedRuntime, positions: savedPositions,
       storedOrder: o => store.makerOrdersRecent(o.createdAt, o.createdAt, o.pairKey, 500).find(row => row.id === o.id),
+      reconciledStaleCount,
     },
   );
   booting = false;
-  // 启动时已把遗留挂单统一标为 canceled，部分成交的实际终态必须立即回填，不能等下一个行情采样。
-  if (pendingOrderWrites.size > 0 || pendingMarkoutPatches.size > 0) flush(true);
+  // 启动时已把遗留挂单统一标为 canceled，部分成交的实际终态与漏斗修正必须立即回填，不能等下一个行情采样。
+  if (pendingOrderWrites.size > 0 || pendingMarkoutPatches.size > 0 || sim.hasDirty()) flush(true);
 
   function persistRuntimeAndPositions(at: number): void {
     const positions = sim.activePositions();
+    const configChanged = sim.hasConfigDirty();
     const save = () => {
       for (const trade of pendingTradeWrites.values()) store.upsertMakerTrade(trade);
       // 分片回填与采样任务出队原子提交。回滚后库里仍保留 tradeIds，下次启动可按原订单补写。
       for (const [id, p] of pendingMarkoutPatches) {
         store.backfillMakerTradeMarkout(id, p.markout1sBps, p.markout3sBps, p.markout10sBps);
       }
+      if (configChanged) store.setState(MAKER_CONFIG_KEY, sim.config(), at);
       store.setState(MAKER_RUNTIME_KEY, sim.persistedRuntime(), at);
       store.setState(MAKER_ACTIVE_KEY, positions, at);
     };
-    // 成交与从对冲队列移除对应分片必须同进同退。配置写入的外层事务失败时，withDbAtomicity 会一并恢复队列。
-    if (pendingTradeWrites.size > 0 || pendingMarkoutPatches.size > 0 || sim.pendingHedgeCount() > 0 || positions.length > 0) store.writeLiveTransaction(save);
+    // 成交、熔断停机配置变更与从对冲队列移除对应分片必须同进同退。配置写入的外层事务失败时，withDbAtomicity 会一并恢复队列。
+    if (configChanged || pendingTradeWrites.size > 0 || pendingMarkoutPatches.size > 0 || sim.pendingHedgeCount() > 0 || positions.length > 0) store.writeLiveTransaction(save);
     else save();
     pendingTradeWrites.clear();
     pendingMarkoutPatches.clear();
     sim.consumeDirty();
+    if (configChanged) sim.consumeConfigDirty();
   }
 
   function flush(force = false): void {
@@ -369,7 +378,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }
     }
 
-    if (drainedOk && (force || pendingTradeWrites.size > 0 || pendingMarkoutPatches.size > 0 || sim.consumeDirty() || t - lastFlushMs >= STATE_FLUSH_INTERVAL_MS)) {
+    if (drainedOk && (force || pendingTradeWrites.size > 0 || pendingMarkoutPatches.size > 0 || sim.hasConfigDirty() || sim.consumeDirty() || t - lastFlushMs >= STATE_FLUSH_INTERVAL_MS)) {
       try {
         persistRuntimeAndPositions(t);
         lastFlushMs = t;
@@ -490,7 +499,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
       if (liveTop && liveTop.bid > 0 && liveTop.ask >= liveTop.bid) {
         binanceFeature = sim.binanceSnapshot(bSym, nowMs, shortMs, longMs);
         if (!binanceFeature || binanceFeature.at < liveTop.at) {
-          binanceFeature = sim.onBinanceQuote(bSym, liveTop);
+          sim.onBinanceQuote(bSym, liveTop);
+          binanceFeature = sim.binanceSnapshot(bSym, nowMs, shortMs, longMs);
         }
         const feedAlive = options.binanceFeed.streamAliveAt
           ? options.binanceFeed.streamAliveAt(nowMs)
@@ -506,7 +516,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
     const makerFee = entropyTier3MakerFee(entry.entropySpec.takerFeeBps, snap);
     const takerFee = entropyTier3Fee(entry.entropySpec.takerFeeBps, snap);
-    const fallbackFee = options.fallbackEntropyFeeBps(entry.entropySpec) ?? 0;
+    const rawFallback = options.fallbackEntropyFeeBps(entry.entropySpec);
+    // 目录费率缺失时严禁回退 0 bps（fail-closed）；紧急减险平仓 Taker 估值保守使用目录回退或 9 bps。
+    const entropyFeeUnknown = makerFee === null;
+    const emergencyTakerFee = rawFallback !== null && Number.isFinite(rawFallback) && rawFallback > 0 ? rawFallback : 9;
 
     return {
       pairKey: entry.pairKey,
@@ -516,12 +529,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
       binanceSymbol: bSym,
       entropySpec: entry.entropySpec,
       lighterSpec: entry.hedgeSpec,
+      entropyFeeUnknown,
       entropyMakerFee: makerFee
         ? { grossFeeBps: makerFee.grossFeeBps, rebateRate: makerFee.rebateRate, netFeeBps: makerFee.netFeeBps }
-        : { grossFeeBps: fallbackFee, rebateRate: 0, netFeeBps: fallbackFee },
+        : { grossFeeBps: Number.NaN, rebateRate: 0, netFeeBps: Number.NaN },
       entropyTakerFee: takerFee
         ? { grossFeeBps: takerFee.grossFeeBps, rebateRate: takerFee.rebateRate, netFeeBps: takerFee.netFeeBps }
-        : { grossFeeBps: fallbackFee, rebateRate: 0, netFeeBps: fallbackFee },
+        : { grossFeeBps: emergencyTakerFee, rebateRate: 0, netFeeBps: emergencyTakerFee },
       lighterTakerFeeBps: options.hedgeVenueFeeBps(entry.hedgeVenue, entry.hedgeSpec),
       binanceFeature,
       binanceStreamAliveAt,
@@ -548,6 +562,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   function isPairActiveForTick(pairKey: string): boolean {
     const cfg = sim.config();
     if (sim.activePositions().some(p => p.pairKey === pairKey)) return true;
+    if (sim.activeOrders().some(o => o.pairKey === pairKey)) return true;
     return cfg.on && Boolean(cfg.pairs[pairKey]?.enabled);
   }
 
@@ -570,7 +585,19 @@ export function createMakerEngine(options: MakerEngineOptions) {
     const ctxs: MakerPairMarketContext[] = [];
     for (const entry of entries) {
       if (!isPairActiveForTick(entry.pairKey)) continue;
-      if (!options.isDepthSubscribed(entry.hedgeVenue, entry.hedgeSpec.id) || !options.isDepthSubscribed('entropy', entry.entropySpec.id)) {
+      const subHedge = options.isDepthSubscribed(entry.hedgeVenue, entry.hedgeSpec.id);
+      const subEnt = options.isDepthSubscribed('entropy', entry.entropySpec.id);
+      if (!subHedge || !subEnt) {
+        const hasPosOrOrd = sim.activePositions().some(p => p.pairKey === entry.pairKey)
+          || sim.activeOrders().some(o => o.pairKey === entry.pairKey);
+        if (!hasPosOrOrd) continue;
+        // 深度槽位被抢占后，仍有持仓或活跃挂单的配对必进 stepPairs（将退订侧深度置 null），触发撤单与 L084 有界熔断。
+        const ctx = contextOf(entry, nowMs, snap);
+        ctxs.push({
+          ...ctx,
+          entropyDepth: subEnt ? ctx.entropyDepth : null,
+          lighterDepth: subHedge ? ctx.lighterDepth : null,
+        });
         continue;
       }
       ctxs.push(contextOf(entry, nowMs, snap));
@@ -676,9 +703,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const slotBlocked = (!depthSubE && options.isDepthSlotFull('entropy')) || (!depthSubH && options.isDepthSlotFull(entry.hedgeVenue));
 
       const makerFee = entropyTier3MakerFee(entry.entropySpec.takerFeeBps, snap);
-      const growthBlocked = cfg.limits.requireGrowthMode && entry.entropySpec.growthMode === 'disabled';
+      const growthBlocked = cfg.limits.requireGrowthMode && entry.entropySpec.growthMode !== 'enabled';
+      const feeUnknown = makerFee === null;
 
-      const evalRes = ctx.entropyDepth && ctx.lighterDepth && ctx.binanceFeature
+      const evalRes = ctx.entropyDepth && ctx.lighterDepth && ctx.binanceFeature && !feeUnknown
         ? evaluateMakerSignal({
             now: t,
             params: effectiveCfg,
@@ -715,6 +743,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const symbolOwner = !heldPos && pCfg.enabled ? sim.openOwnerForSymbol(entry.entropySymbol) : null;
       let blocker: string | null = null;
       if (growthBlocked) blocker = 'Growth Mode 未开启';
+      else if (feeUnknown) blocker = 'Entropy 目录费率缺失';
       else if (!entry.binanceMatch) blocker = 'Binance 无对应参考合约';
       else if (identityMismatch) blocker = '行情价格偏差过大';
       else if (options.streamsRunning() && slotBlocked) blocker = '深度订阅槽位已满';
@@ -739,7 +768,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         ? computeEntropyLagMs(t, ctx.entropyDepth.at, ctx.entropySrcMs, ctx.entropyMedianLagMs, cfg.limits.maxQuoteAgeSec * 1_000)
         : ctx.entropyMedianLagMs;
       const entLagMs = rawEntLagMs !== null ? Math.max(0, rawEntLagMs) : null;
-      const oneWayNet = (makerFee?.netFeeBps ?? ctx.entropyMakerFee.netFeeBps) + ctx.lighterTakerFeeBps;
+      const oneWayNet = makerFee !== null ? makerFee.netFeeBps + ctx.lighterTakerFeeBps : null;
 
       candidates.push({
         pairKey: entry.pairKey,
@@ -748,13 +777,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
         hedgeSymbol: entry.hedgeSymbol,
         entropySymbol: entry.entropySymbol,
         binanceSymbol: entry.binanceMatch?.symbol ?? null,
-        eligible: !growthBlocked && Boolean(entry.binanceMatch) && !identityMismatch,
+        eligible: !growthBlocked && !feeUnknown && Boolean(entry.binanceMatch) && !identityMismatch,
         growthMode: entry.entropySpec.growthMode ?? null,
         makerGrossFeeBps: makerFee?.grossFeeBps ?? null,
         makerRebateBps: makerFee?.rebateBps ?? null,
         makerNetFeeBps: makerFee?.netFeeBps ?? null,
         lighterTakerFeeBps: ctx.lighterTakerFeeBps,
-        roundTripNetFeeBps: oneWayNet * 2,
+        roundTripNetFeeBps: oneWayNet !== null ? oneWayNet * 2 : null,
         feeSource: makerFee?.source ?? null,
         entropyBid,
         entropyAsk,
@@ -936,6 +965,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
   function updateConfig(body: unknown, command?: DexCommandWrite): MakerConfig {
     const t = now();
     let nextCfg = parseMakerConfig(body, sim.config());
+    // 必须在 writeDexChange（设置 commitAttempted=true）之前校验 L202 会话绑定，
+    // 确保 409 session_conflict 落入 command-store 的 rejected + rejectedRequestId。
+    sim.assertConfigStopSession(body, nextCfg);
     withDbAtomicity(() => writeDexChange(
       command,
       String(t),

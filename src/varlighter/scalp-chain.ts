@@ -146,6 +146,7 @@ export function createScalpChainSchedule(now: () => number) {
   return {
     due(time: number): boolean {
       if (notBefore - time > SCALP_CHAIN_BACKOFF_MS) notBefore = -Infinity;
+      if (next - time > SCALP_CHAIN_BACKOFF_MS) next = time;
       return time >= next && time >= notBefore;
     },
     started(time: number): void { next = time + SCALP_CHAIN_POLL_MS; },

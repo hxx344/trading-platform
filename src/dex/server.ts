@@ -7,7 +7,18 @@ import { orderBenchStartUnconfirmed } from './order-bench-receipt.ts';
 import { DEX_INPUT_LIMIT, DEX_INSTANCE_HEADER, DEX_OUTPUT_LIMIT, DEX_PAGE_PATH, DEX_PATH, DEX_PROTOCOL, DEX_TRADE_IPC, DexError,
   type DexAccountsState, type DexCrashView, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush } from './protocol.ts';
 import type { ProcessLogEntry } from '../core/log-ring.ts';
+import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
 import { isTradeSubject } from './trade-commands.ts';
+
+export const DEX_SHUTDOWN_DRAIN_MS = 2_500;
+
+function scrubDexError(text: string): string {
+  return redactClientAddresses(redactDiagnostic(text))
+    .replace(/0x[0-9a-fA-F]{8,}/g, '0x…')
+    .replace(/[0-9a-fA-F]{24,}/g, '…')
+    .replace(/\d{5,}/g, '…')
+    .slice(0, 200);
+}
 
 export interface DexHandlers {
   page(request: DexPageRequest): Promise<DexPageAnswer>;
@@ -35,11 +46,15 @@ async function readInput(req: IncomingMessage): Promise<unknown> {
   try { return JSON.parse(Buffer.concat(pieces, bytes).toString('utf8')); } catch { throw new DexError('DEX 请求格式无效', 400); }
 }
 
-function json(res: ServerResponse, status: number, value: unknown): void {
+function json(res: ServerResponse, status: number, value: unknown, closeAfter = false): void {
   if (res.destroyed) return;
   const bytes = Buffer.from(JSON.stringify(value ?? null));
   if (bytes.length > DEX_OUTPUT_LIMIT) throw new DexError('DEX 应答过大');
-  res.writeHead(status, { 'content-type': 'application/json', 'content-length': bytes.length });
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': bytes.length,
+    ...(closeAfter ? { connection: 'close' } : {}),
+  });
   res.end(bytes);
 }
 
@@ -63,16 +78,20 @@ export function parseTokenPush(input: unknown): DexTokenPush {
 export function createDexServer(handlers: DexHandlers, build: string) {
   const instance = randomUUID();
   let closed = false;
+  let closePromise: Promise<void> | null = null;
+  const inflight = new Set<Promise<void>>();
   const loop = monitorEventLoopDelay({ resolution: 20 });
   loop.enable();
-  let loopReset = Date.now(), lastLoopMs: number | null = null;
+  let loopReset = performance.now(), lastLoopMs: number | null = null;
   const processStatus = () => {
     // 一分钟一个窗口；读的是上一个完整窗口的 p99（刚启动时是当前窗口）。
-    if (Date.now() - loopReset >= 60_000) { lastLoopMs = loop.count ? loop.percentile(99) / 1e6 : null; loop.reset(); loopReset = Date.now(); }
+    const monoNow = performance.now();
+    if (monoNow - loopReset >= 60_000 || monoNow < loopReset) { lastLoopMs = loop.count ? loop.percentile(99) / 1e6 : null; loop.reset(); loopReset = monoNow; }
     const memory = process.memoryUsage();
     return { rss: memory.rss, heapUsed: memory.heapUsed, loopDelayMs: lastLoopMs ?? (loop.count ? loop.percentile(99) / 1e6 : null) };
   };
   async function handle(req: IncomingMessage, res: ServerResponse) {
+    if (closed) { res.destroy(); return; }
     res.setHeader(DEX_INSTANCE_HEADER, instance);
     if (req.method === 'GET' && req.url === DEX_PATH + 'status') {
       const status: DexStatus = { build, instance, protocol: DEX_PROTOCOL, process: processStatus(), crash: handlers.crash(), token: handlers.tokenDigest(), alerts: handlers.alerts?.() ?? [] };
@@ -104,31 +123,73 @@ export function createDexServer(handlers: DexHandlers, build: string) {
     if (op === DEX_TRADE_IPC && handlers.trade) {
       const { tradeSubject } = record(input);
       if (!isTradeSubject(tradeSubject) || page.noFetch) return json(res, 400, { message: 'DEX 交易请求缺少可信会话' });
-      try { return json(res, 200, await handlers.trade({ ...page, tradeSubject })); }
+      try { return json(res, 200, await handlers.trade({ ...page, tradeSubject }), closed); }
       catch { res.destroy(); return; }
     }
-    if (page.method === 'GET') return json(res, 200, await handlers.page(page));
+    if (page.method === 'GET') return json(res, 200, await handlers.page(page), closed);
     try {
       const answer = await handlers.page(page);
       if (answer.status === 500 || orderBenchStartUnconfirmed(page, answer)) { res.destroy(); return; }
-      return json(res, 200, answer);
+      return json(res, 200, answer, closed);
     } catch {
       // Once dispatched, a failed write or reply cannot prove rejection to an older executor either.
       res.destroy();
     }
   }
   const server = createServer((req, res) => {
-    void handle(req, res).catch(error => {
+    const finished = new Promise<void>(resolve => {
+      if (res.writableFinished || res.destroyed) { resolve(); return; }
+      const done = () => { res.off('finish', done); res.off('close', done); resolve(); };
+      res.once('finish', done);
+      res.once('close', done);
+    });
+    const task = handle(req, res).catch(error => {
       if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) { res.destroy(); return; }
       const status = error?.status;
       const known = error instanceof DexError && Number.isInteger(status) && status >= 400 && status <= 599;
-      if (!known) process.stderr.write(`DEX 请求处理失败：${error instanceof Error ? error.message.slice(0, 200) : '未知错误'}\n`);
-      json(res, known ? status : 500, { message: known ? String(error.message).slice(0, 240) : 'DEX 价差服务内部错误' });
-    });
+      if (!known) process.stderr.write(`DEX 请求处理失败：${scrubDexError(error instanceof Error ? error.message : '未知错误')}\n`);
+      json(res, known ? status : 500, { message: known ? String(error.message).slice(0, 240) : 'DEX 价差服务内部错误' }, closed);
+    }).then(() => finished).finally(() => { inflight.delete(task); });
+    inflight.add(task);
   });
   // 回测最长约 2 分钟（执行面读超时 120 秒）。
   server.requestTimeout = 150_000;
   server.headersTimeout = 10_000;
-  return { server, instance, close() { closed = true; loop.disable(); server.close(); server.closeAllConnections(); } };
+  return {
+    server,
+    instance,
+    inflightCount: () => inflight.size,
+    close(drainMs = DEX_SHUTDOWN_DRAIN_MS): Promise<void> {
+      if (closePromise) return closePromise;
+      closed = true;
+      loop.disable();
+      if (server.listening) server.close();
+      server.closeIdleConnections();
+      if (inflight.size === 0) {
+        server.closeAllConnections();
+        closePromise = Promise.resolve();
+        return closePromise;
+      }
+      const budget = Math.max(0, Math.trunc(drainMs));
+      closePromise = (async () => {
+        if (budget > 0 && inflight.size > 0) {
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            await Promise.race([
+              Promise.allSettled([...inflight]),
+              new Promise<void>(resolve => {
+                timer = setTimeout(resolve, budget);
+                timer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }
+        server.closeAllConnections();
+      })();
+      return closePromise;
+    },
+  };
 }

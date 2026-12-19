@@ -621,3 +621,39 @@ test('阶段 2：xyz 可选独立/子账户凭据回退复用、同址拒绝 400
     engine.close();
   }
 });
+
+test('R3 P2-16：markOf 遇非 ENOENT 错误或符号链接拒绝静默视为空文件，防止 set() 覆盖擦除他所凭据', t => {
+  const dir = temp(t, 'dex-livekeys-p216-');
+  const realStore = createLiveKeysStore(dir);
+  realStore.set('lighter', lighter());
+  const file = path.join(dir, LIVE_KEYS_FILE);
+  const snapshot = readFileSync(file, 'utf8');
+
+  // 1) lstat 返回 EACCES/EIO：read() 必须报告 problem，且 set()/remove() 抛 LiveKeysError 且不改写原文件
+  const ioErrStore = createLiveKeysStore(dir, {
+    lstat: (() => {
+      const err = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      throw err;
+    }) as typeof statSync,
+  });
+  const ioRead = ioErrStore.read();
+  assert.deepEqual(ioRead.keys, {});
+  assert.match(ioRead.problem ?? '', /EACCES/);
+  refusal(() => ioErrStore.set('entropy', entropy()), 'EACCES 下 set() 必须拒绝，防止擦除已有 lighter 凭据');
+  refusal(() => ioErrStore.remove('lighter'), 'EACCES 下 remove() 必须拒绝');
+  assert.equal(readFileSync(file, 'utf8'), snapshot, '非 ENOENT 故障期间原凭据文件必须完好无损');
+
+  // 2) lstat 发现路径为符号链接：read() 报告拒绝，set() 拒绝覆盖
+  const symStore = createLiveKeysStore(dir, {
+    lstat: (() => ({
+      ino: 1, size: 10, mtimeMs: 1, ctimeMs: 1,
+      isSymbolicLink: () => true,
+      isFile: () => false,
+    })) as unknown as typeof statSync,
+  });
+  const symRead = symStore.read();
+  assert.deepEqual(symRead.keys, {});
+  assert.match(symRead.problem ?? '', /符号链接/);
+  refusal(() => symStore.set('entropy', entropy()), '符号链接路径下 set() 必须拒绝');
+  assert.equal(readFileSync(file, 'utf8'), snapshot);
+});

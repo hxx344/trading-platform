@@ -12,22 +12,82 @@ export const isolatedWorkerOptions = (workerData: unknown): WorkerOptions => ({
   resourceLimits: { maxOldGenerationSizeMb: 256 },
 });
 
-/** 轻量并发闸门：限制同时运行的离线查询/重放 Worker 数量，避免多 Isolate 并发撑爆内存。 */
-export function createConcurrencyGate(limit: number) {
+export const DEFAULT_GATE_QUEUE_TIMEOUT_MS = 10_000;
+
+export interface ConcurrencyGateOptions {
+  queueTimeoutMs?: number;
+}
+
+export interface ConcurrencyRunOptions {
+  signal?: AbortSignal;
+  queueTimeoutMs?: number;
+}
+
+/** 轻量并发闸门：限制同时运行的离线查询/重放 Worker 数量，避免多 Isolate 并发撑爆内存；支持取消与排队超时，避免调用方超时后继续起僵尸 Worker。 */
+export function createConcurrencyGate(limit: number, gateOptions?: ConcurrencyGateOptions) {
   const cap = Math.max(1, Math.trunc(limit));
+  const defaultQueueTimeoutMs = gateOptions?.queueTimeoutMs ?? DEFAULT_GATE_QUEUE_TIMEOUT_MS;
   let active = 0;
-  const waiters: (() => void)[] = [];
-  return async function run<T>(task: () => Promise<T>): Promise<T> {
+  const waiters: Array<{ wake: () => void; cancelled: boolean }> = [];
+  const release = (): void => {
+    while (waiters.length > 0) {
+      const next = waiters.shift()!;
+      if (!next.cancelled) {
+        next.wake();
+        return;
+      }
+    }
+    active--;
+  };
+  return async function run<T>(task: () => Promise<T>, runOptions?: ConcurrencyRunOptions): Promise<T> {
+    const signal = runOptions?.signal;
+    const timeoutMs = runOptions?.queueTimeoutMs ?? defaultQueueTimeoutMs;
+    if (signal?.aborted) {
+      throw new VarLighterError(504, 'history_aborted', '历史查询已取消');
+    }
     if (active >= cap) {
-      await new Promise<void>(resolve => waiters.push(resolve));
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const entry = {
+          cancelled: false,
+          wake() {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve();
+          },
+        };
+        const cancel = (error: Error) => {
+          if (settled) return;
+          settled = true;
+          entry.cancelled = true;
+          const idx = waiters.indexOf(entry);
+          if (idx >= 0) waiters.splice(idx, 1);
+          cleanup();
+          reject(error);
+        };
+        const onAbort = () => cancel(new VarLighterError(504, 'history_aborted', '历史查询已取消'));
+        const timer = Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? setTimeout(() => cancel(new VarLighterError(504, 'history_queue_timeout', '历史查询排队超时，请稍后重试')), timeoutMs)
+          : null;
+        timer?.unref?.();
+        const cleanup = () => {
+          if (timer) clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        waiters.push(entry);
+      });
     } else {
       active++;
     }
-    try { return await task(); }
-    finally {
-      const next = waiters.shift();
-      if (next) next();
-      else active--;
+    try {
+      if (signal?.aborted) {
+        throw new VarLighterError(504, 'history_aborted', '历史查询已取消');
+      }
+      return await task();
+    } finally {
+      release();
     }
   };
 }

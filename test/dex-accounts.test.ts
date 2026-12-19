@@ -351,29 +351,70 @@ test('history 拉取：Entropy 满页翻页与不前进截断（L093）；Lighte
   assert.deepEqual(partial.pnlSeries, []);
   assert.deepEqual(partial.summary, { tradeCount: 2, volumeUsd: 202, feeUsd: 0.1, realizedPnlUsd: 2, fundingUsd: null });
 
-  // 满页且降序排列：按整页最大时间戳推进，不误判截断。
-  let descPage = 0;
-  let secondStart = 0;
-  const descFetch = (async (_url: string, init: RequestInit) => {
-    const body = JSON.parse(String(init.body)) as { type: string; startTime: number };
-    if (body.type === 'userFillsByTime') {
-      descPage++;
-      if (descPage === 1) {
-        return json([
-          { tid: 1, coin: 'io:NVDA', px: '100', sz: '0.2', side: 'B', crossed: true, fee: '0', feeToken: 'USDC', closedPnl: '0', time: T0 - 2000 },
-          ...Array.from({ length: 1998 }, (_, i) => ({ tid: 10 + i, coin: 'BTC', px: '90000', sz: '0.01', side: 'B', crossed: true, fee: '0', feeToken: 'USDC', closedPnl: '0', time: T0 - 3000 })),
-          { tid: 2, coin: 'io:NVDA', px: '101', sz: '0.2', side: 'A', crossed: true, fee: '0', feeToken: 'USDC', closedPnl: '0.2', time: body.startTime },
-        ]);
+  // P2-15：满页（2000 条）无论服务端返回最新 2000 降序还是最早 2000 升序，时间窗口二分均无损覆盖且不误判截断。
+  for (const mode of ['newest_desc', 'oldest_asc'] as const) {
+    const allFills = Array.from({ length: 2_600 }, (_, i) => ({
+      tid: i + 1,
+      coin: i === 0 || i === 1_300 || i === 2_599 ? 'io:NVDA' : 'BTC',
+      px: '100',
+      sz: '0.2',
+      side: i % 2 === 0 ? 'B' : 'A',
+      crossed: true,
+      fee: '0',
+      feeToken: 'USDC',
+      closedPnl: '0',
+      time: T0 - 25 * 86_400_000 + i * 800_000,
+    }));
+    const windows: [number, number][] = [];
+    const bisectFetch = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as { type: string; startTime: number; endTime: number };
+      if (body.type === 'userFillsByTime') {
+        windows.push([body.startTime, body.endTime]);
+        const inWin = allFills.filter(f => f.time >= body.startTime && f.time <= body.endTime);
+        const page = mode === 'newest_desc' ? [...inWin].reverse().slice(0, 2000) : inWin.slice(0, 2000);
+        return json(page);
       }
-      secondStart = body.startTime;
-      return json([{ tid: 3, coin: 'io:NVDA', px: '102', sz: '0.2', side: 'B', crossed: true, fee: '0', feeToken: 'USDC', closedPnl: '0', time: T0 - 1000 }]);
+      return json([]);
+    }) as unknown as typeof fetch;
+    const bisected = await fetchAccountHistory({ fetchImpl: bisectFetch, signalFor, venue: 'entropy', accounts: { entropy: { address: ADDRESS } }, now: T0 });
+    assert.equal(bisected.tradesTruncated, false, `${mode}: 二分后 2600 条全覆盖不应标截断`);
+    assert.equal(bisected.trades.length, 3, `${mode}: 早期/中期/晚期 3 笔 io:NVDA 成交均不得丢失`);
+    assert.ok(windows.length >= 3, `${mode}: 满页必须触发时间窗口二分`);
+  }
+
+  // Lighter /trades 必须携带 sort_dir=desc，且若服务端异常按升序返回时保守保持 tradesTruncated=true（不误判完整）。
+  const seenLighterUrls: string[] = [];
+  const ascLighterFetch = (async (url: string) => {
+    seenLighterUrls.push(url);
+    if (url.includes('/trades')) {
+      return json({
+        code: 200,
+        next_cursor: 'page2',
+        trades: [
+          { trade_id: 1, market_id: 0, size: '1', price: '100', bid_account_id: ACCOUNT, ask_account_id: 1, is_maker_ask: false, taker_fee: '0', maker_fee: '0', timestamp: T0 - 40 * 86_400_000 },
+          { trade_id: 2, market_id: 0, size: '1', price: '100', bid_account_id: ACCOUNT, ask_account_id: 1, is_maker_ask: false, taker_fee: '0', maker_fee: '0', timestamp: T0 - 1_000 },
+        ],
+      });
     }
-    return json([]);
+    if (url.includes('/positionFunding')) {
+      return json({
+        code: 200,
+        next_cursor: 'page2',
+        position_fundings: [
+          { funding_id: 1, market_id: 0, timestamp: T0 - 1_000, position_side: 'long', position_size: '1', rate: '0.0001', change: '0.1' },
+          { funding_id: 2, market_id: 0, timestamp: T0 - 40 * 86_400_000, position_side: 'long', position_size: '1', rate: '0.0001', change: '0.1' },
+        ],
+      });
+    }
+    return json({ code: 200, pnl: [] });
   }) as unknown as typeof fetch;
-  const desc = await fetchAccountHistory({ fetchImpl: descFetch, signalFor, venue: 'entropy', accounts: { entropy: { address: ADDRESS } }, now: T0 });
-  assert.equal(desc.tradesTruncated, false);
-  assert.equal(secondStart, T0 - 2000);
-  assert.equal(desc.trades.length, 3);
+  const lighterSortCheck = await fetchAccountHistory({
+    fetchImpl: ascLighterFetch, signalFor, venue: 'lighter', accounts: { lighter: { accountIndex: ACCOUNT } }, now: T0,
+    authToken: async () => 'tok',
+  });
+  assert.ok(seenLighterUrls.some(u => u.includes('/trades') && u.includes('sort_dir=desc')), 'Lighter /trades 必须显式传 sort_dir=desc');
+  assert.equal(lighterSortCheck.tradesTruncated, true, '升序回包即使含早于 cutoff 的条目也不得误清除 tradesTruncated');
+  assert.equal(lighterSortCheck.fundingTruncated, false, '确认严格降序且末条早于 cutoff 时方可清除 fundingTruncated');
 
   // 满页且时间戳不前进：判定截断（L093）。
   const stuckFetch = (async (_url: string, init: RequestInit) => {

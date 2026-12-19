@@ -70,7 +70,7 @@ function group(orders: Merged[], trades: ScalpClosedTrade[]): ScalpStatsGroup {
   const unknownRole = { sent: 0, filled: 0 }; // 认不出用途的订单只进合计，不混进任何一类
   let filled = 0, iocMiss = 0, otherZero = 0, from: number | null = null, to: number | null = null;
   for (const { order, filled: isFilled, matchedAt } of orders) {
-    const role = byRole[order.role] ?? unknownRole;
+    const role = Object.hasOwn(byRole, order.role) ? byRole[order.role] : unknownRole;
     role.sent++;
     if (finite(order.sentAt)) {
       from = from === null ? order.sentAt : Math.min(from, order.sentAt);

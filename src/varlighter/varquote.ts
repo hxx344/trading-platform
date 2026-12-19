@@ -74,13 +74,34 @@ export function tokenFileSource(dir: string): () => TokenSource {
  * 退避：被拦截（403 或质询）后这个 token 停 5 分钟；单个标的询价失败（超时、非 2xx、应答对不上）后这个标的停 5 分钟，
  * 写法不对的合约不会每分钟重试。调用方中止（`stop`）的请求不算失败；引擎的阶段时限到了而请求还没回来，按超时算。
  */
-export function createVarQuoter({ dir, source = dir === undefined ? undefined : tokenFileSource(dir), fetcher, now = Date.now }: { dir?: string; source?: () => TokenSource; fetcher: VariationalFetcher; now?: () => number }): VarQuoter {
+export function createVarQuoter({ dir, source = dir === undefined ? undefined : tokenFileSource(dir), fetcher, now = Date.now, monoNow }: { dir?: string; source?: () => TokenSource; fetcher: VariationalFetcher; now?: () => number; monoNow?: () => number }): VarQuoter {
   if (!source) throw new Error('询价器需要 token 来源');
   const tokenOf = source;
-  let rejected = '', unavailableToken = '', pausedToken = '', pausedUntil = 0;
-  let failure: { token: string; at: number; message: string } | null = null;
+  const mono = monoNow ?? (now === Date.now ? () => performance.now() : now);
+  let rejected = '', unavailableToken = '', pausedToken = '', pausedAt = 0;
+  let failure: { token: string; at: number; monoAt: number; message: string } | null = null;
   let success: { token: string; at: number; lagMs: number } | null = null;
   const symbolPause = new Map<string, number>();
+  const isTokenPaused = (token: string): boolean => {
+    if (!token || token !== pausedToken) return false;
+    const elapsed = mono() - pausedAt;
+    if (elapsed < 0 || elapsed >= TOKEN_BLOCK_PAUSE_MS) {
+      pausedToken = '';
+      pausedAt = 0;
+      return false;
+    }
+    return true;
+  };
+  const isSymbolPaused = (symbol: string): boolean => {
+    const at = symbolPause.get(symbol);
+    if (at === undefined) return false;
+    const elapsed = mono() - at;
+    if (elapsed < 0 || elapsed >= TOKEN_SYMBOL_PAUSE_MS) {
+      symbolPause.delete(symbol);
+      return false;
+    }
+    return true;
+  };
   const read = (): { token: string; status: TokenStatus; expiresAt: number | null; problem: string } => {
     const { token, problem } = tokenOf();
     if (!token) return { token: '', status: 'missing', expiresAt: null, problem };
@@ -88,11 +109,11 @@ export function createVarQuoter({ dir, source = dir === undefined ? undefined : 
     try { expiresAt = variationalTokenExpiry(token); } catch { return { token: '', status: 'missing', expiresAt: null, problem: '保存的 Var token 内容无效，已忽略；请重新保存 token。' }; }
     if (expiresAt <= now() + VARIATIONAL_EXPIRY_MARGIN_MS) return { token: '', status: 'expired', expiresAt, problem: '' };
     if (token === rejected) return { token: '', status: 'rejected', expiresAt, problem: '' };
-    return { token, status: unavailableToken === token ? 'unavailable' : 'ready', expiresAt, problem: '' };
+    return { token, status: unavailableToken === token || isTokenPaused(token) ? 'unavailable' : 'ready', expiresAt, problem: '' };
   };
   return {
-    usable: () => { const { token } = read(); return token !== '' && !(token === pausedToken && now() < pausedUntil); },
-    wants: (kind, symbol) => varInstrument(kind, symbol) !== null && !((symbolPause.get(symbol) ?? 0) > now()),
+    usable: () => { const { token } = read(); return token !== '' && !isTokenPaused(token); },
+    wants: (kind, symbol) => varInstrument(kind, symbol) !== null && !isSymbolPaused(symbol),
     async quote(kind, symbol, qty, signal, stop = signal) {
       const instrument = varInstrument(kind, symbol);
       if (!instrument) throw new Error('该类别的 Var 询价格式未确认');
@@ -111,33 +132,40 @@ export function createVarQuoter({ dir, source = dir === undefined ? undefined : 
         if (stop.aborted || tokenOf().token !== token) throw new Error(String(classified.message));
         // 被拒与被拦截是整个 token 的事；其余（超时、非 2xx、缺 Python）记在标的上，原因带标的代码。
         const message = classified.rejected || classified.blocked ? String(classified.message) : `${symbol}：${String(classified.message)}`;
+        const monoAt = mono();
         if (classified.rejected) rejected = token;
         else {
           unavailableToken = token;
-          if (classified.blocked) { pausedToken = token; pausedUntil = now() + TOKEN_BLOCK_PAUSE_MS; }
-          else symbolPause.set(symbol, now() + TOKEN_SYMBOL_PAUSE_MS);
+          if (classified.blocked) { pausedToken = token; pausedAt = monoAt; }
+          else symbolPause.set(symbol, monoAt);
         }
-        failure = { token, at: now(), message };
+        failure = { token, at: now(), monoAt, message };
         throw new Error(message);
       }
       if (read().token !== token) throw new Error('询价期间 Var 会话已更改或失效');
       try {
         const quote = parseTokenQuote(answer, instrument, qty, now());
         if (unavailableToken === token) unavailableToken = '';
+        if (pausedToken === token) { pausedToken = ''; pausedAt = 0; }
         success = { token, at: quote.receivedAt, lagMs: quote.receivedAt - quote.at };
         return quote;
       } catch (caught) {
         // 应答读到了但内容不对：多半是这类标的的请求写法或应答格式与预期不同，不算 token 或网络的问题。
         const message = `${symbol}：${caught instanceof Error ? caught.message : 'Var 询价应答无法解析'}`;
-        symbolPause.set(symbol, now() + TOKEN_SYMBOL_PAUSE_MS);
-        failure = { token, at: now(), message };
+        const monoAt = mono();
+        symbolPause.set(symbol, monoAt);
+        failure = { token, at: now(), monoAt, message };
         throw new Error(message);
       }
     },
     view() {
       const current = read(), live = current.status === 'ready' || current.status === 'unavailable';
-      // 一轮里有成功也有失败时两边都留着：最近一次失败的原因保留 90 秒（一轮多一点），不被同一轮里别的成功盖掉。
-      const error = live && failure && failure.token === current.token && now() - failure.at < TOKEN_ERROR_KEEP_MS ? failure.message : null;
+      const paused = isTokenPaused(current.token);
+      // 一轮里有成功也有失败时两边都留着：最近一次失败的原因保留 90 秒（若仍处于被拦截 5 分钟暂停期则持续保留），不被同一轮里别的成功盖掉。
+      const elapsed = failure ? mono() - failure.monoAt : Infinity;
+      const error = live && failure && failure.token === current.token && (paused || (elapsed >= 0 && elapsed < TOKEN_ERROR_KEEP_MS))
+        ? failure.message
+        : null;
       const ok = live && success && success.token === current.token ? success : null;
       return { status: current.status, statusName: TOKEN_STATUS_NAMES[current.status], expiresAt: current.expiresAt, error: current.problem || error, okAt: ok?.at ?? null, lagMs: ok?.lagMs ?? null };
     },

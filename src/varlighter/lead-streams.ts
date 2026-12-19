@@ -155,8 +155,10 @@ abstract class BaseLeadStream implements LeadSocketClient {
   protected reconnects = 0;
   protected lastMessageAt: number | null = null;
   private connectingAt: number | null = null;
+  private connectedAt: number | null = null;
   private lastBid: number | null = null;
   private lastAsk: number | null = null;
+  private lastTopMono = -Infinity;
 
   private readonly url: string;
   private readonly connectFn: Connect;
@@ -190,9 +192,10 @@ abstract class BaseLeadStream implements LeadSocketClient {
     this.connectingAt = this.mono();
     socket.onopen = () => {
       if (this.socket !== socket || this.closed) return;
+      const m = this.mono();
       this.connected = true;
-      this.attempt = 0;
-      this.lastMessageAt = this.mono();
+      this.connectedAt = m;
+      this.lastMessageAt = m;
       this.cb.onStatus(true, null, this.reconnects);
       this.onConnected();
     };
@@ -227,21 +230,35 @@ abstract class BaseLeadStream implements LeadSocketClient {
   }
 
   protected send(payload: unknown): void {
-    if (this.socket?.readyState === 1) this.socket.send(JSON.stringify(payload));
+    this.sendRaw(JSON.stringify(payload));
   }
 
   protected sendRaw(raw: string): void {
-    if (this.socket?.readyState === 1) this.socket.send(raw);
+    const socket = this.socket;
+    if (socket?.readyState !== 1) return;
+    try {
+      socket.send(raw);
+    } catch (error) {
+      if (this.socket === socket && !this.closed) {
+        this.drop(`发送失败：${errorText(error)}`);
+      }
+    }
   }
 
   protected emitTop(bid: number | null, ask: number | null, exchangeMs: number | null, confirm = false): boolean {
     if (bid === null || ask === null || !(bid > 0 && ask >= bid)) return false;
+    const m = this.mono();
+    this.attempt = 0;
     if (this.lastBid === bid && this.lastAsk === ask) {
-      if (confirm) this.cb.onHeartbeat?.();
+      if (confirm || m - this.lastTopMono >= 1_000) {
+        this.lastTopMono = m;
+        this.cb.onHeartbeat?.();
+      }
       return true;
     }
     this.lastBid = bid;
     this.lastAsk = ask;
+    this.lastTopMono = m;
     this.cb.onTick(bid, ask, exchangeMs);
     return true;
   }
@@ -249,11 +266,15 @@ abstract class BaseLeadStream implements LeadSocketClient {
   protected resetTopCache(): void {
     this.lastBid = null;
     this.lastAsk = null;
+    this.lastTopMono = -Infinity;
   }
 
   private onInterval(): void {
     if (this.closed) return;
     const m = this.mono();
+    if (this.connected && this.connectedAt !== null && m - this.connectedAt >= 15_000) {
+      this.attempt = 0;
+    }
     if (this.connected && this.lastMessageAt !== null && m - this.lastMessageAt > this.silenceMs) {
       this.drop('长时间没有消息');
       return;
@@ -271,6 +292,7 @@ abstract class BaseLeadStream implements LeadSocketClient {
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
     this.connected = false;
     this.connectingAt = null;
+    this.connectedAt = null;
     this.resetTopCache();
     this.onDropped();
     if (socket) {
@@ -329,6 +351,10 @@ export class BinanceBookTickerStream extends BaseLeadStream {
       const msg = isObject(raw.error) && typeof raw.error.msg === 'string' ? raw.error.msg : JSON.stringify(raw.error);
       throw new Error(msg.slice(0, 160));
     }
+    if (typeof raw.code === 'number' && raw.code !== 0) {
+      const msg = typeof raw.msg === 'string' && raw.msg ? raw.msg : `Binance 错误（code ${raw.code}）`;
+      throw new Error(msg.slice(0, 160));
+    }
     const data = typeof raw.stream === 'string' && isObject(raw.data) ? raw.data : raw;
     // 永续包含 e: 'bookTicker'，现货 bookTicker 推送仅有 { u, s, b, B, a, A } 无 e 字段。
     const isSpotBook = data.e === undefined && data.u !== undefined && data.b !== undefined && data.a !== undefined;
@@ -367,6 +393,10 @@ export class BinanceEquityQuoteStream extends BaseLeadStream {
     if (!isObject(raw)) return;
     if (raw.error !== undefined) {
       const msg = isObject(raw.error) && typeof raw.error.msg === 'string' ? raw.error.msg : JSON.stringify(raw.error);
+      throw new Error(msg.slice(0, 160));
+    }
+    if (typeof raw.code === 'number' && raw.code !== 0) {
+      const msg = typeof raw.msg === 'string' && raw.msg ? raw.msg : `Binance 错误（code ${raw.code}）`;
       throw new Error(msg.slice(0, 160));
     }
     const data = typeof raw.stream === 'string' && isObject(raw.data) ? raw.data : raw;
@@ -597,6 +627,10 @@ export class BybitOrderBookTopStream extends BaseLeadStream {
 
     this.curBid = applySide(data.b, this.curBid, true);
     this.curAsk = applySide(data.a, this.curAsk, false);
+    if (this.curBid === null || this.curAsk === null || !(this.curBid > 0 && this.curAsk >= this.curBid)) {
+      this.resetTopCache();
+      return;
+    }
     this.emitTop(this.curBid, this.curAsk, safeTime(msg.ts), isSnap);
   }
 }
@@ -665,6 +699,7 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
     this.synced = false;
     this.nonce = null;
     this.bookUpdatedAt = null;
+    this.resetTopCache();
     this.askedAt = this.mono();
     this.due = null;
     this.retries = retries;
@@ -682,6 +717,7 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
       this.bidFloor = this.askCeil = null;
       this.nonce = null;
       this.bookUpdatedAt = null;
+      this.resetTopCache();
       this.due ??= this.askedAt + wait;
       return;
     }
@@ -728,8 +764,9 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
   }
 
   private mergeBook(value: Record<string, unknown>, snapshot: boolean): void {
+    if (value.code !== undefined && value.code !== 0) { this.resyncBook(); return; }
+    const nextNonce = Number.isSafeInteger(value.nonce) ? value.nonce as number : null;
     if (snapshot) {
-      if (value.code !== undefined && value.code !== 0) { this.resyncBook(); return; }
       this.bids.clear();
       this.asks.clear();
       this.bestBid = this.bestAsk = null;
@@ -739,7 +776,7 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
       this.retries = 0;
     } else {
       if (!this.synced) return;
-      if (Number.isSafeInteger(value.begin_nonce) && this.nonce !== null && value.begin_nonce !== this.nonce) {
+      if (this.nonce !== null && (value.begin_nonce !== this.nonce || nextNonce === null || nextNonce < this.nonce)) {
         this.resyncBook();
         return;
       }
@@ -783,7 +820,12 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
     const asks = apply(this.asks, value.asks, p => this.askCeil !== null && p > this.askCeil, this.bestAsk, lower);
     this.bestBid = bids.rescan ? extreme(this.bids, higher) : bids.best;
     this.bestAsk = asks.rescan ? extreme(this.asks, lower) : asks.best;
-    this.nonce = Number.isSafeInteger(value.nonce) ? value.nonce as number : null;
+    this.nonce = nextNonce;
+
+    if (this.bestBid !== null && this.bestAsk !== null && this.bestBid > this.bestAsk) {
+      this.resyncBook();
+      return;
+    }
 
     if (this.bids.size > BOOK_KEEP_LEVELS + BOOK_TRIM_SLACK) this.bidFloor = trimSide(this.bids, true);
     if (this.asks.size > BOOK_KEEP_LEVELS + BOOK_TRIM_SLACK) this.askCeil = trimSide(this.asks, false);
@@ -1045,10 +1087,10 @@ export function createLeadTester(options: LeadTesterOptions) {
     if (!leadStore || (!pendingEvents.length && !pendingGrids.size)) return;
     const evs = pendingEvents;
     const grids = [...pendingGrids.values()];
-    pendingEvents = [];
-    pendingGrids.clear();
     try {
       leadStore.flushBatch(evs, grids);
+      pendingEvents = [];
+      pendingGrids.clear();
       lastWriteError = null;
       applyFlushedSummary(evs, grids);
     } catch (error) {

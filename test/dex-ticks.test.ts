@@ -19,9 +19,11 @@ import { DEFAULT_RECORD_SETTINGS, RECORD_SETTINGS_KEY, RECORD_VENUES, SIGNAL_REP
 import { RECORD_SEED_RETRY_MS, createDexRecording } from '../src/varlighter/recording.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL, ParamsError } from '../src/varlighter/strategy.ts';
-import { TICK_MAINTENANCE_MS, TICK_MIN_FREE_BYTES, TICK_SEQ, createTickWriter, freeBytesOf, openTickReader, openTickStore, type SignalRow, type TickAck, type TickBatch } from '../src/varlighter/tick-store.ts';
+import { createCheckpointWorkerClient, type CheckpointWorkerLike } from '../src/varlighter/checkpoint-worker.ts';
+import { createConcurrencyGate } from '../src/varlighter/query-worker.ts';
+import { TICK_MAINTENANCE_MS, TICK_MIN_FREE_BYTES, TICK_PRUNE_BATCH_SIZE, TICK_SEQ, createTickWriter, freeBytesOf, openTickReader, openTickStore, type SignalRow, type TickAck, type TickBatch } from '../src/varlighter/tick-store.ts';
 import { startTickMaintenance, type TickWorkerRequest } from '../src/varlighter/tick-worker.ts';
-import { createVarQuoter, varInstrument } from '../src/varlighter/varquote.ts';
+import { TOKEN_BLOCK_PAUSE_MS, TOKEN_ERROR_KEEP_MS, createVarQuoter, varInstrument } from '../src/varlighter/varquote.ts';
 import { VARIATIONAL_STATS } from '../src/vendor/variational-market.mjs';
 import { fakeVariationalToken } from './monitor-fake.ts';
 
@@ -2148,3 +2150,123 @@ for (const [venue, coin] of [['entropy', 'io:NVDA'], ['xyz', 'xyz:NVDA']] as con
       [[T0, 110, 120, T0 - 80], [T0 + 61_020, 115, 122, null], [T0 + 122_020, 112, 123, null]]);
   });
 }
+
+test('R3 P2-21：tick-store 分批 prune、query-worker 取消/排队超时不启僵尸任务、checkpoint-worker 超时终止与多实例排空', async () => {
+  // 1) tick-store 分批清理严格遵守 batchSize 与 maxDeleted 上限
+  const store = openTickStore(':memory:');
+  try {
+    const rows = Array.from({ length: 15 }, (_, i) => ['rh:BTC', k(T0 - 10 * DAY + i * 1_000), 100 + i, 101 + i] as [string, number, number, number]);
+    store.appendTicks(rows);
+    store.appendSignals(Array.from({ length: 5 }, (_, i) => signal(T0 - 10 * DAY + i * 1_000)));
+    assert.ok(TICK_PRUNE_BATCH_SIZE >= 1_000);
+    const firstPass = store.prune(T0, { batchSize: 4, maxDeleted: 7 });
+    assert.equal(firstPass, 7, '受 maxDeleted=7 限制仅删 7 行');
+    const restPass = store.prune(T0, { batchSize: 4 });
+    assert.equal(restPass, 13, '剩余 13 行按 batchSize=4 全部删净');
+  } finally {
+    store.close();
+  }
+
+  // 2) createConcurrencyGate 支持 AbortSignal 与 queueTimeoutMs：被取消的排队者绝不启动 task()
+  const gate = createConcurrencyGate(1, { queueTimeoutMs: 500 });
+  let releaseHold!: () => void;
+  const holding = gate(() => new Promise<string>(resolve => { releaseHold = () => resolve('held'); }));
+  let abortedRan = false;
+  let timedOutRan = false;
+  const ac = new AbortController();
+  const abortedP = gate(async () => { abortedRan = true; return 'bad'; }, { signal: ac.signal });
+  const timedOutP = gate(async () => { timedOutRan = true; return 'bad'; }, { queueTimeoutMs: 25 });
+  const survivorP = gate(async () => 'ok');
+  ac.abort();
+  await assert.rejects(abortedP, /取消/);
+  await assert.rejects(timedOutP, /排队超时/);
+  releaseHold();
+  assert.equal(await holding, 'held');
+  assert.equal(await survivorP, 'ok');
+  assert.equal(abortedRan, false, '已取消的排队请求不得拉起僵尸任务');
+  assert.equal(timedOutRan, false, '排队超时的请求不得拉起僵尸任务');
+
+  // 3) checkpoint-worker：卡死检查点超时终止，且多引擎关一不杀另一引擎的在途检查点
+  interface FakeCkptWorker extends CheckpointWorkerLike {
+    terminated: boolean;
+    pending: Array<{ id: number; file: string }>;
+    reply(msg: { id: number; ok: true; result: { busy: number; log: number; checkpointed: number; sqliteMs: number } }): void;
+  }
+  const ckptWorkers: FakeCkptWorker[] = [];
+  const client = createCheckpointWorkerClient({
+    timeoutMs: 40,
+    createWorker: () => {
+      const ee = new EventEmitter();
+      const w: FakeCkptWorker = {
+        terminated: false,
+        pending: [],
+        on: ee.on.bind(ee),
+        postMessage(msg: { id: number; file: string }) { w.pending.push(msg); },
+        reply(msg) { ee.emit('message', msg); },
+        ref() {},
+        unref() {},
+        async terminate() {
+          w.terminated = true;
+          queueMicrotask(() => ee.emit('exit', 0));
+          return 0;
+        },
+      };
+      ckptWorkers.push(w);
+      return w;
+    },
+  });
+  // (a) 卡死检查点超时终止 Worker
+  await assert.rejects(client.checkpointFile('stuck.sqlite'), /检查点超时/);
+  assert.equal(ckptWorkers[0]!.terminated, true);
+  // (b) 引擎 B 在途检查点期间引擎 A 调 closeCheckpointWorker()：不中途强杀 B，待 B 完成后自动排空销毁
+  const inFlightB = client.checkpointFile('engine-b.sqlite', 500);
+  const wB = ckptWorkers[1]!;
+  client.closeCheckpointWorker();
+  assert.equal(wB.terminated, false, '仍有他引擎在途检查点时不得立刻强杀');
+  const reqB = wB.pending[0]!;
+  wB.reply({ id: reqB.id, ok: true, result: { busy: 0, log: 1, checkpointed: 1, sqliteMs: 1.2 } });
+  const resB = await inFlightB;
+  assert.equal(resB.checkpointed, 1);
+  assert.equal(wB.terminated, true, '在途检查点排空后旧 Worker 应自动终止释放');
+});
+
+test('R3 P2-22（varquote）：并发 200 清除 pausedToken 使 usable 与 view().status 一致，5m 暂停期保留 error 且抗墙钟回拨', async () => {
+  let wall = T0;
+  let mono = 10_000;
+  const tok = fakeVariationalToken(T0 + 86_400_000, 'concurrent');
+  let releaseSecond!: (res: Response) => void;
+  let reqIdx = 0;
+  const quoter = createVarQuoter({
+    source: () => ({ token: tok, problem: '' }),
+    now: () => wall,
+    monoNow: () => mono,
+    fetcher: (async () => {
+      reqIdx++;
+      if (reqIdx === 1) return new Response('', { status: 403 });
+      if (reqIdx === 2) return new Promise<Response>(resolve => { releaseSecond = resolve; });
+      return new Response('', { status: 403 });
+    }) as typeof fetch,
+  });
+
+  // 1) 并发两路：第 1 路 403 设 pausedToken，第 2 路在途 200 返回必须同时清除 pausedToken，保持 usable() 与 view().status 一致
+  const p1 = quoter.quote('crypto', 'BTC', '1', AbortSignal.timeout(5000));
+  const p2 = quoter.quote('crypto', 'ETH', '1', AbortSignal.timeout(5000));
+  await assert.rejects(p1, /被拦截/);
+  assert.deepEqual([quoter.usable(), quoter.view().status], [false, 'unavailable']);
+  releaseSecond(Response.json({
+    instrument: varInstrument('crypto', 'ETH'), qty: '1', bid: '3000', ask: '3001', mark_price: '3000.5',
+    timestamp: new Date(wall - 100).toISOString(),
+  }));
+  await p2;
+  assert.deepEqual([quoter.usable(), quoter.view().status], [true, 'ready'], '并发 200 成功后 usable 与 status 必须同时恢复一致');
+
+  // 2) 再次 403 进入 5 分钟暂停：过 90s（TOKEN_ERROR_KEEP_MS）但仍在暂停期内，view().error 须继续保留；墙钟回拨不影响单调 5m 计时
+  await assert.rejects(quoter.quote('crypto', 'BTC', '1', AbortSignal.timeout(5000)), /被拦截/);
+  wall -= 60_000; // 墙钟回拨 1 分钟
+  mono += TOKEN_ERROR_KEEP_MS + 10_000; // 单调前进 100s（> 90s 但 < 5m）
+  assert.equal(quoter.usable(), false);
+  assert.equal(quoter.view().status, 'unavailable');
+  assert.match(quoter.view().error ?? '', /被拦截/, '被拦截暂停期内超过 90s 仍应展示阻塞原因');
+  mono += TOKEN_BLOCK_PAUSE_MS - (TOKEN_ERROR_KEEP_MS + 10_000);
+  assert.equal(quoter.usable(), true, '单调时钟满 5 分钟即结束暂停，不受墙钟回拨拉长');
+});

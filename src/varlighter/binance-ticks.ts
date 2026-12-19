@@ -61,7 +61,7 @@ function parseBinanceMessage(raw: unknown): ParsedRefMessage | null {
   const data = typeof raw.stream === 'string' && isRecord(raw.data) ? raw.data : raw;
   if (data.e !== 'bookTicker' || typeof data.s !== 'string') return null;
   const symbol = data.s.toUpperCase(), bid = parsePositivePrice(data.b), ask = parsePositivePrice(data.a);
-  if (bid === null || ask === null || ask < bid) return null;
+  if (bid === null || ask === null || ask < bid) return { kind: 'gap', symbol };
   const bidQty = qty(data.B), askQty = qty(data.A);
   // 撮合时间 T（没有用事件时间 E）随行录下（第 63 节）；是否可信由录制器按与本机时刻的差判断。
   const src = typeof data.T === 'number' ? data.T : typeof data.E === 'number' ? data.E : null;
@@ -85,8 +85,9 @@ export function createBinanceTickFeed(options: BinanceTickFeedOptions) {
       const explicit = binanceSymbol?.trim().toUpperCase();
       if (explicit) {
         if (!baseOf.has(explicit)) return null;
+        const listed = baseOf.get(explicit) ?? '';
         const marks: number[] = [];
-        for (const item of bases) if (item.mark !== null && Number.isFinite(item.mark) && item.mark > 0) marks.push(item.mark);
+        for (const item of bases) if (item.mark !== null && Number.isFinite(item.mark) && item.mark > 0) marks.push(item.mark * unitOf(listed) / unitOf(item.symbol.toUpperCase()));
         return { symbol: explicit, marks };
       }
       for (const base of bases) {

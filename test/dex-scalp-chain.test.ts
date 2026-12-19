@@ -310,6 +310,7 @@ test('调度：平时 30 秒一轮；没有积压推后、新订单提前；请�
   assert.equal(s.due(clock + SCALP_CHAIN_BACKOFF_MS), true);
   s.failed();
   clock -= 3_600_000;
+  assert.equal(s.due(clock), true, 'P3：时钟回拨超退避窗口时 due() 自身即重置 next，不依赖外部先调 started()');
   s.started(clock);
   assert.equal(s.due(clock + SCALP_CHAIN_POLL_MS), true, '时钟回拨一小时：退避作废，不会卡一小时');
 });

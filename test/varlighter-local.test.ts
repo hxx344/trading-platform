@@ -14,7 +14,11 @@ import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts
 import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { localDexForward, openVarLighter, varLighterViews } from '../src/dex/host.ts';
-import { runBacktest, type BacktestResult } from '../src/varlighter/backtest.ts';
+import { DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adaptive.ts';
+import { runBacktest, syntheticPair, type BacktestResult } from '../src/varlighter/backtest.ts';
+import { runReplayJob } from '../src/varlighter/replay-worker.ts';
+import { runHistoryJob } from '../src/varlighter/history-worker.ts';
+import { runArbHistoryJob } from '../src/varlighter/arb-history-worker.ts';
 import { SAMPLE_FIELDS, type Sample } from '../src/varlighter/model.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL, type GlobalParams, type SymbolParams } from '../src/varlighter/strategy.ts';
@@ -600,4 +604,91 @@ test('本机拉逐笔：配对对应的 Arcus 腿按平台记下的腿键拉，�
     assert.deepEqual(again.ticks!.filter(item => item.leg.startsWith('arcus:')).map(item => item.added), [0]);
     state.legKey = 'arcus:bad/leg';
     await assert.rejects(pull({ get, dir, symbols: [KEY], ticks: true, sleep: async () => {} }), /Arcus 腿键无效/);
+}));
+
+test('R3 P2-20/P2-21：l2_band 回测严格遵守 minNetBps、syntheticPair 默认 HL growthMode=enabled（显式 null 仍拦）、只读 Worker 主线程安全导入', () => withTempDir('tp-vl-p220-', dir => {
+  const pairKey = 'lighter:NVDA|entropy:NVDA';
+  // 0) #70 契约：syntheticPair 为 Hyperliquid 腿默认 growthMode='enabled'，显式传 null/disabled 时保留，非 HL 腿不设 growthMode
+  const defPair = syntheticPair(pairKey, 'equity');
+  assert.equal(defPair.a.market.growthMode, undefined);
+  assert.equal(defPair.b.market.growthMode, 'enabled');
+  assert.equal(syntheticPair(pairKey, 'equity', { bGrowthMode: null }).b.market.growthMode, null);
+  assert.equal(syntheticPair(pairKey, 'equity', { bGrowthMode: 'disabled' }).b.market.growthMode, 'disabled');
+
+  // 构造稳定样本预热 60 条基线（0 bps），再推一条 +8 bps 偏离样本（扣 1.1 bps 单边费净边际 ~6.9 bps）
+  const samples: Sample[] = [];
+  for (let i = 0; i < 65; i++) {
+    const t = T0 + i * 60_000;
+    const isSignal = i === 62;
+    const aBid = isSignal ? 100.08 : 100.00;
+    const aAsk = isSignal ? 100.085 : 100.005;
+    samples.push({
+      symbol: pairKey, t, receivedAt: t, regime: 'rth', ratio: 1,
+      aAt: t, aMark: 100, aIndex: 100, aFunding: 0,
+      aBid0: aBid, aAsk0: aAsk, aBid1k: aBid, aAsk1k: aAsk, aBid100k: aBid, aAsk100k: aAsk,
+      aBidRx: aBid, aAskRx: aAsk, aBidTk: null, aAskTk: null, aTkAt: null,
+      bAt: t, bMark: 100, bIndex: 100, bFunding: 0,
+      bBid0: 99.995, bAsk0: 100.00, bBid1k: 99.995, bAsk1k: 100.00, bBid100k: 99.995, bAsk100k: 100.00,
+      bBidRx: 99.995, bAskRx: 100.00, bBidTk: null, bAskTk: null, bTkAt: null,
+      decisionAt: t, aRxAt: t, bRxAt: t, aTkQty: null, bTkQty: null, aTkReceivedAt: null, bTkReceivedAt: null, captureKind: 'aligned',
+    });
+  }
+  const adaptive = {
+    ...DEFAULT_ARB_CONFIG,
+    on: true,
+    profile: 'l2_band' as const,
+    inventoryMode: 'rolling' as const,
+    clipUsd: 100,
+    maxPairNotionalUsd: 500,
+    l2UpperBps: 3,
+    l2LowerBps: 3,
+    l2BandMinBps: 1,
+    l2BandVolMult: 0,
+    l2ShortVolMult: 0,
+    l2BaseEdgeBps: 0.5,
+  };
+  const baseGlobal: GlobalParams = { ...DEFAULT_GLOBAL, windowHours: 2, minSamples: 30, slippageBps: 1, minNetBps: 1 };
+  const symParams: SymbolParams = { ...DEFAULT_SYMBOL, enabled: true, entryBps: 3, exitBps: 1, stopBps: 50 };
+  const fees = { aFeeBps: 0, bFeeBps: 1.1 };
+
+  // 1) 无 meta 传参时 syntheticPair 为 Hyperliquid 腿默认 growthMode='enabled'，净边际 ~6.9 >= minNetBps=1 可正常开仓
+  const resOk = runBacktest(pairKey, 'equity', samples, T0 + 60 * 60_000, T0 + 65 * 60_000, symParams, baseGlobal, fees, adaptive);
+  assert.ok(resOk.open !== null || resOk.summary.trades >= 1, `无 meta 的离线回测在净边际足够时应正常开仓，blocked=${JSON.stringify(resOk.summary.blocked)}`);
+
+  // 2) P2-20：提高 minNetBps 至 10 bps（净边际 ~6.9 < 10）-> l2_band 不得绕过 minNetBps，必须拒开仓并记入 blocked
+  const resTight = runBacktest(pairKey, 'equity', samples, T0 + 60 * 60_000, T0 + 65 * 60_000, symParams, { ...baseGlobal, minNetBps: 10 }, fees, adaptive);
+  assert.equal(resTight.open, null, 'P2-20：l2_band 不得再借 Math.max(minNetBps, ...) 绕过 minNetBps 门禁');
+  assert.equal(resTight.summary.trades, 0);
+
+  // 3) 显式传入 bGrowthMode='disabled' 时须被 growthMode 门禁拦截
+  const resDisabledGrowth = runBacktest(pairKey, 'equity', samples, T0 + 60 * 60_000, T0 + 65 * 60_000, symParams, baseGlobal, fees, adaptive, { bGrowthMode: 'disabled' });
+  assert.equal(resDisabledGrowth.open, null, '显式传入 bGrowthMode=disabled 时须被 growthMode 门禁拦截');
+
+  // 4) P2-21：replay-worker / history-worker / arb-history-worker 均可安全导入并在关闭读事务后算出完整结果
+  const dbFile = join(dir, 'replay.sqlite');
+  const store = openVarLighterStore(dbFile);
+  try {
+    store.addSamples(samples);
+  } finally {
+    store.close();
+  }
+  const replayRes = runReplayJob({ file: dbFile, symbol: pairKey, kind: 'equity', from: T0 + 60 * 60_000, to: T0 + 65 * 60_000, params: symParams, global: baseGlobal, fees });
+  assert.equal(replayRes.samples, 5);
+  const histRes = runHistoryJob({ file: dbFile, symbol: pairKey, kind: 'equity', from: T0 + 60 * 60_000, to: T0 + 65 * 60_000, windowMs: 2 * 3_600_000, minSamples: 30, gapMs: 0, livePair: true, bucket: '1k', entryBps: 3, gapBeforeMs: 180_000 });
+  assert.equal(histRes.samples, 5);
+  const arbRes = runArbHistoryJob({
+    file: dbFile,
+    pair: {
+      key: pairKey,
+      symbol: 'NVDA',
+      name: 'NVDA',
+      kind: 'equity',
+      a: { venue: 'lighter', symbol: 'NVDA', market: { minQuote: 10, fundingHourly: 0 } },
+      b: { venue: 'entropy', symbol: 'NVDA', market: { minQuote: 10, fundingHourly: 0, growthMode: 'enabled' } },
+      ratio: 1,
+    },
+    from: T0 + 60 * 60_000, to: T0 + 65 * 60_000, baselineWindowMs: 2 * 3_600_000, autoWindowMs: 2 * 3_600_000, minSamples: 30, gapMs: 0, gapBeforeMs: 180_000, maxPoints: 100,
+    config: adaptive, globalCosts: { slippageBps: 1, minNetBps: 1 }, liveLimitsSlippageBps: 5, livePerTradeUsd: 100, fees, refEntryBps: 3, closedPositions: [],
+  });
+  assert.ok(arbRes.sampleCount >= 5);
 }));

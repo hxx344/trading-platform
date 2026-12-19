@@ -5,6 +5,7 @@ import { createVarLighterEngine, VarLighterError, type VarLighterEngine } from '
 import type { Connect, FetchLike } from '../varlighter/feeds.ts';
 import { LeadError } from '../varlighter/lead.ts';
 import { OrderBenchError } from '../varlighter/order-bench.ts';
+import { scrub } from '../varlighter/orders.ts';
 import { openVarLighterStore, VARLIGHTER_FILE } from '../varlighter/store.ts';
 import { ParamsError } from '../varlighter/strategy.ts';
 import { createVarQuoter, tokenFileSource, type TokenSource } from '../varlighter/varquote.ts';
@@ -100,7 +101,7 @@ export function openVarLighter(dir: string, options: VarLighterOptions, log: (li
     // 页面录入的实盘凭据放在本服务自己的数据目录里（docs/dexspread.md 第 13 节）。
     return { engine: createVarLighterEngine({ liveKeys: createLiveKeysStore(dir), ...engineOptions, store, log, quoter }), error: null };
   } catch (error) {
-    const message = error instanceof Error ? error.message.slice(0, 200) : String(error);
+    const message = scrub(error instanceof Error ? error.message : String(error));
     // 迁移失败（事务已回滚）等引擎建不起来时也关库，下次启动重试。
     try { store?.close(); } catch { /* 已关闭 */ }
     log(`varlighter: 打不开 ${VARLIGHTER_FILE}，模块停用：${message}`);
@@ -386,7 +387,12 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'order-bench/clear') return { status: 200, body: views.orderBenchClear() };
   } catch (error) {
     const failure = views.failure(error);
-    if (failure.internal) log(`DEX 价差接口 ${path} 出错：${error instanceof Error ? error.message.slice(0, 200) : '未知错误'}`);
+    if (failure.internal) {
+      const detail = path === 'live/keys'
+        ? '凭据保存发生内部错误（细节已脱敏）'
+        : scrub(error instanceof Error ? error.message : '未知错误');
+      log(`DEX 价差接口 ${path} 出错：${detail}`);
+    }
     return { status: failure.status, body: failure.body };
   }
   return { status: 404, body: { code: 'not_found', message: '不存在' } };

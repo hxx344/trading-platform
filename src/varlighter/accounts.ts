@@ -97,7 +97,8 @@ export const ACCOUNT_HISTORY_WINDOW_MS = 30 * 86_400_000;
 export const ACCOUNT_HISTORY_LIMIT = 200;
 
 const ACCOUNT_LIMIT = 2 * 1024 * 1024;
-const MAX_ENTROPY_PAGES = 3;
+const MAX_ENTROPY_REQUESTS = 11;
+const MIN_ENTROPY_SPLIT_MS = 1_000;
 const ENTROPY_FILLS_PAGE = 2000;
 const ENTROPY_FUNDING_PAGE = 500;
 const LIGHTER_PAGE_LIMIT = 100;
@@ -563,13 +564,12 @@ export interface FetchHistoryOptions {
   authToken?: (forceRefresh?: boolean) => Promise<string | null>;
 }
 
-function maxRawTs(list: readonly unknown[]): number | null {
-  let maxTime: number | null = null;
-  for (const item of list) {
-    const ts = isRecord(item) ? normalizeTs(item.time) : null;
-    if (ts !== null && (maxTime === null || ts > maxTime)) maxTime = ts;
+function reachedCutoffDescending(items: readonly { at: number }[], cutoff: number): boolean {
+  if (items.length < 2) return false;
+  for (let i = 1; i < items.length; i++) {
+    if (items[i]!.at > items[i - 1]!.at) return false;
   }
-  return maxTime;
+  return items[0]!.at > items.at(-1)!.at && items.at(-1)!.at < cutoff;
 }
 
 export async function fetchAccountHistory({ fetchImpl, signalFor, venue, accounts, now, marketNames, authToken }: FetchHistoryOptions): Promise<AccountHistorySnapshot> {
@@ -578,35 +578,42 @@ export async function fetchAccountHistory({ fetchImpl, signalFor, venue, account
     const account = venue === 'entropy_scalp' ? accounts.entropy_scalp : venue === 'xyz' ? (accounts.xyz ?? accounts.entropy) : accounts.entropy;
     if (!account) throw new Error('没有配置账户');
     const dex = venue === 'xyz' ? XYZ_ENDPOINTS.dex : ENTROPY_ENDPOINTS.dex;
-    const fetchFills = async (): Promise<{ trades: AccountTrade[]; truncated: boolean }> => {
-      const byId = new Map<string, AccountTrade>();
-      let cursorStart = cutoff, truncated = false;
-      for (let page = 0; page < MAX_ENTROPY_PAGES; page++) {
-        const raw = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signalFor(), ACCOUNT_LIMIT, {}, { type: 'userFillsByTime', user: account.address, startTime: cursorStart, endTime: now });
-        const parsed = parseEntropyTrades(raw, dex, venue);
+    const fetchWindowed = async <T extends { id: string; at: number }>(
+      type: 'userFillsByTime' | 'userFunding',
+      pageLimit: number,
+      parse: (raw: unknown) => T[],
+    ): Promise<{ items: T[]; truncated: boolean }> => {
+      const byId = new Map<string, T>();
+      const queue: [number, number][] = [[cutoff, now]];
+      let requests = 0, truncated = false;
+      while (queue.length > 0) {
+        if (requests >= MAX_ENTROPY_REQUESTS) { truncated = true; break; }
+        const [winStart, winEnd] = queue.shift()!;
+        requests++;
+        const raw = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signalFor(), ACCOUNT_LIMIT, {}, { type, user: account.address, startTime: winStart, endTime: winEnd });
+        const parsed = parse(raw);
         for (const item of parsed) if (item.at >= cutoff && item.at <= now + 60_000) byId.set(item.id, item);
         const list = raw as unknown[];
-        if (list.length < ENTROPY_FILLS_PAGE) break;
-        const maxTime = maxRawTs(list);
-        if (page === MAX_ENTROPY_PAGES - 1 || maxTime === null || maxTime <= cursorStart) { truncated = true; break; }
-        cursorStart = maxTime;
+        if (list.length >= pageLimit) {
+          // 对齐 entropy-cost.ts 的保守时间窗口二分：无论接口在超过单页上限时返回最早还是最新 2000/500 条，都不会静默漏掉另一侧且不误判完整。
+          if (winEnd - winStart >= MIN_ENTROPY_SPLIT_MS) {
+            const mid = Math.floor((winStart + winEnd) / 2);
+            queue.unshift([winStart, mid]);
+            queue.unshift([mid + 1, winEnd]);
+          } else {
+            truncated = true;
+          }
+        }
       }
-      return { trades: [...byId.values()].sort((a, b) => b.at - a.at), truncated };
+      return { items: [...byId.values()].sort((a, b) => b.at - a.at), truncated };
+    };
+    const fetchFills = async (): Promise<{ trades: AccountTrade[]; truncated: boolean }> => {
+      const { items, truncated } = await fetchWindowed('userFillsByTime', ENTROPY_FILLS_PAGE, raw => parseEntropyTrades(raw, dex, venue));
+      return { trades: items, truncated };
     };
     const fetchFunding = async (): Promise<{ funding: AccountFunding[]; truncated: boolean }> => {
-      const byId = new Map<string, AccountFunding>();
-      let cursorStart = cutoff, truncated = false;
-      for (let page = 0; page < MAX_ENTROPY_PAGES; page++) {
-        const raw = await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signalFor(), ACCOUNT_LIMIT, {}, { type: 'userFunding', user: account.address, startTime: cursorStart, endTime: now });
-        const parsed = parseEntropyFunding(raw, dex, venue);
-        for (const item of parsed) if (item.at >= cutoff && item.at <= now + 60_000) byId.set(item.id, item);
-        const list = raw as unknown[];
-        if (list.length < ENTROPY_FUNDING_PAGE) break;
-        const maxTime = maxRawTs(list);
-        if (page === MAX_ENTROPY_PAGES - 1 || maxTime === null || maxTime <= cursorStart) { truncated = true; break; }
-        cursorStart = maxTime;
-      }
-      return { funding: [...byId.values()].sort((a, b) => b.at - a.at), truncated };
+      const { items, truncated } = await fetchWindowed('userFunding', ENTROPY_FUNDING_PAGE, raw => parseEntropyFunding(raw, dex, venue));
+      return { funding: items, truncated };
     };
     const [fillsRes, fundingRes] = await Promise.allSettled([fetchFills(), fetchFunding()]);
     const tradesError = fillsRes.status === 'rejected' ? cleanError(fillsRes.reason) : null;
@@ -648,7 +655,7 @@ export async function fetchAccountHistory({ fetchImpl, signalFor, venue, account
   const rest = LIGHTER_ENDPOINTS[venue].rest;
   const startSec = Math.floor(cutoff / 1000), endSec = Math.floor(now / 1000);
   const [tradesRes, fundingRes, pnlRes] = await Promise.allSettled([
-    readLighterAuthed(fetchImpl, `${rest}/trades?account_index=${account.accountIndex}&sort_by=timestamp&limit=${LIGHTER_PAGE_LIMIT}`, signalFor, authToken)
+    readLighterAuthed(fetchImpl, `${rest}/trades?account_index=${account.accountIndex}&sort_by=timestamp&sort_dir=desc&limit=${LIGHTER_PAGE_LIMIT}`, signalFor, authToken)
       .then(raw => parseLighterTrades(raw, account.accountIndex, marketNames, venue)),
     readLighterAuthed(fetchImpl, `${rest}/positionFunding?account_index=${account.accountIndex}&limit=${LIGHTER_PAGE_LIMIT}`, signalFor, authToken)
       .then(raw => parseLighterFunding(raw, marketNames, venue)),
@@ -666,11 +673,11 @@ export async function fetchAccountHistory({ fetchImpl, signalFor, venue, account
 
   const rawTrades = tradesRes.status === 'fulfilled' ? tradesRes.value.trades : [];
   const windowTrades = rawTrades.filter(item => item.at >= cutoff).sort((a, b) => b.at - a.at);
-  const tradesTruncated = tradesRes.status === 'fulfilled' && tradesRes.value.truncated && rawTrades.every(item => item.at >= cutoff);
+  const tradesTruncated = tradesRes.status === 'fulfilled' && tradesRes.value.truncated && !reachedCutoffDescending(rawTrades, cutoff);
 
   const rawFunding = fundingRes.status === 'fulfilled' ? fundingRes.value.funding : [];
   const windowFunding = rawFunding.filter(item => item.at >= cutoff).sort((a, b) => b.at - a.at);
-  const fundingTruncated = fundingRes.status === 'fulfilled' && fundingRes.value.truncated && rawFunding.every(item => item.at >= cutoff);
+  const fundingTruncated = fundingRes.status === 'fulfilled' && fundingRes.value.truncated && !reachedCutoffDescending(rawFunding, cutoff);
 
   const pnlSeries = pnlRes.status === 'fulfilled' ? pnlRes.value : [];
   return {

@@ -178,14 +178,16 @@ test('WS 生命周期：目录退避重试、动态订退、保活/静默重连�
     s1.open();
     assert.deepEqual(s1.sent, [{ method: 'SUBSCRIBE', params: ['nvdausdt@bookTicker'], id: 1 }]);
 
-    // Valid tick + combined stream format + inverted tick dropped.
+    // Valid tick + combined stream format + inverted tick revokes stale top & closes open segment (P2-22).
     const tTick = clock;
     s1.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '182.10', a: '182.20' });
     s1.push({ stream: 'nvdausdt@bookTicker', data: { e: 'bookTicker', s: 'NVDAUSDT', b: '182.12', a: '182.22' } });
-    s1.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '183.00', a: '182.00' });
-    assert.equal(ticks.length, 2);
     assert.deepEqual(feed.top('NVDAUSDT', clock), { bid: 182.12, ask: 182.22, at: tTick });
     assert.deepEqual(feed.topAt('NVDAUSDT', tTick), { bid: 182.12, ask: 182.22, at: tTick });
+    s1.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '183.00', a: '182.00' });
+    assert.equal(ticks.length, 2);
+    assert.equal(feed.top('NVDAUSDT', clock), null, 'P2-22：倒挂 bookTicker 必须撤销旧一档');
+    assert.equal(feed.topAt('NVDAUSDT', tTick), null, 'P2-22：倒挂 bookTicker 必须关闭当前连续分段');
 
     // B/A parsed into bidQty/askQty; invalid negative qty ignored without dropping price.
     s1.push({ e: 'bookTicker', u: 2, s: 'NVDAUSDT', b: '182.15', B: '12.5', a: '182.25', A: '7.25' });
@@ -933,6 +935,72 @@ test('bookTicker 仅挂单量变化不触发 onTick：改走 onHeartbeat 并照�
     sockets[2]!.push({ e: 'bookTicker', u: 1, s: 'NVDAUSDT', b: '145.01', B: '35', a: '145.02', A: '10', T: clock - 4, E: clock - 1 });
     assert.equal(ticks.length, 4, '退订重订后同价首帧必须触发 onTick');
     assert.equal(heartbeats.length, 1);
+  } finally {
+    feed.close();
+  }
+});
+
+test('R3 P2-22：空价/倒挂撤除旧缓存（尊重 updateId 单调性）；probeClock 首次失败后重试而非静默压制 60s', async () => {
+  let clock = 1_796_400_000_000;
+  let mono = 100_000;
+  let timeProbes = 0;
+  let failTimeProbe = true;
+  const sockets: FakeSocket[] = [];
+  const feed = createBinanceScalpFeed({
+    fetchImpl: (async (url: string) => {
+      if (url.includes('/fapi/v1/time')) {
+        timeProbes++;
+        if (failTimeProbe) return new Response('err', { status: 503 });
+        return Response.json({ serverTime: clock });
+      }
+      return Response.json({
+        serverTime: clock,
+        symbols: [{
+          symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', marginAsset: 'USDT',
+          contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', status: 'TRADING',
+        }],
+      });
+    }) as unknown as typeof fetch,
+    connect: url => { const s = new FakeSocket(url); sockets.push(s); return s; },
+    log: () => {},
+    connections: 2,
+    now: () => clock,
+    monoNow: () => mono,
+    stopSignal: new AbortController().signal,
+  });
+
+  try {
+    feed.setEntropyMarkets([mkMarket('NVDA', 1)]);
+    feed.setActivePairs(['binance:NVDAUSDT|entropy:NVDA']);
+    feed.start();
+    await settle();
+    for (const s of sockets) s.open();
+    // 仅确认槽位 0 订阅（槽位 1 留在待确认状态），确保后续槽位 0 断线时在幸存槽位 1 产生 quoteGap
+    const subId0 = (sockets[0]!.sent.find(m => m.method === 'SUBSCRIBE') as { id: number }).id;
+    sockets[0]!.push({ result: null, id: subId0 });
+
+    // 1) 空价 ("0") 撤除最新一档，但旧 updateId 的空价/倒挂不得撤销更新的合法一档
+    sockets[0]!.push({ e: 'bookTicker', u: 10, s: 'NVDAUSDT', b: '145.00', a: '145.02', T: clock - 5, E: clock - 2 });
+    assert.equal(feed.top('NVDAUSDT', clock)?.bid, 145);
+    sockets[1]!.push({ e: 'bookTicker', u: 9, s: 'NVDAUSDT', b: '0', a: '0', T: clock - 6, E: clock - 3 });
+    assert.equal(feed.top('NVDAUSDT', clock)?.bid, 145, '滞后旧 u 的空价不得撤销更新的合法一档');
+    sockets[0]!.push({ e: 'bookTicker', u: 11, s: 'NVDAUSDT', b: '0', a: '145.02', T: clock - 1, E: clock });
+    assert.equal(feed.top('NVDAUSDT', clock), null, '新 u 的空价必须撤销 latestTops');
+    sockets[0]!.push({ e: 'bookTicker', u: 12, s: 'NVDAUSDT', b: '145.10', a: '145.12', T: clock, E: clock });
+    assert.equal(feed.top('NVDAUSDT', clock)?.bid, 145.1);
+
+    // 2) 唯一已确认槽位 0 断线，在幸存未确认槽位 1 上制造 quoteGap -> 触发首次 probeClock（503 失败）-> 下一次 tick 必须再次探测而非停试 60s
+    sockets[0]!.onclose?.({});
+    feed.tick();
+    await settle();
+    const probesAfterFail = timeProbes;
+    assert.ok(probesAfterFail >= 1, '唯一已确认槽位断线产生 quoteGap 后立即探测一次时间');
+    failTimeProbe = false;
+    clock += 1_500;
+    mono += 1_500;
+    feed.tick();
+    await settle();
+    assert.ok(timeProbes > probesAfterFail, `P2-22：首次 probeClock 失败后下一次 tick 须重试，不得被提前递增的 clockProbeId 压制 60s（${probesAfterFail} -> ${timeProbes}）`);
   } finally {
     feed.close();
   }

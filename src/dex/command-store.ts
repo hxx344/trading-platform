@@ -18,11 +18,13 @@ interface CommandRow extends CommandIdentity {
   rejected?: { status: number; code: string };
 }
 
-interface CommandStorage {
+export interface CommandStorage {
   commandIdentity(primary: string, fallback: string): unknown;
   state<T>(key: string): T | null;
   setState(key: string, value: unknown, at: number): void;
   writeLiveTransaction(write: () => void): void;
+  /** 可选：删除 updated_at < olderThan 的过期命令回执（dexCommand:v1:* / dexCommandReduction:v1:*），返回删除条数。 */
+  pruneCommandStates?(olderThan: number, limit: number): number;
 }
 
 type Project = (operation: DexOperation, reference: string) => unknown;
@@ -54,24 +56,95 @@ function accepted(receipt: TradeRequestReceipt, value?: unknown): TradeRequestRe
 
 const reductionKey = (id: string) => `dexCommandReduction:v1:${id}`;
 
-type Claim = CommandIdentity & { rowKey: string | null };
+type Claim = CommandIdentity & { rowKey: string | null; at: number };
 type Lookup = Claim | null | 'unavailable';
 
-const MAX_RETAINED_CLAIMS = 2_000;
+export const MAX_RETAINED_CLAIMS = 2_000;
+export const MAX_NULL_ROW_CLAIMS = 500;
+export const COMMAND_RETENTION_MS = 90 * 86_400_000;
+const COMMAND_PRUNE_INTERVAL_MS = 3_600_000;
+const COMMAND_PRUNE_BATCH = 200;
 
 export function createDexCommandStore(store: CommandStorage, now: () => number) {
   const retainedClaims = new Map<string, Claim>();
-  function retainClaim(id: string, claim: Claim): void {
+  const storedResults = new Map<string, { key: string; at: number }>();
+  let nullRowClaims = 0;
+  let lastPruneAt = -Infinity;
+
+  function deleteRetained(id: string): void {
+    const existing = retainedClaims.get(id);
+    if (!existing) return;
     retainedClaims.delete(id);
+    if (existing.rowKey === null) nullRowClaims = Math.max(0, nullRowClaims - 1);
+  }
+
+  function retainClaim(id: string, claim: Claim): void {
+    deleteRetained(id);
     retainedClaims.set(id, claim);
+    if (claim.rowKey === null) nullRowClaims++;
+
+    if (nullRowClaims > MAX_NULL_ROW_CLAIMS) {
+      for (const [key, entry] of retainedClaims) {
+        if (entry.rowKey === null) {
+          deleteRetained(key);
+          if (nullRowClaims <= MAX_NULL_ROW_CLAIMS) break;
+        }
+      }
+    }
     if (retainedClaims.size <= MAX_RETAINED_CLAIMS) return;
     for (const [key, entry] of retainedClaims) {
       if (entry.rowKey !== null) {
-        retainedClaims.delete(key);
+        deleteRetained(key);
+        if (retainedClaims.size <= MAX_RETAINED_CLAIMS) break;
+      }
+    }
+    if (retainedClaims.size > MAX_RETAINED_CLAIMS) {
+      for (const key of retainedClaims.keys()) {
+        deleteRetained(key);
         if (retainedClaims.size <= MAX_RETAINED_CLAIMS) break;
       }
     }
   }
+
+  function prune(at = now()): number {
+    const cutoff = at - COMMAND_RETENTION_MS;
+    lastPruneAt = at;
+    let cleaned = 0;
+    if (store.pruneCommandStates) {
+      try {
+        cleaned += Math.max(0, store.pruneCommandStates(cutoff, COMMAND_PRUNE_BATCH));
+      } catch { /* 非关键清理失败不影响主流程 */ }
+    }
+    // 定期裁减超过保留期的历史回执载荷 result（保留身份与 receipt 证明），并回收过期的内存缓存。
+    let trimmed = 0;
+    for (const [id, entry] of storedResults) {
+      if (entry.at >= cutoff || trimmed >= COMMAND_PRUNE_BATCH) break;
+      storedResults.delete(id);
+      try {
+        const current = store.state<CommandRow>(entry.key);
+        if (current && isIdentity(current) && current.result !== undefined) {
+          const compact: CommandRow = {
+            subject: current.subject,
+            operation: current.operation,
+            fingerprint: current.fingerprint,
+            ...(current.receipt !== undefined ? { receipt: current.receipt } : {}),
+            ...(current.rejected !== undefined ? { rejected: current.rejected } : {}),
+          };
+          store.writeLiveTransaction(() => { store.setState(entry.key, compact, current.receipt?.acceptedAt ?? entry.at); });
+          trimmed++;
+        }
+      } catch { /* 忽略清理期瞬态失败 */ }
+    }
+    for (const [id, claim] of retainedClaims) {
+      if (claim.at < cutoff) deleteRetained(id);
+    }
+    return cleaned + trimmed;
+  }
+
+  function maybePrune(at: number): void {
+    if (at - lastPruneAt >= COMMAND_PRUNE_INTERVAL_MS || at < lastPruneAt) prune(at);
+  }
+
   function find(id: string): Lookup {
     const retained = retainedClaims.get(id);
     if (retained) {
@@ -84,7 +157,7 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
       const row = store.commandIdentity(primary, fallback);
       if (row === null) return null;
       if (!record(row) || !isIdentity(row) || (row.key !== primary && row.key !== fallback)) return 'unavailable';
-      const claim = { subject: row.subject, operation: row.operation, fingerprint: row.fingerprint, rowKey: row.key };
+      const claim: Claim = { subject: row.subject, operation: row.operation, fingerprint: row.fingerprint, rowKey: row.key, at: now() };
       retainClaim(id, claim);
       return claim;
     } catch { return 'unavailable'; }
@@ -107,12 +180,13 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
 
   // A null return here means this transaction successfully reserved a previously unused number.
   function reserve(id: string, row: CommandRow, rowKey: string): Lookup {
+    const at = now();
     const observed: { prior: Lookup } = { prior: null };
     store.writeLiveTransaction(() => {
       observed.prior = find(id);
-      if (observed.prior === null) store.setState(rowKey, row, now());
+      if (observed.prior === null) store.setState(rowKey, row, at);
     });
-    if (observed.prior === null) retainClaim(id, { ...row, rowKey });
+    if (observed.prior === null) retainClaim(id, { ...row, rowKey, at });
     return observed.prior;
   }
 
@@ -132,6 +206,8 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
   }
 
   return {
+    prune,
+    retainedCount: () => ({ total: retainedClaims.size, nullRows: nullRowClaims }),
     read(operation: DexOperation, requestId: string, subject: string, project: Project): TradeRequestResolution {
       if (!isDexCommandId(requestId, operation)) return unknownRequest;
       const claim = find(requestId);
@@ -141,6 +217,7 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
 
     async submit(operation: DexOperation, raw: unknown, session: string,
       run: (input: Record<string, unknown>, commit?: DexCommandWrite) => Promise<DexPageAnswer>, project: Project): Promise<DexPageAnswer> {
+      maybePrune(now());
       if (!record(raw) || !isDexCommandId(raw.requestId, operation)) return refused(400, 'request_id', '交易请求编号无效');
       const { requestId, input } = raw;
       if (Object.keys(raw).length !== 2 || !record(input) || Object.hasOwn(input, 'requestId')) {
@@ -192,7 +269,7 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
           if (uncertain !== null) return existingReply(uncertain);
           // With no durable claim, only a validated pure-stop id can prove its intent after restart.
           if (!pureStop) throw error;
-          retainClaim(requestId, { ...row, rowKey: null });
+          retainClaim(requestId, { ...row, rowKey: null, at: now() });
         }
         return reduce(reduction);
       }
@@ -202,7 +279,8 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
       const commit: DexCommandWrite = Object.assign((write: () => void, reference: string, result?: unknown) => {
         if (commitAttempted || !reference) throw new Error('DEX 交易命令提交无效');
         commitAttempted = true;
-        const entry: TradeRequestReceipt = { acceptedAt: now(), reference: { kind: DEX_COMMANDS[operation].reference, id: reference } };
+        const acceptedAt = now();
+        const entry: TradeRequestReceipt = { acceptedAt, reference: { kind: DEX_COMMANDS[operation].reference, id: reference } };
         let businessFailed = false;
         try {
           store.writeLiveTransaction(() => {
@@ -217,6 +295,14 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
           throw error;
         }
         receipt = entry;
+        if (result !== undefined) {
+          storedResults.delete(requestId);
+          storedResults.set(requestId, { key: primary, at: acceptedAt });
+          if (storedResults.size > MAX_RETAINED_CLAIMS) {
+            const oldest = storedResults.keys().next().value;
+            if (oldest !== undefined) storedResults.delete(oldest);
+          }
+        }
       }, { requestId });
 
       let answer: DexPageAnswer;

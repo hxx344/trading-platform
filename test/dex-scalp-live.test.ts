@@ -1102,8 +1102,17 @@ test('R3 故障路径：写盘失败不发单、重启 unknown 查单与账户�
   rebooted.manualClose({ id: rebooted.active()[0]!.id });
   await settle();
   state.clock = T0 + 27_000 + 16 * 60_000;
-  state.resolveQueue.push({ kind: 'unknown', reason: '查不到' });
   state.readFails = true;
+  // P1-31：冷重启单次/二次查单失败不得立即判 stuck，须连续 >=3 次非中止未知核对才判 stuck
+  state.resolveQueue.push({ kind: 'unknown', reason: '查不到' });
+  await rebooted.drive();
+  assert.equal(rebooted.active()[0]!.state, 'closing', '第 1 次查单失败不得直接判 stuck');
+  state.clock += 5_000;
+  state.resolveQueue.push({ kind: 'unknown', reason: '查不到' });
+  await rebooted.drive();
+  assert.equal(rebooted.active()[0]!.state, 'closing', '第 2 次查单失败不得直接判 stuck');
+  state.clock += 5_000;
+  state.resolveQueue.push({ kind: 'unknown', reason: '查不到' });
   await rebooted.drive();
   const stuckPos = rebooted.active()[0]!;
   assert.equal(stuckPos.state, 'stuck');
@@ -2862,4 +2871,232 @@ test('P1-7：剥头皮未知单在活动单、身份冲突与查无叠加外部�
     assert.equal(trader.active()[0]!.state, 'opening', `${label}：严禁按账户差额结单`);
     assert.ok(trader.active()[0]!.pending !== null, `${label}：必须保留 pending 待核对`);
   }
+});
+
+test('R3 P0-10/P2-19：growthMode=null 与 XYZ 同址碰撞均被 openGate 拦截', async t => {
+  const h = setupScalpHarness(t);
+  const { state, setLeadQuote, setEntQuote, settle } = h;
+  const origCand = state.candidates.get(SNDK_BIN.pairKey)!;
+  const preset = SCALP_PRESET_MAP.get('sndk_balanced')!;
+
+  // 1) growthMode === null 且 requireGrowthMode === true -> 必须拦截开仓
+  state.candidates.set(SNDK_BIN.pairKey, {
+    ...origCand,
+    entropy: { ...origCand.entropy, market: { ...origCand.entropy.market, growthMode: null } },
+  });
+  const trader1 = h.build();
+  trader1.updateConfig({
+    on: true,
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS, requireGrowthMode: true },
+    pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 8, windowMs: 1_000, notionalUsd: 500 } },
+  }, k => state.candidates.get(k));
+  state.clock = T0 + 5_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100, T0 + 4_000);
+  setEntQuote('SNDK', 100, T0 + 4_000);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 5_000);
+  setEntQuote('SNDK', 100, T0 + 5_000);
+  const nullGrowthCand = state.candidates.get(SNDK_BIN.pairKey)!;
+  trader1.onLeadTick(nullGrowthCand, T0 + 5_000);
+  await settle();
+  await trader1.idle();
+  assert.equal(state.sent.length, 0, 'growthMode=null 时不得开仓');
+  assert.match(trader1.view().lastSkip?.reason ?? '', /Growth Mode|growthMode/i);
+
+  // 2) 恢复 growthMode=enabled，但 XYZ 地址与剥头皮账户同址 -> openGate 必须拦下
+  state.candidates.set(SNDK_BIN.pairKey, origCand);
+  state.keys = { ...ALL_KEYS, xyz: { address: SCALP_ADDRESS, privateKey: '0x' + '55'.repeat(32) } };
+  state.clock = T0 + 6_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100.4, T0 + 6_000);
+  setEntQuote('SNDK', 100, T0 + 6_000);
+  trader1.onLeadTick(SNDK_BIN, T0 + 6_000);
+  await settle();
+  await trader1.idle();
+  assert.equal(state.sent.length, 0, 'XYZ 同址碰撞时不得发单');
+  assert.match(trader1.view().lastSkip?.reason ?? '', /XYZ/);
+});
+
+test('R3 P1-30：多标的并行时 trail 峰值刷新不触发 hasDirty()，不阻塞另一标的开仓', async t => {
+  const h = setupScalpHarness(t);
+  const { state, setLeadQuote, setEntQuote, settle } = h;
+  const NVDA_BIN = makeCand('NVDAUSDT', 'NVDA', 2);
+  state.candidates.set(NVDA_BIN.pairKey, NVDA_BIN);
+  const trader = h.build();
+  const preset = SCALP_PRESET_MAP.get('sndk_balanced')!;
+  trader.updateConfig({
+    on: true,
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS, maxOpen: 2, maxNotionalUsd: 2_000 },
+    pairs: {
+      [SNDK_BIN.pairKey]: { enabled: true, presetId: preset.id, ...preset.params, exit: 'trail', trailBps: 8, triggerBps: 8, windowMs: 1_000, notionalUsd: 300 },
+      [NVDA_BIN.pairKey]: { enabled: true, presetId: preset.id, ...preset.params, exit: 'trail', trailBps: 8, triggerBps: 8, windowMs: 1_000, notionalUsd: 300 },
+    },
+  }, k => state.candidates.get(k));
+
+  // 1) SNDK 先开多仓
+  state.clock = T0 + 5_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100, T0 + 4_000);
+  setEntQuote('SNDK', 100, T0 + 4_000);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 5_000);
+  setEntQuote('SNDK', 100, T0 + 5_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 5_000);
+  await settle();
+  await trader.idle();
+  assert.equal(trader.active().length, 1);
+
+  // 2) SNDK 领先价走高刷新 bestLeadMid（仅标记 deferredActiveDirty，不置 hasDirty()）
+  state.clock = T0 + 6_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100.35, T0 + 6_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 6_000);
+  assert.equal(trader.active()[0]!.bestLeadMid, 100.35);
+
+  // 3) 未执行 drive() 前，NVDA 收到触发信号：不得被 SNDK 的峰值刷新卡在 hasDirty()！
+  setLeadQuote('NVDAUSDT', 100, T0 + 5_000);
+  setEntQuote('NVDA', 100, T0 + 5_000);
+  setLeadQuote('NVDAUSDT', 100.2, T0 + 6_000);
+  setEntQuote('NVDA', 100, T0 + 6_000);
+  trader.onLeadTick(NVDA_BIN, T0 + 6_000);
+  await settle();
+  await trader.idle();
+  assert.equal(trader.active().length, 2, 'trail 刷新峰值不得阻塞第二标的开仓');
+});
+
+test('R3 P1-31：停机中止（stopped=true）与冷重启前 2 次查单异常不误判 stuck/halt', async t => {
+  const h = setupScalpHarness(t);
+  const { state, setLeadQuote, setEntQuote, settle } = h;
+  const trader = h.build();
+  const preset = SCALP_PRESET_MAP.get('sndk_balanced')!;
+  trader.updateConfig({
+    on: true,
+    limits: DEFAULT_SCALP_LIVE_LIMITS,
+    pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 8, windowMs: 1_000, notionalUsd: 300 } },
+  }, k => state.candidates.get(k));
+
+  state.clock = T0 + 5_000;
+  state.accountAt = state.clock;
+  state.placeQueue.push({ outcome: { kind: 'unknown', reason: 'timeout' }, real: 0 });
+  setLeadQuote('SNDKUSDT', 100, T0 + 4_000);
+  setEntQuote('SNDK', 100, T0 + 4_000);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 5_000);
+  setEntQuote('SNDK', 100, T0 + 5_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 5_000);
+  await settle();
+  await trader.idle();
+  assert.equal(trader.active()[0]!.state, 'opening');
+
+  // 超过 15 分钟且服务停机（state.stopped=true）：连续调用 5 次 drive() 均不得误判 stuck 或 halt
+  state.stopped = true;
+  state.readFails = true;
+  state.clock = T0 + 20 * 60_000;
+  for (let i = 0; i < 5; i++) {
+    state.clock += 5_000;
+    state.resolveQueue.push({ kind: 'unknown', reason: 'aborted' });
+    await trader.drive();
+  }
+  assert.equal(trader.active()[0]!.state, 'opening', '停机中止查单不得推进 stuck');
+  assert.equal(trader.view().halt, null, '停机中止查单不得置 halt');
+
+  // 重启恢复后，第 1 次失败、第 2 次查到成交 -> 恢复成功且不进入 stuck
+  state.resolveQueue.length = 0;
+  state.stopped = false;
+  state.readFails = false;
+  state.accountAt = state.clock;
+  const rebooted = h.build();
+  state.resolveQueue.push({ kind: 'unknown', reason: '冷启动网络抖动' });
+  await rebooted.drive();
+  assert.equal(rebooted.active()[0]!.state, 'opening');
+  state.clock += 10_000;
+  state.accountAt = state.clock;
+  const pendingQty = rebooted.active()[0]!.pending!.qty;
+  state.resolveQueue.push({ kind: 'done', filledQty: pendingQty, avgPrice: null, note: 'recovered', confirmAt: state.clock });
+  await rebooted.drive();
+  const recovered = rebooted.active()[0]!;
+  assert.equal(recovered.state, 'open', '冷重启后第 2 次查单恢复成交不应误判 stuck');
+  assert.equal(recovered.openedAt, T0 + 5_000, 'P2-23：非 sync 恢复应保持 openedAt=pending.sentAt');
+  assert.equal(recovered.orders.at(-1)?.slippageBps, null, 'P2-23：无真实 avgPrice 时 slippageBps 必须为 null');
+});
+
+test('R3 P1-32/P2-23：未反映快照 flip 按全额校验降级平仓；发单前下调名义被 beforeSend 拦截；UTC 回拨保日亏；reconcile 检出未启用遗留仓', async t => {
+  const h = setupScalpHarness(t);
+  const { state, setLeadQuote, setEntQuote, settle } = h;
+  state.available = 400;
+  const trader = h.build();
+  const preset = SCALP_PRESET_MAP.get('sndk_balanced')!;
+  trader.updateConfig({
+    on: true,
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS, maxNotionalUsd: 1_000 },
+    pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: preset.id, ...preset.params, exit: 'flip', triggerBps: 8, exitBps: 8, windowMs: 1_000, notionalUsd: 350 } },
+  }, k => state.candidates.get(k));
+
+  // 1) 开仓 $350（快照时刻 T0 + 4_500，成交确认在 T0 + 5_000 -> 快照尚未反映这笔仓位）
+  state.clock = T0 + 5_000;
+  state.accountAt = T0 + 4_500;
+  setLeadQuote('SNDKUSDT', 100, T0 + 4_000);
+  setEntQuote('SNDK', 100, T0 + 4_000);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 5_000);
+  setEntQuote('SNDK', 100, T0 + 5_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 5_000);
+  await settle();
+  await trader.idle();
+  assert.equal(trader.active().length, 1);
+
+  // 2) 调高目标名义至 $700，保持 read.at = T0 + 4_500 < confirmAt (T0 + 5_000)，触发反向信号：
+  //    因快照未反映原仓位，flip 不得按增量保证金放行，必须降级为 reduceOnly 纯平仓！
+  trader.updateConfig({
+    pairs: { [SNDK_BIN.pairKey]: { notionalUsd: 700 } },
+  }, k => state.candidates.get(k));
+  state.clock = T0 + 6_000;
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 6_000);
+  setEntQuote('SNDK', 100.1, T0 + 6_000);
+  const sentBeforeFlip = state.sent.length;
+  trader.onLeadTick(SNDK_BIN, T0 + 6_000);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, sentBeforeFlip + 1);
+  assert.equal(state.sent.at(-1)!.reduceOnly, true, '未反映快照下 flip 必须降级为 reduceOnly 平仓');
+  assert.equal(trader.active().length, 0);
+
+  // 3) 发单签名后/网络发包前同步下调 notionalUsd 与 maxNotionalUsd（$500 -> $100）-> beforeSend openGuard 必须拦截拒发
+  state.available = 5_000;
+  state.clock = T0 + 12_000;
+  state.accountAt = state.clock;
+  trader.updateConfig({
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS, maxNotionalUsd: 1_000 },
+    pairs: { [SNDK_BIN.pairKey]: { notionalUsd: 500, cooldownSec: 0 } },
+  }, k => state.candidates.get(k));
+  state.beforePlace = () => {
+    trader.updateConfig({
+      limits: { ...DEFAULT_SCALP_LIVE_LIMITS, maxNotionalUsd: 100 },
+      pairs: { [SNDK_BIN.pairKey]: { notionalUsd: 100, cooldownSec: 0 } },
+    }, k => state.candidates.get(k));
+  };
+  setLeadQuote('SNDKUSDT', 100.0, T0 + 11_000);
+  setEntQuote('SNDK', 100.0, T0 + 11_000);
+  setLeadQuote('SNDKUSDT', 100.3, T0 + 12_000);
+  setEntQuote('SNDK', 100.0, T0 + 12_000);
+  const sentBeforeTighten = state.sent.length;
+  trader.onLeadTick(SNDK_BIN, T0 + 12_000);
+  await settle();
+  await trader.idle();
+  state.beforePlace = null;
+  assert.equal(state.sent.length, sentBeforeTighten, 'P2-23：beforeSend 必须拦截发单途中已下调超限的签名委托');
+  assert.equal(trader.active().length, 0);
+
+  // 4) 跨日 UTC 午夜回拨不得清空当日已实现盈亏
+  const prevNet = trader.view().todayNetUsd;
+  state.clock = T0 - 60_000; // 墙钟回拨至前一日
+  assert.equal(trader.view().todayNetUsd, prevNet, '时钟回拨不得清零当日盈亏');
+
+  // 5) P3：reconcile 检出未启用标的的遗留外部持仓并经两次独立快照确认后触发熔断与告警
+  state.book.set('io:STRAY', 2);
+  state.clock = T0 + 120_000;
+  state.accountAt = state.clock;
+  await trader.drive();
+  state.clock = T0 + 190_000;
+  state.accountAt = state.clock;
+  await trader.drive();
+  assert.ok(trader.view().halt?.includes('io:STRAY'), `未启用标的的遗留外部持仓须触发对账熔断，实际 halt=${trader.view().halt}`);
+  assert.ok(trader.alerts().some(a => a.text.includes('io:STRAY')), '未启用标的的遗留外部持仓须产生对账告警');
 });

@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { closeSync, globSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, globSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as requestHttp } from 'node:http';
 import { createServer, type AddressInfo, type Socket } from 'node:net';
 import path from 'node:path';
@@ -15,14 +15,17 @@ import { DEX_CRASH_REPORT_MS, startDex } from '../src/dex/main.ts';
 import { CRASH_FILE } from '../src/crash-guard.ts';
 import { DEX_ALERT_FORWARD_MAX, createDexLink } from '../src/service/dex.ts';
 import { mergeLiveAlerts } from '../src/varlighter/engine.ts';
+import { routePage, type VarLighterViews } from '../src/dex/host.ts';
+import { createVarLighterModule } from '../src/dex/modules.ts';
 import { DB_FILE, KEEP_BACKUPS, exportDb, importDb, tableCounts } from '../src/dex/move-db.ts';
-import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DEX_TOKEN_LEASE_MS, DexError, tokenDigest, type DexStatus, type DexTokenPush } from '../src/dex/protocol.ts';
+import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DEX_RECONCILE_TIMEOUT_MS, DEX_TOKEN_LEASE_MS, DexError, tokenDigest, type DexStatus, type DexTokenPush } from '../src/dex/protocol.ts';
 import { createDexServer } from '../src/dex/server.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { createHarness } from './harness.ts';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
 import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
+import { dexCommandFixtureId } from './dex-command-fixture.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const socketIn = (dir: string, name: string) => process.platform === 'win32' ? `\\\\.\\pipe\\${path.basename(dir)}-${name}` : path.join(dir, `${name}.sock`);
@@ -537,4 +540,181 @@ test('DEX 与行情 CLI 进程在存在 CONNECTING 态 WebSocket 时收到 SIGTE
   // 失败路径：DEX 与行情服务监听到不存在目录时，即使存在 CONNECTING WebSocket 也须迅速以退出码 1 结束。
   await verifyListenFailure('src/dex/main.ts', ['--socket', path.join(dir, 'missing', 'dex.sock'), '--state-dir', dexState]);
   await verifyListenFailure('src/market/main.ts', ['--socket', path.join(dir, 'missing', 'market.sock')]);
+});
+
+test('R3 P1-17：Var token 墙钟回拨立即失效并接受小序号空推送吊销，单调时钟强制 60s 租约', async () => {
+  const dir = makeTempDir('dex-token-rollback-');
+  let wall = 2_000_000;
+  let mono = 10_000;
+  const mod = createVarLighterModule('dex', dir, { ...offline, monoNow: () => mono }, () => {}, () => wall);
+  try {
+    const first: DexTokenPush = { seq: 10, token: 'tok-live', problem: '' };
+    assert.equal(mod.handlers.token(first), true);
+    assert.equal(mod.handlers.tokenDigest(), tokenDigest(first));
+
+    // NTP 墙钟回拨 5 分钟：租约立即失效，执行面重启后的小序号空推送必须立即生效吊销
+    wall -= 5 * 60_000;
+    assert.equal(mod.handlers.tokenDigest(), null, '墙钟回拨后租约应立即失效（fail-closed）');
+    const revoked: DexTokenPush = { seq: 2, token: '', problem: '已吊销' };
+    assert.equal(mod.handlers.token(revoked), true, '回拨失效后应接收更小序号的空 token 吊销推送');
+    assert.equal(mod.handlers.tokenDigest(), tokenDigest(revoked));
+
+    // 正常向前推进单调时钟超 60s（墙钟不变）：同样按单调租约过期
+    const second: DexTokenPush = { seq: 3, token: 'tok-2', problem: '' };
+    assert.equal(mod.handlers.token(second), true);
+    mono += DEX_TOKEN_LEASE_MS + 1;
+    assert.equal(mod.handlers.tokenDigest(), null, '单调时钟超过 60s 租约必须过期');
+  } finally {
+    await mod.run({ stopped: () => true, pause: async () => {} });
+    removeTempDir(dir);
+  }
+});
+
+test('R3 P1-18：DEX 停服有界排空在途写请求并拒绝新请求，卡死连接按 drainMs 强收', async t => {
+  const dir = makeTempDir('dex-drain-', t);
+  const sock1 = socketIn(dir, 'drain-ok');
+  let entered!: () => void;
+  let release!: () => void;
+  const inHandler = new Promise<void>(resolve => { entered = resolve; });
+  const hold = new Promise<void>(resolve => { release = resolve; });
+
+  const dex1 = createDexServer({
+    crash: () => null,
+    accounts: () => ({ accounts: {}, problem: null }),
+    logs: () => [],
+    token: () => true,
+    tokenDigest: () => null,
+    trade: async () => ({ status: 200, body: {} }),
+    page: async () => { entered(); await hold; return { status: 200, body: { committed: true } }; },
+  }, 'test');
+  await new Promise<void>((resolve, reject) => { dex1.server.once('error', reject); dex1.server.listen(sock1, resolve); });
+  const client1 = createDexClient(sock1);
+  t.after(() => { client1.close(); });
+
+  const inflightReq = client1.page({ method: 'POST', path: 'settings', query: [], body: { x: 1 } });
+  await inHandler;
+  assert.equal(dex1.inflightCount(), 1);
+  const closing = dex1.close(1_500);
+  // 停服排空期间拒绝新请求（Windows 命名管道待排空完关闭后拒绝，Unix 立即拒绝），同时允许在途请求写完返回 200
+  const rejectedNew = client1.status();
+  release();
+  const res = await inflightReq;
+  assert.deepEqual(res, { status: 200, body: { committed: true } });
+  await closing;
+  await assert.rejects(rejectedNew);
+  assert.equal(dex1.inflightCount(), 0);
+
+  // 卡死请求必须在 drainMs 上限后被强制关闭，不永久阻塞停服
+  const sock2 = socketIn(dir, 'drain-stuck');
+  let entered2!: () => void;
+  const inHandler2 = new Promise<void>(resolve => { entered2 = resolve; });
+  const dex2 = createDexServer({
+    crash: () => null,
+    accounts: () => ({ accounts: {}, problem: null }),
+    logs: () => [],
+    token: () => true,
+    tokenDigest: () => null,
+    trade: async () => ({ status: 200, body: {} }),
+    page: async () => { entered2(); return new Promise(() => {}); },
+  }, 'test');
+  await new Promise<void>((resolve, reject) => { dex2.server.once('error', reject); dex2.server.listen(sock2, resolve); });
+  const client2 = createDexClient(sock2);
+  t.after(() => { client2.close(); });
+  const stuckReq = client2.page({ method: 'POST', path: 'order-bench/reconcile', query: [], body: {} });
+  await inHandler2;
+  const started = performance.now();
+  await dex2.close(80);
+  assert.ok(performance.now() - started < 1_000, '卡死请求应在有界 drainMs 内强收');
+  await assert.rejects(stuckReq);
+});
+
+test('R3 P1-19：move-db 拒绝符号链接或硬链接 -wal/-shm，且 backupExisting 预检失败不破坏原主库', { skip: process.platform === 'win32' }, t => {
+  const dir = makeTempDir('dex-movedb-side-', t);
+  const srcDir = path.join(dir, 'src'), dstDir = path.join(dir, 'dst'), workDir = path.join(dir, 'work'), decoyDir = path.join(dir, 'decoy');
+  mkdirSync(srcDir); mkdirSync(dstDir); mkdirSync(workDir); mkdirSync(decoyDir);
+  makeDb(srcDir, 5);
+  const archive = exported(srcDir, workDir);
+
+  const initDst = () => {
+    for (const name of readdirSync(dstDir)) rmSync(path.join(dstDir, name), { force: true });
+    const dstDb = new DatabaseSync(path.join(dstDir, DB_FILE));
+    dstDb.exec('PRAGMA journal_mode=DELETE; CREATE TABLE t (v TEXT); INSERT INTO t VALUES (\'orig\');');
+    dstDb.close();
+  };
+  const countT = () => {
+    const db = new DatabaseSync(path.join(dstDir, DB_FILE), { readOnly: true });
+    try { return tableCounts(db).t; } finally { db.close(); }
+  };
+
+  // 1) 目标目录含符号链接 -wal：importDb 须在打开或改名主库前拒绝，原主库保持原位且不留 .tmp
+  initDst();
+  const decoyFile = path.join(decoyDir, 'secret');
+  writeFileSync(decoyFile, 'decoy');
+  symlinkSync(decoyFile, path.join(dstDir, `${DB_FILE}-wal`));
+  assert.throws(() => importFrom(archive, dstDir, '20261126T000001Z'), /符号链接/);
+  assert.equal(existsSync(path.join(dstDir, DB_FILE)), true, '原主库未被提前改名破坏');
+  assert.equal(countT(), 1);
+  assert.equal(readdirSync(dstDir).some(name => name.endsWith('.tmp')), false);
+
+  // 2) 目标目录含硬链接 -shm（nlink > 1）：同样在改名前拒绝，原主库完整无损
+  initDst();
+  const hardSrc = path.join(decoyDir, 'hard');
+  writeFileSync(hardSrc, 'shared');
+  linkSync(hardSrc, path.join(dstDir, `${DB_FILE}-shm`));
+  assert.throws(() => importFrom(archive, dstDir, '20261126T000002Z'), /硬链接/);
+  assert.equal(existsSync(path.join(dstDir, DB_FILE)), true);
+  assert.equal(countT(), 1);
+  assert.equal(readdirSync(dstDir).some(name => name.endsWith('.tmp')), false);
+});
+
+test('R3 P2-18：reconcile 超时 >30s、client.close() 立刻中止 status()、本地 413 附 notSentRequestId、内部日志脱敏', async t => {
+  // 1) order-bench/reconcile 新旧路径均使用 DEX_RECONCILE_TIMEOUT_MS (35s > 30s)
+  assert.ok(DEX_RECONCILE_TIMEOUT_MS > 30_000);
+  assert.equal(pageTimeoutMs({ method: 'POST', path: 'order-bench/reconcile' }), DEX_RECONCILE_TIMEOUT_MS);
+  assert.equal(pageTimeoutMs({ method: 'POST', path: 'commands/v1/order-bench-reconcile' }), DEX_RECONCILE_TIMEOUT_MS);
+
+  // 2) client.close() 立即中止挂起的 status()，不苦等 5s 超时
+  const dir = makeTempDir('dex-ipc-p2-', t);
+  const hangSock = socketIn(dir, 'hang');
+  const rawServer = createServer(socket => { socket.resume(); });
+  await new Promise<void>((resolve, reject) => { rawServer.once('error', reject); rawServer.listen(hangSock, resolve); });
+  t.after(() => { rawServer.close(); });
+  const client = createDexClient(hangSock);
+  const statusP = client.status();
+  const started = performance.now();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  client.close();
+  await assert.rejects(statusP);
+  assert.ok(performance.now() - started < 1_000, 'client.close() 应立即中止在途 status()');
+
+  // 3) 本地 413 过载响应对编号命令附上 notSentRequestId
+  const client2 = createDexClient(hangSock);
+  t.after(() => { client2.close(); });
+  const huge = 'x'.repeat(DEX_INPUT_LIMIT + 1024);
+  const reqId413 = dexCommandFixtureId('settings', { huge });
+  const res413 = await client2.page({
+    method: 'POST',
+    path: 'commands/v1/settings',
+    query: [],
+    tradeSubject: 's'.repeat(43),
+    body: { requestId: reqId413, input: { huge } },
+  });
+  assert.equal(res413.status, 413);
+  assert.equal((res413.body as { notSentRequestId?: string }).notSentRequestId, reqId413);
+
+  // 4) host.ts live/keys 内部错误日志必须脱敏，不得泄露私钥或地址
+  const logs: string[] = [];
+  const secretKey = '0x' + 'ab'.repeat(32);
+  const secretAddr = '0x1234567890abcdef1234567890abcdef12345678';
+  const fakeViews = {
+    liveKeysSave: async () => { throw new Error(`save failed key=${secretKey} addr=${secretAddr}`); },
+    failure: () => ({ status: 500, body: { code: 'internal', message: '内部错误' }, internal: true }),
+  } as unknown as VarLighterViews;
+  const errRes = await routePage(fakeViews, { method: 'POST', path: 'live/keys', query: [], body: {} }, line => logs.push(line));
+  assert.equal(errRes.status, 500);
+  assert.ok(logs.length > 0);
+  for (const line of logs) {
+    assert.ok(!line.includes(secretKey), '日志不得泄露私钥');
+    assert.ok(!line.includes(secretAddr), '日志不得泄露地址');
+  }
 });

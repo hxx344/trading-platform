@@ -3,7 +3,7 @@
 import { computeAdaptiveParams, summarizeSortedArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { adaptivePointFromSnapshot, capArbHistory, type ArbHistoryPoint } from './arb-history.ts';
 import { computeInvAddBps } from './l2-arb.ts';
-import { REGIMES, bothLive, parsePairKey, spreadOf, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Regime, type Sample, type VarPriceSource, type VenueId } from './model.ts';
+import { REGIMES, bothLive, isHyperliquidVenue, parsePairKey, spreadOf, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Regime, type Sample, type VarPriceSource, type VenueId } from './model.ts';
 const ALL_REGIMES: Regime[] = [...REGIMES];
 import { BaselineTracker, L2_BASELINE_WINDOW_HOURS, LIVE_BASELINE_GAP_MS, targetRegimeStats } from './stats.ts';
 import { DEFAULT_SYMBOL, ParamsError, closePosition, closeSpread, confirmOpen, decide, fundingEstimate, markToMarket, openEconomics, openBlocker, openPosition, readGlobalParams, readSymbolParams, type ClosedTrade, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
@@ -53,13 +53,16 @@ export interface AdaptiveBacktestMeta {
   bMinQuote?: number;
 }
 
-function syntheticPair(symbol: string, kind: AssetKind, meta?: AdaptiveBacktestMeta): PairInfo {
+export function syntheticPair(symbol: string, kind: AssetKind, meta?: AdaptiveBacktestMeta): PairInfo {
   const parsed = parsePairKey(symbol);
-  const spec = (venue: VenueId, sym: string, minQuote: number, growthMode?: 'enabled' | 'disabled' | null): MarketSpec => ({
-    venue, symbol: sym, name: sym, id: 0, mark: null, index: null, fundingHourly: null,
-    sizeDecimals: 4, priceDecimals: 4, minBase: 0, minQuote, takerFeeBps: null,
-    ...(growthMode !== undefined && { growthMode }),
-  });
+  const spec = (venue: VenueId, sym: string, minQuote: number, growthMode?: 'enabled' | 'disabled' | null): MarketSpec => {
+    const resolvedGrowth = growthMode !== undefined ? growthMode : (isHyperliquidVenue(venue) ? 'enabled' : undefined);
+    return {
+      venue, symbol: sym, name: sym, id: 0, mark: null, index: null, fundingHourly: null,
+      sizeDecimals: 4, priceDecimals: 4, minBase: 0, minQuote, takerFeeBps: null,
+      ...(resolvedGrowth !== undefined && { growthMode: resolvedGrowth }),
+    };
+  };
   const a = parsed?.a ?? { venue: 'lighter' as VenueId, symbol };
   const b = parsed?.b ?? { venue: 'entropy' as VenueId, symbol };
   return {
@@ -334,7 +337,7 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
                     if (canCrossZeroFlip && openClips.length === 0 && flipUsd >= minClipFloor && effectiveL2.directions.includes(oppDir)) {
                       const flipParams: SymbolParams = { ...oppParams, entryBps: oppOpenEntry, notionalUsd: flipUsd };
                       const flipCostBps = confirmed.spread.buyA - confirmed.spread.sellA;
-                      const flipExpectedNetBps = Math.max(settings.minNetBps, confirmed.deviation - (fees ? fees.aFeeBps + fees.bFeeBps : 0));
+                      const flipExpectedNetBps = confirmed.deviation - (fees ? fees.aFeeBps + fees.bFeeBps : 0);
                       const flipBlock = openBlocker(sample, flipParams, {
                         ...settings,
                         maxOpenPositions: Number.MAX_SAFE_INTEGER,
@@ -419,7 +422,7 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
                 reason = confirmed;
               } else {
                 const econ = openEconomics(confirmed, dirParams, costs, confirmed.spread.varSource === 'token' ? openDec : undefined);
-                const l2Econ = l2Band ? { costBps: econ.costBps, expectedNetBps: Math.max(settings.minNetBps, confirmed.deviation - (fees ? fees.aFeeBps + fees.bFeeBps : 0)) } : econ;
+                const l2Econ = l2Band ? { costBps: econ.costBps, expectedNetBps: confirmed.deviation - (fees ? fees.aFeeBps + fees.bFeeBps : 0) } : econ;
                 reason = openBlocker(sample, dirParams, { ...settings, maxOpenPositions: l2Band ? Number.MAX_SAFE_INTEGER : Math.max(settings.maxOpenPositions, adaptive.maxClipsPerPair), maxTotalNotionalUsd: Math.max(settings.maxTotalNotionalUsd, adaptive.maxPairNotionalUsd) }, {
                   openPositions: openClips.length, openNotionalUsd: usedNotional, dailyNetUsd: dayNet, cooldownUntil, eligible: true, feeUnknown: !fees, fallbackBaseline: l2Band ? false : baseline.fallback,
                   ...l2Econ,

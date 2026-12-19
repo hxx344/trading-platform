@@ -9,19 +9,27 @@ import { parseArgs } from 'node:util';
 import { readComponentBuild } from '../component-build.ts';
 import { crashReportKey, installCrashGuard, readCrashRecord } from '../crash-guard.ts';
 import { createProcessLogRing, teeProcessLogStream, type ProcessLogRing } from '../core/log-ring.ts';
+import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
 import type { VarLighterOptions } from './host.ts';
 import { configuredVenues, guardedAccounts, takeDexKeys } from './keys.ts';
 import { createVarLighterModule } from './modules.ts';
 import type { DexCrashView } from './protocol.ts';
-import { createDexServer } from './server.ts';
+import { createDexServer, DEX_SHUTDOWN_DRAIN_MS } from './server.ts';
+
+const scrubMainError = (error: unknown): string =>
+  redactClientAddresses(redactDiagnostic(error instanceof Error ? error.message : String(error)))
+    .replace(/0x[0-9a-fA-F]{8,}/g, '0x…')
+    .replace(/[0-9a-fA-F]{24,}/g, '…')
+    .replace(/\d{5,}/g, '…')
+    .slice(0, 200);
 
 export const DEX_PROCESS_NAME = 'DEX 价差服务';
 /** 崩溃记录不清除（状态目录只有 DEX 自己写）；只报告这么久以内的，免得每次启动都把很久以前的那次带出去。 */
 export const DEX_CRASH_REPORT_MS = 24 * 3600_000;
 
-/** 起 DEX 服务：打开库、监听套接字、跑采集循环；返回停止函数（等循环关库后才结束）。测试与本地预览在同一进程里调用。 */
-export function startDex({ socket, stateDir, build, options = {}, log, now = Date.now, logRing: givenRing }:
-  { socket: string; stateDir: string; build: string; options?: VarLighterOptions; log?: (line: string) => void; now?: () => number; logRing?: ProcessLogRing }) {
+/** 起 DEX 服务：打开库、监听套接字、跑采集循环；返回停止函数（等在途 IPC 排空与循环关库后才结束）。测试与本地预览在同一进程里调用。 */
+export function startDex({ socket, stateDir, build, options = {}, log, now = Date.now, logRing: givenRing, drainMs = DEX_SHUTDOWN_DRAIN_MS }:
+  { socket: string; stateDir: string; build: string; options?: VarLighterOptions; log?: (line: string) => void; now?: () => number; logRing?: ProcessLogRing; drainMs?: number }) {
   const logRing = givenRing ?? createProcessLogRing({ source: 'dex', capacity: 500, now });
   const sink = log ?? (line => process.stderr.write(`${line}\n`));
   // When main() provides a shared logRing already teeing stdout/stderr, avoid double-recording default stderr writes.
@@ -35,8 +43,13 @@ export function startDex({ socket, stateDir, build, options = {}, log, now = Dat
   const stopping = new AbortController();
   const loop = varlighter.run({ stopped: () => stopped, pause: ms => pause(ms, undefined, { signal: stopping.signal }).catch(() => undefined) });
   const ready = new Promise<void>((resolve, reject) => {
-    service.server.once('error', reject);
+    const onListenError = (error: Error) => reject(error);
+    service.server.once('error', onListenError);
     service.server.listen({ path: socket }, () => {
+      service.server.off('error', onListenError);
+      service.server.on('error', error => {
+        if (!stopped) captureLog(`DEX 套接字运行期错误：${scrubMainError(error)}`);
+      });
       try { if (process.platform !== 'win32') chmodSync(socket, 0o660); resolve(); }
       catch (error) { reject(error as Error); }
     });
@@ -45,9 +58,10 @@ export function startDex({ socket, stateDir, build, options = {}, log, now = Dat
     ready, instance: service.instance,
     stop() {
       stopPromise ??= (async () => {
-        stopped = true; stopping.abort();
         const closed = service.server.listening ? once(service.server, 'close') : Promise.resolve();
-        service.close();
+        // 先停止接收新请求并在有界窗口内排空在途 IPC（保持引擎与 SQLite 打开直至落盘与应答完成），再停主循环关库。
+        await service.close(drainMs);
+        stopped = true; stopping.abort();
         await Promise.allSettled([closed]);
         await loop;
       })();
@@ -84,12 +98,12 @@ function main(): void {
     // Node 24 undici CONNECTING 态 WebSocket 关闭后可能残留长达 10 秒的连接超时句柄；
     // 等 IPC 套接字、采集循环与所有状态库/工作线程彻底关闭后再退出，避免升级重启卡顿。
     void dex.stop()
-      .catch(error => { process.stderr.write(`DEX 价差服务停止出错：${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; })
+      .catch(error => { process.stderr.write(`DEX 价差服务停止出错：${scrubMainError(error)}\n`); process.exitCode = 1; })
       .finally(() => { process.exit(process.exitCode ?? 0); });
   };
   dex.ready.then(() => process.stdout.write('DEX 价差服务已就绪\n'), (error: Error) => {
     if (exiting) return;
-    process.stderr.write(`DEX 价差服务监听失败：${error.message}\n`);
+    process.stderr.write(`DEX 价差服务监听失败：${scrubMainError(error)}\n`);
     shutdown(1);
   });
   process.once('SIGTERM', () => shutdown(0));

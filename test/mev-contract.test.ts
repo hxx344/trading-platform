@@ -415,3 +415,31 @@ test('安全边界：恶意回调全拒绝、未登记 Curve/Balancer 池拒绝�
   assert.equal(overflow.ok, false);
   assert.equal(errorOf(overflow), selector('BadPath()'));
 });
+
+test('中间跳输出超过 int256.max 时进入 V3 与 V4 池须主动以 BadPool() 回滚', async () => {
+  const w = await world();
+  const hugeOut = (1n << 255n) + 10n;
+  await w.must(w.weth, 'mint(address,uint256)', ['address', 'uint'], [w.morpho, 100n]);
+  // curveCryptoPool: reserves=[0, hugeOut], dx=2 -> net=1 -> dy=hugeOut (> int256.max)
+  await w.must(w.usdt, 'mint(address,uint256)', ['address', 'uint'], [w.curveCryptoPool, hugeOut]);
+  await w.must(w.curveCryptoPool, 'sync()');
+
+  // 1) 中间跳输出 > int256.max 进入 V3 池 -> 命中 _swap KIND_V3 保护，返回 BadPool()
+  const v3Overflow = await w.execute(OPERATOR, [
+    [w.curveCryptoPool, w.curveCryptoFactory, w.weth, w.usdt, encodeCurveExtra(0, 1)],
+    [w.v3Pool, w.v3Factory, w.usdt, w.weth, ZERO_BYTES32],
+  ], { flashSource: FLASH_MORPHO, amountIn: 2n });
+  assert.equal(v3Overflow.ok, false);
+  assert.equal(errorOf(v3Overflow), selector('BadPool()'));
+
+  // 2) 中间跳输出 > int256.max 进入 V4 池 -> 命中 _v4ExecSwap 保护，返回 BadPool()
+  await w.must(w.v4Manager, 'initPool((address,address,uint24,int24,address),uint256,uint256)',
+    [{ tuple: ['address', 'address', 'uint', 'int', 'address'] }, 'uint', 'uint'],
+    [[ZERO_ADDRESS, w.usdt, 3000n, 60n, ZERO_ADDRESS], 100n * UNIT, 100n * UNIT]);
+  const v4Overflow = await w.execute(OPERATOR, [
+    [w.curveCryptoPool, w.curveCryptoFactory, w.weth, w.usdt, encodeCurveExtra(0, 1)],
+    [w.v4Manager, w.v4Manager, w.usdt, w.weth, encodeV4Extra(3000, 60, true)],
+  ], { flashSource: FLASH_MORPHO, amountIn: 2n });
+  assert.equal(v4Overflow.ok, false);
+  assert.equal(errorOf(v4Overflow), selector('BadPool()'));
+});

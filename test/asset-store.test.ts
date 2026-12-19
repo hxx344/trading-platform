@@ -516,3 +516,22 @@ test('资产日报原子快照：dailyReportSnapshot 未导入态、缓存失效
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('openAssetDb 预编译语句 LRU 缓存满 256 正常淘汰且 close() 后清理并拒绝复用', () => {
+  const w = workspace();
+  try {
+    w.load();
+    const db = openAssetDb(join(w.dataDir, ASSET_DB_FILE), { mode: 'snapshot' });
+    const stmt0 = db.prepare('SELECT 0 AS v');
+    assert.equal(stmt0.get<{ v: number }>()?.v, 0);
+    // 超过 MAX_CACHED_STATEMENTS(256) 条不同 SQL 正常淘汰旧条目并可重新编译执行
+    for (let i = 1; i <= 270; i++) {
+      assert.equal(db.prepare(`SELECT ${i} AS v`).get<{ v: number }>()?.v, i);
+    }
+    assert.equal(stmt0.get<{ v: number }>()?.v, 0);
+    db.close();
+    assert.throws(() => stmt0.get(), /database is not open|closed/i);
+  } finally {
+    w.done();
+  }
+});

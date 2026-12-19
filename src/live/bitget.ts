@@ -354,6 +354,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         positionModes[symbol] = 'one-way';
         // 先委托后持仓：两次读取之间成交的委托，仍会出现在后读的持仓里。
         const seenOrders = new Set<string>();
+        const checkCursor = createPageCursorGuard('活动委托翻页不前进');
         let cursor: string | undefined;
         for (let page = 0; ; page++) {
           if (page >= MAX_ORDER_PAGES) throw new ShapeError(`活动委托超过 ${MAX_ORDER_PAGES} 页`);
@@ -373,7 +374,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
           }
           if (rows.length < PAGE_SIZE) break;
           const next = identifier(data.endId, '分页游标');
-          if (next === cursor) throw new ShapeError('活动委托翻页不前进');
+          checkCursor(next);
           cursor = next;
         }
       }

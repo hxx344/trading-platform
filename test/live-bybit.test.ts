@@ -433,7 +433,7 @@ test('Bybit 写请求收到 10002 时间戳错误但 result 含非空 orderId �
   assert.equal(venue.count('GET /v5/market/time'), 0);
 });
 
-test('Bybit 写请求拒单核验：普通非零 retCode 夹带 result.orderId 判 uncertain，空对象不为明确拒单', async () => {
+test('Bybit 写请求拒单核验与校时凭据轮换拦截：普通非零 retCode 夹带 orderId 判 uncertain，轮换不重发', async () => {
   assert.equal(isBybitWriteRefusal({}), false, '缺少整数 retCode 的空对象不得判定为明确拒单');
   assert.equal(isBybitWriteRefusal({ retCode: 110007, retMsg: 'Insufficient', result: {} }), true);
   assert.equal(isBybitWriteRefusal({ retCode: 110007, retMsg: 'Insufficient', result: { orderId: 'ord-9' } }), false);
@@ -442,4 +442,17 @@ test('Bybit 写请求拒单核验：普通非零 retCode 夹带 result.orderId �
   await connector.account(binding(), ['CLUSDT'], { signal: signal() });
   venue.script('POST /v5/order/create', () => json({ retCode: 110007, retMsg: 'Insufficient', result: { orderId: 'ord-9' }, retExtInfo: {}, time: NOW }));
   await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
+
+  // 10002 校时期间 apiSecret 轮换 -> 重发前守卫拦截为 rejected，绝不发出第二次写请求
+  const rotVenue = new FakeBybit();
+  const rotCreds = { apiKey: KEY, apiSecret: SECRET };
+  const rotConnector = createBybitConnector({ credentials: () => ({ ...rotCreds }), fetchImpl: rotVenue.fetch, now: () => rotVenue.clock });
+  await rotConnector.account(binding(), ['CLUSDT'], { signal: signal() });
+  rotVenue.script('POST /v5/order/create', () => fail(10002, 'timestamp'));
+  rotVenue.script('GET /v5/market/time', () => {
+    rotCreds.apiSecret = 'rotated-bybit-secret';
+    return ok({ timeSecond: String(Math.floor((NOW + 20_000) / 1000)), timeNano: String((NOW + 20_000) * 1_000_000) });
+  });
+  await assert.rejects(rotConnector.place(binding(), order(), send()), kind('rejected'));
+  assert.equal(rotVenue.count('POST /v5/order/create'), 1, '校时期间凭据轮换后不得重发写请求');
 });

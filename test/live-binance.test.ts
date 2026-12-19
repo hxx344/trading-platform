@@ -472,10 +472,10 @@ test('Binance 写请求收到 -1021 时间戳错误但响应夹带 orderId 时�
   assert.equal(venue.count('GET /fapi/v1/time'), 0);
 });
 
-test('Binance 写请求拒单核验：普通业务码夹带 orderId 判 uncertain，空对象不为纯拒单，分页游标环检测生效', async () => {
+test('Binance 写请求拒单核验与校时凭据轮换拦截：已知拒单码对照、空对象拒绝、分页游标环检测', async () => {
   assert.equal(isPlainCodeMsgRefusal({}), false, '缺少整数 code 的空对象不得判定为明确拒单');
-  assert.equal(isPlainCodeMsgRefusal({ code: -2010, msg: 'rejected' }), true);
-  assert.equal(isPlainCodeMsgRefusal({ code: -2010, msg: 'rejected', orderId: 123 }), false);
+  assert.equal(isPlainCodeMsgRefusal({ code: -2019, msg: 'Margin is insufficient.' }), true);
+  assert.equal(isPlainCodeMsgRefusal({ code: -2019, msg: 'Margin is insufficient.', orderId: 123 }), false);
 
   const guard = createPageCursorGuard();
   guard('cursor-a', 1);
@@ -483,8 +483,25 @@ test('Binance 写请求拒单核验：普通业务码夹带 orderId 判 uncertai
   assert.throws(() => guard('cursor-a', 1), /游标重复/, 'A->B->A 多步游标环必须被阻断');
   assert.throws(() => guard('cursor-c', 0), /空页/, '空页仍有下一页必须被阻断');
 
-  const { venue, connector } = setup();
-  await connector.account(binding(), ['CLUSDT'], { signal: signal() });
-  venue.script('POST /fapi/v1/order', () => json({ code: -2010, msg: 'Order rejected', orderId: 555 }, 400));
-  await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
+  // 真实 KNOWN_REJECTIONS(-2019)：纯 { code, msg } 判 rejected，夹带 orderId 判 uncertain
+  const plain = setup();
+  await plain.connector.account(binding(), ['CLUSDT'], { signal: signal() });
+  plain.venue.script('POST /fapi/v1/order', () => json({ code: -2019, msg: 'Margin is insufficient.' }, 400));
+  await assert.rejects(plain.connector.place(binding(), order(), send()), kind('rejected'));
+
+  const tainted = setup();
+  await tainted.connector.account(binding(), ['CLUSDT'], { signal: signal() });
+  tainted.venue.script('POST /fapi/v1/order', () => json({ code: -2019, msg: 'Margin is insufficient.', orderId: 555 }, 400));
+  await assert.rejects(tainted.connector.place(binding(), order(), send()), kind('uncertain'));
+
+  // -1021 校时期间 apiSecret 轮换 -> 重发前守卫拦截为 rejected，绝不发出第二次写请求
+  const rotated = setup();
+  await rotated.connector.account(binding(), ['CLUSDT'], { signal: signal() });
+  rotated.venue.script('POST /fapi/v1/order', () => json({ code: -1021, msg: 'Timestamp outside recvWindow' }, 400));
+  rotated.venue.script('GET /fapi/v1/time', () => {
+    rotated.credentials.value = { apiKey: KEY, apiSecret: 'rotated-secret' };
+    return json({ serverTime: NOW + 15_000 });
+  });
+  await assert.rejects(rotated.connector.place(binding(), order(), send()), kind('rejected'));
+  assert.equal(rotated.venue.count('POST /fapi/v1/order'), 1, '校时期间凭据轮换后不得重发写请求');
 });

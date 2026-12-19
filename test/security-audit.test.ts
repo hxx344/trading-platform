@@ -1433,6 +1433,8 @@ test('Step-Up 并发防爆破互斥与审计 CSV 前导空白/换行注入中和
     assert.ok(csv.content.includes(`"'=CMD|`), '审计 CSV 导出须对公式字符加单引号中和');
     assert.equal(sanitizeCsvCell("  =CMD|' /C calc'!A0\r\ninjected-row"), `"'  =CMD|' /C calc'!A0 injected-row"`, 'sanitizeCsvCell 须拦截前导空格后的公式字符并折叠换行');
     assert.equal(sanitizeCsvCell('  \tfoo'), `"'  \tfoo"`, 'sanitizeCsvCell 须拦截前导空格后的制表符');
+    assert.equal(sanitizeCsvCell('\u00a0=SUM(1,2)'), `"'${'\u00a0'}=SUM(1,2)"`, 'sanitizeCsvCell 须拦截不换行空格等 Unicode 空白后的公式字符');
+    assert.equal(sanitizeCsvCell('\f+1'), `"'\f+1"`, 'sanitizeCsvCell 须拦截换页符后的公式字符');
 
     const throttle = createPersistentLoginThrottle(secDb.db, { now: () => 1_700_000_000_000 });
     const totp = openTotpManager({ dir, now: () => 1_700_000_000_000, log() {} });

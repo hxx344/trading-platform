@@ -1133,16 +1133,16 @@ market_gid=$(resolve_gid "$MARKET_USER")
 run_py_as_owner() {
   local owner_user=$1 owner_uid=$2 owner_gid=$3 stdin_mode=$4
   shift 4
+  local fd_boot='import os; h = os.fdopen(3, encoding="utf-8"); src = h.read(); h.close(); exec(compile(src, "restore_helper.py", "exec"), {"__name__": "__main__"})'
   if [[ "$TEST_MODE" == 1 ]]; then
     if [[ "$stdin_mode" == pipe ]]; then
-      (cd / && env -i PATH="$PATH" "$PYTHON_BIN" -I -B "$helper_py" "$@")
+      (cd / && env -i PATH="$PATH" "$PYTHON_BIN" -I -B -c "$fd_boot" "$@") 3<"$helper_py"
     else
       (cd / && env -i PATH="$PATH" "$PYTHON_BIN" -I -B - "$@" <"$helper_py")
     fi
     return
   fi
   if [[ "$stdin_mode" == pipe ]]; then
-    local fd_boot='import os; h = os.fdopen(3, encoding="utf-8"); src = h.read(); h.close(); exec(compile(src, "restore_helper.py", "exec"), {"__name__": "__main__"})'
     if command -v setpriv >/dev/null; then
       (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B -c "$fd_boot" "$@") 3<"$helper_py"
     else

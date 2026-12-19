@@ -226,8 +226,18 @@ ro_work="$tmp/ro-work-tmpdir"
 mkdir -p "$ro_work"
 chmod 500 "$ro_work"
 TP_BACKUP_WORK_TMPDIR="$ro_work" run_backup --stamp 20261218T010004Z && status=0 || status=$?
-chmod 700 "$ro_work"
 check 'TP_BACKUP_WORK_TMPDIR 不可写时拒绝静默回退 /tmp' '[[ $status -ne 0 ]] && grep -Eq "禁止静默回退 /tmp|无法在 .* 创建私有暂存目录" "$tmp/out"'
+python3 -I -B - "$root/deploy/backup.sh" "$tmp/extracted-backup-helper.py" <<'PY'
+import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+marker = "<<'TP_BACKUP_PY'\n"
+start = src.index(marker) + len(marker)
+end = src.index("\nTP_BACKUP_PY\n", start)
+open(sys.argv[2], "w", encoding="utf-8").write(src[start:end] + "\n")
+PY
+python3 -I -B "$tmp/extracted-backup-helper.py" snapshot-sqlite "$data_dir/asset.sqlite" "$ro_work" >"$tmp/snap-out" 2>&1 && snap_status=0 || snap_status=$?
+chmod 700 "$ro_work"
+check 'cmd_snapshot_sqlite 遇不可写 TP_BACKUP_WORK_TMPDIR 精确拒绝（禁止静默回退 /tmp）' '[[ $snap_status -ne 0 ]] && grep -q "禁止静默回退 /tmp" "$tmp/snap-out"'
 
 # 5. Retention rotation (--keep 2) preserves unrelated files
 printf 'keep-me\n' >"$backup_dir/unrelated-note.txt"

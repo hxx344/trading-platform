@@ -381,5 +381,27 @@ for (const size of [viewport, mobile]) {
     // 退出链路视图
     await tracePanel.locator('[data-trace-exit]').click();
     await tracePanel.waitFor({ state: 'detached' });
+
+    // P1-1 回归（桌面端）：/api/logs/control 瞬时 500 保留上次控制面日志并标暂不可达；随后 401 会话过期须立即清空旧控制面日志并呈现错误态
+    if (size.width === 1280) {
+      let mode = '500';
+      await page.route('**/api/logs/control*', route => {
+        if (mode === '500') {
+          return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ message: '控制面临时异常' }) });
+        }
+        return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ code: 'session', message: '会话已失效' }) });
+      });
+      await logs.locator('[data-log-source-pill="control"][data-log-source-state="unavailable"]').waitFor({ timeout: 10_000 });
+      await logs.getByText('控制面转发原油下单').waitFor();
+
+      mode = '401';
+      await page.route('**/api/logs?*', route =>
+        route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ code: 'session', message: '会话已失效' }) }),
+      );
+      await logs.locator('[data-log-search]').fill('trigger-expire');
+      await logs.locator('[data-log-submit]').click();
+      await logs.getByText('控制面转发原油下单').waitFor({ state: 'detached', timeout: 5_000 });
+      await logs.getByText('读取日志失败').waitFor({ timeout: 5_000 });
+    }
   });
 }

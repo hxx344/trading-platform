@@ -187,7 +187,7 @@ export function teeProcessLogStream(stream: NodeJS.WriteStream, ring: ProcessLog
 export function neutralizeCsvFormulaText(value: unknown): string {
   const raw = value === null || value === undefined ? '' : String(value);
   const safe = raw.replace(/\r\n|\r|\n/g, ' ');
-  if (/^[ \t]*[\t=+\-@]/.test(safe)) {
+  if (/^[\s]*[\t=+\-@]/.test(safe)) {
     return `'${safe}`;
   }
   return safe;

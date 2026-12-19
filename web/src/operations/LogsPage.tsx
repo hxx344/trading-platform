@@ -81,11 +81,10 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
   const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [controlUnsupported, setControlUnsupported] = useState(false);
-  const lastControlItems = useRef<{ items: LogLine[]; lastSyncAt: number | null }>({ items: [], lastSyncAt: null });
   const exportLock = useRef(false);
 
   // Pull recent control-plane logs via shared useLiveResource (pauses in hidden tabs, backs off on errors,
-  // inherits api()'s bounded timeout & 401 session invalidation, and stops polling permanently on 404).
+  // inherits api()'s bounded timeout & 401/403/423 cache revocation, and stops polling permanently on 404).
   const readControlLogs = useCallback(async (signal: AbortSignal): Promise<ControlFetchState> => {
     try {
       const body = await api<ControlLogsResponse>(`/api/logs/control?limit=${CONTROL_LOG_LIMIT}`, {
@@ -93,19 +92,12 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
         timeoutMs: 10_000,
       });
       if (body && body.available === true && Array.isArray(body.items)) {
-        const items = toControlLogLines(body.items);
-        const lastSyncAt = Date.now();
-        if (!signal.aborted) lastControlItems.current = { items, lastSyncAt };
-        return { status: 'ok', items, lastSyncAt };
+        return { status: 'ok', items: toControlLogLines(body.items), lastSyncAt: Date.now() };
       }
-      if (!signal.aborted) lastControlItems.current = { items: [], lastSyncAt: null };
       return { status: 'unconfigured', items: [] };
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
-        if (!signal.aborted) {
-          setControlUnsupported(true);
-          lastControlItems.current = { items: [], lastSyncAt: null };
-        }
+        if (!signal.aborted) setControlUnsupported(true);
         return { status: 'unsupported', items: [] };
       }
       throw error;
@@ -122,11 +114,12 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
   const controlState = useMemo<ControlFetchState>(() => {
     if (controlUnsupported) return { status: 'unsupported', items: [] };
     if (controlResource.error) {
+      const prevOk = controlResource.data?.status === 'ok' ? controlResource.data : null;
       return {
         status: 'unavailable',
-        items: lastControlItems.current.items,
+        items: prevOk?.items ?? [],
         error: controlResource.error.message,
-        lastSyncAt: lastControlItems.current.lastSyncAt,
+        lastSyncAt: prevOk?.lastSyncAt ?? null,
       };
     }
     return controlResource.data ?? { status: 'idle', items: [] };

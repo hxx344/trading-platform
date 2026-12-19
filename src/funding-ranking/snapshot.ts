@@ -31,6 +31,8 @@ export interface FundingRankingSnapshot {
   /** Time the displayed ranking was calculated, in epoch milliseconds. */
   generatedAt: number;
   coverage: FundingRankingCoverage;
+  /** Full-universe max |annualizedRate| across all eligible contracts before top-30 truncation. */
+  topAbsApr?: number | null;
   rows: FundingRankingRow[];
 }
 
@@ -54,11 +56,15 @@ export function parseFundingRankingSnapshot(value: unknown): FundingRankingSnaps
   if (record(value) && value.schemaVersion === 1 && statuses.has(value.status) && timestamp(value.generatedAt)
     && record(value.coverage) && Array.isArray(value.rows) && value.rows.length <= FUNDING_RANK_LIMIT && value.rows.every(validRow)) {
     const { venues, onlineVenues, contracts, eligible, missing, stale } = value.coverage;
-    if (count(venues) && count(onlineVenues) && onlineVenues <= venues && count(contracts) && count(eligible)
+    const rawTopAbsApr = value.topAbsApr;
+    const validTopAbsApr = rawTopAbsApr === undefined || rawTopAbsApr === null || (rate(rawTopAbsApr) && rawTopAbsApr >= 0);
+    if (validTopAbsApr && count(venues) && count(onlineVenues) && onlineVenues <= venues && count(contracts) && count(eligible)
       && count(missing) && count(stale) && contracts === eligible + missing + stale && value.rows.length === Math.min(eligible, FUNDING_RANK_LIMIT)
       && Boolean(value.rows.length) === (value.status === 'live' || value.status === 'partial' || value.status === 'snapshot')) {
       return { schemaVersion: 1, status: value.status as FundingRankingSnapshot['status'], generatedAt: value.generatedAt,
-        coverage: { venues, onlineVenues, contracts, eligible, missing, stale }, rows: value.rows };
+        coverage: { venues, onlineVenues, contracts, eligible, missing, stale },
+        ...(rawTopAbsApr !== undefined ? { topAbsApr: rawTopAbsApr } : {}),
+        rows: value.rows };
     }
   }
   throw new Error('资金费率排行快照格式无效');

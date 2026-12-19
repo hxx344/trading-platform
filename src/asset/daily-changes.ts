@@ -160,7 +160,13 @@ export async function readDailyChanges(database: ChangeDatabase, now = Date.now(
   const [source, inWindow, before, withdrawals, cashFlows] = await Promise.all([
     database.prepare("SELECT value FROM settings WHERE key = 'source-ledger'").first<{ value: string }>(),
     database.prepare(`SELECT data FROM snapshots WHERE ${DAILY_KEY} AND date >= ? AND date <= ? ORDER BY date`).bind(windowStart, today).all<{ data: string }>(),
-    database.prepare(`SELECT data FROM snapshots WHERE ${DAILY_KEY} AND date < ? ORDER BY date DESC LIMIT 1`).bind(windowStart).first<{ data: string }>(),
+    database.prepare(
+      `SELECT data FROM snapshots
+       WHERE ${DAILY_KEY} AND date < ?
+         AND COALESCE(json_extract(data, '$.future'), 0) = 0
+         AND COALESCE(json_extract(data, '$.archived'), 0) = 0
+       ORDER BY date DESC LIMIT 1`,
+    ).bind(windowStart).first<{ data: string }>(),
     database.prepare("SELECT value FROM settings WHERE key = 'withdrawals'").first<{ value: string }>(),
     database.prepare('SELECT value FROM settings WHERE key = ?').bind(CASH_FLOW_KEY).first<{ value: string }>(),
   ]);
@@ -186,7 +192,13 @@ export async function readLatestDailyChange(database: ChangeDatabase, now = Date
          AND COALESCE(json_extract(data, '$.archived'), 0) = 0
        ORDER BY date DESC LIMIT 10`,
     ).bind(windowStart, today).all<{ data: string }>(),
-    database.prepare(`SELECT data FROM snapshots WHERE ${DAILY_KEY} AND date < ? ORDER BY date DESC LIMIT 1`).bind(windowStart).first<{ data: string }>(),
+    database.prepare(
+      `SELECT data FROM snapshots
+       WHERE ${DAILY_KEY} AND date < ?
+         AND COALESCE(json_extract(data, '$.future'), 0) = 0
+         AND COALESCE(json_extract(data, '$.archived'), 0) = 0
+       ORDER BY date DESC LIMIT 1`,
+    ).bind(windowStart).first<{ data: string }>(),
     database.prepare("SELECT value FROM settings WHERE key = 'withdrawals'").first<{ value: string }>(),
   ]);
 

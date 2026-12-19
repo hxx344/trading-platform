@@ -27,6 +27,8 @@ import { position as makeAssetPosition } from '../src/asset/positions-values.ts'
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
 import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectAssetPositionsView, projectLiveView, projectMakerTelemetryView, projectMakerView, projectScalpProfitView, projectScalpTelemetryView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
 import { FUNDING_ARB_SNAPSHOT_PATH, SNAPSHOT_CACHE_MS, VAR_SCREENER_SNAPSHOT_PATH, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
+import { monitorHttp } from '../src/monitor/http.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
 const ADDRESS = `0x${'cd34'.repeat(10)}`;
@@ -2131,4 +2133,189 @@ test('MCP module_state 全模块补齐：CrossEx/ExDiv/CapYT/FundingArb/TokenReg
     const rej = await call(fakeGet, 'module_state', badBackfill, async () => ['public']);
     assert.equal(rej.result?.isError, true, `非法 backfill 组合应拒绝：${JSON.stringify(badBackfill)}`);
   }
+});
+
+test('MCP snapshot 与 readonly：P1-3 极端负费率 topAbsApr、P1-4 token_regime 上游陈旧识别、P2-1 自定义股本与海力士计价单位、P2-4 应答体积上限 413', async t => {
+  const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0);
+
+  const buildSnap = (routes: Record<string, unknown>) => snapshotFor(async path => {
+    if (path in routes) return routes[path];
+    throw new PlatformError(`missing ${path}`, 404);
+  }, () => nowMs);
+  const allRows = (snap: Snapshot) => snap.groups.flatMap(g => g.rows);
+
+  // 1) P1-3 + P1-4 + P2-1(Hynix USDT vs legacy Hyperliquid USD)
+  const snap1 = await buildSnap({
+    '/api/monitor/perpetual/summary': {
+      status: 'live',
+      quoteUpdatedAt: nowMs - 2_000,
+      liveExchangeCount: 5,
+      onlineExchangeCount: 5,
+      exchangeCount: 5,
+      baseCount: 100,
+      quoteCount: 500,
+    },
+    '/api/monitor/perpetual/funding-ranking': {
+      status: 'live',
+      generatedAt: nowMs - 5_000,
+      coverage: { onlineVenues: 5, eligible: 60 },
+      topAbsApr: 1.85,
+      rows: [{ symbol: 'BTCUSDT', annualizedRate: 0.25 }, { symbol: 'ETHUSDT', annualizedRate: 0.12 }],
+    },
+    '/api/token-regime/state': {
+      generatedAt: nowMs,
+      samplingEnabled: true,
+      lastPollAt: null,
+      sources: [
+        { key: 'sqlite', ok: true, at: nowMs, detail: 'local' },
+        { key: 'monitor_perpetual', ok: false, at: null, detail: 'err' },
+        { key: 'bulk_perp', ok: false, at: null, detail: 'err' },
+      ],
+      kpis: { radarCandidateCount: 0, watchedCount: 0, highRiskOrSqueezeCount: 0, alerts24hCount: 0 },
+      radar: [],
+      watchlist: [],
+    },
+    '/api/monitor/hynix/quote': {
+      fetchedAt: new Date(nowMs - 2_000).toISOString(),
+      status: 'live',
+      source: 'Binance',
+      adr: 210,
+      ordinary: 205,
+      equivalent: 208,
+      spread: 2,
+      premium: 0.96,
+    },
+  })(['market.perpetual', 'market.token_regime', 'market.monitor']);
+
+  const rankRow = allRows(snap1).find(r => r.entity === 'monitor:perpetual' && r.metric === 'funding_ranking.top_abs_apr');
+  assert.ok(rankRow);
+  assert.equal(rankRow.value, 1.85, 'P1-3：优先使用服务端全量 topAbsApr 而非截断后 50 行最大值');
+
+  // P1-3 兼容旧服务端（未返回 topAbsApr）
+  const snapLegacyRank = await buildSnap({
+    '/api/monitor/perpetual/funding-ranking': {
+      status: 'live',
+      generatedAt: nowMs - 5_000,
+      coverage: { onlineVenues: 5, eligible: 2 },
+      rows: [{ symbol: 'BTCUSDT', annualizedRate: 0.25 }, { symbol: 'ETHUSDT', annualizedRate: -0.75 }],
+    },
+  })(['market.perpetual']);
+  assert.equal(allRows(snapLegacyRank).find(r => r.metric === 'funding_ranking.top_abs_apr')?.value, 0.75, 'P1-3：旧服务端缺少 topAbsApr 时回退扫描 rows');
+
+  const regimeUnpolled = allRows(snap1).find(r => r.entity === 'token_regime' && r.metric === 'sampling.enabled');
+  assert.ok(regimeUnpolled);
+  assert.equal(regimeUnpolled.stale, true, 'P1-4：上游未轮询或全失败时即使 generatedAt/sqlite 新鲜也必须判为 stale');
+  assert.equal(regimeUnpolled.asOf, null);
+
+  const hynixBn = allRows(snap1).find(r => r.entity === 'monitor:hynix' && r.metric === 'adr.price');
+  assert.equal(hynixBn?.unit, 'USDT', 'P2-1：Binance 海力士合约计价单位应为 USDT');
+
+  const snapHynixHl = await buildSnap({
+    '/api/monitor/hynix/quote': {
+      fetchedAt: new Date(nowMs - 2_000).toISOString(),
+      status: 'live',
+      source: 'Hyperliquid',
+      adr: 210,
+      ordinary: 205,
+      equivalent: 208,
+      spread: 2,
+      premium: 0.96,
+    },
+  })(['market.monitor']);
+  assert.equal(allRows(snapHynixHl).find(r => r.entity === 'monitor:hynix' && r.metric === 'adr.price')?.unit, 'USD', 'P2-1：Hyperliquid 海力士计价单位应为 USD');
+
+  // P1-4 补测：上游源超过 5 分钟陈旧 -> stale:true；上游源新鲜 -> stale:false 且 asOf 取上游最新时间
+  const snapStaleRegime = await buildSnap({
+    '/api/token-regime/state': {
+      generatedAt: nowMs,
+      samplingEnabled: true,
+      sources: [
+        { key: 'sqlite', ok: true, at: nowMs, detail: 'local' },
+        { key: 'monitor_perpetual', ok: true, at: nowMs - 6 * 60_000, detail: 'old' },
+      ],
+      kpis: { radarCandidateCount: 1, watchedCount: 0, highRiskOrSqueezeCount: 0, alerts24hCount: 0 },
+      radar: [],
+      watchlist: [],
+    },
+  })(['market.token_regime']);
+  const staleRegimeRow = allRows(snapStaleRegime).find(r => r.entity === 'token_regime' && r.metric === 'radar.candidates');
+  assert.equal(staleRegimeRow?.stale, true);
+  assert.equal(staleRegimeRow?.asOf, new Date(nowMs - 6 * 60_000).toISOString());
+
+  const snapFreshRegime = await buildSnap({
+    '/api/token-regime/state': {
+      generatedAt: nowMs,
+      samplingEnabled: true,
+      sources: [
+        { key: 'sqlite', ok: true, at: nowMs, detail: 'local' },
+        { key: 'bulk_perp', ok: true, at: nowMs - 20_000, detail: 'ok' },
+      ],
+      kpis: { radarCandidateCount: 1, watchedCount: 0, highRiskOrSqueezeCount: 0, alerts24hCount: 0 },
+      radar: [],
+      watchlist: [],
+    },
+  })(['market.token_regime']);
+  const freshRegimeRow = allRows(snapFreshRegime).find(r => r.entity === 'token_regime' && r.metric === 'radar.candidates');
+  assert.equal(freshRegimeRow?.stale, false);
+  assert.equal(freshRegimeRow?.asOf, new Date(nowMs - 20_000).toISOString());
+
+  // 2) P2-1 端到端：真实 monitorHttp 将自定义 shares.diluted 注入 /api/monitor/anthropic/quote，MCP snapshot 据此算出折合每股价格
+  const dir = mkdtempSync(join(tmpdir(), 'tp-mcp-p21-'));
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const customDiluted = 20;
+  const monServer = createExecutorServer({
+    executor: h.ex,
+    accessToken: 'p21-access',
+    session: 'p21-session',
+    readTokens: createReadTokens({ dir, log: () => {} }),
+    log: () => {},
+    moduleHttp: registerModuleHttp([monitorHttp({
+      state: () => ({ markets: ['anthropic'], anthropic: { shares: { outstanding: 13.116, diluted: customDiluted } } }),
+      quote: market => market === 'anthropic' ? {
+        fetchedAt: new Date(nowMs - 1_000).toISOString(),
+        status: 'live',
+        binance: { markPx: 200, fundingRate: 0.0001 },
+        xyz: { markPx: 202, fundingRate: 0.0001 },
+        io: { markPx: 4_000, fundingRate: 0.0001 },
+        rh: { markPx: 4_000, fundingRate: 0.0001 },
+      } : null,
+      candles: () => null,
+    })]),
+  });
+  await new Promise<void>(resolve => monServer.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise(resolve => monServer.close(resolve)); h.dispose(); rmSync(dir, { recursive: true, force: true }); });
+  const monBase = `http://127.0.0.1:${(monServer.address() as AddressInfo).port}`;
+  const monCookie = ((await fetch(`${monBase}/login?token=p21-access`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+  const { token: pubToken } = await (await fetch(`${monBase}/api/read-token/generate`, {
+    method: 'POST',
+    headers: { cookie: monCookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ name: 'pub', scopes: ['public'] }),
+  })).json() as { token: string };
+  const pubGet = platformGet({ base: new URL(monBase), token: pubToken });
+  const anthSnap = await snapshotFor(pubGet, () => nowMs)(['market.monitor']);
+  const ioPerShare = allRows(anthSnap).find(r => r.entity === 'monitor:anthropic' && r.metric === 'io.per_share');
+  const rhPerShare = allRows(anthSnap).find(r => r.entity === 'monitor:anthropic' && r.metric === 'rh.per_share');
+  const bnPerShare = allRows(anthSnap).find(r => r.entity === 'monitor:anthropic' && r.metric === 'binance.per_share');
+  assert.equal(ioPerShare?.value, 200, 'P2-1：io:ANTH 须按自定义 shares.diluted=20 折算每股价（4000 / 20 = 200）');
+  assert.equal(rhPerShare?.value, 200, 'P2-1：Lighter RH 须按自定义 shares.diluted=20 折算每股价（4000 / 20 = 200）');
+  assert.equal(bnPerShare?.value, 200, 'P2-1：Binance ANTUSDT 保持 1 股/单位（200 / 1 = 200）');
+
+  // 3) P2-4：platformGet 对 >8 MiB 平台响应返回 413 PlatformError（含 content-length 与 chunked 流式拦截）
+  const bigSrv = createServer((req, res) => {
+    if (req.url === '/api/big-header') {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(9 * 1024 * 1024) });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    const chunk = 'a'.repeat(1024 * 1024);
+    for (let i = 0; i < 9; i++) res.write(chunk);
+    res.end();
+  });
+  await new Promise<void>(resolve => bigSrv.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise(resolve => bigSrv.close(resolve)); });
+  const bigGet = platformGet({ base: new URL(`http://127.0.0.1:${(bigSrv.address() as AddressInfo).port}`), token: 'tok' });
+  await assert.rejects(() => bigGet('/api/big-header'), err => err instanceof PlatformError && err.status === 413);
+  await assert.rejects(() => bigGet('/api/big-stream'), err => err instanceof PlatformError && err.status === 413);
 });

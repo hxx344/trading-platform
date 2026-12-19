@@ -1,6 +1,7 @@
 // 源自工作台 perpetual-price-reader.mjs（c84ba27）。信号组合和同一主机的并发请求间隔复用本地实现。
 import { PRICE_HOUR_MS as HOUR } from './perpetual-price-history.ts';
 import { anySignal } from '../any-signal.mjs';
+import { readBoundedJson } from './perpetual-contracts.mjs';
 import { createHistoryRequestSpacing } from './perpetual-request-spacing.ts';
 
 const SUPPORTED = new Set(['binance', 'aster', 'bybit', 'gate', 'okx', 'bitget', 'hyperliquid', 'entropy']);
@@ -87,7 +88,7 @@ export function createPerpetualPriceReader({ fetchImpl = fetch, clock = Date.now
       const response = await fetchImpl(params ? `${base}?${new URLSearchParams(params)}` : base, { ...init, signal: requestSignal, credentials: 'omit', redirect: 'error', cache: 'no-store' });
       requestSignal.throwIfAborted();
       if (!response.ok) throw Object.assign(Error(`成交价历史请求失败（HTTP ${response.status}）`), { status: response.status });
-      const data = await response.json(); requestSignal.throwIfAborted();
+      const data = await readBoundedJson(response, { maxBytes: 8 * 1024 * 1024, signal: requestSignal }); requestSignal.throwIfAborted();
       return data;
     }
     // Work backwards so recent history becomes available first at the service.

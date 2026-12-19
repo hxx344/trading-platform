@@ -294,3 +294,10 @@ test('权限接口返回空值或字符串时只报告应答无效', async () =>
       error => error instanceof Error && !(error instanceof PositionsPermissionError) && error.message.includes('数据不完整'));
   }
 });
+
+test('#58：AssetStore.binanceDepositConnected 精确反映 Binance 只读连接在线与断开态', async t => {
+  const { store } = await setup(t);
+  assert.equal(store.binanceDepositConnected?.(), true, '已连接有效 Binance 凭据时应返回 true');
+  await store.disconnect({ exchange: 'binance' });
+  assert.equal(store.binanceDepositConnected?.(), false, '断开 Binance 连接后应立即返回 false');
+});

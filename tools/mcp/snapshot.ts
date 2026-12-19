@@ -2,7 +2,7 @@
 // unit, asOf, stale, status) built in the MCP server from routes the token already reads. Every row comes from the
 // tables here, field by field, so a field the platform adds later never shows up by itself. No dependency on
 // readonly.ts: it hands in `read`, which turns each GET into a value or a reason.
-import { ANTHROPIC_LEGS } from '../../src/vendor/anthropic-market.mjs';
+import { ANTHROPIC_LEGS, ANTHROPIC_SHARES, anthropicSharesPerUnit } from '../../src/vendor/anthropic-market.mjs';
 
 export type SnapshotScope = 'system' | 'public';
 export const SNAPSHOT_GROUPS = [
@@ -184,14 +184,23 @@ function quoteRows(market: typeof QUOTE_MARKETS[number], quote: Json, now: numbe
     out.add(entity, 'ratio.cl', '金油比（XAU ÷ WTI）', num(ratio?.cl), 'bbl/oz');
     out.add(entity, 'ratio.bz', '金油比（XAU ÷ Brent）', num(ratio?.bz), 'bbl/oz');
   } else if (market === 'hynix') {
-    out.add(entity, 'adr.price', '海力士 ADR 价格', num(quote.adr), 'USD');
-    out.add(entity, 'ordinary.price', '海力士本股价格', num(quote.ordinary), 'USD');
-    out.add(entity, 'equivalent', '本股折算 ADR 价格', num(quote.equivalent), 'USD');
-    out.add(entity, 'spread', 'ADR − 折算价', num(quote.spread), 'USD');
+    // M-2h: main Hynix quote is Binance USDT contracts (SKHYUSDT / SKHYNIXUSDT); only legacy/Hyperliquid quotes are USD.
+    const unit = quote.source === 'Hyperliquid' ? 'USD' : 'USDT';
+    out.add(entity, 'adr.price', '海力士 ADR 价格', num(quote.adr), unit);
+    out.add(entity, 'ordinary.price', '海力士本股价格', num(quote.ordinary), unit);
+    out.add(entity, 'equivalent', '本股折算 ADR 价格', num(quote.equivalent), unit);
+    out.add(entity, 'spread', 'ADR − 折算价', num(quote.spread), unit);
     out.add(entity, 'premium', 'ADR 溢价', num(quote.premium), '%');
   } else {
+    const rawShares = object(quote.shares);
+    const customDiluted = num(rawShares?.diluted);
+    const customOutstanding = num(rawShares?.outstanding) ?? ANTHROPIC_SHARES.outstanding;
+    const configuredShares = customDiluted !== null
+      ? { outstanding: Math.min(customOutstanding, customDiluted), diluted: customDiluted }
+      : null;
     for (const [name, label, unit, period] of [['binance', 'Binance', 'USDT', '每期'], ['xyz', 'Hyperliquid xyz', 'USD', '每小时'], ['io', 'Hyperliquid io', 'USD', '每小时'], ['rh', 'RH Lighter', 'USD', '每期']] as const) {
-      const shares = ANTHROPIC_LEGS[name].sharesPerUnit, price = num(leg(name)?.markPx);
+      const shares = (configuredShares ? anthropicSharesPerUnit(name, configuredShares) : null) ?? ANTHROPIC_LEGS[name].sharesPerUnit;
+      const price = num(leg(name)?.markPx);
       out.add(entity, `${name}.price`, `Anthropic ${label} 标记价（每单位 ${shares} 股，各场所口径不同，比较用 per_share）`, price, unit);
       out.add(entity, `${name}.per_share`, `Anthropic ${label} 折合每股价格`, price === null ? null : round(price / shares, 6), unit);
       out.add(entity, `${name}.funding`, `Anthropic ${label} 资金费率（${period}）`, num(leg(name)?.fundingRate), 'ratio');
@@ -249,11 +258,16 @@ function fundingRankingRows(ranking: Json, now: number): SnapshotRow[] {
   const out = rows(now, at(ranking.generatedAt), QUOTE_TTL_MS, ranking.status !== 'live' && ranking.status !== 'partial');
   const entity = 'monitor:perpetual';
   const cov = object(ranking.coverage);
-  const list = Array.isArray(ranking.rows) ? ranking.rows : [];
   let topAbsApr: number | null = null;
-  for (const entry of list) {
-    const apr = num(object(entry)?.annualizedRate);
-    if (apr !== null && (topAbsApr === null || Math.abs(apr) > topAbsApr)) topAbsApr = Math.abs(apr);
+  if (Object.hasOwn(ranking, 'topAbsApr')) {
+    const fullTop = num(ranking.topAbsApr);
+    topAbsApr = fullTop !== null ? Math.abs(fullTop) : null;
+  } else {
+    const list = Array.isArray(ranking.rows) ? ranking.rows : [];
+    for (const entry of list) {
+      const apr = num(object(entry)?.annualizedRate);
+      if (apr !== null && (topAbsApr === null || Math.abs(apr) > topAbsApr)) topAbsApr = Math.abs(apr);
+    }
   }
   out.add(entity, 'funding_ranking.venues_online', '资金费排行在线交易所数', num(cov?.onlineVenues), 'count');
   out.add(entity, 'funding_ranking.eligible', '资金费排行有效合约数', num(cov?.eligible), 'count');
@@ -315,10 +329,38 @@ function fundingArbRows(view: Json, now: number): SnapshotRow[] {
 }
 
 function tokenRegimeRows(view: Json, now: number): SnapshotRow[] {
-  const asOf = at(view.generatedAt);
   const kpis = object(view.kpis);
   const enabled = view.samplingEnabled;
-  const out = rows(now, asOf, 5 * 60_000, enabled === false);
+  const hasSources = Array.isArray(view.sources);
+  const hasLastPoll = Object.hasOwn(view, 'lastPollAt');
+  let asOf: number | null;
+  let upstreamUnhealthy = false;
+  if (hasSources || hasLastPoll) {
+    const sourcesList = hasSources
+      ? (view.sources as unknown[]).map(object).filter((s): s is Json => s !== null)
+      : [];
+    const upstream = sourcesList.filter(s => s.key === 'monitor_perpetual' || s.key === 'bulk_perp');
+    const pollItem = sourcesList.find(s => s.key === 'poll');
+    const dexItem = sourcesList.find(s => s.key === 'dexscreener');
+    const times: number[] = [];
+    const pollAt = at(view.lastPollAt);
+    if (pollAt !== null) times.push(pollAt);
+    for (const s of upstream) {
+      const t = at(s.at);
+      if (t !== null) times.push(t);
+    }
+    const dexAt = at(dexItem?.at);
+    if (dexAt !== null) times.push(dexAt);
+    asOf = times.length > 0 ? Math.max(...times) : null;
+    const anyUpstreamOk = upstream.some(s => s.ok === true);
+    const allUpstreamFailed = upstream.length > 0 && !anyUpstreamOk;
+    const neverPolled = upstream.length === 0 && pollAt === null;
+    upstreamUnhealthy = neverPolled || allUpstreamFailed || pollItem?.ok === false
+      || (dexItem?.ok === false && dexItem?.degraded === true && upstream.every(s => s.degraded === true));
+  } else {
+    asOf = at(view.generatedAt);
+  }
+  const out = rows(now, asOf, 5 * 60_000, enabled === false || upstreamUnhealthy);
   const entity = 'token_regime';
   out.add(entity, 'sampling.enabled', '币种阶段采样已开启（1 为是）', typeof enabled === 'boolean' ? (enabled ? 1 : 0) : null, 'bool', enabled === true ? 'ok' : enabled === false ? 'warn' : 'unknown');
   out.add(entity, 'radar.candidates', '初筛雷达候选数', num(kpis?.radarCandidateCount), 'count');

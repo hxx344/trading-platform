@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { rankFunding } from '../src/funding-ranking/rank.ts';
-import { FUNDING_RANKING_OPERATION } from '../src/funding-ranking/snapshot.ts';
+import { FUNDING_RANKING_OPERATION, parseFundingRankingSnapshot } from '../src/funding-ranking/snapshot.ts';
 import { readFundingRankingSnapshot } from '../src/market/funding-ranking-client.ts';
 import { createFundingRankingData } from '../src/market/funding-ranking-data.ts';
 import { createMarketClient, MarketError } from '../src/market/ipc.ts';
@@ -505,4 +505,40 @@ test('createMarketServer().close() 在单模块同步抛错、异步拒绝、延
   await first;
   assert.equal(deferredDone, true);
   assert.equal(settled, true);
+});
+
+test('P1-3：rankFunding 从全量有效合约计算 topAbsApr，极端负费率不被 Top-30 截断遮蔽且兼容旧版快照解析', () => {
+  const now = Date.UTC(2026, 11, 1, 12, 0, 0);
+  const contracts = [
+    ...Array.from({ length: 32 }, (_, i) => ({
+      market: { symbol: `POS${i}USDT`, quoteCurrency: 'USDT' },
+      quote: {
+        exchange: 'bybit', symbol: `POS${i}USDT`, base: `POS${i}`, quoteCurrency: 'USDT', multiplier: 1,
+        bid: 100, ask: 100.1, mark: 100, last: null,
+        fundingRate: 0.0001 + i * 0.00001, fundingIntervalHours: 8, nextFundingAt: now + 3_600_000,
+        fundingAt: now - 1_000, receivedAt: now - 1_000, sourceTime: now - 1_000, transport: 'ws' as const,
+      },
+      observation: { sourceAt: now - 1_000, receivedAt: now - 1_000, transport: 'ws' as const, connected: true },
+    })),
+    {
+      market: { symbol: 'SQUEEZEUSDT', quoteCurrency: 'USDT' },
+      quote: {
+        exchange: 'bybit', symbol: 'SQUEEZEUSDT', base: 'SQUEEZE', quoteCurrency: 'USDT', multiplier: 1,
+        bid: 100, ask: 100.1, mark: 100, last: null,
+        fundingRate: -0.0025, fundingIntervalHours: 8, nextFundingAt: now + 3_600_000,
+        fundingAt: now - 1_000, receivedAt: now - 1_000, sourceTime: now - 1_000, transport: 'ws' as const,
+      },
+      observation: { sourceAt: now - 1_000, receivedAt: now - 1_000, transport: 'ws' as const, connected: true },
+    },
+  ];
+  const snap = rankFunding([{ id: 'bybit', name: 'Bybit', online: true, failed: false, contracts }], now);
+  assert.equal(snap.coverage.eligible, 33);
+  assert.equal(snap.rows.length, 30);
+  assert.equal(snap.rows.some(r => r.symbol === 'SQUEEZEUSDT'), false, '前 30 条均为正费率，极端负费率已被截出 rows');
+  const expectedAbsApr = Math.abs(-0.0025 * 3 * 365);
+  assert.ok(Math.abs((snap.topAbsApr ?? 0) - expectedAbsApr) < 1e-9, `topAbsApr 应覆盖全量负费率：${snap.topAbsApr}`);
+  const parsed = parseFundingRankingSnapshot(snap);
+  assert.equal(parsed.topAbsApr, snap.topAbsApr);
+  const { topAbsApr: _omitted, ...legacy } = snap;
+  assert.equal(parseFundingRankingSnapshot(legacy).topAbsApr, undefined, '旧版不含 topAbsApr 的快照仍兼容解析');
 });

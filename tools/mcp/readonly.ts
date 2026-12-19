@@ -102,6 +102,52 @@ export class PlatformError extends Error {
   constructor(message: string, status = 0, retryAfter: number | null = null, code: string | null = null) { super(message); this.status = status; this.retryAfter = retryAfter; this.code = code; }
 }
 
+const MAX_PLATFORM_BODY_BYTES = 8 * 1024 * 1024;
+
+async function readBoundedText(response: Response, maxBytes: number, signal?: AbortSignal): Promise<string> {
+  const rawLen = response.headers?.get?.('content-length');
+  if (rawLen !== null && rawLen !== undefined) {
+    const trimmed = rawLen.trim();
+    if (trimmed && (!/^\d+$/.test(trimmed) || Number(trimmed) > maxBytes)) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new PlatformError('平台应答超过大小上限', 413);
+    }
+  }
+  if (typeof response.body?.getReader !== 'function') {
+    const text = await response.text().catch(() => '');
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new PlatformError('平台应答超过大小上限', 413);
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let finished = false;
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    for (;;) {
+      if (signal?.aborted) throw new PlatformError('无法连接平台：超时');
+      const chunk = await reader.read();
+      if (chunk.done) { finished = true; break; }
+      size += chunk.value.byteLength;
+      if (size > maxBytes) {
+        throw new PlatformError('平台应答超过大小上限', 413);
+      }
+      chunks.push(Buffer.from(chunk.value));
+    }
+  } catch (error) {
+    if (error instanceof PlatformError) throw error;
+    return '';
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    if (!finished) cancel();
+    reader.releaseLock();
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks, size));
+}
+
 /**
  * A GET with the token, with:
  * - bounded concurrency semaphore (starts at 2 for older platforms, adapts up to /api/read-token/self limits.concurrent),
@@ -147,9 +193,9 @@ export function platformGet({ base, token }: { base: URL; token: string }, fetch
       const cached = etagCache.get(path);
       if (cached) { etagCache.delete(path); etagCache.set(path, cached); }
       let response: Response;
+      const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
       try {
         let url = new URL(path, source);
-        const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
         const headers: Record<string, string> = {
           authorization: `Bearer ${token}`,
           accept: 'application/json',
@@ -179,7 +225,7 @@ export function platformGet({ base, token }: { base: URL; token: string }, fetch
         return cached.value;
       }
       if (response.status === 401) clearCache();
-      const text = await response.text().catch(() => '');
+      const text = await readBoundedText(response, MAX_PLATFORM_BODY_BYTES, signal);
       let body: unknown = null;
       if (text) { try { body = JSON.parse(text); } catch { body = null; } }
       if (response.ok && body !== null) {

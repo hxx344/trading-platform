@@ -1,6 +1,7 @@
 // 复制自 project-aggregation 工作台 modules/monitor/server/perpetual-metrics-reader.mjs（提交 c84ba27），只改导入路径，AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）。
 import { PERPETUAL_MARKET_METRICS_REFRESH_MS } from './perpetual-market-metrics.ts';
 import { anySignal } from '../any-signal.mjs';
+import { readBoundedJson } from './perpetual-contracts.mjs';
 
 const STEP = 300_000, DAY = 86_400_000;
 const LIGHTER_HOSTS = { lighter: 'https://mainnet.zklighter.elliot.ai', 'rh-lighter': 'https://api.rh.lighter.xyz' };
@@ -201,7 +202,7 @@ export function createPerpetualMetricsReader({ fetchImpl = fetch, clock = Date.n
         }
         throw error;
       }
-      const data = await response.json(); requestSignal.throwIfAborted();
+      const data = await readBoundedJson(response, { maxBytes: 8 * 1024 * 1024, signal: requestSignal }); requestSignal.throwIfAborted();
       return { data, fetchedAt: clock() };
     });
   }

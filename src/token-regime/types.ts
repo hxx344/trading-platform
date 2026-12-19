@@ -419,6 +419,7 @@ export interface TokenRegimeAlertsSummary {
 
 export interface TokenRegimeStateView {
   generatedAt: number;
+  lastPollAt?: number | null;
   samplingEnabled: boolean;
   storageAvailable: boolean;
   storageError: string | null;

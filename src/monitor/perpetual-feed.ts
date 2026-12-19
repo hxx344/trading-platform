@@ -91,6 +91,8 @@ export function createPerpetualFeed({
   // A sparse update can clear or replace the next batch's funding observation before
   // publication. The current batch must retain its own connection until it is retired.
   const committedFunding = new Map<string, FundingObservation>();
+  const markOwners = new Map<string, number>();
+  const pendingMarkOwners = new Map<string, number>();
   const quotes = new Map<string, PerpetualQuote>(), pendingQuotes = new Map<string, PerpetualQuote>(), pendingCatalogRevs = new Map<string, number>();
   const dirty = new Set<string>(), listeners = new Set<(event: FeedEvent) => void>();
   const sides = new Map<string, { bid?: BookSide; ask?: BookSide }>();
@@ -152,15 +154,26 @@ export function createPerpetualFeed({
       if (quote) {
         updated.push(quote);
         const observation = committedFunding.get(key);
-        if (observation && observation.sourceAt !== null) {
+        if (observation) {
           if (!active) {
             active = new Set<number>();
             for (const c of connections) if (!c.closed && c.socket?.readyState === 1) active.add(c.id);
           }
-          fundingTimes.push(active.has(observation.connectionId)
-            && observation.sourceAt === fundingRateSourceAt(quote) && observation.sourceAt <= observation.receivedAt + 1_000
-            && quote.fundingAt === Math.min(observation.sourceAt, observation.receivedAt)
-            && quote.fundingRate === observation.rate ? observation.sourceAt : null);
+          if (active.has(observation.connectionId) && quote.fundingRate === observation.rate) {
+            if (observation.sourceAt !== null) {
+              fundingTimes.push(observation.sourceAt === fundingRateSourceAt(quote)
+                && observation.sourceAt <= observation.receivedAt + 1_000
+                && quote.fundingAt === Math.min(observation.sourceAt, observation.receivedAt)
+                ? observation.sourceAt : null);
+            } else if (observation.receivedAt > 0 && quote.fundingAt === observation.receivedAt) {
+              // Clockless WS funding shard (e.g. Hyperliquid/Entropy activeAssetCtx): negative receivedAt signals live shard for liveQuotes() while fundingQuote() still requires positive venue clock.
+              fundingTimes.push(-observation.receivedAt);
+            } else {
+              fundingTimes.push(null);
+            }
+          } else {
+            fundingTimes.push(null);
+          }
         } else {
           fundingTimes.push(null);
         }
@@ -181,6 +194,8 @@ export function createPerpetualFeed({
     pendingQuotes.delete(key);
     pendingCatalogRevs.delete(key);
     committedFunding.delete(key);
+    markOwners.delete(key);
+    pendingMarkOwners.delete(key);
     sides.delete(key);
     states.get(exchange)?.funding.delete(symbol);
     dirty.add(key);
@@ -259,9 +274,12 @@ export function createPerpetualFeed({
       const observation = st?.funding.get(quote.symbol);
       if (observation) committedFunding.set(key, observation);
       else committedFunding.delete(key);
+      const pendingMark = pendingMarkOwners.get(key);
+      if (pendingMark !== undefined) markOwners.set(key, pendingMark);
+      else if (committed.mark === null) markOwners.delete(key);
       changedQuote(key, committed);
     }
-    pendingQuotes.clear(); pendingCatalogRevs.clear();
+    pendingQuotes.clear(); pendingCatalogRevs.clear(); pendingMarkOwners.clear();
     sweepStale(now);
     drainDirty(observationIntervalMs <= 0);
     publishVenues(publish, false);
@@ -300,6 +318,15 @@ export function createPerpetualFeed({
           lost.add(key);
         }
       }
+      for (const [key, connId] of markOwners) {
+        if (connId === connection.id) {
+          markOwners.delete(key);
+          lost.add(key);
+        }
+      }
+      for (const [key, connId] of pendingMarkOwners) {
+        if (connId === connection.id) pendingMarkOwners.delete(key);
+      }
       for (const [key, owner] of sides) {
         if (owner.bid?.connection !== connection && owner.ask?.connection !== connection) continue;
         if (owner.bid?.connection === connection) delete owner.bid;
@@ -334,6 +361,11 @@ export function createPerpetualFeed({
           if (next.fundingRate === null) state.funding.delete(update.symbol);
           else if (next.fundingAt !== previous?.fundingAt || next.fundingRate !== previous?.fundingRate || fundingSource !== fundingRateSourceAt(previous)) {
             state.funding.set(update.symbol, { rate: next.fundingRate, connectionId: connection.id, sourceAt: fundingSource, receivedAt: now, transport });
+          }
+          if (update.mark != null && update.mark === next.mark && next.markAt === stamped) {
+            pendingMarkOwners.set(key, connection.id);
+          } else if (next.mark === null) {
+            pendingMarkOwners.delete(key);
           }
           if (update.bid != null || update.ask != null) {
             let owner = sides.get(key);
@@ -583,7 +615,7 @@ export function createPerpetualFeed({
     for (const item of discoveries.values()) item.controller.abort();
     discoveries.clear();
     for (const connection of [...connections]) connection.dispose();
-    quotes.clear(); committedFunding.clear(); pendingQuotes.clear(); pendingCatalogRevs.clear(); dirty.clear(); sides.clear(); pollBudgets.clear();
+    quotes.clear(); committedFunding.clear(); markOwners.clear(); pendingMarkOwners.clear(); pendingQuotes.clear(); pendingCatalogRevs.clear(); dirty.clear(); sides.clear(); pollBudgets.clear();
     states = fresh();
   }
   return {
@@ -591,13 +623,43 @@ export function createPerpetualFeed({
       for (const item of connections) if (item.exchange === exchange && item.socket?.readyState === 1) return true;
       return false;
     },
+    isFundingLive(key: string): boolean {
+      const saved = committedFunding.get(key);
+      if (!saved) return false;
+      for (const item of connections) if (item.id === saved.connectionId && !item.closed && item.socket?.readyState === 1) return true;
+      return false;
+    },
+    isMarkLive(key: string): boolean {
+      const connId = markOwners.get(key);
+      if (connId === undefined) return false;
+      for (const item of connections) if (item.id === connId && !item.closed && item.socket?.readyState === 1) return true;
+      return false;
+    },
     quote: (exchange: string, symbol: string) => quotes.get(`${exchange}:${symbol}`),
     market: (exchange: string, symbol: string) => states.get(exchange)?.markets?.get(symbol),
-    /** Committed public funding quotes from online venues, matching the monitor's live feed. */
+    /** Committed public funding quotes from online venues, stripping funding/mark from disconnected shards. */
     liveFundingQuotes(): PerpetualQuote[] {
-      const online = onlineExchanges();
+      const online = new Set<string>(), active = new Set<number>();
+      for (const item of connections) {
+        if (!item.closed && item.socket?.readyState === 1) { online.add(item.exchange); active.add(item.id); }
+      }
       const out: PerpetualQuote[] = [];
-      for (const quote of quotes.values()) if (online.has(quote.exchange)) out.push(quote);
+      for (const [key, quote] of quotes) {
+        if (!online.has(quote.exchange)) continue;
+        const obs = committedFunding.get(key);
+        const fundingLive = !!obs && active.has(obs.connectionId) && quote.fundingRate === obs.rate;
+        const markConn = markOwners.get(key);
+        const markLive = markConn !== undefined && active.has(markConn);
+        if (fundingLive && (markLive || quote.mark === null)) {
+          out.push(quote);
+        } else {
+          out.push({
+            ...quote,
+            ...(fundingLive ? {} : { fundingRate: null, nextFundingAt: null, fundingAt: undefined }),
+            ...(markLive ? {} : { mark: null, markAt: undefined }),
+          });
+        }
+      }
       return out;
     },
     fundingView() {

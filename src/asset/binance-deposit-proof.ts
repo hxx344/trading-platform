@@ -18,6 +18,6 @@ export function createBinanceDepositSource(connection: () => WalletConnection | 
     throttleDelay: e => e instanceof BinanceReadThrottle ? e.delay : 0,
     networks: readBinanceDepositNetworks, address: readBinanceDepositAddress,
   }, connection, unseal, fetcher, now);
-  return { binanceDepositProof: source.proof, binanceDepositCurrent: source.current, binanceDepositRecipient: source.recipient,
+  return { binanceDepositConnected: source.connected, binanceDepositProof: source.proof, binanceDepositCurrent: source.current, binanceDepositRecipient: source.recipient,
     watchReconnect: source.watchReconnect, reset: source.reset, close: source.close };
 }

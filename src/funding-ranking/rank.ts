@@ -53,9 +53,14 @@ export function rankFunding(venues: FundingVenue[], now: number): FundingRanking
   }
   rows.sort((left, right) => right.rate8h - left.rate8h || compareText(left.exchange, right.exchange) || compareText(left.symbol, right.symbol));
   coverage.eligible = rows.length;
+  let topAbsApr: number | null = null;
+  for (const row of rows) {
+    const abs = Math.abs(row.annualizedRate);
+    if (topAbsApr === null || abs > topAbsApr) topAbsApr = abs;
+  }
   const allOnline = coverage.onlineVenues === coverage.venues;
   let status: FundingRankingSnapshot['status'] = 'connecting';
   if (rows.length) status = allOnline && rows.length === coverage.contracts ? 'live' : 'partial';
   else if (coverage.stale || (coverage.contracts && allOnline) || (venues.length && venues.every(venue => venue.failed))) status = 'unavailable';
-  return { schemaVersion: 1, status, generatedAt: now, coverage, rows: rows.slice(0, FUNDING_RANK_LIMIT) };
+  return { schemaVersion: 1, status, generatedAt: now, coverage, topAbsApr, rows: rows.slice(0, FUNDING_RANK_LIMIT) };
 }

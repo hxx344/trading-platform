@@ -16,7 +16,11 @@ type MonitorMarket = keyof typeof MONITOR_NAMES;
 const answer = (status: number, body: unknown): ModuleJsonReply => ({ status, body });
 
 export interface MonitorHttpViews {
-  state(): { markets: readonly string[]; controls?: Partial<Record<keyof typeof MONITOR_NAMES, { enabled: boolean; revision: number }>> }; quote(market: CandleMarket): unknown; candles(market: CandleMarket, days: number | null): unknown;
+  state(): {
+    markets: readonly string[];
+    anthropic?: { shares?: { outstanding: number; diluted: number } } | null;
+    controls?: Partial<Record<keyof typeof MONITOR_NAMES, { enabled: boolean; revision: number }>>;
+  }; quote(market: CandleMarket): unknown; candles(market: CandleMarket, days: number | null): unknown;
   /** The settled funding history of oil or Hynix (M-2d); before any settlement `{ notReady: <reason> | null }`. */
   funding?(market: 'oil' | 'hynix'): unknown;
   /** M-2c: one exchange's comparison row, read on demand; undefined when the market is not configured; rejects with the page's reason. */
@@ -274,7 +278,12 @@ export function monitorHttp(monitor: MonitorHttpViews | undefined): ModuleHttp {
       if (read === 'quote') {
         const quote = monitor.quote(market);
         if (quote === undefined) return answer(404, { code: 'not_found', message: `本服务没有配置${name}行情监控` });
-        return quote === null ? answer(503, { code: 'not_ready', message: `尚未取得${name}报价，后台正在采集` }) : answer(200, quote);
+        if (quote === null) return answer(503, { code: 'not_ready', message: `尚未取得${name}报价，后台正在采集` });
+        if (market === 'anthropic' && typeof quote === 'object' && !Array.isArray(quote)) {
+          const shares = monitor.state().anthropic?.shares;
+          if (shares) return answer(200, { ...(quote as Record<string, unknown>), shares });
+        }
+        return answer(200, quote);
       }
       const days = url.searchParams.get('days');
       if (days !== null && (!/^[1-9]\d{0,2}$/.test(days) || Number(days) > MONITOR_MAX_DAYS)) return answer(400, { code: 'invalid_days', message: `days 须为 1–${MONITOR_MAX_DAYS} 的整数` });

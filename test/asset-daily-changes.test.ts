@@ -742,4 +742,12 @@ test('readLatestDailyChange 与 readDailyChanges().days[0] 数值口径严格一
   await insert('2026-10-21', daily('2026-10-21', 135));
   await insert('2026-10-22', { id: 'daily-2026-10-22', date: '2026-10-22', total: 150, assets: [row('row-1', 'bybit', 125), row('row-w', '出金', 25)] });
   await assertParity('多日快照含嵌入式出金行');
+
+  // 4. P3-3：窗口前存在归档或未来快照时，before 锚点查询必须过滤并选到更早的真实快照
+  await insert('2026-07-24', { ...daily('2026-07-24', 99999), archived: true });
+  await insert('2026-07-25', { ...daily('2026-07-25', 88888), future: true });
+  await assertParity('窗前存在归档与未来快照时跳过并复用真实更早锚点');
+  const fullWithDirtyBefore = await readDailyChanges(database, now);
+  const earliestDay = fullWithDirtyBefore.days[fullWithDirtyBefore.days.length - 1]!;
+  assert.equal(earliestDay.previousDate, '2026-07-20', '窗前锚点必须跳过归档/未来快照命中 2026-07-20');
 });

@@ -7,6 +7,7 @@
 // Bitget: https://www.bitget.com/zh-CN/api-doc/common/apidata/Long-Short
 // Gate: https://www.gate.com/docs/developers/apiv4/zh_CN/futures/#listfuturescontractstats
 import { anySignal } from '../any-signal.mjs';
+import { readBoundedJson } from './perpetual-contracts.mjs';
 
 const SCOPE = '合约全体持仓账户（5 分钟）';
 const MAX_FUTURE_MS = 5_000;
@@ -142,7 +143,7 @@ export async function fetchPositioning(quote, { fetchImpl = fetch, signal, now =
     throw error;
   }
   let body;
-  try { body = await response.json(); }
+  try { body = await readBoundedJson(response, { maxBytes: 4 * 1024 * 1024, signal: requestSignal }); }
   catch { throw upstreamError(quote.exchange, '响应不是有效 JSON', 502); }
   const error = apiError(quote.exchange, body);
   if (error) throw error;

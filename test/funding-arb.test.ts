@@ -1808,6 +1808,7 @@ test('#232 读取时按各字段来源 TTL 重新判龄：5 秒缓存跨 TTL、T
   detailAwaitAdvanceMs = 0;
   assert.equal(awaited.capturedAt, tDet, 'detail await 后不得刷新 capturedAt');
   assert.equal(awaited.selectedPair, null, 'detail await 跨过资金费 TTL 后 selectedPair 必须撤下');
+  assert.equal(awaited.tracking, null, 'detail await 跨过资金费 TTL 后 tracking 必须按重判龄后的 legs 返回 null（P2-2）');
   assert.equal(awaited.betterLeg, null);
   assert.deepEqual(awaited.legs.map(l => l.venue), ['bybit'], 'detail legs 矩阵须按 settledTs 剔除过期腿');
   assert.equal(awaited.legs[0]!.bid, null, 'detail legs 矩阵须按 settledTs 剥离过期盘口');
@@ -1842,4 +1843,111 @@ test('buildFundingArbSnapshot 忽略过期 Var WS livePrice 并回退新鲜 REST
   assert.ok(varLeg);
   assert.equal(varLeg.mark, 1.25, '过期 livePrice 不得覆盖新鲜 REST markPrice');
   assert.equal(varLeg.markAt, now - 2_000);
+});
+
+test('funding-arb 循环：pause(ms, signal) 接收中止信号，提前唤醒与停机立即打断等待（P2-5）', async () => {
+  const dir = makeTempDir();
+  try {
+    const clock = 1_760_000_000_000;
+    const pauseSignals: Array<AbortSignal | undefined> = [];
+    let releaseFirstPause: (() => void) | null = null;
+    const feed = createFundingArbFeed({
+      dir,
+      now: () => clock,
+      perpetual: () => ({
+        running: () => true,
+        liveQuotes: () => [
+          makeQuote({ exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', fundingRate: 0.0005, fundingAt: clock - 1_000, bid: 1, ask: 1.001, bidAskAt: clock - 1_000 }),
+          makeQuote({ exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', fundingRate: -0.0005, fundingAt: clock - 1_000, bid: 1, ask: 1.001, bidAskAt: clock - 1_000 }),
+        ],
+      }),
+      log: () => {},
+    });
+    const ac = new AbortController();
+    const loopPromise = feed.loop({
+      signal: ac.signal,
+      pause: (ms, signal) => new Promise<void>(resolve => {
+        pauseSignals.push(signal);
+        if (!signal) {
+          releaseFirstPause = resolve;
+          return;
+        }
+        if (signal.aborted) { resolve(); return; }
+        const onAbort = () => resolve();
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (ms <= 0) { signal.removeEventListener('abort', onAbort); resolve(); }
+      }),
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(pauseSignals.length >= 1, '应已进入可唤醒等待');
+    const firstSignal = pauseSignals[0];
+    assert.ok(firstSignal, 'context.pause 必须传入 AbortSignal（P2-5）');
+    assert.equal(firstSignal.aborted, false);
+    // 停机中止应立即 abort pause signal，防止定时 Promise 悬挂
+    ac.abort();
+    await loopPromise;
+    assert.equal(firstSignal.aborted, true, '停机时传给 context.pause 的 signal 必须中止');
+    assert.equal(releaseFirstPause, null);
+    feed.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('funding-arb 告警失败限频日志过期清理，删除旧自选后长跑不泄漏（P3-1）', async () => {
+  const dir = makeTempDir();
+  try {
+    let clock = 1_760_000_000_000;
+    const feed = createFundingArbFeed({
+      dir,
+      now: () => clock,
+      perpetual: () => ({
+        running: () => true,
+        liveQuotes: () => [
+          // binance 费率 > bybit，对「多 binance / 空 bybit」构成净费差倒挂，触发自选方向反转告警
+          makeQuote({ exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', fundingRate: 0.002, fundingAt: clock - 1_000, bid: 1, ask: 1.001, bidAskAt: clock - 1_000 }),
+          makeQuote({ exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', fundingRate: -0.002, fundingAt: clock - 1_000, bid: 1.01, ask: 1.011, bidAskAt: clock - 1_000 }),
+        ],
+      }),
+      alertNotify: () => false,
+      log: () => {},
+    });
+    try {
+      feed.saveWatchlist({
+        assetKey: 'crypto:CAP',
+        longVenue: 'binance',
+        shortVenue: 'bybit',
+        alertEnabled: true,
+        openSpreadTargetBps: 10,
+      });
+      feed.saveAlerts({
+        expectedRevision: feed.alertsView().revision,
+        config: {
+          ...feed.alertsView().config,
+          enabled: true,
+          oppEnabled: false,
+          watchSpreadEnabled: true,
+          watchFlipEnabled: false,
+          watchGapNarrowEnabled: false,
+          watchBetterLegEnabled: false,
+          watchCooldownMinutes: 5,
+        },
+      });
+      await feed.sampleOnce();
+      const firstFailed = feed.alertsView().history.filter(h => h.delivered === 'failed').length;
+      assert.equal(firstFailed, 1, '首次告警发送失败应记入历史');
+      // 10 分钟限频窗口内再次失败被抑制不重复记史
+      clock += 2 * 60_000;
+      await feed.sampleOnce();
+      assert.equal(feed.alertsView().history.filter(h => h.delivered === 'failed').length, 1);
+      // 超过 10 分钟限频窗口后过期条目自动清理，新窗口失败再次记史
+      clock += 11 * 60_000;
+      await feed.sampleOnce();
+      assert.equal(feed.alertsView().history.filter(h => h.delivered === 'failed').length, 2, '过期失败限频条目应被清理并在新窗口再次记入历史');
+    } finally {
+      feed.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -358,3 +358,19 @@ test('Gate 轮换、断开、导入和凭据文件替换使缓存失效；撤掉
   const restored = await read(); store.close();
   assert.equal(store.gateDepositCurrent(restored), false); await assert.rejects(read(), sanitized);
 });
+
+test('Gate 充币凭证：gateDepositConnected() 在未连接、已连接、断连及关库时准确返回布尔状态（#58）', async t => {
+  const { file, store } = await setup(t);
+  assert.equal(store.gateDepositConnected?.(), true);
+  // 外部导入删除连接后无需 reset 即可反映
+  const writer = openAssetDb(file, { mode: 'service' });
+  try { writer.prepare("DELETE FROM connections WHERE exchange='gate'").run(); } finally { writer.close(); }
+  assert.equal(store.gateDepositConnected?.(), false);
+  await store.connect(gate);
+  assert.equal(store.gateDepositConnected?.(), true);
+  await store.disconnect({ exchange: 'gate' });
+  assert.equal(store.gateDepositConnected?.(), false);
+  await store.connect(gate);
+  store.close();
+  assert.equal(store.gateDepositConnected?.(), false);
+});

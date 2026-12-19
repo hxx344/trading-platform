@@ -119,7 +119,7 @@ export interface FundingArbFeedOptions {
 
 export interface FundingArbLoopContext {
   stopped?: () => boolean;
-  pause?: (ms: number) => Promise<void>;
+  pause?: (ms: number, signal?: AbortSignal) => Promise<void>;
   signal?: AbortSignal;
 }
 
@@ -451,6 +451,11 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const undelivered = new Set<string>();
     const retryStates: StoredAlertRuleState[] = [];
     const historyEntries: Omit<StoredAlertHistoryRow, 'id'>[] = [];
+    for (const [logKey, loggedAt] of alertFailureLoggedAt) {
+      if (ts < loggedAt || ts - loggedAt >= FUNDING_ARB_ALERT_FAILURE_LOG_MS) {
+        alertFailureLoggedAt.delete(logKey);
+      }
+    }
     for (const action of actions) {
       let delivered: 'sent' | 'no_robot' | 'failed' = 'no_robot';
       if (options.alertNotify) {
@@ -855,7 +860,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         legs,
         selectedPair,
         depth: agedLong && agedShort ? depth.lookup(agedLong, agedShort, notional) : null,
-        tracking: longLeg && shortLeg ? store.trackingDetail(longLeg, shortLeg, hours, settledTs, history.records, notional) : null,
+        tracking: agedLong && agedShort ? store.trackingDetail(agedLong, agedShort, hours, settledTs, history.records, notional) : null,
         betterLeg,
         history: {
           stepMinutes: meta.stepMinutes,
@@ -988,7 +993,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const wait = async (ms: number) => {
         if (isStopped() || ms <= 0) return;
         if (context.pause) {
-          await Promise.race([context.pause(ms), sleepAbortable(ms, combined)]);
+          await Promise.race([context.pause(ms, combined), sleepAbortable(ms, combined)]);
         } else {
           await sleepAbortable(ms, combined);
         }
@@ -1012,7 +1017,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         const sleepSig = anySignal([combined, timerCtrl.signal]);
         try {
           const baseWait = context.pause
-            ? Promise.race([context.pause(ms), sleepAbortable(ms, sleepSig)])
+            ? Promise.race([context.pause(ms, sleepSig), sleepAbortable(ms, sleepSig)])
             : sleepAbortable(ms, sleepSig);
           await Promise.race([baseWait, wakePromise]);
         } finally {

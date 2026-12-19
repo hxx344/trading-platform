@@ -822,6 +822,14 @@ export function createVarScreenerFeed({
         }
         if (priceEntries.has(item.symbol)) getOrCreateEntry(item);
       }
+      // P3-2: evict delisted & unwatched symbols from priceEntries so the map stays bounded over long uptime.
+      const watchedNow = new Set(watchingSymbols);
+      const pruneNow = now();
+      for (const [sym, entry] of priceEntries) {
+        if (sym === SENTINEL_SYMBOL || listingsByBase.has(sym) || watchedNow.has(sym)) continue;
+        if (entry.unsupportedUntil > pruneNow) continue;
+        priceEntries.delete(sym);
+      }
       recordFundingBucket(parsed.fetchedAt);
       if (pricesWs.active) syncPriceSubscriptions();
     } catch (error) {

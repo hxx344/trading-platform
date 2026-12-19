@@ -9,11 +9,13 @@ import { createMarketServer } from '../src/market/server.ts';
 import { createMonitorData } from '../src/market/monitor-data.ts';
 import { exchangeError } from '../src/monitor/exchanges.ts';
 import { fundingLegStale } from '../src/vendor/exchange-funding-history.mjs';
-import { OIL_CANDLE_WINDOW_MS, unwrapMarketRead, type MarketRead } from '../src/monitor/market-contract.ts';
+import { OIL_CANDLE_WINDOW_MS, boundedReply, unwrapMarketRead, type MarketRead } from '../src/monitor/market-contract.ts';
 import { OIL_CANDLE_KEY, createOilMonitor } from '../src/monitor/oil.ts';
+import { createGoldOilMonitor } from '../src/monitor/goldoil.ts';
 import { createHynixMonitor } from '../src/monitor/hynix.ts';
 import { CANDLE_KEY, QUOTE_KEY, createAnthropicMonitor } from '../src/monitor/anthropic.ts';
 import { createMonitorStore } from '../src/monitor/store.ts';
+import { discoverLinearContracts } from '../src/vendor/perpetual-contracts.mjs';
 import { ANTHROPIC_LEG_KEYS, createBinanceGate, mergeAnthropicCandleBatch, type AnthropicCandleBatch, type AnthropicCandleStarts, type AnthropicQuote } from '../src/vendor/anthropic-market.mjs';
 import { HISTORY_START, OIL_CANDLE_MS } from '../src/vendor/oil-market.mjs';
 import { createRemoteMonitor } from '../src/service/remote-monitor.ts';
@@ -502,7 +504,7 @@ test('资金费组合直连采集器：目录、标记价和两边盘口时效�
   ticker.tick({ mark: 75, last: 99, sourceTime: time });
   const prices = () => { const q = source.quotes()[0]; return q && [q.mark, q.bid, q.ask, q.last]; };
   await until(() => prices()?.[0] === 75 && prices()?.[1] === 72);
-  assert.deepEqual(prices(), [75, 72, 74, 99]);
+  assert.deepEqual(prices(), [75, 72, 74, null]);
   time += 3_001;
   assert.deepEqual(prices(), [null, null, null, null]);
   book.tick({ bid: 73, ask: 75, sourceTime: time });
@@ -1065,5 +1067,166 @@ test('createRemoteMonitor.perpetual.subscribe 跨 epoch 重建流令牌隔离：
   }
   await pause(20);
   assert.equal(downCalls, 0, '主动退订后底层流中止不得触发 down()');
+});
+
+test('P1-1：双流断线、多分片单分片断线与无源时间分片（Hyperliquid）在 liveQuotes 中立即剥离过期资金费与标记价', async t => {
+  let time = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const now = () => time;
+  const markets: PerpetualMarket[] = [
+    { id: 'binance:BZUSDT', exchange: 'binance', symbol: 'BZUSDT', base: 'BZ', quoteCurrency: 'USDT' },
+    { id: 'bybit:BTCUSDT', exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT' },
+    { id: 'bybit:ETHUSDT', exchange: 'bybit', symbol: 'ETHUSDT', base: 'ETH', quoteCurrency: 'USDT' },
+    { id: 'hyperliquid:HYPE', exchange: 'hyperliquid', symbol: 'HYPE', base: 'HYPE', quoteCurrency: 'USDC' },
+    { id: 'hyperliquid:SOL', exchange: 'hyperliquid', symbol: 'SOL', base: 'SOL', quoteCurrency: 'USDC' },
+  ];
+  const sockets: MultiSocket[] = [];
+  class MultiSocket {
+    url: string;
+    readyState = 0;
+    listeners = new Map<string, ((event: { data: unknown }) => void)[]>();
+    constructor(url: string) {
+      this.url = url;
+      sockets.push(this);
+      queueMicrotask(() => {
+        if (!this.readyState) { this.readyState = 1; this.emit('open'); }
+      });
+    }
+    addEventListener(type: string, fn: (event: { data: unknown }) => void) { this.listeners.set(type, [...this.listeners.get(type) ?? [], fn]); }
+    emit(type: string, data?: string) { for (const fn of this.listeners.get(type) ?? []) fn({ data }); }
+    send() {}
+    close() { this.readyState = 3; }
+    drop() { this.close(); this.emit('close'); }
+    tick(market: PerpetualMarket, fields: Partial<PerpetualUpdate>) { this.emit('message', JSON.stringify({ ...market, ...fields })); }
+  }
+  const active = (tag: string) => sockets.filter(s => s.url.includes(tag) && s.readyState === 1).at(-1);
+  const collector = createPerpetualMonitor({
+    now,
+    exchanges: [
+      { id: 'binance', name: 'Binance', kind: 'cex' },
+      { id: 'bybit', name: 'Bybit', kind: 'cex' },
+      { id: 'hyperliquid', name: 'Hyperliquid', kind: 'dex' },
+    ],
+    discover: async exchange => markets.filter(m => m.exchange === exchange),
+    subscriptions: (exchange, list) => {
+      if (exchange === 'binance') return ['bn-book', 'bn-ticker'].map(tag => ({ url: `wss://${tag}.test/ws`, markets: list }));
+      if (exchange === 'bybit') return list.map(m => ({ url: `wss://bybit-${m.base.toLowerCase()}.test/ws`, markets: [m] }));
+      return list.map(m => ({ url: `wss://hl-${m.base.toLowerCase()}.test/ws`, markets: [m] }));
+    },
+    parse: (_exchange, value) => [value as PerpetualUpdate],
+    control: () => null,
+    WebSocketImpl: MultiSocket,
+    retryMs: 2_000,
+    observationIntervalMs: 0,
+    log: quiet,
+    quality: { fundamentals: { refresh: async () => ({}), get: () => null, describe: base => ({ base, coinId: null, status: 'unmapped', reason: null }) }, positioningFetch: async () => null },
+  });
+  t.after(async () => { collector.stop(); await collector.settled(); });
+  collector.start();
+  await until(() => !!active('bn-book') && !!active('bn-ticker') && !!active('bybit-btc') && !!active('bybit-eth') && !!active('hl-hype') && !!active('hl-sol'));
+
+  const bn = markets[0]!, byBtc = markets[1]!, byEth = markets[2]!, hl = markets[3]!, hlSol = markets[4]!;
+  active('bn-book')!.tick(bn, { bid: 72, ask: 74, sourceTime: time });
+  active('bn-ticker')!.tick(bn, { mark: 73, last: 73.5, fundingRate: 0.0002, fundingIntervalHours: 8, sourceTime: time });
+  active('bybit-btc')!.tick(byBtc, { bid: 99_990, ask: 100_010, mark: 100_000, fundingRate: 0.0001, fundingIntervalHours: 8, sourceTime: time });
+  active('bybit-eth')!.tick(byEth, { bid: 3_499, ask: 3_501, mark: 3_500, fundingRate: 0.0003, fundingIntervalHours: 8, sourceTime: time });
+  // Hyperliquid activeAssetCtx 无源时间（sourceTime: null），双分片以便单分片断线时交易所仍在线
+  active('hl-hype')!.tick(hl, { mark: 25, fundingRate: 0.00005, fundingIntervalHours: 1, sourceTime: null });
+  active('hl-sol')!.tick(hlSol, { mark: 180, fundingRate: 0.00004, fundingIntervalHours: 1, sourceTime: null });
+
+  const findLive = (exchange: string, symbol: string) => collector.liveQuotes().find(q => q.exchange === exchange && q.symbol === symbol);
+  await until(() => findLive('binance', 'BZUSDT')?.fundingRate === 0.0002 && findLive('hyperliquid', 'HYPE')?.fundingRate === 0.00005);
+
+  // 1) Binance 双流：ticker 断线，book 仍在线 -> liveQuotes 保留 bid/ask，立即剥离 fundingRate/mark/last
+  assert.equal(findLive('binance', 'BZUSDT')?.last, null, '快路径也必须清零无独立时间戳的 last');
+  active('bn-ticker')!.drop();
+  const bnAfter = findLive('binance', 'BZUSDT');
+  assert.equal(bnAfter?.bid, 72);
+  assert.equal(bnAfter?.ask, 74);
+  assert.equal(bnAfter?.fundingRate, null, 'Binance ticker 断线后 liveQuotes 必须立即清空 fundingRate');
+  assert.equal(bnAfter?.mark, null, 'Binance ticker 断线后 liveQuotes 必须立即清空 mark');
+
+  // 2) Bybit 2 分片：仅 ETH 分片断线 -> BTC 保持完好，ETH 立即清空 fundingRate/mark/bid/ask
+  active('bybit-eth')!.drop();
+  const btcAfter = findLive('bybit', 'BTCUSDT');
+  const ethAfter = findLive('bybit', 'ETHUSDT');
+  assert.equal(btcAfter?.fundingRate, 0.0001);
+  assert.equal(btcAfter?.mark, 100_000);
+  assert.equal(ethAfter?.fundingRate, null, 'Bybit 单分片断线后 ETH fundingRate 必须立即失效');
+  assert.equal(ethAfter?.mark, null, 'Bybit 单分片断线后 ETH mark 必须立即失效');
+  assert.equal(ethAfter?.bid, null);
+
+  // 3) Hyperliquid 无源时间分片：在线时 liveQuotes 可见，fundingQuote 仍严格要求正交易所时钟；单分片断线后 HYPE 立即清空，SOL 保留
+  assert.equal(findLive('hyperliquid', 'HYPE')?.fundingRate, 0.00005);
+  assert.equal(findLive('hyperliquid', 'HYPE')?.mark, 25);
+  assert.equal(collector.fundingQuote('hyperliquid', 'HYPE'), undefined, '无正交易所时钟时 fundingQuote 仍不放行（L231）');
+  active('hl-hype')!.drop();
+  assert.equal(findLive('hyperliquid', 'HYPE')?.fundingRate, null, 'Hyperliquid 单分片断线后 liveQuotes 必须立即清空 HYPE fundingRate');
+  assert.equal(findLive('hyperliquid', 'HYPE')?.mark, null, 'Hyperliquid 单分片断线后 liveQuotes 必须立即清空 HYPE mark');
+  assert.equal(findLive('hyperliquid', 'SOL')?.fundingRate, 0.00004, 'Hyperliquid 另一在线分片 SOL 保持完好');
+});
+
+test('P2-3：anthropic/oil/hynix/goldoil 循环按 L049 扣除本轮耗时，防止慢轮漂移', async () => {
+  let at = Date.UTC(2026, 9, 1, 8, 1);
+  const now = () => at;
+  const slowFetch: typeof fetch = (async () => {
+    at += 4_000;
+    return new Response('{}', { status: 500 });
+  }) as unknown as typeof fetch;
+  const store = createMonitorStore({ file: ':memory:' });
+  try {
+    const monitors = [
+      { name: 'anthropic', mon: createAnthropicMonitor({ store, now, gate: createBinanceGate(), fetchImpl: slowFetch, log: quiet }), intervals: [15_000, 60_000] },
+      { name: 'oil', mon: createOilMonitor({ store, now, gate: createBinanceGate(), fetchImpl: slowFetch, log: quiet }), intervals: [30_000, 60_000, 60_000] },
+      { name: 'hynix', mon: createHynixMonitor({ store, now, gate: createBinanceGate(), fetchImpl: slowFetch, log: quiet }), intervals: [30_000, 60_000, 60_000] },
+      { name: 'goldoil', mon: createGoldOilMonitor({ store, now, gate: createBinanceGate(), fetchImpl: slowFetch, log: quiet }), intervals: [30_000, 60_000] },
+    ];
+    for (const { name, mon, intervals } of monitors) {
+      let stopped = false;
+      const waits: number[] = [];
+      const loops = mon.loops({
+        stopped: () => stopped,
+        pause: async ms => {
+          waits.push(ms);
+          if (waits.length >= intervals.length) stopped = true;
+        },
+      });
+      await Promise.all(loops);
+      assert.ok(waits.length >= intervals.length, `${name} 全部循环应至少进入一次等待`);
+      assert.ok(waits.some(w => !intervals.includes(w) && w < Math.max(...intervals) && w >= 100), `${name} 至少有一条循环等待(${waits.join(',')})扣除了慢轮耗时`);
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test('P2-4：boundedReply 与 vendor discoverLinearContracts(readBoundedJson) 拦截畸形 content-length 与超限流式应答', async () => {
+  assert.throws(() => boundedReply(new Response('ok', { headers: { 'content-length': 'abc' } })), /大小上限/);
+  assert.throws(() => boundedReply(new Response('ok', { headers: { 'content-length': String(9 * 1024 * 1024) } })), /大小上限/);
+  const bigStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(5 * 1024 * 1024));
+      controller.enqueue(new Uint8Array(4 * 1024 * 1024));
+      controller.close();
+    },
+  });
+  await assert.rejects(() => boundedReply(new Response(bigStream)).arrayBuffer(), /大小上限/);
+
+  await assert.rejects(() => discoverLinearContracts('gate', {
+    fetchImpl: async () => new Response('[]', { headers: { 'content-length': 'not-a-number' } }),
+  }), err => (err as { code?: string })?.code === 'response_limit');
+  await assert.rejects(() => discoverLinearContracts('gate', {
+    fetchImpl: async () => new Response('[]', { headers: { 'content-length': String(20 * 1024 * 1024) } }),
+  }), err => (err as { code?: string })?.code === 'response_limit');
+  const hugeStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const chunk = new Uint8Array(4 * 1024 * 1024);
+      for (let i = 0; i < 5; i++) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+  await assert.rejects(() => discoverLinearContracts('gate', {
+    fetchImpl: async () => new Response(hugeStream),
+  }), err => (err as { code?: string })?.code === 'response_limit');
+  assert.deepEqual(await discoverLinearContracts('gate', { fetchImpl: async () => Response.json([]) }), []);
 });
 });

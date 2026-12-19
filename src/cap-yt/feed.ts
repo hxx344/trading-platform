@@ -47,7 +47,7 @@ const CAP_YT_MORPHO_MIN_INTERVAL_MS = 60_000;
 
 export interface CapYtLoopContext {
   stopped(): boolean;
-  pause(ms: number): Promise<void>;
+  pause(ms: number, signal?: AbortSignal): Promise<void>;
 }
 
 export interface CapYtFeedOptions {
@@ -805,9 +805,12 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         const waitMs = Math.max(1_000, interval - elapsed);
         await new Promise<void>(resolve => {
           let settled = false;
+          const wakeCtrl = new AbortController();
+          const pauseSignal = anySignal([stopController.signal, wakeCtrl.signal]);
           const finish = () => {
             if (settled) return;
             settled = true;
+            wakeCtrl.abort();
             wakeTimer = null;
             stopController.signal.removeEventListener('abort', finish);
             resolve();
@@ -818,7 +821,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
             return;
           }
           stopController.signal.addEventListener('abort', finish, { once: true });
-          void context.pause(waitMs).then(finish, finish);
+          void context.pause(waitMs, pauseSignal).then(finish, finish);
         });
       }
     },

@@ -1929,3 +1929,47 @@ test('Cap YT 二批 P1 回归：空闲轮询<=150s、Morpho 降级留错与双�
   assert.equal(lighter.intervalHours, 8);
   assert.equal(lighter.fundingAnnualizedPct, 87.6, '0.0008 * (8760/8) * 100 = 87.6%，绝非错算 8× 的 10.95%');
 });
+
+test('cap-yt 循环：pause(ms, signal) 接收中止信号，页面唤醒或停机时立即中止等待（P2-5）', async () => {
+  await withTempDir('tp-cap-yt-pause-', async dir => {
+    const now = Date.UTC(2026, 4, 10, 12, 0, 0);
+    const store = createCapYtStore({ dir, log: () => {} });
+    const pauseSignals: Array<AbortSignal | undefined> = [];
+    const stubClients: CapYtClients = {
+      fetchOnchainYt: async () => ({ endpointLabel: 'mock-rpc', totalSupply: 18_000_000, balances: new Map(), blockNumber: 100, blockTimestamp: now, morphoCore: null }),
+      fetchCapCampaign: async () => ({ asOf: new Date(now - 1_000).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 15_000_000, holders: 100, cumulativeCapAllocated: 1_000_000 }),
+      fetchCapAccount: async () => ({ asOf: new Date(now - 1_000).toISOString(), ytBalance: 0, ytTotal: 15_000_000, allocatedShare: 0, cumulativeCapAllocated: 0 }),
+      fetchCapTimeseries: async () => [],
+      fetchPendleMarket: async () => ({ ytPriceUsd: 0.042, ptPriceUsd: 0.958, syPriceUsd: 1, impliedApy: 0.12, underlyingApy: 0.06, liquidityUsd: 1e6, volume24hUsd: 1e5, totalTvlUsd: 2e6 }),
+      fetchCapPriceAndFunding: async () => ({ capPriceUsd: 0.055, capPriceSource: 'Gate', capPriceAt: now, funding: [], errors: [] }),
+      fetchMorphoMarkets: async () => ({ ok: true, discoveryComplete: true, markets: [], detail: 'ok', error: null }),
+    };
+    const feed = createCapYtFeed({ store, clients: stubClients, now: () => now, log: () => {} });
+    let stopped = false;
+    const loopPromise = feed.loop({
+      stopped: () => stopped,
+      pause: (_ms, signal) => new Promise<void>(resolve => {
+        pauseSignals.push(signal);
+        if (!signal || signal.aborted) { resolve(); return; }
+        signal.addEventListener('abort', () => resolve(), { once: true });
+      }),
+    });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(pauseSignals.length >= 1);
+      const first = pauseSignals[0];
+      assert.ok(first, 'cap-yt context.pause 必须传入 AbortSignal（P2-5）');
+      assert.equal(first.aborted, false);
+      // 触发活跃访客唤醒应立即 abort 当前 pause signal 并推进下一轮
+      feed.view({ touch: true });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(first.aborted, true, '活跃访客唤醒必须中止旧的 pause signal');
+      stopped = true;
+      feed.shutdown();
+      await loopPromise;
+    } finally {
+      feed.close();
+      store.close();
+    }
+  });
+});

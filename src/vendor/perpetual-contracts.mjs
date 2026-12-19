@@ -1,7 +1,7 @@
 // 从 perpetual-exchanges.mjs（工作台 c84ba27）提取。币种阶段与行情服务共用 Gate、Bybit 目录和合约身份校验。
 // 此处不引入行情订阅、盘口或历史读取器，以免仅升级行情服务时也需要重启执行器。
 import { MAX_CATALOG_BYTES } from './perpetual-collection-policy.mjs';
-import { readJsonResponse } from './response.mjs';
+import { ExchangeResponseError, readJsonResponse } from './response.mjs';
 import { canonicalBase } from './asset-identity.mjs';
 import { verifiedEquityTicker, verifiedEquityUnderlying } from './perpetual-equities.mjs';
 import { anySignal } from '../any-signal.mjs';
@@ -192,11 +192,32 @@ function assertArray(value, exchange) {
   return value;
 }
 
-async function request(url, { fetchImpl, signal, maxBytes }, body) {
+/** Bounded JSON response reader that uses streaming readJsonResponse for real Responses and checks size on streamless test doubles. */
+export async function readBoundedJson(response, { maxBytes = MAX_CATALOG_BYTES, signal } = {}) {
+  const length = response?.headers?.get?.('content-length');
+  if (length !== null && length !== undefined) {
+    const trimmed = String(length).trim();
+    if (trimmed && (!/^\d+$/.test(trimmed) || Number(trimmed) > maxBytes)) {
+      try { void response.body?.cancel?.()?.catch?.(() => {}); } catch { /* ignore */ }
+      throw new ExchangeResponseError('response_limit');
+    }
+  }
+  if (typeof response?.body?.getReader === 'function') {
+    return readJsonResponse(response, { maxBytes, signal });
+  }
+  if (typeof response?.text === 'function') {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new ExchangeResponseError('response_limit');
+    try { return JSON.parse(text); } catch { throw new ExchangeResponseError('invalid_data'); }
+  }
+  return response.json();
+}
+
+async function request(url, { fetchImpl, signal, maxBytes = MAX_CATALOG_BYTES }, body) {
   const requestSignal = anySignal([signal], 15_000);
   const response = await fetchImpl(url, { credentials: 'omit', signal: requestSignal, ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) });
   if (!response.ok) throw new Error(`${new URL(url).hostname}: HTTP ${response.status}`);
-  const data = maxBytes === undefined ? await response.json() : await readJsonResponse(response, { maxBytes, signal: requestSignal });
+  const data = await readBoundedJson(response, { maxBytes, signal: requestSignal });
   if (data?.retCode !== undefined && data.retCode !== 0) throw new Error(`Bybit: ${data.retMsg || data.retCode}`);
   if (data?.code !== undefined && !['0', '00000', '200'].includes(String(data.code))) throw new Error(`${new URL(url).hostname}: ${data.msg || data.message || data.code}`);
   return data;

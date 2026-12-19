@@ -1356,3 +1356,54 @@ test('缺短窗统计而冻结保持的实仓须保留进 round.accounts.positio
   assert.equal(after.round.expectedApr, null, '含缺统计实仓时组合 expectedApr 须标空而非按 0 累加');
   assert.equal(after.round.optimisticApr, null, '含缺统计实仓时组合 optimisticApr 须标空而非按 0 累加');
 });
+
+test('P1-2：fundingbook Hyperliquid 白名单包含 USDT，兼容 discoverMarkets("hyperliquid") 真实结构（BTC=USDT、HYPE=USDC）', async t => {
+  const { discoverMarkets } = await import('../src/vendor/perpetual-exchanges.mjs');
+  const discovered = await discoverMarkets('hyperliquid', {
+    fetchImpl: async () => Response.json({
+      universe: [
+        { name: 'BTC', szDecimals: 5 },
+        { name: 'HYPE', szDecimals: 2 },
+      ],
+    }),
+  });
+  const hlBtc = discovered.find(m => m.symbol === 'BTC')!;
+  const hlHype = discovered.find(m => m.symbol === 'HYPE')!;
+  assert.equal(hlBtc.quoteCurrency, 'USDT');
+  assert.equal(hlHype.quoteCurrency, 'USDC');
+
+  const h = harness(t);
+  const now = h.now();
+  const baseQuotes = h.market.source.quotes;
+  h.market.source.quotes = () => [
+    ...baseQuotes().filter(q => q.exchange !== 'hyperliquid'),
+    {
+      exchange: 'hyperliquid', symbol: hlBtc.symbol, base: hlBtc.base, quoteCurrency: hlBtc.quoteCurrency,
+      historyIdentity: 'hyperliquid:BTC', listedAt: now - 90 * DAY,
+      bid: 90_000, ask: 90_010, mark: 90_005, last: null,
+      fundingRate: 0.00015, fundingIntervalHours: 1, nextFundingAt: now + HOUR, fundingAt: now - 1_000,
+    },
+    {
+      exchange: 'hyperliquid', symbol: hlHype.symbol, base: hlHype.base, quoteCurrency: hlHype.quoteCurrency,
+      historyIdentity: 'hyperliquid:HYPE', listedAt: now - 90 * DAY,
+      bid: 25, ask: 25.05, mark: 25.02, last: null,
+      fundingRate: 0.0002, fundingIntervalHours: 1, nextFundingAt: now + HOUR, fundingAt: now - 1_000,
+    },
+  ];
+  h.engine.views.settings(settingsFor({
+    accounts: [
+      { id: 'hl-1', venue: 'hyperliquid', mmrPct: 2, maxLeverage: 10, takerBps: 4.5 },
+      { id: 'bybit-1', venue: 'bybit', mmrPct: 1, maxLeverage: 10, takerBps: 5.5 },
+    ],
+    bases: ['BTC'],
+    shortDays: 3,
+    longDays: 7,
+    volDays: 7,
+  }));
+  await oneTick(h.engine);
+  const st = h.engine.views.state();
+  const hlLeg = st.legs.find(l => l.venue === 'hyperliquid' && l.base === 'BTC');
+  assert.ok(hlLeg, 'Hyperliquid BTC(USDT 计价) 应被 fundingbook 正常发现');
+  assert.notEqual(hlLeg.note, '行情里没有这个合约', `Hyperliquid BTC 不应提示「行情里没有这个合约」，实际：${hlLeg.note}`);
+  assert.ok(hlLeg.currentApr !== null);
+});

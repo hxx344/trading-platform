@@ -9,6 +9,7 @@
 import { quoteCurrencyFx } from './perpetual-fx.ts';
 import { createPerpetualEstimates, positive, failure, validTime } from './perpetual-estimates.mjs';
 import { anySignal } from '../any-signal.mjs';
+import { readBoundedJson } from './perpetual-contracts.mjs';
 export { estimateDepthPair, estimateExitPair } from './perpetual-estimates.mjs';
 import { perpetualContractIdentity } from './perpetual-exit.ts';
 import WsCompatibleSocket from './node-ws.mjs';
@@ -84,12 +85,13 @@ export function createPerpetualExecutionService({ getQuote, getMarket = () => nu
   let fxSnapshot = null, fxFlight = null, fxAttemptAt = -Infinity;
   async function json(url, body) {
     return budget.run(async () => {
-      const response = await fetchImpl(url, { signal: anySignal([controller.signal], 8_000), headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
+      const requestSignal = anySignal([controller.signal], 8_000);
+      const response = await fetchImpl(url, { signal: requestSignal, headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
       if (!response.ok) {
         if ([418, 429].includes(response.status)) budget.backoff((positive(response.headers?.get?.('retry-after')) ?? 30) * 1_000);
         throw failure(`公开接口 HTTP ${response.status}`, 502);
       }
-      const data = await response.json();
+      const data = await readBoundedJson(response, { maxBytes: 8 * 1024 * 1024, signal: requestSignal });
       const code = data?.retCode ?? data?.code;
       if (code !== undefined && !['0', '00000', '200'].includes(String(code))) {
         if (['429', '10006', '50011', '-1003'].includes(String(code))) budget.backoff();

@@ -199,9 +199,13 @@ export function createGoldOilMonitor({ store, gate, fetchImpl = fetch, now = Dat
     loops(context: LoopContext): Promise<void>[] {
       const every = (intervalMs: number, name: string, round: () => Promise<void>) => (async () => {
         while (!context.stopped()) {
+          const startedAt = now();
           try { await round(); } catch (error) { log(`金油比${name}出错：${detail(error)}`); }
           if (context.stopped()) break;
-          await context.pause(intervalMs);
+          // L049: subtract round duration so slow upstream timeouts do not drift toward GOLDOIL_STALE_MS.
+          const elapsed = Math.max(0, now() - startedAt);
+          const waitMs = Math.max(100, intervalMs - elapsed);
+          await context.pause(waitMs);
         }
       })();
       return [every(GOLDOIL_QUOTE_REFRESH_MS, '报价', refreshQuote), every(GOLDOIL_CANDLE_REFRESH_MS, ' K 线', refreshCandles)];

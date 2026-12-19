@@ -96,6 +96,14 @@ export function createGateDepositSource(connection: () => Connection | null, uns
     return { controller, work, waiters: 0 };
   }
   return {
+    gateDepositConnected(): boolean {
+      try {
+        const saved = observed();
+        if (!saved) return false;
+        const c = parseConnection(unseal(saved.encrypted, 'gate'));
+        return c.exchange === 'gate';
+      } catch { return false; }
+    },
     gateDepositRecipient: recipient,
     gateDepositCurrent: proof => !!recipient(proof),
     watchReconnect(candidate) {

@@ -8,7 +8,7 @@ import { createHistoryRequestSpacing } from './perpetual-request-spacing.ts';
 import { canonicalBase } from './asset-identity.mjs';
 import { perpetualPriceIdentity } from './perpetual-price-history.ts';
 import { PERPETUAL_FUNDING_LOOKBACK_MS } from './perpetual-funding-history.ts';
-import { readJsonResponse } from './response.mjs';
+import { readBoundedJson } from './perpetual-contracts.mjs';
 
 const HOUR = 3_600_000;
 const MAX_RANGE_MS = 4 * 24 * HOUR;
@@ -176,9 +176,7 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
         if (duration !== undefined) error.retryAfterMs = duration;
         throw error;
       }
-      const data = market.exchange === 'kraken'
-        ? await readJsonResponse(response, { maxBytes: 8 * 1024 * 1024, signal: requestSignal })
-        : await response.json();
+      const data = await readBoundedJson(response, { maxBytes: 8 * 1024 * 1024, signal: requestSignal });
       requestSignal.throwIfAborted();
       return data;
     }

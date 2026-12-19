@@ -432,7 +432,8 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     },
     fundingQuote(exchange: string, symbol: string) {
       const key = `${exchange}:${symbol}`, source = fundingTimes.get(key);
-      if (!source || source <= booksAfter || source > clock() + 1_000) return;
+      if (!source || source <= 0 || source <= booksAfter || source > clock() + 1_000) return;
+      if (feed && !feed.isFundingLive(key)) return;
       const quote = liveBookQuote(key);
       if (!quote?.fundingAt || quote.fundingAt > source || source - quote.fundingAt > 1_000) return;
       return quote;
@@ -657,19 +658,51 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       }
       return paper.update(input);
     },
-    /** 资金费组合（docs/fundingbook.md）：场所在线的合约报价，过期的标记价与盘口置空（最新成交价没有时间，一并置空）；未运行时为空。 */
+    /** 资金费组合（docs/fundingbook.md）：场所在线的合约报价，过期的标记价与盘口置空（最新成交价没有时间，一并置空）；断连分片的旧费率与标记价同步置空；未运行时为空。 */
     liveQuotes(): PerpetualQuote[] {
       if (!running) return [];
       const now = clock(), fresh = (time: number | undefined) => Number.isFinite(time) && time! >= now - staleAfterMs && time! <= now + MAX_FUTURE_MS;
       const online = new Set([...states.keys()].filter(venueLive)), live: PerpetualQuote[] = [];
       for (const [key, quote] of quotes) {
         if (!online.has(quote.exchange)) continue;
-        const at = connectedBookTime(key, quote, now), book = fresh(at), mark = fresh(quote.markAt);
+        const at = connectedBookTime(key, quote, now), book = fresh(at);
+        // L231 / P1-1: verify shard-level funding liveness (positive venue clock or negative clockless WS receipt) and booksAfter.
+        const rawFunding = fundingTimes.get(key);
+        const fundingSource = rawFunding ? Math.abs(rawFunding) : 0;
+        const market = getMarket(quote.exchange, quote.symbol);
+        const identityOk = !!market && !!quote.historyIdentity && perpetualPriceIdentity(market) === quote.historyIdentity;
+        const fundingShardLive = fundingSource > 0
+          && fundingSource > booksAfter
+          && fundingSource <= now + 1_000
+          && !!quote.fundingAt
+          && quote.fundingAt <= fundingSource
+          && fundingSource - quote.fundingAt <= 1_000
+          && identityOk
+          && (!feed || feed.isFundingLive(key));
         // 结算整点后即使场所在线，未收到新一小时的 ticker 也不能延用上一期费率。
-        const current = quote.exchange === 'kraken' && !(quote.nextFundingAt && quote.nextFundingAt > now)
-          ? { ...quote, fundingRate: null, nextFundingAt: null } : quote;
-        if (mark && book) live.push(at === quote.bidAskAt ? current : { ...current, bidAskAt: at });
-        else live.push({ ...current, mark: mark ? quote.mark : null, bid: book ? quote.bid : null, ask: book ? quote.ask : null, bidAskAt: at, last: null });
+        const krakenCurrent = quote.exchange !== 'kraken' || Boolean(quote.nextFundingAt && quote.nextFundingAt > now);
+        const funding = fundingShardLive && krakenCurrent;
+        // Shard-level mark liveness: local feed checks owning connection; remote checks booksAfter and co-delivered disconnected mark+funding frames.
+        const markShardLive = feed
+          ? feed.isMarkLive(key)
+          : !(quote.fundingAt !== undefined && !fundingShardLive && quote.markAt === quote.fundingAt);
+        const mark = fresh(quote.markAt) && quote.markAt! > booksAfter && markShardLive;
+        if (mark && book && funding && at === quote.bidAskAt && quote.last === null) {
+          live.push(quote);
+        } else {
+          live.push({
+            ...quote,
+            mark: mark ? quote.mark : null,
+            markAt: mark ? quote.markAt : undefined,
+            bid: book ? quote.bid : null,
+            ask: book ? quote.ask : null,
+            bidAskAt: book ? at : undefined,
+            fundingRate: funding ? quote.fundingRate : null,
+            nextFundingAt: funding ? quote.nextFundingAt : null,
+            fundingAt: funding ? quote.fundingAt : undefined,
+            last: null,
+          });
+        }
       }
       return live;
     },

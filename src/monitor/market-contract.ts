@@ -7,8 +7,11 @@ import type { TokenFundamentals } from '../vendor/perpetual-quality.ts';
 export const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 /** The reply with its body cut off (as a read error) once it passes MAX_REPLY_BYTES, so an oversized answer is never parsed whole by the collector. */
 export function boundedReply(response: Response): Response {
-  const length = Number(response.headers.get('content-length'));
-  if (length > MAX_REPLY_BYTES) { void response.body?.cancel().catch(() => undefined); throw new Error('交易所应答超过大小上限'); }
+  const rawLength = response.headers.get('content-length')?.trim();
+  if (rawLength && (!/^\d+$/.test(rawLength) || Number(rawLength) > MAX_REPLY_BYTES)) {
+    void response.body?.cancel().catch(() => undefined);
+    throw new Error('交易所应答超过大小上限');
+  }
   if (!response.body) return response;
   let size = 0;
   const counted = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({

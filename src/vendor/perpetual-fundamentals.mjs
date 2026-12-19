@@ -1,5 +1,6 @@
 // 复制自 project-aggregation 工作台 modules/monitor/server/perpetual-fundamentals.mjs（提交 c84ba27），除 AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）外原样。
 import { anySignal } from '../any-signal.mjs';
+import { readBoundedJson } from './perpetual-contracts.mjs';
 const API_ROOT = 'https://api.coingecko.com/api/v3';
 const DIRECTORY_TTL_MS = 24 * 60 * 60_000;
 const MARKETS_TTL_MS = 30 * 60_000;
@@ -59,7 +60,7 @@ export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiK
         if (retryAfter) error.retryAfter = retryAfter;
         throw error;
       }
-      const data = await response.json();
+      const data = await readBoundedJson(response, { maxBytes: 16 * 1024 * 1024, signal: requestSignal });
       if (!Array.isArray(data)) throw requestError(502, 'CoinGecko returned invalid market data');
       return data;
     } catch (error) {

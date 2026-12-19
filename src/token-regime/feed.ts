@@ -83,7 +83,7 @@ const VALUATION_FRESH_MS = 20 * 60_000;
 
 export interface TokenRegimeLoopContext {
   stopped(): boolean;
-  pause(ms: number): Promise<void>;
+  pause(ms: number, signal?: AbortSignal): Promise<void>;
 }
 
 export interface TokenRegimeFeedOptions {
@@ -308,6 +308,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   let lastViewerAt = 0;
   let lastManualRefreshAt = 0;
   let lastPruneAt = 0;
+  let lastPollAt: number | null = null;
   let inflightPoll: { job: Promise<boolean>; target: string | null; forceSlow: boolean } | null = null;
   let resumeTokenId: string | null = null;
 
@@ -1057,6 +1058,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
 
     return {
       generatedAt: at,
+      lastPollAt,
       samplingEnabled: store.samplingEnabled(),
       storageAvailable: !st.degraded,
       storageError: st.error,
@@ -1377,6 +1379,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       health.push(...sourceHealth.filter(s => s.key === 'poll'));
     }
     sourceHealth = health;
+    lastPollAt = at;
     return true;
   }
 
@@ -1424,7 +1427,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
             return cursor?.tokenId === token.id && !cursor.lastError && (cursor.truncated || ch.chainId === 56);
           }).map(ch => ({ token, ch })));
         if (!pending.length || deadline - now() < 17_000) break;
-        await context.pause(15_000);
+        await context.pause(15_000, signal);
         for (const { token, ch } of pending) {
           if (interrupted()) return;
           const price = median(liveQuotesForSymbol(token.symbol, now(), token.id).map(q => q.price)
@@ -1445,6 +1448,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     inflightPoll = null;
     if (tokenId === undefined) {
       sourceHealth = [];
+      lastPollAt = null;
       searchController.abort();
       searchController = new AbortController();
     }

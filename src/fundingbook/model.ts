@@ -4,7 +4,7 @@ export const VENUE_SPECS = [
   { id: 'bybit', name: 'Bybit', quotes: ['USDT'], takerBps: 5.5, mmrPct: 1, maxLeverage: 10 },
   { id: 'bitget', name: 'Bitget', quotes: ['USDT'], takerBps: 6, mmrPct: 1, maxLeverage: 10 },
   { id: 'okx', name: 'OKX', quotes: ['USDT'], takerBps: 5, mmrPct: 1, maxLeverage: 10 },
-  { id: 'hyperliquid', name: 'Hyperliquid', quotes: ['USDC', 'USD'], takerBps: 4.5, mmrPct: 2, maxLeverage: 10 },
+  { id: 'hyperliquid', name: 'Hyperliquid', quotes: ['USDT', 'USDC', 'USD'], takerBps: 4.5, mmrPct: 2, maxLeverage: 10 },
   { id: 'binance', name: 'Binance', quotes: ['USDT'], takerBps: 5, mmrPct: 1, maxLeverage: 10 },
 ] as const;
 export type VenueId = typeof VENUE_SPECS[number]['id'];

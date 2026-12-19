@@ -2354,3 +2354,50 @@ test('Var 筛选时效与轮询回归：REST 断流 quoteStale 按 currentNow、
   assert.equal(skewedView.externalFunding.venues.find(v => v.id === 'bybit')!.ok, false, '超前 >5s 的兜底缓存须被拒收');
   assert.equal(skewedView.items[0]!.externalFunding.find(e => e.venue === 'bybit'), undefined);
 });
+
+test('var-screener：下架且不再关注的标的在下次目录同步时清理 priceEntries，避免陈旧 WS 状态滞留（P3-2）', async t => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  t.after(() => mock.timers.reset());
+  let listings = [
+    makeListing('ETH-PERP', { name: 'Ethereum', updatedAt: new Date(Date.now()).toISOString() }),
+    makeListing('DELIST-PERP', { name: 'Delist', updatedAt: new Date(Date.now()).toISOString() }),
+  ];
+  const sockets: FakeSocket[] = [];
+  const feed = createVarScreenerFeed({
+    fetchImpl: async () => new Response(JSON.stringify({ listings }), { status: 200 }),
+    connect: url => { const s = new FakeSocket(url); sockets.push(s); return s; },
+    externalFetchImpl: async () => new Response('err', { status: 500 }),
+    log: () => {},
+  });
+  t.after(() => feed.close());
+  await settle();
+  feed.view({ touch: true });
+  await settle();
+  const priceSock = sockets.find(s => s.url === VAR_WS_PRICES_URL);
+  assert.ok(priceSock);
+  priceSock.emit('open');
+  const delistItem = feed.view({ touch: true }).items.find(i => i.ticker === 'DELIST-PERP');
+  assert.ok(delistItem);
+  const delistSpec = instrumentCandidates(delistItem.symbol, delistItem.category, delistItem.contractType)[0]!;
+  priceSock.emit('message', {
+    data: JSON.stringify({
+      channel: `instrument_price:${instrumentKeyOf(delistSpec)}`,
+      pricing: { price: '12.34', underlying_price: '12.30', timestamp: new Date(Date.now()).toISOString() },
+    }),
+  });
+  assert.equal(feed.view({ touch: true }).items.find(i => i.ticker === 'DELIST-PERP')?.livePrice.markPrice, 12.34);
+
+  // 下架 DELIST-PERP，推进到下轮目录刷新，再重新上架 DELIST-PERP（无新 WS 推价时不应带回旧的 12.34）
+  listings = [makeListing('ETH-PERP', { name: 'Ethereum', updatedAt: new Date(Date.now() + STATS_POLL_MS).toISOString() })];
+  await advance(STATS_POLL_MS);
+  assert.equal(feed.view({ touch: true }).items.some(i => i.ticker === 'DELIST-PERP'), false);
+
+  listings = [
+    makeListing('ETH-PERP', { name: 'Ethereum', updatedAt: new Date(Date.now() + STATS_POLL_MS).toISOString() }),
+    makeListing('DELIST-PERP', { name: 'Delist', updatedAt: new Date(Date.now() + STATS_POLL_MS).toISOString() }),
+  ];
+  await advance(STATS_POLL_MS);
+  const relisted = feed.view({ touch: true }).items.find(i => i.ticker === 'DELIST-PERP');
+  assert.ok(relisted);
+  assert.equal(relisted.livePrice.markPrice, null, '下架后清理过 priceEntries，重新上架前不得带回历史旧实时价');
+});

@@ -16,7 +16,7 @@ import { DEFAULT_EMERGENCY_MAX_GAS_GWEI, flashLoopExpectedCodeHash, flashLoopExp
 import type { FlashLoopWalletFile } from '../flash-loop-wallet.ts';
 import type { FlashLoopEngineHost } from './context.ts';
 import { pendingLoopEvidence } from './receipt-events.ts';
-import { EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS, KEEPER_ALERT_COOLDOWN_MS, PREVIEW_DUMMY_OPERATOR, PREVIEW_DUMMY_VAULT, ZERO_ADDR_LOWER, buildLocalCurvePoolBundle, clampPriorityFeeForCap, serializeCandidate } from './types.ts';
+import { EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS, KEEPER_ALERT_COOLDOWN_MS, KEEPER_LOCAL_FAIL_BACKOFF_MS, MAX_KEEPER_CONSECUTIVE_REVERTS, PREVIEW_DUMMY_OPERATOR, PREVIEW_DUMMY_VAULT, ZERO_ADDR_LOWER, buildLocalCurvePoolBundle, clampPriorityFeeForCap, serializeCandidate } from './types.ts';
 import type { DeLoopTxContext, OperatorRepayTxContext } from './types.ts';
 
 export async function evaluateActivePositionExits(eng: FlashLoopEngineHost,
@@ -410,12 +410,34 @@ export async function executeEmergencyDeLeverage(eng: FlashLoopEngineHost, param
   keeperMode: boolean;
 }): Promise<FlashLoopTxRecord | null> {
   if (eng.emergencyDeLoopInFlight) return null;
+  const startMs = eng.now();
+  if (startMs < eng.keeperLocalBackoffUntil) {
+    return null;
+  }
   eng.emergencyDeLoopInFlight = true;
   try {
     const cfg = eng.configState.config;
     const oc = eng.onchainStatus;
     const ps = oc?.positionState ?? null;
     const effectiveMode: FlashLoopMode = params.keeperMode ? 'live' : eng.mode;
+    // L084 / P1-D10：独立的减险连续规范回滚持久化上限保护，达上限后立即停签并升级冷钱包告警防抽干 Operator ETH
+    if (effectiveMode === 'live' && eng.wallet) {
+      const reduceRiskReverts = eng.store.countCanonicalConsecutiveReduceRiskReverts(
+        flashLoopVaultAddress(eng.wallet),
+        flashLoopOperatorAddress(eng.wallet),
+      );
+      if (reduceRiskReverts >= MAX_KEEPER_CONSECUTIVE_REVERTS) {
+        const nowMs = eng.now();
+        if (nowMs - eng.lastKeeperAlertAt >= KEEPER_ALERT_COOLDOWN_MS) {
+          eng.lastKeeperAlertAt = nowMs;
+          eng.onAlert?.(
+            'apyx-fault',
+            `【Apyx 循环贷紧急降杠杆已达连续回滚封顶（${reduceRiskReverts}/${MAX_KEEPER_CONSECUTIVE_REVERTS}）】${params.reason}；已停止自动签名防耗尽 Operator ETH，请立即使用冷钱包执行 ownerRepay 或 ownerDeLoop！`,
+          );
+        }
+        return null;
+      }
+    }
     const activePositions = eng.store.listActivePositions(effectiveMode).filter(p => p.status === 'hedged' || p.status === 'unwinding');
 
     // Priority 1：若金库内存在显著闲置 loanToken 且 v2 钱包可用，优先执行零滑点 operatorRepay 直接降债
@@ -439,7 +461,11 @@ export async function executeEmergencyDeLeverage(eng: FlashLoopEngineHost, param
           expectedEpoch: params.expectedEpoch,
           expectedSessionId: params.expectedSessionId,
         });
-        if (repayTx) return repayTx;
+        if (repayTx) {
+          eng.keeperLocalFailStreak = 0;
+          eng.keeperLocalBackoffUntil = 0;
+          return repayTx;
+        }
       }
     }
 
@@ -453,6 +479,11 @@ export async function executeEmergencyDeLeverage(eng: FlashLoopEngineHost, param
           'apyx-fault',
           `【Apyx 循环贷紧急降杠杆受限（allowOperatorDeLoop=false）】${params.reason}；已关闭 Operator 卖押平仓且闲置余额不足以清债，请立即使用冷钱包执行 ownerRepay 或 ownerDeLoop！`,
         );
+      }
+      if (!params.signal.aborted && !eng.closed) {
+        const idx = Math.min(eng.keeperLocalFailStreak, KEEPER_LOCAL_FAIL_BACKOFF_MS.length - 1);
+        eng.keeperLocalFailStreak += 1;
+        eng.keeperLocalBackoffUntil = nowMs + KEEPER_LOCAL_FAIL_BACKOFF_MS[idx]!;
       }
       return null;
     }
@@ -507,11 +538,21 @@ export async function executeEmergencyDeLeverage(eng: FlashLoopEngineHost, param
         expectedEpoch: params.expectedEpoch,
         expectedSessionId: params.expectedSessionId,
       });
-      if (tx) return tx;
+      if (tx) {
+        eng.keeperLocalFailStreak = 0;
+        eng.keeperLocalBackoffUntil = 0;
+        return tx;
+      }
       eng.log(`紧急减杠杆 ${(Number(frac) / 10).toFixed(1)}% 档未成交，尝试半量缩减继续降险（P0-4）`);
     }
 
     const nowMs = eng.now();
+    if (!params.signal.aborted && !eng.closed) {
+      const idx = Math.min(eng.keeperLocalFailStreak, KEEPER_LOCAL_FAIL_BACKOFF_MS.length - 1);
+      const backoffMs = KEEPER_LOCAL_FAIL_BACKOFF_MS[idx]!;
+      eng.keeperLocalFailStreak += 1;
+      eng.keeperLocalBackoffUntil = nowMs + backoffMs;
+    }
     if (nowMs - eng.lastKeeperAlertAt >= KEEPER_ALERT_COOLDOWN_MS) {
       eng.lastKeeperAlertAt = nowMs;
       eng.onAlert?.(
@@ -560,6 +601,17 @@ function checkKeeperSigningAllowed(eng: FlashLoopEngineHost,
   const diskWallet = eng.ensureWalletOnDisk(eng.wallet);
   if (!diskWallet) {
     return { ok: false, code: 'wallet_revoked', reason: '磁盘热钱包缺失或变更（L207），严禁自动签名' };
+  }
+  const reduceRiskReverts = eng.store.countCanonicalConsecutiveReduceRiskReverts(
+    flashLoopVaultAddress(diskWallet),
+    flashLoopOperatorAddress(diskWallet),
+  );
+  if (reduceRiskReverts >= MAX_KEEPER_CONSECUTIVE_REVERTS) {
+    return {
+      ok: false,
+      code: 'keeper_reverts_exceeded',
+      reason: `减险交易连续规范回滚已达独立封顶（${reduceRiskReverts}/${MAX_KEEPER_CONSECUTIVE_REVERTS}），Keeper 已停签防抽干 Operator ETH，请改用冷钱包处置`,
+    };
   }
   const oc = eng.onchainStatus;
   const vs = oc?.vaultState ?? null;
@@ -752,6 +804,10 @@ export async function runHealthFactorKeeper(eng: FlashLoopEngineHost, signal: Ab
   const fresh = assess(freshPs, freshCtx);
   if (!fresh.needsAction) {
     eng.log(`独立健康因子 Keeper 重读链上后不再越线，本轮不减险（重读前：${metricSummary}；重读后 LTV=${fresh.ltvPct.toFixed(2)}%，投影 LTV=${fresh.projectedLtvPct?.toFixed(2) ?? '-'}%，HF=${fresh.hf.toFixed(3)}）`);
+    return;
+  }
+  if (eng.now() < eng.keeperLocalBackoffUntil) {
+    eng.log(`独立健康因子 Keeper 处于本地全档失败指数退避期（剩余 ${Math.ceil((eng.keeperLocalBackoffUntil - eng.now()) / 1000)}s），跳过本拍重复报价`);
     return;
   }
   const reason = `独立健康因子 Keeper 触发纯减险（重读后 LTV=${fresh.ltvPct.toFixed(2)}%，投影 LTV=${fresh.projectedLtvPct?.toFixed(2) ?? '-'}%，HF=${fresh.hf.toFixed(3)}；重读前 ${metricSummary}）`;
@@ -1250,7 +1306,9 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
       }
 
       const liveRpc = eng.createExecutionRpc(liveWallet, params.signal);
-      const knownLatest = Math.max(params.blockNumber, eng.lastBlockNumber ?? 0, oc?.blockNumber ?? 0);
+      // P1-D12：仅在 !oc.error && oc.codeVerified 时采信 oc.blockNumber，防异常越界快照把截止块推至不可达远未来
+      const trustedOcBlock = oc && !oc.error && oc.codeVerified && oc.blockNumber > 0 ? oc.blockNumber : 0;
+      const knownLatest = Math.max(params.blockNumber, eng.lastBlockNumber ?? 0, trustedOcBlock);
       const freshLatest = knownLatest > 0 ? knownLatest : await eng.readFreshLatestBlockNumber(liveRpc, params.blockNumber);
       let initialTargetBlock = freshLatest + 1;
       const deadlineOffset = allowUrgentGas ? Math.max(cfg.blockDeadlineOffset, 4) : cfg.blockDeadlineOffset;
@@ -1314,7 +1372,7 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
           if (isEmergency || isUrgent || params.manual === true) {
             // L084 / L219：紧急降杠杆、休市降杠杆与人工平仓绝不能被污染的缓存块高阻塞；立即清空缓存按 HTTP 实时块重算并重试一次
             eng.log(`平仓（${isEmergency ? '紧急降杠杆' : isUrgent ? '休市/急迫降杠杆' : '人工平仓'}）遭遇截止块过远，重置缓存块高并按 HTTP 最新块重试：${err.message}`);
-            const healedLatest = await eng.readFreshLatestBlockNumber(liveRpc, 0);
+            const healedLatest = await eng.readFreshLatestBlockNumber(liveRpc, 0, true);
             if (healedLatest > 0) {
               if (eng.lastVerifiedHttpBlock && eng.lastVerifiedHttpBlock.blockNumber - healedLatest > MAX_RPC_HEAD_JUMP_BLOCKS) {
                 eng.syncHealedWatermark(healedLatest, eng.now());
@@ -1760,19 +1818,23 @@ export function revertUnwindingTargets(eng: FlashLoopEngineHost, tx: FlashLoopTx
       // ignore
     }
   }
-  // 截止块过期后可能已有同 nonce 的新减险交易接手同一仓位：仍在途或已在链尖确认的其他 deloop 指向的仓位保持 unwinding。
+  // P1-D7：先尝试按最新已终局状态结仓，仅在仍为 unwinding、未全平、late_open_sale 与未结对冲为空且无其他在途 deloop 时回退 'hedged'
   const otherDeloops = [...eng.store.listPendingExecTxs(), ...eng.store.listTipConfirmedTxs()]
     .filter(other => other.id !== tx.id && other.kind === 'deloop');
   for (const pid of ids) {
+    eng.tryFinalizePosition(pid, false);
     const pos = eng.store.getPosition(pid);
-    if (pos && pos.status === 'unwinding' && !otherDeloops.some(other => eng.deloopTxTargetsPosition(other, pid))) {
-      eng.store.updatePosition({ ...pos, status: 'hedged', updatedAt: nowMs });
-    }
+    if (!pos || pos.status !== 'unwinding') continue;
+    if (BigInt(pos.closedCollateralApyRaw) >= BigInt(pos.collateralApyRaw)) continue;
+    if (eng.store.getMeta(`late_open_sale:${pid}`) !== null) continue;
+    if (eng.store.listUnsettledHedges().some(h => h.positionId === pid)) continue;
+    if (otherDeloops.some(other => other.mode === pos.mode && eng.deloopTxTargetsPosition(other, pid))) continue;
+    eng.store.updatePosition({ ...pos, status: 'hedged', updatedAt: nowMs });
   }
 }
 
 /**
- * 减险路径的在途阻塞集合：链上截止块已过的非开仓交易（合约 DeadlineExpired 必然回滚）不再阻塞新的减险交易。
+ * 减险路径的在途阻塞集合：链上截止块已过的在途交易（含 open，合约 DeadlineExpired 必然回滚）不再阻塞新的减险交易或急停。
  * 新交易按链上 latest nonce 签名，旧交易未上链时两者同 nonce 互斥，只会有一笔上链；旧记录由既有对账收敛为 dropped/replaced。
  * 高度只认已核实的 HTTP 区块，并多留 EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS 块余量。开仓路径不使用本集合。
  */
@@ -1790,8 +1852,7 @@ export function reduceRiskBlockingTxs(
   if (!oc || oc.error || !oc.codeVerified || oc.blockNumber <= 0) return pending;
   if (eng.lastVerifiedHttpBlock && oc.blockNumber > eng.lastVerifiedHttpBlock.blockNumber) return pending;
   return pending.filter(tx => !(
-    tx.kind !== 'open'
-    && tx.deadlineBlock !== null
+    tx.deadlineBlock !== null
     && oc.blockNumber > tx.deadlineBlock + EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS
     && tx.operatorAddress !== null
     && lower(tx.operatorAddress) === lower(oc.operatorAddress)

@@ -4,6 +4,7 @@ import {
   computeRealAnchorLtvCapBps,
   DEFAULT_FLASH_LOOP_MAX_LEVERAGE,
   DEFAULT_MAX_POST_UTILIZATION_BPS,
+  FLASH_LOOP_CONFIG_BOUNDS,
   getFlashLoopMarket,
   maxBorrowForCollateral,
   maxFlashForCollateral,
@@ -1440,6 +1441,8 @@ export interface OptimalFlashLoopSizeInput {
   preferredEquityLoanRaw: bigint;
   /** 单笔最大可用自有本金硬顶（min(vaultLoanBalance, maxEquityPerTx, remainingEquityBudget)）。 */
   maxEquityLoanRaw: bigint;
+  /** 可选：单笔最小自有本金下限（loanToken 最小单位；默认按 FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc.min）。 */
+  minEquityLoanRaw?: bigint;
   /** 金库当前负债（loanToken 最小单位）。 */
   vaultCurrentDebtLoanRaw: bigint;
   vaultCurrentCollateralApy18?: bigint;
@@ -1681,6 +1684,7 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
   const bribeSharePct = Math.max(0, Math.min(0.5, input.bribeSharePct ?? 0.2));
   const maxBribeUsd = Math.max(0, input.maxBribeUsd ?? 0);
   const minNetEvUsd = input.minNetEvUsd ?? FLASH_LOOP_MIN_NET_EV_USD;
+  const minEquityLoanRaw = input.minEquityLoanRaw ?? (BigInt(FLASH_LOOP_CONFIG_BOUNDS.equityPerTradeUsdc.min) * loanUnit);
 
   const empty = (reason: string, targetLtv = 0): OptimalFlashLoopSizeResult => ({
     ok: false,
@@ -1710,6 +1714,8 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
   if (
     input.maxEquityLoanRaw <= 0n
     || input.preferredEquityLoanRaw <= 0n
+    || minEquityLoanRaw < 0n
+    || input.maxEquityLoanRaw < minEquityLoanRaw
     || input.morphoOraclePrice <= 0n
     || input.pools.vaultRate18 <= 0n
     || !Number.isFinite(loanTokenPriceUsd) || loanTokenPriceUsd <= 0
@@ -1854,7 +1860,8 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
     // 满足 (E + F) <= E * maxLeverage => E >= ceil(X * 10000 / maxLeverageBps)
     const minEquityByLev = (totalLoanRaw * 10_000n + maxLeverageBps - 1n) / maxLeverageBps;
     const minEquityByFlash = totalLoanRaw > maxFlashAllowed ? totalLoanRaw - maxFlashAllowed : 0n;
-    const minEquityRequired = minEquityByLev > minEquityByFlash ? minEquityByLev : minEquityByFlash;
+    let minEquityRequired = minEquityByLev > minEquityByFlash ? minEquityByLev : minEquityByFlash;
+    if (minEquityRequired < minEquityLoanRaw) minEquityRequired = minEquityLoanRaw;
     if (minEquityRequired > input.maxEquityLoanRaw || minEquityRequired <= 0n) {
       return null;
     }
@@ -1865,6 +1872,9 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
     const prefCap = input.preferredEquityLoanRaw < input.maxEquityLoanRaw ? input.preferredEquityLoanRaw : input.maxEquityLoanRaw;
     if (equityLoanRaw < prefCap && totalLoanRaw > prefCap) {
       equityLoanRaw = prefCap;
+    }
+    if (equityLoanRaw < minEquityLoanRaw) {
+      return null;
     }
     const flashAmountLoanRaw = totalLoanRaw - equityLoanRaw;
     if (flashAmountLoanRaw <= 0n || flashAmountLoanRaw > maxFlashAllowed) {
@@ -1915,15 +1925,23 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
     };
   };
 
+  const minEquityFloor = minEquityLoanRaw > 0n ? minEquityLoanRaw : 1n;
   const preferred = input.preferredEquityLoanRaw < input.maxEquityLoanRaw
     ? input.preferredEquityLoanRaw : input.maxEquityLoanRaw;
-  // 存量抵押不足时，可能仅有本金附近一小段规模满足合仓上限，从最小正借款开始搜索。
+  const minBaseEquity = preferred >= minEquityFloor ? preferred : minEquityFloor;
+  // 存量抵押不足、LTV 上限较低（如美股休市 / 低 targetOracleLtvCapBps）或闪电贷硬顶低于本金 25% 时，
+  // 可行窗口可能落在 [minBaseEquity + 1, 1.25 * minBaseEquity)，必须从最小正借款开始搜索，且下界严守 minEquityFloor + 1。
   const aboveVaultCap = existing && existing.debtRaw > maxBorrowForCollateral(
     existing.collateral18, input.morphoOraclePrice, input.vaultMaxLtvBps,
   );
-  const minTotal = preferred + (aboveVaultCap || preferred < 4n ? 1n : preferred / 4n);
+  const lowLtvOrTightCap = targetOracleLtvCapBps < 2_500 || flashHardCap < (minBaseEquity / 4n);
+  const minTotal = minBaseEquity + (aboveVaultCap || lowLtvOrTightCap || minBaseEquity < 4n ? 1n : minBaseEquity / 4n);
   const maxTotal = input.maxEquityLoanRaw + flashHardCap;
-  const searchLow = minTotal <= maxTotal ? minTotal : (maxTotal / 2n > 0n ? maxTotal / 2n : 1n);
+  const minFeasibleTotal = minEquityFloor + 1n;
+  if (maxTotal < minFeasibleTotal) {
+    return empty('可用本金与闪电贷额度不足以满足单笔最小自有本金下限', targetOracleLtvCapBps);
+  }
+  const searchLow = minTotal <= maxTotal ? minTotal : minFeasibleTotal;
 
   // 先粗扫 24 个区间锁定可行最高 EV 区间，再做 36 轮精细三分搜索。
   let best: CandidateEval | null = null;
@@ -1943,11 +1961,20 @@ export function solveOptimalFlashLoopSize(input: OptimalFlashLoopSizeInput): Opt
     const x = searchLow + (span * k) / gridCount;
     consider(x);
   }
-  // 补充最小粒度点（小额低本金场景）
-  if (input.preferredEquityLoanRaw > 0n) {
-    consider((input.preferredEquityLoanRaw * 3n) / 2n);
-    consider(input.preferredEquityLoanRaw * 2n);
-    consider(input.preferredEquityLoanRaw * 3n);
+  // 补充低杠杆 / 紧上限与小额区间探测点（避免大 span 粗网格跳过 [minBaseEquity+1, 1.25*minBaseEquity) 窗口）
+  if (minBaseEquity > 0n) {
+    for (const bps of [10_200n, 10_500n, 11_000n, 11_500n, 12_000n, 12_500n, 15_000n, 20_000n, 30_000n]) {
+      const probe = (minBaseEquity * bps) / 10_000n;
+      if (probe >= searchLow && probe <= maxTotal) consider(probe);
+    }
+    if (targetOracleLtvCapBps < 9_900) {
+      const approxMaxTotalAtLowLtv = (input.maxEquityLoanRaw * 10_000n) / BigInt(Math.max(100, 10_000 - targetOracleLtvCapBps));
+      const flashEst = approxMaxTotalAtLowLtv > input.maxEquityLoanRaw ? approxMaxTotalAtLowLtv - input.maxEquityLoanRaw : 0n;
+      for (const frac of [50n, 75n, 90n, 95n, 99n]) {
+        const probe = input.maxEquityLoanRaw + (flashEst * frac) / 100n;
+        if (probe >= searchLow && probe <= maxTotal) consider(probe);
+      }
+    }
   }
 
   if (!best) {

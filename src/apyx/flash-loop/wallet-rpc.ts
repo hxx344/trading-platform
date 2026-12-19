@@ -164,6 +164,7 @@ export function pruneReceiptSearches(eng: FlashLoopEngineHost): void {
   for (const key of [...eng.receiptSearches.keys()]) {
     if (!activeHashes.has(key.toLowerCase())) {
       eng.receiptSearches.delete(key);
+      try { eng.store.savePendingReceiptSearch(key, undefined); } catch { /* ignore */ }
     }
   }
 }
@@ -222,19 +223,20 @@ export function walletAddresses(eng: FlashLoopEngineHost): string[] {
   return [...out];
 }
 
-export function recordVerifiedHttpBlock(eng: FlashLoopEngineHost, blockNumber: number, observedAtMs = eng.now()): void {
-  if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) return;
+export function recordVerifiedHttpBlock(eng: FlashLoopEngineHost, blockNumber: number, observedAtMs = eng.now()): boolean {
+  if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) return false;
   const prev = eng.lastVerifiedHttpBlock;
   if (prev) {
     const elapsedBlocks = Math.ceil(Math.max(0, observedAtMs - prev.observedAtMs) / 12_000);
     const maxAllowed = prev.blockNumber + elapsedBlocks + MAX_RPC_HEAD_JUMP_BLOCKS;
     if (blockNumber > maxAllowed) {
       eng.log(`忽略异常跳变的 HTTP 块高 #${blockNumber}（基线 #${prev.blockNumber}，上限 #${maxAllowed}）`);
-      return;
+      return false;
     }
-    if (blockNumber < prev.blockNumber) return;
+    if (blockNumber < prev.blockNumber) return false;
   }
   eng.lastVerifiedHttpBlock = { blockNumber, observedAtMs };
+  return true;
 }
 
 export function resetBlockHeightState(eng: FlashLoopEngineHost, clearOnchain = false): void {
@@ -278,6 +280,35 @@ export function syncHealedWatermark(eng: FlashLoopEngineHost, newHeight: number,
   }
   eng.watcher?.resetHighWatermark(newHeight, observedAtMs);
   eng.log(`循环贷多 RPC 高水位自愈至 #${newHeight}，已同步下调引擎已核实高度基线（原 HTTP 基线 #${prevHttp}）`);
+}
+
+export async function verifyRpcUrlsMainnetChainId(eng: FlashLoopEngineHost, urls: readonly string[], signal: AbortSignal): Promise<void> {
+  if (urls.length === 0) return;
+  const verifySignal = anySignal([signal], 5_000);
+  await Promise.all(urls.map(async url => {
+    const client = eng.customRpcFactory
+      ? eng.customRpcFactory(url, verifySignal)
+      : eng.makeRpc(url, verifySignal);
+    let rawChainId: unknown;
+    try {
+      rawChainId = await client.request('eth_chainId', [], 5_000);
+    } catch (err) {
+      throw new ContractError(
+        400,
+        'rpc_chain_verify_failed',
+        `RPC 端点 ${sanitizeEndpointLabel(url)} eth_chainId 校验失败：${sanitizeFlashLoopError(err)}`,
+      );
+    }
+    const normalized = typeof rawChainId === 'string' ? rawChainId.trim().toLowerCase() : '';
+    const parsedCid = /^0x[0-9a-f]+$/.test(normalized) ? BigInt(normalized) : null;
+    if (parsedCid !== ETH_MAINNET_CHAIN_ID) {
+      throw new ContractError(
+        400,
+        'wrong_chain',
+        `RPC 端点 ${sanitizeEndpointLabel(url)} 返回链编号 ${normalized || String(rawChainId)}，并非以太坊主网（0x1），已拒绝保存`,
+      );
+    }
+  }));
 }
 
 async function verifyWsMainnetChainId(eng: FlashLoopEngineHost, wsUrl: string, signal: AbortSignal): Promise<void> {
@@ -508,7 +539,12 @@ export function startBlockWatcher(eng: FlashLoopEngineHost): void {
       const fallbackFromSnapshot = (): BlockHeadInfo | null => {
         if (snap.stale || !snap.blockNumber || !snap.blockTimestamp) return null;
         const nowMs = eng.now();
-        if (!vaultHeadIsCurrent(snap.blockNumber, snap.blockTimestamp, nowMs, 0)) return null;
+        const prevHttp = eng.lastVerifiedHttpBlock;
+        const seenHeight = prevHttp?.blockNumber ?? 0;
+        const maxHeight = prevHttp
+          ? prevHttp.blockNumber + Math.ceil(Math.max(0, nowMs - prevHttp.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
+          : undefined;
+        if (!vaultHeadIsCurrent(snap.blockNumber, snap.blockTimestamp, nowMs, seenHeight, maxHeight)) return null;
         return {
           number: snap.blockNumber,
           hash: null,
@@ -518,8 +554,10 @@ export function startBlockWatcher(eng: FlashLoopEngineHost): void {
         };
       };
       if (!eng.wallet) return fallbackFromSnapshot();
+      const liveWallet = eng.ensureWalletOnDisk(eng.wallet);
+      if (!liveWallet) return fallbackFromSnapshot();
       try {
-        const rpc = eng.createExecutionRpc(eng.wallet, signal ?? eng.ioStopCtrl.signal);
+        const rpc = eng.createExecutionRpc(liveWallet, signal ?? eng.ioStopCtrl.signal);
         const blockReplies = await rpc.batch([{ method: 'eth_getBlockByNumber', params: ['latest', false] }]);
         const rawBlock = blockReplies[0]?.ok ? blockReplies[0].result as Record<string, unknown> | null : null;
         if (rawBlock && typeof rawBlock === 'object') {
@@ -531,11 +569,18 @@ export function startBlockWatcher(eng: FlashLoopEngineHost): void {
               ? Number(tsSec) * 1000
               : null;
             const nowMs = eng.now();
-            if (tsMs === null || !vaultHeadIsCurrent(blockNumber, tsMs, nowMs, 0)) {
-              eng.log(`HTTP 兜底轮询区块 #${blockNumber} 缺少有效时间戳或滞后/超前，已拒绝（禁止回退无时间戳 eth_blockNumber）`);
+            const prevHttp = eng.lastVerifiedHttpBlock;
+            const seenHeight = prevHttp?.blockNumber ?? 0;
+            const maxHeight = prevHttp
+              ? prevHttp.blockNumber + Math.ceil(Math.max(0, nowMs - prevHttp.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
+              : undefined;
+            if (tsMs === null || !vaultHeadIsCurrent(blockNumber, tsMs, nowMs, seenHeight, maxHeight)) {
+              eng.log(`HTTP 兜底轮询区块 #${blockNumber} 缺少有效时间戳、滞后或跳变超限，已拒绝（禁止回退无时间戳 eth_blockNumber）`);
               return null;
             }
-            eng.recordVerifiedHttpBlock(blockNumber, nowMs);
+            if (!eng.recordVerifiedHttpBlock(blockNumber, nowMs)) {
+              return null;
+            }
             // R10 + P2-2：HTTP 兜底轮询仅传递区块时间戳供 watcher 核验并更新 lastHttpAnchor，保持 hash/baseFee 为 null，
             // 避免阻塞同高度真实 WS newHeads 补全 lastHead，也不将 HTTP 轮询伪装为 WS 区块头跳过链上块头读取
             return {
@@ -663,7 +708,7 @@ async function readBoundFlashLoopVault(eng: FlashLoopEngineHost,
   wallet: FlashLoopWalletFile,
   recordHeight = true,
   allowHeadReuse = false,
-): Promise<FlashLoopOnchainStatus> {
+): Promise<{ live: FlashLoopOnchainStatus; headBoundsValid: boolean }> {
   const key = vaultHeightKey(eng, wallet);
   const seen = eng.vaultSeenHeight.get(key);
   const seenHeight = seen?.height ?? 0;
@@ -705,15 +750,21 @@ async function readBoundFlashLoopVault(eng: FlashLoopEngineHost,
     ? seenAfter.height + Math.ceil(Math.max(0, nowAfterRead - seenAfter.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
     : undefined;
   const currentHead = vaultHeadIsCurrent(live.blockNumber, live.blockTimestamp, nowAfterRead, seenHeightAfter, maxHeightAfterRead);
+  const headBoundsValid = Number.isSafeInteger(live.blockNumber)
+    && live.blockNumber > 0
+    && live.blockNumber >= seenHeightAfter
+    && (maxHeightAfterRead === undefined || live.blockNumber <= maxHeightAfterRead)
+    && live.blockTimestamp > 0
+    && live.blockTimestamp <= nowAfterRead + 30_000;
   if (live.codeVerified && !live.error && !currentHead) {
-    live.error = '节点最新区块滞后、超前或低于已核实的金库区块';
+    live.error = '节点最新区块滞后、超前、异常跳变或低于已核实的金库区块';
   }
   if (recordHeight && currentHead && live.codeVerified) {
     const prev = eng.vaultSeenHeight.get(key);
     const nextHeight = Math.max(prev?.height ?? 0, live.blockNumber);
     eng.vaultSeenHeight.set(key, { height: nextHeight, observedAtMs: nowAfterRead });
   }
-  return live;
+  return { live, headBoundsValid };
 }
 
 export async function refreshWalletOnchainState(eng: FlashLoopEngineHost,
@@ -739,27 +790,35 @@ export async function refreshWalletOnchainState(eng: FlashLoopEngineHost,
     if (epoch !== eng.walletEpoch || eng.closed || signal.aborted) return false;
     const tryHeadReuse = allowHeadReuse && i === 0 && minBlockNumber === undefined;
     try {
-      let next: FlashLoopOnchainStatus;
+      let readRes: { live: FlashLoopOnchainStatus; headBoundsValid: boolean };
       try {
-        next = await readBoundFlashLoopVault(eng, rpc, wallet, true, tryHeadReuse);
+        readRes = await readBoundFlashLoopVault(eng, rpc, wallet, true, tryHeadReuse);
       } catch (headErr) {
         // P2-1：WS 透传显式 blockTag 遇 header not found / unknown block / missing trie node 时，立即回退 'latest' 重试一次
         if (tryHeadReuse && isBlockStateNotFoundError(headErr) && epoch === eng.walletEpoch && !eng.closed && !signal.aborted) {
-          next = await readBoundFlashLoopVault(eng, rpc, wallet, true, false);
+          readRes = await readBoundFlashLoopVault(eng, rpc, wallet, true, false);
         } else {
           throw headErr;
         }
       }
       if (epoch !== eng.walletEpoch || eng.closed || signal.aborted) return false;
+      const { live: next, headBoundsValid } = readRes;
+      // P1-D12（L223，对齐 exec/wallet-ops.ts:713-716, 790-813）：越界/跳变/回退块高快照严禁覆写 eng.onchainStatus 且不推进 lastWalletPollAt 节流
+      if (!headBoundsValid) {
+        eng.onchainError = next.error ?? '本次循环贷金库状态区块超前、异常跳变或低于已核实的区块高度';
+        if (minBlockNumber === undefined || i === retryDelaysMs.length - 1) return false;
+        continue;
+      }
       eng.onchainStatus = next;
       eng.onchainError = next.error;
       const polledAt = eng.now();
       eng.lastWalletPollAt = polledAt;
       updated = true;
       if (!next.error && next.codeVerified && next.blockNumber > 0) {
-        eng.recordVerifiedHttpBlock(next.blockNumber, polledAt);
-        if (eng.lastBlockNumber === null || next.blockNumber > eng.lastBlockNumber) {
-          eng.lastBlockNumber = next.blockNumber;
+        if (eng.recordVerifiedHttpBlock(next.blockNumber, polledAt)) {
+          if (eng.lastBlockNumber === null || next.blockNumber > eng.lastBlockNumber) {
+            eng.lastBlockNumber = next.blockNumber;
+          }
         }
       }
       if (minBlockNumber === undefined || next.blockNumber >= minBlockNumber) {
@@ -798,7 +857,10 @@ export async function readWalletOnchainSnapshotReadOnly(
   }
   const rpc = eng.createExecutionRpc(wallet, signal);
   try {
-    const next = await readBoundFlashLoopVault(eng, rpc, wallet, false, false);
+    const { live: next, headBoundsValid } = await readBoundFlashLoopVault(eng, rpc, wallet, false, false);
+    if (!headBoundsValid) {
+      return { status: null, error: next.error ?? '本次循环贷金库状态区块超前、异常跳变或低于已核实的区块高度' };
+    }
     return { status: next, error: next.error };
   } catch (error) {
     return { status: null, error: sanitizeFlashLoopError(error) };
@@ -1064,7 +1126,12 @@ export async function checkL205StatusReadOnly(eng: FlashLoopEngineHost, signal: 
   }
 }
 
-export async function readFreshLatestBlockNumber(eng: FlashLoopEngineHost, rpc: RpcClient, fallback: number): Promise<number> {
+export async function readFreshLatestBlockNumber(
+  eng: FlashLoopEngineHost,
+  rpc: RpcClient,
+  fallback: number,
+  allowLowerForHeal = false,
+): Promise<number> {
   try {
     const blockReplies = await rpc.batch([{ method: 'eth_getBlockByNumber', params: ['latest', false] }]);
     const rawBlock = blockReplies[0]?.ok ? blockReplies[0].result as { number?: unknown; timestamp?: unknown } | null : null;
@@ -1076,16 +1143,26 @@ export async function readFreshLatestBlockNumber(eng: FlashLoopEngineHost, rpc: 
         const tsMs = tsSec !== null && tsSec > 0n && tsSec <= BigInt(Number.MAX_SAFE_INTEGER) / 1000n
           ? Number(tsSec) * 1000
           : null;
-            const nowMs = eng.now();
-            if (tsMs === null || !vaultHeadIsCurrent(num, tsMs, nowMs, 0)) {
-              eng.log(`实时区块读取返回缺失/过期/超前时间戳（#${num}），已拒绝（禁止回退无时间戳 eth_blockNumber）`);
-              return fallback;
-            }
-            eng.recordVerifiedHttpBlock(num, nowMs);
-            if (eng.lastBlockNumber === null || num > eng.lastBlockNumber) {
-              eng.lastBlockNumber = num;
-            }
-            return num;
+        const nowMs = eng.now();
+        const prevHttp = eng.lastVerifiedHttpBlock;
+        const seenHeight = allowLowerForHeal ? 0 : (prevHttp?.blockNumber ?? 0);
+        const maxHeight = prevHttp
+          ? prevHttp.blockNumber + Math.ceil(Math.max(0, nowMs - prevHttp.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
+          : undefined;
+        if (tsMs === null || !vaultHeadIsCurrent(num, tsMs, nowMs, seenHeight, maxHeight)) {
+          eng.log(`实时区块读取返回缺失/过期/滞后/跳变块高（#${num}），已拒绝（禁止回退无时间戳 eth_blockNumber）`);
+          return fallback;
+        }
+        if (allowLowerForHeal && prevHttp && prevHttp.blockNumber - num > MAX_RPC_HEAD_JUMP_BLOCKS) {
+          return num;
+        }
+        if (!eng.recordVerifiedHttpBlock(num, nowMs)) {
+          return fallback;
+        }
+        if (eng.lastBlockNumber === null || num > eng.lastBlockNumber) {
+          eng.lastBlockNumber = num;
+        }
+        return num;
       }
     }
   } catch {
@@ -1144,7 +1221,21 @@ function bindWallet(eng: FlashLoopEngineHost, body: unknown, rotate: boolean): P
       throw new ContractError(409, 'live_running', '循环贷实盘运行中禁止更换热钱包，请先停止实盘');
     }
     if (!rotate && eng.wallet) {
-      throw new ContractError(409, 'wallet_exists', '已配置循环贷金库，如需更换请先移除当前配置');
+      const diskWallet = eng.ensureWalletOnDisk(eng.wallet);
+      if (diskWallet) {
+        throw new ContractError(409, 'wallet_exists', '已配置循环贷金库，如需更换请先移除当前配置');
+      }
+    }
+    if (!rotate) {
+      let existingDisk: FlashLoopWalletFile | null = null;
+      try {
+        existingDisk = readFlashLoopWallet(eng.dataDir);
+      } catch {
+        existingDisk = null;
+      }
+      if (existingDisk) {
+        throw new ContractError(409, 'wallet_exists', '磁盘已存在其他循环贷金库配置，请先核对或移除后再绑定');
+      }
     }
     const before = rotate ? requireRotationWallet(eng) : null;
     const candidate = before ? walletWithRotatedOperator(before, body) : null;
@@ -1169,7 +1260,7 @@ function bindWallet(eng: FlashLoopEngineHost, body: unknown, rotate: boolean): P
     eng.rotatingOperator = rotate;
     try {
       if (before) await checkRotationNonce(rpc, flashLoopOperatorAddress(before));
-      preOnchain = await readBoundFlashLoopVault(eng, rpc, parsed.wallet, false);
+      preOnchain = (await readBoundFlashLoopVault(eng, rpc, parsed.wallet, false)).live;
     } catch (error) {
       if (rotate && error instanceof ContractError) throw error;
       preError = sanitizeFlashLoopError(error);
@@ -1218,7 +1309,10 @@ function bindWallet(eng: FlashLoopEngineHost, body: unknown, rotate: boolean): P
     parseFlashLoopWalletSetup(parsed.wallet, eng.otherWallets());
     if (before && !isDeepStrictEqual(requireRotationWalletOnDisk(eng), before)) throw new ContractError(409, 'wallet_changed', '核验期间原钱包文件已变化');
     writeFlashLoopWallet(eng.dataDir, parsed.wallet);
-    if (rotate) eng.receiptSearches.clear();
+    if (rotate) {
+      eng.receiptSearches.clear();
+      eng.store.clearAllReceiptSearches();
+    }
     const boundAt = eng.now();
     eng.vaultSeenHeight.set(vaultHeightKey(eng, parsed.wallet), { height: preOnchain.blockNumber, observedAtMs: boundAt });
     eng.recordVerifiedHttpBlock(preOnchain.blockNumber, boundAt);
@@ -1234,7 +1328,11 @@ function bindWallet(eng: FlashLoopEngineHost, body: unknown, rotate: boolean): P
     eng.bootRecovered = false;
     eng.bootRecoveryError = null;
     eng.bootRecoveryPromise = null;
-    eng.watcherStatus = idleWatcherStatus(eng.resolveEffectiveWsUrl() !== null);
+    if (eng.status === 'running') {
+      eng.startBlockWatcher();
+    } else {
+      eng.watcherStatus = idleWatcherStatus(eng.resolveEffectiveWsUrl() !== null);
+    }
     eng.onAlert?.('apyx-progress', `【Apyx 循环贷金库已绑定】金库 ${parsed.vaultAddress.slice(0, 6)}…${parsed.vaultAddress.slice(-4)} / Operator ${parsed.operatorAddress.slice(0, 6)}…${parsed.operatorAddress.slice(-4)}`);
     return eng.stateView();
   });
@@ -1277,31 +1375,7 @@ export async function updateWalletRpc(eng: FlashLoopEngineHost, body: unknown): 
     // P1-7 + P2-1：校验新配置全部 RPC peer 均返回以太坊主网 eth_chainId === '0x1'，严禁将测试网/错误链节点写入故障转移池
     if (parsed.hasRpcUrl || parsed.hasRpcUrls) {
       const peerUrls = resolveFlashLoopRpcUrls(nextWallet, eng.configState.config.rpcUrls);
-      const verifySignal = anySignal([eng.ioStopCtrl.signal], 5_000);
-      await Promise.all(peerUrls.map(async url => {
-        const client = eng.customRpcFactory
-          ? eng.customRpcFactory(url, verifySignal)
-          : eng.makeRpc(url, verifySignal);
-        let rawChainId: unknown;
-        try {
-          rawChainId = await client.request('eth_chainId', [], 5_000);
-        } catch (err) {
-          throw new ContractError(
-            400,
-            'rpc_chain_verify_failed',
-            `RPC 端点 ${sanitizeEndpointLabel(url)} eth_chainId 校验失败：${sanitizeFlashLoopError(err)}`,
-          );
-        }
-        const normalized = typeof rawChainId === 'string' ? rawChainId.trim().toLowerCase() : '';
-        const parsedCid = /^0x[0-9a-f]+$/.test(normalized) ? BigInt(normalized) : null;
-        if (parsedCid !== ETH_MAINNET_CHAIN_ID) {
-          throw new ContractError(
-            400,
-            'wrong_chain',
-            `RPC 端点 ${sanitizeEndpointLabel(url)} 返回链编号 ${normalized || String(rawChainId)}，并非以太坊主网（0x1），已拒绝保存`,
-          );
-        }
-      }));
+      await verifyRpcUrlsMainnetChainId(eng, peerUrls, eng.ioStopCtrl.signal);
     }
     if (parsed.hasWsRpcUrl && nextWallet.wsRpcUrl) {
       await verifyWsMainnetChainId(eng, nextWallet.wsRpcUrl, eng.ioStopCtrl.signal);
@@ -1350,8 +1424,13 @@ export async function resetWallet(eng: FlashLoopEngineHost, body: unknown): Prom
       throw new ContractError(409, 'active_live_state', '存在未平仓实盘持仓、在途或未终局链上交易、未结清实盘 STRC 对冲单或在途对冲请求，禁止移除钱包配置');
     }
     if (!eng.wallet) throw new ContractError(409, 'wallet_missing', '当前未配置循环贷金库');
-    const vaultAddr = flashLoopVaultAddress(eng.wallet);
-    const opAddr = flashLoopOperatorAddress(eng.wallet);
+    // P1-D2（L207）：移除磁盘热钱包前先核对磁盘文件未被吊销或替换为新钱包，禁止按旧地址误删磁盘新钱包
+    const diskWallet = eng.ensureWalletOnDisk(eng.wallet);
+    if (!diskWallet) {
+      throw new ContractError(409, 'wallet_revoked', '磁盘循环贷热钱包已吊销或被替换（L207），拒绝按旧地址删除磁盘文件');
+    }
+    const vaultAddr = flashLoopVaultAddress(diskWallet);
+    const opAddr = flashLoopOperatorAddress(diskWallet);
     const raw = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
     const confirm = typeof raw.confirm === 'string' ? lower(raw.confirm.trim()) : '';
     if (confirm !== vaultAddr && confirm !== opAddr) {
@@ -1369,22 +1448,31 @@ export async function resetWallet(eng: FlashLoopEngineHost, body: unknown): Prom
     eng.walletEpoch++;
     eng.bootRecovered = false;
     eng.bootRecoveryError = null;
-    eng.watcherStatus = idleWatcherStatus(eng.resolveEffectiveWsUrl() !== null);
+    if (eng.status === 'running') {
+      eng.startBlockWatcher();
+    } else {
+      eng.stopBlockWatcher();
+    }
     return eng.stateView();
   });
 }
 
 export async function ownerCalldata(eng: FlashLoopEngineHost, body: unknown): Promise<FlashLoopOwnerCalldataReply> {
   const raw = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : null;
-  const wallet = eng.wallet;
-  if (!wallet) throw new ContractError(409, 'wallet_missing', '请先绑定循环贷金库');
+  if (!eng.wallet) throw new ContractError(409, 'wallet_missing', '请先绑定循环贷金库');
+  // P1-D2（L207）：生成冷钱包 calldata 前先核对磁盘热钱包未被吊销或替换
+  const startEpoch = eng.walletEpoch;
+  const wallet = eng.ensureWalletOnDisk(eng.wallet);
+  if (!wallet) throw new ContractError(409, 'wallet_revoked', '磁盘循环贷热钱包已吊销或更换（L207），禁止生成冷钱包载荷');
   const vaultAddr = flashLoopVaultAddress(wallet);
   if (raw?.vaultAddress !== undefined && (typeof raw.vaultAddress !== 'string' || lower(raw.vaultAddress.trim()) !== vaultAddr)) {
     throw new ContractError(409, 'vault_mismatch', '交易目标与当前绑定循环贷金库不一致');
   }
   const rpc = eng.createExecutionRpc(wallet, eng.ioStopCtrl.signal);
-  const live = await readBoundFlashLoopVault(eng, rpc, wallet);
-  if (eng.closed || eng.wallet !== wallet) throw new ContractError(409, 'wallet_changed', '核验期间钱包已更换');
+  const { live } = await readBoundFlashLoopVault(eng, rpc, wallet);
+  if (eng.closed || eng.walletEpoch !== startEpoch || !eng.wallet || !eng.ensureWalletOnDisk(wallet)) {
+    throw new ContractError(409, 'wallet_changed', '核验期间磁盘热钱包已吊销或更换');
+  }
   if (!live.codeVerified) {
     throw new ContractError(409, 'vault_code_mismatch', live.error ?? '无法核实循环贷金库字节码指纹');
   }

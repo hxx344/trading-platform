@@ -461,15 +461,29 @@ export function createBlockHeadWatcher(options: BlockHeadWatcherOptions): BlockH
             }
           }
         } else {
-          const hasTimestamp = res.timestamp !== null && res.timestamp !== undefined;
-          const tsOk = !hasTimestamp || vaultHeadIsCurrent(res.number, res.timestamp!, receivedAt, 0);
-          if (!tsOk) {
-            log('warn', `HTTP 兜底轮询区块 #${res.number} 时间戳异常（滞后或超前），已忽略`);
+          // P1-D11（L223）：对象分支强制校验非空时间戳、seenHeight 与 maxHeight，严禁空时间戳或跳变高块覆写 lastHttpAnchor / lastBlockNumber
+          if (!Number.isSafeInteger(res.number) || res.number <= 0) {
+            log('warn', `HTTP 兜底轮询返回非法区块号 ${String(res.number)}，已忽略`);
+          } else if (res.timestamp === null || res.timestamp === undefined || !Number.isFinite(res.timestamp)) {
+            log('warn', `HTTP 兜底轮询区块 #${res.number} 缺失有效时间戳，已拒绝`);
           } else {
-            if (hasTimestamp) {
+            const anchor = resolveHttpAnchor();
+            const seenHeight = Math.max(anchor?.blockNumber ?? 0, lastBlockNumber ?? 0);
+            const maxAnchor = anchor
+              ? anchor.blockNumber + Math.ceil(Math.max(0, receivedAt - anchor.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
+              : undefined;
+            const maxLast = lastBlockNumber !== null
+              ? lastBlockNumber + Math.ceil(Math.max(0, receivedAt - (lastBlockAt ?? receivedAt)) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
+              : undefined;
+            const maxHeight = maxAnchor !== undefined && maxLast !== undefined
+              ? Math.min(maxAnchor, maxLast)
+              : (maxAnchor ?? maxLast);
+            if (!vaultHeadIsCurrent(res.number, res.timestamp, receivedAt, seenHeight, maxHeight)) {
+              log('warn', `HTTP 兜底轮询区块 #${res.number} 时间戳异常、滞后或跳变超限（seen=#${seenHeight}${maxHeight !== undefined ? `, max=#${maxHeight}` : ''}），已拒绝`);
+            } else {
               lastHttpAnchor = { blockNumber: res.number, observedAtMs: receivedAt };
+              emitBlock(res.number, 'http', res, receivedAt);
             }
-            emitBlock(res.number, 'http', res, receivedAt);
           }
         }
       }

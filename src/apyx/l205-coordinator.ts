@@ -853,7 +853,8 @@ export class ApyxL205Coordinator {
     const breakdown = Object.entries(byEngine).map(([k, v]) => `${k}=${v}`).join(' + ');
 
     if (unattributedOpenOrders.length > 0) {
-      const closeIssue = allowAdlForUnwind && unattributedCloseOrderIssue(cap.otherOwnNetShort, unattributedOpenOrders.length);
+      const closeIssue = (allowAdlForUnwind || allowExternalDriftForUnwind)
+        && unattributedCloseOrderIssue(cap.otherOwnNetShort, unattributedOpenOrders.length);
       if (closeIssue) {
         return makeBlockedResult(accountKey, 'unattributed_orders', closeIssue, {
           byEngine, totalOwnNetShort, otherOwnNetShort: cap.otherOwnNetShort, remoteShort, remoteLong,

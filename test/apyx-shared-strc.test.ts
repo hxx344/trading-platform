@@ -6,9 +6,10 @@ import { APYX_CONTRACTS, APYX_HEDGE_SYMBOL } from '../src/apyx/contracts.ts';
 import { packCowOrderUid } from '../src/apyx/cow-eip712.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
 import { hedgeAccountKey } from '../src/apyx/exec-types.ts';
-import { ApyxFlashLoopEngine } from '../src/apyx/flash-loop-engine.ts';
+import { ApyxFlashLoopEngine, FlashLoopStrcHedger } from '../src/apyx/flash-loop-engine.ts';
+import { DEFAULT_FLASH_LOOP_CONFIG } from '../src/apyx/flash-loop-types.ts';
 import { createApyxL205Coordinator } from '../src/apyx/l205-coordinator.ts';
-import type { OrderReport, OrderRequest } from '../src/connector.ts';
+import { VenueError, type OrderReport, type OrderRequest } from '../src/connector.ts';
 import type { AccountBinding } from '../src/contracts.ts';
 import { add, cmp, sub } from '../src/decimal.ts';
 import {
@@ -460,5 +461,322 @@ test('CoW 平空原单尚待终态时，已确认的循环贷开仓在核清后�
       assert.equal(pos.hedgeQty, '4');
       assert.equal(exchange.state.shortQty, '4');
     } finally { engines.close(); }
+  });
+});
+
+test('[P0-2] 共享 STRC 对冲发单期竞态写入 remoteId，遇 timeout / rejected / L091 后置变更均保真且零重复发单', async t => {
+  await t.test('place 期间兄弟引擎 verifyAccount 写入 remoteId 后遇 uncertain 与 VenueError(rejected) 均保留原号不转 rejected', async () => {
+    for (const failMode of ['uncertain', 'rejected'] as const) {
+      await withTempDir(`apyx-shared-p02-${failMode}-`, async dir => {
+        const exchange = sharedBinance();
+        const engines = openEngines(dir, exchange);
+        try {
+          recordLoopOpen(engines.loop, exchange.now());
+          let capturedClientId = '';
+          let capturedRemoteId = '';
+          const origPlace = exchange.connector.place.bind(exchange.connector);
+          let hooked = false;
+          exchange.connector.place = async (acc, req, opts) => {
+            if (!hooked) {
+              hooked = true;
+              opts.beforeSend();
+              capturedClientId = req.clientOrderId;
+              // 交易所实际已受理挂单，同时 CoW 侧执行 verifyAccount 将 remoteId 写入循环贷 fl_hedges
+              const liveReport = exchange.fill(req, '0', false);
+              capturedRemoteId = liveReport.remoteId!;
+              await engines.coordinator.verifyAccount({
+                engineId: 'cow',
+                binance: exchange.connector,
+                binding,
+                signal,
+              });
+              assert.equal(engines.loop.store.getHedge(capturedClientId)?.remoteId, capturedRemoteId);
+              exchange.unindexed.add(capturedClientId);
+              if (failMode === 'rejected') {
+                throw new VenueError('rejected', 'simulated stale rejected race');
+              }
+              throw new VenueError('uncertain', 'simulated network timeout after accept');
+            }
+            return origPlace(acc, req, opts);
+          };
+
+          const loopHedger = (engines.loop as unknown as { hedger: FlashLoopStrcHedger }).hedger;
+          const res = await loopHedger.hedgePosition('loop', DEFAULT_FLASH_LOOP_CONFIG, signal);
+          assert.equal(res.ok, false);
+          const stored = engines.loop.store.getHedge(capturedClientId)!;
+          assert.ok(stored);
+          assert.equal(stored.remoteId, capturedRemoteId, `${failMode}: 严禁以旧内存副本覆写已捕获的 remoteId`);
+          assert.notEqual(stored.status, 'rejected', `${failMode}: 已有 remoteId 的原单绝不可翻转 rejected`);
+          assert.equal(exchange.placed.length, 0, `${failMode}: 原单未核清前严禁二次发单`);
+          const queries = exchange.queries.filter(q => q.client === capturedClientId);
+          assert.ok(queries.length >= 1 && queries.every(q => q.remote === capturedRemoteId), '查单须沿用已持久化 remoteId');
+        } finally { engines.close(); }
+      });
+    }
+  });
+
+  await t.test('L091: verifyZeroImpactOnAccount 异步读账户期间出现新 remoteId 或并发未结单时拒绝推定未创建', async () => {
+    await withTempDir('apyx-shared-p02-l091-', async dir => {
+      const exchange = sharedBinance();
+      const engines = openEngines(dir, exchange);
+      try {
+        recordLoopOpen(engines.loop, exchange.now());
+        const id = 'fl-h1-l091race';
+        engines.loop.store.upsertHedgeInflight({
+          clientOrderId: id,
+          positionId: 'loop',
+          binanceAccountKey: accountKey,
+          mode: 'live',
+          role: 'hedge',
+          attempt: 1,
+          symbol: APYX_HEDGE_SYMBOL,
+          side: 'sell',
+          positionSide: 'short',
+          reduceOnly: false,
+          orderType: 'LIMIT_IOC',
+          limitPrice: '99.5',
+          qty: '4',
+          filledQty: '0',
+          avgPrice: null,
+          feeUsd: null,
+          status: 'unknown',
+          remoteId: null,
+          sentAt: exchange.now() - 30_000,
+          ackAt: null,
+          error: 'network lost',
+        });
+        exchange.unindexed.add(id);
+
+        // 在 verifyZeroImpactOnAccount 等待 binance.account() 期间，并发把 remoteId 写入 SQLite（模拟兄弟引擎快照发现原号）
+        const origAccount = exchange.connector.account.bind(exchange.connector);
+        let injected = false;
+        exchange.connector.account = async (acc, syms, opts) => {
+          const snap = await origAccount(acc, syms, opts);
+          if (!injected) {
+            injected = true;
+            engines.loop.store.rememberHedgeRemoteId(accountKey, id, '888999');
+          }
+          return snap;
+        };
+
+        await engines.loop.recoverOnBoot(signal);
+        const h = engines.loop.store.getHedge(id)!;
+        assert.equal(h.remoteId, '888999', 'L091: 后置重读须看到异步读账户期间新落盘的 remoteId');
+        assert.notEqual(h.status, 'rejected', 'L091: 出现 remoteId 后严禁标 rejected');
+        assert.equal(exchange.placed.length, 0, 'L091: 绝不可补发重复单');
+      } finally { engines.close(); }
+    });
+  });
+});
+
+test('[P1-D4 / P1-D5 / P1-D6 / P2-33] -1021 重试预算去重、保证金缺字段拒单、GTX 中止尽责撤单与 L205/standalone/boot 边界', async t => {
+  await t.test('P1-D4: -1021 重试连续两次调用 beforeSend(同 clientOrderId) 不重复记入 unwind_budget.orders', async () => {
+    await withTempDir('apyx-shared-p1d4-', async dir => {
+      const exchange = sharedBinance();
+      const engines = openEngines(dir, exchange);
+      try {
+        recordLoopOpen(engines.loop, exchange.now());
+        await engines.loop.recoverOnBoot(signal);
+        recordLoopSale(engines.loop);
+
+        const attemptsKey = 'sale_unwind_attempts:loop:test-p1d4';
+        const origPlace = exchange.connector.place.bind(exchange.connector);
+        let retriedOnce = false;
+        let capturedId = '';
+        let budgetAfterDoubleBeforeSend: { orders: string[]; lastAttempt: number } | undefined;
+        exchange.connector.place = async (acc, req, opts) => {
+          if (req.reduceOnly && !retriedOnce) {
+            retriedOnce = true;
+            capturedId = req.clientOrderId;
+            // 模拟 Binance -1021 时间戳重试：同一 clientOrderId 触发两次 beforeSend
+            opts.beforeSend();
+            opts.beforeSend();
+            const midRaw = engines.loop.store.getMeta(attemptsKey);
+            assert.ok(midRaw, 'beforeSend 须落盘 sale.attemptsKey 预算');
+            budgetAfterDoubleBeforeSend = JSON.parse(midRaw!) as { orders: string[]; lastAttempt: number };
+            return exchange.fill(req, req.quantity, true);
+          }
+          return origPlace(acc, req, opts);
+        };
+
+        const loopHedger = (engines.loop as unknown as { hedger: FlashLoopStrcHedger }).hedger;
+        const res = await loopHedger.unwindTo('loop', '4', DEFAULT_FLASH_LOOP_CONFIG, signal, undefined, true, false, {
+          attemptsKey,
+          verified: () => true,
+        });
+        assert.equal(res.ok, true, res.attentionReason ?? '平空应成功');
+        assert.ok(budgetAfterDoubleBeforeSend);
+        const parsedBudget = budgetAfterDoubleBeforeSend as { orders: string[]; lastAttempt: number };
+        assert.deepEqual(parsedBudget.orders, [capturedId], '同 clientOrderId 多次 beforeSend 须去重，不可破坏 attemptsKey');
+        assert.equal(parsedBudget.lastAttempt, 1);
+      } finally { engines.close(); }
+    });
+  });
+
+  await t.test('P1-D5: 开空保证金预检缺 available/maintMargin/equity 或空串严格 fail-closed，Portfolio Margin 采信 marginBalance', async () => {
+    await withTempDir('apyx-shared-p1d5-', async dir => {
+      const exchange = sharedBinance();
+      const engines = openEngines(dir, exchange);
+      try {
+        let balanceOverride: Record<string, string | undefined> | null = null;
+        exchange.connector.accountBalance = async (_acc, _opts) => {
+          const b = balanceOverride ?? { available: '10000', equity: '10000', maintMargin: '100' };
+          return {
+            venue: 'binance',
+            accountId: binding.accountId,
+            available: b.available,
+            ...(b.equity !== undefined ? { equity: b.equity } : {}),
+            ...(b.marginBalance !== undefined ? { marginBalance: b.marginBalance } : {}),
+            ...(b.maintMargin !== undefined ? { maintMargin: b.maintMargin } : {}),
+          } as unknown as Awaited<ReturnType<NonNullable<typeof exchange.connector.accountBalance>>>;
+        };
+
+        const cases: Array<{ name: string; bal: Record<string, string | undefined>; expectOk: boolean }> = [
+          { name: '空字符串 available 拒单', bal: { available: '  ', equity: '10000', maintMargin: '100' }, expectOk: false },
+          { name: '缺少 maintMargin 拒单', bal: { available: '10000', equity: '10000' }, expectOk: false },
+          { name: '同时缺少 equity 与 marginBalance 拒单', bal: { available: '10000', maintMargin: '100' }, expectOk: false },
+          { name: 'Portfolio Margin 高 MMR 拒单', bal: { available: '10000', marginBalance: '1000', maintMargin: '750' }, expectOk: false },
+          { name: 'Portfolio Margin 正常 marginBalance 放行', bal: { available: '10000', marginBalance: '10000', maintMargin: '100' }, expectOk: true },
+        ];
+
+        for (let i = 0; i < cases.length; i++) {
+          const c = cases[i]!;
+          const pid = `loop-p1d5-${i}`;
+          engines.loop.store.insertPosition({
+            id: pid, mode: 'live', status: 'hedging', vaultAddress: loopVault, binanceAccountKey: accountKey,
+            equityUsdc: 250, debtUsdc: 250, collateralApy: 500, equityUsdcRaw: '250000000', debtUsdcRaw: '250000000',
+            collateralApyRaw: (500n * 10n ** 18n).toString(), borrowSharesRaw: '250000000', closedCollateralApyRaw: '0', repaidDebtUsdcRaw: '0',
+            entryPriceUsdc: 1, entryAnchorCr: 1, entryVaultRate: 1, routerUsed: 'paraswap', openTxHash: null, closeTxHash: null,
+            hedgeSymbol: APYX_HEDGE_SYMBOL, hedgeRatio: 0.8, targetHedgeQty: '0', hedgeQty: '0', unwoundHedgeQty: '0',
+            hedgeAvgPrice: null, unwindAvgPrice: null, hedgeFeeUsdc: 0, realizedPnlUsdc: null, attentionReason: null,
+            createdAt: exchange.now(), updatedAt: exchange.now(), closedAt: null,
+          });
+          balanceOverride = c.bal;
+          const placedBefore = exchange.placed.length;
+          const loopHedger = (engines.loop as unknown as { hedger: FlashLoopStrcHedger }).hedger;
+          const res = await loopHedger.hedgePosition(pid, DEFAULT_FLASH_LOOP_CONFIG, signal);
+          assert.equal(res.ok, c.expectOk, `${c.name}: actual=${res.ok}, reason=${res.attentionReason}`);
+          assert.equal(exchange.placed.length, placedBefore + (c.expectOk ? 1 : 0), `${c.name}: placed count mismatch`);
+        }
+      } finally { engines.close(); }
+    });
+  });
+
+  await t.test('P1-D6: 非紧急 LIMIT_GTX 平空发单落盘后遇 signal.aborted，用独立超时 AbortController 尽责撤单', async () => {
+    await withTempDir('apyx-shared-p1d6-', async dir => {
+      const exchange = sharedBinance();
+      const engines = openEngines(dir, exchange);
+      try {
+        recordLoopOpen(engines.loop, exchange.now());
+        await engines.loop.recoverOnBoot(signal);
+        recordLoopSale(engines.loop);
+
+        // 点差 >= 3 bps 且 postOnly=true 时非紧急平空首轮走 LIMIT_GTX
+        exchange.state.bid = '100.00';
+        exchange.state.ask = '100.05';
+        (exchange.connector.capabilities as { postOnly: boolean; cancelable: boolean }).postOnly = true;
+        (exchange.connector.capabilities as { postOnly: boolean; cancelable: boolean }).cancelable = true;
+
+        const ctrl = new AbortController();
+        let cancelCalled = false;
+        let cancelSignalAborted: boolean | null = null;
+        let gtxClientId = '';
+        exchange.connector.place = async (_acc, req, opts) => {
+          opts.beforeSend();
+          gtxClientId = req.clientOrderId;
+          assert.equal(req.timeInForce, 'gtx', '非紧急平空首轮应使用 LIMIT_GTX');
+          exchange.fill(req, '0', false);
+          ctrl.abort(new Error('engine stopping'));
+          throw new Error('aborted during place');
+        };
+        exchange.connector.cancel = async (_acc, req, opts) => {
+          cancelCalled = true;
+          cancelSignalAborted = opts.signal.aborted;
+          return exchange.fill(req, '0', true);
+        };
+
+        const loopHedger = (engines.loop as unknown as { hedger: FlashLoopStrcHedger }).hedger;
+        const res = await loopHedger.unwindTo('loop', '4', DEFAULT_FLASH_LOOP_CONFIG, ctrl.signal, undefined, false);
+        assert.equal(res.ok, false);
+        assert.equal(cancelCalled, true, 'P1-D6: GTX 落盘后中止必须调用 binance.cancel 尽责撤单');
+        assert.equal(cancelSignalAborted, false, 'P1-D6: 撤单须使用独立未中止的 AbortController');
+        const h = engines.loop.store.getHedge(gtxClientId)!;
+        assert.equal(h.status, 'canceled', '撤单终态回执须落盘结清为 canceled');
+      } finally { engines.close(); }
+    });
+  });
+
+  await t.test('P2-33: L205 allowExternalDriftForUnwind 不绕过未归属平空挂单、standalone 负净仓 fail-closed、冷启动补足 validityMs', async () => {
+    await withTempDir('apyx-shared-p233-', async dir => {
+      const exchange = sharedBinance();
+      const engines = openEngines(dir, exchange);
+      try {
+        await openBoth(engines, exchange);
+        // 1) L205: allowExternalDriftForUnwind=true & allowAdlForUnwind=false，存在他仓净空与未归属 reduceOnly 挂单时仍必须拦截
+        const l205Res = engines.coordinator.evaluateAccountSnapshot({
+          engineId: 'flash_loop',
+          accountKey,
+          snapshot: {
+            venue: 'binance',
+            accountId: binding.accountId,
+            receivedAt: exchange.now(),
+            positionModes: {},
+            positions: [{ symbol: APYX_HEDGE_SYMBOL, side: 'short', quantity: '15' }],
+            openOrders: [{ symbol: APYX_HEDGE_SYMBOL, clientOrderId: 'ext-unknown-close-1', remoteId: '999001' }],
+          },
+          allowOwnUnsettledOrders: false,
+          blockOnPeerUnsettled: true,
+          blockOnPeerAttention: true,
+          allowAdlForUnwind: false,
+          allowExternalDriftForUnwind: true,
+          targetPositionNetShort: '4',
+          selfLedgerFallback: {
+            ownNetShort: '4',
+            unsettledOrders: [],
+            hasUnknownBinding: false,
+            hasAttention: false,
+            ledgerError: null,
+            inFlightCount: 0,
+            activeOnAccount: true,
+          },
+        });
+        assert.equal(l205Res.status, 'blocked', 'allowExternalDriftForUnwind=true 时未归属平空挂单不得绕过保护他仓空单');
+        assert.match(l205Res.reason ?? '', /无法归属/);
+
+        // 2) standalone hedger（无 l205Coordinator）：负净仓位 fail-closed + isBootRecovery 补等超 10s validityMs
+        const standaloneHedger = new FlashLoopStrcHedger({
+          store: engines.loop.store,
+          binance: exchange.connector,
+          binanceBinding: binding,
+          now: exchange.now,
+          sleep: exchange.sleep,
+        });
+        // 制造一笔 unwoundHedgeQty > hedgeQty 的受损持仓
+        engines.loop.store.insertPosition({
+          id: 'loop-neg-net', mode: 'live', status: 'hedged', vaultAddress: loopVault, binanceAccountKey: accountKey,
+          equityUsdc: 250, debtUsdc: 250, collateralApy: 500, equityUsdcRaw: '250000000', debtUsdcRaw: '250000000',
+          collateralApyRaw: (500n * 10n ** 18n).toString(), borrowSharesRaw: '250000000', closedCollateralApyRaw: '0', repaidDebtUsdcRaw: '0',
+          entryPriceUsdc: 1, entryAnchorCr: 1, entryVaultRate: 1, routerUsed: 'paraswap', openTxHash: null, closeTxHash: null,
+          hedgeSymbol: APYX_HEDGE_SYMBOL, hedgeRatio: 0.8, targetHedgeQty: '4', hedgeQty: '2', unwoundHedgeQty: '5',
+          hedgeAvgPrice: '100', unwindAvgPrice: '100', hedgeFeeUsdc: 0, realizedPnlUsdc: null, attentionReason: null,
+          createdAt: exchange.now(), updatedAt: exchange.now(), closedAt: null,
+        });
+        const bootId = 'fl-h1-bootpad';
+        const bootSentAt = exchange.now();
+        engines.loop.store.upsertHedgeInflight({
+          clientOrderId: bootId, positionId: 'loop', binanceAccountKey: accountKey, mode: 'live', role: 'hedge', attempt: 1,
+          symbol: APYX_HEDGE_SYMBOL, side: 'sell', positionSide: 'short', reduceOnly: false, orderType: 'LIMIT_IOC',
+          limitPrice: '99.5', qty: '1', filledQty: '0', avgPrice: null, feeUsd: null, status: 'unknown', remoteId: null,
+          sentAt: bootSentAt, ackAt: null, error: 'boot lost',
+        });
+        exchange.unindexed.add(bootId);
+        // 即使 bootDelays 原始总和仅 9.5s < 10s requestValidityMs，paddedValidity 须补足至 > 10s 触发 verifyZeroImpactOnAccount，
+        // 且因存在负净仓（loop-neg-net），standalone 核对必须 fail-closed 拦截！
+        await standaloneHedger.recoverUnsettledHedges(signal);
+        assert.ok(exchange.now() - bootSentAt >= 10_000, 'P2-33: isBootRecovery 须补足等待覆盖 requestValidityMs (10s)');
+        const afterBoot = engines.loop.store.getHedge(bootId)!;
+        assert.notEqual(afterBoot.status, 'rejected', 'P2-33: standalone 发现负净仓位时必须 fail-closed 禁止标 rejected');
+      } finally { engines.close(); }
+    });
   });
 });

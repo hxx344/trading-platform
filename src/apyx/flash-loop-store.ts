@@ -16,6 +16,64 @@ import {
   type FlashLoopRuntimeIntent,
   type FlashLoopSubmitMode,
 } from './flash-loop-types.ts';
+import type { ApyxReceiptSearch } from './wallet.ts';
+
+function restoreReceiptSearch(raw: unknown): ApyxReceiptSearch {
+  const result: ApyxReceiptSearch = {};
+  if (raw === null || raw === undefined || raw === '') return result;
+  try {
+    const stored = JSON.parse(String(raw));
+    const range = stored?.range;
+    const validHeight = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
+    const validHash = (s: unknown): s is string => typeof s === 'string' && /^0x[0-9a-f]{64}$/.test(s);
+    const validHeader = (h: unknown): boolean => {
+      if (!h || typeof h !== 'object') return false;
+      const b = h as { number?: unknown; hash?: unknown; timestamp?: unknown; parentHash?: unknown };
+      return validHeight(b.number) && validHash(b.hash) && validHeight(b.timestamp)
+        && (b.parentHash === null || validHash(b.parentHash));
+    };
+    const validAncestry = (value: unknown): boolean => {
+      if (!value || typeof value !== 'object') return false;
+      const path = value as { target?: unknown; height?: unknown; root?: unknown; hash?: unknown; rootHash?: unknown; parentHash?: unknown };
+      return validHeight(path.target) && validHeight(path.height) && validHeight(path.root)
+        && Number(path.target) < Number(path.height) && Number(path.height) <= Number(path.root)
+        && validHash(path.hash) && validHash(path.rootHash)
+        && (path.parentHash === null || validHash(path.parentHash));
+    };
+    const validAnchoredPath = (value: unknown): boolean => {
+      if (!value || typeof value !== 'object') return false;
+      const p = value as { anchor?: unknown; ancestry?: unknown };
+      return validHeader(p.anchor) && (p.ancestry === undefined || validAncestry(p.ancestry));
+    };
+    if (validHeight(range?.low) && validHeight(range?.high) && range.high >= range.low) {
+      result.range = { low: range.low, high: range.high };
+    }
+    type Path = NonNullable<ApyxReceiptSearch['paths']>[number];
+    const paths: unknown[] = Array.isArray(stored?.paths) ? stored.paths.slice(-3) : [stored?.ancestry];
+    const validPaths = paths.filter((value): value is Path => validAncestry(value));
+    if (validPaths.length > 0) result.paths = validPaths;
+    if (Array.isArray(stored?.currentPaths)) {
+      type CurrentWork = NonNullable<ApyxReceiptSearch['currentPaths']>[number];
+      const currentPaths = stored.currentPaths.slice(-3).filter((value: unknown): value is CurrentWork => {
+        if (!validAnchoredPath(value)) return false;
+        const w = value as { target?: unknown; block?: unknown; renewal?: unknown };
+        return validHeight(w.target)
+          && (w.block === undefined || validHeader(w.block))
+          && (w.renewal === undefined || validAnchoredPath(w.renewal));
+      });
+      if (currentPaths.length > 0) result.currentPaths = currentPaths;
+    }
+    if (['indexed', 'recorded', 'nonce'].includes(stored?.nextProof)) {
+      result.nextProof = stored.nextProof;
+    }
+  } catch { /* 缺失或损坏的游标从原证据重建。 */ }
+  return result;
+}
+
+function receiptSearchJson(search?: ApyxReceiptSearch): string | null {
+  if (!search || (!search.range && !search.paths?.length && !search.currentPaths?.length && !search.nextProof)) return null;
+  return JSON.stringify({ range: search.range, paths: search.paths, currentPaths: search.currentPaths, nextProof: search.nextProof });
+}
 
 export const FLASH_LOOP_SCHEMA_VERSION = 1;
 
@@ -216,14 +274,8 @@ interface PreparedStatements {
   getTxByHash: StatementSync;
   listPendingTxsAll: StatementSync;
   listPendingTxsMode: StatementSync;
-  listPendingExecTxsAll: StatementSync;
-  listPendingExecTxsMode: StatementSync;
-  listPendingExecTxsWallet: StatementSync;
-  listPendingExecTxsModeWallet: StatementSync;
-  listTipConfirmedTxsAll: StatementSync;
-  listTipConfirmedTxsMode: StatementSync;
-  listTipConfirmedTxsWallet: StatementSync;
-  listTipConfirmedTxsModeWallet: StatementSync;
+  listPendingExecTxsFiltered: StatementSync;
+  listTipConfirmedTxsFiltered: StatementSync;
   listConfirmedTxsAfterNonce: StatementSync;
   listConfirmedOpenTxsAfterBlock: StatementSync;
   listPendingDeployTxsOpNonce: StatementSync;
@@ -231,11 +283,17 @@ interface PreparedStatements {
   listRecentTxsMode: StatementSync;
   listCanonicalSettlementTxs: StatementSync;
   listCanonicalSettlementTxsAll: StatementSync;
+  listCanonicalReduceRiskTxs: StatementSync;
+  listCanonicalReduceRiskTxsAll: StatementSync;
   maxSettledNonce: StatementSync;
   maxSettledNonceAll: StatementSync;
+  loadPendingReceiptSearch: StatementSync;
+  savePendingReceiptSearch: StatementSync;
+  clearAllReceiptSearches: StatementSync;
   insertHedge: StatementSync;
   upsertHedgeInflight: StatementSync;
   updateHedge: StatementSync;
+  rejectUncreatedHedge: StatementSync;
   rememberHedgeRemoteId: StatementSync;
   getHedge: StatementSync;
   listUnsettledHedges: StatementSync;
@@ -436,6 +494,7 @@ export class ApyxFlashLoopStore {
     this.ensureColumn('fl_txs', 'finality_state', 'TEXT');
     this.ensureColumn('fl_txs', 'finalized_block_hash', 'TEXT');
     this.ensureColumn('fl_txs', 'replacement_tx_hash', 'TEXT');
+    this.ensureColumn('fl_txs', 'receipt_search_json', 'TEXT');
     if (!this.db.prepare("SELECT 1 FROM fl_meta WHERE key = 'reviewed_strc_archives_v1'").get()) {
       this.tx(() => this.restoreUnsettledStrcArchives());
     }
@@ -537,14 +596,23 @@ export class ApyxFlashLoopStore {
       getTxByHash: this.db.prepare('SELECT * FROM fl_txs WHERE tx_hash = ? ORDER BY created_at DESC LIMIT 1'),
       listPendingTxsAll: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') ORDER BY nonce ASC, created_at ASC"),
       listPendingTxsMode: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND mode = ? ORDER BY nonce ASC, created_at ASC"),
-      listPendingExecTxsAll: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause') ORDER BY nonce ASC, created_at ASC"),
-      listPendingExecTxsMode: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause') AND mode = ? ORDER BY nonce ASC, created_at ASC"),
-      listPendingExecTxsWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause') AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
-      listPendingExecTxsModeWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause') AND mode = ? AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
-      listTipConfirmedTxsAll: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' ORDER BY nonce ASC, created_at ASC"),
-      listTipConfirmedTxsMode: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND mode = ? ORDER BY nonce ASC, created_at ASC"),
-      listTipConfirmedTxsWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
-      listTipConfirmedTxsModeWallet: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND finality_state = 'tip_confirmed' AND mode = ? AND wallet_address = ? AND operator_address = ? ORDER BY nonce ASC, created_at ASC"),
+      listPendingExecTxsFiltered: this.db.prepare(`
+        SELECT * FROM fl_txs
+        WHERE status IN ('prepared', 'inflight')
+          AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause')
+          AND (? IS NULL OR mode = ?)
+          AND (? IS NULL OR wallet_address = ? COLLATE NOCASE)
+          AND (? IS NULL OR operator_address = ? COLLATE NOCASE)
+        ORDER BY nonce ASC, created_at ASC
+      `),
+      listTipConfirmedTxsFiltered: this.db.prepare(`
+        SELECT * FROM fl_txs
+        WHERE status = 'confirmed' AND finality_state = 'tip_confirmed'
+          AND (? IS NULL OR mode = ?)
+          AND (? IS NULL OR wallet_address = ? COLLATE NOCASE)
+          AND (? IS NULL OR operator_address = ? COLLATE NOCASE)
+        ORDER BY nonce ASC, created_at ASC
+      `),
       listConfirmedTxsAfterNonce: this.db.prepare("SELECT * FROM fl_txs WHERE mode = ? AND wallet_address = ? COLLATE NOCASE AND (? IS NULL OR operator_address = ? COLLATE NOCASE) AND status = 'confirmed' AND finality_state IN ('tip_confirmed', 'finalized') AND nonce > ? ORDER BY nonce ASC, created_at ASC"),
       listConfirmedOpenTxsAfterBlock: this.db.prepare("SELECT * FROM fl_txs WHERE status = 'confirmed' AND kind = 'open' AND mode = ? AND wallet_address = ? AND operator_address = ? AND block_number IS NOT NULL AND block_number > ? ORDER BY block_number DESC"),
       listPendingDeployTxsOpNonce: this.db.prepare("SELECT * FROM fl_txs WHERE status IN ('prepared', 'inflight') AND kind = 'deploy' AND operator_address = ? AND nonce = ? ORDER BY created_at ASC"),
@@ -552,7 +620,7 @@ export class ApyxFlashLoopStore {
       listRecentTxsMode: this.db.prepare('SELECT * FROM fl_txs WHERE mode = ? ORDER BY created_at DESC, id DESC LIMIT ?'),
       listCanonicalSettlementTxs: this.db.prepare(`
         SELECT status, nonce FROM fl_txs
-        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay')
+        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause')
           AND status IN ('confirmed', 'reverted')
           AND wallet_address = ? AND operator_address = ?
           AND nonce > ?
@@ -561,22 +629,41 @@ export class ApyxFlashLoopStore {
       `),
       listCanonicalSettlementTxsAll: this.db.prepare(`
         SELECT status, nonce FROM fl_txs
-        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay')
+        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause')
+          AND status IN ('confirmed', 'reverted')
+        ORDER BY nonce DESC, updated_at DESC
+        LIMIT 32
+      `),
+      listCanonicalReduceRiskTxs: this.db.prepare(`
+        SELECT status, nonce, context_json FROM fl_txs
+        WHERE mode = 'live' AND kind IN ('deloop', 'operator_repay')
+          AND status IN ('confirmed', 'reverted')
+          AND wallet_address = ? AND operator_address = ?
+          AND nonce > ?
+        ORDER BY nonce DESC, updated_at DESC
+        LIMIT 32
+      `),
+      listCanonicalReduceRiskTxsAll: this.db.prepare(`
+        SELECT status, nonce, context_json FROM fl_txs
+        WHERE mode = 'live' AND kind IN ('deloop', 'operator_repay')
           AND status IN ('confirmed', 'reverted')
         ORDER BY nonce DESC, updated_at DESC
         LIMIT 32
       `),
       maxSettledNonce: this.db.prepare(`
         SELECT MAX(nonce) AS max_nonce FROM fl_txs
-        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay')
+        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause')
           AND status IN ('confirmed', 'reverted')
           AND wallet_address = ? AND operator_address = ?
       `),
       maxSettledNonceAll: this.db.prepare(`
         SELECT MAX(nonce) AS max_nonce FROM fl_txs
-        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay')
+        WHERE mode = 'live' AND kind IN ('open', 'deloop', 'operator_repay', 'emergency_pause')
           AND status IN ('confirmed', 'reverted')
       `),
+      loadPendingReceiptSearch: this.db.prepare('SELECT receipt_search_json FROM fl_txs WHERE tx_hash = ? COLLATE NOCASE ORDER BY created_at DESC LIMIT 1'),
+      savePendingReceiptSearch: this.db.prepare('UPDATE fl_txs SET receipt_search_json = ? WHERE tx_hash = ? COLLATE NOCASE'),
+      clearAllReceiptSearches: this.db.prepare('UPDATE fl_txs SET receipt_search_json = NULL WHERE receipt_search_json IS NOT NULL'),
       insertHedge: this.db.prepare(`
         INSERT INTO fl_hedges (
           client_order_id, position_id, mode, role, attempt, symbol, side, position_side, reduce_only,
@@ -598,6 +685,24 @@ export class ApyxFlashLoopStore {
         UPDATE fl_hedges
         SET filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = COALESCE(?, remote_id), ack_at = ?, error = ?
         WHERE client_order_id = ?
+      `),
+      rejectUncreatedHedge: this.db.prepare(`
+        UPDATE fl_hedges
+        SET status = 'rejected', ack_at = ?, error = ?
+        WHERE client_order_id = ?
+          AND position_id = ?
+          AND binance_account_key = ?
+          AND mode = 'live'
+          AND status IN ('inflight', 'unknown')
+          AND remote_id IS NULL
+          AND filled_qty = '0'
+          AND EXISTS (
+            SELECT 1 FROM fl_positions p
+            WHERE p.id = fl_hedges.position_id
+              AND p.mode = 'live'
+              AND p.status <> 'closed'
+              AND p.binance_account_key = fl_hedges.binance_account_key
+          )
       `),
       rememberHedgeRemoteId: this.db.prepare(`UPDATE fl_hedges SET remote_id = ?
         WHERE client_order_id = ? AND binance_account_key = ? AND mode = 'live'
@@ -974,45 +1079,29 @@ export class ApyxFlashLoopStore {
     return rows.map(r => this.mapTx(r));
   }
 
-  /** P1-3：仅返回在途执行交易（open/deloop/operator_repay/emergency_pause），将 deploy 记录与交易执行隔离。 */
+  /** P1-3 / P2-39：仅返回在途执行交易（open/deloop/operator_repay/emergency_pause），按传入的 mode/walletAddress/operatorAddress 各自独立过滤，绝不静默放宽为全钱包扫描。 */
   listPendingExecTxs(
     mode?: FlashLoopMode,
     walletAddress?: string | null,
     operatorAddress?: string | null,
   ): FlashLoopTxRecord[] {
+    const m = mode ?? null;
     const w = walletAddress ? walletAddress.toLowerCase() : null;
     const o = operatorAddress ? operatorAddress.toLowerCase() : null;
-    let rows: Record<string, unknown>[];
-    if (mode && w && o) {
-      rows = this.stmts.listPendingExecTxsModeWallet.all(mode, w, o) as Record<string, unknown>[];
-    } else if (w && o) {
-      rows = this.stmts.listPendingExecTxsWallet.all(w, o) as Record<string, unknown>[];
-    } else if (mode) {
-      rows = this.stmts.listPendingExecTxsMode.all(mode) as Record<string, unknown>[];
-    } else {
-      rows = this.stmts.listPendingExecTxsAll.all() as Record<string, unknown>[];
-    }
+    const rows = this.stmts.listPendingExecTxsFiltered.all(m, m, w, w, o, o) as Record<string, unknown>[];
     return rows.map(r => this.mapTx(r));
   }
 
-  /** P0-2（L213 两阶段终局性）：枚举链尖已快轨确认但尚未到达主网 finalized + EIP-2935 证明的交易。 */
+  /** P0-2 / P2-39（L213 两阶段终局性）：枚举链尖已快轨确认但尚未到达主网 finalized + EIP-2935 证明的交易，按传入维度严格过滤。 */
   listTipConfirmedTxs(
     mode?: FlashLoopMode,
     walletAddress?: string | null,
     operatorAddress?: string | null,
   ): FlashLoopTxRecord[] {
+    const m = mode ?? null;
     const w = walletAddress ? walletAddress.toLowerCase() : null;
     const o = operatorAddress ? operatorAddress.toLowerCase() : null;
-    let rows: Record<string, unknown>[];
-    if (mode && w && o) {
-      rows = this.stmts.listTipConfirmedTxsModeWallet.all(mode, w, o) as Record<string, unknown>[];
-    } else if (w && o) {
-      rows = this.stmts.listTipConfirmedTxsWallet.all(w, o) as Record<string, unknown>[];
-    } else if (mode) {
-      rows = this.stmts.listTipConfirmedTxsMode.all(mode) as Record<string, unknown>[];
-    } else {
-      rows = this.stmts.listTipConfirmedTxsAll.all() as Record<string, unknown>[];
-    }
+    const rows = this.stmts.listTipConfirmedTxsFiltered.all(m, m, w, w, o, o) as Record<string, unknown>[];
     return rows.map(r => this.mapTx(r));
   }
 
@@ -1100,6 +1189,45 @@ export class ApyxFlashLoopStore {
     return count;
   }
 
+  /** L084 / P1-D10：独立的减险交易（deloop / operator_repay，排除 0-ETH 自转取消）连续规范回滚次数，单笔减险确认或重置水位即清零。 */
+  countCanonicalConsecutiveReduceRiskReverts(walletAddress?: string | null, operatorAddress?: string | null): number {
+    const resetNonce = this.getRevertResetNonce(walletAddress, operatorAddress);
+    const rows = (walletAddress && operatorAddress
+      ? this.stmts.listCanonicalReduceRiskTxs.all(walletAddress.toLowerCase(), operatorAddress.toLowerCase(), resetNonce)
+      : this.stmts.listCanonicalReduceRiskTxsAll.all()) as Array<{ status: string; nonce: number; context_json: string | null }>;
+    let count = 0;
+    for (const row of rows) {
+      if (row.context_json) {
+        try {
+          const ctx = JSON.parse(row.context_json) as { isSelfCancel?: unknown };
+          if (ctx.isSelfCancel === true) continue;
+        } catch {
+          // ignore malformed context
+        }
+      }
+      if (row.status === 'reverted') {
+        count++;
+      } else {
+        break;
+      }
+    }
+    return count;
+  }
+
+  /** P2-36（L213）：按 txHash 读取/保存/清理持久化回执终局搜索游标，避免进程重启后慢回执从头扫块。 */
+  loadPendingReceiptSearch(txHash: string): ApyxReceiptSearch {
+    const row = this.stmts.loadPendingReceiptSearch.get(txHash.toLowerCase()) as { receipt_search_json?: unknown } | undefined;
+    return restoreReceiptSearch(row?.receipt_search_json);
+  }
+
+  savePendingReceiptSearch(txHash: string, search?: ApyxReceiptSearch): void {
+    this.stmts.savePendingReceiptSearch.run(receiptSearchJson(search), txHash.toLowerCase());
+  }
+
+  clearAllReceiptSearches(): void {
+    this.stmts.clearAllReceiptSearches.run();
+  }
+
   // ---- Binance STRC Hedges (L095 / L212) ----
 
   private mapHedge(row: Record<string, unknown>): FlashLoopHedgeRecord {
@@ -1161,6 +1289,18 @@ export class ApyxFlashLoopStore {
       rec.filledQty, rec.avgPrice, rec.feeUsd, rec.status, rec.remoteId, rec.ackAt, rec.error,
       rec.clientOrderId,
     );
+  }
+
+  /** P0-2（L205 / L212）：仅在原单确无 remote_id 且 filled_qty='0'、原仓仍活跃且归属一致时原子判拒；返回 false 时调用方须重读走未知/受理分支。 */
+  rejectUncreatedHedge(rec: FlashLoopHedgeRecord): boolean {
+    if (!rec.binanceAccountKey || rec.remoteId !== null || cmp(rec.filledQty, '0') !== 0) return false;
+    return Number(this.stmts.rejectUncreatedHedge.run(
+      rec.ackAt,
+      rec.error,
+      rec.clientOrderId,
+      rec.positionId,
+      rec.binanceAccountKey,
+    ).changes) === 1;
   }
 
   getHedge(clientOrderId: string): FlashLoopHedgeRecord | null {

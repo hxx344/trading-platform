@@ -5675,3 +5675,198 @@ test('主网小额实盘试单价格护栏换算：computeBuyPrice1e8 向上取�
   assert.equal(loan18 * 10n ** 8n >= col18 * sell18, true);
   assert.equal(loan18 * 10n ** 8n >= col18 * (sell18 + 1n), false);
 });
+
+test('[P1-D1 / P1-D11 / P2-34] Failover batch 子项可重试故障切换、Watcher fallbackPoll 对象分支防跳变与求解器本金下限/低LTV窗口', async t => {
+  await t.test('P1-D1: createFailoverFlashLoopRpc.batch 对子项 -32005/-32603 与 latest 块失败触发切换，确定性 revert(code=3) 与 eth_feeHistory 不切换', async () => {
+    const hits = new Map<string, number>();
+    let mode: 'rate_limit' | 'latest_fail' | 'revert' | 'fee_history' = 'rate_limit';
+    const makeClient = (url: string): RpcClient => ({
+      async request() { return '0x1'; },
+      async batch(calls: readonly RpcCall[]): Promise<RpcOutcome[]> {
+        hits.set(url, (hits.get(url) ?? 0) + 1);
+        const isPrimary = url.includes('primary');
+        return calls.map(c => {
+          if (c.method === 'eth_chainId') return { ok: true, result: '0x1' };
+          if (isPrimary) {
+            if (mode === 'rate_limit' && c.method === 'eth_call') {
+              return { ok: false, error: new RpcError(-32005, 'rate limit exceeded', undefined) };
+            }
+            if (mode === 'latest_fail' && c.method === 'eth_getBlockByNumber') {
+              return { ok: false, error: new RpcError(-32000, 'header unavailable', undefined) };
+            }
+            if (mode === 'revert' && c.method === 'eth_call') {
+              return { ok: false, error: new RpcError(3, 'execution reverted', '0x08c379a0') };
+            }
+            if (mode === 'fee_history' && c.method === 'eth_feeHistory') {
+              return { ok: false, error: new RpcError(-32601, 'method not supported', undefined) };
+            }
+          }
+          if (c.method === 'eth_getBlockByNumber') {
+            return { ok: true, result: { number: '0x1312d00', timestamp: `0x${Math.floor(1_850_000_000_000 / 1000).toString(16)}` } };
+          }
+          return { ok: true, result: '0x0001' };
+        });
+      },
+    });
+
+    // 1) 主节点 batch 返回 eth_chainId 成功 + eth_call -32005 -> 必须冷却主节点并切换到备节点
+    const nowMs = 1_850_000_000_000;
+    const primaryUrl = 'https://primary.rpc.example.com';
+    const backupUrl = 'https://backup.rpc.example.com';
+    const rpc1 = createFailoverFlashLoopRpc({
+      urls: [primaryUrl, backupUrl],
+      createClient: makeClient,
+      now: () => nowMs,
+      cooldownMs: 30_000,
+    });
+    mode = 'rate_limit';
+    const out1 = await rpc1.batch([
+      { method: 'eth_chainId', params: [] },
+      { method: 'eth_call', params: [{ to: TEST_VAULT, data: '0x12345678' }, 'latest'] },
+    ]);
+    assert.equal(out1[1]?.ok, true, 'P1-D1: 主节点 batch 子项可重试故障须自动切换备节点');
+    assert.equal(hits.get(primaryUrl), 1);
+    assert.equal(hits.get(backupUrl), 1);
+    // 冷却期内再次请求应直接命中备节点，不钉死坏主节点
+    await rpc1.batch([{ method: 'eth_call', params: [{ to: TEST_VAULT, data: '0x12345678' }, 'latest'] }]);
+    assert.equal(hits.get(primaryUrl), 1, '坏主节点冷却期间不得再次被钉死选中');
+    assert.equal(hits.get(backupUrl), 2);
+
+    // 2) latest 块读取失败必须触发 failover
+    hits.clear();
+    mode = 'latest_fail';
+    const rpc2 = createFailoverFlashLoopRpc({
+      urls: [primaryUrl, backupUrl],
+      createClient: makeClient,
+      now: () => nowMs,
+    });
+    const out2 = await rpc2.batch([
+      { method: 'eth_chainId', params: [] },
+      { method: 'eth_getBlockByNumber', params: ['latest', false] },
+    ]);
+    assert.equal(out2[1]?.ok, true, 'P1-D1: latest 块子项失败须强制切换备节点');
+    assert.equal(hits.get(backupUrl), 1);
+
+    // 3) 确定性合约 revert(code=3) 不触发冷却切换
+    hits.clear();
+    mode = 'revert';
+    const rpc3 = createFailoverFlashLoopRpc({
+      urls: [primaryUrl, backupUrl],
+      createClient: makeClient,
+      now: () => nowMs,
+    });
+    const out3 = await rpc3.batch([
+      { method: 'eth_chainId', params: [] },
+      { method: 'eth_call', params: [{ to: TEST_VAULT, data: '0x12345678' }, 'latest'] },
+    ]);
+    assert.equal(out3[1]?.ok, false, '确定性 revert 不应切换节点');
+    assert.equal(hits.get(backupUrl) ?? 0, 0);
+
+    // 4) eth_feeHistory 失败不触发冷却切换
+    hits.clear();
+    mode = 'fee_history';
+    const rpc4 = createFailoverFlashLoopRpc({
+      urls: [primaryUrl, backupUrl],
+      createClient: makeClient,
+      now: () => nowMs,
+    });
+    const out4 = await rpc4.batch([
+      { method: 'eth_chainId', params: [] },
+      { method: 'eth_feeHistory', params: ['0x4', 'latest', [25]] },
+    ]);
+    assert.equal(out4[1]?.ok, false, 'eth_feeHistory 单独失败不应切换主节点');
+    assert.equal(hits.get(backupUrl) ?? 0, 0);
+  });
+
+  await t.test('P1-D11: BlockHeadWatcher.runFallbackPoll 对象分支拒绝跳变块与 null timestamp，不覆写水位', async () => {
+    const nowMs = 1_850_000_000_000;
+    const seen: number[] = [];
+    const responses: BlockHeadInfo[] = [
+      { number: 20_000_000, hash: null, parentHash: null, timestamp: nowMs, baseFeePerGasWei: null }, // 合法初始块
+      { number: 20_050_000, hash: null, parentHash: null, timestamp: nowMs, baseFeePerGasWei: null }, // 恶意跳变 +50000 块
+      { number: 20_000_002, hash: null, parentHash: null, timestamp: null, baseFeePerGasWei: null },  // 缺失 timestamp
+      { number: 20_000_002, hash: null, parentHash: null, timestamp: nowMs, baseFeePerGasWei: null }, // 合法推进 +2 块
+    ];
+    let idx = 0;
+    const watcher = createBlockHeadWatcher({
+      wsUrl: null,
+      httpPollFallbackMs: 30,
+      now: () => nowMs,
+      readLatestBlock: async () => responses[idx++] ?? null,
+      onNewBlock: n => { seen.push(n); },
+    });
+    try {
+      watcher.start();
+      await new Promise(r => setTimeout(r, 250));
+      assert.deepEqual(seen, [20_000_000, 20_000_002], '跳变块与 null timestamp 均须被拒收，合法块正常推进');
+      assert.equal(watcher.getStatus().lastBlockNumber, 20_000_002);
+    } finally {
+      watcher.stop();
+    }
+  });
+
+  await t.test('P2-34: solveOptimalFlashLoopSize 严守 minEquityLoanRaw 下限，且低 LTV 休市/紧闪电贷硬顶可命中可行解', () => {
+    const deepPools = makeSampleLocalPools({ apxDiscount: true, shallow: false });
+    const base = {
+      marketKey: 'apyusd-usdc' as const,
+      pools: deepPools,
+      effectiveAnchorCr: 1.0,
+      cappedCr: 1.0,
+      morphoOraclePrice: 1_050_000_000_000_000_000_000_000n,
+      targetSafeLtvBps: 6500,
+      vaultMaxLtvBps: 6800,
+      vaultCurrentDebtLoanRaw: 0n,
+      vaultMaxTotalDebtLoanRaw: 200_000_000_000n,
+      morphoAvailableLoanRaw: 500_000_000_000n,
+      morphoTotalSupplyLoanRaw: 1_000_000_000_000n,
+      morphoTotalBorrowLoanRaw: 500_000_000_000n,
+      morphoLiquidityBufferPct: 85,
+      maxPostUtilizationBps: 9_200,
+      currentBorrowApyPct: 12,
+      expectedHoldDays: 3,
+      targetExitCrRatioPct: 97,
+      minDiscountPct: 5,
+      maxDiscountPct: 30,
+      maxSlippageBps: 80,
+      gasCostUsd: 2,
+      minNetEvUsd: 5,
+    };
+
+    // 1) flashHardCap < preferred/4（如 maxDebtIncreasePerTx = 100 USDC, preferred = maxEquity = minEquity = 500 USDC）：
+    // 旧逻辑回落 maxTotal/2 = 300 < 500 会产出低于最小本金下限的方案；修复后严守 equityLoanRaw >= minEquityLoanRaw
+    const tightCap = solveOptimalFlashLoopSize({
+      ...base,
+      preferredEquityLoanRaw: 500_000_000n,
+      maxEquityLoanRaw: 500_000_000n,
+      minEquityLoanRaw: 500_000_000n,
+      maxDebtIncreasePerTxLoanRaw: 100_000_000n,
+    });
+    if (tightCap.ok) {
+      assert.ok(tightCap.equityLoanRaw >= 500_000_000n, `严禁输出低于 minEquityLoanRaw 的本金（实际 ${tightCap.equityLoanRaw}）`);
+      assert.ok(tightCap.flashAmountLoanRaw > 0n && tightCap.flashAmountLoanRaw <= 100_000_000n);
+    }
+    const belowMin = solveOptimalFlashLoopSize({
+      ...base,
+      preferredEquityLoanRaw: 400_000_000n,
+      maxEquityLoanRaw: 400_000_000n,
+      minEquityLoanRaw: 500_000_000n,
+    });
+    assert.equal(belowMin.ok, false, 'maxEquityLoanRaw < minEquityLoanRaw 须直接拒绝');
+
+    // 2) 美股休市 / 低 LTV 上限（targetSafeLtvBps = 1500 = 15%）且 flashHardCap 充裕：
+    // 可行窗口在 (preferred, 1.18 * preferred]，旧逻辑从 1.25 * preferred 起扫会全盘漏掉；修复后命中正 EV 可行解
+    const lowLtv = solveOptimalFlashLoopSize({
+      ...base,
+      targetSafeLtvBps: 1500,
+      vaultMaxLtvBps: 6800,
+      preferredEquityLoanRaw: 2_000_000_000n,
+      maxEquityLoanRaw: 2_000_000_000n,
+      minEquityLoanRaw: 500_000_000n,
+    });
+    assert.equal(lowLtv.ok, true, lowLtv.reason ?? '低 LTV 休市窗口应命中正 EV 解');
+    assert.ok(lowLtv.equityLoanRaw >= 500_000_000n);
+    assert.ok(lowLtv.flashAmountLoanRaw > 0n);
+    assert.ok(lowLtv.effectiveOracleLtvBps <= 1500, `LTV ${lowLtv.effectiveOracleLtvBps} 须 <= 1500 bps`);
+    assert.ok(lowLtv.netEvUsd >= 5);
+  });
+});

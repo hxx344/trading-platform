@@ -93,6 +93,12 @@ export const BUNDLE_NULL_MIN_INTERVAL_MS = 4_000;
 
 export const KEEPER_ALERT_COOLDOWN_MS = 60_000;
 
+/** L084 / P1-D10：独立的减险连续规范回滚上限（达上限后 Keeper 停止自动签名并升级冷钱包告警，单笔减险确认清零）。 */
+export const MAX_KEEPER_CONSECUTIVE_REVERTS = 5;
+
+/** L084 / P1-D10：紧急降杠杆本地全档失败的跨拍指数退避（15s → 30s → 60s）。 */
+export const KEEPER_LOCAL_FAIL_BACKOFF_MS: readonly number[] = [15_000, 30_000, 60_000];
+
 export const COLLATERAL_RECONCILE_DUST_RAW = 10n ** 14n;
 
 /** 两次开仓之间的冷却（一个区块），与折价深浅无关；cooldownSec 只用于 STRC 急跌后的暂停开仓。 */

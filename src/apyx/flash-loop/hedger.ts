@@ -129,6 +129,23 @@ export class FlashLoopStrcHedger {
     }
   }
 
+  /** P0-2（L205 / L212）：对齐 hedger.ts，落盘拒单前重读 SQLite，若已捕获 remoteId 或非零成交则严禁按拒单重发。 */
+  private rejectedWithoutAcceptance(error: unknown, clientOrderId: string): FlashLoopHedgeRecord | null {
+    if (!(error instanceof VenueError) || (error.kind !== 'rejected' && error.kind !== 'not-sent')) return null;
+    const original = this.store.getHedge(clientOrderId);
+    if (!original || original.remoteId !== null || !isZero(original.filledQty)) return null;
+    return original;
+  }
+
+  /** P0-2（L205 / L212）：对齐 hedger.ts，转 unknown 落盘前重读数据库保留已捕获的 remoteId / filledQty / avgPrice / feeUsd。 */
+  private markHedgeUnknown(clientOrderId: string, error: string, ackAt = this.now()): FlashLoopHedgeRecord {
+    const original = this.store.getHedge(clientOrderId);
+    if (!original) throw new Error('找不到已发送的原循环贷 STRC 委托');
+    const unknown: FlashLoopHedgeRecord = { ...original, status: 'unknown', ackAt, error };
+    this.store.updateHedge(unknown);
+    return unknown;
+  }
+
   /** P1-6 / P0 #1 / P1-13：发单前持仓与挂单预检（统一调用 l205Coordinator 安全平空上限 max(0, remoteShort - otherOwnNetShort)，绝不误平兄弟引擎或同引擎他仓）。 */
   private async verifyBeforeSend(
     pos: FlashLoopPositionRecord,
@@ -248,20 +265,39 @@ export class FlashLoopStrcHedger {
     return { maxCloseableRemoteShort: cap.maxCloseableShort, adlReason: null };
   }
 
-  /** P2（docs/apyx.md:571）：开空前校验 Binance 可用保证金、维持保证金率与 STRC 空仓强平距离（与 hedger.ts 对齐，不拦截减险平空）。 */
+  /** P1-D5（对齐 hedger.ts:426-468）：开空前校验 Binance 可用保证金、维持保证金率（支持 Portfolio Margin marginBalance）与 STRC 空仓强平距离，缺字段/空串一律 fail-closed。 */
   async checkOpenMarginPreflight(notionalUsd: number, signal: AbortSignal): Promise<{ ok: boolean; reason: string | null }> {
     if (!this.binance || !this.binding) return { ok: false, reason: '未配置 Binance 执行账户' };
     if (typeof this.binance.accountBalance === 'function') {
       const bal = await this.binance.accountBalance(this.binding, { signal });
-      if (bal.venue !== 'binance' || bal.accountId !== this.binding.accountId) {
+      if (!bal || bal.venue !== 'binance' || bal.accountId !== this.binding.accountId) {
         return { ok: false, reason: 'Binance 保证金快照账户身份与原绑定不一致' };
       }
-      const available = bal.available !== null
-        ? Number(bal.available)
-        : (bal.usdt?.available != null ? Number(bal.usdt.available) : null);
-      const equity = Number(bal.equity);
-      const maintMargin = bal.maintMargin !== null ? Number(bal.maintMargin) : null;
-      if (available !== null && Number.isFinite(available) && notionalUsd > 0) {
+      const isPresent = (v: unknown): v is string | number =>
+        v !== null && v !== undefined && (typeof v !== 'string' || v.trim() !== '');
+      const rawAvailable = isPresent(bal.available)
+        ? bal.available
+        : (isPresent(bal.usdt?.available) ? bal.usdt!.available : null);
+      const available = rawAvailable !== null ? Number(rawAvailable) : null;
+      const rawMarginBalance = (bal as { marginBalance?: string | null }).marginBalance ?? bal.equity;
+      const equity = isPresent(rawMarginBalance) ? Number(rawMarginBalance) : null;
+      const maintMargin = isPresent(bal.maintMargin) ? Number(bal.maintMargin) : null;
+      if (available === null || !Number.isFinite(available) || available < 0) {
+        return {
+          ok: false,
+          reason: 'Binance 保证金快照缺少有效可用保证金字段（available），按 fail-closed 暂停新开仓',
+        };
+      }
+      if (
+        maintMargin === null || !Number.isFinite(maintMargin) || maintMargin < 0
+        || equity === null || !Number.isFinite(equity) || equity <= 0
+      ) {
+        return {
+          ok: false,
+          reason: 'Binance 保证金快照缺少有效维持保证金或保证金余额字段（maintMargin/marginBalance），按 fail-closed 暂停新开仓',
+        };
+      }
+      if (notionalUsd > 0) {
         const required = notionalUsd * MIN_AVAILABLE_MARGIN_RATIO;
         if (available < required) {
           return {
@@ -270,14 +306,12 @@ export class FlashLoopStrcHedger {
           };
         }
       }
-      if (Number.isFinite(equity) && equity > 0 && maintMargin !== null && Number.isFinite(maintMargin)) {
-        const mmRatio = maintMargin / equity;
-        if (mmRatio >= MAX_MAINT_MARGIN_RATIO) {
-          return {
-            ok: false,
-            reason: `Binance 账户维持保证金率偏高（${(mmRatio * 100).toFixed(1)}% >= ${(MAX_MAINT_MARGIN_RATIO * 100).toFixed(0)}%），存在连环强平风险`,
-          };
-        }
+      const mmRatio = maintMargin / equity;
+      if (mmRatio >= MAX_MAINT_MARGIN_RATIO) {
+        return {
+          ok: false,
+          reason: `Binance 账户维持保证金率偏高（${(mmRatio * 100).toFixed(1)}% >= ${(MAX_MAINT_MARGIN_RATIO * 100).toFixed(0)}%），存在连环强平风险`,
+        };
       }
     }
     if (typeof this.binance.nativePositions === 'function') {
@@ -1072,14 +1106,24 @@ export class FlashLoopStrcHedger {
             if (params.sale && !params.sale.verified()) holdAtSend = '原仓减仓回执或抵押分摊已变，等待核对';
             if (holdAtSend) throw new Error(holdAtSend);
             rec.sentAt = this.now();
+            const nextLastAttempt = params.sale ? Math.max(budget.lastAttempt, attempt) : budget.lastAttempt;
+            const nextOrders = params.sale && !budget.orders.includes(clientOrderId)
+              ? [...budget.orders, clientOrderId]
+              : budget.orders;
             this.store.tx(() => {
               this.store.upsertHedgeInflight(rec);
               if (params.sale) {
-                budget.lastAttempt = attempt;
-                budget.orders.push(clientOrderId);
-                this.store.setMeta(params.sale.attemptsKey, JSON.stringify(budget));
+                this.store.setMeta(params.sale.attemptsKey, JSON.stringify({
+                  ...budget,
+                  lastAttempt: nextLastAttempt,
+                  orders: nextOrders,
+                }));
               }
             });
+            if (params.sale) {
+              budget.lastAttempt = nextLastAttempt;
+              budget.orders = nextOrders;
+            }
             persisted = true;
           },
         });
@@ -1271,9 +1315,16 @@ export class FlashLoopStrcHedger {
           return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
         }
 
-        if (placeError instanceof VenueError && (placeError.kind === 'rejected' || placeError.kind === 'not-sent')) {
+        const unacceptedOriginal = this.rejectedWithoutAcceptance(placeError, clientOrderId);
+        if (unacceptedOriginal) {
+          let rejectedOk = false;
           try {
-            this.store.updateHedge({ ...rec, binanceAccountKey: currentAccKey, status: 'rejected', ackAt: errAt, error: msg });
+            rejectedOk = this.store.rejectUncreatedHedge({
+              ...unacceptedOriginal,
+              status: 'rejected',
+              ackAt: errAt,
+              error: msg,
+            });
           } catch (dbErr) {
             const reason = `对冲单 ${clientOrderId}（持仓 ${positionId.slice(0, 8)}）拒单状态落库失败：${sanitizeFlashLoopError(dbErr)}`;
             this.log(reason);
@@ -1281,17 +1332,94 @@ export class FlashLoopStrcHedger {
             this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
           }
-          if (!tryGtxMaker) failedAttempts++;
-          if (attempt < maxAttempts) await this.sleep(300, signal);
-          if (signal.aborted) {
-            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+          if (rejectedOk) {
+            if (signal.aborted) {
+              return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+            }
+            if (!tryGtxMaker) failedAttempts++;
+            if (attempt < maxAttempts) await this.sleep(300, signal);
+            if (signal.aborted) {
+              return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+            }
+            continue;
           }
-          continue;
         }
 
-        const unknownRec: FlashLoopHedgeRecord = { ...rec, binanceAccountKey: currentAccKey, status: 'unknown', ackAt: errAt, error: msg };
+        // P1-D6（对齐 hedger.ts:1441-1482）：非紧急 LIMIT_GTX 平空单落盘后遇 signal.aborted（非确定未受理），用独立超时 AbortController 尽责撤单防留置活单
+        if (tryGtxMaker && signal.aborted) {
+          const current = this.store.getHedge(clientOrderId) ?? { ...rec, binanceAccountKey: currentAccKey };
+          let canceledTerminal: OrderReport | null = null;
+          if (typeof this.binance.cancel === 'function') {
+            const cancelCtrl = new AbortController();
+            const cancelTimer = setTimeout(
+              () => cancelCtrl.abort(new DOMException('GTX Maker 中止尽责撤单超时', 'TimeoutError')),
+              GTX_CANCEL_TIMEOUT_MS,
+            );
+            cancelTimer.unref?.();
+            try {
+              canceledTerminal = await this.binance.cancel(this.binding, orderReq, {
+                beforeSend: () => {},
+                signal: cancelCtrl.signal,
+                remoteId: current.remoteId,
+                expectedAssetClass: 'equity',
+              });
+            } catch { /* 撤单失败保持 unknown 待后续恢复核对 */ } finally {
+              clearTimeout(cancelTimer);
+            }
+          }
+          if (canceledTerminal?.terminal) {
+            const cAt = this.now();
+            const cFilled = canceledTerminal.filledQuantity;
+            const cAvg = canceledTerminal.averagePrice ?? current.avgPrice;
+            const cFee = !isZero(cFilled) && cAvg
+              ? Number((Number(mul(cFilled, cAvg)) * BINANCE_TAKER_FEE_RATE).toFixed(4))
+              : current.feeUsd;
+            const cStatus: FlashLoopHedgeRecord['status'] =
+              canceledTerminal.status === 'filled' ? 'filled'
+                : !isZero(cFilled) ? 'partial'
+                  : canceledTerminal.status === 'rejected' ? 'rejected'
+                    : 'canceled';
+            const latestCurrent = this.store.getHedge(clientOrderId) ?? current;
+            try {
+              const saved = this.store.saveHedgeAndAccruePosition({
+                ...latestCurrent,
+                filledQty: cFilled,
+                avgPrice: cAvg,
+                feeUsd: cFee,
+                status: cStatus,
+                remoteId: canceledTerminal.remoteId ?? latestCurrent.remoteId,
+                ackAt: cAt,
+                error: null,
+              }, cAt);
+              if (!isZero(saved.deltaQty) && cAvg) {
+                totalAvg = weightedAvg(totalFilled, totalAvg, saved.deltaQty, cAvg);
+                totalFilled = add(totalFilled, saved.deltaQty);
+                remaining = floorToStep(sub(remaining, saved.deltaQty), rules.qtyStep);
+              }
+            } catch (dbErr) {
+              const reason = `GTX 中止撤单终态（${clientOrderId}）落库失败，立即停机防重复发单：${sanitizeFlashLoopError(dbErr)}`;
+              this.log(reason);
+              this.onHaltNeeded?.(reason, 'security');
+              this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
+              return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+            }
+          } else {
+            try {
+              this.markHedgeUnknown(clientOrderId, msg, errAt);
+            } catch (dbErr) {
+              const reason = `GTX 中止转 unknown（${clientOrderId}）落库失败：${sanitizeFlashLoopError(dbErr)}`;
+              this.log(reason);
+              this.onHaltNeeded?.(reason, 'security');
+              this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
+              return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+            }
+          }
+          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
+        }
+
+        let unknownRec: FlashLoopHedgeRecord;
         try {
-          this.store.updateHedge(unknownRec);
+          unknownRec = this.markHedgeUnknown(clientOrderId, msg, errAt);
         } catch (dbErr) {
           const reason = `对冲单 ${clientOrderId}（持仓 ${positionId.slice(0, 8)}）未知态落库失败：${sanitizeFlashLoopError(dbErr)}`;
           this.log(reason);
@@ -1355,11 +1483,11 @@ export class FlashLoopStrcHedger {
     }
     const validityMs = Math.max(10_000, this.binance.capabilities.requestValidityMs ?? 10_000);
     const delays = isBootRecovery ? [0, 1500, 3000, 5000] : [1000, 2000, 3500, 5000, 6000, 7000];
-    let current = hedge;
+    let current = this.store.getHedge(hedge.clientOrderId) ?? hedge;
     if (!signal.aborted) {
       try {
         await this.readBoundAccount(signal);
-        current = this.store.getHedge(hedge.clientOrderId) ?? hedge;
+        current = this.store.getHedge(hedge.clientOrderId) ?? current;
       } catch (error) {
         return { settled: false, filledQty: current.filledQty, deltaQty: '0', avgPrice: current.avgPrice, feeUsd: current.feeUsd ?? 0,
           reason: `原 Binance 账户现场核对失败：${sanitizeFlashLoopError(error)}` };
@@ -1369,11 +1497,15 @@ export class FlashLoopStrcHedger {
     let consecutiveNotFound = 0;
     let totalDelta = '0';
     let lastAvg = current.avgPrice;
+    let paddedValidity = false;
 
-    for (const delay of delays) {
+    for (let idx = 0; idx < delays.length; idx++) {
+      const delay = delays[idx]!;
       if (signal.aborted) break;
       if (delay > 0) await this.sleep(delay, signal);
       if (signal.aborted) break;
+      current = this.store.getHedge(hedge.clientOrderId) ?? current;
+      if (hasWorkingHedgeEvidence(current)) sawWorkingOrder = true;
       try {
         const report = await this.binance.query(this.binding, orderReq, {
           signal,
@@ -1383,32 +1515,54 @@ export class FlashLoopStrcHedger {
         if (report === null) {
           consecutiveNotFound++;
           const elapsed = this.now() - current.sentAt;
-          if (!sawWorkingOrder && consecutiveNotFound >= 2 && elapsed >= validityMs) {
-            const verify = await this.verifyZeroImpactOnAccount(current, positionId, signal);
-            if (signal.aborted) break;
-            current = this.store.getHedge(hedge.clientOrderId) ?? current;
-            if (hasWorkingHedgeEvidence(current)) {
-              sawWorkingOrder = true;
-              continue;
-            }
-            if (verify.confirmedUncreated) {
-              try {
-                this.store.updateHedge({
+          if (!sawWorkingOrder && consecutiveNotFound >= 2) {
+            if (elapsed >= validityMs) {
+              const verify = await this.verifyZeroImpactOnAccount(current, positionId, signal);
+              if (signal.aborted) break;
+              current = this.store.getHedge(hedge.clientOrderId) ?? current;
+              if (hasWorkingHedgeEvidence(current)) {
+                sawWorkingOrder = true;
+                continue;
+              }
+              if (verify.confirmedUncreated) {
+                const rejectedRec: FlashLoopHedgeRecord = {
                   ...current,
                   status: 'rejected',
                   ackAt: this.now(),
                   error: '满请求有效期连续查无且后置账户净仓核对一致，确认未创建',
-                });
-              } catch (dbErr) {
-                const reason = `未知对冲单 ${current.clientOrderId}（持仓 ${positionId.slice(0, 8)}）确认未创建状态落库失败：${sanitizeFlashLoopError(dbErr)}`;
-                this.log(reason);
-                this.onHaltNeeded?.(reason, 'security');
-                this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
-                return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason };
+                };
+                try {
+                  if (!this.store.rejectUncreatedHedge(rejectedRec)) {
+                    current = this.store.getHedge(hedge.clientOrderId) ?? current;
+                    if (hasWorkingHedgeEvidence(current)) {
+                      sawWorkingOrder = true;
+                      continue;
+                    }
+                    return {
+                      settled: false,
+                      filledQty: current.filledQty,
+                      deltaQty: totalDelta,
+                      avgPrice: lastAvg,
+                      feeUsd: current.feeUsd ?? 0,
+                      reason: '原单在判定未创建前出现新证据或归属变化，保留原号继续核查',
+                    };
+                  }
+                } catch (dbErr) {
+                  const reason = `未知对冲单 ${current.clientOrderId}（持仓 ${positionId.slice(0, 8)}）确认未创建状态落库失败：${sanitizeFlashLoopError(dbErr)}`;
+                  this.log(reason);
+                  this.onHaltNeeded?.(reason, 'security');
+                  this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
+                  return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason };
+                }
+                return { settled: true, filledQty: '0', deltaQty: '0', avgPrice: null, feeUsd: 0, reason: null };
               }
-              return { settled: true, filledQty: '0', deltaQty: '0', avgPrice: null, feeUsd: 0, reason: null };
+              return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason: verify.reason };
             }
-            return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason: verify.reason };
+            if (!paddedValidity && idx === delays.length - 1) {
+              // P2-33（对齐 hedger.ts:2009-2013）：冷启动或长有效期下总退避未覆盖 requestValidityMs 时，补等至 validityMs + 500ms 再做最终查单与账户核对
+              paddedValidity = true;
+              delays.push(Math.max(500, validityMs - elapsed + 500));
+            }
           }
           continue;
         }
@@ -1589,16 +1743,9 @@ export class FlashLoopStrcHedger {
     if (!hedge.binanceAccountKey || hedge.binanceAccountKey !== currentKey) {
       return { confirmedUncreated: false, reason: '未知对冲单缺少原 Binance 账户绑定或与当前账户不一致，拒绝推定未创建' };
     }
-    const otherUnsettled = this.store.listUnsettledHedges().filter(
-      h => h.clientOrderId !== hedge.clientOrderId && h.mode === 'live' && (!h.binanceAccountKey || h.binanceAccountKey === currentKey),
-    );
-    if (otherUnsettled.length > 0) {
-      return { confirmedUncreated: false, reason: `存在其他未结 STRC 对冲单（${otherUnsettled[0]!.clientOrderId}）` };
-    }
-    const activePositions = this.store.listActivePositions('live');
-    if (activePositions.some(p => p.id !== positionId && p.status === 'attention' && (!p.binanceAccountKey || p.binanceAccountKey === currentKey))) {
-      return { confirmedUncreated: false, reason: '存在其他待人工核对的循环贷持仓，拒绝按账户净仓推定未创建' };
-    }
+
+    // L091 / P0-2：先完成末次异步账户查询，再在其返回之后重读本地原单、活跃仓与未结对冲台账做最终判定！
+    let snap: AccountSnapshot | null = null;
     if (this.l205Coordinator) {
       const check = await this.l205Coordinator.verifyAccount({
         engineId: 'flash_loop',
@@ -1617,14 +1764,53 @@ export class FlashLoopStrcHedger {
       if (check.status !== 'ok') {
         return { confirmedUncreated: false, reason: check.reason ?? '共享 L205 子账本后置核对未通过' };
       }
+      snap = check.accountSnapshot;
+    } else {
+      try {
+        snap = await this.readBoundAccount(signal);
+      } catch (error) {
+        return { confirmedUncreated: false, reason: `后置账户核对读取失败：${sanitizeFlashLoopError(error)}` };
+      }
+    }
+
+    const original = this.store.getHedge(hedge.clientOrderId);
+    const pos = this.store.getPosition(positionId);
+    if (!original || !pos || pos.status === 'closed' || pos.binanceAccountKey !== currentKey || original.binanceAccountKey !== currentKey
+      || pos.id !== original.positionId || original.remoteId !== null || !isZero(original.filledQty)) {
+      return { confirmedUncreated: false, reason: '已观察到原委托或其仓位归属已变化，须按原号查清终态' };
+    }
+    const otherUnsettled = this.store.listUnsettledHedges().filter(
+      h => h.clientOrderId !== hedge.clientOrderId && h.mode === 'live' && (!h.binanceAccountKey || h.binanceAccountKey === currentKey),
+    );
+    if (otherUnsettled.length > 0) {
+      return { confirmedUncreated: false, reason: `存在其他未结 STRC 对冲单（${otherUnsettled[0]!.clientOrderId}）` };
+    }
+    const activePositions = this.store.listActivePositions('live');
+    if (activePositions.some(p => p.id !== positionId && p.status === 'attention' && (!p.binanceAccountKey || p.binanceAccountKey === currentKey))) {
+      return { confirmedUncreated: false, reason: '存在其他待人工核对的循环贷持仓，拒绝按账户净仓推定未创建' };
+    }
+
+    if (!snap) {
+      return { confirmedUncreated: false, reason: '缺少 Binance 账户核对快照' };
+    }
+    if (this.l205Coordinator) {
+      const recheck = this.l205Coordinator.evaluateAccountSnapshot({
+        engineId: 'flash_loop',
+        accountKey: currentKey,
+        snapshot: snap,
+        allowOwnUnsettledOrders: false,
+        excludeClientOrderId: hedge.clientOrderId,
+        blockOnPeerUnsettled: true,
+        blockOnPeerAttention: true,
+        allowAdlForUnwind: false,
+        selfLedgerFallback: this.readSelfLedger?.(currentKey),
+      });
+      if (recheck.status !== 'ok') {
+        return { confirmedUncreated: false, reason: recheck.reason ?? '共享 L205 子账本后置复核未通过' };
+      }
       return { confirmedUncreated: true, reason: null };
     }
-    let snap: AccountSnapshot;
-    try {
-      snap = await this.readBoundAccount(signal);
-    } catch (error) {
-      return { confirmedUncreated: false, reason: `后置账户核对读取失败：${sanitizeFlashLoopError(error)}` };
-    }
+
     const openForSym = snap.openOrders.filter(o => o.symbol.toUpperCase() === APYX_HEDGE_SYMBOL);
     if (openForSym.length > 0) {
       return { confirmedUncreated: false, reason: `Binance 账户仍有 ${openForSym.length} 笔 STRCUSDT 活动挂单` };
@@ -1643,6 +1829,9 @@ export class FlashLoopStrcHedger {
       }
       if (p.binanceAccountKey !== currentKey) continue;
       const net = sub(p.hedgeQty, p.unwoundHedgeQty);
+      if (cmp(net, '0') < 0) {
+        return { confirmedUncreated: false, reason: '本地循环贷 STRC 平空累计超过开空，须人工核对' };
+      }
       if (cmp(net, '0') > 0) localNetShort = add(localNetShort, net);
     }
     if (cmp(remoteShort, localNetShort) !== 0) {

@@ -70,6 +70,8 @@ export interface FlashLoopEngineHost {
   lastExecAt: number;
   lastAliveWriteAt: number;
   lastKeeperAlertAt: number;
+  keeperLocalFailStreak: number;
+  keeperLocalBackoffUntil: number;
   lastSwapTriggerAt: number;
   cooldownUntil: number | null;
   simConsecutiveReverts: number;
@@ -168,7 +170,7 @@ export interface FlashLoopEngineHost {
     unsettledLiveHedges: number;
   };
   command(requestId: string, subject: string): FlashLoopCommandRecord | null;
-  recordVerifiedHttpBlock(blockNumber: number, observedAtMs?: number): void;
+  recordVerifiedHttpBlock(blockNumber: number, observedAtMs?: number): boolean;
   resetBlockHeightState(clearOnchain?: boolean): void;
   syncHealedWatermark(newHeight: number, observedAtMs: number): void;
   ensureWalletOnDisk(expected: FlashLoopWalletFile): FlashLoopWalletFile | null;
@@ -184,7 +186,7 @@ export interface FlashLoopEngineHost {
   onBlockHead(blockNumber: number, head?: BlockHeadInfo): void;
   recoverOnBoot(signal: AbortSignal): Promise<void>;
   resumePositionUnwind(pos: FlashLoopPositionRecord, signal: AbortSignal): Promise<void>;
-  provedSale(pos: FlashLoopPositionRecord, hash?: string | null, closed?: string): { key: string; allocation: SaleAllocation | null } | null;
+  provedSale(pos: FlashLoopPositionRecord, hash?: string | null, closed?: string, marketIdOverride?: string): { key: string; allocation: SaleAllocation | null } | null;
   rememberSaleUnwinds(): void;
   retrySaleUnwinds(signal: AbortSignal, positionIds?: string[], urgent?: boolean): Promise<void>;
   finishSaleUnwind(pos: FlashLoopPositionRecord): void;
@@ -246,7 +248,7 @@ export interface FlashLoopEngineHost {
   };
   checkFundamentalAnomalies(snap: ApyxSnapshotView, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, readOnly?: boolean): { ok: true } | { ok: false; code: string; message: string; halt: boolean; haltKind: FlashLoopHaltKind };
   evaluateBlock(blockNumber: number, signal: AbortSignal): Promise<void>;
-  readFreshLatestBlockNumber(rpc: RpcClient, fallback: number): Promise<number>;
+  readFreshLatestBlockNumber(rpc: RpcClient, fallback: number, allowLowerForHeal?: boolean): Promise<number>;
   checkOpenSafetyGates(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, nowMs: number, options: { checkOpportunity: boolean; forMevShare?: boolean; forMode?: FlashLoopMode; routerPreferenceOverride?: FlashLoopRouterPreference; binanceAccountConfirmed?: boolean; readOnly?: boolean; onchainStatusOverride?: FlashLoopOnchainStatus | null; onchainErrorOverride?: string | null; l205BlockedReasonOverride?: string | null }): { ok: true } | { ok: false; code: string; message: string; halt?: boolean; haltKind?: FlashLoopHaltKind; silent?: boolean };
   canOpenNewLoop(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, nowMs: number): boolean;
   evaluateActivePositionExits(blockNumber: number, ctx: ReturnType<FlashLoopEngineHost['deriveMarketContext']>, signal: AbortSignal, expectedEpoch: number, expectedSessionId: string | null): Promise<void>;

@@ -12,9 +12,11 @@ import { FLASH_LOOP_CONFIG_BOUNDS, FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS, sanitizeF
 import type { FlashLoopMode, FlashLoopRouterPreference } from '../flash-loop-types.ts';
 import { flashLoopExpectedCodeHash, flashLoopIdentityPrivateKey, flashLoopOperatorAddress, flashLoopVaultAddress, planFlashLoopOperatorTx, signFlashLoopOperatorTx } from '../flash-loop-wallet.ts';
 import type { FlashLoopEngineHost } from './context.ts';
+import { reduceRiskBlockingTxs } from './exit-keeper.ts';
 import { manualShortCloseReason } from './receipt-events.ts';
 import { ACTIVE_TICK_MS, DRAIN_WAIT_MS, IDLE_TICK_MS, MAX_SANE_VAULT_RATE, STRC_MAX_STALE_MS, UNSETTLED_HEDGE_RECHECK_MS, hashPayload, minFlashLoopLiveTestEquityRaw, parseOptionalApyHumanAmount, parseOptionalRawUint, rejectionCodeOf, requireSessionIdToken } from './types.ts';
 import type { EmergencyPauseTxContext, FlashLoopHaltKind, FlashLoopLoopContext, FlashLoopStateView, OpenTxContext } from './types.ts';
+import { verifyRpcUrlsMainnetChainId } from './wallet-rpc.ts';
 
 export function scheduleHalt(eng: FlashLoopEngineHost, reason: string, kind: FlashLoopHaltKind = 'security', modeOverride?: FlashLoopMode): void {
   const p = eng.triggerHalt(reason, kind, modeOverride).catch(err => {
@@ -366,6 +368,14 @@ export function saveConfig(eng: FlashLoopEngineHost, input: { requestId: string;
         }
       }
       const prevRpcUrlsKey = eng.configState.config.rpcUrls.join('\0');
+      const rpcUrlsChanged = validated.rpcUrls.join('\0') !== prevRpcUrlsKey;
+      // P2-38：更新配置 rpcUrls 前强校验全部端点 eth_chainId === 1n（以太坊主网），防异链 RPC 污染配置池
+      if (rpcUrlsChanged && validated.rpcUrls.length > 0) {
+        await verifyRpcUrlsMainnetChainId(eng, validated.rpcUrls, eng.ioStopCtrl.signal);
+        if (eng.closed || eng.draining || eng.ioStopCtrl.signal.aborted) {
+          throw new ContractError(409, 'engine_stopped', '服务正在停机，已中止保存循环贷 RPC 配置');
+        }
+      }
       try {
         eng.configState = eng.store.saveConfig(validated, input.expectedRevision, eng.now());
       } catch (error) {
@@ -374,7 +384,7 @@ export function saveConfig(eng: FlashLoopEngineHost, input: { requestId: string;
         }
         throw error;
       }
-      if (validated.rpcUrls.join('\0') !== prevRpcUrlsKey) {
+      if (rpcUrlsChanged) {
         const wasRunning = eng.status === 'running';
         eng.stopBlockWatcher();
         eng.resetBlockHeightState(true);
@@ -1375,9 +1385,9 @@ export function vaultEmergencyPause(eng: FlashLoopEngineHost, input: { requestId
         eng.autoResumeView = idleAutoResumeView();
       }
 
-      // P1-5：纳入 txExecQueue 串行执行，避免与在途 open/deloop 发生 Nonce 碰撞
+      // P1-5 / P1-D9：纳入 txExecQueue 串行执行，使用 reduceRiskBlockingTxs 使已过截止块的过期单不阻塞急停
       return eng.enqueueTxWork(async () => {
-        if (eng.store.listPendingExecTxs('live', vaultAddr, opAddr).length > 0) {
+        if (reduceRiskBlockingTxs(eng, 'live', vaultAddr, opAddr).length > 0) {
           throw new ContractError(
             409,
             'tx_pending',
@@ -1598,6 +1608,8 @@ export function resetConsecutiveReverts(eng: FlashLoopEngineHost, input: { reque
       eng.confirmedBinanceAccountKey = null;
     }
     eng.simConsecutiveReverts = 0;
+    eng.keeperLocalFailStreak = 0;
+    eng.keeperLocalBackoffUntil = 0;
     eng.haltReason = null;
     eng.haltKind = null;
     eng.lastError = null;
@@ -1705,6 +1717,7 @@ export function drain(eng: FlashLoopEngineHost): Promise<void> {
         Promise.allSettled([
           eng.tickInFlight ?? Promise.resolve(),
           eng.blockEvalInFlight ?? Promise.resolve(),
+          eng.bootRecoveryPromise ?? Promise.resolve(),
           eng.lifecycleQueue,
           eng.txExecQueue,
           eng.reconcileQueue,

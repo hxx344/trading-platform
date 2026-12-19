@@ -113,6 +113,8 @@ export class ApyxFlashLoopEngine {
   private lastExecAt = 0;
   private lastAliveWriteAt = 0;
   private lastKeeperAlertAt = 0;
+  private keeperLocalFailStreak = 0;
+  private keeperLocalBackoffUntil = 0;
   private lastSwapTriggerAt = 0;
   private cooldownUntil: number | null = null;
   private simConsecutiveReverts = 0;
@@ -324,6 +326,8 @@ export class ApyxFlashLoopEngine {
       get lastExecAt() { return self.lastExecAt; }, set lastExecAt(v) { self.lastExecAt = v; },
       get lastAliveWriteAt() { return self.lastAliveWriteAt; }, set lastAliveWriteAt(v) { self.lastAliveWriteAt = v; },
       get lastKeeperAlertAt() { return self.lastKeeperAlertAt; }, set lastKeeperAlertAt(v) { self.lastKeeperAlertAt = v; },
+      get keeperLocalFailStreak() { return self.keeperLocalFailStreak; }, set keeperLocalFailStreak(v) { self.keeperLocalFailStreak = v; },
+      get keeperLocalBackoffUntil() { return self.keeperLocalBackoffUntil; }, set keeperLocalBackoffUntil(v) { self.keeperLocalBackoffUntil = v; },
       get lastSwapTriggerAt() { return self.lastSwapTriggerAt; }, set lastSwapTriggerAt(v) { self.lastSwapTriggerAt = v; },
       get cooldownUntil() { return self.cooldownUntil; }, set cooldownUntil(v) { self.cooldownUntil = v; },
       get simConsecutiveReverts() { return self.simConsecutiveReverts; }, set simConsecutiveReverts(v) { self.simConsecutiveReverts = v; },
@@ -426,7 +430,7 @@ export class ApyxFlashLoopEngine {
       onBlockHead: (blockNumber: number, head?: BlockHeadInfo) => self.onBlockHead(blockNumber, head),
       recoverOnBoot: (signal: AbortSignal) => self.recoverOnBoot(signal),
       resumePositionUnwind: (pos: FlashLoopPositionRecord, signal: AbortSignal) => self.resumePositionUnwind(pos, signal),
-      provedSale: (pos: FlashLoopPositionRecord, hash?: string | null, closed?: string) => self.provedSale(pos, hash, closed),
+      provedSale: (pos: FlashLoopPositionRecord, hash?: string | null, closed?: string, marketIdOverride?: string) => self.provedSale(pos, hash, closed, marketIdOverride),
       rememberSaleUnwinds: () => self.rememberSaleUnwinds(),
       retrySaleUnwinds: (signal: AbortSignal, positionIds?: string[], urgent?: boolean) => self.retrySaleUnwinds(signal, positionIds, urgent),
       finishSaleUnwind: (pos: FlashLoopPositionRecord) => self.finishSaleUnwind(pos),
@@ -442,7 +446,7 @@ export class ApyxFlashLoopEngine {
       deriveMarketContext: (snap: ApyxSnapshotView, strcOverride?: number | null, forMode?: FlashLoopMode, strcFromBinance?: boolean, onchainOverride?: FlashLoopOnchainStatus | null) => self.deriveMarketContext(snap, strcOverride, forMode, strcFromBinance, onchainOverride),
       checkFundamentalAnomalies: (snap: ApyxSnapshotView, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, readOnly?: boolean) => self.checkFundamentalAnomalies(snap, ctx, readOnly),
       evaluateBlock: (blockNumber: number, signal: AbortSignal) => self.evaluateBlock(blockNumber, signal),
-      readFreshLatestBlockNumber: (rpc: RpcClient, fallback: number) => self.readFreshLatestBlockNumber(rpc, fallback),
+      readFreshLatestBlockNumber: (rpc: RpcClient, fallback: number, allowLowerForHeal?: boolean) => self.readFreshLatestBlockNumber(rpc, fallback, allowLowerForHeal),
       checkOpenSafetyGates: (snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, nowMs: number, options: { checkOpportunity: boolean; forMevShare?: boolean; forMode?: FlashLoopMode; routerPreferenceOverride?: FlashLoopRouterPreference; binanceAccountConfirmed?: boolean; readOnly?: boolean; onchainStatusOverride?: FlashLoopOnchainStatus | null; onchainErrorOverride?: string | null; l205BlockedReasonOverride?: string | null }) => self.checkOpenSafetyGates(snap, strcFresh, ctx, nowMs, options),
       canOpenNewLoop: (snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, nowMs: number) => self.canOpenNewLoop(snap, strcFresh, ctx, nowMs),
       evaluateActivePositionExits: (blockNumber: number, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, signal: AbortSignal, expectedEpoch: number, expectedSessionId: string | null) => self.evaluateActivePositionExits(blockNumber, ctx, signal, expectedEpoch, expectedSessionId),
@@ -653,7 +657,7 @@ export class ApyxFlashLoopEngine {
   busy(): string[] { return fn_busy(this.eng); }
   busySymbols(): ReadonlySet<string> { return fn_busySymbols(this.eng); }
   command(requestId: string, subject: string): FlashLoopCommandRecord | null { return fn_command(this.eng, requestId, subject); }
-  private recordVerifiedHttpBlock(blockNumber: number, observedAtMs?: number): void { return fn_recordVerifiedHttpBlock(this.eng, blockNumber, observedAtMs); }
+  private recordVerifiedHttpBlock(blockNumber: number, observedAtMs?: number): boolean { return fn_recordVerifiedHttpBlock(this.eng, blockNumber, observedAtMs); }
   private resetBlockHeightState(clearOnchain?: boolean): void { return fn_resetBlockHeightState(this.eng, clearOnchain); }
   private syncHealedWatermark(newHeight: number, observedAtMs: number): void { return fn_syncHealedWatermark(this.eng, newHeight, observedAtMs); }
   private ensureWalletOnDisk(expected: FlashLoopWalletFile): FlashLoopWalletFile | null { return fn_ensureWalletOnDisk(this.eng, expected); }
@@ -669,7 +673,7 @@ export class ApyxFlashLoopEngine {
   private onBlockHead(blockNumber: number, head?: BlockHeadInfo): void { return fn_onBlockHead(this.eng, blockNumber, head); }
   recoverOnBoot(signal: AbortSignal): Promise<void> { return fn_recoverOnBoot(this.eng, signal); }
   private resumePositionUnwind(pos: FlashLoopPositionRecord, signal: AbortSignal): Promise<void> { return fn_resumePositionUnwind(this.eng, pos, signal); }
-  private provedSale(pos: FlashLoopPositionRecord, hash?: string | null, closed?: string): { key: string; allocation: SaleAllocation | null } | null { return fn_provedSale(this.eng, pos, hash, closed); }
+  private provedSale(pos: FlashLoopPositionRecord, hash?: string | null, closed?: string, marketIdOverride?: string): { key: string; allocation: SaleAllocation | null } | null { return fn_provedSale(this.eng, pos, hash, closed, marketIdOverride); }
   private rememberSaleUnwinds(): void { return fn_rememberSaleUnwinds(this.eng); }
   private retrySaleUnwinds(signal: AbortSignal, positionIds?: string[], urgent?: boolean): Promise<void> { return fn_retrySaleUnwinds(this.eng, signal, positionIds, urgent); }
   private finishSaleUnwind(pos: FlashLoopPositionRecord): void { return fn_finishSaleUnwind(this.eng, pos); }
@@ -731,7 +735,7 @@ export class ApyxFlashLoopEngine {
   } { return fn_deriveMarketContext(this.eng, snap, strcOverride, forMode, strcFromBinance, onchainOverride); }
   private checkFundamentalAnomalies(snap: ApyxSnapshotView, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, readOnly?: boolean): { ok: true } | { ok: false; code: string; message: string; halt: boolean; haltKind: FlashLoopHaltKind } { return fn_checkFundamentalAnomalies(this.eng, snap, ctx, readOnly); }
   private evaluateBlock(blockNumber: number, signal: AbortSignal): Promise<void> { return fn_evaluateBlock(this.eng, blockNumber, signal); }
-  private readFreshLatestBlockNumber(rpc: RpcClient, fallback: number): Promise<number> { return fn_readFreshLatestBlockNumber(this.eng, rpc, fallback); }
+  private readFreshLatestBlockNumber(rpc: RpcClient, fallback: number, allowLowerForHeal?: boolean): Promise<number> { return fn_readFreshLatestBlockNumber(this.eng, rpc, fallback, allowLowerForHeal); }
   private checkOpenSafetyGates(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, nowMs: number, options: { checkOpportunity: boolean; forMevShare?: boolean; forMode?: FlashLoopMode; routerPreferenceOverride?: FlashLoopRouterPreference; binanceAccountConfirmed?: boolean; readOnly?: boolean; onchainStatusOverride?: FlashLoopOnchainStatus | null; onchainErrorOverride?: string | null; l205BlockedReasonOverride?: string | null }): { ok: true } | { ok: false; code: string; message: string; halt?: boolean; haltKind?: FlashLoopHaltKind; silent?: boolean } { return fn_checkOpenSafetyGates(this.eng, snap, strcFresh, ctx, nowMs, options); }
   private canOpenNewLoop(snap: ApyxSnapshotView, strcFresh: boolean, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, nowMs: number): boolean { return fn_canOpenNewLoop(this.eng, snap, strcFresh, ctx, nowMs); }
   private evaluateActivePositionExits(blockNumber: number, ctx: ReturnType<ApyxFlashLoopEngine['deriveMarketContext']>, signal: AbortSignal, expectedEpoch: number, expectedSessionId: string | null): Promise<void> { return fn_evaluateActivePositionExits(this.eng, blockNumber, ctx, signal, expectedEpoch, expectedSessionId); }

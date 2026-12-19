@@ -483,6 +483,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
           marketKey: marketMeta.marketKey,
           preferredEquityLoanRaw: maxEquityRaw,
           maxEquityLoanRaw: maxEquityRaw,
+          minEquityLoanRaw: minEquityRaw,
           pools: localPools,
           effectiveAnchorCr: ctx.effectiveAnchorCr,
           cappedCr: ctx.cappedCr,
@@ -613,6 +614,17 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
       let candEquityRaw = attemptSizing.equityUsdc6;
       let candFlashRaw = attemptSizing.flashAmountUsdc6;
       let candTotalLoanRaw = candEquityRaw + candFlashRaw;
+      if (candEquityRaw < minEquityRaw) {
+        lastStepDownReason = `规划单笔自有本金（${scaleBigInt(candEquityRaw, loanDec, 2)} ${marketMeta.loanSymbol}）低于单笔自有本金下限 ${minEquityLabel}`;
+        if (!isLastAttempt) {
+          attemptIdx++;
+          sameRungSlippageRetried = false;
+          forceExternalRateSizing = false;
+          continue;
+        }
+        eng.lastError = lastStepDownReason;
+        throw new ContractError(409, 'sizing_rejected', eng.lastError);
+      }
 
       const feePreview = computeDynamicFeePlan({
         urgency: 'open_competitive',

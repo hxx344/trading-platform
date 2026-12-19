@@ -205,20 +205,22 @@ export function deriveMarketContext(eng: FlashLoopEngineHost,
     apySpotBuyPrice = apyInApxBuy;
     apySpotSellPrice = apyInApxSell;
   } else {
-    const walletCrUsed = Boolean(oc?.cappedCr1e8 && BigInt(oc.cappedCr1e8) > 0n);
+    // P0 #2 / P2-35：钱包自读 CR 仅在快照新鲜且无报错时参与锚价计算，避免钱包 RPC 陈旧时混用旧 CR 与新行情快照（导致误判换轮/置空 liveEstimatedCr 或触发假 oracleSkewDetected）
+    const nowMs = eng.now();
+    const walletFresh = Boolean(oc && !oc.error && nowMs - oc.checkedAt <= RPC_SNAP_MAX_STALE_MS);
+    const walletCrFresh = walletFresh
+      && Boolean(oc!.cappedCr1e8 && BigInt(oc!.cappedCr1e8) > 0n && oc!.cappedCrUpdatedAtMs !== null);
+    const walletCrUsed = walletCrFresh;
     cappedCr = walletCrUsed
       ? scaleBigInt(BigInt(oc!.cappedCr1e8!), 8, 6)
       : snap.protocol.cappedCr;
     // P0 #2：区分「行情 RPC 断源/陈旧」与「RPC 新鲜但链上 CR >2h 未更新（真实美股休市）」；行情陈旧时绝不误标 offHours！
-    const nowMs = eng.now();
     const feedRpcFresh = snap.sources.rpc.ok
       && !snap.stale
       && snap.protocol.cappedCrSampleFresh !== false
       && snap.protocol.cappedCrState !== 'stale_feed'
       && snap.sources.rpc.at !== null
       && nowMs - snap.sources.rpc.at <= Math.max(RPC_SNAP_MAX_STALE_MS, snap.staleAfterMs);
-    const walletCrFresh = walletCrUsed
-      && Boolean(oc && !oc.error && oc.cappedCrUpdatedAtMs !== null && nowMs - oc.checkedAt <= RPC_SNAP_MAX_STALE_MS);
     if (walletCrFresh) {
       offHours = oc!.checkedAt - oc!.cappedCrUpdatedAtMs! > APYX_REFERENCE.oracleOffHoursMs;
     } else {
@@ -248,7 +250,7 @@ export function deriveMarketContext(eng: FlashLoopEngineHost,
     const effectiveCrUpdatedAt = walletCrUsed
       ? (oc!.cappedCrUpdatedAtMs ?? null)
       : snap.protocol.cappedCrUpdatedAt;
-    const strcOracleUpdatedAt = oc?.inlineStrcOracleUpdatedAtMs ?? snap.protocol.strcOracleUpdatedAt;
+    const strcOracleUpdatedAt = (walletCrUsed ? oc!.inlineStrcOracleUpdatedAtMs : null) ?? snap.protocol.strcOracleUpdatedAt;
     const anchor = computeConservativeAnchor({
       cappedCr,
       cappedCrOffHours: offHours,

@@ -708,9 +708,12 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
     if (err instanceof RpcTransportError) return true;
     if (isBlockStateNotFoundError(err)) return true;
     if (err instanceof RpcError) {
-      // 确定性 EVM revert (code 3) / invalid params (-32602) 不切换节点
+      // 确定性 EVM revert (code 3) / invalid request (-32600) / invalid params (-32602) / 明确 revert 文案不切换节点
       if (err.code === 3 || err.code === -32600 || err.code === -32602) return false;
-      return err.code === -32603 || err.code === -32005 || err.code === 429 || err.code === 408 || (err.code >= 500 && err.code < 600);
+      if (/execution reverted|revert|NotAuthorized|0xea8e4eb5/i.test(err.message)) return false;
+      return err.code === -32603 || err.code === -32005 || err.code === -32000 || err.code === 429 || err.code === 408
+        || (err.code >= 500 && err.code < 600)
+        || /timeout|timed out|rate.?limit|too many requests|temporarily unavailable|service unavailable|limit exceeded|internal error|overloaded|busy/i.test(err.message);
     }
     return true;
   }
@@ -949,36 +952,52 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
         const outcomes = await target.client.batch(calls, timeout);
         const t = now();
         const maxH = currentMaxHeight(t);
-        // P2-1：显式 blockTag 批量查询若任意单项返回 header not found / unknown block / missing trie node，触发备用节点故障转移
-        const blockMissingOutcome = outcomes.find(o => !o.ok && isBlockStateNotFoundError(o.error));
-        if (blockMissingOutcome && !blockMissingOutcome.ok) {
+        // P1-D1（L220 / L223）：HTTP 200 批内任意非可选单项返回可重试错误（含 -32005 / -32603 / -32000 / 429 / 5xx / block state not found）即冷却当前节点并切备用，严禁钉死坏节点
+        const retryableOutcome = outcomes.find((o, i) => {
+          if (o.ok) return false;
+          if (calls[i]?.method === 'eth_feeHistory') return false;
+          return isRetryableRpcError(o.error);
+        });
+        if (retryableOutcome && !retryableOutcome.ok) {
           target.cooldownUntil = t + cooldownMs;
-          lastError = blockMissingOutcome.error;
+          lastError = retryableOutcome.error;
           continue;
         }
         if (latestBlockIdx >= 0) {
           const blockOut = outcomes[latestBlockIdx];
-          if (blockOut && blockOut.ok) {
-            const check = isHeadValidForWatermark(blockOut.result, t, highWatermark, maxH);
-            if (!check.ok) {
-              if (check.lagOnly && check.num !== undefined && check.tsMs !== null && check.tsMs !== undefined) {
-                freshLaggingObs.push({ idx, url: target.url, num: check.num, tsMs: check.tsMs, value: outcomes });
-              }
-              target.cooldownUntil = t + cooldownMs;
-              lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：${check.reason}`);
-              continue;
-            }
-            const coldPoisonReason = await checkColdStartMedianPoison(idx, check.num, t, timeout, true);
-            if (coldPoisonReason) {
-              target.cooldownUntil = now() + cooldownMs;
-              lastError = new RpcTransportError(`节点 ${target.label} 裂脑/虚高拒绝：${coldPoisonReason}`);
-              continue;
-            }
-            recordHighWatermark(check.num, target.url, now());
+          if (!blockOut || !blockOut.ok) {
+            target.cooldownUntil = t + cooldownMs;
+            lastError = blockOut && !blockOut.ok
+              ? blockOut.error
+              : new RpcTransportError(`节点 ${target.label} 批内 eth_getBlockByNumber('latest') 缺失或失败`);
+            continue;
           }
+          const check = isHeadValidForWatermark(blockOut.result, t, highWatermark, maxH);
+          if (!check.ok) {
+            if (check.lagOnly && check.num !== undefined && check.tsMs !== null && check.tsMs !== undefined) {
+              freshLaggingObs.push({ idx, url: target.url, num: check.num, tsMs: check.tsMs, value: outcomes });
+            }
+            target.cooldownUntil = t + cooldownMs;
+            lastError = new RpcTransportError(`节点 ${target.label} 裂脑/滞后拒绝：${check.reason}`);
+            continue;
+          }
+          const coldPoisonReason = await checkColdStartMedianPoison(idx, check.num, t, timeout, true);
+          if (coldPoisonReason) {
+            target.cooldownUntil = now() + cooldownMs;
+            lastError = new RpcTransportError(`节点 ${target.label} 裂脑/虚高拒绝：${coldPoisonReason}`);
+            continue;
+          }
+          recordHighWatermark(check.num, target.url, now());
         } else if (blockNumIdx >= 0) {
           const numOut = outcomes[blockNumIdx];
-          if (numOut && numOut.ok && typeof numOut.result === 'string' && /^0x[0-9a-fA-F]+$/.test(numOut.result)) {
+          if (!numOut || !numOut.ok) {
+            target.cooldownUntil = t + cooldownMs;
+            lastError = numOut && !numOut.ok
+              ? numOut.error
+              : new RpcTransportError(`节点 ${target.label} 批内 eth_blockNumber 缺失或失败`);
+            continue;
+          }
+          if (typeof numOut.result === 'string' && /^0x[0-9a-fA-F]+$/.test(numOut.result)) {
             const num = Number(quantity(numOut.result));
             if (Number.isSafeInteger(num) && num > 0) {
               if (maxH !== undefined && num > maxH) {

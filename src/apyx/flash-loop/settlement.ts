@@ -56,7 +56,7 @@ export async function resumePositionUnwind(eng: FlashLoopEngineHost, pos: FlashL
   }
 }
 
-export function provedSale(eng: FlashLoopEngineHost, pos: FlashLoopPositionRecord, hash = pos.closeTxHash, closed = pos.closedCollateralApyRaw) {
+export function provedSale(eng: FlashLoopEngineHost, pos: FlashLoopPositionRecord, hash = pos.closeTxHash, closed = pos.closedCollateralApyRaw, marketIdOverride?: string) {
   if (!eng.wallet || !hash || pos.status === 'closed' || eng.hedger.pendingOpenEvidence(pos)
     || eng.store.getMeta(`reorg_ledger_hold:${pos.id}`) || eng.store.getMeta(`collateral_sale_hold:${pos.id}`)) return null;
   const tx = eng.store.getTxByHash(hash);
@@ -66,7 +66,7 @@ export function provedSale(eng: FlashLoopEngineHost, pos: FlashLoopPositionRecor
   const ctx = JSON.parse(tx.contextJson!) as Partial<DeLoopTxContext> & {
     withdrawnCollateralRaw?: string; collateralSpentRaw?: string; swapProceedsRaw?: string; repaidAssetsRaw?: string; allocations?: SaleAllocation[]; saleAllocationBlock?: string;
   };
-  const vault = eng.vaultAddress(), market = eng.activeMarketMeta('live').marketIdLower;
+  const vault = eng.vaultAddress(), market = marketIdOverride ? lower(marketIdOverride) : eng.activeMarketMeta('live').marketIdLower;
   if (!vault || tx.walletAddress?.toLowerCase() !== vault || !eng.positionBelongsToMarket(pos, vault, market)
     || typeof ctx.marketId !== 'string' || ctx.marketId.toLowerCase() !== market || !rawAmount(ctx.withdrawnCollateralRaw)
     || ctx.collateralSpentRaw !== ctx.withdrawnCollateralRaw || BigInt(ctx.withdrawnCollateralRaw) <= 0n
@@ -727,6 +727,12 @@ export async function handleConfirmedTx(eng: FlashLoopEngineHost,
         error: null,
         updatedAt: nowMs,
       });
+      if (freshTx.walletAddress && freshTx.operatorAddress) {
+        eng.store.setMeta(`stuck_rbf:${lower(freshTx.walletAddress)}:${lower(freshTx.operatorAddress)}:${freshTx.nonce}`, null);
+      }
+      if (initialFinality === 'finalized') {
+        eng.convergeSiblingNonceInflight(freshTx, finalizedBlockHash, nowMs);
+      }
       settledNow = true;
     });
 
@@ -846,6 +852,8 @@ export async function handleConfirmedTx(eng: FlashLoopEngineHost,
       if (initialFinality === 'finalized') {
         eng.convergeSiblingNonceInflight(freshTx, finalizedBlockHash, nowMs);
       }
+      eng.keeperLocalFailStreak = 0;
+      eng.keeperLocalBackoffUntil = 0;
     });
     if (allocationIssue) eng.onAlert?.('apyx-fault', allocationIssue);
     return;
@@ -902,6 +910,14 @@ export async function handleConfirmedTx(eng: FlashLoopEngineHost,
       }
       if (targets.length === 0) {
         eng.store.updateTx(confirmation);
+        if (freshTx.walletAddress && freshTx.operatorAddress) {
+          eng.store.setMeta(`stuck_rbf:${lower(freshTx.walletAddress)}:${lower(freshTx.operatorAddress)}:${freshTx.nonce}`, null);
+        }
+        if (initialFinality === 'finalized') {
+          eng.convergeSiblingNonceInflight(freshTx, finalizedBlockHash, nowMs);
+        }
+        eng.keeperLocalFailStreak = 0;
+        eng.keeperLocalBackoffUntil = 0;
         return;
       }
 
@@ -1006,6 +1022,14 @@ export async function handleConfirmedTx(eng: FlashLoopEngineHost,
       if (initialFinality === 'tip_confirmed' && deloopSnapshots.length > 0) {
         eng.store.setMeta(`deloop_applied:${freshTx.id}`, JSON.stringify(deloopSnapshots));
       }
+      if (freshTx.walletAddress && freshTx.operatorAddress) {
+        eng.store.setMeta(`stuck_rbf:${lower(freshTx.walletAddress)}:${lower(freshTx.operatorAddress)}:${freshTx.nonce}`, null);
+      }
+      if (initialFinality === 'finalized') {
+        eng.convergeSiblingNonceInflight(freshTx, finalizedBlockHash, nowMs);
+      }
+      eng.keeperLocalFailStreak = 0;
+      eng.keeperLocalBackoffUntil = 0;
     });
 
     if (!settledNow) return;
@@ -1058,10 +1082,11 @@ export function provedSaleCash(eng: FlashLoopEngineHost, pos: FlashLoopPositionR
   let hash = pos.closeTxHash, closed = pos.closedCollateralApyRaw, proceeds = 0n, repaidBySales = 0n;
   const seen = new Set<string>();
   if (!rawAmount(closed) || BigInt(closed) <= 0n || !rawAmount(pos.repaidDebtUsdcRaw)) return null;
+  const posMarketIdLower = eng.resolvePositionMarketIdLower(pos);
   while (BigInt(closed) > 0n) {
     if (!hash || seen.has(hash)) return null;
     seen.add(hash);
-    const allocation = eng.provedSale(pos, hash, closed)?.allocation;
+    const allocation = eng.provedSale(pos, hash, closed, posMarketIdLower)?.allocation;
     if (!allocation || !rawAmount(allocation.proceeds) || !rawAmount(allocation.repaid)) return null;
     proceeds += BigInt(allocation.proceeds);
     repaidBySales += BigInt(allocation.repaid);
@@ -1069,7 +1094,9 @@ export function provedSaleCash(eng: FlashLoopEngineHost, pos: FlashLoopPositionR
     closed = allocation.previousClosed;
   }
   const repaid = BigInt(pos.repaidDebtUsdcRaw);
-  return repaidBySales > repaid ? null : scaleBigInt(proceeds - repaid, eng.activeMarketMeta(pos.mode).loanDecimals, 8);
+  const posMarketSpec = (pos.marketId ? findFlashLoopMarketById(pos.marketId) : null)
+    ?? getFlashLoopMarket(pos.marketKey === 'apyusd-apxusd' ? 'apyusd-apxusd' : 'apyusd-usdc');
+  return repaidBySales > repaid ? null : scaleBigInt(proceeds - repaid, posMarketSpec.loanDecimals, 8);
 }
 
 export function hasCompleteHedgeFills(eng: FlashLoopEngineHost, pos: FlashLoopPositionRecord): boolean {

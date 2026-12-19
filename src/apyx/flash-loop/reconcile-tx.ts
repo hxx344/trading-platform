@@ -5,7 +5,7 @@ import { lower, toQuantity } from '../../mev/codec.ts';
 import type { Hex } from '../../mev/codec.ts';
 import type { RpcClient } from '../../mev/rpc.ts';
 import { scaleBigInt } from '../abi.ts';
-import { APYX_DECIMALS, vaultHeadIsCurrent } from '../contracts.ts';
+import { APYX_DECIMALS, MAX_RPC_HEAD_JUMP_BLOCKS, vaultHeadIsCurrent } from '../contracts.ts';
 import { submitFlashLoopTransaction } from '../flash-loop-builder.ts';
 import { matchesLoopReceipt } from '../flash-loop-receipt.ts';
 import type { FlashLoopReceipt as RpcTxReceipt } from '../flash-loop-receipt.ts';
@@ -16,7 +16,7 @@ import type { FlashLoopWalletFile } from '../flash-loop-wallet.ts';
 import { checkApproveReceipt } from '../wallet.ts';
 import type { FlashLoopEngineHost } from './context.ts';
 import { collateralSaleIssue, completeSettlement, cumulativeUnwindForCollateral, extractReplacementTxHash, manualShortCloseReason, needsLoopSettlement, partialSaleRemainder, pendingLoopEvidence, repaymentAllocations, saleReceiptContext, saleUnwindTarget, unverifiedTip, verifiedReceiptContext } from './receipt-events.ts';
-import { parseHexBigInt } from './types.ts';
+import { MAX_KEEPER_CONSECUTIVE_REVERTS, parseHexBigInt } from './types.ts';
 import type { DeLoopTxContext, EmergencyPauseTxContext, OpenTxContext, OperatorRepayTxContext, ReorgPositionSnapshot } from './types.ts';
 
 async function markTxFinalizedReverted(eng: FlashLoopEngineHost,
@@ -53,10 +53,58 @@ async function markTxFinalizedReverted(eng: FlashLoopEngineHost,
   });
   if (transitioned) {
     const revCount = eng.store.countCanonicalConsecutiveReverts(tx.walletAddress, tx.operatorAddress);
-    if (revCount >= eng.configState.config.maxConsecutiveReverts) {
+    const reduceRiskReverts = (tx.kind === 'deloop' || tx.kind === 'operator_repay')
+      ? eng.store.countCanonicalConsecutiveReduceRiskReverts(tx.walletAddress, tx.operatorAddress)
+      : 0;
+    if (reduceRiskReverts >= MAX_KEEPER_CONSECUTIVE_REVERTS) {
+      eng.onAlert?.(
+        'apyx-fault',
+        `【Apyx 循环贷减险连续回滚达独立封顶（${reduceRiskReverts}/${MAX_KEEPER_CONSECUTIVE_REVERTS}）】Keeper 已停止自动签名防抽干 Operator ETH，请立即使用冷钱包执行 ownerRepay 或 ownerDeLoop！`,
+      );
+      await eng.triggerHalt(
+        `减险交易按原 Nonce 顺序经 finalized 确认连续回滚 ${reduceRiskReverts} 次（达 Keeper 独立上限 ${MAX_KEEPER_CONSECUTIVE_REVERTS} 次），已停签并升级冷钱包告警（L084 / L213）`,
+        'ops',
+        tx.mode === 'live' ? 'live' : undefined,
+      );
+    } else if (revCount >= eng.configState.config.maxConsecutiveReverts) {
       await eng.triggerHalt(`链上按原 Nonce 顺序经 finalized 确认连续回滚 ${revCount} 次，触发熔断停机（L213）`, 'ops', tx.mode === 'live' ? 'live' : undefined);
     }
   }
+}
+
+/** P2-36（L213）：调用 checkApproveReceipt 前后自动装载/持久化 receiptSearches 游标，避免重启后慢回执从头扫块。 */
+async function checkFlashLoopReceiptFinality(
+  eng: FlashLoopEngineHost,
+  rpc: RpcClient,
+  sender: string,
+  txHash: string,
+  nonce: number,
+  options: { submittedAt?: number; knownBlock?: { number: number; hash: string } },
+) {
+  const key = lower(txHash);
+  if (!eng.receiptSearches.has(key)) {
+    const restored = eng.store.loadPendingReceiptSearch(key);
+    if (restored.range || restored.paths?.length || restored.currentPaths?.length || restored.nextProof) {
+      eng.receiptSearches.set(key, restored);
+    }
+  }
+  const res = await checkApproveReceipt(rpc, sender, txHash, nonce, {
+    submittedAt: options.submittedAt,
+    now: eng.now,
+    searches: eng.receiptSearches,
+    knownBlock: options.knownBlock,
+  });
+  try {
+    if (res.state === 'pending') {
+      eng.store.savePendingReceiptSearch(key, eng.receiptSearches.get(key));
+    } else {
+      eng.receiptSearches.delete(key);
+      eng.store.savePendingReceiptSearch(key, undefined);
+    }
+  } catch {
+    // 持久化搜索进度失败不影响当拍回执判定
+  }
+  return res;
 }
 
 /** P0-3：串行单飞收编所有并发触发（newHeads / maintenanceTick / recoverOnBoot）的链上对账。 */
@@ -120,13 +168,23 @@ export async function runReconcilePendingTxs(eng: FlashLoopEngineHost, signal: A
       const latestBlockTsMs = latestBlockTsSec !== null && latestBlockTsSec > 0n && latestBlockTsSec <= BigInt(Number.MAX_SAFE_INTEGER) / 1000n
         ? Number(latestBlockTsSec) * 1000
         : null;
-      if (latestBlockNum > 0) {
+      // P1-D11（L223）：强校验非空时间戳、seenHeight 与 maxHeight，跳变或无时间戳块高严禁覆写 lastBlockNumber 且严禁判私有 Bundle dropped
+      let verifiedLatestBlockNum = 0;
+      if (latestBlockNum > 0 && latestBlockTsMs !== null) {
         const nowMs = eng.now();
-        if (latestBlockTsMs !== null && vaultHeadIsCurrent(latestBlockNum, latestBlockTsMs, nowMs, 0)) {
-          eng.recordVerifiedHttpBlock(latestBlockNum, nowMs);
+        const prevHttp = eng.lastVerifiedHttpBlock;
+        const seenHeight = prevHttp?.blockNumber ?? 0;
+        const maxHeight = prevHttp
+          ? prevHttp.blockNumber + Math.ceil(Math.max(0, nowMs - prevHttp.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
+          : undefined;
+        if (vaultHeadIsCurrent(latestBlockNum, latestBlockTsMs, nowMs, seenHeight, maxHeight)
+          && eng.recordVerifiedHttpBlock(latestBlockNum, nowMs)) {
+          verifiedLatestBlockNum = latestBlockNum;
           if (eng.lastBlockNumber === null || latestBlockNum > eng.lastBlockNumber) {
             eng.lastBlockNumber = latestBlockNum;
           }
+        } else {
+          eng.log(`对账轮询区块 #${latestBlockNum} 未通过时间戳或高度边界校验（seen=#${seenHeight}${maxHeight !== undefined ? `, max=#${maxHeight}` : ''}），拒绝推进块高及判 dropped`);
         }
       }
 
@@ -161,10 +219,8 @@ export async function runReconcilePendingTxs(eng: FlashLoopEngineHost, signal: A
 
         if (!okStatus) {
           // P0-2 (L213)：链尖 0x0 回滚绝不提前结案，须经 finalized + EIP-2935 祖先证明确认后再标 reverted
-          const finalCheck = await checkApproveReceipt(rpc, sender, tx.txHash, tx.nonce, {
+          const finalCheck = await checkFlashLoopReceiptFinality(eng, rpc, sender, tx.txHash, tx.nonce, {
             submittedAt: tx.createdAt,
-            now: eng.now,
-            searches: eng.receiptSearches,
             knownBlock: { number: blockNum, hash: recBlockHash },
           });
           if (finalCheck.state === 'reverted') {
@@ -256,10 +312,8 @@ export async function runReconcilePendingTxs(eng: FlashLoopEngineHost, signal: A
         ? (rawPending as { blockNumber: number; blockHash: string })
         : undefined;
       // Receipt is null：P0-2 (L213) 绝不凭 'latest' nonce 提前判 replaced，统一经 checkApproveReceipt finalized 规范块验证
-      const finalCheck = await checkApproveReceipt(rpc, sender, tx.txHash, tx.nonce, {
+      const finalCheck = await checkFlashLoopReceiptFinality(eng, rpc, sender, tx.txHash, tx.nonce, {
         submittedAt: tx.createdAt,
-        now: eng.now,
-        searches: eng.receiptSearches,
         knownBlock: pendingReceipt ? { number: pendingReceipt.blockNumber, hash: pendingReceipt.blockHash } : undefined,
       });
       if (finalCheck.state === 'replaced') {
@@ -344,15 +398,15 @@ export async function runReconcilePendingTxs(eng: FlashLoopEngineHost, signal: A
       }
 
       // Still pending on finalized chain: alert if an inflight tx carries an abnormally far deadlineBlock
-      if (curTx.deadlineBlock !== null && latestBlockNum > 0) {
+      if (curTx.deadlineBlock !== null && verifiedLatestBlockNum > 0) {
         const farThreshold = Math.max(eng.configState.config.blockDeadlineOffset + 20, 32);
-        const blocksRemaining = curTx.deadlineBlock - latestBlockNum;
+        const blocksRemaining = curTx.deadlineBlock - verifiedLatestBlockNum;
         if (blocksRemaining > farThreshold) {
           const nowMs = eng.now();
           const lastAlert = eng.lastFarDeadlineAlertAt.get(curTx.id) ?? 0;
           if (nowMs - lastAlert >= 60_000) {
             eng.lastFarDeadlineAlertAt.set(curTx.id, nowMs);
-            const alertMsg = `【Apyx 循环贷在途交易截止块过远】交易 ${curTx.txHash.slice(0, 12)} 截止块 #${curTx.deadlineBlock} 距当前块 #${latestBlockNum} 仍有 ${blocksRemaining} 块（阈值 ${farThreshold} 块），请检查 RPC/WS 节点块高并核查是否需用自取消释放 nonce #${curTx.nonce}`;
+            const alertMsg = `【Apyx 循环贷在途交易截止块过远】交易 ${curTx.txHash.slice(0, 12)} 截止块 #${curTx.deadlineBlock} 距当前块 #${verifiedLatestBlockNum} 仍有 ${blocksRemaining} 块（阈值 ${farThreshold} 块），请检查 RPC/WS 节点块高并核查是否需用自取消释放 nonce #${curTx.nonce}`;
             eng.log(alertMsg);
             eng.onAlert?.('apyx-fault', alertMsg);
           }
@@ -362,7 +416,7 @@ export async function runReconcilePendingTxs(eng: FlashLoopEngineHost, signal: A
       // Still pending on finalized chain: apply safe drop criteria only when latestNonce === curTx.nonce
       if (latestNonce === curTx.nonce) {
         if (curTx.submitMode === 'bundle') {
-          // P0-2 + P1-5：私有 Bundle 须过截止块/多块窗口末块 + 2 且连续 2 轮**跨块推进且满足时间间隔**的空回执后方可标 dropped
+          // P0-2 + P1-5 + P1-D11：私有 Bundle 须经时间戳与边界核验的块高越过截止块/多块窗口末块 + 2 且连续 2 轮**跨块推进且满足时间间隔**的空回执后方可标 dropped
           const bundleEndCandidate = parseTxContextRecord(curTx.contextJson)?.bundleEndBlock;
           const ctxBundleEndBlock = typeof bundleEndCandidate === 'number'
             && Number.isSafeInteger(bundleEndCandidate)
@@ -370,21 +424,21 @@ export async function runReconcilePendingTxs(eng: FlashLoopEngineHost, signal: A
             ? bundleEndCandidate
             : null;
           const bundleExpireBlock = curTx.deadlineBlock ?? ctxBundleEndBlock ?? (curTx.targetBlock !== null ? curTx.targetBlock + 1 : null);
-          if (bundleExpireBlock !== null && latestBlockNum > bundleExpireBlock + 2) {
+          if (bundleExpireBlock !== null && verifiedLatestBlockNum > 0 && verifiedLatestBlockNum > bundleExpireBlock + 2) {
             const nowMs = eng.now();
             const nullKey = `bundle_null:${curTx.id}`;
             const prev = eng.parseBundleNullState(curTx.id);
             if (!prev) {
-              eng.store.setMeta(nullKey, JSON.stringify({ count: 1, lastBlock: latestBlockNum, lastAt: nowMs }));
+              eng.store.setMeta(nullKey, JSON.stringify({ count: 1, lastBlock: verifiedLatestBlockNum, lastAt: nowMs }));
               continue;
             }
-            if (latestBlockNum <= prev.lastBlock || nowMs - prev.lastAt < eng.bundleNullMinIntervalMs) {
+            if (verifiedLatestBlockNum <= prev.lastBlock || nowMs - prev.lastAt < eng.bundleNullMinIntervalMs) {
               // 同一块或时间间隔不足，绝不重复累加 bundle_null 计数
               continue;
             }
             const nextCount = prev.count + 1;
             if (nextCount < 2) {
-              eng.store.setMeta(nullKey, JSON.stringify({ count: nextCount, lastBlock: latestBlockNum, lastAt: nowMs }));
+              eng.store.setMeta(nullKey, JSON.stringify({ count: nextCount, lastBlock: verifiedLatestBlockNum, lastAt: nowMs }));
               continue;
             }
             eng.store.tx(() => {
@@ -407,8 +461,8 @@ export async function runReconcilePendingTxs(eng: FlashLoopEngineHost, signal: A
           }
         } else if (curTx.deadlineBlock !== null) {
           // P0-2：无链上 deadlineBlock 的 private_tx / public_rpc 绝不凭 eth_getTransactionByHash === null 提前判 dropped；
-          // 仅当有链上 deadlineBlock、已过 deadlineBlock + 25、finalized 块已越过 deadlineBlock 且不在内存池时才允许标 dropped
-          if (latestBlockNum > curTx.deadlineBlock + 25) {
+          // 仅当有链上 deadlineBlock、经校验最新块已过 deadlineBlock + 25、finalized 块已越过 deadlineBlock 且不在内存池时才允许标 dropped
+          if (verifiedLatestBlockNum > 0 && verifiedLatestBlockNum > curTx.deadlineBlock + 25) {
             const checks = await rpc.batch([
               { method: 'eth_getTransactionByHash', params: [curTx.txHash] },
               { method: 'eth_getBlockByNumber', params: ['finalized', false] },
@@ -439,7 +493,7 @@ export async function runReconcilePendingTxs(eng: FlashLoopEngineHost, signal: A
         ) {
           // P1-12（严守 L213）：绝不凭 mempool 为空将无 deadlineBlock 交易标 dropped；
           // 若经 private_tx/public_rpc 滞留 >= 120s 且节点查无，发告警并在 <=2 次与 Gas 硬顶内受控同 Nonce 提价 25%+ RBF 双轨追踪
-          await maybeRbfStuckNoDeadlineTx(eng, curTx, wallet, vaultAddr, opAddr, latestBlockNum, rpc, signal);
+          await maybeRbfStuckNoDeadlineTx(eng, curTx, wallet, vaultAddr, opAddr, verifiedLatestBlockNum, rpc, signal);
         }
       }
     } catch (error) {
@@ -607,7 +661,7 @@ async function maybeRbfStuckNoDeadlineTx(eng: FlashLoopEngineHost,
   if (!mempoolReplies[0]?.ok || mempoolReplies[0].result !== null) return;
 
   const rbfKey = `stuck_rbf:${vaultAddr}:${opAddr}:${curTx.nonce}`;
-  let rbfState: { attempts: number; lastAlertAt: number; lastMaxFeeWei?: string; lastPriorityFeeWei?: string } = {
+  let rbfState: { attempts: number; lastAlertAt: number; lastAttemptAt?: number; lastMaxFeeWei?: string; lastPriorityFeeWei?: string } = {
     attempts: 0,
     lastAlertAt: 0,
   };
@@ -620,6 +674,9 @@ async function maybeRbfStuckNoDeadlineTx(eng: FlashLoopEngineHost,
       }
       if (typeof parsed.lastAlertAt === 'number' && Number.isFinite(parsed.lastAlertAt)) {
         rbfState.lastAlertAt = parsed.lastAlertAt;
+      }
+      if (typeof parsed.lastAttemptAt === 'number' && Number.isFinite(parsed.lastAttemptAt)) {
+        rbfState.lastAttemptAt = parsed.lastAttemptAt;
       }
       if (typeof parsed.lastMaxFeeWei === 'string') rbfState.lastMaxFeeWei = parsed.lastMaxFeeWei;
       if (typeof parsed.lastPriorityFeeWei === 'string') rbfState.lastPriorityFeeWei = parsed.lastPriorityFeeWei;
@@ -639,6 +696,8 @@ async function maybeRbfStuckNoDeadlineTx(eng: FlashLoopEngineHost,
   }
 
   if (rbfState.attempts >= MAX_STUCK_RBF_ATTEMPTS) return;
+  // P2-39：即使上次 RBF 被通道确定性拒绝（不再处于 inflight），仍按 lastAttemptAt 严格执行 120s 冷却防连击
+  if (typeof rbfState.lastAttemptAt === 'number' && nowMs - rbfState.lastAttemptAt < STUCK_RBF_AGE_MS) return;
   if (eng.closed || eng.draining || signal.aborted) return;
   const liveWallet = eng.ensureWalletOnDisk(wallet);
   if (!liveWallet) return;
@@ -779,6 +838,7 @@ async function maybeRbfStuckNoDeadlineTx(eng: FlashLoopEngineHost,
       eng.store.setMeta(rbfKey, JSON.stringify({
         attempts: nextAttempt,
         lastAlertAt: rbfNowMs,
+        lastAttemptAt: rbfNowMs,
         lastMaxFeeWei: signedMaxFee,
         lastPriorityFeeWei: signedPriorityFee,
       }));
@@ -863,10 +923,8 @@ async function runReconcileTipConfirmedFinality(eng: FlashLoopEngineHost, signal
     if (!fresh || fresh.status !== 'confirmed' || fresh.finalityState !== 'tip_confirmed') continue;
     const sender = lower(fresh.operatorAddress ?? opAddr);
     try {
-      const finalRes = await checkApproveReceipt(rpc, sender, fresh.txHash, fresh.nonce, {
+      const finalRes = await checkFlashLoopReceiptFinality(eng, rpc, sender, fresh.txHash, fresh.nonce, {
         submittedAt: fresh.createdAt,
-        now: eng.now,
-        searches: eng.receiptSearches,
         knownBlock: fresh.blockNumber !== null && fresh.blockHash
           ? { number: fresh.blockNumber, hash: fresh.blockHash }
           : undefined,
@@ -961,12 +1019,14 @@ async function runReconcileTipConfirmedFinality(eng: FlashLoopEngineHost, signal
               eng.tryFinalizePosition(pos.id, false);
             }
           }
-          // A lower nonce may only resolve on a later provider pass. Keep this write's allocation
-          // snapshot across restart until its predecessor can be reconciled.
-          const pendingPredecessor = tipTxs.some(lowerTx => lowerTx.nonce < latest.nonce
-            && (lowerTx.kind === 'operator_repay' || lowerTx.kind === 'deloop')
+          // P2-37：同时涵盖 tip_confirmed 与 inflight 低 nonce 前驱，防低 nonce 尚未终局前过早删除高 nonce 快照
+          const pendingTipPredecessor = tipTxs.some(lowerTx => lowerTx.nonce < latest.nonce
+            && (lowerTx.kind === 'open' || lowerTx.kind === 'operator_repay' || lowerTx.kind === 'deloop')
             && eng.store.getTx(lowerTx.id)?.finalityState === 'tip_confirmed');
-          if (!pendingPredecessor && !eng.store.getMeta(`reorg_conflict:${latest.id}`) && !eng.store.getMeta(`reorg_followup:${latest.id}`)) {
+          const pendingInflightPredecessor = eng.store.listPendingExecTxs('live', vaultAddr, opAddr).some(lowerTx =>
+            lowerTx.nonce < latest.nonce
+            && (lowerTx.kind === 'open' || lowerTx.kind === 'operator_repay' || lowerTx.kind === 'deloop'));
+          if (!pendingTipPredecessor && !pendingInflightPredecessor && !eng.store.getMeta(`reorg_conflict:${latest.id}`) && !eng.store.getMeta(`reorg_followup:${latest.id}`)) {
             eng.store.setMeta(`deloop_applied:${latest.id}`, null);
             eng.store.setMeta(`repay_applied:${latest.id}`, null);
           }
@@ -1003,8 +1063,24 @@ async function runReconcileTipConfirmedFinality(eng: FlashLoopEngineHost, signal
         eng.tipProbeFailedTxIds.delete(fresh.id);
         const rec = probe[0].result as RpcTxReceipt | null;
         const oldCanon = probe[1].result as { hash?: unknown } | null;
-        const latestBlk = probe[2].result as { number?: unknown } | null;
-        const latestNum = Number(parseHexBigInt(latestBlk?.number) ?? 0n);
+        const latestBlk = probe[2].result as { number?: unknown; timestamp?: unknown } | null;
+        const rawLatestNum = Number(parseHexBigInt(latestBlk?.number) ?? 0n);
+        const rawLatestTsSec = parseHexBigInt(latestBlk?.timestamp);
+        const rawLatestTsMs = rawLatestTsSec !== null && rawLatestTsSec > 0n && rawLatestTsSec <= BigInt(Number.MAX_SAFE_INTEGER) / 1000n
+          ? Number(rawLatestTsSec) * 1000
+          : null;
+        let latestNum = 0;
+        if (rawLatestNum > 0 && rawLatestTsMs !== null) {
+          const nowMs = eng.now();
+          const prevHttp = eng.lastVerifiedHttpBlock;
+          const seenHeight = prevHttp?.blockNumber ?? 0;
+          const maxHeight = prevHttp
+            ? prevHttp.blockNumber + Math.ceil(Math.max(0, nowMs - prevHttp.observedAtMs) / 12_000) + MAX_RPC_HEAD_JUMP_BLOCKS
+            : undefined;
+          if (vaultHeadIsCurrent(rawLatestNum, rawLatestTsMs, nowMs, seenHeight, maxHeight)) {
+            latestNum = rawLatestNum;
+          }
+        }
 
         if (rec && typeof rec === 'object') {
           if (!matchesLoopReceipt(rec, fresh.txHash, sender)) {
@@ -1273,6 +1349,7 @@ function syncBenignReorgReceipt(eng: FlashLoopEngineHost,
         ? eng.store.getPosition(latestTx.positionId)
         : eng.store.getPositionByOpenTxHash(latestTx.txHash);
 
+      const marketIdLower = ctx?.marketId ?? (pos ? eng.resolvePositionMarketIdLower(pos) : marketMeta.marketIdLower);
       const targetPosIds = new Set<string>();
       if (pos) targetPosIds.add(pos.id);
       else if (latestTx.positionId) targetPosIds.add(latestTx.positionId);
@@ -1280,9 +1357,10 @@ function syncBenignReorgReceipt(eng: FlashLoopEngineHost,
       if (higherConflicts.length > 0) {
         const conflictSummary = higherConflicts.map(c => `${c.kind}#${c.nonce}(${c.txHash.slice(0, 12)})`).join('、');
         const conflictMsg = `开仓交易 ${latestTx.txHash.slice(0, 12)}（Nonce #${latestTx.nonce}）良性重组重入块 #${newBlockNumber}，但库中已存在更高 Nonce 已确认交易（${conflictSummary}），为防覆盖后续账本已仅同步交易回执并标记 attention 请人工核对`;
+        eng.retainReorgConflict(latestTx, txVault, marketIdLower, targetPosIds, higherConflicts, conflictMsg);
         for (const pid of targetPosIds) {
           const targetPos = eng.store.getPosition(pid);
-          if (targetPos) {
+          if (targetPos && targetPos.status !== 'attention') {
             eng.store.updatePosition({
               ...targetPos,
               status: 'attention',
@@ -1802,9 +1880,8 @@ export async function handleReorgedTx(eng: FlashLoopEngineHost,
         && lower(repTx.operatorAddress) === lower(latest.operatorAddress)
         && (!isEmergencyPause || (
           repTx.kind === 'emergency_pause'
-          && repTx.status !== 'reverted'
-          && repTx.status !== 'rejected'
-          && repTx.status !== 'dropped'
+          && repTx.status === 'confirmed'
+          && repTx.finalityState === 'finalized'
         ))
       ) {
         replacedByOwnSameNonceTx = repTx;

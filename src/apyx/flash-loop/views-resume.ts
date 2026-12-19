@@ -197,9 +197,12 @@ export function initAutoResumeFromDisk(eng: FlashLoopEngineHost): void {
 // ---- Views & Blockers ----
 
 function computeEmergencyPauseState(eng: FlashLoopEngineHost, vaultAddr: string | null, opAddr: string | null): FlashLoopEmergencyPauseState {
-  if (eng.onchainStatus?.vaultState?.paused === true) return 'paused';
-  const onchainUnpaused = eng.onchainStatus?.vaultState?.paused === false;
-  const onchainBlock = eng.onchainStatus?.blockNumber ?? 0;
+  // P1-D12：只有 !oc.error && oc.codeVerified 的受信任链上快照才可判定 paused / unpaused 及用于覆盖历史 emergency_pause 块高
+  const oc = eng.onchainStatus;
+  const ocTrusted = Boolean(oc && !oc.error && oc.codeVerified);
+  if (ocTrusted && oc!.vaultState?.paused === true) return 'paused';
+  const onchainUnpaused = ocTrusted && oc!.vaultState?.paused === false;
+  const onchainBlock = ocTrusted ? oc!.blockNumber : 0;
   const recent = eng.store.listRecentTxs(30, 'live').filter(tx => {
     if (tx.kind !== 'emergency_pause') return false;
     if (vaultAddr && tx.walletAddress && lower(tx.walletAddress) !== vaultAddr) return false;
@@ -262,6 +265,17 @@ export function computeLiveBlockers(eng: FlashLoopEngineHost): string[] {
   const canonicalReverts = eng.store.countCanonicalConsecutiveReverts(eng.vaultAddress(), eng.operatorAddress());
   if (canonicalReverts >= cfg.maxConsecutiveReverts) {
     blockers.push(`链上连续回滚已达 ${canonicalReverts} 次（上限 ${cfg.maxConsecutiveReverts} 次）`);
+  }
+
+  // P1-D13：在途 emergency_pause（pause_pending_confirmation）或尚未刷新链上 unpause 的已确认暂停必须阻止 start('live') / 恢复实盘
+  const pauseState = computeEmergencyPauseState(eng, boundVaultLower, eng.operatorAddress());
+  if (pauseState === 'pause_pending_confirmation') {
+    blockers.push('存在尚未确认的紧急暂停交易（emergency_pause），禁止启动或恢复实盘');
+  } else if (
+    pauseState === 'paused'
+    && !(eng.onchainStatus && !eng.onchainStatus.error && eng.onchainStatus.codeVerified && eng.onchainStatus.vaultState?.paused)
+  ) {
+    blockers.push('循环贷金库存在已确认的紧急暂停记录（paused），请确认链上已由冷钱包 unpause 并刷新状态');
   }
 
   const snap = eng.getMonitorSnapshot();

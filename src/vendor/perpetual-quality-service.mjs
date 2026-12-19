@@ -60,15 +60,21 @@ export function createPerpetualQualityService({ getSnapshot, store, clock = Date
     finally { metadataBusy = false; controllers.delete(controller); }
   }
   async function collectPositioning() {
-    if (!running || ratioBusy || deferAuxiliary()) return;
+    if (!running || ratioBusy || deferAuxiliary() || !watches.size) return;
     const now = clock();
     watched(now);
+    if (!watches.size) return;
     // Only reads that still display positioning keep external ratio fetches alive.
     const keys = new Set([...watches.values()].flatMap(item => now - item.positioningAt > 180_000 ? [] : item.positioningKeys));
     const ready = [...keys].filter(key => now >= (attempts.get(key)?.retryAt ?? 0) && now >= (venueRetryAt.get(key.split(':')[0]) ?? 0));
     if (!ready.length) return;
     // Rotate the least recently attempted first. Missing/failed symbols cannot starve other rows.
-    const byKey = new Map(getSnapshot().quotes.map(quote => [qkey(quote), quote]));
+    const readySet = new Set(ready);
+    const byKey = new Map();
+    for (const quote of getSnapshot().quotes) {
+      const k = qkey(quote);
+      if (readySet.has(k)) byKey.set(k, quote);
+    }
     const candidates = ready.filter(key => byKey.has(key) && !positioningUnavailableReason(byKey.get(key)))
       .sort((a, b) => (attempts.get(a)?.at ?? 0) - (attempts.get(b)?.at ?? 0));
     const key = candidates[0];

@@ -22,6 +22,7 @@ import { createRemoteMonitor } from '../src/service/remote-monitor.ts';
 import { closeMonitor, openMonitor, settleMonitor, stopMonitor } from '../src/service/monitor.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { createPerpetualMonitor, type PerpetualOptions } from '../src/monitor/perpetual.ts';
+import { createPerpetualFeed } from '../src/monitor/perpetual-feed.ts';
 import { openSettlementStore } from '../src/monitor/settlement-store.ts';
 import { perpetualSource } from '../src/service/fundingbook.ts';
 import { perpetualPriceIdentity, type PerpetualMarket, type PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
@@ -1228,5 +1229,77 @@ test('P2-4：boundedReply 与 vendor discoverLinearContracts(readBoundedJson) �
     fetchImpl: async () => new Response(hugeStream),
   }), err => (err as { code?: string })?.code === 'response_limit');
   assert.deepEqual(await discoverLinearContracts('gate', { fetchImpl: async () => Response.json([]) }), []);
+});
+
+test('perpetual-feed 大分片断连同步清空活跃态并将千条报价拆批到后续事件循环推送', async () => {
+  const nowMs = Date.UTC(2026, 11, 1, 12, 0, 0);
+  const contracts: PerpetualMarket[] = Array.from({ length: 600 }, (_, i) => ({
+    id: `bybit:TOK${i}USDT`,
+    exchange: 'bybit',
+    symbol: `TOK${i}USDT`,
+    base: `TOK${i}`,
+    quoteCurrency: 'USDT',
+    fundingIntervalHours: 8,
+  }));
+  const listenersByType = new Map<string, Array<(ev: { data: unknown }) => void>>();
+  class FakeShardSocket {
+    readyState = 1;
+    send() {}
+    close() { this.readyState = 3; }
+    addEventListener(type: 'open' | 'error' | 'close', listener: () => void): void;
+    addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
+    addEventListener(type: string, fn: (event: { data: unknown }) => void): void {
+      const list = listenersByType.get(type) ?? [];
+      list.push(fn);
+      listenersByType.set(type, list);
+    }
+  }
+  const emit = (type: string, ev: { data: unknown } = { data: '' }) => {
+    for (const fn of listenersByType.get(type) ?? []) fn(ev);
+  };
+  let syncBatches = 0;
+  let totalBatches = 0;
+  let inSyncClose = false;
+  let deliveredQuotes = 0;
+  const feed = createPerpetualFeed({
+    exchanges: [{ id: 'bybit', name: 'Bybit', kind: 'cex' }],
+    discover: async () => contracts,
+    subscriptions: (_ex, markets) => [{ url: 'wss://bybit.invalid/ws', subscribe: [], markets }],
+    WebSocketImpl: FakeShardSocket,
+    now: () => nowMs,
+    observationIntervalMs: 50,
+    parse: () => contracts.map(c => ({ ...c, bid: 10, ask: 10.1, mark: 10.05, fundingRate: 0.0001, sourceTime: nowMs })),
+  });
+  try {
+    const unsub = feed.subscribe(event => {
+      if (event.type !== 'quotes') return;
+      if (inSyncClose) syncBatches++;
+      if (totalBatches >= 0) {
+        totalBatches++;
+        deliveredQuotes += event.quotes.length;
+      }
+    });
+    await until(() => (listenersByType.get('open')?.length ?? 0) > 0);
+    emit('open');
+    emit('message', { data: '{}' });
+    await pause(120);
+    assert.equal(feed.isFundingLive('bybit:TOK0USDT'), true);
+    assert.equal(feed.isMarkLive('bybit:TOK599USDT'), true);
+
+    totalBatches = 0;
+    deliveredQuotes = 0;
+    inSyncClose = true;
+    emit('close');
+    inSyncClose = false;
+    // 断连瞬间分片活跃位已全部同步失效，且同步阶段最多只发出 1 批（256 条），剩余批次经 setImmediate 排空
+    assert.equal(feed.isFundingLive('bybit:TOK0USDT'), false);
+    assert.equal(feed.isMarkLive('bybit:TOK599USDT'), false);
+    assert.equal(syncBatches, 1, '大分片断连同步阶段最多推送 1 批 256 条');
+    await until(() => deliveredQuotes >= 600);
+    assert.ok(totalBatches >= 3, '剩余断连报价应在后续事件循环拆批送达全部 600 条');
+    unsub();
+  } finally {
+    feed.close();
+  }
 });
 });

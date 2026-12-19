@@ -35,7 +35,9 @@ export function openFundingBookStore(file: string) {
     cacheSize: -256,
     initSql: `
       CREATE TABLE IF NOT EXISTS funding (leg TEXT NOT NULL, time INTEGER NOT NULL, rate REAL NOT NULL, PRIMARY KEY (leg, time)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS funding_time ON funding(time);
       CREATE TABLE IF NOT EXISTS prices (base TEXT NOT NULL, time INTEGER NOT NULL, close REAL NOT NULL, PRIMARY KEY (base, time)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS prices_time ON prices(time);
       CREATE TABLE IF NOT EXISTS coverage (key TEXT PRIMARY KEY, from_ms INTEGER, to_ms INTEGER, error TEXT, retry_at INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS history_contracts (leg TEXT PRIMARY KEY, identity TEXT NOT NULL, since INTEGER NOT NULL, seen INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS price_sources (base TEXT PRIMARY KEY, leg TEXT NOT NULL);
@@ -137,6 +139,18 @@ export function openFundingBookStore(file: string) {
       return { status: 'invalid', reason: error.reason === 'unsupported' ? '含当前版本不支持的字段' : '记录结构或数值无效' };
     }
   }
+  const checkpointPassive = () => {
+    const res = managed.checkpointPassive();
+    if (res.ok && !res.skipped && res.busy === 0 && res.logFrames > 0 && res.checkpointedFrames === res.logFrames) {
+      try {
+        try { db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
+        finally { db.exec('PRAGMA busy_timeout = 2000;'); }
+      } catch { /* best effort, never interrupt callers */ }
+    }
+    return res;
+  };
+  const checkpointTimer = file !== ':memory:' ? setInterval(() => { checkpointPassive(); }, 10 * 60_000) : null;
+  checkpointTimer?.unref?.();
   return {
     settings: () => state('settings', storedSettings),
     settingsRecoveryPending: () => !!readState.get(PENDING_SETTINGS),
@@ -249,7 +263,10 @@ export function openFundingBookStore(file: string) {
         }
       });
     },
-    checkpointPassive: () => managed.checkpointPassive(),
-    close(): void { managed.close(); },
+    checkpointPassive,
+    close(): void {
+      if (checkpointTimer) clearInterval(checkpointTimer);
+      managed.close();
+    },
   };
 }

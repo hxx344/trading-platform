@@ -87,6 +87,8 @@ export interface AssetDb extends QueryDatabase {
   transaction<T>(run: () => T): T;
   /** The import's name for transaction(). */
   replace(write: () => void): void;
+  /** Non-blocking best-effort WAL checkpoint (writable modes only). */
+  checkpointPassive(): void;
   close(): void;
 }
 
@@ -100,12 +102,12 @@ export interface AssetDb extends QueryDatabase {
  */
 export type AssetDbMode = 'import' | 'read' | 'service' | 'snapshot';
 const SETUP: Record<AssetDbMode, string> = {
-  import: `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -512; PRAGMA temp_store = FILE; ${SCHEMA}`,
+  import: `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA journal_size_limit = 4194304; PRAGMA cache_size = -512; PRAGMA temp_store = FILE; ${SCHEMA}`,
   read: 'PRAGMA busy_timeout = 5000; PRAGMA cache_size = -2048; PRAGMA temp_store = FILE;',
   snapshot: 'PRAGMA busy_timeout = 1000; PRAGMA cache_size = -2048; PRAGMA temp_store = FILE;',
   // node:sqlite waits synchronously, so the service, which also runs ADL and transfers, waits at most a second for an
   // import's transaction (the import itself waits 5 s); a write that cannot get the file in time answers 503.
-  service: `PRAGMA busy_timeout = 1000; PRAGMA cache_size = -2048; PRAGMA temp_store = FILE; ${LOCK_TABLE} ${CONNECTIONS_TABLE} ${FILL_CACHE_TABLE} ${POSITION_SNAPSHOT_TABLE} ${HISTORY_TABLE} DELETE FROM sync_locks WHERE 0;`,
+  service: `PRAGMA busy_timeout = 1000; PRAGMA journal_size_limit = 4194304; PRAGMA cache_size = -2048; PRAGMA temp_store = FILE; ${LOCK_TABLE} ${CONNECTIONS_TABLE} ${FILL_CACHE_TABLE} ${POSITION_SNAPSHOT_TABLE} ${HISTORY_TABLE} DELETE FROM sync_locks WHERE 0;`,
 };
 
 export function openAssetDb(file: string, { readOnly = false, mode = readOnly ? 'read' : 'import' }: { readOnly?: boolean; mode?: AssetDbMode } = {}): AssetDb {
@@ -151,12 +153,29 @@ export function openAssetDb(file: string, { readOnly = false, mode = readOnly ? 
       throw error;
     }
   };
+  const isWritableMode = mode === 'import' || mode === 'service';
+  const origTimeoutMs = mode === 'import' ? 5000 : 1000;
+  let closed = false;
+  const checkpointPassive = (): void => {
+    if (closed || !isWritableMode) return;
+    try {
+      const row = connection.prepare('PRAGMA wal_checkpoint(PASSIVE)').get() as { busy?: number; log?: number; checkpointed?: number } | undefined;
+      if (row && Number(row.busy) === 0 && Number(row.log) > 0 && Number(row.checkpointed) === Number(row.log)) {
+        try {
+          connection.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);');
+        } finally {
+          connection.exec(`PRAGMA busy_timeout = ${origTimeoutMs};`);
+        }
+      }
+    } catch { /* best effort, never interrupt callers */ }
+  };
   return {
     prepare: sql => new Statement(prepareCached, sql),
     snapshot,
     transaction,
     replace: write => transaction(write),
-    close: () => { statements.clear(); connection.close(); },
+    checkpointPassive,
+    close: () => { if (!closed) { closed = true; statements.clear(); connection.close(); } },
   };
 }
 

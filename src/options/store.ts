@@ -36,7 +36,7 @@ export function openOptionsStore(file: string): OptionsStore {
   try {
     const mode = (db.prepare('PRAGMA journal_mode=WAL').get() as { journal_mode: string }).journal_mode;
     if (mode !== 'wal') throw new Error(`期权状态库未能进入 WAL 模式：${mode}`);
-    db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE; CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL); '
+    db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=4194304; PRAGMA cache_size=-256; PRAGMA temp_store=FILE; CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL); '
       + 'CREATE TABLE IF NOT EXISTS executions (exec_id TEXT PRIMARY KEY, exec_time INTEGER NOT NULL, json TEXT NOT NULL); '
       + 'CREATE INDEX IF NOT EXISTS executions_time ON executions(exec_time, exec_id); '
       + 'CREATE TABLE IF NOT EXISTS samples (group_id TEXT NOT NULL, time INTEGER NOT NULL, pnl TEXT NOT NULL, PRIMARY KEY (group_id, time))');
@@ -60,12 +60,29 @@ export function openOptionsStore(file: string): OptionsStore {
   const clearSamples = db.prepare('DELETE FROM samples WHERE group_id = ?');
   const writeArchived = db.prepare('INSERT INTO samples (group_id, time, pnl, archived_gap) VALUES (?, ?, ?, ?)');
   const readSamples = db.prepare('SELECT group_id, time, pnl, archived_gap FROM samples ORDER BY group_id, time');
+  let lastSavedStateJson: string | null = null;
+  let closed = false;
+  const checkpointTimer = file !== ':memory:' ? setInterval(() => {
+    if (closed) return;
+    try {
+      const row = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get() as { busy?: number; log?: number; checkpointed?: number } | undefined;
+      if (row && Number(row.busy) === 0 && Number(row.log) > 0 && Number(row.checkpointed) === Number(row.log)) {
+        try { db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
+        finally { db.exec('PRAGMA busy_timeout = 5000;'); }
+      }
+    } catch { /* best effort */ }
+  }, 10 * 60_000) : null;
+  checkpointTimer?.unref?.();
   return {
     load() {
       const row = read.get() as { version: number; json: string } | undefined;
       if (!row) return null;
       if (row.version !== OPTIONS_STATE_VERSION) throw new Error(`期权状态库版本 ${row.version} 不是本版本能读的 ${OPTIONS_STATE_VERSION}`);
-      try { return JSON.parse(row.json); } catch { throw new Error('期权状态库内容无法解析'); }
+      try {
+        const parsed = JSON.parse(row.json);
+        lastSavedStateJson = row.json;
+        return parsed;
+      } catch { throw new Error('期权状态库内容无法解析'); }
     },
     requests,
     scheduleStopPending: () => readScheduleStop.get() !== undefined,
@@ -79,10 +96,12 @@ export function openOptionsStore(file: string): OptionsStore {
       return row ? JSON.parse(row.json) as unknown : null;
     },
     save(document, writeRequest) {
-      const save = () => write.run(OPTIONS_STATE_VERSION, JSON.stringify(document), Date.now());
-      if (!writeRequest) { save(); return; }
+      const json = JSON.stringify(document);
+      if (!writeRequest && lastSavedStateJson === json) return;
+      const save = () => { write.run(OPTIONS_STATE_VERSION, json, Date.now()); };
+      if (!writeRequest) { save(); lastSavedStateJson = json; return; }
       db.exec('BEGIN IMMEDIATE');
-      try { save(); writeRequest(); db.exec('COMMIT'); }
+      try { save(); writeRequest(); db.exec('COMMIT'); lastSavedStateJson = json; }
       catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
     },
     saveExecutions(records) {
@@ -113,6 +132,11 @@ export function openOptionsStore(file: string): OptionsStore {
       }
       return result;
     },
-    close() { db.close(); },
+    close() {
+      if (closed) return;
+      closed = true;
+      if (checkpointTimer) clearInterval(checkpointTimer);
+      db.close();
+    },
   };
 }

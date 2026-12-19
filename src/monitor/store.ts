@@ -144,6 +144,19 @@ export function createMonitorStore({ file, now = Date.now }: { file: string; now
     });
   }
 
+  const checkpointPassive = () => {
+    const res = managed.checkpointPassive();
+    if (res.ok && !res.skipped && res.busy === 0 && res.logFrames > 0 && res.checkpointedFrames === res.logFrames) {
+      try {
+        try { db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
+        finally { db.exec('PRAGMA busy_timeout = 2000;'); }
+      } catch { /* best effort */ }
+    }
+    return res;
+  };
+  const checkpointTimer = file !== ':memory:' ? setInterval(() => { checkpointPassive(); }, 10 * 60_000) : null;
+  checkpointTimer?.unref?.();
+
   return {
     loadFundingFacts(series: string): { records: FundingFact[]; proofs: FundingProof[] } {
       const rows = queryRows(selectFundingFacts, decodeFundingFactRow, series);
@@ -202,8 +215,8 @@ export function createMonitorStore({ file, now = Date.now }: { file: string; now
         for (const key of removes) deleteState.run(key);
       });
     },
-    checkpointPassive: () => managed.checkpointPassive(),
-    close: (): void => managed.close(),
+    checkpointPassive,
+    close: (): void => { if (checkpointTimer) clearInterval(checkpointTimer); managed.close(); },
   };
 }
 export type MonitorStore = ReturnType<typeof createMonitorStore>;

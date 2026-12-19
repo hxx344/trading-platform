@@ -43,7 +43,7 @@ function abortable(promise, signal) {
 export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = () => null, store, clock = Date.now, reader = createPerpetualMetricsReader({ clock }), cacheLimit = 500, maxConcurrent = 3, hostSpacingMs = 350, intervalMs = 1000 } = {}) {
   cacheLimit = Math.max(1, Math.min(500, Number.isInteger(cacheLimit) ? cacheLimit : 500));
   maxConcurrent = Math.max(1, Math.min(8, Number.isInteger(maxConcurrent) ? maxConcurrent : 3));
-  const cache = new Map(), jobs = new Set(), busyHosts = new Set(), hostUntil = new Map(), hostBackoffUntil = new Map();
+  const cache = new Map(), dirtyEntries = new Set(), jobs = new Set(), busyHosts = new Set(), hostUntil = new Map(), hostBackoffUntil = new Map();
   let running = false, initialized = false, timer, collection, storageError = '';
   function savedEntry(raw) {
     const now = clock();
@@ -68,13 +68,13 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
     try {
       const { key, identity, market, value, retryAt, hostRetryAt, failures, lastAccessAt, readerState } = entry;
       store.saveContractMetrics({ key, identity, market, value, retryAt, failures, lastAccessAt, ...(hostRetryAt ? { hostRetryAt } : {}), ...(readerState ? { readerState } : {}) });
-      entry.dirty = false; entry.storageRetryAt = 0;
-      if (![...cache.values()].some(value => value.dirty)) storageError = '';
+      entry.dirty = false; entry.storageRetryAt = 0; dirtyEntries.delete(entry);
+      if (!dirtyEntries.size) storageError = '';
     } catch { entry.storageRetryAt = clock() + 5000; storageError = '合约指标仍可读取，持久缓存写入失败'; }
   }
   function persist(entry) {
     if (!store?.saveContractMetrics) return;
-    entry.dirty = true; flush(entry);
+    entry.dirty = true; dirtyEntries.add(entry); flush(entry);
   }
   function load(key) {
     try { const rows = store?.loadContractMetrics?.(key, cacheLimit); return Array.isArray(rows) ? rows.slice(0, cacheLimit).map(savedEntry).filter(Boolean) : []; } catch { storageError = '持久指标缓存读取失败，正在重新采集'; return []; }
@@ -112,10 +112,20 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
   }
   async function collectTurn() {
     if (!running) return;
-    for (const entry of cache.values()) flush(entry);
+    if (dirtyEntries.size) {
+      for (const entry of [...dirtyEntries]) flush(entry);
+    }
+    if (!cache.size || jobs.size >= maxConcurrent) return;
+    const now0 = clock();
+    const scheduled = [];
+    for (const entry of cache.values()) {
+      if (!entry.controller && now0 >= entry.retryAt) scheduled.push(entry);
+    }
+    if (!scheduled.length) return;
     // Oldest due work keeps its place when a host cannot serve every contract
     // within one refresh interval. A completed entry rejoins behind that work.
-    const scheduled = [...cache.values()].sort((a, b) => a.retryAt - b.retryAt), visited = new Set(), networkHosts = new Set();
+    scheduled.sort((a, b) => a.retryAt - b.retryAt);
+    const visited = new Set(), networkHosts = new Set();
     let reads = 0;
     while (running && reads < MAX_READS_PER_TURN) {
       const launched = [];
@@ -205,7 +215,7 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
       let registered = false;
       for (const [key, market] of requested) {
         let entry = cache.get(key), identity = perpetualMetricsIdentity(market);
-        if (entry && entry.identity !== identity) { entry.controller?.abort(); cache.delete(key); entry = null; }
+        if (entry && entry.identity !== identity) { entry.controller?.abort(); dirtyEntries.delete(entry); cache.delete(key); entry = null; }
         if (!entry) {
           prune(protectedKeys);
           if (cache.size >= cacheLimit) { legs[key] = { ...empty(market), error: '指标缓存队列繁忙，稍后重试' }; continue; }

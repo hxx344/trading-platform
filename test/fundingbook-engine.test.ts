@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1406,4 +1406,44 @@ test('P1-2：fundingbook Hyperliquid 白名单包含 USDT，兼容 discoverMarke
   assert.ok(hlLeg, 'Hyperliquid BTC(USDT 计价) 应被 fundingbook 正常发现');
   assert.notEqual(hlLeg.note, '行情里没有这个合约', `Hyperliquid BTC 不应提示「行情里没有这个合约」，实际：${hlLeg.note}`);
   assert.ok(hlLeg.currentApr !== null);
+});
+
+test('fundingbook SQLite 清理走时间索引且空闲 checkpointPassive 回收 WAL', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-fb-idx-'));
+  const file = join(dir, 'fundingbook.sqlite');
+  try {
+    const store = openFundingBookStore(file);
+    try {
+      const now = Date.UTC(2026, 11, 1, 12, 0);
+      store.addFunding(
+        'binance:BTCUSDT',
+        Array.from({ length: 120 }, (_, i) => ({ time: now - (200 - i) * HOUR, rate: 0.0001 })),
+        'funding:binance:BTCUSDT',
+        { from: now - 200 * HOUR, to: now - 80 * HOUR, error: null, retryAt: 0 },
+      );
+      store.addPrices(
+        'BTC',
+        Array.from({ length: 120 }, (_, i) => ({ time: now - (200 - i) * HOUR, close: 90_000 + i })),
+        'price:BTC:binance:BTCUSDT',
+        { from: now - 200 * HOUR, to: now - 80 * HOUR, error: null, retryAt: 0 },
+      );
+      store.prune(now - 100 * HOUR);
+      store.checkpointPassive();
+      const walSize = (() => { try { return statSync(`${file}-wal`).size; } catch { return 0; } })();
+      assert.equal(walSize, 0, '无并发读锁时 checkpointPassive 应截断空闲 WAL 文件');
+    } finally {
+      store.close();
+    }
+    const inspect = new DatabaseSync(file, { readOnly: true });
+    try {
+      const planFunding = (inspect.prepare('EXPLAIN QUERY PLAN DELETE FROM funding WHERE time < ?').all(0) as { detail: string }[]).map(r => r.detail).join(' | ');
+      const planPrices = (inspect.prepare('EXPLAIN QUERY PLAN DELETE FROM prices WHERE time < ?').all(0) as { detail: string }[]).map(r => r.detail).join(' | ');
+      assert.match(planFunding, /USING (COVERING )?INDEX funding_time/);
+      assert.match(planPrices, /USING (COVERING )?INDEX prices_time/);
+    } finally {
+      inspect.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

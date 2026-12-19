@@ -720,3 +720,50 @@ test('接口：GET /api/asset/positions 与 /api/asset/fills 的参数校验、4
   assert.equal((await get(none, '/api/asset/fills')).status, 404);
   for (const text of texts) for (const secret of [KEY, SECRET]) assert.equal(text.includes(secret), false);
 });
+
+test('持仓无变更 5 秒轮询跳过无谓写盘，账本读缓存免疫瞬态持仓变更并在账本改写时立即失效', async t => {
+  let qty = '1';
+  const w = world(t, {
+    sources: okxSources,
+    positions: { cycle: null, read: async (_c, scope) => scope === 'SWAP' ? [position('CL-USDT-SWAP', 'long', qty, '张')] : [] },
+  });
+  await w.store.connect(okx);
+  // 首轮持仓采样落盘并预热 dailyChanges 读缓存
+  await w.store.positions({ wait: true });
+  const probe = openAssetDb(w.file, { mode: 'snapshot' });
+  try {
+    const dv = () => Number(probe.prepare('PRAGMA data_version').get<{ data_version: number }>()?.data_version ?? -1);
+    const firstDaily = await w.store.dailyChanges();
+    const dvAfterFirst = dv();
+
+    // 连续 3 次超过 5s TTL 的相同持仓重采：不递增 SQLite data_version，且 dailyChanges 100% 命中同一不可变缓存对象
+    for (let i = 0; i < 3; i++) {
+      w.clock.at += 5_500;
+      await w.store.positions({ wait: true });
+      assert.equal(dv(), dvAfterFirst, `第 ${i + 1} 次无变更持仓轮询不得触发 SQLite 写盘`);
+      assert.equal(await w.store.dailyChanges(), firstDaily, '无变更轮询期间 dailyChanges 须命中读缓存');
+    }
+
+    // 持仓数量实际变化会写入 asset_position_snapshots（递增 data_version），但账本四表未变，dailyChanges 仍命中读缓存
+    qty = '2';
+    w.clock.at += 5_500;
+    await w.store.positions({ wait: true });
+    assert.notEqual(dv(), dvAfterFirst, '持仓发生真实变更必须落盘');
+    assert.equal(await w.store.dailyChanges(), firstDaily, '仅持仓快照表变更不得冲毁账本读缓存');
+
+    // 外部直接改写账本表（同字节长度改动）：必须立即失效读缓存并反映新值
+    const ext = openAssetDb(w.file, { mode: 'service' });
+    try {
+      const row = ext.prepare('SELECT id, data FROM assets ORDER BY id LIMIT 1').get<{ id: string; data: string }>()!;
+      const parsed = JSON.parse(row.data) as { value: number };
+      parsed.value = (parsed.value || 100) + 1;
+      ext.prepare('UPDATE assets SET data = ? WHERE id = ?').bind(JSON.stringify(parsed), row.id).run();
+    } finally {
+      ext.close();
+    }
+    const afterLedgerEdit = await w.store.dailyChanges();
+    assert.notEqual(afterLedgerEdit, firstDaily, '账本表发生外部改写必须立即失效读缓存');
+  } finally {
+    probe.close();
+  }
+});

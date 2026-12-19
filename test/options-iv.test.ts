@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ContractError } from '../src/contracts.ts';
 import { createExecutor } from '../src/executor.ts';
@@ -513,6 +514,30 @@ test('HTTP 与隔离边界：无 Bybit 期权或 Bybit 503 时 /api/options/iv �
     ivService.close();
     executor.close();
     store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('options-iv SQLite 清理走 iv_snapshots_at 索引且兼容老库幂等升级', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-iv-idx-'));
+  const file = join(dir, OPTIONS_IV_DATABASE);
+  try {
+    const store = openIvStore(file);
+    try {
+      const now = Date.UTC(2026, 11, 1, 12, 0);
+      store.recordSnapshot({ currency: 'BTC', at: now - 100 * DAY_MS, dvol: 50, rv: 48, frontIv: 49, farIv: 53, slope: 4, regime: 'neutral' }, now - 100 * DAY_MS);
+      store.recordSnapshot({ currency: 'BTC', at: now, dvol: 55, rv: 50, frontIv: 52, farIv: 57, slope: 5, regime: 'neutral' }, now);
+    } finally {
+      store.close();
+    }
+    const inspect = new DatabaseSync(file, { readOnly: true });
+    try {
+      const plan = (inspect.prepare('EXPLAIN QUERY PLAN DELETE FROM iv_snapshots WHERE at < ?').all(0) as { detail: string }[]).map(r => r.detail).join(' | ');
+      assert.match(plan, /USING INDEX iv_snapshots_at/);
+    } finally {
+      inspect.close();
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

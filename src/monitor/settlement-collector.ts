@@ -524,7 +524,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
   async function collect() {
     if (!running || clock() < ioRetry) return;
     void hydrate();
-    if (restoring || listings.size) return;
+    if (restoring || listings.size || jobs.size >= 3) return;
     const now = clock(), hosts = new Map<string, Work>();
     const priority = (e: Entry) => Math.max(priorities.get(e.key) ?? 0, e.requestedUntil > now ? 2 : 0);
     for (const e of entries.values()) {

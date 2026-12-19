@@ -113,8 +113,21 @@ export function createPerpetualAlertService({ store, getQuote, isVenueLive, noti
     if (!running || !store) return Promise.resolve();
     const adoption = adopt();
     if (adoption) return adoption;
-    const now = clock(), retained = state.history.filter(item => item.time > now - day && item.time <= now).slice(0, 100);
-    if (retained.length !== state.history.length) { state.history = retained; needsPersist = true; }
+    const now = clock();
+    if (state.history.length > 0) {
+      let needsTrim = state.history.length > 100;
+      if (!needsTrim) {
+        const minTime = now - day;
+        for (let i = 0; i < state.history.length; i++) {
+          const t = state.history[i].time;
+          if (t <= minTime || t > now) { needsTrim = true; break; }
+        }
+      }
+      if (needsTrim) {
+        state.history = state.history.filter(item => item.time > now - day && item.time <= now).slice(0, 100);
+        needsPersist = true;
+      }
+    }
     // Observe every rule before doing any I/O. Slow notification delivery cannot freeze another pair.
     for (const rule of state.config.rules) {
       if (!rule.enabled) { progress.set(rule.id, emptyProgress(false)); trackers.delete(rule.id); candidates.delete(rule.id); continue; }

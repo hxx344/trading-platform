@@ -334,8 +334,14 @@ export function createPerpetualFeed({
         if (!owner.bid && !owner.ask) sides.delete(key);
         lost.add(key);
       }
-      for (const key of lost) dirty.delete(key);
-      publishQuotes(lost, publish);
+      if (lost.size > BATCH_SIZE && observationIntervalMs > 0) {
+        // 大分片断连时状态位已同步清空，推送拆批到后续事件循环，避免单次同步发出千条报价阻塞主循环。
+        for (const key of lost) dirty.add(key);
+        drainDirty(false);
+      } else {
+        for (const key of lost) dirty.delete(key);
+        publishQuotes(lost, publish);
+      }
     };
     const fail = (message: string) => {
       if (connection.closed) return;

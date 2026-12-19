@@ -284,12 +284,14 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
     marketMetrics, fundingHistory, clock,
   });
-  // M-5d2: the workbench's service; its snapshot is this collector's (status, staleAfterMs, venue statuses and quotes). The
-  // workbench defers the fundamentals and ratio reads while its event loop p99 passes 80 ms or its CPU 160 %; this collector
-  // measures neither, so they never defer.
+  // Defer fundamentals and ratio reads while the collector's fresh feedHealth reports eventLoopP99Ms > 80 or cpuPercent > 160.
   const qualityFetch = qualityOptions?.fetchImpl ?? fetchImpl;
   const quality = createPerpetualQualityService({
-    getSnapshot: () => snapshot(), store: cache, clock, shouldDeferAuxiliary: () => false,
+    getSnapshot: () => snapshot(), store: cache, clock,
+    shouldDeferAuxiliary: () => Boolean(
+      feedHealth && clock() - feedHealth.sampledAt <= 15_000
+      && (feedHealth.eventLoopP99Ms > 80 || feedHealth.cpuPercent > 160),
+    ),
     fundamentals: remote?.fundamentals ?? qualityOptions?.fundamentals ?? createFundamentalsClient({
       clock, ...(qualityOptions?.coinIds ? { coinIds: qualityOptions.coinIds } : {}), ...(qualityOptions?.apiKey ? { apiKey: qualityOptions.apiKey } : {}), ...(qualityFetch ? { fetchImpl: qualityFetch } : {}),
     }),

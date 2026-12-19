@@ -73,7 +73,7 @@ export function openOptionsAiStore(file: string, { defaultQty = DEFAULT_AI_SETTI
   let openError: string | null = null;
   try {
     db = new DatabaseSync(file);
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=4194304; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
       CREATE TABLE IF NOT EXISTS ai_config (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS ai_proposals (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, status TEXT NOT NULL, action TEXT NOT NULL, fingerprint TEXT NOT NULL, json TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS ai_proposals_created ON ai_proposals(created_at DESC, id DESC);
@@ -123,6 +123,19 @@ export function openOptionsAiStore(file: string, { defaultQty = DEFAULT_AI_SETTI
     const parsed = safeParse<Partial<AiSettings>>(row.json, {});
     return { revision: Number(row.revision) || 0, settings: { ...initialSettings(fallbackQty), ...parsed } };
   };
+
+  let closed = false;
+  const checkpointTimer = db && file !== ':memory:' ? setInterval(() => {
+    if (closed || !db) return;
+    try {
+      const row = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get() as { busy?: number; log?: number; checkpointed?: number } | undefined;
+      if (row && Number(row.busy) === 0 && Number(row.log) > 0 && Number(row.checkpointed) === Number(row.log)) {
+        try { db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
+        finally { db.exec('PRAGMA busy_timeout = 5000;'); }
+      }
+    } catch { /* best effort */ }
+  }, 10 * 60_000) : null;
+  checkpointTimer?.unref?.();
 
   return {
     get available() { return db !== null; },
@@ -263,6 +276,9 @@ export function openOptionsAiStore(file: string, { defaultQty = DEFAULT_AI_SETTI
       writeMetaStmt.run('notify', JSON.stringify(state));
     },
     close() {
+      if (closed) return;
+      closed = true;
+      if (checkpointTimer) clearInterval(checkpointTimer);
       try { db?.close(); } catch { /* best effort */ }
       db = null;
     },

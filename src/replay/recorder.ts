@@ -15,8 +15,9 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { lstat, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { join, sep } from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { gzip as gzipCallback, gzipSync } from 'node:zlib';
 import { decodeRecordingBuffer, extractWatermarks, legMapKey, streamTypeOf } from './format.ts';
 import {
   REPLAY_FORMAT_VERSION,
@@ -61,8 +62,16 @@ export type ReplayRecordInput = DistributiveOmit<ReplayEvent, 'seq'> & { seq?: n
 
 export interface BoundedRecorder {
   record(event: ReplayRecordInput): boolean;
+  /** Non-blocking async flush with bounded single-slot coalescing backpressure. */
   flush(): boolean;
+  /** Schedules async flush (if dirty) and awaits completion of all queued writes. */
+  flushAsync(): Promise<boolean>;
+  /** Awaits any in-flight async flush without starting a new write. */
+  drain(): Promise<boolean>;
+  /** Synchronous shutdown seal (zero sync work if already flushed & drained). */
   close(): boolean;
+  /** Non-blocking shutdown seal: drains in-flight flush and seals remaining dirty lines asynchronously. */
+  closeAsync(): Promise<boolean>;
   stats(): RecorderStats;
 }
 
@@ -80,7 +89,7 @@ function assertSafeDir(dir: string): string {
   if (!lst.isDirectory() || lst.isSymbolicLink()) {
     throw new Error('录制目录不能是符号链接或非目录文件');
   }
-  return realpathSync(dir);
+  return realpathSync.native(dir);
 }
 
 function resolveContainedTarget(realDir: string, fileName: string): string {
@@ -93,7 +102,7 @@ function resolveContainedTarget(realDir: string, fileName: string): string {
     if (existing.isSymbolicLink() || !existing.isFile()) {
       throw new Error('目标录制文件为符号链接或非普通文件');
     }
-    const realTarget = realpathSync(full);
+    const realTarget = realpathSync.native(full);
     if (!realTarget.startsWith(realDir + sep) && realTarget !== full) {
       throw new Error('目标录制文件越出录制目录');
     }
@@ -124,6 +133,79 @@ function atomicWriteFile(realDir: string, targetPath: string, data: Buffer): voi
   }
 }
 
+async function assertSafeDirAsync(dir: string): Promise<string> {
+  const preStat = await lstat(dir).catch((err: NodeJS.ErrnoException) => (err.code === 'ENOENT' ? null : Promise.reject(err)));
+  if (!preStat || preStat.isSymbolicLink() || !preStat.isDirectory()) {
+    throw new Error('录制目录不能是符号链接或非目录文件');
+  }
+  return realpath(dir);
+}
+
+async function resolveContainedTargetAsync(realDir: string, fileName: string): Promise<string> {
+  if (!RECORDING_FILENAME_RE.test(fileName) || fileName.includes('..') || fileName.includes('/') || fileName.includes('\\')) {
+    throw new Error(`录制文件名不合法：${fileName.slice(0, 60)}`);
+  }
+  const full = join(realDir, fileName);
+  const existing = await lstat(full).catch((err: NodeJS.ErrnoException) => (err.code === 'ENOENT' ? null : Promise.reject(err)));
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error('目标录制文件为符号链接或非普通文件');
+    }
+    const realTarget = await realpath(full);
+    if (!realTarget.startsWith(realDir + sep) && realTarget !== full) {
+      throw new Error('目标录制文件越出录制目录');
+    }
+  }
+  return full;
+}
+
+async function directoryUsageBytesAsync(realDir: string, excludeFileName: string): Promise<number> {
+  let total = 0;
+  const entries = await readdir(realDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name === excludeFileName || entry.name.startsWith('.')) continue;
+    if (entry.isSymbolicLink() || !entry.isFile()) continue;
+    try {
+      const st = await lstat(join(realDir, entry.name));
+      total += st.size;
+    } catch { /* best effort */ }
+  }
+  return total;
+}
+
+function gzipBufferAsync(plain: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    gzipCallback(plain, { level: 6 }, (err, out) => {
+      if (err) reject(err);
+      else resolve(out);
+    });
+  });
+}
+
+async function atomicWriteFileAsync(
+  realDir: string,
+  targetPath: string,
+  data: Buffer,
+  isStale: () => boolean,
+): Promise<boolean> {
+  const tempPath = join(realDir, `.rec.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    await writeFile(tempPath, data, { mode: 0o600, flag: 'wx' });
+    if (isStale()) {
+      await rm(tempPath, { force: true }).catch(() => {});
+      return false;
+    }
+    await rename(tempPath, targetPath);
+    return true;
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+const JOIN_CHUNK_LINES = 4_000;
+const yieldTick = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
 export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedRecorder {
   const maxFileBytes = Math.max(1024, options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES);
   const maxTotalBytes = Math.max(maxFileBytes, options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES);
@@ -141,7 +223,11 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
   let fileBytes = 0;
   let plainBytes = 0;
   let dirty = false;
+  let closing = false;
   let closed = false;
+  let committedLineCount = 0;
+  let inFlightFlush: Promise<boolean> | null = null;
+  let pendingReschedule = false;
 
   const lines: string[] = [];
   const watermarks = new Map<string, ReplayLegWatermark>();
@@ -175,6 +261,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
         resumedLegs.add(k);
       }
       fileBytes = existingStat.size;
+      committedLineCount = lines.length;
     } else {
       const headerLine = JSON.stringify(metaHeader);
       lines.push(headerLine);
@@ -186,7 +273,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
   }
 
   const record = (input: ReplayRecordInput): boolean => {
-    if (closed || degradedReason !== null) {
+    if (closed || closing || degradedReason !== null) {
       droppedEvents++;
       return false;
     }
@@ -303,7 +390,96 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
     }
   };
 
-  const flush = (): boolean => {
+  const buildPlainChunked = async (endIdx: number): Promise<Buffer> => {
+    if (endIdx <= JOIN_CHUNK_LINES) {
+      return Buffer.from(`${lines.slice(0, endIdx).join('\n')}\n`, 'utf8');
+    }
+    const chunks: Buffer[] = [];
+    for (let i = 0; i < endIdx; i += JOIN_CHUNK_LINES) {
+      if (i > 0) await yieldTick();
+      const end = Math.min(endIdx, i + JOIN_CHUNK_LINES);
+      chunks.push(Buffer.from(`${lines.slice(i, end).join('\n')}\n`, 'utf8'));
+    }
+    return Buffer.concat(chunks);
+  };
+
+  const runAsyncFlushOnce = async (): Promise<boolean> => {
+    if (degradedReason !== null || !realDir || !targetPath) return false;
+    if (!dirty) return true;
+    const targetCount = lines.length;
+    try {
+      await yieldTick();
+      if (closed && targetCount <= committedLineCount) return degradedReason === null;
+      const verifiedDir = await assertSafeDirAsync(options.dir);
+      if (verifiedDir !== realDir) {
+        throw new Error('录制目录路径发生变更');
+      }
+      await resolveContainedTargetAsync(realDir, options.fileName);
+
+      const plain = await buildPlainChunked(targetCount);
+      if (closed && targetCount <= committedLineCount) return degradedReason === null;
+      const out = gzip ? await gzipBufferAsync(plain) : plain;
+      if (closed && targetCount <= committedLineCount) return degradedReason === null;
+      if (out.byteLength > maxFileBytes) {
+        droppedQuota++;
+        degrade(`单文件大小 ${out.byteLength} 超过配额上限 ${maxFileBytes}`);
+        return false;
+      }
+      const otherBytes = await directoryUsageBytesAsync(realDir, options.fileName);
+      if (otherBytes + out.byteLength > maxTotalBytes) {
+        droppedQuota++;
+        degrade(`录制目录总大小超过配额上限 ${maxTotalBytes}`);
+        return false;
+      }
+      const written = await atomicWriteFileAsync(
+        realDir,
+        targetPath,
+        out,
+        () => closed && targetCount <= committedLineCount,
+      );
+      if (written && targetCount >= committedLineCount) {
+        committedLineCount = targetCount;
+        fileBytes = out.byteLength;
+        if (lines.length === targetCount) {
+          dirty = false;
+        }
+      }
+      return true;
+    } catch (error) {
+      if (closed && targetCount <= committedLineCount) return degradedReason === null;
+      degrade(error instanceof Error ? error.message : String(error));
+      return false;
+    }
+  };
+
+  const scheduleAsyncFlush = (): boolean => {
+    if (degradedReason !== null || !realDir || !targetPath) return false;
+    if (!dirty) return true;
+    if (inFlightFlush) {
+      // 有界背压：同一时刻最多 1 个在途异步压缩落盘任务 + 1 次合并重试标记，绝不堆积并发内存缓冲区。
+      pendingReschedule = true;
+      return true;
+    }
+    let runner: Promise<boolean> | null = null;
+    runner = (async (): Promise<boolean> => {
+      let ok = true;
+      try {
+        do {
+          pendingReschedule = false;
+          ok = await runAsyncFlushOnce();
+        } while (ok && pendingReschedule && dirty && !closed && degradedReason === null);
+        return ok;
+      } finally {
+        if (inFlightFlush === runner) {
+          inFlightFlush = null;
+        }
+      }
+    })();
+    inFlightFlush = runner;
+    return true;
+  };
+
+  const flushSync = (): boolean => {
     if (degradedReason !== null || !realDir || !targetPath) return false;
     if (!dirty) return true;
     try {
@@ -314,6 +490,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
       }
       resolveContainedTarget(realDir, options.fileName);
 
+      const targetCount = lines.length;
       const plain = Buffer.from(`${lines.join('\n')}\n`, 'utf8');
       const out = gzip ? gzipSync(plain, { level: 6 }) : plain;
       if (out.byteLength > maxFileBytes) {
@@ -328,6 +505,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
         return false;
       }
       atomicWriteFile(realDir, targetPath, out);
+      committedLineCount = targetCount;
       fileBytes = out.byteLength;
       dirty = false;
       return true;
@@ -337,17 +515,49 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
     }
   };
 
+  const flush = (): boolean => scheduleAsyncFlush();
+
+  const drain = async (): Promise<boolean> => {
+    while (inFlightFlush) {
+      await inFlightFlush;
+    }
+    return degradedReason === null;
+  };
+
+  const flushAsync = async (): Promise<boolean> => {
+    const scheduled = scheduleAsyncFlush();
+    if (!scheduled) return false;
+    return drain();
+  };
+
   const close = (): boolean => {
-    if (closed) return true;
-    const ok = flush();
+    if (closed) return degradedReason === null;
+    closing = true;
     closed = true;
-    return ok;
+    pendingReschedule = false;
+    if (!dirty) return degradedReason === null;
+    return flushSync();
+  };
+
+  const closeAsync = async (): Promise<boolean> => {
+    if (closed) return drain();
+    closing = true;
+    await drain();
+    let ok = degradedReason === null;
+    if (dirty && ok) {
+      ok = await flushAsync();
+    }
+    closed = true;
+    return ok && degradedReason === null;
   };
 
   return {
     record,
     flush,
+    flushAsync,
+    drain,
     close,
+    closeAsync,
     stats: () => ({
       writtenEvents,
       droppedEvents,

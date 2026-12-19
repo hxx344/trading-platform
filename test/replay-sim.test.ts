@@ -1447,3 +1447,60 @@ test('P1-29/P1-30 带外部 seq 多次重启续录不丢帧，且按 (venue,symb
     removeTempDir(dir);
   }
 });
+
+test('有界录制器异步 gzip 背压合并、非阻塞落盘与停服 closeAsync 安全排空', async () => {
+  const dir = makeTempDir('tp-replay-async-gzip-');
+  try {
+    const recDir = join(dir, 'recordings');
+    const baseTs = 1_766_000_000_000;
+    const rec = createBoundedRecorder({
+      dir: recDir,
+      fileName: 'async-session.jsonl.gz',
+      meta: { datasetId: 'async', title: 'Async Gzip', createdAt: baseTs, instruments: sampleMeta().instruments },
+      maxFileBytes: 16 * 1024 * 1024,
+      maxTotalBytes: 32 * 1024 * 1024,
+    });
+    for (let i = 0; i < 6_000; i++) {
+      assert.equal(rec.record({
+        type: 'quote',
+        venue: 'binance',
+        symbol: 'BZUSDT',
+        sourceTs: baseTs + i,
+        recvTs: baseTs + i + 1,
+        bid: (74 + (i % 50) * 0.01).toFixed(2),
+        ask: (74.02 + (i % 50) * 0.01).toFixed(2),
+      }), true);
+    }
+    // 连续触发 flush 应合并到单槽背压队列且立即返回，期间追加的事件也会被合并落盘
+    assert.equal(rec.flush(), true);
+    assert.equal(rec.flush(), true);
+    assert.equal(rec.record({
+      type: 'quote',
+      venue: 'binance',
+      symbol: 'BZUSDT',
+      sourceTs: baseTs + 6_000,
+      recvTs: baseTs + 6_001,
+      bid: '75.00',
+      ask: '75.02',
+    }), true);
+    assert.equal(rec.flush(), true);
+    assert.equal(await rec.closeAsync(), true);
+    // 关闭后拒绝新写入
+    assert.equal(rec.record({
+      type: 'quote',
+      venue: 'binance',
+      symbol: 'BZUSDT',
+      sourceTs: baseTs + 6_001,
+      recvTs: baseTs + 6_002,
+      bid: '75.10',
+      ask: '75.12',
+    }), false);
+    const parsed = parseRecordingBuffer(readFileSync(join(recDir, 'async-session.jsonl.gz')));
+    assert.equal(parsed.malformedLines, 0);
+    assert.equal(parsed.events.length, 6_001, '背压合并与 closeAsync 停服排空不得丢弃任何已录制事件');
+    const lastEv = parsed.events[parsed.events.length - 1]!;
+    assert.equal(lastEv.type === 'quote' ? lastEv.bid : null, '75');
+  } finally {
+    removeTempDir(dir);
+  }
+});

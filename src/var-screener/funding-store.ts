@@ -655,9 +655,28 @@ export function openVarFundingStore({
     if (!closed && persisted) schedulePrewarm();
   }
 
+  function runPassiveCheckpoint(conn: DatabaseSync): void {
+    try {
+      const row = conn.prepare('PRAGMA wal_checkpoint(PASSIVE)').get() as { busy?: number; log?: number; checkpointed?: number } | undefined;
+      if (row && Number(row.busy) === 0 && Number(row.log) > 0 && Number(row.checkpointed) === Number(row.log)) {
+        try { conn.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
+        finally { conn.exec('PRAGMA busy_timeout = 2000;'); }
+      }
+    } catch { /* best effort */ }
+  }
+
+  let checkpointTimer: ReturnType<typeof setInterval> | undefined;
+  const stopCheckpointTimer = () => {
+    if (checkpointTimer !== undefined) {
+      clearInterval(checkpointTimer);
+      checkpointTimer = undefined;
+    }
+  };
+
   async function pruneInBatches(checkpoint: boolean): Promise<void> {
     pruning = true;
     const limit = Math.min(chunkRows, PRUNE_CHUNK_ROWS);
+    let deletedAny = false;
     try {
       // 先让等待统计的请求拿到完整索引。积压数据的删除不占用预热的 IPC 时间预算。
       if (hydrating) await hydration;
@@ -665,11 +684,15 @@ export function openVarFundingStore({
         await delay(0, undefined, { signal: maintenanceAbort.signal });
         if (closed || !db || !pruneStmt) return;
         // 每批按最新截止时间取最早的过期桶，允许同一桶跨批次，无 OFFSET 跳行。
-        if (Number(pruneStmt.run(pruneBefore, limit).changes) < limit) break;
-        checkpoint = false;
+        const changes = Number(pruneStmt.run(pruneBefore, limit).changes);
+        if (changes > 0) deletedAny = true;
+        if (changes < limit) break;
       }
-      // 启动或多批积压清理后的主动检查点顺延至下一次常规小时清理。
-      if (checkpoint) db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+      // 多批过期清理结束后通过非阻塞 PASSIVE（及无并发占锁时的 0ms TRUNCATE）回写 WAL，避免数 MB WAL 滞留磁盘。
+      if ((checkpoint || deletedAny) && !closed && db) {
+        await delay(0, undefined, { signal: maintenanceAbort.signal });
+        if (!closed && db) runPassiveCheckpoint(db);
+      }
     } catch (error) {
       if (!maintenanceAbort.signal.aborted) {
         log(`Var 历史资金费过期清理失败：${error instanceof Error ? error.message : String(error)}`);
@@ -686,6 +709,11 @@ export function openVarFundingStore({
     try {
       opened = new DatabaseSync(dbPath);
       opened.exec(SCHEMA_SQL);
+      stopCheckpointTimer();
+      checkpointTimer = setInterval(() => {
+        if (!closed && db && !hydrating && !pruning) runPassiveCheckpoint(db);
+      }, 10 * 60_000);
+      checkpointTimer.unref?.();
       const maxRow = opened.prepare('SELECT MAX(bucket_at) AS max_bucket FROM pair_funding_samples').get() as { max_bucket: number | null } | undefined;
       const existingMax = optFinite(maxRow?.max_bucket);
       if (existingMax !== null) {
@@ -1006,6 +1034,7 @@ export function openVarFundingStore({
 
     close(): void {
       closed = true;
+      stopCheckpointTimer();
       stopMaintenance();
       if (db) {
         try { db.close(); } catch { /* ignore */ }

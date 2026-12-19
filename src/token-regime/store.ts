@@ -408,6 +408,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         PRIMARY KEY (token_id, exchange, interval, bucket_ts)
       );
       CREATE INDEX IF NOT EXISTS idx_perp_bar_query ON perp_bar_samples (token_id, interval, bucket_ts);
+      CREATE INDEX IF NOT EXISTS idx_perp_bar_prune ON perp_bar_samples (interval, bucket_ts);
 
       CREATE TABLE IF NOT EXISTS onchain_scan_cursors (
         chain_id INTEGER NOT NULL,
@@ -444,6 +445,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         WHERE flow_type != 'peer_transfer';
       CREATE INDEX IF NOT EXISTS idx_onchain_transfer_owner ON onchain_transfers (token_id);
       CREATE INDEX IF NOT EXISTS idx_onchain_transfer_range ON onchain_transfers (chain_id, token_address, block_number);
+      CREATE INDEX IF NOT EXISTS idx_onchain_transfer_ts ON onchain_transfers (timestamp);
 
       CREATE TABLE IF NOT EXISTS onchain_holder_snapshots (
         token_id TEXT NOT NULL,
@@ -456,6 +458,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         holders_json TEXT NOT NULL,
         PRIMARY KEY (token_id, chain_id, captured_at)
       );
+      CREATE INDEX IF NOT EXISTS idx_onchain_holder_captured ON onchain_holder_snapshots (captured_at);
 
       CREATE TABLE IF NOT EXISTS dex_samples (
         token_id TEXT NOT NULL,
@@ -477,6 +480,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         pools_json TEXT NOT NULL,
         PRIMARY KEY (token_id, bucket_at)
       );
+      CREATE INDEX IF NOT EXISTS idx_dex_samples_bucket ON dex_samples (bucket_at);
 
       CREATE TABLE IF NOT EXISTS valuation_samples (
         token_id TEXT NOT NULL,
@@ -488,6 +492,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         source TEXT NOT NULL,
         PRIMARY KEY (token_id, bucket_at)
       );
+      CREATE INDEX IF NOT EXISTS idx_valuation_samples_bucket ON valuation_samples (bucket_at);
 
       CREATE TABLE IF NOT EXISTS regime_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1863,7 +1868,13 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         db.prepare('DELETE FROM onchain_holder_snapshots WHERE captured_at < ?').run(now - RETENTION_TRANSFERS_MS);
         db.prepare('DELETE FROM dex_samples WHERE bucket_at < ?').run(now - RETENTION_DEX_MS);
         db.prepare('DELETE FROM valuation_samples WHERE bucket_at < ?').run(now - RETENTION_VALUATION_MS);
-        managed.checkpointPassive();
+        const res = managed.checkpointPassive();
+        if (dbPath !== ':memory:' && res.ok && !res.skipped && res.busy === 0 && res.logFrames > 0 && res.checkpointedFrames === res.logFrames) {
+          try {
+            try { db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
+            finally { db.exec('PRAGMA busy_timeout = 2000;'); }
+          } catch { /* best effort */ }
+        }
       } catch (error) {
         log?.(`token-regime: 过期清理或 WAL checkpoint 失败：${sanitizeTokenRegimeError(error)}`);
       }

@@ -8,6 +8,7 @@
 // before its answer is read, so the answer shows it. Since A-5 it also holds the positions and fills services (positions-service.ts,
 // fills-service.ts): they read the saved connections of the open file on every use and live as long as the store.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { lstatSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { anySignal } from '../any-signal.mjs';
@@ -267,13 +268,59 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
   const gateDeposits = createGateDepositSource(() => savedConnection('gate'), vault.unseal, fetcher, now);
   const bitgetDeposits = createBitgetDepositSource(() => savedConnection('bitget'), vault.unseal, fetcher, now);
   const binanceDeposits = createBinanceDepositSource(() => savedConnection('binance'), vault.unseal, fetcher, now);
-  const dropReader = () => { const open = reader; reader = null; open?.close(); readCache.clear(); };
-  /** 读视图缓存：键包含文件身份(dev:ino)、SQLite data_version、本进程写序号与日期/Var 会话指纹，确保跨进程 import 或本进程写入后立即可见。 */
+  let checkpointTimer: ReturnType<typeof setInterval> | null = null;
+  const stopCheckpointTimer = () => {
+    if (checkpointTimer !== null) {
+      clearInterval(checkpointTimer);
+      checkpointTimer = null;
+    }
+  };
+  const dropReader = () => {
+    const open = reader;
+    reader = null;
+    open?.close();
+    readCache.clear();
+    lastLedgerDataVersion = -1;
+    lastLedgerHash = '';
+  };
+  /** 读视图缓存：键包含文件身份(dev:ino)、账本四表内容修订、本进程写序号与日期/Var 会话指纹；瞬态持仓/成交缓存写盘不会误清账本读缓存。 */
   const readCache = new Map<string, { key: string; value: unknown }>();
   let localWriteSeq = 0;
+  let lastLedgerDataVersion = -1;
+  let lastLedgerHash = '';
+  let ledgerRev = 0;
   const dataVersionOf = (database: SnapshotDb): number => {
     const row = database.prepare('PRAGMA data_version').get<{ data_version: number }>();
     return Number(row?.data_version ?? -1);
+  };
+  const computeLedgerHash = (database: SnapshotDb): string => {
+    const h = createHash('sha256');
+    for (const row of database.prepare('SELECT id, data FROM assets ORDER BY id').rows<{ id: string; data: string }>()) {
+      h.update('A\0'); h.update(row.id); h.update('\0'); h.update(row.data); h.update('\n');
+    }
+    for (const row of database.prepare('SELECT key, value FROM settings ORDER BY key').rows<{ key: string; value: string }>()) {
+      h.update('S\0'); h.update(row.key); h.update('\0'); h.update(row.value); h.update('\n');
+    }
+    for (const row of database.prepare('SELECT date, data FROM snapshots ORDER BY date').rows<{ date: string; data: string }>()) {
+      h.update('N\0'); h.update(row.date); h.update('\0'); h.update(row.data); h.update('\n');
+    }
+    try {
+      for (const row of database.prepare('SELECT exchange, encrypted, updated_at FROM connections ORDER BY exchange').rows<{ exchange: string; encrypted: string; updated_at: string }>()) {
+        h.update('C\0'); h.update(row.exchange); h.update('\0'); h.update(row.encrypted); h.update('\0'); h.update(row.updated_at); h.update('\n');
+      }
+    } catch { /* pre-A-3 read-only file without connections table */ }
+    return h.digest('base64');
+  };
+  const ledgerRevisionOf = (database: SnapshotDb): number => {
+    const dv = dataVersionOf(database);
+    if (dv === lastLedgerDataVersion) return ledgerRev;
+    const hash = computeLedgerHash(database);
+    if (hash !== lastLedgerHash) {
+      lastLedgerHash = hash;
+      ledgerRev++;
+    }
+    lastLedgerDataVersion = dv;
+    return ledgerRev;
   };
   const sharedVarKeyOf = (view: ReturnType<typeof sharedVarView>): string =>
     view ? `${view.configured ? 1 : 0}:${view.status}:${view.revision}` : '';
@@ -283,7 +330,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     read: (database: SnapshotDb, info: LedgerIdentity) => Promise<T>,
   ): Promise<T | null> {
     return await snapshot(async (database, info) => {
-      const cacheKey = `${opened}|${dataVersionOf(database)}|${localWriteSeq}|${info.generation}|${extraKey}`;
+      const cacheKey = `${opened}|${ledgerRevisionOf(database)}|${localWriteSeq}|${info.generation}|${extraKey}`;
       const hit = readCache.get(slot);
       if (hit && hit.key === cacheKey) return hit.value as T;
       const value = markImmutableView(await read(database, info));
@@ -297,7 +344,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
   };
   const today = (): string => chinaDay(new Date(now()));
-  const drop = () => { okxDirectory.reset(); gateDeposits.reset(); binanceDeposits.reset(); bitgetDeposits.reset(); dropReader(); handle?.close(); handle = null; writable = false; busy = false; };
+  const drop = () => { stopCheckpointTimer(); okxDirectory.reset(); gateDeposits.reset(); binanceDeposits.reset(); bitgetDeposits.reset(); dropReader(); handle?.close(); handle = null; writable = false; busy = false; };
   /** Read-write when the service owns the files and can write them; otherwise read-only, so the reads still work. */
   function open(present: string) {
     try { assertOwnFiles(dirname(file)); }
@@ -310,6 +357,13 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       handle = openAssetDb(file, { readOnly: true }); writable = false; busy = code === 5;
     }
     opened = present;
+    if (writable && handle) {
+      stopCheckpointTimer();
+      checkpointTimer = setInterval(() => {
+        if (writable && handle) handle.checkpointPassive();
+      }, 10 * 60_000);
+      checkpointTimer.unref?.();
+    }
   }
   /** Opens the file at the path (again, once it was replaced); false while there is none. */
   function attach(): boolean {

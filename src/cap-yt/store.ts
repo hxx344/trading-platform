@@ -50,6 +50,8 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
       PRAGMA busy_timeout = 2000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
+      PRAGMA journal_size_limit = 4194304;
+      PRAGMA temp_store = FILE;
       CREATE TABLE IF NOT EXISTS cap_yt_cost_basis (
         wallet_id TEXT PRIMARY KEY,
         cost_usd REAL NOT NULL,
@@ -113,6 +115,18 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
     }
     return db;
   };
+
+  const checkpointTimer = db && dbPath !== ':memory:' ? setInterval(() => {
+    if (closed || !db) return;
+    try {
+      const row = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get() as { busy?: number; log?: number; checkpointed?: number } | undefined;
+      if (row && Number(row.busy) === 0 && Number(row.log) > 0 && Number(row.checkpointed) === Number(row.log)) {
+        try { db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
+        finally { db.exec('PRAGMA busy_timeout = 2000;'); }
+      }
+    } catch { /* best effort */ }
+  }, 10 * 60_000) : null;
+  checkpointTimer?.unref?.();
 
   return {
     status() {
@@ -473,6 +487,7 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
     close() {
       if (closed) return;
       closed = true;
+      if (checkpointTimer) clearInterval(checkpointTimer);
       try { db?.close(); } catch { /* ignore */ }
       db = null;
     },

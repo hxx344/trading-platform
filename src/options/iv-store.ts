@@ -205,6 +205,7 @@ export function openIvStore(file: string): IvStore {
         regime TEXT NOT NULL,
         PRIMARY KEY (currency, at)
       );
+      CREATE INDEX IF NOT EXISTS iv_snapshots_at ON iv_snapshots(at);
       CREATE TABLE IF NOT EXISTS iv_alert_config (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         revision INTEGER NOT NULL,
@@ -277,6 +278,18 @@ export function openIvStore(file: string): IvStore {
     const trimHistory = db.prepare(`
       DELETE FROM iv_alert_history WHERE id NOT IN (SELECT id FROM iv_alert_history ORDER BY id DESC LIMIT ?)
     `);
+    const checkpointPassive = () => {
+      const res = managed.checkpointPassive();
+      if (res.ok && !res.skipped && res.busy === 0 && res.logFrames > 0 && res.checkpointedFrames === res.logFrames) {
+        try {
+          try { db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
+          finally { db.exec('PRAGMA busy_timeout = 2000;'); }
+        } catch { /* best effort */ }
+      }
+      return res;
+    };
+    const checkpointTimer = file !== ':memory:' ? setInterval(() => { checkpointPassive(); }, 10 * 60_000) : null;
+    checkpointTimer?.unref?.();
 
     return {
       getConfig: readConfig,
@@ -346,7 +359,8 @@ export function openIvStore(file: string): IvStore {
         watermarks.set(row.currency, row.at);
         if (nowMs - lastPruneAt >= PRUNE_EVERY_MS) {
           lastPruneAt = nowMs;
-          pruneSnapshots.run(nowMs - SNAPSHOT_RETENTION_MS);
+          const pruned = pruneSnapshots.run(nowMs - SNAPSHOT_RETENTION_MS);
+          if (Number(pruned.changes) > 0) checkpointPassive();
         }
         return true;
       },
@@ -367,6 +381,7 @@ export function openIvStore(file: string): IvStore {
         );
       },
       close() {
+        if (checkpointTimer) clearInterval(checkpointTimer);
         managed.close();
       },
     };

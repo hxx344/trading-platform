@@ -91,6 +91,17 @@ export function openPerpetualCache(file: string): PerpetualCache {
     }
     const metrics = publicCache('contract_metrics_cache'), funding = publicCache('funding_history_cache'), price = publicCache('price_history_cache');
     let closed = false;
+    const checkpointTimer = file !== ':memory:' ? setInterval(() => {
+      if (closed) return;
+      try {
+        const row = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get() as { busy?: number; log?: number; checkpointed?: number } | undefined;
+        if (row && Number(row.busy) === 0 && Number(row.log) > 0 && Number(row.checkpointed) === Number(row.log)) {
+          try { db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
+          finally { db.exec('PRAGMA busy_timeout = 100;'); }
+        }
+      } catch { /* best effort */ }
+    }, 10 * 60_000) : null;
+    checkpointTimer?.unref?.();
     return {
       loadContractMetrics: metrics.load,
       saveContractMetrics: metrics.save,
@@ -114,7 +125,7 @@ export function openPerpetualCache(file: string): PerpetualCache {
           throw error;
         }
       },
-      close() { if (!closed) { closed = true; db.close(); } },
+      close() { if (!closed) { closed = true; if (checkpointTimer) clearInterval(checkpointTimer); db.close(); } },
     };
   } catch (error) { db.close(); throw error; }
 }

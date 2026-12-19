@@ -656,6 +656,14 @@ export function openFundingArbStore({
     }));
   }
 
+  let checkpointTimer: ReturnType<typeof setInterval> | undefined;
+  const stopCheckpointTimer = () => {
+    if (checkpointTimer !== undefined) {
+      clearInterval(checkpointTimer);
+      checkpointTimer = undefined;
+    }
+  };
+
   function ensureDb(loadExisting: boolean): boolean {
     if (closed || openFailed) return false;
     if (db) return true;
@@ -663,6 +671,20 @@ export function openFundingArbStore({
     try {
       opened = new DatabaseSync(dbPath ?? ':memory:');
       opened.exec(SCHEMA_SQL);
+      if (dbPath) {
+        stopCheckpointTimer();
+        checkpointTimer = setInterval(() => {
+          if (closed || !db || hydrating) return;
+          try {
+            const row = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get() as { busy?: number; log?: number; checkpointed?: number } | undefined;
+            if (row && Number(row.busy) === 0 && Number(row.log) > 0 && Number(row.checkpointed) === Number(row.log)) {
+              try { db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
+              finally { db.exec('PRAGMA busy_timeout = 2000;'); }
+            }
+          } catch { /* best effort */ }
+        }, 10 * 60_000);
+        checkpointTimer.unref?.();
+      }
       migrate(opened);
       for (const row of opened.prepare('SELECT id, identity FROM funding_contracts').iterate()) {
         contracts.set(String(row.identity), Number(row.id));
@@ -1541,6 +1563,7 @@ export function openFundingArbStore({
     close(): void {
       if (closed) return;
       closed = true;
+      stopCheckpointTimer();
       tracker = null;
       stopHydrate();
       if (db) {

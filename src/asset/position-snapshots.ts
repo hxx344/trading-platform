@@ -8,6 +8,8 @@ import { anySignal } from '../any-signal.mjs';
 
 export const POSITION_TTL = 5_000;
 export const POSITION_DISPLAY_AGE = 24 * 60 * 60_000;
+/** 持仓 JSON 与凭据修订未变更时，磁盘快照心跳持久化间隔（避免每 5s 写入冲毁 SQLite 读缓存与无谓增长 WAL）。 */
+const POSITION_PERSIST_HEARTBEAT_MS = 10 * 60_000;
 const MAX_BYTES = 2 * 1024 * 1024;
 export const POSITION_SNAPSHOT_TABLE = `CREATE TABLE IF NOT EXISTS asset_position_snapshots (
   account TEXT NOT NULL, scope TEXT NOT NULL, revision TEXT NOT NULL,
@@ -16,11 +18,13 @@ export const POSITION_SNAPSHOT_TABLE = `CREATE TABLE IF NOT EXISTS asset_positio
 ) WITHOUT ROWID;`;
 
 type Snapshot = { positions: Position[]; startedAt: number; completedAt: number };
+type FreshSnapshot = Snapshot & { revision: string };
+type PersistedSnapshot = { revision: string; data: string; startedAt: number; completedAt: number };
 type Stored = { started_at: number; completed_at: number; data: string };
 type Context = { database: DatabaseSource; account: SourceAccount; scope: string; revision: string; generation: HistoryGeneration;
   now: () => number; signal: AbortSignal; maxAge?: number };
 type Pending = { result: Promise<Snapshot>; controller: AbortController; waiters: number };
-type ScopeCache = { pending?: Pending; unwritten?: Snapshot };
+type ScopeCache = { pending?: Pending; unwritten?: Snapshot; fresh?: FreshSnapshot; persisted?: PersistedSnapshot };
 // Each generation belongs to a single open database, account and credential. Revocation aborts its readers.
 const caches = new WeakMap<AbortSignal, Map<string, ScopeCache>>();
 const writeFailure = new WeakMap<Pick<AssetDb, 'prepare'>, number>();
@@ -58,6 +62,19 @@ function save(file: Pick<AssetDb, 'prepare'>, ctx: Context, snapshot: Snapshot, 
   const { startedAt, completedAt, positions } = snapshot;
   const data = JSON.stringify(positions, FIELDS);
   if (Buffer.byteLength(data) > MAX_BYTES) return;
+  cache.fresh = { ...snapshot, revision: ctx.revision };
+  // 持仓内容与凭据修订完全未变且在心跳持久化间隔内时，仅更新内存热快照，跳过无变更写盘以保住 asset.sqlite 读缓存与 WAL。
+  const prev = cache.persisted;
+  if (
+    !cache.unwritten
+    && prev
+    && prev.revision === ctx.revision
+    && prev.data === data
+    && completedAt >= prev.completedAt
+    && completedAt - prev.completedAt < POSITION_PERSIST_HEARTBEAT_MS
+  ) {
+    return;
+  }
   // When the importer holds the writer lock, other scopes can still share a result without each waiting on SQLite.
   const failedAt = writeFailure.get(file);
   if (failedAt === undefined || completedAt < failedAt || completedAt - failedAt >= POSITION_TTL) {
@@ -69,7 +86,9 @@ function save(file: Pick<AssetDb, 'prepare'>, ctx: Context, snapshot: Snapshot, 
         completed_at=excluded.completed_at,data=excluded.data
         WHERE revision<>excluded.revision OR (started_at,completed_at)<=(excluded.started_at,excluded.completed_at)`)
         .bind(ctx.account.key, ctx.scope, ctx.revision, startedAt, completedAt, data, ctx.account.key, ctx.account.row!.encrypted).run();
-      writeFailure.delete(file); delete cache.unwritten;
+      writeFailure.delete(file);
+      delete cache.unwritten;
+      cache.persisted = { revision: ctx.revision, data, startedAt, completedAt };
       return;
     } catch { writeFailure.set(file, completedAt); }
   }
@@ -89,8 +108,14 @@ export async function verifiedPositionSnapshot(ctx: Context, read: (signal: Abor
   const key = ctx.generation.signal, scopes = caches.get(key) ?? new Map<string, ScopeCache>();
   caches.set(key, scopes);
   const cache: ScopeCache = scopes.get(ctx.scope) ?? {};
-  if (cache.unwritten && (tick < cache.unwritten.completedAt || tick - cache.unwritten.startedAt >= POSITION_DISPLAY_AGE)) delete cache.unwritten;
-  const saved = cache.unwritten ?? load(file!, ctx, tick, stale ? POSITION_DISPLAY_AGE : ttl);
+  const deniedAt = ctx.generation.deniedAt;
+  if (cache.unwritten && (tick < cache.unwritten.completedAt || tick - cache.unwritten.startedAt >= POSITION_DISPLAY_AGE || cache.unwritten.startedAt <= deniedAt)) delete cache.unwritten;
+  if (cache.fresh && (cache.fresh.revision !== ctx.revision || tick < cache.fresh.completedAt || tick - cache.fresh.startedAt >= POSITION_DISPLAY_AGE || cache.fresh.startedAt <= deniedAt)) delete cache.fresh;
+  if (cache.persisted && (cache.persisted.revision !== ctx.revision || cache.persisted.startedAt <= deniedAt)) delete cache.persisted;
+  const memFresh = cache.fresh && tick - cache.fresh.startedAt < (stale ? POSITION_DISPLAY_AGE : ttl)
+    ? { positions: cache.fresh.positions, startedAt: cache.fresh.startedAt, completedAt: cache.fresh.completedAt }
+    : null;
+  const saved = cache.unwritten ?? memFresh ?? load(file!, ctx, tick, stale ? POSITION_DISPLAY_AGE : ttl);
   if (saved) {
     if (tick - saved.startedAt < ttl) return { ...saved, restored: true };
     stale?.(saved);
@@ -125,7 +150,7 @@ export async function verifiedPositionSnapshot(ctx: Context, read: (signal: Abor
       job.controller.abort();
       if (cache.pending === job) {
         delete cache.pending;
-        if (!cache.unwritten) scopes.delete(ctx.scope);
+        if (!cache.unwritten && !cache.fresh && !cache.persisted) scopes.delete(ctx.scope);
       }
     }
   }

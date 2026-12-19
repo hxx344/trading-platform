@@ -168,9 +168,19 @@ export function openSettlementStore(file: string) {
       return settlementGaps(anchors).find(gap => Math.floor(gap.from / 60_000) * 60_000 === start
         && gap.to <= end && gap.to + gap.interval > end) ?? null;
     }
+    const checkpointTimer = file !== ':memory:' ? setInterval(() => {
+      const res = managed.checkpointPassive();
+      if (res.ok && !res.skipped && res.busy === 0 && res.logFrames > 0 && res.checkpointedFrames === res.logFrames) {
+        try {
+          try { db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
+          finally { db.exec('PRAGMA busy_timeout = 2000;'); }
+        } catch { /* best effort */ }
+      }
+    }, 10 * 60_000) : null;
+    checkpointTimer?.unref?.();
     return {
       checkpointPassive: () => managed.checkpointPassive(),
-      close: () => managed.close(),
+      close: () => { if (checkpointTimer) clearInterval(checkpointTimer); managed.close(); },
       cooldowns: () => new Map(selectHosts.all().map(r => [String(r.host), Number(r.retry)])),
       records, repair,
       gapCount: (id: number) => Number(countHoles.get(id)!.n),

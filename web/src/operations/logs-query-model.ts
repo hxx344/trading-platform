@@ -212,7 +212,7 @@ function normalizeCellText(value: unknown): string {
 }
 
 function neutralizeFormulaText(text: string): string {
-  return /^[\t\r]/.test(text) || /^[ \t]*[=+\-@]/.test(text) ? `'${text}` : text;
+  return /^[\s]*[\t=+\-@]/.test(text) ? `'${text}` : text;
 }
 
 /** Mirrors server OWASP CSV formula-injection neutralization for browser-merged control-plane log rows. */

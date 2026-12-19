@@ -398,7 +398,7 @@ for (const size of [viewport, mobile]) {
       await page.route('**/api/logs?*', route =>
         route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ code: 'session', message: '会话已失效' }) }),
       );
-      await logs.locator('[data-log-search]').fill('trigger-expire');
+      await logs.locator('[data-log-search]').fill('控制面');
       await logs.locator('[data-log-submit]').click();
       await logs.getByText('控制面转发原油下单').waitFor({ state: 'detached', timeout: 5_000 });
       await logs.getByText('读取日志失败').waitFor({ timeout: 5_000 });

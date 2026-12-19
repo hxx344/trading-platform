@@ -58,7 +58,7 @@ export type FeedEvent =
   | { type: 'reset' }
   | { type: 'catalog'; exchange: string; first: boolean; last: boolean; markets: PerpetualMarket[] }
   | { type: 'quotes'; quotes: PerpetualQuote[]; removed: string[]; bookTimes: ([number, number] | null)[]; fundingTimes?: (number | null)[] }
-  | { type: 'invalidate'; book: string[]; funding: string[]; mark: string[] }
+  | { type: 'invalidate'; book: string[]; funding: string[]; mark: string[]; markTimes?: (number | null)[] }
   | { type: 'venues'; venues: FeedVenue[]; connections: number; health?: FeedHealth };
 export type SubscribeFeed = (receive: (event: FeedEvent) => void, down: () => void) => () => void;
 
@@ -341,15 +341,17 @@ export function createPerpetualFeed({
         lostBook.add(key);
         lost.add(key);
       }
+      const lostMarkKeys = [...lostMark];
+      const lostMarkTimes = lostMarkKeys.map(key => quotes.get(key)?.markAt ?? null);
       if (lost.size > BATCH_SIZE && observationIntervalMs > 0) {
-        // L231 / #90 P1-6: 大分片断连时先同步推送轻量 invalidate 键列表（单帧数 KB），确保本地与远程 IPC 对第 257+ 条合约立即可见失活；
-        // 再将 lost 拆批推送给下游收敛 quotePatches 缓存状态。
-        publish({ type: 'invalidate', book: [...lostBook], funding: [...lostFunding], mark: [...lostMark] });
+        // L231 / #90 P1-6 / #104 P2-1: 大分片断连时先同步推送轻量 invalidate 键列表（附带被失效 mark 的原 markAt），
+        // 确保本地与远程 IPC 对第 257+ 条合约立即可见失活且后续迟到拆批不会误删 deadMarks；再将 lost 拆批收敛 quotePatches 缓存。
+        publish({ type: 'invalidate', book: [...lostBook], funding: [...lostFunding], mark: lostMarkKeys, markTimes: lostMarkTimes });
         for (const key of lost) dirty.add(key);
         drainDirty(false);
       } else {
-        if (lostMark.size > 0) {
-          publish({ type: 'invalidate', book: [], funding: [], mark: [...lostMark] });
+        if (lostMarkKeys.length > 0) {
+          publish({ type: 'invalidate', book: [], funding: [], mark: lostMarkKeys, markTimes: lostMarkTimes });
         }
         for (const key of lost) dirty.delete(key);
         publishQuotes(lost, publish);

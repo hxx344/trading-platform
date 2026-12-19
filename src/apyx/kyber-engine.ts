@@ -2031,7 +2031,10 @@ export class ApyxKyberChannel {
               unionByHash.set(hashLower, obj);
             }
           }
-          if (allDeserialized && unionByHash.size <= KYBER_MAX_CANCEL_BATCH && unionByHash.size > pendingHashes.size) {
+          const unionCoversAnyTarget = targetOrders.some(o => unionByHash.has(o.orderHash.toLowerCase()));
+          const unionDiffersFromAttempt = unionByHash.size !== sentHashes.size
+            || [...unionByHash.keys()].some(h => !sentHashes.has(h));
+          if (allDeserialized && unionByHash.size <= KYBER_MAX_CANCEL_BATCH && unionCoversAnyTarget && unionDiffersFromAttempt) {
             const unionOrders = [...unionByHash.values()];
             sentHashes = new Set(unionOrders.map(o => computeKyberOrderDigest(o).toLowerCase()));
             res = await host.executeVaultOperatorTx({ kind: 'cancel_kyber_orders', orders: unionOrders }, {
@@ -2041,7 +2044,7 @@ export class ApyxKyberChannel {
               urgentGas: true,
               allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
             });
-          } else if (allowAdvanceFallback) {
+          } else if (allowAdvanceFallback && (!allDeserialized || unionByHash.size > KYBER_MAX_CANCEL_BATCH)) {
             actualAdvanceNonce = true;
             sentHashes = new Set();
             res = await host.executeVaultOperatorTx({ kind: 'advance_kyber_nonce' }, {

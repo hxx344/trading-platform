@@ -2397,3 +2397,57 @@ test('#85 P2-5：CrossEx 空仓收起/展开持仓详情保留未保存调仓草
   assert.equal(await fullPanel.getByLabel('最小偏离 (%)').inputValue(), '4.25', '空仓收起后再展开必须保留未保存调仓草稿');
   await layout(page, '1280-rebalance-draft-preserve');
 });
+
+test('#103 P2-1：CrossEx 自动调仓规则折叠态下开启弹窗期间漂移，在折叠区外可见提示并弹窗告警', { timeout: 30000 }, async t => {
+  const { site, service } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true,
+    requestId: 'rebalance-drift-setup',
+    bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+
+  const compactPanel = page.locator('[data-positions-compact="true"]');
+  await compactPanel.waitFor();
+  await compactPanel.getByRole('button', { name: '展开详情' }).click();
+
+  const fullPanel = page.locator('[data-positions-compact="false"]');
+  await fullPanel.waitFor();
+  const advanced = fullPanel.locator('details.cx-advanced');
+  assert.equal(await advanced.getAttribute('open'), null, '前置条件：调仓规则设置默认折叠');
+
+  // 点击顶部总开关弹出确认框（不展开 <details>）
+  const toggleCheckbox = fullPanel.locator('.cx-rebalance-actions input[type="checkbox"]');
+  await toggleCheckbox.click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText('确认开启自动调仓').first().waitFor();
+
+  // 确认弹窗停留期间服务端规则发生变更，等待前端轮询同步到最新服务端配置形成 L091 漂移
+  const curState = await service.state('BINANCE');
+  const curCfg = curState.rebalance.config;
+  await service.command('rebalance-config', {
+    confirm: true,
+    requestId: 'rebalance-drift-mutate',
+    config: { ...curCfg, enabled: false, minDriftPct: 7.5 },
+  }, 'fixture');
+  await page.waitForResponse(r => r.url().includes('/api/crossex/state') && r.ok());
+  await page.waitForResponse(r => r.url().includes('/api/crossex/state') && r.ok());
+
+  // 确认弹窗中点击「确认开启自动调仓」-> 必须拦下提交，弹出告警框并在折叠区外可见错误提示
+  await dialog.getByRole('button', { name: '确认开启自动调仓' }).click();
+  await dialog.getByText('调仓状态已变更').waitFor();
+  await dialog.getByText(/确认期间/).waitFor();
+  await dialog.getByRole('button', { name: '知道了' }).click();
+
+  // 关闭告警框后：<details> 仍保持折叠，而折叠区外的 role="alert" 漂移错误必须肉眼可见
+  assert.equal(await advanced.getAttribute('open'), null, '关闭告警框后调仓规则折叠区保持折叠');
+  const visibleAlert = fullPanel.locator('.cx-rebalance > p.err[role="alert"]');
+  await visibleAlert.waitFor({ state: 'visible' });
+  assert.match(await visibleAlert.innerText(), /确认期间/);
+  assert.equal((await service.state('BINANCE')).rebalance.config.enabled, false, '漂移拦截后绝不可覆盖开启自动调仓');
+  await layout(page, '1280-rebalance-drift-visible');
+});

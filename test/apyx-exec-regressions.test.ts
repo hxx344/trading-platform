@@ -6157,11 +6157,12 @@ test('Kyber 暂停及全撤使用规范回执块 nonce，重启后恢复核验�
     assert.equal(eng.store.listRecentVaultTxs().find(tx => tx.txHash === pauseTx.txHash)?.status, 'confirmed');
     assert.equal(reads.length, 2);
     assert.equal(uncertain().cancelRequestedAt, null);
-    assert.equal(uncertain().status, 'unknown');
+    assert.equal(uncertain().status, 'canceling', '#104 P1-1：vaultEmergencyPause 停机态下未证失效挂单须保持 canceling 以保留补撤与冷启动门禁');
     assert.match(uncertain().error!, /仍可能成交/);
-    assert.equal(higherNonce().status, 'open');
+    assert.equal(higherNonce().status, 'canceling', '#104 P1-1：停机态未证失效挂单须保持 canceling');
     assert.match(higherNonce().error!, /低于本单的 1，未证明本单失效/);
-    assert.equal(partial().status, 'partial');
+    assert.equal(partial().status, 'canceling', '#104 P1-1：停机态部分成交未证失效挂单须保持 canceling 且保留已成交量');
+    assert.equal(partial().filledMakingRaw, '20');
     assert.equal(partial().cancelRequestedAt, null);
     assert.equal(protectedOrder().status, 'canceling');
     assert.match(protectedOrder().error!, /其他在途撤单/);
@@ -8142,4 +8143,145 @@ test('R3 #90 复审闭环（P1-1 / P1-2 / P1-3 / P2-1 CoW）：历史已结案�
       rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+test('R3 复审 #104 P1-1：recordVaultReceipt 遇回执块 Kyber 协议 nonce 未推进时，停机态保持 canceling 仅清 cancelRequestedAt，运行态仍回退 open', async () => {
+  const OP_PK = '0x' + '96'.repeat(32);
+  const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
+  const OWNER_ADDR = '0x0000000000000000000000000000000000009601';
+  const runScenario = async (halted: boolean) => {
+    const dir = mkdtempSync(join(tmpdir(), `apyx-r3-p11-${halted ? 'halt' : 'run'}-`));
+    const now = 1_807_300_000_000;
+    const nowSec = Math.floor(now / 1000);
+    const world = await createVmVaultWorld({ ownerAddr: OWNER_ADDR, operatorAddr: OP_ADDR, vaultVersion: 3, nowSec });
+    const cow = makeFakeCow();
+    const bn = makeFakeBinance({ now: () => now, bid: '100', ask: '100.1' });
+    const eng = new ApyxExecEngine({
+      dataDir: dir, getMonitorSnapshot: () => makeSnapshot({ now }), binance: bn.connector, binanceBinding: BINANCE_BINDING,
+      cowClient: cow.client, createRpcClient: () => world.rpc, now: () => now, sleep: async () => {}, log: () => {},
+    });
+    try {
+      await eng.setupWallet({ ...world.binding, operatorPrivateKey: OP_PK });
+      const hostObj = (eng as unknown as {
+        eng: {
+          status: string;
+          haltReason: string | null;
+          reconcilePendingVaultTxs: (s: AbortSignal) => Promise<Set<number>>;
+        };
+      }).eng;
+      if (halted) {
+        hostObj.status = 'halted';
+        hostObj.haltReason = '急停测试';
+      } else {
+        hostObj.status = 'running';
+        hostObj.haltReason = null;
+      }
+
+      const g = encodeKyberLinearGetters(500_000_000n, 550n * 10n ** 18n);
+      const ord: KyberDsloOrder = {
+        salt: halted ? 9851n : 9852n,
+        makerAsset: APYX_CONTRACTS.usdc.toLowerCase(),
+        takerAsset: APYX_CONTRACTS.apxUsd.toLowerCase(),
+        maker: world.vaultAddress.toLowerCase(),
+        receiver: world.vaultAddress.toLowerCase(),
+        allowedSender: ZERO_ADDR,
+        makingAmount: 500_000_000n,
+        takingAmount: 550n * 10n ** 18n,
+        feeConfig: packKyberFeeConfig(KYBER_DSLO_CONTRACTS.feeRecipient, 0, false),
+        makerAssetData: '0x',
+        takerAssetData: '0x',
+        getMakerAmount: g.getMakerAmount,
+        getTakerAmount: g.getTakerAmount,
+        predicate: encodeKyberStandardPredicate(world.vaultAddress.toLowerCase(), 0n, nowSec + 300),
+        interaction: '0x',
+      };
+      const kHash = computeKyberOrderDigest(ord);
+      eng.store.insertKyberOrder({
+        orderHash: kHash, mode: 'live', walletMode: 'vault', vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+        binanceAccountKey: TEST_BINANCE_KEY, baseAsset: 'apxUSD', side: 'buy', tierIndex: 0, positionId: null,
+        owner: world.vaultAddress, makerAsset: APYX_CONTRACTS.usdc, takerAsset: APYX_CONTRACTS.apxUsd,
+        makingAmountRaw: '500000000', takingAmountRaw: String(550n * 10n ** 18n),
+        filledMakingRaw: '0', filledTakingRaw: '0', accountedTakingRaw: '0', feeBps: 0, feeConfig: ord.feeConfig.toString(),
+        salt: ord.salt.toString(), predicateHex: ord.predicate, orderJson: serializeKyberOrder(ord),
+        limitPriceUsd: 0.9, anchorCrAtCreate: 1, entryVaultRate: null, discountPct: 10,
+        expiredAt: nowSec + 300, protocolNonce: '0', status: 'open', createdAt: now, updatedAt: now,
+        cancelRequestedAt: null, error: null,
+      });
+      eng.store.updateKyberOrder({
+        orderHash: kHash, status: 'canceling', cancelRequestedAt: now, updatedAt: now, error: '急停撤单在途',
+      });
+      const pauseTx = '0x' + (halted ? 'f1' : 'f2').repeat(32);
+      const txH = 20_002_000;
+      const finH = txH + 4;
+      eng.store.insertVaultTx({
+        txHash: pauseTx, vaultAddress: world.vaultAddress, operatorAddress: OP_ADDR,
+        kind: halted ? 'emergency_pause' : 'advance_kyber_nonce', orderUids: [], nonce: 20, gasLimit: '120000',
+        maxFeePerGas: '2000000000', maxPriorityFeePerGas: '1000000000', worstFeeWei: '240000000000000',
+        status: 'sent', blockNumber: null, blockHash: null, createdAt: now, updatedAt: now, error: null,
+      });
+
+      const fakeRpc: RpcClient = {
+        async request(method, params) {
+          if (method === 'eth_chainId') return '0x1';
+          if (method === 'eth_getBlockByNumber') {
+            const tag = params[0];
+            const h = tag === 'finalized' || tag === 'latest' ? finH : Number(BigInt(String(tag)));
+            return { number: toQuantity(h), hash: fakeBlockHash(h), parentHash: fakeBlockHash(h - 1), timestamp: toQuantity(nowSec) };
+          }
+          if (method === 'eth_getTransactionReceipt') {
+            if (String(params[0]).toLowerCase() === pauseTx) {
+              return { transactionHash: pauseTx, from: OP_ADDR, status: '0x1', blockNumber: toQuantity(txH), blockHash: fakeBlockHash(txH), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00' };
+            }
+            return null;
+          }
+          if (method === 'eth_getBlockReceipts') {
+            const h = Number(BigInt(String(params[0])));
+            if (h === txH) {
+              return [{ transactionHash: pauseTx, from: OP_ADDR, status: '0x1', blockNumber: toQuantity(txH), blockHash: fakeBlockHash(txH), gasUsed: '0xc350', effectiveGasPrice: '0xb2d05e00' }];
+            }
+            return [];
+          }
+          if (method === 'eth_getTransactionCount') return toQuantity(21);
+          if (method === 'eth_call') {
+            const to = String((params[0] as { to?: string }).to ?? '').toLowerCase();
+            if (to === '0x0000f90827f1c53a10cb7a02335b175320002935') {
+              return fakeBlockHash(Number(BigInt(String((params[0] as { data?: string }).data ?? '0x0'))));
+            }
+            // 回执块读取到的 Kyber 协议 nonce 仍为 0（<= order.protocolNonce 0），未证实失效
+            if (to === KYBER_DSLO_CONTRACTS.protocol.toLowerCase()) {
+              return '0x' + '0'.repeat(64);
+            }
+          }
+          return world.rpc.request(method, params);
+        },
+        async batch(calls) {
+          const out: RpcOutcome[] = [];
+          for (const c of calls) {
+            try { out.push({ ok: true, result: await this.request(c.method, c.params) }); }
+            catch (err) { out.push({ ok: false, error: err instanceof RpcError ? err : new RpcError(-32000, String(err), undefined) }); }
+          }
+          return out;
+        },
+      };
+      const origCreateRpc = (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient;
+      (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient = () => fakeRpc;
+      await hostObj.reconcilePendingVaultTxs(new AbortController().signal);
+      (eng as unknown as { customCreateRpcClient?: (u: string, s: AbortSignal) => RpcClient }).customCreateRpcClient = origCreateRpc;
+
+      const updated = eng.store.getKyberOrder(kHash)!;
+      assert.equal(updated.cancelRequestedAt, null, '回执 nonce 未推进时应清空 cancelRequestedAt 以便后续补撤');
+      if (halted) {
+        assert.equal(updated.status, 'canceling', '#104 P1-1：停机态 recordVaultReceipt 不得把 canceling 回退为 open');
+        assert.match(updated.error ?? '', /停机态保持 canceling/);
+      } else {
+        assert.equal(updated.status, 'open', '运行态 recordVaultReceipt 遇 nonce 未推进仍回退为 open');
+      }
+    } finally {
+      await eng.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  await runScenario(true);
+  await runScenario(false);
 });

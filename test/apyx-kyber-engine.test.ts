@@ -3488,3 +3488,163 @@ test('R3 #90 P2-3: syncBuyLadder 跨 checkMarginPreflight 与 requestSignMessage
   await runCase('wallet-replaced-sign');
   await runCase('signing-err-sign');
 });
+
+test('R3 复审 #104 P1-2：cancelOrderBatch 子集紧急 RBF 按并集提 Gas（覆盖 allowAdvanceFallback=false/true），同集受阻不重复/不误升，超批限才升级', async t => {
+  const mkFixture = (subName: string) => {
+    const store = new ApyxExecStore(':memory:');
+    t.after(() => store.close());
+    const nowRef = { ms: 1_800_500_000_000 };
+    const binance = makeFakeBinance();
+    const hedger = new ApyxStrcHedger({ store, binance: binance.connector, binanceBinding: BINANCE_BINDING, now: () => nowRef.ms, sleep: async () => {}, log: () => {} });
+    const walletState = makeWalletState();
+    const vaultState = makeVaultState(3, '0');
+    const insertOrd = (salt: bigint, status: 'open' | 'canceling' = 'open', cancelRequestedAt: number | null = null) => {
+      const g = encodeKyberLinearGetters(500_000_000n, 550n * 10n ** 18n);
+      const ord: KyberDsloOrder = {
+        salt, makerAsset: APYX_CONTRACTS.usdc.toLowerCase(), takerAsset: APYX_CONTRACTS.apxUsd.toLowerCase(),
+        maker: VAULT_ADDR.toLowerCase(), receiver: VAULT_ADDR.toLowerCase(), allowedSender: ZERO_ADDRESS,
+        makingAmount: 500_000_000n, takingAmount: 550n * 10n ** 18n,
+        feeConfig: packKyberFeeConfig(KYBER_DSLO_CONTRACTS.feeRecipient, 0, false),
+        makerAssetData: '0x', takerAssetData: '0x', getMakerAmount: g.getMakerAmount, getTakerAmount: g.getTakerAmount,
+        predicate: encodeKyberStandardPredicate(VAULT_ADDR.toLowerCase(), 0n, Math.floor(nowRef.ms / 1000) + 300),
+        interaction: '0x',
+      };
+      const hash = computeKyberOrderDigest(ord).toLowerCase();
+      store.insertKyberOrder({
+        orderHash: hash, mode: 'live', walletMode: 'vault', vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+        binanceAccountKey: hedgeAccountKey(BINANCE_BINDING), baseAsset: 'apxUSD', side: 'buy', tierIndex: 0, positionId: null,
+        owner: VAULT_ADDR, makerAsset: APYX_CONTRACTS.usdc, takerAsset: APYX_CONTRACTS.apxUsd,
+        makingAmountRaw: '500000000', takingAmountRaw: String(550n * 10n ** 18n),
+        filledMakingRaw: '0', filledTakingRaw: '0', accountedTakingRaw: '0', feeBps: 0, feeConfig: ord.feeConfig.toString(),
+        salt: salt.toString(), predicateHex: ord.predicate, orderJson: serializeKyberOrder(ord),
+        limitPriceUsd: 0.9, anchorCrAtCreate: 1, entryVaultRate: null, discountPct: 10,
+        expiredAt: Math.floor(nowRef.ms / 1000) + 300, protocolNonce: '0', status,
+        createdAt: nowRef.ms, updatedAt: nowRef.ms, cancelRequestedAt, error: null,
+      });
+      return { hash, ord };
+    };
+    const calls: Array<{ kind: string; hashes?: string[]; subName: string }> = [];
+    const host: KyberEngineHost = {
+      store, hedger, kyber: makeFakeKyberClient(0n).client, now: () => nowRef.ms, provisionalConfirmations: 2, log: () => {},
+      getMode: () => 'live', getVaultAddress: () => VAULT_ADDR, getOperatorAddress: () => OP_ADDR,
+      getOperatorPrivateKey: () => OP_PK, getVaultDomain: () => ({ domainName: 'VaultCore', domainVersion: '1' }),
+      getBinanceAccountKey: () => hedgeAccountKey(BINANCE_BINDING),
+      getOnchainWallet: () => walletState, getOnchainVault: () => vaultState,
+      createRpc: () => null, triggerHalt: async () => {}, getCowActiveBuyUsdc: () => 0, isQuoteContextValid: () => true,
+      executeVaultOperatorTx: async () => ({ tx: null, errorCode: 'vault_tx_pending', error: 'stub' }),
+    };
+    return { store, host, nowRef, insertOrd, calls, channel: new ApyxKyberChannel() };
+  };
+
+  // 1) 子集紧急 RBF：在途 pending={H1, H2}，现仅对子集 target=[H1] 紧急硬撤 -> allowAdvanceFallback=false 与 true 都应发送并集 [H1, H2] 且绝不升级 advance_kyber_nonce
+  for (const allowAdvanceNonceFallback of [false, true]) {
+    const f = mkFixture(`subset-allowAdvance-${allowAdvanceNonceFallback}`);
+    const h1 = f.insertOrd(9701n, 'canceling', f.nowRef.ms - 5_000);
+    const h2 = f.insertOrd(9702n, 'canceling', f.nowRef.ms - 5_000);
+    f.store.insertVaultTx({
+      txHash: '0x' + 'a1'.repeat(32), vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+      kind: 'cancel_kyber_orders', orderUids: [h1.hash, h2.hash], nonce: 5, gasLimit: '150000',
+      maxFeePerGas: '1000000000', maxPriorityFeePerGas: '500000000', worstFeeWei: '150000000000000',
+      status: 'sent', blockNumber: null, blockHash: null, createdAt: f.nowRef.ms - 5_000, updatedAt: f.nowRef.ms - 5_000, error: null,
+    });
+    f.host.executeVaultOperatorTx = async action => {
+      const hashes = action.kind === 'cancel_kyber_orders'
+        ? action.orders.map(o => computeKyberOrderDigest(o).toLowerCase()).sort()
+        : undefined;
+      f.calls.push({ kind: action.kind, hashes, subName: String(allowAdvanceNonceFallback) });
+      if (action.kind === 'cancel_kyber_orders' && hashes && (!hashes.includes(h1.hash) || !hashes.includes(h2.hash))) {
+        return { tx: null, errorCode: 'vault_tx_pending', error: '未覆盖同 nonce 全部在途撤单' };
+      }
+      return {
+        tx: {
+          txHash: '0x' + 'a2'.repeat(32), vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+          kind: action.kind, orderUids: hashes ?? [], nonce: 5, gasLimit: '180000',
+          maxFeePerGas: '3000000000', maxPriorityFeePerGas: '2000000000', worstFeeWei: '540000000000000',
+          status: 'sent', blockNumber: null, blockHash: null, createdAt: f.nowRef.ms, updatedAt: f.nowRef.ms, error: null,
+        },
+        broadcastOutcome: 'sent',
+      };
+    };
+    await f.channel.cancelOrderBatch(f.host, [f.store.getKyberOrder(h1.hash)!], '子集紧急 RBF', new AbortController().signal, {
+      urgentGas: true,
+      forceAdvanceNonce: false,
+      allowAdvanceNonceFallback,
+    });
+    assert.equal(f.calls.length, 2, `allowAdvance=${allowAdvanceNonceFallback}: 首笔 [H1] 被拒后应发起并集 RBF`);
+    assert.deepEqual(f.calls[0], { kind: 'cancel_kyber_orders', hashes: [h1.hash], subName: String(allowAdvanceNonceFallback) });
+    assert.deepEqual(
+      f.calls[1],
+      { kind: 'cancel_kyber_orders', hashes: [h1.hash, h2.hash].sort(), subName: String(allowAdvanceNonceFallback) },
+      `allowAdvance=${allowAdvanceNonceFallback}: 必须用并集 [H1, H2] 做同 nonce 提 Gas RBF，不得跳过或误升 advance_kyber_nonce`,
+    );
+  }
+
+  // 2) 完全相同集合 [H1, H2] 因 1 确认/RBF 次数上限被 vault_tx_pending 拒绝 -> 不得重复发送同集，也不得在并集 <= 8 时误升 advance_kyber_nonce
+  {
+    const f = mkFixture('same-set-rejected');
+    const h1 = f.insertOrd(9711n, 'canceling', f.nowRef.ms - 5_000);
+    const h2 = f.insertOrd(9712n, 'canceling', f.nowRef.ms - 5_000);
+    f.store.insertVaultTx({
+      txHash: '0x' + 'a3'.repeat(32), vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+      kind: 'cancel_kyber_orders', orderUids: [h1.hash, h2.hash], nonce: 6, gasLimit: '150000',
+      maxFeePerGas: '1000000000', maxPriorityFeePerGas: '500000000', worstFeeWei: '150000000000000',
+      status: 'sent', blockNumber: null, blockHash: null, createdAt: f.nowRef.ms - 5_000, updatedAt: f.nowRef.ms - 5_000, error: null,
+    });
+    f.host.executeVaultOperatorTx = async action => {
+      const hashes = action.kind === 'cancel_kyber_orders'
+        ? action.orders.map(o => computeKyberOrderDigest(o).toLowerCase()).sort()
+        : undefined;
+      f.calls.push({ kind: action.kind, hashes, subName: 'same-set' });
+      return { tx: null, errorCode: 'vault_tx_pending', error: 'RBF 已达上限或已 1 确认' };
+    };
+    await f.channel.cancelOrderBatch(f.host, [f.store.getKyberOrder(h1.hash)!, f.store.getKyberOrder(h2.hash)!], '同集受阻', new AbortController().signal, {
+      urgentGas: true,
+      forceAdvanceNonce: false,
+      allowAdvanceNonceFallback: true,
+    });
+    assert.equal(f.calls.length, 1, '同集被拒不得无谓重试相同载荷，也不得误升 advance_kyber_nonce');
+    assert.equal(f.calls[0]!.kind, 'cancel_kyber_orders');
+  }
+
+  // 3) 8 单在途 + 1 笔新单（并集 9 > KYBER_MAX_CANCEL_BATCH）：allowAdvanceFallback=true 升级 advance_kyber_nonce，false 则不重复发旧 8 单也不升级
+  for (const allowAdvanceNonceFallback of [true, false]) {
+    const f = mkFixture(`overflow-allowAdvance-${allowAdvanceNonceFallback}`);
+    const p8 = Array.from({ length: 8 }, (_, i) => f.insertOrd(BigInt(9720 + i), 'canceling', f.nowRef.ms - 5_000));
+    const extra = f.insertOrd(9730n, 'open', null);
+    f.store.insertVaultTx({
+      txHash: '0x' + 'a4'.repeat(32), vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+      kind: 'cancel_kyber_orders', orderUids: p8.map(x => x.hash), nonce: 7, gasLimit: '220000',
+      maxFeePerGas: '1000000000', maxPriorityFeePerGas: '500000000', worstFeeWei: '220000000000000',
+      status: 'sent', blockNumber: null, blockHash: null, createdAt: f.nowRef.ms - 5_000, updatedAt: f.nowRef.ms - 5_000, error: null,
+    });
+    f.host.executeVaultOperatorTx = async action => {
+      const hashes = action.kind === 'cancel_kyber_orders'
+        ? action.orders.map(o => computeKyberOrderDigest(o).toLowerCase()).sort()
+        : undefined;
+      f.calls.push({ kind: action.kind, hashes, subName: String(allowAdvanceNonceFallback) });
+      if (action.kind === 'cancel_kyber_orders') {
+        return { tx: null, errorCode: 'vault_tx_pending', error: '在途已满 8 单' };
+      }
+      return {
+        tx: {
+          txHash: '0x' + 'a5'.repeat(32), vaultAddress: VAULT_ADDR, operatorAddress: OP_ADDR,
+          kind: 'advance_kyber_nonce', orderUids: [], nonce: 7, gasLimit: '100000',
+          maxFeePerGas: '3000000000', maxPriorityFeePerGas: '2000000000', worstFeeWei: '300000000000000',
+          status: 'sent', blockNumber: null, blockHash: null, createdAt: f.nowRef.ms, updatedAt: f.nowRef.ms, error: null,
+        },
+        broadcastOutcome: 'sent',
+      };
+    };
+    await f.channel.cancelOrderBatch(f.host, [f.store.getKyberOrder(extra.hash)!], '满 8 单再撤第 9 单', new AbortController().signal, {
+      urgentGas: true,
+      forceAdvanceNonce: false,
+      allowAdvanceNonceFallback,
+    });
+    if (allowAdvanceNonceFallback) {
+      assert.equal(f.calls.length, 2);
+      assert.equal(f.calls[1]!.kind, 'advance_kyber_nonce', '并集超过 8 单且允许回退时应升级 advance_kyber_nonce');
+    } else {
+      assert.equal(f.calls.length, 1, '满 8 单且不允许 advance 回退时，union 未覆盖目标单不得无效重发旧 8 单');
+    }
+  }
+});

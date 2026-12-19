@@ -11,6 +11,7 @@ import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts
 import { withTempDir } from './helpers/temp-dir.ts';
 import { PERPETUAL_CLIENT_BACKLOG, acceptsGzip, createPerpetualMonitor, type PerpetualOptions } from '../src/monitor/perpetual.ts';
 import { createPerpetualFeed, PERPETUAL_DISCOVERY_MS } from '../src/monitor/perpetual-feed.ts';
+import { createMonitorData } from '../src/market/monitor-data.ts';
 import type { LoopContext } from '../src/monitor/anthropic.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { parseMonitorConfig } from '../src/service/monitor-config.ts';
@@ -716,6 +717,218 @@ test('#90 P1-6：大分片（>256 合约）断连拆批期间，本地 isBookLiv
     } finally {
       remote.stop();
       feed.close();
+    }
+  }
+});
+
+test('R3 复审 #104 P2-1：大分片首轮未拆批前断连携带 markTimes 防迟到帧复活 deadMarks，且 monitor-data patchMode 转发 invalidate 同步清 sentBookTimes/sentFunding', async () => {
+  type MockShardSocket = { url: string; readyState: number; closed: boolean; emit(type: string, data?: unknown): void; drop(): void };
+  const makeShardSocketClass = (sockets: MockShardSocket[]) => class ShardSocket {
+    readyState = 0; binaryType = 'blob'; closed = false;
+    readonly listeners = new Map<string, ((event: { data: unknown }) => void)[]>();
+    readonly url: string;
+    constructor(url: string) {
+      this.url = url;
+      sockets.push(this);
+      setTimeout(() => { if (!this.closed) { this.readyState = 1; this.emit('open'); } }, 0);
+    }
+    addEventListener(type: string, listener: (event: { data: unknown }) => void): void {
+      this.listeners.set(type, [...this.listeners.get(type) ?? [], listener]);
+    }
+    emit(type: string, data?: unknown): void { for (const listener of this.listeners.get(type) ?? []) listener({ data }); }
+    send(): void {}
+    close(): void { this.closed = true; this.readyState = 3; }
+    drop(): void { this.readyState = 3; this.emit('close'); }
+  };
+
+  // 1) 首轮大批量 observe() 仅同步发出前 256 条，第 270 条合约（S269USDT）尚未通过 setImmediate 送达远端即断连：
+  //    invalidate 携带 markTimes=[t0]，远端 quotes 尚无 S269USDT 时仍记录 deadMarks['alpha:S269USDT']=t0，
+  //    随后 drainDirty 迟到旧 quote（markAt=t0）绝不复活 mark；重连后新 markAt=t1 才恢复。
+  {
+    let clock = Date.UTC(2026, 11, 20, 12, 30, 0);
+    const sockets: MockShardSocket[] = [];
+    const ShardSocket = makeShardSocketClass(sockets);
+    const shard1Markets: PerpetualMarket[] = Array.from({ length: 270 }, (_, i) => ({
+      id: `alpha:S${i}USDT`, exchange: 'alpha', symbol: `S${i}USDT`, base: `S${i}`, quoteCurrency: 'USDT', multiplier: 1,
+    }));
+    const shard2Market: PerpetualMarket = {
+      id: 'alpha:KEEPUSDT', exchange: 'alpha', symbol: 'KEEPUSDT', base: 'KEEP', quoteCurrency: 'USDT', multiplier: 1,
+    };
+    const options: PerpetualOptions = {
+      exchanges: [{ id: 'alpha', name: 'Alpha', kind: 'cex' }],
+      discover: async () => [...shard1Markets, shard2Market],
+      subscriptions: () => [
+        { url: 'wss://alpha.test/shard-1', markets: shard1Markets, subscribe: [], sendIntervalMs: 1 },
+        { url: 'wss://alpha.test/shard-2', markets: [shard2Market], subscribe: [], sendIntervalMs: 1 },
+      ],
+      parse: ((_ex: string, payload: unknown) => (payload as { updates?: PerpetualUpdate[] }).updates ?? []) as PerpetualOptions['parse'],
+      control: (() => null) as PerpetualOptions['control'],
+      WebSocketImpl: ShardSocket,
+      now: () => clock,
+      retryMs: 20,
+      observationIntervalMs: 10,
+      broadcastIntervalMs: 60_000,
+      log: () => {},
+    };
+    const feed = createPerpetualFeed(options);
+
+    let droppedDuringFirstBatch = false;
+    let invMarkTimeFor269: number | null | undefined;
+    let s1Ref: MockShardSocket | undefined;
+    const remote = createPerpetualMonitor({
+      exchanges: options.exchanges,
+      now: () => clock,
+      log: () => {},
+      remote: {
+        epoch: () => 'remote-p21',
+        subscribe: receive => feed.subscribe(event => {
+          if (event.type === 'invalidate') {
+            const idx = event.mark.indexOf('alpha:S269USDT');
+            if (idx >= 0) invMarkTimeFor269 = event.markTimes?.[idx];
+          }
+          receive(event);
+          // 在首轮 observe() 同步送出前 256 条后、第 2 批（含 S269USDT）setImmediate 运行之前立刻断连 shard-1！
+          if (!droppedDuringFirstBatch && event.type === 'quotes' && event.quotes.length === 256 && s1Ref) {
+            droppedDuringFirstBatch = true;
+            assert.equal(remote.liveQuotes().some(q => q.symbol === 'S269USDT'), false, '断连前远端尚未收到第 270 条合约');
+            s1Ref.drop();
+          }
+        }),
+        execution: () => ({
+          fx: async () => { throw new Error('unused'); },
+          depth: async () => { throw new Error('unused'); },
+          exit: async () => { throw new Error('unused'); },
+          stop: () => {},
+        }),
+        metrics: async () => { throw new Error('unused'); },
+        funding: async () => { throw new Error('unused'); },
+        price: async () => { throw new Error('unused'); },
+        fundamentals: {
+          refresh: async () => {},
+          get: () => null,
+          describe: (base: string) => ({ base, coinId: null, status: 'pending', reason: 'unused' }),
+        },
+        positioning: async () => { throw new Error('unused'); },
+      },
+    });
+    try {
+      remote.start();
+      await until(() => sockets.filter(s => !s.closed && s.readyState === 1).length === 2, 'P2-1 双分片连接就绪');
+      s1Ref = sockets.find(s => s.url.endsWith('/shard-1') && !s.closed && s.readyState === 1)!;
+      const s2 = sockets.find(s => s.url.endsWith('/shard-2') && !s.closed && s.readyState === 1)!;
+      // 仅发 mark（不带 fundingRate，确保无法借 co-delivered funding 兜底），精准验证 deadMarks
+      s1Ref.emit('message', JSON.stringify({
+        updates: shard1Markets.map((m, i) => ({
+          exchange: 'alpha', symbol: m.symbol, base: m.base, quoteCurrency: 'USDT',
+          bid: 100 + i * 0.01, ask: 100.1 + i * 0.01, mark: 100.05 + i * 0.01,
+          sourceTime: clock,
+        })),
+      }));
+      s2.emit('message', JSON.stringify({
+        updates: [{
+          exchange: 'alpha', symbol: 'KEEPUSDT', base: 'KEEP', quoteCurrency: 'USDT',
+          bid: 50, ask: 50.1, mark: 50.05, sourceTime: clock,
+        }],
+      }));
+      await until(() => droppedDuringFirstBatch, '触发首轮拆批中途断连');
+      assert.equal(invMarkTimeFor269, clock, 'invalidate 必须携带被失效合约的原 markAt');
+
+      // 让后续 setImmediate 拆批把迟到的旧 quote（含 S269USDT, markAt=clock）送到远端
+      await settle();
+      await settle();
+      await until(() => remote.liveQuotes().some(q => q.symbol === 'S269USDT'), '迟到拆批已到达远端');
+      const q269Late = remote.liveQuotes().find(q => q.symbol === 'S269USDT')!;
+      assert.equal(q269Late.mark, null, '#104 P2-1：首轮拆批前即断连的迟到 quote 绝不可清除 deadMarks 误复活旧 mark');
+
+      // 等待 shard-1 自动重连并发送更新后的 markAt（clock + 5000）-> mark 恢复在线
+      await until(() => sockets.some(s => s !== s1Ref && s.url.endsWith('/shard-1') && !s.closed && s.readyState === 1), 'shard-1 自动重连');
+      clock += 5_000;
+      const s1Reconnected = sockets.find(s => s !== s1Ref && s.url.endsWith('/shard-1') && !s.closed && s.readyState === 1)!;
+      s1Reconnected.emit('message', JSON.stringify({
+        updates: [{
+          exchange: 'alpha', symbol: 'S269USDT', base: 'S269', quoteCurrency: 'USDT',
+          bid: 102, ask: 102.1, mark: 102.05, sourceTime: clock,
+        }],
+      }));
+      await until(() => remote.liveQuotes().find(q => q.symbol === 'S269USDT')?.mark === 102.05, '重连新 markAt 恢复在线');
+    } finally {
+      remote.stop();
+      feed.close();
+    }
+  }
+
+  // 2) monitor-data patchMode 转发 invalidate 时同步清理 sentBookTimes/sentFunding：同 ms 恢复相同 quote+bookTime 不得被差量去重吞掉
+  {
+    const clock = Date.UTC(2026, 11, 20, 12, 40, 0);
+    const sockets: MockShardSocket[] = [];
+    const ShardSocket = makeShardSocketClass(sockets);
+    const shard1Markets: PerpetualMarket[] = Array.from({ length: 270 }, (_, i) => ({
+      id: `beta:B${i}USDT`, exchange: 'beta', symbol: `B${i}USDT`, base: `B${i}`, quoteCurrency: 'USDT', multiplier: 1,
+    }));
+    const data = createMonitorData({
+      now: () => clock,
+      log: () => {},
+      perpetual: {
+        exchanges: [{ id: 'beta', name: 'Beta', kind: 'cex' }],
+        discover: async () => shard1Markets,
+        subscriptions: () => [
+          { url: 'wss://beta.test/shard-1', markets: shard1Markets, subscribe: [], sendIntervalMs: 1 },
+          { url: 'wss://beta.test/shard-2', markets: [shard1Markets[269]!], subscribe: [], sendIntervalMs: 1 },
+        ],
+        parse: ((_ex: string, payload: unknown) => (payload as { updates?: PerpetualUpdate[] }).updates ?? []) as PerpetualOptions['parse'],
+        control: (() => null) as PerpetualOptions['control'],
+        WebSocketImpl: ShardSocket,
+        now: () => clock,
+        retryMs: 60_000,
+        observationIntervalMs: 10,
+        broadcastIntervalMs: 60_000,
+        log: () => {},
+      },
+    });
+    const ac = new AbortController();
+    const emitted: Array<{ type: string; patches?: unknown[]; book?: string[]; funding?: string[] }> = [];
+    let s2Ref: MockShardSocket | undefined;
+    let replayedOnInvalidate = false;
+    try {
+      data.stream('monitor.perpetual.quotePatches', null, ev => {
+        const typed = ev as { type: string; patches?: unknown[]; book?: string[]; funding?: string[] };
+        emitted.push(typed);
+        // 在 invalidate 同步到达、且 B269USDT 尚未通过 setImmediate 推送 null bookTime 之前，经另一活跃连接同 ms 回推完全相同的 B269USDT 报价
+        if (!replayedOnInvalidate && typed.type === 'invalidate' && typed.book?.includes('beta:B269USDT') && s2Ref) {
+          replayedOnInvalidate = true;
+          s2Ref.emit('message', JSON.stringify({
+            updates: [{
+              exchange: 'beta', symbol: 'B269USDT', base: 'B269', quoteCurrency: 'USDT',
+              bid: 100 + 269 * 0.01, ask: 100.1 + 269 * 0.01, mark: 100.05 + 269 * 0.01,
+              sourceTime: clock,
+            }],
+          }));
+        }
+      }, ac.signal);
+      await until(() => sockets.filter(s => !s.closed && s.readyState === 1).length === 2, 'monitor-data 双 socket 就绪');
+      const s1 = sockets.find(s => s.url.endsWith('/shard-1') && !s.closed && s.readyState === 1)!;
+      s2Ref = sockets.find(s => s.url.endsWith('/shard-2') && !s.closed && s.readyState === 1)!;
+      s1.emit('message', JSON.stringify({
+        updates: shard1Markets.map((m, i) => ({
+          exchange: 'beta', symbol: m.symbol, base: m.base, quoteCurrency: 'USDT',
+          bid: 100 + i * 0.01, ask: 100.1 + i * 0.01, mark: 100.05 + i * 0.01,
+          sourceTime: clock,
+        })),
+      }));
+      await until(() => emitted.filter(x => x.type === 'quotePatches').reduce((n, x) => n + (x.patches?.length ?? 0), 0) >= 270, '首批 270 条 quotePatches 发出');
+
+      emitted.length = 0;
+      s1.drop();
+      assert.equal(replayedOnInvalidate, true, '断连应同步触发 invalidate 并在 B269USDT 拆批前重推');
+      // 等后续 observe()/setImmediate 把 B269USDT（字段与 sentQuotes 完全一致、bookTime 同为 [clock, clock]）送出
+      await until(() => emitted.some(e =>
+        e.type === 'quotePatches' && (e.patches as Array<[string, Record<string, unknown>, string[], [number, number] | null, number | null]> | undefined)?.some(
+          p => p[0] === 'beta:B269USDT' && p[3]?.[0] === clock && p[3]?.[1] === clock,
+        ),
+      ), '#104 P2-1：invalidate 清 sentBookTimes 后，即使 quote 字段零变化且同 ms 恢复相同 bookTime 也必须发出 patch 恢复远端 bookTimes');
+    } finally {
+      ac.abort();
+      data.close();
     }
   }
 });

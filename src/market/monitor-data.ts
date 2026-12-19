@@ -243,6 +243,12 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
           emit(event);
           return;
         }
+        if (event.type === 'invalidate') {
+          for (const key of event.book) sentBookTimes!.delete(key);
+          for (const key of event.funding) sentFunding!.delete(key);
+          emit(event);
+          return;
+        }
         if (event.type !== 'quotes') {
           emit(event);
           return;

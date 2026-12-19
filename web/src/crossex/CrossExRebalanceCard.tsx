@@ -56,6 +56,7 @@ export function CrossExRebalanceCard({
     persistedDraft?.dirty ? persistedDraft.draft : rebalanceDraftFromConfig(cfg)
   ));
   const [formError, setFormError] = useState<string | null>(null);
+  const [toggleError, setToggleError] = useState<string | null>(null);
   const [serverUpdated, setServerUpdated] = useState(() => (
     persistedDraft?.dirty ? (persistedDraft.serverUpdated || persistedDraft.syncedSig !== cfgSig) : false
   ));
@@ -126,17 +127,24 @@ export function CrossExRebalanceCard({
     setDraft(prev => ({ ...prev, ...patch }));
   }
 
+  const pairLabel = formatPairLabel(pair);
+  useEffect(() => {
+    setToggleError(null);
+  }, [pairLabel]);
+
   function loadLatestServerConfig() {
     lastSyncedSigRef.current = cfgSig;
     lastSyncedCfgRef.current = cfg;
     setDraft(rebalanceDraftFromConfig(cfg));
     setServerUpdated(false);
     setFormError(null);
+    setToggleError(null);
   }
 
-  // P2-2 / #85 P2-5：顶部自动调仓开关只切换已保存配置的 enabled，绝不夹带未保存的折叠草稿；开启前强制二次确认并校验弹窗期间零漂移（L091）。
+  // P2-2 / #85 P2-5 / #103 P2-1：顶部自动调仓开关只切换已保存配置的 enabled，绝不夹带未保存的折叠草稿；开启前强制二次确认并校验弹窗期间零漂移（L091），命中漂移时在折叠区外可见提示并弹窗告警。
   async function toggleEnabled(nextEnabled: boolean) {
     if (vm.busy || vm.unavailable || !state.configured) return;
+    setToggleError(null);
     const snap = { cfg, cfgSig, enabled: cfg.enabled, pair };
     if (nextEnabled) {
       const prompt = [
@@ -160,7 +168,8 @@ export function CrossExRebalanceCard({
         configured: cur.configured,
       });
       if (drift) {
-        setFormError(drift);
+        setToggleError(drift);
+        void dialog.alert(drift, { title: '调仓状态已变更', tone: 'warning' });
         return;
       }
     }
@@ -169,6 +178,7 @@ export function CrossExRebalanceCard({
 
   async function saveDraftRules() {
     if (vm.busy || vm.unavailable || !state.configured) return;
+    setToggleError(null);
     const snap = { cfg, cfgSig, enabled: cfg.enabled, pair };
     const parsed = parseRebalanceConfigDraft(draft, snap.cfg, snap.cfg.enabled);
     if ('error' in parsed) {
@@ -245,6 +255,8 @@ export function CrossExRebalanceCard({
         </button>
       </div>
     </div>
+
+    {toggleError && <p className="err" role="alert">{toggleError}</p>}
 
     {metrics && <div className="cx-rebalance-grid">
       <div className="cx-metric">

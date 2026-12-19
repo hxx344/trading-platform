@@ -215,9 +215,13 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         for (const key of event.funding) {
           if (fundingTimes.delete(key)) changed = true;
         }
-        for (const key of event.mark) {
+        for (let i = 0; i < event.mark.length; i++) {
+          const key = event.mark[i]!;
           const existing = quotes.get(key);
-          deadMarks.set(key, existing?.markAt);
+          const invalidatedMarkAt = event.markTimes && i < event.markTimes.length
+            ? (event.markTimes[i] ?? existing?.markAt)
+            : existing?.markAt;
+          deadMarks.set(key, invalidatedMarkAt);
           changed = true;
         }
         if (changed) { quotesVer++; liveQuotesCache = null; }

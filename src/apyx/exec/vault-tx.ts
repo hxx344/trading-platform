@@ -1132,6 +1132,7 @@ async function recordVaultReceipt(eng: ExecEngineHost, receipt: ApyxVaultTxRecor
       const knownNonce = eng.store.getMeta(verifiedKyberNonceKey(vault));
       if (knownNonce === null || nonce > BigInt(knownNonce)) eng.store.setMeta(verifiedKyberNonceKey(vault), nonce.toString());
     }
+    const keepKyberCanceling = eng.status === 'halted' || eng.haltReason !== null;
     for (const target of targets) {
       const order = eng.store.getKyberOrder(target.orderHash);
       if (!order || !isTrackingKyberStatus(order.status)) continue;
@@ -1151,8 +1152,13 @@ async function recordVaultReceipt(eng: ExecEngineHost, receipt: ApyxVaultTxRecor
           ? `回执块的 Kyber 协议 nonce 仍为下单值 ${nonce}，本单仍可能成交`
           : `回执块的 Kyber 协议 nonce ${nonce} 低于本单的 ${orderNonce}，未证明本单失效`;
         const otherPending = hasPendingVaultKyberCancelFor(eng.store, order, receipt);
-        const error = `${detail}，${otherPending ? '继续核对其他在途撤单' : '可逐单硬撤或重新递增协议 nonce'}`;
-        if (!otherPending && order.status === 'canceling') {
+        const error = `${detail}，${otherPending
+          ? '继续核对其他在途撤单'
+          : (keepKyberCanceling && order.status === 'canceling'
+            ? '停机态保持 canceling，可逐单硬撤或重新递增协议 nonce'
+            : '可逐单硬撤或重新递增协议 nonce')}`;
+        // #104 P1-1（对齐 L1313/L1438/L1484）：停机态保持 status='canceling' 仅清 cancelRequestedAt=null，避免脱离自动补撤与冷启动阻断。
+        if (!otherPending && order.status === 'canceling' && !keepKyberCanceling) {
           eng.store.rollbackKyberCancelingOrder({
             orderHash: order.orderHash, updatedAt: nowMs, error,
           });

@@ -24,18 +24,26 @@ function mockBooks() {
   const streams = new Map();
   const closed = new Map();
   return {
-    start(short, stream) {
+    start(short, stream, pair) {
       const done = Promise.withResolvers();
       closed.set(short, done.promise);
-      streams.set(stream, short);
+      streams.set(stream, { short, pair });
       stream.signal.addEventListener('abort', () => { streams.delete(stream); done.resolve(); }, { once: true });
       stream.write(': ready\n\n');
     },
     closed(short) { return closed.get(short); },
-    push(short, snapshot) {
-      const listeners = [...streams].filter(([, venue]) => venue === short);
+    push(short, snapshot, pair) {
+      const listeners = [...streams].filter(([, meta]) => pair
+        ? meta.pair?.legASymbol === pair.legASymbol && meta.pair?.legBSymbol === pair.legBSymbol
+        : meta.short === short && !meta.pair);
       assert.ok(listeners.length, 'expected active ' + short + ' book subscription');
-      for (const [stream] of listeners) stream.write('data: ' + JSON.stringify({ now: Date.now(), short, ...snapshot }) + '\n\n');
+      for (const [stream] of listeners) {
+        stream.write('data: ' + JSON.stringify({
+          now: Date.now(), short,
+          ...(pair ? { legASymbol: pair.legASymbol, legBSymbol: pair.legBSymbol } : {}),
+          ...snapshot,
+        }) + '\n\n');
+      }
     },
     stop() { for (const stream of streams.keys()) stream.end(); },
   };
@@ -75,15 +83,35 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         gate.rule.supportRpi = flags.supportRpi === true;
         if (fresh && flags.previewAsk) gate.ask = gate.asks[0][0] = flags.previewAsk;
         return { gate, short: applyFunding(quote(short, at - (flags.stale ? 8000 : 0))) };
+      }, ...(flags.readPair ? {} : {}), readPair: async (pair) => {
+        if (flags.readPair) return flags.readPair(pair);
+        const at = Date.now();
+        const mk = (leg, px) => ({
+          ...quote(leg.venue, at),
+          symbol: leg.symbol,
+          bid: px, ask: px, mark: px,
+          bids: [[px, '100000']], asks: [[px, '100000']],
+          rule: {
+            min: '0.1', step: '0.1', minNotional: '5', tick: '0.01', maxLimit: '100000', maxMarket: '40000',
+            defaultLeverage: '5', supportRpi: leg.venue === 'GATE', supportCross: leg.venue !== 'HYPERLIQUID',
+            tiers: [{ min: '0', max: '1000000', maintenance: '0.01', deduction: '0', leverage: leg.venue === 'GATE' ? '25' : '20' }],
+          },
+        });
+        return {
+          gate: mk(pair.legA, pair.legA.symbol.includes('EWY') ? '130' : '6.5'),
+          short: mk(pair.legB, pair.legB.symbol.includes('EWY') ? '130' : '6.5'),
+        };
       } },
-      clientFactory: (_credentials, _fetch, guard) => ({
+      clientFactory: (_credentials, _fetch, guard, _uid, _sock, trackedSymbols) => ({
         async account() {
           if (flags.accountOffline) throw new Error('offline');
+          const syms = trackedSymbols ? [...trackedSymbols()] : [];
+          const leverageBySymbol = Object.fromEntries(syms.map(s => [s, s.includes('GATE') ? leverage.GATE : s.includes('OKX') ? leverage.OKX : leverage.BINANCE]));
           return { at: Date.now(), uid: '31415', available: flags.available, initialMargin: flags.initialMargin,
             maintenanceMargin: flags.maintenanceMargin ?? '0', initialMarginRate: flags.initialMarginRate ?? '0',
             maintenanceMarginRate: flags.maintenanceMarginRate ?? '0', equity: flags.equity ?? '100000',
             positionVersion: flags.positionVersion, positionDetails: flags.positionDetails,
-            leverage: { ...leverage }, positions: { ...positions }, risks: {}, openOrders: flags.openOrders ?? [], openBlocked: flags.openBlocked ?? null };
+            leverage: { ...leverage }, leverageBySymbol, positions: { ...positions }, risks: {}, openOrders: flags.openOrders ?? [], openBlocked: flags.openBlocked ?? null };
         },
         async history() {
           flags.historyReads++;
@@ -2038,7 +2066,7 @@ test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费
 });
 
 test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与自动调仓卡片，1280 / 390', { timeout: 30000 }, async t => {
-  const { site, service } = await tradingSite(t);
+  const { site, service, books } = await tradingSite(t);
   await service.command('setup', {
     confirm: true, requestId: 'multi-pair-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' },
@@ -2072,6 +2100,33 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   await page.locator('.cx-rebalance').waitFor();
   await page.getByRole('button', { name: '一键立即对齐' }).waitFor();
   await page.getByText('调仓规则设置（收盘窗口 / 偏离阈值 / 超档保护）').waitFor();
+
+  // 切换到 BN KORU 空 + Gate EWY 多 (1:3)，验证真实档数(20/100)、右列 Gate 含 RPI、折算股数均价、实时杠杆与 Maker 文案
+  const ewyBooksSub = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
+  await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
+  await ewyBooksSub;
+  const now = Date.now();
+  books.push('BINANCE', {
+    gate: { at: now, bids: [['6.5', '1000']], asks: [['6.51', '1000']] },
+    hedge: { at: now, bids: [['129.9', '200'], ['120', '2000']], asks: [['130', '200'], ['140', '2000']] },
+    rpi: { at: now, bids: [['129.95', '200']], asks: [['129.98', '200']] },
+    withdrawn: { gate: 0, rpi: 0, hedge: 0 },
+  }, { legASymbol: 'BINANCE_FUTURE_KORU_USDT', legBSymbol: 'GATE_FUTURE_EWY_USDT' });
+  const quotePanel = page.locator('.cx-quotes');
+  const headCols = quotePanel.locator('.cx-depth thead th');
+  await headCols.nth(1).getByText('WS · 20 档').waitFor();
+  await headCols.nth(2).getByText('WS · 100 档').waitFor();
+  await headCols.nth(3).getByText('Gate 含 RPI').waitFor();
+  await headCols.nth(3).getByText('WS · 100 档').waitFor();
+  // 右列按折算后股数算均价（未按主腿股数吃进 140 第二档）
+  const buyRow = quotePanel.locator('.cx-depth tbody tr').filter({ hasText: '买入均价' }).locator('td');
+  await buyRow.nth(1).getByText('130').waitFor();
+  await buyRow.nth(2).getByText('129.98').waitFor();
+  await page.locator('.cx-ticket').getByText('20× / 25×').waitFor();
+  // 切换 Maker + IOC，明确显示 BN KORU 空挂单、Gate EWY 多 IOC 对冲
+  await page.getByRole('button', { name: /普通 Maker 挂单 \+ IOC 对冲/ }).click();
+  await page.locator('.cx-ticket').getByText(/在 BN KORU 空 挂普通限价单（POC）.*立即在 Gate EWY 多 限价 IOC 对冲/).waitFor();
+  await layout(page, '1280-multi-pair-ewy');
 
   // 打开自定义选择器并选择仅逐仓 Hyperliquid 合约，验证清晰提示
   await page.getByRole('button', { name: /自定义/ }).click();

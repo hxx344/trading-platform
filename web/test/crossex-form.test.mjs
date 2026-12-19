@@ -39,6 +39,17 @@ test('两套整盘不相加，各自与同一空腿按本批取价，差一最�
   assert.equal(compareDepth(null, null, hedge, '0', '10').short.sellVwap, undefined);
 });
 
+test('compareDepth 支持异标的按各自本批股数算对冲腿与对冲腿 Gate RPI 均价', () => {
+  const legA = { at: 10000, bids: [['6.5', '1000']], asks: [['6.6', '1000']] };
+  const legB = { at: 10000, bids: [['125', '200'], ['120', '1000']], asks: [['126', '200'], ['130', '1000']] };
+  const rpiB = { at: 10000, bids: [['125.5', '200'], ['121', '1000']], asks: [['125.8', '200'], ['129', '1000']] };
+  // legA=1000 股、legB/rpiB=150 股：不应按 1000 股吃进第二档
+  const view = compareDepth(legA, rpiB, legB, '1000', '4', '150', '150');
+  assert.equal(view.ordinary.sellVwap, '6.500000000000');
+  assert.equal(view.short.buyVwap, '126.000000000000');
+  assert.equal(view.reference.buyVwap, '125.800000000000');
+});
+
 test('推送不续期，普通盘只能回退到独立且新鲜的 REST，含 RPI 无替代', () => {
   const book = { at: 10000, bids: [['9', '2']], asks: [['10', '2']] };
   const rest = { ...book, at: 11000 };

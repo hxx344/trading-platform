@@ -1,8 +1,8 @@
 import type { ReactNode } from 'react';
 import type { Quote, Market } from '../../../src/crossex/market.ts';
-import { baseCoinOf, formatLegShort, isLegacyKoruPair, quoteCoinOf } from '../../../src/crossex/pair.ts';
+import { baseCoinOf, formatLegShort, isLegacyKoruPair, pairKey, quoteCoinOf, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
-import type { PairConfig, Preview, ShortVenue } from '../../../src/crossex/types.ts';
+import type { PairConfig, Preview, ShortVenue, Venue } from '../../../src/crossex/types.ts';
 import { displayBook, useCrossExBooks } from './use-crossex-books.ts';
 import { clock, stamp } from '../labels.ts';
 import { num, VENUE } from './crossex-form.ts';
@@ -39,36 +39,51 @@ function bookTime(at?: number) {
   return date.toTimeString().slice(0, 8) + '.' + String(date.getMilliseconds()).padStart(3, '0');
 }
 
+const WS_LIMIT: Partial<Record<Venue, number>> = { GATE: 100, BINANCE: 20, OKX: 5, BYBIT: 50, HYPERLIQUID: 40 };
+
 export function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair }: {
   market: Market; pricing: Pricing | null; now: number; short: ShortVenue; feeBps?: string; retired: boolean; preview: Preview | null; pair?: PairConfig;
 }) {
   const isLegacy = !pair || isLegacyKoruPair(pair);
+  const legAVenue: Venue = isLegacy || !pair ? 'GATE' : pair.legA.venue;
+  const legBVenue: Venue = isLegacy || !pair ? short : pair.legB.venue;
   const bookPair = !isLegacy && pair ? { legASymbol: pair.legA.symbol, legBSymbol: pair.legB.symbol } : undefined;
   const switching = isLegacy
     ? short !== market.short.venue
     : Boolean(pair && (market.gate.symbol !== pair.legA.symbol || market.short.symbol !== pair.legB.symbol));
   const { frame, time, status, withdrawn } = useCrossExBooks(short, now, !retired, bookPair);
+  const rpiSym = bookPair ? (legAVenue === 'GATE' ? bookPair.legASymbol : bookPair.legBSymbol) : '';
   const gateWithdrawn = bookPair ? (withdrawn[`A:${bookPair.legASymbol}`] ?? 0) : withdrawn.gate;
-  const rpiWithdrawn = bookPair ? (withdrawn[`R:${bookPair.legASymbol}`] ?? 0) : withdrawn.rpi;
+  const rpiWithdrawn = bookPair ? (withdrawn[`R:${rpiSym}`] ?? 0) : withdrawn.rpi;
   const hedgeWithdrawn = bookPair ? (withdrawn[`B:${bookPair.legBSymbol}`] ?? 0) : (withdrawn[short] ?? 0);
   const gate = displayBook(frame?.gate ?? null, switching ? null : market.gate, time, gateWithdrawn);
   const rpi = displayBook(frame?.rpi ?? null, null, time, rpiWithdrawn);
   const hedge = displayBook(frame?.hedge ?? null, switching ? null : market.short, time, hedgeWithdrawn);
   const expired = pricing && time >= pricing.expiresAt;
-  const previewQty = preview && preview.expiresAt > time && preview.plan.short === short ? preview.pricing.next : null;
+  const previewMatches = Boolean(preview && preview.expiresAt > time && (
+    isLegacy || !pair ? preview.plan.short === short : pairKey(resolvePair(preview.plan)) === pairKey(pair)
+  ));
+  const previewQty = previewMatches ? preview!.pricing.next : null;
+  const previewNextB = previewMatches ? (preview!.pricing.nextB ?? null) : null;
   const next = !switching && !expired && feeBps && pricing ? previewQty ?? pricing.next : '0';
+  const nextB = !switching && !expired && feeBps && pricing ? previewNextB ?? pricing.nextB ?? null : null;
+  const showRpiA = isLegacy || (legAVenue === 'GATE' && market.gate.rule?.supportRpi !== false);
+  const showRpiB = !isLegacy && legAVenue !== 'GATE' && legBVenue === 'GATE' && market.short.rule?.supportRpi !== false;
+  const showRpiCol = showRpiA || showRpiB;
+  const legBQty = nextB ?? next;
   const { ordinary, reference, short: other, regular, inclusive, fee, pnl } =
-    compareDepth(gate.book, rpi.book, hedge.book, next, feeBps ?? '0');
-  const showRpiCol = isLegacy || (pair?.legA.venue === 'GATE' && market.gate.rule?.supportRpi !== false);
+    compareDepth(gate.book, rpi.book, hedge.book, next, feeBps ?? '0', legBQty, showRpiB ? legBQty : next);
   const legATitle = !isLegacy && pair ? `${formatLegShort(pair.legA)} · ${quoteCoinOf(pair.legA.symbol) ?? 'USD'}` : 'Gate 普通';
   const legBTitle = !isLegacy && pair ? `${formatLegShort(pair.legB)} · ${quoteCoinOf(pair.legB.symbol) ?? 'USD'}` : VENUE[short];
   const columns = [
-    { name: legATitle, feed: gate, depth: ordinary, limit: 100 },
-    ...(showRpiCol ? [{ name: 'Gate 含 RPI', feed: rpi, depth: reference, limit: 100 }] : []),
-    { name: legBTitle, feed: hedge, depth: other, limit: hedge.source === 'WS' ? (short === 'BINANCE' ? 20 : 5) : 100 },
+    { name: legATitle, feed: gate, depth: ordinary, limit: WS_LIMIT[legAVenue] ?? 100, qty: next },
+    ...(showRpiA ? [{ name: 'Gate 含 RPI', feed: rpi, depth: reference, limit: 100, qty: next }] : []),
+    { name: legBTitle, feed: hedge, depth: other, limit: WS_LIMIT[legBVenue] ?? 100, qty: legBQty },
+    ...(showRpiB ? [{ name: 'Gate 含 RPI', feed: rpi, depth: reference, limit: 100, qty: legBQty }] : []),
   ];
   const skew = regular.skew || inclusive.skew;
-  const gateSkew = showRpiCol && gate.book && rpi.book && Math.abs(gate.book.at - rpi.book.at) > 2000;
+  const gateRefBook = showRpiA ? gate.book : hedge.book;
+  const gateSkew = showRpiCol && gateRefBook && rpi.book && Math.abs(gateRefBook.at - rpi.book.at) > 2000;
   const value = (v?: string | null) => num(v, 2);
   const spread = (v?: string) => v ? value(v) + ' bp' : '—';
   const notionalPair = Boolean(!isLegacy && pair?.ratioMode === 'notional');
@@ -77,7 +92,7 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
       <small className={status ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}{isLegacy ? 'USDT / 股' : '各腿原计价币 / 股'} · 本地时间</small>
     </div>
     <div className="panel-body">
-      <div className="cx-line"><b>{previewQty ? '预览首批' : '试算本批'} {next === '0' ? '—' : num(next, 8)} 股</b>
+      <div className="cx-line"><b>{previewQty ? '预览首批' : '试算本批'} {next === '0' ? '—' : num(next, 8)} 股{!isLegacy && next !== '0' && nextB ? ` / ${num(nextB, 8)} 股` : ''}</b>
         <span>{isLegacy ? `开仓买 Gate、卖 ${VENUE[short]}，平仓反向` : pair ? `${formatLegShort(pair.legA)} + ${formatLegShort(pair.legB)}（1:${pair.ratio} ${pair.ratioMode === 'notional' ? '名义' : '同量'}）` : ''}</span></div>
       <table className="cx-compare cx-depth" aria-label="双腿盘口对照">
         <thead><tr><th scope="col">原生深度</th>{columns.map(({ name, feed, limit }) =>
@@ -91,15 +106,16 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
           <tr><th scope="row">点差 · bp</th>{columns.map(({ name, depth }) => <td key={name}>{value(depth?.width)}</td>)}</tr>
           {(['buyVwap', 'sellVwap'] as const).map(side =>
             <tr key={side}><th scope="row">{side === 'buyVwap' ? '买入' : '卖出'}均价</th>
-              {columns.map(({ name, depth }) => <td key={name}>
-                {depth && next !== '0' && !depth[side] ? <span className="cx-warn">深度不足</span> : num(depth?.[side], 6)}
+              {columns.map(({ name, depth, qty }) => <td key={name}>
+                {depth && qty !== '0' && !depth[side] ? <span className="cx-warn">深度不足</span> : num(depth?.[side], 6)}
               </td>)}
             </tr>)}
           {!notionalPair && (['open', 'close'] as const).map(side =>
             <tr key={side} className="cx-pair"><th scope="row">{side === 'open' ? '开仓' : '平仓'}价差</th>
               <td><b>{spread(regular[side]?.spreadBps)}</b></td>
-              {showRpiCol && <td>{spread(inclusive[side]?.spreadBps)}</td>}
+              {showRpiA && <td>{spread(inclusive[side]?.spreadBps)}</td>}
               <td className="muted">{side === 'open' ? '卖出开空' : '买入平空'}</td>
+              {showRpiB && <td className="muted">—</td>}
             </tr>)}
           {notionalPair && <tr className="cx-pair"><th scope="row">配比偏差</th>
             <td colSpan={columns.length}><b>{pricing?.worstBps ? `${num(pricing.worstBps, 2)} bp` : '—'}</b> <small className="muted">（异标的按名义比例 1:{pair?.ratio} 核对，非绝对价差）</small></td>

@@ -66,7 +66,11 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
           <button aria-pressed={draft.mode === 'rpi'} disabled={!rpiSupported} title={rpiSupported ? undefined : '主腿不支持 RPI 挂单'} aria-label={'RPI 挂单 + ' + hedgeTag + ' 对冲'} onClick={() => edit({ mode: 'rpi' })}>RPI + {hedgeTag}</button>
         </div>
         {!rpiSupported && <small className="muted">当前主腿合约不支持 RPI，已禁用该选项。</small>}
-        {maker && <small className="muted">{draft.mode === 'maker' ? '普通限价只挂单（POC），无需 RPI 权限。' : '需 RPI 做市权限。'}拒单不换模式，成交后立即在 {isLegacyPair ? VENUE[draft.short] : VENUE[activePair.legB.venue]} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}，单次挂单最长 {MAKER_TTL_MS / 1000} 秒，零头最多累计 {MAKER_DUST_MS / 1000} 秒。</small>}
+        {maker && <small className="muted">{isLegacyPair
+          ? (draft.mode === 'maker' ? '普通限价只挂单（POC），无需 RPI 权限。' : '需 RPI 做市权限。')
+          : (draft.mode === 'maker'
+            ? `在 ${formatLegShort(activePair.legA)} 挂普通限价单（POC），无需 RPI 权限。`
+            : `在 ${formatLegShort(activePair.legA)} 挂 RPI 单，需 RPI 做市权限。`)}拒单不换模式，成交后立即在 {isLegacyPair ? VENUE[draft.short] : formatLegShort(activePair.legB)} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}，单次挂单最长 {MAKER_TTL_MS / 1000} 秒，零头最多累计 {MAKER_DUST_MS / 1000} 秒。</small>}
         <div className="cx-line">
           {opening ? <div className="cx-seg">
             <button aria-pressed={amount} onClick={() => edit({ unit: 'amount' })}>按金额折算</button>

@@ -210,13 +210,14 @@ export function createBookStream(socket: SocketFactory = url => new WebSocket(ur
     for (const client of clients.values()) {
       const pA = parseSymbolInfo(client.legA);
       const pB = parseSymbolInfo(client.legB);
+      const rpiTarget = pA?.venue === 'GATE' ? client.legA : pB?.venue === 'GATE' ? client.legB : null;
       if (pA && isSupportedWsVenue(pA.venue)) {
         needed.add(feedKey(pA.venue, client.legA));
-        if (pA.venue === 'GATE') needed.add(feedKey('RPI', client.legA));
       }
       if (pB && isSupportedWsVenue(pB.venue)) {
         needed.add(feedKey(pB.venue, client.legB));
       }
+      if (rpiTarget) needed.add(feedKey('RPI', rpiTarget));
     }
     for (const [key, feed] of feeds) {
       if (needed.has(key)) continue;
@@ -243,8 +244,9 @@ export function createBookStream(socket: SocketFactory = url => new WebSocket(ur
       if (!frame) {
         const pA = parseSymbolInfo(client.legA);
         const pB = parseSymbolInfo(client.legB);
+        const rpiTarget = pA?.venue === 'GATE' ? client.legA : pB?.venue === 'GATE' ? client.legB : null;
         const gateBook = pA && isSupportedWsVenue(pA.venue) ? read(pA.venue, client.legA, now) : null;
-        const rpiBook = pA?.venue === 'GATE' ? read('RPI', client.legA, now) : null;
+        const rpiBook = rpiTarget ? read('RPI', rpiTarget, now) : null;
         const hedgeBook = pB && isSupportedWsVenue(pB.venue) ? read(pB.venue, client.legB, now) : null;
         const data: BookFrame = {
           now, short: client.short,
@@ -252,7 +254,7 @@ export function createBookStream(socket: SocketFactory = url => new WebSocket(ur
           gate: gateBook, rpi: rpiBook, hedge: hedgeBook,
           withdrawn: {
             gate: pA && isSupportedWsVenue(pA.venue) ? feeds.get(feedKey(pA.venue, client.legA))?.withdrawn ?? 0 : 0,
-            rpi: pA?.venue === 'GATE' ? feeds.get(feedKey('RPI', client.legA))?.withdrawn ?? 0 : 0,
+            rpi: rpiTarget ? feeds.get(feedKey('RPI', rpiTarget))?.withdrawn ?? 0 : 0,
             hedge: pB && isSupportedWsVenue(pB.venue) ? feeds.get(feedKey(pB.venue, client.legB))?.withdrawn ?? 0 : 0,
           },
         };

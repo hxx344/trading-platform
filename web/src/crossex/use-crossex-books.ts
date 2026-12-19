@@ -80,10 +80,11 @@ export function useCrossExBooks(
             || ![frame.gate, frame.rpi, frame.hedge].every(validBook)) return;
           // 缓冲的旧帧不能把行情时钟拨回。页面时钟也会在推送停滞时继续推进。
           clockOffset.current = Math.max(clockOffset.current, frame.now - Date.now());
+          const rpiSym = pair ? (pair.legASymbol.startsWith('GATE_') ? pair.legASymbol : pair.legBSymbol) : '';
           for (const key of ['gate', 'rpi', 'hedge'] as const) {
             const book = frame[key];
             const bucket = pair
-              ? (key === 'gate' ? `A:${pair.legASymbol}` : key === 'rpi' ? `R:${pair.legASymbol}` : `B:${pair.legBSymbol}`)
+              ? (key === 'gate' ? `A:${pair.legASymbol}` : key === 'rpi' ? `R:${rpiSym}` : `B:${pair.legBSymbol}`)
               : (key === 'hedge' ? short : key);
             const at = frame.withdrawn?.[key];
             if (Number.isSafeInteger(at) && at <= frame.now + 1000) {

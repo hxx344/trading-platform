@@ -220,6 +220,7 @@ export function computePairPricing(
       nextB = new D(0);
     }
   }
+  result.nextB = nextB.toFixed();
   const minB = minQty(qB.rule, refPriceB, opening);
   if (nextB.lt(minB)) {
     result.errors.push(`对冲腿计算量 ${nextB.toFixed()} 低于最小下单量 ${minB.toFixed()}，请适当增大本批金额`);

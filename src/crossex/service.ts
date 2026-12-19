@@ -274,9 +274,15 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     if (!creds || fingerprint(creds) !== book.state.binding?.fingerprint) throw conflict('请重新核对 CrossEx 专用凭据，连接已失效');
     return creds;
   }
-  function client(guard?: () => void) {
+  function client(guard?: () => void, extraSymbols?: readonly string[]) {
     const credentials = connected();
-    const tracked = () => collectTrackedSymbols(currentActivePair(), book.state.owned, book.state.ownedBySymbol);
+    const tracked = () => [
+      ...new Set([
+        ...collectTrackedSymbols(currentActivePair(), book.state.owned, book.state.ownedBySymbol),
+        ...(book.state.leverage?.symbol ? [book.state.leverage.symbol] : []),
+        ...(extraSymbols ?? []),
+      ]),
+    ];
     return clientFactory(credentials, undefined, () => {
       assertActive();
       if (blocked() || !guard || fingerprint(connected()) !== fingerprint(credentials)) throw conflict('连接或执行授权已变化');
@@ -366,7 +372,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       async function privateView(): Promise<State['account']> {
         try {
           if (!binding && !readCredentials(dir)) return null;
-          const api = client(), read = reads.begin(), watch = read?.watch;
+          const api = client(undefined, [viewPair.legA.symbol, viewPair.legB.symbol]), read = reads.begin(), watch = read?.watch;
           const readBindingVersion = book.state.bindingVersion;
           try {
             const accountTask = api.account(watch).then(value => {
@@ -496,7 +502,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const isLegacy = isLegacyKoruPair(pair);
     const [quotes, account] = await Promise.all([
       !isLegacy && market.readPair ? market.readPair(pair, true) : market.read(plan.short, true),
-      client().account(),
+      client(undefined, [pair.legA.symbol, pair.legB.symbol]).account(),
     ]);
     if (book.revision !== revision || commanding || working) throw conflict('账户或任务有变更，请重新预览');
     requirePlan(book.state, account, plan, now());
@@ -532,7 +538,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const readPairMarket = () => !isLegacyKoruPair(pair) && market.readPair
       ? market.readPair(pair, true)
       : market.read(pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', true);
-    const [quotes, account] = await Promise.all([readPairMarket(), client().account()]);
+    const [quotes, account] = await Promise.all([
+      readPairMarket(),
+      client(undefined, [pair.legA.symbol, pair.legB.symbol]).account(),
+    ]);
     if (book.revision !== revision || commanding || working) throw conflict('账户或持仓已变更，请重新预览');
     requireOwned(book.state, account, now());
     const rebState = book.state.rebalance ?? emptyRebalanceState();
@@ -1042,7 +1051,12 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         rebalancePreviews.delete(item.view.previewId);
         let dispatched = false;
         try {
-          const msg = await executeRebalance(runtime, item.view.metrics.pair, {
+          const rebPair = item.view.metrics.pair;
+          const rebRuntime: Runtime = {
+            ...runtime,
+            client: guard => client(guard, [rebPair.legA.symbol, rebPair.legB.symbol]),
+          };
+          const msg = await executeRebalance(rebRuntime, rebPair, {
             auto: false,
             onDispatched: () => { dispatched = true; },
             assertCanSend: assertNotPreempted,
@@ -1157,7 +1171,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         : market.readQuote
           ? await market.readQuote(venue, { fresh: true, capacity: false, funding: false })
           : await market.read(venue === 'OKX' ? 'OKX' : 'BINANCE', true);
-      const account = await client().account();
+      const account = await client(undefined, [requestedSymbol]).account();
       const liveLev = accountLevFor(account, requestedSymbol) ?? '';
       const livePos = accountPosFor(account, requestedSymbol);
       const checkLeverage = (dispatch: boolean) => {

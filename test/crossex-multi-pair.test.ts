@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { nyseMarketCloseInfo } from '../src/market/nyse-calendar.ts';
 import { createCatalog, filterCatalogRows } from '../src/crossex/catalog.ts';
+import { createBookStream } from '../src/crossex/books.ts';
 import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { executePairBatch } from '../src/crossex/generic-exec.ts';
 import { computePairPricing } from '../src/crossex/pair-pricing.ts';
@@ -795,4 +796,92 @@ test('R3 增量复审回归：setup 通配符不向 readLeverage 传 * 且首片
   assert.equal(dispatched, false);
   assert.equal(book.state.rebalance?.pending ?? null, null);
   assert.equal(book.state.rebalance?.lastResult?.status, 'failed');
+});
+
+test('通用双腿盘口与杠杆回归：pricing.nextB、Gate 对冲腿订阅 RPI、切新组合查询实时杠杆', async t => {
+  const pair: PairConfig = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x')!;
+  const now = Date.parse('2026-12-20T00:00:00Z');
+  // 1. computePairPricing 返回折算后的 nextB
+  const mkt: Market = {
+    gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '6.5', now),
+    short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '130', now),
+  };
+  const plan: Plan = {
+    action: 'open', short: 'BINANCE', mode: 'maker',
+    qty: '1000', slice: '1000', intervalSec: 60,
+    spreadBps: '0', slippageBps: '20', feeBps: '4', dividend: '0',
+    capital: '100000', gateLeverage: '20', shortLeverage: '25',
+    pair, legALeverage: '20', legBLeverage: '25',
+  };
+  const pricing = computePairPricing(mkt, plan, accountOf(now, {
+    leverageBySymbol: { BINANCE_FUTURE_KORU_USDT: '20', GATE_FUTURE_EWY_USDT: '25' },
+  }), {}, now);
+  assert.equal(pricing.next, '1000');
+  // 1000 * 6.5 * 3 / 130 = 150
+  assert.equal(pricing.nextB, '150');
+
+  // 2. createBookStream 在 Gate 位于 legB 时也订阅 futures.rpi_order_book
+  const sent: Array<{ url: string; msg: string }> = [];
+  const fakeSocket = (url: string) => {
+    const ws = {
+      onopen: null as null | (() => void),
+      onclose: null as null | (() => void),
+      onerror: null as null | (() => void),
+      onmessage: null as null | ((e: { data: string }) => void),
+      send(msg: string) { sent.push({ url, msg }); },
+      close() {},
+    };
+    queueMicrotask(() => ws.onopen?.());
+    return ws as unknown as WebSocket;
+  };
+  const bs = createBookStream(fakeSocket, async () => Response.json({ quanto_multiplier: '0.01', enable_decimal: false }));
+  t.after(() => bs.stop());
+  const ac = new AbortController();
+  bs.start('BINANCE', {
+    closed: false, signal: ac.signal, needsDrain: false, pendingBytes: 0,
+    write() {}, end() {}, destroy() {},
+  } as unknown as Parameters<typeof bs.start>[1], {
+    legASymbol: 'BINANCE_FUTURE_KORU_USDT',
+    legBSymbol: 'GATE_FUTURE_EWY_USDT',
+  });
+  await new Promise(r => setTimeout(r, 20));
+  ac.abort();
+  bs.stop();
+  assert.ok(sent.some(x => x.msg.includes('futures.order_book') && x.msg.includes('EWY_USDT')));
+  assert.ok(sent.some(x => x.msg.includes('futures.rpi_order_book') && x.msg.includes('EWY_USDT')));
+
+  // 3. service.state(..., { pair }) 未持久化 activePair 时也向 trackedSymbols 传入 viewPair 合约，读出 Gate EWY 杠杆
+  const dir = mkdtempSync(join(tmpdir(), 'cx-tracked-view-'));
+  const seenTracked: string[][] = [];
+  const svc = openCrossEx({
+    dir,
+    assertWriter() {},
+    holdLocks: async () => ({ release() {} }),
+    market: {
+      async read() { return mkt; },
+      async readPair() { return mkt; },
+    },
+    clientFactory: (_creds, _fetch, _guard, _uid, _sock, trackedSymbols) => ({
+      async account() {
+        const syms = trackedSymbols ? [...trackedSymbols()] : [];
+        seenTracked.push(syms);
+        return accountOf(Date.now(), {
+          leverageBySymbol: Object.fromEntries(syms.map(s => [s, s.includes('EWY') ? '25' : '20'])),
+        });
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async place() { return '1'; },
+      async lookup() { return null; },
+      async proveMissing() {},
+      async setLeverage() {},
+    }),
+  });
+  t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+  await svc.command('setup', {
+    confirm: true, requestId: 'setup-tracked', bindingVersion: (await svc.state('BINANCE')).bindingVersion,
+    credentials: { key: 'k-0123456789', secret: 's-0123456789' },
+  }, 'tester');
+  const st = await svc.state('BINANCE', 'tester', { pair });
+  assert.equal(st.account?.leverageBySymbol?.GATE_FUTURE_EWY_USDT, '25');
+  assert.ok(seenTracked.some(list => list.includes('GATE_FUTURE_EWY_USDT') && list.includes('BINANCE_FUTURE_KORU_USDT')));
 });

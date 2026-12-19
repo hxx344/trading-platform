@@ -13,7 +13,7 @@ export interface Margin {
 }
 export interface Pricing {
   errors: string[]; waitForSpread: boolean; expiresAt: number;
-  next: string; batches: number | null; step: string | null;
+  next: string; nextB?: string; batches: number | null; step: string | null;
   gateLimit: string | null; shortLimit: string | null; shortEstimate: string | null; worstBps: string | null;
   open: Trade | null; close: Trade | null;
   gate: Margin | null; short: Margin | null;
@@ -99,19 +99,27 @@ function trade(gate: Fill | null, short: Fill | null, opening: boolean, qty: Dec
 }
 
 // 只读对照沿用整批逐档取价与费用公式。只接受已确定的本批量，不推算批次或限价。
-export function compareDepth(gate: Book | null, rpi: Book | null, hedge: Book | null, next: string, feeBps: string) {
-  const qty = new D(next);
-  function depth(book: Book | null) {
+export function compareDepth(
+  gate: Book | null,
+  rpi: Book | null,
+  hedge: Book | null,
+  next: string,
+  feeBps: string,
+  hedgeNext = next,
+  rpiNext = next,
+) {
+  const qty = new D(next), hedgeQty = new D(hedgeNext), rpiQty = new D(rpiNext);
+  function depth(book: Book | null, size: Decimal) {
     if (!book) return null;
-    const buy = qty.gt(0) ? fill(book.asks, qty) : null;
-    const sell = qty.gt(0) ? fill(book.bids, qty) : null;
+    const buy = size.gt(0) ? fill(book.asks, size) : null;
+    const sell = size.gt(0) ? fill(book.bids, size) : null;
     const ask = new D(book.asks[0][0]), bid = new D(book.bids[0][0]);
     return {
-      buy, sell, buyVwap: buy?.value.div(qty).toFixed(12), sellVwap: sell?.value.div(qty).toFixed(12),
+      buy, sell, buyVwap: buy?.value.div(size).toFixed(12), sellVwap: sell?.value.div(size).toFixed(12),
       width: ask.minus(bid).times(20000).div(ask.plus(bid)).toFixed(8),
     };
   }
-  const ordinary = depth(gate), reference = depth(rpi), short = depth(hedge);
+  const ordinary = depth(gate, qty), reference = depth(rpi, rpiQty), short = depth(hedge, hedgeQty);
   function pair(book: Book | null, long: ReturnType<typeof depth>) {
     const skew = !!book && !!hedge && Math.abs(book.at - hedge.at) > 2000;
     if (!long || !short || skew) return { skew, open: null, close: null };

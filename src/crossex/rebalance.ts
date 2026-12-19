@@ -15,13 +15,16 @@ import {
   accountMaxLevFor,
   accountRisksFor,
   closeOrderSide,
+  DEFAULT_REBALANCE_CONFIG,
   fxRateForCoin,
   openOrderSide,
   ownedQtyFor,
   ownedSymbolMap,
   quoteCoinOf,
+  REBALANCE_LIMITS,
   setOwnedSymbol,
 } from './pair.ts';
+export { DEFAULT_REBALANCE_CONFIG, REBALANCE_LIMITS };
 import type {
   Account,
   Intent,
@@ -42,19 +45,6 @@ const TIER_SAFETY_BUFFER = new D('0.98');
 const MAX_REBALANCE_SLICES = 5;
 const REBALANCE_COOLDOWN_MS = 60_000;
 
-export const DEFAULT_REBALANCE_CONFIG: RebalanceConfig = {
-  enabled: false,
-  mode: 'close',
-  windowStartBeforeCloseMin: 45,
-  windowEndBeforeCloseMin: 2,
-  intervalMin: 60,
-  minDriftPct: 2,
-  minDeltaUsd: 50,
-  forceDeltaUsd: 500,
-  slippageBps: 30,
-  tierGuard: 'cap',
-};
-
 export const emptyRebalanceState = (): RebalanceState => ({
   config: { ...DEFAULT_REBALANCE_CONFIG },
   lastAutoNyDate: null,
@@ -70,8 +60,9 @@ export function parseRebalanceConfig(raw: unknown, current: RebalanceConfig = DE
     throw new ContractError(400, 'invalid_rebalance_config', '调仓配置须为对象');
   }
   const input = raw as Record<string, unknown>;
-  const num = (key: string, min: number, max: number, integer = false): number => {
-    const val = input[key] === undefined ? current[key as keyof RebalanceConfig] : input[key];
+  const num = (key: keyof typeof REBALANCE_LIMITS, integer = false): number => {
+    const { min, max } = REBALANCE_LIMITS[key];
+    const val = input[key] === undefined ? current[key] : input[key];
     if (typeof val !== 'number' || !Number.isFinite(val) || val < min || val > max || (integer && !Number.isInteger(val))) {
       throw new ContractError(400, 'invalid_rebalance_config', `调仓参数 ${key} 超出合法范围（${min}–${max}）`);
     }
@@ -85,8 +76,8 @@ export function parseRebalanceConfig(raw: unknown, current: RebalanceConfig = DE
   if (tierGuard !== 'cap' && tierGuard !== 'trim_anchor') {
     throw new ContractError(400, 'invalid_rebalance_config', '超档位保护仅支持安全封顶（cap）或减锚腿对齐（trim_anchor）');
   }
-  const windowStartBeforeCloseMin = num('windowStartBeforeCloseMin', 5, 60, true);
-  const windowEndBeforeCloseMin = num('windowEndBeforeCloseMin', 1, 30, true);
+  const windowStartBeforeCloseMin = num('windowStartBeforeCloseMin', true);
+  const windowEndBeforeCloseMin = num('windowEndBeforeCloseMin', true);
   if (windowStartBeforeCloseMin <= windowEndBeforeCloseMin) {
     throw new ContractError(400, 'invalid_rebalance_config', '收盘前开启分钟须大于结束分钟');
   }
@@ -95,11 +86,11 @@ export function parseRebalanceConfig(raw: unknown, current: RebalanceConfig = DE
     mode,
     windowStartBeforeCloseMin,
     windowEndBeforeCloseMin,
-    intervalMin: num('intervalMin', 5, 1440, true),
-    minDriftPct: num('minDriftPct', 0.5, 20),
-    minDeltaUsd: num('minDeltaUsd', 10, 10_000),
-    forceDeltaUsd: num('forceDeltaUsd', 50, 100_000),
-    slippageBps: num('slippageBps', 5, 300),
+    intervalMin: num('intervalMin', true),
+    minDriftPct: num('minDriftPct'),
+    minDeltaUsd: num('minDeltaUsd'),
+    forceDeltaUsd: num('forceDeltaUsd'),
+    slippageBps: num('slippageBps'),
     tierGuard,
   };
 }
@@ -245,8 +236,8 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   // 减仓方向（legB 超配）：永远 reduceOnly 放行，保留至少 1 个 step 防误清零反手
   if (deltaB.lt(0)) {
     const ruleB = market.short.rule;
-    if (!ruleB || !market.short.bid || !market.short.ask) {
-      return { ...filled, ready: false, blockedReason: '对冲腿盘口或规则不可用' };
+    if (!ruleB || !market.short.bid || !market.short.ask || stale(market.short.at, now, 6000) || stale(market.short.ruleAt, now, 30_000)) {
+      return { ...filled, ready: false, blockedReason: '对冲腿盘口或规则缺失或已过期' };
     }
     const side = closeOrderSide(pair.legB.side);
     const rawQty = absDelta.div(markB.times(fxB));
@@ -297,6 +288,9 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
     }
   }
   if (account?.openBlocked) {
+    maxSafeAddUsd = new D(0);
+    cappedByRisk = true;
+    cappedReason = account.openBlocked;
     if (config.tierGuard === 'cap') {
       return { ...filled, cappedByRisk: true, cappedReason: account.openBlocked, blockedReason: account.openBlocked };
     }
@@ -305,8 +299,8 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   // 若触顶且用户显式选择减锚腿对齐（trim_anchor）
   const ruleA = market.gate.rule;
   if (cappedByRisk && config.tierGuard === 'trim_anchor' && maxSafeAddUsd.lt(config.minDeltaUsd)) {
-    if (!ruleA || !market.gate.bid || !market.gate.ask) {
-      return { ...filled, ready: false, blockedReason: '锚腿盘口或规则不可用' };
+    if (!ruleA || !market.gate.bid || !market.gate.ask || stale(market.gate.at, now, 6000) || stale(market.gate.ruleAt, now, 30_000)) {
+      return { ...filled, ready: false, blockedReason: '锚腿盘口或规则缺失或已过期' };
     }
     const desiredLegANotional = pair.ratioMode === 'qty'
       ? absB.div(pair.ratio).times(markA).times(fxA)
@@ -336,8 +330,11 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   }
 
   const ruleB = market.short.rule;
-  if (!ruleB || !market.short.bid || !market.short.ask) {
-    return { ...filled, ready: false, blockedReason: '对冲腿盘口或规则不可用' };
+  if (!ruleB || !market.short.bid || !market.short.ask || stale(market.short.at, now, 6000) || stale(market.short.ruleAt, now, 30_000)) {
+    return { ...filled, ready: false, blockedReason: '对冲腿盘口或规则缺失或已过期' };
+  }
+  if (market.short.capacityError || stale(market.short.capacityAt, now, 6000)) {
+    return { ...filled, ready: false, blockedReason: market.short.capacityError ?? '对冲腿开仓容量已过期' };
   }
   const side = openOrderSide(pair.legB.side);
   const px = side === 'BUY'
@@ -460,9 +457,14 @@ export async function resolvePendingRebalance(runtime: Runtime): Promise<string>
     if (!order) continue;
     if (order.terminal) {
       book.update(s => finalizePendingDraft(s, pending, order, now(), Boolean(pending.auto)));
-      const acc = await api.account();
-      requireOwned(book.state, acc, now());
-      return `已核清调仓委托 ${order.id}（成交 ${order.filled}）`;
+      try {
+        const acc = await api.account();
+        requireOwned(book.state, acc, now());
+        return `已核清调仓委托 ${order.id}（成交 ${order.filled}）`;
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : '账户回读失败';
+        return `已核清调仓委托 ${order.id}（成交 ${order.filled}），但复核实仓失败：${reason}`;
+      }
     }
     book.update(s => {
       if (s.rebalance?.pending) {
@@ -479,7 +481,12 @@ export async function resolvePendingRebalance(runtime: Runtime): Promise<string>
 export async function executeRebalance(
   runtime: Runtime,
   pair: PairConfig,
-  opts: { auto?: boolean } = {},
+  opts: {
+    auto?: boolean;
+    onDispatched?: () => void;
+    assertCanSend?: () => void;
+    checkL205?: (notionalUsd: number | null, reserve: boolean, pair: PairConfig) => (() => void) | void;
+  } = {},
 ): Promise<string> {
   const { book, market, client, now } = runtime;
   if (book.state.rebalance?.pending || book.state.inBatch || book.state.job?.pending || book.state.job?.ioc) {
@@ -490,6 +497,7 @@ export async function executeRebalance(
   const api = client();
   const readPairMarket = () => market.readPair ? market.readPair(pair, true) : market.read(pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', true);
   let lastMessage = '当前无需调仓';
+  let anySent = false;
 
   for (let sliceIdx = 0; sliceIdx < MAX_REBALANCE_SLICES; sliceIdx++) {
     const [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
@@ -517,6 +525,12 @@ export async function executeRebalance(
         return msg;
       }
       break;
+    }
+
+    let releaseQuota: (() => void) | void = undefined;
+    if (!metrics.reduceOnly && opts.checkL205) {
+      const estUsd = metrics.estimatedNotionalUsd ? Number(metrics.estimatedNotionalUsd) : null;
+      releaseQuota = opts.checkL205(estUsd !== null && Number.isFinite(estUsd) && estUsd > 0 ? estUsd : null, true, pair);
     }
 
     const targetLegSpec = metrics.targetLeg === 'legA' ? pair.legA : pair.legB;
@@ -549,16 +563,19 @@ export async function executeRebalance(
       auto,
     };
 
-    // 发单前先原子落盘意图与互斥标记
-    book.update(s => {
-      const reb = s.rebalance ?? emptyRebalanceState();
-      reb.pending = pending;
-      s.rebalance = reb;
-      s.inBatch = true;
-    });
-
     try {
+      opts.assertCanSend?.();
+      opts.onDispatched?.();
+      book.update(s => {
+        const reb = s.rebalance ?? emptyRebalanceState();
+        reb.pending = pending;
+        s.rebalance = reb;
+        s.inBatch = true;
+      });
+      anySent = true;
+
       const orderId = await client(() => {
+        opts.assertCanSend?.();
         if (runtime.stopping() || book.state.rebalance?.pending?.intent.text !== intent.text) {
           throw conflict('调仓状态已变化或服务正在停止，拒绝发单');
         }
@@ -579,12 +596,20 @@ export async function executeRebalance(
           reb.cooldownUntil = now() + REBALANCE_COOLDOWN_MS;
           s.rebalance = reb;
         });
+        if (sliceIdx > 0 && anySent) {
+          return `${lastMessage}；后续切片被拒绝：${error.message}`;
+        }
         throw conflict(error.message);
       }
+      if (!book.state.rebalance?.pending) throw error;
       if (error instanceof OrderEvidence && !error.unrelated) {
         book.update(s => { if (s.rebalance?.pending) s.rebalance.pending.conflict = true; });
       }
       return await resolvePendingRebalance(runtime);
+    } finally {
+      if (releaseQuota && !book.state.rebalance?.pending) {
+        try { releaseQuota(); } catch { /* best effort */ }
+      }
     }
 
     lastMessage = await resolvePendingRebalance(runtime);

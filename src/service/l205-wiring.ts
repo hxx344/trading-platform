@@ -814,11 +814,11 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     if (input.action !== 'open' || input.notionalUsd === null || !Number.isFinite(input.notionalUsd) || input.notionalUsd <= 0) {
       return;
     }
-    const primarySym = syms[0]!;
-    const legs = [
-      { venue: 'gate', accountKey: gateAcc, symbol: primarySym, notionalUsd: input.notionalUsd },
-      { venue: 'gate-crossex', accountKey: crossAcc, symbol: primarySym, notionalUsd: input.notionalUsd },
-    ];
+    const legShares = input.notionalUsd / syms.length;
+    const legs = syms.flatMap(sym => [
+      { venue: 'gate', accountKey: gateAcc, symbol: sym, notionalUsd: legShares },
+      { venue: 'gate-crossex', accountKey: crossAcc, symbol: sym, notionalUsd: legShares },
+    ]);
     if (input.reserve) {
       const r = arbiter.reserveOrderQuota({
         module: 'crossex',

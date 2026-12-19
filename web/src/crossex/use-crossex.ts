@@ -430,6 +430,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     await write('rebalance-config', { config, activePair: pair });
   });
 
+  const reconcileRebalance = () => perform(async () => {
+    if (!state || unavailable || !state.rebalance?.pending) return;
+    await write('control', { action: 'reconcile-rebalance', jobId: 'rebalance' });
+  });
+
   const leverage = async (venue: Venue, value: string, symbol?: string): Promise<boolean> => {
     let submitted = false;
     await perform(async () => {
@@ -642,7 +647,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   return {
     draft, activePair, isLegacyPair, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
-    rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig,
+    rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, resolveConflict, handoffConflict, seal,
     banner: banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision ? banner : null,
   };

@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { formatPairLabel, VENUE_SHORT_NAME } from '../../../src/crossex/pair.ts';
+import { useEffect, useState } from 'react';
+import { DEFAULT_REBALANCE_CONFIG, formatPairLabel, REBALANCE_LIMITS, VENUE_SHORT_NAME } from '../../../src/crossex/pair.ts';
 import type { PairConfig, RebalanceConfig, State } from '../../../src/crossex/types.ts';
 import { stamp } from '../labels.ts';
 import { Callout } from '../StateViews.tsx';
@@ -24,18 +24,7 @@ export function CrossExRebalanceCard({
 }) {
   const reb = state.rebalance;
   const metrics = reb?.metrics ?? null;
-  const cfg: RebalanceConfig = reb?.config ?? {
-    enabled: false,
-    mode: 'close',
-    windowStartBeforeCloseMin: 15,
-    windowEndBeforeCloseMin: 2,
-    intervalMin: 60,
-    minDriftPct: 2,
-    minDeltaUsd: 200,
-    forceDeltaUsd: 2000,
-    slippageBps: 15,
-    tierGuard: 'cap',
-  };
+  const cfg: RebalanceConfig = reb?.config ?? DEFAULT_REBALANCE_CONFIG;
   const [draftMode, setDraftMode] = useState<RebalanceConfig['mode']>(cfg.mode);
   const [intervalMin, setIntervalMin] = useState(String(cfg.intervalMin));
   const [minDriftPct, setMinDriftPct] = useState(String(cfg.minDriftPct));
@@ -43,9 +32,23 @@ export function CrossExRebalanceCard({
   const [slippageBps, setSlippageBps] = useState(String(cfg.slippageBps));
   const [tierGuard, setTierGuard] = useState<RebalanceConfig['tierGuard']>(cfg.tierGuard);
 
+  useEffect(() => {
+    setDraftMode(cfg.mode);
+    setIntervalMin(String(cfg.intervalMin));
+    setMinDriftPct(String(cfg.minDriftPct));
+    setMinDeltaUsd(String(cfg.minDeltaUsd));
+    setSlippageBps(String(cfg.slippageBps));
+    setTierGuard(cfg.tierGuard);
+  }, [cfg.mode, cfg.intervalMin, cfg.minDriftPct, cfg.minDeltaUsd, cfg.slippageBps, cfg.tierGuard]);
+
   const preview = vm.rebalancePreview;
   const remaining = preview ? Math.min(30, Math.ceil((preview.expiresAt - vm.now) / 1000)) : 0;
   const disabled = vm.busy || vm.unavailable || !state.configured || vm.busyJob || Boolean(reb?.pending);
+  const clamp = (val: number, lim: { min: number; max: number }, fallback: number, integer = false) => {
+    const n = Number.isFinite(val) ? val : fallback;
+    const bounded = Math.max(lim.min, Math.min(lim.max, n));
+    return integer ? Math.round(bounded) : bounded;
+  };
 
   function saveConfig(enabled: boolean) {
     void vm.saveRebalanceConfig({
@@ -53,11 +56,11 @@ export function CrossExRebalanceCard({
       mode: draftMode,
       windowStartBeforeCloseMin: cfg.windowStartBeforeCloseMin,
       windowEndBeforeCloseMin: cfg.windowEndBeforeCloseMin,
-      intervalMin: Math.max(5, Math.min(1440, Math.round(Number(intervalMin) || 60))),
-      minDriftPct: Math.max(0.1, Math.min(50, Number(minDriftPct) || 2)),
-      minDeltaUsd: Math.max(10, Number(minDeltaUsd) || 200),
+      intervalMin: clamp(Number(intervalMin), REBALANCE_LIMITS.intervalMin, DEFAULT_REBALANCE_CONFIG.intervalMin, true),
+      minDriftPct: clamp(Number(minDriftPct), REBALANCE_LIMITS.minDriftPct, DEFAULT_REBALANCE_CONFIG.minDriftPct),
+      minDeltaUsd: clamp(Number(minDeltaUsd), REBALANCE_LIMITS.minDeltaUsd, DEFAULT_REBALANCE_CONFIG.minDeltaUsd),
       forceDeltaUsd: cfg.forceDeltaUsd,
-      slippageBps: Math.max(0, Math.min(200, Number(slippageBps) || 15)),
+      slippageBps: clamp(Number(slippageBps), REBALANCE_LIMITS.slippageBps, DEFAULT_REBALANCE_CONFIG.slippageBps),
       tierGuard,
     }, pair);
   }
@@ -95,8 +98,8 @@ export function CrossExRebalanceCard({
 
     {metrics && <div className="cx-rebalance-grid">
       <div className="cx-metric">
-        <span>当前名义比 / 目标</span>
-        <strong>{metrics.currentRatio ? `1:${num(metrics.currentRatio, 2)}` : '—'} / 1:{num(pair.ratio, 2)}</strong>
+        <span>{pair.ratioMode === 'qty' ? '等股比 / 目标' : '当前名义比 / 目标'}</span>
+        <strong>{pair.ratioMode === 'qty' ? `1:${num(pair.ratio, 2)} 等股` : `${metrics.currentRatio ? `1:${num(metrics.currentRatio, 2)}` : '—'} / 1:${num(pair.ratio, 2)}`}</strong>
         <small>腿A ${num(metrics.legANotionalUsd, 0)} · 腿B ${num(metrics.legBNotionalUsd, 0)}</small>
       </div>
       <div className="cx-metric">
@@ -126,7 +129,10 @@ export function CrossExRebalanceCard({
 
     {metrics?.cappedReason && <Callout tone="warning">{metrics.cappedReason}</Callout>}
     {reb?.pending && <Callout tone={reb.pending.conflict ? 'error' : 'warning'}>
-      调仓委托待核对：{reb.pending.symbol} {reb.pending.side === 'BUY' ? '买' : '卖'} {reb.pending.qty} 股（原号 {reb.pending.clientOrderId}）。系统不会重复发单，后台自动按原号核对。
+      <div className="cx-line">
+        <span>调仓委托待核对：{reb.pending.symbol} {reb.pending.side === 'BUY' ? '买' : '卖'} {reb.pending.qty} 股（原号 {reb.pending.clientOrderId}）。系统不会重复发单。</span>
+        <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable} onClick={() => void vm.reconcileRebalance()}>核对调仓委托</button>
+      </div>
     </Callout>}
     {reb?.lastResult && <small className="muted">
       最近调仓（{stamp(reb.lastResult.at)}{reb.lastResult.auto ? ' · 自动' : ' · 手动'}）：{reb.lastResult.message}

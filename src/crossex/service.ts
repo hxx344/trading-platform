@@ -213,7 +213,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   const catalogSvc = createCatalog();
   const currentActivePair = (override?: PairConfig): PairConfig => {
     if (override) return override;
-    if (book.state.job?.plan) return resolvePair(book.state.job.plan);
+    if (book.state.job?.plan && (active(book.state) || ['running', 'paused', 'review'].includes(book.state.job.status))) {
+      return resolvePair(book.state.job.plan);
+    }
     return book.state.activePair ?? defaultPair();
   };
   let automaticCheck = book.state.inBatch, halted = false;
@@ -756,6 +758,18 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       if (blocked()) throw conflict('账本故障尚未恢复，不能启动或变更任务');
       if (operation === 'control') {
         const { action, jobId } = body, job = s.job;
+        if (action === 'reconcile-rebalance') {
+          if (working) throw conflict('等待当前批次完成');
+          if (!s.rebalance?.pending) return accept({ message: '当前无待核调仓委托' }, () => {});
+          await acquireRecoveryLock();
+          const msg = await resolvePendingRebalance(runtime);
+          const receipt: Receipt = { message: msg };
+          book.update(() => {}, { ...cmd, at: now(), receipt, rejection: null });
+          accepted = receipt;
+          alreadyRecorded = true;
+          wake();
+          return receipt;
+        }
         if (!job || job.id !== jobId) throw conflict('任务已变化，请刷新');
         if (action === 'archive-missing') {
           if (working) throw conflict('等待当前批次完成');
@@ -878,11 +892,12 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       if (operation === 'setup' && body.credentials !== null && s.binding) {
         if (s.job?.status === 'running') throw conflict('请先暂停计划');
         const credentials = validateCredentials(body.credentials);
+        const trackedRotate = () => collectTrackedSymbols(currentActivePair(), book.state.owned, book.state.ownedBySymbol);
         let account: Account;
         if (s.job?.pending || s.job?.ioc) {
           const read = reads.begin();
           try {
-            account = await clientFactory(credentials).account(read?.watch);
+            account = await clientFactory(credentials, undefined, undefined, undefined, undefined, trackedRotate).account(read?.watch);
             if (account.uid !== s.binding.uid) throw conflict('仅可更换同一 UID 的凭据');
             rememberEvidence(read?.watch, account.openOrders);
           } finally {
@@ -890,7 +905,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
             read?.finish();
           }
         } else {
-          account = await clientFactory(credentials).account();
+          account = await clientFactory(credentials, undefined, undefined, undefined, undefined, trackedRotate).account();
           if (account.uid !== s.binding.uid) throw conflict('仅可更换同一 UID 的凭据');
         }
         return await bind(account.uid, credentials);
@@ -1003,6 +1018,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         if (body.activePair !== undefined) {
           try { nextPair = parsePairConfig(body.activePair); }
           catch (err) { throw conflict((err as Error).message); }
+          if (active(s) || (!isFlat(s.owned, s.ownedBySymbol) && (!s.activePair || pairKey(nextPair) !== pairKey(s.activePair)))) {
+            throw conflict('运行中或持仓非空时不能切换默认调仓组合');
+          }
         }
         const msg = nextConfig.enabled
           ? `已开启自动调仓（${nextConfig.mode === 'close' ? '美股收盘前窗口' : `每 ${nextConfig.intervalMin} 分钟`}，超档保护：${nextConfig.tierGuard === 'trim_anchor' ? '减锚腿对齐' : '安全封顶'}）`
@@ -1022,8 +1040,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         if (active(s)) throw conflict('存在在途任务或未决委托，暂不执行调仓');
         connected();
         rebalancePreviews.delete(item.view.previewId);
+        let dispatched = false;
         try {
-          const msg = await executeRebalance(runtime, item.view.metrics.pair, { auto: false });
+          const msg = await executeRebalance(runtime, item.view.metrics.pair, {
+            auto: false,
+            onDispatched: () => { dispatched = true; },
+            assertCanSend: assertNotPreempted,
+            checkL205: (notionalUsd, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', notionalUsd, reserve, p),
+          });
           const receipt: Receipt = { message: msg };
           book.update(() => {}, { ...cmd, at: now(), receipt, rejection: null });
           accepted = receipt;
@@ -1031,7 +1055,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           wake();
           return receipt;
         } catch (error) {
-          if (book.state.rebalance?.pending) {
+          if (dispatched || book.state.rebalance?.pending) {
             const receipt: Receipt = { message: error instanceof Error ? error.message : '调仓委托待核对，未重发' };
             book.update(() => {}, { ...cmd, at: now(), receipt, rejection: null });
             accepted = receipt;
@@ -1111,7 +1135,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         }
         if (s.binding) throw conflict('请先移除原连接');
         const credentials = validateCredentials(body.credentials);
-        const account = await clientFactory(credentials).account();
+        const account = await clientFactory(credentials, undefined, undefined, undefined, undefined, () => ['*']).account();
         requireCurrent(account, now());
         if (!isFlat(account.positions, account.positionsBySymbol)) throw conflict('专用账户须无未平 CrossEx 持仓');
         return await bind(account.uid, credentials);
@@ -1274,7 +1298,16 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
               now: now(),
             });
             if (isDueAutoRebalance(reb, metrics, now())) {
-              await executeRebalance(runtime, autoPair, { auto: true });
+              await executeRebalance(runtime, autoPair, {
+                auto: true,
+                checkL205: (notionalUsd, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', notionalUsd, reserve, p),
+              });
+            } else if (reb.config.mode === 'close' && inCloseWindow && metrics.ready && !metrics.needsRebalance && !metrics.blockedReason) {
+              book.update(draft => {
+                const r = draft.rebalance ?? emptyRebalanceState();
+                r.lastAutoNyDate = closeInfo.nyDate;
+                draft.rebalance = r;
+              });
             }
           }
         } catch { /* Keep auto switch enabled or pending for next check */ }

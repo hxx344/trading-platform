@@ -62,9 +62,10 @@ export function crossExModule(service?: CrossExService, books = createBookStream
           const short = parseShort(request.url.searchParams.get('short') ?? 'BINANCE');
           const legA = request.url.searchParams.get('legA');
           const legB = request.url.searchParams.get('legB');
-          const pair = legA && legB && isValidCrossExSymbol(legA) && isValidCrossExSymbol(legB)
-            ? { legASymbol: legA, legBSymbol: legB }
-            : undefined;
+          if ((legA !== null || legB !== null) && (!legA || !legB || !isValidCrossExSymbol(legA) || !isValidCrossExSymbol(legB))) {
+            throw new ContractError(400, 'invalid_param', 'legA 与 legB 须同时为有效 CrossEx 合约代码');
+          }
+          const pair = legA && legB ? { legASymbol: legA, legBSymbol: legB } : undefined;
           return { kind: 'sse', start: stream => books.start(short, stream, pair) };
         },
       },

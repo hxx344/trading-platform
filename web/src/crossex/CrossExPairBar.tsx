@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeftRight, Plus, RefreshCw } from 'lucide-react';
-import { PAIR_PRESETS, pairKey, samePair, VENUE_SHORT_NAME } from '../../../src/crossex/pair.ts';
+import { PAIR_PRESETS, PAIR_RATIO_MAX, pairKey, samePair, VENUE_SHORT_NAME } from '../../../src/crossex/pair.ts';
 import { ALL_VENUES, type CatalogItem, type CatalogResponse, type LegSide, type PairConfig, type Venue } from '../../../src/crossex/types.ts';
 import { api } from '../api.ts';
 
@@ -138,8 +138,8 @@ export function CrossExPairBar({
       setCustomErr('两条腿不能选择完全相同的合约');
       return;
     }
-    if (!/^\d{1,6}(?:\.\d{1,6})?$/.test(cleanRatio) || Number(cleanRatio) <= 0 || Number(cleanRatio) > 1000) {
-      setCustomErr('配比须为 0 至 1000 之间的正数');
+    if (!/^\d{1,6}(?:\.\d{1,6})?$/.test(cleanRatio) || Number(cleanRatio) <= 0 || Number(cleanRatio) > PAIR_RATIO_MAX) {
+      setCustomErr(`配比须为 0 至 ${PAIR_RATIO_MAX} 之间的正数`);
       return;
     }
     const next: PairConfig = {

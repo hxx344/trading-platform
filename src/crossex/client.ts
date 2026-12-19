@@ -173,7 +173,7 @@ function contractInfo(row: Row, uid: string | undefined, allowed?: ReadonlySet<s
   if (row.user_id != null) check(!uid || id(row.user_id) === uid, 'CrossEx 账户与请求不一致');
   const parsed = parseSymbolInfo(row.symbol);
   if (!parsed) return undefined;
-  const accepted = allowed ? allowed.has(parsed.symbol) : isLegacySym(parsed.symbol);
+  const accepted = allowed ? (allowed.has('*') || allowed.has(parsed.symbol)) : isLegacySym(parsed.symbol);
   if (!accepted) return undefined;
   check(row.exchange_type == null || row.exchange_type === parsed.venue);
   check(row.business_type == null || row.business_type === 'FUTURE');
@@ -894,7 +894,11 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   expectedUid?: string, socket?: (url: string) => WebSocket, trackedSymbols?: () => readonly string[]): CrossExClient {
   const { key, secret } = validateCredentials(credentials);
   let uid = expectedUid;
-  const resolveTracked = () => [...new Set([...legacySymbols, ...(trackedSymbols?.() ?? [])])];
+  const resolveTracked = () => {
+    const extra = trackedSymbols?.() ?? [];
+    if (extra.includes('*')) return ['*'];
+    return [...new Set([...legacySymbols, ...extra])];
+  };
   function bound(watch?: ReadWatch, intent?: Intent, orderId?: string | null) {
     if (!watch) return;
     const samePrice = (a: Intent, b: Intent) =>

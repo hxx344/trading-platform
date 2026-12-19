@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Book, BookFrame, Quote } from '../../../src/crossex/market.ts';
+import { legacyKoruSymbol } from '../../../src/crossex/pair.ts';
 import type { ShortVenue } from '../../../src/crossex/types.ts';
 
 function validBook(book: Book | null) {
@@ -69,7 +70,12 @@ export function useCrossExBooks(
           const frame: BookFrame = JSON.parse(event.data);
           const matchPair = pair
             ? frame.legASymbol === pair.legASymbol && frame.legBSymbol === pair.legBSymbol
-            : frame.short === short && !frame.legASymbol;
+            : frame.short === short && (
+              !frame.legASymbol || (
+                frame.legASymbol === legacyKoruSymbol('GATE')
+                && frame.legBSymbol === legacyKoruSymbol(short)
+              )
+            );
           if (!matchPair || !Number.isSafeInteger(frame.now)
             || ![frame.gate, frame.rpi, frame.hedge].every(validBook)) return;
           // 缓冲的旧帧不能把行情时钟拨回。页面时钟也会在推送停滞时继续推进。
@@ -110,6 +116,11 @@ export function useCrossExBooks(
   clockOffset.current = Math.max(clockOffset.current, now - local);
   const frame = enabled && received && (pair
     ? received.legASymbol === pair.legASymbol && received.legBSymbol === pair.legBSymbol
-    : received.short === short && !received.legASymbol) ? received : null;
+    : received.short === short && (
+      !received.legASymbol || (
+        received.legASymbol === legacyKoruSymbol('GATE')
+        && received.legBSymbol === legacyKoruSymbol(short)
+      )
+    )) ? received : null;
   return { frame, time: local + clockOffset.current, status, withdrawn: withdrawn.current };
 }

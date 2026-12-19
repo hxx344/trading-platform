@@ -180,6 +180,29 @@ export function parseLegSpec(raw: unknown, label: string): LegSpec {
   return { venue, symbol: parsed.symbol, side };
 }
 
+export const PAIR_RATIO_MAX = 100;
+export const REBALANCE_LIMITS = {
+  windowStartBeforeCloseMin: { min: 5, max: 60 },
+  windowEndBeforeCloseMin: { min: 1, max: 30 },
+  intervalMin: { min: 5, max: 1440 },
+  minDriftPct: { min: 0.5, max: 20 },
+  minDeltaUsd: { min: 10, max: 10_000 },
+  forceDeltaUsd: { min: 50, max: 100_000 },
+  slippageBps: { min: 5, max: 300 },
+} as const;
+export const DEFAULT_REBALANCE_CONFIG = {
+  enabled: false,
+  mode: 'close' as const,
+  windowStartBeforeCloseMin: 45,
+  windowEndBeforeCloseMin: 2,
+  intervalMin: 60,
+  minDriftPct: 2,
+  minDeltaUsd: 50,
+  forceDeltaUsd: 500,
+  slippageBps: 30,
+  tierGuard: 'cap' as const,
+};
+
 export function parsePairConfig(raw: unknown): PairConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('组合参数无效');
   const row = raw as Record<string, unknown>;
@@ -193,8 +216,8 @@ export function parsePairConfig(raw: unknown): PairConfig {
     throw new Error('配比倍数格式无效');
   }
   const ratioDec = new D(rawRatio);
-  if (!ratioDec.isFinite() || ratioDec.lte(0) || ratioDec.gt(100)) {
-    throw new Error('配比倍数须在 0 到 100 之间');
+  if (!ratioDec.isFinite() || ratioDec.lte(0) || ratioDec.gt(PAIR_RATIO_MAX)) {
+    throw new Error(`配比倍数须在 0 到 ${PAIR_RATIO_MAX} 之间`);
   }
   const id = typeof row.id === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(row.id) ? row.id : 'custom';
   const preset = PAIR_PRESETS.find(p =>

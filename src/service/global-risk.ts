@@ -1330,7 +1330,7 @@ export async function collectGlobalRiskOverview(
         }
       }
       const hasAnyOwned = nonZeroOwned.length > 0 || extraSymbolLegs.length > 0;
-      const hasResidualOwned = nonZeroOwned.length > 0 && extraSymbolLegs.length === 0 && (
+      const hasResidualOwned = nonZeroOwned.length > 0 && (
         gateQty < -1e-9
         || bnQty > 1e-9
         || okxQty > 1e-9

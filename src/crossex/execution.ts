@@ -459,6 +459,7 @@ export async function verifyHandoffConflict(runtime: Runtime, input: Record<stri
   if (now() < after) {
     throw conflict('尚未过 120 秒冲突观察等待期，请稍后再交接');
   }
+  if (book.state.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
   const expectedRevision = book.revision;
   const api = client();
   const flatRead = async () => {
@@ -467,7 +468,7 @@ export async function verifyHandoffConflict(runtime: Runtime, input: Record<stri
     if (snapshot.uid !== binding.uid) throw conflict('账户身份不符');
     if (book.revision !== expectedRevision) throw conflict('核实期间委托或账本已变化，请重新核对');
     if (snapshot.at < after) throw conflict('空仓现场早于 120 秒等待期结束时间，请刷新后重试');
-    if (!isFlat(snapshot.positions)) throw conflict('尚未核实三个合约全部平仓');
+    if (!isFlat(snapshot.positions, snapshot.positionsBySymbol)) throw conflict('尚未核实全部合约已空仓');
     return snapshot.at;
   };
   const first = await flatRead();
@@ -495,6 +496,7 @@ export async function verifyHandoffConflict(runtime: Runtime, input: Record<stri
       s.pendingAt = null;
       s.inBatch = false;
       s.owned = flat();
+      s.ownedBySymbol = {};
       transition(s, 'stopped', message, at);
     },
   };

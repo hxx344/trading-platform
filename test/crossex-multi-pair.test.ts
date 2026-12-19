@@ -501,3 +501,216 @@ test('存量 GATE +785.8 / BINANCE -785.8 账本无缝兼容并保留原归属�
   assert.equal(claims.symbol, 'KORUUSDT');
   assert.ok(claims.symbols?.includes('KORUUSDT'));
 });
+
+test('R3 审查回归：openBlocked 严禁 add、调仓与 legB 盘口/规则过期阻断、同所双腿不串账、急停抢占与独立 reconcile-rebalance', async t => {
+  const now = Date.parse('2026-12-24T17:50:00Z');
+  const pair: PairConfig = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x')!;
+  const freshMkt: Market = {
+    gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', now),
+    short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', now),
+  };
+
+  // [P0-1] openBlocked + trim_anchor 绝不能发 add
+  const blockedTrim = computeRebalanceMetrics({
+    pair,
+    owned: { GATE: '0', BINANCE: '-30', OKX: '0' },
+    ownedBySymbol: { BINANCE_FUTURE_KORU_USDT: '-30', GATE_FUTURE_EWY_USDT: '120' },
+    account: accountOf(now, {
+      openBlocked: '维持保证金率不高于 100%，禁止开仓',
+      positions: { GATE: '0', BINANCE: '-30', OKX: '0' },
+      positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '-30', GATE_FUTURE_EWY_USDT: '120' },
+    }),
+    market: freshMkt,
+    config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true, tierGuard: 'trim_anchor', minDriftPct: 2, minDeltaUsd: 50 },
+    now,
+  });
+  assert.notEqual(blockedTrim.action, 'add');
+  assert.equal(blockedTrim.reduceOnly, true);
+  assert.equal(blockedTrim.action, 'trim_anchor');
+
+  // [P0-3] 盘口 at 过期 / 规则 ruleAt 过期 / 加仓 capacityAt 过期均应阻断
+  const staleBook = computeRebalanceMetrics({
+    pair,
+    owned: { GATE: '0', BINANCE: '-30', OKX: '0' },
+    ownedBySymbol: { BINANCE_FUTURE_KORU_USDT: '-30', GATE_FUTURE_EWY_USDT: '120' },
+    account: accountOf(now, {
+      positions: { GATE: '0', BINANCE: '-30', OKX: '0' },
+      positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '-30', GATE_FUTURE_EWY_USDT: '120' },
+    }),
+    market: { gate: freshMkt.gate, short: { ...freshMkt.short, at: now - 7000 } },
+    config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true, minDriftPct: 2, minDeltaUsd: 50 },
+    now,
+  });
+  assert.equal(staleBook.ready, false);
+  assert.equal(staleBook.orderQty, null);
+
+  const staleCap = computeRebalanceMetrics({
+    pair,
+    owned: { GATE: '0', BINANCE: '-30', OKX: '0' },
+    ownedBySymbol: { BINANCE_FUTURE_KORU_USDT: '-30', GATE_FUTURE_EWY_USDT: '120' },
+    account: accountOf(now, {
+      positions: { GATE: '0', BINANCE: '-30', OKX: '0' },
+      positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '-30', GATE_FUTURE_EWY_USDT: '120' },
+    }),
+    market: { gate: freshMkt.gate, short: { ...freshMkt.short, capacityAt: now - 7000 } },
+    config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true, minDriftPct: 2, minDeltaUsd: 50 },
+    now,
+  });
+  assert.equal(staleCap.ready, false);
+  assert.match(staleCap.blockedReason ?? '', /容量/);
+
+  // [P0-4] 同交易所自定义组合（legA = BN EWY, legB = BN KORU）不串腿记账
+  const sameVenuePair: PairConfig = {
+    id: 'bn-ewy-bn-koru',
+    legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_EWY_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SHORT' },
+    ratioMode: 'notional',
+    ratio: '1',
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'cx-r3-fix-'));
+  const book = openLedger(dir, () => {});
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+  book.update(s => {
+    s.binding = { uid: '1001', fingerprint: 'fp' };
+    s.activePair = sameVenuePair;
+    s.job = {
+      id: 'job-same-venue',
+      plan: {
+        mode: 'fok', action: 'open', short: 'BINANCE', pair: sameVenuePair, qty: '10', slice: '10', intervalSec: 60,
+        spreadBps: '0', slippageBps: '20', capital: '100000', gateLeverage: '15', shortLeverage: '20',
+        legALeverage: '15', legBLeverage: '20', feeBps: '5', dividend: '0',
+      },
+      status: 'running', message: '', done: '0', batches: 0, nextAt: now, createdAt: now, validUntil: now + 86_400_000, updatedAt: now,
+      pending: null, lastOrders: [],
+    };
+  });
+  const svOrders = new Map<string, Order>();
+  const svPos: Record<string, string> = { BINANCE_FUTURE_EWY_USDT: '0', BINANCE_FUTURE_KORU_USDT: '0' };
+  const svMkt: Market = {
+    gate: quoteOf('BINANCE', 'BINANCE_FUTURE_EWY_USDT', '50', now),
+    short: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', now),
+  };
+  let placeSeq = 0;
+  await executePairBatch({
+    book,
+    market: { async read() { return svMkt; }, async readPair() { return svMkt; } },
+    client: (guard?: () => void) => ({
+      async account() {
+        return accountOf(now, {
+          positions: { GATE: '0', BINANCE: svPos.BINANCE_FUTURE_KORU_USDT, OKX: '0' },
+          positionsBySymbol: { ...svPos },
+          leverageBySymbol: { BINANCE_FUTURE_EWY_USDT: '15', BINANCE_FUTURE_KORU_USDT: '20' },
+        });
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async place(intent) {
+        guard?.();
+        const id = `sv-${++placeSeq}`;
+        // 模拟 parseOrder 对 legacy KORU 省略 symbol
+        const ord: Order = { ...intent, ...(intent.symbol === 'BINANCE_FUTURE_KORU_USDT' ? { symbol: undefined } : {}), id, at: now, terminal: true, filled: intent.qty, average: intent.price, status: 'FILLED' };
+        svOrders.set(intent.text, ord);
+        svPos[intent.symbol!] = new D(svPos[intent.symbol!] ?? '0').plus(intent.side === 'BUY' ? intent.qty : new D(intent.qty).neg()).toFixed();
+        return id;
+      },
+      async lookup(intent) { return svOrders.get(intent.text) ?? null; },
+      async proveMissing() {},
+      async setLeverage() {},
+    }),
+    now: () => now,
+    pause: async () => {},
+    stopping: () => false,
+    reads: privateReads(book),
+    prepareMaker: async () => undefined,
+    cancelMaker: async () => {},
+  });
+  assert.equal(ownedQtyFor(book.state, 'BINANCE_FUTURE_EWY_USDT'), '10');
+  assert.equal(new D(ownedQtyFor(book.state, 'BINANCE_FUTURE_KORU_USDT')).lt(0), true);
+
+  // [P0-2] legB 过期规则/容量阻断
+  const staleBDir = mkdtempSync(join(tmpdir(), 'cx-r3-staleB-'));
+  const staleBBook = openLedger(staleBDir, () => {});
+  t.after(() => { staleBBook.close(); rmSync(staleBDir, { recursive: true, force: true }); });
+  staleBBook.update(s => {
+    s.binding = { uid: '1001', fingerprint: 'fp' };
+    s.activePair = pair;
+    s.job = {
+      id: 'job-stale-b',
+      plan: {
+        mode: 'fok', action: 'open', short: 'BINANCE', pair, qty: '10', slice: '10', intervalSec: 60,
+        spreadBps: '0', slippageBps: '20', capital: '100000', gateLeverage: '20', shortLeverage: '20',
+        legALeverage: '20', legBLeverage: '20', feeBps: '5', dividend: '0',
+      },
+      status: 'running', message: '', done: '0', batches: 0, nextAt: now, createdAt: now, validUntil: now + 86_400_000, updatedAt: now,
+      pending: null, lastOrders: [],
+    };
+  });
+  let readCount = 0;
+  let bPlaced = 0;
+  const staleBOrders = new Map<string, Order>();
+  await executePairBatch({
+    book: staleBBook,
+    market: {
+      async read() { return freshMkt; },
+      async readPair() {
+        readCount++;
+        return readCount === 1 ? freshMkt : { gate: freshMkt.gate, short: { ...freshMkt.short, at: now - 8000 } };
+      },
+    },
+    client: (guard?: () => void) => ({
+      async account() { return accountOf(now, { positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '0', GATE_FUTURE_EWY_USDT: '0' } }); },
+      async history() { return { orders: [], trades: [] }; },
+      async place(intent) {
+        guard?.();
+        if (intent.venue === 'GATE') bPlaced++;
+        const ord: Order = { ...intent, id: `sb-${readCount}`, at: now, terminal: true, filled: intent.qty, average: intent.price, status: 'FILLED' };
+        staleBOrders.set(intent.text, ord);
+        return ord.id;
+      },
+      async lookup(intent) { return staleBOrders.get(intent.text) ?? null; },
+      async proveMissing() {},
+      async setLeverage() {},
+    }),
+    now: () => now,
+    pause: async () => {},
+    stopping: () => false,
+    reads: privateReads(staleBBook),
+    prepareMaker: async () => undefined,
+    cancelMaker: async () => {},
+  });
+  assert.equal(bPlaced, 0);
+  assert.equal(staleBBook.state.job?.status, 'review');
+
+  // [P1-4] rebalance assertCanSend 拦截
+  const rebDir = mkdtempSync(join(tmpdir(), 'cx-r3-fence-'));
+  const rebBook = openLedger(rebDir, () => {});
+  t.after(() => { rebBook.close(); rmSync(rebDir, { recursive: true, force: true }); });
+  rebBook.update(s => {
+    s.binding = { uid: '1001', fingerprint: 'fp' };
+    s.activePair = pair;
+    setOwnedSymbol(s, 'BINANCE_FUTURE_KORU_USDT', '-30');
+    setOwnedSymbol(s, 'GATE_FUTURE_EWY_USDT', '120');
+  });
+  let fencedPlaced = 0;
+  await assert.rejects(executeRebalance({
+    book: rebBook,
+    market: { async read() { return freshMkt; }, async readPair() { return freshMkt; } },
+    client: () => ({
+      async account() { return accountOf(now, { positions: { GATE: '0', BINANCE: '-30', OKX: '0' }, positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '-30', GATE_FUTURE_EWY_USDT: '120' } }); },
+      async history() { return { orders: [], trades: [] }; },
+      async place() { fencedPlaced++; return 'nope'; },
+      async lookup() { return null; },
+      async proveMissing() {},
+      async setLeverage() {},
+    }),
+    now: () => now,
+    pause: async () => {},
+    stopping: () => false,
+    reads: privateReads(rebBook),
+    prepareMaker: async () => undefined,
+    cancelMaker: async () => {},
+  }, pair, {
+    assertCanSend: () => { throw new Error('killFence preempted'); },
+  }), /killFence/);
+  assert.equal(fencedPlaced, 0);
+  assert.equal(rebBook.state.rebalance?.pending ?? null, null);
+});

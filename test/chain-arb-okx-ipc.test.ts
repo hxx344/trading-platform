@@ -147,3 +147,31 @@ test('后台独立通过账本和行情 IPC 排序两条 OKX 路线，只有超�
     stopMonitor(runtime); closeMonitor(runtime); client.close(); market.close(); notifier.close(); h.dispose();
   }
 });
+
+test('P2-21：OKX 换连接后迟到的旧连接旧时间戳 IPC 被拒绝，不关闭或覆盖当前会话（L089）', async t => {
+  let at = okxTestNow;
+  const now = () => at, fixture = setupOkxPublic(), other = chainArbFixture(now);
+  const market = createChainArbMarket({
+    now,
+    fetchImpl: (url, init) => new URL(url).hostname === 'www.okx.com' ? fixture.fetchImpl(url, init) : other(url, init),
+  });
+  t.after(() => market.closeChainArb());
+
+  const params = { venue: 'okx', chain: 'arbitrum', amount: '0.1', spotFeeBps: '10', perpFeeBps: '5', spotCosts: '0', perpCosts: '0' };
+  const scope = 'a'.repeat(24) + ':0';
+  const sig = AbortSignal.timeout(2_000);
+
+  // 先由新连接 connB 在 at = okxTestNow 建立会话并产出有效机会
+  const connB = { ...okxWallet([network], at), connection: 'b'.repeat(32) };
+  const active = await market.scanChainArb(params, scope, sig, true, connB);
+  assert.deepEqual(active.rows.map(r => r.kind).sort(), ['perp', 'spot']);
+
+  // 迟到的旧连接 connA（at 更早，仍未过期）试图调用 -> 必须被拒绝且不关闭/清空 connB 的会话
+  const staleConnA = { ...okxWallet([], at - 5_000), connection: 'a'.repeat(32) };
+  await assert.rejects(market.scanChainArb(params, scope, sig, true, staleConnA), /OKX 链目录已经更新/);
+  assert.throws(() => market.chainArbCatalog('okx', sig, staleConnA), /OKX 链目录已经更新/);
+
+  // 验证 connB 会话仍完好保留原样本且未被关闭
+  const stillB = await market.scanChainArb(params, scope, sig, false, connB);
+  assert.deepEqual(stillB.rows.map(r => r.kind).sort(), ['perp', 'spot']);
+});

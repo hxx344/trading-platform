@@ -273,3 +273,46 @@ test('超时释放批次，迟到响应与切换监控前的结果隔离，关�
   assert.ok(requests[3].signal.aborted);
   await assert.rejects(poll('new'), { status: 503 });
 });
+
+test('P2-23：墙钟回拨不冻结扫描冷却与批次调度，仍保持有界退避', async t => {
+  let time = start;
+  let calls = 0;
+  const scanner = createChainArbScanner({
+    now: () => time,
+    catalog: async () => tokens(1),
+    quote: async () => {
+      calls++;
+      if (calls === 1) throw Object.assign(new Error('限流'), { status: 429 });
+      return view(time);
+    },
+  });
+  t.after(() => scanner.close());
+  const poll = () => scanner.read(params, 'worker:rollback', signal);
+
+  // 1) 触发 30s 冷却退避后模拟 NTP 墙钟回拨 10 分钟
+  await poll();
+  await settle();
+  assert.equal((await poll()).phase, 'cooldown');
+  assert.equal(calls, 1);
+
+  time -= 600_000;
+  // 回拨当下仍在冷却内，不可提前绕过 30s 冷却
+  assert.equal((await poll()).phase, 'cooldown');
+  assert.equal(calls, 1);
+  // 经过 30s 后准时退出冷却并继续扫描（绝不被锁死 10 分钟）
+  time += 30_000;
+  await poll();
+  await settle();
+  assert.equal(calls, 2);
+  assert.equal((await poll()).phase, 'scanning');
+
+  // 2) 正常批次间隔（2s）遇到墙钟回拨同样不冻结
+  time -= 600_000;
+  await poll();
+  await settle();
+  assert.equal(calls, 2);
+  time += 2_000;
+  await poll();
+  await settle();
+  assert.equal(calls, 3);
+});

@@ -757,3 +757,61 @@ test('P1-8 无 requestId 停止实盘仍校验并透传 liveSession，旧会话�
   await f.views().stop({});
   assert.equal(f.state().mode, 'observe');
 });
+
+test('P2-19：mev-worker-deploy.json 严格结构校验、原子写落盘且启动清理遗留 .tmp.*', async t => {
+  const { dir, chain } = setup(t);
+  const workerPending = { owner: OWNER, privateKey: KEY, rpcUrl: SECRET_RPC };
+  const deployFile = join(dir, 'mev-worker-deploy.json');
+  const staleTmp1 = join(dir, 'mev-worker-deploy.json.tmp.stale-uuid');
+  const staleTmp2 = join(dir, 'mev-worker-deploy.json.deadbeef.tmp');
+  writeFileSync(staleTmp1, '{"partial":true}');
+  writeFileSync(staleTmp2, '{"partial":true}');
+
+  // 1) 启动自动清理遗留 .tmp.* 文件
+  const cleanMev = openMev({ workerPending }, dir, { fetchImpl: chain.fetchImpl }, { log: () => undefined, notify: () => undefined });
+  assert.equal(existsSync(staleTmp1), false, '启动必须清理 mev-worker-deploy.json.tmp.* 遗留临时文件');
+  assert.equal(existsSync(staleTmp2), false, '启动必须清理 mev-worker-deploy.json.*.tmp 遗留临时文件');
+  cleanMev.shutdown();
+
+  // 2) 非法结构（坏 executor、坏 deploy、坏 deploymentSend、坏 deploymentChecks、非法 JSON）全部拒绝采信并记录错误
+  const badPayloads = [
+    '{broken-json',
+    '[]',
+    JSON.stringify({ operator: 'not-an-address', owner: OWNER }),
+    JSON.stringify({ operator: OPERATOR, owner: OWNER, executor: 'not-an-address' }),
+    JSON.stringify({ operator: OPERATOR, owner: OWNER, deploy: { nonce: -1, hash: '0x12', maxFeePerGas: 'abc', maxPriorityFeePerGas: '1', at: 1 } }),
+    JSON.stringify({ operator: OPERATOR, owner: OWNER, deploymentSend: { requestId: 'bad', hash: '0x12', sendStatus: 'acknowledged' } }),
+    JSON.stringify({ operator: OPERATOR, owner: OWNER, deploymentChecks: [{ nonce: 0, owner: 'bad', contractStatus: 'ready', outcomes: {} }] }),
+  ];
+  for (const payload of badPayloads) {
+    writeFileSync(deployFile, payload);
+    const logs: string[] = [];
+    const mev = openMev({ workerPending }, dir, { fetchImpl: chain.fetchImpl }, { log: line => logs.push(line), notify: () => undefined });
+    const view = mev.views.state() as State;
+    assert.equal(view.setup.stage, 'wallet', `损坏的 mev-worker-deploy.json 不得被采信：${payload}`);
+    assert.match(view.setup.error ?? '', /mev-worker-deploy\.json/);
+    assert.ok(logs.some(l => l.includes('读取 Worker 部署状态失败')));
+    mev.shutdown();
+  }
+
+  // 3) 正常部署写入 mev-worker-deploy.json（openSync+writeSync+fsyncSync+renameSync），重启可完整恢复且无残留 .tmp
+  rmSync(deployFile, { force: true });
+  const mev1 = openMev({ workerPending }, dir, { fetchImpl: chain.fetchImpl }, { log: () => undefined, notify: () => undefined });
+  await mev1.views.deploy({ confirm: OPERATOR });
+  const deployedHash = (mev1.views.state() as State).setup.deploy?.hash;
+  assert.ok(deployedHash && /^0x[0-9a-f]{64}$/i.test(deployedHash));
+  mev1.shutdown();
+
+  assert.equal(existsSync(deployFile), true);
+  const persisted = JSON.parse(readFileSync(deployFile, 'utf8')) as { operator: string; owner: string; deploy?: { hash: string } };
+  assert.equal(persisted.operator, OPERATOR);
+  assert.equal(persisted.owner, OWNER);
+  assert.equal(persisted.deploy?.hash, deployedHash);
+
+  const mev2 = openMev({ workerPending }, dir, { fetchImpl: chain.fetchImpl }, { log: () => undefined, notify: () => undefined });
+  const recovered = mev2.views.state() as State;
+  assert.equal(recovered.setup.stage, 'deploying');
+  assert.equal(recovered.setup.deploy?.hash, deployedHash);
+  assert.equal(recovered.setup.error, null);
+  mev2.shutdown();
+});

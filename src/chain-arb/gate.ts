@@ -161,14 +161,21 @@ function readBook(book: Row, limits: Limits<string>, market: 'spot' | 'perp', me
 }
 
 type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
-type Snapshot = { row: Row; at: number };
+type Snapshot = { row: Row; at: number; cachedAt: number; monoExpiresAt: number };
 export function createGateReader({ fetcher = fetch, clock = Date.now }: { fetcher?: Fetcher; clock?: () => number } = {}) {
   const cache = new Map<string, Snapshot>();
 
   async function get(path: string, signal: AbortSignal, metadata: boolean, failure: string): Promise<Snapshot> {
     const startedAt = clock();
+    const monoStart = performance.now();
     const cached = cache.get(path);
-    if (metadata && cached && startedAt < cached.at + METADATA_TTL) return cached;
+    if (metadata && cached
+      && startedAt >= cached.cachedAt
+      && startedAt >= cached.at
+      && startedAt < cached.at + METADATA_TTL
+      && monoStart < cached.monoExpiresAt) {
+      return cached;
+    }
     try {
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (path.startsWith('/futures/')) headers['X-Gate-Size-Decimal'] = '1';
@@ -199,7 +206,12 @@ export function createGateReader({ fetcher = fetch, clock = Date.now }: { fetche
         at = Math.min(at, generated);
         if (clock() - at >= CHAIN_ARB_TTL_MS) fail('Gate ' + label + '已过期');
       }
-      const snapshot = { row, at };
+      const snapshot: Snapshot = {
+        row,
+        at,
+        cachedAt: startedAt,
+        monoExpiresAt: monoStart + Math.max(0, METADATA_TTL - age),
+      };
       if (metadata) {
         if (cache.size >= 192) cache.delete(cache.keys().next().value!);
         cache.set(path, snapshot);
@@ -217,34 +229,38 @@ export function createGateReader({ fetcher = fetch, clock = Date.now }: { fetche
     if (typeof input.chain !== 'string' || !Object.hasOwn(NETWORKS, input.chain)
       || !isGateBaseSymbol(input.symbol)
       || typeof input.address !== 'string' || !/^0x[0-9a-f]{40}$/i.test(input.address) || /^0x0{40}$/i.test(input.address)) fail(IDENTITY_ERROR);
-    const deadline = anySignal([signal], 8_000);
-    const { row: currency, at: depositAt } = await get('/spot/currencies/' + encodeURIComponent(input.symbol), deadline, false, 'Gate 币种目录不可用或未收录此币');
-    const chain = verifyIdentity(currency, input);
-    const pair = input.symbol + '_USDT';
-    const encodedPair = encodeURIComponent(pair);
-    async function readLeg(market: 'spot' | 'perp'): Promise<GateLeg> {
-      try {
-        if (market === 'spot') {
-          const { row: meta } = await get('/spot/currency_pairs/' + encodedPair, deadline, reuseMetadata, 'Gate USDT 现货交易对不可用');
-          const limits = spotLimits(meta, currency, input.symbol, clock());
-          const book = await get('/spot/order_book?currency_pair=' + encodedPair + '&limit=' + LEVELS, deadline, false, 'Gate 盘口读取失败');
-          return readBook(book.row, limits, market, meta, book.at, clock());
+    const stop = new AbortController(), deadline = anySignal([signal, stop.signal], 8_000);
+    try {
+      const { row: currency, at: depositAt } = await get('/spot/currencies/' + encodeURIComponent(input.symbol), deadline, false, 'Gate 币种目录不可用或未收录此币');
+      const chain = verifyIdentity(currency, input);
+      const pair = input.symbol + '_USDT';
+      const encodedPair = encodeURIComponent(pair);
+      async function readLeg(market: 'spot' | 'perp'): Promise<GateLeg> {
+        try {
+          if (market === 'spot') {
+            const { row: meta } = await get('/spot/currency_pairs/' + encodedPair, deadline, reuseMetadata, 'Gate USDT 现货交易对不可用');
+            const limits = spotLimits(meta, currency, input.symbol, clock());
+            const book = await get('/spot/order_book?currency_pair=' + encodedPair + '&limit=' + LEVELS, deadline, false, 'Gate 盘口读取失败');
+            return readBook(book.row, limits, market, meta, book.at, clock());
+          }
+          const [contract, book] = await Promise.all([
+            get('/futures/usdt/contracts/' + encodedPair, deadline, false, 'Gate USDT 永续合约不可用'),
+            get('/futures/usdt/order_book?contract=' + encodedPair + '&limit=' + LEVELS, deadline, false, 'Gate 盘口读取失败'),
+          ]);
+          const limits = perpLimits(contract.row, pair, clock());
+          return readBook(book.row, limits, market, contract.row, Math.min(book.at, contract.at), clock());
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof GateRateLimit) return { error: error.message, rateLimited: true };
+          return { error: error instanceof GateError ? error.message : 'Gate 盘口读取超时或不可用' };
         }
-        const [contract, book] = await Promise.all([
-          get('/futures/usdt/contracts/' + encodedPair, deadline, false, 'Gate USDT 永续合约不可用'),
-          get('/futures/usdt/order_book?contract=' + encodedPair + '&limit=' + LEVELS, deadline, false, 'Gate 盘口读取失败'),
-        ]);
-        const limits = perpLimits(contract.row, pair, clock());
-        return readBook(book.row, limits, market, contract.row, Math.min(book.at, contract.at), clock());
-      } catch (error) {
-        signal.throwIfAborted();
-        if (error instanceof GateRateLimit) return { error: error.message, rateLimited: true };
-        return { error: error instanceof GateError ? error.message : 'Gate 盘口读取超时或不可用' };
       }
+      const [spot, perp] = await Promise.all([readLeg('spot'), readLeg('perp')]);
+      for (const leg of [spot, perp]) if (!('error' in leg)) leg.at = Math.min(leg.at, depositAt);
+      return { deposit: enabled(currency.deposit_disabled, chain.deposit_disabled),
+        withdraw: enabled(currency.withdraw_disabled, currency.withdraw_delayed, chain.withdraw_disabled, chain.withdraw_delayed), spot, perp };
+    } finally {
+      stop.abort();
     }
-    const [spot, perp] = await Promise.all([readLeg('spot'), readLeg('perp')]);
-    for (const leg of [spot, perp]) if (!('error' in leg)) leg.at = Math.min(leg.at, depositAt);
-    return { deposit: enabled(currency.deposit_disabled, chain.deposit_disabled),
-      withdraw: enabled(currency.withdraw_disabled, currency.withdraw_delayed, chain.withdraw_disabled, chain.withdraw_delayed), spot, perp };
   };
 }

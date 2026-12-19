@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Transaction } from 'ethers';
 import { DEFAULT_MIDDLE_TOKENS, ETH_CHAIN_ID, FACTORIES, KIND_CURVE_STABLE, KIND_V2, KIND_V3, USDC, WETH, type FactoryInfo, type PoolKind, type TokenInfo } from '../src/mev/chain.ts';
 import { AbiReader, abiEncode, addressOf, signTransaction } from '../src/mev/codec.ts';
-import { tokenPricesUsd } from '../src/mev/cycles.ts';
+import { cycleEdgeBps, tokenPricesUsd } from '../src/mev/cycles.ts';
 import { DEADLINE_BLOCKS, FEE_FLOOR_WINDOW_MS, MAX_HEAD_LAG_SEC, MevError, REVERIFY_MS, RPC_DOWN_HALT_MS, createMevEngine } from '../src/mev/engine.ts';
 import { createFakeChain, type FakeExecute, type FakePool } from '../src/mev/fake-chain.ts';
 import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/mev/risk.ts';
@@ -3004,4 +3004,250 @@ test('P1-7 长尾发现 inspectCandidate 异步回调重核开关与白名单代
       assert.equal(store.tokens().some(tok => tok.address === CANDIDATE), false, '已移出白名单的代币绝不能被回调写回 tokens 表');
     }
   }
+});
+
+test('P1-C2：maxControlDisconnectSec 死手开关仅在 workerMode === remote 生效，本机 local 模式不误停实盘', async t => {
+  for (const workerMode of ['local', 'remote'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `tp-mev-p1c2-${workerMode}-`));
+    const store = openMevStore(join(dir, MEV_FILE));
+    const chain = createFakeChain({
+      executor: EXECUTOR, owner: OWNER, operator: OPERATOR,
+      tokens: TOKENS, pools: makePools(), profit: () => null,
+    });
+    let clock = chain.state.timestamp * 1000;
+    const now = () => clock;
+    store.writeState('seeded', true, clock);
+    store.writeState('seededTokens', [...DEFAULT_MIDDLE_TOKENS], clock);
+    store.writeState('settings', { ...TEST_SETTINGS, maxControlDisconnectSec: 60 }, clock);
+    const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
+    const engine = createMevEngine({
+      store, rpc, sendRpc: rpc, chainId: ETH_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey: KEY,
+      workerMode, now,
+    });
+    t.after(() => { engine.close(); rmSync(dir, { recursive: true, force: true }); });
+
+    await engine.verify();
+    await engine.tick();
+    await engine.views.start({ confirm: OPERATOR });
+    assert.equal(engine.isLive(), true);
+
+    // 推进 120 秒且永不调用 touchControl()（同时随时间出新块以防触发 RPC_DOWN_HALT_MS）
+    for (let i = 0; i < 10; i++) {
+      clock += 12_000;
+      chain.advance(12);
+      await engine.tick();
+    }
+    if (workerMode === 'local') {
+      assert.equal(engine.isLive(), true, '本机 local 模式不得因 maxControlDisconnectSec 定时误停实盘');
+      assert.equal(engine.views.state().haltReason, null);
+    } else {
+      assert.equal(engine.isLive(), false, '远端 remote 模式超过 maxControlDisconnectSec 未收控制心跳须触发死手开关停实盘');
+      assert.match(engine.views.state().haltReason ?? '', /死手开关/);
+    }
+  }
+});
+
+test('P2-16：Curve get_dy 双向已扣费边际率不重复扣费或反向虚高；onNewHead 唤醒暂停循环且同块日志不重复读池状态', async t => {
+  // 1) Curve 池 fee=30bp，中价 1.0：双向 get_dy 均按 0.997 扣费，配零费参考池，两方向环路 edge 均为 -30bp（不出现 -60bp 或 +0/+30bp 虚高）
+  const DAI = '0x6b175474e89094c44da98b954eedeac495271d0f';
+  const curveAddr = '0x00000000000000000000000000000000c0020001';
+  const refAddr = '0x00000000000000000000000000000000c0020002';
+  const curvePool: Pool = {
+    id: `curve:${curveAddr}`, address: curveAddr, factory: '0x0000000000000000000000000000000000000001',
+    kind: KIND_CURVE_STABLE, token0: DAI, token1: USDC, feePpm: 3_000, curveIndices: [0, 1],
+  };
+  const refPool: Pool = {
+    id: refAddr, address: refAddr, factory: uniswap.address,
+    kind: KIND_V3, token0: DAI, token1: USDC, feePpm: 0,
+  };
+  const balancesSel = selector('balances(uint256)');
+  const getDySel = selector('get_dy(int128,int128,uint256)');
+  const curveRpc = createRpc({
+    url: 'https://fake-curve-p216.invalid',
+    fetchImpl: async (_url, init) => {
+      const req = JSON.parse(String(init?.body ?? '{}'));
+      const items = Array.isArray(req) ? req : [req];
+      const handle = (call: { id: number; params: [{ data: string }] }) => {
+        const reader = new AbiReader('0x' + call.params[0].data.slice(10));
+        const start = reader.index(0), count = reader.index(start), base = start + 32;
+        const results = Array.from({ length: count }, (_, idx) => {
+          const item = base + reader.index(base + idx * 32);
+          const sub = reader.bytesAt(item + reader.index(item + 64));
+          const sel = sub.slice(0, 10);
+          if (sel === balancesSel) return [true, abiEncode(['uint'], [10_000_000n])];
+          if (sel === getDySel) {
+            const subReader = new AbiReader('0x' + sub.slice(10));
+            const dx = subReader.uint(64);
+            // 无论正反向，Curve get_dy 均扣除 30bp 手续费：dy = dx * 9970 / 10000
+            return [true, abiEncode(['uint'], [dx * 9_970n / 10_000n])];
+          }
+          return [false, '0x'];
+        });
+        return { jsonrpc: '2.0', id: call.id, result: abiEncode([{ array: { tuple: ['bool', 'bytes'] } }], [results]) };
+      };
+      return Response.json(Array.isArray(req) ? items.map(handle) : handle(items[0]!));
+    },
+  });
+  const snap = await readPoolSnapshot(curveRpc, [curvePool], 'latest');
+  assert.equal(snap.unread, 0);
+  const cState = snap.states.get(curvePool.id)!;
+  assert.ok(cState && Math.abs(cState.rate01! - 0.997) < 1e-9 && Math.abs(cState.rate10! - 0.997) < 1e-9);
+  const states = new Map([[curvePool.id, cState], [refPool.id, { price: 1, reserve0: 1e12, reserve1: 1e12 }]]);
+  const forwardEdge = cycleEdgeBps({
+    id: 'fwd', start: DAI,
+    hops: [{ pool: curvePool, tokenIn: DAI, tokenOut: USDC }, { pool: refPool, tokenIn: USDC, tokenOut: DAI }],
+  }, states);
+  const reverseEdge = cycleEdgeBps({
+    id: 'rev', start: USDC,
+    hops: [{ pool: curvePool, tokenIn: USDC, tokenOut: DAI }, { pool: refPool, tokenIn: DAI, tokenOut: USDC }],
+  }, states);
+  assert.ok(forwardEdge !== null && Math.abs(forwardEdge - (-30)) < 0.05, `正向应为 -30bp 而非二次扣费，实得 ${forwardEdge}`);
+  assert.ok(reverseEdge !== null && Math.abs(reverseEdge - (-30)) < 0.05, `反向应为 -30bp 而非反向虚高，实得 ${reverseEdge}`);
+
+  // 2) onNewHead 立即唤醒暂停的 loop，且同块收到 Swap 日志不再重复读该块池状态
+  const dir = mkdtempSync(join(tmpdir(), 'tp-mev-p216-eng-'));
+  const store = openMevStore(join(dir, MEV_FILE));
+  const chain = createFakeChain({
+    executor: EXECUTOR, owner: OWNER, operator: OPERATOR,
+    tokens: TOKENS, pools: makePools(), profit: () => null,
+  });
+  let clock = chain.state.timestamp * 1000;
+  const now = () => clock;
+  store.writeState('seeded', true, clock);
+  store.writeState('seededTokens', [...DEFAULT_MIDDLE_TOKENS], clock);
+  store.writeState('settings', TEST_SETTINGS, clock);
+
+  let multicallReads = 0;
+  const countingFetch: FetchLike = async (u, init) => {
+    const bodyText = String(init?.body ?? '');
+    if (bodyText.includes('0x82ad56cb')) multicallReads += 1; // Multicall3 aggregate3 selector
+    return chain.fetchImpl(u, init);
+  };
+  let pushHead!: (num: number, hash: string) => void;
+  let pushLog!: (log: Record<string, unknown>) => void;
+  class FakeHeadWs implements WebSocketLike {
+    readyState = 1;
+    private listeners = new Map<string, Set<(ev: unknown) => void>>();
+    private headSub = '';
+    private logSub = '';
+    constructor(_url: string) {
+      queueMicrotask(() => this.emit('open', {}));
+      pushHead = (num, hash) => this.emit('message', {
+        data: JSON.stringify({
+          jsonrpc: '2.0', method: 'eth_subscription',
+          params: { subscription: this.headSub, result: { number: '0x' + num.toString(16), hash, parentHash: '0x' + '00'.repeat(32), timestamp: '0x' + chain.state.timestamp.toString(16), baseFeePerGas: '0x3b9aca00' } },
+        }),
+      });
+      pushLog = log => this.emit('message', {
+        data: JSON.stringify({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription: this.logSub, result: log } }),
+      });
+    }
+    private emit(type: string, ev: unknown) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      let s = this.listeners.get(type); if (!s) { s = new Set(); this.listeners.set(type, s); } s.add(fn);
+    }
+    removeEventListener(type: string, fn: (ev: unknown) => void) { this.listeners.get(type)?.delete(fn); }
+    send(raw: string) {
+      const msg = JSON.parse(raw) as { id: number; method: string; params?: unknown[] };
+      if (msg.method === 'eth_subscribe') {
+        const subId = `0xsub-${msg.id}`;
+        if (msg.params?.[0] === 'newHeads') this.headSub = subId;
+        if (msg.params?.[0] === 'logs') this.logSub = subId;
+        queueMicrotask(() => this.emit('message', { data: JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: subId }) }));
+      }
+    }
+    close() { this.readyState = 3; }
+  }
+
+  const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: countingFetch });
+  const engine = createMevEngine({
+    store, rpc, sendRpc: rpc, chainId: ETH_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey: KEY,
+    wsUrl: 'ws://127.0.0.1:8546', WebSocketImpl: FakeHeadWs, now, pollMs: 60_000,
+  });
+  let loopStopped = false;
+  let pauseCount = 0;
+  const loopDone = engine.loop({
+    stopped: () => loopStopped,
+    pause: () => {
+      pauseCount += 1;
+      return new Promise<void>(() => { /* 永不自醒，验证 onNewHead 唤醒 */ });
+    },
+  });
+  t.after(async () => {
+    loopStopped = true;
+    engine.quiesce();
+    await loopDone;
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 等首轮目录刷新完成后进入 pause
+  for (let i = 0; i < 100 && (pauseCount < 1 || !engine.views.state().worker.logsSubscribed); i++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  assert.ok(pauseCount >= 1);
+
+  // 推进新块 N+1 并经 WS onNewHead 唤醒暂停中的 loop（pollMs=60s，绝不等 60s）
+  clock += 12_000;
+  chain.advance(12);
+  const blockN1 = chain.state.block;
+  pushHead(blockN1, chain.hashAt(blockN1));
+  for (let i = 0; i < 100 && engine.views.state().head?.number !== blockN1; i++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  assert.equal(engine.views.state().head?.number, blockN1, 'onNewHead 必须立即唤醒暂停中的 loop 拉取新块');
+  for (let i = 0; i < 50 && pauseCount < 2; i++) await new Promise(r => setTimeout(r, 10));
+
+  // 在同一块 N+1 收到该块内的 Swap 日志，再手动 tick 一次 -> 不可重复发起 readPoolStates multicall
+  const readsAfterBlock = multicallReads;
+  const poolAddr = engine.views.state().pools[0]!.address;
+  pushLog({
+    address: poolAddr,
+    topics: ['0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67'],
+    data: '0x',
+    blockNumber: '0x' + blockN1.toString(16),
+    blockHash: chain.hashAt(blockN1),
+    transactionHash: '0x' + 'ab'.repeat(32),
+    logIndex: '0x0',
+    removed: false,
+  });
+  await engine.tick();
+  assert.equal(multicallReads, readsAfterBlock, '同块全量读完后收到同块 Swap 日志不得重复读池状态');
+
+  // 3) 校验主引擎 consider() 在 WETH + bundle 模式下 eth_estimateGas 带入非零 bribe 参数（P2-17）
+  const estimateDatas: string[] = [];
+  const dir3 = mkdtempSync(join(tmpdir(), 'tp-mev-p217-eng-'));
+  const store3 = openMevStore(join(dir3, MEV_FILE));
+  const chain3 = createFakeChain({
+    executor: EXECUTOR, owner: OWNER, operator: OPERATOR,
+    tokens: TOKENS, pools: makePools(), profit: () => 2n * 10n ** 16n,
+  });
+  let clock3 = chain3.state.timestamp * 1000;
+  store3.writeState('seeded', true, clock3);
+  store3.writeState('seededTokens', [...DEFAULT_MIDDLE_TOKENS], clock3);
+  store3.writeState('settings', { ...DEFAULT_SETTINGS, submitMode: 'bundle', bribeShare: 0.7, minNetUsd: 1 }, clock3);
+  const rpc3 = createRpc({
+    url: 'https://fake.invalid',
+    fetchImpl: async (u, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}'));
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of list) {
+        if (item.method === 'eth_estimateGas' && item.params?.[0]?.data) estimateDatas.push(String(item.params[0].data));
+      }
+      return chain3.fetchImpl(u, init);
+    },
+  });
+  const eng3 = createMevEngine({
+    store: store3, rpc: rpc3, sendRpc: rpc3, chainId: ETH_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey: KEY,
+    now: () => clock3,
+  });
+  t.after(() => { eng3.close(); rmSync(dir3, { recursive: true, force: true }); });
+  await eng3.verify();
+  await eng3.tick(); // 刷目录
+  clock3 += 12_000;
+  chain3.advance(12);
+  await eng3.tick(); // 读状态并估气
+  assert.ok(estimateDatas.length > 0, '应触发 eth_estimateGas');
+  const reader = new AbiReader('0x' + estimateDatas[0]!.slice(10));
+  assert.ok(reader.uint(128) > 0n && reader.uint(160) === 7000n, '主引擎 eth_estimateGas 须携带非零 bribeWei 与 bribeBps');
 });

@@ -116,8 +116,8 @@ function limits(meta: Row, reference: (filter: Row) => bigint, perp: boolean) {
   if (smaller && larger % smaller) fail(INVALID_LIMIT);
   const minQty = positive(lot.minQty), maxQty = positive(lot.maxQty);
   const marketMin = nonNegative(market.minQty), marketMax = nonNegative(market.maxQty);
-  // USD-M describes increments relative to the minimum; omit an unsupported nonzero offset.
-  if (perp && (minQty % lotStep || (marketStep && marketMin % marketStep))) fail(INVALID_LIMIT);
+  // Both Spot and USD-M define lot increments relative to minQty: (qty - minQty) % stepSize === 0; omit unsupported offsets.
+  if (minQty % lotStep || marketMin % (marketStep || lotStep)) fail(INVALID_LIMIT);
   let lower = minQty > marketMin ? minQty : marketMin, upper = marketMax && marketMax < maxQty ? marketMax : maxQty;
   const accountLimit = rules.get('POSITION_RISK_CONTROL');
   if (accountLimit && accountLimit.positionControlSide !== 'NONE') fail('币安合约存在仓位限制，未确认开放做空');
@@ -165,9 +165,15 @@ export function createBinanceReader({ fetchImpl, now, binanceSocket }: VenueRead
     throttle.check();
     const response = await fetchImpl(url, init);
     if (response.status === 429 || response.status === 418) {
-      const after = response.headers.get('retry-after') ?? '';
-      const deadline = /^\d{1,9}$/.test(after) ? now() + Number(after) * 1000 : Date.parse(after);
-      throttle.block(response.status, deadline);
+      const after = (response.headers.get('retry-after') ?? '').trim();
+      let delayMs: number | undefined;
+      if (/^\d+$/.test(after)) {
+        delayMs = Number(after) * 1000;
+      } else if (after) {
+        const parsed = Date.parse(after);
+        if (Number.isFinite(parsed)) delayMs = parsed - now();
+      }
+      throttle.block(response.status, delayMs !== undefined ? { delayMs } : undefined);
     }
     return response;
   };

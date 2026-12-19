@@ -138,8 +138,11 @@ export async function simulateDexFill(input: SimulationInput): Promise<DexFill> 
         balance(replay.calls[9]) !== buy.initialTarget || received <= 0n || received > buy.bought) return null;
       const approveGas = gasUsed(replay.calls[2]), transferGas = gasUsed(replay.calls[7]);
       return { raw: received.toString(), extraGas: approveGas !== null && transferGas !== null ? (approveGas + transferGas).toString() : null };
-    } catch {
+    } catch (error) {
       input.signal.throwIfAborted();
+      if (isObject(error) && (error.status === 429 || error.rateLimited === true)) {
+        throw Object.assign(new Error('链上模拟节点请求受限，请稍后刷新'), { status: 429 });
+      }
     }
     return null;
   }

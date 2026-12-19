@@ -43,6 +43,7 @@ export function isManualEstimate(leg: ArbResult): boolean {
 
 export interface ChainArbView {
   screenedUnprofitable?: true;
+  screenedPerpFailed?: true;
   manualEstimateOnly?: true;
   asOf: number; expiresAt: number; dex: {
     quantity: number; price: number; at: number; swapGasUsdt: number | null;

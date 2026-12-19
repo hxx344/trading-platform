@@ -2,6 +2,7 @@ import { isGateBaseSymbol, type Chain } from './model.ts';
 
 export interface GateDepositProof { symbol: string; chain: Chain; minDeposit: string; at: number; expiresAt: number }
 export interface GateDepositSource {
+  gateDepositConnected?(): boolean;
   gateDepositProof(symbol: string, chain: Chain, signal: AbortSignal): Promise<GateDepositProof>;
   gateDepositRecipient?(proof: GateDepositProof): string | undefined;
   gateDepositCurrent(proof: GateDepositProof): boolean;

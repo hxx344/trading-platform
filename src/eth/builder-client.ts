@@ -421,16 +421,14 @@ async function postBuilderJsonRpc(params: {
   if (echoed && echoed !== expectedHash) {
     return makeResult('unknown', resp.httpStatus, resp.latencyMs, '私有节点回显 txHash 与本地签名哈希不一致（L213：按原哈希继续链上核对）');
   }
-  const isPrivateAccepted = resp.result === true
-    || (typeof resp.result === 'string' && resp.result.trim().length > 0)
-    || echoed === expectedHash;
+  const isPrivateAccepted = resp.result === true || echoed === expectedHash;
   if (!isPrivateAccepted) {
     const resultTag = resp.result === null
       ? 'null'
       : typeof resp.result === 'boolean'
         ? String(resp.result)
         : typeof resp.result === 'string'
-          ? 'empty_string'
+          ? (resp.result.trim().length === 0 ? 'empty_string' : 'invalid_tx_hash')
           : typeof resp.result;
     return makeResult(
       'unknown',

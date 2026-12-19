@@ -24,7 +24,7 @@ import { discoverPools, readPoolSnapshot, readPoolStates, readToken, MAX_POOLS, 
 import { freshHead, gate, parseSettings, planTransaction, storedSettings, utcDayStart, weiToEth, type Plan, type Settings, type TradingHead } from './risk.ts';
 import type { RpcClient } from './rpc.ts';
 import { MAX_OPEN_PER_NONCE, sendRecorded, settleOpen, type ChainAccount } from './sender.ts';
-import { bestSize, estimateCosts, executeData } from './simulate.ts';
+import { bestSize, COINBASE_BRIBE_GAS_OVERHEAD, estimateCosts, executeData } from './simulate.ts';
 import type { MevStore, StoredOpportunity } from './store.ts';
 import type { MevBuilderStatView, MevStateView, MevWorkerView } from './views.ts';
 import type { BuilderEndpointResult } from '../eth/builder-client.ts';
@@ -142,6 +142,7 @@ export function createMevEngine({
   let lastControlAt = now();
   let pools: Pool[] = store.pools(), cycles: Cycle[] = [], directoryAt = 0, directoryError: string | null = null, directoryStale = true;
   let states = new Map<string, PoolState>(), prices = new Map<string, number>(), usable = new Set<string>();
+  let statesBlockKey: string | null = null;
   let cycleIds = new Set<string>();
   const recordedAt = new Map<string, number>(), cooldownUntil = new Map<string, number>();
   const counters = { blocks: 0, candidates: 0, simulated: 0 };
@@ -220,6 +221,17 @@ export function createMevEngine({
   let stopping = false;
   let sendLock = false;
   let runAbort = new AbortController();
+  let loopWake: (() => void) | null = null;
+  let headWakePending = false;
+  function wakeLoop(): void {
+    if (loopWake) {
+      const resolve = loopWake;
+      loopWake = null;
+      resolve();
+    } else {
+      headWakePending = true;
+    }
+  }
   const tryAcquireSendLock = (): boolean => { if (sendLock) return false; sendLock = true; return true; };
   const releaseSendLock = (): void => { sendLock = false; };
   const resetLiveAbort = (): void => { runAbort.abort(); runAbort = new AbortController(); };
@@ -401,6 +413,7 @@ export function createMevEngine({
       if (generation === directoryGeneration) {
         store.replacePools(kept, at);
         pools = kept;
+        statesBlockKey = null;
         directoryError = null;
       }
     } catch (error) {
@@ -452,16 +465,33 @@ export function createMevEngine({
     return null;
   }
 
-  // 二期：MEV-Share 同块反跑与本地 Mempool 反跑（与主引擎共享发送互斥锁、实盘会话与中止信号）
+  // 二期：MEV-Share 同块反跑与本地 Mempool 反跑（与主引擎共享发送互斥锁、实盘会话、Builder 统计、熔断与中止信号）
   const allowedTokensSet = () => new Set(store.tokens().map(t => t.address));
   const activeSession = () => (live && !stopping ? liveSession : null);
+  function recordSendOutcome(outcome: {
+    session: string | null;
+    accepted: boolean;
+    rejected: boolean;
+    error: string | null;
+    builderResults?: readonly BuilderEndpointResult[];
+  }): void {
+    if (outcome.builderResults?.length) recordBuilderResults(outcome.builderResults, now());
+    if (!live || outcome.session !== liveSession) return;
+    if (outcome.accepted) {
+      sendRejects = 0;
+      return;
+    }
+    if (outcome.rejected && ++sendRejects >= SEND_REJECT_LIMIT) {
+      halt(`连续 ${sendRejects} 次确定性拒收：${outcome.error ?? '发送被拒收'}`);
+    }
+  }
   const mevShareBackrunner = createMevShareBackrunner({
     rpc, store, chainId, executor, operator, privateKey, identityPrivateKey, sign,
     getHead: tradingHead, getAccount: () => account, getSettings: () => settings,
     getCycles: () => cycles, getTokens: tokenMap, getPrices: () => prices, getUsable: () => usable,
     isLive: () => live && !stopping, currentLiveSession: activeSession,
     getAllowedTokens: allowedTokensSet, tryAcquireSendLock, releaseSendLock,
-    canSend: checkCanSendNonce, pathText, getSignal: () => runAbort.signal,
+    canSend: checkCanSendNonce, onSendOutcome: recordSendOutcome, pathText, getSignal: () => runAbort.signal,
     relayUrl: mevShareRelayUrl, fetchImpl, now, log,
   });
   const mempoolBackrunner = createMempoolBackrunner({
@@ -472,7 +502,7 @@ export function createMevEngine({
     getTokens: tokenMap, getPrices: () => prices,
     isLive: () => live && !stopping, currentLiveSession: activeSession,
     getAllowedTokens: allowedTokensSet, tryAcquireSendLock, releaseSendLock,
-    canSend: checkCanSendNonce, pathText, getSignal: () => runAbort.signal,
+    canSend: checkCanSendNonce, onSendOutcome: recordSendOutcome, pathText, getSignal: () => runAbort.signal,
     fetchImpl, now, log,
   });
 
@@ -507,7 +537,10 @@ export function createMevEngine({
           sseUrl: mevShareSseUrl,
           watchAddresses: [...new Set(pools.map(p => p.address))].filter(a => a !== UNISWAP_V4_POOL_MANAGER),
           watchPoolIds: pools.flatMap(p => p.poolId ? [p.poolId] : []),
-          onHint: hint => { void mevShareBackrunner.handleHint(hint); },
+          onHint: hint => mevShareBackrunner.handleHint(hint).then(
+            () => undefined,
+            err => { log(`mev: MEV-Share 反跑异步异常：${errorText(err)}`); },
+          ),
           fetchImpl,
           now,
           log: (_lvl, msg) => log(`mev: ${msg}`),
@@ -540,7 +573,13 @@ export function createMevEngine({
         }).catch(() => undefined);
       }
     }
-    pendingLogPools.add(ev.address);
+    if (head && ev.blockNumber !== null && ev.blockNumber > head.number) {
+      wakeLoop();
+    }
+    const evBlockKey = ev.blockNumber !== null && ev.blockHash ? `${ev.blockNumber}:${ev.blockHash}` : null;
+    if (!evBlockKey || evBlockKey !== statesBlockKey) {
+      pendingLogPools.add(ev.address);
+    }
   }
 
   if (ipcPath || wsUrl) {
@@ -548,9 +587,12 @@ export function createMevEngine({
       nodeStream = createEthNodeStream({
         ipcPath, wsUrl,
         subscribePendingTx: settings.mempoolBackrunEnabled,
-        onNewHead: () => { /* 触发尽快 tick，具体由 loop 调度串行执行防重入 */ },
+        onNewHead: () => { if (!stopping) wakeLoop(); },
         onLog: handleNodeLog,
-        onPendingTx: tx => { void mempoolBackrunner.handlePendingTx(tx); },
+        onPendingTx: tx => mempoolBackrunner.handlePendingTx(tx).then(
+          () => undefined,
+          err => { log(`mev: Mempool 反跑异步异常：${errorText(err)}`); },
+        ),
         WebSocketImpl,
         now,
         log: (_lvl, msg) => log(`mev: ${msg}`),
@@ -594,8 +636,16 @@ export function createMevEngine({
     const { best } = await bestSize(rpc, target, startUsd, start.decimals, selectedSettings.maxNotionalUsd);
     if (selectedSettings !== settings) return;
     if (!best) { setCycleTime(cooldownUntil, cycle.id, now() + UNPROFITABLE_COOLDOWN_MS); return; }
-    const costs = await estimateCosts(rpc, target, best.amountIn);
+    const useCoinbaseBribe = cycle.start === WETH && selectedSettings.submitMode !== 'public_rpc' && selectedSettings.bribeShare > 0;
+    const probeBribeWei = useCoinbaseBribe && best.profit > 1n ? 1n : 0n;
+    const probeBribeBps = useCoinbaseBribe && best.profit > 1n
+      ? Math.min(9_500, Math.max(1, Math.floor(selectedSettings.bribeShare * 10_000)))
+      : 0;
+    const costs = await estimateCosts(rpc, target, best.amountIn, probeBribeWei, probeBribeBps);
     if (!costs || selectedSettings !== settings) return;
+    const gasEstimate = useCoinbaseBribe && probeBribeWei === 0n
+      ? costs.gas + COINBASE_BRIBE_GAS_OVERHEAD
+      : costs.gas;
 
     const open = store.openTxs();
     const atNonce = open.filter(tx => tx.nonce === account!.nonce && tx.submitMode === 'public_rpc');
@@ -612,7 +662,7 @@ export function createMevEngine({
       startUsd,
       startIsWeth: cycle.start === WETH,
       ethUsd,
-      gasEstimate: costs.gas,
+      gasEstimate,
       baseFee: block.baseFee,
       settings,
       ...(feeFloor ? { feeFloor } : {}),
@@ -750,7 +800,7 @@ export function createMevEngine({
   async function tick(): Promise<boolean> {
     const at = now();
     const session = live ? liveSession : null;
-    if (live && settings.maxControlDisconnectSec > 0 && at - lastControlAt > settings.maxControlDisconnectSec * 1_000) {
+    if (workerMode === 'remote' && live && settings.maxControlDisconnectSec > 0 && at - lastControlAt > settings.maxControlDisconnectSec * 1_000) {
       halt(`与主平台控制面失联超过 ${settings.maxControlDisconnectSec} 秒，已按死手开关退回观察模式`);
     }
     if (live && lastOkAt && at - lastOkAt > RPC_DOWN_HALT_MS) halt(`节点已 ${Math.round((at - lastOkAt) / 1000)} 秒没有成功应答`);
@@ -772,14 +822,20 @@ export function createMevEngine({
     // 同哈希保留首次读取的时间。节点追平或上轮结算失败后，先重核账户再恢复交易。
     if (head && block.number === head.number && block.hash === head.hash) {
       if (!headReady) await settle(at);
-      if (pendingLogPools.size && verification.ok && freshHead(tradingHead(), now()) && pools.length) {
-        const dirtyAddrs = pendingLogPools;
-        pendingLogPools = new Set();
-        const subset = pools.filter(p => dirtyAddrs.has(p.address));
-        if (subset.length) {
-          const partial = await readPoolStates(rpc, subset, toQuantity(block.number));
-          for (const [k, v] of partial) states.set(k, v);
-          updatePoolStates(states);
+      const currentBlockKey = `${block.number}:${block.hash}`;
+      if (pendingLogPools.size) {
+        if (statesBlockKey === currentBlockKey) {
+          // 同一规范块号+哈希下的区块末状态不可变，本块全量 readPoolStates 已完成时直接丢弃重复日志，不再重复读状态。
+          pendingLogPools.clear();
+        } else if (verification.ok && freshHead(tradingHead(), now()) && pools.length) {
+          const dirtyAddrs = pendingLogPools;
+          pendingLogPools = new Set();
+          const subset = pools.filter(p => dirtyAddrs.has(p.address) && !states.has(p.id));
+          if (subset.length) {
+            const partial = await readPoolStates(rpc, subset, toQuantity(block.number));
+            for (const [k, v] of partial) states.set(k, v);
+            updatePoolStates(states);
+          }
         }
       }
       return false;
@@ -795,6 +851,7 @@ export function createMevEngine({
     head = first ?? block;
     headReady = false;
     pendingLogPools.clear();
+    statesBlockKey = null;
     states.clear(); prices.clear(); usable.clear();
     rebuildPoolViews();
     if (!reorg) counters.blocks++;
@@ -808,6 +865,7 @@ export function createMevEngine({
     if (!freshHead(tradingHead(), now(), block) || !pools.length) return true;
     const tag = toQuantity(block.number);
     updatePoolStates(await readPoolStates(rpc, pools, tag));
+    statesBlockKey = `${block.number}:${block.hash}`;
     for (const [id, until] of cooldownUntil) if (until <= at) cooldownUntil.delete(id);
     const selectedSettings = settings;
     const candidates = rankCandidates(cycles, states, usable, selectedSettings.minEdgeBps, selectedSettings.maxSimulationsPerBlock + cooldownUntil.size)
@@ -1058,6 +1116,7 @@ export function createMevEngine({
       nodeStream?.stop();
       mevShareStream?.stop();
       mevShareStream = null;
+      if (loopWake) { const resolve = loopWake; loopWake = null; resolve(); }
     },
     isLive: (): boolean => live,
     currentLiveSession: (): string | null => live ? liveSession : null,
@@ -1067,13 +1126,21 @@ export function createMevEngine({
       await verify();
       let failures = 0;
       while (!context.stopped()) {
+        headWakePending = false;
         const started = now();
         try { await tick(); failures = 0; } catch (error) {
           lastError = errorText(error);
           if (++failures === 1 || failures % 60 === 0) log(`mev: 本轮失败（连续 ${failures} 次）：${lastError}`);
         }
+        if (context.stopped()) break;
+        if (headWakePending && failures === 0) continue;
         const interval = failures ? Math.min(5_000, pollMs * 2 ** Math.min(failures, 4)) : pollMs;
-        await context.pause(Math.max(50, interval - (now() - started)));
+        const waitMs = Math.max(50, interval - (now() - started));
+        await Promise.race([
+          context.pause(waitMs),
+          new Promise<void>(resolve => { loopWake = resolve; }),
+        ]);
+        loopWake = null;
       }
       nodeStream?.stop();
       mevShareStream?.stop();

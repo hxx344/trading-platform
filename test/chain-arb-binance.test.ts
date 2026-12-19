@@ -425,3 +425,75 @@ test('已发送目录取消后，其迟到的大应答只消耗原编号，当�
   socket.receive(oldReply);
   await assert.rejects(another, /断开/);
 });
+
+test('P1-C3：Binance REST Retry-After 与 WS retryAfter 极端值施加有界上下限且用单调时钟防墙钟回拨锁死', async t => {
+  let time = at, mono = 10_000;
+  t.mock.method(performance, 'now', () => mono);
+
+  // 1) REST 429 + 极端 Retry-After: 999999999（31.7 年）+ 墙钟回拨 10 分钟 -> 退避钳制在 60s 单调窗口后恢复
+  const { reader, responses } = setup({ age: () => time });
+  t.after(() => reader.close?.());
+  responses[wallet] = new Response(null, { status: 429, headers: { 'retry-after': '999999999' } });
+  await assert.rejects(reader.catalog(signal), { status: 429 });
+  responses[wallet] = { code: '000000', data: [currency] };
+
+  // 墙钟回拨 10 分钟：不得延长冷却；单调时钟到 59,999ms 仍受限，到 60,000ms 正常恢复
+  time -= 600_000;
+  mono += 59_999;
+  await assert.rejects(reader.catalog(signal), { status: 429 });
+  mono += 1;
+  assert.equal((await reader.catalog(signal)).length, 1);
+
+  // 2) REST 418 + 远未来 HTTP Date -> 回退 120s 并在墙钟回拨下按单调时钟恢复
+  time += 700_000;
+  responses[perpInfo] = new Response(null, { status: 418, headers: { 'retry-after': 'Wed, 21 Oct 2099 07:28:00 GMT' } });
+  const { reader: reader418, responses: resp418 } = setup({ age: () => time });
+  t.after(() => reader418.close?.());
+  resp418[perpInfo] = new Response(null, { status: 418, headers: { 'retry-after': 'Wed, 21 Oct 2099 07:28:00 GMT' } });
+  await assert.rejects(reader418.catalog(signal), { status: 429 });
+  resp418[perpInfo] = { symbols: [perpMarket] };
+  time -= 300_000;
+  mono += 119_999;
+  await assert.rejects(reader418.catalog(signal), { status: 429 });
+  mono += 1;
+  assert.equal((await reader418.catalog(signal)).length, 1);
+
+  // 3) WS 429 + 极端微秒级 retryAfter -> 回退 60s 单调窗口，不永久锁死通道
+  const sockets: PublicSocket[] = [];
+  const streams = createBinanceStreams(() => time, () => {
+    const s = new PublicSocket(); sockets.push(s); return s as unknown as WebSocket;
+  });
+  t.after(() => streams.close());
+  const req = streams.spot('depth', { symbol: 'LINKUSDT' }, signal);
+  sockets[0]!.open();
+  sockets[0]!.receive({ id: sockets[0]!.frames[0]!.id, status: 429, error: { code: -1003, data: { retryAfter: time * 1000 } } });
+  await assert.rejects(req, { status: 429 });
+  time -= 600_000;
+  mono += 59_999;
+  await assert.rejects(streams.spot('depth', { symbol: 'LINKUSDT' }, signal), { status: 429 });
+  mono += 1;
+  const recovered = streams.spot('depth', { symbol: 'LINKUSDT' }, signal);
+  const fresh = sockets.at(-1)!;
+  fresh.open();
+  fresh.receive({ id: fresh.frames[0]!.id, status: 200, result: 'ok' });
+  assert.equal((await recovered).body, 'ok');
+});
+
+test('P2-27：Binance 现货 LOT_SIZE 与 MARKET_LOT_SIZE 同样校验 minQty % stepSize === 0（L208）', async () => {
+  const badSpotFilters = [
+    [{ ...lot, minQty: '0.015', stepSize: '0.01' }, market, spotMarket.filters[2]!],
+    [lot, { ...market, minQty: '0.015', stepSize: '0.01' }, spotMarket.filters[2]!],
+    [lot, { ...market, minQty: '0.015', stepSize: '0' }, spotMarket.filters[2]!],
+  ];
+  for (const filters of badSpotFilters) {
+    const { reader } = setup({ overrides: { [spotInfo]: { symbols: [{ ...spotMarket, filters }] } } });
+    try {
+      const result = await reader.read(input, signal);
+      assert.ok('error' in result.spot, '现货 minQty 未对齐 stepSize 时须拒收');
+      assert.match(result.spot.error, /交易规则未核实/);
+      assert.ok('bids' in result.perp);
+    } finally {
+      reader.close?.();
+    }
+  }
+});

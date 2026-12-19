@@ -48,14 +48,23 @@ export function createVenueCatalog<T>(load: (signal: AbortSignal) => Promise<T>,
     if (!pending || pending.controller.signal.aborted) {
       const controller = new AbortController();
       const life = anySignal([controller.signal], 12_000);
-      const work = untilAborted(load(life), life).then(value => {
+      const job: { controller: AbortController; work: Promise<T>; readers: number } = {
+        controller,
+        work: undefined as unknown as Promise<T>,
+        readers: 0,
+      };
+      job.work = untilAborted(load(life), life).then(value => {
         life.throwIfAborted();
         const expires = Math.min(start + ttlMs, validUntil?.(value) ?? Infinity);
         if (!Number.isFinite(expires) || now() < start || now() >= expires) throw new Error('交易所目录已过期');
         cached = { value, start, expires };
         return value;
+      }).finally(() => {
+        controller.abort();
+        if (pending === job) pending = undefined;
       });
-      pending = { controller, work, readers: 0 };
+      void job.work.catch(() => undefined);
+      pending = job;
     }
     const job = pending;
     job.readers++;

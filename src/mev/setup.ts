@@ -43,28 +43,32 @@ export interface MevWallet {
 }
 
 const validTransaction = (value: unknown): boolean => {
-  if (!value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const tx = value as Record<string, unknown>;
-  return Number.isSafeInteger(tx.nonce) && typeof tx.hash === 'string'
-    && typeof tx.maxFeePerGas === 'string' && typeof tx.maxPriorityFeePerGas === 'string' && Number.isFinite(tx.at)
+  return Number.isSafeInteger(tx.nonce) && (tx.nonce as number) >= 0
+    && typeof tx.hash === 'string' && /^0x[0-9a-f]{64}$/i.test(tx.hash)
+    && typeof tx.maxFeePerGas === 'string' && /^\d+$/.test(tx.maxFeePerGas)
+    && typeof tx.maxPriorityFeePerGas === 'string' && /^\d+$/.test(tx.maxPriorityFeePerGas)
+    && typeof tx.at === 'number' && Number.isFinite(tx.at)
     && (tx.requestId === undefined || (typeof tx.requestId === 'string' && UUID.test(tx.requestId)));
 };
-const validPending = (value: unknown): boolean => {
+export const validPendingDeploy = (value: unknown): value is PendingDeploy => {
   if (!validTransaction(value)) return false;
   const { previous, nonce } = value as PendingDeploy;
   return previous === undefined || (validTransaction(previous) && previous.nonce === nonce);
 };
-const validDeploymentSend = (value: unknown): boolean => {
-  if (!value || typeof value !== 'object') return false;
+export const validDeploymentSend = (value: unknown): value is DeploymentSendEvidence => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const evidence = value as Record<string, unknown>;
   return typeof evidence.requestId === 'string' && UUID.test(evidence.requestId)
     && typeof evidence.hash === 'string' && /^0x[0-9a-f]{64}$/i.test(evidence.hash)
     && (evidence.sendStatus === 'acknowledged' || evidence.sendStatus === 'rejected');
 };
-const validDeploymentCheck = (value: unknown): boolean => {
-  if (!value || typeof value !== 'object') return false;
+export const validDeploymentCheck = (value: unknown): value is DeploymentCheck => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const check = value as Record<string, unknown>;
-  return Number.isSafeInteger(check.nonce) && isAddress(check.owner) && ['ready', 'nonce-spent'].includes(String(check.contractStatus))
+  return Number.isSafeInteger(check.nonce) && (check.nonce as number) >= 0 && isAddress(check.owner)
+    && ['ready', 'nonce-spent'].includes(String(check.contractStatus))
     && !!check.outcomes && typeof check.outcomes === 'object' && !Array.isArray(check.outcomes)
     && Object.entries(check.outcomes).every(([hash, outcome]) => /^0x[0-9a-f]{64}$/i.test(hash) && (outcome === 'mined-success' || outcome === 'mined-reverted'));
 };
@@ -74,8 +78,8 @@ const validWallet = (value: unknown): value is MevWallet => {
   const raw = value as Record<string, unknown>;
   return typeof raw.privateKey === 'string' && /^0x[0-9a-fA-F]{64}$/.test(raw.privateKey) && isAddress(raw.owner)
     && (raw.rpcUrl === undefined || validRpcUrl(raw.rpcUrl)) && (raw.executor === undefined || isAddress(raw.executor))
-    && (raw.deploy === undefined || validPending(raw.deploy))
-    && (raw.stagedDeploy === undefined || validPending(raw.stagedDeploy))
+    && (raw.deploy === undefined || validPendingDeploy(raw.deploy))
+    && (raw.stagedDeploy === undefined || validPendingDeploy(raw.stagedDeploy))
     && (raw.deploymentSend === undefined || validDeploymentSend(raw.deploymentSend))
     && (raw.deploymentChecks === undefined || (Array.isArray(raw.deploymentChecks) && raw.deploymentChecks.every(validDeploymentCheck)));
 };

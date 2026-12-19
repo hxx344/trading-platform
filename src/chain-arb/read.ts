@@ -62,6 +62,7 @@ export function createChainArbMarket({ fetchImpl = fetch, now = Date.now, venueR
   function market(venue: ChainArbVenue = 'gate', proof?: OkxDirectory) {
     if (venue !== 'okx') return markets[venue];
     assertOkxDirectory(proof, now());
+    if (okx && okx.directory.at > proof.at) throw new Error('OKX 链目录已经更新');
     if (!okx || okx.directory.connection !== proof.connection) {
       okx?.scan.close();
       const session: OkxSession = { ...context(createOkxReader(options, () => {
@@ -70,7 +71,6 @@ export function createChainArbMarket({ fetchImpl = fetch, now = Date.now, venueR
       })), directory: proof };
       okx = session;
     } else if (okx.directory.at !== proof.at) {
-      if (okx.directory.at > proof.at) throw new Error('OKX 链目录已经更新');
       const next = new Map(proof.rows.map(row => [row.chain + ':' + row.address, row]));
       const prior = new Map(okx.directory.rows.map(row => [row.chain + ':' + row.address, row]));
       okx.directory = proof;

@@ -54,6 +54,9 @@ export interface PoolState {
   /** token0 与 token1 的虚拟/真实储备（最小单位），用于深度估算。 */
   reserve0: number;
   reserve1: number;
+  /** 可选已扣费双向边际换算率（Curve get_dy 已含动态手续费，避免二次扣费或反向虚高）。 */
+  rate01?: number;
+  rate10?: number;
 }
 
 const AGGREGATE3 = 'aggregate3((address,bool,bytes)[])';
@@ -380,7 +383,7 @@ export async function readPoolSnapshot(
   let cursor = 0;
   let unread = 0;
 
-  const curveQuoteCandidates: { pool: Pool; b0: bigint; b1: bigint; dx: bigint }[] = [];
+  const curveQuoteCandidates: { pool: Pool; b0: bigint; b1: bigint; dx0: bigint; dx1: bigint }[] = [];
 
   for (let i = 0; i < pools.length; i++) {
     const pool = pools[i]!;
@@ -416,9 +419,10 @@ export async function readPoolSnapshot(
       const b0 = word(results[cursor++]!, 256, 0), b1 = word(results[cursor++]!, 256, 0);
       if (b0 === null || b1 === null) { unread++; continue; }
       if (b0 > 0n && b1 > 0n && pool.curveIndices) {
-        // StableSwap/CryptoSwap 储备倾斜时 b1/b0 严重失真，改用小额 get_dy 探测真实边际汇率
-        const dx = b0 >= 10_000n ? b0 / 10_000n : b0;
-        if (dx > 0n) curveQuoteCandidates.push({ pool, b0, b1, dx });
+        // StableSwap/CryptoSwap 储备倾斜时 b1/b0 严重失真，改用小额双向 get_dy 探测已扣费真实边际汇率
+        const dx0 = b0 >= 10_000n ? b0 / 10_000n : b0;
+        const dx1 = b1 >= 10_000n ? b1 / 10_000n : b1;
+        if (dx0 > 0n && dx1 > 0n) curveQuoteCandidates.push({ pool, b0, b1, dx0, dx1 });
       }
       continue;
     }
@@ -453,25 +457,34 @@ export async function readPoolSnapshot(
   }
 
   if (curveQuoteCandidates.length) {
-    const quoteCalls: SubCall[] = curveQuoteCandidates.map(({ pool, dx }) => {
+    const quoteCalls: SubCall[] = curveQuoteCandidates.flatMap(({ pool, dx0, dx1 }) => {
       const [i0, i1] = pool.curveIndices!;
-      const data = pool.kind === KIND_CURVE_CRYPTO
-        ? callData('get_dy(uint256,uint256,uint256)', ['uint', 'uint', 'uint'], [BigInt(i0), BigInt(i1), dx])
-        : callData('get_dy(int128,int128,uint256)', ['int', 'int', 'uint'], [BigInt(i0), BigInt(i1), dx]);
-      return { target: pool.address, data };
+      const encode = (fromIdx: number, toIdx: number, amount: bigint): Hex => pool.kind === KIND_CURVE_CRYPTO
+        ? callData('get_dy(uint256,uint256,uint256)', ['uint', 'uint', 'uint'], [BigInt(fromIdx), BigInt(toIdx), amount])
+        : callData('get_dy(int128,int128,uint256)', ['int', 'int', 'uint'], [BigInt(fromIdx), BigInt(toIdx), amount]);
+      return [
+        { target: pool.address, data: encode(i0, i1, dx0) },
+        { target: pool.address, data: encode(i1, i0, dx1) },
+      ];
     });
     const quoteResults = await multicall(rpc, quoteCalls, block, timeoutMs);
     for (let i = 0; i < curveQuoteCandidates.length; i++) {
-      const { pool, b0, b1, dx } = curveQuoteCandidates[i]!;
-      const res = quoteResults[i]!;
+      const { pool, b0, b1, dx0, dx1 } = curveQuoteCandidates[i]!;
+      const res01 = quoteResults[i * 2]!;
+      const res10 = quoteResults[i * 2 + 1]!;
       // 同一池 balances 已读通时，get_dy 单池回滚（暂停/失衡/粉尘池）或正常返回 0n 按不可报价空池跳过，不计 unread；
-      // 仅在 success === true 但返回数据解码异常时计 unread。
-      if (!res.success) continue;
-      const dy = word(res, 256, 0);
-      if (dy === null) { unread++; continue; }
-      if (dy === 0n) continue;
-      const price = Number(dy) / Number(dx);
-      if (Number.isFinite(price) && price > 0) states.set(pool.id, { price, reserve0: Number(b0), reserve1: Number(b1) });
+      // 仅在 success === true 但返回数据解码异常时计 unread（按池计一次）。
+      if (!res01.success || !res10.success) continue;
+      const dy01 = word(res01, 256, 0);
+      const dy10 = word(res10, 256, 0);
+      if (dy01 === null || dy10 === null) { unread++; continue; }
+      if (dy01 === 0n || dy10 === 0n) continue;
+      const rate01 = Number(dy01) / Number(dx0);
+      const rate10 = Number(dy10) / Number(dx1);
+      const price = Math.sqrt(rate01 / rate10);
+      if (Number.isFinite(rate01) && rate01 > 0 && Number.isFinite(rate10) && rate10 > 0 && Number.isFinite(price) && price > 0) {
+        states.set(pool.id, { price, reserve0: Number(b0), reserve1: Number(b1), rate01, rate10 });
+      }
     }
   }
 

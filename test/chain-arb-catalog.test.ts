@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChainArbScanner } from '../src/chain-arb/scan.ts';
 import { createScanCatalog } from '../src/chain-arb/catalog.ts';
+import { createVenueCatalog } from '../src/chain-arb/venue.ts';
 
 const signal = new AbortController().signal;
 const start = 1_795_690_885_886;
@@ -186,4 +187,31 @@ test('Gate 以可充值的链与完整合约选币：停充的 CYBER、迁移前
   const snapshot = await scanner.read({ chain: 'all', amount: '1000', spotFeeBps: '10', perpFeeBps: '5', spotCosts: '0', perpCosts: '0' }, 'scope', signal, true);
   assert.equal(snapshot.total, 1);
   assert.deepEqual(checked, ['OK/bsc/' + addr(13)]);
+});
+
+test('P2-25：createVenueCatalog singleflight 拒绝时立即清 pending，双读方先退方立即重试不命中旧拒绝', async () => {
+  let attempts = 0;
+  let failFirst!: (err: Error) => void;
+  const catalog = createVenueCatalog<string>(async () => {
+    attempts++;
+    if (attempts === 1) return new Promise<string>((_, reject) => { failFirst = reject; });
+    return 'fresh-ok';
+  }, () => start);
+
+  // 两个读方共享同一次 singleflight
+  const r1 = catalog(signal);
+  const r2 = catalog(signal);
+  assert.equal(attempts, 1);
+
+  // 第一个读方在捕获拒绝的微任务里立刻重试（此时第二个读方的 finally 尚未执行）
+  const retry = r1.catch(() => catalog(signal));
+  failFirst(new Error('transient-502'));
+
+  const [retried, secondResult] = await Promise.all([
+    retry,
+    r2.then(() => 'unexpected-ok', err => (err as Error).message),
+  ]);
+  assert.equal(secondResult, 'transient-502');
+  assert.equal(attempts, 2, '先退方立即重试必须发起新请求，不得复用旧失败 Promise');
+  assert.equal(retried, 'fresh-ok');
 });

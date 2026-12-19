@@ -31,7 +31,7 @@ for (const venue of ['binance', 'bitget'] as const) test(VENUE_NAMES[venue] + ' 
     assert.equal(symbol, 'ARB'); assert.equal(chain, 'arbitrum'); assert.equal(address, ARB_ADDRESS);
     return { symbol, chain, contract, minDeposit: walletMinimum, at, expiresAt: at + 20_000 };
   };
-  const binance = venue === 'binance' ? { binanceDepositProof: proof, binanceDepositRecipient: () => recipient, binanceDepositCurrent: () => current } : undefined;
+  const binance = venue === 'binance' ? { binanceDepositConnected: () => connected, binanceDepositProof: proof, binanceDepositRecipient: () => recipient, binanceDepositCurrent: () => current } : undefined;
   const bitget = venue === 'bitget' ? { bitgetDepositConnected: () => connected, bitgetDepositProof: proof,
     bitgetDepositRecipient: () => recipient, bitgetDepositCurrent: () => current } : undefined;
   const service = withChainArbLedger(market, undefined, now, undefined, async (url, init) => {
@@ -59,18 +59,18 @@ for (const venue of ['binance', 'bitget'] as const) test(VENUE_NAMES[venue] + ' 
   t.after(() => { background.stop(); service.close(); market.closeChainArb(); store.close(); });
   const settings = { ...DEFAULT_BACKGROUND_SETTINGS, enabled: true, venues: [venue], chain: 'arbitrum', thresholdBps: 1000 };
   background.update({ revision: 0, settings });
-  if (venue === 'bitget') {
-    connected = false;
-    await assert.rejects(service.chainArb(manual, signal), /Bitget 只读账户/);
-    await background.tick();
-    assert.match(background.view().results.bitget!.message!, /Bitget 只读账户/);
-    connected = true;
-    const queued = service.chainArb(manual, signal);
-    connected = false;
-    await assert.rejects(queued, /Bitget 只读账户/);
-    assert.deepEqual([publicReads, addressReads, notices.length], [0, 0, 0]);
-    connected = true; at += 2100;
-  }
+  // P2-20：Binance 与 Bitget 在未连接只读账户时均快速失败，不消耗共享行情预算也不误显 scanning
+  connected = false;
+  await assert.rejects(service.chainArb(manual, signal), new RegExp(VENUE_NAMES[venue] + ' 只读账户'));
+  await background.tick();
+  assert.equal(background.view().results[venue]?.phase, 'error');
+  assert.match(background.view().results[venue]!.message!, new RegExp(VENUE_NAMES[venue] + ' 只读账户'));
+  connected = true;
+  const queued = service.chainArb(manual, signal);
+  connected = false;
+  await assert.rejects(queued, new RegExp(VENUE_NAMES[venue] + ' 只读账户'));
+  assert.deepEqual([publicReads, addressReads, notices.length], [0, 0, 0]);
+  connected = true; at += 2100;
   await background.tick();
   const ranked = background.view().results[venue]!.rows;
   assert.deepEqual(ranked.map(r => [r.kind, r.execution?.depositVenue, r.execution?.transferQuantity, r.netBps]), [

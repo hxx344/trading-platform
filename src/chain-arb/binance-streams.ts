@@ -7,6 +7,7 @@ type Waiter = { resolve: (value: unknown) => void; reject: (error: Error) => voi
 type Subscription = { waiters: Set<Waiter>; latest?: Record<string, unknown> };
 type SpotMethod = 'depth' | 'executionRules' | 'referencePrice' | 'avgPrice' | 'trades.recent';
 const SMALL_FRAME = 256 * 1024, CATALOG_FRAME = 8 * 1024 * 1024;
+export const MAX_THROTTLE_MS = 600_000;
 const unavailable = () => new Error('币安公开行情连接已断开');
 const limited = () => Object.assign(new Error('币安公开行情请求受限'), { status: 429 });
 
@@ -195,14 +196,21 @@ function channel(url: string, makeSocket: BinanceSocketFactory, now: () => numbe
 
 export function createBinanceStreams(now: () => number, makeSocket: BinanceSocketFactory = url => new WebSocket(url)) {
   function group(requestUrl: string, pushUrl: string) {
-    let retryAt = 0;
+    let retryAt = -Infinity;
     const throttle: Throttle = {
-      check() { if (now() < retryAt) throw limited(); },
+      check() { if (performance.now() < retryAt) throw limited(); },
       block(status, retryAfter) {
-        const at = now();
         const fallback = status === 418 ? 120_000 : 60_000;
-        const until = typeof retryAfter === 'number' && Number.isSafeInteger(retryAfter) && retryAfter > at ? retryAfter : at + fallback;
-        retryAt = Math.max(retryAt, until);
+        let rawDelay = NaN;
+        if (typeof retryAfter === 'number' && Number.isSafeInteger(retryAfter)) {
+          rawDelay = retryAfter - now();
+        } else if (isObject(retryAfter) && typeof retryAfter.delayMs === 'number') {
+          rawDelay = retryAfter.delayMs;
+        }
+        const delay = Number.isFinite(rawDelay) && rawDelay >= fallback && rawDelay <= MAX_THROTTLE_MS
+          ? rawDelay
+          : fallback;
+        retryAt = Math.max(retryAt, performance.now() + delay);
         request.suspend(); push.suspend();
       },
     };

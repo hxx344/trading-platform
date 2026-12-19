@@ -6,11 +6,13 @@ import {
   type EthMevShareHintEvent,
   type MevShareBundleSubmitResult,
 } from '../eth/mev-share.ts';
+import type { BuilderEndpointResult } from '../eth/builder-client.ts';
+import { sanitizeEthError } from '../eth/endpoints.ts';
 import type { EthFetchImpl } from '../eth/http-pool.ts';
 import type { Hex } from './codec.ts';
 import { UNISWAP_V4_POOL_MANAGER, WETH, type TokenInfo } from './chain.ts';
 import { cyclesTouchingPools, selectFlashSource, type Cycle } from './cycles.ts';
-import { bestSize, estimateCosts, executeData } from './simulate.ts';
+import { bestSize, COINBASE_BRIBE_GAS_OVERHEAD, estimateCosts, executeData } from './simulate.ts';
 import { freshHead, gate, planTransaction, utcDayStart, type Settings, type TradingHead } from './risk.ts';
 import type { RpcClient } from './rpc.ts';
 import type { MevStore } from './store.ts';
@@ -49,6 +51,13 @@ export interface MevShareBackrunContext {
   tryAcquireSendLock?: () => boolean;
   releaseSendLock?: () => void;
   canSend: (requiredWei: bigint, nonce: number) => string | null;
+  onSendOutcome?: (outcome: {
+    session: string | null;
+    accepted: boolean;
+    rejected: boolean;
+    error: string | null;
+    builderResults: readonly BuilderEndpointResult[];
+  }) => void;
   pathText: (cycle: Cycle, tokens: ReadonlyMap<string, TokenInfo>) => string;
   relayUrl?: string;
   fetchImpl?: EthFetchImpl;
@@ -121,6 +130,8 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
       .slice(0, 2);
     if (!touched.length) return { attempted: false, submitted: false, reason: '未命中可用环路' };
 
+    const isAborted = (): boolean => Boolean(activeSignal?.aborted || (ctx.getSignal?.() ?? ctx.signal)?.aborted);
+
     inFlight = true;
     try {
       const tokens = ctx.getTokens();
@@ -131,6 +142,7 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
       const targetBlock = head.number + 1;
 
       for (const cycle of touched) {
+        if (isAborted()) return { attempted: true, submitted: false, reason: '引擎已停止' };
         const start = tokens.get(cycle.start);
         const unitUsd = prices.get(cycle.start);
         if (!start || unitUsd === undefined) continue;
@@ -145,22 +157,33 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
           flashSource,
         };
         const { best } = await bestSize(ctx.rpc, target, startUsd, start.decimals, settings.maxNotionalUsd);
+        if (isAborted()) return { attempted: true, submitted: false, reason: '引擎已停止' };
         if (!best) continue;
-        const costs = await estimateCosts(ctx.rpc, target, best.amountIn, 0n, 0);
-        if (!costs) continue;
+        const useCoinbaseBribe = cycle.start === WETH && settings.submitMode !== 'public_rpc' && settings.bribeShare > 0;
+        const probeBribeWei = useCoinbaseBribe && best.profit > 1n ? 1n : 0n;
+        const probeBribeBps = useCoinbaseBribe && best.profit > 1n
+          ? Math.min(9_500, Math.max(1, Math.floor(settings.bribeShare * 10_000)))
+          : 0;
+        const rawCosts = await estimateCosts(ctx.rpc, target, best.amountIn, probeBribeWei, probeBribeBps);
+        if (isAborted()) return { attempted: true, submitted: false, reason: '引擎已停止' };
+        if (!rawCosts) continue;
+        const gasEstimate = useCoinbaseBribe && probeBribeWei === 0n
+          ? rawCosts.gas + COINBASE_BRIBE_GAS_OVERHEAD
+          : rawCosts.gas;
         const plan = planTransaction({
           profit: best.profit,
           startDecimals: start.decimals,
           startUsd,
           startIsWeth: cycle.start === WETH,
           ethUsd,
-          gasEstimate: costs.gas,
+          gasEstimate,
           baseFee: head.baseFee,
           settings,
         });
         const at = now();
         const path = ctx.pathText(cycle, tokens);
         if (!plan.ok) {
+          if (isAborted()) return { attempted: true, submitted: false, reason: '引擎已停止' };
           ctx.store.addOpportunity({
             at, block: head.number, cycleId: cycle.id, path, start: cycle.start, edgeBps: 0,
             amountIn: best.amountIn, profit: best.profit, profitUsd: plan.profitUsd, bribeUsd: plan.bribeUsd,
@@ -168,10 +191,11 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
           });
           continue;
         }
-        if (activeSignal?.aborted || !sameSettings(ctx.getSettings(), settings)) {
+        if (isAborted() || !sameSettings(ctx.getSettings(), settings)) {
           return { attempted: true, submitted: false, reason: '运行状态或风控参数已变化' };
         }
         if (!ctx.isLive()) {
+          if (isAborted()) return { attempted: true, submitted: false, reason: '引擎已停止' };
           ctx.store.addOpportunity({
             at, block: head.number, cycleId: cycle.id, path, start: cycle.start, edgeBps: 0,
             amountIn: best.amountIn, profit: best.profit, profitUsd: plan.profitUsd, bribeUsd: plan.bribeUsd,
@@ -186,7 +210,7 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
         }
         try {
           const liveSignal = ctx.getSignal?.() ?? ctx.signal;
-          if (liveSignal?.aborted || !ctx.isLive()) return { attempted: true, submitted: false, reason: '实盘已停止' };
+          if (isAborted() || liveSignal?.aborted || !ctx.isLive()) return { attempted: true, submitted: false, reason: '实盘已停止' };
           if (ctx.currentLiveSession && ctx.currentLiveSession() !== capturedSession) {
             return { attempted: true, submitted: false, reason: '实盘会话已切换' };
           }
@@ -235,6 +259,7 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
             refundPercent: settings.mevShareRefundPct,
           });
 
+          if (isAborted() || liveSignal?.aborted) return { attempted: true, submitted: false, reason: '引擎已停止' };
           ctx.store.transaction(() => {
             const opportunityId = ctx.store.addOpportunity({
               at: commitAt, block: head.number, cycleId: cycle.id, path, start: cycle.start, edgeBps: 0,
@@ -262,19 +287,48 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
             signal: liveSignal,
             now,
           });
-          if (res.ok) {
+          const builderResult: BuilderEndpointResult = {
+            endpointLabel: res.endpointLabel,
+            method: 'mev_sendBundle',
+            targetBlockNumber: res.targetBlockNumber,
+            accepted: res.ok,
+            disposition: res.disposition,
+            httpStatus: res.httpStatus,
+            bundleHash: res.bundleHash,
+            txHash: res.backrunTxHash,
+            latencyMs: res.latencyMs,
+            error: res.error,
+          };
+          if (!isAborted()) {
+            if (res.ok) {
+              submittedCount += 1;
+              ctx.store.markSendOutcome(signed.hash, 'sent', null, res.bundleHash);
+              ctx.log?.(`mev: MEV-Share 同块反跑已提交 ${signed.hash}（目标 ${hint.hash.slice(0, 10)}…，预期净利 ${plan.netUsd.toFixed(2)} 美元）`);
+            } else {
+              ctx.store.markSendOutcome(signed.hash, res.notSent ? 'expired' : 'unknown', res.error);
+            }
+          } else if (res.ok) {
             submittedCount += 1;
-            ctx.store.markSendOutcome(signed.hash, 'sent', null, res.bundleHash);
-            ctx.log?.(`mev: MEV-Share 同块反跑已提交 ${signed.hash}（目标 ${hint.hash.slice(0, 10)}…，预期净利 ${plan.netUsd.toFixed(2)} 美元）`);
-            return { attempted: true, submitted: true, reason: null, result: res };
           }
-          ctx.store.markSendOutcome(signed.hash, res.notSent ? 'expired' : 'unknown', res.error);
+          ctx.onSendOutcome?.({
+            session: capturedSession,
+            accepted: res.ok,
+            rejected: res.disposition === 'rejected',
+            error: res.error,
+            builderResults: [builderResult],
+          });
+          if (res.ok) return { attempted: true, submitted: true, reason: null, result: res };
           return { attempted: true, submitted: false, reason: res.error, result: res };
         } finally {
           ctx.releaseSendLock?.();
         }
       }
       return { attempted: true, submitted: false, reason: '模拟无净利' };
+    } catch (err) {
+      if (isAborted()) return { attempted: true, submitted: false, reason: '引擎已停止' };
+      const detail = sanitizeEthError(err);
+      ctx.log?.(`mev: MEV-Share 反跑异常：${detail}`);
+      return { attempted: true, submitted: false, reason: detail };
     } finally {
       inFlight = false;
     }

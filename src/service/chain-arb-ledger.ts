@@ -29,9 +29,18 @@ export function withChainArbLedger(market: Market, ledger?: OkxDirectorySource, 
     bitget: bitgetLedger && { proof: bitgetLedger.bitgetDepositProof, recipient: bitgetLedger.bitgetDepositRecipient, current: bitgetLedger.bitgetDepositCurrent },
   };
   function walletFor(venue: DepositVenue) {
-    if (venue !== 'binance' && venue !== 'bitget') return;
+    if (venue === 'okx') return;
+    if (venue === 'gate') {
+      if (!gateLedger || !gateLedger.gateDepositRecipient || gateLedger.gateDepositConnected?.() === false) {
+        throw unavailable('请启用资产账本并连接 ' + VENUE_NAMES.gate + ' 只读账户');
+      }
+      return;
+    }
     const wallet = wallets[venue];
-    if (!wallet || (venue === 'bitget' && !bitgetLedger?.bitgetDepositConnected())) {
+    const disconnected = venue === 'bitget'
+      ? !bitgetLedger?.bitgetDepositConnected()
+      : binanceLedger?.binanceDepositConnected?.() === false;
+    if (!wallet || disconnected) {
       throw unavailable('请启用资产账本并连接 ' + VENUE_NAMES[venue] + ' 只读账户');
     }
     return wallet;
@@ -55,11 +64,13 @@ export function withChainArbLedger(market: Market, ledger?: OkxDirectorySource, 
     const input = parseChainArb(raw), venue = input.venue ?? 'gate';
     if (!isDepositVenue(venue)) throw unavailable(unsupported);
     const stop = new AbortController(), signal = anySignal([caller, closing.signal, stop.signal], 12_000);
-    const release = await acquire(signal, scanning);
+    let release: (() => void) | undefined;
     try {
+      release = await acquire(signal, scanning);
       const wallet = walletFor(venue);
       const bookRequest = market.chainArbBook(raw, signal, dir, scanning);
       let unprofitable = false;
+      let perpScreened = false;
       let recipient: Recipient | undefined;
       const resolve = async (bought: { rawQuantity: string; decimals: number }, active: AbortSignal) => {
         const book = await bookRequest;
@@ -68,9 +79,13 @@ export function withChainArbLedger(market: Market, ledger?: OkxDirectorySource, 
         const quantity = new D(bought.rawQuantity + 'e-' + bought.decimals);
         if (scanning) {
           // Only screen at an optimistic upper bound. Tax can reduce the lot to a size that fits the book.
-          const best = [book.spot, book.perp].flatMap(leg => 'bids' in leg && leg.bids.length ? [new D(leg.bids[0][0])] : []);
-          if (!best.length) return;
-          if (quantity.times(D.max(...best)).lte(input.amount)) { unprofitable = true; return; }
+          const perpBid = 'bids' in book.perp && book.perp.bids.length > 0 ? new D(book.perp.bids[0][0]) : null;
+          const best = perpBid ? [new D(book.spot.bids[0][0]), perpBid] : [new D(book.spot.bids[0][0])];
+          if (quantity.times(D.max(...best)).lte(input.amount)) {
+            unprofitable = true;
+            perpScreened = perpBid !== null;
+            return;
+          }
         }
         if (venue === 'gate' && gateLedger?.gateDepositRecipient) {
           const proof = await gateLedger.gateDepositProof(input.symbol, input.chain, active);
@@ -108,7 +123,10 @@ export function withChainArbLedger(market: Market, ledger?: OkxDirectorySource, 
           view.dex.execution.transferQuantity = null; view.dex.execution.transferAmount = null;
         }
         view.dex.swapGasUsdt = null;
-        if (unprofitable) view.screenedUnprofitable = true;
+        if (unprofitable) {
+          view.screenedUnprofitable = true;
+          if (!perpScreened) view.screenedPerpFailed = true;
+        }
         if (view.deposit === true) view.deposit = null;
         const blocked = (leg: ChainArbView['spot'], source: typeof book.spot): ChainArbView['spot'] => {
           if ('error' in leg && !leg.error.includes('转账模拟未确认')) return leg;
@@ -124,7 +142,7 @@ export function withChainArbLedger(market: Market, ledger?: OkxDirectorySource, 
       view.expiresAt = Math.min(view.expiresAt, proof!.expiresAt);
       checks.set(view.dex.execution, current);
       return view;
-    } finally { stop.abort(); release(); }
+    } finally { stop.abort(); release?.(); }
   }
   function scanner(venue: DepositVenue, directory: () => OkxDirectory | undefined) {
     return createChainArbScanner({ now, catalog: signal => market.chainArbCatalog(venue, signal, directory()),

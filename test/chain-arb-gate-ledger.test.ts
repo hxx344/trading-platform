@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import test from 'node:test';
 import type { GateDepositSource } from '../src/chain-arb/gate-deposit-proof.ts';
 import { createChainArbMarket } from '../src/chain-arb/read.ts';
@@ -204,5 +205,107 @@ test('P1-9 盘口或目录限流在未确认模拟与目录拒收路径均保留
     const single = await service.chainArb(manual, signal);
     assert.ok('error' in single.spot && single.spot.error === 'Gate 现货已暂停交易');
     assert.ok('error' in single.perp && single.perp.error === 'Gate 永续请求受限' && single.perp.rateLimited === true);
+  }
+});
+
+test('P2-20 / P2-22 / P2-24 / P2-26：Gate 未连快失败、replayDeposit RPC 429 冷却、acquire 异常释时器与乐观筛选不掩盖永续读失败', async t => {
+  const base = chainArbFixture(() => start);
+
+  // 1) P2-20：Gate 未提供账本或 gateDepositConnected() === false 时快速失败，不消耗行情预算
+  {
+    let publicReads = 0;
+    const reader = {
+      catalog: async () => { publicReads++; return [{ symbol: 'ARB', chain: 'arbitrum' as const, address: ARB_ADDRESS, spot: true, perp: true }]; },
+      read: async () => { publicReads++; return { deposit: true, withdraw: true, spot: { error: 'x' }, perp: { error: 'x' } }; },
+    };
+    const market = createChainArbMarket({ now: () => start, fetchImpl: base, venueReaders: { gate: reader, binance: reader, bitget: reader } });
+    const noLedger = withChainArbLedger(market, undefined, () => start, undefined, base);
+    const disconnectedLedger = withChainArbLedger(market, undefined, () => start, { ...testGateLedger(() => start), gateDepositConnected: () => false }, base);
+    t.after(() => { market.closeChainArb(); noLedger.close(); disconnectedLedger.close(); });
+
+    await assert.rejects(noLedger.chainArb(manual, signal), { status: 503, message: /Gate 只读账户/ });
+    await assert.rejects(noLedger.scanChainArb(form, 's', signal, true), { status: 503, message: /Gate 只读账户/ });
+    await assert.rejects(disconnectedLedger.chainArb(manual, signal), { status: 503, message: /Gate 只读账户/ });
+    await assert.rejects(disconnectedLedger.scanChainArb(form, 's', signal, true), { status: 503, message: /Gate 只读账户/ });
+    assert.equal(publicReads, 0, 'Gate 未连接不得发起公开行情读取');
+  }
+
+  // 2) P2-22：replayDeposit 链 RPC 返回 429 透传限流信号（且不泄露收款地址），后台扫描进入 cooldown
+  {
+    const now = () => start;
+    const ledger = testGateLedger(now);
+    const fetcher = async (url: string, init: RequestInit) => {
+      if (new URL(url).hostname === 'arb1.arbitrum.io') {
+        const req = JSON.parse(String(init.body));
+        if (req.method === 'eth_simulateV1' && req.params?.[0]?.blockStateCalls?.[0]?.calls?.length === 10) {
+          return new Response(`rate limit for ${TEST_DEPOSIT}`, { status: 429 });
+        }
+      }
+      return base(url, init);
+    };
+    const market = createChainArbMarket({ fetchImpl: base, now });
+    const service = withChainArbLedger(market, undefined, now, ledger, fetcher);
+    t.after(() => { market.closeChainArb(); service.close(); });
+
+    await assert.rejects(
+      service.chainArb(manual, signal),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal((err as { status?: unknown }).status, 429);
+        assert.equal(err.message.includes(TEST_DEPOSIT), false, '429 错误消息严禁泄露收款地址');
+        return true;
+      },
+    );
+    const scanView = await service.scanChainArb(form, 'p222-rpc-429', signal, true);
+    assert.equal(scanView.phase, 'cooldown', 'replayDeposit RPC 429 必须令扫描进入冷却退避');
+  }
+
+  // 3) P2-24：acquire 排队被中止抛出异常时，try/finally 仍调用 stop.abort() 释放 12s anySignal 监听与计时器
+  {
+    const now = () => start;
+    let releaseFirst!: () => void;
+    const reader = {
+      catalog: async () => [{ symbol: 'ARB', chain: 'arbitrum' as const, address: ARB_ADDRESS, spot: true, perp: true }],
+      read: () => new Promise<never>(() => { /* 占满并发槽 */ }),
+    };
+    const market = createChainArbMarket({ now, fetchImpl: base, venueReaders: { gate: reader, binance: reader, bitget: reader } });
+    const service = withChainArbLedger(market, undefined, now, testGateLedger(now), async () => new Promise<Response>(r => { releaseFirst = () => r(Response.json({})); }));
+    t.after(() => { releaseFirst?.(); market.closeChainArb(); service.close(); });
+
+    const c1 = new AbortController(), c2 = new AbortController(), c3 = new AbortController();
+    const p1 = service.chainArb(manual, c1.signal).catch(() => undefined);
+    const p2 = service.chainArb(manual, c2.signal).catch(() => undefined);
+    // 第 3 个并发调用在 acquire() 中等待；中止 c3 使 acquire() 抛出 AbortError
+    const p3 = service.chainArb(manual, c3.signal);
+    c3.abort();
+    await assert.rejects(p3, { name: 'AbortError' });
+    assert.equal(getEventListeners(c3.signal, 'abort').length, 0, 'acquire 失败后不得在 caller signal 残留监听器');
+    c1.abort(); c2.abort();
+    await Promise.all([p1, p2]);
+  }
+
+  // 4) P2-26：乐观上界亏损不掩盖双腿候选的永续非 429 读失败（failed=1），纯现货候选（perp:false）仍不误计失败（failed=0）
+  for (const hasPerp of [true, false]) {
+    const now = () => start;
+    let proofReads = 0;
+    const ledger = testGateLedger(now);
+    ledger.gateDepositProof = async () => { proofReads++; throw new Error('should not read'); };
+    const reader = {
+      catalog: async () => [{ symbol: 'ARB', chain: 'arbitrum' as const, address: ARB_ADDRESS, spot: true, perp: hasPerp }],
+      read: async () => ({
+        deposit: true,
+        withdraw: true,
+        spot: { bids: [['0.05', '100000']] as [string, string][], at: start, step: 1 },
+        perp: { error: hasPerp ? 'Gate 永续盘口读取超时或不可用' : 'Gate USDT 永续合约不可用' },
+      }),
+    };
+    const market = createChainArbMarket({ now, fetchImpl: base, venueReaders: { gate: reader, binance: reader, bitget: reader } });
+    const service = withChainArbLedger(market, undefined, now, ledger, base);
+    t.after(() => { market.closeChainArb(); service.close(); });
+
+    const scanView = await service.scanChainArb(form, `p226-${hasPerp}`, signal, true);
+    assert.equal(scanView.checked, 1);
+    assert.equal(scanView.failed, hasPerp ? 1 : 0, hasPerp ? '双腿候选永续非 429 失败须计入 failed' : '纯现货候选乐观亏损不应误计 failed');
+    assert.equal(proofReads, 0);
   }
 });

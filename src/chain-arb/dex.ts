@@ -120,8 +120,11 @@ export async function readDex(input: DexInput, signal: AbortSignal, fetcher: Fet
             transferRaw = transfer?.raw ?? null;
             extraGas = transfer?.extraGas ?? null;
           }
-        } catch {
+        } catch (error) {
           active.throwIfAborted();
+          if (isObject(error) && (error.status === 429 || error.rateLimited === true)) {
+            throw Object.assign(new Error('链上模拟节点请求受限，请稍后刷新'), { status: 429 });
+          }
           // An account or RPC error can include the receiving address. Only the absence of a verified transfer is public.
         }
       }

@@ -84,8 +84,12 @@ export function cyclesTouchingPools(cycles: readonly Cycle[], poolIds: ReadonlyS
 function hopRate(hop: Hop, states: ReadonlyMap<string, PoolState>): number | null {
   const state = states.get(hop.pool.id);
   if (!state) return null;
-  const price = hop.tokenIn === hop.pool.token0 ? state.price : 1 / state.price;
-  return price * (1 - hop.pool.feePpm / 1_000_000);
+  if (hop.tokenIn === hop.pool.token0) {
+    if (state.rate01 !== undefined) return state.rate01;
+    return state.price * (1 - hop.pool.feePpm / 1_000_000);
+  }
+  if (state.rate10 !== undefined) return state.rate10;
+  return (1 / state.price) * (1 - hop.pool.feePpm / 1_000_000);
 }
 
 export function cycleEdgeBps(cycle: Cycle, states: ReadonlyMap<string, PoolState>): number | null {

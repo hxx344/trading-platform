@@ -10,14 +10,19 @@ const MAX_PROFILES = 4;
 const IDLE_MS = 60_000;
 const id = ({ chain, symbol, address }: ScanCandidate) => chain + ':' + symbol + ':' + address;
 
+type Timer = { wall: number; mono: number };
+const EXPIRED: Timer = { wall: -Infinity, mono: -Infinity };
+const after = (wallNow: number, delayMs: number): Timer => ({ wall: wallNow + delayMs, mono: performance.now() + delayMs });
+const activeTimer = (timer: Timer, wallNow: number): boolean => wallNow < timer.wall && performance.now() < timer.mono;
+
 interface Profile {
-  input: ScanInput; seen: number; turn: number; waiting: boolean; retryAt: number; message: string | null;
+  input: ScanInput; seen: number; turn: number; waiting: boolean; retryAt: Timer; message: string | null;
   cycle: number; total: number; directory: ScanCandidate[] | null; pending: ScanCandidate[]; cursor: number; batches: number;
   checked: Map<string, boolean>; failed: number;
   samples: Map<string, { candidate: ScanCandidate; cycle: number; checkedAt: number; rows: ScanRow[] }>;
 }
 function profileFor(input: ScanInput, now: number): Profile {
-  return { input, seen: now, turn: 0, waiting: true, retryAt: 0, message: null, cycle: 0, total: 0,
+  return { input, seen: now, turn: 0, waiting: true, retryAt: EXPIRED, message: null, cycle: 0, total: 0,
     directory: null, pending: [], cursor: 0, batches: 0, checked: new Map(), failed: 0, samples: new Map() };
 }
 
@@ -80,7 +85,25 @@ export function createChainArbScanner({ catalog, quote, now = Date.now }: {
   const profiles = new Map<string, Profile>();
   let currentScope: string | undefined, active: AbortController | undefined, closed = false;
   let batch: Promise<void> | undefined;
-  let nextStart = -Infinity, cooldownUntil = -Infinity, turn = 0, directoryRevision = 0;
+  let nextStart: Timer = EXPIRED, cooldownUntil: Timer = EXPIRED, turn = 0, directoryRevision = 0;
+  let lastWall = now();
+
+  function clock(): number {
+    const wall = now();
+    if (wall < lastWall) {
+      // Protect scheduling/cooldowns against NTP wall-clock rollback while keeping injected test clocks exact.
+      const delta = wall - lastWall;
+      if (Number.isFinite(nextStart.wall)) nextStart = { wall: nextStart.wall + delta, mono: nextStart.mono };
+      if (Number.isFinite(cooldownUntil.wall)) cooldownUntil = { wall: cooldownUntil.wall + delta, mono: cooldownUntil.mono };
+      for (const p of profiles.values()) {
+        p.seen += delta;
+        if (Number.isFinite(p.retryAt.wall)) p.retryAt = { wall: p.retryAt.wall + delta, mono: p.retryAt.mono };
+        for (const s of p.samples.values()) s.checkedAt += delta;
+      }
+    }
+    lastWall = wall;
+    return wall;
+  }
 
   async function sample(profile: Profile, candidate: ScanCandidate, ordinary: boolean, signal: AbortSignal) {
     const key = id(candidate), revision = directoryRevision;
@@ -89,15 +112,18 @@ export function createChainArbScanner({ catalog, quote, now = Date.now }: {
       const { chain, symbol, address } = candidate;
       const view = await untilAborted(quote({ ...profile.input, chain, symbol, address, swapGas: 'auto' }, signal), signal);
       signal.throwIfAborted();
-      if (rateLimited(view.spot) || rateLimited(view.perp)) cooldownUntil = now() + BACKOFF;
-      const rows = routeRows(candidate, view, now(), profile.input.venue ?? 'gate');
+      const at = clock();
+      if (rateLimited(view.spot) || rateLimited(view.perp)) cooldownUntil = after(at, BACKOFF);
+      const rows = routeRows(candidate, view, at, profile.input.venue ?? 'gate');
       // Reinsertion makes refreshes rotate from the least recently sampled opportunity.
       profile.samples.delete(key);
-      if (rows.length) profile.samples.set(key, { candidate, cycle: profile.cycle, checkedAt: now(), rows });
-      failed = !view.screenedUnprofitable && (view.dex.swapGasUsdt == null || ((!candidate.spot || 'error' in view.spot) && (!candidate.perp || 'error' in view.perp)));
+      if (rows.length) profile.samples.set(key, { candidate, cycle: profile.cycle, checkedAt: at, rows });
+      failed = view.screenedUnprofitable
+        ? Boolean(candidate.perp && view.screenedPerpFailed)
+        : (view.dex.swapGasUsdt == null || ((!candidate.spot || 'error' in view.spot) && (!candidate.perp || 'error' in view.perp)));
     } catch (error) {
       if (revision !== directoryRevision) return;
-      if (rateLimited(error) && !signal.aborted) cooldownUntil = now() + BACKOFF;
+      if (rateLimited(error) && !signal.aborted) cooldownUntil = after(clock(), BACKOFF);
       profile.samples.delete(key);
     } finally {
       if (ordinary && revision === directoryRevision) {
@@ -136,22 +162,23 @@ export function createChainArbScanner({ catalog, quote, now = Date.now }: {
       open.total = directory.size;
       open.pending = [...directory.values()].filter(c => !open.checked.has(id(c)));
       open.cursor = 0; open.directory = candidates; open.message = null;
-      open.retryAt = directory.size ? 0 : now() + BACKOFF;
+      open.retryAt = directory.size ? EXPIRED : after(clock(), BACKOFF);
     }
     if (profile.cursor >= profile.pending.length) return;
-    prune(profile, now());
+    const runAt = clock();
+    prune(profile, runAt);
     const first = profile.pending[profile.cursor++];
     const next = profile.pending[profile.cursor];
     let refresh: ScanCandidate | undefined;
     if (++profile.batches % 2 === 0) {
       for (const [key, previous] of profile.samples) {
-        if (now() - previous.checkedAt >= CHAIN_ARB_TTL_MS / 2 && key !== id(first) && (!next || key !== id(next))) {
+        if (runAt - previous.checkedAt >= CHAIN_ARB_TTL_MS / 2 && key !== id(first) && (!next || key !== id(next))) {
           refresh = previous.candidate; break;
         }
       }
     }
     // A slow directory refresh must not allow the following pair of quotes to start immediately after this pair.
-    nextStart = now() + BATCH_INTERVAL;
+    nextStart = after(runAt, BATCH_INTERVAL);
     const batch = [sample(profile, first, true, signal)];
     if (refresh) batch.push(sample(profile, refresh, false, signal));
     else if (next) { profile.cursor++; batch.push(sample(profile, next, true, signal)); }
@@ -159,20 +186,21 @@ export function createChainArbScanner({ catalog, quote, now = Date.now }: {
   }
 
   function start(nowMs: number) {
-    if (active || nowMs < nextStart || nowMs < cooldownUntil) return;
-    const profile = [...profiles.values()].filter(p => p.waiting && p.retryAt <= nowMs && nowMs - p.seen < 8_000)
+    if (active || activeTimer(nextStart, nowMs) || activeTimer(cooldownUntil, nowMs)) return;
+    const profile = [...profiles.values()].filter(p => p.waiting && !activeTimer(p.retryAt, nowMs) && nowMs - p.seen < 8_000)
       .sort((a, b) => a.turn - b.turn)[0];
     if (!profile) return;
     const stop = new AbortController();
     const signal = anySignal([stop.signal], 25_000);
-    active = stop; nextStart = nowMs + BATCH_INTERVAL;
+    active = stop; nextStart = after(nowMs, BATCH_INTERVAL);
     profile.waiting = false; profile.turn = ++turn;
     batch = run(profile, signal).catch(error => {
       if (stop.signal.aborted) return;
-      if (rateLimited(error)) cooldownUntil = now() + BACKOFF;
+      const errAt = clock();
+      if (rateLimited(error)) cooldownUntil = after(errAt, BACKOFF);
       profile.directory = null; profile.samples.clear();
       profile.message = signal.aborted ? '币种目录读取超时' : error instanceof Error ? error.message : '币种目录读取失败';
-      profile.retryAt = now() + 10_000;
+      profile.retryAt = after(errAt, 10_000);
     }).finally(() => { stop.abort(); active = undefined; batch = undefined; });
   }
 
@@ -184,7 +212,7 @@ export function createChainArbScanner({ catalog, quote, now = Date.now }: {
       if (scope !== currentScope) {
         profiles.clear(); active?.abort(); currentScope = scope;
       }
-      const time = now(), key = JSON.stringify(input);
+      const time = clock(), key = JSON.stringify(input);
       for (const [id, p] of profiles) if (time - p.seen >= IDLE_MS) profiles.delete(id);
       let profile = profiles.get(key);
       if (!profile) {
@@ -205,8 +233,8 @@ export function createChainArbScanner({ catalog, quote, now = Date.now }: {
         finally { signal.removeEventListener('abort', cancel); }
         if (closed || scope !== currentScope) throw new Error('扫描条件已更新');
       }
-      const asOf = now();
-      return snapshot(profile, asOf, asOf < cooldownUntil);
+      const asOf = clock();
+      return snapshot(profile, asOf, activeTimer(cooldownUntil, asOf));
     },
     // A wallet refresh can invalidate only one route. Retain unaffected history, hot candidates and sweep position.
     revalidateSamples(eligible: (candidate: ScanCandidate, kind: ScanRow['kind']) => boolean) {

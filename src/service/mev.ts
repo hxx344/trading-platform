@@ -3,7 +3,7 @@
 // 此时页面不能改）。模块自行保存交易库、停止补记和页面钱包，打不开库或节点不通都不影响执行服务本身；
 // 引擎启动后是观察模式，实盘只能从页面开始，重启后回到观察模式。
 import { join } from 'node:path';
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { UUID, text } from '../contracts.ts';
@@ -11,11 +11,11 @@ import { domainRequest, openDomainRequestJournal, preflightRefusal, type DomainR
 import { mevStopReceipts } from './mev-stop-receipts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { ETH_CHAIN_ID } from '../mev/chain.ts';
-import { AbiReader, addressOf, quantity, selector } from '../mev/codec.ts';
+import { AbiReader, addressOf, isAddress, lower, quantity, selector } from '../mev/codec.ts';
 import { createMevEngine, expectedRuntimeCode, MevError, type MevEngine, type MevEngineOptions } from '../mev/engine.ts';
 import { SettingsError, weiToEth } from '../mev/risk.ts';
 import { createRpc, RpcError, type FetchLike, type RpcClient } from '../mev/rpc.ts';
-import { cleanWalletTemps, contractAddress, DEFAULT_RPC_URL, ensureBuilderIdentityKey, parseRpcUrl, parseSetup, planDeployment, readKnown, readWallet, REDEPLOY_AFTER_MS, removeWallet, rpcHost, signDeployment, WALLET_FILE, writeKnown, writeWallet, type DeploymentCheck, type DeploymentSendEvidence, type MevWallet, type PendingDeploy } from '../mev/setup.ts';
+import { cleanWalletTemps, contractAddress, DEFAULT_RPC_URL, ensureBuilderIdentityKey, parseRpcUrl, parseSetup, planDeployment, readKnown, readWallet, REDEPLOY_AFTER_MS, removeWallet, rpcHost, signDeployment, validDeploymentCheck, validDeploymentSend, validPendingDeploy, WALLET_FILE, writeKnown, writeWallet, type DeploymentCheck, type DeploymentSendEvidence, type MevWallet, type PendingDeploy } from '../mev/setup.ts';
 import { MEV_FILE, openMevStore } from '../mev/store.ts';
 import type { MevSetupView } from '../mev/views.ts';
 import { createIpcRpc } from '../eth/node-stream.ts';
@@ -101,18 +101,38 @@ interface WorkerDeployState {
   deploymentChecks?: DeploymentCheck[];
 }
 
+function cleanWorkerDeployTemps(dir: string): void {
+  let names: string[];
+  try { names = readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    if (name.startsWith(`${WORKER_DEPLOY_FILE}.tmp.`) || (name.startsWith(`${WORKER_DEPLOY_FILE}.`) && name.endsWith('.tmp'))) {
+      rmSync(join(dir, name), { force: true });
+    }
+  }
+}
+
 function readWorkerDeployState(dir: string, operator: string, owner: string): Partial<WorkerDeployState> {
   const file = join(dir, WORKER_DEPLOY_FILE);
   if (!existsSync(file)) return {};
-  const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-  if (parsed.operator !== operator || parsed.owner !== owner) return {};
+  let parsed: unknown;
+  try { parsed = JSON.parse(readFileSync(file, 'utf8')); } catch { throw new Error(`${WORKER_DEPLOY_FILE} 不是有效的 JSON`); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`${WORKER_DEPLOY_FILE} 的内容无效`);
+  const raw = parsed as Record<string, unknown>;
+  if (!isAddress(raw.operator) || !isAddress(raw.owner)) throw new Error(`${WORKER_DEPLOY_FILE} 的账户字段无效`);
+  if (lower(raw.operator) !== lower(operator) || lower(raw.owner) !== lower(owner)) return {};
+  if (raw.executor !== undefined && !isAddress(raw.executor)) throw new Error(`${WORKER_DEPLOY_FILE} 的 executor 字段无效`);
+  if (raw.deploy !== undefined && !validPendingDeploy(raw.deploy)) throw new Error(`${WORKER_DEPLOY_FILE} 的 deploy 字段无效`);
+  if (raw.stagedDeploy !== undefined && !validPendingDeploy(raw.stagedDeploy)) throw new Error(`${WORKER_DEPLOY_FILE} 的 stagedDeploy 字段无效`);
+  if (raw.deploymentSend !== undefined && !validDeploymentSend(raw.deploymentSend)) throw new Error(`${WORKER_DEPLOY_FILE} 的 deploymentSend 字段无效`);
+  if (raw.deploymentChecks !== undefined && (!Array.isArray(raw.deploymentChecks) || !raw.deploymentChecks.every(validDeploymentCheck))) {
+    throw new Error(`${WORKER_DEPLOY_FILE} 的 deploymentChecks 字段无效`);
+  }
   return {
-    ...(typeof parsed.executor === 'string' ? { executor: parsed.executor } : {}),
-    ...(parsed.deploy && typeof parsed.deploy === 'object' ? { deploy: parsed.deploy as PendingDeploy } : {}),
-    ...(parsed.stagedDeploy && typeof parsed.stagedDeploy === 'object' ? { stagedDeploy: parsed.stagedDeploy as PendingDeploy } : {}),
-    ...(parsed.deploymentSend && typeof parsed.deploymentSend === 'object' ? { deploymentSend: parsed.deploymentSend as DeploymentSendEvidence } : {}),
-    ...(Array.isArray(parsed.deploymentChecks) ? { deploymentChecks: parsed.deploymentChecks as DeploymentCheck[] } : {}),
+    ...(raw.executor !== undefined ? { executor: lower(raw.executor) } : {}),
+    ...(raw.deploy !== undefined ? { deploy: raw.deploy } : {}),
+    ...(raw.stagedDeploy !== undefined ? { stagedDeploy: raw.stagedDeploy } : {}),
+    ...(raw.deploymentSend !== undefined ? { deploymentSend: raw.deploymentSend } : {}),
+    ...(raw.deploymentChecks !== undefined ? { deploymentChecks: raw.deploymentChecks } : {}),
   };
 }
 
@@ -128,8 +148,10 @@ function writeWorkerDeployState(dir: string, wallet: MevWallet): void {
     ...(wallet.deploymentSend ? { deploymentSend: wallet.deploymentSend } : {}),
     ...(wallet.deploymentChecks?.length ? { deploymentChecks: wallet.deploymentChecks } : {}),
   };
+  const content = `${JSON.stringify(state, null, 2)}\n`;
   try {
-    writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    const fd = openSync(tmp, 'wx', 0o600);
+    try { writeSync(fd, content); fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(tmp, file);
   } catch (err) {
     try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
@@ -162,6 +184,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
 
   let wallet: MevWallet | null = null, error: string | null = null;
   cleanWalletTemps(dir);
+  cleanWorkerDeployTemps(dir);
   if (workerPending) {
     // L211：独立 Worker 私钥仅由 LoadCredential 内存持有，绝不写入 dataDir/mev-wallet.json；
     // 节点配置（rpcUrl/sendRpcUrl/wsUrl/ipcPath）每次重启均以 /etc/mev-worker/config.json 为准。

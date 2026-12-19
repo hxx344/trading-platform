@@ -133,7 +133,10 @@ export async function bestSize(
   return { best, tried };
 }
 
-/** 以太坊 L1 纯 Gas 估算（无 OP Stack L1 数据费）；估不出返回 null。 */
+/** 合约内 WETH 解包（IWETH.withdraw）+ block.coinbase.call 贿赂路径的保守附加 Gas 预算。 */
+export const COINBASE_BRIBE_GAS_OVERHEAD = 45_000n;
+
+/** 以太坊 L1 纯 Gas 估算（无 OP Stack L1 数据费）；携带非零贿赂参数估气失败时回退零贿赂估气并加计贿赂路径附加 Gas。 */
 export async function estimateCosts(
   rpc: RpcClient,
   target: SimulationTarget,
@@ -143,21 +146,30 @@ export async function estimateCosts(
   timeoutMs?: number,
 ): Promise<{ gas: bigint } | null> {
   const flashSource = target.flashSource ?? selectFlashSource(target.cycle);
-  const data = executeData(target.cycle, {
-    flashSource,
-    amountIn,
-    minProfit: 0n,
-    bribeWei,
-    bribeBps,
-    deadlineBlock: target.deadlineBlock,
-  });
-  try {
-    const raw = await rpc.request('eth_estimateGas', [{ from: target.operator, to: target.executor, data }, target.block], timeoutMs);
-    const gas = quantity(raw);
-    return gas > 0n ? { gas } : null;
-  } catch {
-    return null;
+  const estimateWith = async (wei: bigint, bps: number): Promise<bigint | null> => {
+    const data = executeData(target.cycle, {
+      flashSource,
+      amountIn,
+      minProfit: 0n,
+      bribeWei: wei,
+      bribeBps: bps,
+      deadlineBlock: target.deadlineBlock,
+    });
+    try {
+      const raw = await rpc.request('eth_estimateGas', [{ from: target.operator, to: target.executor, data }, target.block], timeoutMs);
+      const gas = quantity(raw);
+      return gas > 0n ? gas : null;
+    } catch {
+      return null;
+    }
+  };
+  const primary = await estimateWith(bribeWei, bribeBps);
+  if (primary !== null) return { gas: primary };
+  if (bribeWei > 0n || bribeBps > 0) {
+    const fallback = await estimateWith(0n, 0);
+    if (fallback !== null) return { gas: fallback + COINBASE_BRIBE_GAS_OVERHEAD };
   }
+  return null;
 }
 
 export interface LocalBundleSimTxResult {

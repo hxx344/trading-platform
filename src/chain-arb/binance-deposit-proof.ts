@@ -10,6 +10,7 @@ export interface BinanceDepositProof {
 }
 
 export interface BinanceDepositSource {
+  binanceDepositConnected?(): boolean;
   binanceDepositProof(symbol: string, chain: Chain, contract: string, signal: AbortSignal): Promise<BinanceDepositProof>;
   binanceDepositRecipient(proof: BinanceDepositProof): string | undefined;
   binanceDepositCurrent(proof: BinanceDepositProof): boolean;

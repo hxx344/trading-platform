@@ -238,3 +238,43 @@ test('Gate 保护参数缺失或无有效价位只影响当前腿，过期标记
   assert.ok('at' in aged.perp);
   assert.equal(aged.perp.at, now - 12_000);
 });
+
+test('P2-23 / P2-24：Gate 墙钟回拨不拉长元数据缓存寿命，且 readGate 结束后立即释放局部 8s 定时器与监听器（L206）', async () => {
+  // 1) P2-23：缓存元数据后墙钟回拨 60s -> 缓存立即失效重读，不被拉长至 90s
+  const fixture = setup();
+  await fixture.read(input, signal);
+  assert.equal(fixture.counts.pair, 1);
+  await fixture.read(input, signal);
+  assert.equal(fixture.counts.pair, 1, '正常时间窗口内命中缓存');
+  fixture.advance(-60_000);
+  await fixture.read(input, signal);
+  assert.equal(fixture.counts.pair, 2, '墙钟回拨后元数据缓存必须失效重读');
+
+  // 2) P2-24：成功路径与失败路径结束后均立即中止局部 stop，使 8s deadline 信号即时变为 aborted（L206）
+  const longLived = new AbortController();
+  const capturedOk: AbortSignal[] = [];
+  const readOk = createGateReader({
+    clock: () => now,
+    fetcher: async (url, init) => {
+      if (init.signal) capturedOk.push(init.signal);
+      const route = new URL(url);
+      const key = paths[route.pathname + route.search]!;
+      return Response.json(fixtures[key], { headers: { date: new Date(now).toUTCString() } });
+    },
+  });
+  await readOk(input, longLived.signal);
+  assert.ok(capturedOk.length > 0 && capturedOk.every(s => s.aborted), 'readGate 正常返回后必须立即中止局部 8s deadline 定时器');
+  assert.equal(longLived.signal.aborted, false);
+
+  const capturedErr: AbortSignal[] = [];
+  const readErr = createGateReader({
+    clock: () => now,
+    fetcher: async (_url, init) => {
+      if (init.signal) capturedErr.push(init.signal);
+      return new Response(null, { status: 502 });
+    },
+  });
+  await assert.rejects(readErr(input, longLived.signal), /Gate 币种目录不可用/);
+  assert.ok(capturedErr.length > 0 && capturedErr.every(s => s.aborted), 'readGate 异常返回后同样必须立即中止局部 8s deadline 定时器');
+  assert.equal(longLived.signal.aborted, false);
+});

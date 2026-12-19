@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createMorphoRestClient,
+  formatMorphoRestError,
   MORPHO_ADAPTIVE_CURVE_IRM_MAINNET,
   MORPHO_REST_API_BASE,
 } from '../src/eth/morpho-rest.ts';
@@ -519,4 +520,141 @@ test('morpho-rest: 空未收录池 5 分钟跳过缓存与 listed 变更 / bypas
 
   // 确认默认常量
   assert.equal(MORPHO_REST_API_BASE, 'https://api.morpho.org/v0');
+});
+
+test('morpho-rest: 阶段间 roundSignal 超时必须标不完整并记录超时错误，不静默放行未加载状态', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let phase1Reqs = 0;
+  let ticked = false;
+  let stateHits = 0;
+  const clock = 1_776_000_000_000;
+
+  const client = createMorphoRestClient({
+    timeoutMs: 500,
+    now: () => {
+      if (phase1Reqs >= 2 && !ticked) {
+        ticked = true;
+        t.mock.timers.tick(500);
+      }
+      return clock;
+    },
+    knownTokens: [
+      { address: PT_ADDR, symbol: 'PT-stcUSD', decimals: 18 },
+      { address: USDC_ADDR, symbol: 'USDC', decimals: 6 },
+    ],
+    fetchImpl: async url => {
+      const u = new URL(url);
+      if (u.pathname === '/v0/blue/markets') {
+        phase1Reqs++;
+        return jsonRes({ data: [marketRow({ market_id: M1 })], cursor: null });
+      }
+      if (u.pathname.endsWith('/state')) {
+        stateHits++;
+        return jsonRes(stateBody(M1));
+      }
+      throw new Error(`unexpected: ${url}`);
+    },
+  });
+
+  const res = await client.discoverMarkets({ collateralAddresses: [PT_ADDR] });
+  assert.equal(ticked, true);
+  assert.equal(stateHits, 0);
+  assert.equal(res.complete, false);
+  assert.match(res.error ?? '', /超时/);
+  assert.equal(res.markets.length, 1);
+  assert.equal(res.markets[0]!.stateLoaded, false);
+  assert.equal(res.markets[0]!.supplyUsd, null);
+});
+
+test('morpho-rest: 高单价借贷代币先按高精度折算 USD，小额持仓不归零且不虚增告警金额', async () => {
+  const WBTC_ADDR = '0x2260fac5e5542a773aa44fbcfedf7c193bc2c599';
+  const client = createMorphoRestClient({
+    now: () => 1_776_000_000_000,
+    knownTokens: [{ address: PT_ADDR, symbol: 'PT-stcUSD', decimals: 18 }],
+    fetchImpl: async url => {
+      const u = new URL(url);
+      if (u.pathname === '/v0/blue/markets') {
+        return jsonRes({
+          data: [
+            marketRow({ market_id: M1, loan_token: WBTC_ADDR }),
+            marketRow({ market_id: M2, loan_token: WBTC_ADDR }),
+            marketRow({ market_id: M3, loan_token: WBTC_ADDR }),
+          ],
+          cursor: null,
+        });
+      }
+      if (u.pathname === `/v0/blue/markets/1:${M1}/state`) {
+        // 0.0049 WBTC = $490
+        return jsonRes(stateBody(M1, { total_supply_assets: '490000', total_borrow_assets: '0' }));
+      }
+      if (u.pathname === `/v0/blue/markets/1:${M2}/state`) {
+        // 0.996 WBTC = $99,600（若先四舍五入到 2 位会变成 1.00 = $100,000）
+        return jsonRes(stateBody(M2, { total_supply_assets: '99600000', total_borrow_assets: '10000000' }));
+      }
+      if (u.pathname === `/v0/blue/markets/1:${M3}/state`) {
+        // 1.0049 WBTC = $100,490
+        return jsonRes(stateBody(M3, { total_supply_assets: '100490000', total_borrow_assets: '0' }));
+      }
+      if (u.pathname === `/v0/tokens/1:${WBTC_ADDR}`) {
+        return jsonRes({ data: { symbol: 'WBTC', decimals: 8 } });
+      }
+      if (u.pathname === `/v0/tokens/1:${WBTC_ADDR}/price`) {
+        return jsonRes({ data: { price: 100_000 } });
+      }
+      throw new Error(`unexpected: ${url}`);
+    },
+  });
+
+  const res = await client.discoverMarkets({ collateralAddresses: [PT_ADDR] });
+  assert.equal(res.complete, true);
+  const m1 = res.markets.find(m => m.marketId === M1)!;
+  const m2 = res.markets.find(m => m.marketId === M2)!;
+  const m3 = res.markets.find(m => m.marketId === M3)!;
+  assert.equal(m1.supplyAssets, 0.0049);
+  assert.equal(m1.supplyUsd, 490);
+  assert.equal(m1.liquidityUsd, 490);
+  assert.equal(m2.supplyAssets, 0.996);
+  assert.equal(m2.supplyUsd, 99_600);
+  assert.equal(m2.borrowAssets, 0.1);
+  assert.equal(m2.borrowUsd, 10_000);
+  assert.equal(m2.liquidityUsd, 89_600);
+  assert.equal(m3.supplyUsd, 100_490);
+});
+
+test('morpho-rest: Retry-After 支持 HTTP-date 与 5s-120s 夹紧，且错误文案严格脱敏地址与 URL', async () => {
+  let clock = 1_776_000_000_000;
+  let retryHeader = new Date(clock + 20_000).toUTCString();
+  const client = createMorphoRestClient({
+    now: () => clock,
+    fetchImpl: async () => new Response('rate limited', { status: 429, headers: { 'retry-after': retryHeader } }),
+  });
+
+  // 1) HTTP-date (+20s)
+  const rDate = await client.discoverMarkets({ collateralAddresses: [PT_ADDR] });
+  assert.equal(rDate.complete, false);
+  assert.equal(client.isInCooldown(clock + 19_000), true);
+  assert.equal(client.isInCooldown(clock + 20_000), false);
+
+  // 2) 过小值（1s）夹紧到 5s 下限
+  clock += 25_000;
+  retryHeader = '1';
+  await client.discoverMarkets({ collateralAddresses: [PT_ADDR] });
+  assert.equal(client.isInCooldown(clock + 4_999), true);
+  assert.equal(client.isInCooldown(clock + 5_000), false);
+
+  // 3) 过大值（999s）夹紧到 120s 上限
+  clock += 10_000;
+  retryHeader = '999';
+  await client.discoverMarkets({ collateralAddresses: [PT_ADDR] });
+  assert.equal(client.isInCooldown(clock + 119_999), true);
+  assert.equal(client.isInCooldown(clock + 120_000), false);
+
+  // 4) 脱敏 42 字符地址与 https:// URL
+  const scrubbed = formatMorphoRestError(
+    new Error(`拉取失败 https://secret.internal.example/api?key=xyz 地址 ${PT_ADDR} 异常`),
+  );
+  assert.doesNotMatch(scrubbed, /secret\.internal\.example|key=xyz/i);
+  assert.doesNotMatch(scrubbed, /0x[0-9a-fA-F]{40}/);
+  assert.match(scrubbed, /\[url\]/);
+  assert.match(scrubbed, /\[address\]/);
 });

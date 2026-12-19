@@ -1154,7 +1154,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         };
       }
 
-      const parsed: CapYtMorphoMarketInput[] = restRes.markets.slice(0, 50).map(item => ({
+      const parsed: CapYtMorphoMarketInput[] = restRes.markets.map(item => ({
         marketId: item.marketId,
         label: `${item.collateralSymbol} / ${item.loanSymbol}`,
         isCore: item.marketId === coreId,

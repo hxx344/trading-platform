@@ -180,6 +180,12 @@ function roundNum(value: number | null | undefined, digits: number): number | nu
   return Math.round(value * factor) / factor;
 }
 
+function roundAssetAmount(value: number | null | undefined): number | null {
+  if (value === null || value === undefined || !Number.isFinite(value)) return null;
+  if (value === 0) return 0;
+  return roundNum(value, Math.abs(value) < 1 ? 6 : 2);
+}
+
 function finiteNum(value: unknown): number | null {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (typeof value === 'string' && value.trim()) {
@@ -336,13 +342,21 @@ function parseMarketStatePayload(
   };
 }
 
-function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+function setBounded<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  maxEntries: number,
+  canEvict?: (value: V) => boolean,
+): void {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
-  while (map.size > maxEntries) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
+  if (map.size <= maxEntries) return;
+  for (const [candidateKey, candidateVal] of map) {
+    if (map.size <= maxEntries) break;
+    if (candidateKey === key) continue;
+    if (canEvict && !canEvict(candidateVal)) continue;
+    map.delete(candidateKey);
   }
 }
 
@@ -418,35 +432,15 @@ export function createMorphoRestClient(options: MorphoRestClientOptions = {}): M
     return `${baseUrl}/blue/markets?${params.toString()}`;
   }
 
-  return {
-    isInCooldown(at = now()): boolean {
-      return at < cooldownUntil;
-    },
-
-    async discoverMarkets(query: MorphoRestMarketQuery): Promise<MorphoRestDiscoverResult> {
-      const parentSignal = query.signal;
-      if (parentSignal?.aborted) {
-        throw parentSignal.reason ?? new DOMException('Aborted', 'AbortError');
-      }
-
-      const collateralAddresses = normalizeAddresses(query.collateralAddresses);
-      const loanAddresses = normalizeAddresses(query.loanAddresses);
-      if (collateralAddresses.length === 0 && loanAddresses.length === 0) {
-        return { complete: true, error: null, inCooldown: false, markets: [] };
-      }
-
-      const startNow = now();
-      if (startNow < cooldownUntil) {
-        return {
-          complete: false,
-          error: 'Morpho REST API 冷却中',
-          inCooldown: true,
-          markets: [],
-        };
-      }
-
-      const rateLimitAbort = new AbortController();
-      const roundSignal = anySignal([parentSignal, rateLimitAbort.signal], timeoutMs);
+  const roundRunner = {
+    async execute(
+      query: MorphoRestMarketQuery,
+      collateralAddresses: readonly string[],
+      loanAddresses: readonly string[],
+      parentSignal: AbortSignal | undefined,
+      rateLimitAbort: AbortController,
+      roundSignal: AbortSignal,
+    ): Promise<MorphoRestDiscoverResult> {
       const rateLimitState: { err: MorphoHttpError | null } = { err: null };
       let firstError: string | null = null;
       const recordError = (msg: string): void => {
@@ -494,7 +488,11 @@ export function createMorphoRestClient(options: MorphoRestClientOptions = {}): M
             if (parentSignal?.aborted) {
               throw parentSignal.reason ?? new DOMException('Aborted', 'AbortError');
             }
-            if (rateLimitState.err || roundSignal.aborted) return;
+            if (rateLimitState.err) return;
+            if (roundSignal.aborted) {
+              recordError('Morpho REST API 请求超时');
+              return;
+            }
             const current = items[idx++]!;
             await worker(current);
           }
@@ -707,7 +705,13 @@ export function createMorphoRestClient(options: MorphoRestClientOptions = {}): M
             recordError('Morpho REST API 代币元数据格式无效');
             return;
           }
-          setBounded(tokenMetaCache, addr, { symbol: sym, decimals: dec, expiresAt: now() + TOKEN_META_TTL_MS }, TOKEN_META_MAX_ENTRIES);
+          setBounded(
+            tokenMetaCache,
+            addr,
+            { symbol: sym, decimals: dec, expiresAt: now() + TOKEN_META_TTL_MS },
+            TOKEN_META_MAX_ENTRIES,
+            entry => !entry.permanent,
+          );
         } catch (error) {
           if (parentSignal?.aborted) throw error;
           recordError(formatMorphoRestError(error));
@@ -883,9 +887,12 @@ export function createMorphoRestClient(options: MorphoRestClientOptions = {}): M
 
         const loanDec = loanMeta?.decimals ?? null;
         const liqRaw = st.supplyAssetsRaw > st.borrowAssetsRaw ? st.supplyAssetsRaw - st.borrowAssetsRaw : 0n;
-        const supplyAssets = loanDec !== null ? roundNum(scaleBigInt(st.supplyAssetsRaw, loanDec, 4), 2) : null;
-        const borrowAssets = loanDec !== null ? roundNum(scaleBigInt(st.borrowAssetsRaw, loanDec, 4), 2) : null;
-        const liquidityAssets = loanDec !== null ? roundNum(scaleBigInt(liqRaw, loanDec, 4), 2) : null;
+        const supplyExact = loanDec !== null ? scaleBigInt(st.supplyAssetsRaw, loanDec, 8) : null;
+        const borrowExact = loanDec !== null ? scaleBigInt(st.borrowAssetsRaw, loanDec, 8) : null;
+        const liqExact = loanDec !== null ? scaleBigInt(liqRaw, loanDec, 8) : null;
+        const supplyAssets = roundAssetAmount(supplyExact);
+        const borrowAssets = roundAssetAmount(borrowExact);
+        const liquidityAssets = roundAssetAmount(liqExact);
         const utilization = st.supplyAssetsRaw > 0n
           ? roundNum(Math.min(1, Number((st.borrowAssetsRaw * 100_000n) / st.supplyAssetsRaw) / 100_000), 5)
           : 0;
@@ -904,10 +911,10 @@ export function createMorphoRestClient(options: MorphoRestClientOptions = {}): M
             const fbRaw = query.fallbackTokenUsdPrices?.get(desc.loanAddress);
             const fallbackPrice = typeof fbRaw === 'number' && Number.isFinite(fbRaw) && fbRaw > 0 ? fbRaw : null;
             const unitUsd = restPrice ?? fallbackPrice;
-            if (unitUsd !== null && supplyAssets !== null && borrowAssets !== null && liquidityAssets !== null) {
-              supplyUsd = roundNum(supplyAssets * unitUsd, 2);
-              borrowUsd = roundNum(borrowAssets * unitUsd, 2);
-              liquidityUsd = roundNum(liquidityAssets * unitUsd, 2);
+            if (unitUsd !== null && supplyExact !== null && borrowExact !== null && liqExact !== null) {
+              supplyUsd = roundNum(supplyExact * unitUsd, 2);
+              borrowUsd = roundNum(borrowExact * unitUsd, 2);
+              liquidityUsd = roundNum(liqExact * unitUsd, 2);
             }
           }
         }
@@ -979,6 +986,50 @@ export function createMorphoRestClient(options: MorphoRestClientOptions = {}): M
         inCooldown: false,
         markets,
       };
+    },
+  };
+
+  return {
+    isInCooldown(at = now()): boolean {
+      return at < cooldownUntil;
+    },
+
+    async discoverMarkets(query: MorphoRestMarketQuery): Promise<MorphoRestDiscoverResult> {
+      const parentSignal = query.signal;
+      if (parentSignal?.aborted) {
+        throw parentSignal.reason ?? new DOMException('Aborted', 'AbortError');
+      }
+
+      const collateralAddresses = normalizeAddresses(query.collateralAddresses);
+      const loanAddresses = normalizeAddresses(query.loanAddresses);
+      if (collateralAddresses.length === 0 && loanAddresses.length === 0) {
+        return { complete: true, error: null, inCooldown: false, markets: [] };
+      }
+
+      const startNow = now();
+      if (startNow < cooldownUntil) {
+        return {
+          complete: false,
+          error: 'Morpho REST API 冷却中',
+          inCooldown: true,
+          markets: [],
+        };
+      }
+
+      const rateLimitAbort = new AbortController();
+      const roundSignal = anySignal([parentSignal, rateLimitAbort.signal], timeoutMs);
+      try {
+        return await roundRunner.execute(
+          query,
+          collateralAddresses,
+          loanAddresses,
+          parentSignal,
+          rateLimitAbort,
+          roundSignal,
+        );
+      } finally {
+        rateLimitAbort.abort();
+      }
     },
   };
 }

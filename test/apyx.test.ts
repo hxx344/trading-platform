@@ -3217,3 +3217,93 @@ test('F17 & F18：监控视图隔离跨场所 STRC K 线基准混算，且峰值
   );
   feed.close();
 });
+
+test('P1-2 & P1-3 morpho.ts：onchain_fallback 遇 REST /state 失败不以 null 覆写链上余额，且高单价未收录小额池不被误滤', async () => {
+  const coreId = MORPHO_CORE_MARKETS[0].marketId.toLowerCase();
+  const wbtcMarketId = `0x${'c'.repeat(64)}`;
+  const WBTC_ADDR = '0x2260fac5e5542a773aa44fbcfedf7c193bc2c599';
+  const onchainCore = new Map([
+    [coreId, {
+      totalSupplyAssets: 25_000_000_000_000n,
+      totalSupplyShares: 25_000_000_000_000n,
+      totalBorrowAssets: 24_750_000_000_000n,
+      totalBorrowShares: 24_750_000_000_000n,
+      lastUpdate: 1_775_375_600n,
+      fee: 0n,
+    }],
+  ]);
+  const spots = { apxSpotMid: 0.85, apyInApxMid: 1.45, apyImpliedUsd: 1.2325 };
+  const coreRow = restMarketRow(1, {
+    market_id: coreId,
+    collateral_token: APYX_CONTRACTS.apyUsd,
+    loan_token: APYX_CONTRACTS.usdc,
+  });
+  const wbtcRow = restMarketRow(2, {
+    market_id: wbtcMarketId,
+    collateral_token: APYX_CONTRACTS.apyUsd,
+    loan_token: WBTC_ADDR,
+  });
+
+  // 1) onchain_fallback + REST /blue/markets 成功但 /state 500：保留链上余额/利用率与 onchain_fallback 标记
+  const partialStateClient = createApyxMorphoClient({
+    now: () => 1_775_375_600_000,
+    fetchImpl: async url => {
+      const u = new URL(url);
+      if (u.pathname === '/v0/blue/markets') {
+        if (u.searchParams.has('collateral_tokens') || u.searchParams.has('collateral_token')) {
+          return jsonResponse({ data: [coreRow], cursor: null });
+        }
+        return jsonResponse({ data: [], cursor: null });
+      }
+      if (u.pathname === `/v0/blue/markets/1:${coreId}/state`) {
+        return new Response('server error', { status: 500 });
+      }
+      throw new Error(`unexpected: ${url}`);
+    },
+  });
+  const fbRes = await partialStateClient.fetchMarkets(onchainCore, spots);
+  assert.equal(fbRes.ok, true);
+  assert.equal(fbRes.discoveryComplete, false);
+  assert.equal(fbRes.markets.length, 1);
+  assert.equal(fbRes.markets[0]!.source, 'onchain_fallback');
+  assert.equal(fbRes.markets[0]!.supplyAssets, 25_000_000);
+  assert.equal(fbRes.markets[0]!.supplyUsd, 25_000_000);
+  assert.equal(fbRes.markets[0]!.utilization, 0.99);
+  assert.match(fbRes.error ?? '', /已降级为链上核心市场/);
+
+  // 2) 未收录 WBTC 小额池（0.0049 WBTC = $490）不被当成空池过滤
+  const wbtcClient = createApyxMorphoClient({
+    now: () => 1_775_375_600_000,
+    fetchImpl: async url => {
+      const u = new URL(url);
+      if (u.pathname === '/v0/blue/markets') {
+        if (u.searchParams.has('listed')) return jsonResponse({ data: [], cursor: null });
+        if (u.searchParams.has('collateral_tokens') || u.searchParams.has('collateral_token')) {
+          return jsonResponse({ data: [wbtcRow], cursor: null });
+        }
+        return jsonResponse({ data: [], cursor: null });
+      }
+      if (u.pathname === `/v0/blue/markets/1:${wbtcMarketId}/state`) {
+        return jsonResponse(restStatePayload(wbtcMarketId, {
+          total_supply_assets: '490000',
+          total_borrow_assets: '0',
+        }));
+      }
+      if (u.pathname === `/v0/tokens/1:${WBTC_ADDR}`) {
+        return jsonResponse({ data: { symbol: 'WBTC', decimals: 8 } });
+      }
+      if (u.pathname === `/v0/tokens/1:${WBTC_ADDR}/price`) {
+        return jsonResponse({ data: { price: 100_000 } });
+      }
+      throw new Error(`unexpected: ${url}`);
+    },
+  });
+  const wbtcRes = await wbtcClient.fetchMarkets(new Map(), spots);
+  assert.equal(wbtcRes.ok, true);
+  assert.equal(wbtcRes.discoveryComplete, true);
+  const wbtcPool = wbtcRes.markets.find(m => m.marketId === wbtcMarketId);
+  assert.ok(wbtcPool, '0.0049 WBTC ($490) 未收录池不得被误判为空池过滤');
+  assert.equal(wbtcPool.listed, false);
+  assert.equal(wbtcPool.supplyAssets, 0.0049);
+  assert.equal(wbtcPool.supplyUsd, 490);
+});

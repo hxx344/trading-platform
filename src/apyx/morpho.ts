@@ -3,6 +3,7 @@
 // Morpho 官方 REST Read API（https://api.morpho.org/v0）降级为可选增强（发现高 TVL 新市场与补充元数据），任何 REST 失败/超时均无缝供数、绝不阻断实盘。
 import {
   createMorphoRestClient,
+  formatMorphoRestError,
   MORPHO_REST_API_BASE,
   type MorphoRestMarketItem,
 } from '../eth/morpho-rest.ts';
@@ -169,7 +170,12 @@ export function mergeMorphoMarkets(
   const byId = new Map<string, MorphoMarketMetrics>();
   for (const m of restMarkets) {
     const isCore = CORE_ORDER.has(m.marketId);
-    const emptyUnlisted = !isCore && m.listed === false && (m.supplyUsd ?? 0) < 1 && m.supplyAssets !== null && m.supplyAssets <= 0;
+    const emptyUnlisted = !isCore
+      && m.listed === false
+      && (m.supplyUsd ?? 0) < 1
+      && m.supplyAssets !== null
+      && m.supplyAssets <= 0
+      && (m.borrowAssets ?? 0) <= 0;
     if (!emptyUnlisted) byId.set(m.marketId, m);
   }
   for (const oc of buildOnchainMorphoFallback(onchainCore, spots, onchainDetails)) {
@@ -193,17 +199,33 @@ export function mergeMorphoMarkets(
         supplyApy: oc.supplyApy ?? restItem.supplyApy,
       });
     } else {
-      // 无链上 IRM 明细（纯 market 兜底）时保留 REST 利率并补齐链上元字段与预言机价
-      const mergedOracle = oc.oraclePrice ?? restItem.oraclePrice;
-      const mergedOracleDev = oc.oraclePrice !== null ? oc.oracleVsSpotPct : restItem.oracleVsSpotPct;
-      byId.set(oc.marketId, {
-        ...restItem,
-        oraclePrice: mergedOracle,
-        oracleVsSpotPct: mergedOracleDev,
-        oraclePriceRaw: oc.oraclePriceRaw ?? restItem.oraclePriceRaw ?? null,
-        lastUpdate: oc.lastUpdate ?? restItem.lastUpdate ?? null,
-        feeRaw: oc.feeRaw ?? restItem.feeRaw ?? null,
-      });
+      // 无链上 IRM 明细（纯 market 兜底）时：若 REST /state 未加载出余额与利率，保留链上兜底数值，不以 null 覆写
+      if (restItem.supplyAssets === null && restItem.borrowApy === null) {
+        byId.set(oc.marketId, {
+          ...oc,
+          listed: restItem.listed ?? oc.listed,
+        });
+      } else {
+        // REST 读到有效状态时保留 REST 利率，同时在 REST 缺值时用链上余额/预言机/元字段补齐
+        const mergedOracle = oc.oraclePrice ?? restItem.oraclePrice;
+        const mergedOracleDev = oc.oraclePrice !== null ? oc.oracleVsSpotPct : restItem.oracleVsSpotPct;
+        byId.set(oc.marketId, {
+          ...restItem,
+          listed: restItem.listed ?? oc.listed,
+          oraclePrice: mergedOracle,
+          oracleVsSpotPct: mergedOracleDev,
+          supplyAssets: restItem.supplyAssets ?? oc.supplyAssets,
+          borrowAssets: restItem.borrowAssets ?? oc.borrowAssets,
+          liquidityAssets: restItem.liquidityAssets ?? oc.liquidityAssets,
+          supplyUsd: restItem.supplyUsd ?? oc.supplyUsd,
+          borrowUsd: restItem.borrowUsd ?? oc.borrowUsd,
+          liquidityUsd: restItem.liquidityUsd ?? oc.liquidityUsd,
+          utilization: restItem.utilization ?? oc.utilization,
+          oraclePriceRaw: oc.oraclePriceRaw ?? restItem.oraclePriceRaw ?? null,
+          lastUpdate: oc.lastUpdate ?? restItem.lastUpdate ?? null,
+          feeRaw: oc.feeRaw ?? restItem.feeRaw ?? null,
+        });
+      }
     }
   }
   return [...byId.values()].sort((a, b) => {
@@ -312,10 +334,7 @@ export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMor
         return morphoOutcome(merged, restRes.complete ? null : (restRes.error ?? 'Morpho REST API 暂不可用'));
       } catch (error) {
         if (signal?.aborted) throw error;
-        const msg = error instanceof Error && /[\u4e00-\u9fff]/.test(error.message)
-          ? error.message
-          : 'Morpho REST API 暂不可用';
-        return morphoOutcome(buildOnchainMorphoFallback(onchainCore, spots, onchainDetails), msg);
+        return morphoOutcome(buildOnchainMorphoFallback(onchainCore, spots, onchainDetails), formatMorphoRestError(error));
       }
     },
   };

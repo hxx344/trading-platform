@@ -2501,3 +2501,28 @@ test('R3 Round-2 前端与冷钱包安全复审回归（CoW 金库）：ownerSep
   assert.match(walletTabSrc, /vaultAddrMismatch \? <span className="apyx-pill err">服务端不匹配<\/span> : !hasPinnedBinding \? <span className="apyx-pill warn">未核对<\/span> : null/);
   assert.match(walletTabSrc, /服务端回报：\{shortHex\(w\.vaultAddress, 10, 8\)\}（已拦截，以本机核对为准）/);
 });
+
+test('ApyxFeed.refreshNow 显式透传 bypassEmptyCache: true，常规 pollOnce 不穿透空池缓存', async t => {
+  const captured: Array<{ bypassEmptyCache?: boolean } | undefined> = [];
+  const feed = createApyxFeed({
+    enableBackfill: false,
+    log() {},
+    fetchImpl: async () => { throw new Error('离线测试'); },
+    morpho: {
+      async fetchMarkets(_onchainCore, _spots, _signal, _onchainDetails, options) {
+        captured.push(options);
+        return { ok: true, markets: [], detail: 'Morpho API 0 池', error: null, discoveryComplete: true, discoveryError: null };
+      },
+    },
+  });
+  t.after(() => feed.close());
+
+  await feed.pollOnce();
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0]?.bypassEmptyCache, undefined);
+
+  const refreshRes = await feed.refreshNow();
+  assert.equal(refreshRes.refreshed, true);
+  assert.equal(captured.length, 2);
+  assert.equal(captured[1]?.bypassEmptyCache, true);
+});

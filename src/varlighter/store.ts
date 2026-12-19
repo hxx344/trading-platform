@@ -573,6 +573,15 @@ export function openVarLighterStore(file: string) {
     )
   `);
   const writeState = db.prepare('INSERT INTO state(key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
+  const pruneCommandStatesStmt = db.prepare(`DELETE FROM state WHERE key IN (
+    SELECT key FROM state
+    WHERE (key LIKE 'dexCommand:v1:%' OR key LIKE 'dexCommandReduction:v1:%')
+      AND updated_at < ?
+      AND json_valid(json)
+      AND (json_extract(json, '$.receipt') IS NOT NULL OR json_extract(json, '$.rejected') IS NOT NULL)
+    ORDER BY updated_at ASC
+    LIMIT ?
+  )`);
   const upsertEntropyLink = db.prepare('INSERT INTO entropy_order_links(cloid, account_hash, position_id, purpose, coin, assumed_fee_bps, catalog_fee_bps, deployer_fee_scale, growth_mode, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(cloid) DO UPDATE SET account_hash = excluded.account_hash, position_id = excluded.position_id, purpose = excluded.purpose, coin = excluded.coin, assumed_fee_bps = excluded.assumed_fee_bps, catalog_fee_bps = excluded.catalog_fee_bps, deployer_fee_scale = excluded.deployer_fee_scale, growth_mode = excluded.growth_mode, at = excluded.at');
   const selectEntropyLink = db.prepare('SELECT cloid, account_hash, position_id, purpose, coin, assumed_fee_bps, catalog_fee_bps, deployer_fee_scale, growth_mode, at FROM entropy_order_links WHERE cloid = ?');
   const pruneEntropyLinks = db.prepare('DELETE FROM entropy_order_links WHERE at < ?');
@@ -1145,6 +1154,10 @@ export function openVarLighterStore(file: string) {
     state<T>(key: string): T | null { const row = readState.get(key) as { json: string } | undefined; return row ? JSON.parse(row.json) as T : null; },
     commandIdentity(primary: string, fallback: string) {
       return readCommandIdentity.get(primary, fallback, primary) ?? null;
+    },
+    pruneCommandStates(olderThan: number, limit: number): number {
+      if (limit <= 0) return 0;
+      return Number(pruneCommandStatesStmt.run(olderThan, limit).changes);
     },
     setState(key: string, value: unknown, at: number): void { writeState.run(key, JSON.stringify(value), at); },
     saveEntropyOrderLink(link: StoredEntropyOrderLink): void {

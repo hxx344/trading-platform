@@ -655,4 +655,27 @@ test('R3 P2-18：command-store 限制持续写库故障下的 null-row 兜底滞
   assert.equal(afterRow.operation, 'settings');
   assert.ok(afterRow.receipt !== undefined, '裁剪载荷后须保留 receipt 证明');
   assert.equal(afterRow.result, undefined, '过期回执的冗余 result 载荷应被裁剪');
+
+  // 3) 真实 SQLite store.pruneCommandStates 仅删 >90d 已终态回执，保留未终态占位、近期回执及其他 state 键
+  const realDir = makeTempDir('dex-cmd-prune-');
+  const realStore = openVarLighterStore(join(realDir, 'varlighter.sqlite'));
+  try {
+    const oldAt = clock - COMMAND_RETENTION_MS - 60_000;
+    const freshAt = clock - 60_000;
+    realStore.setState('dexCommand:v1:old-done', { subject, operation: 'settings', fingerprint: 'a', receipt: { acceptedAt: oldAt } }, oldAt);
+    realStore.setState('dexCommandReduction:v1:old-rej', { subject, operation: 'live-close', fingerprint: 'b', rejected: { status: 409, code: 'busy', message: 'busy' } }, oldAt);
+    realStore.setState('dexCommand:v1:old-inflight', { subject, operation: 'settings', fingerprint: 'c' }, oldAt);
+    realStore.setState('dexCommand:v1:fresh-done', { subject, operation: 'settings', fingerprint: 'd', receipt: { acceptedAt: freshAt } }, freshAt);
+    realStore.setState('other:state:key', { receipt: true }, oldAt);
+    const deleted = realStore.pruneCommandStates(clock - COMMAND_RETENTION_MS, 100);
+    assert.equal(deleted, 2, '仅删除 2 条超龄已终态命令回执');
+    assert.equal(realStore.state('dexCommand:v1:old-done'), null);
+    assert.equal(realStore.state('dexCommandReduction:v1:old-rej'), null);
+    assert.ok(realStore.state('dexCommand:v1:old-inflight') !== null, '未终态在途占位绝不得被裁剪');
+    assert.ok(realStore.state('dexCommand:v1:fresh-done') !== null, '保留期内回执不得被裁剪');
+    assert.ok(realStore.state('other:state:key') !== null, '非命令键不得被误删');
+  } finally {
+    realStore.close();
+    removeTempDir(realDir);
+  }
 });

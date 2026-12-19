@@ -2062,7 +2062,23 @@ export class HyperliquidStream implements LiveStream {
       } catch (error) {
         if (book) { book.snapshot = null; book.snapshotMono = null; book.error = errorText(error); }
         // 全量 l2Book 倒挂或空侧时必须同步撤销旧 top、liveTopSizes 与 topSources，严禁回落 BBO 或继续放行实盘（L100）。
-        if (topId !== undefined) this.revokeTop(topId, now);
+        if (topId !== undefined) {
+          this.revokeTop(topId, now);
+          if (levels) {
+            const bid = levels.bids[0], ask = levels.asks[0];
+            if ((bid !== undefined) !== (ask !== undefined)) {
+              const request = this.confirmations.get(coin);
+              if (request && this.posts.has(request.id) && mono >= request.monoAt && mono - request.monoAt <= TOP_MAX_AGE_MS) {
+                const top = updateConfirmationSides(request, bid?.[0] ?? null, ask?.[0] ?? null, bid?.[1] ?? null, ask?.[1] ?? null);
+                if (top) {
+                  this.posts.delete(request.id);
+                  this.hub.cancelPost(this, request.id);
+                  this.record(topId, now, top.bid[0], top.ask[0], top.bid[1], top.ask[1], null);
+                }
+              }
+            }
+          }
+        }
         return;
       }
       if (topId !== undefined) {

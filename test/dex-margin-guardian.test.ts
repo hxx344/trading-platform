@@ -833,6 +833,9 @@ test('R3 P1-13 & P1-14 & P2-12：单所挂起不拖死健康高危所、HL 切�
     const lighterEnteredP = new Promise<void>(resolve => { lighterEntered = resolve; });
     const lighterGate = new Promise<void>(resolve => { releaseLighter = resolve; });
     let lighterCalls = 0;
+    let hlCalls = 0;
+    let hlSecondDone!: () => void;
+    const hlSecondDoneP = new Promise<void>(resolve => { hlSecondDone = resolve; });
     let hlUsagePct = 85;
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
@@ -840,15 +843,16 @@ test('R3 P1-13 & P1-14 & P2-12：单所挂起不拖死健康高危所、HL 切�
         lighterCalls++;
         if (lighterCalls === 1) {
           lighterEntered();
-          // 模拟后台 60s 轮询挂起 Lighter，直到信号中止或手动释放
+          // 模拟后台协调轮询挂起 Lighter，直到信号中止或手动释放
           await Promise.race([
             lighterGate,
             new Promise<void>(resolve => { init?.signal?.addEventListener('abort', () => resolve(), { once: true }); }),
           ]);
-          if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
+          return new Response('lighter upstream timeout', { status: 504 });
         }
         return Response.json({ code: 200, accounts: [{ account_index: 1001, collateral: '1000', available_balance: '500', total_asset_value: '1000', assets: [], positions: [] }] });
       }
+      if (url.includes('/api/v1/')) return Response.json({ code: 200, trades: [], position_fundings: [], pnl: [] });
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { type?: string } : {};
       if (body.type === 'userAbstraction') return Response.json('unifiedAccount');
       if (body.type === 'spotClearinghouseState') {
@@ -856,8 +860,11 @@ test('R3 P1-13 & P1-14 & P2-12：单所挂起不拖死健康高危所、HL 切�
         return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '1000', hold }] });
       }
       if (body.type === 'clearinghouseState') {
+        hlCalls++;
+        if (hlCalls >= 2) hlSecondDone();
         return Response.json({ marginSummary: { accountValue: '1000', totalMarginUsed: String(hlUsagePct * 10) }, withdrawable: String(1000 - hlUsagePct * 10), assetPositions: [] });
       }
+      if (body.type === 'userFillsByTime' || body.type === 'userFunding') return Response.json([]);
       return agentResponse(body.type, MAIN_ADDR, addressOf(AGENT_PK)) ?? Response.json({});
     }) as typeof fetch;
 
@@ -878,20 +885,19 @@ test('R3 P1-13 & P1-14 & P2-12：单所挂起不拖死健康高危所、HL 切�
     // 确认 v0.330.0 guardianIntervalSec=300 兼容加载并收敛至 150
     assert.equal(engine.views.arb().config.guardianIntervalSec, 150, 'v0.330.0 guardianIntervalSec=300 应兼容加载并收敛到 150');
 
-    // 启动后台账户轮询：Lighter 挂起，HL 立刻完成
-    const bgAc = new AbortController();
-    const bgPoll = engine.refreshAccounts(() => bgAc.signal);
+    // 启动协调账户刷新（与后台轮询共用 refreshAccountsCoordinated）：Lighter 挂起，HL 立刻完成
+    const bgTrig = engine.views.accountsRefresh();
+    assert.equal(bgTrig.triggered, true);
     await lighterEnteredP;
 
-    // 1s 后触发 Guardian：虽 Lighter 仍挂起在旧轮询中，健康 HL 须按场所单飞立即刷新、在同轮触发 85% 减仓且不留错
+    // 1s 后触发 Guardian：在 Lighter 仍挂起于旧轮询期间（未释放 lighterGate），健康 HL 须按场所单飞立即发起第 2 次刷新而不排队等 Lighter！
     clock += 1_000;
     const guardP = engine.guardianTick();
-    // 稍后释放后台 Lighter 挂起（模拟旧轮询最终结束）
-    await new Promise(resolve => setTimeout(resolve, 25));
-    bgAc.abort();
+    await hlSecondDoneP;
+    assert.ok(hlCalls >= 2, 'P1-13：Lighter 仍在旧协调轮询挂起期间，健康 HL 须立刻完成独立刷新');
+    // 释放挂起的旧 Lighter 轮询（返回 504），校验 Guardian 同轮对高危 HL 触发减仓且不污染 HL entry.error
     releaseLighter();
     const gView = await guardP;
-    await bgPoll;
 
     const entStatus = gView.activeVenues.find(v => v.venue === 'entropy');
     assert.equal(entStatus?.status, 'triggered', 'P1-13：Lighter 挂起期间健康高危 HL 85% 必须在同轮触发');

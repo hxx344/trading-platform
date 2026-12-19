@@ -414,6 +414,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       entry.error = scrub(message(error));
     }
   }
+  /** 各场所并行读、各用各的时限；用单调序号 + 发起时刻防慢回包/慢失败覆盖新状态，且仅淘汰变化场所的在途读取。 */
+  async function refreshAccounts(signalFor: () => AbortSignal): Promise<void> {
+    const { accounts, problem } = accountSource();
+    const venues = problem ? [] : activeAccountVenues(accounts);
+    for (const venue of [...accountReads.keys()]) {
+      const hash = accountHashOf(venue, accounts);
+      if (!venues.includes(venue) || accountReads.get(venue)!.hash !== hash) accountReads.delete(venue);
+    }
+    await Promise.all(venues.map(venue => refreshSingleAccount(venue, signalFor)));
+  }
   const marketVenueOf = (venue: AccountVenue): LiveVenue => (venue === 'entropy_scalp' ? 'entropy' : venue);
   const marketNamesFor = (venue: AccountVenue): Map<number, string> => new Map((live.get(marketVenueOf(venue))?.markets ?? []).map(market => [market.id, market.symbol]));
   async function refreshAccountHistory(signalFor: () => AbortSignal): Promise<void> {
@@ -1388,6 +1398,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     store,
     keys: liveKeys,
     mainEntropyAddress: () => liveKeys.read().keys.entropy?.address ?? accountSource().accounts.entropy?.address ?? null,
+    xyzAddress: () => liveKeys.read().keys.xyz?.address ?? accountSource().accounts.xyz?.address ?? null,
     now,
     monoNow,
     log,
@@ -6246,7 +6257,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     stream: (venue: LiveVenue = 'rh') => live.get(venue)!.stream,
     /** 测试用：不跑后台循环时按参数启停各场所的行情流。 */
     startStreams(): void { running = true; syncStreams(); },
-    pollVar, refreshCatalog, refreshDepth, sampleLive, refreshAccounts: refreshAccountsCoordinated, refreshAccountHistory,
+    pollVar, refreshCatalog, refreshDepth, sampleLive, refreshAccounts, refreshAccountHistory,
     syncEntropyCost: () => entropyCost.sync(true),
     /** 测试用：按下单路径取现用 Entropy 凭据的发送守卫（缓存命中不再核对，docs/dexspread.md 第 34 节）。 */
     entropyAgentGuard(): Promise<() => void> {

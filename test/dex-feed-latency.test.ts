@@ -101,11 +101,12 @@ test('Binance 领先行情：到达延迟按消息里的交易所时刻统计，
     socket.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '150.11', a: '150.13', E: String(clock - 60) });
     socket.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '150.12', a: '150.14' });
     socket.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '150.13', a: '150.15', T: clock - 3_600_000 });
+    assert.deepEqual(feed.top('NVDAUSDT', clock), { bid: 150.13, ask: 150.15, at: clock }, '没有时刻的行情照常使用');
     socket.push({ e: 'bookTicker', s: 'NVDAUSDT', b: '151.00', a: '150.00', T: clock - 999 });
     assert.deepEqual(feed.status().lag.rawMs, { n: 2, min: 40, p50: 60, p90: 60, max: 60 });
     assert.deepEqual(feed.status().lag.exchangeQueueMs, { n: 1, min: 35, p50: 35, p90: 35, max: 35 }, '仅同时有 T 和 E 时统计 E-T');
     assert.deepEqual(feed.status().lag.wireRawMs, { n: 2, min: 5, p50: 60, p90: 60, max: 60 }, 'at - E 统计');
-    assert.deepEqual(feed.top('NVDAUSDT', clock), { bid: 150.13, ask: 150.15, at: clock }, '没有时刻的行情照常使用');
+    assert.equal(feed.top('NVDAUSDT', clock), null, 'P2-22：倒挂 bookTicker 不计延迟且立即撤销最新盘口');
 
     feed.tick();
     await settle();

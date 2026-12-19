@@ -9,6 +9,7 @@
   - 预变基首轮复审修复 **`FIX1_SHA`**：`b44b2030`（3 笔独立增量修复，清零首审全部 2 P0 / 20 P1 / 19 P2 / 3 P3 主体）
   - 预变基终轮修复 **`FIX2_SHA`**：`578e1568`（定点清零第 2 轮增量复审残留 2 P1 + 2 P2）
   - 变基对齐主线 `origin/main`（`9af404e2` / `v0.333.0`）后核验基线：**`121e4796`**（25 笔提交线性重放，100% 保留主线 `v0.331.0` 期权允许让步、`v0.332.0` CrossEx 金额分批折算、`v0.333.0` 期权平仓对手价 IOC 与跟价超时原因，及本次全量修复）
+  - 最终覆盖提交范围：**`9af404e2..88ca6bd0`**（含文档回填 `c2037c5b` 与 Linux CI 预验暴露 7 项回归/测试定点修复 `88ca6bd0540587ae67a5825ae8a96672e2c759d5`）
 
 ## 1. 全仓 5 大域审查覆盖与主要改动摘要
 
@@ -37,13 +38,15 @@
 | 增量复审 #2（`e3932cf4..b44b2030`） | 2 路隔离增量复审员（后端 + 前端） | 收敛至 **0 P0 / 2 P1 / 2 P2 / 0 P3** | 定点修复提交至 `FIX2_SHA` (`578e1568`) |
 | 终轮增量复审 #3（`b44b2030..578e1568`） | 全新只读终轮复审员 | **PASS：P0 = 0 / P1 = 0 / P2 = 0 / P3 = 0** | 全部根因闭环，零断言放宽 |
 | 变基对齐复核（`9af404e2..121e4796`，9 交集文件） | 只读变基核验员 | **PASS：9/9 完整保留，P0 = 0 / P1 = 0 / P2 = 0** | 主线 `v0.331.0–v0.333.0` 与本次审计修复零遗漏共存 |
+| Linux CI 修复增量复核（`c2037c5b..88ca6bd0`，11 文件） | 只读增量复审员（`rereview-ci-fix`，board `#124`） | **PASS：P0 = 0 / P1 = 0 / P2 = 1** | 无安全削弱或阻塞缺陷，1 项防御性 P2 已正式登记 |
 
-### 已登记留白（P2，2 项）
+### 已登记留白（P2，3 项）
 
 | 编号 | 位置 | 摘要与登记理由 |
 | --- | --- | --- |
 | `#49 P2-13` | `contracts/MevExecutor.sol:293-312` | `_running = false` 位于 `block.coinbase.call` 与 `_send(start, owner, remain)` 之前；受 `onlyOwner`/`onlyOperator` 约束，且为保持已部署合约编译字节码哈希零变更，本次不触碰链上合约源码，登记留待下次合约升级窗口调整 |
 | `#49 P2-44`（后半） | `src/apyx/exec-store.ts`（`clearKyberDust`） | 仅保留内部账本接口，未在缺乏完整 Step-Up 2FA 权限分级与前端二次确认交互前擅自暴露新的 HTTP 清理写路由，登记留待后续独立评估 |
+| `#124 P2` | `src/token-regime/feed.ts:1103` | `buildStateView()` 过期检查循环中 `store.getOnchainCursor` 缺少防御性 `try/catch` 兜底，不影响功能正确性与已验行为，登记为后续稳健性优化项 |
 
 ### 待核实清单（6 项，均已采取保守防御且不盲猜修改）
 
@@ -87,6 +90,7 @@
   - `D:\Git\bin\bash.exe -n deploy/install-mev-worker.sh`：通过（exit 0）
   - 跨模块后端与前端单测（分批覆及全量修改套件，变基后 62 文件 `web/test/*.test.mjs` + `crossex-refusal-contract` + `web-css` + `options*.test.ts` + `architecture`：**677 pass / 0 fail / 6 skipped**）
   - 生产构建真实 Chrome 浏览器验收（**1280×800 / 390×844**，0 console error / 0 pageerror / 0 CSP 违规 / 0 横向溢出）：变基后 7 套浏览器套件（`loading`、`crossex`、`options-taker`、`overview`、`security-audit`、`apyx-vault-binding`、`varlighter-maker`）**42/42 全绿通过**。
-- **Windows 跳过项（交由 Linux CI `install_full=true` 预验与主线 CI 验收）**：
-  - POSIX 文件属主/0600 权限、`symlinkSync`、`process.getuid`、目录 `fsyncSync`（NTFS `EPERM`）、Linux 抽象套接字账户锁、DEX `move-db` POSIX 符号链接/硬链接与 SIGTERM、以及 `deploy/*.sh` `shellcheck` 与 9 组真实 systemd 安装/灾备演练。
+- **Linux CI `install_full=true` 全链路预验闭环**：
+  - **预验 Run #1（`50546538224`，分支 `codex/preflight-c2037c5b`）**：捕获 6 个作业失败对应 7 项 Linux/全量专项问题——`deploy/install.sh` `--set-password` 暂存软链 `.password-check.<id>/config.json` 触发 `readPrivateFile` `O_NOFOLLOW` `ELOOP`、`token-regime-onchain` 链上覆盖过期边界与 `store.revision()` 缓存失效、`funding-arb-backfill` 稳态复用快照导致 `capturedAt` 老化超 90s 误标 `'stale'`、`install-keep-installed` `runPageGuard` 缺失 6 平台目录变量、`dex-livekeys` Linux 父路径非目录 `ENOTDIR` 契约漂移、`dex-service` Unix Socket 停服新请求未及时挂载拒绝处理及只读诱饵 `-wal`/`-shm` 清理时序——全部已按根因修复于 **`88ca6bd0540587ae67a5825ae8a96672e2c759d5`**（本地受影响套件 265 pass / 0 fail / 6 Linux skip，独立增量复核 `#124` PASS）。
+  - **预验 Run #2（`50548425702`，分支 `codex/preflight-88ca6bd0`，`https://github.com/hxx344/trading-platform/actions/runs/50548425702`）**：Attempt 1，耗时 4m58s，`conclusion=success`，**26/26 活跃 job 全绿**（`check`、`lint`、`platform-plan`、`install (all)`、`watch (fresh/upgrade)`、`signal-runtime (24.15.0 & 24.22.1)`、`web-browser (1/2/3)`、`test (1-6)` 及全部 9/9 `platform-systemd` 真实 Ubuntu 24.04 systemd 场景，`durations` 按非主线预验预期跳过，0 失败）。
 - **未运行项**：真实主网 RPC / Builder / 交易所实盘下单与 `probes/`（按交易安全红线全程使用离线替身与隔离 SQLite 验收）。

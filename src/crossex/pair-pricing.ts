@@ -41,11 +41,39 @@ export function pickTierForNotional(
 ): { tier: number; maxLeverage: string; maintenance: string; deduction: string } | null {
   for (let i = 0; i < tiers.length; i++) {
     const t = tiers[i]!;
-    if (notional.lte(t.max) || i === tiers.length - 1) {
+    if (notional.lte(t.max)) {
       return { tier: i + 1, maxLeverage: t.leverage, maintenance: t.maintenance, deduction: t.deduction };
     }
   }
   return null;
+}
+
+export function requiredMarginForGenericLeg(params: {
+  side: 'BUY' | 'SELL';
+  markUsd: Decimal;
+  limitUsd: Decimal;
+  shares: Decimal;
+  held: Decimal;
+  leverage: Decimal;
+  tiers: readonly Tier[];
+  feeBps: string;
+}): Decimal | null {
+  if (!params.tiers.length || !params.leverage.gt(0) || params.shares.lt(0) || params.held.lt(0)) return null;
+  const prior = params.held.times(params.markUsd);
+  const mark = params.shares.times(params.markUsd);
+  const total = prior.plus(mark);
+  const prevTier = pickTierForNotional(params.tiers, prior);
+  const currTier = pickTierForNotional(params.tiers, total);
+  if (!prevTier || !currTier) return null;
+  const posMM = (val: Decimal, t: { maintenance: string; deduction: string }) =>
+    D.max(0, val.times(new D(t.maintenance).plus(RESERVE_RATE)).minus(t.deduction));
+  const additionalMM = D.max(0, posMM(total, currTier).minus(posMM(prior, prevTier)));
+  const order = params.shares.times(params.limitUsd);
+  const orderIM = order.times(new D(1).div(params.leverage).plus(RESERVE_RATE.times(2)));
+  const posIM = mark.times(new D(1).div(params.leverage).plus(RESERVE_RATE));
+  const fee = order.times(D.max(RESERVE_RATE, new D(params.feeBps).div(10_000)));
+  const loss = D.max(0, params.side === 'BUY' ? order.minus(mark) : mark.minus(order));
+  return D.max(orderIM, D.max(posIM, additionalMM).plus(fee)).plus(loss);
 }
 
 function legMargin(
@@ -149,7 +177,14 @@ export function estimatePairBatchUsd(
     const estB = pair.ratioMode === 'notional'
       ? estA.times(pair.ratio)
       : qA.times(pair.ratio).times(pB).times(fxB);
-    const total = Number(estA.plus(estB).toFixed(2));
+    // 同标的同计价币 1:1 双向对冲组合按单边名义额计一次（与 legacy makerLeg='A' 及 l205-wiring 口径一致，防双扣 2×）。
+    const sameUnderlying1x = pair.ratioMode === 'qty'
+      && baseCoinOf(pair.legA.symbol) === baseCoinOf(pair.legB.symbol)
+      && quoteCoinOf(pair.legA.symbol) === quoteCoinOf(pair.legB.symbol)
+      && pair.legA.side !== pair.legB.side
+      && new D(pair.ratio).eq(1);
+    const combined = sameUnderlying1x ? D.max(estA, estB) : estA.plus(estB);
+    const total = Number(combined.toFixed(2));
     return Number.isFinite(total) && total > 0 ? total : null;
   } catch {
     return null;
@@ -207,13 +242,15 @@ export function computePairPricing(
   if (plan.mode === 'rpi' && qMaker.rule && qMaker.rule.supportRpi !== true) {
     result.errors.push(`${makerLabel} 不支持 RPI 挂单，请切换挂单腿或改选普通 Maker / 双 FOK`);
   }
-  const fxAStr = fxRateForCoin(quoteCoinOf(legA.symbol), account?.assetPrices);
-  const fxBStr = fxRateForCoin(quoteCoinOf(legB.symbol), account?.assetPrices);
-  if (pair.ratioMode === 'notional' && (!fxAStr || !fxBStr)) {
-    const missing = !fxAStr ? quoteCoinOf(legA.symbol) : quoteCoinOf(legB.symbol);
-    if (opening) {
-      result.errors.push(`缺少 ${missing ?? '计价币'} 折 USD 实时估值，无法安全折算异标的开仓比例（请先连接账户或刷新）`);
-    }
+  const quoteCoinA = quoteCoinOf(legA.symbol);
+  const quoteCoinB = quoteCoinOf(legB.symbol);
+  const fxAStr = fxRateForCoin(quoteCoinA, account?.assetPrices);
+  const fxBStr = fxRateForCoin(quoteCoinB, account?.assetPrices);
+  const crossQuote = quoteCoinA !== quoteCoinB;
+  const needStrictFx = opening && (pair.ratioMode === 'notional' || crossQuote || qA.rule?.supportCross === false || qB.rule?.supportCross === false);
+  if (needStrictFx && (!fxAStr || !fxBStr)) {
+    const missing = !fxAStr ? quoteCoinA : quoteCoinB;
+    result.errors.push(`缺少 ${missing ?? '计价币'} 折 USD 实时估值，无法安全折算跨币种或异标的开仓（请先连接账户或刷新）`);
   }
   const fxA = fxAStr ? new D(fxAStr) : null;
   const fxB = fxBStr ? new D(fxBStr) : null;
@@ -233,21 +270,38 @@ export function computePairPricing(
   const sideB = opening ? openOrderSide(legB.side) : closeOrderSide(legB.side);
   const refPriceA = new D(sideA === 'BUY' ? qA.ask : qA.bid);
   const refPriceB = new D(sideB === 'BUY' ? qB.ask : qB.bid);
-  const makerPxA = sideA === 'BUY'
+  const passiveMakerA = sideA === 'BUY'
     ? D.min(up(new D(qA.bid), qA.rule.tick), down(new D(qA.ask).minus(qA.rule.tick), qA.rule.tick))
     : D.max(down(new D(qA.ask), qA.rule.tick), up(new D(qA.bid).plus(qA.rule.tick), qA.rule.tick));
-  const makerPxB = sideB === 'BUY'
+  const passiveMakerB = sideB === 'BUY'
     ? D.min(up(new D(qB.bid), qB.rule.tick), down(new D(qB.ask).minus(qB.rule.tick), qB.rule.tick))
     : D.max(down(new D(qB.ask), qB.rule.tick), up(new D(qB.bid).plus(qB.rule.tick), qB.rule.tick));
-  const effMinPriceA = opening && makerMode && makerLeg === 'A' && makerPxA.gt(0) ? D.min(refPriceA, makerPxA) : refPriceA;
-  const effMinPriceB = opening && makerMode && makerLeg === 'B' && makerPxB.gt(0) ? D.min(refPriceB, makerPxB) : refPriceB;
+  const effMinPriceA = opening && makerMode && makerLeg === 'A' && passiveMakerA.gt(0) ? D.min(refPriceA, passiveMakerA) : refPriceA;
+  const effMinPriceB = opening && makerMode && makerLeg === 'B' && passiveMakerB.gt(0) ? D.min(refPriceB, passiveMakerB) : refPriceB;
   const minA = up(minQty(qA.rule, effMinPriceA, opening), qA.rule.step);
+  const minB = up(minQty(qB.rule, effMinPriceB, opening), qB.rule.step);
+  const ownedA = new D(ownedMap[legA.symbol] ?? '0').abs();
+  const ownedB = new D(ownedMap[legB.symbol] ?? '0').abs();
+  let minAFromB = new D(0);
+  if (pair.ratioMode === 'qty') {
+    minAFromB = up(minB.div(pair.ratio), qA.rule.step);
+  } else if (opening && fxA && fxB && new D(qA.mark).gt(0) && new D(qB.mark).gt(0)) {
+    let est = up(minB.times(qB.mark).times(fxB).div(new D(qA.mark).times(fxA).times(pair.ratio)), qA.rule.step);
+    if (computeLegBTargetQty(pair, est, new D(qA.mark), new D(qB.mark), fxA, fxB, qB.rule.step).lt(minB)) {
+      est = est.plus(qA.rule.step);
+    }
+    minAFromB = est;
+  } else if (!opening && ownedA.gt(0) && ownedB.gt(0) && ownedB.gte(minB)) {
+    minAFromB = D.min(ownedA, up(minB.times(ownedA).div(ownedB), qA.rule.step));
+  }
+  // L227: 分批预留同时满足主腿与对冲腿最小委托量，避免末批低于对冲腿起订量卡死。
+  const effMinA = D.max(minA, minAFromB);
   const count = remaining.div(slice).ceil();
-  if (count.times(minA).gt(remaining) || count.gt(Number.MAX_SAFE_INTEGER)) {
-    result.errors.push(`无法按每批上限拆分，主腿每批至少 ${minA.toFixed()} 股（含最低名义额）`);
+  if (count.times(effMinA).gt(remaining) || count.gt(Number.MAX_SAFE_INTEGER)) {
+    result.errors.push(`无法按每批上限拆分，主腿每批至少 ${effMinA.toFixed()} 股（含双腿最小量与最低名义额）`);
     return result;
   }
-  const nextA = D.min(slice, remaining.minus(count.minus(1).times(minA)));
+  const nextA = D.min(slice, remaining.minus(count.minus(1).times(effMinA)));
   result.batches = count.toNumber();
   result.next = nextA.toFixed();
   if (nextA.gt(qA.rule.maxLimit)) {
@@ -262,8 +316,6 @@ export function computePairPricing(
     }
     nextB = computeLegBTargetQty(pair, nextA, new D(qA.mark), new D(qB.mark), fxA, fxB, qB.rule.step);
   } else {
-    const ownedA = new D(ownedMap[legA.symbol] ?? '0').abs();
-    const ownedB = new D(ownedMap[legB.symbol] ?? '0').abs();
     if (ownedA.gt(0) && ownedB.gt(0)) {
       const share = nextA.gte(ownedA) ? new D(1) : nextA.div(ownedA);
       nextB = share.eq(1) ? ownedB : down(ownedB.times(share), qB.rule.step);
@@ -274,9 +326,9 @@ export function computePairPricing(
     }
   }
   result.nextB = nextB.toFixed();
-  const minB = minQty(qB.rule, effMinPriceB, opening);
-  if (nextB.lt(minB)) {
-    result.errors.push(`${labelB} 计算量 ${nextB.toFixed()} 低于最小下单量 ${minB.toFixed()}，请适当增大本批金额`);
+  const minBRaw = minQty(qB.rule, effMinPriceB, opening);
+  if (nextB.lt(minBRaw)) {
+    result.errors.push(`${labelB} 计算量 ${nextB.toFixed()} 低于最小下单量 ${minBRaw.toFixed()}，请适当增大本批金额`);
   }
   if (nextB.gt(qB.rule.maxLimit)) {
     result.errors.push(`${labelB} 单笔超过限价上限 ${qB.rule.maxLimit}，请调低每批数量`);
@@ -297,15 +349,48 @@ export function computePairPricing(
     ? down(new D(qB.ask).times(new D(1).plus(slip)), qB.rule.tick)
     : up(new D(qB.bid).times(new D(1).minus(slip)), qB.rule.tick);
 
+  const effFxA = fxA ?? new D(1);
+  const effFxB = fxB ?? new D(1);
+  const spreadRatio = new D(1).plus(new D(plan.spreadBps).div(10_000));
+  let finalMakerPxA = passiveMakerA;
+  let finalMakerPxB = passiveMakerB;
+  if (makerMode && pair.ratioMode === 'qty' && sideA !== sideB) {
+    if (makerLeg === 'A' && fillB) {
+      const hedgeLastB = (sideB === 'SELL' ? down : up)(fillB.last, qB.rule.tick);
+      const hedgeInA = hedgeLastB.times(effFxB).div(effFxA);
+      finalMakerPxA = sideA === 'BUY'
+        ? (spreadRatio.gt(0) ? D.min(passiveMakerA, down(hedgeInA.div(spreadRatio), qA.rule.tick)) : passiveMakerA)
+        : D.max(passiveMakerA, up(hedgeInA.times(spreadRatio), qA.rule.tick));
+    } else if (makerLeg === 'B' && fillA) {
+      const hedgeLastA = (sideA === 'SELL' ? down : up)(fillA.last, qA.rule.tick);
+      const hedgeInB = hedgeLastA.times(effFxA).div(effFxB);
+      finalMakerPxB = sideB === 'BUY'
+        ? (spreadRatio.gt(0) ? D.min(passiveMakerB, down(hedgeInB.div(spreadRatio), qB.rule.tick)) : passiveMakerB)
+        : D.max(passiveMakerB, up(hedgeInB.times(spreadRatio), qB.rule.tick));
+    }
+  }
+
   if (makerMode && makerLeg === 'A') {
-    if (makerPxA.gt(0)) result.gateLimit = makerPxA.toFixed();
-    else result.errors.push(`${labelA} 无法计算安全 Maker 挂单价`);
+    if (finalMakerPxA.gt(0)) {
+      result.gateLimit = finalMakerPxA.toFixed();
+      if (opening && nextA.lt(minQty(qA.rule, finalMakerPxA, true))) {
+        result.errors.push(`${labelA} 夹紧挂单价后低于最低名义额要求，请增大每批股数`);
+      }
+    } else {
+      result.errors.push(`${labelA} 无法计算安全 Maker 挂单价`);
+    }
     result.shortLimit = limitB.toFixed();
     result.shortEstimate = fillB?.last.toFixed() ?? null;
   } else if (makerMode && makerLeg === 'B') {
     result.gateLimit = limitA.toFixed();
-    if (makerPxB.gt(0)) result.shortLimit = makerPxB.toFixed();
-    else result.errors.push(`${labelB} 无法计算安全 Maker 挂单价`);
+    if (finalMakerPxB.gt(0)) {
+      result.shortLimit = finalMakerPxB.toFixed();
+      if (opening && nextB.lt(minQty(qB.rule, finalMakerPxB, true))) {
+        result.errors.push(`${labelB} 夹紧挂单价后低于最低名义额要求，请增大每批股数`);
+      }
+    } else {
+      result.errors.push(`${labelB} 无法计算安全 Maker 挂单价`);
+    }
     result.shortEstimate = fillA?.last.toFixed() ?? null;
   } else {
     result.gateLimit = limitA.toFixed();
@@ -327,24 +412,75 @@ export function computePairPricing(
   }
 
   if (pair.ratioMode === 'qty' && fillA && fillB) {
-    const sellVal = sideA === 'SELL' ? fillA.value : fillB.value;
-    const buyVal = sideA === 'BUY' ? fillA.value : fillB.value;
-    const spread = sellVal.minus(buyVal).times(10_000).div(buyVal);
-    result.worstBps = spread.toFixed(4);
-    if (spread.lt(plan.spreadBps)) {
-      result.waitForSpread = true;
-      result.errors.push(`当前价差 ${spread.toFixed(2)} bp 低于目标 ${plan.spreadBps} bp`);
+    const pxA = makerMode && makerLeg === 'A' && finalMakerPxA.gt(0) ? finalMakerPxA : fillA.value.div(nextA);
+    const pxB = makerMode && makerLeg === 'B' && finalMakerPxB.gt(0) ? finalMakerPxB : fillB.value.div(nextB);
+    const unitAUsd = pxA.times(effFxA);
+    const unitBUsd = pxB.times(effFxB);
+    const notAUsd = pxA.times(nextA).times(effFxA);
+    const notBUsd = pxB.times(nextB).times(effFxB);
+    const feeTotal = notAUsd.plus(notBUsd).times(plan.feeBps).div(10_000);
+    if (sideA !== sideB) {
+      const sellUnit = sideA === 'SELL' ? unitAUsd : unitBUsd;
+      const buyUnit = sideA === 'BUY' ? unitAUsd : unitBUsd;
+      const spread = sellUnit.minus(buyUnit).times(10_000).div(buyUnit);
+      result.worstBps = spread.toFixed(4);
+      if (!makerMode && spread.lt(plan.spreadBps)) {
+        result.waitForSpread = true;
+        result.errors.push(`当前价差 ${spread.toFixed(2)} bp 低于目标 ${plan.spreadBps} bp`);
+      }
+      const gross = sellUnit.minus(buyUnit).times(D.min(nextA, nextB));
+      const activeTrade = {
+        gateVwap: pxA.toFixed(8),
+        shortVwap: pxB.toFixed(8),
+        spreadBps: spread.toFixed(4),
+        gross: gross.toFixed(4),
+        fee: feeTotal.toFixed(4),
+      };
+      const oppFillA = walkBook(sideA === 'BUY' ? qA.bids : qA.asks, nextA);
+      const oppFillB = walkBook(sideB === 'BUY' ? qB.bids : qB.asks, nextB);
+      let oppTrade: Pricing['close'] = null;
+      if (oppFillA && oppFillB) {
+        const oppPxA = oppFillA.value.div(nextA);
+        const oppPxB = oppFillB.value.div(nextB);
+        const oppUnitA = oppPxA.times(effFxA);
+        const oppUnitB = oppPxB.times(effFxB);
+        const oppSell = sideA === 'BUY' ? oppUnitA : oppUnitB;
+        const oppBuy = sideA === 'SELL' ? oppUnitA : oppUnitB;
+        const oppSpread = oppSell.minus(oppBuy).times(10_000).div(oppBuy);
+        const oppFee = oppFillA.value.times(effFxA).plus(oppFillB.value.times(effFxB)).times(plan.feeBps).div(10_000);
+        const oppGross = oppSell.minus(oppBuy).times(D.min(nextA, nextB));
+        oppTrade = {
+          gateVwap: oppPxA.toFixed(8),
+          shortVwap: oppPxB.toFixed(8),
+          spreadBps: oppSpread.toFixed(4),
+          gross: oppGross.toFixed(4),
+          fee: oppFee.toFixed(4),
+        };
+      }
+      result.open = opening ? activeTrade : oppTrade;
+      result.close = opening ? oppTrade : activeTrade;
+      if (result.open && result.close) {
+        const rtFee = new D(result.open.fee).plus(result.close.fee);
+        result.roundTripFee = rtFee.toFixed(4);
+        result.roundTripPnl = new D(result.open.gross).plus(result.close.gross).minus(rtFee).toFixed(4);
+      } else {
+        result.roundTripFee = feeTotal.times(2).toFixed(4);
+      }
+    } else {
+      result.roundTripFee = feeTotal.times(2).toFixed(4);
     }
   } else if (fillA && fillB && fxA && fxB) {
-    const notA = fillA.value.times(fxA);
-    const notB = fillB.value.times(fxB);
+    const pxA = makerMode && makerLeg === 'A' && finalMakerPxA.gt(0) ? finalMakerPxA : fillA.value.div(nextA);
+    const pxB = makerMode && makerLeg === 'B' && finalMakerPxB.gt(0) ? finalMakerPxB : fillB.value.div(nextB);
+    const notA = pxA.times(nextA).times(fxA);
+    const notB = pxB.times(nextB).times(fxB);
     const feeTotal = notA.plus(notB).times(plan.feeBps).div(10_000);
     const ratioDiffBps = notB.minus(notA.times(pair.ratio)).div(notA.times(pair.ratio)).times(10_000);
     result.worstBps = ratioDiffBps.toFixed(2);
     result.roundTripFee = feeTotal.times(2).toFixed(4);
     const tradeInfo = {
-      gateVwap: fillA.value.div(nextA).toFixed(8),
-      shortVwap: fillB.value.div(nextB).toFixed(8),
+      gateVwap: pxA.toFixed(8),
+      shortVwap: pxB.toFixed(8),
       spreadBps: ratioDiffBps.toFixed(2),
       gross: '0',
       fee: feeTotal.toFixed(4),
@@ -357,37 +493,86 @@ export function computePairPricing(
   const levB = account ? (accountLevFor(account, legB.symbol) ?? plan.legBLeverage ?? plan.shortLeverage) : (plan.legBLeverage ?? plan.shortLeverage);
   const tiersA = (account ? accountRisksFor(account, legA.symbol) : undefined) ?? qA.rule.tiers;
   const tiersB = (account ? accountRisksFor(account, legB.symbol) : undefined) ?? qB.rule.tiers;
-  const effFxA = fxA ?? new D(1);
-  const effFxB = fxB ?? new D(1);
-  const existingA = new D(ownedMap[legA.symbol] ?? '0').abs();
-  const existingB = new D(ownedMap[legB.symbol] ?? '0').abs();
-  const addNotA = opening ? nextA.times(qA.mark).times(effFxA) : new D(0);
-  const addNotB = opening ? nextB.times(qB.mark).times(effFxB) : new D(0);
-  const totalNotA = (opening ? existingA.plus(nextA) : D.max(0, existingA.minus(nextA))).times(qA.mark).times(effFxA);
-  const totalNotB = (opening ? existingB.plus(nextB) : D.max(0, existingB.minus(nextB))).times(qB.mark).times(effFxB);
-  const limNotA = opening ? nextA.times(result.gateLimit ?? qA.mark).times(effFxA) : new D(0);
-  const limNotB = opening ? nextB.times(result.shortLimit ?? qB.mark).times(effFxB) : new D(0);
+  const existingA = ownedA;
+  const existingB = ownedB;
+  const remainingB = opening && fxA && fxB
+    ? computeLegBTargetQty(pair, remaining, new D(qA.mark), new D(qB.mark), fxA, fxB, qB.rule.step)
+    : nextB;
+  const addNotA = opening ? remaining.times(qA.mark).times(effFxA) : new D(0);
+  const addNotB = opening ? remainingB.times(qB.mark).times(effFxB) : new D(0);
+  const totalNotA = (opening ? existingA.plus(remaining) : D.max(0, existingA.minus(remaining))).times(qA.mark).times(effFxA);
+  const totalNotB = (opening ? existingB.plus(remainingB) : D.max(0, existingB.minus(remainingB))).times(qB.mark).times(effFxB);
+  const limPxA = new D(result.gateLimit ?? qA.mark);
+  const limPxB = new D(result.shortLimit ?? qB.mark);
+  const limNotA = opening ? remaining.times(limPxA).times(effFxA) : new D(0);
+  const limNotB = opening ? remainingB.times(limPxB).times(effFxB) : new D(0);
 
-  const mA = legMargin(totalNotA, addNotA, limNotA, levA, tiersA, account ? accountMaxLevFor(account, legA.symbol) : undefined);
-  const mB = legMargin(totalNotB, addNotB, limNotB, levB, tiersB, account ? accountMaxLevFor(account, legB.symbol) : undefined);
+  const posMaxA = account && existingA.gt(0) ? accountMaxLevFor(account, legA.symbol) : undefined;
+  const posMaxB = account && existingB.gt(0) ? accountMaxLevFor(account, legB.symbol) : undefined;
+  if (opening && posMaxA === null) result.errors.push(`${labelA} 持仓杠杆上限无效，请刷新后核对`);
+  if (opening && posMaxB === null) result.errors.push(`${labelB} 持仓杠杆上限无效，请刷新后核对`);
+
+  const mA = legMargin(totalNotA, addNotA, limNotA, levA, tiersA, posMaxA);
+  const mB = legMargin(totalNotB, addNotB, limNotB, levB, tiersB, posMaxB);
   result.gate = mA;
   result.short = mB;
+  if (opening) {
+    if (!mA) result.errors.push(`${labelA} 总仓位超出风险档位或杠杆无效`);
+    if (!mB) result.errors.push(`${labelB} 总仓位超出风险档位或杠杆无效`);
+  }
   if (mA && mB) {
     const orderIM = new D(mA.orderIM ?? '0').plus(mB.orderIM ?? '0');
     const posIM = new D(mA.positionIM).plus(mB.positionIM);
     const posMM = new D(mA.positionMM).plus(mB.positionMM);
-    const reqMargin = opening ? orderIM.times(new D('1.02')) : new D(0);
+    const needA = opening
+      ? requiredMarginForGenericLeg({
+        side: sideA, markUsd: new D(qA.mark).times(effFxA), limitUsd: limPxA.times(effFxA),
+        shares: remaining, held: existingA, leverage: new D(levA), tiers: tiersA, feeBps: plan.feeBps,
+      })
+      : new D(0);
+    const needB = opening
+      ? requiredMarginForGenericLeg({
+        side: sideB, markUsd: new D(qB.mark).times(effFxB), limitUsd: limPxB.times(effFxB),
+        shares: remainingB, held: existingB, leverage: new D(levB), tiers: tiersB, feeBps: plan.feeBps,
+      })
+      : new D(0);
+    const reqMargin = opening && needA && needB ? needA.plus(needB) : new D(0);
     result.orderIM = orderIM.toFixed(4);
     result.positionIM = posIM.toFixed(4);
     result.positionMM = posMM.toFixed(4);
-    result.requiredMargin = reqMargin.toFixed(4);
+    result.requiredMargin = opening ? (needA && needB ? reqMargin.toFixed(4) : null) : '0';
     if (opening) {
-      if (new D(levA).gt(mA.maxLeverage)) result.errors.push(`${labelA} 杠杆 ${levA}× 超过当前档位上限 ${mA.maxLeverage}×，请先调低杠杆`);
-      if (new D(levB).gt(mB.maxLeverage)) result.errors.push(`${labelB} 杠杆 ${levB}× 超过当前档位上限 ${mB.maxLeverage}×，请先调低杠杆`);
-      if (qA.capacity !== null && addNotA.gt(qA.capacity)) result.errors.push(`${labelA} 可开额度不足（剩余 ${qA.capacity}）`);
-      if (qB.capacity !== null && addNotB.gt(qB.capacity)) result.errors.push(`${labelB} 可开额度不足（剩余 ${qB.capacity}）`);
-      if (account && new D(account.available).lt(reqMargin)) {
-        result.errors.push(`可用保证金不足：需约 ${reqMargin.toFixed(2)}，当前 ${new D(account.available).toFixed(2)}`);
+      if (!needA || !needB) {
+        result.errors.push('无法核实已有仓位或计划仓位的保证金档位');
+      }
+      const worstPxA = D.max(qA.mark, limPxA, sideA === 'SELL' ? qA.bid : '0');
+      const worstPxB = D.max(qB.mark, limPxB, sideB === 'SELL' ? qB.bid : '0');
+      const worstTierA = pickTierForNotional(tiersA, existingA.times(qA.mark).plus(remaining.times(worstPxA)).times(effFxA));
+      const worstTierB = pickTierForNotional(tiersB, existingB.times(qB.mark).plus(remainingB.times(worstPxB)).times(effFxB));
+      if (!worstTierA || new D(levA).gt(D.min(mA.maxLeverage, worstTierA.maxLeverage))) {
+        result.errors.push(`${labelA} 杠杆 ${levA}× 超过当前档位上限 ${worstTierA ? D.min(mA.maxLeverage, worstTierA.maxLeverage).toFixed() : mA.maxLeverage}×，请先调低杠杆`);
+      }
+      if (!worstTierB || new D(levB).gt(D.min(mB.maxLeverage, worstTierB.maxLeverage))) {
+        result.errors.push(`${labelB} 杠杆 ${levB}× 超过当前档位上限 ${worstTierB ? D.min(mB.maxLeverage, worstTierB.maxLeverage).toFixed() : mB.maxLeverage}×，请先调低杠杆`);
+      }
+      if (qA.capacity !== null && remaining.times(worstPxA).times(effFxA).gt(qA.capacity)) {
+        result.errors.push(`${labelA} 可开额度不足（剩余 ${qA.capacity}）`);
+      }
+      if (qB.capacity !== null && remainingB.times(worstPxB).times(effFxB).gt(qB.capacity)) {
+        result.errors.push(`${labelB} 可开额度不足（剩余 ${qB.capacity}）`);
+      }
+      // 逐仓合约（supportCross === false）不与全仓互抵，独立核验可用保证金及对应计价币种持币状态
+      if (account && qA.rule.supportCross === false && quoteCoinA && quoteCoinA !== 'USDT' &&
+          account.assetCoins?.length && !account.assetCoins.includes(quoteCoinA)) {
+        result.errors.push(`${labelA} 仅支持逐仓模式，账户未检测到对应保证金币种 ${quoteCoinA}`);
+      }
+      if (account && qB.rule.supportCross === false && quoteCoinB && quoteCoinB !== 'USDT' &&
+          account.assetCoins?.length && !account.assetCoins.includes(quoteCoinB)) {
+        result.errors.push(`${labelB} 仅支持逐仓模式，账户未检测到对应保证金币种 ${quoteCoinB}`);
+      }
+      const budget = new D(account ? account.available : plan.capital);
+      if (needA && needB && budget.lt(reqMargin)) {
+        result.errors.push(`可用保证金不足（含剩余计划、手续费与最坏浮亏）：需约 ${reqMargin.toFixed(2)}，当前 ${budget.toFixed(2)}`);
       }
       if (account?.openBlocked) result.errors.push(account.openBlocked);
     }

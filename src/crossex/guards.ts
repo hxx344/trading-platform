@@ -6,6 +6,7 @@ import {
   accountPosFor,
   activeOwnedSymbols,
   fxRateForCoin,
+  hasNonLegacyOwned,
   isLegacyKoruPair,
   isLegacyVenue,
   legacyKoruPair,
@@ -59,6 +60,12 @@ export function matchedPairPositions(
   return true;
 }
 
+export function requireJobWindow(job: { validUntil: number }, now: number) {
+  if (!Number.isSafeInteger(job.validUntil) || now >= job.validUntil || now < job.validUntil - 86_400_000) {
+    throw conflict('本次确认已满 24 小时或时钟异常，已暂停。继续执行须重新确认');
+  }
+}
+
 export function requireCurrent(account: Account, now: number) {
   if (!Number.isSafeInteger(account.at) || now - account.at < 0 || now - account.at >= 6000) throw conflict('账户现场已过期，请重新核对');
   if (account.openOrders.length) {
@@ -89,7 +96,7 @@ export function requireLeverageReady(state: Ledger, account: Account, now: numbe
   const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
   if (isFlat(state.owned, ownedMap)) return;
   const pair = state.job ? resolvePair(state.job.plan) : state.activePair;
-  if (!pair || !matchedPairPositions(ownedMap, pair, { allowRatioDrift: true })) {
+  if (!pair || !matchedPairPositions(ownedMap, pair)) {
     throw conflict('两腿持仓不匹配，请先处理残腿');
   }
 }
@@ -102,7 +109,7 @@ export function requirePlan(state: Ledger, account: Account, plan: Plan, now: nu
   if (legacy) {
     if (!matched(state.owned, plan.short)) throw conflict('两腿持仓不匹配，请核对空腿场所及残腿');
   } else {
-    if (!matchedPairPositions(ownedMap, pair, { allowRatioDrift: true })) {
+    if (!matchedPairPositions(ownedMap, pair)) {
       throw conflict('当前持仓与目标组合不匹配，请先平仓或切换回原组合');
     }
   }
@@ -206,6 +213,10 @@ export function requireBalanceReady(
   fallbackShort?: ShortVenue,
 ) {
   if (!state.job) throw conflict('未找到对应任务记录，请刷新核对');
+  if (!isLegacyKoruPair(resolvePair(state.job.plan)) || hasNonLegacyOwned(state)) {
+    throw conflict('非 legacy 合约委托不能写入 legacy 归属；当前持仓与目标组合不匹配，请先平仓或切换回原组合');
+  }
+  if (state.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
   if (state.job.status === 'running') throw conflict('任务正在运行中，请先暂停或停止后再一键平衡');
   if (state.job.pending || state.job.ioc) throw conflict('存在未决委托，请先核对订单与持仓');
   if (strategy === 'hedge' && state.leverage) throw conflict('杠杆变更结果待核对，暂不能开仓补齐');

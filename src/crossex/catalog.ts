@@ -1,7 +1,7 @@
 // CrossEx 公共合约目录缓存（12,896 条全量过滤为 9 所永续 live 合约，标注 supportCross 全仓/逐仓，10 分钟 TTL，singleflight）。
 // 严禁挂入 GET /api/crossex/state 主体轮询，仅通过 GET /api/crossex/catalog 按需搜索。
 import { readJsonResponse } from '../vendor/response.mjs';
-import { parseSymbolInfo } from './pair.ts';
+import { isMarketSupportedVenue, parseSymbolInfo } from './pair.ts';
 import type { CatalogItem, CatalogResponse, Venue } from './types.ts';
 
 const CATALOG_URL = 'https://api.gateio.ws/api/v4/crossex/rule/symbols';
@@ -28,7 +28,7 @@ export function filterCatalogRows(raw: unknown): CatalogItem[] {
     if (row.business_type !== 'FUTURE' || row.state !== 'live') continue;
     if (String(row.delist_time ?? '0') !== '0') continue;
     const parsed = parseSymbolInfo(row.symbol);
-    if (!parsed || row.exchange_type !== parsed.venue) continue;
+    if (!parsed || row.exchange_type !== parsed.venue || !isMarketSupportedVenue(parsed.venue)) continue;
     const step = strOrNull(row.lot_size);
     const tick = strOrNull(row.tick_size);
     const min = strOrNull(row.min_size);
@@ -82,10 +82,11 @@ export function createCatalog(fetchImpl: typeof fetch = fetch) {
     }
     if (!inFlight) {
       inFlight = (async () => {
+        const signal = AbortSignal.timeout(CATALOG_TIMEOUT_MS);
         const res = await fetchImpl(CATALOG_URL, {
           redirect: 'error',
           cache: 'no-store',
-          signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
+          signal,
           headers: { Accept: 'application/json' },
         });
         if (!res.ok) {
@@ -94,6 +95,7 @@ export function createCatalog(fetchImpl: typeof fetch = fetch) {
         }
         const data = await readJsonResponse(res, {
           maxBytes: CATALOG_MAX_BYTES,
+          signal,
           reviver: (_key, value, context) => typeof value === 'number' ? context?.source ?? value : value,
         });
         const items = filterCatalogRows(data);
@@ -114,8 +116,18 @@ export function createCatalog(fetchImpl: typeof fetch = fetch) {
   }
 
   async function search(query: CatalogQuery = {}): Promise<CatalogResponse> {
-    const { at, items, stale } = await load(Boolean(query.refresh));
     const venueFilter = query.venue && query.venue !== 'ALL' ? query.venue : null;
+    if (venueFilter && !isMarketSupportedVenue(venueFilter)) {
+      return {
+        updatedAt: cached?.at ?? Date.now(),
+        stale: false,
+        error: `${venueFilter} 暂未接入公开盘口行情，暂不支持选择或交易`,
+        totalCrossPerps: cached?.items.length ?? 0,
+        totalMatches: 0,
+        items: [],
+      };
+    }
+    const { at, items, stale } = await load(Boolean(query.refresh));
     const rawQ = (query.q ?? '').trim().toUpperCase();
     const tokens = rawQ ? rawQ.split(/[\s_/:-]+/).filter(Boolean) : [];
     const limit = Math.max(1, Math.min(200, Math.floor(query.limit ?? 80)));

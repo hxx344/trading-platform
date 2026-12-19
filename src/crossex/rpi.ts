@@ -7,7 +7,7 @@ import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { makerState } from './maker-state.ts';
 import type { Market, Quote } from './market.ts';
-import { isLegacyVenue, legacyKoruSymbol } from './pair.ts';
+import { intentSymbol, isLegacyVenue, legacyKoruSymbol } from './pair.ts';
 import {
   checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, makerHedgeLimit,
   marketHedgeDebit, marketHedgeSize, priceMakerOrder, type Pricing,
@@ -340,6 +340,9 @@ function matchesSettledOpenOrder(open: Order, record: SettledOrder, now: number)
   const s = record.order;
   if (!s.terminal || !s.id || open.id !== s.id || !s.text || open.text !== s.text) return false;
   if (open.venue !== s.venue || open.side !== s.side || open.reduceOnly !== s.reduceOnly) return false;
+  try {
+    if (intentSymbol(open) !== intentSymbol(s)) return false;
+  } catch { return false; }
   if ((open.orderType ?? 'LIMIT') !== (s.orderType ?? 'LIMIT') || !s.tif || open.tif !== s.tif) return false;
   if (!Number.isSafeInteger(open.at) || !Number.isSafeInteger(s.at) || open.at > s.at) return false;
   try {

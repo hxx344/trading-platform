@@ -1,7 +1,7 @@
 // Gate CrossEx 规则支持 9 家永续所全仓合约；原生 Gate / OKX 深度按张数乘数换算。
 import Decimal from '../vendor/decimal.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
-import { legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
+import { isMarketSupportedVenue, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
 import type { LegacyVenue, LegSide, PairConfig, ShortVenue, Venue } from './types.ts';
 
 export interface Tier {
@@ -373,20 +373,32 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
 
   async function fetchHyperliquid(base: string, ttl: number, ruleTtl: number): Promise<[Result | null, Result | null]> {
     const known = hlDexCache.get(base);
-    const tryOrder: ('' | 'xyz')[] = known !== undefined ? [known] : ['xyz', ''];
+    const tryOrder: ('' | 'xyz')[] = known !== undefined
+      ? [known, known === 'xyz' ? '' : 'xyz']
+      : ['xyz', ''];
+    const markTtl = ttl <= 0 ? 0 : Math.min(ruleTtl, ttl);
     for (const dex of tryOrder) {
       const coin = dex ? `${dex}:${base}` : base;
       const metaBody = dex ? { type: 'metaAndAssetCtxs', dex } : { type: 'metaAndAssetCtxs' };
       const [book, mark] = await Promise.all([
         loadPost(`hl:book:${coin}`, HL, { type: 'l2Book', coin }, ttl),
-        loadPost(`hl:mark:${dex || 'main'}`, HL, metaBody, Math.min(ruleTtl || 1000, ttl || 1000) || 0),
+        loadPost(`hl:mark:${dex || 'main'}`, HL, metaBody, markTtl),
       ]);
-      const validBook = book && book.data && typeof book.data === 'object' && Array.isArray((book.data as Row).levels);
-      if (validBook && mark) {
+      const rawLevels = book && book.data && typeof book.data === 'object' ? (book.data as Row).levels : undefined;
+      const validBook = Array.isArray(rawLevels) && rawLevels.length === 2
+        && Array.isArray(rawLevels[0]) && rawLevels[0].length > 0
+        && Array.isArray(rawLevels[1]) && rawLevels[1].length > 0;
+      const universe = Array.isArray(mark?.data) && mark.data.length === 2 && mark.data[0] && typeof mark.data[0] === 'object'
+        ? (mark.data[0] as Row).universe : undefined;
+      const hasCoinInMeta = Array.isArray(universe) && universe.some(item =>
+        item && typeof item === 'object' && String((item as Row).name ?? '') === coin,
+      );
+      if (validBook && mark && hasCoinInMeta) {
         hlDexCache.set(base, dex);
         return [book, mark];
       }
     }
+    hlDexCache.delete(base);
     return [null, null];
   }
 
@@ -474,13 +486,13 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       try { q.capacity = capacityOfSymbol(targetSymbol, side, cap?.data); }
       catch { q.capacityError = '开仓容量不可用'; }
     }
-    if (venue === 'GATE' || venue === 'BINANCE' || venue === 'OKX' || venue === 'BYBIT' || venue === 'HYPERLIQUID') {
+    if (isMarketSupportedVenue(venue)) {
       try { readBook(q, targetSymbol, book?.data, venue === 'GATE' ? mark?.data : meta?.data); }
       catch { errors.push('盘口或合约乘数不可用'); }
       try { readMark(q, targetSymbol, mark, funding); }
       catch { errors.push('标记价不可用'); }
     } else {
-      errors.push(`${venue} 公开 REST 盘口暂未接入，请等待 CrossEx 统一行情流`);
+      errors.push(`${venue} 暂未接入公开盘口行情，暂不支持预览与下单`);
     }
     q.error = errors.join('、') || null;
     return q;

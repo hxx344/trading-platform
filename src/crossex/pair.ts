@@ -4,7 +4,9 @@ import Decimal from '../vendor/decimal.mjs';
 import {
   ALL_VENUES,
   LEGACY_VENUES,
+  MARKET_SUPPORTED_VENUES,
   isMakerMode,
+  isMarketSupportedVenue,
   type Account,
   type Intent,
   type LegacyVenue,
@@ -17,6 +19,7 @@ import {
   type ShortVenue,
   type Venue,
 } from './types.ts';
+export { MARKET_SUPPORTED_VENUES, isMarketSupportedVenue };
 import type { Tier } from './market.ts';
 
 const D = Decimal.clone({ precision: 64 });
@@ -100,18 +103,10 @@ export const PAIR_PRESETS: readonly PairConfig[] = [
     ratioMode: 'notional',
     ratio: '3',
   },
-  {
-    id: 'bn-koru-deribit-ewy-3x',
-    label: 'BN KORU 空 + Deribit EWY 多 (1:3)',
-    legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SHORT' },
-    legB: { venue: 'DERIBIT', symbol: 'DERIBIT_FUTURE_EWY_USDC', side: 'LONG' },
-    ratioMode: 'notional',
-    ratio: '3',
-  },
 ];
 
 export function legacyKoruPair(short: ShortVenue): PairConfig {
-  return PAIR_PRESETS.find(p => p.legB.venue === short && p.id.startsWith('gate-')) ?? PAIR_PRESETS[0];
+  return PAIR_PRESETS.find(p => isLegacyKoruPair(p) && p.legB.venue === short) ?? PAIR_PRESETS[0];
 }
 
 export const defaultPair = (): PairConfig => PAIR_PRESETS[0];
@@ -157,7 +152,8 @@ export function pairKey(pair: PairConfig): string {
 
 export const samePair = (a: PairConfig, b: PairConfig): boolean => pairKey(a) === pairKey(b);
 
-export const orderPrefixFor = (pair: PairConfig): 'koru' | 'cx' => isLegacyKoruPair(pair) ? 'koru' : 'cx';
+export const orderPrefixFor = (pair: PairConfig, makerLeg: MakerLeg = 'A'): 'koru' | 'cx' =>
+  isLegacyKoruPair(pair) && makerLeg === 'A' ? 'koru' : 'cx';
 
 export const VENUE_SHORT_NAME: Record<Venue, string> = {
   GATE: 'Gate',
@@ -190,6 +186,7 @@ export function parseLegSpec(raw: unknown, label: string): LegSpec {
   const symbol = row.symbol;
   const side = row.side;
   if (!isVenue(venue)) throw new Error(`${label} 交易所不受 CrossEx 支持`);
+  if (!isMarketSupportedVenue(venue)) throw new Error(`${label} 交易所 ${venue} 暂未接入公开盘口行情，暂不支持选择或交易`);
   const parsed = parseSymbolInfo(symbol);
   if (!parsed || parsed.venue !== venue) throw new Error(`${label} 合约代码与交易所不匹配`);
   if (side !== 'LONG' && side !== 'SHORT') throw new Error(`${label} 方向须为做多或做空`);
@@ -329,6 +326,22 @@ export function activeOwnedSymbols(
   return out.sort();
 }
 
+const LEGACY_KORU_SYMBOL_SET = new Set(LEGACY_VENUES.map(legacyKoruSymbol));
+export function hasNonLegacyOwned(
+  state: { owned: Readonly<Record<LegacyVenue, string>>; ownedBySymbol?: Readonly<Record<string, string>> },
+): boolean {
+  const map = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  for (const [sym, qty] of Object.entries(map)) {
+    if (LEGACY_KORU_SYMBOL_SET.has(sym)) continue;
+    try {
+      if (!new D(qty).isZero()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function accountPosFor(account: Account, symbol: string): string {
   if (account.positionsBySymbol && symbol in account.positionsBySymbol) {
     return account.positionsBySymbol[symbol]!;
@@ -395,8 +408,8 @@ export function sameOwnedMaps(
   return true;
 }
 
-/** 从账户与归属中汇总全部涉及的合约（至少包含 pair 两腿和 legacy 3 腿 + 所有非零持仓合约）。 */
-export function collectTrackedSymbols(
+/** 汇总当前组合、非零持仓及额外指定的强依赖合约（不含未持有且未选中的闲置旧合约，防单旧所下架瘫痪全组合）。 */
+export function collectRequiredSymbols(
   pair: PairConfig,
   owned: Readonly<Record<LegacyVenue, string>>,
   ownedBySymbol?: Readonly<Record<string, string>>,
@@ -405,12 +418,25 @@ export function collectTrackedSymbols(
   const set = new Set<string>([
     pair.legA.symbol,
     pair.legB.symbol,
-    ...LEGACY_VENUES.map(legacyKoruSymbol),
     ...extra,
   ]);
   const map = ownedSymbolMap(owned, ownedBySymbol);
   for (const [sym, qty] of Object.entries(map)) {
     try { if (!new D(qty).isZero()) set.add(sym); } catch { /* ignore */ }
   }
+  return [...set].sort();
+}
+
+/** 从账户与归属中汇总全部涉及的合约（至少包含 pair 两腿和 legacy 3 腿 + 所有非零持仓合约）。 */
+export function collectTrackedSymbols(
+  pair: PairConfig,
+  owned: Readonly<Record<LegacyVenue, string>>,
+  ownedBySymbol?: Readonly<Record<string, string>>,
+  extra: readonly string[] = [],
+): string[] {
+  const set = new Set<string>([
+    ...collectRequiredSymbols(pair, owned, ownedBySymbol, extra),
+    ...LEGACY_VENUES.map(legacyKoruSymbol),
+  ]);
   return [...set].sort();
 }

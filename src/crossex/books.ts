@@ -2,10 +2,10 @@
 import { isObject } from '../contracts.ts';
 import type { ModuleSse } from '../module-routes.ts';
 import { bookDepth, loadBookMultiplier, type Book, type BookFrame } from './market.ts';
-import { legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
-import type { ShortVenue } from './types.ts';
+import { isMarketSupportedVenue, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
+import type { MarketSupportedVenue, ShortVenue } from './types.ts';
 
-type Source = 'GATE' | 'BINANCE' | 'OKX' | 'RPI' | 'BYBIT' | 'HYPERLIQUID';
+type Source = MarketSupportedVenue | 'RPI';
 const gateChannel = (source: Source) => source === 'RPI' ? 'futures.rpi_order_book' : 'futures.order_book';
 const urlOf = (source: Source, targetSymbol: string) => {
   const info = parseSymbolInfo(targetSymbol);
@@ -72,7 +72,8 @@ export function parseBook(source: Source, raw: unknown, multiplier: string, targ
       if (!Array.isArray(levels) || levels.length !== 2 || !Array.isArray(levels[0]) || !Array.isArray(levels[1])) return null;
       const norm = (side: unknown[]) => side.map(lvl => isObject(lvl) ? [lvl.px, lvl.sz] : []);
       const ts = String(d.time ?? '');
-      return snapshot(ts, ts, norm(levels[0]), norm(levels[1]), 40, '1');
+      const parsed = snapshot(ts, ts, norm(levels[0]), norm(levels[1]), 40, '1');
+      return parsed ? { ...parsed, coin } : null;
     }
     const d = msg.result;
     if (msg.channel !== gateChannel(source) || msg.event !== 'all' || !isObject(d)
@@ -92,16 +93,18 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
   const bybitTopic = `orderbook.50.${base}${quote}`;
   let ws: WebSocket | undefined, book: Book | null = null;
   let lastSequence = -1n, lastAt = 0, lastMultiplier = '', withdrawn = 0;
+  let hlActiveCoin: string | null = null;
   let deadline = 0, retry = 1000, retryAt = 0;
   function disconnect() {
     book = null;
+    hlActiveCoin = null;
     const previous = ws;
     ws = undefined;
     retryAt = Date.now() + retry;
     retry = Math.min(retry * 2, 30_000);
     if (previous) {
       previous.onopen = previous.onclose = previous.onmessage = previous.onerror = null;
-      previous.close();
+      try { previous.close(); } catch { /* ignore already closed or broken socket */ }
     }
   }
   function connect(now: number) {
@@ -127,8 +130,21 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
       const multiplier = spec();
       const received = Date.now();
       if (!multiplier || received - multiplier.at >= 30_000) return;
-      const next = parseBook(source, event.data, multiplier.value, targetSymbol);
-      if (!next || next.book.at > received + 1000 || received - next.book.at >= 6000 || next.book.at < lastAt) return;
+      const next = parseBook(source, event.data, multiplier.value, targetSymbol) as (ReturnType<typeof parseBook> & { coin?: string }) | null;
+      if (!next) return;
+      if (source === 'HYPERLIQUID' && next.coin) {
+        if (hlActiveCoin === null) {
+          if (!next.book.bids.length || !next.book.asks.length) return;
+          hlActiveCoin = next.coin;
+          const unusedCoin = next.coin === base ? `xyz:${base}` : base;
+          try {
+            current.send(JSON.stringify({ method: 'unsubscribe', subscription: { type: 'l2Book', coin: unusedCoin } }));
+          } catch { /* best effort */ }
+        } else if (next.coin !== hlActiveCoin) {
+          return;
+        }
+      }
+      if (next.book.at > received + 1000 || received - next.book.at >= 6000 || next.book.at < lastAt) return;
       if (next.sequence <= lastSequence && (!first || received - lastAt < 6000 || next.book.at <= lastAt)) return;
       first = false;
       lastMultiplier = multiplier.value;
@@ -164,8 +180,7 @@ export interface BookStream {
   stop(): void;
 }
 
-const isSupportedWsVenue = (v: string): v is Exclude<Source, 'RPI'> =>
-  v === 'GATE' || v === 'BINANCE' || v === 'OKX' || v === 'BYBIT' || v === 'HYPERLIQUID';
+const isSupportedWsVenue = (v: string): v is MarketSupportedVenue => isMarketSupportedVenue(v);
 
 export function createBookStream(socket: SocketFactory = url => new WebSocket(url), fetchImpl = fetch): BookStream {
   const clients = new Map<ModuleSse, { short: ShortVenue; legA: string; legB: string; key: string; remove(): void; blocked: number }>();

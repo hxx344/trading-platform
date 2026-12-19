@@ -1,5 +1,5 @@
 import Decimal from '../vendor/decimal.mjs';
-import { baseCoinOf } from './pair.ts';
+import { baseCoinOf, intentSymbol, quoteCoinOf } from './pair.ts';
 import { incremental, iocBatch, isMarketOrder, makerBatch, type MakerMode, type Order, type OrderType, type ShortVenue, type Trade, type Venue } from './types.ts';
 
 const D = Decimal.clone({ precision: 64 });
@@ -12,7 +12,7 @@ const ORPHAN_TEXT_SPLIT_MS = 60_000;
 const EXECUTED_AMOUNT_TOLERANCE = new D('0.001');
 const fokReference = /^koru-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
-export type CostUnavailableReason = 'missing-fee' | 'non-usdt-fee' | 'unknown-fee-coin';
+export type CostUnavailableReason = 'missing-fee' | 'non-usdt-fee' | 'unknown-fee-coin' | 'non-usdt-quote';
 export type UnmatchedReason =
   | 'unpaired'
   | 'truncated-boundary'
@@ -31,6 +31,7 @@ export interface FeeSummary {
 export interface LegExecution {
   key: string;
   venue: Venue;
+  symbol?: string;
   side: 'BUY' | 'SELL';
   reduceOnly?: boolean;
   orderId?: string;
@@ -51,6 +52,7 @@ export interface PairedExecution {
   mode?: MakerMode | 'fok';
   fokRepair?: 'full' | 'partial';
   hedgeOrderType?: OrderType;
+  quoteCoin?: string;
   id: string;
   action: 'open' | 'close';
   shortVenue: ShortVenue;
@@ -106,6 +108,17 @@ export interface AnalyzeOptions {
 interface InternalLeg extends LegExecution {
   qtyDec: Dec;
   notionalDec: Dec;
+  resolvedSymbol?: string;
+  baseCoin?: string | null;
+  quoteCoin?: string | null;
+}
+
+function safeRecordSymbol(record: Pick<Order | Trade, 'venue' | 'symbol'>): string | undefined {
+  try {
+    return intentSymbol(record);
+  } catch {
+    return record.symbol;
+  }
 }
 
 function safeDec(value: string | null | undefined): Dec | null {
@@ -256,7 +269,7 @@ function sumFills(fills: readonly Trade[]): { qty: Dec; notional: Dec; at: numbe
 }
 
 function toPublicLeg(leg: InternalLeg, reason?: UnmatchedReason): LegExecution {
-  const { qtyDec: _q, notionalDec: _n, ...pub } = leg;
+  const { qtyDec: _q, notionalDec: _n, resolvedSymbol: _rs, baseCoin: _b, quoteCoin: _qc, ...pub } = leg;
   return reason !== undefined ? { ...pub, reason } : pub;
 }
 
@@ -346,8 +359,11 @@ function matchSameQty(
     const spreadPnlDec = sell.minus(buy);
     const spreadBpsDec = spreadPnlDec.div(buy).mul(10_000).toDecimalPlaces(8);
     const fee = combineFeeSummaries([gate.fee, short.fee]);
-    const reason = feeUnavailableReason(fee);
-    const totalCostUsdt = reason === null
+    const quoteCoin = gate.quoteCoin ?? short.quoteCoin ?? 'USDT';
+    const nonUsdtQuote = quoteCoin !== 'USDT';
+    const feeReason = feeUnavailableReason(fee);
+    const reason: CostUnavailableReason | null = nonUsdtQuote ? 'non-usdt-quote' : feeReason;
+    const totalCostUsdt = !nonUsdtQuote && reason === null
       ? normalizeZero(spreadLossDec.plus(fee.byCoin.USDT ?? '0'))
       : null;
 
@@ -357,6 +373,7 @@ function matchSameQty(
     return {
       ...(mode ? { mode } : {}),
       ...(hedgeOrderType ? { hedgeOrderType } : {}),
+      ...(nonUsdtQuote ? { quoteCoin } : {}),
       id: `${action}:${gate.key}:${short.key}`,
       action,
       shortVenue: short.venue as ShortVenue,
@@ -395,18 +412,28 @@ function matchAction(
   shortLegs: InternalLeg[],
 ): { pairs: PairedExecution[]; unmatched: LegExecution[] } {
   const buckets = new Map<string, { gates: InternalLeg[]; shorts: InternalLeg[] }>();
+  const unmatched: LegExecution[] = [];
   for (const leg of gateLegs) {
-    const bucket = buckets.get(leg.qty) ?? { gates: [], shorts: [] };
+    if (!leg.baseCoin || !leg.quoteCoin) {
+      unmatched.push(toPublicLeg(leg, 'unpaired'));
+      continue;
+    }
+    const key = `${leg.baseCoin}:${leg.quoteCoin}:${leg.qty}`;
+    const bucket = buckets.get(key) ?? { gates: [], shorts: [] };
     bucket.gates.push(leg);
-    buckets.set(leg.qty, bucket);
+    buckets.set(key, bucket);
   }
   for (const leg of shortLegs) {
-    const bucket = buckets.get(leg.qty) ?? { gates: [], shorts: [] };
+    if (!leg.baseCoin || !leg.quoteCoin) {
+      unmatched.push(toPublicLeg(leg, 'unpaired'));
+      continue;
+    }
+    const key = `${leg.baseCoin}:${leg.quoteCoin}:${leg.qty}`;
+    const bucket = buckets.get(key) ?? { gates: [], shorts: [] };
     bucket.shorts.push(leg);
-    buckets.set(leg.qty, bucket);
+    buckets.set(key, bucket);
   }
   const pairs: PairedExecution[] = [];
-  const unmatched: LegExecution[] = [];
   for (const { gates, shorts } of buckets.values()) {
     const res = matchSameQty(action, gates, shorts);
     pairs.push(...res.pairs);
@@ -434,7 +461,12 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   const closing = makerLeg.venue === 'GATE' ? makerLeg.side === 'SELL' : first.side === 'SELL';
   const makerOrder = orders.get(makerLeg.orderId!);
   const firstOrder = orders.get(first.orderId!);
-  if (makerOrder?.symbol && firstOrder?.symbol && baseCoinOf(makerOrder.symbol) !== baseCoinOf(firstOrder.symbol)) return;
+  const makerSym = makerOrder ? safeRecordSymbol(makerOrder) : makerLeg.resolvedSymbol;
+  const makerBase = makerSym ? baseCoinOf(makerSym) : null;
+  const makerQuote = makerSym ? quoteCoinOf(makerSym) : null;
+  if (!makerBase || !makerQuote) return;
+  const firstSym = firstOrder ? safeRecordSymbol(firstOrder) : first.resolvedSymbol;
+  if (!firstSym || baseCoinOf(firstSym) !== makerBase || quoteCoinOf(firstSym) !== makerQuote) return;
   if (isMarketOrder(makerOrder)) return;
   const tif = makerOrder?.tif;
   const maker = makerBatch(makerLeg.text ?? '', tif);
@@ -449,6 +481,8 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   if (hedges.some(h => {
     if (h.venue !== first.venue || h.side === makerLeg.side || h.reduceOnly !== closing) return true;
     const hedgeOrder = orders.get(h.orderId!);
+    const hedgeSym = hedgeOrder ? safeRecordSymbol(hedgeOrder) : h.resolvedSymbol;
+    if (!hedgeSym || baseCoinOf(hedgeSym) !== makerBase || quoteCoinOf(hedgeSym) !== makerQuote) return true;
     if (isMarketOrder(hedgeOrder)) {
       sawMarket = true;
       return !maker || h.venue !== 'BINANCE' || hedgeOrder?.tif !== 'IOC' || iocBatch(h.text ?? '') !== id;
@@ -549,6 +583,7 @@ export function analyzeCrossExHistory(
       orderFills.set(order.id, list);
       const filled = safeDec(order.filled);
       if (order.venue !== trade.venue || order.side !== trade.side || !filled || filled.lte(0) ||
+          safeRecordSymbol(order) !== safeRecordSymbol(trade) ||
           (trade.text && trade.text !== order.text && (linkedPrefix.test(trade.text) || linkedPrefix.test(order.text) || balancePrefix.test(trade.text) || balancePrefix.test(order.text)))) {
         orderInconsistent.add(order.id);
       }
@@ -569,7 +604,7 @@ export function analyzeCrossExHistory(
         list.push(trade);
         orderFills.set(match.id, list);
         const filled = safeDec(match.filled);
-        if (!filled || filled.lte(0)) {
+        if (!filled || filled.lte(0) || safeRecordSymbol(match) !== safeRecordSymbol(trade)) {
           orderInconsistent.add(match.id);
         }
         continue;
@@ -663,6 +698,13 @@ export function analyzeCrossExHistory(
   const orderFees = new Map<string, FeeSummary>();
 
   for (const order of uniqueOrders) {
+    const sym = safeRecordSymbol(order);
+    const symMeta = {
+      ...(order.symbol ? { symbol: order.symbol } : {}),
+      resolvedSymbol: sym,
+      baseCoin: sym ? baseCoinOf(sym) : null,
+      quoteCoin: sym ? quoteCoinOf(sym) : null,
+    };
     const filled = safeDec(order.filled);
     const fills = orderFills.get(order.id) ?? [];
     if (!filled || filled.lte(0)) {
@@ -674,6 +716,7 @@ export function analyzeCrossExHistory(
           legs.push({
             key: `ord:${order.id}`,
             venue: fills[0].venue,
+            ...symMeta,
             side: fills[0].side,
             reduceOnly: order.reduceOnly,
             orderId: order.id,
@@ -709,6 +752,7 @@ export function analyzeCrossExHistory(
       legs.push({
         key: `ord:${order.id}`,
         venue: order.venue,
+        ...symMeta,
         side: order.side,
         reduceOnly: order.reduceOnly,
         orderId: order.id,
@@ -740,6 +784,7 @@ export function analyzeCrossExHistory(
         legs.push({
           key: `ord:${order.id}`,
           venue: order.venue,
+          ...symMeta,
           side: order.side,
           reduceOnly: order.reduceOnly,
           orderId: order.id,
@@ -768,6 +813,7 @@ export function analyzeCrossExHistory(
         legs.push({
           key: `ord:${order.id}`,
           venue: order.venue,
+          ...symMeta,
           side: order.side,
           reduceOnly: order.reduceOnly,
           orderId: order.id,
@@ -795,6 +841,7 @@ export function analyzeCrossExHistory(
         legs.push({
           key: `ord:${order.id}`,
           venue: order.venue,
+          ...symMeta,
           side: order.side,
           reduceOnly: order.reduceOnly,
           orderId: order.id,
@@ -820,6 +867,7 @@ export function analyzeCrossExHistory(
         legs.push({
           key: `ord:${order.id}`,
           venue: order.venue,
+          ...symMeta,
           side: order.side,
           reduceOnly: order.reduceOnly,
           orderId: order.id,
@@ -848,6 +896,7 @@ export function analyzeCrossExHistory(
       legs.push({
         key: `ord:${order.id}`,
         venue: order.venue,
+        ...symMeta,
         side: order.side,
         reduceOnly: order.reduceOnly,
         orderId: order.id,
@@ -873,6 +922,7 @@ export function analyzeCrossExHistory(
       legs.push({
         key: `ord:${order.id}`,
         venue: order.venue,
+        ...symMeta,
         side: order.side,
         reduceOnly: order.reduceOnly,
         orderId: order.id,
@@ -898,7 +948,9 @@ export function analyzeCrossExHistory(
     uniqueTrades.some(t => linkedPrefix.test(t.text ?? '') || balancePrefix.test(t.text ?? ''));
   for (const [key, fills] of orphanGroups) {
     const first = fills[0];
+    const firstSym = safeRecordSymbol(first);
     const uniform = fills.every(f => f.venue === first.venue && f.side === first.side &&
+      safeRecordSymbol(f) === firstSym &&
       (!(linkedPrefix.test(f.text ?? '') || balancePrefix.test(f.text ?? '')) || f.text === first.text));
     const summed = sumFills(fills);
     if (!summed) continue;
@@ -928,6 +980,10 @@ export function analyzeCrossExHistory(
     legs.push({
       key: `trd:${key}`,
       venue: first.venue,
+      ...(first.symbol ? { symbol: first.symbol } : {}),
+      resolvedSymbol: firstSym,
+      baseCoin: firstSym ? baseCoinOf(firstSym) : null,
+      quoteCoin: firstSym ? quoteCoinOf(firstSym) : null,
       side: first.side,
       orderId: first.orderId,
       text: first.text,
@@ -1018,11 +1074,17 @@ export function analyzeCrossExHistory(
   const pairedFees = combineFeeSummaries(pairs.map(p => p.fee));
   const unmatchedFees = combineFeeSummaries(allUnmatched.map(u => u.fee));
   const allFees = combineFeeSummaries([...pairs.map(p => p.fee), ...allUnmatched.map(u => u.fee)]);
-  const costReason = pairs.length ? feeUnavailableReason(pairedFees) : null;
-  const totalCostUsdt = pairs.length && costReason === null
+  const quoteSet = new Set(pairs.map(p => p.quoteCoin ?? 'USDT'));
+  const hasNonUsdtQuote = pairs.some(p => (p.quoteCoin ?? 'USDT') !== 'USDT');
+  const singleQuote = quoteSet.size === 1;
+  const feeReason = pairs.length ? feeUnavailableReason(pairedFees) : null;
+  const costReason: CostUnavailableReason | null = pairs.length
+    ? (hasNonUsdtQuote ? (feeReason ?? 'non-usdt-quote') : feeReason)
+    : null;
+  const totalCostUsdt = pairs.length && !hasNonUsdtQuote && costReason === null
     ? normalizeZero(totalSpreadLossDec.plus(pairedFees.byCoin.USDT ?? '0'))
     : null;
-  const weightedSpreadBps = pairs.length && totalBuy.gt(0)
+  const weightedSpreadBps = pairs.length && singleQuote && totalBuy.gt(0)
     ? normalizeZero(totalSell.minus(totalBuy).div(totalBuy).mul(10_000).toDecimalPlaces(8))
     : null;
 
@@ -1033,8 +1095,8 @@ export function analyzeCrossExHistory(
     summary: {
       pairedCount: pairs.length,
       pairedQty: normalizeZero(pairedQty),
-      totalSpreadLoss: pairs.length ? normalizeZero(totalSpreadLossDec) : null,
-      totalSpreadPnl: pairs.length ? normalizeZero(totalSpreadLossDec.negated()) : null,
+      totalSpreadLoss: pairs.length && !hasNonUsdtQuote ? normalizeZero(totalSpreadLossDec) : null,
+      totalSpreadPnl: pairs.length && !hasNonUsdtQuote ? normalizeZero(totalSpreadLossDec.negated()) : null,
       weightedSpreadBps,
       pairedFees,
       totalCostUsdt,

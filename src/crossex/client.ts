@@ -447,7 +447,7 @@ const makerBases = new WeakMap<Account, {
 export const makerBase = (account: Account) => makerBases.get(account);
 
 function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
-  open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>): Account {
+  open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>): Account {
   check(isRecord(account) && isRecord(leverage));
   const user = id(account.user_id);
   check(!uid || user === uid, 'CrossEx 账户发生变化，请人工核对');
@@ -466,15 +466,21 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     if (!parseSymbolInfo(sym)) continue;
     try { leverageBySymbol[sym] = amount(val, 'positive'); } catch { /* ignore unreadable unrelated symbol */ }
   }
+  const readLegacyLev = (v: LegacyVenue) => {
+    const sym = symbol(v);
+    if (Object.hasOwn(leverage, sym) && !absent(leverage[sym])) return amount(leverage[sym], 'positive');
+    if (!requiredLevs || requiredLevs.has(sym)) return amount(leverage[sym], 'positive');
+    return '';
+  };
   const effectiveAllowed = trackedSet ?? new Set(legacySymbols);
   const result: Account = {
     at, uid: user, equity: amount(account.margin_balance), initialMargin: initial,
     maintenanceMargin: maintenance, initialMarginRate: imRate, maintenanceMarginRate: mmRate,
     available: amount(account.available_margin),
     leverage: {
-      GATE: amount(leverage[symbol('GATE')], 'positive'),
-      BINANCE: amount(leverage[symbol('BINANCE')], 'positive'),
-      OKX: amount(leverage[symbol('OKX')], 'positive'),
+      GATE: readLegacyLev('GATE'),
+      BINANCE: readLegacyLev('BINANCE'),
+      OKX: readLegacyLev('OKX'),
     },
     leverageBySymbol,
     openBlocked: maintenance !== '0' && cmp(mmRate, '1') <= 0 ? '维持保证金率不高于 100%，禁止开仓'
@@ -513,7 +519,9 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     if (symLev !== undefined) {
       check(absent(row.leverage) || amount(row.leverage) === symLev, '持仓与实时杠杆不一致，请重新核对');
     } else if (!absent(row.leverage)) {
-      leverageBySymbol[sym] = amount(row.leverage, 'positive');
+      const parsedRowLev = amount(row.leverage, 'positive');
+      leverageBySymbol[sym] = parsedRowLev;
+      if (isLegacy && result.leverage[venue] === '') result.leverage[venue] = parsedRowLev;
     }
     const qty = amount(row.position_qty);
     if (qty === '0' && !absent(row.position_value)) check(amount(row.position_value) === '0');
@@ -895,6 +903,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   const { key, secret } = validateCredentials(credentials);
   let uid = expectedUid;
   const isWildcardTracked = () => (trackedSymbols?.() ?? []).includes('*');
+  const resolveRequired = (): Set<string> | undefined => {
+    if (!trackedSymbols) return undefined;
+    return new Set(trackedSymbols().filter(s => s !== '*'));
+  };
   const resolveTracked = () => [...new Set([...legacySymbols, ...(trackedSymbols?.() ?? []).filter(s => s !== '*')])];
   function bound(watch?: ReadWatch, intent?: Intent, orderId?: string | null) {
     if (!watch) return;
@@ -1037,15 +1049,35 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if ('capture' in watch) watch.openOrdersDone();
     }
   }
-  async function readLeverage(symbols: readonly string[]) {
+  async function readLeverage(symbols: readonly string[], required?: ReadonlySet<string>) {
     const uniqueSyms = [...new Set(symbols)];
-    const result = await get('positions/leverage', 'symbols=' + uniqueSyms.join(','));
-    check(isRecord(result));
+    let result: Record<string, unknown>;
+    try {
+      const raw = await get('positions/leverage', 'symbols=' + uniqueSyms.join(','));
+      check(isRecord(raw));
+      result = raw;
+    } catch (error) {
+      if (!required) throw error;
+      const reqList = uniqueSyms.filter(s => required.has(s));
+      if (!reqList.length) return {};
+      if (reqList.length === uniqueSyms.length) throw error;
+      const raw = await get('positions/leverage', 'symbols=' + reqList.join(','));
+      check(isRecord(raw));
+      result = raw;
+    }
     // A missing map entry is not proof that the account uses the contract default.
     await Promise.all(uniqueSyms.filter(k => !Object.hasOwn(result, k)).map(async k => {
-      const single = await get('positions/leverage', 'symbols=' + k);
-      check(isRecord(single) && Object.hasOwn(single, k), `未取得 CrossEx ${k} 实时杠杆，请核对账户设置`);
-      result[k] = single[k];
+      const mandatory = !required || required.has(k);
+      try {
+        const single = await get('positions/leverage', 'symbols=' + k);
+        if (isRecord(single) && Object.hasOwn(single, k)) {
+          result[k] = single[k];
+          return;
+        }
+        if (mandatory) check(false, `未取得 CrossEx ${k} 实时杠杆，请核对账户设置`);
+      } catch (error) {
+        if (mandatory) throw error;
+      }
     }));
     return result;
   }
@@ -1104,14 +1136,15 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       bound(watch);
       const at = Date.now();
       const leverageSyms = resolveTracked();
+      const requiredLevs = resolveRequired();
       const trackedSet = new Set(isWildcardTracked() ? ['*'] : leverageSyms);
       const accountReads = watch && !uid ? candidateAccount(watch) :
         collect([list('open_orders', '', watch), get('accounts')]);
-      const [pair, positions, leverage] = await collect([accountReads, get('positions'), readLeverage(leverageSyms)]);
+      const [pair, positions, leverage] = await collect([accountReads, get('positions'), readLeverage(leverageSyms, requiredLevs)]);
       const [open, balance] = pair as unknown[];
       let account: Account;
       try {
-        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet);
+        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs);
       } catch (error) {
         if (error instanceof TerminalOpenOrdersError && watch) capturedLists.set(error.openOrders, watch);
         throw error;
@@ -1194,8 +1227,16 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if (sent) { await sent; return; }
       const { status, data } = await request('DELETE', 'orders/' + id(orderId), '', undefined, LIVE_LEG_TIMEOUT);
       observe(watch, data, 'exact');
-      if (status !== 200 || !isRecord(data) || data.order_id !== orderId || data.text !== intent.text
-        || (data.user_id != null && data.user_id !== uid) || paramConflict(data, intent, false)) throw new OrderEvidence();
+      if (status === 429 || status >= 500) {
+        if (orderSignal(data)) throw new OrderEvidence();
+        throw new Error('CrossEx 写入结果未知，请按原请求核对');
+      }
+      if (status !== 200) throw new OrderEvidence();
+      if (!isRecord(data) || data.order_id !== orderId || data.text !== intent.text
+        || (data.user_id != null && data.user_id !== uid) || paramConflict(data, intent, false)) {
+        watch?.record([{ conflict: true, identityConflict: true }]);
+        throw new OrderEvidence();
+      }
     },
     async subscribe(owner, notify, lost) {
       check(id(uid) === owner, 'CrossEx 私有推送账户不符');
@@ -1224,7 +1265,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     },
     async proveMissing(intent, sentAt, watch) {
       validIntent(intent);
-      check(!isMarketOrder(intent) && (intent.tif ?? 'FOK') === 'FOK', 'CrossEx 仅限双 FOK 执行查无归档');
+      const allowMissing = (intent.tif ?? 'FOK') === 'FOK' || (intent.tif === 'IOC' && isRebalanceOrderText(intent.text));
+      check(!isMarketOrder(intent) && allowMissing, 'CrossEx 仅限双 FOK 执行查无归档');
       bound(watch, intent);
       const user = id(uid);
       const clock = proofClock(sentAt);

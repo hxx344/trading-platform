@@ -1,14 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import { isFatalOrderRejection, OrderEvidence, OrderRejected } from './client.ts';
-import { D, isFlat, matched, requireCurrent, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
+import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair } from './pair.ts';
 import { planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
-import { resolvePendingRebalance } from './rebalance.ts';
+import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import type { MakerLink } from './maker-state.ts';
 import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesMarketHedge } from './types.ts';
@@ -36,6 +36,8 @@ export interface Runtime {
   cancelMaker: (intent: Intent, orderId: string) => Promise<void>;
   stopping: () => boolean;
   stopMaker?: () => void;
+  /** 急停/停机抢占计数（供通用执行路径即时感知 preemptInFlight / beginStop）。 */
+  killFence?: () => number;
   /** 可选平台级 L205 发单前仲裁检查钩子（仅开仓批次触发，返回可选配额释放回调）。 */
   checkL205BeforeOpen?: (plan: Job['plan'], notionalUsd: number | null, reserve?: boolean) => (() => void) | void;
 }
@@ -48,8 +50,16 @@ export function transition(state: Ledger, status: Job['status'], message: string
   job.nextAt = status === 'running' ? now + job.plan.intervalSec * 1000 : null;
 }
 export function markRestart(book: Book, now: number) {
-  if (book.state.inBatch || book.state.job?.status === 'running') {
+  const { job, inBatch, rebalance } = book.state;
+  const jobInFlight = Boolean(job && (
+    job.status === 'running' || job.pending || job.ioc || job.pendingHedge || (inBatch && !rebalance?.pending)
+  ));
+  if (jobInFlight) {
     book.update(s => transition(s, s.inBatch ? 'review' : 'paused', '服务已重启，核对后手动继续', now));
+  } else if (rebalance?.pending) {
+    book.update(s => {
+      s.notice = '服务已重启，存在待核调仓委托，请核对后继续';
+    });
   }
 }
 
@@ -248,7 +258,7 @@ export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => 
     const msg = await resolvePendingRebalance(runtime);
     return (s: Ledger) => {
       s.notice = msg;
-      if (!s.job) s.inBatch = false;
+      if (!s.job?.pending && !s.job?.ioc && !s.job?.pendingHedge) s.inBatch = false;
     };
   }
   const client = runtime.client();
@@ -295,23 +305,35 @@ const SETTLEMENT_DELAY = 120_000;
 export function absentAfter(state: Ledger) {
   const at = state.pendingAt;
   const pending = state.job?.pending;
-  return state.job?.status === 'review' && !state.job.ioc && state.inBatch && pending && isJobFok(state.job.plan.mode, pending) &&
+  if (state.job?.status === 'review' && !state.job.ioc && state.inBatch && pending && isJobFok(state.job.plan.mode, pending) &&
     !state.pendingId && state.pendingFill === '0' && state.orderEvidence === false &&
-    at !== null && Number.isSafeInteger(at) ? at + SETTLEMENT_DELAY : null;
+    at !== null && Number.isSafeInteger(at)) {
+    return at + SETTLEMENT_DELAY;
+  }
+  if (!state.job?.pending && !state.job?.ioc) {
+    return rebalanceAbsentAfter(state);
+  }
+  return null;
 }
 
 export function conflictHandoffAfter(state: Ledger): number | null {
   const job = state.job;
-  if (!job || job.status !== 'review') return null;
-  const hasPending = Boolean(job.pending), hasIoc = Boolean(job.ioc);
-  if (!hasPending && !hasIoc) return null;
-  if (hasPending && !state.pendingConflict) return null;
-  if (hasIoc && !state.iocEvidence?.pendingConflict) return null;
-  const base = Math.max(
-    Number.isSafeInteger(job.updatedAt) ? job.updatedAt : 0,
-    state.pendingAt !== null && Number.isSafeInteger(state.pendingAt) ? state.pendingAt : 0,
-  );
-  return base > 0 ? base + SETTLEMENT_DELAY : null;
+  if (job && job.status === 'review') {
+    const hasPending = Boolean(job.pending), hasIoc = Boolean(job.ioc);
+    if (hasPending || hasIoc) {
+      if (hasPending && !state.pendingConflict) return null;
+      if (hasIoc && !state.iocEvidence?.pendingConflict) return null;
+      const base = Math.max(
+        Number.isSafeInteger(job.updatedAt) ? job.updatedAt : 0,
+        state.pendingAt !== null && Number.isSafeInteger(state.pendingAt) ? state.pendingAt : 0,
+      );
+      return base > 0 ? base + SETTLEMENT_DELAY : null;
+    }
+  }
+  if (!job?.pending && !job?.ioc) {
+    return rebalanceConflictHandoffAfter(state);
+  }
+  return null;
 }
 
 const SIGNED_DECIMAL = /^-?\d{1,30}(?:\.\d{1,36})?$/;
@@ -531,8 +553,9 @@ export async function verifyMissing({ book, now, client, pause }: Runtime, text:
     const account = await api.account(watch);
     if (account.uid === binding.uid) rememberEvidence(watch, account.openOrders);
     requireCurrent(account, now());
-    if (account.uid !== binding.uid || !isFlat(account.positions) || account.at < after) {
-      throw conflict('须同一专用账户三份合约全部空仓');
+    if (account.uid !== binding.uid || !isFlat(account.positions, account.positionsBySymbol) || account.at < after) {
+      const hasNonLegacy = Object.keys(account.positionsBySymbol ?? {}).some(sym => !LEGACY_KORU_SYMBOLS.has(sym));
+      throw conflict(hasNonLegacy && account.uid === binding.uid && account.at >= after ? '尚未核实全部合约已空仓' : '须同一专用账户三份合约全部空仓');
     }
     return account.at;
   };
@@ -556,7 +579,7 @@ export async function verifyMissing({ book, now, client, pause }: Runtime, text:
       s.pendingAt = null;
       Object.assign(s, emptyEvidence());
       s.inBatch = false;
-      transition(s, 'stopped', message + (!isFlat(s.owned) ? '。本地仍有已知成交，请单独确认外部全平。' : ''), now());
+      transition(s, 'stopped', message + (!isFlat(s.owned, s.ownedBySymbol) ? '。本地仍有已知成交，请单独确认外部全平。' : ''), now());
     },
   };
 }
@@ -568,7 +591,7 @@ export async function verifyLeverage({ book, now, client, pause }: Runtime, inpu
     throw conflict('杠杆原号或账户不符，或尚未过 120 秒核实等待期');
   }
   const revision = book.revision;
-  if (input.revision !== revision && !(input.revision === undefined && isFlat(owned))) {
+  if (input.revision !== revision && !(input.revision === undefined && isFlat(owned, book.state.ownedBySymbol))) {
     throw conflict('账户、任务或持仓已变化，请重新确认杠杆');
   }
   const { venue, requestedAt, requestId } = leverage;
@@ -589,7 +612,7 @@ export async function verifyLeverage({ book, now, client, pause }: Runtime, inpu
   await pause(3000);
   const second = await verify();
   if (second - first < 3000) throw conflict('两次杠杆回读间隔不足');
-  return '杠杆请求 ' + requestId + ' 已人工核实，' + venue + ' 当前 ' + observed + ' 倍，未重发。两次回读 ' + first + ' / ' + second;
+  return '杠杆请求 ' + requestId + ' 已人工核实，' + (leverage.symbol ?? venue) + ' 当前 ' + observed + ' 倍，未重发。两次回读 ' + first + ' / ' + second;
 }
 
 // Delayed position snapshots can be empty immediately after a fill. A regular reconciliation
@@ -964,11 +987,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
   }
   const { plan } = job, closing = plan.action === 'close';
   const sameJob = () => book.state.job?.id === job.id && book.state.job.status === 'running';
-  const requireWindow = () => {
-    if (!Number.isSafeInteger(job.validUntil) || now() >= job.validUntil || now() < job.validUntil - 86_400_000) {
-      throw conflict('本次确认已满 24 小时或时钟异常，已暂停。继续执行须重新确认');
-    }
-  };
+  const requireWindow = () => requireJobWindow(job, now());
   let releaseL205Quota: (() => void) | undefined;
   try {
     requireWindow();

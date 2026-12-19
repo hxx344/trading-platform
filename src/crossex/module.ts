@@ -96,8 +96,8 @@ export function crossExModule(service?: CrossExService, books = createBookStream
             throw new ContractError(400, 'invalid_param', 'view 仅支持 trades、pairs 或 unmatched');
           }
           const rawVenue = params.get('venue') ?? 'ALL';
-          if (rawVenue !== 'ALL' && rawVenue !== 'GATE' && rawVenue !== 'BINANCE' && rawVenue !== 'OKX') {
-            throw new ContractError(400, 'invalid_param', 'venue 仅支持 ALL、GATE、BINANCE 或 OKX');
+          if (rawVenue !== 'ALL' && !isVenue(rawVenue)) {
+            throw new ContractError(400, 'invalid_param', 'venue 参数无效');
           }
           const rawPage = params.get('page') ?? '1';
           if (!/^[1-9]\d{0,4}$/.test(rawPage) || Number(rawPage) > 10_000) {

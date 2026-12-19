@@ -122,17 +122,19 @@ test('nyse-calendar 精确处理夏令时、2026-12-24 半日市 13:00 ET 与圣
   assert.equal(holiday.nextCloseUtcMs, Date.parse('2026-12-28T21:00:00Z'));
 });
 
-test('catalog 过滤 9 所合约、保留逐仓标识并全仓优先排序，支持缓存与过期回退', async () => {
+test('catalog 仅保留已接入公开盘口的 5 所合约、保留逐仓标识并全仓优先排序，支持缓存与过期回退', async () => {
   const sample = [
     { symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', exchange_type: 'HYPERLIQUID', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'false', support_rpi: 'false', lot_size: '0.001', tick_size: '0.01', min_size: '0.001', min_notional: '10', max_limit_size: '1000', max_market_size: '500', default_leverage: '20' },
     { symbol: 'GATE_FUTURE_EWY_USDT', exchange_type: 'GATE', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'true', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '5', max_limit_size: '50000', max_market_size: '10000', default_leverage: '25' },
+    { symbol: 'BYBIT_FUTURE_EWY_USDC', exchange_type: 'BYBIT', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'false', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '5', max_limit_size: '5000', max_market_size: '2000', default_leverage: '20' },
     { symbol: 'DERIBIT_FUTURE_EWY_USDC', exchange_type: 'DERIBIT', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'false', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '10', max_limit_size: '5000', max_market_size: '2000', default_leverage: '20' },
+    { symbol: 'LIGHTER_FUTURE_EWY_USDT', exchange_type: 'LIGHTER', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'false', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '5', max_limit_size: '5000', max_market_size: '2000', default_leverage: '20' },
     { symbol: 'BITGET_FUTURE_EWY_USDT', exchange_type: 'BITGET', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'false', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '5', max_limit_size: '5000', max_market_size: '2000', default_leverage: '20' },
     { symbol: 'GATE_FUTURE_OLD_USDT', exchange_type: 'GATE', business_type: 'FUTURE', state: 'live', delist_time: '12345', support_cross: 'true', support_rpi: 'false', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '5', max_limit_size: '5000', max_market_size: '2000', default_leverage: '20' },
   ];
   const filtered = filterCatalogRows(sample);
   assert.deepEqual(filtered.map(i => i.symbol), [
-    'DERIBIT_FUTURE_EWY_USDC',
+    'BYBIT_FUTURE_EWY_USDC',
     'GATE_FUTURE_EWY_USDT',
     'HYPERLIQUID_FUTURE_EWY_USDC',
   ]);
@@ -159,22 +161,29 @@ test('catalog 过滤 9 所合约、保留逐仓标识并全仓优先排序，支
   assert.equal(staleRes.items.length, 3);
 });
 
-test('预设组合均不含逐仓 HL EWY，且 1:3 名义定价对缺失 USDC 汇率开仓 fail-closed', () => {
+test('预设组合均不含逐仓 HL 或未接行情交易所，且 1:3 名义定价对缺失 USDC 汇率开仓 fail-closed', () => {
   assert.equal(PAIR_PRESETS.some(p => p.legA.venue === 'HYPERLIQUID' || p.legB.venue === 'HYPERLIQUID'), false);
-  const deribitPreset = PAIR_PRESETS.find(p => p.id === 'bn-koru-deribit-ewy-3x')!;
-  assert.ok(deribitPreset);
-  assert.equal(isLegacyKoruPair(deribitPreset), false);
+  assert.equal(PAIR_PRESETS.some(p => p.legA.venue === 'DERIBIT' || p.legB.venue === 'DERIBIT'), false);
+  const usdcPair: PairConfig = {
+    id: 'bn-koru-bybit-ewy-3x',
+    label: 'BN KORU 空 + Bybit EWY 多（1:3）',
+    legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SHORT' },
+    legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_EWY_USDC', side: 'LONG' },
+    ratioMode: 'notional',
+    ratio: '3',
+  };
+  assert.equal(isLegacyKoruPair(usdcPair), false);
 
   const now = 1_797_690_000_000;
   const market: Market = {
     gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', now),
-    short: quoteOf('DERIBIT', 'DERIBIT_FUTURE_EWY_USDC', '50', now),
+    short: quoteOf('BYBIT', 'BYBIT_FUTURE_EWY_USDC', '50', now),
   };
   const plan: Plan = {
     mode: 'fok',
     action: 'open',
     short: 'BINANCE',
-    pair: deribitPreset,
+    pair: usdcPair,
     qty: '10',
     slice: '10',
     intervalSec: 60,
@@ -418,7 +427,7 @@ test('rebalance 计算安全封顶、trim_anchor、cx-reb- 未知结果锁与半
         guard();
         placeCount++;
         assert.match(intent.text, /^cx-reb-/);
-        lookupOrder = { ...intent, id: 'reb-1', at: now, terminal: false, filled: '0', average: null, status: 'OPEN' };
+        lookupOrder = { ...intent, id: '90001', at: now, terminal: false, filled: '0', average: null, status: 'OPEN' };
         throw new Error('timeout');
       },
       async lookup() { return lookupOrder; },
@@ -959,10 +968,9 @@ test('通用双腿盘口与杠杆回归：pricing.nextB、Gate 对冲腿订阅 R
   assert.equal(setLevCalled, 1);
   assert.match(levReceipt.message, /15 倍/);
   assert.ok(seenTracked.length >= 2 && seenTracked.every(list => list.includes('GATE_FUTURE_EWY_USDT')));
-  // rebalancePreview 在未持久化 activePair 时也跟踪目标 pair
+  // rebalancePreview 在未持久化 activePair 时也跟踪目标 pair，且空仓时不签发无效预览（P0-6）
   seenTracked.length = 0;
-  const rebPrev = await svc.rebalancePreview({ pair }, 'tester');
-  assert.equal(rebPrev.metrics.pair.legB.symbol, 'GATE_FUTURE_EWY_USDT');
+  await assert.rejects(() => svc.rebalancePreview({ pair }, 'tester'), /空仓/);
   assert.ok(seenTracked.some(list => list.includes('GATE_FUTURE_EWY_USDT')));
   assert.equal(placeCalled, 0);
 });
@@ -1324,7 +1332,14 @@ test('双向选 Maker（makerLeg=B）：parsePlan、逆向折算、RPI 门禁、
 test('R3 修复回归：P1 对账防残腿放行、对冲结算原子推进 done/batches、cx- 后台有界撤单恢复、L205 全额预检与 USDC 反向挂单', async t => {
   const ewyPair: PairConfig = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x')!;
   const legacyBnPair: PairConfig = PAIR_PRESETS.find(p => p.id === 'gate-bn-koru-1x')!;
-  const deribitPair: PairConfig = PAIR_PRESETS.find(p => p.id === 'bn-koru-deribit-ewy-3x')!;
+  const bybitUsdcPair: PairConfig = {
+    id: 'bn-koru-bybit-ewy-3x',
+    label: 'BN KORU 空 + Bybit EWY 多（1:3）',
+    legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SHORT' },
+    legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_EWY_USDC', side: 'LONG' },
+    ratioMode: 'notional',
+    ratio: '3',
+  };
   const now = Date.parse('2026-12-20T02:00:00Z');
 
   // 1. P1-1: qty 模式下部分对冲（1:1 失衡）reconcileGenericPending 保持 review，不误改 paused
@@ -1649,16 +1664,16 @@ test('R3 修复回归：P1 对账防残腿放行、对冲结算原子推进 done
   const book6 = openLedger(dir6, () => {});
   t.after(() => { book6.close(); rmSync(dir6, { recursive: true, force: true }); });
   const usdcPlan: Plan = {
-    mode: 'maker', makerLeg: 'B', action: 'open', short: 'BINANCE', pair: deribitPair,
+    mode: 'maker', makerLeg: 'B', action: 'open', short: 'BINANCE', pair: bybitUsdcPair,
     qty: '10', slice: '10', intervalSec: 60, spreadBps: '0', slippageBps: '20',
     capital: '100000', gateLeverage: '20', shortLeverage: '20', legALeverage: '20', legBLeverage: '20', feeBps: '5', dividend: '0',
   };
   const usdcOrders = new Map<string, Order>();
-  const usdcPos: Record<string, string> = { BINANCE_FUTURE_KORU_USDT: '0', DERIBIT_FUTURE_EWY_USDC: '0' };
+  const usdcPos: Record<string, string> = { BINANCE_FUTURE_KORU_USDT: '0', BYBIT_FUTURE_EWY_USDC: '0' };
   const usdcPlaced: Intent[] = [];
   book6.update(s => {
     s.binding = { uid: '1001', fingerprint: 'fp' };
-    s.activePair = deribitPair;
+    s.activePair = bybitUsdcPair;
     s.job = {
       id: 'job-usdc', plan: usdcPlan, status: 'running', message: '', done: '0', batches: 0,
       nextAt: clock, createdAt: clock, validUntil: clock + 86_400_000, updatedAt: clock, pending: null, lastOrders: [],
@@ -1667,21 +1682,21 @@ test('R3 修复回归：P1 对账防残腿放行、对冲结算原子推进 done
   await executePairBatch({
     book: book6,
     market: {
-      async read() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', clock, ruleOf({ supportRpi: false })), short: quoteOf('DERIBIT', 'DERIBIT_FUTURE_EWY_USDC', '50', clock, ruleOf({ supportRpi: false })) }; },
-      async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', clock, ruleOf({ supportRpi: false })), short: quoteOf('DERIBIT', 'DERIBIT_FUTURE_EWY_USDC', '50', clock, ruleOf({ supportRpi: false })) }; },
+      async read() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', clock, ruleOf({ supportRpi: false })), short: quoteOf('BYBIT', 'BYBIT_FUTURE_EWY_USDC', '50', clock, ruleOf({ supportRpi: false })) }; },
+      async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', clock, ruleOf({ supportRpi: false })), short: quoteOf('BYBIT', 'BYBIT_FUTURE_EWY_USDC', '50', clock, ruleOf({ supportRpi: false })) }; },
     },
     client: (): CrossExClient => ({
       async account() {
         return accountOf(clock, {
           positions: { GATE: '0', BINANCE: usdcPos.BINANCE_FUTURE_KORU_USDT ?? '0', OKX: '0' },
           positionsBySymbol: { ...usdcPos },
-          leverageBySymbol: { BINANCE_FUTURE_KORU_USDT: '20', DERIBIT_FUTURE_EWY_USDC: '20' },
+          leverageBySymbol: { BINANCE_FUTURE_KORU_USDT: '20', BYBIT_FUTURE_EWY_USDC: '20' },
         });
       },
       async history() { return { orders: [], trades: [] }; },
       async place(intent) {
         usdcPlaced.push(intent);
-        const ord: Order = { ...intent, id: `u-${usdcPlaced.length}`, at: clock, terminal: true, filled: intent.qty, average: intent.price, status: 'FILLED' };
+        const ord: Order = { ...intent, id: `9100${usdcPlaced.length}`, at: clock, terminal: true, filled: intent.qty, average: intent.price, status: 'FILLED' };
         usdcOrders.set(intent.text, ord);
         const d = intent.side === 'BUY' ? new D(intent.qty) : new D(intent.qty).neg();
         usdcPos[intent.symbol!] = new D(usdcPos[intent.symbol!] ?? '0').plus(d).toFixed();
@@ -1698,7 +1713,7 @@ test('R3 修复回归：P1 对账防残腿放行、对冲结算原子推进 done
     cancelMaker: async () => {},
   });
   assert.equal(usdcPlaced.length, 2);
-  assert.equal(usdcPlaced[0].symbol, 'DERIBIT_FUTURE_EWY_USDC');
+  assert.equal(usdcPlaced[0].symbol, 'BYBIT_FUTURE_EWY_USDC');
   assert.equal(usdcPlaced[1].symbol, 'BINANCE_FUTURE_KORU_USDT');
   // legB = floor(10 * 100 * 3 / (50 * 1.0002), 0.1) = 59.9; legA = floor(59.9 * 49.99 * 1.0002 / 3 / 100, 0.1) = 9.9
   assert.equal(usdcPlaced[0].qty, '59.9');

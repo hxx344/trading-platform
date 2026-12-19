@@ -7,9 +7,14 @@ import type { HistorySummary, LegExecution, PairedExecution } from './history.ts
 export const ALL_VENUES = [
   'GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID', 'DERIBIT', 'LIGHTER', 'ASTER', 'KRAKEN',
 ] as const;
+export const MARKET_SUPPORTED_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID'] as const;
 export const LEGACY_VENUES = ['GATE', 'BINANCE', 'OKX'] as const;
 export type Venue = typeof ALL_VENUES[number];
+export type MarketSupportedVenue = typeof MARKET_SUPPORTED_VENUES[number];
 export type LegacyVenue = typeof LEGACY_VENUES[number];
+const MARKET_SUPPORTED_SET: ReadonlySet<string> = new Set(MARKET_SUPPORTED_VENUES);
+export const isMarketSupportedVenue = (raw: unknown): raw is MarketSupportedVenue =>
+  typeof raw === 'string' && MARKET_SUPPORTED_SET.has(raw);
 export type ShortVenue = 'BINANCE' | 'OKX';
 export type LegSide = 'LONG' | 'SHORT';
 export type MakerLeg = 'A' | 'B';
@@ -70,6 +75,8 @@ export interface RebalancePending {
   orderId: string | null;
   filled: string;
   updatedAt: number;
+  orderUpdateAt?: number;
+  evidenceSeen?: boolean;
   positive: boolean;
   conflict: boolean;
   reads: number;

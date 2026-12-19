@@ -6,18 +6,18 @@ import type Decimal from '../vendor/decimal.mjs';
 import { isFatalOrderRejection, OrderEvidence, OrderRejected } from './client.ts';
 import { rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
-import { D, matchedPairPositions, requireCurrent, requireOwned, requirePlan } from './guards.ts';
+import { D, matchedPairPositions, requireCurrent, requireJobWindow, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
-import type { Market, Quote, Rule, Tier } from './market.ts';
 import {
   accountLevFor,
   accountMaxLevFor,
+  accountPosFor,
   accountRisksFor,
-  baseCoinOf,
   closeOrderSide,
   formatLegShort,
   fxRateForCoin,
   intentSymbol,
+  isLegacyKoruPair,
   openOrderSide,
   ownedQtyFor,
   ownedSymbolMap,
@@ -28,16 +28,64 @@ import {
   setOwnedSymbol,
   signedFactor,
 } from './pair.ts';
-import type { Margin, Pricing } from './pricing.ts';
-import { computeLegATargetQty, computeLegBTargetQty, computePairPricing, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from './pair-pricing.ts';
+import {
+  computeLegATargetQty,
+  computeLegBTargetQty,
+  computePairPricing,
+  estimatePairBatchUsd,
+  pickTierForNotional,
+  qtyForPairAmount,
+  requiredMarginForGenericLeg,
+} from './pair-pricing.ts';
 export { computeLegATargetQty, computeLegBTargetQty, computePairPricing, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount };
-import { isMakerMode, isMakerTif, MAKER_MODES, MAKER_TTL_MS, type Account, type CrossExClient, type Intent, type Order, type PairConfig, type Plan } from './types.ts';
+import { readAccountAfterSettled, type SettledOrder } from './rpi.ts';
+import { isMakerMode, isMakerTif, MAKER_MODES, MAKER_TTL_MS, type Account, type CrossExClient, type Intent, type Order, type PairConfig } from './types.ts';
 
 const down = (v: Decimal, step: string) => v.div(step).floor().times(step);
 const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
 const isGenericHedgeText = (text: string) => /^cx-[ih]-/.test(text);
 const isGenericFirstText = (text: string) => /^cx-[mrf]-/.test(text);
 const MAX_CANCEL_ATTEMPTS = 3;
+
+function sameSymbolPositions(
+  account: Account,
+  expectedMap: Readonly<Record<string, string>>,
+): boolean {
+  const allSyms = new Set([...Object.keys(expectedMap), ...Object.keys(account.positionsBySymbol ?? {})]);
+  for (const sym of allSyms) {
+    if (!new D(accountPosFor(account, sym)).eq(expectedMap[sym] ?? '0')) return false;
+  }
+  return true;
+}
+
+/** 复用 L234 刚结清挂单滞留重读 + L054 持仓滞后有界等待（异动外部仓位 0 重试立即中止）。 */
+export async function readAccountAfterGenericSettled(
+  runtime: Runtime,
+  api: CrossExClient,
+  settled: readonly SettledOrder[],
+  beforeOwnedMap: Readonly<Record<string, string>>,
+  delays: readonly number[] = [250, 500, 750],
+  deadlineMs = 3000,
+): Promise<Account> {
+  const { book, now, pause } = runtime;
+  const deadline = now() + deadlineMs;
+  let account = await readAccountAfterSettled(runtime, api, settled);
+  const expectedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
+  for (const delay of delays) {
+    const current = now();
+    const binding = book.state.binding;
+    if (!binding || account.uid !== binding.uid || account.openOrders.length > 0
+      || current - account.at < 0 || current - account.at >= 6000
+      || !sameSymbolPositions(account, beforeOwnedMap)
+      || sameSymbolPositions(account, expectedMap)) {
+      break;
+    }
+    if (current + delay > deadline || runtime.stopping()) break;
+    await pause(delay);
+    account = await readAccountAfterSettled(runtime, api, settled);
+  }
+  return account;
+}
 
 function isPairCleanlyMatched(s: Ledger, pair: PairConfig, settledOrder?: Order): boolean {
   const ownedMap = ownedSymbolMap(s.owned, s.ownedBySymbol);
@@ -82,21 +130,49 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number) {
 async function resolvePendingOrder(
   runtime: Runtime,
   client: CrossExClient,
-  opts?: { waitMs?: number; cancelNow?: boolean },
+  opts?: {
+    waitMs?: number;
+    cancelNow?: boolean;
+    shouldStop?: () => boolean;
+    sleep?: (ms: number) => Promise<void>;
+  },
 ): Promise<Order> {
   const { book, now } = runtime;
   const watch = watchEvidence(book)!;
   const waitMs = opts?.waitMs ?? 0;
+  const sleep = opts?.sleep ?? runtime.pause;
+  const tryCancel = async (orderId: string) => {
+    if (!orderId || !runtime.cancelMaker || book.evidence.pendingId !== orderId || book.evidence.pendingIdentityConflict) {
+      return 'skip' as const;
+    }
+    try {
+      await runtime.cancelMaker(watch.intent, orderId);
+      return 'sent' as const;
+    } catch (error) {
+      if (error instanceof OrderEvidence || error instanceof ContractError || book.evidence.pendingIdentityConflict) {
+        return 'fatal' as const;
+      }
+      return 'transient' as const;
+    }
+  };
   if (waitMs > 0) {
     const deadline = now() + waitMs;
     let cancelAttempts = 0;
     let cancelNextAt = 0;
     let lastCancelAt = 0;
     while (true) {
-      const order = await client.lookup(watch.intent, watch.orderId, watch).catch(error => {
-        if (error instanceof OrderEvidence && !error.unrelated) watch.record([{}]);
-        throw error;
-      });
+      let order: Order | null = null;
+      let lookupFailed = false;
+      try {
+        order = await client.lookup(watch.intent, watch.orderId, watch);
+      } catch (error) {
+        if (error instanceof OrderEvidence) {
+          if (!error.unrelated) watch.record([{}]);
+          throw error;
+        }
+        if (error instanceof ContractError) throw error;
+        lookupFailed = true;
+      }
       if (order) {
         rememberEvidence(watch, [order]);
         if (order.terminal) {
@@ -107,34 +183,53 @@ async function resolvePendingOrder(
           return order;
         }
         validateReport(book, order);
-        const shouldStop = Boolean(opts?.cancelNow) || runtime.stopping() || Boolean(book.state.job?.stopRequested) || now() >= deadline;
-        if (shouldStop && cancelAttempts < MAX_CANCEL_ATTEMPTS && now() >= cancelNextAt &&
-            order.id && runtime.cancelMaker &&
-            book.evidence.pendingId === order.id && !book.evidence.pendingIdentityConflict) {
-          cancelAttempts++;
-          lastCancelAt = now();
-          cancelNextAt = lastCancelAt + 1000;
-          try {
-            await runtime.cancelMaker(watch.intent, order.id);
-          } catch (error) {
-            if (error instanceof OrderEvidence || error instanceof ContractError || book.evidence.pendingIdentityConflict) {
-              cancelAttempts = MAX_CANCEL_ATTEMPTS;
-            }
-            // 撤单失败或超时不代表未成交，继续按原号有界重试撤单与回查
-          }
+      }
+      const stopNow = Boolean(opts?.cancelNow)
+        || runtime.stopping()
+        || Boolean(opts?.shouldStop?.())
+        || Boolean(book.state.job?.stopRequested)
+        || book.state.job?.status !== 'running'
+        || now() >= deadline;
+      const knownId = order?.id ?? book.evidence.pendingId;
+      if (stopNow && knownId && cancelAttempts < MAX_CANCEL_ATTEMPTS && now() >= cancelNextAt &&
+          book.evidence.pendingId === knownId && !book.evidence.pendingIdentityConflict) {
+        cancelAttempts++;
+        lastCancelAt = now();
+        cancelNextAt = lastCancelAt + 1000;
+        const cancelRes = await tryCancel(knownId);
+        if (cancelRes === 'fatal') {
+          cancelAttempts = MAX_CANCEL_ATTEMPTS;
         }
       }
-      if ((lastCancelAt > 0 && now() >= lastCancelAt + 3000) || now() >= deadline + 3000) break;
-      await runtime.pause(lastCancelAt > 0 ? 250 : 500);
+      const timedOut = (lastCancelAt > 0 && now() >= lastCancelAt + 3000) || now() >= deadline + 3000;
+      if (timedOut) {
+        // 超时前若已知挂单号且尚未尝试撤单，必补一次撤单避免留裸挂单
+        const finalId = book.evidence.pendingId;
+        if (finalId && cancelAttempts === 0 && !book.evidence.pendingIdentityConflict) {
+          cancelAttempts++;
+          await tryCancel(finalId);
+        }
+        break;
+      }
+      await sleep(lookupFailed ? 500 : (lastCancelAt > 0 ? 250 : 500));
     }
     throw conflict('委托结果未确认，请按原编号核对，未重发');
   }
+  let lastError: unknown;
   for (let i = 0; i < 3; i++) {
-    if (i) await runtime.pause(i * 250);
-    const order = await client.lookup(watch.intent, watch.orderId, watch).catch(error => {
-      if (error instanceof OrderEvidence && !error.unrelated) watch.record([{}]);
-      throw error;
-    });
+    if (i) await sleep(i * 250);
+    let order: Order | null = null;
+    try {
+      order = await client.lookup(watch.intent, watch.orderId, watch);
+    } catch (error) {
+      if (error instanceof OrderEvidence) {
+        if (!error.unrelated) watch.record([{}]);
+        throw error;
+      }
+      if (error instanceof ContractError) throw error;
+      lastError = error;
+      continue;
+    }
     if (!order) continue;
     rememberEvidence(watch, [order]);
     if (order.terminal) {
@@ -146,6 +241,7 @@ async function resolvePendingOrder(
     }
     validateReport(book, order);
   }
+  if (lastError instanceof Error) throw conflict('委托结果未确认，请按原编号核对，未重发');
   throw conflict('委托结果未确认，请按原编号核对，未重发');
 }
 
@@ -153,9 +249,18 @@ async function submitAndWait(
   runtime: Runtime,
   intent: Intent,
   guard: () => void,
-  opts?: { waitMs?: number },
+  opts?: { waitMs?: number; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void> },
 ): Promise<Order> {
   const { book, now, client } = runtime;
+  // P2-28: 先校验连接与构造客户端再落盘 pending，避免凭据/锁失效造成确定未发单被误留 pending。
+  const readApi = client();
+  const guarded = () => {
+    const cur = book.state.job;
+    if (!cur || cur.pending?.text !== intent.text) throw conflict('委托状态已变化，拒绝发单');
+    guard();
+  };
+  const placeApi = client(guarded);
+  guard();
   book.update(s => {
     s.inBatch = true;
     s.job!.pending = intent;
@@ -164,32 +269,29 @@ async function submitAndWait(
     s.pendingAt = now();
   });
   const watch = watchEvidence(book)!;
-  const readApi = client();
-  const guarded = () => {
-    const cur = book.state.job;
-    if (!cur || cur.pending?.text !== intent.text) throw conflict('委托状态已变化，拒绝发单');
-    guard();
-  };
   try {
-    const orderId = await client(guarded).place(intent, watch);
+    const orderId = await placeApi.place(intent, watch);
     watch.record([{ orderId }]);
   } catch (error) {
     if (error instanceof OrderRejected) {
-      if (!book.evidence.pendingPositive && !book.evidence.orderEvidence) {
+      await runtime.reads.settle(intent.text, () => {
+        if (book.evidence.orderEvidence || book.evidence.pendingId || book.evidence.pendingPositive) {
+          throw conflict('委托拒绝与已见证据不符，保留原号');
+        }
         book.update(s => {
           s.job!.pending = null;
           Object.assign(s, emptyEvidence());
           s.pendingAt = null;
           s.job!.updatedAt = now();
         });
-      }
+      });
       throw error;
     }
     // 结果未知：绝不重发，按原号有界核对
     if (error instanceof OrderEvidence && !error.unrelated) watch.record([{}]);
-    return await resolvePendingOrder(runtime, readApi, { waitMs: opts?.waitMs });
+    return await resolvePendingOrder(runtime, readApi, opts);
   }
-  return await resolvePendingOrder(runtime, readApi, { waitMs: opts?.waitMs });
+  return await resolvePendingOrder(runtime, readApi, opts);
 }
 
 /** 通用双腿批次执行（支持双 FOK 及普通 Maker/RPI + IOC）。 */
@@ -206,106 +308,254 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     });
     return {};
   }
+  const jobId = job.id;
+  const entryFence = runtime.killFence?.() ?? 0;
+  const preempted = () => (runtime.killFence?.() ?? 0) !== entryFence;
+  let stopSignal = false;
+  let wakeWait: (() => void) | undefined;
+  const wakePending = () => {
+    const fn = wakeWait;
+    wakeWait = undefined;
+    fn?.();
+  };
+  const sleepInterruptible = (ms: number) => {
+    if (ms <= 0 || stopSignal || preempted() || runtime.stopping()) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (wakeWait === done) wakeWait = undefined;
+        resolve();
+      };
+      wakeWait = done;
+      void runtime.pause(ms).then(done, done);
+    });
+  };
+  const prevStopMaker = runtime.stopMaker;
+  const myStopMaker = () => {
+    stopSignal = true;
+    wakePending();
+    prevStopMaker?.();
+  };
+  runtime.stopMaker = myStopMaker;
+
+  const wantStopped = () => runtime.stopping() || preempted() || Boolean(book.state.job?.stopRequested);
+  const notRunning = () => wantStopped() || stopSignal || book.state.job?.id !== jobId || book.state.job?.status !== 'running';
+
+  let releaseQuota: (() => void) | void = undefined;
+  let firstLegFilled = false;
   const pair = resolvePair(job.plan);
   const { legA, legB } = pair;
   const opening = job.plan.action === 'open';
   const closing = !opening;
-  const api = client();
-  const readPairMarket = () => market.readPair ? market.readPair(pair, true) : market.read(job.plan.short, true);
-  const [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
+  const legacyPair = isLegacyKoruPair(pair);
+  const recoveryHint = legacyPair ? '请核对并使用一键平衡' : '请核对持仓并改用调仓对齐或手动平仓';
+
   try {
-    requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
-  } catch (error) {
-    book.update(s => {
-      s.inBatch = false;
-      s.job!.status = 'paused';
-      s.job!.message = error instanceof Error ? error.message : '账户或持仓条件未满足，已暂停';
-      s.job!.nextAt = null;
-      s.job!.updatedAt = now();
-    });
-    return {};
-  }
-
-  const ownedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
-  const pricing = computePairPricing(freshMarket, job.plan, account, ownedMap, now(), job.done);
-  if (pricing.waitForSpread) {
-    book.update(s => {
-      s.job!.message = '当前价差未达目标，等待下一轮复查';
-      s.job!.nextAt = now() + job.plan.intervalSec * 1000;
-      s.job!.updatedAt = now();
-    });
-    return { retryAfterMs: job.plan.intervalSec * 1000 };
-  }
-  if (pricing.errors.length || !pricing.gateLimit || !pricing.shortLimit) {
-    book.update(s => {
-      s.job!.status = 'paused';
-      s.job!.message = pricing.errors[0] ?? '报价或账户条件未满足，已暂停';
-      s.job!.nextAt = null;
-      s.job!.updatedAt = now();
-    });
-    return {};
-  }
-
-  // L205 配额检查与预留（仅开仓，含两腿折 USD 总名义额）
-  let releaseQuota: (() => void) | void = undefined;
-  if (opening && runtime.checkL205BeforeOpen) {
     try {
-      const fxAStr = fxRateForCoin(quoteCoinOf(legA.symbol), account.assetPrices);
-      const fxBStr = fxRateForCoin(quoteCoinOf(legB.symbol), account.assetPrices);
-      const totalEstUsd = estimatePairBatchUsd(pair, pricing.next, freshMarket.gate.mark, freshMarket.short.mark, fxAStr, fxBStr);
-      releaseQuota = runtime.checkL205BeforeOpen(job.plan, totalEstUsd, true);
+      requireJobWindow(job, now());
     } catch (error) {
       book.update(s => {
         s.inBatch = false;
-        s.job!.status = 'paused';
-        s.job!.message = error instanceof Error ? error.message : 'L205 配额或隔离检查未通过，已暂停';
+        s.job!.status = wantStopped() ? 'stopped' : 'paused';
+        s.job!.message = error instanceof Error ? error.message : '本次确认已满 24 小时，已暂停';
         s.job!.nextAt = null;
         s.job!.updatedAt = now();
       });
       return {};
     }
-  }
 
-  const jobId = job.id;
-  const batchId = randomUUID();
-  const makerMode = isMakerMode(job.plan.mode);
-  const makerLeg = resolveMakerLeg(job.plan);
-  const { makerSpec: firstLeg, hedgeSpec: secondLeg } = resolveRoleSpecs(pair, makerLeg);
-  const firstQty = makerLeg === 'A' ? pricing.next : pricing.nextB!;
-  const firstLimit = makerLeg === 'A' ? pricing.gateLimit : pricing.shortLimit;
-  const firstSide = opening ? openOrderSide(firstLeg.side) : closeOrderSide(firstLeg.side);
-  const secondSide = opening ? openOrderSide(secondLeg.side) : closeOrderSide(secondLeg.side);
-  const firstLabel = formatLegShort(firstLeg);
-  const secondLabel = formatLegShort(secondLeg);
-  const intentFirst: Intent = {
-    venue: firstLeg.venue,
-    symbol: firstLeg.symbol,
-    side: firstSide,
-    qty: firstQty,
-    price: firstLimit,
-    reduceOnly: closing,
-    orderType: 'LIMIT',
-    tif: makerMode ? MAKER_MODES[job.plan.mode as 'maker' | 'rpi'].tif : 'FOK',
-    text: makerMode ? `cx-${job.plan.mode === 'rpi' ? 'r' : 'm'}-${batchId}` : `cx-f-${batchId}`,
-  };
+    let api: CrossExClient;
+    let freshMarket: Awaited<ReturnType<NonNullable<typeof market.readPair>>>;
+    let account: Account;
+    const readPairMarket = () => market.readPair ? market.readPair(pair, true) : market.read(job.plan.short, true);
+    try {
+      api = client();
+      [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
+    } catch (error) {
+      if (book.state.job?.id === jobId) {
+        book.update(s => {
+          s.inBatch = false;
+          s.job!.status = wantStopped() ? 'stopped' : 'paused';
+          s.job!.message = error instanceof ContractError ? error.message : '账户或盘口读取失败，已暂停';
+          s.job!.nextAt = null;
+          s.job!.updatedAt = now();
+        });
+      }
+      return {};
+    }
 
-  try {
+    if (book.state.job?.id !== jobId) return {};
+    if (wantStopped()) {
+      book.update(s => {
+        s.inBatch = false;
+        s.job!.status = 'stopped';
+        s.job!.message = '任务已停止或被急停抢占，未发单';
+        s.job!.nextAt = null;
+        s.job!.updatedAt = now();
+      });
+      return {};
+    }
+    if (book.state.job.status !== 'running' || stopSignal) {
+      book.update(s => {
+        s.inBatch = false;
+        if (s.job!.status === 'running') s.job!.status = 'paused';
+        s.job!.nextAt = null;
+        s.job!.updatedAt = now();
+      });
+      return {};
+    }
+
+    try {
+      requireJobWindow(book.state.job, now());
+      requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
+    } catch (error) {
+      book.update(s => {
+        s.inBatch = false;
+        s.job!.status = wantStopped() ? 'stopped' : 'paused';
+        s.job!.message = error instanceof Error ? error.message : '账户或持仓条件未满足，已暂停';
+        s.job!.nextAt = null;
+        s.job!.updatedAt = now();
+      });
+      return {};
+    }
+
+    const ownedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
+    const pricing = computePairPricing(freshMarket, job.plan, account, ownedMap, now(), job.done);
+    try {
+      requireJobWindow(book.state.job!, now());
+    } catch (error) {
+      book.update(s => {
+        s.inBatch = false;
+        s.job!.status = wantStopped() ? 'stopped' : 'paused';
+        s.job!.message = error instanceof Error ? error.message : '本次确认已满 24 小时，已暂停';
+        s.job!.nextAt = null;
+        s.job!.updatedAt = now();
+      });
+      return {};
+    }
+
+    if (pricing.waitForSpread) {
+      book.update(s => {
+        s.inBatch = false;
+        if (wantStopped()) {
+          s.job!.status = 'stopped';
+          s.job!.nextAt = null;
+        } else if (s.job!.status === 'paused' || stopSignal) {
+          s.job!.status = 'paused';
+          s.job!.nextAt = null;
+        } else {
+          s.job!.message = '当前价差未达目标，等待下一轮复查';
+          s.job!.nextAt = now() + job.plan.intervalSec * 1000;
+        }
+        s.job!.updatedAt = now();
+      });
+      return book.state.job?.status === 'running' ? { retryAfterMs: job.plan.intervalSec * 1000 } : {};
+    }
+    if (pricing.errors.length || !pricing.gateLimit || !pricing.shortLimit) {
+      book.update(s => {
+        s.inBatch = false;
+        s.job!.status = wantStopped() ? 'stopped' : 'paused';
+        s.job!.message = pricing.errors[0] ?? '报价或账户条件未满足，已暂停';
+        s.job!.nextAt = null;
+        s.job!.updatedAt = now();
+      });
+      return {};
+    }
+
+    if (notRunning()) {
+      if (book.state.job?.id === jobId) {
+        book.update(s => {
+          s.inBatch = false;
+          s.job!.status = wantStopped() ? 'stopped' : 'paused';
+          s.job!.nextAt = null;
+          s.job!.updatedAt = now();
+        });
+      }
+      return {};
+    }
+
+    // L205 配额检查与预留（仅开仓）
+    if (opening && runtime.checkL205BeforeOpen) {
+      try {
+        const fxAStr = fxRateForCoin(quoteCoinOf(legA.symbol), account.assetPrices);
+        const fxBStr = fxRateForCoin(quoteCoinOf(legB.symbol), account.assetPrices);
+        const totalEstUsd = estimatePairBatchUsd(pair, pricing.next, freshMarket.gate.mark, freshMarket.short.mark, fxAStr, fxBStr);
+        releaseQuota = runtime.checkL205BeforeOpen(job.plan, totalEstUsd, true);
+      } catch (error) {
+        book.update(s => {
+          s.inBatch = false;
+          s.job!.status = wantStopped() ? 'stopped' : 'paused';
+          s.job!.message = error instanceof Error ? error.message : 'L205 配额或隔离检查未通过，已暂停';
+          s.job!.nextAt = null;
+          s.job!.updatedAt = now();
+        });
+        return {};
+      }
+    }
+
+    const batchId = randomUUID();
+    const makerMode = isMakerMode(job.plan.mode);
+    const makerLeg = resolveMakerLeg(job.plan);
+    const { makerSpec: firstLeg, hedgeSpec: secondLeg } = resolveRoleSpecs(pair, makerLeg);
+    const firstQty = makerLeg === 'A' ? pricing.next : pricing.nextB!;
+    const plannedFirst = new D(firstQty);
+    const plannedSecond = new D(makerLeg === 'A' ? pricing.nextB! : pricing.next);
+    const preOwnedMap = { ...ownedMap };
+    const preOwnedFirst = new D(preOwnedMap[firstLeg.symbol] ?? '0').abs();
+    const preOwnedSecond = new D(preOwnedMap[secondLeg.symbol] ?? '0').abs();
+    const firstLimit = makerLeg === 'A' ? pricing.gateLimit : pricing.shortLimit;
+    const firstSide = opening ? openOrderSide(firstLeg.side) : closeOrderSide(firstLeg.side);
+    const secondSide = opening ? openOrderSide(secondLeg.side) : closeOrderSide(secondLeg.side);
+    const firstLabel = formatLegShort(firstLeg);
+    const secondLabel = formatLegShort(secondLeg);
+    const intentFirst: Intent = {
+      venue: firstLeg.venue,
+      symbol: firstLeg.symbol,
+      side: firstSide,
+      qty: firstQty,
+      price: firstLimit,
+      reduceOnly: closing,
+      orderType: 'LIMIT',
+      tif: makerMode ? MAKER_MODES[job.plan.mode as 'maker' | 'rpi'].tif : 'FOK',
+      text: makerMode ? `cx-${job.plan.mode === 'rpi' ? 'r' : 'm'}-${batchId}` : `cx-f-${batchId}`,
+    };
+
     let orderFirst: Order;
     try {
       orderFirst = await submitAndWait(runtime, intentFirst, () => {
-        if (runtime.stopping() || book.state.job?.id !== jobId || book.state.job?.stopRequested) {
-          throw conflict('任务已停止或变化，取消发单');
+        if (notRunning()) {
+          throw conflict('任务已暂停、停止或被急停抢占，取消发单');
         }
+        requireJobWindow(book.state.job!, now());
         requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
-      }, makerMode ? { waitMs: MAKER_TTL_MS } : undefined);
+      }, {
+        ...(makerMode ? { waitMs: MAKER_TTL_MS } : {}),
+        shouldStop: () => notRunning(),
+        sleep: sleepInterruptible,
+      });
     } catch (error) {
-      if (error instanceof OrderRejected && !book.state.job?.pending) {
-        const halt = isFatalOrderRejection(error.message) || runtime.stopping() || Boolean(book.state.job?.stopRequested);
+      if (!book.state.job?.pending && !book.state.inBatch) {
+        // 发单前守卫或客户端构造失败（未落盘 pending）-> 按当前控制态暂停/停止，绝不误入 review 或翻回 running
         book.update(s => {
           s.inBatch = false;
-          s.job!.status = halt ? (isFatalOrderRejection(error.message) ? 'paused' : 'stopped') : 'running';
+          s.job!.status = wantStopped() ? 'stopped' : 'paused';
+          s.job!.message = error instanceof Error ? error.message : '发送前校验未通过，已暂停';
+          s.job!.nextAt = null;
+          s.job!.updatedAt = now();
+        });
+        return {};
+      }
+      if (error instanceof OrderRejected && !book.state.job?.pending) {
+        book.update(s => {
+          const stopped = wantStopped();
+          const paused = s.job!.status === 'paused' || stopSignal || isFatalOrderRejection(error.message);
+          const nextStatus = stopped ? 'stopped' : paused ? 'paused' : 'running';
+          s.inBatch = false;
+          s.job!.status = nextStatus;
           s.job!.message = error.message;
-          s.job!.nextAt = halt ? null : now() + job.plan.intervalSec * 1000;
+          s.job!.nextAt = nextStatus === 'running' ? now() + job.plan.intervalSec * 1000 : null;
           s.job!.updatedAt = now();
         });
         return {};
@@ -322,20 +572,32 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const filledFirst = new D(orderFirst.filled);
     if (filledFirst.isZero()) {
       book.update(s => {
+        const stopped = wantStopped();
+        const paused = s.job!.status === 'paused' || stopSignal;
+        const nextStatus = stopped ? 'stopped' : paused ? 'paused' : 'running';
         s.inBatch = false;
-        s.job!.status = runtime.stopping() || s.job!.stopRequested ? 'stopped' : 'running';
-        s.job!.message = `${firstLabel} 未成交（${orderFirst.status}），等待下一批`;
-        s.job!.nextAt = s.job!.status === 'running' ? now() + job.plan.intervalSec * 1000 : null;
+        s.job!.status = nextStatus;
+        s.job!.message = nextStatus === 'running'
+          ? `${firstLabel} 未成交（${orderFirst.status}），等待下一批`
+          : `${firstLabel} 未成交（${orderFirst.status}），任务已${nextStatus === 'stopped' ? '停止' : '暂停'}`;
+        s.job!.nextAt = nextStatus === 'running' ? now() + job.plan.intervalSec * 1000 : null;
         s.job!.updatedAt = now();
       });
       return {};
     }
 
-    // 首腿/挂单腿已成交 -> 实时读取最新盘口与汇率，严格校验时效、限额与风控后计算对冲腿数量
+    firstLegFilled = true;
+    const settledFirst: SettledOrder = { order: orderFirst, settledAt: now() };
+
+    // 首腿/挂单腿已成交 -> 实时读取最新盘口与汇率，复用 L234/L054 滞后重试，严格校验时效、限额、杠杆、档位与保证金后计算对冲腿数量
     const staleAt = (at: number, ref: number, ttl: number) =>
       !Number.isSafeInteger(at) || at <= 0 || at > ref + 1000 || ref >= at + ttl;
-    const hedgeMarket = await readPairMarket();
-    const hedgeAcc = await api.account();
+    const marketReadAt = now();
+    let hedgeMarket = await readPairMarket();
+    const hedgeAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst], preOwnedMap);
+    if (now() - marketReadAt > 2000) {
+      hedgeMarket = await readPairMarket();
+    }
     const tCheck = now();
     const failHedge = (msg: string) => {
       book.update(s => {
@@ -347,8 +609,13 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       });
       return {};
     };
-    try { requireCurrent(hedgeAcc, tCheck); }
-    catch { return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲前账户快照已过期，请核对并使用一键平衡`); }
+    try {
+      requireCurrent(hedgeAcc, tCheck);
+      requireOwned(book.state, hedgeAcc, tCheck);
+    } catch (error) {
+      const detail = error instanceof ContractError ? error.message : '对冲前账户快照已过期或持仓不符';
+      return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但${detail}，${recoveryHint}`);
+    }
     const qFirstAfter = makerLeg === 'A' ? hedgeMarket.gate : hedgeMarket.short;
     const qSecondAfter = makerLeg === 'A' ? hedgeMarket.short : hedgeMarket.gate;
     const fxFirst = fxRateForCoin(quoteCoinOf(firstLeg.symbol), hedgeAcc.assetPrices);
@@ -363,37 +630,115 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         staleAt(qSecondAfter.ruleAt, tCheck, 30_000) ||
         staleAt(qSecondAfter.markAt, tCheck, 12_000) ||
         (opening && (!fxFirst || !fxSecond || hedgeAcc.openBlocked || qSecondAfter.capacityError || staleAt(qSecondAfter.capacityAt, tCheck, 6000)))) {
-      return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿行情/规则/容量/风控未满足（${hedgeAcc.openBlocked ?? qSecondAfter.capacityError ?? '数据过期'}），请核对并使用一键平衡`);
+      return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿行情/规则/容量/风控未满足（${hedgeAcc.openBlocked ?? qSecondAfter.capacityError ?? '数据过期'}），${recoveryHint}`);
     }
 
     let qtySecond: Decimal;
-    if (closing && new D(ownedQtyFor(book.state, firstLeg.symbol)).isZero()) {
-      qtySecond = new D(ownedQtyFor(book.state, secondLeg.symbol)).abs();
-    } else if (fxFirst && fxSecond) {
-      qtySecond = makerLeg === 'A'
-        ? computeLegBTargetQty(pair, filledFirst, new D(orderFirst.average ?? markFirst), new D(markSecond), new D(fxFirst), new D(fxSecond), ruleSecond.step)
-        : computeLegATargetQty(pair, filledFirst, new D(markSecond), new D(orderFirst.average ?? markFirst), new D(fxSecond), new D(fxFirst), ruleSecond.step);
-    } else {
-      const priorFirst = new D(ownedQtyFor(book.state, firstLeg.symbol)).abs().plus(filledFirst);
-      const ownedSecond = new D(ownedQtyFor(book.state, secondLeg.symbol)).abs();
-      qtySecond = priorFirst.gt(0) ? down(ownedSecond.times(filledFirst.div(priorFirst)), ruleSecond.step) : new D(0);
-    }
+    let rawQtySecond: Decimal;
+    let cappedByRemaining = false;
+    const remainingA = D.max(0, new D(job.plan.qty).minus(book.state.job!.done));
     if (closing) {
-      qtySecond = D.min(qtySecond, new D(ownedQtyFor(book.state, secondLeg.symbol)).abs());
+      if (new D(ownedQtyFor(book.state, firstLeg.symbol)).isZero()) {
+        qtySecond = new D(ownedQtyFor(book.state, secondLeg.symbol)).abs();
+      } else if (pair.ratioMode === 'notional') {
+        // P0-5: notional 平仓按挂单前实仓比例（或批次计划比例）折算，绝不因漂移放大超平
+        if (preOwnedFirst.gt(0) && preOwnedSecond.gt(0)) {
+          qtySecond = down(preOwnedSecond.times(filledFirst).div(preOwnedFirst), ruleSecond.step);
+        } else if (plannedFirst.gt(0) && plannedSecond.gt(0)) {
+          qtySecond = down(plannedSecond.times(filledFirst).div(plannedFirst), ruleSecond.step);
+        } else {
+          qtySecond = new D(0);
+        }
+      } else {
+        qtySecond = makerLeg === 'A'
+          ? computeLegBTargetQty(pair, filledFirst, new D(orderFirst.average ?? markFirst), new D(markSecond), new D(fxFirst ?? '1'), new D(fxSecond ?? '1'), ruleSecond.step)
+          : computeLegATargetQty(pair, filledFirst, new D(markSecond), new D(orderFirst.average ?? markFirst), new D(fxSecond ?? '1'), new D(fxFirst ?? '1'), ruleSecond.step);
+      }
+      rawQtySecond = qtySecond;
+      const ownedSecondAbs = new D(ownedQtyFor(book.state, secondLeg.symbol)).abs();
+      qtySecond = D.min(qtySecond, ownedSecondAbs);
+      if (secondLeg.symbol === legA.symbol) {
+        qtySecond = D.min(qtySecond, down(remainingA, ruleSecond.step));
+      }
+    } else {
+      rawQtySecond = makerLeg === 'A'
+        ? computeLegBTargetQty(pair, filledFirst, new D(orderFirst.average ?? markFirst), new D(markSecond), new D(fxFirst!), new D(fxSecond!), ruleSecond.step)
+        : computeLegATargetQty(pair, filledFirst, new D(markSecond), new D(orderFirst.average ?? markFirst), new D(fxSecond!), new D(fxFirst!), ruleSecond.step);
+      qtySecond = rawQtySecond;
+      // P0-5: makerLeg === 'B' 开仓对冲腿严格受 plan.qty - job.done 上界保护，不得越权超开
+      if (secondLeg.symbol === legA.symbol) {
+        const maxAllowedA = down(remainingA, ruleSecond.step);
+        if (qtySecond.gt(maxAllowedA)) {
+          qtySecond = maxAllowedA;
+          cappedByRemaining = true;
+        }
+      }
     }
+
     const slip = new D(job.plan.slippageBps).div(10_000);
     const limitSecond = secondSide === 'BUY'
       ? down(new D(qSecondAfter.ask).times(new D(1).plus(slip)), ruleSecond.tick)
       : up(new D(qSecondAfter.bid).times(new D(1).minus(slip)), ruleSecond.tick);
+    const minPxSecond = secondSide === 'BUY' ? D.min(limitSecond, new D(qSecondAfter.ask)) : limitSecond;
     const minSecond = opening && ruleSecond.minNotional !== null
-      ? D.max(ruleSecond.min, new D(ruleSecond.minNotional).div(limitSecond))
+      ? D.max(ruleSecond.min, new D(ruleSecond.minNotional).div(minPxSecond))
       : new D(ruleSecond.min);
     if (!qtySecond.gt(0) || qtySecond.lt(minSecond) || qtySecond.gt(ruleSecond.maxLimit) || !qtySecond.mod(ruleSecond.step).isZero()) {
       return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿目标量 ${qtySecond.toFixed()} 不符合规则（最小 ${minSecond.toFixed()}，上限 ${ruleSecond.maxLimit}，步长 ${ruleSecond.step}），请人工核对`);
     }
-    if (opening && fxSecond && qSecondAfter.capacity !== null && qtySecond.times(limitSecond).times(fxSecond).gt(qSecondAfter.capacity)) {
-      return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿剩余开仓容量不足（${qSecondAfter.capacity}），请人工核对`);
+
+    // P0-5: 开仓对冲腿补齐与 computePairPricing 同口径的 liveLev / tiers / positionMaxLeverage / capacity / available 校验
+    if (opening && fxSecond) {
+      const expectedLevSecond = makerLeg === 'A'
+        ? (job.plan.legBLeverage ?? job.plan.shortLeverage)
+        : (job.plan.legALeverage ?? job.plan.gateLeverage);
+      const liveLevSecond = accountLevFor(hedgeAcc, secondLeg.symbol);
+      if (!liveLevSecond || !new D(liveLevSecond).gt(0) || !new D(liveLevSecond).eq(expectedLevSecond)) {
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿实时杠杆（${liveLevSecond ?? '缺失'}×）与计划（${expectedLevSecond}×）不符，${recoveryHint}`);
+      }
+      const tiersSecond = accountRisksFor(hedgeAcc, secondLeg.symbol) ?? ruleSecond.tiers;
+      if (!tiersSecond?.length) {
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿风险档位缺失，${recoveryHint}`);
+      }
+      const existingSecond = new D(ownedQtyFor(book.state, secondLeg.symbol)).abs();
+      const posMaxSecond = existingSecond.gt(0) ? accountMaxLevFor(hedgeAcc, secondLeg.symbol) : undefined;
+      if (posMaxSecond === null) {
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿持仓杠杆上限无效，${recoveryHint}`);
+      }
+      const markSecondDec = new D(markSecond);
+      const fxSecondDec = new D(fxSecond);
+      const worstPxSecond = D.max(markSecondDec, limitSecond, secondSide === 'SELL' ? new D(qSecondAfter.bid) : new D(0));
+      const baseNotionalUsd = existingSecond.plus(qtySecond).times(markSecondDec).times(fxSecondDec);
+      const worstNotionalUsd = existingSecond.times(markSecondDec).plus(qtySecond.times(worstPxSecond)).times(fxSecondDec);
+      const tierBase = pickTierForNotional(tiersSecond, baseNotionalUsd);
+      const tierWorst = pickTierForNotional(tiersSecond, worstNotionalUsd);
+      if (!tierBase || !tierWorst) {
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿开仓后名义额超出风险档位上限，${recoveryHint}`);
+      }
+      const maxLevSecond = posMaxSecond
+        ? D.min(tierBase.maxLeverage, tierWorst.maxLeverage, posMaxSecond)
+        : D.min(tierBase.maxLeverage, tierWorst.maxLeverage);
+      if (new D(liveLevSecond).gt(maxLevSecond)) {
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿杠杆 ${liveLevSecond}× 超过目标档位上限 ${maxLevSecond.toFixed()}×，${recoveryHint}`);
+      }
+      if (qSecondAfter.capacity !== null && qtySecond.times(worstPxSecond).times(fxSecondDec).gt(qSecondAfter.capacity)) {
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿剩余开仓容量不足（${qSecondAfter.capacity}），请人工核对`);
+      }
+      const needSecond = requiredMarginForGenericLeg({
+        side: secondSide,
+        markUsd: markSecondDec.times(fxSecondDec),
+        limitUsd: limitSecond.times(fxSecondDec),
+        shares: qtySecond,
+        held: existingSecond,
+        leverage: new D(liveLevSecond),
+        tiers: tiersSecond,
+        feeBps: job.plan.feeBps,
+      });
+      if (!needSecond || new D(hedgeAcc.available).lt(needSecond)) {
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿可用保证金不足（需约 ${needSecond ? needSecond.toFixed(2) : '—'}，当前 ${new D(hedgeAcc.available).toFixed(2)}），${recoveryHint}`);
+      }
     }
+
     const levelsSecond = secondSide === 'BUY' ? qSecondAfter.asks : qSecondAfter.bids;
     let remSecond = qtySecond, worstSecond: Decimal | null = null;
     for (const [px, sz] of levelsSecond) {
@@ -402,7 +747,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       if (remSecond.isZero()) { worstSecond = new D(px); break; }
     }
     if (!worstSecond || (secondSide === 'BUY' ? worstSecond.gt(limitSecond) : worstSecond.lt(limitSecond))) {
-      return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿滑点保护 ${limitSecond.toFixed()} 内深度不足，请核对并使用一键平衡`);
+      return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿滑点保护 ${limitSecond.toFixed()} 内深度不足，${recoveryHint}`);
     }
     const intentSecond: Intent = {
       venue: secondLeg.venue,
@@ -416,10 +761,12 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       text: `${makerMode ? 'cx-i-' : 'cx-h-'}${batchId}-${randomBytes(8).toString('hex')}`,
     };
 
+    const beforeSecondOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
     const orderSecond = await submitAndWait(runtime, intentSecond, () => {
       if (book.state.job?.id !== jobId) throw conflict('任务已变化，拒绝发对冲单');
     });
-    const afterAcc = await api.account();
+    const settledSecond: SettledOrder = { order: orderSecond, settledAt: now() };
+    const afterAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst, settledSecond], beforeSecondOwned);
     requireOwned(book.state, afterAcc, now());
 
     const doneAfter = new D(book.state.job!.done);
@@ -427,23 +774,27 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       && new D(ownedQtyFor(book.state, legA.symbol)).isZero()
       && new D(ownedQtyFor(book.state, legB.symbol)).isZero();
     const fullyMatched = isPairCleanlyMatched(book.state, pair, orderSecond);
-    const hedgeOk = new D(orderSecond.filled).eq(intentSecond.qty) && fullyMatched;
+    const hedgeOk = new D(orderSecond.filled).eq(intentSecond.qty) && fullyMatched && !cappedByRemaining;
     book.update(s => {
       s.inBatch = false;
       s.job!.updatedAt = now();
       if (!hedgeOk) {
         s.job!.status = 'review';
-        s.job!.message = `${firstLabel} 成交 ${orderFirst.filled}，${secondLabel} 成交 ${orderSecond.filled}/${intentSecond.qty}，请核对持仓或用一键对齐`;
+        s.job!.message = cappedByRemaining
+          ? `${firstLabel} 成交 ${orderFirst.filled}，${secondLabel} 按剩余授权上限封顶对冲 ${orderSecond.filled}（原需 ${rawQtySecond.toFixed()}），请核对持仓或调仓对齐`
+          : `${firstLabel} 成交 ${orderFirst.filled}，${secondLabel} 成交 ${orderSecond.filled}/${intentSecond.qty}，请核对持仓或用一键对齐`;
         s.job!.nextAt = null;
       } else if (doneAfter.gte(job.plan.qty) || bothFlatAfterClose) {
         s.job!.status = 'completed';
-        s.job!.message = doneAfter.gt(job.plan.qty)
-          ? `双腿计划已完成并核对一致（主腿实际成交 ${doneAfter.toFixed()} 股）`
-          : '双腿计划已完成并核对一致';
+        s.job!.message = '双腿计划已完成并核对一致';
         s.job!.nextAt = null;
-      } else if (s.job!.stopRequested || runtime.stopping()) {
+      } else if (wantStopped()) {
         s.job!.status = 'stopped';
         s.job!.message = '本批已核清，任务已停止';
+        s.job!.nextAt = null;
+      } else if (s.job!.status === 'paused' || stopSignal) {
+        s.job!.status = 'paused';
+        s.job!.message = `本批已完成（${firstLabel} ${orderFirst.filled} / ${secondLabel} ${orderSecond.filled}），任务已暂停`;
         s.job!.nextAt = null;
       } else {
         s.job!.status = 'running';
@@ -451,10 +802,11 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         s.job!.nextAt = now() + job.plan.intervalSec * 1000;
       }
     });
-    return { retryAfterMs: job.plan.intervalSec * 1000 };
+    return book.state.job?.status === 'running' ? { retryAfterMs: job.plan.intervalSec * 1000 } : {};
   } catch (error) {
     book.update(s => {
-      if (error instanceof OrderRejected && !s.job?.pending) s.inBatch = false;
+      // P2-21: 首腿已成交后对冲腿遇 OrderRejected 不得误清 inBatch，须经对账核清残腿
+      if (error instanceof OrderRejected && !s.job?.pending && !firstLegFilled) s.inBatch = false;
       s.job!.status = 'review';
       s.job!.message = error instanceof Error ? error.message : '执行出现异常，请核对订单与持仓';
       s.job!.nextAt = null;
@@ -462,6 +814,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     });
     return {};
   } finally {
+    if (runtime.stopMaker === myStopMaker) runtime.stopMaker = prevStopMaker;
+    wakePending();
     if (releaseQuota && !book.state.job?.pending && !book.state.job?.ioc) {
       releaseQuota();
     }
@@ -472,10 +826,11 @@ export async function reconcileGenericPending(runtime: Runtime): Promise<string>
   const { book, client, now } = runtime;
   const api = client();
   if (book.state.job?.pending) {
+    const beforeOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
     const canAutoCancel = isMakerTif(book.state.job.pending.tif)
       && !book.evidence.pendingConflict && !book.evidence.pendingIdentityConflict;
     const order = await resolvePendingOrder(runtime, api, canAutoCancel ? { waitMs: 5000, cancelNow: true } : undefined);
-    const acc = await api.account();
+    const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
     requireOwned(book.state, acc, now());
     const pair = book.state.job ? resolvePair(book.state.job.plan) : null;
     const isMatched = !pair || isPairCleanlyMatched(book.state, pair, order);
@@ -488,11 +843,14 @@ export async function reconcileGenericPending(runtime: Runtime): Promise<string>
     const finished = Boolean(isMatched && book.state.job && (doneAfter.gte(book.state.job.plan.qty) || bothFlatAfterClose));
     book.update(s => {
       s.inBatch = false;
-      s.job!.status = finished ? 'completed' : isMatched ? 'paused' : 'review';
+      const keepStopped = Boolean(s.job!.stopRequested) || s.job!.status === 'stopped';
+      s.job!.status = finished ? 'completed' : isMatched ? (keepStopped ? 'stopped' : 'paused') : 'review';
       s.job!.message = finished
         ? `已核清委托 ${order.id}（成交 ${order.filled}），双腿计划已完成`
         : isMatched
-          ? `已核清委托 ${order.id}（成交 ${order.filled}），请核对两腿持仓后决定继续或对齐`
+          ? (keepStopped
+            ? `已核清委托 ${order.id}（成交 ${order.filled}），任务已停止`
+            : `已核清委托 ${order.id}（成交 ${order.filled}），请核对两腿持仓后决定继续或对齐`)
           : `已核清委托 ${order.id}（成交 ${order.filled}），当前存在残腿，请对齐或平仓`;
       s.job!.nextAt = null;
       s.job!.updatedAt = now();
@@ -513,10 +871,13 @@ export async function reconcileGenericPending(runtime: Runtime): Promise<string>
   book.update(s => {
     s.inBatch = false;
     if (s.job && s.job.status === 'review') {
-      s.job.status = finished ? 'completed' : isMatched ? 'paused' : 'review';
+      const keepStopped = Boolean(s.job.stopRequested);
+      s.job.status = finished ? 'completed' : isMatched ? (keepStopped ? 'stopped' : 'paused') : 'review';
       s.job.message = finished
         ? '实仓与账本一致，双腿计划已完成'
-        : isMatched ? '实仓与账本一致，已解除待核状态' : '实仓与账本一致，但存在残腿，请对齐或平仓';
+        : isMatched
+          ? (keepStopped ? '实仓与账本一致，任务已停止' : '实仓与账本一致，已解除待核状态')
+          : '实仓与账本一致，但存在残腿，请对齐或平仓';
       s.job.nextAt = null;
       s.job.updatedAt = now();
     }

@@ -2,7 +2,7 @@
 // Never borrow a browser book, a native contract multiplier or a delta frame.
 import { isRecord } from '../live/http.ts';
 import { bookDepth, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
-import { legacyKoruSymbol, parseSymbolInfo, resolvePair } from './pair.ts';
+import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair } from './pair.ts';
 import { freshHedgeQuote } from './pricing.ts';
 import type { LegacyVenue, Plan, Venue } from './types.ts';
 
@@ -162,7 +162,7 @@ export function executionPrices(
       const opening = plan.action === 'open';
       const pair = resolvePair(plan);
       if (initial) protection = undefined;
-      const protectFn = pair.id.startsWith('gate-') && feed.protection
+      const protectFn = isLegacyKoruPair(pair) && feed.protection
         ? () => feed.protection!(plan.short, opening)
         : feed.protectionPair ? () => feed.protectionPair!(pair, opening) : undefined;
       if (protectFn) {
@@ -177,7 +177,7 @@ export function executionPrices(
         const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
         if (gate && short && keyOf(gate) === pair.legA.symbol && keyOf(short) === pair.legB.symbol) return { gate, short };
       }
-      const snapshot = (!pair.id.startsWith('gate-') && feed.readPair)
+      const snapshot = (!isLegacyKoruPair(pair) && feed.readPair)
         ? await feed.readPair(pair, true)
         : await feed.read(plan.short, true);
       if (ticket === generation) protection = snapshot;

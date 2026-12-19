@@ -7,6 +7,7 @@
 import { Bot, CircleAlert, Pencil, Play, Plus, Power, RefreshCw, RotateCcw, Trash2, Zap } from 'lucide-react';
 import { memo, useRef, useState } from 'react';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
+import { StepUpCancelledError } from '../shared/step-up-client.ts';
 import { TradeRequestRejected, tradeAcceptanceText, tradeRequests } from '../shared/trade-request-client.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
@@ -170,6 +171,10 @@ export function OilRules({ onExpired, market = 'oil' }: { onExpired: () => void;
       return null;
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) { onExpired(); return '会话已过期'; }
+      if (error instanceof StepUpCancelledError) {
+        if (!inline) setWriteError(error.message);
+        return error.message;
+      }
       // Without a definite answer the write may have been saved: re-read before anything is retried.
       const unknown = !(error instanceof TradeRequestRejected) && (!(error instanceof ApiError) || error.status >= 500);
       // A changed revision or a rule deleted meanwhile: the list on screen is out of date.

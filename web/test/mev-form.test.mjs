@@ -10,6 +10,7 @@ import {
   summarizeTodayProfits, toggleBuilderEndpoint, tokenAmount, txTone, usd, REDEPLOY_AFTER_MS, deployBlocker,
   deployConfirmText, insecurePage, resetConfirmText, setupRequest,
 } from '../src/mev/mev-form.ts';
+import { DEFAULT_ETH_BUILDERS as SERVER_DEFAULT_ETH_BUILDERS, OPTIONAL_ETH_BUILDERS as SERVER_OPTIONAL_ETH_BUILDERS } from '../../src/eth/endpoints.ts';
 import { REDEPLOY_AFTER_MS as SERVER_REDEPLOY_AFTER_MS } from '../../src/mev/setup.ts';
 import {
   DEFAULT_GUIDE_PARAMS, NODE_HARDWARE_BASELINE, initialGuideParams, isPrivateControlHost, mainLinkCommand,
@@ -312,4 +313,9 @@ test('P1-18 summarizeTodayProfits 区分空利润、全缺价（显 — 非 $0.0
   assert.equal(full.value, '$44.50');
   assert.equal(full.tone, 'up');
   assert.equal(full.missingNote, null);
+});
+
+test('P3-4 契约守门：前端 MEV 默认与可选 Builder 端点清单与后端 src/eth/endpoints.ts 严格一致', () => {
+  assert.deepEqual(DEFAULT_ETH_BUILDERS, SERVER_DEFAULT_ETH_BUILDERS);
+  assert.deepEqual(OPTIONAL_ETH_BUILDERS, SERVER_OPTIONAL_ETH_BUILDERS);
 });

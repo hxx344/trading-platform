@@ -193,7 +193,7 @@ export const SpreadChart = memo(function SpreadChart({ data, loading, range, onR
       <p><b>7 日均线</b>平滑最近 {config.span(periods.sma)}的价差。<b>布林带</b>以 {config.span(periods.bands)}均值为中轨，上下轨为均值 ± 2 倍总体标准差；带宽反映这段时间的波动幅度。</p>
       <p><b>Z-score =（当前价差 − {config.span(periods.bands)}均值）÷ 标准差。</b>正值表示高于近期均值，负值表示低于近期均值；±2σ 是偏离参考线，不代表价差必然回归。</p>
       <p>7 / 20 日均为自然日{config.bar}窗口，包含当前已收盘的{config.bar}线。{range === null ? '使用完整历史计算，开头不足一个窗口的部分留空' : '连同所选范围之前多读的 21 天一起计算，再按所选时间范围显示'}；窗口不足或跨数据缺口时留空，零波动时 Z-score 留空。{config.modes.includes('premium') ? `切换${spreadTabs(config)}时，所有指标同步换算口径。` : ''}</p>
-      <a href="https://www.bollingerbands.com/bollinger-band-rules" target="_blank" rel="noreferrer">布林带官方说明 ↗</a><a href="https://www.itl.nist.gov/div898/software/dataplot/refman2/auxillar/standard.htm" target="_blank" rel="noreferrer">NIST 标准化定义 ↗</a>
+      <a href="https://www.bollingerbands.com/bollinger-band-rules" target="_blank" rel="noopener noreferrer">布林带官方说明 ↗</a><a href="https://www.itl.nist.gov/div898/software/dataplot/refman2/auxillar/standard.htm" target="_blank" rel="noopener noreferrer">NIST 标准化定义 ↗</a>
     </div></details>}
   </section>;
 });

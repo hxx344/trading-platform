@@ -680,7 +680,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       {strip.map(text => <span key={text} className="item strip-alert">{text}</span>)}
       <span className="item">{schedule?.applicable === false ? 'M50 按每日信号手动确认' : schedule?.enabled ? `定时开仓 ${scheduleTime(schedule)}` : '只手动开仓'}{schedule?.marketFallback ? ' + IOC 兜底' : ''} · 每腿 {data?.settings.legQty ?? '--'} BTC · 最大亏损上限 {data ? money(data.settings.maxRiskUsd) : '--'} · 保证金上限 {data ? money(data.settings.maxMarginUsd) : '--'}</span>
     </div> : null}
-    <main className="shell">
+    <div className="shell">
       {deskEnabled ? <DomainTradeRecovery domain="options" onAcknowledged={() => { setPlan(null); setPlanError(null); setUnanswered(null); void state.refresh(); void aiNotice.refresh(); }} /> : null}
       {notice && activeTab !== 'iv' ? <p className={`orders-notice${notice.tone === 'error' ? ' loss' : ''}`} role="status">{notice.text}</p> : null}
       {activeTab === 'iv' ? <LazyBoundary key="iv" what="IV 历史" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 IV 历史…</div>}><IvPane refreshRef={paneRefresh} onExpired={onExpired} /></Suspense></LazyBoundary> : shellPending ? <div className="empty">等待服务模块状态…</div> : !deskEnabled && !ivEnabled ? <div className="tab-pane"><div className="empty">当前未启用 Bybit 期权或 IV 监控模块。</div></div> : activeTab === 'desk' ? <div className="tab-pane">
@@ -782,7 +782,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
         : activeTab === 'rfq' ? <LazyBoundary key="rfq" what="组合询价" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载组合询价…</div>}><RfqPane refreshRef={paneRefresh} strategy={strategy} quantity={quantity} onExpired={onExpired} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary>
         : activeTab === 'ai' ? <LazyBoundary key="ai" what="期权 AI 提案" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 AI 提案…</div>}><AiPane refreshRef={paneRefresh} refreshNotice={aiNotice.refresh} onExpired={onExpired} onOpenPlan={created => { if (planRef.current || sendingRef.current) return; setPlanError(null); setPlan(created); }} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary>
         : <OptionsOrdersTab data={data} activeTasks={activeTasks} history={history} busy={busy} stops={stops} stateError={state.error} stateStatus={state.status} stateStale={stateProblem !== null} receivedAt={state.receivedAt} onStop={item => void stop(item)} />}
-    </main>
+    </div>
     <PlanDialog plan={plan} error={planError} sending={sending} pending={plan !== null && unanswered === plan.planId} fallback={data?.schedule?.marketFallback ?? false} trackedGroupCount={trackedGroups.length} onClose={() => {
       if (sendingRef.current || leavingRef.current) return;
       const currentPlan = planRef.current;

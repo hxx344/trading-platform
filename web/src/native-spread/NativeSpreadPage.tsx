@@ -12,6 +12,7 @@ import '../dual-leg/trading.css';
 import './native-spread.css';
 import type { OilJob } from '../dual-leg/oil-types.ts';
 import { errorText, type OrderConfirmMessage } from '../dual-leg/order-confirm.ts';
+import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts';
 import { readTradeRequest, tradeAcceptanceText, tradeRejectionText, TradeRequestRejected, tradeRequests } from '../shared/trade-request-client.ts';
 import { confirmPendingStop } from '../dual-leg/order-confirm.ts';
 import { StatePanel } from '../StateViews.tsx';
@@ -709,6 +710,12 @@ function Ticket({
       setMessage({ tone: 'ok', text: `${accepted} · ${id.slice(0, 8)}` });
     } catch (cause) {
       if (!here(epoch)) return;
+      if (isPreDispatchAuthRejection(cause)) {
+        clear(command);
+        if (cause instanceof ApiError && cause.status === 401) onExpired();
+        setMessage({ tone: 'err', text: errorText(cause) });
+        return;
+      }
       setPlan(null);
       if (cause instanceof ApiError && cause.status === 401) onExpired();
       setMessage({ tone: 'err', text: `提交结果待核对，已保留原请求编号。 ${errorText(cause)}` });
@@ -760,7 +767,13 @@ function Ticket({
   const crossSettle = VENUE_SETTLE[form.longVenue] !== VENUE_SETTLE[form.shortVenue];
   const emptyLadderFallback = useMemo(() => emptyLadder(), []);
   const ladder = form.mode === 'auto' && form.sizingMode === 'ladder' ? form.ladder ?? emptyLadderFallback : null;
-  return <section ref={panelRef} className="trading-panel execution-panel ns-ticket" aria-labelledby="native-ticket-title">
+  return <section ref={panelRef} className="trading-panel execution-panel ns-ticket" aria-labelledby="native-ticket-title" onKeyDown={event => {
+    if (event.key === 'Escape' && plan && !busy && !pending) {
+      event.preventDefault();
+      setPlan(null);
+      setMessage(null);
+    }
+  }}>
     <header className="trading-panel-heading"><h2 id="native-ticket-title">双腿委托</h2><span className="execution-badge">{state.transport === 'live' ? '实盘' : '模拟'}</span></header>
     {record === 'unavailable' && <p className="notice" role="status">无法读取此标签页的确认记录。请允许本站使用会话存储，再确认委托。 <button type="button" className="button secondary" onClick={readRecord}>重新读取</button></p>}
     {(pending || record === 'invalid') && <section className="execution-review" aria-label="上次确认">

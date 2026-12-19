@@ -38,12 +38,12 @@ const CONFIGS: Record<FundingMarket, SettledFundingConfig> = {
   oil: {
     label: '原油历史多空资金费', short: '空布伦特、多 WTI', long: '多布伦特、空 WTI', coverage: { count: '次共同结算', missing: '次结算', valid: '次有效结算' },
     method: '区间累计年化 = 净小时费率之和 ÷ 有效小时数 × 8,760，不复利。历史图按两腿等名义计算；当前预估按所选口径使用实时费率与标记价格。',
-    details: <><p>Binance BZUSDT 与 CLUSDT 每 4 小时结算一次。做空净小时率 = (布伦特结算费率 − WTI 结算费率) ÷ 2 ÷ 4；做多取相反数。累计曲线从所选区间重新求和实际结算费率，累计年化使用截至各时点的有效结算次数 × 4 小时。只统计资金费，不含价差盈亏、手续费、滑点和保证金成本。</p><p>当前预估：等数量 = 空 1 桶布伦特、多 1 桶 WTI，分母为两腿标记价之和；等名义 = 两腿 USDT 名义相等，净小时率 = (布伦特小时费率 − WTI 小时费率) ÷ 2。</p><p>服务后台每 5 分钟检查新结算，从 2026-04-01 起回补，保存在 monitor.sqlite，最多保留 400 天。缺少任一腿的结算保留断点，不补零。</p><a href="https://www.binance.com/en/support/faq/detail/360033525031" target="_blank" rel="noreferrer">Binance 资金费规则 ↗</a></>,
+    details: <><p>Binance BZUSDT 与 CLUSDT 每 4 小时结算一次。做空净小时率 = (布伦特结算费率 − WTI 结算费率) ÷ 2 ÷ 4；做多取相反数。累计曲线从所选区间重新求和实际结算费率，累计年化使用截至各时点的有效结算次数 × 4 小时。只统计资金费，不含价差盈亏、手续费、滑点和保证金成本。</p><p>当前预估：等数量 = 空 1 桶布伦特、多 1 桶 WTI，分母为两腿标记价之和；等名义 = 两腿 USDT 名义相等，净小时率 = (布伦特小时费率 − WTI 小时费率) ÷ 2。</p><p>服务后台每 5 分钟检查新结算，从 2026-04-01 起回补，保存在 monitor.sqlite，最多保留 400 天。缺少任一腿的结算保留断点，不补零。</p><a href="https://www.binance.com/en/support/faq/detail/360033525031" target="_blank" rel="noopener noreferrer">Binance 资金费规则 ↗</a></>,
   },
   hynix: {
     label: '海力士历史多空资金费', short: '空 ADR、多正股', long: '多 ADR、空正股', coverage: { count: '个共同结算小时', missing: '小时', valid: '个有效小时' },
     method: '区间累计年化 = 净小时费率之和 ÷ 有效小时数 × 8,760，不复利。历史图按两腿等名义计算。',
-    details: <><p>做空净小时率 = (SKHY 费率 − SKHX 费率) ÷ 2；做多取相反数。分母是双腿总名义金额，每小时按等名义权重计算。累计曲线从所选区间重新求和，累计年化曲线使用截至各时点的有效小时数。只统计资金费，不含价差盈亏。</p><p>从 2026-07-10 15:00 UTC 的结算开始，与价差图首个完整价格小时结束时间对应。缺少任一腿或整个小时均保留断点，不补零；缺失时的累计值只代表已覆盖部分。服务后台每 5 分钟检查更新，保存在 monitor.sqlite，最多保留 400 天。</p><a href="https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding" target="_blank" rel="noreferrer">Hyperliquid 资金费规则 ↗</a><a href="https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals" target="_blank" rel="noreferrer">历史结算费率接口 ↗</a></>,
+    details: <><p>做空净小时率 = (SKHY 费率 − SKHX 费率) ÷ 2；做多取相反数。分母是双腿总名义金额，每小时按等名义权重计算。累计曲线从所选区间重新求和，累计年化曲线使用截至各时点的有效小时数。只统计资金费，不含价差盈亏。</p><p>从 2026-07-10 15:00 UTC 的结算开始，与价差图首个完整价格小时结束时间对应。缺少任一腿或整个小时均保留断点，不补零；缺失时的累计值只代表已覆盖部分。服务后台每 5 分钟检查更新，保存在 monitor.sqlite，最多保留 400 天。</p><a href="https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding" target="_blank" rel="noopener noreferrer">Hyperliquid 资金费规则 ↗</a><a href="https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals" target="_blank" rel="noopener noreferrer">历史结算费率接口 ↗</a></>,
   },
 };
 

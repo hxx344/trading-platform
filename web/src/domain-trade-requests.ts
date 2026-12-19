@@ -1,6 +1,32 @@
-import type { TradeRequestDomain, TradeRequestResolution } from '../../src/trade-request.ts';
+import type { TradeRequestDomain, TradeRequestRejectionCode, TradeRequestResolution } from '../../src/trade-request.ts';
+import { ApiError } from './api.ts';
+import { isPreDispatchAuthRejection } from './shared/pre-dispatch-rejection.ts';
 import { newRequestId } from './shared/request-ids.ts';
 import { readTradeRequest as readSharedTradeRequest } from './shared/trade-request-client.ts';
+
+export class DomainTradeRejectedError extends Error {
+  readonly requestId: string;
+  readonly rejectionCode: TradeRequestRejectionCode;
+  readonly detail: string | undefined;
+  readonly status: number | undefined;
+  readonly code: string | undefined;
+  constructor(
+    requestId: string,
+    rejectionCode: TradeRequestRejectionCode,
+    detail?: string,
+    status?: number,
+    code?: string,
+  ) {
+    const base = `原请求 ${requestId} 已被拒绝，未派发。`;
+    super(detail ? `${base}${detail}` : base);
+    this.name = 'DomainTradeRejectedError';
+    this.requestId = requestId;
+    this.rejectionCode = rejectionCode;
+    this.detail = detail;
+    this.status = status;
+    this.code = code;
+  }
+}
 
 // The retired ASTER pairs' `aster-gtx` and retired `cex-wick` domains are gone: their session keys are never read again,
 // so any leftover original there is dropped with the tab and blocks nothing.
@@ -136,13 +162,46 @@ export function scopedStopQuestion(originalId: string | undefined, question: str
     : `原请求 ${originalId} 的受理结果未知。已重新核对当前目标。确认后将发送一次新的停发请求，原编号继续保留。\n\n${question}`;
 }
 
-async function resolveOriginal(domain: Domain, request: PendingDomainRequest, sessionScope?: string) {
+function discardPreDispatch(
+  domain: Domain,
+  requestId: string,
+  original: PendingDomainRequest | undefined,
+  sessionScope?: string,
+): void {
+  try {
+    const next = parsePendingTradeRequests(pendingTradeRequests(domain))
+      .filter(item => item.requestId !== requestId || !matchesSession(domain, item, sessionScope))
+      .map(item => {
+        if (original && !original.retained && item.requestId === original.requestId) {
+          const { retained: _drop, ...rest } = item;
+          return rest;
+        }
+        return item;
+      });
+    storePending(domain, next, volatileScopes.has(key(domain)));
+  } catch {
+    acknowledgeTradeRequest(domain, requestId, sessionScope);
+  }
+}
+
+async function resolveOriginal(domain: Domain, request: PendingDomainRequest, sessionScope?: string, cause?: unknown) {
   const answer = await readTradeRequest(domain, request.operation, request.requestId)
     .catch(() => ({ state: 'unavailable' as const }));
   if (answer.state === 'accepted' || answer.state === 'rejected') {
     acknowledgeTradeRequest(domain, request.requestId, sessionScope);
   }
-  if (answer.state === 'rejected') throw new Error(`原请求 ${request.requestId} 已被拒绝，未派发。`);
+  if (answer.state === 'rejected') {
+    const businessRefusal = cause instanceof ApiError && cause.status >= 400 && cause.status < 500
+      ? cause.message.trim() || undefined
+      : undefined;
+    throw new DomainTradeRejectedError(
+      request.requestId,
+      answer.code,
+      businessRefusal,
+      businessRefusal ? (cause as ApiError).status : undefined,
+      businessRefusal ? (cause as ApiError).code : undefined,
+    );
+  }
   return answer.state;
 }
 
@@ -197,8 +256,12 @@ export async function submitDomainTrade<T>(
     acknowledgeTradeRequest(domain, requestId, sessionScope);
     return { state: 'submitted', value: reply };
   } catch (error) {
+    if (isPreDispatchAuthRejection(error)) {
+      discardPreDispatch(domain, requestId, original, sessionScope);
+      throw error;
+    }
     // An intermediary can return a 4xx after the write reached the authoritative executor.
-    const state = await resolveOriginal(domain, request, sessionScope);
+    const state = await resolveOriginal(domain, request, sessionScope, error);
     if (state === 'accepted') return { state: 'recovered', requestId };
     events.dispatchEvent(new Event(domain));
     throw pendingError(requestId, error);

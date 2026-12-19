@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Download, GitBranch, Search, X } from 'lucide-react';
 import { api, ApiError } from '../api.ts';
 import { More } from '../shared/HistoryMore.tsx';
@@ -37,6 +37,7 @@ import './logs-page.css';
 
 const PAGE = 100;
 const EXPORT_LIMIT = LOG_EXPORT_MAX_ROWS;
+const EXPORT_TIMEOUT_MS = 30_000;
 const CONTROL_LOG_LIMIT = 300;
 const REFRESH_MS = 5_000;
 const FILTERS: readonly [LogFilter, string][] = [['all', '全部'], ['problems', '告警与问题']];
@@ -82,6 +83,17 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
   const [exportError, setExportError] = useState<string | null>(null);
   const [controlUnsupported, setControlUnsupported] = useState(false);
   const exportLock = useRef(false);
+  const mountedRef = useRef(true);
+  const exportControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      exportControllerRef.current?.abort();
+      exportControllerRef.current = null;
+    };
+  }, []);
 
   // Pull recent control-plane logs via shared useLiveResource (pauses in hidden tabs, backs off on errors,
   // inherits api()'s bounded timeout & 401/403/423 cache revocation, and stops polling permanently on 404).
@@ -234,18 +246,26 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
     exportLock.current = true;
     setExporting(format);
     setExportError(null);
+    const controller = new AbortController();
+    exportControllerRef.current = controller;
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException('日志导出超时（超过 30 秒），请缩小时间或筛选范围后重试', 'TimeoutError'));
+    }, EXPORT_TIMEOUT_MS);
     try {
       const url = buildLogsUrl(criteria, { format, limit: EXPORT_LIMIT });
-      const response = await fetch(url, { credentials: 'same-origin' });
+      const response = await fetch(url, { credentials: 'same-origin', signal: controller.signal });
       if (response.status === 401) {
-        onExpired();
+        if (mountedRef.current) onExpired();
         return;
       }
       if (!response.ok) {
         const body = await response.json().catch(() => null) as { message?: unknown } | null;
+        controller.signal.throwIfAborted();
         throw new Error(typeof body?.message === 'string' ? body.message : `导出失败（HTTP ${response.status}）`);
       }
       let text = await response.text();
+      controller.signal.throwIfAborted();
+      if (!mountedRef.current) return;
       if (matchingControlRows.length > 0) {
         text = format === 'csv'
           ? mergeCsvExportText(text, matchingControlRows, EXPORT_LIMIT, LOG_EXPORT_MAX_BYTES)
@@ -255,10 +275,16 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
       const stampTag = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       triggerDownload(new Blob([text], { type: mime }), `trading-platform-logs-${stampTag}.${format}`);
     } catch (failure) {
-      setExportError(failure instanceof Error ? failure.message : String(failure));
+      if (!mountedRef.current) return;
+      const reason = controller.signal.aborted && controller.signal.reason instanceof Error
+        ? controller.signal.reason
+        : failure;
+      setExportError(reason instanceof Error ? reason.message : String(reason));
     } finally {
+      clearTimeout(timer);
+      if (exportControllerRef.current === controller) exportControllerRef.current = null;
       exportLock.current = false;
-      setExporting(null);
+      if (mountedRef.current) setExporting(null);
     }
   };
 

@@ -197,8 +197,8 @@ export function Dividend({ pricing }: { pricing: Pricing | null }) {
   return <section className="panel cx-dividend">
     <div className="panel-heading"><h2>股息差情景 · 全部股数</h2><strong>{num(pricing?.dividendPnl, 2)} USDT</strong></div>
     <div className="panel-body">
-      <p><a href="https://www.gate.com/zh/help/crossex/functional/103152" target="_blank" rel="noreferrer">Gate 分红规则</a>　<span className="cx-warn">KORU 派息待公告</span>。按输入的每股差额试算，不计入成交收益。</p>
-      <p><a href="https://www.binance.com/zh-TC/support/faq/detail/7ced719b5e9a4859a1864c2fe657309f" target="_blank" rel="noreferrer">Binance 豁免 KORU</a>，<a href="https://www.okx.com/zh-hans/help/corporate-actions-handling-mechanism" target="_blank" rel="noreferrer">OKX 豁免杠杆 ETF 现金分红</a>。普通资金费与除息跳空单独核算。</p>
+      <p><a href="https://www.gate.com/zh/help/crossex/functional/103152" target="_blank" rel="noopener noreferrer">Gate 分红规则</a>　<span className="cx-warn">KORU 派息待公告</span>。按输入的每股差额试算，不计入成交收益。</p>
+      <p><a href="https://www.binance.com/zh-TC/support/faq/detail/7ced719b5e9a4859a1864c2fe657309f" target="_blank" rel="noopener noreferrer">Binance 豁免 KORU</a>，<a href="https://www.okx.com/zh-hans/help/corporate-actions-handling-mechanism" target="_blank" rel="noopener noreferrer">OKX 豁免杠杆 ETF 现金分红</a>。普通资金费与除息跳空单独核算。</p>
     </div>
   </section>;
 }

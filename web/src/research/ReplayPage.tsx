@@ -66,11 +66,17 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
   const [notice, setNotice] = useState<string | null>(null);
 
   const runningLock = useRef(false);
+  const exportLock = useRef(false);
+  const exportControllerRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; };
+    return () => {
+      mountedRef.current = false;
+      exportControllerRef.current?.abort();
+      exportControllerRef.current = null;
+    };
   }, []);
 
   const loadCatalog = useCallback(async (keepDraft = false) => {
@@ -173,26 +179,40 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
   };
 
   const handleExport = async (format: 'csv' | 'json') => {
-    if (!activeReport || exporting) return;
+    if (!activeReport || exportLock.current) return;
+    exportLock.current = true;
     setExporting(format);
     setError(null);
+    const controller = new AbortController();
+    exportControllerRef.current = controller;
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException('回放报告导出超时（超过 30 秒），请稍后重试', 'TimeoutError'));
+    }, 30_000);
     try {
       const url = replayExportUrl(activeReport.id, format);
-      const res = await fetch(url, { credentials: 'same-origin' });
+      const res = await fetch(url, { credentials: 'same-origin', signal: controller.signal });
       if (!res.ok) {
-        if (res.status === 401) onExpired();
+        if (res.status === 401 && mountedRef.current) onExpired();
         const body = await res.json().catch(() => null) as { message?: unknown } | null;
+        controller.signal.throwIfAborted();
         throw new Error(typeof body?.message === 'string' && body.message ? body.message : `导出失败（HTTP ${res.status}）`);
       }
       const text = await res.text();
+      controller.signal.throwIfAborted();
       if (!mountedRef.current) return;
       const mime = format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8';
       triggerBlobDownload(`replay-${activeReport.id}.${format}`, mime, text);
       setNotice(`已导出回放报告 #${activeReport.id}（${format.toUpperCase()}）。`);
     } catch (failure) {
       if (!mountedRef.current) return;
-      setError(errText(failure));
+      const reason = controller.signal.aborted && controller.signal.reason instanceof Error
+        ? controller.signal.reason
+        : failure;
+      setError(errText(reason));
     } finally {
+      clearTimeout(timer);
+      if (exportControllerRef.current === controller) exportControllerRef.current = null;
+      exportLock.current = false;
       if (mountedRef.current) setExporting(null);
     }
   };

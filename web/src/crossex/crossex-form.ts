@@ -1,15 +1,16 @@
-import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, LEGACY_VENUES, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
-import { computeLegBTargetQty, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
+import { computeLegBTargetQty, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf,
-  resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, VENUE_SHORT_NAME,
+  REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
+export { estimatePairBatchUsd };
 import Decimal from '../../../src/vendor/decimal.mjs';
 
 export const VENUE: Record<Venue, string> = {
@@ -102,6 +103,20 @@ const refusalHints = new Map([
   ['当前连接无法撤销挂单', '当前连接无法撤销挂单。'],
   ['请重新确认挂单腿', '请重新确认挂单腿。'],
   ['当前执行模式不支持自动等价差补对冲，请使用一键平衡或核对后处理', '当前执行模式不支持自动等价差补对冲，请使用一键平衡或核对后处理。'],
+  // 批次一 #57 rebalance / pair-pricing / generic-exec 新增固定 409/阻断文案
+  ['当前偏离度在死区内，无需调仓', '当前偏离度在死区内，无需调仓。'],
+  ['缺少账户、对冲腿实时杠杆或风险档位，禁止加仓调仓', '缺少账户、对冲腿实时杠杆或风险档位，禁止加仓调仓。'],
+  ['调仓委托身份、数量或回执与本地记录不符，请人工核对', '调仓委托身份、数量或回执与本地记录不符，请人工核对。'],
+  ['调仓委托存在冲突证据，不能自动结清，请人工核对或在外部全平满 120 秒后交接', '调仓委托存在冲突证据，不能自动结清，请人工核对或在外部全平满 120 秒后交接。'],
+  ['待核调仓委托原号不符、仍在等待期或已有受理证据，不能归档', '待核调仓委托原号不符、仍在等待期或已有受理证据，不能归档。'],
+  ['仅可在待核调仓委托处于冲突态且满 120 秒时执行冲突交接', '仅可在待核调仓委托处于冲突态且满 120 秒时执行冲突交接。'],
+  ['调仓方向、合约或只减属性已变化，请重新预览', '调仓方向、合约或只减属性已变化，请重新预览。'],
+  ['合约规则缺失，请重新预览', '合约规则缺失，请重新预览。'],
+  ['最新盘口已超出调仓预览保护价，请重新预览', '最新盘口已超出调仓预览保护价，请重新预览。'],
+  ['单腿持仓残缺，请核对持仓并手动平仓或补齐', '单腿持仓残缺，请核对持仓并手动平仓或补齐。'],
+  ['无法核实已有仓位或计划仓位的保证金档位', '无法核实已有仓位或计划仓位的保证金档位。'],
+  ['任务已暂停、停止或被急停抢占，取消发单', '任务已暂停、停止或被急停抢占，已取消发单。'],
+  ['委托状态已变化，拒绝发单', '委托状态已变化，拒绝发单。'],
 ]);
 for (const message of [
   '账户、任务或持仓已变化，请重新确认杠杆', '请先切换到目标合约对应的空腿行情', '账户现场已过期，请重新核对',
@@ -237,6 +252,20 @@ const L205_OPT_DEGRADED_RE = /^期权对账异常且存在未决永续对冲单�
 const L205_SHARED_BINANCE_RE = /^[A-Z0-9_:-]{1,32} 正在「(?:Apyx 脱锚执行|除息套利)」中使用(?:同一 )?Binance 账户(?:对冲或挂单|持仓或待核对异常)（L205 隔离）$/;
 
 const DYNAMIC_LEVERAGE_REJECT_RE = /^([A-Z0-9_]+) 杠杆未调整，(CrossEx (?:发送前检查未通过，请求未发出|拒绝授权，请检查密钥、交易权限与时间|拒绝调整杠杆，请核对风险档位和可用保证金))$/;
+const REBALANCE_DEPTH_RE = /^(对冲腿|锚腿)盘口在滑点保护价 (\d{1,18}(?:\.\d{1,12})?) 内深度不足（可成交 (\d{1,18}(?:\.\d{1,12})?) \/ 需 (\d{1,18}(?:\.\d{1,12})?)）$/;
+const VENUE_ENUM_SRC = 'GATE|BINANCE|OKX|BYBIT|HYPERLIQUID|DERIBIT|LIGHTER|ASTER|KRAKEN';
+const PAIR_LABEL_SRC = `(?:${VENUE_ENUM_SRC}) [A-Z0-9_]{1,32}`;
+const UNSUPPORTED_VENUE_PAIR_RE = new RegExp(`^(主腿|对冲腿) 交易所 (${VENUE_ENUM_SRC}) 暂未接入公开盘口行情，暂不支持选择或交易$`);
+const UNSUPPORTED_VENUE_MARKET_RE = new RegExp(`^(${VENUE_ENUM_SRC}) 暂未接入公开盘口行情，暂不支持预览与下单$`);
+const UNSUPPORTED_VENUE_CATALOG_RE = new RegExp(`^交易所 (${VENUE_ENUM_SRC}) 暂未接入公开盘口行情，暂不支持查询或交易$`);
+const PAIR_BATCH_MIN_RE = /^无法按每批上限拆分，主腿每批至少 (\d{1,18}(?:\.\d{1,12})?) 股（含双腿最小量与最低名义额）$/;
+const PAIR_POS_MAX_LEV_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 持仓杠杆上限无效，请刷新后核对$`);
+const PAIR_TOTAL_TIER_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 总仓位超出风险档位或杠杆无效$`);
+const PAIR_ISOLATED_COIN_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 仅支持逐仓模式，账户未检测到对应保证金币种 ([A-Z0-9]{1,16})$`);
+const PAIR_MARGIN_SHORT_RE = /^可用保证金不足（含剩余计划、手续费与最坏浮亏）：需约 (\d{1,18}(?:\.\d{1,12})?)，当前 (-?\d{1,18}(?:\.\d{1,12})?)$/;
+const PAIR_MAKER_CLAMP_MIN_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 夹紧挂单价后低于最低名义额要求，请增大每批股数$`);
+const PAIR_MAKER_PRICE_FAIL_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 无法计算安全 Maker 挂单价$`);
+
 function singlePartRefusalHint(part: string): string | undefined {
   const exact = refusalHints.get(part);
   if (exact) return exact;
@@ -246,6 +275,28 @@ function singlePartRefusalHint(part: string): string | undefined {
   if (m) return `补齐股数低于最小委托量 ${m[1]} 股（含最低名义额），请改用只减平仓模式。`;
   m = BALANCE_MIN_CLOSE_RE.exec(part);
   if (m) return `残腿股数低于合约最小委托量 ${m[1]} 股。`;
+  m = REBALANCE_DEPTH_RE.exec(part);
+  if (m) return `${m[1]}盘口在滑点保护价 ${m[2]} 内深度不足（可成交 ${m[3]} / 需 ${m[4]}）。`;
+  m = UNSUPPORTED_VENUE_PAIR_RE.exec(part);
+  if (m) return `${m[1]}交易所 ${VENUE[m[2] as Venue]} 暂未接入公开盘口行情，暂不支持选择或交易。`;
+  m = UNSUPPORTED_VENUE_MARKET_RE.exec(part);
+  if (m) return `${VENUE[m[1] as Venue]} 暂未接入公开盘口行情，暂不支持预览与下单。`;
+  m = UNSUPPORTED_VENUE_CATALOG_RE.exec(part);
+  if (m) return `交易所 ${VENUE[m[1] as Venue]} 暂未接入公开盘口行情，暂不支持查询或交易。`;
+  m = PAIR_BATCH_MIN_RE.exec(part);
+  if (m) return `无法按每批上限拆分，主腿每批至少 ${m[1]} 股（含双腿最小量与最低名义额）。`;
+  m = PAIR_POS_MAX_LEV_RE.exec(part);
+  if (m) return `${m[1]} 持仓杠杆上限无效，请刷新后核对。`;
+  m = PAIR_TOTAL_TIER_RE.exec(part);
+  if (m) return `${m[1]} 总仓位超出风险档位或杠杆无效。`;
+  m = PAIR_ISOLATED_COIN_RE.exec(part);
+  if (m) return `${m[1]} 仅支持逐仓模式，账户未检测到对应保证金币种 ${m[2]}。`;
+  m = PAIR_MARGIN_SHORT_RE.exec(part);
+  if (m) return `可用保证金不足（含剩余计划、手续费与最坏浮亏）：需约 ${m[1]}，当前 ${m[2]}。`;
+  m = PAIR_MAKER_CLAMP_MIN_RE.exec(part);
+  if (m) return `${m[1]} 夹紧挂单价后低于最低名义额要求，请增大每批股数。`;
+  m = PAIR_MAKER_PRICE_FAIL_RE.exec(part);
+  if (m) return `${m[1]} 无法计算安全 Maker 挂单价。`;
   return undefined;
 }
 
@@ -280,8 +331,41 @@ function dynamicRefusalHint(text: string): string | undefined {
   return undefined;
 }
 
+const EXACT_CODE_REFUSAL_HINTS: Readonly<Record<string, { status: number; text: string; hint: string }>> = {
+  request_reused: {
+    status: 409,
+    text: '请求编号已被其他操作使用',
+    hint: '请求编号已被其他操作使用，请刷新后重新发起。',
+  },
+  preview_failed: {
+    status: 409,
+    text: '无法核实 CrossEx 账户或市场数据，请检查页面状态',
+    hint: '无法核实 CrossEx 账户或市场数据，请检查页面状态。',
+  },
+  balance_preview_failed: {
+    status: 409,
+    text: '无法核实 CrossEx 账户或盘口数据，请检查页面状态',
+    hint: '无法核实 CrossEx 账户或盘口数据，请检查页面状态。',
+  },
+  rebalance_preview_failed: {
+    status: 409,
+    text: '无法核实 CrossEx 账户或调仓行情数据，请检查页面状态',
+    hint: '无法核实 CrossEx 账户或调仓行情数据，请检查页面状态。',
+  },
+  busy: {
+    status: 503,
+    text: '原请求仍在处理中，请稍候核对',
+    hint: '原请求仍在处理中，请稍候核对。',
+  },
+};
+
 export function refusalHint(status: number, code: string | undefined, text: string) {
-  return status === 409 && code === 'precondition_failed' ? dynamicRefusalHint(text) : undefined;
+  if (status === 409 && code === 'precondition_failed') return dynamicRefusalHint(text);
+  if (code) {
+    const matched = EXACT_CODE_REFUSAL_HINTS[code];
+    if (matched && matched.status === status && matched.text === text) return matched.hint;
+  }
+  return undefined;
 }
 
 export function confirmedRefusal(requestId: string, hint: string | undefined, error: unknown) {
@@ -309,6 +393,103 @@ export const DEFAULT_DRAFT: Draft = {
 
 export function activePairOfDraft(draft: Pick<Draft, 'pair' | 'short'>): PairConfig {
   return draft.pair ?? legacyKoruPair(draft.short);
+}
+
+/**
+ * 与后端 P1-14 同口径的本批名义 USD 估算：
+ * 同标的同计价币 1:1 双向组合（含 legacy makerLeg='A'/'B'）按单边计一次，避免双扣 2×；
+ * 异标的或非 1:1 比例组合按两腿折算 USD 合计。
+ */
+export function estimateDraftBatchUsd(
+  pair: PairConfig,
+  legAQty: string | null | undefined,
+  market: State['market'],
+  account: Account | null,
+): number | null {
+  if (!legAQty) return null;
+  const fxA = fxRateForCoin(quoteCoinOf(pair.legA.symbol), account?.assetPrices);
+  const fxB = fxRateForCoin(quoteCoinOf(pair.legB.symbol), account?.assetPrices);
+  return estimatePairBatchUsd(pair, legAQty, market.gate.mark, market.short.mark, fxA, fxB);
+}
+
+export interface RebalanceConfigDraft {
+  mode: RebalanceConfig['mode'];
+  intervalMin: string;
+  minDriftPct: string;
+  minDeltaUsd: string;
+  slippageBps: string;
+  tierGuard: RebalanceConfig['tierGuard'];
+}
+
+export function rebalanceDraftFromConfig(cfg: RebalanceConfig): RebalanceConfigDraft {
+  return {
+    mode: cfg.mode,
+    intervalMin: String(cfg.intervalMin),
+    minDriftPct: String(cfg.minDriftPct),
+    minDeltaUsd: String(cfg.minDeltaUsd),
+    slippageBps: String(cfg.slippageBps),
+    tierGuard: cfg.tierGuard,
+  };
+}
+
+export function rebalanceDraftDirty(draft: RebalanceConfigDraft, cfg: RebalanceConfig): boolean {
+  return draft.mode !== cfg.mode
+    || draft.tierGuard !== cfg.tierGuard
+    || draft.intervalMin.trim() !== String(cfg.intervalMin)
+    || draft.minDriftPct.trim() !== String(cfg.minDriftPct)
+    || draft.minDeltaUsd.trim() !== String(cfg.minDeltaUsd)
+    || draft.slippageBps.trim() !== String(cfg.slippageBps);
+}
+
+function parseRebalanceNumber(
+  raw: string,
+  title: string,
+  limits: { min: number; max: number },
+  integer = false,
+): { value: number } | { error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { error: `请填写${title}（允许范围 ${limits.min} 至 ${limits.max}）` };
+  const pattern = integer ? /^\d{1,6}$/ : /^\d{1,10}(?:\.\d{1,6})?$/;
+  if (!pattern.test(trimmed)) {
+    return { error: `${title}须为有效${integer ? '整数' : '正数'}（允许范围 ${limits.min} 至 ${limits.max}）` };
+  }
+  const numVal = Number(trimmed);
+  if (!Number.isFinite(numVal) || numVal < limits.min || numVal > limits.max) {
+    return { error: `${title}须在 ${limits.min} 至 ${limits.max} 之间` };
+  }
+  return { value: numVal };
+}
+
+/** 严格解析并校验自动调仓草稿（P2-2：空值/非法值/越界一律显式报错，严禁静默截断为下限）。 */
+export function parseRebalanceConfigDraft(
+  draft: RebalanceConfigDraft,
+  base: RebalanceConfig,
+  enabled: boolean,
+): { config: RebalanceConfig } | { error: string } {
+  if (draft.mode !== 'close' && draft.mode !== 'interval') return { error: '触发模式无效' };
+  if (draft.tierGuard !== 'cap' && draft.tierGuard !== 'trim_anchor') return { error: '超档保护方式无效' };
+  const intervalMin = parseRebalanceNumber(draft.intervalMin, '间隔（分钟）', REBALANCE_LIMITS.intervalMin, true);
+  if ('error' in intervalMin) return intervalMin;
+  const minDriftPct = parseRebalanceNumber(draft.minDriftPct, '最小偏离（%）', REBALANCE_LIMITS.minDriftPct);
+  if ('error' in minDriftPct) return minDriftPct;
+  const minDeltaUsd = parseRebalanceNumber(draft.minDeltaUsd, '最小调仓（USD）', REBALANCE_LIMITS.minDeltaUsd);
+  if ('error' in minDeltaUsd) return minDeltaUsd;
+  const slippageBps = parseRebalanceNumber(draft.slippageBps, 'IOC 滑点（bp）', REBALANCE_LIMITS.slippageBps);
+  if ('error' in slippageBps) return slippageBps;
+  return {
+    config: {
+      enabled,
+      mode: draft.mode,
+      windowStartBeforeCloseMin: base.windowStartBeforeCloseMin,
+      windowEndBeforeCloseMin: base.windowEndBeforeCloseMin,
+      intervalMin: intervalMin.value,
+      minDriftPct: minDriftPct.value,
+      minDeltaUsd: minDeltaUsd.value,
+      forceDeltaUsd: base.forceDeltaUsd,
+      slippageBps: slippageBps.value,
+      tierGuard: draft.tierGuard,
+    },
+  };
 }
 
 export function availableToCloseForPair(state: Pick<State, 'owned' | 'ownedBySymbol'>, pair: PairConfig): string {

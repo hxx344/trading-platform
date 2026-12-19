@@ -2,6 +2,8 @@
 // session (the ASTER pairs' `aster` / `aster-gtx` and retired `cex-wick`) are dropped without an error.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { ApiError } from '../src/api.ts';
+import { StepUpCancelledError } from '../src/shared/step-up-client.ts';
 import { createTradeRequestTracker, pendingTradeRequests, readTradeRequest, storedTradeRequests } from '../src/shared/trade-request-client.ts';
 
 const KEY = 'trading-platform:trade-requests:v1';
@@ -90,4 +92,44 @@ test('readTradeRequest 支持传入 AbortSignal 或 { signal, timeoutMs }，并�
   assert.equal(rejected, false);
   t.mock.timers.tick(1);
   await assert.rejects(timed, { name: 'TimeoutError' });
+});
+
+test('P1-1：trade-request-client 对 Step-Up 取消与前置 401/403 释放槽位支持立即重试，502 仍保留原号核对', async () => {
+  const { values, storage } = store();
+  const reads = [];
+  const tracker = createTradeRequestTracker({
+    storage,
+    makeId: () => crypto.randomUUID(),
+    read: async (...args) => { reads.push(args); return { state: 'unknown' }; },
+  });
+  const spec = { slot: 'oil-confirm', label: '原油双腿确认', domain: 'execution', operation: 'confirm' };
+
+  for (const err of [
+    new StepUpCancelledError('已取消二次校验'),
+    new ApiError('未登录', 401, 'unauthorized'),
+    new ApiError('需二次验证', 403, 'step_up_required'),
+    new ApiError('csrf', 403, 'csrf'),
+    new ApiError('read_only', 403, 'read_only'),
+  ]) {
+    await assert.rejects(
+      tracker.submit(spec, async () => { throw err; }),
+      caught => caught === err,
+    );
+    assert.equal(tracker.has(spec.slot), false, `前置拒绝不应锁槽位：${err.message}`);
+    assert.equal(values.has(KEY), false);
+    assert.equal(reads.length, 0);
+  }
+
+  // 解锁后重试可直接发送并成功
+  const ok = await tracker.submit(spec, async requestId => ({ id: requestId }));
+  assert.equal(ok.state, 'submitted');
+  assert.equal(tracker.has(spec.slot), false);
+
+  // 502 仍按结果未知保留原号并反查状态
+  await assert.rejects(
+    tracker.submit(spec, async () => { throw new ApiError('网关异常', 502); }),
+    /已保留原请求编号/,
+  );
+  assert.equal(tracker.has(spec.slot), true);
+  assert.equal(reads.length, 1);
 });

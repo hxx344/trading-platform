@@ -1,9 +1,15 @@
-import { useEffect, useState } from 'react';
-import { DEFAULT_REBALANCE_CONFIG, formatPairLabel, REBALANCE_LIMITS, VENUE_SHORT_NAME } from '../../../src/crossex/pair.ts';
+import { Copy, Check } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { DEFAULT_REBALANCE_CONFIG, formatPairLabel, VENUE_SHORT_NAME } from '../../../src/crossex/pair.ts';
 import type { PairConfig, RebalanceConfig, State } from '../../../src/crossex/types.ts';
+import { copyTextSafe } from '../apyx-browser-utils.ts';
+import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
 import { Callout } from '../StateViews.tsx';
-import { num } from './crossex-form.ts';
+import {
+  num, parseRebalanceConfigDraft, rebalanceDraftDirty, rebalanceDraftFromConfig,
+  type RebalanceConfigDraft,
+} from './crossex-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 
 const ACTION_LABEL = {
@@ -12,6 +18,30 @@ const ACTION_LABEL = {
   reduce: '减仓对齐',
   trim_anchor: '减锚腿对齐（避开降档）',
 } as const;
+
+function configSignature(cfg: RebalanceConfig): string {
+  return JSON.stringify([
+    cfg.mode,
+    cfg.intervalMin,
+    cfg.minDriftPct,
+    cfg.minDeltaUsd,
+    cfg.slippageBps,
+    cfg.tierGuard,
+  ]);
+}
+
+function summarizeRebalanceRules(cfg: RebalanceConfig, pair: PairConfig): string {
+  const trigger = cfg.mode === 'close'
+    ? '美股收盘前窗口（自动含半日市 13:00 ET）'
+    : `每 ${cfg.intervalMin} 分钟`;
+  const guard = cfg.tierGuard === 'trim_anchor' ? '反向减锚腿对齐' : '安全封顶不越档';
+  return [
+    `组合：${formatPairLabel(pair)}`,
+    `触发模式：${trigger}`,
+    `门槛：偏离 ≥ ${cfg.minDriftPct}% 且 ≥ $${cfg.minDeltaUsd}`,
+    `IOC 滑点上限：${cfg.slippageBps} bp · 超档保护：${guard}`,
+  ].join('\n');
+}
 
 export function CrossExRebalanceCard({
   vm,
@@ -22,47 +52,109 @@ export function CrossExRebalanceCard({
   state: State;
   pair: PairConfig;
 }) {
+  const dialog = useDialogGuard();
   const reb = state.rebalance;
   const metrics = reb?.metrics ?? null;
   const cfg: RebalanceConfig = reb?.config ?? DEFAULT_REBALANCE_CONFIG;
-  const [draftMode, setDraftMode] = useState<RebalanceConfig['mode']>(cfg.mode);
-  const [intervalMin, setIntervalMin] = useState(String(cfg.intervalMin));
-  const [minDriftPct, setMinDriftPct] = useState(String(cfg.minDriftPct));
-  const [minDeltaUsd, setMinDeltaUsd] = useState(String(cfg.minDeltaUsd));
-  const [slippageBps, setSlippageBps] = useState(String(cfg.slippageBps));
-  const [tierGuard, setTierGuard] = useState<RebalanceConfig['tierGuard']>(cfg.tierGuard);
+  const cfgSig = configSignature(cfg);
 
+  const [draft, setDraft] = useState<RebalanceConfigDraft>(() => rebalanceDraftFromConfig(cfg));
+  const [formError, setFormError] = useState<string | null>(null);
+  const [serverUpdated, setServerUpdated] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const lastSyncedSigRef = useRef(cfgSig);
+  const lastSyncedCfgRef = useRef(cfg);
+  const dirtyRef = useRef(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const dirty = rebalanceDraftDirty(draft, lastSyncedCfgRef.current);
+  dirtyRef.current = dirty;
+
+  // L089：后台轮询更新配置时，若用户正在编辑本地草稿则禁止静默覆盖，提示手动载入最新。
   useEffect(() => {
-    setDraftMode(cfg.mode);
-    setIntervalMin(String(cfg.intervalMin));
-    setMinDriftPct(String(cfg.minDriftPct));
-    setMinDeltaUsd(String(cfg.minDeltaUsd));
-    setSlippageBps(String(cfg.slippageBps));
-    setTierGuard(cfg.tierGuard);
-  }, [cfg.mode, cfg.intervalMin, cfg.minDriftPct, cfg.minDeltaUsd, cfg.slippageBps, cfg.tierGuard]);
+    if (cfgSig === lastSyncedSigRef.current) return;
+    if (!dirtyRef.current) {
+      lastSyncedSigRef.current = cfgSig;
+      lastSyncedCfgRef.current = cfg;
+      setDraft(rebalanceDraftFromConfig(cfg));
+      setServerUpdated(false);
+      setFormError(null);
+    } else {
+      setServerUpdated(true);
+    }
+  }, [cfgSig, cfg]);
+
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+  }, []);
 
   const preview = vm.rebalancePreview;
   const remaining = preview ? Math.min(30, Math.ceil((preview.expiresAt - vm.now) / 1000)) : 0;
   const disabled = vm.busy || vm.unavailable || !state.configured || vm.busyJob || Boolean(reb?.pending);
-  const clamp = (val: number, lim: { min: number; max: number }, fallback: number, integer = false) => {
-    const n = Number.isFinite(val) ? val : fallback;
-    const bounded = Math.max(lim.min, Math.min(lim.max, n));
-    return integer ? Math.round(bounded) : bounded;
-  };
 
-  function saveConfig(enabled: boolean) {
-    void vm.saveRebalanceConfig({
-      enabled,
-      mode: draftMode,
-      windowStartBeforeCloseMin: cfg.windowStartBeforeCloseMin,
-      windowEndBeforeCloseMin: cfg.windowEndBeforeCloseMin,
-      intervalMin: clamp(Number(intervalMin), REBALANCE_LIMITS.intervalMin, DEFAULT_REBALANCE_CONFIG.intervalMin, true),
-      minDriftPct: clamp(Number(minDriftPct), REBALANCE_LIMITS.minDriftPct, DEFAULT_REBALANCE_CONFIG.minDriftPct),
-      minDeltaUsd: clamp(Number(minDeltaUsd), REBALANCE_LIMITS.minDeltaUsd, DEFAULT_REBALANCE_CONFIG.minDeltaUsd),
-      forceDeltaUsd: cfg.forceDeltaUsd,
-      slippageBps: clamp(Number(slippageBps), REBALANCE_LIMITS.slippageBps, DEFAULT_REBALANCE_CONFIG.slippageBps),
-      tierGuard,
-    }, pair);
+  function updateDraft(patch: Partial<RebalanceConfigDraft>) {
+    setFormError(null);
+    setDraft(prev => ({ ...prev, ...patch }));
+  }
+
+  function loadLatestServerConfig() {
+    lastSyncedSigRef.current = cfgSig;
+    lastSyncedCfgRef.current = cfg;
+    setDraft(rebalanceDraftFromConfig(cfg));
+    setServerUpdated(false);
+    setFormError(null);
+  }
+
+  // P2-2：顶部自动调仓开关只切换已保存配置的 enabled，绝不夹带未保存的折叠草稿；开启前强制二次确认。
+  async function toggleEnabled(nextEnabled: boolean) {
+    if (vm.busy || vm.unavailable || !state.configured) return;
+    if (nextEnabled) {
+      const prompt = [
+        '开启后服务将按以下已保存规则自动发起实盘 IOC 调仓委托：',
+        summarizeRebalanceRules(cfg, pair),
+        ...(dirty ? ['注意：折叠区尚有未保存的规则草稿，本次仅按上方已保存规则生效。'] : []),
+      ].join('\n');
+      const ok = await dialog.confirm(prompt, {
+        title: '确认开启自动调仓',
+        confirmLabel: '确认开启自动调仓',
+        tone: 'danger',
+      });
+      if (!ok || !dialog.isAlive()) return;
+    }
+    await vm.saveRebalanceConfig({ ...cfg, enabled: nextEnabled }, pair);
+  }
+
+  async function saveDraftRules() {
+    if (vm.busy || vm.unavailable || !state.configured) return;
+    const parsed = parseRebalanceConfigDraft(draft, cfg, cfg.enabled);
+    if ('error' in parsed) {
+      setFormError(parsed.error);
+      return;
+    }
+    setFormError(null);
+    if (cfg.enabled) {
+      const ok = await dialog.confirm(
+        ['当前自动调仓处于开启状态，保存后将立即按新规则执行实盘调仓：', summarizeRebalanceRules(parsed.config, pair)].join('\n'),
+        { title: '确认更新已启用的调仓规则', confirmLabel: '确认保存规则', tone: 'danger' },
+      );
+      if (!ok || !dialog.isAlive()) return;
+    }
+    const saved = await vm.saveRebalanceConfig(parsed.config, pair);
+    if (saved && dialog.isAlive()) {
+      lastSyncedSigRef.current = configSignature(parsed.config);
+      lastSyncedCfgRef.current = parsed.config;
+      setDraft(rebalanceDraftFromConfig(parsed.config));
+      setServerUpdated(false);
+      setFormError(null);
+    }
+  }
+
+  async function copyPendingId(orderId: string) {
+    const ok = await copyTextSafe(orderId);
+    if (!ok) return;
+    setCopiedId(orderId);
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedId(null), 2_000);
   }
 
   return <div className="cx-rebalance">
@@ -81,7 +173,7 @@ export function CrossExRebalanceCard({
             type="checkbox"
             checked={cfg.enabled}
             disabled={vm.busy || vm.unavailable || !state.configured}
-            onChange={e => saveConfig(e.target.checked)}
+            onChange={e => void toggleEnabled(e.target.checked)}
           />
           <span>{cfg.mode === 'close' ? '收盘自动调仓' : '定时自动调仓'}</span>
         </label>
@@ -130,8 +222,19 @@ export function CrossExRebalanceCard({
     {metrics?.cappedReason && <Callout tone="warning">{metrics.cappedReason}</Callout>}
     {reb?.pending && <Callout tone={reb.pending.conflict ? 'error' : 'warning'}>
       <div className="cx-line">
-        <span>调仓委托待核对：{reb.pending.symbol} {reb.pending.side === 'BUY' ? '买' : '卖'} {reb.pending.qty} 股（原号 {reb.pending.clientOrderId}）。系统不会重复发单。</span>
-        <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable} onClick={() => void vm.reconcileRebalance()}>核对调仓委托</button>
+        <span>调仓委托待核对：{reb.pending.symbol} {reb.pending.side === 'BUY' ? '买' : '卖'} {reb.pending.qty} 股（原号 <code>{reb.pending.clientOrderId}</code>）。系统不会重复发单。</span>
+        <span className="toolbar">
+          <button
+            type="button"
+            className="button secondary"
+            aria-label={'复制调仓原号 ' + reb.pending.clientOrderId}
+            onClick={() => void copyPendingId(reb.pending!.clientOrderId)}
+          >
+            {copiedId === reb.pending.clientOrderId ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+            {copiedId === reb.pending.clientOrderId ? '已复制' : '复制原号'}
+          </button>
+          <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable} onClick={() => void vm.reconcileRebalance()}>核对调仓委托</button>
+        </span>
       </div>
     </Callout>}
     {reb?.lastResult && <small className="muted">
@@ -164,36 +267,46 @@ export function CrossExRebalanceCard({
     </div>}
 
     <details className="cx-advanced">
-      <summary>调仓规则设置（收盘窗口 / 偏离阈值 / 超档保护）</summary>
+      <summary>
+        调仓规则设置（收盘窗口 / 偏离阈值 / 超档保护）
+        {dirty ? <span className="cx-warn"> · 有未保存修改</span> : null}
+      </summary>
+      {serverUpdated && (
+        <div className="cx-line cx-rebalance-sync-note" role="status">
+          <small className="cx-warn">服务端调仓规则已更新，当前保留本地未保存草稿。</small>
+          <button type="button" className="button secondary" onClick={loadLatestServerConfig}>载入最新</button>
+        </div>
+      )}
+      {formError && <p className="err" role="alert">{formError}</p>}
       <div className="cx-rebalance-cfg">
         <label>触发模式
-          <select value={draftMode} onChange={e => setDraftMode(e.target.value as RebalanceConfig['mode'])}>
+          <select value={draft.mode} onChange={e => updateDraft({ mode: e.target.value as RebalanceConfig['mode'] })}>
             <option value="close">美股收盘前（自动含半日市）</option>
             <option value="interval">按固定间隔</option>
           </select>
         </label>
-        {draftMode === 'interval' ? (
-          <label>间隔（分钟）<input inputMode="numeric" maxLength={4} value={intervalMin} onChange={e => setIntervalMin(e.target.value)} /></label>
+        {draft.mode === 'interval' ? (
+          <label>间隔（分钟）<input inputMode="numeric" maxLength={6} value={draft.intervalMin} onChange={e => updateDraft({ intervalMin: e.target.value })} /></label>
         ) : (
           <label>超档保护
-            <select value={tierGuard} onChange={e => setTierGuard(e.target.value as RebalanceConfig['tierGuard'])}>
+            <select value={draft.tierGuard} onChange={e => updateDraft({ tierGuard: e.target.value as RebalanceConfig['tierGuard'] })}>
               <option value="cap">安全封顶不越档（推荐）</option>
               <option value="trim_anchor">反向减锚腿对齐</option>
             </select>
           </label>
         )}
-        <label>最小偏离 (%)<input inputMode="decimal" maxLength={8} value={minDriftPct} onChange={e => setMinDriftPct(e.target.value)} /></label>
-        <label>最小调仓 (USD)<input inputMode="decimal" maxLength={12} value={minDeltaUsd} onChange={e => setMinDeltaUsd(e.target.value)} /></label>
-        <label>IOC 滑点 (bp)<input inputMode="decimal" maxLength={8} value={slippageBps} onChange={e => setSlippageBps(e.target.value)} /></label>
-        {draftMode === 'interval' && (
+        <label>最小偏离 (%)<input inputMode="decimal" maxLength={10} value={draft.minDriftPct} onChange={e => updateDraft({ minDriftPct: e.target.value })} /></label>
+        <label>最小调仓 (USD)<input inputMode="decimal" maxLength={12} value={draft.minDeltaUsd} onChange={e => updateDraft({ minDeltaUsd: e.target.value })} /></label>
+        <label>IOC 滑点 (bp)<input inputMode="decimal" maxLength={10} value={draft.slippageBps} onChange={e => updateDraft({ slippageBps: e.target.value })} /></label>
+        {draft.mode === 'interval' && (
           <label>超档保护
-            <select value={tierGuard} onChange={e => setTierGuard(e.target.value as RebalanceConfig['tierGuard'])}>
+            <select value={draft.tierGuard} onChange={e => updateDraft({ tierGuard: e.target.value as RebalanceConfig['tierGuard'] })}>
               <option value="cap">安全封顶不越档（推荐）</option>
               <option value="trim_anchor">反向减锚腿对齐</option>
             </select>
           </label>
         )}
-        <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable || !state.configured} onClick={() => saveConfig(cfg.enabled)}>
+        <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable || !state.configured} onClick={() => void saveDraftRules()}>
           保存规则
         </button>
       </div>

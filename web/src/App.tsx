@@ -17,6 +17,7 @@ import {
   invalidateOptionsIvDisplay, invalidateOverviewDisplay, invalidateTickerTapeDisplay, invalidateTokenRegimeDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useCoarseNow, useLiveResource,
 } from './use-live-resource.ts';
 import { OverviewPage as OverviewPageBase } from './overview/OverviewPage.tsx';
+import { KillSwitchDialog } from './overview/KillSwitchDialog.tsx';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
 import { attachStepUpHost, failStepUp, type ActiveStepUpPrompt } from './shared/step-up-client.ts';
@@ -27,13 +28,13 @@ const REFRESH_MS = 2_000;
 const READ_TIMEOUT_MS = 10_000;
 
 // The default page (#/, an empty hash and unknown addresses) is 总览驾驶舱 (#/overview, route-parse.ts).
-// OverviewPage is statically bundled so cold open skips extra JS/CSS chunk waterfalls; KillSwitchDialog remains lazy.
+// OverviewPage and KillSwitchDialog are statically bundled so cold open skips extra chunk waterfalls and
+// emergency kill-switch can never fail due to chunk fetch/hash switch errors (P1-2).
 // The shell read below refreshes App every two seconds, and un-memoized pages with it. Trading desks
 // rely on that 2s tick for live countdowns/previews; pure display/status/settings pages are memoized
 // (their props stay stable, and any local time-dependent text uses server timestamps or its own timer).
 const OverviewPage = memo(OverviewPageBase);
 const AnalyticsPage = lazy(() => import('./analytics/AnalyticsPage.tsx').then(m => ({ default: memo(m.AnalyticsPage) })));
-const KillSwitchDialog = lazy(() => import('./overview/KillSwitchDialog.tsx').then(m => ({ default: m.KillSwitchDialog })));
 const AssetPage = lazy(() => import('./asset/AssetPage.tsx').then(m => ({ default: m.AssetPage })));
 const AssetPositions = lazy(() => import('./asset/AssetPositions.tsx').then(m => ({ default: memo(m.AssetPositions) })));
 const MonitorPage = lazy(() => import('./monitor/MonitorPage.tsx').then(m => ({ default: m.MonitorPage })));
@@ -98,6 +99,29 @@ class StepUpModalErrorBoundary extends Component<
   }
   render() {
     return this.state.failed ? null : this.props.children;
+  }
+}
+
+class KillSwitchErrorBoundary extends Component<
+  { onClose: () => void; children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch() { /* render recoverable fallback dialog below */ }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="callout error ks-boundary-fallback" role="alertdialog" aria-label="全局急停异常">
+        <div className="callout-body">
+          <strong>全局急停弹窗渲染异常</strong>
+          <p>请立即重试打开急停弹窗或刷新页面重新载入；如遇紧急止损可直接刷新页面重试。</p>
+        </div>
+        <button type="button" className="button secondary" onClick={() => { this.setState({ failed: false }); }}>重试</button>
+        <button type="button" className="button primary" onClick={() => location.reload()}>刷新页面</button>
+        <button type="button" className="button secondary" onClick={this.props.onClose}>关闭</button>
+      </div>
+    );
   }
 }
 
@@ -342,7 +366,11 @@ export function App() {
         </div>
       </main>
       <AppDialogHost />
-      {killSwitchOpen ? <Suspense fallback={null}><KillSwitchDialog open={killSwitchOpen} onClose={closeKillSwitch} onCompleted={handleKillSwitchDone} onExpired={onExpired} /></Suspense> : null}
+      {killSwitchOpen ? (
+        <KillSwitchErrorBoundary onClose={closeKillSwitch}>
+          <KillSwitchDialog open={killSwitchOpen} onClose={closeKillSwitch} onCompleted={handleKillSwitchDone} onExpired={onExpired} />
+        </KillSwitchErrorBoundary>
+      ) : null}
       <StepUpModalHost />
   </TerminalShell>;
 }

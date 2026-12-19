@@ -1,15 +1,29 @@
 // Builds the service page into web/dist. The service serves it under a CSP without inline scripts or styles, so
 // nothing may be inlined: no module-preload polyfill, no data: assets.
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
+const anySignalBrowser = path.normalize(fileURLToPath(new URL('./src/shared/any-signal-browser.ts', import.meta.url)));
+const anySignalServer = path.normalize(fileURLToPath(new URL('../src/any-signal.mjs', import.meta.url)));
+
+// 仅对共享常量间接牵连的 src/any-signal.mjs 映射到纯浏览器实现，保留对其他误引 node:* 的告警门禁。
+const browserAnySignalPlugin = {
+  name: 'tp-browser-any-signal',
+  enforce: 'pre' as const,
+  resolveId(source: string, importer?: string) {
+    if (!importer || !source.endsWith('any-signal.mjs')) return null;
+    const resolved = path.normalize(path.resolve(path.dirname(importer), source));
+    return resolved === anySignalServer ? anySignalBrowser : null;
+  },
+};
 
 export default defineConfig({
   root,
   base: '/',
-  plugins: [react()],
+  plugins: [browserAnySignalPlugin, react()],
   build: {
     outDir: 'dist',
     emptyOutDir: true,

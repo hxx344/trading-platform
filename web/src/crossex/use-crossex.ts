@@ -436,10 +436,15 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     await write('rebalance', { previewId: rp.previewId });
   });
 
-  const saveRebalanceConfig = (config: RebalanceConfig, pair: PairConfig) => perform(async () => {
-    if (!state || !account || unavailable) return;
-    await write('rebalance-config', { config, activePair: pair });
-  });
+  const saveRebalanceConfig = async (config: RebalanceConfig, pair: PairConfig): Promise<boolean> => {
+    let saved = false;
+    await perform(async () => {
+      if (!state || !account || unavailable) return;
+      await write('rebalance-config', { config, activePair: pair });
+      saved = true;
+    });
+    return saved;
+  };
 
   const reconcileRebalance = () => perform(async () => {
     if (!state || unavailable || !state.rebalance?.pending) return;

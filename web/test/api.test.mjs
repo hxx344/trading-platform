@@ -27,6 +27,9 @@ test('api：只读预览与反查 POST 路由超时不误报实盘未知，空�
     '/api/exdiv-arb/preview/rebalance',
     '/api/exdiv-arb/refresh',
     '/api/funding-arb/refresh',
+    '/api/replay/run',
+    '/api/security/audit/verify',
+    '/api/update/check',
   ];
 
   for (const path of queryPaths) {

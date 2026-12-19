@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { apyxTradeRequests } from '../../src/apyx/http.ts';
+import { crossExTradeRequests } from '../../src/crossex/module.ts';
+import { exdivArbTradeRequests } from '../../src/exdiv-arb/http.ts';
+import { mevTradeRequests } from '../../src/mev/http.ts';
+import { optionsTradeRequests } from '../../src/options/module-http.ts';
 import {
-  acknowledgeTradeRequest, parsePendingTradeRequests, pendingTradeRequests, readTradeRequest,
+  acknowledgeTradeRequest, DomainTradeRejectedError, parsePendingTradeRequests, pendingTradeRequests, readTradeRequest,
   scopeLegacyCrossEx, sessionPending, submitDomainTrade,
 } from '../src/domain-trade-requests.ts';
-import { api } from '../src/api.ts';
+import { api, ApiError } from '../src/api.ts';
+import { DOMAIN_OPERATION_LABELS, domainOperationLabel } from '../src/shared/pending-trade-labels.ts';
+import { StepUpCancelledError } from '../src/shared/step-up-client.ts';
 
 function fixture(t) {
   const values = new Map();
@@ -204,4 +211,95 @@ test('domain-trade-requests 的 readTradeRequest 沿用 12 秒超时并透传 Ab
   const aborted = readTradeRequest('mev', 'live-stop', requestId, controller.signal);
   controller.abort(new DOMException('stopped', 'AbortError'));
   await assert.rejects(aborted, { name: 'AbortError' });
+});
+
+test('P1-1：Step-Up 取消与前置 401/403 拒绝立即释放槽位并原样透传错误，502 与网络错误仍保留原号核对', async t => {
+  const f = fixture(t);
+  const preDispatchErrors = [
+    new StepUpCancelledError('已取消二次校验'),
+    new ApiError('会话已过期', 401, 'unauthorized'),
+    new ApiError('需要二次校验', 403, 'step_up_required'),
+    new ApiError('缺少防跨站请求头', 403, 'csrf'),
+    new ApiError('只读令牌无权操作', 403, 'read_only'),
+  ];
+
+  for (const err of preDispatchErrors) {
+    await assert.rejects(
+      submitDomainTrade('options', 'task-start', async () => { throw err; }, { accepts: () => true }),
+      caught => caught === err,
+    );
+    assert.deepEqual(f.pending('options'), [], `前置拒绝不应残留槽位: ${err.message}`);
+    assert.equal(f.reads.length, 0, '前置拒绝不应发起状态反查');
+  }
+
+  // 槽位已解锁，随后一次正常提交可直接派发成功
+  f.setReply(() => Response.json({ status: 'confirmed' }));
+  const ok = await submitDomainTrade('options', 'task-start', f.send, { accepts: reply => reply?.status === 'confirmed' });
+  assert.equal(ok.state, 'submitted');
+  assert.equal(f.posts.length, 1);
+
+  // 非前置错误（502 / 业务 403）必须保留待核槽位
+  await assert.rejects(
+    submitDomainTrade('apyx', 'unwind', async () => { throw new ApiError('上游网关错误', 502, 'bad_gateway'); }, { accepts: () => true }),
+    /仍在核对原请求/,
+  );
+  assert.equal(f.pending('apyx').length, 1);
+  assert.equal(f.reads.length, 1);
+});
+
+test('P2-1：权威 rejected 回执保留 4xx ApiError 业务原因，CrossEx 非 ApiError 包装仍保持原精确文案', async t => {
+  const f = fixture(t);
+  f.setResolution(() => ({ state: 'rejected', code: 'precondition_failed' }));
+
+  // 4xx ApiError：保留真实业务原因与结构化字段
+  await assert.rejects(
+    submitDomainTrade('exdiv-arb', 'open', async () => {
+      throw new ApiError('可用保证金不足，需 500 USDT', 409, 'insufficient_margin');
+    }, { accepts: () => true }),
+    error => error instanceof DomainTradeRejectedError
+      && error.status === 409
+      && error.code === 'insufficient_margin'
+      && error.rejectionCode === 'precondition_failed'
+      && error.detail === '可用保证金不足，需 500 USDT'
+      && /可用保证金不足，需 500 USDT/.test(error.message),
+  );
+  assert.deepEqual(f.pending('exdiv-arb'), []);
+
+  // CrossEx 包装为普通 Error 时保留精确基础文案，兼容 confirmedRefusal 契约
+  const scope = 'c'.repeat(64);
+  let capturedId = '';
+  await assert.rejects(
+    submitDomainTrade('crossex', 'start', async requestId => {
+      capturedId = requestId;
+      throw new Error('等待核对原请求');
+    }, { sessionScope: scope, accepts: () => true }),
+    error => error instanceof DomainTradeRejectedError
+      && error.detail === undefined
+      && error.message === `原请求 ${capturedId} 已被拒绝，未派发。`,
+  );
+  assert.deepEqual(f.pending('crossex'), []);
+});
+
+test('P2-3：按域隔离操作名称覆盖全部 5 域后端 TradeRequestStatusReader.operations，杜绝跨领域键名串用', () => {
+  const readers = {
+    crossex: crossExTradeRequests(undefined),
+    'exdiv-arb': exdivArbTradeRequests(undefined),
+    apyx: apyxTradeRequests(undefined, undefined),
+    options: optionsTradeRequests(undefined),
+    mev: mevTradeRequests(undefined),
+  };
+  for (const [domain, reader] of Object.entries(readers)) {
+    const map = DOMAIN_OPERATION_LABELS[domain];
+    assert.ok(map, `缺少域 ${domain} 的操作映射`);
+    for (const op of reader.operations) {
+      assert.ok(op in map, `${domain} 缺少后端声明的操作映射：${op}`);
+      assert.notEqual(domainOperationLabel(domain, op), op, `${domain}:${op} 不应裸露英文键名`);
+    }
+  }
+  assert.equal(domainOperationLabel('crossex', 'rebalance'), 'CrossEx 比例调仓');
+  assert.equal(domainOperationLabel('exdiv-arb', 'rebalance'), 'EWY 单腿调仓');
+  assert.notEqual(domainOperationLabel('crossex', 'rebalance'), domainOperationLabel('exdiv-arb', 'rebalance'));
+  assert.equal(domainOperationLabel('crossex', 'rebalance-config'), '自动调仓设置');
+  assert.equal(domainOperationLabel('apyx', 'kyber-cancel-orders'), 'Kyber 批量撤单');
+  assert.equal(domainOperationLabel('apyx', 'kyber-advance-nonce'), 'Kyber 推进 Nonce 作废');
 });

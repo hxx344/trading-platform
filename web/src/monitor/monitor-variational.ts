@@ -4,6 +4,7 @@
 // Changed: the save goes through api() (POST with the page request header instead of PUT); a refused save keeps the
 // service's message, an answer without the service's code counts as unknown; a 409 asks for a reload like the workbench.
 import { ApiError } from '../api.ts';
+import { StepUpCancelledError } from '../shared/step-up-client.ts';
 
 export const VARIATIONAL_SESSION_ENDPOINT = '/api/monitor/oil/exchanges/variational/session';
 export const VARIATIONAL_SESSION_REFRESH_ENDPOINT = '/api/monitor/oil/exchanges/variational/session/refresh';
@@ -88,6 +89,9 @@ export const shownStatus = (view: SessionView, now: number): SessionStatus => vi
 
 /** What a failed save means for the form: the text to show and whether the state must be read again before another save. */
 export function saveFailure(error: unknown): { message: string; reload: boolean } {
+  if (error instanceof StepUpCancelledError) {
+    return { message: error.message, reload: false };
+  }
   // The service always answers a refused save with a code; an answer without one (a gateway's 502 / 504 page) says nothing
   // about whether the save went through.
   if (error instanceof ApiError && error.code) {

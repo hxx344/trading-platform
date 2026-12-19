@@ -213,11 +213,6 @@
 .options-desk .pm-details span { display: block; color: var(--quiet); font-size: 10px; }
 .options-desk .pm-details strong { display: block; margin-top: 6px; font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
 .options-desk .pm-message { grid-column: 1/-1; color: var(--warning); font-size: 11px; }
-.options-desk .notice { position: fixed; bottom: 24px; right: 24px; z-index: 20; width: min(420px, calc(100vw - 32px)); max-height: 65vh; overflow: auto; background: var(--surface-raised); border: 1px solid var(--surface-6); border-radius: 12px; padding: 18px 20px; box-shadow: 0 12px 50px #0008; }
-.options-desk .notice[data-tone="error"] { background: var(--surface-3); border-color: var(--error-border); }
-.options-desk .notice>div { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.options-desk .notice strong { font-size: 13px; font-weight: 550; }
-.options-desk .notice p { color: var(--text-secondary); font-size: 11px; line-height: 1.85; margin: 10px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (min-width: 1550px) {
   .options-desk .chain-table td { font-size: 11px; padding: 12px 8px; }
   .options-desk .chain-table th { font-size: 9px; }

@@ -1,7 +1,6 @@
 // MEV 套利页（docs/mev.md 第 5 节）不依赖 DOM 的部分：页签与地址、读数格式、以太坊主网 PBS 与二期风控参数表单、
 // 远端 Worker 状态门槛、开始实盘的确认文案。由 web/test/mev-form.test.mjs 覆盖。
 import type { EthSubmitMode } from '../../../src/eth/builder-client.ts';
-import { DEFAULT_ETH_BUILDERS, OPTIONAL_ETH_BUILDERS } from '../../../src/eth/endpoints.ts';
 import type { Settings } from '../../../src/mev/risk.ts';
 import type { OpportunityOutcome, SourceKind, TxStatus } from '../../../src/mev/store.ts';
 import type { MevSetupView, MevStateView, MevWorkerView } from '../../../src/mev/views.ts';
@@ -9,7 +8,19 @@ import type { MevTab } from '../route-parse.ts';
 
 export const MEV_BASE = '/api/mev';
 export type { MevTab };
-export { DEFAULT_ETH_BUILDERS, OPTIONAL_ETH_BUILDERS };
+/** 与 src/eth/endpoints.ts 保持一致（由 web/test/mev-form.test.mjs 单测守门，避免前端打包牵入 node:net）。 */
+export const DEFAULT_ETH_BUILDERS = [
+  'https://rpc.titanbuilder.xyz',
+  'https://rpc.beaverbuild.org',
+  'https://relay.flashbots.net',
+  'https://rsync-builder.xyz',
+  'https://rpc.buildernet.org',
+] as const;
+export const OPTIONAL_ETH_BUILDERS = [
+  { url: 'https://rpc.quasar.win', label: 'Quasar' },
+  { url: 'https://rpc.eurekabuilder.xyz', label: 'Eureka' },
+  { url: 'https://flashbots.btcs.com', label: 'Builder+ (BTCS)' },
+] as const;
 
 export const MEV_TABS: readonly { id: MevTab; label: string }[] = [
   { id: 'overview', label: '概览' },

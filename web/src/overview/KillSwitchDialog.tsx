@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { api, ApiError } from '../api.ts';
 import { stamp } from '../labels.ts';
 import { RequestIds } from '../shared/request-ids.ts';
+import { StepUpCancelledError } from '../shared/step-up-client.ts';
 import { Callout } from '../StateViews.tsx';
 import {
   buildKillSwitchBody,
@@ -96,11 +97,11 @@ export function KillSwitchDialog({ open, onClose, onCompleted, onExpired }: Kill
       if (error instanceof ApiError && error.status === 401) {
         onExpired?.();
       }
-      const isSettledHttp = error instanceof ApiError
+      const isSettledHttp = error instanceof StepUpCancelledError || (error instanceof ApiError
         && typeof error.status === 'number'
         && error.status !== 502
         && error.status !== 503
-        && error.status !== 504;
+        && error.status !== 504);
       if (!isSettledHttp) {
         setUnknownRetryHint(true);
       }

@@ -3,8 +3,8 @@ import { encodeBase64 } from 'ethers/utils';
 import { DEX_COMMAND_PATH, canonicalJson, formatDexCommandId, isDexCommandId, isDexOperation, isDexTradeStatus, isPureDexReduction, type DexOperation } from '../../../src/dex/trade-commands.ts';
 import { TRADE_REQUEST_STATUS_PATH, type TradeRequestStatus } from '../../../src/trade-request.ts';
 import { api, ApiError } from '../api.ts';
+import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts';
 import { newRequestId } from '../shared/request-ids.ts';
-import { StepUpCancelledError } from '../shared/step-up-client.ts';
 import { VARLIGHTER_BASE } from './varlighter-form.ts';
 
 type Input = Record<string, unknown>;
@@ -118,17 +118,6 @@ export function dexCommandStatusUrl({ operation, requestId }: PendingDexCommand)
   return `${TRADE_REQUEST_STATUS_PATH}?${new URLSearchParams({ domain: 'dex', operation, requestId })}`;
 }
 
-// P1-9：命中认证/CSRF/只读/二次校验门禁时请求在控制面网关已被拦截、从未转发至 DEX 执行器，
-// 应立即释放本地待核对槽位并向上抛出原始错误，避免用户取消二次校验或会话过期后被误锁。
-const PRE_DISPATCH_FORBIDDEN_CODES = new Set(['step_up_required', 'csrf', 'read_only']);
-
-function isPreDispatchAuthRejection(error: ApiError): boolean {
-  if (error.status === 401) return true;
-  if (error.status !== 403) return false;
-  const code = error.code ?? (error.body as { code?: unknown } | null)?.code;
-  return typeof code === 'string' && PRE_DISPATCH_FORBIDDEN_CODES.has(code);
-}
-
 export async function submitDexCommand(
   operation: DexOperation,
   body: object,
@@ -142,13 +131,13 @@ export async function submitDexCommand(
     pending.clear(requestId);
     return result;
   } catch (error) {
-    if (error instanceof StepUpCancelledError) {
+    if (isPreDispatchAuthRejection(error)) {
       pending.clear(requestId);
       throw error;
     }
     if (error instanceof ApiError) {
       const evidence = error.body as { rejectedRequestId?: unknown; notSentRequestId?: unknown } | null;
-      if (evidence?.rejectedRequestId === requestId || isPreDispatchAuthRejection(error)) {
+      if (evidence?.rejectedRequestId === requestId) {
         pending.clear(requestId);
         throw error;
       }

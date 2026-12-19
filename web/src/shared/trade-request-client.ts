@@ -4,6 +4,7 @@ import {
   type TradeRequestDomain, type TradeRequestRejectionCode, type TradeRequestResolution,
 } from '../../../src/trade-request.ts';
 import { api } from '../api.ts';
+import { isPreDispatchAuthRejection } from './pre-dispatch-rejection.ts';
 import { newRequestId } from './request-ids.ts';
 
 type StorageAccess = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -200,10 +201,42 @@ export function createTradeRequestTracker({
     return answer;
   }
 
-  async function dispatch<T>(record: PendingTradeRequest, send: (requestId: string) => Promise<T>): Promise<TrackedAnswer<T>> {
+  function discardPreDispatch(record: PendingTradeRequest, prior?: PendingTradeRequest) {
+    pending.delete(record.requestId);
+    if (prior && !prior.retained) {
+      const currentPrior = pending.get(prior.requestId);
+      if (currentPrior?.retained) {
+        const { retained: _drop, ...rest } = currentPrior;
+        pending.set(prior.requestId, rest);
+      }
+    }
+    try {
+      const raw = storage().getItem(STORAGE_KEY);
+      const { records: durable } = storedTradeRequests(raw);
+      const next = durable
+        .filter(item => item.requestId !== record.requestId && !settledIds.has(item.requestId))
+        .map(item => {
+          if (prior && !prior.retained && item.requestId === prior.requestId) {
+            const { retained: _drop, ...rest } = item;
+            return rest;
+          }
+          return item;
+        });
+      save(next);
+    } catch { /* keep memory-cleared slot even when sessionStorage is unavailable */ }
+    notify();
+  }
+
+  async function dispatch<T>(record: PendingTradeRequest, send: (requestId: string) => Promise<T>, prior?: PendingTradeRequest): Promise<TrackedAnswer<T>> {
     let value: T;
     try { value = await send(record.requestId); }
-    catch (error) { return { state: 'recovered', request: record, acceptance: await recover(record, error) }; }
+    catch (error) {
+      if (isPreDispatchAuthRejection(error)) {
+        discardPreDispatch(record, prior);
+        throw error;
+      }
+      return { state: 'recovered', request: record, acceptance: await recover(record, error) };
+    }
     finish(record, { state: 'acknowledged', requestId: record.requestId });
     return { state: 'submitted', value };
   }
@@ -265,7 +298,7 @@ export function createTradeRequestTracker({
     if (settled) finished.delete(settled.record.requestId);
     pending.set(record.requestId, record);
     notify();
-    return dispatch(record, send);
+    return dispatch(record, send, prior);
   }
   return {
     submit, recover,

@@ -1,14 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PAIR_PRESETS } from '../../src/crossex/pair.ts';
+import { DEFAULT_REBALANCE_CONFIG, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import {
   allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
-  costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
+  costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, matchedBase, modeLabel,
-  ownershipError, positionMetrics, positionRiskThermometer, previewLimits, refusalHint, remainingMargin, residualSummary,
+  ownershipError, parseRebalanceConfigDraft, positionMetrics, positionRiskThermometer, previewLimits, rebalanceDraftDirty,
+  rebalanceDraftFromConfig, refusalHint, remainingMargin, residualSummary,
   resolveConflictTarget, resolveConflictTargets, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summarizeLegFunding,
   summary, switchToQuantityPatch, toClose, toPlan, truncatedReasonText, tryConvertAmountToShares, unmatchedReasonText,
 } from '../src/crossex/crossex-form.ts';
@@ -1385,4 +1386,100 @@ test('按金额折算分批、切换补丁与总量/单批提示分离（含失�
   });
   assert.equal(emptyView.totalQty, '—');
   assert.equal(emptyView.batchQty, '—');
+});
+
+test('P2-7 & #57：全量 409/503 refusalHints 对齐与错误码严格隔离（防反射输入污染）', () => {
+  // P2-7 非 precondition_failed 专用状态码仅命中精确文案
+  assert.match(refusalHint(409, 'request_reused', '请求编号已被其他操作使用') ?? '', /请求编号已被其他操作使用/);
+  assert.equal(refusalHint(409, 'request_reused', '当前杠杆已变化，请重新核对'), undefined);
+  assert.match(refusalHint(409, 'preview_failed', '无法核实 CrossEx 账户或市场数据，请检查页面状态') ?? '', /市场数据/);
+  assert.match(refusalHint(409, 'balance_preview_failed', '无法核实 CrossEx 账户或盘口数据，请检查页面状态') ?? '', /盘口数据/);
+  assert.match(refusalHint(409, 'rebalance_preview_failed', '无法核实 CrossEx 账户或调仓行情数据，请检查页面状态') ?? '', /调仓行情数据/);
+  assert.match(refusalHint(503, 'busy', '原请求仍在处理中，请稍候核对') ?? '', /仍在处理中/);
+  assert.equal(refusalHint(409, 'busy', '原请求仍在处理中，请稍候核对'), undefined);
+  assert.equal(refusalHint(503, 'busy', '原请求仍在处理中，请稍候核对 + injected'), undefined);
+
+  // #57 新增静态 409/阻断文案
+  const batch1Static = [
+    '当前偏离度在死区内，无需调仓',
+    '缺少账户、对冲腿实时杠杆或风险档位，禁止加仓调仓',
+    '调仓委托身份、数量或回执与本地记录不符，请人工核对',
+    '调仓委托存在冲突证据，不能自动结清，请人工核对或在外部全平满 120 秒后交接',
+    '待核调仓委托原号不符、仍在等待期或已有受理证据，不能归档',
+    '仅可在待核调仓委托处于冲突态且满 120 秒时执行冲突交接',
+    '调仓方向、合约或只减属性已变化，请重新预览',
+    '合约规则缺失，请重新预览',
+    '最新盘口已超出调仓预览保护价，请重新预览',
+    '单腿持仓残缺，请核对持仓并手动平仓或补齐',
+    '无法核实已有仓位或计划仓位的保证金档位',
+    '任务已暂停、停止或被急停抢占，取消发单',
+    '委托状态已变化，拒绝发单',
+  ];
+  for (const text of batch1Static) {
+    assert.ok(refusalHint(409, 'precondition_failed', text), `缺少静态提示: ${text}`);
+  }
+
+  // #57 新增动态 409 文案
+  const batch1Dynamic = [
+    '对冲腿盘口在滑点保护价 130.5 内深度不足（可成交 12.5 / 需 20）',
+    '锚腿盘口在滑点保护价 6.45 内深度不足（可成交 5 / 需 10）',
+    '主腿 交易所 DERIBIT 暂未接入公开盘口行情，暂不支持选择或交易',
+    'DERIBIT 暂未接入公开盘口行情，暂不支持预览与下单',
+    '交易所 KRAKEN 暂未接入公开盘口行情，暂不支持查询或交易',
+    '无法按每批上限拆分，主腿每批至少 2.5 股（含双腿最小量与最低名义额）',
+    'GATE EWY 持仓杠杆上限无效，请刷新后核对',
+    'BINANCE KORU 总仓位超出风险档位或杠杆无效',
+    'HYPERLIQUID EWY 仅支持逐仓模式，账户未检测到对应保证金币种 USDC',
+    '可用保证金不足（含剩余计划、手续费与最坏浮亏）：需约 1200.5，当前 800.2',
+    'GATE EWY 夹紧挂单价后低于最低名义额要求，请增大每批股数',
+    'BINANCE KORU 无法计算安全 Maker 挂单价',
+  ];
+  for (const text of batch1Dynamic) {
+    assert.ok(refusalHint(409, 'precondition_failed', text), `缺少动态提示: ${text}`);
+    assert.equal(refusalHint(409, 'precondition_failed', text + ' <script>'), undefined, `必须拒绝拼接后缀: ${text}`);
+  }
+});
+
+test('P1-14：estimateDraftBatchUsd 对同标的 1:1 双向组合按单边计一次（与 makerLeg=B 后端同口径），异标的 1:3 按双腿合计', () => {
+  const legacyPair = PAIR_PRESETS.find(p => p.id === 'gate-bn-koru-1x');
+  const crossPair = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x');
+  const sameMkt = {
+    gate: { venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', mark: '10' },
+    short: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', mark: '10.1' },
+  };
+  // 同标的 1:1 双向（100 股）：单边较大值为 1010 USD，严禁误算 2010 USD（2×）
+  assert.equal(estimateDraftBatchUsd(legacyPair, '100', sameMkt, null), 1010);
+
+  // 异标的 1:3 名义（100 股 KORU @ $10 = $1000，对冲 3× EWY = $3000 -> 合计 $4000）
+  const crossMkt = {
+    gate: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', mark: '10' },
+    short: { venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', mark: '50' },
+  };
+  assert.equal(estimateDraftBatchUsd(crossPair, '100', crossMkt, null), 4000);
+});
+
+test('P2-2：自动调仓草稿严格校验（空值/非法值/越界显式报错不静默截断）与脏态检测', () => {
+  const base = { ...DEFAULT_REBALANCE_CONFIG };
+  const initial = rebalanceDraftFromConfig(base);
+  assert.equal(rebalanceDraftDirty(initial, base), false);
+  assert.equal(rebalanceDraftDirty({ ...initial, minDriftPct: '3.5' }, base), true);
+
+  const valid = parseRebalanceConfigDraft({ ...initial, mode: 'interval', intervalMin: '30', minDriftPct: '2.5', minDeltaUsd: '100', slippageBps: '25' }, base, true);
+  assert.ok('config' in valid);
+  assert.equal(valid.config.enabled, true);
+  assert.equal(valid.config.intervalMin, 30);
+  assert.equal(valid.config.minDriftPct, 2.5);
+
+  for (const [label, patch] of [
+    ['空偏离', { minDriftPct: '' }],
+    ['空白间隔', { intervalMin: '   ' }],
+    ['小数间隔', { intervalMin: '15.5' }],
+    ['间隔低于下限', { intervalMin: '1' }],
+    ['偏离越上限', { minDriftPct: '999' }],
+    ['负数滑点', { slippageBps: '-1' }],
+    ['科学计数法', { minDeltaUsd: '1e3' }],
+  ]) {
+    const res = parseRebalanceConfigDraft({ ...initial, ...patch }, base, false);
+    assert.ok('error' in res, `${label} 必须报错而非静默截断`);
+  }
 });

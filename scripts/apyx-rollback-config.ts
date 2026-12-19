@@ -12,7 +12,9 @@ import {
   closeSync,
   copyFileSync,
   existsSync,
+  fchownSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -72,6 +74,10 @@ export interface ApyxRollbackConfigOptions {
   backupDir?: string;
   /** 允许在存在 -shm（疑似服务仍在运行）时强制继续；默认 false，遵循 L063 要求先停服再改库。 */
   allowActiveShm?: boolean;
+  /** 仅用于测试或明确确认非特权场景；默认禁止以 root（uid=0）直接改写服务数据目录。 */
+  allowRoot?: boolean;
+  /** 可选注入当前 UID（供跨平台单测覆盖 root 误跑保护，默认 process.getuid?.()）。 */
+  currentUid?: number;
   now?: () => number;
 }
 
@@ -150,8 +156,19 @@ function copyFileExclusive0600(src: string, dst: string): void {
 export function writeJsonAtomic0600(
   filePath: string,
   payload: Record<string, unknown>,
-  ops: { chmod?: typeof chmodSync; rename?: typeof renameSync } = {},
+  ops: { chmod?: typeof chmodSync; rename?: typeof renameSync; fchown?: typeof fchownSync; lstat?: typeof lstatSync; currentUid?: number } = {},
 ): void {
+  const lstatFn = ops.lstat ?? lstatSync;
+  let origOwner: { uid: number; gid: number } | null = null;
+  try {
+    const st = lstatFn(filePath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`拒绝覆盖符号链接：${filePath}`);
+    }
+    origOwner = { uid: st.uid, gid: st.gid };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const content = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   let fd: number | null = openSync(tmpPath, 'wx', 0o600);
@@ -159,6 +176,13 @@ export function writeJsonAtomic0600(
     let offset = 0;
     while (offset < content.length) {
       offset += writeSync(fd, content, offset, content.length - offset);
+    }
+    if (origOwner && (ops.fchown || process.platform !== 'win32')) {
+      const uid = ops.currentUid ?? process.getuid?.();
+      const gid = process.getgid?.();
+      if (ops.fchown || uid === 0 || (uid !== undefined && gid !== undefined && origOwner.uid === uid && origOwner.gid === gid)) {
+        (ops.fchown ?? fchownSync)(fd, origOwner.uid, origOwner.gid);
+      }
     }
     fsyncSync(fd);
     closeSync(fd);
@@ -637,8 +661,18 @@ export function rollbackApyxConfigForTarget(options: ApyxRollbackConfigOptions):
   if (!existsSync(dataDir)) {
     throw new Error(`数据目录不存在：${dataDir}`);
   }
+  const dirStat = lstatSync(dataDir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`数据目录不能是符号链接且须为普通目录：${dataDir}`);
+  }
   const target: ApyxRollbackTarget = options.target ?? 'v0.205.0';
   const dryRun = options.dryRun === true;
+  const currentUid = options.currentUid ?? process.getuid?.();
+  if (currentUid === 0 && !dryRun && options.allowRoot !== true) {
+    throw new Error(
+      '禁止以 root（uid=0）直接执行离线回滚写入（会把钱包与 SQLite 属主改写为 root:root 导致服务无法启动）；请切换为数据目录属主后执行（如 sudo -u trading-platform node scripts/apyx-rollback-config.ts ...）',
+    );
+  }
   const allowActiveShm = options.allowActiveShm === true;
   const stamp = formatStamp((options.now ?? Date.now)());
   const backupDir = resolve(options.backupDir ?? join(dataDir, 'apyx-rollback-backups'));

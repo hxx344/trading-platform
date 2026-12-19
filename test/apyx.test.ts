@@ -2556,6 +2556,30 @@ test('P1-16 + P2-7 scripts/apyx-rollback-config.ts：钱包清理、apyusd-apxus
     assert.equal(again.flashLoopWallet.changed, false);
     assert.equal(again.flashLoop.changed, false);
     assert.equal(again.backupDir, null);
+
+    // 5) P2-8：root（uid=0）防误跑保护与 writeJsonAtomic0600 属主保留 + 符号链接拒绝
+    assert.throws(
+      () => rollbackApyxConfigToV0205({ dataDir: dir, backupDir, currentUid: 0 }),
+      /禁止以 root/,
+      'root 身份非 dry-run 执行必须被拒绝',
+    );
+    assert.doesNotThrow(
+      () => rollbackApyxConfigToV0205({ dataDir: dir, backupDir, dryRun: true, currentUid: 0 }),
+      'dry-run 只读预检仍可运行',
+    );
+    const chowned: Array<[number, number]> = [];
+    writeJsonAtomic0600(execWalletPath, { mode: 'eoa', rpcUrl: 'https://rpc-keep-owner.example' }, {
+      lstat: (() => ({ isSymbolicLink: () => false, uid: 1001, gid: 1002 })) as never,
+      fchown: ((_fd: number, uid: number, gid: number) => { chowned.push([uid, gid]); }) as never,
+      currentUid: 0,
+    });
+    assert.deepEqual(chowned, [[1001, 1002]], '原子写回须保留既有文件属主 (uid, gid)');
+    assert.throws(
+      () => writeJsonAtomic0600(execWalletPath, { mode: 'eoa' }, {
+        lstat: (() => ({ isSymbolicLink: () => true, uid: 1001, gid: 1002 })) as never,
+      }),
+      /拒绝覆盖符号链接/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

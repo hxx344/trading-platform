@@ -254,6 +254,13 @@ wait_receiver() {
   done
   return 1
 }
+restore_atomic() {
+  local src=$1 dst=$2 tmp
+  tmp=$(mktemp "${dst%/*}/.restore.XXXXXXXX") || return 1
+  if cp -p -- "$src" "$tmp" && sync "$tmp" && mv -Tf -- "$tmp" "$dst"; then return 0; fi
+  rm -f -- "$tmp" || true
+  return 1
+}
 restore() {
   local index target name old_address failed=0 files_failed=0
   local -a restored=()
@@ -263,7 +270,7 @@ restore() {
   done
   for index in "${!targets[@]}"; do
     target=${targets[$index]}
-    if [[ -f $backup/$index ]]; then cp -p -- "$backup/$index" "$target" || files_failed=1
+    if [[ -f $backup/$index ]]; then restore_atomic "$backup/$index" "$target" || files_failed=1
     else rm -f -- "$target" || files_failed=1; fi
   done
   ((files_failed == 0)) && systemctl daemon-reload || return 1

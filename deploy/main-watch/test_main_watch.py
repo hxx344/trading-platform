@@ -458,6 +458,57 @@ class HeartbeatEndToEndTests(unittest.TestCase):
             self.assertFalse(os.path.exists(target + '.tmp'))
             self.assertEqual(watch.load_state(target), {'round': 7, 'ok': True})
 
+    def test_http_clients_refuse_redirects_without_leaking_headers_or_payloads(self):
+        trap_hits = []
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == '/trap':
+                    trap_hits.append(('GET', dict(self.headers)))
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                self.send_response(302)
+                self.send_header('Location', f'http://127.0.0.1:{self.server.server_port}/trap')
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                body = self.rfile.read(length) if length else b''
+                if self.path == '/trap':
+                    trap_hits.append(('POST', dict(self.headers), body))
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"code":0}')
+                    return
+                self.send_response(302)
+                self.send_header('Location', f'http://127.0.0.1:{self.server.server_port}/trap')
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), RedirectHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = f'http://127.0.0.1:{srv.server_port}'
+
+        self.assertEqual(watch.probe(f'{base}/redirect', 5), 'HTTP 302')
+        with self.assertRaises(urllib.error.HTTPError) as hb_err:
+            watch.send_heartbeat({
+                'url': f'{base}/heartbeat-redirect',
+                'token': 't' * 40,
+                'ready': f'{base}/redirect',
+                'timeout': 5,
+            })
+        self.assertEqual(hb_err.exception.code, 302)
+        with self.assertRaises(urllib.error.HTTPError) as wh_err:
+            watch.send({'webhook': f'{base}/webhook-redirect', 'secret': 'topsecret'}, 'alert line', timeout=5)
+        self.assertEqual(wh_err.exception.code, 302)
+        self.assertEqual(trap_hits, [], '禁止跟随 HTTP 重定向并向跳转目标泄露签名或 Webhook 载荷')
+
 
 if __name__ == '__main__':
     unittest.main()

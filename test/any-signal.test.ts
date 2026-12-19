@@ -152,3 +152,59 @@ test('服务端代码不直接调用 AbortSignal.any（改用 src/any-signal.mjs
     .filter(file => !['src/any-signal.mjs', 'src/any-signal.d.mts'].includes(file) && /AbortSignal\.any\s*\(/.test(readFileSync(`${root}/${file}`, 'utf8')));
   assert.deepEqual(offenders, []);
 });
+
+test('P2-5: 无超时链式信号（s1 脱离作用域仅末端挂监听）强制 GC 后仍可准确中止，且 { signal } 自动摘除后不泄漏', { timeout: 15_000 }, async () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc') as () => void;
+
+  // 1. Chained untimed signals: root -> s1 -> s2 -> s3; intermediate s1 & s2 leave scope, only s3 has listener.
+  const root = new AbortController();
+  let abortedCount = 0;
+  const chainedPending = Array.from({ length: 40 }, () => new Promise<unknown>(resolve => {
+    const leaf = (() => {
+      const s1 = anySignal([root.signal, new AbortController().signal]);
+      const s2 = anySignal([s1, new AbortController().signal]);
+      return anySignal([s2]);
+    })();
+    leaf.addEventListener('abort', () => { abortedCount += 1; resolve(leaf.reason); }, { once: true });
+  }));
+  for (let i = 0; i < 4; i++) { gc(); await settle(20); }
+  root.abort('chained-stop');
+  const reasons = await Promise.all(chainedPending);
+  assert.equal(abortedCount, 40, '中间无超时信号 GC 后不得丢失中止传播');
+  assert.deepEqual(new Set(reasons), new Set(['chained-stop']));
+
+  // 2. Untimed s1 feeding timed s2: s1 leaves scope, GC runs, root abort still reaches s2.
+  const root2 = new AbortController();
+  const timedLeaf = (() => {
+    const s1 = anySignal([root2.signal]);
+    return anySignal([s1], 60_000);
+  })();
+  let timedAborted = false;
+  timedLeaf.addEventListener('abort', () => { timedAborted = true; }, { once: true });
+  for (let i = 0; i < 4; i++) { gc(); await settle(20); }
+  root2.abort('timed-chain-stop');
+  assert.equal(timedLeaf.aborted, true);
+  assert.equal(timedLeaf.reason, 'timed-chain-stop');
+  assert.equal(timedAborted, true);
+
+  // 3. addEventListener(..., { signal: cancel.signal }) releases link.held once cancel aborts (no leak).
+  const stopped = new AbortController();
+  const heap = async () => { for (let i = 0; i < 3; i++) { gc(); await settle(20); } return process.memoryUsage().heapUsed; };
+  const round = async () => {
+    for (let i = 0; i < 20_000; i++) {
+      const s1 = anySignal([stopped.signal]);
+      const s2 = anySignal([s1]);
+      const cancel = new AbortController();
+      s2.addEventListener('abort', () => {}, { signal: cancel.signal });
+      cancel.abort();
+    }
+    await settle(0);
+  };
+  await round();
+  const before = await heap();
+  for (let i = 0; i < 3; i++) { await round(); await heap(); }
+  const grown = (await heap()) - before;
+  assert.ok(grown < 20 * 2 ** 20, `6 万轮 { signal } 注册并取消后堆增长 ${(grown / 2 ** 20).toFixed(1)} MiB，存在 link.held 泄漏`);
+  stopped.abort('cleanup');
+});

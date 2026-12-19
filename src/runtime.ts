@@ -86,6 +86,11 @@ export interface RunOptions {
    * 0 closes at once: a write in flight then ends unknown and the next instance checks it.
    */
   drainMs?: number;
+  /**
+   * Bounded grace after executor.close() for any loop that outlasted drainMs (or when drainMs === 0) so store.close()
+   * and process exit stay well within systemd TimeoutStopSec. Defaults to 2_500 ms.
+   */
+  postDrainGraceMs?: number;
 }
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -95,7 +100,7 @@ export function checkSocketOptions(socketPath: string, port: number): void {
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('使用 --socket 时需要有效的页面端口');
 }
 
-export function runExecutor({ executor, store, dir, port, socketPath, executionBuild, configBuild, listen, password, listenRetry, page, app, sessions, imports, readTokens, security, views, moduleHttp, tradeRequests, shell, passes = ['jobs'], startedMessage, background, onStatusSource, onStopping, onStopped, log = line => process.stderr.write(`${line}\n`), drainMs = 0 }: RunOptions): { shutdown(reason?: string, detail?: string): Promise<void>; done: Promise<void> } {
+export function runExecutor({ executor, store, dir, port, socketPath, executionBuild, configBuild, listen, password, listenRetry, page, app, sessions, imports, readTokens, security, views, moduleHttp, tradeRequests, shell, passes = ['jobs'], startedMessage, background, onStatusSource, onStopping, onStopped, log = line => process.stderr.write(`${line}\n`), drainMs = 0, postDrainGraceMs = 2_500 }: RunOptions): { shutdown(reason?: string, detail?: string): Promise<void>; done: Promise<void> } {
   if (socketPath !== undefined) checkSocketOptions(socketPath, port);
   let stopping = false;
   let finished!: () => void;
@@ -227,20 +232,40 @@ export function runExecutor({ executor, store, dir, port, socketPath, executionB
     clearInterval(walCheck);
     closeListener();
     for (const wake of [...sleepers]) wake();
+    let drained = true;
     if (drainMs > 0 && !executor.retired) {
       // Sends already out finish and are written; nothing new goes out meanwhile.
       executor.stopSending();
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const drained = await Promise.race([Promise.all(loops).then(() => true), new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), drainMs); })]);
+      drained = await Promise.race([
+        Promise.all(loops).then(() => true),
+        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), drainMs); }),
+      ]);
       clearTimeout(timer);
-      if (!drained) log(`停止时等待 ${drainMs / 1000} 秒后仍有循环未结束，直接关闭；进行中的写入由下次启动核对`);
+      if (!drained) log(`停止时等待 ${drainMs / 1000} 秒后仍有循环未结束，进入有界收尾；进行中的写入由下次启动核对`);
     }
-    clearInterval(heartbeat);
-    executor.close();
-    await Promise.all(loops);
     const lateLeaseLoss = reason === 'lease-lost' ? null : executor.leaseLossDetail ?? null;
     if (lateLeaseLoss) log(lateLeaseLoss);
+    // Run external module teardown & alert flush BEFORE releasing the SQLite writer lease so a restarted instance
+    // cannot seize the lease while external modules are still stopping.
     try { await onStopped?.(lateLeaseLoss); } catch (error) { log(`停止收尾失败：${message(error)}`); }
+    clearInterval(heartbeat);
+    executor.close();
+    if (!drained || drainMs <= 0) {
+      const graceMs = Math.max(0, postDrainGraceMs);
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const exited = await Promise.race([
+        Promise.all(loops).then(() => true),
+        new Promise<false>(resolve => {
+          graceTimer = setTimeout(() => resolve(false), graceMs);
+          graceTimer.unref?.();
+        }),
+      ]);
+      clearTimeout(graceTimer);
+      if (!exited) log(`停止宽限 ${graceMs / 1000} 秒后仍有循环未退出，跳过继续等待并关闭数据库`);
+    } else {
+      await Promise.all(loops);
+    }
     store.close();
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);

@@ -828,19 +828,37 @@ export function openAlertFallback(dir: string, {
     } catch (failure) {
       throw new Error(sanitizeSecretsInText(failure instanceof Error ? failure.message : String(failure), whSecrets));
     }
-    const raw = await readBoundedText(response, MAX_RESPONSE_BYTES).catch(() => '');
+    let raw: string;
+    try {
+      raw = await readBoundedText(response, MAX_RESPONSE_BYTES);
+    } catch (failure) {
+      if (!response.ok) {
+        throw new Error(`备用 Webhook（${validated.hostname}）返回 HTTP ${response.status}`);
+      }
+      throw new Error(
+        `备用 Webhook（${validated.hostname}）读取响应体失败：${sanitizeSecretsInText(failure instanceof Error ? failure.message : String(failure), whSecrets).slice(0, 120)}`,
+      );
+    }
     if (!response.ok) {
       throw new Error(`备用 Webhook（${validated.hostname}）返回 HTTP ${response.status}`);
     }
-    // 飞书/钉钉/企业微信等返回 HTTP 200 时核对业务码。
+    // 飞书/Lark/钉钉/企业微信等返回 HTTP 200 时强制要求合法 JSON 对象且整数业务码 === 0（fail-closed，防止网关 HTML/空体/截断误判送达）。
     const host = validated.hostname.toLowerCase();
     if (host === 'open.feishu.cn' || host === 'open.larksuite.com' || host === 'oapi.dingtalk.com' || host === 'qyapi.weixin.qq.com') {
-      let parsed: { code?: unknown; StatusCode?: unknown; errcode?: unknown; msg?: unknown; errmsg?: unknown } = {};
-      try { parsed = JSON.parse(raw) as typeof parsed; } catch { /* ignore */ }
-      const biz = parsed.code ?? parsed.StatusCode ?? parsed.errcode;
-      if (biz !== undefined && biz !== 0) {
-        const msg = typeof parsed.msg === 'string' ? parsed.msg : typeof parsed.errmsg === 'string' ? parsed.errmsg : '';
-        throw new Error(`备用 Webhook（${host}）返回业务码 ${String(biz)}${msg ? ` ${sanitizeSecretsInText(msg, whSecrets).slice(0, 80)}` : ''}`);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new Error(`备用 Webhook（${host}）返回非 JSON 响应体`);
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`备用 Webhook（${host}）返回异常 JSON 结构`);
+      }
+      const obj = parsed as { code?: unknown; StatusCode?: unknown; errcode?: unknown; msg?: unknown; errmsg?: unknown };
+      const biz = obj.code ?? obj.StatusCode ?? obj.errcode;
+      if (typeof biz !== 'number' || !Number.isInteger(biz) || biz !== 0) {
+        const msg = typeof obj.msg === 'string' ? obj.msg : typeof obj.errmsg === 'string' ? obj.errmsg : '';
+        throw new Error(`备用 Webhook（${host}）返回业务码 ${biz === undefined ? '缺失' : String(biz)}${msg ? ` ${sanitizeSecretsInText(msg, whSecrets).slice(0, 80)}` : ''}`);
       }
     }
   }

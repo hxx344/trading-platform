@@ -13,7 +13,7 @@ import { optionalSourceText, withDatabasePath } from '../src/service/workbench-s
 import { submitImportRequest } from '../src/service/import-channel.ts';
 import { REQUEST_FILE, RESULT_FILE, RUNNING_STALE_MS, parseImportBody, parseImportRequest, readImportResult } from '../src/service/import-handoff.ts';
 import { takeImportRequest, writeImportResult } from '../src/service/import-helper-channel.ts';
-import { assertNonRootOwner, runImportHelper } from '../src/service/import-helper.ts';
+import { assertNonRootOwner, runImportHelper, systemdRestart } from '../src/service/import-helper.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { addressOf } from '../src/aster/eip712.ts';
 
@@ -438,4 +438,189 @@ test('页面导入助手：root 身份下拒绝由 root 拥有的数据目录，
       /属主不能是 root/,
     );
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('P1-B5: systemdRestart 拒绝符号链接 access-url、同秒未更新假阳性与 MainPID 变化，仅在 mtimeMs 严格递增且 PID 稳定时返回 true', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tp-systemd-restart-'));
+  const dataDir = join(root, 'data');
+  mkdirSync(dataDir);
+  const accessUrl = join(dataDir, 'access-url');
+  const logs: string[] = [];
+  let nowMs = 1_770_000_000_100;
+
+  try {
+    // 1) Same-second unchanged access-url MUST fail (no false positive from second-level truncation).
+    writeFileSync(accessUrl, 'http://127.0.0.1:4720/login?token=old\n');
+    const unchanged = systemdRestart('trading-platform.service', dataDir, line => logs.push(line), {
+      now: () => nowMs,
+      sleepFn: async ms => { nowMs += ms; },
+      waitMs: 1_500,
+      holdMs: 500,
+      pollMs: 500,
+      ctl: (...args) => {
+        if (args[0] === 'show' && args[2] === 'ActiveState') return { status: 0, stdout: 'active\n' };
+        if (args[0] === 'show' && args[2] === 'MainPID') return { status: 0, stdout: '1234\n' };
+        if (args[0] === 'show' && args[2] === 'NRestarts') return { status: 0, stdout: '0\n' };
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(await unchanged(), false, '同秒未更新的 access-url 不得假阳性通过');
+
+    // 2) Symlink access-url MUST be rejected immediately via lstatSync (L201).
+    const external = join(root, 'external-target');
+    writeFileSync(external, 'recent');
+    rmSync(accessUrl, { force: true });
+    let symlinkCreated = false;
+    try {
+      const { symlinkSync } = await import('node:fs');
+      symlinkSync(external, accessUrl);
+      symlinkCreated = true;
+    } catch { /* Windows without symlink privilege */ }
+    if (symlinkCreated) {
+      let restarted = 0;
+      const symRestart = systemdRestart('trading-platform.service', dataDir, line => logs.push(line), {
+        now: () => nowMs,
+        sleepFn: async ms => { nowMs += ms; },
+        waitMs: 1_000,
+        holdMs: 200,
+        pollMs: 200,
+        ctl: (...args) => {
+          if (args[0] === 'restart') restarted += 1;
+          return { status: 0, stdout: 'active\n', stderr: '' };
+        },
+      });
+      assert.equal(await symRestart(), false, '符号链接 access-url 必须被拒绝');
+      assert.equal(restarted, 0, '重启前发现符号链接 access-url 应直接拒绝');
+      rmSync(accessUrl, { force: true });
+    }
+
+    // 3) MainPID changes during holdMs -> MUST fail even when ActiveState=active & NRestarts unchanged.
+    const { utimesSync } = await import('node:fs');
+    writeFileSync(accessUrl, 'old');
+    utimesSync(accessUrl, new Date(1_770_000_000_000), new Date(1_770_000_000_000));
+    let pidChecks = 0;
+    const unstablePid = systemdRestart('trading-platform.service', dataDir, line => logs.push(line), {
+      now: () => nowMs,
+      sleepFn: async ms => {
+        nowMs += ms;
+        // Write a strictly newer access-url on first poll.
+        if (pidChecks === 0) {
+          writeFileSync(accessUrl, 'new');
+          utimesSync(accessUrl, new Date(1_770_000_000_500), new Date(1_770_000_000_500));
+        }
+      },
+      waitMs: 2_000,
+      holdMs: 500,
+      pollMs: 500,
+      ctl: (...args) => {
+        if (args[0] === 'show' && args[2] === 'ActiveState') return { status: 0, stdout: 'active\n' };
+        if (args[0] === 'show' && args[2] === 'MainPID') {
+          pidChecks += 1;
+          return { status: 0, stdout: pidChecks === 1 ? '2001\n' : '2002\n' };
+        }
+        if (args[0] === 'show' && args[2] === 'NRestarts') return { status: 0, stdout: '0\n' };
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(await unstablePid(), false, '观察期内 MainPID 变更必须判失败');
+
+    // 4) Strictly newer regular access-url + stable MainPID -> returns true.
+    utimesSync(accessUrl, new Date(1_770_000_000_000), new Date(1_770_000_000_000));
+    let wroteNew = false;
+    const healthy = systemdRestart('trading-platform.service', dataDir, line => logs.push(line), {
+      now: () => nowMs,
+      sleepFn: async ms => {
+        nowMs += ms;
+        if (!wroteNew) {
+          wroteNew = true;
+          writeFileSync(accessUrl, 'fresh');
+          utimesSync(accessUrl, new Date(1_770_000_000_750), new Date(1_770_000_000_750));
+        }
+      },
+      waitMs: 2_000,
+      holdMs: 500,
+      pollMs: 500,
+      ctl: (...args) => {
+        if (args[0] === 'show' && args[2] === 'ActiveState') return { status: 0, stdout: 'active\n' };
+        if (args[0] === 'show' && args[2] === 'MainPID') return { status: 0, stdout: '3001\n' };
+        if (args[0] === 'show' && args[2] === 'NRestarts') return { status: 0, stdout: '0\n' };
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(await healthy(), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('P2-7: import-helper 在 plan.config.monitor.perpetual 未启用时绝不暂存合约价差待载入文件', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tp-import-p27-'));
+  const dir = join(root, 'handoff');
+  const confDir = join(root, 'conf');
+  const dataDir = join(root, 'data');
+  const wbData = join(root, 'wb-data');
+  const wbPerp = join(wbData, 'modules', 'monitor', 'perpetual');
+  const wbEnv = join(root, 'workbench.env');
+  mkdirSync(dir); mkdirSync(confDir); mkdirSync(dataDir); mkdirSync(wbPerp, { recursive: true });
+  const configFile = join(confDir, 'config.json');
+  const secretsFile = join(confDir, 'secrets.json');
+  // Existing service config has monitor enabled for oil ONLY (no monitor.perpetual!).
+  writeFileSync(configFile, JSON.stringify({ secretsFile, pairs: [], monitor: { oil: {} } }, null, 2) + '\n');
+  writeFileSync(secretsFile, JSON.stringify({ accounts: {} }, null, 2) + '\n');
+  writeFileSync(wbEnv, `DATA_DIR=${wbData}\n`);
+  writeFileSync(join(wbPerp, 'opportunity-alerts.json'), JSON.stringify({ version: 1, revision: 2, config: { enabled: false, rules: [] }, ruleStates: {}, history: [] }));
+  const pendingFile = join(dataDir, 'perpetual-alerts.import.json');
+  try {
+    // 1) When plan.config.monitor omits perpetual (e.g. monitor update skipped), MUST NOT stage pending file.
+    submitImportRequest(dir, { action: 'import', pairs: [], monitor: true, monitorSettings: true });
+    const handledBlocked = await runImportHelper({
+      dir,
+      configFile,
+      dataDir,
+      workbenchEnv: wbEnv,
+      workbenchData: wbData,
+      checkHandoffDir: () => {},
+      readOwner: statSync,
+      checkConfig: () => 'ok',
+      restart: async () => true,
+      log: () => {},
+      planImport: (existing, opts) => {
+        const real = planImport(existing, opts);
+        const strippedMonitor = { ...(real.config.monitor as Record<string, unknown>) };
+        delete strippedMonitor.perpetual;
+        return {
+          ...real,
+          config: { ...real.config, monitor: strippedMonitor },
+          monitor: real.monitor ? { ...real.monitor, status: 'skipped' } : null,
+        };
+      },
+    });
+    assert.equal(handledBlocked, 1);
+    const blockedResult = readImportResult(dir);
+    assert.ok(blockedResult, '应写入导入结果');
+    assert.equal(blockedResult.phase, 'failed', '仅选合约价差设置且未启用 monitor.perpetual 时应拒绝导入');
+    assert.ok(blockedResult.notes?.some(n => n.includes('未启用合约价差')), `notes 应说明未启用合约价差：${JSON.stringify(blockedResult)}`);
+    assert.equal(existsSync(pendingFile), false, '未启用 monitor.perpetual 时不得写入待载入文件');
+
+    // 2) When plan.config.monitor enables perpetual, staging proceeds normally.
+    submitImportRequest(dir, { action: 'import', pairs: [], monitor: true, monitorSettings: true });
+    const handledOk = await runImportHelper({
+      dir,
+      configFile,
+      dataDir,
+      workbenchEnv: wbEnv,
+      workbenchData: wbData,
+      checkHandoffDir: () => {},
+      readOwner: statSync,
+      checkConfig: () => 'ok',
+      restart: async () => true,
+      log: () => {},
+    });
+    assert.equal(handledOk, 1);
+    const okResult = readImportResult(dir);
+    assert.equal(okResult?.phase, 'done', `启用 monitor.perpetual 时应正常完成：${okResult?.message}`);
+    assert.equal(existsSync(pendingFile), true, '启用 monitor.perpetual 时应正常写入待载入文件');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

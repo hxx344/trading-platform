@@ -1018,3 +1018,140 @@ test('P1-1 rsync SSH 同步参数与 P1-3 install.sh 组合升级/回滚/自定�
   assert.equal(upg.status, 0, upg.stderr);
   assert.equal(upg.stdout.trim(), `${customBkPosix}|${customConfPosix}|0|kept`);
 });
+
+test('P1-B3: backup.sh / restore.sh 按白名单安全闭环备份、校验、演练、现场快照与恢复 DATA_DIR/perpetual/opportunity-alerts.json', async t => {
+  const py = findPython();
+  if (!py) {
+    t.skip('当前环境缺少支持 sqlite3.backup 的 Python');
+    return;
+  }
+  const root = makeSandbox(t);
+  const helperBackup = join(root, 'backup_helper.py');
+  const helperRestore = join(root, 'restore_helper.py');
+  writeFileSync(helperBackup, BACKUP_PY, 'utf8');
+  writeFileSync(helperRestore, RESTORE_PY, 'utf8');
+
+  const dataDir = join(root, 'data');
+  const perpDir = join(dataDir, 'perpetual');
+  const otherDir = join(dataDir, 'unlisted');
+  const stageRoot = join(root, 'stage');
+  const backupId = 'tp-backup-20261219T120000Z';
+  const bundleDir = join(stageRoot, backupId);
+  const outArchive = join(root, `${backupId}.tar.gz`);
+  const outSha = join(root, `${backupId}.tar.gz.sha256`);
+  mkdirSync(perpDir, { recursive: true });
+  mkdirSync(otherDir, { recursive: true });
+  mkdirSync(bundleDir, { recursive: true });
+
+  const alertsPayload = JSON.stringify({ version: 1, revision: 9, config: { enabled: true, rules: [{ id: 'r1' }] } }) + '\n';
+  writeFileSync(join(perpDir, 'opportunity-alerts.json'), alertsPayload, 'utf8');
+  writeFileSync(join(perpDir, 'unlisted-secret.json'), '{"ignore":true}\n', 'utf8');
+  writeFileSync(join(otherDir, 'evil.json'), '{"ignore":true}\n', 'utf8');
+
+  // 1. scan-group discovers ONLY whitelisted perpetual/opportunity-alerts.json (ignores unlisted subdirs/files).
+  const scanRes = spawnSync(py, ['-I', '-B', helperBackup, 'scan-group', dataDir, 'data', 'any', ''], { encoding: 'utf8' });
+  assert.equal(scanRes.status, 0, scanRes.stderr);
+  const scanJson = JSON.parse(scanRes.stdout) as { entries: Array<{ name: string; kind: string; ownerRole: string }> };
+  assert.deepEqual(scanJson.entries, [{ name: 'perpetual/opportunity-alerts.json', kind: 'state', ownerRole: 'service' }]);
+
+  // 2. stream-subfile rejects non-whitelisted path and streams whitelisted file cleanly.
+  const badSub = spawnSync(py, ['-I', '-B', helperBackup, 'stream-subfile', dataDir, 'perpetual/unlisted-secret.json', 'any', '1048576'], { encoding: 'utf8' });
+  assert.notEqual(badSub.status, 0, '非白名单子目录文件必须被 stream-subfile 拒绝');
+
+  const streamRes = spawnSync(py, ['-I', '-B', helperBackup, 'stream-subfile', dataDir, 'perpetual/opportunity-alerts.json', 'any', '1048576']);
+  assert.equal(streamRes.status, 0, streamRes.stderr.toString('utf8'));
+  const stagedAlerts = join(bundleDir, 'data', 'perpetual', 'opportunity-alerts.json');
+  const recvRes = spawnSync(py, ['-I', '-B', helperBackup, 'receive-stream', stagedAlerts], { input: streamRes.stdout });
+  assert.equal(recvRes.status, 0, recvRes.stderr.toString('utf8'));
+  const meta = JSON.parse(recvRes.stdout.toString('utf8')) as { size: number; sha256: string };
+
+  writeFileSync(join(bundleDir, 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    backupId,
+    createdAt: '2026-12-19T12:00:00Z',
+    platformVersion: 'v0.330.0',
+    entries: [{
+      path: 'data/perpetual/opportunity-alerts.json',
+      group: 'data',
+      name: 'perpetual/opportunity-alerts.json',
+      kind: 'state',
+      size: meta.size,
+      sha256: meta.sha256,
+      mode: '0600',
+      ownerRole: 'service',
+    }],
+    excluded: [],
+    warnings: [],
+  }, null, 2) + '\n', 'utf8');
+
+  const packRes = spawnSync(py, ['-I', '-B', helperBackup, 'pack-archive', stageRoot, backupId, outArchive, outSha], { encoding: 'utf8' });
+  assert.equal(packRes.status, 0, packRes.stderr);
+
+  // 3. restore verify-and-extract & materialize-drill succeed and preserve content.
+  const extractDir = join(root, 'extract');
+  const verifyRes = spawnSync(py, ['-I', '-B', helperRestore, 'verify-and-extract', outArchive, outSha, extractDir], { encoding: 'utf8' });
+  assert.equal(verifyRes.status, 0, verifyRes.stderr);
+  const drillDir = join(root, 'drill');
+  const drillRes = spawnSync(py, ['-I', '-B', helperRestore, 'materialize-drill', join(extractDir, backupId), drillDir], { encoding: 'utf8' });
+  assert.equal(drillRes.status, 0, drillRes.stderr);
+  assert.equal(readFileSync(join(drillDir, 'data', 'perpetual', 'opportunity-alerts.json'), 'utf8'), alertsPayload);
+
+  // 4. pre-restore live snapshot (export-live-dir -> receive-live-dir) preserves perpetual/opportunity-alerts.json!
+  const preRestoreDst = join(root, 'pre-restore-data');
+  const expRes = spawnSync(py, ['-I', '-B', helperRestore, 'export-live-dir', dataDir, 'any', '0', '1']);
+  assert.equal(expRes.status, 0, expRes.stderr.toString('utf8'));
+  const recLiveRes = spawnSync(py, ['-I', '-B', helperRestore, 'receive-live-dir', preRestoreDst], { input: expRes.stdout });
+  assert.equal(recLiveRes.status, 0, recLiveRes.stderr.toString('utf8'));
+  assert.equal(readFileSync(join(preRestoreDst, 'perpetual', 'opportunity-alerts.json'), 'utf8'), alertsPayload);
+
+  // 5. install-file atomically creates perpetual/ and installs opportunity-alerts.json, rejecting non-whitelisted subpaths!
+  const freshDataDir = join(root, 'fresh-data');
+  mkdirSync(freshDataDir);
+  const streamedFile = spawnSync(py, ['-I', '-B', helperRestore, 'stream-verified-file', join(extractDir, backupId, 'data', 'perpetual', 'opportunity-alerts.json')]);
+  assert.equal(streamedFile.status, 0, streamedFile.stderr.toString('utf8'));
+  const badInstall = spawnSync(py, ['-I', '-B', helperRestore, 'install-file', freshDataDir, 'perpetual/evil.json', '0', 'any', '0'], { input: streamedFile.stdout });
+  assert.notEqual(badInstall.status, 0, 'install-file 必须拒绝非白名单子目录文件');
+  const okInstall = spawnSync(py, ['-I', '-B', helperRestore, 'install-file', freshDataDir, 'perpetual/opportunity-alerts.json', '0', 'any', '0'], { input: streamedFile.stdout });
+  assert.equal(okInstall.status, 0, okInstall.stderr.toString('utf8'));
+  assert.equal(readFileSync(join(freshDataDir, 'perpetual', 'opportunity-alerts.json'), 'utf8'), alertsPayload);
+});
+
+test('P1-B4 & P2-9/10/11: 部署脚本回滚保留备份、路径字符集/符号链接校验、原子恢复与 bash -n 静态核验', t => {
+  const mevSh = readUnix('deploy/install-mev-worker.sh');
+  const watchSh = readUnix('deploy/install-watch.sh');
+  const installSh = readUnix('deploy/install.sh');
+  const mainWatchPy = readUnix('deploy/main-watch/main_watch.py');
+
+  // P1-B4: rollback_worker tracks restore_failed and cleanup_install preserves $backup_dir on failure.
+  assert.match(mevSh, /local restore_failed=0/);
+  assert.match(mevSh, /return "\$restore_failed"/);
+  assert.match(mevSh, /if ! rollback_worker; then/);
+  assert.match(mevSh, /preserve_backup=1/);
+  assert.match(mevSh, /backup_dir=\$\(mktemp -d "\$APP_DIR\/\.backup\.XXXXXXXX"\)/);
+
+  // P2-9: dir charset/non-root/non-overlap validation, tar --no-same-permissions, ! -L lock, atomic sha256 write.
+  assert.match(mevSh, /worker_dir.*=~\s*\^\/\[\[:alnum:\]_\.\/\+\-\]\+\$/);
+  assert.match(mevSh, /--no-same-owner --no-same-permissions/);
+  assert.match(mevSh, /\[\[ ! -L "\$APP_DIR\/\.install\.lock" \]\]/);
+  assert.match(mevSh, /applied_tmp=\$\(mktemp "\$APP_DIR\/\.mev-worker-applied-sha256\.XXXXXXXX"\)/);
+
+  // P2-10: main_watch.py disables HTTP redirects; install-watch.sh uses atomic restore_atomic.
+  assert.match(mainWatchPy, /class _NoRedirectHandler\(urllib\.request\.HTTPRedirectHandler\)/);
+  assert.doesNotMatch(mainWatchPy, /urllib\.request\.urlopen\(/);
+  assert.match(watchSh, /restore_atomic\(\)/);
+  assert.match(watchSh, /restore_atomic "\$backup\/\$index" "\$target"/);
+
+  // P2-11: install.sh validates TP_{APP,CONF,DATA,IMPORT,DEX_CONF,UPDATE}_DIR charset and ! -L.
+  assert.match(installSh, /for platform_dir in "\$APP_DIR" "\$CONF_DIR" "\$DATA_DIR" "\$IMPORT_DIR" "\$DEX_CONF_DIR" "\$UPDATE_DIR"; do/);
+  assert.match(installSh, /\[\[ ! -L "\$platform_dir" \]\]/);
+
+  const bash = nativeBash();
+  if (!bash) {
+    t.skip('当前环境缺少原生 bash');
+    return;
+  }
+  for (const rel of ['deploy/install-mev-worker.sh', 'deploy/install-watch.sh', 'deploy/install.sh', 'deploy/backup.sh', 'deploy/restore.sh']) {
+    const res: SpawnSyncReturns<string> = spawnSync(bash, ['-n', join(ROOT, rel)], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `${rel} bash -n 失败：${res.stderr}`);
+  }
+});

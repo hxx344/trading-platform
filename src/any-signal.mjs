@@ -25,18 +25,77 @@
 
 import { getEventListeners } from 'node:events';
 
-/** @typedef {{ sources: AbortSignal[]; timer: ReturnType<typeof setTimeout> | null; held: AbortController | null; result: WeakRef<AbortSignal> | null }} Link */
+/** @typedef {{ sources: AbortSignal[]; timer: ReturnType<typeof setTimeout> | null; held: AbortController | null; result: WeakRef<AbortSignal> | null; cancelSignals: Set<AbortSignal> | null }} Link */
 
 /** @type {WeakMap<AbortSignal, Set<Link>>} The results linked to each source, forwarded by its one listener. */
 const hubs = new WeakMap();
 /** @type {WeakMap<AbortSignal, AbortController>} Keeps a weakly held result's controller alive exactly as long as its signal. */
 const owners = new WeakMap();
+/** @type {WeakMap<AbortSignal, Link>} Maps an untimed result signal back to its link for strong-hold propagation up chains. */
+const linkOf = new WeakMap();
+/** @type {WeakMap<AbortSignal, Set<Link>>} Tracks links with abort listeners registered via `{ signal: cancelSignal }`. */
+const cancelHubs = new WeakMap();
 
-/** Holds an untimed result strongly exactly while it has 'abort' listeners besides its own forwarding one. @param {Link} link @param {AbortSignal} signal */
+/** @param {AbortSignal} signal */
+function hasStrongDependent(signal) {
+  const hub = hubs.get(signal);
+  if (!hub) return false;
+  for (const child of hub) {
+    if (child.held !== null) return true;
+  }
+  return false;
+}
+
+/** @param {Link} link */
+function detachCancelSignals(link) {
+  if (!link.cancelSignals) return;
+  for (const cs of link.cancelSignals) cancelHubs.get(cs)?.delete(link);
+  link.cancelSignals.clear();
+}
+
+/**
+ * Holds an untimed result strongly while it has direct 'abort' listeners OR at least one strongly held downstream
+ * dependent (timed or listened), and propagates hold transitions upward through chained untimed signals.
+ * @param {Link} link
+ * @param {AbortSignal} signal
+ */
 function track(link, signal) {
   if (!link.result) return;
   const own = getEventListeners(signal, 'abort').length - (hubs.has(signal) ? 1 : 0);
-  link.held = own > 0 ? owners.get(signal) ?? null : null;
+  if (own <= 0) detachCancelSignals(link);
+  const wantHold = own > 0 || hasStrongDependent(signal);
+  const wasHeld = link.held !== null;
+  if (wantHold === wasHeld) return;
+  link.held = wantHold ? (owners.get(signal) ?? null) : null;
+  for (const source of link.sources) {
+    const parent = linkOf.get(source);
+    if (parent) track(parent, source);
+  }
+}
+
+/** @param {AbortSignal} cancelSignal @param {Link} link */
+function registerCancelSignal(cancelSignal, link) {
+  let set = cancelHubs.get(cancelSignal);
+  if (!set) {
+    const watched = set = new Set();
+    cancelHubs.set(cancelSignal, watched);
+    cancelSignal.addEventListener('abort', () => {
+      cancelHubs.delete(cancelSignal);
+      const pending = [...watched];
+      watched.clear();
+      // Run after EventTarget finishes removing listeners bound to cancelSignal.
+      queueMicrotask(() => {
+        for (const item of pending) {
+          item.cancelSignals?.delete(cancelSignal);
+          const live = item.result?.deref();
+          if (live) track(item, live);
+        }
+      });
+    }, { once: true });
+  }
+  set.add(link);
+  if (!link.cancelSignals) link.cancelSignals = new Set();
+  link.cancelSignals.add(cancelSignal);
 }
 
 /** @param {Link} link @param {AbortSignal} signal */
@@ -45,7 +104,14 @@ function watchListeners(link, signal) {
   Object.defineProperties(signal, {
     addEventListener: { configurable: true, writable: true, value(/** @type {[string, ...unknown[]]} */ ...args) {
       const result = Reflect.apply(add, this, args);
-      if (args[0] === 'abort') track(link, signal);
+      if (args[0] === 'abort') {
+        const opt = args[2];
+        const cancelSignal = opt && typeof opt === 'object' ? /** @type {{ signal?: unknown }} */ (opt).signal : null;
+        if (cancelSignal instanceof AbortSignal && !cancelSignal.aborted) {
+          registerCancelSignal(cancelSignal, link);
+        }
+        track(link, signal);
+      }
       return result;
     } },
     removeEventListener: { configurable: true, writable: true, value(/** @type {[string, ...unknown[]]} */ ...args) {
@@ -58,18 +124,25 @@ function watchListeners(link, signal) {
 
 /** @param {Link} link */
 function unlink(link) {
-  for (const source of link.sources) hubs.get(source)?.delete(link);
+  const prevSources = link.sources;
+  link.sources = [];
+  for (const source of prevSources) {
+    hubs.get(source)?.delete(link);
+    const parent = linkOf.get(source);
+    if (parent) track(parent, source);
+  }
+  detachCancelSignals(link);
   if (link.timer) clearTimeout(link.timer);
-  link.sources = []; link.timer = null;
+  link.timer = null;
 }
 const collected = new FinalizationRegistry(unlink);
 
 /** @param {Link} link @param {unknown} reason */
 function finish(link, reason) {
   if (!link.sources.length && !link.timer) return;
-  unlink(link);
   const held = link.held, live = link.result?.deref();
   link.held = null; link.result = null;
+  unlink(link);
   if (live) { collected.unregister(link); owners.get(live)?.abort(reason); }
   else held?.abort(reason);
 }
@@ -100,15 +173,22 @@ export function anySignal(sources, timeoutMs) {
   if (early) { controller.abort(early.reason); return signal; }
   const timed = timeoutMs !== undefined;
   /** @type {Link} */
-  const link = { sources: list, timer: null, held: timed ? controller : null, result: timed ? null : new WeakRef(signal) };
+  const link = { sources: list, timer: null, held: timed ? controller : null, result: timed ? null : new WeakRef(signal), cancelSignals: null };
   if (timed) {
     link.timer = setTimeout(() => finish(link, new DOMException('The operation was aborted due to timeout', 'TimeoutError')), timeoutMs);
     link.timer.unref?.();
   } else if (list.length) {
     owners.set(signal, controller);
+    linkOf.set(signal, link);
     collected.register(signal, link, link);
     watchListeners(link, signal);
   }
-  for (const source of list) hubOf(source).add(link);
+  for (const source of list) {
+    hubOf(source).add(link);
+    if (link.held !== null) {
+      const parent = linkOf.get(source);
+      if (parent) track(parent, source);
+    }
+  }
   return signal;
 }

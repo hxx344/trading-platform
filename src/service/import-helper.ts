@@ -76,6 +76,8 @@ export interface HelperOptions {
   /** Looks at this service's paper records and writes the pending file (tests); perpetual-paper-import-writer.ts as the data directory's owner by default. */
   inspectPaper?: (dataDir: string) => ServicePaper;
   writePaper?: (dataDir: string, state: PerpetualPaperState) => PaperWriteResult;
+  /** Plans the config/secrets changes (tests); planImport by default. */
+  planImport?: typeof planImport;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -409,18 +411,33 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
     answer({ phase: 'failed', message: `无法读取工作台的${unread || '所选内容'}，配置未改动` }); return;
   }
   let plan: ReturnType<typeof planImport>;
-  try { plan = planImport(files.existing, { secretsFile: files.secretsFile, ...(oil ? { oil } : {}), ...withOptions, ...(request.assetOwner === undefined ? {} : { assetOwner: request.assetOwner }) }); }
+  try { plan = (options.planImport ?? planImport)(files.existing, { secretsFile: files.secretsFile, ...(oil ? { oil } : {}), ...withOptions, ...(request.assetOwner === undefined ? {} : { assetOwner: request.assetOwner }) }); }
   catch (error) { answer({ phase: 'failed', message: message(error), ...oilReport }); return; }
   const oilAdded = plan.oil.filter(item => item.status === 'added').map(item => VENUE_NAMES[item.venue]);
   const optionsAdded = plan.options?.status === 'added', monitorAdded = plan.monitor?.status === 'added', assetAdded = plan.asset?.status === 'added', alertsAdded = plan.monitorAlerts?.status === 'added', variationalAdded = plan.monitorVariational?.status === 'added';
   const paperAdded = plan.monitorPaper?.status === 'added';
+  const perpetualEnabled = Boolean(
+    plan.config.monitor
+    && typeof plan.config.monitor === 'object'
+    && (plan.config.monitor as Record<string, unknown>).perpetual !== undefined,
+  );
+  const settingsAvailable = Boolean(settings?.preview.available && perpetualEnabled);
   const assetBefore = files.existing?.config.asset !== undefined;
-  const notes = [...plan.notes, ...(oilError !== undefined ? [`原油执行账户未导入：${oilError}`] : []), ...(optionsError !== undefined ? [`期权账户未导入：${optionsError}`] : []), ...(assetError !== undefined ? [`资产账本未导入：${assetError}`] : []), ...(monitorAlertsError !== undefined ? [`行情告警未导入：${monitorAlertsError}`] : []), ...(monitorVariationalError !== undefined ? [`Var token 未导入：${monitorVariationalError}`] : []), ...(monitorPaperError !== undefined ? [`持仓记录未导入：${monitorPaperError}`] : [])];
+  const notes = [
+    ...plan.notes,
+    ...(settings?.preview.available && !perpetualEnabled ? ['本服务的行情监控未启用合约价差，合约价差设置不导入'] : []),
+    ...(oilError !== undefined ? [`原油执行账户未导入：${oilError}`] : []),
+    ...(optionsError !== undefined ? [`期权账户未导入：${optionsError}`] : []),
+    ...(assetError !== undefined ? [`资产账本未导入：${assetError}`] : []),
+    ...(monitorAlertsError !== undefined ? [`行情告警未导入：${monitorAlertsError}`] : []),
+    ...(monitorVariationalError !== undefined ? [`Var token 未导入：${monitorVariationalError}`] : []),
+    ...(monitorPaperError !== undefined ? [`持仓记录未导入：${monitorPaperError}`] : []),
+  ];
   const report = { ...(request.oil ? { oil: plan.oil } : {}), ...(request.options && plan.options ? { options: plan.options } : {}),
     ...(request.monitor && plan.monitor ? { monitor: plan.monitor } : {}), ...(request.monitorAlerts && plan.monitorAlerts ? { monitorAlerts: plan.monitorAlerts } : {}), ...(request.monitorVariational && plan.monitorVariational ? { monitorVariational: plan.monitorVariational } : {}), ...(request.monitorPaper && plan.monitorPaper ? { monitorPaper: plan.monitorPaper } : {}), ...(request.asset && plan.asset ? { asset: plan.asset } : {}),
     ...oilReport, notes };
-  if (oilAdded.length === 0 && !optionsAdded && !monitorAdded && !alertsAdded && !variationalAdded && !paperAdded && !assetAdded && !settings?.preview.available) {
-    if (request.monitorSettings && settings && Object.keys(settings.states).length && plan.monitor?.enabled
+  if (oilAdded.length === 0 && !optionsAdded && !monitorAdded && !alertsAdded && !variationalAdded && !paperAdded && !assetAdded && !settingsAvailable) {
+    if (request.monitorSettings && settings && Object.keys(settings.states).length && plan.monitor?.enabled && perpetualEnabled
         && !request.oil && !request.options && !request.asset && !request.monitorAlerts && !request.monitorPaper && !request.monitorVariational) {
       answer({ phase: 'done', message: settings.preview.details.join('；'), ...report }); return;
     }
@@ -498,7 +515,7 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
     }
   }
   let settingsLine = '';
-  if (settings?.preview.available) {
+  if (settingsAvailable && settings) {
     try {
       const details = stagePerpetualImport(options.dataDir, settings.states);
       notes.push(...details); settings.preview.details = details;
@@ -567,25 +584,90 @@ async function handle(request: ImportRequest, owner: FileOwner, options: HelperO
   answer({ phase: 'failed', message: (back ? '服务在导入后的配置上没有正常启动，已恢复导入前的配置并确认服务运行正常；请查看 journalctl -u trading-platform' : '服务在导入后的配置上没有正常启动，已恢复导入前的配置，但服务仍未正常运行；请查看 journalctl -u trading-platform') + kept, ...report });
 }
 
-/** systemctl restart, then the same health rule as install.sh: active, a new login link, and no restart for 5 s. */
-export function systemdRestart(unit: string, dataDir: string, log: (line: string) => void): () => Promise<boolean> {
-  const ctl = (...args: string[]) => spawnSync('systemctl', args, { encoding: 'utf8', timeout: 120_000 });
+interface AccessUrlStamp {
+  ino: number;
+  mtimeMs: number;
+}
+
+export interface SystemdRestartDeps {
+  ctl?: (...args: string[]) => { status: number | null; stdout?: string | null; stderr?: string | null };
+  sleepFn?: (ms: number) => Promise<void>;
+  now?: () => number;
+  waitMs?: number;
+  holdMs?: number;
+  pollMs?: number;
+}
+
+function readAccessUrlStamp(dataDir: string, log: (line: string) => void): AccessUrlStamp | null | 'invalid' {
+  const path = join(dataDir, 'access-url');
+  let st;
+  try {
+    st = lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    log(`检查 access-url 失败：${message(error)}`);
+    return 'invalid';
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    log(`拒绝非普通文件或符号链接的 access-url（L201）：${path}`);
+    return 'invalid';
+  }
+  return { ino: st.ino, mtimeMs: st.mtimeMs };
+}
+
+/** systemctl restart, then the same health rule as install.sh: active, a strictly newer non-symlink access-url, and stable MainPID for 5 s. */
+export function systemdRestart(
+  unit: string,
+  dataDir: string,
+  log: (line: string) => void,
+  deps: SystemdRestartDeps = {},
+): () => Promise<boolean> {
+  const ctl = deps.ctl ?? ((...args: string[]) => spawnSync('systemctl', args, { encoding: 'utf8', timeout: 120_000 }));
+  const sleepFn = deps.sleepFn ?? (ms => sleep(ms));
+  const now = deps.now ?? Date.now;
+  const waitMs = deps.waitMs ?? HEALTH_WAIT_MS;
+  const holdMs = deps.holdMs ?? HEALTH_HOLD_MS;
+  const pollMs = deps.pollMs ?? 500;
   const show = (property: string): string => ctl('show', '-p', property, '--value', unit).stdout?.trim() ?? '';
   return async () => {
-    const marker = Math.floor(Date.now() / 1000);
+    try {
+      const dirStat = lstatSync(dataDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        log(`数据目录不是普通目录或为符号链接（L201）：${dataDir}`);
+        return false;
+      }
+    } catch (error) {
+      log(`无法检查数据目录 ${dataDir}：${message(error)}`);
+      return false;
+    }
+    const beforeStamp = readAccessUrlStamp(dataDir, log);
+    if (beforeStamp === 'invalid') return false;
+    const beforeKey = beforeStamp ? `${beforeStamp.ino}:${beforeStamp.mtimeMs}` : null;
+    const restartStartedAtMs = now();
     ctl('reset-failed', unit);
     const restarted = ctl('restart', unit);
     if (restarted.status !== 0) { log(`重启 ${unit} 失败：${(restarted.stderr ?? '').trim().slice(0, 200)}`); return false; }
-    const deadline = Date.now() + HEALTH_WAIT_MS;
-    while (Date.now() < deadline) {
-      await sleep(500);
+    const deadline = now() + waitMs;
+    while (now() < deadline) {
+      await sleepFn(pollMs);
       if (show('ActiveState') !== 'active') continue;
-      let written = 0;
-      try { written = Math.floor(statSync(join(dataDir, 'access-url')).mtimeMs / 1000); } catch { continue; }
-      if (written < marker) continue;
+      const afterStamp = readAccessUrlStamp(dataDir, log);
+      if (afterStamp === 'invalid') return false;
+      if (!afterStamp) continue;
+      const afterKey = `${afterStamp.ino}:${afterStamp.mtimeMs}`;
+      if (beforeKey !== null && afterKey === beforeKey) continue;
+      if (beforeStamp !== null) {
+        if (!(afterStamp.mtimeMs > beforeStamp.mtimeMs)) continue;
+      } else if (afterStamp.mtimeMs < restartStartedAtMs) {
+        continue;
+      }
+      const pid = show('MainPID');
+      if (!/^[1-9]\d*$/.test(pid)) continue;
       const restarts = show('NRestarts');
-      await sleep(HEALTH_HOLD_MS);
-      return show('ActiveState') === 'active' && show('NRestarts') === restarts;
+      await sleepFn(holdMs);
+      const holdStamp = readAccessUrlStamp(dataDir, log);
+      if (holdStamp === 'invalid' || !holdStamp) return false;
+      return show('ActiveState') === 'active' && show('MainPID') === pid && show('NRestarts') === restarts;
     }
     return false;
   };

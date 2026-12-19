@@ -153,3 +153,52 @@ test('没有两腿任务循环时，历史清理每轮先取租约：取不到�
   assert.deepEqual(stops, [['lease-lost', detail]]);
   assert.equal(process.exitCode, 1);
 });
+
+test('P1-B1: 永不退出循环超时后仍必执行 onStopped 与 store.close()，且 executor.close() 延后至外部模块停机完成之后', { timeout: 5_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-runtime-p1b1-'));
+  const events: string[] = [];
+  const lines: string[] = [];
+  const { executor, store } = standIn(0);
+  const run = runExecutor({
+    executor: {
+      ...executor,
+      tickJobs: () => {
+        events.push('hung-start');
+        return new Promise<void>(() => { /* intentionally never resolves */ });
+      },
+      stopSending: () => { events.push('stop-sending'); },
+      close: () => { events.push('executor-close'); },
+    },
+    store: {
+      ...store,
+      close: () => { events.push('store-close'); },
+    },
+    dir,
+    port: 0,
+    passes: ['jobs'],
+    drainMs: 80,
+    postDrainGraceMs: 120,
+    startedMessage: 'test',
+    log: line => lines.push(line),
+    onStopped: async () => {
+      events.push('onStopped-start');
+      await new Promise(resolve => setTimeout(resolve, 30));
+      events.push('onStopped-done');
+    },
+  });
+  t.after(() => {
+    process.removeAllListeners('SIGINT');
+    process.removeAllListeners('SIGTERM');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (let i = 0; i < 50 && !events.includes('hung-start'); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  const startedAt = performance.now();
+  await run.shutdown('signal');
+  const elapsedMs = performance.now() - startedAt;
+
+  assert.ok(elapsedMs < 2_000, `有界宽限必须按时退出，实际耗时 ${Math.round(elapsedMs)} ms`);
+  assert.deepEqual(events, ['hung-start', 'stop-sending', 'onStopped-start', 'onStopped-done', 'executor-close', 'store-close']);
+  assert.ok(lines.some(line => /仍有循环未结束/.test(line)));
+  assert.ok(lines.some(line => /停止宽限.*仍有循环未退出/.test(line)));
+});

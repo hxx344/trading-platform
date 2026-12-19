@@ -193,6 +193,10 @@ EXCLUDED_REVOCABLE = frozenset({
     ".read-token-start-pending",
 })
 ALLOWED_GROUPS = frozenset({"conf", "dex-conf", "data", "dex-state", "market-state"})
+DATA_SUBDIR_WHITELIST = frozenset({
+    ("perpetual", "opportunity-alerts.json"),
+})
+DATA_ALLOWED_SUBDIRS = frozenset(sub for sub, _ in DATA_SUBDIR_WHITELIST)
 BACKUP_ID_RE = re.compile(r"^tp-backup-[0-9]{8}T[0-9]{6}Z$")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SHA_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\r\n]+)$")
@@ -412,6 +416,8 @@ def cmd_verify_and_extract(args):
                     continue
                 if len(parts) == 2 and parts[1] in ALLOWED_GROUPS:
                     continue
+                if len(parts) == 3 and parts[1] == "data" and parts[2] in DATA_ALLOWED_SUBDIRS:
+                    continue
                 raise RuntimeError(f"归档包含未允许的子目录：{norm}")
 
             # Regular file checks
@@ -428,6 +434,8 @@ def cmd_verify_and_extract(args):
                 if not SAFE_FILENAME_RE.match(fname):
                     raise RuntimeError(f"归档文件名不符合安全命名规范：{norm}")
                 rel = f"{group}/{fname}"
+            elif len(parts) == 4 and parts[1] == "data" and (parts[2], parts[3]) in DATA_SUBDIR_WHITELIST:
+                rel = f"data/{parts[2]}/{parts[3]}"
             else:
                 raise RuntimeError(f"归档目录层级超出允许范围：{norm}")
 
@@ -669,8 +677,98 @@ def _replace_at(dir_path, src_name, dst_name, dir_fd):
         os.replace(os.path.join(dir_path, src_name), os.path.join(dir_path, dst_name))
 
 
+def open_subdir_nofollow(parent_dir, sub_name, parent_fd, expected_uid=None, create_mode=None):
+    sub_path = os.path.join(parent_dir, sub_name)
+    if create_mode is not None:
+        try:
+            if parent_fd is not None:
+                os.mkdir(sub_name, create_mode, dir_fd=parent_fd)
+            else:
+                os.mkdir(sub_path, create_mode)
+        except FileExistsError:
+            pass
+    st_before = _lstat_at(parent_dir, sub_name, parent_fd)
+    if is_symlink_or_reparse(st_before) or not stat.S_ISDIR(st_before.st_mode):
+        raise RuntimeError(f"子目录不能是符号链接且须为普通目录：{sub_path}")
+    if is_posix() and expected_uid is not None and st_before.st_uid != expected_uid:
+        raise RuntimeError(f"子目录属主不符（期望 uid={expected_uid}，实际 uid={st_before.st_uid}）：{sub_path}")
+    if is_posix():
+        flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            flags |= os.O_DIRECTORY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        sub_fd = _open_at(parent_dir, sub_name, flags, 0, parent_fd)
+        try:
+            st_after = os.fstat(sub_fd)
+            if not stat.S_ISDIR(st_after.st_mode) or st_after.st_dev != st_before.st_dev or st_after.st_ino != st_before.st_ino:
+                raise RuntimeError(f"子目录在打开期间发生变化：{sub_path}")
+            if expected_uid is not None and st_after.st_uid != expected_uid:
+                raise RuntimeError(f"子目录属主不符（期望 uid={expected_uid}，实际 uid={st_after.st_uid}）：{sub_path}")
+            if create_mode is not None:
+                os.fchmod(sub_fd, create_mode)
+            return sub_fd
+        except Exception:
+            os.close(sub_fd)
+            raise
+    return None
+
+
+def _export_one_live_file(dir_path, name, emit_name, dir_fd, expected_uids, out):
+    st_before = _lstat_at(dir_path, name, dir_fd)
+    if is_symlink_or_reparse(st_before):
+        raise RuntimeError(f"生产目录内存在符号链接，已拒绝继续：{os.path.join(dir_path, name)}")
+    if not stat.S_ISREG(st_before.st_mode):
+        raise RuntimeError(f"生产目录内存在非普通文件，已拒绝继续：{os.path.join(dir_path, name)}")
+    if is_posix() and st_before.st_nlink != 1:
+        raise RuntimeError(f"生产目录内存在多硬链接文件，已拒绝继续：{os.path.join(dir_path, name)}")
+    if is_posix() and expected_uids is not None and st_before.st_uid not in expected_uids:
+        raise RuntimeError(f"生产目录内文件属主异常（uid={st_before.st_uid}）：{os.path.join(dir_path, name)}")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = _open_at(dir_path, name, flags, 0, dir_fd)
+    try:
+        st_after = os.fstat(fd)
+        if not stat.S_ISREG(st_after.st_mode):
+            raise RuntimeError(f"打开后核验不是普通文件：{emit_name}")
+        if is_posix() and (
+            st_after.st_dev != st_before.st_dev
+            or st_after.st_ino != st_before.st_ino
+            or st_after.st_nlink != 1
+        ):
+            raise RuntimeError(f"文件在现场备份期间发生变化：{emit_name}")
+        if is_posix() and expected_uids is not None and st_after.st_uid not in expected_uids:
+            raise RuntimeError(f"打开后核验文件属主异常：{emit_name}")
+        hasher = hashlib.sha256()
+        size = 0
+        while True:
+            chunk = os.read(fd, CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            size += len(chunk)
+        header = {"name": emit_name, "size": size, "sha256": hasher.hexdigest()}
+        out.write((json.dumps(header, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        os.lseek(fd, 0, os.SEEK_SET)
+        remaining = size
+        while remaining > 0:
+            chunk = os.read(fd, min(CHUNK_SIZE, remaining))
+            if not chunk:
+                raise RuntimeError(f"读取生产文件提前结束：{emit_name}")
+            out.write(chunk)
+            remaining -= len(chunk)
+    finally:
+        os.close(fd)
+
+
 def cmd_export_live_dir(args):
     src_dir, uid_spec, deny_writers_raw = args[0:3]
+    include_data_subdirs = len(args) > 3 and args[3] == "1"
     expected_uids = parse_uid_set(uid_spec)
     deny_writers = deny_writers_raw == "1"
     dir_uid = (0 if (deny_writers and expected_uids and 0 in expected_uids) else (min(expected_uids) if expected_uids else None))
@@ -686,52 +784,23 @@ def cmd_export_live_dir(args):
                 raise RuntimeError(f"生产目录内存在符号链接，已拒绝继续：{os.path.join(src_dir, name)}")
             if stat.S_ISDIR(st_before.st_mode):
                 continue
-            if not stat.S_ISREG(st_before.st_mode):
-                raise RuntimeError(f"生产目录内存在非普通文件，已拒绝继续：{os.path.join(src_dir, name)}")
-            if is_posix() and st_before.st_nlink != 1:
-                raise RuntimeError(f"生产目录内存在多硬链接文件，已拒绝继续：{os.path.join(src_dir, name)}")
-            if is_posix() and expected_uids is not None and st_before.st_uid not in expected_uids:
-                raise RuntimeError(f"生产目录内文件属主异常（uid={st_before.st_uid}）：{os.path.join(src_dir, name)}")
-            flags = os.O_RDONLY
-            if hasattr(os, "O_BINARY"):
-                flags |= os.O_BINARY
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            if hasattr(os, "O_NONBLOCK"):
-                flags |= os.O_NONBLOCK
-            fd = _open_at(src_dir, name, flags, 0, dir_fd)
-            try:
-                st_after = os.fstat(fd)
-                if not stat.S_ISREG(st_after.st_mode):
-                    raise RuntimeError(f"打开后核验不是普通文件：{name}")
-                if is_posix() and (
-                    st_after.st_dev != st_before.st_dev
-                    or st_after.st_ino != st_before.st_ino
-                    or st_after.st_nlink != 1
-                ):
-                    raise RuntimeError(f"文件在现场备份期间发生变化：{name}")
-                if is_posix() and expected_uids is not None and st_after.st_uid not in expected_uids:
-                    raise RuntimeError(f"打开后核验文件属主异常：{name}")
-                hasher = hashlib.sha256()
-                size = 0
-                while True:
-                    chunk = os.read(fd, CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                    size += len(chunk)
-                header = {"name": name, "size": size, "sha256": hasher.hexdigest()}
-                out.write((json.dumps(header, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
-                os.lseek(fd, 0, os.SEEK_SET)
-                remaining = size
-                while remaining > 0:
-                    chunk = os.read(fd, min(CHUNK_SIZE, remaining))
-                    if not chunk:
-                        raise RuntimeError(f"读取生产文件提前结束：{name}")
-                    out.write(chunk)
-                    remaining -= len(chunk)
-            finally:
-                os.close(fd)
+            _export_one_live_file(src_dir, name, name, dir_fd, expected_uids, out)
+        if include_data_subdirs:
+            for sub, fname in sorted(DATA_SUBDIR_WHITELIST):
+                try:
+                    sub_fd = open_subdir_nofollow(src_dir, sub, dir_fd, expected_uid=dir_uid)
+                except FileNotFoundError:
+                    continue
+                try:
+                    sub_path = os.path.join(src_dir, sub)
+                    try:
+                        _lstat_at(sub_path, fname, sub_fd)
+                    except FileNotFoundError:
+                        continue
+                    _export_one_live_file(sub_path, fname, f"{sub}/{fname}", sub_fd, expected_uids, out)
+                finally:
+                    if sub_fd is not None:
+                        os.close(sub_fd)
         out.write(b'{"eof":true}\n')
         out.flush()
     finally:
@@ -758,52 +827,67 @@ def cmd_receive_live_dir(args):
             name = meta.get("name")
             expected_size = meta.get("size")
             expected_sha = meta.get("sha256")
-            if (
-                not isinstance(name, str)
-                or not name
-                or name in (".", "..")
-                or "/" in name
-                or "\\" in name
-                or "\x00" in name
-            ):
+            if not isinstance(name, str) or not name or "\\" in name or "\x00" in name:
+                raise RuntimeError(f"现场备份流含非法文件名：{name!r}")
+            sub_dir_name = None
+            leaf_name = name
+            if "/" in name:
+                parts = name.split("/")
+                if len(parts) != 2 or (parts[0], parts[1]) not in DATA_SUBDIR_WHITELIST:
+                    raise RuntimeError(f"现场备份流含未允许的子目录路径：{name!r}")
+                sub_dir_name, leaf_name = parts[0], parts[1]
+            elif name in (".", ".."):
                 raise RuntimeError(f"现场备份流含非法文件名：{name!r}")
             if not isinstance(expected_size, int) or expected_size < 0:
                 raise RuntimeError(f"现场备份流大小无效：{name}")
             if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
                 raise RuntimeError(f"现场备份流摘要无效：{name}")
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            if hasattr(os, "O_BINARY"):
-                flags |= os.O_BINARY
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            fd = _open_at(dst_dir, name, flags, 0o600, dir_fd)
+            target_dir = dst_dir
+            target_fd = dir_fd
+            opened_sub_fd = None
             try:
-                if is_posix():
-                    os.fchmod(fd, 0o600)
-                hasher = hashlib.sha256()
-                written = 0
-                while written < expected_size:
-                    chunk = inp.read(min(CHUNK_SIZE, expected_size - written))
-                    if not chunk:
-                        raise RuntimeError(f"现场备份流提前截断：{name}")
-                    hasher.update(chunk)
-                    view = memoryview(chunk)
-                    while view:
-                        n = os.write(fd, view)
-                        view = view[n:]
-                    written += len(chunk)
-                if hasher.hexdigest() != expected_sha:
-                    raise RuntimeError(f"现场备份流 SHA-256 校验不一致：{name}")
-                os.fsync(fd)
-            except Exception:
-                os.close(fd)
+                if sub_dir_name is not None:
+                    opened_sub_fd = open_subdir_nofollow(dst_dir, sub_dir_name, dir_fd, create_mode=0o700)
+                    target_dir = os.path.join(dst_dir, sub_dir_name)
+                    target_fd = opened_sub_fd
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                if hasattr(os, "O_BINARY"):
+                    flags |= os.O_BINARY
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                fd = _open_at(target_dir, leaf_name, flags, 0o600, target_fd)
                 try:
-                    _unlink_at(dst_dir, name, dir_fd)
-                except OSError:
-                    pass
-                raise
-            os.close(fd)
-            count += 1
+                    if is_posix():
+                        os.fchmod(fd, 0o600)
+                    hasher = hashlib.sha256()
+                    written = 0
+                    while written < expected_size:
+                        chunk = inp.read(min(CHUNK_SIZE, expected_size - written))
+                        if not chunk:
+                            raise RuntimeError(f"现场备份流提前截断：{name}")
+                        hasher.update(chunk)
+                        view = memoryview(chunk)
+                        while view:
+                            n = os.write(fd, view)
+                            view = view[n:]
+                        written += len(chunk)
+                    if hasher.hexdigest() != expected_sha:
+                        raise RuntimeError(f"现场备份流 SHA-256 校验不一致：{name}")
+                    os.fsync(fd)
+                except Exception:
+                    os.close(fd)
+                    try:
+                        _unlink_at(target_dir, leaf_name, target_fd)
+                    except OSError:
+                        pass
+                    raise
+                os.close(fd)
+                if opened_sub_fd is not None:
+                    os.fsync(opened_sub_fd)
+                count += 1
+            finally:
+                if opened_sub_fd is not None:
+                    os.close(opened_sub_fd)
         if dir_fd is not None:
             os.fsync(dir_fd)
     finally:
@@ -844,21 +928,35 @@ def cmd_install_file(args):
     dest_dir, filename, is_sqlite_raw, dir_uid_spec, deny_writers_raw = args[0:5]
     target_uid = int(args[5]) if len(args) > 5 and args[5] != "" else None
     target_gid = int(args[6]) if len(args) > 6 and args[6] != "" else None
-    if not SAFE_FILENAME_RE.match(filename):
+    sub_dir_name = None
+    leaf_name = filename
+    if "/" in filename:
+        parts = filename.split("/")
+        if len(parts) != 2 or (parts[0], parts[1]) not in DATA_SUBDIR_WHITELIST or deny_writers_raw == "1":
+            raise RuntimeError(f"待恢复子目录路径不在白名单内：{filename}")
+        sub_dir_name, leaf_name = parts[0], parts[1]
+    elif not SAFE_FILENAME_RE.match(filename):
         raise RuntimeError(f"待恢复文件名不合规：{filename}")
     is_sqlite = is_sqlite_raw == "1"
     expected_dir_uid = None if dir_uid_spec in ("any", "") else int(dir_uid_spec)
     deny_writers = deny_writers_raw == "1"
 
-    dir_fd = open_dir_nofollow(dest_dir, expected_uid=expected_dir_uid, deny_other_writers=deny_writers)
+    root_fd = open_dir_nofollow(dest_dir, expected_uid=expected_dir_uid, deny_other_writers=deny_writers)
+    sub_fd = None
+    target_dir = dest_dir
+    dir_fd = root_fd
     inp = sys.stdin.buffer
     tmp_name = f".tp-restore.{secrets.token_hex(8)}.tmp"
     created_tmp = False
     try:
+        if sub_dir_name is not None:
+            sub_fd = open_subdir_nofollow(dest_dir, sub_dir_name, root_fd, expected_uid=expected_dir_uid, create_mode=0o700)
+            target_dir = os.path.join(dest_dir, sub_dir_name)
+            dir_fd = sub_fd
         try:
-            st_target = _lstat_at(dest_dir, filename, dir_fd)
+            st_target = _lstat_at(target_dir, leaf_name, dir_fd)
             if is_symlink_or_reparse(st_target) or not stat.S_ISREG(st_target.st_mode):
-                raise RuntimeError(f"目标路径是符号链接或非普通文件，已拒绝覆盖：{os.path.join(dest_dir, filename)}")
+                raise RuntimeError(f"目标路径是符号链接或非普通文件，已拒绝覆盖：{os.path.join(target_dir, leaf_name)}")
         except FileNotFoundError:
             pass
 
@@ -878,7 +976,7 @@ def cmd_install_file(args):
             flags |= os.O_BINARY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
-        fd = _open_at(dest_dir, tmp_name, flags, 0o600, dir_fd)
+        fd = _open_at(target_dir, tmp_name, flags, 0o600, dir_fd)
         created_tmp = True
         try:
             if is_posix():
@@ -907,29 +1005,33 @@ def cmd_install_file(args):
 
         if is_sqlite:
             for suffix in ("-wal", "-shm", "-journal"):
-                side_name = filename + suffix
+                side_name = leaf_name + suffix
                 try:
-                    st_side = _lstat_at(dest_dir, side_name, dir_fd)
+                    st_side = _lstat_at(target_dir, side_name, dir_fd)
                 except FileNotFoundError:
                     continue
                 if is_symlink_or_reparse(st_side) or not stat.S_ISREG(st_side.st_mode):
-                    raise RuntimeError(f"发现异常 SQLite 旁路文件，已拒绝清理：{os.path.join(dest_dir, side_name)}")
-                _unlink_at(dest_dir, side_name, dir_fd)
+                    raise RuntimeError(f"发现异常 SQLite 旁路文件，已拒绝清理：{os.path.join(target_dir, side_name)}")
+                _unlink_at(target_dir, side_name, dir_fd)
 
-        _replace_at(dest_dir, tmp_name, filename, dir_fd)
+        _replace_at(target_dir, tmp_name, leaf_name, dir_fd)
         created_tmp = False
         if dir_fd is not None:
             os.fsync(dir_fd)
+        if sub_fd is not None and root_fd is not None:
+            os.fsync(root_fd)
     except Exception:
         if created_tmp:
             try:
-                _unlink_at(dest_dir, tmp_name, dir_fd)
+                _unlink_at(target_dir, tmp_name, dir_fd)
             except OSError:
                 pass
         raise
     finally:
-        if dir_fd is not None:
-            os.close(dir_fd)
+        if sub_fd is not None:
+            os.close(sub_fd)
+        if root_fd is not None:
+            os.close(root_fd)
     print(json.dumps({"installed": filename, "size": expected_size, "sha256": expected_sha}))
 
 
@@ -1175,7 +1277,9 @@ snapshot_live_dir() {
   else
     [[ -n "$owner_uid" && -n "$owner_gid" ]] || fail "生产目录 $src 存在，但对应的系统账户 $owner_user 不存在"
     uid_spec=$owner_uid
-    run_py_as_owner "$owner_user" "$owner_uid" "$owner_gid" file export-live-dir "$src" "$uid_spec" 0 \
+    local include_subdirs=0
+    if [[ "$group" == data ]]; then include_subdirs=1; fi
+    run_py_as_owner "$owner_user" "$owner_uid" "$owner_gid" file export-live-dir "$src" "$uid_spec" 0 "$include_subdirs" \
       | run_py receive-live-dir "$dst" >/dev/null || fail "备份当前生产数据现场失败：$src"
   fi
 }

@@ -140,14 +140,34 @@ CONF_DIR=${CONF_DIR%/}; [[ -n "$CONF_DIR" ]] || CONF_DIR='/'
 DATA_DIR=${DATA_DIR%/}; [[ -n "$DATA_DIR" ]] || DATA_DIR='/'
 UNIT_DIR=$(dirname -- "$UNIT_FILE")
 
+for worker_dir in "$APP_DIR" "$CONF_DIR" "$DATA_DIR" "$UNIT_DIR"; do
+  [[ "$worker_dir" =~ ^/[[:alnum:]_./+-]+$ && "$worker_dir" != / && "$worker_dir" != *//* && "$worker_dir/" != */./* && "$worker_dir/" != */../* ]] ||
+    fail "MEV Worker 目录须为规范绝对路径且不能为根目录或含特殊字符：$worker_dir"
+  [[ ! -L "$worker_dir" ]] || fail "MEV Worker 目录不得为符号链接：$worker_dir"
+done
+[[ "$UNIT_FILE" =~ ^/[[:alnum:]_./+-]+$ && "$UNIT_FILE" != *//* && "$UNIT_FILE/" != */./* && "$UNIT_FILE/" != */../* ]] ||
+  fail "systemd 单元路径须为规范绝对路径且不含特殊字符：$UNIT_FILE"
+[[ ! -L "$UNIT_FILE" ]] || fail "systemd 单元路径不得为符号链接：$UNIT_FILE"
+
+app_real=$(realpath -m -- "$APP_DIR")
+conf_real=$(realpath -m -- "$CONF_DIR")
+data_real=$(realpath -m -- "$DATA_DIR")
+for pair in "$app_real:$conf_real" "$app_real:$data_real" "$conf_real:$data_real"; do
+  left=${pair%%:*}
+  right=${pair#*:}
+  if [[ "$left" == "$right" || "$left" == "$right/"* || "$right" == "$left/"* ]]; then
+    fail "MEV Worker 程序/配置/数据目录不得重叠（$left 与 $right）"
+  fi
+done
+
 trusted_ancestors "$APP_DIR"
 trusted_ancestors "$CONF_DIR"
 trusted_ancestors "$(dirname -- "$DATA_DIR")"
 trusted_ancestors "$UNIT_DIR"
-[[ ! -L "$DATA_DIR" ]] || fail "数据目录不得为符号链接：$DATA_DIR"
 
 if ((uninstall)); then
   if [[ -d "$APP_DIR" ]]; then
+    [[ ! -L "$APP_DIR/.install.lock" ]] || fail "锁文件不能是符号链接：$APP_DIR/.install.lock"
     exec 9>"$APP_DIR/.install.lock"
     flock -n 9 || fail '另一个 MEV Worker 安装正在运行，无法卸载。'
   fi
@@ -190,6 +210,7 @@ elif [[ ! -f "$CONF_DIR/secrets.json" ]]; then
 fi
 
 install -d -m 755 "$APP_DIR"
+[[ ! -L "$APP_DIR/.install.lock" ]] || fail "锁文件不能是符号链接：$APP_DIR/.install.lock"
 exec 9>"$APP_DIR/.install.lock"
 flock -n 9 || fail '另一个 MEV Worker 安装正在运行。'
 
@@ -212,31 +233,45 @@ restore_atomic() {
 rollback_worker() {
   rollback_armed=0
   [[ -n "$backup_dir" && -d "$backup_dir" ]] || return 0
+  local restore_failed=0
   log '正在原子回滚 MEV Worker 至切换前版本与配置...'
-  restore_atomic "$backup_dir/config.json" "$CONF_DIR/config.json" || true
-  restore_atomic "$backup_dir/secrets.json" "$CONF_DIR/secrets.json" || true
-  restore_atomic "$backup_dir/unit.service" "$UNIT_FILE" || true
+  restore_atomic "$backup_dir/config.json" "$CONF_DIR/config.json" || restore_failed=1
+  restore_atomic "$backup_dir/secrets.json" "$CONF_DIR/secrets.json" || restore_failed=1
+  restore_atomic "$backup_dir/unit.service" "$UNIT_FILE" || restore_failed=1
   if [[ -n "$previous_dir" && -d "$previous_dir" ]]; then
-    if ln -sfn -- "$previous_dir" "$APP_DIR/.current.next"; then
-      mv -Tf -- "$APP_DIR/.current.next" "$APP_DIR/current" || true
+    if ! (ln -sfn -- "$previous_dir" "$APP_DIR/.current.next" && mv -Tf -- "$APP_DIR/.current.next" "$APP_DIR/current"); then
+      restore_failed=1
     fi
   else
-    rm -f -- "$APP_DIR/current" || true
+    rm -f -- "$APP_DIR/current" || restore_failed=1
   fi
   if [[ "$TEST_MODE" != 1 ]]; then
-    steady systemctl daemon-reload || true
+    steady systemctl daemon-reload || restore_failed=1
     if ((was_active)); then
-      steady systemctl restart "$SERVICE" || true
+      steady systemctl restart "$SERVICE" || restore_failed=1
     else
-      steady systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
+      steady systemctl disable --now "$SERVICE" >/dev/null 2>&1 || restore_failed=1
     fi
   fi
+  return "$restore_failed"
 }
 
 cleanup_install() {
-  if ((rollback_armed)); then rollback_worker || true; fi
-  rm -rf -- "$work_dir"
+  local rc=$?
+  trap '' EXIT INT TERM HUP
+  local preserve_backup=0
+  if ((rollback_armed)); then
+    if ! rollback_worker; then
+      preserve_backup=1
+      printf '安装失败：MEV Worker 自动回滚未能完整恢复；切换前备份（含配置与 secrets.json）已保留在 %s，请手工核对恢复。\n' "$backup_dir" >&2 || true
+    fi
+  fi
+  if [[ -n "$backup_dir" && "$preserve_backup" == 0 ]]; then
+    rm -rf -- "$backup_dir" 2>/dev/null || true
+  fi
+  rm -rf -- "$work_dir" 2>/dev/null || true
   flock -u 9 2>/dev/null || true
+  exit "$rc"
 }
 trap cleanup_install EXIT
 trap 'exit 130' INT TERM HUP
@@ -329,7 +364,7 @@ else
   install -d -m 755 "$APP_DIR/releases"
   extract_dir="$work_dir/extract"
   mkdir -p "$extract_dir"
-  tar -xzf "$tarball" -C "$extract_dir" --no-same-owner
+  tar -xzf "$tarball" -C "$extract_dir" --no-same-owner --no-same-permissions
   [[ -f "$extract_dir/trading-platform/src/mev-worker/main.ts" ]] || fail "所选程序包（$source_label）不包含 MEV Worker，请使用 v0.209.0 及以上版本"
   printf '%s\n' "$expected" >"$extract_dir/trading-platform/.package-sha256"
   rm -rf -- "$release_dir"
@@ -381,7 +416,7 @@ ensure_node() {
   (cd "$work_dir" && printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --status) || fail 'Node.js 包 SHA-256 不一致。'
   install -d -m 755 "$APP_DIR/runtime"
   rm -rf -- "$runtime_dir"
-  tar -xJf "$work_dir/$archive" -C "$APP_DIR/runtime" --no-same-owner
+  tar -xJf "$work_dir/$archive" -C "$APP_DIR/runtime" --no-same-owner --no-same-permissions
   NODE_BIN="$runtime_dir/bin/node"
   node_supported "$NODE_BIN" || fail 'Node.js 版本不满足 24.15+。'
   updated+=("Node.js $NODE_VERSION")
@@ -518,8 +553,7 @@ if [[ "$desired_applied" == "$prev_applied" && -n "$current_target" && -d "$curr
 fi
 
 # ---- 7. 备份原件、开启回滚守卫、原子替换、重启与健康检查 -------------------------
-backup_dir="$work_dir/backup"
-mkdir -p "$backup_dir"
+backup_dir=$(mktemp -d "$APP_DIR/.backup.XXXXXXXX")
 chmod 700 "$backup_dir"
 if [[ -L "$APP_DIR/current" ]]; then previous_dir=$(readlink "$APP_DIR/current" || true); fi
 if [[ "$TEST_MODE" != 1 ]] && systemctl is-active --quiet "$SERVICE"; then was_active=1; fi
@@ -570,7 +604,12 @@ if [[ "$TEST_MODE" != 1 ]]; then
   updated+=("重启并验证 $SERVICE")
 fi
 
-printf '%s\n' "$desired_applied" >"$APP_DIR/.mev-worker-applied-sha256"
+[[ ! -L "$APP_DIR/.mev-worker-applied-sha256" ]] || fail "状态文件不能是符号链接：$APP_DIR/.mev-worker-applied-sha256"
+applied_tmp=$(mktemp "$APP_DIR/.mev-worker-applied-sha256.XXXXXXXX")
+chmod 644 "$applied_tmp"
+printf '%s\n' "$desired_applied" >"$applied_tmp"
+sync "$applied_tmp"
+mv -Tf -- "$applied_tmp" "$APP_DIR/.mev-worker-applied-sha256"
 rollback_armed=0
 
 # 清理旧版本目录（使用 find 避免 SC2012，保留最新 KEEP_RELEASES 个及当前运行目录）

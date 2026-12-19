@@ -39,6 +39,15 @@ class ConfigError(ValueError):
     pass
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止跟随 HTTP 重定向，避免 HTTPS→HTTP 降级或携带签名/Webhook 载荷外泄。"""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 def parse_config(text, keys=KEYS):
     """读取 KEY=VALUE 配置；未知键、重复键和格式错误直接报错，不静默忽略。"""
     values = {}
@@ -166,7 +175,7 @@ def probe(target, timeout):
             socket.create_connection((parts.hostname, parts.port), timeout=timeout).close()
             return None
         request = urllib.request.Request(target, headers={'User-Agent': 'main-watch', 'Cache-Control': 'no-cache'})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _NO_REDIRECT_OPENER.open(request, timeout=timeout) as response:
             return None if 200 <= response.status < 300 else f'HTTP {response.status}'
     except urllib.error.HTTPError as error:
         return f'HTTP {error.code}'
@@ -190,7 +199,7 @@ def send_heartbeat(config):
     body = heartbeat_body(error, time.time())
     request = urllib.request.Request(config['url'], body, {'Content-Type': 'application/json; charset=utf-8',
                                                            SIGNATURE_HEADER: heartbeat_signature(config['token'], body)})
-    with urllib.request.urlopen(request, timeout=config['timeout']) as response:
+    with _NO_REDIRECT_OPENER.open(request, timeout=config['timeout']) as response:
         if not 200 <= response.status < 300:
             raise RuntimeError(f'HTTP {response.status}')
     return error
@@ -554,7 +563,7 @@ def send(config, text, timeout=SEND_TIMEOUT):
     """单次发送，超时 10 秒，不在本轮重试；失败由下一轮（约 1 分钟后）重发。"""
     data = json.dumps(feishu_body(text, config['secret'], time.time()), ensure_ascii=False).encode()
     request = urllib.request.Request(config['webhook'], data, {'Content-Type': 'application/json; charset=utf-8'})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _NO_REDIRECT_OPENER.open(request, timeout=timeout) as response:
         result = json.loads(response.read(65536) or b'{}')
     code = result.get('code', result.get('StatusCode'))
     if type(code) is not int or code != 0:

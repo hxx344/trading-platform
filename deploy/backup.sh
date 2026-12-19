@@ -295,10 +295,81 @@ MAX_STATE_BYTES = 16 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 BACKUP_ARCHIVE_RE = re.compile(r"^tp-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz$")
+# Whitelisted nested state files under DATA_DIR (P1-B3: docs/backup.md §72).
+DATA_SUBDIR_WHITELIST = (
+    ("perpetual", "opportunity-alerts.json"),
+)
+DATA_SUBDIR_WHITELIST_SET = frozenset(DATA_SUBDIR_WHITELIST)
 
 
 def is_posix():
     return os.name == "posix"
+
+
+def open_dir_nofollow(dir_path, expected_uids=None, parent_fd=None, rel_name=None):
+    target = rel_name if (parent_fd is not None and rel_name is not None) else dir_path
+    st_before = os.lstat(target, dir_fd=parent_fd) if parent_fd is not None else os.lstat(target)
+    if stat.S_ISLNK(st_before.st_mode) or not stat.S_ISDIR(st_before.st_mode):
+        raise RuntimeError(f"目录不能是符号链接且须为普通目录：{dir_path}")
+    if is_posix() and expected_uids is not None and st_before.st_uid not in expected_uids:
+        raise RuntimeError(f"目录属主不符（uid={st_before.st_uid}）：{dir_path}")
+    if is_posix():
+        flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            flags |= os.O_DIRECTORY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        dir_fd = os.open(target, flags, dir_fd=parent_fd) if parent_fd is not None else os.open(target, flags)
+        try:
+            st_after = os.fstat(dir_fd)
+            if not stat.S_ISDIR(st_after.st_mode) or st_after.st_dev != st_before.st_dev or st_after.st_ino != st_before.st_ino:
+                raise RuntimeError(f"目录在打开期间发生变化：{dir_path}")
+            if expected_uids is not None and st_after.st_uid not in expected_uids:
+                raise RuntimeError(f"打开后核验目录属主不符（uid={st_after.st_uid}）：{dir_path}")
+            return dir_fd
+        except Exception:
+            os.close(dir_fd)
+            raise
+    return None
+
+
+def open_regular_nofollow_at(dir_fd, dir_path, name, expected_uids=None, max_bytes=None):
+    full_path = os.path.join(dir_path, name)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    st_before = os.lstat(name, dir_fd=dir_fd) if dir_fd is not None else os.lstat(full_path)
+    if stat.S_ISLNK(st_before.st_mode):
+        raise RuntimeError(f"拒绝符号链接：{full_path}")
+    if not stat.S_ISREG(st_before.st_mode):
+        raise RuntimeError(f"拒绝非普通文件：{full_path}")
+    if is_posix() and st_before.st_nlink != 1:
+        raise RuntimeError(f"拒绝多硬链接文件（nlink={st_before.st_nlink}）：{full_path}")
+    if is_posix() and expected_uids is not None and st_before.st_uid not in expected_uids:
+        raise RuntimeError(f"文件属主不符（uid={st_before.st_uid}）：{full_path}")
+    fd = os.open(name, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(full_path, flags)
+    try:
+        st_after = os.fstat(fd)
+        if not stat.S_ISREG(st_after.st_mode):
+            raise RuntimeError(f"打开后核验不是普通文件：{full_path}")
+        if is_posix() and (
+            st_after.st_dev != st_before.st_dev
+            or st_after.st_ino != st_before.st_ino
+            or st_after.st_nlink != 1
+        ):
+            raise RuntimeError(f"文件在打开期间发生变化或含硬链接：{full_path}")
+        if is_posix() and expected_uids is not None and st_after.st_uid not in expected_uids:
+            raise RuntimeError(f"打开后核验属主不符：{full_path}")
+        if max_bytes is not None and st_after.st_size > max_bytes:
+            raise RuntimeError(f"文件超过大小上限（{st_after.st_size} > {max_bytes}）：{full_path}")
+        return fd, st_after
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def open_regular_nofollow(path, expected_uids=None, max_bytes=None):
@@ -525,6 +596,38 @@ def cmd_scan_group(args):
                 fd, _ = open_regular_nofollow(full, expected_uids=expected_uids, max_bytes=MAX_STATE_BYTES)
                 os.close(fd)
                 entries.append({"name": name, "kind": classify_state_file(name), "ownerRole": owner_role})
+        if group == "data":
+            root_fd = open_dir_nofollow(src_dir, expected_uids=expected_uids)
+            try:
+                for sub, fname in DATA_SUBDIR_WHITELIST:
+                    sub_path = os.path.join(src_dir, sub)
+                    try:
+                        sub_fd = open_dir_nofollow(sub_path, expected_uids=expected_uids, parent_fd=root_fd, rel_name=sub)
+                    except FileNotFoundError:
+                        continue
+                    try:
+                        try:
+                            fd, _ = open_regular_nofollow_at(
+                                sub_fd,
+                                sub_path,
+                                fname,
+                                expected_uids=expected_uids,
+                                max_bytes=MAX_STATE_BYTES,
+                            )
+                        except FileNotFoundError:
+                            continue
+                        os.close(fd)
+                        entries.append({
+                            "name": f"{sub}/{fname}",
+                            "kind": classify_state_file(fname),
+                            "ownerRole": owner_role,
+                        })
+                    finally:
+                        if sub_fd is not None:
+                            os.close(sub_fd)
+            finally:
+                if root_fd is not None:
+                    os.close(root_fd)
     else:
         raise RuntimeError(f"未知备份分组：{group}")
 
@@ -650,33 +753,70 @@ def cmd_snapshot_sqlite(args):
         shutil.rmtree(snap_dir, ignore_errors=True)
 
 
+def _stream_fd(fd, display_path, max_bytes):
+    chunks = []
+    hasher = hashlib.sha256()
+    total = 0
+    while True:
+        chunk = os.read(fd, CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise RuntimeError(f"文件超过读取上限：{display_path}")
+        hasher.update(chunk)
+        chunks.append(chunk)
+    header = {"size": total, "sha256": hasher.hexdigest()}
+    out = sys.stdout.buffer
+    out.write((json.dumps(header, separators=(",", ":")) + "\n").encode("utf-8"))
+    for chunk in chunks:
+        out.write(chunk)
+    out.flush()
+
+
 def cmd_stream_file(args):
     src_path = args[0]
     uid_spec = args[1] if len(args) > 1 else "any"
     max_bytes = int(args[2]) if len(args) > 2 else MAX_STATE_BYTES
     expected_uids = parse_expected_uids(uid_spec)
-    fd, st = open_regular_nofollow(src_path, expected_uids=expected_uids, max_bytes=max_bytes)
+    fd, _ = open_regular_nofollow(src_path, expected_uids=expected_uids, max_bytes=max_bytes)
     try:
-        chunks = []
-        hasher = hashlib.sha256()
-        total = 0
-        while True:
-            chunk = os.read(fd, CHUNK_SIZE)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise RuntimeError(f"文件超过读取上限：{src_path}")
-            hasher.update(chunk)
-            chunks.append(chunk)
-        header = {"size": total, "sha256": hasher.hexdigest()}
-        out = sys.stdout.buffer
-        out.write((json.dumps(header, separators=(",", ":")) + "\n").encode("utf-8"))
-        for chunk in chunks:
-            out.write(chunk)
-        out.flush()
+        _stream_fd(fd, src_path, max_bytes)
     finally:
         os.close(fd)
+
+
+def cmd_stream_subfile(args):
+    src_dir, rel_name = args[0], args[1]
+    uid_spec = args[2] if len(args) > 2 else "any"
+    max_bytes = int(args[3]) if len(args) > 3 else MAX_STATE_BYTES
+    parts = rel_name.split("/")
+    if len(parts) != 2 or (parts[0], parts[1]) not in DATA_SUBDIR_WHITELIST_SET:
+        raise RuntimeError(f"拒绝未在白名单内的子目录文件：{rel_name}")
+    sub, fname = parts[0], parts[1]
+    expected_uids = parse_expected_uids(uid_spec)
+    root_fd = open_dir_nofollow(src_dir, expected_uids=expected_uids)
+    try:
+        sub_path = os.path.join(src_dir, sub)
+        sub_fd = open_dir_nofollow(sub_path, expected_uids=expected_uids, parent_fd=root_fd, rel_name=sub)
+        try:
+            fd, _ = open_regular_nofollow_at(
+                sub_fd,
+                sub_path,
+                fname,
+                expected_uids=expected_uids,
+                max_bytes=max_bytes,
+            )
+            try:
+                _stream_fd(fd, os.path.join(sub_path, fname), max_bytes)
+            finally:
+                os.close(fd)
+        finally:
+            if sub_fd is not None:
+                os.close(sub_fd)
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
 
 
 def cmd_receive_stream(args):
@@ -902,6 +1042,8 @@ def main():
         cmd_snapshot_sqlite(rest)
     elif cmd == "stream-file":
         cmd_stream_file(rest)
+    elif cmd == "stream-subfile":
+        cmd_stream_subfile(rest)
     elif cmd == "receive-stream":
         cmd_receive_stream(rest)
     elif cmd == "pack-archive":
@@ -1070,6 +1212,11 @@ PARSE_SCAN_PY
         run_as_root_py stream-file "$src_dir/$name" "$stream_uids" 1048576 \
           | run_as_root_py receive-stream "$dst_path"
       ) || fail "读取配置文件失败：$src_dir/$name"
+    elif [[ "$name" == */* ]]; then
+      meta_json=$(
+        run_as_owner "$owner_user" "$owner_uid" "$owner_gid" stream-subfile "$src_dir" "$name" "$uid_spec" 16777216 \
+          | run_as_root_py receive-stream "$dst_path"
+      ) || fail "读取子目录状态文件失败：$src_dir/$name"
     else
       meta_json=$(
         run_as_owner "$owner_user" "$owner_uid" "$owner_gid" stream-file "$src_dir/$name" "$uid_spec" 16777216 \

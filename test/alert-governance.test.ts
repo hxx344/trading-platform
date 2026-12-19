@@ -760,3 +760,60 @@ test('治理回归（P1/P2）：enqueue 抑制语义、P0 bypassPolicy 保留 Ac
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-B2: 备用 Webhook（飞书/钉钉/Lark/企微）对 HTTP 200 HTML/空体/缺业务码/非整数/超限(>16KiB)/读错一律判失败（fail-closed）', async () => {
+  const dir = temp();
+  let clock = Date.UTC(2026, 11, 19, 12, 0, 0);
+  let nextResponse: () => Response = () => new Response('{"code":0}', { status: 200 });
+  const fallback = openAlertFallback(dir, {
+    now: () => clock,
+    lookupHost: PUBLIC_DNS,
+    log: () => {},
+    fetchImpl: async () => nextResponse(),
+  });
+  try {
+    fallback.save({
+      triggerOnP0: true,
+      triggerOnPrimaryFailure: true,
+      webhook: { enabled: true, url: 'https://open.feishu.cn/open-apis/bot/v2/hook/p1b2-fallback-test', secret: '' },
+    });
+
+    const badCases: readonly [string, () => Response][] = [
+      ['HTML 200', () => new Response('<html><body>WAF Challenge</body></html>', { status: 200, headers: { 'content-type': 'text/html' } })],
+      ['空响应体 200', () => new Response('', { status: 200 })],
+      ['缺少业务码字段 200', () => new Response('{}', { status: 200 })],
+      ['非整数字符串业务码 200', () => new Response('{"code":"0"}', { status: 200 })],
+      ['非零业务码 200', () => new Response('{"code":19021,"msg":"sign fail"}', { status: 200 })],
+      ['超过 16KiB 响应体 200', () => new Response('{"code":0,"pad":"' + 'x'.repeat(20_000) + '"}', { status: 200 })],
+      ['响应流读取异常 200', () => new Response(new ReadableStream({ start(controller) { controller.error(new Error('stream broken')); } }), { status: 200 })],
+    ];
+
+    for (const [label, makeResp] of badCases) {
+      nextResponse = makeResp;
+      clock += 60_000;
+      const dispatch = await fallback.dispatch({
+        severity: 'P0',
+        title: `P0 演练 ${label}`,
+        text: `P0 告警正文 ${label}`,
+        reason: '主飞书发送失败',
+      });
+      assert.equal(dispatch.delivered, false, `${label} 绝不得误判送达`);
+      assert.ok(fallback.view().webhook.lastError, `${label} 须记录失败诊断`);
+    }
+
+    // Valid integer biz === 0 succeeds cleanly.
+    nextResponse = () => new Response('{"code":0,"msg":"success"}', { status: 200 });
+    clock += 60_000;
+    const okDispatch = await fallback.dispatch({
+      severity: 'P0',
+      title: 'P0 正常送达',
+      text: 'P0 告警正文',
+      reason: '主飞书发送失败',
+    });
+    assert.equal(okDispatch.delivered, true);
+    assert.equal(fallback.view().webhook.lastError, null);
+  } finally {
+    fallback.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -674,6 +674,11 @@ if [[ -n "$upgrade_from" ]] || { [[ -n "$version" ]] && in_legacy_update_unit; }
   printf '%s\n' "$locked_version" "$version" | LC_ALL=C sort -V -C -u || fail "页面更新的目标 $version 须高于已装版本 $locked_version"
   confirm_page_directories || fail '无法确认原安装目录或目录已变化，页面更新已停止。请使用原安装路径重新执行一键部署命令'
 fi
+for platform_dir in "$APP_DIR" "$CONF_DIR" "$DATA_DIR" "$IMPORT_DIR" "$DEX_CONF_DIR" "$UPDATE_DIR"; do
+  [[ "$platform_dir" =~ ^/[[:alnum:]_./+-]+$ && "$platform_dir" != / && "$platform_dir" != *//* && "$platform_dir/" != */./* && "$platform_dir/" != */../* ]] ||
+    fail "平台目录须为规范绝对路径且不含特殊字符：$platform_dir"
+  [[ ! -L "$platform_dir" ]] || fail "平台目录不能是符号链接：$platform_dir"
+done
 DEX_KEYS_FILE=$DEX_CONF_DIR/keys.env
 revocation_witness="$DATA_DIR/.read-token-start-pending"
 

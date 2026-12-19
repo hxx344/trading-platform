@@ -2,9 +2,17 @@
 // (optionsViews), and the payoff, chain rows and task summaries read the way the workbench Greeks page shows them.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ContractError } from '../src/contracts.ts';
-import type { OptionsEngine } from '../src/options/engine.ts';
+import { createOptionsClient } from '../src/options/client.ts';
+import { createOptionsEngine, type OptionsEngine, type TaskStatus } from '../src/options/engine.ts';
+import { createOptionMarket } from '../src/options/market.ts';
+import { openOptionsStore } from '../src/options/store.ts';
+import { DEFAULT_ESTIMATES } from '../src/options/strategy.ts';
 import { optionsViews } from '../src/service/options.ts';
+import { FRIDAY, FakeOptions, UID, symbolOf } from './options-fake.ts';
 import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatAllowanceNumber, formatDte, formatExpiryOption, formatPlanFloor, hedgePlanLines, hedgeTaskLine, isOptionsMarketStale, isOptionsReadStale, isRfqExecutionPending, marketPath, normalizeTrackedGroups, OPTIONS_QUOTE_STALE_MS, optionsReadProblem, parseHedgeRatio, legWord, m50Summary, planBaseNet, planPctAvailable, planPctBase, resolvePlanAllowance, rfqEstimatedServerNow, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, expiryBound, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, planFigures, planLimit, taskSummary, validateFetchedExpiryRows } from '../web/src/options/options-form.ts';
 import type { ChainRow, Execution, OrderRow, PerformanceGroup, PerformanceView, Plan, PreviewLeg, RfqQuote, Task } from '../web/src/options/options-types.ts';
 
@@ -161,6 +169,113 @@ test('期权页面表单：允许让步纯函数处理 IEEE-754 边界、零净�
   if (!overflow.ok) assert.match(overflow.error, /10,000,000 USD/);
   const badPlan: Plan = { ...PLAN, estimatedNetUsd: Number.NaN, minNetIncomeUsd: null };
   assert.equal(resolvePlanAllowance(badPlan, '0', 'usd').ok, false);
+});
+
+test('期权页面表单：startBody 输出直连真实 createOptionsEngine / reserveNet（净支出开仓、净收入平仓与跨零翻号平仓）', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'options-allowance-e2e-'));
+  let clock = FRIDAY;
+  const now = () => clock;
+  const fake = new FakeOptions(now);
+  const client = createOptionsClient({ credentials: { apiKey: 'k', apiSecret: 's' }, fetchImpl: fake.fetch.bind(fake) });
+  const market = createOptionMarket(client, { now });
+  const store = openOptionsStore(join(dir, 'options.sqlite'));
+  const engine = createOptionsEngine({
+    client, market, store, uid: UID, now,
+    sleep: () => new Promise(resolve => setTimeout(resolve, 2)), pollMs: 15, sampleMs: 40,
+    log() {}, notify() {},
+    settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '1', strategyMode: 'iron_condor', orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const views = optionsViews(engine);
+  const terminal: TaskStatus[] = ['completed', 'partial', 'stopped', 'failed', 'recovery_needed'];
+  const waitTask = async (taskId: string) => {
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      const task = engine.state().tasks[taskId];
+      if (task && terminal.includes(task.status)) return task;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw new Error(`任务 ${taskId} 等待超时`);
+  };
+
+  await market.refresh();
+  const put98 = symbolOf(98_000, 'P');
+
+  // 1) Debit open (Buy 0.2 Put -> estimatedNetUsd < 0, minNetIncomeUsd < 0):
+  //    adverse +50 shift worsens cost by 10 USD -> 5 USD allowance blocks, 15 USD allowance completes.
+  const openPlanTight = await engine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: [{ symbol: put98, side: 'Buy', qty: '0.2' }] });
+  assert.ok(openPlanTight.estimatedNetUsd < 0 && openPlanTight.minNetIncomeUsd! < 0, '单买腿开仓应为净支出');
+  const tightOpenBody = startBody(openPlanTight, 'req-e2e-open-block', '5', 'usd');
+  assert.ok('body' in tightOpenBody);
+  fake.shifts.set(put98, 50);
+  const tightOpenAccepted = await views.start(tightOpenBody.body) as { taskId: string };
+  const tightOpenTask = await waitTask(tightOpenAccepted.taskId);
+  assert.equal(tightOpenTask.netBlocked, true, '让步 5 USD 应拦下恶化 10 USD 的净支出开仓');
+  assert.equal(tightOpenTask.status, 'failed');
+
+  fake.shifts.clear();
+  const openPlanWide = await engine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: [{ symbol: put98, side: 'Buy', qty: '0.2' }] });
+  const wideOpenBody = startBody(openPlanWide, 'req-e2e-open-ok', '15', 'usd');
+  assert.ok('body' in wideOpenBody);
+  fake.shifts.set(put98, 50);
+  const wideOpenAccepted = await views.start(wideOpenBody.body) as { taskId: string };
+  const wideOpenTask = await waitTask(wideOpenAccepted.taskId);
+  assert.equal(wideOpenTask.netBlocked, false, '让步 15 USD 应放行恶化 10 USD 的净支出开仓');
+  assert.equal(wideOpenTask.status, 'completed');
+
+  // 2) Credit close (Sell back 0.2 Put -> estimatedNetUsd > 0, maxNetCostUsd < 0):
+  //    adverse -50 shift reduces proceeds by 10 USD -> 5 USD blocks, 10% allowance (> 10 USD) completes.
+  fake.shifts.clear();
+  const closePlanTight = await engine.createPlan({ operation: 'close', groupId: wideOpenAccepted.taskId });
+  assert.ok(closePlanTight.estimatedNetUsd > 0 && closePlanTight.maxNetCostUsd! < 0, '平多腿应为净收入平仓');
+  const tightCloseBody = startBody(closePlanTight, 'req-e2e-close-block', '5', 'usd');
+  assert.ok('body' in tightCloseBody && Number(tightCloseBody.body.maxNetCostUsd) < 0);
+  fake.shifts.set(put98, -50);
+  const tightCloseAccepted = await views.start(tightCloseBody.body) as { taskId: string };
+  const tightCloseTask = await waitTask(tightCloseAccepted.taskId);
+  assert.equal(tightCloseTask.netBlocked, true, '让步 5 USD 应拦下少收 10 USD 的净收入平仓');
+  assert.equal(tightCloseTask.status, 'failed');
+
+  fake.shifts.clear();
+  const closePlanPct = await engine.createPlan({ operation: 'close', groupId: wideOpenAccepted.taskId });
+  const pctCloseBody = startBody(closePlanPct, 'req-e2e-close-pct', '10', 'pct');
+  assert.ok('body' in pctCloseBody && Number(pctCloseBody.body.maxNetCostUsd) < 0);
+  fake.shifts.set(put98, -50);
+  const pctCloseAccepted = await views.start(pctCloseBody.body) as { taskId: string };
+  const pctCloseTask = await waitTask(pctCloseAccepted.taskId);
+  assert.equal(pctCloseTask.netBlocked, false, '10% 让步应放行少收 10 USD 的净收入平仓');
+  assert.equal(pctCloseTask.status, 'completed');
+
+  // 3) Cross-zero credit close (small net income flips to positive maxNetCostUsd under USD allowance):
+  //    Buy 0.02 98k-P + Sell 0.02 96k-P -> closing yields small net income, adverse shift flips actual close into net cost.
+  fake.shifts.clear();
+  const put96 = symbolOf(96_000, 'P');
+  const spreadOpenPlan = await engine.createPlan({
+    operation: 'open',
+    mode: 'manual_custom',
+    customLegs: [
+      { symbol: put98, side: 'Buy', qty: '0.02' },
+      { symbol: put96, side: 'Sell', qty: '0.02' },
+    ],
+  });
+  const spreadOpenBody = startBody(spreadOpenPlan, 'req-e2e-spread-open', '0', 'usd');
+  assert.ok('body' in spreadOpenBody);
+  const spreadOpenAccepted = await views.start(spreadOpenBody.body) as { taskId: string };
+  const spreadOpenTask = await waitTask(spreadOpenAccepted.taskId);
+  assert.equal(spreadOpenTask.status, 'completed');
+
+  const crossClosePlan = await engine.createPlan({ operation: 'close', groupId: spreadOpenAccepted.taskId });
+  assert.ok(crossClosePlan.estimatedNetUsd > 0 && crossClosePlan.maxNetCostUsd! < 0, '价差平仓应为小额净收入');
+  const crossAllowanceUsd = Math.ceil(crossClosePlan.estimatedNetUsd) + 15;
+  const crossCloseBody = startBody(crossClosePlan, 'req-e2e-cross-close', String(crossAllowanceUsd), 'usd');
+  assert.ok('body' in crossCloseBody && Number(crossCloseBody.body.maxNetCostUsd) > 0, '跨零让步应换算出正数 maxNetCostUsd');
+  // Adverse move on both legs turns close into net cost (still within crossAllowanceUsd): engine reserveNet must accept & fill.
+  fake.shifts.set(put96, 200); // Buy-back costs +4 USD more
+  fake.shifts.set(put98, -200); // Sell receives 4 USD less -> total 8 USD worse
+  const crossCloseAccepted = await views.start(crossCloseBody.body) as { taskId: string };
+  const crossCloseTask = await waitTask(crossCloseAccepted.taskId);
+  assert.equal(crossCloseTask.netBlocked, false, '跨零翻号后的正数 maxNetCostUsd 应被真实 reserveNet 正确放行');
+  assert.equal(crossCloseTask.status, 'completed');
 });
 
 test('期权页面表单：对手价立即成交只对带对手价估算的开仓计划可选，勾选后请求体带 execution、数字与默认底线换成对手价估算', async () => {

@@ -206,8 +206,12 @@ test('允许让步：开仓 USD / % 切换复位、快捷档位、负数拦截�
   const plan = await openPlan();
   const p = parts();
 
-  // USD allowance updates floor and clears confirmation on edit.
+  // Check confirmation FIRST, then verify editing #planAllowance clears confirmation.
+  await p.confirm.check();
+  assert.ok(await p.submit.isEnabled());
   await p.allowance.fill('20');
+  assert.equal(await p.confirm.isChecked(), false, '修改让步金额须清空确认勾选');
+  assert.ok(await p.submit.isDisabled());
   assert.match(await p.floor.innerText(), new RegExp(floorTextFor(plan.minNetIncomeUsd - 20).replace(/[+.$()]/g, '\\$&')));
   await p.confirm.check();
   assert.ok(await p.submit.isEnabled());
@@ -217,14 +221,24 @@ test('允许让步：开仓 USD / % 切换复位、快捷档位、负数拦截�
   assert.equal(await p.pctUnit.getAttribute('aria-pressed'), 'true');
   assert.equal(await p.allowance.inputValue(), '0');
   assert.equal(await p.confirm.isChecked(), false);
+  // Check confirmation, then verify clicking a % preset button also clears confirmation.
+  await p.confirm.check();
   await p.presets.getByRole('button', { name: '5%', exact: true }).click();
   assert.equal(await p.allowance.inputValue(), '5');
+  assert.equal(await p.confirm.isChecked(), false, '点击快捷档位须清空确认勾选');
   const expectedPctFloor = plan.minNetIncomeUsd - Math.abs(plan.minNetIncomeUsd) * 0.05;
   assert.match(await p.floor.innerText(), new RegExp(floorTextFor(expectedPctFloor).replace(/[+.$()]/g, '\\$&')));
+
+  // >100% input blocks submission even if confirmation checkbox is ticked.
+  await p.allowance.fill('101');
+  await visibleText(p.floor, /不能超过 100%/);
+  await p.confirm.check();
+  assert.ok(await p.submit.isDisabled(), '超过 100% 须禁用提交');
 
   // Negative input blocks submission even if confirmation checkbox is ticked.
   await p.allowance.fill('-5');
   await visibleText(p.floor, /允许让步不能为负数/);
+  assert.equal(await p.confirm.isChecked(), false);
   await p.confirm.check();
   assert.ok(await p.submit.isDisabled(), '非法让步须禁用提交');
 
@@ -340,15 +354,20 @@ test('允许让步：平仓净收入组合支持正数让步与跨零翻号，pe
   await visibleText(floor, /最低净收入 \+20\.988 USD/);
   await visibleText(floor, /23\.32 USD × 10% = 让步 2\.332 USD/);
 
-  // Check 1280px and 390px viewports have zero horizontal overflow inside the dialog and page.
+  // Check 1280px and 390px viewports have zero horizontal overflow, and 390px #planAllowance keeps 16px font-size.
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 844 });
-    const metrics = await closeDialog.evaluate(el => ({
-      dialogOverflow: el.scrollWidth - el.clientWidth,
-      pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-    }));
+    const metrics = await closeDialog.evaluate(el => {
+      const input = el.querySelector('#planAllowance');
+      return {
+        dialogOverflow: el.scrollWidth - el.clientWidth,
+        pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        inputFontSize: input ? getComputedStyle(input).fontSize : '',
+      };
+    });
     assert.ok(metrics.dialogOverflow <= 1, `${width}px 下弹窗不应横向溢出：${metrics.dialogOverflow}`);
     assert.ok(metrics.pageOverflow <= 1, `${width}px 下页面不应横向溢出：${metrics.pageOverflow}`);
+    if (width === 390) assert.equal(metrics.inputFontSize, '16px', '390px 移动端输入框字号须为 16px 防自动缩放');
   }
   await page.setViewportSize({ width: 1280, height: 844 });
 

@@ -37,7 +37,7 @@ export function PlanDialog({ plan, error, sending, pending, fallback, trackedGro
     if (!plan && element.open) element.close();
   }, [plan]);
   useEffect(() => {
-    if (!plan) { setConfirmedPlanId(null); return; }
+    if (!plan) { setAllowance('0'); setUnit('usd'); setTaker(false); setConfirmedPlanId(null); return; }
     setAllowance('0');
     setUnit('usd');
     setTaker(false);
@@ -110,7 +110,7 @@ export function PlanDialog({ plan, error, sending, pending, fallback, trackedGro
           </> : resolved && !resolved.ok ? <strong className="plan-floor-value loss">{resolved.error}</strong> : null}
         </div>
       </div>
-      <p id="planRisk" className="execution-caveat">{plan.unboundedLoss && !closing ? '无保护腿，亏损无上限。' : plan.riskType === 'naked_short' && !closing ? '含未对冲卖出腿，按保证金上限控制风险。' : ''}{plan.crossExpiry && !closing ? (plan.riskType === 'calendar_covered' ? '跨到期日组合：保守最大亏损按近月到期同步结清远月口径估算；近月交割退役后若继续持有远月，仍存在二次波动路径风险；整组不纳入单一到期日综合曲线。' : '跨到期日组合：近月腿先到期退役后，远月腿继续跟踪且可手动平仓，整组不纳入单一到期日综合曲线。') : ''}{takerOn ? `已选对手价立即成交：以上价格与金额按当前卖一 / 买一估算，比被动挂单${plan.taker!.estimatedNetUsd < plan.estimatedNetUsd ? `少 ${money(plan.estimatedNetUsd - plan.taker!.estimatedNetUsd)}` : '没有更差'}，保证金与最大亏损仍是被动价口径的估算（对手价下净收入更少，实际亏损上限相应更大，服务端按对手价核对上限）；发单时盘口变差、突破下面的成交底线就不下单（此时买入腿可能已经成交）。${plan.taker!.thin.length ? `第一档数量不足计划数量：${plan.taker!.thin.join('、')}；提交时仍不足会被拒绝、不下单。` : ''}某腿只成交一部分时任务以部分成交结束，需自行处理。` : ''}各腿分别执行（先买后卖）；成交底线不等于部分成交时已实现的净额。停止仅撤未成交委托，已成交部分保留。{!closing && fallback && !takerOn ? 'IOC 兜底已打开：超时未成交的腿会按对手价补发一次 IOC，价格仍受上面的成交底线限制。' : ''}{plan.hedge ? 'BTC 永续在期权腿结束后下一张对手价 IOC 限价单：数量按期权实际成交量比例及届时的持仓重新计算，不受净价限制和保证金上限约束；没成交的部分不重发，平仓时永续不会自动平。' : ''}</p>
+      <p id="planRisk" className="execution-caveat">{plan.unboundedLoss && !closing ? '无保护腿，亏损无上限。' : plan.riskType === 'naked_short' && !closing ? '含未对冲卖出腿，按保证金上限控制风险。' : ''}{plan.crossExpiry && !closing ? (plan.riskType === 'calendar_covered' ? '跨到期日组合：保守最大亏损按近月到期同步结清远月口径估算；近月交割退役后若继续持有远月，仍存在二次波动路径风险；整组不纳入单一到期日综合曲线。' : '跨到期日组合：近月腿先到期退役后，远月腿继续跟踪且可手动平仓，整组不纳入单一到期日综合曲线。') : ''}{takerOn ? `已选对手价立即成交：以上价格与金额按当前卖一 / 买一估算，比被动挂单${plan.taker!.estimatedNetUsd < plan.estimatedNetUsd ? `少 ${money(plan.estimatedNetUsd - plan.taker!.estimatedNetUsd)}` : '没有更差'}，保证金与最大亏损仍是被动价口径的估算（对手价下净收入更少，实际亏损上限相应更大，服务端按对手价核对上限）；发单时盘口变差、突破上面的成交底线就不下单（此时买入腿可能已经成交）。${plan.taker!.thin.length ? `第一档数量不足计划数量：${plan.taker!.thin.join('、')}；提交时仍不足会被拒绝、不下单。` : ''}某腿只成交一部分时任务以部分成交结束，需自行处理。` : ''}各腿分别执行（先买后卖）；成交底线不等于部分成交时已实现的净额。停止仅撤未成交委托，已成交部分保留。{!closing && fallback && !takerOn ? 'IOC 兜底已打开：超时未成交的腿会按对手价补发一次 IOC，价格仍受上面的成交底线限制。' : ''}{plan.hedge ? 'BTC 永续在期权腿结束后下一张对手价 IOC 限价单：数量按期权实际成交量比例及届时的持仓重新计算，不受净价限制和保证金上限约束；没成交的部分不重发，平仓时永续不会自动平。' : ''}</p>
       <p id="planError" className="loss" role="status">{error ?? ''}</p>
       <label className="confirm"><input type="checkbox" checked={confirmed} disabled={expired} onChange={event => setConfirmedPlanId(event.target.checked && plan ? plan.planId : null)} /><span>{closing ? '我确认按以上合约、方向、实际剩余数量与成交底线平仓。' : `我确认以上固定合约、方向、数量与成交底线${plan.unboundedLoss ? '，并了解无保护腿、亏损无上限' : plan.riskType === 'naked_short' ? '，并了解含未对冲卖出腿的组合风险' : plan.riskType === 'calendar_covered' ? '，并了解跨到期日路径风险' : '及组合风险'}${plan.hedge ? '，以及同时下的 BTC 永续单' : ''}。`}</span></label>
       <button className="button primary" type="button" disabled={!confirmed || sending || expired || (!pending && !resolved?.ok)} data-busy={sending ? '' : undefined} onClick={() => onSubmit(allowance, effectiveUnit, takerOn)}>{sending ? '提交中…' : `确认并${closing ? '平仓' : '开仓'}`}</button>

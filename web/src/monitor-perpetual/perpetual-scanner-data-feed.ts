@@ -2,6 +2,8 @@
 // 汇总数据的类型和函数指向 src/vendor 的副本。
 import type { FundingWindowHours, FundingWindowTotal } from '../../../src/vendor/perpetual-funding-history.ts';
 import { confirmedListing } from '../../../src/vendor/perpetual-price-history.ts';
+import { readAccessDenied } from '../live-resource.ts';
+import { READ_SESSION_EXPIRED } from '../shared/read-cache-events.ts';
 import { backgroundReadDelay } from '../shared/read-activity.ts';
 import { isPerpetualMarketMetricsReport } from './perpetual-market-metrics-feed.ts';
 import { PERPETUAL_MARKET_METRICS_REFRESH_MS, type PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
@@ -153,6 +155,7 @@ export class PerpetualScannerDataCache {
   private storageError = '';
   private failure = '';
   private lastReadAt = -Infinity;
+  private idleSince?: number;
   private now = () => this.environment?.now?.() ?? Date.now();
   private schedule = (callback: () => void, delay: number) => this.environment?.schedule?.(callback, delay) ?? setTimeout(callback, delay);
   private cancel = (timer: unknown) => {
@@ -181,7 +184,7 @@ export class PerpetualScannerDataCache {
   private prune() {
     // Hidden/offline subscribers retain their full candidate set for re-entry.
     const protectedKeys = this.demands(false), inactive = [...this.entries].filter(([key]) => !protectedKeys.has(key)).sort(([, a], [, b]) => a.lastUsed - b.lastUsed);
-    const limit = this.environment?.inactiveLimit ?? 500;
+    const limit = this.environment?.inactiveLimit ?? 12_000;
     for (const [key, { pair }] of inactive.slice(0, Math.max(0, inactive.length - limit))) {
       this.entries.delete(key);
       for (const leg of [pair.longKey, pair.shortKey]) {
@@ -430,8 +433,9 @@ export class PerpetualScannerDataCache {
       else if (this.publishTimer === undefined) {
         this.publishTimer = this.schedule(() => { this.rebuild(); this.publish(); }, remaining);
       }
-    } catch {
+    } catch (cause) {
       if (this.request !== request || (controller.signal.aborted && !timedOut)) return;
+      if (readAccessDenied(cause)) { this.clear(); return; }
       for (const [key, item] of batch.items) {
         const entry = this.entries.get(key);
         if (!entry || entry !== item.entry) continue;
@@ -451,11 +455,26 @@ export class PerpetualScannerDataCache {
       if (this.request === request) { this.request = null; this.batch = null; this.publish(); queueMicrotask(this.pump); }
     }
   }
+  clear() {
+    const request = this.request;
+    this.request = null;
+    if (request) { this.cancel(request.timeout); request.controller.abort(); }
+    this.cancel(this.timer); this.timer = undefined;
+    this.batch = null; this.waiting.clear(); this.entries.clear(); this.listings.clear();
+    this.failure = '筛选数据不可用，重新进入后核对。';
+    this.generatedAt = 0; this.storageError = ''; this.lastReadAt = -Infinity;
+    this.invalidateDemands(); this.rebuild(); this.publish();
+    this.failure = '';
+  }
   subscribe(options: ScannerDataFeedOptions) {
     if (!this.environment) {
       const { now, schedule, cancel, noProgressMs, inactiveLimit, maxPendingPairs } = options;
       this.environment = { now, schedule, cancel, noProgressMs, inactiveLimit, maxPendingPairs };
     }
+    // Idle tabs own no clocks or network requests. Expire lazily, before
+    // binding a new selection. Existing slots keep their original deadlines.
+    if (this.idleSince !== undefined && (this.now() < this.idleSince || this.now() - this.idleSince >= HISTORY_REFRESH_MS)) this.clear();
+    this.idleSince = undefined;
     const subscriber: Subscriber = { options, pairs: new Map(), requirements: emptyRequirements(), active: false, delivered: null };
     this.subscribers.add(subscriber);
     let stopped = false, selectionKey = '[]', requirementsKey = scannerDataRequirementsKey(subscriber.requirements);
@@ -489,7 +508,9 @@ export class PerpetualScannerDataCache {
       },
       stop: () => {
         if (stopped) return;
-        stopped = true; this.subscribers.delete(subscriber); this.invalidateDemands(); this.prune(); this.rebuild(); this.pump();
+        stopped = true; this.subscribers.delete(subscriber);
+        if (!this.subscribers.size) this.idleSince = this.now();
+        this.invalidateDemands(); this.prune(); this.rebuild(); this.pump();
       },
     };
   }
@@ -497,7 +518,22 @@ export class PerpetualScannerDataCache {
 
 export const createPerpetualScannerDataCache = () => new PerpetualScannerDataCache();
 let browserCache: PerpetualScannerDataCache | undefined;
-export function startPerpetualScannerDataFeed(options: ScannerDataFeedOptions) {
-  const cache = options.cache ?? (typeof window === 'undefined' ? createPerpetualScannerDataCache() : browserCache ??= createPerpetualScannerDataCache());
-  return cache.subscribe(options);
+let currentStream: string | undefined;
+export function clearPerpetualScannerDataCache() {
+  browserCache?.clear();
+  browserCache = undefined;
+  currentStream = undefined;
+}
+globalThis.addEventListener?.(READ_SESSION_EXPIRED, clearPerpetualScannerDataCache);
+
+export function startPerpetualScannerDataFeed(options: ScannerDataFeedOptions, streamId?: string) {
+  if (options.cache || typeof window === 'undefined' || !streamId) {
+    return (options.cache ?? createPerpetualScannerDataCache()).subscribe(options);
+  }
+  if (streamId !== currentStream) {
+    clearPerpetualScannerDataCache();
+    currentStream = streamId;
+  }
+  browserCache ??= createPerpetualScannerDataCache();
+  return browserCache.subscribe(options);
 }

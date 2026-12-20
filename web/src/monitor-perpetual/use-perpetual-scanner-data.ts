@@ -1,7 +1,7 @@
 // 改写自 project-aggregation 工作台 modules/monitor/hooks/use-perpetual-scanner-data.ts（提交 c84ba27）。改动：地址改为
 // 本服务的 /api/monitor/perpetual/scanner-data，读取走 api.ts（401 转登录，其它失败显示服务给的原因），与
 // use-perpetual-market-metrics.ts 同一做法；read-activity 为独立页版。
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api.ts';
 import { metricRegistrationPairs, startPerpetualScannerDataFeed } from './perpetual-scanner-data-feed.ts';
 import { observeReadActivity, readsAllowed } from '../shared/read-activity.ts';
@@ -9,7 +9,7 @@ import { type PerpetualScannerDataReport, type ScannerDataPair, type ScannerData
 
 export const PERPETUAL_SCANNER_DATA_PATH = '/api/monitor/perpetual/scanner-data';
 
-export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: ScannerDataRequirements, active: boolean, onExpired: () => void) {
+export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: ScannerDataRequirements, active: boolean, onExpired: () => void, streamId?: string) {
   const [report, setReport] = useState<PerpetualScannerDataReport | null>(null);
   const [loading, setLoading] = useState(false), [error, setError] = useState(''), [reason, setReason] = useState('');
   const controls = useRef<ReturnType<typeof startPerpetualScannerDataFeed> | null>(null);
@@ -17,7 +17,8 @@ export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: 
   expired.current = onExpired;
   const registrations = useMemo(() => requirements.metrics && !requirements.historyHours.length
     ? metricRegistrationPairs(pairs) : pairs, [pairs, requirements]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setReport(null); setError(''); setReason(''); setLoading(false);
     const feed = startPerpetualScannerDataFeed({
       load: async (request, signal) => {
         try {
@@ -31,15 +32,15 @@ export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: 
         }
       },
       onData: setReport, onLoading: setLoading, onError: setError,
-    });
+    }, streamId);
     controls.current = feed;
     return () => { feed.stop(); controls.current = null; };
-  }, []);
-  useEffect(() => { controls.current?.setSelection(registrations, requirements, true); }, [registrations, requirements]);
-  useEffect(() => {
+  }, [streamId]);
+  useLayoutEffect(() => { controls.current?.setSelection(registrations, requirements, true); }, [registrations, requirements, streamId]);
+  useLayoutEffect(() => {
     const synchronize = () => controls.current?.setActive(readsAllowed(active));
     const stop = observeReadActivity(synchronize, () => { synchronize(); if (readsAllowed(active)) controls.current?.refresh(); });
     return () => { stop(); controls.current?.setActive(false); };
-  }, [active]);
+  }, [active, streamId]);
   return { report, loading, error: [error && reason ? `${reason.replace(/[。.]$/, '')}。${error}` : error, report?.storageError].filter(Boolean).join(' ') };
 }

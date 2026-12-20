@@ -352,3 +352,63 @@ test('a slow bulk response wakes cached projections without polling cold sibling
   assert.equal(f.store.rows.get('bybit:B66').value.volume24h.observedAt, NOW);
   assert.equal(f.store.rows.get('bybit:B67').value.status, 'pending');
 });
+
+test('standby warms beyond the hot cap, preserves registered slots and skips changed or delisting contracts', async t => {
+  const quotes = ['bybit', 'gate', 'bitget', 'kraken', 'aster'].map(exchange => quote(exchange));
+  const f = fixture(t, { quotes, service: { cacheLimit: 2 } });
+  f.read(); await f.service.collect();
+  f.markets.get('aster:BTCUSDT').delisting = true;
+  f.service.warm(quotes);
+  await f.service.collect();
+  assert.equal(f.calls(), 4);
+  assert.equal(f.store.rows.size, 2);
+  assert.equal(f.service.metrics().cached, 2);
+  assert.equal(f.read().legs['bybit:BTCUSDT'].status, 'ready');
+  f.markets.get('kraken:BTCUSDT').listedAt = NOW;
+  const first = f.read([pair(quotes[2], quotes[3])]);
+  assert.equal(first.legs['bitget:BTCUSDT'].status, 'ready');
+  assert.equal(first.legs['kraken:BTCUSDT'].status, 'pending');
+});
+
+test('standby respects host cooldown, keeps foreground capacity and cancels abandoned or stopped work', async t => {
+  const quotes = ['bybit', 'gate', 'bitget', 'kraken'].map(exchange => quote(exchange));
+  const seen = [], signals = [];
+  const f = fixture(t, { quotes, reader: async (market, { signal }) => {
+    seen.push(market.exchange); signals.push(signal);
+    if (market.exchange === 'bybit') throw Object.assign(Error('429'), { status: 429, retryAfterMs: 90_000 });
+    if (market.exchange === 'kraken') return result();
+    return new Promise(() => {});
+  } });
+  f.service.warm(quotes.slice(0, 3));
+  await f.service.collect(); await turn();
+  assert.ok(f.service.metrics().inFlight <= 2);
+  f.service.read({ legs: [{ key: 'kraken:BTCUSDT', base: 'BTC' }] });
+  await f.service.collect(); await turn();
+  assert.ok(seen.includes('kraken'));
+  f.service.warm([quotes[0], quotes[2]]); await turn();
+  assert.equal(signals[seen.indexOf('gate')].aborted, true);
+  f.advance(60_000); await f.service.collect(); await turn();
+  assert.equal(seen.filter(x => x === 'bybit').length, 1);
+  await f.service.stop();
+  assert.equal(signals[seen.indexOf('bitget')].aborted, true);
+});
+
+test('the first standby-only host ban survives a restart before any page request', async t => {
+  const store = memoryStore(), quotes = [quote('bybit')];
+  const first = fixture(t, { quotes, store, reader: async () => { throw Object.assign(Error('limited'), { status: 418, retryAfterMs: 120_000 }); } });
+  first.service.warm(quotes); await first.service.collect(); await first.service.stop();
+  const next = fixture(t, { quotes, store });
+  next.advance(90_000); await next.service.collect(); assert.equal(next.calls(), 0);
+  next.advance(30_000); await next.service.collect(); assert.equal(next.calls(), 1);
+});
+
+test('standby selects at most twelve funding leaders and only eligible cross-venue contracts', async () => {
+  const { perpetualWarmup } = await import('../../src/monitor/perpetual-warmup.ts');
+  const quotes = Array.from({ length: 14 }, (_, i) => ['bybit', 'gate'].map((venue, j) => quote(venue, 'C' + i,
+    { base: 'C' + i, mark: 1, fundingAt: NOW, fundingRate: j * (i + 1) / 1000, fundingIntervalHours: 8 }))).flat();
+  quotes.push(quote('bybit', 'X', { mark: 1 }), quote('gate', 'X', { mark: 1, delisting: true }));
+  const plan = perpetualWarmup(quotes, NOW);
+  assert.equal(plan.quotes.length, 28); assert.equal(plan.pairs.length, 12);
+  assert.equal(plan.pairs[0].shortKey, 'gate:C13');
+  assert.equal(perpetualWarmup(quotes, NOW + 301_000).pairs.length, 0);
+});

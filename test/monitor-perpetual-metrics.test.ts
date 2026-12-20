@@ -132,3 +132,16 @@ test('服务层：写回迟迟不结束时 settleMonitor 至多等 limitMs 就�
   assert.ok(Date.now() - started < 1_000, '按上限返回');
   await settleMonitor({ perpetual: null } as never);
 });
+
+test('运行监控即可预热跨所指标，首次打开筛选直接读到结果', async () => {
+  const { options, requests } = venues();
+  const monitor = createPerpetualMonitor(options);
+  try {
+    monitor.start();
+    await until(() => requests.length >= 3, '浏览器没有登记过筛选时两所已采集');
+    await new Promise(resolve => setImmediate(resolve));
+    const first = await monitor.scannerData({ ...pairs, metrics: true, historyHours: [] });
+    assert.deepEqual(figures({ legs: first.metrics }), ready);
+    assert.equal(requests.length, 3);
+  } finally { monitor.stop(); await monitor.settled(); }
+});

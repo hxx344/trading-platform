@@ -28,7 +28,8 @@ import './monitor.css';
 const HynixPanel = lazy(() => import('./MonitorHynix.tsx').then(m => ({ default: m.HynixPanel })));
 const OilPanel = lazy(() => import('./MonitorOil.tsx').then(m => ({ default: m.OilPanel })));
 const GoldOilMonitorPanel = lazy(() => import('./MonitorGoldOil.tsx').then(m => ({ default: m.GoldOilMonitorPanel })));
-const PerpetualPanel = lazy(() => import('../monitor-perpetual/MonitorPerpetual.tsx').then(m => ({ default: memo(m.PerpetualPanel) })));
+const loadPerpetual = () => import('../monitor-perpetual/MonitorPerpetual.tsx');
+const PerpetualPanel = lazy(() => loadPerpetual().then(m => ({ default: memo(m.PerpetualPanel) })));
 const MovesPanel = lazy(() => import('./MonitorMoves.tsx').then(m => ({ default: memo(m.MovesPanel) })));
 
 // The market monitor page, laid out as the workbench's Anthropic detail (modules/monitor/app/anthropic-panel.tsx and
@@ -78,6 +79,16 @@ export function MonitorPage({ shell, scopes, onControlChanged, onExpired }: {
   const [pending, setPending] = useState<string | null>(null);
   const [switchError, setSwitchError] = useState<{ market: string; text: string } | null>(null);
   const { data: current, refresh } = state;
+  // Preload only the code on another market tab. No background UI, user
+  // account requests, stream, or trading subscriptions.
+  const preload = scopes?.perpetual?.enabled && chosen !== 'perpetual' && current?.markets.includes('perpetual');
+  useEffect(() => {
+    if (!preload) return;
+    const timer = setTimeout(() => {
+      if (!document.hidden && navigator.onLine) void loadPerpetual().catch(() => undefined);
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [preload]);
   useEffect(() => {
     const follow = () => { const linked = linkedMonitorTab(location.href); if (linked) setChosen(linked); };
     window.addEventListener('popstate', follow);

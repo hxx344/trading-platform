@@ -21,6 +21,7 @@ export interface PerpetualMarketMetricsService {
   start(): void;
   stop(): Promise<void>;
   collect(): Promise<void>;
+  warm(quotes: Iterable<PerpetualQuote>): void;
   /** Accepts `{ pairs }` (<=30 pairs) or `{ legs }` (<=30 single legs). Throws an Error with `status: 400` for an invalid batch. */
   read(input: PerpetualMarketMetricsReadInput | unknown): PerpetualMarketMetricsReport;
   metrics(): { cached: number; inFlight: number; storageError: string };

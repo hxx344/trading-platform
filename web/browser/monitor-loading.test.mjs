@@ -375,3 +375,43 @@ test('合约价差按全量费后结果选币，选择后暂停核对，恢复�
   await page.getByLabel('排行报价口径').selectOption('mark');
   assert.equal(await panel.count(), 0);
 });
+
+test('合约价差切回沿用当前采集代次的筛选和汇率，换代会重新采集', async t => {
+  const { page } = await openRanking(t, { shortlist: true });
+  await page.addInitScript(() => {
+    window.EventSource = class { close() {} };
+    localStorage.setItem('market-monitor:perpetual:v1', JSON.stringify({ version: 2, sortBy: 'funding' }));
+    localStorage.setItem('market-monitor:perpetual-scanner-ranges:v1', JSON.stringify({ longVolume: { min: '1' }, shortVolume: { min: '1' } }));
+  });
+  let generation = 'one', queries = 0, snapshots = 0, fx = 0;
+  await page.route('**/api/monitor/perpetual/quote', async route => {
+    snapshots++;
+    const snapshot = await (await route.fetch()).json();
+    await route.fulfill({ json: { ...snapshot, streamId: generation } });
+  });
+  await page.route('**/api/monitor/perpetual/fx', async route => {
+    fx++;
+    await route.fulfill({ json: { baseCurrency: 'USDT', generatedAt: Date.now(), staleAfterMs: 180_000,
+      rates: { USD: { bid: 1, ask: 1, at: Date.now(), source: 'mock' } } } });
+  });
+  await page.route('**/api/monitor/perpetual/scanner-data', async route => {
+    queries++;
+    const { pairs } = route.request().postDataJSON(), now = Date.now(), metrics = {};
+    for (const pair of pairs) for (const key of [pair.longKey, pair.shortKey]) {
+      const [exchange, symbol] = key.split(':');
+      const metric = { currency: 'USDT', value: 100, observedAt: now, error: '', source: 'fixture' };
+      metrics[key] = { key, exchange, symbol, identity: key, status: 'ready', fetchedAt: now, volume24h: metric, openInterest: metric, error: '' };
+    }
+    await route.fulfill({ json: { schemaVersion: 1, generatedAt: now, history: {}, metrics } });
+  });
+  const lead = page.locator('.perp-pick').first();
+  await page.reload(); await lead.waitFor({ timeout: 8000 });
+  assert.deepEqual([snapshots, queries, fx], [1, 1, 1]);
+  for (const reset of [false, true]) {
+    await hash(page, '/'); await page.locator('.perpetual-panel').waitFor({ state: 'detached' });
+    if (reset) generation = 'two';
+    await hash(page, '/monitor'); await lead.waitFor({ timeout: 8000 });
+    assert.deepEqual([snapshots, queries, fx], reset ? [3, 2, 2] : [2, 1, 1]);
+    assert.match(await lead.innerText(), /BNB/);
+  }
+});

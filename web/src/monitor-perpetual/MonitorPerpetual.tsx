@@ -204,7 +204,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
   const selected = useMemo(() => filters.exchanges === null ? null : new Set(filters.exchanges), [filters.exchanges]);
   const favorites = useMemo(() => new Set(filters.favorites), [filters.favorites]);
   const favoritePairs = useMemo(() => new Set(filters.favoritePairs ?? []), [filters.favoritePairs]);
-  const { data: fx, error: fxError } = usePerpetualFx(opportunitiesActive && (filters.crossCurrency || (view === "rank" && ranges.valid && (ranges.needsFx || sortRequirements.needsFx))) && !paused, onExpired);
+  const { data: fx, error: fxError } = usePerpetualFx(!!data && opportunitiesActive && (filters.crossCurrency || (view === "rank" && ranges.valid && (ranges.needsFx || sortRequirements.needsFx))) && !paused, onExpired, data?.streamId);
   const netSort = filters.sortBy === "net";
   const fundingSort = filters.sortBy === "funding";
   const selectRanking = useMemo(() => createPerpetualRankingSelector(), []);
@@ -304,7 +304,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
     }
     return selectScannerPairs(hydrated);
   }, [selectScannerPairs, scannerPartition.backendPairs, quoteByKey]);
-  const { report: scannerData, loading: scannerLoading, error: scannerError } = usePerpetualScannerData(scannerPairs, scannerRequirements, opportunitiesActive && view === "rank" && rangesReady && sortReady && ranges.valid && needsScannerData && scannerPairs.length > 0 && !paused, onExpired);
+  const { report: scannerData, loading: scannerLoading, error: scannerError } = usePerpetualScannerData(scannerPairs, scannerRequirements, opportunitiesActive && view === "rank" && rangesReady && sortReady && ranges.valid && needsScannerData && scannerPairs.length > 0 && !paused, onExpired, data?.streamId);
   const effectiveScannerMetrics = useMemo(
     () => varModeActive || activeVarMetaByKey.size
       ? mergeEffectiveMetrics(scannerData?.metrics, activeVarMetrics, scannerPartition.unsupportedExtKeys)

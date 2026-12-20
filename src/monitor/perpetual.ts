@@ -46,6 +46,7 @@ import { createPerpetualFundingHistoryService, type PerpetualFundingHistoryStore
 import { createPerpetualFundingReader } from '../vendor/perpetual-funding-reader.mjs';
 import { createSettlementCollector } from './settlement-collector.ts';
 import type { SettlementStore } from './settlement-store.ts';
+import { perpetualWarmup } from './perpetual-warmup.ts';
 import { createPerpetualScannerDataService } from '../vendor/perpetual-scanner-data-service.mjs';
 import { createPerpetualPriceHistoryService, type PerpetualPriceHistoryStore } from '../vendor/perpetual-price-history-service.mjs';
 import { createPerpetualPriceReader } from '../vendor/perpetual-price-reader.mjs';
@@ -461,7 +462,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     if (!running) closeStreams();
   }
 
-  return {
+  const monitor = {
     running: (): boolean => running,
     quotesVersion: (): number => quotesVer,
     ...(archive ? { fundingArchive: archive.fundingArchive, fundingArchiveVersion: archive.version, fundingPriority: archive.fundingPriority,
@@ -501,6 +502,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       if (!adoptPaper()) paper.start();
       opportunityAlerts.start();
       // The workbench checks the paper positions on its broadcast timer too; the service observes at most once a minute.
+      let nextWarm = 0, nextHistory = 0;
       broadcastTimer = setInterval(() => {
         void opportunityAlerts.check().catch(() => undefined);
         // A failed save keeps the broadcast going; the log gets one line when saving starts or stops failing (the page shows it too).
@@ -512,6 +514,26 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
           log(healthy ? `合约价差：持仓记录已恢复保存` : `合约价差：持仓记录保存失败（${PERPETUAL_PAPER_FILE}），保留最后成功保存的状态，恢复前不再记录`);
         });
         broadcast();
+        const now = clock();
+        if (now < nextWarm || !running || generation !== feedRun) return;
+        nextWarm = now + 10_000;
+        if (feedHealth && now - feedHealth.sampledAt <= 15_000 &&
+          (feedHealth.eventLoopP99Ms > 80 || feedHealth.cpuPercent > 160)) {
+          marketMetrics.warm([]);
+          return;
+        }
+        const plan = perpetualWarmup(monitor.liveQuotes(), now);
+        marketMetrics.warm(plan.quotes);
+        if (!plan.quotes.length) nextWarm = now + 1000;
+        // An enabled settlement archive already follows the full directory.
+        // In legacy mode seed only free slots, leaving room for page requests.
+        if ('metrics' in fundingHistory && plan.pairs.length && now >= nextHistory) {
+          nextHistory = now + 60_000;
+          if (fundingHistory.metrics().cached <= 96) {
+            try { fundingHistory.read({ pairs: plan.pairs }); }
+            catch { /* A changed catalog will be reconsidered on the next pass. */ }
+          }
+        }
       }, broadcastIntervalMs);
       broadcastTimer.unref?.();
     },
@@ -794,5 +816,6 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     /** M-5b1/M-5e1: resolves once the last stop has written the metrics, histories and paper positions back (the cache file may close then). */
     settled: (): Promise<void> => metricsStopping,
   };
+  return monitor;
 }
 export type PerpetualMonitor = ReturnType<typeof createPerpetualMonitor>;

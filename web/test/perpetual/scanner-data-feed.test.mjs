@@ -563,3 +563,64 @@ test('ordinary additions publish within 200ms even if the next request hangs', a
   f.feed.stop();
   assert.equal(time.timers.size, 0);
 });
+
+test('leaving and returning retains more than 500 complete pairs without renewing their deadlines', async () => {
+  const time = runtime(), cache = createPerpetualScannerDataCache();
+  const pairs = Array.from({ length: 800 }, (_, i) => pair(i));
+  const mount = (selection = pairs) => {
+    const f = fixture(undefined, { time, cache });
+    f.feed.setSelection(selection, all, true); f.feed.setActive(true);
+    return f;
+  };
+  const first = mount(); await settle();
+  assert.equal(first.reports.at(-1).progress.completed, 800);
+  first.feed.stop(); assert.equal(time.timers.size, 0);
+  await time.advance(29_900);
+  const back = mount();
+  assert.equal(back.requests.length, 0);
+  assert.equal(back.reports.at(-1).progress.completed, 800);
+  await time.advance(100);
+  assert.equal(back.requests.length, 27);
+  assert.ok(back.requests.every(r => r.request.metrics && !r.request.historyHours.length));
+  back.feed.stop();
+  const changed = mount([{ ...pairs[0], identity: 'v2' }, ...pairs.slice(1)]);
+  assert.equal(changed.requests.length, 1);
+  assert.equal(changed.requests[0].request.pairs.length, 1);
+  await settle(); changed.feed.stop();
+  await time.advance(300_000);
+  const later = mount();
+  assert.equal(later.reports[0].progress.completed, 0);
+  assert.equal(later.requests[0].request.historyHours.length, 3);
+  later.feed.stop(); assert.equal(time.timers.size, 0);
+});
+
+test('clearing the scanner aborts old work and a denied reload cannot restore earlier matches', async () => {
+  const time = runtime(), cache = createPerpetualScannerDataCache(), pairs = [pair(1)];
+  let release;
+  const f = fixture(() => new Promise(resolve => { release = resolve; }), { cache, time });
+  f.feed.setSelection(pairs, all); f.feed.setActive(true);
+  cache.clear();
+  assert.ok(f.requests[0].signal.aborted);
+  release(response({ ...all, pairs })); await settle();
+  assert.equal(Object.keys(f.reports.at(-1).metrics).length, 0);
+  f.feed.stop(); assert.equal(time.timers.size, 0);
+  const b = fixture(async request => {
+    if (time.now() > NOW) throw Object.assign(Error('disabled'), { status: 423 });
+    return response(request);
+  }, { cache, time });
+  b.feed.setSelection(pairs, all); b.feed.setActive(true); await settle();
+  assert.ok(b.reports.at(-1).metrics['a:C1']);
+  await time.advance(30_000);
+  assert.equal(Object.keys(b.reports.at(-1).metrics).length, 0);
+  assert.equal(Object.keys(b.reports.at(-1).history).length, 0);
+  b.feed.stop(); assert.equal(time.timers.size, 0);
+});
+
+test('directory fingerprint changes on re-entry invalidate gathered pairs even with unchanged symbols', () => {
+  const select = createScannerDataPairSelector();
+  const rows = identity => [{ base: 'C', long: { exchange: 'a', symbol: 'C', base: 'C', quoteCurrency: 'USD', historyIdentity: identity },
+    short: { exchange: 'b', symbol: 'C', base: 'C', quoteCurrency: 'USD' } }];
+  const first = select(rows('v1'));
+  assert.equal(select(rows('v1')), first);
+  assert.notEqual(select(rows('v2'))[0].identity, first[0].identity);
+});

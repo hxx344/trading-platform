@@ -44,6 +44,12 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
   cacheLimit = Math.max(1, Math.min(500, Number.isInteger(cacheLimit) ? cacheLimit : 500));
   maxConcurrent = Math.max(1, Math.min(8, Number.isInteger(maxConcurrent) ? maxConcurrent : 3));
   const cache = new Map(), dirtyEntries = new Set(), jobs = new Set(), busyHosts = new Set(), hostUntil = new Map(), hostBackoffUntil = new Map();
+  // Standby entries share the scheduler and host limits, never the 500 slots
+  // or on-disk write budget reserved for explicit registrations.
+  let standby = new Map();
+  const lastWarm = new Map();
+  let warmOrder = 0;
+  const current = entry => (cache.get(entry.key) ?? standby.get(entry.key)) === entry;
   let running = false, initialized = false, timer, collection, cacheWake, storageError = '';
   function savedEntry(raw) {
     const now = clock();
@@ -73,7 +79,7 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
     } catch { entry.storageRetryAt = clock() + 5000; storageError = '合约指标仍可读取，持久缓存写入失败'; }
   }
   function persist(entry) {
-    if (!store?.saveContractMetrics) return;
+    if (!store?.saveContractMetrics || cache.get(entry.key) !== entry) return;
     entry.dirty = true; dirtyEntries.add(entry); flush(entry);
   }
   function load(key) {
@@ -99,20 +105,59 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
     }
     if (oldest) cache.delete(oldest);
   }
+  function checkedMarket(quote) {
+    const catalog = getMarket(quote.exchange, quote.symbol);
+    if (!catalog || catalog.comparable === false || (catalog.delistingAt && catalog.delistingAt <= clock())) return;
+    if (['exchange', 'symbol', 'base', 'quoteCurrency'].some(field => catalog[field] !== quote[field])) return;
+    if (IDENTITY_FIELDS.some(field => Object.hasOwn(quote, field) && Object.hasOwn(catalog, field) && quote[field] !== catalog[field])) return;
+    if (quote.listedAt != null && catalog.listedAt != null && quote.listedAt !== catalog.listedAt) return;
+    return catalog;
+  }
+  const matches = (entry, market) => entry.identity === perpetualMetricsIdentity(market)
+    && (entry.market.listedAt ?? null) === (market.listedAt ?? null);
+  function freshEntry(market, now) {
+    const value = empty(market);
+    return { key: value.key, identity: value.identity, market, value, retryAt: 0, failures: 0, lastAccessAt: now, controller: null };
+  }
+  function warm(quotes) {
+    if (!running) return;
+    const next = new Map();
+    for (const quote of quotes) {
+      if (next.size >= 4096) break;
+      const market = checkedMarket(quote);
+      if (!market || market.delisting || market.delistingAt || quote.delisting || quote.delistingAt) continue;
+      const key = keyOf(market), registered = cache.get(key);
+      if (registered && !matches(registered, market)) {
+        registered.controller?.abort(); dirtyEntries.delete(registered); cache.delete(key);
+      }
+      const previous = cache.get(key) ?? standby.get(key);
+      if (previous && matches(previous, market)) next.set(key, previous);
+      else next.set(key, freshEntry({ ...market }, clock()));
+    }
+    for (const [key, entry] of standby) {
+      if (cache.get(key) !== entry && next.get(key) !== entry) entry.controller?.abort();
+    }
+    standby = next;
+  }
   function catalogFor(entry) {
     const catalog = getMarket(entry.market.exchange, entry.market.symbol);
-    if (!catalog || catalog.exchange !== entry.market.exchange || catalog.symbol !== entry.market.symbol) return null;
+    if (!catalog || catalog.exchange !== entry.market.exchange || catalog.symbol !== entry.market.symbol
+      || catalog.comparable === false || (catalog.delistingAt && catalog.delistingAt <= clock())) return null;
     // Quotes provide the visible identity. Catalog metadata provides contract
     // units and ids. Ignore transient prices/funding in both fingerprints.
     const market = { ...catalog };
-    return perpetualMetricsIdentity(market) === entry.identity ? market : null;
+    return matches(entry, market) ? market : null;
   }
-  function holdHost(host, until) {
+  function holdHost(host, until, source) {
     if (!nonnegative(until) || until <= clock()) return;
     const bounded = Math.min(until, clock() + RATE_LIMIT_MAX_MS);
     hostBackoffUntil.set(host, Math.max(hostBackoffUntil.get(host) ?? 0, bounded));
     // Persist the ban with every registered contract on the host, including
     // peers that did not issue the failing request. Restart cannot bypass it.
+    // With no user registration, keep one durable cooldown witness on
+    // this host. Ordinary standby data stays in memory only.
+    if (source && !cache.has(source.key) && cache.size < cacheLimit
+      && ![...cache.values()].some(entry => hostOf(entry.market.exchange) === host)) cache.set(source.key, source);
     for (const entry of cache.values()) if (hostOf(entry.market.exchange) === host) {
       entry.hostRetryAt = Math.max(entry.hostRetryAt ?? 0, bounded);
       entry.retryAt = Math.max(entry.retryAt, entry.hostRetryAt); persist(entry);
@@ -134,16 +179,34 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
     if (dirtyEntries.size) {
       for (const entry of [...dirtyEntries]) flush(entry);
     }
-    if (!cache.size || jobs.size >= maxConcurrent) return;
+    if ((!cache.size && !standby.size) || jobs.size >= maxConcurrent) return;
     const now0 = clock();
     const scheduled = [];
     for (const entry of cache.values()) {
       if (!entry.controller && now0 >= entry.retryAt) scheduled.push(entry);
     }
-    if (!scheduled.length) return;
+    // Keep only one cold candidate per host. Otherwise a venue with hundreds
+    // of per-symbol APIs would keep later bulk ticker hosts waiting for minutes.
+    const cold = new Map(), hits = new Map();
+    for (const entry of standby.values()) {
+      if (cache.has(entry.key) || entry.controller || now0 < entry.retryAt) continue;
+      const host = hostOf(entry.market.exchange);
+      if (now0 < (hostBackoffUntil.get(host) ?? 0) || (hits.get(host) ?? 0) >= MAX_READS_PER_TURN) continue;
+      if (reader.isCached?.(entry.market)) {
+        scheduled.push(entry); hits.set(host, (hits.get(host) ?? 0) + 1);
+      } else if (!cachedOnly && now0 >= (hostUntil.get(host) ?? 0)
+        && (!cold.has(host) || cold.get(host).retryAt > entry.retryAt)) cold.set(host, entry);
+    }
     // Oldest due work keeps its place when a host cannot serve every contract
     // within one refresh interval. A completed entry rejoins behind that work.
-    scheduled.sort((a, b) => a.retryAt - b.retryAt);
+    for (const [host, entry] of [...cold].sort(([a], [b]) => (lastWarm.get(a) ?? 0) - (lastWarm.get(b) ?? 0))) {
+      if (!hits.has(host)) scheduled.push(entry);
+    }
+    // A registration restored from disk or untouched for a full interval
+    // competes by age, so idle viewers cannot monopolize a single-symbol host.
+    const priority = entry => cache.has(entry.key) && now0 - entry.lastAccessAt < PERPETUAL_MARKET_METRICS_REFRESH_MS ? 0 : 1;
+    scheduled.sort((a, b) => priority(a) - priority(b) || a.retryAt - b.retryAt);
+    if (!scheduled.length) return;
     const visited = new Set(), networkHosts = new Set();
     let reads = 0;
     while (running && reads < MAX_READS_PER_TURN) {
@@ -151,11 +214,16 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
       for (const entry of scheduled) {
       const now = clock(), host = hostOf(entry.market.exchange);
       if (jobs.size >= maxConcurrent || reads >= MAX_READS_PER_TURN) break;
-      if (visited.has(entry) || cache.get(entry.key) !== entry || entry.controller || now < entry.retryAt || busyHosts.has(host) || now < (hostBackoffUntil.get(host) ?? 0)) continue;
+      if (visited.has(entry) || !current(entry) || entry.controller || now < entry.retryAt || busyHosts.has(host) || now < (hostBackoffUntil.get(host) ?? 0)) continue;
+      const background = !cache.has(entry.key);
+      const cacheHit = reader.isCached?.(entry.market) === true;
+      // Reserve a slot for foreground work. All warm reads share the
+      // same host pacing, backoff and concurrency as ordinary registrations.
+      if (background && jobs.size >= Math.max(1, maxConcurrent - 1)) continue;
+      if (!cacheHit && (cachedOnly || networkHosts.has(host) || now < (hostUntil.get(host) ?? 0))) continue;
       const market = catalogFor(entry);
       if (!market) continue;
-      const cacheHit = reader.isCached?.(market) === true;
-      if (!cacheHit && (cachedOnly || networkHosts.has(host) || now < (hostUntil.get(host) ?? 0))) continue;
+      if (!cacheHit && background) lastWarm.set(host, ++warmOrder);
       const controller = new AbortController(); entry.controller = controller; entry.market = market;
       visited.add(entry); reads++; busyHosts.add(host);
       if (!cacheHit) { networkHosts.add(host); hostUntil.set(host, now + hostSpacingMs); }
@@ -163,22 +231,22 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
         controller.signal.throwIfAborted();
         return abortable(reader(market, { signal: controller.signal, readerState: entry.readerState }), controller.signal);
       }).then(result => {
-        if (!running || controller.signal.aborted || cache.get(entry.key) !== entry || !catalogFor(entry)) return;
+        if (!running || controller.signal.aborted || !current(entry) || !catalogFor(entry)) return;
         const completed = clock(), volume24h = normalizeMetric(result?.volume24h, completed), openInterest = normalizeMetric(result?.openInterest, completed);
         const hasFresh = volume24h.value !== null || openInterest.value !== null;
         entry.value = { ...entry.value, status: hasFresh ? 'ready' : 'error', fetchedAt: hasFresh ? completed : entry.value.fetchedAt,
           volume24h: retain(entry.value.volume24h, volume24h), openInterest: retain(entry.value.openInterest, openInterest), error: hasFresh ? '' : '本合约暂未取得有效指标' };
         entry.readerState = sanitizePerpetualMetricsReaderState(result?.readerState, market, completed) ?? entry.readerState;
         entry.retryAt = completed + PERPETUAL_MARKET_METRICS_REFRESH_MS; entry.failures = 0;
-        holdHost(host, reader.retryAt?.(market)); persist(entry);
+        holdHost(host, reader.retryAt?.(market), entry); persist(entry);
         if (!cacheHit || cachedOnly) wakeCached();
       }).catch(error => {
-        if (!running || controller.signal.aborted || cache.get(entry.key) !== entry || !catalogFor(entry)) return;
+        if (!running || controller.signal.aborted || !current(entry) || !catalogFor(entry)) return;
         const unsupported = error?.code === 'UNSUPPORTED', reason = unsupported ? message(error.message) : '本合约指标更新失败，稍后重试';
         entry.value = { ...entry.value, status: unsupported ? 'unsupported' : 'error', error: reason, volume24h: { ...entry.value.volume24h, error: reason }, openInterest: { ...entry.value.openInterest, error: reason } };
         entry.retryAt = clock() + (unsupported ? UNSUPPORTED_RETRY_MS : Math.min(FAILURE_RETRY_MAX_MS, 60_000 * 2 ** Math.min(entry.failures++, 3)));
-        if ([418, 429].includes(error?.status)) holdHost(host, clock() + Math.max(60_000, Math.min(RATE_LIMIT_MAX_MS, nonnegative(error.retryAfterMs) ? error.retryAfterMs : 60_000)));
-        holdHost(host, reader.retryAt?.(market));
+        if ([418, 429].includes(error?.status)) holdHost(host, clock() + Math.max(60_000, Math.min(RATE_LIMIT_MAX_MS, nonnegative(error.retryAfterMs) ? error.retryAfterMs : 60_000)), entry);
+        holdHost(host, reader.retryAt?.(market), entry);
         persist(entry);
       }).finally(() => { if (entry.controller === controller) entry.controller = null; busyHosts.delete(host); jobs.delete(job); });
       jobs.add(job); launched.push(job);
@@ -197,8 +265,8 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
   }
   return {
     start() { if (running) return; initialize(); running = true; timer = setInterval(() => { void collect(); }, intervalMs); timer.unref?.(); queueMicrotask(() => { void collect(); }); },
-    async stop() { running = false; clearInterval(timer); clearTimeout(cacheWake); cacheWake = undefined; for (const entry of cache.values()) entry.controller?.abort(); reader.stop?.(); await Promise.allSettled([...jobs]); for (const entry of cache.values()) flush(entry, true); },
-    collect,
+    async stop() { running = false; clearInterval(timer); clearTimeout(cacheWake); cacheWake = undefined; for (const entry of cache.values()) entry.controller?.abort(); for (const entry of standby.values()) entry.controller?.abort(); standby.clear(); lastWarm.clear(); reader.stop?.(); await Promise.allSettled([...jobs]); for (const entry of cache.values()) flush(entry, true); },
+    collect, warm,
     read(input) {
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid();
       const hasPairs = Object.hasOwn(input, 'pairs') && input.pairs !== undefined;
@@ -206,10 +274,8 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
       if (hasPairs === hasLegs) throw invalid();
       const quotes = new Map((getSnapshot()?.quotes ?? []).map(quote => [keyOf(quote), quote])), requested = new Map();
       const registerQuote = quote => {
-        const catalog = getMarket(quote.exchange, quote.symbol);
-        if (!catalog || ['exchange', 'symbol', 'base', 'quoteCurrency'].some(field => catalog[field] !== quote[field])) throw invalid();
-        if (IDENTITY_FIELDS.some(field => Object.hasOwn(quote, field) && Object.hasOwn(catalog, field) && quote[field] !== catalog[field])) throw invalid();
-        if (catalog.comparable === false || (catalog.delistingAt && catalog.delistingAt <= clock())) throw invalid();
+        const catalog = checkedMarket(quote);
+        if (!catalog) throw invalid();
         const market = { ...catalog };
         requested.set(keyOf(market), market);
       };
@@ -235,12 +301,19 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
       const now = clock(), legs = Object.create(null), protectedKeys = new Set(requested.keys());
       let registered = false;
       for (const [key, market] of requested) {
-        let entry = cache.get(key), identity = perpetualMetricsIdentity(market);
-        if (entry && entry.identity !== identity) { entry.controller?.abort(); dirtyEntries.delete(entry); cache.delete(key); entry = null; }
+        let entry = cache.get(key);
+        if (entry && !matches(entry, market)) { entry.controller?.abort(); dirtyEntries.delete(entry); cache.delete(key); entry = null; }
         if (!entry) {
           prune(protectedKeys);
           if (cache.size >= cacheLimit) { legs[key] = { ...empty(market), error: '指标缓存队列繁忙，稍后重试' }; continue; }
-          entry = load(key).find(row => row.key === key && row.identity === identity) ?? { key, identity, market, value: empty(market), retryAt: 0, failures: 0, lastAccessAt: now, controller: null };
+          const prepared = standby.get(key);
+          const ready = prepared && matches(prepared, market) ? prepared : undefined;
+          entry = ready && (ready.controller || ready.value.status !== 'pending') ? ready
+            : load(key).find(row => row.key === key && matches(row, market)) ?? ready ?? freshEntry(market, now);
+          if (prepared) {
+            if (entry !== prepared) prepared.controller?.abort();
+            standby.set(key, entry);
+          }
           const host = hostOf(market.exchange);
           entry.hostRetryAt = Math.max(entry.hostRetryAt ?? 0, hostBackoffUntil.get(host) ?? 0);
           entry.retryAt = Math.max(entry.retryAt, entry.hostRetryAt);

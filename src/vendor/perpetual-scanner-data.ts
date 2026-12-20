@@ -34,7 +34,8 @@ function sameScannerDataLegIdentity(left: PerpetualQuote, right: PerpetualQuote)
     && (left.marketId ?? null) === (right.marketId ?? null) && (left.multiplier ?? 1) === (right.multiplier ?? 1)
     && (left.contractUnit ?? null) === (right.contractUnit ?? null)
     && (left.collateralCurrency ?? null) === (right.collateralCurrency ?? null)
-    && (left.settlementCurrency ?? null) === (right.settlementCurrency ?? null);
+    && (left.settlementCurrency ?? null) === (right.settlementCurrency ?? null)
+    && (left.historyIdentity ?? null) === (right.historyIdentity ?? null);
 }
 
 /** Keep subscription membership independent of quote ticks, rank order and direction.
@@ -52,7 +53,7 @@ export function createScannerDataPairSelector() {
       return previous;
     }
     const identity = JSON.stringify([key, quote.base, quote.quoteCurrency, quote.marketId ?? null, quote.multiplier ?? 1,
-      quote.contractUnit ?? null, quote.collateralCurrency ?? null, quote.settlementCurrency ?? null]);
+      quote.contractUnit ?? null, quote.collateralCurrency ?? null, quote.settlementCurrency ?? null, quote.historyIdentity ?? null]);
     const next = { key, quote, identity, listedAt, seen: revision };
     legs.set(key, next);
     return next;

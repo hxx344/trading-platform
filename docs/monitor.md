@@ -952,6 +952,12 @@ Anthropic 详情的成交标记不做（A-5 范围外，登记在 asset.md）；
 
 ### M-5b1：市场指标、所需资本与 ROC、列选择与表头排序
 
+**2026-12-20 后台预热（R2，回滚 v0.340.0）**　运行合约监控后，即使没有浏览器打开页面，服务也会准备成交额与持仓金额。每 10 秒按连接有效的最新目录和报价挑选跨所同币合约，没有符合条件的合约时每秒重看。有效标记价也可用于排队，候选入选仍需实际双边盘口。优先准备当前 8h 费差较大的币种，费差只用于调度。监控关闭后中止采集。
+
+- `perpetual-warmup.ts` 生成计划，复用市场指标服务。最多保存 4,096 条预热索引，主动登记热缓存仍限 500 条。预热一般只存内存，页面登记时接手结果或在途请求。沿用主机间隔、并发、限流冷却和每轮 30 次上限，默认 3 个并发中为前台保留 1 个。行情进程负载过高时暂停预热。单合约接口仍需按交易所限速轮转。
+- 启用全市场结算归档时由已有归档负责历史。未启用归档时，历史热缓存不超过 96 腿才会每分钟额外登记至多 12 对当下费差较大的组合，为页面留出容量。用户选择的其余历史窗口仍按需读取。
+- 不增加浏览器后台订阅，不预取账户、执行盘口或订单。切回时的复用条件详见[合约价差工作台工具](frontend.md#合约价差工作台工具)。原有按页面登记的说明为此前版本行为。
+
 **拆分**：工作台的资金费历史、市场指标与汇总接口合计约 3,000 行（服务端约 1,450、页面约 1,700），一次搬完不利于审查与验收，按功能拆成 b1（指标、资本、列与排序框架）与 b2（资金费历史、汇总接口与范围筛选、依赖汇总数据的全量排序）。b1 不需要汇总接口：成交额与持仓量只读当前页 30 个组合，排序只开放报价能算的列。
 
 **对照**：工作台 `server/perpetual-{market-metrics,metrics-reader,store}.mjs`、`lib/perpetual-{market-metrics,market-metrics-feed,contract-data-feed,capital,scanner-sort,scanner-filters,funding-history}.ts`、`lib/read-activity.ts`、`hooks/use-perpetual-market-metrics.ts`、`server/capital-metrics.mjs`（project-aggregation 仓库根）、`app/perpetual-scanner-parts.tsx` 的指标单元格、`app/perpetual-panel.tsx` 的列菜单、表头排序、资本与 ROC 部分（提交 `c84ba27`）。

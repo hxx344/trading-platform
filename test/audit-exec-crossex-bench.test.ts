@@ -16,7 +16,6 @@ import { lighter } from '../src/crossex/lighter.ts';
 import type { Book, BookSpec } from '../src/crossex/market.ts';
 import { decimal as adapterDecimal } from '../src/crossex/public-adapter.ts';
 import type { Order, Trade } from '../src/crossex/types.ts';
-import { cmp, decimal, fromUnits, units } from '../src/decimal.ts';
 import { consumeLevels, depthFrame } from '../src/native-spread/execution-depth.ts';
 import { createOilPnl, PNL_RANGES, type PnlRange } from '../src/oil/pnl.ts';
 import Decimal from '../src/vendor/decimal.mjs';
@@ -37,19 +36,67 @@ function formatMetrics(label: string, ops: number, baseMs: number, optMs: number
 }
 
 // ---------------------------------------------------------------------------
+// Frozen commit 5b51b4d9 decimal.ts baseline helpers (uncached regex + BigInt)
+// Inlined so baseline benchmarks always measure true 5b51b4d9 complexity even
+// after Shard 1's cached src/decimal.ts is integrated.
+// ---------------------------------------------------------------------------
+const BASELINE_SCALE_DIGITS = 18;
+const BASELINE_SCALE = 10n ** BigInt(BASELINE_SCALE_DIGITS);
+const BASELINE_MAX_INTEGER_DIGITS = 60;
+const BASELINE_PATTERN = /^-?\d+(?:\.\d{1,18})?$/;
+
+function baselineUnits(value: string): bigint {
+  if (
+    typeof value !== 'string'
+    || value.length > BASELINE_MAX_INTEGER_DIGITS + BASELINE_SCALE_DIGITS + 2
+    || !BASELINE_PATTERN.test(value)
+  ) {
+    throw new TypeError(`不是有效的十进制数值：${String(value).slice(0, 40)}`);
+  }
+  const negative = value.startsWith('-');
+  const [integer, fraction = ''] = (negative ? value.slice(1) : value).split('.');
+  if (integer!.length > BASELINE_MAX_INTEGER_DIGITS) throw new TypeError('十进制数值超出支持范围');
+  const magnitude = BigInt(integer!) * BASELINE_SCALE + BigInt(fraction.padEnd(BASELINE_SCALE_DIGITS, '0'));
+  return negative ? -magnitude : magnitude;
+}
+
+function baselineFromUnits(value: bigint): string {
+  const negative = value < 0n;
+  const magnitude = negative ? -value : value;
+  const integer = String(magnitude / BASELINE_SCALE);
+  if (integer.length > BASELINE_MAX_INTEGER_DIGITS) throw new TypeError('十进制数值超出支持范围');
+  const fraction = String(magnitude % BASELINE_SCALE).padStart(BASELINE_SCALE_DIGITS, '0').replace(/0+$/, '');
+  return (negative && magnitude !== 0n ? '-' : '') + integer + (fraction ? '.' + fraction : '');
+}
+
+function baselineDecimal(value: unknown, sign: 'any' | 'positive' | 'nonnegative' = 'any'): string {
+  if (typeof value !== 'string') throw new TypeError('十进制数值必须以字符串传递');
+  const scaled = baselineUnits(value);
+  if (sign === 'positive' && scaled <= 0n) throw new TypeError('数值必须为正');
+  if (sign === 'nonnegative' && scaled < 0n) throw new TypeError('数值不能为负');
+  return baselineFromUnits(scaled);
+}
+
+function baselineCmp(left: string, right: string): -1 | 0 | 1 {
+  const a = baselineUnits(left);
+  const b = baselineUnits(right);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
 // Baseline Reference #1A: commit 5b51b4d9 linear units() + fromUnits() consumeLevels
 // ---------------------------------------------------------------------------
 function baselineConsumeLevels(side: readonly Level[], quantity: string): { worst: string; vwap: string } {
-  const total = units(quantity);
+  const total = baselineUnits(quantity);
   let left = total;
   let cost = 0n;
   for (const [price, size] of side) {
-    const available = units(size);
+    const available = baselineUnits(size);
     const take = left < available ? left : available;
-    cost += units(price) * take;
+    cost += baselineUnits(price) * take;
     left -= take;
     if (left === 0n && total > 0n) {
-      return { worst: price, vwap: fromUnits(cost / total) };
+      return { worst: price, vwap: baselineFromUnits(cost / total) };
     }
   }
   throw new Error('执行盘口不足以覆盖整批数量');
@@ -142,8 +189,8 @@ function baselineBybitMergeSide(previous: Book['bids'], changes: unknown[], bids
   const seen = new Set<string>();
   for (const entry of changes) {
     const pair = entry as [unknown, unknown];
-    const price = decimal(pair[0], 'positive');
-    const size = decimal(pair[1], 'nonnegative');
+    const price = baselineDecimal(pair[0], 'positive');
+    const size = baselineDecimal(pair[1], 'nonnegative');
     if (seen.has(price)) throw new Error('dup');
     seen.add(price);
     if (size === '0') {
@@ -153,7 +200,7 @@ function baselineBybitMergeSide(previous: Book['bids'], changes: unknown[], bids
     }
   }
   const arr = [...levels.entries()].map(([p, s]): [string, string] => [p, s]);
-  arr.sort((a, b) => (bids ? cmp(b[0], a[0]) : cmp(a[0], b[0])));
+  arr.sort((a, b) => (bids ? baselineCmp(b[0], a[0]) : baselineCmp(a[0], b[0])));
   return arr;
 }
 
@@ -247,7 +294,7 @@ function baselineSqlFullRangeRead(
   for (const key of accountKeys) {
     const rows = sumStmt.all(key, start, current) as Array<{ kind: 'funding' | 'realized' | 'fee'; amount: string }>;
     for (const row of rows) {
-      totals[row.kind] += units(row.amount);
+      totals[row.kind] += baselineUnits(row.amount);
     }
   }
   const placeholders = accountKeys.map(() => '?').join(',');
@@ -261,9 +308,9 @@ function baselineSqlFullRangeRead(
     .all(...accountKeys, start, current) as Array<{ id: string }>;
   return {
     totals: {
-      funding: fromUnits(totals.funding),
-      realized: fromUnits(totals.realized),
-      fee: fromUnits(totals.fee),
+      funding: baselineFromUnits(totals.funding),
+      realized: baselineFromUnits(totals.realized),
+      fee: baselineFromUnits(totals.fee),
     },
     totalCount: countRow.count,
     rowIds: pageRows.map(r => r.id),

@@ -535,6 +535,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         }
         requireJobWindow(book.state.job!, now());
         requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
+        if (now() >= pricing.expiresAt) throw conflict('首腿发送条件失效');
       }, {
         ...(makerMode ? { waitMs: MAKER_TTL_MS } : {}),
         shouldStop: () => notRunning(),
@@ -767,8 +768,14 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     };
 
     const beforeSecondOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
+    // 首腿成交后只用本轮对冲所需的新证据。落盘和发送之间也可能刚好跨过期限。
+    const hedgeExpiresAt = Math.min(
+      hedgeAcc.at + 6000, qFirstAfter.markAt + 12_000, qSecondAfter.markAt + 12_000,
+      qSecondAfter.at + 6000, qSecondAfter.ruleAt + 30_000, opening ? qSecondAfter.capacityAt + 6000 : Infinity,
+    );
     const orderSecond = await submitAndWait(runtime, intentSecond, () => {
       if (book.state.job?.id !== jobId) throw conflict('任务已变化，拒绝发对冲单');
+      if (now() >= hedgeExpiresAt) throw conflict(`对冲前行情或账户已过期，${recoveryHint}`);
     });
     const settledSecond: SettledOrder = { order: orderSecond, settledAt: now() };
     const afterAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst, settledSecond], beforeSecondOwned);

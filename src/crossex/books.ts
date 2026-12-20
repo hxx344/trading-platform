@@ -1,7 +1,7 @@
 // 只读页面行情。交易服务不持有这些订阅或快照。
 import { isObject } from '../contracts.ts';
 import type { ModuleSse } from '../module-routes.ts';
-import { bybitUpdate, type BybitBook } from './bybit-book.ts';
+import { bybitUpdate, InvalidBybitDepth, type BybitBook } from './bybit-book.ts';
 import { bookDepth, GATE_SIZE_HEADERS, loadBookMultiplier, type Book, type BookFrame } from './market.ts';
 import { isMarketSupportedVenue, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
 import type { MarketSupportedVenue, ShortVenue } from './types.ts';
@@ -79,7 +79,8 @@ export function parseBook(source: Exclude<Source, 'BYBIT'>, raw: unknown, multip
 
 type SocketFactory = (url: string, headers?: Record<string, string>) => WebSocket;
 type Spec = { at: number; value: string; decimalSize?: boolean };
-function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, spec: () => Spec | null) {
+type SpecState = { spec: Spec | null; refreshAt: number; changedAt: number; latestAt: number };
+function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, meta: SpecState) {
   const info = parseSymbolInfo(targetSymbol);
   const base = info?.base ?? 'KORU';
   const quote = info?.quote ?? 'USDT';
@@ -87,7 +88,7 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
   const gateContract = `${base}_${quote}`;
   const bybitTopic = `orderbook.50.${base}${quote}`;
   let ws: WebSocket | undefined, book: Book | null = null;
-  let lastSequence = -1n, lastAt = 0, lastSpec: Spec | undefined, withdrawn = 0;
+  let lastSequence = -1n, lastUpdate = -1n, lastAt = 0, withdrawn = 0;
   let hlActiveCoin: string | null = null;
   let deadline = 0, retry = 1000, retryAt = 0;
   function disconnect() {
@@ -124,16 +125,16 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
     };
     current.onmessage = event => {
       if (current !== ws) return;
-      const multiplier = spec();
+      const multiplier = meta.spec;
       const received = Date.now();
       if (!multiplier || received - multiplier.at >= 30_000) return;
       let next: BybitBook | { book: Book; sequence: bigint; coin?: string } | null;
       if (source === 'BYBIT') {
         try {
           next = bybitUpdate(event.data, base + quote, bybit, received);
-        } catch {
+        } catch (error) {
           // 不再接续坏增量。保留撤盘界限，防止断开后回填更早的 REST。
-          withdrawn = Math.max(withdrawn, received, lastAt);
+          withdrawn = Math.max(withdrawn, received, lastAt, error instanceof InvalidBybitDepth ? error.at : 0);
           return disconnect();
         }
       } else {
@@ -152,13 +153,23 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
           return;
         }
       }
-      if (next.book.at > received + 1000 || received - next.book.at >= 6000 || next.book.at < lastAt) return;
+      if (next.book.at > received + 1000 || received - next.book.at >= 6000 || next.book.at < lastAt
+        || next.book.at <= meta.changedAt || next.book.at <= withdrawn) return;
+      // 短断线后第一张全量快照可能与断线前同序，只作本连接基线，不重发或续期旧盘。
+      if (first && received - lastAt < 6000 && 'update' in next && next.sequence === lastSequence && next.update === lastUpdate) {
+        bybit = next;
+        first = false;
+        return;
+      }
       const reset = 'update' in next && next.update === 1n && next.book.at > lastAt;
       if (!reset && next.sequence <= lastSequence && (!first || received - lastAt < 6000 || next.book.at <= lastAt)) return;
-      if ('update' in next) bybit = next;
+      if ('update' in next) {
+        bybit = next;
+        lastUpdate = next.update;
+      }
       first = false;
-      lastSpec = multiplier;
       lastAt = next.book.at;
+      meta.latestAt = Math.max(meta.latestAt, lastAt);
       lastSequence = next.sequence;
       book = next.book;
       if (book.bids.length) {
@@ -168,15 +179,14 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
     };
   }
   return {
-    get withdrawn() { return withdrawn; },
+    get withdrawn() { return Math.max(withdrawn, meta.changedAt); },
     read(now: number) {
       if (ws && now >= deadline) disconnect();
       if (!ws && now >= retryAt) {
         try { connect(now); } catch { disconnect(); }
       }
-      const multiplier = spec();
-      if (!multiplier || multiplier.value !== lastSpec?.value || multiplier.decimalSize !== lastSpec.decimalSize
-          || now - multiplier.at >= 30_000) {
+      const multiplier = meta.spec;
+      if (!multiplier || (book && book.at <= meta.changedAt) || now - multiplier.at >= 30_000) {
         book = null;
         return null;
       }
@@ -198,7 +208,7 @@ const nativeSocket: SocketFactory = (url, headers) => headers ? new WebSocket(ur
 export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl = fetch): BookStream {
   const clients = new Map<ModuleSse, { short: ShortVenue; legA: string; legB: string; key: string; remove(): void; blocked: number }>();
   const feeds = new Map<string, ReturnType<typeof subscribe>>();
-  const specs = new Map<string, { spec: Spec | null; refreshAt: number }>();
+  const specs = new Map<string, SpecState>();
   let timer: ReturnType<typeof setInterval> | undefined, stopped = false;
 
   const feedKey = (source: Source, sym: string) => `${source}:${sym}`;
@@ -209,18 +219,24 @@ export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl
     let meta = specs.get(specKey);
     if (!meta) {
       meta = (venue === 'BINANCE' || venue === 'BYBIT' || venue === 'HYPERLIQUID')
-        ? { spec: { value: '1', at: Infinity }, refreshAt: Infinity }
-        : { spec: null, refreshAt: 0 };
+        ? { spec: { value: '1', at: Infinity }, refreshAt: Infinity, changedAt: 0, latestAt: 0 }
+        : { spec: null, refreshAt: 0, changedAt: 0, latestAt: 0 };
       specs.set(specKey, meta);
     }
     if ((venue === 'GATE' || venue === 'OKX') && now >= meta.refreshAt) {
       meta.refreshAt = now + 15_000;
       const current = meta;
       void loadBookMultiplier(venue, fetchImpl, targetSymbol).then(value => {
-        current.spec = value;
         const done = Date.now();
+        // Gate 普通盘与 RPI 共用规格。异步更新时即设撤销界限，防止下一次 publish 前旧帧按新乘数换算。
+        if (current.spec && (current.spec.value !== value.value || current.spec.decimalSize !== value.decimalSize
+          || done - value.at >= 30_000)) {
+          current.changedAt = Math.max(done, current.latestAt, current.changedAt);
+        }
+        current.spec = value;
         current.refreshAt = Math.max(done + 1000, Math.min(done + 15_000, value.at + 15_000));
       }, () => {
+        if (current.spec) current.changedAt = Math.max(Date.now(), current.latestAt, current.changedAt);
         current.spec = null;
         current.refreshAt = Date.now() + 3000;
       });
@@ -228,7 +244,7 @@ export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl
     const key = feedKey(source, targetSymbol);
     let feed = feeds.get(key);
     if (!feed) {
-      feed = subscribe(source, targetSymbol, socket, () => meta!.spec);
+      feed = subscribe(source, targetSymbol, socket, meta);
       feeds.set(key, feed);
     }
     return feed.read(now);

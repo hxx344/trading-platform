@@ -9,6 +9,14 @@ export interface BybitBook {
   book: Book;
 }
 
+export class InvalidBybitDepth extends Error {
+  readonly at: number;
+  constructor(at: number) {
+    super('Bybit 盘口需要重新同步');
+    this.at = at;
+  }
+}
+
 function check(valid: unknown): asserts valid {
   if (!valid) throw new Error('Bybit 盘口需要重新同步');
 }
@@ -46,15 +54,25 @@ export function bybitUpdate(raw: unknown, symbol: string, previous: BybitBook | 
   if (msg.topic !== `orderbook.50.${symbol}`) return null;
   const data = msg.data;
   check(isObject(data) && data.s === symbol && typeof msg.ts === 'string' && /^\d{13}$/.test(msg.ts));
-  const at = Number(msg.ts), sequence = id(data.seq), update = id(data.u);
+  const at = Number(msg.ts);
   check(at <= now + 1000 && now - at < 6000);
+  // 只有通过频道、合约和时效校验的源时间才可用于撤销旧深度。
+  try {
+    return applyUpdate(msg.type, data, previous, now, at);
+  } catch {
+    throw new InvalidBybitDepth(at);
+  }
+}
+
+function applyUpdate(type: unknown, data: Record<string, unknown>, previous: BybitBook | undefined, now: number, at: number) {
+  const sequence = id(data.seq), update = id(data.u);
   const { b, a } = data;
   check(Array.isArray(b) && Array.isArray(a));
-  if (msg.type === 'snapshot') {
+  if (type === 'snapshot') {
     check(b.length <= 50 && a.length <= 50);
     return { sequence, update, book: { at, ...bookDepth(b, a, '1') } };
   }
-  check(msg.type === 'delta' && previous && update !== 1n && now - previous.book.at < 6000);
+  check(type === 'delta' && previous && update !== 1n && now - previous.book.at < 6000);
   if (sequence <= previous.sequence && update <= previous.update) return null;
   // seq 是跨深度序号，可跳号。只用当前订阅的 u 检查断档。
   check(sequence > previous.sequence && update === previous.update + 1n && at >= previous.book.at);

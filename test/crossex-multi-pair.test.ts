@@ -205,6 +205,77 @@ test('预设组合均不含逐仓 HL 或未接行情交易所，且 1:3 名义�
   assert.equal(withFx.next, '10');
 });
 
+test('Gate / Bybit 在意图落盘后跨过有效期，首腿不发，对冲腿按重读证据单独判断', async t => {
+  const pair: PairConfig = {
+    id: 'gate-bybit-btw',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_BTW_USDT', side: 'LONG' },
+    legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTW_USDT', side: 'SHORT' },
+    ratioMode: 'qty', ratio: '1',
+  };
+  const a = pair.legA.symbol, b = pair.legB.symbol;
+  for (const expiry of ['first', 'hedge', 'fresh-hedge'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-btw-expiry-'));
+    const book = openLedger(dir, () => {});
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    let clock = 1797759445000, checks = 0;
+    const orders = new Map<string, Order>();
+    const positions = { [a]: '0', [b]: '0' };
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: 'fp' };
+      s.activePair = pair;
+      s.job = {
+        id: 'job-btw', plan: {
+          mode: 'fok', action: 'open', short: 'BINANCE', pair, qty: '10', slice: '10', intervalSec: 60,
+          spreadBps: '0', slippageBps: '20', capital: '100000', gateLeverage: '5', shortLeverage: '2',
+          legALeverage: '5', legBLeverage: '2', feeBps: '5', dividend: '0',
+        },
+        status: 'running', message: '', done: '0', batches: 0, nextAt: clock, createdAt: clock,
+        validUntil: clock + 86_400_000, updatedAt: clock, pending: null, lastOrders: [],
+      };
+    });
+    const read = async () => {
+      const gate = quoteOf('GATE', a, '100', clock), short = quoteOf('BYBIT', b, '102', clock);
+      if (!orders.size) { gate.at -= 5999; short.at -= 5000; }
+      else if (expiry === 'hedge') short.at -= 5999;
+      return { gate, short };
+    };
+    await executePairBatch({
+      book, market: { read, readPair: read },
+      client: guard => ({
+        async account() { return accountOf(clock, { positionsBySymbol: { ...positions }, leverageBySymbol: { [a]: '5', [b]: '2' } }); },
+        async history() { return { orders: [], trades: [] }; },
+        async place(intent) {
+          assert.equal(book.state.job?.pending?.text, intent.text);
+          if (expiry === 'first' || intent.symbol === b) clock++;
+          checks++;
+          try { guard!(); } catch (err) {
+            assert.match((err as Error).message, intent.symbol === a ? /首腿发送条件失效/ : /对冲前行情或账户已过期/);
+            throw new OrderRejected('CrossEx 发送前检查未通过，请求未发出');
+          }
+          const id = String(orders.size + 1);
+          orders.set(intent.text, { ...intent, id, at: clock, filled: intent.qty, average: intent.price, terminal: true, status: 'FILLED' });
+          positions[intent.symbol!] = intent.side === 'BUY' ? intent.qty : '-' + intent.qty;
+          return id;
+        },
+        async lookup(intent) { return orders.get(intent.text) ?? null; },
+        async proveMissing() {},
+        async setLeverage() {},
+      }),
+      now: () => clock, pause: async ms => { clock += ms; }, stopping: () => false, reads: privateReads(book),
+      async cancelMaker() { assert.fail('双 FOK 不走 Maker 撤单'); },
+    });
+    const job = book.state.job!;
+    assert.equal(checks, expiry === 'first' ? 1 : 2, job.message);
+    assert.equal(orders.size, expiry === 'first' ? 0 : expiry === 'hedge' ? 1 : 2);
+    assert.equal(job.pending, null);
+    assert.equal(book.state.pendingAt, null);
+    assert.equal(job.status, expiry === 'first' ? 'paused' : expiry === 'hedge' ? 'review' : 'completed', job.message);
+    assert.equal(book.state.inBatch, expiry === 'hedge');
+    assert.equal(ownedQtyFor(book.state, a), expiry === 'first' ? '0' : '10');
+    assert.equal(ownedQtyFor(book.state, b), expiry === 'fresh-hedge' ? '-10' : '0');
+  }
+});
+
 test('generic-exec 双 FOK、Maker 挂单撤单等待与未知结果不盲重发（保留 beforeSend guard）', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'cx-multi-'));
   const book = openLedger(dir, () => {});

@@ -141,7 +141,8 @@ test('BTW 通用双腿状态与临发读取协商 Gate 小数张，Bybit 成功�
   book.asks[0].s = '20.7';
   const lowBudget = computePairPricing(await feed.readPair!(pair, true), { ...order, capital: '1', spreadBps: '100' }, null, {}, now);
   assert.equal(lowBudget.waitForSpread, false);
-  assert.match(lowBudget.errors.join(), /可用保证金不足/);
+  assert.match(lowBudget.errors[0], /可用保证金不足/);
+  assert.match(lowBudget.errors.at(-1)!, /当前价差/);
   book.bids[0].s = '0';
   assert.equal((await feed.readPair!(pair, true)).gate.bid, null);
   book.bids[0].s = '0.2';

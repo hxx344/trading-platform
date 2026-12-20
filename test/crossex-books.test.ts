@@ -239,9 +239,14 @@ test('已连接的 Gate 两盘遇规格切换同时失效，按新乘数独立�
   tick();
   assert.equal(page.last().gate?.bids[0][1], '17.8');
   await setImmediate();
+  const changedAt = Date.now();
+  latest('futures.order_book').push(gate(90, changedAt - 100));
+  latest('futures.rpi_order_book').push(gate(91, changedAt - 100, true));
   tick();
   assert.equal(page.last().gate, null);
   assert.equal(page.last().rpi, null);
+  assert.equal(page.last().withdrawn.gate, changedAt);
+  assert.equal(page.last().withdrawn.rpi, changedAt);
   latest('futures.rpi_order_book').push(gate(3, Date.now(), true));
   tick();
   assert.equal(page.last().gate, null);
@@ -266,6 +271,26 @@ test('已连接的 Gate 两盘遇规格切换同时失效，按新乘数独立�
   assert.equal(page.last().gate?.bids[0][1], '0.0025');
   assert.equal(page.last().rpi?.bids[0][1], '0.0025');
   assert.equal(latest('koruusdt').headers, undefined);
+  tick(14_000);
+  push(7);
+  spec.quanto_multiplier = '';
+  tick(600);
+  await setImmediate();
+  const unavailableAt = Date.now();
+  tick();
+  assert.equal(page.last().gate, null);
+  assert.equal(page.last().rpi, null);
+  assert.equal(page.last().withdrawn.gate, unavailableAt);
+  assert.equal(page.last().withdrawn.rpi, unavailableAt);
+  spec.quanto_multiplier = '100';
+  tick(2800);
+  await setImmediate();
+  latest('futures.order_book').push(gate(8, unavailableAt));
+  latest('futures.rpi_order_book').push(gate(8, Date.now(), true));
+  tick();
+  assert.equal(page.last().gate, null);
+  assert.equal(page.last().rpi?.bids[0][1], '17800');
+  assert.equal(page.last().withdrawn.rpi, unavailableAt);
 });
 
 const bybitFrame = (type: string, u: number, ts: number, b: string[][], a: string[][], seq = u * 27) =>
@@ -312,12 +337,42 @@ test('Bybit 50 档持续合并十进制增量，重置、断档撤销、重连�
   tick();
   assert.deepEqual(page.last().hedge?.bids, [['2.31', '5']]);
   assert.equal(page.last().withdrawn.hedge, invalidAt);
-  reconnected.push(bybitFrame('delta', 7, Date.now(), [['2.31', '0']], []));
+  const removedAt = Date.now() + 100;
+  reconnected.push(bybitFrame('delta', 7, removedAt, [['2.31', '0']], []));
   tick();
   assert.equal(page.last().hedge, null);
-  assert.ok(page.last().withdrawn.hedge > invalidAt);
+  assert.equal(page.last().withdrawn.hedge, removedAt);
   page.controller.abort();
   assert.ok(sockets.every(socket => socket.closed));
+});
+
+test('Bybit 短断线同序快照只作增量基线，不续期旧盘；超前时间不能抬高撤盘界限', async t => {
+  const { stream, latest, tick } = fixture(t);
+  const page = new Page();
+  stream.start('BINANCE', page, { legASymbol: 'BYBIT_FUTURE_BTW_USDT', legBSymbol: 'GATE_FUTURE_KORU_USDT' });
+  await setImmediate();
+  const old = latest('orderbook.50.BTWUSDT');
+  const frame = bybitFrame('snapshot', 50, at, [['2.4', '15']], [['2.41', '10']]);
+  old.push(frame);
+  tick();
+  assert.equal(page.last().gate?.at, at);
+  old.onclose!();
+  tick(1000);
+  await setImmediate();
+  const current = latest('orderbook.50.BTWUSDT');
+  current.push(frame);
+  tick();
+  assert.equal(page.last().gate, null);
+  current.push(bybitFrame('delta', 51, Date.now(), [['2.4', '23']], []));
+  tick();
+  assert.equal(page.last().gate?.bids[0][1], '23');
+  assert.equal(page.last().gate?.asks[0][1], '10');
+  assert.equal(page.last().withdrawn.gate, 0);
+  const received = Date.now();
+  current.push(bybitFrame('delta', 52, received + 1001, [], [['2.41', '0']]));
+  tick();
+  assert.equal(page.last().withdrawn.gate, received);
+  assert.equal(page.last().gate, null);
 });
 
 test('Bybit 一次换掉 50 档，过期、无基线、乱序、错标、坏档与交叉盘不续期', () => {

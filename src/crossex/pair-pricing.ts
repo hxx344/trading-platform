@@ -416,6 +416,7 @@ export function computePairPricing(
     }
   }
 
+  let spreadIssue: string | undefined;
   if (pair.ratioMode === 'qty' && fillA && fillB) {
     const pxA = makerMode && makerLeg === 'A' && finalMakerPxA.gt(0) ? finalMakerPxA : fillA.value.div(nextA);
     const pxB = makerMode && makerLeg === 'B' && finalMakerPxB.gt(0) ? finalMakerPxB : fillB.value.div(nextB);
@@ -430,8 +431,7 @@ export function computePairPricing(
       const spread = sellUnit.minus(buyUnit).times(10_000).div(buyUnit);
       result.worstBps = spread.toFixed(4);
       if (!makerMode && spread.lt(plan.spreadBps)) {
-        result.waitForSpread = true;
-        result.errors.push(`当前价差 ${spread.toFixed(2)} bp 低于目标 ${plan.spreadBps} bp`);
+        spreadIssue = `当前价差 ${spread.toFixed(2)} bp 低于目标 ${plan.spreadBps} bp`;
       }
       const gross = sellUnit.minus(buyUnit).times(D.min(nextA, nextB));
       const activeTrade = {
@@ -583,6 +583,9 @@ export function computePairPricing(
     }
   }
   // 预览和执行仅能在价差是唯一阻断项时等待，不能掩盖滑点、额度或保证金错误。
-  if (result.errors.length > 1) result.waitForSpread = false;
+  if (spreadIssue) {
+    result.waitForSpread = result.errors.length === 0;
+    result.errors.push(spreadIssue);
+  }
   return result;
 }

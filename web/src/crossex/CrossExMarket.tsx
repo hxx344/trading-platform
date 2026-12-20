@@ -48,17 +48,17 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
   const legAVenue: Venue = isLegacy || !pair ? 'GATE' : pair.legA.venue;
   const legBVenue: Venue = isLegacy || !pair ? short : pair.legB.venue;
   const bookPair = !isLegacy && pair ? { legASymbol: pair.legA.symbol, legBSymbol: pair.legB.symbol } : undefined;
-  const { frame, time, status, withdrawn } = useCrossExBooks(short, now, !retired, bookPair);
-  const switching = isLegacy
+  const mismatched = isLegacy
     ? short !== market.short.venue || market.gate.venue !== 'GATE'
       || Boolean(market.gate.symbol && market.gate.symbol !== legacyKoruSymbol('GATE'))
       || Boolean(market.short.symbol && market.short.symbol !== legacyKoruSymbol(short))
-    : Boolean(pair && (market.gate.symbol !== pair.legA.symbol || market.short.symbol !== pair.legB.symbol
-      || (frame?.gate?.native && market.gate.bookSpec?.native && frame.gate.native !== market.gate.bookSpec.native)
-      || (frame?.hedge?.native && market.short.bookSpec?.native && frame.hedge.native !== market.short.bookSpec.native)));
-  const gate = displayBook(frame?.gate ?? null, switching ? null : market.gate, time, withdrawn.gate);
-  const rpi = displayBook(frame?.rpi ?? null, null, time, withdrawn.rpi);
-  const hedge = displayBook(frame?.hedge ?? null, switching ? null : market.short, time, withdrawn.hedge);
+    : Boolean(pair && (market.gate.symbol !== pair.legA.symbol || market.short.symbol !== pair.legB.symbol));
+  const { frame, time, status, specs, withdrawn } = useCrossExBooks(short, now, !retired, mismatched ? null : market, bookPair);
+  const gate = displayBook(frame?.gate ?? null, mismatched ? null : market.gate, time, withdrawn.gate, specs[market.gate.symbol ?? '']);
+  const hedge = displayBook(frame?.hedge ?? null, mismatched ? null : market.short, time, withdrawn.hedge, specs[market.short.symbol ?? '']);
+  const switching = mismatched || gate.source === '规格待确认' || hedge.source === '规格待确认';
+  const gateSide = legAVenue === 'GATE' ? gate : hedge;
+  const rpi = gateSide.source === '规格待确认' ? gateSide : displayBook(frame?.rpi ?? null, null, time, withdrawn.rpi);
   const expired = pricing && time >= pricing.expiresAt;
   const previewMatches = Boolean(preview && preview.expiresAt > time && (
     isLegacy || !pair ? preview.plan.short === short : pairKey(resolvePair(preview.plan)) === pairKey(pair)

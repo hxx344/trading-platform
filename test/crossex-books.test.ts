@@ -817,6 +817,10 @@ test('Hyperliquid 指定 DEX 精确匹配，空盘、串标、错位和跨小时
     contract.tag = tag;
     coin = tag + ':EWY';
     t.mock.timers.tick(15000);
+    if (tag !== 'para') {
+      assert.equal((await read()).bid, null, '不能用换市场时刻的旧深度');
+      t.mock.timers.tick(1100);
+    }
     const q = await read();
     assert.equal(q.bookSpec?.native, coin);
     assert.equal(q.bid, '10');
@@ -829,6 +833,7 @@ test('Hyperliquid 指定 DEX 精确匹配，空盘、串标、错位和跨小时
   for (bad of ['hour', 'coin', 'empty', 'short', 'delisted', 'duplicate']) {
     t.mock.timers.tick(1100);
     const q = await read();
+    assert.equal(q.withdrawnAt, bad === 'empty' ? Date.now() : undefined);
     if (bad === 'hour') {
       assert.equal(q.markAt, Date.now() - 20_000);
       assert.equal(q.nextFunding, null);

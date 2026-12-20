@@ -1060,6 +1060,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             if (trackingError) throw trackingError;
             fast?.guard();
             if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
+            if (market.isBookCurrent?.(origin) === false) throw conflict('对冲条件已变化');
             link?.prices.guard(origin);
             const dispatchRisk = actual ?? fast?.dispatch();
             if (actual) requireOwned(book.state, actual, now());
@@ -1625,6 +1626,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             throw new PauseMaker(msg);
           }
           try {
+            if (market.isBookCurrent?.(readySnapshot.gate) === false || market.isBookCurrent?.(readySnapshot.short) === false) {
+              throw conflict('挂单前盘口已更新，已暂停');
+            }
             link?.prices.guard(readySnapshot.gate, readySnapshot.short);
           } catch {
             guardState.cause = { kind: 'reprice' };

@@ -968,6 +968,9 @@ export async function executeRebalance(
       // P0-7 / P2-28: 先校验连接与构造客户端再落盘 rebalance.pending，防凭据/锁失效误留未发单
       const placeApi = client(() => {
         opts.assertCanSend?.();
+        if (market.isBookCurrent?.(metrics.targetLeg === 'legA' ? freshMarket.gate : freshMarket.short) === false) {
+          throw conflict('最新盘口已超出调仓预览保护价，请重新预览');
+        }
         if (!metrics.reduceOnly && book.state.leverage) {
           throw conflict('杠杆变更结果待核对，暂不能开仓');
         }

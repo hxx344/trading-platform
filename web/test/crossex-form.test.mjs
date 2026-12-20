@@ -4,7 +4,7 @@ import { DEFAULT_REBALANCE_CONFIG, PAIR_PRESETS } from '../../src/crossex/pair.t
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import {
-  allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  activePairOfDraft, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, matchedBase, modeLabel,
@@ -75,6 +75,11 @@ test('推送不续期，普通盘只能回退到独立且新鲜的 REST，含 RP
   assert.equal(displayBook(pushed, hl, 11500).book, hl);
   assert.equal(displayBook(pushed, hl, 11500, 11000).book, null);
   assert.equal(displayBook({ ...pushed, native: 'xyz:EWY' }, hl, 16000).book, null);
+  assert.equal(displayBook({ ...pushed, native: 'xyz:EWY' }, hl, 11500).book, null);
+  assert.equal(displayBook(null, hl, 11500, 0, { native: 'xyz:EWY', at: 10900 }).book, null);
+  assert.equal(displayBook(pushed, { ...hl, bids: [], asks: [], at: 0, withdrawnAt: 11000 }, 11500).book, null);
+  assert.equal(displayBook(pushed, hl, 11500, 11000).book, null);
+  assert.equal(displayBook({ ...pushed, at: 11100 }, hl, 11500, 11000).source, 'WS');
   const revoked = { at: 11000, bids: [], asks: [] };
   assert.equal(displayBook(revoked, rest, 11100).book, null);
   assert.equal(displayBook(null, rest, 11100, revoked.at).book, null);
@@ -978,7 +983,10 @@ test('通用双腿组合 STATE_PATH、toPlan 1:3 名义配比、refusalHint 新�
   const ewyPreset = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x');
   assert.ok(ewyPreset);
   assert.equal(STATE_PATH('BINANCE', true, ewyPreset), '/api/crossex/state?short=BINANCE&pair=bn-koru-gate-ewy-3x');
-  assert.equal(STATE_PATH('BINANCE', true, PAIR_PRESETS[0]), '/api/crossex/state?short=BINANCE');
+  assert.equal(STATE_PATH('BINANCE'), '/api/crossex/state?short=BINANCE');
+  assert.equal(STATE_PATH('BINANCE', true, PAIR_PRESETS[0]), '/api/crossex/state?short=BINANCE&pair=gate-bn-koru-1x');
+  assert.equal(STATE_PATH('OKX', false, PAIR_PRESETS[0]), '/api/crossex/state?short=OKX&history=0&pair=gate-okx-koru-1x');
+  assert.equal(activePairOfDraft({ pair: PAIR_PRESETS[0], short: 'OKX' }).legB.venue, 'OKX');
 
   const now = 1800000000000;
   const ewyMarket = {
@@ -1505,4 +1513,18 @@ test('#85 P2-5：checkRebalanceConfirmDrift 拦截确认弹窗期间规则/开�
   assert.match(checkRebalanceConfirmDrift(before, { ...stable, busy: true }) ?? '', /服务状态或连接已变化/);
   assert.match(checkRebalanceConfirmDrift(before, { ...stable, unavailable: true }) ?? '', /服务状态或连接已变化/);
   assert.match(checkRebalanceConfirmDrift(before, { ...stable, configured: false }) ?? '', /服务状态或连接已变化/);
+});
+
+test('KORU 标记价和资金费按完整代码查两腿，切到异标的不借用同所 BTC 价格', () => {
+  const other = {
+    gate: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_USDC', mark: '50000' },
+    short: { venue: 'OKX', symbol: 'OKX_FUTURE_BTC_USDC', mark: '51000', funding: '0.003' },
+  };
+  assert.equal(koruQuote(other, 'OKX'), null);
+  assert.equal(koruQuote(other, 'GATE'), null);
+  const owned = { GATE: '5', BINANCE: '0', OKX: '-5' };
+  assert.equal(positionMetrics({ owned, market: other }).totalNotional, null);
+  const exact = { venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', mark: '10' };
+  assert.equal(koruQuote({ ...other, short: exact }, 'GATE'), exact);
+  assert.equal(koruQuote(market, 'GATE'), market.gate);
 });

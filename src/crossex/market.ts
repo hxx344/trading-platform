@@ -1,4 +1,5 @@
 // Gate CrossEx 规则支持 9 家永续所全仓合约；原生 Gate / OKX 深度按张数乘数换算。
+import { createSpecHistory, needsBookSpec } from './book-spec.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
 import { isHyperliquidTag, isMarketSupportedVenue, legacyKoruPair, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
@@ -25,14 +26,16 @@ export interface BookFrame {
   legASymbol?: string; legBSymbol?: string;
   // 合并推送或背压可能跳过空盘帧，后续每帧仍须携带撤销证据。
   withdrawn: { gate: number; rpi: number; hedge: number };
+  specs?: { gate?: BookSpec; hedge?: BookSpec };
   // null 表示断源。双侧为空的快照表示该源时刻已撤销之前的深度。
   gate: Book | null; rpi: Book | null; hedge: Book | null;
 }
 export interface BookSpec {
-  at: number; value: string; decimalSize?: boolean; native?: string;
+  at: number; value: string; decimalSize?: boolean; native?: string; validAfter?: number;
 }
 export interface Quote extends Book {
   bookSpec?: BookSpec;
+  withdrawnAt?: number;
   venue: Venue;
   symbol?: string;
   quoteCoin?: string;
@@ -47,6 +50,7 @@ export interface Quote extends Book {
 export interface Market { gate: Quote; short: Quote }
 export interface QuoteReadOptions { fresh?: boolean; capacity?: boolean; funding?: boolean }
 export interface MarketFeed {
+  isBookCurrent?(quote: Quote): boolean;
   read(short: ShortVenue, fresh: boolean): Promise<Market>;
   readPair?(pair: PairConfig, fresh: boolean): Promise<Market>;
   protection?(short: ShortVenue, opening: boolean): Promise<Market>;
@@ -291,6 +295,9 @@ function readBook(q: Quote, targetSymbol: string, raw: unknown): void {
       });
     };
     const at = timestamp(data.time);
+    if (at <= Date.now() + 1000 && Date.now() - at < 6000 && bookLevels.some(side => Array.isArray(side) && !side.length)) {
+      q.withdrawnAt = at;
+    }
     const { bids, asks } = bookDepth(toPair(bookLevels[0]), toPair(bookLevels[1]), '1');
     Object.assign(q, { at, bids, asks, bid: bids[0][0], ask: asks[0][0] });
     return;
@@ -402,12 +409,15 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     return entry.result;
   }
 
-  function resolveSpec(symbol: string, meta: Result | null, catalog: Result | null): BookSpec | undefined {
-    try {
-      const spec = bookSpecFor(symbol, meta, catalog);
-      if (Date.now() - spec.at < 30_000) return spec;
-    } catch { /* 无法核实标的或乘数，禁止使用相关深度 */ }
-    return undefined;
+  const specs = createSpecHistory();
+  async function observeSpec(symbol: string, meta: Promise<Result | null> | null, contracts: Promise<Result | null>) {
+    const parsed = parseSymbolInfo(symbol);
+    if (!parsed || !needsBookSpec(parsed.venue)) return;
+    const record = specs.begin(symbol);
+    const needsCatalog = parsed.venue === 'HYPERLIQUID' || (parsed.venue === 'OKX' && parsed.quote === 'USDC');
+    const [info, catalog] = await Promise.all([meta, needsCatalog ? contracts : null]);
+    try { return record(bookSpecFor(symbol, info, catalog)); }
+    catch { return record(); }
   }
 
   async function quoteSymbol(
@@ -443,12 +453,12 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
 
     if (venue === 'GATE') {
       const native = `${base}_${quoteCoin}`;
-      [catalog, tiers, cap, book, mark] = await Promise.all([
+      const instrument = load(`${GATE}/futures/${settle}/contracts/${native}`, ttl);
+      [catalog, tiers, cap, book, mark, q.bookSpec] = await Promise.all([
         contracts, risks, capacity,
         load(`${GATE}/futures/${settle}/order_book?contract=${native}&limit=100`, ttl),
-        load(`${GATE}/futures/${settle}/contracts/${native}`, ttl),
+        instrument, observeSpec(targetSymbol, instrument, contracts),
       ]);
-      q.bookSpec = resolveSpec(targetSymbol, mark, catalog);
     } else if (venue === 'BINANCE') {
       const native = `${base}${quoteCoin}`;
       [catalog, tiers, cap, book, mark] = await Promise.all([
@@ -459,19 +469,16 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     } else if (venue === 'OKX') {
       const xperp = quoteCoin === 'USDC';
       const instruments = load(okxUrl(base, quoteCoin), ruleTtl);
-      if (xperp) {
-        [meta, catalog] = await Promise.all([instruments, contracts]);
-        q.bookSpec = resolveSpec(targetSymbol, meta, catalog);
-      }
-      const instId = xperp ? q.bookSpec?.native : `${base}-${quoteCoin}-SWAP`;
-      [catalog, tiers, cap, book, mark, meta, funding] = await Promise.all([
+      const observed = observeSpec(targetSymbol, instruments, contracts);
+      const instId = xperp ? (await observed)?.native : `${base}-${quoteCoin}-SWAP`;
+      [catalog, tiers, cap, book, mark, meta, funding, q.bookSpec] = await Promise.all([
         contracts, risks, capacity,
         instId ? load(`${OKX}/market/books?instId=${instId}&sz=100`, ttl) : null,
         instId ? load(`${OKX}/public/mark-price?instType=${xperp ? 'FUTURES' : 'SWAP'}&instId=${instId}`, ttl) : null,
         instruments,
         wantFunding && instId ? load(`${OKX}/public/funding-rate?instId=${instId}`, ttl) : null,
+        observed,
       ]);
-      q.bookSpec = resolveSpec(targetSymbol, meta, catalog);
     } else if (venue === 'BYBIT') {
       const native = bybitNative(base, quoteCoin);
       [catalog, tiers, cap, [book, mark]] = await Promise.all([
@@ -482,8 +489,8 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         ]),
       ]);
     } else if (venue === 'HYPERLIQUID') {
+      q.bookSpec = await observeSpec(targetSymbol, null, contracts);
       catalog = await contracts;
-      q.bookSpec = resolveSpec(targetSymbol, null, catalog);
       const coin = q.bookSpec?.native;
       const dex = coin?.includes(':') ? coin.split(':')[0] : undefined;
       [tiers, cap, book, mark] = await Promise.all([
@@ -511,10 +518,17 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       catch { q.capacityError = '开仓容量不可用'; }
     }
     if (isMarketSupportedVenue(venue)) {
-      try { readBook(q, targetSymbol, book?.data); }
-      catch { errors.push('盘口或合约乘数不可用'); }
+      let missingMark = false;
       try { readMark(q, targetSymbol, mark, funding); }
-      catch { errors.push('标记价不可用'); }
+      catch { missingMark = true; }
+      try {
+        readBook(q, targetSymbol, book?.data);
+        requireData(specs.current(q));
+      } catch {
+        Object.assign(q, { at: 0, bids: [], asks: [], bid: null, ask: null });
+        errors.push('盘口或合约乘数不可用');
+      }
+      if (missingMark) errors.push('标记价不可用');
     } else {
       errors.push(`${venue} 暂未接入公开盘口行情，暂不支持预览与下单`);
     }
@@ -536,28 +550,30 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       if (leg.venue === 'OKX') return get(fetchImpl, okxUrl(parsed.base, parsed.quote));
       return null;
     }
+    const contracts = get(fetchImpl, `${GATE}/crossex/rule/symbols?symbols=${syms}`);
     const [catalog, tiers, cap, a, b] = await Promise.all([
-      get(fetchImpl, `${GATE}/crossex/rule/symbols?symbols=${syms}`),
+      contracts,
       get(fetchImpl, `${GATE}/crossex/rule/risk_limits?symbols=${syms}`),
       opening ? get(fetchImpl, `${GATE}/crossex/rule/open_capacity`) : null,
-      instrument(pair.legA), instrument(pair.legB),
+      observeSpec(pair.legA.symbol, instrument(pair.legA), contracts),
+      observeSpec(pair.legB.symbol, instrument(pair.legB), contracts),
     ]);
-    function base(leg: PairConfig['legA'], meta: Result | null): Quote {
-      const rule = parseRule(leg.symbol, catalog, tiers, meta);
+    function base(leg: PairConfig['legA'], bookSpec?: BookSpec): Quote {
+      const rule = parseRule(leg.symbol, catalog, tiers);
       requireData(rule.rule);
-      const needsSpec = leg.venue === 'GATE' || leg.venue === 'OKX' || leg.venue === 'HYPERLIQUID';
-      const bookSpec = needsSpec ? resolveSpec(leg.symbol, meta, catalog) : undefined;
+      if (bookSpec) rule.ruleAt = Math.min(rule.ruleAt, bookSpec.at);
       return {
         ...rule, bookSpec, venue: leg.venue, symbol: leg.symbol, quoteCoin: parseSymbolInfo(leg.symbol)!.quote,
         at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0, funding: null, nextFunding: null,
         capacity: opening ? capacityOfSymbol(leg.symbol, leg.side, cap?.data) : null,
-        capacityAt: cap?.at ?? 0, capacityError: null, error: needsSpec && !bookSpec ? '盘口或合约乘数不可用' : null,
+        capacityAt: cap?.at ?? 0, capacityError: null, error: needsBookSpec(leg.venue) && !bookSpec ? '盘口或合约乘数不可用' : null,
       };
     }
     return { gate: base(pair.legA, a), short: base(pair.legB, b) };
   }
 
   return {
+    isBookCurrent: specs.current,
     protection: (short, opening) => protection(legacyKoruPair(short), opening, symbols),
     protectionPair: protection,
     async read(short, fresh) {

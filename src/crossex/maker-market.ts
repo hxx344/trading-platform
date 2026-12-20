@@ -1,7 +1,8 @@
 // 独立执行行情。CrossEx 的 Gate、OKX 快照保留原生张数，按执行器自己的规格换算。
 // 页面盘口和增量帧不进入此路径。
 import { isRecord } from '../live/http.ts';
-import { bookDepth, type Book, type BookSpec, type Market, type MarketFeed, type Quote } from './market.ts';
+import { needsBookSpec } from './book-spec.ts';
+import { bookDepth, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
 import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair } from './pair.ts';
 import { freshHedgeQuote } from './pricing.ts';
 import type { LegacyVenue, Plan, Venue } from './types.ts';
@@ -26,7 +27,7 @@ export function executionPrices(
   const byChannel = channelsFor(symbols);
   const books = new Map<string, Book>(), marks = new Map<string, { mark: string; markAt: number }>();
   const pushed = new WeakMap<Quote, Book>();
-  const specs = new Map<string, { spec?: BookSpec; changedAt: number }>();
+  let isBookCurrent: MarketFeed['isBookCurrent'];
   const listeners = new Set<(event: Venue | 'disconnect') => void>();
   const keyOf = (q: Pick<Quote, 'venue' | 'symbol'>) => q.symbol ?? legacyKoruSymbol(q.venue as LegacyVenue);
   let ws: WebSocket | undefined, heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -106,26 +107,9 @@ export function executionPrices(
       } catch { disconnect(); }
     };
   }
-  const needsSpec = (q: Quote) => q.venue === 'GATE' || q.venue === 'OKX' || q.venue === 'HYPERLIQUID';
-  function recordProtection(next: Market) {
-    protection = next;
-    for (const q of [next.gate, next.short]) {
-      if (!needsSpec(q)) continue;
-      const key = keyOf(q), prev = specs.get(key), now = Date.now();
-      const spec = q.bookSpec;
-      const reset = !spec || (prev && (!prev.spec || prev.spec.value !== spec.value || prev.spec.native !== spec.native
-        || prev.spec.decimalSize !== spec.decimalSize || now - prev.spec.at >= 30_000));
-      const changedAt = reset ? Math.max(now, books.get(key)?.at ?? 0, marks.get(key)?.markAt ?? 0, prev?.changedAt ?? 0)
-        : prev?.changedAt ?? 0;
-      specs.set(key, { spec, changedAt });
-    }
-  }
-  function currentSpec(q: Quote, at: number, markAt: number) {
-    if (!needsSpec(q)) return true;
-    const state = specs.get(keyOf(q)), spec = q.bookSpec;
-    return !!state?.spec && !!spec && Date.now() - spec.at < 30_000 && Date.now() - state.spec.at < 30_000
-      && state.spec.value === spec.value && state.spec.native === spec.native && state.spec.decimalSize === spec.decimalSize
-      && Math.min(at, markAt) > state.changedAt;
+  function currentSpec(q: Quote) {
+    if (!needsBookSpec(q.venue)) return true;
+    return !!q.bookSpec && Date.now() - q.bookSpec.at < 30_000 && (isBookCurrent?.(q) ?? true);
   }
   function quote(q: Quote | undefined, opening: boolean): Quote | undefined {
     if (!q || !q.rule || q.error) return;
@@ -133,7 +117,7 @@ export function executionPrices(
     const depth = books.get(key), mark = marks.get(key), now = Date.now();
     if (!depth || !mark || now - depth.at >= 1000 || now - mark.markAt >= 12_000 ||
         now - q.ruleAt >= 30_000 || (opening && (q.capacityError || now - q.capacityAt >= 6000))) return;
-    if (!currentSpec(q, depth.at, mark.markAt)) return;
+    if (!currentSpec({ ...q, at: depth.at, markAt: mark.markAt })) return;
     const { bids, asks } = q.bookSpec && q.bookSpec.value !== '1'
       ? bookDepth(depth.bids, depth.asks, q.bookSpec.value) : depth;
     const current = { ...q, at: depth.at, bids, asks, ...mark, bid: bids[0][0], ask: asks[0][0] };
@@ -143,7 +127,7 @@ export function executionPrices(
   function latest(q: Quote, opening: boolean) {
     const live = quote(q, opening);
     if (live && live.at >= q.at) return live;
-    if (pushed.has(q)) throw new Error('CrossEx 执行盘口已失效');
+    if (pushed.has(q) || !currentSpec(q)) throw new Error('CrossEx 执行盘口已失效');
     return q;
   }
   connect();
@@ -176,16 +160,18 @@ export function executionPrices(
     },
     guard(...quotes: Quote[]) {
       for (const q of quotes) {
+        if (!currentSpec(q)) throw new Error('CrossEx 执行盘口已变化');
         if (!pushed.has(q)) continue;
         const key = keyOf(q);
         const depth = books.get(key), mark = marks.get(key);
-        if (depth !== pushed.get(q) || mark?.mark !== q.mark || Date.now() - q.at >= 1000 || !currentSpec(q, q.at, q.markAt)) {
+        if (depth !== pushed.get(q) || mark?.mark !== q.mark || Date.now() - q.at >= 1000) {
           throw new Error('CrossEx 执行盘口已变化');
         }
       }
     },
     async read(feed: MarketFeed, plan: Plan, initial = false, forceProtection = false): Promise<Market> {
       const ticket = ++generation;
+      isBookCurrent = feed.isBookCurrent;
       connect();
       const opening = plan.action === 'open';
       const pair = resolvePair(plan);
@@ -197,7 +183,7 @@ export function executionPrices(
         if (forceProtection || !protection || keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol || [protection.gate, protection.short].some(q =>
           Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500))) {
           const next = await protectFn().catch(() => undefined);
-          if (next && ticket === generation) recordProtection(next);
+          if (next && ticket === generation) protection = next;
         }
         const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
         if (gate && short && keyOf(gate) === pair.legA.symbol && keyOf(short) === pair.legB.symbol) return { gate, short };
@@ -208,7 +194,7 @@ export function executionPrices(
       const snapshot = (!isLegacyKoruPair(pair) && feed.readPair)
         ? await feed.readPair(pair, true)
         : await feed.read(plan.short, true);
-      if (ticket === generation) recordProtection(snapshot);
+      if (ticket === generation) protection = snapshot;
       return snapshot;
     },
     hedge(plan: Plan) {
@@ -222,7 +208,7 @@ export function executionPrices(
       const gateKey = gate ? keyOf(gate) : 'GATE_FUTURE_KORU_USDT';
       const mark = marks.get(gateKey);
       const short = quote(protection?.short, true);
-      if (!gate?.rule || !mark || !short?.rule || short.venue !== 'BINANCE' ||
+      if (!gate?.rule || !mark || !currentSpec({ ...gate, at: mark.markAt, markAt: mark.markAt }) || !short?.rule || short.venue !== 'BINANCE' ||
           Date.now() - gate.ruleAt >= 30_000 || Date.now() - mark.markAt >= 12_000) return;
       return { gate: { ...gate, ...mark }, short };
     },

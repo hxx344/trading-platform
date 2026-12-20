@@ -789,6 +789,7 @@ export async function executeHedgeTick(
         throw conflict('首腿成交后已超过即时对冲窗口');
       }
       requireOwned(book.state, updated, now());
+      if (market.isBookCurrent?.('short' in fresh ? fresh.short : fresh) === false) throw conflict('对冲条件已变化');
       const check = planHedgeSlice(fresh, plan, now(), unhedged, cur.pendingHedge.gateAvgPrice, updated);
       if (check.waitForSpread) throw conflict('对冲盘口价差已变化');
       if (check.errors.length || check.qty !== slice.qty || check.limit !== slice.limit) {
@@ -1018,6 +1019,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
         requireWindow();
         requirePlan(book.state, account, plan, now(), job.done, base);
         if (link && (!link.ws.alive || link.version !== version)) throw conflict('挂单前专户状态有变化，请重新核对');
+        if (market.isBookCurrent?.(snapshot.gate) === false || market.isBookCurrent?.(snapshot.short) === false) throw conflict(label + ' 发送条件失效');
         link?.prices.guard(snapshot.gate, snapshot.short);
         if (!sameJob() || now() >= price.expiresAt) throw conflict(label + ' 发送条件失效');
       }, account, snapshot);
@@ -1049,7 +1051,8 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     const gate = await submit(runtime, client(() => {
       requireWindow();
       requirePlan(book.state, account, plan, now(), job.done, base);
-      if (!sameJob() || now() >= price.expiresAt) throw conflict('首腿发送条件失效');
+      if (!sameJob() || now() >= price.expiresAt || market.isBookCurrent?.(snapshot.gate) === false
+        || market.isBookCurrent?.(snapshot.short) === false) throw conflict('首腿发送条件失效');
     }), { venue: 'GATE', side: closing ? 'SELL' : 'BUY', qty, price: price.gateLimit, reduceOnly: closing, text: 'koru-f-' + batchId });
     if (new D(gate.filled).isZero()) {
       book.update(s => {

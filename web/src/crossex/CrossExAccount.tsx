@@ -8,7 +8,7 @@ import {
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
   availableToClose, availableToCloseForPair, balanceBarrier, canSettleLeverage, closeSwitchPatch,
-  formatDecimal, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer,
+  formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer,
   spreadTone, summarizeLegFunding, VENUE,
   type RebalanceDraftEnvelope, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
 } from './crossex-form.ts';
@@ -264,7 +264,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
   const legFundings = account && showFull
     ? VENUES.map(v => {
       const detail = account.positionDetails?.[v];
-      const quote = v === 'GATE' ? state.market.gate : v === state.market.short.venue ? state.market.short : null;
+      const quote = koruQuote(state.market, v);
       return legFundingInfo(v, account.positions[v], detail?.markPrice, quote, vm.now);
     })
     : [];
@@ -387,7 +387,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
             const posQty = account.positions[v], ownedQty = state.owned[v];
             const mismatch = !new Decimal(posQty).eq(ownedQty);
             const detail = account.positionDetails?.[v];
-            const mark = detail?.markPrice ?? (v === 'GATE' ? state.market.gate.mark : v === state.market.short.venue ? state.market.short.mark : null);
+            const mark = detail?.markPrice ?? koruQuote(state.market, v)?.mark;
             const notional = detail?.notional ?? (!new Decimal(posQty).isZero() && mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);
             const uTone = spreadTone(detail?.unrealizedPnl);
             const fund = legFundings[idx]!;

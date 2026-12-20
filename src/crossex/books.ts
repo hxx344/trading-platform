@@ -1,6 +1,7 @@
 // 只读页面行情。交易服务不持有这些订阅或快照。
 import { isObject } from '../contracts.ts';
 import type { ModuleSse } from '../module-routes.ts';
+import { sameSpec } from './book-spec.ts';
 import { bybitUpdate, InvalidBybitDepth, type BybitBook } from './bybit-book.ts';
 import { bookDepth, bybitNative, GATE_SIZE_HEADERS, loadBookMultiplier, type Book, type BookFrame, type BookSpec } from './market.ts';
 import { isMarketSupportedVenue, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
@@ -77,14 +78,18 @@ export function parseBook(source: Exclude<Source, 'BYBIT'>, raw: unknown, multip
 
 type SocketFactory = (url: string, headers?: Record<string, string>) => WebSocket;
 type Spec = BookSpec;
-type SpecState = { spec: Spec | null; refreshAt: number; changedAt: number; latestAt: number };
+type SpecState = { spec: Spec | null; high?: number; refreshAt: number; changedAt: number; latestAt: number };
 
 // 失效时撤销原盘，恢复时再撤销整段未知规格期间产生的帧。只有首次直接成功不设界限。
 function updateSpec(state: SpecState, next: Spec | null, now: number) {
   const previous = state.spec;
+  if (next && next.at < (state.high ?? 0)) {
+    if (previous && sameSpec(previous, next) && now - previous.at < 30_000) return;
+    next = null;
+  }
+  if (next) state.high = next.at;
   const recovered = !previous && state.changedAt > 0;
-  if (!next || recovered || (previous && (previous.value !== next.value || previous.native !== next.native || previous.decimalSize !== next.decimalSize
-    || now - previous.at >= 30_000))) {
+  if (!next || recovered || (previous && (!sameSpec(previous, next) || now - previous.at >= 30_000))) {
     state.changedAt = Math.max(now, state.latestAt, state.changedAt);
   }
   state.spec = next;
@@ -297,6 +302,12 @@ export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl
           now, short: client.short,
           legASymbol: client.legA, legBSymbol: client.legB,
           gate: gateBook, rpi: rpiBook, hedge: hedgeBook,
+          specs: {
+            gate: pA && isSupportedWsVenue(pA.venue) && pA.venue !== 'BINANCE' && pA.venue !== 'BYBIT'
+              ? specs.get(feedKey(pA.venue, client.legA))?.spec ?? undefined : undefined,
+            hedge: pB && isSupportedWsVenue(pB.venue) && pB.venue !== 'BINANCE' && pB.venue !== 'BYBIT'
+              ? specs.get(feedKey(pB.venue, client.legB))?.spec ?? undefined : undefined,
+          },
           withdrawn: {
             gate: pA && isSupportedWsVenue(pA.venue) ? feeds.get(feedKey(pA.venue, client.legA))?.withdrawn ?? 0 : 0,
             rpi: rpiTarget ? feeds.get(feedKey('RPI', rpiTarget))?.withdrawn ?? 0 : 0,

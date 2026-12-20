@@ -535,7 +535,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         }
         requireJobWindow(book.state.job!, now());
         requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
-        if (now() >= pricing.expiresAt) throw conflict('首腿发送条件失效');
+        if (now() >= pricing.expiresAt || market.isBookCurrent?.(freshMarket.gate) === false
+          || market.isBookCurrent?.(freshMarket.short) === false) throw conflict('首腿发送条件失效');
       }, {
         ...(makerMode ? { waitMs: MAKER_TTL_MS } : {}),
         shouldStop: () => notRunning(),
@@ -775,7 +776,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     );
     const orderSecond = await submitAndWait(runtime, intentSecond, () => {
       if (book.state.job?.id !== jobId) throw conflict('任务已变化，拒绝发对冲单');
-      if (now() >= hedgeExpiresAt) throw conflict(`对冲前行情或账户已过期，${recoveryHint}`);
+      if (now() >= hedgeExpiresAt || market.isBookCurrent?.(qSecondAfter) === false) throw conflict(`对冲前行情或账户已过期，${recoveryHint}`);
     });
     const settledSecond: SettledOrder = { order: orderSecond, settledAt: now() };
     const afterAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst, settledSecond], beforeSecondOwned);

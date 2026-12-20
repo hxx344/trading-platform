@@ -7,6 +7,8 @@
 - **失败与回滚**　合约身份不唯一、规格过期、缺档或错序时停止使用相应数据。保留交易保护、深度、时差和风控限制，不用旧帧填补未知规格。异常时停止新任务，核清在途状态，按原流程回退至 `v0.334.1`。无数据迁移，旧版存在原行情问题。
 - **范围外**　不改变交易写入、账户权限、持仓归属、未决恢复及符号格式，不新增交易所。验证用公开数据和隔离替身，不接真实账户、不发单、不部署服务器。
 
+首审补充范围包括 `book-spec.ts`、`execution.ts`、`generic-exec.ts`、`rpi.ts` 与 `rebalance.ts` 的合约规格记录及发送前校验。独立记录每个合约已知的最新规格，回退 REST、独立短腿及已取到的报价都要核对变化时间，规则或容量同时失败不能丢掉规格证据。前端含 `CrossExAccount.tsx`，隔离持仓行合约与切腿状态。回滚与原有范围外事项不变。
+
 公开核对使用 [Gate CrossEx 合约目录](https://www.gate.com/docs/developers/crossex/en/) 与 [OKX 原生合约规范](https://www.okx.com/docs-v5/en/)。2026-12-20 的 OKX USDC 目录 272 条均匹配唯一 `FUTURES`、`ruleType=xperp`、`settleCcy=USD` 的线性合约。按 `BASE-USD_UM_XPERP` 查族，再核对未到期、面值币、步长、最小数量与价格步长，盘口、标记价和资金费均用返回的完整 `instId`。Bybit USDC 使用 `BASEPERP`。Hyperliquid 依据合约 `tag` 精确区分主盘、xyz、para、io，同一原生代码优先显示源时间较新的 20 档。单笔上限为空时保留空值，执行规则仍校验失败。现有代码格式外的合约和未接入交易所不开放。
 
 ## Gate 小数张与 Bybit 盘口恢复（2026-12-20，R3，回滚 v0.334.0）

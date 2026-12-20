@@ -213,7 +213,10 @@ test('Gate / Bybit 在意图落盘后跨过有效期，首腿不发，对冲腿�
     ratioMode: 'qty', ratio: '1',
   };
   const a = pair.legA.symbol, b = pair.legB.symbol;
-  for (const expiry of ['first', 'hedge', 'fresh-hedge'] as const) {
+  for (const expiry of ['first', 'hedge', 'fresh-hedge', 'first-spec', 'hedge-spec'] as const) {
+    const blockFirst = expiry === 'first' || expiry === 'first-spec';
+    const blockHedge = expiry === 'hedge' || expiry === 'hedge-spec';
+    let changed: string | undefined;
     const dir = mkdtempSync(join(tmpdir(), 'cx-btw-expiry-'));
     const book = openLedger(dir, () => {});
     t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -240,13 +243,14 @@ test('Gate / Bybit 在意图落盘后跨过有效期，首腿不发，对冲腿�
       return { gate, short };
     };
     await executePairBatch({
-      book, market: { read, readPair: read },
+      book, market: { read, readPair: read, isBookCurrent: q => !changed || q.symbol !== changed },
       client: guard => ({
         async account() { return accountOf(clock, { positionsBySymbol: { ...positions }, leverageBySymbol: { [a]: '5', [b]: '2' } }); },
         async history() { return { orders: [], trades: [] }; },
         async place(intent) {
           assert.equal(book.state.job?.pending?.text, intent.text);
           if (expiry === 'first' || intent.symbol === b) clock++;
+          if (expiry === 'first-spec' || (expiry === 'hedge-spec' && intent.symbol === b)) changed = intent.symbol;
           checks++;
           try { guard!(); } catch (err) {
             assert.match((err as Error).message, intent.symbol === a ? /首腿发送条件失效/ : /对冲前行情或账户已过期/);
@@ -265,13 +269,13 @@ test('Gate / Bybit 在意图落盘后跨过有效期，首腿不发，对冲腿�
       async cancelMaker() { assert.fail('双 FOK 不走 Maker 撤单'); },
     });
     const job = book.state.job!;
-    assert.equal(checks, expiry === 'first' ? 1 : 2, job.message);
-    assert.equal(orders.size, expiry === 'first' ? 0 : expiry === 'hedge' ? 1 : 2);
+    assert.equal(checks, blockFirst ? 1 : 2, job.message);
+    assert.equal(orders.size, blockFirst ? 0 : blockHedge ? 1 : 2);
     assert.equal(job.pending, null);
     assert.equal(book.state.pendingAt, null);
-    assert.equal(job.status, expiry === 'first' ? 'paused' : expiry === 'hedge' ? 'review' : 'completed', job.message);
-    assert.equal(book.state.inBatch, expiry === 'hedge');
-    assert.equal(ownedQtyFor(book.state, a), expiry === 'first' ? '0' : '10');
+    assert.equal(job.status, blockFirst ? 'paused' : blockHedge ? 'review' : 'completed', job.message);
+    assert.equal(book.state.inBatch, blockHedge);
+    assert.equal(ownedQtyFor(book.state, a), blockFirst ? '0' : '10');
     assert.equal(ownedQtyFor(book.state, b), expiry === 'fresh-hedge' ? '-10' : '0');
   }
 });

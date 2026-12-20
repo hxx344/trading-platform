@@ -28,9 +28,10 @@ export const LEGACY_VENUE_LIST: readonly LegacyVenue[] = LEGACY_VENUES;
 export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig) => {
   const qs = new URLSearchParams({ short });
   if (!history) qs.set('history', '0');
-  if (pair && !isLegacyKoruPair(pair)) {
-    const preset = PAIR_PRESETS.find(p => samePair(p, pair));
-    qs.set('pair', preset ? preset.id : JSON.stringify(pair));
+  if (pair) {
+    const active = isLegacyKoruPair(pair) ? legacyKoruPair(short) : pair;
+    const preset = PAIR_PRESETS.find(p => samePair(p, active));
+    qs.set('pair', preset ? preset.id : JSON.stringify(active));
   }
   return '/api/crossex/state?' + qs.toString();
 };
@@ -38,6 +39,7 @@ export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig)
 // Exact matches only. A proxy's response may contain reflected input. Keep only our own hint
 // until submitDomainTrade resolves this specific original as rejected.
 const refusalHints = new Map([
+  ['对冲条件已变化', '对冲条件已变化，请重新核对盘口与剩余持仓。'],
   ['账户连接版本已变化，请刷新后重新确认', '连接已更新，请刷新并重新确认账户。'],
   ['仅可更换同一 UID 的凭据', '请使用当前 UID 的密钥。'],
   ['专用账户须无 KORU 持仓', '请先核对专用账户中的 KORU 持仓。'],
@@ -458,7 +460,7 @@ export const DEFAULT_DRAFT: Draft = {
 };
 
 export function activePairOfDraft(draft: Pick<Draft, 'pair' | 'short'>): PairConfig {
-  return draft.pair ?? legacyKoruPair(draft.short);
+  return draft.pair && !isLegacyKoruPair(draft.pair) ? draft.pair : legacyKoruPair(draft.short);
 }
 
 /**
@@ -1265,6 +1267,15 @@ export function summarizeLegFunding(
   };
 }
 
+export function koruQuote(market: State['market'], venue: LegacyVenue): Quote | null {
+  const { gate, short } = market;
+  const exact = [gate, short].find(q => q.venue === venue && q.symbol === legacyKoruSymbol(venue));
+  if (exact) return exact;
+  // 旧版本的固定 KORU 快照两腿都没有 symbol。
+  if (gate.symbol || short.symbol || gate.venue !== 'GATE' || (short.venue !== 'BINANCE' && short.venue !== 'OKX')) return null;
+  return venue === 'GATE' ? gate : venue === short.venue ? short : null;
+}
+
 export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
   const { account, owned, market, job } = state;
   const shortHint = job?.plan.short ?? fallbackShort;
@@ -1285,7 +1296,7 @@ export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
         if (u.isFinite()) { pnlSum = pnlSum.plus(u); pnlCount++; }
       } catch { /* ignore */ }
     }
-    const mark = detail?.markPrice ?? (v === 'GATE' ? market.gate.mark : v === market.short.venue ? market.short.mark : null);
+    const mark = detail?.markPrice ?? koruQuote(market, v)?.mark;
     const legNotional = detail?.notional ?? (mark ? qty.abs().times(mark).toFixed() : null);
     if (legNotional !== null) {
       try {

@@ -548,6 +548,8 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
       const liqPrice = first(optionalPositiveDecimal, 'liq_price', 'force_close_price', 'liquidation_price');
       const detail: PositionDetail = {
         qty: signedQty,
+        ...(first(optionalDecimal, 'funding_fee') !== undefined ? { fundingFee: first(optionalDecimal, 'funding_fee') } : {}),
+        ...(first(optionalDecimal, 'fee') !== undefined ? { tradingFee: first(optionalDecimal, 'fee') } : {}),
         ...(entryPrice !== undefined ? { entryPrice } : {}),
         ...(markPrice !== undefined ? { markPrice } : {}),
         ...(notional !== undefined ? { notional } : {}),

@@ -1,3 +1,5 @@
+import { koreaPair } from './pair.ts';
+import { parseKoreaRules } from './korea.ts';
 import { exactKeys } from '../contracts.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { conflict, venues, type Ledger } from './ledger.ts';
@@ -251,7 +253,7 @@ export function parseShort(raw: unknown): ShortVenue {
 }
 export function parsePlan(raw: unknown): Plan {
   const p = exactKeys(raw, ['action', 'short', 'qty', 'slice', 'intervalSec', 'slippageBps', 'spreadBps',
-    'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode', 'makerLeg', 'pair', 'legALeverage', 'legBLeverage']);
+    'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode', 'makerLeg', 'pair', 'legALeverage', 'legBLeverage', 'korea']);
   if (!isFokMode(p.mode) && !isMakerMode(p.mode)) throw conflict('执行模式仅支持双 FOK、普通 Maker 或 RPI');
   if (p.makerLeg !== undefined && p.makerLeg !== 'A' && p.makerLeg !== 'B') throw conflict('挂单腿仅支持主腿（A）或对冲腿（B）');
   if (p.makerLeg === 'B' && !isMakerMode(p.mode)) throw conflict('仅 Maker 或 RPI 模式支持切换挂单腿');
@@ -275,6 +277,12 @@ export function parsePlan(raw: unknown): Plan {
   const short = parseShort(p.short);
   const resolvedPair = pair ?? legacyKoruPair(short);
   requireTradingPair(resolvedPair);
+  let korea: Plan['korea'];
+  if (p.korea !== undefined) {
+    if (!koreaPair(resolvedPair)) throw conflict('条件仅限 Binance KORU 空与 Gate EWY 多 1:3');
+    try { korea = parseKoreaRules(p.korea, p.action); }
+    catch (err) { throw conflict((err as Error).message); }
+  }
   const gateLeverage = numeric('gateLeverage', 1, 1000);
   const shortLeverage = numeric('shortLeverage', 1, 1000);
   const legALeverage = p.legALeverage !== undefined ? numeric('legALeverage', 1, 1000) : undefined;
@@ -285,6 +293,7 @@ export function parsePlan(raw: unknown): Plan {
     action: p.action,
     short: isLegacyKoruPair(resolvedPair) ? (resolvedPair.legB.venue as ShortVenue) : short,
     ...(pair ? { pair } : {}),
+    ...(korea ? { korea } : {}),
     qty, slice, intervalSec: p.intervalSec,
     spreadBps: numeric('spreadBps', -10000, 10000), slippageBps: numeric('slippageBps', 0, 500),
     capital: numeric('capital', -1e18, 1e18),

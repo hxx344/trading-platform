@@ -1,3 +1,4 @@
+import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
 import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
@@ -6,7 +7,7 @@ import { computeLegBTargetQty, estimatePairBatchUsd, pickTierForNotional, qtyFor
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
+  koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
   REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
@@ -152,6 +153,12 @@ for (const message of [
   '缺少目标空腿场所，请先核对计划', '未找到对应任务记录，请刷新核对',
   '账户或任务已变化，请重新预览', '目标腿杠杆已变化，请重新预览一键平衡', 'Gate 实际杠杆已变化，请先核对杠杆或改用一键平衡',
   '杠杆变更结果待核对', '杠杆变更结果待核对，暂不能开仓', '上次杠杆变更结果待核实，暂不能解绑或再次调整',
+  '条件仅限 Binance KORU 空与 Gate EWY 多 1:3', '仅允许修复原组合归属', '调仓布尔参数无效', '调仓账户或状态已变化，请重新确认组合与规则',
+  '调仓数据过期或已离开交易窗口', '今日调仓尝试已达上限', '组合方向或归属不符', '调仓两腿标记价不同步',
+  '指数价缺失，暂停指数调仓', '仅常规交易时段允许调仓', '日净资金费缺失或超上限，暂停加仓',
+  '已按 EWY 总额或当日调仓新增上限封顶', '最坏成交额超过档位或开仓容量', '预计可用保证金低于安全底线',
+  '资金费缺失或超限', 'EWY 仓位或当日新增上限不足', '账户或开仓容量异常，不能补仓',
+  '修复盘口或规则不可用', '缺口低于起订量，无法按此方式修复', '保护价内深度不足',
   '请重新确认执行模式', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
   '账户现场已过期', '残腿股数不符合合约步长', '无法按当前滑点生成有效限价', '目标方向盘口深度不足以覆盖平衡股数',
   '单腿滑点上限内的深度不足，可适当调高滑点后重试', '实际可平仓位不足', '无法核实补齐所需保证金档位',
@@ -443,7 +450,8 @@ export function confirmedRefusal(requestId: string, hint: string | undefined, er
   return hint && error instanceof Error && error.message === '原请求 ' + requestId + ' 已被拒绝，未派发。'
     ? error.message + hint : null;
 }
-export type Draft = Omit<Plan, 'intervalSec' | 'mode' | 'makerLeg'> & {
+export type Draft = Omit<Plan, 'intervalSec' | 'mode' | 'makerLeg' | 'korea'> & {
+  conditions?: Partial<Record<keyof NonNullable<Plan['korea']>, string>>;
   mode: NonNullable<Plan['mode']>;
   makerLeg: MakerLeg;
   unit: 'quantity' | 'amount';
@@ -491,7 +499,18 @@ export function estimateDraftBatchUsd(
   return estimatePairBatchUsd(pair, legAQty, market.gate.mark, market.short.mark, fxA, fxB);
 }
 
+export const koreaCaps = {
+  maxEwyUsd: 'EWY 持仓上限 USD', maxDailyAddUsd: '每日新增上限 USD',
+  minAvailableUsd: '保留可用保证金 USD', maxCarryBps: '日净付上限 bp',
+} as const;
 export interface RebalanceConfigDraft {
+  forceDeltaUsd: string;
+  maxEwyUsd: string;
+  maxDailyAddUsd: string;
+  minAvailableUsd: string;
+  maxCarryBps: string;
+  indexTarget: boolean;
+  regularOnly: boolean;
   mode: RebalanceConfig['mode'];
   intervalMin: string;
   minDriftPct: string;
@@ -513,7 +532,8 @@ export function rebalanceConfigSignature(cfg: RebalanceConfig): string {
     cfg.mode,
     cfg.intervalMin,
     cfg.minDriftPct,
-    cfg.minDeltaUsd,
+    cfg.minDeltaUsd, cfg.forceDeltaUsd, cfg.windowStartBeforeCloseMin, cfg.windowEndBeforeCloseMin,
+    cfg.maxEwyUsd, cfg.maxDailyAddUsd, cfg.minAvailableUsd, cfg.maxCarryBps, cfg.regularOnly, cfg.indexTarget,
     cfg.slippageBps,
     cfg.tierGuard,
   ]);
@@ -554,6 +574,10 @@ export function checkRebalanceConfirmDrift(
 export function rebalanceDraftFromConfig(cfg: RebalanceConfig): RebalanceConfigDraft {
   return {
     mode: cfg.mode,
+    forceDeltaUsd: String(cfg.forceDeltaUsd),
+    maxEwyUsd: String(cfg.maxEwyUsd ?? ''), maxDailyAddUsd: String(cfg.maxDailyAddUsd ?? ''),
+    minAvailableUsd: String(cfg.minAvailableUsd ?? ''), maxCarryBps: String(cfg.maxCarryBps ?? ''),
+    indexTarget: !!cfg.indexTarget, regularOnly: !!cfg.regularOnly,
     intervalMin: String(cfg.intervalMin),
     minDriftPct: String(cfg.minDriftPct),
     minDeltaUsd: String(cfg.minDeltaUsd),
@@ -563,12 +587,8 @@ export function rebalanceDraftFromConfig(cfg: RebalanceConfig): RebalanceConfigD
 }
 
 export function rebalanceDraftDirty(draft: RebalanceConfigDraft, cfg: RebalanceConfig): boolean {
-  return draft.mode !== cfg.mode
-    || draft.tierGuard !== cfg.tierGuard
-    || draft.intervalMin.trim() !== String(cfg.intervalMin)
-    || draft.minDriftPct.trim() !== String(cfg.minDriftPct)
-    || draft.minDeltaUsd.trim() !== String(cfg.minDeltaUsd)
-    || draft.slippageBps.trim() !== String(cfg.slippageBps);
+  const initial = rebalanceDraftFromConfig(cfg);
+  return (Object.keys(initial) as (keyof RebalanceConfigDraft)[]).some(k => initial[k] !== draft[k]);
 }
 
 function parseRebalanceNumber(
@@ -604,6 +624,15 @@ export function parseRebalanceConfigDraft(
   if ('error' in minDriftPct) return minDriftPct;
   const minDeltaUsd = parseRebalanceNumber(draft.minDeltaUsd, '最小调仓（USD）', REBALANCE_LIMITS.minDeltaUsd);
   if ('error' in minDeltaUsd) return minDeltaUsd;
+  const force = parseRebalanceNumber(draft.forceDeltaUsd, '独立触发金额', REBALANCE_LIMITS.forceDeltaUsd);
+  if ('error' in force) return force;
+  const limits: Partial<RebalanceConfig> = {};
+  for (const k of Object.keys(koreaCaps) as (keyof typeof koreaCaps)[]) {
+    if (!draft[k].trim()) continue;
+    const result = parseRebalanceNumber(draft[k], koreaCaps[k], REBALANCE_LIMITS[k]);
+    if ('error' in result) return result;
+    limits[k] = result.value;
+  }
   const slippageBps = parseRebalanceNumber(draft.slippageBps, 'IOC 滑点（bp）', REBALANCE_LIMITS.slippageBps);
   if ('error' in slippageBps) return slippageBps;
   return {
@@ -615,7 +644,7 @@ export function parseRebalanceConfigDraft(
       intervalMin: intervalMin.value,
       minDriftPct: minDriftPct.value,
       minDeltaUsd: minDeltaUsd.value,
-      forceDeltaUsd: base.forceDeltaUsd,
+      forceDeltaUsd: force.value, ...limits, regularOnly: draft.regularOnly, indexTarget: draft.indexTarget,
       slippageBps: slippageBps.value,
       tierGuard: draft.tierGuard,
     },
@@ -1683,12 +1712,18 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
   }
   const slice = resolveSlice(draft, market, pair, false, account, amountMode, qty);
   const intervalSec = draft.timed ? Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)) : 1;
+  const rules = koreaPair(pair) && draft.conditions ? parseKoreaRules(Object.fromEntries(
+    Object.entries(draft.conditions).filter(([, value]) => value.trim() !== '').map(([key, value]) => {
+      if (!/^\d{1,11}(?:\.\d{1,6})?$/.test(value)) throw new Error('组合条件请填写有效非负数字');
+      return [key, Number(value)];
+    })), action) : undefined;
   const levA = (account ? accountLevFor(account, pair.legA.symbol) : undefined) ?? field(draft.gateLeverage, '主腿杠杆', 1, undefined, true);
   const levB = (account ? accountLevFor(account, pair.legB.symbol) : undefined) ?? field(draft.shortLeverage, '对冲腿杠杆', 1, undefined, true);
   return {
     action,
     short: pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
     pair,
+    ...(rules && Object.keys(rules).length ? { korea: rules } : {}),
     ...confirmMode(draft),
     qty,
     slice,
@@ -1896,10 +1931,11 @@ export function summary(plan: Plan) {
     return [
       `${opening ? '开仓' : '只减平仓'} · ${formatPairLabel(p)}`,
       maker
-        ? `${formatLegShort(makerSpec)} ${maker} 挂单，${formatLegShort(hedgeSpec)} 按实际成交限价 IOC 对冲（45 秒挂单，无批内 WS 追价）`
+        ? `${formatLegShort(makerSpec)} ${maker} 挂单，${formatLegShort(hedgeSpec)} 按实际成交限价 IOC 对冲${koreaPair(p) ? '（WS 成交撤余，核清后对冲，最多追价 8 次）' : '（45 秒挂单，无批内 WS 追价）'}`
         : '双腿限价 FOK',
       `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，${new Decimal(plan.qty).gt(plan.slice)
         ? `每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒` : '单次委托'}`,
+      ...(koreaPair(p) ? ['开仓偏离容限 2%，未对冲时限从挂单起算，超时撤余核单。', ...Object.entries(plan.korea ?? {}).map(([k, v]) => koreaFields[k as keyof typeof koreaFields] + ' ' + v)] : []),
       `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${p.ratioMode === 'qty' ? `，最低价差 ${plan.spreadBps} bp` : ''}，滑点上限 ${plan.slippageBps} bp`,
     ].join('\n');
   }

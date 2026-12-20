@@ -412,7 +412,9 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   const goldoilViewSet = oil ? goldoilViews(oil, executor) : undefined;
 
   const crossEx = config.crossExKoru !== false
-    ? openCrossEx({ dir, assertWriter: executor.assertWriter, checkL205: l205.crossExCheck })
+    ? openCrossEx({ dir, assertWriter: executor.assertWriter, checkL205: l205.crossExCheck,
+      notifyOnce: (key, text) => { notifier.notifyOnce(key, text, 'crossex-fault'); },
+    })
     : undefined;
   refs.crossEx = crossEx;
   if (crossEx) lifecycle.register('crossEx.close', () => crossEx.close(), { phase: 'drain' });

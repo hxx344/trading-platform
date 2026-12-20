@@ -247,3 +247,16 @@
   .cx-quote{padding:var(--space-sm) var(--space-md);gap:var(--space-xs)}
   .cx-desk .panel-body{padding:var(--space-md)}
 }
+
+.cx-korea { padding: 12px 16px; display: grid; gap: 12px; min-width: 0; }
+.cx-korea .panel-heading { padding: 0; flex-wrap: wrap; gap: 6px; }
+.cx-korea .cx-line, .cx-korea .toolbar { flex-wrap: wrap; gap: 8px; }
+.cx-korea .cx-metric { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.cx-korea summary { cursor: pointer; color: inherit; font-size: 13px; }
+.cx-korea-detail { display: grid; gap: 8px; margin-top: 10px; font-size: 13px; overflow-wrap: anywhere; }
+.cx-korea-conditions label { min-width: 0; }
+@media (max-width: 600px) {
+  .cx-korea { padding: 10px; }
+  .cx-korea .cx-rebalance-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cx-korea-conditions .cx-two { grid-template-columns: minmax(0, 1fr); }
+}

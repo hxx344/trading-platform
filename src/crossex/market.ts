@@ -2,7 +2,7 @@
 import { createSpecHistory, needsBookSpec } from './book-spec.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
-import { isHyperliquidTag, isTradingPair, READ_ONLY_MARKET, supportsQuote, type ParsedSymbol, legacyKoruPair, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
+import { koreaPair, isHyperliquidTag, isTradingPair, READ_ONLY_MARKET, supportsQuote, type ParsedSymbol, legacyKoruPair, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
 import { isTradingVenue, type LegacyVenue, type LegSide, type PairConfig, type ShortVenue, type Venue } from './types.ts';
 import { aster, deribit } from './linear-books.ts';
 import { kraken } from './kraken.ts';
@@ -47,6 +47,8 @@ export interface Quote extends Book {
   markTimeSource?: 'request';
   halted?: boolean;
   fundingAt?: number;
+  indexPrice?: string;
+  intervalHours?: number;
   bookSpec?: BookSpec;
   withdrawnAt?: number;
   venue: Venue;
@@ -353,6 +355,16 @@ function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: R
   if (parsed.venue === 'BINANCE') requireData(info.symbol === `${parsed.base}${parsed.quote}`);
   q.markAt = parsed.venue === 'GATE' ? res.at : timestamp(parsed.venue === 'BINANCE' ? info.time : info.ts);
   q.mark = decimal(parsed.venue === 'GATE' ? info.mark_price : parsed.venue === 'BINANCE' ? info.markPrice : info.markPx);
+  if (parsed.venue === 'GATE' || parsed.venue === 'BINANCE') {
+    try { q.indexPrice = decimal(parsed.venue === 'GATE' ? info.index_price : info.indexPrice); } catch { /* 独立缺失 */ }
+    const sec = Number(info.funding_interval);
+    if (parsed.venue === 'GATE' && Number.isSafeInteger(sec) && sec >= 60 && sec <= 86400) q.intervalHours = sec / 3600;
+    if (parsed.venue === 'BINANCE' && Array.isArray(funding?.data)) {
+      const matches = funding.data.filter(r => r?.symbol === info.symbol);
+      const hours = matches.length === 0 && funding.data.length && funding.data.every(r => typeof r?.symbol === 'string' && Number(r.fundingIntervalHours) > 0) ? 8 : matches.length === 1 ? Number(matches[0].fundingIntervalHours) : 0;
+      if (Number.isInteger(hours) && hours >= 1 && hours <= 24) q.intervalHours = hours;
+    }
+  }
   // 结算切换期不可把空字符串或上一期费率显示成下一期的 0；此项不参与保护价。
   if (parsed.venue !== 'OKX' || funding) {
     try {
@@ -432,6 +444,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     ttl: number,
     ruleTtl: number,
     wantFunding: boolean,
+    korea = false,
   ): Promise<Quote> {
     const parsed = parseSymbolInfo(targetSymbol);
     const venue: Venue = parsed?.venue ?? 'GATE';
@@ -495,10 +508,11 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       ]);
     } else if (venue === 'BINANCE') {
       const native = `${base}${quoteCoin}`;
-      [catalog, tiers, cap, book, mark] = await Promise.all([
+      [catalog, tiers, cap, book, mark, funding] = await Promise.all([
         contracts, risks, capacity,
         load(`${BN}/depth?symbol=${native}&limit=100`, ttl),
         load(`${BN}/premiumIndex?symbol=${native}`, ttl),
+        korea && wantFunding && native === 'KORUUSDT' ? load(`${BN}/fundingInfo`, 60_000) : null,
       ]);
     } else if (venue === 'OKX') {
       const xperp = quoteCoin === 'USDC';
@@ -633,7 +647,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const risks = trading ? load(`${GATE}/crossex/rule/risk_limits?symbols=${syms}`, ruleTtl) : Promise.resolve(null);
       const capacity = trading ? load(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
       const [legA, legB] = await Promise.all([
-        quoteSymbol(pair.legA.symbol, pair.legA.side, contracts, risks, capacity, ttl, ruleTtl, true),
+        quoteSymbol(pair.legA.symbol, pair.legA.side, contracts, risks, capacity, ttl, ruleTtl, true, koreaPair(pair)),
         quoteSymbol(pair.legB.symbol, pair.legB.side, contracts, risks, capacity, ttl, ruleTtl, true),
       ]);
       return { gate: legA, short: legB };

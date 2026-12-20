@@ -7,6 +7,8 @@ import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
 import { OrderEvidence, OrderRejected } from './client.ts';
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
+import { currentMarks, koreaSession, koreaView } from './korea.ts';
+import { requiredMarginForGenericLeg } from './pair-pricing.ts';
 import { pickTierForNotional, readAccountAfterGenericSettled } from './generic-exec.ts';
 import { D, isFlat, matchedPairPositions, requireCurrent, requireOwned, requireTradingPair } from './guards.ts';
 import { conflict, flat, type Book, type Ledger } from './ledger.ts';
@@ -19,7 +21,7 @@ import {
   DEFAULT_REBALANCE_CONFIG,
   fxRateForCoin,
   intentSymbol,
-  isLegacyKoruPair,
+  koreaPair, isLegacyKoruPair,
   openOrderSide,
   ownedQtyFor,
   ownedSymbolMap,
@@ -100,6 +102,16 @@ export function parseRebalanceConfig(raw: unknown, current: RebalanceConfig = DE
     }
     return val;
   };
+  const extras: Partial<RebalanceConfig> = {};
+  for (const k of ['maxEwyUsd', 'maxDailyAddUsd', 'minAvailableUsd', 'maxCarryBps'] as const) {
+    if (input[k] === null) continue;
+    if (input[k] !== undefined || current[k] !== undefined) extras[k] = num(k);
+  }
+  for (const k of ['regularOnly', 'indexTarget'] as const) {
+    const value = input[k] === undefined ? current[k] : input[k];
+    if (value !== undefined && typeof value !== 'boolean') throw conflict('调仓布尔参数无效');
+    if (value !== undefined) extras[k] = value;
+  }
   const enabled = input.enabled === undefined ? current.enabled : input.enabled;
   if (typeof enabled !== 'boolean') throw new ContractError(400, 'invalid_rebalance_config', '自动调仓开关须为布尔值');
   const mode = input.mode === undefined ? current.mode : input.mode;
@@ -114,6 +126,7 @@ export function parseRebalanceConfig(raw: unknown, current: RebalanceConfig = DE
     throw new ContractError(400, 'invalid_rebalance_config', '收盘前开启分钟须大于结束分钟');
   }
   return {
+    ...extras,
     enabled,
     mode,
     windowStartBeforeCloseMin,
@@ -159,6 +172,8 @@ export function computeSafeTierCapUsd(
 }
 
 export interface ComputeRebalanceInput {
+  repair?: RebalanceMetrics['repair'];
+  daily?: RebalanceState['daily'];
   pair: PairConfig;
   owned: Readonly<Ledger['owned']>;
   ownedBySymbol?: Readonly<Record<string, string>>;
@@ -212,7 +227,13 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
 
   const absA = new D(legAQty).abs();
   const absB = new D(legBQty).abs();
-  if (absA.isZero() || absB.isZero()) {
+  const korea = koreaPair(pair);
+  const repair = korea && input.repair;
+  if (repair && (new D(legAQty).gt(0) || new D(legBQty).lt(0) ||
+      Object.entries(map).some(([sym, qty]) => ![pair.legA.symbol, pair.legB.symbol].includes(sym) && !new D(qty).isZero()))) {
+    return { ...base, blockedReason: '组合方向或归属不符' };
+  }
+  if ((!repair && (absA.isZero() || absB.isZero())) || (absA.isZero() && absB.isZero())) {
     return {
       ...base,
       blockedReason: absA.isZero() && absB.isZero()
@@ -220,7 +241,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
         : (isLegacyKoruPair(pair) ? '单腿持仓残缺，请先使用一键平衡处理残腿' : '单腿持仓残缺，请核对持仓并手动平仓或补齐'),
     };
   }
-  if (!matchedPairPositions(map, pair, { allowRatioDrift: true })) {
+  if (!repair && !matchedPairPositions(map, pair, { allowRatioDrift: true })) {
     return { ...base, blockedReason: '当前持仓与所选组合不匹配，请先切换回对应组合' };
   }
   if (!market?.gate.mark || !market?.short.mark || stale(market.gate.markAt, now, 12_000) || stale(market.short.markAt, now, 12_000)) {
@@ -237,7 +258,11 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   const markA = new D(market.gate.mark), markB = new D(market.short.mark);
   const legANotional = absA.times(markA).times(fxA);
   const legBNotional = absB.times(markB).times(fxB);
-  const targetBNotional = pair.ratioMode === 'qty'
+  if (korea && !currentMarks(market, now)) return { ...base, blockedReason: '调仓两腿标记价不同步' };
+  const view = korea ? koreaView(market, now, account, legAQty, legBQty) : null;
+  const byIndex = korea && config.indexTarget && !repair;
+  if (byIndex && (!view?.ia || !view.ib)) return { ...base, blockedReason: '指数价缺失，暂停指数调仓' };
+  const targetBNotional = byIndex ? absA.mul(view!.ia!).mul(pair.ratio).div(view!.ib!).mul(markB) : pair.ratioMode === 'qty'
     ? absA.times(pair.ratio).times(markB).times(fxB)
     : legANotional.times(pair.ratio);
   const deltaB = targetBNotional.minus(legBNotional);
@@ -252,7 +277,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
 
   const absDelta = deltaB.abs();
   const absDrift = driftPct.abs();
-  const triggered = (absDelta.gte(config.minDeltaUsd) && absDrift.gte(config.minDriftPct)) || absDelta.gte(config.forceDeltaUsd);
+  const triggered = repair ? !absDelta.isZero() : (absDelta.gte(config.minDeltaUsd) && absDrift.gte(config.minDriftPct)) || absDelta.gte(config.forceDeltaUsd);
 
   const filled: RebalanceMetrics = {
     ...base,
@@ -269,7 +294,11 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   };
 
   if (!triggered) return filled;
+  if (korea && config.regularOnly && repair !== 'reduce' && koreaSession(now) !== '常规交易') {
+    return { ...filled, ready: false, blockedReason: '仅常规交易时段允许调仓' };
+  }
 
+  if (repair) return repairMetrics(input, filled, repair, deltaB, absA, absB);
   const slip = new D(config.slippageBps).div(10_000);
   // 减仓方向（legB 超配）：永远 reduceOnly 放行，保留至少 1 个 step 防误清零反手
   if (deltaB.lt(0)) {
@@ -309,8 +338,21 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
     return { ...filled, ready: false, blockedReason: '缺少账户、对冲腿实时杠杆或风险档位，禁止加仓调仓' };
   }
   let maxSafeAddUsd = absDelta;
+  if (korea && config.maxCarryBps != null && !view?.carry?.lte(config.maxCarryBps)) {
+    return { ...filled, ready: false, blockedReason: '日净资金费缺失或超上限，暂停加仓' };
+  }
   let cappedByRisk = false;
   let cappedReason: string | null = null;
+  if (korea) {
+    const spent = input.daily?.date === closeInfo.nyDate ? input.daily.added : '0';
+    const headroom = D.min(absDelta, config.maxEwyUsd == null ? absDelta : new D(config.maxEwyUsd).minus(legBNotional),
+      config.maxDailyAddUsd == null ? absDelta : new D(config.maxDailyAddUsd).minus(spent));
+    if (headroom.lt(maxSafeAddUsd)) {
+      cappedByRisk = true;
+      cappedReason = '已按 EWY 总额或当日调仓新增上限封顶';
+      maxSafeAddUsd = D.max(0, headroom);
+    }
+  }
   if (maxSafeAddUsd.gt(tierHeadroom)) {
     maxSafeAddUsd = tierHeadroom;
     cappedByRisk = true;
@@ -324,7 +366,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
     cappedByRisk = true;
     cappedReason = '受对冲腿当前可开额度限制，已自动封顶';
   }
-  const marginCapUsd = D.max(0, new D(account.available).times('0.9').times(levB));
+  const marginCapUsd = D.max(0, new D(account.available).minus(korea ? config.minAvailableUsd ?? 0 : 0).times('0.9').times(levB));
   if (marginCapUsd.lt(maxSafeAddUsd)) {
     maxSafeAddUsd = marginCapUsd;
     cappedByRisk = true;
@@ -346,7 +388,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
     }
     const desiredLegANotional = pair.ratioMode === 'qty'
       ? absB.div(pair.ratio).times(markA).times(fxA)
-      : legBNotional.div(pair.ratio);
+      : byIndex ? absB.mul(view!.ib!).div(pair.ratio).div(view!.ia!).mul(markA) : legBNotional.div(pair.ratio);
     const excessAUsd = D.max(0, legANotional.minus(desiredLegANotional));
     const side = closeOrderSide(pair.legA.side);
     const orderQty = D.min(down(excessAUsd.div(markA.times(fxA)), ruleA.step), D.max(0, absA.minus(ruleA.step)), new D(ruleA.maxLimit));
@@ -391,7 +433,9 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   const px = side === 'BUY'
     ? down(new D(market.short.ask).times(new D(1).plus(slip)), ruleB.tick)
     : up(new D(market.short.bid).times(new D(1).minus(slip)), ruleB.tick);
-  const rawQty = maxSafeAddUsd.div(markB.times(fxB));
+  const unit = korea ? D.max(markB, px) : markB;
+  const rawQty = D.min(absDelta.div(markB.times(fxB)), maxSafeAddUsd.eq(absDelta) && !cappedByRisk
+    ? absDelta.div(markB.times(fxB)) : maxSafeAddUsd.div(unit.times(fxB)));
   const minPxB = side === 'BUY' ? D.min(px, new D(market.short.ask)) : px;
   const minB = ruleB.minNotional !== null ? D.max(ruleB.min, new D(ruleB.minNotional).div(minPxB)) : new D(ruleB.min);
   const orderQty = D.min(down(rawQty, ruleB.step), new D(ruleB.maxLimit));
@@ -406,6 +450,10 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
       cappedByRisk,
       cappedReason: cappedReason ?? `封顶后可加量 ${orderQty.toFixed()} 低于最小下单量 ${minB.toFixed()}`,
     };
+  }
+  if (korea) {
+    const issue = addRisk(input, market.short, orderQty, px, absB, 'BUY', true);
+    if (issue) return { ...filled, ready: false, blockedReason: issue };
   }
   const depth = checkBookDepthWithinLimit(market.short, orderQty, side, px);
   if (!depth.ok) {
@@ -424,6 +472,60 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
     cappedByRisk,
     cappedReason,
   };
+}
+
+function addRisk(input: ComputeRebalanceInput, q: Quote, qty: Decimal, limit: Decimal, held: Decimal,
+  side: 'BUY' | 'SELL', ewy: boolean) {
+  const { account, config, now, market, daily } = input;
+  if (!account || !q.symbol || !q.rule || !q.mark || !market || account.openBlocked || q.capacityError
+    || stale(q.capacityAt, now, 6000)) return '账户或开仓容量异常，不能补仓';
+  const lev = accountLevFor(account, q.symbol);
+  const tiers = accountRisksFor(account, q.symbol) ?? q.rule.tiers;
+  const cap = computeSafeTierCapUsd(tiers, lev, accountMaxLevFor(account, q.symbol));
+  const worst = D.max(q.mark, limit, q.bid ?? 0).times(qty);
+  const total = held.times(q.mark).plus(worst);
+  if (!lev || !cap || total.gt(cap) || (q.capacity != null && worst.gt(q.capacity))) return '最坏成交额超过档位或开仓容量';
+  const needed = requiredMarginForGenericLeg({ side, markUsd: new D(q.mark), limitUsd: limit, shares: qty,
+    held, leverage: new D(lev), tiers, feeBps: '10' });
+  if (!needed || new D(account.available).minus(needed).lt(config.minAvailableUsd ?? 0)) return '预计可用保证金低于安全底线';
+  if (config.maxCarryBps != null && !koreaView(market, now, account, '0', '0')?.carry?.lte(config.maxCarryBps)) return '资金费缺失或超限';
+  if (ewy) {
+    const spent = daily?.date === nyseMarketCloseInfo(now).nyDate ? daily.added : '0';
+    if ((config.maxEwyUsd != null && total.gt(config.maxEwyUsd)) ||
+        (config.maxDailyAddUsd != null && worst.plus(spent).gt(config.maxDailyAddUsd))) return 'EWY 仓位或当日新增上限不足';
+  }
+  return null;
+}
+
+// 仅原组合的手动预览可修复单腿。显式选择新增风险或只减，不相互回落。
+function repairMetrics(input: ComputeRebalanceInput, base: RebalanceMetrics, repair: 'reduce' | 'hedge',
+  gap: Decimal, a: Decimal, b: Decimal): RebalanceMetrics {
+  const { market, config, pair, now } = input;
+  const reduceOnly = repair === 'reduce';
+  const useA = reduceOnly ? gap.gt(0) : gap.lt(0);
+  const target = useA ? pair.legA : pair.legB;
+  const q = useA ? market!.gate : market!.short;
+  const rule = q.rule;
+  const fail = (blockedReason: string) => ({ ...base, ready: false, blockedReason });
+  if (!rule || !q.bid || !q.ask || !q.mark || q.error || stale(q.at, now, 6000) || stale(q.ruleAt, now, 30000)) return fail('修复盘口或规则不可用');
+  const side = reduceOnly ? closeOrderSide(target.side) : openOrderSide(target.side);
+  const slip = new D(config.slippageBps).div(10000);
+  const px = side === 'BUY' ? down(new D(q.ask).mul(slip.plus(1)), rule.tick) : up(new D(q.bid).mul(new D(1).minus(slip)), rule.tick);
+  const held = useA ? a : b;
+  const other = useA ? b : a;
+  const max = reduceOnly ? (other.isZero() ? held : D.max(0, held.minus(rule.min))) : new D(rule.maxLimit);
+  const qty = down(D.min(gap.abs().div(useA ? 3 : 1).div(q.mark), max, rule.maxLimit), rule.step);
+  if (!qty.gt(0) || qty.lt(rule.min) || (!reduceOnly && rule.minNotional != null && qty.mul(D.min(px, q.ask)).lt(rule.minNotional))) {
+    return fail('缺口低于起订量，无法按此方式修复');
+  }
+  if (!reduceOnly) {
+    const issue = addRisk(input, q, qty, px, held, side, !useA);
+    if (issue) return fail(issue);
+  }
+  if (!checkBookDepthWithinLimit(q, qty, side, px).ok) return fail('保护价内深度不足');
+  return { ...base, repair, targetLeg: useA ? 'legA' : 'legB', targetSymbol: target.symbol,
+    orderSide: side, orderQty: qty.toFixed(), action: reduceOnly ? (useA ? 'trim_anchor' : 'reduce') : 'add',
+    reduceOnly, estimatedNotionalUsd: qty.mul(q.mark).toFixed(2), limitPrice: px.toFixed() };
 }
 
 export function assertRebalancePreviewReady(metrics: RebalanceMetrics, hasPendingLeverage: boolean) {
@@ -453,6 +555,8 @@ export function buildRebalanceView(state: RebalanceState | undefined, metrics: R
   const p = s.pending;
   return {
     config: s.config,
+    authorizedPair: s.authorization,
+    dailyAdded: s.daily?.date === metrics?.nyDate ? s.daily?.added : '0',
     lastAutoNyDate: s.lastAutoNyDate,
     lastAutoAt: s.lastAutoAt,
     lastResult: s.lastResult,
@@ -708,9 +812,15 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     draft.inBatch = false;
   }
   const full = filled.gte(pending.intent.qty);
+  const korea = koreaPair(pending.pair);
+  if (korea && pending.nyDate && pending.intent.symbol === pending.pair.legB.symbol && !pending.intent.reduceOnly && filled.gt(0)) {
+    const daily = reb.daily?.date === pending.nyDate ? reb.daily : { date: pending.nyDate, added: '0', attempts: 0 };
+    daily.added = new D(daily.added).plus(filled.mul(pending.intent.price)).toFixed();
+    reb.daily = daily;
+  }
   let msg = filled.isZero()
     ? `调仓委托 ${order.id} 未成交（${order.status}）`
-    : `调仓完成：${sym} ${order.side === 'BUY' ? '买入' : '卖出'} ${order.filled} 股`;
+    : `${full ? '委托已成交' : '调仓部分成交'}：${sym} ${order.side === 'BUY' ? '买入' : '卖出'} ${order.filled} 股`;
   if (filled.isZero()) {
     reb.consecutiveZeroFills += 1;
     const backoffMs = Math.min(30 * 60_000, REBALANCE_COOLDOWN_MS * (2 ** Math.min(5, reb.consecutiveZeroFills - 1)));
@@ -726,7 +836,7 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
   }
   reb.lastResult = {
     at: now,
-    status: filled.isZero() ? 'skipped' : full ? 'aligned' : 'partial',
+    status: filled.isZero() ? 'skipped' : full && !korea ? 'aligned' : 'partial',
     message: msg,
     orderId: order.id,
     symbol: sym,
@@ -736,7 +846,8 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
   };
   if (auto && filled.gt(0)) {
     reb.lastAutoAt = now;
-    if (reb.config.mode === 'close' && pending.nyDate) reb.lastAutoNyDate = pending.nyDate;
+    if (reb.config.mode === 'close' && pending.nyDate && !korea) reb.lastAutoNyDate = pending.nyDate;
+    if (korea) reb.cooldownUntil = now + REBALANCE_COOLDOWN_MS;
   }
   draft.rebalance = reb;
 }
@@ -790,6 +901,21 @@ export async function resolvePendingRebalance(runtime: Runtime): Promise<string>
       book.update(s => finalizePendingDraft(s, latest, order, now(), Boolean(latest.auto)));
       const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
       requireOwned(book.state, acc, now());
+      if (koreaPair(latest.pair) && new D(order.filled).gt(0)) {
+        const m = await runtime.market.readPair?.(latest.pair, true);
+        const state = book.state;
+        const checked = m && computeRebalanceMetrics({ ...state, pair: latest.pair, account: acc, market: m,
+          config: state.rebalance!.config, daily: state.rebalance!.daily, now: now() });
+        const aligned = checked?.ready && !checked.needsRebalance && !checked.blockedReason && !checked.cappedReason;
+        book.update(s => {
+          const reb = s.rebalance!;
+          const result = reb.lastResult!;
+          result.status = aligned ? 'aligned' : 'partial';
+          result.message = (aligned ? '已进入调仓死区' : '未对齐') + ' · 成交 ' + order.filled + '/' + order.qty
+            + ' 股 · 剩余偏差 ' + (checked?.deltaBUsd ?? '待核') + ' USD';
+          if (aligned && latest.auto && latest.nyDate && reb.config.mode === 'close') reb.lastAutoNyDate = latest.nyDate;
+        });
+      }
       return `已核清调仓委托 ${order.id}（成交 ${order.filled}）`;
     }
     // P2-29: 非终态回查仅推进 orderId/filled/orderUpdateAt/evidenceSeen，不累加 pending.reads 防重启误标 conflict
@@ -862,9 +988,10 @@ export async function executeRebalance(
       ownedBySymbol: book.state.ownedBySymbol,
       account,
       market: freshMarket,
-      config: currentReb.config,
+      config: currentReb.config, daily: currentReb.daily, repair: preview?.repair,
       now: now(),
     });
+    if (auto && koreaPair(pair) && currentReb.config.mode === 'close' && !metrics.inCloseWindow) break;
     if (!metrics.ready || !metrics.needsRebalance || !metrics.orderQty || !metrics.targetSymbol || !metrics.orderSide || !metrics.limitPrice || !metrics.targetLeg || metrics.action === 'none') {
       if (sliceIdx === 0) {
         const msg = metrics.blockedReason ?? metrics.cappedReason ?? '偏离度在死区内，无需调仓';
@@ -931,7 +1058,7 @@ export async function executeRebalance(
       const targetMark = metrics.targetLeg === 'legA' ? freshMarket.gate.mark : freshMarket.short.mark;
       const targetFx = fxRateForCoin(quoteCoinOf(metrics.targetSymbol), account.assetPrices);
       const estUsd = targetMark && targetFx
-        ? Number(new D(orderQtyStr).times(targetMark).times(targetFx).toFixed(2))
+        ? Number(new D(orderQtyStr).times(koreaPair(pair) ? D.max(targetMark, limitPriceStr, freshMarket.gate.bid && metrics.targetLeg === 'legA' ? freshMarket.gate.bid : 0) : targetMark).times(targetFx).toFixed(2, D.ROUND_CEIL))
         : (metrics.estimatedNotionalUsd ? Number(metrics.estimatedNotionalUsd) : null);
       releaseQuota = opts.checkL205(estUsd !== null && Number.isFinite(estUsd) && estUsd > 0 ? estUsd : null, true, pair);
     }
@@ -977,6 +1104,16 @@ export async function executeRebalance(
       const placeApi = client(() => {
         opts.assertCanSend?.();
         requireCurrentMarks();
+        const target = metrics.targetLeg === 'legA' ? freshMarket.gate : freshMarket.short;
+        if (koreaPair(pair)) {
+          requireOwned(book.state, account, now());
+          const session = nyseMarketCloseInfo(now());
+          if (!currentMarks(freshMarket, now()) || stale(target.at, now(), 6000) || stale(target.ruleAt, now(), 30000)
+            || (!metrics.reduceOnly && stale(target.capacityAt, now(), 6000))
+            || session.nyDate !== metrics.nyDate || (auto && currentReb.config.mode === 'close' &&
+            (!session.closeUtcMs || now() > session.closeUtcMs - currentReb.config.windowEndBeforeCloseMin * 60000))
+            || (currentReb.config.regularOnly && preview?.repair !== 'reduce' && koreaSession(now()) !== '常规交易')) throw conflict('调仓数据过期或已离开交易窗口');
+        }
         if (market.isBookCurrent?.(metrics.targetLeg === 'legA' ? freshMarket.gate : freshMarket.short) === false) {
           throw conflict('最新盘口已超出调仓预览保护价，请重新预览');
         }
@@ -989,6 +1126,12 @@ export async function executeRebalance(
       });
       book.update(s => {
         const reb = s.rebalance ?? emptyRebalanceState();
+        if (auto && koreaPair(pair)) {
+          const daily = reb.daily?.date === metrics.nyDate ? reb.daily : { date: metrics.nyDate, added: '0', attempts: 0 };
+          if (daily.attempts >= 48) throw conflict('今日调仓尝试已达上限');
+          daily.attempts++;
+          reb.daily = daily;
+        }
         reb.pending = pending;
         s.rebalance = reb;
         s.inBatch = true;
@@ -1058,7 +1201,7 @@ export async function executeRebalance(
     }
 
     const afterResult = book.state.rebalance?.lastResult;
-    if (!afterResult || afterResult.status === 'skipped' || afterResult.status === 'partial') break;
+    if (koreaPair(pair) || !afterResult || afterResult.status === 'skipped' || afterResult.status === 'partial') break;
     if (runtime.stopping()) break;
   }
   return lastMessage;

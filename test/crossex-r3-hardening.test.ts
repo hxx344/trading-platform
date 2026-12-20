@@ -1,3 +1,6 @@
+import { executionPrices } from '../src/crossex/maker-market.ts';
+import { koreaCondition, koreaView } from '../src/crossex/korea.ts';
+import { isDueAutoRebalance, parseRebalanceConfig } from '../src/crossex/rebalance.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1564,8 +1567,10 @@ test('P1-16/P1-18: pair-pricing USD 价差/Maker 夹紧/费用/L227 双腿最小
   const prevOpen = await svc.preview(basePlan({ qty: '10', slice: '10' }), 'tester');
   await svc.command('start', { confirm: true, requestId: 'p18-open', previewId: prevOpen.previewId, mode: 'fok' }, 'tester');
   await svc.tick();
+  const closeState = await svc.state('BINANCE', 'tester', { pair: EWY_PAIR });
   await svc.command('rebalance-config', {
-    confirm: true, requestId: 'p18-cfg',
+    confirm: true, requestId: 'p18-cfg', activePair: EWY_PAIR,
+    bindingVersion: closeState.bindingVersion, revision: closeState.revision,
     config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true, mode: 'close', windowStartBeforeCloseMin: 45, windowEndBeforeCloseMin: 5 },
   }, 'tester');
 
@@ -1584,8 +1589,10 @@ test('P1-16/P1-18: pair-pricing USD 价差/Maker 夹紧/费用/L227 双腿最小
   // 连续 5 次零成交自动暂停（切 interval 模式测试）
   rebZeroFill = true;
   markB = '120'; // 再次制造超配
+  const intervalState = await svc.state('BINANCE', 'tester', { pair: EWY_PAIR });
   await svc.command('rebalance-config', {
-    confirm: true, requestId: 'p18-cfg-int',
+    confirm: true, requestId: 'p18-cfg-int', activePair: EWY_PAIR,
+    bindingVersion: intervalState.bindingVersion, revision: intervalState.revision,
     config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true, mode: 'interval', intervalMin: 5 },
   }, 'tester');
   for (let i = 0; i < MAX_CONSECUTIVE_ZERO_FILLS; i++) {
@@ -1827,6 +1834,14 @@ test('P2-21~P2-30: 首批读盘异常不误熔断、对冲拒单不误清 inBatc
     await svc.command('rebalance-config', {
       confirm: true, requestId: 'p25-pair', config: DEFAULT_REBALANCE_CONFIG, activePair: EWY_PAIR,
     }, 'tester');
+    const latest = await svc.state('BINANCE', 'tester', { pair: EWY_PAIR });
+    const authorize = { requestId: 'ewy-rule-1', confirm: true, revision: latest.revision,
+      bindingVersion: latest.bindingVersion, activePair: EWY_PAIR, config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true } };
+    await assert.rejects(svc.command('rebalance-config', { ...authorize, requestId: 'ewy-old-1', bindingVersion: 'old' }, 'tester'), /调仓账户/);
+    const saved = await svc.command('rebalance-config', authorize, 'tester');
+    assert.deepEqual(await svc.command('rebalance-config', authorize, 'tester'), saved);
+    await assert.rejects(svc.command('rebalance-config', { ...authorize, config: { ...authorize.config, forceDeltaUsd: 550 } }, 'tester'), /请求编号/);
+    await svc.command('rebalance-config', { ...authorize, requestId: 'ewy-off-1', config: DEFAULT_REBALANCE_CONFIG }, 'tester');
     const histPage = await svc.history({ view: 'trades', venue: 'BYBIT', page: 1, pageSize: 50 }, 'tester');
     assert.equal(histPage.venue, 'BYBIT');
     assert.ok(seenHistorySyms.includes('trades:GATE:GATE_FUTURE_EWY_USDT'));
@@ -2479,4 +2494,204 @@ test('R3 #88 P2-1 & P2-2: service.history 多合约截断按合约保留尾窗 +
   const ewyRow = hist.unmatched.find(u => u.text === 'cx-e-tail');
   assert.equal(koruRow?.reason, 'truncated-boundary', 'KORU 较晚截断尾成交须保留 truncated-boundary 标记');
   assert.equal(ewyRow?.reason, 'truncated-boundary', 'EWY 截断尾成交须保留 truncated-boundary 标记');
+});
+
+test('KORU/EWY 挂单部分成交立即撤余，反向挂单守每批上限，核账不能消除封顶和残腿', async t => {
+  for (const mode of ['partial', 'cap', 'close', 'condition', 'ws'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-ewy-'));
+    const book = openLedger(dir, () => {});
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    const start = Date.parse('2026-12-24T17:50:00Z');
+    let now = start, canceled = false;
+    const pair = EWY_PAIR, A = pair.legA.symbol, B = pair.legB.symbol;
+    const pos = { [A]: mode === 'close' ? '-100' : '0', [B]: mode === 'close' ? '15' : '0' };
+    const plan = basePlan({ mode: 'maker', makerLeg: mode === 'cap' || mode === 'close' ? 'B' : 'A',
+      ...(mode === 'cap' ? { qty: '30' } : {}),
+      ...(mode === 'close' ? { qty: '25', slice: '25', action: 'close' } : {}),
+      ...(mode === 'condition' ? { korea: { maxDiscountBps: 5 } } : {}) });
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: 'fp' };
+      s.activePair = pair;
+      s.owned = { GATE: '0', BINANCE: pos[A], OKX: '0' };
+      s.ownedBySymbol = { ...pos };
+      s.job = { id: 'ewy-batch', plan, status: 'running', done: '0', batches: 0, pending: null, lastOrders: [],
+        message: '', createdAt: now, updatedAt: now, nextAt: now, validUntil: now + 86400000 };
+    });
+    const sent: Intent[] = [];
+    const orders = new Map<string, Order>();
+    const readPair = async () => ({
+      gate: quoteOf('BINANCE', A, mode === 'close' ? '6' : mode === 'cap' && sent.length ? '95' : '100', now),
+      short: quoteOf('GATE', B, mode === 'close' ? '120' : '50', now),
+    });
+    const rt: Runtime = {
+      book, reads: privateReads(book), now: () => now, stopping: () => false,
+      market: { readPair, read: readPair }, pause: async ms => { now += ms; },
+      cancelMaker: async intent => {
+        assert.ok(now - start < 1000);
+        canceled = true;
+        const original = orders.get(intent.text)!;
+        orders.set(intent.text, { ...original, terminal: true, status: 'CANCELLED', filled: '5', average: intent.price });
+        pos[A] = '-5';
+      },
+      client: guard => ({
+        account: async () => accountOf(now, { positions: { GATE: '0', BINANCE: pos[A], OKX: '0' }, positionsBySymbol: { ...pos } }),
+        history: async () => ({ orders: [], trades: [] }),
+        async place(intent) {
+          assert.equal(book.state.job?.pending?.text, intent.text);
+          guard?.();
+          sent.push(intent);
+          const first = sent.length === 1;
+          const partial = mode === 'partial' || mode === 'ws';
+          const filled = partial ? first ? mode === 'ws' ? '0' : '4' : '0' : intent.qty;
+          const order: Order = { ...intent, id: '901' + sent.length, at: now, filled, average: filled === '0' ? null : intent.price,
+            terminal: !first || !partial, status: partial ? first ? 'OPEN' : 'CANCELLED' : 'FILLED' };
+          orders.set(intent.text, order);
+          pos[intent.symbol!] = new D(pos[intent.symbol!]).plus(new D(filled).mul(intent.side === 'BUY' ? 1 : -1)).toFixed();
+          if (mode === 'ws' && first) {
+            const push = { text: intent.text, order_id: order.id, transaction_id: '445', symbol: A, exchange_type: 'BINANCE',
+              create_time: String(now), side: 'SELL', qty: '4', price: intent.price };
+            rt.link!.notify!('usertrades', push, now);
+            rt.link!.notify!('usertrades', push, now);
+          }
+          return order.id;
+        },
+        async lookup(intent) { return orders.get(intent.text) ?? null; },
+        async proveMissing() {}, async setLeverage() {},
+      }),
+    };
+    if (mode === 'ws') {
+      rt.link = { job: 'ewy-batch', binding: book.state.bindingVersion, version: 0, close() {},
+        ws: { alive: true, uid: '1001', request: () => undefined, close() {} },
+        prices: { ...executionPrices(() => { throw new Error('offline'); }), read: readPair } };
+    }
+    await executePairBatch(rt);
+    if (mode === 'condition') {
+      assert.equal(sent.length, 0);
+      assert.equal(book.state.job?.status, 'running');
+      assert.match(book.state.job!.message, /贴水/);
+      continue;
+    }
+    assert.equal(sent.length, 2, book.state.job?.message);
+    if (mode === 'close') {
+      assert.deepEqual(sent.map(i => i.qty), ['3.7', '25']);
+      assert.ok(sent.every(i => i.reduceOnly));
+      assert.equal(book.state.job?.status, 'completed');
+    } else {
+      if (mode === 'cap') assert.equal(sent[1].qty, '10');
+      else { assert.ok(canceled); assert.equal(sent[1].qty, '30'); }
+      assert.equal(book.state.job?.status, 'review');
+      await reconcileGenericPending(rt);
+      assert.equal(book.state.job?.status, 'review');
+      assert.equal(sent.length, 2);
+    }
+  }
+});
+
+test('KORU/EWY 只减和补齐的方向、指数、资金费周期、限额与有效期', () => {
+  const pair = EWY_PAIR, A = pair.legA.symbol, B = pair.legB.symbol;
+  const now = Date.parse('2026-12-24T17:50:00Z');
+  const market = { gate: quoteOf('BINANCE', A, '100', now), short: quoteOf('GATE', B, '50', now) };
+  const account = accountOf(now);
+  const metric = (a: string, b: string, repair?: 'reduce' | 'hedge', config = parseRebalanceConfig({})) =>
+    computeRebalanceMetrics({ pair, market, now, config, account, owned: { BINANCE: a, GATE: '0', OKX: '0' },
+      ownedBySymbol: { [A]: a, [B]: b }, repair });
+  for (const [a, b, symbol, side, qty, addQty] of [['-10','0', A,'BUY','10','60'], ['0','60',B,'SELL','60','10']]) {
+    const r = metric(a,b,'reduce'), h = metric(a,b,'hedge');
+    assert.equal(r.reduceOnly,true);
+    assert.equal(r.targetSymbol,symbol);
+    assert.equal(r.orderSide,side);
+    assert.equal(r.orderQty,qty);
+    assert.equal(h.reduceOnly,false);
+    assert.equal(h.targetSymbol,symbol === A ? B : A);
+    assert.equal(h.orderQty,addQty);
+    assert.equal(metric(a,b).ready,false);
+  }
+  assert.equal(metric('-100','590').needsRebalance,true);
+  assert.equal(metric('-100','590',undefined,parseRebalanceConfig({ forceDeltaUsd: 550 })).needsRebalance,false);
+  assert.equal(metric('-30','120',undefined,parseRebalanceConfig({ minAvailableUsd: 40000 })).orderQty,null);
+  assert.equal(metric('-30','120',undefined,parseRebalanceConfig({ maxDailyAddUsd: 1000 })).orderQty,'19.9');
+  assert.equal(metric('-30','120',undefined,parseRebalanceConfig({ maxEwyUsd: 6000 })).orderQty,null);
+  assert.equal(metric('-30','120',undefined,parseRebalanceConfig({ indexTarget: true })).ready,false);
+  assert.equal(metric('-30','120',undefined,parseRebalanceConfig({ maxCarryBps: 5 })).ready,false);
+  market.gate.indexPrice = '105'; market.short.indexPrice = '50';
+  market.gate.intervalHours = 8; market.short.intervalHours = 4;
+  const index = metric('-30','120',undefined,parseRebalanceConfig({ indexTarget:true }));
+  assert.equal(index.orderQty,'69');
+  const v = koreaView(market, now, account, '-30','120')!;
+  assert.equal(v.carry?.toFixed(), '15');
+  assert.equal(v.indexGap?.toFixed(), '3450');
+  assert.equal(v.net, null);
+  const close = basePlan({ action: 'close', korea: { takeProfitUsd: 15 } });
+  const positions = { [A]: '-30', [B]: '120' };
+  const price = computePairPricing(market, close, account, positions, now);
+  assert.ok(koreaCondition(market, close, price, account, positions, now));
+  account.positionDetailsBySymbol = {
+    [A]: { qty: '-30', unrealizedPnl: '20', fundingFee: '2', tradingFee: '1' },
+    [B]: { qty: '120', unrealizedPnl: '-2', fundingFee: '-3', tradingFee: '1' },
+  };
+  assert.equal(koreaView(market, now, account, '-30','120')!.net?.toFixed(), '15');
+  assert.equal(koreaCondition(market, close, price, account, positions, now), undefined);
+  assert.ok(koreaCondition(market, close, price, account, positions, now + 6000));
+  const open = basePlan({ korea: { dividendBps: 600, minEdgeBps: 1 } });
+  const entry = computePairPricing(market, open, account, {}, now);
+  assert.equal(koreaCondition(market, open, entry, account, {}, now), undefined);
+  assert.ok(koreaCondition(market, { ...open, korea: { dividendBps: 480, minEdgeBps: 1 } }, entry, account, {}, now));
+  assert.throws(() => parsePlan(basePlan({ korea: { takeProfitUsd: 12 } })));
+  assert.throws(() => parsePlan(basePlan({ korea: { maxNakedSec: 0 } })));
+  assert.throws(() => parsePlan(basePlan({ korea: { minEdgeBps: 1 } })));
+  assert.ok(computePairPricing(market, basePlan({ korea: { maxNakedUsd: 200 } }), account, {}, now).errors.some(e => /未对冲/.test(e)));
+  market.gate.markAt -= 2500;
+  assert.equal(koreaView(market, now, account, '-30','120'), null);
+});
+
+test('KORU/EWY 半日市调仓 10/60 后冷却，按核实缺口续调，复核后才占当天完成标记', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-ewy-repeat-'));
+  const book = openLedger(dir, () => {});
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+  let now = Date.parse('2026-12-24T17:50:00Z');
+  const pair = EWY_PAIR, A = pair.legA.symbol, B = pair.legB.symbol;
+  const live = { [A]: '-30', [B]: '120' };
+  const amounts: string[] = [];
+  book.update(s => {
+    s.binding = { uid: '1001', fingerprint: 'fp' };
+    s.activePair = pair;
+    s.owned = { GATE: '0', BINANCE: '-30', OKX: '0' };
+    s.ownedBySymbol = { ...live };
+    s.rebalance = { ...emptyRebalanceState(), config: parseRebalanceConfig({ enabled: true }) };
+  });
+  const account = () => accountOf(now, { positions: { GATE: '0', BINANCE: '-30', OKX: '0' }, positionsBySymbol: { ...live } });
+  const mkt = () => ({ gate: quoteOf('BINANCE', A, '100', now), short: quoteOf('GATE', B, '50', now) });
+  const due = () => isDueAutoRebalance(book.state.rebalance!, computeRebalanceMetrics({ ...book.state,
+    config: book.state.rebalance!.config, market: mkt(), pair, now, account: account() }), now);
+  let last: Order | null = null;
+  const rt: Runtime = {
+    book, now: () => now, reads: privateReads(book), stopping: () => false, pause: async () => {}, cancelMaker: async () => {},
+    market: { readPair: async () => mkt(), read: async () => mkt() },
+    client: guard => ({
+      account: async () => account(), history: async () => ({ orders: [], trades: [] }),
+      async place(intent) {
+        guard?.();
+        assert.equal(book.state.rebalance?.pending?.intent.text, intent.text);
+        const filled = amounts.length === 0 ? '10' : intent.qty;
+        amounts.push(intent.qty);
+        live[B] = new D(live[B]).plus(filled).toFixed();
+        last = { ...intent, id: '903' + amounts.length, at: now, terminal: true, filled, average: '50',
+          status: filled === intent.qty ? 'FILLED' : 'CANCELLED' };
+        return last.id;
+      },
+      async lookup() { return last; }, async proveMissing() {}, async setLeverage() {},
+    }),
+  };
+  assert.equal(due(), true);
+  await executeRebalance(rt, pair, { auto: true });
+  assert.equal(book.state.rebalance!.lastResult?.status, 'partial');
+  assert.equal(book.state.rebalance!.lastAutoNyDate, null);
+  assert.equal(due(), false);
+  now += 60000;
+  assert.equal(due(), true);
+  await executeRebalance(rt, pair, { auto: true });
+  assert.deepEqual(amounts, ['60', '50']);
+  assert.equal(book.state.rebalance!.lastResult?.status, 'aligned');
+  assert.equal(book.state.rebalance!.lastAutoNyDate, '2026-12-24');
+  assert.equal(due(), false);
 });

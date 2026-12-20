@@ -59,7 +59,25 @@ export interface CatalogResponse {
   totalMatches: number;
   items: CatalogItem[];
 }
+export type Repair = 'reduce' | 'hedge';
+export interface KoreaRules {
+  maxDiscountBps?: number;
+  maxPremiumBps?: number;
+  maxCarryBps?: number;
+  minEdgeBps?: number;
+  dividendBps?: number;
+  takeProfitUsd?: number;
+  exitDiscountBps?: number;
+  maxNakedUsd?: number;
+  maxNakedSec?: number;
+}
 export interface RebalanceConfig {
+  maxEwyUsd?: number;
+  maxDailyAddUsd?: number;
+  minAvailableUsd?: number;
+  maxCarryBps?: number;
+  indexTarget?: boolean;
+  regularOnly?: boolean;
   enabled: boolean;
   mode: 'close' | 'interval';
   windowStartBeforeCloseMin: number;
@@ -103,6 +121,8 @@ export interface RebalanceResult {
 }
 export interface RebalanceState {
   config: RebalanceConfig;
+  authorization?: string;
+  daily?: { date: string; added: string; attempts: number };
   lastAutoNyDate: string | null;
   lastAutoAt: number | null;
   lastResult: RebalanceResult | null;
@@ -111,6 +131,8 @@ export interface RebalanceState {
   consecutiveZeroFills: number;
 }
 export interface RebalanceMetrics {
+  repair?: Repair;
+  remainingUsd?: string;
   ready: boolean;
   blockedReason: string | null;
   pair: PairConfig;
@@ -142,6 +164,8 @@ export interface RebalanceMetrics {
   inCloseWindow: boolean;
 }
 export interface RebalanceStatusView {
+  authorizedPair?: string;
+  dailyAdded?: string;
   config: RebalanceConfig;
   lastAutoNyDate: string | null;
   lastAutoAt: number | null;
@@ -256,6 +280,8 @@ export interface PositionDetail {
   entryPrice?: string;
   markPrice?: string;
   notional?: string;
+  fundingFee?: string;
+  tradingFee?: string;
   unrealizedPnl?: string;
   unrealizedPnlRate?: string;
   initialMargin?: string;
@@ -395,6 +421,7 @@ export interface CrossExClient {
   setLeverage(venue: Venue, leverage: string, symbol?: string): Promise<void>;
 }
 export interface Plan {
+  korea?: KoreaRules;
   mode?: 'fok' | MakerMode;
   makerLeg?: MakerLeg;
   action: 'open' | 'close';
@@ -457,6 +484,9 @@ export interface BalancePreview {
   account: Account;
 }
 export interface Job {
+  hedgeCheck?: { beforeA: string; beforeB: string; maxA: string; targetB: string; capped?: boolean; firstAt?: number };
+  chaseCount?: number;
+  exitTriggered?: boolean;
   id: string;
   plan: Plan;
   status: 'running' | 'paused' | 'review' | 'completed' | 'stopped';

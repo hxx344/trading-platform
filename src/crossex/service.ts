@@ -28,6 +28,7 @@ import {
   fxRateForCoin,
   hasNonLegacyOwned,
   intentSymbol,
+  koreaPair,
   isLegacyExecution,
   isLegacyKoruPair,
   isLegacyVenue,
@@ -171,6 +172,7 @@ export interface CrossExL205Snapshot {
   readonly reason: string | null;
 }
 export interface ServiceOptions {
+  notifyOnce?: (key: string, text: string) => void;
   dir: string;
   assertWriter: () => void;
   market?: MarketFeed;
@@ -212,7 +214,15 @@ export interface CrossExLocalSnapshot {
   readonly notice: string | null;
 }
 
-export function openCrossEx({ dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205 }: ServiceOptions) {
+export function openCrossEx({ dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce }: ServiceOptions) {
+  const alerts = new Map<string, number>();
+  const warn = (key: string, detail: string) => {
+    if (!notifyOnce || (alerts.get(key) ?? 0) > now()) return;
+    try {
+      notifyOnce('cx-ewy-' + key + '-' + Math.floor(now() / 300000), '【CrossEx KORU/EWY 风险】' + detail);
+      alerts.set(key, now() + 300000);
+    } catch { /* 通知故障不影响账本 */ }
+  };
   let wakeup: (() => void) | undefined;
   function wake() {
     wakeup?.();
@@ -382,7 +392,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       guard();
       const api = clientFactory(credentials, undefined, guard, uid);
       if (!api.cancel) throw conflict('当前连接无法撤销挂单');
-      const ws = book.state.job && isLegacyExecution(book.state.job.plan) ? runtime.link?.ws : undefined;
+      const ws = runtime.link?.job === book.state.job?.id && runtime.link?.binding === book.state.bindingVersion
+        ? runtime.link?.ws : undefined;
       await api.cancel(intent, orderId, watchEvidence(book), ws);
     },
   };
@@ -520,7 +531,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       ownedBySymbol: ownedMap,
       account,
       market: quotes,
-      config: rebState.config,
+      config: rebState.config, daily: rebState.daily,
       now: now(),
     }) : null;
     return {
@@ -579,8 +590,11 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   async function rebalancePreview(raw: unknown, subject: string): Promise<RebalancePreview> {
     await ready;
     if (blocked() || active(book.state) || commanding || working) throw conflict('存在在途任务或待核委托，暂不能预览调仓');
-    const body = exactSecretKeys(raw ?? {}, [], ['pair']);
+    const body = exactSecretKeys(raw ?? {}, [], ['pair', 'repair']);
     const pair = body.pair !== undefined ? parsePairConfig(body.pair) : currentActivePair();
+    const repair = body.repair;
+    if (repair !== undefined && ((repair !== 'reduce' && repair !== 'hedge') || !koreaPair(pair)
+      || !book.state.activePair || pairKey(pair) !== pairKey(book.state.activePair))) throw conflict('仅允许修复原组合归属');
     const revision = book.revision;
     requireTradingPair(pair);
     const readPairMarket = () => !isLegacyKoruPair(pair) && market.readPair
@@ -599,7 +613,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       ownedBySymbol: book.state.ownedBySymbol,
       account,
       market: quotes,
-      config: rebState.config,
+      config: rebState.config, daily: rebState.daily, repair,
       now: now(),
     });
     assertRebalancePreviewReady(metrics, Boolean(book.state.leverage));
@@ -743,7 +757,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     // Keep old, flat-only commands replayable with their original digest.
     const scope = operation === 'leverage' ? ['revision', 'expectedPosition', 'positionVersion', 'symbol']
       : operation === 'settle-leverage' ? ['revision', 'positionVersion']
-        : operation === 'rebalance-config' ? ['activePair']
+        : operation === 'rebalance-config' ? ['activePair', 'bindingVersion', 'revision']
           : action === 'resolve-conflict' ? ['positionVersion']
             : action === 'handoff-conflict' ? ['pendingText', 'iocText'] : [];
     const mode = operation === 'start' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg'] : [];
@@ -751,7 +765,11 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
     const fields = [...Object.keys(body), 'key', 'secret'].sort();
-    const cmd: Command = { requestId: body.requestId, subject: digest(subject), hash: digest(JSON.stringify(body, fields)), operation };
+    // 调仓确认包含嵌套的限额与两条腿，顶层键白名单会把这些字段排除在幂等校验外。
+    const payload = operation === 'rebalance-config' ? JSON.stringify(body, (_, value) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value) : JSON.stringify(body, fields);
+    const cmd: Command = { requestId: body.requestId, subject: digest(subject), hash: digest(payload), operation };
     if (commanding?.requestId === cmd.requestId) {
       if (commanding.operation !== cmd.operation || commanding.subject !== cmd.subject || commanding.hash !== cmd.hash) {
         throw new ContractError(409, 'request_reused', '请求编号已被其他操作使用');
@@ -808,6 +826,11 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       const receipt = accept({ message: '已核实账户并受理连接变更，请以最新账户读数为准' }, draft => {
         draft.bindingVersion = randomUUID();
         draft.binding = { uid, fingerprint: fingerprint(credentials) };
+        if (draft.rebalance) {
+          draft.rebalance.config.enabled = false;
+          delete draft.rebalance.authorization;
+          if (book.state.binding?.uid !== uid) delete draft.rebalance.daily;
+        }
         if (!draft.leverage) draft.notice = null;
       });
       try {
@@ -1133,11 +1156,18 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           }
         }
         if (nextPair || nextConfig.enabled) requireTradingPair(nextPair ?? currentActivePair());
+        if (nextConfig.enabled && koreaPair(nextPair ?? currentActivePair()) &&
+            (!s.binding || !nextPair || body.bindingVersion !== s.bindingVersion || body.revision !== book.revision)) {
+          throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
+        }
         const msg = nextConfig.enabled
           ? `已开启自动调仓（${nextConfig.mode === 'close' ? '美股收盘前窗口' : `每 ${nextConfig.intervalMin} 分钟`}，超档保护：${nextConfig.tierGuard === 'trim_anchor' ? '减锚腿对齐' : '安全封顶'}）`
           : '已关闭自动调仓';
         return accept({ message: msg }, draft => {
           const reb = draft.rebalance ?? emptyRebalanceState();
+          const key = pairKey(nextPair ?? currentActivePair());
+          if (reb.authorization !== key) { reb.lastAutoNyDate = null; reb.lastAutoAt = null; }
+          reb.authorization = nextConfig.enabled ? key : undefined;
           reb.config = nextConfig;
           reb.consecutiveZeroFills = 0;
           reb.cooldownUntil = null;
@@ -1227,6 +1257,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         }
         const jobId = randomUUID(), at = now();
         return accept({ message: '已受理，将在每批发送前重新核对', jobId }, draft => {
+          if (draft.rebalance?.config.enabled && draft.rebalance.authorization !== pairKey(pair)) {
+            draft.rebalance.config.enabled = false;
+            draft.notice = '已切换组合，自动调仓需重新确认';
+          }
           draft.activePair = pair;
           const baseOwned = isLegacy ? draft.owned.GATE : new D(ownedQtyFor(draft, pair.legA.symbol)).abs().toFixed();
           const startOwned = item.view.plan.action === 'open' && !new D(baseOwned).isZero()
@@ -1441,6 +1475,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         try {
           requireTradingPair(autoPair);
           const reb = book.state.rebalance;
+          if (koreaPair(autoPair) && reb.authorization !== pairKey(autoPair)) {
+            book.update(s => { s.rebalance!.config.enabled = false; s.notice = '请重新确认 KORU/EWY 自动调仓授权'; });
+            return;
+          }
           const tNow = now();
           const cooled = !reb.cooldownUntil || tNow >= reb.cooldownUntil;
           const closeInfo = nyseMarketCloseInfo(tNow);
@@ -1469,23 +1507,29 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
               ownedBySymbol: book.state.ownedBySymbol,
               account: acc,
               market: mkt,
-              config: reb.config,
+              config: reb.config, daily: reb.daily,
               now: now(),
             });
+            if (koreaPair(autoPair) && (metrics.cappedByRisk || (metrics.blockedReason && (!new D(metrics.legAQty).isZero() || !new D(metrics.legBQty).isZero())))) {
+              warn('blocked', metrics.blockedReason ?? metrics.cappedReason ?? '调仓受限');
+            }
             if (isDueAutoRebalance(reb, metrics, now())) {
               const autoFence = killFence;
               await executeRebalance(autoRuntime, autoPair, {
                 auto: true,
                 assertCanSend: () => {
-                  if (killFence !== autoFence || !book.state.rebalance?.config.enabled) {
+                  if (killFence !== autoFence || !book.state.rebalance?.config.enabled ||
+                      (koreaPair(autoPair) && book.state.rebalance.authorization !== pairKey(autoPair))) {
                     throw conflict('自动调仓已停用或服务正在停止，拒绝发单');
                   }
                 },
                 checkL205: (notionalUsd, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', notionalUsd, reserve, p),
               });
+              const result = book.state.rebalance?.lastResult;
+              if (koreaPair(autoPair) && result && result.status !== 'aligned') warn('drift', '调仓后仍有偏离或未获成交，请检查持仓、当日限额与流动性');
             }
           }
-        } catch { /* Keep auto switch enabled or pending for next check */ }
+        } catch { if (koreaPair(autoPair)) warn('error', '调仓失败或待核对，请检查原单及持仓'); }
         nextCheck = now() + 30_000;
       } else if (job?.status === 'running' && job.pendingHedge && !job.pending && !job.ioc) {
         const due = Math.max(job.nextAt ?? 0, nextHedgeAt);
@@ -1513,6 +1557,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         }
       } else if (job?.status === 'running' && !job.pendingHedge && job.nextAt !== null && job.nextAt <= now()) {
         const outcome = await executeBatch(runtime);
+        const current = book.state.job;
+        if (current && koreaPair(resolvePair(current.plan)) && ['review', 'paused'].includes(current.status)) {
+          warn('execution', '交易已暂停，请核对两腿持仓、盘口和委托原号');
+        }
         consecutiveQuoteErrors = 0;
         nextHedgeAt = outcome.retryAfterMs ? now() + outcome.retryAfterMs : 0;
       }

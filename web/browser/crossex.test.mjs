@@ -2133,7 +2133,15 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   // 切换 Maker + IOC，明确显示 BN KORU 空挂单、Gate EWY 多 IOC 对冲
   await page.getByRole('button', { name: /普通 Maker 挂单 \+ IOC 对冲/ }).click();
   await page.locator('.cx-ticket').getByText(/在 BN KORU 空 挂普通限价单（POC）.*立即在 Gate EWY 多 限价 IOC 对冲/).waitFor();
+  await page.locator('.cx-korea').getByText('KORU / EWY · 组合风险').waitFor();
+  await page.locator('.cx-korea-conditions summary').click();
+  await page.getByLabel('KORU 最大贴水 bp').fill('120');
+  await page.getByLabel('未对冲时限 秒').fill('4');
   await layout(page, '1280-multi-pair-ewy');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-multi-pair-ewy');
+  await page.setViewportSize(viewport);
+  await page.locator('.cx-korea-conditions summary').click();
 
   // 打开自定义选择器并选择仅逐仓 Hyperliquid 合约，验证清晰提示
   await page.getByRole('button', { name: /自定义/ }).click();

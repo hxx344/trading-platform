@@ -1,13 +1,13 @@
 import { Copy, Check } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { DEFAULT_REBALANCE_CONFIG, formatPairLabel, VENUE_SHORT_NAME } from '../../../src/crossex/pair.ts';
+import { koreaPair, pairKey, DEFAULT_REBALANCE_CONFIG, formatPairLabel, VENUE_SHORT_NAME } from '../../../src/crossex/pair.ts';
 import type { PairConfig, RebalanceConfig, State } from '../../../src/crossex/types.ts';
 import { copyTextSafe } from '../apyx-browser-utils.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
 import { Callout } from '../StateViews.tsx';
 import {
-  checkRebalanceConfirmDrift, num, parseRebalanceConfigDraft, rebalanceConfigSignature,
+  koreaCaps, checkRebalanceConfirmDrift, num, parseRebalanceConfigDraft, rebalanceConfigSignature,
   rebalanceDraftDirty, rebalanceDraftFromConfig,
   type RebalanceConfigDraft, type RebalanceDraftEnvelope,
 } from './crossex-form.ts';
@@ -28,7 +28,12 @@ function summarizeRebalanceRules(cfg: RebalanceConfig, pair: PairConfig): string
   return [
     `组合：${formatPairLabel(pair)}`,
     `触发模式：${trigger}`,
-    `门槛：偏离 ≥ ${cfg.minDriftPct}% 且 ≥ $${cfg.minDeltaUsd}`,
+    `触发条件为偏离 ≥ ${cfg.minDriftPct}% 且 ≥ ${cfg.minDeltaUsd}，或缺口 ≥ ${cfg.forceDeltaUsd}`,
+    ...(koreaPair(pair) ? [
+      (cfg.indexTarget ? '按指数价对齐' : '按标记价对齐') + (cfg.regularOnly ? ' · 仅常规交易' : ' · 允许窗口内调仓'),
+      ...(Object.keys(koreaCaps) as (keyof typeof koreaCaps)[]).map(k => koreaCaps[k] + ' ' + (cfg[k] ?? '未设')),
+      '部分成交后按剩余缺口重算，同一窗口可能多次发送，最多每日 48 次。',
+    ] : []),
     `IOC 滑点上限：${cfg.slippageBps} bp · 超档保护：${guard}`,
   ].join('\n');
 }
@@ -119,6 +124,10 @@ export function CrossExRebalanceCard({
   }, []);
 
   const preview = vm.rebalancePreview;
+  const previewBox = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (preview?.metrics.repair) previewBox.current?.scrollIntoView({ block: 'center' });
+  }, [preview?.previewId, preview?.metrics.repair]);
   const remaining = preview ? Math.min(30, Math.ceil((preview.expiresAt - vm.now) / 1000)) : 0;
   const disabled = vm.busy || vm.unavailable || !state.configured || vm.busyJob || Boolean(reb?.pending);
 
@@ -232,7 +241,7 @@ export function CrossExRebalanceCard({
         <b>自动 / 一键调仓 · {formatPairLabel(pair)}</b>
         <small className="cx-cell-note">
           {cfg.enabled
-            ? `已开启：${cfg.mode === 'close' ? '美股收盘前窗口（含半日市 13:00 ET）' : `每 ${cfg.intervalMin} 分钟`} · 偏离 ≥ ${cfg.minDriftPct}% 且 ≥ $${cfg.minDeltaUsd}`
+            ? `已开启：${cfg.mode === 'close' ? '美股收盘前窗口（含半日市 13:00 ET）' : `每 ${cfg.intervalMin} 分钟`} · 偏离 ≥ ${cfg.minDriftPct}% 且 ≥ ${cfg.minDeltaUsd}，或 ≥ ${cfg.forceDeltaUsd}`
             : '当前关闭，可随时点「一键立即对齐」或打开开关自动对齐'}
         </small>
       </div>
@@ -259,6 +268,9 @@ export function CrossExRebalanceCard({
 
     {toggleError && <p className="err" role="alert">{toggleError}</p>}
 
+    {cfg.enabled && reb?.authorizedPair && reb.authorizedPair !== pairKey(pair) &&
+      <Callout tone="warning">已开启的自动调仓属于其他组合。新组合下单会停用旧授权。</Callout>}
+    {koreaPair(pair) && <small className="muted">调仓口径为{cfg.indexTarget ? '指数价折股' : '标记价'} · 今日 EWY 调仓新增按保护价计 ${reb?.dailyAdded ?? '0'} · 限额按美东日期累计</small>}
     {metrics && <div className="cx-rebalance-grid">
       <div className="cx-metric">
         <span>{pair.ratioMode === 'qty' ? '等股比 / 目标' : '当前名义比 / 目标'}</span>
@@ -270,7 +282,7 @@ export function CrossExRebalanceCard({
         <strong className={metrics.needsRebalance ? 'cx-warn' : 'cx-up'}>
           {metrics.driftPct ? `${num(metrics.driftPct, 2)}%` : '—'}
         </strong>
-        <small>{metrics.needsRebalance ? `偏离 ${num(metrics.deltaBUsd, 0)} USD` : '在安全死区内'}</small>
+        <small>{!metrics.ready ? '暂不可用' : metrics.needsRebalance ? `偏离 ${num(metrics.deltaBUsd, 0)} USD` : '在安全死区内'}</small>
       </div>
       <div className="cx-metric">
         <span>建议操作</span>
@@ -312,7 +324,7 @@ export function CrossExRebalanceCard({
       最近调仓（{stamp(reb.lastResult.at)}{reb.lastResult.auto ? ' · 自动' : ' · 手动'}）：{reb.lastResult.message}
     </small>}
 
-    {preview && <div className="cx-preview">
+    {preview && <div className="cx-preview" ref={previewBox}>
       <b>调仓预览 · {remaining > 0 ? `剩余 ${remaining} 秒` : '已失效，请重新预览'}</b>
       {preview.metrics.needsRebalance && preview.metrics.orderQty && preview.metrics.targetSymbol ? (
         <p>
@@ -368,6 +380,13 @@ export function CrossExRebalanceCard({
         )}
         <label>最小偏离 (%)<input inputMode="decimal" maxLength={10} value={draft.minDriftPct} onChange={e => updateDraft({ minDriftPct: e.target.value })} /></label>
         <label>最小调仓 (USD)<input inputMode="decimal" maxLength={12} value={draft.minDeltaUsd} onChange={e => updateDraft({ minDeltaUsd: e.target.value })} /></label>
+        <label>独立触发金额 (USD)<input inputMode="decimal" maxLength={12} value={draft.forceDeltaUsd} onChange={e => updateDraft({ forceDeltaUsd: e.target.value })} /></label>
+        {koreaPair(pair) && <>
+          {(Object.keys(koreaCaps) as (keyof typeof koreaCaps)[]).map(k =>
+            <label key={k}>{koreaCaps[k]}<input inputMode="decimal" maxLength={14} placeholder="不限" value={draft[k]} onChange={e => updateDraft({ [k]: e.target.value })} /></label>)}
+          <label><input type="checkbox" checked={draft.indexTarget} onChange={e => updateDraft({ indexTarget: e.target.checked })} />按指数价折算目标股数</label>
+          <label><input type="checkbox" checked={draft.regularOnly} onChange={e => updateDraft({ regularOnly: e.target.checked })} />仅美股常规时段调仓</label>
+        </>}
         <label>IOC 滑点 (bp)<input inputMode="decimal" maxLength={10} value={draft.slippageBps} onChange={e => updateDraft({ slippageBps: e.target.value })} /></label>
         {draft.mode === 'interval' && (
           <label>超档保护

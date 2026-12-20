@@ -168,6 +168,8 @@ export function pairKey(pair: PairConfig): string {
   return `${pair.legA.symbol}:${pair.legA.side}|${pair.legB.symbol}:${pair.legB.side}|${pair.ratioMode}:${ratio}`;
 }
 
+export const koreaPair = (p: PairConfig) => pairKey(p) === 'BINANCE_FUTURE_KORU_USDT:SHORT|GATE_FUTURE_EWY_USDT:LONG|notional:3';
+
 export const samePair = (a: PairConfig, b: PairConfig): boolean => pairKey(a) === pairKey(b);
 
 export const orderPrefixFor = (pair: PairConfig, makerLeg: MakerLeg = 'A'): 'koru' | 'cx' =>
@@ -219,6 +221,10 @@ export const REBALANCE_LIMITS = {
   minDriftPct: { min: 0.5, max: 20 },
   minDeltaUsd: { min: 10, max: 10_000 },
   forceDeltaUsd: { min: 50, max: 100_000 },
+  maxEwyUsd: { min: 0, max: 1e9 },
+  maxDailyAddUsd: { min: 0, max: 1e9 },
+  minAvailableUsd: { min: 0, max: 1e9 },
+  maxCarryBps: { min: 0, max: 10000 },
   slippageBps: { min: 5, max: 300 },
 } as const;
 export const DEFAULT_REBALANCE_CONFIG = {

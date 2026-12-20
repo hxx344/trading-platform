@@ -4,7 +4,7 @@ import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../
 import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountPosFor, baseCoinOf, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
+  koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -116,7 +116,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   function edit(patch: Partial<Draft>) {
     if (lock.current || stopLock.current) return;
     setPreview(null);
-    updateDraft(current => ({ ...current, ...patch }));
+    revision.current++;
+    updateDraft(current => ({ ...current, ...((patch.action && patch.action !== current.action) || patch.pair ? { conditions: undefined } : {}), ...patch }));
   }
 
   function selectPair(nextPair: PairConfig) {
@@ -138,7 +139,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       }
       return {
         ...current,
-        pair: nextPair,
+        pair: nextPair, conditions: undefined,
         short: nextPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
         makerLeg: 'A',
         mode: current.mode === 'rpi' ? 'fok' : current.mode,
@@ -310,6 +311,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
           ? (usesMarketHedge(plan)
             ? '盘口变化时批内自动撤单核实并追价重挂，单批可能多次挂单并对冲。Gate 成交后 Binance 立即发送市价对冲（无保护限价），成交价随盘口波动；未足额成交、深度不足或零头不足起订时，可能留下单腿敞口。'
             : '盘口变化时批内自动撤单核实并追价重挂，单批可能多次挂单和对冲。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
+          : koreaPair(planPair) ? '部分成交后撤余单，按原号核清后限价 IOC 对冲，未足额可能留下残腿。'
           : '单笔挂单最长 45 秒，超时或停止自动撤单；成交后立即按限价 IOC 对冲（REST 轮询核单，无批内 WS 追价）。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
         : '两腿依次发送，可能只成交一腿。',
       '每批按最新盘口定价。确认后 24 小时内有效，超时暂停。关闭页面不会停止任务。',
@@ -402,11 +404,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     await write('setup', { credentials, bindingVersion });
   });
 
-  const getRebalancePreview = (pair: PairConfig) => perform(async () => {
+  const getRebalancePreview = (pair: PairConfig, repair?: 'reduce' | 'hedge') => perform(async () => {
     if (!state || !account || unavailable || !isTradingPair(pair)) return;
     const token = revision.current;
     const res = await api<RebalancePreview>('/api/crossex/rebalance-preview', {
-      body: { pair },
+      body: { pair, repair },
       timeoutMs: 25_000,
     });
     if (token !== revision.current || latest.current.unavailable) return;
@@ -439,7 +441,10 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     let saved = false;
     await perform(async () => {
       if (!state || !account || unavailable || !isTradingPair(pair)) return;
-      await write('rebalance-config', { config, activePair: pair });
+      await write('rebalance-config', { bindingVersion: state.bindingVersion, revision: state.revision, config: { ...config,
+        maxEwyUsd: config.maxEwyUsd ?? null, maxDailyAddUsd: config.maxDailyAddUsd ?? null,
+        minAvailableUsd: config.minAvailableUsd ?? null, maxCarryBps: config.maxCarryBps ?? null },
+        ...(config.enabled || !state.rebalance?.config.enabled ? { activePair: pair } : {}) });
       saved = true;
     });
     return saved;

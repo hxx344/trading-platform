@@ -1,6 +1,8 @@
 // 浏览器与执行器共用的通用双腿定价与风险档位纯计算（零 node:* 依赖）。
 import Decimal from '../vendor/decimal.mjs';
 import type { Market, Quote, Rule, Tier } from './market.ts';
+import { koreaPair } from './pair.ts';
+import { driftLimitPct, koreaCondition } from './korea.ts';
 import {
   accountLevFor,
   accountMaxLevFor,
@@ -581,6 +583,25 @@ export function computePairPricing(
       }
       if (account?.openBlocked) result.errors.push(account.openBlocked);
     }
+  }
+  if (koreaPair(pair)) {
+    if (Math.abs(qA.markAt - qB.markAt) > 2000) result.errors.push('两腿标记价时间差超过 2 秒');
+    const maxFirst = plan.korea?.maxNakedUsd;
+    if (maxFirst && (makerLeg === 'A' ? nextA.mul(D.max(qA.mark, limPxA)) : nextB.mul(D.max(qB.mark, limPxB))).gt(maxFirst)) {
+      result.errors.push('首腿本批名义额超过未对冲上限，请降低每批上限');
+    }
+    if (opening) {
+      const target = existingA.plus(nextA).mul(qA.mark).mul(3);
+      const actual = existingB.plus(nextB).mul(qB.mark);
+      if (actual.minus(target).abs().mul(100).gt(target.mul(driftLimitPct))) {
+        result.errors.push('本批后名义偏离超过 2%，请调整数量或先对齐持仓');
+      }
+    } else if (ownedA.gt(remaining) && ownedB.gt(0)) {
+      const leaveA = ownedA.minus(remaining);
+      const leaveB = ownedB.minus(down(ownedB.mul(remaining).div(ownedA), qB.rule.step));
+      if (leaveA.lt(minA) || leaveB.lt(minB)) result.errors.push('平仓后剩余仓位低于起订量，请调整数量或全部退出');
+    }
+    spreadIssue ??= koreaCondition(market, plan, result, account, ownedMap, now);
   }
   // 预览和执行仅能在价差是唯一阻断项时等待，不能掩盖滑点、额度或保证金错误。
   if (spreadIssue) {

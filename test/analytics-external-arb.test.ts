@@ -1,12 +1,18 @@
 // 外部与链上套利分析（ANT 跨场所 + Apyx 链上/LP + STRC 对冲）单测与 R3 失败路径验收。
 // 所有测试钱包与凭据均为合成数据，严禁包含任何真实地址或私钥。
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
+import { ASSET_DB_FILE } from '../src/asset/db.ts';
+import { importLedger } from '../src/asset/import.ts';
+import { PositionsPermissionError } from '../src/asset/positions-values.ts';
+import { createAssetStore } from '../src/asset/store.ts';
 import { classifyHighRiskWrite } from '../src/security/step-up.ts';
+import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
 import { formatAnalyticsExport } from '../src/service/analytics/export.ts';
 import { buildExternalArbReport } from '../src/service/analytics/external-arb/attribution.ts';
 import { syncBinanceExternalArb } from '../src/service/analytics/external-arb/binance-sync.ts';
@@ -1510,5 +1516,575 @@ test('R3 回归：作用域过滤、同步中 409 拦截、按作用域保留自
     assert.equal(errStreams.length, 0, '停服中止不得把正常在途同步标为 error');
   } finally {
     afterCloseStore.close();
+  }
+});
+
+test('R3 二轮回归：Hyperliquid 回填满 25 页不跳过增量（P1-1）、Binance 同步中途拒权联动共享游标（P1-4）与以太坊同页无 logIndex 拆单保真（P2-2）', async t => {
+  const dir = makeTmpDir('tp-ext-r2-');
+  const storesToClose: ExternalArbStore[] = [];
+  const openTempStore = (file: string) => {
+    const s = new ExternalArbStore(join(dir, file));
+    storesToClose.push(s);
+    return s;
+  };
+  const store = openTempStore(EXTERNAL_ARB_DB_FILE);
+  t.after(() => {
+    for (const s of storesToClose) s.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. P1-1: Hyperliquid 回填窗口恰好在第 25 页自然结束，剩余页预算为 0，增量窗口不得被静默跳过且游标不得推进到 runNow
+  const wHash = addressHash(SYNTH_WALLET_A);
+  const prevCoveredFrom = NOW_MS - 30 * DAY_MS;
+  const prevCursorMs = NOW_MS - 2 * DAY_MS;
+  const expandedLookback = NOW_MS - 90 * DAY_MS;
+
+  store.upsertCursor({
+    streamKey: `hl:fills:${wHash}`,
+    strategy: 'shared',
+    venue: 'hyperliquid',
+    accountRef: 'hl:r2-backfill',
+    walletHash: wHash,
+    cursorMs: prevCursorMs,
+    coveredFromMs: prevCoveredFrom,
+    cursorBlock: 0,
+    lastAttemptAt: prevCursorMs,
+    lastSuccessAt: prevCursorMs,
+    cooldownUntil: 0,
+    status: 'ok',
+    truncated: false,
+    recordCount: 1,
+    errorSummary: null,
+    credentialRev: null,
+  });
+  store.upsertCursor({
+    streamKey: `hl:funding:${wHash}`,
+    strategy: 'shared',
+    venue: 'hyperliquid',
+    accountRef: 'hl:r2-backfill',
+    walletHash: wHash,
+    cursorMs: prevCursorMs,
+    coveredFromMs: prevCoveredFrom,
+    cursorBlock: 0,
+    lastAttemptAt: prevCursorMs,
+    lastSuccessAt: prevCursorMs,
+    cooldownUntil: 0,
+    status: 'ok',
+    truncated: false,
+    recordCount: 1,
+    errorSummary: null,
+    credentialRev: null,
+  });
+
+  let fillPages = 0;
+  let fundPages = 0;
+  const hlFetcher: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { type: string; startTime?: number; endTime?: number };
+    if (body.type === 'userFillsByTime') {
+      fillPages += 1;
+      const baseTs = expandedLookback + fillPages * 100_000;
+      if (fillPages < 25) {
+        // 前 24 页满页（2000 条），时间严格递增
+        const rows = Array.from({ length: 2000 }, (_, idx) => ({
+          coin: 'io:ANTH',
+          px: '100',
+          sz: '0.01',
+          side: 'B',
+          time: baseTs + Math.floor(idx / 50),
+          closedPnl: '0',
+          fee: '0',
+          tid: fillPages * 10_000 + idx,
+        }));
+        return jsonResp(rows);
+      }
+      // 第 25 页未满（1 条），回填自然结束，但 25 页预算已耗尽，增量窗口尚未开始
+      return jsonResp([
+        { coin: 'io:ANTH', px: '100', sz: '0.01', side: 'B', time: baseTs + 1000, closedPnl: '0', fee: '0', tid: 999_001 },
+      ]);
+    }
+    if (body.type === 'userFunding') {
+      fundPages += 1;
+      const baseTs = expandedLookback + fundPages * 100_000;
+      if (fundPages < 25) {
+        const rows = Array.from({ length: 500 }, (_, idx) => ({
+          time: baseTs + idx,
+          delta: { coin: 'io:ANTH', usdc: '0.01', type: 'funding' },
+        }));
+        return jsonResp(rows);
+      }
+      return jsonResp([
+        { time: baseTs + 1000, delta: { coin: 'io:ANTH', usdc: '0.01', type: 'funding' } },
+      ]);
+    }
+    if (body.type === 'userTwapSliceFills') return jsonResp([]);
+    if (body.type === 'portfolio') return jsonResp([]);
+    throw new Error(`unexpected HL request: ${body.type}`);
+  };
+
+  await syncHyperliquidAddress({
+    store,
+    address: SYNTH_WALLET_A,
+    lookbackStartMs: expandedLookback,
+    now: () => NOW_MS,
+    fetcher: hlFetcher,
+    spacingMs: 0,
+  });
+
+  assert.equal(fillPages, 25, 'fills 回填恰好消耗 25 页后应立即停止');
+  assert.equal(fundPages, 25, 'funding 回填恰好消耗 25 页后应立即停止');
+  const fillsCur = store.getCursor(`hl:fills:${wHash}`);
+  assert.ok(fillsCur);
+  assert.equal(fillsCur.truncated, true, '增量窗口因页预算耗尽被跳过时必须标 truncated=true');
+  assert.equal(fillsCur.status, 'partial', '增量窗口未执行时不得标 status=ok');
+  assert.equal(fillsCur.cursorMs, prevCursorMs, '增量窗口未执行时 cursorMs 不得推进到 runNow');
+  assert.equal(fillsCur.coveredFromMs, expandedLookback, '已完成的回填边界应持久化以避免重复回填');
+
+  const fundCur = store.getCursor(`hl:funding:${wHash}`);
+  assert.ok(fundCur);
+  assert.equal(fundCur.truncated, true, 'funding 增量窗口被跳过时必须标 truncated=true');
+  assert.equal(fundCur.status, 'partial', 'funding 增量窗口未执行时不得标 status=ok');
+  assert.equal(fundCur.cursorMs, prevCursorMs, 'funding cursorMs 不得推进到 runNow');
+  assert.equal(fundCur.coveredFromMs, expandedLookback);
+
+  // 2. P1-4: Binance 前置权限检查通过，但同步中途 userTrades 触发 PositionsPermissionError -> 必须同步更新共享主游标 bn:permissions:asset
+  const bnStore = openTempStore('bn-mid-deny.sqlite');
+
+  // 写入一条 HL xyz:STRC 正常成交，确认 apyx-onchain-arb 在共享 Binance 权限被拒时会降级为 partial
+  bnStore.upsertVenueFills([{
+    fillKey: 'hl:fill:strc-r2-1',
+    strategy: 'apyx-onchain-arb',
+    venue: 'hyperliquid',
+    accountRef: 'hl:r2',
+    walletHash: wHash,
+    symbol: 'xyz:STRC',
+    side: 'sell',
+    qty: '10',
+    price: '90',
+    realizedPnlUsd: 50,
+    feeUsd: 1,
+    feeAsset: 'USDC',
+    orderId: 'o-strc-1',
+    txHash: null,
+    sourceKind: 'fill',
+    tsMs: NOW_MS - DAY_MS,
+    credentialRev: null,
+  }]);
+
+  let denyEvents = 0;
+  let permCalls = 0;
+  const bnMidDenyFetcher: typeof fetch = async (input) => {
+    const u = new URL(String(input));
+    const dateHeader = new Date(NOW_MS).toUTCString();
+    if (u.pathname === '/sapi/v1/account/apiRestrictions') {
+      permCalls += 1;
+      // 第 1 次前置检查通过（纯只读）；第 2 次（userTrades 401 复核）检测到权限已被改为可交易，触发 PositionsPermissionError
+      return new Response(JSON.stringify({
+        enableReading: true,
+        enableWithdrawals: false,
+        enableInternalTransfer: false,
+        enableMargin: false,
+        enableFutures: permCalls > 1,
+        permitsUniversalTransfer: false,
+        enableVanillaOptions: false,
+        enableSpotAndMarginTrading: false,
+      }), { status: 200, headers: { 'content-type': 'application/json', date: dateHeader } });
+    }
+    if (u.pathname.includes('userTrades')) {
+      return new Response(JSON.stringify({ code: -2015, msg: 'Invalid API-key, IP, or permissions for action' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json', date: dateHeader },
+      });
+    }
+    return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json', date: dateHeader } });
+  };
+
+  await syncBinanceExternalArb({
+    store: bnStore,
+    credential: { apiKey: 'synth-key', apiSecret: 'synth-secret' },
+    credentialRev: 'rev-mid-deny',
+    strategies: new Set(['ant-arb', 'apyx-onchain-arb']),
+    lookbackStartMs: NOW_MS - 30 * DAY_MS,
+    now: () => NOW_MS,
+    fetcher: bnMidDenyFetcher,
+    spacingMs: 0,
+    onPermissionDenied: () => { denyEvents += 1; },
+  });
+
+  assert.equal(denyEvents, 1, 'userTrades 中途权限拒绝必须回调 onPermissionDenied');
+  const permCur = bnStore.getCursor('bn:permissions:asset');
+  assert.ok(permCur, '必须保留共享权限主游标 bn:permissions:asset');
+  assert.equal(permCur.strategy, 'shared');
+  assert.equal(permCur.status, 'permission_denied', 'userTrades 中途拒权必须同步把共享权限主游标标为 permission_denied');
+
+  const midDenyReport = buildExternalArbReport({
+    store: bnStore,
+    storeError: null,
+    range: '30d',
+    nowMs: NOW_MS,
+    inProgress: false,
+    lastRunAt: NOW_MS,
+    globalCooldownUntil: 0,
+    discoveredSources: [],
+    dedupKeys: EMPTY_DEDUP,
+  });
+  assert.equal(midDenyReport.apyxOnchainRow.dataQuality, 'partial', '共享 Binance 拒权必须将 apyx-onchain-arb 降级为 partial');
+  assert.ok(
+    midDenyReport.report.warnings.some(w => w.includes('Binance') && w.includes('L209')),
+    '全局告警中必须透出 Binance 只读权限未通过（L209）提示',
+  );
+  assert.ok(
+    midDenyReport.apyxOnchainRow.notes.some(n => n.includes('Binance')),
+    'apyx-onchain-arb 归因行说明中必须透出 Binance 权限受阻提示',
+  );
+
+  // 同理验证 income（资金费率）中途拒权也会同步更新共享主游标 bn:permissions:asset
+  const bnIncStore = openTempStore('bn-income-deny.sqlite');
+  let incPermCalls = 0;
+  let incDenyEvents = 0;
+  const bnIncomeDenyFetcher: typeof fetch = async (input) => {
+    const u = new URL(String(input));
+    const dateHeader = new Date(NOW_MS).toUTCString();
+    if (u.pathname === '/sapi/v1/account/apiRestrictions') {
+      incPermCalls += 1;
+      return new Response(JSON.stringify({
+        enableReading: true,
+        enableWithdrawals: false,
+        enableInternalTransfer: false,
+        enableMargin: false,
+        enableFutures: incPermCalls > 1,
+        permitsUniversalTransfer: false,
+        enableVanillaOptions: false,
+        enableSpotAndMarginTrading: false,
+      }), { status: 200, headers: { 'content-type': 'application/json', date: dateHeader } });
+    }
+    if (u.pathname.includes('income')) {
+      return new Response(JSON.stringify({ code: -2015, msg: 'Invalid API-key, IP, or permissions for action' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json', date: dateHeader },
+      });
+    }
+    return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json', date: dateHeader } });
+  };
+  await syncBinanceExternalArb({
+    store: bnIncStore,
+    credential: { apiKey: 'synth-key', apiSecret: 'synth-secret' },
+    credentialRev: 'rev-inc-deny',
+    strategies: new Set(['ant-arb', 'apyx-onchain-arb']),
+    lookbackStartMs: NOW_MS - 30 * DAY_MS,
+    now: () => NOW_MS,
+    fetcher: bnIncomeDenyFetcher,
+    spacingMs: 0,
+    onPermissionDenied: () => { incDenyEvents += 1; },
+  });
+  assert.equal(incDenyEvents, 1, 'income 中途权限拒绝必须回调 onPermissionDenied');
+  const incPermCur = bnIncStore.getCursor('bn:permissions:asset');
+  assert.ok(incPermCur && incPermCur.strategy === 'shared' && incPermCur.status === 'permission_denied', 'income 中途拒权也必须同步更新共享权限主游标');
+
+  // 3. P2-2: 以太坊同一交易同页内两条完全相同且缺少 logIndex 的 ERC-20 拆单转账必须全部保留，同时跨页边界块重复行按多重集频次准确去重
+  const ethStore = openTempStore('eth-multiset.sqlite');
+  const txSplitHash = '0x' + 'aa'.repeat(32);
+  const txBoundaryHash = '0x' + 'bb'.repeat(32);
+  const cowSettlement = '0x9008d19f58aabd9ed0d60971565aa8510560ab41';
+  const fillerOther = '0x9999999999999999999999999999999999999999';
+  const tsSec = String(Math.floor((NOW_MS - 5 * DAY_MS) / 1000));
+
+  const splitRow = {
+    blockNumber: '20000100',
+    timeStamp: tsSec,
+    hash: txSplitHash,
+    from: cowSettlement,
+    to: SYNTH_WALLET_A,
+    contractAddress: ETH_ARB_CONTRACTS.apxUsd,
+    tokenSymbol: 'apxUSD',
+    tokenDecimal: '18',
+    value: wei(100, 18),
+    // 刻意不提供 logIndex，验证同页同额拆单不被误去重
+  };
+  const splitPayUsdc = {
+    blockNumber: '20000100',
+    timeStamp: tsSec,
+    hash: txSplitHash,
+    from: SYNTH_WALLET_A,
+    to: cowSettlement,
+    contractAddress: ETH_ARB_CONTRACTS.usdc,
+    tokenSymbol: 'USDC',
+    tokenDecimal: '6',
+    value: wei(180, 6),
+  };
+  const boundaryRow = {
+    blockNumber: '20000500',
+    timeStamp: tsSec,
+    hash: txBoundaryHash,
+    from: cowSettlement,
+    to: SYNTH_WALLET_A,
+    contractAddress: ETH_ARB_CONTRACTS.apxUsd,
+    tokenSymbol: 'apxUSD',
+    tokenDecimal: '18',
+    value: wei(50, 18),
+  };
+  const boundaryPayUsdc = {
+    blockNumber: '20000500',
+    timeStamp: tsSec,
+    hash: txBoundaryHash,
+    from: SYNTH_WALLET_A,
+    to: cowSettlement,
+    contractAddress: ETH_ARB_CONTRACTS.usdc,
+    tokenSymbol: 'USDC',
+    tokenDecimal: '6',
+    value: wei(135, 6),
+  };
+
+  let tokenTxCalls = 0;
+  const ethFetcher: typeof fetch = async (input) => {
+    const u = new URL(String(input));
+    const action = u.searchParams.get('action');
+    const sb = Number(u.searchParams.get('startblock') ?? '0');
+    if (action === 'tokentx') {
+      tokenTxCalls += 1;
+      if (sb === 0) {
+        // 第 1 页满 1000 条：含 2 条完全相同的拆单（无 logIndex）+ 995 条无关块填充 + 边界块 20000500 的 2 条同额转账与 1 条 USDC
+        const page0: unknown[] = [splitRow, { ...splitRow }, splitPayUsdc];
+        for (let i = 0; i < 994; i++) {
+          page0.push({
+            blockNumber: String(20000101 + Math.floor(i / 4)),
+            timeStamp: tsSec,
+            hash: `0x${(i + 1).toString(16).padStart(64, '0')}`,
+            from: fillerOther,
+            to: SYNTH_WALLET_A,
+            contractAddress: '0x000000000000000000000000000000000000dead',
+            tokenSymbol: 'DUST',
+            tokenDecimal: '18',
+            value: '1',
+          });
+        }
+        page0.push(boundaryRow, { ...boundaryRow }, boundaryPayUsdc);
+        assert.equal(page0.length, 1000);
+        return jsonResp({ status: '1', message: 'OK', result: page0 });
+      }
+      // 第 2 页从边界块 20000500 开始：重放前页边界块全部 3 条 + 同块新增的第 3 条相同转账（50 apxUSD）
+      assert.equal(sb, 20000500);
+      return jsonResp({
+        status: '1',
+        message: 'OK',
+        result: [
+          { ...boundaryRow },
+          { ...boundaryRow },
+          { ...boundaryPayUsdc },
+          { ...boundaryRow }, // 新增第 3 条同额拆单
+        ],
+      });
+    }
+    if (action === 'txlist') {
+      return jsonResp({
+        status: '1',
+        message: 'OK',
+        result: [
+          { blockNumber: '20000100', timeStamp: tsSec, hash: txSplitHash, from: SYNTH_WALLET_A, to: cowSettlement, gasUsed: '100000', gasPrice: '1000000000', isError: '0' },
+          { blockNumber: '20000500', timeStamp: tsSec, hash: txBoundaryHash, from: SYNTH_WALLET_A, to: cowSettlement, gasUsed: '100000', gasPrice: '1000000000', isError: '0' },
+        ],
+      });
+    }
+    return jsonResp({ status: '0', message: 'No transactions found', result: [] });
+  };
+
+  await syncEthereumAddress({
+    store: ethStore,
+    address: SYNTH_WALLET_A,
+    dedupKeys: EMPTY_DEDUP,
+    getEthPriceUsd: () => 2500,
+    now: () => NOW_MS,
+    fetcher: ethFetcher,
+    spacingMs: 0,
+  });
+
+  assert.equal(tokenTxCalls, 2, 'tokentx 应翻到第 2 页并结束');
+  const ethTxs = ethStore.queryOnchainTxsUpTo(NOW_MS);
+  const splitTx = ethTxs.find(tx => tx.txHash === txSplitHash);
+  const boundaryTx = ethTxs.find(tx => tx.txHash === txBoundaryHash);
+  assert.ok(splitTx && boundaryTx);
+  assert.ok(
+    Math.abs(splitTx.apxDelta - 200) < 1e-6,
+    `同页 2 条无 logIndex 的 100 apxUSD 拆单应合计 200，实际 ${splitTx.apxDelta}`,
+  );
+  assert.ok(
+    Math.abs(boundaryTx.apxDelta - 150) < 1e-6,
+    `跨页边界块前 2 条重放应去重、新增第 3 条应保留（合计 150），实际 ${boundaryTx.apxDelta}`,
+  );
+  assert.ok(
+    Math.abs(boundaryTx.usdcDelta - (-135)) < 1e-6,
+    `边界块 USDC 重放应去重（净值 -135），实际 ${boundaryTx.usdcDelta}`,
+  );
+});
+
+test('R3 二轮回归：真实 AssetStore 错误传播与凭据轮换保护（P1-2/P1-3）、删除观察地址跨 await 竞态 409（P2-1）', async t => {
+  const root = makeTmpDir('tp-ext-asset-r2-');
+  const from = join(root, 'ledger.sqlite');
+  const dataDir = join(root, 'data');
+  const assetFile = join(dataDir, ASSET_DB_FILE);
+  let clock = NOW_MS;
+
+  // 1. P1-2: 未导入 AssetStore 正常返回空对象，不抛错
+  const emptyAsset = createAssetStore(assetFile, { now: () => clock });
+  assert.ok(emptyAsset.readExternalArbSources, 'createAssetStore 应暴露 readExternalArbSources');
+  const emptySources = await emptyAsset.readExternalArbSources();
+  assert.deepEqual(emptySources, { evmWallets: [], hyperliquidAddresses: [], lighterAddresses: [], binance: null });
+  emptyAsset.close();
+
+  // 导入账本并写入主密钥，使用真实 createAssetStore 绑定 Binance 凭据 R1
+  writeWorkbenchLedger(from, { now: clock });
+  importLedger({ from, owner: OWNER, dataDir, now: () => clock });
+  const keyPath = join(dataDir, CREDENTIAL_KEY_FILE);
+  const validKeyHex = '1'.repeat(64);
+  writeFileSync(keyPath, validKeyHex, { flag: 'wx', mode: 0o600 });
+
+  const assetStore = createAssetStore(assetFile, {
+    now: () => clock,
+    fetch: async () => { throw new Error('no network in asset store test'); },
+    sources: {
+      syncBinance: async () => ({ total: 0, details: [], updatedAt: new Date(clock).toISOString() }),
+      quotes: async () => ({ VIRTUAL: { at: new Date(clock).toISOString(), price: 1, source: 'fixture' } }),
+      yuanQuote: async () => ({ rate: 7, status: { source: 'Frankfurter', fetchedAt: new Date(clock).toISOString(), rateDate: null, error: null } }),
+    },
+    positions: { cycle: null, read: async () => [], permission: async () => {} },
+  });
+  const readAssetSourcesReal = () => assetStore.readExternalArbSources!();
+
+  const extDir = makeTmpDir('tp-ext-asset-db-');
+  const extDbPath = join(extDir, EXTERNAL_ARB_DB_FILE);
+  const seedStore = new ExternalArbStore(extDbPath);
+  seedStore.upsertVenueFills([{
+    fillKey: 'bn:um:ANTUSDT:keep-on-err',
+    strategy: 'ant-arb',
+    venue: 'binance',
+    accountRef: 'asset:binance(um)',
+    walletHash: null,
+    symbol: 'ANTUSDT',
+    side: 'sell',
+    qty: '1',
+    price: '1600',
+    realizedPnlUsd: 80,
+    feeUsd: 0.5,
+    feeAsset: 'USDT',
+    orderId: 'bn-keep-1',
+    txHash: null,
+    sourceKind: 'fill',
+    tsMs: NOW_MS - DAY_MS,
+    credentialRev: 'existing-rev',
+  }]);
+  seedStore.close();
+
+  const coord = createExternalArbCoordinator({
+    dataDir: extDir,
+    readAssetSources: readAssetSourcesReal,
+    readAutomatedDedupKeys: () => EMPTY_DEDUP,
+    now: () => clock,
+    fetcher: async () => jsonResp([]),
+    spacingMs: 0,
+  });
+
+  t.after(async () => {
+    await coord.drainClose();
+    assetStore.close();
+    rmSync(extDir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  await assetStore.connect({ exchange: 'binance', apiKey: 'synth-bn-k1', apiSecret: 'synth-bn-s1' });
+  const srcR1 = await readAssetSourcesReal();
+  assert.ok(srcR1.binance, '绑定 Binance R1 后应能读取只读凭据');
+  const wRow = coord.addWatchWallet({ address: SYNTH_WALLET_A, label: '故障测试', scopes: ['evm'] });
+
+  // 2. P1-2: 密钥文件缺失/无法解密时 readExternalArbSources 必须抛错，deleteWatchWallet 返回 503 且同步不误清既有 Binance 缓存
+  unlinkSync(keyPath);
+  await assert.rejects(() => readAssetSourcesReal(), '密钥文件缺失时 readExternalArbSources 必须抛错');
+  await assert.rejects(
+    () => coord.deleteWatchWallet({ id: wRow.id }),
+    (err: unknown) => (err as { status?: number; code?: string })?.status === 503 && (err as { code?: string })?.code === 'asset_sources_unavailable',
+  );
+
+  // 触发同步：资产源读取抛错时，不得误判为“Binance 已解绑”而清空已有缓存
+  await coord.triggerSync({ scope: 'ant-arb', lookbackDays: 30 });
+  await coord.waitForIdle?.();
+  const checkAfterErr = new ExternalArbStore(extDbPath);
+  try {
+    assert.equal(checkAfterErr.queryVenueFills('ant-arb', null, NOW_MS).length, 1, '资产源异常时绝不可误删已有 Binance 缓存');
+  } finally {
+    checkAfterErr.close();
+  }
+
+  // 3. P1-3: 恢复密钥文件并轮换到 R2 后，旧 R1 闭包调用 deniedAt/deny 绝不得污染 R2 的 historyGeneration 或重置 deniedAt
+  writeFileSync(keyPath, validKeyHex, { mode: 0o600 });
+  await assetStore.connect({ exchange: 'binance', apiKey: 'synth-bn-k2', apiSecret: 'synth-bn-s2' });
+  const srcR2 = await readAssetSourcesReal();
+  assert.ok(srcR2.binance && srcR2.binance.revision !== srcR1.binance.revision, '轮换后 R2 修订号必须不同于 R1');
+
+  clock += 60_000;
+  const r2DeniedTs = clock;
+  srcR2.binance.deny?.(new PositionsPermissionError('r2 permission denied'));
+  assert.equal(srcR2.binance.deniedAt?.(), r2DeniedTs, 'R2 拒权后 deniedAt 应记录当前时间');
+
+  // 旧 R1 句柄尝试探测与拒权
+  assert.equal(srcR1.binance.deniedAt?.(), Number.MAX_SAFE_INTEGER, '过期的 R1 句柄 deniedAt 应返回 MAX_SAFE_INTEGER');
+  clock += 10_000;
+  srcR1.binance.deny?.(new PositionsPermissionError('stale r1 denied'));
+  assert.equal(srcR2.binance.deniedAt?.(), r2DeniedTs, '旧 R1 deny() 绝不可覆写 R2 的 historyGeneration 或清零 R2 deniedAt');
+
+  // 4. P2-1: deleteWatchWallet 在 await readAssetSourcesStrict() 期间并发启动 sync，恢复后必须以 409 拒绝且保留观察地址
+  const raceDir = makeTmpDir('tp-ext-race-r2-');
+  let holdDeleteRead = false;
+  const deleteGate: { release: (() => void) | null } = { release: null };
+  let deleteReadEntered: (() => void) | null = null;
+  const deleteReadEnteredP = new Promise<void>(r => { deleteReadEntered = r; });
+
+  const syncGate: { release: (() => void) | null } = { release: null };
+  let syncFetchEntered: (() => void) | null = null;
+  const syncFetchEnteredP = new Promise<void>(r => { syncFetchEntered = r; });
+
+  const raceCoord = createExternalArbCoordinator({
+    dataDir: raceDir,
+    readAssetSources: async () => {
+      if (holdDeleteRead) {
+        holdDeleteRead = false;
+        deleteReadEntered?.();
+        await new Promise<void>(r => { deleteGate.release = r; });
+      }
+      return { evmWallets: [], hyperliquidAddresses: [], lighterAddresses: [], binance: null };
+    },
+    readAutomatedDedupKeys: () => EMPTY_DEDUP,
+    now: () => clock,
+    fetcher: async () => {
+      syncFetchEntered?.();
+      await new Promise<void>(r => { syncGate.release = r; });
+      return jsonResp([]);
+    },
+    spacingMs: 0,
+  });
+
+  try {
+    const raceWallet = raceCoord.addWatchWallet({ address: SYNTH_WALLET_B, label: '竞态观察地址', scopes: ['hyperliquid'] });
+    holdDeleteRead = true;
+    const delPromise = raceCoord.deleteWatchWallet({ id: raceWallet.id });
+    await deleteReadEnteredP;
+
+    // 趁 deleteWatchWallet 停在 await readAssetSourcesStrict()，并发启动同步任务
+    const syncStarted = await raceCoord.triggerSync({ scope: 'ant-arb', lookbackDays: 30 });
+    assert.equal(syncStarted.started, true);
+    await syncFetchEnteredP;
+
+    // 放行 deleteWatchWallet 的 readAssetSourcesStrict()，跨 await 复检必须返回 409 sync_in_progress
+    deleteGate.release?.();
+    await assert.rejects(
+      () => delPromise,
+      (err: unknown) => (err as { status?: number; code?: string })?.status === 409 && (err as { code?: string })?.code === 'sync_in_progress',
+    );
+    const raceReport = await raceCoord.readReport('30d');
+    assert.equal(raceReport.report.watchWallets.length, 1, '被 409 拦截的观察地址不得被删除');
+  } finally {
+    for (let i = 0; i < 10 && raceCoord.isRunning(); i++) {
+      syncGate.release?.();
+      await new Promise(r => setTimeout(r, 10));
+    }
+    await raceCoord.drainClose();
+    rmSync(raceDir, { recursive: true, force: true });
   }
 });

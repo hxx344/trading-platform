@@ -778,7 +778,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       }
     },
     async readExternalArbSources() {
-      const evmRes = await this.evmWalletAddresses().catch(() => ({ imported: false, wallets: [] }));
+      const evmRes = await this.evmWalletAddresses();
       const evmWallets: Array<{ label: string; address: string }> = [];
       for (const w of evmRes.wallets) {
         if (!w.unreadable && typeof w.address === 'string' && w.address) {
@@ -793,47 +793,53 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
         deniedAt?: () => number;
         deny?: (error?: unknown) => void;
       } | null = null;
-      try {
-        const savedBn = savedConnection('binance');
-        if (savedBn) {
-          const parsed = parseConnection(vault.unseal(savedBn.encrypted, 'binance'));
-          if (parsed.exchange === 'binance' && parsed.apiKey && parsed.apiSecret) {
-            const revision = revisionOf(savedBn.encrypted);
-            const dbRef = savedBn.database;
-            const liveDb = () => (handle === dbRef ? dbRef : null);
-            binance = {
-              credential: { apiKey: parsed.apiKey, apiSecret: parsed.apiSecret },
-              revision,
-              deniedAt: () => historyGeneration(liveDb, 'binance', revision, now).deniedAt,
-              deny: (error?: unknown) => {
-                historyGeneration(liveDb, 'binance', revision, now).deny(
-                  error instanceof PositionsPermissionError ? error : undefined,
-                );
-                binanceDeposits.reset();
-              },
-            };
-          }
-        }
-      } catch { /* ignore unreadable binance connection */ }
-      try {
-        if (attach() && handle) {
-          handle.snapshot(snap => {
-            if (!importInfo(snap)) return;
-            for (const ex of ['hyperliquid', 'rh-lighter'] as const) {
-              const row = connectionRow(snap, ex);
-              if (!row) continue;
-              try {
-                const parsed = parseConnection(vault.unseal(row.encrypted, ex));
-                if (parsed.exchange === 'hyperliquid' && parsed.walletAddress) {
-                  hyperliquidAddresses.push({ label: '资产 Hyperliquid 账户', address: parsed.walletAddress.toLowerCase() });
-                } else if (parsed.exchange === 'rh-lighter' && parsed.walletAddress) {
-                  lighterAddresses.push({ label: '资产 Lighter 账户', address: parsed.walletAddress.toLowerCase() });
-                }
-              } catch { /* ignore unreadable wallet */ }
+      const savedBn = savedConnection('binance');
+      if (savedBn) {
+        const parsed = parseConnection(vault.unseal(savedBn.encrypted, 'binance'));
+        if (parsed.exchange === 'binance' && parsed.apiKey && parsed.apiSecret) {
+          const revision = revisionOf(savedBn.encrypted);
+          const dbRef = savedBn.database;
+          const isCurrentRevision = (): boolean => {
+            if (handle !== dbRef) return false;
+            try {
+              const cur = savedConnection('binance');
+              return Boolean(cur && cur.database === dbRef && revisionOf(cur.encrypted) === revision);
+            } catch {
+              return false;
             }
-          });
+          };
+          const liveDb = () => (isCurrentRevision() ? dbRef : null);
+          binance = {
+            credential: { apiKey: parsed.apiKey, apiSecret: parsed.apiSecret },
+            revision,
+            deniedAt: () => (isCurrentRevision()
+              ? historyGeneration(liveDb, 'binance', revision, now).deniedAt
+              : Number.MAX_SAFE_INTEGER),
+            deny: (error?: unknown) => {
+              if (!isCurrentRevision()) return;
+              historyGeneration(liveDb, 'binance', revision, now).deny(
+                error instanceof PositionsPermissionError ? error : undefined,
+              );
+              binanceDeposits.reset();
+            },
+          };
         }
-      } catch { /* ignore snapshot failure */ }
+      }
+      if (attach() && handle) {
+        handle.snapshot(snap => {
+          if (!importInfo(snap)) return;
+          for (const ex of ['hyperliquid', 'rh-lighter'] as const) {
+            const row = connectionRow(snap, ex);
+            if (!row) continue;
+            const parsed = parseConnection(vault.unseal(row.encrypted, ex));
+            if (parsed.exchange === 'hyperliquid' && parsed.walletAddress) {
+              hyperliquidAddresses.push({ label: '资产 Hyperliquid 账户', address: parsed.walletAddress.toLowerCase() });
+            } else if (parsed.exchange === 'rh-lighter' && parsed.walletAddress) {
+              lighterAddresses.push({ label: '资产 Lighter 账户', address: parsed.walletAddress.toLowerCase() });
+            }
+          }
+        });
+      }
       return { evmWallets, hyperliquidAddresses, lighterAddresses, binance };
     },
     ownConnectionFlags() {

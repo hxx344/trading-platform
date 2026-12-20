@@ -555,6 +555,25 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
           if (error instanceof PositionsPermissionError) {
             store.purgeBinanceByCredentialRev(credentialRev);
             opts.onPermissionDenied?.(credentialRev, error);
+            const errText = errorSummary(error);
+            store.upsertCursor({
+              streamKey: permStreamKey,
+              strategy: 'shared',
+              venue: 'binance',
+              accountRef: 'asset:binance',
+              walletHash: null,
+              cursorMs: prevPerm?.cursorMs ?? 0,
+              coveredFromMs: 0,
+              cursorBlock: 0,
+              lastAttemptAt: nowMs,
+              lastSuccessAt: prevPerm?.lastSuccessAt ?? null,
+              cooldownUntil: 0,
+              status: 'permission_denied',
+              truncated: false,
+              recordCount: 0,
+              errorSummary: errText,
+              credentialRev,
+            });
             store.upsertCursor({
               streamKey: tradeKey,
               strategy: target.strategy,
@@ -570,7 +589,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               status: 'permission_denied',
               truncated: false,
               recordCount: savedCount,
-              errorSummary: errorSummary(error),
+              errorSummary: errText,
               credentialRev,
             });
             return;
@@ -741,6 +760,25 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
           if (error instanceof PositionsPermissionError) {
             store.purgeBinanceByCredentialRev(credentialRev);
             opts.onPermissionDenied?.(credentialRev, error);
+            const errText = errorSummary(error);
+            store.upsertCursor({
+              streamKey: permStreamKey,
+              strategy: 'shared',
+              venue: 'binance',
+              accountRef: 'asset:binance',
+              walletHash: null,
+              cursorMs: prevPerm?.cursorMs ?? 0,
+              coveredFromMs: 0,
+              cursorBlock: 0,
+              lastAttemptAt: fundAttemptAt,
+              lastSuccessAt: prevPerm?.lastSuccessAt ?? null,
+              cooldownUntil: 0,
+              status: 'permission_denied',
+              truncated: false,
+              recordCount: 0,
+              errorSummary: errText,
+              credentialRev,
+            });
             store.upsertCursor({
               streamKey: fundKey,
               strategy: target.strategy,
@@ -756,7 +794,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               status: 'permission_denied',
               truncated: false,
               recordCount: savedCount,
-              errorSummary: errorSummary(error),
+              errorSummary: errText,
               credentialRev,
             });
             return;

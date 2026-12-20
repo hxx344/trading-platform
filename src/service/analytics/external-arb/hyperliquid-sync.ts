@@ -310,6 +310,10 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       let backfillDone = !windows.some(w => w.isBackfill);
 
       for (const win of windows) {
+        if (pagesUsed >= MAX_PAGES) {
+          truncated = true;
+          break;
+        }
         let startTime = win.start;
         let winTruncated = false;
         for (; pagesUsed < MAX_PAGES; pagesUsed++) {
@@ -402,6 +406,10 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       let backfillDone = !windows.some(w => w.isBackfill);
 
       for (const win of windows) {
+        if (pagesUsed >= MAX_PAGES) {
+          truncated = true;
+          break;
+        }
         let startTime = win.start;
         let winTruncated = false;
         for (; pagesUsed < MAX_PAGES; pagesUsed++) {

@@ -532,6 +532,11 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
 
       // 若该地址同时属于自动发现源，按作用域独立判定，仅保留仍被自动发现源覆盖的作用域缓存
       const assetSources = await readAssetSourcesStrict();
+      // 跨 await 后复检隔离库与单飞状态，消除与并发 POST /sync 或 drainClose() 的 TOCTOU 窗口
+      const activeDb = requireStore();
+      if (inFlight) {
+        throw new ContractError(409, 'sync_in_progress', '外部套利同步任务正在进行中，请等待完成后再删除观察地址');
+      }
       const evm = new Set<string>();
       const hyperliquid = new Set<string>();
       const lighter = new Set<string>();
@@ -547,7 +552,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
         : (opts.configHyperliquidAddresses ?? []);
       for (const addr of configHlAddrs) addHash(hyperliquid, addr);
 
-      const ok = db.deleteWatchWallet(id, { evm, hyperliquid, lighter });
+      const ok = activeDb.deleteWatchWallet(id, { evm, hyperliquid, lighter });
       if (!ok) throw new ContractError(404, 'wallet_not_found', '未找到指定的观察地址');
       return { deleted: true, id };
     },

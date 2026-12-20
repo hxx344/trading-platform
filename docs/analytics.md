@@ -1,4 +1,4 @@
-# 策略级归因分析、组合绩效与统一执行质量（`#/analytics`，R3，回滚版本 `v0.334.1`）
+# 策略级归因分析、组合绩效与统一执行质量（`#/analytics`，R3，回滚版本 `v0.334.2`）
 
 ## 0. 外部与链上套利归因扩展（R3 前置设计声明）
 
@@ -25,7 +25,7 @@
 - **限流与分页截断（L093）**：遇 HTTP 429/418/-1003 或 Lighter 限流码时写入至少 60 秒冷却窗口；Hyperliquid/Binance/Ethereum 达到页数/请求预算上限时显式写 `truncated = 1` 并把归因行标为 `partial`，绝不谎称完整。
 - **单飞、超时与停服中止（L206）**：全局单飞锁 + 15 秒手动触发冷却（并发返回 `409 sync_in_progress`，冷却返回 `429 sync_cooldown`）；所有外网请求经仓库 `anySignal` 绑定总预算（90s）、单请求超时（10–15s）与停服 `AbortController`，`analytics.close()` 立即中止在途请求，模块开关经 `busy()` 防止同步期间热关闭。
 - **防误算与防双计**：单边存 USDC 的 Uniswap V4 LP 经 NFT `tokenId` 与池子关联全额纳入成本；CCIP / 跨链单边转出严格排除出已实现利润；未闭合 Morpho 负债绝不把借入 USDC 算成收益；卖出量超过本链成本池的部分标为「未配对卖出」不按 0 成本虚计利润；自动执行器钱包地址、链上 `txHash`、共用 Binance `STRCUSDT` 自动化 `orderId` 三层排重。
-- **回滚版本**：**`v0.334.1`**。主库无结构变更，切回 `v0.334.1` 后旧版自动忽略 `analytics-external-arb.sqlite` 即可完整无损回滚。
+- **回滚版本**：**`v0.334.2`**。主库无结构变更，切回 `v0.334.2` 后旧版自动忽略 `analytics-external-arb.sqlite` 即可完整无损回滚。
 
 ### 0.4 范围外事项
 
@@ -108,4 +108,4 @@
 - 路由：`#/analytics`，归属「总览与资产」工作区，名称「绩效归因」，总是显示。
 - 独立懒加载：`web/src/analytics/AnalyticsPage.tsx` + `web/src/analytics/ExternalArbPanel.tsx`（经 `memo` 隔离）+ `web/src/analytics/analytics-model.ts` + `web/src/analytics/external-arb-form.ts` + `web/src/analytics/analytics.css`，复用 `SvgPlot`（`tooltip={() => null}` + 联动读数条，保证 0 内联 `style=`、零新增 npm 依赖、`index.css` 0 增长与浏览器零直连外部接口）。
 - 「外部与链上套利深度拆解」面板提供三页签（`ANT 跨场所` / `Apyx 链上+STRC 对冲` / `观察地址与同步`），支持手动触发同步（自动轮询并在结束后联动刷新总览）、只读观察地址增删改与 `external-arb` CSV/JSON 导出；点击「策略级 PnL 归因拆解」中对应行可直达拆解页签。
-- **回滚**：所有外部同步缓存与只读观察地址均存放在独立 `analytics-external-arb.sqlite`，不改动任何现有交易主库表结构、配置格式或 systemd 单元；直接按常规升级流程切回基线版本 `v0.334.1` 即可完整回滚。
+- **回滚**：所有外部同步缓存与只读观察地址均存放在独立 `analytics-external-arb.sqlite`，不改动任何现有交易主库表结构、配置格式或 systemd 单元；直接按常规升级流程切回基线版本 `v0.334.2` 即可完整回滚。

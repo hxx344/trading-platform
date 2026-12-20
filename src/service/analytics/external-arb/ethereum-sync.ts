@@ -259,7 +259,7 @@ async function fetchExplorerAction(
     if (signal?.aborted) throw signal.reason ?? new Error('aborted');
     try {
       const all: unknown[] = [];
-      const seenKeys = new Set<string>();
+      let prevBoundaryCounts = new Map<string, number>();
       let truncated = false;
       let currentStartBlock = Math.max(0, startBlock);
       let maxBlock = currentStartBlock;
@@ -284,12 +284,26 @@ async function fetchExplorerAction(
         for (const item of batch) {
           const bn = isObj(item) ? Number(item.blockNumber ?? 0) : 0;
           if (Number.isFinite(bn) && bn > pageMaxBlock) pageMaxBlock = Math.trunc(bn);
+        }
+        const nextBoundaryCounts = new Map<string, number>();
+        for (const item of batch) {
+          const rawBn = isObj(item) ? Number(item.blockNumber ?? 0) : 0;
+          const bn = Number.isFinite(rawBn) ? Math.trunc(rawBn) : 0;
           const rk = explorerRowKey(action, item);
-          if (rk) {
-            if (seenKeys.has(rk)) continue;
-            seenKeys.add(rk);
+          if (iter > 0) {
+            if (bn < currentStartBlock) continue;
+            if (bn === currentStartBlock && rk) {
+              const rem = prevBoundaryCounts.get(rk) ?? 0;
+              if (rem > 0) {
+                prevBoundaryCounts.set(rk, rem - 1);
+                continue;
+              }
+            }
           }
           all.push(item);
+          if (bn === pageMaxBlock && rk) {
+            nextBoundaryCounts.set(rk, (nextBoundaryCounts.get(rk) ?? 0) + 1);
+          }
         }
         if (pageMaxBlock > maxBlock) maxBlock = pageMaxBlock;
         if (batch.length < PAGE_SIZE) {
@@ -301,8 +315,9 @@ async function fetchExplorerAction(
           safeMaxBlock = Math.max(startBlock, pageMaxBlock > currentStartBlock ? pageMaxBlock - 1 : currentStartBlock);
           break;
         }
-        // 下一轮从边界块 pageMaxBlock 开始，靠 seenKeys 去重避免丢同块其余日志
+        // 下一轮从边界块 pageMaxBlock 开始，仅对边界块按多重集频次去重，既不丢同块后续日志也不误删同页无 logIndex 的同额拆单
         currentStartBlock = pageMaxBlock;
+        prevBoundaryCounts = nextBoundaryCounts;
       }
       return { rows: all, truncated, maxBlock, safeMaxBlock };
     } catch (error) {

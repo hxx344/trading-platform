@@ -33,6 +33,12 @@ function seedExternalArbDb(dir) {
   });
   ext.upsertVenueFills([
     {
+      fillKey: 'bn:fill:old-strc', strategy: 'apyx-onchain-arb', venue: 'binance', accountRef: 'asset:binance',
+      walletHash: null, symbol: 'STRCUSDT', side: 'sell', qty: '2', price: '95', realizedPnlUsd: 17,
+      feeUsd: 1, feeAsset: 'USDT', orderId: '88009', txHash: null, tsMs: NOW_MS - 300 * DAY_MS,
+      sourceKind: 'fill', credentialRev: 'rev-web',
+    },
+    {
       fillKey: 'hl:fill:anth-1',
       strategy: 'ant-arb',
       venue: 'hyperliquid',
@@ -170,7 +176,7 @@ function seedExternalArbDb(dir) {
     },
     {
       walletHash: wHash, txHash: '0xweb_morpho', walletRef: '0x1111…1111', blockNumber: 1004,
-      tsMs: NOW_MS - DAY_MS, protocol: 'morpho_blue', action: 'borrow', methodId: null, toAddress: null,
+      tsMs: NOW_MS - 300 * DAY_MS, protocol: 'morpho_blue', action: 'borrow', methodId: null, toAddress: null,
       usdcDelta: 80000, apxDelta: 0, apyDelta: 0, otherTokenFlowsJson: '{}', ethGasEth: 0,
       ethPriceUsd: 3000, gasUsd: 0, ccipFlagged: false, automatedSource: null, txStatus: 1,
     },
@@ -502,7 +508,31 @@ describe('analytics page', { concurrency: 2 }, () => {
     await page.locator('[data-ext-tab="apyx-onchain-arb"]').click();
     await page.locator('[data-ext-panel="apyx-onchain-arb"]').waitFor();
 
-    await page.locator('[data-ext-lookback]').selectOption('365');
+    const windowSelect = page.locator('[data-ext-lookback]');
+    const oldHedge = page.locator('[data-ext-venue-row="binance:STRCUSDT"]');
+    assert.equal(await windowSelect.inputValue(), '30');
+    assert.equal(await oldHedge.count(), 0);
+    const summary = page.locator('[data-ext-panel="apyx-onchain-arb"] .an-ext-summary-grid');
+    assert.match(await summary.innerText(), /期内借入 \$0\.00/);
+    await windowSelect.selectOption('365');
+    await oldHedge.waitFor();
+    assert.match(await oldHedge.innerText(), /\+\$16\.00/);
+    assert.match(await summary.innerText(), /期内借入 \$80,000\.00/);
+    assert.equal(await page.locator('[data-analytics-range="30d"]').getAttribute('aria-pressed'), 'true');
+    await captureRhPanel(page, 'apyx-365.png');
+    const [wideDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.locator('[data-export-link="external-arb-json"]').click(),
+    ]);
+    assert.equal(wideDownload.suggestedFilename(), 'analytics-external-arb-365d.json');
+    const wideDir = mkdtempSync(join(tmpdir(), 'tp-arb-window-'));
+    t.after(() => rmSync(wideDir, { recursive: true, force: true }));
+    const target = join(wideDir, 'wide.json');
+    await wideDownload.saveAs(target);
+    const wide = JSON.parse(readFileSync(target, 'utf8'));
+    assert.equal(wide.range, '365d');
+    assert.ok(wide.rows.some(r => r.category === 'hedge_venue' && r.net_pnl_usd === 16));
+    assert.ok(wide.rows.some(r => r.venue_or_protocol === 'morpho_blue' && r.usdc_or_buy === 80000));
     const syncResp = page.waitForResponse(r => r.url().includes('/api/analytics/external-arb/sync') && r.request().method() === 'POST');
     await page.locator('[data-ext-sync-btn]').click();
     assert.equal((await syncResp).status(), 202);
@@ -541,6 +571,7 @@ describe('analytics page', { concurrency: 2 }, () => {
     await page.locator('[data-analytics-range="7d"]').click();
     await req7d;
     assert.equal(await page.locator('[data-analytics-range="7d"]').getAttribute('aria-pressed'), 'true');
+    assert.equal(await windowSelect.inputValue(), '7');
 
     // 验证 CSV 与 JSON 导出下载（严禁调用 download.path()，统一使用 download.saveAs 兼容远端 Playwright）
     const dlDir = mkdtempSync(join(tmpdir(), 'tp-analytics-dl-'));
@@ -580,6 +611,7 @@ describe('analytics page', { concurrency: 2 }, () => {
     const extCsvBody = readFileSync(extCsvTarget, 'utf8');
     assert.ok(extCsvBody.includes('ant-arb') || extCsvBody.includes('apyx-onchain-arb'));
     assert.ok(extCsvBody.includes('rh-lighter,Lighter RH ANT'));
+    assert.ok(!extCsvBody.includes('STRCUSDT'));
     assert.ok(!extCsvBody.includes(SYNTH_WATCH_A), '外部套利导出不得包含完整 EVM 地址');
   });
 

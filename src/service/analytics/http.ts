@@ -4,7 +4,7 @@
 import { ContractError } from '../../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleTextReply } from '../../module-routes.ts';
 import { formatAnalyticsExport } from './export.ts';
-import type { ExternalArbReport } from './external-arb/types.ts';
+import type { ExternalArbRange, ExternalArbReport } from './external-arb/types.ts';
 import {
   isAnalyticsExportFormat,
   isAnalyticsExportKind,
@@ -23,7 +23,7 @@ export interface AnalyticsHttpViews {
   overview(range: AnalyticsRange, signal: AbortSignal): Promise<AnalyticsOverviewReport>;
   attribution(range: AnalyticsRange, signal: AbortSignal): Promise<AttributionReport>;
   execution(range: AnalyticsRange, signal: AbortSignal): Promise<ExecutionQualityReport>;
-  externalArb?(range: AnalyticsRange, signal: AbortSignal): Promise<ExternalArbReport>;
+  externalArb?(range: ExternalArbRange, signal: AbortSignal): Promise<ExternalArbReport>;
   triggerExternalArbSync?(body: unknown): Promise<unknown>;
   addExternalArbWatchWallet?(body: unknown): Promise<unknown>;
   updateExternalArbWatchWallet?(body: unknown): Promise<unknown>;
@@ -59,6 +59,13 @@ function parseRangeParam(searchParams: URLSearchParams): AnalyticsRange {
     throw new ContractError(400, 'invalid_range', 'range 须为 7d、30d、90d 或 all');
   }
   return raw;
+}
+
+function parseExternalRange(searchParams: URLSearchParams): ExternalArbRange {
+  const raw = searchParams.get('range');
+  if (!raw) return '30d';
+  if (raw === '180d' || raw === '365d' || isAnalyticsRange(raw)) return raw;
+  throw new ContractError(400, 'invalid_range', '套利统计范围须为 7d、30d、90d、180d、365d 或 all');
 }
 
 function parseModuleParam(searchParams: URLSearchParams): AnalyticsModuleKey | null {
@@ -150,14 +157,13 @@ export function analyticsHttp(views: AnalyticsHttpViews | undefined): ModuleHttp
           requireSession(request, '组合绩效与归因导出仅对登录的页面会话开放');
           assertAllowedParams(request.url.searchParams, ['kind', 'range', 'format']);
           const kind = parseExportKind(request.url.searchParams);
-          const range = parseRangeParam(request.url.searchParams);
           const format = parseExportFormat(request.url.searchParams);
           if (!views) return unavailable();
-          const overview = await views.overview(range, request.signal);
-          const externalArb = kind === 'external-arb' && views.externalArb
-            ? await views.externalArb(range, request.signal)
-            : null;
-          const exported = formatAnalyticsExport(overview, kind, format, { externalArb });
+          const report = kind === 'external-arb'
+            ? await views.externalArb?.(parseExternalRange(request.url.searchParams), request.signal)
+            : await views.overview(parseRangeParam(request.url.searchParams), request.signal);
+          if (!report) return unavailable();
+          const exported = formatAnalyticsExport(report, kind, format);
           return {
             kind: 'text',
             status: 200,
@@ -178,7 +184,7 @@ export function analyticsHttp(views: AnalyticsHttpViews | undefined): ModuleHttp
         async handle(request) {
           requireSession(request, '外部与链上套利拆解仅对登录的页面会话开放');
           assertAllowedParams(request.url.searchParams, ['range']);
-          const range = parseRangeParam(request.url.searchParams);
+          const range = parseExternalRange(request.url.searchParams);
           if (!views || !views.externalArb) return unavailable();
           return ok(await views.externalArb(range, request.signal));
         },

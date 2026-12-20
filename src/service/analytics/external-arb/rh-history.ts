@@ -1,7 +1,7 @@
 // Robinhood Chain 公开账户流水。市场与账户编号来自同一份 RH /account，不跨网络推断。
 import { setTimeout as delay } from 'node:timers/promises';
 import { isObj, parseDecimalNum, type JsonObj } from '../types.ts';
-import { addressHash, type ExternalArbStore } from './store.ts';
+import { addressHash, type ExternalArbStore, type HistoryResume } from './store.ts';
 import type { SyncCursorRecord, VenueAccountSnapshotRow, VenueFillRow, VenueFundingRow } from './types.ts';
 
 const PAGE_SIZE = 100;
@@ -158,6 +158,32 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
     } else {
       params.set('market_ids', String(market));
     }
+    const readPage = async (query: URLSearchParams) => {
+      budget.remaining--;
+      if (opts.spacingMs !== 0) await delay(opts.spacingMs ?? 250, undefined, { signal });
+      const payload = await opts.read(kind, query);
+      signal?.throwIfAborted();
+      const rows = kind === 'trades' ? payload.trades : payload.position_fundings;
+      if (payload.code !== 200 || !Array.isArray(rows) || rows.length > Number(query.get('limit'))) {
+        throw new Error('invalid_history');
+      }
+      const records = rows.map(raw => {
+        if (!isObj(raw) || id(raw.market_id) !== String(market)
+            || (raw.market_symbol !== undefined && raw.market_symbol !== snapshot.symbol)
+            || (raw.symbol !== undefined && raw.symbol !== snapshot.symbol)
+            || (raw.market_kind !== undefined && raw.market_kind !== 'perps' && raw.market_kind !== 'perp')) {
+          throw new Error('wrong_market');
+        }
+        const at = timestamp(raw.timestamp);
+        return kind === 'trades' ? trade(raw, target, streamKey, at) : funding(raw, target, streamKey, at);
+      });
+      return { records, next: payload.next_cursor };
+    };
+    const rowKey = (row: VenueFillRow | VenueFundingRow) => 'fillKey' in row ? row.fillKey : row.fundingKey;
+    const save = (records: (VenueFillRow | VenueFundingRow)[]) => {
+      store.upsertVenueFills(records.filter(row => 'fillKey' in row));
+      store.upsertVenueFunding(records.filter(row => 'fundingKey' in row));
+    };
     const scan = async (lower: number, upper: number, continuation = false): Promise<number | null> => {
       const cursors = new Set<string>();
       const boundary = new Set<string>(continuation ? resume?.boundaryKeys : []);
@@ -169,52 +195,65 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
         cursors.add(resume.page);
         oldest = resume.frontier;
       }
+      let full: { query: URLSearchParams; keys: string[] } | undefined;
+      let previousPage: HistoryResume | undefined;
+      let expected: string | undefined;
+      let retried = false;
+      const validNext = (next: unknown): next is string =>
+        typeof next === 'string' && next.length > 0 && next.length <= 1024 && !cursors.has(next);
       while (budget.remaining > 0) {
-        budget.remaining--;
-        if (opts.spacingMs !== 0) await delay(opts.spacingMs ?? 250, undefined, { signal });
-        const payload = await opts.read(kind, params);
-        if (signal?.aborted) return null;
-        const rows = kind === 'trades' ? payload.trades : payload.position_fundings;
-        if (payload.code !== 200 || !Array.isArray(rows) || rows.length > PAGE_SIZE) throw new Error('invalid_history');
-        const fills: VenueFillRow[] = [], fundings: VenueFundingRow[] = [];
+        const { records, next } = await readPage(params);
+        const verified = expected !== undefined;
+        if (verified && (!records[0] || rowKey(records[0]) !== expected)) {
+          state.truncated = true;
+          state.errorSummary = '换页复核未找到原满页末笔，暂无法确认历史终点';
+          store.saveHistoryResume(streamKey, null);
+          return null;
+        }
+        expected = undefined;
         const countBefore = seen.size;
-        for (const raw of rows) {
-          if (!isObj(raw) || id(raw.market_id) !== String(market)
-              || (raw.market_symbol !== undefined && raw.market_symbol !== snapshot.symbol)
-              || (raw.symbol !== undefined && raw.symbol !== snapshot.symbol)
-              || (raw.market_kind !== undefined && raw.market_kind !== 'perps' && raw.market_kind !== 'perp')) {
-            throw new Error('wrong_market');
-          }
-          const at = timestamp(raw.timestamp);
+        const inWindow = records.filter(row => row.tsMs >= lower && row.tsMs <= upper);
+        for (const row of records) {
+          const at = row.tsMs;
           if (at > oldest) throw new Error('invalid_order');
           if (at < oldest) boundary.clear();
           oldest = at;
-          if (kind === 'trades') {
-            const row = trade(raw, target, streamKey, at);
-            if (at < lower || at > upper) continue;
-            // seen 仅判断翻页进度，同号记录交给账本逐条核对，避免静默跳过冲突金额。
-            fills.push(row);
-            seen.add(row.fillKey);
-            boundary.add(row.fillKey);
-          } else {
-            const row = funding(raw, target, streamKey, at);
-            if (at < lower || at > upper) continue;
-            fundings.push(row);
-            seen.add(row.fundingKey);
-            boundary.add(row.fundingKey);
-          }
+          if (at < lower || at > upper) continue;
+          seen.add(rowKey(row));
+          boundary.add(rowKey(row));
         }
-        store.upsertVenueFills(fills);
-        store.upsertVenueFunding(fundings);
+        save(inWindow);
         state.recordCount += seen.size - countBefore;
-        const next = payload.next_cursor;
+        const advanced = seen.size > countBefore;
         const terminal = next === undefined || next === null || next === '';
-        if (oldest < lower || (terminal && rows.length < PAGE_SIZE && (!cursors.size || seen.size > countBefore))) {
+        if (oldest < lower || (terminal && records.length < PAGE_SIZE
+            && (!cursors.size || advanced || (verified && records.length === 1)))) {
           return oldest < lower ? lower : 0;
         }
-        if (typeof next !== 'string' || !next || next.length > 1024 || cursors.has(next) || seen.size === countBefore) {
+        if (advanced) {
+          full = seen.size - countBefore === PAGE_SIZE ? { query: new URLSearchParams(params), keys: records.map(rowKey) } : undefined;
+        }
+        // 末页恰好用完预算时，下轮仍需有入口能核对这一满页。
+        if (full && !retried && budget.remaining < (advanced && validNext(next) ? 3 : 2)) break;
+        if (!validNext(next) || !advanced) {
+          // 整页结束后单独的空读或重复页不能证明历史终点。用不同页长重读这页，
+          // 前 99 条须逐笔一致，新游标还须独立读到原第 100 条。两次读取均计入原预算。
+          if (full && !retried && budget.remaining >= 2) {
+            retried = true;
+            const keys = full.keys;
+            full.query.set('limit', String(PAGE_SIZE - 1));
+            const probe = await readPage(full.query);
+            if (validNext(probe.next) && probe.records.length === PAGE_SIZE - 1
+                && probe.records.every((row, i) => rowKey(row) === keys[i])) {
+              save(probe.records);
+              expected = keys[PAGE_SIZE - 1];
+              cursors.add(probe.next);
+              params.set('cursor', probe.next);
+              continue;
+            }
+          }
           state.truncated = true;
-          state.errorSummary = terminal && rows.length === PAGE_SIZE
+          state.errorSummary = terminal && records.length === PAGE_SIZE
             ? '满页但缺少下一页标记，暂无法确认历史终点'
             : '分页未前进或游标异常，暂无法确认历史终点';
           store.saveHistoryResume(streamKey, null);
@@ -222,10 +261,13 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
         }
         cursors.add(next);
         params.set('cursor', next);
-        // 先保存本页证据，再记下一页。新一轮会把这次同步期间的新增记录单独补齐。
-        store.saveHistoryResume(streamKey, {
+        // 满页在下一页确实前进后才越过。中途断线也能重读最后的满页，避免只剩空页令牌。
+        const nextPage: HistoryResume = {
           fromMs: lower, untilMs: upper, frontier: oldest, page: next, boundaryKeys: [...boundary],
-        });
+        };
+        const checkpoint = full ? previousPage : nextPage;
+        if (checkpoint) store.saveHistoryResume(streamKey, checkpoint);
+        previousPage = nextPage;
       }
       state.truncated = true;
       state.errorSummary = '本轮页数已用完，下轮继续回补';

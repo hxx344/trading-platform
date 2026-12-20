@@ -1,5 +1,13 @@
 # 策略级归因分析、组合绩效与统一执行质量（`#/analytics`，R3，回滚版本 `v0.334.2`）
 
+## 外部套利统计时段与历史回补（R2，回滚版本 `v0.344.1`）
+
+- 面板的「统计与导出」初始跟随总览（默认近 30 天）。在此选择近 180 天或 365 天，立即按该时段读取本地 ANT、Apyx、STRC 并导出 CSV 或 JSON。顶部切换统计时段或从策略行跳转时重新跟随总览。账户参考快照与未匹配本金沿用原口径，快照不计入区间盈亏。
+- 「立即同步」标明回补天数。查看 7 天时回补 30 天，查看全部已同步记录时回补 365 天，其他时段按所选天数回补。切换时段本身不访问外部来源。升级后如曾经扩窗失败，可选 365 天再同步一次。
+- 手动请求 365 天时，在访问外部接口前为已发现的以太坊、Hyperliquid、RH 钱包和当前 Binance 修订下已有有效进度的流水登记目标。复用隔离库 `history_resume`，`until_ms = 0` 表示只有目标，没有分页证据。短窗后台任务接着回补，失败时不提前扩大覆盖，重试历史前缀时优先读取近期增量。未发现的来源、新接入或重新授权的 Binance 流仍须按实际覆盖核对。
+- RH 如果在 100 条满页后空读、游标停滞，或满页缺少后续令牌，在原 44 页预算内换用 99 条重读。按相同账户和市场核对前 99 条及随后原第 100 条的编号和账本内容，再依据有效短尾页、后续分页或越过窗口起点判定覆盖。未能复核、重复或冲突时保留缺口。跨轮可重读最后满页，按原编号去重。
+- 不变更交易、权限、配置或库结构。按原流程切回 `v0.344.1`，旧版统计仍跟随总览，可能需要再次手动回补。
+
 ## 外部套利同步缺口与链上流水识别（R2，回滚版本 `v0.341.0`）
 
 - 「ANT 跨场所」和「Apyx 链上 + STRC 对冲」分别显示 `warningsByStrategy` 里的本策略提示。共享来源的提示同时显示在两个页签。「观察地址与同步」和总览计数沿用去重后的全量 `warnings`。手动同步回执只表示任务已启动，收到对应任务结束的报表后再刷新总览。任务结束时仍可能有历史缺口。
@@ -89,12 +97,12 @@
 | `GET /api/analytics/overview` | `range=7d\|30d\|90d\|all`（默认 `30d`） | 返回组合绩效、策略级归因拆解（含 `ant-arb`/`apyx-onchain-arb`）、执行质量与外部套利摘要 |
 | `GET /api/analytics/attribution` | `range=7d\|30d\|90d\|all`、`module=<模块键>`（可选） | 返回全部或指定单个策略模块的 PnL 归因与模拟/实盘偏差 |
 | `GET /api/analytics/execution` | `range=7d\|30d\|90d\|all` | 返回跨策略执行质量明细与池化汇总 |
-| `GET /api/analytics/external-arb` | `range=7d\|30d\|90d\|all`（默认 `30d`） | 纯本地读取 `analytics-external-arb.sqlite`，返回 ANT 跨场所与 Apyx 链上+STRC 对冲深度拆解、观察地址与同步状态（0 外网请求） |
+| `GET /api/analytics/external-arb` | `range=7d\|30d\|90d\|180d\|365d\|all`（默认 `30d`） | 纯本地读取 `analytics-external-arb.sqlite`，返回 ANT 跨场所与 Apyx 链上+STRC 对冲深度拆解、观察地址与同步状态（0 外网请求） |
 | `POST /api/analytics/external-arb/sync` | JSON `{ scope?: 'all'\|'ant-arb'\|'apyx-onchain-arb', lookbackDays?: 30\|90\|180\|365 }` | 触发后台异步单飞拉取（返回 `202`；并发返回 `409`；15s 冷却内返回 `429`；不触发 Step-Up） |
 | `POST /api/analytics/external-arb/wallets` | JSON `{ address, label, scopes }`（**需 Step-Up**） | 添加只读观察地址（仅公开 0x 地址，上限 20 个，拒绝零地址与平台自动化热钱包/金库地址 `400 automated_wallet_conflict`） |
 | `POST /api/analytics/external-arb/wallets/update` | JSON `{ id, label?, scopes?, enabled? }`（**需 Step-Up**） | 修改只读观察地址备注、同步范围或启停状态 |
 | `POST /api/analytics/external-arb/wallets/delete` | JSON `{ id }`（**需 Step-Up**） | 删除只读观察地址并级联清理其专属缓存（保留仍被自动发现源共享的数据） |
-| `GET /api/analytics/export` | `kind=attribution\|daily\|execution\|external-arb`、`range=...`、`format=csv\|json`（默认 `csv`） | 下载 CSV 或 JSON 报表，带 `Content-Disposition: attachment`、`X-Analytics-Rows`、`X-Analytics-Truncated` 响应头 |
+| `GET /api/analytics/export` | `kind=attribution\|daily\|execution\|external-arb`、`range=...`、`format=csv\|json`（默认 `csv`） | 仅 `external-arb` 额外支持 `180d` 和 `365d`。下载 CSV 或 JSON 报表，带 `Content-Disposition: attachment`、`X-Analytics-Rows`、`X-Analytics-Truncated` 响应头 |
 
 ### 导出安全与上限
 

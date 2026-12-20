@@ -3,7 +3,7 @@
 // - 任一模块未记录的分项诚实输出 null，并在 dataQuality / notes 注明口径，绝不编造或静默填 0 冒充实测
 import { anySignal } from '../../any-signal.mjs';
 import { redactClientAddresses, redactDiagnostic } from '../../redact-diagnostic.ts';
-import type { ExternalArbOverviewBadge } from './external-arb/types.ts';
+import type { ExternalArbOverviewBadge, ExternalArbRange } from './external-arb/types.ts';
 
 export const ANALYTICS_RANGES = ['7d', '30d', '90d', 'all'] as const;
 export type AnalyticsRange = (typeof ANALYTICS_RANGES)[number];
@@ -217,10 +217,12 @@ export interface AnalyticsOverviewReport {
 
 export const DAY_MS = 86_400_000;
 
-export function rangeDays(range: AnalyticsRange): number | null {
+export function rangeDays(range: ExternalArbRange): number | null {
   if (range === '7d') return 7;
   if (range === '30d') return 30;
   if (range === '90d') return 90;
+  if (range === '180d') return 180;
+  if (range === '365d') return 365;
   return null;
 }
 
@@ -231,7 +233,7 @@ export function rangeHours(range: AnalyticsRange): number {
   return 365 * 24;
 }
 
-export function windowBounds(range: AnalyticsRange, nowMs: number): { windowStartMs: number | null; windowEndMs: number } {
+export function windowBounds(range: ExternalArbRange, nowMs: number): { windowStartMs: number | null; windowEndMs: number } {
   const days = rangeDays(range);
   return {
     windowStartMs: days === null ? null : nowMs - days * DAY_MS,

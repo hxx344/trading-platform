@@ -209,6 +209,68 @@ test('RH 缺历史、拒读、后页停滞、扩大窗口、归属错配与撤�
   } finally { db.close(); }
 });
 
+test('RH ANTHROPIC 第 11 个满页后空读，换页长复核末笔或继续向前，不凭空页、错位或循环声称完整', async t => {
+  for (const mode of ['end', 'more', 'missing', 'shift', 'loop', 'empty', 'conflict']) {
+    const rows = Array.from({ length: 1100 }, (_, i) => ({
+      ...closed, market_id: 38, market_symbol: 'ANTHROPIC', trade_id_str: String(1100 - i),
+      timestamp: NOW - DAY - Math.floor(i / 8),
+    }));
+    const extra = { ...rows[1099]!, trade_id_str: '0', timestamp: NOW - 2 * DAY };
+    const { coord, sync, calls } = fixture(t, (path, q) => {
+      if (path === 'account') return { code: 200, total: 1, accounts: [{ ...account, positions: [legacy] }] };
+      if (path === 'positionFunding') return { code: 200, position_fundings: Array.from({ length: 83 }, (_, i) =>
+        ({ ...payment, funding_id: i, market_id: 38, timestamp: payment.timestamp - i * 3600 })) };
+      const start = Number(q.get('cursor'));
+      const limit = Number(q.get('limit'));
+      const trades = rows.slice(start, start + limit);
+      if (start === 1100 && mode === 'loop') return { code: 200, trades: rows.slice(-1), next_cursor: '1100' };
+      if (start === 1099) {
+        if (mode === 'empty') return { code: 200, trades: [] };
+        if (mode === 'loop') return { code: 200, trades, next_cursor: '1099' };
+        if (mode === 'conflict') trades[0]!.price = '105';
+        if (mode === 'more') trades.push(extra);
+      }
+      if (mode === 'shift' && limit !== 100) trades[0] = { ...trades[0]!, trade_id_str: '123456' };
+      return { code: 200, trades, next_cursor: trades.length === limit && !(mode === 'missing' && start + limit === 1100)
+        ? String(start + limit) : null };
+    }, true);
+    await sync(365);
+    const { report, antRow } = await coord.readReport('30d');
+    const complete = ['end', 'more', 'missing'].includes(mode);
+    assert.equal(antRow.dataQuality, complete ? 'complete' : 'partial', mode);
+    assert.equal(antRow.tradeCount, mode === 'more' ? 1101 : 1100, mode);
+    assert.equal(report.antArb.venues[0]?.fundingCount, 83);
+    assert.equal(antRow.grossPnlUsd, (mode === 'more' ? 1101 : 1100) * 20);
+    assert.ok(calls.filter(p => p.endsWith('/trades')).length <= 14);
+  }
+});
+
+test('RH 扩窗先遇账户限流，自动重试跨过 44 页预算仍能复核整页终点', async t => {
+  let limited = true;
+  let reads = 0;
+  const { coord, sync, advance } = fixture(t, (path, q) => {
+    if (path === 'account') return limited ? new Response('', { status: 429 }) : { code: 200, total: 1, accounts: [account] };
+    if (path === 'positionFunding') return { code: 200, position_fundings: [payment] };
+    reads++;
+    const start = Number(q.get('cursor'));
+    const end = Math.min(4400, start + Number(q.get('limit')));
+    return { code: 200, trades: Array.from({ length: end - start }, (_, i) => ({
+      ...closed, timestamp: NOW - 300 * DAY - start - i, trade_id_str: String(start + i),
+    })), next_cursor: end - start === Number(q.get('limit')) ? String(end) : null };
+  }, true);
+  await sync(365);
+  limited = false;
+  advance(60_000);
+  await sync(180);
+  assert.ok(reads <= 44);
+  assert.equal((await coord.readReport('365d')).antRow.dataQuality, 'partial');
+  await sync(180);
+  const { antRow } = await coord.readReport('365d');
+  assert.equal(antRow.tradeCount, 4400);
+  assert.equal(antRow.dataQuality, 'complete');
+  assert.ok(reads < 52, '下轮从最后满页续读，未从头重扫');
+});
+
 test('RH 44 页耗尽后从落盘分页令牌续读，再补同步期间的新成交，令牌不外显', async t => {
   const pages: string[] = [];
   const { coord, sync, dir, advance } = fixture(t, (path, q) => {

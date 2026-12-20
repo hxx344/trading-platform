@@ -1634,6 +1634,23 @@ test('R3 回归：作用域过滤、同步中 409 拦截、按作用域保留自
   );
   const extResp = await getExt.handle(makeReq('session', '/api/analytics/external-arb?range=30d') as never);
   assert.ok('status' in extResp && extResp.status === 200);
+  for (const days of [180, 365]) {
+    const range = days + 'd';
+    const result = await getExt.handle(makeReq('session', '/api/analytics/external-arb?range=' + range) as never);
+    assert.ok('body' in result);
+    const body = result.body as { range: string; windowStartMs: number; windowEndMs: number };
+    assert.equal(body.range, range);
+    assert.equal(body.windowEndMs - body.windowStartMs, days * DAY_MS);
+    const csv = await findRoute('GET', '/api/analytics/export').handle(
+      makeReq('session', '/api/analytics/export?kind=external-arb&range=' + range) as never);
+    assert.ok('headers' in csv && csv.headers?.['content-disposition']?.includes('external-arb-' + range + '.csv'));
+  }
+  for (const url of ['external-arb?range=1y', 'external-arb?range=365d&range=7d', 'overview?range=365d',
+    'export?kind=attribution&range=365d', 'export?kind=external-arb&range=360d']) {
+    const path = '/api/analytics/' + url;
+    await assert.rejects(async () => findRoute('GET', path.split('?')[0]!).handle(makeReq('session', path) as never),
+      (err: unknown) => (err as { status?: number })?.status === 400);
+  }
 
   const postWallet = findRoute('POST', '/api/analytics/external-arb/wallets');
   const createdResp = await postWallet.handle(makeReq('session', '/api/analytics/external-arb/wallets', {

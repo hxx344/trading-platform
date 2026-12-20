@@ -5,11 +5,20 @@ import {
   buildDeleteWalletPayload,
   buildToggleWalletPayload,
   buildTriggerSyncPayload,
+  externalArbWindow,
   parseLookbackDays,
   streamStatusTone,
   toggleScopeSelection,
   validateWatchWalletDraft,
 } from '../src/analytics/external-arb-form.ts';
+
+test('外部套利统计与导出共用时段，手动同步只使用允许的回看天数', () => {
+  for (const days of [30, 90, 180, 365]) {
+    assert.deepEqual(externalArbWindow(String(days)), { range: `${days}d`, lookbackDays: days });
+  }
+  assert.deepEqual(externalArbWindow('7'), { range: '7d', lookbackDays: 30 });
+  assert.deepEqual(externalArbWindow('all'), { range: 'all', lookbackDays: 365 });
+});
 
 test('validateWatchWalletDraft: 规范化合法 EVM 地址并校验零地址/非法长度/备注/范围', () => {
   const ok = validateWatchWalletDraft({

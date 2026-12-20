@@ -1,13 +1,12 @@
 // 策略归因、组合日频与执行质量导出序列化（docs/analytics.md）：
 // - 严格 CSV 公式注入中和：拦截前导 = + - @ \t \r（含前导空白、Unicode 空白与换行后的公式前缀），并将内嵌 CR/LF 折平避免跨行伪造
 // - 强制 2,000 行 + 2 MiB 双上限（CSV 与 JSON 均受控），绝不泄露敏感凭据、完整 UID、钱包地址或绝对路径
-import type { ExternalArbReport } from './external-arb/types.ts';
+import type { ExternalArbRange, ExternalArbReport } from './external-arb/types.ts';
 import {
   sanitizeNote,
   type AnalyticsExportFormat,
   type AnalyticsExportKind,
   type AnalyticsOverviewReport,
-  type AnalyticsRange,
 } from './types.ts';
 
 export const ANALYTICS_EXPORT_MAX_ROWS = 2_000;
@@ -59,9 +58,8 @@ interface ExportTable {
 }
 
 function buildTable(
-  overview: AnalyticsOverviewReport,
+  overview: AnalyticsOverviewReport | ExternalArbReport,
   kind: AnalyticsExportKind,
-  externalArb?: ExternalArbReport | null,
 ): ExportTable {
   if (kind === 'external-arb') {
     const headers = [
@@ -71,7 +69,8 @@ function buildTable(
       'gas_eth', 'isolated', 'data_quality', 'note',
     ] as const;
     const rows: Array<Record<string, unknown>> = [];
-    if (externalArb) {
+    if ('antArb' in overview) {
+      const externalArb = overview;
       for (const v of externalArb.antArb.venues) {
         rows.push({
           strategy: 'ant-arb',
@@ -169,10 +168,11 @@ function buildTable(
           note: s.note ?? '',
         });
       }
-    }
+    } else throw new Error('缺少外部套利报表');
     return { headers, rows };
   }
 
+  if (!('attribution' in overview)) throw new Error('缺少绩效总览报表');
   if (kind === 'attribution') {
     const headers = [
       'module', 'label', 'enabled', 'paper_only', 'data_quality',
@@ -294,7 +294,7 @@ export function serializeAnalyticsCsv(
 }
 
 export function serializeAnalyticsJson(
-  meta: { exportedAt: number; kind: AnalyticsExportKind; range: AnalyticsRange },
+  meta: { exportedAt: number; kind: AnalyticsExportKind; range: ExternalArbRange },
   rows: ReadonlyArray<Record<string, unknown>>,
   options: { maxRows?: number; maxBytes?: number } = {},
 ): { json: string; rowCount: number; truncated: boolean } {
@@ -341,13 +341,14 @@ export function serializeAnalyticsJson(
 }
 
 export function formatAnalyticsExport(
-  overview: AnalyticsOverviewReport,
+  report: AnalyticsOverviewReport | ExternalArbReport,
   kind: AnalyticsExportKind,
   format: AnalyticsExportFormat,
   options: { maxRows?: number; maxBytes?: number; externalArb?: ExternalArbReport | null } = {},
 ): ExportResult {
-  const table = buildTable(overview, kind, options.externalArb);
-  const filename = `analytics-${kind}-${overview.range}.${format}`;
+  const source = kind === 'external-arb' ? options.externalArb ?? report : report;
+  const table = buildTable(source, kind);
+  const filename = `analytics-${kind}-${source.range}.${format}`;
 
   if (format === 'csv') {
     const { csv, rowCount, truncated } = serializeAnalyticsCsv(table.headers, table.rows, options);
@@ -361,7 +362,7 @@ export function formatAnalyticsExport(
   }
 
   const { json, rowCount, truncated } = serializeAnalyticsJson(
-    { exportedAt: overview.generatedAt, kind, range: overview.range },
+    { exportedAt: source.generatedAt, kind, range: source.range },
     table.rows,
     options,
   );

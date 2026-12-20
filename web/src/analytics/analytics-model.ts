@@ -12,6 +12,7 @@ import type {
 import type {
   DiscoveredSourceView,
   ExternalArbLookbackDays,
+  ExternalArbRange,
   ExternalArbReport,
   ExternalArbScope,
   ExternalArbSnapshotNote,
@@ -32,6 +33,7 @@ export type {
   DataQualityLevel,
   DiscoveredSourceView,
   ExternalArbLookbackDays,
+  ExternalArbRange,
   ExternalArbReport,
   ExternalArbScope,
   ExternalArbSnapshotNote,
@@ -66,13 +68,13 @@ export function analyticsOverviewPath(range: AnalyticsRange): string {
   return `/api/analytics/overview?range=${encodeURIComponent(range)}`;
 }
 
-export function analyticsExternalArbPath(range: AnalyticsRange): string {
+export function analyticsExternalArbPath(range: ExternalArbRange): string {
   return `/api/analytics/external-arb?range=${encodeURIComponent(range)}`;
 }
 
 export function analyticsExportUrl(
   kind: AnalyticsExportKind,
-  range: AnalyticsRange,
+  range: ExternalArbRange,
   format: AnalyticsExportFormat,
 ): string {
   return `/api/analytics/export?kind=${encodeURIComponent(kind)}&range=${encodeURIComponent(range)}&format=${encodeURIComponent(format)}`;
@@ -80,7 +82,7 @@ export function analyticsExportUrl(
 
 export function analyticsExportFilename(
   kind: AnalyticsExportKind,
-  range: AnalyticsRange,
+  range: ExternalArbRange,
   format: AnalyticsExportFormat,
 ): string {
   return `analytics-${kind}-${range}.${format}`;

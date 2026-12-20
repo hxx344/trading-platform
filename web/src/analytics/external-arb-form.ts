@@ -7,6 +7,7 @@ import {
   normalizeEvmAddress,
   type DiscoveredSourceView,
   type ExternalArbLookbackDays,
+  type ExternalArbRange,
   type ExternalArbScope,
   type ExternalArbStrategy,
   type SyncStreamStatus,
@@ -23,6 +24,13 @@ export const LOOKBACK_LABELS: Record<ExternalArbLookbackDays, string> = {
   180: '近 180 天',
   365: '近 365 天',
 };
+
+export function externalArbWindow(raw: string): { range: ExternalArbRange; lookbackDays: ExternalArbLookbackDays } {
+  if (raw === 'all') return { range: 'all', lookbackDays: 365 };
+  if (raw === '7') return { range: '7d', lookbackDays: 30 };
+  const lookbackDays = parseLookbackDays(raw);
+  return { range: `${lookbackDays}d`, lookbackDays };
+}
 
 export const SCOPE_LABELS: Record<ExternalArbScope, string> = {
   evm: '以太坊主网 LP / DeFi',

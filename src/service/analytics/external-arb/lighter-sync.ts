@@ -200,6 +200,8 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
       continue;
     }
     if (lookbackStartMs === undefined) continue;
+    const queued = venue === 'rh-lighter' ? store.historyResume(streamKey) : undefined;
+    const from = Math.min(lookbackStartMs, queued?.fromMs ?? lookbackStartMs);
     // 未分到分页预算的子账户保留原尝试时间，下一轮优先。
     const ordered = markets.map(market => ({
       market, at: Math.min(...RH_HISTORY.map(kind =>
@@ -208,9 +210,10 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
     for (const { market } of ordered) {
       if (signal?.aborted) return;
       await syncRhMarket(market, {
-        store, lookbackStartMs, budget, now, signal, spacingMs: opts.spacingMs,
+        store, lookbackStartMs: from, budget, now, signal, spacingMs: opts.spacingMs,
         read: (kind, params) => readPublic(opts, 'rh-lighter', kind, params),
       });
     }
+    if (queued && !signal?.aborted) store.saveHistoryResume(streamKey, null);
   }
 }

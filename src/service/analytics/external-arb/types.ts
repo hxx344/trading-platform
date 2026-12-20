@@ -8,6 +8,7 @@ export const EXTERNAL_ARB_SCHEMA_VERSION = 1;
 export const EXTERNAL_ARB_MAX_WATCH_WALLETS = 20;
 export const EXTERNAL_ARB_LOOKBACK_OPTIONS = [30, 90, 180, 365] as const;
 export type ExternalArbLookbackDays = (typeof EXTERNAL_ARB_LOOKBACK_OPTIONS)[number];
+export type ExternalArbRange = AnalyticsRange | '180d' | '365d';
 
 export const EXTERNAL_ARB_SCOPES = ['evm', 'hyperliquid', 'lighter'] as const;
 export type ExternalArbScope = (typeof EXTERNAL_ARB_SCOPES)[number];
@@ -285,7 +286,7 @@ export interface ExternalArbStrategySummary {
 
 export interface ExternalArbReport {
   generatedAt: number;
-  range: AnalyticsRange;
+  range: ExternalArbRange;
   windowStartMs: number | null;
   windowEndMs: number;
   syncState: ExternalArbSyncState;

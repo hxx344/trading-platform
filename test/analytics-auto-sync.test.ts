@@ -220,12 +220,54 @@ test('Ethereum 从 180 天边界开始，扩窗只补缺失前缀，查询失败
   assert.equal(store.getCursor(key)?.coveredFromMs, NOW - 180 * DAY);
   available = true;
   chainHead = 750;
-  await read(365);
+  await read(180); // 后台只带默认回看天数，仍须重试上一轮失败的手动扩窗
   chainHead = 800;
   await read(180);
-  assert.deepEqual(ranges, ['500-700', '200-500', '680-750', '730-800']);
+  assert.deepEqual(ranges, ['500-700', '680-750', '200-500', '730-800']);
   assert.equal(store.getCursor(key)?.cursorBlock, 800);
   assert.equal(store.getCursor(key)?.coveredFromMs, NOW - 365 * DAY);
+  assert.equal(store.historyResume(key), undefined);
+});
+
+test('手动扩窗首笔限流后重启，后台按原目标补齐 STRC、TWAP、资金费与未轮到的钱包', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-arb-retry-'));
+  let now = NOW;
+  let limited = false;
+  const starts: number[] = [];
+  const open = () => openAnalytics({
+    dataDir: dir, now: () => now, externalArbSpacingMs: 0,
+    externalArbFetcher: async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (limited) return new Response('', { status: 429 });
+      if (body.type === 'userFillsByTime' || body.type === 'userFunding') starts.push(body.startTime);
+      const fill = { coin: 'xyz:STRC', time: NOW - 300 * DAY, tid: 11, px: '90', sz: '1', side: 'B', fee: '0.2', closedPnl: '5' };
+      if (body.type === 'userTwapSliceFills') return Response.json([{ fill, twapId: 1 }]);
+      return Response.json([]);
+    },
+  });
+  let runtime = open();
+  t.after(async () => { await runtime.drainClose(); rmSync(dir, { recursive: true, force: true }); });
+  const coord = runtime.externalArb!;
+  coord.addWatchWallet({ address: wallet, scopes: ['hyperliquid'], label: '已有' });
+  await coord.triggerSync();
+  await coord.waitForIdle!();
+  coord.addWatchWallet({ address: '0x' + 'b'.repeat(40), scopes: ['hyperliquid'], label: '新增' });
+  now += TEN_MIN;
+  const goal = now - 365 * DAY;
+  limited = true;
+  await coord.triggerSync({ lookbackDays: 365 });
+  await coord.waitForIdle!();
+  await runtime.drainClose();
+  limited = false;
+  now += TEN_MIN;
+  runtime = open();
+  await runtime.module.run!(context(async () => runtime.module.beginStop!()));
+  assert.equal(starts.filter(at => at === goal).length, 4);
+  const report = (await runtime.externalArb!.readReport('all')).report;
+  assert.equal(report.apyxOnchainArb.hedgeVenues[0]?.twapFillCount, 2);
+  const streams = report.syncState.streams.filter(s => !s.streamKey.includes(':portfolio:'));
+  assert.equal(streams.length, 6);
+  assert.ok(streams.every(s => s.coveredFromMs === goal && s.status === 'ok'));
 });
 
 test('以太坊截断按共同安全块续读，总超时保留缺口和进度', async t => {
@@ -450,6 +492,7 @@ test('Binance 在途失效立即停止，拒权后的同修订恢复重读全窗
         enableMargin: false, permitsUniversalTransfer: false, enablePortfolioMarginTrading: false,
       }, { headers: { date: new Date(now).toUTCString() } });
       history.push(u);
+      if (mode === 'prefixFailure') return new Response('', { status: 503 });
       if (mode === 'changed') deniedAt = Number.MAX_SAFE_INTEGER;
       if (mode === 'revoked') deniedAt = now;
       if (u.pathname.endsWith('/' + mode)) return Response.json({ code: -2014 }, { status: 401 });
@@ -462,15 +505,24 @@ test('Binance 在途失效立即停止，拒权后的同修订恢复重读全窗
   const db = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
   t.after(async () => { await runtime.drainClose(); db.close(); rmSync(dir, { recursive: true, force: true }); });
   const coord = runtime.externalArb!;
-  const sync = async (phase: string) => {
+  const sync = async (phase: string, lookbackDays: 30 | 180 | 365 = 30) => {
     history.length = 0;
     mode = phase;
     now += 60_000;
-    await coord.triggerSync({ scope: 'apyx-onchain-arb', lookbackDays: 30 });
+    await coord.triggerSync({ scope: 'apyx-onchain-arb', lookbackDays });
     await coord.waitForIdle!();
   };
   await sync('ok');
   assert.ok((await coord.readReport('30d')).apyxOnchainRow.enabled);
+  await sync('prefixFailure', 365);
+  const goal = now - 365 * DAY;
+  await sync('ok', 180);
+  assert.ok(Number(history[0]!.searchParams.get('startTime')) > goal, '重试前缀之前先取得最新 STRC 成交');
+  for (const scope of ['um', 'pm-um']) for (const stream of ['trades', 'funding']) {
+    const key = `bn:${scope}:${stream}:STRCUSDT`;
+    assert.equal(db.getCursor(key)?.coveredFromMs, goal);
+    assert.equal(db.historyResume(key), undefined);
+  }
   const disabled = openAnalytics({ dataDir: dir, now: () => now });
   try {
     assert.equal((await disabled.externalArb!.readReport('30d')).apyxOnchainRow.enabled, false);
@@ -481,7 +533,7 @@ test('Binance 在途失效立即停止，拒权后的同修订恢复重读全窗
   assert.equal(Number(history[0]!.searchParams.get('startTime')), now - 30 * DAY);
   for (const reason of ['userTrades', 'income', 'revoked', 'changed']) {
     const previous = db.getCursor('bn:pm-um:trades:STRCUSDT')!;
-    await sync(reason);
+    await sync(reason, 365);
     if (reason === 'revoked' || reason === 'changed') assert.equal(history.length, 1);
     assert.equal(db.queryVenueFills('apyx-onchain-arb', null, now).length, 0);
     assert.equal(db.getCursor('bn:permissions:asset')?.status, 'permission_denied');

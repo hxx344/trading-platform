@@ -26,15 +26,13 @@ import {
   formatSignedUsd,
   formatUsd,
   valueTone,
-  type AnalyticsRange,
-  type ExternalArbLookbackDays,
+  type ExternalArbRange,
   type ExternalArbReport,
   type ExternalArbScope,
   type ExternalArbSnapshotNote,
   type ExternalArbVenueBreakdown,
 } from './analytics-model.ts';
 import {
-  DEFAULT_EXTERNAL_ARB_LOOKBACK_DAYS,
   DEFAULT_WATCH_WALLET_SCOPES,
   DISCOVERED_KIND_LABELS,
   EXTERNAL_ARB_LOOKBACK_OPTIONS,
@@ -46,7 +44,7 @@ import {
   buildDeleteWalletPayload,
   buildToggleWalletPayload,
   buildTriggerSyncPayload,
-  parseLookbackDays,
+  externalArbWindow,
   streamStatusTone,
   toggleScopeSelection,
   validateWatchWalletDraft,
@@ -55,7 +53,8 @@ import {
 export type ExternalArbTab = 'ant-arb' | 'apyx-onchain-arb' | 'wallets';
 
 export interface ExternalArbPanelProps {
-  range: AnalyticsRange;
+  range: ExternalArbRange;
+  onRangeChange: (range: ExternalArbRange) => void;
   activeTab: ExternalArbTab;
   onTabChange: (tab: ExternalArbTab) => void;
   onExpired: () => void;
@@ -203,12 +202,14 @@ function SnapshotTable({
 
 export const ExternalArbPanel = memo(function ExternalArbPanel({
   range,
+  onRangeChange,
   activeTab,
   onTabChange,
   onExpired,
   onOverviewRefresh,
 }: ExternalArbPanelProps) {
-  const [lookbackDays, setLookbackDays] = useState<ExternalArbLookbackDays>(DEFAULT_EXTERNAL_ARB_LOOKBACK_DAYS);
+  const selected = range === 'all' ? range : range.slice(0, -1);
+  const { lookbackDays } = externalArbWindow(selected);
   const [addrInput, setAddrInput] = useState('');
   const [labelInput, setLabelInput] = useState('');
   const [scopeInput, setScopeInput] = useState<ExternalArbScope[]>([...DEFAULT_WATCH_WALLET_SCOPES]);
@@ -398,18 +399,20 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
           <span className={`an-pill ${statusPill.cls}`} data-ext-sync-pill="">{statusPill.text}</span>
         </h2>
         <div className="an-panel-actions">
-          <label className="visually-hidden" htmlFor="an-ext-lookback">手动同步回看天数</label>
+          <label className="muted" htmlFor="an-ext-lookback">统计与导出</label>
           <select
             id="an-ext-lookback"
             className="an-ext-select"
-            value={lookbackDays}
-            disabled={inProgress || busyAction !== null}
-            onChange={e => setLookbackDays(parseLookbackDays(e.target.value))}
+            value={selected}
+            disabled={busyAction !== null}
+            onChange={e => onRangeChange(externalArbWindow(e.target.value).range)}
             data-ext-lookback=""
           >
+            <option value="7">近 7 天</option>
             {EXTERNAL_ARB_LOOKBACK_OPTIONS.map(days => (
               <option key={days} value={days}>{LOOKBACK_LABELS[days]}</option>
             ))}
+            <option value="all">全部已同步</option>
           </select>
           <button
             type="button"
@@ -419,7 +422,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
             data-ext-sync-btn=""
           >
             <RefreshCw size={13} aria-hidden="true" />
-            {inProgress || busyAction === 'sync' ? '同步中…' : '立即同步'}
+            {inProgress || busyAction === 'sync' ? '同步中…' : `立即同步 ${lookbackDays} 天`}
           </button>
           <a
             className="an-export-btn"

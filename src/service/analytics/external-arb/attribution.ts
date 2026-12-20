@@ -6,7 +6,6 @@ import {
   round2,
   round4,
   windowBounds,
-  type AnalyticsRange,
   type DataQualityLevel,
   type StrategyAttributionRow,
 } from '../types.ts';
@@ -19,6 +18,7 @@ import type {
   DiscoveredSourceView,
   ExternalArbDedupKeys,
   ExternalArbOverviewBadge,
+  ExternalArbRange,
   ExternalArbReport,
   ExternalArbSnapshotNote,
   ExternalArbStrategy,
@@ -952,7 +952,7 @@ function aggregateOnchainLegs(
 export interface BuildExternalArbReportInput {
   store: ExternalArbStore | null;
   storeError: string | null;
-  range: AnalyticsRange;
+  range: ExternalArbRange;
   nowMs: number;
   inProgress: boolean;
   lastRunAt: number | null;

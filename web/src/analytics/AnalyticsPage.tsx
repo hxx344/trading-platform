@@ -38,6 +38,7 @@ import {
   valueTone,
   type AnalyticsOverviewReport,
   type AnalyticsRange,
+  type ExternalArbRange,
   type PortfolioDailyPoint,
 } from './analytics-model.ts';
 import { clock } from '../labels.ts';
@@ -114,6 +115,7 @@ function DrawdownReadout({ series, hover }: { series: readonly PortfolioDailyPoi
 
 export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
   const [range, setRange] = useState<AnalyticsRange>('30d');
+  const [extRange, setExtRange] = useState<ExternalArbRange>(range);
   const [showAllAttr, setShowAllAttr] = useState(false);
   const [showAllExec, setShowAllExec] = useState(false);
   const [extTab, setExtTab] = useState<ExternalArbTab>('apyx-onchain-arb');
@@ -121,9 +123,10 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
   const [hover] = useState(createHoverStore);
 
   const focusExternalArb = useCallback((tab: ExternalArbTab) => {
+    setExtRange(range);
     setExtTab(tab);
     extSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }, []);
+  }, [range]);
 
   const path = useMemo(() => analyticsOverviewPath(range), [range]);
   const res = useLiveResource<AnalyticsOverviewReport>(path, {
@@ -202,7 +205,7 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
                 className={`an-range-btn${range === opt.value ? ' active' : ''}`}
                 aria-pressed={range === opt.value}
                 data-analytics-range={opt.value}
-                onClick={() => setRange(opt.value)}
+                onClick={() => { setRange(opt.value); setExtRange(opt.value); }}
               >
                 {opt.label}
               </button>
@@ -546,7 +549,8 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
       {/* 外部与链上套利深度拆解面板 */}
       <div ref={extSectionRef}>
         <ExternalArbPanel
-          range={range}
+          range={extRange}
+          onRangeChange={setExtRange}
           activeTab={extTab}
           onTabChange={setExtTab}
           onExpired={onExpired}

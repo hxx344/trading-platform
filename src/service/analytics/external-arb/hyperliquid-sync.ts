@@ -263,6 +263,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
         errorSummary: res.truncated ? '达到单轮分页上限或同毫秒满页，历史记录可能截断（L093）' : null,
         credentialRev: null,
       });
+      if (!res.truncated && store.historyResume(streamKey)?.untilMs === 0) store.saveHistoryResume(streamKey, null);
     } catch (error) {
       if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return;
       const saved = store.getCursor(streamKey);
@@ -334,7 +335,8 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
             break;
           }
           if (pageMaxTs > win.end) throw new Error('Hyperliquid 返回越界历史');
-          checkpoint('fills', prev, from, Math.max(startTime, pageMaxTs), win.isBackfill, seenKeys.size);
+          const left = win.isBackfill || backfillDone ? from : prev?.coveredFromMs || prev?.cursorMs || from;
+          checkpoint('fills', prev, left, Math.max(startTime, pageMaxTs), win.isBackfill, seenKeys.size);
           if (pagesUsed === MAX_PAGES - 1 || pageMaxTs <= startTime) {
             truncated = true;
             winTruncated = true;
@@ -371,12 +373,13 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       const raw = await postHl({ type: 'userTwapSliceFills', user: address }, fetcher, signal);
       if (!Array.isArray(raw)) throw new Error('Hyperliquid userTwapSliceFills 返回格式异常');
       const parsed: VenueFillRow[] = [];
-      const covered = prev?.coveredFromMs || lookbackStartMs;
-      const recent = prev?.cursorMs ? prev.cursorMs - OVERLAP_MS : lookbackStartMs;
+      const from = Math.min(lookbackStartMs, store.historyResume(`hl:twap:${wHash}`)?.fromMs ?? lookbackStartMs);
+      const covered = prev?.coveredFromMs || from;
+      const recent = prev?.cursorMs ? prev.cursorMs - OVERLAP_MS : from;
       let maxTs = prev?.cursorMs ?? 0;
       for (const item of raw) {
         const row = parseHlFill(item, wHash, accountRef, 'twap_slice');
-        if (row && (row.tsMs >= recent || (row.tsMs >= lookbackStartMs && row.tsMs < covered))) {
+        if (row && (row.tsMs >= recent || (row.tsMs >= from && row.tsMs < covered))) {
           parsed.push(row);
           if (row.tsMs > maxTs) maxTs = row.tsMs;
         }
@@ -385,7 +388,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       return {
         recordCount: parsed.length,
         nextCursorMs: Math.max(maxTs, now()),
-        nextCoveredFromMs: Math.min(covered, lookbackStartMs),
+        nextCoveredFromMs: Math.min(covered, from),
         truncated: raw.length >= FILLS_PAGE_CAP,
       };
     });
@@ -437,7 +440,8 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
             break;
           }
           if (pageMaxTs > win.end) throw new Error('Hyperliquid 返回越界历史');
-          checkpoint('funding', prev, from, Math.max(startTime, pageMaxTs), win.isBackfill, seenKeys.size);
+          const left = win.isBackfill || backfillDone ? from : prev?.coveredFromMs || prev?.cursorMs || from;
+          checkpoint('funding', prev, left, Math.max(startTime, pageMaxTs), win.isBackfill, seenKeys.size);
           if (pagesUsed === MAX_PAGES - 1 || pageMaxTs <= startTime) {
             truncated = true;
             winTruncated = true;

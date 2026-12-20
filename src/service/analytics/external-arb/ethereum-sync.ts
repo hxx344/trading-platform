@@ -9,7 +9,7 @@ import { readJsonResponse } from '../../../vendor/response.mjs';
 import Decimal from '../../../vendor/decimal.mjs';
 import { errorSummary, isObj, round4, strOrNull } from '../types.ts';
 import { addressHash, type ExternalArbStore } from './store.ts';
-import { savePrefix } from './time-windows.ts';
+import { queueHistoryStart, savePrefix } from './time-windows.ts';
 import {
   maskEvmAddress,
   type ExternalArbDedupKeys,
@@ -898,11 +898,23 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     const prevBlock = prev?.cursorBlock ?? 0;
     const resume = store.historyResume(streamKey);
     const requested = opts.lookbackStartMs ?? 0;
-    let coveredFromMs = prevBlock ? prev?.coveredFromMs ?? 0 : requested;
     const fromMs = Math.min(requested, resume?.fromMs ?? requested);
+    let coveredFromMs = prevBlock ? prev?.coveredFromMs ?? 0 : fromMs;
     let count = 0;
     let pending = false;
+    const startBlock = prevBlock ? Math.max(0, prevBlock - (prev?.truncated ? 0 : REORG_OVERLAP_BLOCKS))
+      : fromMs ? await resolveBlock(fromMs) : 0;
+    const endMs = requested ? Math.floor(attemptAt / 60_000) * 60_000 - 60_000 : attemptAt;
+    const readHead = async () => {
+      const endBlock = requested ? await resolveBlock(endMs) : undefined;
+      if (endBlock !== undefined && endBlock < prevBlock) throw new Error('Ethereum 浏览器区块进度倒退');
+      if (endBlock !== undefined && endBlock < startBlock) throw new Error('Ethereum 浏览器返回无效区块范围');
+      return { endBlock, head: await readWindow(startBlock, endBlock) };
+    };
+    const retrying = fromMs < requested && (prev?.status === 'error' || prev?.status === 'rate_limited');
+    const latest = retrying ? await readHead() : undefined;
     if (fromMs > 0 && fromMs < coveredFromMs) {
+      queueHistoryStart(store, streamKey, fromMs);
       const left = resume?.fromMs === fromMs && resume.untilMs === coveredFromMs
         ? resume.frontier : await resolveBlock(fromMs);
       const right = await resolveBlock(coveredFromMs);
@@ -919,14 +931,8 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
         if (prev) savePrefix(store, prev, fromMs, null);
       }
     }
-    const startBlock = prevBlock ? Math.max(0, prevBlock - (prev?.truncated ? 0 : REORG_OVERLAP_BLOCKS))
-      : requested ? await resolveBlock(requested) : 0;
     // 固定一轮可验证的结束块。即使钱包没有交易，也能从本轮结束位置继续。
-    const endMs = requested ? Math.floor(attemptAt / 60_000) * 60_000 - 60_000 : attemptAt;
-    const endBlock = requested ? await resolveBlock(endMs) : undefined;
-    if (endBlock !== undefined && endBlock < prevBlock) throw new Error('Ethereum 浏览器区块进度倒退');
-    if (endBlock !== undefined && endBlock < startBlock) throw new Error('Ethereum 浏览器返回无效区块范围');
-    const head = await readWindow(startBlock, endBlock);
+    const { endBlock, head } = latest ?? await readHead();
     const { nftFailed, nftErrorMsg } = head;
     const truncated = pending || head.truncated;
     store.upsertCursor({
@@ -951,7 +957,9 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
           : null,
       credentialRev: null,
     });
-    if (resume && !pending) store.saveHistoryResume(streamKey, null);
+    if (resume && !pending && (!head.truncated || prevBlock > 0 || head.nextCursorBlock > 0)) {
+      store.saveHistoryResume(streamKey, null);
+    }
   } catch (error) {
     if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return;
     const rateLimited = error instanceof ExplorerRateLimitError;

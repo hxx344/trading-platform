@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { anySignal } from '../../../any-signal.mjs';
 import { ContractError } from '../../../contracts.ts';
 import type { RunContext } from '../../../executor-module.ts';
-import { boundedLocalRead, DAY_MS, errorSummary, sanitizeNote, type AnalyticsRange, type StrategyAttributionRow } from '../types.ts';
+import { boundedLocalRead, DAY_MS, errorSummary, sanitizeNote, type StrategyAttributionRow } from '../types.ts';
 import { buildExternalArbReport } from './attribution.ts';
 import { syncBinanceExternalArb } from './binance-sync.ts';
 import { syncEthereumAddress } from './ethereum-sync.ts';
@@ -14,6 +14,7 @@ import { syncHyperliquidAddress } from './hyperliquid-sync.ts';
 import { syncLighterAddress } from './lighter-sync.ts';
 import { ALL_SOURCES, AutoSyncSchedule, recordStreamFailures, type SyncSource } from './schedule.ts';
 import { addressHash, ExternalArbStore } from './store.ts';
+import { queueHistoryStart } from './time-windows.ts';
 import {
   EXTERNAL_ARB_DB_FILE,
   EXTERNAL_ARB_LOOKBACK_OPTIONS,
@@ -26,6 +27,7 @@ import {
   type ExternalArbDedupKeys,
   type ExternalArbLookbackDays,
   type ExternalArbOverviewBadge,
+  type ExternalArbRange,
   type ExternalArbReport,
   type ExternalArbScope,
   type ExternalArbStrategy,
@@ -59,7 +61,7 @@ export interface ExternalArbCoordinator {
   beginStop(): void;
   isAvailable(): boolean;
   isRunning(): boolean;
-  readReport(range: AnalyticsRange): Promise<{
+  readReport(range: ExternalArbRange): Promise<{
     report: ExternalArbReport;
     antRow: StrategyAttributionRow;
     apyxOnchainRow: StrategyAttributionRow;
@@ -277,6 +279,37 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
       scope === 'all' ? ['ant-arb', 'apyx-onchain-arb'] : [scope],
     );
 
+    // 自动轮次默认只看 180 天。更早的手动目标在外部请求前登记，覆盖首批限流及未轮到的流。
+    if (lookbackDays > 180) {
+      for (const address of targets.hyperliquid) {
+        const walletHash = addressHash(address);
+        for (const kind of ['fills', 'twap', 'funding']) {
+          queueHistoryStart(db, `hl:${kind}:${walletHash}`, lookbackStartMs, {
+            walletHash, accountRef: maskEvmAddress(address), strategy: 'shared', venue: 'hyperliquid',
+          });
+        }
+      }
+      if (strategies.has('apyx-onchain-arb')) for (const address of targets.evm) {
+        const walletHash = addressHash(address);
+        queueHistoryStart(db, `eth:mainnet:${walletHash}`, lookbackStartMs, {
+          walletHash, accountRef: maskEvmAddress(address), strategy: 'apyx-onchain-arb', venue: 'ethereum',
+        });
+      }
+      if (strategies.has('ant-arb')) for (const address of targets.lighter) {
+        const walletHash = addressHash(address);
+        queueHistoryStart(db, `rh-lighter:account:${walletHash}`, lookbackStartMs, {
+          walletHash, accountRef: maskEvmAddress(address), strategy: 'shared', venue: 'rh-lighter',
+        });
+      }
+      const bn = assetSources.binance;
+      if (bn) for (const stream of db.listCursors()) {
+        if (stream.venue === 'binance' && stream.credentialRev === bn.revision && stream.cursorMs > 0
+            && stream.strategy !== 'shared' && strategies.has(stream.strategy)
+            && stream.status !== 'idle' && stream.status !== 'permission_denied') {
+          queueHistoryStart(db, stream.streamKey, lookbackStartMs);
+        }
+      }
+    }
     const tasks: Array<Promise<void>> = [];
     const collect = (source: SyncSource, work: () => Promise<void>) => {
       if (!due.has(source)) return;
@@ -409,7 +442,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     isAvailable: () => !closed && store !== null,
     isRunning: () => inFlight !== null,
 
-    async readReport(range: AnalyticsRange) {
+    async readReport(range: ExternalArbRange) {
       const dedupKeys = readDedupKeys();
       const { sources: assetSources, ok } = await readAssetSourcesSafe();
       const discoveredSources = buildDiscoveredViews(assetSources, dedupKeys.walletAddresses);

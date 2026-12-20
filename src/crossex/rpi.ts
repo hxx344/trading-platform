@@ -952,7 +952,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     activeEvaluate = evaluateLiveMarket;
     activeClearChase = clearChase;
 
-    const monitor = () => {
+    const monitor = (periodic = false) => {
       const s = book.state;
       if (s.job?.pending?.text !== maker.text) return;
       const e = book.evidence;
@@ -963,10 +963,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       else if (now() >= deadline) withdraw('ttl');
       else if (now() >= expires || now() < s.pendingAt!) withdraw('adverse');
       else if (exposedAt !== undefined && now() - exposedAt >= MAKER_DUST_MS) withdraw('dust');
-      else if (queuePricing && !catchUp && orderActive && !withdrawing && !hedging && !needsLookup() &&
-          !s.job.ioc && gap(s).isZero() && pace(now())?.catchUp) evaluateLiveMarket();
+      // 静盘补评只由定时器触发。成交循环调用 monitor 时只做既有保护，不在发对冲前评估追价。
+      else if (periodic && queuePricing && !catchUp && orderActive && !withdrawing && !hedging &&
+          exposedAt === undefined && !s.job.ioc && !needsLookup() && pace(now())?.catchUp) evaluateLiveMarket();
     };
-    const watchdog = setInterval(monitor, 100);
+    const watchdog = setInterval(() => monitor(true), 100);
 
     const identified = (o: Order) => {
       verified = o;

@@ -2419,16 +2419,22 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   await ticket.getByText(/当前总计主腿 307\.6 股 KORU（挂单腿总计约 46\.1 股 EWY，按 1:3 名义）。实际金额随成交价变化。/).waitFor();
   await ticket.getByText(/当前每批上限折算主腿 15\.3 股 KORU，单批挂单腿 2\.2 股 EWY。/).waitFor();
 
-  // 发起预览并核对请求载荷与预览锁定文案
+  // 15.3 × 6.5 × 3 对应 298.35 USD，2.2 × 130 仅 286 USD，偏离超过 2%。
+  await ticket.getByText(/本批后名义偏离超过 2%/).waitFor();
+  const previewAction = ticket.getByRole('button', { name: '预览实盘开仓' });
+  assert.equal(await previewAction.isDisabled(), true);
+  // 上限改为 104 USD 后 16 股与 2.4 股恰好对齐，继续核对请求与预览锁定。
+  await sliceInput.fill('104');
+  await ticket.getByText(/当前每批上限折算主腿 16 股 KORU，单批挂单腿 2\.4 股 EWY。/).waitFor();
   const previewReqPromise = page.waitForRequest(r => r.url().includes('/api/crossex/preview') && r.method() === 'POST');
   await ticket.getByRole('button', { name: '预览实盘开仓' }).click();
   const previewReq = await previewReqPromise;
   const previewBody = JSON.parse(previewReq.postData() ?? '{}');
   assert.equal(previewBody.plan?.qty, '307.6');
-  assert.equal(previewBody.plan?.slice, '15.3');
+  assert.equal(previewBody.plan?.slice, '16');
   assert.equal(previewBody.plan?.makerLeg, 'B');
   await ticket.getByText(/预览锁定总计主腿 307\.6 股 KORU（挂单腿按 1:3 名义逐批配算）。实际金额随成交价变化。/).waitFor();
-  await ticket.getByText(/预览锁定每批上限主腿 15\.3 股 KORU，首批挂单腿 2\.2 股 EWY。/).waitFor();
+  await ticket.getByText(/预览锁定每批上限主腿 16 股 KORU，首批挂单腿 2\.4 股 EWY。/).waitFor();
 
   // 预览打开期间后台标记价剧烈变动（2 秒例行轮询带回新标记价），页面锁定总量/单批提示保持不变（零漂移）
   flags.readPair = async pair => {
@@ -2458,7 +2464,7 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   await page.locator('.cx-quotes').getByText('25').first().waitFor();
   assert.equal(await page.locator('.cx-preview').count(), 1);
   await ticket.getByText(/预览锁定总计主腿 307\.6 股 KORU（挂单腿按 1:3 名义逐批配算）。实际金额随成交价变化。/).waitFor();
-  await ticket.getByText(/预览锁定每批上限主腿 15\.3 股 KORU，首批挂单腿 2\.2 股 EWY。/).waitFor();
+  await ticket.getByText(/预览锁定每批上限主腿 16 股 KORU，首批挂单腿 2\.4 股 EWY。/).waitFor();
   flags.readPair = undefined;
   await page.waitForResponse(async r => {
     if (!r.url().includes('/api/crossex/state?') || !r.ok()) return false;
@@ -2469,6 +2475,8 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
 
   // 3. 返回修改并验证金额 ↔ 股数切换同步（含超总量封顶不截断每批上限）
   await ticket.getByRole('button', { name: '返回修改' }).click();
+  assert.equal(await sliceInput.inputValue(), '104');
+  await sliceInput.fill('100');
   await ticket.getByRole('button', { name: '按股数' }).click();
   assert.equal(await ticket.getByLabel('主腿总股数').inputValue(), '307.6');
   assert.equal(await sliceInput.inputValue(), '15.3');

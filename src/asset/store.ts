@@ -781,7 +781,10 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       const evmRes = await this.evmWalletAddresses();
       const evmWallets: Array<{ label: string; address: string }> = [];
       for (const w of evmRes.wallets) {
-        if (!w.unreadable && typeof w.address === 'string' && w.address) {
+        if (w.unreadable) {
+          throw new Error('资产 EVM 钱包地址无法解密读取');
+        }
+        if (typeof w.address === 'string' && w.address) {
           evmWallets.push({ label: w.label || w.name || '资产 EVM 钱包', address: w.address });
         }
       }

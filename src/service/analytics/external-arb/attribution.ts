@@ -1274,6 +1274,8 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     if (onchainAgg.excludedAutomatedTxCount > 0 || strcAgg.excludedAutomatedFillCount > 0) {
       apyxNotes.push(`已剔除自动化执行记录（链上 ${onchainAgg.excludedAutomatedTxCount} 笔 / 对冲 ${strcAgg.excludedAutomatedFillCount} 笔）`);
     }
+    if (apyxTruncated) apyxNotes.push('存在分页截断流，数据质量降为 partial');
+    if (apyxPermDenied) apyxNotes.push('Binance 只读权限受阻，CEX 对冲腿暂未覆盖');
   }
 
   const apyxQuality: DataQualityLevel = !apyxEnabled

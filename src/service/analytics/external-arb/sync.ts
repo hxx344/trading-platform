@@ -515,7 +515,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     },
 
     async deleteWatchWallet(body: unknown): Promise<{ deleted: true; id: string }> {
-      const db = requireStore();
+      requireStore();
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
       }

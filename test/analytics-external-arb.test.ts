@@ -1733,8 +1733,8 @@ test('R3 二轮回归：Hyperliquid 回填满 25 页不跳过增量（P1-1）、
     '全局告警中必须透出 Binance 只读权限未通过（L209）提示',
   );
   assert.ok(
-    midDenyReport.apyxOnchainRow.notes.some(n => n.includes('Binance')),
-    'apyx-onchain-arb 归因行说明中必须透出 Binance 权限受阻提示',
+    midDenyReport.apyxOnchainRow.notes.some(n => n.includes('Binance') && n.includes('权限')),
+    'apyx-onchain-arb 归因行说明中必须透出 Binance 只读权限受阻提示',
   );
 
   // 同理验证 income（资金费率）中途拒权也会同步更新共享主游标 bn:permissions:asset
@@ -2010,6 +2010,31 @@ test('R3 二轮回归：真实 AssetStore 错误传播与凭据轮换保护（P1
     assert.equal(checkAfterErr.queryVenueFills('ant-arb', null, NOW_MS).length, 1, '资产源异常时绝不可误删已有 Binance 缓存');
   } finally {
     checkAfterErr.close();
+  }
+
+  // 2b. P2-1 (三轮补充): 仅绑定 EVM 钱包且未绑定任何交易所时，若密钥缺失导致 EVM 地址无法解封，readExternalArbSources 同样必须抛错（fail-closed）
+  const evmOnlyRoot = makeTmpDir('tp-ext-evm-only-');
+  const evmOnlyFrom = join(evmOnlyRoot, 'ledger.sqlite');
+  const evmOnlyDataDir = join(evmOnlyRoot, 'data');
+  const evmOnlyFile = join(evmOnlyDataDir, ASSET_DB_FILE);
+  writeWorkbenchLedger(evmOnlyFrom, { now: clock });
+  importLedger({ from: evmOnlyFrom, owner: OWNER, dataDir: evmOnlyDataDir, now: () => clock });
+  const evmOnlyDb = new DatabaseSync(evmOnlyFile);
+  evmOnlyDb.prepare('INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)').run(
+    'evm-wallets',
+    JSON.stringify({ version: 1, wallets: [{ id: '11111111-1111-4111-8111-111111111111', name: '主钱包', label: '主钱包', addedAt: new Date(clock).toISOString() }] }),
+  );
+  evmOnlyDb.close();
+  const evmOnlyAsset = createAssetStore(evmOnlyFile, { now: () => clock });
+  try {
+    await assert.rejects(
+      () => evmOnlyAsset.readExternalArbSources!(),
+      /无法解密/,
+      '仅含不可读 EVM 钱包时 readExternalArbSources 必须 fail-closed 抛错',
+    );
+  } finally {
+    evmOnlyAsset.close();
+    rmSync(evmOnlyRoot, { recursive: true, force: true });
   }
 
   // 3. P1-3: 恢复密钥文件并轮换到 R2 后，旧 R1 闭包调用 deniedAt/deny 绝不得污染 R2 的 historyGeneration 或重置 deniedAt

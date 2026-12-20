@@ -5,7 +5,7 @@ import { fundingWindowTotal } from '../../../src/vendor/perpetual-funding-histor
 import { perpetualSpreadKey, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
 import { percent, QuoteAge } from './PerpetualShared.tsx';
-import { shortlistOpportunities } from './perpetual-shortlist.ts';
+import { shortlistHistoryFailed, shortlistOpportunities } from './perpetual-shortlist.ts';
 import { usePerpetualFundingHistory } from './use-perpetual-funding-history.ts';
 
 export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow, staleAfterMs, pending, onInspect, onExpired }: {
@@ -51,7 +51,7 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
       {leaders.map(({ row, gross, net, cost, carry8h, bookAt }, i) => {
         const pair = pairs[i]!;
         const past = funding ? fundingWindowTotal(report?.legs[pair.longKey], report?.legs[pair.shortKey], 24, now) : null;
-        const failed = failedKeys.has(pair.longKey) || failedKeys.has(pair.shortKey) || (!report && !!error);
+        const failed = shortlistHistoryFailed(pair, failedKeys, !report && !!error);
         const comparison = past ? !failed && past.status === 'ready' ? past.netPercent : null : carry8h;
         const covered = comparison !== null && comparison > cost;
         const missing = !past ? '待核实' : failed || past.status === 'error' ? '读取失败' : past.status === 'partial' ? '历史不足'

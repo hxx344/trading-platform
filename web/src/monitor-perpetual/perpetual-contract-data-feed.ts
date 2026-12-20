@@ -139,8 +139,9 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
     options.onError(failed.size ? cache.failure?.message ?? policy.failureMessage : "");
     options.onLoading(Boolean(cache.request && [...keys].some(key => cache.request!.keys.has(key))));
   }
-  function snapshot(report: ContractReport<Leg>) {
+  function snapshot(report: ContractReport<Leg> | null) {
     while (cache.entries.size > 500) cache.entries.delete(cache.entries.keys().next().value!);
+    if (!report) return;
     cache.report = { schemaVersion: 1, generatedAt: Math.max(report.generatedAt, cache.report?.generatedAt ?? 0), legs: Object.fromEntries([...cache.entries].flatMap(([key, entry]) => entry.leg ? [[key, entry.leg]] : [])), ...(report.storageError ? { storageError: report.storageError } : {}) };
   }
   function synchronize(event?: CacheEvent) {
@@ -217,9 +218,10 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
       } else {
         for (const key of keys) {
           const previous = cache.entries.get(key);
+          cache.entries.delete(key);
           cache.entries.set(key, { ...previous, failed: true, nextReadAt: now() + 60_000 });
         }
-        while (cache.entries.size > 500) cache.entries.delete(cache.entries.keys().next().value!);
+        if (cache.entries.size > 500) snapshot(cache.report);
       }
     } finally {
       request.clearTimeout();

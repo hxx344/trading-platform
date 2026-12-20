@@ -1,6 +1,11 @@
+import type { FundingHistoryPairRequest } from '../../../src/vendor/perpetual-funding-history.ts';
 import type { QualityBudget } from '../../../src/vendor/perpetual-fees.ts';
 import { normalizedFunding8h, quoteIsFresh, quotePrice, quotePriceTime, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
+
+export function shortlistHistoryFailed(pair: FundingHistoryPairRequest, failedKeys: ReadonlySet<string>, errorWithoutReport: boolean) {
+  return failedKeys.has(pair.longKey) || failedKeys.has(pair.shortKey) || (failedKeys.size === 0 && errorWithoutReport);
+}
 
 export interface ShortlistItem {
   row: PerpetualSpread;

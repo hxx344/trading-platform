@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPerpetualFundingHistoryCache, fundingHistoryRequestKey, isFundingHistoryReport, selectedFundingReport, startPerpetualFundingHistoryFeed } from '../../src/monitor-perpetual/perpetual-funding-history-feed.ts';
+import { shortlistHistoryFailed } from '../../src/monitor-perpetual/perpetual-shortlist.ts';
 import { fundingWindowTotal } from '../../../src/vendor/perpetual-funding-history.ts';
 
 const pair = (base = 'BTC') => ({ base, longKey: `a:${base}`, shortKey: `b:${base}` });
@@ -425,4 +426,40 @@ test('a different subscriber succeeding does not clear failed history legs or ta
   await a.advance(60000);
   assert.deepEqual(a.failed.at(-1), []);
   a.feed.stop(); b.feed.stop();
+});
+
+test('a cold history failure does not mark a newly selected, unread leader as failed', async () => {
+  const cache = createPerpetualFundingHistoryCache();
+  const f = fixture(async () => { throw Error('offline'); }, cache);
+  f.feed.setPairs([pair()]); f.feed.setActive(true); await settle();
+  f.feed.setPairs([pair(), pair('ETH')]);
+  assert.equal(f.requests.length, 1);
+  assert.equal(cache.report, null);
+  const failed = new Set(f.failed.at(-1));
+  const errorWithoutReport = !cache.report && !!f.errors.at(-1);
+  assert.equal(errorWithoutReport, true);
+  assert.equal(shortlistHistoryFailed(pair(), failed, errorWithoutReport), true);
+  assert.equal(shortlistHistoryFailed(pair('ETH'), failed, errorWithoutReport), false);
+  assert.equal(shortlistHistoryFailed(pair('ETH'), new Set(), true), true, 'unscoped session failure');
+  f.feed.stop();
+});
+
+test('a full cache retains the latest failed legs with backoff and removes evicted history from the report', async () => {
+  const cache = createPerpetualFundingHistoryCache();
+  cache.report = report([pair(), ...Array.from({ length: 249 }, (_, i) => pair('C' + i))]);
+  for (const [key, leg] of Object.entries(cache.report.legs)) cache.entries.set(key, { leg, nextReadAt: 0 });
+  assert.equal(cache.entries.size, 500);
+  const f = fixture(async () => { throw Error('offline'); }, cache);
+  f.feed.setPairs([pair(), pair('ETH')]); f.feed.setActive(true); await settle();
+  assert.equal(f.requests.length, 1);
+  assert.equal(cache.entries.size, 500);
+  assert.deepEqual(f.failed.at(-1), ['a:BTC', 'b:BTC', 'a:ETH', 'b:ETH']);
+  assert.ok(f.results.at(-1).legs['a:BTC']);
+  assert.equal(f.results.at(-1).legs['a:C0'], undefined);
+  assert.equal(f.results.at(-1).legs['b:C0'], undefined);
+  await f.advance(59_999);
+  assert.equal(f.requests.length, 1);
+  await f.advance(1);
+  assert.equal(f.requests.length, 2);
+  f.feed.stop();
 });

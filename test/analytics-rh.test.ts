@@ -1,0 +1,217 @@
+// 合成地址和账户，只经注入的匿名 HTTP 替身读取。
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { formatAnalyticsExport } from '../src/service/analytics/export.ts';
+import { ExternalArbStore } from '../src/service/analytics/external-arb/store.ts';
+import { EXTERNAL_ARB_DB_FILE } from '../src/service/analytics/external-arb/types.ts';
+import { openAnalytics } from '../src/service/analytics/wiring.ts';
+
+const DAY = 86_400_000;
+const NOW = Date.parse('2026-12-20T10:00:00Z');
+const wallet = '0x' + 'a'.repeat(40);
+const other = '0x' + 'b'.repeat(40);
+const current = { market_id: 4108, symbol: 'ANT', sign: -1, position: '0.1', realized_pnl: '9999', unrealized_pnl: '-999' };
+const legacy = { market_id: 38, symbol: 'ANTHROPIC', sign: 1, position: '0.0000' };
+const closed = {
+  market_id: 4108, market_symbol: 'ANT', market_kind: 'perps', trade_id_str: '9007199254740993',
+  ask_account_id: 80, bid_account_id: 77, is_maker_ask: true, size: '10', price: '100', usd_amount: '1000',
+  taker_fee: 350, maker_fee: 120, bid_account_pnl: '20', ask_account_pnl: '-2000', timestamp: NOW - DAY,
+};
+const payment = { market_id: 4108, funding_id: 101, change: '-1.25', timestamp: (NOW - DAY) / 1_000 };
+const account = { account_index: 77, l1_address: wallet, positions: [current] };
+
+function fixture(t: TestContext, reply: (path: string, params: URLSearchParams) => unknown, asset = false) {
+  let now = NOW;
+  const dir = mkdtempSync(join(tmpdir(), 'tp-ant-rh-'));
+  const calls: string[] = [];
+  const runtime = openAnalytics({
+    dataDir: dir, now: () => now, externalArbSpacingMs: 0,
+    asset: {
+      history: async () => ({}),
+      readExternalArbSources: async () => ({
+        evmWallets: [], hyperliquidAddresses: [], binance: null,
+        lighterAddresses: asset ? [{ address: wallet, label: '资产 RH' }] : [],
+      }),
+    },
+    externalArbFetcher: async (url, init) => {
+      const u = new URL(String(url));
+      calls.push(u.hostname + u.pathname);
+      assert.equal(init?.method, 'GET');
+      assert.equal(init?.redirect, 'manual');
+      assert.equal(init?.headers, undefined);
+      if (u.hostname === 'mainnet.zklighter.elliot.ai') {
+        assert.equal(u.pathname, '/api/v1/account');
+        return Response.json({ code: 21100 });
+      }
+      assert.equal(u.hostname, 'api.rh.lighter.xyz');
+      const result = reply(u.pathname.split('/').at(-1)!, u.searchParams);
+      return result instanceof Response ? result : Response.json(result);
+    },
+  });
+  t.after(async () => { await runtime.drainClose(); rmSync(dir, { recursive: true, force: true }); });
+  const coord = runtime.externalArb!;
+  const sync = async (days: 30 | 365 = 30, scope: 'ant-arb' | 'apyx-onchain-arb' = 'ant-arb') => {
+    await coord.triggerSync({ lookbackDays: days, scope });
+    await coord.waitForIdle!();
+    now += 16_000;
+  };
+  return { runtime, coord, calls, sync, dir, advance: (ms: number) => { now += ms; } };
+}
+
+test('资产 Lighter RH 与手动地址去重，遍历子账户、旧合约和分页，按本侧盈亏、费率 tick 与资金费时间归因', async t => {
+  const { runtime, coord, calls, sync } = fixture(t, (path, q) => {
+    if (path === 'account') {
+      assert.equal(q.get('active_only'), 'false');
+      assert.equal(q.get('value'), wallet);
+      return q.has('cursor')
+        ? { code: 200, total: 2, accounts: [{ ...account, account_index: 78 }] }
+        : { code: 200, total: 2, next_cursor: 'sub', accounts: [{ ...account, positions: [
+          current, legacy, { symbol: 'ANT/USDG', market_id: 4109 }, { symbol: 'BTC', market_id: 1 },
+        ] }] };
+    }
+    const sub = q.get('account_index') === '78';
+    if (path === 'trades') {
+      assert.equal(q.get('sort_dir'), 'desc');
+      if (sub) return { code: 200, trades: [{ ...closed, bid_account_id: 78, bid_account_pnl: '5' }] };
+      if (q.get('market_id') === '38') return { code: 200, trades: [{
+        ...closed, market_id: 38, market_symbol: 'ANTHROPIC', bid_account_id: 88, ask_account_id: 77,
+        ask_account_pnl: '-10', timestamp: NOW - 10 * DAY,
+      }] };
+      assert.equal(q.get('market_id'), '4108');
+      if (!q.has('cursor')) return { code: 200, trades: [closed], next_cursor: 'older' };
+      return { code: 200, trades: [closed, {
+        ...closed, trade_id_str: '9007199254740992', timestamp: NOW - 2 * DAY,
+        bid_account_pnl: undefined, taker_position_size_before: '0.000', taker_fee: undefined,
+      }] };
+    }
+    assert.equal(path, 'positionFunding');
+    return { code: 200, position_fundings: q.get('market_ids') === '4108'
+      ? [sub ? { ...payment, change: '2' } : payment] : [] };
+  }, true);
+  const watch = coord.addWatchWallet({ address: wallet, label: '重复观察', scopes: ['lighter'] });
+  await sync(365);
+  assert.equal(calls.filter(s => s.endsWith('/account')).length, 3);
+  assert.equal(calls.filter(s => s.endsWith('/trades')).length, 4);
+  await coord.deleteWatchWallet({ id: watch.id });
+  await sync(365);
+  const before = calls.length;
+  const { report, antRow } = await coord.readReport('30d');
+  assert.equal(antRow.dataQuality, 'complete');
+  assert.equal(antRow.tradeCount, 4);
+  assert.equal(antRow.grossPnlUsd, 15);
+  assert.equal(antRow.feesUsd, 0.82);
+  assert.equal(antRow.fundingUsd, 0.75);
+  assert.equal(antRow.netPnlUsd, 14.93);
+  assert.equal(report.antArb.venues.length, 2);
+  assert.equal(report.antArb.venues.find(v => v.symbol === 'ANT')?.buyQty, 30);
+  assert.equal(report.antArb.venues.find(v => v.symbol === 'ANTHROPIC')?.sellQty, 10);
+  assert.equal(report.antArb.snapshots.find(v => v.symbol === 'ANT')?.positionQty, '-0.1');
+  assert.equal(report.apyxOnchainArb.summary.enabled, false);
+  assert.equal((await coord.readReport('7d')).antRow.netPnlUsd, 25.05);
+  const ov = await runtime.views.overview('30d', new AbortController().signal);
+  assert.equal(ov.attribution.modules.find(v => v.module === 'ant-arb')?.netPnlUsd, 14.93);
+  const exported = formatAnalyticsExport(ov, 'external-arb', 'json', { externalArb: report });
+  const snapshots = JSON.parse(exported.body).rows.filter((v: { category: string }) => v.category === 'readonly_snapshot');
+  assert.equal(snapshots.length, 3);
+  assert.ok(snapshots.every((s: { net_pnl_usd: number | null }) => s.net_pnl_usd === null));
+  const rows = JSON.parse(exported.body).rows.filter((v: { category: string }) => v.category === 'venue');
+  assert.deepEqual(rows.map((v: { net_pnl_usd: number }) => v.net_pnl_usd).sort(), [-10.12, 25.05]);
+  assert.ok(!JSON.stringify(report).includes(wallet) && !exported.body.includes(closed.trade_id_str));
+  assert.equal(calls.length, before, '读取和导出均不触发外网请求');
+});
+
+test('RH 缺历史、拒读、后页停滞、扩大窗口、归属错配与撤销作用域均不产生完整假象', async t => {
+  let phase = 'denied';
+  const { coord, calls, sync, dir, advance } = fixture(t, path => {
+    if (path === 'account') {
+      if (phase === 'removed') return { code: 21100 };
+      if (phase === 'wrong') return { code: 200, total: 1, accounts: [{ ...account, l1_address: other }] };
+      if (phase === 'short') return { code: 200, total: 2, accounts: [account] };
+      return { code: 200, total: 1, accounts: [account] };
+    }
+    if (phase === 'denied') return new Response(wallet, { status: 403 });
+    if (path === 'positionFunding') return phase === 'stuck'
+      ? { code: 200, position_fundings: [{ ...payment, market_id: 1 }] }
+      : { code: 200, position_fundings: [payment] };
+    if (phase === 'stuck') return { code: 200, trades: [closed], next_cursor: 'same' };
+    if (phase === 'wrongSide') return { code: 200, trades: [{ ...closed, bid_account_id: 89 }] };
+    if (phase === 'limit') return new Response('too many', { status: 429 });
+    const old = { ...closed, trade_id_str: '5000', timestamp: NOW - 70 * DAY };
+    return { code: 200, trades: [closed, old] };
+  });
+  const watch = coord.addWatchWallet({ address: wallet, label: '只读', scopes: ['lighter'] });
+  await sync(30, 'apyx-onchain-arb');
+  assert.ok(!calls.some(s => s.endsWith('/trades')));
+  const snapshotOnly = (await coord.readReport('30d')).report.antArb;
+  assert.equal(snapshotOnly.venues[0]?.regularFillCount, null);
+  assert.equal(snapshotOnly.summary.netPnlUsd, null);
+  assert.equal(snapshotOnly.summary.enabled, false);
+  await sync();
+  assert.equal((await coord.readReport('30d')).report.antArb.venues[0]?.grossPnlUsd, null);
+  phase = 'wrongSide';
+  await sync();
+  assert.equal((await coord.readReport('30d')).antRow.grossPnlUsd, null);
+  phase = 'stuck';
+  await sync();
+  const cut = (await coord.readReport('30d')).report;
+  assert.equal(cut.syncState.hasTruncatedStreams, true);
+  assert.equal(cut.antArb.summary.tradeCount, 1);
+  assert.equal(cut.antArb.summary.dataQuality, 'partial');
+  assert.equal(cut.antArb.venues[0]?.dataQuality, 'partial');
+  assert.equal(cut.antArb.summary.fundingUsd, -1.25);
+  assert.ok(cut.warnings.some(w => w.includes('Lighter RH')));
+  phase = 'good';
+  await sync();
+  assert.equal((await coord.readReport('30d')).antRow.dataQuality, 'complete');
+  assert.equal((await coord.readReport('90d')).antRow.dataQuality, 'partial');
+  await sync(365);
+  assert.equal((await coord.readReport('90d')).antRow.tradeCount, 2);
+  assert.equal((await coord.readReport('90d')).antRow.dataQuality, 'complete');
+  for (phase of ['wrong', 'short', 'limit']) {
+    await sync();
+    const stale = (await coord.readReport('30d')).report;
+    assert.equal(stale.antArb.summary.dataQuality, 'partial');
+    assert.equal(stale.antArb.snapshots.length, 1);
+    assert.equal(stale.syncState.hasRateLimited, phase === 'limit');
+  }
+  coord.updateWatchWallet({ id: watch.id, enabled: false });
+  assert.equal((await coord.readReport('all')).report.antArb.venues.length, 0);
+  coord.updateWatchWallet({ id: watch.id, enabled: true });
+  assert.equal((await coord.readReport('all')).report.antArb.venues.length, 1);
+  phase = 'removed';
+  const beforeCooldown = calls.filter(c => c.startsWith('api.rh.')).length;
+  await sync();
+  assert.equal(calls.filter(c => c.startsWith('api.rh.')).length, beforeCooldown);
+  advance(60_000);
+  await sync();
+  const removed = (await coord.readReport('all')).report;
+  assert.equal(removed.antArb.venues.length, 0, '仅旧子账户有流水时不再计入');
+  assert.equal(removed.syncState.hasTruncatedStreams, false);
+  await coord.deleteWatchWallet({ id: watch.id });
+  const db = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  try {
+    assert.equal(db.queryVenueFills('ant-arb', null, NOW).length, 0);
+    assert.equal(db.queryVenueFunding('ant-arb', null, NOW).length, 0);
+    assert.equal(db.listCursors().length, 0);
+  } finally { db.close(); }
+});
+
+test('RH 减仓缺盈亏、未知手续费与未返回资金费不能按零计入净额', async t => {
+  const { coord, sync } = fixture(t, path => {
+    if (path === 'account') return { code: 200, total: 1, accounts: [account] };
+    if (path === 'trades') return { code: 200, trades: [{
+      ...closed, bid_account_pnl: undefined, taker_position_size_before: '-10', taker_fee: 'invalid',
+    }] };
+    return { code: 200, position_fundings: [{ ...payment, change: null }] };
+  }, true);
+  await sync();
+  const row = (await coord.readReport('7d')).report.antArb.venues[0]!;
+  assert.equal(row.grossPnlUsd, null);
+  assert.equal(row.feesUsd, null);
+  assert.equal(row.fundingUsd, null);
+  assert.equal(row.netPnlUsd, null);
+  assert.equal(row.dataQuality, 'partial');
+});

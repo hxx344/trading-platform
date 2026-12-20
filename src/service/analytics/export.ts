@@ -78,7 +78,7 @@ function buildTable(
           category: 'venue',
           venue_or_protocol: v.venue,
           symbol_or_label: `${v.label} ${v.symbol}`,
-          count: v.regularFillCount + v.twapFillCount,
+          count: v.regularFillCount === null ? null : v.regularFillCount + (v.twapFillCount ?? 0),
           twap_count: v.twapFillCount,
           usdc_or_buy: v.buyQty,
           apx_or_sell: v.sellQty,
@@ -124,7 +124,7 @@ function buildTable(
           category: 'hedge_venue',
           venue_or_protocol: v.venue,
           symbol_or_label: `${v.label} ${v.symbol}`,
-          count: v.regularFillCount + v.twapFillCount,
+          count: v.regularFillCount === null ? null : v.regularFillCount + (v.twapFillCount ?? 0),
           twap_count: v.twapFillCount,
           usdc_or_buy: v.buyQty,
           apx_or_sell: v.sellQty,
@@ -143,8 +143,11 @@ function buildTable(
       const seenSnapshots = new Set<string>();
       for (const s of [...externalArb.antArb.snapshots, ...externalArb.apyxOnchainArb.snapshots]) {
         const snapKey = `${s.venue}:${s.accountRef}:${s.symbol}:${s.observedAt}`;
-        if (seenSnapshots.has(snapKey)) continue;
-        seenSnapshots.add(snapKey);
+        // 仅两份策略共享的 ALL_TIME 快照会重复。不同 RH 子账户可能有相同的脱敏地址、标的和采样时刻。
+        if (s.symbol === 'ALL_TIME') {
+          if (seenSnapshots.has(snapKey)) continue;
+          seenSnapshots.add(snapKey);
+        }
         rows.push({
           strategy: s.symbol === 'ALL_TIME' ? 'shared' : (s.symbol.includes('STRC') ? 'apyx-onchain-arb' : 'ant-arb'),
           category: 'readonly_snapshot',
@@ -159,7 +162,7 @@ function buildTable(
           gross_or_matched_usd: s.realizedPnlUsd,
           fees_or_gas_usd: null,
           funding_usd: null,
-          net_pnl_usd: s.realizedPnlUsd,
+          net_pnl_usd: s.venue === 'Lighter RH' ? null : s.realizedPnlUsd,
           gas_eth: null,
           isolated: true,
           data_quality: 'partial',

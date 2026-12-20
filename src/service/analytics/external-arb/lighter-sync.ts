@@ -1,20 +1,22 @@
-// Lighter 主网与 RH 公开只读账户快照同步器（docs/analytics.md）：
-// - 严守零私钥边界：仅调用公开免鉴权 GET /api/v1/account?by=l1_address&value=<addr>
+// Lighter 主网与 RH 公开只读账户快照及 RH ANT 历史同步器（docs/analytics.md）：
+// - 严守零私钥边界：仅通过公开 GET 读取账户、成交与资金费
 // - 复用仓库 rhLighterCooldown 防止与资产模块共享 IP 触发 60 秒防火墙限流
 import { anySignal } from '../../../any-signal.mjs';
 import { RH_LIGHTER_COOLDOWN_MS, rhLighterCooldown } from '../../../asset/sources/rh-lighter.ts';
 import { readJsonResponse } from '../../../vendor/response.mjs';
-import { errorSummary, isObj, parseDecimalNum, strOrNull } from '../types.ts';
+import { isObj, parseDecimalNum, strOrNull, type JsonObj } from '../types.ts';
+import { LighterRateLimit, syncRhMarket, type RhMarket } from './rh-history.ts';
 import { addressHash, type ExternalArbStore } from './store.ts';
 import {
   maskEvmAddress,
   type ExternalArbStrategy,
+  type SyncCursorRecord,
   type VenueAccountSnapshotRow,
 } from './types.ts';
 
 const ENDPOINTS = {
-  lighter: 'https://mainnet.zklighter.elliot.ai/api/v1/account',
-  'rh-lighter': 'https://api.rh.lighter.xyz/api/v1/account',
+  lighter: 'https://mainnet.zklighter.elliot.ai/api/v1',
+  'rh-lighter': 'https://api.rh.lighter.xyz/api/v1',
 } as const;
 
 type LighterVenue = keyof typeof ENDPOINTS;
@@ -60,185 +62,150 @@ export interface LighterSyncOptions {
   now: () => number;
   fetcher: typeof fetch;
   signal?: AbortSignal;
+  lookbackStartMs?: number;
+  rhBudget?: { remaining: number };
+  spacingMs?: number;
+}
+
+async function readPublic(
+  opts: LighterSyncOptions, venue: LighterVenue, path: 'account' | 'trades' | 'positionFunding', params: URLSearchParams,
+): Promise<JsonObj> {
+  const { now, fetcher, signal } = opts;
+  const at = now();
+  if (getCooldownUntil(venue, fetcher, at) > at) throw new LighterRateLimit();
+  const done = new AbortController();
+  const limit = anySignal([signal, done.signal], REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetcher(`${ENDPOINTS[venue]}/${path}?${params}`, {
+      method: 'GET', redirect: 'manual', cache: 'no-store', signal: limit,
+    });
+    if (response.redirected || (!response.ok && response.status !== 400)) {
+      void response.body?.cancel().catch(() => {});
+      if (response.status === 429 || response.status === 405) throw new LighterRateLimit();
+      throw new Error('http_error');
+    }
+    const payload = await readJsonResponse(response, {
+      maxBytes: MAX_BYTES, signal: limit,
+      reviver: (key, value, ctx) => (key === 'trade_id' || key === 'funding_id') && typeof value === 'number'
+        ? ctx?.source ?? value : value,
+    });
+    if (!isObj(payload)) throw new Error('invalid_payload');
+    if (payload.code === RATE_LIMIT_CODE) throw new LighterRateLimit();
+    if (path === 'account' && payload.code === ACCOUNT_NOT_FOUND_CODE) return payload;
+    if (!response.ok || payload.code !== 200) throw new Error('invalid_response');
+    return payload;
+  } catch (error) {
+    if (error instanceof LighterRateLimit) tripCooldown(venue, fetcher, now());
+    throw error;
+  } finally {
+    done.abort();
+  }
+}
+
+async function loadAccounts(opts: LighterSyncOptions, venue: LighterVenue) {
+  const { address } = opts;
+  // active_only=true 会漏掉平仓后仍有历史成交的合约（包括旧 ANTHROPIC）。
+  const params = new URLSearchParams({ by: 'l1_address', value: address, active_only: 'false' });
+  const accounts = new Set<number>(), cursors = new Set<string>();
+  const snapshots: VenueAccountSnapshotRow[] = [], markets: RhMarket[] = [];
+  const walletHash = addressHash(address);
+  const observedAt = opts.now();
+  let total: number | undefined;
+  for (let page = 0; page < 3; page++) {
+    const payload = await readPublic(opts, venue, 'account', params);
+    if (page === 0 && payload.code === ACCOUNT_NOT_FOUND_CODE) return { snapshots, markets };
+    if (!Array.isArray(payload.accounts) || !payload.accounts.length || payload.accounts.length > 200
+        || !Number.isSafeInteger(payload.total) || (total !== undefined && total !== payload.total)) {
+      throw new Error('invalid_accounts');
+    }
+    total = payload.total as number;
+    for (const acct of payload.accounts) {
+      if (!isObj(acct) || strOrNull(acct.l1_address)?.toLowerCase() !== address.toLowerCase()
+          || !Array.isArray(acct.positions)) throw new Error('wrong_wallet');
+      const account = acct.index ?? acct.account_index;
+      if (typeof account !== 'number' || !Number.isSafeInteger(account) || account < 0 || accounts.has(account)
+          || (acct.account_index !== undefined && acct.account_index !== account)) throw new Error('invalid_account');
+      accounts.add(account);
+      const ids = new Set<number>();
+      for (const pos of acct.positions) {
+        if (!isObj(pos)) throw new Error('invalid_position');
+        const symbol = strOrNull(pos.symbol)?.toUpperCase();
+        if (!symbol) throw new Error('missing_symbol');
+        const strategy = classifyLighterSymbol(symbol);
+        if (!strategy) continue;
+        const market = pos.market_id;
+        if (typeof market !== 'number' || !Number.isSafeInteger(market) || market < 0 || ids.has(market)) {
+          throw new Error('invalid_market');
+        }
+        ids.add(market);
+        const qty = strOrNull(pos.position);
+        const positionQty = qty && parseDecimalNum(qty) !== null && (pos.sign === 1 || pos.sign === -1 || Number(qty) === 0)
+          ? (pos.sign === -1 && Number(qty) > 0 ? `-${qty}` : qty) : null;
+        const snapshot: VenueAccountSnapshotRow = {
+          snapshotKey: `${venue}:${walletHash}:${account}:${market}:${symbol}`,
+          strategy, venue, accountRef: maskEvmAddress(address), walletHash, symbol, positionQty,
+          realizedPnlUsd: parseDecimalNum(pos.realized_pnl), unrealizedPnlUsd: parseDecimalNum(pos.unrealized_pnl),
+          note: 'Lighter 账户快照，仅供对照，不计入区间盈亏', observedAt,
+        };
+        snapshots.push(snapshot);
+        if (venue === 'rh-lighter' && strategy === 'ant-arb') markets.push({ account, market, snapshot });
+      }
+    }
+    const next = payload.next_cursor;
+    if (next === undefined || next === null || next === '') {
+      if (accounts.size !== total) throw new Error('incomplete_accounts');
+      return { snapshots, markets };
+    }
+    if (typeof next !== 'string' || next.length > 512 || cursors.has(next)) throw new Error('invalid_cursor');
+    cursors.add(next);
+    params.set('cursor', next);
+  }
+  throw new Error('incomplete_accounts');
 }
 
 export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void> {
-  const { store, address, now, fetcher, signal } = opts;
-  const venues: readonly LighterVenue[] = opts.venues ?? ['lighter'];
-  const wHash = addressHash(address);
-  const accountRef = maskEvmAddress(address);
-
-  for (const venue of venues) {
+  const { store, address, now, fetcher, signal, lookbackStartMs } = opts;
+  const walletHash = addressHash(address);
+  const budget = opts.rhBudget ?? { remaining: 44 };
+  for (const venue of opts.venues ?? ['lighter']) {
     if (signal?.aborted) return;
-    const streamKey = `${venue}:account:${wHash}`;
+    const streamKey = `${venue}:account:${walletHash}`;
     const prev = store.getCursor(streamKey);
     const attemptAt = now();
-    if ((prev && prev.cooldownUntil > attemptAt) || getCooldownUntil(venue, fetcher, attemptAt) > attemptAt) {
-      continue;
-    }
-
-    const done = new AbortController();
-    const limit = anySignal([signal, done.signal], REQUEST_TIMEOUT_MS);
+    if (prev && prev.cooldownUntil > attemptAt) continue;
+    const state: SyncCursorRecord = {
+      streamKey, strategy: 'shared', venue, accountRef: maskEvmAddress(address), walletHash,
+      cursorMs: prev?.cursorMs ?? 0, cursorBlock: 0, lastAttemptAt: attemptAt, lastSuccessAt: prev?.lastSuccessAt ?? null,
+      cooldownUntil: 0, status: 'error', truncated: false, recordCount: prev?.recordCount ?? 0,
+      errorSummary: 'Lighter 账户读取失败或账户列表不完整，已保留上次快照',
+    };
+    let markets: RhMarket[];
+    store.upsertCursor(state);
     try {
-      const url = `${ENDPOINTS[venue]}?by=l1_address&value=${encodeURIComponent(address)}`;
-      const response = await fetcher(url, {
-        method: 'GET',
-        redirect: 'manual',
-        cache: 'no-store',
-        signal: limit,
-      });
-
-      if (response.status === 429 || response.status === 405) {
-        void response.body?.cancel().catch(() => {});
-        const until = tripCooldown(venue, fetcher, now());
-        store.upsertCursor({
-          streamKey,
-          strategy: 'shared',
-          venue,
-          accountRef,
-          walletHash: wHash,
-          cursorMs: prev?.cursorMs ?? 0,
-          cursorBlock: 0,
-          lastAttemptAt: attemptAt,
-          lastSuccessAt: prev?.lastSuccessAt ?? null,
-          cooldownUntil: until,
-          status: 'rate_limited',
-          truncated: false,
-          recordCount: prev?.recordCount ?? 0,
-          errorSummary: `${venue} 触发限流，60 秒内暂停拉取`,
-          credentialRev: null,
-        });
-        continue;
-      }
-
-      if (response.redirected || (!response.ok && response.status !== 400)) {
-        void response.body?.cancel().catch(() => {});
-        throw new Error(`${venue} 读取失败（HTTP ${response.status}）`);
-      }
-
-      const payload = await readJsonResponse(response, { maxBytes: MAX_BYTES, signal: limit });
-      if (!isObj(payload)) throw new Error(`${venue} 返回数据格式异常`);
-
-      const code = typeof payload.code === 'number' ? payload.code : null;
-      if (code === RATE_LIMIT_CODE) {
-        const until = tripCooldown(venue, fetcher, now());
-        store.upsertCursor({
-          streamKey,
-          strategy: 'shared',
-          venue,
-          accountRef,
-          walletHash: wHash,
-          cursorMs: prev?.cursorMs ?? 0,
-          cursorBlock: 0,
-          lastAttemptAt: attemptAt,
-          lastSuccessAt: prev?.lastSuccessAt ?? null,
-          cooldownUntil: until,
-          status: 'rate_limited',
-          truncated: false,
-          recordCount: prev?.recordCount ?? 0,
-          errorSummary: `${venue} 限流码 ${RATE_LIMIT_CODE}，60 秒冷却`,
-          credentialRev: null,
-        });
-        continue;
-      }
-
-      if (code === ACCOUNT_NOT_FOUND_CODE) {
-        store.replaceVenueSnapshots(venue, wHash, []);
-        store.upsertCursor({
-          streamKey,
-          strategy: 'shared',
-          venue,
-          accountRef,
-          walletHash: wHash,
-          cursorMs: now(),
-          cursorBlock: 0,
-          lastAttemptAt: attemptAt,
-          lastSuccessAt: now(),
-          cooldownUntil: 0,
-          status: 'ok',
-          truncated: false,
-          recordCount: 0,
-          errorSummary: null,
-          credentialRev: null,
-        });
-        continue;
-      }
-
-      if (!response.ok) {
-        throw new Error(`${venue} 读取失败（HTTP ${response.status}）`);
-      }
-
-      const accounts = Array.isArray(payload.accounts) ? payload.accounts.filter(isObj) : [];
-      const observedAt = now();
-      const snapshots: VenueAccountSnapshotRow[] = [];
-
-      for (const acct of accounts) {
-        const idx = typeof acct.index === 'number' ? acct.index : (typeof acct.account_index === 'number' ? acct.account_index : 0);
-        const positions = Array.isArray(acct.positions) ? acct.positions.filter(isObj) : [];
-        for (const pos of positions) {
-          const symbol = strOrNull(pos.symbol);
-          if (!symbol) continue;
-          const strategy = classifyLighterSymbol(symbol);
-          if (!strategy) continue;
-          const posQty = strOrNull(pos.position) ?? '0';
-          const realized = parseDecimalNum(pos.realized_pnl);
-          const unrealized = parseDecimalNum(pos.unrealized_pnl);
-          snapshots.push({
-            snapshotKey: `${venue}:${wHash}:${idx}:${symbol.toUpperCase()}`,
-            strategy,
-            venue,
-            accountRef,
-            walletHash: wHash,
-            symbol: symbol.toUpperCase(),
-            positionQty: posQty,
-            realizedPnlUsd: realized,
-            unrealizedPnlUsd: unrealized,
-            note: 'Lighter 免鉴权只读账户快照（累计口径，非按窗口切片逐笔历史）',
-            observedAt,
-          });
-        }
-      }
-
-      store.replaceVenueSnapshots(venue, wHash, snapshots);
-
+      const result = await loadAccounts(opts, venue);
+      if (signal?.aborted) return;
+      store.replaceVenueSnapshots(venue, walletHash, result.snapshots);
       store.upsertCursor({
-        streamKey,
-        strategy: 'shared',
-        venue,
-        accountRef,
-        walletHash: wHash,
-        cursorMs: observedAt,
-        cursorBlock: 0,
-        lastAttemptAt: attemptAt,
-        lastSuccessAt: observedAt,
-        cooldownUntil: 0,
-        status: 'ok',
-        truncated: false,
-        recordCount: snapshots.length,
-        errorSummary: null,
-        credentialRev: null,
+        ...state, status: 'ok', cursorMs: now(), lastSuccessAt: now(), recordCount: result.snapshots.length, errorSummary: null,
       });
+      markets = result.markets;
     } catch (error) {
       if (signal?.aborted) return;
-      store.upsertCursor({
-        streamKey,
-        strategy: 'shared',
-        venue,
-        accountRef,
-        walletHash: wHash,
-        cursorMs: prev?.cursorMs ?? 0,
-        cursorBlock: 0,
-        lastAttemptAt: attemptAt,
-        lastSuccessAt: prev?.lastSuccessAt ?? null,
-        cooldownUntil: 0,
-        status: 'error',
-        truncated: false,
-        recordCount: prev?.recordCount ?? 0,
-        errorSummary: errorSummary(error),
-        credentialRev: null,
+      if (error instanceof LighterRateLimit) {
+        state.status = 'rate_limited';
+        state.cooldownUntil = now() + RH_LIGHTER_COOLDOWN_MS;
+        state.errorSummary = 'Lighter 触发限流，60 秒后可重试';
+      }
+      store.upsertCursor(state);
+      continue;
+    }
+    if (lookbackStartMs === undefined) continue;
+    for (const market of markets) {
+      if (signal?.aborted) return;
+      await syncRhMarket(market, {
+        store, lookbackStartMs, budget, now, signal, spacingMs: opts.spacingMs,
+        read: (kind, params) => readPublic(opts, 'rh-lighter', kind, params),
       });
-    } finally {
-      done.abort();
     }
   }
 }

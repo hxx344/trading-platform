@@ -1,0 +1,184 @@
+// Robinhood Chain 公开账户流水。市场与账户编号来自同一份 RH /account，不跨网络推断。
+import { setTimeout as delay } from 'node:timers/promises';
+import { isObj, parseDecimalNum, type JsonObj } from '../types.ts';
+import { addressHash, type ExternalArbStore } from './store.ts';
+import type { SyncCursorRecord, VenueAccountSnapshotRow, VenueFillRow, VenueFundingRow } from './types.ts';
+
+const PAGE_SIZE = 100;
+const OVERLAP_MS = 600_000;
+export const RH_HISTORY = ['trades', 'positionFunding'] as const;
+type Kind = typeof RH_HISTORY[number];
+
+export interface RhMarket {
+  account: number;
+  market: number;
+  snapshot: VenueAccountSnapshotRow;
+}
+
+export function rhStreamKey(snapshot: VenueAccountSnapshotRow, kind: Kind): string {
+  return `rh-lighter:${kind}:${snapshot.symbol}:${addressHash(snapshot.snapshotKey)}`;
+}
+
+function decimal(raw: unknown): number | null {
+  if (typeof raw === 'string' && !/^-?\d+(?:\.\d+)?$/.test(raw)) return null;
+  return parseDecimalNum(raw);
+}
+
+function id(raw: unknown): string {
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return String(raw);
+  if (typeof raw === 'string' && /^\d{1,32}$/.test(raw)) return raw;
+  throw new Error('invalid_id');
+}
+
+function timestamp(raw: unknown): number {
+  const value = Number(id(raw));
+  const ms = value < 1e11 ? value * 1000 : value;
+  if (!Number.isSafeInteger(ms) || ms < 1e12 || ms > 1e13) throw new Error('invalid_timestamp');
+  return ms;
+}
+
+function trade(raw: JsonObj, target: RhMarket, key: string, tsMs: number): VenueFillRow {
+  const { account, snapshot: { symbol, accountRef, walletHash } } = target;
+  const buy = id(raw.bid_account_id) === String(account);
+  const sell = id(raw.ask_account_id) === String(account);
+  const qty = decimal(raw.size), price = decimal(raw.price);
+  if (buy === sell || typeof raw.is_maker_ask !== 'boolean' || !qty || qty < 0 || !price || price < 0
+      || (raw.market_symbol !== undefined && raw.market_symbol !== symbol)
+      || (raw.market_kind !== undefined && raw.market_kind !== 'perps' && raw.market_kind !== 'perp')) {
+    throw new Error('invalid_trade');
+  }
+  const role = sell === raw.is_maker_ask ? 'maker' : 'taker';
+  const pnl = buy ? raw.bid_account_pnl : raw.ask_account_pnl;
+  const before = decimal(raw[`${role}_position_size_before`]);
+  // 开仓、同向加仓会省略 pnl。没有本侧前仓证明，或确在减仓时，缺值不可作零。
+  const opens = before !== null && (buy ? before >= 0 : before <= 0);
+  const realizedPnlUsd = pnl === undefined && opens ? 0 : decimal(pnl);
+  // RH 费率为 tick（100 tick = 1 bp），零值省略。仅使用本账户一侧。
+  const tick = (field: string) => raw[field] === undefined ? 0 : decimal(raw[field]);
+  const fee = tick(`${role}_fee`), extra = tick(`integrator_${role}_fee`);
+  const amount = raw.usd_amount === undefined ? price * qty : decimal(raw.usd_amount);
+  const feeUsd = fee !== null && extra !== null && Number.isSafeInteger(fee) && Number.isSafeInteger(extra)
+    && amount !== null && amount > 0 && Number.isFinite(amount)
+    ? amount * ((fee + extra) / 1_000_000) : null;
+  return {
+    fillKey: `${key}:${id(raw.trade_id_str ?? raw.trade_id)}`,
+    strategy: 'ant-arb', venue: 'rh-lighter', accountRef, walletHash, symbol,
+    side: buy ? 'buy' : 'sell', qty: String(raw.size), price: String(raw.price),
+    realizedPnlUsd, feeUsd, feeAsset: 'USDG', orderId: null, txHash: null,
+    sourceKind: 'fill', tsMs, credentialRev: null,
+  };
+}
+
+function funding(raw: JsonObj, target: RhMarket, key: string, tsMs: number): VenueFundingRow {
+  const { symbol, walletHash, accountRef } = target.snapshot;
+  const amountUsd = decimal(raw.change);
+  if (amountUsd === null || (raw.account_index !== undefined && id(raw.account_index) !== String(target.account))) {
+    throw new Error('invalid_funding');
+  }
+  return {
+    fundingKey: `${key}:${id(raw.funding_id)}`,
+    strategy: 'ant-arb', venue: 'rh-lighter', accountRef, walletHash, symbol,
+    asset: 'USDG', amountUsd, tsMs, credentialRev: null,
+  };
+}
+
+export class LighterRateLimit extends Error {}
+
+interface HistoryOptions {
+  store: ExternalArbStore;
+  lookbackStartMs: number;
+  budget: { remaining: number };
+  spacingMs?: number;
+  now: () => number;
+  signal?: AbortSignal;
+  read: (kind: Kind, params: URLSearchParams) => Promise<JsonObj>;
+}
+
+export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Promise<void> {
+  const { account, market, snapshot } = target;
+  const { store, lookbackStartMs, now, signal, budget } = opts;
+  for (const kind of RH_HISTORY) {
+    if (signal?.aborted) return;
+    const streamKey = rhStreamKey(snapshot, kind);
+    const prev = store.getCursor(streamKey);
+    const end = now();
+    const state: SyncCursorRecord = {
+      streamKey, venue: 'rh-lighter', strategy: 'ant-arb',
+      walletHash: snapshot.walletHash, accountRef: snapshot.accountRef,
+      cursorMs: prev?.cursorMs ?? 0, coveredFromMs: prev?.coveredFromMs ?? 0, cursorBlock: 0,
+      lastAttemptAt: end, lastSuccessAt: prev?.lastSuccessAt ?? null,
+      truncated: true, status: 'partial', cooldownUntil: 0, recordCount: 0,
+      errorSummary: 'Lighter RH 流水未读完，请重新同步',
+    };
+    // 中断、限流或预算耗尽不能使尚未读完的历史变成下次增量同步的起点。
+    store.upsertCursor(state);
+    const incremental = prev?.status === 'ok' && (prev.coveredFromMs ?? 0) <= lookbackStartMs
+      && prev.cursorMs <= end && prev.cursorMs >= lookbackStartMs;
+    const start = incremental ? Math.max(lookbackStartMs, prev.cursorMs - OVERLAP_MS) : lookbackStartMs;
+    const params = new URLSearchParams({ account_index: String(account), limit: String(PAGE_SIZE) });
+    if (kind === 'trades') {
+      params.set('market_id', String(market));
+      params.set('sort_by', 'timestamp');
+      params.set('sort_dir', 'desc');
+    } else {
+      params.set('market_ids', String(market));
+    }
+    const cursors = new Set<string>();
+    const seen = new Set<string>();
+    let oldest = Infinity;
+    try {
+      while (budget.remaining > 0) {
+        budget.remaining--;
+        if (opts.spacingMs !== 0) await delay(opts.spacingMs ?? 250, undefined, { signal });
+        const payload = await opts.read(kind, params);
+        if (signal?.aborted) return;
+        const rows = kind === 'trades' ? payload.trades : payload.position_fundings;
+        if (payload.code !== 200 || !Array.isArray(rows) || rows.length > PAGE_SIZE) throw new Error('invalid_history');
+        const fills: VenueFillRow[] = [], fundings: VenueFundingRow[] = [];
+        const countBefore = seen.size;
+        for (const raw of rows) {
+          if (!isObj(raw) || id(raw.market_id) !== String(market)) throw new Error('wrong_market');
+          const at = timestamp(raw.timestamp);
+          if (at > oldest) throw new Error('invalid_order');
+          oldest = at;
+          if (kind === 'trades') {
+            const row = trade(raw, target, streamKey, at);
+            if (at < start || at > end) continue;
+            if (!seen.has(row.fillKey)) fills.push(row);
+            seen.add(row.fillKey);
+          } else {
+            const row = funding(raw, target, streamKey, at);
+            if (at < start || at > end) continue;
+            if (!seen.has(row.fundingKey)) fundings.push(row);
+            seen.add(row.fundingKey);
+          }
+        }
+        store.upsertVenueFills(fills);
+        store.upsertVenueFunding(fundings);
+        state.recordCount = seen.size;
+        const next = payload.next_cursor;
+        const terminal = next === undefined || next === null || next === '';
+        if (oldest < start || (terminal && rows.length < PAGE_SIZE && (!cursors.size || seen.size > countBefore))) {
+          state.cursorMs = end;
+          state.coveredFromMs = incremental ? prev.coveredFromMs : oldest < start ? start : 0;
+          state.lastSuccessAt = now();
+          state.status = 'ok';
+          state.truncated = false;
+          state.errorSummary = null;
+          break;
+        }
+        if (typeof next !== 'string' || !next || next.length > 1024 || cursors.has(next) || seen.size === countBefore) break;
+        cursors.add(next);
+        params.set('cursor', next);
+      }
+    } catch (error) {
+      if (signal?.aborted) return;
+      const limited = error instanceof LighterRateLimit;
+      state.status = limited ? 'rate_limited' : 'error';
+      state.cooldownUntil = limited ? now() + 60_000 : 0;
+      state.errorSummary = limited ? 'Lighter RH 触发限流，60 秒后可重试' : 'Lighter RH 流水读取失败或账户、合约、分页数据无效';
+    }
+    store.upsertCursor(state);
+    if (state.status === 'rate_limited') return;
+  }
+}

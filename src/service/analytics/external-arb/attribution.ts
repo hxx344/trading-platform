@@ -11,6 +11,7 @@ import {
   type StrategyAttributionRow,
 } from '../types.ts';
 import { addressHash, type ExternalArbStore } from './store.ts';
+import { RH_HISTORY, rhStreamKey } from './rh-history.ts';
 import type {
   DiscoveredSourceView,
   ExternalArbDedupKeys,
@@ -81,6 +82,7 @@ function aggregateVenueLegs(
   fills: readonly VenueFillRow[],
   fundings: readonly VenueFundingRow[],
   excludeBinanceOrderIds: ReadonlySet<string>,
+  rhGaps = new Map<string, Set<typeof RH_HISTORY[number]>>(),
 ): VenueAgg {
   interface Bucket {
     venue: string;
@@ -180,6 +182,8 @@ function aggregateVenueLegs(
     }
   }
 
+  // 快照只能证明有这条腿。缺少逐笔历史时保留明细行，不能据此生成零成交或零盈亏。
+  for (const symbol of rhGaps.keys()) getBucket('rh-lighter', symbol);
   const venues: ExternalArbVenueBreakdown[] = [];
   let totalGross = 0;
   let totalFees = 0;
@@ -194,9 +198,12 @@ function aggregateVenueLegs(
 
   for (const b of buckets.values()) {
     const active = b.hasFills || b.hasFunding;
-    const grossPnlUsd = b.hasFills ? (b.grossKnown ? round2(b.grossSum) : null) : (b.hasFunding ? 0 : null);
-    const feesUsd = b.hasFills ? (b.feeKnown ? round2(b.feeSum) : null) : (b.hasFunding ? 0 : null);
-    const fundingUsd = b.hasFunding ? (b.fundingKnown ? round2(b.fundingSum) : null) : (b.hasFills ? 0 : null);
+    const gaps = b.venue === 'rh-lighter' ? rhGaps.get(b.symbol) : undefined;
+    const missingFills = !b.hasFills && gaps?.has('trades');
+    const missingFunding = !b.hasFunding && gaps?.has('positionFunding');
+    const grossPnlUsd = active && !missingFills && b.grossKnown ? round2(b.grossSum) : null;
+    const feesUsd = active && !missingFills && b.feeKnown ? round2(b.feeSum) : null;
+    const fundingUsd = active && !missingFunding && b.fundingKnown ? round2(b.fundingSum) : null;
     const netPnlUsd = grossPnlUsd !== null && feesUsd !== null && fundingUsd !== null
       ? round2(grossPnlUsd + fundingUsd - feesUsd)
       : null;
@@ -219,23 +226,31 @@ function aggregateVenueLegs(
     } else if (b.venue === 'binance' && b.excludedAutomatedFillCount > 0 && b.hasFunding) {
       notes.push('含共用 Binance 账户该标的资金费，请留意与自动化持仓归属边界');
     }
-    if (active && !rowComplete) notes.push('部分成交缺少 USD 计价盈亏或非稳定币手续费');
+    if (b.venue === 'rh-lighter') {
+      if (gaps?.size) {
+        const fields = [gaps.has('trades') && '成交', gaps.has('positionFunding') && '资金费'].filter(Boolean);
+        notes.push(`${fields.join('和')}未完整同步，快照仅供参考`);
+        incomplete = true;
+      }
+      if (!b.grossKnown || !b.feeKnown) notes.push('部分成交缺少可核实的盈亏或手续费');
+      if (active) notes.push('按原合约数量统计，USDG 按 1 美元折算');
+    } else if (active && !rowComplete) notes.push('部分成交缺少 USD 计价盈亏或非稳定币手续费');
 
     venues.push({
       venue: b.venue,
       label: VENUE_LABELS[b.venue] ?? b.venue,
       symbol: b.symbol,
-      regularFillCount: b.regularFillCount,
-      twapFillCount: b.twapFillCount,
-      fundingCount: b.fundingCount,
+      regularFillCount: missingFills ? null : b.regularFillCount,
+      twapFillCount: b.venue === 'rh-lighter' ? null : b.twapFillCount,
+      fundingCount: missingFunding ? null : b.fundingCount,
       excludedAutomatedFillCount: b.excludedAutomatedFillCount,
-      buyQty: round4(b.buyQty),
-      sellQty: round4(b.sellQty),
+      buyQty: missingFills ? null : round4(b.buyQty),
+      sellQty: missingFills ? null : round4(b.sellQty),
       grossPnlUsd,
       feesUsd,
       fundingUsd,
       netPnlUsd,
-      dataQuality: !active ? 'unavailable' : rowComplete ? 'complete' : 'partial',
+      dataQuality: !active ? 'unavailable' : rowComplete && !gaps?.size ? 'complete' : 'partial',
       note: notes.length > 0 ? notes.join('；') : null,
     });
   }
@@ -1069,8 +1084,13 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     return true;
   };
 
+  const activeSnapshots = input.store.queryAccountSnapshots('ant-arb')
+    .filter(s => isVenueWalletActive(s.venue, s.walletHash));
+  const activeRhStreams = new Set(activeSnapshots.filter(s => s.venue === 'rh-lighter')
+    .flatMap(s => RH_HISTORY.map(kind => rhStreamKey(s, kind))));
   const allStreams = input.store.listCursors();
   const activeStreams = allStreams.filter(s => {
+    if (s.venue === 'rh-lighter' && s.strategy === 'ant-arb' && !activeRhStreams.has(s.streamKey)) return false;
     if (s.venue === 'binance') {
       if (activeBinanceRev === undefined) return true;
       return activeBinanceRev !== null && s.credentialRev === activeBinanceRev;
@@ -1118,33 +1138,64 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   }
 
   // 1. ANT 跨场所套利归因（严格过滤当前启用观察钱包、自动发现源、当前 Binance 凭据修订，并排除自动化钱包）
-  const antFills = input.store.queryVenueFills('ant-arb', windowStartMs, windowEndMs)
-    .filter(f => (f.venue === 'binance' ? isBinanceActive(f.credentialRev) : isVenueWalletActive(f.venue, f.walletHash)));
-  const antFundings = input.store.queryVenueFunding('ant-arb', windowStartMs, windowEndMs)
-    .filter(f => (f.venue === 'binance' ? isBinanceActive(f.credentialRev) : isVenueWalletActive(f.venue, f.walletHash)));
-  const antSnapshots: ExternalArbSnapshotNote[] = input.store.queryAccountSnapshots('ant-arb')
-    .filter(s => isVenueWalletActive(s.venue, s.walletHash))
-    .map(s => ({
-      venue: VENUE_LABELS[s.venue] ?? s.venue,
-      accountRef: s.accountRef,
-      symbol: s.symbol,
-      positionQty: s.positionQty,
-      realizedPnlUsd: s.realizedPnlUsd,
-      unrealizedPnlUsd: s.unrealizedPnlUsd,
-      observedAt: s.observedAt,
-      note: s.note,
-    }));
+  const antSnapshots: ExternalArbSnapshotNote[] = activeSnapshots.map(s => ({
+    venue: VENUE_LABELS[s.venue] ?? s.venue,
+    accountRef: s.accountRef,
+    symbol: s.symbol,
+    positionQty: s.positionQty,
+    realizedPnlUsd: s.realizedPnlUsd,
+    unrealizedPnlUsd: s.unrealizedPnlUsd,
+    observedAt: s.observedAt,
+    note: s.note,
+  }));
 
-  const antAgg = aggregateVenueLegs(antFills, antFundings, new Set());
-  const antHasActivity = antAgg.venues.some(v => v.regularFillCount + v.twapFillCount + v.fundingCount > 0);
-  const antEnabled = antHasActivity;
+  const streams = new Map(activeStreams.map(s => [s.streamKey, s]));
+  const rhAccountGap = [...(activeScopes?.lighter ?? [])].some(hash =>
+    streams.get(`rh-lighter:account:${hash}`)?.status !== 'ok');
+  const rhGaps = new Map<string, Set<typeof RH_HISTORY[number]>>();
+  for (const snapshot of activeSnapshots) {
+    if (snapshot.venue !== 'rh-lighter') continue;
+    for (const kind of RH_HISTORY) {
+      const key = rhStreamKey(snapshot, kind);
+      const stream = streams.get(key);
+      if (streams.get(`rh-lighter:account:${snapshot.walletHash}`)?.status === 'ok'
+          && stream?.status === 'ok' && !stream.truncated && stream.lastSuccessAt !== null
+          && (stream.coveredFromMs ?? 0) <= (windowStartMs ?? 0)) continue;
+      const gaps = rhGaps.get(snapshot.symbol) ?? new Set();
+      gaps.add(kind);
+      rhGaps.set(snapshot.symbol, gaps);
+    }
+  }
+  // RH 钱包可有多个子账户。新快照证明归属已消失时，不得继续计入该账户旧流水。
+  const antActive = (row: VenueFillRow | VenueFundingRow) => {
+    if (row.venue === 'binance') return isBinanceActive(row.credentialRev);
+    if (!isVenueWalletActive(row.venue, row.walletHash)) return false;
+    if (row.venue !== 'rh-lighter') return true;
+    const key = 'fillKey' in row ? row.fillKey : row.fundingKey;
+    return activeRhStreams.has(key.slice(0, key.lastIndexOf(':')));
+  };
+  const antFills = input.store.queryVenueFills('ant-arb', windowStartMs, windowEndMs).filter(antActive);
+  const antFundings = input.store.queryVenueFunding('ant-arb', windowStartMs, windowEndMs).filter(antActive);
+  const antAgg = aggregateVenueLegs(antFills, antFundings, new Set(), rhGaps);
+  const antEnabled = antFills.length > 0 || antFundings.length > 0;
   const antNotes: string[] = [];
+  const noRhSource = antEnabled && activeScopes?.lighter.size === 0;
+  if (noRhSource || rhAccountGap || rhGaps.size) {
+    const warning = noRhSource
+      ? 'ANT 汇总未覆盖 Lighter RH。可在资产页连接 Lighter RH，或为观察地址勾选 Lighter 后同步。'
+      : rhAccountGap
+        ? 'Lighter RH 账户尚未核全，ANT 汇总仅含已同步记录。请检查观察地址并重新同步。'
+        : 'Lighter RH 的 ANT 成交或资金费未覆盖所选时段。请检查同步状态及回看范围，账户快照不计入盈亏。';
+    antNotes.push(warning);
+    warnings.push(warning);
+  }
   if (!antEnabled) {
     antNotes.push(hasAnyWatchOrDiscovered
-      ? '尚未同步到窗口内 ANT（Binance ANTUSDT / Hyperliquid io:ANTH）成交与资金费流水，请点击「立即同步」'
+      ? '所选时段暂无 ANT 成交与资金费流水，请核对来源后点击「立即同步」'
       : '未配置观察地址或交易所数据源，ANT 跨场所套利暂未启用');
   } else {
-    antNotes.push('聚合 Hyperliquid（含 userTwapSliceFills 切片去重）与 Binance 合约已实现盈亏、手续费及资金费；滑点与回合胜率未单列');
+    const venues = [...new Set(antAgg.venues.filter(v => v.dataQuality !== 'unavailable').map(v => v.label))];
+    antNotes.push(`按已同步的 ${venues.join('、')} 合约成交与资金费汇总，滑点与回合胜率未单列`);
     if (antAgg.twapFillCount > 0) antNotes.push(`已合并 ${antAgg.twapFillCount} 笔 Hyperliquid TWAP 切片成交`);
     if (antTruncated) antNotes.push('存在分页截断流，数据质量降为 partial');
     if (antPermDenied) antNotes.push('Binance 只读权限受阻，CEX 腿暂未覆盖');
@@ -1152,7 +1203,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
 
   const antQuality: DataQualityLevel = !antEnabled
     ? 'unavailable'
-    : (antAgg.incomplete || antTruncated || antPermDenied || antAgg.netPnlUsd === null)
+    : (noRhSource || rhAccountGap || antAgg.incomplete || antTruncated || antPermDenied || antAgg.netPnlUsd === null)
       ? 'partial'
       : 'complete';
 
@@ -1214,7 +1265,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   }
 
   // 严格门控：仅当窗口内存在真实链上交易或有效外部 STRC 成交/资金费时才启用；纯只读快照或全被剔除的自动化单不触发 enabled=true
-  const hasStrcActivity = strcAgg.venues.some(v => v.regularFillCount + v.twapFillCount + v.fundingCount > 0);
+  const hasStrcActivity = strcAgg.venues.some(v => (v.regularFillCount ?? 0) + (v.twapFillCount ?? 0) + (v.fundingCount ?? 0) > 0);
   const apyxEnabled = onchainAgg.txCount > 0 || hasStrcActivity;
 
   // 合并链上已配对盈利 + Morpho 结清利息 + ETH Gas + STRC 对冲腿

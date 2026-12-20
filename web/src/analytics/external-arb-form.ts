@@ -27,7 +27,7 @@ export const LOOKBACK_LABELS: Record<ExternalArbLookbackDays, string> = {
 export const SCOPE_LABELS: Record<ExternalArbScope, string> = {
   evm: '以太坊主网 LP / DeFi',
   hyperliquid: 'Hyperliquid 合约',
-  lighter: 'Lighter 快照',
+  lighter: 'Lighter RH 的 ANT 流水及两网快照',
 };
 
 export const SCOPE_SHORT_LABELS: Record<ExternalArbScope, string> = {
@@ -39,7 +39,7 @@ export const SCOPE_SHORT_LABELS: Record<ExternalArbScope, string> = {
 export const DISCOVERED_KIND_LABELS: Record<DiscoveredSourceView['kind'], string> = {
   'asset-evm': '资产账本 EVM',
   'asset-hyperliquid': '资产账本 HL',
-  'asset-lighter': '资产账本 Lighter',
+  'asset-lighter': '资产账本 Lighter RH',
   'asset-binance': '资产账本 Binance 只读',
   'config-hyperliquid': '运行配置 HL',
 };

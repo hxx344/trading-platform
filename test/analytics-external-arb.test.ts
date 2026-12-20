@@ -635,10 +635,10 @@ test('Lighter 主网与 RH 公共只读快照：解析 STRC 持仓但不并入�
     if (u.includes('api.rh.lighter.xyz')) {
       if (phase === 1) {
         return jsonResp({
-          code: 200,
+          code: 200, total: 1,
           accounts: [{
-            account_index: 54321,
-            positions: [{ symbol: 'STRC', position: '12', realized_pnl: '40.00', unrealized_pnl: '5.00' }],
+            account_index: 54321, l1_address: SYNTH_WALLET_A,
+            positions: [{ market_id: 5, symbol: 'STRC', sign: 1, position: '12', realized_pnl: '40.00', unrealized_pnl: '5.00' }],
           }],
         });
       }
@@ -647,14 +647,14 @@ test('Lighter 主网与 RH 公共只读快照：解析 STRC 持仓但不并入�
     }
     if (phase === 1) {
       return jsonResp({
-        code: 200,
+        code: 200, total: 1,
         accounts: [{
-          account_index: 12345,
-          positions: [{ symbol: 'STRC', position: '0', realized_pnl: '0.00', unrealized_pnl: '0.00' }],
+          account_index: 12345, l1_address: SYNTH_WALLET_A,
+          positions: [{ market_id: 7, symbol: 'STRC', position: '0', realized_pnl: '0.00', unrealized_pnl: '0.00' }],
         }],
       });
     }
-    if (phase === 2) return jsonResp({ code: 200, accounts: [{ account_index: 12345, positions: [] }] });
+    if (phase === 2) return jsonResp({ code: 200, total: 1, accounts: [{ account_index: 12345, l1_address: SYNTH_WALLET_A, positions: [] }] });
     return jsonResp({ code: 23000, message: 'Too Many Requests' }, 429);
   };
 

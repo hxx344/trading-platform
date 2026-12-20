@@ -5,7 +5,7 @@
 ### 0.1 用户可见行为
 
 - `#/analytics` 的「策略级 PnL 归因拆解」表格新增两条策略归因行，并与原有 14 个模块共享统一符号口径、合计规则与 CSV/JSON 导出：
-  - **`ant-arb`（ANT 跨场所套利）**：聚合 Hyperliquid（`io:ANTH` / `xyz:ANT`，同时拉取常规成交 `userFillsByTime` + **TWAP 切片成交 `userTwapSliceFills`** 去重合并 + `userFunding`）与 Binance（`ANTUSDT` / `ANTHROPICUSDT` UM 与 PM-UM 成交与资金费率，复用资产模块已保存的只读 API 凭据）。
+  - **`ant-arb`（ANT 跨场所套利）**：聚合 Hyperliquid（`io:ANTH` / `xyz:ANT`，常规成交与 TWAP 切片去重）、Binance（`ANTUSDT` / `ANTHROPICUSDT`，复用资产模块只读连接）和 Lighter RH 的合约成交与资金费。RH 数据来源见下节。
   - **`apyx-onchain-arb`（Apyx 链上+STRC 对冲）**：聚合 Ethereum 主网 `apxUSD`/`apyUSD`/`sUSDat` 生态链上交易（Uniswap V4/V3 单边与区间 LP、Pancake V3 LP、Curve `apxUSDC-v2`、Pendle Router V4 PT/YT、Morpho Blue/Bundler 循环贷净利息、CoW/Kyber/1inch/LI.FI 聚合器、Vault Unlock Receipt 赎回、Merkl 奖励、ETH Gas 消耗，并将 **Chainlink CCIP / 跨链单边净流动**独立隔离展示）与 CEX/DEX `STRC` 对冲腿（Hyperliquid `xyz:STRC` 含 TWAP 切片、Binance `STRCUSDT` 自动剔除平台自动化执行器对冲单、Lighter 主网/RH `STRC` 公开只读快照）。
 - 归因表下方新增「外部与链上套利专项拆解」面板（3 个分段 Tab：`ANT 跨场所`、`Apyx 链上+对冲`、`观察地址与同步`），支持自动发现资产模块已有只读 EVM/Hyperliquid/Lighter/Binance 来源、通过 Step-Up 二次验证管理最多 20 个手动只读 `0x` 观察地址（绝不接触私钥）、手动触发后台单飞同步（含 `30/90/180/365` 天回看窗口）、集中展示截断/限流/权限拒绝/跨链未闭合/未配对库存/已剔除自动化单数等诚实告警，并支持 `kind=external-arb` CSV/JSON 专项导出。
 - 原有 `GET /api/analytics/overview`、`/attribution`、`/execution`、`/export` 与新增 `GET /api/analytics/external-arb` **全部保持 100% 纯本地只读，零阻塞外网调用**。
@@ -34,7 +34,16 @@
 - 不为外部/链上套利伪造执行质量遥测（不加入执行质量表）；
 - 首版链上扫描覆盖 Ethereum 主网（Base/BNB 等跨链对端通过 CCIP 净流动隔离提示，不跨链抓取对端浏览器）；
 - 首版 CEX 同步聚焦 Binance UM / PM-UM（库表预留 `venue` 字段自然扩展 Bybit/OKX）；
-- Lighter 严守零私钥边界，仅拉取公开免鉴权账户快照展示，不按窗口伪造逐笔历史。
+- Lighter 主网及 RH 的 STRC 只用快照对照。RH 的 ANT 另读公开逐笔流水。
+
+### 0.5 ANT 补齐 Lighter RH（R2，回滚版本 `v0.336.0`）
+
+资产页的 Lighter RH 连接和勾选 Lighter 的观察地址按 L1 地址去重。升级后在「绩效归因 → 观察地址与同步」选回看天数并点击「立即同步」。仅填普通 EVM 观察地址时须另选 Lighter 范围。无需添加令牌。查询页面和导出仍仅读取本地缓存。
+
+- 后台从 `api.rh.lighter.xyz/api/v1/account` 按地址分页取全部子账户，保留零持仓合约。校验地址和编号后，对每个 `ANT`、`ANTHROPIC`、`ANTH` 市场单独读取 `trades` 和 `positionFunding`。不读现货 `ANT/USDG`，不套用 Lighter 主网编号。按原合约单位分行统计，USDG 按 1 美元折算。
+- 按钱包、子账户、合约与流水编号去重。按买卖方取 [Lighter 成交已实现盈亏](https://github.com/elliottech/lighter-python/blob/main/docs/Trade.md)，开仓缺 PnL 时须有本侧前仓证明。根据本人 maker/taker 身份用成交额乘以[费率 tick](https://nautilustrader.io/docs/latest/integrations/lighter/#account-tiers) 除以一百万，含同侧集成费。资金费按带符号的 `change` 记，秒时间戳换算到毫秒。快照不进区间合计。
+- 每轮 RH 历史共用 44 页预算，每页 100 条，沿 `next_cursor` 倒序读至窗口起点或末页。完整读取后再次同步重叠 10 分钟，扩大窗口时重读。限流、缺流、停页、预算耗尽及观察范围不足时提示缺口，仅显示已知贡献，缺失金额留空。高频账户可能无法一次覆盖长窗口，可缩短回看时间核对近期金额。页面只汇总已启用且仍匹配账户快照的记录。
+- 未修改凭据、交易逻辑或数据库结构。回滚按原流程切回 `v0.336.0`，旧版不会继续同步 RH 历史，隔离库中已有流水仍保留。
 
 ## 1. 范围与设计边界
 
@@ -88,7 +97,7 @@
 | `dex-live` | DEX IPC `GET live` (`noFetch: true`) | 按 `id` 合并去重 `trades` 与 `tradedMore: LivePosition[]` 并剔除零成交 `not_filled` 记录，输出 `netPnlUsd`, `feesUsd` (`a.feesUsd + b.feesUsd`), `grossPnlUsd`, `tradeCount`, `winRate` | `fundingUsd`、`slippageUsd` 为 `null`；当 `totals.trades` 大于视图保留数（最多 50 笔有成交）时标明截断 |
 | `dex-scalp` | DEX IPC `GET scalp/profit?hours=<h>&points=0` | `grossPnlUsd`, `feesUsd`（扣返佣净费）, `netPnlUsd`, `tradeCount`, `winRate` | `fundingUsd`、`slippageUsd` 为 `null`；`all` 传 `hours=0` 查全量保留窗口（最多 90 天）；`scalp/telemetry` 最多保留 14 天（336h） |
 | `dex-maker` | DEX IPC `GET maker` (`trades`) | 实盘 `grossPnlUsd`, `feesUsd`, `netPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`observe` vs `live`) | `fundingUsd`、`slippageUsd` 为 `null` |
-| `ant-arb` | 隔离库 `analytics-external-arb.sqlite`（Hyperliquid `io:ANTH` 常规+TWAP+资金费 + 资产 Binance 只读 `ANTUSDT` 成交+资金费） | `grossPnlUsd`, `feesUsd`, `fundingUsd`, `netPnlUsd`, `tradeCount`（含 TWAP 切片） | 仅显式点击同步后更新；`slippageUsd`/`winRate` 为 `null`；缺某一腿或达分页上限（L093）/读权拒绝（L209）时显式标 `partial` 并提示 |
+| `ant-arb` | 隔离库 `analytics-external-arb.sqlite`（Hyperliquid、Binance 与 Lighter RH 合约成交及资金费） | `grossPnlUsd`, `feesUsd`, `fundingUsd`, `netPnlUsd`, `tradeCount`（含 TWAP 切片） | 仅手动同步后更新，`slippageUsd`/`winRate` 为 `null`，RH 覆盖不足或分页截断时标明缺口 |
 | `apyx-onchain-arb` | 隔离库 `analytics-external-arb.sqlite`（以太坊主网 `apxUSD`/`apyUSD`/`sUSDat` LP/Pendle/Morpho/CoW/Merkl/Unlock + Hyperliquid `xyz:STRC` 常规+TWAP+资金费 + Binance 只读 `STRCUSDT` + Lighter 只读快照） | 链上加权平均成本法已配对盈亏、Merkl 激励、Morpho 已平清利息、ETH Gas（按同步时 ETH 参考价折算 USD）、对冲腿 `grossPnlUsd`/`feesUsd`/`fundingUsd`/`netPnlUsd` | 严格三层防重（隔离自动化钱包、`txHash` 去重、`orderId` 去重）；CCIP 跨链进出单独隔离不计利润；无买方成本基数的卖出或 LP 撤出标未配对不按 0 成本虚增利润；Morpho 存在在途借款或无历史借款基数流出时不把本金算作收益/利息；Lighter 主网/RH 快照仅只读对照不并入合计 |
 
 ### 3.2 组合绩效口径（`src/service/analytics/portfolio-metrics.ts`）

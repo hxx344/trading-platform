@@ -362,6 +362,8 @@ export class ExternalArbStore {
       }
       if (!activeDiscoveredScopeHashes.lighter.has(wHash)) {
         this.db.prepare("DELETE FROM sync_cursors WHERE wallet_hash = ? AND venue IN ('lighter', 'rh-lighter')").run(wHash);
+        this.db.prepare("DELETE FROM venue_fills WHERE wallet_hash = ? AND venue = 'rh-lighter'").run(wHash);
+        this.db.prepare("DELETE FROM venue_funding WHERE wallet_hash = ? AND venue = 'rh-lighter'").run(wHash);
         this.db.prepare("DELETE FROM venue_account_snapshots WHERE wallet_hash = ? AND venue IN ('lighter', 'rh-lighter')").run(wHash);
       }
       this.db.exec('COMMIT');
@@ -758,7 +760,7 @@ export class ExternalArbStore {
     return rows.map(r => ({
       fillKey: String(r.fill_key),
       strategy: String(r.strategy) as ExternalArbStrategy,
-      venue: String(r.venue) as 'hyperliquid' | 'binance',
+      venue: String(r.venue) as VenueFillRow['venue'],
       accountRef: String(r.account_ref),
       walletHash: r.wallet_hash === null ? null : String(r.wallet_hash),
       symbol: String(r.symbol),
@@ -786,7 +788,7 @@ export class ExternalArbStore {
     return rows.map(r => ({
       fundingKey: String(r.funding_key),
       strategy: String(r.strategy) as ExternalArbStrategy,
-      venue: String(r.venue) as 'hyperliquid' | 'binance',
+      venue: String(r.venue) as VenueFundingRow['venue'],
       accountRef: String(r.account_ref),
       walletHash: r.wallet_hash === null ? null : String(r.wallet_hash),
       symbol: String(r.symbol),

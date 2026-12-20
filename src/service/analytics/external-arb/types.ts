@@ -117,7 +117,7 @@ export interface SyncCursorRecord {
 export interface VenueFillRow {
   fillKey: string;
   strategy: ExternalArbStrategy;
-  venue: 'hyperliquid' | 'binance';
+  venue: 'hyperliquid' | 'binance' | 'rh-lighter';
   accountRef: string;
   walletHash: string | null;
   symbol: string;
@@ -137,7 +137,7 @@ export interface VenueFillRow {
 export interface VenueFundingRow {
   fundingKey: string;
   strategy: ExternalArbStrategy;
-  venue: 'hyperliquid' | 'binance';
+  venue: VenueFillRow['venue'];
   accountRef: string;
   walletHash: string | null;
   symbol: string;
@@ -208,12 +208,12 @@ export interface ExternalArbVenueBreakdown {
   venue: string;
   label: string;
   symbol: string;
-  regularFillCount: number;
-  twapFillCount: number;
-  fundingCount: number;
+  regularFillCount: number | null;
+  twapFillCount: number | null;
+  fundingCount: number | null;
   excludedAutomatedFillCount: number;
-  buyQty: number;
-  sellQty: number;
+  buyQty: number | null;
+  sellQty: number | null;
   grossPnlUsd: number | null;
   feesUsd: number | null;
   fundingUsd: number | null;

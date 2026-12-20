@@ -301,14 +301,18 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
       db.purgeBinanceOtherCredentialRevs(null);
     }
 
-    // 3. Lighter 主网与 RH 公开只读快照
+    // 3. Lighter 两网快照，另按 RH 子账户和合约回补 ANT 流水。
     tasks.push((async () => {
+      const rhBudget = { remaining: 44 };
       for (const addr of targets.lighter) {
         if (signal.aborted || closed) return;
         await syncLighterAddress({
           store: db,
           address: addr,
           venues: ['lighter', 'rh-lighter'],
+          lookbackStartMs: strategies.has('ant-arb') ? lookbackStartMs : undefined,
+          rhBudget,
+          spacingMs: opts.spacingMs,
           now,
           fetcher,
           signal,

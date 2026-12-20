@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { registerModuleHttp } from '../../src/module-routes.ts';
+import { syncLighterAddress } from '../../src/service/analytics/external-arb/lighter-sync.ts';
 import { ExternalArbStore, addressHash } from '../../src/service/analytics/external-arb/store.ts';
 import { EXTERNAL_ARB_DB_FILE } from '../../src/service/analytics/external-arb/types.ts';
 import { openAnalytics } from '../../src/service/analytics/wiring.ts';
@@ -188,7 +189,7 @@ function seedExternalArbDb(dir) {
   ext.close();
 }
 
-function buildAnalyticsFixture() {
+async function buildAnalyticsFixture() {
   const dir = mkdtempSync(join(tmpdir(), 'tp-analytics-web-'));
   seedExternalArbDb(dir);
   const store = openStore(join(dir, 'executor-live.sqlite'));
@@ -229,11 +230,32 @@ function buildAnalyticsFixture() {
     if (u.includes('hyperliquid')) {
       return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
     }
+    if (u.includes('api.rh.lighter.xyz')) {
+      if (u.includes('/account?')) return Response.json({
+        code: 200, total: 1, accounts: [{ index: 77, l1_address: SYNTH_WATCH_A,
+          positions: [{ symbol: 'ANT', market_id: 4108, sign: -1, position: '1', realized_pnl: '9999' }] }],
+      });
+      if (u.includes('/trades?')) return Response.json({ code: 200, trades: [{
+        trade_id: 444, market_id: 4108, bid_account_id: 77, ask_account_id: 66, is_maker_ask: false,
+        price: '151', size: '0.0123', timestamp: NOW_MS - DAY_MS, bid_account_pnl: '32',
+      }] });
+      return Response.json({ code: 200, position_fundings: [
+        { funding_id: 555, market_id: 4108, timestamp: (NOW_MS - DAY_MS) / 1000, change: '-2' },
+      ] });
+    }
     if (u.includes('lighter')) {
       return new Response(JSON.stringify({ code: 21100, message: 'account not found' }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     return new Response(JSON.stringify({ status: '0', message: 'No transactions found', result: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
   };
+
+  const ext = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  try {
+    await syncLighterAddress({
+      store: ext, address: SYNTH_WATCH_A, venues: ['rh-lighter'], now: () => NOW_MS,
+      fetcher: mockExternalArbFetcher, spacingMs: 0, lookbackStartMs: NOW_MS - 30 * DAY_MS,
+    });
+  } finally { ext.close(); }
 
   const analytics = openAnalytics({
     dataDir: dir,
@@ -352,7 +374,7 @@ function buildAnalyticsFixture() {
 }
 
 async function openAnalyticsSite(t, size) {
-  const fixture = buildAnalyticsFixture();
+  const fixture = await buildAnalyticsFixture();
   const site = await serve(t, () => ({
     views: homeViews('nonempty', NOW_MS),
     moduleHttp: registerModuleHttp([fixture.analytics.module.http]),
@@ -368,6 +390,13 @@ async function openAnalyticsSite(t, size) {
   await page.goto(`${site.origin}/#/analytics`);
   await page.locator('[data-analytics-page]').waitFor();
   return { page, site, cspViolations };
+}
+
+async function captureRhPanel(page, name) {
+  if (!process.env.TP_RH_SHOT_DIR) return;
+  await page.locator('[data-ext-tab="ant-arb"]').click();
+  await page.locator('[data-ext-panel="ant-arb"]').evaluate(node => node.scrollIntoView({ block: 'center' }));
+  await page.screenshot({ path: join(process.env.TP_RH_SHOT_DIR, name) });
 }
 
 describe('analytics page', { concurrency: 2 }, () => {
@@ -397,6 +426,11 @@ describe('analytics page', { concurrency: 2 }, () => {
     await page.locator('[data-ext-panel="ant-arb"]').waitFor();
     assert.equal(await page.locator('[data-ext-venue-row="hyperliquid:io:ANTH"]').count(), 1);
     assert.equal(await page.locator('[data-ext-venue-row="binance:ANTUSDT"]').count(), 1);
+    const rh = page.locator('[data-ext-venue-row="rh-lighter:ANT"]');
+    assert.match(await rh.innerText(), /0\.0123/);
+    assert.match(await rh.innerText(), /\+\$30\.00/);
+    assert.match(await page.locator('[data-ext-panel="ant-arb"] .an-ext-summary-grid').innerText(), /Lighter RH/);
+    assert.match(await page.locator('[data-attr-row="ant-arb"]').innerText(), /\+\$282\.70/);
 
     // 切到观察地址与同步页签：新增合成观察地址并删除
     await page.locator('[data-ext-tab="wallets"]').click();
@@ -492,7 +526,9 @@ describe('analytics page', { concurrency: 2 }, () => {
     await extCsvDownload.saveAs(extCsvTarget);
     const extCsvBody = readFileSync(extCsvTarget, 'utf8');
     assert.ok(extCsvBody.includes('ant-arb') || extCsvBody.includes('apyx-onchain-arb'));
+    assert.ok(extCsvBody.includes('rh-lighter,Lighter RH ANT'));
     assert.ok(!extCsvBody.includes(SYNTH_WATCH_A), '外部套利导出不得包含完整 EVM 地址');
+    await captureRhPanel(page, 'desktop.png');
   });
 
   test('移动端 390×844：零横向溢出、宽表容器内滚动且零内联 style', async t => {
@@ -508,6 +544,9 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.equal(mobileCheck.inlineStyles, 0, '390 视口下不应存在内联 style=');
     assert.equal(mobileCheck.attrWrapScrollable, true, '归因宽表应在独立 .table-wrap 容器内横向滚动');
     assert.equal(mobileCheck.extProtoWrapScrollable, true, '外部套利宽表应在独立 .table-wrap 容器内横向滚动');
+    await page.locator('[data-ext-tab="ant-arb"]').click();
+    await page.locator('[data-ext-venue-row="rh-lighter:ANT"]').waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), 0);
 
     // 切到「观察地址与同步」页签，验证 390px 视口表单与流表同样 0 横向溢出、0 内联 style
     await page.locator('[data-ext-tab="wallets"]').click();
@@ -519,5 +558,6 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.equal(mobileWalletsCheck.overflowX, 0, '390 视口下观察地址与同步页签不应横向溢出');
     assert.equal(mobileWalletsCheck.inlineStyles, 0, '390 视口下观察地址与同步页签不应存在内联 style=');
     assert.deepEqual(cspViolations, []);
+    await captureRhPanel(page, 'mobile.png');
   });
 });

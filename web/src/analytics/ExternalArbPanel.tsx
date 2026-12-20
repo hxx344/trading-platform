@@ -114,7 +114,7 @@ function VenueTable({
                   <td className="num an-mono">{formatInt(row.regularFillCount)}</td>
                   <td className="num an-mono">{formatInt(row.twapFillCount)}</td>
                   <td className="num an-mono">{formatInt(row.fundingCount)}</td>
-                  <td className="num an-mono">{formatQty(row.buyQty)} / {formatQty(row.sellQty)}</td>
+                  <td className="num an-mono">{formatQty(row.buyQty, row.venue === 'rh-lighter' ? 4 : 2)} / {formatQty(row.sellQty, row.venue === 'rh-lighter' ? 4 : 2)}</td>
                   <td className={`num an-mono ${grossTone === 'up' ? 'an-up' : grossTone === 'down' ? 'an-down' : ''}`}>
                     {formatSignedUsd(row.grossPnlUsd)}
                   </td>
@@ -507,7 +507,10 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                   <article className="an-ext-stat">
                     <span className="an-ext-stat-label">成交笔数（含 TWAP）</span>
                     <span className="an-ext-stat-val">{formatInt(data.antArb.summary.tradeCount)}</span>
-                    <span className="an-ext-stat-sub">覆盖 Hyperliquid io:ANTH 与 Binance ANTUSDT</span>
+                    <span className="an-ext-stat-sub">
+                      {[...new Set(data.antArb.venues.filter(v => (v.regularFillCount ?? 0) + (v.twapFillCount ?? 0) > 0)
+                        .map(v => v.label))].join('、') || '所选时段暂无成交'}
+                    </span>
                   </article>
                 </div>
 
@@ -516,7 +519,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                 </div>
                 <VenueTable
                   rows={data.antArb.venues}
-                  emptyText="所选窗口内暂无 ANT 跨场所成交记录；请在「观察地址与同步」确认钱包或 Binance 只读连接后点击「立即同步」。"
+                  emptyText="所选时段暂无 ANT 流水。请在「观察地址与同步」核对 Lighter RH、Hyperliquid 钱包或 Binance 只读连接，再点击「立即同步」。"
                   tableAttr="ant-arb"
                 />
                 <SnapshotTable snapshots={data.antArb.snapshots} title="ANT 账户快照" />

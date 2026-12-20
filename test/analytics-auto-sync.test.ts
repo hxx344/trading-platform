@@ -495,6 +495,67 @@ test('Binance 在途失效立即停止，拒权后的同修订恢复重读全窗
   }
 });
 
+for (const [stream, endpoint] of [['trades', 'userTrades'], ['funding', 'income']] as const) {
+  for (const failure of ['503', '429', 'timeout'] as const) {
+    test(`PM-UM ${stream} 恢复后短窗遇 ${failure}，仅保存已读分段，随后补齐 180 天`, async t => {
+      const store = new ExternalArbStore(':memory:');
+      t.after(() => store.close());
+      const key = `bn:pm-um:${stream}:STRCUSDT`;
+      const starts: number[] = [];
+      let now = NOW;
+      const sync = async (days: number, phase: 'idle' | 'interrupt' | 'recover') => {
+        const controller = new AbortController();
+        starts.length = 0;
+        await syncBinanceExternalArb({
+          store, now: () => now, strategies: new Set(['apyx-onchain-arb']),
+          lookbackStartMs: now - days * DAY, spacingMs: 0, credentialRev: 'same',
+          credential: { apiKey: 'synthetic', apiSecret: 'synthetic' }, signal: controller.signal,
+          fetcher: async url => {
+            const u = new URL(String(url));
+            if (u.pathname.endsWith('/apiRestrictions')) return Response.json({
+              enableReading: true, enableSpotAndMarginTrading: false, enableFutures: false,
+              enableWithdrawals: false, enableInternalTransfer: false, enableVanillaOptions: false,
+              enableMargin: false, permitsUniversalTransfer: false, enablePortfolioMarginTrading: false,
+            }, { headers: { date: new Date(now).toUTCString() } });
+            if (u.pathname === '/papi/v1/um/' + endpoint) {
+              starts.push(Number(u.searchParams.get('startTime')));
+              if (phase === 'idle') return Response.json({ code: -2015 }, { status: 401 });
+              if (phase === 'interrupt') {
+                if (failure === '429') return new Response('', { status: 429, headers: { 'Retry-After': '60' } });
+                if (starts.length === 2) {
+                  if (failure === 'timeout') {
+                    controller.abort(new DOMException('timeout', 'TimeoutError'));
+                    throw controller.signal.reason;
+                  }
+                  return new Response('', { status: 503 });
+                }
+              }
+            }
+            return Response.json([]);
+          },
+        });
+      };
+      await sync(180, 'idle');
+      assert.equal(store.getCursor(key)?.status, 'idle');
+      store.saveHistoryResume(key, { fromMs: now - 365 * DAY, untilMs: now - 180 * DAY, frontier: now - 250 * DAY, page: '' });
+      now += TEN_MIN;
+      await sync(30, 'interrupt');
+      const partial = store.getCursor(key)!;
+      assert.equal(starts[0], now - 30 * DAY);
+      assert.equal(partial.status, failure === '429' ? 'rate_limited' : failure === '503' ? 'error' : 'partial');
+      assert.equal(partial.coveredFromMs, failure === '429' ? 0 : now - 30 * DAY);
+      assert.equal(partial.cursorMs, failure === '429' ? 0 : now - 23 * DAY - 1);
+      assert.equal(store.historyResume(key), undefined);
+      now = Math.max(now + TEN_MIN, partial.cooldownUntil + 1);
+      await sync(180, 'recover');
+      assert.equal(starts[0], now - 180 * DAY);
+      assert.equal(store.getCursor(key)?.status, 'ok');
+      assert.equal(store.getCursor(key)?.coveredFromMs, now - 180 * DAY);
+      assert.equal(store.getCursor(key)?.cursorMs, now);
+    });
+  }
+}
+
 test('PM-UM 由未开通恢复，旧 ANT 空闲记录不能遮住 STRC 的短窗缺口', async t => {
   let now = NOW, unavailable = true;
   const starts: number[] = [];

@@ -10,7 +10,7 @@ import { binanceSignedQuery } from '../../../vendor/binance.mjs';
 import { errorSummary, finiteNum, isObj, parseDecimalNum, strOrNull } from '../types.ts';
 import { savePrefix, timeWindows } from './time-windows.ts';
 import type { ExternalArbStore } from './store.ts';
-import type { ExternalArbStrategy, VenueFillRow, VenueFundingRow } from './types.ts';
+import type { ExternalArbStrategy, SyncCursorRecord, VenueFillRow, VenueFundingRow } from './types.ts';
 
 const ALLOWED_PATHS = {
   umTrades: { host: 'https://fapi.binance.com', path: '/fapi/v1/userTrades', scope: 'um' },
@@ -281,6 +281,38 @@ function parseBinanceFunding(
   };
 }
 
+// 成交和资金费共用同一进度规则。失败时只保存已完成的连续区间，不从原始游标推断覆盖。
+function historyProgress(
+  store: ExternalArbStore,
+  previous: SyncCursorRecord | null,
+  revision: string,
+  requested: number,
+  end: number,
+) {
+  const prev = previous?.credentialRev === revision && previous.status !== 'permission_denied'
+    && previous.status !== 'idle' && previous.cursorMs > 0 ? previous : null;
+  if (previous && !prev) store.saveHistoryResume(previous.streamKey, null);
+  const { from, windows } = timeWindows(store, prev, requested, end);
+  let cursorMs = prev?.cursorMs ?? 0;
+  let coveredFromMs = prev?.coveredFromMs || cursorMs;
+  return {
+    windows,
+    lastSuccessAt: prev?.lastSuccessAt ?? null,
+    truncated: prev?.truncated ?? false,
+    complete(win: (typeof windows)[number], winEnd: number) {
+      if (win.isBackfill && prev) {
+        const closed = winEnd === win.end;
+        savePrefix(store, prev, from, closed ? null : winEnd);
+        if (closed) coveredFromMs = from;
+      } else {
+        if (cursorMs === 0) coveredFromMs = from;
+        cursorMs = Math.max(cursorMs, winEnd);
+      }
+    },
+    checkpoint: () => ({ cursorMs, coveredFromMs }),
+  };
+}
+
 export interface BinanceSyncOptions {
   store: ExternalArbStore;
   credential: BinanceCredential;
@@ -404,16 +436,12 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
       // 1. Trades
       const prevTrade = store.getCursor(tradeKey);
       if (!prevTrade || prevTrade.cooldownUntil <= nowMs) {
-        const sameCred = prevTrade?.credentialRev === credentialRev
-          && prevTrade.status !== 'permission_denied' && prevTrade.status !== 'idle';
-        const { from, windows } = timeWindows(store, sameCred ? prevTrade : null, lookbackStartMs, nowMs);
+        const progress = historyProgress(store, prevTrade, credentialRev, lookbackStartMs, nowMs);
         const budget = { used: 0 };
-        let completedUpToMs = sameCred ? (prevTrade?.cursorMs ?? 0) : 0;
-        let backfillCompleted = !windows.some(w => w.isBackfill);
         let savedCount = 0;
 
         try {
-          for (const win of windows) {
+          for (const win of progress.windows) {
             for (let winStart = win.start; winStart <= win.end; winStart += WEEK_MS) {
               signal?.throwIfAborted();
               const winEnd = Math.min(win.end, winStart + WEEK_MS - 1);
@@ -442,24 +470,16 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
                 store.upsertVenueFills(parsed);
                 savedCount += parsed.length;
               }
-              if (win.isBackfill && prevTrade) {
-                savePrefix(store, prevTrade, from, winEnd < win.end ? winEnd : null);
-              } else if (winEnd > completedUpToMs) {
-                completedUpToMs = winEnd;
-              }
+              progress.complete(win, winEnd);
             }
-            if (win.isBackfill) backfillCompleted = true;
           }
-          const prevCovered = sameCred && prevTrade?.coveredFromMs ? prevTrade.coveredFromMs : 0;
-          const nextCovered = prevCovered > 0 ? Math.min(prevCovered, from) : from;
           store.upsertCursor({
             streamKey: tradeKey,
             strategy: target.strategy,
             venue: 'binance',
             accountRef: `asset:binance(${scope})`,
             walletHash: null,
-            cursorMs: Math.max(completedUpToMs, nowMs),
-            coveredFromMs: nextCovered,
+            ...progress.checkpoint(),
             cursorBlock: 0,
             lastAttemptAt: nowMs,
             lastSuccessAt: now(),
@@ -536,18 +556,13 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
             continue;
           }
           if (error instanceof BudgetTruncatedError || signal?.aborted) {
-            const prevCovered = sameCred && prevTrade?.coveredFromMs ? prevTrade.coveredFromMs : 0;
-            const nextCovered = backfillCompleted
-              ? (prevCovered > 0 ? Math.min(prevCovered, from) : from)
-              : prevCovered;
             store.upsertCursor({
               streamKey: tradeKey,
               strategy: target.strategy,
               venue: 'binance',
               accountRef: `asset:binance(${scope})`,
               walletHash: null,
-              cursorMs: completedUpToMs,
-              coveredFromMs: nextCovered,
+              ...progress.checkpoint(),
               cursorBlock: 0,
               lastAttemptAt: nowMs,
               lastSuccessAt: now(),
@@ -566,15 +581,13 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               venue: 'binance',
               accountRef: `asset:binance(${scope})`,
               walletHash: null,
-              cursorMs: completedUpToMs,
-              coveredFromMs: backfillCompleted && completedUpToMs > 0
-                ? Math.min(prevTrade?.coveredFromMs || from, from) : prevTrade?.coveredFromMs ?? 0,
+              ...progress.checkpoint(),
               cursorBlock: 0,
               lastAttemptAt: nowMs,
-              lastSuccessAt: prevTrade?.lastSuccessAt ?? null,
+              lastSuccessAt: progress.lastSuccessAt,
               cooldownUntil: throttled ? now() + Math.max(60_000, error.delay) : 0,
               status: throttled ? 'rate_limited' : 'error',
-              truncated: prevTrade?.truncated ?? false,
+              truncated: progress.truncated,
               recordCount: savedCount,
               errorSummary: errorSummary(error),
               credentialRev,
@@ -590,16 +603,12 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
       const prevFund = store.getCursor(fundKey);
       if (!prevFund || prevFund.cooldownUntil <= now()) {
         const fundAttemptAt = now();
-        const sameCred = prevFund?.credentialRev === credentialRev
-          && prevFund.status !== 'permission_denied' && prevFund.status !== 'idle';
-        const { from, windows } = timeWindows(store, sameCred ? prevFund : null, lookbackStartMs, fundAttemptAt);
+        const progress = historyProgress(store, prevFund, credentialRev, lookbackStartMs, fundAttemptAt);
         const budget = { used: 0 };
-        let completedUpToMs = sameCred ? (prevFund?.cursorMs ?? 0) : 0;
-        let backfillCompleted = !windows.some(w => w.isBackfill);
         let savedCount = 0;
 
         try {
-          for (const win of windows) {
+          for (const win of progress.windows) {
             for (let winStart = win.start; winStart <= win.end; winStart += WEEK_MS) {
               signal?.throwIfAborted();
               const winEnd = Math.min(win.end, winStart + WEEK_MS - 1);
@@ -628,24 +637,16 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
                 store.upsertVenueFunding(parsed);
                 savedCount += parsed.length;
               }
-              if (win.isBackfill && prevFund) {
-                savePrefix(store, prevFund, from, winEnd < win.end ? winEnd : null);
-              } else if (winEnd > completedUpToMs) {
-                completedUpToMs = winEnd;
-              }
+              progress.complete(win, winEnd);
             }
-            if (win.isBackfill) backfillCompleted = true;
           }
-          const prevCovered = sameCred && prevFund?.coveredFromMs ? prevFund.coveredFromMs : 0;
-          const nextCovered = prevCovered > 0 ? Math.min(prevCovered, from) : from;
           store.upsertCursor({
             streamKey: fundKey,
             strategy: target.strategy,
             venue: 'binance',
             accountRef: `asset:binance(${scope})`,
             walletHash: null,
-            cursorMs: Math.max(completedUpToMs, fundAttemptAt),
-            coveredFromMs: nextCovered,
+            ...progress.checkpoint(),
             cursorBlock: 0,
             lastAttemptAt: fundAttemptAt,
             lastSuccessAt: now(),
@@ -703,18 +704,13 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
             continue;
           }
           if (error instanceof BudgetTruncatedError || signal?.aborted) {
-            const prevCovered = sameCred && prevFund?.coveredFromMs ? prevFund.coveredFromMs : 0;
-            const nextCovered = backfillCompleted
-              ? (prevCovered > 0 ? Math.min(prevCovered, from) : from)
-              : prevCovered;
             store.upsertCursor({
               streamKey: fundKey,
               strategy: target.strategy,
               venue: 'binance',
               accountRef: `asset:binance(${scope})`,
               walletHash: null,
-              cursorMs: completedUpToMs,
-              coveredFromMs: nextCovered,
+              ...progress.checkpoint(),
               cursorBlock: 0,
               lastAttemptAt: fundAttemptAt,
               lastSuccessAt: now(),
@@ -733,15 +729,13 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               venue: 'binance',
               accountRef: `asset:binance(${scope})`,
               walletHash: null,
-              cursorMs: completedUpToMs,
-              coveredFromMs: backfillCompleted && completedUpToMs > 0
-                ? Math.min(prevFund?.coveredFromMs || from, from) : prevFund?.coveredFromMs ?? 0,
+              ...progress.checkpoint(),
               cursorBlock: 0,
               lastAttemptAt: fundAttemptAt,
-              lastSuccessAt: prevFund?.lastSuccessAt ?? null,
+              lastSuccessAt: progress.lastSuccessAt,
               cooldownUntil: throttled ? now() + Math.max(60_000, error.delay) : 0,
               status: throttled ? 'rate_limited' : 'error',
-              truncated: prevFund?.truncated ?? false,
+              truncated: progress.truncated,
               recordCount: savedCount,
               errorSummary: errorSummary(error),
               credentialRev,

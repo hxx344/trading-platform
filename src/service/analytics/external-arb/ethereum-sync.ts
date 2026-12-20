@@ -907,7 +907,9 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     let coveredFromMs = prevBlock ? prev?.coveredFromMs ?? 0 : fromMs;
     let count = 0;
     let pending = false;
-    const startBlock = prevBlock ? Math.max(0, prevBlock - (prev?.truncated ? 0 : REORG_OVERLAP_BLOCKS))
+    // 前缀未闭合时，近期批次连同重叠的 20 块都须重放。仅近期分页自身截断时从安全块续读。
+    const needsPrefix = fromMs > 0 && fromMs < coveredFromMs;
+    const startBlock = prevBlock ? Math.max(0, prevBlock - (prev?.truncated && !needsPrefix ? 0 : REORG_OVERLAP_BLOCKS))
       : fromMs ? await resolveBlock(fromMs) : 0;
     const endMs = requested ? Math.floor(attemptAt / 60_000) * 60_000 - 60_000 : attemptAt;
     const readHead = async () => {
@@ -918,7 +920,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     };
     const retrying = fromMs < requested && (prev?.status === 'error' || prev?.status === 'rate_limited');
     const latest = retrying ? await readHead() : undefined;
-    if (fromMs > 0 && fromMs < coveredFromMs) {
+    if (needsPrefix) {
       queueHistoryStart(store, streamKey, fromMs);
       const left = resume?.fromMs === fromMs && resume.untilMs === coveredFromMs
         ? resume.frontier : await resolveBlock(fromMs);
@@ -933,7 +935,8 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
         });
       } else {
         coveredFromMs = fromMs;
-        if (prev) savePrefix(store, prev, fromMs, null);
+        // 此后若近期请求失败或进程退出，下次仍须重读重叠块，不能沿用前缀的截断标记。
+        if (prev) savePrefix(store, { ...prev, truncated: false }, fromMs, null);
       }
     }
     // 固定一轮可验证的结束块。即使钱包没有交易，也能从本轮结束位置继续。
@@ -941,6 +944,9 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     const head = saveWindow(batch);
     const { nftFailed, nftErrorMsg } = head;
     const truncated = pending || head.truncated;
+    // 近期分页也可能在重叠区内截断，只推进到实际读完的安全块。
+    const resumeBlock = head.truncated && prevBlock > 0 ? startBlock : prevBlock;
+    const headBlock = !head.truncated && endBlock !== undefined ? endBlock : Math.max(resumeBlock, head.nextCursorBlock);
     store.upsertCursor({
       streamKey,
       strategy: 'apyx-onchain-arb',
@@ -950,8 +956,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
       cursorMs: truncated ? prev?.cursorMs ?? 0 : endMs,
       coveredFromMs,
       // 早期分页未闭合时，后续轮次仍需按完整归属证据重读近期区块。
-      cursorBlock: pending ? prevBlock
-        : !head.truncated && endBlock !== undefined ? endBlock : Math.max(prevBlock, head.nextCursorBlock),
+      cursorBlock: pending ? prevBlock : headBlock,
       lastAttemptAt: attemptAt,
       lastSuccessAt: now(),
       cooldownUntil: 0,
@@ -971,6 +976,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
   } catch (error) {
     if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return;
     const rateLimited = error instanceof ExplorerRateLimitError;
+    const saved = store.getCursor(streamKey);
     store.upsertCursor({
       streamKey,
       strategy: 'apyx-onchain-arb',
@@ -978,13 +984,13 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
       accountRef,
       walletHash: wHash,
       cursorMs: prev?.cursorMs ?? 0,
-      coveredFromMs: store.getCursor(streamKey)?.coveredFromMs ?? 0,
+      coveredFromMs: saved?.coveredFromMs ?? 0,
       cursorBlock: prev?.cursorBlock ?? 0,
       lastAttemptAt: attemptAt,
       lastSuccessAt: prev?.lastSuccessAt ?? null,
       cooldownUntil: rateLimited ? now() + RATE_LIMIT_COOLDOWN_MS : 0,
       status: rateLimited ? 'rate_limited' : 'error',
-      truncated: prev?.truncated ?? false,
+      truncated: saved?.truncated ?? false,
       recordCount: prev?.recordCount ?? 0,
       errorSummary: errorSummary(error),
       credentialRev: null,

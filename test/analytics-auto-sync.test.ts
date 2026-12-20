@@ -251,6 +251,7 @@ test('以太坊扩窗的早期分页未核完时，近期区块留待下一轮�
   const starts: number[] = [];
   const key = 'eth:mainnet:' + addressHash(wallet);
   let full = true;
+  let rejectHead = false;
   const read = (days: number) => syncEthereumAddress({
     address: wallet, store, lookbackStartMs: NOW - days * DAY, now: () => NOW, spacingMs: 0,
     dedupKeys: { txHashes: new Set(), walletAddresses: new Set(), binanceOrderIds: new Set() },
@@ -264,8 +265,25 @@ test('以太坊扩窗的早期分页未核完时，近期区块留待下一轮�
       const start = Number(q.get('startblock'));
       if (q.get('action') === 'tokentx') {
         starts.push(start);
+        if (rejectHead && start === 3480) throw new Error('synthetic head failure');
         if (full && start < 2900) return Response.json({ status: '1',
           result: Array.from({ length: 1000 }, (_, i) => ({ blockNumber: start + i })) });
+        if (!full && start === 2197) return Response.json({ status: '1', result: [{
+          hash: '0xprior', blockNumber: '2400', timeStamp: (NOW - 250 * DAY) / 1000,
+          from: ETH_ARB_CONTRACTS.merklDistributor, to: wallet, contractAddress: ETH_ARB_CONTRACTS.apxUsd,
+          tokenSymbol: 'apxUSD', tokenDecimal: '18', value: '1000000000000000000',
+        }] });
+        if (start === 3480) return Response.json({ status: '1', result: [{
+          hash: '0xlate', blockNumber: '3490', timeStamp: (NOW - DAY) / 1000,
+          from: ETH_ARB_CONTRACTS.morphoBlue, to: wallet, contractAddress: ETH_ARB_CONTRACTS.usdc,
+          tokenSymbol: 'USDC', tokenDecimal: '6', value: '80000000000',
+        }] });
+      }
+      if (start === 3480 && q.get('action') === 'txlist') {
+        return Response.json({ status: '1', result: [{
+          hash: '0xlate', blockNumber: '3490', timeStamp: (NOW - DAY) / 1000,
+          from: wallet, to: ETH_ARB_CONTRACTS.morphoBlue, isError: '0', gasUsed: '0', gasPrice: '0',
+        }] });
       }
       return Response.json({ status: '1', result: [] });
     },
@@ -275,9 +293,16 @@ test('以太坊扩窗的早期分页未核完时，近期区块留待下一轮�
   assert.equal(store.getCursor(key)?.status, 'partial');
   assert.equal(store.getCursor(key)?.cursorBlock, 3500);
   full = false;
+  rejectHead = true;
+  await read(365);
+  assert.equal(store.getCursor(key)?.status, 'error');
+  assert.equal(store.getCursor(key)?.coveredFromMs, NOW - 365 * DAY);
+  rejectHead = false;
   await read(365);
   assert.equal(store.getCursor(key)?.cursorBlock, 3700);
-  assert.deepEqual(starts, [3000, 200, 1199, 3480, 2197, 3500]);
+  assert.deepEqual(store.queryOnchainTxsUpTo(NOW).map(tx => [tx.blockNumber, tx.usdcDelta]), [[2400, 0], [3490, 80000]]);
+  assert.deepEqual(starts.slice(0, 5), [3000, 200, 1199, 3480, 2197]);
+  assert.ok(starts.length >= 7 && starts.slice(5).every(start => start === 3480));
 });
 
 test('手动扩窗首笔限流后重启，后台按原目标补齐 STRC、TWAP、资金费与未轮到的钱包', async t => {

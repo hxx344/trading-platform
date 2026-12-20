@@ -27,6 +27,7 @@ const statusOf = (error: unknown): number | undefined => {
 export async function askHelper<T extends HelperAnswer>(body: unknown, text: string, wait: HelperWait<T>): Promise<T | null> {
   const started = Date.now();
   const { id, at } = await api<{ id?: unknown; at?: unknown }>('/api/import', { body });
+  if (!wait.alive()) return null;
   if (typeof id !== 'string' || typeof at !== 'number') throw new Error(`请求已发出但应答无法解析，结果未知：${wait.recheck}`);
   wait.progress(`${text}…`);
   let found = false, restarting = false;
@@ -36,11 +37,13 @@ export async function askHelper<T extends HelperAnswer>(body: unknown, text: str
     let latest: T | null;
     try { latest = (await api<{ result: T | null }>('/api/import')).result; }
     catch (error) {
+      if (!wait.alive()) return null;
       const status = statusOf(error);
       if (status === 401) throw new Error(`会话已失效（服务重启时更换了会话），请刷新页面重新登录（或用数据目录 access-url 里的登录链接）；结果未知，${wait.recheck}`);
       if (restarting || status === undefined || status >= 500) { wait.progress('服务重启中…'); continue; }
       throw error;
     }
+    if (!wait.alive()) return null;
     // An unreadable request is answered without an id; notices about an earlier, interrupted import carry that one's id.
     if (!found && latest && latest.id === null && latest.action === null && latest.at >= at) throw new Error(latest.message);
     if (!latest || latest.id !== id) {

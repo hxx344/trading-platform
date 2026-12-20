@@ -78,11 +78,42 @@ export function nativeFundingView(desk: FundingDesk | null, now: number) {
   if (!portfolio || !desk || desk.error) return { budgets, holdings, issues: ['原生账户尚未核实'] };
   const maxAge = 2 * portfolio.readEveryMs + portfolio.timeoutMs;
   const liveVenues = new Set<string>();
+  const deskVenues = new Set<string>(desk.venues);
+  const venueAccountCounts = new Map<string, number>();
+  for (let i = 0; i < portfolio.accounts.length; i++) {
+    const v = portfolio.accounts[i]!.venue;
+    venueAccountCounts.set(v, (venueAccountCounts.get(v) ?? 0) + 1);
+  }
+  const ruleJobBlockedByVenue = new Map<string, string[]>();
+  const pushVenueBlocked = (venue: string, base: string) => {
+    let list = ruleJobBlockedByVenue.get(venue);
+    if (!list) {
+      list = [];
+      ruleJobBlockedByVenue.set(venue, list);
+    }
+    list.push(base);
+  };
+  for (let i = 0; i < desk.rules.length; i++) {
+    const r = desk.rules[i]!;
+    if (r.phase === 'ended') continue;
+    const base = cleanBase(r.ticket.symbol);
+    pushVenueBlocked(r.ticket.longVenue, base);
+    if (r.ticket.shortVenue !== r.ticket.longVenue) pushVenueBlocked(r.ticket.shortVenue, base);
+  }
+  for (let i = 0; i < desk.jobs.length; i++) {
+    const job = desk.jobs[i]!;
+    if (!job.locked && !job.strategyPending) continue;
+    for (let j = 0; j < job.legs.length; j++) {
+      const leg = job.legs[j]!;
+      pushVenueBlocked(leg.venue, cleanBase(leg.symbol));
+    }
+  }
+
   for (const account of portfolio.accounts) {
     const { venue, positions, balance } = account;
     if (venue === 'hl-xyz') continue;
-    if (!desk.venues.includes(venue) || !fresh(positions.receivedAt, now, maxAge) || !positions.data || positions.error
-      || portfolio.accounts.filter(a => a.venue === venue).length !== 1) {
+    if (!deskVenues.has(venue) || !fresh(positions.receivedAt, now, maxAge) || !positions.data || positions.error
+      || venueAccountCounts.get(venue) !== 1) {
       issues.push(`${venue} 原生持仓未核实`);
       continue;
     }
@@ -94,12 +125,17 @@ export function nativeFundingView(desk: FundingDesk | null, now: number) {
       issues.push(`${venue} 可用 ${currency} 未核实`);
       continue;
     }
-    const blocked = [
-      ...positions.data.map(p => p.canonicalBase ?? cleanBase(p.symbol)),
-      ...desk.rules.filter(r => r.phase !== 'ended' && [r.ticket.longVenue, r.ticket.shortVenue].includes(venue))
-        .map(r => cleanBase(r.ticket.symbol)),
-      ...desk.jobs.filter(job => job.locked || job.strategyPending).flatMap(job => job.legs.filter(l => l.venue === venue).map(l => cleanBase(l.symbol))),
-    ];
+    const extraBlocked = ruleJobBlockedByVenue.get(venue);
+    const blocked = new Array<string>(positions.data.length + (extraBlocked ? extraBlocked.length : 0));
+    for (let i = 0; i < positions.data.length; i++) {
+      const p = positions.data[i]!;
+      blocked[i] = p.canonicalBase ?? cleanBase(p.symbol);
+    }
+    if (extraBlocked) {
+      for (let i = 0; i < extraBlocked.length; i++) {
+        blocked[positions.data.length + i] = extraBlocked[i]!;
+      }
+    }
     budgets.push({ id: `native-${venue}-${account.accountId}`, venue, label: account.accountId, native: true,
       budget: available, notionalLimit: '', blocked });
   }

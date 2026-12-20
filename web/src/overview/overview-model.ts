@@ -237,6 +237,31 @@ export function strategyRiskRank(item: OverviewStrategyItem): number {
   return 6;
 }
 
+export type OverviewDefiHealthItem = GlobalRiskOverview['risk']['defiHealth'][number];
+
+/** 按严重度优先（danger > warn > normal）、同水位按最小健康因子选取最危险 DeFi 仓位，防止 HF 为 null 的高危项被正常仓位掩盖。 */
+export function pickWorstDefiPosition(items: readonly OverviewDefiHealthItem[]): OverviewDefiHealthItem | null {
+  if (items.length === 0) return null;
+  const rank: Record<RiskLevel, number> = { normal: 0, warn: 1, danger: 2 };
+  let worst = items[0]!;
+  for (let i = 1; i < items.length; i++) {
+    const item = items[i]!;
+    const levelDiff = rank[item.level] - rank[worst.level];
+    if (levelDiff > 0) {
+      worst = item;
+      continue;
+    }
+    if (levelDiff === 0) {
+      const itemHf = item.healthFactor !== null && Number.isFinite(item.healthFactor) ? item.healthFactor : Number.POSITIVE_INFINITY;
+      const worstHf = worst.healthFactor !== null && Number.isFinite(worst.healthFactor) ? worst.healthFactor : Number.POSITIVE_INFINITY;
+      if (itemHf < worstHf) {
+        worst = item;
+      }
+    }
+  }
+  return worst;
+}
+
 /** 总览驾驶舱策略矩阵按风险水位置顶稳定排序（UX-4）。 */
 export function sortStrategiesByRisk(strategies: readonly OverviewStrategyItem[]): OverviewStrategyItem[] {
   return strategies

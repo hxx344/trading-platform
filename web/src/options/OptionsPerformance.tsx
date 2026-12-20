@@ -33,7 +33,18 @@ const tone = (value: number | null | undefined): string => value === null || val
 /** sampled: the real samples behind the curve, counted by the service before it thinned the points it sends. */
 function PerformanceChart<T extends PerformancePoint>({ points, sampled, value, holding, currency, describe }: { points: readonly T[]; sampled: number; value: (point: T) => number; holding: boolean; currency: string; describe: (point: T) => string }) {
   const plot = useMemo(() => plotRows(points, value), [points, value]);
-  const axis = useMemo(() => { const values = [0, ...plot.hover.map(row => row.value as number)]; return niceAxis(Math.min(...values), Math.max(...values)); }, [plot]);
+  const axis = useMemo(() => {
+    let min = 0;
+    let max = 0;
+    for (let i = 0; i < plot.hover.length; i++) {
+      const v = plot.hover[i]!.value as number;
+      if (Number.isFinite(v)) {
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
+    }
+    return niceAxis(min, max);
+  }, [plot]);
   const marked = useMemo(() => markedRows(plot.hover), [plot]);
   const fillId = useId().replace(/:/g, '');
   const layers = useMemo<PlotLayer[]>(() => [

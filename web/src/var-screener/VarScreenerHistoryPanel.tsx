@@ -236,6 +236,7 @@ export function VarScreenerHistoryPanel({
   defaultVenue,
   hasNativeSpread,
   statsUnsupported,
+  onExpired,
 }: {
   item: VarScreenerItem;
   visibleExternalFunding: readonly ExternalVenueFunding[];
@@ -245,6 +246,7 @@ export function VarScreenerHistoryPanel({
   defaultVenue: string | null;
   hasNativeSpread: boolean;
   statsUnsupported: boolean;
+  onExpired?: () => void;
 }) {
   const [selectedVenue, setSelectedVenue] = useState<string | null>(
     () => defaultVenue ?? visibleExternalFunding[0]?.venue ?? null,
@@ -331,6 +333,7 @@ export function VarScreenerHistoryPanel({
         pageWindow={filters.historyWindow}
         fallbackStability={stabilityByVenue[selectedVenue] ?? null}
         statsUnsupported={statsUnsupported}
+        onExpired={onExpired}
       />
     ) : null}
   </div>;

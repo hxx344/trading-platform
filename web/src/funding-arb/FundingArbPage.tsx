@@ -68,6 +68,7 @@ import {
   fundingArbNativeHref,
   fundingArbXTick,
   loadFundingArbPrefs,
+  parseFundingArbNumberFilter,
   parseWatchlistDraft,
   saveFundingArbPrefs,
   scenarioValues,
@@ -1202,6 +1203,8 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
   const [section, setSection] = useState<'market' | 'watch' | 'portfolio' | 'report'>('market');
   const [minGapInput, setMinGapInput] = useState(() => query.minGapAnnPct === null ? '' : String(query.minGapAnnPct));
   const [maxPaybackInput, setMaxPaybackInput] = useState(() => query.maxPaybackDays === null ? '' : String(query.maxPaybackDays));
+  const [minGapError, setMinGapError] = useState<string | null>(null);
+  const [maxPaybackError, setMaxPaybackError] = useState<string | null>(null);
   useEffect(() => { saveFundingArbPrefs(query); }, [query]);
   const [searchInput, setSearchInput] = useState('');
 
@@ -1278,15 +1281,9 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     if (filterTimersRef.current.minGap !== undefined) clearTimeout(filterTimersRef.current.minGap);
     filterTimersRef.current.minGap = setTimeout(() => {
       filterTimersRef.current.minGap = undefined;
-      const trimmed = raw.trim();
-      if (!trimmed) {
-        updateQuery({ minGapAnnPct: null });
-        return;
-      }
-      const n = Number(trimmed);
-      if (Number.isFinite(n) && n >= -500 && n <= 1000) {
-        updateQuery({ minGapAnnPct: n });
-      }
+      const parsed = parseFundingArbNumberFilter(raw, -500, 1000, '最低净年化');
+      setMinGapError(parsed.error);
+      updateQuery({ minGapAnnPct: parsed.value });
     }, FILTER_DEBOUNCE_MS);
   }, [updateQuery]);
 
@@ -1295,15 +1292,9 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     if (filterTimersRef.current.maxPayback !== undefined) clearTimeout(filterTimersRef.current.maxPayback);
     filterTimersRef.current.maxPayback = setTimeout(() => {
       filterTimersRef.current.maxPayback = undefined;
-      const trimmed = raw.trim();
-      if (!trimmed) {
-        updateQuery({ maxPaybackDays: null });
-        return;
-      }
-      const n = Number(trimmed);
-      if (Number.isFinite(n) && n >= 0 && n <= 365) {
-        updateQuery({ maxPaybackDays: n });
-      }
+      const parsed = parseFundingArbNumberFilter(raw, 0, 365, '最大回本天数');
+      setMaxPaybackError(parsed.error);
+      updateQuery({ maxPaybackDays: parsed.value });
     }, FILTER_DEBOUNCE_MS);
   }, [updateQuery]);
 
@@ -1320,6 +1311,8 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     clearFilterTimers();
     setMinGapInput('');
     setMaxPaybackInput('');
+    setMinGapError(null);
+    setMaxPaybackError(null);
     setSearchInput('');
     setQuery(DEFAULT_FUNDING_ARB_QUERY);
   }, [clearFilterTimers]);
@@ -1828,6 +1821,9 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
 
             <button type="button" className="funding-arb-mini-btn" onClick={resetFilters}>重置筛选</button>
           </div>
+          {minGapError || maxPaybackError ? (
+            <p className="err" role="alert">{[minGapError, maxPaybackError].filter(Boolean).join('；')}</p>
+          ) : null}
         </div>
 
         <p className="funding-arb-returns-guide">

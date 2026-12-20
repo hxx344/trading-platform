@@ -84,13 +84,20 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
   const [robotError, setRobotError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const busyRef = useRef<typeof busy>(null);
+  const settingsEditSeqRef = useRef(0);
   const reportAbortRef = useRef<AbortController | null>(null);
   const reloadAbortRef = useRef<AbortController | null>(null);
   const selectSeqRef = useRef(0);
+  const setBusySync = useCallback((next: typeof busy) => {
+    busyRef.current = next;
+    setBusy(next);
+  }, []);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      busyRef.current = null;
       selectSeqRef.current += 1;
       reportAbortRef.current?.abort();
       reportAbortRef.current = null;
@@ -103,6 +110,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
     selectSeqRef.current += 1;
     reportAbortRef.current?.abort();
     reportAbortRef.current = null;
+    if (busyRef.current === 'load-report') busyRef.current = null;
     setBusy(prev => (prev === 'load-report' ? null : prev));
   }, []);
 
@@ -153,7 +161,16 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
     ? (selectedRecord?.id === selectedId ? selectedRecord : data?.latest ?? null)
     : (data?.latest ?? null);
 
+  const handleAuthError = useCallback((error: unknown): boolean => {
+    if (error instanceof ApiError && error.status === 401) {
+      onExpired();
+      return true;
+    }
+    return false;
+  }, [onExpired]);
+
   const handleSelectReport = useCallback(async (id: string) => {
+    if (busyRef.current !== null && busyRef.current !== 'load-report') return;
     cancelReportLoad();
     if (data?.latest && data.latest.id === id) {
       setSelectedId(null);
@@ -163,7 +180,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
     const seq = ++selectSeqRef.current;
     const controller = new AbortController();
     reportAbortRef.current = controller;
-    setBusy('load-report');
+    setBusySync('load-report');
     setNotice(null);
     try {
       const record = await api<DailyReportRecord>(dailyReportDetailPath(id), {
@@ -175,14 +192,15 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       setSelectedRecord(record);
     } catch (error) {
       if (!mountedRef.current || seq !== selectSeqRef.current || controller.signal.aborted) return;
+      if (handleAuthError(error)) return;
       setNotice({ tone: 'error', text: `读取历史日报失败：${errorText(error)}` });
     } finally {
       if (reportAbortRef.current === controller) reportAbortRef.current = null;
-      if (mountedRef.current && seq === selectSeqRef.current) {
-        setBusy(prev => (prev === 'load-report' ? null : prev));
+      if (mountedRef.current && seq === selectSeqRef.current && busyRef.current === 'load-report') {
+        setBusySync(null);
       }
     }
-  }, [cancelReportLoad, data?.latest]);
+  }, [cancelReportLoad, data?.latest, handleAuthError, setBusySync]);
 
   const handleReturnLatest = useCallback(() => {
     cancelReportLoad();
@@ -191,8 +209,9 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
   }, [cancelReportLoad]);
 
   const handleRun = async () => {
+    if (busyRef.current !== null && busyRef.current !== 'load-report') return;
     cancelReportLoad();
-    setBusy('run');
+    setBusySync('run');
     setNotice(null);
     try {
       const reply = await api<{ started: true; runId: string; reportDate: string }>(DAILY_REPORT_RUN_PATH, { body: {}, timeoutMs: WRITE_TIMEOUT_MS });
@@ -203,15 +222,18 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       void resource.refresh();
     } catch (error) {
       if (!mountedRef.current) return;
+      if (handleAuthError(error)) return;
       setNotice({ tone: 'error', text: `触发生成失败：${errorText(error)}` });
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   };
 
   const handleCancel = async () => {
-    if (!data?.running) return;
-    setBusy('cancel');
+    if (!data?.running || (busyRef.current !== null && busyRef.current !== 'load-report')) return;
+    cancelReportLoad();
+    setBusySync('cancel');
     setNotice(null);
     try {
       await api(DAILY_REPORT_CANCEL_PATH, { body: { runId: data.running.runId }, timeoutMs: WRITE_TIMEOUT_MS });
@@ -220,20 +242,23 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       void resource.refresh();
     } catch (error) {
       if (!mountedRef.current) return;
+      if (handleAuthError(error)) return;
       setNotice({ tone: 'error', text: `中止失败：${errorText(error)}` });
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   };
 
   const handleSaveSettings = async () => {
-    if (!editor) return;
+    if (!editor || busyRef.current !== null) return;
     const parsed = parseDailySettingsDraft(editor.draft, editor.baseRevision);
     if (!parsed.ok) {
       setSettingsError(parsed.error);
       return;
     }
-    setBusy('save-settings');
+    const saveSeq = settingsEditSeqRef.current;
+    setBusySync('save-settings');
     setSettingsError(null);
     setSettingsConflict(false);
     setNotice(null);
@@ -243,11 +268,11 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
         timeoutMs: WRITE_TIMEOUT_MS,
       });
       if (!mountedRef.current) return;
-      setEditor({
+      setEditor(prev => ({
         baseRevision: reply.revision,
         baseSettings: reply.settings,
-        draft: dailySettingsToDraft(reply.settings),
-      });
+        draft: settingsEditSeqRef.current === saveSeq || !prev ? dailySettingsToDraft(reply.settings) : prev.draft,
+      }));
       if (data) {
         resource.commit({ ...data, revision: reply.revision, settings: reply.settings });
       }
@@ -255,21 +280,24 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       void resource.refresh();
     } catch (error) {
       if (!mountedRef.current) return;
+      if (handleAuthError(error)) return;
       if (error instanceof ApiError && error.status === 409 && error.code === 'config_changed') {
         setSettingsConflict(true);
         void resource.refresh();
       }
       setSettingsError(errorText(error));
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   };
 
   const handleReloadSettings = async () => {
+    if (busyRef.current !== null) return;
     reloadAbortRef.current?.abort();
     const controller = new AbortController();
     reloadAbortRef.current = controller;
-    setBusy('reload-settings');
+    setBusySync('reload-settings');
     setSettingsError(null);
     setSettingsConflict(false);
     try {
@@ -279,6 +307,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       });
       if (!mountedRef.current || controller.signal.aborted) return;
       resource.commit(fresh);
+      settingsEditSeqRef.current += 1;
       setEditor({
         baseRevision: fresh.revision,
         baseSettings: fresh.settings,
@@ -286,14 +315,17 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       });
     } catch (error) {
       if (!mountedRef.current || controller.signal.aborted) return;
+      if (handleAuthError(error)) return;
       setSettingsError(errorText(error));
     } finally {
       if (reloadAbortRef.current === controller) reloadAbortRef.current = null;
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   };
 
   const handleSaveRobot = async () => {
+    if (busyRef.current !== null) return;
     const configured = Boolean(data?.robot.configured);
     const hasSecret = Boolean(data?.robot.hasSecret);
     const parsed = parseDailyRobotDraft(robotDraft, configured, hasSecret);
@@ -301,7 +333,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       setRobotError(parsed.error);
       return;
     }
-    setBusy('save-robot');
+    setBusySync('save-robot');
     setRobotError(null);
     setNotice(null);
     try {
@@ -315,14 +347,17 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       void resource.refresh();
     } catch (error) {
       if (!mountedRef.current) return;
+      if (handleAuthError(error)) return;
       setRobotError(errorText(error));
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   };
 
   const handleTestRobot = async () => {
-    setBusy('test-robot');
+    if (busyRef.current !== null) return;
+    setBusySync('test-robot');
     setRobotError(null);
     setNotice(null);
     try {
@@ -331,19 +366,22 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       setNotice({ tone: 'info', text: '测试卡片已发送至独立飞书日报机器人，请在对应飞书群核对。' });
     } catch (error) {
       if (!mountedRef.current) return;
+      if (handleAuthError(error)) return;
       setRobotError(`测试卡片发送失败：${errorText(error)}`);
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   };
 
   const handleRemoveRobot = async () => {
+    if (busyRef.current !== null) return;
     const confirmed = await dialog.confirm(
       '确认移除独立的飞书日报机器人？移除后每日汇报仍会生成并留档，但不再推送飞书。',
       { title: '移除独立飞书日报机器人', confirmLabel: '确认移除', tone: 'danger' },
     );
-    if (!confirmed || !dialog.isAlive()) return;
-    setBusy('remove-robot');
+    if (!confirmed || !dialog.isAlive() || busyRef.current !== null) return;
+    setBusySync('remove-robot');
     setRobotError(null);
     setNotice(null);
     try {
@@ -357,14 +395,17 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       void resource.refresh();
     } catch (error) {
       if (!mountedRef.current) return;
+      if (handleAuthError(error)) return;
       setRobotError(errorText(error));
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   };
 
   const handleResend = async (reportId: string) => {
-    setBusy('resend');
+    if (busyRef.current !== null) return;
+    setBusySync('resend');
     setNotice(null);
     try {
       const updated = await api<DailyReportRecord>(dailyReportResendPath(reportId), { body: {}, timeoutMs: WRITE_TIMEOUT_MS });
@@ -374,6 +415,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       void resource.refresh();
     } catch (error) {
       if (!mountedRef.current) return;
+      if (handleAuthError(error)) return;
       setNotice({ tone: 'error', text: `重发飞书卡片失败：${errorText(error)}` });
       // Backend persists deliveryStatus='failed' and deliveryError on push failure; sync view & selected archive
       // under reportAbortRef + selectSeqRef before unlocking controls so no stale response can split state (L089).
@@ -398,6 +440,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
         }
       }
     } finally {
+      busyRef.current = null;
       if (mountedRef.current) setBusy(null);
     }
   };
@@ -456,6 +499,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
     && Math.abs(nw.liveAdjustedUsd - nw.adjustedUsd) >= 0.01,
   );
   const updateDraft = (patch: Partial<DailyReportSettingsDraft>) => {
+    settingsEditSeqRef.current += 1;
     setSettingsError(null);
     setEditor(prev => (prev ? { ...prev, draft: { ...prev.draft, ...patch } } : prev));
   };
@@ -1125,6 +1169,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
               className="button"
               disabled={!dirty || busy !== null}
               onClick={() => {
+                settingsEditSeqRef.current += 1;
                 setEditor(prev => prev ? { ...prev, draft: dailySettingsToDraft(prev.baseSettings) } : prev);
                 setSettingsError(null);
               }}

@@ -93,18 +93,85 @@ export function valueTone(value: number | null | undefined): 'up' | 'down' | '' 
   return value > 0 ? 'up' : 'down';
 }
 
+const EN_US_INT_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+const EN_US_FIXED_FMTS = new Map<number, Intl.NumberFormat>();
+const POW10 = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000] as const;
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function pad3(n: number): string {
+  return n < 10 ? `00${n}` : n < 100 ? `0${n}` : String(n);
+}
+
+function formatGroupedInt(n: number): string {
+  if (n < 1_000) return String(n);
+  if (n < 1_000_000) {
+    const hi = Math.trunc(n / 1_000);
+    return `${hi},${pad3(n - hi * 1_000)}`;
+  }
+  if (n < 1_000_000_000) {
+    const hi = Math.trunc(n / 1_000_000);
+    const rem = n - hi * 1_000_000;
+    const mid = Math.trunc(rem / 1_000);
+    return `${hi},${pad3(mid)},${pad3(rem - mid * 1_000)}`;
+  }
+  const hi = Math.trunc(n / 1_000_000_000);
+  const rem1 = n - hi * 1_000_000_000;
+  const mid1 = Math.trunc(rem1 / 1_000_000);
+  const rem2 = rem1 - mid1 * 1_000_000;
+  const mid2 = Math.trunc(rem2 / 1_000);
+  return `${hi},${pad3(mid1)},${pad3(mid2)},${pad3(rem2 - mid2 * 1_000)}`;
+}
+
+function formatEnUsNonNegative(abs: number, digits: number): string {
+  if (Number.isInteger(digits) && digits >= 0 && digits <= 6 && abs < 1e12) {
+    const scale = POW10[digits]!;
+    const scaled = abs * scale;
+    const floor = Math.floor(scaled);
+    if (Math.abs(scaled - floor - 0.5) > 1e-7) {
+      const rounded = Math.round(scaled);
+      if (digits === 0) return formatGroupedInt(rounded);
+      const whole = Math.trunc(rounded / scale);
+      const frac = rounded - whole * scale;
+      const fracStr = digits === 2 ? pad2(frac) : String(frac).padStart(digits, '0');
+      return `${formatGroupedInt(whole)}.${fracStr}`;
+    }
+  }
+  let fmt = EN_US_FIXED_FMTS.get(digits);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    EN_US_FIXED_FMTS.set(digits, fmt);
+  }
+  return fmt.format(abs);
+}
+
 export function formatUsd(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   const sign = value < 0 ? '-' : '';
-  const abs = Math.abs(value);
-  return `${sign}$${abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `${sign}$${formatEnUsNonNegative(Math.abs(value), 2)}`;
 }
 
 export function formatSignedUsd(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   const sign = value > 0 ? '+' : value < 0 ? '-' : '';
-  const abs = Math.abs(value);
-  return `${sign}$${abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `${sign}$${formatEnUsNonNegative(Math.abs(value), 2)}`;
+}
+
+export function formatDrawdownRecoveryTag(
+  portfolio: Pick<AnalyticsOverviewReport['portfolio'], 'maxDrawdownPct' | 'maxDrawdownRecoveredDate'>,
+): string {
+  if (portfolio.maxDrawdownRecoveredDate) {
+    return `已修复 ${portfolio.maxDrawdownRecoveredDate.slice(5)}`;
+  }
+  if (portfolio.maxDrawdownPct === null || !Number.isFinite(portfolio.maxDrawdownPct)) {
+    return '—';
+  }
+  if (portfolio.maxDrawdownPct >= 0) {
+    return '无回撤';
+  }
+  return '尚未修复';
 }
 
 export function formatPct(value: number | null | undefined, digits = 2): string {
@@ -143,18 +210,25 @@ export function formatBps(value: number | null | undefined): string {
 
 export function formatInt(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  return Math.trunc(value).toLocaleString('en-US');
+  const trunc = Math.trunc(value);
+  const abs = Math.abs(trunc);
+  if (abs < 1e12) {
+    return `${trunc < 0 ? '-' : ''}${formatGroupedInt(abs)}`;
+  }
+  return EN_US_INT_FMT.format(trunc);
 }
 
 export function formatQty(value: number | null | undefined, digits = 2): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  return value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  const formatted = formatEnUsNonNegative(Math.abs(value), digits);
+  const sign = value < 0 && /[1-9]/.test(formatted) ? '-' : '';
+  return `${sign}${formatted}`;
 }
 
 export function formatSignedQty(value: number | null | undefined, digits = 2): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   const sign = value > 0 ? '+' : value < 0 ? '-' : '';
-  return `${sign}${Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+  return `${sign}${formatEnUsNonNegative(Math.abs(value), digits)}`;
 }
 
 export function formatAxisUsd(value: number): string {
@@ -174,10 +248,17 @@ export function formatAxisPct(value: number): string {
 }
 
 export function shortDayLabel(time: number): string {
-  const shifted = new Date(time + 8 * 3_600_000);
-  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(shifted.getUTCDate()).padStart(2, '0');
-  return `${m}/${d}`;
+  if (!Number.isFinite(time)) return '—';
+  const totalDays = Math.floor((time + 8 * 3_600_000) / 86_400_000);
+  const z = totalDays + 719_468;
+  const era = Math.floor(z / 146_097);
+  const doe = z - era * 146_097;
+  const yoe = Math.trunc((doe - Math.trunc(doe / 1_460) + Math.trunc(doe / 36_524) - Math.trunc(doe / 146_096)) / 365);
+  const doy = doe - (365 * yoe + Math.trunc(yoe / 4) - Math.trunc(yoe / 100));
+  const mp = Math.trunc((5 * doy + 2) / 153);
+  const day = doy - Math.trunc((153 * mp + 2) / 5) + 1;
+  const month = mp + (mp < 10 ? 3 : -9);
+  return `${pad2(month)}/${pad2(day)}`;
 }
 
 export function computeEquityAxis(series: readonly PortfolioDailyPoint[]) {

@@ -1,5 +1,5 @@
 import { Activity, ArrowDownRight, ArrowUpRight, ChevronDown, Clock3, Info, MoveRight, RefreshCw } from 'lucide-react';
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ANTHROPIC_COMPARISON_LEGS, ANTHROPIC_LEGS, anthropicPremium, anthropicSharesPerUnit, perShare, type AnthropicComparisonLeg, type AnthropicShares } from '../../../src/vendor/anthropic-market.mjs';
 import { api, ApiError } from '../api.ts';
 import { ANTHROPIC_WARMUP_DAYS, anthropicChartConfig, anthropicPoints, anthropicQuote, dailyPoints, ranges, selectRange, type AnthropicQuote, type ChartMode, type Point } from './monitor-history.ts';
@@ -78,6 +78,14 @@ export function MonitorPage({ shell, scopes, onControlChanged, onExpired }: {
   const [chosen, setChosen] = useState<string | null>(() => linkedMonitorTab(location.href) ?? savedTab());
   const [pending, setPending] = useState<string | null>(null);
   const [switchError, setSwitchError] = useState<{ market: string; text: string } | null>(null);
+  const pendingRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const { data: current, refresh } = state;
   // Preload only the code on another market tab. No background UI, user
   // account requests, stream, or trading subscriptions.
@@ -96,18 +104,23 @@ export function MonitorPage({ shell, scopes, onControlChanged, onExpired }: {
   }, []);
   const toggle = useCallback(async (market: string) => {
     const control = current?.controls?.[market];
-    if (!current || !control || pending) return;
+    if (!current || !control || pendingRef.current !== null || pending) return;
+    pendingRef.current = market;
     setPending(market); setSwitchError(null);
     try {
       const view = parseControl(await api<unknown>(`/api/monitor/${market}/control`, { body: toggleBody(control), timeoutMs: CONTROL_TIMEOUT_MS }));
       await onControlChanged(market, view);
     } catch (error) {
+      if (!mountedRef.current) return;
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
       const answered = error instanceof ApiError;
       setSwitchError({ market, text: switchFailure(answered ? error.status : null, answered ? error.code : undefined, answered ? error.message : null) });
       // A conflict or an unknown outcome: read the switch again so the page shows what the service has.
       if (!answered || error.code === 'control_conflict') void refresh();
-    } finally { setPending(null); }
+    } finally {
+      pendingRef.current = null;
+      if (mountedRef.current) setPending(null);
+    }
   }, [current, pending, refresh, onControlChanged, onExpired]);
   if (!shell.data && (shell.error || shell.status === 'offline')) return <StatePanel kind="error" title="读取行情监控失败" detail={shell.error?.message ?? '网络离线'} />;
   if (shell.data?.monitor === null) return <StatePanel kind="empty" title="本服务没有启用行情监控" />;

@@ -14,7 +14,7 @@ import { Badge, EquityChart, Metric, useWrite } from '../varlighter/parts.tsx';
 import { FundingBookHoldings } from './FundingBookHoldings.tsx';
 import type { RoundView, StateView } from '../../../src/fundingbook/views.ts';
 import {
-  FUNDINGBOOK_BASE, FUNDINGBOOK_TABS, SETTING_FIELDS, SETTING_GROUPS, fundingBookHref, multiple, newAccount, notice, parseState, percent, price, quantity, resetConfirmText,
+  FUNDINGBOOK_BASE, FUNDINGBOOK_TABS, SETTING_FIELDS, SETTING_GROUPS, annualizedProfitRate, capitalRequiredShareText, fundingBookHref, multiple, newAccount, notice, parseState, percent, price, quantity, resetConfirmText,
   settingsChanged, settingsForm, settingsRequest, signedUsd, stamp, stepText, tone, usd, type FundingBookTab, type SettingsForm, venueDefaults,
 } from './fundingbook-form.ts';
 
@@ -93,7 +93,7 @@ function Overview({ view }: { view: StateView }) {
       <Metric label="模拟盘权益" value={usd(book?.equity, 2)} tone={tone(profit)} foot={book ? `本金 ${usd(book.initialCapital)} · 盈亏 ${signedUsd(profit)}` : view.recovery.book ? '账本不可用' : '还没有模拟盘'} />
       <Metric label="预期年化（调整均值）" value={percent(round?.expectedApr)} tone={tone(round?.expectedApr)} foot={round ? (round.expectedApr === null ? '含缺统计保持仓，暂不估算组合年化' : `按短窗口 ${percent(round.optimisticApr)} · 相对权益，不含成本`) : view.roundError ? '本轮无法估算' : '第一轮规划后给出'} />
       <Metric label="持仓名义合计" value={usd(round?.gross)} foot={round ? `权益的 ${round.capital > 0 ? (round.gross / round.capital).toFixed(2) : '—'} 倍 · 上限 ${view.settings.maxGrossLeverage} 倍` : undefined} />
-      <Metric label="所需资金" value={usd(round?.required)} foot={round ? `占权益 ${percent(round.required / round.capital, 1)} · 预留 ${view.settings.reservePct}%` : undefined} />
+      <Metric label="所需资金" value={usd(round?.required)} foot={round ? `占权益 ${capitalRequiredShareText(round.required, round.capital, 1)} · 预留 ${view.settings.reservePct}%` : undefined} />
       <Metric label="累计资金费" value={signedUsd(book?.funding)} tone={tone(book?.funding)} foot={book ? `手续费与滑点 ${usd(book.fees, 2)}` : undefined} />
       <Metric label="上一轮规划" value={stamp(view.lastRoundAt)} foot={view.nextRoundAt === null ? '未在运行' : view.nextRoundAt > view.checkedAt ? `下一轮 ${stamp(view.nextRoundAt)} · 每 ${view.settings.roundMinutes} 分钟` : '已排入下一轮，这一遍采集结束后开始'} />
     </section>
@@ -230,11 +230,12 @@ function PaperTab({ view, write, onWrite }: { view: StateView; write: Write; onW
   };
   const profit = book && book.equity !== null ? book.equity - book.initialCapital : null;
   const days = book ? (view.checkedAt - book.startedAt) / 86_400_000 : 0;
+  const annProfitRate = annualizedProfitRate(profit, book?.initialCapital, days);
   const points = book ? [...view.rounds].reverse().map(item => ({ t: item.at, net: item.capital - book.initialCapital })) : [];
   return <>
     <section className="vl-metrics" aria-label="模拟盘">
       <Metric label="权益" value={book?.equity === null ? '待估值' : usd(book?.equity, 2)} tone={tone(profit)} foot={book ? `本金 ${usd(book.initialCapital)} · 自 ${stamp(book.startedAt)}` : view.recovery.book ? '账本不可用' : '第一轮规划时建立'} />
-      <Metric label="累计盈亏" value={signedUsd(profit)} tone={tone(profit)} foot={profit !== null && book && days >= 1 ? `折年化 ${percent(profit / book.initialCapital / days * 365)}（${days.toFixed(1)} 天）` : '满 1 天后给出折年化'} />
+      <Metric label="累计盈亏" value={signedUsd(profit)} tone={tone(profit)} foot={annProfitRate !== null ? `折年化 ${percent(annProfitRate)}（${days.toFixed(1)} 天）` : '满 1 天且本金有效后给出折年化'} />
       <Metric label="资金费" value={signedUsd(book?.funding)} tone={tone(book?.funding)} foot="按已结算记录逐笔计入" />
       <Metric label="手续费与滑点" value={usd(book?.fees, 2)} foot={`已实现价差盈亏 ${signedUsd(book?.realized)}`} />
     </section>
@@ -281,19 +282,28 @@ function SettingsTab({ view, write, onWrite }: { view: StateView; write: Write; 
   // 没在编辑时跟随服务端的值（别处保存后这里不留旧值）。
   // 只在服务端的值变了时跟随：保存成功后表单已经是新值，这时服务端的值还没刷新过来，不能拿旧值盖回去。
   const synced = useRef(saved);
+  const editSeqRef = useRef(0);
   useEffect(() => { if (!touched && synced.current !== saved) { synced.current = saved; setForm(settingsForm(JSON.parse(saved))); } }, [saved, touched]);
-  const edit = (change: (current: SettingsForm) => SettingsForm) => { setTouched(true); setForm(change); };
+  const edit = (change: (current: SettingsForm) => SettingsForm) => { editSeqRef.current += 1; setTouched(true); setForm(change); };
   const editAccount = (index: number, patch: Partial<SettingsForm['accounts'][number]>) => edit(current => ({ ...current, accounts: current.accounts.map((account, at) => at === index ? { ...account, ...patch } : account) }));
   const dirty = settingsChanged(form, view.settings);
   const save = async () => {
     const request = settingsRequest(form);
     if (!request.ok) { setProblem(request.message); return; }
     setProblem(null);
+    const saveSeq = editSeqRef.current;
     const recovering = !!view.recovery.settings;
     if (recovering && !await dialog.confirm('将用表单中的整份参数替换不可用的参数记录。模拟持仓、现金与规划历史保留。', { title: '恢复参数', confirmLabel: '确认保存', tone: 'danger' })) return;
-    if (!dialog.isAlive()) return;
+    if (!dialog.isAlive() || editSeqRef.current !== saveSeq) return;
     const body = recovering ? { confirm: true, settings: request.body } : request.body;
-    void write.run('settings', () => onWrite(() => api(`${FUNDINGBOOK_BASE}/settings`, { body })), () => { setForm(settingsForm(request.body)); setTouched(false); return recovering ? '已保存恢复参数' : request.body.enabled ? '参数已保存，下一轮规划起生效' : '参数已保存；模块未启用'; });
+    void write.run('settings', () => onWrite(() => api(`${FUNDINGBOOK_BASE}/settings`, { body })), () => {
+      synced.current = JSON.stringify(request.body);
+      if (editSeqRef.current === saveSeq) {
+        setForm(settingsForm(request.body));
+        setTouched(false);
+      }
+      return recovering ? '已保存恢复参数' : request.body.enabled ? '参数已保存，下一轮规划起生效' : '参数已保存；模块未启用';
+    });
   };
   return <section className="panel" aria-label="参数">
     <div className="panel-heading"><h2>参数</h2><span className="muted">{view.recovery.settings ? '以下为恢复草稿，请逐项核对后保存' : '保存整份，下一轮规划起生效'}</span></div>
@@ -327,9 +337,9 @@ function SettingsTab({ view, write, onWrite }: { view: StateView; write: Write; 
     <p className="vl-note">账户只是模拟盘里的记账单位，不对应任何 API 密钥。维持保证金率填这个账户规模下所在档位的数值（各所按持仓规模递增）；同一场所可以有多个账户。删掉在模拟盘里还有资金或持仓的账户会被拒绝，先重置模拟盘。</p>
     <div className="vl-actions">
       {problem ? <Callout tone="error">{problem}</Callout> : null}
-      <button type="button" className="button secondary" disabled={write.busy !== null || form.accounts.length >= 8} onClick={() => edit(current => ({ ...current, accounts: [...current.accounts, newAccount(current, view.venues)] }))}><Plus size={14} aria-hidden="true" />添加账户</button>
+      <button type="button" className="button secondary" disabled={write.busy !== null || form.accounts.length >= 8 || !view.venues[0]} onClick={() => edit(current => ({ ...current, accounts: [...current.accounts, newAccount(current, view.venues)] }))}><Plus size={14} aria-hidden="true" />添加账户</button>
       <button type="button" className="button" disabled={(!dirty && !view.recovery.settings) || write.busy !== null} onClick={save}>{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}{view.recovery.settings ? '保存恢复参数' : '保存参数'}</button>
-      <button type="button" className="button secondary" disabled={!dirty || write.busy !== null} onClick={() => { setTouched(false); setProblem(null); setForm(settingsForm(view.settings)); }}>撤销修改</button>
+      <button type="button" className="button secondary" disabled={!dirty || write.busy !== null} onClick={() => { editSeqRef.current += 1; setTouched(false); setProblem(null); setForm(settingsForm(view.settings)); }}>撤销修改</button>
     </div>
   </section>;
 }

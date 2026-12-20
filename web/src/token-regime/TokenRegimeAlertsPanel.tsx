@@ -64,11 +64,22 @@ export function TokenRegimeAlertsPanel({ summary, onExpired, onSaved }: Props) {
   const dirty = editor !== null && alertDraftDirty(editor.draft, editor.baseConfig);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
+  const mountedRef = useRef(true);
+  const reloadingRef = useRef(false);
+  const testingRef = useRef(false);
+  const editSeqRef = useRef(0);
   const remoteChanged = Boolean(editor && data && data.revision !== editor.baseRevision);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!data) return;
-    if (!editor || (!dirtyRef.current && !savingRef.current && editor.baseRevision !== data.revision)) {
+    if (!editor || (!dirtyRef.current && !savingRef.current && !reloadingRef.current && editor.baseRevision !== data.revision)) {
       setEditor({
         baseRevision: data.revision,
         baseConfig: data.config,
@@ -79,6 +90,7 @@ export function TokenRegimeAlertsPanel({ summary, onExpired, onSaved }: Props) {
   }, [data, editor]);
 
   const setDraft = (next: TokenRegimeAlertDraft) => {
+    editSeqRef.current += 1;
     setEditor(prev => (prev ? { ...prev, draft: next } : prev));
   };
 
@@ -91,49 +103,59 @@ export function TokenRegimeAlertsPanel({ summary, onExpired, onSaved }: Props) {
   };
 
   async function save() {
-    if (!editor || !data || savingRef.current) return;
+    if (!editor || !data || savingRef.current || reloadingRef.current) return;
     const parsed = alertDraftToConfig(editor.draft);
     if ('error' in parsed) {
       setNotice({ tone: 'error', text: parsed.error });
       return;
     }
+    const saveSeq = editSeqRef.current;
     savingRef.current = true;
     setSaving(true);
     setNotice(null);
     setStaleConflict(false);
     try {
-      const updated = await api<TokenRegimeAlertsView>(TOKEN_REGIME_ALERTS_CONFIG_PATH, {
+      const updated = parseTokenRegimeAlerts(await api<TokenRegimeAlertsView>(TOKEN_REGIME_ALERTS_CONFIG_PATH, {
         body: { expectedRevision: editor.baseRevision, config: parsed.config },
         timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS,
-      });
+      }));
+      if (!mountedRef.current) return;
       alerts.commit(updated);
-      setEditor({
+      setEditor(prev => ({
         baseRevision: updated.revision,
         baseConfig: updated.config,
-        draft: alertConfigToDraft(updated.config),
-      });
+        draft: editSeqRef.current === saveSeq || !prev ? alertConfigToDraft(updated.config) : prev.draft,
+      }));
       setNotice({
         tone: 'info',
         text: updated.config.enabled ? '已保存并启用币种阶段飞书告警。' : '已保存告警配置（未启用）。',
       });
       onSaved();
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onExpired();
+      if (!mountedRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       if (error instanceof ApiError && error.status === 409) setStaleConflict(true);
       setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
     } finally {
       savingRef.current = false;
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }
 
   async function reloadLatest() {
-    if (reloading || savingRef.current) return;
+    if (reloadingRef.current || savingRef.current) return;
+    reloadingRef.current = true;
     setReloading(true);
     setNotice(null);
     try {
-      const latest = await api<TokenRegimeAlertsView>(TOKEN_REGIME_ALERTS_PATH, { timeoutMs: TOKEN_REGIME_READ_TIMEOUT_MS });
+      const latest = parseTokenRegimeAlerts(await api<TokenRegimeAlertsView>(TOKEN_REGIME_ALERTS_PATH, { timeoutMs: TOKEN_REGIME_READ_TIMEOUT_MS }));
+      if (!mountedRef.current) return;
+      if (data && latest.revision < data.revision) return;
       alerts.commit(latest);
+      editSeqRef.current += 1;
       setEditor({
         baseRevision: latest.revision,
         baseConfig: latest.config,
@@ -142,15 +164,21 @@ export function TokenRegimeAlertsPanel({ summary, onExpired, onSaved }: Props) {
       setStaleConflict(false);
       setNotice({ tone: 'info', text: '已载入最新告警设置。' });
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onExpired();
+      if (!mountedRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       setNotice({ tone: 'error', text: `载入失败：${error instanceof Error ? error.message : String(error)}` });
     } finally {
-      setReloading(false);
+      reloadingRef.current = false;
+      if (mountedRef.current) setReloading(false);
     }
   }
 
   async function sendTest() {
-    if (testing) return;
+    if (testingRef.current) return;
+    testingRef.current = true;
     setTesting(true);
     setNotice(null);
     try {
@@ -158,12 +186,18 @@ export function TokenRegimeAlertsPanel({ summary, onExpired, onSaved }: Props) {
         body: {},
         timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS,
       });
+      if (!mountedRef.current) return;
       setNotice({ tone: 'info', text: `已发送测试卡片到「${reply.robot}」（${fmtDateTime(reply.sentAt)}）。` });
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onExpired();
+      if (!mountedRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
     } finally {
-      setTesting(false);
+      testingRef.current = false;
+      if (mountedRef.current) setTesting(false);
     }
   }
 

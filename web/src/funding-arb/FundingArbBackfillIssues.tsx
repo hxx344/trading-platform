@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   SHORT_REASONS, type BackfillDetails, type BackfillFilter, type BackfillGap, type BackfillIssue,
   type BackfillQuery, type BackfillRetry, type BackfillRetryResult, type FundingArbBackfillVenue,
@@ -59,6 +59,14 @@ export function BackfillIssues({ venue, filter, row, partial, ids, close, onExpi
   const [single, focusGaps] = useState<BackfillQuery | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedback, notify] = useState<{ tone: CalloutTone; text: string } | null>(null);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   // 仅订阅当前展开的一页，按单份查更多缺口时保留返回位置。切换路径即撤销旧读取。
   const details = useLiveResource<BackfillDetails>(issuePath(single ?? query), { intervalMs: 15_000, onExpired });
   const data = details.data;
@@ -68,10 +76,11 @@ export function BackfillIssues({ venue, filter, row, partial, ids, close, onExpi
   const readFailed = !!details.error || details.status === 'offline';
 
   async function retry(item: BackfillIssue, token: string) {
-    if (busy || item.active || details.status !== 'ready') return;
+    if (busyRef.current || busy || item.active || details.status !== 'ready') return;
     const key = JSON.stringify([item.venue, item.symbol, token]);
     const confirmed = (error: unknown) => error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408;
     const label = `${venueLabel(item.venue)} ${item.symbol}`;
+    busyRef.current = true;
     setBusy(true);
     notify(null);
     try {
@@ -81,8 +90,10 @@ export function BackfillIssues({ venue, filter, row, partial, ids, close, onExpi
         if (reply?.queued !== true || !Number.isFinite(reply.nextAt)) throw new Error('未知结果');
         return reply;
       }, confirmed);
+      if (!mountedRef.current) return;
       notify({ tone: 'success', text: `${label} 已排队，最早重试时间为 ${stamp(result.nextAt)} UTC，仍受交易所限流约束。` });
     } catch (error) {
+      if (!mountedRef.current) return;
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
       const reason = error instanceof ApiError && error.status === 409
         ? '合约或任务状态已变化，可能已在处理或排队，请核对最新明细。'
@@ -91,8 +102,12 @@ export function BackfillIssues({ venue, filter, row, partial, ids, close, onExpi
           : '排队结果未知，请核对明细。再次提交同一任务将沿用原请求编号。';
       notify({ tone: 'warning', text: `${label} ${reason}` });
     } finally {
-      await details.refresh();
-      setBusy(false);
+      try {
+        if (mountedRef.current) await details.refresh();
+      } finally {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
     }
   }
 

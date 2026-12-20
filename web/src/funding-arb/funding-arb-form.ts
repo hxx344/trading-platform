@@ -568,9 +568,26 @@ export function fmtInterval(hours: number | null | undefined): string {
   return Number.isInteger(hours) ? `${hours}h` : `${hours.toFixed(1)}h`;
 }
 
+const LARGE_PRICE_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
+
+export function parseFundingArbNumberFilter(
+  raw: string,
+  min: number,
+  max: number,
+  label: string,
+): { value: number | null; error: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, error: null };
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < min || n > max) {
+    return { value: null, error: `${label}须在 ${min} ~ ${max} 之间（越界输入已按不限处理）` };
+  }
+  return { value: n, error: null };
+}
+
 export function fmtPrice(price: number | null | undefined): string {
   if (price === null || price === undefined || !Number.isFinite(price) || price <= 0) return '—';
-  if (price >= 1000) return price.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  if (price >= 1000) return LARGE_PRICE_FMT.format(price);
   if (price >= 1) return price.toFixed(4);
   if (price >= 0.01) return price.toFixed(5);
   return price.toFixed(6);

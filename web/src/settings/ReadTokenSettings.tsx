@@ -27,6 +27,7 @@ export const ReadTokenSettings = memo(function ReadTokenSettings({ resource }: {
   const [scopes, setScopes] = useState<ReadonlySet<ReadScope>>(new Set(READ_SCOPES));
   const [alias, setAlias] = useState('');
   const [found, setFound] = useState<Message>(null);
+  const lookupSeqRef = useRef(0);
   const now = useCoarseNow(60_000, resource.receivedAt);
   if (!view) return null;
   const notice = expiryNotice(view, now);
@@ -65,12 +66,21 @@ export const ReadTokenSettings = memo(function ReadTokenSettings({ resource }: {
   };
   const lookup = async () => {
     const value = parseAlias(alias);
-    if (!value) { setFound({ tone: 'err', text: '别名格式应为 acct-、addr- 或 tx- 加 8 位十六进制，如 addr-1a2b3c4d' }); return; }
+    if (!value) {
+      lookupSeqRef.current += 1;
+      setFound({ tone: 'err', text: '别名格式应为 acct-、addr- 或 tx- 加 8 位十六进制，如 addr-1a2b3c4d' });
+      return;
+    }
+    const seq = ++lookupSeqRef.current;
     setFound(null);
     try {
       const { original } = await api<{ original: string | null }>('/api/read-token/lookup', { body: { alias: value } });
+      if (!dialog.isAlive() || seq !== lookupSeqRef.current) return;
       setFound(original === null ? { tone: 'err', text: '没有找到：全部令牌吊销后别名随之失效' } : { tone: 'ok', text: original });
-    } catch (error) { setFound({ tone: 'err', text: errorText(error) }); }
+    } catch (error) {
+      if (!dialog.isAlive() || seq !== lookupSeqRef.current) return;
+      setFound({ tone: 'err', text: errorText(error) });
+    }
   };
   const copy = async () => {
     try { await navigator.clipboard.writeText(issued?.token ?? ''); setCopied(true); }

@@ -73,33 +73,143 @@ export interface RadarFilterOptions {
   sortBy: RadarSortKey;
 }
 
+const SYMBOL_COLLATOR = new Intl.Collator();
+const LARGE_PRICE_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
+
+function equalsIgnoreCaseAscii(a: string, lowerTarget: string): boolean {
+  if (a.length !== lowerTarget.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    let ch = a.charCodeAt(i);
+    if (ch >= 65 && ch <= 90) ch += 32;
+    if (ch !== lowerTarget.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function containsUpperQuery(symbol: string, upperQuery: string): boolean {
+  if (symbol.includes(upperQuery)) return true;
+  const sLen = symbol.length;
+  const qLen = upperQuery.length;
+  if (qLen > sLen) return false;
+  outer: for (let i = 0; i <= sLen - qLen; i++) {
+    for (let j = 0; j < qLen; j++) {
+      let ch = symbol.charCodeAt(i + j);
+      if (ch >= 97 && ch <= 122) ch -= 32;
+      if (ch !== upperQuery.charCodeAt(j)) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+function compareSymbolFast(a: string, b: string): number {
+  if (a === b) return 0;
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if (ca > 127 || cb > 127) return SYMBOL_COLLATOR.compare(a, b);
+    if (ca !== cb) {
+      let la = ca;
+      let lb = cb;
+      if (la >= 65 && la <= 90) la += 32;
+      if (lb >= 65 && lb <= 90) lb += 32;
+      if (la !== lb) return la - lb;
+      return ca - cb;
+    }
+  }
+  return a.length - b.length;
+}
+
 export function filterAndSortRadar(rows: readonly RadarRowView[], opts: RadarFilterOptions): RadarRowView[] {
   const q = opts.query.trim().toUpperCase();
+  const hasQ = q.length > 0;
   const venueFilter = opts.venue.trim().toLowerCase();
-  const filtered = rows.filter(row => {
-    if (opts.assetScope === 'crypto' && row.assetClass !== 'crypto') return false;
-    if (opts.tag !== 'all' && !row.tags.includes(opts.tag)) return false;
-    if (venueFilter && venueFilter !== 'all' && !row.venues.some(v => v.toLowerCase() === venueFilter)) return false;
-    if (q && !row.symbol.toUpperCase().includes(q)) return false;
-    return true;
-  });
+  const hasVenue = venueFilter.length > 0 && venueFilter !== 'all';
+  const cryptoOnly = opts.assetScope === 'crypto';
+  const tagFilter = opts.tag !== 'all' ? opts.tag : null;
 
-  const num = (v: number | null) => (v !== null && Number.isFinite(v) ? v : -Infinity);
-  const absNum = (v: number | null) => (v !== null && Number.isFinite(v) ? Math.abs(v) : -Infinity);
+  const filtered: RadarRowView[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (cryptoOnly && row.assetClass !== 'crypto') continue;
+    if (tagFilter !== null && !row.tags.includes(tagFilter)) continue;
+    if (hasVenue) {
+      let matchedVenue = false;
+      const venues = row.venues;
+      for (let j = 0; j < venues.length; j++) {
+        if (equalsIgnoreCaseAscii(venues[j]!, venueFilter)) {
+          matchedVenue = true;
+          break;
+        }
+      }
+      if (!matchedVenue) continue;
+    }
+    if (hasQ && !containsUpperQuery(row.symbol, q)) continue;
+    filtered.push(row);
+  }
 
-  return [...filtered].sort((a, b) => {
-    switch (opts.sortBy) {
-      case 'funding8h': return absNum(b.fundingRate8h) - absNum(a.fundingRate8h);
-      case 'fundingSpread': return num(b.fundingSpreadAnnPct) - num(a.fundingSpreadAnnPct);
-      case 'oi1h': return absNum(b.oiChange1hPct) - absNum(a.oiChange1hPct);
-      case 'change1h': return absNum(b.change1hPct) - absNum(a.change1hPct);
-      case 'change24h': return absNum(b.change24hPct) - absNum(a.change24hPct);
-      case 'oiUsd': return num(b.oiUsd) - num(a.oiUsd);
+  const n = filtered.length;
+  if (n <= 1) return filtered;
+
+  const num = (v: number | null) => (v !== null && Number.isFinite(v) ? v : Number.NEGATIVE_INFINITY);
+  const absNum = (v: number | null) => (v !== null && Number.isFinite(v) ? Math.abs(v) : Number.NEGATIVE_INFINITY);
+
+  const sortBy = opts.sortBy;
+  const primary = new Float64Array(n);
+  const isIntensity = sortBy === 'intensity' || (
+    sortBy !== 'funding8h'
+    && sortBy !== 'fundingSpread'
+    && sortBy !== 'oi1h'
+    && sortBy !== 'change1h'
+    && sortBy !== 'change24h'
+    && sortBy !== 'oiUsd'
+  );
+  const secondary = isIntensity ? new Float64Array(n) : null;
+
+  for (let i = 0; i < n; i++) {
+    const row = filtered[i]!;
+    switch (sortBy) {
+      case 'funding8h': primary[i] = absNum(row.fundingRate8h); break;
+      case 'fundingSpread': primary[i] = num(row.fundingSpreadAnnPct); break;
+      case 'oi1h': primary[i] = absNum(row.oiChange1hPct); break;
+      case 'change1h': primary[i] = absNum(row.change1hPct); break;
+      case 'change24h': primary[i] = absNum(row.change24hPct); break;
+      case 'oiUsd': primary[i] = num(row.oiUsd); break;
       case 'intensity':
       default:
-        return b.intensity - a.intensity || num(b.oiUsd) - num(a.oiUsd) || a.symbol.localeCompare(b.symbol);
+        primary[i] = row.intensity;
+        secondary![i] = num(row.oiUsd);
+        break;
     }
-  });
+  }
+
+  const indices = new Array<number>(n);
+  for (let i = 0; i < n; i++) indices[i] = i;
+
+  if (isIntensity) {
+    const sec = secondary!;
+    indices.sort((ia, ib) => {
+      const dp = primary[ib]! - primary[ia]!;
+      if (dp !== 0) return dp;
+      const ds = sec[ib]! - sec[ia]!;
+      if (ds !== 0) return ds;
+      return compareSymbolFast(filtered[ia]!.symbol, filtered[ib]!.symbol);
+    });
+  } else {
+    indices.sort((ia, ib) => {
+      const pa = primary[ia]!;
+      const pb = primary[ib]!;
+      if (pb !== pa) return pb > pa ? 1 : -1;
+      return ia - ib;
+    });
+  }
+
+  const sorted = new Array<RadarRowView>(n);
+  for (let i = 0; i < n; i++) {
+    sorted[i] = filtered[indices[i]!]!;
+  }
+  return sorted;
 }
 
 export interface WatchlistDraft {
@@ -458,14 +568,13 @@ export interface TokenRegimeOverlayProjection {
   transferMarkers: TransferOverlayMarker[];
 }
 
-function niceDomain(values: readonly number[], padRatio = 0.08, includeZero = false): [number, number] {
-  const valid = values.filter(v => Number.isFinite(v));
-  if (valid.length === 0) return [0, 1];
-  let min = Math.min(...valid);
-  let max = Math.max(...valid);
+function niceDomainFromBounds(rawMin: number, rawMax: number, hasValid: boolean, padRatio = 0.08, includeZero = false): [number, number] {
+  if (!hasValid || !Number.isFinite(rawMin) || !Number.isFinite(rawMax)) return [0, 1];
+  let min = rawMin;
+  let max = rawMax;
   if (includeZero) {
-    min = Math.min(min, 0);
-    max = Math.max(max, 0);
+    if (0 < min) min = 0;
+    if (0 > max) max = 0;
   }
   if (min === max) {
     const delta = Math.abs(min) * 0.1 || 1;
@@ -484,76 +593,133 @@ function makeTicks(domain: readonly [number, number], count = 4): number[] {
 /**
  * 将单币四维详情投影为三联同步 SvgPlot 数据（价格主图 + 按币 OI 副图 + 资金费率副图）。
  * 同时生成历史阶段色带（underlay）与大额充所/提币锚点（overlay），已剔除 internal_cex_rebalance。
+ * 单趟无展开（避免 50k+ 点时 Math.min(...valid) 调用栈溢出与多层中间数组分配）。
  */
 export function buildTokenRegimeOverlayData(
   detail: TokenRegimeDetailView,
   oiMode: OiChartMode,
 ): TokenRegimeOverlayProjection | null {
   const src = detail.series;
-  if (src.length === 0) return null;
+  const n = src.length;
+  if (n === 0) return null;
 
-  const prices = src.map(p => p.price).filter((v): v is number => v !== null && Number.isFinite(v));
-  const priceDomain = niceDomain(prices, 0.1);
+  let priceMin = Number.POSITIVE_INFINITY;
+  let priceMax = Number.NEGATIVE_INFINITY;
+  let hasPrice = false;
+  let oiSameMin = Number.POSITIVE_INFINITY;
+  let oiSameMax = Number.NEGATIVE_INFINITY;
+  let oiSameCount = 0;
+  const fundingVenueKeys: string[] = [];
+  const seenFundingVenues = new Set<string>();
+
+  for (let i = 0; i < n; i++) {
+    const p = src[i]!;
+    if (p.price !== null && Number.isFinite(p.price)) {
+      hasPrice = true;
+      if (p.price < priceMin) priceMin = p.price;
+      if (p.price > priceMax) priceMax = p.price;
+    }
+    if (p.oiCoinSameSet !== null && Number.isFinite(p.oiCoinSameSet)) {
+      oiSameCount++;
+      if (p.oiCoinSameSet < oiSameMin) oiSameMin = p.oiCoinSameSet;
+      if (p.oiCoinSameSet > oiSameMax) oiSameMax = p.oiCoinSameSet;
+    }
+    if (fundingVenueKeys.length < 4) {
+      const fbv = p.fundingByVenue;
+      for (const key in fbv) {
+        if (Object.hasOwn(fbv, key) && !seenFundingVenues.has(key)) {
+          seenFundingVenues.add(key);
+          fundingVenueKeys.push(key);
+          if (fundingVenueKeys.length >= 4) break;
+        }
+      }
+    }
+  }
+
+  const priceDomain = niceDomainFromBounds(priceMin, priceMax, hasPrice, 0.1, false);
   const priceTicks = makeTicks(priceDomain, 4);
-
-  const oiSameValues = src.map(p => p.oiCoinSameSet).filter((v): v is number => v !== null && Number.isFinite(v));
-  const oiMin = oiSameValues.length ? Math.min(...oiSameValues) : 0;
-  const oiMax = oiSameValues.length ? Math.max(...oiSameValues) : 1;
+  const oiMin = oiSameCount > 0 ? oiSameMin : 0;
+  const oiMax = oiSameCount > 0 ? oiSameMax : 1;
+  const oiSpan = oiMax - oiMin;
+  const priceSpan = priceDomain[1] - priceDomain[0];
 
   const oiVenueKeys = detail.oiVenues.slice(0, 4);
-  const fundingVenueKeys = [...new Set(src.flatMap(p => Object.keys(p.fundingByVenue)))].slice(0, 4);
+  const oiKeyNames = oiMode === 'per_venue' ? oiVenueKeys.map(v => `oi_${v}`) : [];
+  const frKeyNames = fundingVenueKeys.map(v => `fr_${v}`);
 
-  const oiAllValues: number[] = [];
-  const fundingAllValues: number[] = [0];
+  let oiAllMin = Number.POSITIVE_INFINITY;
+  let oiAllMax = Number.NEGATIVE_INFINITY;
+  let hasOiAll = false;
+  let fundingAllMin = 0;
+  let fundingAllMax = 0;
 
-  const rows: OverlayPlotRow[] = src.map(p => {
+  const rows = new Array<OverlayPlotRow>(n);
+  for (let i = 0; i < n; i++) {
+    const p = src[i]!;
     let oiNormOnPrice: number | null = null;
-    if (p.oiCoinSameSet !== null && oiSameValues.length >= 2) {
-      const ratio = oiMax > oiMin ? (p.oiCoinSameSet - oiMin) / (oiMax - oiMin) : 0.5;
-      oiNormOnPrice = priceDomain[0] + ratio * (priceDomain[1] - priceDomain[0]);
+    if (p.oiCoinSameSet !== null && Number.isFinite(p.oiCoinSameSet) && oiSameCount >= 2) {
+      const ratio = oiSpan > 0 ? (p.oiCoinSameSet - oiMin) / oiSpan : 0.5;
+      oiNormOnPrice = priceDomain[0] + ratio * priceSpan;
     }
+    const funding8hPct = p.fundingRate8h !== null && Number.isFinite(p.fundingRate8h) ? p.fundingRate8h * 100 : null;
     const row: OverlayPlotRow = {
       time: p.time,
-      price: p.price,
+      price: p.price !== null && Number.isFinite(p.price) ? p.price : null,
       oiNormOnPrice,
-      oiSameSet: p.oiCoinSameSet,
-      funding8hPct: p.fundingRate8h !== null ? p.fundingRate8h * 100 : null,
+      oiSameSet: p.oiCoinSameSet !== null && Number.isFinite(p.oiCoinSameSet) ? p.oiCoinSameSet : null,
+      funding8hPct,
       regime: p.regime,
     };
     if (oiMode === 'same_set') {
-      if (p.oiCoinSameSet !== null) oiAllValues.push(p.oiCoinSameSet);
+      if (row.oiSameSet !== null) {
+        hasOiAll = true;
+        if (row.oiSameSet < oiAllMin) oiAllMin = row.oiSameSet;
+        if (row.oiSameSet > oiAllMax) oiAllMax = row.oiSameSet;
+      }
     } else {
-      for (const v of oiVenueKeys) {
-        const val = p.oiByVenue[v] ?? null;
-        row[`oi_${v}`] = val;
-        if (val !== null) oiAllValues.push(val);
+      for (let k = 0; k < oiVenueKeys.length; k++) {
+        const rawVal = p.oiByVenue[oiVenueKeys[k]!];
+        const val = typeof rawVal === 'number' && Number.isFinite(rawVal) ? rawVal : null;
+        row[oiKeyNames[k]!] = val;
+        if (val !== null) {
+          hasOiAll = true;
+          if (val < oiAllMin) oiAllMin = val;
+          if (val > oiAllMax) oiAllMax = val;
+        }
       }
     }
-    if (row.funding8hPct !== null) fundingAllValues.push(row.funding8hPct);
-    for (const v of fundingVenueKeys) {
-      const f = p.fundingByVenue[v];
-      const fPct = typeof f === 'number' && Number.isFinite(f) ? f * 100 : null;
-      row[`fr_${v}`] = fPct;
-      if (fPct !== null) fundingAllValues.push(fPct);
+    if (funding8hPct !== null) {
+      if (funding8hPct < fundingAllMin) fundingAllMin = funding8hPct;
+      if (funding8hPct > fundingAllMax) fundingAllMax = funding8hPct;
     }
-    return row;
-  });
+    for (let k = 0; k < fundingVenueKeys.length; k++) {
+      const f = p.fundingByVenue[fundingVenueKeys[k]!];
+      const fPct = typeof f === 'number' && Number.isFinite(f) ? f * 100 : null;
+      row[frKeyNames[k]!] = fPct;
+      if (fPct !== null) {
+        if (fPct < fundingAllMin) fundingAllMin = fPct;
+        if (fPct > fundingAllMax) fundingAllMax = fPct;
+      }
+    }
+    rows[i] = row;
+  }
 
   const xStart = rows[0]!.time;
-  const xEnd = rows[rows.length - 1]!.time;
+  const xEnd = rows[n - 1]!.time;
   const xDomain: [number, number] = xStart === xEnd ? [xStart - 3_600_000, xEnd + 3_600_000] : [xStart, xEnd];
 
-  const oiDomain = niceDomain(oiAllValues, 0.12);
+  const oiDomain = niceDomainFromBounds(oiAllMin, oiAllMax, hasOiAll, 0.12, false);
   const oiTicks = makeTicks(oiDomain, 4);
-  const fundingDomain = niceDomain(fundingAllValues, 0.15, true);
+  const fundingDomain = niceDomainFromBounds(fundingAllMin, fundingAllMax, true, 0.15, true);
   const fundingTicks = makeTicks(fundingDomain, 4);
 
-  // 合并相邻同阶段点为背景色带
+  // 合并相邻同阶段点为背景色带（对未知或降级阶段做安全防御，避免 REGIME_PHASE_META[cur.regime] 空引用崩溃）
   const regimeBands: RegimeBand[] = [];
-  for (let i = 0; i < rows.length; i++) {
+  for (let i = 0; i < n; i++) {
     const cur = rows[i]!;
-    if (!cur.regime) continue;
-    const nextTime = i + 1 < rows.length ? rows[i + 1]!.time : xDomain[1];
+    if (!cur.regime || !Object.hasOwn(REGIME_PHASE_META, cur.regime)) continue;
+    const phaseMeta = REGIME_PHASE_META[cur.regime];
+    const nextTime = i + 1 < n ? rows[i + 1]!.time : xDomain[1];
     const lastBand = regimeBands[regimeBands.length - 1];
     if (lastBand && lastBand.regime === cur.regime) {
       lastBand.to = nextTime;
@@ -562,20 +728,23 @@ export function buildTokenRegimeOverlayData(
         from: cur.time,
         to: nextTime,
         regime: cur.regime,
-        fill: REGIME_PHASE_META[cur.regime].bandFill,
+        fill: phaseMeta.bandFill,
       });
     }
   }
 
-  // 链上大额充所/提币事件锚点（剔除 CEX 内部归集）
+  // 链上大额充所/提币事件锚点（剔除 CEX 内部归集；提币时以接收方标签判定做市商/金库归属）
   const transferMarkers: TransferOverlayMarker[] = [];
-  for (const tx of detail.onchain.transfers) {
+  const transfers = detail.onchain.transfers;
+  for (let i = 0; i < transfers.length && transferMarkers.length < 40; i++) {
+    const tx = transfers[i]!;
     if (tx.flowType !== 'cex_inflow' && tx.flowType !== 'cex_outflow') continue;
     if (tx.timestamp < xDomain[0] || tx.timestamp > xDomain[1]) continue;
+    const actorTag = tx.flowType === 'cex_inflow' ? tx.fromTagType : tx.toTagType;
     transferMarkers.push({
       time: tx.timestamp,
       flowType: tx.flowType,
-      isMmOrTreasury: tx.fromTagType === 'market_maker' || tx.fromTagType === 'treasury',
+      isMmOrTreasury: actorTag === 'market_maker' || actorTag === 'treasury',
       usdValue: tx.usdValue,
       amountTokens: tx.amountTokens,
       label: tx.flowType === 'cex_inflow'
@@ -597,7 +766,7 @@ export function buildTokenRegimeOverlayData(
     fundingTicks,
     fundingVenueKeys,
     regimeBands,
-    transferMarkers: transferMarkers.slice(0, 40),
+    transferMarkers,
   };
 }
 
@@ -631,7 +800,7 @@ export function parseTokenRegimeAlerts(raw: unknown): TokenRegimeAlertsView {
 
 export function fmtPrice(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—';
-  if (v >= 1000) return `$${v.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+  if (v >= 1000) return `$${LARGE_PRICE_FMT.format(v)}`;
   if (v >= 1) return `$${v.toFixed(4)}`;
   if (v >= 0.01) return `$${v.toFixed(5)}`;
   return `$${v.toPrecision(4)}`;

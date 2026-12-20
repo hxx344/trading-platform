@@ -12,7 +12,21 @@ import { useLiveResource } from '../use-live-resource.ts';
 const ALERTS_MS = 10_000, READ_TIMEOUT_MS = 10_000, WRITE_TIMEOUT_MS = 25_000;
 // The test message waits for the robot (10 s in the service) on top of the request.
 const TEST_TIMEOUT_MS = 20_000;
-const time = (value: string | null) => value == null ? '尚无记录' : `${new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })} 北京时间`;
+const alertBeijingFormat = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+const time = (value: string | null) => {
+  if (value == null) return '尚无记录';
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? `${alertBeijingFormat.format(new Date(parsed))} 北京时间` : '尚无记录';
+};
 const numberValue = (value: number) => Number.isFinite(value) ? value : '';
 const directionOptions = <><option value="gte">向上 ≥</option><option value="lte">向下 ≤</option><option value="both">双向穿越</option></>;
 const failure = (error: unknown, unknown: string) => error instanceof ApiError
@@ -35,9 +49,18 @@ export function AlertSettings({ market, onExpired }: { market: AlertMarket; onEx
   const [grid, setGrid] = useState<AlertGrid | null>(null);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const editSeqRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   // A read follows the service until the draft is edited; an unsaved draft and the revision it started from stay.
   useEffect(() => {
-    if (view && !dirtyRef.current) { setDraft(view.config); setRevision(view.revision); }
+    if (view && !dirtyRef.current && !busyRef.current) { setDraft(view.config); setRevision(view.revision); }
   }, [view]);
   useEffect(() => {
     const unload = (event: BeforeUnloadEvent) => { if (dirtyRef.current) { event.preventDefault(); event.returnValue = ''; } };
@@ -45,35 +68,56 @@ export function AlertSettings({ market, onExpired }: { market: AlertMarket; onEx
     return () => window.removeEventListener('beforeunload', unload);
   }, []);
   const adapter = { ...spec, newRule: (config: AlertConfig) => newRule(market, config) };
-  const edit = (next: AlertConfig) => { setDirty(true); setMessage(''); setError(''); setDraft(next); };
+  const edit = (next: AlertConfig) => { editSeqRef.current += 1; setDirty(true); setMessage(''); setError(''); setDraft(next); };
   const editRule = (id: string, values: Partial<AlertRule>) => edit({ ...draft, rules: draft.rules.map(rule => rule.id === id ? { ...rule, ...values } : rule) });
-  const apply = (next: AlertView) => { live.commit(next); setDraft(next.config); setRevision(next.revision); setDirty(false); };
+  const apply = (next: AlertView, saveSeq: number) => {
+    live.commit(next);
+    setRevision(next.revision);
+    if (editSeqRef.current === saveSeq) {
+      setDraft(next.config);
+      setDirty(false);
+    }
+  };
 
   async function run(action: () => Promise<void>) {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true); setError(''); setMessage('');
-    try { await action(); } finally { setBusy(false); }
+    try { await action(); } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
   }
   const save = () => run(async () => {
     if (revision === null) return;
+    const saveSeq = editSeqRef.current;
     try {
-      apply(await api<AlertView>(path, { body: { revision, config: draft }, timeoutMs: WRITE_TIMEOUT_MS }).then(parse));
+      const next = await api<AlertView>(path, { body: { revision, config: draft }, timeoutMs: WRITE_TIMEOUT_MS }).then(parse);
+      if (!mountedRef.current) return;
+      apply(next, saveSeq);
       setMessage('配置已保存，下一轮后台检查（10 秒内）生效。');
     } catch (cause) {
+      if (!mountedRef.current) return;
+      if (cause instanceof ApiError && cause.status === 401) { onExpired(); return; }
       setError(failure(cause, '保存结果未知，草稿已保留；请放弃修改并重载核对后再保存。'));
       void live.refresh();
     }
   });
   const discard = () => run(async () => {
+    editSeqRef.current += 1;
     setDirty(false); dirtyRef.current = false;
     if (view) { setDraft(view.config); setRevision(view.revision); }
     await live.refresh();
   });
   const test = () => run(async () => {
     try {
-      live.commit(await api<AlertView>(`${path}/test`, { body: {}, timeoutMs: TEST_TIMEOUT_MS }).then(parse));
+      const next = await api<AlertView>(`${path}/test`, { body: {}, timeoutMs: TEST_TIMEOUT_MS }).then(parse);
+      if (!mountedRef.current) return;
+      live.commit(next);
       setMessage('测试消息已发送，请在飞书群核对。');
     } catch (cause) {
+      if (!mountedRef.current) return;
+      if (cause instanceof ApiError && cause.status === 401) { onExpired(); return; }
       setError(failure(cause, '测试消息结果未知，请在飞书群核对；一分钟后可再试。'));
       void live.refresh();
     }

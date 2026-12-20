@@ -67,7 +67,10 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
 
   const runningLock = useRef(false);
   const exportLock = useRef(false);
+  const loadingRunLock = useRef(false);
+  const catalogSeqRef = useRef(0);
   const exportControllerRef = useRef<AbortController | null>(null);
+  const openRunControllerRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -76,10 +79,13 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
       mountedRef.current = false;
       exportControllerRef.current?.abort();
       exportControllerRef.current = null;
+      openRunControllerRef.current?.abort();
+      openRunControllerRef.current = null;
     };
   }, []);
 
   const loadCatalog = useCallback(async (keepDraft = false) => {
+    const seq = ++catalogSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -87,7 +93,7 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
         api<ReplayDatasetsResponse>('/api/replay/datasets'),
         api<ReplayRunsResponse>('/api/replay/runs?limit=30'),
       ]);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || catalogSeqRef.current !== seq) return;
       setDatasets(dsRes.datasets);
       setRecordingsError(dsRes.recordingsError);
       setRuns(runsRes.runs);
@@ -98,16 +104,19 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
       if (!keepDraft && runsRes.runs.length > 0) {
         const latestId = runsRes.runs[0]!.id;
         const latest = await api<ReplayReport>(`/api/replay/runs/${encodeURIComponent(latestId)}`).catch(() => null);
-        if (mountedRef.current && latest) {
+        if (mountedRef.current && catalogSeqRef.current === seq && latest) {
           setActiveReport(prev => prev ?? latest);
         }
       }
     } catch (failure) {
-      if (!mountedRef.current) return;
-      if (failure instanceof ApiError && failure.status === 401) onExpired();
+      if (!mountedRef.current || catalogSeqRef.current !== seq) return;
+      if (failure instanceof ApiError && failure.status === 401) {
+        onExpired();
+        return;
+      }
       setError(errText(failure));
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (mountedRef.current && catalogSeqRef.current === seq) setLoading(false);
     }
   }, [onExpired]);
 
@@ -152,7 +161,9 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
       return;
     }
     runningLock.current = true;
+    const runSeq = ++catalogSeqRef.current;
     setRunning(true);
+    setLoading(false);
     setError(null);
     setNotice(null);
     try {
@@ -164,13 +175,16 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
       setActiveReport(report);
       setNotice(`离线回放完成（编号 ${report.id}，耗时 ${report.elapsedMs} ms，共处理 ${report.stats.processedEvents} 条事件）。`);
       const runsRes = await api<ReplayRunsResponse>('/api/replay/runs?limit=30').catch(() => null);
-      if (mountedRef.current && runsRes) {
+      if (mountedRef.current && catalogSeqRef.current === runSeq && runsRes) {
         setRuns(runsRes.runs);
         setStoreError(runsRes.storeError);
       }
     } catch (failure) {
       if (!mountedRef.current) return;
-      if (failure instanceof ApiError && failure.status === 401) onExpired();
+      if (failure instanceof ApiError && failure.status === 401) {
+        onExpired();
+        return;
+      }
       setError(errText(failure));
     } finally {
       runningLock.current = false;
@@ -192,7 +206,10 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
       const url = replayExportUrl(activeReport.id, format);
       const res = await fetch(url, { credentials: 'same-origin', signal: controller.signal });
       if (!res.ok) {
-        if (res.status === 401 && mountedRef.current) onExpired();
+        if (res.status === 401) {
+          if (mountedRef.current) onExpired();
+          return;
+        }
         const body = await res.json().catch(() => null) as { message?: unknown } | null;
         controller.signal.throwIfAborted();
         throw new Error(typeof body?.message === 'string' && body.message ? body.message : `导出失败（HTTP ${res.status}）`);
@@ -218,12 +235,16 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
   };
 
   const openSavedRun = async (id: string, target: 'active' | 'baseline') => {
-    if (loadingRunId) return;
+    if (loadingRunLock.current) return;
+    loadingRunLock.current = true;
+    openRunControllerRef.current?.abort();
+    const controller = new AbortController();
+    openRunControllerRef.current = controller;
     setLoadingRunId(id);
     setError(null);
     try {
-      const report = await api<ReplayReport>(`/api/replay/runs/${encodeURIComponent(id)}`);
-      if (!mountedRef.current) return;
+      const report = await api<ReplayReport>(`/api/replay/runs/${encodeURIComponent(id)}`, { signal: controller.signal });
+      if (!mountedRef.current || controller.signal.aborted) return;
       if (target === 'active') {
         setActiveReport(report);
         if (baselineReport?.id === report.id) setBaselineReport(null);
@@ -231,10 +252,15 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
         setBaselineReport(report);
       }
     } catch (failure) {
-      if (!mountedRef.current) return;
-      if (failure instanceof ApiError && failure.status === 401) onExpired();
+      if (!mountedRef.current || controller.signal.aborted) return;
+      if (failure instanceof ApiError && failure.status === 401) {
+        onExpired();
+        return;
+      }
       setError(errText(failure));
     } finally {
+      if (openRunControllerRef.current === controller) openRunControllerRef.current = null;
+      loadingRunLock.current = false;
       if (mountedRef.current) setLoadingRunId(null);
     }
   };

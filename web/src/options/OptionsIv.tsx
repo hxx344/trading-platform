@@ -138,17 +138,30 @@ function AlertsDrawer({ onExpired, onSaved }: { onExpired: () => void; onSaved: 
     }
   }, [data, editor]);
 
+  const mountedRef = useRef(true);
+  const reloadingRef = useRef(false);
+  const testingRef = useRef(false);
+  const editSeqRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const setDraft = (next: IvAlertDraft) => {
+    editSeqRef.current += 1;
     setEditor(prev => prev ? { ...prev, draft: next } : prev);
   };
 
   async function save() {
-    if (!editor || !data || savingRef.current) return;
+    if (!editor || !data || savingRef.current || reloadingRef.current) return;
     const parsed = draftToConfig(editor.draft);
     if ('error' in parsed) {
       setNotice({ tone: 'error', text: parsed.error });
       return;
     }
+    const saveSeq = editSeqRef.current;
     savingRef.current = true;
     setSaving(true);
     setNotice(null);
@@ -158,51 +171,75 @@ function AlertsDrawer({ onExpired, onSaved }: { onExpired: () => void; onSaved: 
         body: { expectedRevision: editor.baseRevision, config: parsed.config },
         timeoutMs: WRITE_TIMEOUT_MS,
       });
+      if (!mountedRef.current) return;
       // L089: commit the confirmed write immediately so any earlier in-flight GET is discarded.
       alerts.commit(updated);
-      setEditor({ baseRevision: updated.revision, baseConfig: updated.config, draft: configToDraft(updated.config) });
+      setEditor(prev => ({
+        baseRevision: updated.revision,
+        baseConfig: updated.config,
+        draft: editSeqRef.current === saveSeq || !prev ? configToDraft(updated.config) : prev.draft,
+      }));
       setNotice({ tone: 'info', text: updated.config.enabled ? '告警设置已保存并启用。' : '告警设置已保存（当前为关闭状态）。' });
       onSaved();
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onExpired();
+      if (!mountedRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       if (error instanceof ApiError && error.status === 409) setStaleConflict(true);
       setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
     } finally {
       savingRef.current = false;
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }
 
   async function reloadLatest() {
-    if (reloading || savingRef.current) return;
+    if (reloadingRef.current || savingRef.current) return;
+    reloadingRef.current = true;
     setReloading(true);
     setNotice(null);
     try {
       const latest = await api<IvAlertsView>(IV_ALERTS_PATH, { timeoutMs: READ_TIMEOUT_MS });
+      if (!mountedRef.current) return;
       alerts.commit(latest);
+      editSeqRef.current += 1;
       setEditor({ baseRevision: latest.revision, baseConfig: latest.config, draft: configToDraft(latest.config) });
       setStaleConflict(false);
       setNotice({ tone: 'info', text: '已载入服务端最新告警设置。' });
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onExpired();
+      if (!mountedRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       setNotice({ tone: 'error', text: `载入最新设置失败：${error instanceof Error ? error.message : String(error)}` });
     } finally {
-      setReloading(false);
+      reloadingRef.current = false;
+      if (mountedRef.current) setReloading(false);
     }
   }
 
   async function sendTest() {
-    if (testing) return;
+    if (testingRef.current) return;
+    testingRef.current = true;
     setTesting(true);
     setNotice(null);
     try {
       const reply = await api<{ ok: true; robot: string; sentAt: number }>(IV_ALERTS_TEST_PATH, { body: {}, timeoutMs: WRITE_TIMEOUT_MS });
+      if (!mountedRef.current) return;
       setNotice({ tone: 'info', text: `已通过「${reply.robot}」发送测试飞书消息（${ivUtcTime(reply.sentAt)} UTC）。` });
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) onExpired();
+      if (!mountedRef.current) return;
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       setNotice({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
     } finally {
-      setTesting(false);
+      testingRef.current = false;
+      if (mountedRef.current) setTesting(false);
     }
   }
 
@@ -303,7 +340,8 @@ export function IvPane({ onExpired, refreshRef }: { onExpired: () => void; refre
     ? data.staleSeconds * 1000
     : IV_STALE_FALLBACK_MS;
   const now = useCoarseNow(15_000, read.receivedAt);
-  const localStale = read.receivedAt !== null && now - read.receivedAt > staleMs;
+  const localStale = (read.receivedAt !== null && now - read.receivedAt > staleMs)
+    || (detail?.receivedAt != null && now - detail.receivedAt >= staleMs);
   const isStale = (detail?.stale ?? true) || localStale || read.status === 'offline' || read.error !== null;
   const syncingCached = read.cached === true && read.status === 'loading' && !read.error;
   const filtered = useMemo(() => detail ? filterCandidates(detail.candidates, filter) : [], [detail, filter]);

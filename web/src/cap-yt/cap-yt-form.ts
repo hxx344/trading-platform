@@ -443,13 +443,23 @@ export function capYtDecayRow(p: CapYtHistoryPoint): CapYtPlotRow {
   };
 }
 
+function sortPointsByAt<T extends { readonly at: number }>(pts: readonly T[]): T[] {
+  const valid: T[] = [];
+  let monotonic = true;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i]!;
+    if (!Number.isFinite(p.at)) continue;
+    if (valid.length > 0 && p.at < valid[valid.length - 1]!.at) monotonic = false;
+    valid.push(p);
+  }
+  return monotonic ? valid : valid.sort((a, b) => a.at - b.at);
+}
+
 export function buildCapYtPlotData(history: CapYtHistoryView, tab: CapYtChartTab): CapYtPlotData {
-  // 官方序列不含价格，decay 页签改用本模块 5 分钟采样（含 YT / $CAP 价格）。
+  // 官方序列不含价格，decay 页签改用本模块 5 分钟采样（含 YT / $CAP 价格）；两条路径统一按时间升序排列。
   const rows: CapYtPlotRow[] = tab === 'decay'
-    ? history.localSamples.filter(p => Number.isFinite(p.at)).sort((a, b) => a.at - b.at).map(capYtDecayRow)
-    : history.campaignPoints
-      .filter(p => Number.isFinite(p.at))
-      .map(p => ({
+    ? sortPointsByAt(history.localSamples).map(capYtDecayRow)
+    : sortPointsByAt(history.campaignPoints).map(p => ({
         time: p.at,
         ytM: p.ytTotal !== null && Number.isFinite(p.ytTotal) ? p.ytTotal / 1_000_000 : null,
         capM: p.cumulativeCapAllocated !== null && Number.isFinite(p.cumulativeCapAllocated) ? p.cumulativeCapAllocated / 1_000_000 : null,
@@ -457,8 +467,18 @@ export function buildCapYtPlotData(history: CapYtHistoryView, tab: CapYtChartTab
       }));
 
   const key = tab === 'yt' ? 'ytM' : tab === 'cap' ? 'capM' : 'decayPct';
-  const values = rows.map(r => r[key]).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-  if (!rows.length || !values.length) {
+  let minVal = Number.POSITIVE_INFINITY;
+  let maxVal = Number.NEGATIVE_INFINITY;
+  let validCount = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const v = rows[i]![key];
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      validCount++;
+      if (v < minVal) minVal = v;
+      if (v > maxVal) maxVal = v;
+    }
+  }
+  if (!rows.length || validCount === 0) {
     return {
       rows: [],
       hoverRows: [],
@@ -473,8 +493,6 @@ export function buildCapYtPlotData(history: CapYtHistoryView, tab: CapYtChartTab
   const lastAt = rows[rows.length - 1]!.time;
   const xMin = firstAt;
   const xMax = lastAt > firstAt ? lastAt : firstAt + 3_600_000;
-  const minVal = Math.min(...values);
-  const maxVal = Math.max(...values);
   const pad = Math.max((maxVal - minVal) * 0.12, maxVal * 0.08, 0.25);
   const axis = niceAxis(Math.max(0, minVal - pad), maxVal + pad, 5);
 
@@ -523,30 +541,51 @@ export function fmtAge(atMs: number | null, nowMs: number): string {
   return `${Math.floor(sec / 3600)}小时前`;
 }
 
+const CAP_MAX_FMTS = new Map<number, Intl.NumberFormat>();
+const CAP_FIXED_FMTS = new Map<number, Intl.NumberFormat>();
+
+function getCapMaxFmt(digits: number): Intl.NumberFormat {
+  let fmt = CAP_MAX_FMTS.get(digits);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('en-US', { minimumFractionDigits: 0, maximumFractionDigits: digits });
+    CAP_MAX_FMTS.set(digits, fmt);
+  }
+  return fmt;
+}
+
+function getCapFixedFmt(digits: number): Intl.NumberFormat {
+  let fmt = CAP_FIXED_FMTS.get(digits);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    CAP_FIXED_FMTS.set(digits, fmt);
+  }
+  return fmt;
+}
+
 export function fmtCompactNum(v: number | null, digits = 2): string {
   if (v === null || !Number.isFinite(v)) return '—';
   const abs = Math.abs(v);
   const sign = v < 0 ? '-' : '';
   if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(digits)}M`;
   if (abs >= 10_000) return `${sign}${(abs / 1_000).toFixed(1)}k`;
-  return `${sign}${abs.toLocaleString('en-US', { maximumFractionDigits: digits })}`;
+  return `${sign}${getCapMaxFmt(digits).format(abs)}`;
 }
 
 export function fmtCapQty(v: number | null, digits = 1): string {
   if (v === null || !Number.isFinite(v)) return '—';
-  return v.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: digits });
+  return getCapMaxFmt(digits).format(v);
 }
 
 export function fmtUsd(v: number | null, digits = 2): string {
   if (v === null || !Number.isFinite(v)) return '—';
   const sign = v < 0 ? '-' : '';
-  return `${sign}$${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+  return `${sign}$${getCapFixedFmt(digits).format(Math.abs(v))}`;
 }
 
 export function fmtSignedUsd(v: number | null, digits = 2): string {
   if (v === null || !Number.isFinite(v)) return '—';
   const sign = v > 0 ? '+' : v < 0 ? '-' : '';
-  return `${sign}$${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+  return `${sign}$${getCapFixedFmt(digits).format(Math.abs(v))}`;
 }
 
 export function fmtCompactUsd(v: number | null): string {

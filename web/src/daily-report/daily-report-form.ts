@@ -267,17 +267,70 @@ export function formatScheduleUtc8(hour: number, minute: number): string {
   return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')} UTC+8`;
 }
 
+const DAILY_USD_FMT = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
 export function formatChinaDateTime(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms)) return '--';
-  const t = new Date(ms + 8 * 3_600_000);
-  const two = (n: number) => String(n).padStart(2, '0');
-  return `${t.getUTCFullYear()}-${two(t.getUTCMonth() + 1)}-${two(t.getUTCDate())} ${two(t.getUTCHours())}:${two(t.getUTCMinutes())}`;
+  const totalMinutes = Math.floor((ms + 8 * 3_600_000) / 60_000);
+  const days = Math.floor(totalMinutes / 1_440);
+  const minOfDay = totalMinutes - days * 1_440;
+  const hour = Math.trunc(minOfDay / 60);
+  const minute = minOfDay - hour * 60;
+  const z = days + 719_468;
+  const era = Math.floor(z / 146_097);
+  const doe = z - era * 146_097;
+  const yoe = Math.trunc((doe - Math.trunc(doe / 1_460) + Math.trunc(doe / 36_524) - Math.trunc(doe / 146_096)) / 365);
+  const y = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.trunc(yoe / 4) - Math.trunc(yoe / 100));
+  const mp = Math.trunc((5 * doy + 2) / 153);
+  const day = doy - Math.trunc((153 * mp + 2) / 5) + 1;
+  const month = mp + (mp < 10 ? 3 : -9);
+  const year = y + (month <= 2 ? 1 : 0);
+  const two = (n: number) => (n < 10 ? `0${n}` : String(n));
+  return `${year}-${two(month)}-${two(day)} ${two(hour)}:${two(minute)}`;
+}
+
+function pad3Daily(n: number): string {
+  return n < 10 ? `00${n}` : n < 100 ? `0${n}` : String(n);
+}
+
+function formatGroupedIntDaily(n: number): string {
+  if (n < 1_000) return String(n);
+  if (n < 1_000_000) {
+    const hi = Math.trunc(n / 1_000);
+    return `${hi},${pad3Daily(n - hi * 1_000)}`;
+  }
+  if (n < 1_000_000_000) {
+    const hi = Math.trunc(n / 1_000_000);
+    const rem = n - hi * 1_000_000;
+    const mid = Math.trunc(rem / 1_000);
+    return `${hi},${pad3Daily(mid)},${pad3Daily(rem - mid * 1_000)}`;
+  }
+  const hi = Math.trunc(n / 1_000_000_000);
+  const rem1 = n - hi * 1_000_000_000;
+  const mid1 = Math.trunc(rem1 / 1_000_000);
+  const rem2 = rem1 - mid1 * 1_000_000;
+  const mid2 = Math.trunc(rem2 / 1_000);
+  return `${hi},${pad3Daily(mid1)},${pad3Daily(mid2)},${pad3Daily(rem2 - mid2 * 1_000)}`;
 }
 
 export function formatUsd(value: number | null | undefined, signed = false): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '待同步';
+  const abs = Math.abs(value);
+  if (abs < 1e12) {
+    const scaled = abs * 100;
+    const floor = Math.floor(scaled);
+    if (Math.abs(scaled - floor - 0.5) > 1e-7) {
+      const rounded = Math.round(scaled);
+      const whole = Math.trunc(rounded / 100);
+      const frac = rounded - whole * 100;
+      const fracStr = frac < 10 ? `0${frac}` : String(frac);
+      const prefix = value < 0 && rounded > 0 ? '-' : signed && value > 0 ? '+' : '';
+      return `${prefix}${formatGroupedIntDaily(whole)}.${fracStr}`;
+    }
+  }
   const sign = signed && value > 0 ? '+' : '';
-  return `${sign}${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `${sign}${DAILY_USD_FMT.format(value)}`;
 }
 
 export function formatPct(value: number | null | undefined): string {

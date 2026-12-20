@@ -16,7 +16,7 @@ import { businessDay, type CashFlowInput, type CashFlowRecord } from '../../../s
 import { newRequestId } from '../shared/request-ids.ts';
 import type { Writer } from './AssetPage.tsx';
 import type { AssetCashFlowsView, AssetDailyChangesView, AssetHistoryView, TrendPoint } from '../../../src/asset/views.ts';
-import { type DailyBar, CASH_FLOW_PAGE, trendTickFormat, auditLine, dailyItems, dayTick, dailyBarWindow, dailyProfitBars, evidenceStatus, monthlyHint, signed, trendPlotPoints, trendStepDays, trendSummary, zhMoney } from './asset-format.ts';
+import { type DailyBar, CASH_FLOW_PAGE, trendTickFormat, auditLine, dailyItems, dayTick, dailyBarWindow, dailyProfitBars, evidenceStatus, monthlyHint, signed, stepAssetTrendTime, trendPlotPoints, trendStepDays, trendSummary, zhMoney } from './asset-format.ts';
 import { StatePanel } from '../StateViews.tsx';
 
 const DAILY_CHANGES_PATH = '/api/asset/daily-changes';
@@ -262,8 +262,24 @@ function TrendPlots({ trend }: { trend: TrendPoint[] }) {
   const plotted = useMemo(() => trendPlotPoints(trend), [trend]);
   const axis = useMemo(() => {
     // Include unsampled points so the inspection markers always fit the vertical scale.
-    const values = trend.flatMap(point => [point.adjusted, point.held]);
-    const min = Math.min(...values), max = Math.max(...values), span = max - min;
+    let min = Number.POSITIVE_INFINITY;
+    let max = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < trend.length; i++) {
+      const point = trend[i]!;
+      if (Number.isFinite(point.adjusted)) {
+        if (point.adjusted < min) min = point.adjusted;
+        if (point.adjusted > max) max = point.adjusted;
+      }
+      if (Number.isFinite(point.held)) {
+        if (point.held < min) min = point.held;
+        if (point.held > max) max = point.held;
+      }
+    }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) {
+      min = 0;
+      max = 1;
+    }
+    const span = max - min;
     return trendAxis(fixedAxis(min - span * .1, max + span * .07, 7));
   }, [trend]);
   const right = Math.max(axis.right, barAxis.right);
@@ -284,13 +300,12 @@ function TrendPlots({ trend }: { trend: TrendPoint[] }) {
       hover.release();
       const time = hover.get();
       if (time === null || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
-      // A click on a hatched day without a snapshot has no native SvgPlot row to step from.
-      const index = nearestTimeIndex(trend, time);
-      if (trend[index].time === time) return;
-      const next = trend[index].time > time ? index : index + 1;
+      // A click on a hatched day without a snapshot (or half-day bar padding) has no native SvgPlot row to step from.
+      const nextTime = stepAssetTrendTime(trend, time, event.key);
+      if (nextTime === null) return;
       event.preventDefault();
       event.stopPropagation();
-      hover.set(trend[event.key === 'ArrowLeft' ? next - 1 : next].time);
+      hover.set(nextTime);
     }}
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) hover.dismiss(); }}>
     <TrendReadout trend={trend} bars={bars} hover={hover} />

@@ -30,6 +30,7 @@ import {
   OVERVIEW_REFRESH_MS,
   OVERVIEW_TIMEOUT_MS,
   parseExternalL205,
+  pickWorstDefiPosition,
   RISK_LEVEL_LABELS,
   sortStrategiesByRisk,
   STRATEGY_STATE_LABELS,
@@ -73,9 +74,14 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
     if (!data || overviewL205Available || l205ProbedRef.current === 'absent') return;
     const ctrl = new AbortController();
     let active = true;
+    const timer = window.setTimeout(() => ctrl.abort(), OVERVIEW_TIMEOUT_MS);
     void fetch(L205_RISK_PATH, { credentials: 'same-origin', signal: ctrl.signal })
       .then(async response => {
         if (!active) return;
+        if (response.status === 401) {
+          onExpired();
+          return;
+        }
         if (response.status === 404 || response.status === 403) {
           l205ProbedRef.current = 'absent';
           setExternalL205(null);
@@ -88,9 +94,10 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
           setExternalL205(parsed);
         }
       })
-      .catch(() => { /* 缺席或网络中断平滑降级，不报错 */ });
-    return () => { active = false; ctrl.abort(); };
-  }, [data?.generatedAt, overviewL205Available]);
+      .catch(() => { /* 缺席或网络中断平滑降级，不报错 */ })
+      .finally(() => { window.clearTimeout(timer); });
+    return () => { active = false; window.clearTimeout(timer); ctrl.abort(); };
+  }, [data?.generatedAt, onExpired, overviewL205Available]);
 
   const l205 = useMemo(
     () => (data ? effectiveL205(data, externalL205) : null),
@@ -101,20 +108,10 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
     [data, l205],
   );
 
-  const worstDefi = useMemo(() => {
-    if (!data || data.risk.defiHealth.length === 0) return null;
-    let worst = data.risk.defiHealth[0]!;
-    let worstHf = worst.healthFactor ?? 99;
-    for (let i = 1; i < data.risk.defiHealth.length; i++) {
-      const item = data.risk.defiHealth[i]!;
-      const hf = item.healthFactor ?? 99;
-      if (hf < worstHf) {
-        worst = item;
-        worstHf = hf;
-      }
-    }
-    return worst;
-  }, [data]);
+  const worstDefi = useMemo(
+    () => (data ? pickWorstDefiPosition(data.risk.defiHealth) : null),
+    [data],
+  );
 
   const worstMargin = useMemo(() => {
     if (!data || data.risk.venueMargins.length === 0) return null;

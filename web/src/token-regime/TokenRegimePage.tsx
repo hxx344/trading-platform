@@ -200,6 +200,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       setSearching(false);
     }
     samplingEpoch.current++;
+    stateWriteSeqRef.current++;
     try {
       const key = tokenId === undefined ? 'global' : `token:${tokenId}`;
       const next = await samplingIds.run(key, String(enabled), requestId =>
@@ -223,14 +224,19 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     }
   };
 
-  // 切换采样前或切换过程中发出的普通写入可能迟到，不能把旧的开关状态重新发布到页面。
+  const stateWriteSeqRef = useRef(0);
+  // 切换采样前或切换过程中发出的普通写入、或并发的多类保存请求乱序返回时，不能把旧状态覆盖到页面（L089）。
   const saveState = useCallback(async (path: string, body: unknown) => {
     const epoch = samplingEpoch.current;
-    const next = await api<TokenRegimeStateView>(path, { body, timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS });
-    if (epoch === samplingEpoch.current && !savingSampling) stateRes.commit(next);
-    else void stateRes.refresh();
+    const seq = ++stateWriteSeqRef.current;
+    const next = parseTokenRegimeState(await api<TokenRegimeStateView>(path, { body, timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS }));
+    if (epoch === samplingEpoch.current && !samplingBusyRef.current && seq === stateWriteSeqRef.current) {
+      stateRes.commit(next);
+    } else {
+      void stateRes.refresh();
+    }
     return next;
-  }, [stateRes, savingSampling]);
+  }, [stateRes]);
 
   const handleSearchCandidates = useCallback(async (qInput?: string) => {
     if (searchDisabled) return;

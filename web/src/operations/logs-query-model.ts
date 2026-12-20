@@ -109,9 +109,22 @@ export function buildLogsUrl(
   return query ? `/api/logs?${query}` : '/api/logs';
 }
 
+function parseUnsignedIntFast(s: string): number {
+  const len = s.length;
+  if (len === 0 || len > 15) return Number.NaN;
+  let n = 0;
+  for (let i = 0; i < len; i++) {
+    const d = s.charCodeAt(i) - 48;
+    if (d < 0 || d > 9) return Number.NaN;
+    n = n * 10 + d;
+  }
+  return n;
+}
+
 function compareLogIdAsc(a: string, b: string): number {
-  const na = /^\d+$/.test(a) ? Number(a) : NaN;
-  const nb = /^\d+$/.test(b) ? Number(b) : NaN;
+  if (a === b) return 0;
+  const na = parseUnsignedIntFast(a);
+  const nb = parseUnsignedIntFast(b);
   if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -140,33 +153,100 @@ export function toControlLogLines(entries: readonly ControlLogEntry[]): LogLine[
   return lines;
 }
 
+let cachedQueryRaw = '';
+let cachedQueryLower = '';
+let cachedQueryAsciiOnly = true;
+let cachedTraceRaw = '';
+let cachedTraceTrimmed = '';
+
+function resolveNormalizedQuery(raw: string): { lower: string; asciiOnly: boolean } {
+  if (raw === cachedQueryRaw) return { lower: cachedQueryLower, asciiOnly: cachedQueryAsciiOnly };
+  const lower = raw.trim().toLowerCase();
+  let asciiOnly = true;
+  for (let i = 0; i < lower.length; i++) {
+    if (lower.charCodeAt(i) > 127) {
+      asciiOnly = false;
+      break;
+    }
+  }
+  cachedQueryRaw = raw;
+  cachedQueryLower = lower;
+  cachedQueryAsciiOnly = asciiOnly;
+  return { lower, asciiOnly };
+}
+
+function resolveTrimmedTrace(raw: string): string {
+  if (raw === cachedTraceRaw) return cachedTraceTrimmed;
+  cachedTraceRaw = raw;
+  cachedTraceTrimmed = raw.trim();
+  return cachedTraceTrimmed;
+}
+
+function containsLowerAscii(text: string, lowerNeedle: string): boolean {
+  const nLen = lowerNeedle.length;
+  const tLen = text.length;
+  if (nLen > tLen) return false;
+  const first = lowerNeedle.charCodeAt(0);
+  outer: for (let i = 0; i <= tLen - nLen; i++) {
+    let ch = text.charCodeAt(i);
+    if (ch >= 65 && ch <= 90) ch += 32;
+    if (ch !== first) continue;
+    for (let j = 1; j < nLen; j++) {
+      let cj = text.charCodeAt(i + j);
+      if (cj >= 65 && cj <= 90) cj += 32;
+      if (cj !== lowerNeedle.charCodeAt(j)) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
 /** Matches a single log line against the active LogsPage filter criteria. */
 export function matchesLogCriteria(row: LogLine, criteria: LogSearchCriteria): boolean {
   if (criteria.filter === 'problems' && row.level !== 'alert' && row.level !== 'problem') return false;
   const src: LogSource = row.source ?? 'executor';
   if (criteria.source !== 'all' && src !== criteria.source) return false;
-  const q = criteria.q.trim().toLowerCase();
-  if (q && !row.text.toLowerCase().includes(q)) return false;
-  const trace = criteria.traceId.trim();
-  if (trace && (row.traceId ?? '') !== trace) return false;
   if (criteria.fromMs !== null && row.at < criteria.fromMs) return false;
   if (criteria.toMs !== null && row.at > criteria.toMs) return false;
+  if (criteria.traceId.length > 0) {
+    const trace = resolveTrimmedTrace(criteria.traceId);
+    if (trace && (row.traceId ?? '') !== trace) return false;
+  }
+  if (criteria.q.length > 0) {
+    const { lower, asciiOnly } = resolveNormalizedQuery(criteria.q);
+    if (lower) {
+      const hit = asciiOnly ? containsLowerAscii(row.text, lower) : row.text.toLowerCase().includes(lower);
+      if (!hit) return false;
+    }
+  }
   return true;
 }
 
 /** Merges executor/aggregator rows with filtered split control-plane rows, deduplicated and sorted newest-first. */
 export function mergeLogRows(baseRows: readonly LogLine[], controlRows: readonly LogLine[]): LogLine[] {
   if (!controlRows.length) {
-    return [...baseRows].sort((a, b) => b.at - a.at || compareLogIdDesc(a.id, b.id));
+    const len = baseRows.length;
+    let alreadySorted = true;
+    for (let i = 1; i < len; i++) {
+      const prev = baseRows[i - 1]!;
+      const cur = baseRows[i]!;
+      if (prev.at < cur.at || (prev.at === cur.at && compareLogIdDesc(prev.id, cur.id) > 0)) {
+        alreadySorted = false;
+        break;
+      }
+    }
+    return alreadySorted ? [...baseRows] : [...baseRows].sort((a, b) => b.at - a.at || compareLogIdDesc(a.id, b.id));
   }
   const seen = new Set<string>();
   const merged: LogLine[] = [];
-  for (const row of baseRows) {
+  for (let i = 0; i < baseRows.length; i++) {
+    const row = baseRows[i]!;
     const key = `${row.source ?? 'executor'}|${row.at}|${row.text}`;
     seen.add(key);
     merged.push(row);
   }
-  for (const row of controlRows) {
+  for (let i = 0; i < controlRows.length; i++) {
+    const row = controlRows[i]!;
     const key = `${row.source ?? 'control'}|${row.at}|${row.text}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -202,8 +282,10 @@ export function mergeLogSources(
   });
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
 function utf8Bytes(text: string): number {
-  return new TextEncoder().encode(text).length;
+  return UTF8_ENCODER.encode(text).length;
 }
 
 function normalizeCellText(value: unknown): string {

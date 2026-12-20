@@ -123,7 +123,13 @@ export const SpreadChart = memo(function SpreadChart({ data, loading, range, onR
   // Opacity reaches its minimum at zero, including windows crossing from discount to premium.
   const zeroOffset = useMemo(() => {
     let low = 0, high = 0;
-    for (const point of points) { low = Math.min(low, point[metric]); high = Math.max(high, point[metric]); }
+    for (const point of points) {
+      const value = point[metric];
+      if (Number.isFinite(value)) {
+        low = Math.min(low, value);
+        high = Math.max(high, value);
+      }
+    }
     return high === low ? 0 : high / (high - low);
   }, [points, metric]);
   const layers = useMemo((): PlotLayer[] => mode === 'price' ? [

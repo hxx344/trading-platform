@@ -144,6 +144,12 @@ export function validateCycleDaysInput(raw: string, label: string): { value: num
   return { value: n };
 }
 
+/** 归一并校验 6 位 TOTP 动态验证码（允许用户输入空格或连字符并在提交前剥离）。 */
+export function normalizeTotpConfirmCode(raw: string): string | null {
+  const normalized = raw.trim().replace(/[\s-]+/g, '');
+  return /^\d{6}$/.test(normalized) ? normalized : null;
+}
+
 // 复用全局 step-up-client.ts 内存令牌（严禁落盘至 localStorage / sessionStorage / cookie）。
 export function getCachedStepUp(nowMs = Date.now()): { token: string; expiresAt: number; method: StepUpMethod } | null {
   return getStepUpToken(nowMs);

@@ -190,20 +190,33 @@ function bookSpreadBps(quote: PerpetualQuote, now: number): number | null {
   return Number.isFinite(bps) && bps >= 0 && bps <= 50_000 ? Math.round(bps * 100) / 100 : null;
 }
 
+interface CachedExtQuoteTerms {
+  spreadBps: number | null;
+  takerFeeBps: number | null;
+}
+
 function buildExternalFunding(
   item: VarScreenerItem,
   extQuote: PerpetualQuote,
   extFunding8h: number,
-  budget: QualityBudget,
-  now: number,
+  extTerms: CachedExtQuoteTerms,
 ): ExternalVenueFunding {
-  const fromVar = item.externalFunding.find(e => e.venue === extQuote.exchange && e.symbol === extQuote.symbol)
-    ?? item.externalFunding.find(e => e.venue === extQuote.exchange);
-  const spreadBps = bookSpreadBps(extQuote, now) ?? fromVar?.spreadBps ?? null;
-  const resolvedFee = resolveTakerFee(extQuote, budget.takerOverrides, now);
-  const takerFeeBps = resolvedFee.percent !== null
-    ? Math.round(resolvedFee.percent * 100 * 100) / 100
-    : fromVar?.takerFeeBps ?? null;
+  let exactMatch: ExternalVenueFunding | undefined;
+  let venueFallback: ExternalVenueFunding | undefined;
+  const extList = item.externalFunding;
+  for (let i = 0; i < extList.length; i++) {
+    const e = extList[i]!;
+    if (e.venue === extQuote.exchange) {
+      if (e.symbol === extQuote.symbol) {
+        exactMatch = e;
+        break;
+      }
+      if (!venueFallback) venueFallback = e;
+    }
+  }
+  const fromVar = exactMatch ?? venueFallback;
+  const spreadBps = extTerms.spreadBps ?? fromVar?.spreadBps ?? null;
+  const takerFeeBps = extTerms.takerFeeBps ?? fromVar?.takerFeeBps ?? null;
   const intervalHours = finite(extQuote.fundingIntervalHours) && extQuote.fundingIntervalHours > 0
     ? extQuote.fundingIntervalHours
     : fromVar?.intervalHours ?? 8;
@@ -320,8 +333,8 @@ export function synthesizeVariationalSpreads(
   const search = filters.search.trim().toUpperCase();
   const requireKnownOpen = varView.marketStatusWs.knownCount > 0;
 
-  // 1) 为 11 所实时在线且有新鲜资金费率的合约建命名空间索引
-  const extByKey = new Map<string, { quote: PerpetualQuote; venue: PerpetualExchange; funding8h: number }[]>();
+  // 1) 为 11 所实时在线且有新鲜资金费率的合约建命名空间索引，并预计算每条外所腿的盘口点差与吃单费
+  const extByKey = new Map<string, { quote: PerpetualQuote; venue: PerpetualExchange; funding8h: number; upperBase: string; terms: CachedExtQuoteTerms }[]>();
   for (const quote of snapshot.quotes) {
     const venue = venues.get(quote.exchange);
     if (!venue || venue.status !== 'live') continue;
@@ -332,8 +345,13 @@ export function synthesizeVariationalSpreads(
     if (funding8h === null) continue;
     const matchKey = externalQuoteMatchKey(quote);
     if (!matchKey) continue;
+    const resolvedFee = resolveTakerFee(quote, budget.takerOverrides, now);
+    const terms: CachedExtQuoteTerms = {
+      spreadBps: bookSpreadBps(quote, now),
+      takerFeeBps: resolvedFee.percent !== null ? Math.round(resolvedFee.percent * 100 * 100) / 100 : null,
+    };
     const list = extByKey.get(matchKey);
-    const entry = { quote, venue, funding8h };
+    const entry = { quote, venue, funding8h, upperBase: quote.base.toUpperCase(), terms };
     if (list) list.push(entry);
     else extByKey.set(matchKey, [entry]);
   }
@@ -367,16 +385,18 @@ export function synthesizeVariationalSpreads(
     const varSpreadForPayback = finite(item.spread1kBps) && item.spread1kBps >= 0
       ? item.spread1kBps
       : finite(item.spreadBaseBps) && item.spreadBaseBps >= 0 ? item.spreadBaseBps : null;
+    const itemSymUpper = item.symbol.toUpperCase();
+    const varMetricKey = `${VARIATIONAL_EXCHANGE_ID}:${item.ticker}`;
 
     for (const peer of peers) {
       const extQuote = peer.quote;
       const base = extQuote.base;
-      if (search && !base.toUpperCase().includes(search)) continue;
+      if (search && !peer.upperBase.includes(search)) continue;
       if (filters.favoritesOnly && !favorites.has(base) && favoritePairs.size === 0) continue;
 
       const { quote: varQuote, fundingIntervalInferred } = buildVarQuote(item, base, restAt);
-      const extFunding = buildExternalFunding(item, extQuote, peer.funding8h, budget, now);
-      const stability = statsByPair.get(`${item.symbol.toUpperCase()}:${extQuote.exchange}`) ?? null;
+      const extFunding = buildExternalFunding(item, extQuote, peer.funding8h, peer.terms);
+      const stability = statsByPair.get(`${itemSymUpper}:${extQuote.exchange}`) ?? null;
       const liveDiffAnn = extFunding.annualized - item.fundingAnnualized;
       const liveDir = Math.abs(liveDiffAnn) < 1e-6
         ? 'flat'
@@ -453,8 +473,8 @@ export function synthesizeVariationalSpreads(
           varSpread1kBps: finite(item.spread1kBps) && item.spread1kBps >= 0 ? item.spread1kBps : null,
         });
         matchedSymbols.add(item.symbol);
-        if (!varMetrics[`${VARIATIONAL_EXCHANGE_ID}:${item.ticker}`]) {
-          varMetrics[`${VARIATIONAL_EXCHANGE_ID}:${item.ticker}`] = buildVarMetricLeg(item, restAt);
+        if (!varMetrics[varMetricKey]) {
+          varMetrics[varMetricKey] = buildVarMetricLeg(item, restAt);
         }
       }
     }

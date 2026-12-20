@@ -34,6 +34,10 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
   });
   const view = resource.data;
   const [draft, setDraft] = useState<CredentialReuseDraft>({});
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [message, setMessage] = useState<Message>(null);
@@ -94,12 +98,13 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
   const save = async () => {
     if (busyRef.current || !canSave) return;
     const needsConfirm = requiresTradeKeyConfirmation(view, draft);
-    const patch = buildCredentialReusePatch(view, draft, needsConfirm);
-    if (!patch) return;
+    const initialPatch = buildCredentialReusePatch(view, draft, needsConfirm);
+    if (!initialPatch) return;
     busyRef.current = true;
     setBusy(true);
     setMessage(null);
     try {
+      let patch = initialPatch;
       if (needsConfirm) {
         const ok = await dialog.confirm(
           '启用后，资产账本将在未配置独立只读连接时，借用所选交易模块的 Gate API 仅发送只读 GET 余额查询（绝不下单、划转或持久化密钥副本）。建议优先为资产账本配置独立只读 Key；是否仍要启用此复用？',
@@ -110,6 +115,11 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
           },
         );
         if (!ok || !dialog.isAlive()) return;
+        const currentView = viewRef.current;
+        if (!currentView || !canSaveCredentialReuse(currentView, draftRef.current)) return;
+        const freshPatch = buildCredentialReusePatch(currentView, draftRef.current, true);
+        if (!freshPatch) return;
+        patch = freshPatch;
       }
       const updated = await api<CredentialReuseView>(CREDENTIAL_REUSE_PATH, { body: patch });
       if (!dialog.isAlive()) return;
@@ -117,6 +127,10 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
       setDraft({});
       setMessage({ tone: 'ok', text: '已保存跨模块 API 复用配置，总览保证金缓存已安排即时刷新。' });
     } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       if (dialog.isAlive()) {
         setMessage({ tone: 'err', text: errorText(error) });
         void resource.refresh();

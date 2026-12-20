@@ -92,27 +92,76 @@ export function pendingScannerSortCount(rows: readonly PerpetualSpread[], sort: 
 
 /** Sort all matched rows before pagination. Missing evidence stays last in both directions. */
 export function sortScannerRows(rows: readonly PerpetualSpread[], sort: ScannerSort, data: SortData): PerpetualSpread[] {
+  const n = rows.length;
+  if (n === 0) return [];
+  if (n === 1) return [rows[0]!];
   const direction = sort.direction === "asc" ? 1 : -1;
+  const cachedKeys = new Array<string | undefined>(n);
+  const keyAt = (idx: number): string => {
+    let k = cachedKeys[idx];
+    if (k === undefined) {
+      k = perpetualSpreadKey(rows[idx]!);
+      cachedKeys[idx] = k;
+    }
+    return k;
+  };
+
   if (sort.column === "fundingStability") {
     const varMeta = data.varMetaByKey;
-    return rows.map(row => {
-      const key = perpetualSpreadKey(row);
-      const meta = varMeta?.get(key);
-      return { row, key, meta, hasScore: hasVarStabilityScore(meta) };
-    }).sort((left, right) => {
-      if (!left.hasScore && right.hasScore) return 1;
-      if (left.hasScore && !right.hasScore) return -1;
-      if (left.hasScore && right.hasScore) {
-        const cmp = compareVarStabilityMeta(left.meta, right.meta);
+    const metas = new Array<VarPairMeta | undefined>(n);
+    const hasScores = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const k = keyAt(i);
+      const m = varMeta?.get(k);
+      metas[i] = m;
+      hasScores[i] = hasVarStabilityScore(m) ? 1 : 0;
+    }
+    const indices = new Array<number>(n);
+    for (let i = 0; i < n; i++) indices[i] = i;
+    indices.sort((ia, ib) => {
+      const ha = hasScores[ia]!;
+      const hb = hasScores[ib]!;
+      if (!ha && hb) return 1;
+      if (ha && !hb) return -1;
+      if (ha && hb) {
+        const cmp = compareVarStabilityMeta(metas[ia], metas[ib]);
         if (cmp !== 0) return cmp * direction;
       }
-      return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
-    }).map(entry => entry.row);
+      const ka = keyAt(ia);
+      const kb = keyAt(ib);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+    const out = new Array<PerpetualSpread>(n);
+    for (let i = 0; i < n; i++) out[i] = rows[indices[i]!]!;
+    return out;
   }
-  return rows.map(row => ({ row, key: perpetualSpreadKey(row), value: sortValue(row, sort, data) })).sort((left, right) => {
-    if (left.value === null && right.value !== null) return 1;
-    if (left.value !== null && right.value === null) return -1;
-    if (left.value !== null && right.value !== null && left.value !== right.value) return (left.value < right.value ? -1 : 1) * direction;
-    return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
-  }).map(entry => entry.row);
+
+  const values = new Float64Array(n);
+  const present = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = sortValue(rows[i]!, sort, data);
+    if (v !== null) {
+      present[i] = 1;
+      values[i] = v;
+    }
+  }
+  const indices = new Array<number>(n);
+  for (let i = 0; i < n; i++) indices[i] = i;
+  indices.sort((ia, ib) => {
+    const pa = present[ia]!;
+    const pb = present[ib]!;
+    if (!pa && pb) return 1;
+    if (pa && !pb) return -1;
+    if (pa && pb) {
+      const va = values[ia]!;
+      const vb = values[ib]!;
+      if (va !== vb) return (va < vb ? -1 : 1) * direction;
+    }
+    const ka = keyAt(ia);
+    const kb = keyAt(ib);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+  const out = new Array<PerpetualSpread>(n);
+  for (let i = 0; i < n; i++) out[i] = rows[indices[i]!]!;
+  return out;
 }

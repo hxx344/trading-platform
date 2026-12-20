@@ -497,7 +497,13 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       }
       setPlanError(null);
       setPlan(created);
-    } catch (error) { if (dialog.isAlive()) setNotice({ tone: 'error', text: `${operation === 'open' ? '开仓' : '平仓'}方案未生成：${errorText(error)}` }); }
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
+      if (dialog.isAlive()) setNotice({ tone: 'error', text: `${operation === 'open' ? '开仓' : '平仓'}方案未生成：${errorText(error)}` });
+    }
     finally {
       preparingRef.current = false;
       if (dialog.isAlive()) setPreparing(null);

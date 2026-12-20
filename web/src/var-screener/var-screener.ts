@@ -511,6 +511,7 @@ export function saveVarScreenerFilters(filters: VarScreenerFilters): void {
 const usdCompact = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
 const usdWhole = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 });
 const priceFmt = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 6 });
+const largePriceFmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
 
 export function formatUsd(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return '—';
@@ -527,8 +528,40 @@ export function formatBps(value: number | null): string {
 
 export function formatPrice(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return '—';
-  if (value >= 1000) return `$${value.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+  if (value >= 1000) return `$${largePriceFmt.format(value)}`;
   return `$${priceFmt.format(value)}`;
+}
+
+/**
+ * Advances the estimated server clock using elapsed local time since HTTP receipt and never freezes behind local wall
+ * clock when upstream Variational REST stalls, preventing frozen `rest.at` from reporting stale quotes as "0s 前".
+ */
+export function estimateVarScreenerServerNow(
+  restAt: number | null | undefined,
+  receivedAt: number | null | undefined,
+  localNow: number,
+): number {
+  const safeLocal = Number.isFinite(localNow) ? localNow : Date.now();
+  if (restAt !== null && restAt !== undefined && Number.isFinite(restAt)) {
+    const elapsed = receivedAt !== null && receivedAt !== undefined && Number.isFinite(receivedAt)
+      ? Math.max(0, safeLocal - receivedAt)
+      : 0;
+    return Math.max(safeLocal, restAt + elapsed);
+  }
+  return safeLocal;
+}
+
+export function isVarScreenerRestStale(
+  data: Pick<VarScreenerView, 'rest'> | null,
+  receivedAt: number | null,
+  localNow: number,
+): boolean {
+  if (!data) return false;
+  if (data.rest.stale) return true;
+  if (!Number.isFinite(localNow)) return true;
+  if (receivedAt !== null && localNow - receivedAt > data.rest.staleAfterMs) return true;
+  if (data.rest.at !== null && localNow - data.rest.at > data.rest.staleAfterMs) return true;
+  return false;
 }
 
 export function formatFunding(annualized: number | null): string {
@@ -702,20 +735,44 @@ export function buildVarFundingPlotSeries(points: readonly FundingHistoryPoint[]
   yTicks: number[];
 } | null {
   if (points.length === 0) return null;
+  let monotonic = true;
+  let allFiniteAt = true;
+  for (let i = 0; i < points.length; i++) {
+    const at = points[i]!.at;
+    if (!Number.isFinite(at)) {
+      allFiniteAt = false;
+      break;
+    }
+    if (i > 0 && at < points[i - 1]!.at) monotonic = false;
+  }
+  const ordered = monotonic && allFiniteAt
+    ? points
+    : points.filter(p => Number.isFinite(p.at)).sort((a, b) => a.at - b.at);
+  if (ordered.length === 0) return null;
   const rows: VarHistoryPlotRow[] = [];
   const hoverRows: VarHistoryPlotRow[] = [];
   let minVal = 0;
   let maxVal = 0;
-  for (let i = 0; i < points.length; i++) {
-    const p = points[i]!;
-    if (i > 0 && p.at - points[i - 1]!.at > HISTORY_GAP_BREAK_MS) {
-      rows.push({ time: points[i - 1]!.at + 1, varPct: null, extPct: null, diffPct: null });
+  for (let i = 0; i < ordered.length; i++) {
+    const p = ordered[i]!;
+    if (i > 0 && p.at - ordered[i - 1]!.at > HISTORY_GAP_BREAK_MS) {
+      rows.push({ time: ordered[i - 1]!.at + 1, varPct: null, extPct: null, diffPct: null });
     }
-    const varPct = p.varAnn * 100;
-    const extPct = p.extAnn * 100;
-    const diffPct = p.diffAnn * sign * 100;
-    minVal = Math.min(minVal, varPct, extPct, diffPct);
-    maxVal = Math.max(maxVal, varPct, extPct, diffPct);
+    const varPct = Number.isFinite(p.varAnn) ? p.varAnn * 100 : null;
+    const extPct = Number.isFinite(p.extAnn) ? p.extAnn * 100 : null;
+    const diffPct = Number.isFinite(p.diffAnn) ? p.diffAnn * sign * 100 : null;
+    if (varPct !== null) {
+      if (varPct < minVal) minVal = varPct;
+      if (varPct > maxVal) maxVal = varPct;
+    }
+    if (extPct !== null) {
+      if (extPct < minVal) minVal = extPct;
+      if (extPct > maxVal) maxVal = extPct;
+    }
+    if (diffPct !== null) {
+      if (diffPct < minVal) minVal = diffPct;
+      if (diffPct > maxVal) maxVal = diffPct;
+    }
     const row: VarHistoryPlotRow = { time: p.at, varPct, extPct, diffPct, point: p };
     rows.push(row);
     hoverRows.push(row);
@@ -724,9 +781,9 @@ export function buildVarFundingPlotSeries(points: readonly FundingHistoryPoint[]
   const pad = span * 0.14;
   const yMin = minVal - pad;
   const yMax = maxVal + pad;
-  const yTicks = Array.from({ length: 5 }, (_, idx) => yMin + ((yMax - yMin) * idx) / 4);
-  const firstAt = points[0]!.at;
-  const lastAt = points[points.length - 1]!.at;
+  const yTicks = [yMin, yMin + (yMax - yMin) * 0.25, yMin + (yMax - yMin) * 0.5, yMin + (yMax - yMin) * 0.75, yMax];
+  const firstAt = ordered[0]!.at;
+  const lastAt = ordered[ordered.length - 1]!.at;
   const xDomain: [number, number] = firstAt === lastAt ? [firstAt - 900_000, lastAt + 900_000] : [firstAt, lastAt];
   return { rows, hoverRows, xDomain, yDomain: [yMin, yMax], yTicks };
 }

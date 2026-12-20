@@ -66,9 +66,44 @@ const TimePlot = memo(function TimePlot({ title, series, bars, start, end, curso
   }, []);
   const geometry = useMemo(() => {
     const left = 60, right = Math.max(80, width - 12), top = 14, bottom = 156;
-    const values = [...series.flatMap(line => line.points.flatMap(point => point.value === null ? [] : [point.value])), ...(bars ?? []).flatMap(day => day.netPercent === null ? [] : [day.netPercent])];
-    if (bars || unit === '%') values.push(0);
-    const low = values.length ? Math.min(...values) : -1, high = values.length ? Math.max(...values) : 1;
+    let low = Number.POSITIVE_INFINITY;
+    let high = Number.NEGATIVE_INFINITY;
+    let hasPoint = false;
+    for (let i = 0; i < series.length; i++) {
+      const pts = series[i]!.points;
+      for (let j = 0; j < pts.length; j++) {
+        const v = pts[j]!.value;
+        if (v !== null && Number.isFinite(v)) {
+          hasPoint = true;
+          if (v < low) low = v;
+          if (v > high) high = v;
+        }
+      }
+    }
+    let hasBar = false;
+    if (bars) {
+      for (let i = 0; i < bars.length; i++) {
+        const v = bars[i]!.netPercent;
+        if (v !== null && Number.isFinite(v)) {
+          hasBar = true;
+          if (v < low) low = v;
+          if (v > high) high = v;
+        }
+      }
+    }
+    const hasValue = hasPoint || hasBar;
+    if (bars || unit === '%') {
+      if (!hasValue) {
+        low = 0;
+        high = 0;
+      } else {
+        if (0 < low) low = 0;
+        if (0 > high) high = 0;
+      }
+    } else if (!hasValue) {
+      low = -1;
+      high = 1;
+    }
     const pad = Math.max((high - low) * .10, Math.abs(high) * .005, .00001), minimum = low - pad, maximum = high + pad;
     const x = (time: number) => left + (time - start) / Math.max(1, end - start) * (right - left);
     const y = (value: number) => bottom - (value - minimum) / (maximum - minimum) * (bottom - top);

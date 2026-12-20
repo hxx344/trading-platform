@@ -91,10 +91,23 @@ const legKey = (quote: Pick<PerpetualQuote, "exchange" | "symbol">): string => `
 
 export const delistingDue = (quote: PerpetualQuote, now: number) => typeof quote.delistingAt === 'number' && quote.delistingAt > 0 && quote.delistingAt <= now;
 
+function isPlainJsonToken(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 32 || c === 34 || c === 92) return false;
+  }
+  return true;
+}
+
 /** One shared historical total serves both directions; the canonical first leg is long. */
 export function scannerHistoryPairKey(row: Pick<PerpetualSpread, "base" | "long" | "short">): string {
   const long = legKey(row.long), short = legKey(row.short);
-  return JSON.stringify([row.base, ...(long < short ? [long, short] : [short, long])]);
+  const first = long < short ? long : short;
+  const second = long < short ? short : long;
+  if (isPlainJsonToken(row.base) && isPlainJsonToken(first) && isPlainJsonToken(second)) {
+    return `["${row.base}","${first}","${second}"]`;
+  }
+  return JSON.stringify([row.base, first, second]);
 }
 
 function fresh(timestamp: number | null | undefined, now: number, staleAfterMs: number): boolean {

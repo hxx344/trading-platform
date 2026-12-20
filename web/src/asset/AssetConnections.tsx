@@ -6,7 +6,7 @@
 import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { newRequestId } from '../shared/request-ids.ts';
-import { money, stamp } from './asset-format.ts';
+import { ASSET_SYNC_STALE_MS, evmWalletSyncState, isTimestampStale, money, stamp } from './asset-format.ts';
 import { CONNECTION_NAMES, CONNECTIONS_PATH, SIDE_EXCHANGES, connectionCredentials, pendingText, type ConnectionExchange, type CardExchange, type DirectCardExchange, type BitgetMode } from './asset-connection-form.ts';
 import { VariationalSessionForm } from '../monitor/MonitorVariationalSession.tsx';
 import { ASSET_VAR_SESSION_ENDPOINTS } from '../monitor/monitor-variational.ts';
@@ -195,7 +195,7 @@ function AsterAccounts({ accounts, now, writer }: { accounts: AsterAccount[]; no
     </section> : null}
     {accounts.length === 0 ? <p className="help section-note">尚未添加账号。首次连接成功后，以账户余额替换原表 Aster 估值。</p> : <div className="aster-account-list">{accounts.map(account => {
       const unknown = account.value === null;
-      const stale = unknown || !!account.error || !account.configured || now - Date.parse(account.updatedAt) > 300_000;
+      const stale = unknown || !!account.error || !account.configured || isTimestampStale(account.updatedAt, now, ASSET_SYNC_STALE_MS);
       return <article className="aster-account" key={account.id}>
         <div className="aster-heading"><h3>{account.name}</h3><span className={'status ' + (stale ? 'amber' : 'live')}>{!account.configured ? '已断开 · ' + (unknown ? '估值缺失' : '保留旧值') : unknown ? '估值缺失' : account.error ? '同步失败 · 保留旧值' : stale ? '数据已过期 · 保留旧值' : '已连接'}</span></div>
         <strong className="aster-account-value">{account.value === null ? '—' : '$ ' + money(account.value)} <small>USD</small></strong>
@@ -303,7 +303,7 @@ function EvmWallets({ view, now, writer }: { view: EvmWalletsView; now: number; 
     </section> : null}
     {wallets.length === 0 ? <p className="help section-note">{key.configured ? '尚未添加地址。' : '先保存 Zerion API Key（在 Zerion 开发者后台免费注册），再添加地址。'}</p> : <div className="aster-account-list">{wallets.map(wallet => {
       const unknown = wallet.value === null;
-      const state = !key.configured ? '已断开 · ' + (unknown ? '估值缺失' : '保留旧值') : unknown ? '待估值' : wallet.error ? '读取失败 · 保留旧值' : wallet.summaryOnly ? '已同步 · 按链汇总' : '已同步';
+      const state = evmWalletSyncState(wallet, key.configured, now);
       const next = wallet.nextAttemptAt ? Date.parse(wallet.nextAttemptAt) : NaN;
       return <article className="aster-account" key={wallet.id}>
         <div className="aster-heading"><h3>{wallet.name}</h3><span className={'status ' + (state.startsWith('已同步') ? 'live' : 'amber')}>{state}</span></div>

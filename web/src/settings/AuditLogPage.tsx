@@ -55,6 +55,16 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
   const reqSeq = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const loadingMoreRef = useRef(false);
+  const verifyingRef = useRef(false);
+  const exportingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadFirstPage = useCallback(async (filters: AuditFilterState) => {
     abortRef.current?.abort();
@@ -74,13 +84,16 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
       setTotalMatched(data.totalMatched);
       setChain(data.chain);
     } catch (failure) {
-      if (id !== reqSeq.current || controller.signal.aborted) return;
-      if (failure instanceof ApiError && failure.status === 401) onExpired();
+      if (id !== reqSeq.current || controller.signal.aborted || !mountedRef.current) return;
+      if (failure instanceof ApiError && failure.status === 401) {
+        onExpired();
+        return;
+      }
       setError(errorText(failure));
     } finally {
       if (id === reqSeq.current) {
         if (abortRef.current === controller) abortRef.current = null;
-        setLoading(false);
+        if (mountedRef.current) setLoading(false);
       }
     }
   }, [onExpired]);
@@ -116,52 +129,69 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
       setTotalMatched(data.totalMatched);
       setChain(data.chain);
     } catch (failure) {
-      if (id !== reqSeq.current || controller.signal.aborted) return;
-      if (failure instanceof ApiError && failure.status === 401) onExpired();
+      if (id !== reqSeq.current || controller.signal.aborted || !mountedRef.current) return;
+      if (failure instanceof ApiError && failure.status === 401) {
+        onExpired();
+        return;
+      }
       setError(errorText(failure));
     } finally {
       if (id === reqSeq.current) {
         if (abortRef.current === controller) abortRef.current = null;
         loadingMoreRef.current = false;
-        setLoadingMore(false);
+        if (mountedRef.current) setLoadingMore(false);
       }
     }
   };
 
   const verifyNow = async () => {
-    if (verifying) return;
+    if (verifyingRef.current) return;
+    verifyingRef.current = true;
     setVerifying(true);
     setError(null);
     setNotice(null);
     try {
       const result = await api<AuditChainVerification>('/api/security/audit/verify', { body: {} });
+      if (!mountedRef.current) return;
       setChain(result);
       setNotice(result.ok
         ? `哈希链完整：共复验 ${result.checkedCount} 条记录，未发现篡改或断号。`
         : `检测到篡改：序号 #${result.brokenAtSeq}（${result.reason ?? '哈希不匹配'}）。`);
     } catch (failure) {
-      if (failure instanceof ApiError && failure.status === 401) onExpired();
+      if (!mountedRef.current) return;
+      if (failure instanceof ApiError && failure.status === 401) {
+        onExpired();
+        return;
+      }
       setError(errorText(failure));
     } finally {
-      setVerifying(false);
+      verifyingRef.current = false;
+      if (mountedRef.current) setVerifying(false);
     }
   };
 
   const exportFile = async (format: 'csv' | 'json') => {
-    if (exporting) return;
+    if (exportingRef.current) return;
+    exportingRef.current = true;
     setExporting(format);
     setError(null);
     setNotice(null);
     try {
       const result = await api<AuditExportResult>(buildAuditExportUrl(applied, format));
+      if (!mountedRef.current) return;
       triggerDownload(result.filename, result.mimeType, result.content);
       setChain(result.chain);
       setNotice(`已导出 ${result.count} 条脱敏审计记录（${result.filename}）。`);
     } catch (failure) {
-      if (failure instanceof ApiError && failure.status === 401) onExpired();
+      if (!mountedRef.current) return;
+      if (failure instanceof ApiError && failure.status === 401) {
+        onExpired();
+        return;
+      }
       setError(errorText(failure));
     } finally {
-      setExporting(null);
+      exportingRef.current = false;
+      if (mountedRef.current) setExporting(null);
     }
   };
 

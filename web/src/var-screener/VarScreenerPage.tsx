@@ -19,6 +19,7 @@ import {
   VAR_SCREENER_REFRESH_MS,
   VAR_SCREENER_WATCH_PATH,
   advancedFilterCount,
+  estimateVarScreenerServerNow,
   externalFundingStatusText,
   filterAndRankVarScreener,
   formatBps,
@@ -29,6 +30,7 @@ import {
   formatUsd,
   fundingGapDirectionText,
   fundingHistoryStatusText,
+  isVarScreenerRestStale,
   loadVarScreenerFilters,
   marketStatusWsText,
   needsFundingStatsImmediately,
@@ -190,6 +192,7 @@ const VarScreenerTableRow = memo(function VarScreenerTableRow({
   expandedFilters,
   expandedStatsUnsupported,
   onToggleExpand,
+  onExpired,
 }: {
   row: VarScreenerRow;
   rank: number;
@@ -200,6 +203,7 @@ const VarScreenerTableRow = memo(function VarScreenerTableRow({
   expandedFilters: VarScreenerFilters | null;
   expandedStatsUnsupported: boolean;
   onToggleExpand: (ticker: string) => void;
+  onExpired: () => void;
 }) {
   const { item, visibleExternalFunding, bestFundingGap, focusStability, focusPayback, focusVenue, directionFlipped } = row;
   const live = item.livePrice.state === 'live' && item.livePrice.markPrice !== null;
@@ -335,6 +339,7 @@ const VarScreenerTableRow = memo(function VarScreenerTableRow({
                 defaultVenue={focusVenue}
                 hasNativeSpread={hasNativeSpread}
                 statsUnsupported={expandedStatsUnsupported}
+                onExpired={onExpired}
               />
             </Suspense>
           </LazyBoundary>
@@ -402,7 +407,16 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
     setExpandedTickers(new Set());
   };
 
-  const serverNow = data?.rest.at ?? receivedAt ?? Date.now();
+  const [coarseNow, setCoarseNow] = useState(() => Date.now());
+  useEffect(() => {
+    setCoarseNow(Date.now());
+    const id = window.setInterval(() => {
+      if (!document.hidden) setCoarseNow(Date.now());
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [receivedAt]);
+
+  const serverNow = estimateVarScreenerServerNow(data?.rest.at, receivedAt, coarseNow);
   const effectiveFilters = useMemo(
     () => ({ ...filters, query: deferredQuery }),
     [filters, deferredQuery],
@@ -460,8 +474,8 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
     ? data.externalFunding.venues.filter(v => v.error !== null)
     : [];
   const syncingCached = cached === true && status !== 'ready';
-  const showCachedSyncBanner = syncingCached && (receivedAt === null || Date.now() - receivedAt > VAR_SCREENER_REFRESH_MS * 2);
-  const localRestStale = data !== null && receivedAt !== null && Date.now() - receivedAt > data.rest.staleAfterMs;
+  const showCachedSyncBanner = syncingCached && (receivedAt === null || coarseNow - receivedAt > VAR_SCREENER_REFRESH_MS * 2);
+  const localRestStale = isVarScreenerRestStale(data, receivedAt, coarseNow);
   const restStale = data?.rest.stale === true || localRestStale || status === 'offline' || error !== null;
   const visibleRows = result ? (showAll ? result.rows : result.rows.slice(0, PAGE_LIMIT)) : [];
 
@@ -763,6 +777,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
                   expandedFilters={isExpanded ? filters : null}
                   expandedStatsUnsupported={isExpanded ? statsUnsupported : false}
                   onToggleExpand={toggleExpand}
+                  onExpired={onExpired}
                 />;
               })}
             </tbody>

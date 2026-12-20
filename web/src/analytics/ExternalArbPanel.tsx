@@ -217,12 +217,20 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err' | 'sync'; text: string } | null>(null);
 
   const actionLockRef = useRef(false);
+  const mountedRef = useRef(true);
   const prevInProgressRef = useRef(false);
   const lastSuccessAtRef = useRef<number | null>(null);
   const seenInitialSyncRef = useRef(false);
   const pendingSyncRefreshRef = useRef<number | null>(null);
   const overviewRefreshRef = useRef(onOverviewRefresh);
   overviewRefreshRef.current = onOverviewRefresh;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const path = analyticsExternalArbPath(range);
   const res = useLiveResource<ExternalArbReport>(path, {
@@ -265,19 +273,45 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
   useEffect(() => {
     if (!inProgress) return;
     let cancelled = false;
+    let inFlight = false;
     let timer = 0;
+    const clearPoll = () => {
+      if (timer !== 0) {
+        window.clearTimeout(timer);
+        timer = 0;
+      }
+    };
     const schedule = () => {
+      clearPoll();
+      if (cancelled || document.hidden) return;
       timer = window.setTimeout(() => {
-        if (cancelled) return;
+        timer = 0;
+        if (cancelled || document.hidden || inFlight) return;
+        inFlight = true;
         void Promise.resolve(refresh()).finally(() => {
-          if (!cancelled) schedule();
+          inFlight = false;
+          if (!cancelled && !document.hidden) schedule();
         });
       }, SYNC_POLL_MS);
     };
+    const onVisibility = () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        clearPoll();
+      } else if (!inFlight) {
+        inFlight = true;
+        void Promise.resolve(refresh()).finally(() => {
+          inFlight = false;
+          if (!cancelled && !document.hidden) schedule();
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     schedule();
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      clearPoll();
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [inProgress, refresh]);
 
@@ -289,16 +323,22 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
     try {
       const payload = buildTriggerSyncPayload(lookbackDays, 'all');
       const reply = await api<{ startedAt: number }>('/api/analytics/external-arb/sync', { body: payload });
+      if (!mountedRef.current) return;
       pendingSyncRefreshRef.current = reply.startedAt;
       setFeedback({ kind: 'sync', text: `已触发外部套利后台同步（回看 ${LOOKBACK_LABELS[lookbackDays]}），完成后将自动刷新汇总。` });
       await refresh();
     } catch (err) {
       pendingSyncRefreshRef.current = null;
+      if (!mountedRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        onExpired();
+        return;
+      }
       const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : '触发同步失败');
       setFeedback({ kind: 'err', text: msg });
     } finally {
       actionLockRef.current = false;
-      setBusyAction(null);
+      if (mountedRef.current) setBusyAction(null);
     }
   };
 
@@ -319,18 +359,24 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
     setFeedback(null);
     try {
       await api('/api/analytics/external-arb/wallets', { body: validation.payload });
+      if (!mountedRef.current) return;
       setAddrInput('');
       setLabelInput('');
       setScopeInput([...DEFAULT_WATCH_WALLET_SCOPES]);
       setFeedback({ kind: 'ok', text: '已添加只读观察地址，下轮自动同步将拉取历史记录。也可点击「立即同步」。' });
       await refresh();
-      overviewRefreshRef.current();
+      if (mountedRef.current) overviewRefreshRef.current();
     } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        onExpired();
+        return;
+      }
       const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : '添加观察地址失败');
       setFeedback({ kind: 'err', text: msg });
     } finally {
       actionLockRef.current = false;
-      setBusyAction(null);
+      if (mountedRef.current) setBusyAction(null);
     }
   };
 
@@ -343,14 +389,20 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
       await api('/api/analytics/external-arb/wallets/update', {
         body: buildToggleWalletPayload(id, nextEnabled),
       });
+      if (!mountedRef.current) return;
       await refresh();
-      overviewRefreshRef.current();
+      if (mountedRef.current) overviewRefreshRef.current();
     } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        onExpired();
+        return;
+      }
       const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : '更新观察地址状态失败');
       setFeedback({ kind: 'err', text: msg });
     } finally {
       actionLockRef.current = false;
-      setBusyAction(null);
+      if (mountedRef.current) setBusyAction(null);
     }
   };
 
@@ -363,15 +415,21 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
       await api('/api/analytics/external-arb/wallets/delete', {
         body: buildDeleteWalletPayload(id),
       });
+      if (!mountedRef.current) return;
       setFeedback({ kind: 'ok', text: '已移除该只读观察地址并级联清理其专属缓存。' });
       await refresh();
-      overviewRefreshRef.current();
+      if (mountedRef.current) overviewRefreshRef.current();
     } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        onExpired();
+        return;
+      }
       const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : '删除观察地址失败');
       setFeedback({ kind: 'err', text: msg });
     } finally {
       actionLockRef.current = false;
-      setBusyAction(null);
+      if (mountedRef.current) setBusyAction(null);
     }
   };
 

@@ -203,8 +203,46 @@ export function ReplayCharts({ tracking, domain, hover, hours }: {
   }, [tracking]);
   return <div className="funding-arb-replay">{['basis', tracking.crossCurrency ? 'rate' : 'profit'].map(chart => {
     const rate = chart === 'rate', profit = chart === 'profit';
-    const values = rows.flatMap(r => rate ? [r.fundingPct] : profit ? [r.netUsd, r.fundingUsd] : [r.openSpreadBps, r.closeSpreadBps]).filter(v => v != null);
-    const low = Math.min(...values,0), high = Math.max(...values,0);
+    let low = 0;
+    let high = 0;
+    let validCount = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]!;
+      if (rate) {
+        const v = r.fundingPct;
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          validCount++;
+          if (v < low) low = v;
+          if (v > high) high = v;
+        }
+      } else if (profit) {
+        const a = r.netUsd;
+        const b = r.fundingUsd;
+        if (typeof a === 'number' && Number.isFinite(a)) {
+          validCount++;
+          if (a < low) low = a;
+          if (a > high) high = a;
+        }
+        if (typeof b === 'number' && Number.isFinite(b)) {
+          validCount++;
+          if (b < low) low = b;
+          if (b > high) high = b;
+        }
+      } else {
+        const a = r.openSpreadBps;
+        const b = r.closeSpreadBps;
+        if (typeof a === 'number' && Number.isFinite(a)) {
+          validCount++;
+          if (a < low) low = a;
+          if (a > high) high = a;
+        }
+        if (typeof b === 'number' && Number.isFinite(b)) {
+          validCount++;
+          if (b < low) low = b;
+          if (b > high) high = b;
+        }
+      }
+    }
     const pad = Math.max((high-low)*0.08, rate ? 0.0001 : 0.01);
     const axis = niceAxis(low-pad, high+pad, 4);
     const label = rate ? '累计已结算资金费率差 (%)' : profit ? '累计资金费与模拟平仓净收益 (U)' : '开平仓盘口基差 (bp)';
@@ -223,7 +261,7 @@ export function ReplayCharts({ tracking, domain, hover, hours }: {
         <span><i className="funding-arb-swatch short" />开仓分位 {fmtPctDirect(tracking.openPercentile, false, 1)}</span>
         <span><i className="funding-arb-swatch long" />平仓分位 {fmtPctDirect(tracking.closePercentile, false, 1)}</span>
       </>}</div>
-      {values.length ? <SvgPlot rows={rows} hover={hover} xDomain={domain} yDomain={axis.domain} yTicks={axis.ticks} yTick={v => rate ? `${v}%` : v.toFixed(2)}
+      {validCount > 0 ? <SvgPlot rows={rows} hover={hover} xDomain={domain} yDomain={axis.domain} yTicks={axis.ticks} yTick={v => rate ? `${v}%` : v.toFixed(2)}
         xTick={fundingArbXTick(hours)} layers={rate ? rateLayers : profit ? profitLayers : basisLayers} height={178} label={label}
         references={[{ y:0, color:'var(--text-tertiary)', dash:'4 4' }]} margin={{top:14,right:rate ? 76 : 56,bottom:30}}
         tooltip={r => <div className="chart-tip"><strong>{fmtDateTime(r.time)}</strong>{display(r as TrackingPoint & {time:number})}</div>} />

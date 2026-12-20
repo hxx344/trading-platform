@@ -26,6 +26,7 @@ import {
   formatAxisPct,
   formatAxisUsd,
   formatBps,
+  formatDrawdownRecoveryTag,
   formatInt,
   formatMs,
   formatPct,
@@ -252,7 +253,7 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
         <article className="an-kpi">
           <div className="an-kpi-head">
             <span className="an-kpi-head-label"><TrendingDown size={14} aria-hidden="true" />最大回撤</span>
-            <span className="an-mono an-kpi-tag">{portfolio.maxDrawdownRecoveredDate ? `已修复 ${portfolio.maxDrawdownRecoveredDate.slice(5)}` : '尚未修复'}</span>
+            <span className="an-mono an-kpi-tag">{formatDrawdownRecoveryTag(portfolio)}</span>
           </div>
           <div className={`an-kpi-value ${portfolio.maxDrawdownPct !== null && portfolio.maxDrawdownPct < 0 ? 'down' : ''}`} data-kpi-max-dd="">
             {formatPct(portfolio.maxDrawdownPct)}

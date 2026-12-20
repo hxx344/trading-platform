@@ -14,7 +14,160 @@ export const IMPORT_COMMAND = 'node src/asset/import.ts --from <工作台数据�
 const moneyFormats = new Map<number, Intl.NumberFormat>();
 const zhMoneyFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const tickFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
+const fallbackStampFormat = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+const fallbackFullStampFormat = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+const fallbackDayTickFormat = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const POW10 = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000] as const;
+const SHANGHAI_MODERN_MIN_MS = Date.UTC(1992, 0, 1);
+const SHANGHAI_MODERN_MAX_MS = Date.UTC(2100, 0, 1);
+const SHANGHAI_OFFSET_MS = 8 * 3_600_000;
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function pad3(n: number): string {
+  return n < 10 ? `00${n}` : n < 100 ? `0${n}` : String(n);
+}
+
+function formatGroupedInt(n: number): string {
+  if (n < 1_000) return String(n);
+  if (n < 1_000_000) {
+    const hi = Math.trunc(n / 1_000);
+    return `${hi},${pad3(n - hi * 1_000)}`;
+  }
+  if (n < 1_000_000_000) {
+    const hi = Math.trunc(n / 1_000_000);
+    const rem = n - hi * 1_000_000;
+    const mid = Math.trunc(rem / 1_000);
+    return `${hi},${pad3(mid)},${pad3(rem - mid * 1_000)}`;
+  }
+  const hi = Math.trunc(n / 1_000_000_000);
+  const rem1 = n - hi * 1_000_000_000;
+  const mid1 = Math.trunc(rem1 / 1_000_000);
+  const rem2 = rem1 - mid1 * 1_000_000;
+  const mid2 = Math.trunc(rem2 / 1_000);
+  return `${hi},${pad3(mid1)},${pad3(mid2)},${pad3(rem2 - mid2 * 1_000)}`;
+}
+
+function formatFastFixedEnUs(n: number, d: number): string | null {
+  if (!Number.isFinite(n) || !Number.isInteger(d) || d < 0 || d > 6) return null;
+  const abs = Math.abs(n);
+  if (abs >= 1e12) return null;
+  const scale = POW10[d]!;
+  const scaled = abs * scale;
+  const floor = Math.floor(scaled);
+  if (Math.abs(scaled - floor - 0.5) <= 1e-7) return null;
+  const rounded = Math.round(scaled);
+  const sign = n < 0 && rounded > 0 ? '-' : '';
+  if (d === 0) return `${sign}${formatGroupedInt(rounded)}`;
+  const whole = Math.trunc(rounded / scale);
+  const frac = rounded - whole * scale;
+  const fracStr = d === 2 ? pad2(frac) : String(frac).padStart(d, '0');
+  return `${sign}${formatGroupedInt(whole)}.${fracStr}`;
+}
+
+function shanghaiCivilParts(ms: number): { year: number; month: number; day: number; hour: number; minute: number } | null {
+  if (!Number.isFinite(ms) || ms < SHANGHAI_MODERN_MIN_MS || ms >= SHANGHAI_MODERN_MAX_MS) return null;
+  const totalMinutes = Math.floor((ms + SHANGHAI_OFFSET_MS) / 60_000);
+  const days = Math.floor(totalMinutes / 1_440);
+  const minOfDay = totalMinutes - days * 1_440;
+  const hour = Math.trunc(minOfDay / 60);
+  const minute = minOfDay - hour * 60;
+  const z = days + 719_468;
+  const era = Math.floor(z / 146_097);
+  const doe = z - era * 146_097;
+  const yoe = Math.trunc((doe - Math.trunc(doe / 1_460) + Math.trunc(doe / 36_524) - Math.trunc(doe / 146_096)) / 365);
+  const y = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.trunc(yoe / 4) - Math.trunc(yoe / 100));
+  const mp = Math.trunc((5 * doy + 2) / 153);
+  const day = doy - Math.trunc((153 * mp + 2) / 5) + 1;
+  const month = mp + (mp < 10 ? 3 : -9);
+  const year = y + (month <= 2 ? 1 : 0);
+  return { year, month, day, hour, minute };
+}
+
+function parseIsoFast(s: string): number {
+  const len = s.length;
+  if (
+    len < 20 || len > 30
+    || s.charCodeAt(4) !== 45 || s.charCodeAt(7) !== 45
+    || s.charCodeAt(10) !== 84 || s.charCodeAt(13) !== 58
+    || s.charCodeAt(16) !== 58 || s.charCodeAt(len - 1) !== 90
+  ) {
+    return Date.parse(s);
+  }
+  const y0 = s.charCodeAt(0) - 48, y1 = s.charCodeAt(1) - 48, y2 = s.charCodeAt(2) - 48, y3 = s.charCodeAt(3) - 48;
+  const m0 = s.charCodeAt(5) - 48, m1 = s.charCodeAt(6) - 48;
+  const d0 = s.charCodeAt(8) - 48, d1 = s.charCodeAt(9) - 48;
+  const h0 = s.charCodeAt(11) - 48, h1 = s.charCodeAt(12) - 48;
+  const n0 = s.charCodeAt(14) - 48, n1 = s.charCodeAt(15) - 48;
+  const s0 = s.charCodeAt(17) - 48, s1 = s.charCodeAt(18) - 48;
+  if (
+    (y0 | y1 | y2 | y3 | m0 | m1 | d0 | d1 | h0 | h1 | n0 | n1 | s0 | s1) < 0
+    || y0 > 9 || y1 > 9 || y2 > 9 || y3 > 9 || m0 > 9 || m1 > 9
+    || d0 > 9 || d1 > 9 || h0 > 9 || h1 > 9 || n0 > 9 || n1 > 9 || s0 > 9 || s1 > 9
+  ) {
+    return Date.parse(s);
+  }
+  const year = y0 * 1000 + y1 * 100 + y2 * 10 + y3;
+  const month = m0 * 10 + m1;
+  const day = d0 * 10 + d1;
+  const hour = h0 * 10 + h1;
+  const minute = n0 * 10 + n1;
+  const second = s0 * 10 + s1;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return Date.parse(s);
+  if (day > 28) {
+    const maxDay = month === 2
+      ? ((year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)) ? 29 : 28)
+      : (month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31);
+    if (day > maxDay) return Date.parse(s);
+  }
+  let msFrac = 0;
+  if (len > 20) {
+    if (s.charCodeAt(19) !== 46) return Date.parse(s);
+    const fracLen = len - 21;
+    if (fracLen < 1 || fracLen > 9) return Date.parse(s);
+    for (let i = 20; i < len - 1; i++) {
+      const fd = s.charCodeAt(i) - 48;
+      if (fd < 0 || fd > 9) return Date.parse(s);
+      if (i < 23) msFrac = msFrac * 10 + fd;
+    }
+    if (fracLen === 1) msFrac *= 100;
+    else if (fracLen === 2) msFrac *= 10;
+  }
+  const yAdj = month <= 2 ? year - 1 : year;
+  const era = Math.floor(yAdj / 400);
+  const yoe = yAdj - era * 400;
+  const doy = Math.trunc((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
+  const doe = yoe * 365 + Math.trunc(yoe / 4) - Math.trunc(yoe / 100) + doy;
+  const days = era * 146_097 + doe - 719_468;
+  return days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + msFrac;
+}
+
 export function money(n: number, d = 2): string {
+  const fast = formatFastFixedEnUs(n, d);
+  if (fast !== null) return fast;
   let format = moneyFormats.get(d);
   if (!format) {
     format = new Intl.NumberFormat('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -23,12 +176,34 @@ export function money(n: number, d = 2): string {
   return format.format(n);
 }
 /** asset-trend.tsx, daily-changes.tsx and withdrawals-panel.tsx format with zh-CN; null is an unknown value. */
-export const zhMoney = (n: number | null): string => n === null ? '—' : zhMoneyFormat.format(n);
+export const zhMoney = (n: number | null): string => {
+  if (n === null) return '—';
+  const fast = formatFastFixedEnUs(n, 2);
+  return fast !== null ? fast : zhMoneyFormat.format(n);
+};
 export const signed = (n: number): string => (n > 0 ? '+' : '') + zhMoney(n);
-export const stamp = (s: string | null | undefined): string => s ? new Date(s).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '尚未同步';
+export function stamp(s: string | null | undefined): string {
+  if (!s) return '尚未同步';
+  const ms = parseIsoFast(s);
+  if (!Number.isFinite(ms)) return '—';
+  const parts = shanghaiCivilParts(ms);
+  return parts ? `${pad2(parts.month)}/${pad2(parts.day)} ${pad2(parts.hour)}:${pad2(parts.minute)}` : fallbackStampFormat.format(new Date(ms));
+}
 /** The import time with its year: an imported ledger may be read long after. */
-export const fullStamp = (s: string | null | undefined): string => s ? new Date(s).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
-export const dayTick = (time: number): string => new Date(time).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit', timeZone: 'Asia/Shanghai' });
+export function fullStamp(s: string | null | undefined): string {
+  if (!s) return '—';
+  const ms = parseIsoFast(s);
+  if (!Number.isFinite(ms)) return '—';
+  const parts = shanghaiCivilParts(ms);
+  return parts
+    ? `${parts.year}/${pad2(parts.month)}/${pad2(parts.day)} ${pad2(parts.hour)}:${pad2(parts.minute)}`
+    : fallbackFullStampFormat.format(new Date(ms));
+}
+export function dayTick(time: number): string {
+  if (!Number.isFinite(time)) return '—';
+  const parts = shanghaiCivilParts(time);
+  return parts ? `${pad2(parts.month)}/${pad2(parts.day)}` : fallbackDayTickFormat.format(new Date(time));
+}
 export const amountTick = (value: number): string => Math.abs(value) >= 1000 ? tickFormat.format(value / 1000) + 'k' : String(value);
 
 /** Use whole USD labels when rounding to 0.1k would merge or move a tick. */
@@ -37,10 +212,32 @@ export function trendTickFormat(ticks: readonly number[]): (value: number) => st
 }
 
 /** EVM wallets are read every 30 minutes, one due wallet at a time, so their row is older than the others' between reads. */
-const EVM_STALE_MS = 45 * 60_000;
+export const EVM_STALE_MS = 45 * 60_000;
+export const ASSET_SYNC_STALE_MS = 300_000;
+
+export function isTimestampStale(iso: string | null | undefined, now: number, maxAgeMs: number): boolean {
+  if (!iso || !Number.isFinite(now)) return true;
+  const parsed = parseIsoFast(iso);
+  return !Number.isFinite(parsed) || now - parsed > maxAgeMs;
+}
+
+export function evmWalletSyncState(
+  wallet: { value: number | null; error?: string | null; lastSync?: string | null; summaryOnly?: boolean },
+  keyConfigured: boolean,
+  now: number,
+  staleAfterMs = EVM_STALE_MS,
+): string {
+  const unknown = wallet.value === null;
+  if (!keyConfigured) return '已断开 · ' + (unknown ? '估值缺失' : '保留旧值');
+  if (unknown) return '待估值';
+  if (wallet.error) return '读取失败 · 保留旧值';
+  if (isTimestampStale(wallet.lastSync, now, staleAfterMs)) return '数据已过期 · 保留旧值';
+  return wallet.summaryOnly ? '已同步 · 按链汇总' : '已同步';
+}
+
 export function badge(a: Asset, now: number): string {
-  if (a.mode !== 'manual' && a.status.includes('同步') && !a.error && now - new Date(a.updatedAt).getTime() > (a.mode === 'evm-wallet' ? EVM_STALE_MS : 300000)) return '数据已过期 · 保留旧值';
-  if (a.mode === 'market' && !a.error && now - new Date(a.updatedAt).getTime() > 900000) return '行情已过期 · 保留旧值';
+  if (a.mode !== 'manual' && a.status.includes('同步') && !a.error && isTimestampStale(a.updatedAt, now, a.mode === 'evm-wallet' ? EVM_STALE_MS : ASSET_SYNC_STALE_MS)) return '数据已过期 · 保留旧值';
+  if (a.mode === 'market' && !a.error && isTimestampStale(a.updatedAt, now, 900_000)) return '行情已过期 · 保留旧值';
   return a.status;
 }
 export const statusTone = (a: Asset, label: string): string => a.mode === 'manual' ? '' : a.error || label.includes('旧值') || label.includes('待') ? 'amber' : 'live';
@@ -55,7 +252,7 @@ export const priceText = (a: Asset, current: boolean): string => current && isEx
 
 export type FxView = { stale: boolean; source: string; state: string; when: string };
 export function fxView(status: FxStatus, now: number): FxView {
-  const stale = !!status.error || !status.fetchedAt || now - Date.parse(status.fetchedAt) > 300000;
+  const stale = !!status.error || isTimestampStale(status.fetchedAt, now, ASSET_SYNC_STALE_MS);
   const source = status.source === 'manual' ? '手动备用' : status.source === 'saved' ? '原表 / 已保存值' : status.source === 'Frankfurter' ? 'Frankfurter / ECB（日度参考）' : 'Coinbase';
   const state = status.error ? '更新失败 · 保留旧值' : stale ? '待更新' : status.source === 'manual' ? '临时手动' : '自动更新';
   return { stale, source, state, when: status.rateDate ? '报价日期 ' + status.rateDate : '获取时间 ' + stamp(status.fetchedAt) };
@@ -191,3 +388,29 @@ export function monthlyHint(month: MonthlyPerformance | null): string {
 export const CASH_FLOW_PAGE = 20;
 export const evidenceStatus = (row: CashFlowEvidence): string => row.status === 'paired' ? '已配对，净贡献 0' : row.status === 'pending' ? '待配对' : `外部资金流 USD ${row.usdValue ?? '未知'}`;
 export const auditLine = (item: CashFlowRecord): string => `v${item.revision} · ${item.recordedAt} · ${item.date} · ${item.account} · ${item.amount} ${item.currency} · ${item.kind} · ${item.transferId ?? '无配对编号'} · USD 汇率 ${item.usdRate ?? '未知'} / ${item.rateAt ?? '无时间'} · ${item.reference} · ${item.reason}${item.void ? ' · 已作废' : ''}`;
+
+/**
+ * Safely resolves the next snapshot timestamp when pressing ArrowLeft/ArrowRight from a hatched gap or half-day bar
+ * padding in AssetTrend. Returns null when currentTime already matches an exact snapshot (handled natively by SvgPlot).
+ */
+export function stepAssetTrendTime(
+  trend: readonly { readonly time: number }[],
+  currentTime: number,
+  key: 'ArrowLeft' | 'ArrowRight',
+): number | null {
+  if (trend.length === 0 || !Number.isFinite(currentTime)) return null;
+  let lo = 0;
+  let hi = trend.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (trend[mid]!.time < currentTime) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo < trend.length && trend[lo]!.time === currentTime) return null;
+  if (key === 'ArrowLeft') {
+    const idx = lo > 0 ? lo - 1 : 0;
+    return trend[idx]!.time;
+  }
+  const idx = lo < trend.length ? lo : trend.length - 1;
+  return trend[idx]!.time;
+}

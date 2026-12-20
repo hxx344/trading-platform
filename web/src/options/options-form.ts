@@ -760,11 +760,72 @@ export const startRefused = (error: unknown): boolean => {
   return typeof status === 'number' && status >= 400 && status < 500 && status !== 401 && status !== 403;
 };
 
-export const money = (value: number | null | undefined): string => value === null || value === undefined || !Number.isFinite(value) ? '—' : `$${value.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
-export const signedMoney = (value: number | null | undefined, currency = 'USD'): string => value === null || value === undefined || !Number.isFinite(value) ? '待核对' : `${value >= 0 ? '+' : '−'}${Math.abs(value).toLocaleString('en-US', { maximumFractionDigits: 4 })} ${currency}`;
-export const quantityText = (value: number | string): string => { const number = Number(value); return Number.isFinite(number) && number >= 0 ? number.toLocaleString('en-US', { maximumFractionDigits: 8 }) : '--'; };
-export const utcTime = (value: number | null | undefined): string => value === null || value === undefined ? '--' : new Date(value).toISOString().slice(5, 19).replace('T', ' ');
-export const utcDate = (value: number | null | undefined): string => value === null || value === undefined ? '--' : new Date(value).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+const OPT_MONEY_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
+const OPT_SIGNED_MONEY_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 });
+const OPT_QTY_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 8 });
+const OPT_UTC_DATE_FMT = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+const validEpochMs = (value: number | null | undefined): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= 8.64e15;
+
+function pad3Opt(n: number): string {
+  return n < 10 ? `00${n}` : n < 100 ? `0${n}` : String(n);
+}
+
+function formatGroupedIntOpt(n: number): string {
+  if (n < 1_000) return String(n);
+  if (n < 1_000_000) {
+    const hi = Math.trunc(n / 1_000);
+    return `${hi},${pad3Opt(n - hi * 1_000)}`;
+  }
+  if (n < 1_000_000_000) {
+    const hi = Math.trunc(n / 1_000_000);
+    const rem = n - hi * 1_000_000;
+    const mid = Math.trunc(rem / 1_000);
+    return `${hi},${pad3Opt(mid)},${pad3Opt(rem - mid * 1_000)}`;
+  }
+  const hi = Math.trunc(n / 1_000_000_000);
+  const rem1 = n - hi * 1_000_000_000;
+  const mid1 = Math.trunc(rem1 / 1_000_000);
+  const rem2 = rem1 - mid1 * 1_000_000;
+  const mid2 = Math.trunc(rem2 / 1_000);
+  return `${hi},${pad3Opt(mid1)},${pad3Opt(mid2)},${pad3Opt(rem2 - mid2 * 1_000)}`;
+}
+
+function formatMaxFractionFast(value: number, maxDigits: 2 | 4, fallbackFmt: Intl.NumberFormat): string {
+  const abs = Math.abs(value);
+  if (abs < 1e12) {
+    const scale = maxDigits === 2 ? 100 : 10_000;
+    const scaled = abs * scale;
+    const floor = Math.floor(scaled);
+    if (Math.abs(scaled - floor - 0.5) > 1e-7) {
+      const rounded = Math.round(scaled);
+      const sign = value < 0 && rounded > 0 ? '-' : '';
+      const whole = Math.trunc(rounded / scale);
+      const frac = rounded - whole * scale;
+      if (frac === 0) return `${sign}${formatGroupedIntOpt(whole)}`;
+      let fracStr = maxDigits === 2
+        ? (frac < 10 ? `0${frac}` : String(frac))
+        : String(frac).padStart(4, '0');
+      while (fracStr.charCodeAt(fracStr.length - 1) === 48) {
+        fracStr = fracStr.slice(0, -1);
+      }
+      return `${sign}${formatGroupedIntOpt(whole)}.${fracStr}`;
+    }
+  }
+  return fallbackFmt.format(value);
+}
+
+export const money = (value: number | null | undefined): string =>
+  value === null || value === undefined || !Number.isFinite(value)
+    ? '—'
+    : `$${formatMaxFractionFast(value, 2, OPT_MONEY_FMT)}`;
+export const signedMoney = (value: number | null | undefined, currency = 'USD'): string =>
+  value === null || value === undefined || !Number.isFinite(value)
+    ? '待核对'
+    : `${value >= 0 ? '+' : '−'}${formatMaxFractionFast(Math.abs(value), 4, OPT_SIGNED_MONEY_FMT)} ${currency}`;
+export const quantityText = (value: number | string): string => { const number = Number(value); return Number.isFinite(number) && number >= 0 ? OPT_QTY_FMT.format(number) : '--'; };
+export const utcTime = (value: number | null | undefined): string => !validEpochMs(value) ? '--' : new Date(value).toISOString().slice(5, 19).replace('T', ' ');
+export const utcDate = (value: number | null | undefined): string => !validEpochMs(value) ? '--' : OPT_UTC_DATE_FMT.format(new Date(value));
 
 const pad2 = (value: number): string => String(value).padStart(2, '0');
 /** "周五 21:00 UTC" for the configured auto-open window. */
@@ -784,7 +845,7 @@ export function autoOpenConfirm(settings: OptionsState['settings'], schedule: Sc
 // ---- 收益 (G2b): wording and selection follow the workbench performance.js (renderPerformance, performanceChart), 0c5a219.
 export const PERFORMANCE_PATH = '/api/options/performance';
 /** "YYYY-MM-DD HH:MM" in UTC, as the workbench's per-group dates. */
-export const utcMinute = (value: number | null | undefined): string => value === null || value === undefined ? '--' : new Date(value).toISOString().slice(0, 16).replace('T', ' ');
+export const utcMinute = (value: number | null | undefined): string => !validEpochMs(value) ? '--' : new Date(value).toISOString().slice(0, 16).replace('T', ' ');
 
 /** The settlement currencies on the page; the curve and the list show one at a time. */
 export function performanceCurrencies(view: Pick<PerformanceView, 'series' | 'groups'>): string[] {

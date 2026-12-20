@@ -38,7 +38,8 @@ export function goldOilPoints(history: GoldOilHistory | null, type: GoldOilType)
   const column = GOLDOIL_INSTRUMENTS[type].column;
   return history.data.map(row => {
     const oil = row[column];
-    return { time: row.time, xau: row.xau, oil, ratio: row.xau !== null && oil !== null ? row.xau / oil : null };
+    const valid = row.xau !== null && oil !== null && Number.isFinite(row.xau) && Number.isFinite(oil) && row.xau > 0 && oil > 0;
+    return { time: row.time, xau: row.xau, oil, ratio: valid ? row.xau! / oil! : null };
   });
 }
 
@@ -58,7 +59,7 @@ export function goldOilStatistics(points: readonly GoldOilPoint[]): GoldOilStati
   type Item = { time: number; ratio: number } | null;
   let count = 0, sum = 0, first: Item = null, last: Item = null, min: Item = null, max: Item = null;
   for (const { time, ratio } of points) {
-    if (ratio === null) continue;
+    if (ratio === null || !Number.isFinite(ratio)) continue;
     const item = { time, ratio };
     count++; sum += ratio; first ??= item; last = item;
     if (!min || ratio < min.ratio) min = item;
@@ -66,7 +67,7 @@ export function goldOilStatistics(points: readonly GoldOilPoint[]): GoldOilStati
   }
   if (!first || !last || !min || !max) return null;
   const change = last.ratio - first.ratio;
-  return { count, average: sum / count, first, last, min, max, change, percentChange: change / first.ratio * 100 };
+  return { count, average: sum / count, first, last, min, max, change, percentChange: first.ratio > 0 ? change / first.ratio * 100 : 0 };
 }
 
 /**

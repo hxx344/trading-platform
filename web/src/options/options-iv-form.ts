@@ -103,7 +103,9 @@ export const deliveredLabel = (status: IvAlertHistoryRow['delivered']): string =
   status === 'queued' ? '已入队飞书' : status === 'log_only' ? '仅记日志（无机器人）' : '发送失败';
 
 export const ivUtcTime = (ms: number | null | undefined): string =>
-  ms ? new Date(ms).toISOString().slice(5, 16).replace('T', ' ') : '--';
+  typeof ms === 'number' && Number.isFinite(ms) && ms > 0 && ms <= 8.64e15
+    ? new Date(ms).toISOString().slice(5, 16).replace('T', ' ')
+    : '--';
 
 export function historyTickFormat(spanMs: number): (time: number) => string {
   if (spanMs <= 10 * 86_400_000) {

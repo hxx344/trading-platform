@@ -116,13 +116,22 @@ export function formatMs(value: number | null | undefined): string {
   return `${value.toFixed(1)} ms`;
 }
 
+const CHART_TIME_SHORT_FMT = new Intl.DateTimeFormat('zh-CN', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+const CHART_TIME_LONG_FMT = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
 export function formatChartTime(ts: number, spanMs: number): string {
-  return new Date(ts).toLocaleString('zh-CN', {
-    ...(spanMs > 86_400_000 ? { month: '2-digit', day: '2-digit' } as const : {}),
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+  if (!Number.isFinite(ts)) return '—';
+  return (spanMs > 86_400_000 ? CHART_TIME_LONG_FMT : CHART_TIME_SHORT_FMT).format(new Date(ts));
 }
 
 export interface SeriesDescriptor {

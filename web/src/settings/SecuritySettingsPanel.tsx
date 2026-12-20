@@ -8,7 +8,7 @@ import type {
   StepUpMethod,
   TotpSetupPayload,
 } from '../../../src/security/types.ts';
-import { api } from '../api.ts';
+import { api, ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
 import { Callout } from '../StateViews.tsx';
@@ -23,6 +23,7 @@ import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import {
   KEY_ROTATION_PATH,
   keyKindLabel,
+  normalizeTotpConfirmCode,
   rotationStatus,
   SECURITY_STATUS_PATH,
   stepUpMethodLabel,
@@ -85,6 +86,10 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
     try {
       await work();
     } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
       if (dialog.isAlive()) setMessage({ tone: 'err', text: errorText(error) });
     } finally {
       busyRef.current = false;
@@ -114,8 +119,8 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
   });
 
   const confirmTotpSetup = () => void runAction(async () => {
-    const code = confirmCode.trim();
-    if (!/^\d{6}$/.test(code.replace(/[\s-]+/g, ''))) {
+    const code = normalizeTotpConfirmCode(confirmCode);
+    if (!code) {
       setMessage({ tone: 'err', text: '请输入 6 位数字动态验证码' });
       return;
     }

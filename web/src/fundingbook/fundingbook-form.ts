@@ -19,13 +19,78 @@ export function parseState(raw: unknown): StateView {
 }
 
 const missing = (value: number | null | undefined): value is null | undefined => value === null || value === undefined || !Number.isFinite(value);
+const fixedFormats = new Map<number, Intl.NumberFormat>();
+const maxFormats = new Map<number, Intl.NumberFormat>();
+const stampDateFormat = new Intl.DateTimeFormat([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const sourceTimeFormat = new Intl.DateTimeFormat([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const POW10 = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000] as const;
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function pad3(n: number): string {
+  return n < 10 ? `00${n}` : n < 100 ? `0${n}` : String(n);
+}
+
+function formatGroupedInt(n: number): string {
+  if (n < 1_000) return String(n);
+  if (n < 1_000_000) {
+    const hi = Math.trunc(n / 1_000);
+    return `${hi},${pad3(n - hi * 1_000)}`;
+  }
+  if (n < 1_000_000_000) {
+    const hi = Math.trunc(n / 1_000_000);
+    const rem = n - hi * 1_000_000;
+    const mid = Math.trunc(rem / 1_000);
+    return `${hi},${pad3(mid)},${pad3(rem - mid * 1_000)}`;
+  }
+  const hi = Math.trunc(n / 1_000_000_000);
+  const rem1 = n - hi * 1_000_000_000;
+  const mid1 = Math.trunc(rem1 / 1_000_000);
+  const rem2 = rem1 - mid1 * 1_000_000;
+  const mid2 = Math.trunc(rem2 / 1_000);
+  return `${hi},${pad3(mid1)},${pad3(mid2)},${pad3(rem2 - mid2 * 1_000)}`;
+}
+
+function formatFixedAbs(abs: number, digits: number): string {
+  if (Number.isInteger(digits) && digits >= 0 && digits <= 6 && abs < 1e12) {
+    const scale = POW10[digits]!;
+    const scaled = abs * scale;
+    const floor = Math.floor(scaled);
+    if (Math.abs(scaled - floor - 0.5) > 1e-7) {
+      const rounded = Math.round(scaled);
+      if (digits === 0) return formatGroupedInt(rounded);
+      const whole = Math.trunc(rounded / scale);
+      const frac = rounded - whole * scale;
+      const fracStr = digits === 2 ? pad2(frac) : String(frac).padStart(digits, '0');
+      return `${formatGroupedInt(whole)}.${fracStr}`;
+    }
+  }
+  let fmt = fixedFormats.get(digits);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    fixedFormats.set(digits, fmt);
+  }
+  return fmt.format(abs);
+}
+
+function formatMaxDigits(n: number, maxDigits: number): string {
+  let fmt = maxFormats.get(maxDigits);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: maxDigits });
+    maxFormats.set(maxDigits, fmt);
+  }
+  return fmt.format(n);
+}
+
 export function usd(value: number | null | undefined, digits = 0): string {
   if (missing(value)) return '—';
-  return `${value < 0 ? '−' : ''}$${Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+  return `${value < 0 ? '−' : ''}$${formatFixedAbs(Math.abs(value), digits)}`;
 }
 export function signedUsd(value: number | null | undefined, digits = 2): string {
   if (missing(value)) return '—';
-  return `${value > 0 ? '+' : value < 0 ? '−' : ''}$${Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+  return `${value > 0 ? '+' : value < 0 ? '−' : ''}$${formatFixedAbs(Math.abs(value), digits)}`;
 }
 /** 小数形式的比例显示成百分数：0.0876 → 8.76%。 */
 export function percent(value: number | null | undefined, digits = 2): string {
@@ -35,14 +100,24 @@ export function percent(value: number | null | undefined, digits = 2): string {
 export const multiple = (value: number | null | undefined, digits = 2): string => missing(value) ? '—' : `${value.toFixed(digits)}σ`;
 export function quantity(value: number | null | undefined): string {
   if (missing(value)) return '—';
-  return `${value < 0 ? '−' : ''}${Number(Math.abs(value).toPrecision(5)).toLocaleString('en-US', { maximumFractionDigits: 8 })}`;
+  return `${value < 0 ? '−' : ''}${formatMaxDigits(Number(Math.abs(value).toPrecision(5)), 8)}`;
 }
 export function price(value: number | null | undefined): string {
   if (missing(value)) return '—';
-  return value.toLocaleString('en-US', { maximumFractionDigits: value >= 1000 ? 1 : value >= 1 ? 3 : 6 });
+  return formatMaxDigits(value, value >= 1000 ? 1 : value >= 1 ? 3 : 6);
 }
 export const tone = (value: number | null | undefined): 'up' | 'down' | '' => missing(value) || value === 0 ? '' : value > 0 ? 'up' : 'down';
-export const stamp = (at: number | null | undefined): string => missing(at) ? '—' : new Date(at).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+export const stamp = (at: number | null | undefined): string => missing(at) ? '—' : stampDateFormat.format(new Date(at));
+
+export function capitalRequiredShareText(required: number | null | undefined, capital: number | null | undefined, digits = 1): string {
+  if (missing(required) || missing(capital) || capital <= 0) return '—';
+  return percent(required / capital, digits);
+}
+
+export function annualizedProfitRate(profit: number | null | undefined, initialCapital: number | null | undefined, days: number): number | null {
+  if (missing(profit) || missing(initialCapital) || initialCapital <= 0 || !Number.isFinite(days) || days < 1) return null;
+  return (profit / initialCapital / days) * 365;
+}
 
 /** 一步规划的说明文字。 */
 export function stepText(step: PlanStep): string {
@@ -105,7 +180,8 @@ export function venueDefaults(venue: string, venues: StateView['venues']): Parti
   return spec ? { venue, mmrPct: tidy(spec.mmrPct), maxLeverage: tidy(spec.maxLeverage), takerBps: tidy(spec.takerBps) } : { venue };
 }
 /** 新加一个账户：名称取「场所-序号」里第一个没用过的，费率与保证金率取这个场所的默认值。 */
-export function newAccount(form: SettingsForm, venues: StateView['venues']): AccountForm {
+export function newAccount(form: SettingsForm, venues: readonly StateView['venues'][number][]): AccountForm {
+  if (venues.length === 0) throw new Error('暂无可用场所配置，无法添加模拟账户');
   const used = new Set(form.accounts.map(account => account.id));
   const spec = venues.find(venue => !form.accounts.some(account => account.venue === venue.id)) ?? venues[0]!;
   let index = 1;
@@ -157,5 +233,5 @@ export const knownQuantity = (value: number | null | undefined): string => value
 /** 来源的数据时刻，带秒；没有时为破折号。 */
 export function sourceTime(iso: string | null | undefined): string {
   const at = iso ? Date.parse(iso) : NaN;
-  return Number.isFinite(at) ? new Date(at).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
+  return Number.isFinite(at) ? sourceTimeFormat.format(new Date(at)) : '—';
 }

@@ -110,7 +110,10 @@ interface HistoryOptions {
 export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Promise<void> {
   const { account, market, snapshot } = target;
   const { store, lookbackStartMs, now, signal, budget } = opts;
-  for (const kind of RH_HISTORY) {
+  const kinds = RH_HISTORY.map(kind => ({
+    kind, at: store.getCursor(rhStreamKey(snapshot, kind))?.lastAttemptAt ?? 0,
+  })).sort((a, b) => a.at - b.at);
+  for (const { kind } of kinds) {
     if (signal?.aborted) return;
     const streamKey = rhStreamKey(snapshot, kind);
     const prev = store.getCursor(streamKey);
@@ -120,7 +123,7 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
       streamKey, venue: 'rh-lighter', strategy: 'ant-arb',
       walletHash: snapshot.walletHash, accountRef: snapshot.accountRef,
       cursorMs: prev?.cursorMs ?? 0, coveredFromMs: prev?.coveredFromMs ?? 0, cursorBlock: 0,
-      lastAttemptAt: end, lastSuccessAt: prev?.lastSuccessAt ?? null,
+      lastAttemptAt: budget.remaining > 0 ? end : prev?.lastAttemptAt ?? 0, lastSuccessAt: prev?.lastSuccessAt ?? null,
       truncated: true, status: 'partial', cooldownUntil: 0, recordCount: 0,
       errorSummary: 'Lighter RH 流水尚未读完，后续同步将继续核对',
     };
@@ -141,7 +144,8 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
     }
     const scan = async (lower: number, upper: number, continuation = false): Promise<number | null> => {
       const cursors = new Set<string>();
-      const seen = new Set<string>();
+      const boundary = new Set<string>(continuation ? resume?.boundaryKeys : []);
+      const seen = new Set(boundary);
       let oldest = Infinity;
       params.delete('cursor');
       if (continuation && resume) {
@@ -167,6 +171,7 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
           }
           const at = timestamp(raw.timestamp);
           if (at > oldest) throw new Error('invalid_order');
+          if (at < oldest) boundary.clear();
           oldest = at;
           if (kind === 'trades') {
             const row = trade(raw, target, streamKey, at);
@@ -174,11 +179,13 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
             // seen 仅判断翻页进度，同号记录交给账本逐条核对，避免静默跳过冲突金额。
             fills.push(row);
             seen.add(row.fillKey);
+            boundary.add(row.fillKey);
           } else {
             const row = funding(raw, target, streamKey, at);
             if (at < lower || at > upper) continue;
             fundings.push(row);
             seen.add(row.fundingKey);
+            boundary.add(row.fundingKey);
           }
         }
         store.upsertVenueFills(fills);
@@ -196,7 +203,9 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
         cursors.add(next);
         params.set('cursor', next);
         // 先保存本页证据，再记下一页。新一轮会把这次同步期间的新增记录单独补齐。
-        store.saveHistoryResume(streamKey, { fromMs: lower, untilMs: upper, frontier: oldest, page: next });
+        store.saveHistoryResume(streamKey, {
+          fromMs: lower, untilMs: upper, frontier: oldest, page: next, boundaryKeys: [...boundary],
+        });
       }
       return null;
     };

@@ -21,7 +21,7 @@ const ALLOWED_PATHS = {
 
 type EndpointDef = (typeof ALLOWED_PATHS)[keyof typeof ALLOWED_PATHS];
 
-const SYMBOL_TARGETS: ReadonlyArray<{ symbol: string; strategy: ExternalArbStrategy }> = [
+export const SYMBOL_TARGETS: ReadonlyArray<{ symbol: string; strategy: ExternalArbStrategy }> = [
   { symbol: 'ANTUSDT', strategy: 'ant-arb' },
   { symbol: 'ANTHROPICUSDT', strategy: 'ant-arb' },
   { symbol: 'STRCUSDT', strategy: 'apyx-onchain-arb' },
@@ -301,26 +301,53 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
   const targets = SYMBOL_TARGETS.filter(t => strategies.has(t.strategy));
   if (targets.length === 0) return;
 
+  const initialDenial = deniedAt?.() ?? 0;
+  const invalidated = () => initialDenial === Number.MAX_SAFE_INTEGER || (deniedAt?.() ?? 0) !== initialDenial;
+  const checkSource = () => {
+    if (invalidated()) throw new PositionsPermissionError('Binance 只读来源已变更，停止本轮同步');
+  };
+  const guardedFetch: typeof fetch = (input, init) => {
+    checkSource();
+    return fetcher(input, init);
+  };
+
   // L209 凭据轮换清理：同步开始前先清掉其他旧修订的历史数据与游标
-  store.purgeBinanceOtherCredentialRevs(credentialRev);
+  if (!invalidated()) store.purgeBinanceOtherCredentialRevs(credentialRev);
 
   // L209 前置门控：先验证 Binance API 仍严格保持只读权限且响应晚于最近一次拒绝时间
   const permStreamKey = 'bn:permissions:asset';
   const prevPerm = store.getCursor(permStreamKey);
   const permAttemptAt = now();
-  if (prevPerm && prevPerm.cooldownUntil > permAttemptAt) {
-    return;
+  // 拒权使旧证据及所有续读位置一起失效，包括旧版写回的非零拒权游标。
+  const rejectSource = (error: unknown): boolean => {
+    const changed = invalidated();
+    if (!changed && !(error instanceof PositionsPermissionError)) return false;
+    store.purgeBinanceByCredentialRev(credentialRev);
+    store.upsertCursor({
+      streamKey: permStreamKey, strategy: 'shared', venue: 'binance', accountRef: 'asset:binance',
+      walletHash: null, cursorMs: 0, coveredFromMs: 0, cursorBlock: 0, lastAttemptAt: permAttemptAt,
+      lastSuccessAt: null, cooldownUntil: 0, status: 'permission_denied', truncated: false, recordCount: 0,
+      errorSummary: changed ? 'Binance 只读来源已变更，停止本轮同步' : errorSummary(error), credentialRev,
+    });
+    if (!changed) opts.onPermissionDenied?.(credentialRev, error);
+    return true;
+  };
+  if (invalidated()) { rejectSource(null); return; }
+  if (prevPerm?.status === 'permission_denied' || (initialDenial > 0 && (prevPerm?.cursorMs ?? 0) <= initialDenial)) {
+    store.purgeBinanceByCredentialRev(credentialRev);
   }
+  if (prevPerm && prevPerm.cooldownUntil > permAttemptAt) return;
 
   try {
-    await verifyBinancePermissions(credential, fetcher, now, deniedAt, signal);
+    await verifyBinancePermissions(credential, guardedFetch, now, deniedAt, signal);
+    checkSource();
     store.upsertCursor({
       streamKey: permStreamKey,
       strategy: 'shared',
       venue: 'binance',
       accountRef: 'asset:binance',
       walletHash: null,
-      cursorMs: now(),
+      cursorMs: permAttemptAt,
       coveredFromMs: 0,
       cursorBlock: 0,
       lastAttemptAt: permAttemptAt,
@@ -334,29 +361,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
     });
   } catch (error) {
     if (signal?.aborted) return;
-    if (error instanceof PositionsPermissionError) {
-      store.purgeBinanceByCredentialRev(credentialRev);
-      opts.onPermissionDenied?.(credentialRev, error);
-      store.upsertCursor({
-        streamKey: permStreamKey,
-        strategy: 'shared',
-        venue: 'binance',
-        accountRef: 'asset:binance',
-        walletHash: null,
-        cursorMs: prevPerm?.cursorMs ?? 0,
-        coveredFromMs: 0,
-        cursorBlock: 0,
-        lastAttemptAt: permAttemptAt,
-        lastSuccessAt: prevPerm?.lastSuccessAt ?? null,
-        cooldownUntil: 0,
-        status: 'permission_denied',
-        truncated: false,
-        recordCount: 0,
-        errorSummary: errorSummary(error),
-        credentialRev,
-      });
-      return;
-    }
+    if (rejectSource(error)) return;
     const throttled = error instanceof BinanceReadThrottle;
     store.upsertCursor({
       streamKey: permStreamKey,
@@ -399,7 +404,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
       // 1. Trades
       const prevTrade = store.getCursor(tradeKey);
       if (!prevTrade || prevTrade.cooldownUntil <= nowMs) {
-        const sameCred = prevTrade?.credentialRev === credentialRev;
+        const sameCred = prevTrade?.credentialRev === credentialRev && prevTrade.status !== 'permission_denied';
         const { from, windows } = timeWindows(store, sameCred ? prevTrade : null, lookbackStartMs, nowMs);
         const budget = { used: 0 };
         let completedUpToMs = sameCred ? (prevTrade?.cursorMs ?? 0) : 0;
@@ -418,12 +423,13 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
                 winStart,
                 winEnd,
                 budget,
-                fetcher,
+                guardedFetch,
                 now,
                 pacingMs,
                 deniedAt,
                 signal,
               );
+              checkSource();
               const parsed: VenueFillRow[] = [];
               for (const raw of rawRows) {
                 const row = parseBinanceTrade(raw, target.strategy, scope, target.symbol, credentialRev);
@@ -465,6 +471,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
           });
         } catch (error) {
           if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return;
+          if (rejectSource(error)) return;
           if (error instanceof InvalidSymbolSkip) {
             symbolInvalidForScope = true;
             store.upsertCursor({
@@ -527,48 +534,6 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
             });
             continue;
           }
-          if (error instanceof PositionsPermissionError) {
-            store.purgeBinanceByCredentialRev(credentialRev);
-            opts.onPermissionDenied?.(credentialRev, error);
-            const errText = errorSummary(error);
-            store.upsertCursor({
-              streamKey: permStreamKey,
-              strategy: 'shared',
-              venue: 'binance',
-              accountRef: 'asset:binance',
-              walletHash: null,
-              cursorMs: prevPerm?.cursorMs ?? 0,
-              coveredFromMs: 0,
-              cursorBlock: 0,
-              lastAttemptAt: nowMs,
-              lastSuccessAt: prevPerm?.lastSuccessAt ?? null,
-              cooldownUntil: 0,
-              status: 'permission_denied',
-              truncated: false,
-              recordCount: 0,
-              errorSummary: errText,
-              credentialRev,
-            });
-            store.upsertCursor({
-              streamKey: tradeKey,
-              strategy: target.strategy,
-              venue: 'binance',
-              accountRef: `asset:binance(${scope})`,
-              walletHash: null,
-              cursorMs: prevTrade?.cursorMs ?? 0,
-              coveredFromMs: prevTrade?.coveredFromMs ?? 0,
-              cursorBlock: 0,
-              lastAttemptAt: nowMs,
-              lastSuccessAt: prevTrade?.lastSuccessAt ?? null,
-              cooldownUntil: 0,
-              status: 'permission_denied',
-              truncated: false,
-              recordCount: savedCount,
-              errorSummary: errText,
-              credentialRev,
-            });
-            return;
-          }
           if (error instanceof BudgetTruncatedError || signal?.aborted) {
             const prevCovered = sameCred && prevTrade?.coveredFromMs ? prevTrade.coveredFromMs : 0;
             const nextCovered = backfillCompleted
@@ -624,7 +589,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
       const prevFund = store.getCursor(fundKey);
       if (!prevFund || prevFund.cooldownUntil <= now()) {
         const fundAttemptAt = now();
-        const sameCred = prevFund?.credentialRev === credentialRev;
+        const sameCred = prevFund?.credentialRev === credentialRev && prevFund.status !== 'permission_denied';
         const { from, windows } = timeWindows(store, sameCred ? prevFund : null, lookbackStartMs, fundAttemptAt);
         const budget = { used: 0 };
         let completedUpToMs = sameCred ? (prevFund?.cursorMs ?? 0) : 0;
@@ -643,12 +608,13 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
                 winStart,
                 winEnd,
                 budget,
-                fetcher,
+                guardedFetch,
                 now,
                 pacingMs,
                 deniedAt,
                 signal,
               );
+              checkSource();
               const parsed: VenueFundingRow[] = [];
               for (const raw of rawRows) {
                 const row = parseBinanceFunding(raw, target.strategy, scope, target.symbol, credentialRev);
@@ -690,6 +656,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
           });
         } catch (error) {
           if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return;
+          if (rejectSource(error)) return;
           if (error instanceof InvalidSymbolSkip) {
             store.upsertCursor({
               streamKey: fundKey,
@@ -732,48 +699,6 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               credentialRev,
             });
             continue;
-          }
-          if (error instanceof PositionsPermissionError) {
-            store.purgeBinanceByCredentialRev(credentialRev);
-            opts.onPermissionDenied?.(credentialRev, error);
-            const errText = errorSummary(error);
-            store.upsertCursor({
-              streamKey: permStreamKey,
-              strategy: 'shared',
-              venue: 'binance',
-              accountRef: 'asset:binance',
-              walletHash: null,
-              cursorMs: prevPerm?.cursorMs ?? 0,
-              coveredFromMs: 0,
-              cursorBlock: 0,
-              lastAttemptAt: fundAttemptAt,
-              lastSuccessAt: prevPerm?.lastSuccessAt ?? null,
-              cooldownUntil: 0,
-              status: 'permission_denied',
-              truncated: false,
-              recordCount: 0,
-              errorSummary: errText,
-              credentialRev,
-            });
-            store.upsertCursor({
-              streamKey: fundKey,
-              strategy: target.strategy,
-              venue: 'binance',
-              accountRef: `asset:binance(${scope})`,
-              walletHash: null,
-              cursorMs: prevFund?.cursorMs ?? 0,
-              coveredFromMs: prevFund?.coveredFromMs ?? 0,
-              cursorBlock: 0,
-              lastAttemptAt: fundAttemptAt,
-              lastSuccessAt: prevFund?.lastSuccessAt ?? null,
-              cooldownUntil: 0,
-              status: 'permission_denied',
-              truncated: false,
-              recordCount: savedCount,
-              errorSummary: errText,
-              credentialRev,
-            });
-            return;
           }
           if (error instanceof BudgetTruncatedError || signal?.aborted) {
             const prevCovered = sameCred && prevFund?.coveredFromMs ? prevFund.coveredFromMs : 0;

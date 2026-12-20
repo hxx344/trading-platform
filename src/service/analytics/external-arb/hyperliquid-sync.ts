@@ -214,6 +214,20 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
   const wHash = addressHash(address);
   const accountRef = maskEvmAddress(address);
 
+  const checkpoint = (kind: 'fills' | 'funding', prev: SyncCursorRecord | null, from: number,
+    through: number, backfill: boolean, count: number) => {
+    const streamKey = `hl:${kind}:${wHash}`;
+    store.upsertCursor({
+      streamKey, strategy: 'shared', venue: 'hyperliquid', accountRef, walletHash: wHash,
+      cursorMs: backfill ? prev?.cursorMs ?? 0 : Math.max(prev?.cursorMs ?? 0, through),
+      coveredFromMs: backfill ? prev?.coveredFromMs : Math.min(prev?.coveredFromMs || from, from),
+      cursorBlock: 0, lastAttemptAt: now(), lastSuccessAt: prev?.lastSuccessAt ?? null,
+      cooldownUntil: 0, status: 'partial', truncated: true, recordCount: count,
+      errorSummary: 'Hyperliquid 历史尚未读完，下轮将从最后一页边界续读',
+    });
+    if (backfill && prev) savePrefix(store, prev, from, through);
+  };
+
   const runStream = async (
     streamKey: string,
     strategy: ExternalArbStrategy | 'shared',
@@ -250,7 +264,8 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
         credentialRev: null,
       });
     } catch (error) {
-      if (signal?.aborted) return;
+      if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return;
+      const saved = store.getCursor(streamKey);
       const rateLimited = error instanceof HyperliquidRateLimitError;
       store.upsertCursor({
         streamKey,
@@ -258,15 +273,15 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
         venue: 'hyperliquid',
         accountRef,
         walletHash: wHash,
-        cursorMs: prev?.cursorMs ?? 0,
-        coveredFromMs: prev?.coveredFromMs ?? 0,
+        cursorMs: saved?.cursorMs ?? 0,
+        coveredFromMs: saved?.coveredFromMs ?? 0,
         cursorBlock: 0,
         lastAttemptAt: attemptAt,
         lastSuccessAt: prev?.lastSuccessAt ?? null,
         cooldownUntil: rateLimited ? now() + RATE_LIMIT_COOLDOWN_MS : 0,
         status: rateLimited ? 'rate_limited' : 'error',
-        truncated: prev?.truncated ?? false,
-        recordCount: prev?.recordCount ?? 0,
+        truncated: saved?.truncated ?? false,
+        recordCount: saved?.recordCount ?? 0,
         errorSummary: errorSummary(error),
         credentialRev: null,
       });
@@ -318,10 +333,11 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
             pagesUsed += 1;
             break;
           }
+          if (pageMaxTs > win.end) throw new Error('Hyperliquid 返回越界历史');
+          checkpoint('fills', prev, from, Math.max(startTime, pageMaxTs), win.isBackfill, seenKeys.size);
           if (pagesUsed === MAX_PAGES - 1 || pageMaxTs <= startTime) {
             truncated = true;
             winTruncated = true;
-            if (win.isBackfill && prev) savePrefix(store, prev, from, Math.max(startTime, pageMaxTs));
             pagesUsed += 1;
             break;
           }
@@ -420,10 +436,11 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
             pagesUsed += 1;
             break;
           }
+          if (pageMaxTs > win.end) throw new Error('Hyperliquid 返回越界历史');
+          checkpoint('funding', prev, from, Math.max(startTime, pageMaxTs), win.isBackfill, seenKeys.size);
           if (pagesUsed === MAX_PAGES - 1 || pageMaxTs <= startTime) {
             truncated = true;
             winTruncated = true;
-            if (win.isBackfill && prev) savePrefix(store, prev, from, Math.max(startTime, pageMaxTs));
             pagesUsed += 1;
             break;
           }

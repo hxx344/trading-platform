@@ -119,6 +119,14 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
   let globalCooldownUntil = 0;
   const shutdownAbort = new AbortController();
   const schedule = new AutoSyncSchedule();
+  const firstAddress = new Map<SyncSource, number>();
+  const rotate = (source: SyncSource, targets: Set<string>) => {
+    const addresses = [...targets];
+    if (addresses.length < 2) return addresses;
+    const index = (firstAddress.get(source) ?? 0) % addresses.length;
+    firstAddress.set(source, index + 1);
+    return [...addresses.slice(index), ...addresses.slice(0, index)];
+  };
   const beginStop = () => shutdownAbort.abort(new Error('analytics_closed'));
 
   const readDedupKeys = (): ExternalArbDedupKeys => {
@@ -279,7 +287,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
 
     // 1. Hyperliquid（ANT 与 STRC 均可能存在）
     collect('hyperliquid', async () => {
-      for (const addr of targets.hyperliquid) {
+      for (const addr of rotate('hyperliquid', targets.hyperliquid)) {
         if (signal.aborted || closed) return;
         await syncHyperliquidAddress({
           store: db,
@@ -327,7 +335,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     // 3. Lighter 两网快照，另按 RH 子账户和合约回补 ANT 流水。
     collect('lighter', async () => {
       const rhBudget = { remaining: 44 };
-      for (const addr of targets.lighter) {
+      for (const addr of rotate('lighter', targets.lighter)) {
         if (signal.aborted || closed) return;
         await syncLighterAddress({
           store: db,
@@ -346,13 +354,15 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     // 4. Ethereum 主网链上流水（仅当包含 apyx-onchain-arb 时）
     if (strategies.has('apyx-onchain-arb')) {
       collect('ethereum', async () => {
-        for (const addr of targets.evm) {
+        const blockCache = new Map<number, number>();
+        for (const addr of rotate('ethereum', targets.evm)) {
           if (signal.aborted || closed) return;
           await syncEthereumAddress({
             store: db,
             address: addr,
             dedupKeys,
             lookbackStartMs,
+            blockCache,
             getEthPriceUsd: opts.getEthPriceUsd ?? undefined,
             etherscanApiKey,
             now,
@@ -401,7 +411,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
 
     async readReport(range: AnalyticsRange) {
       const dedupKeys = readDedupKeys();
-      const { sources: assetSources } = await readAssetSourcesSafe();
+      const { sources: assetSources, ok } = await readAssetSourcesSafe();
       const discoveredSources = buildDiscoveredViews(assetSources, dedupKeys.walletAddresses);
       const targets = collectTargetAddresses(assetSources, dedupKeys.walletAddresses);
       const toHashSet = (addrs: ReadonlySet<string>): Set<string> => {
@@ -414,9 +424,11 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
         hyperliquid: toHashSet(targets.hyperliquid),
         lighter: toHashSet(targets.lighter),
       };
-      const activeBinanceRev = opts.readAssetSources
-        ? (assetSources.binance ? assetSources.binance.revision : null)
-        : undefined;
+      const bn = assetSources.binance;
+      const permission = bn ? store?.getCursor('bn:permissions:asset') : null;
+      const denied = bn?.deniedAt?.() ?? 0;
+      const binanceDenied = denied > 0 && (permission?.credentialRev !== bn?.revision
+        || (permission?.cursorMs ?? 0) <= denied);
       const result = buildExternalArbReport({
         store: closed ? null : store,
         storeError,
@@ -428,7 +440,9 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
         discoveredSources,
         dedupKeys,
         activeScopeHashes,
-        activeBinanceRev,
+        activeBinanceRev: bn?.revision ?? null,
+        binanceDenied,
+        discoveryFailed: !ok,
       });
       result.report.syncState.auto = schedule.view();
       return result;

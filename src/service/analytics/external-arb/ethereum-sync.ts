@@ -22,7 +22,8 @@ const ETHERSCAN_V2_ETH_API = 'https://api.etherscan.io/v2/api';
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_BYTES = 8 * 1024 * 1024;
 const PAGE_SIZE = 1_000;
-const MAX_PAGES = 20;
+// 三类流水必须读到同一安全区块才能提交进度，分小批以便在整轮预算内落盘。
+const MAX_PAGES = 2;
 const REORG_OVERLAP_BLOCKS = 20;
 const SPACING_MS = 400;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
@@ -716,6 +717,7 @@ export interface EthereumSyncOptions {
   getEthPriceUsd?: () => number | null;
   etherscanApiKey?: string;
   lookbackStartMs?: number;
+  blockCache?: Map<number, number>;
   now: () => number;
   fetcher: typeof fetch;
   spacingMs?: number;
@@ -733,6 +735,13 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
   if (prev && prev.cooldownUntil > attemptAt) {
     return;
   }
+  const resolveBlock = async (at: number) => {
+    const cached = opts.blockCache?.get(at);
+    if (cached) return cached;
+    const block = await blockAt(at, opts);
+    opts.blockCache?.set(at, block);
+    return block;
+  };
 
   const readWindow = async (startBlock: number, endBlock?: number) => {
     const read = (action: 'tokentx' | 'txlist' | 'tokennfttx') =>
@@ -761,9 +770,12 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     }
 
     signal?.throwIfAborted();
+    // 三类接口的分页边界可能不同，只合并全部已读到的区块。
+    const incomplete = [tokenRes, txRes, nftRes].filter(result => result.truncated);
+    const safeEnd = incomplete.length ? Math.min(...incomplete.map(result => result.safeMaxBlock)) : Infinity;
     const tokenTransfers: RawTokenTransfer[] = [];
     for (const r of tokenRes.rows) {
-      if (!isObj(r)) continue;
+      if (!isObj(r) || Number(r.blockNumber) > safeEnd) continue;
       const hash = strOrNull(r.hash)?.toLowerCase();
       const contractAddress = strOrNull(r.contractAddress)?.toLowerCase();
       if (!hash || !contractAddress) continue;
@@ -784,7 +796,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
 
     const normalTxs: RawNormalTx[] = [];
     for (const r of txRes.rows) {
-      if (!isObj(r)) continue;
+      if (!isObj(r) || Number(r.blockNumber) > safeEnd) continue;
       const hash = strOrNull(r.hash)?.toLowerCase();
       if (!hash) continue;
       const blockNumber = Number(r.blockNumber ?? 0);
@@ -807,7 +819,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
 
     const nftTransfers: RawNftTransfer[] = [];
     for (const r of nftRes.rows) {
-      if (!isObj(r)) continue;
+      if (!isObj(r) || Number(r.blockNumber) > safeEnd) continue;
       const hash = strOrNull(r.hash)?.toLowerCase();
       const contractAddress = strOrNull(r.contractAddress)?.toLowerCase();
       const tokenID = strOrNull(r.tokenID) ?? (typeof r.tokenID === 'number' ? String(r.tokenID) : null);
@@ -845,19 +857,9 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
       store.upsertOnchainTxs(built);
     }
 
-    const truncated = tokenRes.truncated || txRes.truncated || nftRes.truncated || nftFailed;
-    let nextCursorBlock = 0;
-    if (!nftFailed) {
-      const truncatedSafeBlocks: number[] = [];
-      if (tokenRes.truncated) truncatedSafeBlocks.push(tokenRes.safeMaxBlock);
-      if (txRes.truncated) truncatedSafeBlocks.push(txRes.safeMaxBlock);
-      if (nftRes.truncated) truncatedSafeBlocks.push(nftRes.safeMaxBlock);
-      if (truncatedSafeBlocks.length > 0) {
-        nextCursorBlock = Math.min(...truncatedSafeBlocks);
-      } else {
-        nextCursorBlock = Math.max(tokenRes.maxBlock, txRes.maxBlock, nftRes.maxBlock);
-      }
-    }
+    const truncated = incomplete.length > 0 || nftFailed;
+    const nextCursorBlock = nftFailed ? 0 : incomplete.length ? safeEnd
+      : Math.max(tokenRes.maxBlock, txRes.maxBlock, nftRes.maxBlock);
 
     return { nextCursorBlock, truncated, nftFailed, nftErrorMsg, count: built.length };
   };
@@ -873,8 +875,8 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     let pending = false;
     if (fromMs > 0 && fromMs < coveredFromMs) {
       const left = resume?.fromMs === fromMs && resume.untilMs === coveredFromMs
-        ? resume.frontier : await blockAt(fromMs, opts);
-      const right = await blockAt(coveredFromMs, opts);
+        ? resume.frontier : await resolveBlock(fromMs);
+      const right = await resolveBlock(coveredFromMs);
       if (right < left) throw new Error('Ethereum 回补区块范围异常');
       const prefix = await readWindow(left, right);
       count += prefix.count;
@@ -887,9 +889,14 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
         coveredFromMs = fromMs;
       }
     }
-    const startBlock = prevBlock ? Math.max(0, prevBlock - REORG_OVERLAP_BLOCKS)
-      : requested ? await blockAt(requested, opts) : 0;
-    const head = await readWindow(startBlock);
+    const startBlock = prevBlock ? Math.max(0, prevBlock - (prev?.truncated ? 0 : REORG_OVERLAP_BLOCKS))
+      : requested ? await resolveBlock(requested) : 0;
+    // 固定一轮可验证的结束块。即使钱包没有交易，也能从本轮结束位置继续。
+    const endMs = requested ? Math.floor(attemptAt / 60_000) * 60_000 - 60_000 : attemptAt;
+    const endBlock = requested ? await resolveBlock(endMs) : undefined;
+    if (endBlock !== undefined && endBlock < prevBlock) throw new Error('Ethereum 浏览器区块进度倒退');
+    if (endBlock !== undefined && endBlock < startBlock) throw new Error('Ethereum 浏览器返回无效区块范围');
+    const head = await readWindow(startBlock, endBlock);
     const { nftFailed, nftErrorMsg } = head;
     const truncated = pending || head.truncated;
     store.upsertCursor({
@@ -898,9 +905,9 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
       venue: 'ethereum',
       accountRef,
       walletHash: wHash,
-      cursorMs: now(),
+      cursorMs: truncated ? prev?.cursorMs ?? 0 : endMs,
       coveredFromMs,
-      cursorBlock: Math.max(prevBlock, head.nextCursorBlock),
+      cursorBlock: !head.truncated && endBlock !== undefined ? endBlock : Math.max(prevBlock, head.nextCursorBlock),
       lastAttemptAt: attemptAt,
       lastSuccessAt: now(),
       cooldownUntil: 0,
@@ -916,7 +923,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     });
     if (resume && !pending) store.saveHistoryResume(streamKey, null);
   } catch (error) {
-    if (signal?.aborted) return;
+    if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return;
     const rateLimited = error instanceof ExplorerRateLimitError;
     store.upsertCursor({
       streamKey,

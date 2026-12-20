@@ -12,6 +12,7 @@ import {
 } from '../types.ts';
 import { addressHash, type ExternalArbStore } from './store.ts';
 import { RH_HISTORY, rhStreamKey } from './rh-history.ts';
+import { SYMBOL_TARGETS } from './binance-sync.ts';
 import type {
   DiscoveredSourceView,
   ExternalArbDedupKeys,
@@ -954,6 +955,8 @@ export interface BuildExternalArbReportInput {
     lighter: ReadonlySet<string>;
   };
   activeBinanceRev?: string | null;
+  binanceDenied?: boolean;
+  discoveryFailed?: boolean;
 }
 
 export function buildExternalArbReport(input: BuildExternalArbReportInput): {
@@ -1071,6 +1074,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   const activeBinanceRev = input.activeBinanceRev;
 
   const isBinanceActive = (rev: string | null | undefined): boolean => {
+    if (input.binanceDenied) return false;
     if (activeBinanceRev === undefined) return true;
     return activeBinanceRev !== null && rev === activeBinanceRev;
   };
@@ -1103,12 +1107,12 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
 
   let lastSuccessAt: number | null = null;
   let hasTruncatedStreams = false;
-  let hasPermissionDenied = false;
+  let hasPermissionDenied = Boolean(input.binanceDenied);
   let hasRateLimited = false;
   let antTruncated = false;
   let apyxTruncated = false;
-  let antPermDenied = false;
-  let apyxPermDenied = false;
+  let antPermDenied = hasPermissionDenied;
+  let apyxPermDenied = hasPermissionDenied;
   for (const s of activeStreams) {
     if (s.lastSuccessAt !== null && (lastSuccessAt === null || s.lastSuccessAt > lastSuccessAt)) {
       lastSuccessAt = s.lastSuccessAt;
@@ -1135,7 +1139,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     warnings.push('部分同步流达到分页或预算上限，窗口内历史可能截断（L093）');
   }
   if (hasPermissionDenied) {
-    warnings.push('Binance 只读权限校验未通过（L209），已暂停 CEX 同步并清理失效缓存');
+    warnings.push('Binance 只读权限校验未通过（L209），已排除该账户缓存');
   }
   if (hasRateLimited) {
     warnings.push('部分外部数据源处于限流冷却期，冷却结束后可重新同步');
@@ -1154,6 +1158,25 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   }));
 
   const streams = new Map(activeStreams.map(s => [s.streamKey, s]));
+  const missingHistory = (key: string) => {
+    const stream = streams.get(key);
+    return !stream || stream.status !== 'ok' || stream.lastSuccessAt === null
+      || stream.cursorMs < (windowStartMs ?? 0) || (stream.coveredFromMs ?? 0) > (windowStartMs ?? 0);
+  };
+  const hlGap = [...(activeScopes?.hyperliquid ?? [])].some(hash =>
+    ['fills', 'twap', 'funding'].some(kind => missingHistory(`hl:${kind}:${hash}`)));
+  const ethGap = [...(activeScopes?.evm ?? [])].some(hash => missingHistory(`eth:mainnet:${hash}`));
+  const bnGap = (strategy: 'ant-arb' | 'apyx-onchain-arb') => Boolean(activeBinanceRev) &&
+    ['um', 'pm-um'].some(scope => {
+      if (activeStreams.some(s => s.status === 'idle' && s.streamKey.startsWith(`bn:${scope}:`))) return false;
+      return SYMBOL_TARGETS.some(t => t.strategy === strategy && ['trades', 'funding'].some(kind =>
+        missingHistory(`bn:${scope}:${kind}:${t.symbol}`)));
+    });
+  if (input.discoveryFailed) warnings.push('资产来源读取失败，已排除未核实归属的记录。');
+  const antGap = input.discoveryFailed || hlGap || bnGap('ant-arb');
+  const apyxGap = input.discoveryFailed || hlGap || ethGap || bnGap('apyx-onchain-arb');
+  const gapNote = '部分历史流水未覆盖所选时段，汇总仅含已同步记录。可核对同步状态或扩大回看范围。';
+  if (antGap || apyxGap) warnings.push(gapNote);
   const rhAccountReady = (hash: string | null) => {
     const account = streams.get(`rh-lighter:account:${hash}`);
     return account?.status === 'ok' && account.lastSuccessAt !== null && account.cursorMs >= (windowStartMs ?? 0);
@@ -1186,6 +1209,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   const antAgg = aggregateVenueLegs(antFills, antFundings, new Set(), rhGaps);
   const antEnabled = antFills.length > 0 || antFundings.length > 0;
   const antNotes: string[] = [];
+  if (antGap) antNotes.push(gapNote);
   const noRhSource = antEnabled && activeScopes?.lighter.size === 0;
   if (noRhSource || rhAccountGap || rhGaps.size) {
     const warning = noRhSource
@@ -1210,7 +1234,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
 
   const antQuality: DataQualityLevel = !antEnabled
     ? 'unavailable'
-    : (noRhSource || rhAccountGap || antAgg.incomplete || antTruncated || antPermDenied || antAgg.netPnlUsd === null
+    : (antGap || noRhSource || rhAccountGap || antAgg.incomplete || antTruncated || antPermDenied || antAgg.netPnlUsd === null
       || failedStreams.some(s => s.strategy !== 'apyx-onchain-arb'))
       ? 'partial'
       : 'complete';
@@ -1308,6 +1332,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
 
   const apyxHasPartialFactor =
     strcAgg.incomplete
+    || apyxGap
     || failedStreams.some(s => s.strategy !== 'ant-arb')
     || apyxTruncated
     || apyxPermDenied
@@ -1320,6 +1345,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     || apyxNet === null;
 
   const apyxNotes: string[] = [];
+  if (apyxGap) apyxNotes.push(gapNote);
   if (!apyxEnabled) {
     apyxNotes.push(hasAnyWatchOrDiscovered
       ? '所选时段暂无链上 apxUSD/apyUSD/sUSDat 或 STRC 对冲记录，可核对数据源和回看范围'

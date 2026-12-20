@@ -60,6 +60,7 @@ export interface HistoryResume {
   untilMs: number;
   frontier: number;
   page: string;
+  boundaryKeys?: string[];
 }
 
 export class ExternalArbStore {
@@ -229,7 +230,8 @@ export class ExternalArbStore {
       }
       db.exec(`CREATE TABLE IF NOT EXISTS history_resume (
         stream_key TEXT PRIMARY KEY REFERENCES sync_cursors(stream_key) ON DELETE CASCADE,
-        from_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL, frontier INTEGER NOT NULL, page TEXT NOT NULL
+        from_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL, frontier INTEGER NOT NULL, page TEXT NOT NULL,
+        boundary_keys TEXT NOT NULL
       )`);
       this.db = db;
     } catch (error) {
@@ -397,8 +399,11 @@ export class ExternalArbStore {
   }
 
   historyResume(key: string): HistoryResume | undefined {
-    return this.db.prepare(`SELECT from_ms AS fromMs, until_ms AS untilMs, frontier, page
-      FROM history_resume WHERE stream_key = ?`).get(key) as HistoryResume | undefined;
+    const row = this.db.prepare(`SELECT from_ms AS fromMs, until_ms AS untilMs, frontier, page, boundary_keys
+      FROM history_resume WHERE stream_key = ?`).get(key) as (HistoryResume & { boundary_keys: string }) | undefined;
+    if (!row) return undefined;
+    const { boundary_keys, ...resume } = row;
+    return { ...resume, boundaryKeys: JSON.parse(boundary_keys) };
   }
 
   saveHistoryResume(key: string, resume: HistoryResume | null): void {
@@ -406,8 +411,9 @@ export class ExternalArbStore {
       this.db.prepare('DELETE FROM history_resume WHERE stream_key = ?').run(key);
       return;
     }
-    this.db.prepare(`INSERT OR REPLACE INTO history_resume(stream_key, from_ms, until_ms, frontier, page)
-      VALUES (?, ?, ?, ?, ?)`).run(key, resume.fromMs, resume.untilMs, resume.frontier, resume.page);
+    this.db.prepare(`INSERT OR REPLACE INTO history_resume(stream_key, from_ms, until_ms, frontier, page, boundary_keys)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(key, resume.fromMs, resume.untilMs, resume.frontier, resume.page,
+      JSON.stringify(resume.boundaryKeys ?? []));
   }
 
   private mapCursor(row: Record<string, unknown>): SyncCursorRecord {

@@ -5,7 +5,7 @@ import { anySignal } from '../../../any-signal.mjs';
 import { RH_LIGHTER_COOLDOWN_MS, rhLighterCooldown } from '../../../asset/sources/rh-lighter.ts';
 import { readJsonResponse } from '../../../vendor/response.mjs';
 import { isObj, parseDecimalNum, strOrNull, type JsonObj } from '../types.ts';
-import { LighterRateLimit, syncRhMarket, type RhMarket } from './rh-history.ts';
+import { LighterRateLimit, RH_HISTORY, rhStreamKey, syncRhMarket, type RhMarket } from './rh-history.ts';
 import { addressHash, type ExternalArbStore } from './store.ts';
 import {
   maskEvmAddress,
@@ -200,7 +200,12 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
       continue;
     }
     if (lookbackStartMs === undefined) continue;
-    for (const market of markets) {
+    // 未分到分页预算的子账户保留原尝试时间，下一轮优先。
+    const ordered = markets.map(market => ({
+      market, at: Math.min(...RH_HISTORY.map(kind =>
+        store.getCursor(rhStreamKey(market.snapshot, kind))?.lastAttemptAt ?? 0)),
+    })).sort((a, b) => a.at - b.at);
+    for (const { market } of ordered) {
       if (signal?.aborted) return;
       await syncRhMarket(market, {
         store, lookbackStartMs, budget, now, signal, spacingMs: opts.spacingMs,

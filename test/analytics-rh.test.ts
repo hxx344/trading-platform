@@ -236,6 +236,42 @@ test('RH 44 页耗尽后从落盘分页令牌续读，再补同步期间的新�
   } finally { db.close(); }
 });
 
+test('RH 跨轮同毫秒边界的重复末页仍为缺口，不同成交号可证明前进', async t => {
+  for (const duplicate of [true, false]) {
+    let resumed = false;
+    const { coord, sync } = fixture(t, (path, q) => {
+      if (path === 'account') return { code: 200, total: 1, accounts: [account] };
+      if (path === 'positionFunding') return { code: 200, position_fundings: [] };
+      const page = Number(q.get('cursor') ?? '0');
+      if (resumed && page === 0) return { code: 200, trades: [closed] };
+      const row = { ...closed, trade_id_str: String(page === 44 && duplicate ? 43 : page) };
+      if (page === 44) resumed = true;
+      return { code: 200, trades: [row], next_cursor: page < 44 ? String(page + 1) : null };
+    }, true);
+    await sync();
+    await sync();
+    const { report } = await coord.readReport('30d');
+    assert.equal(resumed, true);
+    assert.equal(report.syncState.hasTruncatedStreams, duplicate);
+    assert.equal(report.antArb.summary.tradeCount, duplicate ? 44 : 45);
+  }
+});
+
+test('RH 多个子账户共用 44 页时优先读取上轮未获预算的账户', async t => {
+  const accounts = new Set<string>();
+  const { sync } = fixture(t, (path, q) => {
+    if (path === 'account') return {
+      code: 200, total: 23, accounts: Array.from({ length: 23 }, (_, i) => ({ ...account, account_index: i + 1 })),
+    };
+    accounts.add(q.get('account_index')!);
+    return { code: 200, trades: [], position_fundings: [] };
+  }, true);
+  await sync();
+  assert.equal(accounts.size, 22);
+  await sync();
+  assert.equal(accounts.size, 23);
+});
+
 test('RH 减仓缺盈亏、未知手续费与未返回资金费不能按零计入净额', async t => {
   const { coord, sync } = fixture(t, path => {
     if (path === 'account') return { code: 200, total: 1, accounts: [account] };

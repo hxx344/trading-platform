@@ -227,6 +227,11 @@ async function buildAnalyticsFixture() {
 
   const mockExternalArbFetcher = async url => {
     const u = String(url);
+    if (u.includes('/apiRestrictions')) return Response.json({
+      enableReading: true, enableSpotAndMarginTrading: false, enableFutures: false, enableWithdrawals: false,
+      enableInternalTransfer: false, enableVanillaOptions: false, enableMargin: false, permitsUniversalTransfer: false,
+    });
+    if (u.includes('binance.com')) return Response.json([]);
     if (u.includes('getblocknobytime')) return Response.json({ status: '1', result: '980' });
     if (u.includes('hyperliquid')) {
       return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -265,6 +270,10 @@ async function buildAnalyticsFixture() {
     externalArbSpacingMs: 0,
     storeDb: store.db,
     asset: {
+      readExternalArbSources: async () => ({
+        evmWallets: [], hyperliquidAddresses: [], lighterAddresses: [],
+        binance: { revision: 'rev-web', credential: { apiKey: 'synthetic', apiSecret: 'synthetic' } },
+      }),
       history: async () => ({
         imported: true,
         dataKind: 'personal',

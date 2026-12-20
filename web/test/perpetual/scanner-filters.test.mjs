@@ -17,6 +17,12 @@ const compile = inputs => compileScannerRanges(parseScannerRangeInputs(inputs));
 const evaluate = (inputs, data = {}, spread = row()) => evaluateScannerRanges(spread, compile(inputs), { now: NOW, ...data });
 const history = (values, spread = row()) => ({ [scannerHistoryPairKey(spread)]: values });
 
+test("a fresh same-symbol amount from a different contract generation cannot match", () => {
+  const metrics = { "a:BTCUSDT": leg("a") }, bounds = { longVolume: { min: "0" } };
+  assert.equal(evaluate(bounds, { metrics }, row({ long: quote("a", { metricsIdentity: "next" }) })), "missing");
+  assert.equal(evaluate(bounds, { metrics }, row({ long: quote("a", { metricsIdentity: "fixture" }) })), "match");
+});
+
 test("ten ranges default to unrestricted inputs with independent restored objects", () => {
   assert.equal(SCANNER_RANGE_IDS.length, 10);
   assert.deepEqual(compile(null).active, []);

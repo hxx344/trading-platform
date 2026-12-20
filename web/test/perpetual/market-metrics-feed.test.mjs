@@ -35,6 +35,40 @@ function fixture(load = async pairs => report(pairs), cache = createPerpetualMar
   return { feed, requests, results, errors, timers, advance };
 }
 
+test('directory versions retire in-flight values and failure backoff even if contract keys are unchanged', async () => {
+  const versions = v => new Map([['a:BTC', v], ['b:BTC', 'same']]);
+  let release;
+  const f = fixture(async pairs => {
+    if (f.requests.length === 1) return new Promise(resolve => { release = () => resolve(report(pairs)); });
+    if (f.requests.length === 2) throw Error('offline');
+    const value = report(pairs);
+    value.legs['a:BTC'].openInterest.value = 42;
+    return value;
+  });
+  f.feed.setPairs([pair()], versions('first')); f.feed.setActive(true);
+  f.feed.setPairs([pair()], versions('second')); release(); await settle();
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.results.at(-1).legs['a:BTC'], undefined);
+  assert.equal(f.results.at(-1).legs['b:BTC'].status, 'ready');
+  f.feed.setPairs([pair()], versions('third')); await settle();
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.results.at(-1).legs['a:BTC'].openInterest.value, 42);
+  assert.equal(f.errors.at(-1), ''); f.feed.stop();
+});
+
+test('a failed singleton does not take other visible metrics or the shared contract out of the page', async () => {
+  const f = fixture(async pairs => {
+    if (pairs.some(p => p.shortKey === 'z:BTC')) throw Object.assign(Error('invalid'), { status: 400 });
+    return report(pairs);
+  });
+  f.feed.setPairs([pair(), { ...pair(), shortKey: 'z:BTC' }]); f.feed.setActive(true); await settle();
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.results.at(-1).legs['a:BTC'].status, 'ready');
+  assert.equal(f.results.at(-1).legs['z:BTC'], undefined);
+  assert.match(f.errors.at(-1), /无法更新/);
+  f.feed.setPairs([pair()]); assert.equal(f.errors.at(-1), ''); f.feed.stop();
+});
+
 test('metrics validate true zero, independent currencies and unavailable values', () => {
   const value = report([pair()]);
   assert.equal(isPerpetualMarketMetricsReport(value), true);

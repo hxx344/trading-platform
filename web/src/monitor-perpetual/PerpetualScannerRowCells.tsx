@@ -9,6 +9,7 @@ import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
 import { CrossExImportButton } from './CrossExImportButton.tsx';
 import { NativeSpreadImportButton, type NativeSpreadImportOptions } from '../native-spread/NativeSpreadImportButton.tsx';
 import { ScannerFundingRate, ScannerHistory, ScannerLeg, ScannerMarketMetric, scannerPercent, scannerPolarity } from './perpetual-scanner-parts.tsx';
+import { metricForQuote } from './perpetual-scanner-filters.ts';
 import { formatBreakEvenHours, formatRunDuration, fundingStabilityView, SCANNER_CATEGORIES, scannerPairCategory, type ScannerColumnId } from './perpetual-scanner.ts';
 import { VARIATIONAL_EXCHANGE_ID, type VarFundingPreferences, type VarPairMeta } from './perpetual-variational.ts';
 import { formatBps, formatFunding, formatPayback, stabilityGradeLabel } from '../var-screener/var-screener.ts';
@@ -73,8 +74,8 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
   const profit = rowRoc.rocPercent === null ? null : principal * rowRoc.rocPercent / 100;
   const stability = isVar ? null : fundingStabilityView(history?.funding, now);
   const historyPair = { base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}`, longListedAt: row.long.listedAt, shortListedAt: row.short.listedAt };
-  const longMetric = effectivePageMetrics?.[historyPair.longKey];
-  const shortMetric = effectivePageMetrics?.[historyPair.shortKey];
+  const longMetric = metricForQuote(row.long, effectivePageMetrics?.[historyPair.longKey]);
+  const shortMetric = metricForQuote(row.short, effectivePageMetrics?.[historyPair.shortKey]);
   const varStab = varMeta?.stability ?? null;
 
   return {

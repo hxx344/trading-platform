@@ -61,6 +61,7 @@ export function PerpetualStatusNotices(props: PerpetualStatusNoticesProps) {
     problem, equityReviews, effectiveScannerSort, sortNeedsFx,
     fx, fxError, filters, fundingHistoryError, marketMetricsError, now,
   } = props;
+  const rejected = categoryRankingLength - rankingLength - rangePending - rangeMissing;
 
   return <>
     <div className="scanner-status"><div className={`perp-connection ${expired || error || dataStatus === 'unavailable' ? 'is-warning' : ''}`} role="status"><i aria-hidden="true"/>{statusText}<span>{transportText}</span></div><span>{totalItems} {view === 'rank' ? groupsPresent ? '币种' : '组合' : '报价'} · {liveExchanges} / {exchangesLength} 平台在线 · 更新 {stamp(dataGeneratedAt)} 北京时间</span><span className="scanner-direction-key"><i className="positive">多</i> 做多腿在上 <i className="negative">空</i> 做空腿在下</span></div>
@@ -68,7 +69,13 @@ export function PerpetualStatusNotices(props: PerpetualStatusNoticesProps) {
     <div className="perp-scan-diagnostics">
     <RelatedPositions market="perpetual" symbols={contextBases} onExpired={onExpired} extra={<button type="button" className="detail-side-action" aria-expanded={toolsOpen && alertsOpen} aria-controls="perpetual-alert-region" onClick={onOpenAlerts}><Bell size={13} aria-hidden="true"/>提醒设置</button>}/>
     {view === 'rank' && ranges.active.length > 0 ? <div className="scanner-filter-progress" role="status" aria-label="全量筛选状态">
-      {!ranges.valid ? <span className="scanner-filter-pending">请修正无效范围</span> : <><span>筛选范围：全部 {categoryRankingLength} 个候选组合</span><span>匹配 {rankingLength}</span>{rangePending > 0 ? <span className="scanner-filter-pending">{!ranges.needsMetrics && ranges.historyHours.length === 1 && ranges.historyHours[0] === 720 ? '30天历史待补齐' : '待采集'} {rangePending}{scannerLoading ? ' · 自动补齐中' : ''}</span> : null}{rangeMissing > 0 ? <span>缺失或过期 {rangeMissing}</span> : null}{scannerProgressDeferred > 0 ? <span>部分数据稍后重试</span> : null}</>}
+      {!ranges.valid ? <span className="scanner-filter-pending">请修正无效范围</span> : <>
+        <span>筛选范围：全部 {categoryRankingLength} 个候选组合</span><span>匹配 {rankingLength}</span>
+        {rejected > 0 ? <span>未达条件 {rejected}</span> : null}
+        {rangePending > 0 ? <span className="scanner-filter-pending">{!ranges.needsMetrics && ranges.historyHours.length === 1 && ranges.historyHours[0] === 720 ? '30天历史待补齐' : '待采集'} {rangePending}{scannerLoading ? ' · 自动补齐中' : ''}</span> : null}
+        {rangeMissing > 0 ? <span>缺失或过期 {rangeMissing}</span> : null}
+        {scannerProgressDeferred > 0 ? <span>部分数据稍后重试</span> : null}
+      </>}
       {varModeActive && hasSpreadRangeInput ? <span className="scanner-var-spread-note">开仓价差范围正排除 Variational 组合（无实时盘口）<button type="button" onClick={onClearSpreadRange}>清除开仓价差范围</button></span> : null}
     </div> : null}
     {problem ? <div className="perp-notice" role="status">{problem}</div> : null}

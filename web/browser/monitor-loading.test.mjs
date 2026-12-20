@@ -8,6 +8,8 @@ import { newsHttp } from '../../src/service/news.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
 import { fakeAnthropicVenues } from '../../test/monitor-fake.ts';
 import { fakePerpetualVenues } from '../../test/perpetual-fake.ts';
+import { withMarketMetadata } from '../../src/vendor/perpetual-stream.mjs';
+import { createPerpetualScannerDataService } from '../../src/vendor/perpetual-scanner-data-service.mjs';
 import { chainArbFixture, testGateLedger } from '../../test/chain-arb-fake.ts';
 import { fakeNews } from '../../test/news-fake.ts';
 import { hash, launchBrowser, mobile, openPage, serve } from './fixture.mjs';
@@ -376,6 +378,104 @@ test('合约价差按全量费后结果选币，选择后暂停核对，恢复�
   assert.equal(await panel.count(), 0);
 });
 
+// Exercise the packaged app and the real HTTP body limit, including a 30-pair
+// registration followed by a healthy tail. Only the public market data is synthetic.
+async function scannerPage(t, count, size, invalid) {
+  const exchanges = ['binance', 'bybit'].map(id => ({ id, name: id, kind: 'cex', status: 'live',
+    marketCount: count, quoteCount: count, lastMessageAt: Date.now(), error: null }));
+  const catalog = new Map(), listedAt = Date.now() - 100 * 86_400_000;
+  let sequence = 0, amount = 100;
+  for (let i = 0; i < count; i++) for (const { id: exchange } of exchanges) {
+    const base = 'T' + String(i).padStart(3, '0'), symbol = base + 'USDT';
+    catalog.set(exchange + ':' + symbol, { exchange, base, symbol, quoteCurrency: 'USDT', listedAt,
+      assetClass: 'crypto', identityVerified: true, identitySource: 'fixture', contractSize: 1 });
+  }
+  const snapshot = () => {
+    const now = Date.now();
+    const quotes = [...catalog.values()].map(market => {
+      const bybit = market.exchange === 'bybit', mid = bybit ? 101 : 100;
+      return withMarketMetadata({ ...market, bid: mid - .01, ask: mid + .01, mark: mid, last: mid, bidAskAt: now,
+        bidAt: now, askAt: now, markAt: now, receivedAt: now, sourceTime: now, transport: 'ws',
+        fundingRate: bybit ? .003 : .0001, fundingAt: now, nextFundingAt: now + 3600000, fundingIntervalHours: 8,
+        ...(bybit ? { takerFeeRate: .00055, takerFeeSource: 'bybit-standard', takerFeeAt: now } : {}) }, market, now);
+    });
+    return { schemaVersion: 1, monitorId: 'perpetual', streamId: 'fixture', sequence: ++sequence, status: 'live',
+      generatedAt: now, staleAfterMs: 60_000, exchanges, quotes };
+  };
+  const legs = ({ pairs }, history = false) => {
+    const { quotes, generatedAt } = snapshot(), result = {};
+    for (const p of pairs) for (const key of [p.longKey, p.shortKey]) {
+      const { exchange, symbol, metricsIdentity } = quotes.find(q => q.exchange + ':' + q.symbol === key);
+      const field = { value: amount, currency: 'USDT', source: 'fixture', observedAt: generatedAt, error: '' };
+      result[key] = { key, exchange, symbol, identity: metricsIdentity, fetchedAt: generatedAt, error: '',
+        ...(history ? { status: 'unsupported', coverage: null, records: [], listedAt } : { status: 'ready', volume24h: field, openInterest: field }) };
+    }
+    return { schemaVersion: 1, generatedAt, legs: result };
+  };
+  const scanner = createPerpetualScannerDataService({ getSnapshot: snapshot, getMarket: (exchange, symbol) =>
+    symbol === invalid ? undefined : catalog.get(exchange + ':' + symbol), marketMetrics: { read: legs } });
+  const collector = { snapshot, scannerData: input => scanner.read(input), marketMetrics: input => legs(input),
+    fundingHistory: input => legs(input, true),
+    quality: () => ({ schemaVersion: 1, generatedAt: Date.now(), pairs: {}, assets: {}, assetErrors: {}, positioning: {}, positioningErrors: {} }),
+    fx: () => ({ baseCurrency: 'USDT', generatedAt: Date.now(), staleAfterMs: 180_000,
+      rates: { USD: { bid: 1, ask: 1, at: Date.now(), source: 'fixture' } } }) };
+  const monitor = { state: () => ({ markets: ['perpetual'], anthropic: null }), perpetual: () => collector };
+  const site = await serve(t, () => ({ views: { ...homeViews('nonempty'), monitor } }));
+  const page = await openPage(t, browser, site, size), reads = [];
+  page.on('response', response => {
+    if (!/perpetual\/(scanner-data|metrics)$/.test(response.url())) return;
+    const req = response.request();
+    reads.push({ name: response.url().split('/').pop(), status: response.status(), bytes: req.postDataBuffer().length, pairs: req.postDataJSON().pairs });
+  });
+  await page.addInitScript(() => {
+    window.EventSource = class { close() {} };
+    localStorage.setItem('market-monitor:perpetual:v1', JSON.stringify({ version: 2, sortBy: 'funding' }));
+    localStorage.setItem('market-monitor:perpetual-scanner-sort:v1', JSON.stringify({ column: 'roc', direction: 'desc' }));
+    localStorage.setItem('market-monitor:perpetual-scanner-ranges:v1', JSON.stringify({ longVolume: { min: '1' }, shortVolume: { min: '1' } }));
+  });
+  await page.goto(site.origin + '/#/monitor');
+  return { page, reads, replace() {
+    amount = 1000;
+    for (const [key, market] of catalog) catalog.set(key, { ...market, contractSize: 10 });
+  } };
+}
+
+for (const size of [undefined, mobile]) test('满批筛选、尾批、清除与合约换代 ' + (size?.width ?? 1280), async t => {
+  const { page, reads, replace } = await scannerPage(t, 31, size);
+  const status = page.getByLabel('全量筛选状态');
+  await status.getByText('匹配 62', { exact: true }).waitFor();
+  assert.deepEqual(reads.map(r => [r.name, r.pairs.length, r.status]), [['scanner-data', 30, 200], ['scanner-data', 1, 200]]);
+  assert.ok(reads.every(r => r.bytes <= 16384 && r.pairs.every(p => !('identity' in p) && p.longListedAt)));
+  await page.locator('#perpetual-filter-toggle').click();
+  await page.locator('[name="scanner-spread-min"]').fill('0');
+  await status.getByText('未达条件 31', { exact: true }).waitFor();
+  const firstRead = page.waitForResponse('**/perpetual/metrics');
+  await page.locator('.scanner-range-actions button').first().click();
+  await status.waitFor({ state: 'detached' });
+  await firstRead;
+  const metric = page.locator('[data-metric="openInterest"] button').first();
+  await page.locator('[data-metric="openInterest"] button[aria-label*="100 USDT"]').first().waitFor({ state: 'attached' });
+  assert.match(await metric.getAttribute('aria-label'), /100 USDT/);
+  replace();
+  const reread = page.waitForResponse('**/perpetual/metrics');
+  await page.locator('.perp-heading-actions .perp-refresh').last().click();
+  await reread;
+  await page.locator('[data-metric="openInterest"] button[aria-label*="1,000 USDT"]').first().waitFor({ state: 'attached' });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+});
+
+test('一对目录失效只排除该对，尾批成功仍提示，取消范围后撤下提示', async t => {
+  const { page, reads } = await scannerPage(t, 31, undefined, 'T000USDT');
+  await page.getByLabel('全量筛选状态').getByText('匹配 60', { exact: true }).waitFor();
+  const warning = page.getByText(/1 对读取失败.*校验失败/);
+  await warning.waitFor();
+  assert.equal(reads.at(-1).status, 200);
+  assert.ok(reads.some(r => r.status === 400 && r.pairs.length === 1));
+  await page.locator('#perpetual-filter-toggle').click();
+  await page.locator('.scanner-range-actions button').first().click();
+  await warning.waitFor({ state: 'detached' });
+});
+
 test('合约价差切回沿用当前采集代次的筛选和汇率，换代会重新采集', async t => {
   const { page } = await openRanking(t, { shortlist: true });
   await page.addInitScript(() => {
@@ -384,9 +484,11 @@ test('合约价差切回沿用当前采集代次的筛选和汇率，换代会�
     localStorage.setItem('market-monitor:perpetual-scanner-ranges:v1', JSON.stringify({ longVolume: { min: '1' }, shortVolume: { min: '1' } }));
   });
   let generation = 'one', queries = 0, snapshots = 0, fx = 0;
+  const identities = new Map();
   await page.route('**/api/monitor/perpetual/quote', async route => {
     snapshots++;
     const snapshot = await (await route.fetch()).json();
+    for (const quote of snapshot.quotes) identities.set(quote.exchange + ':' + quote.symbol, quote.metricsIdentity);
     await route.fulfill({ json: { ...snapshot, streamId: generation } });
   });
   await page.route('**/api/monitor/perpetual/fx', async route => {
@@ -400,7 +502,7 @@ test('合约价差切回沿用当前采集代次的筛选和汇率，换代会�
     for (const pair of pairs) for (const key of [pair.longKey, pair.shortKey]) {
       const [exchange, symbol] = key.split(':');
       const metric = { currency: 'USDT', value: 100, observedAt: now, error: '', source: 'fixture' };
-      metrics[key] = { key, exchange, symbol, identity: key, status: 'ready', fetchedAt: now, volume24h: metric, openInterest: metric, error: '' };
+      metrics[key] = { key, exchange, symbol, identity: identities.get(key) ?? key, status: 'ready', fetchedAt: now, volume24h: metric, openInterest: metric, error: '' };
     }
     await route.fulfill({ json: { schemaVersion: 1, generatedAt: now, history: {}, metrics } });
   });

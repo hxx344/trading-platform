@@ -1,16 +1,18 @@
 // 改写自 project-aggregation 工作台 modules/monitor/hooks/use-perpetual-market-metrics.ts（提交 c84ba27）。改动：地址改为
 // 本服务的 /api/monitor/perpetual/metrics，读取走 api.ts（带 x-pa-executor 的 POST；401 转登录，其它失败显示服务给的
 // 原因，再由 feed 保留上次数值、60 秒后重试）；read-activity 为独立页版。
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api.ts';
 import { marketMetricsRequestKey, startPerpetualMarketMetricsFeed } from './perpetual-market-metrics-feed.ts';
 import { observeReadActivity, readsAllowed } from '../shared/read-activity.ts';
 import type { FundingHistoryPairRequest } from '../../../src/vendor/perpetual-funding-history.ts';
 import type { PerpetualMarketMetricsReport } from '../../../src/vendor/perpetual-market-metrics.ts';
+import type { PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
 
 export const PERPETUAL_METRICS_PATH = '/api/monitor/perpetual/metrics';
 
-export function usePerpetualMarketMetrics(pairs: FundingHistoryPairRequest[], active: boolean, onExpired: () => void) {
+export function usePerpetualMarketMetrics(pairs: FundingHistoryPairRequest[], active: boolean, onExpired: () => void,
+  quotes: ReadonlyMap<string, PerpetualQuote>, streamId?: string) {
   const [report, setReport] = useState<PerpetualMarketMetricsReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -18,9 +20,9 @@ export function usePerpetualMarketMetrics(pairs: FundingHistoryPairRequest[], ac
   const controls = useRef<ReturnType<typeof startPerpetualMarketMetricsFeed> | null>(null);
   const expired = useRef(onExpired);
   expired.current = onExpired;
-  const requestKey = marketMetricsRequestKey(pairs);
+  const requestKey = marketMetricsRequestKey(active ? pairs : []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const feed = startPerpetualMarketMetricsFeed({
       load: async (requested, signal) => {
         try {
@@ -41,11 +43,18 @@ export function usePerpetualMarketMetrics(pairs: FundingHistoryPairRequest[], ac
     return () => { feed.stop(); controls.current = null; };
   }, []);
 
-  useEffect(() => { controls.current?.setPairs(JSON.parse(requestKey) as FundingHistoryPairRequest[]); }, [requestKey]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const selected = JSON.parse(requestKey) as FundingHistoryPairRequest[], versions = new Map<string, string>();
+    for (const pair of selected) for (const key of [pair.longKey, pair.shortKey]) {
+      const quote = quotes.get(key);
+      versions.set(key, JSON.stringify([streamId, quote?.metricsIdentity, quote?.historyIdentity, quote?.listedAt]));
+    }
+    controls.current?.setPairs(selected, versions);
+  }, [requestKey, quotes, streamId]);
+  useLayoutEffect(() => {
     const synchronize = () => controls.current?.setActive(readsAllowed(active));
     const stop = observeReadActivity(synchronize, () => { synchronize(); if (readsAllowed(active)) controls.current?.refresh(); });
     return () => { stop(); controls.current?.setActive(false); };
   }, [active]);
-  return { report, loading, error: [error && reason ? `${reason.replace(/[。.]$/, "")}。${error}` : error, report?.storageError].filter(Boolean).join(' ') };
+  return { report, loading, error: active ? [error && reason ? `${reason.replace(/[。.]$/, "")}。${error}` : error, report?.storageError].filter(Boolean).join(' ') : '' };
 }

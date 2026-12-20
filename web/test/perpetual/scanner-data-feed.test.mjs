@@ -49,6 +49,138 @@ function fixture(load = async request => response(request), options = {}) {
   return { feed, time, requests, reports, errors, loading };
 }
 
+test('13,342 directions keep directory identities local and fit through the actual HTTP JSON reader', async t => {
+  const { withMarketMetadata } = await import('../../../src/vendor/perpetual-stream.mjs');
+  const { readJson } = await import('../../../src/http-public.ts');
+  const { Readable } = await import('node:stream');
+  const rows = [];
+  for (let i = 0; i < 123; i++) {
+    const base = 'F' + String(i).padStart(3, '0');
+    const contracts = Array.from({ length: i < 121 ? 11 : i === 121 ? 6 : 2 }, (_, n) => {
+      const market = { exchange: 'venue' + n, symbol: base + 'USDT', base, quoteCurrency: 'USDT', listedAt: NOW - 1000 * HOUR };
+      return withMarketMetadata({ ...market, receivedAt: NOW }, market);
+    });
+    for (const long of contracts) for (const short of contracts) if (long !== short) rows.push({ base, long, short });
+  }
+  const pairs = metricRegistrationPairs(createScannerDataPairSelector()(rows));
+  assert.equal(rows.length, 13342);
+  assert.ok(Buffer.byteLength(JSON.stringify(pairs.slice(0, 30))) > 16384, 'fixture reproduces the untrimmed HTTP overflow');
+  const f = fixture(async request => {
+    const body = Buffer.from(JSON.stringify(request)), stream = Readable.from([body]);
+    stream.headers = { 'content-length': body.length };
+    return response(await readJson(stream));
+  });
+  t.after(() => f.feed.stop());
+  f.feed.setSelection(pairs, { metrics: true, historyHours: [] }, true); f.feed.setActive(true);
+  await settle(); await f.time.advance(200);
+  assert.equal(f.requests.length, 25);
+  for (const { request } of f.requests) {
+    assert.ok(request.pairs.length <= 30 && Buffer.byteLength(JSON.stringify(request)) <= 16384);
+    assert.ok(request.pairs.every(p => !('identity' in p) && p.shortListedAt === NOW - 1000 * HOUR));
+  }
+  const metrics = f.reports.at(-1).metrics;
+  assert.equal(f.errors.at(-1), '');
+  assert.ok(rows.every(({ long, short }) => [long, short].every(q => metrics[q.exchange + ':' + q.symbol]?.status === 'ready')));
+});
+
+test('UTF-8 byte budget splits full history requests before sending, keeping every window', async () => {
+  const pairs = Array.from({ length: 30 }, (_, i) => {
+    const base = '币'.repeat(70) + i;
+    return { base, longKey: 'a:' + base, shortKey: 'b:' + base };
+  });
+  const f = fixture();
+  f.feed.setSelection(pairs, all); f.feed.setActive(true); await settle();
+  assert.ok(f.requests.length > 1);
+  assert.ok(f.requests.every(({ request }) => Buffer.byteLength(JSON.stringify(request)) <= 16384));
+  assert.equal(f.requests.flatMap(x => x.request.pairs).length, 30);
+  assert.ok(pairs.every(p => f.reports.at(-1).history[scannerDataPairKey(p)][720].status === 'ready'));
+  f.feed.stop();
+});
+
+test('413 learns a smaller limit, retries serially and does not replay the rejected batch', async () => {
+  let rejected = 0, running = 0, peak = 0;
+  const f = fixture(async request => {
+    peak = Math.max(peak, ++running); await Promise.resolve(); running--;
+    if (request.pairs.length > 2) { rejected++; throw Object.assign(Error('proxy'), { status: 413 }); }
+    return response(request);
+  });
+  f.feed.setSelection([0, 1, 2, 3].map(pair), { metrics: true, historyHours: [] }); f.feed.setActive(true); await settle();
+  await f.time.advance(60_000);
+  assert.equal(rejected, 1); assert.equal(peak, 1);
+  assert.equal(f.requests.length, 7); assert.equal(f.errors.at(-1), '');
+  assert.equal(Object.keys(f.reports.at(-1).metrics).length, 8); f.feed.stop();
+});
+
+test('one invalid pair cannot overwrite a shared healthy leg or clear its own warning on a later success', async () => {
+  const valid = pair(0), invalid = { ...valid, shortKey: 'z:C0' };
+  let bad = true;
+  const f = fixture(async request => {
+    if (bad && request.pairs.some(p => p.shortKey === invalid.shortKey)) throw Object.assign(Error('catalog'), { status: 400 });
+    return response(request);
+  });
+  const allPairs = [valid, invalid, ...Array.from({ length: 29 }, (_, i) => pair(i + 1))];
+  f.feed.setSelection(allPairs, all, true); f.feed.setActive(true); await settle();
+  const result = f.reports.at(-1);
+  assert.ok(f.requests.length <= 12);
+  assert.equal(result.metrics[valid.longKey].status, 'ready');
+  assert.equal(result.metrics[invalid.shortKey].status, 'error');
+  assert.equal(result.history[scannerDataPairKey(invalid)][24].status, 'error');
+  assert.equal(result.history[scannerDataPairKey(pair(29))][24].status, 'ready');
+  assert.match(f.errors.at(-1), /1 对读取失败.*校验失败/);
+  f.feed.setSelection([valid], all, true); assert.equal(f.errors.at(-1), '');
+  f.feed.setSelection(allPairs, all, true); assert.match(f.errors.at(-1), /校验失败/);
+  bad = false; await f.time.advance(59_999); assert.match(f.errors.at(-1), /校验失败/);
+  await f.time.advance(1); assert.equal(f.errors.at(-1), '');
+  assert.equal(f.reports.at(-1).metrics[invalid.shortKey].status, 'ready'); f.feed.stop();
+});
+
+test('failure notices follow requested fields, clear on reset and do not fan out outages', async () => {
+  const f = fixture(async request => {
+    if (request.historyHours.length) throw Object.assign(Error('busy'), { status: 429 });
+    return response(request);
+  });
+  const pairs = [pair(0), pair(1)], metrics = { metrics: true, historyHours: [] };
+  f.feed.setSelection(pairs, metrics); f.feed.setActive(true); await settle();
+  f.feed.setSelection(pairs, all); await settle();
+  assert.equal(f.requests.length, 2); assert.match(f.errors.at(-1), /2 对读取失败/);
+  f.feed.setSelection(pairs, metrics); assert.equal(f.errors.at(-1), '');
+  f.feed.setSelection(pairs, all); assert.match(f.errors.at(-1), /2 对读取失败/);
+  f.feed.setSelection([], metrics); assert.equal(f.errors.at(-1), ''); f.feed.stop();
+});
+
+test('split timeout keeps its completed sibling and a stop aborts the entire remaining tree', async () => {
+  for (const stop of [false, true]) {
+    const f = fixture(async request => {
+      if (request.pairs.length > 1) throw Object.assign(Error('catalog'), { status: 400 });
+      if (request.pairs[0].base === 'C1') return new Promise(() => {});
+      return response(request);
+    });
+    f.feed.setSelection([pair(0), pair(1), pair(2)], all, true); f.feed.setActive(true); await settle();
+    if (stop) f.feed.stop();
+    await f.time.advance(12_000);
+    assert.equal(f.requests.length, 4);
+    assert.ok(f.requests.at(-1).signal.aborted);
+    if (!stop) {
+      assert.equal(f.reports.at(-1).metrics['a:C0'].status, 'ready');
+      assert.equal(f.reports.at(-1).metrics['a:C1'].status, 'error');
+      assert.match(f.errors.at(-1), /2 对读取失败/);
+      f.feed.stop();
+    }
+    assert.equal(f.time.timers.size, 0);
+  }
+});
+
+test('denial during splitting withdraws earlier replies and stops remaining reads', async () => {
+  const f = fixture(async request => {
+    if (request.pairs.length > 1) throw Object.assign(Error('split'), { status: 400 });
+    if (request.pairs[0].base === 'C1') throw Object.assign(Error('off'), { status: 423 });
+    return response(request);
+  });
+  f.feed.setSelection([pair(0), pair(1), pair(2)], all, true); f.feed.setActive(true); await settle();
+  assert.equal(f.requests.length, 4);
+  assert.ok(f.reports.every(r => !Object.keys(r.metrics).length)); assert.match(f.errors.at(-1), /不可用/); f.feed.stop();
+});
+
 test('scanner report validation rejects malformed windows and supports actual zero metric values', () => {
   const report = response({ pairs: [pair(0)], ...all });
   assert.equal(isPerpetualScannerDataReport(report), true);
@@ -407,6 +539,7 @@ test('missing response legs and windows become terminal errors with visible reas
   const f = fixture(async request => { const report = response(request); delete report.metrics[pair(0).longKey]; delete report.history[scannerDataPairKey(pair(0))][24]; return report; });
   f.feed.setSelection([pair(0)], { metrics: true, historyHours: [24] }); f.feed.setActive(true); await settle();
   const report = f.reports.at(-1), leg = report.metrics[pair(0).longKey], window = report.history[scannerDataPairKey(pair(0))][24];
+  assert.match(f.errors.at(-1), /合约指标未返回.*历史窗口未返回/);
   assert.equal(leg.status, 'error'); assert.equal(leg.volume24h.value, null); assert.match(leg.error, /未返回/);
   assert.equal(window.status, 'error'); assert.equal(window.netPercent, null); assert.equal(report.progress.completed, 1); f.feed.stop();
 });

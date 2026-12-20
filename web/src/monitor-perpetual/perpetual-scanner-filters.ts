@@ -116,10 +116,16 @@ export function scannerCurrencyValue(value: number, currency: string, referenceC
   return Number.isFinite(converted) ? converted : "missing";
 }
 
+/** A quote tick and the metrics endpoint can straddle a directory update. */
+export function metricForQuote(quote: PerpetualQuote, leg?: PerpetualMarketMetricsLeg) {
+  if (!leg || !quote.metricsIdentity || leg.identity === quote.metricsIdentity) return leg;
+  return leg.volume24h.value === null && leg.openInterest.value === null ? leg : undefined;
+}
+
 export function scannerAmountValue(quote: PerpetualQuote, field: "volume24h" | "openInterest", data: ScannerRangeData, referenceCurrency: "USD" | "USDT" = "USD"): ScannerRangeValue {
   const key = legKey(quote), leg = data.metrics?.[key];
   if (!leg) return "pending";
-  if (leg.key !== key || leg.exchange !== quote.exchange || leg.symbol !== quote.symbol) return "missing";
+  if (leg.key !== key || leg.exchange !== quote.exchange || leg.symbol !== quote.symbol || !metricForQuote(quote, leg)) return "missing";
   if (leg.status === "pending") return leg.error ? "missing" : "pending";
   if (leg.status !== "ready") return "missing";
   const metric = leg[field];

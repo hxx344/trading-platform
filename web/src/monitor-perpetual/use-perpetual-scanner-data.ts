@@ -11,23 +11,20 @@ export const PERPETUAL_SCANNER_DATA_PATH = '/api/monitor/perpetual/scanner-data'
 
 export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: ScannerDataRequirements, active: boolean, onExpired: () => void, streamId?: string) {
   const [report, setReport] = useState<PerpetualScannerDataReport | null>(null);
-  const [loading, setLoading] = useState(false), [error, setError] = useState(''), [reason, setReason] = useState('');
+  const [loading, setLoading] = useState(false), [error, setError] = useState('');
   const controls = useRef<ReturnType<typeof startPerpetualScannerDataFeed> | null>(null);
   const expired = useRef(onExpired);
   expired.current = onExpired;
   const registrations = useMemo(() => requirements.metrics && !requirements.historyHours.length
     ? metricRegistrationPairs(pairs) : pairs, [pairs, requirements]);
   useLayoutEffect(() => {
-    setReport(null); setError(''); setReason(''); setLoading(false);
+    setReport(null); setError(''); setLoading(false);
     const feed = startPerpetualScannerDataFeed({
       load: async (request, signal) => {
         try {
-          const result = await api<PerpetualScannerDataReport>(PERPETUAL_SCANNER_DATA_PATH, { body: request, signal, timeoutMs: 12_000 });
-          setReason('');
-          return result;
+          return await api<PerpetualScannerDataReport>(PERPETUAL_SCANNER_DATA_PATH, { body: request, signal, timeoutMs: 12_000 });
         } catch (cause) {
           if (cause instanceof ApiError && cause.status === 401) expired.current();
-          setReason(cause instanceof ApiError && cause.status && cause.status !== 401 ? cause.message : '');
           throw cause;
         }
       },
@@ -42,5 +39,5 @@ export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: 
     const stop = observeReadActivity(synchronize, () => { synchronize(); if (readsAllowed(active)) controls.current?.refresh(); });
     return () => { stop(); controls.current?.setActive(false); };
   }, [active, streamId]);
-  return { report, loading, error: [error && reason ? `${reason.replace(/[。.]$/, '')}。${error}` : error, report?.storageError].filter(Boolean).join(' ') };
+  return { report, loading: active && loading, error: active ? [error, report?.storageError].filter(Boolean).join(' ') : '' };
 }

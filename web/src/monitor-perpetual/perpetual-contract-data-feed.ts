@@ -4,6 +4,7 @@ import { listingChanged } from "../../../src/vendor/perpetual-price-history.ts";
 import { readAccessDenied } from '../live-resource.ts';
 import { backgroundReadDelay } from '../shared/read-activity.ts';
 import { READ_SESSION_EXPIRED } from '../shared/read-cache-events.ts';
+import { pairReadBudget, readPairBatches } from './perpetual-pair-batches.ts';
 
 const errorStatus = (cause: unknown) => (cause as { status?: number } | null)?.status;
 type CacheEvent = 'denied' | 'cleared' | 'expired';
@@ -11,8 +12,8 @@ const handledCacheEvents = new WeakMap<PerpetualContractDataCache<unknown>, Weak
 
 interface ContractLeg { key: string; identity: string; status: string; error: string }
 interface ContractReport<Leg> { schemaVersion: 1; generatedAt: number; legs: Record<string, Leg>; storageError?: string }
-interface CacheEntry<Leg> { leg?: Leg; nextReadAt: number; failed?: boolean }
-interface SharedRequest { controller: AbortController; keys: Set<string>; listings: Map<string, number>; clearTimeout: () => void }
+interface CacheEntry<Leg> { leg?: Leg; nextReadAt: number; failed?: boolean; version?: string }
+interface SharedRequest { controller: AbortController; keys: Set<string>; listings: Map<string, number>; versions: Map<string, string>; clearTimeout: () => void }
 
 export interface PerpetualContractDataCache<Leg> {
   entries: Map<string, CacheEntry<Leg>>;
@@ -106,8 +107,10 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
   const schedule = options.schedule ?? ((callback, delay) => setTimeout(callback, delay));
   const cancel = options.cancel ?? (timer => clearTimeout(timer as ReturnType<typeof setTimeout>));
   const subscriber = {};
+  const budget = pairReadBudget();
   let active = false, stopped = false, selecting = false;
   let pairs: FundingHistoryPairRequest[] = [], key = "[]";
+  let versions = new Map<string, string>();
   let refreshTimer: unknown, debounceTimer: unknown, deadlineTimer: unknown;
   let delivered: ContractReport<Leg> | null = null;
   let retryAt = 0;
@@ -184,28 +187,35 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
     const controller = new AbortController();
     let timedOut = false;
     const timeout = schedule(() => { timedOut = true; controller.abort(); }, 12_000);
-    const request = { controller, keys, listings: contractListings(requested), clearTimeout: () => cancel(timeout) };
+    const request = { controller, keys, listings: contractListings(requested), versions, clearTimeout: () => cancel(timeout) };
     cache.request = request;
     notify();
     let denied = false, expired = false;
     try {
-      // Resolve the request lifecycle even if a loader ignores AbortSignal.
-      const report = await Promise.race([
-        options.load(requested, controller.signal),
-        new Promise<never>((_resolve, reject) => controller.signal.addEventListener("abort", () => reject(new Error("Contract read aborted")), { once: true })),
-      ]);
-      if (controller.signal.aborted || cache.request !== request) return;
-      if (!policy.validate(report)) throw new Error("Invalid contract report");
+      const results = await readPairBatches(requested, controller.signal, pairs => ({ pairs }),
+        part => options.load(part, controller.signal), policy.validate, budget);
+      if ((controller.signal.aborted && !timedOut) || cache.request !== request) return;
+      const reports = new Map<string, ContractReport<Leg>>();
+      let latest = cache.report;
+      for (const [pair, result] of results) {
+        if (!('report' in result)) continue;
+        const { report } = result;
+        latest = report;
+        for (const key of [pair.longKey, pair.shortKey]) {
+          if (report.legs[key]) reports.set(key, report);
+        }
+      }
       for (const key of keys) {
-        const previous = cache.entries.get(key)?.leg, raw = report.legs[key];
+        const previous = cache.entries.get(key)?.leg, raw = reports.get(key)?.legs[key];
+        const version = request.versions.get(key);
         const incoming = raw && policy.forListing ? policy.forListing(raw, request.listings.get(key)) : raw;
         if (raw && !incoming) { cache.entries.set(key, { nextReadAt: now() + 3_000 }); continue; }
         const leg = incoming ? policy.merge(previous, incoming) : previous ? { ...previous, status: "error", error: policy.missingMessage } : undefined;
         cache.entries.delete(key);
-        cache.entries.set(key, { leg, failed: !incoming, nextReadAt: now() + (incoming ? policy.refreshAfter(incoming) : 60_000) });
+        cache.entries.set(key, { leg, version, failed: !incoming, nextReadAt: now() + (incoming ? policy.refreshAfter(incoming) : 60_000) });
       }
       cache.failure = null;
-      snapshot(report);
+      snapshot(latest);
     } catch (cause) {
       if (cache.request !== request || (controller.signal.aborted && !timedOut)) return;
       if (readAccessDenied(cause)) {
@@ -219,7 +229,7 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
         for (const key of keys) {
           const previous = cache.entries.get(key);
           cache.entries.delete(key);
-          cache.entries.set(key, { ...previous, failed: true, nextReadAt: now() + 60_000 });
+          cache.entries.set(key, { ...previous, version: request.versions.get(key), failed: true, nextReadAt: now() + 60_000 });
         }
         if (cache.entries.size > 500) snapshot(cache.report);
       }
@@ -242,11 +252,33 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
   cache.listeners.add(synchronize);
   return {
     refresh: requestLatest,
-    setPairs(next: FundingHistoryPairRequest[]) {
+    setPairs(next: FundingHistoryPairRequest[], nextVersions = new Map<string, string>()) {
       const nextKey = perpetualContractRequestKey(next);
-      if (nextKey === key || stopped) return;
+      if (stopped || (nextKey === key && versions.size === nextVersions.size
+        && [...nextVersions].every(([leg, version]) => versions.get(leg) === version))) return;
       const wasEmpty = !pairs.length;
-      key = nextKey; pairs = JSON.parse(nextKey) as FundingHistoryPairRequest[];
+      key = nextKey; pairs = JSON.parse(nextKey) as FundingHistoryPairRequest[]; versions = nextVersions;
+      let invalidated = false;
+      for (const [leg, version] of versions) {
+        const pending = cache.request;
+        if (pending?.keys.has(leg) && pending.versions.get(leg) !== version) {
+          pending.keys.delete(leg);
+          invalidated = true;
+        }
+        const entry = cache.entries.get(leg);
+        if (entry && entry.version !== version) {
+          cache.entries.delete(leg);
+          invalidated = true;
+        }
+      }
+      if (invalidated) {
+        if (cache.request && !cache.request.keys.size) {
+          const pending = cache.request;
+          cache.request = null;
+          pending.clearTimeout(); pending.controller.abort();
+        }
+        snapshot(cache.report);
+      }
       if (policy.forListing) {
         let changed = false;
         for (const [key, at] of contractListings(pairs)) {
@@ -273,7 +305,7 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
       cache.active.add(subscriber);
       publish();
       // Cached legs are immediately usable, regardless of direction or page order.
-      if ([...legKeys()].every(key => (cache.entries.get(key)?.nextReadAt ?? 0) > now()) || wasEmpty) { requestLatest(); return; }
+      if (invalidated || [...legKeys()].every(key => (cache.entries.get(key)?.nextReadAt ?? 0) > now()) || wasEmpty) { requestLatest(); return; }
       selecting = true;
       clear(debounceTimer); debounceTimer = schedule(requestLatest, 1_200);
       if (deadlineTimer === undefined) deadlineTimer = schedule(requestLatest, 5_000);

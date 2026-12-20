@@ -384,7 +384,9 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
     const rawPairs = eligibleRows.map(row => ({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}` }));
     return partitionMetricPairsForBackend(eligibleRows, rawPairs, data, { now });
   }, [rows, now, data]);
-  const { report: marketMetricsReport, error: marketMetricsError } = usePerpetualMarketMetrics(pageMetricPartition.backendPairs, opportunitiesActive && view === "rank" && pageMetricPartition.backendPairs.length > 0 && (scanner.columns.includes("volume") || scanner.columns.includes("openInterest")), onExpired);
+  const { report: marketMetricsReport, error: marketMetricsError } = usePerpetualMarketMetrics(pageMetricPartition.backendPairs,
+    !scannerRequirements.metrics && opportunitiesActive && view === "rank" && pageMetricPartition.backendPairs.length > 0
+      && (scanner.columns.includes("volume") || scanner.columns.includes("openInterest")), onExpired, quoteByKey, data?.streamId);
   const effectivePageMetrics = useMemo(
     () => varModeActive || activeVarMetaByKey.size
       ? mergeEffectiveMetrics(
@@ -628,7 +630,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
       rangeMissing={rangeSelection.missing}
       scannerError={scannerError}
       scannerLoading={scannerLoading}
-      scannerProgressDeferred={scannerData?.progress?.deferred ?? 0}
+      scannerProgressDeferred={needsScannerData && !paused ? scannerData?.progress?.deferred ?? 0 : 0}
       sortPending={sortPending}
       varModeActive={varModeActive}
       hasSpreadRangeInput={Boolean(rangeInputs.spread.min.trim() || rangeInputs.spread.max.trim())}

@@ -5,6 +5,7 @@ import { confirmedListing } from '../../../src/vendor/perpetual-price-history.ts
 import { readAccessDenied } from '../live-resource.ts';
 import { READ_SESSION_EXPIRED } from '../shared/read-cache-events.ts';
 import { backgroundReadDelay } from '../shared/read-activity.ts';
+import { pairReadBudget, readPairBatches } from './perpetual-pair-batches.ts';
 import { isPerpetualMarketMetricsReport } from './perpetual-market-metrics-feed.ts';
 import { PERPETUAL_MARKET_METRICS_REFRESH_MS, type PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
 import { scannerDataPairKey, scannerDataRequirementsKey, scannerDataSelectionKey, scannerWindowMatches,
@@ -39,7 +40,7 @@ export function isPerpetualScannerDataReport(input: unknown): input is Perpetual
   });
 }
 
-interface Timed<T> { value?: T; nextReadAt: number; terminal: boolean; receivedAt: number }
+interface Timed<T> { value?: T; nextReadAt: number; terminal: boolean; receivedAt: number; failure?: string; isolated?: boolean }
 interface Entry {
   pair: ScannerDataPair;
   identity: string;
@@ -54,6 +55,7 @@ interface Subscriber {
   requirements: ScannerDataRequirements;
   active: boolean;
   delivered: PerpetualScannerDataReport | null;
+  warning?: string;
 }
 interface BatchItem { entry: Entry; progressAt: number; fingerprint: string }
 interface Batch { items: Map<string, BatchItem> }
@@ -142,6 +144,7 @@ export class PerpetualScannerDataCache {
   private subscribers = new Set<Subscriber>();
   private batch: Batch | null = null;
   private waiting = new Map<string, BatchItem>();
+  private budget = pairReadBudget();
   private activeDemands?: Map<string, Demand>;
   private allDemands?: Map<string, Demand>;
   private publishTimer: unknown;
@@ -246,25 +249,47 @@ export class PerpetualScannerDataCache {
     this.lastBuild = this.now();
     const metrics: PerpetualScannerDataReport['metrics'] = Object.create(null), history: PerpetualScannerDataReport['history'] = Object.create(null), metricTimes = new Map<string, number>();
     const demands = this.demands(false), progress = { total: 0, completed: 0, pending: 0, deferred: 0 };
+    const issues = new Map<string, Entry>();
     for (const [key, { entry, requirements }] of demands) {
       if (enabled(requirements)) {
         progress.total++;
-        if (this.slots(entry, requirements).every(slot => slot?.terminal)) progress.completed++;
+        const slots = this.slots(entry, requirements);
+        if (slots.some(slot => slot?.failure) || entry.deferred) issues.set(key, entry);
+        if (slots.every(slot => slot?.terminal)) progress.completed++;
         else { progress.pending++; if (entry.deferred) progress.deferred++; }
       }
       if (entry.metrics?.value) for (const [legKey, leg] of Object.entries(entry.metrics.value)) {
-        if (entry.metrics.receivedAt >= (metricTimes.get(legKey) ?? -1)) { metrics[legKey] = leg; metricTimes.set(legKey, entry.metrics.receivedAt); }
+        // A rejected pair supplies no evidence about its healthy peer. Preserve
+        // the independently read contract, including its original freshness.
+        const time = entry.metrics.isolated ? -1 : entry.metrics.receivedAt;
+        if (time >= (metricTimes.get(legKey) ?? -1)) { metrics[legKey] = leg; metricTimes.set(legKey, time); }
       }
       const windows = Object.fromEntries([...entry.history].flatMap(([hours, slot]) => slot.value ? [[hours, slot.value]] : []));
       if (Object.keys(windows).length) history[key] = windows;
     }
-    if (progress.deferred) this.failure = '部分组合长时间未取得完整数据，已继续检查其余组合，缺失数据稍后重试。';
+    for (const subscriber of this.subscribers) {
+      let failed = 0, deferred = false;
+      const reasons = new Set<string>();
+      for (const [key, entry] of issues) {
+        if (!subscriber.pairs.has(key)) continue;
+        const slots = this.slots(entry, subscriber.requirements);
+        if (slots.some(slot => slot?.failure)) {
+          failed++;
+          for (const slot of slots) if (slot?.failure) reasons.add(slot.failure);
+        }
+        if (entry.deferred && slots.some(slot => !slot?.terminal)) deferred = true;
+      }
+      subscriber.warning = [
+        failed ? `筛选数据有 ${failed} 对读取失败（${[...reasons].join('、')}），结果可能不完整，稍后自动重试。` : '',
+        deferred ? '部分组合长时间未取得完整数据，已继续检查其余组合，缺失数据稍后重试。' : '',
+      ].filter(Boolean).join(' ');
+    }
     this.report = { schemaVersion: 1, generatedAt: this.generatedAt, metrics, history, progress, ...(this.storageError ? { storageError: this.storageError } : {}) };
   }
   private publish() {
     for (const subscriber of this.subscribers) if (subscriber.active) {
       if (this.report && subscriber.delivered !== this.report) { subscriber.delivered = this.report; subscriber.options.onData(this.report); }
-      subscriber.options.onError(this.failure);
+      subscriber.options.onError(this.failure || subscriber.warning || '');
       subscriber.options.onLoading(Boolean(this.request || this.waiting.size));
     }
   }
@@ -341,6 +366,16 @@ export class PerpetualScannerDataCache {
     this.batch = { items };
     void this.load(this.batch, demands);
   };
+  private fail(key: string, entry: Entry, needed: ScannerDataRequirements, failure: string, isolated = false) {
+    const receivedAt = this.now(), reason = `${failure}，保留上次数据并稍后重试`;
+    const state = { receivedAt, nextReadAt: receivedAt + FAILURE_MS, terminal: true, failure, isolated };
+    if (needed.metrics) entry.metrics = { ...state, value: Object.fromEntries([entry.pair.longKey, entry.pair.shortKey]
+      .map(leg => [leg, failedLeg(leg, reason, entry.metrics?.value?.[leg])])) };
+    for (const hours of needed.historyHours) entry.history.set(hours, { ...state,
+      value: failedWindow(hours, reason, entry.history.get(hours)?.value) });
+    this.waiting.delete(key);
+    this.lastBuild = -Infinity;
+  }
   private async load(batch: Batch, demands: Map<string, Demand>) {
     const owner = [...this.subscribers].find(subscriber => subscriber.active && subscriber.pairs.size);
     if (!owner) return;
@@ -362,41 +397,58 @@ export class PerpetualScannerDataCache {
     const request = { controller, timeout: this.schedule(() => { timedOut = true; controller.abort(); }, 12_000) };
     this.request = request; this.publish();
     try {
-      const report = await Promise.race([owner.options.load({ pairs, ...requirements }, controller.signal),
-        new Promise<never>((_resolve, reject) => controller.signal.addEventListener('abort', () => reject(Error('Scanner read aborted')), { once: true }))]);
-      if (this.request !== request || controller.signal.aborted) return;
-      if (!isPerpetualScannerDataReport(report)) throw Error('Invalid scanner cache report');
+      const body = (pairs: ScannerDataPair[]) => ({ pairs, ...requirements });
+      const results = await readPairBatches(pairs, controller.signal, body,
+        part => owner.options.load(body(part), controller.signal), isPerpetualScannerDataReport, this.budget);
+      if (this.request !== request || (controller.signal.aborted && !timedOut)) return;
+      const byKey = new Map([...results].map(([pair, result]) => [scannerDataPairKey(pair), result]));
+      const storageErrors = new Set<string>();
       // Resolve all shared legs before any totals are merged or published.
       for (const [key, { entry }] of batch.items) {
         if (this.entries.get(key) !== entry) continue;
+        const result = byKey.get(key);
+        if (!result || !('report' in result)) continue;
+        const { report } = result;
+        this.generatedAt = Math.max(this.generatedAt, report.generatedAt);
+        if (report.storageError) storageErrors.add(report.storageError);
         for (const value of Object.values(report.history[key] ?? {})) {
           this.observeListing(entry.pair.longKey, value.longListedAt, report);
           this.observeListing(entry.pair.shortKey, value.shortListedAt, report);
         }
       }
       const now = this.now(), currentDemands = this.demands(true);
-      this.generatedAt = Math.max(this.generatedAt, report.generatedAt); this.storageError = report.storageError ?? ''; this.failure = '';
+      this.storageError = [...storageErrors].join(' ');
       for (const [key, item] of batch.items) {
         const entry = this.entries.get(key);
         if (!entry || entry !== item.entry) { batch.items.delete(key); continue; }
         const needed = requested.get(key);
         if (!needed) continue;
+        const result = byKey.get(key)!;
+        if ('error' in result) {
+          this.fail(key, entry, needed, result.error, result.isolated);
+          continue;
+        }
+        const { report } = result;
         this.waiting.delete(key);
         if (needed.metrics) {
-          const legs = [entry.pair.longKey, entry.pair.shortKey].map(legKey => {
+          const keys = [entry.pair.longKey, entry.pair.shortKey];
+          const failure = keys.some(key => !report.metrics[key]) ? '合约指标未返回' : undefined;
+          const legs = keys.map(legKey => {
             if (report.metrics[legKey]) return report.metrics[legKey];
             return failedLeg(legKey, '接口未返回该合约指标', entry.metrics?.value?.[legKey]);
           });
           const terminal = legs.every(leg => leg.status !== 'pending' || Boolean(leg.error));
           const value = Object.fromEntries(legs.map(leg => [leg.key, mergeLeg(entry.metrics?.value?.[leg.key], leg)]));
           if (entry.metrics?.value && legs.some(leg => leg.status !== 'ready' || leg.error || leg.volume24h.error || leg.openInterest.error)) this.lastBuild = -Infinity;
-          entry.metrics = { value, terminal, nextReadAt: now + (terminal ? PERPETUAL_MARKET_METRICS_REFRESH_MS : POLL_MS), receivedAt: now };
+          entry.metrics = { value, terminal, failure, nextReadAt: now + (terminal ? PERPETUAL_MARKET_METRICS_REFRESH_MS : POLL_MS), receivedAt: now };
         }
         for (const hours of needed.historyHours) {
-          const incoming = report.history[key]?.[hours] ?? failedWindow(hours, '接口未返回该组合窗口', entry.history.get(hours)?.value);
+          const window = report.history[key]?.[hours];
+          const incoming = window ?? failedWindow(hours, '接口未返回该组合窗口', entry.history.get(hours)?.value);
           const terminal = incoming.status !== 'pending';
           if (entry.history.get(hours)?.value?.status === 'ready' && incoming.status !== 'ready') this.lastBuild = -Infinity;
-          entry.history.set(hours, { value: rememberListings(mergeWindow(entry.history.get(hours)?.value, incoming), entry.pair), terminal, nextReadAt: now + (terminal ? HISTORY_REFRESH_MS : POLL_MS), receivedAt: now });
+          entry.history.set(hours, { value: rememberListings(mergeWindow(entry.history.get(hours)?.value, incoming), entry.pair),
+            terminal, failure: window ? undefined : '历史窗口未返回', nextReadAt: now + (!window ? FAILURE_MS : terminal ? HISTORY_REFRESH_MS : POLL_MS), receivedAt: now });
         }
         const effective = currentDemands.get(key)?.requirements ?? emptyRequirements();
         if (this.slots(entry, effective).every(slot => slot?.terminal)) {
@@ -441,15 +493,9 @@ export class PerpetualScannerDataCache {
         if (!entry || entry !== item.entry) continue;
         const needed = requested.get(key);
         if (!needed) continue;
-        const reason = '筛选数据读取失败，保留上次数据并稍后重试';
-        if (needed.metrics) entry.metrics = { ...entry.metrics, nextReadAt: 0, terminal: true, receivedAt: this.now(),
-          value: Object.fromEntries([entry.pair.longKey, entry.pair.shortKey].map(legKey => [legKey, failedLeg(legKey, reason, entry.metrics?.value?.[legKey])])) };
-        for (const hours of needed.historyHours) entry.history.set(hours, { ...entry.history.get(hours), nextReadAt: 0, terminal: true, receivedAt: this.now(),
-          value: failedWindow(hours, reason, entry.history.get(hours)?.value) });
-        this.waiting.delete(key);
-        this.postpone(entry, needed, FAILURE_MS, true);
+        this.fail(key, entry, needed, timedOut ? '请求超时' : '筛选数据读取失败');
       }
-      this.failure = '筛选数据暂时无法更新，已继续检查其余组合，稍后重试。'; this.batch = null; this.rebuild();
+      this.batch = null; this.rebuild();
     } finally {
       this.cancel(request.timeout);
       if (this.request === request) { this.request = null; this.batch = null; this.publish(); queueMicrotask(this.pump); }
@@ -461,6 +507,7 @@ export class PerpetualScannerDataCache {
     if (request) { this.cancel(request.timeout); request.controller.abort(); }
     this.cancel(this.timer); this.timer = undefined;
     this.batch = null; this.waiting.clear(); this.entries.clear(); this.listings.clear();
+    this.budget = pairReadBudget();
     this.failure = '筛选数据不可用，重新进入后核对。';
     this.generatedAt = 0; this.storageError = ''; this.lastReadAt = -Infinity;
     this.invalidateDemands(); this.rebuild(); this.publish();

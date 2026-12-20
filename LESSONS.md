@@ -374,6 +374,8 @@ Node 24.15 上，`AbortSignal.any()` 的来源里只要有一个长期存在的�
 
 ### L208：链上数量和盘口数量须分别核对最小单位
 
+同一交易所的不同协议也可能使用不同数量单位。2026-12-20 核对 Kraken 线性永续 FLOKI，REST 负精度的数量已展开，Unified WS 仍是批数。在 0.00001588 的同价位，WS 53,419 批与 REST 53,419,000 币一致。用原始批数校验 CRC32 后，按两套接口的数量步长比换算一次。见 [Kraken 回归](test/crossex-kraken.test.ts) 与[公开实测记录](docs/reviews/2026-12-20-crossex-four-venues.md)，未使用真实账户。
+
 跨所接口的下单单位与盘口单位要分别核实。2026-12-20 对齐交易所、合约、源毫秒与价位，CrossEx 和 OKX 的 BTC USDT 卖一同时为 13.45 张，每张 0.01 BTC，深度为 0.1345 BTC。Gate 的 BTW 同样按原生张数推送，每张 100 BTW。用不同面值覆盖高估、低估，换规格后等新帧，避免乘两次。见 [CrossEx 执行行情测试](test/crossex-ws.test.ts)，只读公开数据与隔离替身。
 
 原生合约要同时核对 REST 与 WS 的数量协议。2026-12-20 在 Gate 公开的 `BTW_USDT` 上对照，默认请求把不足一张的数量截为 0，协商 `X-Gate-Size-Decimal: 1` 后可读出 0.2 张，乘 100 得 20 BTW。不能删掉零档假装盘口完整。无损 JSON 还会把 Bybit 数字成功码转成文本，需从原始响应验证成功码及行情，不能只用组装好的 Quote 测定价。见 [CrossEx 行情回归](test/crossex-pricing.test.ts) 与[推送回归](test/crossex-books.test.ts)，未连接真实账户。

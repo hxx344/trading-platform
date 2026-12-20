@@ -138,7 +138,8 @@ export function metricRegistrationPairs(pairs: ScannerDataPair[], rejected?: Rea
   if (!rejected?.size) return result;
   // Keep the initial registrations on their own retry clocks. If their
   // common peer disappeared, cover the stranded legs through other real
-  // candidates. At most one extra registration per stranded leg, no recursion.
+  // candidates. Keep rejected alternatives subscribed for their normal
+  // backoff, but only count an unblocked alternative as covering a leg.
   const primary = new Set(result), missing = new Set<string>();
   for (const pair of primary) if (rejected.has(scannerDataPairKey(pair))) {
     missing.add(pair.longKey); missing.add(pair.shortKey);
@@ -150,6 +151,7 @@ export function metricRegistrationPairs(pairs: ScannerDataPair[], rejected?: Rea
     if (!missing.size) break;
     if (primary.has(pair) || (!missing.has(pair.longKey) && !missing.has(pair.shortKey))) continue;
     result.push(pair);
+    if (rejected.has(scannerDataPairKey(pair))) continue;
     missing.delete(pair.longKey); missing.delete(pair.shortKey);
   }
   return result;

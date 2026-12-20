@@ -158,6 +158,35 @@ test('a rejected common venue cannot strand the other two venues in a metrics-on
   assert.equal(f.errors.at(-1), ''); f.feed.stop();
 });
 
+test('four venues with two invalid directories find the healthy alternative without retry oscillation', async () => {
+  const keys = ['a:X', 'b:X', 'c:X', 'd:X'];
+  const pairs = keys.flatMap((longKey, i) => keys.slice(i + 1).map(shortKey => ({ base: 'X', longKey, shortKey })));
+  const rejected = new Set(['a:X', 'c:X']);
+  const f = fixture(async request => {
+    if (request.pairs.some(p => rejected.has(p.longKey) || rejected.has(p.shortKey))) throw Object.assign(Error('directory'), { status: 400 });
+    return response(request);
+  });
+  const select = () => {
+    const next = metricRegistrationPairs(pairs, new Set(f.reports.at(-1)?.rejectedMetrics));
+    f.feed.setSelection(next, { metrics: true, historyHours: [] }, true);
+    return next.map(scannerDataPairKey);
+  };
+  select(); f.feed.setActive(true); await settle();
+  select(); await settle();
+  const stable = select(); await settle();
+  assert.equal(stable.length, 6);
+  const { metrics } = f.reports.at(-1);
+  assert.deepEqual(keys.map(k => metrics[k].status), ['error', 'ready', 'error', 'ready']);
+  const count = f.requests.length;
+  assert.deepEqual(select(), stable); await settle();
+  assert.equal(f.requests.length, count);
+  await f.time.advance(59_999);
+  assert.equal(f.requests.length, count + 1, 'only the healthy pair refreshed at 30 seconds');
+  rejected.clear(); await f.time.advance(1);
+  assert.equal(select().length, 2);
+  assert.equal(f.errors.at(-1), ''); f.feed.stop();
+});
+
 for (const mode of ['429', 'timeout', 'omitted']) test('split peer failure cannot hide a successful shared metric: ' + mode, async () => {
   const ab = pair(0), ac = { ...ab, shortKey: 'c:C0' };
   const f = fixture(async request => {

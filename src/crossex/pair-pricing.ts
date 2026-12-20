@@ -519,6 +519,8 @@ export function computePairPricing(
   const totalNotB = (opening ? existingB.plus(remainingB) : D.max(0, existingB.minus(remainingB))).times(qB.mark).times(effFxB);
   const limPxA = new D(result.gateLimit ?? qA.mark);
   const limPxB = new D(result.shortLimit ?? qB.mark);
+  const worstPxA = D.max(qA.mark, limPxA, sideA === 'SELL' ? qA.bid : '0');
+  const worstPxB = D.max(qB.mark, limPxB, sideB === 'SELL' ? qB.bid : '0');
   const limNotA = opening ? remaining.times(limPxA).times(effFxA) : new D(0);
   const limNotB = opening ? remainingB.times(limPxB).times(effFxB) : new D(0);
 
@@ -560,8 +562,6 @@ export function computePairPricing(
       if (!needA || !needB) {
         result.errors.push('无法核实已有仓位或计划仓位的保证金档位');
       }
-      const worstPxA = D.max(qA.mark, limPxA, sideA === 'SELL' ? qA.bid : '0');
-      const worstPxB = D.max(qB.mark, limPxB, sideB === 'SELL' ? qB.bid : '0');
       const worstTierA = pickTierForNotional(tiersA, existingA.times(qA.mark).plus(remaining.times(worstPxA)).times(effFxA));
       const worstTierB = pickTierForNotional(tiersB, existingB.times(qB.mark).plus(remainingB.times(worstPxB)).times(effFxB));
       if (!worstTierA || new D(levA).gt(D.min(mA.maxLeverage, worstTierA.maxLeverage))) {
@@ -595,8 +595,8 @@ export function computePairPricing(
   if (koreaPair(pair)) {
     if (Math.abs(qA.markAt - qB.markAt) > 2000) result.errors.push('两腿标记价时间差超过 2 秒');
     const maxFirst = plan.korea?.maxNakedUsd;
-    if (maxFirst && (!fxA || !fxB || (makerLeg === 'A' ? nextA.mul(D.max(qA.mark, limPxA)).mul(fxA)
-      : nextB.mul(D.max(qB.mark, limPxB)).mul(fxB)).gt(maxFirst))) {
+    if (maxFirst && (!fxA || !fxB || (makerLeg === 'A' ? nextA.mul(worstPxA).mul(fxA)
+      : nextB.mul(worstPxB).mul(fxB)).gt(maxFirst))) {
       result.errors.push('首腿本批名义额超过未对冲上限，请降低每批上限');
     }
     if (opening) {

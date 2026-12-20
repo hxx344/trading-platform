@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type Decimal from '../vendor/decimal.mjs';
 import { ContractError } from '../contracts.ts';
 import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
-import { OrderEvidence, OrderRejected } from './client.ts';
+import { makerBase, OrderEvidence, OrderRejected } from './client.ts';
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { currentMarks, fundingDeadline, koreaSession, koreaView } from './korea.ts';
@@ -14,7 +14,7 @@ import { D, isFlat, matchedPairPositions, requireCurrent, requireOwned, requireT
 import { conflict, flat, type Book, type Ledger } from './ledger.ts';
 import type { Market, Quote, Tier } from './market.ts';
 import {
-  accountLevFor,
+  accountLevFor, accountPosFor,
   accountMaxLevFor,
   accountRisksFor,
   closeOrderSide,
@@ -539,6 +539,16 @@ function repairMetrics(input: ComputeRebalanceInput, base: RebalanceMetrics, rep
     reduceOnly, estimatedNotionalUsd: qty.mul(usdPrice).toFixed(2), limitPrice: px.toFixed() };
 }
 
+// 只使用当前账户快照的持仓标识，不将交易所原始持仓号下发。
+export function rebalancePositionVersion(account: Account, pair: PairConfig) {
+  const identities = makerBase(account)?.positionsBySymbol;
+  if (koreaPair(pair) && (!account.positionVersion || (identities && [pair.legA, pair.legB].some(leg =>
+      !new D(accountPosFor(account, leg.symbol)).isZero() && !identities[leg.symbol])))) {
+    throw conflict('持仓身份缺失，请刷新后重新核实');
+  }
+  return account.positionVersion;
+}
+
 export function assertRebalancePreviewReady(metrics: RebalanceMetrics, hasPendingLeverage: boolean) {
   if (!metrics.ready || !metrics.needsRebalance || !metrics.orderQty || !metrics.targetSymbol ||
       !metrics.orderSide || !metrics.limitPrice || !metrics.targetLeg || metrics.action === 'none') {
@@ -989,7 +999,7 @@ export async function executeRebalance(
     const [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
     requireCurrent(account, now());
     requireOwned(book.state, account, now());
-    if (preview && koreaPair(pair) && account.positionVersion !== opts.positionVersion) {
+    if (preview && koreaPair(pair) && rebalancePositionVersion(account, pair) !== opts.positionVersion) {
       throw conflict('调仓预览已失效，请重新预览');
     }
     // 配比依赖两腿标记价，非下单腿可以没有深度，但不能借用已切换的原生合约。

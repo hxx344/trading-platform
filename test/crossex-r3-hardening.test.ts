@@ -1572,7 +1572,12 @@ test('P1-16/P1-18: pair-pricing USD 价差/Maker 夹紧/费用/L227 双腿最小
   for (const attempted of [{ ...EWY_PAIR, ratio: '3.01' }, { ...EWY_PAIR, legA: EWY_PAIR.legB, legB: EWY_PAIR.legA }]) {
     await assert.rejects(svc.rebalancePreview({ pair: attempted }, 'tester'), /原组合/);
   }
-  const abandoned = await svc.rebalancePreview({ pair: EWY_PAIR, repair: 'hedge' }, 'tester');
+  positionVersion = undefined;
+  await assert.rejects(svc.rebalancePreview({ pair: EWY_PAIR, repair: 'reduce' }, 'tester'), /持仓身份缺失/);
+  positionVersion = 'v1';
+  const [abandoned, independent] = await Promise.all(['tester', 'other'].map(subject =>
+    svc.rebalancePreview({ pair: EWY_PAIR, repair: 'hedge' }, subject)));
+  assert.notEqual(independent.previewId, abandoned.previewId);
   markB = '50';
   await assert.rejects(svc.rebalancePreview({ pair: EWY_PAIR, repair: 'reduce' }, 'tester'));
   await assert.rejects(svc.command('rebalance', { confirm: true, requestId: 'ewy-abandoned', previewId: abandoned.previewId }, 'tester'), /预览已失效/);
@@ -1581,7 +1586,7 @@ test('P1-16/P1-18: pair-pricing USD 价差/Maker 夹紧/费用/L227 双腿最小
     positionVersion = 'v1';
     const preview = await svc.rebalancePreview({ pair: EWY_PAIR, repair }, 'tester');
     positionVersion = repair === 'hedge' ? undefined : 'v2';
-    await assert.rejects(svc.command('rebalance', { confirm: true, requestId: 'ewy-reused-' + repair, previewId: preview.previewId }, 'tester'), /预览已失效/);
+    await assert.rejects(svc.command('rebalance', { confirm: true, requestId: 'ewy-reused-' + repair, previewId: preview.previewId }, 'tester'), /预览已失效|持仓身份缺失/);
   }
   assert.equal(rebPlaces, 0);
   positionVersion = 'v1';
@@ -2558,6 +2563,7 @@ test('KORU/EWY 挂单部分成交立即撤余，反向挂单守每批上限，�
         const original = orders.get(intent.text)!;
         assert.equal(id, original.id);
         if (mode === 'funding') {
+          assert.equal(now - start, 50);
           orders.set(intent.text, { ...original, terminal: true, status: 'CANCELLED' });
           return;
         }
@@ -2590,6 +2596,9 @@ test('KORU/EWY 挂单部分成交立即撤余，反向挂单守每批上限，�
         },
         async lookup(intent) {
           const order = orders.get(intent.text);
+          if (mode === 'funding' && now > start + 50 && !canceled && order) {
+            return { ...order, terminal: true, status: 'FILLED', filled: intent.qty, average: intent.price };
+          }
           if (mode === 'late-ws' && order && !order.terminal && !canceled) {
             rt.link!.notify!('usertrades', { text: intent.text, order_id: order.id, transaction_id: '446', symbol: A,
               exchange_type: 'BINANCE', create_time: String(now), side: 'SELL', qty: '4', price: intent.price }, now);
@@ -2714,6 +2723,12 @@ test('KORU/EWY 只减和补齐的方向、指数、资金费周期、限额与�
     }
   }
   account.assetPrices = { USDT: '1' };
+  const betterBid = { ...market, gate: { ...market.gate, bid: '101', ask: '101.01',
+    bids: [['101','100']] as [string,string][], asks: [['101.01','100']] as [string,string][] } };
+  for (const maxNakedUsd of [1005,1010]) {
+    const protectedFok = computePairPricing(betterBid, basePlan({ slippageBps: '100', korea: { maxNakedUsd } }), account, {}, now);
+    assert.equal(protectedFok.errors.some(e => e.includes('未对冲上限')), maxNakedUsd === 1005);
+  }
   market.gate.nextFunding = now + 100;
   const bounded = computePairPricing(market, basePlan({ korea: { maxCarryBps: 25 } }), account, {}, now);
   assert.equal(bounded.expiresAt, now + 100);
@@ -2775,9 +2790,10 @@ test('KORU/EWY 半日市调仓 10/60 后冷却，按核实缺口续调，复核�
 
 test('KORU/EWY 周期源过期或格式异常不参与授权，收益门槛不使用舍入后的展示费用', async () => {
   const pair = EWY_PAIR, now = Date.now();
-  for (const [value, age, expected] of [[8,0,8],['4',0,4],[true,0,undefined],[[1],0,undefined],[1,86400,undefined]] as const) {
+  for (const [value, age, expected, symbol] of [[8,0,8],['4',0,4],[true,0,undefined],[[1],0,undefined],[1,86400,undefined],
+    [1,0,undefined,'KORUUSDT '],[1,0,undefined,' '],[1,0,undefined,'koruusdt']] as const) {
     const feed = createMarket(async url => {
-      const data = String(url).includes('fundingInfo') ? [{ symbol: 'KORUUSDT', fundingIntervalHours: value }]
+      const data = String(url).includes('fundingInfo') ? [{ symbol: symbol ?? 'KORUUSDT', fundingIntervalHours: value }]
         : String(url).includes('premiumIndex') ? { symbol: 'KORUUSDT', markPrice: '100', indexPrice: '101', time: now,
           lastFundingRate: '0.001', nextFundingTime: now + 1800000 } : [];
       return Response.json(data, { headers: { Age: String(age) } });

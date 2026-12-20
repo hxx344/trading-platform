@@ -365,7 +365,8 @@ function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: R
         funding.at <= Date.now() + 1000 && funding.at + 60000 > Date.now() &&
         funding.data.every(r => {
           const h = integer(r?.fundingIntervalHours);
-          return typeof r?.symbol === 'string' && !!r.symbol && Number.isInteger(h) && h >= 1 && h <= 24;
+          return typeof r?.symbol === 'string' && /^[\p{L}\p{N}_.-]+$/u.test(r.symbol) &&
+            r.symbol.toUpperCase() === r.symbol && Number.isInteger(h) && h >= 1 && h <= 24;
         })) {
       const matches = funding.data.filter(r => r.symbol === info.symbol);
       if (matches.length <= 1) {

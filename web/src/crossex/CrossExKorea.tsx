@@ -127,7 +127,7 @@ export function KoreaPanel({ vm, state, onExpired }: Props & { onExpired: () => 
       <div className="cx-korea-detail">
         {['KORU', 'EWY'].map((name, i) => {
           const fee = i ? v.fb : v.fa, q = i ? state.market.short : state.market.gate;
-          return <span key={i}>{name} · 指数 {num(q.indexPrice, 6)} · {q.intervalHours ?? '—'} h · 下期 {value(fee.next, 4)} USD · 日计 {value(fee.day, 4)} USD · 累计 {num(state.account && now - state.account.at < 6000 ? state.account.positionDetailsBySymbol?.[i ? EWY : KORU]?.fundingFee : null, 4)} USDT</span>;
+          return <span key={i}>{name} · 指数 {num(q.indexPrice, 6)} · {(q.intervalUntil ?? Infinity) > now ? q.intervalHours ?? '—' : '—'} h · 下期 {value(fee.next, 4)} USD · 日计 {value(fee.day, 4)} USD · 累计 {num(state.account && now - state.account.at < 6000 ? state.account.positionDetailsBySymbol?.[i ? EWY : KORU]?.fundingFee : null, 4)} USDT</span>;
         })}
         <span>日内有效倍数估计 {num(beta, 3)} · 常规时段约每 10 秒采样，至少 12 组指数收益，最多 89 组。跨日或断流重算，仅供观察。</span>
         <span>扣一天资金费后空间 {value(edge && v.carry ? edge.minus(v.carry) : null)} bp · 按当期费率可覆盖 {edge && edge.gt(0) && v.carry?.gt(0) ? value(edge.div(v.carry), 1) + ' 天' : '—'}</span>

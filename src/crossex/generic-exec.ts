@@ -136,6 +136,7 @@ async function resolvePendingOrder(
   client: CrossExClient,
   opts?: {
     waitMs?: number;
+    cancelBy?: number;
     cancelNow?: boolean;
     shouldStop?: () => boolean;
     sleep?: (ms: number) => Promise<void>;
@@ -162,7 +163,8 @@ async function resolvePendingOrder(
     }
   };
   if (waitMs > 0) {
-    const deadline = (!opts?.cancelNow && book.state.job?.hedgeCheck ? book.state.pendingAt ?? now() : now()) + waitMs;
+    const from = !opts?.cancelNow && book.state.job?.hedgeCheck ? book.state.pendingAt ?? now() : now();
+    const deadline = Math.min(from + waitMs, opts?.cancelBy ?? Infinity);
     let cancelAttempts = 0;
     let cancelNextAt = 0;
     let lastCancelAt = 0;
@@ -170,7 +172,8 @@ async function resolvePendingOrder(
     while (true) {
       // 成交推送可能领先查询。仅按已绑定的原号撤余，仍等终态核账后才对冲。
       const known = book.evidence.pendingId;
-      if (korea && known && book.evidence.pendingPositive && !book.evidence.pendingIdentityConflict && !cancelAttempts) {
+      if (korea && known && !book.evidence.pendingIdentityConflict && !cancelAttempts &&
+          (book.evidence.pendingPositive || opts?.shouldStop?.() || now() >= deadline)) {
         cancelAttempts++;
         lastCancelAt = now();
         cancelNextAt = lastCancelAt + 1000;
@@ -227,7 +230,8 @@ async function resolvePendingOrder(
         }
         break;
       }
-      const waitStepMs = lookupFailed ? 500 : (lastCancelAt > 0 ? 250 : 500);
+      const backoff = lookupFailed ? 500 : (lastCancelAt > 0 ? 250 : 500);
+      const waitStepMs = korea && !stopNow ? Math.min(backoff, Math.max(0, deadline - now())) : backoff;
       // 仅在尚未进入撤单/停止且本轮查单正常时使用可打断睡眠以便即时唤醒首次撤单；
       // 进入 stopNow 或 lookupFailed 后的轮询必须走真实定时等待，避免 0ms 空转刷查单（#88 P1-1）。
       await (stopNow || lookupFailed ? pollSleep(waitStepMs) : interruptibleSleep(waitStepMs));
@@ -268,7 +272,7 @@ async function submitAndWait(
   runtime: Runtime,
   intent: Intent,
   guard: () => void,
-  opts?: { waitMs?: number; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void> },
+  opts?: { waitMs?: number; cancelBy?: number; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void> },
 ): Promise<Order> {
   const { book, now, client } = runtime;
   // P2-28: 先校验连接与构造客户端再落盘 pending，避免凭据/锁失效造成确定未发单被误留 pending。
@@ -614,6 +618,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           || market.isBookCurrent?.(freshMarket.short) === false) throw conflict('首腿发送条件失效');
       }, {
         ...(makerMode ? { waitMs: Math.min(MAKER_TTL_MS, (job.plan.korea?.maxNakedSec ?? 45) * 1000) } : {}),
+        cancelBy: korea && opening && plan.korea ? pricing.expiresAt : undefined,
         shouldStop: () => {
           // 条件挂单不跨过当前盘口、账户和基差的有效期，重挂要重新计算。
           if (korea && opening && plan.korea && now() >= pricing.expiresAt) reprice = true;

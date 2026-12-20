@@ -59,6 +59,7 @@ import {
   MAX_CONSECUTIVE_ZERO_FILLS,
   parseRebalanceConfig,
   resolvePendingRebalance,
+  rebalancePositionVersion,
   verifyHandoffRebalanceConflict,
   verifyMissingRebalance,
 } from './rebalance.ts';
@@ -235,7 +236,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   const previews = new Map<string, { subject: string; revision: number; view: Preview }>();
   const balancePreviews = new Map<string, { subject: string; revision: number; view: BalancePreview }>();
   const rebalancePreviews = new Map<string, { subject: string; revision: number; view: RebalancePreview; positionVersion?: string }>();
-  let rebalanceRead = 0;
+  const rebalanceReads = new Map<string, symbol>();
   const catalogSvc = createCatalog();
   const currentActivePair = (override?: PairConfig): PairConfig => {
     if (override) return override;
@@ -591,7 +592,13 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   async function rebalancePreview(raw: unknown, subject: string): Promise<RebalancePreview> {
     await ready;
     if (blocked() || active(book.state) || commanding || working) throw conflict('存在在途任务或待核委托，暂不能预览调仓');
-    const generation = ++rebalanceRead;
+    const generation = Symbol();
+    rebalanceReads.set(subject, generation);
+    try { return await loadRebalancePreview(raw, subject, generation); }
+    finally { if (rebalanceReads.get(subject) === generation) rebalanceReads.delete(subject); }
+  }
+
+  async function loadRebalancePreview(raw: unknown, subject: string, generation: symbol): Promise<RebalancePreview> {
     for (const [id, item] of rebalancePreviews) {
       if (item.subject === subject || item.view.expiresAt <= now()) rebalancePreviews.delete(id);
     }
@@ -630,9 +637,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       revision,
       metrics,
     };
-    if (generation !== rebalanceRead) throw conflict('调仓预览已失效，请重新预览');
+    if (generation !== rebalanceReads.get(subject)) throw conflict('调仓预览已失效，请重新预览');
     if (rebalancePreviews.size >= 32) throw conflict('预览较多，请稍后重试');
-    rebalancePreviews.set(view.previewId, { subject, revision, view: structuredClone(view), positionVersion: account.positionVersion });
+    rebalancePreviews.set(view.previewId, { subject, revision, view: structuredClone(view), positionVersion: rebalancePositionVersion(account, pair) });
     return view;
   }
 

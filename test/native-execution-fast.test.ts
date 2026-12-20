@@ -285,10 +285,10 @@ for (const venue of ['binance', 'bybit'] as const) {
       warm();
       const id = h.ex.confirm(command(plan.id), SESSION).job.id;
       const read = () => depth.read(venue, symbol, new AbortController().signal);
-      if (venue === 'binance') sockets[0]!.push({ ...bn(11), a: [] });
-      else sockets[1]!.push({ ...by(21), data: { ...by(21).data, b: [] } });
+      if (venue === 'binance') sockets[0]!.push({ ...bn(11, START - 1), a: [] });
+      else sockets[1]!.push({ ...by(21, START - 1), data: { ...by(21).data, b: [] } });
       await assert.rejects(read(), { code: 'quote_incomplete' });
-      counts.bn++; counts.by++;
+      counts.bn++; counts.by++; counts.now++;
       await assert.rejects(read(), { code: 'quote_incomplete' });
       await h.ex.tickJobs();
       assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [0,0]);
@@ -304,7 +304,8 @@ test('同序号冲突、本地连接数达到上限后的 REST 快照倒退都�
   try {
     const read = (s: string) => depth.read('binance', s, new AbortController().signal);
     const request = read(symbol);
-    sockets[0]!.push({ ...bn(), a: [['99200', '1']] });
+    // WS stamp is 1 ms later, but a different book with the same sequence is still a conflict.
+    sockets[0]!.push({ ...bn(10, START + 1), a: [['99200', '1']] });
     await assert.rejects(request, { code: 'quote_incomplete' });
     for (let i=0; i<32; i++) await read('COIN' + i + 'USDT');
     const full = await read('OVERUSDT');
@@ -414,4 +415,36 @@ test('推送与常规轮询共用节流时间，失败后不紧接着重复拉�
     ms = 5990; await rules.tick();
     assert.deepEqual(previews, [4990,5990]);
   } finally { h.ex.close(); h.dispose(); }
+});
+
+test('更高序号的空侧 REST 即使时间倒退仍撤销已借出盘口，同序补包不能复活', async () => {
+  let id = 10, at = START, empty = false;
+  const depth = createNativeDepth({ now: () => START, socket: () => { throw Error('REST only'); },
+    fetchImpl: async () => Response.json({ lastUpdateId: id, E: at, bids: bn().b, asks: empty ? [] : bn().a }) });
+  const read = () => depth.read('binance', symbol, new AbortController().signal);
+  try {
+    const first = await read();
+    id++; at--; empty = true;
+    await assert.rejects(read(), { code: 'quote_incomplete' });
+    assert.throws(() => depth.latest(first), { code: 'quote_incomplete' });
+    assert.throws(() => depth.sweep(first, 'buy', '0.01'), { code: 'quote_incomplete' });
+    empty = false; at = START + 1;
+    await assert.rejects(read(), { code: 'quote_incomplete' });
+    id++;
+    assert.equal((await read()).sequence, id);
+  } finally { depth.close(); }
+});
+
+test('订阅启动帧落后于 REST 时只保留内部基线，直到推送追上且更新', async () => {
+  const { depth, sockets } = feed();
+  try {
+    const rest = await depth.read('bybit', symbol, new AbortController().signal);
+    sockets[0]!.push(by(19, START-1));
+    assert.equal(depth.latest(rest), rest);
+    sockets[0]!.push({ ...by(20), type: 'delta' });
+    sockets[0]!.push({ ...by(21), type: 'delta' });
+    const current = depth.latest(rest);
+    assert.equal(current.sequence, 22);
+    assert.equal(depth.sweep(current, 'sell', '0.01')!.source, 'ws');
+  } finally { depth.close(); }
 });

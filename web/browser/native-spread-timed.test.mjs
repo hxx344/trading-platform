@@ -211,5 +211,12 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   assert.deepEqual(writes.map(([path]) => path.split('/').at(-1)), ['start', 'stop', 'start']);
   for (const [, body] of writes) assert.match(body.requestId, /^exec-v1-/);
   await layout(page, '390-progress', closing);
+  const prices = batch.locator('td[data-label="价格保护界限"] > span');
+  assert.equal(await prices.count(), 2);
+  assert.ok(await prices.evaluateAll(items => items.every(item => {
+    const range = document.createRange();
+    range.selectNodeContents(item.firstChild);
+    return range.getClientRects().length === 1;
+  })), '手机端保护价不能拆行');
   await layout(page, '390-empty', batch);
 });

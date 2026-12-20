@@ -92,7 +92,8 @@ export function createNativeDepth({ now = Date.now, fetchImpl = fetch, socket = 
   function sweepIdle() {
     const at = now();
     for (const [key, s] of streams) {
-      if (at < s.touched || at - s.touched > 45_000) { drop(s); streams.delete(key); continue; }
+      if (at < s.touched) { drop(s); s.touched = at; continue; }
+      if (at - s.touched > 45_000) { drop(s); streams.delete(key); continue; }
       if (!s.socket) continue;
       if (at - (s.quote?.receivedAt ?? s.opened) > 10_000) { drop(s); continue; }
       if (s.key.startsWith('bybit:') && at - s.lastPing >= 15_000) {
@@ -118,21 +119,28 @@ export function createNativeDepth({ now = Date.now, fetchImpl = fetch, socket = 
       const frame = depthFrame(venue, symbol, raw, ws, ws ? s.frame : undefined, value => { stamp = value; });
       if (!frame) return null;
       if (frame.at > now() + 500) invalid();
-      if (floor && (frame.at < floor.at || frame.seq < floor.seq || (floor.withdrawn && frame.seq === floor.seq))) {
-        if (!ws && s.latest && frame.at <= floor.at && frame.seq <= floor.seq) return null;
-        stamp = undefined;
-        invalid();
-      }
       if (floor && frame.seq === floor.seq && s.latest) {
         const other = evidence.get(s.latest)!.frame;
         const same = (a: Level[], b: Level[]) => a.length === b.length && a.every(([p,q], i) => p === b[i]![0] && q === b[i]![1]);
         if (!same(frame.bids, other.bids) || !same(frame.asks, other.asks)) invalid();
       }
+      if (floor && (frame.at < floor.at || frame.seq < floor.seq || (floor.withdrawn && frame.seq === floor.seq))) {
+        if (s.latest && frame.at <= floor.at && frame.seq <= floor.seq) {
+          // A slow WS subscription can start behind REST. Keep its valid
+          // sequence chain private until it catches up, without publishing it.
+          if (ws) s.frame = frame;
+          return null;
+        }
+        invalid();
+      }
       s.floor = { at: frame.at, seq: frame.seq, withdrawn: false };
       return frame;
     } catch (error) {
-      if (stamp && stamp.at <= now() + 500 && (!floor || (stamp.at >= floor.at && stamp.seq >= floor.seq))) {
-        s.floor = { ...stamp, withdrawn: true };
+      // Event time and update sequence can disagree. A later sequence
+      // revokes the book even if the exchange clock steps backwards.
+      if (stamp && (!floor || stamp.at > floor.at || stamp.seq >= floor.seq)) {
+        const at = stamp.at <= now() + 500 ? stamp.at : 0;
+        s.floor = { at: Math.max(at, floor?.at ?? 0), seq: Math.max(stamp.seq, floor?.seq ?? 0), withdrawn: true };
         drop(s);
       }
       throw error;

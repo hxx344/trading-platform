@@ -253,9 +253,9 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
       <h3>{title} <span className={`execution-badge ${empty ? '' : JOB_BADGE[job.status] ?? ''}`}>{statusText}</span>{job.stopRequested ? <span className="execution-badge">已请求停止</span> : null}{job.holdNewSends ? <span className="execution-badge">恢复中，不再发送新委托</span> : null}{job.peerHalt ? <span className="execution-badge" title={job.peerHalt}>四腿联动停止</span> : null}</h3>
       <p>任务 {job.id.slice(0, 8)} · 创建 {stamp(job.createdAt)} · 最迟 {clock(job.deadlineAt)}（北京时间）{job.batches ? ` · 分 ${job.batches.count} 批，${job.batches.current ? `第 ${job.batches.current} 批` : '未开始'}` : ''}</p>
     </div>{actions.stop ? <button className="button secondary execution-stop" type="button" data-oil-stop={job.id} disabled={busy} onClick={() => onAction(job, 'stop')}><Square size={14} aria-hidden="true" />停止并撤销余单</button> : null}</header>
-    {job.reason ? <p className={empty ? 'muted' : 'execution-job-reason'} role={job.status === 'attention' ? 'alert' : undefined}>{empty && job.endCode === 'lead_unfilled'
+    {job.reason ? <p className={empty ? 'execution-job-info' : 'execution-job-reason'} role={job.status === 'attention' ? 'alert' : undefined}>{empty && job.endCode === 'lead_unfilled'
       ? '首腿在保护价内零成交，未发送对冲腿。' : job.reason}</p> : null}
-    {prepared && prepared.at >= job.createdAt && <p className="muted">受理至首腿准备 {prepared.at - job.createdAt} 毫秒{job.nativeLead?.threshold !== undefined ? ' · 毛价差阈值 ' + job.nativeLead.threshold + '%' : ''}</p>}
+    {prepared && prepared.at >= job.createdAt && <p className="execution-job-info">受理至首腿准备 {prepared.at - job.createdAt} 毫秒{job.nativeLead?.threshold !== undefined ? ' · 毛价差阈值 ' + job.nativeLead.threshold + '%' : ''}</p>}
     <div className="execution-table-wrap"><table className="execution-progress-table">
       <thead><tr><th scope="col">交易腿</th><th scope="col">已成交 / 计划<small>{byQuantity ? '合约数量' : '桶'}</small></th><th scope="col">成交均价<small>USDT</small></th><th scope="col">当前委托 / 策略</th><th scope="col">价格保护界限<small>USDT</small></th></tr></thead>
       <tbody>{job.legs.map((leg, index) => <tr key={index}>
@@ -270,7 +270,7 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
             {leg.orderType === 'local-chase' && leg.operation?.limitPrice ? ` · 委托价 ${leg.operation.limitPrice}` : ''}
             {index === 1 && leg.orderType === 'local-chase' && leg.operation?.limitPrice === null ? ' · 剩余已转市价' : ''}
             {' · 账户 '}{leg.accountId}{strategyText(leg)}</small>{leg.operation?.note ? <small>{leg.operation.note}</small> : null}</td>
-        <td data-label="价格保护界限">{leg.orderType === 'local-chase' && leg.limitPrice ? <>{leg.limitPrice}<small>自填追价界限</small></> : leg.priceBound ?? '—'}{estimate(index)}</td>
+        <td data-label="价格保护界限"><span>{leg.orderType === 'local-chase' && leg.limitPrice ? <>{leg.limitPrice}<small>自填追价界限</small></> : leg.priceBound ?? '—'}{estimate(index)}</span></td>
       </tr>)}</tbody>
     </table></div>
     {actions.strategy ? <div className="execution-reconcile" role="group" aria-label="追价策略核对">

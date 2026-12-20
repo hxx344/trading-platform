@@ -1936,7 +1936,9 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
           && ctx.lighterDepth.bid > 0 && ctx.lighterDepth.ask > 0,
         );
         let pnlBps = 0;
-        if (hasBooks && ctx.entropyDepth && ctx.lighterDepth) {
+        const validEntry = Number.isFinite(pos.entryPriceE) && pos.entryPriceE > 0
+          && Number.isFinite(pos.entryPriceL) && pos.entryPriceL > 0;
+        if (hasBooks && validEntry && ctx.entropyDepth && ctx.lighterDepth) {
           const midE = (ctx.entropyDepth.bid + ctx.entropyDepth.ask) / 2;
           const midL = (ctx.lighterDepth.bid + ctx.lighterDepth.ask) / 2;
           const dirE = pos.side === 'buy' ? 1 : -1;

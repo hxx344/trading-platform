@@ -547,6 +547,10 @@ export function createMorphoRestClient(options: MorphoRestClientOptions = {}): M
             if (nextCursorRaw === null || nextCursorRaw === undefined) {
               break;
             }
+            if (slice.length === 0) {
+              setStreamErr('Morpho REST API 空分页携带后续游标');
+              break;
+            }
             if (typeof nextCursorRaw !== 'string' || !nextCursorRaw.trim()) {
               setStreamErr('Morpho REST API 分页游标格式无效');
               break;

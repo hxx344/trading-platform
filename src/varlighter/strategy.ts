@@ -317,10 +317,11 @@ export function closePosition(position: Position, at: number, spread: Spread, re
  * a_rich 是 A 空头、B 多头。只作参考，不进净盈亏。
  */
 export function fundingEstimate(position: Position, until: number, aHourly: number | null, bHourly: number | null): number | null {
-  if (aHourly === null || bHourly === null) return null;
+  if (aHourly === null || bHourly === null || !Number.isFinite(aHourly) || !Number.isFinite(bHourly)) return null;
   const hours = Math.max(0, until - position.openedAt) / 3_600_000;
   const sign = position.direction === 'a_rich' ? 1 : -1;
-  return sign * aHourly * hours * position.qty * position.aEntry - sign * bHourly * hours * bQtyInA(position) * position.bEntry;
+  const est = sign * aHourly * hours * position.qty * position.aEntry - sign * bHourly * hours * bQtyInA(position) * position.bEntry;
+  return Number.isFinite(est) ? est : null;
 }
 
 type OpenQuote = { deviation: number; spread: Pick<Spread, 'sellA' | 'buyA'> };

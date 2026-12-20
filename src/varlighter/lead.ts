@@ -813,6 +813,7 @@ interface StreamTrackerState {
   lastTick: QuoteTick | null;
   recentTickMonos: number[];
   exchangeLags: number[];
+  cachedExchangeLagMs: number | null;
   ticks: QuoteTick[];
   lastEmittedMid: number | null;
   lastEmittedSegId: number;
@@ -847,6 +848,16 @@ interface SettledRecentEvent {
   monoMs: number;
   leadSource: LeadRefSource;
   venues: Partial<Record<LeadVenue, LeadEventVenueView>>;
+}
+
+function lowerBoundMono(monos: readonly number[], target: number): number {
+  let lo = 0, hi = monos.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (monos[mid]! < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 function upperBound(ticks: readonly QuoteTick[], monoMs: number): number {
@@ -893,6 +904,7 @@ export class LeadTracker {
   readonly startMono: number;
   readonly activeLeads: readonly LeadRefSource[];
   readonly activeVenues: readonly LeadVenue[];
+  private readonly activeSources: readonly LeadSource[];
 
   private finished = false;
   private gridOriginMono: number | null = null;
@@ -904,6 +916,7 @@ export class LeadTracker {
   private readonly lastTriggerMono: Partial<Record<LeadRefSource, number>> = {};
   private readonly pendingEvents = new Set<InternalEvent>();
   private readonly recentSettled: SettledRecentEvent[] = [];
+  private cachedRecentSummary: LeadWatcherRecentRow[] | null = null;
   private readonly onSettled?: (event: PersistLeadEvent) => void;
   private readonly onGridPoint?: (point: PersistLeadGrid) => void;
 
@@ -917,6 +930,7 @@ export class LeadTracker {
     this.onGridPoint = options.onGridPoint;
     this.activeLeads = LEAD_REF_SOURCES.filter(src => Boolean(options.config.leads[src]));
     this.activeVenues = LEAD_VENUES.filter(v => Boolean(options.config.targets[v]));
+    this.activeSources = [...this.activeLeads, ...this.activeVenues];
 
     const mk = (sym: string): StreamTrackerState => ({
       symbol: sym,
@@ -929,6 +943,7 @@ export class LeadTracker {
       lastTick: null,
       recentTickMonos: [],
       exchangeLags: [],
+      cachedExchangeLagMs: null,
       ticks: [],
       lastEmittedMid: null,
       lastEmittedSegId: 0,
@@ -1075,6 +1090,7 @@ export class LeadTracker {
     }
 
     this.recentSettled.push({ monoMs, leadSource: ev.leadSource, venues: venueViews });
+    this.cachedRecentSummary = null;
     this.pruneRecent(monoMs);
 
     this.onSettled?.({
@@ -1101,9 +1117,12 @@ export class LeadTracker {
 
   private pruneRecent(monoMs: number): void {
     const cutoff = monoMs - LEAD_RECENT_WINDOW_MS;
+    let dropped = false;
     while (this.recentSettled.length && (this.recentSettled.length > MAX_RECENT_SETTLED || this.recentSettled[0]!.monoMs < cutoff)) {
       this.recentSettled.shift();
+      dropped = true;
     }
+    if (dropped) this.cachedRecentSummary = null;
   }
 
   /** 推进待判定事件超时、清理 30m 滑窗旧事件并维持 30s 稀疏心跳锚点。 */
@@ -1111,13 +1130,15 @@ export class LeadTracker {
     if (this.finished) return;
     if (this.gridOriginMono !== null) this.advanceAnchors(this.gridIndex(monoMs));
 
-    for (const ev of [...this.pendingEvents]) {
-      if (monoMs < ev.triggerMono + this.config.maxWaitMs) continue;
-      for (const venue of this.activeVenues) {
-        const vs = ev.venues[venue];
-        if (vs && vs.status === 'pending') vs.status = 'unfollowed';
+    if (this.pendingEvents.size > 0) {
+      for (const ev of [...this.pendingEvents]) {
+        if (monoMs < ev.triggerMono + this.config.maxWaitMs) continue;
+        for (const venue of this.activeVenues) {
+          const vs = ev.venues[venue];
+          if (vs && vs.status === 'pending') vs.status = 'unfollowed';
+        }
+        this.checkEventSettled(ev, monoMs);
       }
-      this.checkEventSettled(ev, monoMs);
     }
     this.pruneRecent(monoMs);
   }
@@ -1147,9 +1168,14 @@ export class LeadTracker {
     while (stream.recentTickMonos.length && tick.monoMs - stream.recentTickMonos[0]! > 10_000) {
       stream.recentTickMonos.shift();
     }
-    if (tick.exchangeMs !== null) {
-      stream.exchangeLags.push(tick.wallMs - tick.exchangeMs);
-      if (stream.exchangeLags.length > 25) stream.exchangeLags.shift();
+    if (tick.exchangeMs !== null && Number.isFinite(tick.exchangeMs) && tick.exchangeMs > 0) {
+      const lag = tick.wallMs - tick.exchangeMs;
+      if (Number.isFinite(lag) && Math.abs(lag) <= 600_000) {
+        stream.exchangeLags.push(lag);
+        if (stream.exchangeLags.length > 25) stream.exchangeLags.shift();
+        const med = median(stream.exchangeLags);
+        stream.cachedExchangeLagMs = med !== null ? Math.round(med) : null;
+      }
     }
 
     stream.ticks.push(tick);
@@ -1387,16 +1413,19 @@ export class LeadTracker {
     const refMid = this.streams[this.activeLeads[0]!]?.lastTick?.mid ?? null;
     const rateWindowSec = Math.max(1, Math.min(10, Math.max(1, (monoMs - this.startMono) / 1000)));
 
-    const activeSources: LeadSource[] = [...this.activeLeads, ...this.activeVenues];
-    const streams: LeadStreamView[] = activeSources.map(source => {
+    const recentFloorMono = monoMs - 10_000;
+    const invRateWindow = 1 / rateWindowSec;
+    const streams = new Array<LeadStreamView>(this.activeSources.length);
+    for (let si = 0; si < this.activeSources.length; si++) {
+      const source = this.activeSources[si]!;
       const s = this.streams[source];
       const tick = s.lastTick;
-      const spreadBps = tick && tick.mid > 0 ? Number((((tick.ask - tick.bid) / tick.mid) * 10_000).toFixed(2)) : null;
-      const recentCount = s.recentTickMonos.filter(t => monoMs - t <= 10_000).length;
+      const spreadBps = tick && tick.mid > 0 ? Math.round((((tick.ask - tick.bid) / tick.mid) * 10_000) * 100) / 100 : null;
+      const recentCount = s.recentTickMonos.length - lowerBoundMono(s.recentTickMonos, recentFloorMono);
       const basisBps = !isRefSource(source) && tick && refMid && Math.abs(tick.mid / refMid - 1) <= LEAD_BASIS_MAX_GAP_PCT
-        ? Number((((tick.mid - refMid) / refMid) * 10_000).toFixed(2))
+        ? Math.round((((tick.mid - refMid) / refMid) * 10_000) * 100) / 100
         : null;
-      return {
+      streams[si] = {
         source,
         name: LEAD_SOURCE_NAMES[source],
         symbol: s.symbol,
@@ -1404,67 +1433,78 @@ export class LeadTracker {
         lastError: s.lastError,
         reconnects: s.reconnects,
         ticks: s.ticksCount,
-        ticksPerSec: Number((recentCount / rateWindowSec).toFixed(1)),
+        ticksPerSec: Math.round(recentCount * invRateWindow * 10) / 10,
         bid: tick?.bid ?? null,
         ask: tick?.ask ?? null,
         mid: tick?.mid ?? null,
         spreadBps,
         lastTickAt: tick?.wallMs ?? null,
-        exchangeLagMs: median(s.exchangeLags) !== null ? Math.round(median(s.exchangeLags)!) : null,
+        exchangeLagMs: s.cachedExchangeLagMs,
         basisBps,
       };
-    });
-
-    const byLead = new Map<LeadRefSource, { events: number; lags: Record<LeadVenue, number[]>; unfollowed: Record<LeadVenue, number>; bnLead: Record<LeadVenue, number> }>();
-    for (const src of this.activeLeads) {
-      byLead.set(src, {
-        events: 0,
-        lags: { lighter: [], rh: [], entropy: [] },
-        unfollowed: { lighter: 0, rh: 0, entropy: 0 },
-        bnLead: { lighter: 0, rh: 0, entropy: 0 },
-      });
     }
-    for (const ev of this.recentSettled) {
-      const rec = byLead.get(ev.leadSource);
-      if (!rec) continue;
-      rec.events++;
-      for (const venue of this.activeVenues) {
-        const cell = ev.venues[venue];
-        if (!cell) continue;
-        if (cell.status === 'followed' && cell.lagMs !== null) {
-          rec.lags[venue].push(cell.lagMs);
-          if (cell.lagMs > 0) rec.bnLead[venue]++;
-        } else if (cell.status === 'unfollowed') {
-          rec.unfollowed[venue]++;
+
+    let recentSummary = this.cachedRecentSummary;
+    if (!recentSummary) {
+      const byLead = new Map<LeadRefSource, { events: number; lags: Record<LeadVenue, number[]>; unfollowed: Record<LeadVenue, number>; bnLead: Record<LeadVenue, number> }>();
+      for (const src of this.activeLeads) {
+        byLead.set(src, {
+          events: 0,
+          lags: { lighter: [], rh: [], entropy: [] },
+          unfollowed: { lighter: 0, rh: 0, entropy: 0 },
+          bnLead: { lighter: 0, rh: 0, entropy: 0 },
+        });
+      }
+      for (let i = 0; i < this.recentSettled.length; i++) {
+        const ev = this.recentSettled[i]!;
+        const rec = byLead.get(ev.leadSource);
+        if (!rec) continue;
+        rec.events++;
+        for (let vi = 0; vi < this.activeVenues.length; vi++) {
+          const venue = this.activeVenues[vi]!;
+          const cell = ev.venues[venue];
+          if (!cell) continue;
+          if (cell.status === 'followed' && cell.lagMs !== null) {
+            rec.lags[venue].push(cell.lagMs);
+            if (cell.lagMs > 0) rec.bnLead[venue]++;
+          } else if (cell.status === 'unfollowed') {
+            rec.unfollowed[venue]++;
+          }
         }
       }
-    }
 
-    const recentSummary: LeadWatcherRecentRow[] = this.activeLeads.map(leadSource => {
-      const rec = byLead.get(leadSource)!;
-      const venues: LeadWatcherRecentRow['venues'] = {};
-      for (const venue of this.activeVenues) {
-        const lags = rec.lags[venue];
-        const unfollowed = rec.unfollowed[venue];
-        const followed = lags.length;
-        const resolved = followed + unfollowed;
-        const m = median(lags);
-        venues[venue] = {
-          followed,
-          unfollowed,
-          followRate: resolved > 0 ? Number((followed / resolved).toFixed(4)) : null,
-          medianMs: m !== null ? Math.round(m) : null,
-          bnLeadRate: followed > 0 ? Number((rec.bnLead[venue] / followed).toFixed(4)) : null,
+      recentSummary = this.activeLeads.map(leadSource => {
+        const rec = byLead.get(leadSource)!;
+        const venues: LeadWatcherRecentRow['venues'] = {};
+        for (const venue of this.activeVenues) {
+          const lags = rec.lags[venue];
+          const unfollowed = rec.unfollowed[venue];
+          const followed = lags.length;
+          const resolved = followed + unfollowed;
+          let m: number | null = null;
+          if (followed > 0) {
+            const sorted = Float64Array.from(lags).sort();
+            const mid = followed >> 1;
+            m = (followed & 1) === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) * 0.5;
+          }
+          venues[venue] = {
+            followed,
+            unfollowed,
+            followRate: resolved > 0 ? Number((followed / resolved).toFixed(4)) : null,
+            medianMs: m !== null ? Math.round(m) : null,
+            bnLeadRate: followed > 0 ? Number((rec.bnLead[venue] / followed).toFixed(4)) : null,
+          };
+        }
+        return {
+          leadSource,
+          name: LEAD_REF_NAMES[leadSource],
+          symbol: this.config.leads[leadSource]!,
+          events: rec.events,
+          venues,
         };
-      }
-      return {
-        leadSource,
-        name: LEAD_REF_NAMES[leadSource],
-        symbol: this.config.leads[leadSource]!,
-        events: rec.events,
-        venues,
-      };
-    });
+      });
+      this.cachedRecentSummary = recentSummary;
+    }
 
     return {
       symbol: this.symbol,

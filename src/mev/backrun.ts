@@ -10,7 +10,7 @@ import type { BuilderEndpointResult } from '../eth/builder-client.ts';
 import { sanitizeEthError } from '../eth/endpoints.ts';
 import type { EthFetchImpl } from '../eth/http-pool.ts';
 import type { Hex } from './codec.ts';
-import { UNISWAP_V4_POOL_MANAGER, WETH, type TokenInfo } from './chain.ts';
+import { BALANCER_V2_VAULT, UNISWAP_V4_POOL_MANAGER, WETH, type TokenInfo } from './chain.ts';
 import { cyclesTouchingPools, selectFlashSource, type Cycle } from './cycles.ts';
 import { bestSize, COINBASE_BRIBE_GAS_OVERHEAD, estimateCosts, executeData } from './simulate.ts';
 import { freshHead, gate, planTransaction, utcDayStart, type Settings, type TradingHead } from './risk.ts';
@@ -119,10 +119,13 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
     const account = ctx.getAccount();
     if (!freshHead(head, now()) || !account) return { attempted: false, submitted: false, reason: '区块过期或链上状态未就绪' };
 
-    // V4 池只按精确 v4:${poolId} 匹配，排除裸 PoolManager 地址防止无关 V4 池 Swap 误触发全部 V4 环路
+    // V4 与 Balancer V2 共享单例合约只按精确 poolId 匹配，排除裸单例地址防止无关池 Swap 误触发全部同协议环路
     const matchedKeys = new Set<string>([
-      ...hint.matchedAddresses.filter(addr => addr !== UNISWAP_V4_POOL_MANAGER),
-      ...hint.matchedPoolIds.map(id => `v4:${id}`),
+      ...hint.matchedAddresses.filter(addr => addr !== UNISWAP_V4_POOL_MANAGER && addr !== BALANCER_V2_VAULT),
+      ...hint.matchedPoolIds.flatMap(id => {
+        const norm = id.toLowerCase();
+        return [norm, `v4:${norm}`];
+      }),
     ]);
     const usable = ctx.getUsable();
     const touched = cyclesTouchingPools(ctx.getCycles(), matchedKeys)
@@ -159,10 +162,12 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
         const { best } = await bestSize(ctx.rpc, target, startUsd, start.decimals, settings.maxNotionalUsd);
         if (isAborted()) return { attempted: true, submitted: false, reason: '引擎已停止' };
         if (!best) continue;
-        const useCoinbaseBribe = cycle.start === WETH && settings.submitMode !== 'public_rpc' && settings.bribeShare > 0;
+        // MEV-Share 反跑恒走 mev_sendBundle 私有 Bundle 通道（绝不发 public_rpc），即使全局默认通道设为 public_rpc 也须按 Bundle 计提 coinbase 贿赂而非烧优先费。
+        const bundleSettings: Settings = settings.submitMode === 'bundle' ? settings : { ...settings, submitMode: 'bundle' };
+        const useCoinbaseBribe = cycle.start === WETH && bundleSettings.bribeShare > 0;
         const probeBribeWei = useCoinbaseBribe && best.profit > 1n ? 1n : 0n;
         const probeBribeBps = useCoinbaseBribe && best.profit > 1n
-          ? Math.min(9_500, Math.max(1, Math.floor(settings.bribeShare * 10_000)))
+          ? Math.min(9_500, Math.max(1, Math.floor(bundleSettings.bribeShare * 10_000)))
           : 0;
         const rawCosts = await estimateCosts(ctx.rpc, target, best.amountIn, probeBribeWei, probeBribeBps);
         if (isAborted()) return { attempted: true, submitted: false, reason: '引擎已停止' };
@@ -178,7 +183,7 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
           ethUsd,
           gasEstimate,
           baseFee: head.baseFee,
-          settings,
+          settings: bundleSettings,
         });
         const at = now();
         const path = ctx.pathText(cycle, tokens);

@@ -153,7 +153,8 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
             config: adaptive, pair, regime: sample.regime, stats: regimeStats, allStats,
             minSamples: global.minSamples, fees, globalCosts: { slippageBps: global.slippageBps, minNetBps: global.minNetBps },
             liveLimitsSlippageBps: Math.max(adaptive.maxIocSlippageBps, global.slippageBps), livePerTradeUsd: adaptive.clipUsd,
-            funding: { aHourly: sample.aFunding, bHourly: sample.bFunding }, latestSample: historyWindow.at(-1) ?? null,
+            funding: { aHourly: sample.aFunding, bHourly: sample.bFunding },
+            latestSample: historyHead < historyWindow.length ? historyWindow[historyWindow.length - 1]! : null,
             telemetry, previous: cachedAdaptive, now: sample.t,
           });
           lastAdaptiveAt = sample.t;

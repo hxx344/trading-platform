@@ -55,7 +55,13 @@ export function computeAdaptiveCurveBorrowRatePerSecond(
   rateAtTargetRaw: bigint,
   blockTimestampSec: bigint,
 ): bigint | null {
-  if (rateAtTargetRaw < 0n || blockTimestampSec < 0n) return null;
+  if (
+    rateAtTargetRaw < 0n
+    || blockTimestampSec < 0n
+    || market.totalSupplyAssets < 0n
+    || market.totalBorrowAssets < 0n
+    || market.lastUpdate < 0n
+  ) return null;
   const WAD = 1e18;
   const TARGET_UTILIZATION = 0.9;
   const CURVE_STEEPNESS = 4;
@@ -66,9 +72,9 @@ export function computeAdaptiveCurveBorrowRatePerSecond(
 
   let utilization = 0;
   if (market.totalSupplyAssets > 0n) {
-    // L208：先在 BigInt 下缩放至 1e12 精度，避免 18 位小数直接转 Number 失真
+    // L208：先在 BigInt 下缩放至 1e12 精度，避免 18 位小数直接转 Number 失真；并按 Morpho 链上语义限幅于 [0, 1]
     const scaled = (market.totalBorrowAssets * 1_000_000_000_000n) / market.totalSupplyAssets;
-    utilization = Number(scaled) / 1e12;
+    utilization = Math.min(1, Number(scaled) / 1e12);
   }
   if (!Number.isFinite(utilization) || utilization < 0) return null;
 
@@ -83,12 +89,13 @@ export function computeAdaptiveCurveBorrowRatePerSecond(
   } else {
     const startRateAtTarget = scaleBigInt(rateAtTargetRaw, 18, 18);
     if (!Number.isFinite(startRateAtTarget) || startRateAtTarget <= 0) return null;
+    const clampedStart = clampTarget(startRateAtTarget);
     const elapsed = blockTimestampSec > market.lastUpdate ? Number(blockTimestampSec - market.lastUpdate) : 0;
     const linearAdaptation = ADJUSTMENT_SPEED * err * Math.max(0, elapsed);
     const boundedLin = Math.max(-50, Math.min(50, linearAdaptation));
-    const endRateAtTarget = clampTarget(startRateAtTarget * Math.exp(boundedLin));
-    const midRateAtTarget = clampTarget(startRateAtTarget * Math.exp(boundedLin / 2));
-    avgRateAtTarget = (startRateAtTarget + endRateAtTarget + 2 * midRateAtTarget) / 4;
+    const endRateAtTarget = clampTarget(clampedStart * Math.exp(boundedLin));
+    const midRateAtTarget = clampTarget(clampedStart * Math.exp(boundedLin / 2));
+    avgRateAtTarget = (clampedStart + endRateAtTarget + 2 * midRateAtTarget) / 4;
   }
 
   const coeff = err < 0

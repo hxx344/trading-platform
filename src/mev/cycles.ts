@@ -75,10 +75,169 @@ export function enumerateCycles(pools: readonly Pool[], starts: readonly string[
   return cycles;
 }
 
-/** 找出触及指定池子集合（如刚收到 Swap/Sync 日志的池子）的全部关联环路。 */
+interface CompiledCycleIndex {
+  readonly compiledLen: number;
+  readonly pools: readonly Pool[];
+  readonly feeFactor: Float64Array;
+  readonly rate01: Float64Array;
+  readonly rate10: Float64Array;
+  readonly hopCount: Uint8Array;
+  readonly h0Pool: Int32Array;
+  readonly h1Pool: Int32Array;
+  readonly h2Pool: Int32Array;
+  readonly h0Dir: Uint8Array;
+  readonly h1Dir: Uint8Array;
+  readonly h2Dir: Uint8Array;
+  readonly keyToCycles: Map<string, Int32Array>;
+  readonly seenStamp: Uint32Array;
+  stamp: number;
+}
+
+const COMPILED_CYCLE_CACHE = new WeakMap<readonly Cycle[], CompiledCycleIndex>();
+const TOP_K_BUFFER_CAP = 64;
+const sharedTopIdx = new Int32Array(TOP_K_BUFFER_CAP);
+const sharedTopEdge = new Float64Array(TOP_K_BUFFER_CAP);
+
+function compileCycleIndex(cycles: readonly Cycle[]): CompiledCycleIndex {
+  const cached = COMPILED_CYCLE_CACHE.get(cycles);
+  if (cached && cached.compiledLen === cycles.length) return cached;
+
+  const n = cycles.length;
+  const pools: Pool[] = [];
+  const poolIndexById = new Map<string, number>();
+  const hopCount = new Uint8Array(n);
+  const h0Pool = new Int32Array(n);
+  const h1Pool = new Int32Array(n);
+  const h2Pool = new Int32Array(n);
+  const h0Dir = new Uint8Array(n);
+  const h1Dir = new Uint8Array(n);
+  const h2Dir = new Uint8Array(n);
+  const keyLists = new Map<string, number[]>();
+
+  const addKeyCycle = (key: string, ci: number): void => {
+    let list = keyLists.get(key);
+    if (!list) {
+      list = [ci];
+      keyLists.set(key, list);
+      return;
+    }
+    if (list[list.length - 1] !== ci) list.push(ci);
+  };
+
+  for (let ci = 0; ci < n; ci++) {
+    const c = cycles[ci]!;
+    const hops = c.hops;
+    const len = hops.length;
+    if (len === 2 || len === 3) hopCount[ci] = len;
+
+    for (let hi = 0; hi < len; hi++) {
+      const hop = hops[hi]!;
+      const pool = hop.pool;
+      let pIdx = poolIndexById.get(pool.id);
+      if (pIdx === undefined) {
+        pIdx = pools.length;
+        poolIndexById.set(pool.id, pIdx);
+        pools.push(pool);
+      }
+      const dir = hop.tokenIn === pool.token0 ? 0 : 1;
+      if (hi === 0) {
+        h0Pool[ci] = pIdx;
+        h0Dir[ci] = dir;
+      } else if (hi === 1) {
+        h1Pool[ci] = pIdx;
+        h1Dir[ci] = dir;
+      } else if (hi === 2) {
+        h2Pool[ci] = pIdx;
+        h2Dir[ci] = dir;
+      }
+
+      addKeyCycle(pool.id, ci);
+      const idLower = pool.id.toLowerCase();
+      if (idLower !== pool.id) addKeyCycle(idLower, ci);
+
+      addKeyCycle(pool.address, ci);
+      const addrLower = pool.address.toLowerCase();
+      if (addrLower !== pool.address) addKeyCycle(addrLower, ci);
+
+      if (pool.poolId) {
+        addKeyCycle(pool.poolId, ci);
+        const pidLower = pool.poolId.toLowerCase();
+        if (pidLower !== pool.poolId) addKeyCycle(pidLower, ci);
+      }
+    }
+  }
+
+  const pCount = pools.length;
+  const feeFactor = new Float64Array(pCount);
+  for (let p = 0; p < pCount; p++) {
+    feeFactor[p] = 1 - pools[p]!.feePpm / 1_000_000;
+  }
+
+  const keyToCycles = new Map<string, Int32Array>();
+  for (const [k, list] of keyLists) {
+    keyToCycles.set(k, Int32Array.from(list));
+  }
+
+  const compiled: CompiledCycleIndex = {
+    compiledLen: n,
+    pools,
+    feeFactor,
+    rate01: new Float64Array(pCount),
+    rate10: new Float64Array(pCount),
+    hopCount,
+    h0Pool,
+    h1Pool,
+    h2Pool,
+    h0Dir,
+    h1Dir,
+    h2Dir,
+    keyToCycles,
+    seenStamp: new Uint32Array(n),
+    stamp: 0,
+  };
+  COMPILED_CYCLE_CACHE.set(cycles, compiled);
+  return compiled;
+}
+
+/** 找出触及指定池子集合（支持 pool.id、pool.address 与 Balancer/V4 pool.poolId）的全部关联环路。 */
 export function cyclesTouchingPools(cycles: readonly Cycle[], poolIds: ReadonlySet<string>): Cycle[] {
-  if (!poolIds.size) return [];
-  return cycles.filter(c => c.hops.some(h => poolIds.has(h.pool.id) || poolIds.has(h.pool.address)));
+  if (!poolIds.size || !cycles.length) return [];
+  const idx = compileCycleIndex(cycles);
+
+  if (poolIds.size === 1) {
+    const onlyKey = poolIds.values().next().value as string;
+    const list = idx.keyToCycles.get(onlyKey) ?? idx.keyToCycles.get(onlyKey.toLowerCase());
+    if (!list || list.length === 0) return [];
+    const out = new Array<Cycle>(list.length);
+    for (let i = 0; i < list.length; i++) out[i] = cycles[list[i]!]!;
+    return out;
+  }
+
+  let stamp = (idx.stamp + 1) >>> 0;
+  if (stamp === 0) {
+    idx.seenStamp.fill(0);
+    stamp = 1;
+  }
+  idx.stamp = stamp;
+  const seen = idx.seenStamp;
+  const matchedIndices: number[] = [];
+
+  for (const key of poolIds) {
+    const list = idx.keyToCycles.get(key) ?? idx.keyToCycles.get(key.toLowerCase());
+    if (!list) continue;
+    for (let i = 0; i < list.length; i++) {
+      const ci = list[i]!;
+      if (seen[ci] !== stamp) {
+        seen[ci] = stamp;
+        matchedIndices.push(ci);
+      }
+    }
+  }
+  if (matchedIndices.length === 0) return [];
+  matchedIndices.sort((a, b) => a - b);
+  const out = new Array<Cycle>(matchedIndices.length);
+  for (let i = 0; i < matchedIndices.length; i++) out[i] = cycles[matchedIndices[i]!]!;
+  return out;
 }
 
 function hopRate(hop: Hop, states: ReadonlyMap<string, PoolState>): number | null {
@@ -138,11 +297,103 @@ export function rankCandidates(
   minEdgeBps: number,
   limit: number,
 ): Candidate[] {
+  const n = cycles.length;
+  if (n === 0 || limit <= 0 || usable.size === 0 || states.size === 0) return [];
+
+  const idx = compileCycleIndex(cycles);
+  const { pools, feeFactor, rate01, rate10, hopCount, h0Pool, h1Pool, h2Pool, h0Dir, h1Dir, h2Dir } = idx;
+  const pCount = pools.length;
+
+  // O(P) 预计算每个唯一池的正反向费后单跳倍率，不可用池置 NaN 以利用 IEEE-754 硬件零分支传播过滤。
+  for (let p = 0; p < pCount; p++) {
+    const pool = pools[p]!;
+    if (!usable.has(pool.id)) {
+      rate01[p] = Number.NaN;
+      rate10[p] = Number.NaN;
+      continue;
+    }
+    const st = states.get(pool.id);
+    if (!st) {
+      rate01[p] = Number.NaN;
+      rate10[p] = Number.NaN;
+      continue;
+    }
+    const ff = feeFactor[p]!;
+    rate01[p] = st.rate01 !== undefined ? st.rate01 : st.price * ff;
+    rate10[p] = st.rate10 !== undefined ? st.rate10 : (1 / st.price) * ff;
+  }
+
+  if (limit <= TOP_K_BUFFER_CAP) {
+    let topLen = 0;
+    let floorEdge = minEdgeBps;
+    for (let i = 0; i < n; i++) {
+      const hc = hopCount[i]!;
+      let rate: number;
+      if (hc === 2) {
+        const p0 = h0Pool[i]!;
+        const p1 = h1Pool[i]!;
+        rate = (h0Dir[i] === 0 ? rate01[p0]! : rate10[p0]!) * (h1Dir[i] === 0 ? rate01[p1]! : rate10[p1]!);
+      } else if (hc === 3) {
+        const p0 = h0Pool[i]!;
+        const p1 = h1Pool[i]!;
+        const p2 = h2Pool[i]!;
+        rate = (h0Dir[i] === 0 ? rate01[p0]! : rate10[p0]!)
+          * (h1Dir[i] === 0 ? rate01[p1]! : rate10[p1]!)
+          * (h2Dir[i] === 0 ? rate01[p2]! : rate10[p2]!);
+      } else {
+        const c = cycles[i]!;
+        if (!c.hops.every(hop => usable.has(hop.pool.id))) continue;
+        const fallbackEdge = cycleEdgeBps(c, states);
+        if (fallbackEdge === null) continue;
+        rate = fallbackEdge / 10_000 + 1;
+      }
+      if (!Number.isFinite(rate)) continue;
+      const edgeBps = (rate - 1) * 10_000;
+      if (!(edgeBps > floorEdge && edgeBps < 2_000)) continue;
+
+      let pos = topLen;
+      if (topLen < limit) {
+        topLen++;
+      } else {
+        pos = limit - 1;
+      }
+      while (pos > 0 && sharedTopEdge[pos - 1]! < edgeBps) {
+        sharedTopEdge[pos] = sharedTopEdge[pos - 1]!;
+        sharedTopIdx[pos] = sharedTopIdx[pos - 1]!;
+        pos--;
+      }
+      sharedTopEdge[pos] = edgeBps;
+      sharedTopIdx[pos] = i;
+      if (topLen === limit) floorEdge = sharedTopEdge[limit - 1]!;
+    }
+
+    const out = new Array<Candidate>(topLen);
+    for (let k = 0; k < topLen; k++) {
+      out[k] = { cycle: cycles[sharedTopIdx[k]!]!, edgeBps: sharedTopEdge[k]! };
+    }
+    return out;
+  }
+
   const found: Candidate[] = [];
-  for (const cycle of cycles) {
-    if (!cycle.hops.every(hop => usable.has(hop.pool.id))) continue;
-    const edgeBps = cycleEdgeBps(cycle, states);
-    if (edgeBps !== null && edgeBps > minEdgeBps && edgeBps < 2_000) found.push({ cycle, edgeBps });
+  for (let i = 0; i < n; i++) {
+    const hc = hopCount[i]!;
+    let edgeBps: number | null;
+    if (hc === 2 || hc === 3) {
+      const p0 = h0Pool[i]!;
+      const p1 = h1Pool[i]!;
+      let rate = (h0Dir[i] === 0 ? rate01[p0]! : rate10[p0]!) * (h1Dir[i] === 0 ? rate01[p1]! : rate10[p1]!);
+      if (hc === 3) {
+        const p2 = h2Pool[i]!;
+        rate *= h2Dir[i] === 0 ? rate01[p2]! : rate10[p2]!;
+      }
+      edgeBps = Number.isFinite(rate) ? (rate - 1) * 10_000 : null;
+    } else {
+      const c = cycles[i]!;
+      edgeBps = c.hops.every(hop => usable.has(hop.pool.id)) ? cycleEdgeBps(c, states) : null;
+    }
+    if (edgeBps !== null && edgeBps > minEdgeBps && edgeBps < 2_000) {
+      found.push({ cycle: cycles[i]!, edgeBps });
+    }
   }
   return found.sort((left, right) => right.edgeBps - left.edgeBps).slice(0, limit);
 }

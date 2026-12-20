@@ -109,9 +109,12 @@ export function compareChainArb(input: ChainArbInput, buy: DexQuote, venue: Venu
   else if (dex.execution.impactBps > CHAIN_ARB_MAX_IMPACT_BPS) blocked = '整笔链上买入价格影响超过 ' + CHAIN_ARB_MAX_IMPACT_BPS + ' bp';
   else if (!delivered?.gt(0)) blocked = '转账模拟未确认可到账数量';
   else if (venue.minDeposit !== undefined && delivered.lt(venue.minDeposit)) blocked = '预计到账数量低于该网络最低充值量';
-  const unavailable = (market: GateLeg): Unavailable => ({ error: blocked!, ...('error' in market && market.rateLimited ? { rateLimited: true as const } : {}) });
+  const unavailable = (...markets: GateLeg[]): Unavailable => ({
+    error: blocked!,
+    ...(markets.some(market => 'error' in market && market.rateLimited) ? { rateLimited: true as const } : {}),
+  });
   const spot = blocked ? unavailable(venue.spot) : estimate(input, delivered!, buy, now, venue.spot);
-  const perp = blocked ? unavailable(venue.perp) : estimate(input, delivered!, buy, now, venue.spot, venue.perp);
+  const perp = blocked ? unavailable(venue.spot, venue.perp) : estimate(input, delivered!, buy, now, venue.spot, venue.perp);
   const oldest = Math.min(dex.at, 'at' in spot ? spot.at : now, 'at' in perp ? perp.at : now, now);
   return { asOf: now, expiresAt: oldest + CHAIN_ARB_TTL_MS, dex, deposit: venue.deposit, withdraw: venue.withdraw, spot, perp };
 }

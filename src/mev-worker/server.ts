@@ -178,7 +178,12 @@ export function createMevWorkerServer(options: MevWorkerServerOptions): MevWorke
     manager.engine()?.touchControl(now());
 
     const subjectRaw = req.headers[MEV_WORKER_HEADERS.tradeSubject];
-    const subject = typeof subjectRaw === 'string' && subjectRaw.trim() ? subjectRaw.trim().slice(0, 128) : undefined;
+    const subjectText = Array.isArray(subjectRaw)
+      ? String(subjectRaw[0] ?? '').trim()
+      : typeof subjectRaw === 'string'
+        ? subjectRaw.trim()
+        : '';
+    const subject = subjectText || undefined;
     let body: unknown;
     if (method === 'POST') {
       try { body = rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {}; }

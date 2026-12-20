@@ -566,8 +566,8 @@ export function runScalp(symbol: string, legs: { lead: string; entropy: string }
   }
   const open = pos as { dir: number; px: number; at: number; bestLeadMid: number } | null;
   if (open) {
-    // 回放结束：按 to 时刻的一档平掉（「期末」），取价规则同 scalpTop；不知道价就记为没能平掉。
-    const fill = scalpTop(ent, to);
+    // 回放结束：按 to 时刻的一档平掉（「期末」），与盘中成交统一使用选定的 fillAxis（local / exchange）；不知道价就记为没能平掉。
+    const fill = fillTop(to);
     if (fill) record(Math.max(to, open.at), open.dir > 0 ? fill.bid : fill.ask, 'end');
     else unclosed = true;
   }

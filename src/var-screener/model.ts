@@ -265,23 +265,100 @@ export function parseSymbolFromInstrumentKey(rawKey: string): string | null {
   return null;
 }
 
-/** 计算全市场低分位百分位表（值越小百分位越低，0 表示最小，100 表示最大；相同值取平均秩）。 */
+function sortValueIndexPairs(vals: Float64Array, idxs: Int32Array, count: number): void {
+  if (count <= 1) return;
+  const stackLo = new Int32Array(64);
+  const stackHi = new Int32Array(64);
+  let sp = 0;
+  stackLo[sp] = 0;
+  stackHi[sp] = count - 1;
+  sp++;
+
+  while (sp > 0) {
+    sp--;
+    let lo = stackLo[sp]!;
+    let hi = stackHi[sp]!;
+    while (hi - lo > 16) {
+      const mid = (lo + hi) >> 1;
+      const pivot = vals[mid]!;
+      let i = lo;
+      let j = hi;
+      while (i <= j) {
+        while (vals[i]! < pivot) i++;
+        while (vals[j]! > pivot) j--;
+        if (i <= j) {
+          const tv = vals[i]!;
+          vals[i] = vals[j]!;
+          vals[j] = tv;
+          const ti = idxs[i]!;
+          idxs[i] = idxs[j]!;
+          idxs[j] = ti;
+          i++;
+          j--;
+        }
+      }
+      if (j - lo < hi - i) {
+        if (i < hi) {
+          stackLo[sp] = i;
+          stackHi[sp] = hi;
+          sp++;
+        }
+        hi = j;
+      } else {
+        if (lo < j) {
+          stackLo[sp] = lo;
+          stackHi[sp] = j;
+          sp++;
+        }
+        lo = i;
+      }
+    }
+    for (let i = lo + 1; i <= hi; i++) {
+      const v = vals[i]!;
+      const idx = idxs[i]!;
+      let j = i - 1;
+      while (j >= lo && vals[j]! > v) {
+        vals[j + 1] = vals[j]!;
+        idxs[j + 1] = idxs[j]!;
+        j--;
+      }
+      vals[j + 1] = v;
+      idxs[j + 1] = idx;
+    }
+  }
+}
+
+/** 计算全市场低分位百分位表（值越小百分位越低，0 表示最小，100 表示最大；相同值取平均秩，自动剔除 NaN/Infinity）。 */
 export function buildLowPercentiles<K extends string>(entries: readonly { id: K; value: number }[]): Map<K, number> {
-  const sorted = [...entries].sort((a, b) => a.value - b.value);
   const map = new Map<K, number>();
-  const n = sorted.length;
+  const rawLen = entries.length;
+  if (rawLen === 0) return map;
+
+  const vals = new Float64Array(rawLen);
+  const idxs = new Int32Array(rawLen);
+  let n = 0;
+  for (let i = 0; i < rawLen; i++) {
+    const v = entries[i]!.value;
+    if (!Number.isFinite(v)) continue;
+    vals[n] = v;
+    idxs[n] = i;
+    n++;
+  }
   if (n === 0) return map;
   if (n === 1) {
-    map.set(sorted[0]!.id, 0);
+    map.set(entries[idxs[0]!]!.id, 0);
     return map;
   }
+
+  sortValueIndexPairs(vals, idxs, n);
+  const invDenom = 100 / (n - 1);
   let i = 0;
   while (i < n) {
+    const baseVal = vals[i]!;
     let j = i + 1;
-    while (j < n && sorted[j]!.value === sorted[i]!.value) j++;
-    const avgRank = (i + j - 1) / 2;
-    const pct = (avgRank / (n - 1)) * 100;
-    for (let k = i; k < j; k++) map.set(sorted[k]!.id, pct);
+    while (j < n && vals[j]! === baseVal) j++;
+    const pct = ((i + j - 1) * 0.5) * invDenom;
+    for (let k = i; k < j; k++) map.set(entries[idxs[k]!]!.id, pct);
     i = j;
   }
   return map;

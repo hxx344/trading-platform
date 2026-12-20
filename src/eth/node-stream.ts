@@ -5,6 +5,7 @@
 // 3) newPendingTransactions（带完整交易对象，供本地 Reth 节点同块 Mempool Backrun）；
 // 4) createIpcRpc(ipcPath)：兼容 RpcClient 接口的 Unix socket / 命名管道 JSON-RPC 客户端。
 import { createConnection, type Socket } from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
 import { anySignal } from '../any-signal.mjs';
 import { isAddress, lower, quantity, type Hex } from '../mev/codec.ts';
 import { RpcError, RpcTransportError, type RpcCall, type RpcClient, type RpcOutcome } from '../mev/rpc.ts';
@@ -242,6 +243,7 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
   let pendingSubReqId: number | null = null;
   let pendingSubId: string | null = null;
   let pingReqId: number | null = null;
+  const staleSubReqIds = new Set<number>();
 
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -270,6 +272,7 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
     activeHandle = null;
     headsSubReqId = logsSubReqId = pendingSubReqId = pingReqId = null;
     headsSubId = logsSubId = pendingSubId = null;
+    staleSubReqIds.clear();
     connected = false;
     logsSubscribed = false;
     pendingTxSubscribed = false;
@@ -363,7 +366,15 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
       msg = parsed as Record<string, unknown>;
     } catch { return; }
 
+    if (typeof msg.id === 'number' && staleSubReqIds.delete(msg.id)) {
+      if (typeof msg.result === 'string' && msg.result) {
+        sendJson(handle, { jsonrpc: '2.0', id: nextRpcId++, method: 'eth_unsubscribe', params: [msg.result] });
+      }
+      return;
+    }
+
     if (headsSubReqId !== null && msg.id === headsSubReqId) {
+      headsSubReqId = null;
       if (msg.error) { handleLoss(handle, `eth_subscribe(newHeads) 失败`); return; }
       if (typeof msg.result === 'string' && msg.result) {
         headsSubId = msg.result;
@@ -373,16 +384,37 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
       return;
     }
     if (logsSubReqId !== null && msg.id === logsSubReqId) {
+      logsSubReqId = null;
       if (msg.error) { logsSubscribed = false; emitStatus(); return; }
-      if (typeof msg.result === 'string' && msg.result) { logsSubId = msg.result; logsSubscribed = true; emitStatus(); }
+      if (typeof msg.result === 'string' && msg.result) {
+        if (!currentFilter || !options.onLog) {
+          sendJson(handle, { jsonrpc: '2.0', id: nextRpcId++, method: 'eth_unsubscribe', params: [msg.result] });
+          logsSubscribed = false;
+        } else {
+          logsSubId = msg.result;
+          logsSubscribed = true;
+        }
+        emitStatus();
+      }
       return;
     }
     if (pendingSubReqId !== null && msg.id === pendingSubReqId) {
+      pendingSubReqId = null;
       if (msg.error) { pendingTxSubscribed = false; emitStatus(); return; }
-      if (typeof msg.result === 'string' && msg.result) { pendingSubId = msg.result; pendingTxSubscribed = true; emitStatus(); }
+      if (typeof msg.result === 'string' && msg.result) {
+        if (!wantPendingTx || !options.onPendingTx) {
+          sendJson(handle, { jsonrpc: '2.0', id: nextRpcId++, method: 'eth_unsubscribe', params: [msg.result] });
+          pendingTxSubscribed = false;
+        } else {
+          pendingSubId = msg.result;
+          pendingTxSubscribed = true;
+        }
+        emitStatus();
+      }
       return;
     }
     if (pingReqId !== null && msg.id === pingReqId) {
+      pingReqId = null;
       return;
     }
 
@@ -413,7 +445,7 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
         }
         return;
       }
-      if (headsSubId && subId && subId !== headsSubId) return;
+      if (!headsSubId || subId !== headsSubId) return;
       const head = parseEthBlockHead(p.result);
       if (!head) return;
       if (lastBlockNumber !== null) {
@@ -441,6 +473,9 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
     if (!running || activeHandle !== handle) return;
     connectTimer = clearT(connectTimer);
     connected = true;
+    // 重连至新会话或切换节点后重置区块高水位，防止前次脏分叉高块号永久静默后续规范链推送（L223）。
+    lastBlockNumber = null;
+    lastBlockHash = null;
     const at = now();
     lastActivityAt = at;
     lastHeadAt = at;
@@ -463,6 +498,7 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
       try { socket = (options.connectIpc ?? (p => createConnection(p)))(ipcPath); }
       catch (err) { setState('http_fallback', sanitizeEthError(err)); scheduleReconnect(); return; }
       let buffer = '';
+      const decoder = new StringDecoder('utf8');
       const handle: TransportHandle = {
         send: data => { socket.write(data); },
         close: () => { socket.destroy(); },
@@ -472,7 +508,7 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
       socket.on('connect', () => onConnected(handle));
       socket.on('data', chunk => {
         if (!running || activeHandle !== handle) return;
-        buffer += chunk.toString('utf8');
+        buffer += Buffer.isBuffer(chunk) ? decoder.write(chunk) : String(chunk);
         if (buffer.length > MAX_IPC_BUFFER_BYTES) { handleLoss(handle, 'IPC 缓冲区超出上限'); return; }
         let idx = buffer.indexOf('\n');
         while (idx !== -1) {
@@ -559,11 +595,15 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
       currentFilter = filter;
       const handle = activeHandle;
       if (!running || !connected || !handle) return;
+      if (logsSubReqId !== null) {
+        staleSubReqIds.add(logsSubReqId);
+        logsSubReqId = null;
+      }
       if (logsSubId) {
         sendJson(handle, { jsonrpc: '2.0', id: nextRpcId++, method: 'eth_unsubscribe', params: [logsSubId] });
         logsSubId = null;
-        logsSubscribed = false;
       }
+      logsSubscribed = false;
       sendLogSubscribe(handle);
       emitStatus();
     },
@@ -573,12 +613,18 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
       wantPendingTx = next;
       const handle = activeHandle;
       if (!running || !connected || !handle) return;
-      if (!next && pendingSubId) {
-        sendJson(handle, { jsonrpc: '2.0', id: nextRpcId++, method: 'eth_unsubscribe', params: [pendingSubId] });
-        pendingSubId = null;
+      if (!next) {
+        if (pendingSubReqId !== null) {
+          staleSubReqIds.add(pendingSubReqId);
+          pendingSubReqId = null;
+        }
+        if (pendingSubId) {
+          sendJson(handle, { jsonrpc: '2.0', id: nextRpcId++, method: 'eth_unsubscribe', params: [pendingSubId] });
+          pendingSubId = null;
+        }
         pendingTxSubscribed = false;
         emitStatus();
-      } else if (next && !pendingSubId) {
+      } else if (!pendingSubId && pendingSubReqId === null) {
         sendPendingSubscribe(handle);
       }
     },
@@ -619,6 +665,7 @@ export function createIpcRpc({ ipcPath, timeoutMs = 4_000, maxBytes = 8 * 1024 *
       try { socket = (connectIpc ?? (p => createConnection(p)))(ipcPath); }
       catch (err) { reject(new RpcTransportError(`IPC 连接失败：${sanitizeEthError(err)}`)); return; }
       let buffer = '';
+      const decoder = new StringDecoder('utf8');
       const finish = (err: Error | null, value?: unknown) => {
         if (done) return;
         done = true;
@@ -633,7 +680,7 @@ export function createIpcRpc({ ipcPath, timeoutMs = 4_000, maxBytes = 8 * 1024 *
         catch (err) { finish(new RpcTransportError(`IPC 写入失败：${sanitizeEthError(err)}`)); }
       });
       socket.on('data', chunk => {
-        buffer += chunk.toString('utf8');
+        buffer += Buffer.isBuffer(chunk) ? decoder.write(chunk) : String(chunk);
         if (Buffer.byteLength(buffer, 'utf8') > maxBytes) { finish(new RpcTransportError('IPC 应答超过大小上限')); return; }
         const nl = buffer.indexOf('\n');
         if (nl !== -1) {
@@ -644,6 +691,7 @@ export function createIpcRpc({ ipcPath, timeoutMs = 4_000, maxBytes = 8 * 1024 *
       });
       socket.on('error', err => finish(new RpcTransportError(`IPC 连接失败：${sanitizeEthError(err)}`)));
       socket.on('end', () => {
+        buffer += decoder.end();
         if (!done && buffer.trim()) {
           try { finish(null, JSON.parse(buffer.trim())); }
           catch { finish(new RpcTransportError('IPC 应答不完整')); }

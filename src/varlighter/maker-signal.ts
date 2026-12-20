@@ -35,29 +35,101 @@ export interface BinanceFeatureSnapshot {
 }
 
 const BINANCE_RING_LIMIT = 2048;
+const BINANCE_RING_MASK = BINANCE_RING_LIMIT - 1;
 const BINANCE_RING_MAX_AGE_MS = 20_000;
+const DEFAULT_SHORT_WINDOW_MS = 300;
+const DEFAULT_LONG_WINDOW_MS = 1_000;
+const MAX_FUTURE_CLOCK_SKEW_MS = 5_000;
 
-/** 单个 Binance 标的的领先特征窗口（支持仅挂单量变化也推进 OFI 与 microB）。 */
+/** 单个 Binance 标的的零分配 TypedArray 环形领先特征窗口（O(1) 均摊推进 OFI、microB 与双窗动量）。 */
 export class BinanceLeadTracker {
-  private readonly samples: BinanceTickSample[] = [];
+  private readonly atBuf = new Float64Array(BINANCE_RING_LIMIT);
+  private readonly bidBuf = new Float64Array(BINANCE_RING_LIMIT);
+  private readonly askBuf = new Float64Array(BINANCE_RING_LIMIT);
+  private readonly bidQtyBuf = new Float64Array(BINANCE_RING_LIMIT);
+  private readonly askQtyBuf = new Float64Array(BINANCE_RING_LIMIT);
+  private readonly microBuf = new Float64Array(BINANCE_RING_LIMIT);
+  private readonly imbBuf = new Float64Array(BINANCE_RING_LIMIT);
+  private readonly ofiBuf = new Float64Array(BINANCE_RING_LIMIT);
+  private readonly depthBuf = new Float64Array(BINANCE_RING_LIMIT);
+  private readonly prefOfiBuf = new Float64Array(BINANCE_RING_LIMIT);
+  private readonly prefDepthBuf = new Float64Array(BINANCE_RING_LIMIT);
+  private head = 0;
+  private tail = 0;
+  private cumOfi = 0;
+  private cumDepth = 0;
+  private sLower = 0;
+  private sUpper = 0;
+  private lLower = 0;
+  private lUpper = 0;
+  private qShortStart = -Infinity;
+  private qLongStart = -Infinity;
+  private qSLo = 0;
+  private qSUp = 0;
+  private qLLo = 0;
+  private qLUp = 0;
+  private winOfi = 0;
+  private winDepth = 0;
+  private driftCounter = 0;
   private latestSrc: number | null = null;
 
+  private reanchorPrefixSums(): void {
+    let cOfi = 0;
+    let cDepth = 0;
+    for (let k = this.head; k < this.tail; k++) {
+      const ks = k & BINANCE_RING_MASK;
+      cOfi += this.ofiBuf[ks]!;
+      cDepth += this.depthBuf[ks]!;
+      this.prefOfiBuf[ks] = cOfi;
+      this.prefDepthBuf[ks] = cDepth;
+    }
+    this.cumOfi = cOfi;
+    this.cumDepth = cDepth;
+  }
+
+  private rangeSums(fromIdx: number): { sumOfi: number; sumDepth: number } {
+    if (fromIdx >= this.tail) return { sumOfi: 0, sumDepth: 0 };
+    if (fromIdx <= this.head) {
+      const baseOfi = this.prefOfiBuf[this.head & BINANCE_RING_MASK]! - this.ofiBuf[this.head & BINANCE_RING_MASK]!;
+      const baseDepth = this.prefDepthBuf[this.head & BINANCE_RING_MASK]! - this.depthBuf[this.head & BINANCE_RING_MASK]!;
+      return { sumOfi: this.cumOfi - baseOfi, sumDepth: this.cumDepth - baseDepth };
+    }
+    const prevSlot = (fromIdx - 1) & BINANCE_RING_MASK;
+    return {
+      sumOfi: this.cumOfi - this.prefOfiBuf[prevSlot]!,
+      sumDepth: this.cumDepth - this.prefDepthBuf[prevSlot]!,
+    };
+  }
+
   push(quote: TimedTopQuote): BinanceFeatureSnapshot | null {
-    if (!(Number.isFinite(quote.bid) && Number.isFinite(quote.ask) && quote.bid > 0 && quote.ask >= quote.bid && Number.isFinite(quote.at))) {
+    const { bid, ask, at } = quote;
+    if (!(Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask >= bid && Number.isFinite(at))) {
       return null;
     }
-    const prev = this.samples.at(-1);
-    if (prev && quote.at < prev.at) return this.snapshot(prev.at);
-    const bidQty = typeof quote.bidQty === 'number' && Number.isFinite(quote.bidQty) && quote.bidQty >= 0 ? quote.bidQty : 1;
-    const askQty = typeof quote.askQty === 'number' && Number.isFinite(quote.askQty) && quote.askQty >= 0 ? quote.askQty : 1;
-    const micro = computeMicroprice(quote.bid, quote.ask, bidQty, askQty);
+    const hasPrev = this.tail > this.head;
+    if (hasPrev) {
+      const prevSlot = (this.tail - 1) & BINANCE_RING_MASK;
+      const prevAt = this.atBuf[prevSlot]!;
+      if (at < prevAt) return this.snapshot(prevAt);
+    }
+
+    const rawBidQty = quote.bidQty;
+    const rawAskQty = quote.askQty;
+    const bidQty = typeof rawBidQty === 'number' && Number.isFinite(rawBidQty) && rawBidQty >= 0 ? rawBidQty : 1;
+    const askQty = typeof rawAskQty === 'number' && Number.isFinite(rawAskQty) && rawAskQty >= 0 ? rawAskQty : 1;
     const totalQty = bidQty + askQty;
+    const micro = totalQty > 0 && Number.isFinite(totalQty) ? (bid * askQty + ask * bidQty) / totalQty : (bid + ask) * 0.5;
     const imb = totalQty > 0 ? (bidQty - askQty) / totalQty : 0;
 
     let ofiDelta = 0;
-    if (prev) {
-      const eBid = quote.bid > prev.bid ? bidQty : quote.bid === prev.bid ? bidQty - prev.bidQty : -prev.bidQty;
-      const eAsk = quote.ask < prev.ask ? askQty : quote.ask === prev.ask ? askQty - prev.askQty : -prev.askQty;
+    if (hasPrev) {
+      const prevSlot = (this.tail - 1) & BINANCE_RING_MASK;
+      const prevBid = this.bidBuf[prevSlot]!;
+      const prevAsk = this.askBuf[prevSlot]!;
+      const prevBidQty = this.bidQtyBuf[prevSlot]!;
+      const prevAskQty = this.askQtyBuf[prevSlot]!;
+      const eBid = bid > prevBid ? bidQty : bid === prevBid ? bidQty - prevBidQty : -prevBidQty;
+      const eAsk = ask < prevAsk ? askQty : ask === prevAsk ? askQty - prevAskQty : -prevAskQty;
       ofiDelta = eBid - eAsk;
     }
 
@@ -65,33 +137,272 @@ export class BinanceLeadTracker {
       this.latestSrc = quote.src;
     }
 
-    this.samples.push({
-      at: quote.at,
-      bid: quote.bid,
-      ask: quote.ask,
-      bidQty,
-      askQty,
-      micro,
-      imb,
-      ofiDelta,
-      depthVol: totalQty,
-    });
+    const slot = this.tail & BINANCE_RING_MASK;
+    this.atBuf[slot] = at;
+    this.bidBuf[slot] = bid;
+    this.askBuf[slot] = ask;
+    this.bidQtyBuf[slot] = bidQty;
+    this.askQtyBuf[slot] = askQty;
+    this.microBuf[slot] = micro;
+    this.imbBuf[slot] = imb;
+    this.ofiBuf[slot] = ofiDelta;
+    this.depthBuf[slot] = totalQty;
+    this.cumOfi += ofiDelta;
+    this.cumDepth += totalQty;
+    this.prefOfiBuf[slot] = this.cumOfi;
+    this.prefDepthBuf[slot] = this.cumDepth;
+    this.tail++;
 
-    const cutoff = quote.at - BINANCE_RING_MAX_AGE_MS;
-    while (this.samples.length > BINANCE_RING_LIMIT || (this.samples.length > 1 && this.samples[0]!.at < cutoff)) {
-      this.samples.shift();
+    this.winOfi += ofiDelta;
+    this.winDepth += totalQty;
+
+    const cutoff = at - BINANCE_RING_MAX_AGE_MS;
+    while (
+      this.tail - this.head > BINANCE_RING_LIMIT
+      || (this.tail - this.head > 1 && this.atBuf[this.head & BINANCE_RING_MASK]! < cutoff)
+    ) {
+      if (this.head >= this.sLower) {
+        const hSlot = this.head & BINANCE_RING_MASK;
+        this.winOfi -= this.ofiBuf[hSlot]!;
+        this.winDepth -= this.depthBuf[hSlot]!;
+        this.sLower = this.head + 1;
+      }
+      this.head++;
     }
-    return this.snapshot(quote.at);
+
+    const shortStart = at - DEFAULT_SHORT_WINDOW_MS;
+    const longStart = at - DEFAULT_LONG_WINDOW_MS;
+    while (this.sLower < this.tail && this.atBuf[this.sLower & BINANCE_RING_MASK]! < shortStart) {
+      const sSlot = this.sLower & BINANCE_RING_MASK;
+      this.winOfi -= this.ofiBuf[sSlot]!;
+      this.winDepth -= this.depthBuf[sSlot]!;
+      this.sLower++;
+    }
+
+    if (this.sLower === this.tail - 1) {
+      this.winOfi = ofiDelta;
+      this.winDepth = totalQty;
+    }
+    if ((++this.driftCounter & 0x3fff) === 0) {
+      this.reanchorPrefixSums();
+      const exact = this.rangeSums(this.sLower);
+      this.winOfi = exact.sumOfi;
+      this.winDepth = exact.sumDepth;
+    }
+
+    if (this.sUpper < this.sLower) this.sUpper = this.sLower;
+    while (this.sUpper < this.tail && this.atBuf[this.sUpper & BINANCE_RING_MASK]! <= shortStart) {
+      this.sUpper++;
+    }
+    if (this.lLower < this.head) this.lLower = this.head;
+    while (this.lLower < this.tail && this.atBuf[this.lLower & BINANCE_RING_MASK]! < longStart) {
+      this.lLower++;
+    }
+    if (this.lUpper < this.lLower) this.lUpper = this.lLower;
+    while (this.lUpper < this.tail && this.atBuf[this.lUpper & BINANCE_RING_MASK]! <= longStart) {
+      this.lUpper++;
+    }
+
+    const shortRefIdx = this.sUpper > this.head ? this.sUpper - 1 : this.head;
+    const longRefIdx = this.lLower > this.head ? this.lLower - 1 : (this.lUpper > this.head ? this.lUpper - 1 : this.head);
+    const shortMicro = this.microBuf[shortRefIdx & BINANCE_RING_MASK]!;
+    const longMicro = this.microBuf[longRefIdx & BINANCE_RING_MASK]!;
+    const velShortBps = shortMicro > 0 ? ((micro - shortMicro) / shortMicro) * 10_000 : 0;
+    const velLongBps = longMicro > 0 ? ((micro - longMicro) / longMicro) * 10_000 : 0;
+    const shortTransitions = this.tail - Math.max(this.head + 1, this.sLower);
+    const sampleScale = Math.min(1, shortTransitions * 0.25);
+    const ofiScore = this.winDepth > 0 ? Math.max(-1, Math.min(1, (this.winOfi / this.winDepth) * sampleScale)) : 0;
+
+    return {
+      at,
+      src: this.latestSrc,
+      bid,
+      ask,
+      microB: micro,
+      imbB: imb,
+      velShortBps,
+      velLongBps,
+      ofiScore,
+    };
   }
 
-  snapshot(nowMs: number, shortWindowMs = 300, longWindowMs = 1_000): BinanceFeatureSnapshot | null {
-    const latest = this.samples.at(-1);
-    if (!latest) return null;
-    return computeBinanceFeatures(this.samples, nowMs, this.latestSrc, shortWindowMs, longWindowMs);
+  private lowerBoundRing(target: number): number {
+    let lo = this.head;
+    let hi = this.tail;
+    while (lo < hi) {
+      const mid = lo + ((hi - lo) >> 1);
+      if (this.atBuf[mid & BINANCE_RING_MASK]! < target) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  private upperBoundRing(target: number): number {
+    let lo = this.head;
+    let hi = this.tail;
+    while (lo < hi) {
+      const mid = lo + ((hi - lo) >> 1);
+      if (this.atBuf[mid & BINANCE_RING_MASK]! <= target) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  snapshot(nowMs: number, shortWindowMs = DEFAULT_SHORT_WINDOW_MS, longWindowMs = DEFAULT_LONG_WINDOW_MS): BinanceFeatureSnapshot | null {
+    if (this.tail <= this.head) return null;
+    const lastIdx = this.tail - 1;
+    const lastSlot = lastIdx & BINANCE_RING_MASK;
+    const latestAt = this.atBuf[lastSlot]!;
+    const latestMicro = this.microBuf[lastSlot]!;
+    const shortStart = nowMs - shortWindowMs;
+    const longStart = nowMs - longWindowMs;
+
+    if (nowMs === latestAt && shortWindowMs === DEFAULT_SHORT_WINDOW_MS && longWindowMs === DEFAULT_LONG_WINDOW_MS) {
+      const shortRefIdx = this.sUpper > this.head ? this.sUpper - 1 : this.head;
+      const longRefIdx = this.lLower > this.head ? this.lLower - 1 : (this.lUpper > this.head ? this.lUpper - 1 : this.head);
+      const shortMicro = this.microBuf[shortRefIdx & BINANCE_RING_MASK]!;
+      const longMicro = this.microBuf[longRefIdx & BINANCE_RING_MASK]!;
+      const velShortBps = shortMicro > 0 ? ((latestMicro - shortMicro) / shortMicro) * 10_000 : 0;
+      const velLongBps = longMicro > 0 ? ((latestMicro - longMicro) / longMicro) * 10_000 : 0;
+      const shortTransitions = this.tail - Math.max(this.head + 1, this.sLower);
+      const sampleScale = Math.min(1, shortTransitions * 0.25);
+      const ofiScore = this.winDepth > 0 ? Math.max(-1, Math.min(1, (this.winOfi / this.winDepth) * sampleScale)) : 0;
+      return {
+        at: latestAt,
+        src: this.latestSrc,
+        bid: this.bidBuf[lastSlot]!,
+        ask: this.askBuf[lastSlot]!,
+        microB: latestMicro,
+        imbB: this.imbBuf[lastSlot]!,
+        velShortBps,
+        velLongBps,
+        ofiScore,
+      };
+    }
+
+    let shortRefSlot = lastSlot;
+    let longRefSlot = lastSlot;
+    let sumOfi = 0;
+    let sumDepth = 0;
+    let shortTransitions = 0;
+
+    if (shortStart >= longStart) {
+      let sLo: number;
+      let sUp: number;
+      if (shortStart >= this.qShortStart) {
+        sLo = Math.max(this.head, this.qSLo);
+        while (sLo < this.tail && this.atBuf[sLo & BINANCE_RING_MASK]! < shortStart) sLo++;
+        sUp = Math.max(sLo, this.qSUp);
+        while (sUp < this.tail && this.atBuf[sUp & BINANCE_RING_MASK]! <= shortStart) sUp++;
+      } else {
+        sLo = this.lowerBoundRing(shortStart);
+        sUp = this.upperBoundRing(shortStart);
+      }
+      this.qShortStart = shortStart;
+      this.qSLo = sLo;
+      this.qSUp = sUp;
+
+      if (sLo < this.tail) {
+        const shortRefIdx = sUp > this.head ? sUp - 1 : this.head;
+        shortRefSlot = shortRefIdx & BINANCE_RING_MASK;
+        shortTransitions = this.tail - Math.max(this.head + 1, sLo);
+        if (sLo === this.sLower) {
+          sumOfi = this.winOfi;
+          sumDepth = this.winDepth;
+        } else {
+          const sums = this.rangeSums(sLo);
+          sumOfi = sums.sumOfi;
+          sumDepth = sums.sumDepth;
+        }
+      }
+      if (latestAt >= longStart) {
+        let lLo: number;
+        let lUp: number;
+        if (longStart >= this.qLongStart) {
+          lLo = Math.max(this.head, this.qLLo);
+          while (lLo < this.tail && this.atBuf[lLo & BINANCE_RING_MASK]! < longStart) lLo++;
+          lUp = Math.max(lLo, this.qLUp);
+          while (lUp < this.tail && this.atBuf[lUp & BINANCE_RING_MASK]! <= longStart) lUp++;
+        } else {
+          lLo = this.lowerBoundRing(longStart);
+          lUp = lLo === this.head ? this.upperBoundRing(longStart) : lLo;
+        }
+        this.qLongStart = longStart;
+        this.qLLo = lLo;
+        this.qLUp = lUp;
+
+        if (lLo > this.head) {
+          longRefSlot = (lLo - 1) & BINANCE_RING_MASK;
+        } else {
+          const longRefIdx = lUp > this.head ? lUp - 1 : this.head;
+          longRefSlot = longRefIdx & BINANCE_RING_MASK;
+        }
+      }
+    } else {
+      let shortPredSlot = -1;
+      let longPredSlot = -1;
+      for (let k = lastIdx; k >= this.head; k--) {
+        const ks = k & BINANCE_RING_MASK;
+        const itemAt = this.atBuf[ks]!;
+        if (itemAt >= shortStart) {
+          shortRefSlot = ks;
+          if (itemAt === shortStart && shortPredSlot < 0) shortPredSlot = ks;
+          sumOfi += this.ofiBuf[ks]!;
+          sumDepth += this.depthBuf[ks]!;
+          if (k > this.head) shortTransitions++;
+        } else if (shortPredSlot < 0) {
+          shortPredSlot = ks;
+        }
+        if (itemAt >= longStart) {
+          longRefSlot = ks;
+          if (itemAt === longStart && longPredSlot < 0) longPredSlot = ks;
+        } else {
+          longPredSlot = ks;
+          break;
+        }
+      }
+      if (latestAt >= shortStart && shortPredSlot >= 0) shortRefSlot = shortPredSlot;
+      if (latestAt >= longStart && longPredSlot >= 0) longRefSlot = longPredSlot;
+    }
+
+    const shortMicro = this.microBuf[shortRefSlot]!;
+    const longMicro = this.microBuf[longRefSlot]!;
+    const velShortBps = shortMicro > 0 ? ((latestMicro - shortMicro) / shortMicro) * 10_000 : 0;
+    const velLongBps = longMicro > 0 ? ((latestMicro - longMicro) / longMicro) * 10_000 : 0;
+    const sampleScale = Math.min(1, shortTransitions * 0.25);
+    const ofiScore = sumDepth > 0 ? Math.max(-1, Math.min(1, (sumOfi / sumDepth) * sampleScale)) : 0;
+
+    return {
+      at: latestAt,
+      src: this.latestSrc,
+      bid: this.bidBuf[lastSlot]!,
+      ask: this.askBuf[lastSlot]!,
+      microB: latestMicro,
+      imbB: this.imbBuf[lastSlot]!,
+      velShortBps,
+      velLongBps,
+      ofiScore,
+    };
   }
 
   clear(): void {
-    this.samples.length = 0;
+    this.head = 0;
+    this.tail = 0;
+    this.cumOfi = 0;
+    this.cumDepth = 0;
+    this.sLower = 0;
+    this.sUpper = 0;
+    this.lLower = 0;
+    this.lUpper = 0;
+    this.qShortStart = -Infinity;
+    this.qLongStart = -Infinity;
+    this.qSLo = 0;
+    this.qSUp = 0;
+    this.qLLo = 0;
+    this.qLUp = 0;
+    this.winOfi = 0;
+    this.winDepth = 0;
+    this.driftCounter = 0;
     this.latestSrc = null;
   }
 }
@@ -102,6 +413,28 @@ export function computeMicroprice(bid: number, ask: number, bidQty: number, askQ
   return (bid * askQty + ask * bidQty) / denom;
 }
 
+function lowerBoundSamples(samples: readonly BinanceTickSample[], target: number): number {
+  let lo = 0;
+  let hi = samples.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (samples[mid]!.at < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function upperBoundSamples(samples: readonly BinanceTickSample[], target: number): number {
+  let lo = 0;
+  let hi = samples.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (samples[mid]!.at <= target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 export function computeBinanceFeatures(
   samples: readonly BinanceTickSample[],
   nowMs: number,
@@ -109,42 +442,64 @@ export function computeBinanceFeatures(
   shortWindowMs: number,
   longWindowMs: number,
 ): BinanceFeatureSnapshot | null {
-  const latest = samples.at(-1);
-  if (!latest) return null;
+  const n = samples.length;
+  if (n === 0) return null;
+  const latest = samples[n - 1]!;
 
   const shortStart = nowMs - shortWindowMs;
   const longStart = nowMs - longWindowMs;
   let shortRef = latest;
   let longRef = latest;
-  let shortPredecessor: BinanceTickSample | null = null;
-  let longPredecessor: BinanceTickSample | null = null;
   let sumOfi = 0;
   let sumDepth = 0;
   let shortTransitions = 0;
 
-  for (let i = samples.length - 1; i >= 0; i--) {
-    const item = samples[i]!;
-    if (item.at >= shortStart) {
-      shortRef = item;
-      if (item.at === shortStart && shortPredecessor === null) shortPredecessor = item;
-      sumOfi += item.ofiDelta;
-      sumDepth += item.depthVol;
-      if (i > 0) shortTransitions++;
-    } else if (shortPredecessor === null) {
-      shortPredecessor = item;
+  if (shortStart >= longStart) {
+    const sLo = lowerBoundSamples(samples, shortStart);
+    if (sLo < n) {
+      const sUp = upperBoundSamples(samples, shortStart);
+      shortRef = samples[sUp > 0 ? sUp - 1 : 0]!;
+      shortTransitions = n - Math.max(1, sLo);
+      for (let i = sLo; i < n; i++) {
+        const item = samples[i]!;
+        sumOfi += item.ofiDelta;
+        sumDepth += item.depthVol;
+      }
     }
-    if (item.at >= longStart) {
-      longRef = item;
-      if (item.at === longStart && longPredecessor === null) longPredecessor = item;
-    } else {
-      longPredecessor = item;
-      break;
+    if (latest.at >= longStart) {
+      const lLo = lowerBoundSamples(samples, longStart);
+      if (lLo > 0) {
+        longRef = samples[lLo - 1]!;
+      } else {
+        const lUp = upperBoundSamples(samples, longStart);
+        longRef = samples[lUp > 0 ? lUp - 1 : 0]!;
+      }
     }
+  } else {
+    let shortPredecessor: BinanceTickSample | null = null;
+    let longPredecessor: BinanceTickSample | null = null;
+    for (let i = n - 1; i >= 0; i--) {
+      const item = samples[i]!;
+      if (item.at >= shortStart) {
+        shortRef = item;
+        if (item.at === shortStart && shortPredecessor === null) shortPredecessor = item;
+        sumOfi += item.ofiDelta;
+        sumDepth += item.depthVol;
+        if (i > 0) shortTransitions++;
+      } else if (shortPredecessor === null) {
+        shortPredecessor = item;
+      }
+      if (item.at >= longStart) {
+        longRef = item;
+        if (item.at === longStart && longPredecessor === null) longPredecessor = item;
+      } else {
+        longPredecessor = item;
+        break;
+      }
+    }
+    if (latest.at >= shortStart && shortPredecessor !== null) shortRef = shortPredecessor;
+    if (latest.at >= longStart && longPredecessor !== null) longRef = longPredecessor;
   }
-  // 锚定 shortStart/longStart 时刻生效的最近前置样本（at <= shortStart/longStart），
-  // 修复稀疏行情单跳间隔 > shortWindowMs 时 velShortBps 恒算为 0 的毒流盲区。
-  if (latest.at >= shortStart && shortPredecessor !== null) shortRef = shortPredecessor;
-  if (latest.at >= longStart && longPredecessor !== null) longRef = longPredecessor;
 
   const velShortBps = shortRef.micro > 0 ? ((latest.micro - shortRef.micro) / shortRef.micro) * 10_000 : 0;
   const velLongBps = longRef.micro > 0 ? ((latest.micro - longRef.micro) / longRef.micro) * 10_000 : 0;
@@ -325,7 +680,7 @@ export function alignMakerQty(
 /** Hyperliquid 在价格 price 处的最小合法跳动步长（同时满足 priceDecimals 与 5 位有效数字）。 */
 export function hyperliquidTickAt(price: number, priceDecimals: number): number {
   if (!(price > 0) || !Number.isFinite(price)) return 10 ** -Math.max(0, priceDecimals);
-  const exp = Math.floor(Math.log10(price));
+  const exp = Number(price.toExponential().split('e')[1]);
   const effDec = Math.max(0, Math.min(priceDecimals, 4 - exp));
   return 10 ** -effDec;
 }
@@ -343,7 +698,8 @@ export function roundEntropyPostOnlyPrice(
   if (!(targetPrice > 0 && bidE > 0 && askE > bidE)) return null;
   let px = roundHyperliquidPrice(targetPrice, priceDecimals, side === 'sell');
   if (side === 'buy' && px >= askE) {
-    const step = hyperliquidTickAt(askE, priceDecimals);
+    // 买单退避落在 askE 下方，10^k 整数关口（如 10/100/1000）下方有效步长比关口上方细 10 倍
+    const step = hyperliquidTickAt(askE * (1 - 1e-12), priceDecimals);
     px = roundHyperliquidPrice(askE - step, priceDecimals, false);
     if (px >= askE) px = roundHyperliquidPrice(askE - step * 2, priceDecimals, false);
   } else if (side === 'sell' && px <= bidE) {
@@ -710,13 +1066,16 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
     globalCancelReason,
   });
 
-  if (!binance || now - effectiveFreshAt(binance.at, input.binanceStreamAliveAt, now) > input.maxQuoteAgeMs) {
+  const binanceAgeMs = binance ? now - effectiveFreshAt(binance.at, input.binanceStreamAliveAt, now) : Number.POSITIVE_INFINITY;
+  if (!binance || !Number.isFinite(binanceAgeMs) || binanceAgeMs > input.maxQuoteAgeMs || binanceAgeMs < -MAX_FUTURE_CLOCK_SKEW_MS) {
     return empty('Binance 领先流未就绪或过期');
   }
-  if (!entropyDepth || now - effectiveFreshAt(entropyDepth.at, input.entropyStreamAliveAt, now) > input.maxQuoteAgeMs) {
+  const entropyAgeMs = entropyDepth ? now - effectiveFreshAt(entropyDepth.at, input.entropyStreamAliveAt, now) : Number.POSITIVE_INFINITY;
+  if (!entropyDepth || !Number.isFinite(entropyAgeMs) || entropyAgeMs > input.maxQuoteAgeMs || entropyAgeMs < -MAX_FUTURE_CLOCK_SKEW_MS) {
     return empty('Entropy L2 盘口未就绪或过期');
   }
-  if (!lighterDepth || now - effectiveFreshAt(lighterDepth.at, input.lighterStreamAliveAt, now) > input.maxQuoteAgeMs) {
+  const lighterAgeMs = lighterDepth ? now - effectiveFreshAt(lighterDepth.at, input.lighterStreamAliveAt, now) : Number.POSITIVE_INFINITY;
+  if (!lighterDepth || !Number.isFinite(lighterAgeMs) || lighterAgeMs > input.maxQuoteAgeMs || lighterAgeMs < -MAX_FUTURE_CLOCK_SKEW_MS) {
     return empty('Lighter L2 盘口未就绪或过期');
   }
 

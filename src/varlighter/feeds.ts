@@ -1684,6 +1684,7 @@ export class HyperliquidStream implements LiveStream {
   private readonly byCoin = new Map<string, number>();
   /** 深度订阅按币种跟踪；目录编号重排时不把一个市场的深度读到另一个市场。 */
   private depthCoins = new Map<number, string>();
+  private readonly depthCoinSet = new Set<string>();
   /** 公开逐笔成交订阅（仅按需为预测挂单等启用市场开启）。 */
   private tradeCoins = new Map<number, string>();
   private readonly tradeIdByCoin = new Map<string, number>();
@@ -1736,6 +1737,8 @@ export class HyperliquidStream implements LiveStream {
   }
   setDepthMarkets(markets: ReadonlyMap<number, string>): void {
     this.depthCoins = new Map(markets);
+    this.depthCoinSet.clear();
+    for (const coin of markets.values()) this.depthCoinSet.add(coin);
     this.syncSubscriptions();
   }
   setTradeMarkets(markets: ReadonlyMap<number, string>): void {
@@ -1955,7 +1958,7 @@ export class HyperliquidStream implements LiveStream {
   }
   /** @internal */
   _ownsCoin(coin: string): boolean {
-    return this.byCoin.has(coin) || this.books.has(coin) || [...this.depthCoins.values()].includes(coin);
+    return this.byCoin.has(coin) || this.books.has(coin) || this.depthCoinSet.has(coin);
   }
   /** @internal */
   _onHubConnecting(now: number): void {
@@ -1995,6 +1998,19 @@ export class HyperliquidStream implements LiveStream {
       for (const points of this.top.values()) trimFuture(points, now);
       for (const points of this.topChanges.values()) trimFuture(points, now);
       for (const points of this.ctx.values()) trimFuture(points, now);
+      for (const [id, sz] of this.liveTopSizes) {
+        if (sz.at > now) this.liveTopSizes.delete(id);
+      }
+      for (const [id, src] of this.topSources) {
+        if (src.at > now) this.topSources.delete(id);
+      }
+      for (const book of this.books.values()) {
+        if (book.snapshot && book.snapshot.at > now) {
+          book.snapshot = null;
+          book.snapshotMono = null;
+        }
+        if (book.askedAt > now) book.askedAt = now;
+      }
     }
     this.lastWallAt = now;
     this.state.lastMessageAt = now;

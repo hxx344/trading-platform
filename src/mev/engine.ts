@@ -6,8 +6,10 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { AbiReader, addressOf, callData, isAddress, lower, quantity, selector, signedByWallet, signTransaction, toQuantity } from './codec.ts';
 import {
   APPROVED_POOLS,
+  BALANCER_V2_VAULT,
   DEFAULT_MIDDLE_TOKENS,
   FACTORIES,
+  KIND_BALANCER_V2,
   KIND_V2,
   KIND_V3,
   START_TOKENS,
@@ -356,9 +358,14 @@ export function createMevEngine({
     return list.filter(pool => allowed.has(pool.token0) && allowed.has(pool.token1));
   };
 
+  let watchedAddressesCache: ReadonlySet<string> | null = null;
+  let usableCyclesCache: readonly Cycle[] | null = null;
+
   function rebuildCycles(): void {
     cycles = enumerateCycles(pools, START_TOKENS.map(token => token.address));
     cycleIds = new Set(cycles.map(cycle => cycle.id));
+    watchedAddressesCache = null;
+    usableCyclesCache = null;
     for (const times of [cooldownUntil, recordedAt]) {
       for (const id of times.keys()) if (!cycleIds.has(id)) times.delete(id);
     }
@@ -497,8 +504,14 @@ export function createMevEngine({
   const mempoolBackrunner = createMempoolBackrunner({
     rpc, sendRpc, store, chainId, executor, operator, privateKey, identityPrivateKey, sign,
     getHead: tradingHead, getAccount: () => account, getSettings: () => settings,
-    getWatchedAddresses: () => new Set(pools.map(p => p.address)),
-    getTopCycles: () => cycles.filter(c => c.hops.every(h => usable.has(h.pool.id))),
+    getWatchedAddresses: () => {
+      if (!watchedAddressesCache) watchedAddressesCache = new Set(pools.map(p => p.address));
+      return watchedAddressesCache;
+    },
+    getTopCycles: () => {
+      if (!usableCyclesCache) usableCyclesCache = cycles.filter(c => c.hops.every(h => usable.has(h.pool.id)));
+      return usableCyclesCache;
+    },
     getTokens: tokenMap, getPrices: () => prices,
     isLive: () => live && !stopping, currentLiveSession: activeSession,
     getAllowedTokens: allowedTokensSet, tryAcquireSendLock, releaseSendLock,
@@ -512,12 +525,16 @@ export function createMevEngine({
 
   function syncStreamFilters(): void {
     const poolAddrs = [...new Set(pools.map(p => p.address))];
-    // MEV-Share 排除裸 V4 PoolManager 地址，V4 池只走 watchPoolIds 精确匹配
-    const mevShareAddrs = poolAddrs.filter(a => a !== UNISWAP_V4_POOL_MANAGER);
+    // MEV-Share 排除裸 V4 PoolManager 与 Balancer Vault 单例地址，只走 watchPoolIds 精确匹配
+    const mevShareAddrs = poolAddrs.filter(a => a !== UNISWAP_V4_POOL_MANAGER && a !== BALANCER_V2_VAULT);
     const poolIds = pools.flatMap(p => p.poolId ? [p.poolId] : []);
     mevShareStream?.setWatchTargets(mevShareAddrs, poolIds);
     const logTopics = [...ALL_DEX_SWAP_TOPIC_SET];
-    let logAddrs = poolAddrs.slice(0, 112);
+    const hasBalancerPool = pools.some(p => p.kind === KIND_BALANCER_V2);
+    const baseLogAddrs = hasBalancerPool && !poolAddrs.includes(BALANCER_V2_VAULT)
+      ? [BALANCER_V2_VAULT, ...poolAddrs]
+      : poolAddrs;
+    let logAddrs = baseLogAddrs.slice(0, 112);
     if (settings.longTailDiscoveryEnabled) {
       logTopics.push(POOL_CREATED_TOPICS.v2PairCreated, POOL_CREATED_TOPICS.v3PoolCreated, POOL_CREATED_TOPICS.v4Initialize);
       const discoveryFactories = [
@@ -535,7 +552,7 @@ export function createMevEngine({
       try {
         mevShareStream = createEthMevShareStream({
           sseUrl: mevShareSseUrl,
-          watchAddresses: [...new Set(pools.map(p => p.address))].filter(a => a !== UNISWAP_V4_POOL_MANAGER),
+          watchAddresses: [...new Set(pools.map(p => p.address))].filter(a => a !== UNISWAP_V4_POOL_MANAGER && a !== BALANCER_V2_VAULT),
           watchPoolIds: pools.flatMap(p => p.poolId ? [p.poolId] : []),
           onHint: hint => mevShareBackrunner.handleHint(hint).then(
             () => undefined,
@@ -579,6 +596,9 @@ export function createMevEngine({
     const evBlockKey = ev.blockNumber !== null && ev.blockHash ? `${ev.blockNumber}:${ev.blockHash}` : null;
     if (!evBlockKey || evBlockKey !== statesBlockKey) {
       pendingLogPools.add(ev.address);
+      if ((ev.address === BALANCER_V2_VAULT || ev.address === UNISWAP_V4_POOL_MANAGER) && typeof ev.topics[1] === 'string') {
+        pendingLogPools.add(ev.topics[1]);
+      }
     }
   }
 
@@ -794,6 +814,7 @@ export function createMevEngine({
     states = snapshot;
     prices = tokenPricesUsd(pools, states, USDC);
     usable = new Set(pools.filter(pool => poolDepthUsd(pool, states.get(pool.id), prices) >= settings.minDepthUsd).map(pool => pool.id));
+    usableCyclesCache = null;
     rebuildPoolViews();
   }
 
@@ -830,11 +851,16 @@ export function createMevEngine({
         } else if (verification.ok && freshHead(tradingHead(), now()) && pools.length) {
           const dirtyAddrs = pendingLogPools;
           pendingLogPools = new Set();
-          const subset = pools.filter(p => dirtyAddrs.has(p.address) && !states.has(p.id));
-          if (subset.length) {
-            const partial = await readPoolStates(rpc, subset, toQuantity(block.number));
-            for (const [k, v] of partial) states.set(k, v);
-            updatePoolStates(states);
+          if (statesBlockKey === null || states.size === 0) {
+            updatePoolStates(await readPoolStates(rpc, pools, toQuantity(block.number)));
+            statesBlockKey = currentBlockKey;
+          } else {
+            const subset = pools.filter(p => (dirtyAddrs.has(p.address) || (p.poolId !== undefined && dirtyAddrs.has(p.poolId))) && !states.has(p.id));
+            if (subset.length) {
+              const partial = await readPoolStates(rpc, subset, toQuantity(block.number));
+              for (const [k, v] of partial) states.set(k, v);
+              updatePoolStates(states);
+            }
           }
         }
       }
@@ -853,6 +879,7 @@ export function createMevEngine({
     pendingLogPools.clear();
     statesBlockKey = null;
     states.clear(); prices.clear(); usable.clear();
+    usableCyclesCache = null;
     rebuildPoolViews();
     if (!reorg) counters.blocks++;
     await settle(at);

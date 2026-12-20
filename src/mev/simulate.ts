@@ -81,16 +81,29 @@ export async function simulateSizes(rpc: RpcClient, target: SimulationTarget, si
 
 const INT256_MAX = (1n << 255n) - 1n;
 
+/** 将正浮点数按 decimals 精确换算为最小单位 BigInt，消除 >2^53 时 Number 截断失真与 Infinity 崩溃。 */
+export function floatToTokenUnits(ratio: number, decimals: number, roundUp = false): bigint | null {
+  if (!Number.isFinite(ratio) || !(ratio > 0) || !Number.isInteger(decimals) || decimals < 0 || decimals > 36) return null;
+  const direct = ratio * 10 ** decimals;
+  if (Number.isFinite(direct) && direct <= Number.MAX_SAFE_INTEGER) {
+    const rounded = roundUp ? Math.ceil(direct) : Math.floor(direct);
+    return rounded > 0 ? BigInt(rounded) : 0n;
+  }
+  const [mantStr, expStr] = ratio.toExponential(14).split('e');
+  const digits = BigInt(mantStr!.replace('.', ''));
+  const shift = Number(expStr!) - 14 + decimals;
+  if (shift >= 0) return digits * (10n ** BigInt(shift));
+  const divisor = 10n ** BigInt(-shift);
+  return roundUp ? (digits + divisor - 1n) / divisor : digits / divisor;
+}
+
 export function gridSizes(startUsd: number, decimals: number, maxNotionalUsd: number): bigint[] {
-  if (!(startUsd > 0)) return [];
-  const scale = 10 ** decimals;
+  if (!Number.isFinite(startUsd) || !(startUsd > 0) || !Number.isFinite(maxNotionalUsd) || !(maxNotionalUsd > 0)) return [];
   const amounts: bigint[] = [];
   for (const usd of [100, 300, 1_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000]) {
     if (usd > maxNotionalUsd) continue;
-    const raw = Math.floor(usd / startUsd * scale);
-    if (!Number.isFinite(raw) || raw <= 0) continue;
-    const amount = BigInt(raw);
-    if (amount > 0n && amount <= INT256_MAX) amounts.push(amount);
+    const amount = floatToTokenUnits(usd / startUsd, decimals, false);
+    if (amount !== null && amount > 0n && amount <= INT256_MAX) amounts.push(amount);
   }
   return amounts;
 }
@@ -126,8 +139,8 @@ export async function bestSize(
   await run(grid);
   const first = best as Sized | null;
   if (first) {
-    const rawMax = Math.floor(maxNotionalUsd / startUsd * 10 ** decimals);
-    const maxAmount = Number.isFinite(rawMax) && rawMax > 0 ? BigInt(rawMax) : INT256_MAX;
+    const scaledMax = floatToTokenUnits(maxNotionalUsd / startUsd, decimals, false);
+    const maxAmount = scaledMax !== null && scaledMax > 0n && scaledMax <= INT256_MAX ? scaledMax : INT256_MAX;
     await run(refineSizes(first.amountIn, maxAmount));
   }
   return { best, tried };
@@ -195,6 +208,23 @@ export interface CallManyTx {
   gas?: bigint;
 }
 
+function parseUnsignedRpcBigInt(raw: unknown): bigint {
+  if (typeof raw === 'bigint') return raw > 0n ? raw : 0n;
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw > 0 ? BigInt(Math.trunc(raw)) : 0n;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return 0n;
+    if (/^0x[0-9a-fA-F]+$/.test(trimmed)) return quantity(trimmed);
+    if (/^\d+$/.test(trimmed)) return BigInt(trimmed);
+  }
+  return 0n;
+}
+
+function parseNonNegativeDiffWei(raw: unknown): bigint {
+  if (typeof raw === 'string' && raw.trim().startsWith('-')) return 0n;
+  return parseUnsignedRpcBigInt(raw);
+}
+
 /**
  * 面向本地 Reth / Geth 节点的多笔顺序模拟：
  * - 若提供已签名原始交易 `signedTxs`，优先调 `eth_callBundle`（Reth/Geth 原生支持）；
@@ -225,18 +255,14 @@ export async function simulateBundleLocal(
       if (res && typeof res === 'object' && Array.isArray(res.results)) {
         const results: LocalBundleSimTxResult[] = (res.results as Record<string, unknown>[]).map(r => ({
           ok: !r.error && !r.revert,
-          gasUsed: typeof r.gasUsed === 'number' ? BigInt(r.gasUsed) : typeof r.gasUsed === 'string' ? quantity(r.gasUsed) : 0n,
+          gasUsed: parseUnsignedRpcBigInt(r.gasUsed),
           returnData: typeof r.value === 'string' && /^0x[0-9a-fA-F]*$/.test(r.value) ? r.value : null,
           error: typeof r.error === 'string' ? r.error : typeof r.revert === 'string' ? r.revert : null,
         }));
-        const totalGasUsed = typeof res.totalGasUsed === 'number'
-          ? BigInt(res.totalGasUsed)
-          : typeof res.totalGasUsed === 'string'
-            ? quantity(res.totalGasUsed)
-            : results.reduce((sum, item) => sum + item.gasUsed, 0n);
-        const coinbaseDiffWei = typeof res.coinbaseDiff === 'string'
-          ? (/^0x/i.test(res.coinbaseDiff) ? quantity(res.coinbaseDiff) : BigInt(res.coinbaseDiff))
-          : 0n;
+        const totalGasUsed = res.totalGasUsed !== undefined && res.totalGasUsed !== null
+          ? parseUnsignedRpcBigInt(res.totalGasUsed)
+          : results.reduce((sum, item) => sum + item.gasUsed, 0n);
+        const coinbaseDiffWei = parseNonNegativeDiffWei(res.coinbaseDiff);
         return {
           ok: results.length === params.signedTxs.length && results.every(r => r.ok),
           method: 'eth_callBundle',
@@ -270,7 +296,7 @@ export async function simulateBundleLocal(
         const list = res[0] as Record<string, unknown>[];
         const results: LocalBundleSimTxResult[] = list.map(r => ({
           ok: !r.error,
-          gasUsed: typeof r.gasUsed === 'string' ? quantity(r.gasUsed) : typeof r.gasUsed === 'number' ? BigInt(r.gasUsed) : 0n,
+          gasUsed: parseUnsignedRpcBigInt(r.gasUsed),
           returnData: typeof r.value === 'string' && /^0x[0-9a-fA-F]*$/.test(r.value) ? r.value : null,
           error: typeof r.error === 'string' ? r.error : null,
         }));
@@ -289,14 +315,20 @@ export async function simulateBundleLocal(
     // 2) 标准 Reth / Geth eth_simulateV1
     try {
       const res = await rpc.request('eth_simulateV1', [{
-        blockStateCalls: [{ calls: rpcCalls }],
+        blockStateCalls: [{
+          blockOverrides: {
+            number: blockHex,
+            ...(params.timestampSec ? { time: toQuantity(params.timestampSec) } : {}),
+          },
+          calls: rpcCalls,
+        }],
         validation: false,
       }, stateBlock], params.timeoutMs) as Record<string, unknown>[];
       const firstBlock = Array.isArray(res) ? res[0] : null;
       if (firstBlock && Array.isArray(firstBlock.calls)) {
         const results: LocalBundleSimTxResult[] = (firstBlock.calls as Record<string, unknown>[]).map(r => ({
           ok: r.status === '0x1' && !r.error,
-          gasUsed: typeof r.gasUsed === 'string' ? quantity(r.gasUsed) : 0n,
+          gasUsed: parseUnsignedRpcBigInt(r.gasUsed),
           returnData: typeof r.returnData === 'string' && /^0x[0-9a-fA-F]*$/.test(r.returnData) ? r.returnData : null,
           error: r.error && typeof r.error === 'object' ? String((r.error as { message?: unknown }).message ?? 'reverted') : null,
         }));

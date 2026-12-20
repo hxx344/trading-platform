@@ -29,8 +29,8 @@ function observe(state: Pending, market: BitgetMarket, arg: Row, msg: Row, now: 
   if (msg.event !== undefined || !Array.isArray(msg.data) || msg.data.length !== 1 || !isObject(msg.data[0])) throw invalid();
   const row = msg.data[0], pushAt = bitgetTimestamp(msg.ts, now);
   if (row.symbol !== undefined && row.symbol !== arg.symbol || row.instType !== undefined && row.instType !== arg.instType) throw invalid();
-  // v3 ticker carries the exchange timestamp in the envelope. Depth also has a matching-engine timestamp.
-  if (arg.topic === 'ticker' && msg.action === 'snapshot') {
+  // v3 ticker carries the exchange timestamp in the envelope (both snapshot and subsequent update frames). Depth also has a matching-engine timestamp.
+  if (arg.topic === 'ticker' && (msg.action === 'snapshot' || msg.action === 'update')) {
     const at = row.ts === undefined ? pushAt : Math.min(pushAt, bitgetTimestamp(row.ts, now));
     if (state.ticker && at < state.ticker.at) throw invalid();
     state.ticker = { reference: market === 'spot' ? row.lastPrice : row.markPrice, at };

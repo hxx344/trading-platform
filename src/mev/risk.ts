@@ -230,15 +230,41 @@ export type Plan =
     }
   | { ok: false; reason: string; profitUsd: number; bribeUsd: number; costUsd: number; netUsd: number };
 
+function safeScaledUnits(ratio: number, decimals: number, roundUp: boolean): bigint | null {
+  if (!Number.isFinite(ratio) || ratio < 0 || !Number.isInteger(decimals) || decimals < 0 || decimals > 36) return null;
+  if (ratio === 0) return 0n;
+  const direct = ratio * 10 ** decimals;
+  if (Number.isFinite(direct) && direct <= Number.MAX_SAFE_INTEGER) {
+    return BigInt(roundUp ? Math.ceil(direct) : Math.floor(direct));
+  }
+  const [mantStr, expStr] = ratio.toExponential(14).split('e');
+  const digits = BigInt(mantStr!.replace('.', ''));
+  const shift = Number(expStr!) - 14 + decimals;
+  if (shift >= 0) return digits * (10n ** BigInt(shift));
+  const divisor = 10n ** BigInt(-shift);
+  return roundUp ? (digits + divisor - 1n) / divisor : digits / divisor;
+}
+
 /** 按主网 PBS 绝对利润模型测算：优先从 WETH 利润付 block.coinbase 贿赂，剩余净利须满足最低美元门槛与基础费用倍数。 */
 export function planTransaction({
   profit, startDecimals, startUsd, startIsWeth, ethUsd, gasEstimate, baseFee, settings, feeFloor,
 }: PlanInput): Plan {
-  const profitUsd = Number(profit) / 10 ** startDecimals * startUsd;
+  const validInputs = Number.isFinite(ethUsd)
+    && Number.isFinite(startUsd)
+    && ethUsd > 0
+    && startUsd > 0
+    && Number.isInteger(startDecimals)
+    && startDecimals >= 0
+    && startDecimals <= 36
+    && profit > 0n
+    && gasEstimate > 0n
+    && baseFee >= 0n;
+  const rawProfitUsd = validInputs ? (Number(profit) / 10 ** startDecimals) * startUsd : 0;
+  const profitUsd = Number.isFinite(rawProfitUsd) ? rawProfitUsd : 0;
   const fail = (reason: string, costUsd = 0, bribeUsd = 0): Plan => ({
     ok: false, reason, profitUsd, bribeUsd, costUsd, netUsd: profitUsd - costUsd - bribeUsd,
   });
-  if (!(ethUsd > 0) || !(startUsd > 0) || profit <= 0n || gasEstimate <= 0n || baseFee < 0n) return fail('测算依据无效');
+  if (!validInputs || !(profitUsd > 0)) return fail('测算依据无效');
 
   const gasLimit = gasLimitOf(gasEstimate);
   if (gasLimit > BigInt(settings.maxGasLimit)) return fail(`预估 gas ${gasLimit} 超过单笔上限 ${settings.maxGasLimit}`);
@@ -246,7 +272,10 @@ export function planTransaction({
   const usdOf = (wei: bigint): number => weiToEth(wei) * ethUsd;
   const baseGasWei = gasEstimate * baseFee;
   const baseCostUsd = usdOf(baseGasWei);
-  const profitWei = startIsWeth ? profit : BigInt(Math.floor(profitUsd / ethUsd * WEI));
+  if (!Number.isFinite(baseCostUsd)) return fail('测算依据无效');
+  const scaledProfitWei = startIsWeth ? profit : safeScaledUnits(profitUsd / ethUsd, 18, false);
+  if (scaledProfitWei === null) return fail('测算依据无效');
+  const profitWei = scaledProfitWei;
   if (profitWei <= baseGasWei) return fail('毛利润不足以覆盖主网基础 Gas', baseCostUsd);
 
   const netAvailableWei = profitWei - baseGasWei;
@@ -282,6 +311,7 @@ export function planTransaction({
   const gasCostWei = gasEstimate * (baseFee + tip);
   const costUsd = usdOf(gasCostWei);
   const bribeUsd = usdOf(bribeWei);
+  if (!Number.isFinite(costUsd) || !Number.isFinite(bribeUsd)) return fail('测算依据无效');
   const netUsd = profitUsd - costUsd - bribeUsd;
 
   if (netUsd < settings.minNetUsd) return fail(`净利 ${netUsd.toFixed(2)} 美元低于门槛 ${settings.minNetUsd}`, costUsd, bribeUsd);
@@ -291,7 +321,8 @@ export function planTransaction({
   const expectedOwnerProfit = profit - (startIsWeth ? bribeWei : 0n);
   if (expectedOwnerProfit <= 0n) return fail('贿赂后无剩余利润', costUsd, bribeUsd);
   const ratio = expectedOwnerProfit * BigInt(Math.round(settings.minProfitRatio * 10_000)) / 10_000n;
-  const gasInStart = BigInt(Math.ceil(costUsd / startUsd * 10 ** startDecimals));
+  const gasInStart = safeScaledUnits(costUsd / startUsd, startDecimals, true);
+  if (gasInStart === null) return fail('测算依据无效', costUsd, bribeUsd);
   const minProfit = ratio > gasInStart ? ratio : gasInStart;
   if (minProfit > expectedOwnerProfit) return fail('Gas 费用超过扣贿赂后的预期净利', costUsd, bribeUsd);
 

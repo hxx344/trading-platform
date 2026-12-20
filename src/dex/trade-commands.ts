@@ -97,11 +97,19 @@ export function dexReductionInput(operation: DexOperation, input: Record<string,
         ? { sessionId: input.sessionId, mode: input.mode }
         : undefined;
     case 'settings': {
-      const global = input.global as { paused?: unknown } | null | undefined;
-      return global?.paused === true ? { revision: input.revision, global: { paused: true } } : undefined;
+      if (typeof input.revision !== 'number' || !Number.isSafeInteger(input.revision) || input.revision < 0) return undefined;
+      if (!input.global || typeof input.global !== 'object' || Array.isArray(input.global)) return undefined;
+      const global = input.global as { paused?: unknown };
+      return global.paused === true ? { revision: input.revision, global: { paused: true } } : undefined;
     }
-    case 'pair-mode':
-      return input.mode === 'off' ? { symbol: input.symbol, mode: 'off', ...(Object.hasOwn(input, 'revision') && { revision: input.revision }) } : undefined;
+    case 'pair-mode': {
+      if (input.mode !== 'off' || typeof input.symbol !== 'string' || !input.symbol.trim()) return undefined;
+      if (Object.hasOwn(input, 'revision')) {
+        if (typeof input.revision !== 'number' || !Number.isSafeInteger(input.revision) || input.revision < 0) return undefined;
+        return { symbol: input.symbol, mode: 'off', revision: input.revision };
+      }
+      return { symbol: input.symbol, mode: 'off' };
+    }
     case 'arb-config':
       return input.enabled === false ? { enabled: false } : undefined;
     case 'order-bench-stop':
@@ -114,5 +122,6 @@ export function dexReductionInput(operation: DexOperation, input: Record<string,
 export function isPureDexReduction(operation: DexOperation, input: Record<string, unknown>): boolean {
   const reduced = dexReductionInput(operation, input);
   if (!reduced || !Object.keys(input).every(key => Object.hasOwn(reduced, key))) return false;
-  return operation !== 'settings' || Object.keys(input.global as object).length === 1;
+  if (operation !== 'settings') return true;
+  return Boolean(input.global && typeof input.global === 'object' && !Array.isArray(input.global) && Object.keys(input.global).length === 1);
 }

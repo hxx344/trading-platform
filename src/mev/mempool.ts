@@ -31,51 +31,247 @@ export function isInterestingPendingTx(tx: EthPendingTxEvent, watchedAddresses: 
   return MAINNET_DEX_ROUTERS.has(tx.to) || watchedAddresses.has(tx.to);
 }
 
-/** 按目标交易触及的池地址 / poolId / 代币对筛选相关环路，避免盲取全局前 3 条遗漏目标池环路。 */
+const HEX_NIBBLE = (() => {
+  const table = new Int8Array(128).fill(-1);
+  for (let c = 48; c <= 57; c++) table[c] = c - 48;
+  for (let c = 65; c <= 70; c++) table[c] = c - 55;
+  for (let c = 97; c <= 102; c++) table[c] = c - 87;
+  return table;
+})();
+
+interface HexPatternEntry {
+  readonly hex: string;
+  readonly len: number;
+  readonly hi16: number;
+  readonly firstCode: number;
+  /** >=0 表示 poolIdx；<0 表示 -(tokenIdx + 1) */
+  readonly tag: number;
+}
+
+interface CompiledMempoolMatcher {
+  readonly compiledLen: number;
+  readonly poolIds: readonly string[];
+  readonly toAddressPoolIds: Map<string, readonly string[]>;
+  readonly tail16Mask: Uint8Array;
+  readonly buckets: (HexPatternEntry[] | undefined)[];
+  readonly tokenCount: number;
+  readonly hopOffsets: Int32Array;
+  readonly hopT0: Int32Array;
+  readonly hopT1: Int32Array;
+  readonly tokenHit: Uint8Array;
+}
+
+const MEMPOOL_MATCHER_CACHE = new WeakMap<readonly Cycle[], CompiledMempoolMatcher>();
+
+/** 取十六进制串末尾 8 个 nibble（高 16 位 hi16 + 低 16 位 lo16），彻底避开 ABI 左补零、CREATE2 前导零及 bytes32 高位零碰撞。 */
+function tail32OfHex(hex: string): { hi16: number; lo16: number } | null {
+  const L = hex.length;
+  if (L < 40) return null;
+  let hi16 = 0;
+  for (let k = L - 8; k < L - 4; k++) {
+    const c = hex.charCodeAt(k);
+    const n = c < 128 ? HEX_NIBBLE[c]! : -1;
+    if (n < 0) return null;
+    hi16 = (hi16 << 4) | n;
+  }
+  let lo16 = 0;
+  for (let k = L - 4; k < L; k++) {
+    const c = hex.charCodeAt(k);
+    const n = c < 128 ? HEX_NIBBLE[c]! : -1;
+    if (n < 0) return null;
+    lo16 = (lo16 << 4) | n;
+  }
+  return { hi16, lo16 };
+}
+
+function getCompiledMempoolMatcher(allCycles: readonly Cycle[]): CompiledMempoolMatcher {
+  const cached = MEMPOOL_MATCHER_CACHE.get(allCycles);
+  if (cached && cached.compiledLen === allCycles.length) return cached;
+
+  const poolIds: string[] = [];
+  const seenPools = new Map<string, number>();
+  const seenTokens = new Map<string, number>();
+  const toAddressPoolIds = new Map<string, string[]>();
+  const tail16Mask = new Uint8Array(65_536);
+  const buckets = new Array<HexPatternEntry[] | undefined>(65_536);
+
+  const registerPattern = (rawHexWith0x: string, tag: number): void => {
+    const hex = (rawHexWith0x.startsWith('0x') || rawHexWith0x.startsWith('0X')
+      ? rawHexWith0x.slice(2)
+      : rawHexWith0x).toLowerCase();
+    const t32 = tail32OfHex(hex);
+    if (!t32) return;
+    tail16Mask[t32.lo16] = 1;
+    let list = buckets[t32.lo16];
+    if (!list) {
+      list = [];
+      buckets[t32.lo16] = list;
+    }
+    list.push({
+      hex,
+      len: hex.length,
+      hi16: t32.hi16,
+      firstCode: hex.charCodeAt(0),
+      tag,
+    });
+  };
+
+  let totalHops = 0;
+  for (let ci = 0; ci < allCycles.length; ci++) totalHops += allCycles[ci]!.hops.length;
+
+  const hopOffsets = new Int32Array(allCycles.length + 1);
+  const hopT0 = new Int32Array(totalHops);
+  const hopT1 = new Int32Array(totalHops);
+  let cursor = 0;
+
+  const ensureToken = (tok: string): number => {
+    let idx = seenTokens.get(tok);
+    if (idx === undefined) {
+      idx = seenTokens.size;
+      seenTokens.set(tok, idx);
+      registerPattern(tok, -(idx + 1));
+    }
+    return idx;
+  };
+
+  for (let ci = 0; ci < allCycles.length; ci++) {
+    hopOffsets[ci] = cursor;
+    const hops = allCycles[ci]!.hops;
+    for (let hi = 0; hi < hops.length; hi++) {
+      const pool = hops[hi]!.pool;
+      if (!seenPools.has(pool.id)) {
+        const pIdx = poolIds.length;
+        seenPools.set(pool.id, pIdx);
+        poolIds.push(pool.id);
+        if (pool.poolId) {
+          registerPattern(pool.poolId, pIdx);
+        }
+        if (pool.address !== UNISWAP_V4_POOL_MANAGER) {
+          const addrLower = pool.address.toLowerCase();
+          let list = toAddressPoolIds.get(addrLower);
+          if (!list) {
+            list = [];
+            toAddressPoolIds.set(addrLower, list);
+          }
+          list.push(pool.id);
+          registerPattern(addrLower, pIdx);
+        }
+      }
+      hopT0[cursor] = ensureToken(pool.token0);
+      hopT1[cursor] = ensureToken(pool.token1);
+      cursor++;
+    }
+  }
+  hopOffsets[allCycles.length] = cursor;
+
+  const matcher: CompiledMempoolMatcher = {
+    compiledLen: allCycles.length,
+    poolIds,
+    toAddressPoolIds,
+    tail16Mask,
+    buckets,
+    tokenCount: seenTokens.size,
+    hopOffsets,
+    hopT0,
+    hopT1,
+    tokenHit: new Uint8Array(seenTokens.size),
+  };
+  MEMPOOL_MATCHER_CACHE.set(allCycles, matcher);
+  return matcher;
+}
+
+/** 按目标交易触及的池地址 / poolId / 代币对单遍扫描筛选相关环路，避免 O(C*P) 全量重复子串匹配。 */
 export function selectMempoolCycles(allCycles: readonly Cycle[], tx: EthPendingTxEvent, limit = 3): Cycle[] {
   if (!allCycles.length || limit <= 0) return [];
   const to = tx.to?.toLowerCase() ?? null;
   const calldata = tx.input.toLowerCase();
   const isRouter = Boolean(to && MAINNET_DEX_ROUTERS.has(to));
 
-  const matchedPools = new Set<string>();
-  const matchedTokens = new Set<string>();
-  const seenPools = new Set<string>();
-  const seenTokens = new Set<string>();
+  const matcher = getCompiledMempoolMatcher(allCycles);
+  const { poolIds, toAddressPoolIds, tail16Mask, buckets, tokenHit, hopOffsets, hopT0, hopT1 } = matcher;
+  tokenHit.fill(0);
 
-  for (const cycle of allCycles) {
-    for (const hop of cycle.hops) {
-      const pool = hop.pool;
-      if (!seenPools.has(pool.id)) {
-        seenPools.add(pool.id);
-        if (pool.poolId && calldata.includes(pool.poolId.slice(2))) {
-          matchedPools.add(pool.id);
-        } else if (pool.address !== UNISWAP_V4_POOL_MANAGER) {
-          if (to === pool.address || calldata.includes(pool.address.slice(2))) {
-            matchedPools.add(pool.id);
-          }
-        }
+  let matchedPools: Set<string> | null = null;
+  let hasMatchedToken = false;
+
+  if (to) {
+    const directPools = toAddressPoolIds.get(to);
+    if (directPools) {
+      matchedPools = new Set(directPools);
+    }
+  }
+
+  const startOffset = calldata.startsWith('0x') ? 2 : 0;
+  const dataLen = calldata.length;
+  if (dataLen - startOffset >= 40) {
+    let validRun = 0;
+    let w32 = 0;
+    for (let i = startOffset; i < dataLen; i++) {
+      const code = calldata.charCodeAt(i);
+      const nib = code < 128 ? HEX_NIBBLE[code]! : -1;
+      if (nib < 0) {
+        validRun = 0;
+        w32 = 0;
+        continue;
       }
-      for (const tok of [pool.token0, pool.token1]) {
-        if (!seenTokens.has(tok)) {
-          seenTokens.add(tok);
-          if (calldata.includes(tok.slice(2))) matchedTokens.add(tok);
+      w32 = ((w32 << 4) | nib) | 0;
+      validRun++;
+      if (validRun < 40) continue;
+      const lo16 = w32 & 0xffff;
+      if (tail16Mask[lo16] === 0) continue;
+
+      const entries = buckets[lo16];
+      if (!entries) continue;
+      const hi16 = (w32 >>> 16) & 0xffff;
+      for (let e = 0; e < entries.length; e++) {
+        const entry = entries[e]!;
+        if (entry.hi16 !== hi16 || validRun < entry.len) continue;
+        const pos = i - entry.len + 1;
+        if (calldata.charCodeAt(pos) !== entry.firstCode) continue;
+        if (!calldata.startsWith(entry.hex, pos)) continue;
+        if (entry.tag >= 0) {
+          if (!matchedPools) matchedPools = new Set();
+          matchedPools.add(poolIds[entry.tag]!);
+        } else {
+          tokenHit[-entry.tag - 1] = 1;
+          hasMatchedToken = true;
         }
       }
     }
   }
 
-  if (matchedPools.size > 0) {
+  if (matchedPools && matchedPools.size > 0) {
     return cyclesTouchingPools(allCycles, matchedPools).slice(0, limit);
   }
   // 直接调指定监控池（非已知路由器）但未命中任何环路时不再盲目模拟无关环路
   if (!isRouter) return [];
 
-  if (matchedTokens.size > 0) {
-    const pairMatched = allCycles.filter(c => c.hops.some(h => matchedTokens.has(h.pool.token0) && matchedTokens.has(h.pool.token1)));
-    if (pairMatched.length > 0) return pairMatched.slice(0, limit);
-    const singleMatched = allCycles.filter(c => c.hops.some(h => matchedTokens.has(h.pool.token0) || matchedTokens.has(h.pool.token1)));
-    if (singleMatched.length > 0) return singleMatched.slice(0, limit);
+  if (hasMatchedToken) {
+    const pairMatched: Cycle[] = [];
+    const singleMatched: Cycle[] = [];
+    for (let ci = 0; ci < allCycles.length; ci++) {
+      const fromHop = hopOffsets[ci]!;
+      const toHop = hopOffsets[ci + 1]!;
+      let hasPair = false;
+      let hasSingle = false;
+      for (let h = fromHop; h < toHop; h++) {
+        const hit0 = tokenHit[hopT0[h]!] === 1;
+        const hit1 = tokenHit[hopT1[h]!] === 1;
+        if (hit0 && hit1) {
+          hasPair = true;
+          break;
+        }
+        if (hit0 || hit1) hasSingle = true;
+      }
+      if (hasPair) {
+        pairMatched.push(allCycles[ci]!);
+        if (pairMatched.length >= limit) return pairMatched;
+      } else if (hasSingle && singleMatched.length < limit) {
+        singleMatched.push(allCycles[ci]!);
+      }
+    }
+    if (pairMatched.length > 0) return pairMatched;
+    if (singleMatched.length > 0) return singleMatched;
   }
   return allCycles.slice(0, limit);
 }

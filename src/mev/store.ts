@@ -336,7 +336,7 @@ export function openMevStore(file: string, expectedChainId: bigint = ETH_CHAIN_I
   const minedNonce = db.prepare(`SELECT 1 FROM transactions WHERE nonce = $nonce AND status IN ('success', 'reverted') AND receipt_final=1 AND ${walletScope} LIMIT 1`);
   const totals = db.prepare('SELECT status, COUNT(*) AS n FROM transactions GROUP BY status');
   const lastTxRowStmt = db.prepare('SELECT COALESCE(MAX(rowid),0) AS id FROM transactions');
-  const sessionExpired = db.prepare("SELECT COUNT(*) AS count FROM transactions WHERE nonce=? AND rowid>? AND status='expired'");
+  const sessionExpired = db.prepare("SELECT COUNT(*) AS count FROM transactions WHERE nonce=? AND rowid>? AND status='expired' AND submit_mode='public_rpc'");
   const readState = db.prepare('SELECT json FROM state WHERE key = ?');
   const writeState = db.prepare('INSERT INTO state(key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
 

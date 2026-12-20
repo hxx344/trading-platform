@@ -159,13 +159,13 @@ export function validBuilderUrl(value: unknown): value is string {
   return lowerValue === parsed.origin || lowerValue === `${parsed.origin}/`;
 }
 
-/** 校验 MEV-Share SSE URL：仅允许 https:// 或本机回环 http://（localhost / 127.0.0.1 / [::1]），严禁账密或 hash。 */
+/** 校验 MEV-Share SSE URL：仅允许公网 https://（拦截私网/回环/云元数据 SSRF）或本机回环 http://（localhost / 127.0.0.1 / [::1]），严禁账密或 hash。 */
 export function validSseHttpsUrl(value: unknown): value is string {
   if (typeof value !== 'string' || value.length === 0 || value.length > 512) return false;
   let parsed: URL;
   try { parsed = new URL(value); } catch { return false; }
   if (parsed.username || parsed.password || parsed.hash) return false;
-  if (parsed.protocol === 'https:') return Boolean(parsed.hostname);
+  if (parsed.protocol === 'https:') return Boolean(parsed.hostname) && !isBlockedBuilderHostname(parsed.hostname);
   return parsed.protocol === 'http:' && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(parsed.hostname);
 }
 

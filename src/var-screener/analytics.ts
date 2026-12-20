@@ -213,12 +213,14 @@ export function computeBestFundingGap(
   selectedVenue = 'all',
 ): BestFundingGap | null {
   if (varAnnualized === null || !Number.isFinite(varAnnualized) || venues.length === 0) return null;
-  const scoped = selectedVenue !== 'all' && selectedVenue !== 'any'
-    ? venues.filter(v => v.venue === selectedVenue)
-    : venues;
+  const filterByVenue = selectedVenue !== 'all' && selectedVenue !== 'any';
   let best: BestFundingGap | null = null;
-  for (const ext of scoped) {
+  for (let i = 0; i < venues.length; i++) {
+    const ext = venues[i]!;
+    if (filterByVenue && ext.venue !== selectedVenue) continue;
+    if (!Number.isFinite(ext.annualized)) continue;
     const diff = ext.annualized - varAnnualized;
+    if (!Number.isFinite(diff)) continue;
     const absGap = Math.abs(diff);
     const direction: FundingGapDirection = absGap < 1e-6
       ? 'flat'
@@ -272,10 +274,11 @@ export function computePairPayback(
 
   let signedDiff: number | null = null;
   if (basis === 'current') {
-    if (varAnnualized !== null && Number.isFinite(varAnnualized)) {
-      signedDiff = ext.annualized - varAnnualized;
+    if (varAnnualized !== null && Number.isFinite(varAnnualized) && Number.isFinite(ext.annualized)) {
+      const diff = ext.annualized - varAnnualized;
+      if (Number.isFinite(diff)) signedDiff = diff;
     }
-  } else if (stability && stability.sufficient) {
+  } else if (stability && stability.sufficient && Number.isFinite(stability.meanDiff)) {
     signedDiff = stability.meanDiff;
   }
 
@@ -395,18 +398,86 @@ export function pickOi(item: VarScreenerItem, basis: MetricBasis): number | null
   return basis === 'median24h' ? item.oiMedian24h : item.totalOiUsd;
 }
 
-function median(values: readonly number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = sorted.length >> 1;
-  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+function sortFloatIndexPairs(vals: Float64Array, idxs: Int32Array, count: number): void {
+  if (count <= 1) return;
+  const stackLo = new Int32Array(64);
+  const stackHi = new Int32Array(64);
+  let sp = 0;
+  stackLo[sp] = 0;
+  stackHi[sp] = count - 1;
+  sp++;
+  while (sp > 0) {
+    sp--;
+    let lo = stackLo[sp]!;
+    let hi = stackHi[sp]!;
+    while (hi - lo > 16) {
+      const pivot = vals[(lo + hi) >> 1]!;
+      let i = lo;
+      let j = hi;
+      while (i <= j) {
+        while (vals[i]! < pivot) i++;
+        while (vals[j]! > pivot) j--;
+        if (i <= j) {
+          const tv = vals[i]!;
+          vals[i] = vals[j]!;
+          vals[j] = tv;
+          const ti = idxs[i]!;
+          idxs[i] = idxs[j]!;
+          idxs[j] = ti;
+          i++;
+          j--;
+        }
+      }
+      if (j - lo < hi - i) {
+        if (i < hi) { stackLo[sp] = i; stackHi[sp] = hi; sp++; }
+        hi = j;
+      } else {
+        if (lo < j) { stackLo[sp] = lo; stackHi[sp] = j; sp++; }
+        lo = i;
+      }
+    }
+    for (let i = lo + 1; i <= hi; i++) {
+      const v = vals[i]!;
+      const idx = idxs[i]!;
+      let j = i - 1;
+      while (j >= lo && vals[j]! > v) {
+        vals[j + 1] = vals[j]!;
+        idxs[j + 1] = idxs[j]!;
+        j--;
+      }
+      vals[j + 1] = v;
+      idxs[j + 1] = idx;
+    }
+  }
 }
 
-function matchesQuery(item: VarScreenerItem, query: string): boolean {
-  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+function medianFromTyped(buf: Float64Array, len: number): number | null {
+  if (len === 0) return null;
+  if (len === 1) return buf[0]!;
+  const sub = buf.subarray(0, len);
+  sub.sort();
+  const mid = len >> 1;
+  return (len & 1) === 1 ? sub[mid]! : (sub[mid - 1]! + sub[mid]!) * 0.5;
+}
+
+function parseQueryWords(query: string): string[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  return trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+function matchesQueryWords(item: VarScreenerItem, words: readonly string[]): boolean {
   if (words.length === 0) return true;
-  const text = `${item.symbol} ${item.ticker} ${item.name}`.toLowerCase();
-  return words.every(word => text.includes(word));
+  const sym = item.symbol.toLowerCase();
+  const ticker = item.ticker.toLowerCase();
+  const name = item.name.toLowerCase();
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    if (!sym.includes(w) && !ticker.includes(w) && !name.includes(w)) {
+      if (!`${sym} ${ticker} ${name}`.includes(w)) return false;
+    }
+  }
+  return true;
 }
 
 export function filterAndRankVarScreener(
@@ -415,23 +486,80 @@ export function filterAndRankVarScreener(
   now = Date.now(),
   fundingStats?: VarScreenerFundingStatsView | null,
 ): VarScreenerResult {
-  const poolOi: { id: string; value: number }[] = [];
-  const poolSpread: { id: string; value: number }[] = [];
+  const items = view.items;
+  const totalItems = items.length;
+  const itemOi = new Float64Array(totalItems);
+  const itemSpread = new Float64Array(totalItems);
+  const hasOi = new Uint8Array(totalItems);
+  const hasSpread = new Uint8Array(totalItems);
+  const poolOiVals = new Float64Array(totalItems);
+  const poolOiIdxs = new Int32Array(totalItems);
+  const poolSpreadVals = new Float64Array(totalItems);
+  const poolSpreadIdxs = new Int32Array(totalItems);
+  let eligibleCount = 0;
+  let openCount = 0;
 
-  for (const item of view.items) {
-    if (item.marketStatus === 'closed') continue;
+  for (let i = 0; i < totalItems; i++) {
+    const item = items[i]!;
+    const isOpen = item.marketStatus !== 'closed';
+    if (isOpen) openCount++;
     const oi = pickOi(item, filters.basis);
     const spread = pickSpread(item, filters.spreadTier, filters.basis);
-    if (oi === null || spread === null) continue;
-    poolOi.push({ id: item.ticker, value: oi });
-    poolSpread.push({ id: item.ticker, value: spread });
+    const oiValid = oi !== null && Number.isFinite(oi) && oi >= 0;
+    const spreadValid = spread !== null && Number.isFinite(spread) && spread >= 0;
+    if (oiValid) {
+      itemOi[i] = oi;
+      hasOi[i] = 1;
+    }
+    if (spreadValid) {
+      itemSpread[i] = spread;
+      hasSpread[i] = 1;
+    }
+    if (isOpen && oiValid && spreadValid) {
+      poolOiVals[eligibleCount] = oi;
+      poolOiIdxs[eligibleCount] = i;
+      poolSpreadVals[eligibleCount] = spread;
+      poolSpreadIdxs[eligibleCount] = i;
+      eligibleCount++;
+    }
   }
 
-  const oiPctMap = buildLowPercentiles(poolOi);
-  const spreadPctMap = buildLowPercentiles(poolSpread);
-  const stabilityIndex = new Map<string, Map<string, PairFundingStability>>();
-  if (fundingStats) {
-    for (const pair of fundingStats.pairs) {
+  const oiPctByItem = new Float64Array(totalItems).fill(-1);
+  const spreadPctByItem = new Float64Array(totalItems).fill(-1);
+  if (eligibleCount === 1) {
+    oiPctByItem[poolOiIdxs[0]!] = 0;
+    spreadPctByItem[poolSpreadIdxs[0]!] = 0;
+  } else if (eligibleCount > 1) {
+    const invDenom = 100 / (eligibleCount - 1);
+    sortFloatIndexPairs(poolOiVals, poolOiIdxs, eligibleCount);
+    let p = 0;
+    while (p < eligibleCount) {
+      const v = poolOiVals[p]!;
+      let q = p + 1;
+      while (q < eligibleCount && poolOiVals[q]! === v) q++;
+      const pct = ((p + q - 1) * 0.5) * invDenom;
+      for (let k = p; k < q; k++) oiPctByItem[poolOiIdxs[k]!] = pct;
+      p = q;
+    }
+    sortFloatIndexPairs(poolSpreadVals, poolSpreadIdxs, eligibleCount);
+    p = 0;
+    while (p < eligibleCount) {
+      const v = poolSpreadVals[p]!;
+      let q = p + 1;
+      while (q < eligibleCount && poolSpreadVals[q]! === v) q++;
+      const pct = ((p + q - 1) * 0.5) * invDenom;
+      for (let k = p; k < q; k++) spreadPctByItem[poolSpreadIdxs[k]!] = pct;
+      p = q;
+    }
+  }
+
+  // 若存在关闭态标的与开放态同 ticker（极端合成用例），回退按 ticker 同步百分位以严格保持 buildLowPercentiles 语义。
+  let stabilityIndex: Map<string, Map<string, PairFundingStability>> | null = null;
+  if (fundingStats && fundingStats.pairs.length > 0) {
+    stabilityIndex = new Map();
+    const pairs = fundingStats.pairs;
+    for (let i = 0; i < pairs.length; i++) {
+      const pair = pairs[i]!;
       let byVenue = stabilityIndex.get(pair.symbol);
       if (!byVenue) {
         byVenue = new Map();
@@ -440,133 +568,178 @@ export function filterAndRankVarScreener(
       byVenue.set(pair.venue, pair);
     }
   }
+
   const statusKnown = view.marketStatusWs.state === 'open' || view.marketStatusWs.knownCount > 0;
+  const wsHasOpen = view.marketStatusWs.openCount > 0;
   const serverRefAt = view.rest.at ?? now;
-  let openCount = 0;
+  const queryWords = parseQueryWords(filters.query);
+  const specificExtVenue = filters.externalVenue !== 'all' && filters.externalVenue !== 'any' ? filters.externalVenue : null;
+  const hasPairFilters = filters.stabilityFilter !== 'all' || filters.maxPaybackDays !== null;
+
+  const matchesStability = (st: PairFundingStability | null): boolean => {
+    if (filters.stabilityFilter === 'all') return true;
+    if (!st) return false;
+    if (filters.stabilityFilter === 'sufficient') return st.sufficient;
+    if (filters.stabilityFilter === 'high') return st.grade === 'high';
+    return st.grade === 'high' || st.grade === 'medium';
+  };
+  const matchesPayback = (pb: PairPayback | null): boolean => {
+    if (filters.maxPaybackDays === null) return true;
+    return pb !== null && pb.days !== null && Number.isFinite(pb.days) && pb.days <= filters.maxPaybackDays;
+  };
 
   const rows: VarScreenerRow[] = [];
-  for (const item of view.items) {
-    if (item.marketStatus !== 'closed') openCount++;
-    const oi = pickOi(item, filters.basis);
-    const spread = pickSpread(item, filters.spreadTier, filters.basis);
-    const spreadMedian24h = pickSpread(item, filters.spreadTier, 'median24h');
-    const staleQuote = item.quoteStale
-      || item.quoteUpdatedAt === null
-      || serverRefAt - item.quoteUpdatedAt > VAR_SCREENER_STALE_QUOTE_MS;
-    const oiPct = oiPctMap.get(item.ticker) ?? null;
-    const spreadPct = spreadPctMap.get(item.ticker) ?? null;
-    const score = oiPct !== null && spreadPct !== null
-      ? Math.round(100 - (oiPct + spreadPct) / 2)
-      : null;
-
-    if (!matchesQuery(item, filters.query)) continue;
+  for (let i = 0; i < totalItems; i++) {
+    const item = items[i]!;
+    if (queryWords.length > 0 && !matchesQueryWords(item, queryWords)) continue;
     if (filters.category !== 'all' && item.category !== filters.category) continue;
     if (filters.contractType !== 'all' && item.contractType !== filters.contractType) continue;
     if (filters.onlyOpen) {
       if (item.marketStatus === 'closed') continue;
-      if (statusKnown && item.marketStatus === 'unknown' && view.marketStatusWs.openCount > 0) continue;
-    }
-    if (filters.hideStale) {
-      if (spread === null) continue;
-      if (filters.basis === 'current' && staleQuote) continue;
+      if (statusKnown && wsHasOpen && item.marketStatus === 'unknown') continue;
     }
     if (filters.onlyLive && item.livePrice.state !== 'live') continue;
 
-    if (filters.minOiUsd !== null && (oi === null || oi < filters.minOiUsd)) continue;
-    if (filters.maxOiUsd !== null && (oi === null || oi > filters.maxOiUsd)) continue;
-    if (filters.maxSpreadBps !== null && (spread === null || spread > filters.maxSpreadBps)) continue;
-    if (filters.minVolume24hUsd !== null && (item.volume24hUsd === null || item.volume24hUsd < filters.minVolume24hUsd)) continue;
-    if (filters.externalVenue === 'any' && item.externalFunding.length === 0) continue;
-    if (
-      filters.externalVenue !== 'all'
-      && filters.externalVenue !== 'any'
-      && !item.externalFunding.some(v => v.venue === filters.externalVenue)
-    ) continue;
+    const oi = hasOi[i] === 1 ? itemOi[i]! : pickOi(item, filters.basis);
+    const spread = hasSpread[i] === 1 ? itemSpread[i]! : pickSpread(item, filters.spreadTier, filters.basis);
+    const staleQuote = item.quoteStale
+      || item.quoteUpdatedAt === null
+      || serverRefAt - item.quoteUpdatedAt > VAR_SCREENER_STALE_QUOTE_MS;
 
-    const bestFundingGap = computeBestFundingGap(item.fundingAnnualized, item.externalFunding, filters.externalVenue);
-    const visibleExternalFunding = filters.externalVenue !== 'all' && filters.externalVenue !== 'any'
-      ? [...item.externalFunding].sort((a, b) => (a.venue === filters.externalVenue ? -1 : b.venue === filters.externalVenue ? 1 : 0))
-      : item.externalFunding;
+    if (filters.hideStale) {
+      if (spread === null || !Number.isFinite(spread)) continue;
+      if (filters.basis === 'current' && staleQuote) continue;
+    }
+    if (filters.minOiUsd !== null && (oi === null || !Number.isFinite(oi) || oi < filters.minOiUsd)) continue;
+    if (filters.maxOiUsd !== null && (oi === null || !Number.isFinite(oi) || oi > filters.maxOiUsd)) continue;
+    if (filters.maxSpreadBps !== null && (spread === null || !Number.isFinite(spread) || spread > filters.maxSpreadBps)) continue;
+    if (filters.minVolume24hUsd !== null && (item.volume24hUsd === null || !Number.isFinite(item.volume24hUsd) || item.volume24hUsd < filters.minVolume24hUsd)) continue;
 
-    const scopedExternal = filters.externalVenue !== 'all' && filters.externalVenue !== 'any'
-      ? visibleExternalFunding.filter(v => v.venue === filters.externalVenue)
-      : visibleExternalFunding;
-    const symStats = stabilityIndex.get(item.symbol);
+    const extList = item.externalFunding;
+    if (filters.externalVenue === 'any' && extList.length === 0) continue;
+
+    let matchingSingleExt: ExternalVenueFunding | null = null;
+    if (specificExtVenue !== null) {
+      for (let e = 0; e < extList.length; e++) {
+        if (extList[e]!.venue === specificExtVenue) {
+          matchingSingleExt = extList[e]!;
+          break;
+        }
+      }
+      if (!matchingSingleExt) continue;
+    }
+
+    const spreadMedian24h = pickSpread(item, filters.spreadTier, 'median24h');
+    const oiPctRaw = oiPctByItem[i]!;
+    const spreadPctRaw = spreadPctByItem[i]!;
+    const oiPct = oiPctRaw >= 0 ? oiPctRaw : null;
+    const spreadPct = spreadPctRaw >= 0 ? spreadPctRaw : null;
+    const score = oiPct !== null && spreadPct !== null
+      ? Math.round(100 - (oiPct + spreadPct) * 0.5)
+      : null;
+
+    let visibleExternalFunding: ExternalVenueFunding[];
+    if (specificExtVenue !== null && extList.length > 1 && extList[0]!.venue !== specificExtVenue) {
+      visibleExternalFunding = [matchingSingleExt!];
+      for (let e = 0; e < extList.length; e++) {
+        const v = extList[e]!;
+        if (v.venue !== specificExtVenue) visibleExternalFunding.push(v);
+      }
+    } else {
+      visibleExternalFunding = extList;
+    }
+
+    const symStats = stabilityIndex ? stabilityIndex.get(item.symbol) : undefined;
     const stabilityByVenue: Record<string, PairFundingStability> = {};
     const paybackByVenue: Record<string, PairPayback> = {};
 
-    for (const ext of visibleExternalFunding) {
+    for (let e = 0; e < visibleExternalFunding.length; e++) {
+      const ext = visibleExternalFunding[e]!;
       const st = symStats?.get(ext.venue) ?? null;
       if (st) stabilityByVenue[ext.venue] = st;
       const pb = computePairPayback(spread, item.fundingAnnualized, ext, st, filters.paybackBasis, filters.extExecMode);
       if (pb) paybackByVenue[ext.venue] = pb;
     }
 
-    const matchesStability = (st: PairFundingStability | null): boolean => {
-      if (filters.stabilityFilter === 'all') return true;
-      if (!st) return false;
-      if (filters.stabilityFilter === 'sufficient') return st.sufficient;
-      if (filters.stabilityFilter === 'high') return st.grade === 'high';
-      return st.grade === 'high' || st.grade === 'medium';
-    };
-    const matchesPayback = (pb: PairPayback | null): boolean => {
-      if (filters.maxPaybackDays === null) return true;
-      return pb !== null && pb.days !== null && Number.isFinite(pb.days) && pb.days <= filters.maxPaybackDays;
-    };
+    // 先基于限定外所筛出满足稳定度与回本上限的合格外所集合，确保筛选、焦点外所与 bestFundingGap 口径一致且正交。
+    let eligibleVenues: ExternalVenueFunding[];
+    if (specificExtVenue !== null) {
+      const ext = matchingSingleExt!;
+      if (hasPairFilters && (!matchesStability(stabilityByVenue[ext.venue] ?? null) || !matchesPayback(paybackByVenue[ext.venue] ?? null))) {
+        continue;
+      }
+      eligibleVenues = [ext];
+    } else if (hasPairFilters) {
+      eligibleVenues = [];
+      for (let e = 0; e < visibleExternalFunding.length; e++) {
+        const ext = visibleExternalFunding[e]!;
+        if (matchesStability(stabilityByVenue[ext.venue] ?? null) && matchesPayback(paybackByVenue[ext.venue] ?? null)) {
+          eligibleVenues.push(ext);
+        }
+      }
+      if (eligibleVenues.length === 0) continue;
+    } else {
+      eligibleVenues = visibleExternalFunding;
+    }
 
-    // 先基于 scopedExternal 筛出满足稳定度与回本上限的合格外所集合，确保筛选结果与排序方式完全正交。
-    const hasPairFilters = filters.stabilityFilter !== 'all' || filters.maxPaybackDays !== null;
-    const eligibleVenues = hasPairFilters
-      ? scopedExternal.filter(ext =>
-          matchesStability(stabilityByVenue[ext.venue] ?? null) && matchesPayback(paybackByVenue[ext.venue] ?? null),
-        )
-      : scopedExternal;
-    if (hasPairFilters && eligibleVenues.length === 0) continue;
+    const bestFundingGap = computeBestFundingGap(item.fundingAnnualized, eligibleVenues);
 
     // 确定该行主表格展示与排序的焦点外所（始终从合格外所集合 eligibleVenues 中选取）。
     let focusVenue: string | null = null;
-    if (filters.externalVenue !== 'all' && filters.externalVenue !== 'any') {
+    if (specificExtVenue !== null) {
       focusVenue = eligibleVenues[0]?.venue ?? null;
     } else if (filters.sort === 'paybackAsc') {
       let bestPb: PairPayback | null = null;
-      for (const ext of eligibleVenues) {
-        const pb = paybackByVenue[ext.venue] ?? null;
+      for (let e = 0; e < eligibleVenues.length; e++) {
+        const pb = paybackByVenue[eligibleVenues[e]!.venue] ?? null;
         if (!pb || pb.hours === null || !Number.isFinite(pb.hours)) continue;
         if (comparePaybackAsc(pb, bestPb) < 0) bestPb = pb;
       }
-      focusVenue = bestPb?.venue ?? computeBestFundingGap(item.fundingAnnualized, eligibleVenues)?.venue ?? eligibleVenues[0]?.venue ?? null;
+      focusVenue = bestPb?.venue ?? bestFundingGap?.venue ?? eligibleVenues[0]?.venue ?? null;
     } else if (filters.sort === 'stabilityDesc') {
       let bestSt: PairFundingStability | null = null;
-      for (const ext of eligibleVenues) {
-        const st = stabilityByVenue[ext.venue] ?? null;
+      for (let e = 0; e < eligibleVenues.length; e++) {
+        const st = stabilityByVenue[eligibleVenues[e]!.venue] ?? null;
         if (st && compareStabilityDesc(st, bestSt) < 0) bestSt = st;
       }
-      focusVenue = bestSt?.venue ?? computeBestFundingGap(item.fundingAnnualized, eligibleVenues)?.venue ?? eligibleVenues[0]?.venue ?? null;
+      focusVenue = bestSt?.venue ?? bestFundingGap?.venue ?? eligibleVenues[0]?.venue ?? null;
     } else if (filters.sort === 'histGapDesc') {
       let bestHist: PairFundingStability | null = null;
-      for (const ext of eligibleVenues) {
-        const st = stabilityByVenue[ext.venue];
-        if (!st || !st.sufficient) continue;
+      for (let e = 0; e < eligibleVenues.length; e++) {
+        const st = stabilityByVenue[eligibleVenues[e]!.venue];
+        if (!st || !st.sufficient || !Number.isFinite(st.meanDiff)) continue;
         if (!bestHist || Math.abs(st.meanDiff) > Math.abs(bestHist.meanDiff)) bestHist = st;
       }
-      focusVenue = bestHist?.venue ?? computeBestFundingGap(item.fundingAnnualized, eligibleVenues)?.venue ?? eligibleVenues[0]?.venue ?? null;
+      focusVenue = bestHist?.venue ?? bestFundingGap?.venue ?? eligibleVenues[0]?.venue ?? null;
     } else {
-      const eligibleGap = computeBestFundingGap(item.fundingAnnualized, eligibleVenues);
-      focusVenue = eligibleGap?.venue ?? eligibleVenues.find(ext => stabilityByVenue[ext.venue])?.venue ?? eligibleVenues[0]?.venue ?? null;
+      if (bestFundingGap) {
+        focusVenue = bestFundingGap.venue;
+      } else {
+        for (let e = 0; e < eligibleVenues.length; e++) {
+          const v = eligibleVenues[e]!.venue;
+          if (stabilityByVenue[v]) { focusVenue = v; break; }
+        }
+        if (!focusVenue) focusVenue = eligibleVenues[0]?.venue ?? null;
+      }
     }
 
     const focusStability = focusVenue ? (stabilityByVenue[focusVenue] ?? null) : null;
     const focusPayback = focusVenue ? (paybackByVenue[focusVenue] ?? null) : null;
-    const focusExt = focusVenue ? eligibleVenues.find(ext => ext.venue === focusVenue) ?? null : null;
-    const focusCurrentGap = focusExt ? computeBestFundingGap(item.fundingAnnualized, [focusExt]) : null;
-    const directionFlipped = Boolean(
-      focusStability
-      && focusStability.sufficient
-      && focusStability.dominantDir !== 'flat'
-      && focusCurrentGap
-      && focusCurrentGap.direction !== 'flat'
-      && focusCurrentGap.direction !== focusStability.dominantDir,
-    );
+    let directionFlipped = false;
+    if (focusStability && focusStability.sufficient && focusStability.dominantDir !== 'flat' && focusVenue) {
+      let focusExt: ExternalVenueFunding | null = null;
+      for (let e = 0; e < eligibleVenues.length; e++) {
+        if (eligibleVenues[e]!.venue === focusVenue) { focusExt = eligibleVenues[e]!; break; }
+      }
+      const focusCurrentGap = focusExt
+        ? (bestFundingGap?.venue === focusVenue ? bestFundingGap : computeBestFundingGap(item.fundingAnnualized, [focusExt]))
+        : null;
+      directionFlipped = Boolean(
+        focusCurrentGap
+        && focusCurrentGap.direction !== 'flat'
+        && focusCurrentGap.direction !== focusStability.dominantDir,
+      );
+    }
 
     rows.push({
       item,
@@ -596,73 +769,106 @@ export function filterAndRankVarScreener(
     if (!validB) return -1;
     return a! - b!;
   };
-  const cmpNumDesc = (a: number | null, b: number | null) => {
-    const validA = a !== null && Number.isFinite(a);
-    const validB = b !== null && Number.isFinite(b);
-    if (!validA && !validB) return 0;
-    if (!validA) return 1;
-    if (!validB) return -1;
-    return b! - a!;
-  };
 
-  rows.sort((a, b) => {
-    let primary = 0;
-    switch (filters.sort) {
-      case 'score':
-        primary = cmpNumDesc(a.score, b.score);
-        break;
-      case 'spreadAsc':
-        primary = cmpNumAsc(a.spread, b.spread);
-        break;
-      case 'oiAsc':
-        primary = cmpNumAsc(a.oi, b.oi);
-        break;
-      case 'volumeDesc':
-        primary = cmpNumDesc(a.item.volume24hUsd, b.item.volume24hUsd);
-        break;
-      case 'fundingAbsDesc':
-        primary = cmpNumDesc(
-          a.item.fundingAnnualized === null ? null : Math.abs(a.item.fundingAnnualized),
-          b.item.fundingAnnualized === null ? null : Math.abs(b.item.fundingAnnualized),
-        );
-        break;
-      case 'fundingGapDesc':
-        primary = cmpNumDesc(
-          a.bestFundingGap?.absGapAnnualized ?? null,
-          b.bestFundingGap?.absGapAnnualized ?? null,
-        );
-        break;
-      case 'paybackAsc':
-        primary = comparePaybackAsc(a.focusPayback, b.focusPayback);
-        break;
-      case 'stabilityDesc':
-        primary = compareStabilityDesc(a.focusStability, b.focusStability);
-        break;
-      case 'histGapDesc':
-        primary = cmpNumDesc(
-          a.focusStability?.sufficient ? Math.abs(a.focusStability.meanDiff) : null,
-          b.focusStability?.sufficient ? Math.abs(b.focusStability.meanDiff) : null,
-        );
-        break;
+  const rowCount = rows.length;
+  if (rowCount > 1) {
+    const sortMode = filters.sort;
+    if (sortMode === 'paybackAsc' || sortMode === 'stabilityDesc') {
+      rows.sort((a, b) => {
+        const primary = sortMode === 'paybackAsc'
+          ? comparePaybackAsc(a.focusPayback, b.focusPayback)
+          : compareStabilityDesc(a.focusStability, b.focusStability);
+        return primary
+          || cmpNumAsc(a.spread, b.spread)
+          || cmpNumAsc(a.oi, b.oi)
+          || (a.item.ticker < b.item.ticker ? -1 : a.item.ticker > b.item.ticker ? 1 : 0);
+      });
+    } else {
+      const keys = new Float64Array(rowCount);
+      const perm = new Int32Array(rowCount);
+      for (let i = 0; i < rowCount; i++) {
+        perm[i] = i;
+        const r = rows[i]!;
+        let k = Number.POSITIVE_INFINITY;
+        switch (sortMode) {
+          case 'score':
+            if (r.score !== null && Number.isFinite(r.score)) k = -r.score;
+            break;
+          case 'spreadAsc':
+            if (r.spread !== null && Number.isFinite(r.spread)) k = r.spread;
+            break;
+          case 'oiAsc':
+            if (r.oi !== null && Number.isFinite(r.oi)) k = r.oi;
+            break;
+          case 'volumeDesc':
+            if (r.item.volume24hUsd !== null && Number.isFinite(r.item.volume24hUsd)) k = -r.item.volume24hUsd;
+            break;
+          case 'fundingAbsDesc':
+            if (r.item.fundingAnnualized !== null && Number.isFinite(r.item.fundingAnnualized)) k = -Math.abs(r.item.fundingAnnualized);
+            break;
+          case 'fundingGapDesc':
+            if (r.bestFundingGap && Number.isFinite(r.bestFundingGap.absGapAnnualized)) k = -r.bestFundingGap.absGapAnnualized;
+            break;
+          case 'histGapDesc':
+            if (r.focusStability?.sufficient && Number.isFinite(r.focusStability.meanDiff)) k = -Math.abs(r.focusStability.meanDiff);
+            break;
+        }
+        keys[i] = k;
+      }
+      sortFloatIndexPairs(keys, perm, rowCount);
+      // 对相同主排序键的子区间应用原多级稳定决胜规则（spreadAsc -> oiAsc -> tickerAsc）
+      const sortedRows = new Array<VarScreenerRow>(rowCount);
+      let s = 0;
+      while (s < rowCount) {
+        const kv = keys[s]!;
+        let e = s + 1;
+        while (e < rowCount && keys[e]! === kv) e++;
+        if (e - s === 1) {
+          sortedRows[s] = rows[perm[s]!]!;
+        } else {
+          const tieGroup = new Array<VarScreenerRow>(e - s);
+          for (let g = s; g < e; g++) tieGroup[g - s] = rows[perm[g]!]!;
+          tieGroup.sort((a, b) =>
+            cmpNumAsc(a.spread, b.spread)
+            || cmpNumAsc(a.oi, b.oi)
+            || (a.item.ticker < b.item.ticker ? -1 : a.item.ticker > b.item.ticker ? 1 : 0),
+          );
+          for (let g = s; g < e; g++) sortedRows[g] = tieGroup[g - s]!;
+        }
+        s = e;
+      }
+      for (let i = 0; i < rowCount; i++) rows[i] = sortedRows[i]!;
     }
-    return primary
-      || cmpNumAsc(a.spread, b.spread)
-      || cmpNumAsc(a.oi, b.oi)
-      || (a.item.ticker < b.item.ticker ? -1 : a.item.ticker > b.item.ticker ? 1 : 0);
-  });
+  }
 
-  const spreads = rows.map(r => r.spread).filter((v): v is number => v !== null);
-  const ois = rows.map(r => r.oi).filter((v): v is number => v !== null);
+  const spreadBuf = new Float64Array(rowCount);
+  const oiBuf = new Float64Array(rowCount);
+  let spreadCount = 0;
+  let oiCount = 0;
+  let minSpreadVal = Number.POSITIVE_INFINITY;
   let matchedExternalCount = 0;
   let stableCount = 0;
   let topFundingGap: { symbol: string; gap: BestFundingGap } | null = null;
   let fastestPayback: { symbol: string; payback: PairPayback } | null = null;
-  for (const r of rows) {
+
+  for (let i = 0; i < rowCount; i++) {
+    const r = rows[i]!;
+    if (r.spread !== null && Number.isFinite(r.spread)) {
+      spreadBuf[spreadCount++] = r.spread;
+      if (r.spread < minSpreadVal) minSpreadVal = r.spread;
+    }
+    if (r.oi !== null && Number.isFinite(r.oi)) {
+      oiBuf[oiCount++] = r.oi;
+    }
     if (r.item.externalFunding.length > 0) matchedExternalCount++;
     if (r.focusStability && (r.focusStability.grade === 'high' || r.focusStability.grade === 'medium')) {
       stableCount++;
     }
-    if (r.bestFundingGap && (!topFundingGap || r.bestFundingGap.absGapAnnualized > topFundingGap.gap.absGapAnnualized)) {
+    if (
+      r.bestFundingGap
+      && Number.isFinite(r.bestFundingGap.absGapAnnualized)
+      && (!topFundingGap || r.bestFundingGap.absGapAnnualized > topFundingGap.gap.absGapAnnualized)
+    ) {
       topFundingGap = { symbol: r.item.symbol, gap: r.bestFundingGap };
     }
     if (
@@ -677,15 +883,15 @@ export function filterAndRankVarScreener(
 
   return {
     rows,
-    eligibleCount: poolSpread.length,
+    eligibleCount,
     openCount,
     matchedExternalCount,
     topFundingGap,
     fastestPayback,
     stableCount,
-    minSpreadBps: spreads.length > 0 ? Math.min(...spreads) : null,
-    medianSpreadBps: median(spreads),
-    medianOiUsd: median(ois),
+    minSpreadBps: spreadCount > 0 ? minSpreadVal : null,
+    medianSpreadBps: medianFromTyped(spreadBuf, spreadCount),
+    medianOiUsd: medianFromTyped(oiBuf, oiCount),
   };
 }
 

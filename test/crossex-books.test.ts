@@ -590,7 +590,7 @@ test('空盘或单边撤盘标记后断线必须将盘口置为 null，同时持
   assert.equal(page.last().withdrawn.rpi, at + 200);
 });
 
-test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、按合约目录订阅唯一行情、books.ts 隔离 xyz/主盘并捕获 close 异常、拒绝未接盘口交易所', async t => {
+test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、按合约目录订阅唯一行情、books.ts 隔离 xyz/主盘并捕获 close 异常、只读所缺规格拒绝盘口', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: at });
   let metaCalls = 0;
   let bookCalls = 0;
@@ -655,10 +655,12 @@ test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、按合约目录订�
   assert.ok(metaCalls > prevMeta, 'fresh: true 必须绕过 mark 缓存');
   assert.ok(bookCalls > prevBook, 'fresh: true 必须绕过盘口缓存');
 
-  // P1-11: 未接入公开盘口的交易所（DERIBIT/LIGHTER/ASTER/KRAKEN）须明确拒绝
-  for (const sym of ['DERIBIT_FUTURE_EWY_USDC', 'LIGHTER_FUTURE_BTC_USDT', 'ASTER_FUTURE_ETH_USDT', 'KRAKEN_FUTURE_BTC_USD']) {
+  // P1-11: 只读交易所无对应原生规格时不得错误回退到 Gate
+  for (const sym of ['DERIBIT_FUTURE_EWY_USDC', 'LIGHTER_FUTURE_BTC_USDC', 'ASTER_FUTURE_ETH_USDT', 'KRAKEN_FUTURE_BTC_USD']) {
     const bad = await mkt.readQuoteBySymbol!(sym, 'LONG', { fresh: true, capacity: false, funding: false });
-    assert.ok(bad.error?.includes('暂未接入公开盘口行情'), `${sym} 须显式拒绝`);
+    assert.match(bad.error ?? '', /原生合约或数量规格不可用.*仅供查看行情/);
+    assert.equal(bad.bid, null);
+    assert.equal(bad.rule, null);
   }
 
   // P1-19: books.ts 隔离 xyz:BTC 与 BTC 帧，且 previous.close() 抛错不影响重连
@@ -897,3 +899,142 @@ test('Bybit USDC 的 REST、标记价、资金费和推送仅使用 BASEPERP', a
   assert.equal(bad.mark, null);
   assert.equal(bad.bid, null);
 });
+
+for (const venue of ['DERIBIT', 'ASTER'] as const) {
+  const deribit = venue === 'DERIBIT';
+  const base = deribit ? 'BTC' : '币安人生';
+  const quote = deribit ? 'USDC' : 'USDT';
+  const native = deribit ? 'BTC_USDC-PERPETUAL' : '币安人生USDT';
+  const symbol = venue + '_FUTURE_' + base + '_' + quote;
+  const channel = 'book.' + native + '.none.20.100ms';
+  const step = deribit ? '0.0001' : '1';
+  const bids = [[100, deribit ? 0.7817 : 409]], asks = [[100.1, 9]];
+  function source() {
+    const rule = { symbol, business_type: 'FUTURE', exchange_type: venue, delist_time: 0, state: 'live',
+      lot_size: step, tick_size: '0.1', min_size: step, max_limit_size: '1000', max_market_size: '500', default_leverage: '3' };
+    const contract = { instrument_name: native, base_currency: base, quote_currency: quote, settlement_currency: quote,
+      kind: 'future', state: 'open', is_active: true, instrument_type: 'linear', settlement_period: 'perpetual',
+      tick_size: 0.1, contract_size: step, min_trade_amount: step };
+    const asset = { symbol: native, pair: native, contractType: 'PERPETUAL', status: 'TRADING', baseAsset: base,
+      quoteAsset: quote, marginAsset: quote, filters: [{ filterType: 'LOT_SIZE', stepSize: step, minQty: step },
+        { filterType: 'PRICE_FILTER', tickSize: '0.1' }] };
+    const depth = { bids, asks, state: 'open', timestamp: at, T: at, instrument_name: native, symbol: native,
+      change_id: 3, lastUpdateId: 3, current_funding: -1.41e-7, funding_8h: 0.9, mark_price: 100.01 };
+    const mark = { symbol: native, time: at, markPrice: '100.01', lastFundingRate: '0.0001', nextFundingTime: at + 20_000 };
+    const load: typeof fetch = async input => {
+      const path = new URL(String(input));
+      if (path.pathname.endsWith('/symbols')) return Response.json([rule]);
+      if (path.hostname === 'www.deribit.com' && path.searchParams.get('instrument_name') === native) {
+        return Response.json({ jsonrpc: '2.0', result: path.pathname.endsWith('get_instrument') ? contract : depth });
+      }
+      if (path.hostname === 'fapi.asterdex.com') {
+        if (path.pathname.endsWith('exchangeInfo')) return Response.json({ symbols: [asset] });
+        if (path.searchParams.get('symbol') === native) return Response.json(path.pathname.endsWith('depth') ? depth : mark);
+      }
+      return Response.json([]);
+    };
+    return { contract, asset, depth, mark, rule, load };
+  }
+
+  test(venue + ' 仅接收对应线性合约，保留标的数量、费率周期及撤销时间，阻断交易规则', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: at });
+    const { contract, asset, depth, mark, rule, load } = source();
+    assert.equal(filterCatalogRows([rule])[0].symbol, symbol);
+    const feed = createMarket(load);
+    const read = () => feed.readQuoteBySymbol!(symbol, 'LONG', { fresh: true });
+    const q = await read();
+    assert.equal(q.bookSpec?.native, native);
+    assert.deepEqual(q.bids, [['100', deribit ? '0.7817' : '409']]);
+    assert.equal(q.mark, '100.01');
+    assert.equal(q.funding, deribit ? '-0.000000141' : '0.0001');
+    assert.equal(q.nextFunding, deribit ? null : mark.nextFundingTime);
+    assert.equal(q.rule, null);
+    assert.equal(q.capacityAt, 0);
+    assert.equal(feed.isBookCurrent!(q), false);
+    assert.match(q.error!, /仅供查看行情/);
+    depth.asks = [];
+    const empty = await read();
+    assert.equal(empty.withdrawnAt, at);
+    assert.equal(empty.bid, null);
+    depth.asks = asks;
+    depth.timestamp = at - 12_000;
+    depth.T = at - 6000;
+    mark.time = at - 12_000;
+    const stale = await read();
+    assert.equal(stale.bid, null);
+    assert.equal(stale.funding, null);
+    depth.timestamp = depth.T = mark.time = at;
+    depth.instrument_name = depth.symbol = mark.symbol = 'BAD';
+    const crossed = await read();
+    assert.equal(crossed.bid, null);
+    assert.equal(crossed.mark, null);
+    contract.instrument_type = 'reversed';
+    asset.marginAsset = 'BTC';
+    assert.equal((await read()).bookSpec, undefined);
+    contract.instrument_type = 'linear';
+    asset.marginAsset = quote;
+    rule.lot_size = '5';
+    assert.equal((await read()).bookSpec, undefined);
+    rule.lot_size = step;
+    depth.instrument_name = depth.symbol = mark.symbol = native;
+    assert.equal((await read()).bid, null, '等待换规后的更新');
+    t.mock.timers.tick(1001);
+    depth.timestamp = depth.T = mark.time = Date.now();
+    assert.equal((await read()).bid, '100');
+  });
+
+  test(venue + ' 双腿位置均支持原生全量流，空侧、重放、错频道与重连均不复活旧盘', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: at });
+    const sockets: Socket[] = [];
+    const stream = createBookStream(url => {
+      const s = new Socket();
+      if (!url.includes('binance')) {
+        s.subscription = decodeURIComponent(url);
+        sockets.push(s);
+      }
+      queueMicrotask(() => s.onopen?.());
+      return s as unknown as WebSocket;
+    }, source().load);
+    t.after(() => stream.stop());
+    const a = new Page(), b = new Page();
+    const other = 'BINANCE_FUTURE_BTC_USDT';
+    stream.start('BINANCE', a, { legASymbol: symbol, legBSymbol: other });
+    stream.start('BINANCE', b, { legBSymbol: symbol, legASymbol: other });
+    const tick = (ms = 200) => t.mock.timers.tick(ms);
+    await setImmediate();
+    tick();
+    await setImmediate();
+    assert.equal(sockets.length, 1);
+    const first = sockets[0];
+    assert.ok(first.subscription.includes(deribit ? channel : native.toLowerCase() + '@depth20@100ms'));
+    const frame = (id: number, time: number, empty = false) => JSON.stringify(deribit
+      ? { jsonrpc: '2.0', method: 'subscription', params: { channel, data: {
+        timestamp: time, instrument_name: native, change_id: id, bids, asks: empty ? [] : asks } } }
+      : { stream: native.toLowerCase() + '@depth20@100ms', data: {
+        s: native, e: 'depthUpdate', T: time, u: id, b: bids, a: empty ? [] : asks } });
+    first.push(frame(1, at).replace(deribit ? 'none.20' : 'depth20', 'depth'));
+    tick();
+    assert.equal(a.last().gate, null);
+    first.push(frame(2, at + 400));
+    tick();
+    assert.equal(a.last().gate?.native, native);
+    assert.deepEqual(a.last().gate, b.last().hedge);
+    first.push(frame(3, at + 600, true));
+    first.push(frame(2, at + 601));
+    tick();
+    assert.equal(a.last().gate?.asks.length, 0);
+    assert.equal(a.last().withdrawn.gate, at + 600);
+    const late = first.onmessage!;
+    first.onclose!();
+    late({ data: frame(9, Date.now()) });
+    tick(1200);
+    assert.equal(a.last().gate, null);
+    assert.equal(sockets.length, 2);
+    sockets[1].push(frame(4, at + 600));
+    tick();
+    assert.equal(a.last().gate, null);
+    sockets[1].push(frame(5, Date.now()));
+    tick();
+    assert.equal(b.last().hedge?.bids[0][0], '100');
+  });
+}

@@ -1,10 +1,12 @@
 import type { BookSpec, Quote } from './market.ts';
 
 export function sameSpec(a: BookSpec, b: BookSpec) {
-  return a.value === b.value && a.native === b.native && a.decimalSize === b.decimalSize;
+  return a.value === b.value && a.native === b.native && a.decimalSize === b.decimalSize
+    && a.step === b.step && a.tick === b.tick;
 }
 
-export const needsBookSpec = (venue: string) => venue === 'GATE' || venue === 'OKX' || venue === 'HYPERLIQUID';
+export const needsBookSpec = (venue: string) => venue === 'GATE' || venue === 'OKX' || venue === 'HYPERLIQUID'
+  || venue === 'DERIBIT' || venue === 'ASTER' || venue === 'KRAKEN' || venue === 'LIGHTER';
 
 // 每个 MarketFeed 独立持有。在规格响应到达时立即更新，不依赖风险档、容量或另一腿成功。
 export function createSpecHistory() {

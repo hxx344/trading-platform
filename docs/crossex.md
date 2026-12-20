@@ -1,5 +1,21 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
+## 四所只读行情（2026-12-20，R3，回滚 v0.334.2）
+
+- **用户可见行为**　Deribit、Lighter、Aster 和 Kraken 的在售永续可在任一腿搜索、选择，查看原生盘口、标记和资金费信息。双盘口复用页面、轮询和 SSE，按来源时间淘汰旧值。缺项留空，异币不假设平价。含新增所的组合仅供查看。
+- **影响面与待改文件**　`src/crossex/` 下 types、pair、catalog、market、book-spec、books、原生适配器与 module、service、guards、maker-market、client 等直接相关交易入口，`web/src/crossex/` 双腿选择、深度、资费及操作限制，相关单测、浏览器测试、模块索引及审查记录。保持原五所执行范围。
+- **失败与回滚**　身份、线性合约规格、源时刻或增量连续性无法确认时拒用相应行情，重新取证。撤盘后不回填旧行情。停新增任务，核清在途和残腿后按原流程退至 `v0.334.2`，四所将不再可选，无账本或配置迁移。
+- **范围外**　不为四所启用实盘、调杠杆或自动调仓，不修改未决查核、归属、锁、风控阈值和凭据。使用公开只读数据及隔离替身，禁止实盘与服务器部署。
+
+公开接口按完整 CrossEx 合约匹配原生在售合约，核对币种、数量步长与价格档位。页面展示前五档，盘口 6 秒、标记价 12 秒、规格 30 秒失效，断流后可回退到未撤销的有效 REST。执行订阅、预览、恢复发单、杠杆、调仓和客户端写入仍限定原五所，既有查单、撤单和待核对入口保留。
+
+| 行情 | 实际换算和恢复 | 资金费 |
+| --- | --- | --- |
+| Deribit USDC | 线性 `BASE_USDC-PERPETUAL`，原生 amount 已为标的数量，核对 contract_size。按 change_id 接收不分组 20 档快照 | current_funding 为当前 8 小时口径，连续结算，无下一离散时点 |
+| Lighter USDC | 主网活跃 perp 代码与 market_id 双重匹配。逐单剩余量按价合并，满 100 单舍末价，REST 无源时刻，显示经 Date/Age 收紧的请求时间。推送首帧后按 begin_nonce 和 nonce 接续，取 last_updated_at 微秒 | 最新 market_stats 的 current_funding_rate 由百分数转为小数，整点等上一期落定。没有有效推送时不以历史费率填补 |
+| Aster USDT | v3 在售线性永续，含中文标的。按 LOT_SIZE 和 PRICE_FILTER 核对，推送核对完整 20 档频道、交易对、T 与 u | 使用 premiumIndex 费率及下一结算点 |
+| Kraken USD | 仅 Multi-M 线性永续 PF，BTC 对应 XBT。Unified WS 首次核对 instrument，按原始十进制文本逐帧校验 10 档 CRC32，再将负数量精度的批数还原到币数。REST 取 serverTime，数量已展开 | 当前小时的 relativeFundingRate 和下一整点，不以绝对金额或下期预测替代 |
+
 ## 五所行情与执行深度核对（2026-12-20，R3，回滚 v0.334.1）
 
 核对了 3,906 个可选代码。发生规格冲突、变化或恢复时，执行端的撤销时刻覆盖行情源允许领先的 1 秒，随后等新盘口与标记价。调仓估值复核两腿标记价，非目标腿允许无盘口。详见[公开样本、失败用例与三轮独立审查](reviews/2026-12-20-crossex-market-coverage.md)。

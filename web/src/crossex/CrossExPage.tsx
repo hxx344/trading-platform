@@ -250,6 +250,7 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
       </div>
     </header>
     <CrossExPairBar pair={vm.activePair} disabled={busy || vm.busyJob} onSelect={vm.selectPair} />
+    {vm.marketOnly && <Callout tone="info">当前组合仅供查看行情，未开放下单、调整杠杆和调仓。切换行情不会更改已保存的自动调仓设置。</Callout>}
     <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
     {vm.unavailable && (!vm.switching || !!error || vm.stale) && <Callout tone="error">{error?.message ?? '连接中断或数据过期'}。以下为上次读数，暂不能启动新任务。</Callout>}
@@ -272,12 +273,14 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
         </Suspense>
       </LazyBoundary>
     )}
-    <div className="cx-grid">
+    <div className={vm.marketOnly ? 'cx-market-only' : 'cx-grid'}>
       <Quotes key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
         short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} />
-      <Ticket vm={vm} state={state} />
-      <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} pair={vm.activePair} />
-      <Dividend pricing={pricing} />
+      {!vm.marketOnly && <>
+        <Ticket vm={vm} state={state} />
+        <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} pair={vm.activePair} />
+        <Dividend pricing={pricing} />
+      </>}
     </div>
     {state.configured && <HistorySection state={state} open={historyOpen} onToggle={setHistoryOpen} onExpired={onExpired} />}
   </div>;

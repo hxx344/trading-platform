@@ -7,9 +7,13 @@ import type { HistorySummary, LegExecution, PairedExecution } from './history.ts
 export const ALL_VENUES = [
   'GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID', 'DERIBIT', 'LIGHTER', 'ASTER', 'KRAKEN',
 ] as const;
-export const MARKET_SUPPORTED_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID'] as const;
+export const MARKET_SUPPORTED_VENUES = ALL_VENUES;
+// 新增行情源不能自动获得实盘权限。
+const TRADING_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID'] as const;
 export const LEGACY_VENUES = ['GATE', 'BINANCE', 'OKX'] as const;
 export type Venue = typeof ALL_VENUES[number];
+export type TradingVenue = typeof TRADING_VENUES[number];
+export const isTradingVenue = (raw: unknown): raw is TradingVenue => TRADING_VENUES.some(v => v === raw);
 export type MarketSupportedVenue = typeof MARKET_SUPPORTED_VENUES[number];
 export type LegacyVenue = typeof LEGACY_VENUES[number];
 const MARKET_SUPPORTED_SET: ReadonlySet<string> = new Set(MARKET_SUPPORTED_VENUES);

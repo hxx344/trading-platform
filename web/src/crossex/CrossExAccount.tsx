@@ -1,6 +1,6 @@
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
-import type { BalanceStrategy, LegacyVenue, State } from '../../../src/crossex/types.ts';
+import { isTradingVenue, type BalanceStrategy, type LegacyVenue, type State } from '../../../src/crossex/types.ts';
 import {
   accountDetailFor, accountLevFor, accountPosFor, isLegacyKoruPair, isLegacyVenue,
   legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo,
@@ -8,7 +8,7 @@ import {
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
   availableToClose, availableToCloseForPair, balanceBarrier, canSettleLeverage, closeSwitchPatch,
-  formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer,
+  formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer, quoteView,
   spreadTone, summarizeLegFunding, VENUE,
   type RebalanceDraftEnvelope, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
 } from './crossex-form.ts';
@@ -226,9 +226,9 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
       ...Object.entries(ownedMap).filter(([, q]) => !new Decimal(q).isZero()).map(([s]) => s),
       ...Object.entries(account?.positionsBySymbol ?? {}).filter(([, q]) => !new Decimal(q).isZero()).map(([s]) => s),
     ]);
-    if (!isLegacyPair) {
-      all.add(pair.legA.symbol);
-      all.add(pair.legB.symbol);
+    // 只读合约不加入账户追踪。没有账户证据时不能把未读取的持仓显示成零。
+    if (!isLegacyPair) for (const leg of [pair.legA, pair.legB]) {
+      if (isTradingVenue(leg.venue)) all.add(leg.symbol);
     }
     return [...all].filter(s => !legacy.has(s)).sort();
   }, [ownedMap, account?.positionsBySymbol, pair, isLegacyPair]);
@@ -272,7 +272,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
     ? summarizeLegFunding(legFundings, account.positions, hasMismatch)
     : null;
   const pairedShort = !hasMismatch && residual.kind === 'matched' ? residual.shortVenue : null;
-  const canFillClose = !state.job && !vm.busyJob && (
+  const canFillClose = !vm.marketOnly && !state.job && !vm.busyJob && (
     pairedShort !== null ? Boolean(availableToClose(state, pairedShort)) : Boolean(availableToCloseForPair(state, pair))
   );
   function fillClose() {
@@ -319,9 +319,9 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
         <div className="cx-compact-kpis">
           <span>净值 <b>{num(account.equity, 2)} {unit}</b></span>
           <span>可用 <b>{num(account.available, 2)}</b></span>
-          <span>杠杆 <b>{levA}× / {levB}×</b></span>
+          {!vm.marketOnly && <span>杠杆 <b>{levA}× / {levB}×</b></span>}
           <span>MMR <b>{thermo?.mmr.pct != null ? `${thermo.mmr.pct.toFixed(1)}%` : mmrText}</b></span>
-          <span>自动调仓 <b>{state.rebalance?.config.enabled ? '开' : '关'}</b>{hasUnsavedRebalanceDraft ? <em className="cx-warn"> · 有未保存草稿</em> : null}</span>
+          <span>{vm.marketOnly && '已保存组合'}自动调仓 <b>{state.rebalance?.config.enabled ? '开' : '关'}</b>{hasUnsavedRebalanceDraft ? <em className="cx-warn"> · 有未保存草稿</em> : null}</span>
         </div>
         <button
           type="button"
@@ -422,7 +422,9 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
             const mismatch = !new Decimal(posQty).eq(ownedQty);
             const detail = accountDetailFor(account, sym);
             const lev = accountLevFor(account, sym) ?? '—';
-            const mark = detail?.markPrice ?? (state.market.gate.symbol === sym ? state.market.gate.mark : state.market.short.symbol === sym ? state.market.short.mark : null);
+            const quote = state.market.gate.symbol === sym ? state.market.gate : state.market.short.symbol === sym ? state.market.short : null;
+            const view = quote && quoteView(quote, vm.now);
+            const mark = detail?.markPrice ?? (view && !view.expired ? quote?.mark : null);
             const notional = detail?.notional ?? (!new Decimal(posQty).isZero() && mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);
             const uTone = spreadTone(detail?.unrealizedPnl);
             const qCoin = parsed?.quote ?? 'USD';
@@ -431,11 +433,13 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
               <td>{lev}×</td>
               <td className={mismatch ? 'cx-warn' : undefined}>{posQty} / {ownedQty}{mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}</td>
               <td>{detail?.entryPrice ? formatDecimal(detail.entryPrice, 6) : '—'}</td>
-              <td>{mark ? formatDecimal(mark, 6) : '—'}</td>
+              <td>{mark ? formatDecimal(mark, 12) : '—'}</td>
               <td>{notional !== null ? `${num(notional, 2)} ${qCoin}` : '—'}</td>
               <td className={uTone && 'cx-' + uTone}>{detail?.unrealizedPnl !== undefined ? `${formatDecimal(detail.unrealizedPnl, 4, { signed: true })} ${qCoin}` : '—'}</td>
               <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, 6) : '—'}</td>
-              <td>—</td>
+              <td>{view?.rate ?? '—'}{view && <small className="cx-cell-note">
+                {view.period && view.period + ' · '}{view.continuous ? '连续结算' : view.next ? stamp(view.next) : '—'}
+              </small>}</td>
               <td>—</td>
             </tr>;
           })}</tbody>

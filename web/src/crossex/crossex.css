@@ -52,6 +52,11 @@
 .cx-depth .cx-pair{background:var(--surface-1)}
 .cx-depth .cx-pair th{padding-left:var(--space-xs)}
 .cx-depth .cx-pair b{color:var(--accent)}
+.cx-market-only{min-width:0}
+.cx-market-only .cx-depth td,.cx-market-only .cx-depth th{padding-block:var(--space-xs)}
+@media(min-width:960px){
+  .cx-market-only .cx-depth td small{display:inline-block;min-width:10rem;margin-left:var(--space-md)}
+}
 .cx-fee-title{padding:var(--space-md) var(--space-md) 0;border-top:1px solid var(--surface-4)}
 .cx-desk fieldset{border:0;margin:0;padding:0;grid-template-columns:minmax(0,1fr)}
 .cx-ticket .cx-two{gap:var(--space-sm)}

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import type { LegacyVenue, State, Venue } from '../../../src/crossex/types.ts';
+import { isTradingVenue, type LegacyVenue, type State, type Venue } from '../../../src/crossex/types.ts';
 import {
   accountLevFor, accountPosFor, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo,
 } from '../../../src/crossex/pair.ts';
@@ -47,8 +47,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
   const levOptions = useMemo(() => {
     const syms = new Set<string>([
       ...VENUES.map(legacyKoruSymbol),
-      vm.activePair.legA.symbol,
-      vm.activePair.legB.symbol,
+      ...[vm.activePair.legA, vm.activePair.legB].filter(leg => isTradingVenue(leg.venue)).map(leg => leg.symbol),
       ...Object.entries(ownedMap).filter(([, q]) => !new Decimal(q).isZero()).map(([s]) => s),
       ...Object.entries(account?.positionsBySymbol ?? {}).filter(([, q]) => !new Decimal(q).isZero()).map(([s]) => s),
     ]);
@@ -92,7 +91,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
             return <Metric key={sym} name={label} value={`${pos} / ${own}`} />;
           })}
         </div>
-        <form className="cx-config" onSubmit={async event => {
+        {!vm.marketOnly && <><form className="cx-config" onSubmit={async event => {
           event.preventDefault();
           if (blocked || !change.request) return;
           const submittedValue = value;
@@ -106,7 +105,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
             {levOptions.map(sym => {
               const p = parseSymbolInfo(sym);
               const optVal = p && isLegacyVenue(p.venue) && sym === legacyKoruSymbol(p.venue) ? p.venue : sym;
-              return <option key={sym} value={optVal}>{p ? `${VENUE[p.venue]} ${p.base}/${p.quote}` : sym}</option>;
+              return <option key={sym} value={optVal} disabled={!isTradingVenue(p?.venue)}>{p ? `${VENUE[p.venue]} ${p.base}/${p.quote}` : sym}</option>;
             })}
           </select></label>
           <label>目标倍数<input disabled={vm.busy} required inputMode="numeric" value={value} onChange={e => setValue(e.target.value)} maxLength={3} /></label>
@@ -115,7 +114,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
         <div className="cx-line" role="status">
           {change.detail && <span>{change.detail}</span>}
           <span className={blocked && value ? 'cx-warn' : 'muted'}>{blocked || '只调整所选合约，不改变持仓股数。'}</span>
-        </div>
+        </div></>}
       </>}
       <details>
         <summary>更换密钥 · 只允许同一 UID 重新验证，原任务和归属不变</summary>

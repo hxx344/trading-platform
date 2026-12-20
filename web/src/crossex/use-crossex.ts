@@ -4,7 +4,7 @@ import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../
 import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountPosFor, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  legacyKoruSymbol, ownedSymbolMap, pairKey, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
+  isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -47,6 +47,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const [lastBusyOrReview, setLastBusyOrReview] = useState(false);
   const wantHistory = showHistory || lastBusyOrReview;
   const activePair = activePairOfDraft(draft);
+  const marketOnly = !isTradingPair(activePair);
   const isLegacyPair = isLegacyKoruPair(activePair);
   const isLegacyExec = isLegacyExecution({ pair: activePair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
   const path = STATE_PATH(draft.short, wantHistory, activePair);
@@ -144,14 +145,14 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   }
 
   // A changing mark must not resize a plan that is already waiting for confirmation.
-  const livePreview = preview && preview.account.uid === accountId &&
+  const livePreview = !marketOnly && preview && preview.account.uid === accountId &&
     samePair(preview.plan.pair ?? activePairOfDraft({ short: preview.plan.short }), activePair) &&
     preview.plan.action === draft.action &&
     (preview.plan.mode ?? 'fok') === draft.mode &&
     resolveMakerLeg(preview.plan) === (isMakerMode(draft.mode) ? draft.makerLeg : 'A') ? preview : null;
   const liveBalancePreview = balancePreview?.account.uid === accountId && balancePreview?.revision === state?.revision
     ? balancePreview : null;
-  const liveRebalancePreview = rebalancePreview && rebalancePreview.revision === state?.revision &&
+  const liveRebalancePreview = !marketOnly && rebalancePreview && rebalancePreview.revision === state?.revision &&
     samePair(rebalancePreview.metrics.pair, activePair) ? rebalancePreview : null;
   const ownedMap = useMemo(() => state ? ownedSymbolMap(state.owned, state.ownedBySymbol) : {}, [state]);
   const draftBase = !account || draft.action !== 'open' ? '0'
@@ -160,7 +161,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         : (matchedBase(state!.owned, draft.short) ?? '0');
   const existingQty = !new Decimal(draftBase).isZero() ? new Decimal(draftBase).abs().toFixed() : null;
   const baseEstimate = useMemo(() => {
-    if (!state) return null;
+    if (!state || marketOnly) return null;
     try {
       const plan = livePreview?.plan ?? toPlan(draft, state.market, account);
       if (!isLegacyExec) {
@@ -169,7 +170,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       const base = computePricing(state.market, plan, account, '0', draftBase);
       return { plan, base, error: ownershipError(state, plan) };
     } catch (error) { return { plan: null, base: null, error: errorText(error) }; }
-  }, [draft, state, account, livePreview, draftBase, isLegacyExec]);
+  }, [draft, state, account, livePreview, draftBase, isLegacyExec, marketOnly]);
   const estimate = useMemo(() => {
     if (!baseEstimate || !state) return null;
     if (!baseEstimate.plan) return { plan: null, pricing: null, error: baseEstimate.error };
@@ -189,6 +190,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   }, [baseEstimate, state, account, now, isLegacyExec, ownedMap]);
 
   const deny = retired ? '等待服务刷新'
+    : marketOnly ? READ_ONLY_MARKET
     : switchingShort ? '正在切换空腿盘口'
       : loadingHistory ? '正在读取账户记录'
         : unavailable ? '等待服务刷新'
@@ -397,7 +399,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   const getRebalancePreview = (pair: PairConfig) => perform(async () => {
-    if (!state || !account || unavailable) return;
+    if (!state || !account || unavailable || !isTradingPair(pair)) return;
     const token = revision.current;
     const res = await api<RebalancePreview>('/api/crossex/rebalance-preview', {
       body: { pair },
@@ -432,7 +434,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const saveRebalanceConfig = async (config: RebalanceConfig, pair: PairConfig): Promise<boolean> => {
     let saved = false;
     await perform(async () => {
-      if (!state || !account || unavailable) return;
+      if (!state || !account || unavailable || !isTradingPair(pair)) return;
       await write('rebalance-config', { config, activePair: pair });
       saved = true;
     });
@@ -658,7 +660,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   return {
-    draft, activePair, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    draft, activePair, marketOnly, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, resolveConflict, handoffConflict, seal,

@@ -6,6 +6,7 @@ import {
   LEGACY_VENUES,
   MARKET_SUPPORTED_VENUES,
   isMakerMode,
+  isTradingVenue,
   isMarketSupportedVenue,
   type Account,
   type Intent,
@@ -24,6 +25,7 @@ import type { Tier } from './market.ts';
 
 const D = Decimal.clone({ precision: 64 });
 const SYMBOL_RE = /^([A-Z]+)_FUTURE_([A-Z0-9]+)_([A-Z0-9]+)$/;
+const ASTER_SYMBOL_RE = /^(ASTER)_FUTURE_([A-Z0-9\p{Script=Han}]{1,64})_(USDT)$/u;
 const VENUE_SET: ReadonlySet<string> = new Set(ALL_VENUES);
 const LEGACY_SET: ReadonlySet<string> = new Set(LEGACY_VENUES);
 
@@ -41,11 +43,24 @@ export interface ParsedSymbol {
 
 export function parseSymbolInfo(symbol: unknown): ParsedSymbol | null {
   if (typeof symbol !== 'string') return null;
-  const match = SYMBOL_RE.exec(symbol);
+  const match = SYMBOL_RE.exec(symbol) ?? ASTER_SYMBOL_RE.exec(symbol);
   if (!match) return null;
   const venue = match[1];
   if (!isVenue(venue)) return null;
   return { symbol, venue, base: match[2], quote: match[3] };
+}
+
+export function isTradingPair(pair: PairConfig): boolean {
+  return [pair.legA, pair.legB].every(leg => isTradingVenue(leg.venue) && parseSymbolInfo(leg.symbol)?.venue === leg.venue);
+}
+
+export const READ_ONLY_MARKET = '仅供查看行情，未开放交易';
+
+export function supportsQuote({ venue, quote }: ParsedSymbol) {
+  if (venue === 'DERIBIT' || venue === 'LIGHTER') return quote === 'USDC';
+  if (venue === 'KRAKEN') return quote === 'USD';
+  if (venue === 'ASTER') return quote === 'USDT';
+  return true;
 }
 
 export const isHyperliquidTag = (tag: unknown): tag is '' | 'xyz' | 'para' | 'io' =>
@@ -189,9 +204,9 @@ export function parseLegSpec(raw: unknown, label: string): LegSpec {
   const symbol = row.symbol;
   const side = row.side;
   if (!isVenue(venue)) throw new Error(`${label} 交易所不受 CrossEx 支持`);
-  if (!isMarketSupportedVenue(venue)) throw new Error(`${label} 交易所 ${venue} 暂未接入公开盘口行情，暂不支持选择或交易`);
   const parsed = parseSymbolInfo(symbol);
   if (!parsed || parsed.venue !== venue) throw new Error(`${label} 合约代码与交易所不匹配`);
+  if (!supportsQuote(parsed)) throw new Error(label + ' 暂不支持该行情计价币');
   if (side !== 'LONG' && side !== 'SHORT') throw new Error(`${label} 方向须为做多或做空`);
   return { venue, symbol: parsed.symbol, side };
 }

@@ -14,6 +14,8 @@ import {
   ownedQtyFor,
   ownedSymbolMap,
   parsePairConfig,
+  isTradingPair,
+  READ_ONLY_MARKET,
   quoteCoinOf,
   resolvePair,
   signedFactor,
@@ -101,9 +103,13 @@ export function requireLeverageReady(state: Ledger, account: Account, now: numbe
   }
 }
 
+export function requireTradingPair(pair: PairConfig) {
+  if (!isTradingPair(pair)) throw conflict(READ_ONLY_MARKET);
+}
 export function requirePlan(state: Ledger, account: Account, plan: Plan, now: number, done = '0', base?: string) {
   requireOwned(state, account, now);
   const pair = resolvePair(plan);
+  requireTradingPair(pair);
   const legacy = isLegacyKoruPair(pair);
   const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
   if (legacy) {
@@ -268,6 +274,7 @@ export function parsePlan(raw: unknown): Plan {
   }
   const short = parseShort(p.short);
   const resolvedPair = pair ?? legacyKoruPair(short);
+  requireTradingPair(resolvedPair);
   const gateLeverage = numeric('gateLeverage', 1, 1000);
   const shortLeverage = numeric('shortLeverage', 1, 1000);
   const legALeverage = p.legALeverage !== undefined ? numeric('legALeverage', 1, 1000) : undefined;

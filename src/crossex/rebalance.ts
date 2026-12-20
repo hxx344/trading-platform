@@ -8,7 +8,7 @@ import { OrderEvidence, OrderRejected } from './client.ts';
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { pickTierForNotional, readAccountAfterGenericSettled } from './generic-exec.ts';
-import { D, isFlat, matchedPairPositions, requireCurrent, requireOwned } from './guards.ts';
+import { D, isFlat, matchedPairPositions, requireCurrent, requireOwned, requireTradingPair } from './guards.ts';
 import { conflict, flat, type Book, type Ledger } from './ledger.ts';
 import type { Market, Quote, Tier } from './market.ts';
 import {
@@ -822,6 +822,7 @@ export async function executeRebalance(
   if (book.state.rebalance?.pending || book.state.inBatch || book.state.job?.pending || book.state.job?.ioc) {
     throw conflict('存在在途任务或未决委托，暂不执行调仓');
   }
+  requireTradingPair(pair);
   const auto = Boolean(opts.auto);
   const preview = opts.preview;
   if (preview) {

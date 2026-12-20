@@ -48,7 +48,7 @@ export function CrossExRebalanceCard({
 }) {
   const dialog = useDialogGuard();
   const reb = state.rebalance;
-  const metrics = reb?.metrics ?? null;
+  const metrics = vm.marketOnly ? null : reb?.metrics ?? null;
   const cfg: RebalanceConfig = reb?.config ?? DEFAULT_REBALANCE_CONFIG;
   const cfgSig = rebalanceConfigSignature(cfg);
 
@@ -226,7 +226,8 @@ export function CrossExRebalanceCard({
   }
 
   return <div className="cx-rebalance">
-    <div className="cx-rebalance-head">
+    {vm.marketOnly ? <small className="muted">当前组合只读。已保存组合的自动调仓{cfg.enabled ? '已开启' : '已关闭'}。</small>
+      : <div className="cx-rebalance-head">
       <div>
         <b>自动 / 一键调仓 · {formatPairLabel(pair)}</b>
         <small className="cx-cell-note">
@@ -254,7 +255,7 @@ export function CrossExRebalanceCard({
           一键立即对齐
         </button>
       </div>
-    </div>
+    </div>}
 
     {toggleError && <p className="err" role="alert">{toggleError}</p>}
 
@@ -336,7 +337,7 @@ export function CrossExRebalanceCard({
       </div>
     </div>}
 
-    <details className="cx-advanced" open={persistedDraft?.dirty ? true : undefined}>
+    {!vm.marketOnly && <details className="cx-advanced" open={persistedDraft?.dirty ? true : undefined}>
       <summary>
         调仓规则设置（收盘窗口 / 偏离阈值 / 超档保护）
         {dirty ? <span className="cx-warn"> · 有未保存修改</span> : null}
@@ -380,6 +381,6 @@ export function CrossExRebalanceCard({
           保存规则
         </button>
       </div>
-    </details>
+    </details>}
   </div>;
 }

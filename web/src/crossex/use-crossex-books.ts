@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { sameSpec } from '../../../src/crossex/book-spec.ts';
 import type { Book, BookFrame, BookSpec, Market, Quote } from '../../../src/crossex/market.ts';
 import { legacyKoruSymbol } from '../../../src/crossex/pair.ts';
-import type { ShortVenue } from '../../../src/crossex/types.ts';
+import { isTradingVenue, type ShortVenue } from '../../../src/crossex/types.ts';
 
 function validBook(book: Book | null) {
   const positive = (text: string) => typeof text === 'string' && /^\d{1,36}(?:\.\d{1,48})?$/.test(text) && Number(text) > 0;
@@ -15,19 +15,25 @@ function validBook(book: Book | null) {
 export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0, spec?: BookSpec, previousRest?: BookSpec) {
   const recent = previousRest && now - previousRest.at < 30_000 ? previousRest : undefined;
   const expected = rest?.bookSpec ?? recent;
+  const marketOnly = rest?.venue && !isTradingVenue(rest.venue);
+  const validSpec = (s?: BookSpec) => s?.native && s.at <= now + 1000 && now - s.at < 30_000;
   if ((ws?.native && expected?.native && ws.native !== expected.native)
+    || (marketOnly && ws && (!validSpec(spec) || ws.native !== spec?.native))
+    || (marketOnly && recent && expected && !sameSpec(recent, expected))
     || (spec && expected && !sameSpec(spec, expected) && now - spec.at < 30_000)) {
     return { book: null, source: '规格待确认', at: undefined };
   }
   const invalidAt = Math.max(withdrawn, rest?.withdrawnAt ?? 0, rest?.bookSpec?.validAfter ?? 0, ws && !ws.bids.length ? ws.at : 0);
   const fresh = (book: Book) => book.at > 0 && book.at <= now + 1000 && now - book.at < 6000
     && book.bids.length > 0 && book.asks.length > 0;
-  // Hyperliquid 可能长时间不推同一盘口。REST 也是同一 coin 的 20 档全量，可按源时间取新。
-  if (rest?.venue === 'HYPERLIQUID' && ws && fresh(ws) && rest.at > Math.max(invalidAt, ws.at) && fresh(rest) && ws.native) {
+  // 原生 REST 有源时刻时可取更新的同合约快照。请求时间不能抢占仍有效的 WS。
+  const allowRest = !marketOnly || validSpec(rest?.bookSpec);
+  if (rest && (rest.venue === 'HYPERLIQUID' || (marketOnly && allowRest && !rest.bookTimeSource))
+    && ws && fresh(ws) && rest.at > Math.max(invalidAt, ws.at) && fresh(rest) && ws.native) {
     return { book: rest, source: 'REST 更新', at: rest.at };
   }
   if (ws && ws.at > invalidAt && fresh(ws)) return { book: ws, source: 'WS', at: ws.at };
-  if (rest && rest.at > invalidAt && fresh(rest)) return { book: rest, source: ws?.bids.length ? 'WS 过期 · REST' : 'REST 回退', at: rest.at };
+  if (rest && allowRest && rest.at > invalidAt && fresh(rest)) return { book: rest, source: ws?.bids.length ? 'WS 过期 · REST' : 'REST 回退', at: rest.at };
   if (invalidAt && now - invalidAt < 6000) return { book: null, source: '深度无效', at: invalidAt };
   const at = ws?.at || rest?.at;
   return { book: null, source: at ? '已过期' : '无数据', at };

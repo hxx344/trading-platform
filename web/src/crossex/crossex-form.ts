@@ -1,12 +1,12 @@
 import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
-import { isFokMode, isJobFok, isMakerMode, LEGACY_VENUES, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
+import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
 import { computeLegBTargetQty, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf,
+  isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
   REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
@@ -39,6 +39,7 @@ export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig)
 // Exact matches only. A proxy's response may contain reflected input. Keep only our own hint
 // until submitDomainTrade resolves this specific original as rejected.
 const refusalHints = new Map([
+  [READ_ONLY_MARKET, '当前组合仅供查看行情，未开放交易。'],
   ['对冲条件已变化', '对冲条件已变化，请重新核对盘口与剩余持仓。'],
   ['账户连接版本已变化，请刷新后重新确认', '连接已更新，请刷新并重新确认账户。'],
   ['仅可更换同一 UID 的凭据', '请使用当前 UID 的密钥。'],
@@ -286,7 +287,7 @@ const TARGET_LEV_EXCEEDS_TIER_RE = /^目标杠杆 ([1-9]\d{0,2})× 超过当前�
 const LOWER_LEV_MARGIN_SHORT_RE = /^可用保证金不足以降低杠杆：需补约 (\d{1,18}(?:\.\d{1,4})?)，当前 (-?\d{1,18}(?:\.\d{1,4})?)$/;
 const OWNED_SYM_MISMATCH_RE = /^实际持仓（([A-Z0-9_]{1,40})）与本模块成交不符，禁止操作外部仓位$/;
 const OPEN_FX_MISSING_RE = /^缺少 ([A-Z0-9]{1,16}) 折 USD 实时估值，暂不支持异标的开仓$/;
-const PAIR_LEG_INVALID_RE = /^(主腿|对冲腿) (参数无效|交易所不受 CrossEx 支持|合约代码与交易所不匹配|方向须为做多或做空)$/;
+const PAIR_LEG_INVALID_RE = /^(主腿|对冲腿) (参数无效|交易所不受 CrossEx 支持|合约代码与交易所不匹配|方向须为做多或做空|暂不支持该行情计价币)$/;
 const PAIR_RATIO_RANGE_RE = /^配比倍数须在 0 到 (\d{1,6}) 之间$/;
 const VENUE_ENUM_SRC = 'GATE|BINANCE|OKX|BYBIT|HYPERLIQUID|DERIBIT|LIGHTER|ASTER|KRAKEN';
 const PAIR_LABEL_SRC = `(?:${VENUE_ENUM_SRC}) [A-Z0-9_]{1,32}`;
@@ -701,6 +702,9 @@ export function leverageBarrier(state: State, now: number) {
 }
 
 export function leverageDraft(state: State, venue: Venue, target: string, now: number, symbol?: string) {
+  if (!isTradingVenue(venue) || (symbol !== undefined && parseSymbolInfo(symbol)?.venue !== venue)) {
+    return { error: '该合约不支持调整杠杆', detail: '', request: null };
+  }
   const { account, market, revision } = state;
   const blocked = state.pendingLeverage ? '请先核实上次杠杆调整' : leverageBarrier(state, now);
   if (!account || blocked) return { error: blocked, detail: '', request: null };
@@ -1104,6 +1108,21 @@ export interface LegFundingInfo {
   note: string | null;
 }
 
+// 只显示本合约可核对的标记和费率。Deribit 以 8 小时为报价口径，连续计费。
+export function quoteView(quote: Pick<Quote, 'venue' | 'mark' | 'markAt' | 'funding' | 'nextFunding' | 'bookSpec'>, now: number) {
+  const spec = quote.bookSpec;
+  const expired = !Number.isSafeInteger(quote.markAt) || quote.markAt <= 0 || quote.markAt > now + 1000
+    || now - quote.markAt >= 12000 || Boolean(spec && (now - spec.at >= 30_000 || quote.markAt <= (spec.validAfter ?? 0)));
+  const continuous = quote.venue === 'DERIBIT';
+  const hourly = quote.venue === 'KRAKEN' || quote.venue === 'LIGHTER';
+  const next = !expired && !continuous && quote.nextFunding && Number.isSafeInteger(quote.nextFunding) && quote.nextFunding > now
+    ? quote.nextFunding : null;
+  const rate = !expired && quote.funding && /^-?\d+(?:\.\d+)?$/.test(quote.funding) && (continuous || next !== null)
+    ? formatDecimal(new Decimal(quote.funding).times(100).toFixed(), 8) + '%' : '—';
+  const period = continuous ? '8 小时' : hourly ? '1 小时' : '';
+  return { expired, continuous, next, rate, period };
+}
+
 export function formatFundingCountdown(nextFunding: number, now: number): string {
   const totalSec = Math.floor(Math.max(0, nextFunding - now) / 1000);
   const days = Math.floor(totalSec / 86400);
@@ -1402,6 +1421,7 @@ function marketMatchesDraft(
 ): { pair: PairConfig; isLegacy: boolean; error: string | null } {
   const pair = activePairOfDraft(draft);
   const isLegacy = isLegacyExecution({ pair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
+  if (!isTradingPair(pair)) return { pair, isLegacy, error: READ_ONLY_MARKET };
   if (isLegacy) {
     if (market.short.venue !== draft.short || market.gate.venue !== 'GATE' ||
         (market.gate.symbol && market.gate.symbol !== legacyKoruSymbol('GATE')) ||

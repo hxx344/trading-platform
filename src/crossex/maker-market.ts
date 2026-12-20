@@ -5,12 +5,13 @@ import { needsBookSpec } from './book-spec.ts';
 import { bookDepth, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
 import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair } from './pair.ts';
 import { freshHedgeQuote } from './pricing.ts';
-import type { LegacyVenue, Plan, Venue } from './types.ts';
+import { isTradingVenue, type LegacyVenue, type Plan, type Venue } from './types.ts';
 
 const endpoint = 'wss://api.gateio.ws/ws/crossex/public';
 const DEFAULT_SYMBOLS = ['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT'];
 function channelsFor(symbols: readonly string[]): Map<string, string[]> {
-  const unique = [...new Set(symbols)];
+  const unique = [...new Set(symbols)].filter(symbol => isTradingVenue(parseSymbolInfo(symbol)?.venue));
+  if (!unique.length) return new Map();
   const map = new Map<string, string[]>([['mark_price', unique]]);
   for (const symbol of unique) {
     const channel = symbol.startsWith('OKX_') ? 'order_book_5' : symbol.startsWith('BYBIT_') ? 'order_book_1' : 'order_book_20';
@@ -53,7 +54,7 @@ export function executionPrices(
     }
   }
   function connect() {
-    if (closed || ws || Date.now() < retry) return;
+    if (!byChannel.size || closed || ws || Date.now() < retry) return;
     let current: WebSocket;
     try { current = ws = socket(endpoint); } catch { disconnect(); return; }
     until = Date.now() + 8000;

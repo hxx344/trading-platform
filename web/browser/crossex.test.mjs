@@ -2146,6 +2146,129 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   await layout(page, '390-multi-pair-custom');
 });
 
+test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复，只读组合无交易入口，1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, flags, orders, changes, books } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'market-only-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const items = [
+    ['DERIBIT', 'BTC', 'USDC', 'BTC_USDC-PERPETUAL'],
+    ['LIGHTER', 'BTC', 'USDC', 'BTC:1'],
+    ['ASTER', '牛来', 'USDT', '牛来USDT'],
+    ['KRAKEN', 'BTC', 'USD', 'PF_XBTUSD'],
+  ].map(([venue, base, quote, native]) => ({
+    venue, symbol: venue + '_FUTURE_' + base + '_' + quote, base, quote, native,
+    maxLimit: '100', maxMarket: '100', supportCross: true,
+  }));
+  await page.route('**/api/crossex/catalog*', async route => {
+    const params = new URL(route.request().url()).searchParams;
+    const result = items.filter(it => it.venue === params.get('venue') && it.base.includes(params.get('q') ?? ''));
+    await route.fulfill({ json: { updatedAt: Date.now(), stale: false, error: null, items: result } });
+  });
+  const spec = (item, at) => ({ native: item.native, value: '1', at });
+  const data = (item, at) => ({
+    ...quote(item.venue, at),
+    symbol: item.symbol,
+    bookSpec: spec(item, at), mark: item.venue === 'ASTER' ? '0.00000003' : '123', markAt: flags.stale ? at - 15000 : at,
+    bookTimeSource: item.venue === 'LIGHTER' ? 'request' : undefined,
+    nextFunding: item.venue === 'DERIBIT' ? null : at + 600_000,
+    rule: null, error: (flags.stale ? '标记价不可用、' : '') + '仅供查看行情，未开放交易',
+  });
+  flags.readPair = pair => {
+    const at = Date.now() - 2000;
+    const get = leg => data(items.find(it => it.symbol === leg.symbol), at);
+    return { gate: get(pair.legA), short: get(pair.legB) };
+  };
+  const panel = page.locator('.cx-quotes');
+  const row = (label, col) => panel.locator('.cx-depth tbody tr').filter({ hasText: label }).locator('td').nth(col);
+  async function select(title, item) {
+    await page.getByLabel(title + ' 交易所').selectOption(item.venue);
+    await page.getByLabel(title + ' 搜索合约').fill(item.base);
+    const legs = page.getByLabel(title + ' 合约');
+    await legs.selectOption(item.symbol);
+    assert.match(await legs.locator('option:checked').innerText(), /仅供查看行情/);
+  }
+  const btn = name => page.getByRole('button', { name, exact: true });
+  await page.goto(site.origin + '/#/crossex');
+  await page.locator('.cx-ticket').waitFor();
+  const posts = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().includes('/api/crossex/')) posts.push(request.url());
+  });
+  for (const [i, j] of [[0, 1], [1, 0], [2, 3], [3, 2]]) {
+    const a = items[i], b = items[j];
+    await btn('自定义').click();
+    if (i % 2) await btn('互换两条腿').click();
+    else {
+      await select('主腿 A（先发/挂单腿）', a);
+      await select('对冲腿 B（自动配平腿）', b);
+    }
+    if (i === 2) await layout(page, '390-market-picker');
+    const nextBooks = page.waitForResponse(r => {
+      const u = new URL(r.url());
+      return u.pathname === '/api/crossex/books' && u.searchParams.get('legA') === a.symbol && u.searchParams.get('legB') === b.symbol && r.ok();
+    });
+    await Promise.all([nextBooks, btn('应用组合').click()]);
+    await page.getByText(/当前组合仅供查看行情，未开放下单/).waitFor();
+    await panel.getByText('REST 回退').first().waitFor();
+    assert.equal(await page.locator('.cx-ticket, .cx-risk, .cx-dividend, .cx-summary').count(), 0);
+    if (i === 0) {
+      await panel.getByText('连续结算').waitFor();
+      await panel.getByText(/8 小时 资金费率 0\.02%/).waitFor();
+      await panel.getByText(/请求 \d\d:/).waitFor();
+      await btn('展开详情').click();
+      await page.locator('.cx-rebalance').getByText(/当前组合只读/).waitFor();
+      assert.equal(await btn('一键立即对齐').count(), 0);
+      assert.equal(await page.locator('.cx-pos-table').getByText(/DERIBIT_FUTURE|LIGHTER_FUTURE/).count(), 0);
+      await btn('收起详情').click();
+      await btn('账户与杠杆').click();
+      await page.locator('.cx-setup').waitFor();
+      assert.equal(await btn('修改杠杆').count(), 0);
+      await btn('账户与杠杆').click();
+    }
+    if (i === 2) {
+      await panel.getByText(/两腿计价币不同/).waitFor();
+      await panel.getByText(/标记价 0\.00000003/).waitFor();
+      assert.doesNotMatch(await panel.innerText(), /开仓价差|即开即平净额/);
+    }
+    const pair = { legASymbol: a.symbol, legBSymbol: b.symbol };
+    const at = Date.now() + 300;
+    const mk = it => ({
+      at, native: it.native,
+      bids: [['10', '0.00000001'], ['9', '2'], ['8', '3'], ['7', '4'], ['6', '5']],
+      asks: [['11', '1'], ['12', '2'], ['13', '3'], ['14', '4'], ['15', '5']],
+    });
+    const snapshot = { gate: mk(a), hedge: mk(b), rpi: null, specs: { gate: spec(a, at), hedge: spec(b, at) } };
+    books.push('BINANCE', snapshot, pair);
+    await row('买一', 0).getByText('0.00000001 ' + a.base).waitFor();
+    await row('卖五', 1).getByText('5 ' + b.base).waitFor();
+    if (i === 0 || i === 2) await layout(page, i === 0 ? '1280-market-usdc' : '390-market-mixed');
+    books.push('BINANCE', { ...snapshot, gate: null, withdrawn: { gate: at, hedge: 0, rpi: 0 } }, pair);
+    await row('买一', 0).filter({ hasText: '—' }).waitFor();
+    books.push('BINANCE', { ...snapshot, gate: { ...mk(a), at: at + 1 } }, pair);
+    await row('买一', 0).getByText('0.00000001 ' + a.base).waitFor();
+    if (i === 1) {
+      flags.stale = true;
+      await btn('刷新').click();
+      await panel.getByText(/标记价 — · 已过期/).first().waitFor();
+      assert.match(await panel.innerText(), /状态快照 · 标记价不可用/);
+      assert.doesNotMatch(await panel.innerText(), /0\.02%/);
+      flags.stale = false;
+      await page.setViewportSize(mobile);
+    }
+  }
+  assert.deepEqual(posts, []);
+  assert.deepEqual(orders, []);
+  assert.deepEqual(changes, []);
+  await btn('Gate KORU 多 + BN KORU 空 (1:1)').click();
+  await panel.getByText('Binance · 空').waitFor();
+  await btn('预览实盘开仓').waitFor();
+});
+
 test('CrossEx 委托面板双边选 Maker 与 RPI 智能默认（含 Gate KORU 切 BN Maker），1280 / 390', { timeout: 30000 }, async t => {
   const { site, service, books } = await tradingSite(t);
   await service.command('setup', {

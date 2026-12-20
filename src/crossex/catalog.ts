@@ -1,8 +1,8 @@
 // CrossEx 公共合约目录缓存（12,896 条全量过滤为 9 所永续 live 合约，标注 supportCross 全仓/逐仓，10 分钟 TTL，singleflight）。
 // 严禁挂入 GET /api/crossex/state 主体轮询，仅通过 GET /api/crossex/catalog 按需搜索。
 import { readJsonResponse } from '../vendor/response.mjs';
-import { isHyperliquidTag, isMarketSupportedVenue, parseSymbolInfo } from './pair.ts';
-import type { CatalogItem, CatalogResponse, Venue } from './types.ts';
+import { isHyperliquidTag, isMarketSupportedVenue, parseSymbolInfo, supportsQuote } from './pair.ts';
+import { isTradingVenue, type CatalogItem, type CatalogResponse, type Venue } from './types.ts';
 
 const CATALOG_URL = 'https://api.gateio.ws/api/v4/crossex/rule/symbols';
 const CATALOG_TTL_MS = 10 * 60_000;
@@ -38,7 +38,7 @@ export function filterCatalogRows(raw: unknown): CatalogItem[] {
     if (!step || !tick || !min || !defaultLeverage) continue;
     if (parsed.venue === 'HYPERLIQUID') {
       if (parsed.quote !== 'USDC' || !isHyperliquidTag(row.tag)) continue;
-    } else if (!maxLimit || !maxMarket) continue;
+    } else if (!supportsQuote(parsed) || (isTradingVenue(parsed.venue) && (!maxLimit || !maxMarket))) continue;
     items.push({
       symbol: parsed.symbol,
       venue: parsed.venue,
@@ -143,7 +143,6 @@ export function createCatalog(fetchImpl: typeof fetch = fetch) {
         if (!tokens.every(tok => haystack.includes(tok))) continue;
       }
       filtered.push(item);
-      if (filtered.length >= 2000) break;
     }
 
     // 精确匹配 base 放最前

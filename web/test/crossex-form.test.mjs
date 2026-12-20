@@ -9,7 +9,7 @@ import {
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, matchedBase, modeLabel,
   ownershipError, parseRebalanceConfigDraft, positionMetrics, positionRiskThermometer, previewLimits, rebalanceConfigSignature, rebalanceDraftDirty,
-  rebalanceDraftFromConfig, refusalHint, remainingMargin, residualSummary,
+  quoteView, rebalanceDraftFromConfig, refusalHint, remainingMargin, residualSummary,
   resolveConflictTarget, resolveConflictTargets, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summarizeLegFunding,
   summary, switchToQuantityPatch, toClose, toPlan, truncatedReasonText, tryConvertAmountToShares, unmatchedReasonText,
 } from '../src/crossex/crossex-form.ts';
@@ -18,6 +18,53 @@ const market = {
   gate: { venue: 'GATE', mark: '10', rule: { step: '0.1' } },
   short: { venue: 'BINANCE', mark: '10.01', rule: { step: '0.01' } },
 };
+
+test('四所合约可在任一腿查询，报价规则完整也不转换实盘草稿或杠杆请求', () => {
+  for (const symbol of ['DERIBIT_FUTURE_BTC_USDC', 'LIGHTER_FUTURE_BTC_USDC', 'ASTER_FUTURE_牛来_USDT', 'KRAKEN_FUTURE_BTC_USD']) {
+    const venue = symbol.split('_')[0], other = PAIR_PRESETS[0].legA, selected = { symbol, venue, side: 'SHORT' };
+    for (const [legA, legB] of [[other, selected], [selected, other]]) {
+      const pair = { id: 'custom', legA, legB, ratio: '1', ratioMode: 'qty' };
+      const path = new URL(STATE_PATH('BINANCE', false, pair), 'http://localhost');
+      assert.deepEqual(JSON.parse(path.searchParams.get('pair')), pair);
+      const quotes = { gate: { ...market.gate, ...legA }, short: { ...market.short, ...legB } };
+      assert.throws(() => toPlan({ ...DEFAULT_DRAFT, pair, unit: 'quantity', qty: '1' }, quotes, null), /仅供查看行情/);
+      assert.equal(tryConvertAmountToShares({ ...DEFAULT_DRAFT, pair }, quotes, null, '100'), null);
+      assert.equal(leverageDraft({}, venue, '10', 200, symbol).request, null);
+      assert.equal(leverageDraft({}, 'GATE', '10', 200, symbol).request, null);
+    }
+  }
+});
+
+test('四所标记与费率按当前时刻、规格和结算口径降级，连续计费不虚构下次时刻', () => {
+  const q = { markAt: 60_000, mark: '0.00000007', funding: '-0.000000001', nextFunding: 63_000 };
+  for (const venue of ['DERIBIT', 'LIGHTER', 'ASTER', 'KRAKEN']) {
+    const current = { ...q, venue };
+    assert.equal(quoteView(current, 60_000).rate, '-0.0000001%');
+    assert.equal(quoteView(current, 60_000).period, venue === 'DERIBIT' ? '8 小时' : venue === 'ASTER' ? '' : '1 小时');
+    assert.equal(quoteView(current, 60_000).next, venue === 'DERIBIT' ? null : q.nextFunding);
+    assert.equal(quoteView(current, 63_000).rate, venue === 'DERIBIT' ? '-0.0000001%' : '—');
+    assert.equal(quoteView({ ...current, funding: null }, 60_000).rate, '—');
+    assert.equal(quoteView({ ...current, bookSpec: { at: 30_000 } }, 60_000).rate, '—');
+    assert.equal(quoteView(current, 72_000).rate, '—');
+    assert.equal(quoteView(current, 58_999).rate, '—');
+  }
+});
+
+test('只读盘口按完整规格核验，撤盘后拒绝回填，Lighter 请求时间不能替换新鲜 WS', () => {
+  const spec = { at: 59_999, native: 'BTC', step: '0.0001', tick: '0.1', value: '1' };
+  const ws = { at: 60_000, native: 'BTC', bids: [['100', '1']], asks: [['101', '1']] };
+  for (const venue of ['DERIBIT', 'LIGHTER', 'ASTER', 'KRAKEN']) {
+    const rest = { ...ws, at: 60_100, venue, bookSpec: spec, bookTimeSource: venue === 'LIGHTER' ? 'request' : undefined };
+    assert.equal(displayBook(ws, rest, 61_000, 0, spec).book, venue === 'LIGHTER' ? ws : rest);
+    assert.equal(displayBook(ws, rest, 61_000, 0, { ...spec, step: '1' }).source, '规格待确认');
+    assert.equal(displayBook(ws, rest, 61_000, 0, { ...spec, native: 'ETH' }).book, null);
+    assert.equal(displayBook(null, { ...rest, bookSpec: { ...spec, at: 30_000 } }, 61_000).book, null);
+    assert.equal(displayBook(ws, rest, 61_000, 60_100, spec).book, null);
+    assert.equal(displayBook(null, rest, 61_000, 60_100, spec).book, null);
+    assert.equal(displayBook({ ...ws, at: 60_101 }, rest, 61_000, 60_100, spec).source, 'WS');
+    assert.equal(displayBook(null, rest, 61_000).source, 'REST 回退');
+  }
+});
 
 test('两套整盘不相加，各自与同一空腿按本批取价，差一最小单位不报均价或费用', () => {
   const gate = { at: 10000, bids: [['9', '2']], asks: [['10', '1'], ['11', '1']] };
@@ -1434,6 +1481,8 @@ test('P2-7 & #57：全量 409/503 refusalHints 对齐与错误码严格隔离（
 
   // #57 新增动态 409 文案
   const batch1Dynamic = [
+    '仅供查看行情，未开放交易',
+    '主腿 暂不支持该行情计价币',
     '对冲腿盘口在滑点保护价 130.5 内深度不足（可成交 12.5 / 需 20）',
     '锚腿盘口在滑点保护价 6.45 内深度不足（可成交 5 / 需 10）',
     '主腿 交易所 DERIBIT 暂未接入公开盘口行情，暂不支持选择或交易',

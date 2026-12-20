@@ -9,7 +9,7 @@ import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
-import { ALL_VENUES, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch } from './types.ts';
+import { ALL_VENUES, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
@@ -1203,6 +1203,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     },
     async place(intent, watch, ws) {
       try {
+        check(isTradingVenue(intent.venue));
         validIntent(intent);
         if (isIncrementalOrder(intent)) check(id(uid) && beforeSubmit);
       } catch { throw new OrderRejected('CrossEx 委托参数不合法，委托未发出'); }
@@ -1284,7 +1285,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       clock();
     },
     async setLeverage(venue, leverage, symbolOverride?: string) {
-      if (!VENUES.includes(venue) || typeof leverage !== 'string' || !/^[1-9]\d{0,2}$/.test(leverage)) {
+      if (!isTradingVenue(venue) || typeof leverage !== 'string' || !/^[1-9]\d{0,2}$/.test(leverage)) {
         throw new OrderRejected('CrossEx 杠杆参数无效');
       }
       const targetSym = symbolOverride ?? (isLegacyVenue(venue) ? symbol(venue) : undefined);

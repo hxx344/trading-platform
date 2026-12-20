@@ -1,9 +1,9 @@
 // 只读页面行情。交易服务不持有这些订阅或快照。
 import { isObject } from '../contracts.ts';
 import type { ModuleSse } from '../module-routes.ts';
-import { sameSpec } from './book-spec.ts';
+import { needsBookSpec, sameSpec } from './book-spec.ts';
 import { bybitUpdate, InvalidBybitDepth, type BybitBook } from './bybit-book.ts';
-import { bookDepth, bybitNative, GATE_SIZE_HEADERS, loadBookMultiplier, type Book, type BookFrame, type BookSpec } from './market.ts';
+import { bookDepth, bybitNative, GATE_SIZE_HEADERS, loadBookMultiplier, marketLoader, publicAdapter, type Book, type BookFrame, type BookSpec } from './market.ts';
 import { isMarketSupportedVenue, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
 import type { MarketSupportedVenue, ShortVenue } from './types.ts';
 
@@ -99,13 +99,14 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
   const info = parseSymbolInfo(targetSymbol);
   const base = info?.base ?? 'KORU';
   const quote = info?.quote ?? 'USDT';
-  const dynamic = source === 'HYPERLIQUID' || (source === 'OKX' && quote === 'USDC');
+  const adapter = source === 'RPI' ? undefined : publicAdapter(source);
+  const dynamic = !!adapter || source === 'HYPERLIQUID' || (source === 'OKX' && quote === 'USDC');
   const gateContract = `${base}_${quote}`;
   const bybitSymbol = bybitNative(base, quote);
   const bybitTopic = `orderbook.50.${bybitSymbol}`;
   let ws: WebSocket | undefined, book: Book | null = null;
   let lastSequence = -1n, lastUpdate = -1n, lastAt = 0, withdrawn = 0;
-  let subscribed: string | undefined;
+  let subscribed: string | undefined, connectedSpec: Spec | undefined;
   let deadline = 0, retry = 1000, retryAt = 0;
   function disconnect() {
     book = null;
@@ -126,12 +127,15 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
     let first = true;
     let bybit: BybitBook | undefined;
     const headers = source === 'GATE' || source === 'RPI' ? GATE_SIZE_HEADERS : undefined;
-    const current = ws = socket(urlOf(source, targetSymbol), headers);
+    const spec = connectedSpec = meta.spec ?? undefined;
+    const update = adapter?.stream(spec!);
+    const current = ws = socket(adapter ? adapter.url(native!) : urlOf(source, targetSymbol), headers);
     current.onclose = current.onerror = () => { if (ws === current) disconnect(); };
     current.onopen = () => {
       if (ws !== current) return;
       try {
-        if (source === 'OKX') current.send(JSON.stringify({ op: 'subscribe', args: [{ channel: 'books5', instId: native ?? `${base}-${quote}-SWAP` }] }));
+        if (adapter) adapter.open(current, native!);
+        else if (source === 'OKX') current.send(JSON.stringify({ op: 'subscribe', args: [{ channel: 'books5', instId: native ?? `${base}-${quote}-SWAP` }] }));
         else if (source === 'BYBIT') current.send(JSON.stringify({ op: 'subscribe', args: [bybitTopic] }));
         else if (source === 'HYPERLIQUID') {
           current.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: native } }));
@@ -146,7 +150,16 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
       const received = Date.now();
       if (!multiplier || received - multiplier.at >= 30_000 || (dynamic && multiplier.native !== native)) return;
       let next: BybitBook | { book: Book; sequence: bigint } | null;
-      if (source === 'BYBIT') {
+      if (update) {
+        if (!sameSpec(spec!, multiplier)) return;
+        try {
+          next = update(event.data, received, current);
+        } catch {
+          // 序列缺口或校验失败时整本作废，下一连接必须重新取快照。
+          withdrawn = Math.max(withdrawn, received, lastAt);
+          return disconnect();
+        }
+      } else if (source === 'BYBIT') {
         try {
           next = bybitUpdate(event.data, bybitSymbol, bybit, received);
         } catch (error) {
@@ -187,7 +200,8 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
     get withdrawn() { return Math.max(withdrawn, meta.changedAt); },
     read(now: number) {
       if (meta.spec && now - meta.spec.at >= 30_000) updateSpec(meta, null, now);
-      if (ws && dynamic && subscribed !== meta.spec?.native) {
+      if (ws && dynamic && (subscribed !== meta.spec?.native
+        || (adapter && connectedSpec && meta.spec && !sameSpec(connectedSpec, meta.spec)))) {
         disconnect();
         lastSequence = -1n;
         retryAt = now;
@@ -217,6 +231,7 @@ const nativeSocket: SocketFactory = (url, headers) => headers ? new WebSocket(ur
 
 export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl = fetch): BookStream {
   const clients = new Map<ModuleSse, { short: ShortVenue; legA: string; legB: string; key: string; remove(): void; blocked: number }>();
+  const load = marketLoader(fetchImpl);
   const feeds = new Map<string, ReturnType<typeof subscribe>>();
   const specs = new Map<string, SpecState>();
   let timer: ReturnType<typeof setInterval> | undefined, stopped = false;
@@ -233,10 +248,10 @@ export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl
         : { spec: null, refreshAt: 0, changedAt: 0, latestAt: 0 };
       specs.set(specKey, meta);
     }
-    if ((venue === 'GATE' || venue === 'OKX' || venue === 'HYPERLIQUID') && now >= meta.refreshAt) {
+    if (needsBookSpec(venue) && now >= meta.refreshAt) {
       meta.refreshAt = now + 15_000;
       const current = meta;
-      void loadBookMultiplier(venue, fetchImpl, targetSymbol).then(value => {
+      void loadBookMultiplier(venue, fetchImpl, targetSymbol, load).then(value => {
         const done = Date.now();
         // Gate 普通盘与 RPI 共用规格。异步更新时即设撤销界限，防止下一次 publish 前旧帧按新乘数换算。
         updateSpec(current, done - value.at >= 30_000 ? null : value, done);

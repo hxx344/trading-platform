@@ -10,7 +10,7 @@ import { readCredentials, saveCredentials, validateCredentials } from './credent
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
 import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { computePairPricing, estimatePairBatchUsd, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
-import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
+import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
 import { analyzeCrossExHistory, type HistoryAnalysis } from './history.ts';
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
@@ -40,6 +40,8 @@ import {
   ownedSymbolMap,
   pairKey,
   parsePairConfig,
+  isTradingPair,
+  READ_ONLY_MARKET,
   parseSymbolInfo,
   quoteCoinOf,
   resolveMakerLeg,
@@ -62,7 +64,7 @@ import {
 } from './rebalance.ts';
 import { matchesMaker, recoverMaker } from './rpi.ts';
 import { connectMaker } from './maker-state.ts';
-import { ALL_VENUES, isFokMode, isMakerMode, isMakerTif, makerBatch, MAKER_MODES } from './types.ts';
+import { ALL_VENUES, isTradingVenue, isFokMode, isMakerMode, isMakerTif, makerBatch, MAKER_MODES } from './types.ts';
 import type { Account, BalancePreview, Credentials, CrossExHistoryPage, HistoryKind, HistoryQuery, HistoryStreamStatus, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Intent, Job, LegacyVenue, Order, PairConfig, Preview, RebalancePreview, Receipt, ShortVenue, State, Trade, Venue } from './types.ts';
 
 const HISTORY_PAGE_SIZE = 100;
@@ -417,7 +419,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       async function privateView(): Promise<State['account']> {
         try {
           if (!binding && !readCredentials(dir)) return null;
-          const api = client(undefined, [viewPair.legA.symbol, viewPair.legB.symbol]), read = reads.begin(), watch = read?.watch;
+          const api = client(undefined, [viewPair.legA, viewPair.legB].filter(l => isTradingVenue(l.venue)).map(l => l.symbol)), read = reads.begin(), watch = read?.watch;
           const readBindingVersion = book.state.bindingVersion;
           try {
             const accountTask = api.account(watch).then(value => {
@@ -513,7 +515,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     }
     const ownedMap = ownedSymbolMap(s.owned, s.ownedBySymbol);
     const rebState = s.rebalance ?? emptyRebalanceState();
-    const rebMetrics = s.binding ? computeRebalanceMetrics({
+    const rebMetrics = s.binding && isTradingPair(viewPair) ? computeRebalanceMetrics({
       pair: viewPair,
       owned: s.owned,
       ownedBySymbol: ownedMap,
@@ -581,6 +583,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const body = exactSecretKeys(raw ?? {}, [], ['pair']);
     const pair = body.pair !== undefined ? parsePairConfig(body.pair) : currentActivePair();
     const revision = book.revision;
+    requireTradingPair(pair);
     const readPairMarket = () => !isLegacyKoruPair(pair) && market.readPair
       ? market.readPair(pair, true)
       : market.read(pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', true);
@@ -1130,6 +1133,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
             throw conflict('运行中或持仓非空时不能切换默认调仓组合');
           }
         }
+        if (nextPair || nextConfig.enabled) requireTradingPair(nextPair ?? currentActivePair());
         const msg = nextConfig.enabled
           ? `已开启自动调仓（${nextConfig.mode === 'close' ? '美股收盘前窗口' : `每 ${nextConfig.intervalMin} 分钟`}，超档保护：${nextConfig.tierGuard === 'trim_anchor' ? '减锚腿对齐' : '安全封顶'}）`
           : '已关闭自动调仓';
@@ -1199,6 +1203,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         confirmMakerLeg(item.view.plan);
         connected();
         const pair = resolvePair(item.view.plan);
+        requireTradingPair(pair);
         const isLegacy = isLegacyExecution(item.view.plan);
         if (item.view.plan.action === 'open') {
           if (isLegacy) {
@@ -1263,6 +1268,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         return await bind(account.uid, credentials);
       }
       const venue = isVenue(body.venue) ? body.venue : undefined;
+      if (venue && !isTradingVenue(venue)) throw conflict(READ_ONLY_MARKET);
       const target = body.leverage;
       const requestedSymbol = typeof body.symbol === 'string' && isValidCrossExSymbol(body.symbol)
         ? body.symbol
@@ -1435,6 +1441,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       } else if (!active(book.state) && book.state.rebalance?.config.enabled && book.state.binding && held?.uid === book.state.binding.uid && !book.state.leverage && now() >= nextCheck) {
         const autoPair = currentActivePair();
         try {
+          requireTradingPair(autoPair);
           const reb = book.state.rebalance;
           const tNow = now();
           const cooled = !reb.cooldownUntil || tNow >= reb.cooldownUntil;

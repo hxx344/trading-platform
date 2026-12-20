@@ -122,7 +122,7 @@ test('nyse-calendar 精确处理夏令时、2026-12-24 半日市 13:00 ET 与圣
   assert.equal(holiday.nextCloseUtcMs, Date.parse('2026-12-28T21:00:00Z'));
 });
 
-test('catalog 仅保留已接入公开盘口的 5 所合约、保留逐仓标识并全仓优先排序，支持缓存与过期回退', async () => {
+test('catalog 保留原五所与扩展行情，过滤不支持的报价币、保留逐仓标识并全仓优先排序，支持缓存与过期回退', async () => {
   const sample = [
     { symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', exchange_type: 'HYPERLIQUID', business_type: 'FUTURE', tag: 'xyz', state: 'live', delist_time: '0', support_cross: 'false', support_rpi: 'false', lot_size: '0.001', tick_size: '0.01', min_size: '0.001', min_notional: '10', max_limit_size: '1000', max_market_size: '500', default_leverage: '20' },
     { symbol: 'GATE_FUTURE_EWY_USDT', exchange_type: 'GATE', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'true', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '5', max_limit_size: '50000', max_market_size: '10000', default_leverage: '25' },
@@ -135,11 +135,12 @@ test('catalog 仅保留已接入公开盘口的 5 所合约、保留逐仓标识
   const filtered = filterCatalogRows(sample);
   assert.deepEqual(filtered.map(i => i.symbol), [
     'BYBIT_FUTURE_EWY_USDC',
+    'DERIBIT_FUTURE_EWY_USDC',
     'GATE_FUTURE_EWY_USDT',
     'HYPERLIQUID_FUTURE_EWY_USDC',
   ]);
   assert.equal(filtered[0].supportCross, true);
-  assert.equal(filtered[2].supportCross, false);
+  assert.equal(filtered[3].supportCross, false);
 
   let calls = 0;
   let fail = false;
@@ -150,7 +151,7 @@ test('catalog 仅保留已接入公开盘口的 5 所合约、保留逐仓标识
   });
   const first = await catalog.search({ q: 'EWY' });
   assert.equal(first.stale, false);
-  assert.equal(first.items.length, 3);
+  assert.equal(first.items.length, 4);
   const cached = await catalog.search({ q: 'GATE' });
   assert.equal(calls, 1);
   assert.equal(cached.items.length, 1);
@@ -158,10 +159,10 @@ test('catalog 仅保留已接入公开盘口的 5 所合约、保留逐仓标识
   fail = true;
   const staleRes = await catalog.search({ q: 'EWY', refresh: true });
   assert.equal(staleRes.stale, true);
-  assert.equal(staleRes.items.length, 3);
+  assert.equal(staleRes.items.length, 4);
 });
 
-test('预设组合均不含逐仓 HL 或未接行情交易所，且 1:3 名义定价对缺失 USDC 汇率开仓 fail-closed', () => {
+test('预设组合均不含逐仓 HL 或纯行情交易所，且 1:3 名义定价对缺失 USDC 汇率开仓 fail-closed', () => {
   assert.equal(PAIR_PRESETS.some(p => p.legA.venue === 'HYPERLIQUID' || p.legB.venue === 'HYPERLIQUID'), false);
   assert.equal(PAIR_PRESETS.some(p => p.legA.venue === 'DERIBIT' || p.legB.venue === 'DERIBIT'), false);
   const usdcPair: PairConfig = {

@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeftRight, RefreshCw } from 'lucide-react';
 import {
   MARKET_SUPPORTED_VENUES, PAIR_PRESETS, PAIR_RATIO_MAX, pairKey, samePair, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
-import type { CatalogItem, CatalogResponse, LegSide, PairConfig, Venue } from '../../../src/crossex/types.ts';
+import { isTradingVenue, type CatalogItem, type CatalogResponse, type LegSide, type PairConfig, type Venue } from '../../../src/crossex/types.ts';
 import { api } from '../api.ts';
 
 interface LegDraft {
@@ -14,6 +14,7 @@ interface LegDraft {
 }
 
 function useCatalogSearch(venue: Venue, query: string, refreshNonce: number) {
+  const refreshed = useRef(refreshNonce);
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -26,9 +27,12 @@ function useCatalogSearch(venue: Venue, query: string, refreshNonce: number) {
       try {
         const qs = new URLSearchParams({ venue, limit: '80' });
         if (query.trim()) qs.set('q', query.trim());
-        if (refreshNonce > 0) qs.set('refresh', '1');
+        if (refreshNonce !== refreshed.current) qs.set('refresh', '1');
         const res = await api<CatalogResponse>('/api/crossex/catalog?' + qs.toString(), { signal: ctrl.signal, timeoutMs: 20_000 });
+        if (ctrl.signal.aborted) return;
+        refreshed.current = refreshNonce;
         setItems(res.items ?? []);
+        setError(res.error);
         setStale(Boolean(res.stale));
       } catch (err) {
         if (!ctrl.signal.aborted) {
@@ -43,7 +47,7 @@ function useCatalogSearch(venue: Venue, query: string, refreshNonce: number) {
       ctrl.abort();
     };
   }, [venue, query, refreshNonce]);
-  return { items, loading, error, stale };
+  return { items: items.filter(item => item.venue === venue), loading, error, stale };
 }
 
 function LegPicker({
@@ -69,7 +73,7 @@ function LegPicker({
     </div>
     <div className="cx-custom-leg-row">
       <select aria-label={`${title} 交易所`} value={value.venue} onChange={e => onChange({ ...value, venue: e.target.value as Venue, symbol: '', query: '' })}>
-        {MARKET_SUPPORTED_VENUES.map(v => <option key={v} value={v}>{VENUE_SHORT_NAME[v]} ({v})</option>)}
+        {MARKET_SUPPORTED_VENUES.map(v => <option key={v} value={v}>{VENUE_SHORT_NAME[v]} ({v}){!isTradingVenue(v) && ' · 只读'}</option>)}
       </select>
       <input
         aria-label={`${title} 搜索合约`}
@@ -88,11 +92,12 @@ function LegPicker({
       {!value.symbol && <option value="">请选择合约…</option>}
       {items.map(it => (
         <option key={it.symbol} value={it.symbol}>
-          {it.base}/{it.quote} · {it.symbol} · {it.defaultLeverage}×{it.supportCross ? ' · 全仓' : ' · 仅逐仓'}{it.supportRpi ? ' · RPI' : ''}{!it.maxLimit || !it.maxMarket ? ' · 缺少单笔上限，仅供查看行情' : ''}
+          {it.base}/{it.quote} · {it.symbol}{!isTradingVenue(it.venue) ? ' · 仅供查看行情' : ` · ${it.defaultLeverage}×${it.supportCross ? ' · 全仓' : ' · 仅逐仓'}${it.supportRpi ? ' · RPI' : ''}${!it.maxLimit || !it.maxMarket ? ' · 缺少单笔上限，仅供查看行情' : ''}`}
         </option>
       ))}
     </select>
-    {selectedItem && !selectedItem.supportCross && (
+    {!isTradingVenue(value.venue) && <small className="muted">{VENUE_SHORT_NAME[value.venue]} 仅供查看行情</small>}
+    {selectedItem && isTradingVenue(value.venue) && !selectedItem.supportCross && (
       <small className="cx-warn">仅逐仓，不与全仓互抵保证金</small>
     )}
     {error && <small className="cx-warn">{error}</small>}
@@ -171,6 +176,6 @@ export function CrossExCustomPairPanel({
       <button type="button" className="button primary" onClick={applyCustom}>应用组合</button>
     </div>
     {customErr && <small className="cx-warn" role="alert">{customErr}</small>}
-    <small className="muted">目录来自 Gate CrossEx 永续清单（已接入公开盘口的 5 家永续所：Gate / Binance / OKX / Bybit / Hyperliquid，自动过滤已下线合约；全仓优先排序，逐仓合约会明确标注「仅逐仓」）。</small>
+    <small className="muted">目录来自 Gate CrossEx 永续清单，已接入 {MARKET_SUPPORTED_VENUES.length} 家交易所。Deribit、Lighter、Aster 和 Kraken 仅供查看行情。输入标的名称可搜索更多合约。</small>
   </div>;
 }

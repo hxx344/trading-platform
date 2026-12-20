@@ -5,11 +5,11 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ContractError } from '../src/contracts.ts';
 import { createCatalog } from '../src/crossex/catalog.ts';
-import { OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
+import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
 import { absentAfter, conflictHandoffAfter, markRestart, verifyLeverage, type Runtime } from '../src/crossex/execution.ts';
 import { computePairPricing, estimatePairBatchUsd, executePairBatch, reconcileGenericPending } from '../src/crossex/generic-exec.ts';
-import { D, requireBalanceReady, requireLeverageReady, requirePlan } from '../src/crossex/guards.ts';
+import { D, parsePlan, requireBalanceReady, requireLeverageReady, requirePlan } from '../src/crossex/guards.ts';
 import { openLedger } from '../src/crossex/ledger.ts';
 import type { Market, Quote, Rule, Tier } from '../src/crossex/market.ts';
 import { accountLevFor, isLegacyKoruPair, PAIR_PRESETS, parsePairConfig } from '../src/crossex/pair.ts';
@@ -1130,22 +1130,33 @@ test('P0-9: 非 legacy review 任务核清无未决且实仓匹配后允许安�
 // ============================================================================
 // P1-11, P1-13, P1-14, P1-15
 // ============================================================================
-test('P1-11/P1-13/P1-14/P1-15: 未接盘口交易所拒绝、24h 窗口自动暂停、L205 resume/leverage/同标的1x不双扣、移除 allowRatioDrift', async t => {
-  // P1-11: parsePairConfig & catalog.search 显式拒绝 DERIBIT / LIGHTER / ASTER / KRAKEN
+test('P1-11/P1-13/P1-14/P1-15: 只读行情拒绝交易、24h 窗口自动暂停、L205 resume/leverage/同标的1x不双扣、移除 allowRatioDrift', async t => {
+  // 有交易上限、完整规则或伪造组合也不能获得下单、调杠杆或调仓授权。
+  let requests = 0;
+  const client = createClient({ key: 'k-0123456789', secret: 's-0123456789' }, async () => {
+    requests++;
+    throw new Error('unexpected network');
+  });
   for (const v of ['DERIBIT', 'LIGHTER', 'ASTER', 'KRAKEN'] as const) {
-    assert.throws(() => parsePairConfig({
-      id: `bad-${v.toLowerCase()}`,
-      label: `bad-${v}`,
-      legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'SHORT' },
-      legB: { venue: v, symbol: `${v}_FUTURE_EWY_USDC`, side: 'LONG' },
-      ratioMode: 'notional',
-      ratio: '3',
-    }), /暂未接入公开盘口行情/);
-    const cat = createCatalog(async () => new Response('[]', { status: 200 }));
+    const symbol = v + '_FUTURE_BTC_' + (v === 'KRAKEN' ? 'USD' : v === 'ASTER' ? 'USDT' : 'USDC');
+    const leg = { venue: v, symbol, side: 'LONG' as const };
+    const pair = parsePairConfig({ ...EWY_PAIR, legB: leg });
+    const swapped = parsePairConfig({ ...pair, legA: leg, legB: pair.legA });
+    for (const p of [pair, swapped]) {
+      assert.throws(() => parsePlan(basePlan({ pair: p })), /仅供查看行情/);
+      assert.throws(() => parsePlan(basePlan({ pair: p, action: 'close', mode: 'maker' })), /仅供查看行情/);
+    }
+    assert.throws(() => parsePairConfig({ ...pair, legB: { ...leg, symbol: symbol + 'TXX' } }), /计价币/);
+    const cat = createCatalog(async () => Response.json([{ symbol, exchange_type: v, business_type: 'FUTURE',
+      state: 'live', delist_time: 0, lot_size: '0.001', min_size: '0.001', tick_size: '0.1', default_leverage: '3' }]));
     const res = await cat.search({ venue: v });
-    assert.equal(res.items.length, 0);
-    assert.match(res.error ?? '', /暂未接入公开盘口行情/);
+    assert.equal(res.items[0].symbol, symbol);
+    assert.equal(res.items[0].maxLimit, null);
+    await assert.rejects(client.setLeverage(v, '3', symbol), OrderRejected);
+    await assert.rejects(client.place({ venue: v, symbol, text: 'cx-reb-1234', qty: '1', price: '10',
+      side: 'BUY', tif: 'FOK', reduceOnly: false }), OrderRejected);
   }
+  assert.equal(requests, 0);
 
   // P1-14: estimatePairBatchUsd 对同标的 1:1 (qty) 返回单边 1x（修复 makerLeg='B' 2x 双扣）
   const singleSide = estimatePairBatchUsd(LEGACY_PAIR, '10', '100', '100', '1', '1');
@@ -1225,6 +1236,14 @@ test('P1-11/P1-13/P1-14/P1-15: 未接盘口交易所拒绝、24h 窗口自动暂
     confirm: true, requestId: 'p13-setup', bindingVersion: (await svc.state('BINANCE')).bindingVersion,
     credentials: { key: 'k-0123456789', secret: 's-0123456789' },
   }, 'tester');
+  const leg = { venue: 'ASTER', symbol: 'ASTER_FUTURE_BTC_USDT', side: 'LONG' } as const;
+  const pair = { ...EWY_PAIR, legB: leg };
+  await assert.rejects(svc.preview(basePlan({ pair }), 'tester'), /仅供查看行情/);
+  await assert.rejects(svc.rebalancePreview({ pair }, 'tester'), /仅供查看行情/);
+  await assert.rejects(svc.command('rebalance-config', { confirm: true, requestId: 'p13-ro-config',
+    config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true }, activePair: pair }, 'tester'), /仅供查看行情/);
+  await assert.rejects(svc.command('leverage', { confirm: true, requestId: 'p13-ro-lev', uid: '1001',
+    venue: leg.venue, symbol: leg.symbol, leverage: '3', expectedLeverage: '5' }, 'tester'), /仅供查看行情/);
   const prev = await svc.preview(basePlan({ qty: '10', slice: '10' }), 'tester');
   const started = await svc.command('start', { confirm: true, requestId: 'p13-start', previewId: prev.previewId, mode: 'fok' }, 'tester');
 

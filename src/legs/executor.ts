@@ -336,10 +336,15 @@ function reserveNeeded(leg: { instrument: Instrument; quote: Pick<Quote, 'bid'> 
 }
 /** The smallest quantity on the step (and at least the minimum) worth MIN_NOTIONAL_MARGIN times the minimum notional at a price. */
 function reserveFor(instrument: Instrument, price: string): string {
-  const target = mul(instrument.minNotional, MIN_NOTIONAL_MARGIN), perStep = Number(mul(exposure(instrument.quantityStep, instrument), price));
-  if (!(perStep > 0)) return instrument.minQuantity;
-  // A float estimate of the step count, then exact steps up until the amount reaches the target.
-  let quantity = mul(instrument.quantityStep, String(Math.max(1, Math.ceil(Number(target) / perStep))));
+  const target = mul(instrument.minNotional, MIN_NOTIONAL_MARGIN);
+  const stepUnits = units(instrument.quantityStep), csUnits = units(instrument.contractSize), pxUnits = units(price);
+  if (stepUnits <= 0n || csUnits <= 0n || pxUnits <= 0n) return instrument.minQuantity;
+  const targetUnits = units(target);
+  if (targetUnits <= 0n) return instrument.minQuantity;
+  const scale = 10n ** 18n;
+  const stepDenom = stepUnits * csUnits * pxUnits;
+  const steps = (targetUnits * scale * scale + stepDenom - 1n) / stepDenom;
+  let quantity = mul(instrument.quantityStep, (steps > 0n ? steps : 1n).toString());
   while (cmp(mul(exposure(quantity, instrument), price), target) < 0) quantity = add(quantity, instrument.quantityStep);
   return cmp(quantity, instrument.minQuantity) < 0 ? instrument.minQuantity : quantity;
 }
@@ -999,16 +1004,35 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (action === 'close' && cmp(leg.quantity, baseline) > 0) reject('close_exceeds_position', `${name} 可平数量不足（持仓 ${baseline}）`, 409);
     const opposite = positionOf(snapshot, leg.symbol, leg.side === 'long' ? 'short' : 'long');
     if (action === 'open' && positionMode === 'one-way' && cmp(opposite, '0') > 0) reject('implicit_reduce', `${name} 单向模式已有反向仓位，开仓会变成隐式减仓`, 409);
-    for (const order of snapshot.openOrders) {
-      if (order.symbol !== leg.symbol) continue;
-      const known = own.some(op => {
-        if (op.venue !== leg.venue || op.request?.symbol !== order.symbol || op.identityMismatchAt != null) return false;
-        if (op.venue === 'variational' && (op.varOrderIdentity || order.varOrderIdentity)) {
-          return !!op.varOrderIdentity && !!order.varOrderIdentity && sameVarOrder(op.varOrderIdentity, order.varOrderIdentity);
+    if (snapshot.openOrders.length > 0) {
+      const needClientId = hasClientOrderId(leg.venue);
+      let ownPairs: Set<string> | null = null;
+      let ownRemoteIds: Set<string> | null = null;
+      let ownVarOps: Operation[] | null = null;
+      for (const op of own) {
+        if (op.venue !== leg.venue || op.request?.symbol !== leg.symbol || op.identityMismatchAt != null) continue;
+        if (op.venue === 'variational' && op.varOrderIdentity) {
+          (ownVarOps ??= []).push(op);
+          continue;
         }
-        return op.remoteId === order.remoteId && (hasClientOrderId(op.venue) ? op.clientOrderId === order.clientOrderId : op.remoteId !== null);
-      });
-      if (!known) reject('external_orders', `${name} 存在本任务之外的活动委托`, 409);
+        if (needClientId) {
+          (ownPairs ??= new Set()).add(`${op.remoteId ?? ''}\0${op.clientOrderId}`);
+        } else if (op.remoteId !== null) {
+          (ownRemoteIds ??= new Set()).add(op.remoteId);
+        }
+      }
+      for (const order of snapshot.openOrders) {
+        if (order.symbol !== leg.symbol) continue;
+        let known = false;
+        if (leg.venue === 'variational' && (order.varOrderIdentity || ownVarOps)) {
+          known = !!order.varOrderIdentity && !!ownVarOps && ownVarOps.some(op => sameVarOrder(op.varOrderIdentity!, order.varOrderIdentity!));
+        } else if (needClientId) {
+          known = ownPairs !== null && ownPairs.has(`${order.remoteId ?? ''}\0${order.clientOrderId}`);
+        } else {
+          known = order.remoteId !== null && ownRemoteIds !== null && ownRemoteIds.has(order.remoteId);
+        }
+        if (!known) reject('external_orders', `${name} 存在本任务之外的活动委托`, 409);
+      }
     }
     return { baseline, positionMode };
   }
@@ -1488,8 +1512,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     await runSerialized(async () => {
       const accepted = write(() => {
         if (replayedCommand(db, requestId, kind, payload, session)) return false;
-        const current = readOp(op.id);
-        if (readJob(jobId).status !== 'attention' || !isOrphanStrategy(current)) reject('operation_changed', '待核对委托已变化，请刷新后重试', 409);
+        const curJob = readJob(jobId), current = readOp(op.id);
+        if (curJob.status !== 'attention' || !isOrphanStrategy(current)) reject('operation_changed', '待核对委托已变化，请刷新后重试', 409);
+        const curLeg = legAt(curJob, current.leg), curRow = accountFor(curLeg.venue);
+        if (!curRow || curRow.account_key !== curLeg.accountKey) reject('binding_changed', `${VENUE_NAMES[curLeg.venue]} 账户绑定已变化，暂不能核对`, 409);
         if (claimedStrategies().has(strategyId)) reject('strategy_claimed', '该策略编号已被其他委托认领', 409);
         recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
         applyStrategy(current, report);
@@ -1542,16 +1568,20 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (cmp(positionOf(snapshot, leg.symbol, leg.side), expectedPosition(job, op.leg)) !== 0 || snapshot.openOrders.some(order => order.symbol === leg.symbol)) {
       reject('position_mismatch', `${name} 当前持仓或挂单与本任务已知成交不一致，不能确认策略未创建`, 409);
     }
-    write(() => {
-      if (replayedCommand(db, requestId, kind, payload, session)) return false;
-      const current = readOp(op.id);
-      if (readJob(jobId).status !== 'attention' || !isOrphanStrategy(current)) reject('operation_changed', '待核对委托已变化，请刷新后重试', 409);
-      recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
-      Object.assign(current, { state: 'not-created', note: '人工确认：观察窗后交易所无对应追价策略，持仓与挂单无痕迹，判定未创建', lastCheckedAt: now() });
-      saveOp(current);
-      resolvedBy(jobId, `已人工确认 ${name} 追价策略未创建；任务不再发送，确认处理后释放合约`);
-      event(jobId, 'strategy-not-created', { op: op.id, requestId });
-      return true;
+    await runSerialized(async () => {
+      write(() => {
+        if (replayedCommand(db, requestId, kind, payload, session)) return false;
+        const curJob = readJob(jobId), current = readOp(op.id);
+        if (curJob.status !== 'attention' || !isOrphanStrategy(current)) reject('operation_changed', '待核对委托已变化，请刷新后重试', 409);
+        const curLeg = legAt(curJob, current.leg), curRow = accountFor(curLeg.venue);
+        if (!curRow || curRow.account_key !== curLeg.accountKey) reject('binding_changed', `${VENUE_NAMES[curLeg.venue]} 账户绑定已变化，暂不能核对`, 409);
+        recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
+        Object.assign(current, { state: 'not-created', note: '人工确认：观察窗后交易所无对应追价策略，持仓与挂单无痕迹，判定未创建', lastCheckedAt: now() });
+        saveOp(current);
+        resolvedBy(jobId, `已人工确认 ${name} 追价策略未创建；任务不再发送，确认处理后释放合约`);
+        event(jobId, 'strategy-not-created', { op: op.id, requestId });
+        return true;
+      });
     });
     return jobView(jobId);
   }

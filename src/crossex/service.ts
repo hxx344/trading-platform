@@ -1523,8 +1523,15 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
               ...runtime,
               client: guard => client(guard, [autoPair.legA.symbol, autoPair.legB.symbol]),
             };
-            const cachedAcc = latestAccountCache?.account ?? null;
-            const acc = cachedAcc && tNow < cachedAcc.at + 6000 ? cachedAcc : await autoRuntime.client().account();
+            const validCache = latestAccount();
+            const cachedAcc = validCache
+              && validCache.account.uid === book.state.binding.uid
+              && validCache.account.openOrders.length === 0
+              && validCache.account.at <= tNow
+              && tNow - validCache.account.at < 6000
+              ? validCache.account
+              : null;
+            const acc = cachedAcc ?? await autoRuntime.client().account();
             const mkt = !isLegacyKoruPair(autoPair) && market.readPair
               ? await market.readPair(autoPair, true)
               : await market.read(autoPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', true);

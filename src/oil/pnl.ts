@@ -147,8 +147,17 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
   // Each account's ledger as sorted times with running sums per kind (cum[k][j] = sum of its first j rows), rebuilt only when
   // rows are inserted. Each sample keeps its per-account read times and the ledgers summed from the beginning up to them
   // (abs); a range's value is abs minus the same sums up to the range start, so a new sample costs one point, not a rebuild.
-  type Prefix = { times: number[]; cum: Record<LedgerKind, bigint[]> };
+  type StoredLedgerRow = { id: string; time: number; symbol: string; kind: LedgerKind; amount: string };
+  type Prefix = {
+    times: number[];
+    rows: StoredLedgerRow[];
+    cum: Record<LedgerKind, bigint[]>;
+    bySymbol: Record<string, Record<LedgerKind, bigint[]>>;
+  };
   let prefixes: Prefix[] | null = null;
+  const sortedAccountIndices = keys.map((_, i) => i).sort((a, b) => (keys[a]! < keys[b]! ? -1 : keys[a]! > keys[b]! ? 1 : 0));
+  const venueByAccountIndex = accounts.map(a => a.venue);
+  const emptyKindCum = (): Record<LedgerKind, bigint[]> => ({ funding: [0n], realized: [0n], fee: [0n] });
   const series = { times: [] as number[], cutoffs: [] as number[][], unrealized: [] as bigint[], abs: { funding: [] as bigint[], realized: [] as bigint[], fee: [] as bigint[] },
     /** Number copies for picking points on a long range only; shown values are always the exact sums. */
     approxUnrealized: [] as number[], approxTotal: [] as number[] };
@@ -160,9 +169,24 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
   function ledgerPrefixes(): Prefix[] {
     if (prefixes) return prefixes;
     prefixes = keys.map(key => {
-      const rows = sql('SELECT time, kind, amount FROM ledger WHERE account=? ORDER BY time').all(key) as { time: number; kind: LedgerKind; amount: string }[];
-      const prefix: Prefix = { times: rows.map(row => row.time), cum: { funding: [0n], realized: [0n], fee: [0n] } };
-      for (const row of rows) for (const kind of KINDS) prefix.cum[kind].push(prefix.cum[kind].at(-1)! + (row.kind === kind ? units(row.amount) : 0n));
+      // Ordered by time ASC, id DESC so walking backward from hiIdx-1 yields exact `ORDER BY time DESC, id ASC` without sorting.
+      const rows = sql('SELECT id, time, symbol, kind, amount FROM ledger WHERE account=? ORDER BY time ASC, id DESC').all(key) as StoredLedgerRow[];
+      const bySymbol: Record<string, Record<LedgerKind, bigint[]>> = Object.fromEntries(OIL_SYMBOLS.map(sym => [sym, emptyKindCum()]));
+      const prefix: Prefix = { times: rows.map(row => row.time), rows, cum: emptyKindCum(), bySymbol };
+      for (const row of rows) {
+        const val = units(row.amount);
+        for (const kind of KINDS) {
+          const delta = row.kind === kind ? val : 0n;
+          prefix.cum[kind].push(prefix.cum[kind].at(-1)! + delta);
+        }
+        for (const sym of OIL_SYMBOLS) {
+          const symCum = bySymbol[sym]!;
+          for (const kind of KINDS) {
+            const delta = row.symbol === sym && row.kind === kind ? val : 0n;
+            symCum[kind].push(symCum[kind].at(-1)! + delta);
+          }
+        }
+      }
       return prefix;
     });
     return prefixes;
@@ -204,12 +228,19 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
     let from = Infinity;
     for (const entry of added) if (entry.time < from) from = entry.time;
     const prefix = prefixes?.[keys.indexOf(key)];
-    // Rows no earlier than the account's last one extend its sums; earlier ones (a late row, or the second symbol's rows
-    // interleaved with the first's in the same round) rebuild them from the store when next needed, at most once a round.
-    if (prefix && (prefix.times.at(-1) ?? -Infinity) <= from) {
-      for (const entry of [...added].sort((x, y) => x.time - y.time)) {
+    // Rows strictly later than the account's last one extend its sums; same-time or earlier ones rebuild from the store at most once a round.
+    if (prefix && (prefix.times.at(-1) ?? -Infinity) < from) {
+      for (const entry of [...added].sort((x, y) => x.time - y.time || (x.id < y.id ? 1 : x.id > y.id ? -1 : 0))) {
+        const val = units(entry.amount);
         prefix.times.push(entry.time);
-        for (const kind of KINDS) prefix.cum[kind].push(prefix.cum[kind].at(-1)! + (entry.kind === kind ? units(entry.amount) : 0n));
+        prefix.rows.push({ id: entry.id, time: entry.time, symbol: entry.symbol, kind: entry.kind, amount: entry.amount });
+        for (const kind of KINDS) prefix.cum[kind].push(prefix.cum[kind].at(-1)! + (entry.kind === kind ? val : 0n));
+        for (const sym of OIL_SYMBOLS) {
+          const symCum = prefix.bySymbol[sym]!;
+          for (const kind of KINDS) {
+            symCum[kind].push(symCum[kind].at(-1)! + (entry.symbol === sym && entry.kind === kind ? val : 0n));
+          }
+        }
       }
     } else prefixes = null;
     dirtyFrom = dirtyFrom === null ? from : Math.min(dirtyFrom, from);
@@ -306,7 +337,10 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
       }
       sql('UPDATE ledger_sync SET covered_until=MAX(covered_until, ?), synced_at=?, failed_at=NULL, error=NULL WHERE account=? AND symbol=?').run(to, now(), key, symbol);
       db.exec('COMMIT');
-    } catch (error) { db.exec('ROLLBACK'); throw error; }
+    } catch (error) {
+      try { if (db.isTransaction) db.exec('ROLLBACK'); } catch { /* preserve original commit error */ }
+      throw error;
+    }
     if (added.length) ledgerChanged(key, added);
     version++;
   }
@@ -372,25 +406,40 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
     const ledgerStart = sync.every(state => state.ready) ? Math.max(...sync.map(state => state.start as number)) : null;
     const requestedStart = current - PNL_RANGES[range], start = ledgerStart === null ? requestedStart : Math.max(requestedStart, ledgerStart);
     const { count, points, latest } = curve(start, current, sync);
-    // Range totals from the stored rows in one pass: by kind over everything and by account, symbol and kind.
-    const sums = new Map<string, bigint>(), addTo = (key: string, value: bigint) => sums.set(key, (sums.get(key) ?? 0n) + value);
-    keys.forEach((key, index) => {
-      for (const row of sql('SELECT symbol, kind, amount FROM ledger WHERE account=? AND time>=? AND time<=?').all(key, start, current) as { symbol: string; kind: LedgerKind; amount: string }[]) {
-        const value = units(row.amount); addTo(row.kind, value); addTo(`${index}:${row.symbol}:${row.kind}`, value);
+    // Range totals via O(log N) binary search over in-memory prefix sums (zero SQLite range scans or per-row units() parsing).
+    const allPrefixes = ledgerPrefixes();
+    const kindTotals: Record<LedgerKind, bigint> = { funding: 0n, realized: 0n, fee: 0n };
+    const accountSymTotals: Array<Record<string, Record<LedgerKind, bigint>>> = [];
+    for (let index = 0; index < keys.length; index++) {
+      const prefix = allPrefixes[index]!;
+      const loIdx = below(prefix.times, start);
+      const hiIdx = atMost(prefix.times, current);
+      const symMap: Record<string, Record<LedgerKind, bigint>> = {};
+      for (const kind of KINDS) {
+        const diff = hiIdx > loIdx ? prefix.cum[kind][hiIdx]! - prefix.cum[kind][loIdx]! : 0n;
+        kindTotals[kind] += diff;
       }
-    });
-    const sum = (key: string) => fromUnits(sums.get(key) ?? 0n);
+      for (const sym of OIL_SYMBOLS) {
+        const symCum = prefix.bySymbol[sym]!;
+        symMap[sym] = {
+          funding: hiIdx > loIdx ? symCum.funding[hiIdx]! - symCum.funding[loIdx]! : 0n,
+          realized: hiIdx > loIdx ? symCum.realized[hiIdx]! - symCum.realized[loIdx]! : 0n,
+          fee: hiIdx > loIdx ? symCum.fee[hiIdx]! - symCum.fee[loIdx]! : 0n,
+        };
+      }
+      accountSymTotals.push(symMap);
+    }
     return { start, body: {
       currency: 'USDT', range, ranges: Object.keys(PNL_RANGES), now: current, requestedStart, start, intervalMs: PNL_SAMPLE_MS, sampledAt,
       status: count === 0 ? 'collecting' : latest?.totalPnl === null ? 'incomplete' : 'ready',
       recordingStartedAt: series.times[0] ?? null, pointCount: count, points: points.map(formatPoint), latest: latest ? formatPoint(latest) : null,
-      totals: ledgerStart === null ? null : { funding: sum('funding'), realized: sum('realized'), fee: sum('fee') },
+      totals: ledgerStart === null ? null : { funding: fromUnits(kindTotals.funding), realized: fromUnits(kindTotals.realized), fee: fromUnits(kindTotals.fee) },
       accounts: accounts.map((account, index) => {
-        const slot = slots[index]!, state = sync[index]!;
+        const slot = slots[index]!, state = sync[index]!, symTotals = accountSymTotals[index]!;
         return {
           venue: account.venue, accountId: maskId(account.accountId), accountMode: account.accountMode,
           positions: { ...slot }, ledger: { start: state.start, coveredUntil: state.coveredUntil, syncedAt: state.syncedAt, failedAt: state.failedAt, error: state.error },
-          symbols: OIL_SYMBOLS.map(symbol => ({ symbol, funding: sum(`${index}:${symbol}:funding`), realized: sum(`${index}:${symbol}:realized`), fee: sum(`${index}:${symbol}:fee`),
+          symbols: OIL_SYMBOLS.map(symbol => ({ symbol, funding: fromUnits(symTotals[symbol]!.funding), realized: fromUnits(symTotals[symbol]!.realized), fee: fromUnits(symTotals[symbol]!.fee),
             unrealized: slot.rows ? fromUnits(slot.rows.filter(row => row.symbol === symbol).reduce((total, row) => total + units(row.unrealizedPnl), 0n)) : null })),
         };
       }),
@@ -403,6 +452,7 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
    * sample, a position read, the ledgers or the minute change.
    */
   function read({ range = '7d', page = 0 }: { range?: PnlRange; page?: number } = {}) {
+    if (!Object.hasOwn(PNL_RANGES, range)) throw new RangeError(`无效的盈亏统计区间：${String(range)}`);
     const current = now(), minute = Math.floor(current / PNL_SAMPLE_MS);
     const cacheKey = `${range}:${page}`, cached = cache.get(cacheKey);
     if (cached && cached.version === version && cached.minute === minute) return cached.result;
@@ -410,12 +460,62 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
     let view = views.get(range);
     if (!view || view.version !== version || view.minute !== minute) { view = { version, minute, ...rangeView(range, current) }; views.set(range, view); }
     const { start, body } = view;
-    const total = sql(`SELECT COUNT(*) AS count FROM ledger WHERE account IN (${keys.map(() => '?').join(',')}) AND time>=? AND time<=?`).get(...keys, start, body.now) as { count: number };
-    const pages = Math.max(1, Math.ceil(total.count / PNL_PAGE_SIZE)), shown = Math.min(Math.max(0, page), pages - 1);
-    const rows = sql(`SELECT account, id, time, symbol, kind, amount FROM ledger WHERE account IN (${keys.map(() => '?').join(',')}) AND time>=? AND time<=? ORDER BY time DESC, account, id LIMIT ? OFFSET ?`)
-      .all(...keys, start, body.now, PNL_PAGE_SIZE, shown * PNL_PAGE_SIZE) as { account: string; id: string; time: number; symbol: string; kind: LedgerKind; amount: string }[];
-    const venueOf = (key: string) => accounts[keys.indexOf(key)]?.venue ?? null;
-    const result = { ...body, entries: { page: shown, pages, total: total.count, pageSize: PNL_PAGE_SIZE, rows: rows.map(row => ({ venue: venueOf(row.account), id: row.id, time: row.time, symbol: row.symbol, kind: row.kind, amount: row.amount })) } };
+    const allPrefixes = ledgerPrefixes();
+    let totalCount = 0;
+    const loBounds = new Array<number>(keys.length);
+    const cursors = new Array<number>(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const p = allPrefixes[i]!;
+      const lo = below(p.times, start);
+      const hi = atMost(p.times, body.now);
+      loBounds[i] = lo;
+      cursors[i] = hi - 1;
+      if (hi > lo) totalCount += hi - lo;
+    }
+    const pages = Math.max(1, Math.ceil(totalCount / PNL_PAGE_SIZE)), shown = Math.min(Math.max(0, page), pages - 1);
+    const offset = shown * PNL_PAGE_SIZE;
+    let pageRows: { venue: Venue | null; id: string; time: number; symbol: string; kind: LedgerKind; amount: string }[];
+    if (!keys.length || totalCount === 0) {
+      pageRows = [];
+    } else if (offset <= 250) {
+      // K-way merge from newest (hi - 1) downward in exact `ORDER BY time DESC, account ASC, id ASC` order without SQLite I/O.
+      const limitEnd = Math.min(totalCount, offset + PNL_PAGE_SIZE);
+      pageRows = [];
+      for (let step = 0; step < limitEnd; step++) {
+        let bestAcc = -1;
+        let bestTime = -Infinity;
+        for (let k = 0; k < sortedAccountIndices.length; k++) {
+          const accIdx = sortedAccountIndices[k]!;
+          const cur = cursors[accIdx]!;
+          if (cur >= loBounds[accIdx]!) {
+            const t = allPrefixes[accIdx]!.times[cur]!;
+            if (t > bestTime) {
+              bestTime = t;
+              bestAcc = accIdx;
+            }
+          }
+        }
+        if (bestAcc === -1) break;
+        const picked = allPrefixes[bestAcc]!.rows[cursors[bestAcc]!]!;
+        cursors[bestAcc]!--;
+        if (step >= offset) {
+          pageRows.push({
+            venue: venueByAccountIndex[bestAcc] ?? null,
+            id: picked.id,
+            time: picked.time,
+            symbol: picked.symbol,
+            kind: picked.kind,
+            amount: picked.amount,
+          });
+        }
+      }
+    } else {
+      const venueOf = (key: string) => accounts[keys.indexOf(key)]?.venue ?? null;
+      const rawRows = sql(`SELECT account, id, time, symbol, kind, amount FROM ledger WHERE account IN (${keys.map(() => '?').join(',')}) AND time>=? AND time<=? ORDER BY time DESC, account, id LIMIT ? OFFSET ?`)
+        .all(...keys, start, body.now, PNL_PAGE_SIZE, offset) as { account: string; id: string; time: number; symbol: string; kind: LedgerKind; amount: string }[];
+      pageRows = rawRows.map(row => ({ venue: venueOf(row.account), id: row.id, time: row.time, symbol: row.symbol, kind: row.kind, amount: row.amount }));
+    }
+    const result = { ...body, entries: { page: shown, pages, total: totalCount, pageSize: PNL_PAGE_SIZE, rows: pageRows } };
     // Bounded: four ranges times the pages viewed lately.
     if (cache.size >= 32) cache.clear();
     cache.set(cacheKey, { version, minute, result });

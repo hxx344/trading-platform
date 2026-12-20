@@ -40,10 +40,15 @@ export function timedOpenCap(spec: NativeTimed, quantity: string, after: string)
 /** Var requires positive slippage room. Keep the opposite leg pinned and round both limits inward. */
 export function timedVarBound(action: Action, [long, short]: [string, string], threshold: string, bps: number): string {
   const numerator = units(short) * units('100'), ratio = units('100') + units(threshold);
+  if (ratio <= 0n || numerator <= 0n) return reject('native_threshold', '价差阈值无效，未发送', 409);
   if (action === 'open') {
     const spreadLimit = numerator / ratio, protection = units(long) * BigInt(10_000 + bps) / 10_000n;
-    return fromUnits(spreadLimit < protection ? spreadLimit : protection);
+    const bound = spreadLimit < protection ? spreadLimit : protection;
+    if (bound <= 0n) return reject('native_threshold', '价差保护限价无效，未发送', 409);
+    return fromUnits(bound);
   }
   const spreadLimit = ceil(numerator, ratio), protection = ceil(units(long) * BigInt(10_000 - bps), 10_000n);
-  return fromUnits(spreadLimit > protection ? spreadLimit : protection);
+  const bound = spreadLimit > protection ? spreadLimit : protection;
+  if (bound <= 0n) return reject('native_threshold', '价差保护限价无效，未发送', 409);
+  return fromUnits(bound);
 }

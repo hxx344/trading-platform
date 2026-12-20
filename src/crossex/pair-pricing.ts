@@ -319,17 +319,19 @@ export function computePairPricing(
 
   let nextB: Decimal;
   if (opening) {
-    if (!fxA || !fxB) {
+    if (pair.ratioMode !== 'qty' && (!fxA || !fxB)) {
       result.errors.push('缺少计价币汇率，无法计算对冲腿数量');
       return result;
     }
-    nextB = computeLegBTargetQty(pair, nextA, new D(qA.mark), new D(qB.mark), fxA, fxB, qB.rule.step);
+    nextB = computeLegBTargetQty(pair, nextA, new D(qA.mark), new D(qB.mark), fxA ?? new D(1), fxB ?? new D(1), qB.rule.step);
   } else {
     if (ownedA.gt(0) && ownedB.gt(0)) {
       const share = nextA.gte(ownedA) ? new D(1) : nextA.div(ownedA);
       nextB = share.eq(1) ? ownedB : down(ownedB.times(share), qB.rule.step);
     } else if (fxA && fxB) {
       nextB = computeLegBTargetQty(pair, nextA, new D(qA.mark), new D(qB.mark), fxA, fxB, qB.rule.step);
+    } else if (pair.ratioMode === 'qty') {
+      nextB = computeLegBTargetQty(pair, nextA, new D(qA.mark), new D(qB.mark), new D(1), new D(1), qB.rule.step);
     } else {
       nextB = new D(0);
     }
@@ -510,9 +512,18 @@ export function computePairPricing(
   const tiersB = (account ? accountRisksFor(account, legB.symbol) : undefined) ?? qB.rule.tiers;
   const existingA = ownedA;
   const existingB = ownedB;
-  const remainingB = opening && fxA && fxB
-    ? computeLegBTargetQty(pair, remaining, new D(qA.mark), new D(qB.mark), fxA, fxB, qB.rule.step)
-    : nextB;
+  let remainingB: Decimal;
+  if (opening) {
+    remainingB = (fxA && fxB) || pair.ratioMode === 'qty'
+      ? computeLegBTargetQty(pair, remaining, new D(qA.mark), new D(qB.mark), effFxA, effFxB, qB.rule.step)
+      : nextB;
+  } else if (ownedA.gt(0) && ownedB.gt(0)) {
+    remainingB = remaining.gte(ownedA) ? ownedB : down(ownedB.times(remaining.div(ownedA)), qB.rule.step);
+  } else if ((fxA && fxB) || pair.ratioMode === 'qty') {
+    remainingB = computeLegBTargetQty(pair, remaining, new D(qA.mark), new D(qB.mark), effFxA, effFxB, qB.rule.step);
+  } else {
+    remainingB = nextB;
+  }
   const addNotA = opening ? remaining.times(qA.mark).times(effFxA) : new D(0);
   const addNotB = opening ? remainingB.times(qB.mark).times(effFxB) : new D(0);
   const totalNotA = (opening ? existingA.plus(remaining) : D.max(0, existingA.minus(remaining))).times(qA.mark).times(effFxA);

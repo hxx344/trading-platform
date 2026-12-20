@@ -93,14 +93,24 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
   }
 
   function monitorFunding(venue: Venue, venueSymbol: string, base: string): LegFundingDetail | null {
+    const currentTime = now();
+    let fallback: LegFundingDetail | null = null;
     for (const q of deps.perpetualQuotes?.() ?? []) {
       if (q.exchange !== venue) continue;
-      if (q.symbol !== venueSymbol && !(q.base === base && q.quoteCurrency === 'USDT' && (q.multiplier ?? 1) === 1 && q.contractKind !== 'quanto')) continue;
-      if (q.fundingRate === null || q.fundingIntervalHours === null || now() - (q.fundingAt ?? q.receivedAt) > MONITOR_FUNDING_MAX_AGE_MS) return null;
+      const exactSymbol = q.symbol === venueSymbol;
+      if (!exactSymbol && !(q.base === base && q.quoteCurrency === 'USDT' && (q.multiplier ?? 1) === 1 && q.contractKind !== 'quanto')) continue;
+      const ts = q.fundingAt ?? q.receivedAt;
+      if (q.fundingRate === null || q.fundingIntervalHours === null || typeof ts !== 'number' || !Number.isFinite(ts)
+        || ts > currentTime + 5_000 || currentTime - ts > MONITOR_FUNDING_MAX_AGE_MS) {
+        continue;
+      }
       const nums = fundingNumbers(q.fundingRate, q.fundingIntervalHours);
-      return nums.rate === null ? null : { ...nums, nextAt: q.nextFundingAt, source: 'monitor' };
+      if (nums.rate === null) continue;
+      const detail: LegFundingDetail = { ...nums, nextAt: q.nextFundingAt, source: 'monitor' };
+      if (exactSymbol) return detail;
+      fallback ??= detail;
     }
-    return null;
+    return fallback;
   }
 
   function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {

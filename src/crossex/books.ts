@@ -95,7 +95,7 @@ function updateSpec(state: SpecState, next: Spec | null, now: number) {
   state.spec = next;
 }
 
-function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, meta: SpecState) {
+function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, meta: SpecState, initialWithdrawn = 0) {
   const info = parseSymbolInfo(targetSymbol);
   const base = info?.base ?? 'KORU';
   const quote = info?.quote ?? 'USDT';
@@ -106,7 +106,7 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
   const bybitTopic = `orderbook.50.${bybitSymbol}`;
   let ws: WebSocket | undefined, book: Book | null = null;
   let change: BookChange | undefined;
-  let lastSequence = -1n, lastUpdate = -1n, lastAt = 0, withdrawn = 0;
+  let lastSequence = -1n, lastUpdate = -1n, lastAt = initialWithdrawn, withdrawn = initialWithdrawn;
   let subscribed: string | undefined, connectedSpec: Spec | undefined;
   let deadline = 0, retry = 1000, retryAt = 0;
   function disconnect() {
@@ -238,6 +238,7 @@ export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl
   const load = marketLoader(fetchImpl);
   const feeds = new Map<string, ReturnType<typeof subscribe>>();
   const specs = new Map<string, SpecState>();
+  const withdrawnHistory = new Map<string, number>();
   let timer: ReturnType<typeof setInterval> | undefined, stopped = false;
 
   const feedKey = (source: Source, sym: string) => `${source}:${sym}`;
@@ -269,10 +270,22 @@ export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl
     const key = feedKey(source, targetSymbol);
     let feed = feeds.get(key);
     if (!feed) {
-      feed = subscribe(source, targetSymbol, socket, meta);
+      feed = subscribe(source, targetSymbol, socket, meta, withdrawnHistory.get(key) ?? 0);
       feeds.set(key, feed);
     }
     return feed.read(now);
+  }
+  function rememberWithdrawn(key: string, atMs: number) {
+    if (atMs <= 0) return;
+    const prev = withdrawnHistory.get(key) ?? 0;
+    const next = Math.max(prev, atMs);
+    withdrawnHistory.delete(key);
+    withdrawnHistory.set(key, next);
+    while (withdrawnHistory.size > 256) {
+      const oldest = withdrawnHistory.keys().next().value;
+      if (oldest === undefined) break;
+      withdrawnHistory.delete(oldest);
+    }
   }
   function prune() {
     const needed = new Set<string>();
@@ -290,6 +303,7 @@ export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl
     }
     for (const [key, feed] of feeds) {
       if (needed.has(key)) continue;
+      rememberWithdrawn(key, feed.withdrawn);
       feed.disconnect();
       feeds.delete(key);
       const specKey = key.startsWith('RPI:') ? 'GATE:' + key.slice(4) : key;
@@ -365,6 +379,7 @@ export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl
     stop() {
       stopped = true;
       for (const [stream, client] of clients) { client.remove(); stream.end(); }
+      withdrawnHistory.clear();
     },
   };
 }

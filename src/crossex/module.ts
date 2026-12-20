@@ -50,7 +50,10 @@ export function crossExModule(service?: CrossExService, books = createBookStream
             ? 'ALL'
             : isVenue(rawVenue) ? rawVenue : (() => { throw new ContractError(400, 'invalid_param', 'venue 参数无效'); })();
           const rawLimit = params.get('limit');
-          const limit = rawLimit ? Math.max(1, Math.min(200, Number(rawLimit) || 80)) : 80;
+          if (rawLimit !== null && (!/^[1-9]\d{0,2}$/.test(rawLimit) || Number(rawLimit) > 200)) {
+            throw new ContractError(400, 'invalid_param', 'limit 须为 1 至 200 的整数');
+          }
+          const limit = rawLimit !== null ? Number(rawLimit) : 80;
           const refresh = params.get('refresh') === '1';
           return { status: 200, body: await active.catalog({ q, venue, limit, refresh }) };
         },

@@ -120,9 +120,9 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number) {
     if (sym === pair.legA.symbol) {
       job.done = new D(job.done).plus(filled).toFixed();
     }
-  }
-  if (isGenericHedgeText(order.text)) {
-    job.batches += 1;
+    if (isGenericHedgeText(order.text)) {
+      job.batches += 1;
+    }
   }
   job.pending = null;
   Object.assign(s, emptyEvidence());

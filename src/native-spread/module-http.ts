@@ -61,12 +61,18 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
     enabled: () => execution.nativeConfigured(),
     routes: [
       { method: 'GET', path: '/api/native-spread/var-session', handle: () => variational ? ok(variational.view()) : noSession },
-      { method: 'POST', path: '/api/native-spread/var-session', handle: async request => variational
-        ? ok(await variational.update(await request.readJson())) : noSession },
-      { method: 'POST', path: '/api/native-spread/var-session/refresh', handle: async request => variational?.refreshNow
-        ? ok(await variational.refreshNow(await request.readJson())) : noSession },
-      { method: 'POST', path: '/api/native-spread/var-session/remove', handle: async request => variational?.remove
-        ? ok(await variational.remove(await request.readJson())) : noSession },
+      { method: 'POST', path: '/api/native-spread/var-session', handle: async request => {
+        session(request);
+        return variational ? ok(await variational.update(await request.readJson())) : noSession;
+      } },
+      { method: 'POST', path: '/api/native-spread/var-session/refresh', handle: async request => {
+        session(request);
+        return variational?.refreshNow ? ok(await variational.refreshNow(await request.readJson())) : noSession;
+      } },
+      { method: 'POST', path: '/api/native-spread/var-session/remove', handle: async request => {
+        session(request);
+        return variational?.remove ? ok(await variational.remove(await request.readJson())) : noSession;
+      } },
       { method: 'GET', path: '/api/native-spread/hl-account', handle: () => hyperliquid ? ok(hyperliquid.view()) : noHyperliquid },
       { method: 'POST', path: '/api/native-spread/hl-account', handle: async request => {
         session(request);
@@ -116,6 +122,7 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
         ok(execution.nativeRequestStatus(await request.readJson(), session(request))) },
       { method: 'GET', path: '/api/native-spread/state', handle: () => ok(execution.nativeState()) },
       { method: 'POST', path: '/api/native-spread/refresh', handle: async request => {
+        session(request);
         exactKeys(await request.readJson(), []);
         return ok(await execution.refreshNativePortfolio({ minIntervalMs: NATIVE_MANUAL_REFRESH_MIN_MS }));
       } },

@@ -108,16 +108,18 @@ export function executionPrices(
       } catch { disconnect(); }
     };
   }
+  const expired = (at: number, now: number, ttl: number) =>
+    !Number.isSafeInteger(at) || at <= 0 || at > now + 1000 || now - at >= ttl;
   function currentSpec(q: Quote) {
     if (!needsBookSpec(q.venue)) return true;
-    return !!q.bookSpec && Date.now() - q.bookSpec.at < 30_000 && (isBookCurrent?.(q) ?? true);
+    return !!q.bookSpec && !expired(q.bookSpec.at, Date.now(), 30_000) && (isBookCurrent?.(q) ?? true);
   }
   function quote(q: Quote | undefined, opening: boolean): Quote | undefined {
     if (!q || !q.rule || q.error) return;
     const key = keyOf(q);
     const depth = books.get(key), mark = marks.get(key), now = Date.now();
-    if (!depth || !mark || now - depth.at >= 1000 || now - mark.markAt >= 12_000 ||
-        now - q.ruleAt >= 30_000 || (opening && (q.capacityError || now - q.capacityAt >= 6000))) return;
+    if (!depth || !mark || expired(depth.at, now, 1000) || expired(mark.markAt, now, 12_000) ||
+        expired(q.ruleAt, now, 30_000) || (opening && (q.capacityError || expired(q.capacityAt, now, 6000)))) return;
     if (!currentSpec({ ...q, at: depth.at, markAt: mark.markAt })) return;
     const { bids, asks } = q.bookSpec && q.bookSpec.value !== '1'
       ? bookDepth(depth.bids, depth.asks, q.bookSpec.value) : depth;
@@ -145,7 +147,7 @@ export function executionPrices(
       if (!gate || !short || keyOf(gate) !== pair.legA.symbol || keyOf(short) !== pair.legB.symbol) return undefined;
       if (maxBookAgeMs < 1000) {
         const now = Date.now();
-        if (now - gate.at >= maxBookAgeMs || now - short.at >= maxBookAgeMs) return undefined;
+        if (expired(gate.at, now, maxBookAgeMs) || expired(short.at, now, maxBookAgeMs)) return undefined;
       }
       return { gate, short };
     },
@@ -165,7 +167,7 @@ export function executionPrices(
         if (!pushed.has(q)) continue;
         const key = keyOf(q);
         const depth = books.get(key), mark = marks.get(key);
-        if (depth !== pushed.get(q) || mark?.mark !== q.mark || Date.now() - q.at >= 1000) {
+        if (depth !== pushed.get(q) || mark?.mark !== q.mark || expired(q.at, Date.now(), 1000)) {
           throw new Error('CrossEx 执行盘口已变化');
         }
       }
@@ -216,8 +218,9 @@ export function executionPrices(
       const gateKey = gate ? keyOf(gate) : 'GATE_FUTURE_KORU_USDT';
       const mark = marks.get(gateKey);
       const short = quote(protection?.short, true);
+      const now = Date.now();
       if (!gate?.rule || !mark || !currentSpec({ ...gate, at: mark.markAt, markAt: mark.markAt }) || !short?.rule || short.venue !== 'BINANCE' ||
-          Date.now() - gate.ruleAt >= 30_000 || Date.now() - mark.markAt >= 12_000) return;
+          expired(gate.ruleAt, now, 30_000) || expired(mark.markAt, now, 12_000)) return;
       return { gate: { ...gate, ...mark }, short };
     },
   };

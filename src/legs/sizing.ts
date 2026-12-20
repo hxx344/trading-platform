@@ -5,7 +5,9 @@ const SCALE = 10n ** 18n;
 
 /** The hedge for a cumulative lead fill, rounded down to the hedge's quantity step. */
 export function proportionalHedge(hedgePlanned: string, leadPlanned: string, leadFilled: string, hedgeStep: string): string {
-  return floorToStep(fromUnits(units(hedgePlanned) * units(leadFilled) / units(leadPlanned)), hedgeStep);
+  const planned = units(leadPlanned);
+  if (planned <= 0n) throw new RangeError('首腿计划数量须为正数');
+  return floorToStep(fromUnits(units(hedgePlanned) * units(leadFilled) / planned), hedgeStep);
 }
 
 /** Splits whole steps evenly and gives leftover steps to the first parts. */
@@ -26,8 +28,9 @@ export const midOf = (bid: string, ask: string): string => fromUnits((units(bid)
  * Zero when not even one step fits; the caller refuses quantities below the contract minimum.
  */
 export function quantityForNotional(notional: string, price: string, instrument: Pick<Instrument, 'contractSize' | 'quantityStep'>): string {
-  const perUnit = units(price) * units(instrument.contractSize) / SCALE, step = units(instrument.quantityStep);
-  if (perUnit <= 0n || step <= 0n) throw new RangeError('价格、合约乘数或数量步长无效');
-  const raw = units(notional) * SCALE / perUnit;
+  const px = units(price), cs = units(instrument.contractSize), step = units(instrument.quantityStep), budget = units(notional);
+  const denom = px * cs;
+  if (px <= 0n || cs <= 0n || denom <= 0n || step <= 0n || budget < 0n) throw new RangeError('价格、合约乘数或数量步长无效');
+  const raw = (budget * SCALE * SCALE) / denom;
   return fromUnits(raw - raw % step);
 }

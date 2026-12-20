@@ -307,6 +307,7 @@ export function summarizeNativePortfolio(
   }
 
   const pairs: NativeSpreadPositionPair[] = [];
+  const pairLegRefs: Array<{ pair: NativeSpreadPositionPair; long: MutableLeg; short: MutableLeg }> = [];
   const pairIndexByBase = new Map<string, number>();
 
   const takeMatch = (long: MutableLeg, short: MutableLeg, rule: NativeRuleSummary | null) => {
@@ -361,7 +362,7 @@ export function summarizeNativePortfolio(
       quoteCurrency: item.row.quoteCurrency,
       marginMode: item.row.marginMode,
     });
-    pairs.push({
+    const builtPair: NativeSpreadPositionPair = {
       id: `${key}:${n}`,
       symbol: pairSymbol,
       base: long.base,
@@ -382,14 +383,26 @@ export function summarizeNativePortfolio(
       ruleId: rule?.id ?? null,
       rulePhase: rule?.phase ?? null,
       canCloseManually,
-    });
+    };
+    pairs.push(builtPair);
+    pairLegRefs.push({ pair: builtPair, long, short });
   };
 
+  const isEquityOnlyVenue = (v: Venue) => v === 'hl-xyz' || v === 'rh-lighter';
   for (const rule of activeRules) {
-    const matchesRuleSymbol = (leg: MutableLeg) => leg.row.symbol === rule.ticket.symbol
-      || (leg.assetClass === 'equity' && `${leg.base}USDT` === rule.ticket.symbol);
-    const longs = rawLegs.filter(leg => (leg.assetClass === 'crypto' || leg.assetClass === 'equity') && leg.tradableNative && matchesRuleSymbol(leg) && leg.row.side === 'long' && leg.account.venue === rule.ticket.longVenue && cmp(leg.rem, '0') > 0);
-    const shorts = rawLegs.filter(leg => (leg.assetClass === 'crypto' || leg.assetClass === 'equity') && leg.tradableNative && matchesRuleSymbol(leg) && leg.row.side === 'short' && leg.account.venue === rule.ticket.shortVenue && cmp(leg.rem, '0') > 0);
+    const equityOnlyRule = isEquityOnlyVenue(rule.ticket.longVenue) || isEquityOnlyVenue(rule.ticket.shortVenue);
+    const matchesRuleSymbol = (leg: MutableLeg) => {
+      if (equityOnlyRule && leg.assetClass !== 'equity') return false;
+      return leg.row.symbol === rule.ticket.symbol
+        || (leg.assetClass === 'equity' && `${leg.base}USDT` === rule.ticket.symbol);
+    };
+    const candLongs = rawLegs.filter(leg => (leg.assetClass === 'crypto' || leg.assetClass === 'equity') && leg.tradableNative && matchesRuleSymbol(leg) && leg.row.side === 'long' && leg.account.venue === rule.ticket.longVenue && cmp(leg.rem, '0') > 0);
+    const candShorts = rawLegs.filter(leg => (leg.assetClass === 'crypto' || leg.assetClass === 'equity') && leg.tradableNative && matchesRuleSymbol(leg) && leg.row.side === 'short' && leg.account.venue === rule.ticket.shortVenue && cmp(leg.rem, '0') > 0);
+    const hasBothSides = candLongs.length > 0 && candShorts.length > 0;
+    const shortClasses = new Set(candShorts.map(s => s.assetClass));
+    const longClasses = new Set(candLongs.map(l => l.assetClass));
+    const longs = hasBothSides ? candLongs.filter(l => shortClasses.has(l.assetClass)) : candLongs;
+    const shorts = hasBothSides ? candShorts.filter(s => longClasses.has(s.assetClass)) : candShorts;
     // Mark single-leg rule ownership even when the opposite leg has zero position, so a residual leg can never be masked as manual.
     for (const long of longs) long.ruleId ??= rule.id;
     for (const short of shorts) short.ruleId ??= rule.id;
@@ -412,14 +425,10 @@ export function summarizeNativePortfolio(
     }
   }
 
-  // Recompute remaining unmatched quantities on pair leg snapshots after all matches settle.
-  const matchedEntries = new Map<string, MutableLeg>();
-  for (const leg of rawLegs) matchedEntries.set(`${leg.assetClass}:${leg.base}:${leg.account.venue}:${leg.account.accountId}:${leg.venueSymbol}:${leg.row.side}:${leg.row.marginMode ?? ''}`, leg);
-  for (const pair of pairs) {
-    const l = matchedEntries.get(`${pair.assetClass}:${pair.base}:${pair.long.venue}:${pair.long.accountId}:${pair.long.venueSymbol}:long:${pair.long.marginMode ?? ''}`);
-    const s = matchedEntries.get(`${pair.assetClass}:${pair.base}:${pair.short.venue}:${pair.short.accountId}:${pair.short.venueSymbol}:short:${pair.short.marginMode ?? ''}`);
-    if (l) pair.long.unmatchedQuantity = l.rem;
-    if (s) pair.short.unmatchedQuantity = s.rem;
+  // Recompute remaining unmatched quantities directly from the exact matched MutableLeg references (immune to masked accountId or split-row key collisions).
+  for (const { pair, long, short } of pairLegRefs) {
+    pair.long.unmatchedQuantity = long.rem;
+    pair.short.unmatchedQuantity = short.rem;
     pair.netQuantity = sub(pair.long.unmatchedQuantity, pair.short.unmatchedQuantity);
   }
 
@@ -528,7 +537,7 @@ async function boundedCall<T>(work: (signal: AbortSignal) => Promise<T>, timeout
     const abort = () => reject(new Error(parentSignal.aborted ? '已取消读取' : `读取超过 ${timeoutMs} 毫秒`));
     if (signal.aborted) { abort(); return; }
     signal.addEventListener('abort', abort, { once: true });
-    work(signal).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    Promise.resolve().then(() => work(signal)).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
   });
 }
 
@@ -616,17 +625,16 @@ export function createNativePortfolio({
   }
 
   const hasUnreadSlot = (targets: readonly AccountSlotState[]) =>
-    targets.some(slot => slot.balance.receivedAt === null && slot.balance.failedAt === null);
+    targets.some(slot =>
+      (slot.balance.receivedAt === null && slot.balance.failedAt === null)
+      || (slot.positions.receivedAt === null && slot.positions.failedAt === null),
+    );
 
   async function refresh({ minIntervalMs = 0 }: { minIntervalMs?: number } = {}): Promise<void> {
     if (lifecycle.signal.aborted) return;
-    if (inFlight) {
+    while (inFlight) {
       await inFlight;
       if (lifecycle.signal.aborted || !hasUnreadSlot(syncSlots())) return;
-      if (inFlight) {
-        await inFlight;
-        return;
-      }
     }
     const targets = syncSlots();
     const hasUnread = hasUnreadSlot(targets);

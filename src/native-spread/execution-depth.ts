@@ -1,5 +1,5 @@
 import { checkQuoteFresh, parseQuote, reject, type OrderSide, type Quote, type Venue } from '../contracts.ts';
-import { cmp, decimal, fromUnits, units } from '../decimal.ts';
+import { decimal, fromUnits, units } from '../decimal.ts';
 import { exchange, type FetchLike } from '../live/http.ts';
 import { isNativeSymbol } from '../live/native-symbol-rules.ts';
 import { list, millis, record } from '../live/values.ts';
@@ -20,20 +20,226 @@ function sequence(value: unknown): number {
   return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : invalid();
 }
 
-function levels(raw: unknown, bids: boolean, previous?: Level[]): Level[] {
-  const side = new Map(previous), changed = new Set<string>();
-  let last: string | undefined;
-  for (const entry of list(raw, '深度', previous ? 100 : 50)) {
-    if (!Array.isArray(entry) || entry.length !== 2) invalid();
-    const price = decimal(entry[0], 'positive'), size = decimal(entry[1], previous ? 'nonnegative' : 'positive');
-    if (changed.has(price) || (!previous && last && (bids ? cmp(price, last) >= 0 : cmp(price, last) <= 0))) invalid();
-    changed.add(price);
-    last = price;
-    if (size !== '0') side.set(price, size);
-    else if (!side.delete(price)) invalid();
+const POW10: readonly bigint[] = Array.from({ length: 19 }, (_, i) => 10n ** BigInt(i));
+const SCALE18 = POW10[18]!;
+
+interface ParsedLevel {
+  price: string;
+  size: string;
+  priceUnits: bigint;
+  sizeUnits: bigint;
+}
+
+interface CompiledSide {
+  readonly levels: Level[];
+  readonly prices: readonly bigint[];
+  readonly sizes: readonly bigint[];
+  readonly cumSizes: readonly bigint[];
+  readonly cumCosts: readonly bigint[];
+}
+
+const compiledSides = new WeakMap<readonly Level[], CompiledSide>();
+
+/** Single-pass ASCII fast path for positive/nonnegative 18-decimal strings; falls back to decimal()+units() on non-canonical forms. */
+function fastParseDecimal(raw: unknown, allowZero: boolean): { text: string; val: bigint } {
+  if (typeof raw !== 'string') {
+    const text = decimal(raw, allowZero ? 'nonnegative' : 'positive');
+    return { text, val: units(text) };
   }
-  if (!side.size || side.size > 50) invalid();
-  return previous ? [...side].sort(([a], [b]) => bids ? cmp(b, a) : cmp(a, b)) : [...side];
+  const len = raw.length;
+  if (len === 0 || len > 32) {
+    const text = decimal(raw, allowZero ? 'nonnegative' : 'positive');
+    return { text, val: units(text) };
+  }
+  let dot = -1;
+  let acc = 0;
+  let digits = 0;
+  let ok = true;
+  for (let i = 0; i < len; i++) {
+    const c = raw.charCodeAt(i);
+    if (c >= 48 && c <= 57) {
+      if (digits < 15) {
+        acc = acc * 10 + (c - 48);
+        digits++;
+      } else {
+        ok = false;
+        break;
+      }
+    } else if (c === 46 && dot === -1 && i > 0 && i < len - 1) {
+      dot = i;
+    } else {
+      ok = false;
+      break;
+    }
+  }
+  if (ok) {
+    const intLen = dot === -1 ? len : dot;
+    const fracLen = dot === -1 ? 0 : len - dot - 1;
+    if (fracLen <= 18) {
+      const val = BigInt(acc) * POW10[18 - fracLen]!;
+      if (val === 0n) {
+        if (!allowZero) {
+          decimal(raw, 'positive');
+        }
+        return { text: '0', val: 0n };
+      }
+      const canonicalInt = intLen === 1 || raw.charCodeAt(0) !== 48;
+      const canonicalFrac = fracLen === 0 || raw.charCodeAt(len - 1) !== 48;
+      if (canonicalInt && canonicalFrac) {
+        return { text: raw, val };
+      }
+      return { text: fromUnits(val), val };
+    }
+  }
+  const text = decimal(raw, allowZero ? 'nonnegative' : 'positive');
+  return { text, val: units(text) };
+}
+
+function compileSide(levelsList: Level[], prices: bigint[], sizes: bigint[]): Level[] {
+  const n = levelsList.length;
+  const cumSizes = new Array<bigint>(n);
+  const cumCosts = new Array<bigint>(n);
+  let sumSize = 0n;
+  let sumCost = 0n;
+  for (let i = 0; i < n; i++) {
+    const sz = sizes[i]!;
+    sumSize += sz;
+    sumCost += prices[i]! * sz;
+    cumSizes[i] = sumSize;
+    cumCosts[i] = sumCost;
+  }
+  compiledSides.set(levelsList, { levels: levelsList, prices, sizes, cumSizes, cumCosts });
+  return levelsList;
+}
+
+function ensureCompiled(side: readonly Level[]): CompiledSide {
+  const hit = compiledSides.get(side);
+  if (hit) return hit;
+  const n = side.length;
+  const prices = new Array<bigint>(n);
+  const sizes = new Array<bigint>(n);
+  const cumSizes = new Array<bigint>(n);
+  const cumCosts = new Array<bigint>(n);
+  let sumSize = 0n;
+  let sumCost = 0n;
+  for (let i = 0; i < n; i++) {
+    const entry = side[i]!;
+    const p = fastParseDecimal(entry[0], false).val;
+    const s = fastParseDecimal(entry[1], false).val;
+    prices[i] = p;
+    sizes[i] = s;
+    sumSize += s;
+    sumCost += p * s;
+    cumSizes[i] = sumSize;
+    cumCosts[i] = sumCost;
+  }
+  const compiled: CompiledSide = { levels: side as Level[], prices, sizes, cumSizes, cumCosts };
+  compiledSides.set(side, compiled);
+  return compiled;
+}
+
+function levels(raw: unknown, bids: boolean, previous?: Level[]): Level[] {
+  const entries = list(raw, '深度', previous ? 100 : 50);
+  if (!previous) {
+    const n = entries.length;
+    if (!n || n > 50) invalid();
+    const out = new Array<Level>(n);
+    const prices = new Array<bigint>(n);
+    const sizes = new Array<bigint>(n);
+    let lastPrice = 0n;
+    for (let i = 0; i < n; i++) {
+      const entry = entries[i];
+      if (!Array.isArray(entry) || entry.length !== 2) invalid();
+      const p = fastParseDecimal(entry[0], false);
+      const s = fastParseDecimal(entry[1], false);
+      if (i > 0 && (bids ? p.val >= lastPrice : p.val <= lastPrice)) invalid();
+      lastPrice = p.val;
+      out[i] = [p.text, s.text];
+      prices[i] = p.val;
+      sizes[i] = s.val;
+    }
+    return compileSide(out, prices, sizes);
+  }
+
+  // Delta fast path: zero-copy reuse when this side has 0 updates in the delta frame.
+  const k = entries.length;
+  if (k === 0) {
+    if (!previous.length || previous.length > 50) invalid();
+    ensureCompiled(previous);
+    return previous;
+  }
+
+  const deltas = new Array<ParsedLevel>(k);
+  for (let i = 0; i < k; i++) {
+    const entry = entries[i];
+    if (!Array.isArray(entry) || entry.length !== 2) invalid();
+    const p = fastParseDecimal(entry[0], false);
+    const s = fastParseDecimal(entry[1], true);
+    deltas[i] = { price: p.text, size: s.text, priceUnits: p.val, sizeUnits: s.val };
+  }
+  if (k > 1) {
+    deltas.sort((a, b) => {
+      if (a.priceUnits === b.priceUnits) return 0;
+      return bids ? (a.priceUnits > b.priceUnits ? -1 : 1) : (a.priceUnits < b.priceUnits ? -1 : 1);
+    });
+    for (let i = 1; i < k; i++) {
+      if (deltas[i]!.priceUnits === deltas[i - 1]!.priceUnits) invalid();
+    }
+  }
+
+  const prev = ensureCompiled(previous);
+  const prevLevels = prev.levels;
+  const prevPrices = prev.prices;
+  const prevSizes = prev.sizes;
+  const m = prevLevels.length;
+
+  const out: Level[] = [];
+  const outPrices: bigint[] = [];
+  const outSizes: bigint[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < k) {
+    const pp = prevPrices[i]!;
+    const dp = deltas[j]!.priceUnits;
+    if (pp === dp) {
+      const ds = deltas[j]!.sizeUnits;
+      if (ds > 0n) {
+        out.push([deltas[j]!.price, deltas[j]!.size]);
+        outPrices.push(dp);
+        outSizes.push(ds);
+      }
+      i++;
+      j++;
+    } else if (bids ? pp > dp : pp < dp) {
+      out.push(prevLevels[i]!);
+      outPrices.push(pp);
+      outSizes.push(prevSizes[i]!);
+      i++;
+    } else {
+      const ds = deltas[j]!.sizeUnits;
+      if (ds === 0n) invalid();
+      out.push([deltas[j]!.price, deltas[j]!.size]);
+      outPrices.push(dp);
+      outSizes.push(ds);
+      j++;
+    }
+  }
+  while (i < m) {
+    out.push(prevLevels[i]!);
+    outPrices.push(prevPrices[i]!);
+    outSizes.push(prevSizes[i]!);
+    i++;
+  }
+  while (j < k) {
+    const ds = deltas[j]!.sizeUnits;
+    if (ds === 0n) invalid();
+    out.push([deltas[j]!.price, deltas[j]!.size]);
+    outPrices.push(deltas[j]!.priceUnits);
+    outSizes.push(ds);
+    j++;
+  }
+  if (!out.length || out.length > 50) invalid();
+  return compileSide(out, outPrices, outSizes);
 }
 
 /** One connection owns each incremental book. REST never seeds or patches it. */
@@ -55,14 +261,99 @@ export function depthFrame(venue: Source, symbol: string, raw: unknown, ws: bool
   const bids = levels(bn && !ws ? data.bids : data.b, true, delta ? previous?.bids : undefined);
   const asks = levels(bn && !ws ? data.asks : data.a, false, delta ? previous?.asks : undefined);
   if (delta && !(data.b as unknown[]).length && !(data.a as unknown[]).length) invalid();
-  if (cmp(bids[0]![0], asks[0]![0]) >= 0) invalid();
+  const bestBid = compiledSides.get(bids)!.prices[0]!;
+  const bestAsk = compiledSides.get(asks)!.prices[0]!;
+  if (bestBid >= bestAsk) invalid();
   return { bids, asks, at, update, seq,
     bidAt: delta && !(data.b as unknown[]).length ? previous!.bidAt : at,
     askAt: delta && !(data.a as unknown[]).length ? previous!.askAt : at };
 }
 
+function parseUnitsOnly(raw: string): bigint {
+  const len = raw.length;
+  if (len > 0 && len <= 32) {
+    let dot = -1;
+    let acc = 0;
+    let digits = 0;
+    let ok = true;
+    for (let i = 0; i < len; i++) {
+      const c = raw.charCodeAt(i);
+      if (c >= 48 && c <= 57) {
+        if (digits < 15) {
+          acc = acc * 10 + (c - 48);
+          digits++;
+        } else {
+          ok = false;
+          break;
+        }
+      } else if (c === 46 && dot === -1 && i > 0 && i < len - 1) {
+        dot = i;
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      const fracLen = dot === -1 ? 0 : len - dot - 1;
+      if (fracLen <= 18) {
+        return BigInt(acc) * POW10[18 - fracLen]!;
+      }
+    }
+  }
+  return fastParseDecimal(raw, true).val;
+}
+
+function formatUnits18(v: bigint): string {
+  const intPart = v / SCALE18;
+  let frac = v % SCALE18;
+  if (frac === 0n) return String(intPart);
+  let width = 18;
+  if (frac % 1_000_000_000n === 0n) {
+    frac /= 1_000_000_000n;
+    width -= 9;
+  }
+  while (frac % 1000n === 0n) {
+    frac /= 1000n;
+    width -= 3;
+  }
+  while (frac % 10n === 0n) {
+    frac /= 10n;
+    width--;
+  }
+  const fracStr = String(frac);
+  return `${intPart}.${fracStr.length < width ? '0'.repeat(width - fracStr.length) + fracStr : fracStr}`;
+}
+
 export function consumeLevels(side: readonly Level[], quantity: string) {
-  const total = units(quantity);
+  const total = parseUnitsOnly(quantity);
+  if (total > 0n) {
+    let compiled = compiledSides.get(side);
+    if (!compiled && side.length > 0) {
+      try {
+        compiled = ensureCompiled(side);
+      } catch {
+        compiled = undefined;
+      }
+    }
+    if (compiled) {
+      const { levels: lvls, prices, cumSizes, cumCosts } = compiled;
+      const n = cumSizes.length;
+      if (n > 0 && cumSizes[n - 1]! >= total) {
+        let lo = 0;
+        let hi = n - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (cumSizes[mid]! < total) lo = mid + 1;
+          else hi = mid;
+        }
+        const prevSize = lo > 0 ? cumSizes[lo - 1]! : 0n;
+        const prevCost = lo > 0 ? cumCosts[lo - 1]! : 0n;
+        const cost = prevCost + prices[lo]! * (total - prevSize);
+        return { worst: lvls[lo]![0], vwap: formatUnits18(cost / total) };
+      }
+      return reject('price_moved', '执行盘口不足以覆盖整批数量，未发送', 409);
+    }
+  }
   let left = total, cost = 0n;
   for (const [price, size] of side) {
     const available = units(size), take = left < available ? left : available;

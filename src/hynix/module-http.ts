@@ -1,3 +1,4 @@
+import { ContractError } from '../contracts.ts';
 import type { ModuleHttp } from '../module-routes.ts';
 
 export interface HynixHttpViews {
@@ -15,8 +16,11 @@ export function hynixHttp(hynix: HynixHttpViews | undefined): ModuleHttp {
     routes: [
       { method: 'GET', path: '/api/hynix/market', handle: () => hynix ? { status: 200, body: hynix.market() } : noHynix },
       { method: 'GET', path: '/api/hynix/state', handle: () => hynix ? { status: 200, body: hynix.state() } : noHynix },
-      { method: 'POST', path: '/api/hynix/balance/settings', handle: async request => hynix?.saveBalanceSettings
-        ? { status: 200, body: hynix.saveBalanceSettings(await request.readJson()) } : noHynix },
+      { method: 'POST', path: '/api/hynix/balance/settings', handle: async request => {
+        if (!hynix?.saveBalanceSettings) return noHynix;
+        if (request.access !== 'session') throw new ContractError(401, 'session', '需要登录');
+        return { status: 200, body: hynix.saveBalanceSettings(await request.readJson()) };
+      } },
     ],
   };
 }

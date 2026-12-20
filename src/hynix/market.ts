@@ -277,9 +277,17 @@ export function createHynixMarket(options: HynixMarketOptions) {
         const entry = bySymbol.get(symbol);
         const longContracts = entry?.long ?? '0', shortContracts = entry?.short ?? '0';
         const hasPos = !isZero(longContracts) || !isZero(shortContracts);
-        const contractSize = entry?.contractSize ?? rules.get(`${venue}:${symbol}`)?.rules?.contractSize ?? null;
+        const slotEntry = rules.get(`${venue}:${symbol}`);
+        const staleErr = entry?.contractSize === undefined ? staleRulesError(slotEntry, time) : null;
+        const contractSize = entry?.contractSize ?? (staleErr === null ? slotEntry?.rules?.contractSize ?? null : null);
         if (hasPos && contractSize === null) {
-          throw new ContractError(503, 'rebalance_cross_unavailable', `${VENUE_NAMES[venue]} ${symbol} 合约规则未读到，无法核对跨所海力士持仓`);
+          throw new ContractError(
+            503,
+            'rebalance_cross_unavailable',
+            staleErr
+              ? `${VENUE_NAMES[venue]} ${symbol} 合约规则已过期（${staleErr}），无法核对跨所海力士持仓`
+              : `${VENUE_NAMES[venue]} ${symbol} 合约规则未读到，无法核对跨所海力士持仓`,
+          );
         }
         built[symbol] = {
           long: !isZero(longContracts) ? mul(longContracts, contractSize!) : '0',

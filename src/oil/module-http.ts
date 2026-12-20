@@ -1,5 +1,6 @@
 import { ContractError } from '../contracts.ts';
 import type { ModuleHttp } from '../module-routes.ts';
+import { PNL_RANGES } from './pnl.ts';
 
 export interface OilHttpViews {
   market(): unknown;
@@ -29,13 +30,21 @@ export function oilHttp(oil: OilHttpViews | undefined): ModuleHttp {
       { method: 'GET', path: '/api/oil/state', handle: () => oil ? ok(oil.state()) : noOil },
       { method: 'GET', path: '/api/oil/pnl', handle: ({ url }) => {
         if (!oil?.pnl) return noOil;
+        const range = url.searchParams.get('range') ?? '7d';
+        if (!Object.hasOwn(PNL_RANGES, range)) {
+          return { status: 400, body: { code: 'invalid_query', message: '区间或页码无效' } };
+        }
         const page = Number(url.searchParams.get('page') ?? '0');
-        const result = Number.isSafeInteger(page) && page >= 0 && page <= 100_000 ? oil.pnl(url.searchParams.get('range') ?? '7d', page) : null;
+        const result = Number.isSafeInteger(page) && page >= 0 && page <= 100_000 ? oil.pnl(range, page) : null;
         if (result === null) return { status: 400, body: { code: 'invalid_query', message: '区间或页码无效' } };
         return ok(result);
       } },
       { method: 'GET', path: rulePath, handle: () => rules ? ok(rules.view()) : noOil },
-      { method: 'POST', path: rulePath, handle: async request => rules ? ok(rules.create(await request.readJson())) : noOil },
+      { method: 'POST', path: rulePath, handle: async request => {
+        if (!rules) return noOil;
+        if (request.access !== 'session') throw new ContractError(401, 'session', '需要登录');
+        return ok(rules.create(await request.readJson()));
+      } },
       { method: 'POST', path: ruleAction, handle: async request => {
         if (!rules) return noOil;
         const [id, action] = request.params;

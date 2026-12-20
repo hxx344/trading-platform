@@ -73,8 +73,9 @@ export function createMarketReader({ connectors, accounts, symbols, now = Date.n
       const epoch = marketEpoch?.();
       const earliestPushAt = Math.max(origins.get(target)?.sourceTime ?? -Infinity, target.receivedAt ?? -Infinity, target.failedAt ?? -Infinity);
       if (book && (!marketEpoch || epoch) && book.at >= earliestPushAt) {
+        const effectiveAt = Math.min(book.at, now());
         origins.set(target, { epoch, sourceTime: book.at });
-        Object.assign(target, { bid: book.bid, ask: book.ask, receivedAt: book.at, sourceAt: book.at, source: 'pushed', error: null });
+        Object.assign(target, { bid: book.bid, ask: book.ask, receivedAt: book.at, sourceAt: effectiveAt, source: 'pushed', error: null });
         return;
       }
       const startedAt = now();

@@ -488,6 +488,18 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
   const varFundingCache = new Map<string, { funding: LegFundingDetail; expiresAt: number }>();
   let varStatsCache: { listings: Map<string, VarStatsListing>; quotes: Map<string, VarListingQuotes>; fetchedAt: number; expiresAt: number } | null = null;
 
+  function pruneTimedCache<V extends { expiresAt: number }>(cache: Map<string, V>, nowMs: number, maxEntries = 256): void {
+    if (cache.size <= maxEntries) return;
+    for (const [k, v] of cache) {
+      if (nowMs >= v.expiresAt) cache.delete(k);
+    }
+    while (cache.size > maxEntries) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+
   async function publicJson(url: string, signal: AbortSignal, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
     const reply = await exchange(fetchImpl, timeoutMs, {
       url,
@@ -1060,11 +1072,16 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     if (parsedBids[0] && parsedAsks[0] && parsedBids[0].priceNum < parsedAsks[0].priceNum) {
       bid = parsedBids[0].price;
       ask = parsedAsks[0].price;
-    } else if (monitor && monitor.bid !== null && monitor.ask !== null && monitor.bid < monitor.ask && (!bid || !ask)) {
-      bid = formatPriceNumber(monitor.bid);
-      ask = formatPriceNumber(monitor.ask);
-      quoteTime = quoteTime ?? monitor.bidAskAt ?? monitor.receivedAt;
-      quoteSource = quoteSource ?? '监控实时流';
+    } else if (!bid || !ask) {
+      // REST L2 returned empty or crossed levels; clear its timestamp/source so stale monitor fallback cannot spoof freshness.
+      quoteTime = null;
+      quoteSource = null;
+      if (monitor && monitor.bid !== null && monitor.ask !== null && monitor.bid < monitor.ask) {
+        bid = formatPriceNumber(monitor.bid);
+        ask = formatPriceNumber(monitor.ask);
+        quoteTime = monitor.bidAskAt ?? monitor.receivedAt;
+        quoteSource = '监控实时流';
+      }
     }
 
     const bestBidNum = parsedBids[0]?.priceNum ?? (bid ? Number(bid) : null);
@@ -1117,7 +1134,13 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const topBids = parsedBids.slice(0, 10).map(({ price, quantity, notionalUsd }) => ({ price, quantity, notionalUsd }));
     const topAsks = parsedAsks.slice(0, 10).map(({ price, quantity, notionalUsd }) => ({ price, quantity, notionalUsd }));
     const spreadStats = computeSpreadPairStats(bid, ask);
-    const quoteStale = quoteTime === null ? true : now() - quoteTime > CEX_STALE_MS;
+    const currentNow = now();
+    pruneTimedCache(instrumentCache, currentNow);
+    pruneTimedCache(positionCache, currentNow);
+    pruneTimedCache(varFundingCache, currentNow);
+    const quoteStale = quoteTime === null || !Number.isFinite(quoteTime)
+      ? true
+      : (quoteTime > currentNow + 5_000 || currentNow - quoteTime > CEX_STALE_MS);
 
     return {
       side,

@@ -489,8 +489,9 @@ function addRisk(input: ComputeRebalanceInput, q: Quote, qty: Decimal, limit: De
   const lev = accountLevFor(account, q.symbol);
   const tiers = accountRisksFor(account, q.symbol) ?? q.rule.tiers;
   const cap = computeSafeTierCapUsd(tiers, lev, accountMaxLevFor(account, q.symbol));
-  const rate = fxRateForCoin('USDT', account.assetPrices);
-  if (!rate) return '缺少 USDT 估值';
+  const quoteCoin = quoteCoinOf(q.symbol);
+  const rate = fxRateForCoin(quoteCoin, account.assetPrices);
+  if (!rate) return `缺少 ${quoteCoin ?? '计价币'} 估值`;
   const worst = D.max(q.mark, limit, q.bid ?? 0).times(qty).times(rate);
   const total = held.times(q.mark).times(rate).plus(worst);
   if (!lev || !cap || total.gt(cap) || (q.capacity != null && worst.gt(q.capacity))) return '最坏成交额超过档位或开仓容量';
@@ -523,7 +524,10 @@ function repairMetrics(input: ComputeRebalanceInput, base: RebalanceMetrics, rep
   const held = useA ? a : b;
   const other = useA ? b : a;
   const max = reduceOnly ? (other.isZero() ? held : D.max(0, held.minus(rule.min))) : new D(rule.maxLimit);
-  const usdPrice = new D(q.mark).mul(fxRateForCoin('USDT', input.account?.assetPrices)!);
+  const quoteCoin = quoteCoinOf(target.symbol);
+  const fx = fxRateForCoin(quoteCoin, input.account?.assetPrices);
+  if (!fx) return fail(`缺少 ${quoteCoin ?? '计价币'} 折 USD 实时估值`);
+  const usdPrice = new D(q.mark).mul(fx);
   const required = reduceOnly && other.isZero() ? held : gap.abs().div(useA ? 3 : 1).div(usdPrice);
   const qty = down(D.min(required, max, rule.maxLimit), rule.step);
   if (!qty.gt(0) || qty.lt(rule.min) || (!reduceOnly && rule.minNotional != null && qty.mul(D.min(px, q.ask)).lt(rule.minNotional))) {
@@ -1117,7 +1121,10 @@ export async function executeRebalance(
       conflict: false,
       reads: 0,
       baseOwned: ownedQtyFor(book.state, metrics.targetSymbol),
-      ...(koreaPair(pair) ? { usdtUsd: fxRateForCoin('USDT', account.assetPrices)! } : {}),
+      ...(koreaPair(pair) ? (() => {
+        const fx = fxRateForCoin(quoteCoinOf(metrics.targetSymbol!), account.assetPrices);
+        return fx ? { usdtUsd: fx } : {};
+      })() : {}),
       action: metrics.action,
       nyDate: metrics.nyDate,
       auto,

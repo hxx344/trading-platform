@@ -81,7 +81,7 @@ export function createCatalog(fetchImpl: typeof fetch = fetch) {
 
   async function load(force = false): Promise<{ at: number; items: CatalogItem[]; stale: boolean }> {
     const now = Date.now();
-    if (!force && cached && now - cached.at < CATALOG_TTL_MS) {
+    if (!force && cached && now >= cached.at && now - cached.at < CATALOG_TTL_MS) {
       return { at: cached.at, items: cached.items, stale: false };
     }
     if (!inFlight) {
@@ -134,7 +134,10 @@ export function createCatalog(fetchImpl: typeof fetch = fetch) {
     const { at, items, stale } = await load(Boolean(query.refresh));
     const rawQ = (query.q ?? '').trim().toUpperCase();
     const tokens = rawQ ? rawQ.split(/[\s_/:-]+/).filter(Boolean) : [];
-    const limit = Math.max(1, Math.min(200, Math.floor(query.limit ?? 80)));
+    const rawLimit = query.limit;
+    const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+      : 80;
 
     const filtered: CatalogItem[] = [];
     for (const item of items) {

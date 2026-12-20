@@ -193,6 +193,23 @@ export function combineFeeSummaries(items: readonly FeeSummary[]): FeeSummary {
   if (!items.length) {
     return { byCoin: {}, complete: true, hasNonUsdt: false, hasUnknownCoin: false, unknownCoinAmount: null };
   }
+  if (items.length === 2) {
+    const a = items[0]!;
+    const b = items[1]!;
+    if (!a.hasUnknownCoin && !b.hasUnknownCoin && !a.hasNonUsdt && !b.hasNonUsdt) {
+      const ua = a.byCoin.USDT;
+      const ub = b.byCoin.USDT;
+      if (ua === undefined && ub === undefined) {
+        return { byCoin: {}, complete: a.complete && b.complete, hasNonUsdt: false, hasUnknownCoin: false, unknownCoinAmount: null };
+      }
+      if (ua !== undefined && ub === undefined) {
+        return { byCoin: { USDT: ua }, complete: a.complete && b.complete, hasNonUsdt: false, hasUnknownCoin: false, unknownCoinAmount: null };
+      }
+      if (ua === undefined && ub !== undefined) {
+        return { byCoin: { USDT: ub }, complete: a.complete && b.complete, hasNonUsdt: false, hasUnknownCoin: false, unknownCoinAmount: null };
+      }
+    }
+  }
   const coins = new Map<string, Dec>();
   let complete = true;
   let hasUnknownCoin = false;
@@ -275,10 +292,230 @@ function toPublicLeg(leg: InternalLeg, reason?: UnmatchedReason): LegExecution {
 }
 
 function pairPenalty(gate: InternalLeg, short: InternalLeg): number | null {
-  if (!gate.qtyDec.eq(short.qtyDec)) return null;
+  if (gate.qty !== short.qty && !gate.qtyDec.eq(short.qtyDec)) return null;
   const delta = short.at - gate.at;
   if (delta < -MAX_PAIR_BACKWARD_MS || delta > MAX_PAIR_FORWARD_MS) return null;
   return delta >= 0 ? delta : Math.abs(delta) * 4 + 1000;
+}
+
+function buildPairedExecution(
+  action: 'open' | 'close',
+  gate: InternalLeg,
+  short: InternalLeg,
+  linked?: MakerMode | 'fok',
+  hedgeOrderType?: OrderType,
+): PairedExecution {
+  const buy = action === 'open' ? gate.notionalDec : short.notionalDec;
+  const sell = action === 'open' ? short.notionalDec : gate.notionalDec;
+  const spreadLossDec = buy.minus(sell);
+  const spreadPnlDec = sell.minus(buy);
+  const spreadBpsDec = spreadPnlDec.div(buy).mul(10_000).toDecimalPlaces(8);
+  const fee = combineFeeSummaries([gate.fee, short.fee]);
+  const quoteCoin = gate.quoteCoin ?? short.quoteCoin ?? 'USDT';
+  const nonUsdtQuote = quoteCoin !== 'USDT';
+  const feeReason = feeUnavailableReason(fee);
+  const reason: CostUnavailableReason | null = nonUsdtQuote ? 'non-usdt-quote' : feeReason;
+  const totalCostUsdt = !nonUsdtQuote && reason === null
+    ? normalizeZero(spreadLossDec.plus(fee.byCoin.USDT ?? '0'))
+    : null;
+
+  // Label only the module's own FOK references. Other historical time matches
+  // need not come from this execution mode.
+  const mode = linked ?? (fokReference.test(gate.text ?? '') && fokReference.test(short.text ?? '') ? 'fok' : undefined);
+  return {
+    ...(mode ? { mode } : {}),
+    ...(hedgeOrderType ? { hedgeOrderType } : {}),
+    ...(nonUsdtQuote ? { quoteCoin } : {}),
+    id: `${action}:${gate.key}:${short.key}`,
+    action,
+    shortVenue: short.venue as ShortVenue,
+    at: Math.max(gate.at, short.at),
+    gapMs: short.at - gate.at,
+    qty: gate.qty,
+    gatePrice: gate.vwap,
+    shortPrice: short.vwap,
+    buyNotional: normalizeZero(buy),
+    sellNotional: normalizeZero(sell),
+    spreadBps: normalizeZero(spreadBpsDec),
+    spreadLoss: normalizeZero(spreadLossDec),
+    spreadPnl: normalizeZero(spreadPnlDec),
+    fee,
+    totalCostUsdt,
+    costUnavailableReason: reason,
+    gate: toPublicLeg(gate),
+    short: toPublicLeg(short),
+  };
+}
+
+function matchComponentBanded(
+  action: 'open' | 'close',
+  gates: readonly InternalLeg[],
+  shorts: readonly InternalLeg[],
+  pairsOut: PairedExecution[],
+  unmatchedOut: LegExecution[],
+): void {
+  const n = gates.length;
+  const m = shorts.length;
+  if (n === 0) {
+    for (let j = 0; j < m; j++) unmatchedOut.push(toPublicLeg(shorts[j]!, 'unpaired'));
+    return;
+  }
+  if (m === 0) {
+    for (let i = 0; i < n; i++) unmatchedOut.push(toPublicLeg(gates[i]!, 'unpaired'));
+    return;
+  }
+  if (n === 1 && m === 1) {
+    if (pairPenalty(gates[0]!, shorts[0]!) !== null) {
+      pairsOut.push(buildPairedExecution(action, gates[0]!, shorts[0]!));
+    } else {
+      unmatchedOut.push(toPublicLeg(gates[0]!, 'unpaired'), toPublicLeg(shorts[0]!, 'unpaired'));
+    }
+    return;
+  }
+
+  // Monotonic time-window banded DP over [loJ[i], hiJ[i]] (1-based j indices).
+  const loJ = new Int32Array(n + 1);
+  const hiJ = new Int32Array(n + 1);
+  const prefixEndCount = new Int32Array(n + 1);
+  const prefixEndCost = new Float64Array(n + 1);
+  const bandCounts: Array<Int32Array | null> = new Array(n + 1).fill(null);
+  const bandCosts: Array<Float64Array | null> = new Array(n + 1).fill(null);
+  const bandChoices: Array<Uint8Array | null> = new Array(n + 1).fill(null);
+
+  let curLo = 1;
+  let curHi = 0;
+  for (let i = 1; i <= n; i++) {
+    const gAt = gates[i - 1]!.at;
+    const minS = gAt - MAX_PAIR_BACKWARD_MS;
+    const maxS = gAt + MAX_PAIR_FORWARD_MS;
+    while (curLo <= m && shorts[curLo - 1]!.at < minS) curLo++;
+    if (curHi < curLo - 1) curHi = curLo - 1;
+    while (curHi + 1 <= m && shorts[curHi]!.at <= maxS) curHi++;
+    loJ[i] = curLo;
+    hiJ[i] = curHi;
+  }
+
+  const getCountCost = (r: number, col: number): [number, number] => {
+    if (r <= 0 || col <= 0 || loJ[1]! > col) return [0, 0];
+    let k = r;
+    if (loJ[k]! > col) {
+      let lo = 1;
+      let hi = r - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >>> 1;
+        if (loJ[mid]! <= col) lo = mid;
+        else hi = mid - 1;
+      }
+      k = lo;
+    }
+    const rowLo = loJ[k]!;
+    const rowHi = hiJ[k]!;
+    if (col <= rowHi) {
+      const idx = col - rowLo;
+      return [bandCounts[k]![idx]!, bandCosts[k]![idx]!];
+    }
+    return [prefixEndCount[k]!, prefixEndCost[k]!];
+  };
+
+  for (let i = 1; i <= n; i++) {
+    const startJ = loJ[i]!;
+    const endJ = hiJ[i]!;
+    if (startJ > endJ) {
+      prefixEndCount[i] = prefixEndCount[i - 1]!;
+      prefixEndCost[i] = prefixEndCost[i - 1]!;
+      continue;
+    }
+    const width = endJ - startJ + 1;
+    const rCount = new Int32Array(width);
+    const rCost = new Float64Array(width);
+    const rChoice = new Uint8Array(width);
+    bandCounts[i] = rCount;
+    bandCosts[i] = rCost;
+    bandChoices[i] = rChoice;
+
+    let [leftCount, leftCost] = getCountCost(i - 1, startJ - 1);
+    const gateLeg = gates[i - 1]!;
+    for (let j = startJ; j <= endJ; j++) {
+      const idx = j - startJ;
+      const [upCount, upCost] = getCountCost(i - 1, j);
+      let bestCount = upCount;
+      let bestCost = upCost;
+      let bestChoice = 1;
+
+      if (leftCount > bestCount || (leftCount === bestCount && leftCost < bestCost)) {
+        bestCount = leftCount;
+        bestCost = leftCost;
+        bestChoice = 2;
+      }
+
+      const penalty = pairPenalty(gateLeg, shorts[j - 1]!);
+      if (penalty !== null) {
+        const [diagCount, diagCost] = getCountCost(i - 1, j - 1);
+        const candCount = diagCount + 1;
+        const candCost = diagCost + penalty;
+        if (candCount > bestCount || (candCount === bestCount && candCost < bestCost)) {
+          bestCount = candCount;
+          bestCost = candCost;
+          bestChoice = 3;
+        }
+      }
+
+      rCount[idx] = bestCount;
+      rCost[idx] = bestCost;
+      rChoice[idx] = bestChoice;
+      leftCount = bestCount;
+      leftCost = bestCost;
+    }
+
+    const prevEndCount = prefixEndCount[i - 1]!;
+    const prevEndCost = prefixEndCost[i - 1]!;
+    const lastCount = rCount[width - 1]!;
+    const lastCost = rCost[width - 1]!;
+    if (lastCount > prevEndCount || (lastCount === prevEndCount && lastCost < prevEndCost)) {
+      prefixEndCount[i] = lastCount;
+      prefixEndCost[i] = lastCost;
+    } else {
+      prefixEndCount[i] = prevEndCount;
+      prefixEndCost[i] = prevEndCost;
+    }
+  }
+
+  const matchedGate = new Uint8Array(n);
+  const matchedShort = new Uint8Array(m);
+  let i = n;
+  let j = m;
+  while (i > 0 && j > 0) {
+    const startJ = loJ[i]!;
+    const endJ = hiJ[i]!;
+    if (j < startJ) {
+      i--;
+    } else if (j > endJ) {
+      const [c1, cost1] = getCountCost(i - 1, j);
+      const [c2, cost2] = getCountCost(i, j - 1);
+      if (c2 > c1 || (c2 === c1 && cost2 < cost1)) j--;
+      else i--;
+    } else {
+      const c = bandChoices[i]![j - startJ]!;
+      if (c === 3) {
+        matchedGate[i - 1] = 1;
+        matchedShort[j - 1] = 1;
+        pairsOut.push(buildPairedExecution(action, gates[i - 1]!, shorts[j - 1]!));
+        i--;
+        j--;
+      } else if (c === 1) {
+        i--;
+      } else {
+        j--;
+      }
+    }
+  }
+
+  for (let idx = 0; idx < n; idx++) {
+    if (!matchedGate[idx]) unmatchedOut.push(toPublicLeg(gates[idx]!, 'unpaired'));
+  }
+  for (let idx = 0; idx < m; idx++) {
+    if (!matchedShort[idx]) unmatchedOut.push(toPublicLeg(shorts[idx]!, 'unpaired'));
+  }
 }
 
 function matchSameQty(
@@ -290,120 +527,56 @@ function matchSameQty(
 ): { pairs: PairedExecution[]; unmatched: LegExecution[] } {
   if (!gateLegs.length) return { pairs: [], unmatched: shortLegs.map(leg => toPublicLeg(leg, 'unpaired')) };
   if (!shortLegs.length) return { pairs: [], unmatched: gateLegs.map(leg => toPublicLeg(leg, 'unpaired')) };
-  const gates = [...gateLegs].sort((a, b) => a.at - b.at || a.key.localeCompare(b.key));
-  const shorts = [...shortLegs].sort((a, b) => a.at - b.at || a.key.localeCompare(b.key));
+  if (linked && gateLegs.length === 1 && shortLegs.length === 1) {
+    return { pairs: [buildPairedExecution(action, gateLegs[0]!, shortLegs[0]!, linked, hedgeOrderType)], unmatched: [] };
+  }
+  const gates = gateLegs.length > 1
+    ? [...gateLegs].sort((a, b) => a.at - b.at || a.key.localeCompare(b.key))
+    : gateLegs;
+  const shorts = shortLegs.length > 1
+    ? [...shortLegs].sort((a, b) => a.at - b.at || a.key.localeCompare(b.key))
+    : shortLegs;
+
+  if (linked) {
+    const k = Math.min(gates.length, shorts.length);
+    const pairs: PairedExecution[] = [];
+    for (let idx = k - 1; idx >= 0; idx--) {
+      pairs.push(buildPairedExecution(action, gates[idx]!, shorts[idx]!, linked, hedgeOrderType));
+    }
+    const unmatched: LegExecution[] = [];
+    for (let idx = k; idx < gates.length; idx++) unmatched.push(toPublicLeg(gates[idx]!, 'unpaired'));
+    for (let idx = k; idx < shorts.length; idx++) unmatched.push(toPublicLeg(shorts[idx]!, 'unpaired'));
+    return { pairs, unmatched };
+  }
+
+  // Partition sorted timelines into disconnected components with zero cross-window edges, then solve each via banded DP.
   const n = gates.length;
   const m = shorts.length;
-
-  const count: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
-  const cost: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
-  // 1 = skip gate[i-1], 2 = skip short[j-1], 3 = match (i-1, j-1)
-  const choice: Uint8Array[] = Array.from({ length: n + 1 }, () => new Uint8Array(m + 1));
-
-  for (let i = 1; i <= n; i++) choice[i][0] = 1;
-  for (let j = 1; j <= m; j++) choice[0][j] = 2;
-
-  for (let i = 1; i <= n; i++) {
-    for (let j = 1; j <= m; j++) {
-      let bestCount = count[i - 1][j];
-      let bestCost = cost[i - 1][j];
-      let bestChoice = 1;
-
-      if (count[i][j - 1] > bestCount || (count[i][j - 1] === bestCount && cost[i][j - 1] < bestCost)) {
-        bestCount = count[i][j - 1];
-        bestCost = cost[i][j - 1];
-        bestChoice = 2;
-      }
-
-      const penalty = linked ? 0 : pairPenalty(gates[i - 1], shorts[j - 1]);
-      if (penalty !== null) {
-        const candCount = count[i - 1][j - 1] + 1;
-        const candCost = cost[i - 1][j - 1] + penalty;
-        if (candCount > bestCount || (candCount === bestCount && candCost < bestCost)) {
-          bestCount = candCount;
-          bestCost = candCost;
-          bestChoice = 3;
-        }
-      }
-
-      count[i][j] = bestCount;
-      cost[i][j] = bestCost;
-      choice[i][j] = bestChoice;
-    }
-  }
-
-  const matchedGate = new Set<number>();
-  const matchedShort = new Set<number>();
-  const matchedPairs: Array<[InternalLeg, InternalLeg]> = [];
-
-  let i = n;
-  let j = m;
-  while (i > 0 && j > 0) {
-    const c = choice[i][j];
-    if (c === 3) {
-      matchedGate.add(i - 1);
-      matchedShort.add(j - 1);
-      matchedPairs.push([gates[i - 1], shorts[j - 1]]);
-      i--;
-      j--;
-    } else if (c === 1) {
-      i--;
-    } else {
-      j--;
-    }
-  }
-
-  const pairs: PairedExecution[] = matchedPairs.map(([gate, short]) => {
-    const buy = action === 'open' ? gate.notionalDec : short.notionalDec;
-    const sell = action === 'open' ? short.notionalDec : gate.notionalDec;
-    const spreadLossDec = buy.minus(sell);
-    const spreadPnlDec = sell.minus(buy);
-    const spreadBpsDec = spreadPnlDec.div(buy).mul(10_000).toDecimalPlaces(8);
-    const fee = combineFeeSummaries([gate.fee, short.fee]);
-    const quoteCoin = gate.quoteCoin ?? short.quoteCoin ?? 'USDT';
-    const nonUsdtQuote = quoteCoin !== 'USDT';
-    const feeReason = feeUnavailableReason(fee);
-    const reason: CostUnavailableReason | null = nonUsdtQuote ? 'non-usdt-quote' : feeReason;
-    const totalCostUsdt = !nonUsdtQuote && reason === null
-      ? normalizeZero(spreadLossDec.plus(fee.byCoin.USDT ?? '0'))
-      : null;
-
-    // Label only the module's own FOK references. Other historical time matches
-    // need not come from this execution mode.
-    const mode = linked ?? (fokReference.test(gate.text ?? '') && fokReference.test(short.text ?? '') ? 'fok' : undefined);
-    return {
-      ...(mode ? { mode } : {}),
-      ...(hedgeOrderType ? { hedgeOrderType } : {}),
-      ...(nonUsdtQuote ? { quoteCoin } : {}),
-      id: `${action}:${gate.key}:${short.key}`,
-      action,
-      shortVenue: short.venue as ShortVenue,
-      at: Math.max(gate.at, short.at),
-      gapMs: short.at - gate.at,
-      qty: gate.qty,
-      gatePrice: gate.vwap,
-      shortPrice: short.vwap,
-      buyNotional: normalizeZero(buy),
-      sellNotional: normalizeZero(sell),
-      spreadBps: normalizeZero(spreadBpsDec),
-      spreadLoss: normalizeZero(spreadLossDec),
-      spreadPnl: normalizeZero(spreadPnlDec),
-      fee,
-      totalCostUsdt,
-      costUnavailableReason: reason,
-      gate: toPublicLeg(gate),
-      short: toPublicLeg(short),
-    };
-  });
-
+  const pairs: PairedExecution[] = [];
   const unmatched: LegExecution[] = [];
-  for (let idx = 0; idx < n; idx++) {
-    if (!matchedGate.has(idx)) unmatched.push(toPublicLeg(gates[idx], 'unpaired'));
+  let gStart = 0;
+  let sStart = 0;
+  let gIdx = 0;
+  let sIdx = 0;
+  while (gIdx < n || sIdx < m) {
+    if (gIdx < n && (sIdx >= m || gates[gIdx]!.at <= shorts[sIdx]!.at)) {
+      gIdx++;
+    } else {
+      sIdx++;
+    }
+    const maxG = gIdx > gStart ? gates[gIdx - 1]!.at : -Infinity;
+    const maxS = sIdx > sStart ? shorts[sIdx - 1]!.at : -Infinity;
+    const noFutureShortMatchesPastGate = gIdx === gStart || sIdx >= m || shorts[sIdx]!.at > maxG + MAX_PAIR_FORWARD_MS;
+    const noFutureGateMatchesPastShort = sIdx === sStart || gIdx >= n || gates[gIdx]!.at > maxS + MAX_PAIR_BACKWARD_MS;
+    if (noFutureShortMatchesPastGate && noFutureGateMatchesPastShort) {
+      matchComponentBanded(action, gates.slice(gStart, gIdx), shorts.slice(sStart, sIdx), pairs, unmatched);
+      gStart = gIdx;
+      sStart = sIdx;
+    }
   }
-  for (let idx = 0; idx < m; idx++) {
-    if (!matchedShort.has(idx)) unmatched.push(toPublicLeg(shorts[idx], 'unpaired'));
+  if (gStart < n || sStart < m) {
+    matchComponentBanded(action, gates.slice(gStart, n), shorts.slice(sStart, m), pairs, unmatched);
   }
-
   return { pairs, unmatched };
 }
 
@@ -458,8 +631,8 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   const hedges = group.filter(l => l !== makerLeg);
   if (!hedges.length || group.some(l => l.incomplete || !l.orderId || live.has(l.orderId))) return;
   const first = hedges[0];
-  if (makerLeg.venue !== 'GATE' && first.venue !== 'GATE') return;
-  const closing = makerLeg.venue === 'GATE' ? makerLeg.side === 'SELL' : first.side === 'SELL';
+  const isGenericBatch = (makerLeg.text ?? '').startsWith('cx-') || hedges.some(h => (h.text ?? '').startsWith('cx-'));
+  if (!isGenericBatch && makerLeg.venue !== 'GATE' && first.venue !== 'GATE') return;
   const makerOrder = orders.get(makerLeg.orderId!);
   const firstOrder = orders.get(first.orderId!);
   const makerSym = makerOrder ? safeRecordSymbol(makerOrder) : makerLeg.resolvedSymbol;
@@ -468,6 +641,10 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   if (!makerBase || !makerQuote) return;
   const firstSym = firstOrder ? safeRecordSymbol(firstOrder) : first.resolvedSymbol;
   if (!firstSym || baseCoinOf(firstSym) !== makerBase || quoteCoinOf(firstSym) !== makerQuote) return;
+  if (makerLeg.venue === first.venue && makerSym === firstSym) return;
+  const closing = isGenericBatch && typeof makerLeg.reduceOnly === 'boolean'
+    ? makerLeg.reduceOnly
+    : (makerLeg.venue === 'GATE' ? makerLeg.side === 'SELL' : first.side === 'SELL');
   if (isMarketOrder(makerOrder)) return;
   const tif = makerOrder?.tif;
   const maker = makerBatch(makerLeg.text ?? '', tif);
@@ -506,8 +683,11 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
     at: Math.max(...hedges.map(h => h.at)), earliestAt: Math.min(...hedges.map(h => h.earliestAt)),
     source: hedges.every(h => h.source === 'trades') ? 'trades' : 'order',
   };
-  const gate = makerLeg.venue === 'GATE' ? makerLeg : hedgeCombined;
-  const short = makerLeg.venue === 'GATE' ? hedgeCombined : makerLeg;
+  const makerIsLongLeg = isGenericBatch
+    ? (closing ? makerLeg.side === 'SELL' : makerLeg.side === 'BUY')
+    : makerLeg.venue === 'GATE';
+  const gate = makerIsLongLeg ? makerLeg : hedgeCombined;
+  const short = makerIsLongLeg ? hedgeCombined : makerLeg;
   const hedgeOrderType: OrderType | undefined = maker
     ? (sawMarket ? 'MARKET' : sawLimitIoc ? 'LIMIT' : undefined)
     : undefined;

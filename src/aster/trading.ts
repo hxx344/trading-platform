@@ -1,7 +1,7 @@
 // Real ASTER trading connector (historically added for Aster 接针; ASTER native-spread / manual tools remain supported).
 // wallet. The ADL methods that served the retired ASTER pairs went with them (docs/pair-removal.md).
 import { VenueError, type CallOptions, type SendOptions, type VenueErrorKind } from '../connector.ts';
-import { cmp, decimal, isZero } from '../decimal.ts';
+import { cmp, decimal, isMultiple, isZero } from '../decimal.ts';
 import { isRecord } from '../live/http.ts';
 import { ShapeError, describe, identifier, list, record } from '../live/values.ts';
 import {
@@ -272,9 +272,13 @@ export function limitMarketRule(row: Record<string, unknown>): Omit<LimitMarketR
   return { tickSize, minPrice, maxPrice, quantityStep, minQuantity, maxQuantity, minNotional };
 }
 
-const SCALE = 18;
-const toUnits = (value: string): bigint => { const [whole, fraction = ''] = value.split('.'); return BigInt(whole! + fraction.padEnd(SCALE, '0').slice(0, SCALE)); };
-const isMultipleOf = (value: string, step: string): boolean => toUnits(value) % toUnits(step) === 0n;
+function isMultipleOf(value: string, step: string): boolean {
+  try {
+    return isMultiple(value, step);
+  } catch (error) {
+    throw new ShapeError(`步长校验失败：${describe(error)}`);
+  }
+}
 export class AsterTradingConnector {
   readonly venue = 'aster' as const;
   readonly capabilities = { transport: 'live' } as const;
@@ -283,6 +287,7 @@ export class AsterTradingConnector {
   private readonly now: () => number;
   private readonly prefixedOrderListeners = new Map<string, Set<(accountId: string, row: LimitOrderReport) => void>>();
   private exchangeInfo: { at: number; symbols: Map<string, Record<string, unknown>> } | null = null;
+  private exchangeInfoInFlight: Promise<Map<string, Record<string, unknown>>> | null = null;
   constructor({ client, credentials, now = Date.now }: AsterTradingOptions) {
     this.client = client; this.credentials = credentials; this.now = now;
   }
@@ -323,6 +328,11 @@ export class AsterTradingConnector {
       if (typeof item.symbol !== 'string' || typeof item.clientOrderId !== 'string') throw new ShapeError('挂单缺少合约或客户订单号');
       const status = ORDER_STATUS[String(item.status ?? 'NEW')];
       if (!status) throw new ShapeError('挂单状态无效');
+      const quantity = num(item.origQty, '委托数量', 'positive');
+      const filledQuantity = num(item.executedQty ?? '0', '成交数量');
+      if (cmp(filledQuantity, quantity) > 0) throw new ShapeError('挂单成交数量超过委托数量');
+      if (status === 'filled' && cmp(filledQuantity, quantity) !== 0) throw new ShapeError('挂单完全成交状态与成交数量不符');
+      if ((status === 'new' || status === 'rejected') && !isZero(filledQuantity)) throw new ShapeError('未成交挂单不应包含成交数量');
       return {
         symbol: item.symbol,
         clientOrderId: item.clientOrderId,
@@ -330,8 +340,8 @@ export class AsterTradingConnector {
         side: sideOf(item.side),
         positionSide: positionSideOf(item.positionSide),
         price: price(item.price, '委托限价'),
-        quantity: num(item.origQty, '委托数量', 'positive'),
-        filledQuantity: num(item.executedQty ?? '0', '成交数量'),
+        quantity,
+        filledQuantity,
         status,
         ...(item.updateTime != null ? { updateTime: time(item.updateTime, '委托更新时间') } : {}),
       };
@@ -506,20 +516,39 @@ export class AsterTradingConnector {
   private async loadExchangeInfo(priority: Priority, signal: AbortSignal): Promise<Map<string, Record<string, unknown>>> {
     const at = this.now();
     if (!this.exchangeInfo || at - this.exchangeInfo.at >= RULE_TTL_MS || at < this.exchangeInfo.at) {
-      const reply = await this.client.public('/fapi/v3/exchangeInfo', {}, 1, priority, signal);
-      const failure = classify(reply, TRANSFER_REJECTIONS, this.client.requestBudget, 'exchangeInfo');
-      if (failure) throw fail(failure, false);
-      const symbols = this.shaped(() => {
-        const map = new Map<string, Record<string, unknown>>();
-        for (const item of list(record(reply.data, '交易规则').symbols, '合约列表', 5_000)) {
-          const row = record(item, '合约规则');
-          if (typeof row.symbol !== 'string' || map.has(row.symbol)) throw new ShapeError('合约规则缺少代码或重复');
-          map.set(row.symbol, row);
+      if (this.exchangeInfoInFlight) {
+        try {
+          return await this.exchangeInfoInFlight;
+        } catch (error) {
+          if (signal.aborted || (this.exchangeInfo && at - this.exchangeInfo.at < RULE_TTL_MS && at >= this.exchangeInfo.at)) {
+            throw error;
+          }
         }
-        return map;
-      }, false);
-      // Cached for RULE_TTL_MS from the read's start; a failed or malformed read is never cached.
-      this.exchangeInfo = { at, symbols };
+      }
+      const task = (async () => {
+        const startedAt = this.now();
+        const reply = await this.client.public('/fapi/v3/exchangeInfo', {}, 1, priority, signal);
+        const failure = classify(reply, TRANSFER_REJECTIONS, this.client.requestBudget, 'exchangeInfo');
+        if (failure) throw fail(failure, false);
+        const symbols = this.shaped(() => {
+          const map = new Map<string, Record<string, unknown>>();
+          for (const item of list(record(reply.data, '交易规则').symbols, '合约列表', 5_000)) {
+            const row = record(item, '合约规则');
+            if (typeof row.symbol !== 'string' || map.has(row.symbol)) throw new ShapeError('合约规则缺少代码或重复');
+            map.set(row.symbol, row);
+          }
+          return map;
+        }, false);
+        // Cached for RULE_TTL_MS from the read's start; never let an older concurrent read overwrite a fresher snapshot (L089).
+        if (!this.exchangeInfo || startedAt >= this.exchangeInfo.at) {
+          this.exchangeInfo = { at: startedAt, symbols };
+        }
+        return this.exchangeInfo.symbols;
+      })().finally(() => {
+        if (this.exchangeInfoInFlight === task) this.exchangeInfoInFlight = null;
+      });
+      this.exchangeInfoInFlight = task;
+      return await task;
     }
     return this.exchangeInfo.symbols;
   }

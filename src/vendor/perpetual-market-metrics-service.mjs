@@ -151,6 +151,13 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
       next.set(key, previous && previous.identity === identity && previous.listing === listing
         ? previous : { identity, listing, since: universe ? now : 0 });
     }
+    // A partial feed reset can temporarily omit registered symbols. Retain
+    // their previous boundary, but still require the live catalog in catalogFor.
+    for (const [key, entry] of cache) if (!next.has(key)) {
+      next.set(key, universe?.get(key) ?? {
+        identity: entry.identity, listing: entry.market.listedAt ?? null, since: entry.since,
+      });
+    }
     if (next.size) universe = next;
   }
   function boundary(market, identity) {

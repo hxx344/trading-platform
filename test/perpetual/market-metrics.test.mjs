@@ -484,3 +484,15 @@ test('a cached Gate batch cannot cross a size change during an empty preheat rou
   f.advance(31_000); await f.service.collect(); await f.service.collect();
   for (const leg of Object.values(read().legs)) assert.equal(leg.openInterest.value, 50000);
 });
+
+test('staggered quote recovery does not retire a registered contract with an unchanged directory', async t => {
+  const f = fixture(t);
+  f.read(); await f.service.collect(); assert.equal(f.calls(), 2);
+  const missing = f.quotes.pop();
+  f.service.warm(f.quotes);
+  f.quotes.push(missing);
+  f.advance(30_000); await f.service.collect();
+  assert.equal(f.calls(), 4, 'both legs refresh before any new page registration');
+  f.service.warm(f.quotes);
+  assert.equal(f.service.metrics().cached, 2);
+});

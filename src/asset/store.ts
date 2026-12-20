@@ -273,8 +273,12 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     return database.snapshot(snapshot => {
       const info = importInfo(snapshot), row = info && connectionRow(snapshot, exchange);
       if (!info || !row) return null;
-      const key = lstatSync(keyFile, { bigint: true });
-      return key.isFile() ? { database, importedAt: info.importedAt, encrypted: row.encrypted, keyFile: `${key.dev}:${key.ino}:${key.ctimeNs}` } : null;
+      try {
+        const key = lstatSync(keyFile, { bigint: true });
+        return key.isFile() ? { database, importedAt: info.importedAt, encrypted: row.encrypted, keyFile: `${key.dev}:${key.ino}:${key.ctimeNs}` } : null;
+      } catch {
+        return null;
+      }
     });
   }
   const okxDirectory = createOkxScanDirectory(() => savedConnection('okx'), vault.unseal, fetcher, now);

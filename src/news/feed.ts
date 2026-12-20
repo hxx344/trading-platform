@@ -67,10 +67,25 @@ const key = (item: NewsItem) => item.no !== null ? `n${item.no}` : `p${item.time
 /** 按编号合并，旧的推送条目被同编号的 REST 记录替换；只留最新的 KEEP 条。 */
 function merge(into: Map<string, NewsItem>, items: readonly NewsItem[]): void {
   for (const item of items) {
-    const existing = into.get(key(item));
+    const itemKey = key(item);
+    const existing = into.get(itemKey);
     // 推送条目不覆盖已核对的完整记录。
     if (existing && !existing.pushed && item.pushed) continue;
-    into.set(key(item), item);
+    // 无编号的晚到 WS 推送若与窗口内已核对的 REST 记录同标题，也不再重复插入未核对副本。
+    if (item.pushed && item.no === null) {
+      const title = item.zh ?? item.en;
+      if (title !== null) {
+        let matchedVerified = false;
+        for (const cur of into.values()) {
+          if (!cur.pushed && (cur.zh === title || cur.en === title) && Math.abs(cur.time - item.time) <= TITLE_MATCH_MS) {
+            matchedVerified = true;
+            break;
+          }
+        }
+        if (matchedVerified) continue;
+      }
+    }
+    into.set(itemKey, item);
   }
   if (into.size <= KEEP) return;
   const kept = [...into.values()].sort(newestFirst).slice(0, KEEP);

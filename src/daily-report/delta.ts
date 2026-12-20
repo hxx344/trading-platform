@@ -203,8 +203,11 @@ export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyR
     const rules = isObj(dualLeg.rules) ? dualLeg.rules : null;
     const pnl = isObj(dualLeg.pnl) && dualLeg.pnl.available !== false ? dualLeg.pnl : null;
     const pnlTotals = pnl && isObj(pnl.totals) ? pnl.totals : null;
+    const oilRealized = pnlTotals ? num(pnlTotals.realized) : null;
+    const oilFunding = pnlTotals ? num(pnlTotals.funding) : null;
+    const oilFee = pnlTotals ? num(pnlTotals.fee) : null;
     const oilPnlNetUsd = pnlTotals
-      ? (num(pnlTotals.net) ?? sumFinite([num(pnlTotals.realized), num(pnlTotals.funding), num(pnlTotals.fee)]))
+      ? (num(pnlTotals.net) ?? (oilRealized !== null && oilFunding !== null && oilFee !== null ? round(oilRealized + oilFunding + oilFee, 2) : null))
       : null;
     const oilPnlRange = pnl ? str(pnl.range) : null;
     const oilPnlCurrency = pnl ? str(pnl.currency) : null;

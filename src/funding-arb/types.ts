@@ -60,6 +60,16 @@ export const VENUE_META_MAP: ReadonlyMap<FundingArbVenueId, typeof FUNDING_ARB_V
 export const VENUE_ORDER_MAP: ReadonlyMap<string, number> = new Map(
   FUNDING_ARB_VENUES.map((v, i) => [v.id, i]),
 );
+export const FUNDING_ARB_VENUE_COUNT = FUNDING_ARB_VENUES.length;
+const VENUE_INDEX_LOOKUP: Readonly<Record<FundingArbVenueId, number>> = Object.freeze(
+  Object.assign(
+    Object.create(null) as Record<FundingArbVenueId, number>,
+    Object.fromEntries(FUNDING_ARB_VENUES.map((v, i) => [v.id, i])),
+  ),
+);
+export function venueIndexOf(venue: FundingArbVenueId): number {
+  return VENUE_INDEX_LOOKUP[venue] ?? -1;
+}
 
 export function isFundingArbVenueId(value: unknown): value is FundingArbVenueId {
   return typeof value === 'string' && VENUE_SET.has(value);
@@ -697,69 +707,127 @@ function quantile(sorted: ArrayLike<number>, q: number): number {
   return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
 }
 
-export interface StabilitySampleInput {
-  at: number;
-  longAnn: number;
-  shortAnn: number;
+let stabilityDiffScratch = new Float64Array(1024);
+
+function acquireDiffScratch(n: number): Float64Array {
+  if (n > stabilityDiffScratch.length) {
+    let cap = stabilityDiffScratch.length;
+    while (cap < n) cap <<= 1;
+    stabilityDiffScratch = new Float64Array(cap);
+  }
+  return stabilityDiffScratch;
 }
 
-export interface PairStabilityComputeOptions {
-  source?: FundingArbStabilitySource;
-  refBucketAt?: number;
-  stepHours?: number;
-  minSamples?: number;
-  spanHoursOverride?: number;
+function quickselect(arr: Float64Array, left: number, right: number, k: number): number {
+  let l = left;
+  let r = right;
+  while (r > l) {
+    if (r - l <= 1) {
+      if (arr[l]! > arr[r]!) {
+        const tmp = arr[l]!;
+        arr[l] = arr[r]!;
+        arr[r] = tmp;
+      }
+      return arr[k]!;
+    }
+    const mid = (l + r) >>> 1;
+    let a = arr[l]!;
+    let b = arr[mid]!;
+    let c = arr[r]!;
+    if (a > b) { arr[l] = b; arr[mid] = a; const t = a; a = b; b = t; }
+    if (a > c) { arr[l] = c; arr[r] = a; c = a; }
+    if (b > c) { arr[mid] = c; arr[r] = b; b = c; }
+    arr[mid] = arr[l + 1]!;
+    arr[l + 1] = b;
+    const pivot = b;
+    let i = l + 1;
+    let j = r;
+    for (;;) {
+      do { i++; } while (arr[i]! < pivot);
+      do { j--; } while (arr[j]! > pivot);
+      if (i > j) break;
+      const tmp = arr[i]!;
+      arr[i] = arr[j]!;
+      arr[j] = tmp;
+    }
+    arr[l + 1] = arr[j]!;
+    arr[j] = pivot;
+    if (j >= k) r = j - 1;
+    if (j <= k) l = i;
+  }
+  return arr[k]!;
 }
 
-/**
- * 计算任意有序对 (longVenue, shortVenue) 的带符号历史资金费差稳定性统计。
- * 所有均值/中位数/标准差/翻号基于 d_i = shortAnn - longAnn。
- */
-export function computePairStabilityFromArrays(
-  ats: ArrayLike<number>,
-  longAnns: ArrayLike<number>,
-  shortAnns: ArrayLike<number>,
+function minInRange(arr: Float64Array, from: number, to: number): number {
+  let m = arr[from]!;
+  for (let i = from + 1; i <= to; i++) {
+    const v = arr[i]!;
+    if (v < m) m = v;
+  }
+  return m;
+}
+
+function interpolateAt(vLo: number, vHi: number, pos: number, lo: number): number {
+  return vLo + (vHi - vLo) * (pos - lo);
+}
+
+function computeMedianAndIqrInPlace(buf: Float64Array, n: number, allFinite: boolean): { medianDiff: number; iqrDiff: number | null } {
+  if (n === 1) {
+    return { medianDiff: round6(buf[0]!), iqrDiff: null };
+  }
+  if (!allFinite || n < 8) {
+    const view = buf.subarray(0, n);
+    view.sort();
+    const medianDiff = round6(quantile(view, 0.5));
+    const iqrDiff = n >= 4 ? round6(quantile(view, 0.75) - quantile(view, 0.25)) : null;
+    return { medianDiff, iqrDiff };
+  }
+  const pos50 = (n - 1) * 0.5;
+  const lo50 = Math.floor(pos50);
+  const hi50 = Math.ceil(pos50);
+  const vLo50 = quickselect(buf, 0, n - 1, lo50);
+  const vHi50 = hi50 === lo50 ? vLo50 : minInRange(buf, lo50 + 1, n - 1);
+  const medianDiff = round6(lo50 === hi50 ? vLo50 : interpolateAt(vLo50, vHi50, pos50, lo50));
+
+  const pos25 = (n - 1) * 0.25;
+  const lo25 = Math.floor(pos25);
+  const hi25 = Math.ceil(pos25);
+  const vLo25 = quickselect(buf, 0, lo50 - 1, lo25);
+  const vHi25 = hi25 === lo25 ? vLo25 : minInRange(buf, lo25 + 1, lo50);
+  const q25 = lo25 === hi25 ? vLo25 : interpolateAt(vLo25, vHi25, pos25, lo25);
+
+  const pos75 = (n - 1) * 0.75;
+  const lo75 = Math.floor(pos75);
+  const hi75 = Math.ceil(pos75);
+  const vLo75 = quickselect(buf, lo50 + 1, n - 1, lo75);
+  const vHi75 = hi75 === lo75 ? vLo75 : minInRange(buf, lo75 + 1, n - 1);
+  const q75 = lo75 === hi75 ? vLo75 : interpolateAt(vLo75, vHi75, pos75, lo75);
+
+  return { medianDiff, iqrDiff: round6(q75 - q25) };
+}
+
+function finalizePairStability(
   n: number,
+  sumLong: number,
+  sumShort: number,
+  sumDiff: number,
+  minDiff: number,
+  maxDiff: number,
+  flips: number,
+  posCount: number,
+  negCount: number,
+  maxGapMs: number,
+  firstAt: number,
+  lastAt: number,
+  diffs: Float64Array,
   window: FundingArbWindow,
-  currentNetAnn: number | null = null,
+  currentNetAnn: number | null,
   opts?: PairStabilityComputeOptions,
-): FundingArbPairStability | null {
-  if (n <= 0) return null;
+): FundingArbPairStability {
   const rule = FUNDING_ARB_WINDOW_RULES[window];
   const source: FundingArbStabilitySource = opts?.source ?? 'sampled';
   const stepHours = opts?.stepHours ?? FUNDING_ARB_STEP_MINUTES / 60;
   const minSamples = opts?.minSamples ?? rule.minSamples;
-
-  let sumLong = 0;
-  let sumShort = 0;
-  let sumDiff = 0;
-  let minDiff = Infinity;
-  let maxDiff = -Infinity;
-  const diffs = new Float64Array(n);
-  let lastSign: 1 | -1 | 0 = 0;
-  let flips = 0;
-  let maxGapMs = 0;
-
-  for (let i = 0; i < n; i++) {
-    if (i > 0) maxGapMs = Math.max(maxGapMs, ats[i]! - ats[i - 1]! - stepHours * 3_600_000);
-    const la = longAnns[i]!;
-    const sa = shortAnns[i]!;
-    const rawD = sa - la;
-    const d = Math.abs(rawD) <= 1e-12 ? 0 : rawD;
-    sumLong += la;
-    sumShort += sa;
-    sumDiff += d;
-    diffs[i] = d;
-    if (d < minDiff) minDiff = d;
-    if (d > maxDiff) maxDiff = d;
-    if (d >= FUNDING_ARB_FLIP_DEADBAND_ABS) {
-      if (lastSign === -1) flips++;
-      lastSign = 1;
-    } else if (d <= -FUNDING_ARB_FLIP_DEADBAND_ABS) {
-      if (lastSign === 1) flips++;
-      lastSign = -1;
-    }
-  }
 
   const meanLongAnn = round6(sumLong / n);
   const meanShortAnn = round6(sumShort / n);
@@ -776,12 +844,8 @@ export function computePairStabilityFromArrays(
     stdDiff = round6(Math.sqrt(sq / (n - 1)));
   }
 
-  diffs.sort();
-  const medianDiff = round6(quantile(diffs, 0.5));
-  const iqrDiff = n >= 4 ? round6(quantile(diffs, 0.75) - quantile(diffs, 0.25)) : null;
+  const { medianDiff, iqrDiff } = computeMedianAndIqrInPlace(diffs, n, Number.isFinite(sumDiff));
 
-  const firstAt = ats[0]!;
-  const lastAt = ats[n - 1]!;
   const spanHours = opts?.spanHoursOverride !== undefined
     ? round1(Math.max(0, opts.spanHoursOverride))
     : round1(Math.max(0, lastAt - firstAt) / 3_600_000);
@@ -792,16 +856,10 @@ export function computePairStabilityFromArrays(
 
   let sameDirPct: number | null = null;
   if (dominantDir !== 'flat') {
-    let same = 0;
-    const positiveDir = dominantDir === 'positive';
-    for (let i = 0; i < n; i++) {
-      const d = diffs[i]!;
-      if (positiveDir ? d > 0 : d < 0) same++;
-    }
+    const same = dominantDir === 'positive' ? posCount : negCount;
     sameDirPct = round1((same / n) * 100);
   }
 
-  // 本地采样含左右端点；已结算每个积分桶已覆盖一个完整周期。
   const expected = Math.ceil(rule.hours / stepHours) + (source === 'sampled' ? 1 : 0);
   const coveragePct = round1(Math.min(n / expected, 1) * 100);
   const end = opts?.refBucketAt ?? lastAt;
@@ -809,7 +867,6 @@ export function computePairStabilityFromArrays(
   const trailingGapMs = source === 'sampled' ? Math.max(0, end - lastAt) : 0;
   const maxGapHours = round2(Math.max(leadingGapMs, maxGapMs, trailingGapMs) / 3_600_000);
   const shortSample = n < expected * 0.8 || maxGapHours > 2;
-  // 24h 冷启动仅豁免首段未采集时间，窗口中断与末端断流仍须拦截。
   const sufficient = n >= minSamples && spanHours >= rule.minSpanHours
     && (window === '24h' ? Math.max(maxGapMs, trailingGapMs) <= 2 * 3_600_000 : !shortSample);
   let grade: FundingArbStabilityGrade = 'insufficient';
@@ -866,6 +923,246 @@ export function computePairStabilityFromArrays(
     directionFlipped,
     latestAt: lastAt,
   };
+}
+
+export interface StabilitySampleInput {
+  at: number;
+  longAnn: number;
+  shortAnn: number;
+}
+
+export interface PairStabilityComputeOptions {
+  source?: FundingArbStabilitySource;
+  refBucketAt?: number;
+  stepHours?: number;
+  minSamples?: number;
+  spanHoursOverride?: number;
+}
+
+/**
+ * 计算任意有序对 (longVenue, shortVenue) 的带符号历史资金费差稳定性统计。
+ * 所有均值/中位数/标准差/翻号基于 d_i = shortAnn - longAnn。
+ */
+export function computePairStabilityFromArrays(
+  ats: ArrayLike<number>,
+  longAnns: ArrayLike<number>,
+  shortAnns: ArrayLike<number>,
+  n: number,
+  window: FundingArbWindow,
+  currentNetAnn: number | null = null,
+  opts?: PairStabilityComputeOptions,
+): FundingArbPairStability | null {
+  if (n <= 0) return null;
+  const stepHours = opts?.stepHours ?? FUNDING_ARB_STEP_MINUTES / 60;
+  const stepMs = stepHours * 3_600_000;
+
+  let sumLong = 0;
+  let sumShort = 0;
+  let sumDiff = 0;
+  let minDiff = Infinity;
+  let maxDiff = -Infinity;
+  const diffs = acquireDiffScratch(n);
+  let lastSign: 1 | -1 | 0 = 0;
+  let flips = 0;
+  let posCount = 0;
+  let negCount = 0;
+  let maxGapMs = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (i > 0) {
+      const gap = ats[i]! - ats[i - 1]! - stepMs;
+      if (gap > maxGapMs) maxGapMs = gap;
+    }
+    const la = longAnns[i]!;
+    const sa = shortAnns[i]!;
+    const rawD = sa - la;
+    const d = Math.abs(rawD) <= 1e-12 ? 0 : rawD;
+    sumLong += la;
+    sumShort += sa;
+    sumDiff += d;
+    diffs[i] = d;
+    if (d < minDiff) minDiff = d;
+    if (d > maxDiff) maxDiff = d;
+    if (d > 0) posCount++;
+    else if (d < 0) negCount++;
+    if (d >= FUNDING_ARB_FLIP_DEADBAND_ABS) {
+      if (lastSign === -1) flips++;
+      lastSign = 1;
+    } else if (d <= -FUNDING_ARB_FLIP_DEADBAND_ABS) {
+      if (lastSign === 1) flips++;
+      lastSign = -1;
+    }
+  }
+
+  return finalizePairStability(
+    n,
+    sumLong,
+    sumShort,
+    sumDiff,
+    minDiff,
+    maxDiff,
+    flips,
+    posCount,
+    negCount,
+    maxGapMs,
+    ats[0]!,
+    ats[n - 1]!,
+    diffs,
+    window,
+    currentNetAnn,
+    opts,
+  );
+}
+
+/**
+ * Vectorized 15m grid pair stability calculator: intersects two pre-bucketed venue rows via
+ * either a dense contiguous loop (when both legs cover all grid slots) or bitwise 32-bit word AND,
+ * with zero per-pair array allocations.
+ */
+export function computePairStabilityFromGrid(
+  rates: Float64Array,
+  offLong: number,
+  offShort: number,
+  masks: Uint32Array,
+  maskOffLong: number,
+  maskOffShort: number,
+  wordCount: number,
+  isDenseBoth: boolean,
+  gridLen: number,
+  cutoff: number,
+  refBucketAt: number,
+  window: FundingArbWindow,
+): FundingArbPairStability | null {
+  const diffs = acquireDiffScratch(gridLen);
+  let n = 0;
+  let sumLong = 0;
+  let sumShort = 0;
+  let sumDiff = 0;
+  let minDiff = Infinity;
+  let maxDiff = -Infinity;
+  let lastSign: 1 | -1 | 0 = 0;
+  let flips = 0;
+  let posCount = 0;
+  let negCount = 0;
+  let firstSlot = -1;
+  let prevSlot = -1;
+  let maxGapSlots = 0;
+
+  if (isDenseBoth) {
+    n = gridLen;
+    firstSlot = 0;
+    prevSlot = gridLen - 1;
+    for (let s = 0; s < gridLen; s++) {
+      const la = rates[offLong + s]!;
+      const sa = rates[offShort + s]!;
+      const rawD = sa - la;
+      const d = Math.abs(rawD) <= 1e-12 ? 0 : rawD;
+      sumLong += la;
+      sumShort += sa;
+      sumDiff += d;
+      diffs[s] = d;
+      if (d < minDiff) minDiff = d;
+      if (d > maxDiff) maxDiff = d;
+      if (d > 0) posCount++;
+      else if (d < 0) negCount++;
+      if (d >= FUNDING_ARB_FLIP_DEADBAND_ABS) {
+        if (lastSign === -1) flips++;
+        lastSign = 1;
+      } else if (d <= -FUNDING_ARB_FLIP_DEADBAND_ABS) {
+        if (lastSign === 1) flips++;
+        lastSign = -1;
+      }
+    }
+  } else {
+    for (let w = 0; w < wordCount; w++) {
+      let word = masks[maskOffLong + w]! & masks[maskOffShort + w]!;
+      if (word === 0) continue;
+      const baseSlot = w << 5;
+      if (word === -1) {
+        if (firstSlot === -1) {
+          firstSlot = baseSlot;
+        } else {
+          const gapSlots = baseSlot - prevSlot - 1;
+          if (gapSlots > maxGapSlots) maxGapSlots = gapSlots;
+        }
+        const endSlot = baseSlot + 32;
+        prevSlot = endSlot - 1;
+        for (let slot = baseSlot; slot < endSlot; slot++) {
+          const la = rates[offLong + slot]!;
+          const sa = rates[offShort + slot]!;
+          const rawD = sa - la;
+          const d = Math.abs(rawD) <= 1e-12 ? 0 : rawD;
+          sumLong += la;
+          sumShort += sa;
+          sumDiff += d;
+          diffs[n++] = d;
+          if (d < minDiff) minDiff = d;
+          if (d > maxDiff) maxDiff = d;
+          if (d > 0) posCount++;
+          else if (d < 0) negCount++;
+          if (d >= FUNDING_ARB_FLIP_DEADBAND_ABS) {
+            if (lastSign === -1) flips++;
+            lastSign = 1;
+          } else if (d <= -FUNDING_ARB_FLIP_DEADBAND_ABS) {
+            if (lastSign === 1) flips++;
+            lastSign = -1;
+          }
+        }
+        continue;
+      }
+      while (word !== 0) {
+        const lsb = word & -word;
+        const slot = baseSlot + (31 - Math.clz32(lsb));
+        word ^= lsb;
+        if (firstSlot === -1) {
+          firstSlot = slot;
+        } else {
+          const gapSlots = slot - prevSlot - 1;
+          if (gapSlots > maxGapSlots) maxGapSlots = gapSlots;
+        }
+        prevSlot = slot;
+        const la = rates[offLong + slot]!;
+        const sa = rates[offShort + slot]!;
+        const rawD = sa - la;
+        const d = Math.abs(rawD) <= 1e-12 ? 0 : rawD;
+        sumLong += la;
+        sumShort += sa;
+        sumDiff += d;
+        diffs[n++] = d;
+        if (d < minDiff) minDiff = d;
+        if (d > maxDiff) maxDiff = d;
+        if (d > 0) posCount++;
+        else if (d < 0) negCount++;
+        if (d >= FUNDING_ARB_FLIP_DEADBAND_ABS) {
+          if (lastSign === -1) flips++;
+          lastSign = 1;
+        } else if (d <= -FUNDING_ARB_FLIP_DEADBAND_ABS) {
+          if (lastSign === 1) flips++;
+          lastSign = -1;
+        }
+      }
+    }
+    if (n === 0) return null;
+  }
+
+  return finalizePairStability(
+    n,
+    sumLong,
+    sumShort,
+    sumDiff,
+    minDiff,
+    maxDiff,
+    flips,
+    posCount,
+    negCount,
+    maxGapSlots * FUNDING_ARB_STEP_MS,
+    cutoff + firstSlot * FUNDING_ARB_STEP_MS,
+    cutoff + prevSlot * FUNDING_ARB_STEP_MS,
+    diffs,
+    window,
+    null,
+    { refBucketAt },
+  );
 }
 
 export function isDirectionFlipped(dominantDir: FundingArbDominantDir, currentNetAnn: number | null): boolean {
@@ -1614,9 +1911,9 @@ interface LightweightCandidate {
 function compareLightweight(a: LightweightCandidate, b: LightweightCandidate, sort: FundingArbSortKey): number {
   const tieBreak = (): number => (
     b.netAnn - a.netAnn
-    || a.longLeg.symbol.localeCompare(b.longLeg.symbol)
-    || a.longLeg.venue.localeCompare(b.longLeg.venue)
-    || a.shortLeg.venue.localeCompare(b.shortLeg.venue)
+    || (a.longLeg.symbol === b.longLeg.symbol ? 0 : a.longLeg.symbol.localeCompare(b.longLeg.symbol))
+    || (a.longLeg.venue === b.longLeg.venue ? 0 : a.longLeg.venue.localeCompare(b.longLeg.venue))
+    || (a.shortLeg.venue === b.shortLeg.venue ? 0 : a.shortLeg.venue.localeCompare(b.shortLeg.venue))
   );
   if (sort === 'netDesc') {
     return (b.oppRank - a.oppRank) || (b.netUsd - a.netUsd) || tieBreak();
@@ -1714,6 +2011,7 @@ export function queryStateOpportunities(
     const legBookFresh60 = new Uint8Array(n);
     const legOpen = new Uint8Array(n);
     const legClosed = new Uint8Array(n);
+    const legFundFresh = new Uint8Array(n);
     const legHasId = new Uint8Array(n);
     const legIsVar = new Uint8Array(n);
     const legSchedOk = new Uint8Array(n);
@@ -1723,6 +2021,8 @@ export function queryStateOpportunities(
 
     for (let k = 0; k < n; k++) {
       const leg = legs[k]!;
+      const fundFresh = isLegFundingFresh(leg, evalNow);
+      legFundFresh[k] = fundFresh ? 1 : 0;
       const c = computeLegRoundTripCostBps(leg, execMode, varTier);
       if (c.totalBps !== null) {
         legCostOk[k] = 1;
@@ -1750,7 +2050,7 @@ export function queryStateOpportunities(
 
       const iv = leg.intervalHours;
       const nxt = leg.nextFundingAt;
-      if (iv !== null && Number.isFinite(iv) && iv > 0 && iv <= 168
+      if (fundFresh && iv !== null && Number.isFinite(iv) && iv > 0 && iv <= 168
         && nxt !== null && Number.isFinite(nxt) && nxt > evalNow && nxt <= evalNow + iv * HOUR + 5_000
         && Number.isFinite(leg.annualized) && (leg.rate === null || Number.isFinite(leg.rate))) {
         const step = Math.round(iv * HOUR);
@@ -1775,6 +2075,7 @@ export function queryStateOpportunities(
         const shortLeg = legs[si]!;
 
         const netAnn = round6(shortLeg.annualized - longLeg.annualized);
+        const fundingOk = legFundFresh[li] === 1 && legFundFresh[si] === 1;
         const anyClosed = legClosed[li] === 1 || legClosed[si] === 1;
         if (!anyClosed && netAnn >= 0.30) strongGapPairs++;
 
@@ -1789,7 +2090,7 @@ export function queryStateOpportunities(
             : localStability?.sufficient
               ? localStability
               : (settled?.stability ?? localStability);
-          stability = attachCurrentDirectionFlip(rawStab, netAnn);
+          stability = attachCurrentDirectionFlip(rawStab, fundingOk ? netAnn : null);
         }
         const sampled = localStability?.sufficient ? localStability : null;
         const historyMeanAnn = settled?.ann ?? sampled?.meanDiff ?? null;
@@ -1815,7 +2116,7 @@ export function queryStateOpportunities(
         // Cost
         const costComplete = legCostOk[li] === 1 && legCostOk[si] === 1;
         const roundTripBps = costComplete ? round2(legTotalBps[li]! + legTotalBps[si]!) : null;
-        let basisAnn: number | null = netAnn;
+        let basisAnn: number | null = fundingOk ? netAnn : null;
         if (paybackBasis === 'hist' && settled !== null) basisAnn = settled.ann;
         else if (paybackBasis === 'hist' && stability?.sufficient) basisAnn = stability.meanDiff;
         let paybackDays: number | null = null;
@@ -1884,7 +2185,8 @@ export function queryStateOpportunities(
         const netUsd = costUsd !== null && fundingUsd !== null ? fundingUsd - costUsd : null;
 
         const identityVerified = legHasId[li] === 1 && legHasId[si] === 1 && longLeg.venue !== shortLeg.venue;
-        const screenable = legOpen[li] === 1 && legOpen[si] === 1
+        const screenable = fundingOk
+          && legOpen[li] === 1 && legOpen[si] === 1
           && identityVerified
           && netAnn > 0 && !dirFlipped && !(histAnn !== undefined && histAnn <= 0)
           && execMode !== 'maker'

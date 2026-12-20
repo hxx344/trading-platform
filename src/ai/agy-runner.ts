@@ -3,6 +3,7 @@
 // allowlist (never inheriting trading secrets), isolated workdir per caller, one prompt over stdin,
 // strict toolPermission, bounded output capture, process-group cleanup, and anySignal timeout composition.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { anySignal } from '../any-signal.mjs';
@@ -50,6 +51,12 @@ export const MAX_STDOUT_BYTES = 256 * 1024;
 export const MAX_STDERR_BYTES = 64 * 1024;
 export const MAX_PROMPT_BYTES = 96 * 1024;
 const KILL_GRACE_MS = 3_000;
+const POST_KILL_SETTLE_MS = 1_500;
+const DEFAULT_TIMEOUT_MS = 120_000;
+
+function normalizeTimeoutMs(timeoutMs: number): number {
+  return Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
+}
 
 const SAFE_ENV_KEYS = [
   'PATH',
@@ -144,15 +151,31 @@ export function parseAgyStreamResult(stdout: string, stderr: string): { ok: true
   return { ok: true, output, ...(conversationId ? { conversationId } : {}), ...(usage ? { usage } : {}) };
 }
 
-function terminateChild(child: ChildProcessWithoutNullStreams): void {
+function terminateChild(child: ChildProcessWithoutNullStreams, onForceSettled?: () => void): void {
   const pid = child.pid;
+  try { child.stdin.destroy(); } catch { /* ignore */ }
   if (!pid || child.exitCode !== null || child.signalCode !== null) return;
+  const killWinTree = () => {
+    try {
+      const killer = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], {
+        shell: false,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => { /* best effort */ });
+      killer.unref?.();
+    } catch { /* best effort */ }
+  };
   const send = (sig: NodeJS.Signals) => {
     try {
       if (process.platform !== 'win32') process.kill(-pid, sig);
-      else child.kill(sig);
+      else {
+        child.kill(sig);
+        if (sig === 'SIGKILL') killWinTree();
+      }
     } catch {
       try { child.kill(sig); } catch { /* already exited */ }
+      if (process.platform === 'win32' && sig === 'SIGKILL') killWinTree();
     }
   };
   send('SIGTERM');
@@ -160,6 +183,10 @@ function terminateChild(child: ChildProcessWithoutNullStreams): void {
     if (child.exitCode === null && child.signalCode === null) send('SIGKILL');
     try { child.stdout.destroy(); } catch { /* ignore */ }
     try { child.stderr.destroy(); } catch { /* ignore */ }
+    if (onForceSettled) {
+      const settleGuard = setTimeout(onForceSettled, POST_KILL_SETTLE_MS);
+      settleGuard.unref?.();
+    }
   }, KILL_GRACE_MS);
   force.unref?.();
 }
@@ -192,7 +219,8 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
     async run(request: AiRunRequest): Promise<AiRunResult> {
       const started = now();
       if (request.signal.aborted) return { ok: false, kind: 'cancelled', message: '分析已取消', durationMs: 0 };
-      const timeoutSec = Math.max(10, Math.min(600, Math.ceil(request.timeoutMs / 1000)));
+      const effectiveTimeoutMs = normalizeTimeoutMs(request.timeoutMs);
+      const timeoutSec = Math.max(10, Math.min(600, Math.ceil(effectiveTimeoutMs / 1000)));
       if (request.model && !MODEL_SLUG_RE.test(request.model)) {
         return { ok: false, kind: 'exec_error', message: '模型参数不合法', durationMs: 0 };
       }
@@ -205,7 +233,7 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
         return { ok: false, kind: 'exec_error', message: `无法创建 AI 隔离工作目录：${error instanceof Error ? error.message : String(error)}`, durationMs: Math.max(0, now() - started) };
       }
       const safeId = request.runId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'run';
-      const schemaFile = join(options.workDir, `schema-${safeId}.json`);
+      const schemaFile = join(options.workDir, `schema-${safeId}-${randomUUID().slice(0, 8)}.json`);
       try { writeFileSync(schemaFile, JSON.stringify(request.schema), { encoding: 'utf8', mode: 0o600 }); }
       catch (error) {
         return { ok: false, kind: 'exec_error', message: `无法写入 Schema 临时文件：${error instanceof Error ? error.message : String(error)}`, durationMs: Math.max(0, now() - started) };
@@ -235,7 +263,7 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
           const stdoutChunks: Buffer[] = [];
           const stderrChunks: Buffer[] = [];
           // Wall-clock deadline via anySignal (L206): grace beyond --print-timeout so agy can finish flushing JSON.
-          const combined = anySignal([request.signal], request.timeoutMs + timeoutGraceMs);
+          const combined = anySignal([request.signal], effectiveTimeoutMs + timeoutGraceMs);
           let child: ChildProcessWithoutNullStreams;
           const finish = (result: AiRunResult) => {
             if (settled) return;
@@ -244,9 +272,21 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
             resolve(result);
           };
 
+          const forceSettleAborted = () => {
+            if (settled) return;
+            const durationMs = Math.max(0, now() - started);
+            if (abortReason === 'cancelled') {
+              finish({ ok: false, kind: 'cancelled', message: '分析已取消', durationMs });
+            } else if (abortReason === 'output_limit') {
+              finish({ ok: false, kind: 'output_limit', message: 'agy 输出超过大小上限已终止', durationMs });
+            } else {
+              finish({ ok: false, kind: 'timeout', message: `agy 分析超过 ${timeoutSec} 秒已强制终止`, durationMs });
+            }
+          };
+
           const onAbort = () => {
             abortReason = request.signal.aborted ? 'cancelled' : 'timeout';
-            if (child) terminateChild(child);
+            if (child) terminateChild(child, forceSettleAborted);
           };
 
           try {
@@ -275,7 +315,7 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
           const onOutputLimit = () => {
             if (abortReason !== null) return;
             abortReason = 'output_limit';
-            terminateChild(child);
+            terminateChild(child, forceSettleAborted);
             try { child.stdout.destroy(); } catch { /* ignore */ }
             try { child.stderr.destroy(); } catch { /* ignore */ }
           };
@@ -422,7 +462,8 @@ export function withAiExecutionGate(runner: AiRunner, gate: AiExecutionGate, now
     async run(request: AiRunRequest): Promise<AiRunResult> {
       const started = now();
       if (request.signal.aborted) return { ok: false, kind: 'cancelled', message: '分析已取消', durationMs: 0 };
-      const waitSignal = anySignal([request.signal], request.timeoutMs);
+      const effectiveTimeoutMs = normalizeTimeoutMs(request.timeoutMs);
+      const waitSignal = anySignal([request.signal], effectiveTimeoutMs);
       const release = await gate.acquire(waitSignal);
       if (!release) {
         const durationMs = Math.max(0, now() - started);
@@ -431,7 +472,7 @@ export function withAiExecutionGate(runner: AiRunner, gate: AiExecutionGate, now
       }
       try {
         const elapsed = Math.max(0, now() - started);
-        const remainingMs = request.timeoutMs - elapsed;
+        const remainingMs = effectiveTimeoutMs - elapsed;
         if (request.signal.aborted) return { ok: false, kind: 'cancelled', message: '分析已取消', durationMs: elapsed };
         if (remainingMs <= 0) return { ok: false, kind: 'timeout', message: '等待共享 AI 执行队列超时', durationMs: elapsed };
         const result = await runner.run({ ...request, timeoutMs: remainingMs });

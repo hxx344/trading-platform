@@ -247,15 +247,32 @@ export function openDailyReportStore(
     return db;
   };
 
-  const safeParse = <T>(text: string, fallback: T): T => {
-    try { return JSON.parse(text) as T; } catch { return fallback; }
+  const parseObject = <T extends object>(text: string, fallback: T): T => {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as T) : fallback;
+    } catch {
+      return fallback;
+    }
   };
+
+  const parseObjectOrNull = <T extends object>(text: string): T | null => {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as T) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const clampLimit = (limit: number, max: number, fallback: number): number =>
+    Number.isFinite(limit) ? Math.max(1, Math.min(max, Math.trunc(limit))) : fallback;
 
   const loadSettings = (): { revision: number; settings: DailyReportSettings } => {
     if (!db || !readConfigStmt) return { revision: 0, settings: { ...DEFAULT_DAILY_REPORT_SETTINGS } };
     const row = readConfigStmt.get() as { revision: number; json: string } | undefined;
     if (!row) return { revision: 0, settings: { ...DEFAULT_DAILY_REPORT_SETTINGS } };
-    const parsed = safeParse<Partial<DailyReportSettings>>(row.json, {});
+    const parsed = parseObject<Partial<DailyReportSettings>>(row.json, {});
     return { revision: Number(row.revision) || 0, settings: { ...DEFAULT_DAILY_REPORT_SETTINGS, ...parsed } };
   };
 
@@ -301,18 +318,18 @@ export function openDailyReportStore(
     getReport(id) {
       if (!db || !getReportStmt) return null;
       const row = getReportStmt.get(id) as { json: string } | undefined;
-      return row ? safeParse<DailyReportRecord | null>(row.json, null) : null;
+      return row ? parseObjectOrNull<DailyReportRecord>(row.json) : null;
     },
     listReports(limit = 30) {
       if (!db || !listReportsStmt) return [];
-      const rows = listReportsStmt.all(Math.max(1, Math.min(MAX_REPORTS, limit))) as { json: string }[];
-      return rows.map(row => safeParse<DailyReportRecord | null>(row.json, null)).filter((item): item is DailyReportRecord => item !== null);
+      const rows = listReportsStmt.all(clampLimit(limit, MAX_REPORTS, 30)) as { json: string }[];
+      return rows.map(row => parseObjectOrNull<DailyReportRecord>(row.json)).filter((item): item is DailyReportRecord => item !== null);
     },
     loadMemory() {
       if (!db || !readMemoryStmt) return emptyDailyReportMemory();
       const row = readMemoryStmt.get() as { json: string } | undefined;
       if (!row) return emptyDailyReportMemory();
-      const parsed = safeParse<Partial<DailyReportMemory>>(row.json, {});
+      const parsed = parseObject<Partial<DailyReportMemory>>(row.json, {});
       return {
         ...emptyDailyReportMemory(),
         ...parsed,
@@ -338,14 +355,14 @@ export function openDailyReportStore(
     },
     listRuns(limit = 20) {
       if (!db || !listRunsStmt) return [];
-      const rows = listRunsStmt.all(Math.max(1, Math.min(MAX_RUNS, limit))) as { json: string }[];
-      return rows.map(row => safeParse<DailyReportRunRecord | null>(row.json, null)).filter((item): item is DailyReportRunRecord => item !== null);
+      const rows = listRunsStmt.all(clampLimit(limit, MAX_RUNS, 20)) as { json: string }[];
+      return rows.map(row => parseObjectOrNull<DailyReportRunRecord>(row.json)).filter((item): item is DailyReportRunRecord => item !== null);
     },
     loadAuthStatus() {
       if (!db || !readMetaStmt) return okDailyReportAuth();
       const row = readMetaStmt.get('auth') as { json: string } | undefined;
       if (!row) return okDailyReportAuth();
-      return { ...okDailyReportAuth(), ...safeParse<Partial<DailyReportAuthStatus>>(row.json, {}) };
+      return { ...okDailyReportAuth(), ...parseObject<Partial<DailyReportAuthStatus>>(row.json, {}) };
     },
     saveAuthStatus(status) {
       if (!db || !writeMetaStmt) return;
@@ -355,7 +372,7 @@ export function openDailyReportStore(
       if (!db || !readMetaStmt) return emptyScheduleState();
       const row = readMetaStmt.get('schedule') as { json: string } | undefined;
       if (!row) return emptyScheduleState();
-      return { ...emptyScheduleState(), ...safeParse<Partial<DailyReportScheduleState>>(row.json, {}) };
+      return { ...emptyScheduleState(), ...parseObject<Partial<DailyReportScheduleState>>(row.json, {}) };
     },
     saveScheduleState(state) {
       if (!db || !writeMetaStmt) return;
@@ -366,7 +383,7 @@ export function openDailyReportStore(
       if (!db || !readMetaStmt) return defaults;
       const row = readMetaStmt.get('notify') as { json: string } | undefined;
       if (!row) return defaults;
-      return { ...defaults, ...safeParse<Partial<DailyReportNotifyState>>(row.json, {}) };
+      return { ...defaults, ...parseObject<Partial<DailyReportNotifyState>>(row.json, {}) };
     },
     saveNotifyState(state) {
       if (!db || !writeMetaStmt) return;

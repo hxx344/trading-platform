@@ -212,14 +212,41 @@ function historyContract(exchange: string, symbol: string): string {
 function findPriorBucket<T extends { bucketTs: number }>(
   list: readonly T[], targetMs: number, toleranceMs: number, activeBucketTs: number,
 ): T | null {
+  const len = list.length;
+  if (len === 0) return null;
+  let lo = 0;
+  let hi = len;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (list[mid]!.bucketTs < activeBucketTs) lo = mid + 1;
+    else hi = mid;
+  }
+  const end = lo;
+  if (end === 0) return null;
+  lo = 0;
+  hi = end;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (list[mid]!.bucketTs < targetMs) lo = mid + 1;
+    else hi = mid;
+  }
   let best: T | null = null;
   let diff = Infinity;
-  for (const b of list) {
-    if (b.bucketTs >= activeBucketTs) continue;
-    const d = Math.abs(b.bucketTs - targetMs);
-    if (d <= toleranceMs && d < diff) {
+  if (lo > 0) {
+    let idx = lo - 1;
+    const tsVal = list[idx]!.bucketTs;
+    while (idx > 0 && list[idx - 1]!.bucketTs === tsVal) idx--;
+    const d = targetMs - tsVal;
+    if (d <= toleranceMs) {
       diff = d;
-      best = b;
+      best = list[idx]!;
+    }
+  }
+  if (lo < end) {
+    const right = list[lo]!;
+    const d = right.bucketTs - targetMs;
+    if (d <= toleranceMs && d < diff) {
+      best = right;
     }
   }
   return best;
@@ -266,13 +293,32 @@ function applyCurrentFunding(
 }
 
 function findPointNear(points: readonly RingPoint[], targetAt: number, maxToleranceMs: number): RingPoint | null {
+  const len = points.length;
+  if (len === 0) return null;
+  let lo = 0;
+  let hi = len;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid]!.at < targetAt) lo = mid + 1;
+    else hi = mid;
+  }
   let best: RingPoint | null = null;
   let bestDiff = Infinity;
-  for (const p of points) {
-    const diff = Math.abs(p.at - targetAt);
-    if (diff <= maxToleranceMs && diff < bestDiff) {
-      bestDiff = diff;
-      best = p;
+  if (lo > 0) {
+    let idx = lo - 1;
+    const atVal = points[idx]!.at;
+    while (idx > 0 && points[idx - 1]!.at === atVal) idx--;
+    const d = targetAt - atVal;
+    if (d <= maxToleranceMs) {
+      bestDiff = d;
+      best = points[idx]!;
+    }
+  }
+  if (lo < len) {
+    const right = points[lo]!;
+    const d = right.at - targetAt;
+    if (d <= maxToleranceMs && d < bestDiff) {
+      best = right;
     }
   }
   return best;
@@ -729,36 +775,41 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     const currentBucket = latestBucket && latestBucket.bucketTs >= activeHour ? latestBucket : null;
     const price = median(livePrices) ?? currentBucket?.price ?? null;
 
-    // 14d 区间位置（合并 4h 长窗与 1h 近窗，避免新加币 1h 仅 100 根 ≈ 4.1 天失真）与短均线
+    // 14d 区间位置（合并 4h 长窗与 1h 近窗，按时间戳去重并扣除跨多日断采黑洞）与短均线
     const window14dStart = at - 14 * 86_400_000;
-    const pricePoints14d: Array<{ ts: number; price: number }> = [];
+    const priceByTs14d = new Map<number, number>();
     for (const b of buckets4h) {
-      if (b.bucketTs >= window14dStart && b.price !== null) pricePoints14d.push({ ts: b.bucketTs, price: b.price });
+      if (b.bucketTs >= window14dStart && b.price !== null) priceByTs14d.set(b.bucketTs, b.price);
     }
     for (const b of buckets1h) {
-      if (b.bucketTs >= window14dStart && b.price !== null) pricePoints14d.push({ ts: b.bucketTs, price: b.price });
+      if (b.bucketTs >= window14dStart && b.price !== null) priceByTs14d.set(b.bucketTs, b.price);
     }
-    if (price !== null) pricePoints14d.push({ ts: at, price });
+    if (price !== null) priceByTs14d.set(at, price);
 
     let pricePercentile14d: number | null = null;
     let drawdownFromHighPct: number | null = null;
     let gainFromLowPct: number | null = null;
     let priceSpanDays: number | null = null;
-    if (pricePoints14d.length >= 4 && price !== null) {
+    if (priceByTs14d.size >= 4 && price !== null) {
+      const sortedTs = [...priceByTs14d.keys()].sort((a, b) => a - b);
       let low = Infinity;
       let high = -Infinity;
-      let minTs = Infinity;
-      let maxTs = -Infinity;
-      for (const p of pricePoints14d) {
-        if (p.price < low) low = p.price;
-        if (p.price > high) high = p.price;
-        if (p.ts < minTs) minTs = p.ts;
-        if (p.ts > maxTs) maxTs = p.ts;
+      for (const p of priceByTs14d.values()) {
+        if (p < low) low = p;
+        if (p > high) high = p;
+      }
+      const minTs = sortedTs[0]!;
+      const maxTs = sortedTs[sortedTs.length - 1]!;
+      const BLACKOUT_GAP_MS = 3 * 86_400_000;
+      let coveredSpanMs = maxTs - minTs;
+      for (let i = 1; i < sortedTs.length; i++) {
+        const gap = sortedTs[i]! - sortedTs[i - 1]!;
+        if (gap > BLACKOUT_GAP_MS) coveredSpanMs -= gap;
       }
       pricePercentile14d = high > low ? ((price - low) / (high - low)) * 100 : 50;
       drawdownFromHighPct = high > 0 ? Math.max(0, ((high - price) / high) * 100) : 0;
       gainFromLowPct = low > 0 ? ((price - low) / low) * 100 : 0;
-      priceSpanDays = Math.min(14, Math.max(0, (maxTs - minTs) / 86_400_000));
+      priceSpanDays = Math.min(14, Math.max(0, coveredSpanMs / 86_400_000));
     }
 
     const b1h = findPriorBucket(buckets1h, at - 3_600_000, 90 * 60_000, activeHour);
@@ -1569,23 +1620,21 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       }
       const oiVenues = [...venueSet].sort();
 
-      // 选取同集合基线（全序列中出现最多的稳定交易所组合，或首尾共同集合）
+      // 选取同集合基线（全序列中出现最多的稳定交易所组合，或首尾共同集合），单趟游标 O(B + H) 映射阶段
       const historyAsc = [...store.listRegimeHistory(token.id, 100)].reverse();
-      const regimeAt = (ts: number): TokenRegimePhase | null => {
-        let current: TokenRegimePhase | null = historyAsc[0]?.fromRegime ?? summary.regime;
-        for (const h of historyAsc) {
-          if (h.switchedAt <= ts) current = h.toRegime;
-          else break;
-        }
-        return current;
-      };
+      let histCursor = 0;
+      let activeRegime: TokenRegimePhase | null = historyAsc[0]?.fromRegime ?? summary.regime;
+      const targetVenues = summary.oiSharedVenues.length > 0 ? summary.oiSharedVenues : oiVenues;
 
       const series: OverlaySeriesPoint[] = aggregated.map(b => {
+        while (histCursor < historyAsc.length && historyAsc[histCursor]!.switchedAt <= b.bucketTs) {
+          activeRegime = historyAsc[histCursor]!.toRegime;
+          histCursor++;
+        }
         const oiByVenue: Record<string, number | null> = {};
         const fundingByVenue: Record<string, number | null> = { ...b.fundingByVenue };
         let sameSetSum = 0;
         let sameSetCount = 0;
-        const targetVenues = summary.oiSharedVenues.length > 0 ? summary.oiSharedVenues : oiVenues;
         for (const v of oiVenues) {
           oiByVenue[v] = b.oiByVenue[v] ?? null;
           fundingByVenue[v] = b.fundingByVenue[v] ?? null;
@@ -1604,7 +1653,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
           oiByVenue,
           fundingRate8h: median(fVals),
           fundingByVenue,
-          regime: regimeAt(b.bucketTs),
+          regime: activeRegime,
         };
       });
 

@@ -1106,9 +1106,15 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         const waitSec = Math.ceil((FUNDING_ARB_ALERT_TEST_COOLDOWN_MS - (ts - lastTestAlertAt)) / 1000);
         throw new ContractError(429, 'cooldown', `测试卡片冷却中，请 ${waitSec} 秒后再试`);
       }
+      const prevTestAlertAt = lastTestAlertAt;
       lastTestAlertAt = ts;
       const { text, card } = buildFundingArbTestCard(options.alertRobotName ?? null, ts);
-      await options.alertSendTest(text, card);
+      try {
+        await options.alertSendTest(text, card);
+      } catch (error) {
+        if (lastTestAlertAt === ts) lastTestAlertAt = prevTestAlertAt;
+        throw error;
+      }
       return { ok: true, robot: options.alertRobotName ?? 'monitor', sentAt: ts };
     },
 

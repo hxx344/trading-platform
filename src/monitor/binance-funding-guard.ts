@@ -137,8 +137,11 @@ export function createBinanceFundingGuard({
       if (!firstResponse.ok) return firstResponse;
 
       const firstRows: unknown = await boundedReply(firstResponse).json();
-      if (!Array.isArray(firstRows) || firstRows.length < safeLimit || !canPaginate) {
+      if (!Array.isArray(firstRows) || firstRows.length < safeLimit) {
         return Response.json(firstRows, { status: firstResponse.status });
+      }
+      if (!canPaginate) {
+        throw new Error('Binance funding pagination requires startTime when limit exceeds safeLimit');
       }
 
       // 首页恰好满 safeLimit 且调用方请求了更大 limit：向前续页凑齐原请求的页大小，任一续页失败立即报错不返回残页（L093）。
@@ -166,10 +169,13 @@ export function createBinanceFundingGuard({
         const nextRows: unknown = await boundedReply(nextResponse).json();
         if (!Array.isArray(nextRows)) throw new Error('Invalid Binance funding page');
         if (!nextRows.length) break;
-        const nextLast = nextRows[nextRows.length - 1] as { fundingTime?: unknown } | undefined;
-        const nextLastTime = Number(nextLast?.fundingTime);
-        if (!Number.isSafeInteger(nextLastTime) || nextLastTime < cursor) {
-          throw new Error('Binance funding pagination did not advance');
+        let prevRowTime = cursor;
+        for (const item of nextRows) {
+          const rowTime = Number((item as { fundingTime?: unknown } | null)?.fundingTime);
+          if (!Number.isSafeInteger(rowTime) || rowTime < prevRowTime) {
+            throw new Error('Binance funding pagination did not advance');
+          }
+          prevRowTime = rowTime;
         }
         merged.push(...nextRows);
         if (nextRows.length < pageLimit) break;

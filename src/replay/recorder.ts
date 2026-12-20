@@ -231,6 +231,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
   let pendingReschedule = false;
 
   const lines: string[] = [];
+  const lineWeights: number[] = [];
   const watermarks = new Map<string, ReplayLegWatermark>();
   const resumedLegs = new Set<string>();
   const metaHeader: ReplayMeta = {
@@ -255,6 +256,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
       const existingText = decodeRecordingBuffer(existingBuf, maxFileBytes * 4);
       const existingLines = existingText.split(/\r?\n/).filter(l => l.trim().length > 0);
       lines.push(...existingLines);
+      for (let i = 0; i < existingLines.length; i++) lineWeights.push(0);
       plainBytes = existingLines.reduce((acc, l) => acc + Buffer.byteLength(l) + 1, 0);
       const recovered = extractWatermarks(existingText);
       for (const [k, wm] of recovered) {
@@ -266,6 +268,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
     } else {
       const headerLine = JSON.stringify(metaHeader);
       lines.push(headerLine);
+      lineWeights.push(0);
       plainBytes = Buffer.byteLength(headerLine) + 1;
       dirty = true;
     }
@@ -276,6 +279,21 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
   const record = (input: ReplayRecordInput): boolean => {
     if (closed || closing || degradedReason !== null) {
       droppedEvents++;
+      return false;
+    }
+    if (
+      !input
+      || typeof input !== 'object'
+      || typeof input.venue !== 'string'
+      || input.venue.length === 0
+      || typeof input.symbol !== 'string'
+      || input.symbol.length === 0
+      || typeof input.type !== 'string'
+      || !Number.isFinite(input.sourceTs)
+      || !Number.isFinite(input.recvTs)
+    ) {
+      droppedEvents++;
+      try { log('行情录制丢弃单条非法事件：缺少必要字段或时间戳非有限数'); } catch { /* never throw */ }
       return false;
     }
     try {
@@ -305,6 +323,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
 
       // L214: keep per-leg recvTs monotonic across wall-clock rollbacks and emit a restart gap before the first resumed event.
       const pendingLines: string[] = [];
+      const pendingWeights: number[] = [];
       const shouldEmitResumeGap = resumedLegs.has(key) && input.type !== 'gap';
       let effectiveRecvTs = Math.max(prev?.lastRecvTs ?? 0, input.recvTs);
       if (shouldEmitResumeGap && prev && effectiveRecvTs === prev.lastRecvTs && input.sourceTs < prev.lastSourceTs) {
@@ -313,8 +332,9 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
       let minNextRecordedSeq = prevLastSeq + 1;
       if (shouldEmitResumeGap) {
         const gapSeq = prevLastSeq + 1;
-        const clampedNow = Math.max(0, Math.min(input.sourceTs, now()));
-        const gapTs = prevStreamTs !== undefined ? Math.max(prevStreamTs, clampedNow) : clampedNow;
+        const minGapTs = Math.max(prev?.lastSourceTs ?? 0, prevStreamTs ?? 0);
+        const maxGapTs = Math.max(minGapTs, input.sourceTs);
+        const gapTs = Math.max(minGapTs, Math.min(maxGapTs, now()));
         const gapEvent: ReplayEvent = {
           type: 'gap',
           venue: input.venue,
@@ -325,6 +345,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
           reason: 'restart_resume',
         };
         pendingLines.push(JSON.stringify(gapEvent));
+        pendingWeights.push(0);
         minNextRecordedSeq = gapSeq + 1;
       }
 
@@ -339,6 +360,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
         ...(externalSeq !== undefined && nextSeq !== externalSeq ? { externalSeq } : {}),
       } as ReplayEvent;
       pendingLines.push(JSON.stringify(fullEvent));
+      pendingWeights.push(1);
 
       // Quick O(1) uncompressed budget pre-check before growing buffer.
       const addedBytes = pendingLines.reduce((acc, l) => acc + Buffer.byteLength(l) + 1, 0);
@@ -355,6 +377,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
       }
 
       lines.push(...pendingLines);
+      lineWeights.push(...pendingWeights);
       if (shouldEmitResumeGap || input.type === 'gap') {
         resumedLegs.delete(key);
       }
@@ -385,9 +408,29 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
       dirty = true;
       return true;
     } catch (error) {
+      // Isolate single-event serialization/coercion failures without degrading the session or losing buffered events.
       droppedEvents++;
-      degrade(error instanceof Error ? error.message : String(error));
+      try { log(`行情录制丢弃单条序列化失败事件：${error instanceof Error ? error.message : String(error)}`); } catch { /* never throw */ }
       return false;
+    }
+  };
+
+  const rollbackUncommittedTail = (keepCount: number, isQuota: boolean) => {
+    let rolledBack = 0;
+    for (let i = keepCount; i < lineWeights.length; i++) {
+      rolledBack += lineWeights[i]!;
+    }
+    if (lines.length > keepCount) {
+      lines.length = keepCount;
+      lineWeights.length = keepCount;
+      plainBytes = lines.reduce((acc, l) => acc + Buffer.byteLength(l) + 1, 0);
+    }
+    if (rolledBack > 0) {
+      writtenEvents = Math.max(0, writtenEvents - rolledBack);
+      droppedEvents += rolledBack;
+      if (isQuota) droppedQuota += rolledBack;
+    } else if (isQuota) {
+      droppedQuota++;
     }
   };
 
@@ -423,16 +466,40 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
       if (isAborted()) return degradedReason === null;
       const out = gzip ? await gzipBufferAsync(plain) : plain;
       if (isAborted()) return degradedReason === null;
-      if (out.byteLength > maxFileBytes) {
-        droppedQuota++;
-        degrade(`单文件大小 ${out.byteLength} 超过配额上限 ${maxFileBytes}`);
-        return false;
-      }
       const otherBytes = await directoryUsageBytesAsync(realDir, options.fileName);
       if (isAborted()) return degradedReason === null;
-      if (otherBytes + out.byteLength > maxTotalBytes) {
-        droppedQuota++;
-        degrade(`录制目录总大小超过配额上限 ${maxTotalBytes}`);
+      const budgetBytes = Math.min(maxFileBytes, Math.max(0, maxTotalBytes - otherBytes));
+      if (out.byteLength > budgetBytes) {
+        const reason = out.byteLength > maxFileBytes
+          ? `单文件大小 ${out.byteLength} 超过配额上限 ${maxFileBytes}`
+          : `录制目录总大小超过配额上限 ${maxTotalBytes}`;
+        // Persist maximal fitting prefix before degrading so buffered valid events are not lost.
+        let lo = Math.max(1, committedLineCount);
+        let hi = targetCount - 1;
+        let bestCount = committedLineCount;
+        let bestOut: Buffer | null = null;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          const candPlain = await buildPlainChunked(mid);
+          const candOut = gzip ? await gzipBufferAsync(candPlain) : candPlain;
+          if (candOut.byteLength <= budgetBytes) {
+            bestCount = mid;
+            bestOut = candOut;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (bestOut && bestCount > committedLineCount && !isAborted()) {
+          const saved = await atomicWriteFileAsync(realDir, targetPath, bestOut, isAborted);
+          if (saved) {
+            committedLineCount = bestCount;
+            fileBytes = bestOut.byteLength;
+          }
+        }
+        rollbackUncommittedTail(committedLineCount, true);
+        dirty = false;
+        degrade(reason);
         return false;
       }
       const written = await atomicWriteFileAsync(
@@ -497,15 +564,36 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
       const targetCount = lines.length;
       const plain = Buffer.from(`${lines.join('\n')}\n`, 'utf8');
       const out = gzip ? gzipSync(plain, { level: 6 }) : plain;
-      if (out.byteLength > maxFileBytes) {
-        droppedQuota++;
-        degrade(`单文件大小 ${out.byteLength} 超过配额上限 ${maxFileBytes}`);
-        return false;
-      }
       const otherBytes = directoryUsageBytes(realDir, options.fileName);
-      if (otherBytes + out.byteLength > maxTotalBytes) {
-        droppedQuota++;
-        degrade(`录制目录总大小超过配额上限 ${maxTotalBytes}`);
+      const budgetBytes = Math.min(maxFileBytes, Math.max(0, maxTotalBytes - otherBytes));
+      if (out.byteLength > budgetBytes) {
+        const reason = out.byteLength > maxFileBytes
+          ? `单文件大小 ${out.byteLength} 超过配额上限 ${maxFileBytes}`
+          : `录制目录总大小超过配额上限 ${maxTotalBytes}`;
+        let lo = Math.max(1, committedLineCount);
+        let hi = targetCount - 1;
+        let bestCount = committedLineCount;
+        let bestOut: Buffer | null = null;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          const candPlain = Buffer.from(`${lines.slice(0, mid).join('\n')}\n`, 'utf8');
+          const candOut = gzip ? gzipSync(candPlain, { level: 6 }) : candPlain;
+          if (candOut.byteLength <= budgetBytes) {
+            bestCount = mid;
+            bestOut = candOut;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (bestOut && bestCount > committedLineCount) {
+          atomicWriteFile(realDir, targetPath, bestOut);
+          committedLineCount = bestCount;
+          fileBytes = bestOut.byteLength;
+        }
+        rollbackUncommittedTail(committedLineCount, true);
+        dirty = false;
+        degrade(reason);
         return false;
       }
       atomicWriteFile(realDir, targetPath, out);

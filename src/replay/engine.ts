@@ -223,6 +223,17 @@ function computeDefaultExitSpread(
   return closeA - closeB;
 }
 
+const QUOTE_BOOK_VALID_CACHE = new WeakMap<object, boolean>();
+
+function isQuoteTopValid(quote: NonNullable<LegMarketSnapshot['quote']>): boolean {
+  let cached = QUOTE_BOOK_VALID_CACHE.get(quote);
+  if (cached === undefined) {
+    cached = isValidBookTop(quote.bid, quote.ask);
+    QUOTE_BOOK_VALID_CACHE.set(quote, cached);
+  }
+  return cached;
+}
+
 /** Validates two-leg freshness, crossed books, and cross-window skew (L100). */
 export function checkTwoLegWindow(
   legA: LegMarketSnapshot | null,
@@ -231,7 +242,7 @@ export function checkTwoLegWindow(
   execution: ReplayExecutionParams,
 ): ReplayRejectionReason | null {
   if (!legA?.quote || !legB?.quote) return 'missing_quote';
-  if (!isValidBookTop(legA.quote.bid, legA.quote.ask) || !isValidBookTop(legB.quote.bid, legB.quote.ask)) {
+  if (!isQuoteTopValid(legA.quote) || !isQuoteTopValid(legB.quote)) {
     return 'crossed_book';
   }
   if (quoteAgeMs(nowTs, legA.quote.sourceTs, legA.quote.recvTs) > execution.maxQuoteAgeMs
@@ -537,6 +548,8 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
   let maxDrawdownPct = 0;
   let lastTradeCloseTs: number | null = null;
   let lastSimTs: number | null = null;
+  const exactOpenPrices = new Map<number, { a: number; b: number }>();
+  const activePendingCloseIds = new Set<number>();
 
   const recordClosedTradeStats = (netPnlUsd: number, holdMs: number) => {
     const roundedNet = roundMoney(netPnlUsd);
@@ -574,8 +587,11 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
       const markB = Number(pos.legB.side === 'buy' ? qB.bid : qB.ask);
       const qtyA = Number(pos.legA.qty);
       const qtyB = Number(pos.legB.qty);
-      const pnlA = (pos.legA.side === 'buy' ? markA - Number(pos.legA.openPrice) : Number(pos.legA.openPrice) - markA) * qtyA * multA;
-      const pnlB = (pos.legB.side === 'buy' ? markB - Number(pos.legB.openPrice) : Number(pos.legB.openPrice) - markB) * qtyB * multB;
+      const exact = exactOpenPrices.get(pos.id);
+      const openA = exact ? exact.a : Number(pos.legA.openPrice);
+      const openB = exact ? exact.b : Number(pos.legB.openPrice);
+      const pnlA = (pos.legA.side === 'buy' ? markA - openA : openA - markA) * qtyA * multA;
+      const pnlB = (pos.legB.side === 'buy' ? markB - openB : openB - markB) * qtyB * multB;
       u += pnlA + pnlB;
     }
     return u;
@@ -642,6 +658,7 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
       }
 
       if (item.failed) {
+        if (item.kind === 'close' && item.positionId !== undefined) activePendingCloseIds.delete(item.positionId);
         pending.splice(i, 1);
         continue;
       }
@@ -685,13 +702,17 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
             openSlippageUsd: item.legA.slippageUsd + item.legB.slippageUsd,
             entrySpread: item.spreadValue,
           };
+          exactOpenPrices.set(pos.id, { a: item.legA.filledPrice, b: item.legB.filledPrice });
           positions.push(pos);
         } else if (item.positionId !== undefined) {
+          activePendingCloseIds.delete(item.positionId);
           const posIdx = positions.findIndex(p => p.id === item.positionId);
           if (posIdx >= 0) {
             const pos = positions.splice(posIdx, 1)[0]!;
-            const openA = Number(pos.legA.openPrice);
-            const openB = Number(pos.legB.openPrice);
+            const exact = exactOpenPrices.get(pos.id);
+            exactOpenPrices.delete(pos.id);
+            const openA = exact ? exact.a : Number(pos.legA.openPrice);
+            const openB = exact ? exact.b : Number(pos.legB.openPrice);
             const closeA = item.legA.filledPrice;
             const closeB = item.legB.filledPrice;
             const pnlA = (pos.legA.side === 'buy' ? closeA - openA : openA - closeA) * qtyANum * multA;
@@ -753,7 +774,7 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
   const applyEvent = (ev: ReplayEvent) => {
     const leg = ensureLeg(ev.venue, ev.symbol);
     if (ev.type === 'quote') {
-      leg.quote = {
+      const nextQuote: NonNullable<LegMarketSnapshot['quote']> = {
         bid: ev.bid,
         ask: ev.ask,
         ...(ev.bidQty !== undefined ? { bidQty: ev.bidQty } : {}),
@@ -762,7 +783,10 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
         recvTs: ev.recvTs,
         seq: ev.seq,
       };
-      if (isValidBookTop(ev.bid, ev.ask)) {
+      const valid = isValidBookTop(ev.bid, ev.ask);
+      QUOTE_BOOK_VALID_CACHE.set(nextQuote, valid);
+      leg.quote = nextQuote;
+      if (valid) {
         lastKnownQuotes.set(legMapKey(ev.venue, ev.symbol), { bid: ev.bid, ask: ev.ask });
       }
     } else if (ev.type === 'depth') {
@@ -863,8 +887,13 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
         recordRejection('missing_quote');
         return;
       }
+      if (!isQuoteTopValid(legA.quote) || !isQuoteTopValid(legB.quote)) {
+        recordRejection('crossed_book');
+        return;
+      }
       const triggerA = Number(closeSideA === 'buy' ? legA.quote.ask : legA.quote.bid);
       const triggerB = Number(closeSideB === 'buy' ? legB.quote.ask : legB.quote.bid);
+      activePendingCloseIds.add(pos.id);
       pending.push({
         kind: 'close',
         direction: pos.direction,
@@ -904,6 +933,16 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
   let status: 'completed' | 'aborted_limit' = 'completed';
   let abortReason: string | null = null;
   let processedEvents = 0;
+
+  const sharedCtx: StrategyContext = {
+    nowTs: 0,
+    execution,
+    positions,
+    pendingCloseIds: activePendingCloseIds,
+    lastTradeCloseTs: null,
+    getLeg: (venue, symbol) => legs.get(legMapKey(venue, symbol)) ?? null,
+    recordRejection,
+  };
 
   if (events.length > 0) {
     snapshotEquity(events[0]!.recvTs);
@@ -953,22 +992,10 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
       settlePendingUpTo(ev.recvTs);
     }
 
-    const pendingCloseIds = new Set<number>();
-    for (const p of pending) {
-      if (p.kind === 'close' && p.positionId !== undefined) pendingCloseIds.add(p.positionId);
-    }
+    sharedCtx.nowTs = ev.recvTs;
+    sharedCtx.lastTradeCloseTs = lastTradeCloseTs;
 
-    const ctx: StrategyContext = {
-      nowTs: ev.recvTs,
-      execution,
-      positions,
-      pendingCloseIds,
-      lastTradeCloseTs,
-      getLeg: (venue, symbol) => legs.get(legMapKey(venue, symbol)) ?? null,
-      recordRejection,
-    };
-
-    const intent = strategy.onEvent(ev, ctx);
+    const intent = strategy.onEvent(ev, sharedCtx);
     if (intent) {
       if (Array.isArray(intent)) {
         for (const item of intent) handleIntent(item, ev.recvTs);
@@ -1007,8 +1034,12 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
       const closeB = Number(closeSideB === 'buy' ? qB.ask : qB.bid);
       const qtyANum = Number(pos.legA.qty);
       const qtyBNum = Number(pos.legB.qty);
-      const pnlA = (pos.legA.side === 'buy' ? closeA - Number(pos.legA.openPrice) : Number(pos.legA.openPrice) - closeA) * qtyANum * multA;
-      const pnlB = (pos.legB.side === 'buy' ? closeB - Number(pos.legB.openPrice) : Number(pos.legB.openPrice) - closeB) * qtyBNum * multB;
+      const exact = exactOpenPrices.get(pos.id);
+      exactOpenPrices.delete(pos.id);
+      const openA = exact ? exact.a : Number(pos.legA.openPrice);
+      const openB = exact ? exact.b : Number(pos.legB.openPrice);
+      const pnlA = (pos.legA.side === 'buy' ? closeA - openA : openA - closeA) * qtyANum * multA;
+      const pnlB = (pos.legB.side === 'buy' ? closeB - openB : openB - closeB) * qtyBNum * multB;
       const grossPnlUsd = pnlA + pnlB;
       const closeFee = (closeA * qtyANum * multA + closeB * qtyBNum * multB) * (execution.takerFeeBps / 10_000);
       const feeUsd = pos.openFeeUsd + closeFee;

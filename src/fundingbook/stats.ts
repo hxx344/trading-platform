@@ -92,20 +92,63 @@ export function riskModel(series: ReadonlyMap<string, readonly PricePoint[]>, no
     const drop = scored.reduce((worst, item) => item.left > worst.left || (item.left === worst.left && item.entry.returns.size < worst.entry.returns.size) ? item : worst).entry;
     entries = entries.filter(entry => entry !== drop);
   }
-  const deviation = (values: readonly number[]): number => {
-    const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
-    return Math.sqrt(values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (values.length - 1));
-  };
-  const vol = entries.map(entry => deviation([...entry.returns.values()]) * Math.sqrt(24));
-  const centered = entries.map(entry => {
-    const values = common.map(time => entry.returns.get(time)!), mean = values.reduce((sum, value) => sum + value, 0) / (values.length || 1);
-    return values.map(value => value - mean);
+  const vol = entries.map(entry => {
+    const n = entry.returns.size;
+    let sum = 0;
+    for (const v of entry.returns.values()) sum += v;
+    const mean = sum / n;
+    let sq = 0;
+    for (const v of entry.returns.values()) {
+      const d = v - mean;
+      sq += d * d;
+    }
+    return Math.sqrt(sq / (n - 1)) * Math.sqrt(24);
   });
-  const dot = (a: readonly number[], b: readonly number[]): number => a.reduce((sum, value, index) => sum + value * b[index], 0);
-  const corr = centered.map((left, i) => centered.map((right, j) => {
-    if (i === j) return 1;
-    const squareA = dot(left, left), squareB = dot(right, right);
-    return squareA > 0 && squareB > 0 ? Math.max(-1, Math.min(1, dot(left, right) / Math.sqrt(squareA * squareB))) : 0;
-  }));
-  return { bases: entries.map(entry => entry.base), vol, corr, cov: corr.map((row, i) => row.map((value, j) => value * vol[i] * vol[j])), samples: entries.map(entry => entry.returns.size) };
+  const m = entries.length;
+  const tLen = common.length;
+  const centered: Float64Array[] = new Array(m);
+  const squares = new Float64Array(m);
+  for (let i = 0; i < m; i++) {
+    const rMap = entries[i].returns;
+    const vec = new Float64Array(tLen);
+    let sum = 0;
+    for (let t = 0; t < tLen; t++) {
+      const val = rMap.get(common[t])!;
+      vec[t] = val;
+      sum += val;
+    }
+    const mean = tLen > 0 ? sum / tLen : 0;
+    let sq = 0;
+    for (let t = 0; t < tLen; t++) {
+      const c = vec[t] - mean;
+      vec[t] = c;
+      sq += c * c;
+    }
+    centered[i] = vec;
+    squares[i] = sq;
+  }
+  const corr: number[][] = Array.from({ length: m }, () => new Array<number>(m));
+  const cov: number[][] = Array.from({ length: m }, () => new Array<number>(m));
+  for (let i = 0; i < m; i++) {
+    corr[i][i] = 1;
+    cov[i][i] = vol[i] * vol[i];
+    const left = centered[i];
+    const sqA = squares[i];
+    for (let j = i + 1; j < m; j++) {
+      const sqB = squares[j];
+      let c = 0;
+      if (sqA > 0 && sqB > 0) {
+        const right = centered[j];
+        let dot = 0;
+        for (let t = 0; t < tLen; t++) dot += left[t] * right[t];
+        c = Math.max(-1, Math.min(1, dot / Math.sqrt(sqA * sqB)));
+      }
+      corr[i][j] = c;
+      corr[j][i] = c;
+      const cv = c * vol[i] * vol[j];
+      cov[i][j] = cv;
+      cov[j][i] = cv;
+    }
+  }
+  return { bases: entries.map(entry => entry.base), vol, corr, cov, samples: entries.map(entry => entry.returns.size) };
 }

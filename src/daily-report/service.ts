@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { ContractError, exactKeys } from '../contracts.ts';
 import { describe } from '../live/values.ts';
-import { createAgyCliRunner, type AiRunner } from '../ai/agy-runner.ts';
+import { createAgyCliRunner, createAiExecutionGate, withAiExecutionGate, type AiRunner } from '../ai/agy-runner.ts';
 import { sendFeishu } from '../service/feishu.ts';
 import { dailyReportCard, dailyReportTestCard } from './card.ts';
 import { collectDailyReportContext, type CollectedDailyContext, type DailyReportCollectors } from './collector.ts';
@@ -119,7 +119,8 @@ export function createDailyReportService(options: DailyReportServiceOptions) {
   } = options;
 
   const robotStore = options.robotStore ?? createDailyReportRobotStore(dir, { now });
-  const runner: AiRunner = options.runner ?? createAgyCliRunner({ workDir: join(dir, 'daily-report-work'), now });
+  const runner: AiRunner = options.runner
+    ?? withAiExecutionGate(createAgyCliRunner({ workDir: join(dir, 'daily-report-work'), now }), createAiExecutionGate(), now);
   const startedAt = now();
 
   let shutdown = false;

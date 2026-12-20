@@ -98,9 +98,13 @@ const EXCHANGE_VENUE = new Map(Object.entries(VENUE_SOURCES).map(([venue, item])
 const symbolFor = (exchange: string, base: string) => exchange === 'okx' ? `${base}-USDT-SWAP` : `${base}USDT`;
 const DECIMAL = /^\d+(\.\d+)?$/;
 
+const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const MAX_FUTURE_SKEW_MS = 5_000;
+
 /** 合约代码以某个标的开头、后面紧跟计价币时，仅用来提示「有对不上的同名持仓」，不用于对齐。 */
 function baseHint(symbol: string, bases: readonly string[]): string | null {
-  return bases.find(base => new RegExp(`^${base}[-_]?(USDT|USDC|USD)`).test(symbol.toUpperCase())) ?? null;
+  const upper = symbol.toUpperCase();
+  return bases.find(base => new RegExp(`^${escapeRegex(base.toUpperCase())}[-_]?(USDT|USDC|USD)(?![A-Z0-9])`).test(upper)) ?? null;
 }
 
 function match(exchange: string, scope: string, position: Position, bases: readonly string[]): { base: string | null; baseQty: number | null; reason: string | null } {
@@ -154,7 +158,7 @@ export function compareHoldings(state: StateView, snapshot: RealSnapshot, now: n
           const at = scope.fetchedAt ? Date.parse(scope.fetchedAt) : NaN;
           const readable = scope.status === 'live' || scope.status === 'stale';
           return { id: scope.id, label: scope.label, status: scope.status, fetchedAt: scope.fetchedAt,
-            stale: scope.status === 'stale' || (readable && (!Number.isFinite(at) || now - at >= HOLDINGS_STALE_MS)) };
+            stale: scope.status === 'stale' || (readable && (!Number.isFinite(at) || at > now + MAX_FUTURE_SKEW_MS || now - at >= HOLDINGS_STALE_MS)) };
         });
         const times = scopes.filter(scope => (scope.status === 'live' || scope.status === 'stale') && scope.fetchedAt).map(scope => scope.fetchedAt!).sort();
         accounts.push({ key, exchange: exchange.id, exchangeName: exchange.name, accountId: account.id, accountName: account.name,

@@ -58,7 +58,9 @@ function observedDays(snapshots: readonly ChangeSnapshot[], today: string, windo
 }
 
 function measures(snapshot: ChangeSnapshot, withdrawals: Pick<Withdrawal, 'date' | 'amount'>[], baselineDate: string) {
-  const embedded = snapshot.withdrawn ?? embeddedWithdrawals(snapshot.rows);
+  const embedded = (typeof snapshot.withdrawn === 'number' && Number.isFinite(snapshot.withdrawn))
+    ? snapshot.withdrawn
+    : embeddedWithdrawals(snapshot.rows);
   return assetMeasures(snapshot.total, embedded, withdrawals, snapshot.date, snapshot.id.startsWith('daily-') || snapshot.date > baselineDate);
 }
 
@@ -158,7 +160,7 @@ const rowsOf = (rows: unknown, workbook = false): ChangeRow[] => Array.isArray(r
 export async function readDailyChanges(database: ChangeDatabase, now = Date.now(), days = DAILY_CHANGE_DAYS): Promise<DailyChangeReport> {
   const today = new Date(now + 8 * 3_600_000).toISOString().slice(0, 10);
   const windowStart = shiftDay(today, -(days - 1));
-  // The window needs the latest earlier daily snapshot as the first comparison base.
+  // The window needs the latest earlier valid daily snapshot as the first comparison base.
   const [source, inWindow, before, withdrawals, cashFlows] = await Promise.all([
     database.prepare("SELECT value FROM settings WHERE key = 'source-ledger'").first<{ value: string }>(),
     database.prepare(`SELECT data FROM snapshots WHERE ${DAILY_KEY} AND date >= ? AND date <= ? ORDER BY date`).bind(windowStart, today).all<{ data: string }>(),
@@ -167,14 +169,16 @@ export async function readDailyChanges(database: ChangeDatabase, now = Date.now(
        WHERE ${DAILY_KEY} AND date < ?
          AND COALESCE(json_extract(data, '$.future'), 0) = 0
          AND COALESCE(json_extract(data, '$.archived'), 0) = 0
-       ORDER BY date DESC LIMIT 1`,
-    ).bind(windowStart).first<{ data: string }>(),
+         AND json_type(data, '$.total') IN ('integer', 'real')
+       ORDER BY date DESC, (CASE WHEN COALESCE(json_extract(data, '$.id'), '') GLOB 'daily-*' THEN 1 ELSE 0 END) DESC
+       LIMIT 5`,
+    ).bind(windowStart).all<{ data: string }>(),
     database.prepare("SELECT value FROM settings WHERE key = 'withdrawals'").first<{ value: string }>(),
     database.prepare('SELECT value FROM settings WHERE key = ?').bind(CASH_FLOW_KEY).first<{ value: string }>(),
   ]);
   const ledger: StoredSource = source ? JSON.parse(source.value) : {};
   const original = (ledger.periods ?? []).map(({ rows, ...period }) => ({ ...period, rows: rowsOf(rows, true) }));
-  const daily = [...(before ? [before] : []), ...inWindow.results].map(row => {
+  const daily = [...before.results.slice().reverse(), ...inWindow.results].map(row => {
     const { assets, positions, ...snapshot } = JSON.parse(row.data) as StoredSnapshot;
     return { ...snapshot, rows: rowsOf(assets), positions: positionsOf(positions) };
   });
@@ -192,15 +196,19 @@ export async function readLatestDailyChange(database: ChangeDatabase, now = Date
        WHERE ${DAILY_KEY} AND date >= ? AND date <= ?
          AND COALESCE(json_extract(data, '$.future'), 0) = 0
          AND COALESCE(json_extract(data, '$.archived'), 0) = 0
-       ORDER BY date DESC LIMIT 10`,
+         AND json_type(data, '$.total') IN ('integer', 'real')
+       ORDER BY date DESC, (CASE WHEN COALESCE(json_extract(data, '$.id'), '') GLOB 'daily-*' THEN 1 ELSE 0 END) DESC
+       LIMIT 30`,
     ).bind(windowStart, today).all<{ data: string }>(),
     database.prepare(
       `SELECT data FROM snapshots
        WHERE ${DAILY_KEY} AND date < ?
          AND COALESCE(json_extract(data, '$.future'), 0) = 0
          AND COALESCE(json_extract(data, '$.archived'), 0) = 0
-       ORDER BY date DESC LIMIT 1`,
-    ).bind(windowStart).first<{ data: string }>(),
+         AND json_type(data, '$.total') IN ('integer', 'real')
+       ORDER BY date DESC, (CASE WHEN COALESCE(json_extract(data, '$.id'), '') GLOB 'daily-*' THEN 1 ELSE 0 END) DESC
+       LIMIT 5`,
+    ).bind(windowStart).all<{ data: string }>(),
     database.prepare("SELECT value FROM settings WHERE key = 'withdrawals'").first<{ value: string }>(),
   ]);
 
@@ -216,7 +224,7 @@ export async function readLatestDailyChange(database: ChangeDatabase, now = Date
         id,
         date: raw.date,
         total: raw.total,
-        ...(typeof raw.withdrawn === 'number' ? { withdrawn: raw.withdrawn } : {}),
+        ...(typeof raw.withdrawn === 'number' && Number.isFinite(raw.withdrawn) ? { withdrawn: raw.withdrawn } : {}),
         rawRows,
         workbook,
       });
@@ -226,7 +234,7 @@ export async function readLatestDailyChange(database: ChangeDatabase, now = Date
   for (const period of ledger.periods ?? []) {
     consider(period, period.rows, true);
   }
-  const dailyRows = [...(before ? [before] : []), ...inWindow.results.slice().reverse()];
+  const dailyRows = [...before.results.slice().reverse(), ...inWindow.results.slice().reverse()];
   for (const row of dailyRows) {
     const parsed = JSON.parse(row.data) as StoredSnapshot;
     consider(parsed, parsed.assets, false);

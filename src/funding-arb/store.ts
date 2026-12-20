@@ -20,13 +20,17 @@ import {
   FUNDING_ARB_RETENTION_MS,
   FUNDING_ARB_STEP_MINUTES,
   FUNDING_ARB_STEP_MS,
+  FUNDING_ARB_VENUE_COUNT,
+  FUNDING_ARB_VENUE_IDS,
   FUNDING_ARB_WINDOW_RULES,
   computePairStabilityFromArrays,
+  computePairStabilityFromGrid,
   fundingArbBucketFloor,
   invertPairStability,
   isFundingArbVenueId,
   parseAssetKey,
   round6,
+  venueIndexOf,
   watchRuleKeys,
   watchRuleScope,
   windowForHours,
@@ -394,11 +398,42 @@ export function openFundingArbStore({
   let cacheVersion = 0;
   let trackVersion = 0;
 
-  // 窗口级规范对稳定性缓存（key = assetKey\0venueA\0venueB，满足 venueA < venueB）
-  const stabilityCache = new Map<
-    FundingArbWindow,
-    { version: number; refBucketAt: number; pairs: Map<string, FundingArbPairStability | null> }
-  >();
+  interface AssetWindowMatrix {
+    rates: Float64Array;
+    masks: Uint32Array;
+    rowIndexByVenue: Int8Array;
+    isDenseRow: Uint8Array;
+    offGridRow: Uint8Array;
+    seriesByRow: CompactLegSeries[];
+  }
+
+  interface AssetWindowEntry {
+    pairTable: Array<FundingArbPairStability | null | undefined>;
+    matrixBuilt: boolean;
+    matrix: AssetWindowMatrix | null;
+  }
+
+  interface WindowStabilityCache {
+    version: number;
+    refBucketAt: number;
+    mruNow: number;
+    cutoff: number;
+    gridLen: number;
+    wordCount: number;
+    byAsset: Map<string, AssetWindowEntry>;
+    mruAssetKey: string;
+    mruEntry: AssetWindowEntry | null;
+  }
+
+  // 窗口级每资产 12x12 直接索引表 + 预分桶位图矩阵缓存（3 槽位零 Map 哈希）
+  let winCache24h: WindowStabilityCache | null = null;
+  let winCache3d: WindowStabilityCache | null = null;
+  let winCache7d: WindowStabilityCache | null = null;
+  const clearStabilityCache = () => {
+    winCache24h = null;
+    winCache3d = null;
+    winCache7d = null;
+  };
 
   // 内存缓存（在无 dir 或 DB 不可用时保证只读安全）
   let watchlistCache: WatchlistPairRecord[] = [];
@@ -519,7 +554,7 @@ export function openFundingArbStore({
     dbError = reason;
     recomputeBounds();
     cacheVersion++;
-    stabilityCache.clear();
+    clearStabilityCache();
     log(`跨所资金费套利库降级为只读内存模式：${error instanceof Error ? error.message : reason}`);
   }
 
@@ -560,7 +595,7 @@ export function openFundingArbStore({
         hydrateLastSeries = null;
         recomputeBounds();
         cacheVersion++;
-        stabilityCache.clear();
+        clearStabilityCache();
         return false;
       }
       return true;
@@ -730,7 +765,7 @@ export function openFundingArbStore({
       persisted = Boolean(dbPath);
       dbError = null;
       cacheVersion++;
-      stabilityCache.clear();
+      clearStabilityCache();
 
       if (loadExisting && existingMax !== null) {
         const cutoff = fundingArbBucketFloor(Math.max(now(), existingMax)) - FUNDING_ARB_WINDOW_RULES['7d'].ms;
@@ -806,6 +841,95 @@ export function openFundingArbStore({
     return { ats, annA, annB };
   }
 
+  function buildAssetWindowMatrix(
+    assetKey: string,
+    cutoff: number,
+    refBucketAt: number,
+    gridLen: number,
+    wordCount: number,
+  ): AssetWindowMatrix | null {
+    const byVenue = legsByAsset.get(assetKey);
+    if (!byVenue || byVenue.size < 2) return null;
+
+    const rowIndexByVenue = new Int8Array(FUNDING_ARB_VENUE_COUNT);
+    rowIndexByVenue.fill(-1);
+    const activeRanges: Array<{ vIdx: number; series: CompactLegSeries; start: number; end: number }> = [];
+
+    for (let vIdx = 0; vIdx < FUNDING_ARB_VENUE_COUNT; vIdx++) {
+      const venue = FUNDING_ARB_VENUE_IDS[vIdx]!;
+      const s = activeSeries(assetKey, venue);
+      if (!s || s.length === 0 || s.lastAt() < cutoff) continue;
+      const start = s.lowerBound(cutoff);
+      const end = s.upperBound(refBucketAt);
+      if (start >= end) continue;
+      rowIndexByVenue[vIdx] = activeRanges.length;
+      activeRanges.push({ vIdx, series: s, start, end });
+    }
+
+    const activeCount = activeRanges.length;
+    if (activeCount < 2) return null;
+
+    const rates = new Float64Array(activeCount * gridLen);
+    const masks = new Uint32Array(activeCount * wordCount);
+    const isDenseRow = new Uint8Array(activeCount);
+    const offGridRow = new Uint8Array(activeCount);
+    const seriesByRow = new Array<CompactLegSeries>(activeCount);
+    const fullWords = gridLen >>> 5;
+    const remMask = (gridLen & 31) > 0 ? ((1 << (gridLen & 31)) - 1) >>> 0 : 0;
+
+    for (let r = 0; r < activeCount; r++) {
+      const { series: s, start, end } = activeRanges[r]!;
+      seriesByRow[r] = s;
+      const count = end - start;
+      const rateOff = r * gridLen;
+      const maskOff = r * wordCount;
+      let onGrid = true;
+
+      if (count === gridLen && s.at(start) === cutoff && s.at(end - 1) === refBucketAt) {
+        for (let k = 0; k < gridLen; k++) {
+          const idx = start + k;
+          if (s.at(idx) !== cutoff + k * FUNDING_ARB_STEP_MS) {
+            onGrid = false;
+            break;
+          }
+          rates[rateOff + k] = s.rate(idx);
+        }
+        if (onGrid) {
+          isDenseRow[r] = 1;
+          for (let w = 0; w < fullWords; w++) masks[maskOff + w] = 0xffffffff;
+          if (remMask !== 0) masks[maskOff + fullWords] = remMask;
+        }
+      } else {
+        for (let idx = start; idx < end; idx++) {
+          const diff = s.at(idx) - cutoff;
+          if (diff < 0 || diff % FUNDING_ARB_STEP_MS !== 0) {
+            onGrid = false;
+            break;
+          }
+          const slot = diff / FUNDING_ARB_STEP_MS;
+          if (slot >= gridLen) {
+            onGrid = false;
+            break;
+          }
+          rates[rateOff + slot] = s.rate(idx);
+          masks[maskOff + (slot >>> 5)] |= (1 << (slot & 31));
+        }
+        if (onGrid && count === gridLen) isDenseRow[r] = 1;
+      }
+
+      if (!onGrid) offGridRow[r] = 1;
+    }
+
+    return {
+      rates,
+      masks,
+      rowIndexByVenue,
+      isDenseRow,
+      offGridRow,
+      seriesByRow,
+    };
+  }
+
   function computePairStabilityCached(
     assetKey: string,
     longVenue: FundingArbVenueId,
@@ -815,39 +939,124 @@ export function openFundingArbStore({
   ): FundingArbPairStability | null {
     if (longVenue === shortVenue) return null;
     if (hydrating) finishHydrateSync();
-    const sLong = activeSeries(assetKey, longVenue);
-    const sShort = activeSeries(assetKey, shortVenue);
-    if (!sLong || !sShort || sLong.length === 0 || sShort.length === 0) return null;
+    const vLong = venueIndexOf(longVenue);
+    const vShort = venueIndexOf(shortVenue);
+    if (vLong < 0 || vShort < 0) return null;
 
-    const refBucketAt = fundingArbBucketFloor(currentNow);
-    const rule = FUNDING_ARB_WINDOW_RULES[window];
-    const cutoff = refBucketAt - rule.ms;
-    if (sLong.lastAt() < cutoff || sShort.lastAt() < cutoff) return null;
+    let winCache = window === '7d' ? winCache7d : window === '3d' ? winCache3d : winCache24h;
+    if (!winCache || winCache.version !== cacheVersion || winCache.mruNow !== currentNow) {
+      const refBucketAt = fundingArbBucketFloor(currentNow);
+      if (!winCache || winCache.version !== cacheVersion || winCache.refBucketAt !== refBucketAt) {
+        const rule = FUNDING_ARB_WINDOW_RULES[window];
+        const cutoff = refBucketAt - rule.ms;
+        const gridLen = Math.floor(rule.ms / FUNDING_ARB_STEP_MS) + 1;
+        const wordCount = (gridLen + 31) >>> 5;
+        winCache = {
+          version: cacheVersion,
+          refBucketAt,
+          mruNow: currentNow,
+          cutoff,
+          gridLen,
+          wordCount,
+          byAsset: new Map(),
+          mruAssetKey: '',
+          mruEntry: null,
+        };
+        if (window === '7d') winCache7d = winCache;
+        else if (window === '3d') winCache3d = winCache;
+        else winCache24h = winCache;
+      } else {
+        winCache.mruNow = currentNow;
+      }
+    }
+    const refBucketAt = winCache.refBucketAt;
 
-    let winCache = stabilityCache.get(window);
-    if (!winCache || winCache.version !== cacheVersion || winCache.refBucketAt !== refBucketAt) {
-      winCache = { version: cacheVersion, refBucketAt, pairs: new Map() };
-      stabilityCache.set(window, winCache);
+    let entry: AssetWindowEntry | undefined;
+    if (winCache.mruAssetKey === assetKey && winCache.mruEntry !== null) {
+      entry = winCache.mruEntry;
+    } else {
+      entry = winCache.byAsset.get(assetKey);
+      if (!entry) {
+        entry = {
+          pairTable: new Array(FUNDING_ARB_VENUE_COUNT * FUNDING_ARB_VENUE_COUNT),
+          matrixBuilt: false,
+          matrix: null,
+        };
+        winCache.byAsset.set(assetKey, entry);
+      }
+      winCache.mruAssetKey = assetKey;
+      winCache.mruEntry = entry;
+    }
+
+    const directSlot = vLong * FUNDING_ARB_VENUE_COUNT + vShort;
+    const cached = entry.pairTable[directSlot];
+    if (cached !== undefined) return cached;
+
+    if (!entry.matrixBuilt) {
+      entry.matrixBuilt = true;
+      entry.matrix = buildAssetWindowMatrix(
+        assetKey,
+        winCache.cutoff,
+        refBucketAt,
+        winCache.gridLen,
+        winCache.wordCount,
+      );
+      if (!entry.matrix) {
+        entry.pairTable.fill(null);
+        return null;
+      }
+    }
+
+    const matrix = entry.matrix;
+    if (!matrix) {
+      entry.pairTable[directSlot] = null;
+      return null;
+    }
+
+    const rLong = matrix.rowIndexByVenue[vLong]!;
+    const rShort = matrix.rowIndexByVenue[vShort]!;
+    const reverseSlot = vShort * FUNDING_ARB_VENUE_COUNT + vLong;
+    if (rLong < 0 || rShort < 0) {
+      entry.pairTable[directSlot] = null;
+      entry.pairTable[reverseSlot] = null;
+      return null;
     }
 
     const inverted = longVenue > shortVenue;
-    const canonLong = inverted ? shortVenue : longVenue;
-    const canonShort = inverted ? longVenue : shortVenue;
-    const cacheKey = `${assetKey}\0${canonLong}\0${canonShort}`;
+    const rCanonA = inverted ? rShort : rLong;
+    const rCanonB = inverted ? rLong : rShort;
+    const slotCanon = inverted ? reverseSlot : directSlot;
+    const slotInv = inverted ? directSlot : reverseSlot;
 
-    let canonicalStats = winCache.pairs.get(cacheKey);
-    if (canonicalStats === undefined) {
-      const sA = inverted ? sShort : sLong;
-      const sB = inverted ? sLong : sShort;
-      const { ats, annA, annB } = intersectTwoSeries(sA, sB, cutoff, refBucketAt);
+    let canonicalStats: FundingArbPairStability | null;
+    if (matrix.offGridRow[rCanonA] === 0 && matrix.offGridRow[rCanonB] === 0) {
+      canonicalStats = computePairStabilityFromGrid(
+        matrix.rates,
+        rCanonA * winCache.gridLen,
+        rCanonB * winCache.gridLen,
+        matrix.masks,
+        rCanonA * winCache.wordCount,
+        rCanonB * winCache.wordCount,
+        winCache.wordCount,
+        matrix.isDenseRow[rCanonA] === 1 && matrix.isDenseRow[rCanonB] === 1,
+        winCache.gridLen,
+        winCache.cutoff,
+        refBucketAt,
+        window,
+      );
+    } else {
+      const sA = matrix.seriesByRow[rCanonA]!;
+      const sB = matrix.seriesByRow[rCanonB]!;
+      const { ats, annA, annB } = intersectTwoSeries(sA, sB, winCache.cutoff, refBucketAt);
       canonicalStats = ats.length > 0
         ? computePairStabilityFromArrays(ats, annA, annB, ats.length, window, null, { refBucketAt })
         : null;
-      winCache.pairs.set(cacheKey, canonicalStats);
     }
 
-    if (!canonicalStats) return null;
-    return inverted ? invertPairStability(canonicalStats, null) : canonicalStats;
+    const invertedStats = canonicalStats ? invertPairStability(canonicalStats, null) : null;
+    entry.pairTable[slotCanon] = canonicalStats;
+    entry.pairTable[slotInv] = invertedStats;
+    return inverted ? invertedStats : canonicalStats;
   }
 
   return {
@@ -882,18 +1091,29 @@ export function openFundingArbStore({
 
       const seen = new Set<string>();
       const pending: LegBucketSample[] = [];
+      let identityChanged = false;
       for (const s of samples) {
         if (!s.assetKey || !isFundingArbVenueId(s.venue) || !Number.isFinite(s.annRate)) continue;
         const k = `${s.assetKey}\0${s.venue}`;
         if (seen.has(k)) continue;
         seen.add(k);
         const existing = legsByAsset.get(s.assetKey)?.get(s.venue);
-        if (existing) existing.observedIdentity = s.identity ?? null;
+        const nextIdentity = s.identity ?? null;
+        if (existing && existing.observedIdentity !== nextIdentity) {
+          existing.observedIdentity = nextIdentity;
+          identityChanged = true;
+        }
         if (bucketAt === bootMaxBucketAt) continue;
         if (existing && bucketAt <= existing.lastAt()) continue;
         pending.push({ ...s, annRate: round6(s.annRate) });
       }
-      if (pending.length === 0) return 0;
+      if (pending.length === 0) {
+        if (identityChanged) {
+          cacheVersion++;
+          clearStabilityCache();
+        }
+        return 0;
+      }
 
       if (dbPath && !db && !openFailed) ensureDb(false);
       if (db && insertSampleStmt) {
@@ -947,7 +1167,7 @@ export function openFundingArbStore({
 
       runMaxBucketAt = runMaxBucketAt === null ? bucketAt : Math.max(runMaxBucketAt, bucketAt);
       cacheVersion++;
-      stabilityCache.clear();
+      clearStabilityCache();
 
       // 每小时执行一次 8 天保留清理与 PASSIVE WAL 检查点
       const curNow = now();
@@ -1070,8 +1290,13 @@ export function openFundingArbStore({
     },
 
     bindWatchlist(snapshot: FundingArbMarketSnapshot): void {
+      const snapshotChanged = currentSnapshot !== snapshot;
       currentSnapshot = snapshot;
       currentIdentities.clear();
+      if (snapshotChanged) {
+        cacheVersion++;
+        clearStabilityCache();
+      }
       for (const record of watchlistCache) {
         if (record.longIdentity && record.shortIdentity) continue;
         const long = record.longIdentity ?? identityAt(snapshot, record.assetKey, record.longVenue);

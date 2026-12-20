@@ -535,8 +535,11 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
               ...topEvidences.map(line => cardText(line, 'normal', 'default')),
             ],
           });
-          emitted.push(deliver(input.tokenId, input.symbol, 'regime_switch', severity, title, plain, card, at));
-          markTriggered(states, ruleKey, at, input.regimeSwitch.to);
+          const row = deliver(input.tokenId, input.symbol, 'regime_switch', severity, title, plain, card, at);
+          emitted.push(row);
+          if (row.delivered !== 'failed') {
+            markTriggered(states, ruleKey, at, input.regimeSwitch.to);
+          }
         }
       }
 
@@ -551,8 +554,6 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
             if (tx.usdValue === null || tx.usdValue < config.cexInflowSingleMinUsd) continue;
             const dedupKey = `${tx.chainId}:${tx.txHash.toLowerCase()}:${tx.logIndex}`;
             if (reportedTxs.has(dedupKey)) continue;
-            reportedTxs.set(dedupKey, at);
-            reportedChanged = true;
 
             const rolePrefix =
               tx.fromTagType === 'market_maker'
@@ -578,7 +579,12 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
                 cardText(`数量：${Math.round(tx.amountTokens).toLocaleString('en-US')} ${input.symbol} · 哈希：${shortHex(tx.txHash)}`, 'notation', 'grey'),
               ],
             });
-            emitted.push(deliver(input.tokenId, input.symbol, 'cex_inflow_large', 'critical', title, plain, card, at));
+            const row = deliver(input.tokenId, input.symbol, 'cex_inflow_large', 'critical', title, plain, card, at);
+            emitted.push(row);
+            if (row.delivered !== 'failed') {
+              reportedTxs.set(dedupKey, at);
+              reportedChanged = true;
+            }
           }
           if (reportedChanged) saveReportedTxKeys(reportedTxs, at);
         }
@@ -606,8 +612,11 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
                 cardText('仅统计非 CEX 地址流向交易所热/冷钱包的净额，CEX 内部归集已自动剔除。', 'notation', 'grey'),
               ],
             });
-            emitted.push(deliver(input.tokenId, input.symbol, 'cex_inflow_large', 'critical', title, plain, card, at));
-            markTriggered(states, ruleKey, at, String(Math.round(input.cexInflow1hNetUsd)));
+            const row = deliver(input.tokenId, input.symbol, 'cex_inflow_large', 'critical', title, plain, card, at);
+            emitted.push(row);
+            if (row.delivered !== 'failed') {
+              markTriggered(states, ruleKey, at, String(Math.round(input.cexInflow1hNetUsd)));
+            }
           }
         }
       }
@@ -646,8 +655,11 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
               cardText(`分所明细：${breakdown}`, 'normal', 'default'),
             ],
           });
-          emitted.push(deliver(input.tokenId, input.symbol, 'oi_sharp_drop', 'critical', title, plain, card, at));
-          markTriggered(states, ruleKey, at, cmp.changePct.toFixed(2));
+          const row = deliver(input.tokenId, input.symbol, 'oi_sharp_drop', 'critical', title, plain, card, at);
+          emitted.push(row);
+          if (row.delivered !== 'failed') {
+            markTriggered(states, ruleKey, at, cmp.changePct.toFixed(2));
+          }
         }
       }
 
@@ -687,8 +699,11 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
                 cardText(`明细：${detail}`, 'normal', 'default'),
               ],
             });
-            emitted.push(deliver(input.tokenId, input.symbol, 'funding_collapse', 'warning', title, plain, card, at));
-            markTriggered(states, ruleKey, at, detail);
+            const row = deliver(input.tokenId, input.symbol, 'funding_collapse', 'warning', title, plain, card, at);
+            emitted.push(row);
+            if (row.delivered !== 'failed') {
+              markTriggered(states, ruleKey, at, detail);
+            }
           }
         }
       }

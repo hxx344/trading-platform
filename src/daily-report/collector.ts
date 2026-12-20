@@ -858,21 +858,27 @@ function boundJson(value: unknown, maxBytes = 6_000): Record<string, unknown> | 
   if (!isObj(value)) return null;
   const text = JSON.stringify(value);
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return value;
+  const baseMarkerBytes = Buffer.byteLength('{"_truncated":true}', 'utf8');
+  if (maxBytes < baseMarkerBytes) return null;
   const trimmed: Record<string, unknown> = {};
-  let bytes = 2;
+  let bytes = baseMarkerBytes;
   for (const [key, item] of Object.entries(value)) {
+    if (key === '_truncated') continue;
     const serialized = JSON.stringify({ [key]: item });
-    const size = Buffer.byteLength(serialized, 'utf8');
-    if (bytes + size <= maxBytes) {
+    if (!serialized) continue;
+    const entryBytes = Buffer.byteLength(serialized, 'utf8') - 1;
+    if (bytes + entryBytes <= maxBytes) {
       trimmed[key] = item;
-      bytes += size;
+      bytes += entryBytes;
     } else if (Array.isArray(item)) {
       const sliced = item.slice(0, 5);
-      const smaller = Buffer.byteLength(JSON.stringify({ [key]: sliced }), 'utf8');
-      if (bytes + smaller <= maxBytes) {
+      const totalKey = `${key}Total`;
+      const pairSerialized = JSON.stringify({ [key]: sliced, [totalKey]: item.length });
+      const pairBytes = Buffer.byteLength(pairSerialized, 'utf8') - 1;
+      if (bytes + pairBytes <= maxBytes) {
         trimmed[key] = sliced;
-        trimmed[`${key}Total`] = item.length;
-        bytes += smaller;
+        trimmed[totalKey] = item.length;
+        bytes += pairBytes;
       }
     }
   }
@@ -1064,7 +1070,8 @@ function buildPnlAttribution(strategies: Record<string, Record<string, unknown>>
       const realized = round(parseNum(oilPnl.realized), 2);
       const funding = round(parseNum(oilPnl.funding), 2);
       const fee = round(parseNum(oilPnl.fee), 2);
-      const net = round(parseNum(oilPnl.net) ?? sumNullable([realized, funding, fee]), 2);
+      const fallbackNet = realized !== null && funding !== null && fee !== null ? realized + funding + fee : null;
+      const net = round(parseNum(oilPnl.net) ?? fallbackNet, 2);
       if (net !== null || realized !== null || funding !== null) {
         const range = typeof pnlObj!.range === 'string' && pnlObj!.range.trim() ? pnlObj!.range.trim() : '7d';
         const currency = typeof pnlObj!.currency === 'string' && pnlObj!.currency.trim() ? pnlObj!.currency.trim() : null;

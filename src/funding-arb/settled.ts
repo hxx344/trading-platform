@@ -232,7 +232,8 @@ function computeSettledPairStability(
   hours: FundingArbHours,
   end: number,
 ): FundingArbPairStability | null {
-  if (!a.coverage || !b.coverage) return null;
+  if (!a.coverage || !b.coverage || missingTail(a, end) || missingTail(b, end)
+    || missingKrakenTail(a, end) || missingKrakenTail(b, end)) return null;
   const longRecs = settledRecordsUpTo(a, end);
   const shortRecs = settledRecordsUpTo(b, end);
   if (longRecs.length < 2 || shortRecs.length < 2) return null;
@@ -245,17 +246,20 @@ function computeSettledPairStability(
     maxIntervalInWindow(shortRecs, rawFrom, tEnd),
   );
   if (!Number.isFinite(deltaMs) || deltaMs <= 0) return null;
+  if (end - tEnd > Math.max(deltaMs, DAY)) return null;
 
   const tAvail = Math.max(rawFrom, longRecs[0]!.time, shortRecs[0]!.time, a.coverage.from, b.coverage.from);
   const count = Math.floor((tEnd - tAvail) / deltaMs);
   if (count <= 0) return null;
   const tStart = tEnd - count * deltaMs;
 
-  // 若 tEnd 早于 end 导致对齐区间向左平移，需复核实际被积分覆盖的整段区间是否存在未修复缺口。
+  // 若 tEnd 早于 end 导致对齐区间向左平移，需复核实际被积分覆盖的整段区间是否存在未修复缺口或跨日黑洞。
   const longLeft = lastTimeAtOrBefore(longRecs, tStart);
   const shortLeft = lastTimeAtOrBefore(shortRecs, tStart);
-  if (hasSettlementGap(settlementGaps(a.records, a.schedule, a.exchange), longLeft, tEnd)
-    || hasSettlementGap(settlementGaps(b.records, b.schedule, b.exchange), shortLeft, tEnd)) {
+  if (hasSettlementGap(settlementGaps(a.records, a.schedule, a.exchange), longLeft, end)
+    || hasSettlementGap(settlementGaps(b.records, b.schedule, b.exchange), shortLeft, end)
+    || hasOversizedSegment(longRecs, tStart, tEnd)
+    || hasOversizedSegment(shortRecs, tStart, tEnd)) {
     return null;
   }
 

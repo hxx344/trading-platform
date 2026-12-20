@@ -185,9 +185,11 @@ export function parseZerionPositions(data: unknown, receivedAt: number): ZerionR
   const rows: Balance[] = positions.map(item => {
     const valued = item.value !== null;
     if (valued) total += item.value!;
+    const rawFallback = valued && item.quantity !== 0 ? Math.abs(item.value! / item.quantity) : 0;
+    const price = valued ? (item.price ?? (Number.isFinite(rawFallback) ? rawFallback : 0)) : 0;
     return {
       coin: item.coin, account: `${ZERION_CHAINS[item.chain]} · ${item.place} · ${item.type}`, quantity: item.quantity,
-      price: valued ? item.price ?? (item.quantity !== 0 ? Math.abs(item.value! / item.quantity) : 0) : 0, value: valued ? item.value! : 0,
+      price, value: valued ? item.value! : 0,
     };
   }).sort((a, b) => Math.abs(b.value) - Math.abs(a.value));
   if (!Number.isFinite(total)) throw new ZerionError('invalid');
@@ -199,12 +201,40 @@ export function parseZerionPositions(data: unknown, receivedAt: number): ZerionR
   return { total: total === 0 ? 0 : total, details, updatedAt: new Date(receivedAt).toISOString() };
 }
 
+function resolveZerionNextUrl(rawNext: unknown, expectedPath: string): string | null {
+  if (rawNext === undefined || rawNext === null) return null;
+  if (typeof rawNext !== 'string' || !rawNext.trim()) throw new ZerionError('invalid');
+  let parsed: URL;
+  try { parsed = new URL(rawNext); } catch { throw new ZerionError('invalid'); }
+  if (parsed.origin !== 'https://api.zerion.io' || parsed.pathname !== expectedPath) {
+    throw new ZerionError('invalid');
+  }
+  return parsed.href;
+}
+
 /** The wallet's positions on the four chains. The address must be 0x and 40 hex digits; it is sent only in the path. */
 export async function readZerionPositions(apiKey: string, address: string, fetcher: Fetcher = fetch, signal?: AbortSignal, now: () => number = Date.now): Promise<ZerionRead> {
   if (!ADDRESS.test(address)) throw new ZerionError('rejected');
+  const startedAt = now();
+  const expectedPath = `/v1/wallets/${address}/positions/`;
   const query = `currency=usd&filter[positions]=no_filter&filter[chain_ids]=${CHAIN_IDS}&filter[trash]=only_non_trash&sort=value`;
-  const data = await request(`${BASE}/wallets/${address}/positions/?${query}`, apiKey, fetcher, signal, MAX_BYTES);
-  return parseZerionPositions(data, now());
+  let nextUrl: string | null = `${BASE}/wallets/${address}/positions/?${query}`;
+  const seenUrls = new Set<string>();
+  const allItems: unknown[] = [];
+
+  while (nextUrl !== null) {
+    if (seenUrls.has(nextUrl)) throw new ZerionError('invalid');
+    seenUrls.add(nextUrl);
+    const page = await request(nextUrl, apiKey, fetcher, signal, MAX_BYTES);
+    if (!object(page) || !Array.isArray(page.data)) throw new ZerionError('invalid');
+    if (allItems.length + page.data.length > ZERION_MAX_POSITIONS) throw new ZerionError('invalid');
+    allItems.push(...page.data);
+    const links = page.links;
+    if (links !== undefined && links !== null && !object(links)) throw new ZerionError('invalid');
+    nextUrl = object(links) ? resolveZerionNextUrl(links.next, expectedPath) : null;
+  }
+
+  return parseZerionPositions({ data: allItems }, startedAt);
 }
 
 /** Portfolio with no_filter is a standard request. Its totals include DeFi and cover ALL chains.

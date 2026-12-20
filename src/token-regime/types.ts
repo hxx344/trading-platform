@@ -885,16 +885,19 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
           : `[衍生品·支持] ${venuesText} 同集合按币 OI 骤降 ${dropVal}，价格虽处 ${spanLabel} 分位 ${pct.toFixed(0)}% 高位但筹码正加速撤离。`,
       });
     }
-    if (fundingCollapse || dexSellHeavy) {
+    if (fundingCollapse) {
       distHits++;
-      if (fundingCollapse && comparableFunding !== null && input.fundingPrev4hAvg8h !== null) {
+      if (comparableFunding !== null && input.fundingPrev4hAvg8h !== null) {
         distReasons.push({
           dim: 'perp',
           key: 'dist-funding-collapse',
           text: `[衍生品·支持] 同组交易所 8h 资金费率从前 4h 均值 ${fmtRate8hPct(input.fundingPrev4hAvg8h)} 坍塌至 ${fmtRate8hPct(comparableFunding)}，高位多头承接衰退。`,
         });
       }
-      if (dexSellHeavy && input.dexSellShareH1 !== null) {
+    }
+    if (dexSellHeavy) {
+      distHits++;
+      if (input.dexSellShareH1 !== null) {
         distReasons.push({
           dim: 'dex',
           key: 'dist-dex-sell',
@@ -1327,8 +1330,9 @@ export function applyRegimeDebounce(
     };
   }
 
+  const effectiveRounds = Number.isFinite(debounceRounds) && debounceRounds >= 1 ? Math.floor(debounceRounds) : 2;
   const nextCount = prev.pendingCandidate === target ? prev.pendingCount + 1 : 1;
-  if (nextCount >= Math.max(1, debounceRounds)) {
+  if (nextCount >= effectiveRounds) {
     return {
       next: {
         confirmed: target,

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { filterCatalogRows } from '../src/crossex/catalog.ts';
 import { createBookStream, parseBook } from '../src/crossex/books.ts';
 import { bybitUpdate } from '../src/crossex/bybit-book.ts';
 import { createMarket, type BookFrame } from '../src/crossex/market.ts';
@@ -589,7 +590,7 @@ test('空盘或单边撤盘标记后断线必须将盘口置为 null，同时持
   assert.equal(page.last().withdrawn.rpi, at + 200);
 });
 
-test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、空盘不污染 dex 缓存并回退主盘、books.ts 隔离 xyz/主盘并捕获 close 异常、拒绝未接盘口交易所', async t => {
+test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、按合约目录订阅唯一行情、books.ts 隔离 xyz/主盘并捕获 close 异常、拒绝未接盘口交易所', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: at });
   let metaCalls = 0;
   let bookCalls = 0;
@@ -598,7 +599,7 @@ test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、空盘不污染 dex 
     const url = String(input);
     if (url.includes('/crossex/rule/symbols')) {
       return Response.json([{
-        symbol: 'HYPERLIQUID_FUTURE_BTC_USDC', exchange_type: 'HYPERLIQUID', business_type: 'FUTURE',
+        symbol: 'HYPERLIQUID_FUTURE_BTC_USDC', exchange_type: 'HYPERLIQUID', business_type: 'FUTURE', tag: '',
         state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'false',
         lot_size: '0.01', tick_size: '0.1', min_size: '0.01', min_notional: '10',
         max_limit_size: '100', max_market_size: '50', default_leverage: '20',
@@ -620,11 +621,9 @@ test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、空盘不污染 dex 
       const body = JSON.parse(String(init?.body ?? '{}')) as { type: string; coin?: string; dex?: string };
       if (body.type === 'l2Book') {
         bookCalls++;
-        // xyz:BTC 返回空双侧，不得污染 hlDexCache，须自动回退主盘 BTC
-        if (body.coin === 'xyz:BTC') {
-          return Response.json({ levels: [[], []], time: Date.now() });
-        }
+        assert.equal(body.coin, 'BTC');
         return Response.json({
+          coin: body.coin,
           levels: [[{ px: '99.9', sz: '5' }], [{ px: '100.1', sz: '5' }]],
           time: Date.now(),
         });
@@ -684,9 +683,11 @@ test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、空盘不污染 dex 
   const page = new Page();
   bs.start('BINANCE', page, { legASymbol: 'HYPERLIQUID_FUTURE_BTC_USDC', legBSymbol: 'HYPERLIQUID_FUTURE_BTC_USDC' });
   await setImmediate();
+  t.mock.timers.tick(200);
+  await setImmediate();
   const hlWs = hlSockets.find(s => s.sent.some(m => m.includes('l2Book')))!;
   assert.ok(hlWs);
-  // 首帧有效双侧来自主盘 BTC -> 锁定 hlActiveCoin = 'BTC'，后续 xyz:BTC 帧必须被隔离丢弃
+  // 仅允许主盘，其他 DEX 的同名合约不参与订阅或回退。
   hlWs.push(JSON.stringify({
     channel: 'l2Book',
     data: { coin: 'BTC', time: Date.now() + 10, levels: [[{ px: '100', sz: '2' }], [{ px: '100.2', sz: '2' }]] },
@@ -697,8 +698,197 @@ test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、空盘不污染 dex 
   }));
   t.mock.timers.tick(200);
   assert.equal(page.last().gate?.bids[0]?.[0], '100');
-  assert.ok(hlWs.sent.some(m => m.includes('"unsubscribe"') && m.includes('xyz:BTC')));
+  assert.deepEqual(hlWs.sent.map(raw => JSON.parse(raw).subscription.coin), ['BTC']);
   // previous.close() 抛错时断线重连不崩溃
   hlWs.throwOnClose = true;
   assert.doesNotThrow(() => hlWs.onclose?.());
+});
+
+const liveInfo = (symbol: string, tag = '') => ({
+  symbol, tag, exchange_type: symbol.split('_')[0], business_type: 'FUTURE', state: 'live', delist_time: '0',
+  support_cross: true, lot_size: '0.0001', tick_size: '0.1', min_size: '0.0001', min_notional: null,
+  max_limit_size: '100', max_market_size: '50', default_leverage: '5',
+});
+const tiers = [{ tier: '1', min_risk_limit_value: '0', max_risk_limit_value: '100000',
+  leverage_max: '20', maintenance_rate: '0.005', quick_cal_amount: '0' }];
+
+test('OKX USDC 按 X-Perps 合约族取唯一活跃合约，核对单位和日期，REST 与 WS 一致', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: at });
+  const symbol = 'OKX_FUTURE_BTC_USDC', instFamily = 'BTC-USD_UM_XPERP';
+  const info = { instFamily, instId: instFamily + '-310404', ruleType: 'xperp', instType: 'FUTURES', settleCcy: 'USD',
+    state: 'live', ctType: 'linear', ctValCcy: 'BTC', ctMult: '1', ctVal: '0.0001', lotSz: '1', minSz: '1', tickSz: '0.1',
+    expTime: String(at + 86400_000) };
+  let instruments = [info], wrongBook = false;
+  const calls: string[] = [];
+  const mock: typeof fetch = async input => {
+    const url = new URL(String(input));
+    const ok = (...data: object[]) => Response.json({ code: '0', data });
+    if (url.pathname.endsWith('/symbols')) return Response.json([liveInfo(symbol)]);
+    if (url.pathname.endsWith('/risk_limits')) return Response.json([{ symbol, tiers }]);
+    if (url.pathname.endsWith('/instruments')) {
+      if (url.search !== '?instType=FUTURES&instFamily=' + instFamily) return ok();
+      return ok(...instruments);
+    }
+    calls.push(url.search);
+    const instId = url.searchParams.get('instId'), ts = Date.now();
+    if (url.pathname.endsWith('/books')) return ok({ ts, instId: wrongBook ? 'BTC-USDT-SWAP' : instId,
+      bids: [['100', '1234']], asks: [['101', '45']] });
+    if (url.pathname.endsWith('/mark-price') && url.searchParams.get('instType') === 'FUTURES') return ok({ ts, instId, markPx: '100.1' });
+    return ok({ ts, instId, fundingTime: ts + 60_000, fundingRate: '-0.0001' });
+  };
+  const market = createMarket(mock);
+  const read = () => market.readQuoteBySymbol!(symbol, 'LONG', { fresh: true, capacity: false });
+  const quote = await read();
+  assert.equal(quote.error, null);
+  assert.deepEqual(quote.bids, [['100', '0.1234']]);
+  assert.equal(quote.mark, '100.1');
+  assert.equal(quote.funding, '-0.0001');
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(s => s.includes(info.instId)));
+  wrongBook = true;
+  assert.equal((await read()).bid, null);
+  calls.length = 0;
+  for (const bad of [[info, info], [], ...[
+    { ruleType: 'pre_market' }, { instFamily: 'BTC-USD' }, { instId: 'BTC-USD-SWAP' }, { ctVal: '1' },
+    { minSz: '2' }, { tickSz: '1' }, { ctType: 'inverse' }, { expTime: String(at) }, { settleCcy: 'BTC' },
+  ].map(change => [{ ...info, ...change }])]) {
+    instruments = bad;
+    const q = await read();
+    assert.equal(q.bid, null);
+    assert.equal(q.mark, null);
+  }
+  assert.equal(calls.length, 0);
+  instruments = [info];
+  const sockets: Socket[] = [];
+  const stream = createBookStream(() => {
+    const ws = new Socket();
+    sockets.push(ws);
+    queueMicrotask(() => ws.onopen?.());
+    return ws as unknown as WebSocket;
+  }, mock);
+  t.after(() => stream.stop());
+  const page = new Page();
+  stream.start('BINANCE', page, { legASymbol: symbol, legBSymbol: symbol });
+  const tick = async (ms = 200) => { await setImmediate(); t.mock.timers.tick(ms); await setImmediate(); };
+  await tick();
+  assert.equal(JSON.parse(sockets[0].subscription).args[0].instId, info.instId);
+  const frame = (id: string, seqId: number) => JSON.stringify({ arg: { channel: 'books5', instId: id },
+    data: [{ seqId, ts: Date.now(), bids: [['100', '1234']], asks: [['101', '45']] }] });
+  sockets[0].push(frame(info.instId, 500));
+  await tick();
+  assert.deepEqual(page.last().gate?.bids, quote.bids);
+  instruments = [{ ...info, instId: instFamily + '-310704' }];
+  await tick(14_600);
+  await tick();
+  assert.equal(sockets[0].closed, true);
+  assert.equal(page.last().gate, null);
+  assert.equal(page.last().withdrawn.gate, at + 15_000);
+  sockets[1].push(frame(info.instId, 501));
+  await tick();
+  assert.equal(page.last().gate, null);
+  sockets[1].push(frame(instruments[0].instId, 1));
+  await tick();
+  assert.deepEqual(page.last().gate?.asks, quote.asks);
+});
+
+test('Hyperliquid 指定 DEX 精确匹配，空盘、串标、错位和跨小时缓存不能冒充有效行情', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_001_000 });
+  const symbol = 'HYPERLIQUID_FUTURE_EWY_USDC';
+  const contract = { ...liveInfo(symbol, 'para'), max_limit_size: null, max_market_size: null };
+  let coin = 'para:EWY', bad = '', posts = 0;
+  const mock: typeof fetch = async (input, init) => {
+    if (String(input).includes('/symbols')) return Response.json([contract]);
+    if (String(input).includes('/risk_limits')) return Response.json([{ symbol, tiers }]);
+    posts++;
+    const body = JSON.parse(String(init?.body));
+    if (body.type === 'l2Book') return Response.json({
+      coin: bad === 'coin' ? 'EWY' : body.coin, time: Date.now(),
+      levels: bad === 'empty' ? [[], []] : [[{ px: '10', sz: '1' }], [{ px: '11', sz: '2' }]],
+    });
+    const asset = { name: body.dex + ':EWY', isDelisted: bad === 'delisted' };
+    return Response.json([{ universe: [{ name: bad === 'duplicate' ? coin : 'EWY' }, asset] },
+      [{ markPx: '99' }, ...bad === 'short' ? [] : [{ markPx: '10.5', funding: '0' }]]],
+    { headers: { Age: bad === 'hour' ? '20' : '0' } });
+  };
+  const feed = createMarket(mock);
+  const read = () => feed.readQuoteBySymbol!(symbol, 'LONG', { capacity: false });
+  assert.equal(filterCatalogRows([contract])[0].maxLimit, null);
+  for (const tag of ['para', 'xyz', 'io']) {
+    contract.tag = tag;
+    coin = tag + ':EWY';
+    t.mock.timers.tick(15000);
+    const q = await read();
+    assert.equal(q.bookSpec?.native, coin);
+    assert.equal(q.bid, '10');
+    assert.equal(q.mark, '10.5');
+    assert.equal(q.funding, '0');
+    assert.equal(q.rule, null);
+    assert.match(q.error!, /缺少单笔上限/);
+  }
+  t.mock.timers.tick(3_600_000 - 45000);
+  for (bad of ['hour', 'coin', 'empty', 'short', 'delisted', 'duplicate']) {
+    t.mock.timers.tick(1100);
+    const q = await read();
+    if (bad === 'hour') {
+      assert.equal(q.markAt, Date.now() - 20_000);
+      assert.equal(q.nextFunding, null);
+    } else if (bad === 'coin' || bad === 'empty') {
+      assert.equal(q.bid, null);
+      assert.equal(q.mark, '10.5');
+    } else assert.equal(q.mark, null);
+  }
+  const before = posts;
+  contract.tag = 'other';
+  t.mock.timers.tick(15000);
+  assert.deepEqual(filterCatalogRows([contract]), []);
+  assert.equal((await read()).bid, null);
+  assert.equal(posts, before);
+});
+
+test('Binance 可省略 REST 深度标识，显式标识及推送交易对不一致时拒绝', async () => {
+  const symbol = 'BINANCE_FUTURE_BTC_USDC';
+  let fields = {};
+  const market = createMarket(async input => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith('/symbols')) return Response.json([liveInfo(symbol)]);
+    if (path.endsWith('/risk_limits')) return Response.json([{ symbol, tiers }]);
+    if (path.endsWith('/premiumIndex')) return Response.json({ symbol: 'BTCUSDC', time: Date.now(), markPrice: '100' });
+    return Response.json({ T: Date.now(), bids: [['99', '1']], asks: [['101', '2']], ...fields });
+  });
+  const read = () => market.readQuoteBySymbol!(symbol, 'LONG', { fresh: true, capacity: false });
+  assert.equal((await read()).bid, '99');
+  for (fields of [{ s: 'BTCUSDT' }, { symbol: 'ETHUSDC' }, { ps: 'BTCUSDT' }]) assert.equal((await read()).bid, null);
+  assert.equal(parseBook('BINANCE', binance.replace('"st":1', '"st":1,"ps":"BTCUSDC"'), '1'), null);
+});
+
+test('Bybit USDC 的 REST、标记价、资金费和推送仅使用 BASEPERP', async t => {
+  const { stream, latest, tick } = fixture(t);
+  const symbol = 'BYBIT_FUTURE_BTC_USDC';
+  const page = new Page();
+  stream.start('BINANCE', page, { legASymbol: symbol, legBSymbol: symbol });
+  await setImmediate();
+  const ws = latest('orderbook.50.BTCPERP');
+  ws.push(bybitFrame('snapshot', 1, at, [['100', '2']], [['101', '3']]).replaceAll('BTWUSDT', 'BTCPERP'));
+  tick();
+  assert.equal(page.last().gate?.bids[0][0], '100');
+  let responseSymbol = 'BTCPERP';
+  const feed = createMarket(async input => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/symbols')) return Response.json([liveInfo(symbol)]);
+    if (url.pathname.endsWith('/risk_limits')) return Response.json([{ symbol, tiers }]);
+    if (url.searchParams.get('symbol') !== 'BTCPERP') return Response.json({ retCode: 1 });
+    return Response.json({ retCode: 0, time: at, result: url.pathname.endsWith('/orderbook')
+      ? { s: responseSymbol, ts: at, b: [['100', '2']], a: [['101', '3']] }
+      : { category: 'linear', list: [{ symbol: responseSymbol, markPrice: '100.1', fundingRate: '0.001', nextFundingTime: at + 60_000 }] } });
+  });
+  const read = () => feed.readQuoteBySymbol!(symbol, 'LONG', { fresh: true, capacity: false });
+  const q = await read();
+  assert.equal(q.error, null);
+  assert.deepEqual(q.asks, page.last().gate?.asks);
+  assert.equal(q.mark, '100.1');
+  assert.equal(q.funding, '0.001');
+  responseSymbol = 'BTCUSDT';
+  const bad = await read();
+  assert.equal(bad.mark, null);
+  assert.equal(bad.bid, null);
 });

@@ -124,7 +124,7 @@ test('nyse-calendar 精确处理夏令时、2026-12-24 半日市 13:00 ET 与圣
 
 test('catalog 仅保留已接入公开盘口的 5 所合约、保留逐仓标识并全仓优先排序，支持缓存与过期回退', async () => {
   const sample = [
-    { symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', exchange_type: 'HYPERLIQUID', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'false', support_rpi: 'false', lot_size: '0.001', tick_size: '0.01', min_size: '0.001', min_notional: '10', max_limit_size: '1000', max_market_size: '500', default_leverage: '20' },
+    { symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', exchange_type: 'HYPERLIQUID', business_type: 'FUTURE', tag: 'xyz', state: 'live', delist_time: '0', support_cross: 'false', support_rpi: 'false', lot_size: '0.001', tick_size: '0.01', min_size: '0.001', min_notional: '10', max_limit_size: '1000', max_market_size: '500', default_leverage: '20' },
     { symbol: 'GATE_FUTURE_EWY_USDT', exchange_type: 'GATE', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'true', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '5', max_limit_size: '50000', max_market_size: '10000', default_leverage: '25' },
     { symbol: 'BYBIT_FUTURE_EWY_USDC', exchange_type: 'BYBIT', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'false', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '5', max_limit_size: '5000', max_market_size: '2000', default_leverage: '20' },
     { symbol: 'DERIBIT_FUTURE_EWY_USDC', exchange_type: 'DERIBIT', business_type: 'FUTURE', state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'false', lot_size: '0.1', tick_size: '0.01', min_size: '0.1', min_notional: '10', max_limit_size: '5000', max_market_size: '2000', default_leverage: '20' },

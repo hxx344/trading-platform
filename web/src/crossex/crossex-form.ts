@@ -234,6 +234,7 @@ const LEVERAGE_REJECT_REASONS = [
   'CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金',
 ] as const;
 const MARKET_ERROR_ATOMS = [
+  '缺少单笔上限，仅供查看行情',
   '全仓合约规则或风险档位不可用',
   '盘口或合约乘数不可用',
   '标记价不可用',

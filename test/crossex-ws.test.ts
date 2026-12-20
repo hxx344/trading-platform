@@ -2967,6 +2967,7 @@ test('P1-4 & P2-2 CrossEx WS forces protection refresh after fill, deducts batch
       }
     };
     const mkQuote = (venue: 'GATE' | 'BINANCE', at: number) => ({
+      bookSpec: venue === 'GATE' ? { value: '1', at } : undefined,
       venue, at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0,
       funding: null, nextFunding: null, capacity: '500', capacityAt: at, capacityError: null, error: null,
       ruleAt: at,
@@ -3631,4 +3632,70 @@ test('已结清延迟推送与活单重复推 fail-closed 红线：越界时间/
     assert.equal(f.ledger().pendingIdentityConflict, true);
     assert.equal(f.ledger().pendingConflict, true);
   }
+});
+
+test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，换规格拒绝旧序列和旧报价', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  const ws = new Socket(), messages: { channel: string; payload: string[] }[] = [];
+  ws.send = data => { messages.push(JSON.parse(data)); };
+  const watch = [symbol('GATE'), symbol('OKX'), 'BYBIT_FUTURE_BTC_USDT', symbol('BINANCE')];
+  const prices = executionPrices(() => ws as unknown as WebSocket, watch);
+  t.after(() => prices.close());
+  ws.onopen!();
+  assert.deepEqual(messages.find(m => m.channel === 'order_book_1')?.payload, [watch[2]]);
+  assert.deepEqual(messages.find(m => m.channel === 'order_book_5')?.payload, [watch[1]]);
+  assert.deepEqual(messages.find(m => m.channel === 'order_book_20')?.payload, [watch[0], watch[3]]);
+  const p: Plan = { ...plan, short: 'OKX' };
+  let multiplier = '0.1';
+  const feed = createMarket(async input => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith('/symbols')) return Response.json(venues.map(v => ({
+      exchange_type: v, symbol: symbol(v), business_type: 'FUTURE', state: 'live', delist_time: '0',
+      lot_size: '0.01', min_size: '0.01', tick_size: '0.001', min_notional: null,
+      max_limit_size: '100', max_market_size: '100', default_leverage: '5', support_cross: true,
+    })));
+    if (path.endsWith('/risk_limits')) return Response.json(venues.map(v => ({ symbol: symbol(v), tiers: [{
+      tier: '1', min_risk_limit_value: '0', max_risk_limit_value: '50000', maintenance_rate: '0.01', leverage_max: '20', quick_cal_amount: '0',
+    }] })));
+    if (path.endsWith('/open_capacity')) return Response.json([]);
+    if (path.endsWith('/contracts/KORU_USDT')) return Response.json({ name: 'KORU_USDT', type: 'direct',
+      in_delisting: false, status: 'trading', quanto_multiplier: multiplier, enable_decimal: true });
+    if (path.endsWith('/instruments')) return Response.json({ code: '0', data: [{ instId: 'KORU-USDT-SWAP', ctType: 'linear',
+      ctValCcy: 'KORU', state: 'live', ctVal: '0.01', settleCcy: 'USDT' }] });
+    return new Response(null, { status: 503 });
+  });
+  function push() {
+    for (const [i, s] of watch.slice(0, 2).entries()) {
+      ws.push({ event: 'update', channel: i ? 'order_book_5' : 'order_book_20',
+        result: { s, ts: Date.now(), b: [['10', '12.3']], a: [['11', '75.55']] } });
+      ws.push({ event: 'update', channel: 'mark_price', result: { s, mp: '10.5' } });
+    }
+  }
+  push();
+  const first = await prices.read(feed, p);
+  assert.equal(first.gate.asks[0][1], '7.555');
+  assert.equal(first.short.bids[0][1], '0.123');
+  assert.equal(prices.latest(first, p).gate.asks[0][1], '7.555');
+  prices.guard(first.gate, first.short);
+  multiplier = '100';
+  t.mock.timers.tick(10);
+  // 规格变化但还没收到新帧，REST 也没有盘口，不能把原始张数用新面值重算。
+  const fallback = await prices.read(feed, p, false, true);
+  assert.equal(fallback.gate.bid, null);
+  assert.equal(prices.snapshot(p), undefined);
+  assert.throws(() => prices.guard(first.gate), /已变化/);
+  t.mock.timers.tick(10);
+  push();
+  const next = await prices.read(feed, p, false, true);
+  assert.equal(next.gate.asks[0][1], '7555');
+  assert.equal(next.short.bids[0][1], '0.123');
+  t.mock.timers.tick(20);
+  push();
+  assert.throws(() => prices.guard(next.short), /已变化/);
+  multiplier = '0';
+  await prices.read(feed, p, false, true);
+  assert.equal(prices.snapshot(p), undefined);
+  ws.push({ event: 'update', channel: 'order_book_1', result: { s: watch[2], ts: Date.now(),
+    b: [['10', '1'], ['9', '1']], a: [['11', '1']] } });
+  assert.equal(ws.readyState, 3);
 });

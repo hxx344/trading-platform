@@ -40,8 +40,8 @@ export interface CatalogItem {
   tick: string;
   min: string;
   minNotional: string | null;
-  maxLimit: string;
-  maxMarket: string;
+  maxLimit: string | null;
+  maxMarket: string | null;
   defaultLeverage: string;
   supportRpi: boolean;
   supportCross: boolean;

@@ -1,5 +1,14 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
+## 五所行情与执行深度核对（2026-12-20，R3，回滚 v0.334.1）
+
+- **用户可见行为**　Bybit USDC 按原生 `PERP` 代码订阅。OKX USDC 按原生 X-Perps 合约族动态选取唯一在售合约。Hyperliquid 按 CrossEx 的 DEX 标识订阅，缺单笔上限时开放只读行情，继续禁止交易。Binance 拒绝错标的回包。双腿切换时沿用同一合约的撤盘时间，异币种不展示未经换汇的价差与净额。
+- **影响面与待改文件**　`src/crossex/{market,books,maker-market,catalog,types}.ts`、`web/src/crossex/` 盘口、目录和错误提示、对应 CrossEx 测试、本文、模块索引、经验及审查记录。状态与执行共享原生 REST 解析，页面 WS 与执行 WS 保持独立。执行 WS 的 Gate、OKX 原始张数按对应合约乘数换算，Bybit 使用支持的单档频道。
+- **失败与回滚**　合约身份不唯一、规格过期、缺档或错序时停止使用相应数据。保留交易保护、深度、时差和风控限制，不用旧帧填补未知规格。异常时停止新任务，核清在途状态，按原流程回退至 `v0.334.1`。无数据迁移，旧版存在原行情问题。
+- **范围外**　不改变交易写入、账户权限、持仓归属、未决恢复及符号格式，不新增交易所。验证用公开数据和隔离替身，不接真实账户、不发单、不部署服务器。
+
+公开核对使用 [Gate CrossEx 合约目录](https://www.gate.com/docs/developers/crossex/en/) 与 [OKX 原生合约规范](https://www.okx.com/docs-v5/en/)。2026-12-20 的 OKX USDC 目录 272 条均匹配唯一 `FUTURES`、`ruleType=xperp`、`settleCcy=USD` 的线性合约。按 `BASE-USD_UM_XPERP` 查族，再核对未到期、面值币、步长、最小数量与价格步长，盘口、标记价和资金费均用返回的完整 `instId`。Bybit USDC 使用 `BASEPERP`。Hyperliquid 依据合约 `tag` 精确区分主盘、xyz、para、io，同一原生代码优先显示源时间较新的 20 档。单笔上限为空时保留空值，执行规则仍校验失败。现有代码格式外的合约和未接入交易所不开放。
+
 ## Gate 小数张与 Bybit 盘口恢复（2026-12-20，R3，回滚 v0.334.0）
 
 已在 BTW 公开行情验证三个盘口、标记价与资金费。Gate 规格丢失和恢复时分别撤销旧深度，恢复后仅接收更新的源时刻。详见[复现、独立审查与验证记录](reviews/2026-12-20-crossex-gate-bybit-books.md)。

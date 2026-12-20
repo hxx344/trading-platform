@@ -2087,7 +2087,7 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
         totalMatches: 2,
         items: [
           { symbol: 'GATE_FUTURE_EWY_USDT', venue: 'GATE', base: 'EWY', quote: 'USDT', step: '0.1', tick: '0.01', min: '0.1', minNotional: '5', maxLimit: '50000', maxMarket: '10000', defaultLeverage: '25', supportRpi: true, supportCross: true },
-          { symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', venue: 'HYPERLIQUID', base: 'EWY', quote: 'USDC', step: '0.001', tick: '0.01', min: '0.001', minNotional: '10', maxLimit: '1000', maxMarket: '500', defaultLeverage: '20', supportRpi: false, supportCross: false },
+          { symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', venue: 'HYPERLIQUID', base: 'EWY', quote: 'USDC', step: '0.001', tick: '0.01', min: '0.001', minNotional: '10', maxLimit: null, maxMarket: null, defaultLeverage: '20', supportRpi: false, supportCross: false },
         ],
       }),
     });
@@ -2138,6 +2138,7 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   const legBSelect = page.getByLabel('对冲腿 B（自动配平腿） 合约');
   await legBSelect.locator('option[value="HYPERLIQUID_FUTURE_EWY_USDC"]').waitFor({ state: 'attached' });
   await legBSelect.selectOption('HYPERLIQUID_FUTURE_EWY_USDC');
+  assert.match(await legBSelect.locator('option:checked').innerText(), /缺少单笔上限，仅供查看行情/);
   await page.getByText('仅逐仓，不与全仓互抵保证金').waitFor();
   await layout(page, '1280-multi-pair-custom');
 

@@ -88,7 +88,7 @@ function LegPicker({
       {!value.symbol && <option value="">请选择合约…</option>}
       {items.map(it => (
         <option key={it.symbol} value={it.symbol}>
-          {it.base}/{it.quote} · {it.symbol} · {it.defaultLeverage}×{it.supportCross ? ' · 全仓' : ' · 仅逐仓'}{it.supportRpi ? ' · RPI' : ''}
+          {it.base}/{it.quote} · {it.symbol} · {it.defaultLeverage}×{it.supportCross ? ' · 全仓' : ' · 仅逐仓'}{it.supportRpi ? ' · RPI' : ''}{!it.maxLimit || !it.maxMarket ? ' · 缺少单笔上限，仅供查看行情' : ''}
         </option>
       ))}
     </select>

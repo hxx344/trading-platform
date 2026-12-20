@@ -70,6 +70,11 @@ test('推送不续期，普通盘只能回退到独立且新鲜的 REST，含 RP
   assert.equal(displayBook(book, null, 16000).book, null);
   assert.equal(displayBook(book, rest, 17000).book, null);
   assert.equal(displayBook(book, rest, 8999).book, null);
+  const hl = { ...rest, venue: 'HYPERLIQUID', bookSpec: { native: 'para:EWY' } };
+  const pushed = { ...book, native: 'para:EWY' };
+  assert.equal(displayBook(pushed, hl, 11500).book, hl);
+  assert.equal(displayBook(pushed, hl, 11500, 11000).book, null);
+  assert.equal(displayBook({ ...pushed, native: 'xyz:EWY' }, hl, 16000).book, null);
   const revoked = { at: 11000, bids: [], asks: [] };
   assert.equal(displayBook(revoked, rest, 11100).book, null);
   assert.equal(displayBook(null, rest, 11100, revoked.at).book, null);

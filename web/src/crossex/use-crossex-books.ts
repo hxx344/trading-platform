@@ -12,9 +12,14 @@ function validBook(book: Book | null) {
 }
 
 export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0) {
+  if (ws?.native && ws.native !== rest?.bookSpec?.native) rest = null;
   const invalidAt = Math.max(withdrawn, ws && !ws.bids.length ? ws.at : 0);
   const fresh = (book: Book) => book.at > 0 && book.at <= now + 1000 && now - book.at < 6000
     && book.bids.length > 0 && book.asks.length > 0;
+  // Hyperliquid 可能长时间不推同一盘口。REST 也是同一 coin 的 20 档全量，可按源时间取新。
+  if (rest?.venue === 'HYPERLIQUID' && ws && fresh(ws) && rest.at > Math.max(invalidAt, ws.at) && fresh(rest) && ws.native) {
+    return { book: rest, source: 'REST 更新', at: rest.at };
+  }
   if (ws && ws.at > invalidAt && fresh(ws)) return { book: ws, source: 'WS', at: ws.at };
   if (rest && rest.at > invalidAt && fresh(rest)) return { book: rest, source: ws?.bids.length ? 'WS 过期 · REST' : 'REST 回退', at: rest.at };
   if (invalidAt && now - invalidAt < 6000) return { book: null, source: '深度无效', at: invalidAt };
@@ -33,7 +38,10 @@ export function useCrossExBooks(
   const [received, setReceived] = useState<BookFrame | null>(null);
   // 断线只清快照，不能撤回校时或空盘证据，否则较早到达的 REST 会重新生效。
   const clockOffset = useRef(-Infinity);
-  const withdrawn = useRef<Record<string, number>>({ gate: 0, rpi: 0, BINANCE: 0, OKX: 0 });
+  const withdrawn = useRef<Record<string, number>>({});
+  const legA = pair?.legASymbol ?? legacyKoruSymbol('GATE');
+  const legB = pair?.legBSymbol ?? legacyKoruSymbol(short);
+  const buckets = { gate: legA, hedge: legB, rpi: 'RPI:' + (legA.startsWith('GATE_') ? legA : legB) };
   const [status, setStatus] = useState('连接中');
   useEffect(() => {
     let source: EventSource | undefined;
@@ -80,17 +88,14 @@ export function useCrossExBooks(
             || ![frame.gate, frame.rpi, frame.hedge].every(validBook)) return;
           // 缓冲的旧帧不能把行情时钟拨回。页面时钟也会在推送停滞时继续推进。
           clockOffset.current = Math.max(clockOffset.current, frame.now - Date.now());
-          const rpiSym = pair ? (pair.legASymbol.startsWith('GATE_') ? pair.legASymbol : pair.legBSymbol) : '';
           for (const key of ['gate', 'rpi', 'hedge'] as const) {
             const book = frame[key];
-            const bucket = pair
-              ? (key === 'gate' ? `A:${pair.legASymbol}` : key === 'rpi' ? `R:${rpiSym}` : `B:${pair.legBSymbol}`)
-              : (key === 'hedge' ? short : key);
+            const bucket = buckets[key];
             const at = frame.withdrawn?.[key];
             if (Number.isSafeInteger(at) && at <= frame.now + 1000) {
               withdrawn.current[bucket] = Math.max(withdrawn.current[bucket] ?? 0, at);
             }
-            if (book && !book.bids.length) {
+            if (book && !book.bids.length && book.at <= frame.now + 1000) {
               withdrawn.current[bucket] = Math.max(withdrawn.current[bucket] ?? 0, book.at);
             }
           }
@@ -123,5 +128,9 @@ export function useCrossExBooks(
         && received.legBSymbol === legacyKoruSymbol(short)
       )
     )) ? received : null;
-  return { frame, time: local + clockOffset.current, status, withdrawn: withdrawn.current };
+  return { frame, time: local + clockOffset.current, status, withdrawn: {
+    gate: withdrawn.current[buckets.gate] ?? 0,
+    hedge: withdrawn.current[buckets.hedge] ?? 0,
+    rpi: withdrawn.current[buckets.rpi] ?? 0,
+  } };
 }

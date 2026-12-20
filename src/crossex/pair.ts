@@ -48,6 +48,9 @@ export function parseSymbolInfo(symbol: unknown): ParsedSymbol | null {
   return { symbol, venue, base: match[2], quote: match[3] };
 }
 
+export const isHyperliquidTag = (tag: unknown): tag is '' | 'xyz' | 'para' | 'io' =>
+  tag === '' || tag === 'xyz' || tag === 'para' || tag === 'io';
+
 export const isValidCrossExSymbol = (symbol: unknown): symbol is string => parseSymbolInfo(symbol) !== null;
 export const baseCoinOf = (symbol: string): string | null => parseSymbolInfo(symbol)?.base ?? null;
 export const quoteCoinOf = (symbol: string): string | null => parseSymbolInfo(symbol)?.quote ?? null;

@@ -2,7 +2,7 @@
 import { isObject } from '../contracts.ts';
 import type { ModuleSse } from '../module-routes.ts';
 import { bybitUpdate, InvalidBybitDepth, type BybitBook } from './bybit-book.ts';
-import { bookDepth, GATE_SIZE_HEADERS, loadBookMultiplier, type Book, type BookFrame } from './market.ts';
+import { bookDepth, bybitNative, GATE_SIZE_HEADERS, loadBookMultiplier, type Book, type BookFrame, type BookSpec } from './market.ts';
 import { isMarketSupportedVenue, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
 import type { MarketSupportedVenue, ShortVenue } from './types.ts';
 
@@ -31,7 +31,7 @@ function snapshot(at: unknown, id: unknown, bids: unknown, asks: unknown, limit:
 }
 
 // 仅接收有界全量快照。币安的增量频道也叫 depthUpdate，必须核实外层 stream。
-export function parseBook(source: Exclude<Source, 'BYBIT'>, raw: unknown, multiplier: string, targetSymbol?: string) {
+export function parseBook(source: Exclude<Source, 'BYBIT'>, raw: unknown, multiplier: string, targetSymbol?: string, native?: string) {
   if (typeof raw !== 'string' || raw.length > 65536) return null;
   const resolved = targetSymbol ?? legacyKoruSymbol(source === 'RPI' ? 'GATE' : source === 'BINANCE' || source === 'OKX' ? source : 'GATE');
   const info = parseSymbolInfo(resolved);
@@ -39,7 +39,7 @@ export function parseBook(source: Exclude<Source, 'BYBIT'>, raw: unknown, multip
   const quote = info?.quote ?? 'USDT';
   const bnUpper = `${base}${quote}`;
   const bnStream = `${bnUpper.toLowerCase()}@depth20@100ms`;
-  const okxInst = `${base}-${quote}-SWAP`;
+  const okxInst = native ?? (quote === 'USDC' ? null : `${base}-${quote}-SWAP`);
   const gateContract = `${base}_${quote}`;
   try {
     const msg: unknown = JSON.parse(raw, (_key, value, context?: { source?: string }) =>
@@ -48,11 +48,11 @@ export function parseBook(source: Exclude<Source, 'BYBIT'>, raw: unknown, multip
     if (source === 'BINANCE') {
       const d = msg.data;
       if (msg.stream !== bnStream || !isObject(d) || d.e !== 'depthUpdate' || d.s !== bnUpper
-        || (d.st !== undefined && d.st !== '1')) return null;
+        || (d.ps !== undefined && d.ps !== bnUpper) || (d.st !== undefined && d.st !== '1')) return null;
       return snapshot(d.T, d.u, d.b, d.a, 20, '1');
     }
     if (source === 'OKX') {
-      if (!isObject(msg.arg) || msg.arg.channel !== 'books5' || msg.arg.instId !== okxInst
+      if (!okxInst || !isObject(msg.arg) || msg.arg.channel !== 'books5' || msg.arg.instId !== okxInst
         || (msg.action !== undefined && msg.action !== 'snapshot') || !Array.isArray(msg.data) || msg.data.length !== 1) return null;
       const d = msg.data[0];
       if (!isObject(d) || (d.instId !== undefined && d.instId !== okxInst)) return null;
@@ -61,14 +61,12 @@ export function parseBook(source: Exclude<Source, 'BYBIT'>, raw: unknown, multip
     if (source === 'HYPERLIQUID') {
       if (msg.channel !== 'l2Book' || !isObject(msg.data)) return null;
       const d = msg.data;
-      const coin = typeof d.coin === 'string' ? d.coin : '';
-      if (coin !== base && coin !== `xyz:${base}`) return null;
+      if (!native || d.coin !== native) return null;
       const levels = d.levels;
-      if (!Array.isArray(levels) || levels.length !== 2 || !Array.isArray(levels[0]) || !Array.isArray(levels[1])) return null;
-      const norm = (side: unknown[]) => side.map(lvl => isObject(lvl) ? [lvl.px, lvl.sz] : []);
+      const norm = (side: unknown) => Array.isArray(side) ? side.map(lvl => isObject(lvl) ? [lvl.px, lvl.sz] : []) : [];
       const ts = String(d.time ?? '');
-      const parsed = snapshot(ts, ts, norm(levels[0]), norm(levels[1]), 40, '1');
-      return parsed ? { ...parsed, coin } : null;
+      const pair = Array.isArray(levels) && levels.length === 2 ? levels : [];
+      return snapshot(ts, ts, norm(pair[0]), norm(pair[1]), 20, '1');
     }
     const d = msg.result;
     if (msg.channel !== gateChannel(source) || msg.event !== 'all' || !isObject(d)
@@ -78,14 +76,14 @@ export function parseBook(source: Exclude<Source, 'BYBIT'>, raw: unknown, multip
 }
 
 type SocketFactory = (url: string, headers?: Record<string, string>) => WebSocket;
-type Spec = { at: number; value: string; decimalSize?: boolean };
+type Spec = BookSpec;
 type SpecState = { spec: Spec | null; refreshAt: number; changedAt: number; latestAt: number };
 
 // 失效时撤销原盘，恢复时再撤销整段未知规格期间产生的帧。只有首次直接成功不设界限。
 function updateSpec(state: SpecState, next: Spec | null, now: number) {
   const previous = state.spec;
   const recovered = !previous && state.changedAt > 0;
-  if (!next || recovered || (previous && (previous.value !== next.value || previous.decimalSize !== next.decimalSize
+  if (!next || recovered || (previous && (previous.value !== next.value || previous.native !== next.native || previous.decimalSize !== next.decimalSize
     || now - previous.at >= 30_000))) {
     state.changedAt = Math.max(now, state.latestAt, state.changedAt);
   }
@@ -96,16 +94,17 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
   const info = parseSymbolInfo(targetSymbol);
   const base = info?.base ?? 'KORU';
   const quote = info?.quote ?? 'USDT';
-  const okxInst = { channel: 'books5', instId: `${base}-${quote}-SWAP` };
+  const dynamic = source === 'HYPERLIQUID' || (source === 'OKX' && quote === 'USDC');
   const gateContract = `${base}_${quote}`;
-  const bybitTopic = `orderbook.50.${base}${quote}`;
+  const bybitSymbol = bybitNative(base, quote);
+  const bybitTopic = `orderbook.50.${bybitSymbol}`;
   let ws: WebSocket | undefined, book: Book | null = null;
   let lastSequence = -1n, lastUpdate = -1n, lastAt = 0, withdrawn = 0;
-  let hlActiveCoin: string | null = null;
+  let subscribed: string | undefined;
   let deadline = 0, retry = 1000, retryAt = 0;
   function disconnect() {
     book = null;
-    hlActiveCoin = null;
+    subscribed = undefined;
     const previous = ws;
     ws = undefined;
     retryAt = Date.now() + retry;
@@ -116,6 +115,8 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
     }
   }
   function connect(now: number) {
+    const native = subscribed = dynamic ? meta.spec?.native : undefined;
+    if (dynamic && !native) return;
     deadline = now + 8000;
     let first = true;
     let bybit: BybitBook | undefined;
@@ -125,11 +126,10 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
     current.onopen = () => {
       if (ws !== current) return;
       try {
-        if (source === 'OKX') current.send(JSON.stringify({ op: 'subscribe', args: [okxInst] }));
+        if (source === 'OKX') current.send(JSON.stringify({ op: 'subscribe', args: [{ channel: 'books5', instId: native ?? `${base}-${quote}-SWAP` }] }));
         else if (source === 'BYBIT') current.send(JSON.stringify({ op: 'subscribe', args: [bybitTopic] }));
         else if (source === 'HYPERLIQUID') {
-          current.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: `xyz:${base}` } }));
-          current.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: base } }));
+          current.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: native } }));
         } else if (source !== 'BINANCE') current.send(JSON.stringify({
           time: Math.floor(Date.now() / 1000), channel: gateChannel(source), event: 'subscribe', payload: [gateContract, '100', '0'],
         }));
@@ -139,32 +139,20 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
       if (current !== ws) return;
       const multiplier = meta.spec;
       const received = Date.now();
-      if (!multiplier || received - multiplier.at >= 30_000) return;
-      let next: BybitBook | { book: Book; sequence: bigint; coin?: string } | null;
+      if (!multiplier || received - multiplier.at >= 30_000 || (dynamic && multiplier.native !== native)) return;
+      let next: BybitBook | { book: Book; sequence: bigint } | null;
       if (source === 'BYBIT') {
         try {
-          next = bybitUpdate(event.data, base + quote, bybit, received);
+          next = bybitUpdate(event.data, bybitSymbol, bybit, received);
         } catch (error) {
           // 不再接续坏增量。保留撤盘界限，防止断开后回填更早的 REST。
           withdrawn = Math.max(withdrawn, received, lastAt, error instanceof InvalidBybitDepth ? error.at : 0);
           return disconnect();
         }
       } else {
-        next = parseBook(source, event.data, multiplier.value, targetSymbol);
+        next = parseBook(source, event.data, multiplier.value, targetSymbol, native);
       }
       if (!next) return;
-      if (source === 'HYPERLIQUID' && 'coin' in next && next.coin) {
-        if (hlActiveCoin === null) {
-          if (!next.book.bids.length || !next.book.asks.length) return;
-          hlActiveCoin = next.coin;
-          const unusedCoin = next.coin === base ? `xyz:${base}` : base;
-          try {
-            current.send(JSON.stringify({ method: 'unsubscribe', subscription: { type: 'l2Book', coin: unusedCoin } }));
-          } catch { /* best effort */ }
-        } else if (next.coin !== hlActiveCoin) {
-          return;
-        }
-      }
       if (next.book.at > received + 1000 || received - next.book.at >= 6000 || next.book.at < lastAt
         || next.book.at <= meta.changedAt || next.book.at <= withdrawn) return;
       // 短断线后第一张全量快照可能与断线前同序，只作本连接基线，不重发或续期旧盘。
@@ -183,7 +171,7 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
       lastAt = next.book.at;
       meta.latestAt = Math.max(meta.latestAt, lastAt);
       lastSequence = next.sequence;
-      book = next.book;
+      book = native ? { ...next.book, native } : next.book;
       if (book.bids.length) {
         retry = 1000;
         deadline = received + 15_000;
@@ -193,11 +181,16 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
   return {
     get withdrawn() { return Math.max(withdrawn, meta.changedAt); },
     read(now: number) {
+      if (meta.spec && now - meta.spec.at >= 30_000) updateSpec(meta, null, now);
+      if (ws && dynamic && subscribed !== meta.spec?.native) {
+        disconnect();
+        lastSequence = -1n;
+        retryAt = now;
+      }
       if (ws && now >= deadline) disconnect();
       if (!ws && now >= retryAt) {
         try { connect(now); } catch { disconnect(); }
       }
-      if (meta.spec && now - meta.spec.at >= 30_000) updateSpec(meta, null, now);
       if (!meta.spec || (book && book.at <= meta.changedAt)) {
         book = null;
         return null;
@@ -230,12 +223,12 @@ export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl
     const specKey = `${venue}:${targetSymbol}`;
     let meta = specs.get(specKey);
     if (!meta) {
-      meta = (venue === 'BINANCE' || venue === 'BYBIT' || venue === 'HYPERLIQUID')
+      meta = (venue === 'BINANCE' || venue === 'BYBIT')
         ? { spec: { value: '1', at: Infinity }, refreshAt: Infinity, changedAt: 0, latestAt: 0 }
         : { spec: null, refreshAt: 0, changedAt: 0, latestAt: 0 };
       specs.set(specKey, meta);
     }
-    if ((venue === 'GATE' || venue === 'OKX') && now >= meta.refreshAt) {
+    if ((venue === 'GATE' || venue === 'OKX' || venue === 'HYPERLIQUID') && now >= meta.refreshAt) {
       meta.refreshAt = now + 15_000;
       const current = meta;
       void loadBookMultiplier(venue, fetchImpl, targetSymbol).then(value => {

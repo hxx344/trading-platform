@@ -1,7 +1,7 @@
-// Dedicated CrossEx execution feed. CrossEx [price, qty] is in base units.
-// Never borrow a browser book, a native contract multiplier or a delta frame.
+// 独立执行行情。CrossEx 的 Gate、OKX 快照保留原生张数，按执行器自己的规格换算。
+// 页面盘口和增量帧不进入此路径。
 import { isRecord } from '../live/http.ts';
-import { bookDepth, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
+import { bookDepth, type Book, type BookSpec, type Market, type MarketFeed, type Quote } from './market.ts';
 import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair } from './pair.ts';
 import { freshHedgeQuote } from './pricing.ts';
 import type { LegacyVenue, Plan, Venue } from './types.ts';
@@ -10,12 +10,12 @@ const endpoint = 'wss://api.gateio.ws/ws/crossex/public';
 const DEFAULT_SYMBOLS = ['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT'];
 function channelsFor(symbols: readonly string[]): Map<string, string[]> {
   const unique = [...new Set(symbols)];
-  const depth20 = unique.filter(s => !s.startsWith('OKX_'));
-  const depth5 = unique.filter(s => s.startsWith('OKX_'));
-  const map = new Map<string, string[]>();
-  map.set('mark_price', unique);
-  if (depth20.length) map.set('order_book_20', depth20);
-  if (depth5.length) map.set('order_book_5', depth5);
+  const map = new Map<string, string[]>([['mark_price', unique]]);
+  for (const symbol of unique) {
+    const channel = symbol.startsWith('OKX_') ? 'order_book_5' : symbol.startsWith('BYBIT_') ? 'order_book_1' : 'order_book_20';
+    if (!map.has(channel)) map.set(channel, []);
+    map.get(channel)!.push(symbol);
+  }
   return map;
 }
 export type ExecutionPrices = ReturnType<typeof executionPrices>;
@@ -25,7 +25,8 @@ export function executionPrices(
 ) {
   const byChannel = channelsFor(symbols);
   const books = new Map<string, Book>(), marks = new Map<string, { mark: string; markAt: number }>();
-  const pushed = new WeakSet<Quote>();
+  const pushed = new WeakMap<Quote, Book>();
+  const specs = new Map<string, { spec?: BookSpec; changedAt: number }>();
   const listeners = new Set<(event: Venue | 'disconnect') => void>();
   const keyOf = (q: Pick<Quote, 'venue' | 'symbol'>) => q.symbol ?? legacyKoruSymbol(q.venue as LegacyVenue);
   let ws: WebSocket | undefined, heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -75,7 +76,10 @@ export function executionPrices(
         if (typeof event.data !== 'string' || event.data.length > 65536) return disconnect();
         const msg: unknown = JSON.parse(event.data);
         if (!isRecord(msg) || msg.error != null || typeof msg.channel !== 'string') return disconnect();
-        if (msg.event === 'subscribe') return;
+        if (msg.event === 'subscribe') {
+          if (isRecord(msg.result) && msg.result.status === 'failed') disconnect();
+          return;
+        }
         const row = msg.result;
         if (msg.event !== 'update' || !isRecord(row) || typeof row.s !== 'string' ||
             !byChannel.get(msg.channel)?.includes(row.s)) return disconnect();
@@ -93,7 +97,7 @@ export function executionPrices(
           emit(venue);
         } else {
           if (at < (books.get(row.s)?.at ?? 0)) return;
-          const valid = (side: unknown) => Array.isArray(side) && side.length <= (venue === 'OKX' ? 5 : 20) &&
+          const valid = (side: unknown) => Array.isArray(side) && side.length <= (venue === 'OKX' ? 5 : venue === 'BYBIT' ? 1 : 20) &&
             side.every(entry => Array.isArray(entry) && entry.length === 2 && entry.every(v => typeof v === 'string'));
           if (!valid(row.b) || !valid(row.a)) return disconnect();
           books.set(row.s, { at, ...bookDepth(row.b, row.a, '1') });
@@ -102,14 +106,38 @@ export function executionPrices(
       } catch { disconnect(); }
     };
   }
+  const needsSpec = (q: Quote) => q.venue === 'GATE' || q.venue === 'OKX' || q.venue === 'HYPERLIQUID';
+  function recordProtection(next: Market) {
+    protection = next;
+    for (const q of [next.gate, next.short]) {
+      if (!needsSpec(q)) continue;
+      const key = keyOf(q), prev = specs.get(key), now = Date.now();
+      const spec = q.bookSpec;
+      const reset = !spec || (prev && (!prev.spec || prev.spec.value !== spec.value || prev.spec.native !== spec.native
+        || prev.spec.decimalSize !== spec.decimalSize || now - prev.spec.at >= 30_000));
+      const changedAt = reset ? Math.max(now, books.get(key)?.at ?? 0, marks.get(key)?.markAt ?? 0, prev?.changedAt ?? 0)
+        : prev?.changedAt ?? 0;
+      specs.set(key, { spec, changedAt });
+    }
+  }
+  function currentSpec(q: Quote, at: number, markAt: number) {
+    if (!needsSpec(q)) return true;
+    const state = specs.get(keyOf(q)), spec = q.bookSpec;
+    return !!state?.spec && !!spec && Date.now() - spec.at < 30_000 && Date.now() - state.spec.at < 30_000
+      && state.spec.value === spec.value && state.spec.native === spec.native && state.spec.decimalSize === spec.decimalSize
+      && Math.min(at, markAt) > state.changedAt;
+  }
   function quote(q: Quote | undefined, opening: boolean): Quote | undefined {
     if (!q || !q.rule || q.error) return;
     const key = keyOf(q);
     const depth = books.get(key), mark = marks.get(key), now = Date.now();
     if (!depth || !mark || now - depth.at >= 1000 || now - mark.markAt >= 12_000 ||
         now - q.ruleAt >= 30_000 || (opening && (q.capacityError || now - q.capacityAt >= 6000))) return;
-    const current = { ...q, ...depth, ...mark, bid: depth.bids[0][0], ask: depth.asks[0][0] };
-    pushed.add(current);
+    if (!currentSpec(q, depth.at, mark.markAt)) return;
+    const { bids, asks } = q.bookSpec && q.bookSpec.value !== '1'
+      ? bookDepth(depth.bids, depth.asks, q.bookSpec.value) : depth;
+    const current = { ...q, at: depth.at, bids, asks, ...mark, bid: bids[0][0], ask: asks[0][0] };
+    pushed.set(current, depth);
     return current;
   }
   function latest(q: Quote, opening: boolean) {
@@ -151,7 +179,7 @@ export function executionPrices(
         if (!pushed.has(q)) continue;
         const key = keyOf(q);
         const depth = books.get(key), mark = marks.get(key);
-        if (depth?.bids !== q.bids || mark?.mark !== q.mark || Date.now() - q.at >= 1000) {
+        if (depth !== pushed.get(q) || mark?.mark !== q.mark || Date.now() - q.at >= 1000 || !currentSpec(q, q.at, q.markAt)) {
           throw new Error('CrossEx 执行盘口已变化');
         }
       }
@@ -169,7 +197,7 @@ export function executionPrices(
         if (forceProtection || !protection || keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol || [protection.gate, protection.short].some(q =>
           Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500))) {
           const next = await protectFn().catch(() => undefined);
-          if (next && ticket === generation) protection = next;
+          if (next && ticket === generation) recordProtection(next);
         }
         const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
         if (gate && short && keyOf(gate) === pair.legA.symbol && keyOf(short) === pair.legB.symbol) return { gate, short };
@@ -180,7 +208,7 @@ export function executionPrices(
       const snapshot = (!isLegacyKoruPair(pair) && feed.readPair)
         ? await feed.readPair(pair, true)
         : await feed.read(plan.short, true);
-      if (ticket === generation) protection = snapshot;
+      if (ticket === generation) recordProtection(snapshot);
       return snapshot;
     },
     hedge(plan: Plan) {

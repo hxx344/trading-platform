@@ -637,6 +637,11 @@ function parseHealthFactor1e4(raw: unknown): number | null {
   return null;
 }
 
+function isAcknowledgedAttentionJob(job: JsonObj): boolean {
+  const ackAt = numOrNull(job.acknowledgedAt);
+  return ackAt !== null && ackAt > 0 && job.locked !== true && job.strategyPending !== true;
+}
+
 function countJobs(rawJobs: unknown): { active: number; attention: number; failed: number } {
   const jobs = Array.isArray(rawJobs) ? rawJobs.filter(isObj) : [];
   let active = 0;
@@ -644,7 +649,9 @@ function countJobs(rawJobs: unknown): { active: number; attention: number; faile
   let failed = 0;
   for (const job of jobs) {
     const st = String(job.status ?? '').toLowerCase();
-    if (st === 'attention') attention += 1;
+    if (st === 'attention') {
+      if (!isAcknowledgedAttentionJob(job)) attention += 1;
+    }
     else if (st === 'failed') failed += 1;
     else if (st === 'accepted' || st === 'running' || st === 'stopping' || st === 'recovering') active += 1;
   }
@@ -1020,6 +1027,11 @@ export async function collectGlobalRiskOverview(
     }
 
     const attention = reviewRules.length + jobs.attention + residualLegs;
+    const attentionParts: string[] = [];
+    if (residualLegs > 0) attentionParts.push(`单腿 ${residualLegs}`);
+    if (reviewRules.length > 0) attentionParts.push(`规则 ${reviewRules.length}`);
+    if (jobs.attention > 0) attentionParts.push(`任务 ${jobs.attention}`);
+    const attentionDetail = attentionParts.length > 0 ? `（${attentionParts.join('、')}）` : '';
     const state: StrategyRunState = (err || topErr) ? 'error'
       : attention > 0 ? 'attention'
         : activeRules.length > 0 || pairs.length > 0 || jobs.active > 0 ? 'running'
@@ -1035,7 +1047,7 @@ export async function collectGlobalRiskOverview(
       activeCount: activeRules.length + pairs.length,
       attentionCount: attention,
       pendingCount: jobs.active,
-      summary: err ?? topErr ?? `活跃规则 ${activeRules.length}，配对持仓 ${pairs.length}，未配对/待核 ${attention}${manualLegs ? `，手动仓位 ${manualLegs}（不计入待核）` : ''}`,
+      summary: err ?? topErr ?? `活跃规则 ${activeRules.length}，配对持仓 ${pairs.length}，未配对/待核 ${attention}${attentionDetail}${manualLegs ? `，手动仓位 ${manualLegs}（不计入待核）` : ''}`,
       canKillSwitch: true,
     });
   }

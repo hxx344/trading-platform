@@ -19,7 +19,7 @@ function emptyVenueView() {
   return { available: true, configured: false, status: 'missing', savedAt: null, credentialVersion: 0, warnings: [], error: '' };
 }
 
-async function mountMockApi(page, { okxManaged = false, unmatched = [], manualPosts = null, complete = true } = {}) {
+async function mountMockApi(page, { okxManaged = false, unmatched = [], rules = [], jobs = [], manualPosts = null, complete = true } = {}) {
   let okxState = okxManaged
     ? {
         available: true, configured: true, status: 'ready', managed: true, managedBy: 'oil', oilDisabled: false,
@@ -53,8 +53,8 @@ async function mountMockApi(page, { okxManaged = false, unmatched = [], manualPo
     venues: boundVenues(),
     transport: 'live',
     error: null,
-    rules: [],
-    jobs: [],
+    rules,
+    jobs,
     portfolio: {
       now: Date.now(), readAt: Date.now(), readEveryMs: 15_000, timeoutMs: 10_000,
       accounts: unmatchedRows.length ? [{
@@ -252,4 +252,109 @@ describe('standalone native accounts module & streamlined native spread page', {
     assert.equal(await table.locator('tr', { hasText: 'BTCUSDT' }).getByRole('button', { name: '标记为手动' }).isDisabled(), true, '快照不完整时应禁用新标');
     assert.equal(await table.locator('tr', { hasText: 'CAPUSDT' }).getByRole('button', { name: '取消标记' }).isDisabled(), false, '快照不完整时仍允许取消标记');
   });
+
+  for (const [label, size] of [['desktop-1280', viewport], ['mobile-390', mobile]]) {
+    test(`${label}：已确认历史 attention 任务不显示待人工提醒；存在待核规则/任务时顶部展示定位入口`, async t => {
+      const site = await serve(t);
+      const page = await openPage(t, browser, site, size);
+      const now = Date.now();
+      const makeJob = (id, extra) => ({
+        id,
+        endCode: null,
+        market: 'native',
+        preset: 'cross-exchange',
+        rebalance: null,
+        group: null,
+        peerHalt: null,
+        leadSkipped: null,
+        leadDeviation: null,
+        action: 'open',
+        status: 'attention',
+        reason: '两腿成交不平衡：Binance 39，Bybit 30，未对冲 9 BTW；敞口保留，需人工处理',
+        stopRequested: false,
+        createdAt: now - 120_000,
+        deadlineAt: now - 60_000,
+        holdNewSends: false,
+        locked: false,
+        acknowledgedAt: now - 90_000,
+        strategyPending: false,
+        batches: null,
+        legs: [
+          {
+            venue: 'binance', symbol: 'BTWUSDT', side: 'long', orderSide: 'buy', orderType: 'market',
+            plannedQuantity: '50', accountId: 'bn12…7890', priceBound: '2.2878', limitPrice: null,
+            contractSize: '1', quantityStep: '1', skippedQuantity: '0', plannedBarrels: '50', filledBarrels: '39',
+            averagePrice: '2.2875', previewQuote: { bid: '2.2874', ask: '2.2878' }, attempts: 1, filledQuantity: '39', operation: null,
+          },
+          {
+            venue: 'bybit', symbol: 'BTWUSDT', side: 'short', orderSide: 'sell', orderType: 'market',
+            plannedQuantity: '50', accountId: 'by12…7890', priceBound: '2.2935', limitPrice: null,
+            contractSize: '1', quantityStep: '10', skippedQuantity: '0', plannedBarrels: '50', filledBarrels: '30',
+            averagePrice: '2.2942', previewQuote: { bid: '2.2935', ask: '2.2951' }, attempts: 1, filledQuantity: '30', operation: null,
+          },
+        ],
+        events: [],
+        ...extra,
+      });
+      const manualLeg = {
+        venue: 'binance', accountId: 'bn12…7890', accountMode: 'standard', symbol: 'BTCUSDT', venueSymbol: 'BTCUSDT', base: 'BTC',
+        assetClass: 'crypto', tradableNative: true, side: 'short', quantity: '1', totalQuantity: '1', entryPrice: '44500', markPrice: '44500',
+        notional: '44500', unrealizedPnl: '0', leverage: '5', liquidationPrice: null, updatedAt: now, quoteCurrency: 'USDT',
+        marginMode: 'cross', ruleId: null, manual: true, manualStale: false,
+      };
+      const errors = [];
+      page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+
+      // 场景 1：仅手动仓位 + 已确认的 attention 历史任务 -> 顶部不渲染待人工提醒
+      await mountMockApi(page, {
+        unmatched: [manualLeg],
+        jobs: [makeJob('11428f3b-c7f8-4dd8-8ecc-b6ae21239266')],
+      });
+      await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/okx');
+      await page.getByRole('heading', { name: '原生跨所套利' }).waitFor();
+      await page.getByText('已结束的任务（最近 1 个）').waitFor();
+      assert.equal(await page.getByRole('region', { name: '待人工处理提醒' }).count(), 0, '已确认任务与手动仓位不应触发顶部待人工提醒');
+
+      // 场景 2：存在待核规则 + 未确认持锁 attention 任务 -> 顶部提醒列出明细并可直接定位
+      const page2 = await openPage(t, browser, site, size);
+      page2.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+      await mountMockApi(page2, {
+        unmatched: [manualLeg],
+        rules: [{
+          id: 'rule-review-1',
+          phase: 'review',
+          note: '两腿成交不平衡，需人工核对',
+          completed: 0,
+          held: '0',
+          positionVerified: false,
+          stopping: false,
+          jobId: null,
+          ticket: {
+            symbol: 'ETHUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '1', slippageBps: 10,
+            automation: { openPercent: '0.5', closePercent: '0.1', rounds: 1, maxLegUsdt: '1000' },
+          },
+        }],
+        jobs: [
+          makeJob('11428f3b-c7f8-4dd8-8ecc-b6ae21239266'),
+          makeJob('22428f3b-c7f8-4dd8-8ecc-b6ae21239266', { locked: true, acknowledgedAt: null }),
+        ],
+      });
+      await page2.goto(site.origin + '/#/native-spread/BTCUSDT/binance/okx');
+      const bar = page2.getByRole('region', { name: '待人工处理提醒' });
+      await bar.waitFor();
+      await bar.getByText('待人工处理（2）').waitFor();
+      await bar.getByText('待核自动规则 1 条 · 待核执行任务 1 笔').waitFor();
+      await bar.getByRole('button', { name: '查看待核规则' }).click();
+      await bar.getByRole('button', { name: '查看待核任务' }).click();
+      await page2.getByRole('button', { name: '已人工处理，释放合约' }).waitFor();
+
+      const layout = await page2.evaluate(() => ({
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        inlineStyles: document.querySelectorAll('[style]').length,
+      }));
+      assert.equal(layout.overflow, 0, `${label} 下带待人工提醒的原生跨所页不应横向溢出`);
+      assert.equal(layout.inlineStyles, 0, `${label} 下不应引入内联样式`);
+      assert.deepEqual(errors.filter(e => /Content Security Policy/i.test(e)), []);
+    });
+  }
 });

@@ -1348,3 +1348,67 @@ test('R3 #88 P3-1: localPost 回调异常相互隔离，write() 仍释放外部�
     core2.executor.close();
   }
 }, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, unresolvedGraceMs: 1_000 } }));
+
+test('recentJobStatuses 与 recentJobs：超上限仍保留持锁 attention，确认后返回 acknowledgedAt，策略未决标为 strategyPending', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  // 1) 在 CLUSDT 跨所原油任务制造未确认 attention（持锁）
+  h.bybit.inject({ operation: 'place', mode: 'reject' });
+  const { jobId: attnId } = await previewAndConfirm(h);
+  const attn = await settle(h, attnId);
+  assert.equal(attn.status, 'attention');
+  assert.equal(attn.locked, true);
+  assert.equal(attn.acknowledgedAt, null);
+
+  // 2) 在 BZUSDT 上连续完成 2 笔较新的原油任务，把 CLUSDT 的 attention 挤出 limit=1 的近期窗口
+  const bzIntent = {
+    market: 'oil' as const,
+    preset: 'cross-exchange' as const,
+    symbol: 'BZUSDT',
+    action: 'open' as const,
+    timeoutMs: 60_000,
+    legs: [
+      { venue: 'binance' as const, side: 'long' as const, quantity: '1', orderType: 'market' as const },
+      { venue: 'bybit' as const, side: 'short' as const, quantity: '1', orderType: 'market' as const },
+    ],
+  };
+  for (let i = 0; i < 2; i++) {
+    h.advance(1_000);
+    const { jobId } = await previewAndConfirm(h, bzIntent);
+    assert.equal((await settle(h, jobId)).status, 'completed');
+  }
+
+  // 未确认持锁任务即使落在 limit=1 之外，也必须出现在 recentJobStatuses 与 recentJobs 中
+  const statusesBefore = h.ex.recentJobStatuses(1, 'oil');
+  assert.equal(statusesBefore.length, 2);
+  assert.ok(statusesBefore.some(item => item.status === 'attention' && item.acknowledgedAt === null && item.locked === true && item.strategyPending === false));
+  const jobsBefore = h.ex.recentJobs(1, 'oil');
+  assert.ok(jobsBefore.some(item => item.id === attnId && item.locked === true && item.acknowledgedAt === null));
+
+  // 3) 人工确认释放（并在交易所平清残仓）后，recentJobStatuses 返回 acknowledgedAt 且 locked=false，且不再越过 limit=1 挤入窗口
+  h.binance.setPosition('BN1001', 'CLUSDT', 'long', '0');
+  const acked = h.ex.acknowledge(attnId, randomUUID(), SESSION);
+  assert.equal(acked.locked, false);
+  assert.ok(typeof acked.acknowledgedAt === 'number' && acked.acknowledgedAt > 0);
+  assert.equal(h.ex.recentJobs(1, 'oil').length, 1);
+  const statusesAfter = h.ex.recentJobStatuses(20, 'oil');
+  assert.ok(statusesAfter.some(item => item.status === 'attention' && item.acknowledgedAt === acked.acknowledgedAt && item.locked === false && item.strategyPending === false));
+
+  // 4) Bybit 追价策略回报丢失进入孤儿策略未决 -> strategyPending=true
+  h.bybit.inject({ operation: 'strategy-place', mode: 'lost-response' });
+  const chaseOilIntent = {
+    market: 'oil' as const,
+    preset: 'cross-exchange' as const,
+    symbol: 'CLUSDT',
+    action: 'open' as const,
+    timeoutMs: 60_000,
+    legs: [
+      { venue: 'bybit' as const, side: 'long' as const, quantity: '1', orderType: 'chase' as const },
+      { venue: 'binance' as const, side: 'short' as const, quantity: '1', orderType: 'market' as const },
+    ],
+  };
+  const { jobId: chaseId } = await previewAndConfirm(h, chaseOilIntent);
+  const chaseEnded = await settle(h, chaseId);
+  assert.equal(chaseEnded.status, 'attention');
+  assert.equal(chaseEnded.strategyPending, true);
+  assert.ok(h.ex.recentJobStatuses(20, 'oil').some(item => item.status === 'attention' && item.acknowledgedAt === null && item.locked === true && item.strategyPending === true));
+}));

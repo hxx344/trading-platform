@@ -99,6 +99,7 @@
 - 模拟、观察、影子运行的模块仍列在健康度矩阵里，灰显并标“不计入”（`simulated: true`），不进入 `strategySummary` 的各项计数，也不参与策略定级；`strategySummary.simulated` 是这类模块的个数。判定口径：Apyx 脱锚与循环贷为观察模式、未 `halted` 且无实盘仓、无实盘挂单、无在途链上交易（`pendingApproves`/`pendingVaultTxs`/`pendingFinalityTxCount` 及循环贷实盘 `prepared`/`inflight` 交易）、无读取或链上/钱包错误（含循环贷 `wallet.lastError`，循环贷另需链上健康因子正常且未陈旧）；MEV 非实盘且无故障、无非手动停机（`haltReason` 为空或「用户停止」）、无未结链上交易或预留 Gas；资金费组合始终是模拟组合。仍有实盘残留、真实停机或链上未决时照常计入并保留保证金/守卫/错误告警。
 - 影子、观察模式下的挂单、持仓、规则和任务一律不计未决、待人工或敞口；除息套利只统计 `mode !== 'shadow'` 的仓位、规则和任务。
 - 原生跨所在页面标记为手动的未配对仓位（`unmatched[].manual === true`），仍计入分标的净 Delta 和总敞口，在 `symbolExposures[].manualNetUsd` 单列，但敞口定级按扣除手动部分后的净额计算，也不计入“未配对/待核”。资产账本缓存同所同向的仓位照常去重（`hyperliquid` `xyz` 匹配 `hl-xyz`/`xyz`、`io` 匹配 `entropy`/`hyperliquid`、`rh-lighter` 匹配 `rh-lighter`/`rh`），不会把手动或策略仓位重复计入。
+- 原油、海力士、金油与原生跨所的双腿执行任务在人工点击「已人工处理，释放合约」后，`status` 保留为 `attention` 供审计与绩效回溯，同时落盘 `acknowledgedAt` 并释放合约锁；总览仅将未确认、仍持锁或存在孤儿追价策略（`acknowledgedAt` 为空、`locked === true` 或 `strategyPending === true`）的 `attention` 任务计入待人工，且未结束与持锁任务不受最近 20 条上限截断。原生跨所总览卡片在存在待核项时列出「单腿 / 规则 / 任务」明细，原生跨所页顶部同步展示待人工提醒与一键定位入口。
 
 ---
 

@@ -405,7 +405,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, stale, now, for
       </> : null}
 
       {unmatched.length ? <>
-        <div className="native-subsection-head">
+        <div className="native-subsection-head" id="native-unmatched">
           <h3>未配平单腿敞口</h3>
           <span>{summary.unmatchedCount} 条待核 · {summary.manualCount} 条已标记手动 · 待核项需确认是否手工保留或补齐对冲</span>
         </div>
@@ -988,6 +988,16 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const pastJob = tracked && !listed && historical.data?.id === tracked && historical.data.market === 'native' ? historical.data : null;
   const jobs = pastJob ? [pastJob, ...state.jobs] : state.jobs;
   const availableSymbols = symbolsRes.data?.symbols ?? NATIVE_SYMBOLS;
+  const pendingUnmatchedCount = portfolio.summary.unmatchedCount;
+  const reviewRuleCount = state.rules.filter(rule => rule.phase === 'review').length;
+  const pendingAttentionJobCount = state.jobs.filter(
+    job => job.status === 'attention' && !(typeof job.acknowledgedAt === 'number' && job.acknowledgedAt > 0 && !job.locked && !job.strategyPending),
+  ).length;
+  const attentionTotal = pendingUnmatchedCount + reviewRuleCount + pendingAttentionJobCount;
+  const jumpToSection = (id: string) => {
+    const el = document.getElementById(id);
+    el?.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  };
 
   async function refreshPortfolio() {
     if (refreshing) return;
@@ -1065,6 +1075,23 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       </div>
     </section>
     {portfolio.accounts.length ? <OverviewStrip portfolio={portfolio} /> : null}
+    {attentionTotal > 0 ? <section className="trading-panel ns-attention-panel" role="region" aria-label="待人工处理提醒">
+      <div className="ns-attention-bar">
+        <div className="ns-attention-summary">
+          <strong><CircleAlert size={15} aria-hidden="true" />待人工处理（{attentionTotal}）</strong>
+          <span>{[
+            pendingUnmatchedCount > 0 ? `未配平单腿 ${pendingUnmatchedCount} 条` : '',
+            reviewRuleCount > 0 ? `待核自动规则 ${reviewRuleCount} 条` : '',
+            pendingAttentionJobCount > 0 ? `待核执行任务 ${pendingAttentionJobCount} 笔` : '',
+          ].filter(Boolean).join(' · ')}</span>
+        </div>
+        <div className="ns-attention-actions">
+          {pendingUnmatchedCount > 0 ? <button type="button" className="button secondary" onClick={() => jumpToSection('native-unmatched')}>查看未配平单腿</button> : null}
+          {reviewRuleCount > 0 ? <button type="button" className="button secondary" onClick={() => jumpToSection('native-rules')}>查看待核规则</button> : null}
+          {pendingAttentionJobCount > 0 ? <button type="button" className="button secondary" onClick={() => jumpToSection('native-jobs')}>查看待核任务</button> : null}
+        </div>
+      </div>
+    </section> : null}
 
     <div className="ns-workspace-box"><div className="ns-workspace">
       <Ticket
@@ -1091,7 +1118,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
     <PositionsPanel portfolio={portfolio} stale={stale} now={now} formLocked={formLocked || !!form.funding} onPrefillClose={triggerClosePrefill} onExpired={sessionExpired} onRefresh={refresh} />
     <AssetsPanel portfolio={portfolio} stale={stale} now={now} />
 
-    <section className="trading-panel execution-panel"><header className="trading-panel-heading"><h2>自动规则</h2></header>
+    <section className="trading-panel execution-panel" id="native-rules"><header className="trading-panel-heading"><h2>自动规则</h2></header>
       {state.rules.length === 0 && <p className="execution-message">暂无自动规则</p>}
       {state.rules.map(rule => {
         const rBase = baseOfSymbol(rule.ticket.symbol);
@@ -1114,7 +1141,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       })}
       {error && <p role="alert" className="execution-message warning">{error}</p>}
     </section>
-    <section className="trading-panel execution-panel"><header className="trading-panel-heading"><h2>执行任务</h2></header>
+    <section className="trading-panel execution-panel" id="native-jobs"><header className="trading-panel-heading"><h2>执行任务</h2></header>
       {tracked && !listed && !pastJob ? <p role="status" className="execution-message">{historical.error ? `读取任务失败：${historical.error.message} ` : '正在读取任务…'}
         {historical.error && <button type="button" className="button secondary" onClick={() => void historical.refresh()}>重试</button>}</p>
         : !jobs.length && <p className="execution-message">暂无执行任务</p>}

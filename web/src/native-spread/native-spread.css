@@ -6,6 +6,12 @@
 .oil-page .ns-var-summary strong{font-size:13px;color:var(--text-primary)}
 .oil-page .ns-var-warning{font-size:12px;color:var(--warning);overflow-wrap:anywhere}
 .oil-page .ns-var-panel + .ns-var-panel{margin-top:-4px}
+.oil-page .ns-attention-panel{padding:12px 16px;border-color:var(--warning-border);background:var(--warning-soft)}
+.oil-page .ns-attention-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.oil-page .ns-attention-summary{display:flex;flex-direction:column;gap:3px;min-width:0}
+.oil-page .ns-attention-summary strong{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--warning)}
+.oil-page .ns-attention-summary span{font-size:12px;color:var(--text-secondary);overflow-wrap:anywhere}
+.oil-page .ns-attention-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .oil-page .variational-session{margin-top:12px;padding:14px;border:1px solid var(--surface-4);border-radius:var(--radius-md);background:var(--surface-1);display:grid;gap:12px}
 .oil-page .variational-session-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
 .oil-page .variational-session-heading h3{font-size:14px;color:var(--text-primary)}

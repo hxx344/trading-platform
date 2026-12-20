@@ -31,6 +31,7 @@ import * as ok from './live-fake-okx.ts';
 import { fakeVariationalToken } from './monitor-fake.ts';
 import type { NativeRuleHooks } from '../src/native-spread/execution.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
+import { collectGlobalRiskOverview } from '../src/service/global-risk.ts';
 
 const manual: NativeTicket = { symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10 };
 const auto = { ...manual, automation: { openPercent: '1', closePercent: '0.2', rounds: 1, maxLegUsdt: '1100' } };
@@ -4217,4 +4218,42 @@ test('P1-3 持仓原生规则遇 L205 瞬时拒单/symbol_locked 保持 holding 
   h.bybit.setBook(symbol, { bid: '100000', ask: '100010' });
   await h.ex.tickNative();
   assert.equal(h.ex.nativeState().rules.find(r => r.id === plan.id)!.phase, 'working', '瞬态解除后自动平仓保护恢复生效');
+}));
+
+test('原生跨所总览快照：未确认 attention 任务计入待核，确认释放后清零', () => fixture(async h => {
+  h.bybit.inject({ operation: 'place', mode: 'reject' });
+  const plan = await h.ex.nativePreview(manual, SESSION);
+  const { job } = h.ex.confirm(confirm(plan.id), SESSION);
+  const finished = await settle(h, job.id);
+  assert.equal(finished.status, 'attention');
+  assert.equal(finished.locked, true);
+  assert.equal(finished.acknowledgedAt, null);
+
+  const beforeView = h.ex.nativeOverviewState();
+  assert.equal(beforeView.jobs.length, 1);
+  assert.deepEqual(beforeView.jobs[0], { status: 'attention', acknowledgedAt: null, locked: true, strategyPending: false });
+  const beforeOverview = await collectGlobalRiskOverview({
+    now: () => h.clock.now,
+    nativeState: () => h.ex.nativeOverviewState(),
+  });
+  const beforeCard = beforeOverview.strategies.find(s => s.key === 'native-spread')!;
+  assert.equal(beforeCard.attentionCount, 1);
+  assert.equal(beforeCard.state, 'attention');
+  assert.match(beforeCard.summary, /未配对\/待核 1（任务 1）/);
+
+  const acked = h.ex.acknowledge(job.id, randomUUID(), SESSION);
+  assert.equal(acked.locked, false);
+  assert.ok(typeof acked.acknowledgedAt === 'number' && acked.acknowledgedAt > 0);
+
+  const afterView = h.ex.nativeOverviewState();
+  assert.equal(afterView.jobs.length, 1);
+  assert.deepEqual(afterView.jobs[0], { status: 'attention', acknowledgedAt: acked.acknowledgedAt, locked: false, strategyPending: false });
+  const afterOverview = await collectGlobalRiskOverview({
+    now: () => h.clock.now,
+    nativeState: () => h.ex.nativeOverviewState(),
+  });
+  const afterCard = afterOverview.strategies.find(s => s.key === 'native-spread')!;
+  assert.equal(afterCard.attentionCount, 0, '人工确认释放后总览待人工应清零');
+  assert.equal(afterCard.state, 'idle');
+  assert.equal(afterCard.level, 'normal');
 }));

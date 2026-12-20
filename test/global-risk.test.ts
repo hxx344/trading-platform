@@ -2808,3 +2808,78 @@ test('P2-1 全局急停：DEX IPC 急停同步中止活动中的实盘 order-ben
   assert.equal(rGet503.modules[0]?.status, 'failed');
   assert.match(rGet503.modules[0]?.error ?? '', /order-bench HTTP 503/);
 });
+
+test('全局风险总览：已人工确认的历史 attention 任务不计入待人工，未确认/仍持锁/策略未决均保守计入', async () => {
+  const now = Date.UTC(2026, 11, 20, 16, 0, 0);
+  const ackedJob = { status: 'attention', acknowledgedAt: now - 60_000, locked: false, strategyPending: false };
+
+  // 1. 原生跨所、原油、海力士、金油仅含已确认历史 attention 任务与手动仓位 -> 全部归零且全平台水位 normal
+  const clean = await collectGlobalRiskOverview({
+    now: () => now,
+    oilState: () => ({ jobs: [ackedJob] }),
+    oilRules: () => ({ available: true, rules: [] }),
+    hynixState: () => ({ jobs: [ackedJob], balance: { venues: [] } }),
+    goldoilState: () => ({ jobs: [ackedJob] }),
+    nativeState: () => ({
+      rules: [{ id: 'r-ended', phase: 'ended' }],
+      jobs: [ackedJob, { status: 'completed' }, { status: 'failed' }],
+      portfolio: {
+        summary: { complete: true, balanceComplete: true },
+        pairs: [],
+        unmatched: [
+          { symbol: 'BTC', venue: 'binance', side: 'short', notional: 46_000, manual: true },
+          { symbol: 'CAP', venue: 'binance', side: 'short', notional: 1_800, manual: true },
+        ],
+        accounts: [],
+      },
+    }),
+  });
+  for (const key of ['oil', 'hynix', 'goldoil', 'native-spread'] as const) {
+    const strat = clean.strategies.find(s => s.key === key);
+    assert.ok(strat, `应包含 ${key}`);
+    assert.equal(strat.attentionCount, 0, `${key} 已确认的 attention 任务不得计入待人工`);
+    assert.equal(strat.state, 'idle', `${key} 应为 idle`);
+    assert.equal(strat.level, 'normal', `${key} 应为 normal`);
+  }
+  const cleanNative = clean.strategies.find(s => s.key === 'native-spread')!;
+  assert.equal(cleanNative.summary, '活跃规则 0，配对持仓 0，未配对/待核 0，手动仓位 2（不计入待核）');
+  assert.equal(clean.overallLevel, 'normal');
+
+  // 2. 保守口径：缺 acknowledgedAt、acknowledgedAt=null/0、仍持锁 locked=true 或 strategyPending=true 均计入待人工；摘要列出单腿/规则/任务明细
+  const pending = await collectGlobalRiskOverview({
+    now: () => now,
+    oilState: () => ({
+      jobs: [
+        { status: 'attention', acknowledgedAt: now - 10_000, locked: true, strategyPending: false },
+        { status: 'attention', acknowledgedAt: now - 10_000, locked: false, strategyPending: true },
+        { status: 'attention', acknowledgedAt: 0, locked: false, strategyPending: false },
+        { status: 'attention' },
+      ],
+    }),
+    oilRules: () => ({ available: true, rules: [] }),
+    nativeState: () => ({
+      rules: [{ id: 'r-rev', phase: 'review' }],
+      jobs: [
+        ackedJob,
+        { status: 'attention', acknowledgedAt: null, locked: true, strategyPending: false },
+      ],
+      portfolio: {
+        summary: { complete: true, balanceComplete: true },
+        pairs: [],
+        unmatched: [
+          { symbol: 'ETH', venue: 'gate', side: 'long', notional: 1_000, manual: false },
+          { symbol: 'BTC', venue: 'binance', side: 'short', notional: 46_000, manual: true },
+        ],
+        accounts: [],
+      },
+    }),
+  });
+  const pendingOil = pending.strategies.find(s => s.key === 'oil')!;
+  assert.equal(pendingOil.attentionCount, 4, '持锁/策略未决/零时间戳/缺字段的 attention 均须保守计入');
+  assert.equal(pendingOil.state, 'attention');
+  const pendingNative = pending.strategies.find(s => s.key === 'native-spread')!;
+  assert.equal(pendingNative.attentionCount, 3, '应计入 1 条未配对单腿 + 1 条待核规则 + 1 笔未确认任务，排除已确认任务与手动仓位');
+  assert.equal(pendingNative.summary, '活跃规则 1，配对持仓 0，未配对/待核 3（单腿 1、规则 1、任务 1），手动仓位 1（不计入待核）');
+  assert.equal(pendingNative.state, 'attention');
+  assert.equal(pendingNative.level, 'danger');
+});

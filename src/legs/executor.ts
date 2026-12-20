@@ -2965,6 +2965,14 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     };
   }
 
+  const activeOrLockedIds = (market?: Market): string[] => {
+    if (market === undefined) {
+      return (db.prepare(`SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final = 0 UNION SELECT job_id AS id FROM locks`).all() as { id: string }[]).map(row => row.id);
+    }
+    const { where, params } = records.marketCondition(market);
+    return (db.prepare(`SELECT id FROM jobs WHERE id IN (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final = 0 UNION SELECT job_id FROM locks) AND (${where})`).all(...params) as { id: string }[]).map(row => row.id);
+  };
+
   const executor = {
     owner,
     /** Rechecks the shared lease at an external writer’s transport boundary, including during drain. */
@@ -2998,15 +3006,34 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     /** null when no caps are configured. */
     environment,
     notionalLimits: notionalView,
-    recentJobStatuses: (limit = 20, market?: Market): { status: JobStatus }[] => {
+    recentJobStatuses: (limit = 20, market?: Market): { status: JobStatus; acknowledgedAt: number | null; locked: boolean; strategyPending: boolean }[] => {
       const count = Math.min(Math.max(1, Math.trunc(limit)), 100);
-      const rows = history.recent(count, market);
-      if (rows.length === 0) return [];
-      const ids = rows.map(row => row.id);
-      const seen = new Set(ids);
-      const items = db.prepare(`SELECT id, status, json_extract(json, '$.group.peer') AS peer FROM jobs WHERE id IN (SELECT value FROM json_each(?))`)
-        .all(JSON.stringify(ids)) as { id: string; status: JobStatus; peer: string | null }[];
-      const out: { status: JobStatus }[] = items.map(item => ({ status: item.status }));
+      const activeIds = activeOrLockedIds(market);
+      const recentIds = history.recent(count, market).map(row => row.id);
+      const seen = new Set<string>([...activeIds, ...recentIds]);
+      if (seen.size === 0) return [];
+      const selectStatus = `SELECT id, status,
+        json_extract(json, '$.group.peer') AS peer,
+        json_extract(json, '$.acknowledgedAt') AS acknowledgedAt,
+        EXISTS (SELECT 1 FROM locks WHERE job_id = jobs.id) AS locked,
+        CASE WHEN status = 'attention' THEN EXISTS (
+          SELECT 1 FROM operations
+          WHERE job_id = jobs.id
+            AND json_extract(json, '$.kind') = 'strategy'
+            AND json_extract(json, '$.state') = 'unknown'
+            AND json_extract(json, '$.remoteId') IS NULL
+            AND json_extract(json, '$.releasedAt') IS NULL
+        ) ELSE 0 END AS strategyPending
+        FROM jobs WHERE id IN (SELECT value FROM json_each(?))`;
+      type StatusRow = { id: string; status: JobStatus; peer: string | null; acknowledgedAt: number | null; locked: number; strategyPending: number };
+      const toStatus = (item: StatusRow) => ({
+        status: item.status,
+        acknowledgedAt: typeof item.acknowledgedAt === 'number' ? item.acknowledgedAt : null,
+        locked: item.locked !== 0,
+        strategyPending: item.strategyPending !== 0,
+      });
+      const items = db.prepare(selectStatus).all(JSON.stringify([...seen])) as StatusRow[];
+      const out = items.map(toStatus);
       const missingPeers: string[] = [];
       for (const item of items) {
         if (typeof item.peer === 'string' && item.peer && !seen.has(item.peer)) {
@@ -3015,17 +3042,25 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         }
       }
       if (missingPeers.length > 0) {
-        const peers = db.prepare('SELECT status FROM jobs WHERE id IN (SELECT value FROM json_each(?))')
-          .all(JSON.stringify(missingPeers)) as { status: JobStatus }[];
-        for (const p of peers) out.push({ status: p.status });
+        const peers = db.prepare(selectStatus).all(JSON.stringify(missingPeers)) as StatusRow[];
+        for (const p of peers) out.push(toStatus(p));
       }
       return out;
     },
     recentJobs: (limit = 20, market?: Market) => {
       const count = Math.min(Math.max(1, Math.trunc(limit)), 100);
-      const rows = history.recent(count, market);
+      const ids = history.recent(count, market).map(row => row.id);
+      const seen = new Set(ids);
+      let addedActive = false;
+      for (const id of activeOrLockedIds(market)) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        ids.push(id);
+        addedActive = true;
+      }
       // A four-leg job whose other job fell outside the limit brings it along, so the page always shows the group whole.
-      const views = rows.map(row => jobView(row.id));
+      const views = ids.map(id => jobView(id));
+      if (addedActive) views.sort((a, b) => b.createdAt - a.createdAt);
       // A row that is gone is skipped: the page then shows the group as "另一所未列出" rather than no list at all.
       for (const view of [...views]) {
         if (!view.group || views.some(item => item.id === view.group!.peer)) continue;

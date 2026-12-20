@@ -89,6 +89,8 @@ export function compileScannerRanges(inputs: ScannerRangeInputs): CompiledScanne
 
 const legKey = (quote: Pick<PerpetualQuote, "exchange" | "symbol">): string => `${quote.exchange}:${quote.symbol}`;
 
+export const delistingDue = (quote: PerpetualQuote, now: number) => typeof quote.delistingAt === 'number' && quote.delistingAt > 0 && quote.delistingAt <= now;
+
 /** One shared historical total serves both directions; the canonical first leg is long. */
 export function scannerHistoryPairKey(row: Pick<PerpetualSpread, "base" | "long" | "short">): string {
   const long = legKey(row.long), short = legKey(row.short);

@@ -11,7 +11,7 @@ const handledCacheEvents = new WeakMap<PerpetualContractDataCache<unknown>, Weak
 
 interface ContractLeg { key: string; identity: string; status: string; error: string }
 interface ContractReport<Leg> { schemaVersion: 1; generatedAt: number; legs: Record<string, Leg>; storageError?: string }
-interface CacheEntry<Leg> { leg?: Leg; nextReadAt: number }
+interface CacheEntry<Leg> { leg?: Leg; nextReadAt: number; failed?: boolean }
 interface SharedRequest { controller: AbortController; keys: Set<string>; listings: Map<string, number>; clearTimeout: () => void }
 
 export interface PerpetualContractDataCache<Leg> {
@@ -80,6 +80,7 @@ export interface PerpetualContractFeedOptions<Leg> {
   load: (pairs: FundingHistoryPairRequest[], signal: AbortSignal) => Promise<ContractReport<Leg>>;
   onData: (report: ContractReport<Leg> | null) => void;
   onError: (message: string) => void;
+  onFailedKeys?: (keys: ReadonlySet<string>) => void;
   onLoading: (loading: boolean) => void;
   onExpired?: () => void;
   cache?: PerpetualContractDataCache<Leg>;
@@ -131,7 +132,11 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
     if (!active || stopped) return;
     if (delivered !== cache.report) { delivered = cache.report; options.onData(cache.report); }
     const keys = legKeys();
-    options.onError(cache.failure && [...keys].some(key => cache.failure!.keys.has(key)) ? cache.failure.message : "");
+    // Denials still clear the shared cache. Ordinary errors are scoped to
+    // the failed legs and expire only when those legs are re-read or evicted.
+    const failed = new Set([...keys].filter(key => cache.entries.get(key)?.failed || cache.failure?.keys.has(key)));
+    options.onFailedKeys?.(failed);
+    options.onError(failed.size ? cache.failure?.message ?? policy.failureMessage : "");
     options.onLoading(Boolean(cache.request && [...keys].some(key => cache.request!.keys.has(key))));
   }
   function snapshot(report: ContractReport<Leg>) {
@@ -144,6 +149,7 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
       retryAt = 0;
       if (!active || stopped) { delivered = null; return; }
       if (delivered !== cache.report) { delivered = cache.report; options.onData(cache.report); }
+      options.onFailedKeys?.(new Set());
       options.onLoading(false);
       if (event === 'expired') {
         if (pairs.length > 0) {
@@ -195,7 +201,7 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
         if (raw && !incoming) { cache.entries.set(key, { nextReadAt: now() + 3_000 }); continue; }
         const leg = incoming ? policy.merge(previous, incoming) : previous ? { ...previous, status: "error", error: policy.missingMessage } : undefined;
         cache.entries.delete(key);
-        cache.entries.set(key, { leg, nextReadAt: now() + (incoming ? policy.refreshAfter(incoming) : 60_000) });
+        cache.entries.set(key, { leg, failed: !incoming, nextReadAt: now() + (incoming ? policy.refreshAfter(incoming) : 60_000) });
       }
       cache.failure = null;
       snapshot(report);
@@ -211,10 +217,9 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
       } else {
         for (const key of keys) {
           const previous = cache.entries.get(key);
-          cache.entries.set(key, { ...previous, nextReadAt: now() + 60_000 });
+          cache.entries.set(key, { ...previous, failed: true, nextReadAt: now() + 60_000 });
         }
         while (cache.entries.size > 500) cache.entries.delete(cache.entries.keys().next().value!);
-        cache.failure = { keys, message: policy.failureMessage };
       }
     } finally {
       request.clearTimeout();

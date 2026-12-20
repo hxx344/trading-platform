@@ -2,7 +2,7 @@
 import type { FundingWindowHours } from "../../../src/vendor/perpetual-funding-history.ts";
 import { DEFAULT_CAPITAL_ASSUMPTIONS, type CapitalAssumptions } from "../../../src/vendor/capital-metrics.mjs";
 import { scannerCapitalMetrics } from "./perpetual-capital.ts";
-import { scannerAmountValue, scannerCurrencyValue, scannerHistoryValue, type ScannerRangeData, type ScannerRangeValue } from "./perpetual-scanner-filters.ts";
+import { delistingDue, scannerAmountValue, scannerCurrencyValue, scannerHistoryValue, type ScannerRangeData, type ScannerRangeValue } from "./perpetual-scanner-filters.ts";
 import { annualizedFundingPercent } from "./perpetual-scanner.ts";
 import { normalizedFunding8h, perpetualSpreadKey, quoteIsFresh, type PerpetualFilters, type PerpetualSpread } from "../../../src/vendor/perpetual-spreads.ts";
 import { compareVarStabilityMeta, hasVarStabilityScore, type VarPairMeta } from "./perpetual-variational.ts";
@@ -82,6 +82,7 @@ export function pendingScannerSortCount(rows: readonly PerpetualSpread[], sort: 
   if (!hours && sort.column !== 'volume' && sort.column !== 'openInterest') return 0;
   let count = 0;
   for (const row of rows) {
+    if (delistingDue(row.long, data.now) || delistingDue(row.short, data.now)) continue;
     const value = hours ? scannerHistoryValue(row, hours, data)
       : scannerAmountValue(row[sort.leg ?? 'long'], sort.column === 'volume' ? 'volume24h' : 'openInterest', data, 'USDT');
     if (value === 'pending') count++;

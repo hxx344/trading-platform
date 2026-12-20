@@ -526,3 +526,40 @@ test('18,124 directed candidates share 1,815 metric legs in 34 requests at a sim
   assert.ok(pairs.every(p => metrics[p.longKey] && metrics[p.shortKey]));
   f.feed.stop();
 });
+
+test('a relisting discovered by history drops the old 24h window before a slow next batch can delay publication', async () => {
+  const pairs = Array.from({ length: 181 }, (_, i) => pair(i));
+  const key = scannerDataPairKey(pairs[0]);
+  let switching = false;
+  const f = fixture(async request => {
+    if (switching && request.pairs[0].base !== 'C0') return new Promise(() => {});
+    const report = response(request, switching ? 'pending' : 'ready');
+    for (const window of Object.values(report.history[key] ?? {})) window.longListedAt = NOW - (switching ? 900 : 1000) * HOUR;
+    return report;
+  });
+  f.feed.setSelection(pairs, { metrics: false, historyHours: [24] }, true);
+  f.feed.setActive(true); await settle();
+  assert.equal(f.reports.at(-1).history[key][24].status, 'ready');
+  switching = true;
+  f.feed.setSelection(pairs, { metrics: false, historyHours: [24, 168] }, true);
+  await settle();
+  assert.equal(f.reports.at(-1).history[key][24], undefined);
+  assert.equal(f.reports.at(-1).history[key][168].status, 'pending');
+  f.feed.stop();
+  assert.equal(f.time.timers.size, 0);
+});
+
+test('ordinary additions publish within 200ms even if the next request hangs', async () => {
+  const pairs = Array.from({ length: 181 }, (_, i) => pair(i));
+  const time = runtime();
+  const f = fixture(async request => {
+    if (f.requests.length === 3) return new Promise(() => {});
+    return response(request);
+  }, { time });
+  f.feed.setSelection(pairs, { metrics: false, historyHours: [24] }, true);
+  f.feed.setActive(true); await settle();
+  await time.advance(200);
+  assert.equal(f.reports.at(-1).progress.completed, 60);
+  f.feed.stop();
+  assert.equal(time.timers.size, 0);
+});

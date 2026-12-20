@@ -27,7 +27,7 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
     longListedAt: row.long.listedAt, shortListedAt: row.short.listedAt,
   }));
   // Share the existing leg cache. Only the three visible leaders need history.
-  const { report, error } = usePerpetualFundingHistory(pairs, funding && !!pairs.length, onExpired);
+  const { report, error, failedKeys } = usePerpetualFundingHistory(pairs, funding && !!pairs.length, onExpired);
   const name = (id: string) => venues.get(id)?.name ?? id;
   if (!rows.length && !pending) return null;
   return <section className="perp-picks" aria-label="优先核对">
@@ -51,9 +51,10 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
       {leaders.map(({ row, gross, net, cost, carry8h, bookAt }, i) => {
         const pair = pairs[i]!;
         const past = funding ? fundingWindowTotal(report?.legs[pair.longKey], report?.legs[pair.shortKey], 24, now) : null;
-        const comparison = past ? !error && past.status === 'ready' ? past.netPercent : null : carry8h;
+        const failed = failedKeys.has(pair.longKey) || failedKeys.has(pair.shortKey) || (!report && !!error);
+        const comparison = past ? !failed && past.status === 'ready' ? past.netPercent : null : carry8h;
         const covered = comparison !== null && comparison > cost;
-        const missing = !past ? '待核实' : error || past.status === 'error' ? '读取失败' : past.status === 'partial' ? '历史不足'
+        const missing = !past ? '待核实' : failed || past.status === 'error' ? '读取失败' : past.status === 'partial' ? '历史不足'
           : past.status === 'unsupported' ? '不支持' : past.status === 'stale' ? '已过期' : '采集中';
         return <button className="perp-pick-grid perp-pick" key={perpetualSpreadKey(row)} type="button" onClick={() => onInspect(row)}>
           <strong>{row.base}<small>{row.long.quoteCurrency}</small></strong>

@@ -55,7 +55,6 @@ export function QuoteAge({ at, readNow }: { at: number; readNow: () => number })
   return <>{seconds} 秒前</>;
 }
 
-export const delistingDue = (quote: PerpetualQuote, now: number) => typeof quote.delistingAt === 'number' && quote.delistingAt > 0 && quote.delistingAt <= now;
 export const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const priceFormats = [2, 4, 6, 12].map(maximumFractionDigits => new Intl.NumberFormat('en-US', { maximumFractionDigits }));
 export function price(value: number | null) {

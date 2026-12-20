@@ -13,7 +13,7 @@ import { usePerpetualScannerData } from './use-perpetual-scanner-data.ts';
 import { usePerpetualQuality } from './use-perpetual-quality.ts';
 import { rankingBasis, staleConversion } from './perpetual-preview.ts';
 import { evaluateOpportunityQuality, pairQualityHistory, qualityPairKey } from '../../../src/vendor/perpetual-quality.ts';
-import { compileScannerRanges, evaluateScannerRanges, parseScannerRangeInputs, type ScannerRangeId } from './perpetual-scanner-filters.ts';
+import { compileScannerRanges, delistingDue, evaluateScannerRanges, parseScannerRangeInputs, type ScannerRangeId } from './perpetual-scanner-filters.ts';
 import { createScannerDataPairSelector } from '../../../src/vendor/perpetual-scanner-data.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
 import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
@@ -48,7 +48,7 @@ import {
   type VarScreenerView,
 } from '../var-screener/var-screener.ts';
 import {
-  delistingDue, emptyExchanges, emptyQuotes, emptyRanking, emptySpreads, emptyVarMeta, emptyVarMetrics,
+  emptyExchanges, emptyQuotes, emptyRanking, emptySpreads, emptyVarMeta, emptyVarMetrics,
   fundingDifference, QuoteDetails, rankColumns, stamp, type DetailTab,
 } from './PerpetualShared.tsx';
 import { usePerpetualPreferences } from './use-perpetual-preferences.ts';

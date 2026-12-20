@@ -142,7 +142,7 @@ export class PerpetualScannerDataCache {
   private waiting = new Map<string, BatchItem>();
   private activeDemands?: Map<string, Demand>;
   private allDemands?: Map<string, Demand>;
-  private changed = false;
+  private publishTimer: unknown;
   private lastBuild = -Infinity;
   private request: { controller: AbortController; timeout: unknown } | null = null;
   private timer: unknown;
@@ -219,6 +219,8 @@ export class PerpetualScannerDataCache {
       const pair = { ...previous.pair, [field]: at };
       const reset = relisted || [...previous.history.values()].some(({ value }) =>
         value && !scannerWindowMatches(value, true, pair.longListedAt, pair.shortListedAt));
+      // Never coalesce a withdrawal with later successful additions.
+      if (reset) this.lastBuild = -Infinity;
       const entry: Entry = reset
         ? { pair, identity: previous.identity, lastUsed: previous.lastUsed, history: new Map(), deferred: false }
         : { ...previous, pair };
@@ -237,7 +239,7 @@ export class PerpetualScannerDataCache {
     return [...(requirements.metrics ? [entry.metrics] : []), ...requirements.historyHours.map(hours => entry.history.get(hours))];
   }
   private rebuild() {
-    this.changed = false;
+    this.cancel(this.publishTimer); this.publishTimer = undefined;
     this.lastBuild = this.now();
     const metrics: PerpetualScannerDataReport['metrics'] = Object.create(null), history: PerpetualScannerDataReport['history'] = Object.create(null), metricTimes = new Map<string, number>();
     const demands = this.demands(false), progress = { total: 0, completed: 0, pending: 0, deferred: 0 };
@@ -281,10 +283,10 @@ export class PerpetualScannerDataCache {
   }
   private pump = () => {
     this.cancel(this.timer); this.timer = undefined;
-    if (this.pauseIfUnused()) { if (this.changed) this.rebuild(); this.publish(); return; }
+    if (this.pauseIfUnused()) { if (this.publishTimer !== undefined) this.rebuild(); this.publish(); return; }
     if (this.request) { this.publish(); return; }
     const wait = this.lastReadAt + backgroundReadDelay(0) - this.now();
-    if (wait > 0) { if (this.changed) this.rebuild(); this.timer = this.schedule(this.pump, wait); this.publish(); return; }
+    if (wait > 0) { if (this.publishTimer !== undefined) this.rebuild(); this.timer = this.schedule(this.pump, wait); this.publish(); return; }
     const demands = this.demands(true), now = this.now();
     // A full cold request may need many polls. Keep its own progress clocks,
     // but let other requests use the idle time until those fields are due.
@@ -324,7 +326,7 @@ export class PerpetualScannerDataCache {
       }
     }
     if (!items.size) {
-      if (this.changed) this.rebuild();
+      if (this.publishTimer !== undefined) this.rebuild();
       if (Number.isFinite(next)) this.timer = this.schedule(this.pump, Math.max(1, next - now));
       this.publish(); return;
     }
@@ -384,11 +386,13 @@ export class PerpetualScannerDataCache {
           });
           const terminal = legs.every(leg => leg.status !== 'pending' || Boolean(leg.error));
           const value = Object.fromEntries(legs.map(leg => [leg.key, mergeLeg(entry.metrics?.value?.[leg.key], leg)]));
+          if (entry.metrics?.value && legs.some(leg => leg.status !== 'ready' || leg.error || leg.volume24h.error || leg.openInterest.error)) this.lastBuild = -Infinity;
           entry.metrics = { value, terminal, nextReadAt: now + (terminal ? PERPETUAL_MARKET_METRICS_REFRESH_MS : POLL_MS), receivedAt: now };
         }
         for (const hours of needed.historyHours) {
           const incoming = report.history[key]?.[hours] ?? failedWindow(hours, '接口未返回该组合窗口', entry.history.get(hours)?.value);
           const terminal = incoming.status !== 'pending';
+          if (entry.history.get(hours)?.value?.status === 'ready' && incoming.status !== 'ready') this.lastBuild = -Infinity;
           entry.history.set(hours, { value: rememberListings(mergeWindow(entry.history.get(hours)?.value, incoming), entry.pair), terminal, nextReadAt: now + (terminal ? HISTORY_REFRESH_MS : POLL_MS), receivedAt: now });
         }
         const effective = currentDemands.get(key)?.requirements ?? emptyRequirements();
@@ -421,8 +425,11 @@ export class PerpetualScannerDataCache {
           this.waiting.set(key, item);
         }
       }
-      this.changed = true;
-      if (now - this.lastBuild >= 200 || currentDemands.size <= 180 || !this.report?.generatedAt) this.rebuild();
+      const remaining = this.lastBuild + 200 - now;
+      if (remaining <= 0 || currentDemands.size <= 180 || !this.report?.generatedAt) this.rebuild();
+      else if (this.publishTimer === undefined) {
+        this.publishTimer = this.schedule(() => { this.rebuild(); this.publish(); }, remaining);
+      }
     } catch {
       if (this.request !== request || (controller.signal.aborted && !timedOut)) return;
       for (const [key, item] of batch.items) {

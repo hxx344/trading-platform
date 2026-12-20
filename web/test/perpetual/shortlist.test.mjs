@@ -47,6 +47,9 @@ test('sort progress follows only the required data and selected leg, never the u
   assert.equal(pendingScannerSortCount(rows, { column: 'volume', leg: 'long' }, data), 0);
   assert.equal(pendingScannerSortCount(rows, { column: 'volume', leg: 'short' }, data), 1);
   assert.equal(pendingScannerSortCount(rows, { column: 'history30d' }, data), 1);
+  rows[0].long.delistingAt = now;
+  assert.equal(pendingScannerSortCount(rows, { column: 'history30d' }, data), 0);
+  assert.equal(pendingScannerSortCount(rows, { column: 'volume', leg: 'short' }, data), 0);
 });
 
 test('stream bursts keep only the newest frame for 200ms, with independent background and HTTP pacing', () => {

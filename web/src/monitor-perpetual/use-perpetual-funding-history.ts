@@ -13,6 +13,7 @@ export function usePerpetualFundingHistory(pairs: FundingHistoryPairRequest[], a
   const [report, setReport] = useState<PerpetualFundingHistoryReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [failedKeys, setFailedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [reason, setReason] = useState('');
   const controls = useRef<ReturnType<typeof startPerpetualFundingHistoryFeed> | null>(null);
   const expired = useRef(onExpired);
@@ -32,7 +33,7 @@ export function usePerpetualFundingHistory(pairs: FundingHistoryPairRequest[], a
           throw cause;
         }
       },
-      onData: setReport, onError: setError, onLoading: setLoading, onExpired: () => expired.current(),
+      onData: setReport, onError: setError, onFailedKeys: setFailedKeys, onLoading: setLoading, onExpired: () => expired.current(),
     });
     controls.current = feed;
     return () => { feed.stop(); controls.current = null; };
@@ -44,5 +45,5 @@ export function usePerpetualFundingHistory(pairs: FundingHistoryPairRequest[], a
     const stop = observeReadActivity(synchronize, () => { synchronize(); if (readsAllowed(active)) controls.current?.refresh(); });
     return () => { stop(); controls.current?.setActive(false); };
   }, [active]);
-  return { report: selectedFundingReport(report, pairs), loading, error: [error && reason ? `${reason.replace(/[。.]$/, '')}。${error}` : error, report?.storageError].filter(Boolean).join(' ') };
+  return { report: selectedFundingReport(report, pairs), failedKeys, loading, error: [error && reason ? `${reason.replace(/[。.]$/, '')}。${error}` : error, report?.storageError].filter(Boolean).join(' ') };
 }

@@ -15,10 +15,10 @@ const report = (pairs, at = 1_700_000_000_000, status = 'ready') => ({ schemaVer
 
 function fixture(load = async pairs => report(pairs), cache = createPerpetualFundingHistoryCache()) {
   let now = 0, id = 0;
-  const timers = new Map(), requests = [], results = [], errors = [];
+  const timers = new Map(), requests = [], results = [], errors = [], failed = [];
   const feed = startPerpetualFundingHistoryFeed({ cache, now: () => now,
     load: (pairs, signal) => { requests.push({ pairs, signal }); return load(pairs, signal); },
-    onData: value => results.push(value), onError: error => errors.push(error), onLoading() {},
+    onData: value => results.push(value), onError: error => errors.push(error), onFailedKeys: keys => failed.push([...keys]), onLoading() {},
     schedule: (callback, delay) => { const timer = ++id; timers.set(timer, { callback, at: now + delay }); return timer; },
     cancel: timer => timers.delete(timer),
   });
@@ -31,7 +31,7 @@ function fixture(load = async pairs => report(pairs), cache = createPerpetualFun
     }
     now = target; await settle();
   }
-  return { feed, requests, results, errors, timers, advance };
+  return { feed, requests, results, errors, failed, timers, advance };
 }
 
 test('request identity ignores ranking order and quote updates but preserves exact direction and contract', () => {
@@ -405,4 +405,24 @@ test('审计回归[#77 §七 P1-22]：401/403/404/423 与会话失效立即清�
   assert.match(errorsB.at(-1), /当前无法读取/);
   assert.equal(apiTimers.size, 0, '会话过期后停表不后台空转 401');
   subA.stop(); subB.stop();
+});
+
+test('a different subscriber succeeding does not clear failed history legs or taint other leaders', async () => {
+  const cache = createPerpetualFundingHistoryCache();
+  let fail = true;
+  const a = fixture(async pairs => {
+    if (fail) throw Error('offline');
+    return report(pairs);
+  }, cache);
+  a.feed.setPairs([pair()]); a.feed.setActive(true); await settle();
+  const b = fixture(undefined, cache);
+  b.feed.setPairs([pair('ETH')]); b.feed.setActive(true); await settle();
+  assert.equal(b.errors.at(-1), '');
+  assert.match(a.errors.at(-1), /保留上次/);
+  a.feed.setPairs([pair(), pair('ETH')]);
+  assert.deepEqual(a.failed.at(-1), ['a:BTC', 'b:BTC']);
+  fail = false;
+  await a.advance(60000);
+  assert.deepEqual(a.failed.at(-1), []);
+  a.feed.stop(); b.feed.stop();
 });

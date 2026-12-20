@@ -812,12 +812,24 @@ interface StreamTrackerState {
   ticksCount: number;
   lastTick: QuoteTick | null;
   recentTickMonos: number[];
+  recentTickHead: number;
+  recentQueryMono: number;
+  recentQueryIdx: number;
   exchangeLags: number[];
   cachedExchangeLagMs: number | null;
   ticks: QuoteTick[];
   lastEmittedMid: number | null;
   lastEmittedSegId: number;
   lastEmittedGridIdx: number;
+  cachedView: LeadStreamView | null;
+  cachedViewTick: QuoteTick | null;
+  cachedViewTicksPerSec: number;
+  cachedViewRefMid: number | null;
+  cachedViewConnected: boolean;
+  cachedViewLastError: string | null;
+  cachedViewReconnects: number;
+  cachedViewTicksCount: number;
+  cachedViewExchangeLagMs: number | null;
 }
 
 interface EventVenueState {
@@ -850,11 +862,11 @@ interface SettledRecentEvent {
   venues: Partial<Record<LeadVenue, LeadEventVenueView>>;
 }
 
-function lowerBoundMono(monos: readonly number[], target: number): number {
-  let lo = 0, hi = monos.length;
+function lowerBoundRecentMono(monos: readonly number[], from: number, monoMs: number): number {
+  let lo = from, hi = monos.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (monos[mid]! < target) lo = mid + 1;
+    if (monoMs - monos[mid]! > 10_000) lo = mid + 1;
     else hi = mid;
   }
   return lo;
@@ -917,6 +929,7 @@ export class LeadTracker {
   private readonly pendingEvents = new Set<InternalEvent>();
   private readonly recentSettled: SettledRecentEvent[] = [];
   private cachedRecentSummary: LeadWatcherRecentRow[] | null = null;
+  private cachedStreams: LeadStreamView[] | null = null;
   private readonly onSettled?: (event: PersistLeadEvent) => void;
   private readonly onGridPoint?: (point: PersistLeadGrid) => void;
 
@@ -942,12 +955,24 @@ export class LeadTracker {
       ticksCount: 0,
       lastTick: null,
       recentTickMonos: [],
+      recentTickHead: 0,
+      recentQueryMono: -Infinity,
+      recentQueryIdx: 0,
       exchangeLags: [],
       cachedExchangeLagMs: null,
       ticks: [],
       lastEmittedMid: null,
       lastEmittedSegId: 0,
       lastEmittedGridIdx: -1,
+      cachedView: null,
+      cachedViewTick: null,
+      cachedViewTicksPerSec: -1,
+      cachedViewRefMid: null,
+      cachedViewConnected: false,
+      cachedViewLastError: null,
+      cachedViewReconnects: -1,
+      cachedViewTicksCount: -1,
+      cachedViewExchangeLagMs: null,
     });
     this.streams = {
       binance_perp: mk(options.config.leads.binance_perp ?? ''),
@@ -1131,7 +1156,7 @@ export class LeadTracker {
     if (this.gridOriginMono !== null) this.advanceAnchors(this.gridIndex(monoMs));
 
     if (this.pendingEvents.size > 0) {
-      for (const ev of [...this.pendingEvents]) {
+      for (const ev of this.pendingEvents) {
         if (monoMs < ev.triggerMono + this.config.maxWaitMs) continue;
         for (const venue of this.activeVenues) {
           const vs = ev.venues[venue];
@@ -1165,8 +1190,16 @@ export class LeadTracker {
     stream.ticksCount++;
     stream.lastTick = tick;
     stream.recentTickMonos.push(tick.monoMs);
-    while (stream.recentTickMonos.length && tick.monoMs - stream.recentTickMonos[0]! > 10_000) {
-      stream.recentTickMonos.shift();
+    while (
+      stream.recentTickHead < stream.recentTickMonos.length
+      && tick.monoMs - stream.recentTickMonos[stream.recentTickHead]! > 10_000
+    ) {
+      stream.recentTickHead++;
+    }
+    if (stream.recentTickHead >= 2048 && stream.recentTickHead * 2 >= stream.recentTickMonos.length) {
+      stream.recentTickMonos = stream.recentTickMonos.slice(stream.recentTickHead);
+      stream.recentQueryIdx = Math.max(0, stream.recentQueryIdx - stream.recentTickHead);
+      stream.recentTickHead = 0;
     }
     if (tick.exchangeMs !== null && Number.isFinite(tick.exchangeMs) && tick.exchangeMs > 0) {
       const lag = tick.wallMs - tick.exchangeMs;
@@ -1411,37 +1444,88 @@ export class LeadTracker {
   watcherView(meta: { enabled: boolean; status: 'running' | 'waiting_catalog' | 'paused'; createdAt: number; updatedAt: number }, wallMs: number, monoMs: number): LeadWatcherView {
     if (!this.finished) this.tickTimeouts(monoMs);
     const refMid = this.streams[this.activeLeads[0]!]?.lastTick?.mid ?? null;
-    const rateWindowSec = Math.max(1, Math.min(10, Math.max(1, (monoMs - this.startMono) / 1000)));
+    const elapsedSec = (monoMs - this.startMono) * 0.001;
+    const rateWindowSec = elapsedSec <= 1 ? 1 : elapsedSec >= 10 ? 10 : elapsedSec;
 
-    const recentFloorMono = monoMs - 10_000;
     const invRateWindow = 1 / rateWindowSec;
-    const streams = new Array<LeadStreamView>(this.activeSources.length);
-    for (let si = 0; si < this.activeSources.length; si++) {
+    const nSources = this.activeSources.length;
+    let streams = this.cachedStreams;
+    let streamsDirty = streams === null;
+    for (let si = 0; si < nSources; si++) {
       const source = this.activeSources[si]!;
       const s = this.streams[source];
+      let qIdx: number;
+      if (monoMs >= s.recentQueryMono) {
+        qIdx = s.recentQueryIdx > s.recentTickHead ? s.recentQueryIdx : s.recentTickHead;
+        const monos = s.recentTickMonos;
+        const len = monos.length;
+        while (qIdx < len && monoMs - monos[qIdx]! > 10_000) qIdx++;
+      } else {
+        qIdx = lowerBoundRecentMono(s.recentTickMonos, s.recentTickHead, monoMs);
+      }
+      s.recentQueryMono = monoMs;
+      s.recentQueryIdx = qIdx;
+      const recentCount = s.recentTickMonos.length - qIdx;
+      const ticksPerSec = Math.round(recentCount * invRateWindow * 10) / 10;
       const tick = s.lastTick;
-      const spreadBps = tick && tick.mid > 0 ? Math.round((((tick.ask - tick.bid) / tick.mid) * 10_000) * 100) / 100 : null;
-      const recentCount = s.recentTickMonos.length - lowerBoundMono(s.recentTickMonos, recentFloorMono);
-      const basisBps = !isRefSource(source) && tick && refMid && Math.abs(tick.mid / refMid - 1) <= LEAD_BASIS_MAX_GAP_PCT
-        ? Math.round((((tick.mid - refMid) / refMid) * 10_000) * 100) / 100
-        : null;
-      streams[si] = {
-        source,
-        name: LEAD_SOURCE_NAMES[source],
-        symbol: s.symbol,
-        connected: s.connected,
-        lastError: s.lastError,
-        reconnects: s.reconnects,
-        ticks: s.ticksCount,
-        ticksPerSec: Math.round(recentCount * invRateWindow * 10) / 10,
-        bid: tick?.bid ?? null,
-        ask: tick?.ask ?? null,
-        mid: tick?.mid ?? null,
-        spreadBps,
-        lastTickAt: tick?.wallMs ?? null,
-        exchangeLagMs: s.cachedExchangeLagMs,
-        basisBps,
-      };
+
+      let sv = s.cachedView;
+      if (
+        sv === null
+        || s.cachedViewTick !== tick
+        || s.cachedViewTicksPerSec !== ticksPerSec
+        || !Object.is(s.cachedViewRefMid, refMid)
+        || s.cachedViewConnected !== s.connected
+        || s.cachedViewLastError !== s.lastError
+        || s.cachedViewReconnects !== s.reconnects
+        || s.cachedViewTicksCount !== s.ticksCount
+        || s.cachedViewExchangeLagMs !== s.cachedExchangeLagMs
+      ) {
+        const spreadBps = tick && tick.mid > 0 ? Math.round((((tick.ask - tick.bid) / tick.mid) * 10_000) * 100) / 100 : null;
+        const basisBps = !isRefSource(source) && tick && refMid && Math.abs(tick.mid / refMid - 1) <= LEAD_BASIS_MAX_GAP_PCT
+          ? Math.round((((tick.mid - refMid) / refMid) * 10_000) * 100) / 100
+          : null;
+        sv = {
+          source,
+          name: LEAD_SOURCE_NAMES[source],
+          symbol: s.symbol,
+          connected: s.connected,
+          lastError: s.lastError,
+          reconnects: s.reconnects,
+          ticks: s.ticksCount,
+          ticksPerSec,
+          bid: tick?.bid ?? null,
+          ask: tick?.ask ?? null,
+          mid: tick?.mid ?? null,
+          spreadBps,
+          lastTickAt: tick?.wallMs ?? null,
+          exchangeLagMs: s.cachedExchangeLagMs,
+          basisBps,
+        };
+        s.cachedView = sv;
+        s.cachedViewTick = tick;
+        s.cachedViewTicksPerSec = ticksPerSec;
+        s.cachedViewRefMid = refMid;
+        s.cachedViewConnected = s.connected;
+        s.cachedViewLastError = s.lastError;
+        s.cachedViewReconnects = s.reconnects;
+        s.cachedViewTicksCount = s.ticksCount;
+        s.cachedViewExchangeLagMs = s.cachedExchangeLagMs;
+        streamsDirty = true;
+      } else if (!streamsDirty && streams![si] !== sv) {
+        streamsDirty = true;
+      }
+    }
+    let resolvedStreams: LeadStreamView[];
+    if (streamsDirty || streams === null) {
+      const nextStreams = new Array<LeadStreamView>(nSources);
+      for (let si = 0; si < nSources; si++) {
+        nextStreams[si] = this.streams[this.activeSources[si]!].cachedView!;
+      }
+      this.cachedStreams = nextStreams;
+      resolvedStreams = nextStreams;
+    } else {
+      resolvedStreams = streams;
     }
 
     let recentSummary = this.cachedRecentSummary;
@@ -1517,7 +1601,7 @@ export class LeadTracker {
       runId: this.runId,
       recentWindowSec: Math.round(LEAD_RECENT_WINDOW_MS / 1_000),
       recentEventCount: this.recentSettled.length,
-      streams,
+      streams: resolvedStreams,
       recentSummary,
     };
   }

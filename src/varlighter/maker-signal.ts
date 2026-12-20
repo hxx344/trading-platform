@@ -87,20 +87,6 @@ export class BinanceLeadTracker {
     this.cumDepth = cDepth;
   }
 
-  private rangeSums(fromIdx: number): { sumOfi: number; sumDepth: number } {
-    if (fromIdx >= this.tail) return { sumOfi: 0, sumDepth: 0 };
-    if (fromIdx <= this.head) {
-      const baseOfi = this.prefOfiBuf[this.head & BINANCE_RING_MASK]! - this.ofiBuf[this.head & BINANCE_RING_MASK]!;
-      const baseDepth = this.prefDepthBuf[this.head & BINANCE_RING_MASK]! - this.depthBuf[this.head & BINANCE_RING_MASK]!;
-      return { sumOfi: this.cumOfi - baseOfi, sumDepth: this.cumDepth - baseDepth };
-    }
-    const prevSlot = (fromIdx - 1) & BINANCE_RING_MASK;
-    return {
-      sumOfi: this.cumOfi - this.prefOfiBuf[prevSlot]!,
-      sumDepth: this.cumDepth - this.prefDepthBuf[prevSlot]!,
-    };
-  }
-
   push(quote: TimedTopQuote): BinanceFeatureSnapshot | null {
     const { bid, ask, at } = quote;
     if (!(Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask >= bid && Number.isFinite(at))) {
@@ -137,6 +123,20 @@ export class BinanceLeadTracker {
       this.latestSrc = quote.src;
     }
 
+    const cutoff = at - BINANCE_RING_MAX_AGE_MS;
+    while (
+      this.tail - this.head >= BINANCE_RING_LIMIT
+      || (this.tail - this.head >= 1 && this.atBuf[this.head & BINANCE_RING_MASK]! < cutoff)
+    ) {
+      if (this.head >= this.sLower) {
+        const hSlot = this.head & BINANCE_RING_MASK;
+        this.winOfi -= this.ofiBuf[hSlot]!;
+        this.winDepth -= this.depthBuf[hSlot]!;
+        this.sLower = this.head + 1;
+      }
+      this.head++;
+    }
+
     const slot = this.tail & BINANCE_RING_MASK;
     this.atBuf[slot] = at;
     this.bidBuf[slot] = bid;
@@ -156,20 +156,6 @@ export class BinanceLeadTracker {
     this.winOfi += ofiDelta;
     this.winDepth += totalQty;
 
-    const cutoff = at - BINANCE_RING_MAX_AGE_MS;
-    while (
-      this.tail - this.head > BINANCE_RING_LIMIT
-      || (this.tail - this.head > 1 && this.atBuf[this.head & BINANCE_RING_MASK]! < cutoff)
-    ) {
-      if (this.head >= this.sLower) {
-        const hSlot = this.head & BINANCE_RING_MASK;
-        this.winOfi -= this.ofiBuf[hSlot]!;
-        this.winDepth -= this.depthBuf[hSlot]!;
-        this.sLower = this.head + 1;
-      }
-      this.head++;
-    }
-
     const shortStart = at - DEFAULT_SHORT_WINDOW_MS;
     const longStart = at - DEFAULT_LONG_WINDOW_MS;
     while (this.sLower < this.tail && this.atBuf[this.sLower & BINANCE_RING_MASK]! < shortStart) {
@@ -185,9 +171,18 @@ export class BinanceLeadTracker {
     }
     if ((++this.driftCounter & 0x3fff) === 0) {
       this.reanchorPrefixSums();
-      const exact = this.rangeSums(this.sLower);
-      this.winOfi = exact.sumOfi;
-      this.winDepth = exact.sumDepth;
+      if (this.sLower >= this.tail) {
+        this.winOfi = 0;
+        this.winDepth = 0;
+      } else if (this.sLower <= this.head) {
+        const hSlot = this.head & BINANCE_RING_MASK;
+        this.winOfi = this.cumOfi - (this.prefOfiBuf[hSlot]! - this.ofiBuf[hSlot]!);
+        this.winDepth = this.cumDepth - (this.prefDepthBuf[hSlot]! - this.depthBuf[hSlot]!);
+      } else {
+        const prevSlot = (this.sLower - 1) & BINANCE_RING_MASK;
+        this.winOfi = this.cumOfi - this.prefOfiBuf[prevSlot]!;
+        this.winDepth = this.cumDepth - this.prefDepthBuf[prevSlot]!;
+      }
     }
 
     if (this.sUpper < this.sLower) this.sUpper = this.sLower;
@@ -288,14 +283,19 @@ export class BinanceLeadTracker {
 
     if (shortStart >= longStart) {
       let sLo: number;
-      let sUp: number;
       if (shortStart >= this.qShortStart) {
-        sLo = Math.max(this.head, this.qSLo);
+        sLo = this.qSLo > this.head ? this.qSLo : this.head;
         while (sLo < this.tail && this.atBuf[sLo & BINANCE_RING_MASK]! < shortStart) sLo++;
-        sUp = Math.max(sLo, this.qSUp);
-        while (sUp < this.tail && this.atBuf[sUp & BINANCE_RING_MASK]! <= shortStart) sUp++;
       } else {
         sLo = this.lowerBoundRing(shortStart);
+      }
+      let sUp: number;
+      if (sLo >= this.tail || this.atBuf[sLo & BINANCE_RING_MASK]! > shortStart) {
+        sUp = sLo;
+      } else if (shortStart >= this.qShortStart) {
+        sUp = this.qSUp > sLo ? this.qSUp : sLo + 1;
+        while (sUp < this.tail && this.atBuf[sUp & BINANCE_RING_MASK]! <= shortStart) sUp++;
+      } else {
         sUp = this.upperBoundRing(shortStart);
       }
       this.qShortStart = shortStart;
@@ -309,34 +309,44 @@ export class BinanceLeadTracker {
         if (sLo === this.sLower) {
           sumOfi = this.winOfi;
           sumDepth = this.winDepth;
+        } else if (sLo <= this.head) {
+          const hSlot = this.head & BINANCE_RING_MASK;
+          sumOfi = this.cumOfi - (this.prefOfiBuf[hSlot]! - this.ofiBuf[hSlot]!);
+          sumDepth = this.cumDepth - (this.prefDepthBuf[hSlot]! - this.depthBuf[hSlot]!);
         } else {
-          const sums = this.rangeSums(sLo);
-          sumOfi = sums.sumOfi;
-          sumDepth = sums.sumDepth;
+          const prevSlot = (sLo - 1) & BINANCE_RING_MASK;
+          sumOfi = this.cumOfi - this.prefOfiBuf[prevSlot]!;
+          sumDepth = this.cumDepth - this.prefDepthBuf[prevSlot]!;
         }
       }
       if (latestAt >= longStart) {
         let lLo: number;
-        let lUp: number;
         if (longStart >= this.qLongStart) {
-          lLo = Math.max(this.head, this.qLLo);
+          lLo = this.qLLo > this.head ? this.qLLo : this.head;
           while (lLo < this.tail && this.atBuf[lLo & BINANCE_RING_MASK]! < longStart) lLo++;
-          lUp = Math.max(lLo, this.qLUp);
-          while (lUp < this.tail && this.atBuf[lUp & BINANCE_RING_MASK]! <= longStart) lUp++;
         } else {
           lLo = this.lowerBoundRing(longStart);
-          lUp = lLo === this.head ? this.upperBoundRing(longStart) : lLo;
         }
-        this.qLongStart = longStart;
-        this.qLLo = lLo;
-        this.qLUp = lUp;
-
         if (lLo > this.head) {
+          this.qLUp = lLo;
           longRefSlot = (lLo - 1) & BINANCE_RING_MASK;
+        } else if (this.atBuf[this.head & BINANCE_RING_MASK]! > longStart) {
+          this.qLUp = this.head;
+          longRefSlot = this.head & BINANCE_RING_MASK;
         } else {
+          let lUp: number;
+          if (longStart >= this.qLongStart && this.qLUp > this.head) {
+            lUp = this.qLUp;
+            while (lUp < this.tail && this.atBuf[lUp & BINANCE_RING_MASK]! <= longStart) lUp++;
+          } else {
+            lUp = this.upperBoundRing(longStart);
+          }
+          this.qLUp = lUp;
           const longRefIdx = lUp > this.head ? lUp - 1 : this.head;
           longRefSlot = longRefIdx & BINANCE_RING_MASK;
         }
+        this.qLongStart = longStart;
+        this.qLLo = lLo;
       }
     } else {
       let shortPredSlot = -1;

@@ -1380,6 +1380,14 @@ export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
   };
 }
 
+export function marginLegLabels(pair: PairConfig) {
+  const legs = [pair.legA, pair.legB];
+  const labels = legs.map(formatLegShort);
+  if (labels[0] !== labels[1]) return labels;
+  return legs.map(({ venue, symbol, side }) =>
+    `${VENUE_SHORT_NAME[venue]} ${baseCoinOf(symbol)}/${quoteCoinOf(symbol)} ${side === 'LONG' ? '多' : '空'}`);
+}
+
 // 只估算整笔计划新增的持仓 IM。已有仓位、挂单冻结和剩余计划的资金缓冲另列。
 export function estimateOpeningMargin(plan: Plan, state: State, now: number) {
   const { market, account } = state;

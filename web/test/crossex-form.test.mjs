@@ -7,7 +7,7 @@ import {
   activePairOfDraft, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
-  formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, matchedBase, modeLabel,
+  formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, marginLegLabels, matchedBase, modeLabel,
   ownershipError, parseRebalanceConfigDraft, positionMetrics, positionRiskThermometer, previewLimits, rebalanceConfigSignature, rebalanceDraftDirty,
   quoteView, rebalanceDraftFromConfig, refusalHint, remainingMargin, residualSummary,
   resolveConflictTarget, resolveConflictTargets, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summarizeLegFunding,
@@ -357,6 +357,13 @@ test('整笔新增持仓保证金按两腿标记价与杠杆分别计入，分�
     const bad = { ...state.market, short: { ...state.market.short, ...patch } };
     assert.equal(estimateOpeningMargin(plan, { ...state, market: bad }, now), null);
   }
+});
+
+test('同所同标的同方向的两腿保证金按合约计价币区分，普通组合沿用短名称', () => {
+  const leg = { venue: 'BYBIT', side: 'LONG' };
+  const pair = { legA: { ...leg, symbol: 'BYBIT_FUTURE_BTC_USDT' }, legB: { ...leg, symbol: 'BYBIT_FUTURE_BTC_USDC' } };
+  assert.deepEqual(marginLegLabels(pair), ['Bybit BTC/USDT 多', 'Bybit BTC/USDC 多']);
+  assert.deepEqual(marginLegLabels(PAIR_PRESETS[0]), ['Gate KORU 多', 'BN KORU 空']);
 });
 
 test('通用组合按合约杠杆、USD 汇率和整笔名义配比向下取整，不能借用同场所其他合约行情', () => {

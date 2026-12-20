@@ -2434,6 +2434,9 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   assert.equal(await sliceLabel.locator('.cx-control span').innerText(), 'USDT');
   await ticket.getByText(/当前总计每腿 50000 股 KORU。实际金额随成交价变化。/).waitFor();
   await ticket.getByText(/当前每批上限折算每腿 500 股 KORU。/).waitFor();
+  const risk = page.locator('.cx-risk');
+  await risk.getByText('草稿总量 · 两腿相加 · USDT', { exact: true }).waitFor();
+  assert.match(await risk.locator('.cx-line b').innerText(), / USDT$/);
   await sliceInput.fill('0.5');
   await ticket.getByText(/每批上限金额过小/).waitFor();
   assert.equal(await ticket.getByRole('button', { name: '预览实盘开仓' }).isDisabled(), true);
@@ -2445,6 +2448,12 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   assert.equal(await sliceLabel.locator('.cx-control span').innerText(), 'USD');
   await ticket.getByText(/当前总计主腿 50000 股 KORU（挂单腿总计 50000 股 KORU，按 1:1 等股）。实际金额随成交价变化。/).waitFor();
   await ticket.getByRole('group', { name: '预计占用保证金' }).getByText('45,750 USD').waitFor();
+  await risk.getByText('草稿总量 · 两腿相加 · USD', { exact: true }).waitFor();
+  assert.match(await risk.locator('.cx-line b').innerText(), / USD$/);
+  await ticket.getByRole('button', { name: '预览实盘开仓' }).click();
+  await ticket.locator('.cx-preview').getByText(/挂单 IM .* USD。/).waitFor();
+  await ticket.locator('.cx-preview').getByText(/含缓冲所需保证金 .* USD。/).waitFor();
+  await ticket.getByRole('button', { name: '返回修改' }).click();
   await ticket.getByText(/当前每批上限折算主腿 500 股 KORU，单批挂单腿 500 股 KORU。/).waitFor();
 
   // 2. 切到 BN KORU 空 + Gate EWY 多 (1:3) + Maker + IOC（挂单腿 Gate EWY 多）

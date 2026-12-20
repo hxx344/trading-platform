@@ -191,8 +191,8 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
           : `当前主腿持仓 ${vm.existingQty} ${sizeUnit}，本次开仓 ${preview.plan.qty} ${sizeUnit}，完成后主腿合计 ${new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} ${sizeUnit}。`}</p>}
         <p>{previewLimits(preview)}</p>
         {isMakerMode(preview.plan.mode) && <p>{koreaPair(activePair) ? '部分成交撤余，确认终态后按净成交对冲。' : isLegacyExecution(preview.plan) ? '每次重新挂单前按最新盘口定价。' : '单笔挂单最长 45 秒，超时或停止自动撤单（无批内 WS 追价）。'}单批最多可能有 {preview.plan.slice} {sizeUnit}（锚定主腿）尚未对冲，{usesMarketHedge(preview.plan) ? 'Binance 市价对冲无保护限价，极端行情下成交价可能偏离预估；对冲未足额成交、深度不足或零头不足起订时可能留下残腿。' : 'IOC 部分成交或零头不足起订时可能留下残腿。'}</p>}
-        <p>可用保证金 {num(preview.account.available, 2)}，挂单 IM {num(preview.pricing.orderIM, 2)} {isLegacyPair ? 'USDT' : 'USD'}。</p>
-        {opening && <p>含缓冲所需保证金 {num(preview.pricing.requiredMargin, 2)} {isLegacyPair ? 'USDT' : 'USD'}。</p>}
+        <p>可用保证金 {num(preview.account.available, 2)}，挂单 IM {num(preview.pricing.orderIM, 2)} {isLegacyExec ? 'USDT' : 'USD'}。</p>
+        {opening && <p>含缓冲所需保证金 {num(preview.pricing.requiredMargin, 2)} {isLegacyExec ? 'USDT' : 'USD'}。</p>}
         <div className="toolbar">
           <button type="button" className="button secondary" disabled={busy} onClick={vm.clearPreview}>返回修改</button>
           <button type="button" className="button danger" disabled={busy || !!deny || remaining <= 0} onClick={() => void vm.start()}>确认实盘计划</button>
@@ -313,7 +313,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
         short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} />
       {!vm.marketOnly && <>
         <Ticket vm={vm} state={state} />
-        <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} pair={vm.activePair} />
+        <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} pair={vm.activePair} marginUnit={vm.isLegacyExec ? 'USDT' : 'USD'} />
         {vm.isLegacyExec && <Dividend pricing={pricing} />}
       </>}
     </div>

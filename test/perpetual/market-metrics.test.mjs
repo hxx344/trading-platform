@@ -422,9 +422,12 @@ test('a standby host ban is recovered even when all 500 registered slots belong 
     store.saveContractMetrics({ key, identity, market, value, retryAt: NOW + 30_000, lastAccessAt: NOW });
   }
   const first = fixture(t, { quotes, store, reader: async () => { throw Object.assign(Error('limited'), { status: 429, retryAfterMs: 120_000 }); } });
+  store.loadContractMetrics = (key, limit = 500) => structuredClone([...store.rows.values()]
+    .filter(row => !key || row.key === key).sort((a, b) => b.lastAccessAt - a.lastAccessAt).slice(0, limit));
   assert.equal(first.service.metrics().cached, 500);
   first.service.warm([quotes[0]]); await first.service.collect(); await first.service.stop();
   const next = fixture(t, { quotes, store, now: NOW + 60_000 });
+  assert.equal(next.service.metrics().cached, 500);
   next.service.warm([quotes[1]]); await next.service.collect();
   assert.equal(next.calls(), 0);
   next.advance(60_000); await next.service.collect(); assert.equal(next.calls(), 1);
@@ -458,4 +461,26 @@ test('standby rejects a real reader bulk result predating relisting or a Gate fa
   const fresh = f.read();
   assert.equal(fresh.legs['bybit:BTCUSDT'].openInterest.value, 20);
   assert.equal(fresh.legs['gate:BTC_USDT'].openInterest.value, 50000);
+});
+
+test('a cached Gate batch cannot cross a size change during an empty preheat round, even for a previously unselected leg', async t => {
+  const quotes = ['BTC_USDT', 'ETH_USDT'].map(symbol => quote('gate', symbol, { base: symbol.split('_')[0] }));
+  let f, calls = 0;
+  const reader = createPerpetualMetricsReader({ clock: () => f.now(), hostSpacingMs: 0, fetchImpl: async () => {
+    calls++;
+    return { ok: true, status: 200, json: async () => quotes.map(q =>
+      ({ contract: q.symbol, volume_24h_quote: '123', total_size: '100', mark_price: '50000' })) };
+  } });
+  f = fixture(t, { quotes, reader });
+  for (const market of f.markets.values()) market.contractSize = .001;
+  f.service.warm([quotes[0]]); await f.service.collect(); await turn();
+  f.advance(10_000); f.service.warm([]);
+  f.advance(10_000);
+  for (const market of f.markets.values()) market.contractSize = .01;
+  f.service.warm(quotes); await f.service.collect(); await turn();
+  const read = () => f.service.read({ legs: quotes.map(q => ({ key: 'gate:' + q.symbol, base: q.base })) });
+  assert.equal(calls, 1);
+  for (const leg of Object.values(read().legs)) assert.equal(leg.openInterest.value, null, leg.key);
+  f.advance(31_000); await f.service.collect(); await f.service.collect();
+  for (const leg of Object.values(read().legs)) assert.equal(leg.openInterest.value, 50000);
 });

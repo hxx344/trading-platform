@@ -96,7 +96,10 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
     entry.dirty = true; dirtyEntries.add(entry); flush(entry);
   }
   function load(key) {
-    try { const rows = store?.loadContractMetrics?.(key, cacheLimit); return Array.isArray(rows) ? rows.slice(0, cacheLimit).map(savedEntry).filter(Boolean) : []; } catch { storageError = '持久指标缓存读取失败，正在重新采集'; return []; }
+    try {
+      const rows = store?.loadContractMetrics?.(key, key === undefined ? cacheLimit + 1 : 1);
+      return Array.isArray(rows) ? rows.filter(row => row?.key !== cooldown.key).slice(0, cacheLimit).map(savedEntry).filter(Boolean) : [];
+    } catch { storageError = '持久指标缓存读取失败，正在重新采集'; return []; }
   }
   function initialize() {
     if (initialized) return; initialized = true;
@@ -134,14 +137,41 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
     if (quote.listedAt != null && catalog.listedAt != null && quote.listedAt !== catalog.listedAt) return;
     return catalog;
   }
+  // A bulk response covers unselected symbols too. Keep the current public
+  // universe's identity boundaries separate from both evictable work queues.
+  // No quotes, amounts or reader state are retained here.
+  let universe;
+  function observeUniverse(quotes, now) {
+    const next = new Map();
+    for (const q of quotes) {
+      const market = getMarket(q.exchange, q.symbol);
+      if (!market) continue;
+      const key = keyOf(market), previous = universe?.get(key);
+      const identity = perpetualMetricsIdentity(market), listing = market.listedAt ?? null;
+      next.set(key, previous && previous.identity === identity && previous.listing === listing
+        ? previous : { identity, listing, since: universe ? now : 0 });
+    }
+    if (next.size) universe = next;
+  }
+  function boundary(market, identity) {
+    if (!universe) return 0;
+    const known = universe.get(keyOf(market));
+    if (known && known.identity === identity && known.listing === (market.listedAt ?? null)) return known.since;
+    // A foreground read can see a catalog change before the next warm tick.
+    const since = clock();
+    universe.set(keyOf(market), { identity, listing: market.listedAt ?? null, since });
+    return since;
+  }
   const matches = (entry, market) => entry.identity === perpetualMetricsIdentity(market)
-    && (entry.market.listedAt ?? null) === (market.listedAt ?? null);
+    && (entry.market.listedAt ?? null) === (market.listedAt ?? null)
+    && entry.since >= boundary(market, entry.identity);
   function freshEntry(market, now, changed = false) {
     const value = empty(market);
-    return { key: value.key, identity: value.identity, since: Math.max(market.listedAt ?? 0, changed ? now : 0), market, value, retryAt: 0, failures: 0, lastAccessAt: now, controller: null };
+    return { key: value.key, identity: value.identity, since: Math.max(market.listedAt ?? 0, changed ? now : 0, boundary(market, value.identity)), market, value, retryAt: 0, failures: 0, lastAccessAt: now, controller: null };
   }
   function warm(quotes) {
     if (!running) return;
+    if (quotes.length !== 0) observeUniverse(getSnapshot()?.quotes ?? [], clock());
     const next = new Map();
     for (const quote of quotes) {
       if (next.size >= 4096) break;
@@ -199,6 +229,7 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
     }
     if ((!cache.size && !standby.size) || jobs.size >= maxConcurrent) return;
     const now0 = clock();
+    if (!universe && cache.size) observeUniverse(getSnapshot()?.quotes ?? [], now0);
     const scheduled = [];
     for (const entry of cache.values()) {
       if (!entry.controller && now0 >= entry.retryAt) scheduled.push(entry);
@@ -318,6 +349,7 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
         }
       }
       initialize();
+      if (!universe && requested.size) observeUniverse(quotes.values(), clock());
       const now = clock(), legs = Object.create(null), protectedKeys = new Set(requested.keys());
       let registered = false;
       for (const [key, market] of requested) {

@@ -1,5 +1,12 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
+## Gate 小数张与 Bybit 盘口恢复（2026-12-20，R3，回滚 v0.334.0）
+
+- **用户可见行为**　Gate 普通盘与含 RPI 盘分别按原生合约乘数换算，支持小数张。Bybit 恢复标记价、资金费和普通盘，页面在首个快照后持续显示更新的 50 档。状态试算和执行复核仍分别要求新鲜的行情。
+- **影响面与待改文件**　`src/crossex/market.ts` 的原生公开 REST 读取供状态、预览、执行与调仓复用。`src/crossex/books.ts` 和 `bybit-book.ts` 仅服务页面。`src/crossex/pair-pricing.ts` 在通用双腿试算、预览及首腿发单前补齐双腿 2 秒时差校验，防止等待价差掩盖其他阻断项。同步更新 `test/crossex-books.test.ts`、相关定价测试、本文、模块索引、经验与审查记录。
+- **失败与回滚**　规格无效或变化时清除旧盘。Bybit 缺快照、序列中断或坏增量时停止展示该盘并重新同步，保留撤盘证据。普通盘仅可回退至仍有效且晚于撤盘的 REST。保留 6 秒盘口、12 秒标记价与双腿 2 秒时差保护。出现异常先停止新任务并核清在途状态，按原流程回退至 `v0.334.0`，无需数据迁移，旧版本会重现行情限制。
+- **范围外**　不改账户、权限、交易写入、订单恢复、独立执行 WS、手续费、仓位或阈值。公开行情核验不接账户，不执行实盘操作，不部署服务器。
+
 ## CrossEx 委托面板按金额分批与总量/单批提示分离（2026-12-20，R3，回滚 v0.331.0）
 
 - **用户可见行为**　（1）在 `#/crossex` 委托面板的「开仓 + 按金额折算 + 分时」模式下，「每批上限」输入框同步切换为按金额填写（与上方参考金额严格按执行链路保持同口径：传统 KORU 执行链路为每腿 `USDT`，通用双腿及传统 KORU 切换对冲腿挂单链路为主腿 `USD`，默认 `5000`），前端按与总金额相同的标记价与步长规则折算为主腿 `plan.slice`；切回「按股数」、点击委托面板「只减平仓」或持仓面板「填入平仓计划」时，自动把金额草稿折算后的每批股数同步带入股数模式（不受较小开仓试算总金额封顶污染，且保留原金额草稿供切回恢复），「单次」模式不校验每批输入也不把总量写入分批股数。（2）修正参考金额下方提示将总量主腿与单批挂单腿混写的误读：按 `isLegacyExecution` 拆分为「总计折算提示」（总参考金额下方，明确标出总计主腿/每腿股数及通用链路挂单/对冲腿总计约估股数）与「单批折算提示」（分时每批上限下方，明确标出每批上限折算主腿/每腿股数、单批/首批挂单或对冲腿实际股数 `nextB`，以及按总量封顶等效单次或尾批均衡调整后的首批股数）。
@@ -207,7 +214,11 @@
 
 ### 页面行情来源与时效
 
-仅在有页面订阅时连接 [Gate](https://www.gate.com/docs/developers/futures/ws/en/) 的 `futures.order_book` 与 `futures.rpi_order_book` 各 100 档，以及 [Binance](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public) 的 `koruusdt@depth20@100ms` 或 [OKX](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-ws-order-book-channel) 的 `books5`。只用全量帧，取源时间 `t`、`T`、`ts`，Gate 与 OKX 另取公开合约规格换算张数。Gate 若切换为小数张，未协商小数协议的 WS 自动停用该盘口。只显示可见档位，单向不足整批时不以部分数量推算。点差按买卖一档之差除以中间价，开平价差仍按卖出与买入的整批均价计算。
+仅在有页面订阅时连接 [Gate](https://www.gate.com/docs/developers/futures/ws/en/) 的 `futures.order_book` 与 `futures.rpi_order_book` 各 100 档，以及 [Binance](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public) 的 `koruusdt@depth20@100ms` 或 [OKX](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-ws-order-book-channel) 的 `books5`。这些频道只用全量帧，取源时间 `t`、`T`、`ts`，Gate 与 OKX 另取公开合约规格换算张数。只显示可见档位，单向不足整批时不以部分数量推算。点差按买卖一档之差除以中间价，开平价差仍按卖出与买入的整批均价计算。
+
+原生 Gate 合约规格、普通 REST 深度和两路 WS 握手都指定 [小数张协议](https://www.gate.com/docs/developers/apiv4/en/) `X-Gate-Size-Decimal: 1`。按 `quanto_multiplier` 换算一次。规格变化后两路各等新帧。原生 Bybit [50 档推送](https://bybit-exchange.github.io/docs/v5/websocket/public/orderbook) 在各连接内用快照建盘，按 `u` 接续增量，`seq` 只比较先后。数量为零时删除该价格，其他数量覆盖原值，合并后每侧最多 50 档。重新收到快照时整个替换，缺包或合并后无效则撤盘重连。SSE 仍只发布完整视图。
+
+Bybit [REST 盘口](https://bybit-exchange.github.io/docs/v5/market/orderbook) 使用 `result.ts`，不以响应时间补缺。[标记价和资金费](https://bybit-exchange.github.io/docs/v5/market/tickers) 要求匹配 linear 合约。无损 JSON 解析后接受数值 0 及其原始文本 `"0"` 两种成功码。通用双腿试算和预览拒绝过期或时差超过 2 秒的行情，只有价差一项未达标才能等待。
 
 `GET /api/crossex/books?short=BINANCE|OKX` 限登录页面，最多 32 个读者，按组合每秒最多推送 5 次。普通盘断源时独立回退到状态快照的普通 REST 深度，含 RPI 不回退。超过当前时间 1 秒或已满 6 秒的盘口不可用，两腿相差超过 2 秒不报该组价差。两套 Gate 盘异步到达，各列标注本地源时刻，不能把相邻帧的差额都归因于 RPI。比较共用 `pricing.next` 和同一份空腿，试算过期时仍显示实时档位，暂停整批计算。账户、任务、规则、标记价、资金费与实盘所需 REST 复核保持原流程。
 

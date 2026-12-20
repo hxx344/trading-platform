@@ -2,11 +2,12 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { parsePlan } from '../src/crossex/guards.ts';
 import { createMarket, parseTiers, type Market } from '../src/crossex/market.ts';
+import { computePairPricing } from '../src/crossex/pair-pricing.ts';
 import {
   checkHedge, checkMarketHedge, computePricing, evaluateMaker, evaluatePricing, hedgeLimitForFill, hedgeSize, leverageCheck,
   marketHedgeSize, planHedgeSlice, priceBalance, priceMakerOrder, pricePlan, qtyForAmount, makerHedgeLimit, trackMaker,
 } from '../src/crossex/pricing.ts';
-import type { Account, Plan } from '../src/crossex/types.ts';
+import type { Account, PairConfig, Plan } from '../src/crossex/types.ts';
 
 const gate = 'GATE_FUTURE_KORU_USDT', binance = 'BINANCE_FUTURE_KORU_USDT', okx = 'OKX_FUTURE_KORU_USDT';
 const plan: Plan = {
@@ -65,6 +66,108 @@ function source(extra?: { headers?: (key: string) => Record<string, string> | un
 }
 
 const maker: Plan = { ...plan, mode: 'rpi', spreadBps: '10', slippageBps: '20' };
+
+test('BTW 通用双腿状态与临发读取协商 Gate 小数张，Bybit 成功码、标记价和资金费独立校验', async t => {
+  const now = 1797759445000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const pair: PairConfig = {
+    id: 'gate-bybit-btw',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_BTW_USDT', side: 'LONG' },
+    legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTW_USDT', side: 'SHORT' },
+    ratioMode: 'qty', ratio: '1',
+  };
+  const order = { ...plan, pair, qty: '207230', slice: '2070', slippageBps: '10', capital: '500000', gateLeverage: '5', shortLeverage: '2' };
+  const symbols = [pair.legA.symbol, pair.legB.symbol];
+  const contract = { name: 'BTW_USDT', type: 'direct', status: 'trading', in_delisting: false, enable_decimal: true,
+    quanto_multiplier: '100', mark_price: '2.412732', funding_rate: '-0.0115207', funding_next_apply: now / 1000 + 3600 };
+  const book = { update: now / 1000, bids: [{ p: '2.41', s: '0.2' }], asks: [{ p: '2.413', s: '20.7' }] };
+  const bybit = { s: 'BTWUSDT', ts: now, b: [['2.43', '2070']], a: [['2.44', '3000']] };
+  const ticker = { symbol: 'BTWUSDT', markPrice: '2.4321', fundingRate: '-0.0012', nextFundingTime: String(now + 3600000) };
+  let code: unknown = 0, category = 'linear';
+  const headers = new Map<string, string | null>();
+  const feed = createMarket(async (input, init) => {
+    const key = new URL(String(input)).pathname.split('/').at(-1)!;
+    const decimal = new Headers(init?.headers).get('X-Gate-Size-Decimal');
+    headers.set(key, decimal);
+    switch (key) {
+      case 'symbols': return Response.json(symbols.map(symbol => ({
+        symbol, exchange_type: symbol.split('_')[0], business_type: 'FUTURE', state: 'live', delist_time: '0',
+        support_cross: true, min_size: '10', min_notional: '5', lot_size: '10', tick_size: '0.001',
+        max_limit_size: '100000', max_market_size: '10000', default_leverage: '5',
+      })));
+      case 'risk_limits': return Response.json(symbols.map(symbol => ({ symbol, tiers: gateTiers })));
+      case 'open_capacity': return Response.json([]);
+      case 'BTW_USDT': return Response.json(contract);
+      case 'order_book': return Response.json(decimal === '1' ? book : { ...book, bids: [{ p: '2.41', s: 0 }] });
+      case 'orderbook': return Response.json({ retCode: code, time: now, result: bybit });
+      case 'tickers': return Response.json({ retCode: code, time: now, result: { category, list: [ticker] } });
+      default: return new Response(null, { status: 404 });
+    }
+  });
+  const price = (m: Market, spreadBps = '0') => computePairPricing(m, { ...order, spreadBps }, null, {}, now);
+  for (const fresh of [false, true]) {
+    headers.clear();
+    const market = await feed.readPair!(pair, fresh);
+    assert.equal(headers.size, 7);
+    for (const [key, header] of headers) assert.equal(header, ['BTW_USDT', 'order_book'].includes(key) ? '1' : null, key);
+    assert.equal(market.gate.error, null);
+    assert.deepEqual(market.gate.bids, [['2.41', '20']]);
+    assert.deepEqual(market.gate.asks, [['2.413', '2070']]);
+    assert.equal(market.short.error, null);
+    assert.equal(market.short.mark, '2.4321');
+    assert.equal(market.short.markAt, now);
+    assert.equal(market.short.funding, '-0.0012');
+    assert.equal(market.short.nextFunding, now + 3600000);
+    assert.deepEqual(market.short.bids, [['2.43', '2070']]);
+    assert.deepEqual(price(market).errors, []);
+    assert.equal(price(market).nextB, '2070');
+    assert.equal(price(market, '100').waitForSpread, true);
+    code = '0';
+  }
+  bybit.ts = now - 2000;
+  assert.deepEqual(price(await feed.readPair!(pair, true)).errors, []);
+  bybit.ts--;
+  const skew = price(await feed.readPair!(pair, true), '100');
+  assert.deepEqual(skew.errors, ['两腿盘口时间差超过 2 秒']);
+  assert.equal(skew.waitForSpread, false);
+  assert.equal(skew.open, null);
+  bybit.ts = now - 6000;
+  const stale = price(await feed.readPair!(pair, true), '100');
+  assert.match(stale.errors.join(), /BYBIT BTW 盘口缺失或过期/);
+  assert.equal(stale.waitForSpread, false);
+  bybit.ts = now;
+  book.asks[0].s = '20.699999999999999999';
+  assert.match(price(await feed.readPair!(pair, true)).errors.join(), /GATE BTW 盘口深度不足/);
+  book.asks[0].s = '20.7';
+  const lowBudget = computePairPricing(await feed.readPair!(pair, true), { ...order, capital: '1', spreadBps: '100' }, null, {}, now);
+  assert.equal(lowBudget.waitForSpread, false);
+  assert.match(lowBudget.errors.join(), /可用保证金不足/);
+  book.bids[0].s = '0';
+  assert.equal((await feed.readPair!(pair, true)).gate.bid, null);
+  book.bids[0].s = '0.2';
+  contract.quanto_multiplier = '0';
+  const badGate = (await feed.readPair!(pair, true)).gate;
+  assert.equal(badGate.ask, null);
+  assert.equal(badGate.mark, '2.412732');
+  const read = () => feed.readQuoteBySymbol!(pair.legB.symbol, 'SHORT', { fresh: true });
+  for (code of [10001, '00', null, false, '', undefined]) {
+    const q = await read();
+    assert.equal(q.bid, null);
+    assert.equal(q.mark, null);
+    assert.equal(q.markAt, 0);
+  }
+  code = 0;
+  category = 'spot';
+  assert.equal((await read()).mark, null);
+  category = 'linear';
+  ticker.symbol = 'BTCUSDT';
+  assert.equal((await read()).mark, null);
+  bybit.s = 'BTCUSDT';
+  assert.equal((await read()).bid, null);
+  bybit.s = 'BTWUSDT';
+  bybit.ts = NaN; // JSON null，不能用包外 time 续期。
+  assert.equal((await read()).bid, null);
+});
 
 test('RPI 挂单只抵扣已冻结的 IM，Gate 标记价偏离后的增量浮亏仍需预留', async () => {
   const { feed, account, now } = source();

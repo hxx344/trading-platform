@@ -239,6 +239,11 @@ export function computePairPricing(
   };
 
   result.errors.push(...legQuoteErrors(qA, labelA, now, opening), ...legQuoteErrors(qB, labelB, now, opening));
+  if (result.errors.length) return result;
+  if (Math.abs(qA.at - qB.at) > 2000) {
+    result.errors.push('两腿盘口时间差超过 2 秒');
+    return result;
+  }
   if (plan.mode === 'rpi' && qMaker.rule && qMaker.rule.supportRpi !== true) {
     result.errors.push(`${makerLabel} 不支持 RPI 挂单，请切换挂单腿或改选普通 Maker / 双 FOK`);
   }
@@ -577,5 +582,7 @@ export function computePairPricing(
       if (account?.openBlocked) result.errors.push(account.openBlocked);
     }
   }
+  // 预览和执行仅能在价差是唯一阻断项时等待，不能掩盖滑点、额度或保证金错误。
+  if (result.errors.length > 1) result.waitForSpread = false;
   return result;
 }

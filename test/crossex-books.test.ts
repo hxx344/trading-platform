@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createBookStream, parseBook } from '../src/crossex/books.ts';
+import { bybitUpdate } from '../src/crossex/bybit-book.ts';
 import { createMarket, type BookFrame } from '../src/crossex/market.ts';
 import type { ModuleSse } from '../src/module-routes.ts';
 
@@ -42,6 +43,7 @@ test('CrossEx 只解码指定合约和全量频道，保留源时间、十进制
 });
 
 class Socket {
+  headers?: Record<string, string>;
   onopen?: () => void;
   onclose?: () => void;
   onmessage?: (event: { data: string }) => void;
@@ -69,8 +71,9 @@ function fixture(t: TestContext) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: at });
   const sockets: Socket[] = [], requests: string[] = [];
   const spec = { name: 'KORU_USDT', type: 'direct', status: 'trading', in_delisting: false, enable_decimal: false, quanto_multiplier: '0.1' };
-  const stream = createBookStream(url => {
+  const stream = createBookStream((url, headers) => {
     const socket = new Socket();
+    socket.headers = headers;
     socket.subscription = url;
     sockets.push(socket);
     queueMicrotask(() => socket.onopen?.());
@@ -254,6 +257,91 @@ test('已连接的 Gate 两盘遇规格切换同时失效，按新乘数独立�
   assert.equal(page.last().gate, null);
   assert.equal(page.last().rpi, null);
   assert.equal(page.last().hedge?.bids[0][1], '151.8');
+  for (const rpi of [false, true]) {
+    const socket = latest(rpi ? 'futures.rpi_order_book' : 'futures.order_book');
+    assert.equal(socket.headers?.['X-Gate-Size-Decimal'], '1');
+    socket.push(gate(6, Date.now(), rpi).replace('"s":178', '"s":"0.25"'));
+  }
+  tick();
+  assert.equal(page.last().gate?.bids[0][1], '0.0025');
+  assert.equal(page.last().rpi?.bids[0][1], '0.0025');
+  assert.equal(latest('koruusdt').headers, undefined);
+});
+
+const bybitFrame = (type: string, u: number, ts: number, b: string[][], a: string[][], seq = u * 27) =>
+  JSON.stringify({ topic: 'orderbook.50.BTWUSDT', type, ts, data: { s: 'BTWUSDT', u, seq, b, a } });
+
+test('Bybit 50 档持续合并十进制增量，重置、断档撤销、重连与迟到回调互相隔离', async t => {
+  const { stream, latest, tick, sockets } = fixture(t);
+  const page = new Page();
+  stream.start('BINANCE', page, { legASymbol: 'GATE_FUTURE_KORU_USDT', legBSymbol: 'BYBIT_FUTURE_BTW_USDT' });
+  await setImmediate();
+  const ws = latest('orderbook.50.BTWUSDT');
+  assert.equal(ws.headers, undefined);
+  ws.push(bybitFrame('snapshot', 50, at, [['2.40', '10'], ['2.39', '2']], [['2.42', '5']]));
+  ws.push(JSON.stringify({ op: 'subscribe', success: true }));
+  ws.push(bybitFrame('delta', 51, at + 20, [['2.400', '0'], ['2.399999999999999999', '3']], [['2.4200', '9']]));
+  ws.push(bybitFrame('delta', 51, at + 40, [], [['2.42', '999']]));
+  tick();
+  assert.deepEqual(page.last().hedge, {
+    at: at + 20, bids: [['2.399999999999999999', '3'], ['2.39', '2']], asks: [['2.42', '9']],
+  });
+  for (let u = 52; u <= 68; u++) {
+    ws.push(bybitFrame('delta', u, Date.now(), [], [['2.42', String(u)]]));
+    tick(1000);
+    assert.equal(page.last().hedge?.asks[0][1], String(u));
+  }
+  assert.equal(ws.closed, false);
+  assert.equal(page.last().hedge?.at, Date.now() - 1000);
+  ws.push(bybitFrame('snapshot', 1, Date.now(), [['2.33', '1']], [['2.4', '10']]));
+  ws.push(bybitFrame('delta', 2, Date.now(), [['2.34', '6']], []));
+  tick();
+  assert.deepEqual(page.last().hedge?.bids, [['2.34', '6'], ['2.33', '1']]);
+  const invalidAt = Date.now(), late = ws.onmessage!;
+  ws.push(bybitFrame('delta', 4, invalidAt, [], [['2.4', '11']]));
+  tick();
+  assert.equal(ws.closed, true);
+  assert.equal(page.last().hedge, null);
+  assert.equal(page.last().withdrawn.hedge, invalidAt);
+  tick(800);
+  await setImmediate();
+  const reconnected = latest('orderbook.50.BTWUSDT');
+  assert.notEqual(reconnected, ws);
+  reconnected.push(bybitFrame('snapshot', 6, Date.now(), [['2.31', '5']], [['2.4', '45']]));
+  late({ data: bybitFrame('delta', 7, Date.now(), [['2.32', '9']], []) });
+  tick();
+  assert.deepEqual(page.last().hedge?.bids, [['2.31', '5']]);
+  assert.equal(page.last().withdrawn.hedge, invalidAt);
+  reconnected.push(bybitFrame('delta', 7, Date.now(), [['2.31', '0']], []));
+  tick();
+  assert.equal(page.last().hedge, null);
+  assert.ok(page.last().withdrawn.hedge > invalidAt);
+  page.controller.abort();
+  assert.ok(sockets.every(socket => socket.closed));
+});
+
+test('Bybit 一次换掉 50 档，过期、无基线、乱序、错标、坏档与交叉盘不续期', () => {
+  const side = (start: number) => Array.from({ length: 50 }, (_, i) => [String(start - i), '10']);
+  const read = (raw: string, prev?: ReturnType<typeof bybitUpdate>) => bybitUpdate(raw, 'BTWUSDT', prev ?? undefined, at);
+  const initial = bybitFrame('snapshot', 50, at, side(200), [['201', '2']]);
+  const first = read(initial)!;
+  const zero = side(200).map(([px]) => [px, '0']);
+  const changed = read(bybitFrame('delta', 51, at, [...zero, ...side(100)], []), first);
+  assert.deepEqual(changed?.book.bids, side(100));
+  assert.deepEqual(first.book.bids, side(200));
+  const delta = (b: string[][]) => bybitFrame('delta', 51, at, b, []);
+  assert.throws(() => read(delta(zero)));
+  assert.throws(() => bybitUpdate(bybitFrame('delta', 51, at + 6000, [['200', '5']], []), 'BTWUSDT', first, at + 6000));
+  for (const raw of [
+    'invalid', initial.replace('"s":"BTWUSDT"', '"s":"ETHUSDT"'),
+    bybitFrame('snapshot', 52, at - 6000, side(100), [['201', '2']]),
+    bybitFrame('delta', 51, at + 1001, [['200', '1']], []),
+    bybitFrame('delta', 51, at - 1, [['200', '1']], []),
+    bybitFrame('delta', 51, at, [['200', '1']], [], 1),
+    delta([['200.0', '1'], ['200', '3']]), delta([['200', '-1']]), delta([['200', 'NaN']]),
+    delta([['150', '1']]), delta([['150', '0']]), delta([...zero, ['201', '1']]), delta(zero), delta([]),
+  ]) assert.throws(() => read(raw, first), raw);
+  assert.equal(read(initial.replaceAll('BTWUSDT', 'ETHUSDT'), first), null);
 });
 
 test('P1-13: market.ts 高 Age 与慢响应按真实源时间收紧缓存 TTL，不再持续返回过期 ruleAt', async t => {

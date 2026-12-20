@@ -53,6 +53,8 @@ export interface MarketFeed {
 
 const D = Decimal.clone({ precision: 96 });
 const GATE = 'https://api.gateio.ws/api/v4';
+// 未协商时 Gate 会截去小数张，低于一张的档位变成零。REST 和两个原生 WS 使用相同协议。
+export const GATE_SIZE_HEADERS = { 'X-Gate-Size-Decimal': '1' } as const;
 const BN = 'https://fapi.binance.com/fapi/v1';
 const OKX = 'https://www.okx.com/api/v5';
 const BYBIT = 'https://api.bybit.com/v5/market';
@@ -80,6 +82,7 @@ function decimal(value: unknown, kind: 'positive' | 'nonnegative' | 'signed' = '
   requireData(kind === 'signed' || (kind === 'positive' ? x.gt(0) : x.gte(0)));
   return x.toFixed();
 }
+export { decimal as marketDecimal };
 function timestamp(value: unknown, seconds = false): number {
   const ms = Math.floor(Number(decimal(value)) * (seconds ? 1000 : 1));
   requireData(Number.isSafeInteger(ms));
@@ -164,7 +167,8 @@ async function get(fetchImpl: typeof fetch, url: string): Promise<Result | null>
   const start = Date.now();
   const signal = AbortSignal.timeout(4000);
   try {
-    const res = await fetchImpl(url, { redirect: 'error', cache: 'no-store', signal, headers: { Accept: 'application/json' } });
+    const headers = { Accept: 'application/json', ...(url.startsWith(`${GATE}/futures/`) ? GATE_SIZE_HEADERS : {}) };
+    const res = await fetchImpl(url, { redirect: 'error', cache: 'no-store', signal, headers });
     if (!res.ok) {
       void res.body?.cancel().catch(() => {});
       return null;
@@ -212,9 +216,9 @@ export async function loadBookMultiplier(venue: 'GATE' | 'OKX', fetchImpl: typeo
     ? `${GATE}/futures/${parsed.quote.toLowerCase()}/contracts/${parsed.base}_${parsed.quote}`
     : `${OKX}/public/instruments?instType=SWAP&instId=${parsed.base}-${parsed.quote}-SWAP`);
   requireData(meta);
-  // 原生 WebSocket 未协商 Gate 小数张协议，若合约切换规格不可继续按整数张展示。
-  if (venue === 'GATE') requireData(row(meta.data).enable_decimal === false);
-  return { value: contractMultiplierFor(sym, meta.data), at: meta.at };
+  const decimalSize = venue === 'GATE' && row(meta.data).enable_decimal;
+  requireData(typeof decimalSize === 'boolean');
+  return { value: contractMultiplierFor(sym, meta.data), at: meta.at, decimalSize };
 }
 
 export function bookDepth(rawBids: unknown, rawAsks: unknown, multiplier: string) {
@@ -223,15 +227,19 @@ export function bookDepth(rawBids: unknown, rawAsks: unknown, multiplier: string
   return { bids, asks };
 }
 
+function bybitResult(wrapper: Row) {
+  // get 的无损 JSON 解析会把数值型 retCode 也保留为原始文本。
+  requireData(wrapper.retCode === '0' || wrapper.retCode === 0);
+  return row(wrapper.result);
+}
+
 function readBook(q: Quote, targetSymbol: string, raw: unknown, meta: unknown): void {
   const parsed = parseSymbolInfo(targetSymbol);
   requireData(parsed);
   if (parsed.venue === 'BYBIT') {
-    const wrapper = row(raw);
-    requireData(wrapper.retCode === 0);
-    const data = row(wrapper.result);
+    const data = bybitResult(row(raw));
     requireData(data.s === `${parsed.base}${parsed.quote}`);
-    const at = timestamp(data.ts ?? wrapper.time);
+    const at = timestamp(data.ts);
     const { bids, asks } = bookDepth(data.b, data.a, '1');
     Object.assign(q, { at, bids, asks, bid: bids[0][0], ask: asks[0][0] });
     return;
@@ -265,11 +273,10 @@ function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: R
   requireData(parsed && res);
   if (parsed.venue === 'BYBIT') {
     const wrapper = row(res.data);
-    requireData(wrapper.retCode === 0);
-    const list = row(wrapper.result).list;
-    const info = unique(list, item => item.symbol === `${parsed.base}${parsed.quote}`);
-    q.markAt = timestamp(wrapper.time);
-    q.mark = decimal(info.markPrice);
+    const data = bybitResult(wrapper);
+    requireData(data.category === 'linear');
+    const info = unique(data.list, item => item.symbol === `${parsed.base}${parsed.quote}`);
+    Object.assign(q, { markAt: timestamp(wrapper.time), mark: decimal(info.markPrice) });
     try {
       const next = timestamp(info.nextFundingTime);
       const rate = decimal(info.fundingRate, 'signed');

@@ -24,6 +24,21 @@ function decimal(raw: unknown): number | null {
   return parseDecimalNum(raw);
 }
 
+// 仅用于已校验的正数。统一小数格式供账本核对，字符串不经浮点数舍入。
+function fillDecimal(raw: unknown): string {
+  const [mantissa = '', exponent] = String(raw).split('e');
+  const [whole = '', fraction = ''] = mantissa.split('.');
+  if (exponent !== undefined) {
+    // JSON 数值转成字符串时，极小或极大值可能使用科学计数法。
+    const digits = whole + fraction;
+    const point = whole.length + Number(exponent);
+    return point <= 0 ? '0.' + '0'.repeat(-point) + digits : digits.padEnd(point, '0');
+  }
+  const integer = whole.replace(/^0+(?=\d)/, '');
+  const tail = fraction.replace(/0+$/, '');
+  return tail ? integer + '.' + tail : integer;
+}
+
 function id(raw: unknown): string {
   if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return String(raw);
   if (typeof raw === 'string' && /^\d{1,32}$/.test(raw)) return raw;
@@ -61,7 +76,7 @@ function trade(raw: JsonObj, target: RhMarket, key: string, tsMs: number): Venue
   return {
     fillKey: `${key}:${id(raw.trade_id_str ?? raw.trade_id)}`,
     strategy: 'ant-arb', venue: 'rh-lighter', accountRef, walletHash, symbol,
-    side: buy ? 'buy' : 'sell', qty: String(raw.size), price: String(raw.price),
+    side: buy ? 'buy' : 'sell', qty: fillDecimal(raw.size), price: fillDecimal(raw.price),
     realizedPnlUsd, feeUsd, feeAsset: 'USDG', orderId: null, txHash: null,
     sourceKind: 'fill', tsMs, credentialRev: null,
   };

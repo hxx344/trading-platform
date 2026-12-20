@@ -262,6 +262,26 @@ test('RH 资金费合约字段矛盾、同号金额冲突或成交跨页冲突�
   }
 });
 
+test('RH 同号成交重放忽略等值小数的格式变化，超出浮点精度的真实差异仍报冲突', async t => {
+  let size: string | number = '10', price: string | number = '000.00000010';
+  const { coord, sync } = fixture(t, path => {
+    if (path === 'account') return { code: 200, total: 1, accounts: [account] };
+    if (path === 'trades') return { code: 200, trades: [{ ...closed, timestamp: NOW - 30_000, size, price }] };
+    return { code: 200, position_fundings: [payment] };
+  }, true);
+  for ([size, price] of [['10', '000.00000010'], ['010.00', 1e-7], [10, '0.0000001']] as const) {
+    await sync();
+    const { antRow } = await coord.readReport('7d');
+    assert.equal(antRow.dataQuality, 'complete');
+    assert.equal(antRow.tradeCount, 1);
+  }
+  size = '10.00000000000000001';
+  await sync();
+  const { antRow } = await coord.readReport('7d');
+  assert.equal(antRow.dataQuality, 'partial');
+  assert.equal(antRow.tradeCount, 1);
+});
+
 test('RH 账户或流水同步终点早于整个窗口时，其他场所的近期成交不能把 ANT 标成完整', async t => {
   const { coord, sync, advance, dir } = fixture(t, path => {
     if (path === 'account') return { code: 200, total: 1, accounts: [account] };

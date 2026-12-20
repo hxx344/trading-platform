@@ -3,20 +3,21 @@
 // use-perpetual-market-metrics.ts 同一做法；read-activity 为独立页版。
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api.ts';
-import { metricRegistrationPairs, startPerpetualScannerDataFeed } from './perpetual-scanner-data-feed.ts';
+import { metricRegistrationPairs, startPerpetualScannerDataFeed, type ScannerBrowserReport } from './perpetual-scanner-data-feed.ts';
 import { observeReadActivity, readsAllowed } from '../shared/read-activity.ts';
 import { type PerpetualScannerDataReport, type ScannerDataPair, type ScannerDataRequirements } from '../../../src/vendor/perpetual-scanner-data.ts';
 
 export const PERPETUAL_SCANNER_DATA_PATH = '/api/monitor/perpetual/scanner-data';
 
 export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: ScannerDataRequirements, active: boolean, onExpired: () => void, streamId?: string) {
-  const [report, setReport] = useState<PerpetualScannerDataReport | null>(null);
+  const [report, setReport] = useState<ScannerBrowserReport | null>(null);
   const [loading, setLoading] = useState(false), [error, setError] = useState('');
   const controls = useRef<ReturnType<typeof startPerpetualScannerDataFeed> | null>(null);
   const expired = useRef(onExpired);
   expired.current = onExpired;
+  const rejected = JSON.stringify(report?.rejectedMetrics ?? []);
   const registrations = useMemo(() => requirements.metrics && !requirements.historyHours.length
-    ? metricRegistrationPairs(pairs) : pairs, [pairs, requirements]);
+    ? metricRegistrationPairs(pairs, new Set<string>(JSON.parse(rejected))) : pairs, [pairs, requirements, rejected]);
   useLayoutEffect(() => {
     setReport(null); setError(''); setLoading(false);
     const feed = startPerpetualScannerDataFeed({

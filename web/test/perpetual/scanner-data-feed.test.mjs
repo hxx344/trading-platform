@@ -134,6 +134,48 @@ test('one invalid pair cannot overwrite a shared healthy leg or clear its own wa
   assert.equal(f.reports.at(-1).metrics[invalid.shortKey].status, 'ready'); f.feed.stop();
 });
 
+test('a rejected common venue cannot strand the other two venues in a metrics-only triangle', async () => {
+  const ab = pair(0), ac = { ...ab, shortKey: 'c:C0' }, bc = { ...ac, longKey: 'b:C0' };
+  const pairs = [ab, ac, bc], requirements = { metrics: true, historyHours: [] };
+  let invalid = true;
+  const f = fixture(async request => {
+    if (invalid && request.pairs.some(p => p.longKey === 'a:C0')) throw Object.assign(Error('directory'), { status: 400 });
+    return response(request);
+  });
+  const register = () => f.feed.setSelection(metricRegistrationPairs(pairs, new Set(f.reports.at(-1)?.rejectedMetrics)), requirements, true);
+  register(); f.feed.setActive(true); await settle();
+  assert.deepEqual(f.reports.at(-1).rejectedMetrics, [ab, ac].map(scannerDataPairKey));
+  register(); await settle();
+  assert.equal(f.requests.length, 4);
+  const { metrics } = f.reports.at(-1);
+  assert.equal(metrics['a:C0'].status, 'error');
+  for (const leg of ['b:C0', 'c:C0']) assert.equal(metrics[leg].status, 'ready');
+  register(); await settle(); assert.equal(f.requests.length, 4);
+  invalid = false;
+  await f.time.advance(60_000);
+  assert.equal(f.reports.at(-1).rejectedMetrics, undefined);
+  register(); assert.equal(f.reports.at(-1).progress.total, 2);
+  assert.equal(f.errors.at(-1), ''); f.feed.stop();
+});
+
+for (const mode of ['429', 'timeout', 'omitted']) test('split peer failure cannot hide a successful shared metric: ' + mode, async () => {
+  const ab = pair(0), ac = { ...ab, shortKey: 'c:C0' };
+  const f = fixture(async request => {
+    if (request.pairs.length > 1) throw Object.assign(Error('directory'), { status: 400 });
+    const result = response(request);
+    if (request.pairs[0].shortKey === ac.shortKey) {
+      if (mode === '429') throw Object.assign(Error('busy'), { status: 429 });
+      if (mode === 'timeout') return new Promise(() => {});
+      delete result.metrics[ab.longKey];
+    }
+    return result;
+  });
+  f.feed.setSelection([ab, ac], all, true); f.feed.setActive(true); await settle();
+  if (mode === 'timeout') await f.time.advance(12_000);
+  for (const key of [ab.longKey, ab.shortKey]) assert.equal(f.reports.at(-1).metrics[key].status, 'ready');
+  assert.match(f.errors.at(-1), /1 对读取失败/); f.feed.stop();
+});
+
 test('failure notices follow requested fields, clear on reset and do not fan out outages', async () => {
   const f = fixture(async request => {
     if (request.historyHours.length) throw Object.assign(Error('busy'), { status: 429 });

@@ -69,6 +69,22 @@ test('a failed singleton does not take other visible metrics or the shared contr
   f.feed.setPairs([pair()]); assert.equal(f.errors.at(-1), ''); f.feed.stop();
 });
 
+for (const status of ['ready', 'pending']) test('an added invalid peer preserves the shared ' + status + ' leg and respects backoff', async () => {
+  const invalid = { ...pair(), shortKey: 'z:BTC' };
+  const f = fixture(async pairs => {
+    if (pairs.some(p => p.shortKey === invalid.shortKey)) throw Object.assign(Error('invalid'), { status: 400 });
+    return report(pairs, status);
+  });
+  f.feed.setPairs([pair()]); f.feed.setActive(true); await settle();
+  f.feed.setPairs([pair(), invalid]); await f.advance(1200);
+  assert.equal(f.results.at(-1).legs['a:BTC'].status, status);
+  await f.advance(9000);
+  assert.equal(f.requests.filter(req => req.pairs.some(p => p.shortKey === invalid.shortKey)).length, 1);
+  assert.equal(f.requests.length, status === 'ready' ? 2 : 5);
+  f.feed.setPairs([pair()]);
+  assert.equal(f.errors.at(-1), ''); f.feed.stop();
+});
+
 test('metrics validate true zero, independent currencies and unavailable values', () => {
   const value = report([pair()]);
   assert.equal(isPerpetualMarketMetricsReport(value), true);

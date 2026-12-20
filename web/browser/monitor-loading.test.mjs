@@ -380,8 +380,8 @@ test('合约价差按全量费后结果选币，选择后暂停核对，恢复�
 
 // Exercise the packaged app and the real HTTP body limit, including a 30-pair
 // registration followed by a healthy tail. Only the public market data is synthetic.
-async function scannerPage(t, count, size, invalid) {
-  const exchanges = ['binance', 'bybit'].map(id => ({ id, name: id, kind: 'cex', status: 'live',
+async function scannerPage(t, count, size, invalid, venues = ['binance', 'bybit']) {
+  const exchanges = venues.map(id => ({ id, name: id, kind: 'cex', status: 'live',
     marketCount: count, quoteCount: count, lastMessageAt: Date.now(), error: null }));
   const catalog = new Map(), listedAt = Date.now() - 100 * 86_400_000;
   let sequence = 0, amount = 100;
@@ -413,7 +413,7 @@ async function scannerPage(t, count, size, invalid) {
     return { schemaVersion: 1, generatedAt, legs: result };
   };
   const scanner = createPerpetualScannerDataService({ getSnapshot: snapshot, getMarket: (exchange, symbol) =>
-    symbol === invalid ? undefined : catalog.get(exchange + ':' + symbol), marketMetrics: { read: legs } });
+    exchange === 'binance' && symbol === invalid ? undefined : catalog.get(exchange + ':' + symbol), marketMetrics: { read: legs } });
   const collector = { snapshot, scannerData: input => scanner.read(input), marketMetrics: input => legs(input),
     fundingHistory: input => legs(input, true),
     quality: () => ({ schemaVersion: 1, generatedAt: Date.now(), pairs: {}, assets: {}, assetErrors: {}, positioning: {}, positioningErrors: {} }),
@@ -474,6 +474,16 @@ test('一对目录失效只排除该对，尾批成功仍提示，取消范围�
   await page.locator('#perpetual-filter-toggle').click();
   await page.locator('.scanner-range-actions button').first().click();
   await warning.waitFor({ state: 'detached' });
+});
+
+test('三所金额筛选中共同对手失效后，仍补读另外两所的两个方向', async t => {
+  const { page, reads } = await scannerPage(t, 1, undefined, 'T000USDT', ['binance', 'bybit', 'okx']);
+  const status = page.getByLabel('全量筛选状态');
+  await status.getByText('匹配 2', { exact: true }).waitFor();
+  assert.match(await status.innerText(), /缺失或过期 4/);
+  assert.deepEqual(reads.map(r => r.status), [400, 400, 400, 200]);
+  assert.equal(reads.at(-1).pairs[0].longKey, 'bybit:T000USDT');
+  assert.equal(reads.at(-1).pairs[0].shortKey, 'okx:T000USDT');
 });
 
 test('合约价差切回沿用当前采集代次的筛选和汇率，换代会重新采集', async t => {

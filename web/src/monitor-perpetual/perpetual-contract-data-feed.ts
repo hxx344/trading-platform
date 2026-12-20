@@ -180,10 +180,22 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
     if (stopped || !active || selecting || cache.request) return;
     const wait = cache.lastReadAt + backgroundReadDelay(0) - now();
     if (wait > 0) { clear(refreshTimer); refreshTimer = schedule(() => { void load(); }, wait); return; }
-    const requested = pairs.filter(pair => [pair.longKey, pair.shortKey].some(key => (cache.entries.get(key)?.nextReadAt ?? 0) <= now()));
-    if (!requested.length) { synchronize(); return; }
-    cache.lastReadAt = now();
-    const keys = new Set(requested.flatMap(pair => [pair.longKey, pair.shortKey]));
+    const at = now();
+    const keys = new Set([...legKeys()].filter(key => (cache.entries.get(key)?.nextReadAt ?? 0) <= at));
+    if (!keys.size) { synchronize(); return; }
+    // A pair is only a means of reading the due legs. Do not overwrite a
+    // still-current peer on failure, or poll a failed peer every three seconds
+    // when another pair already covers the pending leg.
+    const candidates = pairs.filter(pair => keys.has(pair.longKey) || keys.has(pair.shortKey));
+    const requested = candidates.filter(pair => ![pair.longKey, pair.shortKey].some(key => !keys.has(key) && cache.entries.get(key)?.failed));
+    if (requested.length !== candidates.length) {
+      const covered = new Set(requested.flatMap(pair => [pair.longKey, pair.shortKey]));
+      for (const pair of candidates) {
+        if (![pair.longKey, pair.shortKey].some(key => keys.has(key) && !covered.has(key))) continue;
+        requested.push(pair); covered.add(pair.longKey); covered.add(pair.shortKey);
+      }
+    }
+    cache.lastReadAt = at;
     const controller = new AbortController();
     let timedOut = false;
     const timeout = schedule(() => { timedOut = true; controller.abort(); }, 12_000);

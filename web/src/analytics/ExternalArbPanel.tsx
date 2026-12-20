@@ -9,7 +9,8 @@ import {
 } from 'lucide-react';
 import { memo, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, ApiError } from '../api.ts';
-import { clock } from '../labels.ts';
+import { clock, stamp } from '../labels.ts';
+import { formatBridgeQty } from '../../../src/service/analytics/external-arb/types.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import {
@@ -62,6 +63,23 @@ export interface ExternalArbPanelProps {
 }
 
 const SYNC_POLL_MS = 2_000;
+
+type Stream = ExternalArbReport['syncState']['streams'][number];
+
+function streamCoverage(s: Stream): string {
+  if (s.rhBackfillFrontierMs) return `倒序回补至 ${stamp(s.rhBackfillFrontierMs)}，尚未读完`;
+  if (!s.lastSuccessAt || !s.cursorMs || s.status === 'idle') return '—';
+  if (s.coveredFromMs) return `${stamp(s.coveredFromMs)} 至 ${stamp(s.cursorMs)}`;
+  if (s.venue === 'rh-lighter' && s.strategy === 'ant-arb') return `历史起点至 ${stamp(s.cursorMs)}`;
+  return `截至 ${stamp(s.cursorMs)}`;
+}
+
+function streamLabel(s: Stream): string {
+  if (s.venue !== 'rh-lighter' || s.strategy !== 'ant-arb') return s.streamKey;
+  const [, kind, ...parts] = s.streamKey.split(':');
+  const ref = parts.pop()?.slice(-6);
+  return `Lighter RH · ${parts.join(':')} ${kind === 'trades' ? '成交' : '资金费'} · ${s.accountRef} · ${ref}`;
+}
 
 function VenueTable({
   rows,
@@ -195,13 +213,13 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
   const [labelInput, setLabelInput] = useState('');
   const [scopeInput, setScopeInput] = useState<ExternalArbScope[]>([...DEFAULT_WATCH_WALLET_SCOPES]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err' | 'sync'; text: string } | null>(null);
 
   const actionLockRef = useRef(false);
   const prevInProgressRef = useRef(false);
   const lastSuccessAtRef = useRef<number | null>(null);
   const seenInitialSyncRef = useRef(false);
-  const pendingSyncRefreshRef = useRef(false);
+  const pendingSyncRefreshRef = useRef<number | null>(null);
   const overviewRefreshRef = useRef(onOverviewRefresh);
   overviewRefreshRef.current = onOverviewRefresh;
 
@@ -229,10 +247,16 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
     }
 
     const finishedProgress = prevInProgress && !inProgress;
-    const fastSyncDone = pendingSyncRefreshRef.current && !inProgress;
+    const pending = pendingSyncRefreshRef.current;
+    const manualDone = pending !== null && !inProgress && (data.syncState.lastRunAt ?? 0) >= pending;
+    if (manualDone) {
+      pendingSyncRefreshRef.current = null;
+      setFeedback(prev => prev?.kind === 'sync'
+        ? { kind: 'sync', text: '本轮同步已结束。各来源的覆盖范围见「观察地址与同步」。' }
+        : prev);
+    }
     const advancedSuccess = lastSuccessAt !== null && lastSuccessAt !== prevSuccessAt;
-    if (finishedProgress || fastSyncDone || advancedSuccess) {
-      pendingSyncRefreshRef.current = false;
+    if (finishedProgress || manualDone || advancedSuccess) {
       overviewRefreshRef.current();
     }
   }, [data, inProgress, lastSuccessAt]);
@@ -263,12 +287,12 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
     setFeedback(null);
     try {
       const payload = buildTriggerSyncPayload(lookbackDays, 'all');
-      await api('/api/analytics/external-arb/sync', { body: payload });
-      pendingSyncRefreshRef.current = true;
-      setFeedback({ kind: 'ok', text: `已触发外部套利后台同步（回看 ${LOOKBACK_LABELS[lookbackDays]}），完成后将自动刷新汇总。` });
+      const reply = await api<{ startedAt: number }>('/api/analytics/external-arb/sync', { body: payload });
+      pendingSyncRefreshRef.current = reply.startedAt;
+      setFeedback({ kind: 'sync', text: `已触发外部套利后台同步（回看 ${LOOKBACK_LABELS[lookbackDays]}），完成后将自动刷新汇总。` });
       await refresh();
     } catch (err) {
-      pendingSyncRefreshRef.current = false;
+      pendingSyncRefreshRef.current = null;
       const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : '触发同步失败');
       setFeedback({ kind: 'err', text: msg });
     } finally {
@@ -352,14 +376,15 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
 
   const syncState = data?.syncState;
   const auto = syncState?.auto;
+  const warnings = (activeTab === 'wallets' ? data?.warnings : data?.warningsByStrategy?.[activeTab] ?? data?.warnings) ?? [];
   const statusPill = !data
     ? { cls: 'unavailable', text: '加载中' }
     : !syncState?.available
       ? { cls: 'danger', text: '隔离库降级' }
       : syncState.inProgress
         ? { cls: 'paper', text: '同步中…' }
-        : data.warnings.length > 0
-          ? { cls: 'partial', text: `有 ${data.warnings.length} 项口径提示` }
+        : warnings.length > 0
+          ? { cls: 'partial', text: `有 ${warnings.length} 项口径提示` }
           : syncState.lastSuccessAt
             ? { cls: 'complete', text: `上次同步 ${clock(syncState.lastSuccessAt)}` }
             : { cls: 'unavailable', text: '尚未同步' };
@@ -472,12 +497,12 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
               </div>
             ) : null}
 
-            {data.warnings.length > 0 ? (
+            {warnings.length > 0 ? (
               <Callout tone="warning">
                 <div className="an-ext-warnings" data-ext-warnings="">
                   <strong><ShieldAlert size={13} aria-hidden="true" /> 口径与完整性边界提示</strong>
                   <ul>
-                    {data.warnings.map((w, idx) => <li key={idx}>{w}</li>)}
+                    {warnings.map(w => <li key={w}>{w}</li>)}
                   </ul>
                 </div>
               </Callout>
@@ -558,14 +583,13 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                     </span>
                   </article>
                   <article className="an-ext-stat">
-                    <span className="an-ext-stat-label">Morpho 借贷利息</span>
+                    <span className="an-ext-stat-label">Morpho 估算利息</span>
                     <span className="an-ext-stat-val">
                       {formatUsd(data.apyxOnchainArb.morphoStatus.closedInterestCostUsd)}
                     </span>
                     <span className="an-ext-stat-sub">
-                      {data.apyxOnchainArb.morphoStatus.openDebtUsdc > 1
-                        ? `尚有在途借款 ${formatUsd(data.apyxOnchainArb.morphoStatus.openDebtUsdc)}`
-                        : `累计借/还 ${formatUsd(data.apyxOnchainArb.morphoStatus.borrowedUsdc)}`}
+                      期内借入 {formatUsd(data.apyxOnchainArb.morphoStatus.borrowedUsdc)}
+                      {' · '}归还 {formatUsd(data.apyxOnchainArb.morphoStatus.repaidUsdc)}
                     </span>
                   </article>
                 </div>
@@ -584,7 +608,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                       <tr>
                         <th>协议分类</th>
                         <th className="num">交易数</th>
-                        <th className="num">USDC 净流</th>
+                        <th className="num">USDC/USDT 净流</th>
                         <th className="num">apxUSD 净流</th>
                         <th className="num">apyUSD 净流</th>
                         <th className="num">sUSDat 净流</th>
@@ -599,6 +623,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                       ) : (
                         data.apyxOnchainArb.onchainProtocols.map(row => {
                           const pnlTone = valueTone(row.matchedRealizedUsd);
+                          const flow = row.isolated ? formatBridgeQty : formatSignedQty;
                           return (
                             <tr
                               key={row.protocol}
@@ -612,10 +637,10 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                                 </div>
                               </td>
                               <td className="num an-mono">{formatInt(row.txCount)}</td>
-                              <td className="num an-mono">{formatSignedQty(row.usdcNet)}</td>
-                              <td className="num an-mono">{formatSignedQty(row.apxNet)}</td>
-                              <td className="num an-mono">{formatSignedQty(row.apyNet)}</td>
-                              <td className="num an-mono">{formatSignedQty(row.susdatNet)}</td>
+                              <td className="num an-mono">{flow(row.usdcNet)}</td>
+                              <td className="num an-mono">{flow(row.apxNet)}</td>
+                              <td className="num an-mono">{flow(row.apyNet)}</td>
+                              <td className="num an-mono">{flow(row.susdatNet)}</td>
                               <td className={`num an-mono ${pnlTone === 'up' ? 'an-up' : pnlTone === 'down' ? 'an-down' : ''}`}>
                                 {formatSignedUsd(row.matchedRealizedUsd)}
                               </td>
@@ -796,28 +821,29 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                       <tr>
                         <th>同步流</th>
                         <th>状态</th>
-                        <th className="num">累计记录</th>
+                        <th className="num">记录数</th>
                         <th>最近成功</th>
-                        <th>说明 / 截断提示</th>
+                        <th>覆盖范围 / 进度（本地时间）</th>
+                        <th>说明</th>
                       </tr>
                     </thead>
                     <tbody>
                       {data.syncState.streams.length === 0 ? (
-                        <tr><td colSpan={5}><TableEmpty>暂无同步记录。启用数据源后，可等待后台同步或点击「立即同步」。</TableEmpty></td></tr>
+                        <tr><td colSpan={6}><TableEmpty>暂无同步记录。启用数据源后，可等待后台同步或点击「立即同步」。</TableEmpty></td></tr>
                       ) : (
                         data.syncState.streams.map(s => (
                           <tr key={s.streamKey} data-ext-stream-row={s.streamKey}>
-                            <td className="an-mono">{s.streamKey}</td>
+                            <td className="an-mono">{streamLabel(s)}</td>
                             <td>
                               <span className={`an-pill ${streamStatusTone(s.status)}`}>
                                 {STREAM_STATUS_LABELS[s.status]}
                               </span>
                             </td>
                             <td className="num an-mono">{formatInt(s.recordCount)}</td>
-                            <td className="an-mono">{s.lastSuccessAt ? clock(s.lastSuccessAt) : '—'}</td>
+                            <td className="an-mono">{stamp(s.lastSuccessAt)}</td>
+                            <td className="an-mono">{streamCoverage(s)}</td>
                             <td className="an-note-cell">
-                              {s.truncated ? '【已达分页上限，可能截断】' : ''}
-                              {s.errorSummary ?? (s.status === 'ok' ? '正常' : '—')}
+                              {s.errorSummary ?? (s.truncated ? '历史未读完' : s.status === 'ok' ? '正常' : '—')}
                             </td>
                           </tr>
                         ))

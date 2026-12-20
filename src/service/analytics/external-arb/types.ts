@@ -15,6 +15,16 @@ export type ExternalArbScope = (typeof EXTERNAL_ARB_SCOPES)[number];
 export const EXTERNAL_ARB_STRATEGIES = ['ant-arb', 'apyx-onchain-arb'] as const;
 export type ExternalArbStrategy = (typeof EXTERNAL_ARB_STRATEGIES)[number];
 
+// 跨链列是代币数量。小额保留有效位，不能套用美元金额的分位舍入。
+export function formatBridgeQty(value: number): string {
+  if (!value) return '0.00';
+  const amount = Math.abs(value);
+  const digits = amount < 0.01
+    ? amount.toLocaleString('en-US', { maximumSignificantDigits: 6, useGrouping: false })
+    : amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+  return (value > 0 ? '+' : '-') + digits;
+}
+
 export const ONCHAIN_PROTOCOLS = [
   'uniswap_v4',
   'uniswap_v3',
@@ -259,7 +269,7 @@ export interface ExternalArbSyncState {
   hasTruncatedStreams: boolean;
   hasPermissionDenied: boolean;
   hasRateLimited: boolean;
-  streams: SyncCursorRecord[];
+  streams: Array<SyncCursorRecord & { rhBackfillFrontierMs?: number }>;
 }
 
 export interface ExternalArbStrategySummary {
@@ -283,6 +293,7 @@ export interface ExternalArbReport {
   discoveredSources: DiscoveredSourceView[];
   excludedAutomatedWalletCount: number;
   warnings: string[];
+  warningsByStrategy: Record<ExternalArbStrategy, string[]>;
   antArb: {
     summary: ExternalArbStrategySummary;
     venues: ExternalArbVenueBreakdown[];
@@ -295,6 +306,7 @@ export interface ExternalArbReport {
     snapshots: ExternalArbSnapshotNote[];
     ccipIsolation: {
       txCount: number;
+      netStable: number;
       netApxUsd: number;
       netApyUsd: number;
       netSusdat: number;

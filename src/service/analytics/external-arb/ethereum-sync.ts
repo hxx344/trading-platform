@@ -89,6 +89,19 @@ const MORPHO_CONTRACTS = new Set<string>([
   ETH_ARB_CONTRACTS.morphoBundlerAlt,
 ]);
 
+// IMorpho 的直接调用可以区分同方向的存取款和借还。旧缓存也保留了 toAddress 与 methodId。
+// https://github.com/morpho-org/morpho-blue/blob/main/src/interfaces/IMorpho.sol
+const MORPHO_NON_DEBT_METHODS = new Set([
+  '0xa99aad89', '0x5c2bea49', // supply / withdraw
+  '0x238d6579', '0x8720316d', // supplyCollateral / withdrawCollateral
+  '0xd8eabcb8', // liquidate
+]);
+
+export function isMorphoNonDebtCall(to: string | null, methodId: string | null): boolean {
+  return to?.toLowerCase() === ETH_ARB_CONTRACTS.morphoBlue
+    && MORPHO_NON_DEBT_METHODS.has(methodId?.toLowerCase() ?? '');
+}
+
 const AGGREGATOR_CONTRACTS = new Set<string>([
   ETH_ARB_CONTRACTS.cowSettlement,
   ETH_ARB_CONTRACTS.kyberRouter,
@@ -550,7 +563,7 @@ export function classifyAndBuildOnchainTxs(input: {
         otherFlows.sUSDat = (otherFlows.sUSDat ?? 0) + signedVal;
       } else {
         const sym = ev.tokenSymbol || ev.contractAddress.slice(0, 10);
-        otherFlows[sym] = (otherFlows[sym] ?? 0) + signedVal;
+        if (sym !== 'sUSDat') otherFlows[sym] = (otherFlows[sym] ?? 0) + signedVal;
       }
     }
 
@@ -574,7 +587,9 @@ export function classifyAndBuildOnchainTxs(input: {
     if (isCcipRouter || isCcipPool || isSingleSidedBridgeOut) {
       protocol = 'ccip_bridge';
       ccipFlagged = true;
-      action = (apxDelta + apyDelta + susdatDelta) >= 0 ? 'bridge_in' : 'bridge_out';
+      const deltas = [apxDelta, apyDelta, susdatDelta, usdcDelta];
+      const incoming = deltas.some(v => v > 0), outgoing = deltas.some(v => v < 0);
+      action = incoming === outgoing ? 'bridge_call' : incoming ? 'bridge_in' : 'bridge_out';
     } else if (
       to === ETH_ARB_CONTRACTS.uniV4PosManager
       || to === ETH_ARB_CONTRACTS.uniV4PoolManager
@@ -636,7 +651,10 @@ export function classifyAndBuildOnchainTxs(input: {
       action = fn.includes('redeem') ? 'redeem_pt_yt' : fn.includes('mint') ? 'mint_pt_yt' : fn.includes('claim') ? 'claim_yield' : 'swap';
     } else if (MORPHO_CONTRACTS.has(to) || list.some(e => MORPHO_CONTRACTS.has(e.from) || MORPHO_CONTRACTS.has(e.to))) {
       protocol = 'morpho_blue';
-      action = usdcDelta > 0 ? 'borrow' : usdcDelta < 0 ? 'repay' : 'collateral';
+      const nonDebt = isMorphoNonDebtCall(to, tx?.methodId ?? null)
+        || (to === ETH_ARB_CONTRACTS.morphoBlue && !tx?.methodId
+          && /^(supply|withdraw|supplyCollateral|withdrawCollateral|liquidate)\s*\(/.test(tx?.functionName ?? ''));
+      action = nonDebt ? 'non_debt' : usdcDelta > 0 ? 'borrow' : usdcDelta < 0 ? 'repay' : 'collateral';
     } else if (
       to === ETH_ARB_CONTRACTS.unlockReceipt
       || list.some(e => e.from === ETH_ARB_CONTRACTS.unlockReceipt || e.to === ETH_ARB_CONTRACTS.unlockReceipt)
@@ -681,7 +699,8 @@ export function classifyAndBuildOnchainTxs(input: {
         : null;
     const cleanOtherFlows: Record<string, number> = {};
     for (const [k, v] of Object.entries(otherFlows)) {
-      if (Math.abs(v) > 1e-8) cleanOtherFlows[k] = Number(v.toFixed(6));
+      if (k === 'sUSDat' && ccipFlagged) cleanOtherFlows[k] = v;
+      else if (Math.abs(v) > 1e-8) cleanOtherFlows[k] = Number(v.toFixed(6));
     }
 
     results.push({
@@ -810,7 +829,8 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
         timeStamp: Number.isFinite(timeStamp) ? timeStamp : 0,
         from: (strOrNull(r.from) ?? '').toLowerCase(),
         to: (strOrNull(r.to) ?? '').toLowerCase(),
-        methodId: strOrNull(r.methodId),
+        methodId: (strOrNull(r.methodId)?.match(/^0x[\da-f]{8}$/i)
+          ?? strOrNull(r.input)?.match(/^0x[\da-f]{8}/i))?.[0] ?? null,
         functionName: strOrNull(r.functionName) ?? '',
         gasUsed: Number.isFinite(gasUsed) && gasUsed >= 0 ? gasUsed : 0,
         gasPrice: Number.isFinite(gasPrice) && gasPrice >= 0 ? gasPrice : 0,

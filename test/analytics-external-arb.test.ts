@@ -21,7 +21,7 @@ import { syncHyperliquidAddress } from '../src/service/analytics/external-arb/hy
 import { syncLighterAddress } from '../src/service/analytics/external-arb/lighter-sync.ts';
 import { ExternalArbStore, addressHash } from '../src/service/analytics/external-arb/store.ts';
 import { createExternalArbCoordinator } from '../src/service/analytics/external-arb/sync.ts';
-import { EXTERNAL_ARB_DB_FILE, type ExternalArbDedupKeys } from '../src/service/analytics/external-arb/types.ts';
+import { EXTERNAL_ARB_DB_FILE, type ExternalArbDedupKeys, type OnchainTxRow } from '../src/service/analytics/external-arb/types.ts';
 import { openAnalytics } from '../src/service/analytics/wiring.ts';
 
 const DAY_MS = 86_400_000;
@@ -425,7 +425,8 @@ test('以太坊主网同步与归因：单边 USDC UniV4 LP NFT 串联、加权�
   });
   assert.equal(openDebtReport.report.apyxOnchainArb.morphoStatus.closedInterestCostUsd, 45);
   assert.equal(openDebtReport.report.apyxOnchainArb.morphoStatus.openDebtUsdc, 5000);
-  assert.ok(openDebtReport.report.warnings.some(w => w.includes('未闭合借贷负债')));
+  assert.match(openDebtReport.report.warnings.join(''), /估算.*\$5000\.00 本金未匹配还款.*未核验实时负债/);
+  assert.deepEqual(openDebtReport.report.warningsByStrategy['ant-arb'], []);
 
   // 仅有未结清借款周期（无任何已平清轮次）时：closedInterestCostUsd 必须严格为 null
   const openOnlyDir = makeTmpDir('tp-ext-morpho-open-');
@@ -1072,6 +1073,89 @@ test('R3 回归：Hyperliquid 同毫秒满页防丢单与截断、增量推进�
     dedupKeys: EMPTY_DEDUP,
   });
   assert.equal(isoRep.report.antArb.summary.dataQuality, 'complete', 'Ethereum 截断不得降级 ant-arb');
+  assert.deepEqual(isoRep.report.warningsByStrategy['ant-arb'], []);
+  assert.match(isoRep.report.warningsByStrategy['apyx-onchain-arb'].join(''), /以太坊主网.*未读完/);
+});
+
+test('存量 CCIP 按成功代币流动计数，保留小额与稳定币，区分净抵消、路由调用和失败 Gas', t => {
+  const dir = makeTmpDir();
+  const store = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const row: OnchainTxRow = {
+    walletHash: addressHash(SYNTH_WALLET_A), walletRef: '0x1111…1111', txHash: '0xcall', blockNumber: 1,
+    tsMs: NOW_MS - DAY_MS, protocol: 'ccip_bridge', action: 'bridge_in', methodId: null,
+    toAddress: ETH_ARB_CONTRACTS.ccipRouter, usdcDelta: 0, apxDelta: 0, apyDelta: 0,
+    otherTokenFlowsJson: '{}', ethGasEth: 0.001, ethPriceUsd: 3000, gasUsd: 3,
+    ccipFlagged: true, automatedSource: null, txStatus: 1,
+  };
+  const read = () => buildExternalArbReport({
+    store, storeError: null, range: '30d', nowMs: NOW_MS, inProgress: false, lastRunAt: NOW_MS,
+    globalCooldownUntil: 0, discoveredSources: [], dedupKeys: EMPTY_DEDUP,
+  }).report;
+  store.upsertOnchainTxs([row, { ...row, txHash: '0xfailed', txStatus: 0, apxDelta: 10 }]);
+  const calls = read();
+  assert.equal(calls.apyxOnchainArb.ccipIsolation.txCount, 0);
+  assert.equal(calls.apyxOnchainArb.summary.netPnlUsd, -6);
+  assert.match(calls.apyxOnchainArb.onchainProtocols[0]!.note!, /2 笔调用未见跟踪币种/);
+  assert.deepEqual(calls.warnings, []);
+  store.upsertOnchainTxs([{ ...row, txHash: '0xtiny', apxDelta: -0.000000123, otherTokenFlowsJson: '{"sUSDat":0.00002}' }]);
+  const tiny = read();
+  assert.match(tiny.warnings.join(''), /apxUSD -0\.000000123，sUSDat \+0\.00002/);
+  assert.equal(tiny.apyxOnchainArb.onchainProtocols[0]!.apxNet, -0.000000123);
+  assert.equal(tiny.apyxOnchainArb.ccipIsolation.netSusdat, 0.00002);
+  store.upsertOnchainTxs([{ ...row, txHash: '0xback', apxDelta: 0.000000123, otherTokenFlowsJson: '{"sUSDat":-0.00002}' }]);
+  assert.match(read().warnings.join(''), /2 笔.*流入与流出相抵/);
+  store.upsertOnchainTxs([{ ...row, txHash: '0xstable', usdcDelta: -123 }]);
+  const stable = read();
+  assert.match(stable.warnings.join(''), /USDC\/USDT -123\.00/);
+  assert.doesNotMatch(stable.warnings.join(''), /apxUSD 0/);
+  assert.equal(stable.apyxOnchainArb.ccipIsolation.netStable, -123);
+  assert.equal(stable.apyxOnchainArb.summary.netPnlUsd, -15);
+  assert.deepEqual(stable.warningsByStrategy['ant-arb'], []);
+  assert.deepEqual(stable.warningsByStrategy['apyx-onchain-arb'], stable.warnings);
+});
+
+test('Morpho 直接提取 8 万存款和存入稳定币均不进借还周期，旧缓存与新增调用口径一致', async t => {
+  const dir = makeTmpDir();
+  const store = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const morpho = ETH_ARB_CONTRACTS.morphoBlue;
+  const old: OnchainTxRow = {
+    walletHash: addressHash(SYNTH_WALLET_A), walletRef: '0x1111…1111', txHash: '0xold', blockNumber: 1,
+    tsMs: NOW_MS - 5 * DAY_MS, protocol: 'morpho_blue', action: 'borrow', methodId: '0x5C2BEA49',
+    toAddress: morpho, usdcDelta: 80000, apxDelta: 0, apyDelta: 0, otherTokenFlowsJson: '{}',
+    ethGasEth: 0, ethPriceUsd: 3000, gasUsd: 0, ccipFlagged: false, automatedSource: null, txStatus: 1,
+  };
+  store.upsertOnchainTxs([old]);
+  const read = () => buildExternalArbReport({
+    store, storeError: null, range: '30d', nowMs: NOW_MS, inProgress: false, lastRunAt: NOW_MS,
+    globalCooldownUntil: 0, discoveredSources: [], dedupKeys: EMPTY_DEDUP,
+  }).report;
+  assert.deepEqual(read().warnings, []);
+  const data = [
+    { input: '0x50d8cd4b00', delta: 5000 }, { input: '0xa99aad8900', delta: -80000 },
+    { input: '0x5c2bea4900', delta: 80000 }, { input: '0x20b76e8100', delta: -5015 },
+  ];
+  await syncEthereumAddress({
+    store, address: SYNTH_WALLET_A, dedupKeys: EMPTY_DEDUP, now: () => NOW_MS, spacingMs: 0,
+    fetcher: async url => {
+      const action = new URL(String(url)).searchParams.get('action');
+      const result = action === 'tokennfttx' ? [] : data.map(({ input, delta }, i) => ({
+        hash: '0xnew' + i, blockNumber: String(i + 2), timeStamp: String((NOW_MS - (4 - i) * DAY_MS) / 1000),
+        input, from: SYNTH_WALLET_A, to: morpho, ...(action === 'tokentx' ? {
+          from: delta > 0 ? morpho : SYNTH_WALLET_A, to: delta > 0 ? SYNTH_WALLET_A : morpho,
+          contractAddress: ETH_ARB_CONTRACTS.usdc, tokenDecimal: '6', value: wei(Math.abs(delta), 6),
+        } : {}),
+      }));
+      return jsonResp({ status: '1', result });
+    },
+  });
+  const report = read();
+  assert.deepEqual(report.apyxOnchainArb.morphoStatus,
+    { borrowedUsdc: 5000, repaidUsdc: 5015, openDebtUsdc: 0, closedInterestCostUsd: 15 });
+  assert.equal(report.apyxOnchainArb.summary.netPnlUsd, -15);
+  assert.match(report.apyxOnchainArb.onchainProtocols[0]!.note!, /3 笔非借还操作/);
+  assert.deepEqual(report.warnings, []);
 });
 
 test('R3 回归：以太坊增量纯 USDC 交易保留、自转账净 0、tokennfttx 失败不标 ok 与 429 跨节点故障切换', async t => {

@@ -158,7 +158,7 @@ function seedExternalArbDb(dir) {
       methodId: null,
       toAddress: null,
       usdcDelta: 0,
-      apxDelta: -500,
+      apxDelta: -0.000123,
       apyDelta: 0,
       otherTokenFlowsJson: '{}',
       ethGasEth: 0.002,
@@ -167,6 +167,12 @@ function seedExternalArbDb(dir) {
       ccipFlagged: true,
       automatedSource: null,
       txStatus: 1,
+    },
+    {
+      walletHash: wHash, txHash: '0xweb_morpho', walletRef: '0x1111…1111', blockNumber: 1004,
+      tsMs: NOW_MS - DAY_MS, protocol: 'morpho_blue', action: 'borrow', methodId: null, toAddress: null,
+      usdcDelta: 80000, apxDelta: 0, apyDelta: 0, otherTokenFlowsJson: '{}', ethGasEth: 0,
+      ethPriceUsd: 3000, gasUsd: 0, ccipFlagged: false, automatedSource: null, txStatus: 1,
     },
   ]);
   ext.upsertCursor({
@@ -379,6 +385,12 @@ async function buildAnalyticsFixture() {
     pause: (_ms, signal) => new Promise(resolve => signal.addEventListener('abort', resolve, { once: true })),
   });
   await analytics.externalArb.waitForIdle();
+  const pending = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  try {
+    const funding = pending.listCursors().find(s => s.streamKey.startsWith('rh-lighter:positionFunding:'));
+    assert.ok(funding);
+    pending.upsertCursor({ ...funding, status: 'partial', truncated: true, errorSummary: '本轮页数已用完，下轮继续回补' });
+  } finally { pending.close(); }
   return {
     analytics,
     async close() {
@@ -412,12 +424,20 @@ async function openAnalyticsSite(t, size) {
 
 async function captureRhPanel(page, name) {
   if (!process.env.TP_RH_SHOT_DIR) return;
-  await page.locator('[data-ext-tab="ant-arb"]').click();
   await page.locator('[data-external-arb-panel]').evaluate(node => {
     node.scrollIntoView({ block: 'start' });
     window.scrollBy(0, -60);
   });
-  await page.screenshot({ path: join(process.env.TP_RH_SHOT_DIR, name) });
+  // 保留光标，避免 Playwright 截图时给表单控件注入 caret-color 并留下空 style 属性。
+  await page.screenshot({ path: join(process.env.TP_RH_SHOT_DIR, name), caret: 'initial' });
+}
+
+async function checkWarnings(page, includes, excludes) {
+  const messages = page.locator('[data-ext-warnings] li');
+  const body = (await messages.allInnerTexts()).join(' ');
+  assert.match(body, includes);
+  assert.doesNotMatch(body, excludes);
+  assert.equal(await page.locator('[data-ext-sync-pill]').innerText(), `有 ${await messages.count()} 项口径提示`);
 }
 
 describe('analytics page', { concurrency: 2 }, () => {
@@ -441,11 +461,16 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.match(await page.locator('[data-ext-auto-sync]').innerText(), /后台每 10 分钟自动同步 · 下次/);
     await page.locator('[data-ext-proto-row="ccip_bridge"]').waitFor();
     assert.equal(await page.locator('[data-ext-ccip-badge]').count(), 1);
+    assert.match(await page.locator('[data-ext-proto-row="ccip_bridge"]').innerText(), /-0\.000123/);
+    await checkWarnings(page, /CCIP.*-0\.000123.*Morpho.*未核验实时负债/, /Lighter RH/);
+    await captureRhPanel(page, 'apyx-desktop.png');
     assert.equal(await page.locator('[data-ext-venue-row="hyperliquid:xyz:STRC"]').count(), 1);
 
     // 点击策略归因表中 ANT 行聚焦按钮切到 ANT 跨场所页签
     await page.locator('[data-attr-focus="ant-arb"]').click();
     await page.locator('[data-ext-panel="ant-arb"]').waitFor();
+    await checkWarnings(page, /Lighter RH ANT 资金费.*下轮继续回补/, /CCIP|Morpho|L093/);
+    await captureRhPanel(page, 'desktop.png');
     assert.equal(await page.locator('[data-ext-venue-row="hyperliquid:io:ANTH"]').count(), 1);
     assert.equal(await page.locator('[data-ext-venue-row="binance:ANTUSDT"]').count(), 1);
     const rh = page.locator('[data-ext-venue-row="rh-lighter:ANT"]');
@@ -457,6 +482,8 @@ describe('analytics page', { concurrency: 2 }, () => {
     // 切到观察地址与同步页签：新增合成观察地址并删除
     await page.locator('[data-ext-tab="wallets"]').click();
     await page.locator('[data-ext-wallet-form]').waitFor();
+    await checkWarnings(page, /Lighter RH.*CCIP.*Morpho/, /L093/);
+    assert.match(await page.locator('[data-ext-stream-table]').innerText(), /覆盖范围.*[\s\S]*Lighter RH · ANT 资金费/);
     await page.locator('[data-ext-addr-input]').fill(SYNTH_WATCH_B);
     await page.locator('[data-ext-label-input]').fill('浏览器新增观察地址');
     const addDone = page.waitForResponse(r => r.url().includes('/api/analytics/external-arb/wallets') && r.request().method() === 'POST' && r.status() === 201);
@@ -475,11 +502,14 @@ describe('analytics page', { concurrency: 2 }, () => {
     await page.locator('[data-ext-tab="apyx-onchain-arb"]').click();
     await page.locator('[data-ext-panel="apyx-onchain-arb"]').waitFor();
 
+    await page.locator('[data-ext-lookback]').selectOption('365');
     const syncResp = page.waitForResponse(r => r.url().includes('/api/analytics/external-arb/sync') && r.request().method() === 'POST');
     await page.locator('[data-ext-sync-btn]').click();
     assert.equal((await syncResp).status(), 202);
-    await page.locator('[data-ext-feedback]').waitFor();
-    assert.match(await page.locator('[data-ext-feedback]').innerText(), /已触发外部套利后台同步/);
+    assert.equal((await syncResp).request().postDataJSON().lookbackDays, 365);
+    await page.locator('[data-ext-feedback]').filter({ hasText: '本轮同步已结束' }).waitFor();
+    await page.locator('[data-ext-tab="ant-arb"]').click();
+    assert.doesNotMatch((await page.locator('[data-ext-warnings]').allInnerTexts()).join(''), /下轮继续回补|CCIP|Morpho/);
 
     // 紧接着再次点击触发 15s 冷却（429），验证错误反馈横幅正常呈现
     const cooldownResp = page.waitForResponse(r => r.url().includes('/api/analytics/external-arb/sync') && r.request().method() === 'POST');
@@ -551,13 +581,14 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.ok(extCsvBody.includes('ant-arb') || extCsvBody.includes('apyx-onchain-arb'));
     assert.ok(extCsvBody.includes('rh-lighter,Lighter RH ANT'));
     assert.ok(!extCsvBody.includes(SYNTH_WATCH_A), '外部套利导出不得包含完整 EVM 地址');
-    await captureRhPanel(page, 'desktop.png');
   });
 
   test('移动端 390×844：零横向溢出、宽表容器内滚动且零内联 style', async t => {
     const { page, cspViolations } = await openAnalyticsSite(t, mobile);
     await page.locator('[data-external-arb-panel]').waitFor();
     await page.locator('[data-ext-auto-sync]').filter({ hasText: '后台每 10 分钟自动同步' }).waitFor();
+    await checkWarnings(page, /CCIP.*Morpho/, /Lighter RH/);
+    await captureRhPanel(page, 'apyx-mobile.png');
     const mobileCheck = await page.evaluate(() => ({
       overflowX: document.documentElement.scrollWidth - window.innerWidth,
       inlineStyles: document.querySelectorAll('[style]').length,
@@ -570,11 +601,14 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.equal(mobileCheck.extProtoWrapScrollable, true, '外部套利宽表应在独立 .table-wrap 容器内横向滚动');
     await page.locator('[data-ext-tab="ant-arb"]').click();
     await page.locator('[data-ext-venue-row="rh-lighter:ANT"]').waitFor();
+    await checkWarnings(page, /Lighter RH ANT 资金费/, /CCIP|Morpho/);
+    await captureRhPanel(page, 'mobile.png');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), 0);
 
     // 切到「观察地址与同步」页签，验证 390px 视口表单与流表同样 0 横向溢出、0 内联 style
     await page.locator('[data-ext-tab="wallets"]').click();
     await page.locator('[data-ext-wallet-form]').waitFor();
+    await checkWarnings(page, /Lighter RH.*CCIP.*Morpho/, /L093/);
     const mobileWalletsCheck = await page.evaluate(() => ({
       overflowX: document.documentElement.scrollWidth - window.innerWidth,
       inlineStyles: document.querySelectorAll('[style]').length,
@@ -582,6 +616,5 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.equal(mobileWalletsCheck.overflowX, 0, '390 视口下观察地址与同步页签不应横向溢出');
     assert.equal(mobileWalletsCheck.inlineStyles, 0, '390 视口下观察地址与同步页签不应存在内联 style=');
     assert.deepEqual(cspViolations, []);
-    await captureRhPanel(page, 'mobile.png');
   });
 });

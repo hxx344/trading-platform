@@ -54,7 +54,7 @@ function fixture(t: TestContext, reply: (path: string, params: URLSearchParams) 
   });
   t.after(async () => { await runtime.drainClose(); rmSync(dir, { recursive: true, force: true }); });
   const coord = runtime.externalArb!;
-  const sync = async (days: 30 | 365 = 30, scope: 'ant-arb' | 'apyx-onchain-arb' = 'ant-arb') => {
+  const sync = async (days: 30 | 180 | 365 = 30, scope: 'ant-arb' | 'apyx-onchain-arb' = 'ant-arb') => {
     await coord.triggerSync({ lookbackDays: days, scope });
     await coord.waitForIdle!();
     now += 16_000;
@@ -151,7 +151,10 @@ test('RH 缺历史、拒读、后页停滞、扩大窗口、归属错配与撤�
   assert.equal(snapshotOnly.summary.netPnlUsd, null);
   assert.equal(snapshotOnly.summary.enabled, false);
   await sync();
-  assert.equal((await coord.readReport('30d')).report.antArb.venues[0]?.grossPnlUsd, null);
+  const denied = (await coord.readReport('30d')).report;
+  assert.equal(denied.antArb.venues[0]?.grossPnlUsd, null);
+  assert.equal(denied.syncState.hasTruncatedStreams, false, '读取失败不能误报页数上限');
+  assert.match(denied.warnings.join(''), /读取失败/);
   phase = 'wrongSide';
   await sync();
   const missingTrades = (await coord.readReport('30d')).antRow;
@@ -167,10 +170,13 @@ test('RH 缺历史、拒读、后页停滞、扩大窗口、归属错配与撤�
   assert.equal(cut.antArb.venues[0]?.dataQuality, 'partial');
   assert.equal(cut.antArb.summary.fundingUsd, -1.25);
   assert.ok(cut.warnings.some(w => w.includes('Lighter RH')));
+  assert.match(cut.warningsByStrategy['ant-arb'].join(''), /ANT 成交.*分页未前进/);
+  assert.deepEqual(cut.warningsByStrategy['apyx-onchain-arb'], []);
   phase = 'good';
   await sync();
   assert.equal((await coord.readReport('30d')).antRow.dataQuality, 'complete');
   assert.equal((await coord.readReport('90d')).antRow.dataQuality, 'partial');
+  assert.match((await coord.readReport('all')).report.warnings.join(''), /未覆盖「全部」历史/);
   await sync(365);
   assert.equal((await coord.readReport('90d')).antRow.tradeCount, 2);
   assert.equal((await coord.readReport('90d')).antRow.dataQuality, 'complete');
@@ -223,6 +229,10 @@ test('RH 44 页耗尽后从落盘分页令牌续读，再补同步期间的新�
   assert.equal(first.syncState.hasTruncatedStreams, true);
   assert.ok(!JSON.stringify(first).includes('page44'));
   const stream = first.syncState.streams.find(s => s.streamKey.includes(':trades:'))!;
+  assert.equal(stream.rhBackfillFrontierMs, NOW - DAY - 43_000);
+  assert.equal(first.warnings.length, 1, '分页与 RH 缺口合并提示');
+  assert.match(first.warnings[0]!, /成交.*页数已用完.*资金费.*等待回补/);
+  assert.deepEqual(first.warningsByStrategy['apyx-onchain-arb'], []);
   const db = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
   try {
     assert.equal(db.historyResume(stream.streamKey)?.page, 'page44');
@@ -234,6 +244,35 @@ test('RH 44 页耗尽后从落盘分页令牌续读，再补同步期间的新�
     assert.equal(second.syncState.hasTruncatedStreams, false);
     assert.equal(second.antArb.summary.tradeCount, 47);
   } finally { db.close(); }
+});
+
+test('RH 扩窗首个请求失败、后页失败时保留 365 天目标和已前进的页，短窗自动重试可续读', async t => {
+  let phase = 0;
+  const pages: Array<string | null> = [];
+  const { sync, coord } = fixture(t, (path, q) => {
+    if (path === 'account') return { code: 200, total: 1, accounts: [account] };
+    if (path === 'positionFunding') return { code: 200, position_fundings: [] };
+    const cursor = q.get('cursor');
+    pages.push(cursor);
+    if (phase === 1 || (phase === 2 && cursor)) return new Response('failed', { status: 503 });
+    const old = { ...closed, trade_id_str: '501', timestamp: NOW - 300 * DAY };
+    if (cursor) return { code: 200, trades: [old] };
+    return phase === 0 ? { code: 200, trades: [closed, old] }
+      : { code: 200, trades: [closed], next_cursor: 'page2' };
+  }, true);
+  await sync(30);
+  phase = 1;
+  await sync(365);
+  phase = 2;
+  await sync(180);
+  const partial = (await coord.readReport('90d')).report;
+  assert.equal(partial.antArb.summary.dataQuality, 'partial');
+  assert.equal(partial.syncState.streams.find(s => s.streamKey.includes(':trades:'))?.rhBackfillFrontierMs, NOW - DAY);
+  phase = 3;
+  await sync(180);
+  assert.deepEqual(pages, [null, null, null, 'page2', 'page2', null]);
+  assert.equal((await coord.readReport('all')).antRow.tradeCount, 2);
+  assert.equal((await coord.readReport('90d')).antRow.dataQuality, 'complete');
 });
 
 test('RH 跨轮同毫秒边界的重复末页仍为缺口，不同成交号可证明前进', async t => {
@@ -257,19 +296,35 @@ test('RH 跨轮同毫秒边界的重复末页仍为缺口，不同成交号可�
   }
 });
 
-test('RH 多个子账户共用 44 页时优先读取上轮未获预算的账户', async t => {
+test('RH 23 个子账户共用 44 页，365 天扩窗保留排队目标，轮转不改写已核实进度', async t => {
   const accounts = new Set<string>();
-  const { sync } = fixture(t, (path, q) => {
+  const { coord, sync } = fixture(t, (path, q) => {
     if (path === 'account') return {
       code: 200, total: 23, accounts: Array.from({ length: 23 }, (_, i) => ({ ...account, account_index: i + 1 })),
     };
     accounts.add(q.get('account_index')!);
-    return { code: 200, trades: [], position_fundings: [] };
+    const index = Number(q.get('account_index'));
+    return { code: 200, trades: [
+      { ...closed, bid_account_id: index, timestamp: NOW - 300 * DAY },
+      { ...closed, bid_account_id: index, trade_id_str: '1', timestamp: NOW - 400 * DAY },
+    ], position_fundings: [] };
   }, true);
-  await sync();
+  await sync(365);
   assert.equal(accounts.size, 22);
-  await sync();
+  const first = (await coord.readReport('90d')).report;
+  assert.equal(first.syncState.hasTruncatedStreams, true);
+  assert.equal(first.syncState.streams.filter(s => s.truncated).length, 2);
+  await sync(180);
   assert.equal(accounts.size, 23);
+  const second = (await coord.readReport('90d')).report;
+  assert.equal(second.syncState.hasTruncatedStreams, false);
+  const trades = second.syncState.streams.filter(s => s.streamKey.includes(':trades:'));
+  assert.equal(trades.length, 23);
+  assert.ok(trades.every(s => s.coveredFromMs === NOW - 365 * DAY && s.status === 'ok'));
+  assert.equal(trades.filter(s => s.lastAttemptAt === NOW).length, 1);
+  const all = (await coord.readReport('all')).report;
+  assert.equal(all.antArb.summary.tradeCount, 23);
+  assert.equal(all.antArb.summary.dataQuality, 'partial', '365 天仍不能代表全部');
 });
 
 test('RH 减仓缺盈亏、未知手续费与未返回资金费不能按零计入净额', async t => {

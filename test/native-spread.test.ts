@@ -1174,7 +1174,7 @@ for (const openStrategy of ['immediate', 'sustained-30s'] as const) {
     await h.ex.nativeLoop({
       stopped: () => stopped,
       async pause(ms) {
-        if (ms === 500) return portfolioWait;
+        if (ms === 500 || ms === 30_000) return portfolioWait;
         rounds.push({ wait: ms, accepted: h.ex.nativeState().jobs.length, monotonic });
         if (rounds.length === (sustained ? 8 : 1)) {
           stopped = true;
@@ -1217,6 +1217,13 @@ test('原生手动开平仓按实际币量配平，幂等确认与旧市场隔�
 test('原生首腿部分成交小于对冲步长时保留合约锁并报告基础币残差', () => fixture(async h => {
   h.bybit.instruments.get(manual.symbol)!.quantityStep = '0.01';
   const plan = await h.ex.nativePreview(manual, SESSION);
+  assert.equal(plan.legs[0]!.nativeLead?.tif, 'fok');
+  // Inject an anomalous venue fill even though the executor requested all-or-none.
+  const place = h.binance.place.bind(h.binance);
+  h.binance.place = (binding, order, opts) => {
+    assert.equal(order.timeInForce, 'fok');
+    return place(binding, { ...order, timeInForce: 'ioc' }, opts);
+  };
   h.binance.inject({ operation: 'place', mode: 'partial', filled: '0.001' });
   const job = await settle(h, h.ex.confirm(confirm(plan.id), SESSION).job.id);
   assert.equal(job.status, 'attention'); assert.equal(job.locked, true);
@@ -1306,7 +1313,7 @@ test('即时开仓要求两腿盘口新鲜、同窗且属于各自当前连接�
   assert.equal(rule!.jobId, jobs[0]!.id);
   assert.deepEqual(rule!.observation, { action: 'open', at: h.clock.now, percent: '1' });
   assert.deepEqual(jobs[0]!.legs.map(leg => [leg.venue, leg.orderSide, leg.priceBound]), [
-    ['binance', 'buy', '99000'], ['bybit', 'sell', '99990'],
+    ['binance', 'buy', '99099'], ['bybit', 'sell', '99890.01'],
   ]);
 }));
 
@@ -1450,7 +1457,7 @@ test('首腿发送前按最新盘口拒绝超预算，零成交仍等下一次�
   await settle(h, open.id); await h.ex.tickNative();
   h.bybit.setBook(manual.symbol, { bid: '99010', ask: '99012' });
   await h.ex.tickNative(); const close = h.ex.nativeState().jobs.find(job => job.action === 'close')!;
-  h.bybit.setBook(manual.symbol, { bid: '99010', ask: '99012.01' });
+  h.bybit.setBook(manual.symbol, { bid: '99010', ask: '99112' });
   assert.equal((await settle(h, close.id)).endCode, 'price_moved');
   await h.ex.tickNative(); assert.equal(h.ex.nativeState().rules[0]?.phase, 'holding');
   h.bybit.setBook(manual.symbol, { bid: '99010', ask: '99012' });

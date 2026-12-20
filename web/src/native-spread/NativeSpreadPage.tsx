@@ -65,6 +65,14 @@ function defaultFormVenues(venues: Venue[]): { longVenue: Venue; shortVenue: Ven
   return { longVenue: first, shortVenue: second };
 }
 
+function protectionText(plan: NativePreview) {
+  const fok = plan.legs[0].tif === 'fok';
+  const order = fok ? '首腿以 FOK 限价下单，不能立即全部成交就整笔取消。' : '首腿以 IOC 限价下单，未立即成交的余量取消。';
+  const pair = plan.legs.map(leg => leg.venue);
+  const depth = plan.legs[0].tif && pair.includes('binance') && pair.includes('bybit') ? '发单前按整批数量核对两所深度。' : '';
+  return order + depth + '按实际成交量市价对冲，对冲成交价可能越过预览界限。';
+}
+
 function orderText(ticket: NativeTicket) {
   const rule = ticket.automation;
   const base = baseOfSymbol(ticket.symbol);
@@ -683,7 +691,7 @@ function Ticket({
     const epoch = navigation.current;
     if (sending.current || lookup) return;
     if (pending) { setPlan(null); setLookup(pending); return; }
-    if (!await dialog.confirm((state.transport === 'live' ? '实盘账户。' : '模拟账户。') + orderText(ticket),
+    if (!await dialog.confirm((state.transport === 'live' ? '实盘账户。' : '模拟账户。') + orderText(ticket) + '\n' + protectionText(current),
     { title: ticket.automation?.timed ? `启动${timedModes[ticket.action]}` : auto ? '启动自动开平仓规则' : '确认原生双腿委托', confirmLabel: '确定发送', tone: 'danger' })) return;
     if (!here(epoch) || sending.current || planRef.current?.id !== current.id) return;
     if (current.expiresAt <= Date.now()) {
@@ -868,7 +876,7 @@ function Ticket({
       <div className="execution-review-title"><div><h3>{planName}预览</h3><p>预览有效至 {time(plan.expiresAt)} 北京时间</p></div></div>
       <p className="ns-order-text">{orderText(plan.intent.native)}</p>
       {plan.intent.native.automation?.ladder && <p>下表按首档首笔试算。实际每笔按已成交仓位、当前价差与可用额度重新计算。</p>}
-      <p>{timedPlan ? '首批预览毛价差' : '当前可成交毛价差'} <strong>{pct(spreadPercent(plan.intent.native.action, [plan.legs[0].quote, plan.legs[1].quote]))}</strong> · 每腿最大预估名义额 {plan.notional} U</p>
+      <p>{timedPlan ? '首批预览毛价差' : '盘口毛价差'} <strong>{pct(spreadPercent(plan.intent.native.action, [plan.legs[0].quote, plan.legs[1].quote]))}</strong> · 每腿最大预估名义额 {plan.notional} U</p>
       {timedPlan && <p>{meetsThreshold(plan.intent.native.action, [plan.legs[0].quote, plan.legs[1].quote], timedPlan.spreadPercent)
         ? '预览时价差达标，发单前将重新核对。' : '预览时价差未达标，启动后将等待价差达标。'}下表仅展示首批。</p>}
       <div className="execution-table-wrap"><table className="execution-progress-table"><thead><tr><th scope="col">交易腿 / 账户</th><th scope="col">合约数量</th><th scope="col">买一 / 卖一</th><th scope="col">价格界限</th></tr></thead><tbody>{plan.legs.map((leg, i) => <tr key={leg.venue}>
@@ -876,7 +884,7 @@ function Ticket({
         <td data-label="合约数量">{leg.orderSide === 'buy' ? '买' : '卖'} {leg.quantity}<small>每单位 {leg.instrument.contractSize} {planBase}{leg.reduceOnly ? ' · 只减仓' : ''}</small></td>
         <td data-label="买一 / 卖一">{leg.quote.bid} / {leg.quote.ask} {VENUE_SETTLE[leg.venue]}<small>{time(leg.quote.receivedAt)} 北京时间</small></td><td data-label="价格界限">{leg.priceBound} {VENUE_SETTLE[leg.venue]}</td>
       </tr>)}</tbody></table></div>
-      <p>首腿以保护价 IOC 下单，成交部分由另一所市价对冲。对冲成交价可能越过预览界限。</p>
+      <p>{protectionText(plan)}</p>
       <div className="execution-actions"><button type="button" className="button primary" disabled={busy || !!lookup || expired || stale || planUnavailable || typeof record === 'string'} onClick={() => void confirm(plan)}>{expired ? '预览已过期' : pending ? '按原请求编号确认' : timedPlan ? `确认启动${planName}` : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
         {!pending && <button type="button" className="button secondary" disabled={busy} onClick={() => { setPlan(null); setMessage(null); }}>返回修改</button>}</div>
     </section>}

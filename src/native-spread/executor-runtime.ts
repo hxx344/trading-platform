@@ -12,11 +12,15 @@ import type { createNativeRules as CreateNativeRules } from './rules.ts';
 import type { NativeOpenBudget } from './execution.ts';
 import { initialLadderQuantity, quantityGrid, sizeLadder } from './ladder.ts';
 import { timedQuantity } from './timed.ts';
+import { mailbox, type LoopContext } from './wakeup.ts';
+import type { NativeDepth } from './execution-depth.ts';
+import { dynamicPair, protectNativePlan, protectedExecution, triggerBands } from './execution-price.ts';
 
 type Core = ReturnType<typeof createExecutorCore>;
 const VAR_PREVIEW_TIMEOUT_MS = 55_000;
 
-export function createNativeExecution({ db, connectors, environment, executor, pairExecution, createNativeRules, checkExternalNativeConflict }: {
+export function createNativeExecution({ db, connectors, environment, executor, pairExecution, createNativeRules, nativeDepth, checkExternalNativeConflict }: {
+  nativeDepth?: NativeDepth;
   db: Store['db'];
   connectors: readonly VenueConnector[];
   environment: Environment;
@@ -29,6 +33,8 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   const { now, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks } = pairExecution;
   const nativeSpreads = !!createNativeRules;
   let nativePortfolioDirty = false;
+  const rulesWake = mailbox(), jobsWake = mailbox();
+  let listening = false;
 
   let nativeRules: ReturnType<typeof CreateNativeRules> | undefined, nativeError: string | null = null;
   let nativePortfolio: ReturnType<typeof createNativePortfolio> | undefined;
@@ -38,7 +44,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   const activeNativeBindings = () => VENUES.map(pairExecution.boundAccount)
     .filter((binding): binding is AccountBinding => binding !== undefined && byVenue.get(binding.venue)?.available?.() !== false);
   const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
-  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], budget?: NativeOpenBudget, onQuoteRead?: () => void, signal?: AbortSignal) {
+  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], budget?: NativeOpenBudget, onQuoteRead?: () => void, threshold?: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     assertWriter();
     if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);
@@ -48,6 +54,8 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
     }
     const automation = ticket.automation;
+    const jointThreshold = bounds && dynamicPair(ticket) ? threshold : undefined;
+    if (bounds && jointThreshold !== undefined) bounds = triggerBands(ticket, bounds, budget?.cap);
     let pair!: Awaited<ReturnType<typeof planPair>>;
     if (automation?.ladder) {
       const ladder = automation.ladder;
@@ -128,6 +136,10 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead, signal);
     }
     signal?.throwIfAborted();
+    protectNativePlan(pair.plan, pair.quoteEvidence, !!bounds, jointThreshold);
+    if (bounds && nativeDepth?.owns(pair.quoteEvidence[0])) {
+      protectedExecution({ action: ticket.action, legs: pair.plan.legs }, pair.quoteEvidence, nativeDepth);
+    }
     if (budget && ticket.action === 'open') {
       pair.plan.nativeOpenCap = budget.cap;
       if (budget.floor) pair.plan.nativeOpenFloor = budget.floor;
@@ -161,9 +173,11 @@ export function createNativeExecution({ db, connectors, environment, executor, p
           ]);
           return [long, short] as const;
         },
-        async books(pair: NativePair, quantity: string): Promise<[Quote, Quote]> {
+        async books(pair: NativeTicket, quantity: string): Promise<[Quote, Quote]> {
           assertWriter();
-          const [long, short] = await readPairQuotes([{ venue: pair.longVenue, symbol: pair.symbol, quantity }, { venue: pair.shortVenue, symbol: pair.symbol, quantity }]);
+          const [long, short] = await readPairQuotes([{ venue: pair.longVenue, symbol: pair.symbol, quantity }, { venue: pair.shortVenue, symbol: pair.symbol, quantity }],
+            pair.automation?.openStrategy === 'sustained-30s' ? undefined : item => pairExecution.readExecutionQuote(
+              item.venue, item.symbol, quantity, undefined, [pair.longVenue, pair.shortVenue]));
           const books: [Quote, Quote] = [long!, short!];
           checkPairBooks(books);
           return books;
@@ -280,18 +294,24 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     return {
       venues: activeVenues, error: nativeError,
       transport: environment === 'mainnet' ? 'live' as const : 'simulated' as const, rules,
-      jobs: rows.map(row => jobView(String(row.id))).sort((a, b) => b.createdAt - a.createdAt),
+      jobs: rows.map(row => {
+        const job = jobView(String(row.id));
+        const waiting = rules.some(rule => !rule.stopping && rule.lastJob === job.id && (rule.phase === 'waiting' || rule.phase === 'holding'));
+        return waiting ? { ...job, ruleWaiting: true } : job;
+      }).sort((a, b) => b.createdAt - a.createdAt),
       portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues, manualMarks()) : emptyNativePortfolioView(now()),
     };
   }
   function startNative(input: unknown, session: string) {
-    return requireNative().start(input, session, id => {
+    const result = requireNative().start(input, session, id => {
       const plan = currentPreview(id, session);
       if (plan.rebalance || plan.intent.market !== 'native' || !plan.intent.native?.automation) return reject('native_preview', '请先预览自动规则', 409);
       checkExternalNativeConflict?.(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue], plan.intent.action);
       pairExecution.checkPreviewLegs(plan.legs);
       return plan as PairPreview;
     });
+    if (listening && !result.duplicate) rulesWake.push(result.rule.id);
+    return result;
   }
   /** Read-only resolution. An old tab may have outlived its login, its preview, or command retention. */
   function nativeRequestStatus(input: unknown, session: string) {
@@ -385,7 +405,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       timer?.unref();
       const signal = deadline ? anySignal(requestSignal ? [deadline.signal, requestSignal] : [deadline.signal]) : requestSignal;
       try {
-        return publicPreview((await prepareNative(ticket, session, undefined, undefined, undefined, signal)).plan);
+        return publicPreview((await prepareNative(ticket, session, undefined, undefined, undefined, undefined, signal)).plan);
       } catch (error) {
         if (deadline?.signal.aborted) return reject('native_preview_timeout', '等待两所的账户和报价超时，请重新预览', 504);
         throw error;
@@ -397,20 +417,60 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     startNative,
     stopNative: (id: string, request?: { requestId: string; session: string; closeOnly?: true }) => requireNative().stop(id, request),
     tickNative: () => pairExecution.draining || !pairExecution.held || executor.retired ? Promise.resolve() : nativeRules?.tick() ?? Promise.resolve(),
-    async nativeLoop(context: { stopped(): boolean; pause(ms: number): Promise<void> }) {
-      const rulesLoop = (async () => {
-        while (!context.stopped() && nativeRules && !executor.retired) {
-          let delayMs = 5_000;
-          try {
-            if (!pairExecution.draining) {
-              const started = performance.now();
-              await nativeRules.tick();
-              if (!context.stopped() && !pairExecution.draining && !executor.retired && !pairExecution.closed) {
-                delayMs = nativeRules.nextPollDelayMs(performance.now() - started);
-              }
+    async nativeLoop(context: LoopContext) {
+      if (listening) return;
+      listening = true;
+      pairExecution.onNativeDispatch(jobsWake.push);
+      const jobsLoop = (async () => {
+        while (!context.stopped() && !executor.retired && !pairExecution.closed) {
+          await jobsWake.wait(context, 30_000);
+          for (const id of jobsWake.drain()) {
+            if (context.stopped() || executor.retired || pairExecution.closed) return;
+            try { await pairExecution.advanceNative(id); }
+            catch (error) {
+              if (error instanceof WriterLostError) return;
+              process.stderr.write('原生跨所任务快速推进未完成，按原单继续核对\n');
             }
-          } catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所规则轮询失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
-          await context.pause(delayMs);
+          }
+        }
+      })();
+      const rulesLoop = (async () => {
+        let regularAt = 0;
+        let schedule: { id: string; pending?: string; symbol: string; watching: boolean; due: number }[] = [];
+        const last = new Map<string, number>();
+        nativeDepth?.listen(symbol => {
+          if (!nativeDepth.hot(symbol)) return;
+          const now = performance.now();
+          for (const rule of schedule) {
+            if (rule.watching && rule.symbol === symbol && rule.due <= now && now - (last.get(rule.id) ?? -Infinity) >= 100) {
+              rulesWake.push(rule.id);
+            }
+          }
+        });
+        while (!context.stopped() && nativeRules && !executor.retired && !pairExecution.closed) {
+          const started = performance.now();
+          const regular = started >= regularAt;
+          const targets = rulesWake.drain();
+          for (const rule of schedule) {
+            if (rule.pending && targets.has(rule.pending) || rule.due > 0 && rule.due <= started) targets.add(rule.id);
+          }
+          try {
+            if (!pairExecution.draining && pairExecution.held && (regular || targets.size)) {
+              for (const r of schedule) if (regular || targets.has(r.id)) last.set(r.id, started);
+              await nativeRules.tick(regular ? undefined : targets);
+              if (context.stopped() || executor.retired || pairExecution.closed) break;
+              const current = performance.now();
+              schedule = nativeRules.schedule().map(r => ({ ...r, due: r.delay ? current + r.delay : 0 }));
+              for (const id of last.keys()) if (!schedule.some(r => r.id === id)) last.delete(id);
+            }
+            if (regular) regularAt = performance.now() + nativeRules.nextPollDelayMs(performance.now() - started);
+          } catch {
+            process.stderr.write('原生跨所规则轮询失败，等待下轮核对\n');
+            await context.pause(5_000);
+            continue;
+          }
+          const due = schedule.filter(r => r.due > 0).map(r => r.due);
+          await rulesWake.wait(context, pairExecution.draining ? 5_000 : Math.max(1, Math.min(regularAt, ...due) - performance.now()));
         }
       })();
       const portfolioLoop = (async () => {
@@ -431,7 +491,8 @@ export function createNativeExecution({ db, connectors, environment, executor, p
           await context.pause(500);
         }
       })();
-      await Promise.all([rulesLoop, portfolioLoop]);
+      try { await Promise.all([jobsLoop, rulesLoop, portfolioLoop]); }
+      finally { listening = false; pairExecution.onNativeDispatch(); nativeDepth?.listen(); }
     },
   };
   return {
@@ -444,7 +505,11 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       requireNative().guard(ticket, session);
     },
     accountChanged() { nativePortfolioDirty = true; },
-    jobFinalized(job: Job) { if (job.market === 'native') nativePortfolioDirty = true; },
+    jobFinalized(job: Job) {
+      if (job.market !== 'native') return;
+      nativePortfolioDirty = true;
+      if (listening && job.legs[0].nativeLead?.automatic) rulesWake.push(job.id);
+    },
     sendingStopped() { nativeRules?.resetOpenObservations(); },
     close() {
       nativeRules?.close();

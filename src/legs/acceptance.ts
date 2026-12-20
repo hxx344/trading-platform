@@ -31,7 +31,7 @@ export function createAcceptance<View>({
   jobFields: PairJobRecords['jobFields'];
   readJob: (id: string) => Job;
   jobView: (id: string) => View;
-  acceptedEvent: (jobId: string, detail: Record<string, unknown>) => void;
+  acceptedEvent: (jobId: string, detail: Record<string, unknown>, job: Job) => void;
 }) {
   function pendingPreview(id: string, session: string): Preview | FourLegPreview {
     if (draining()) reject('shutting_down', '服务正在停止，不再受理新任务', 503);
@@ -109,7 +109,7 @@ export function createAcceptance<View>({
       : { ...base, legs: plan.legs, ...(plan.batches && plan.intent.batches ? { batches: plan.batches, batchIntervalMs: plan.intent.batches.intervalMs, batchDoneAt: null } : {}), ...(group ? { group: { id: group.id, index: group.index, peer: group.peer }, peerHalt: null } : {}) };
     insert.run(job.id, job.status, job.createdAt, job.createdAt, JSON.stringify(job));
     for (const resource of lockResources(job)) db.prepare('INSERT INTO locks(resource, job_id) VALUES (?, ?)').run(resource, job.id);
-    acceptedEvent(job.id, { previewId, requestId, ...(group ? { group: group.id, peer: group.peer } : {}) });
+    acceptedEvent(job.id, { previewId, requestId, ...(group ? { group: group.id, peer: group.peer } : {}) }, job);
     return job;
   }
 

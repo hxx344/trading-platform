@@ -312,7 +312,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       checkOrderOwner(id, row.orderLinkId, remoteId, request.clientOrderId, kind, ORDER_LINK_ID);
       if (row.orderLinkId !== request.clientOrderId || sideOf(row.side) !== request.side) throw new ShapeError('委托回报的客户订单号或方向与请求不一致');
       if (row.orderType !== (request.type === 'market' ? 'Market' : 'Limit')) throw new ShapeError('委托回报类型与请求不一致');
-      if (request.type === 'limit' && (row.timeInForce !== (request.timeInForce === 'ioc' ? 'IOC' : 'GTC') || request.limitPrice === null || cmp(amount(row.price, '委托价格'), request.limitPrice) !== 0)) throw new ShapeError('委托回报的价格或有效方式与请求不一致');
+      if (request.type === 'limit' && (row.timeInForce !== (request.timeInForce === 'fok' ? 'FOK' : request.timeInForce === 'ioc' ? 'IOC' : 'GTC') || request.limitPrice === null || cmp(amount(row.price, '委托价格'), request.limitPrice) !== 0)) throw new ShapeError('委托回报的价格或有效方式与请求不一致');
       const idx = numeric(row.positionIdx, [0, 1, 2] as const, '持仓方向编号');
       if (positionMode !== undefined && positionMode !== (idx === 0 ? 'one-way' : 'hedge')) throw new ShapeError('委托回报持仓模式与原委托不一致');
       if (typeof row.reduceOnly !== 'boolean' || row.reduceOnly !== request.reduceOnly || (idx !== 0 && idx !== (request.positionSide === 'long' ? 1 : 2))) throw new ShapeError('委托回报仓位方向或只减仓标记与请求不一致');
@@ -683,6 +683,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
         maxMarketQuantity: amount(lot.maxMktOrderQty, '市价最大数量'), minNotional: amount(lot.minNotionalValue, '最小名义金额', 'nonnegative'),
       };
       const instrument: Instrument = {
+        supportsFok: true,
         venue: 'bybit',
         symbol,
         kind: 'linear-perpetual',
@@ -743,6 +744,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       if (!ORDER_LINK_ID.test(request.clientOrderId)) refuse('客户订单号格式无效');
       try { amount(request.quantity, '数量'); if (request.limitPrice !== null) amount(request.limitPrice, '限价'); } catch { refuse('数量或价格无效'); }
       if (request.type === 'market' && (request.limitPrice !== null || request.timeInForce === 'gtc')) refuse('市价单不带限价，只能 IOC');
+      if (request.timeInForce === 'fok' && request.type !== 'limit') refuse('FOK 必须指定限价');
       // Not declared in capabilities.postOnly; sending it as GTC would let it take liquidity.
       if (request.timeInForce === 'gtx') refuse('本连接器不支持只挂单');
       if (request.type === 'limit' && request.limitPrice === null) refuse('限价单缺少价格');
@@ -752,7 +754,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       if (positionMode !== undefined && positionMode !== mode) refuse('持仓模式与已确认的委托不一致');
       const body = {
         category: 'linear', symbol: request.symbol, side: sideText(request.side), orderType: request.type === 'market' ? 'Market' : 'Limit', qty: request.quantity,
-        ...(request.type === 'limit' ? { price: request.limitPrice, timeInForce: request.timeInForce === 'ioc' ? 'IOC' : 'GTC' } : {}),
+        ...(request.type === 'limit' ? { price: request.limitPrice, timeInForce: request.timeInForce === 'fok' ? 'FOK' : request.timeInForce === 'ioc' ? 'IOC' : 'GTC' } : {}),
         positionIdx: idx, reduceOnly: request.reduceOnly, orderLinkId: request.clientOrderId,
       };
       const ack = await signed(binding, 'POST', '/v5/order/create', body, { signal, beforeSend });

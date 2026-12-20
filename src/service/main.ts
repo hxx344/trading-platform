@@ -22,6 +22,7 @@ import { PASSWORD_FILE, hashPassword, loadPasswordHash } from '../login-password
 import { createMarketClient, type MarketClient } from '../market/ipc.ts';
 import type { PerpetualMonitor } from '../monitor/perpetual.ts';
 import { fundingSignal, type FundingQuoteReader } from '../native-spread/funding-guard.ts';
+import { createNativeDepth, type NativeDepth } from '../native-spread/execution-depth.ts';
 import { createNativeRules } from '../native-spread/rules.ts';
 import type { FlashView } from '../news/feed.ts';
 import { checkSocketOptions, runExecutor } from '../runtime.ts';
@@ -88,7 +89,7 @@ export async function wireService(
     variationalConnector,
     hyperliquidConnector,
     venueConnectors = [],
-    enableNativeSpreads,
+    enableNativeSpreads, nativeDepth,
     syncVariationalAccount: syncVar,
     syncHyperliquidAccount: syncHl,
     syncVenueAccounts,
@@ -107,6 +108,7 @@ export async function wireService(
     hyperliquidConnector?: VenueConnector;
     venueConnectors?: readonly VenueConnector[];
     enableNativeSpreads?: boolean;
+    nativeDepth?: NativeDepth;
     syncVariationalAccount?: (executor: Executor) => void;
     syncHyperliquidAccount?: (executor: Executor) => void;
     syncVenueAccounts?: (executor: Executor) => void;
@@ -128,6 +130,7 @@ export async function wireService(
     environment: 'mainnet',
     now,
     ...(nativeSpreads ? {
+      nativeDepth,
       nativeRules: (db, hooks) => createNativeRules(db, {
         ...hooks,
         funding: pair => fundingQuote ? fundingSignal(pair, fundingQuote, now()) : null,
@@ -327,6 +330,7 @@ async function startWired(
       hyperliquidConnector: venues.hlConnector,
       venueConnectors: venues.venueConnectors,
       enableNativeSpreads: venues.enableNativeSpreads,
+      nativeDepth: oil && !oilFetch ? createNativeDepth() : undefined,
       configuredExternalVenues: venues.configuredExternalVenues,
       syncVariationalAccount: exec => { executorRef = exec; venues.variationalSession.syncTradingAccount(); },
       syncHyperliquidAccount: exec => { executorRef = exec; venues.hyperliquidAccount.syncTradingAccount(); },

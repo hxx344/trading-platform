@@ -9,7 +9,7 @@ import {
   type FormPreset, type OilHedgeType, type OilLeadType, type OilSide, type OilVenue,
 } from './oil-form.ts';
 import {
-  bookTitle, crossPairs, operationStatus,
+  bookTitle, crossPairs, nativeEmptyBatch, operationStatus,
   type CrossRow, type OilBook, type OilConfirmResult, type OilJob, type OilPositionAccount, type OilPreviewLeg, type OilState,
 } from './oil-types.ts';
 import { groupJobs, groupStatus, isFourLegPreview, type FourLegConfirmResult, type FourLegPreview, type GroupState } from './four-leg.ts';
@@ -238,13 +238,24 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
     : `${job.preset === 'same-exchange' ? `${venueName(job.legs[0]?.venue ?? '')} 同所${hynix ? '溢价' : goldoil ? '金油比' : '价差'}` : '跨所同合约'}${job.action === 'open' ? '开仓' : '平仓'}`;
   const role = (index: number): string => rebalance ? '调平腿' : index === 0 ? '首腿' : '对冲腿';
   const legName = (symbol: string): string => hynix ? HYNIX_CONTRACT[symbol] ?? short(symbol) : short(symbol);
+  const empty = nativeEmptyBatch(job);
+  const statusText = empty ?? label(JOB_STATUS, job.status);
+  const prepared = job.nativeLead && job.events.find(e => e.type === 'operation-prepared' && e.leg === 0);
+  const estimate = (index: number) => {
+    if (!prepared || !Array.isArray(prepared.executionPrices)) return null;
+    const row = prepared.executionPrices[index];
+    if (typeof row?.sweep?.vwap !== 'string' || typeof row.worst !== 'string') return null;
+    return <small>发单前预估均价 {row.sweep.vwap} · 最差档 {row.worst} · {row.sweep.source === 'ws' ? 'WS' : 'REST'}</small>;
+  };
   const strategyLeg = job.legs.find(leg => leg.operation?.kind === 'strategy');
-  return <article className={`execution-job ${job.status}`} data-oil-job={job.id} aria-label={`${title} ${label(JOB_STATUS, job.status)}`}>
+  return <article className={`execution-job ${job.status}`} data-oil-job={job.id} aria-label={`${title} ${statusText}`}>
     <header><div>
-      <h3>{title} <span className={`execution-badge ${JOB_BADGE[job.status] ?? ''}`}>{label(JOB_STATUS, job.status)}</span>{job.stopRequested ? <span className="execution-badge">已请求停止</span> : null}{job.holdNewSends ? <span className="execution-badge">恢复中，不再发送新委托</span> : null}{job.peerHalt ? <span className="execution-badge" title={job.peerHalt}>四腿联动停止</span> : null}</h3>
+      <h3>{title} <span className={`execution-badge ${empty ? '' : JOB_BADGE[job.status] ?? ''}`}>{statusText}</span>{job.stopRequested ? <span className="execution-badge">已请求停止</span> : null}{job.holdNewSends ? <span className="execution-badge">恢复中，不再发送新委托</span> : null}{job.peerHalt ? <span className="execution-badge" title={job.peerHalt}>四腿联动停止</span> : null}</h3>
       <p>任务 {job.id.slice(0, 8)} · 创建 {stamp(job.createdAt)} · 最迟 {clock(job.deadlineAt)}（北京时间）{job.batches ? ` · 分 ${job.batches.count} 批，${job.batches.current ? `第 ${job.batches.current} 批` : '未开始'}` : ''}</p>
     </div>{actions.stop ? <button className="button secondary execution-stop" type="button" data-oil-stop={job.id} disabled={busy} onClick={() => onAction(job, 'stop')}><Square size={14} aria-hidden="true" />停止并撤销余单</button> : null}</header>
-    {job.reason ? <p className="execution-job-reason" role={job.status === 'attention' ? 'alert' : undefined}>{job.reason}</p> : null}
+    {job.reason ? <p className={empty ? 'muted' : 'execution-job-reason'} role={job.status === 'attention' ? 'alert' : undefined}>{empty && job.endCode === 'lead_unfilled'
+      ? '首腿在保护价内零成交，未发送对冲腿。' : job.reason}</p> : null}
+    {prepared && prepared.at >= job.createdAt && <p className="muted">受理至首腿准备 {prepared.at - job.createdAt} 毫秒{job.nativeLead?.threshold !== undefined ? ' · 毛价差阈值 ' + job.nativeLead.threshold + '%' : ''}</p>}
     <div className="execution-table-wrap"><table className="execution-progress-table">
       <thead><tr><th scope="col">交易腿</th><th scope="col">已成交 / 计划<small>{byQuantity ? '合约数量' : '桶'}</small></th><th scope="col">成交均价<small>USDT</small></th><th scope="col">当前委托 / 策略</th><th scope="col">价格保护界限<small>USDT</small></th></tr></thead>
       <tbody>{job.legs.map((leg, index) => <tr key={index}>
@@ -254,11 +265,12 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
           : <span><strong>{leg.filledBarrels}</strong> / {leg.plannedBarrels} 桶<small>合约 {leg.filledQuantity} / {leg.plannedQuantity}{leg.attempts > 1 ? ` · ${leg.attempts} 笔` : ''}</small></span>}</td>
         <td data-label="成交均价">{leg.averagePrice ?? '—'}</td>
         <td data-label="当前委托 / 策略"><span className={leg.operation?.state === 'unknown' ? 'execution-warning' : undefined}>{operationStatus(leg.operation)}</span>
-          <small>{role(index)} · {label(ORDER_TYPE, leg.orderType)}
+          <small>{role(index)} · {index === 0 && job.nativeLead ? job.nativeLead.tif.toUpperCase() + ' 限价' : label(ORDER_TYPE, leg.orderType)}
+            {index === 0 && job.nativeLead && leg.operation?.limitPrice ? ' · 委托价 ' + leg.operation.limitPrice : ''}
             {leg.orderType === 'local-chase' && leg.operation?.limitPrice ? ` · 委托价 ${leg.operation.limitPrice}` : ''}
             {index === 1 && leg.orderType === 'local-chase' && leg.operation?.limitPrice === null ? ' · 剩余已转市价' : ''}
             {' · 账户 '}{leg.accountId}{strategyText(leg)}</small>{leg.operation?.note ? <small>{leg.operation.note}</small> : null}</td>
-        <td data-label="价格保护界限">{leg.orderType === 'local-chase' && leg.limitPrice ? <>{leg.limitPrice}<small>自填追价界限</small></> : leg.priceBound ?? '—'}</td>
+        <td data-label="价格保护界限">{leg.orderType === 'local-chase' && leg.limitPrice ? <>{leg.limitPrice}<small>自填追价界限</small></> : leg.priceBound ?? '—'}{estimate(index)}</td>
       </tr>)}</tbody>
     </table></div>
     {actions.strategy ? <div className="execution-reconcile" role="group" aria-label="追价策略核对">
@@ -361,12 +373,14 @@ export const JobsSection = memo(function JobsSection({ jobs, stale, tracked, onU
   const view = (entry: (typeof entries)[number]) => entry.group ? <FourLegGroup key={entry.group} jobs={entry.jobs} card={card} /> : card(entry.jobs[0]);
   const trackingText = (): string => {
     if (!trackedEntry || !trackedJob) return '';
+    const empty = nativeEmptyBatch(trackedJob);
+    if (empty) return empty;
     if (!trackedEntry.group) return (isRebalance(trackedJob) ? REBALANCE_TRACKING : TRACKING_STATUS)[trackedJob.status] ?? label(JOB_STATUS, trackedJob.status);
     const overall = groupStatus(trackedEntry.jobs);
     return overall.status === 'running' ? '执行中：两个交易所各自先发首腿，首腿成交后本所对冲腿按市价跟上。'
       : overall.status === 'completed' ? '已完成，四腿成交见下表。' : '四腿不完整，原因见下方；已成交部分保留，请到交易所核对两所敞口。';
   };
-  const trackingWarning = !!trackedEntry && (trackedEntry.group ? groupStatus(trackedEntry.jobs).status === 'incomplete' : trackedJob?.status === 'attention' || trackedJob?.status === 'failed');
+  const trackingWarning = !!trackedEntry && (trackedEntry.group ? groupStatus(trackedEntry.jobs).status === 'incomplete' : trackedJob?.status === 'attention' || trackedJob?.status === 'failed' && !nativeEmptyBatch(trackedJob));
   const card = (job: OilJob) => <JobCard key={job.id} job={job} busy={busy === job.id} strategyId={strategyIds[job.id] ?? ''} onStrategyId={value => setStrategyIds(currentIds => ({ ...currentIds, [job.id]: value }))} onAction={(target, kind) => void act(target, kind)} />;
   return <>
     {message ? <p className={`execution-message${message.tone === 'err' ? ' warning' : ''}`} id="oilJobMsg" role="status">{message.text}</p> : null}

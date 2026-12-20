@@ -22,8 +22,8 @@ function placementRequest(
   const protectedLead = index === 0 && orderType === 'market' && leg.priceBound != null;
   const type = protectedLead ? 'limit' : orderType === 'local-chase' ? 'market' : orderType;
   return {
-    ...base, type, limitPrice: protectedLead ? leg.priceBound as string : type === 'market' ? null : leg.limitPrice,
-    timeInForce: protectedLead || type === 'market' ? 'ioc' : 'gtc', reduceOnly,
+    ...base, type, limitPrice: protectedLead ? leadPrice ?? leg.priceBound as string : type === 'market' ? null : leg.limitPrice,
+    timeInForce: protectedLead ? leg.nativeLead?.tif ?? 'ioc' : type === 'market' ? 'ioc' : 'gtc', reduceOnly,
   };
 }
 
@@ -44,7 +44,9 @@ export function preparePlacement(
   };
 }
 
-/** The persisted prepared row survives if the second fenced write fails. */
+/** A new native order commits its request, prepared event and sending marker
+ * together before transport. A crash after that commit is always uncertain.
+ * Other jobs keep their independent prepared checkpoint. */
 export function commitPlacement(op: Operation, {
   db, write, currentJob, binding, saveJob, saveOp, recordPrepared, now,
 }: {
@@ -57,6 +59,7 @@ export function commitPlacement(op: Operation, {
   recordPrepared: () => void;
   now: () => number;
 }): AccountBinding {
+  const markSending = () => { Object.assign(op, { state: 'sending', sentAt: now() }); saveOp(op); };
   const account = write(() => {
     const current = currentJob();
     const valid = binding();
@@ -64,9 +67,10 @@ export function commitPlacement(op: Operation, {
       .run(op.id, op.jobId, op.leg, op.venue, op.clientOrderId, op.state, JSON.stringify(op));
     if (current.status === 'accepted') { current.status = 'running'; saveJob(current); }
     recordPrepared();
+    if (current.market === 'native' && current.legs[0].nativeLead) markSending();
     return valid;
   });
-  write(() => { Object.assign(op, { state: 'sending', sentAt: now() }); saveOp(op); });
+  if (op.state === 'prepared') write(markSending);
   return account;
 }
 

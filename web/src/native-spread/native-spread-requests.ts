@@ -57,6 +57,7 @@ export function nativeCommandStore(pathname: string, storage: () => StorageAcces
 }
 
 interface PreviewLeg {
+  tif?: 'fok' | 'ioc';
   venue: Venue; orderSide: 'buy' | 'sell'; quantity: string; reduceOnly: boolean; accountId: string;
   priceBound: string; instrument: { contractSize: string }; quote: { bid: string; ask: string; receivedAt: number };
 }
@@ -77,7 +78,9 @@ export function nativePreview(raw: unknown): NativePreview {
     if (ticket.automation?.timed && units(quantity) * units(contractSize) !== units(ticket.quantity) * units('1')) {
       throw new Error('分时首批合约数量与每腿基础币数量不一致，请重新预览。');
     }
-    return { venue, orderSide: buy ? 'buy' : 'sell', reduceOnly: ticket.action === 'close', quantity, accountId: leg.accountId,
+    const policy = leg.nativeLead;
+    if (policy !== undefined && (side !== 'long' || !isObject(policy) || (policy.tif !== 'ioc' && policy.tif !== 'fok'))) throw invalid();
+    return { ...(isObject(policy) ? { tif: policy.tif as 'ioc' | 'fok' } : {}), venue, orderSide: buy ? 'buy' : 'sell', reduceOnly: ticket.action === 'close', quantity, accountId: leg.accountId,
       priceBound: decimal(leg.priceBound, 'positive'), instrument: { contractSize },
       quote: { bid: decimal(leg.quote.bid, 'positive'), ask: decimal(leg.quote.ask, 'positive'), receivedAt: leg.quote.receivedAt } };
   };

@@ -97,6 +97,9 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   // nextAt survives a restart. A forward wall-clock step must not shorten a running interval.
   const timedDeadlines = new Map<string, number>();
   // In-memory live dynamic venue limits (min/max quantity, minNotional) for timed rules; persisted rule.timedGrid stays untouched.
+  // An active book can notify every 20 ms. Reuse the last sizing grid for
+  // observation only. Real previews and send guards still read both instruments.
+  const previewAfter = new Map<string, number>();
   const liveTimedGrids = new Map<string, TimedGrid>();
   const observations = new Map<string, { percent: string; at: number; action: Action }>();
   const openChecks = new Map<string, { key: string; check: ReturnType<Strategy['create']> }>();
@@ -164,6 +167,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   function end(rule: Rule) {
     timedDeadlines.delete(rule.id);
     liveTimedGrids.delete(rule.id);
+    previewAfter.delete(rule.id);
     lastVarPollAt.delete(rule.id);
     const reviewNote = rule.phase === 'review' ? rule.note : '';
     rule.phase = 'ended'; observations.delete(rule.id); openChecks.delete(rule.id); sources.delete(rule.id);
@@ -204,6 +208,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     save(rule);
     timedDeadlines.delete(rule.id);
     liveTimedGrids.delete(rule.id);
+    previewAfter.delete(rule.id);
     lastVarPollAt.delete(rule.id);
     openChecks.delete(rule.id); sources.delete(rule.id);
   }
@@ -373,9 +378,9 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       return now.wallAt;
     };
   }
-  async function evaluate(rule: Rule, strategy: Strategy, running: () => boolean) {
+  async function evaluate(rule: Rule, strategy: Strategy, running: () => boolean, targeted: boolean) {
     if (inFlight(rule.phase)) { reconcile(rule); return; }
-    if (rule.phase === 'review') return;
+    if (rule.phase === 'review' || (targeted && monotonicNow() < (previewAfter.get(rule.id) ?? 0))) return;
     const spec = rule.ticket.automation, ladder = spec.ladder, timed = spec.timed;
     if (timed && rule.nextAt) {
       const at = monotonicNow(), remaining = rule.nextAt - hooks.now();
@@ -404,7 +409,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const left = timed && rule.ticket.action === 'open' ? sub(timed.totalQuantity, rule.held) : rule.held;
     let timedGrid = rule.timedGrid!;
     if (timed) {
-      if (hooks.instruments) {
+      if (hooks.instruments && (!targeted || !liveTimedGrids.has(rule.id))) {
         const liveInsts = await hooks.instruments(rule.ticket);
         if (!current()) return;
         const nextGrid = quantityGrid(liveInsts);
@@ -525,10 +530,10 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       checkFunding();
       bounds = spreadPrices(action, books);
     }
+    const threshold = timed ? timed.spreadPercent
+      : action === 'open' ? level.openPercent
+      : fundingExit ? guard!.exitSpreadCapPercent : level.closePercent;
     if (rule.ticket.longVenue === 'variational') {
-      const threshold = timed ? timed.spreadPercent
-        : action === 'open' ? level.openPercent
-        : fundingExit ? guard!.exitSpreadCapPercent : level.closePercent;
       bounds[0] = timedVarBound(action, bounds, threshold, rule.ticket.slippageBps);
     }
     const { automation: _spec, ...fixed } = rule.ticket;
@@ -536,7 +541,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const session = ruleSession(rule.id);
     const observePreviewClock = continuous ? watchPreviewClock(timing) : undefined;
     const openCap = action === 'close' ? undefined : timed ? timedOpenCap(timed, ticket.quantity, add(rule.held, ticket.quantity)) : move?.openCap ?? spec.maxLegUsdt;
-    const plan = await hooks.preview(ticket, session, bounds, openCap ? { cap: openCap, floor: timed ? '0' : ladder?.minOrderUsdt } : undefined, observePreviewClock);
+    if (!continuous) previewAfter.set(rule.id, monotonicNow() + 1_000);
+    const plan = await hooks.preview(ticket, session, bounds, openCap ? { cap: openCap, floor: timed ? '0' : ladder?.minOrderUsdt } : undefined, observePreviewClock, threshold);
     if (!current()) return;
     validatePlan(rule, plan, action);
     if (timed) {
@@ -564,17 +570,18 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       update(rule);
     });
   }
-  async function pass() {
+  async function pass(selected?: ReadonlySet<string>) {
     const generation = pollGeneration;
     const running = () => !closed && pollGeneration === generation;
     for (const row of active()) {
+      if (selected && !selected.has(row.id)) continue;
       if (!running()) return;
       const rule = read(row.id);
       if (rule.phase === 'ended') continue;
       try {
         const { automation } = parseNativeTicket(rule.ticket);
         if (!automation) throw new ContractError(409, 'native_preview', '原生规则缺少自动开平仓参数');
-        await evaluate(rule, nativeOpenStrategy(automation.openStrategy), running);
+        await evaluate(rule, nativeOpenStrategy(automation.openStrategy), running, !!selected);
       } catch (error) {
         if (!running()) return;
         // Lost single-writer lease: abort pass immediately without mutating memory maps or writing review state.
@@ -622,12 +629,24 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         ? { state: 'accepted', id: previewId } : { state: 'unknown' };
     },
     view: () => [...active(), ...(db.prepare(`SELECT ${ruleColumns} FROM native_spread_rules WHERE ended=1 ORDER BY rowid DESC LIMIT 20`).all() as StoredRow[]).map(decode)].map(view),
-    tick: () => flight ??= pass().finally(() => { flight = null; }),
+    tick: (selected?: ReadonlySet<string>) => flight ??= pass(selected).finally(() => { flight = null; }),
+    schedule() {
+      const at = monotonicNow();
+      return active().map(rule => {
+        const { ticket, phase, pending } = rule;
+        const venues = [ticket.longVenue, ticket.shortVenue];
+        const watching = (phase === 'waiting' || phase === 'holding') && venues.includes('binance') && venues.includes('bybit')
+          && ticket.automation.openStrategy !== 'sustained-30s';
+        const deadline = timedDeadlines.get(rule.id);
+        return { id: rule.id, pending: pending?.jobId, symbol: ticket.symbol, watching,
+          delay: watching && deadline !== undefined ? Math.max(0, deadline - at) : 0 };
+      });
+    },
     nextPollDelayMs(elapsedMs: number) {
       const waiting = active().some(rule => (rule.phase === 'waiting' || (rule.phase === 'holding' && rule.ticket.automation?.ladder && !rule.closeOnly))
         && rule.ticket.automation?.openStrategy === 'sustained-30s');
       return waiting ? Math.max(1, RULE_POLL_INTERVAL_MS - elapsedMs) : RULE_POLL_INTERVAL_MS;
     },
-    close() { closed = true; resetOpenObservations(); observations.clear(); sources.clear(); liveTimedGrids.clear(); lastVarPollAt.clear(); },
+    close() { closed = true; resetOpenObservations(); observations.clear(); sources.clear(); liveTimedGrids.clear(); previewAfter.clear(); lastVarPollAt.clear(); },
   };
 }

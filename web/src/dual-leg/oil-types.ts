@@ -61,6 +61,8 @@ export interface OilJobLeg {
   attempts: number; filledQuantity: string; operation: OilOperation | null;
 }
 export interface OilJob {
+  endCode?: string | null; ruleWaiting?: boolean;
+  nativeLead?: { tif: 'ioc' | 'fok'; automatic: boolean; threshold?: string };
   id: string; market?: 'oil' | 'hynix' | 'goldoil' | 'native'; preset: 'same-exchange' | 'cross-exchange' | 'rebalance'; action: 'open' | 'close'; status: string; reason: string | null; stopRequested: boolean;
   createdAt: number; deadlineAt: number; holdNewSends: boolean; locked: boolean; acknowledgedAt: number | null; strategyPending: boolean;
   /** current: 1-based batch of the latest lead order, 0 before the first; null when the job is not batched. */
@@ -73,6 +75,14 @@ export interface OilJob {
   peerHalt?: string | null;
   legs: OilJobLeg[]; events: { type: string; at: number; [key: string]: unknown }[];
 }
+/** Only a proved empty automatic attempt can be displayed as a missed opportunity. */
+export function nativeEmptyBatch(job: OilJob): string | null {
+  if (job.market !== 'native' || !job.nativeLead?.automatic || job.status !== 'failed' || job.locked || job.stopRequested ||
+      job.legs.length !== 2 || !job.legs.every(leg => leg.filledQuantity === '0' && leg.filledBarrels === '0')) return null;
+  if (!['price_moved', 'lead_unfilled', 'native_price_rejected', 'native_quote', 'native_pre_send', 'native_budget'].includes(job.endCode ?? '')) return null;
+  return job.ruleWaiting ? '等待下一次机会' : '本批未成交';
+}
+
 export interface OilState {
   accounts: Account[];
   positions: { readAt: number | null; readEveryMs: number; timeoutMs: number; accounts: OilPositionAccount[] };

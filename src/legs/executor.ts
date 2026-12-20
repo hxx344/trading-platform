@@ -72,7 +72,7 @@ export const DEFAULT_LEG_BUDGETS: Readonly<LegBudgets> = Object.freeze({
 export class WriterLostError extends ContractError { constructor(message: string) { super(503, 'writer_lost', message); } }
 
 type WriterLeaseRow = { owner: string; generation: number; expires_at: number };
-type SendEvidence = { books: readonly Quote[]; accountsValidUntil?: number; recovery?: true };
+type SendEvidence = { books: readonly Quote[]; execution?: { limit: string; verify(): void; detail?: Record<string, unknown> }; accountsValidUntil?: number; recovery?: true };
 
 /** Match the Beijing time shown to the operator, including milliseconds at the expiry boundary. */
 function leaseTime(ms: number): string {
@@ -110,6 +110,8 @@ export interface PlannedLeg {
   instrument: Instrument;
   /** Worst acceptable book price for this leg's side, fixed at preview. The lead sends it as an IOC limit (a chase lead as its maxChasePrice); the hedge only checks it before the lead goes out. Absent in rows written before it existed. */
   priceBound?: string | null;
+  /** Server-selected protection for a newly planned native lead. Older jobs keep their original requests. */
+  nativeLead?: { tif: 'ioc' | 'fok'; threshold?: string; automatic: boolean };
   /** Local chase sell only: the highest price it posts at, the preview ask moved up by the protection band; the notional caps count it. */
   chaseCeiling?: string | null;
   /** Chasing hedge only: how long one unhedged gap may chase before the rest goes to market (docs/oil.md 13). */
@@ -837,7 +839,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const [lead, peer] = await Promise.all([guardLead(job, leadQuantity), peerFirstLeadEvidence(job)]);
     if (typeof peer === 'string') return reject('four_leg_peer', `四腿另一交易所首腿暂不能发送（${peer}），本所首腿等待`, 409);
     return {
-      books: [...lead.books, ...peer.books],
+      ...lead, books: [...lead.books, ...peer.books],
       accountsValidUntil: Math.min(lead.accountsValidUntil ?? Infinity, peer.accountsValidUntil ?? Infinity),
     };
   }
@@ -915,10 +917,20 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   };
   function checkBook(quote: Quote, at: number, maxAge: number): void {
     checkQuoteFresh(quote, at, maxAge, budgets.futureToleranceMs);
+    if (pairs.native.orders?.ownsQuote?.(quote)) return pairs.native.orders.verifyQuote!(quote);
     if (connectorFor(quote.venue).quoteCurrent?.(quote) === false) reject('quote_incomplete', '行情连接已切换，请等待新盘口', 409);
   }
   async function readQuote(venue: Venue, symbol: string, quantity?: string, parentSignal?: AbortSignal): Promise<Quote> {
     try { return parseQuote(await callVenue('read', signal => connectorFor(venue).quote(symbol, { signal, ...(quantity !== undefined ? { quantity } : {}) }), undefined, parentSignal), venue, symbol); } catch (error) { return readFailure(error); }
+  }
+  async function readExecutionQuote(venue: Venue, symbol: string, quantity: string | undefined, parentSignal: AbortSignal | undefined, pair: readonly Venue[]): Promise<Quote> {
+    const read = pairs.native.orders?.executionQuote;
+    if (!read || !pair.includes('binance') || !pair.includes('bybit')) return readQuote(venue, symbol, quantity, parentSignal);
+    try {
+      const book = await callVenue('read', signal => read(venue, symbol, signal), undefined, parentSignal);
+      if (book.venue !== venue || book.symbol !== symbol || !pairs.native.orders?.ownsQuote?.(book)) reject('quote_identity', '执行深度身份不一致', 409);
+      return book;
+    } catch (error) { return readFailure(error); }
   }
   function checkPairBooks(books: readonly [Quote, Quote]): { at: number; validUntil: number } {
     assertWriter();
@@ -1068,7 +1080,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const policy = pairs[intent.market];
     const quoteQuantity = policy.quoteQuantity?.(intent);
     const readPlanQuote = (leg: PairIntent['legs'][number]) => {
-      const quote = readQuote(leg.venue, leg.symbol, leg.quantity ?? quoteQuantity, signal);
+      const quote = intent.market === 'native' && !onQuoteRead
+        ? readExecutionQuote(leg.venue, leg.symbol, leg.quantity ?? quoteQuantity, signal, intent.legs.map(item => item.venue))
+        : readQuote(leg.venue, leg.symbol, leg.quantity ?? quoteQuantity, signal);
       return onQuoteRead ? quote.then(book => { onQuoteRead(); return book; }) : quote;
     };
     const reads = await (async () => {
@@ -1278,6 +1292,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   // ---- confirm -----------------------------------------------------------------
+  // Only the live native loop subscribes. Never dispatch before the outermost
+  // transaction (including the rule's pending marker) has actually committed.
+  let dispatch: ((id: string) => void) | undefined;
+  function wakeNative(job: Job) {
+    if (dispatch && job.market === 'native' && job.legs[0].nativeLead) afterCommit(() => dispatch?.(job.id));
+  }
   const { currentPreview, confirmInTransaction, confirmFourInTransaction, confirmedJob } = createAcceptance({
     db, now, generation: () => generation, draining: () => draining,
     accountMatches(leg) {
@@ -1307,7 +1327,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     },
     jobFields: records.jobFields,
     readJob, jobView,
-    acceptedEvent: (jobId, detail) => event(jobId, 'job-accepted', detail),
+    acceptedEvent: (jobId, detail, job) => {
+      event(jobId, 'job-accepted', detail);
+      wakeNative(job);
+    },
   });
   function confirm(input: unknown, session: string): { accepted: true; duplicate: boolean; job: ReturnType<typeof jobView> } {
     const body = parseConfirm(input);
@@ -1603,12 +1626,17 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     checkDeadline();
     const orderRules = pairs[marketOfJob(job)].orders;
     const hasVar = job.legs.some(leg => leg.venue === 'variational');
+    const protectedPair = job.market === 'native' && !!job.legs[0].nativeLead;
     const quoteQty = (leg: PlannedLeg) => leg.index === 0 && leadQuantity ? leadQuantity : unfilledOf(job, leg.index);
     const checks = await (async () => {
       if (!hasVar) {
         return Promise.all(job.legs.map(async leg => {
           const binding = bindingStillValid(leg);
-          const [quote, snapshot] = await Promise.all([readQuote(leg.venue, leg.symbol), readAccount(binding, leg.symbol, undefined, true), orderRules?.checkInstrument(job, leg, legRuleReads)]);
+          const [quote, snapshot] = await Promise.all([
+            protectedPair ? readExecutionQuote(leg.venue, leg.symbol, undefined, undefined, job.legs.map(item => item.venue)) : readQuote(leg.venue, leg.symbol),
+            (protectedPair ? readPairAccount : readAccount)(binding, leg.symbol, undefined, true),
+            orderRules?.checkInstrument(job, leg, legRuleReads),
+          ]);
           return { leg, quote, snapshot };
         }));
       }
@@ -1634,14 +1662,20 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       })));
     })();
     const at = now();
-    if (hasVar) checkDeadline();
+    if (hasVar || protectedPair) checkDeadline();
+    if (protectedPair && orderRules?.latestQuote) {
+      for (const item of checks) {
+        checkBook(item.quote, at, budgets.sendQuoteMaxAgeMs);
+        item.quote = orderRules.latestQuote(item.quote);
+      }
+    }
     // A stale or broken book is a refusal; two fresh books read too far apart (and stale books of native Variational pairs) are retried, like a failed read.
     for (const { quote } of checks) checkBook(quote, at, budgets.sendQuoteMaxAgeMs);
     if (!sameQuoteWindow(checks.map(check => check.quote), budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒${quoteWindowDetail(checks.map(check => check.quote))}，暂不发送`, 409);
     // This job's own orders may still show in a snapshot read just after they ended.
     const own = opsOf(job.id);
     for (const { leg, quote, snapshot } of checks) {
-      if (hasVar) checkAccountFresh(snapshot, at, budgets.sendQuoteMaxAgeMs);
+      if (hasVar || protectedPair) checkAccountFresh(snapshot, at, budgets.sendQuoteMaxAgeMs);
       const price = leg.orderSide === 'buy' ? quote.ask : quote.bid, bound = leg.priceBound ?? null;
       orderRules?.checkLeadBudget(job, leg, () => legNotional({ ...leg, quote }), quote);
       const posting = leg.index === 0 && leg.orderType === 'local-chase';
@@ -1649,9 +1683,31 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const { baseline, positionMode } = checkLegAccount({ ...leg, quantity: unfilledOf(job, leg.index) }, snapshot, job.action, own);
       if (cmp(baseline, expectedPosition(job, leg.index)) !== 0 || positionMode !== leg.positionMode) reject('position_changed', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 持仓已变化，请重新预览`, 409);
     }
+    const books = checks.map(check => check.quote);
+    const execution = protectedPair ? orderRules?.checkExecution?.(job, [books[0]!, books[1]!]) : undefined;
     return {
-      books: checks.map(check => check.quote),
-      accountsValidUntil: hasVar ? Math.min(...checks.map(({ snapshot }) => snapshot.receivedAt)) + budgets.sendQuoteMaxAgeMs : undefined,
+      books,
+      execution: execution && {
+        ...execution,
+        verify() {
+          execution.verify();
+          const latest = books.map(book => orderRules?.latestQuote?.(book) ?? book);
+          if (latest.every((book, i) => book === books[i])) return;
+          if (!sameQuoteWindow(latest, budgets.pairQuoteWindowMs)) reject('quote_window', '签名期间两所盘口已不同窗', 409);
+          for (const leg of job.legs) {
+            const quote = latest[leg.index]!;
+            checkBook(quote, now(), budgets.sendQuoteMaxAgeMs);
+            orderRules?.checkLeadBudget(job, leg, () => legNotional({ ...leg, quote }), quote);
+          }
+          const revised = orderRules?.checkExecution?.(job, [latest[0]!, latest[1]!]);
+          if (!revised || (job.action === 'open'
+            ? cmp(execution.limit, revised.limit) > 0 || cmp(execution.limit, revised.worst) < 0
+            : cmp(execution.limit, revised.limit) < 0 || cmp(execution.limit, revised.worst) > 0)) {
+            reject('price_moved', '签名期间可成交价格已变化，原限价不再满足价差条件', 409);
+          }
+        },
+      },
+      accountsValidUntil: hasVar || protectedPair ? Math.min(...checks.map(({ snapshot }) => snapshot.receivedAt)) + budgets.sendQuoteMaxAgeMs : undefined,
     };
   }
   /**
@@ -1777,7 +1833,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         return current;
       },
       binding: () => bindingStillValid(leg),
-      recordPrepared: () => event(job.id, 'operation-prepared', { op: op.id, leg: index, quantity: request.quantity }),
+      recordPrepared: () => event(job.id, 'operation-prepared', { op: op.id, leg: index, quantity: request.quantity, ...evidence?.execution?.detail }),
     });
     let report: OrderReport | null = null, strategyId: string | null = null, failure: unknown = null;
     // Connectors wrap guard errors. Preserve a pre-send reason only if they confirm no write was sent.
@@ -1807,6 +1863,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         }
         try {
           for (const book of evidence.books) checkBook(book, at, budgets.sendQuoteMaxAgeMs);
+          evidence.execution?.verify();
           if ((index === 0 || evidence.recovery) && isPair(current)) {
             for (const leg of current.legs) {
               const connector = venues.get(leg.venue);
@@ -1818,9 +1875,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
           }
         }
         catch (error) {
-          if (index === 0 && current.market === 'native' && error instanceof ContractError
-            && pairs.native.orders?.leadEndCode(error.code) === 'native_quote') {
-            beforeSendReason = 'quote_unavailable';
+          if (index === 0 && current.market === 'native' && error instanceof ContractError) {
+            if (pairs.native.orders?.leadEndCode(error.code) === 'native_quote') beforeSendReason = 'quote_unavailable';
+            if (error.code === 'price_moved') beforeSendReason = 'price_moved';
+            if (error.code === 'native_budget') beforeSendReason = 'pre_send_transient';
           }
           throw new VenueError('not-sent', error instanceof Error ? error.message : '盘口已失效');
         }
@@ -1863,6 +1921,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       return current.state as OpState;
     });
     if (settled === 'open' && report?.status === 'acknowledged') await reconcile(job, readOp(op.id));
+    // One immediate follow-up per initial order. Polling still owns unresolved
+    // evidence and later attempts; no wake on a query, cancellation or retry.
+    if (attemptOf(op) === 0) wakeNative(job);
   }
   type AckCheck = { report: StrategyReport } | { orphan: string } | { unread: string };
   /**
@@ -2503,7 +2564,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   /** The lead's next order: a market or limit lead sends the batch whole, a local chase posts it at its target price. */
   async function sendLead(job: Job, evidence: SendEvidence, batch: number, attempt: number, quantity = (job.batches ?? [job.legs[0].quantity])[0] as string): Promise<void> {
     const lead = job.legs[0];
-    await send(job, 0, quantity, attempt, { batch, price: lead.orderType === 'local-chase' ? chaseTarget(lead, evidence.books[0]) : null, evidence });
+    await send(job, 0, quantity, attempt, { batch, price: lead.orderType === 'local-chase' ? chaseTarget(lead, evidence.books[0]) : evidence.execution?.limit ?? null, evidence });
   }
   /** The job's lead order still resting at the venue (a strategy is handled by its own paths). */
   const restingLeadOrder = (jobId: string): Operation | undefined => legOps(jobId, 0).find(item => item.state === 'open' && !isStrategy(item));
@@ -2699,6 +2760,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     }
     const gap = sub(leadExposure, hedgeExposure);
     const unit = pairExposure.unit(job.legs[0].symbol);
+    if (isZero(gap) && job.market === 'native' && job.legs[0].nativeLead?.tif === 'fok' && cmp(filled(0), job.legs[0].quantity) !== 0) {
+      finish(job, 'attention', 'FOK 首腿发生异常部分成交，已按回报对冲，请核对委托与持仓');
+      return;
+    }
     if (isZero(gap)) {
       // Level but short of the plan (an IOC partly filled, a chase or batches cut off): say how far it got.
       const planned = exposure(job.legs[0].quantity, job.legs[0].instrument);
@@ -2875,7 +2940,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       ? ['旧版 Gate 任务，历史配平结果未核实，请按交易所实际成交复核', job.reason].filter(Boolean).join('。')
       : latePriceReject ? [job.reason, '原单后续已核实为价格保护拒单，首腿零成交。已转人工，不自动重发'].filter(Boolean).join('。') : job.reason;
     return {
-      id: job.id, endCode: job.endCode ?? null, market: marketOfJob(job), preset: !isPair(job) ? 'rebalance' as const : job.legs[0].venue === job.legs[1].venue ? 'same-exchange' as const : 'cross-exchange' as const,
+      id: job.id, endCode: job.endCode ?? null, ...(job.legs[0].nativeLead ? { nativeLead: job.legs[0].nativeLead } : {}), market: marketOfJob(job), preset: !isPair(job) ? 'rebalance' as const : job.legs[0].venue === job.legs[1].venue ? 'same-exchange' as const : 'cross-exchange' as const,
       rebalance: job.rebalance ? { method: job.rebalance.method } : null, group: job.group ?? null, peerHalt: job.peerHalt ?? null, leadSkipped: job.leadSkipped ? groupLegs?.[0].skipped ?? skippedOf(job) : null, leadDeviation: job.leadDeviation ?? null, action: job.action, status: job.status, reason, stopRequested: stopRequested(id), createdAt: job.createdAt, deadlineAt: job.deadlineAt, holdNewSends: job.holdNewSends,
       locked: !!db.prepare('SELECT 1 FROM locks WHERE job_id = ? LIMIT 1').get(id), acknowledgedAt: job.acknowledgedAt,
       /** A strategy create without an answer waits for adoption, a confirmation of not-created or a release. */
@@ -3004,7 +3069,14 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   };
   // The composition entry can lend these operations to a domain that journals intents on the same connection.
   const pairExecution = {
-    now, fence: write, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks, readInstrument, readQuote,
+    onNativeDispatch(listener?: (id: string) => void) { dispatch = listener; },
+    advanceNative: (id: string) => runSerialized(async () => {
+      if (!held || closed || retired || draining) return;
+      assertWriter();
+      const job = readJob(id);
+      if (job.market === 'native' && job.legs[0].nativeLead && !FINAL_JOB.has(job.status)) await progress(job);
+    }),
+    now, fence: write, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks, readInstrument, readQuote, readExecutionQuote,
     venueAvailable,
     recordedMarket: (id: string) => readJob(id).market,
     boundAccount(venue: Venue): AccountBinding | undefined {

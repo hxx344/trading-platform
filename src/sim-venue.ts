@@ -67,7 +67,7 @@ export class SimulatedVenue implements VenueConnector {
   }
 
   listInstrument(instrument: Omit<Instrument, 'venue'>, book: { bid: string; ask: string }): void {
-    this.instruments.set(instrument.symbol, { ...instrument, venue: this.venue });
+    this.instruments.set(instrument.symbol, { ...(this.venue === 'binance' || this.venue === 'bybit' ? { supportsFok: true as const } : {}), ...instrument, venue: this.venue });
     this.books.set(instrument.symbol, { ...book, ageMs: 0, complete: true, sequence: 1 });
   }
   setBook(symbol: string, change: Partial<Omit<Book, 'sequence'>>): void {
@@ -336,9 +336,9 @@ export class SimulatedVenue implements VenueConnector {
       const takerPrice = request.side === 'buy' ? book.ask : book.bid;
       if (crossing) {
         const quantity = fault?.mode === 'partial' ? fault.filled ?? '0' : request.quantity;
-        if (cmp(quantity, '0') > 0) this.fill(order, quantity, takerPrice);
+        if (cmp(quantity, '0') > 0 && (request.timeInForce !== 'fok' || cmp(quantity, request.quantity) === 0)) this.fill(order, quantity, takerPrice);
       }
-      if ((request.type === 'market' || request.timeInForce === 'ioc') && order.status !== 'filled') { order.status = 'canceled'; order.updatedAt = this.clock(); }
+      if ((request.type === 'market' || request.timeInForce === 'ioc' || request.timeInForce === 'fok') && order.status !== 'filled') { order.status = 'canceled'; order.updatedAt = this.clock(); }
       return this.report(order);
     }, fault);
   }

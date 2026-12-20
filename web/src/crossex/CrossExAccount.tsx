@@ -458,7 +458,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
         </LazyBoundary>
       </> : <div className="cx-line">
         {VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> 股</span>)}
-        {extraSymbols.map(sym => <span key={sym}>{sym} 本模块 <b>{ownedMap[sym] ?? '0'}</b> 股</span>)}
+        {extraSymbols.map(sym => <span key={sym}>{sym} 本模块 <b>{ownedMap[sym] ?? '0'}</b> {vm.marketOnly ? parseSymbolInfo(sym)?.base ?? '标的单位' : '股'}</span>)}
       </div>}
       {showBalance && <BalanceBox key={state.job?.id ?? 'none'} vm={vm} state={state} residual={residual} />}
     </div>

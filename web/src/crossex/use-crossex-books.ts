@@ -12,21 +12,32 @@ function validBook(book: Book | null) {
     && !!book.bids.length === !!book.asks.length);
 }
 
-// Deribit 和 Aster 的推送、REST 共用序号。相同快照的请求时刻可能更新，序号不能倒退。
-export function newestChange(now: number, ...observations: (BookChange | undefined)[]) {
-  let newest: BookChange | undefined;
+// Deribit、Aster 的 REST 和 WS 使用同一原生序号。记录本轮起点，避免断流重置后
+// 上一轮仍在缓存的快照以较大序号抢占新盘，或以相同序号参与回退。
+type SeenChange = BookChange & { epochAt?: number };
+
+export function newestChange(now: number, ...observations: (SeenChange | undefined)[]) {
+  let newest: SeenChange | undefined;
   for (const c of observations) {
     if (!c || !/^\d{1,20}$/.test(c.id) || !Number.isSafeInteger(c.at) || c.at <= 0 || c.at > now + 1000) continue;
-    // 不按页面时钟淘汰序号，否则原先被拒的旧盘会在高序号过期时重新生效。
-    // 只有新快照的源时刻已跨过整个旧窗口，才允许重新建立序号基线。
-    if (newest && c.at <= newest.at - 6000) continue;
-    if (!newest || c.at >= newest.at + 6000 || BigInt(c.id) > BigInt(newest.id)
-      || (c.id === newest.id && (c.empty !== newest.empty ? c.empty : c.at > newest.at))) newest = c;
+    if (!newest) {
+      newest = c;
+      continue;
+    }
+    if (c.at < (newest.epochAt ?? 0) || c.at <= newest.at - 6000) continue;
+    if (c.at >= newest.at + 6000) {
+      newest = { ...c, epochAt: c.at };
+      continue;
+    }
+    if (BigInt(c.id) > BigInt(newest.id)
+      || (c.id === newest.id && (c.empty !== newest.empty ? c.empty : c.at > newest.at))) {
+      newest = newest.epochAt ? { ...c, epochAt: newest.epochAt } : c;
+    }
   }
   return newest;
 }
 
-export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0, spec?: BookSpec, previousRest?: BookSpec, seen?: BookChange) {
+export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0, spec?: BookSpec, previousRest?: BookSpec, seen?: SeenChange) {
   const recent = previousRest && now - previousRest.at < 30_000 ? previousRest : undefined;
   const expected = rest?.bookSpec ?? recent;
   const marketOnly = rest?.venue && !isTradingVenue(rest.venue);
@@ -42,7 +53,8 @@ export function displayBook(ws: Book | null, rest: Quote | null, now: number, wi
   }
   const invalidAt = Math.max(withdrawn, rest?.withdrawnAt ?? 0, rest?.bookSpec?.validAfter ?? 0, ws && !ws.bids.length ? ws.at : 0);
   const latest = newestChange(now, seen, ws?.change, rest?.change);
-  const fresh = (book: Book) => (!latest || (!latest.empty && book.change?.id === latest.id))
+  const fresh = (book: Book) => (!latest || (!latest.empty && book.change?.id === latest.id
+    && book.change.at >= (latest.epochAt ?? 0)))
     && book.at > 0 && book.at <= now + 1000 && now - book.at < 6000
     && book.bids.length > 0 && book.asks.length > 0;
   // 原生 REST 有源时刻时可取更新的同合约快照。请求时间不能抢占仍有效的 WS。
@@ -83,7 +95,7 @@ export function useCrossExBooks(
   // 断线只清快照，不能撤回校时或空盘证据，否则较早到达的 REST 会重新生效。
   const clockOffset = useRef(-Infinity);
   const withdrawn = useRef<Record<string, number>>({});
-  const changes = useRef<Record<string, BookChange | undefined>>({});
+  const changes = useRef<Record<string, SeenChange | undefined>>({});
   const knownSpecs = useRef<Record<string, BookSpec>>({});
   const restSpecs = useRef<Record<string, BookSpec>>({});
   const legA = pair?.legASymbol ?? legacyKoruSymbol('GATE');

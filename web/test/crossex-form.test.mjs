@@ -1619,6 +1619,26 @@ test('Deribit 和 Aster 撤盘或断线后，时间更新但序号较旧的 REST
     const reset = { ...rest, at: 66_001, change: { ...rest.change, at: 66_001 } };
     assert.equal(displayBook(null, reset, 66_200, 60_000, spec, spec, seen).book, reset);
     assert.equal(newestChange(66_200, reset.change, seen), reset.change);
+    for (const id of ['9007199254740991', lagging.change.id]) {
+      const current = { ...reset, change: { ...reset.change, id } };
+      const received = newestChange(66_200, seen, current.change, current.change);
+      assert.equal(received.epochAt, current.at);
+      const rerender = newestChange(66_200, received, lagging.change);
+      assert.equal(rerender.id, id);
+      const show = (w, q, epoch = rerender) => displayBook(w, q, 66_200, 60_000, spec, spec, epoch).book;
+      assert.equal(show(current, lagging), current);
+      assert.equal(show(null, lagging), null);
+      assert.equal(show(lagging, current), current);
+      assert.equal(show(lagging, null), null);
+      assert.equal(show(current, { ...lagging, change: { ...lagging.change, empty: true } }), current);
+      const advanced = { ...current, at: 66_002, change: { ...current.change, at: 66_002, id: '9007199254740992' } };
+      const after = newestChange(66_200, rerender, advanced.change);
+      assert.equal(after.epochAt, current.at);
+      assert.equal(show(null, lagging, after), null);
+      assert.equal(show(null, advanced, after), advanced);
+    }
+    assert.equal(newestChange(66_200, seen, { ...rest.change, at: 65_999 }), seen);
+    assert.equal(newestChange(66_200, seen, { ...rest.change, at: 66_000 }).epochAt, 66_000);
     const updated = { ...rest, change: { ...rest.change, id: '9007199254740994' } };
     assert.equal(display(null, updated, seen), updated);
     assert.equal(display(ws, { ...rest, halted: true }), null);

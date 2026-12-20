@@ -2257,6 +2257,12 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
       books.push('BINANCE', { ...snapshot, rpi: null, withdrawn: { gate: 0, hedge: 0, rpi: at } }, pair);
       await row('卖五', 2).filter({ hasText: '—' }).waitFor();
       await row('卖五', 1).getByText('5 BTC').waitFor();
+      flags.accountOffline = true;
+      await btn('刷新').click();
+      await page.locator('.cx-positions-panel').getByText('GATE_FUTURE_BTC_USDT 本模块 0 BTC').waitFor();
+      flags.accountOffline = false;
+      await btn('刷新').click();
+      await btn('展开详情').waitFor();
     }
     if (i === 0 || i === 2) await layout(page, i === 0 ? '1280-market-usdc' : '390-market-mixed');
     books.push('BINANCE', { ...snapshot, gate: null, withdrawn: { gate: at, hedge: 0, rpi: 0 } }, pair);

@@ -13,7 +13,7 @@ import {
 import { addressHash, type ExternalArbStore } from './store.ts';
 import { RH_HISTORY, rhStreamKey } from './rh-history.ts';
 import { SYMBOL_TARGETS } from './binance-sync.ts';
-import { isMorphoNonDebtCall } from './ethereum-sync.ts';
+import { isMorphoNonDebtCall, TokenAmount } from './ethereum-sync.ts';
 import { formatBridgeQty } from './types.ts';
 import type {
   DiscoveredSourceView,
@@ -395,10 +395,10 @@ function aggregateOnchainLegs(
   interface ProtoBucket {
     protocol: OnchainProtocol;
     txCount: number;
-    usdcNet: number;
-    apxNet: number;
-    apyNet: number;
-    susdatNet: number;
+    usdcNet: InstanceType<typeof TokenAmount>;
+    apxNet: InstanceType<typeof TokenAmount>;
+    apyNet: InstanceType<typeof TokenAmount>;
+    susdatNet: InstanceType<typeof TokenAmount>;
     matchedRealized: number;
     hasMatched: boolean;
     gasEth: number;
@@ -413,10 +413,10 @@ function aggregateOnchainLegs(
       b = {
         protocol,
         txCount: 0,
-        usdcNet: 0,
-        apxNet: 0,
-        apyNet: 0,
-        susdatNet: 0,
+        usdcNet: new TokenAmount(0),
+        apxNet: new TokenAmount(0),
+        apyNet: new TokenAmount(0),
+        susdatNet: new TokenAmount(0),
         matchedRealized: 0,
         hasMatched: false,
         gasEth: 0,
@@ -470,10 +470,10 @@ function aggregateOnchainLegs(
       const pb = getProto(tx.ccipFlagged ? 'ccip_bridge' : tx.protocol);
       pb.txCount += 1;
       if (tx.txStatus !== 0) {
-        pb.usdcNet += tx.usdcDelta;
-        pb.apxNet += tx.apxDelta;
-        pb.apyNet += tx.apyDelta;
-        pb.susdatNet += susdatDelta;
+        pb.usdcNet = pb.usdcNet.plus(tx.usdcDelta);
+        pb.apxNet = pb.apxNet.plus(tx.apxDelta);
+        pb.apyNet = pb.apyNet.plus(tx.apyDelta);
+        pb.susdatNet = pb.susdatNet.plus(susdatDelta);
       }
       pb.gasEth += tx.ethGasEth;
       if (tx.ethGasEth > 0) {
@@ -875,14 +875,15 @@ function aggregateOnchainLegs(
       note = '按仓位/NFT 关联核算单边及区间 LP 本金、撤出与手续费';
     }
 
+    const quantity = (value: InstanceType<typeof TokenAmount>) => isolated ? value.toNumber() : round2(value.toNumber());
     protocols.push({
       protocol: b.protocol,
       label: PROTOCOL_LABELS[b.protocol],
       txCount: b.txCount,
-      usdcNet: isolated ? b.usdcNet : round2(b.usdcNet),
-      apxNet: isolated ? b.apxNet : round2(b.apxNet),
-      apyNet: isolated ? b.apyNet : round2(b.apyNet),
-      susdatNet: isolated ? b.susdatNet : round2(b.susdatNet),
+      usdcNet: quantity(b.usdcNet),
+      apxNet: quantity(b.apxNet),
+      apyNet: quantity(b.apyNet),
+      susdatNet: quantity(b.susdatNet),
       matchedRealizedUsd: matchedOut,
       gasEth: round4(b.gasEth),
       gasUsd: b.gasEth === 0 ? 0 : (b.gasAllPriced ? round2(b.gasUsdSum) : null),
@@ -911,6 +912,7 @@ function aggregateOnchainLegs(
     });
   }
 
+  const bridge = protocols.find(p => p.protocol === 'ccip_bridge');
   return {
     protocols,
     txCount,
@@ -925,10 +927,10 @@ function aggregateOnchainLegs(
     },
     ccipIsolation: {
       txCount: ccipTxCount,
-      netStable: buckets.get('ccip_bridge')?.usdcNet ?? 0,
-      netApxUsd: buckets.get('ccip_bridge')?.apxNet ?? 0,
-      netApyUsd: buckets.get('ccip_bridge')?.apyNet ?? 0,
-      netSusdat: buckets.get('ccip_bridge')?.susdatNet ?? 0,
+      netStable: bridge?.usdcNet ?? 0,
+      netApxUsd: bridge?.apxNet ?? 0,
+      netApyUsd: bridge?.apyNet ?? 0,
+      netSusdat: bridge?.susdatNet ?? 0,
     },
     unmatchedSellCount,
     unmatchedLpExitCount,

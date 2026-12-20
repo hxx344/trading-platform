@@ -110,41 +110,42 @@ interface HistoryOptions {
 export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Promise<void> {
   const { account, market, snapshot } = target;
   const { store, lookbackStartMs, now, signal, budget } = opts;
-  const kinds = RH_HISTORY.map(kind => ({
-    kind, at: store.getCursor(rhStreamKey(snapshot, kind))?.lastAttemptAt ?? 0,
-  })).sort((a, b) => a.at - b.at);
-  for (const { kind } of kinds) {
-    if (signal?.aborted) return;
+  if (signal?.aborted) return;
+  // 同一合约先登记两条流水的目标。首个请求触发冷却时，另一条仍可在自动重试时按原窗口回补。
+  const queuedAt = now();
+  const kinds = RH_HISTORY.map(kind => {
     const streamKey = rhStreamKey(snapshot, kind);
     const prev = store.getCursor(streamKey);
-    const end = now();
-    if (prev && prev.cooldownUntil > end) return;
     const resume = store.historyResume(streamKey);
     // 空页令牌只保存尚未开始的回看目标，避免下次自动同步把手动 365 天缩回 180 天。
     const requested = Math.min(lookbackStartMs, resume?.fromMs ?? lookbackStartMs);
     const expanding = prev?.lastSuccessAt == null || requested < (prev.coveredFromMs ?? 0);
     const queueBackfill = () => store.saveHistoryResume(streamKey, {
-      fromMs: requested, untilMs: end, frontier: 0, page: '',
+      fromMs: requested, untilMs: queuedAt, frontier: 0, page: '',
     });
-    // 没有发请求就不改写上次已核实的状态、时间和数量。新流和扩窗仍须排队。
     const needsTarget = expanding && (!resume || requested < resume.fromMs);
-    if (budget.remaining <= 0 && !needsTarget) continue;
-    const state: SyncCursorRecord = {
+    const pending: SyncCursorRecord = {
       streamKey, venue: 'rh-lighter', strategy: 'ant-arb',
       walletHash: snapshot.walletHash, accountRef: snapshot.accountRef,
       cursorMs: prev?.cursorMs ?? 0, coveredFromMs: prev?.coveredFromMs ?? 0, cursorBlock: 0,
-      lastAttemptAt: budget.remaining > 0 ? end : prev?.lastAttemptAt ?? 0, lastSuccessAt: prev?.lastSuccessAt ?? null,
-      truncated: false, status: 'partial', cooldownUntil: 0, recordCount: 0,
-      errorSummary: '流水尚未核完',
+      lastAttemptAt: prev?.lastAttemptAt ?? 0, lastSuccessAt: prev?.lastSuccessAt ?? null,
+      truncated: expanding, status: 'partial', cooldownUntil: 0, recordCount: prev?.recordCount ?? 0,
+      errorSummary: expanding ? '等待回补' : '本轮尚未读取增量，保留上次同步结果',
     };
-    if (budget.remaining <= 0) {
-      store.upsertCursor({ ...state, truncated: true, errorSummary: '本轮页数已用完，等待回补' });
-      queueBackfill();
-      continue;
-    }
+    // 未轮到的旧流保留上次覆盖、数量及排队顺序，不能用旧水位证明本轮增量完整。
+    if (!prev || prev.status === 'ok' || (needsTarget && prev.status === 'partial')) store.upsertCursor(pending);
+    if (needsTarget) queueBackfill();
+    return { kind, streamKey, prev, resume, requested, expanding, queueBackfill, pending };
+  }).sort((a, b) => a.pending.lastAttemptAt - b.pending.lastAttemptAt);
+  if (kinds.some(k => (k.prev?.cooldownUntil ?? 0) > queuedAt)) return;
+  for (const { kind, streamKey, prev, resume, requested, expanding, queueBackfill, pending } of kinds) {
+    if (signal?.aborted || budget.remaining <= 0) return;
+    const end = now();
+    const state: SyncCursorRecord = {
+      ...pending, lastAttemptAt: end, recordCount: 0, truncated: false, errorSummary: '流水尚未核完',
+    };
     // 中断、限流或预算耗尽不能使尚未读完的历史变成下次增量同步的起点。
     store.upsertCursor(state);
-    if (needsTarget) queueBackfill();
     // 只有分页闭合才更新覆盖范围。临时读取失败仍可复用上次完整的水位。
     const incremental = prev && !expanding
       && prev.cursorMs <= end && prev.cursorMs > 0;

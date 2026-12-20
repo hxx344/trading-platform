@@ -6,6 +6,7 @@
 import { anySignal } from '../../../any-signal.mjs';
 import { APYX_CONTRACTS, COW_CONTRACTS, KYBER_DSLO_CONTRACTS } from '../../../apyx/contracts.ts';
 import { readJsonResponse } from '../../../vendor/response.mjs';
+import Decimal from '../../../vendor/decimal.mjs';
 import { errorSummary, isObj, round4, strOrNull } from '../types.ts';
 import { addressHash, type ExternalArbStore } from './store.ts';
 import { savePrefix } from './time-windows.ts';
@@ -28,6 +29,8 @@ const MAX_PAGES = 2;
 const REORG_OVERLAP_BLOCKS = 20;
 const SPACING_MS = 400;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
+// ERC-20 原始值为 uint256。先以十进制合并同交易转账，落账时再转换。
+export const TokenAmount = Decimal.clone({ precision: 100 });
 
 export const ETH_ARB_CONTRACTS = {
   apxUsd: APYX_CONTRACTS.apxUsd.toLowerCase(),
@@ -135,7 +138,7 @@ interface RawTokenTransfer {
   contractAddress: string;
   tokenSymbol: string;
   tokenDecimal: number;
-  value: number;
+  value: number | Decimal;
 }
 
 interface RawNormalTx {
@@ -170,12 +173,12 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function parseTokenAmount(rawValue: unknown, rawDecimals: unknown): number {
+function parseTokenAmount(rawValue: unknown, rawDecimals: unknown): Decimal {
   const dec = Number(rawDecimals);
-  const safeDec = Number.isFinite(dec) && dec >= 0 && dec <= 36 ? dec : 18;
+  const safeDec = Number.isInteger(dec) && dec >= 0 && dec <= 36 ? dec : 18;
+  if (typeof rawValue === 'string' && /^\d{1,78}$/.test(rawValue)) return new TokenAmount(rawValue + 'e-' + safeDec);
   const val = Number(rawValue);
-  if (!Number.isFinite(val)) return 0;
-  return val / (10 ** safeDec);
+  return new TokenAmount(Number.isFinite(val) ? val : 0).div(new TokenAmount(10).pow(safeDec));
 }
 
 function isCoreToken(contractAddress: string, tokenSymbol: string): boolean {
@@ -504,9 +507,10 @@ export function classifyAndBuildOnchainTxs(input: {
       }
     }
   }
-  // 同时纳入调用上述协议的失败交易（仅计 Gas 成本）
+  // 无代币转账的 CCIP 调用和协议失败调用也可能消耗 Gas，沿用相同的钱包历史和活跃期门槛。
   for (const tx of input.normalTxs) {
-    if (includedHashes.has(tx.hash) || tx.isError === 0) continue;
+    if (includedHashes.has(tx.hash)) continue;
+    if (tx.isError === 0 && (tx.to !== ETH_ARB_CONTRACTS.ccipRouter || tx.from !== wallet)) continue;
     const inCoreWindow = coreHashes.size > 0 && tx.timeStamp >= minCoreTs - marginSec && tx.timeStamp <= maxCoreTs + marginSec;
     if (!hasPrior && !inCoreWindow) continue;
     if (
@@ -542,9 +546,7 @@ export function classifyAndBuildOnchainTxs(input: {
     const tsMs = tsSec * 1000;
     if (tsMs <= 0) continue;
 
-    let usdcDelta = 0;
-    let apxDelta = 0;
-    let apyDelta = 0;
+    let stable = new TokenAmount(0), apx = new TokenAmount(0), apy = new TokenAmount(0), susdat = new TokenAmount(0);
     const otherFlows: Record<string, number> = {};
 
     for (const ev of list) {
@@ -552,22 +554,24 @@ export function classifyAndBuildOnchainTxs(input: {
       if (ev.from === wallet && ev.to === wallet) continue;
       const sign = ev.to === wallet ? 1 : ev.from === wallet ? -1 : 0;
       if (sign === 0) continue;
-      const signedVal = sign * ev.value;
+      const signedVal = new TokenAmount(ev.value).times(sign);
       if (STABLE_TOKEN_ADDRESSES.has(ev.contractAddress)) {
-        usdcDelta += signedVal;
+        stable = stable.plus(signedVal);
       } else if (ev.contractAddress === ETH_ARB_CONTRACTS.apxUsd) {
-        apxDelta += signedVal;
+        apx = apx.plus(signedVal);
       } else if (ev.contractAddress === ETH_ARB_CONTRACTS.apyUsd) {
-        apyDelta += signedVal;
+        apy = apy.plus(signedVal);
       } else if (ev.contractAddress === ETH_ARB_CONTRACTS.susdat) {
-        otherFlows.sUSDat = (otherFlows.sUSDat ?? 0) + signedVal;
+        susdat = susdat.plus(signedVal);
       } else {
         const sym = ev.tokenSymbol || ev.contractAddress.slice(0, 10);
-        if (sym !== 'sUSDat') otherFlows[sym] = (otherFlows[sym] ?? 0) + signedVal;
+        if (sym !== 'sUSDat') otherFlows[sym] = (otherFlows[sym] ?? 0) + signedVal.toNumber();
       }
     }
 
-    const susdatDelta = otherFlows.sUSDat ?? 0;
+    const usdcDelta = stable.toNumber(), apxDelta = apx.toNumber(), apyDelta = apy.toNumber();
+    const susdatDelta = susdat.toNumber();
+    if (susdatDelta) otherFlows.sUSDat = susdatDelta;
     const hasCoreDelta = Math.abs(apxDelta) > 1e-6 || Math.abs(apyDelta) > 1e-6 || Math.abs(susdatDelta) > 1e-6;
     const hasStableDelta = Math.abs(usdcDelta) > 1e-4;
 

@@ -615,6 +615,29 @@ describe('analytics page', { concurrency: 2 }, () => {
     }));
     assert.equal(mobileWalletsCheck.overflowX, 0, '390 视口下观察地址与同步页签不应横向溢出');
     assert.equal(mobileWalletsCheck.inlineStyles, 0, '390 视口下观察地址与同步页签不应存在内联 style=');
+    // 首次刷新时有来源先成功，但全局任务仍在运行。下一次轮询结束后才应刷新总览。
+    let polls = 0;
+    const overviewPolls = [];
+    await page.route(/\/api\/analytics\/external-arb\?range=/, async route => {
+      const response = await route.fetch();
+      const report = await response.json();
+      polls++;
+      if (polls === 1) {
+        report.syncState.inProgress = true;
+        report.syncState.lastSuccessAt = NOW_MS + 100;
+      }
+      await route.fulfill({ response, json: report });
+    });
+    page.on('request', request => {
+      if (request.url().includes('/api/analytics/overview?')) overviewPolls.push(polls);
+    });
+    const refreshed = page.waitForResponse(r => polls >= 2 && r.url().includes('/api/analytics/overview?') && r.ok());
+    await page.locator('[data-ext-sync-btn]').click();
+    await page.locator('[data-ext-sync-pill]').filter({ hasText: '同步中' }).waitFor();
+    await page.locator('[data-ext-feedback]').filter({ hasText: '已触发外部套利后台同步' }).waitFor();
+    await page.locator('[data-ext-feedback]').filter({ hasText: '本轮同步已结束' }).waitFor();
+    await refreshed;
+    assert.deepEqual(overviewPolls, [2]);
     assert.deepEqual(cspViolations, []);
   });
 });

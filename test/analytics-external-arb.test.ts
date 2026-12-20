@@ -1115,6 +1115,53 @@ test('存量 CCIP 按成功代币流动计数，保留小额与稳定币，区�
   assert.deepEqual(stable.warningsByStrategy['apyx-onchain-arb'], stable.warnings);
 });
 
+test('CCIP 浏览器流水中无转账的成功调用计 Gas，同笔与跨笔十进制抵消均不产生虚假净额', async t => {
+  const dir = makeTmpDir();
+  const store = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const common = { blockNumber: '10', timeStamp: String((NOW_MS - DAY_MS) / 1000) };
+  const transfers = [0.1, 0.2, -0.3].map((amount, i) => ({
+    ...common, hash: '0xone', logIndex: i, contractAddress: ETH_ARB_CONTRACTS.apxUsd,
+    from: amount < 0 ? SYNTH_WALLET_A : ETH_ARB_CONTRACTS.ccipApxPool,
+    to: amount < 0 ? ETH_ARB_CONTRACTS.ccipApxPool : SYNTH_WALLET_A,
+    value: wei(Math.abs(amount), 18), tokenDecimal: '18',
+  }));
+  let batch = 0;
+  const sync = () => syncEthereumAddress({
+    store, address: SYNTH_WALLET_A, dedupKeys: EMPTY_DEDUP, now: () => NOW_MS, spacingMs: 0,
+    getEthPriceUsd: () => 3000,
+    fetcher: async url => {
+      const action = new URL(String(url)).searchParams.get('action');
+      const txs = batch === 1 ? [{
+        ...common, hash: '0xgas', from: SYNTH_WALLET_A, to: ETH_ARB_CONTRACTS.ccipRouter,
+        gasPrice: '10000000000', gasUsed: '100000', isError: '0',
+      }] : [];
+      const tokens = batch === 0 ? transfers : batch === 1 ? []
+        : transfers.map((row, i) => ({ ...row, hash: '0xpart' + i }));
+      return jsonResp({ status: '1', result: action === 'txlist' ? txs : action === 'tokentx' ? tokens : [] });
+    },
+  });
+  const read = () => buildExternalArbReport({
+    store, storeError: null, range: '30d', nowMs: NOW_MS, inProgress: false, lastRunAt: NOW_MS,
+    globalCooldownUntil: 0, discoveredSources: [], dedupKeys: EMPTY_DEDUP,
+  }).report;
+  await sync();
+  assert.equal(read().apyxOnchainArb.ccipIsolation.txCount, 0);
+  assert.equal(read().apyxOnchainArb.onchainProtocols[0]!.apxNet, 0);
+  batch = 1;
+  await sync();
+  const gas = read();
+  assert.equal(gas.apyxOnchainArb.totalGasEth, 0.001);
+  assert.equal(gas.apyxOnchainArb.summary.netPnlUsd, -3);
+  assert.deepEqual(gas.warnings, []);
+  batch = 2;
+  await sync();
+  const net = read();
+  assert.equal(net.apyxOnchainArb.ccipIsolation.txCount, 3);
+  assert.equal(net.apyxOnchainArb.ccipIsolation.netApxUsd, 0);
+  assert.match(net.warnings.join(''), /流入与流出相抵/);
+});
+
 test('Morpho 直接提取 8 万存款和存入稳定币均不进借还周期，旧缓存与新增调用口径一致', async t => {
   const dir = makeTmpDir();
   const store = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));

@@ -256,7 +256,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
         : prev);
     }
     const advancedSuccess = lastSuccessAt !== null && lastSuccessAt !== prevSuccessAt;
-    if (finishedProgress || manualDone || advancedSuccess) {
+    if (manualDone || (pending === null && !inProgress && (finishedProgress || advancedSuccess))) {
       overviewRefreshRef.current();
     }
   }, [data, inProgress, lastSuccessAt]);

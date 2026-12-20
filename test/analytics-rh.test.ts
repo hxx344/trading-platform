@@ -298,6 +298,7 @@ test('RH 跨轮同毫秒边界的重复末页仍为缺口，不同成交号可�
 
 test('RH 23 个子账户共用 44 页，365 天扩窗保留排队目标，轮转不改写已核实进度', async t => {
   const accounts = new Set<string>();
+  let updated = false;
   const { coord, sync } = fixture(t, (path, q) => {
     if (path === 'account') return {
       code: 200, total: 23, accounts: Array.from({ length: 23 }, (_, i) => ({ ...account, account_index: i + 1 })),
@@ -305,6 +306,8 @@ test('RH 23 个子账户共用 44 页，365 天扩窗保留排队目标，轮转
     accounts.add(q.get('account_index')!);
     const index = Number(q.get('account_index'));
     return { code: 200, trades: [
+      ...(updated && index === 22 ? [{ ...closed, trade_id_str: '3', bid_account_id: index, timestamp: NOW + 1000 }] : []),
+      { ...closed, bid_account_id: index, trade_id_str: '2' },
       { ...closed, bid_account_id: index, timestamp: NOW - 300 * DAY },
       { ...closed, bid_account_id: index, trade_id_str: '1', timestamp: NOW - 400 * DAY },
     ], position_fundings: [] };
@@ -314,17 +317,48 @@ test('RH 23 个子账户共用 44 页，365 天扩窗保留排队目标，轮转
   const first = (await coord.readReport('90d')).report;
   assert.equal(first.syncState.hasTruncatedStreams, true);
   assert.equal(first.syncState.streams.filter(s => s.truncated).length, 2);
+  updated = true;
   await sync(180);
   assert.equal(accounts.size, 23);
   const second = (await coord.readReport('90d')).report;
   assert.equal(second.syncState.hasTruncatedStreams, false);
   const trades = second.syncState.streams.filter(s => s.streamKey.includes(':trades:'));
   assert.equal(trades.length, 23);
-  assert.ok(trades.every(s => s.coveredFromMs === NOW - 365 * DAY && s.status === 'ok'));
-  assert.equal(trades.filter(s => s.lastAttemptAt === NOW).length, 1);
+  assert.ok(trades.every(s => s.coveredFromMs === NOW - 365 * DAY));
+  const delayed = trades.filter(s => s.lastAttemptAt === NOW);
+  assert.equal(delayed.length, 1);
+  assert.equal(delayed[0]!.status, 'partial');
+  assert.equal(delayed[0]!.recordCount, 2);
+  assert.equal(second.antArb.summary.dataQuality, 'partial');
+  assert.equal(second.antArb.summary.tradeCount, 23);
+  assert.match(second.warnings.join(''), /尚未读取增量/);
   const all = (await coord.readReport('all')).report;
-  assert.equal(all.antArb.summary.tradeCount, 23);
+  assert.equal(all.antArb.summary.tradeCount, 46);
   assert.equal(all.antArb.summary.dataQuality, 'partial', '365 天仍不能代表全部');
+  await sync(180);
+  const third = (await coord.readReport('90d')).report;
+  assert.equal(third.antArb.summary.tradeCount, 24);
+  assert.equal(third.syncState.streams.find(s => s.streamKey === delayed[0]!.streamKey)?.status, 'ok');
+});
+
+test('RH 首个成交流限流时同合约资金费也登记 365 天目标，冷却后自动续补', async t => {
+  let limited = true;
+  const { coord, sync, advance, calls } = fixture(t, path => {
+    if (path === 'account') return { code: 200, total: 1, accounts: [account] };
+    if (path === 'trades') return limited ? new Response('busy', { status: 429 }) : { code: 200, trades: [] };
+    return { code: 200, position_fundings: [{ ...payment, timestamp: (NOW - 300 * DAY) / 1000 }] };
+  }, true);
+  await sync(365);
+  const first = (await coord.readReport('all')).report;
+  assert.equal(first.syncState.hasRateLimited, true);
+  assert.equal(first.syncState.streams.find(s => s.streamKey.includes(':positionFunding:'))?.lastAttemptAt, 0);
+  assert.ok(!calls.some(c => c.endsWith('/positionFunding')));
+  limited = false;
+  advance(60000);
+  await sync(180);
+  const recovered = (await coord.readReport('all')).report;
+  assert.equal(recovered.antArb.summary.fundingUsd, -1.25);
+  assert.equal(recovered.antArb.summary.dataQuality, 'complete');
 });
 
 test('RH 减仓缺盈亏、未知手续费与未返回资金费不能按零计入净额', async t => {

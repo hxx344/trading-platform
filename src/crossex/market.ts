@@ -20,7 +20,10 @@ export interface Rule {
   supportCross?: boolean;
 }
 type Level = [price: string, shares: string];
+export interface BookChange { id: string; at: number; empty: boolean }
 export interface Book {
+  // 仅对 REST 和 WS 共用原生序号的全量流传递，序号可能超过安全整数范围。
+  change?: BookChange;
   // 动态映射的页面推送附上原生代码，以便识别两次规格刷新之间的错配。
   native?: string;
   at: number;
@@ -32,6 +35,7 @@ export interface BookFrame {
   // 合并推送或背压可能跳过空盘帧，后续每帧仍须携带撤销证据。
   withdrawn: { gate: number; rpi: number; hedge: number };
   specs?: { gate?: BookSpec; hedge?: BookSpec };
+  changes?: { gate?: BookChange; hedge?: BookChange };
   // null 表示断源。双侧为空的快照表示该源时刻已撤销之前的深度。
   gate: Book | null; rpi: Book | null; hedge: Book | null;
 }
@@ -40,6 +44,9 @@ export interface BookSpec {
 }
 export interface Quote extends Book {
   bookTimeSource?: 'request';
+  markTimeSource?: 'request';
+  halted?: boolean;
+  fundingAt?: number;
   bookSpec?: BookSpec;
   withdrawnAt?: number;
   venue: Venue;
@@ -381,8 +388,11 @@ export function marketLoader(fetchImpl: typeof fetch) {
   function load(url: string, ttl: number, body?: unknown): Promise<Result | null> {
     if (ttl <= 0) return get(fetchImpl, url, body);
     const key = body ? url + JSON.stringify(body) : url;
+    // 大型原生目录和整盘响应及时释放。并发请求保留在途合并。
+    const now = Date.now();
+    for (const [id, entry] of cache) if (entry.until <= now) cache.delete(id);
     const hit = cache.get(key);
-    if (hit && hit.until > Date.now()) return hit.result;
+    if (hit) return hit.result;
     const entry = { until: Infinity, result: get(fetchImpl, url, body) };
     cache.set(key, entry);
     void entry.result.then(res => {
@@ -439,7 +449,10 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     const adapter = publicAdapter(venue);
     if (adapter) {
       q.bookSpec = await observeSpec(targetSymbol, null, contracts, ttl === 0);
-      if (!q.bookSpec) errors.push('原生合约或数量规格不可用');
+      if (!q.bookSpec) {
+        q.withdrawnAt = Date.now() + 1000;
+        errors.push('原生合约或数量规格不可用');
+      }
       else {
         try {
           await adapter.quote(q, q.bookSpec, (url, age) => load(url, ttl ? age : 0));
@@ -457,6 +470,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         }
         if (!wantFunding || (q.nextFunding !== null && q.nextFunding <= now)) {
           q.funding = q.nextFunding = null;
+          delete q.fundingAt;
         }
       }
       q.error = [...errors, READ_ONLY_MARKET].join('、');

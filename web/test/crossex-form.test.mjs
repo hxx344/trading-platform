@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_REBALANCE_CONFIG, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
-import { displayBook, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
+import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
 import {
   activePairOfDraft, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
@@ -1595,4 +1595,33 @@ test('Gate 规格撤销界限同时约束 RPI，普通盘空侧不撤销独立�
   assert.equal(displayBook(old, { ...quote, bookSpec: restSpec }, 15500, 14000, wsSpec).book, null);
   assert.equal(displayBook(old, null, 17500, 14000, wsSpec, restSpec).book, null);
   assert.equal(displayBook(old, null, 17500, 14000, restSpec, restSpec).source, 'WS');
+});
+
+test('Deribit 和 Aster 撤盘或断线后，时间更新但序号较旧的 REST 不得回填', () => {
+  for (const venue of ['DERIBIT', 'ASTER']) {
+    const spec = { native: 'BTC', at: 59_900, value: '1' };
+    const change = { at: 60_000, id: '9007199254740993', empty: false };
+    const ws = { at: change.at, native: 'BTC', change, bids: [['100', '1']], asks: [['101', '1']] };
+    const rest = { ...ws, at: 60_001, venue, bookSpec: spec, change: { ...change, at: 60_001, id: '9007199254740992' } };
+    const display = (w, q, seen) => displayBook(w, q, 60_300, 0, spec, spec, seen).book;
+    assert.equal(display(ws, rest), ws);
+    assert.equal(display(null, rest, change), null);
+    const empty = { ...ws, bids: [], asks: [], change: { ...change, empty: true } };
+    const seen = newestChange(60_200, empty.change, rest.change);
+    assert.equal(display(empty, rest), null);
+    assert.equal(display(null, { ...rest, change }, seen), null);
+    const updated = { ...rest, change: { ...rest.change, id: '9007199254740994' } };
+    assert.equal(display(null, updated, seen), updated);
+    assert.equal(display(ws, { ...rest, halted: true }), null);
+    assert.equal(display(ws, { ...rest, bookSpec: undefined }), null);
+  }
+});
+
+test('Lighter 新标记不能延长旧 WS 预估有效期', () => {
+  const q = { venue: 'LIGHTER', mark: '100', markAt: 39_500, funding: '0.000123', fundingAt: 20_000, nextFunding: 60_000 };
+  assert.equal(quoteView(q, 39_999).rate, '0.0123%');
+  const expired = quoteView(q, 40_000);
+  assert.equal(expired.expired, false);
+  assert.equal(expired.rate, '—');
+  assert.equal(expired.next, null);
 });

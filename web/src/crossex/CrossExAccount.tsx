@@ -313,7 +313,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
     return <section className="panel cx-positions-panel cx-positions-compact" data-positions-compact="true">
       <div className="cx-compact-strip">
         <div className="cx-compact-title">
-          <h2>当前持仓情况</h2>
+          <h2>{vm.marketOnly ? 'KORU 持仓（不含只读腿）' : '当前持仓情况'}</h2>
           <span className="cx-thermo-pill cx-thermo-pill-normal">{pairTitle}</span>
         </div>
         <div className="cx-compact-kpis">
@@ -353,16 +353,17 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
       </div>
     </div>
     <div className="panel-body">
+      {vm.marketOnly && <p className="muted">持仓仅列已跟踪合约，未查询只读腿仓位。配对、残腿和盈亏摘要仅统计 KORU 三腿。</p>}
       {account ? <>
         <div className="cx-metrics cx-positions-metrics">
           <HistoryMetric
             name="账户净值 / 可用保证金"
-            value={num(account.equity, 2) + ' USDT'}
-            note={'可用 ' + num(account.available, 2) + ' USDT'}
+            value={num(account.equity, 2) + (vm.marketOnly ? ' USD' : ' USDT')}
+            note={'可用 ' + num(account.available, 2) + (vm.marketOnly ? ' USD' : ' USDT')}
           />
           <HistoryMetric
             name="初始 / 维持保证金"
-            value={num(account.initialMargin, 2) + ' / ' + num(account.maintenanceMargin, 2) + ' USDT'}
+            value={num(account.initialMargin, 2) + ' / ' + num(account.maintenanceMargin, 2) + (vm.marketOnly ? ' USD' : ' USDT')}
             tone={account.openBlocked ? 'warn' : undefined}
             note={'IMR ' + imrText + ' · MMR ' + mmrText}
           />

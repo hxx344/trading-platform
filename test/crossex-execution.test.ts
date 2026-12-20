@@ -336,6 +336,10 @@ test('CrossEx 凭据撤销、账户锁被其他实例持有和换 UID 都不能�
 test('CrossEx 杠杆只能逐腿修改，拒绝与结果未知区分，原号重试不再次提交，回读后放行', async t => {
   const f = await fixture(t);
   const config = { venue: 'BINANCE', leverage: '18', expectedLeverage: '20', uid: '42' };
+  for (const symbol of ['', 'bad', null, [], 'ASTER_FUTURE_BTC_USDT', 'ASTER_FUTURE_牛来_USDT']) {
+    await assert.rejects(f.send('leverage', { ...config, symbol }), /合约或账户身份无效/);
+  }
+  assert.equal(f.flags.setCalls, 0);
   f.flags.setting = 'reject';
   await assert.rejects(f.send('leverage', config, 'lev-rej'), /拒绝/);
   assert.equal(f.service.status('leverage', 'lev-rej', subject).state, 'rejected');

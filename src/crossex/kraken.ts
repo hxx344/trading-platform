@@ -100,7 +100,7 @@ export const kraken: PublicAdapter = {
       const t = row(data.ticker);
       requireData(t.symbol === native && t.tag === 'perpetual' && typeof t.pair === 'string'
         && t.pair.toUpperCase() === native.slice(3, -3) + ':USD');
-      if (t.suspended === true || t.postOnly === true) { q.withdrawnAt = at; return; }
+      if (t.suspended === true || t.postOnly === true) { q.withdrawnAt = at; q.halted = true; return; }
       requireData(t.suspended === false && t.postOnly === false);
       q.mark = amount(t.markPrice);
       q.markAt = at;

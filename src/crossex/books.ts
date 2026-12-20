@@ -3,7 +3,7 @@ import { isObject } from '../contracts.ts';
 import type { ModuleSse } from '../module-routes.ts';
 import { needsBookSpec, sameSpec } from './book-spec.ts';
 import { bybitUpdate, InvalidBybitDepth, type BybitBook } from './bybit-book.ts';
-import { bookDepth, bybitNative, GATE_SIZE_HEADERS, loadBookMultiplier, marketLoader, publicAdapter, type Book, type BookFrame, type BookSpec } from './market.ts';
+import { bookDepth, bybitNative, GATE_SIZE_HEADERS, loadBookMultiplier, marketLoader, publicAdapter, type Book, type BookChange, type BookFrame, type BookSpec } from './market.ts';
 import { isMarketSupportedVenue, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
 import type { MarketSupportedVenue, ShortVenue } from './types.ts';
 
@@ -105,6 +105,7 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
   const bybitSymbol = bybitNative(base, quote);
   const bybitTopic = `orderbook.50.${bybitSymbol}`;
   let ws: WebSocket | undefined, book: Book | null = null;
+  let change: BookChange | undefined;
   let lastSequence = -1n, lastUpdate = -1n, lastAt = 0, withdrawn = 0;
   let subscribed: string | undefined, connectedSpec: Spec | undefined;
   let deadline = 0, retry = 1000, retryAt = 0;
@@ -156,7 +157,7 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
           next = update(event.data, received, current);
         } catch {
           // 序列缺口或校验失败时整本作废，下一连接必须重新取快照。
-          withdrawn = Math.max(withdrawn, received, lastAt);
+          withdrawn = Math.max(withdrawn, received + 1000, lastAt);
           return disconnect();
         }
       } else if (source === 'BYBIT') {
@@ -189,6 +190,7 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
       lastAt = next.book.at;
       meta.latestAt = Math.max(meta.latestAt, lastAt);
       lastSequence = next.sequence;
+      change = next.book.change;
       book = native ? { ...next.book, native } : next.book;
       if (book.bids.length) {
         retry = 1000;
@@ -197,6 +199,7 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
     };
   }
   return {
+    get change() { return change; },
     get withdrawn() { return Math.max(withdrawn, meta.changedAt); },
     read(now: number) {
       if (meta.spec && now - meta.spec.at >= 30_000) updateSpec(meta, null, now);
@@ -204,6 +207,7 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
         || (adapter && connectedSpec && meta.spec && !sameSpec(connectedSpec, meta.spec)))) {
         disconnect();
         lastSequence = -1n;
+        change = undefined;
         retryAt = now;
       }
       if (ws && now >= deadline) disconnect();
@@ -317,6 +321,10 @@ export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl
           now, short: client.short,
           legASymbol: client.legA, legBSymbol: client.legB,
           gate: gateBook, rpi: rpiBook, hedge: hedgeBook,
+          changes: {
+            gate: pA ? feeds.get(feedKey(pA.venue, client.legA))?.change : undefined,
+            hedge: pB ? feeds.get(feedKey(pB.venue, client.legB))?.change : undefined,
+          },
           specs: {
             gate: pA && isSupportedWsVenue(pA.venue) && pA.venue !== 'BINANCE' && pA.venue !== 'BYBIT'
               ? specs.get(feedKey(pA.venue, client.legA))?.spec ?? undefined : undefined,

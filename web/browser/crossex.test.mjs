@@ -2160,6 +2160,7 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
     ['LIGHTER', 'BTC', 'USDC', 'BTC:1'],
     ['ASTER', '牛来', 'USDT', '牛来USDT'],
     ['KRAKEN', 'BTC', 'USD', 'PF_XBTUSD'],
+    ['GATE', 'BTC', 'USDT', 'BTC_USDT'],
   ].map(([venue, base, quote, native]) => ({
     venue, symbol: venue + '_FUTURE_' + base + '_' + quote, base, quote, native,
     maxLimit: '100', maxMarket: '100', supportCross: true,
@@ -2190,7 +2191,7 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
     await page.getByLabel(title + ' 搜索合约').fill(item.base);
     const legs = page.getByLabel(title + ' 合约');
     await legs.selectOption(item.symbol);
-    assert.match(await legs.locator('option:checked').innerText(), /仅供查看行情/);
+    if (item.venue !== 'GATE') assert.match(await legs.locator('option:checked').innerText(), /仅供查看行情/);
   }
   const btn = name => page.getByRole('button', { name, exact: true });
   await page.goto(site.origin + '/#/crossex');
@@ -2199,7 +2200,7 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
   page.on('request', request => {
     if (request.method() === 'POST' && request.url().includes('/api/crossex/')) posts.push(request.url());
   });
-  for (const [i, j] of [[0, 1], [1, 0], [2, 3], [3, 2]]) {
+  for (const [i, j] of [[0, 1], [1, 0], [2, 3], [3, 2], [0, 4]]) {
     const a = items[i], b = items[j];
     await btn('自定义').click();
     if (i % 2) await btn('互换两条腿').click();
@@ -2216,11 +2217,12 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
     await page.getByText(/当前组合仅供查看行情，未开放下单/).waitFor();
     await panel.getByText('REST 回退').first().waitFor();
     assert.equal(await page.locator('.cx-ticket, .cx-risk, .cx-dividend, .cx-summary').count(), 0);
-    if (i === 0) {
+    if (i === 0 && j === 1) {
       await panel.getByText('连续结算').waitFor();
       await panel.getByText(/8 小时 资金费率 0\.02%/).waitFor();
       await panel.getByText(/请求 \d\d:/).waitFor();
       await btn('展开详情').click();
+      await page.getByText(/未查询只读腿仓位/).waitFor();
       await page.locator('.cx-rebalance').getByText(/当前组合只读/).waitFor();
       assert.equal(await btn('一键立即对齐').count(), 0);
       assert.equal(await page.locator('.cx-pos-table').getByText(/DERIBIT_FUTURE|LIGHTER_FUTURE/).count(), 0);
@@ -2242,10 +2244,16 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
       bids: [['10', '0.00000001'], ['9', '2'], ['8', '3'], ['7', '4'], ['6', '5']],
       asks: [['11', '1'], ['12', '2'], ['13', '3'], ['14', '4'], ['15', '5']],
     });
-    const snapshot = { gate: mk(a), hedge: mk(b), rpi: null, specs: { gate: spec(a, at), hedge: spec(b, at) } };
+    const snapshot = { gate: mk(a), hedge: mk(b), rpi: j === 4 ? mk(b) : null, specs: { gate: spec(a, at), hedge: spec(b, at) } };
     books.push('BINANCE', snapshot, pair);
     await row('买一', 0).getByText('0.00000001 ' + a.base).waitFor();
     await row('卖五', 1).getByText('5 ' + b.base).waitFor();
+    if (j === 4) {
+      await row('卖五', 2).getByText('5 BTC').waitFor();
+      books.push('BINANCE', { ...snapshot, rpi: null, withdrawn: { gate: 0, hedge: 0, rpi: at } }, pair);
+      await row('卖五', 2).filter({ hasText: '—' }).waitFor();
+      await row('卖五', 1).getByText('5 BTC').waitFor();
+    }
     if (i === 0 || i === 2) await layout(page, i === 0 ? '1280-market-usdc' : '390-market-mixed');
     books.push('BINANCE', { ...snapshot, gate: null, withdrawn: { gate: at, hedge: 0, rpi: 0 } }, pair);
     await row('买一', 0).filter({ hasText: '—' }).waitFor();

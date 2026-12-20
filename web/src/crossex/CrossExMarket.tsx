@@ -19,7 +19,7 @@ function QuoteCard({ quote, now, long, label }: { quote: Quote; now: number; lon
   return <section className="cx-quote">
     <div className="cx-line">
       <h3 className={long ? 'cx-up' : 'cx-down'}>{title}</h3>
-      <small className={expired ? 'cx-warn' : 'muted'}>标记价 {expired ? '—' : formatDecimal(quote.mark, 12)} · {expired ? quote.markAt ? '已过期' : '暂无数据' : clock(quote.markAt)}</small>
+      <small className={expired ? 'cx-warn' : 'muted'}>标记价 {expired ? '—' : formatDecimal(quote.mark, 12)} · {expired ? quote.markAt ? '已过期' : '暂无数据' : (quote.markTimeSource === 'request' ? '请求 ' : '') + clock(quote.markAt)}</small>
     </div>
     <div className="cx-line">
       <span>{period && period + ' '}{quote.venue === 'LIGHTER' && '预估'}资金费率 <b>{rate}</b></span>
@@ -55,11 +55,11 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
       || Boolean(market.short.symbol && market.short.symbol !== legacyKoruSymbol(short))
     : Boolean(pair && (market.gate.symbol !== pair.legA.symbol || market.short.symbol !== pair.legB.symbol
       || market.gate.venue !== legAVenue || market.short.venue !== legBVenue));
-  const { frame, time, status, specs, restSpecs, withdrawn } = useCrossExBooks(short, now, !retired, mismatched ? null : market, bookPair);
+  const { frame, time, status, specs, restSpecs, withdrawn, changes } = useCrossExBooks(short, now, !retired, mismatched ? null : market, bookPair);
   const symA = bookPair?.legASymbol ?? legacyKoruSymbol('GATE');
   const symB = bookPair?.legBSymbol ?? legacyKoruSymbol(short);
-  const gate = displayBook(frame?.gate ?? null, mismatched ? null : market.gate, time, withdrawn.gate, specs[symA], restSpecs[symA]);
-  const hedge = displayBook(frame?.hedge ?? null, mismatched ? null : market.short, time, withdrawn.hedge, specs[symB], restSpecs[symB]);
+  const gate = displayBook(frame?.gate ?? null, mismatched ? null : market.gate, time, withdrawn.gate, specs[symA], restSpecs[symA], changes[symA]);
+  const hedge = displayBook(frame?.hedge ?? null, mismatched ? null : market.short, time, withdrawn.hedge, specs[symB], restSpecs[symB], changes[symB]);
   const switching = mismatched || gate.source === '规格待确认' || hedge.source === '规格待确认';
   const gateSide = legAVenue === 'GATE' ? gate : hedge;
   const rpi = gateSide.source === '规格待确认' ? gateSide : displayBook(frame?.rpi ?? null, null, time, withdrawn.rpi);

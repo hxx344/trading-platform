@@ -31,7 +31,6 @@ import {
   isLegacyExecution,
   isLegacyKoruPair,
   isLegacyVenue,
-  isValidCrossExSymbol,
   isVenue,
   legacyKoruPair,
   legacyKoruSymbol,
@@ -1270,9 +1269,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       const venue = isVenue(body.venue) ? body.venue : undefined;
       if (venue && !isTradingVenue(venue)) throw conflict(READ_ONLY_MARKET);
       const target = body.leverage;
-      const requestedSymbol = typeof body.symbol === 'string' && isValidCrossExSymbol(body.symbol)
-        ? body.symbol
-        : (venue && isLegacyVenue(venue) ? legacyKoruSymbol(venue) : undefined);
+      const requestedSymbol = body.symbol === undefined && venue && isLegacyVenue(venue)
+        ? legacyKoruSymbol(venue) : typeof body.symbol === 'string' ? body.symbol : undefined;
       if (!venue || !requestedSymbol || parseSymbolInfo(requestedSymbol)?.venue !== venue ||
           typeof target !== 'string' || !/^[1-9]\d{0,2}$/.test(target) || !s.binding || body.uid !== s.binding.uid) {
         throw conflict('杠杆参数、合约或账户身份无效');

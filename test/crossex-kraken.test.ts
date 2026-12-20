@@ -189,12 +189,12 @@ test('CrossEx Kraken 断链或增量漏帧后撤盘，独立连接重新核对�
     assert.deepEqual(last().hedge?.bids, [['100', '0.0042']]);
     if (i === 2) break;
     const failureAt = Date.now();
-    if (i === 0) ws.push(delta({ checksum: 0, timestamp: iso(failureAt) }));
+    if (i === 0) ws.push(delta({ checksum: 0, timestamp: iso(failureAt + 900) }));
     else ws.onclose!();
     tick();
     assert(ws.closed);
     assert.equal(last().hedge, null);
-    if (i === 0) assert(last().withdrawn.hedge >= failureAt);
+    if (i === 0) assert(last().withdrawn.hedge >= failureAt + 900);
     tick(1000);
   }
 });

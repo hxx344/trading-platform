@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { sameSpec } from '../../../src/crossex/book-spec.ts';
-import type { Book, BookFrame, BookSpec, Market, Quote } from '../../../src/crossex/market.ts';
+import type { Book, BookChange, BookFrame, BookSpec, Market, Quote } from '../../../src/crossex/market.ts';
 import { legacyKoruSymbol } from '../../../src/crossex/pair.ts';
 import { isTradingVenue, type ShortVenue } from '../../../src/crossex/types.ts';
 
@@ -12,7 +12,18 @@ function validBook(book: Book | null) {
     && !!book.bids.length === !!book.asks.length);
 }
 
-export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0, spec?: BookSpec, previousRest?: BookSpec) {
+// Deribit 和 Aster 的推送、REST 共用序号。相同快照的请求时刻可能更新，序号不能倒退。
+export function newestChange(now: number, ...observations: (BookChange | undefined)[]) {
+  let newest: BookChange | undefined;
+  for (const c of observations) {
+    if (!c || !/^\d{1,20}$/.test(c.id) || !Number.isSafeInteger(c.at) || c.at > now + 1000 || now - c.at >= 6000) continue;
+    if (!newest || BigInt(c.id) > BigInt(newest.id)
+      || (c.id === newest.id && (c.empty !== newest.empty ? c.empty : c.at > newest.at))) newest = c;
+  }
+  return newest;
+}
+
+export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0, spec?: BookSpec, previousRest?: BookSpec, seen?: BookChange) {
   const recent = previousRest && now - previousRest.at < 30_000 ? previousRest : undefined;
   const expected = rest?.bookSpec ?? recent;
   const marketOnly = rest?.venue && !isTradingVenue(rest.venue);
@@ -23,8 +34,13 @@ export function displayBook(ws: Book | null, rest: Quote | null, now: number, wi
     || (spec && expected && !sameSpec(spec, expected) && now - spec.at < 30_000)) {
     return { book: null, source: '规格待确认', at: undefined };
   }
+  if (marketOnly && (!validSpec(rest?.bookSpec) || rest?.halted)) {
+    return { book: null, source: rest?.halted ? '暂停交易' : '规格不可用', at: rest?.withdrawnAt };
+  }
   const invalidAt = Math.max(withdrawn, rest?.withdrawnAt ?? 0, rest?.bookSpec?.validAfter ?? 0, ws && !ws.bids.length ? ws.at : 0);
-  const fresh = (book: Book) => book.at > 0 && book.at <= now + 1000 && now - book.at < 6000
+  const latest = newestChange(now, seen, ws?.change, rest?.change);
+  const fresh = (book: Book) => (!latest || (!latest.empty && book.change?.id === latest.id))
+    && book.at > 0 && book.at <= now + 1000 && now - book.at < 6000
     && book.bids.length > 0 && book.asks.length > 0;
   // 原生 REST 有源时刻时可取更新的同合约快照。请求时间不能抢占仍有效的 WS。
   const allowRest = !marketOnly || validSpec(rest?.bookSpec);
@@ -64,6 +80,7 @@ export function useCrossExBooks(
   // 断线只清快照，不能撤回校时或空盘证据，否则较早到达的 REST 会重新生效。
   const clockOffset = useRef(-Infinity);
   const withdrawn = useRef<Record<string, number>>({});
+  const changes = useRef<Record<string, BookChange | undefined>>({});
   const knownSpecs = useRef<Record<string, BookSpec>>({});
   const restSpecs = useRef<Record<string, BookSpec>>({});
   const legA = pair?.legASymbol ?? legacyKoruSymbol('GATE');
@@ -122,6 +139,9 @@ export function useCrossExBooks(
             if (spec && Number.isSafeInteger(spec.at) && spec.at <= frame.now + 1000 && spec.at >= (knownSpecs.current[bucket]?.at ?? 0)) {
               knownSpecs.current[bucket] = spec;
             }
+            if (key !== 'rpi') {
+              changes.current[bucket] = newestChange(frame.now, changes.current[bucket], frame.changes?.[key], book?.change);
+            }
             const at = frame.withdrawn?.[key];
             if (Number.isSafeInteger(at) && at <= frame.now + 1000) {
               withdrawn.current[bucket] = Math.max(withdrawn.current[bucket] ?? 0, at);
@@ -165,9 +185,11 @@ export function useCrossExBooks(
     if (quote.bookSpec && quote.bookSpec.at >= (restSpecs.current[quote.symbol]?.at ?? 0)) {
       restSpecs.current[quote.symbol] = quote.bookSpec;
     }
-    rememberWithdrawals(withdrawn.current, quote, local + clockOffset.current);
+    const time = local + clockOffset.current;
+    changes.current[quote.symbol] = newestChange(time, changes.current[quote.symbol], quote.change);
+    rememberWithdrawals(withdrawn.current, quote, time);
   }
-  return { frame, time: local + clockOffset.current, status, specs: knownSpecs.current, restSpecs: restSpecs.current, withdrawn: {
+  return { frame, changes: changes.current, time: local + clockOffset.current, status, specs: knownSpecs.current, restSpecs: restSpecs.current, withdrawn: {
     gate: withdrawn.current[buckets.gate] ?? 0,
     hedge: withdrawn.current[buckets.hedge] ?? 0,
     rpi: withdrawn.current[buckets.rpi] ?? 0,

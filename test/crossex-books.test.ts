@@ -944,6 +944,7 @@ for (const venue of ['DERIBIT', 'ASTER'] as const) {
     const read = () => feed.readQuoteBySymbol!(symbol, 'LONG', { fresh: true });
     const q = await read();
     assert.equal(q.bookSpec?.native, native);
+    assert.deepEqual(q.change, { at, id: '3', empty: false });
     assert.deepEqual(q.bids, [['100', deribit ? '0.7817' : '409']]);
     assert.equal(q.mark, '100.01');
     assert.equal(q.funding, deribit ? '-0.000000141' : '0.0001');
@@ -952,6 +953,20 @@ for (const venue of ['DERIBIT', 'ASTER'] as const) {
     assert.equal(q.capacityAt, 0);
     assert.equal(feed.isBookCurrent!(q), false);
     assert.match(q.error!, /仅供查看行情/);
+    if (deribit) {
+      const exponent = createMarket(async input => {
+        const res = await load(input);
+        if (!String(input).includes('get_order_book')) return res;
+        return new Response((await res.text()).replace('0.7817', '1.0e4'));
+      });
+      assert.equal((await exponent.readQuoteBySymbol!(symbol, 'LONG')).bids[0][1], '10000');
+      depth.state = 'closed';
+      const halted = await read();
+      assert.equal(halted.withdrawnAt, at);
+      assert.equal(halted.halted, true);
+      assert.equal(halted.bid, null);
+      depth.state = 'open';
+    }
     depth.asks = [];
     const empty = await read();
     assert.equal(empty.withdrawnAt, at);
@@ -1029,6 +1044,7 @@ for (const venue of ['DERIBIT', 'ASTER'] as const) {
     late({ data: frame(9, Date.now()) });
     tick(1200);
     assert.equal(a.last().gate, null);
+    assert.deepEqual(a.last().changes?.gate, { id: '3', at: at + 600, empty: true });
     assert.equal(sockets.length, 2);
     sockets[1].push(frame(4, at + 600));
     tick();

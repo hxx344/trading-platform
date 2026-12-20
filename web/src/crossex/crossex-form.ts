@@ -1109,13 +1109,15 @@ export interface LegFundingInfo {
 }
 
 // 只显示本合约可核对的标记和费率。Deribit 以 8 小时为报价口径，连续计费。
-export function quoteView(quote: Pick<Quote, 'venue' | 'mark' | 'markAt' | 'funding' | 'nextFunding' | 'bookSpec'>, now: number) {
+export function quoteView(quote: Pick<Quote, 'venue' | 'mark' | 'markAt' | 'funding' | 'nextFunding' | 'bookSpec' | 'fundingAt'>, now: number) {
   const spec = quote.bookSpec;
   const expired = !Number.isSafeInteger(quote.markAt) || quote.markAt <= 0 || quote.markAt > now + 1000
     || now - quote.markAt >= 12000 || Boolean(spec && (now - spec.at >= 30_000 || quote.markAt <= (spec.validAfter ?? 0)));
   const continuous = quote.venue === 'DERIBIT';
   const hourly = quote.venue === 'KRAKEN' || quote.venue === 'LIGHTER';
-  const next = !expired && !continuous && quote.nextFunding && Number.isSafeInteger(quote.nextFunding) && quote.nextFunding > now
+  const fundingCurrent = quote.fundingAt === undefined || (Number.isSafeInteger(quote.fundingAt)
+    && quote.fundingAt <= now + 1000 && now - quote.fundingAt < 20_000);
+  const next = !expired && fundingCurrent && !continuous && quote.nextFunding && Number.isSafeInteger(quote.nextFunding) && quote.nextFunding > now
     ? quote.nextFunding : null;
   const rate = !expired && quote.funding && /^-?\d+(?:\.\d+)?$/.test(quote.funding) && (continuous || next !== null)
     ? formatDecimal(new Decimal(quote.funding).times(100).toFixed(), 8) + '%' : '—';

@@ -145,10 +145,11 @@ export const lighter: PublicAdapter = {
       if (state.rate !== undefined && Math.floor(state.at / HOUR) === Math.floor(now / HOUR)) {
         q.nextFunding = (Math.floor(state.at / HOUR) + 1) * HOUR;
         q.funding = state.rate;
+        q.fundingAt = state.at;
       }
     }
     if (!q.mark && now - current.at < 12_000 && current.at <= now + 1000) {
-      try { q.mark = decimal(item.mark_price); q.markAt = current.at; } catch { /* 盘口可独立显示 */ }
+      try { q.mark = decimal(item.mark_price); q.markAt = current.at; q.markTimeSource = 'request'; } catch { /* 盘口可独立显示 */ }
     }
     if (!result || result.at > now + 1000 || now - result.at >= 6000) return;
     const book = row(result.data);
@@ -157,8 +158,11 @@ export const lighter: PublicAdapter = {
     q.bookTimeSource = 'request';
     const ids = new Set<string>();
     try {
-      const { bids, asks } = bookDepth(aggregate(book.bids, book.total_bids, spec, ids, true),
-        aggregate(book.asks, book.total_asks, spec, ids, false), '1');
+      const buy = aggregate(book.bids, book.total_bids, spec, ids, true);
+      const sell = aggregate(book.asks, book.total_asks, spec, ids, false);
+      // 满页且只见同一价位时没有完整档量，不能据此撤掉独立的实时盘。
+      if (Number(book.total_bids) && Number(book.total_asks) && (!buy.length || !sell.length)) return;
+      const { bids, asks } = bookDepth(buy, sell, '1');
       Object.assign(q, { at: result.at, bids, asks, bid: bids[0][0], ask: asks[0][0] });
     } catch {
       q.withdrawnAt = result.at;

@@ -10,7 +10,7 @@ const stream = (native: string) => `${native.toLowerCase()}@depth20@100ms`;
 
 // Deribit 对小价格和资金费使用科学计数法。只展开有界指数，仍保留原十进制精度。
 function expand(raw: unknown) {
-  return typeof raw === 'string' && /^-?\d{1,18}(?:\.\d{1,24})?[eE]-\d{1,2}$/.test(raw)
+  return typeof raw === 'string' && /^-?\d{1,18}(?:\.\d{1,24})?[eE][+-]?\d{1,2}$/.test(raw)
     ? new Decimal(raw).toFixed() : raw;
 }
 
@@ -41,13 +41,14 @@ function snapshot(spec: BookSpec, time: unknown, seq: unknown, bids: unknown, as
     });
   }
   try {
-    return { book: { at, ...bookDepth(side(bids), side(asks), '1') }, sequence };
+    return { book: { at, change: { id: seq, at, empty: false }, ...bookDepth(side(bids), side(asks), '1') }, sequence };
   } catch {
-    return { book: { at, bids: [], asks: [] }, sequence };
+    return { book: { at, change: { id: seq, at, empty: true }, bids: [], asks: [] }, sequence };
   }
 }
 
 function setBook(q: Quote, { book }: ReturnType<typeof snapshot>) {
+  q.change = book.change;
   if (!book.bids.length) q.withdrawnAt = book.at;
   else Object.assign(q, book, { bid: book.bids[0][0], ask: book.asks[0][0] });
 }
@@ -73,7 +74,14 @@ export const deribit: PublicAdapter = {
   async quote(q, spec, load) {
     const res = await load(`${DERIBIT}/get_order_book?instrument_name=${spec.native}&depth=20`, 1000);
     const d = result(res?.data);
-    requireData(d.instrument_name === spec.native && d.state === 'open');
+    requireData(d.instrument_name === spec.native);
+    if (d.state !== 'open') {
+      if (typeof d.state === 'string' && d.state) {
+        q.withdrawnAt = timestamp(d.timestamp);
+        q.halted = true;
+      }
+      return;
+    }
     setBook(q, snapshot(spec, d.timestamp, d.change_id, d.bids, d.asks));
     q.mark = decimal(expand(d.mark_price));
     q.markAt = timestamp(d.timestamp);

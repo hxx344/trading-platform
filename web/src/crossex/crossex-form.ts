@@ -1266,7 +1266,7 @@ export function summarizeLegFunding(
   if (activeLegs.length === 0) {
     return {
       summary: { kind: 'flat', netFee: null, tone: undefined, unselectedVenue: null },
-      note: '当前空仓，表内仅列已选场所实时资金费率 · ' + suffix,
+      note: 'KORU 三腿当前空仓，表内仅列已选场所实时资金费率 · ' + suffix,
     };
   }
   const unselected = activeLegs.find(leg => leg.status === 'unselected') ?? null;

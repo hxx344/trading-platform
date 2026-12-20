@@ -2651,6 +2651,7 @@ test('CrossEx 从价差打开只选合约，切换方向抛弃旧金额，目录
   await page.locator('.cx-instrument').getByText('多 Bybit').waitFor();
   await page.locator('.cx-pos-table').getByText(/2 \/ 0 ETH/).waitFor();
   await page.getByText('KORU 三腿配对与残腿').waitFor();
+  await page.locator('.cx-funding-strip').getByText(/KORU 三腿当前空仓/).waitFor();
   await page.locator('.cx-pos-table').getByText('Gate KORU').waitFor();
   assert.equal(await amount.inputValue(), '');
   assert.deepEqual(writes, []);

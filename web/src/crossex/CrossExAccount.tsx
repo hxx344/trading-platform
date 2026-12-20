@@ -202,8 +202,8 @@ function RiskThermometer({
     </div>}
     <div className="cx-funding-strip">
       {fs.kind === 'same-window' && fs.netFee !== null ? <span className="cx-funding-net">
-        同窗单期净预估 <b className={fs.tone && 'cx-' + fs.tone}>{formatDecimal(fs.netFee, 4, { signed: true })} USDT</b>
-      </span> : <b>资费口径</b>}
+        KORU 三腿同窗单期净预估 <b className={fs.tone && 'cx-' + fs.tone}>{formatDecimal(fs.netFee, 4, { signed: true })} USDT</b>
+      </span> : <b>KORU 三腿资费</b>}
       <small className="muted">{note}</small>
     </div>
   </div>;

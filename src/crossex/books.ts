@@ -80,6 +80,18 @@ export function parseBook(source: Exclude<Source, 'BYBIT'>, raw: unknown, multip
 type SocketFactory = (url: string, headers?: Record<string, string>) => WebSocket;
 type Spec = { at: number; value: string; decimalSize?: boolean };
 type SpecState = { spec: Spec | null; refreshAt: number; changedAt: number; latestAt: number };
+
+// 失效时撤销原盘，恢复时再撤销整段未知规格期间产生的帧。只有首次直接成功不设界限。
+function updateSpec(state: SpecState, next: Spec | null, now: number) {
+  const previous = state.spec;
+  const recovered = !previous && state.changedAt > 0;
+  if (!next || recovered || (previous && (previous.value !== next.value || previous.decimalSize !== next.decimalSize
+    || now - previous.at >= 30_000))) {
+    state.changedAt = Math.max(now, state.latestAt, state.changedAt);
+  }
+  state.spec = next;
+}
+
 function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, meta: SpecState) {
   const info = parseSymbolInfo(targetSymbol);
   const base = info?.base ?? 'KORU';
@@ -185,8 +197,8 @@ function subscribe(source: Source, targetSymbol: string, socket: SocketFactory, 
       if (!ws && now >= retryAt) {
         try { connect(now); } catch { disconnect(); }
       }
-      const multiplier = meta.spec;
-      if (!multiplier || (book && book.at <= meta.changedAt) || now - multiplier.at >= 30_000) {
+      if (meta.spec && now - meta.spec.at >= 30_000) updateSpec(meta, null, now);
+      if (!meta.spec || (book && book.at <= meta.changedAt)) {
         book = null;
         return null;
       }
@@ -229,16 +241,12 @@ export function createBookStream(socket: SocketFactory = nativeSocket, fetchImpl
       void loadBookMultiplier(venue, fetchImpl, targetSymbol).then(value => {
         const done = Date.now();
         // Gate 普通盘与 RPI 共用规格。异步更新时即设撤销界限，防止下一次 publish 前旧帧按新乘数换算。
-        if (current.spec && (current.spec.value !== value.value || current.spec.decimalSize !== value.decimalSize
-          || done - value.at >= 30_000)) {
-          current.changedAt = Math.max(done, current.latestAt, current.changedAt);
-        }
-        current.spec = value;
+        updateSpec(current, done - value.at >= 30_000 ? null : value, done);
         current.refreshAt = Math.max(done + 1000, Math.min(done + 15_000, value.at + 15_000));
       }, () => {
-        if (current.spec) current.changedAt = Math.max(Date.now(), current.latestAt, current.changedAt);
-        current.spec = null;
-        current.refreshAt = Date.now() + 3000;
+        const done = Date.now();
+        updateSpec(current, null, done);
+        current.refreshAt = done + 3000;
       });
     }
     const key = feedKey(source, targetSymbol);

@@ -178,8 +178,14 @@ test('CrossEx 规格不可用时不猜张数，慢页背压不拖累正常页，
   assert.equal(page.last().gate, null);
   assert.equal(page.last().rpi, null);
   spec.quanto_multiplier = '0.1';
+  assert.equal(page.last().withdrawn.gate, at);
   tick(5000);
   await setImmediate();
+  const recovered = Date.now();
+  normal.push(gate(2, recovered - 100));
+  tick();
+  assert.equal(page.last().gate, null);
+  assert.equal(page.last().withdrawn.gate, recovered);
   normal.push(gate(2, Date.now()));
   tick();
   assert.deepEqual(page.last().gate?.bids, [['6.713', '17.8']]);
@@ -285,12 +291,19 @@ test('已连接的 Gate 两盘遇规格切换同时失效，按新乘数独立�
   spec.quanto_multiplier = '100';
   tick(2800);
   await setImmediate();
-  latest('futures.order_book').push(gate(8, unavailableAt));
+  const recoveredAt = Date.now();
+  latest('futures.order_book').push(gate(8, unavailableAt + 100));
+  latest('futures.rpi_order_book').push(gate(8, recoveredAt, true));
+  tick();
+  assert.equal(page.last().gate, null);
+  assert.equal(page.last().rpi, null);
+  assert.equal(page.last().withdrawn.gate, recoveredAt);
+  assert.equal(page.last().withdrawn.rpi, recoveredAt);
   latest('futures.rpi_order_book').push(gate(8, Date.now(), true));
   tick();
   assert.equal(page.last().gate, null);
   assert.equal(page.last().rpi?.bids[0][1], '17800');
-  assert.equal(page.last().withdrawn.rpi, unavailableAt);
+  assert.equal(page.last().withdrawn.rpi, recoveredAt);
 });
 
 const bybitFrame = (type: string, u: number, ts: number, b: string[][], a: string[][], seq = u * 27) =>
@@ -480,6 +493,11 @@ test('P1-13: books.ts 高 Age 乘数按源时间收紧刷新，且乘数过期�
   t.mock.timers.tick(1000);
   await setImmediate();
   assert.equal(specRequests, 2, '高 Age 乘数应在 1s 后刷新而非黑屏等待 15s');
+  const recoveredAt = Date.now();
+  ord.push(gate(50, recoveredAt - 1));
+  t.mock.timers.tick(200);
+  assert.equal(page.last().gate, null);
+  assert.equal(page.last().withdrawn.gate, recoveredAt);
 
   // 关键断言：之前在过期窗口推过的同序号 seq=50 帧未被吞掉，现在带新鲜时间可直接被接受！
   const freshAt = Date.now();

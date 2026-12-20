@@ -18,7 +18,8 @@ export interface PerpetualQuote {
   equityEvidence?: import('./perpetual-types.ts').EquityEvidence;
   fundingIntervalHoursUpdatedAt?: number; nextFundingAtUpdatedAt?: number;
   displayBase?: string; contractUnit?: string; collateralCurrency?: string; marketId?: number;
-  historyIdentity?: string | null; comparable?: boolean; assetClass?: string | null; identitySource?: string | null; identityVerified?: boolean | null;
+  historyIdentity?: string | null;
+  metricsIdentity?: string | null; comparable?: boolean; assetClass?: string | null; identitySource?: string | null; identityVerified?: boolean | null;
   listedAt?: number | null;
   delisting?: boolean; delistingAt?: number | null; takerFeeRate?: number | null; takerFeeAt?: number | null; takerFeeSource?: string | null;
 }

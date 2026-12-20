@@ -398,6 +398,7 @@ test('the first standby-only host ban survives a restart before any page request
   const first = fixture(t, { quotes, store, reader: async () => { throw Object.assign(Error('limited'), { status: 418, retryAfterMs: 120_000 }); } });
   first.service.warm(quotes); await first.service.collect(); await first.service.stop();
   const next = fixture(t, { quotes, store });
+  next.service.warm(quotes);
   next.advance(90_000); await next.service.collect(); assert.equal(next.calls(), 0);
   next.advance(30_000); await next.service.collect(); assert.equal(next.calls(), 1);
 });
@@ -411,4 +412,50 @@ test('standby selects at most twelve funding leaders and only eligible cross-ven
   assert.equal(plan.quotes.length, 28); assert.equal(plan.pairs.length, 12);
   assert.equal(plan.pairs[0].shortKey, 'gate:C13');
   assert.equal(perpetualWarmup(quotes, NOW + 301_000).pairs.length, 0);
+});
+
+test('a standby host ban is recovered even when all 500 registered slots belong to another host', async t => {
+  const store = memoryStore(), quotes = [quote('hyperliquid'), quote('entropy')];
+  for (let i = 0; i < 500; i++) {
+    const market = quote('gate', 'G' + i), identity = perpetualMetricsIdentity(market), key = 'gate:' + market.symbol;
+    const value = { ...result(), status: 'ready', fetchedAt: NOW, key, identity, exchange: 'gate', symbol: market.symbol };
+    store.saveContractMetrics({ key, identity, market, value, retryAt: NOW + 30_000, lastAccessAt: NOW });
+  }
+  const first = fixture(t, { quotes, store, reader: async () => { throw Object.assign(Error('limited'), { status: 429, retryAfterMs: 120_000 }); } });
+  assert.equal(first.service.metrics().cached, 500);
+  first.service.warm([quotes[0]]); await first.service.collect(); await first.service.stop();
+  const next = fixture(t, { quotes, store, now: NOW + 60_000 });
+  next.service.warm([quotes[1]]); await next.service.collect();
+  assert.equal(next.calls(), 0);
+  next.advance(60_000); await next.service.collect(); assert.equal(next.calls(), 1);
+});
+
+test('standby rejects a real reader bulk result predating relisting or a Gate face value change', async t => {
+  const quotes = [quote('bybit'), quote('gate', 'BTC_USDT')];
+  let f, calls = 0;
+  const reader = createPerpetualMetricsReader({ clock: () => f.now(), hostSpacingMs: 0, fetchImpl: async url => {
+    calls++;
+    return { ok: true, status: 200, json: async () => url.includes('bybit')
+      ? { retCode: 0, time: f.now(), result: { list: [{ symbol: 'BTCUSDT', turnover24h: '10', singleOpenInterestValue: '20' }] } }
+      : [{ contract: 'BTC_USDT', volume_24h_quote: '123', total_size: '100', mark_price: '50000' }] };
+  } });
+  f = fixture(t, { quotes, reader });
+  const gate = f.markets.get('gate:BTC_USDT');
+  gate.contractSize = .001;
+  f.service.warm(quotes); await f.service.collect(); await turn();
+  assert.equal(calls, 2);
+  f.advance(10_000);
+  f.markets.set('gate:BTC_USDT', { ...gate, contractSize: .01 });
+  f.markets.set('bybit:BTCUSDT', { ...quotes[0], listedAt: NOW + 5000 });
+  f.service.warm(quotes); await f.service.collect(); await turn();
+  assert.equal(calls, 2, 'no forced network bypass');
+  const stale = f.read();
+  for (const leg of Object.values(stale.legs)) {
+    assert.equal(leg.openInterest.value, null, leg.key);
+    assert.equal(leg.volume24h.value, null, leg.key);
+  }
+  f.advance(31_000); await f.service.collect(); await turn();
+  const fresh = f.read();
+  assert.equal(fresh.legs['bybit:BTCUSDT'].openInterest.value, 20);
+  assert.equal(fresh.legs['gate:BTC_USDT'].openInterest.value, 50000);
 });

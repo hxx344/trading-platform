@@ -4,6 +4,7 @@
 // - MAX_FUTURE_MS 与 withMarketMetadata 改为导出（原文件只在模块内用）；
 // - perpetualPriceIdentity 原从 lib/perpetual-price-history.ts 导入（该文件另引入页面的读取节流），这里只抄这一行函数。
 
+import { perpetualMetricsIdentity } from './perpetual-market-metrics.ts';
 import { confirmedListing } from './perpetual-price-history.ts';
 
 const priceIdentityCache = new WeakMap();
@@ -61,7 +62,7 @@ const FIELD_SPECS = fields.map(field => {
   };
 });
 const OPTIONAL_STRING_META_FIELDS = ['displayBase', 'contractUnit', 'collateralCurrency'];
-const streamValueFields = [...fields, 'base', 'quoteCurrency', 'multiplier', 'displayBase', 'contractUnit', 'collateralCurrency', 'historyIdentity', 'comparable', 'transport', ...catalogFields];
+const streamValueFields = [...fields, 'base', 'quoteCurrency', 'multiplier', 'displayBase', 'contractUnit', 'collateralCurrency', 'historyIdentity', 'metricsIdentity', 'comparable', 'transport', ...catalogFields];
 const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt', 'lastAt', 'fundingAt', 'fundingIntervalHoursUpdatedAt', 'nextFundingAtUpdatedAt', 'receivedAt', 'sourceTime'];
 const equityUnitTimes = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt'];
 const equityUnitTimeSet = new Set(equityUnitTimes);
@@ -72,7 +73,7 @@ const streamTimeSpecs = streamTimeFields.map(field => ({
   isEquityUnit: equityUnitTimeSet.has(field),
 }));
 const ranksAsEquity = quote => quote.base.startsWith('EQUITY:') && quote.comparable !== false;
-const historyIdentities = new WeakMap();
+const historyIdentities = new WeakMap(), metricIdentities = new WeakMap();
 // Funding evidence survives local quote copies and stays out of serialized frames.
 const fundingSources = Symbol('fundingSources');
 export const fundingRateSourceAt = quote => quote?.[fundingSources]?.fundingRate ?? null;
@@ -407,6 +408,17 @@ export function withMarketMetadata(quote, market, observedAt = quote.receivedAt)
   if (historyIdentity !== quote.historyIdentity) {
     if (classified === quote) classified = { ...quote };
     classified.historyIdentity = historyIdentity;
+  }
+  // Contract size and product metadata affect amount filters but not the
+  // durable price-history key. Propagate a directory-only change via SSE too.
+  let metricsIdentity = null;
+  if (historyIdentity) {
+    metricsIdentity = metricIdentities.get(market);
+    if (!metricsIdentity) { metricsIdentity = perpetualMetricsIdentity(market); metricIdentities.set(market, metricsIdentity); }
+  }
+  if (metricsIdentity !== quote.metricsIdentity) {
+    if (classified === quote) classified = { ...quote };
+    classified.metricsIdentity = metricsIdentity;
   }
   // Keep the optional listing generation separate from the durable eight-field
   // identity shared by depth, positions and historical readers.

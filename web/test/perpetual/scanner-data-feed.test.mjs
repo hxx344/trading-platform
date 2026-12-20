@@ -624,3 +624,26 @@ test('directory fingerprint changes on re-entry invalidate gathered pairs even w
   assert.equal(select(rows('v1')), first);
   assert.notEqual(select(rows('v2'))[0].identity, first[0].identity);
 });
+
+test('a Gate face value change alone withdraws the previous amount from the first re-entry report', async () => {
+  const { withMarketMetadata, createPerpetualChangedPatch } = await import('../../../src/vendor/perpetual-stream.mjs');
+  const q = { base: 'BTC', exchange: 'gate', symbol: 'BTC_USDT', quoteCurrency: 'USDT', multiplier: 1, receivedAt: NOW };
+  const market = { ...q, id: 'gate:BTC_USDT', contractSize: 0.001 };
+  const old = withMarketMetadata(q, market), next = withMarketMetadata(old, { ...market, contractSize: 0.01 });
+  assert.equal(old.historyIdentity, next.historyIdentity);
+  const pairs = long => createScannerDataPairSelector()([{ base: q.base, long, short: { ...q, exchange: 'bybit' } }]);
+  const time = runtime(), cache = createPerpetualScannerDataCache();
+  const start = quote => {
+    const f = fixture(undefined, { time, cache });
+    f.feed.setSelection(pairs(quote), { metrics: true, historyHours: [] }, true); f.feed.setActive(true);
+    return f;
+  };
+  const first = start(old); await settle(); first.feed.stop();
+  const back = start(next);
+  assert.equal(back.reports[0].metrics['gate:BTC_USDT'], undefined);
+  assert.equal(back.requests.length, 1);
+  back.feed.stop();
+  const patch = createPerpetualChangedPatch({}, new Map([[market.id, next]]), new Map([[market.id, old]]), [market.id]);
+  assert.equal(patch.patches.length, 1);
+  assert.ok(patch.patches[0][1].metricsIdentity);
+});

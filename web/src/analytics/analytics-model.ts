@@ -9,6 +9,19 @@ import type {
   PortfolioDailyPoint,
   StrategyAttributionRow,
 } from '../../../src/service/analytics/types.ts';
+import type {
+  DiscoveredSourceView,
+  ExternalArbLookbackDays,
+  ExternalArbReport,
+  ExternalArbScope,
+  ExternalArbSnapshotNote,
+  ExternalArbStrategy,
+  ExternalArbVenueBreakdown,
+  OnchainProtocolBreakdown,
+  SyncCursorRecord,
+  SyncStreamStatus,
+  WatchWalletView,
+} from '../../../src/service/analytics/external-arb/types.ts';
 import { fixedAxis, niceAxis } from '../svg-plot-geometry.ts';
 
 export type {
@@ -17,9 +30,20 @@ export type {
   AnalyticsOverviewReport,
   AnalyticsRange,
   DataQualityLevel,
+  DiscoveredSourceView,
+  ExternalArbLookbackDays,
+  ExternalArbReport,
+  ExternalArbScope,
+  ExternalArbSnapshotNote,
+  ExternalArbStrategy,
+  ExternalArbVenueBreakdown,
   ModuleExecutionQualityRow,
+  OnchainProtocolBreakdown,
   PortfolioDailyPoint,
   StrategyAttributionRow,
+  SyncCursorRecord,
+  SyncStreamStatus,
+  WatchWalletView,
 };
 
 export const ANALYTICS_REFRESH_MS = 30_000;
@@ -40,6 +64,10 @@ export const QUALITY_LABELS: Record<DataQualityLevel, string> = {
 
 export function analyticsOverviewPath(range: AnalyticsRange): string {
   return `/api/analytics/overview?range=${encodeURIComponent(range)}`;
+}
+
+export function analyticsExternalArbPath(range: AnalyticsRange): string {
+  return `/api/analytics/external-arb?range=${encodeURIComponent(range)}`;
 }
 
 export function analyticsExportUrl(
@@ -114,6 +142,17 @@ export function formatBps(value: number | null | undefined): string {
 export function formatInt(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   return Math.trunc(value).toLocaleString('en-US');
+}
+
+export function formatQty(value: number | null | undefined, digits = 2): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+export function formatSignedQty(value: number | null | undefined, digits = 2): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  const sign = value > 0 ? '+' : value < 0 ? '-' : '';
+  return `${sign}${Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
 }
 
 export function formatAxisUsd(value: number): string {

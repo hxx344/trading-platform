@@ -549,6 +549,17 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   const analytics: AnalyticsRuntime | undefined = !isDefaultModuleDisabled(config, 'analytics')
     ? (() => {
       const opened = openAnalytics({
+        dataDir: dir,
+        ...(fetchImpl ? { externalArbFetcher: fetchImpl as typeof fetch } : {}),
+        getEthPriceUsd: () => resolveLiveEthPriceUsd(monitor?.perpetual?.liveQuotes() ?? []),
+        configHyperliquidAddresses: () => [
+          ...venues.hyperliquidAccount.addresses(),
+          ...venues.hlXyzAccount.addresses(),
+        ],
+        onBinancePermissionDenied: (rev, err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          log(`[analytics.external-arb] Binance 读权拒绝 (${rev.slice(0, 8)}): ${msg}`);
+        },
         asset,
         storeDb: db,
         executor,

@@ -1480,4 +1480,29 @@ export class ApyxFlashLoopStore {
       totalRealizedPnlUsdc: Math.round(Number(pnl?.total ?? 0) * 100) / 100,
     };
   }
+
+  /** 纯只读排重键：供 analytics 外部套利剔除与 apyx-flash-loop 重叠的链上交易和 Binance 对冲委托（L205）。 */
+  listAutomatedDedupKeys(): { txHashes: string[]; binanceOrderIds: string[] } {
+    const txHashes = new Set<string>();
+    const addHash = (raw: unknown) => {
+      if (typeof raw === 'string' && raw.trim()) txHashes.add(raw.trim().toLowerCase());
+    };
+    for (const r of this.db.prepare('SELECT tx_hash, replacement_tx_hash FROM fl_txs').all() as Array<{ tx_hash?: unknown; replacement_tx_hash?: unknown }>) {
+      addHash(r.tx_hash);
+      addHash(r.replacement_tx_hash);
+    }
+    for (const r of this.db.prepare('SELECT open_tx_hash, close_tx_hash FROM fl_positions').all() as Array<{ open_tx_hash?: unknown; close_tx_hash?: unknown }>) {
+      addHash(r.open_tx_hash);
+      addHash(r.close_tx_hash);
+    }
+    for (const r of this.db.prepare('SELECT claim_tx_hash FROM fl_unlocks WHERE claim_tx_hash IS NOT NULL').all() as Array<{ claim_tx_hash?: unknown }>) {
+      addHash(r.claim_tx_hash);
+    }
+
+    const binanceOrderIds = new Set<string>();
+    for (const r of this.db.prepare('SELECT remote_id FROM fl_hedges WHERE remote_id IS NOT NULL').all() as Array<{ remote_id?: unknown }>) {
+      if (typeof r.remote_id === 'string' && r.remote_id.trim()) binanceOrderIds.add(r.remote_id.trim());
+    }
+    return { txHashes: [...txHashes], binanceOrderIds: [...binanceOrderIds] };
+  }
 }

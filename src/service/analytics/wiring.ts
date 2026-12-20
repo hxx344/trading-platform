@@ -7,6 +7,12 @@ import type { PageCursor } from '../../contracts.ts';
 import type { ExecutorModule } from '../../executor-module.ts';
 import type { DexForward } from '../dex.ts';
 import { collectExecutionQuality, type DexExecutionReader, type ExecutionQualityCollectors } from './execution-quality.ts';
+import {
+  createExternalArbCoordinator,
+  type ExternalArbCoordinator,
+  type TriggerSyncRequest,
+} from './external-arb/sync.ts';
+import type { AssetExternalArbSources, ExternalArbDedupKeys } from './external-arb/types.ts';
 import { analyticsHttp, type AnalyticsHttpViews } from './http.ts';
 import { readLegsWindow, type LegsWindowSnapshot } from './legs-reader.ts';
 import {
@@ -25,8 +31,17 @@ import {
 export interface AnalyticsWiringInput {
   now?: () => number;
   ipcTimeoutMs?: number;
+  dataDir?: string;
+  externalArbDbPath?: string;
+  externalArbFetcher?: typeof fetch;
+  externalArbSpacingMs?: number;
+  etherscanApiKey?: string;
+  getEthPriceUsd?: (() => number | null) | null;
+  configHyperliquidAddresses?: readonly string[] | (() => readonly string[]);
+  onBinancePermissionDenied?: (rev: string, error: unknown) => void;
   asset?: {
     history(): unknown | Promise<unknown>;
+    readExternalArbSources?(): Promise<AssetExternalArbSources>;
   } | null;
   storeDb?: DatabaseSync | null;
   executor?: {
@@ -57,6 +72,7 @@ export interface AnalyticsWiringInput {
       };
       flashLoopError?: string | null;
     };
+    automatedArbDedupKeys?(): ExternalArbDedupKeys;
   } | null;
   crossEx?: () => {
     readonlyState(): unknown;
@@ -84,6 +100,8 @@ export interface AnalyticsWiringInput {
 export interface AnalyticsRuntime {
   views: AnalyticsHttpViews;
   module: ExecutorModule;
+  externalArb?: ExternalArbCoordinator;
+  busy(): string[];
   close(): void;
 }
 
@@ -144,6 +162,7 @@ function buildCollectorPair(
   input: AnalyticsWiringInput,
   fixedNow: () => number,
   dedupe: boolean,
+  readExternalArb?: ((range: AnalyticsRange) => ReturnType<ExternalArbCoordinator['readReport']>) | null,
 ): { attribution: PnlAttributionCollectors; execution: ExecutionQualityCollectors } {
   const dexReaders = input.dexForward ? buildDexReaders(input.dexForward, dedupe) : null;
 
@@ -211,6 +230,12 @@ function buildCollectorPair(
     fundingbookState: input.fundingbook ? () => input.fundingbook!.views.state() : null,
     mevState,
     dex: dexReaders?.attribution ?? null,
+    externalArb: readExternalArb
+      ? async range => {
+        const res = await readExternalArb(range);
+        return { antRow: res.antRow, apyxOnchainRow: res.apyxOnchainRow };
+      }
+      : null,
   };
 
   const execution: ExecutionQualityCollectors = {
@@ -250,16 +275,62 @@ export function openAnalytics(input: AnalyticsWiringInput): AnalyticsRuntime {
   let closed = false;
   const now = input.now ?? Date.now;
   const timeoutMs = input.ipcTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
-  const standalone = buildCollectorPair(input, now, false);
+  const externalArb: ExternalArbCoordinator | undefined = (input.dataDir || input.externalArbDbPath)
+    ? createExternalArbCoordinator({
+      dataDir: input.dataDir,
+      dbPath: input.externalArbDbPath,
+      now,
+      fetcher: input.externalArbFetcher,
+      spacingMs: input.externalArbSpacingMs,
+      etherscanApiKey: input.etherscanApiKey,
+      readAssetSources: input.asset?.readExternalArbSources
+        ? () => input.asset!.readExternalArbSources!()
+        : null,
+      readAutomatedDedupKeys: input.apyx?.automatedArbDedupKeys
+        ? () => input.apyx!.automatedArbDedupKeys!()
+        : null,
+      getEthPriceUsd: input.getEthPriceUsd ?? null,
+      configHyperliquidAddresses: input.configHyperliquidAddresses,
+      onBinancePermissionDenied: input.onBinancePermissionDenied,
+    })
+    : undefined;
+
+  const standaloneReadExt = externalArb ? (range: AnalyticsRange) => externalArb.readReport(range) : null;
+  const standalone = buildCollectorPair(input, now, false, standaloneReadExt);
 
   const views: AnalyticsHttpViews = {
     attribution: (range, signal) => collectPnlAttribution(standalone.attribution, range, signal),
     execution: (range, signal) => collectExecutionQuality(standalone.execution, range, signal),
+    externalArb: externalArb
+      ? async (range, signal) => {
+        const res = await boundedLocalRead(() => externalArb.readReport(range), timeoutMs, signal);
+        return res.report;
+      }
+      : undefined,
+    triggerExternalArbSync: externalArb
+      ? async body => externalArb.triggerSync(body as TriggerSyncRequest)
+      : undefined,
+    addExternalArbWatchWallet: externalArb
+      ? async body => externalArb.addWatchWallet(body)
+      : undefined,
+    updateExternalArbWatchWallet: externalArb
+      ? async body => externalArb.updateWatchWallet(body)
+      : undefined,
+    deleteExternalArbWatchWallet: externalArb
+      ? async body => externalArb.deleteWatchWallet(body)
+      : undefined,
     async overview(range: AnalyticsRange, signal: AbortSignal): Promise<AnalyticsOverviewReport> {
       const generatedAt = now();
       const fixedNow = () => generatedAt;
+      const extSlot: { pending: ReturnType<ExternalArbCoordinator['readReport']> | null } = { pending: null };
+      const sharedReadExt = externalArb
+        ? (r: AnalyticsRange) => {
+          if (!extSlot.pending) extSlot.pending = externalArb.readReport(r);
+          return extSlot.pending;
+        }
+        : null;
       // 单次 overview 请求内共享本地 SQLite / 内存视图与 DEX live/maker IPC 读取（避免归因与执行质量重复读取两次）
-      const shared = buildCollectorPair(input, fixedNow, true);
+      const shared = buildCollectorPair(input, fixedNow, true, sharedReadExt);
 
       const readAssetHistory = async (): Promise<{ raw: unknown; error: string | null }> => {
         if (!input.asset || closed) return { raw: null, error: null };
@@ -280,6 +351,8 @@ export function openAnalytics(input: AnalyticsWiringInput): AnalyticsRuntime {
         collectExecutionQuality(shared.execution, range, signal),
         readAssetHistory(),
       ]);
+
+      const extSnap = extSlot.pending ? await extSlot.pending.catch(() => null) : null;
 
       const portfolio = computePortfolioMetrics({
         history: assetHistory.raw,
@@ -313,6 +386,7 @@ export function openAnalytics(input: AnalyticsWiringInput): AnalyticsRuntime {
         portfolio,
         attribution,
         execution,
+        ...(extSnap ? { externalArbSummary: extSnap.badge } : {}),
         dataQuality: {
           partial: portfolio.dataQuality.partial || attribution.dataQuality.partial || execution.dataQuality.partial,
           missingSources,
@@ -325,8 +399,11 @@ export function openAnalytics(input: AnalyticsWiringInput): AnalyticsRuntime {
   return {
     views,
     module: { http: analyticsHttp(views) },
+    externalArb,
+    busy: () => (externalArb?.isRunning() ? ['外部与链上套利同步任务正在运行，请等待同步完成后再停用绩效归因模块'] : []),
     close() {
       closed = true;
+      externalArb?.close();
     },
   };
 }

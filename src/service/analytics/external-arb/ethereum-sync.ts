@@ -1,0 +1,669 @@
+// Ethereum 主网 apxUSD / apyUSD / sUSDat 链上协议流水只读同步器（docs/analytics.md）：
+// - 固定后端白名单（Routescan / 可选 Etherscan V2 / Blockscout 故障转移），绝不接受用户自定义 URL（防 SSRF & 遵守 L218）
+// - 通过 ERC-721 tokenId 联动与协议白名单保留单边存 USDC 的 Uniswap V4/V3 LP 建仓交易与 Morpho 借还流水，避免漏计本金
+// - Chainlink CCIP 与单边跨链转出强制打 ccipFlagged=true 隔离，不与单链已实现利润混算
+// - 严守 L093（满页超上限标 truncated）与 L206（anySignal）
+import { anySignal } from '../../../any-signal.mjs';
+import { APYX_CONTRACTS, COW_CONTRACTS, KYBER_DSLO_CONTRACTS } from '../../../apyx/contracts.ts';
+import { readJsonResponse } from '../../../vendor/response.mjs';
+import { errorSummary, isObj, round4, strOrNull } from '../types.ts';
+import { addressHash, type ExternalArbStore } from './store.ts';
+import {
+  maskEvmAddress,
+  type ExternalArbDedupKeys,
+  type OnchainProtocol,
+  type OnchainTxRow,
+} from './types.ts';
+
+const ROUTESCAN_ETH_API = 'https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api';
+const BLOCKSCOUT_ETH_API = 'https://eth.blockscout.com/api';
+const ETHERSCAN_V2_ETH_API = 'https://api.etherscan.io/v2/api';
+
+const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_BYTES = 8 * 1024 * 1024;
+const PAGE_SIZE = 1_000;
+const MAX_PAGES = 20;
+const REORG_OVERLAP_BLOCKS = 20;
+const SPACING_MS = 400;
+const RATE_LIMIT_COOLDOWN_MS = 60_000;
+
+export const ETH_ARB_CONTRACTS = {
+  apxUsd: APYX_CONTRACTS.apxUsd.toLowerCase(),
+  apyUsd: APYX_CONTRACTS.apyUsd.toLowerCase(),
+  susdat: '0xd166337499e176bbc38a1fbd113ab144e5bd2df7',
+  usdat: '0x23238f20b894f29041f48d88ee91131c395aaa71',
+  usdc: APYX_CONTRACTS.usdc.toLowerCase(),
+  usdt: '0xdac17f958d2ee523a2206206994597c13d831ec7',
+  curveApxUsdcLp: '0xec19d5f427c56e5a2df1c620539ecd20a4d0a419',
+  curveApxUsdcPool: APYX_CONTRACTS.curveApxUsdc.toLowerCase(),
+  curveApyApxPool: APYX_CONTRACTS.curveApyApx.toLowerCase(),
+  curveRouterNg: APYX_CONTRACTS.curveRouterNg.toLowerCase(),
+  curveRouterAlt: '0x45312ea0eff7e09c83cbe249fa1d7598c4c8cd4e',
+  uniV4PoolManager: '0x000000000004444c5dc75cb358380d2e3de08a90',
+  uniV4PosManager: '0xbd216513d74c8cf14cf4747e6aaa6420ff64ee9e',
+  uniV3PosManager: '0xc36442b4a4522e871399cd717abdd847ab11fe88',
+  pancakeV3PosManager: '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364',
+  morphoBlue: APYX_CONTRACTS.morphoBlue.toLowerCase(),
+  morphoBundler: '0x6566194141eefa99af43bb5aa71460ca2dc90245',
+  morphoBundlerAlt: '0x4a6c312ec70e8747a587ee860a0353cd42be0ae0',
+  pendleRouterV4: '0x888888888889758f76e7103c6cbf23abbf58f946',
+  cowSettlement: COW_CONTRACTS.settlement.toLowerCase(),
+  kyberRouter: KYBER_DSLO_CONTRACTS.router.toLowerCase(),
+  kyberDslo: KYBER_DSLO_CONTRACTS.protocol.toLowerCase(),
+  oneInchV6: '0x111111125421ca6dc452d289314280a0f8842a65',
+  lifiDiamond: '0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae',
+  diamondRouterAlt: '0x89c6340b1a1f4b25d36cd8b063d49045caf3f818',
+  unlockReceipt: '0x9bf51f33955ec70f87c4b5c49441815589043237',
+  merklDistributor: '0x3ef3d8ba38ebe18db133cec108f4d14ce00dd9ae',
+  ccipRouter: '0x80226fc0ee2b096224eeac085bb9a8cba1146f7d',
+  ccipApxPool: '0x0e9ca42bc60be25f9a67f52173067cc0bb405bb5',
+  ccipApyPool: '0x0f1bac2ea0311130da778c1ca287204338739f73',
+  ccipSusdatPool: '0xf3fc7fde5081192177f38895e57a1489e4bd56f2',
+} as const;
+
+const CORE_TOKEN_ADDRESSES = new Set<string>([
+  ETH_ARB_CONTRACTS.apxUsd,
+  ETH_ARB_CONTRACTS.apyUsd,
+  ETH_ARB_CONTRACTS.susdat,
+  ETH_ARB_CONTRACTS.usdat,
+  ETH_ARB_CONTRACTS.curveApxUsdcLp,
+]);
+
+const STABLE_TOKEN_ADDRESSES = new Set<string>([
+  ETH_ARB_CONTRACTS.usdc,
+  ETH_ARB_CONTRACTS.usdt,
+]);
+
+const LP_NFT_CONTRACTS = new Set<string>([
+  ETH_ARB_CONTRACTS.uniV4PosManager,
+  ETH_ARB_CONTRACTS.uniV3PosManager,
+  ETH_ARB_CONTRACTS.pancakeV3PosManager,
+  ETH_ARB_CONTRACTS.unlockReceipt,
+]);
+
+const MORPHO_CONTRACTS = new Set<string>([
+  ETH_ARB_CONTRACTS.morphoBlue,
+  ETH_ARB_CONTRACTS.morphoBundler,
+  ETH_ARB_CONTRACTS.morphoBundlerAlt,
+]);
+
+const AGGREGATOR_CONTRACTS = new Set<string>([
+  ETH_ARB_CONTRACTS.cowSettlement,
+  ETH_ARB_CONTRACTS.kyberRouter,
+  ETH_ARB_CONTRACTS.kyberDslo,
+  ETH_ARB_CONTRACTS.oneInchV6,
+  ETH_ARB_CONTRACTS.lifiDiamond,
+  ETH_ARB_CONTRACTS.diamondRouterAlt,
+  ETH_ARB_CONTRACTS.curveRouterNg,
+  ETH_ARB_CONTRACTS.curveRouterAlt,
+]);
+
+const CCIP_POOLS = new Set<string>([
+  ETH_ARB_CONTRACTS.ccipApxPool,
+  ETH_ARB_CONTRACTS.ccipApyPool,
+  ETH_ARB_CONTRACTS.ccipSusdatPool,
+]);
+
+const PENDLE_CORE_SYMBOL_RE = /^(?:PT|YT|SY)-(?:apxUSD|apyUSD|sUSDat|USDat)/i;
+const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
+
+class ExplorerRateLimitError extends Error {
+  constructor() { super('Ethereum 区块浏览器接口触发限流，已进入 60 秒冷却'); }
+}
+
+interface RawTokenTransfer {
+  hash: string;
+  blockNumber: number;
+  timeStamp: number;
+  from: string;
+  to: string;
+  contractAddress: string;
+  tokenSymbol: string;
+  tokenDecimal: number;
+  value: number;
+}
+
+interface RawNormalTx {
+  hash: string;
+  blockNumber: number;
+  timeStamp: number;
+  from: string;
+  to: string;
+  methodId: string | null;
+  functionName: string;
+  gasUsed: number;
+  gasPrice: number;
+  isError: number;
+}
+
+interface RawNftTransfer {
+  hash: string;
+  blockNumber: number;
+  contractAddress: string;
+  tokenID: string;
+  from: string;
+  to: string;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason ?? new Error('aborted')); return; }
+    const onAbort = () => { clearTimeout(timer); reject(signal?.reason ?? new Error('aborted')); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function parseTokenAmount(rawValue: unknown, rawDecimals: unknown): number {
+  const dec = Number(rawDecimals);
+  const safeDec = Number.isFinite(dec) && dec >= 0 && dec <= 36 ? dec : 18;
+  const val = Number(rawValue);
+  if (!Number.isFinite(val)) return 0;
+  return val / (10 ** safeDec);
+}
+
+function isCoreToken(contractAddress: string, tokenSymbol: string): boolean {
+  if (CORE_TOKEN_ADDRESSES.has(contractAddress)) return true;
+  return PENDLE_CORE_SYMBOL_RE.test(tokenSymbol);
+}
+
+async function fetchExplorerPage(
+  baseUrl: string,
+  params: URLSearchParams,
+  fetcher: typeof fetch,
+  signal?: AbortSignal,
+): Promise<unknown[]> {
+  const limit = anySignal([signal], REQUEST_TIMEOUT_MS);
+  const response = await fetcher(`${baseUrl}?${params.toString()}`, {
+    method: 'GET',
+    redirect: 'manual',
+    cache: 'no-store',
+    signal: limit,
+  });
+  if (response.status === 429) {
+    void response.body?.cancel().catch(() => {});
+    throw new ExplorerRateLimitError();
+  }
+  if (response.redirected || !response.ok) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error(`Explorer HTTP ${response.status}`);
+  }
+  const payload = await readJsonResponse(response, { maxBytes: MAX_BYTES, signal: limit });
+  if (!isObj(payload)) throw new Error('Explorer 返回格式异常');
+  const msg = String(payload.message ?? '').toLowerCase();
+  const resText = typeof payload.result === 'string' ? payload.result.toLowerCase() : '';
+  if (msg.includes('rate limit') || resText.includes('rate limit') || resText.includes('max calls per sec')) {
+    throw new ExplorerRateLimitError();
+  }
+  if (Array.isArray(payload.result)) return payload.result;
+  if (payload.status === '0' && (msg.includes('no transactions') || msg.includes('no token') || msg.includes('no record') || resText === '')) {
+    return [];
+  }
+  throw new Error(`Explorer 错误：${String(payload.message ?? 'unknown').slice(0, 80)}`);
+}
+
+async function fetchExplorerAction(
+  action: 'tokentx' | 'txlist' | 'tokennfttx',
+  address: string,
+  startBlock: number,
+  fetcher: typeof fetch,
+  pacingMs: number,
+  etherscanApiKey: string | undefined,
+  signal?: AbortSignal,
+): Promise<{ rows: unknown[]; truncated: boolean }> {
+  const providers: Array<{ base: string; extra: Record<string, string> }> = [];
+  if (etherscanApiKey && etherscanApiKey.trim()) {
+    providers.push({ base: ETHERSCAN_V2_ETH_API, extra: { chainid: '1', apikey: etherscanApiKey.trim() } });
+  }
+  providers.push({ base: ROUTESCAN_ETH_API, extra: {} });
+  providers.push({ base: BLOCKSCOUT_ETH_API, extra: {} });
+
+  let lastError: unknown = new Error('无可用 Ethereum 浏览器源');
+  for (const provider of providers) {
+    try {
+      const all: unknown[] = [];
+      let truncated = false;
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        if (page > 1) await sleep(pacingMs, signal);
+        const params = new URLSearchParams({
+          ...provider.extra,
+          module: 'account',
+          action,
+          address,
+          startblock: String(Math.max(0, startBlock)),
+          endblock: '99999999',
+          page: String(page),
+          offset: String(PAGE_SIZE),
+          sort: 'asc',
+        });
+        const batch = await fetchExplorerPage(provider.base, params, fetcher, signal);
+        all.push(...batch);
+        if (batch.length < PAGE_SIZE) break;
+        if (page === MAX_PAGES) truncated = true;
+      }
+      return { rows: all, truncated };
+    } catch (error) {
+      if (error instanceof ExplorerRateLimitError) throw error;
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+export function classifyAndBuildOnchainTxs(input: {
+  walletAddress: string;
+  tokenTransfers: readonly RawTokenTransfer[];
+  normalTxs: readonly RawNormalTx[];
+  nftTransfers: readonly RawNftTransfer[];
+  ethPriceUsd: number | null;
+  dedupKeys: ExternalArbDedupKeys;
+}): OnchainTxRow[] {
+  const wallet = input.walletAddress.toLowerCase();
+  const wHash = addressHash(wallet);
+  const walletRef = maskEvmAddress(wallet);
+
+  const tokensByHash = new Map<string, RawTokenTransfer[]>();
+  for (const ev of input.tokenTransfers) {
+    const list = tokensByHash.get(ev.hash) ?? [];
+    list.push(ev);
+    tokensByHash.set(ev.hash, list);
+  }
+  const txByHash = new Map<string, RawNormalTx>();
+  for (const tx of input.normalTxs) {
+    txByHash.set(tx.hash, tx);
+  }
+  const nftsByHash = new Map<string, RawNftTransfer[]>();
+  const hashesByNftKey = new Map<string, Set<string>>();
+  for (const nft of input.nftTransfers) {
+    const list = nftsByHash.get(nft.hash) ?? [];
+    list.push(nft);
+    nftsByHash.set(nft.hash, list);
+    if (LP_NFT_CONTRACTS.has(nft.contractAddress)) {
+      const key = `${nft.contractAddress}:${nft.tokenID}`;
+      const set = hashesByNftKey.get(key) ?? new Set<string>();
+      set.add(nft.hash);
+      hashesByNftKey.set(key, set);
+    }
+  }
+
+  // 第一遍：找出直接触碰核心生态代币（apxUSD/apyUSD/sUSDat/PT/YT/Curve LP）的交易哈希及关联 LP NFT tokenId
+  const coreHashes = new Set<string>();
+  const coreNftKeys = new Set<string>();
+  let minCoreTs = Infinity;
+  let maxCoreTs = 0;
+
+  for (const [hash, list] of tokensByHash.entries()) {
+    const touchesCore = list.some(e => isCoreToken(e.contractAddress, e.tokenSymbol));
+    if (!touchesCore) continue;
+    coreHashes.add(hash);
+    const ts = list[0]?.timeStamp ?? 0;
+    if (ts > 0) {
+      if (ts < minCoreTs) minCoreTs = ts;
+      if (ts > maxCoreTs) maxCoreTs = ts;
+    }
+    const nfts = nftsByHash.get(hash) ?? [];
+    for (const nft of nfts) {
+      if (LP_NFT_CONTRACTS.has(nft.contractAddress)) {
+        coreNftKeys.add(`${nft.contractAddress}:${nft.tokenID}`);
+      }
+    }
+  }
+
+  // 如果该钱包完全没有 apxUSD/apyUSD/sUSDat 相关交易，不纳入无关的普通 USDC/Morpho 交易
+  if (coreHashes.size === 0) return [];
+
+  // 第二遍：扩展关联交易集合——纳入同 tokenId 的单边 USDC 建仓/撤出交易，以及核心活跃期间（±3 天）内的 UniV4 / Morpho / Pendle 交易
+  const includedHashes = new Set<string>(coreHashes);
+  for (const key of coreNftKeys) {
+    for (const h of hashesByNftKey.get(key) ?? []) {
+      includedHashes.add(h);
+    }
+  }
+  const marginSec = 3 * 86_400;
+  for (const [hash, list] of tokensByHash.entries()) {
+    if (includedHashes.has(hash)) continue;
+    const ts = list[0]?.timeStamp ?? 0;
+    if (ts < minCoreTs - marginSec || ts > maxCoreTs + marginSec) continue;
+    const tx = txByHash.get(hash);
+    const to = tx?.to ?? '';
+    const isUniV4 = to === ETH_ARB_CONTRACTS.uniV4PosManager
+      || to === ETH_ARB_CONTRACTS.uniV4PoolManager
+      || list.some(e => e.from === ETH_ARB_CONTRACTS.uniV4PoolManager || e.to === ETH_ARB_CONTRACTS.uniV4PoolManager);
+    const isMorpho = MORPHO_CONTRACTS.has(to);
+    const isPendle = to === ETH_ARB_CONTRACTS.pendleRouterV4;
+    if (isUniV4 || isMorpho || isPendle) {
+      includedHashes.add(hash);
+    }
+  }
+  // 同时纳入核心生态期间内调用上述协议的失败交易（仅计 Gas 成本）
+  for (const tx of input.normalTxs) {
+    if (includedHashes.has(tx.hash) || tx.isError === 0) continue;
+    if (tx.timeStamp < minCoreTs - marginSec || tx.timeStamp > maxCoreTs + marginSec) continue;
+    if (
+      tx.to === ETH_ARB_CONTRACTS.uniV4PosManager
+      || tx.to === ETH_ARB_CONTRACTS.uniV4PoolManager
+      || MORPHO_CONTRACTS.has(tx.to)
+      || tx.to === ETH_ARB_CONTRACTS.pendleRouterV4
+      || tx.to === ETH_ARB_CONTRACTS.ccipRouter
+    ) {
+      includedHashes.add(tx.hash);
+    }
+  }
+
+  const results: OnchainTxRow[] = [];
+  for (const hash of includedHashes) {
+    const list = tokensByHash.get(hash) ?? [];
+    const tx = txByHash.get(hash);
+    const nfts = nftsByHash.get(hash) ?? [];
+    const to = tx?.to ?? '';
+    const blockNumber = tx?.blockNumber ?? list[0]?.blockNumber ?? 0;
+    const tsSec = tx?.timeStamp ?? list[0]?.timeStamp ?? 0;
+    const tsMs = tsSec * 1000;
+    if (tsMs <= 0) continue;
+
+    let usdcDelta = 0;
+    let apxDelta = 0;
+    let apyDelta = 0;
+    const otherFlows: Record<string, number> = {};
+
+    for (const ev of list) {
+      const sign = ev.to === wallet ? 1 : ev.from === wallet ? -1 : 0;
+      if (sign === 0) continue;
+      const signedVal = sign * ev.value;
+      if (STABLE_TOKEN_ADDRESSES.has(ev.contractAddress)) {
+        usdcDelta += signedVal;
+      } else if (ev.contractAddress === ETH_ARB_CONTRACTS.apxUsd) {
+        apxDelta += signedVal;
+      } else if (ev.contractAddress === ETH_ARB_CONTRACTS.apyUsd) {
+        apyDelta += signedVal;
+      } else if (ev.contractAddress === ETH_ARB_CONTRACTS.susdat) {
+        otherFlows.sUSDat = (otherFlows.sUSDat ?? 0) + signedVal;
+      } else {
+        const sym = ev.tokenSymbol || ev.contractAddress.slice(0, 10);
+        otherFlows[sym] = (otherFlows[sym] ?? 0) + signedVal;
+      }
+    }
+
+    const susdatDelta = otherFlows.sUSDat ?? 0;
+    const hasCoreDelta = Math.abs(apxDelta) > 1e-6 || Math.abs(apyDelta) > 1e-6 || Math.abs(susdatDelta) > 1e-6;
+    const hasStableDelta = Math.abs(usdcDelta) > 1e-4;
+
+    // 协议归类与 CCIP 跨链隔离判定（CCIP 优先级最高）
+    const isCcipRouter = to === ETH_ARB_CONTRACTS.ccipRouter;
+    const isCcipPool = list.some(e => CCIP_POOLS.has(e.from) || CCIP_POOLS.has(e.to));
+    const isSingleSidedBridgeOut = (to === ETH_ARB_CONTRACTS.diamondRouterAlt || to === ETH_ARB_CONTRACTS.lifiDiamond)
+      && hasCoreDelta && !hasStableDelta
+      && Object.keys(otherFlows).every(k => k === 'sUSDat')
+      && ((apxDelta < -1 && apyDelta === 0) || (apyDelta < -1 && apxDelta === 0) || (susdatDelta < -1 && apxDelta === 0 && apyDelta === 0));
+
+    let protocol: OnchainProtocol = 'other_apx';
+    let action = 'tx';
+    let ccipFlagged = false;
+
+    if (isCcipRouter || isCcipPool || isSingleSidedBridgeOut) {
+      protocol = 'ccip_bridge';
+      ccipFlagged = true;
+      action = (apxDelta + apyDelta + susdatDelta) >= 0 ? 'bridge_in' : 'bridge_out';
+    } else if (
+      to === ETH_ARB_CONTRACTS.uniV4PosManager
+      || to === ETH_ARB_CONTRACTS.uniV4PoolManager
+      || list.some(e => e.from === ETH_ARB_CONTRACTS.uniV4PoolManager || e.to === ETH_ARB_CONTRACTS.uniV4PoolManager)
+      || nfts.some(n => n.contractAddress === ETH_ARB_CONTRACTS.uniV4PosManager)
+    ) {
+      protocol = 'uniswap_v4';
+      action = nfts.some(n => n.from === ZERO_ADDR)
+        ? 'lp_add'
+        : nfts.some(n => n.to === ZERO_ADDR)
+          ? 'lp_remove'
+          : (usdcDelta < 0 && apxDelta <= 0 && apyDelta <= 0 && susdatDelta <= 0)
+            ? 'lp_add'
+            : (usdcDelta > 0 && apxDelta >= 0 && apyDelta >= 0 && susdatDelta >= 0)
+              ? 'lp_collect'
+              : 'lp_modify';
+    } else if (
+      to === ETH_ARB_CONTRACTS.uniV3PosManager
+      || nfts.some(n => n.contractAddress === ETH_ARB_CONTRACTS.uniV3PosManager)
+    ) {
+      protocol = 'uniswap_v3';
+      action = 'lp_modify';
+    } else if (
+      to === ETH_ARB_CONTRACTS.pancakeV3PosManager
+      || nfts.some(n => n.contractAddress === ETH_ARB_CONTRACTS.pancakeV3PosManager)
+    ) {
+      protocol = 'pancake_v3';
+      action = 'lp_modify';
+    } else if (
+      to === ETH_ARB_CONTRACTS.curveApxUsdcPool
+      || to === ETH_ARB_CONTRACTS.curveApyApxPool
+      || list.some(e => e.contractAddress === ETH_ARB_CONTRACTS.curveApxUsdcLp
+        || e.from === ETH_ARB_CONTRACTS.curveApxUsdcPool || e.to === ETH_ARB_CONTRACTS.curveApxUsdcPool
+        || e.from === ETH_ARB_CONTRACTS.curveApyApxPool || e.to === ETH_ARB_CONTRACTS.curveApyApxPool)
+    ) {
+      protocol = 'curve_apx';
+      action = list.some(e => e.contractAddress === ETH_ARB_CONTRACTS.curveApxUsdcLp) ? 'lp_modify' : 'swap';
+    } else if (to === ETH_ARB_CONTRACTS.pendleRouterV4 || list.some(e => PENDLE_CORE_SYMBOL_RE.test(e.tokenSymbol))) {
+      protocol = 'pendle_v4';
+      const fn = (tx?.functionName ?? '').toLowerCase();
+      action = fn.includes('redeem') ? 'redeem_pt_yt' : fn.includes('mint') ? 'mint_pt_yt' : fn.includes('claim') ? 'claim_yield' : 'swap';
+    } else if (MORPHO_CONTRACTS.has(to) || list.some(e => MORPHO_CONTRACTS.has(e.from) || MORPHO_CONTRACTS.has(e.to))) {
+      protocol = 'morpho_blue';
+      action = usdcDelta > 0 ? 'borrow' : usdcDelta < 0 ? 'repay' : 'collateral';
+    } else if (
+      to === ETH_ARB_CONTRACTS.unlockReceipt
+      || list.some(e => e.from === ETH_ARB_CONTRACTS.unlockReceipt || e.to === ETH_ARB_CONTRACTS.unlockReceipt)
+      || nfts.some(n => n.contractAddress === ETH_ARB_CONTRACTS.unlockReceipt)
+      || (apyDelta < -1 && list.some(e => e.contractAddress === ETH_ARB_CONTRACTS.apyUsd && e.to === ZERO_ADDR))
+    ) {
+      protocol = 'unlock_receipt';
+      action = apxDelta > 0 ? 'unlock_claim' : 'unlock_request';
+    } else if (
+      to === ETH_ARB_CONTRACTS.merklDistributor
+      || list.some(e => e.from === ETH_ARB_CONTRACTS.merklDistributor)
+    ) {
+      protocol = 'merkl_reward';
+      action = 'claim_reward';
+    } else if (
+      AGGREGATOR_CONTRACTS.has(to)
+      || list.some(e => e.from === ETH_ARB_CONTRACTS.cowSettlement || e.to === ETH_ARB_CONTRACTS.cowSettlement)
+      || (hasCoreDelta && hasStableDelta)
+    ) {
+      protocol = 'aggregator_swap';
+      action = 'swap';
+    } else {
+      protocol = 'transfer';
+      action = 'transfer';
+    }
+
+    const ethGasEth = tx && tx.from === wallet
+      ? (tx.gasUsed * tx.gasPrice) / 1e18
+      : 0;
+    const ethPriceUsd = input.ethPriceUsd !== null && Number.isFinite(input.ethPriceUsd) && input.ethPriceUsd > 0
+      ? input.ethPriceUsd
+      : null;
+    const gasUsd = ethPriceUsd !== null ? round4(ethGasEth * ethPriceUsd) : null;
+
+    const automatedSource = input.dedupKeys.txHashes.has(hash) ? 'apyx-exec' : null;
+    const cleanOtherFlows: Record<string, number> = {};
+    for (const [k, v] of Object.entries(otherFlows)) {
+      if (Math.abs(v) > 1e-8) cleanOtherFlows[k] = Number(v.toFixed(6));
+    }
+
+    results.push({
+      walletHash: wHash,
+      txHash: hash,
+      walletRef,
+      blockNumber,
+      tsMs,
+      protocol,
+      action,
+      methodId: tx?.methodId ?? null,
+      toAddress: to || null,
+      usdcDelta,
+      apxDelta,
+      apyDelta,
+      otherTokenFlowsJson: JSON.stringify(cleanOtherFlows),
+      ethGasEth,
+      ethPriceUsd,
+      gasUsd,
+      ccipFlagged,
+      automatedSource,
+      txStatus: tx?.isError === 1 ? 0 : 1,
+    });
+  }
+
+  return results;
+}
+
+export interface EthereumSyncOptions {
+  store: ExternalArbStore;
+  address: string;
+  dedupKeys: ExternalArbDedupKeys;
+  getEthPriceUsd?: () => number | null;
+  etherscanApiKey?: string;
+  now: () => number;
+  fetcher: typeof fetch;
+  spacingMs?: number;
+  signal?: AbortSignal;
+}
+
+export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<void> {
+  const { store, address, dedupKeys, now, fetcher, signal } = opts;
+  const pacingMs = opts.spacingMs ?? SPACING_MS;
+  const wHash = addressHash(address);
+  const accountRef = maskEvmAddress(address);
+  const streamKey = `eth:mainnet:${wHash}`;
+  const prev = store.getCursor(streamKey);
+  const attemptAt = now();
+  if (prev && prev.cooldownUntil > attemptAt) {
+    return;
+  }
+
+  const startBlock = prev && prev.cursorBlock > 0 ? Math.max(0, prev.cursorBlock - REORG_OVERLAP_BLOCKS) : 0;
+
+  try {
+    const tokenRes = await fetchExplorerAction('tokentx', address, startBlock, fetcher, pacingMs, opts.etherscanApiKey, signal);
+    await sleep(pacingMs, signal);
+    const txRes = await fetchExplorerAction('txlist', address, startBlock, fetcher, pacingMs, opts.etherscanApiKey, signal);
+    await sleep(pacingMs, signal);
+    let nftRes: { rows: unknown[]; truncated: boolean } = { rows: [], truncated: false };
+    try {
+      nftRes = await fetchExplorerAction('tokennfttx', address, startBlock, fetcher, pacingMs, opts.etherscanApiKey, signal);
+    } catch (nftErr) {
+      if (nftErr instanceof ExplorerRateLimitError) throw nftErr;
+      // tokennfttx 非致命：主网个别浏览器缺失时仍保留协议合约归类
+    }
+
+    const tokenTransfers: RawTokenTransfer[] = [];
+    let maxBlock = prev?.cursorBlock ?? 0;
+    for (const r of tokenRes.rows) {
+      if (!isObj(r)) continue;
+      const hash = strOrNull(r.hash)?.toLowerCase();
+      const contractAddress = strOrNull(r.contractAddress)?.toLowerCase();
+      if (!hash || !contractAddress) continue;
+      const blockNumber = Number(r.blockNumber ?? 0);
+      const timeStamp = Number(r.timeStamp ?? 0);
+      if (blockNumber > maxBlock) maxBlock = blockNumber;
+      tokenTransfers.push({
+        hash,
+        blockNumber,
+        timeStamp,
+        from: (strOrNull(r.from) ?? '').toLowerCase(),
+        to: (strOrNull(r.to) ?? '').toLowerCase(),
+        contractAddress,
+        tokenSymbol: strOrNull(r.tokenSymbol) ?? '',
+        tokenDecimal: Number(r.tokenDecimal ?? 18),
+        value: parseTokenAmount(r.value, r.tokenDecimal),
+      });
+    }
+
+    const normalTxs: RawNormalTx[] = [];
+    for (const r of txRes.rows) {
+      if (!isObj(r)) continue;
+      const hash = strOrNull(r.hash)?.toLowerCase();
+      if (!hash) continue;
+      const blockNumber = Number(r.blockNumber ?? 0);
+      if (blockNumber > maxBlock) maxBlock = blockNumber;
+      normalTxs.push({
+        hash,
+        blockNumber,
+        timeStamp: Number(r.timeStamp ?? 0),
+        from: (strOrNull(r.from) ?? '').toLowerCase(),
+        to: (strOrNull(r.to) ?? '').toLowerCase(),
+        methodId: strOrNull(r.methodId),
+        functionName: strOrNull(r.functionName) ?? '',
+        gasUsed: Number(r.gasUsed ?? 0),
+        gasPrice: Number(r.gasPrice ?? 0),
+        isError: Number(r.isError ?? 0) !== 0 ? 1 : 0,
+      });
+    }
+
+    const nftTransfers: RawNftTransfer[] = [];
+    for (const r of nftRes.rows) {
+      if (!isObj(r)) continue;
+      const hash = strOrNull(r.hash)?.toLowerCase();
+      const contractAddress = strOrNull(r.contractAddress)?.toLowerCase();
+      const tokenID = strOrNull(r.tokenID) ?? (typeof r.tokenID === 'number' ? String(r.tokenID) : null);
+      if (!hash || !contractAddress || !tokenID) continue;
+      nftTransfers.push({
+        hash,
+        blockNumber: Number(r.blockNumber ?? 0),
+        contractAddress,
+        tokenID,
+        from: (strOrNull(r.from) ?? '').toLowerCase(),
+        to: (strOrNull(r.to) ?? '').toLowerCase(),
+      });
+    }
+
+    const ethPriceUsd = opts.getEthPriceUsd?.() ?? null;
+    const built = classifyAndBuildOnchainTxs({
+      walletAddress: address,
+      tokenTransfers,
+      normalTxs,
+      nftTransfers,
+      ethPriceUsd,
+      dedupKeys,
+    });
+    if (built.length > 0) {
+      store.upsertOnchainTxs(built);
+    }
+
+    const truncated = tokenRes.truncated || txRes.truncated || nftRes.truncated;
+    store.upsertCursor({
+      streamKey,
+      strategy: 'apyx-onchain-arb',
+      venue: 'ethereum',
+      accountRef,
+      walletHash: wHash,
+      cursorMs: now(),
+      cursorBlock: maxBlock,
+      lastAttemptAt: attemptAt,
+      lastSuccessAt: now(),
+      cooldownUntil: 0,
+      status: truncated ? 'partial' : 'ok',
+      truncated,
+      recordCount: built.length,
+      errorSummary: truncated ? 'Ethereum 浏览器单轮拉取达到分页上限，历史可能截断（L093）' : null,
+      credentialRev: null,
+    });
+  } catch (error) {
+    const rateLimited = error instanceof ExplorerRateLimitError;
+    store.upsertCursor({
+      streamKey,
+      strategy: 'apyx-onchain-arb',
+      venue: 'ethereum',
+      accountRef,
+      walletHash: wHash,
+      cursorMs: prev?.cursorMs ?? 0,
+      cursorBlock: prev?.cursorBlock ?? 0,
+      lastAttemptAt: attemptAt,
+      lastSuccessAt: prev?.lastSuccessAt ?? null,
+      cooldownUntil: rateLimited ? now() + RATE_LIMIT_COOLDOWN_MS : 0,
+      status: rateLimited ? 'rate_limited' : 'error',
+      truncated: prev?.truncated ?? false,
+      recordCount: prev?.recordCount ?? 0,
+      errorSummary: errorSummary(error),
+      credentialRev: null,
+    });
+  }
+}

@@ -3,11 +3,12 @@
 // - 任一模块未记录的分项诚实输出 null，并在 dataQuality / notes 注明口径，绝不编造或静默填 0 冒充实测
 import { anySignal } from '../../any-signal.mjs';
 import { redactClientAddresses, redactDiagnostic } from '../../redact-diagnostic.ts';
+import type { ExternalArbOverviewBadge } from './external-arb/types.ts';
 
 export const ANALYTICS_RANGES = ['7d', '30d', '90d', 'all'] as const;
 export type AnalyticsRange = (typeof ANALYTICS_RANGES)[number];
 
-export const ANALYTICS_EXPORT_KINDS = ['attribution', 'daily', 'execution'] as const;
+export const ANALYTICS_EXPORT_KINDS = ['attribution', 'daily', 'execution', 'external-arb'] as const;
 export type AnalyticsExportKind = (typeof ANALYTICS_EXPORT_KINDS)[number];
 
 export const ANALYTICS_EXPORT_FORMATS = ['csv', 'json'] as const;
@@ -28,6 +29,8 @@ export const ANALYTICS_MODULE_KEYS = [
   'dex-live',
   'dex-scalp',
   'dex-maker',
+  'ant-arb',
+  'apyx-onchain-arb',
 ] as const;
 export type AnalyticsModuleKey = (typeof ANALYTICS_MODULE_KEYS)[number];
 
@@ -208,6 +211,7 @@ export interface AnalyticsOverviewReport {
   portfolio: PortfolioMetricsReport;
   attribution: AttributionReport;
   execution: ExecutionQualityReport;
+  externalArbSummary?: ExternalArbOverviewBadge;
   dataQuality: AnalyticsDataQuality;
 }
 

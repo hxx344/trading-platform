@@ -1,4 +1,40 @@
-# 策略级归因分析、组合绩效与统一执行质量（`#/analytics`，R2，回滚版本 `v0.311.0`）
+# 策略级归因分析、组合绩效与统一执行质量（`#/analytics`，R3，回滚版本 `v0.334.0`）
+
+## 0. 外部与链上套利归因扩展（R3 前置设计声明）
+
+### 0.1 用户可见行为
+
+- `#/analytics` 的「策略级 PnL 归因拆解」表格新增两条策略归因行，并与原有 14 个模块共享统一符号口径、合计规则与 CSV/JSON 导出：
+  - **`ant-arb`（ANT 跨场所套利）**：聚合 Hyperliquid（`io:ANTH` / `xyz:ANT`，同时拉取常规成交 `userFillsByTime` + **TWAP 切片成交 `userTwapSliceFills`** 去重合并 + `userFunding`）与 Binance（`ANTUSDT` / `ANTHROPICUSDT` UM 与 PM-UM 成交与资金费率，复用资产模块已保存的只读 API 凭据）。
+  - **`apyx-onchain-arb`（Apyx 链上+STRC 对冲）**：聚合 Ethereum 主网 `apxUSD`/`apyUSD`/`sUSDat` 生态链上交易（Uniswap V4/V3 单边与区间 LP、Pancake V3 LP、Curve `apxUSDC-v2`、Pendle Router V4 PT/YT、Morpho Blue/Bundler 循环贷净利息、CoW/Kyber/1inch/LI.FI 聚合器、Vault Unlock Receipt 赎回、Merkl 奖励、ETH Gas 消耗，并将 **Chainlink CCIP / 跨链单边净流动**独立隔离展示）与 CEX/DEX `STRC` 对冲腿（Hyperliquid `xyz:STRC` 含 TWAP 切片、Binance `STRCUSDT` 自动剔除平台自动化执行器对冲单、Lighter 主网/RH `STRC` 公开只读快照）。
+- 归因表下方新增「外部与链上套利专项拆解」面板（3 个分段 Tab：`ANT 跨场所`、`Apyx 链上+对冲`、`观察地址与同步`），支持自动发现资产模块已有只读 EVM/Hyperliquid/Lighter/Binance 来源、通过 Step-Up 二次验证管理最多 20 个手动只读 `0x` 观察地址（绝不接触私钥）、手动触发后台单飞同步（含 `30/90/180/365` 天回看窗口）、集中展示截断/限流/权限拒绝/跨链未闭合/未配对库存/已剔除自动化单数等诚实告警，并支持 `kind=external-arb` CSV/JSON 专项导出。
+- 原有 `GET /api/analytics/overview`、`/attribution`、`/execution`、`/export` 与新增 `GET /api/analytics/external-arb` **全部保持 100% 纯本地只读，零阻塞外网调用**。
+
+### 0.2 影响面与待改文件
+
+- **隔离存储**：新增独立 SQLite 账本 `analytics-external-arb.sqlite`（`WAL`、`user_version = 1`），**不修改 `executor-live.sqlite`、`asset.sqlite`、`apyx-exec.sqlite`、`apyx-flash-loop.sqlite` 任何表结构**。
+- **后端新增**：`src/service/analytics/external-arb/`（`types.ts`、`store.ts`、`hyperliquid-sync.ts`、`binance-sync.ts`、`lighter-sync.ts`、`ethereum-sync.ts`、`attribution.ts`、`sync.ts`）。
+- **后端接线（极窄只读扩展）**：`src/asset/store.ts`（新增进程内只读 `readExternalArbSources()`）、`src/service/apyx.ts` / `src/apyx/exec-store.ts` / `src/apyx/flash-loop-store.ts`（新增只读排重键 `automatedArbDedupKeys()`）、`src/service/analytics/{types,pnl-attribution,export,http,wiring}.ts`、`src/service/domain-assembly.ts`、`src/service/module-registry.ts`、`src/security/step-up.ts`。
+- **前端**：`web/src/analytics/{external-arb-form.ts,ExternalArbPanel.tsx,analytics-model.ts,AnalyticsPage.tsx,analytics.css}`、`web/src/api.ts`（保持 `index.css` 0 增长、0 内联 `style=`、CSP `connect-src` 0 扩张）。
+- **测试**：`test/analytics-external-arb.test.ts`、`test/analytics.test.ts`、`test/read-token.test.ts`、`web/test/external-arb-form.test.mjs`、`web/browser/analytics.test.mjs`。
+
+### 0.3 失败路径与回滚版本
+
+- **隔离库损坏或版本高于当前支持（`user_version > 1`）**：fail-soft 降级，仅外部套利模块回退为 `unavailable` 并记录脱敏错误摘要，不阻塞服务启动及原有 14 个策略模块。
+- **Binance 权限拒绝（L209）**：同步前校验 `apiRestrictions` 仅读权限；任一接口返回 `PositionsPermissionError` 时立停同步、标记流状态 `permission_denied` 并清理失效凭据修订下的旧记录，不复用过期或越权凭据。
+- **限流与分页截断（L093）**：遇 HTTP 429/418/-1003 或 Lighter 限流码时写入至少 60 秒冷却窗口；Hyperliquid/Binance/Ethereum 达到页数/请求预算上限时显式写 `truncated = 1` 并把归因行标为 `partial`，绝不谎称完整。
+- **单飞、超时与停服中止（L206）**：全局单飞锁 + 15 秒手动触发冷却（并发返回 `409 sync_in_progress`，冷却返回 `429 sync_cooldown`）；所有外网请求经仓库 `anySignal` 绑定总预算（90s）、单请求超时（10–15s）与停服 `AbortController`，`analytics.close()` 立即中止在途请求，模块开关经 `busy()` 防止同步期间热关闭。
+- **防误算与防双计**：单边存 USDC 的 Uniswap V4 LP 经 NFT `tokenId` 与池子关联全额纳入成本；CCIP / 跨链单边转出严格排除出已实现利润；未闭合 Morpho 负债绝不把借入 USDC 算成收益；卖出量超过本链成本池的部分标为「未配对卖出」不按 0 成本虚计利润；自动执行器钱包地址、链上 `txHash`、共用 Binance `STRCUSDT` 自动化 `orderId` 三层排重。
+- **回滚版本**：**`v0.334.0`**。主库无结构变更，切回 `v0.334.0` 后旧版自动忽略 `analytics-external-arb.sqlite` 即可完整无损回滚。
+
+### 0.4 范围外事项
+
+- 不接触任何私钥、不做签名或实盘交易；
+- 不在浏览器端直连外部浏览器或交易所 API（遵守 L218）；
+- 不为外部/链上套利伪造执行质量遥测（不加入执行质量表）；
+- 首版链上扫描覆盖 Ethereum 主网（Base/BNB 等跨链对端通过 CCIP 净流动隔离提示，不跨链抓取对端浏览器）；
+- 首版 CEX 同步聚焦 Binance UM / PM-UM（库表预留 `venue` 字段自然扩展 Bybit/OKX）；
+- Lighter 严守零私钥边界，仅拉取公开免鉴权账户快照展示，不按窗口伪造逐笔历史。
 
 ## 1. 范围与设计边界
 
@@ -12,14 +48,19 @@
 
 ## 2. HTTP 接口契约
 
-所有接口均仅支持已登录页面会话 `GET` 请求，拒绝未知或重复查询参数（`400 invalid_query`）：
+所有接口均仅支持已登录页面会话请求（拒绝只读令牌 `403`），拒绝未知或重复查询参数（`400 invalid_query`）：
 
-| 路径 | 查询参数 | 说明 |
+| 路径 | 方法与参数 | 说明 |
 | --- | --- | --- |
-| `GET /api/analytics/overview` | `range=7d\|30d\|90d\|all`（默认 `30d`） | 返回组合绩效、策略级归因拆解与执行质量完整聚合快照 |
+| `GET /api/analytics/overview` | `range=7d\|30d\|90d\|all`（默认 `30d`） | 返回组合绩效、策略级归因拆解（含 `ant-arb`/`apyx-onchain-arb`）、执行质量与外部套利摘要 |
 | `GET /api/analytics/attribution` | `range=7d\|30d\|90d\|all`、`module=<模块键>`（可选） | 返回全部或指定单个策略模块的 PnL 归因与模拟/实盘偏差 |
 | `GET /api/analytics/execution` | `range=7d\|30d\|90d\|all` | 返回跨策略执行质量明细与池化汇总 |
-| `GET /api/analytics/export` | `kind=attribution\|daily\|execution`、`range=...`、`format=csv\|json`（默认 `csv`） | 下载 CSV 或 JSON 报表，带 `Content-Disposition: attachment`、`X-Analytics-Rows`、`X-Analytics-Truncated` 响应头 |
+| `GET /api/analytics/external-arb` | `range=7d\|30d\|90d\|all`（默认 `30d`） | 纯本地读取 `analytics-external-arb.sqlite`，返回 ANT 跨场所与 Apyx 链上+STRC 对冲深度拆解、观察地址与同步状态（0 外网请求） |
+| `POST /api/analytics/external-arb/sync` | JSON `{ scope?: 'all'\|'ant-arb'\|'apyx-onchain-arb', lookbackDays?: 30\|90\|180\|365 }` | 触发后台异步单飞拉取（返回 `202`；并发返回 `409`；15s 冷却内返回 `429`；不触发 Step-Up） |
+| `POST /api/analytics/external-arb/wallets` | JSON `{ address, label, scopes }`（**需 Step-Up**） | 添加只读观察地址（仅公开 0x 地址，上限 20 个，拒绝零地址与平台自动化热钱包/金库地址 `400 automated_wallet_conflict`） |
+| `POST /api/analytics/external-arb/wallets/update` | JSON `{ id, label?, scopes?, enabled? }`（**需 Step-Up**） | 修改只读观察地址备注、同步范围或启停状态 |
+| `POST /api/analytics/external-arb/wallets/delete` | JSON `{ id }`（**需 Step-Up**） | 删除只读观察地址并级联清理其专属缓存（保留仍被自动发现源共享的数据） |
+| `GET /api/analytics/export` | `kind=attribution\|daily\|execution\|external-arb`、`range=...`、`format=csv\|json`（默认 `csv`） | 下载 CSV 或 JSON 报表，带 `Content-Disposition: attachment`、`X-Analytics-Rows`、`X-Analytics-Truncated` 响应头 |
 
 ### 导出安全与上限
 
@@ -47,6 +88,8 @@
 | `dex-live` | DEX IPC `GET live` (`noFetch: true`) | 按 `id` 合并去重 `trades` 与 `tradedMore: LivePosition[]` 并剔除零成交 `not_filled` 记录，输出 `netPnlUsd`, `feesUsd` (`a.feesUsd + b.feesUsd`), `grossPnlUsd`, `tradeCount`, `winRate` | `fundingUsd`、`slippageUsd` 为 `null`；当 `totals.trades` 大于视图保留数（最多 50 笔有成交）时标明截断 |
 | `dex-scalp` | DEX IPC `GET scalp/profit?hours=<h>&points=0` | `grossPnlUsd`, `feesUsd`（扣返佣净费）, `netPnlUsd`, `tradeCount`, `winRate` | `fundingUsd`、`slippageUsd` 为 `null`；`all` 传 `hours=0` 查全量保留窗口（最多 90 天）；`scalp/telemetry` 最多保留 14 天（336h） |
 | `dex-maker` | DEX IPC `GET maker` (`trades`) | 实盘 `grossPnlUsd`, `feesUsd`, `netPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`observe` vs `live`) | `fundingUsd`、`slippageUsd` 为 `null` |
+| `ant-arb` | 隔离库 `analytics-external-arb.sqlite`（Hyperliquid `io:ANTH` 常规+TWAP+资金费 + 资产 Binance 只读 `ANTUSDT` 成交+资金费） | `grossPnlUsd`, `feesUsd`, `fundingUsd`, `netPnlUsd`, `tradeCount`（含 TWAP 切片） | 仅显式点击同步后更新；`slippageUsd`/`winRate` 为 `null`；缺某一腿或达分页上限（L093）/读权拒绝（L209）时显式标 `partial` 并提示 |
+| `apyx-onchain-arb` | 隔离库 `analytics-external-arb.sqlite`（以太坊主网 `apxUSD`/`apyUSD`/`sUSDat` LP/Pendle/Morpho/CoW/Merkl/Unlock + Hyperliquid `xyz:STRC` 常规+TWAP+资金费 + Binance 只读 `STRCUSDT` + Lighter 只读快照） | 链上加权平均成本法已配对盈亏、Merkl 激励、Morpho 已平清利息、ETH Gas、对冲腿 `grossPnlUsd`/`feesUsd`/`fundingUsd`/`netPnlUsd` | 严格三层防重（隔离自动化钱包、`txHash` 去重、`orderId` 去重）；CCIP 跨链进出单独隔离不计利润；无买方成本基数的卖出标未配对不按 0 成本虚增利润；Morpho 存在在途借款时利息标 `null`；Lighter 快照仅只读对照不并入合计 |
 
 ### 3.2 组合绩效口径（`src/service/analytics/portfolio-metrics.ts`）
 
@@ -63,5 +106,6 @@
 ## 4. 前端页面与回滚
 
 - 路由：`#/analytics`，归属「总览与资产」工作区，名称「绩效归因」，总是显示。
-- 独立懒加载：`web/src/AnalyticsPage.tsx`（经 `memo` 包裹）+ `web/src/analytics-model.ts` + `web/src/analytics.css`，复用 `SvgPlot`（`tooltip={() => null}` + 联动读数条，保证 0 内联 `style=` 与零新增 npm 依赖，`index.css` 0 增长）。
-- **回滚**：无数据库结构、配置格式或 systemd 单元改动，直接按常规升级流程切回基线版本 `v0.311.0` 即可完整回滚。
+- 独立懒加载：`web/src/analytics/AnalyticsPage.tsx` + `web/src/analytics/ExternalArbPanel.tsx`（均经 `memo` 隔离）+ `web/src/analytics/analytics-model.ts` + `web/src/analytics/external-arb-form.ts` + `web/src/analytics/analytics.css`，复用 `SvgPlot`（`tooltip={() => null}` + 联动读数条，保证 0 内联 `style=`、零新增 npm 依赖、`index.css` 0 增长与浏览器零直连外部接口）。
+- 「外部与链上套利深度拆解」面板提供三页签（`ANT 跨场所` / `Apyx 链上+STRC 对冲` / `观察地址与同步`），支持手动触发同步（自动轮询并在结束后联动刷新总览）、只读观察地址增删改与 `external-arb` CSV/JSON 导出；点击「策略级 PnL 归因拆解」中对应行可直达拆解页签。
+- **回滚**：所有外部同步缓存与只读观察地址均存放在独立 `analytics-external-arb.sqlite`，不改动任何现有交易主库表结构、配置格式或 systemd 单元；直接按常规升级流程切回基线版本 `v0.334.0` 即可完整回滚。

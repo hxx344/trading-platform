@@ -141,7 +141,8 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '/api/crowdsec',
       '/api/daily-report', '/api/daily-report/reports/0123456789abcdef',
       '/api/replay/datasets', '/api/replay/run', '/api/replay/runs', '/api/replay/runs/0123456789abcdef', '/api/replay/runs/0123456789abcdef/export',
-      '/api/analytics/overview', '/api/analytics/attribution', '/api/analytics/execution', '/api/analytics/export?kind=attribution&range=30d&format=csv'];
+      '/api/analytics/overview', '/api/analytics/attribution', '/api/analytics/execution', '/api/analytics/external-arb',
+      '/api/analytics/export?kind=attribution&range=30d&format=csv', '/api/analytics/export?kind=external-arb&range=30d&format=csv'];
     assert.ok(literals.length > 30, `路由里的路径字面量：${literals.length}`);
     for (const path of [...literals, ...dynamic]) {
       if (path === '/api/read-token/self') continue;   // the token's own route, below
@@ -153,7 +154,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
         assert.equal((await response.json() as { code: string }).code, 'read_only', path);
       }
     }
-    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/apyx/refresh', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh', '/api/cex-wick/setup', '/api/cex-wick/setup/reset', '/api/options/ai/refresh', '/api/options/ai/cancel', '/api/options/ai/settings', '/api/options/ai/proposals/0123456789abcdef/ignore', '/api/daily-report/run', '/api/daily-report/cancel', '/api/daily-report/settings', '/api/daily-report/robot', '/api/daily-report/robot/test', '/api/daily-report/robot/remove', '/api/daily-report/reports/0123456789abcdef/resend', '/api/credential-reuse', '/api/risk/kill-switch']) {
+    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/apyx/refresh', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh', '/api/cex-wick/setup', '/api/cex-wick/setup/reset', '/api/options/ai/refresh', '/api/options/ai/cancel', '/api/options/ai/settings', '/api/options/ai/proposals/0123456789abcdef/ignore', '/api/daily-report/run', '/api/daily-report/cancel', '/api/daily-report/settings', '/api/daily-report/robot', '/api/daily-report/robot/test', '/api/daily-report/robot/remove', '/api/daily-report/reports/0123456789abcdef/resend', '/api/analytics/external-arb/sync', '/api/analytics/external-arb/wallets', '/api/analytics/external-arb/wallets/update', '/api/analytics/external-arb/wallets/delete', '/api/credential-reuse', '/api/risk/kill-switch']) {
       const response = await s.read(token, path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' });
       assert.equal(response.status, 403, path);
     }

@@ -4,6 +4,7 @@
 import { ContractError } from '../../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleTextReply } from '../../module-routes.ts';
 import { formatAnalyticsExport } from './export.ts';
+import type { ExternalArbReport } from './external-arb/types.ts';
 import {
   isAnalyticsExportFormat,
   isAnalyticsExportKind,
@@ -22,6 +23,11 @@ export interface AnalyticsHttpViews {
   overview(range: AnalyticsRange, signal: AbortSignal): Promise<AnalyticsOverviewReport>;
   attribution(range: AnalyticsRange, signal: AbortSignal): Promise<AttributionReport>;
   execution(range: AnalyticsRange, signal: AbortSignal): Promise<ExecutionQualityReport>;
+  externalArb?(range: AnalyticsRange, signal: AbortSignal): Promise<ExternalArbReport>;
+  triggerExternalArbSync?(body: unknown): Promise<unknown>;
+  addExternalArbWatchWallet?(body: unknown): Promise<unknown>;
+  updateExternalArbWatchWallet?(body: unknown): Promise<unknown>;
+  deleteExternalArbWatchWallet?(body: unknown): Promise<unknown>;
 }
 
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
@@ -67,7 +73,7 @@ function parseModuleParam(searchParams: URLSearchParams): AnalyticsModuleKey | n
 function parseExportKind(searchParams: URLSearchParams): AnalyticsExportKind {
   const raw = searchParams.get('kind');
   if (!raw || !isAnalyticsExportKind(raw)) {
-    throw new ContractError(400, 'invalid_kind', 'kind 须为 attribution、daily 或 execution');
+    throw new ContractError(400, 'invalid_kind', 'kind 须为 attribution、daily、execution 或 external-arb');
   }
   return raw;
 }
@@ -148,7 +154,10 @@ export function analyticsHttp(views: AnalyticsHttpViews | undefined): ModuleHttp
           const format = parseExportFormat(request.url.searchParams);
           if (!views) return unavailable();
           const overview = await views.overview(range, request.signal);
-          const exported = formatAnalyticsExport(overview, kind, format);
+          const externalArb = kind === 'external-arb' && views.externalArb
+            ? await views.externalArb(range, request.signal)
+            : null;
+          const exported = formatAnalyticsExport(overview, kind, format, { externalArb });
           return {
             kind: 'text',
             status: 200,
@@ -160,6 +169,75 @@ export function analyticsHttp(views: AnalyticsHttpViews | undefined): ModuleHttp
               'x-analytics-truncated': exported.truncated ? '1' : '0',
             },
           };
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/analytics/external-arb',
+        timeoutMs: 10_000,
+        async handle(request) {
+          requireSession(request, '外部与链上套利拆解仅对登录的页面会话开放');
+          assertAllowedParams(request.url.searchParams, ['range']);
+          const range = parseRangeParam(request.url.searchParams);
+          if (!views || !views.externalArb) return unavailable();
+          return ok(await views.externalArb(range, request.signal));
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/analytics/external-arb/sync',
+        timeoutMs: 10_000,
+        async handle(request) {
+          requireSession(request, '外部与链上套利同步仅对登录的页面会话开放');
+          assertAllowedParams(request.url.searchParams, []);
+          if (!views || !views.triggerExternalArbSync) return unavailable();
+          const body = await request.readJson({ maxBytes: 8 * 1024 });
+          if (body !== null && body !== undefined && (typeof body !== 'object' || Array.isArray(body))) {
+            throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
+          }
+          const rec = (body ?? {}) as Record<string, unknown>;
+          const allowed = new Set(['scope', 'lookbackDays']);
+          for (const k of Object.keys(rec)) {
+            if (!allowed.has(k)) throw new ContractError(400, 'invalid_body', `不支持的字段：${k.slice(0, 32)}`);
+          }
+          const reply = await views.triggerExternalArbSync(rec);
+          return { status: 202, body: reply };
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/analytics/external-arb/wallets',
+        timeoutMs: 10_000,
+        async handle(request) {
+          requireSession(request, '管理只读观察地址仅对登录的页面会话开放');
+          assertAllowedParams(request.url.searchParams, []);
+          if (!views || !views.addExternalArbWatchWallet) return unavailable();
+          const body = await request.readJson({ maxBytes: 8 * 1024 });
+          return { status: 201, body: await views.addExternalArbWatchWallet(body) };
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/analytics/external-arb/wallets/update',
+        timeoutMs: 10_000,
+        async handle(request) {
+          requireSession(request, '管理只读观察地址仅对登录的页面会话开放');
+          assertAllowedParams(request.url.searchParams, []);
+          if (!views || !views.updateExternalArbWatchWallet) return unavailable();
+          const body = await request.readJson({ maxBytes: 8 * 1024 });
+          return ok(await views.updateExternalArbWatchWallet(body));
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/analytics/external-arb/wallets/delete',
+        timeoutMs: 10_000,
+        async handle(request) {
+          requireSession(request, '管理只读观察地址仅对登录的页面会话开放');
+          assertAllowedParams(request.url.searchParams, []);
+          if (!views || !views.deleteExternalArbWatchWallet) return unavailable();
+          const body = await request.readJson({ maxBytes: 8 * 1024 });
+          return ok(await views.deleteExternalArbWatchWallet(body));
         },
       },
     ],

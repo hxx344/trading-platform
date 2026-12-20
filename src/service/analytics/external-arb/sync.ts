@@ -1,0 +1,509 @@
+// 外部与链上套利单飞同步协调器与观察地址管理（docs/analytics.md）：
+// - 所有 GET 走纯本地 SQLite（0 阻塞外网请求）；仅显式 POST /sync 触发后台异步单飞拉取
+// - 全局单飞锁 + 15s 手动冷却 + 90s 总预算（anySignal，L206）；close() 立即中止在途请求
+// - 严守自动化钱包地址隔离：拒绝将平台热钱包/金库地址加入手动观察列表，自动发现同步剔除
+import { join } from 'node:path';
+import { anySignal } from '../../../any-signal.mjs';
+import { ContractError } from '../../../contracts.ts';
+import { DAY_MS, errorSummary, type AnalyticsRange, type StrategyAttributionRow } from '../types.ts';
+import { buildExternalArbReport } from './attribution.ts';
+import { syncBinanceExternalArb } from './binance-sync.ts';
+import { syncEthereumAddress } from './ethereum-sync.ts';
+import { syncHyperliquidAddress } from './hyperliquid-sync.ts';
+import { syncLighterAddress } from './lighter-sync.ts';
+import { addressHash, ExternalArbStore } from './store.ts';
+import {
+  EXTERNAL_ARB_DB_FILE,
+  EXTERNAL_ARB_LOOKBACK_OPTIONS,
+  isExternalArbLookbackDays,
+  isExternalArbScope,
+  maskEvmAddress,
+  normalizeEvmAddress,
+  type AssetExternalArbSources,
+  type DiscoveredSourceView,
+  type ExternalArbDedupKeys,
+  type ExternalArbLookbackDays,
+  type ExternalArbOverviewBadge,
+  type ExternalArbReport,
+  type ExternalArbScope,
+  type ExternalArbStrategy,
+  type WatchWalletView,
+} from './types.ts';
+
+const MANUAL_COOLDOWN_MS = 15_000;
+const SYNC_DEADLINE_MS = 90_000;
+
+export interface ExternalArbCoordinatorOptions {
+  dataDir?: string;
+  dbPath?: string;
+  now?: () => number;
+  fetcher?: typeof fetch;
+  spacingMs?: number;
+  etherscanApiKey?: string;
+  readAssetSources?: (() => Promise<AssetExternalArbSources>) | null;
+  readAutomatedDedupKeys?: (() => ExternalArbDedupKeys) | null;
+  getEthPriceUsd?: (() => number | null) | null;
+  configHyperliquidAddresses?: readonly string[] | (() => readonly string[]);
+  onBinancePermissionDenied?: (rev: string, error: unknown) => void;
+}
+
+export interface TriggerSyncRequest {
+  scope?: 'all' | ExternalArbStrategy;
+  lookbackDays?: ExternalArbLookbackDays;
+}
+
+export interface ExternalArbCoordinator {
+  isAvailable(): boolean;
+  isRunning(): boolean;
+  readReport(range: AnalyticsRange): Promise<{
+    report: ExternalArbReport;
+    antRow: StrategyAttributionRow;
+    apyxOnchainRow: StrategyAttributionRow;
+    badge: ExternalArbOverviewBadge;
+  }>;
+  triggerSync(req?: TriggerSyncRequest): Promise<{
+    started: true;
+    scope: 'all' | ExternalArbStrategy;
+    lookbackDays: ExternalArbLookbackDays;
+    startedAt: number;
+  }>;
+  waitForIdle?(): Promise<void>;
+  addWatchWallet(body: unknown): WatchWalletView;
+  updateWatchWallet(body: unknown): WatchWalletView;
+  deleteWatchWallet(body: unknown): Promise<{ deleted: true; id: string }>;
+  close(): void;
+}
+
+const EMPTY_DEDUP: ExternalArbDedupKeys = {
+  walletAddresses: new Set(),
+  txHashes: new Set(),
+  binanceOrderIds: new Set(),
+};
+
+const EMPTY_ASSET_SOURCES: AssetExternalArbSources = {
+  evmWallets: [],
+  hyperliquidAddresses: [],
+  lighterAddresses: [],
+  binance: null,
+};
+
+export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions): ExternalArbCoordinator {
+  const now = opts.now ?? Date.now;
+  const fetcher = opts.fetcher ?? fetch;
+  const etherscanApiKey = opts.etherscanApiKey ?? process.env.ANALYTICS_ETHERSCAN_API_KEY;
+
+  let store: ExternalArbStore | null = null;
+  let storeError: string | null = null;
+  const resolvedPath = opts.dbPath ?? (opts.dataDir ? join(opts.dataDir, EXTERNAL_ARB_DB_FILE) : null);
+
+  if (resolvedPath) {
+    try {
+      store = new ExternalArbStore(resolvedPath);
+    } catch (error) {
+      storeError = `外部套利隔离库初始化失败（仅降级外部套利分析，不影响原有模块）：${errorSummary(error)}`;
+      store = null;
+    }
+  } else {
+    storeError = '未配置数据目录，外部套利隔离账本未启用';
+  }
+
+  let closed = false;
+  let inFlight: Promise<void> | null = null;
+  let lastRunAt: number | null = null;
+  let globalCooldownUntil = 0;
+  let shutdownAbort = new AbortController();
+
+  const readDedupKeys = (): ExternalArbDedupKeys => {
+    try {
+      return opts.readAutomatedDedupKeys?.() ?? EMPTY_DEDUP;
+    } catch {
+      return EMPTY_DEDUP;
+    }
+  };
+
+  const readAssetSourcesSafe = async (): Promise<AssetExternalArbSources> => {
+    try {
+      return (await opts.readAssetSources?.()) ?? EMPTY_ASSET_SOURCES;
+    } catch {
+      return EMPTY_ASSET_SOURCES;
+    }
+  };
+
+  const buildDiscoveredViews = (
+    assetSources: AssetExternalArbSources,
+    automatedWallets: ReadonlySet<string>,
+  ): DiscoveredSourceView[] => {
+    const out: DiscoveredSourceView[] = [];
+    const seen = new Set<string>();
+
+    const pushAddr = (
+      kind: DiscoveredSourceView['kind'],
+      label: string,
+      addr: string,
+      scopes: string[],
+    ) => {
+      const norm = normalizeEvmAddress(addr);
+      if (!norm || automatedWallets.has(norm)) return;
+      const key = `${kind}:${norm}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({
+        kind,
+        label,
+        maskedRef: maskEvmAddress(norm),
+        scopes,
+        ready: true,
+      });
+    };
+
+    for (const w of assetSources.evmWallets) {
+      pushAddr('asset-evm', w.label || '资产 EVM 钱包', w.address, ['evm']);
+    }
+    for (const w of assetSources.hyperliquidAddresses) {
+      pushAddr('asset-hyperliquid', w.label || '资产 Hyperliquid 账户', w.address, ['hyperliquid']);
+    }
+    for (const w of assetSources.lighterAddresses) {
+      pushAddr('asset-lighter', w.label || '资产 Lighter 账户', w.address, ['lighter']);
+    }
+    const configHlAddrs = typeof opts.configHyperliquidAddresses === 'function'
+      ? opts.configHyperliquidAddresses()
+      : (opts.configHyperliquidAddresses ?? []);
+    for (const addr of configHlAddrs) {
+      pushAddr('config-hyperliquid', '配置 Hyperliquid 账户', addr, ['hyperliquid']);
+    }
+    if (assetSources.binance) {
+      out.push({
+        kind: 'asset-binance',
+        label: '资产 Binance 只读合约连接',
+        maskedRef: 'asset:binance',
+        scopes: ['binance'],
+        ready: true,
+      });
+    }
+    return out;
+  };
+
+  const collectTargetAddresses = (
+    assetSources: AssetExternalArbSources,
+    automatedWallets: ReadonlySet<string>,
+  ): {
+    evm: Set<string>;
+    hyperliquid: Set<string>;
+    lighter: Set<string>;
+  } => {
+    const evm = new Set<string>();
+    const hyperliquid = new Set<string>();
+    const lighter = new Set<string>();
+
+    const addIfSafe = (set: Set<string>, raw: string) => {
+      const norm = normalizeEvmAddress(raw);
+      if (norm && !automatedWallets.has(norm)) set.add(norm);
+    };
+
+    for (const w of assetSources.evmWallets) addIfSafe(evm, w.address);
+    for (const w of assetSources.hyperliquidAddresses) addIfSafe(hyperliquid, w.address);
+    for (const w of assetSources.lighterAddresses) addIfSafe(lighter, w.address);
+    const configHlAddrs = typeof opts.configHyperliquidAddresses === 'function'
+      ? opts.configHyperliquidAddresses()
+      : (opts.configHyperliquidAddresses ?? []);
+    for (const addr of configHlAddrs) addIfSafe(hyperliquid, addr);
+
+    if (store) {
+      for (const w of store.listWatchWalletsInternal()) {
+        if (!w.enabled || automatedWallets.has(w.address)) continue;
+        if (w.scopes.includes('evm')) evm.add(w.address);
+        if (w.scopes.includes('hyperliquid')) hyperliquid.add(w.address);
+        if (w.scopes.includes('lighter')) lighter.add(w.address);
+      }
+    }
+    return { evm, hyperliquid, lighter };
+  };
+
+  const requireStore = (): ExternalArbStore => {
+    if (closed || !store) {
+      throw new ContractError(503, 'external_arb_unavailable', storeError ?? '外部套利隔离账本不可用');
+    }
+    return store;
+  };
+
+  const runSyncJob = async (
+    scope: 'all' | ExternalArbStrategy,
+    lookbackDays: ExternalArbLookbackDays,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    const db = store;
+    if (!db || closed) return;
+
+    const dedupKeys = readDedupKeys();
+    const assetSources = await readAssetSourcesSafe();
+    if (signal.aborted || closed) return;
+
+    const targets = collectTargetAddresses(assetSources, dedupKeys.walletAddresses);
+    const lookbackStartMs = Math.max(0, now() - lookbackDays * DAY_MS);
+    const strategies = new Set<ExternalArbStrategy>(
+      scope === 'all' ? ['ant-arb', 'apyx-onchain-arb'] : [scope],
+    );
+
+    const tasks: Array<Promise<void>> = [];
+
+    // 1. Hyperliquid（ANT 与 STRC 均可能存在）
+    tasks.push((async () => {
+      for (const addr of targets.hyperliquid) {
+        if (signal.aborted || closed) return;
+        await syncHyperliquidAddress({
+          store: db,
+          address: addr,
+          lookbackStartMs,
+          now,
+          fetcher,
+          spacingMs: opts.spacingMs,
+          signal,
+        });
+      }
+    })());
+
+    // 2. Binance 只读合约（ANTUSDT / ANTHROPICUSDT / STRCUSDT）
+    if (assetSources.binance) {
+      const bn = assetSources.binance;
+      tasks.push(syncBinanceExternalArb({
+        store: db,
+        credential: bn.credential,
+        credentialRev: bn.revision,
+        strategies,
+        lookbackStartMs,
+        now,
+        fetcher,
+        spacingMs: opts.spacingMs,
+        signal,
+        onPermissionDenied: opts.onBinancePermissionDenied,
+      }));
+    }
+
+    // 3. Lighter 公开只读快照
+    tasks.push((async () => {
+      for (const addr of targets.lighter) {
+        if (signal.aborted || closed) return;
+        await syncLighterAddress({
+          store: db,
+          address: addr,
+          venues: ['lighter'],
+          now,
+          fetcher,
+          signal,
+        });
+      }
+    })());
+
+    // 4. Ethereum 主网链上流水（仅当包含 apyx-onchain-arb 时）
+    if (strategies.has('apyx-onchain-arb')) {
+      tasks.push((async () => {
+        for (const addr of targets.evm) {
+          if (signal.aborted || closed) return;
+          await syncEthereumAddress({
+            store: db,
+            address: addr,
+            dedupKeys,
+            getEthPriceUsd: opts.getEthPriceUsd ?? undefined,
+            etherscanApiKey,
+            now,
+            fetcher,
+            spacingMs: opts.spacingMs,
+            signal,
+          });
+        }
+      })());
+    }
+
+    await Promise.allSettled(tasks);
+  };
+
+  return {
+    isAvailable: () => !closed && store !== null,
+    isRunning: () => inFlight !== null,
+
+    async readReport(range: AnalyticsRange) {
+      const dedupKeys = readDedupKeys();
+      const assetSources = await readAssetSourcesSafe();
+      const discoveredSources = buildDiscoveredViews(assetSources, dedupKeys.walletAddresses);
+      return buildExternalArbReport({
+        store: closed ? null : store,
+        storeError,
+        range,
+        nowMs: now(),
+        inProgress: inFlight !== null,
+        lastRunAt,
+        globalCooldownUntil,
+        discoveredSources,
+        dedupKeys,
+      });
+    },
+
+    async triggerSync(req: TriggerSyncRequest = {}) {
+      requireStore();
+      const scope = req.scope ?? 'all';
+      if (scope !== 'all' && scope !== 'ant-arb' && scope !== 'apyx-onchain-arb') {
+        throw new ContractError(400, 'invalid_scope', 'scope 须为 all、ant-arb 或 apyx-onchain-arb');
+      }
+      const lookbackDays = req.lookbackDays ?? 180;
+      if (!isExternalArbLookbackDays(lookbackDays)) {
+        throw new ContractError(400, 'invalid_lookback', `lookbackDays 须为 ${EXTERNAL_ARB_LOOKBACK_OPTIONS.join(' / ')}`);
+      }
+      if (inFlight) {
+        throw new ContractError(409, 'sync_in_progress', '外部与链上套利同步任务正在进行中，请稍候');
+      }
+      const currentMs = now();
+      if (globalCooldownUntil > currentMs) {
+        const waitSec = Math.max(1, Math.ceil((globalCooldownUntil - currentMs) / 1000));
+        throw new ContractError(429, 'sync_cooldown', `同步冷却中，请在 ${waitSec} 秒后重试`);
+      }
+
+      lastRunAt = currentMs;
+      globalCooldownUntil = currentMs + MANUAL_COOLDOWN_MS;
+      const runSignal = anySignal([shutdownAbort.signal], SYNC_DEADLINE_MS);
+
+      const job = runSyncJob(scope, lookbackDays, runSignal)
+        .catch(() => undefined)
+        .finally(() => {
+          if (inFlight === job) inFlight = null;
+        });
+      inFlight = job;
+
+      return {
+        started: true,
+        scope,
+        lookbackDays,
+        startedAt: currentMs,
+      };
+    },
+
+    async waitForIdle() {
+      if (inFlight) await inFlight;
+    },
+
+    addWatchWallet(body: unknown): WatchWalletView {
+      const db = requireStore();
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
+      }
+      const rec = body as Record<string, unknown>;
+      const allowed = new Set(['address', 'label', 'scopes']);
+      for (const k of Object.keys(rec)) {
+        if (!allowed.has(k)) throw new ContractError(400, 'invalid_body', `不支持的字段：${k.slice(0, 32)}`);
+      }
+      const normalized = normalizeEvmAddress(rec.address);
+      if (!normalized) {
+        throw new ContractError(400, 'invalid_address', '请填写有效的 0x 开头 40 位十六进制非零 EVM 地址');
+      }
+      const dedup = readDedupKeys();
+      if (dedup.walletAddresses.has(normalized)) {
+        throw new ContractError(400, 'automated_wallet_conflict', '该地址属于平台自动化执行钱包/金库，已由专属策略独立记账，禁止加入外部观察列表');
+      }
+      const label = typeof rec.label === 'string' ? rec.label.trim() : '';
+      if (!label || label.length > 40) {
+        throw new ContractError(400, 'invalid_label', '备注名称须为 1–40 个字符');
+      }
+      if (!Array.isArray(rec.scopes) || rec.scopes.length === 0 || !rec.scopes.every(isExternalArbScope)) {
+        throw new ContractError(400, 'invalid_scopes', 'scopes 须为 evm / hyperliquid / lighter 的非空子集');
+      }
+      try {
+        return db.addWatchWallet({
+          address: normalized,
+          label,
+          scopes: rec.scopes,
+          nowMs: now(),
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : '';
+        if (msg === 'wallet_limit_reached') {
+          throw new ContractError(400, 'wallet_limit_reached', '只读观察地址最多支持 20 个');
+        }
+        if (msg === 'wallet_duplicate') {
+          throw new ContractError(409, 'wallet_duplicate', '该观察地址已存在，请勿重复添加');
+        }
+        throw new ContractError(400, 'invalid_wallet', '添加只读观察地址失败');
+      }
+    },
+
+    updateWatchWallet(body: unknown): WatchWalletView {
+      const db = requireStore();
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
+      }
+      const rec = body as Record<string, unknown>;
+      const allowed = new Set(['id', 'label', 'scopes', 'enabled']);
+      for (const k of Object.keys(rec)) {
+        if (!allowed.has(k)) throw new ContractError(400, 'invalid_body', `不支持的字段：${k.slice(0, 32)}`);
+      }
+      const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+      if (!id || id.length > 80) throw new ContractError(400, 'invalid_id', '缺少有效的观察地址 id');
+
+      let label: string | undefined;
+      if (rec.label !== undefined) {
+        if (typeof rec.label !== 'string' || !rec.label.trim() || rec.label.trim().length > 40) {
+          throw new ContractError(400, 'invalid_label', '备注名称须为 1–40 个字符');
+        }
+        label = rec.label.trim();
+      }
+      let scopes: ExternalArbScope[] | undefined;
+      if (rec.scopes !== undefined) {
+        if (!Array.isArray(rec.scopes) || rec.scopes.length === 0 || !rec.scopes.every(isExternalArbScope)) {
+          throw new ContractError(400, 'invalid_scopes', 'scopes 须为 evm / hyperliquid / lighter 的非空子集');
+        }
+        scopes = rec.scopes;
+      }
+      let enabled: boolean | undefined;
+      if (rec.enabled !== undefined) {
+        if (typeof rec.enabled !== 'boolean') {
+          throw new ContractError(400, 'invalid_enabled', 'enabled 须为布尔值');
+        }
+        enabled = rec.enabled;
+      }
+
+      const updated = db.updateWatchWallet({ id, label, scopes, enabled, nowMs: now() });
+      if (!updated) throw new ContractError(404, 'wallet_not_found', '未找到指定的观察地址');
+      return updated;
+    },
+
+    async deleteWatchWallet(body: unknown): Promise<{ deleted: true; id: string }> {
+      const db = requireStore();
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new ContractError(400, 'invalid_body', '请求体须为 JSON 对象');
+      }
+      const rec = body as Record<string, unknown>;
+      const allowed = new Set(['id']);
+      for (const k of Object.keys(rec)) {
+        if (!allowed.has(k)) throw new ContractError(400, 'invalid_body', `不支持的字段：${k.slice(0, 32)}`);
+      }
+      const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+      if (!id || id.length > 80) throw new ContractError(400, 'invalid_id', '缺少有效的观察地址 id');
+
+      // 若该地址同时属于自动发现源，不误删自动发现共享缓存
+      const assetSources = await readAssetSourcesSafe();
+      const activeDiscoveredHashes = new Set<string>();
+      for (const w of [...assetSources.evmWallets, ...assetSources.hyperliquidAddresses, ...assetSources.lighterAddresses]) {
+        const norm = normalizeEvmAddress(w.address);
+        if (norm) activeDiscoveredHashes.add(addressHash(norm));
+      }
+      const configHlAddrs = typeof opts.configHyperliquidAddresses === 'function'
+        ? opts.configHyperliquidAddresses()
+        : (opts.configHyperliquidAddresses ?? []);
+      for (const addr of configHlAddrs) {
+        const norm = normalizeEvmAddress(addr);
+        if (norm) activeDiscoveredHashes.add(addressHash(norm));
+      }
+
+      const ok = db.deleteWatchWallet(id, activeDiscoveredHashes);
+      if (!ok) throw new ContractError(404, 'wallet_not_found', '未找到指定的观察地址');
+      return { deleted: true, id };
+    },
+
+    close(): void {
+      if (closed) return;
+      closed = true;
+      shutdownAbort.abort(new Error('analytics_closed'));
+      shutdownAbort = new AbortController();
+      store?.close();
+      store = null;
+    },
+  };
+}

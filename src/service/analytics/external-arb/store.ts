@@ -1,0 +1,687 @@
+// 外部与链上套利分析隔离账本（analytics-external-arb.sqlite，docs/analytics.md）：
+// - WAL + FULL + busy_timeout=3000 + user_version 严格门控（高版本拒开 fail-soft，绝不损坏升级后数据）
+// - 独立文件，零修改 executor-live.sqlite / asset.sqlite / apyx-*.sqlite
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { sanitizeNote } from '../types.ts';
+import {
+  EXTERNAL_ARB_MAX_WATCH_WALLETS,
+  EXTERNAL_ARB_SCHEMA_VERSION,
+  isExternalArbScope,
+  maskEvmAddress,
+  normalizeEvmAddress,
+  type ExternalArbScope,
+  type ExternalArbStrategy,
+  type FillSourceKind,
+  type OnchainProtocol,
+  type OnchainTxRow,
+  type SyncCursorRecord,
+  type SyncStreamStatus,
+  type VenueAccountSnapshotRow,
+  type VenueFillRow,
+  type VenueFundingRow,
+  type WatchWalletRecord,
+  type WatchWalletView,
+} from './types.ts';
+
+export function addressHash(address: string): string {
+  return createHash('sha256').update(address.trim().toLowerCase()).digest('hex').slice(0, 16);
+}
+
+function parseScopesJson(raw: unknown): ExternalArbScope[] {
+  if (typeof raw !== 'string') return ['evm', 'hyperliquid', 'lighter'];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return ['evm', 'hyperliquid', 'lighter'];
+    const unique = [...new Set(parsed.filter(isExternalArbScope))];
+    return unique.length > 0 ? unique : ['evm'];
+  } catch {
+    return ['evm'];
+  }
+}
+
+export function toWatchWalletView(rec: WatchWalletRecord): WatchWalletView {
+  return {
+    id: rec.id,
+    maskedAddress: maskEvmAddress(rec.address),
+    label: rec.label,
+    scopes: [...rec.scopes],
+    enabled: rec.enabled,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  };
+}
+
+export class ExternalArbStore {
+  private readonly db: DatabaseSync;
+  private closed = false;
+
+  constructor(filePath: string) {
+    if (filePath !== ':memory:') {
+      mkdirSync(dirname(filePath), { recursive: true });
+    }
+    const db = new DatabaseSync(filePath);
+    try {
+      db.exec('PRAGMA journal_mode = WAL;');
+      db.exec('PRAGMA journal_size_limit = 4194304;');
+      db.exec('PRAGMA synchronous = FULL;');
+      db.exec('PRAGMA foreign_keys = ON;');
+      db.exec('PRAGMA busy_timeout = 3000;');
+
+      const verRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+      const version = Number(verRow?.user_version ?? 0);
+      if (!Number.isInteger(version) || version < 0 || version > EXTERNAL_ARB_SCHEMA_VERSION) {
+        throw new Error(`analytics-external-arb.sqlite 版本不兼容（disk=${version}, supported=${EXTERNAL_ARB_SCHEMA_VERSION}）`);
+      }
+      if (version === 0) {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS watch_addresses (
+            id TEXT PRIMARY KEY,
+            address TEXT NOT NULL UNIQUE,
+            label TEXT NOT NULL,
+            scopes_json TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+
+          CREATE TABLE IF NOT EXISTS sync_cursors (
+            stream_key TEXT PRIMARY KEY,
+            strategy TEXT NOT NULL,
+            venue TEXT NOT NULL,
+            account_ref TEXT NOT NULL,
+            wallet_hash TEXT,
+            cursor_ms INTEGER NOT NULL DEFAULT 0,
+            cursor_block INTEGER NOT NULL DEFAULT 0,
+            last_attempt_at INTEGER NOT NULL DEFAULT 0,
+            last_success_at INTEGER,
+            cooldown_until INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'idle',
+            truncated INTEGER NOT NULL DEFAULT 0,
+            record_count INTEGER NOT NULL DEFAULT 0,
+            error_summary TEXT,
+            credential_rev TEXT
+          );
+          CREATE INDEX IF NOT EXISTS idx_ext_cursors_wallet ON sync_cursors(wallet_hash);
+
+          CREATE TABLE IF NOT EXISTS venue_fills (
+            fill_key TEXT PRIMARY KEY,
+            strategy TEXT NOT NULL,
+            venue TEXT NOT NULL,
+            account_ref TEXT NOT NULL,
+            wallet_hash TEXT,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            qty TEXT NOT NULL,
+            price TEXT NOT NULL,
+            realized_pnl_usd REAL,
+            fee_usd REAL,
+            fee_asset TEXT,
+            order_id TEXT,
+            tx_hash TEXT,
+            source_kind TEXT NOT NULL,
+            ts_ms INTEGER NOT NULL,
+            credential_rev TEXT
+          );
+          CREATE INDEX IF NOT EXISTS idx_ext_fills_strategy_ts ON venue_fills(strategy, ts_ms DESC);
+          CREATE INDEX IF NOT EXISTS idx_ext_fills_venue_order ON venue_fills(venue, symbol, order_id);
+          CREATE INDEX IF NOT EXISTS idx_ext_fills_wallet ON venue_fills(wallet_hash);
+
+          CREATE TABLE IF NOT EXISTS venue_funding (
+            funding_key TEXT PRIMARY KEY,
+            strategy TEXT NOT NULL,
+            venue TEXT NOT NULL,
+            account_ref TEXT NOT NULL,
+            wallet_hash TEXT,
+            symbol TEXT NOT NULL,
+            amount_usd REAL,
+            asset TEXT NOT NULL,
+            ts_ms INTEGER NOT NULL,
+            credential_rev TEXT
+          );
+          CREATE INDEX IF NOT EXISTS idx_ext_funding_strategy_ts ON venue_funding(strategy, ts_ms DESC);
+          CREATE INDEX IF NOT EXISTS idx_ext_funding_wallet ON venue_funding(wallet_hash);
+
+          CREATE TABLE IF NOT EXISTS venue_account_snapshots (
+            snapshot_key TEXT PRIMARY KEY,
+            strategy TEXT NOT NULL,
+            venue TEXT NOT NULL,
+            account_ref TEXT NOT NULL,
+            wallet_hash TEXT,
+            symbol TEXT NOT NULL,
+            position_qty TEXT,
+            realized_pnl_usd REAL,
+            unrealized_pnl_usd REAL,
+            note TEXT,
+            observed_at INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_ext_snap_wallet ON venue_account_snapshots(wallet_hash);
+
+          CREATE TABLE IF NOT EXISTS onchain_txs (
+            wallet_hash TEXT NOT NULL,
+            tx_hash TEXT NOT NULL,
+            wallet_ref TEXT NOT NULL,
+            block_number INTEGER NOT NULL,
+            ts_ms INTEGER NOT NULL,
+            protocol TEXT NOT NULL,
+            action TEXT NOT NULL,
+            method_id TEXT,
+            to_address TEXT,
+            usdc_delta REAL NOT NULL DEFAULT 0,
+            apx_delta REAL NOT NULL DEFAULT 0,
+            apy_delta REAL NOT NULL DEFAULT 0,
+            other_token_flows_json TEXT NOT NULL DEFAULT '{}',
+            eth_gas_eth REAL NOT NULL DEFAULT 0,
+            eth_price_usd REAL,
+            gas_usd REAL,
+            ccip_flagged INTEGER NOT NULL DEFAULT 0,
+            automated_source TEXT,
+            tx_status INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (wallet_hash, tx_hash)
+          );
+          CREATE INDEX IF NOT EXISTS idx_ext_onchain_ts ON onchain_txs(ts_ms DESC);
+          CREATE INDEX IF NOT EXISTS idx_ext_onchain_protocol_ts ON onchain_txs(protocol, ts_ms DESC);
+        `);
+        db.exec(`PRAGMA user_version = ${EXTERNAL_ARB_SCHEMA_VERSION};`);
+      }
+      this.db = db;
+    } catch (error) {
+      try { db.close(); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try { this.db.close(); } catch { /* ignore */ }
+  }
+
+  listWatchWalletsInternal(): WatchWalletRecord[] {
+    const rows = this.db.prepare(
+      'SELECT id, address, label, scopes_json, enabled, created_at, updated_at FROM watch_addresses ORDER BY created_at ASC, id ASC',
+    ).all() as Array<Record<string, unknown>>;
+    return rows.map(row => ({
+      id: String(row.id),
+      address: String(row.address),
+      label: String(row.label),
+      scopes: parseScopesJson(row.scopes_json),
+      enabled: Number(row.enabled) !== 0,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
+  listWatchWallets(): WatchWalletView[] {
+    return this.listWatchWalletsInternal().map(toWatchWalletView);
+  }
+
+  addWatchWallet(input: {
+    address: string;
+    label: string;
+    scopes: ExternalArbScope[];
+    nowMs: number;
+  }): WatchWalletView {
+    const normalized = normalizeEvmAddress(input.address);
+    if (!normalized) throw new Error('invalid_address');
+    const existing = this.listWatchWalletsInternal();
+    if (existing.length >= EXTERNAL_ARB_MAX_WATCH_WALLETS) {
+      throw new Error('wallet_limit_reached');
+    }
+    if (existing.some(w => w.address === normalized)) {
+      throw new Error('wallet_duplicate');
+    }
+    const id = randomUUID();
+    const label = sanitizeNote(input.label, 40) || maskEvmAddress(normalized);
+    const scopes = [...new Set(input.scopes.filter(isExternalArbScope))];
+    const finalScopes: ExternalArbScope[] = scopes.length > 0 ? scopes : ['evm', 'hyperliquid', 'lighter'];
+    this.db.prepare(
+      'INSERT INTO watch_addresses(id, address, label, scopes_json, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(id, normalized, label, JSON.stringify(finalScopes), input.nowMs, input.nowMs);
+    return toWatchWalletView({
+      id,
+      address: normalized,
+      label,
+      scopes: finalScopes,
+      enabled: true,
+      createdAt: input.nowMs,
+      updatedAt: input.nowMs,
+    });
+  }
+
+  updateWatchWallet(input: {
+    id: string;
+    label?: string;
+    scopes?: ExternalArbScope[];
+    enabled?: boolean;
+    nowMs: number;
+  }): WatchWalletView | null {
+    const current = this.db.prepare(
+      'SELECT id, address, label, scopes_json, enabled, created_at, updated_at FROM watch_addresses WHERE id = ?',
+    ).get(input.id) as Record<string, unknown> | undefined;
+    if (!current) return null;
+    const nextLabel = input.label !== undefined
+      ? (sanitizeNote(input.label, 40) || maskEvmAddress(String(current.address)))
+      : String(current.label);
+    const nextScopes = input.scopes !== undefined
+      ? [...new Set(input.scopes.filter(isExternalArbScope))]
+      : parseScopesJson(current.scopes_json);
+    const finalScopes: ExternalArbScope[] = nextScopes.length > 0 ? nextScopes : parseScopesJson(current.scopes_json);
+    const nextEnabled = input.enabled !== undefined ? input.enabled : Number(current.enabled) !== 0;
+
+    this.db.prepare(
+      'UPDATE watch_addresses SET label = ?, scopes_json = ?, enabled = ?, updated_at = ? WHERE id = ?',
+    ).run(nextLabel, JSON.stringify(finalScopes), nextEnabled ? 1 : 0, input.nowMs, input.id);
+
+    return toWatchWalletView({
+      id: String(current.id),
+      address: String(current.address),
+      label: nextLabel,
+      scopes: finalScopes,
+      enabled: nextEnabled,
+      createdAt: Number(current.created_at),
+      updatedAt: input.nowMs,
+    });
+  }
+
+  deleteWatchWallet(id: string, activeDiscoveredHashes: ReadonlySet<string> = new Set()): boolean {
+    const row = this.db.prepare('SELECT id, address FROM watch_addresses WHERE id = ?').get(id) as { id?: string; address?: string } | undefined;
+    if (!row?.address) return false;
+    const wHash = addressHash(String(row.address));
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM watch_addresses WHERE id = ?').run(id);
+      if (!activeDiscoveredHashes.has(wHash)) {
+        this.db.prepare('DELETE FROM sync_cursors WHERE wallet_hash = ?').run(wHash);
+        this.db.prepare('DELETE FROM venue_fills WHERE wallet_hash = ?').run(wHash);
+        this.db.prepare('DELETE FROM venue_funding WHERE wallet_hash = ?').run(wHash);
+        this.db.prepare('DELETE FROM venue_account_snapshots WHERE wallet_hash = ?').run(wHash);
+        this.db.prepare('DELETE FROM onchain_txs WHERE wallet_hash = ?').run(wHash);
+      }
+      this.db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  getCursor(streamKey: string): SyncCursorRecord | null {
+    const row = this.db.prepare('SELECT * FROM sync_cursors WHERE stream_key = ?').get(streamKey) as Record<string, unknown> | undefined;
+    return row ? this.mapCursor(row) : null;
+  }
+
+  listCursors(): SyncCursorRecord[] {
+    const rows = this.db.prepare('SELECT * FROM sync_cursors ORDER BY venue ASC, stream_key ASC').all() as Array<Record<string, unknown>>;
+    return rows.map(r => this.mapCursor(r));
+  }
+
+  private mapCursor(row: Record<string, unknown>): SyncCursorRecord {
+    return {
+      streamKey: String(row.stream_key),
+      strategy: String(row.strategy) as ExternalArbStrategy | 'shared',
+      venue: String(row.venue),
+      accountRef: String(row.account_ref),
+      walletHash: row.wallet_hash === null || row.wallet_hash === undefined ? null : String(row.wallet_hash),
+      cursorMs: Number(row.cursor_ms ?? 0),
+      cursorBlock: Number(row.cursor_block ?? 0),
+      lastAttemptAt: Number(row.last_attempt_at ?? 0),
+      lastSuccessAt: row.last_success_at === null || row.last_success_at === undefined ? null : Number(row.last_success_at),
+      cooldownUntil: Number(row.cooldown_until ?? 0),
+      status: String(row.status ?? 'idle') as SyncStreamStatus,
+      truncated: Number(row.truncated ?? 0) !== 0,
+      recordCount: Number(row.record_count ?? 0),
+      errorSummary: row.error_summary === null || row.error_summary === undefined ? null : String(row.error_summary),
+      credentialRev: row.credential_rev === null || row.credential_rev === undefined ? null : String(row.credential_rev),
+    };
+  }
+
+  upsertCursor(cursor: SyncCursorRecord): void {
+    this.db.prepare(`
+      INSERT INTO sync_cursors(
+        stream_key, strategy, venue, account_ref, wallet_hash, cursor_ms, cursor_block,
+        last_attempt_at, last_success_at, cooldown_until, status, truncated, record_count,
+        error_summary, credential_rev
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(stream_key) DO UPDATE SET
+        strategy = excluded.strategy,
+        venue = excluded.venue,
+        account_ref = excluded.account_ref,
+        wallet_hash = excluded.wallet_hash,
+        cursor_ms = excluded.cursor_ms,
+        cursor_block = excluded.cursor_block,
+        last_attempt_at = excluded.last_attempt_at,
+        last_success_at = excluded.last_success_at,
+        cooldown_until = excluded.cooldown_until,
+        status = excluded.status,
+        truncated = excluded.truncated,
+        record_count = excluded.record_count,
+        error_summary = excluded.error_summary,
+        credential_rev = excluded.credential_rev
+    `).run(
+      cursor.streamKey,
+      cursor.strategy,
+      cursor.venue,
+      cursor.accountRef,
+      cursor.walletHash,
+      cursor.cursorMs,
+      cursor.cursorBlock,
+      cursor.lastAttemptAt,
+      cursor.lastSuccessAt,
+      cursor.cooldownUntil,
+      cursor.status,
+      cursor.truncated ? 1 : 0,
+      cursor.recordCount,
+      cursor.errorSummary ? sanitizeNote(cursor.errorSummary, 160) : null,
+      cursor.credentialRev,
+    );
+  }
+
+  upsertVenueFills(rows: readonly VenueFillRow[]): number {
+    if (rows.length === 0) return 0;
+    const stmt = this.db.prepare(`
+      INSERT INTO venue_fills(
+        fill_key, strategy, venue, account_ref, wallet_hash, symbol, side, qty, price,
+        realized_pnl_usd, fee_usd, fee_asset, order_id, tx_hash, source_kind, ts_ms, credential_rev
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(fill_key) DO UPDATE SET
+        realized_pnl_usd = COALESCE(excluded.realized_pnl_usd, venue_fills.realized_pnl_usd),
+        fee_usd = COALESCE(excluded.fee_usd, venue_fills.fee_usd),
+        fee_asset = COALESCE(excluded.fee_asset, venue_fills.fee_asset),
+        order_id = COALESCE(excluded.order_id, venue_fills.order_id),
+        tx_hash = COALESCE(excluded.tx_hash, venue_fills.tx_hash),
+        source_kind = CASE
+          WHEN venue_fills.source_kind = excluded.source_kind THEN venue_fills.source_kind
+          ELSE 'both'
+        END,
+        credential_rev = COALESCE(excluded.credential_rev, venue_fills.credential_rev)
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const r of rows) {
+        stmt.run(
+          r.fillKey,
+          r.strategy,
+          r.venue,
+          r.accountRef,
+          r.walletHash,
+          r.symbol,
+          r.side,
+          r.qty,
+          r.price,
+          r.realizedPnlUsd,
+          r.feeUsd,
+          r.feeAsset,
+          r.orderId,
+          r.txHash,
+          r.sourceKind,
+          r.tsMs,
+          r.credentialRev,
+        );
+      }
+      this.db.exec('COMMIT');
+      return rows.length;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  upsertVenueFunding(rows: readonly VenueFundingRow[]): number {
+    if (rows.length === 0) return 0;
+    const stmt = this.db.prepare(`
+      INSERT INTO venue_funding(
+        funding_key, strategy, venue, account_ref, wallet_hash, symbol, amount_usd, asset, ts_ms, credential_rev
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(funding_key) DO UPDATE SET
+        amount_usd = COALESCE(excluded.amount_usd, venue_funding.amount_usd),
+        credential_rev = COALESCE(excluded.credential_rev, venue_funding.credential_rev)
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const r of rows) {
+        stmt.run(
+          r.fundingKey,
+          r.strategy,
+          r.venue,
+          r.accountRef,
+          r.walletHash,
+          r.symbol,
+          r.amountUsd,
+          r.asset,
+          r.tsMs,
+          r.credentialRev,
+        );
+      }
+      this.db.exec('COMMIT');
+      return rows.length;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  upsertAccountSnapshots(rows: readonly VenueAccountSnapshotRow[]): number {
+    if (rows.length === 0) return 0;
+    const stmt = this.db.prepare(`
+      INSERT INTO venue_account_snapshots(
+        snapshot_key, strategy, venue, account_ref, wallet_hash, symbol,
+        position_qty, realized_pnl_usd, unrealized_pnl_usd, note, observed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(snapshot_key) DO UPDATE SET
+        strategy = excluded.strategy,
+        position_qty = excluded.position_qty,
+        realized_pnl_usd = excluded.realized_pnl_usd,
+        unrealized_pnl_usd = excluded.unrealized_pnl_usd,
+        note = excluded.note,
+        observed_at = excluded.observed_at
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const r of rows) {
+        stmt.run(
+          r.snapshotKey,
+          r.strategy,
+          r.venue,
+          r.accountRef,
+          r.walletHash,
+          r.symbol,
+          r.positionQty,
+          r.realizedPnlUsd,
+          r.unrealizedPnlUsd,
+          r.note ? sanitizeNote(r.note, 180) : null,
+          r.observedAt,
+        );
+      }
+      this.db.exec('COMMIT');
+      return rows.length;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  upsertOnchainTxs(rows: readonly OnchainTxRow[]): number {
+    if (rows.length === 0) return 0;
+    const stmt = this.db.prepare(`
+      INSERT INTO onchain_txs(
+        wallet_hash, tx_hash, wallet_ref, block_number, ts_ms, protocol, action,
+        method_id, to_address, usdc_delta, apx_delta, apy_delta, other_token_flows_json,
+        eth_gas_eth, eth_price_usd, gas_usd, ccip_flagged, automated_source, tx_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(wallet_hash, tx_hash) DO UPDATE SET
+        protocol = excluded.protocol,
+        action = excluded.action,
+        method_id = COALESCE(excluded.method_id, onchain_txs.method_id),
+        to_address = COALESCE(excluded.to_address, onchain_txs.to_address),
+        usdc_delta = excluded.usdc_delta,
+        apx_delta = excluded.apx_delta,
+        apy_delta = excluded.apy_delta,
+        other_token_flows_json = excluded.other_token_flows_json,
+        eth_gas_eth = excluded.eth_gas_eth,
+        eth_price_usd = COALESCE(excluded.eth_price_usd, onchain_txs.eth_price_usd),
+        gas_usd = COALESCE(excluded.gas_usd, onchain_txs.gas_usd),
+        ccip_flagged = excluded.ccip_flagged,
+        automated_source = COALESCE(excluded.automated_source, onchain_txs.automated_source),
+        tx_status = excluded.tx_status
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const r of rows) {
+        stmt.run(
+          r.walletHash,
+          r.txHash,
+          r.walletRef,
+          r.blockNumber,
+          r.tsMs,
+          r.protocol,
+          r.action,
+          r.methodId,
+          r.toAddress,
+          r.usdcDelta,
+          r.apxDelta,
+          r.apyDelta,
+          r.otherTokenFlowsJson,
+          r.ethGasEth,
+          r.ethPriceUsd,
+          r.gasUsd,
+          r.ccipFlagged ? 1 : 0,
+          r.automatedSource,
+          r.txStatus,
+        );
+      }
+      this.db.exec('COMMIT');
+      return rows.length;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  /** L209：Binance 凭据被权限拒绝或更换修订后，立即清理失效修订的历史缓存，避免旧数据残留。 */
+  purgeBinanceByCredentialRev(rev: string): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare("DELETE FROM venue_fills WHERE venue = 'binance' AND (credential_rev = ? OR credential_rev IS NULL)").run(rev);
+      this.db.prepare("DELETE FROM venue_funding WHERE venue = 'binance' AND (credential_rev = ? OR credential_rev IS NULL)").run(rev);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  queryVenueFills(strategy: ExternalArbStrategy, windowStartMs: number | null, windowEndMs: number): VenueFillRow[] {
+    const sql = windowStartMs === null
+      ? 'SELECT * FROM venue_fills WHERE strategy = ? AND ts_ms <= ? ORDER BY ts_ms ASC, fill_key ASC'
+      : 'SELECT * FROM venue_fills WHERE strategy = ? AND ts_ms >= ? AND ts_ms <= ? ORDER BY ts_ms ASC, fill_key ASC';
+    const rows = (windowStartMs === null
+      ? this.db.prepare(sql).all(strategy, windowEndMs)
+      : this.db.prepare(sql).all(strategy, windowStartMs, windowEndMs)) as Array<Record<string, unknown>>;
+    return rows.map(r => ({
+      fillKey: String(r.fill_key),
+      strategy: String(r.strategy) as ExternalArbStrategy,
+      venue: String(r.venue) as 'hyperliquid' | 'binance',
+      accountRef: String(r.account_ref),
+      walletHash: r.wallet_hash === null ? null : String(r.wallet_hash),
+      symbol: String(r.symbol),
+      side: String(r.side) === 'buy' ? 'buy' : 'sell',
+      qty: String(r.qty),
+      price: String(r.price),
+      realizedPnlUsd: r.realized_pnl_usd === null ? null : Number(r.realized_pnl_usd),
+      feeUsd: r.fee_usd === null ? null : Number(r.fee_usd),
+      feeAsset: r.fee_asset === null ? null : String(r.fee_asset),
+      orderId: r.order_id === null ? null : String(r.order_id),
+      txHash: r.tx_hash === null ? null : String(r.tx_hash),
+      sourceKind: String(r.source_kind) as FillSourceKind,
+      tsMs: Number(r.ts_ms),
+      credentialRev: r.credential_rev === null ? null : String(r.credential_rev),
+    }));
+  }
+
+  queryVenueFunding(strategy: ExternalArbStrategy, windowStartMs: number | null, windowEndMs: number): VenueFundingRow[] {
+    const sql = windowStartMs === null
+      ? 'SELECT * FROM venue_funding WHERE strategy = ? AND ts_ms <= ? ORDER BY ts_ms ASC, funding_key ASC'
+      : 'SELECT * FROM venue_funding WHERE strategy = ? AND ts_ms >= ? AND ts_ms <= ? ORDER BY ts_ms ASC, funding_key ASC';
+    const rows = (windowStartMs === null
+      ? this.db.prepare(sql).all(strategy, windowEndMs)
+      : this.db.prepare(sql).all(strategy, windowStartMs, windowEndMs)) as Array<Record<string, unknown>>;
+    return rows.map(r => ({
+      fundingKey: String(r.funding_key),
+      strategy: String(r.strategy) as ExternalArbStrategy,
+      venue: String(r.venue) as 'hyperliquid' | 'binance',
+      accountRef: String(r.account_ref),
+      walletHash: r.wallet_hash === null ? null : String(r.wallet_hash),
+      symbol: String(r.symbol),
+      amountUsd: r.amount_usd === null ? null : Number(r.amount_usd),
+      asset: String(r.asset),
+      tsMs: Number(r.ts_ms),
+      credentialRev: r.credential_rev === null ? null : String(r.credential_rev),
+    }));
+  }
+
+  queryAccountSnapshots(strategy?: ExternalArbStrategy): VenueAccountSnapshotRow[] {
+    const sql = strategy
+      ? "SELECT * FROM venue_account_snapshots WHERE strategy = ? OR strategy = 'shared' ORDER BY venue ASC, symbol ASC"
+      : 'SELECT * FROM venue_account_snapshots ORDER BY venue ASC, symbol ASC';
+    const rows = (strategy
+      ? this.db.prepare(sql).all(strategy)
+      : this.db.prepare(sql).all()) as Array<Record<string, unknown>>;
+    return rows.map(r => ({
+      snapshotKey: String(r.snapshot_key),
+      strategy: String(r.strategy) as ExternalArbStrategy | 'shared',
+      venue: String(r.venue) as 'hyperliquid' | 'lighter' | 'rh-lighter',
+      accountRef: String(r.account_ref),
+      walletHash: r.wallet_hash === null ? null : String(r.wallet_hash),
+      symbol: String(r.symbol),
+      positionQty: r.position_qty === null ? null : String(r.position_qty),
+      realizedPnlUsd: r.realized_pnl_usd === null ? null : Number(r.realized_pnl_usd),
+      unrealizedPnlUsd: r.unrealized_pnl_usd === null ? null : Number(r.unrealized_pnl_usd),
+      note: r.note === null ? null : String(r.note),
+      observedAt: Number(r.observed_at),
+    }));
+  }
+
+  queryOnchainTxsUpTo(windowEndMs: number): OnchainTxRow[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM onchain_txs WHERE ts_ms <= ? ORDER BY ts_ms ASC, block_number ASC, tx_hash ASC',
+    ).all(windowEndMs) as Array<Record<string, unknown>>;
+    return rows.map(r => ({
+      walletHash: String(r.wallet_hash),
+      txHash: String(r.tx_hash),
+      walletRef: String(r.wallet_ref),
+      blockNumber: Number(r.block_number),
+      tsMs: Number(r.ts_ms),
+      protocol: String(r.protocol) as OnchainProtocol,
+      action: String(r.action),
+      methodId: r.method_id === null ? null : String(r.method_id),
+      toAddress: r.to_address === null ? null : String(r.to_address),
+      usdcDelta: Number(r.usdc_delta ?? 0),
+      apxDelta: Number(r.apx_delta ?? 0),
+      apyDelta: Number(r.apy_delta ?? 0),
+      otherTokenFlowsJson: String(r.other_token_flows_json ?? '{}'),
+      ethGasEth: Number(r.eth_gas_eth ?? 0),
+      ethPriceUsd: r.eth_price_usd === null ? null : Number(r.eth_price_usd),
+      gasUsd: r.gas_usd === null ? null : Number(r.gas_usd),
+      ccipFlagged: Number(r.ccip_flagged ?? 0) !== 0,
+      automatedSource: r.automated_source === 'apyx-exec' || r.automated_source === 'apyx-flash-loop'
+        ? r.automated_source
+        : null,
+      txStatus: Number(r.tx_status ?? 1),
+    }));
+  }
+
+  hasAnySyncedData(): boolean {
+    const row = this.db.prepare(`
+      SELECT (
+        EXISTS(SELECT 1 FROM venue_fills LIMIT 1)
+        OR EXISTS(SELECT 1 FROM venue_funding LIMIT 1)
+        OR EXISTS(SELECT 1 FROM venue_account_snapshots LIMIT 1)
+        OR EXISTS(SELECT 1 FROM onchain_txs LIMIT 1)
+      ) AS has_any
+    `).get() as { has_any?: number } | undefined;
+    return Number(row?.has_any ?? 0) !== 0;
+  }
+}

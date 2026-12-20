@@ -121,6 +121,11 @@ export interface ApyxManager {
   walletAddress(): string | null;
   tradingAddress(): string | null;
   walletAddresses(): string[];
+  automatedArbDedupKeys?(): {
+    walletAddresses: ReadonlySet<string>;
+    txHashes: ReadonlySet<string>;
+    binanceOrderIds: ReadonlySet<string>;
+  };
   loop(context: ApyxLoopContext): Promise<void>;
   shutdown(): void;
   drain(): Promise<void>;
@@ -369,6 +374,28 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     walletAddress: () => exec ? exec.walletAddress() : null,
     tradingAddress: () => exec ? exec.tradingAddress() : null,
     walletAddresses: () => [...new Set([...execWalletList(), ...flashLoopWalletList()])],
+    automatedArbDedupKeys: () => {
+      const walletAddresses = new Set<string>(
+        [...execWalletList(), ...flashLoopWalletList()].map(a => a.toLowerCase()),
+      );
+      const txHashes = new Set<string>();
+      const binanceOrderIds = new Set<string>();
+      try {
+        const k = exec?.automatedDedupKeys();
+        if (k) {
+          for (const h of k.txHashes) txHashes.add(h);
+          for (const id of k.binanceOrderIds) binanceOrderIds.add(id);
+        }
+      } catch { /* fail-soft */ }
+      try {
+        const k = flashLoop?.automatedDedupKeys();
+        if (k) {
+          for (const h of k.txHashes) txHashes.add(h);
+          for (const id of k.binanceOrderIds) binanceOrderIds.add(id);
+        }
+      } catch { /* fail-soft */ }
+      return { walletAddresses, txHashes, binanceOrderIds };
+    },
     shutdown(): void {
       const steps: Array<[string, () => void]> = [
         ['feed.shutdown', () => feed.shutdown()],

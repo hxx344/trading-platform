@@ -1,0 +1,798 @@
+import {
+  Download,
+  GitBranch,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Trash2,
+  Wallet,
+} from 'lucide-react';
+import { memo, useEffect, useRef, useState, type FormEvent } from 'react';
+import { api, ApiError } from '../api.ts';
+import { clock } from '../labels.ts';
+import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
+import { useLiveResource } from '../use-live-resource.ts';
+import {
+  ANALYTICS_REFRESH_MS,
+  ANALYTICS_TIMEOUT_MS,
+  QUALITY_LABELS,
+  analyticsExportFilename,
+  analyticsExportUrl,
+  analyticsExternalArbPath,
+  formatInt,
+  formatQty,
+  formatSignedQty,
+  formatSignedUsd,
+  formatUsd,
+  valueTone,
+  type AnalyticsRange,
+  type ExternalArbLookbackDays,
+  type ExternalArbReport,
+  type ExternalArbScope,
+  type ExternalArbSnapshotNote,
+  type ExternalArbVenueBreakdown,
+} from './analytics-model.ts';
+import {
+  DEFAULT_EXTERNAL_ARB_LOOKBACK_DAYS,
+  DEFAULT_WATCH_WALLET_SCOPES,
+  DISCOVERED_KIND_LABELS,
+  EXTERNAL_ARB_LOOKBACK_OPTIONS,
+  EXTERNAL_ARB_SCOPES,
+  LOOKBACK_LABELS,
+  SCOPE_LABELS,
+  SCOPE_SHORT_LABELS,
+  STREAM_STATUS_LABELS,
+  buildDeleteWalletPayload,
+  buildToggleWalletPayload,
+  buildTriggerSyncPayload,
+  parseLookbackDays,
+  streamStatusTone,
+  toggleScopeSelection,
+  validateWatchWalletDraft,
+} from './external-arb-form.ts';
+
+export type ExternalArbTab = 'ant-arb' | 'apyx-onchain-arb' | 'wallets';
+
+export interface ExternalArbPanelProps {
+  range: AnalyticsRange;
+  activeTab: ExternalArbTab;
+  onTabChange: (tab: ExternalArbTab) => void;
+  onExpired: () => void;
+  onOverviewRefresh: () => void;
+}
+
+const SYNC_POLL_MS = 2_000;
+
+function VenueTable({
+  rows,
+  emptyText,
+  tableAttr,
+}: {
+  rows: readonly ExternalArbVenueBreakdown[];
+  emptyText: string;
+  tableAttr: string;
+}) {
+  return (
+    <div className="table-wrap">
+      <table className="data an-ext-venue-table" data-ext-venue-table={tableAttr}>
+        <thead>
+          <tr>
+            <th>场所 / 标的</th>
+            <th className="num">常规成交</th>
+            <th className="num">TWAP 切片</th>
+            <th className="num">资金费次</th>
+            <th className="num">买入 / 卖出量</th>
+            <th className="num">毛盈亏</th>
+            <th className="num">手续费</th>
+            <th className="num">资金费</th>
+            <th className="num">净盈亏</th>
+            <th>口径说明</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.length === 0 ? (
+            <tr><td colSpan={10}><TableEmpty>{emptyText}</TableEmpty></td></tr>
+          ) : (
+            rows.map(row => {
+              const grossTone = valueTone(row.grossPnlUsd);
+              const fundTone = valueTone(row.fundingUsd);
+              const netTone = valueTone(row.netPnlUsd);
+              return (
+                <tr key={`${row.venue}:${row.symbol}`} data-ext-venue-row={`${row.venue}:${row.symbol}`}>
+                  <td>
+                    <div className="an-mod-cell">
+                      <div className="an-mod-head">
+                        <strong>{row.label}</strong>
+                        <span className={`an-pill ${row.dataQuality}`}>{QUALITY_LABELS[row.dataQuality]}</span>
+                      </div>
+                      <span className="an-mod-sub an-mono">
+                        {row.symbol}
+                        {row.excludedAutomatedFillCount > 0 ? ` · 已剔除自动单 ${row.excludedAutomatedFillCount} 笔` : ''}
+                      </span>
+                    </div>
+                  </td>
+                  <td className="num an-mono">{formatInt(row.regularFillCount)}</td>
+                  <td className="num an-mono">{formatInt(row.twapFillCount)}</td>
+                  <td className="num an-mono">{formatInt(row.fundingCount)}</td>
+                  <td className="num an-mono">{formatQty(row.buyQty)} / {formatQty(row.sellQty)}</td>
+                  <td className={`num an-mono ${grossTone === 'up' ? 'an-up' : grossTone === 'down' ? 'an-down' : ''}`}>
+                    {formatSignedUsd(row.grossPnlUsd)}
+                  </td>
+                  <td className="num an-mono">{formatUsd(row.feesUsd)}</td>
+                  <td className={`num an-mono ${fundTone === 'up' ? 'an-up' : fundTone === 'down' ? 'an-down' : ''}`}>
+                    {formatSignedUsd(row.fundingUsd)}
+                  </td>
+                  <td className={`num an-mono ${netTone === 'up' ? 'an-up' : netTone === 'down' ? 'an-down' : ''}`}>
+                    {formatSignedUsd(row.netPnlUsd)}
+                  </td>
+                  <td className="an-note-cell">{row.note ?? '—'}</td>
+                </tr>
+              );
+            })
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function SnapshotTable({
+  snapshots,
+  title,
+}: {
+  snapshots: readonly ExternalArbSnapshotNote[];
+  title: string;
+}) {
+  if (snapshots.length === 0) return null;
+  return (
+    <>
+      <div className="an-ext-subhead">
+        <h3>{title}（只读参考快照，不并入已实现合计）</h3>
+      </div>
+      <div className="table-wrap">
+        <table className="data an-ext-stream-table">
+          <thead>
+            <tr>
+              <th>场所</th>
+              <th>账户</th>
+              <th>标的 / 指标</th>
+              <th className="num">当前持仓</th>
+              <th className="num">快照已实现</th>
+              <th className="num">快照未实现</th>
+              <th>采集时间</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            {snapshots.map((snap, idx) => (
+              <tr key={`${snap.venue}:${snap.accountRef}:${snap.symbol}:${idx}`}>
+                <td>{snap.venue}</td>
+                <td className="an-mono">{snap.accountRef}</td>
+                <td className="an-mono">{snap.symbol}</td>
+                <td className="num an-mono">{snap.positionQty ?? '—'}</td>
+                <td className="num an-mono">{formatSignedUsd(snap.realizedPnlUsd)}</td>
+                <td className="num an-mono">{formatSignedUsd(snap.unrealizedPnlUsd)}</td>
+                <td className="an-mono">{clock(snap.observedAt)}</td>
+                <td className="an-note-cell">{snap.note ?? '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+export const ExternalArbPanel = memo(function ExternalArbPanel({
+  range,
+  activeTab,
+  onTabChange,
+  onExpired,
+  onOverviewRefresh,
+}: ExternalArbPanelProps) {
+  const [lookbackDays, setLookbackDays] = useState<ExternalArbLookbackDays>(DEFAULT_EXTERNAL_ARB_LOOKBACK_DAYS);
+  const [addrInput, setAddrInput] = useState('');
+  const [labelInput, setLabelInput] = useState('');
+  const [scopeInput, setScopeInput] = useState<ExternalArbScope[]>([...DEFAULT_WATCH_WALLET_SCOPES]);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const actionLockRef = useRef(false);
+  const prevInProgressRef = useRef(false);
+  const overviewRefreshRef = useRef(onOverviewRefresh);
+  overviewRefreshRef.current = onOverviewRefresh;
+
+  const path = analyticsExternalArbPath(range);
+  const res = useLiveResource<ExternalArbReport>(path, {
+    intervalMs: ANALYTICS_REFRESH_MS,
+    timeoutMs: ANALYTICS_TIMEOUT_MS,
+    onExpired,
+  });
+  const { data, status, error, refresh } = res;
+
+  const inProgress = Boolean(data?.syncState.inProgress);
+
+  useEffect(() => {
+    if (prevInProgressRef.current && !inProgress) {
+      overviewRefreshRef.current();
+    }
+    prevInProgressRef.current = inProgress;
+  }, [inProgress]);
+
+  useEffect(() => {
+    if (!inProgress) return;
+    const timer = window.setTimeout(() => {
+      void refresh();
+    }, SYNC_POLL_MS);
+    return () => window.clearTimeout(timer);
+  }, [inProgress, data?.generatedAt, refresh]);
+
+  const handleSync = async () => {
+    if (actionLockRef.current || inProgress) return;
+    actionLockRef.current = true;
+    setBusyAction('sync');
+    setFeedback(null);
+    try {
+      const payload = buildTriggerSyncPayload(lookbackDays, 'all');
+      await api('/api/analytics/external-arb/sync', { body: payload });
+      setFeedback({ kind: 'ok', text: `已触发外部套利后台同步（回看 ${LOOKBACK_LABELS[lookbackDays]}），完成后将自动刷新汇总。` });
+      await refresh();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : '触发同步失败');
+      setFeedback({ kind: 'err', text: msg });
+    } finally {
+      actionLockRef.current = false;
+      setBusyAction(null);
+    }
+  };
+
+  const handleAddWallet = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (actionLockRef.current) return;
+    const validation = validateWatchWalletDraft({
+      address: addrInput,
+      label: labelInput,
+      scopes: scopeInput,
+    });
+    if (!validation.ok) {
+      setFeedback({ kind: 'err', text: validation.error });
+      return;
+    }
+    actionLockRef.current = true;
+    setBusyAction('add-wallet');
+    setFeedback(null);
+    try {
+      await api('/api/analytics/external-arb/wallets', { body: validation.payload });
+      setAddrInput('');
+      setLabelInput('');
+      setScopeInput([...DEFAULT_WATCH_WALLET_SCOPES]);
+      setFeedback({ kind: 'ok', text: '已添加只读观察地址，请点击「立即同步」拉取该地址的历史记录。' });
+      await refresh();
+      overviewRefreshRef.current();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : '添加观察地址失败');
+      setFeedback({ kind: 'err', text: msg });
+    } finally {
+      actionLockRef.current = false;
+      setBusyAction(null);
+    }
+  };
+
+  const handleToggleWallet = async (id: string, nextEnabled: boolean) => {
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
+    setBusyAction(`toggle:${id}`);
+    setFeedback(null);
+    try {
+      await api('/api/analytics/external-arb/wallets/update', {
+        body: buildToggleWalletPayload(id, nextEnabled),
+      });
+      await refresh();
+      overviewRefreshRef.current();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : '更新观察地址状态失败');
+      setFeedback({ kind: 'err', text: msg });
+    } finally {
+      actionLockRef.current = false;
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteWallet = async (id: string) => {
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
+    setBusyAction(`delete:${id}`);
+    setFeedback(null);
+    try {
+      await api('/api/analytics/external-arb/wallets/delete', {
+        body: buildDeleteWalletPayload(id),
+      });
+      setFeedback({ kind: 'ok', text: '已移除该只读观察地址并级联清理其专属缓存。' });
+      await refresh();
+      overviewRefreshRef.current();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : '删除观察地址失败');
+      setFeedback({ kind: 'err', text: msg });
+    } finally {
+      actionLockRef.current = false;
+      setBusyAction(null);
+    }
+  };
+
+  const syncState = data?.syncState;
+  const statusPill = !data
+    ? { cls: 'unavailable', text: '加载中' }
+    : !syncState?.available
+      ? { cls: 'danger', text: '隔离库降级' }
+      : syncState.inProgress
+        ? { cls: 'paper', text: '同步中…' }
+        : data.warnings.length > 0
+          ? { cls: 'partial', text: `有 ${data.warnings.length} 项口径提示` }
+          : syncState.lastSuccessAt
+            ? { cls: 'complete', text: `上次同步 ${clock(syncState.lastSuccessAt)}` }
+            : { cls: 'unavailable', text: '尚未同步' };
+
+  return (
+    <section className="panel" data-external-arb-panel="">
+      <header className="panel-heading">
+        <h2>
+          <GitBranch size={15} aria-hidden="true" />
+          外部与链上套利深度拆解（ANT 跨场所 / Apyx 链上+STRC 对冲）
+          <span className={`an-pill ${statusPill.cls}`} data-ext-sync-pill="">{statusPill.text}</span>
+        </h2>
+        <div className="an-panel-actions">
+          <label className="visually-hidden" htmlFor="an-ext-lookback">外部套利同步回看天数</label>
+          <select
+            id="an-ext-lookback"
+            className="an-ext-select"
+            value={lookbackDays}
+            disabled={inProgress || busyAction === 'sync'}
+            onChange={e => setLookbackDays(parseLookbackDays(e.target.value))}
+            data-ext-lookback=""
+          >
+            {EXTERNAL_ARB_LOOKBACK_OPTIONS.map(days => (
+              <option key={days} value={days}>{LOOKBACK_LABELS[days]}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="button secondary"
+            disabled={!syncState?.available || inProgress || busyAction === 'sync'}
+            onClick={() => void handleSync()}
+            data-ext-sync-btn=""
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+            {inProgress || busyAction === 'sync' ? '同步中…' : '立即同步'}
+          </button>
+          <a
+            className="an-export-btn"
+            href={analyticsExportUrl('external-arb', range, 'csv')}
+            download={analyticsExportFilename('external-arb', range, 'csv')}
+            data-export-link="external-arb-csv"
+          >
+            <Download size={13} aria-hidden="true" />套利 CSV
+          </a>
+          <a
+            className="an-export-btn"
+            href={analyticsExportUrl('external-arb', range, 'json')}
+            download={analyticsExportFilename('external-arb', range, 'json')}
+            data-export-link="external-arb-json"
+          >
+            <Download size={13} aria-hidden="true" />套利 JSON
+          </a>
+        </div>
+      </header>
+
+      <div className="an-ext-body">
+        {!data ? (
+          status === 'error' || status === 'offline' ? (
+            <StatePanel kind="error" title="外部套利分析读取失败" detail={error?.message ?? '网络离线'}>
+              <button type="button" className="button primary" onClick={() => void refresh()}>重试读取</button>
+            </StatePanel>
+          ) : (
+            <StatePanel kind="loading" title="正在读取外部与链上套利本地缓存…" />
+          )
+        ) : (
+          <>
+            <div className="an-ext-toolbar">
+              <div className="an-ext-tabs" role="tablist" aria-label="外部与链上套利视角">
+                <button
+                  type="button"
+                  role="tab"
+                  className={`an-ext-tab${activeTab === 'ant-arb' ? ' active' : ''}`}
+                  aria-selected={activeTab === 'ant-arb'}
+                  data-ext-tab="ant-arb"
+                  onClick={() => onTabChange('ant-arb')}
+                >
+                  ANT 跨场所
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  className={`an-ext-tab${activeTab === 'apyx-onchain-arb' ? ' active' : ''}`}
+                  aria-selected={activeTab === 'apyx-onchain-arb'}
+                  data-ext-tab="apyx-onchain-arb"
+                  onClick={() => onTabChange('apyx-onchain-arb')}
+                >
+                  Apyx 链上 + STRC 对冲
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  className={`an-ext-tab${activeTab === 'wallets' ? ' active' : ''}`}
+                  aria-selected={activeTab === 'wallets'}
+                  data-ext-tab="wallets"
+                  onClick={() => onTabChange('wallets')}
+                >
+                  观察地址与同步（{data.watchWallets.length + data.discoveredSources.length}）
+                </button>
+              </div>
+              <span className="an-muted an-mono">
+                纯本地只读查询（手动触发外部同步）
+              </span>
+            </div>
+
+            {feedback ? (
+              <div className={`an-ext-feedback ${feedback.kind}`} role="status" data-ext-feedback="">
+                {feedback.text}
+              </div>
+            ) : null}
+
+            {data.warnings.length > 0 ? (
+              <Callout tone="warning">
+                <div className="an-ext-warnings" data-ext-warnings="">
+                  <strong><ShieldAlert size={13} aria-hidden="true" /> 口径与完整性边界提示</strong>
+                  <ul>
+                    {data.warnings.map((w, idx) => <li key={idx}>{w}</li>)}
+                  </ul>
+                </div>
+              </Callout>
+            ) : null}
+
+            {activeTab === 'ant-arb' ? (
+              <div data-ext-panel="ant-arb">
+                <div className="an-ext-summary-grid">
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">ANT 跨场所净盈亏</span>
+                    <span className={`an-ext-stat-val ${valueTone(data.antArb.summary.netPnlUsd)}`}>
+                      {formatSignedUsd(data.antArb.summary.netPnlUsd)}
+                    </span>
+                    <span className="an-ext-stat-sub">口径：{QUALITY_LABELS[data.antArb.summary.dataQuality]}</span>
+                  </article>
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">已实现毛盈亏</span>
+                    <span className={`an-ext-stat-val ${valueTone(data.antArb.summary.grossPnlUsd)}`}>
+                      {formatSignedUsd(data.antArb.summary.grossPnlUsd)}
+                    </span>
+                    <span className="an-ext-stat-sub">常规 + TWAP 切片汇总</span>
+                  </article>
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">手续费 / 资金费</span>
+                    <span className="an-ext-stat-val">
+                      {formatUsd(data.antArb.summary.feesUsd)} / {formatSignedUsd(data.antArb.summary.fundingUsd)}
+                    </span>
+                    <span className="an-ext-stat-sub">资金费为净额（正=收，负=付）</span>
+                  </article>
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">成交笔数（含 TWAP）</span>
+                    <span className="an-ext-stat-val">{formatInt(data.antArb.summary.tradeCount)}</span>
+                    <span className="an-ext-stat-sub">覆盖 Hyperliquid io:ANTH 与 Binance ANTUSDT</span>
+                  </article>
+                </div>
+
+                <div className="an-ext-subhead">
+                  <h3>ANT 分场所归因明细</h3>
+                </div>
+                <VenueTable
+                  rows={data.antArb.venues}
+                  emptyText="所选窗口内暂无 ANT 跨场所成交记录；请在「观察地址与同步」确认钱包或 Binance 只读连接后点击「立即同步」。"
+                  tableAttr="ant-arb"
+                />
+                <SnapshotTable snapshots={data.antArb.snapshots} title="ANT 账户快照" />
+              </div>
+            ) : null}
+
+            {activeTab === 'apyx-onchain-arb' ? (
+              <div data-ext-panel="apyx-onchain-arb">
+                <div className="an-ext-summary-grid">
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">Apyx 链上 + STRC 对冲净盈亏</span>
+                    <span className={`an-ext-stat-val ${valueTone(data.apyxOnchainArb.summary.netPnlUsd)}`}>
+                      {formatSignedUsd(data.apyxOnchainArb.summary.netPnlUsd)}
+                    </span>
+                    <span className="an-ext-stat-sub">口径：{QUALITY_LABELS[data.apyxOnchainArb.summary.dataQuality]}</span>
+                  </article>
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">已实现毛盈亏（链上+对冲）</span>
+                    <span className={`an-ext-stat-val ${valueTone(data.apyxOnchainArb.summary.grossPnlUsd)}`}>
+                      {formatSignedUsd(data.apyxOnchainArb.summary.grossPnlUsd)}
+                    </span>
+                    <span className="an-ext-stat-sub">
+                      已剔除自动执行：链上 {data.apyxOnchainArb.excludedAutomatedTxCount} 笔 · 合约 {data.apyxOnchainArb.excludedAutomatedHedgeCount} 笔
+                    </span>
+                  </article>
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">链上 ETH Gas</span>
+                    <span className="an-ext-stat-val">
+                      {formatQty(data.apyxOnchainArb.totalGasEth, 4)} ETH
+                    </span>
+                    <span className="an-ext-stat-sub">
+                      折合 {formatUsd(data.apyxOnchainArb.totalGasUsd)}
+                    </span>
+                  </article>
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">Morpho 借贷利息</span>
+                    <span className="an-ext-stat-val">
+                      {formatUsd(data.apyxOnchainArb.morphoStatus.closedInterestCostUsd)}
+                    </span>
+                    <span className="an-ext-stat-sub">
+                      {data.apyxOnchainArb.morphoStatus.openDebtUsdc > 1
+                        ? `尚有在途借款 ${formatUsd(data.apyxOnchainArb.morphoStatus.openDebtUsdc)}`
+                        : `累计借/还 ${formatUsd(data.apyxOnchainArb.morphoStatus.borrowedUsdc)}`}
+                    </span>
+                  </article>
+                </div>
+
+                <div className="an-ext-subhead">
+                  <h3>链上协议拆解（以太坊主网 apxUSD / apyUSD / sUSDat）</h3>
+                  {data.apyxOnchainArb.ccipIsolation.txCount > 0 ? (
+                    <span className="an-pill partial" data-ext-ccip-badge="">
+                      CCIP 跨链已隔离 {data.apyxOnchainArb.ccipIsolation.txCount} 笔（不计收益）
+                    </span>
+                  ) : null}
+                </div>
+                <div className="table-wrap">
+                  <table className="data an-ext-proto-table" data-ext-proto-table="">
+                    <thead>
+                      <tr>
+                        <th>协议分类</th>
+                        <th className="num">交易数</th>
+                        <th className="num">USDC 净流</th>
+                        <th className="num">apxUSD 净流</th>
+                        <th className="num">apyUSD 净流</th>
+                        <th className="num">sUSDat 净流</th>
+                        <th className="num">已配对盈亏</th>
+                        <th className="num">Gas (ETH)</th>
+                        <th>口径说明</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.apyxOnchainArb.onchainProtocols.length === 0 ? (
+                        <tr><td colSpan={9}><TableEmpty>所选窗口内暂无以太坊主网 Apyx/sUSDat 相关链上记录</TableEmpty></td></tr>
+                      ) : (
+                        data.apyxOnchainArb.onchainProtocols.map(row => {
+                          const pnlTone = valueTone(row.matchedRealizedUsd);
+                          return (
+                            <tr
+                              key={row.protocol}
+                              className={row.isolated ? 'an-ext-row-isolated' : undefined}
+                              data-ext-proto-row={row.protocol}
+                            >
+                              <td>
+                                <div className="an-mod-head">
+                                  <strong>{row.label}</strong>
+                                  {row.isolated ? <span className="an-pill partial">跨链隔离</span> : null}
+                                </div>
+                              </td>
+                              <td className="num an-mono">{formatInt(row.txCount)}</td>
+                              <td className="num an-mono">{formatSignedQty(row.usdcNet)}</td>
+                              <td className="num an-mono">{formatSignedQty(row.apxNet)}</td>
+                              <td className="num an-mono">{formatSignedQty(row.apyNet)}</td>
+                              <td className="num an-mono">{formatSignedQty(row.susdatNet)}</td>
+                              <td className={`num an-mono ${pnlTone === 'up' ? 'an-up' : pnlTone === 'down' ? 'an-down' : ''}`}>
+                                {formatSignedUsd(row.matchedRealizedUsd)}
+                              </td>
+                              <td className="num an-mono">{row.gasEth > 0 ? formatQty(row.gasEth, 4) : '—'}</td>
+                              <td className="an-note-cell">{row.note ?? '—'}</td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="an-ext-subhead">
+                  <h3>STRC 对冲腿拆解（Hyperliquid 常规+TWAP / Binance STRCUSDT）</h3>
+                </div>
+                <VenueTable
+                  rows={data.apyxOnchainArb.hedgeVenues}
+                  emptyText="所选窗口内暂无外部 STRC 对冲成交记录。"
+                  tableAttr="apyx-onchain-arb"
+                />
+                <SnapshotTable snapshots={data.apyxOnchainArb.snapshots} title="Lighter / Hyperliquid STRC 账户参考快照" />
+              </div>
+            ) : null}
+
+            {activeTab === 'wallets' ? (
+              <div data-ext-panel="wallets">
+                <div className="an-ext-subhead">
+                  <h3><Wallet size={14} aria-hidden="true" /> 已自动发现的只读数据源</h3>
+                  <span className="an-muted">
+                    已自动剔除平台自动化执行钱包 {data.excludedAutomatedWalletCount} 个（避免与自动化模块重复记账）
+                  </span>
+                </div>
+                {data.discoveredSources.length === 0 ? (
+                  <p className="an-muted">暂无自动发现源；可在「资产」页配置只读交易所/EVM 钱包，或在下方手动添加只读观察地址。</p>
+                ) : (
+                  <div className="an-ext-discovered-grid" data-ext-discovered="">
+                    {data.discoveredSources.map((src, idx) => (
+                      <div className="an-ext-source-card" key={`${src.kind}:${src.maskedRef}:${idx}`}>
+                        <div className="an-ext-source-head">
+                          <span className="an-ext-source-title">{src.label}</span>
+                          <span className="an-pill complete">{DISCOVERED_KIND_LABELS[src.kind]}</span>
+                        </div>
+                        <span className="an-ext-source-meta">{src.maskedRef} · {src.scopes.join(' / ')}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="an-ext-subhead">
+                  <h3>添加外部只读观察地址（仅公开地址，绝不输入私钥）</h3>
+                </div>
+                <form className="an-ext-form" onSubmit={event => void handleAddWallet(event)} data-ext-wallet-form="">
+                  <div className="an-ext-form-grid">
+                    <div className="an-ext-field">
+                      <label htmlFor="an-ext-addr">EVM 公开地址（0x 开头 40 位十六进制）</label>
+                      <input
+                        id="an-ext-addr"
+                        type="text"
+                        className="an-ext-input"
+                        placeholder="0x..."
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={addrInput}
+                        onChange={e => setAddrInput(e.target.value)}
+                        data-ext-addr-input=""
+                      />
+                    </div>
+                    <div className="an-ext-field">
+                      <label htmlFor="an-ext-label">备注名称（1–40 字符）</label>
+                      <input
+                        id="an-ext-label"
+                        type="text"
+                        className="an-ext-input an-ext-input-text"
+                        placeholder="如：链上套利主地址"
+                        maxLength={40}
+                        value={labelInput}
+                        onChange={e => setLabelInput(e.target.value)}
+                        data-ext-label-input=""
+                      />
+                    </div>
+                  </div>
+                  <div className="an-ext-scopes-row">
+                    <div className="an-ext-checks" role="group" aria-label="同步数据源范围">
+                      {EXTERNAL_ARB_SCOPES.map(scope => (
+                        <label key={scope} className="an-ext-check">
+                          <input
+                            type="checkbox"
+                            checked={scopeInput.includes(scope)}
+                            onChange={() => setScopeInput(prev => toggleScopeSelection(prev, scope))}
+                            data-ext-scope-check={scope}
+                          />
+                          {SCOPE_LABELS[scope]}
+                        </label>
+                      ))}
+                    </div>
+                    <button
+                      type="submit"
+                      className="button primary"
+                      disabled={!syncState?.available || busyAction !== null}
+                      data-ext-add-btn=""
+                    >
+                      <Plus size={13} aria-hidden="true" />
+                      {busyAction === 'add-wallet' ? '提交中…' : '添加只读观察地址'}
+                    </button>
+                  </div>
+                </form>
+
+                <div className="an-ext-subhead">
+                  <h3>手动只读观察地址列表（{data.watchWallets.length} / 20）</h3>
+                </div>
+                <div className="table-wrap">
+                  <table className="data an-ext-wallet-table" data-ext-wallet-table="">
+                    <thead>
+                      <tr>
+                        <th>脱敏地址</th>
+                        <th>备注名称</th>
+                        <th>同步范围</th>
+                        <th>状态</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.watchWallets.length === 0 ? (
+                        <tr><td colSpan={5}><TableEmpty>尚未添加手动只读观察地址</TableEmpty></td></tr>
+                      ) : (
+                        data.watchWallets.map(w => (
+                          <tr key={w.id} data-ext-wallet-row={w.id}>
+                            <td className="an-mono">{w.maskedAddress}</td>
+                            <td>{w.label}</td>
+                            <td>
+                              <div className="an-ext-scope-tags">
+                                {w.scopes.map(s => (
+                                  <span key={s} className="an-pill">{SCOPE_SHORT_LABELS[s]}</span>
+                                ))}
+                              </div>
+                            </td>
+                            <td>
+                              <span className={`an-pill ${w.enabled ? 'complete' : 'unavailable'}`}>
+                                {w.enabled ? '启用' : '已停用'}
+                              </span>
+                            </td>
+                            <td>
+                              <div className="an-ext-action-group">
+                                <button
+                                  type="button"
+                                  className="an-ext-mini-btn"
+                                  disabled={busyAction !== null}
+                                  onClick={() => void handleToggleWallet(w.id, !w.enabled)}
+                                  data-ext-wallet-toggle={w.id}
+                                >
+                                  {w.enabled ? '停用' : '启用'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="an-ext-mini-btn danger"
+                                  disabled={busyAction !== null}
+                                  onClick={() => void handleDeleteWallet(w.id)}
+                                  data-ext-wallet-delete={w.id}
+                                >
+                                  <Trash2 size={11} aria-hidden="true" /> 删除
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="an-ext-subhead">
+                  <h3>各数据源同步状态（{data.syncState.streams.length} 条流）</h3>
+                </div>
+                <div className="table-wrap">
+                  <table className="data an-ext-stream-table" data-ext-stream-table="">
+                    <thead>
+                      <tr>
+                        <th>同步流</th>
+                        <th>状态</th>
+                        <th className="num">累计记录</th>
+                        <th>最近成功</th>
+                        <th>说明 / 截断提示</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.syncState.streams.length === 0 ? (
+                        <tr><td colSpan={5}><TableEmpty>尚未执行过外部同步；点击右上角「立即同步」后此处显示各流健康状态。</TableEmpty></td></tr>
+                      ) : (
+                        data.syncState.streams.map(s => (
+                          <tr key={s.streamKey} data-ext-stream-row={s.streamKey}>
+                            <td className="an-mono">{s.streamKey}</td>
+                            <td>
+                              <span className={`an-pill ${streamStatusTone(s.status)}`}>
+                                {STREAM_STATUS_LABELS[s.status]}
+                              </span>
+                            </td>
+                            <td className="num an-mono">{formatInt(s.recordCount)}</td>
+                            <td className="an-mono">{s.lastSuccessAt ? clock(s.lastSuccessAt) : '—'}</td>
+                            <td className="an-note-cell">
+                              {s.truncated ? '【已达分页上限，可能截断】' : ''}
+                              {s.errorSummary ?? (s.status === 'ok' ? '正常' : '—')}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+    </section>
+  );
+});

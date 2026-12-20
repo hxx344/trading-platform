@@ -3751,4 +3751,24 @@ export class ApyxExecStore {
       WHERE base_asset = ? AND wallet_address = ?
     `).run(updatedAt, baseAsset, walletAddress.toLowerCase());
   }
+
+  /** 纯只读排重键：供 analytics 外部套利剔除与 apyx-exec 重叠的链上交易和 Binance 对冲委托（L205）。 */
+  listAutomatedDedupKeys(): { txHashes: string[]; binanceOrderIds: string[] } {
+    const txHashes = new Set<string>();
+    const addHash = (raw: unknown) => {
+      if (typeof raw === 'string' && raw.trim()) txHashes.add(raw.trim().toLowerCase());
+    };
+    for (const r of this.db.prepare('SELECT tx_hash FROM apyx_vault_txs').all() as Array<{ tx_hash?: unknown }>) addHash(r.tx_hash);
+    for (const r of this.db.prepare('SELECT tx_hash FROM apyx_approve_txs').all() as Array<{ tx_hash?: unknown }>) addHash(r.tx_hash);
+    for (const r of this.db.prepare('SELECT DISTINCT tx_hash FROM apyx_kyber_fill_events').all() as Array<{ tx_hash?: unknown }>) addHash(r.tx_hash);
+    for (const r of this.db.prepare('SELECT source_fill_tx_hash FROM apyx_positions WHERE source_fill_tx_hash IS NOT NULL').all() as Array<{ source_fill_tx_hash?: unknown }>) {
+      addHash(r.source_fill_tx_hash);
+    }
+
+    const binanceOrderIds = new Set<string>();
+    for (const r of this.db.prepare('SELECT remote_id FROM apyx_hedges WHERE remote_id IS NOT NULL').all() as Array<{ remote_id?: unknown }>) {
+      if (typeof r.remote_id === 'string' && r.remote_id.trim()) binanceOrderIds.add(r.remote_id.trim());
+    }
+    return { txHashes: [...txHashes], binanceOrderIds: [...binanceOrderIds] };
+  }
 }

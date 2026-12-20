@@ -66,6 +66,10 @@ export interface PnlAttributionCollectors {
   fundingbookState?: (() => unknown) | null;
   mevState?: (() => unknown) | null;
   dex?: DexAttributionReader | null;
+  externalArb?: ((range: AnalyticsRange) => Promise<{
+    antRow: StrategyAttributionRow;
+    apyxOnchainRow: StrategyAttributionRow;
+  }>) | null;
 }
 
 const DEFAULT_IPC_TIMEOUT_MS = 1_500;
@@ -1485,10 +1489,28 @@ export async function collectPnlAttribution(
 
   const nativeEnabled = Boolean(collectors.nativeEnabled?.());
 
-  const [apyxExecRow, apyxFlRow, dexRows] = await Promise.all([
+  const [apyxExecRow, apyxFlRow, dexRows, extArbRes] = await Promise.all([
     collectApyxExecAttribution(collectors, windowStartMs, timeoutMs, missingSources, signal),
     collectApyxFlashLoopAttribution(collectors, windowStartMs, timeoutMs, missingSources, signal),
     collectDexAttributionRows(collectors, range, windowStartMs, timeoutMs, missingSources, signal),
+    (async (): Promise<{ antRow: StrategyAttributionRow; apyxOnchainRow: StrategyAttributionRow }> => {
+      if (!collectors.externalArb) {
+        return {
+          antRow: emptyRow('ant-arb', 'ANT 跨场所套利', '#/analytics', false, false, 'unavailable', ['外部套利账本未启用']),
+          apyxOnchainRow: emptyRow('apyx-onchain-arb', 'Apyx 链上+STRC 对冲', '#/analytics', false, false, 'unavailable', ['外部套利账本未启用']),
+        };
+      }
+      try {
+        return await boundedLocalRead(() => collectors.externalArb!(range), timeoutMs, signal);
+      } catch (error) {
+        missingSources.push('external-arb');
+        const msg = `外部套利隔离库读取失败：${errorSummary(error)}`;
+        return {
+          antRow: emptyRow('ant-arb', 'ANT 跨场所套利', '#/analytics', false, false, 'unavailable', [msg]),
+          apyxOnchainRow: emptyRow('apyx-onchain-arb', 'Apyx 链上+STRC 对冲', '#/analytics', false, false, 'unavailable', [msg]),
+        };
+      }
+    })(),
   ]);
 
   const modules: StrategyAttributionRow[] = [
@@ -1504,6 +1526,8 @@ export async function collectPnlAttribution(
     collectFundingBookAttribution(collectors, missingSources),
     collectMevAttribution(collectors, windowStartMs, missingSources),
     ...dexRows,
+    extArbRes.antRow,
+    extArbRes.apyxOnchainRow,
   ];
 
   const totals = summarizeTotals(modules, missingSources);

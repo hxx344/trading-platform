@@ -190,6 +190,13 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
   markSharedVariationalDisconnected?(): Promise<void>;
   /** 仅读取 asset.sqlite 自身 connections 表中的 Gate 只读凭据（严禁回读跨模块复用，防止循环）。 */
   readGateCredentialForReuse?(): { apiKey: string; apiSecret: string; revision: string } | null;
+  /** 仅限进程内 analytics 外部套利同步器使用：读取已保存的只读钱包地址与 Binance 只读凭据，严禁序列化对外输出。 */
+  readExternalArbSources?(): Promise<{
+    evmWallets: Array<{ label: string; address: string }>;
+    hyperliquidAddresses: Array<{ label: string; address: string }>;
+    lighterAddresses: Array<{ label: string; address: string }>;
+    binance: { credential: { apiKey: string; apiSecret: string }; revision: string } | null;
+  }>;
   /** 仅查询 asset.sqlite 自身 connections 表是否已配置独立连接（不含复用态）。 */
   ownConnectionFlags?(): { gate: boolean; hyperliquid: boolean };
   close(): void;
@@ -763,6 +770,50 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       } catch {
         return null;
       }
+    },
+    async readExternalArbSources() {
+      const evmRes = await this.evmWalletAddresses().catch(() => ({ imported: false, wallets: [] }));
+      const evmWallets: Array<{ label: string; address: string }> = [];
+      for (const w of evmRes.wallets) {
+        if (!w.unreadable && typeof w.address === 'string' && w.address) {
+          evmWallets.push({ label: w.label || w.name || '资产 EVM 钱包', address: w.address });
+        }
+      }
+      const hyperliquidAddresses: Array<{ label: string; address: string }> = [];
+      const lighterAddresses: Array<{ label: string; address: string }> = [];
+      let binance: { credential: { apiKey: string; apiSecret: string }; revision: string } | null = null;
+      try {
+        const savedBn = savedConnection('binance');
+        if (savedBn) {
+          const parsed = parseConnection(vault.unseal(savedBn.encrypted, 'binance'));
+          if (parsed.exchange === 'binance' && parsed.apiKey && parsed.apiSecret) {
+            binance = {
+              credential: { apiKey: parsed.apiKey, apiSecret: parsed.apiSecret },
+              revision: revisionOf(`${savedBn.keyFile}:${savedBn.encrypted}`),
+            };
+          }
+        }
+      } catch { /* ignore unreadable binance connection */ }
+      try {
+        if (attach() && handle) {
+          handle.snapshot(snap => {
+            if (!importInfo(snap)) return;
+            for (const ex of ['hyperliquid', 'rh-lighter'] as const) {
+              const row = connectionRow(snap, ex);
+              if (!row) continue;
+              try {
+                const parsed = parseConnection(vault.unseal(row.encrypted, ex));
+                if (parsed.exchange === 'hyperliquid' && parsed.walletAddress) {
+                  hyperliquidAddresses.push({ label: '资产 Hyperliquid 账户', address: parsed.walletAddress.toLowerCase() });
+                } else if (parsed.exchange === 'rh-lighter' && parsed.walletAddress) {
+                  lighterAddresses.push({ label: '资产 Lighter 账户', address: parsed.walletAddress.toLowerCase() });
+                }
+              } catch { /* ignore unreadable wallet */ }
+            }
+          });
+        }
+      } catch { /* ignore snapshot failure */ }
+      return { evmWallets, hyperliquidAddresses, lighterAddresses, binance };
     },
     ownConnectionFlags() {
       try {

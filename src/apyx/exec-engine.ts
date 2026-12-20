@@ -793,6 +793,9 @@ export class ApyxExecEngine {
     items: (ApyxPositionRecord & { hedges: ApyxHedgeRecord[] })[];
     nextCursor: PageCursor | null;
   } { return fn_historyView(this.eng, options); }
+  automatedDedupKeys(): { txHashes: string[]; binanceOrderIds: string[] } {
+    return this.store.listAutomatedDedupKeys();
+  }
   shutdown(): void { return fn_shutdown(this.eng); }
   drain(): Promise<void> { return fn_drain(this.eng); }
   close(): void { return fn_close(this.eng); }

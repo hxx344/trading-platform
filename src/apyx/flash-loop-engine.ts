@@ -937,6 +937,9 @@ export class ApyxFlashLoopEngine {
     };
   }
   historyView(options: { before: PageCursor | null; limit: number; mode: FlashLoopMode | 'all' }): FlashLoopHistoryView { return fn_historyView(this.eng, options); }
+  automatedDedupKeys(): { txHashes: string[]; binanceOrderIds: string[] } {
+    return this.eng.store.listAutomatedDedupKeys();
+  }
   loop(context: FlashLoopLoopContext): Promise<void> { return fn_loop(this.eng, context); }
   private retryPendingHedgingPositions(signal: AbortSignal): Promise<void> { return fn_retryPendingHedgingPositions(this.eng, signal); }
   maintenanceTick(signal?: AbortSignal): Promise<void> { return fn_maintenanceTick(this.eng, signal); }

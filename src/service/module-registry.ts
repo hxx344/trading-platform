@@ -153,6 +153,11 @@ const ANALYTICS_DISABLED_ROUTES: ReadonlyArray<{ method: ModuleRoute['method']; 
   { method: 'GET', path: '/api/analytics/attribution' },
   { method: 'GET', path: '/api/analytics/execution' },
   { method: 'GET', path: '/api/analytics/export' },
+  { method: 'GET', path: '/api/analytics/external-arb' },
+  { method: 'POST', path: '/api/analytics/external-arb/sync' },
+  { method: 'POST', path: '/api/analytics/external-arb/wallets' },
+  { method: 'POST', path: '/api/analytics/external-arb/wallets/update' },
+  { method: 'POST', path: '/api/analytics/external-arb/wallets/delete' },
 ];
 
 export interface ModuleManifestInput {
@@ -251,6 +256,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
       ...analytics.module,
       switchKey: 'analytics',
       shell: { key: 'analytics', enabled: () => true },
+      busy: () => analytics.busy(),
     }
     : {
       http: disabledHttp('analytics', '绩效归因', ANALYTICS_DISABLED_ROUTES),
@@ -430,7 +436,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
       http: 'replay', switchKey: 'replay', shell: 'replay', busy: when(replaySim),
     }, replayBindings),
     analytics: declareExecutorModule('executor', {
-      http: 'analytics', switchKey: 'analytics', shell: 'analytics',
+      http: 'analytics', switchKey: 'analytics', shell: 'analytics', busy: when(analytics),
     }, analyticsBindings),
   } satisfies ServiceModuleManifest;
 }

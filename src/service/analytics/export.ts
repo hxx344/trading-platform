@@ -1,6 +1,7 @@
 // 策略归因、组合日频与执行质量导出序列化（docs/analytics.md）：
 // - 严格 CSV 公式注入中和：拦截前导 = + - @ \t \r（含前导空白、Unicode 空白与换行后的公式前缀），并将内嵌 CR/LF 折平避免跨行伪造
 // - 强制 2,000 行 + 2 MiB 双上限（CSV 与 JSON 均受控），绝不泄露敏感凭据、完整 UID、钱包地址或绝对路径
+import type { ExternalArbReport } from './external-arb/types.ts';
 import {
   sanitizeNote,
   type AnalyticsExportFormat,
@@ -57,7 +58,112 @@ interface ExportTable {
   rows: ReadonlyArray<Record<string, unknown>>;
 }
 
-function buildTable(overview: AnalyticsOverviewReport, kind: AnalyticsExportKind): ExportTable {
+function buildTable(
+  overview: AnalyticsOverviewReport,
+  kind: AnalyticsExportKind,
+  externalArb?: ExternalArbReport | null,
+): ExportTable {
+  if (kind === 'external-arb') {
+    const headers = [
+      'strategy', 'category', 'venue_or_protocol', 'symbol_or_label',
+      'count', 'twap_count', 'usdc_or_buy', 'apx_or_sell', 'apy_delta', 'susdat_delta',
+      'gross_or_matched_usd', 'fees_or_gas_usd', 'funding_usd', 'net_pnl_usd',
+      'gas_eth', 'isolated', 'data_quality', 'note',
+    ] as const;
+    const rows: Array<Record<string, unknown>> = [];
+    if (externalArb) {
+      for (const v of externalArb.antArb.venues) {
+        rows.push({
+          strategy: 'ant-arb',
+          category: 'venue',
+          venue_or_protocol: v.venue,
+          symbol_or_label: `${v.label} ${v.symbol}`,
+          count: v.regularFillCount + v.twapFillCount,
+          twap_count: v.twapFillCount,
+          usdc_or_buy: v.buyQty,
+          apx_or_sell: v.sellQty,
+          apy_delta: null,
+          susdat_delta: null,
+          gross_or_matched_usd: v.grossPnlUsd,
+          fees_or_gas_usd: v.feesUsd,
+          funding_usd: v.fundingUsd,
+          net_pnl_usd: v.netPnlUsd,
+          gas_eth: null,
+          isolated: false,
+          data_quality: v.dataQuality,
+          note: v.note ?? '',
+        });
+      }
+      for (const p of externalArb.apyxOnchainArb.onchainProtocols) {
+        rows.push({
+          strategy: 'apyx-onchain-arb',
+          category: 'onchain_protocol',
+          venue_or_protocol: p.protocol,
+          symbol_or_label: p.label,
+          count: p.txCount,
+          twap_count: 0,
+          usdc_or_buy: p.usdcNet,
+          apx_or_sell: p.apxNet,
+          apy_delta: p.apyNet,
+          susdat_delta: p.susdatNet,
+          gross_or_matched_usd: p.matchedRealizedUsd,
+          fees_or_gas_usd: p.gasUsd,
+          funding_usd: null,
+          net_pnl_usd: p.matchedRealizedUsd,
+          gas_eth: p.gasEth,
+          isolated: p.isolated,
+          data_quality: p.isolated ? 'partial' : 'complete',
+          note: p.note ?? '',
+        });
+      }
+      for (const v of externalArb.apyxOnchainArb.hedgeVenues) {
+        rows.push({
+          strategy: 'apyx-onchain-arb',
+          category: 'hedge_venue',
+          venue_or_protocol: v.venue,
+          symbol_or_label: `${v.label} ${v.symbol}`,
+          count: v.regularFillCount + v.twapFillCount,
+          twap_count: v.twapFillCount,
+          usdc_or_buy: v.buyQty,
+          apx_or_sell: v.sellQty,
+          apy_delta: null,
+          susdat_delta: null,
+          gross_or_matched_usd: v.grossPnlUsd,
+          fees_or_gas_usd: v.feesUsd,
+          funding_usd: v.fundingUsd,
+          net_pnl_usd: v.netPnlUsd,
+          gas_eth: null,
+          isolated: false,
+          data_quality: v.dataQuality,
+          note: v.note ?? '',
+        });
+      }
+      for (const s of [...externalArb.antArb.snapshots, ...externalArb.apyxOnchainArb.snapshots]) {
+        rows.push({
+          strategy: s.symbol === 'ALL_TIME' ? 'shared' : (s.symbol.includes('STRC') ? 'apyx-onchain-arb' : 'ant-arb'),
+          category: 'readonly_snapshot',
+          venue_or_protocol: s.venue,
+          symbol_or_label: `${s.symbol} (${s.accountRef})`,
+          count: null,
+          twap_count: null,
+          usdc_or_buy: s.positionQty,
+          apx_or_sell: null,
+          apy_delta: null,
+          susdat_delta: null,
+          gross_or_matched_usd: s.realizedPnlUsd,
+          fees_or_gas_usd: null,
+          funding_usd: null,
+          net_pnl_usd: s.realizedPnlUsd,
+          gas_eth: null,
+          isolated: true,
+          data_quality: 'partial',
+          note: s.note ?? '',
+        });
+      }
+    }
+    return { headers, rows };
+  }
+
   if (kind === 'attribution') {
     const headers = [
       'module', 'label', 'enabled', 'paper_only', 'data_quality',
@@ -229,9 +335,9 @@ export function formatAnalyticsExport(
   overview: AnalyticsOverviewReport,
   kind: AnalyticsExportKind,
   format: AnalyticsExportFormat,
-  options: { maxRows?: number; maxBytes?: number } = {},
+  options: { maxRows?: number; maxBytes?: number; externalArb?: ExternalArbReport | null } = {},
 ): ExportResult {
-  const table = buildTable(overview, kind);
+  const table = buildTable(overview, kind, options.externalArb);
   const filename = `analytics-${kind}-${overview.range}.${format}`;
 
   if (format === 'csv') {

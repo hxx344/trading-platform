@@ -147,6 +147,10 @@ const EXACT_WALLET_CREDENTIAL = new Set<string>([
   '/api/asset/variational/session',
   '/api/asset/variational/session/refresh',
   '/api/asset/variational/session/remove',
+  // 外部与链上套利观察地址管理（src/service/analytics/http.ts）
+  '/api/analytics/external-arb/wallets',
+  '/api/analytics/external-arb/wallets/update',
+  '/api/analytics/external-arb/wallets/delete',
   '/api/import',
   '/api/update/apply',
   '/api/read-token/generate',

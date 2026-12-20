@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { registerModuleHttp } from '../../src/module-routes.ts';
+import { ExternalArbStore, addressHash } from '../../src/service/analytics/external-arb/store.ts';
+import { EXTERNAL_ARB_DB_FILE } from '../../src/service/analytics/external-arb/types.ts';
 import { openAnalytics } from '../../src/service/analytics/wiring.ts';
 import { openStore } from '../../src/store.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
@@ -16,9 +18,179 @@ after(() => browser?.close());
 
 const DAY_MS = 86_400_000;
 const NOW_MS = Date.parse('2026-12-18T10:00:00+08:00');
+const SYNTH_WATCH_A = '0x1111111111111111111111111111111111111111';
+const SYNTH_WATCH_B = '0x2222222222222222222222222222222222222222';
+
+function seedExternalArbDb(dir) {
+  const ext = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  const wHash = addressHash(SYNTH_WATCH_A);
+  ext.addWatchWallet({
+    address: SYNTH_WATCH_A,
+    label: '合成外部套利钱包',
+    scopes: ['evm', 'hyperliquid', 'lighter'],
+    nowMs: NOW_MS - 10 * DAY_MS,
+  });
+  ext.upsertVenueFills([
+    {
+      fillKey: 'hl:fill:anth-1',
+      strategy: 'ant-arb',
+      venue: 'hyperliquid',
+      accountRef: '0x1111…1111',
+      walletHash: wHash,
+      symbol: 'io:ANTH',
+      side: 'sell',
+      qty: '10',
+      price: '1550',
+      realizedPnlUsd: -420,
+      feeUsd: 3.2,
+      feeAsset: 'USDC',
+      orderId: '5001',
+      txHash: '0xanth1',
+      tsMs: NOW_MS - 3 * DAY_MS,
+      sourceKind: 'fill',
+      credentialRev: null,
+    },
+    {
+      fillKey: 'bn:fill:ant-1',
+      strategy: 'ant-arb',
+      venue: 'binance',
+      accountRef: 'asset:binance',
+      walletHash: null,
+      symbol: 'ANTUSDT',
+      side: 'sell',
+      qty: '10',
+      price: '1610',
+      realizedPnlUsd: 680,
+      feeUsd: 4.1,
+      feeAsset: 'USDT',
+      orderId: '88001',
+      txHash: null,
+      tsMs: NOW_MS - 3 * DAY_MS,
+      sourceKind: 'fill',
+      credentialRev: 'rev-web',
+    },
+    {
+      fillKey: 'hl:twap:strc-1',
+      strategy: 'apyx-onchain-arb',
+      venue: 'hyperliquid',
+      accountRef: '0x1111…1111',
+      walletHash: wHash,
+      symbol: 'xyz:STRC',
+      side: 'buy',
+      qty: '50',
+      price: '90',
+      realizedPnlUsd: -150,
+      feeUsd: 2.5,
+      feeAsset: 'USDC',
+      orderId: '6003',
+      txHash: '0xstrc1',
+      tsMs: NOW_MS - 4 * DAY_MS,
+      sourceKind: 'twap_slice',
+      credentialRev: null,
+    },
+  ]);
+  ext.upsertVenueFunding([
+    {
+      fundingKey: 'hl:fund:strc-1',
+      strategy: 'apyx-onchain-arb',
+      venue: 'hyperliquid',
+      accountRef: '0x1111…1111',
+      walletHash: wHash,
+      symbol: 'xyz:STRC',
+      amountUsd: 22.5,
+      asset: 'USDC',
+      tsMs: NOW_MS - 4 * DAY_MS,
+      credentialRev: null,
+    },
+  ]);
+  ext.upsertOnchainTxs([
+    {
+      walletHash: wHash,
+      txHash: '0xweb_pendle_buy',
+      walletRef: '0x1111…1111',
+      blockNumber: 1001,
+      tsMs: NOW_MS - 6 * DAY_MS,
+      protocol: 'pendle_v4',
+      action: 'pendle_trade',
+      methodId: null,
+      toAddress: null,
+      usdcDelta: -850,
+      apxDelta: 1000,
+      apyDelta: 0,
+      otherTokenFlowsJson: '{}',
+      ethGasEth: 0.004,
+      ethPriceUsd: 3000,
+      gasUsd: 12,
+      ccipFlagged: false,
+      automatedSource: null,
+      txStatus: 1,
+    },
+    {
+      walletHash: wHash,
+      txHash: '0xweb_cow_sell',
+      walletRef: '0x1111…1111',
+      blockNumber: 1002,
+      tsMs: NOW_MS - 4 * DAY_MS,
+      protocol: 'aggregator_swap',
+      action: 'cow_swap',
+      methodId: null,
+      toAddress: null,
+      usdcDelta: 1000,
+      apxDelta: -1000,
+      apyDelta: 0,
+      otherTokenFlowsJson: '{}',
+      ethGasEth: 0,
+      ethPriceUsd: 3000,
+      gasUsd: 0,
+      ccipFlagged: false,
+      automatedSource: null,
+      txStatus: 1,
+    },
+    {
+      walletHash: wHash,
+      txHash: '0xweb_ccip_out',
+      walletRef: '0x1111…1111',
+      blockNumber: 1003,
+      tsMs: NOW_MS - 2 * DAY_MS,
+      protocol: 'ccip_bridge',
+      action: 'ccip_bridge_out',
+      methodId: null,
+      toAddress: null,
+      usdcDelta: 0,
+      apxDelta: -500,
+      apyDelta: 0,
+      otherTokenFlowsJson: '{}',
+      ethGasEth: 0.002,
+      ethPriceUsd: 3000,
+      gasUsd: 6,
+      ccipFlagged: true,
+      automatedSource: null,
+      txStatus: 1,
+    },
+  ]);
+  ext.upsertCursor({
+    streamKey: `hl:fills:${wHash}`,
+    strategy: 'shared',
+    venue: 'hyperliquid',
+    accountRef: '0x1111…1111',
+    walletHash: wHash,
+    cursorMs: NOW_MS - 3 * DAY_MS,
+    cursorBlock: 0,
+    lastAttemptAt: NOW_MS - 60_000,
+    lastSuccessAt: NOW_MS - 60_000,
+    cooldownUntil: 0,
+    status: 'ok',
+    truncated: false,
+    recordCount: 2,
+    errorSummary: null,
+    credentialRev: null,
+  });
+  ext.close();
+}
 
 function buildAnalyticsFixture() {
   const dir = mkdtempSync(join(tmpdir(), 'tp-analytics-web-'));
+  seedExternalArbDb(dir);
   const store = openStore(join(dir, 'executor-live.sqlite'));
   const oilJob = {
     id: 'web-oil-1',
@@ -53,6 +225,7 @@ function buildAnalyticsFixture() {
   });
 
   const analytics = openAnalytics({
+    dataDir: dir,
     now: () => NOW_MS,
     storeDb: store.db,
     asset: {
@@ -196,7 +369,41 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.equal(await page.locator('[data-attr-row="oil"]').count(), 1);
     assert.equal(await page.locator('[data-attr-row="apyx-exec"]').count(), 1);
     assert.equal(await page.locator('[data-attr-row="fundingbook"]').count(), 1);
+    assert.equal(await page.locator('[data-attr-row="ant-arb"]').count(), 1);
+    assert.equal(await page.locator('[data-attr-row="apyx-onchain-arb"]').count(), 1);
     assert.equal(await page.locator('[data-exec-row="apyx-exec"]').count(), 1);
+
+    // 验证外部与链上套利深度拆解面板：CCIP 隔离徽章、STRC TWAP 切片、页签切换与只读观察地址增删
+    await page.locator('[data-external-arb-panel]').waitFor();
+    await page.locator('[data-ext-proto-row="ccip_bridge"]').waitFor();
+    assert.equal(await page.locator('[data-ext-ccip-badge]').count(), 1);
+    assert.equal(await page.locator('[data-ext-venue-row="hyperliquid:xyz:STRC"]').count(), 1);
+
+    // 点击策略归因表中 ANT 行聚焦按钮切到 ANT 跨场所页签
+    await page.locator('[data-attr-focus="ant-arb"]').click();
+    await page.locator('[data-ext-panel="ant-arb"]').waitFor();
+    assert.equal(await page.locator('[data-ext-venue-row="hyperliquid:io:ANTH"]').count(), 1);
+    assert.equal(await page.locator('[data-ext-venue-row="binance:ANTUSDT"]').count(), 1);
+
+    // 切到观察地址与同步页签：新增合成观察地址并删除
+    await page.locator('[data-ext-tab="wallets"]').click();
+    await page.locator('[data-ext-wallet-form]').waitFor();
+    await page.locator('[data-ext-addr-input]').fill(SYNTH_WATCH_B);
+    await page.locator('[data-ext-label-input]').fill('浏览器新增观察地址');
+    const addDone = page.waitForResponse(r => r.url().includes('/api/analytics/external-arb/wallets') && r.request().method() === 'POST' && r.status() === 201);
+    await page.locator('[data-ext-add-btn]').click();
+    await addDone;
+    await page.locator('[data-ext-wallet-table]').getByText('0x2222…2222').waitFor();
+
+    const newRow = page.locator('[data-ext-wallet-row]', { hasText: '0x2222…2222' });
+    const delDone = page.waitForResponse(r => r.url().includes('/api/analytics/external-arb/wallets/delete') && r.status() === 200);
+    await newRow.locator('[data-ext-wallet-delete]').click();
+    await delDone;
+    await page.locator('[data-ext-wallet-row]', { hasText: '0x2222…2222' }).waitFor({ state: 'detached' });
+
+    // 切回 Apyx 链上+对冲页签，继续整页零溢出与零内联 style 校验
+    await page.locator('[data-ext-tab="apyx-onchain-arb"]').click();
+    await page.locator('[data-ext-panel="apyx-onchain-arb"]').waitFor();
 
     // 悬停 SVG 曲线验证联动读数且仍保持 0 内联 style=
     const equitySvg = page.locator('[data-chart="equity"] svg');
@@ -249,18 +456,33 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.equal(parsedJson.kind, 'daily');
     assert.equal(parsedJson.range, '7d');
     assert.ok(Array.isArray(parsedJson.rows) && parsedJson.rows.length >= 7);
+
+    // 验证外部套利 CSV 导出下载（不含任何完整 EVM 地址）
+    const [extCsvDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.locator('[data-export-link="external-arb-csv"]').click(),
+    ]);
+    assert.equal(extCsvDownload.suggestedFilename(), 'analytics-external-arb-7d.csv');
+    const extCsvTarget = join(dlDir, 'external-arb-7d.csv');
+    await extCsvDownload.saveAs(extCsvTarget);
+    const extCsvBody = readFileSync(extCsvTarget, 'utf8');
+    assert.ok(extCsvBody.includes('ant-arb') || extCsvBody.includes('apyx-onchain-arb'));
+    assert.ok(!extCsvBody.includes(SYNTH_WATCH_A), '外部套利导出不得包含完整 EVM 地址');
   });
 
   test('移动端 390×844：零横向溢出、宽表容器内滚动且零内联 style', async t => {
     const { page, cspViolations } = await openAnalyticsSite(t, mobile);
+    await page.locator('[data-external-arb-panel]').waitFor();
     const mobileCheck = await page.evaluate(() => ({
       overflowX: document.documentElement.scrollWidth - window.innerWidth,
       inlineStyles: document.querySelectorAll('[style]').length,
       attrWrapScrollable: document.querySelector('[data-analytics-attribution] .table-wrap').scrollWidth > 360,
+      extProtoWrapScrollable: document.querySelector('[data-external-arb-panel] .table-wrap').scrollWidth > 360,
     }));
     assert.equal(mobileCheck.overflowX, 0, '390 视口下整页不应横向溢出');
     assert.equal(mobileCheck.inlineStyles, 0, '390 视口下不应存在内联 style=');
     assert.equal(mobileCheck.attrWrapScrollable, true, '归因宽表应在独立 .table-wrap 容器内横向滚动');
+    assert.equal(mobileCheck.extProtoWrapScrollable, true, '外部套利宽表应在独立 .table-wrap 容器内横向滚动');
     assert.deepEqual(cspViolations, []);
   });
 });

@@ -9,7 +9,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import { useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ANALYTICS_RANGE_OPTIONS,
   ANALYTICS_REFRESH_MS,
@@ -44,6 +44,7 @@ import { clock } from '../labels.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { SvgPlot, createHoverStore, nearestTimeIndex, type HoverStore, type PlotLayer } from '../svg-plot.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
+import { ExternalArbPanel, type ExternalArbTab } from './ExternalArbPanel.tsx';
 import './analytics.css';
 
 interface AnalyticsPageProps {
@@ -115,7 +116,14 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
   const [range, setRange] = useState<AnalyticsRange>('30d');
   const [showAllAttr, setShowAllAttr] = useState(false);
   const [showAllExec, setShowAllExec] = useState(false);
+  const [extTab, setExtTab] = useState<ExternalArbTab>('apyx-onchain-arb');
+  const extSectionRef = useRef<HTMLDivElement | null>(null);
   const [hover] = useState(createHoverStore);
+
+  const focusExternalArb = useCallback((tab: ExternalArbTab) => {
+    setExtTab(tab);
+    extSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
 
   const path = useMemo(() => analyticsOverviewPath(range), [range]);
   const res = useLiveResource<AnalyticsOverviewReport>(path, {
@@ -442,7 +450,30 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
                       <td>
                         <div className="an-mod-cell">
                           <div className="an-mod-head">
-                            <a className="an-mod-link" href={row.href}>{row.label}</a>
+                            {row.module === 'ant-arb' || row.module === 'apyx-onchain-arb' ? (
+                              <>
+                                <a
+                                  className="an-mod-link"
+                                  href={row.href}
+                                  onClick={e => {
+                                    e.preventDefault();
+                                    focusExternalArb(row.module as ExternalArbTab);
+                                  }}
+                                >
+                                  {row.label}
+                                </a>
+                                <button
+                                  type="button"
+                                  className="an-ext-focus-btn"
+                                  data-attr-focus={row.module}
+                                  onClick={() => focusExternalArb(row.module as ExternalArbTab)}
+                                >
+                                  查看拆解
+                                </button>
+                              </>
+                            ) : (
+                              <a className="an-mod-link" href={row.href}>{row.label}</a>
+                            )}
                             {row.paperOnly ? <span className="an-pill paper">纯模拟</span> : null}
                             <span className={`an-pill ${row.dataQuality}`}>{QUALITY_LABELS[row.dataQuality]}</span>
                           </div>
@@ -508,6 +539,17 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
           </table>
         </div>
       </section>
+
+      {/* 外部与链上套利深度拆解面板 */}
+      <div ref={extSectionRef}>
+        <ExternalArbPanel
+          range={range}
+          activeTab={extTab}
+          onTabChange={setExtTab}
+          onExpired={onExpired}
+          onOverviewRefresh={() => void refresh()}
+        />
+      </div>
 
       {/* 跨策略执行质量总览表 */}
       <section className="panel" data-analytics-execution="">

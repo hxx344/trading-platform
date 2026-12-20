@@ -109,7 +109,10 @@
 /* 对冲方案：紧凑单行参数栏 + 顶部结论条 + 子表切换 */
 .aster-desk .capyt-param-bar{display:flex;align-items:flex-end;flex-wrap:wrap;gap:10px 12px;padding:10px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
 .aster-desk .capyt-param-seg{flex:0 0 auto}
+.aster-desk .capyt-param-select{flex:0 1 196px;min-width:168px}
 .aster-desk .capyt-param-num{flex:0 1 142px;min-width:118px}
+.aster-desk .capyt-dilution-bar{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--warning-border);border-radius:var(--radius-sm);background:var(--warning-soft);font-size:.76rem;color:var(--text-primary);line-height:1.45}
+.aster-desk .capyt-dilution-bar strong{color:var(--warning);font-weight:600}
 .aster-desk .capyt-verdict{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1.15fr) minmax(0,1.2fr);gap:12px;padding:12px 14px;border:1px solid var(--accent-border);border-radius:var(--radius-sm);background:var(--surface-1)}
 .aster-desk .capyt-verdict-col{display:flex;flex-direction:column;gap:8px;min-width:0}
 .aster-desk .capyt-verdict-col + .capyt-verdict-col{border-left:1px solid var(--surface-4);padding-left:12px}
@@ -162,7 +165,8 @@
 .aster-desk .capyt-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .aster-desk .capyt-field{display:flex;flex-direction:column;gap:4px;min-width:0}
 .aster-desk .aster-module .capyt-page .capyt-field>span{float:none;font-size:.73rem;color:var(--text-secondary);line-height:1.35}
-.aster-desk .aster-module .capyt-page label.capyt-field input:not([type='checkbox']):not([type='radio']){width:100%;min-width:0;height:32px;margin:0;padding:4px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-primary);font-size:.8125rem}
+.aster-desk .aster-module .capyt-page label.capyt-field input:not([type='checkbox']):not([type='radio']),
+.aster-desk .aster-module .capyt-page label.capyt-field select{width:100%;min-width:0;height:32px;margin:0;padding:4px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-primary);font-size:.8125rem}
 .aster-desk .capyt-form-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
 /* 告警配置（直展 + 3 分组）与合约说明 */
@@ -232,7 +236,9 @@
   .aster-desk .capyt-kv-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .aster-desk .capyt-head-actions{width:100%}
   .aster-desk .capyt-tabs{width:100%;align-self:stretch}
+  .aster-desk .capyt-param-select{flex:1 1 180px}
   .aster-desk .capyt-param-num{flex:1 1 140px}
   .aster-desk .aster-module .capyt-page label.capyt-field input:not([type='checkbox']):not([type='radio']),
+  .aster-desk .aster-module .capyt-page label.capyt-field select,
   .aster-desk .aster-module .capyt-page .capyt-inline-edit input:not([type='checkbox']):not([type='radio']){font-size:16px}
 }

@@ -77,8 +77,10 @@ import {
   capYtToleranceFloor,
   decodeHedgePlanDrafts,
   DEFAULT_HEDGE_PLAN_DRAFTS,
+  formatCapYtDilutionTag,
   parseHedgePlanDrafts,
   summarizeCapYtHedgeAction,
+  validateCapYtDilutionTarget,
   type StoredHedgePlanDrafts,
 } from './cap-yt-hedge-plan.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
@@ -314,16 +316,23 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       : null),
     [hedgeParsed, hedgeDaysLeft, hedgeCapPrice, hedgeFloorLimit],
   );
+  const hedgeDilutionError = useMemo(
+    () => (!hedgeWaiting && hedgeParsed.ok && hedgeInput
+      ? validateCapYtDilutionTarget(hedgeParsed.params.targetYtTotal, hedgeInput.myYt)
+      : null),
+    [hedgeWaiting, hedgeParsed, hedgeInput],
+  );
   const hedgePlan = useMemo(
-    () => (hedgeInput && hedgeParsed.ok && hedgeTolerance && !hedgeWaiting
+    () => (hedgeInput && hedgeParsed.ok && hedgeTolerance && !hedgeWaiting && !hedgeDilutionError
       ? buildCapYtHedgePlan(hedgeInput, {
         pumpMultiple: hedgeTolerance.multiple,
         marginBudgetUsd: hedgeParsed.params.marginBudgetUsd,
         mode: hedgeParsed.params.mode,
         gamma: hedgeParsed.params.gamma,
+        targetYtTotal: hedgeParsed.params.targetYtTotal,
       })
       : null),
-    [hedgeInput, hedgeParsed, hedgeTolerance, hedgeWaiting],
+    [hedgeInput, hedgeParsed, hedgeTolerance, hedgeWaiting, hedgeDilutionError],
   );
   const hedgeAction = useMemo(() => summarizeCapYtHedgeAction(hedgePlan), [hedgePlan]);
 
@@ -623,6 +632,12 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     </div>;
   };
 
+  const hedgeDilutionTag = hedgePlan && hedgePlan.isDilutedBaseline && hedgeInput
+    ? formatCapYtDilutionTag(hedgePlan.effectiveYtTotal, hedgeInput.expansionThresholdYt)
+    : null;
+  const hedgeDilutionTitle = hedgePlan && hedgePlan.isDilutedBaseline && hedgeDilutionTag
+    ? `当前对冲建议按假设全网 ${hedgeDilutionTag}（${fmtCompactNum(hedgePlan.effectivePoolCap, 0)} CAP 池）稀释口径测算`
+    : undefined;
   const hedgeBadgeText = hedgeAction === null
     ? null
     : hedgeAction.kind === 'balanced'
@@ -630,9 +645,9 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       : `${hedgeAction.kind === 'add' ? '加空' : '减空'} ${fmtCompactNum(hedgeAction.qty, 1)}`;
   const kpi4ActionText = hedgeAction === null
     ? null
-    : hedgeAction.kind === 'balanced'
+    : `${hedgeAction.kind === 'balanced'
       ? '已到位'
-      : `${hedgeAction.kind === 'add' ? '建议加空' : '建议减空'} ${fmtCompactNum(hedgeAction.qty, 1)}`;
+      : `${hedgeAction.kind === 'add' ? '建议加空' : '建议减空'} ${fmtCompactNum(hedgeAction.qty, 1)}`}${hedgeDilutionTag ? ` · ${hedgeDilutionTag}` : ''}`;
 
   return <section className="capyt-page" aria-label="Cap Pendle YT-stcUSD 监控">
     {/* 持久顶部区 1：紧凑页头 + 单一数据源健康切换按钮 */}
@@ -823,7 +838,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         <div className="capyt-kpi-top">
           <span className="capyt-kpi-label">已对冲 CAP 永续空单</span>
           {kpi4ActionText !== null && hedgeAction !== null ? (
-            <a href={capYtHref('hedge')} className={`capyt-badge ${hedgeAction.tone} capyt-kpi-action num`}>
+            <a href={capYtHref('hedge')} className={`capyt-badge ${hedgeAction.tone} capyt-kpi-action num`} title={hedgeDilutionTitle}>
               {kpi4ActionText}
             </a>
           ) : null}
@@ -848,7 +863,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         >
           <span>{item.label}</span>
           {item.id === 'hedge' && hedgeBadgeText !== null && hedgeAction !== null ? (
-            <span className={`capyt-tab-chip ${hedgeAction.tone} num`}>{hedgeBadgeText}</span>
+            <span className={`capyt-tab-chip ${hedgeAction.tone} num`} title={hedgeDilutionTitle}>{hedgeBadgeText}</span>
           ) : null}
           {item.id === 'alerts' && alertsSummary?.enabled ? (
             <span className={`capyt-tab-chip ${alertsSummary.scanOk ? 'ok' : 'err'}`}>
@@ -1022,7 +1037,10 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         drafts={hedgePlanDrafts}
         setDrafts={setHedgePlanDrafts}
         capPrice={hedgeCapPrice}
+        currentYtTotal={hedgeInput?.ytTotal ?? null}
+        expansionThresholdYt={hedgeInput?.expansionThresholdYt ?? CAP_YT_CAMPAIGN.expansionYtThreshold}
         waiting={hedgeWaiting}
+        dilutionError={hedgeDilutionError}
         daysLeft={hedgeDaysLeft}
         maturityAt={hedgeMaturityAt}
         parsed={hedgeParsed}

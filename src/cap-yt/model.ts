@@ -504,13 +504,15 @@ export function readCapHedges(positions: HubPositions, now: number) {
   return { hedges: out, configured, at, error };
 }
 
-const SCENARIO_TARGETS = [
+export const CAP_YT_DILUTION_SCENARIOS = [
   { id: '25m', label: '轻度稀释 · 2,500 万 YT', yt: 25_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
   { id: '35m', label: '中度稀释 · 3,500 万 YT', yt: 35_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
   { id: '50m', label: '重度稀释 · 5,000 万 YT', yt: 50_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
   { id: '60m', label: '扩容前临界 · 6,000 万 YT', yt: 60_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
   { id: '65m_25m', label: '触发扩容 · 6,500 万 YT (2,500 万 CAP)', yt: 65_000_000, pool: CAP_YT_CAMPAIGN.expandedCapPool },
 ] as const;
+
+export type CapYtDilutionPresetId = (typeof CAP_YT_DILUTION_SCENARIOS)[number]['id'];
 
 export interface BuildCapYtSnapshotInput {
   now: number;
@@ -775,7 +777,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       pool: projectedPool,
     });
   }
-  for (const preset of SCENARIO_TARGETS) {
+  for (const preset of CAP_YT_DILUTION_SCENARIOS) {
     const pool = Math.max(preset.pool, currentPoolCap);
     if (projectedTotal !== null && pool === projectedPool && Math.abs(preset.yt - projectedTotal) < 500_000) continue;
     scenarioSpecs.push({ ...preset, pool });

@@ -362,6 +362,54 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await planPanel.getByRole('button', { name: '均衡 (γ=1)' }).click();
     await planPanel.getByRole('heading', { name: /临到期渐进 γ=1/ }).waitFor();
 
+    // 固定目标全网 YT 稀释情景：预设 50M / 65M 扩容、自定义校验与持久化、恢复当前规模
+    const dilutionSelect = planPanel.getByLabel('全网 YT 稀释情景');
+    assert.equal(await dilutionSelect.inputValue(), 'current');
+    const heroVal = planPanel.locator('.capyt-verdict-val');
+    const baselineHeroQty = Number((await heroVal.innerText()).replace(/[^0-9.]/g, ''));
+    assert.ok(baselineHeroQty > 0, '当前规模下应有正建议空单');
+
+    await dilutionSelect.selectOption('50m');
+    const dilutionBar = planPanel.locator('.capyt-dilution-bar');
+    await dilutionBar.getByText(/假设全网 50M YT（15M 池）/).waitFor();
+    await planPanel.locator('.capyt-verdict-hero .capyt-tag.warn', { hasText: '假设 50M' }).waitFor();
+    await page.locator('.capyt-kpi-action', { hasText: '· 50M' }).waitFor();
+    await planPanel.getByText(/未来各日已累计按假设全网规模 50M YT（15M 池）与现价线性外推/).waitFor();
+    const dilutedHeroQty = Number((await heroVal.innerText()).replace(/[^0-9.]/g, ''));
+    assert.ok(dilutedHeroQty > baselineHeroQty, `50M 稀释后进度抬升，建议空单应高于当前规模（${dilutedHeroQty} > ${baselineHeroQty}）`);
+
+    await dilutionSelect.selectOption('65m_25m');
+    await dilutionBar.getByText(/假设全网 65M YT（25M 池）/).waitFor();
+    await planPanel.locator('.capyt-verdict-hero .capyt-tag.warn', { hasText: '假设 65M 扩容' }).waitFor();
+    await page.locator('.capyt-kpi-action', { hasText: '· 65M 扩容' }).waitFor();
+
+    await dilutionSelect.selectOption('custom');
+    const customYtInput = planPanel.getByLabel('目标全网 YT (M)');
+    await customYtInput.waitFor();
+    assert.equal(await customYtInput.inputValue(), '65', '首次切自定义应预填上一预设规模');
+    await customYtInput.fill('1');
+    await planPanel.getByText(/目标全网 YT（1M）小于当前本组持仓（1\.15M）/).waitFor();
+    assert.equal(await planPanel.locator('.capyt-verdict').count(), 0, '目标小于本组持仓时应撤下方案');
+    assert.equal(await page.locator('.capyt-kpi-action').count(), 0, '目标小于本组持仓时 KPI #4 应撤下建议动作');
+    assert.equal(await subNav.getByRole('link', { name: /对冲方案与空单/ }).locator('.capyt-tab-chip').count(), 0, '目标小于本组持仓时对冲 Tab 应撤下建议徽标');
+    await customYtInput.fill('50000000');
+    await planPanel.getByText(/单位：百万 YT/).waitFor();
+    await customYtInput.fill('40');
+    await dilutionBar.getByText(/假设全网 40M YT（15M 池）/).waitFor();
+    await page.locator('.capyt-kpi-action', { hasText: '· 40M' }).waitFor();
+
+    // 刷新页面后自定义稀释情景应从 localStorage 持久化恢复
+    await page.reload();
+    await page.getByRole('heading', { name: 'Cap Pendle YT-stcUSD' }).waitFor();
+    assert.equal(await dilutionSelect.inputValue(), 'custom', '刷新后应保留自定义稀释档');
+    assert.equal(await customYtInput.inputValue(), '40', '刷新后应保留自定义目标规模 40M');
+    await dilutionBar.getByText(/假设全网 40M YT（15M 池）/).waitFor();
+
+    await dilutionBar.getByRole('button', { name: '恢复当前规模' }).click();
+    assert.equal(await dilutionSelect.inputValue(), 'current');
+    assert.equal(await dilutionBar.count(), 0);
+    assert.equal(await page.locator('.capyt-kpi-action', { hasText: '· 40M' }).count(), 0);
+
     // 原地切换到「币价压力表」再切回「日期对冲节奏表」
     await planPanel.getByRole('tab', { name: /币价压力表/ }).click();
     await planPanel.getByRole('table', { name: '币价压力表' }).locator('tr.capyt-row-highlight').waitFor();
@@ -583,7 +631,10 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.getByRole('region', { name: '主网合约与活动口径说明' }).getByText(CAP_YT_CONTRACTS.market).waitFor();
     await assertCleanLayout(page, '桌面 alerts');
 
-    // 5) R3 回归：成本保存迟到响应晚于本轮价格失效到达，放行后不得恢复旧方案、KPI #4 与 Tab 严禁展示建议动作
+    // 5) R3 回归：即使选定了固定稀释情景（50M），成本保存迟到响应晚于本轮价格失效到达，放行后仍不得恢复旧方案、KPI #4 与 Tab 严禁展示建议动作
+    await subNav.getByRole('link', { name: /对冲方案与空单/ }).click();
+    await planPanel.getByLabel('全网 YT 稀释情景').selectOption('50m');
+    await planPanel.locator('.capyt-dilution-bar').waitFor();
     await subNav.getByRole('link', { name: '仓位与收益' }).click();
     const held = Promise.withResolvers();
     const release = Promise.withResolvers();
@@ -623,6 +674,10 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     // 恢复 live：方案、KPI #4 与空单合计行均正常恢复，且启用告警后 PT 扫描异常状态正常透出
     await refreshWith('live');
     await planPanel.getByText('当前空单 → 调整').waitFor();
+    await planPanel.locator('.capyt-dilution-bar').waitFor();
+    await planPanel.getByLabel('全网 YT 稀释情景').selectOption('custom');
+    await planPanel.getByLabel('目标全网 YT (M)').fill('40');
+    await planPanel.locator('.capyt-dilution-bar').getByText(/40M YT/).waitFor();
     await hedgeSection.locator('tfoot').getByText('1 笔').waitFor();
     await subNav.getByRole('link', { name: /告警与配置/ }).click();
     await alertsPanel.getByText('近 5 分钟净买暂不可用').waitFor();

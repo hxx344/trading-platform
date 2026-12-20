@@ -1,6 +1,11 @@
 // Cap YT「建议对冲」的纯计算：临到期渐进全对冲（日期节奏表）与暴涨容错模型、所需保证金及压力表（无 DOM 依赖，供单元测试直引）。
 // 口径与假设见 docs/cap-yt.md《建议对冲》。只做测算展示，不下单。
-import { capYtSourcesAt, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
+import {
+  CAP_YT_DILUTION_SCENARIOS,
+  capYtSourcesAt,
+  type CapYtDilutionPresetId,
+  type CapYtSnapshotView,
+} from '../../../src/cap-yt/model.ts';
 
 /** CAP 上涨时全网合格 YT 对币价的弹性：2026-12-08 至 12-11 CAP +53%、全网 YT 三天 +74%，按 1 取整。 */
 export const CAP_YT_TVL_ELASTICITY_UP = 1;
@@ -22,6 +27,12 @@ export const CAP_YT_HEDGE_MODE_DEFAULT: CapYtHedgeMode = 'expiry';
 export type CapYtExpiryGamma = 0 | 0.5 | 1;
 export const CAP_YT_EXPIRY_GAMMA_DEFAULT: CapYtExpiryGamma = 1;
 export const CAP_YT_EXPIRY_GAMMAS: readonly CapYtExpiryGamma[] = [1, 0.5, 0] as const;
+export type CapYtDilutionScenarioId = 'current' | CapYtDilutionPresetId | 'custom';
+export const CAP_YT_DILUTION_SCENARIO_DEFAULT: CapYtDilutionScenarioId = 'current';
+export const CAP_YT_CUSTOM_YT_M_MIN = 0.01;
+export const CAP_YT_CUSTOM_YT_M_MAX = 1_000;
+export { CAP_YT_DILUTION_SCENARIOS };
+export type { CapYtDilutionPresetId };
 export const CAP_YT_SCHEDULE_DAYS = [75, 60, 45, 30, 21, 14, 7, 3, 1] as const;
 const DAY_MS = 86_400_000;
 const GRID_DAYS = [60, 30, 14, 7] as const;
@@ -51,6 +62,8 @@ export interface CapYtHedgePlanParams {
   /** 默认按原暴涨容错口径计算，保持历史调用方与单测语义不变；页面默认传 'expiry'。 */
   mode?: CapYtHedgeMode;
   gamma?: CapYtExpiryGamma;
+  /** 固定目标全网 YT 稀释情景（枚）；未传或 null 时按当前实时全网规模。 */
+  targetYtTotal?: number | null;
 }
 
 export interface CapYtHedgeStressRow {
@@ -71,10 +84,18 @@ export interface CapYtHedgePlan {
   mode: CapYtHedgeMode;
   gamma: CapYtExpiryGamma;
   pumpMultiple: number;
+  /** 当前实时全网合格 YT（已按本组实时持仓对齐）。 */
+  currentYtTotal: number;
+  /** 本次测算采用的全网 YT 基准（当前规模或固定稀释目标）。 */
+  effectiveYtTotal: number;
+  /** 本次测算基准对应的奖励池（基础池或 25M 扩容池）。 */
+  effectivePoolCap: number;
+  /** 是否启用了固定目标全网 YT 稀释情景（非「当前规模」）。 */
+  isDilutedBaseline: boolean;
   accruedCap: number;
-  /** 当前规模下的预期未来奖励（未打折）。 */
+  /** 当前所选规模下的预期未来奖励（未打折）。 */
   futureCapNow: number;
-  /** 当前规模下的预期总奖励（已累计 + 预期未来）。 */
+  /** 当前所选规模下的预期总奖励（已累计 + 预期未来）。 */
   totalExpectedCap: number;
   /** 个人累计进度 s = 已累计 / 预期总奖励（0–1；总奖励为 0 时为 0）。 */
   accrualProgress: number;
@@ -163,11 +184,16 @@ export interface CapYtToleranceParams {
 export interface CapYtParsedHedgePlanParams extends CapYtToleranceParams {
   mode: CapYtHedgeMode;
   gamma: CapYtExpiryGamma;
+  dilution: CapYtDilutionScenarioId;
+  /** 固定目标全网 YT（枚）；选择「当前规模」时为 null。 */
+  targetYtTotal: number | null;
 }
 
 export interface CapYtHedgePlanDrafts {
   mode?: CapYtHedgeMode;
   gamma?: CapYtExpiryGamma;
+  dilution?: CapYtDilutionScenarioId;
+  customYtM?: string;
   multiple: string;
   budget: string;
   anchor: CapYtToleranceAnchor;
@@ -181,6 +207,8 @@ export const CAP_YT_HEDGE_DRAFT_STORAGE_KEY = 'tp-capyt-hedge-plan';
 export const DEFAULT_HEDGE_PLAN_DRAFTS: StoredHedgePlanDrafts = {
   mode: CAP_YT_HEDGE_MODE_DEFAULT,
   gamma: CAP_YT_EXPIRY_GAMMA_DEFAULT,
+  dilution: CAP_YT_DILUTION_SCENARIO_DEFAULT,
+  customYtM: '',
   multiple: String(CAP_YT_PUMP_MULTIPLE_DEFAULT),
   budget: '',
   anchor: 'relative',
@@ -196,6 +224,8 @@ export function decodeHedgePlanDrafts(raw: string | null): StoredHedgePlanDrafts
     return {
       mode: normalizeHedgeMode(rec.mode),
       gamma: normalizeExpiryGamma(rec.gamma),
+      dilution: normalizeDilutionScenario(rec.dilution),
+      customYtM: str(rec.customYtM, 16, ''),
       multiple: str(rec.multiple, 12, DEFAULT_HEDGE_PLAN_DRAFTS.multiple),
       budget: str(rec.budget, 16, ''),
       anchor: rec.anchor === 'absolute' ? 'absolute' : 'relative',
@@ -227,6 +257,46 @@ export function normalizeHedgeMode(raw: unknown): CapYtHedgeMode {
 
 export function normalizeExpiryGamma(raw: unknown): CapYtExpiryGamma {
   return raw === 0 || raw === 0.5 || raw === 1 ? raw : CAP_YT_EXPIRY_GAMMA_DEFAULT;
+}
+
+export function normalizeDilutionScenario(raw: unknown): CapYtDilutionScenarioId {
+  if (raw === 'current' || raw === 'custom') return raw;
+  if (typeof raw === 'string') {
+    for (const item of CAP_YT_DILUTION_SCENARIOS) {
+      if (item.id === raw) return item.id;
+    }
+  }
+  return CAP_YT_DILUTION_SCENARIO_DEFAULT;
+}
+
+export function capYtPresetTargetYt(scenario: CapYtDilutionScenarioId): number | null {
+  for (const item of CAP_YT_DILUTION_SCENARIOS) {
+    if (item.id === scenario) return item.yt;
+  }
+  return null;
+}
+
+export function formatCapYtScaleM(yt: number): string {
+  const m = yt / 1_000_000;
+  if (!Number.isFinite(m) || m < 0) return '—';
+  if (m >= 0.5 && Math.abs(m - Math.round(m)) < 0.005) return `${Math.round(m)}M`;
+  if (m >= 0.01 || m === 0) return `${Number(m.toFixed(2))}M`;
+  return `${Number(m.toFixed(4))}M`;
+}
+
+export function formatCapYtDilutionTag(effectiveYtTotal: number, expansionThresholdYt: number): string {
+  const scale = formatCapYtScaleM(effectiveYtTotal);
+  return effectiveYtTotal >= expansionThresholdYt ? `${scale} 扩容` : scale;
+}
+
+/** 校验显式稀释目标是否小于本组持仓（禁止静默抬高目标规模导致失真）。 */
+export function validateCapYtDilutionTarget(targetYtTotal: number | null, myYt: number): string | null {
+  if (targetYtTotal === null) return null;
+  if (!finitePos(targetYtTotal)) return '目标全网 YT 须为大于 0 的数值';
+  if (Number.isFinite(myYt) && targetYtTotal < myYt) {
+    return `目标全网 YT（${formatCapYtScaleM(targetYtTotal)}）小于当前本组持仓（${formatCapYtScaleM(myYt)}），请上调目标规模或切回「当前规模」`;
+  }
+  return null;
 }
 
 export function capYtToleranceFloor(mode: CapYtHedgeMode): number {
@@ -266,11 +336,26 @@ export function parseHedgePlanDrafts(
     }
     anchorPriceUsd = p;
   }
+  const dilution = normalizeDilutionScenario(drafts.dilution);
+  let targetYtTotal: number | null = capYtPresetTargetYt(dilution);
+  if (dilution === 'custom') {
+    const rawYtM = (drafts.customYtM ?? '').trim();
+    const ytM = Number(rawYtM);
+    if (!rawYtM || !Number.isFinite(ytM) || ytM < CAP_YT_CUSTOM_YT_M_MIN || ytM > CAP_YT_CUSTOM_YT_M_MAX) {
+      return {
+        ok: false,
+        error: `自定义目标全网 YT 须在 ${CAP_YT_CUSTOM_YT_M_MIN} 至 ${CAP_YT_CUSTOM_YT_M_MAX.toLocaleString('en-US')} 之间（单位：百万 YT，如 50 表示 5,000 万 YT）`,
+      };
+    }
+    targetYtTotal = ytM * 1_000_000;
+  }
   return {
     ok: true,
     params: {
       mode: normalizeHedgeMode(drafts.mode),
       gamma: normalizeExpiryGamma(drafts.gamma),
+      dilution,
+      targetYtTotal,
       baseMultiple: multiple,
       anchor: drafts.anchor === 'absolute' ? 'absolute' : 'relative',
       anchorPriceUsd,
@@ -508,12 +593,13 @@ export function buildCapYtExpirySchedule(
 interface StressPoint {
   ytTotal: number;
   expanded: boolean;
+  poolCap: number;
   futureCap: number;
 }
 
 /**
  * 币价变为 multiple 倍并维持到到期时的静态情景：全网合格 YT 按弹性迁移到新均衡，
- * 越过扩容门槛则剩余奖励池按扩容池计算，剩余池按新规模均摊给本组 YT。
+ * 越过扩容门槛或已扩容则剩余奖励池按扩容池计算，剩余池按新规模均摊给本组 YT。
  */
 function stressPoint(input: CapYtHedgePlanInput, ytTotal: number, allocated: number, multiple: number): StressPoint {
   const alreadyExpanded = input.currentPoolCap >= input.expandedPoolCap || ytTotal >= input.expansionThresholdYt;
@@ -521,13 +607,15 @@ function stressPoint(input: CapYtHedgePlanInput, ytTotal: number, allocated: num
   // 本组不随行情进出，其余参与者按弹性迁移；规模不会小于本组持仓。
   const scaled = Math.max(input.myYt, ytTotal * Math.pow(multiple, elasticity));
   const expanded = alreadyExpanded || scaled >= input.expansionThresholdYt;
-  const pool = expanded ? input.expandedPoolCap : input.basePoolCap;
-  const remaining = input.daysLeft > 0 ? Math.max(0, pool - allocated) : 0;
+  const poolCap = expanded
+    ? Math.max(input.expandedPoolCap, input.currentPoolCap)
+    : Math.max(input.basePoolCap, input.currentPoolCap);
+  const remaining = input.daysLeft > 0 ? Math.max(0, poolCap - allocated) : 0;
   const futureCap = scaled > 0 ? remaining * input.myYt / scaled : 0;
-  return { ytTotal: scaled, expanded, futureCap };
+  return { ytTotal: scaled, expanded, poolCap, futureCap };
 }
 
-/** 输入缺失（无全网规模、无价格或活动数据异常）时返回 null，页面显示等待数据。 */
+/** 输入缺失（无全网规模、无价格或活动数据异常）或显式稀释目标小于本组持仓时返回 null，页面显示等待或校验提示。 */
 export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHedgePlanParams): CapYtHedgePlan | null {
   const { pumpMultiple: k, marginBudgetUsd } = params;
   const mode: CapYtHedgeMode = params.mode === 'expiry' ? 'expiry' : 'pump';
@@ -537,8 +625,14 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
   if (!finitePos(input.basePoolCap) || !finitePos(input.expandedPoolCap) || !finitePos(input.expansionThresholdYt)) return null;
   if (!Number.isFinite(input.daysLeft) || !Number.isFinite(k) || k <= 1) return null;
 
+  const hasExplicitTarget = params.targetYtTotal !== null && params.targetYtTotal !== undefined;
+  if (hasExplicitTarget && (!finitePos(params.targetYtTotal) || params.targetYtTotal < input.myYt)) {
+    return null;
+  }
+
   const price = input.capPriceUsd;
-  const ytTotal = Math.max(input.ytTotal, input.myYt);
+  const currentYtTotal = Math.max(input.ytTotal, input.myYt);
+  const ytTotal = hasExplicitTarget ? params.targetYtTotal! : currentYtTotal;
   const allocated = input.cumulativeCapAllocated;
   const A = input.accruedCap;
   const at = (m: number) => stressPoint(input, ytTotal, allocated, m);
@@ -555,7 +649,8 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
     balancedFutureCap = base.futureCap * BALANCED_SHARE_AFTER_EXPANSION;
   } else {
     // 最差静态情景：规模停在扩容门槛下方、始终不触发扩容。
-    const remainingBase = input.daysLeft > 0 ? Math.max(0, input.basePoolCap - allocated) : 0;
+    const basePool = Math.max(input.basePoolCap, input.currentPoolCap);
+    const remainingBase = input.daysLeft > 0 ? Math.max(0, basePool - allocated) : 0;
     balancedFutureCap = remainingBase * input.myYt / Math.max(ytTotal, input.expansionThresholdYt);
   }
 
@@ -627,6 +722,10 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
     mode,
     gamma,
     pumpMultiple: k,
+    currentYtTotal,
+    effectiveYtTotal: ytTotal,
+    effectivePoolCap: base.poolCap,
+    isDilutedBaseline: hasExplicitTarget,
     accruedCap: A,
     futureCapNow: base.futureCap,
     totalExpectedCap,

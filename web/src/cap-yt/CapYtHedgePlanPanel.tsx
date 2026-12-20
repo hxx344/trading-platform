@@ -6,11 +6,19 @@ import { fmtCapQty, fmtCompactNum, fmtCompactUsd, fmtPct, fmtPriceUsd, fmtSigned
 import {
   buildCapYtExpirySchedule,
   buildCapYtHedgeGrid,
+  CAP_YT_CUSTOM_YT_M_MAX,
+  CAP_YT_CUSTOM_YT_M_MIN,
+  CAP_YT_DILUTION_SCENARIOS,
   CAP_YT_EXPIRY_TOLERANCE_FLOOR,
   CAP_YT_MAINTENANCE_MARGIN_RATE,
   CAP_YT_PUMP_MULTIPLE_DEFAULT,
   CAP_YT_TOLERANCE_FLOOR,
   CAP_YT_TOLERANCE_REF_DAYS,
+  capYtPresetTargetYt,
+  formatCapYtDilutionTag,
+  formatCapYtScaleM,
+  normalizeDilutionScenario,
+  type CapYtDilutionScenarioId,
   type CapYtEffectiveTolerance,
   type CapYtExpiryGamma,
   type CapYtHedgeMode,
@@ -43,7 +51,10 @@ export interface CapYtHedgePlanProps {
   drafts: StoredHedgePlanDrafts;
   setDrafts: Dispatch<SetStateAction<StoredHedgePlanDrafts>>;
   capPrice: number | null;
+  currentYtTotal: number | null;
+  expansionThresholdYt: number;
   waiting: string | null;
+  dilutionError: string | null;
   daysLeft: number;
   maturityAt: number;
   parsed: ReturnType<typeof parseHedgePlanDrafts>;
@@ -70,7 +81,10 @@ export function CapYtHedgePlanPanel({
   drafts,
   setDrafts,
   capPrice,
+  currentYtTotal,
+  expansionThresholdYt,
   waiting,
+  dilutionError,
   daysLeft,
   maturityAt,
   parsed,
@@ -108,6 +122,31 @@ export function CapYtHedgePlanPanel({
     // 首次切到绝对上限时用现价作锚，之后锚定价不再跟随现价，由用户自己改。
     anchorPrice: anchor === 'absolute' && !prev.anchorPrice.trim() && capPrice !== null && capPrice > 0 ? String(Number(capPrice.toFixed(5))) : prev.anchorPrice,
   }));
+
+  const selectDilution = (dilution: CapYtDilutionScenarioId) => setDrafts(prev => {
+    if (dilution !== 'custom' || prev.customYtM.trim()) {
+      return { ...prev, dilution };
+    }
+    // 首次切到自定义目标 YT 时预填上一个预设或当前全网规模（百万 YT），避免刚切换即触发空值报错。
+    const seedYt = capYtPresetTargetYt(prev.dilution) ?? currentYtTotal;
+    const seedM = seedYt !== null && Number.isFinite(seedYt) ? Number((seedYt / 1_000_000).toFixed(2)) : null;
+    const prefill = seedM !== null && seedM >= CAP_YT_CUSTOM_YT_M_MIN && seedM <= CAP_YT_CUSTOM_YT_M_MAX ? String(seedM) : '';
+    return { ...prev, dilution, customYtM: prefill };
+  });
+
+  const dilutionScaleText = plan ? formatCapYtScaleM(plan.effectiveYtTotal) : null;
+  const currentScaleText = plan ? formatCapYtScaleM(plan.currentYtTotal) : null;
+  const poolScaleText = plan ? formatCapYtScaleM(plan.effectivePoolCap) : null;
+  const dilutionTag = plan && plan.isDilutedBaseline
+    ? formatCapYtDilutionTag(plan.effectiveYtTotal, expansionThresholdYt)
+    : null;
+  const dilutionHint = plan === null || !plan.isDilutedBaseline
+    ? ''
+    : plan.effectiveYtTotal < plan.currentYtTotal * (1 - 1e-4)
+      ? '（低于实时规模，按流出情景测算）'
+      : plan.effectiveYtTotal > plan.currentYtTotal * (1 + 1e-4)
+        ? '（已计入稀释）'
+        : '（与实时规模接近，已锁定固定口径）';
 
   const adjustLabel = plan === null
     ? '—'
@@ -157,7 +196,7 @@ export function CapYtHedgePlanPanel({
       </table>
     </div>
     <p className="capyt-footnote">
-      压力表后三列为相对币价不变的净变动（奖励估值变动 + 空单盈亏），不含资金费。假设币价一步到位并维持到到期；上涨时全网 YT 随币价同比例流入、越过扩容门槛按扩容池，下跌时按 0.3 的弹性流出；奖励到期才到手，途中不能充作保证金。保证金按维持保证金率 {(CAP_YT_MAINTENANCE_MARGIN_RATE * 100).toFixed(0)}% 从现价起算（不计现有空单的开仓均价与浮盈亏），实际以交易所为准。
+      压力表后三列为相对币价不变的净变动（奖励估值变动 + 空单盈亏），不含资金费。假设币价一步到位并维持到到期；{plan.isDilutedBaseline && dilutionScaleText && poolScaleText ? `在假设全网规模 ${dilutionScaleText} YT（${poolScaleText} 池）基础上，` : ''}上涨时全网 YT 随币价同比例流入、越过扩容门槛按扩容池，下跌时按 0.3 的弹性流出；奖励到期才到手，途中不能充作保证金。保证金按维持保证金率 {(CAP_YT_MAINTENANCE_MARGIN_RATE * 100).toFixed(0)}% 从现价起算（不计现有空单的开仓均价与浮盈亏），实际以交易所为准。
     </p>
   </> : null;
 
@@ -207,6 +246,35 @@ export function CapYtHedgePlanPanel({
             ))}
           </div>
         </div>
+      ) : null}
+      <label className="capyt-field capyt-param-select">
+        <span>全网 YT 稀释情景</span>
+        <select
+          value={drafts.dilution}
+          onChange={e => selectDilution(normalizeDilutionScenario(e.target.value))}
+        >
+          <option value="current">
+            {currentYtTotal !== null ? `当前规模 (${formatCapYtScaleM(currentYtTotal)})` : '当前规模'}
+          </option>
+          {CAP_YT_DILUTION_SCENARIOS.map(item => (
+            <option key={item.id} value={item.id}>
+              {formatCapYtScaleM(item.yt)} YT · {item.id === '65m_25m' ? '触发 25M 扩容' : item.label.split(' · ')[0]}
+            </option>
+          ))}
+          <option value="custom">自定义目标 YT</option>
+        </select>
+      </label>
+      {drafts.dilution === 'custom' ? (
+        <label className="capyt-field capyt-param-num">
+          <span>目标全网 YT (M)</span>
+          <input
+            type="text"
+            inputMode="decimal"
+            value={drafts.customYtM}
+            placeholder="如 50"
+            onChange={e => setDrafts(prev => ({ ...prev, customYtM: e.target.value }))}
+          />
+        </label>
       ) : null}
       <label className="capyt-field capyt-param-num">
         <span>容错倍数（{CAP_YT_TOLERANCE_REF_DAYS} 天）</span>
@@ -259,14 +327,29 @@ export function CapYtHedgePlanPanel({
     </div>
 
     {!parsed.ok ? <p className="capyt-note err">{parsed.error}</p> : null}
+    {parsed.ok && dilutionError ? <p className="capyt-note err">{dilutionError}</p> : null}
     {plan && tolerance?.ceilingExceeded ? (
       <p className="capyt-note err">现价已到或超过价格上限 {fmtPriceUsd(tolerance.ceilingPriceUsd, 4)}，容错倍数退回下限；请上调锚定价或改用相对现价。</p>
     ) : null}
 
     {plan === null || tolerance === null ? (
-      parsed.ok || waiting ? <TableEmpty>{waiting ?? '等待完整的奖励和价格数据'}</TableEmpty> : null
+      (parsed.ok && !dilutionError) || waiting ? <TableEmpty>{waiting ?? '等待完整的奖励和价格数据'}</TableEmpty> : null
     ) : <>
       {positionsStatus === 'unconfigured' ? <p className="capyt-note">尚未配置自动持仓来源，当前空单仅计手动登记。</p> : null}
+      {plan.isDilutedBaseline && dilutionScaleText && currentScaleText && poolScaleText ? (
+        <div className="capyt-dilution-bar" role="status">
+          <span>
+            当前按假设全网 <strong>{dilutionScaleText} YT</strong>（{poolScaleText} 池）测算，实时全网 {currentScaleText} YT{dilutionHint}
+          </span>
+          <button
+            type="button"
+            className="button secondary xs"
+            onClick={() => setDrafts(prev => ({ ...prev, dilution: 'current' }))}
+          >
+            恢复当前规模
+          </button>
+        </div>
+      ) : null}
       {isExpiry && daysLeft <= 0 ? (
         <p className="capyt-note">活动已到期，未来奖励归零；目标空单按 100% 已累计 CAP 计算，待领币后交割平空。</p>
       ) : isExpiry && plan.accruedCap === 0 && plan.futureCapNow > 0 ? (
@@ -277,6 +360,7 @@ export function CapYtHedgePlanPanel({
         <div className="capyt-verdict-col capyt-verdict-hero">
           <div className="capyt-verdict-label">
             <span>建议空单</span>
+            {dilutionTag ? <span className="capyt-tag warn">假设 {dilutionTag}</span> : null}
             {plan.marginBinding ? <span className="capyt-tag warn">（受保证金预算限制）</span> : null}
           </div>
           <strong className="capyt-verdict-val num">{fmtCapQty(plan.recommendedHedgeCap, 0)} CAP</strong>
@@ -331,7 +415,10 @@ export function CapYtHedgePlanPanel({
               <span>个人累计进度 s（已累计 / 预期总计）</span>
               <strong className="num">
                 {fmtPct(plan.accrualProgress * 100, 1)}
-                <small>{fmtCapQty(plan.accruedCap, 0)} / {fmtCapQty(plan.totalExpectedCap, 0)} CAP</small>
+                <small>
+                  {fmtCapQty(plan.accruedCap, 0)} / {fmtCapQty(plan.totalExpectedCap, 0)} CAP
+                  {plan.isDilutedBaseline && dilutionScaleText && poolScaleText ? ` · 假设 ${dilutionScaleText} / ${poolScaleText} 池` : ''}
+                </small>
               </strong>
             </div>
             <div className="capyt-verdict-row">
@@ -356,6 +443,7 @@ export function CapYtHedgePlanPanel({
               <span>未来层（容错上限 / 均衡 / 预期）</span>
               <strong className="num">
                 {fmtCapQty(plan.pumpSafeFutureCap, 0)} / {fmtCapQty(plan.balancedFutureCap, 0)} / {fmtCapQty(plan.futureCapNow, 0)} CAP
+                {plan.isDilutedBaseline && dilutionScaleText && poolScaleText ? <small>假设全网 {dilutionScaleText} YT（{poolScaleText} 池）</small> : null}
               </strong>
             </div>
             <div className="capyt-verdict-row">
@@ -466,7 +554,7 @@ export function CapYtHedgePlanPanel({
           </table>
         </div>
         <p className="capyt-footnote">
-          日期对冲节奏表：按当前个人进度 s = 已累计 / 预期总奖励 自动适配任意建仓日与分批加仓，只空已累计（目标 = s^γ × 已累计），绝不超空未发放的未来奖励。未来各日已累计按当前全网规模与现价线性外推；容错倍数随剩余天数按 k^√(τ / {CAP_YT_TOLERANCE_REF_DAYS}) 收缩，尾盘底线放宽至 {CAP_YT_EXPIRY_TOLERANCE_FLOOR}×（保留防短线轧空缓冲）；所需保证金下方的「总奖 X×」为相对预期总奖励当前 USD 市值的倍数。
+          日期对冲节奏表：按当前个人进度 s = 已累计 / 预期总奖励 自动适配任意建仓日与分批加仓，只空已累计（目标 = s^γ × 已累计），绝不超空未发放的未来奖励。未来各日已累计按{plan.isDilutedBaseline && dilutionScaleText && poolScaleText ? `假设全网规模 ${dilutionScaleText} YT（${poolScaleText} 池）` : '当前全网规模'}与现价线性外推；容错倍数随剩余天数按 k^√(τ / {CAP_YT_TOLERANCE_REF_DAYS}) 收缩，尾盘底线放宽至 {CAP_YT_EXPIRY_TOLERANCE_FLOOR}×（保留防短线轧空缓冲）；所需保证金下方的「总奖 X×」为相对预期总奖励当前 USD 市值的倍数。
         </p>
       </> : null}
 
@@ -497,7 +585,7 @@ export function CapYtHedgePlanPanel({
           </table>
         </div>
         <p className="capyt-footnote">
-          时间 × 价格表：{hasBudget ? '格内为保证金预算能覆盖的已累计奖励对冲比例' : '格内为把该时点已累计奖励全额对冲所需的保证金（填了保证金预算后改显示可对冲比例）'}，标签是该格需要扛的倍数。时间维度：容错倍数按 k^√(剩余天数 / {CAP_YT_TOLERANCE_REF_DAYS}) 收缩，不低于 {CAP_YT_TOLERANCE_FLOOR} 倍。价格维度：相对现价时倍数不随币价变；绝对价格上限时倍数 = 上限 / 现价，币价越高每枚空单要备的保证金越少。已累计按当前规模的日增速外推，价格列相对现价。
+          时间 × 价格表：{hasBudget ? '格内为保证金预算能覆盖的已累计奖励对冲比例' : '格内为把该时点已累计奖励全额对冲所需的保证金（填了保证金预算后改显示可对冲比例）'}，标签是该格需要扛的倍数。时间维度：容错倍数按 k^√(剩余天数 / {CAP_YT_TOLERANCE_REF_DAYS}) 收缩，不低于 {CAP_YT_TOLERANCE_FLOOR} 倍。价格维度：相对现价时倍数不随币价变；绝对价格上限时倍数 = 上限 / 现价，币价越高每枚空单要备的保证金越少。已累计按{plan.isDilutedBaseline && dilutionScaleText && poolScaleText ? `假设全网规模 ${dilutionScaleText} YT（${poolScaleText} 池）` : '当前规模'}的日增速外推，价格列相对现价。
         </p>
       </> : null}
 

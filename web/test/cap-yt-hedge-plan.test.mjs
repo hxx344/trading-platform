@@ -6,6 +6,10 @@ import {
   buildCapYtExpirySchedule,
   buildCapYtHedgeGrid,
   buildCapYtHedgePlan,
+  CAP_YT_CUSTOM_YT_M_MAX,
+  CAP_YT_CUSTOM_YT_M_MIN,
+  CAP_YT_DILUTION_SCENARIO_DEFAULT,
+  CAP_YT_DILUTION_SCENARIOS,
   CAP_YT_EXPIRY_GAMMA_DEFAULT,
   CAP_YT_EXPIRY_TOLERANCE_FLOOR,
   CAP_YT_HEDGE_MODE_DEFAULT,
@@ -17,8 +21,12 @@ import {
   capYtToleranceFloor,
   decodeHedgePlanDrafts,
   DEFAULT_HEDGE_PLAN_DRAFTS,
+  formatCapYtDilutionTag,
+  formatCapYtScaleM,
+  normalizeDilutionScenario,
   parseHedgePlanDrafts,
   summarizeCapYtHedgeAction,
+  validateCapYtDilutionTarget,
 } from '../src/cap-yt/cap-yt-hedge-plan.ts';
 
 const BASE = {
@@ -136,24 +144,37 @@ test('容错倍数决定压力表行与高亮，输入缺失时不出方案', ()
 
 const D = { multiple: '', budget: '', anchor: 'relative', anchorPrice: '' };
 
-test('parseHedgePlanDrafts 校验倍数、预算、锚定价与模式/曲线档位，空值与旧草稿安全回落默认', () => {
+test('parseHedgePlanDrafts 校验倍数、预算、锚定价、稀释情景与模式/曲线档位，空值与旧草稿安全回落默认', () => {
   assert.deepEqual(parseHedgePlanDrafts(D), {
     ok: true,
     params: {
       mode: CAP_YT_HEDGE_MODE_DEFAULT,
       gamma: CAP_YT_EXPIRY_GAMMA_DEFAULT,
+      dilution: CAP_YT_DILUTION_SCENARIO_DEFAULT,
+      targetYtTotal: null,
       baseMultiple: CAP_YT_PUMP_MULTIPLE_DEFAULT,
       anchor: 'relative',
       anchorPriceUsd: null,
       marginBudgetUsd: null,
     },
   });
-  assert.deepEqual(parseHedgePlanDrafts({ ...D, mode: 'pump', gamma: 0.5, multiple: ' 8 ', budget: ' 50000 ' }), {
+  assert.deepEqual(parseHedgePlanDrafts({ ...D, mode: 'pump', gamma: 0.5, dilution: '50m', multiple: ' 8 ', budget: ' 50000 ' }), {
     ok: true,
-    params: { mode: 'pump', gamma: 0.5, baseMultiple: 8, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: 50_000 },
+    params: {
+      mode: 'pump',
+      gamma: 0.5,
+      dilution: '50m',
+      targetYtTotal: 50_000_000,
+      baseMultiple: 8,
+      anchor: 'relative',
+      anchorPriceUsd: null,
+      marginBudgetUsd: 50_000,
+    },
   });
-  assert.equal(parseHedgePlanDrafts({ ...D, mode: 'bogus', gamma: 2 }).params.mode, 'expiry');
-  assert.equal(parseHedgePlanDrafts({ ...D, mode: 'bogus', gamma: 2 }).params.gamma, 1);
+  assert.equal(parseHedgePlanDrafts({ ...D, mode: 'bogus', gamma: 2, dilution: 'bogus' }).params.mode, 'expiry');
+  assert.equal(parseHedgePlanDrafts({ ...D, mode: 'bogus', gamma: 2, dilution: 'bogus' }).params.gamma, 1);
+  assert.equal(parseHedgePlanDrafts({ ...D, mode: 'bogus', gamma: 2, dilution: 'bogus' }).params.dilution, 'current');
+  assert.equal(parseHedgePlanDrafts({ ...D, mode: 'bogus', gamma: 2, dilution: 'bogus' }).params.targetYtTotal, null);
   assert.equal(parseHedgePlanDrafts({ ...D, gamma: 0 }).params.gamma, 0);
   assert.equal(parseHedgePlanDrafts({ ...D, multiple: '1' }).ok, false);
   assert.equal(parseHedgePlanDrafts({ ...D, multiple: 'abc' }).ok, false);
@@ -166,6 +187,8 @@ test('parseHedgePlanDrafts 校验倍数、预算、锚定价与模式/曲线档�
   assert.deepEqual(parseHedgePlanDrafts({ ...D, anchor: 'absolute', anchorPrice: ' 0.127 ' }).params, {
     mode: 'expiry',
     gamma: 1,
+    dilution: 'current',
+    targetYtTotal: null,
     baseMultiple: 10,
     anchor: 'absolute',
     anchorPriceUsd: 0.127,
@@ -175,6 +198,18 @@ test('parseHedgePlanDrafts 校验倍数、预算、锚定价与模式/曲线档�
   assert.equal(parseHedgePlanDrafts({ ...D, anchor: 'absolute', anchorPrice: '0' }).ok, false);
   assert.equal(parseHedgePlanDrafts({ ...D, anchor: 'absolute', anchorPrice: 'x' }).ok, false);
   assert.equal(parseHedgePlanDrafts({ ...D, anchor: 'bogus' }).params.anchor, 'relative');
+
+  // 稀释情景预设与自定义百万 YT 校验：非自定义档忽略残留非法 customYtM
+  assert.equal(parseHedgePlanDrafts({ ...D, dilution: 'current', customYtM: 'junk' }).ok, true);
+  assert.equal(parseHedgePlanDrafts({ ...D, dilution: '65m_25m', customYtM: '0' }).params.targetYtTotal, 65_000_000);
+  assert.equal(parseHedgePlanDrafts({ ...D, dilution: 'custom', customYtM: ' 40 ' }).params.targetYtTotal, 40_000_000);
+  assert.equal(parseHedgePlanDrafts({ ...D, dilution: 'custom', customYtM: String(CAP_YT_CUSTOM_YT_M_MIN) }).params.targetYtTotal, 10_000);
+  assert.equal(parseHedgePlanDrafts({ ...D, dilution: 'custom', customYtM: String(CAP_YT_CUSTOM_YT_M_MAX) }).params.targetYtTotal, 1_000_000_000);
+  for (const bad of ['', '   ', '0', '-5', '0.005', '1001', '50000000', 'abc', 'Infinity']) {
+    const res = parseHedgePlanDrafts({ ...D, dilution: 'custom', customYtM: bad });
+    assert.equal(res.ok, false, `非法自定义目标应拒绝: ${bad}`);
+    assert.match(res.error, /百万 YT/);
+  }
 });
 
 test('时间维度：容错倍数按剩余天数开方收缩，90 天等于所填倍数，不低于下限', () => {
@@ -620,6 +655,8 @@ test('decodeHedgePlanDrafts 与 summarizeCapYtHedgeAction 处理草稿兜底与�
   assert.deepEqual(decodeHedgePlanDrafts(JSON.stringify({
     mode: 'pump',
     gamma: 0.5,
+    dilution: '50m',
+    customYtM: '42.5',
     multiple: '8',
     budget: '20000',
     anchor: 'absolute',
@@ -627,13 +664,28 @@ test('decodeHedgePlanDrafts 与 summarizeCapYtHedgeAction 处理草稿兜底与�
   })), {
     mode: 'pump',
     gamma: 0.5,
+    dilution: '50m',
+    customYtM: '42.5',
     multiple: '8',
     budget: '20000',
     anchor: 'absolute',
     anchorPrice: '0.12',
   });
-  // 超长字符串与未知字段回退默认
-  assert.equal(decodeHedgePlanDrafts(JSON.stringify({ mode: 'other', gamma: 2, multiple: '9'.repeat(20) })).multiple, DEFAULT_HEDGE_PLAN_DRAFTS.multiple);
+  // 旧草稿缺少 dilution / customYtM 平滑回退到当前规模；超长字符串与未知字段回退默认
+  assert.deepEqual(decodeHedgePlanDrafts(JSON.stringify({
+    mode: 'expiry',
+    gamma: 1,
+    multiple: '10',
+    budget: '',
+    anchor: 'relative',
+    anchorPrice: '',
+  })), DEFAULT_HEDGE_PLAN_DRAFTS);
+  assert.equal(decodeHedgePlanDrafts(JSON.stringify({ mode: 'other', gamma: 2, dilution: '999m', customYtM: '1'.repeat(20), multiple: '9'.repeat(20) })).multiple, DEFAULT_HEDGE_PLAN_DRAFTS.multiple);
+  assert.equal(decodeHedgePlanDrafts(JSON.stringify({ dilution: '999m', customYtM: '1'.repeat(20) })).dilution, 'current');
+  assert.equal(decodeHedgePlanDrafts(JSON.stringify({ dilution: '999m', customYtM: '1'.repeat(20) })).customYtM, '');
+  assert.equal(normalizeDilutionScenario('custom'), 'custom');
+  assert.equal(normalizeDilutionScenario('65m_25m'), '65m_25m');
+  assert.equal(normalizeDilutionScenario(null), 'current');
 
   assert.equal(summarizeCapYtHedgeAction(null), null);
   assert.equal(summarizeCapYtHedgeAction({ adjustCap: Number.NaN }), null);
@@ -641,4 +693,105 @@ test('decodeHedgePlanDrafts 与 summarizeCapYtHedgeAction 处理草稿兜底与�
   assert.deepEqual(summarizeCapYtHedgeAction({ adjustCap: -0.9 }), { kind: 'balanced', qty: 0, tone: 'ok' });
   assert.deepEqual(summarizeCapYtHedgeAction({ adjustCap: 12_500 }), { kind: 'add', qty: 12_500, tone: 'warn' });
   assert.deepEqual(summarizeCapYtHedgeAction({ adjustCap: -8_300 }), { kind: 'reduce', qty: 8_300, tone: 'info' });
+});
+
+test('固定目标全网 YT 稀释情景：与情景矩阵同口径联动 expiry/pump/节奏表，严格拦截非法与过时边界', async t => {
+  // 1) 与快照情景矩阵 5 档预设 + 自定义档口径完全一致
+  const fx = planFixture(t);
+  const snap = await fx.poll();
+  const input = capYtHedgePlanInputFromSnapshot(snap);
+  for (const preset of CAP_YT_DILUTION_SCENARIOS) {
+    const scenarioRow = snap.scenarios.find(s => s.id === preset.id);
+    assert.ok(scenarioRow && scenarioRow.expectedTotalCap !== null, `快照应含情景 ${preset.id}`);
+    const plan = buildCapYtHedgePlan(input, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: preset.yt });
+    assert.ok(plan, `情景 ${preset.id} 应生成方案`);
+    assert.equal(plan.isDilutedBaseline, true);
+    assert.equal(plan.effectiveYtTotal, preset.yt);
+    assert.equal(plan.effectivePoolCap, preset.pool);
+    near(plan.futureCapNow, scenarioRow.expectedRemainingCap, 0.02, `${preset.id} 未来奖励与情景矩阵一致`);
+    near(plan.totalExpectedCap, scenarioRow.expectedTotalCap, 0.02, `${preset.id} 预期总奖励与情景矩阵一致`);
+  }
+
+  // 2) expiry 模式：50M 重度稀释抬升进度 s 与今日建议空单，且日期节奏表首行/到期行完全对齐
+  const currentPlan = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1 });
+  const diluted50m = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 50_000_000 });
+  assert.ok(currentPlan && diluted50m);
+  assert.equal(currentPlan.isDilutedBaseline, false);
+  assert.equal(diluted50m.isDilutedBaseline, true);
+  assert.equal(diluted50m.currentYtTotal, BASE.ytTotal);
+  assert.equal(diluted50m.effectiveYtTotal, 50_000_000);
+  assert.equal(diluted50m.effectivePoolCap, 15_000_000);
+  const expected50mFuture = (15_000_000 - BASE.cumulativeCapAllocated) * BASE.myYt / 50_000_000;
+  near(diluted50m.futureCapNow, expected50mFuture, 1e-6, '50M 稀释未来奖励');
+  near(diluted50m.totalExpectedCap, BASE.accruedCap + expected50mFuture, 1e-6, '50M 稀释预期总奖励');
+  assert.ok(diluted50m.totalExpectedCap < currentPlan.totalExpectedCap, '稀释后预期总奖励下降');
+  assert.ok(diluted50m.accrualProgress > currentPlan.accrualProgress, '稀释后进度 s 抬升');
+  assert.ok(diluted50m.targetHedgeCap > currentPlan.targetHedgeCap, '稀释后今日建议空单增加');
+  near(diluted50m.worstPumpNetUsd, 0, 1e-9, '临到期渐进模式下稀释基准仍零稀释反亏');
+
+  const sched50m = buildCapYtExpirySchedule(
+    { accruedCap: diluted50m.accruedCap, futureCapNow: diluted50m.futureCapNow, daysLeft: BASE.daysLeft, maturityAt: CAP_YT_CAMPAIGN.maturityMs, capPriceUsd: BASE.capPriceUsd },
+    { baseMultiple: 10, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: null, gamma: 1 },
+  );
+  assert.ok(sched50m);
+  near(sched50m.totalExpectedCap, diluted50m.totalExpectedCap, 1e-6, '日期节奏表预期总奖励对齐稀释值');
+  near(sched50m.rows[0].progress, diluted50m.accrualProgress, 1e-12, '首行进度 s 对齐');
+  near(sched50m.rows[0].targetHedgeCap, diluted50m.targetHedgeCap, 1e-6, '首行目标空单对齐');
+  near(sched50m.rows[sched50m.rows.length - 1].accruedCap, diluted50m.totalExpectedCap, 1e-6, '到期行收敛至稀释后总奖');
+
+  // 3) 65M 扩容档与自定义 80M 扩容档：激活 25M 扩容池；pump 模式下 50M 扩容临界点为 65/50=1.3×，65M 全程 expanded
+  const expanded65m = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'pump', targetYtTotal: 65_000_000 });
+  const custom80m = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 80_000_000 });
+  const pump50m = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'pump', targetYtTotal: 50_000_000 });
+  assert.ok(expanded65m && custom80m && pump50m);
+  assert.equal(expanded65m.effectivePoolCap, 25_000_000);
+  near(expanded65m.futureCapNow, (25_000_000 - BASE.cumulativeCapAllocated) * BASE.myYt / 65_000_000, 1e-6, '65M 扩容池未来奖励');
+  near(expanded65m.pumpSafeFutureCap, 0, 1e-6, '65M 已扩容无容错未来层');
+  assert.ok(expanded65m.stress.every(r => r.expanded), '65M 扩容档压力表全程扩容池');
+  assert.equal(custom80m.effectivePoolCap, 25_000_000);
+  near(custom80m.futureCapNow, (25_000_000 - BASE.cumulativeCapAllocated) * BASE.myYt / 80_000_000, 1e-6, '自定义 80M 扩容未来奖励');
+  near(pump50m.worstPumpMultiple, 65_000_000 / 50_000_000, 1e-6, '50M 基准下扩容前临界点为 1.3×');
+  near(pump50m.stress.find(r => r.multiple === 10).recommendedNetUsd, 0, 1e-6, '50M 基准 10× 处不反亏');
+
+  // 4) 官方池已扩容至 25M 时选 50M 不缩池；流出情景（myYt <= target < current）合法且正常计算
+  const alreadyExpanded = buildCapYtHedgePlan(
+    { ...BASE, currentPoolCap: 25_000_000, ytTotal: 70_000_000 },
+    { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 50_000_000 },
+  );
+  assert.ok(alreadyExpanded);
+  assert.equal(alreadyExpanded.effectivePoolCap, 25_000_000, '已扩容官方池不得缩回 15M');
+  near(alreadyExpanded.futureCapNow, (25_000_000 - BASE.cumulativeCapAllocated) * BASE.myYt / 50_000_000, 1e-6, '已扩容 + 50M 流出按 25M 池');
+
+  const outflow = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 10_000_000 });
+  assert.ok(outflow && outflow.futureCapNow > currentPlan.futureCapNow, '低于当前规模的流出情景合法且未来奖励更高');
+
+  // 5) 显式目标小于本组持仓（禁止静默 clamp）与到期/零持仓/R3 时效边界
+  assert.equal(buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 500_000 }), null);
+  assert.equal(buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 0 }), null);
+  assert.equal(buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: Number.NaN }), null);
+  assert.match(validateCapYtDilutionTarget(500_000, 1_000_000), /小于当前本组持仓/);
+  assert.equal(validateCapYtDilutionTarget(1_000_000, 1_000_000), null);
+  assert.equal(validateCapYtDilutionTarget(null, 1_000_000), null);
+
+  const maturedDiluted = buildCapYtHedgePlan({ ...BASE, daysLeft: 0 }, { pumpMultiple: 1.5, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 50_000_000 });
+  assert.ok(maturedDiluted);
+  near(maturedDiluted.futureCapNow, 0, 0, '到期后稀释情景未来奖励同样归零');
+  near(maturedDiluted.targetHedgeCap, BASE.accruedCap, 1e-9, '到期满空已累计');
+
+  const zeroYtDiluted = buildCapYtHedgePlan({ ...BASE, myYt: 0 }, { pumpMultiple: 1.5, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 50_000_000 });
+  assert.ok(zeroYtDiluted);
+  near(zeroYtDiluted.futureCapNow, 0, 0, '零持仓未来奖励归零');
+  near(zeroYtDiluted.accrualProgress, 1, 1e-12, '零持仓进度 100%');
+
+  // R3 时效保护：即便选中固定 50M 档，缺少实时全网规模/价格/持仓仍必须返回 null
+  assert.equal(buildCapYtHedgePlan({ ...BASE, ytTotal: null }, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 50_000_000 }), null);
+  assert.equal(buildCapYtHedgePlan({ ...BASE, capPriceUsd: null }, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 50_000_000 }), null);
+  assert.equal(buildCapYtHedgePlan({ ...BASE, hedgedCap: null }, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 50_000_000 }), null);
+
+  // 6) 规模与标签格式化
+  assert.equal(formatCapYtScaleM(50_000_000), '50M');
+  assert.equal(formatCapYtScaleM(20_630_000), '20.63M');
+  assert.equal(formatCapYtScaleM(5_000), '0.005M');
+  assert.equal(formatCapYtDilutionTag(50_000_000, 65_000_000), '50M');
+  assert.equal(formatCapYtDilutionTag(65_000_000, 65_000_000), '65M 扩容');
 });

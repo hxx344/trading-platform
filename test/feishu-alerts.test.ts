@@ -127,6 +127,12 @@ test('原生跨所零成交的暂时性失败只算进度（P2），有成交、
     assert.equal(message.category, 'job-fault', `${code} ${filled} ${market}`);
     assert.equal(resolveAlertSeverity(message.text, message.category), 'P0', `${code} ${filled} ${market}`);
   }
+  for (const automatic of [true, false]) {
+    const message = describeEvent(row, () => ({ ...native('lead_unfilled')(), nativeLead: { automatic } }))!;
+    assert.match(message.text, automatic ? /查看规则状态/ : /不会自动重试/);
+    assert.equal(resolveAlertSeverity(message.text, message.category), 'P2');
+  }
+  assert.doesNotMatch(describeEvent(row, native('lead_unfilled'))!.text, /再次触发|自动重试/);
   const emptyLegs = describeEvent(row, () => ({ id: 'job-1', preset: 'cross-exchange', action: 'close', status: 'failed', reason: null, market: 'native', endCode: 'price_moved', legs: [] }))!;
   assert.equal(emptyLegs.category, 'job-fault', '缺少两腿明细不得降级为 P2');
   assert.equal(resolveAlertSeverity(emptyLegs.text, emptyLegs.category), 'P0');

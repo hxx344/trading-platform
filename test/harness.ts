@@ -36,6 +36,9 @@ export function createHarness({ nativeSpread = false, nativeDepth, budgets = {},
   const clock = { now: START };
   const now = () => clock.now;
   const { binance, bybit } = createSimulatedVenues(now);
+  // Legacy rollback fixtures share this feed with archival strict parsers.
+  // Advertise FOK only when the harness requests the native trading fixture.
+  if (nativeSpread) for (const venue of [binance, bybit]) venue.instruments.get('BTCUSDT')!.supportsFok = true;
   const stores: Store[] = [];
   const make = (extra: Partial<Budgets> = {}) => {
     const store = openStore(file);

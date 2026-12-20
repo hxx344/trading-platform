@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createNativeDepth, depthFrame, consumeLevels } from '../src/native-spread/execution-depth.ts';
 import { bindAccounts, createHarness, SESSION, settle, START } from './harness.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
+import { ContractError } from '../src/contracts.ts';
 import { SIM_ACCOUNTS } from '../src/simulation.ts';
 import { mailbox } from '../src/native-spread/wakeup.ts';
 
@@ -24,15 +26,15 @@ class Socket extends EventTarget {
 
 function feed() {
   const sockets: Socket[] = [];
-  const counts = { reads: 0, now: START };
+  const counts = { reads: 0, now: START, bn: 10, by: 20 };
   const depth = createNativeDepth({
     now: () => counts.now,
     socket: () => { const ws = new Socket(); sockets.push(ws); return ws as unknown as WebSocket; },
     fetchImpl: async url => {
       counts.reads++;
-      const b = bn();
+      const b = bn(counts.bn);
       return Response.json(url.includes('binance.com') ? { bids: b.b, asks: b.a, lastUpdateId: b.u, E: counts.now }
-        : { retCode: 0, result: { ...by().data, ts: counts.now } });
+        : { retCode: 0, result: { ...by(counts.by).data, ts: counts.now } });
     },
   });
   return { sockets, counts, depth, warm() { sockets[0]!.push(bn()); sockets[1]!.push(by()); } };
@@ -65,10 +67,12 @@ test('执行深度冷热切换、断线撤盘、旧连接迟到和 REST 快照�
     assert.throws(() => depth.verify(hot[1]!));
     sockets[1]!.push(by(24));
     assert.equal(depth.hot(symbol), false);
-    await pair(); assert.equal(counts.reads, 3);
+    await assert.rejects(pair(), { code: 'quote_incomplete' });
+    counts.by = 24;
+    await pair(); assert.equal(counts.reads, 4);
     counts.now += 1001;
     assert.throws(() => depth.verify(cold[0]!), { code: 'quote_stale' });
-    await pair(); assert.equal(counts.reads, 5);
+    await pair(); assert.equal(counts.reads, 6);
   } finally { depth.close(); }
 });
 
@@ -122,6 +126,11 @@ for (const issue of ['thin', 'lost', 'moved', 'account', 'tick'] as const) {
       const state = h.ex.nativeState();
       assert.equal(state.rules[0]!.held, '0');
       assert.equal(state.rules[0]!.phase, issue === 'tick' ? 'review' : 'waiting');
+      if (issue === 'thin') {
+        assert.ok('ruleWaiting' in state.jobs[0]!);
+        h.ex.stopNative(state.rules[0]!.id);
+        assert.equal('ruleWaiting' in h.ex.nativeState().jobs[0]!, false);
+      }
     } finally { h.ex.close(); h.dispose(); }
   });
 }
@@ -264,4 +273,145 @@ test('只有订阅推送唤醒时也能从价差不足推进到成交，重复�
     assert.equal(h.ex.nativeState().rules[0]!.phase, 'ended');
     assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1,1]);
   } finally { stop.abort(); await loop; h.ex.close(); h.dispose(); }
+});
+
+for (const venue of ['binance', 'bybit'] as const) {
+  test(venue + ' 空侧撤盘后旧 REST、同序快照不得复活委托，更新完整快照可恢复', async () => {
+    const { depth, sockets, counts, warm } = feed();
+    const h = createHarness({ nativeSpread: true, nativeDepth: depth });
+    try {
+      bindAccounts(h.ex);
+      const plan = await h.ex.nativePreview(ticket, SESSION);
+      warm();
+      const id = h.ex.confirm(command(plan.id), SESSION).job.id;
+      const read = () => depth.read(venue, symbol, new AbortController().signal);
+      if (venue === 'binance') sockets[0]!.push({ ...bn(11), a: [] });
+      else sockets[1]!.push({ ...by(21), data: { ...by(21).data, b: [] } });
+      await assert.rejects(read(), { code: 'quote_incomplete' });
+      counts.bn++; counts.by++;
+      await assert.rejects(read(), { code: 'quote_incomplete' });
+      await h.ex.tickJobs();
+      assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [0,0]);
+      assert.notEqual(h.ex.jobView(id).status, 'completed');
+      counts.bn++; counts.by++;
+      assert.ok(depth.sweep(await read(), 'buy', '0.01'));
+    } finally { h.ex.close(); h.dispose(); }
+  });
+}
+
+test('同序号冲突、本地连接数达到上限后的 REST 快照倒退都不能覆盖有效盘口', async () => {
+  const { depth, sockets, counts } = feed();
+  try {
+    const read = (s: string) => depth.read('binance', s, new AbortController().signal);
+    const request = read(symbol);
+    sockets[0]!.push({ ...bn(), a: [['99200', '1']] });
+    await assert.rejects(request, { code: 'quote_incomplete' });
+    for (let i=0; i<32; i++) await read('COIN' + i + 'USDT');
+    const full = await read('OVERUSDT');
+    assert.equal(sockets.length, 33);
+    counts.bn--;
+    assert.equal(await read('OVERUSDT'), full);
+  } finally { depth.close(); }
+});
+
+test('单边增量不刷新另一侧，账户返回后先取仍有效连接上的最新双边盘口', async () => {
+  const { depth, sockets, counts } = feed();
+  const h = createHarness({ nativeSpread: true, nativeDepth: depth });
+  try {
+    bindAccounts(h.ex);
+    const delta = by(21, START + 800); delta.type = 'delta'; delta.data.a = [];
+    assert.equal(depthFrame('bybit', symbol, delta, true, depthFrame('bybit', symbol, by(), true)!)!.askAt, START);
+    const account = h.bybit.account.bind(h.bybit);
+    let i = 0;
+    h.bybit.account = async (...args) => {
+      const value = await account(...args);
+      counts.now += 1100;
+      h.advance(1100);
+      i++;
+      sockets[0]!.push(bn(10+i, counts.now)); sockets[1]!.push(by(20+i, counts.now));
+      return value;
+    };
+    const plan = await h.ex.nativePreview(ticket, SESSION);
+    assert.equal(plan.legs[0]!.quote.receivedAt, counts.now);
+    const result = await settle(h, h.ex.confirm(command(plan.id), SESSION).job.id);
+    assert.equal(result.status, 'completed', result.reason ?? '');
+    assert.equal(result.events.find(e => e.type === 'operation-prepared').executionPrices[0].sweep.source, 'ws');
+  } finally { h.ex.close(); h.dispose(); }
+});
+
+const fixed = { ...ticket, automation: { openPercent: '0.5', closePercent: '0.2', rounds: 1, maxLegUsdt: '2500' } };
+for (const field of ['minQuantity','minNotional'] as const) {
+  test('步长整除仍须覆盖 ' + field + '，门槛在预览后上调也不能留下零头', async () => {
+    const h = createHarness({ nativeSpread: true });
+    try {
+      bindAccounts(h.ex);
+      const id = h.ex.confirm(command((await h.ex.nativePreview(ticket, SESSION)).id), SESSION).job.id;
+      h.bybit.instruments.get(symbol)![field] = field === 'minQuantity' ? '0.002' : '100';
+      assert.equal((await settle(h, id)).status, 'failed');
+      assert.equal(h.binance.arrived.place, 0);
+      const plan = await h.ex.nativePreview(ticket, SESSION);
+      assert.equal(plan.legs[0]!.nativeLead?.tif, 'fok');
+      h.binance.inject({ operation: 'place', mode: 'partial', filled: '0.001' });
+      const result = await settle(h, h.ex.confirm(command(plan.id), SESSION).job.id);
+      assert.equal(result.endCode, 'lead_unfilled');
+      assert.equal(h.bybit.arrived.place, 0);
+    } finally { h.ex.close(); h.dispose(); }
+  });
+}
+
+test('普通规则确认后不放宽 FOK，数量步长变化停在复核，不生成任务', async () => {
+  const h = createHarness({ nativeSpread: true });
+  try {
+    bindAccounts(h.ex);
+    const hedge = h.bybit.instruments.get(symbol)!;
+    hedge.quantityStep = '0.01';
+    const plan = await h.ex.nativePreview(fixed, SESSION);
+    assert.equal(plan.legs[0]!.nativeLead?.tif, 'fok');
+    h.ex.startNative(command(plan.id), SESSION);
+    hedge.quantityStep = '0.001';
+    await h.ex.tickNative();
+    assert.equal(h.ex.nativeState().rules[0]!.phase, 'review');
+    assert.equal(h.ex.nativeState().jobs.length, 0);
+  } finally { h.ex.close(); h.dispose(); }
+});
+
+test('异常 FOK 只成交一半，即使净敞口为零也保留锁并转人工，不再推进规则', async () => {
+  const h = createHarness({ nativeSpread: true });
+  try {
+    bindAccounts(h.ex);
+    h.bybit.instruments.get(symbol)!.minQuantity = '0.01';
+    const plan = await h.ex.nativePreview({ ...fixed, quantity: '0.02' }, SESSION);
+    h.ex.startNative(command(plan.id), SESSION);
+    h.bybit.instruments.get(symbol)!.minQuantity = '0.001';
+    await h.ex.tickNative();
+    const place = h.binance.place.bind(h.binance);
+    h.binance.place = (binding, order, opts) => {
+      assert.equal(order.timeInForce, 'fok');
+      return place(binding, { ...order, timeInForce: 'ioc' }, opts);
+    };
+    h.binance.inject({ operation: 'place', mode: 'partial', filled: '0.01' });
+    const result = await settle(h, h.ex.nativeState().jobs[0]!.id);
+    assert.deepEqual(result.legs.map(leg => leg.filledQuantity), ['0.01','0.01']);
+    assert.equal(result.status, 'attention'); assert.ok(result.locked);
+    await h.ex.tickNative(); await h.ex.tickNative();
+    assert.equal(h.ex.nativeState().rules[0]!.phase, 'review');
+    assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1,1]);
+  } finally { h.ex.close(); h.dispose(); }
+});
+
+test('推送与常规轮询共用节流时间，失败后不紧接着重复拉取账户', async () => {
+  let rules!: ReturnType<typeof createNativeRules>, ms = 4990;
+  const previews: number[] = [];
+  const h = createHarness({ nativeSpread: (db, hooks) => rules = createNativeRules(db, {
+    ...hooks, monotonicNow: () => ms, async preview() { previews.push(ms); throw new ContractError(409,'price_moved','changed'); },
+  }) });
+  try {
+    bindAccounts(h.ex);
+    const id = h.ex.startNative(command((await h.ex.nativePreview(fixed, SESSION)).id), SESSION).rule.id;
+    await rules.tick(new Set([id]));
+    ms = 4995; await rules.tick(new Set([id]));
+    ms = 5000; await rules.tick();
+    ms = 5990; await rules.tick();
+    assert.deepEqual(previews, [4990,5990]);
+  } finally { h.ex.close(); h.dispose(); }
 });

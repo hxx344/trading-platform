@@ -67,7 +67,7 @@ export class SimulatedVenue implements VenueConnector {
   }
 
   listInstrument(instrument: Omit<Instrument, 'venue'>, book: { bid: string; ask: string }): void {
-    this.instruments.set(instrument.symbol, { ...(this.venue === 'binance' || this.venue === 'bybit' ? { supportsFok: true as const } : {}), ...instrument, venue: this.venue });
+    this.instruments.set(instrument.symbol, { ...instrument, venue: this.venue });
     this.books.set(instrument.symbol, { ...book, ageMs: 0, complete: true, sequence: 1 });
   }
   setBook(symbol: string, change: Partial<Omit<Book, 'sequence'>>): void {

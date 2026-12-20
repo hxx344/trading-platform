@@ -6,9 +6,11 @@ import { list, millis, record } from '../live/values.ts';
 
 type Source = 'binance' | 'bybit';
 type Level = readonly [string, string];
-interface Frame { bids: Level[]; asks: Level[]; update: number; seq: number; at: number }
+interface Stamp { seq: number; at: number }
+interface Frame extends Stamp { bids: Level[]; asks: Level[]; update: number; bidAt: number; askAt: number }
 interface Stream {
   key: string; socket?: WebSocket; frame?: Frame; quote?: Quote; latest?: Quote; invalidations: number;
+  floor?: Stamp & { withdrawn: boolean };
   touched: number; opened: number; retryAt: number; generation: number; lastPing: number;
 }
 const MAX_AGE = 1_000;
@@ -35,7 +37,7 @@ function levels(raw: unknown, bids: boolean, previous?: Level[]): Level[] {
 }
 
 /** One connection owns each incremental book. REST never seeds or patches it. */
-export function depthFrame(venue: Source, symbol: string, raw: unknown, ws: boolean, previous?: Frame): Frame | null {
+export function depthFrame(venue: Source, symbol: string, raw: unknown, ws: boolean, previous?: Frame, identified?: (stamp: Stamp) => void): Frame | null {
   const msg = record(raw, '执行盘口');
   const bn = venue === 'binance';
   if (!bn && ws && !msg.topic && (msg.op === 'pong' || msg.op === 'ping' || msg.op === 'subscribe') && msg.success !== false) return null;
@@ -47,13 +49,16 @@ export function depthFrame(venue: Source, symbol: string, raw: unknown, ws: bool
   const at = millis(bn ? data.E ?? data.T : ws ? msg.ts : data.ts, '深度时间');
   const update = sequence(bn && !ws ? data.lastUpdateId : data.u);
   const seq = bn ? update : sequence(data.seq);
+  identified?.({ at, seq });
   if (previous && (at < previous.at || seq <= previous.seq || update <= previous.update)) invalid();
   if (delta && (!previous || update !== previous.update + 1 || update === 1)) invalid();
   const bids = levels(bn && !ws ? data.bids : data.b, true, delta ? previous?.bids : undefined);
   const asks = levels(bn && !ws ? data.asks : data.a, false, delta ? previous?.asks : undefined);
   if (delta && !(data.b as unknown[]).length && !(data.a as unknown[]).length) invalid();
   if (cmp(bids[0]![0], asks[0]![0]) >= 0) invalid();
-  return { bids, asks, at, update, seq };
+  return { bids, asks, at, update, seq,
+    bidAt: delta && !(data.b as unknown[]).length ? previous!.bidAt : at,
+    askAt: delta && !(data.a as unknown[]).length ? previous!.askAt : at };
 }
 
 export function consumeLevels(side: readonly Level[], quantity: string) {
@@ -78,6 +83,7 @@ export function createNativeDepth({ now = Date.now, fetchImpl = fetch, socket = 
   const evidence = new WeakMap<Quote, { frame: Frame; current(): boolean }>();
   function drop(s: Stream) {
     const old = s.socket;
+    if (s.floor) s.floor.withdrawn = true;
     s.frame = s.quote = s.socket = s.latest = undefined;
     s.invalidations++;
     s.retryAt = now() + 3_000;
@@ -97,18 +103,40 @@ export function createNativeDepth({ now = Date.now, fetchImpl = fetch, socket = 
   }
   function publish(venue: Source, symbol: string, frame: Frame, epoch: number, current: () => boolean) {
     const receivedAt = now();
-    const quote = parseQuote({ venue, symbol, bid: frame.bids[0]![0], ask: frame.asks[0]![0], sourceTime: frame.at,
+    const quote = parseQuote({ venue, symbol, bid: frame.bids[0]![0], ask: frame.asks[0]![0], sourceTime: Math.min(frame.bidAt, frame.askAt),
       receivedAt, sequence: frame.seq, connectionGeneration: epoch, complete: true }, venue, symbol);
     checkQuoteFresh(quote, receivedAt, MAX_AGE, 500);
     evidence.set(quote, { frame, current });
     return quote;
   }
-  // WS and REST snapshots never patch one another. Neither source may move
-  // execution back behind a newer validated observation.
-  function compare(frame: Frame, current: Quote) {
-    const newer = frame.seq >= current.sequence! && frame.at >= current.sourceTime!;
-    if (!newer && (frame.seq > current.sequence! || frame.at > current.sourceTime!)) invalid();
-    return newer;
+  // Keep the last exchange clock across disconnects. A known empty or
+  // incomplete update revokes outstanding reads, including the REST-only path.
+  function observe(s: Stream, venue: Source, symbol: string, raw: unknown, ws: boolean) {
+    let stamp: Stamp | undefined;
+    const floor = s.floor;
+    try {
+      const frame = depthFrame(venue, symbol, raw, ws, ws ? s.frame : undefined, value => { stamp = value; });
+      if (!frame) return null;
+      if (frame.at > now() + 500) invalid();
+      if (floor && (frame.at < floor.at || frame.seq < floor.seq || (floor.withdrawn && frame.seq === floor.seq))) {
+        if (!ws && s.latest && frame.at <= floor.at && frame.seq <= floor.seq) return null;
+        stamp = undefined;
+        invalid();
+      }
+      if (floor && frame.seq === floor.seq && s.latest) {
+        const other = evidence.get(s.latest)!.frame;
+        const same = (a: Level[], b: Level[]) => a.length === b.length && a.every(([p,q], i) => p === b[i]![0] && q === b[i]![1]);
+        if (!same(frame.bids, other.bids) || !same(frame.asks, other.asks)) invalid();
+      }
+      s.floor = { at: frame.at, seq: frame.seq, withdrawn: false };
+      return frame;
+    } catch (error) {
+      if (stamp && stamp.at <= now() + 500 && (!floor || (stamp.at >= floor.at && stamp.seq >= floor.seq))) {
+        s.floor = { ...stamp, withdrawn: true };
+        drop(s);
+      }
+      throw error;
+    }
   }
   function connect(s: Stream, venue: Source, symbol: string) {
     const binance = venue === 'binance';
@@ -128,11 +156,10 @@ export function createNativeDepth({ now = Date.now, fetchImpl = fetch, socket = 
         if (!active()) return;
         try {
           if (typeof event.data !== 'string' || event.data.length > 65536) invalid();
-          const frame = depthFrame(venue, symbol, JSON.parse(event.data), true, s.frame);
+          const frame = observe(s, venue, symbol, JSON.parse(event.data), true);
           if (!frame) return;
           const next = publish(venue, symbol, frame, s.generation, active);
           s.frame = frame;
-          if (s.latest && !compare(frame, s.latest)) return;
           s.latest = s.quote = next;
           onQuote?.(symbol);
         } catch { fail(); }
@@ -144,37 +171,39 @@ export function createNativeDepth({ now = Date.now, fetchImpl = fetch, socket = 
     if (closed || !isNativeSymbol(symbol) || (venue !== 'binance' && venue !== 'bybit')) return invalid();
     const key = venue + ':' + symbol, at = now();
     let s = streams.get(key);
-    if (!s && streams.size < 32) {
+    if (!s) {
+      if (streams.size >= 256) return invalid();
       s = { key, touched: at, retryAt: 0, generation: 0, opened: 0, lastPing: 0, invalidations: 0 };
       streams.set(key, s);
       sweepTimer ??= setInterval(sweepIdle, 5_000).unref();
     }
-    if (s) {
-      s.touched = at;
-      if (!s.socket && at >= s.retryAt) connect(s, venue, symbol);
-      if (s.quote && s.quote === s.latest && at >= s.quote.receivedAt && at - Math.min(s.quote.receivedAt, s.quote.sourceTime!) <= MAX_AGE) return s.quote;
-    }
+    s.touched = at;
+    if (!s.socket && at >= s.retryAt && [...streams.values()].filter(item => item.socket).length < 32) connect(s, venue, symbol);
+    if (s.quote && s.quote === s.latest && at >= s.quote.receivedAt && at - Math.min(s.quote.receivedAt, s.quote.sourceTime!) <= MAX_AGE) return s.quote;
     const url = venue === 'binance' ? 'https://fapi.binance.com/fapi/v1/depth?limit=20&symbol=' + symbol
       : 'https://api.bybit.com/v5/market/orderbook?category=linear&limit=50&symbol=' + symbol;
-    const invalidations = s?.invalidations;
+    const invalidations = s.invalidations;
     const reply = await exchange(fetchImpl, 2500, { method: 'GET', url, maxBytes: 65536 }, { signal });
     signal.throwIfAborted();
     if (closed || reply.status !== 200) return invalid();
-    const frame = depthFrame(venue, symbol, reply.data, false)!;
-    const current = () => !closed && s?.invalidations === invalidations;
+    const current = () => !closed && s.invalidations === invalidations;
     if (!current()) return invalid();
-    if (s?.latest && !compare(frame, s.latest)) {
+    const frame = observe(s, venue, symbol, reply.data, false);
+    if (!frame) {
+      if (!s.latest) return invalid();
       verify(s.latest);
       return s.latest;
     }
     const book = publish(venue, symbol, frame, 0, current);
-    if (s) s.latest = book;
+    s.latest = book;
     return book;
   }
   function latest(book: Quote): Quote {
-    if (!evidence.has(book)) return book;
+    const item = evidence.get(book);
+    if (!item) return book;
+    if (!item.current()) invalid();
     const q = streams.get(book.venue + ':' + book.symbol)?.latest;
-    if (!q || q === book || q.sourceTime! < book.sourceTime! || q.sequence! < book.sequence!) return book;
+    if (!q || q === book) return book;
     verify(q);
     return q;
   }
@@ -200,7 +229,7 @@ export function createNativeDepth({ now = Date.now, fetchImpl = fetch, socket = 
       if (!item) return;
       verify(book);
       return { ...consumeLevels(side === 'buy' ? item.frame.asks : item.frame.bids, quantity),
-        source: book.connectionGeneration ? 'ws' : 'rest', at: item.frame.at, receivedAt: book.receivedAt };
+        source: book.connectionGeneration ? 'ws' : 'rest', at: book.sourceTime!, receivedAt: book.receivedAt };
     },
     close() { closed = true; onQuote = undefined; clearInterval(sweepTimer); for (const s of streams.values()) drop(s); streams.clear(); },
   };

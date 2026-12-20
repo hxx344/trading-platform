@@ -265,7 +265,7 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
           : <span><strong>{leg.filledBarrels}</strong> / {leg.plannedBarrels} 桶<small>合约 {leg.filledQuantity} / {leg.plannedQuantity}{leg.attempts > 1 ? ` · ${leg.attempts} 笔` : ''}</small></span>}</td>
         <td data-label="成交均价">{leg.averagePrice ?? '—'}</td>
         <td data-label="当前委托 / 策略"><span className={leg.operation?.state === 'unknown' ? 'execution-warning' : undefined}>{operationStatus(leg.operation)}</span>
-          <small>{role(index)} · {index === 0 && job.nativeLead ? job.nativeLead.tif.toUpperCase() + ' 限价' : label(ORDER_TYPE, leg.orderType)}
+          <small>{role(index)} · {index === 0 && job.nativeLead ? job.nativeLead.tif.toUpperCase() + (leg.venue === 'lighter' || leg.venue === 'rh-lighter' ? ' 保护市价' : leg.venue === 'variational' ? ' 询价' : ' 限价') : label(ORDER_TYPE, leg.orderType)}
             {index === 0 && job.nativeLead && leg.operation?.limitPrice ? ' · 委托价 ' + leg.operation.limitPrice : ''}
             {leg.orderType === 'local-chase' && leg.operation?.limitPrice ? ` · 委托价 ${leg.operation.limitPrice}` : ''}
             {index === 1 && leg.orderType === 'local-chase' && leg.operation?.limitPrice === null ? ' · 剩余已转市价' : ''}

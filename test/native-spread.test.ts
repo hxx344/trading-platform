@@ -1606,7 +1606,7 @@ test('三所原生签名适配器核对 BTC 合约身份、OKX 面值和原生�
 
 test('动态支持任意共有 USDT 永续合约并拒绝专用保留合约及跨类型合约', () => fixture(async h => {
   const arbRules = { symbol: 'ARBUSDT', kind: 'linear-perpetual' as const, settleAsset: 'USDT' as const, contractSize: '1', tickSize: '0.0001', quantityStep: '1', minQuantity: '1', maxQuantity: '100000', maxMarketQuantity: '10000', minNotional: '5', catalogVersion: 'v1' };
-  h.binance.listInstrument(arbRules, { bid: '0.7080', ask: '0.7090' });
+  h.binance.listInstrument({ ...arbRules, supportsFok: true }, { bid: '0.7080', ask: '0.7090' });
   h.bybit.listInstrument(arbRules, { bid: '0.7170', ask: '0.7180' });
   h.binance.setPositionMode(SIM_ACCOUNTS.binance, 'ARBUSDT', 'one-way');
   h.bybit.setPositionMode(SIM_ACCOUNTS.bybit, 'ARBUSDT', 'one-way');
@@ -3700,7 +3700,8 @@ test('原生首腿与对冲腿无害目录刷新按实际数量放行，开仓�
     const inst = venue.instruments.get(manual.symbol)!;
     inst.catalogVersion = 'v-harmless-open';
     inst.maxQuantity = '50';
-    inst.minQuantity = '0.002';
+    // Raising the hedge minimum past one lead step now needs FOK, covered separately.
+    if (venue === h.binance) inst.minQuantity = '0.002';
   }
   const openJob = await settle(h, openConfirm.job.id);
   assert.equal(openJob.status, 'completed', JSON.stringify(openJob.reason));

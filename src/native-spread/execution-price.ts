@@ -18,11 +18,18 @@ export function triggerBands(ticket: NativeTicket, trigger: [string, string], ca
   return [cap ? min(limit, fromUnits(units(cap) * scale / units(ticket.quantity))) : limit, sell(trigger[1])];
 }
 
-export function protectNativePlan(plan: PairPreview, books: readonly [Quote, Quote], automatic: boolean, threshold?: string) {
+export function needsFullLead(lead: PlannedLeg, hedge: PlannedLeg, open: boolean) {
+  const unit = units(lead.instrument.quantityStep) * units(lead.instrument.contractSize);
+  const other = hedge.instrument;
+  return unit % (units(other.quantityStep) * units(other.contractSize)) !== 0n ||
+    unit < units(other.minQuantity) * units(other.contractSize) ||
+    (open && unit * units(hedge.priceBound ?? hedge.quote.bid) < units(other.minNotional) * scale ** 2n);
+}
+
+export function protectNativePlan(plan: PairPreview, books: readonly [Quote, Quote], automatic: boolean, threshold?: string, requireFok = false) {
   const [lead, hedge] = plan.legs;
-  const step = (leg: PlannedLeg) => units(leg.instrument.quantityStep) * units(leg.instrument.contractSize);
-  const mismatch = step(lead) % step(hedge) !== 0n;
-  const fok = mismatch && (lead.venue === 'binance' || lead.venue === 'bybit');
+  const mismatch = needsFullLead(lead, hedge, plan.intent.action === 'open');
+  const fok = (requireFok || mismatch) && (lead.venue === 'binance' || lead.venue === 'bybit');
   if (fok && !lead.instrument.supportsFok) reject('native_fok', '首腿单步无法在对冲所配平，当前合约未确认支持 FOK，未下单', 409);
   if (threshold !== undefined && !meetsThreshold(plan.intent.action, books, threshold)) {
     reject('price_moved', '重新预览时毛价差已越过阈值，等待新盘口', 409);
@@ -30,9 +37,9 @@ export function protectNativePlan(plan: PairPreview, books: readonly [Quote, Quo
   lead.nativeLead = { tif: fok ? 'fok' : 'ioc', automatic, ...(threshold !== undefined ? { threshold } : {}) };
   if (fok) {
     plan.notes = plan.notes.map(note => note.replace('以 IOC 限价', '以 FOK 限价').replace('未即时成交的部分由交易所撤销', '无法立即全部成交则整笔取消'));
-    plan.notes.push('两所数量步长不同，首腿采用 FOK 整笔成交或取消，确认成交后才对冲。');
+    plan.notes.push('为避免部分成交无法配平，首腿采用 FOK 整笔成交或取消，确认成交后才对冲。');
   } else if (mismatch) {
-    plan.notes.push('首腿部分成交时可能不足对冲步长，剩余敞口需要人工处理。');
+    plan.notes.push('首腿部分成交时可能不足对冲所下单门槛，剩余敞口需要人工处理。');
   }
 }
 
@@ -51,6 +58,9 @@ export function protectedExecution(job: Pick<PairJob, 'legs' | 'action'>, books:
     return { worst, sweep };
   };
   const a = quote(lead), b = quote(hedge);
+  if (open && units(hedge.quantity) * units(hedge.instrument.contractSize) * units(b.worst) < units(hedge.instrument.minNotional) * scale ** 2n) {
+    reject('min_notional', '整批对冲金额不足交易所下限，未发送', 409);
+  }
   let limit = lead.priceBound!;
   if (policy.threshold !== undefined) {
     const tick = units(lead.instrument.tickSize);

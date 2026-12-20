@@ -59,7 +59,8 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   const empty = {
     id: randomUUID(), market: 'native', preset: 'cross-exchange', action: 'open', status: 'failed', endCode: 'lead_unfilled',
     nativeLead: { tif: 'fok', automatic: true }, ruleWaiting: true, reason: '首腿未成交（canceled），未发送对冲腿',
-    createdAt: Date.now(), deadlineAt: Date.now() + 60_000, locked: false, events: [], stopRequested: false,
+    createdAt: Date.now(), deadlineAt: Date.now() + 60_000, locked: false, events: [{ type: 'operation-prepared', leg: 0, at: Date.now() + 10,
+      executionPrices: [{ worst: '60042', sweep: { vwap: '60041.5', source: 'ws' } }, { worst: '60100', sweep: { vwap: '60102', source: 'rest' } }] }], stopRequested: false,
     legs: venues.map((venue, i) => ({ venue, symbol, side: i ? 'short' : 'long', orderType: 'market',
       plannedQuantity: '0.03', filledQuantity: '0', plannedBarrels: '0.03', filledBarrels: '0', accountId: '***1234',
       priceBound: '60060', operation: i ? null : { kind: 'order', state: 'canceled', limitPrice: '60045', filledQuantity: '0' } })),
@@ -125,6 +126,8 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   await batch.getByText('等待下一次机会').waitFor();
   assert.match(await batch.innerText(), /FOK 限价.*60045/);
   assert.doesNotMatch(await batch.innerText(), /执行失败|canceled/);
+  assert.match(await batch.innerText(), /60041.5.*最差档 60042.*WS/);
+  assert.match(await batch.innerText(), /60102.*最差档 60100.*REST/);
   await layout(page, '1280-empty', batch);
   assert.equal(await single.getAttribute('aria-pressed'), 'true');
   await button('分时').click();

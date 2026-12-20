@@ -67,10 +67,15 @@ function defaultFormVenues(venues: Venue[]): { longVenue: Venue; shortVenue: Ven
 
 function protectionText(plan: NativePreview) {
   const fok = plan.legs[0].tif === 'fok';
-  const order = fok ? '首腿以 FOK 限价下单，不能立即全部成交就整笔取消。' : '首腿以 IOC 限价下单，未立即成交的余量取消。';
   const pair = plan.legs.map(leg => leg.venue);
+  const lighter = (venue: string) => venue === 'lighter' || venue === 'rh-lighter';
+  const order = fok ? '首腿以 FOK 限价下单，不能立即全部成交就整笔取消。'
+    : lighter(pair[0]!) ? '首腿使用带滑点保护的 IOC 市价单。'
+    : pair[0] === 'variational' ? '首腿使用带保护价的 IOC 询价。' : '首腿以 IOC 限价下单，未立即成交的余量取消。';
+  const risk = fok ? '' : '部分成交不足对冲所下单门槛时会保留敞口，需人工处理。';
+  const hedge = pair[1] === 'hyperliquid' || pair[1] === 'hl-xyz' ? 'IOC 限价' : lighter(pair[1]!) ? '带滑点保护的 IOC 市价' : '市价';
   const depth = plan.legs[0].tif && pair.includes('binance') && pair.includes('bybit') ? '发单前按整批数量核对两所深度。' : '';
-  return order + depth + '按实际成交量市价对冲，对冲成交价可能越过预览界限。';
+  return order + depth + '按实际成交量以' + hedge + '对冲，对冲成交价可能越过预览界限。' + risk;
 }
 
 function orderText(ticket: NativeTicket) {

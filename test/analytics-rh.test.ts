@@ -203,6 +203,39 @@ test('RH 缺历史、拒读、后页停滞、扩大窗口、归属错配与撤�
   } finally { db.close(); }
 });
 
+test('RH 44 页耗尽后从落盘分页令牌续读，再补同步期间的新成交，令牌不外显', async t => {
+  const pages: string[] = [];
+  const { coord, sync, dir, advance } = fixture(t, (path, q) => {
+    if (path === 'account') return { code: 200, total: 1, accounts: [account] };
+    if (path === 'positionFunding') return { code: 200, position_fundings: [] };
+    const cursor = q.get('cursor') ?? 'page0';
+    const index = Number(cursor.slice(4));
+    pages.push(cursor);
+    const row = { ...closed, trade_id_str: String(10000 + index), timestamp: NOW - DAY - index * 1000 };
+    if (index === 0 && pages.length > 1) return { code: 200, trades: [
+      { ...row, trade_id_str: '99999', timestamp: NOW + 10_000 }, row,
+    ], next_cursor: 'page1' };
+    return { code: 200, trades: [row], next_cursor: index < 45 ? 'page' + (index + 1) : null };
+  }, true);
+  await sync();
+  const first = (await coord.readReport('30d')).report;
+  assert.equal(pages.length, 44);
+  assert.equal(first.syncState.hasTruncatedStreams, true);
+  assert.ok(!JSON.stringify(first).includes('page44'));
+  const stream = first.syncState.streams.find(s => s.streamKey.includes(':trades:'))!;
+  const db = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  try {
+    assert.equal(db.historyResume(stream.streamKey)?.page, 'page44');
+    advance(600_000);
+    await sync();
+    assert.deepEqual(pages.slice(44), ['page44', 'page45', 'page0']);
+    assert.equal(db.historyResume(stream.streamKey), undefined);
+    const second = (await coord.readReport('30d')).report;
+    assert.equal(second.syncState.hasTruncatedStreams, false);
+    assert.equal(second.antArb.summary.tradeCount, 47);
+  } finally { db.close(); }
+});
+
 test('RH 减仓缺盈亏、未知手续费与未返回资金费不能按零计入净额', async t => {
   const { coord, sync } = fixture(t, path => {
     if (path === 'account') return { code: 200, total: 1, accounts: [account] };

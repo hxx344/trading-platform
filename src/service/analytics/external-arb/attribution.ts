@@ -1127,6 +1127,10 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   }
 
   const warnings: string[] = [];
+  const failedStreams = activeStreams.filter(s => s.status === 'error' || s.status === 'rate_limited');
+  if (failedStreams.some(s => s.status === 'error')) {
+    warnings.push('部分来源上次同步失败，汇总仅包含已读取的记录。可在「观察地址与同步」查看详情。');
+  }
   if (hasTruncatedStreams) {
     warnings.push('部分同步流达到分页或预算上限，窗口内历史可能截断（L093）');
   }
@@ -1194,7 +1198,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   }
   if (!antEnabled) {
     antNotes.push(hasAnyWatchOrDiscovered
-      ? '所选时段暂无 ANT 成交与资金费流水，请核对来源后点击「立即同步」'
+      ? '所选时段暂无 ANT 成交与资金费流水，可核对数据源和回看范围'
       : '未配置观察地址或交易所数据源，ANT 跨场所套利暂未启用');
   } else {
     const venues = [...new Set(antAgg.venues.filter(v => v.dataQuality !== 'unavailable').map(v => v.label))];
@@ -1206,7 +1210,8 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
 
   const antQuality: DataQualityLevel = !antEnabled
     ? 'unavailable'
-    : (noRhSource || rhAccountGap || antAgg.incomplete || antTruncated || antPermDenied || antAgg.netPnlUsd === null)
+    : (noRhSource || rhAccountGap || antAgg.incomplete || antTruncated || antPermDenied || antAgg.netPnlUsd === null
+      || failedStreams.some(s => s.strategy !== 'apyx-onchain-arb'))
       ? 'partial'
       : 'complete';
 
@@ -1303,6 +1308,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
 
   const apyxHasPartialFactor =
     strcAgg.incomplete
+    || failedStreams.some(s => s.strategy !== 'ant-arb')
     || apyxTruncated
     || apyxPermDenied
     || onchainAgg.ccipIsolation.txCount > 0
@@ -1316,7 +1322,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   const apyxNotes: string[] = [];
   if (!apyxEnabled) {
     apyxNotes.push(hasAnyWatchOrDiscovered
-      ? '尚未同步到窗口内链上 apxUSD/apyUSD/sUSDat 或 STRC 对冲记录，请点击「立即同步」'
+      ? '所选时段暂无链上 apxUSD/apyUSD/sUSDat 或 STRC 对冲记录，可核对数据源和回看范围'
       : '未配置观察地址或交易所数据源，Apyx 链上+STRC 对冲暂未启用');
   } else {
     apyxNotes.push('合并 Ethereum 链上已配对盈利（UniV4/V3 LP、Pendle、Curve、CoW、Merkl）、Morpho 结清利息、Gas（按同步时 ETH 价）与 STRC 对冲（HL 含 TWAP + Binance 已排重）');

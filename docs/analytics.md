@@ -1,5 +1,14 @@
 # 策略级归因分析、组合绩效与统一执行质量（`#/analytics`，R3，回滚版本 `v0.334.2`）
 
+## 外部套利后台同步（R2，回滚版本 `v0.337.0`）
+
+启用绩效归因后，服务启动即在后台同步 ANT 与 Apyx，此后每 10 分钟读取增量，无需打开网页。新来源首次回看 180 天。手动「立即同步」可选 30、90、180 或 365 天，选择较短时段不会删除已存流水或跳过中间的停机缺口。查询和导出仍只读本地。页面显示自动同步与重试状态。
+
+- `module-registry.ts`、`analytics/wiring.ts` 将同步接入模块运行和停止通知。`external-arb/sync.ts` 共用手动与自动任务的单飞锁、90 秒总预算和关闭信号。手动连续点击保留 15 秒冷却。每轮重新读取启用来源，沿用只读校验、凭据修订和自动化钱包排除规则。
+- 按数据源分别退避，出错后依次等待 1、2、4、8 分钟，最多 10 分钟，限流时遵守更长的冷却时间。权限拒绝仍由原校验处理。来源发现失败不当作解绑，未完成的读取保留缺口。停服取消等待和在途请求。
+- Hyperliquid 与 Binance 从上次进度重叠 10 分钟，扩窗另补早期缺口。Binance 按完成的 7 天分段续读。Hyperliquid TWAP 仅有切片列表，按时间筛选并按成交号去重。账户快照按接口读取最新值。以太坊首次用 [getblocknobytime](https://docs.etherscan.io/api-reference/endpoint/getblocknobytime) 定位起始区块，扩窗回补缺失前缀，增量重叠 20 块。无法定位起点时报告错误并重试。独立库附加 `history_resume`，按同步流保存分页进度，删除游标时级联清理，不向页面和导出暴露分页令牌。
+- 仅调整独立缓存的历史读取、续读记录与 `ExternalArbPanel.tsx` 提示。未改动交易、授权、配置或主库。回退至 `v0.337.0` 后恢复手动同步，旧版可忽略额外的续读表。
+
 ## 0. 外部与链上套利归因扩展（R3 前置设计声明）
 
 ### 0.1 用户可见行为
@@ -7,7 +16,7 @@
 - `#/analytics` 的「策略级 PnL 归因拆解」表格新增两条策略归因行，并与原有 14 个模块共享统一符号口径、合计规则与 CSV/JSON 导出：
   - **`ant-arb`（ANT 跨场所套利）**：聚合 Hyperliquid（`io:ANTH` / `xyz:ANT`，常规成交与 TWAP 切片去重）、Binance（`ANTUSDT` / `ANTHROPICUSDT`，复用资产模块只读连接）和 Lighter RH 的合约成交与资金费。RH 数据来源见下节。
   - **`apyx-onchain-arb`（Apyx 链上+STRC 对冲）**：聚合 Ethereum 主网 `apxUSD`/`apyUSD`/`sUSDat` 生态链上交易（Uniswap V4/V3 单边与区间 LP、Pancake V3 LP、Curve `apxUSDC-v2`、Pendle Router V4 PT/YT、Morpho Blue/Bundler 循环贷净利息、CoW/Kyber/1inch/LI.FI 聚合器、Vault Unlock Receipt 赎回、Merkl 奖励、ETH Gas 消耗，并将 **Chainlink CCIP / 跨链单边净流动**独立隔离展示）与 CEX/DEX `STRC` 对冲腿（Hyperliquid `xyz:STRC` 含 TWAP 切片、Binance `STRCUSDT` 自动剔除平台自动化执行器对冲单、Lighter 主网/RH `STRC` 公开只读快照）。
-- 归因表下方新增「外部与链上套利专项拆解」面板（3 个分段 Tab：`ANT 跨场所`、`Apyx 链上+对冲`、`观察地址与同步`），支持自动发现资产模块已有只读 EVM/Hyperliquid/Lighter/Binance 来源、通过 Step-Up 二次验证管理最多 20 个手动只读 `0x` 观察地址（绝不接触私钥）、手动触发后台单飞同步（含 `30/90/180/365` 天回看窗口）、集中展示截断/限流/权限拒绝/跨链未闭合/未配对库存/已剔除自动化单数等诚实告警，并支持 `kind=external-arb` CSV/JSON 专项导出。
+- 归因表下方新增「外部与链上套利专项拆解」面板（3 个分段 Tab：`ANT 跨场所`、`Apyx 链上+对冲`、`观察地址与同步`），支持自动发现资产模块已有只读 EVM/Hyperliquid/Lighter/Binance 来源、通过 Step-Up 二次验证管理最多 20 个手动只读 `0x` 观察地址（绝不接触私钥）、后台自动同步和手动回补（含 `30/90/180/365` 天回看窗口）、集中展示截断/限流/权限拒绝/跨链未闭合/未配对库存/已剔除自动化单数等诚实告警，并支持 `kind=external-arb` CSV/JSON 专项导出。
 - 原有 `GET /api/analytics/overview`、`/attribution`、`/execution`、`/export` 与新增 `GET /api/analytics/external-arb` **全部保持 100% 纯本地只读，零阻塞外网调用**。
 
 ### 0.2 影响面与待改文件
@@ -38,11 +47,11 @@
 
 ### 0.5 ANT 补齐 Lighter RH（R2，回滚版本 `v0.336.0`）
 
-资产页的 Lighter RH 连接和勾选 Lighter 的观察地址按 L1 地址去重。升级后在「绩效归因 → 观察地址与同步」选回看天数并点击「立即同步」。仅填普通 EVM 观察地址时须另选 Lighter 范围。无需添加令牌。查询页面和导出仍仅读取本地缓存。
+资产页的 Lighter RH 连接和勾选 Lighter 的观察地址按 L1 地址去重。升级后自动同步。如需立即回补，在「绩效归因 → 观察地址与同步」选回看天数并点击「立即同步」。仅填普通 EVM 观察地址时须另选 Lighter 范围。无需添加令牌。查询页面和导出仍仅读取本地缓存。
 
 - 后台从 `api.rh.lighter.xyz/api/v1/account` 按地址分页取全部子账户，保留零持仓合约。校验地址和编号后，对每个 `ANT`、`ANTHROPIC`、`ANTH` 市场单独读取 `trades` 和 `positionFunding`。不读现货 `ANT/USDG`，不套用 Lighter 主网编号。按原合约单位分行统计，USDG 按 1 美元折算。
 - 按钱包、子账户、合约与流水编号去重。按买卖方取 [Lighter 成交已实现盈亏](https://github.com/elliottech/lighter-python/blob/main/docs/Trade.md)，开仓缺 PnL 时须有本侧前仓证明。根据本人 maker/taker 身份用成交额乘以[费率 tick](https://nautilustrader.io/docs/latest/integrations/lighter/#account-tiers) 除以一百万，含同侧集成费。资金费按带符号的 `change` 记，秒时间戳换算到毫秒。快照不进区间合计。
-- 每轮 RH 历史共用 44 页预算，每页 100 条，沿 `next_cursor` 倒序读至窗口起点或末页。完整读取后再次同步重叠 10 分钟，扩大窗口时重读。限流、缺流、停页、预算耗尽及观察范围不足时提示缺口，仅显示已知贡献，缺失金额留空。高频账户可能无法一次覆盖长窗口，可缩短回看时间核对近期金额。页面只汇总已启用且仍匹配账户快照的记录。
+- 每轮 RH 历史共用 44 页预算，每页 100 条，沿 `next_cursor` 倒序读至窗口起点或末页。预算耗尽后从已落盘的下一页继续，读完后再从首页补齐期间新增的记录。正常增量重叠 10 分钟，扩大窗口时倒序查询到新的起点。限流、缺流、停页、预算耗尽及观察范围不足时提示缺口，仅显示已知贡献，缺失金额留空。高频账户可能无法一次覆盖长窗口，可缩短回看时间核对近期金额。页面只汇总已启用且仍匹配账户快照的记录。
 - 未修改凭据、交易逻辑或数据库结构。回滚按原流程切回 `v0.336.0`，旧版不会继续同步 RH 历史，隔离库中已有流水仍保留。
 
 ## 1. 范围与设计边界
@@ -97,7 +106,7 @@
 | `dex-live` | DEX IPC `GET live` (`noFetch: true`) | 按 `id` 合并去重 `trades` 与 `tradedMore: LivePosition[]` 并剔除零成交 `not_filled` 记录，输出 `netPnlUsd`, `feesUsd` (`a.feesUsd + b.feesUsd`), `grossPnlUsd`, `tradeCount`, `winRate` | `fundingUsd`、`slippageUsd` 为 `null`；当 `totals.trades` 大于视图保留数（最多 50 笔有成交）时标明截断 |
 | `dex-scalp` | DEX IPC `GET scalp/profit?hours=<h>&points=0` | `grossPnlUsd`, `feesUsd`（扣返佣净费）, `netPnlUsd`, `tradeCount`, `winRate` | `fundingUsd`、`slippageUsd` 为 `null`；`all` 传 `hours=0` 查全量保留窗口（最多 90 天）；`scalp/telemetry` 最多保留 14 天（336h） |
 | `dex-maker` | DEX IPC `GET maker` (`trades`) | 实盘 `grossPnlUsd`, `feesUsd`, `netPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`observe` vs `live`) | `fundingUsd`、`slippageUsd` 为 `null` |
-| `ant-arb` | 隔离库 `analytics-external-arb.sqlite`（Hyperliquid、Binance 与 Lighter RH 合约成交及资金费） | `grossPnlUsd`, `feesUsd`, `fundingUsd`, `netPnlUsd`, `tradeCount`（含 TWAP 切片） | 仅手动同步后更新，`slippageUsd`/`winRate` 为 `null`，RH 覆盖不足或分页截断时标明缺口 |
+| `ant-arb` | 隔离库 `analytics-external-arb.sqlite`（Hyperliquid、Binance 与 Lighter RH 合约成交及资金费） | `grossPnlUsd`, `feesUsd`, `fundingUsd`, `netPnlUsd`, `tradeCount`（含 TWAP 切片） | 后台自动同步或手动回补后更新，`slippageUsd`/`winRate` 为 `null`，RH 覆盖不足或分页截断时标明缺口 |
 | `apyx-onchain-arb` | 隔离库 `analytics-external-arb.sqlite`（以太坊主网 `apxUSD`/`apyUSD`/`sUSDat` LP/Pendle/Morpho/CoW/Merkl/Unlock + Hyperliquid `xyz:STRC` 常规+TWAP+资金费 + Binance 只读 `STRCUSDT` + Lighter 只读快照） | 链上加权平均成本法已配对盈亏、Merkl 激励、Morpho 已平清利息、ETH Gas（按同步时 ETH 参考价折算 USD）、对冲腿 `grossPnlUsd`/`feesUsd`/`fundingUsd`/`netPnlUsd` | 严格三层防重（隔离自动化钱包、`txHash` 去重、`orderId` 去重）；CCIP 跨链进出单独隔离不计利润；无买方成本基数的卖出或 LP 撤出标未配对不按 0 成本虚增利润；Morpho 存在在途借款或无历史借款基数流出时不把本金算作收益/利息；Lighter 主网/RH 快照仅只读对照不并入合计 |
 
 ### 3.2 组合绩效口径（`src/service/analytics/portfolio-metrics.ts`）
@@ -116,5 +125,5 @@
 
 - 路由：`#/analytics`，归属「总览与资产」工作区，名称「绩效归因」，总是显示。
 - 独立懒加载：`web/src/analytics/AnalyticsPage.tsx` + `web/src/analytics/ExternalArbPanel.tsx`（经 `memo` 隔离）+ `web/src/analytics/analytics-model.ts` + `web/src/analytics/external-arb-form.ts` + `web/src/analytics/analytics.css`，复用 `SvgPlot`（`tooltip={() => null}` + 联动读数条，保证 0 内联 `style=`、零新增 npm 依赖、`index.css` 0 增长与浏览器零直连外部接口）。
-- 「外部与链上套利深度拆解」面板提供三页签（`ANT 跨场所` / `Apyx 链上+STRC 对冲` / `观察地址与同步`），支持手动触发同步（自动轮询并在结束后联动刷新总览）、只读观察地址增删改与 `external-arb` CSV/JSON 导出；点击「策略级 PnL 归因拆解」中对应行可直达拆解页签。
+- 「外部与链上套利深度拆解」面板提供三页签（`ANT 跨场所` / `Apyx 链上+STRC 对冲` / `观察地址与同步`），显示下次自动同步时间及重试状态，支持手动触发同步（自动轮询并在结束后联动刷新总览）、只读观察地址增删改与 `external-arb` CSV/JSON 导出；点击「策略级 PnL 归因拆解」中对应行可直达拆解页签。
 - **回滚**：所有外部同步缓存与只读观察地址均存放在独立 `analytics-external-arb.sqlite`，不改动任何现有交易主库表结构、配置格式或 systemd 单元；直接按常规升级流程切回基线版本 `v0.334.2` 即可完整回滚。

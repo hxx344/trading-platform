@@ -4,6 +4,7 @@
 import { anySignal } from '../../../any-signal.mjs';
 import { readJsonResponse } from '../../../vendor/response.mjs';
 import { errorSummary, finiteNum, isObj, parseDecimalNum, strOrNull } from '../types.ts';
+import { savePrefix, timeWindows } from './time-windows.ts';
 import { addressHash, type ExternalArbStore } from './store.ts';
 import {
   maskEvmAddress,
@@ -60,30 +61,6 @@ async function withTimedSignal<T>(
   } finally {
     done.abort();
   }
-}
-
-function computeHlWindows(
-  prev: SyncCursorRecord | null,
-  lookbackStartMs: number,
-  endTimeMs: number,
-): Array<{ start: number; end: number; isBackfill: boolean }> {
-  if (!prev || prev.cursorMs <= 0) {
-    return [{ start: lookbackStartMs, end: endTimeMs, isBackfill: false }];
-  }
-  const windows: Array<{ start: number; end: number; isBackfill: boolean }> = [];
-  const prevCoveredFrom = prev.coveredFromMs && prev.coveredFromMs > 0 ? prev.coveredFromMs : prev.cursorMs;
-  if (lookbackStartMs < prevCoveredFrom) {
-    windows.push({
-      start: lookbackStartMs,
-      end: Math.min(endTimeMs, prevCoveredFrom + OVERLAP_MS),
-      isBackfill: true,
-    });
-  }
-  const incStart = Math.max(lookbackStartMs, Math.max(0, prev.cursorMs - OVERLAP_MS));
-  if (incStart < endTimeMs) {
-    windows.push({ start: incStart, end: endTimeMs, isBackfill: false });
-  }
-  return windows;
 }
 
 async function postHl(
@@ -302,7 +279,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
     await runStream(`hl:fills:${wHash}`, 'shared', async prev => {
       const runNow = now();
       const endTime = runNow + 60_000;
-      const windows = computeHlWindows(prev, lookbackStartMs, endTime);
+      const { from, windows } = timeWindows(store, prev, lookbackStartMs, endTime);
       let truncated = false;
       const seenKeys = new Set<string>();
       let maxSeenTs = prev?.cursorMs ?? 0;
@@ -336,7 +313,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
             }
           }
           if (parsed.length > 0) store.upsertVenueFills(parsed);
-          if (pageMaxTs > maxSeenTs) maxSeenTs = pageMaxTs;
+          if (!win.isBackfill && pageMaxTs > maxSeenTs) maxSeenTs = pageMaxTs;
           if (raw.length < FILLS_PAGE_CAP) {
             pagesUsed += 1;
             break;
@@ -344,19 +321,23 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
           if (pagesUsed === MAX_PAGES - 1 || pageMaxTs <= startTime) {
             truncated = true;
             winTruncated = true;
+            if (win.isBackfill && prev) savePrefix(store, prev, from, Math.max(startTime, pageMaxTs));
             pagesUsed += 1;
             break;
           }
           // 不加 +1，靠 fill_key 主键去重保留边界同毫秒其余成交；若整页停在同毫秒则下一轮 pageMaxTs <= startTime 触发 truncated
           startTime = pageMaxTs;
         }
-        if (win.isBackfill && !winTruncated) backfillDone = true;
+        if (win.isBackfill && !winTruncated && prev) {
+          savePrefix(store, prev, from, null);
+          backfillDone = true;
+        }
         if (truncated) break;
       }
 
       const prevCovered = prev?.coveredFromMs ?? 0;
       const nextCoveredFromMs = backfillDone
-        ? (prevCovered > 0 ? Math.min(prevCovered, lookbackStartMs) : lookbackStartMs)
+        ? (prevCovered > 0 ? Math.min(prevCovered, from) : from)
         : prevCovered;
       return {
         recordCount: seenKeys.size,
@@ -374,10 +355,12 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       const raw = await postHl({ type: 'userTwapSliceFills', user: address }, fetcher, signal);
       if (!Array.isArray(raw)) throw new Error('Hyperliquid userTwapSliceFills 返回格式异常');
       const parsed: VenueFillRow[] = [];
+      const covered = prev?.coveredFromMs || lookbackStartMs;
+      const recent = prev?.cursorMs ? prev.cursorMs - OVERLAP_MS : lookbackStartMs;
       let maxTs = prev?.cursorMs ?? 0;
       for (const item of raw) {
         const row = parseHlFill(item, wHash, accountRef, 'twap_slice');
-        if (row) {
+        if (row && (row.tsMs >= recent || (row.tsMs >= lookbackStartMs && row.tsMs < covered))) {
           parsed.push(row);
           if (row.tsMs > maxTs) maxTs = row.tsMs;
         }
@@ -386,7 +369,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       return {
         recordCount: parsed.length,
         nextCursorMs: Math.max(maxTs, now()),
-        nextCoveredFromMs: 0,
+        nextCoveredFromMs: Math.min(covered, lookbackStartMs),
         truncated: raw.length >= FILLS_PAGE_CAP,
       };
     });
@@ -398,7 +381,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
     await runStream(`hl:funding:${wHash}`, 'shared', async prev => {
       const runNow = now();
       const endTime = runNow + 60_000;
-      const windows = computeHlWindows(prev, lookbackStartMs, endTime);
+      const { from, windows } = timeWindows(store, prev, lookbackStartMs, endTime);
       let truncated = false;
       const seenKeys = new Set<string>();
       let maxSeenTs = prev?.cursorMs ?? 0;
@@ -432,7 +415,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
             }
           }
           if (parsed.length > 0) store.upsertVenueFunding(parsed);
-          if (pageMaxTs > maxSeenTs) maxSeenTs = pageMaxTs;
+          if (!win.isBackfill && pageMaxTs > maxSeenTs) maxSeenTs = pageMaxTs;
           if (raw.length < FUNDING_PAGE_CAP) {
             pagesUsed += 1;
             break;
@@ -440,19 +423,23 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
           if (pagesUsed === MAX_PAGES - 1 || pageMaxTs <= startTime) {
             truncated = true;
             winTruncated = true;
+            if (win.isBackfill && prev) savePrefix(store, prev, from, Math.max(startTime, pageMaxTs));
             pagesUsed += 1;
             break;
           }
           // 同毫秒边界不跳 +1，靠 funding_key 去重，避免漏掉整点同毫秒多币种资金费
           startTime = pageMaxTs;
         }
-        if (win.isBackfill && !winTruncated) backfillDone = true;
+        if (win.isBackfill && !winTruncated && prev) {
+          savePrefix(store, prev, from, null);
+          backfillDone = true;
+        }
         if (truncated) break;
       }
 
       const prevCovered = prev?.coveredFromMs ?? 0;
       const nextCoveredFromMs = backfillDone
-        ? (prevCovered > 0 ? Math.min(prevCovered, lookbackStartMs) : lookbackStartMs)
+        ? (prevCovered > 0 ? Math.min(prevCovered, from) : from)
         : prevCovered;
       return {
         recordCount: seenKeys.size,

@@ -227,6 +227,7 @@ async function buildAnalyticsFixture() {
 
   const mockExternalArbFetcher = async url => {
     const u = String(url);
+    if (u.includes('getblocknobytime')) return Response.json({ status: '1', result: '980' });
     if (u.includes('hyperliquid')) {
       return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
     }
@@ -363,10 +364,18 @@ async function buildAnalyticsFixture() {
       },
     },
   });
+  // 在打开浏览器之前运行模块首轮，模拟停服中断后续等待。
+  const loop = analytics.module.run({
+    stopped: () => false, notReady: () => null,
+    pause: (_ms, signal) => new Promise(resolve => signal.addEventListener('abort', resolve, { once: true })),
+  });
+  await analytics.externalArb.waitForIdle();
   return {
     analytics,
-    close() {
-      analytics.close();
+    async close() {
+      analytics.module.beginStop();
+      await loop;
+      await analytics.drainClose();
       store.close();
       rmSync(dir, { recursive: true, force: true });
     },
@@ -395,7 +404,10 @@ async function openAnalyticsSite(t, size) {
 async function captureRhPanel(page, name) {
   if (!process.env.TP_RH_SHOT_DIR) return;
   await page.locator('[data-ext-tab="ant-arb"]').click();
-  await page.locator('[data-ext-panel="ant-arb"]').evaluate(node => node.scrollIntoView({ block: 'center' }));
+  await page.locator('[data-external-arb-panel]').evaluate(node => {
+    node.scrollIntoView({ block: 'start' });
+    window.scrollBy(0, -60);
+  });
   await page.screenshot({ path: join(process.env.TP_RH_SHOT_DIR, name) });
 }
 
@@ -417,6 +429,7 @@ describe('analytics page', { concurrency: 2 }, () => {
 
     // 验证外部与链上套利深度拆解面板：CCIP 隔离徽章、STRC TWAP 切片、页签切换与只读观察地址增删
     await page.locator('[data-external-arb-panel]').waitFor();
+    assert.match(await page.locator('[data-ext-auto-sync]').innerText(), /后台每 10 分钟自动同步 · 下次/);
     await page.locator('[data-ext-proto-row="ccip_bridge"]').waitFor();
     assert.equal(await page.locator('[data-ext-ccip-badge]').count(), 1);
     assert.equal(await page.locator('[data-ext-venue-row="hyperliquid:xyz:STRC"]').count(), 1);
@@ -441,6 +454,7 @@ describe('analytics page', { concurrency: 2 }, () => {
     await page.locator('[data-ext-add-btn]').click();
     await addDone;
     await page.locator('[data-ext-wallet-table]').getByText('0x2222…2222').waitFor();
+    assert.match(await page.locator('[data-ext-feedback]').innerText(), /下轮自动同步/);
 
     const newRow = page.locator('[data-ext-wallet-row]', { hasText: '0x2222…2222' });
     const delDone = page.waitForResponse(r => r.url().includes('/api/analytics/external-arb/wallets/delete') && r.status() === 200);
@@ -534,6 +548,7 @@ describe('analytics page', { concurrency: 2 }, () => {
   test('移动端 390×844：零横向溢出、宽表容器内滚动且零内联 style', async t => {
     const { page, cspViolations } = await openAnalyticsSite(t, mobile);
     await page.locator('[data-external-arb-panel]').waitFor();
+    await page.locator('[data-ext-auto-sync]').filter({ hasText: '后台每 10 分钟自动同步' }).waitFor();
     const mobileCheck = await page.evaluate(() => ({
       overflowX: document.documentElement.scrollWidth - window.innerWidth,
       inlineStyles: document.querySelectorAll('[style]').length,

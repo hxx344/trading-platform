@@ -436,7 +436,8 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
       http: 'replay', switchKey: 'replay', shell: 'replay', busy: when(replaySim),
     }, replayBindings),
     analytics: declareExecutorModule('executor', {
-      http: 'analytics', switchKey: 'analytics', shell: 'analytics', busy: when(analytics),
+      http: 'analytics', switchKey: 'analytics', shell: 'analytics',
+      run: when(analytics), beginStop: when(analytics), busy: when(analytics),
     }, analyticsBindings),
   } satisfies ServiceModuleManifest;
 }

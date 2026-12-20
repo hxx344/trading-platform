@@ -115,19 +115,22 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
     const streamKey = rhStreamKey(snapshot, kind);
     const prev = store.getCursor(streamKey);
     const end = now();
+    if (prev && prev.cooldownUntil > end) return;
     const state: SyncCursorRecord = {
       streamKey, venue: 'rh-lighter', strategy: 'ant-arb',
       walletHash: snapshot.walletHash, accountRef: snapshot.accountRef,
       cursorMs: prev?.cursorMs ?? 0, coveredFromMs: prev?.coveredFromMs ?? 0, cursorBlock: 0,
       lastAttemptAt: end, lastSuccessAt: prev?.lastSuccessAt ?? null,
       truncated: true, status: 'partial', cooldownUntil: 0, recordCount: 0,
-      errorSummary: 'Lighter RH 流水未读完，请重新同步',
+      errorSummary: 'Lighter RH 流水尚未读完，后续同步将继续核对',
     };
     // 中断、限流或预算耗尽不能使尚未读完的历史变成下次增量同步的起点。
     store.upsertCursor(state);
-    const incremental = prev?.status === 'ok' && (prev.coveredFromMs ?? 0) <= lookbackStartMs
-      && prev.cursorMs <= end && prev.cursorMs >= lookbackStartMs;
-    const start = incremental ? Math.max(lookbackStartMs, prev.cursorMs - OVERLAP_MS) : lookbackStartMs;
+    const resume = store.historyResume(streamKey);
+    // 只有分页闭合才更新覆盖范围。临时读取失败仍可复用上次完整的水位。
+    const incremental = prev && prev.lastSuccessAt !== null && (prev.coveredFromMs ?? 0) <= lookbackStartMs
+      && prev.cursorMs <= end && prev.cursorMs > 0;
+    const start = incremental ? Math.max(0, prev.cursorMs - OVERLAP_MS) : lookbackStartMs;
     const params = new URLSearchParams({ account_index: String(account), limit: String(PAGE_SIZE) });
     if (kind === 'trades') {
       params.set('market_id', String(market));
@@ -136,15 +139,21 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
     } else {
       params.set('market_ids', String(market));
     }
-    const cursors = new Set<string>();
-    const seen = new Set<string>();
-    let oldest = Infinity;
-    try {
+    const scan = async (lower: number, upper: number, continuation = false): Promise<number | null> => {
+      const cursors = new Set<string>();
+      const seen = new Set<string>();
+      let oldest = Infinity;
+      params.delete('cursor');
+      if (continuation && resume) {
+        params.set('cursor', resume.page);
+        cursors.add(resume.page);
+        oldest = resume.frontier;
+      }
       while (budget.remaining > 0) {
         budget.remaining--;
         if (opts.spacingMs !== 0) await delay(opts.spacingMs ?? 250, undefined, { signal });
         const payload = await opts.read(kind, params);
-        if (signal?.aborted) return;
+        if (signal?.aborted) return null;
         const rows = kind === 'trades' ? payload.trades : payload.position_fundings;
         if (payload.code !== 200 || !Array.isArray(rows) || rows.length > PAGE_SIZE) throw new Error('invalid_history');
         const fills: VenueFillRow[] = [], fundings: VenueFundingRow[] = [];
@@ -161,42 +170,75 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
           oldest = at;
           if (kind === 'trades') {
             const row = trade(raw, target, streamKey, at);
-            if (at < start || at > end) continue;
+            if (at < lower || at > upper) continue;
             // seen 仅判断翻页进度，同号记录交给账本逐条核对，避免静默跳过冲突金额。
             fills.push(row);
             seen.add(row.fillKey);
           } else {
             const row = funding(raw, target, streamKey, at);
-            if (at < start || at > end) continue;
+            if (at < lower || at > upper) continue;
             fundings.push(row);
             seen.add(row.fundingKey);
           }
         }
         store.upsertVenueFills(fills);
         store.upsertVenueFunding(fundings);
-        state.recordCount = seen.size;
+        state.recordCount += seen.size - countBefore;
         const next = payload.next_cursor;
         const terminal = next === undefined || next === null || next === '';
-        if (oldest < start || (terminal && rows.length < PAGE_SIZE && (!cursors.size || seen.size > countBefore))) {
+        if (oldest < lower || (terminal && rows.length < PAGE_SIZE && (!cursors.size || seen.size > countBefore))) {
+          return oldest < lower ? lower : 0;
+        }
+        if (typeof next !== 'string' || !next || next.length > 1024 || cursors.has(next) || seen.size === countBefore) {
+          store.saveHistoryResume(streamKey, null);
+          return null;
+        }
+        cursors.add(next);
+        params.set('cursor', next);
+        // 先保存本页证据，再记下一页。新一轮会把这次同步期间的新增记录单独补齐。
+        store.saveHistoryResume(streamKey, { fromMs: lower, untilMs: upper, frontier: oldest, page: next });
+      }
+      return null;
+    };
+    try {
+      let covered = prev?.coveredFromMs ?? 0;
+      let complete = true;
+      let headStart = start;
+      if (resume && resume.untilMs <= end && resume.fromMs <= start) {
+        const prefix = await scan(resume.fromMs, resume.untilMs, true);
+        complete = prefix !== null;
+        if (prefix !== null) {
+          covered = prev?.lastSuccessAt != null ? Math.min(covered, prefix) : prefix;
+          headStart = Math.max(0, resume.untilMs - OVERLAP_MS);
+          state.coveredFromMs = covered;
+          state.cursorMs = resume.untilMs;
+          state.lastSuccessAt = now();
+          store.upsertCursor(state);
+          store.saveHistoryResume(streamKey, null);
+        }
+      }
+      if (complete) {
+        const head = await scan(headStart, end);
+        if (head !== null) {
           state.cursorMs = end;
-          state.coveredFromMs = incremental ? prev.coveredFromMs : oldest < start ? start : 0;
+          state.coveredFromMs = state.lastSuccessAt !== null ? Math.min(covered, head) : head;
           state.lastSuccessAt = now();
           state.status = 'ok';
           state.truncated = false;
           state.errorSummary = null;
-          break;
+          store.saveHistoryResume(streamKey, null);
         }
-        if (typeof next !== 'string' || !next || next.length > 1024 || cursors.has(next) || seen.size === countBefore) break;
-        cursors.add(next);
-        params.set('cursor', next);
       }
     } catch (error) {
       if (signal?.aborted) return;
       const limited = error instanceof LighterRateLimit;
+      // 服务端可能已经使旧令牌失效，不在相同令牌上无限重试。
+      if (!limited && resume) store.saveHistoryResume(streamKey, null);
       state.status = limited ? 'rate_limited' : 'error';
       state.cooldownUntil = limited ? now() + 60_000 : 0;
       state.errorSummary = limited ? 'Lighter RH 触发限流，60 秒后可重试' : 'Lighter RH 流水读取失败或账户、合约、分页数据无效';
     }
+    if (signal?.aborted) return;
     store.upsertCursor(state);
     if (state.status === 'rate_limited') return;
   }

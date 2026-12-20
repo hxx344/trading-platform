@@ -54,6 +54,14 @@ export function toWatchWalletView(rec: WatchWalletRecord): WatchWalletView {
   };
 }
 
+// 只记录尚未闭合的分页区间，不在报表中公开第三方分页令牌。
+export interface HistoryResume {
+  fromMs: number;
+  untilMs: number;
+  frontier: number;
+  page: string;
+}
+
 export class ExternalArbStore {
   private readonly db: DatabaseSync;
   private closed = false;
@@ -219,6 +227,10 @@ export class ExternalArbStore {
           );
         `);
       }
+      db.exec(`CREATE TABLE IF NOT EXISTS history_resume (
+        stream_key TEXT PRIMARY KEY REFERENCES sync_cursors(stream_key) ON DELETE CASCADE,
+        from_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL, frontier INTEGER NOT NULL, page TEXT NOT NULL
+      )`);
       this.db = db;
     } catch (error) {
       try { db.close(); } catch { /* ignore */ }
@@ -382,6 +394,20 @@ export class ExternalArbStore {
   listCursors(): SyncCursorRecord[] {
     const rows = this.db.prepare('SELECT * FROM sync_cursors ORDER BY venue ASC, stream_key ASC').all() as Array<Record<string, unknown>>;
     return rows.map(r => this.mapCursor(r));
+  }
+
+  historyResume(key: string): HistoryResume | undefined {
+    return this.db.prepare(`SELECT from_ms AS fromMs, until_ms AS untilMs, frontier, page
+      FROM history_resume WHERE stream_key = ?`).get(key) as HistoryResume | undefined;
+  }
+
+  saveHistoryResume(key: string, resume: HistoryResume | null): void {
+    if (!resume) {
+      this.db.prepare('DELETE FROM history_resume WHERE stream_key = ?').run(key);
+      return;
+    }
+    this.db.prepare(`INSERT OR REPLACE INTO history_resume(stream_key, from_ms, until_ms, frontier, page)
+      VALUES (?, ?, ?, ?, ?)`).run(key, resume.fromMs, resume.untilMs, resume.frontier, resume.page);
   }
 
   private mapCursor(row: Record<string, unknown>): SyncCursorRecord {

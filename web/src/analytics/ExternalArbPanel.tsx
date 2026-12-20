@@ -297,7 +297,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
       setAddrInput('');
       setLabelInput('');
       setScopeInput([...DEFAULT_WATCH_WALLET_SCOPES]);
-      setFeedback({ kind: 'ok', text: '已添加只读观察地址，请点击「立即同步」拉取该地址的历史记录。' });
+      setFeedback({ kind: 'ok', text: '已添加只读观察地址，下轮自动同步将拉取历史记录。也可点击「立即同步」。' });
       await refresh();
       overviewRefreshRef.current();
     } catch (err) {
@@ -351,6 +351,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
   };
 
   const syncState = data?.syncState;
+  const auto = syncState?.auto;
   const statusPill = !data
     ? { cls: 'unavailable', text: '加载中' }
     : !syncState?.available
@@ -372,7 +373,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
           <span className={`an-pill ${statusPill.cls}`} data-ext-sync-pill="">{statusPill.text}</span>
         </h2>
         <div className="an-panel-actions">
-          <label className="visually-hidden" htmlFor="an-ext-lookback">外部套利同步回看天数</label>
+          <label className="visually-hidden" htmlFor="an-ext-lookback">手动同步回看天数</label>
           <select
             id="an-ext-lookback"
             className="an-ext-select"
@@ -458,8 +459,10 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                   观察地址与同步（{data.watchWallets.length + data.discoveredSources.length}）
                 </button>
               </div>
-              <span className="an-muted an-mono">
-                纯本地只读查询（手动触发外部同步）
+              <span className="an-muted an-mono" data-ext-auto-sync="">
+                {auto ? '后台每 10 分钟自动同步' : '自动同步未运行'}
+                {auto?.retrying && ' · 部分来源等待重试'}
+                {auto?.nextAt && !inProgress ? ` · 下次 ${clock(auto.nextAt)}` : ''}
               </span>
             </div>
 
@@ -519,7 +522,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                 </div>
                 <VenueTable
                   rows={data.antArb.venues}
-                  emptyText="所选时段暂无 ANT 流水。请在「观察地址与同步」核对 Lighter RH、Hyperliquid 钱包或 Binance 只读连接，再点击「立即同步」。"
+                  emptyText="所选时段暂无 ANT 流水。可在「观察地址与同步」核对 Lighter RH、Hyperliquid 钱包或 Binance 只读连接。"
                   tableAttr="ant-arb"
                 />
                 <SnapshotTable snapshots={data.antArb.snapshots} title="ANT 账户快照" />
@@ -800,7 +803,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                     </thead>
                     <tbody>
                       {data.syncState.streams.length === 0 ? (
-                        <tr><td colSpan={5}><TableEmpty>尚未执行过外部同步；点击右上角「立即同步」后此处显示各流健康状态。</TableEmpty></td></tr>
+                        <tr><td colSpan={5}><TableEmpty>暂无同步记录。启用数据源后，可等待后台同步或点击「立即同步」。</TableEmpty></td></tr>
                       ) : (
                         data.syncState.streams.map(s => (
                           <tr key={s.streamKey} data-ext-stream-row={s.streamKey}>

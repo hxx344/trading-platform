@@ -1,16 +1,18 @@
 // 外部与链上套利单飞同步协调器与观察地址管理（docs/analytics.md）：
-// - 所有 GET 走纯本地 SQLite（0 阻塞外网请求）；仅显式 POST /sync 触发后台异步单飞拉取
+// - GET 仅读本地 SQLite；模块运行循环和 POST /sync 共用后台任务
 // - 全局单飞锁 + 15s 手动冷却 + 90s 总预算（anySignal，L206）；close() 立即中止在途请求
 // - 严守自动化钱包地址隔离：拒绝将平台热钱包/金库地址加入手动观察列表，自动发现同步剔除
 import { join } from 'node:path';
 import { anySignal } from '../../../any-signal.mjs';
 import { ContractError } from '../../../contracts.ts';
-import { DAY_MS, errorSummary, sanitizeNote, type AnalyticsRange, type StrategyAttributionRow } from '../types.ts';
+import type { RunContext } from '../../../executor-module.ts';
+import { boundedLocalRead, DAY_MS, errorSummary, sanitizeNote, type AnalyticsRange, type StrategyAttributionRow } from '../types.ts';
 import { buildExternalArbReport } from './attribution.ts';
 import { syncBinanceExternalArb } from './binance-sync.ts';
 import { syncEthereumAddress } from './ethereum-sync.ts';
 import { syncHyperliquidAddress } from './hyperliquid-sync.ts';
 import { syncLighterAddress } from './lighter-sync.ts';
+import { ALL_SOURCES, AutoSyncSchedule, recordStreamFailures, type SyncSource } from './schedule.ts';
 import { addressHash, ExternalArbStore } from './store.ts';
 import {
   EXTERNAL_ARB_DB_FILE,
@@ -53,6 +55,8 @@ export interface TriggerSyncRequest {
 }
 
 export interface ExternalArbCoordinator {
+  run(context: RunContext): Promise<void>;
+  beginStop(): void;
   isAvailable(): boolean;
   isRunning(): boolean;
   readReport(range: AnalyticsRange): Promise<{
@@ -109,11 +113,13 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
   }
 
   let closed = false;
-  let inFlight: Promise<void> | null = null;
+  let inFlight: Promise<Map<SyncSource, number>> | null = null;
   let closingPromise: Promise<void> | null = null;
   let lastRunAt: number | null = null;
   let globalCooldownUntil = 0;
-  let shutdownAbort = new AbortController();
+  const shutdownAbort = new AbortController();
+  const schedule = new AutoSyncSchedule();
+  const beginStop = () => shutdownAbort.abort(new Error('analytics_closed'));
 
   const readDedupKeys = (): ExternalArbDedupKeys => {
     try {
@@ -236,7 +242,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
   };
 
   const requireStore = (): ExternalArbStore => {
-    if (closed || !store) {
+    if (closed || shutdownAbort.signal.aborted || !store) {
       throw new ContractError(503, 'external_arb_unavailable', storeError ?? '外部套利隔离账本不可用');
     }
     return store;
@@ -246,13 +252,16 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     scope: 'all' | ExternalArbStrategy,
     lookbackDays: ExternalArbLookbackDays,
     signal: AbortSignal,
-  ): Promise<void> => {
-    const db = store;
-    if (!db || closed) return;
-
-    const dedupKeys = readDedupKeys();
-    const { sources: assetSources, ok: assetSourcesOk } = await readAssetSourcesSafe();
-    if (signal.aborted || closed) return;
+    due: ReadonlySet<SyncSource>,
+    started: number,
+  ): Promise<Map<SyncSource, number>> => {
+    const db = requireStore();
+    const failed = new Map<SyncSource, number>();
+    const { sources: assetSources, ok: assetSourcesOk } = await boundedLocalRead(readAssetSourcesSafe, 5_000, signal);
+    if (signal.aborted || closed) return failed;
+    if (!assetSourcesOk) for (const source of due) failed.set(source, 0);
+    // 无法核验自动化钱包时不向外部接口发送可能属于平台的地址。
+    const dedupKeys = opts.readAutomatedDedupKeys?.() ?? EMPTY_DEDUP;
 
     const targets = collectTargetAddresses(assetSources, dedupKeys.walletAddresses);
     const lookbackStartMs = Math.max(0, now() - lookbackDays * DAY_MS);
@@ -261,9 +270,15 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     );
 
     const tasks: Array<Promise<void>> = [];
+    const collect = (source: SyncSource, work: () => Promise<void>) => {
+      if (!due.has(source)) return;
+      tasks.push(work().then(() => {
+        if (signal.aborted) failed.set(source, 0);
+      }, () => { failed.set(source, 0); }));
+    };
 
     // 1. Hyperliquid（ANT 与 STRC 均可能存在）
-    tasks.push((async () => {
+    collect('hyperliquid', async () => {
       for (const addr of targets.hyperliquid) {
         if (signal.aborted || closed) return;
         await syncHyperliquidAddress({
@@ -276,12 +291,22 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
           signal,
         });
       }
-    })());
+    });
 
     // 2. Binance 只读合约（ANTUSDT / ANTHROPICUSDT / STRCUSDT）；若资产侧已解绑则清理旧缓存
-    if (assetSources.binance) {
+    collect('binance', async () => {
       const bn = assetSources.binance;
-      tasks.push(syncBinanceExternalArb({
+      if (!bn) {
+        if (assetSourcesOk && opts.readAssetSources) db.purgeBinanceOtherCredentialRevs(null);
+        return;
+      }
+      const cooldown = db.listCursors().reduce((until, c) =>
+        c.venue === 'binance' && c.credentialRev === bn.revision ? Math.max(until, c.cooldownUntil) : until, 0);
+      if (cooldown > now()) {
+        failed.set('binance', cooldown);
+        return;
+      }
+      await syncBinanceExternalArb({
         store: db,
         credential: bn.credential,
         credentialRev: bn.revision,
@@ -296,13 +321,11 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
           bn.deny?.(err);
           opts.onBinancePermissionDenied?.(rev, err);
         },
-      }));
-    } else if (assetSourcesOk && opts.readAssetSources) {
-      db.purgeBinanceOtherCredentialRevs(null);
-    }
+      });
+    });
 
     // 3. Lighter 两网快照，另按 RH 子账户和合约回补 ANT 流水。
-    tasks.push((async () => {
+    collect('lighter', async () => {
       const rhBudget = { remaining: 44 };
       for (const addr of targets.lighter) {
         if (signal.aborted || closed) return;
@@ -318,17 +341,18 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
           signal,
         });
       }
-    })());
+    });
 
     // 4. Ethereum 主网链上流水（仅当包含 apyx-onchain-arb 时）
     if (strategies.has('apyx-onchain-arb')) {
-      tasks.push((async () => {
+      collect('ethereum', async () => {
         for (const addr of targets.evm) {
           if (signal.aborted || closed) return;
           await syncEthereumAddress({
             store: db,
             address: addr,
             dedupKeys,
+            lookbackStartMs,
             getEthPriceUsd: opts.getEthPriceUsd ?? undefined,
             etherscanApiKey,
             now,
@@ -337,13 +361,41 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
             signal,
           });
         }
-      })());
+      });
     }
 
-    await Promise.allSettled(tasks);
+    await Promise.all(tasks);
+    if (!closed) recordStreamFailures(failed, db.listCursors(), started);
+    return failed;
+  };
+
+  const launch = (scope: 'all' | ExternalArbStrategy, days: ExternalArbLookbackDays, due: ReadonlySet<SyncSource>) => {
+    const started = now();
+    lastRunAt = started;
+    const done = new AbortController();
+    const signal = anySignal([shutdownAbort.signal, done.signal], SYNC_DEADLINE_MS);
+    const job = runSyncJob(scope, days, signal, due, started)
+      .catch(() => new Map([...due].map(source => [source, 0] as const)))
+      .finally(() => {
+        done.abort();
+        if (inFlight === job) inFlight = null;
+      });
+    inFlight = job;
+    return job;
   };
 
   return {
+    beginStop,
+    async run(context) {
+      if (!store || closed) return;
+      await schedule.run(context, shutdownAbort.signal, now, () => globalCooldownUntil, async due => {
+        if (inFlight) {
+          await inFlight;
+          return null;
+        }
+        return launch('all', 180, due);
+      });
+    },
     isAvailable: () => !closed && store !== null,
     isRunning: () => inFlight !== null,
 
@@ -365,7 +417,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
       const activeBinanceRev = opts.readAssetSources
         ? (assetSources.binance ? assetSources.binance.revision : null)
         : undefined;
-      return buildExternalArbReport({
+      const result = buildExternalArbReport({
         store: closed ? null : store,
         storeError,
         range,
@@ -378,6 +430,8 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
         activeScopeHashes,
         activeBinanceRev,
       });
+      result.report.syncState.auto = schedule.view();
+      return result;
     },
 
     async triggerSync(req: TriggerSyncRequest = {}) {
@@ -399,18 +453,8 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
         throw new ContractError(429, 'sync_cooldown', `同步冷却中，请在 ${waitSec} 秒后重试`);
       }
 
-      lastRunAt = currentMs;
       globalCooldownUntil = currentMs + MANUAL_COOLDOWN_MS;
-      const jobDone = new AbortController();
-      const runSignal = anySignal([shutdownAbort.signal, jobDone.signal], SYNC_DEADLINE_MS);
-
-      const job = runSyncJob(scope, lookbackDays, runSignal)
-        .catch(() => undefined)
-        .finally(() => {
-          jobDone.abort();
-          if (inFlight === job) inFlight = null;
-        });
-      inFlight = job;
+      void launch(scope, lookbackDays, ALL_SOURCES);
 
       return {
         started: true,
@@ -565,13 +609,12 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
       if (closingPromise) return closingPromise;
       if (closed) return;
       closed = true;
-      shutdownAbort.abort(new Error('analytics_closed'));
+      beginStop();
       closingPromise = (async () => {
         const pending = inFlight;
         if (pending) {
           try { await pending; } catch { /* ignore */ }
         }
-        shutdownAbort = new AbortController();
         store?.close();
         store = null;
       })();
@@ -581,8 +624,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     close(): void {
       if (closed) return;
       closed = true;
-      shutdownAbort.abort(new Error('analytics_closed'));
-      shutdownAbort = new AbortController();
+      beginStop();
       store?.close();
       store = null;
     },

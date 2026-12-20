@@ -249,6 +249,7 @@ export interface ExternalArbSnapshotNote {
 }
 
 export interface ExternalArbSyncState {
+  auto?: { nextAt: number | null; retrying: boolean };
   available: boolean;
   error: string | null;
   inProgress: boolean;

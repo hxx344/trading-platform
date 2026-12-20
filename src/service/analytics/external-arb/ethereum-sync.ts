@@ -201,12 +201,12 @@ function explorerRowKey(action: 'tokentx' | 'txlist' | 'tokennfttx', raw: unknow
   return `${action}:${hash}:${contract}:${from}:${to}:${extra}`;
 }
 
-async function fetchExplorerPage(
+async function explorerResult(
   baseUrl: string,
   params: URLSearchParams,
   fetcher: typeof fetch,
   signal?: AbortSignal,
-): Promise<unknown[]> {
+): Promise<unknown> {
   return withTimedSignal(signal, REQUEST_TIMEOUT_MS, async limit => {
     const response = await fetcher(`${baseUrl}?${params.toString()}`, {
       method: 'GET',
@@ -229,12 +229,42 @@ async function fetchExplorerPage(
     if (msg.includes('rate limit') || resText.includes('rate limit') || resText.includes('max calls per sec')) {
       throw new ExplorerRateLimitError();
     }
-    if (Array.isArray(payload.result)) return payload.result;
-    if (payload.status === '0' && (msg.includes('no transactions') || msg.includes('no token') || msg.includes('no record') || resText === '')) {
+    if (payload.status === '1' || Array.isArray(payload.result)) return payload.result;
+    if (payload.status === '0' && (msg.includes('no transactions') || msg.includes('no token') || msg.includes('no record'))) {
       return [];
     }
     throw new Error(`Explorer 错误：${String(payload.message ?? 'unknown').slice(0, 80)}`);
   });
+}
+
+function explorerProviders(etherscanApiKey?: string) {
+  const providers: Array<{ base: string; extra: Record<string, string> }> = [];
+  if (etherscanApiKey?.trim()) {
+    providers.push({ base: ETHERSCAN_V2_ETH_API, extra: { chainid: '1', apikey: etherscanApiKey.trim() } });
+  }
+  providers.push({ base: ROUTESCAN_ETH_API, extra: {} }, { base: BLOCKSCOUT_ETH_API, extra: {} });
+  return providers;
+}
+
+// 用窗口起点之前的最近块覆盖时间边界。解析失败时保留缺口，避免退回创世块重扫。
+async function blockAt(ms: number, opts: EthereumSyncOptions): Promise<number> {
+  let throttled = false;
+  for (const provider of explorerProviders(opts.etherscanApiKey)) {
+    opts.signal?.throwIfAborted();
+    try {
+      const value = await explorerResult(provider.base, new URLSearchParams({
+        ...provider.extra, module: 'block', action: 'getblocknobytime',
+        timestamp: String(Math.floor(ms / 1000)), closest: 'before',
+      }), opts.fetcher, opts.signal);
+      const block = isObj(value) ? value.blockNumber : value;
+      if ((typeof block === 'string' || typeof block === 'number') && /^[1-9]\d{0,7}$/.test(String(block))) {
+        return Number(block);
+      }
+    } catch (error) {
+      if (error instanceof ExplorerRateLimitError) throttled = true;
+    }
+  }
+  throw throttled ? new ExplorerRateLimitError() : new Error('Ethereum 回看起始区块暂不可用');
 }
 
 async function fetchExplorerAction(
@@ -245,13 +275,9 @@ async function fetchExplorerAction(
   pacingMs: number,
   etherscanApiKey: string | undefined,
   signal?: AbortSignal,
+  endBlock = 99_999_999,
 ): Promise<{ rows: unknown[]; truncated: boolean; maxBlock: number; safeMaxBlock: number }> {
-  const providers: Array<{ base: string; extra: Record<string, string> }> = [];
-  if (etherscanApiKey && etherscanApiKey.trim()) {
-    providers.push({ base: ETHERSCAN_V2_ETH_API, extra: { chainid: '1', apikey: etherscanApiKey.trim() } });
-  }
-  providers.push({ base: ROUTESCAN_ETH_API, extra: {} });
-  providers.push({ base: BLOCKSCOUT_ETH_API, extra: {} });
+  const providers = explorerProviders(etherscanApiKey);
 
   let lastError: unknown = new Error('无可用 Ethereum 浏览器源');
   let rateLimitError: ExplorerRateLimitError | null = null;
@@ -274,12 +300,13 @@ async function fetchExplorerAction(
           action,
           address,
           startblock: String(currentStartBlock),
-          endblock: '99999999',
+          endblock: String(endBlock),
           page: '1',
           offset: String(PAGE_SIZE),
           sort: 'asc',
         });
-        const batch = await fetchExplorerPage(provider.base, params, fetcher, signal);
+        const batch = await explorerResult(provider.base, params, fetcher, signal);
+        if (!Array.isArray(batch)) throw new Error('Explorer 流水格式异常');
         let pageMaxBlock = 0;
         for (const item of batch) {
           const bn = isObj(item) ? Number(item.blockNumber ?? 0) : 0;
@@ -688,6 +715,7 @@ export interface EthereumSyncOptions {
   dedupKeys: ExternalArbDedupKeys;
   getEthPriceUsd?: () => number | null;
   etherscanApiKey?: string;
+  lookbackStartMs?: number;
   now: () => number;
   fetcher: typeof fetch;
   spacingMs?: number;
@@ -706,14 +734,14 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     return;
   }
 
-  const startBlock = prev && prev.cursorBlock > 0 ? Math.max(0, prev.cursorBlock - REORG_OVERLAP_BLOCKS) : 0;
-
-  try {
-    const tokenRes = await fetchExplorerAction('tokentx', address, startBlock, fetcher, pacingMs, opts.etherscanApiKey, signal);
-    if (signal?.aborted) return;
+  const readWindow = async (startBlock: number, endBlock?: number) => {
+    const read = (action: 'tokentx' | 'txlist' | 'tokennfttx') =>
+      fetchExplorerAction(action, address, startBlock, fetcher, pacingMs, opts.etherscanApiKey, signal, endBlock);
+    const tokenRes = await read('tokentx');
+    signal?.throwIfAborted();
     await sleep(pacingMs, signal);
-    const txRes = await fetchExplorerAction('txlist', address, startBlock, fetcher, pacingMs, opts.etherscanApiKey, signal);
-    if (signal?.aborted) return;
+    const txRes = await read('txlist');
+    signal?.throwIfAborted();
     await sleep(pacingMs, signal);
     let nftRes: { rows: unknown[]; truncated: boolean; maxBlock: number; safeMaxBlock: number } = {
       rows: [],
@@ -724,14 +752,15 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     let nftFailed = false;
     let nftErrorMsg: string | null = null;
     try {
-      nftRes = await fetchExplorerAction('tokennfttx', address, startBlock, fetcher, pacingMs, opts.etherscanApiKey, signal);
+      nftRes = await read('tokennfttx');
     } catch (nftErr) {
-      if (signal?.aborted) return;
+      signal?.throwIfAborted();
       if (nftErr instanceof ExplorerRateLimitError) throw nftErr;
       nftFailed = true;
       nftErrorMsg = errorSummary(nftErr);
     }
 
+    signal?.throwIfAborted();
     const tokenTransfers: RawTokenTransfer[] = [];
     for (const r of tokenRes.rows) {
       if (!isObj(r)) continue;
@@ -817,20 +846,52 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     }
 
     const truncated = tokenRes.truncated || txRes.truncated || nftRes.truncated || nftFailed;
-    const prevBlock = prev?.cursorBlock ?? 0;
-    let nextCursorBlock = prevBlock;
+    let nextCursorBlock = 0;
     if (!nftFailed) {
       const truncatedSafeBlocks: number[] = [];
       if (tokenRes.truncated) truncatedSafeBlocks.push(tokenRes.safeMaxBlock);
       if (txRes.truncated) truncatedSafeBlocks.push(txRes.safeMaxBlock);
       if (nftRes.truncated) truncatedSafeBlocks.push(nftRes.safeMaxBlock);
       if (truncatedSafeBlocks.length > 0) {
-        nextCursorBlock = Math.max(prevBlock, Math.min(...truncatedSafeBlocks));
+        nextCursorBlock = Math.min(...truncatedSafeBlocks);
       } else {
-        nextCursorBlock = Math.max(prevBlock, tokenRes.maxBlock, txRes.maxBlock, nftRes.maxBlock);
+        nextCursorBlock = Math.max(tokenRes.maxBlock, txRes.maxBlock, nftRes.maxBlock);
       }
     }
 
+    return { nextCursorBlock, truncated, nftFailed, nftErrorMsg, count: built.length };
+  };
+
+  try {
+    // 旧版从创世块开始，已有区块游标且没有时间下界时无需重新探测。
+    const prevBlock = prev?.cursorBlock ?? 0;
+    const resume = store.historyResume(streamKey);
+    const requested = opts.lookbackStartMs ?? 0;
+    let coveredFromMs = prevBlock ? prev?.coveredFromMs ?? 0 : requested;
+    const fromMs = Math.min(requested, resume?.fromMs ?? requested);
+    let count = 0;
+    let pending = false;
+    if (fromMs > 0 && fromMs < coveredFromMs) {
+      const left = resume?.fromMs === fromMs && resume.untilMs === coveredFromMs
+        ? resume.frontier : await blockAt(fromMs, opts);
+      const right = await blockAt(coveredFromMs, opts);
+      if (right < left) throw new Error('Ethereum 回补区块范围异常');
+      const prefix = await readWindow(left, right);
+      count += prefix.count;
+      pending = prefix.truncated;
+      if (pending) {
+        store.saveHistoryResume(streamKey, {
+          fromMs, untilMs: coveredFromMs, frontier: Math.max(left, prefix.nextCursorBlock), page: '',
+        });
+      } else {
+        coveredFromMs = fromMs;
+      }
+    }
+    const startBlock = prevBlock ? Math.max(0, prevBlock - REORG_OVERLAP_BLOCKS)
+      : requested ? await blockAt(requested, opts) : 0;
+    const head = await readWindow(startBlock);
+    const { nftFailed, nftErrorMsg } = head;
+    const truncated = pending || head.truncated;
     store.upsertCursor({
       streamKey,
       strategy: 'apyx-onchain-arb',
@@ -838,13 +899,14 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
       accountRef,
       walletHash: wHash,
       cursorMs: now(),
-      cursorBlock: nextCursorBlock,
+      coveredFromMs,
+      cursorBlock: Math.max(prevBlock, head.nextCursorBlock),
       lastAttemptAt: attemptAt,
       lastSuccessAt: now(),
       cooldownUntil: 0,
       status: truncated ? 'partial' : 'ok',
       truncated,
-      recordCount: built.length,
+      recordCount: count + head.count,
       errorSummary: nftFailed
         ? `Ethereum ERC-721 NFT 查询失败，LP 关联可能不完整（${nftErrorMsg ?? 'error'}）`
         : truncated
@@ -852,6 +914,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
           : null,
       credentialRev: null,
     });
+    if (resume && !pending) store.saveHistoryResume(streamKey, null);
   } catch (error) {
     if (signal?.aborted) return;
     const rateLimited = error instanceof ExplorerRateLimitError;
@@ -862,6 +925,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
       accountRef,
       walletHash: wHash,
       cursorMs: prev?.cursorMs ?? 0,
+      coveredFromMs: prev?.coveredFromMs ?? 0,
       cursorBlock: prev?.cursorBlock ?? 0,
       lastAttemptAt: attemptAt,
       lastSuccessAt: prev?.lastSuccessAt ?? null,

@@ -8,8 +8,9 @@ import { BinanceReadThrottle, readBinanceSignedResponse, readBinanceWallet } fro
 import type { BinanceCredential } from '../../../asset/sources/exchanges.ts';
 import { binanceSignedQuery } from '../../../vendor/binance.mjs';
 import { errorSummary, finiteNum, isObj, parseDecimalNum, strOrNull } from '../types.ts';
+import { savePrefix, timeWindows } from './time-windows.ts';
 import type { ExternalArbStore } from './store.ts';
-import type { ExternalArbStrategy, SyncCursorRecord, VenueFillRow, VenueFundingRow } from './types.ts';
+import type { ExternalArbStrategy, VenueFillRow, VenueFundingRow } from './types.ts';
 
 const ALLOWED_PATHS = {
   umTrades: { host: 'https://fapi.binance.com', path: '/fapi/v1/userTrades', scope: 'um' },
@@ -27,7 +28,6 @@ const SYMBOL_TARGETS: ReadonlyArray<{ symbol: string; strategy: ExternalArbStrat
 ];
 
 const WEEK_MS = 7 * 86_400_000;
-const OVERLAP_MS = 10 * 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_REQUESTS_PER_STREAM = 60;
@@ -93,31 +93,6 @@ async function verifyBinancePermissions(
       }
     }
   });
-}
-
-function computeTimeWindows(
-  prev: SyncCursorRecord | null,
-  lookbackStartMs: number,
-  nowMs: number,
-  sameCredential: boolean,
-): Array<{ start: number; end: number; isBackfill: boolean }> {
-  if (!prev || !sameCredential || prev.cursorMs <= 0) {
-    return [{ start: lookbackStartMs, end: nowMs, isBackfill: false }];
-  }
-  const windows: Array<{ start: number; end: number; isBackfill: boolean }> = [];
-  const prevCoveredFrom = prev.coveredFromMs && prev.coveredFromMs > 0 ? prev.coveredFromMs : prev.cursorMs;
-  if (lookbackStartMs < prevCoveredFrom) {
-    windows.push({
-      start: lookbackStartMs,
-      end: Math.min(nowMs, prevCoveredFrom + OVERLAP_MS),
-      isBackfill: true,
-    });
-  }
-  const incStart = Math.max(lookbackStartMs, Math.max(0, prev.cursorMs - OVERLAP_MS));
-  if (incStart < nowMs) {
-    windows.push({ start: incStart, end: nowMs, isBackfill: false });
-  }
-  return windows;
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -425,17 +400,16 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
       const prevTrade = store.getCursor(tradeKey);
       if (!prevTrade || prevTrade.cooldownUntil <= nowMs) {
         const sameCred = prevTrade?.credentialRev === credentialRev;
-        const windows = computeTimeWindows(prevTrade, lookbackStartMs, nowMs, sameCred);
+        const { from, windows } = timeWindows(store, sameCred ? prevTrade : null, lookbackStartMs, nowMs);
         const budget = { used: 0 };
-        let maxTs = sameCred ? (prevTrade?.cursorMs ?? 0) : 0;
         let completedUpToMs = sameCred ? (prevTrade?.cursorMs ?? 0) : 0;
         let backfillCompleted = !windows.some(w => w.isBackfill);
         let savedCount = 0;
 
         try {
           for (const win of windows) {
-            for (let winStart = win.start; winStart < win.end; winStart += WEEK_MS) {
-              if (signal?.aborted) return;
+            for (let winStart = win.start; winStart <= win.end; winStart += WEEK_MS) {
+              signal?.throwIfAborted();
               const winEnd = Math.min(win.end, winStart + WEEK_MS - 1);
               const rawRows = await fetchBinanceRange(
                 credential,
@@ -455,28 +429,29 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
                 const row = parseBinanceTrade(raw, target.strategy, scope, target.symbol, credentialRev);
                 if (row) {
                   parsed.push(row);
-                  if (row.tsMs > maxTs) maxTs = row.tsMs;
                 }
               }
               if (parsed.length > 0) {
                 store.upsertVenueFills(parsed);
                 savedCount += parsed.length;
               }
-              if (!win.isBackfill && winEnd > completedUpToMs) {
+              if (win.isBackfill && prevTrade) {
+                savePrefix(store, prevTrade, from, winEnd < win.end ? winEnd : null);
+              } else if (winEnd > completedUpToMs) {
                 completedUpToMs = winEnd;
               }
             }
             if (win.isBackfill) backfillCompleted = true;
           }
           const prevCovered = sameCred && prevTrade?.coveredFromMs ? prevTrade.coveredFromMs : 0;
-          const nextCovered = prevCovered > 0 ? Math.min(prevCovered, lookbackStartMs) : lookbackStartMs;
+          const nextCovered = prevCovered > 0 ? Math.min(prevCovered, from) : from;
           store.upsertCursor({
             streamKey: tradeKey,
             strategy: target.strategy,
             venue: 'binance',
             accountRef: `asset:binance(${scope})`,
             walletHash: null,
-            cursorMs: Math.max(maxTs, completedUpToMs, nowMs),
+            cursorMs: Math.max(completedUpToMs, nowMs),
             coveredFromMs: nextCovered,
             cursorBlock: 0,
             lastAttemptAt: nowMs,
@@ -489,7 +464,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
             credentialRev,
           });
         } catch (error) {
-          if (signal?.aborted) return;
+          if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return;
           if (error instanceof InvalidSymbolSkip) {
             symbolInvalidForScope = true;
             store.upsertCursor({
@@ -594,10 +569,10 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
             });
             return;
           }
-          if (error instanceof BudgetTruncatedError) {
+          if (error instanceof BudgetTruncatedError || signal?.aborted) {
             const prevCovered = sameCred && prevTrade?.coveredFromMs ? prevTrade.coveredFromMs : 0;
             const nextCovered = backfillCompleted
-              ? (prevCovered > 0 ? Math.min(prevCovered, lookbackStartMs) : lookbackStartMs)
+              ? (prevCovered > 0 ? Math.min(prevCovered, from) : from)
               : prevCovered;
             store.upsertCursor({
               streamKey: tradeKey,
@@ -605,7 +580,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               venue: 'binance',
               accountRef: `asset:binance(${scope})`,
               walletHash: null,
-              cursorMs: Math.max(maxTs, completedUpToMs),
+              cursorMs: completedUpToMs,
               coveredFromMs: nextCovered,
               cursorBlock: 0,
               lastAttemptAt: nowMs,
@@ -625,8 +600,9 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               venue: 'binance',
               accountRef: `asset:binance(${scope})`,
               walletHash: null,
-              cursorMs: prevTrade?.cursorMs ?? 0,
-              coveredFromMs: prevTrade?.coveredFromMs ?? 0,
+              cursorMs: completedUpToMs,
+              coveredFromMs: backfillCompleted && completedUpToMs > 0
+                ? Math.min(prevTrade?.coveredFromMs || from, from) : prevTrade?.coveredFromMs ?? 0,
               cursorBlock: 0,
               lastAttemptAt: nowMs,
               lastSuccessAt: prevTrade?.lastSuccessAt ?? null,
@@ -649,17 +625,16 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
       if (!prevFund || prevFund.cooldownUntil <= now()) {
         const fundAttemptAt = now();
         const sameCred = prevFund?.credentialRev === credentialRev;
-        const windows = computeTimeWindows(prevFund, lookbackStartMs, fundAttemptAt, sameCred);
+        const { from, windows } = timeWindows(store, sameCred ? prevFund : null, lookbackStartMs, fundAttemptAt);
         const budget = { used: 0 };
-        let maxTs = sameCred ? (prevFund?.cursorMs ?? 0) : 0;
         let completedUpToMs = sameCred ? (prevFund?.cursorMs ?? 0) : 0;
         let backfillCompleted = !windows.some(w => w.isBackfill);
         let savedCount = 0;
 
         try {
           for (const win of windows) {
-            for (let winStart = win.start; winStart < win.end; winStart += WEEK_MS) {
-              if (signal?.aborted) return;
+            for (let winStart = win.start; winStart <= win.end; winStart += WEEK_MS) {
+              signal?.throwIfAborted();
               const winEnd = Math.min(win.end, winStart + WEEK_MS - 1);
               const rawRows = await fetchBinanceRange(
                 credential,
@@ -679,28 +654,29 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
                 const row = parseBinanceFunding(raw, target.strategy, scope, target.symbol, credentialRev);
                 if (row) {
                   parsed.push(row);
-                  if (row.tsMs > maxTs) maxTs = row.tsMs;
                 }
               }
               if (parsed.length > 0) {
                 store.upsertVenueFunding(parsed);
                 savedCount += parsed.length;
               }
-              if (!win.isBackfill && winEnd > completedUpToMs) {
+              if (win.isBackfill && prevFund) {
+                savePrefix(store, prevFund, from, winEnd < win.end ? winEnd : null);
+              } else if (winEnd > completedUpToMs) {
                 completedUpToMs = winEnd;
               }
             }
             if (win.isBackfill) backfillCompleted = true;
           }
           const prevCovered = sameCred && prevFund?.coveredFromMs ? prevFund.coveredFromMs : 0;
-          const nextCovered = prevCovered > 0 ? Math.min(prevCovered, lookbackStartMs) : lookbackStartMs;
+          const nextCovered = prevCovered > 0 ? Math.min(prevCovered, from) : from;
           store.upsertCursor({
             streamKey: fundKey,
             strategy: target.strategy,
             venue: 'binance',
             accountRef: `asset:binance(${scope})`,
             walletHash: null,
-            cursorMs: Math.max(maxTs, completedUpToMs, fundAttemptAt),
+            cursorMs: Math.max(completedUpToMs, fundAttemptAt),
             coveredFromMs: nextCovered,
             cursorBlock: 0,
             lastAttemptAt: fundAttemptAt,
@@ -713,7 +689,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
             credentialRev,
           });
         } catch (error) {
-          if (signal?.aborted) return;
+          if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return;
           if (error instanceof InvalidSymbolSkip) {
             store.upsertCursor({
               streamKey: fundKey,
@@ -799,10 +775,10 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
             });
             return;
           }
-          if (error instanceof BudgetTruncatedError) {
+          if (error instanceof BudgetTruncatedError || signal?.aborted) {
             const prevCovered = sameCred && prevFund?.coveredFromMs ? prevFund.coveredFromMs : 0;
             const nextCovered = backfillCompleted
-              ? (prevCovered > 0 ? Math.min(prevCovered, lookbackStartMs) : lookbackStartMs)
+              ? (prevCovered > 0 ? Math.min(prevCovered, from) : from)
               : prevCovered;
             store.upsertCursor({
               streamKey: fundKey,
@@ -810,7 +786,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               venue: 'binance',
               accountRef: `asset:binance(${scope})`,
               walletHash: null,
-              cursorMs: Math.max(maxTs, completedUpToMs),
+              cursorMs: completedUpToMs,
               coveredFromMs: nextCovered,
               cursorBlock: 0,
               lastAttemptAt: fundAttemptAt,
@@ -830,8 +806,9 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               venue: 'binance',
               accountRef: `asset:binance(${scope})`,
               walletHash: null,
-              cursorMs: prevFund?.cursorMs ?? 0,
-              coveredFromMs: prevFund?.coveredFromMs ?? 0,
+              cursorMs: completedUpToMs,
+              coveredFromMs: backfillCompleted && completedUpToMs > 0
+                ? Math.min(prevFund?.coveredFromMs || from, from) : prevFund?.coveredFromMs ?? 0,
               cursorBlock: 0,
               lastAttemptAt: fundAttemptAt,
               lastSuccessAt: prevFund?.lastSuccessAt ?? null,

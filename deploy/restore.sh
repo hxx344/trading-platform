@@ -1196,7 +1196,13 @@ ensure_services_stopped
 # Pre-restore live snapshot (0700 root:root) before modifying any production file
 if [[ -z "$PRE_RESTORE_DIR" ]]; then
   archive_dir=$(dirname -- "$(realpath -m -- "$ARCHIVE")")
-  PRE_RESTORE_DIR="$archive_dir/pre-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+  base_pre_dir="$archive_dir/pre-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+  PRE_RESTORE_DIR="$base_pre_dir"
+  pre_seq=1
+  while [[ -e "$PRE_RESTORE_DIR" || -L "$PRE_RESTORE_DIR" ]]; do
+    PRE_RESTORE_DIR="${base_pre_dir}-${pre_seq}"
+    pre_seq=$((pre_seq + 1))
+  done
 fi
 check_no_overlap_with_prod "$PRE_RESTORE_DIR" '恢复前现场备份目录'
 [[ ! -e "$PRE_RESTORE_DIR" ]] || fail "恢复前现场备份目录已存在，请指定新目录：$PRE_RESTORE_DIR"

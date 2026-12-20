@@ -66,28 +66,41 @@ export function liveAllowed(flags: Flags, phrase: string): boolean {
 const ADDRESS = /0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
 /** Hex runs of 32 bytes or more: signatures, keys and hashes echoed inside messages. */
 const LONG_HEX = /(?:0x)?[0-9a-fA-F]{64,}/g;
-const SECRET_KEYS = /^(signature|apiKey|api_key|secret|apiSecret|private_?key|ips|note|userID|uid|parentUid|inviterID|kycLevel|kycRegion|accountId|email|subAccountName)$/i;
+const SECRET_KEYS = /^(signature|sign|apiKey|api_key|secret|apiSecret|private_?key|token|access_?token|refresh_?token|passphrase|password|cookie|authorization|listen_?key|ips|note|userID|uid|parentUid|inviterID|kycLevel|kycRegion|accountId|email|subAccountName)$/i;
 
 const registered: string[] = [];
 /** Values that must never reach the console or a report, in whatever text they turn up. */
 export function registerSecrets(...values: string[]): void {
-  for (const value of values) if (typeof value === 'string' && value.length >= 6) registered.push(value);
+  for (const value of values) {
+    if (typeof value === 'string' && value.length >= 6 && !registered.includes(value)) registered.push(value);
+  }
 }
 
 /** Copy of a value safe to hand back: secrets removed, wallet addresses shortened to first and last four digits. */
 export function redact(value: unknown, secrets: readonly string[] = []): unknown {
-  const known = [...registered, ...secrets.filter(secret => typeof secret === 'string' && secret.length >= 6)];
+  const known = Array.from(new Set([
+    ...registered,
+    ...secrets.filter(secret => typeof secret === 'string' && secret.length >= 6),
+  ])).sort((a, b) => b.length - a.length);
   const clean = (text: string): string => {
     let out = text;
     for (const secret of known) out = out.split(secret).join('[已隐去]');
     return out.replace(LONG_HEX, '[已隐去]').replace(ADDRESS, address => address.slice(0, 6) + '…' + address.slice(-4));
   };
+  const seen = new WeakSet<object>();
   const walk = (node: unknown, depth: number): unknown => {
     if (typeof node === 'string') return clean(node);
+    if (typeof node === 'bigint') return node.toString();
     if (node === null || typeof node !== 'object') return node;
+    if (seen.has(node)) return '[循环引用]';
     if (depth > 12) return '[嵌套过深]';
-    if (Array.isArray(node)) return node.map(item => walk(item, depth + 1));
-    return Object.fromEntries(Object.entries(node).map(([key, item]) => [clean(key), SECRET_KEYS.test(key) ? '[已隐去]' : walk(item, depth + 1)]));
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) return node.map(item => walk(item, depth + 1));
+      return Object.fromEntries(Object.entries(node).map(([key, item]) => [clean(key), SECRET_KEYS.test(key) ? '[已隐去]' : walk(item, depth + 1)]));
+    } finally {
+      seen.delete(node);
+    }
   };
   return walk(value, 0);
 }
@@ -135,12 +148,14 @@ export async function exchange(url: string, init: { method: 'GET' | 'POST'; head
   } finally { clearTimeout(timer); }
 }
 
-let interrupted = false, honorInterrupt = true;
+let interrupted = false, honorInterrupt = true, watchingSignals = false;
 /**
  * First Ctrl-C or SIGTERM: the run stops at its next request or wait and goes through its normal
  * wind-down (which still talks to the venue); a second one ends the process at once.
  */
 export function watchSignals(): void {
+  if (watchingSignals) return;
+  watchingSignals = true;
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => {
     if (interrupted) { process.stderr.write('再次收到中断信号，立即退出；请在交易所核对残留\n'); process.exit(2); }
     interrupted = true;

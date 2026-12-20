@@ -25,7 +25,7 @@ import { historyPage } from './history.ts';
 import { modules, moduleViews, fundingParams, fundingProperties, fundingSummary } from './modules.ts';
 import { portfolioAnalysis } from './portfolio.ts';
 import { dexAnalysis } from './dex-analysis.ts';
-import { requestBudget } from './budget.ts';
+import { parseRetryAfterSeconds, requestBudget } from './budget.ts';
 import { QUOTE_MARKETS, SNAPSHOT_PATHS, SNAPSHOT_GROUPS, SNAPSHOT_GROUP_IDS, createSnapshot, type SnapshotGroupId } from './snapshot.ts';
 import {
   BUDGET_BYTES,
@@ -122,7 +122,13 @@ async function readBoundedText(response: Response, maxBytes: number, signal?: Ab
     }
   }
   if (typeof response.body?.getReader !== 'function') {
-    const text = await response.text().catch(() => '');
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (error) {
+      if (error instanceof PlatformError) throw error;
+      throw new PlatformError(signal?.aborted ? '无法连接平台：超时' : `无法读取平台应答：${error instanceof Error ? error.message : String(error)}`);
+    }
     if (Buffer.byteLength(text, 'utf8') > maxBytes) {
       throw new PlatformError('平台应答超过大小上限', 413);
     }
@@ -147,7 +153,7 @@ async function readBoundedText(response: Response, maxBytes: number, signal?: Ab
     }
   } catch (error) {
     if (error instanceof PlatformError) throw error;
-    return '';
+    throw new PlatformError(signal?.aborted ? '无法连接平台：超时' : `无法读取平台应答：${error instanceof Error ? error.message : String(error)}`);
   } finally {
     signal?.removeEventListener('abort', cancel);
     if (!finished) cancel();
@@ -249,8 +255,7 @@ export function platformGet({ base, token }: { base: URL; token: string }, fetch
         throw unauthorized();
       }
       if (response.status === 429) {
-        const delay = Number(response.headers.get('retry-after'));
-        budget.pause(path, Number.isFinite(delay) && delay > 0 ? delay : 5);
+        budget.pause(path, parseRetryAfterSeconds(response.headers.get('retry-after')));
       }
       if (response.status === 304 && cached !== undefined) {
         await response.body?.cancel();
@@ -270,9 +275,9 @@ export function platformGet({ base, token }: { base: URL; token: string }, fetch
       }
       const errObj = body !== null && typeof body === 'object' ? body as { message?: unknown; code?: unknown } : null;
       const reason = typeof errObj?.message === 'string' ? errObj.message : `HTTP ${response.status}`;
-      const wait = Number(response.headers.get('retry-after'));
-      const hint = response.status === 429 ? `（请 ${wait > 0 ? wait : 5} 秒后重试）` : response.status === 413 ? '（缩小 limit 或时间范围）' : '';
-      throw new PlatformError(`平台拒绝 ${path}：${response.status} ${reason}${hint}`, response.status, Number.isFinite(wait) && wait > 0 ? wait : null, typeof errObj?.code === 'string' ? errObj.code : null);
+      const wait = response.status === 429 ? parseRetryAfterSeconds(response.headers.get('retry-after')) : null;
+      const hint = response.status === 429 ? `（请 ${wait} 秒后重试）` : response.status === 413 ? '（缩小 limit 或时间范围）' : '';
+      throw new PlatformError(`平台拒绝 ${path}：${response.status} ${reason}${hint}`, response.status, wait, typeof errObj?.code === 'string' ? errObj.code : null);
     } finally {
       release();
     }
@@ -413,6 +418,10 @@ function invalidate(get: Get) {
   snapshots.delete(get);
   analysisConnections.delete(get);
 }
+function purgeCache(get: Get) {
+  if (get.clearCache) get.clearCache();
+  else invalidate(get);
+}
 const snapshots = new WeakMap<Get, ReturnType<typeof createSnapshot>>();
 export function snapshotFor(get: Get, now: () => number = Date.now): ReturnType<typeof createSnapshot> {
   let built = snapshots.get(get);
@@ -422,7 +431,7 @@ export function snapshotFor(get: Get, now: () => number = Date.now): ReturnType<
       try { return { ok: true, value: get.recent?.(path) ?? await get(path) }; }
       catch (error) {
         if (error instanceof PlatformError && error.status !== 401) return { ok: false, message: error.message, rateLimited: error.status === 429 };
-        if (error instanceof PlatformError && generation(get) === version) invalidate(get);
+        if (error instanceof PlatformError && generation(get) === version) purgeCache(get);
         throw error;
       }
     }, now, get.budget?.reuseMs);
@@ -478,7 +487,7 @@ export function projectLiveView(raw: unknown, tradesLimit: number): unknown {
   const includeMore = hasMore || overflowFilled.length > 0;
   const moreBudget = tradesLimit === 0 ? 0 : Math.max(0, tradesLimit - filledShown);
   const shownMore = includeMore ? combinedMore.slice(0, moreBudget).map(compactLiveTrade) : undefined;
-  return {
+  const projected: Record<string, unknown> = {
     ...rest,
     tradesTotal: rawTrades.length,
     tradesShown: shownTrades.length,
@@ -487,6 +496,15 @@ export function projectLiveView(raw: unknown, tradesLimit: number): unknown {
     trades: shownTrades,
     ...(shownMore !== undefined && { tradedMore: shownMore }),
   };
+  if (Buffer.byteLength(JSON.stringify(projected)) <= BUDGET_BYTES) return projected;
+  let current = projected;
+  if (shownMore !== undefined && shownMore.length > 0) {
+    const { tradedMore: _more, ...withoutMore } = current;
+    current = fitArrayBudget(withoutMore, 'tradedMore', shownMore, BUDGET_BYTES, { shownKey: 'tradedMoreShown' });
+    if (Buffer.byteLength(JSON.stringify(current)) <= BUDGET_BYTES) return current;
+  }
+  const { trades: _trades, ...withoutTrades } = current;
+  return fitArrayBudget(withoutTrades, 'trades', shownTrades, BUDGET_BYTES, { shownKey: 'tradesShown' });
 }
 
 /** view=scalp 的应答预算：留出余量给别的字段，超过就先收紧在途持仓的订单，再从最旧的成交明细起减。 */
@@ -759,19 +777,19 @@ export function projectArbView(raw: unknown, opts: { symbol?: string; includeCat
   if (opts.symbol !== undefined) {
     const target = upgradeKey(opts.symbol) ?? opts.symbol;
     const matched = all.filter(candidate => isPlainObject(candidate) && candidate.key === target);
-    return { ...rest, candidatesTotal: all.length, filteredSymbol: target, candidates: matched };
+    return fitArrayBudget({ ...rest, candidatesTotal: all.length, filteredSymbol: target }, 'candidates', matched, BUDGET_BYTES);
   }
   if (opts.includeCatalog) {
-    return { ...rest, candidatesTotal: all.length, sparkOmitted: true, candidates: all.map(stripArbSpark) };
+    const stripped = all.map(stripArbSpark);
+    return fitArrayBudget({ ...rest, candidatesTotal: all.length, sparkOmitted: true }, 'candidates', stripped, BUDGET_BYTES);
   }
   const selected = all.filter(isActiveArbCandidate).map(stripArbSpark);
-  return {
+  return fitArrayBudget({
     ...rest,
     candidatesTotal: all.length,
     candidatesOmitted: all.length - selected.length,
     sparkOmitted: true,
-    candidates: selected,
-  };
+  }, 'candidates', selected, BUDGET_BYTES);
 }
 
 const ASSET_POSITIONS_BUDGET_BYTES = 90 * 1024;
@@ -1106,15 +1124,26 @@ function projectChainArb(raw: unknown, limitPerVenue: number): unknown {
 }
 
 function projectPerpetualPaper(raw: unknown, includeSamples: boolean): unknown {
-  if (!isPlainObject(raw) || includeSamples) return raw;
+  if (!isPlainObject(raw)) return raw;
   const stripSamples = (item: unknown) => {
     if (!isPlainObject(item) || !Array.isArray(item.samples)) return item;
     const { samples, ...rest } = item;
     return { ...rest, samplesCount: samples.length };
   };
-  const next: Record<string, unknown> = { ...raw };
-  for (const key of ['positions', 'closed', 'history', 'items']) {
-    if (Array.isArray(next[key])) next[key] = (next[key] as unknown[]).map(stripSamples);
+  let next: Record<string, unknown> = { ...raw };
+  if (!includeSamples) {
+    for (const key of ['positions', 'closed', 'history', 'items']) {
+      if (Array.isArray(next[key])) next[key] = (next[key] as unknown[]).map(stripSamples);
+    }
+  }
+  if (Buffer.byteLength(JSON.stringify(next)) <= BUDGET_BYTES) return next;
+  for (const key of ['history', 'closed', 'items', 'positions']) {
+    const list = next[key];
+    if (Array.isArray(list) && list.length > 0) {
+      const { [key]: _ignored, ...rest } = next;
+      next = fitArrayBudget(rest, key, list, BUDGET_BYTES);
+      if (Buffer.byteLength(JSON.stringify(next)) <= BUDGET_BYTES) return next;
+    }
   }
   return next;
 }
@@ -1739,9 +1768,14 @@ export const TOOLS: readonly Tool[] = [
         const field = Array.isArray(result.trades) ? 'trades' : 'runs';
         const { [field]: entries, ...rest } = result;
         if (Array.isArray(entries)) {
-          const budget = BUDGET_BYTES - Buffer.byteLength(JSON.stringify(header));
+          const budget = Math.max(256, BUDGET_BYTES - Buffer.byteLength(JSON.stringify(header)));
           // Trades are oldest first, grid runs are sorted by descending net profit.
-          return { ...header, result: fitArrayBudget(rest, field, entries, budget, { fromEnd: field === 'trades' }) };
+          let fitted = fitArrayBudget(rest, field, entries, budget, { fromEnd: field === 'trades' });
+          if (Array.isArray(fitted.gaps) && Buffer.byteLength(JSON.stringify({ ...header, result: fitted })) > OUTPUT_MAX_BYTES) {
+            const { gaps, ...withoutGaps } = fitted;
+            fitted = fitArrayBudget(withoutGaps, 'gaps', gaps, budget, { fromEnd: true });
+          }
+          return { ...header, result: fitted };
         }
       }
       return { ...header, result };
@@ -2022,7 +2056,7 @@ export async function handle(message: Message, get: Get, scopes: () => Promise<r
         verify(get, version);
         return reply({ content: [{ type: 'text', text: toolText(result, tool.outputHint) }] });
       } catch (error) {
-        if (error instanceof PlatformError && error.status === 401 && version === generation(get)) invalidate(get);
+        if (error instanceof PlatformError && error.status === 401 && version === generation(get)) purgeCache(get);
         if (error instanceof ToolInputError || error instanceof PlatformError) return reply({ content: [{ type: 'text', text: error.message }], isError: true });
         return reply({ content: [{ type: 'text', text: `工具出错：${error instanceof Error ? error.message : String(error)}` }], isError: true });
       }
@@ -2069,7 +2103,7 @@ export function tokenScopes(get: Get, now: () => number = Date.now): () => Promi
         oldUntil = now() + OLD_PLATFORM_RETRY_MS;
         return null;
       }
-      if (error instanceof PlatformError && error.status === 401 && generation(get) === version) invalidate(get);
+      if (error instanceof PlatformError && error.status === 401 && generation(get) === version) purgeCache(get);
       if (generation(get) > 0 || (error instanceof PlatformError && error.status !== 0)) throw error;
       return null;
     }

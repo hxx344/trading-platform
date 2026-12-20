@@ -531,8 +531,9 @@ def cmd_scan_group(args):
                 if any(ord(ch) < 32 or ord(ch) == 127 for ch in sec_file):
                     raise RuntimeError("config.json 中的 secretsFile 包含控制字符")
                 norm_dir = os.path.normpath(src_dir)
-                norm_sec = os.path.normpath(sec_file)
-                if os.path.dirname(norm_sec) == norm_dir:
+                raw_sec = os.path.normpath(sec_file)
+                norm_sec = raw_sec if os.path.isabs(raw_sec) else os.path.normpath(os.path.join(norm_dir, raw_sec))
+                if os.path.realpath(os.path.dirname(norm_sec)) == os.path.realpath(norm_dir):
                     sec_name = os.path.basename(norm_sec)
                     if (
                         sec_name not in wanted

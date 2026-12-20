@@ -78,19 +78,55 @@ export function fitArrayBudget<T>(
   maxBytes = BUDGET_BYTES,
   { fromEnd = false, trimmedKey = `${field}TrimmedForSize`, shownKey = `${field}Shown` }: { fromEnd?: boolean; trimmedKey?: string; shownKey?: string } = {},
 ): Record<string, unknown> {
-  const full = { ...base, [field]: items };
-  if (Buffer.byteLength(JSON.stringify(full)) <= maxBytes) return full;
-  let lo = 0;
-  let hi = items.length;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    const slice = fromEnd ? items.slice(items.length - mid) : items.slice(0, mid);
-    const candidate = { ...base, [shownKey]: slice.length, [trimmedKey]: items.length, [field]: slice };
-    if (Buffer.byteLength(JSON.stringify(candidate)) <= maxBytes) lo = mid;
-    else hi = mid - 1;
+  const total = items.length;
+  const baseEmptyBytes = Buffer.byteLength(JSON.stringify({ ...base, [field]: [] }));
+  if (total === 0) {
+    return baseEmptyBytes <= maxBytes
+      ? { ...base, [field]: items }
+      : { ...base, [shownKey]: 0, [trimmedKey]: 0, [field]: [] };
   }
-  const kept = fromEnd ? items.slice(items.length - lo) : items.slice(0, lo);
-  return { ...base, [shownKey]: kept.length, [trimmedKey]: items.length, [field]: kept };
+  const trimZeroBytes = Buffer.byteLength(JSON.stringify({ ...base, [shownKey]: 0, [trimmedKey]: total, [field]: [] }));
+  const minEnvelope = Math.min(baseEmptyBytes, trimZeroBytes);
+  const prefixContentBytes: number[] = [];
+  let contentBytes = 0;
+  let scannedAll = true;
+  for (let count = 0; count < total; count++) {
+    const item = fromEnd ? items[total - 1 - count] : items[count];
+    const itemBytes = Buffer.byteLength(JSON.stringify(item) ?? 'null') + (count > 0 ? 1 : 0);
+    if (minEnvelope + contentBytes + itemBytes > maxBytes) {
+      scannedAll = false;
+      break;
+    }
+    contentBytes += itemBytes;
+    prefixContentBytes.push(contentBytes);
+  }
+  if (scannedAll && baseEmptyBytes + contentBytes <= maxBytes) {
+    return { ...base, [field]: items };
+  }
+  let count = prefixContentBytes.length;
+  while (count > 0) {
+    const est = trimZeroBytes - 1 + String(count).length + prefixContentBytes[count - 1]!;
+    if (est <= maxBytes) break;
+    count--;
+  }
+  const build = (n: number): Record<string, unknown> => {
+    const kept = fromEnd ? items.slice(total - n) : items.slice(0, n);
+    return { ...base, [shownKey]: kept.length, [trimmedKey]: total, [field]: kept };
+  };
+  const exactEnvelope = !Object.hasOwn(base, shownKey)
+    && !Object.hasOwn(base, trimmedKey)
+    && shownKey !== field
+    && trimmedKey !== field
+    && shownKey !== trimmedKey;
+  if (exactEnvelope) {
+    return build(count);
+  }
+  let candidate = build(count);
+  while (count > 0 && Buffer.byteLength(JSON.stringify(candidate)) > maxBytes) {
+    count--;
+    candidate = build(count);
+  }
+  return candidate;
 }
 
 export interface VarScreenerToolDeps {

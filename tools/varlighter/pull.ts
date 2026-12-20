@@ -27,24 +27,63 @@ const LOCK_WAIT_MS = 10 * 60_000;
  * The `t` of the file's last line, reading only its tail; 0 for a missing or empty file. A last line without its newline
  * (a pull killed while appending) is cut off first, so the next pull writes it again whole.
  */
+const MAX_TAIL_LINE_BYTES = 16 * 1024 * 1024;
+
 export function lastSampleAt(file: string, symbol?: string): number {
   if (!existsSync(file)) return 0;
   const fd = openSync(file, 'r+');
   try {
     const size = fstatSync(fd).size;
     if (size === 0) return 0;
-    const length = Math.min(size, 256 * 1024), buffer = Buffer.alloc(length);
-    readSync(fd, buffer, 0, length, size - length);
-    let tail = buffer, completeSize = size;
-    if (buffer[length - 1] !== 0x0a) {
-      const end = buffer.lastIndexOf(0x0a);
-      if (end < 0 && length < size) throw new Error(`${file} 的最后一行过长或已损坏：删除最后一行后重试`);
-      completeSize = size - length + end + 1;
-      tail = buffer.subarray(0, end + 1);
+    let windowBytes = Math.min(size, 256 * 1024);
+    let tail: Buffer;
+    let completeSize = size;
+    for (;;) {
+      const offset = size - windowBytes;
+      const buffer = Buffer.alloc(windowBytes);
+      readSync(fd, buffer, 0, windowBytes, offset);
+      if (buffer[windowBytes - 1] !== 0x0a) {
+        const end = buffer.lastIndexOf(0x0a);
+        if (end < 0) {
+          if (offset === 0) {
+            completeSize = 0;
+            tail = buffer.subarray(0, 0);
+            break;
+          }
+          if (windowBytes >= MAX_TAIL_LINE_BYTES) {
+            throw new Error(`${file} 的最后一行过长或已损坏：删除最后一行后重试`);
+          }
+          windowBytes = Math.min(size, Math.min(MAX_TAIL_LINE_BYTES, windowBytes * 2));
+          continue;
+        }
+        completeSize = offset + end + 1;
+        tail = buffer.subarray(0, end + 1);
+      } else {
+        completeSize = size;
+        tail = buffer;
+      }
+      let trimEnd = tail.length;
+      while (trimEnd > 0 && (tail[trimEnd - 1] === 0x0a || tail[trimEnd - 1] === 0x0d || tail[trimEnd - 1] === 0x20 || tail[trimEnd - 1] === 0x09)) {
+        trimEnd--;
+      }
+      if (trimEnd === 0 && offset > 0 && windowBytes < Math.min(size, MAX_TAIL_LINE_BYTES)) {
+        windowBytes = Math.min(size, Math.min(MAX_TAIL_LINE_BYTES, windowBytes * 2));
+        continue;
+      }
+      const prevNl = trimEnd > 0 ? tail.lastIndexOf(0x0a, trimEnd - 1) : -1;
+      if (prevNl < 0 && offset > 0) {
+        if (windowBytes >= MAX_TAIL_LINE_BYTES) {
+          throw new Error(`${file} 的最后一行过长或已损坏：删除最后一行后重试`);
+        }
+        windowBytes = Math.min(size, Math.min(MAX_TAIL_LINE_BYTES, windowBytes * 2));
+        continue;
+      }
+      tail = prevNl >= 0 ? tail.subarray(prevNl + 1, trimEnd) : tail.subarray(0, trimEnd);
+      break;
     }
-    const last = tail.toString('utf8').split('\n').filter(line => line.trim()).at(-1);
+    const last = tail.toString('utf8').trim();
     let t = 0;
-    if (last !== undefined) {
+    if (last.length > 0) {
       let sample: { symbol?: unknown; t?: unknown } | undefined;
       try { sample = JSON.parse(last); } catch { /* reported below */ }
       if (typeof sample?.t !== 'number' || !Number.isSafeInteger(sample.t)) throw new Error(`${file} 的最后一行不是有效的样本：删除最后一行后重试`);
@@ -177,9 +216,15 @@ async function pullPages<P extends { rows: unknown[]; next: number | null }>(fil
     onPage(page, after);
     const last = page.next === null;
     if (last && page.rows.length) {
-      const exact = await read(after, page.rows.length);
+      let want = page.rows.length;
+      let exact = await read(after, want);
       onPage(exact, after);
-      if (exact.next === null) break;   // rows dropped in between: read from the same cursor next time
+      while (exact.next === null && exact.rows.length > 0 && exact.rows.length < want) {
+        want = exact.rows.length;
+        exact = await read(after, want);
+        onPage(exact, after);
+      }
+      if (exact.next === null) break;   // all remaining rows dropped in between: read from the same cursor next time
       page = exact;
     }
     if (page.next === null) break;
@@ -236,7 +281,7 @@ async function pullSignals(get: Get, dir: string, sleep: (seconds: number) => Pr
       const local = lastLine(file) as { t?: unknown } | null;
       const oldest = (await patient(get, '/api/varlighter/signals?after=0&limit=1', sleep) as SignalsView).rows[0];
       if (oldest && oldest.id <= tail.after && typeof local?.t === 'number' && oldest.t > local.t) {
-        const seen = new Set<string>(), key = (row: { id?: unknown; t?: unknown; pair?: unknown }) => JSON.stringify([row.id, row.t, row.pair]);
+        const seen = new Set<string>(), key = (row: { id?: unknown; t?: unknown; symbol?: unknown; pair?: unknown }) => JSON.stringify([row.id, row.t, row.symbol ?? row.pair]);
         for (const line of readFileSync(file, 'utf8').split('\n')) if (line.trim()) seen.add(key(JSON.parse(line) as object));
         const old = tail.after;
         keep = row => row.id > old || !seen.has(key(row));
@@ -301,6 +346,7 @@ export async function pull({ get, dir: root, symbols = [], enabled = false, tick
         if (!checked && after > 0 && page.firstAt !== null && page.firstAt > after) gap = { from: after, to: page.firstAt };
         checked = true;
         // Keyed by the server's column names, so a client a version apart keeps every field it knows.
+        const prevAfter = after;
         const lines: string[] = [];
         for (const row of page.rows) {
           const sample = Object.fromEntries(page.columns.map((column, index) => [column, row[index] ?? null])) as { symbol: unknown; t: number };
@@ -310,7 +356,12 @@ export async function pull({ get, dir: root, symbols = [], enabled = false, tick
           after = sample.t;
         }
         if (lines.length) { appendFileSync(file, `${lines.join('\n')}\n`); added += lines.length; }
-        if (page.next === null || !lines.length) break;
+        if (page.next === null) break;
+        const nextCursor = Math.max(after, page.next);
+        if (!(nextCursor > prevAfter) || !page.rows.length) {
+          throw new Error(`平台返回的样本分页游标没有前进（${prevAfter} → ${page.next}）`);
+        }
+        after = nextCursor;
       }
       log(`${symbol}：新增 ${added} 条，最新 ${after ? new Date(after).toISOString() : '无'}${gap ? `；服务器已不保留 ${new Date(gap.from).toISOString()} 到 ${new Date(gap.to).toISOString()} 的样本，本机这段为空` : ''}`);
       return { symbol, added, last: after || null, file, gap };

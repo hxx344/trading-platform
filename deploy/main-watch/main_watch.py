@@ -7,7 +7,7 @@
 
 来源：project-aggregation 的 tools/main-watch/main_watch.py（提交 7745181），说明见 docs/watch.md。
 """
-import argparse, base64, hashlib, hmac, http.server, io, ipaddress, json, os, re, socket, sys, threading, time, urllib.error, urllib.request
+import argparse, base64, hashlib, hmac, http.server, io, ipaddress, json, math, os, re, socket, sys, threading, time, urllib.error, urllib.request
 from collections import deque
 from functools import partial
 from multiprocessing import get_context
@@ -76,9 +76,13 @@ def loopback(host):
 
 def target_ok(target):
     parts = urlsplit(target)
+    if parts.fragment:
+        return False
     try:
         port = parts.port
     except ValueError:
+        return False
+    if port is not None and not 1 <= port <= 65535:
         return False
     if parts.scheme == 'tcp':
         return bool(parts.hostname) and port is not None and parts.path in ('', '/') and not parts.query
@@ -229,20 +233,29 @@ def heartbeat_error(path, now, listen, timeout):
     try:
         with open(path, encoding='utf-8') as handle:
             beat = json.load(handle)
+        if not isinstance(beat, dict):
+            raise TypeError
         received, ready, detail = beat['received_at'], beat['ready'], beat['detail']
-        if not isinstance(received, (int, float)) or isinstance(received, bool) or not isinstance(ready, bool):
+        if (not isinstance(received, (int, float)) or isinstance(received, bool)
+                or not math.isfinite(received) or not isinstance(ready, bool)
+                or (detail is not None and not isinstance(detail, str))):
             raise TypeError
     except FileNotFoundError:
         beat = None
     except (OSError, ValueError, KeyError, TypeError):
         return '心跳记录损坏，等待下一次心跳覆盖'
-    if beat is None or now - received > HEARTBEAT_STALE:
-        reason = '尚未收到主服务器心跳' if beat is None else f'已 {int(now - received)} 秒未收到主服务器心跳'
+    if beat is None or received > now + HEARTBEAT_SKEW or now - received > HEARTBEAT_STALE:
+        if beat is None:
+            reason = '尚未收到主服务器心跳'
+        elif received > now + HEARTBEAT_SKEW:
+            reason = '主服务器心跳时间超前，等待下一次有效心跳'
+        else:
+            reason = f'已 {int(now - received)} 秒未收到主服务器心跳'
         host, port = local_address(listen)
         if probe(f'tcp://[{host}]:{port}' if ':' in host else f'tcp://{host}:{port}', min(timeout, 3)) is not None:
             reason += '（本机心跳接收服务未运行）'
         return reason
-    return None if ready else f'主服务器自检未就绪：{detail}'[:200]
+    return None if ready else f'主服务器自检未就绪：{detail or ""}'[:200]
 
 
 def check(heartbeat, path, listen, target, timeout):
@@ -338,7 +351,10 @@ def serve(config, state_dir, log, ready=None):
     path = os.path.join(state_dir, HEARTBEAT_FILE)
     try:
         with open(path, encoding='utf-8') as handle:
-            last = [int(json.load(handle)['sent_at'])]
+            saved = json.load(handle)
+        saved_sent = saved['sent_at'] if isinstance(saved, dict) else None
+        max_sent = int((time.time() + HEARTBEAT_SKEW) * 1000)
+        last = [saved_sent if type(saved_sent) is int and 0 < saved_sent <= max_sent else 0]
     except (OSError, ValueError, KeyError, TypeError):
         last = [0]
     lock = threading.Lock()
@@ -571,7 +587,7 @@ def send(config, text, timeout=SEND_TIMEOUT):
 
 
 def duration(seconds):
-    seconds = int(seconds)
+    seconds = max(0, int(seconds))
     if seconds >= 3600:
         return f'{seconds // 3600}小时{seconds % 3600 // 60}分'
     return f'{max(seconds // 60, 1)}分钟'
@@ -583,9 +599,20 @@ def fresh():
 
 def entry_of(value):
     """状态文件损坏或字段类型不对时，从初始状态重新计数，不让单个条目拖垮整轮巡检。"""
-    entry = {**fresh(), **value} if isinstance(value, dict) else fresh()
-    numeric = all(isinstance(entry[key], (int, float)) and not isinstance(entry[key], bool) for key in ('fails', 'last_alert', 'since'))
-    if not (numeric and isinstance(entry['alerted'], bool) and isinstance(entry.get('recovery', ''), str)):
+    if not isinstance(value, dict):
+        return fresh()
+    entry = {**fresh(), **value}
+    numeric = all(
+        isinstance(entry[key], (int, float))
+        and not isinstance(entry[key], bool)
+        and math.isfinite(entry[key])
+        and entry[key] >= 0
+        for key in ('fails', 'last_alert', 'since')
+    )
+    if not (numeric and isinstance(entry['fails'], int) and isinstance(entry['alerted'], bool)
+            and isinstance(entry.get('recovery', ''), str)):
+        return fresh()
+    if entry['alerted'] and entry['fails'] <= 0:
         return fresh()
     return entry
 
@@ -596,7 +623,8 @@ def apply_results(config, state, now, stamp, results, send_fn, log):
         entry = state[target]
         if error is None:
             if entry['alerted']:
-                recovered.append((target, f'• {target}（中断约 {duration(now - entry["since"])}）'))
+                elapsed = 0 if entry['since'] == 0 and now >= 1_000_000_000 else now - entry['since']
+                recovered.append((target, f'• {target}（中断约 {duration(elapsed)}）'))
             elif entry.get('recovery'):
                 recovered.append((target, entry['recovery']))
             state[target] = fresh()

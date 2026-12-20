@@ -10,7 +10,7 @@ type View = 'portfolio_summary' | 'risk_summary' | 'platform_changes';
 type Options = { exchange?: string; wait?: boolean };
 const object = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
 const list = (value: unknown): Row[] => Array.isArray(value) ? value.map(object) : [];
-const alias = (v: unknown) => typeof v === 'string' && /^acct-[a-f0-9]{8}$/.test(v) ? v : null;
+const alias = (v: unknown) => typeof v === 'string' && /^(?:acct|addr|tx)-[a-f0-9]{8}$/.test(v) ? v : null;
 const code = (v: unknown) => typeof v === 'string' && /^[a-zA-Z0-9_.:/\-张（）标的]{1,64}$/.test(v)
   && !/^(?:tpr_|0x[0-9a-f]{32})/i.test(v) ? v : null;
 const finite = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : null;
@@ -270,18 +270,57 @@ function reserve(get: Get, path: string) {
 
 // Shrink arrays independently of the comparison baseline. Never slice serialized JSON.
 function bounded(header: Row, arrays: Record<string, unknown[]>) {
-  const result: Row = { ...header, ...arrays };
-  if (bytes(result) <= BUDGET_BYTES) return result;
-  const totals = Object.fromEntries(Object.entries(arrays).map(([k, rows]) => [k, rows.length]));
-  const fit = (limit: number) => ({ ...header, trimmed: true, totals,
-    ...Object.fromEntries(Object.entries(arrays).map(([k, rows]) => [k, rows.slice(0, limit)])) });
-  let lo = 0, hi = Math.max(...Object.values(totals));
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (bytes(fit(mid)) <= BUDGET_BYTES) lo = mid;
-    else hi = mid - 1;
+  const entries = Object.entries(arrays);
+  const emptyArrays = Object.fromEntries(entries.map(([k]) => [k, []]));
+  const baseEmptyBytes = bytes({ ...header, ...emptyArrays });
+  const totals = Object.fromEntries(entries.map(([k, rows]) => [k, rows.length]));
+  const maxLen = Math.max(0, ...Object.values(totals));
+  if (maxLen === 0) {
+    return baseEmptyBytes <= BUDGET_BYTES
+      ? { ...header, ...arrays }
+      : { view: header.view, trimmed: true, totals, unavailable: 'output_too_large' };
   }
-  const out = fit(lo);
+  const trimEmptyBytes = bytes({ ...header, trimmed: true, totals, ...emptyArrays });
+  const minEnvelope = Math.min(baseEmptyBytes, trimEmptyBytes);
+  const prefixContentBytes: number[] = [];
+  let contentBytes = 0;
+  let scannedAll = true;
+  for (let i = 0; i < maxLen; i++) {
+    let stepBytes = 0;
+    for (let j = 0; j < entries.length; j++) {
+      const rows = entries[j]![1];
+      if (i < rows.length) {
+        stepBytes += Buffer.byteLength(JSON.stringify(rows[i]) ?? 'null') + (i > 0 ? 1 : 0);
+      }
+    }
+    if (minEnvelope + contentBytes + stepBytes > BUDGET_BYTES) {
+      scannedAll = false;
+      break;
+    }
+    contentBytes += stepBytes;
+    prefixContentBytes.push(contentBytes);
+  }
+  if (scannedAll && baseEmptyBytes + contentBytes <= BUDGET_BYTES) {
+    return { ...header, ...arrays };
+  }
+  if (trimEmptyBytes > BUDGET_BYTES) {
+    return { view: header.view, trimmed: true, totals, unavailable: 'output_too_large' };
+  }
+  let count = prefixContentBytes.length;
+  while (count > 0 && trimEmptyBytes + prefixContentBytes[count - 1]! > BUDGET_BYTES) {
+    count--;
+  }
+  const fit = (limit: number) => ({
+    ...header,
+    trimmed: true,
+    totals,
+    ...Object.fromEntries(entries.map(([k, rows]) => [k, rows.slice(0, limit)])),
+  });
+  let out = fit(count);
+  while (count > 0 && bytes(out) > BUDGET_BYTES) {
+    count--;
+    out = fit(count);
+  }
   return bytes(out) <= BUDGET_BYTES ? out : { view: header.view, trimmed: true, totals, unavailable: 'output_too_large' };
 }
 

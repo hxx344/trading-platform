@@ -1,7 +1,24 @@
 // Per-connection admission is advisory. The platform remains authoritative across clients.
 const WINDOW = 60_000;
 const BULK = /^\/api\/varlighter\/(?:ticks|signals|samples)(?:\?|$)/;
+export const MAX_PAUSE_SECONDS = 300;
 interface Bucket { capacity: number; recent: number[]; resumeAt: number }
+
+export function parseRetryAfterSeconds(header: string | null | undefined, nowMs: number = Date.now(), fallback = 5): number {
+  if (!header) return fallback;
+  const trimmed = header.trim();
+  if (!trimmed) return fallback;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.min(MAX_PAUSE_SECONDS, Math.max(1, Math.ceil(parsed))) : fallback;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = Math.ceil((dateMs - nowMs) / 1000);
+    return delta > 0 ? Math.min(MAX_PAUSE_SECONDS, delta) : 1;
+  }
+  return fallback;
+}
 
 export function requestBudget(now: () => number = Date.now) {
   const bucket = (): Bucket => ({ capacity: 0, recent: [], resumeAt: 0 });
@@ -28,8 +45,9 @@ export function requestBudget(now: () => number = Date.now) {
       return 0;
     },
     pause(path: string, seconds: number) {
+      if (!Number.isFinite(seconds) || seconds <= 0) return;
       const group = BULK.test(path) ? bulk : normal;
-      group.resumeAt = Math.max(group.resumeAt, now() + seconds * 1000);
+      group.resumeAt = Math.max(group.resumeAt, now() + Math.min(MAX_PAUSE_SECONDS, seconds) * 1000);
     },
     // Leave room for drill-downs. A full 13-source snapshot at 120/min reuses reads for 9s.
     reuseMs(sources: number) {

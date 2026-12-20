@@ -43,6 +43,23 @@ def content_kind(value):
     return "other"
 
 
+def unique_object(pairs):
+    out = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError("Duplicate JSON key")
+        out[key] = val
+    return out
+
+
+def reject_constant(token):
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
+def strict_json_loads(raw):
+    return json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+
+
 def valid_token(value):
     return isinstance(value, str) and 5 <= len(value) <= 4096 and re.fullmatch(r"[A-Za-z0-9._~-]+", value) is not None
 
@@ -169,7 +186,7 @@ def probe(token, opener=None, operation="sync-portfolio"):
             body = response.read(MAX_BYTES + 1)
             if len(body) > MAX_BYTES:
                 raise ValueError("Invalid response")
-            data = json.loads(body)
+            data = strict_json_loads(body)
             if operation == "sync-positions":
                 result["positions"] = normalize_positions(data)
                 result["structureOk"] = True
@@ -203,7 +220,7 @@ def main():
         raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
         if len(raw) > MAX_INPUT_BYTES:
             return 2
-        value = json.loads(raw)
+        value = strict_json_loads(raw)
         if (not isinstance(value, dict) or set(value) != {"vrToken", "operation"}
                 or not valid_token(value["vrToken"]) or not isinstance(value["operation"], str)
                 or value["operation"] not in TARGETS):

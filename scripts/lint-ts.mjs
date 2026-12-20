@@ -187,7 +187,7 @@ const TEST_FAST_RE = /\b(?:debugger|only)\b/;
 const PROD_FAST_RE = /@ts-|\b(?:any|unknown|debugger|only|console)\b/;
 
 function needsAstScan(sourceText, isTestFile) {
-  if (sourceText.includes('\\u')) return true;
+  if (sourceText.includes('\\u') || sourceText.includes('\\x')) return true;
   if (isTestFile) return TEST_FAST_RE.test(sourceText);
   return PROD_FAST_RE.test(sourceText);
 }
@@ -229,6 +229,11 @@ export function lintSourceText(filePath, sourceText, options = {}) {
     if (ts.isCallExpression(node)) {
       const callee = node.expression;
       if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'only' && isTestRunnerTarget(callee.expression)) {
+        const { line, column } = locOf(callee);
+        violations.push({ rule: 'test-only', line, column, detail: `禁止残留 ${callee.getText(sf)}(...) 测试隔离调用` });
+      } else if (ts.isElementAccessExpression(callee) && callee.argumentExpression &&
+          (ts.isStringLiteral(callee.argumentExpression) || ts.isNoSubstitutionTemplateLiteral(callee.argumentExpression)) &&
+          callee.argumentExpression.text === 'only' && isTestRunnerTarget(callee.expression)) {
         const { line, column } = locOf(callee);
         violations.push({ rule: 'test-only', line, column, detail: `禁止残留 ${callee.getText(sf)}(...) 测试隔离调用` });
       } else if (isTestRunnerTarget(callee)) {

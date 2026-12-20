@@ -143,7 +143,7 @@ export function analyzeStaticDrift({ staticMap = {}, liveMap = {}, unitFiles = [
 function durationSec(startIso, endIso) {
   if (!startIso || !endIso) return 0;
   const diff = Date.parse(endIso) - Date.parse(startIso);
-  return Number.isFinite(diff) && diff > 0 ? Math.round(diff / 1000) : 0;
+  return Number.isFinite(diff) && diff > 0 ? Math.max(1, Math.round(diff / 1000)) : 0;
 }
 
 function median(values) {
@@ -612,11 +612,12 @@ async function syncPerfIssue({ api, repo, token, action, existing, markdown, aud
   }
   const path = `issues/${existing.number}`;
   if (action === 'escalate' && !alreadyPosted) {
-    const finding = audit.findings.find(f => f.code === 'baseline_regression');
+    const finding = audit.findings.find(f => f.code === 'baseline_regression') ?? audit.findings[0] ?? null;
+    const changeSummary = finding?.actual ?? '超出退化预算';
     const marker = `<!-- ci-perf-notice ${audit.runId} ${streak.regressionLevel} -->`;
     await ghJson(api, repo, `${path}/comments`, token, {
       method: 'POST',
-      body: JSON.stringify({ body: `主线 [#${audit.runId}](${runUrl}) 耗时 **${audit.wallSec}s**，近期中位数为 ${audit.baselineMedianSec}s，变化为 ${finding.actual}。\n\n${marker}` }),
+      body: JSON.stringify({ body: `主线 [#${audit.runId}](${runUrl}) 耗时 **${audit.wallSec}s**，近期中位数为 ${audit.baselineMedianSec}s，变化为 ${changeSummary}。\n\n${marker}` }),
     });
   }
   // Commit the notice state only after posting. Closing already triggers a GitHub notification.

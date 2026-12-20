@@ -67,7 +67,7 @@ const round = (value: number | null, digits = 3): number | null => value === nul
 /** Rows of one source, sharing its time and freshness. */
 function rows(now: number, asOf: number | null, ttlMs: number, forceStale = false) {
   const list: SnapshotRow[] = [];
-  const stale = forceStale || asOf === null || now - asOf > ttlMs;
+  const stale = forceStale || asOf === null || asOf > now || now - asOf > ttlMs;
   return {
     list,
     add(entity: string, metric: string, label: string, value: number | null, unit: string, status?: RowStatus) {
@@ -116,7 +116,7 @@ function statusRows(status: Json, now: number): SnapshotRow[] {
   const healthAt = at(health?.now);
   const service = rows(now, healthAt, SYSTEM_TTL_MS);
   const startedAt = at(health?.startedAt);
-  service.add('service', 'uptime', '交易服务运行时长', healthAt !== null && startedAt !== null ? round((healthAt - startedAt) / 1000, 0) : null, 's');
+  service.add('service', 'uptime', '交易服务运行时长', healthAt !== null && startedAt !== null && healthAt >= startedAt ? round((healthAt - startedAt) / 1000, 0) : null, 's');
   const retired = health?.retired;
   service.add('service', 'retired', '已交出执行权（1 为是）', typeof retired === 'boolean' ? retired ? 1 : 0 : null, 'bool', typeof retired === 'boolean' ? retired ? 'down' : 'ok' : 'unknown');
   service.add('service', 'wal.size', '数据库 WAL 大小', num(health?.walBytes), 'bytes');
@@ -131,7 +131,7 @@ function statusRows(status: Json, now: number): SnapshotRow[] {
     const name = row.name.slice(0, 40);
     const failures = num(row.failures), lastOk = at(row.lastOkAt);
     service.add(`loop:${name}`, 'failures', `${name}：连续失败次数`, failures, 'count', failures === null ? 'unknown' : failures > 0 ? 'warn' : 'ok');
-    service.add(`loop:${name}`, 'since_ok', `${name}：距上次成功`, healthAt !== null && lastOk !== null ? round((healthAt - lastOk) / 1000, 0) : null, 's');
+    service.add(`loop:${name}`, 'since_ok', `${name}：距上次成功`, healthAt !== null && lastOk !== null && healthAt >= lastOk ? round((healthAt - lastOk) / 1000, 0) : null, 's');
   }
   const dependencies = object(status.dependencies);
   const list = [...service.list];
@@ -302,7 +302,7 @@ function crowdsecRows(view: Json, now: number): SnapshotRow[] {
     ? null
     : firewalls.every(f => {
         const lp = num(f.lastPull);
-        return lp !== null && now - lp <= 180_000;
+        return lp !== null && lp <= now && now - lp <= 180_000;
       });
   const activeBans = sum(firewalls.flatMap(f =>
     Array.isArray(f.sources) ? f.sources.map(s => num(object(s)?.active)) : [],

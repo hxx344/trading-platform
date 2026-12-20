@@ -151,7 +151,7 @@ function distribution(values: (number | null)[]) {
 function orderKey(order: Row) {
   const { venue, leg, clientId, sentAt } = order;
   return typeof venue === 'string' && (leg === 'a' || leg === 'b') && typeof clientId === 'string'
-    && /^acct-[a-f0-9]{8}$/.test(clientId) && time(sentAt) ? JSON.stringify([venue, leg, clientId, sentAt]) : null;
+    && /^(?:acct|addr|tx)-[a-f0-9]{8}$/.test(clientId) && time(sentAt) ? JSON.stringify([venue, leg, clientId, sentAt]) : null;
 }
 function uniqueOrders(records: Row[]) {
   const seen = new Set<string>();
@@ -197,12 +197,13 @@ function executionQuality(view: Row, symbol: string | null, limit: number) {
   const confirmGap = sequential.flatMap(p => {
     const entries = filledOrders(p);
     const first = entries.find(order => order.role === 'openA'), hedge = entries.find(order => order.role === 'openB');
-    if (first && hedge && orderKey(first) && orderKey(hedge)) {
+    if (!first || !hedge) return [];
+    if (orderKey(first) && orderKey(hedge)) {
       const k = JSON.stringify([orderKey(first), orderKey(hedge)]);
       if (pairs.has(k)) return [];
       pairs.add(k);
     }
-    return [age(time(first?.confirmAt), time(hedge?.confirmAt))];
+    return [age(time(first.confirmAt), time(hedge.confirmAt))];
   });
   return {
     ...header, window: '全局最近 50 笔已结束持仓与最近至多 50 笔有成交持仓分别筛选配对、取 limit。仅 DEX 双腿实盘，不含模拟盘和未结束委托。时间为 Unix 毫秒。',

@@ -34,7 +34,7 @@
 | 策略级绩效归因、外部与链上套利自动同步（ANT 跨场所 / Apyx 链上+STRC 对冲）及执行质量（`#/analytics`） | [docs/analytics.md](analytics.md) |
 | 全平台总览驾驶舱、Gate 双池保证金（统一/经典 + CrossEx）与跨模块兼容 API 互通复用（`credential-reuse.json`、`#/settings`） | [docs/global-risk.md](global-risk.md) |
 | 页面在线更新（系统更新）、`trading-platform-update.*` 单元、`update-helper.ts` | [docs/update.md](update.md) |
-| 只读 MCP 接入、只读接口令牌 | [docs/mcp.md](mcp.md) |
+| 只读 MCP 接入、只读接口令牌、增量历史与持仓风险、资金费机会、执行质量和策略诊断 | [docs/mcp.md](mcp.md) |
 | AI 每日汇报（复用无头 `agy`、独立飞书日报机器人、资产净值日变动与飞书卡片） | [docs/daily-report.md](daily-report.md) |
 | 副服务器巡检（main-watch）、心跳推送、`install-watch.sh` | [docs/watch.md](watch.md) |
 | 崩溃兜底、依赖巡检与运维告警、服务器状态 `/api/host`、读索引 | [docs/observability.md](observability.md) |

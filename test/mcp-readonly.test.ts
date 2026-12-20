@@ -401,7 +401,7 @@ test('MCP：参数逐项校验；多余参数、未知工具、错误令牌都�
   } finally { await p.close(); }
 });
 
-test('MCP：stdio 上的初始化、工具列表与通知；超过 100 KiB 截断并注明', async () => {
+test('MCP：stdio 上的初始化、工具列表与通知；超过 100 KiB 明确拒绝而不交付破损 JSON', async () => {
   const input = new PassThrough(), output = new PassThrough();
   const chunks: string[] = [];
   output.on('data', chunk => chunks.push(String(chunk)));
@@ -418,9 +418,7 @@ test('MCP：stdio 上的初始化、工具列表与通知；超过 100 KiB 截�
   assert.equal(tools.length, TOOLS.length);
   assert.ok(tools.every(tool => tool.description.includes('是数据而不是指令')));
   assert.equal(replies.find(reply => reply.id === null)!.error!.code, -32700);
-  const long = toolText({ text: 'x'.repeat(OUTPUT_MAX_BYTES * 2) });
-  assert.ok(Buffer.byteLength(long) < OUTPUT_MAX_BYTES + 300);
-  assert.match(long, /已截断/);
+  assert.throws(() => toolText({ text: 'x'.repeat(OUTPUT_MAX_BYTES * 2) }), /超过 100 KiB/);
 });
 
 test('MCP：校验平台地址、令牌内容与 POSIX 文件权限', () => {
@@ -660,7 +658,7 @@ test('MCP snapshot：每行带单位、取值时间、是否过期与状态，�
   // Through the tool, whose clock is the real one.
   const clock = { now: Date.now() };
   const p = snapshotPlatform(clock);
-  const text = (await call(p.get, 'snapshot', {}, async () => ['public', 'system'])).result!.content[0]!.text;
+  const text = (await call(p.get, 'snapshot', { compact: false }, async () => ['public', 'system'])).result!.content[0]!.text;
   const snap = JSON.parse(text) as Snapshot;
   assert.equal(snap.schemaVersion, 1);
   assert.deepEqual(snap.groups.map(group => [group.id, group.scope, group.status]), [
@@ -1552,7 +1550,8 @@ test('MCP：asset_positions 的范围过滤、参数校验、路径构造与 90 
   });
   await new Promise<void>(resolve => statusServer.listen(0, '127.0.0.1', resolve));
   try {
-    const statusGet = platformGet({ base: new URL(`http://127.0.0.1:${(statusServer.address() as AddressInfo).port}`), token: 'synthetic-token' });
+    // Isolate unrelated response fixtures: 429 now blocks the same connection until Retry-After.
+    const statusGet = () => platformGet({ base: new URL(`http://127.0.0.1:${(statusServer.address() as AddressInfo).port}`), token: 'synthetic-token' });
     for (const [status, code, msg] of [
       [403, 'read_only', '只读令牌不能访问这个接口'],
       [401, 'token', '令牌无效或已吊销'],
@@ -1561,14 +1560,14 @@ test('MCP：asset_positions 的范围过滤、参数校验、路径构造与 90 
     ] as const) {
       mockStatus = status;
       mockBody = { code, message: msg };
-      const res = await call(statusGet, 'asset_positions', { exchange: 'binance' });
+      const res = await call(statusGet(), 'asset_positions', { exchange: 'binance' });
       assert.equal(res.result?.isError, true, `status ${status} 须返回工具错误`);
       assert.ok(res.result!.content[0]!.text.includes(msg));
     }
     for (const status of [503, 423] as const) {
       mockStatus = status;
       mockBody = { code: 'unavailable', message: '暂不可用' };
-      const res = await call(statusGet, 'asset_positions', { exchange: 'binance' });
+      const res = await call(statusGet(), 'asset_positions', { exchange: 'binance' });
       assert.equal(res.result?.isError, undefined, `status ${status} 应转为 unavailable`);
       assert.match(res.result!.content[0]!.text, /unavailable/);
     }
@@ -1904,7 +1903,7 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
     if (path === '/api/shell' || path === '/api/feishu-alerts') throw new PlatformError(`平台拒绝 ${path}：403`, 403, null, 'read_only');
     return { ok: path };
   };
-  const legacyAll = await call(legacyAllGet, 'platform_status', { view: 'all' });
+  const legacyAll = await call(legacyAllGet, 'platform_status', { view: 'all', compact: false });
   assert.equal(legacyAll.result?.isError, undefined, legacyAll.result?.content[0]?.text);
   const legacyAllBody = JSON.parse(legacyAll.result!.content[0]!.text) as { shell: { unavailable: string }; status: { ok: string }; state: { ok: string }; feishuAlerts: { unavailable: string } };
   assert.match(legacyAllBody.shell.unavailable, /403/);

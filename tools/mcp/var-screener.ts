@@ -1,3 +1,4 @@
+import { historyPage } from './history.ts';
 // MCP `var_screener` tool: full access to Var 标的筛选 (overview / screen / detail / funding_stats / history),
 // reusing the platform's exact analytics formulas, parallel reads, 90 KiB JSON-safe budget trimming, and
 // graceful fallback when connected to an older platform version without `/api/var-screener/screen`.
@@ -165,6 +166,7 @@ export const VAR_SCREENER_PROPERTIES: Record<string, unknown> = {
   maxPaybackDays: { type: 'number', minimum: 0.01, maximum: 365 },
   hours: { type: 'integer', enum: [...FUNDING_HISTORY_HOURS] },
   points: { type: 'integer', minimum: 0, maximum: 700 },
+  after: { type: 'integer', minimum: 0 },
   limit: { type: 'integer', minimum: 1, maximum: 500 },
   offset: { type: 'integer', minimum: 0, maximum: 100_000 },
   includeVenues: { type: 'boolean' },
@@ -254,6 +256,7 @@ export async function runVarScreenerTool(args: Args, deps: VarScreenerToolDeps):
   if ((args.grade !== undefined || args.sufficient !== undefined) && view !== 'funding_stats') {
     throw err('grade 与 sufficient 只适用于 view=funding_stats');
   }
+  if (view !== 'history' && args.after !== undefined) throw err('after 只适用于 history');
   if ((args.hours !== undefined || args.points !== undefined) && view !== 'history') {
     throw err('hours 与 points 只适用于 view=history');
   }
@@ -459,6 +462,8 @@ export async function runVarScreenerTool(args: Args, deps: VarScreenerToolDeps):
   }
   const hours = rawHours as FundingHistoryHours;
   const maxPoints = optInt(args, 'points', 0, 700, 96, err);
+  const after = optInt(args, 'after', 0, Number.MAX_SAFE_INTEGER, 0, err);
+  if (args.after !== undefined && !maxPoints) throw err('增量读取要求 points 大于 0');
   let raw: unknown;
   try {
     raw = await deps.get(`/api/var-screener/history?symbol=${encodeURIComponent(symbol)}&venue=${encodeURIComponent(venue)}&hours=${hours}`);
@@ -469,6 +474,7 @@ export async function runVarScreenerTool(args: Args, deps: VarScreenerToolDeps):
     throw error;
   }
   if (!isObj(raw) || !Array.isArray(raw.points)) return raw;
+  if (args.after !== undefined) return historyPage(raw, ['points'], 'at', after, maxPoints, BUDGET_BYTES, err);
   const rawPoints = raw.points;
   const sampled = downsampleEvenly(rawPoints, maxPoints);
   const { points: _orig, ...rest } = raw;

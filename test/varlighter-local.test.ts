@@ -274,7 +274,14 @@ test('MCP varlighter_backtest：先增量拉取，再在新进程里用仓库代
     assert.equal(existsSync(sampleFile(p.local, 'var:ETH|rh:ETH')), false);
     p.writer.addSamples(Array.from({ length: 1000 }, (_, i) => sample(T0 + (1000 + i) * 60_000, i % 3 === 1 ? 100.8 : 100.2)));
     const large = await mcpText(p.get, { symbol: KEY, hours: 48, trades: 200 });
-    assert.match(large, /已截断.*100 KiB.*减小 trades/);
+    const trimmed = JSON.parse(large).result;
+    assert.ok(Buffer.byteLength(large) <= 100 * 1024);
+    assert.equal(trimmed.tradesTrimmedForSize, 200);
+    assert.ok(trimmed.tradesShown > 0 && trimmed.tradesShown < 200);
+    assert.equal(trimmed.tradesShown, trimmed.trades.length);
+    const all = runLocal({ symbol: KEY, hours: 48, trades: 200 }, p.root) as Replay;
+    assert.deepEqual(trimmed.trades, JSON.parse(JSON.stringify(all.trades.slice(-trimmed.tradesShown))));
+    assert.deepEqual(trimmed.summary, JSON.parse(JSON.stringify(all.summary)));
     const compact = await mcp(p.get, { symbol: KEY, hours: 48, trades: 0 });
     assert.ok(compact.result.summary.trades > 200);
     assert.deepEqual(compact.result.trades, []);

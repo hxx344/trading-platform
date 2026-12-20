@@ -40,6 +40,19 @@ export const QUOTE_MARKETS = ['oil', 'goldoil', 'hynix', 'anthropic'] as const;
 export const VAR_SCREENER_SNAPSHOT_PATH = '/api/var-screener/screen?limit=0&onlyOpen=1&hideStale=0';
 export const FUNDING_ARB_SNAPSHOT_PATH = '/api/funding-arb/state?pageSize=10';
 
+const SOURCES: Record<SnapshotGroupId, string[]> = {
+  'system.host': ['/api/host'],
+  'system.runtime': ['/api/status', '/api/host'],
+  'system.crowdsec': ['/api/crowdsec'],
+  'market.monitor': QUOTE_MARKETS.map(market => `/api/monitor/${market}/quote`),
+  'market.var_screener': [VAR_SCREENER_SNAPSHOT_PATH],
+  'market.perpetual': ['/api/monitor/perpetual/summary', '/api/monitor/perpetual/funding-ranking'],
+  'market.funding_arb': [FUNDING_ARB_SNAPSHOT_PATH],
+  'market.token_regime': ['/api/token-regime/state'],
+  'market.apyx': ['/api/apyx'],
+};
+export const SNAPSHOT_PATHS = new Set(Object.values(SOURCES).flat());
+
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json | null => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Json : null;
 const num = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -413,38 +426,43 @@ const group = (id: SnapshotGroupId, scope: SnapshotScope, list: SnapshotRow[], m
  * in flight per path). All needed sources are fetched concurrently (bounded by the caller's transport semaphore), and a
  * group whose sources cannot be read comes back `partial` or `unavailable` while the others still answer.
  */
-export function createSnapshot(read: Read, now: () => number = Date.now) {
+export function createSnapshot(read: Read, now: () => number = Date.now, ttl = (_sources: number) => SNAPSHOT_CACHE_MS) {
   // `at` is stamped when the read settles: a read still pending is always shared, however long it takes.
   const cache = new Map<string, { at: number | null; value: Promise<Source> }>();
-  const cached = (path: string): Promise<Source> => {
+  const cached = (path: string, reuseMs: number): Promise<Source> => {
     const hit = cache.get(path);
-    if (hit && (hit.at === null || now() - hit.at < SNAPSHOT_CACHE_MS)) return hit.value;
+    if (hit && (hit.at === null || now() >= hit.at && now() - hit.at < reuseMs)) return hit.value;
     const value = read(path);
     const entry: { at: number | null; value: Promise<Source> } = { at: null, value };
     cache.set(path, entry);
-    value.then(() => { entry.at = now(); }, () => { if (cache.get(path) === entry) cache.delete(path); });
+    value.then(answer => {
+      entry.at = now();
+      if (!answer.ok && answer.rateLimited && cache.get(path) === entry) cache.delete(path);
+    }, () => { if (cache.get(path) === entry) cache.delete(path); });
     return value;
   };
   return async (ids: readonly SnapshotGroupId[], { compact = false }: { compact?: boolean } = {}): Promise<Snapshot> => {
-    let rateLimited = false;
-    const source = async (path: string): Promise<Source> => {
-      const answer = await cached(path);
-      if (!answer.ok && answer.rateLimited) rateLimited = true;
-      return answer;
-    };
     const selected = SNAPSHOT_GROUPS.filter(item => ids.includes(item.id));
-    const groups = await Promise.all(selected.map(async ({ id, scope }) => {
+    // Take one timestamp after all sources settle, including a slow unrelated group.
+    const paths = new Set(selected.flatMap(({ id }) => SOURCES[id]));
+    const reuseMs = ttl(paths.size);
+    const results = new Map(await Promise.all([...paths].map(async path => [path, await cached(path, reuseMs)] as const)));
+    const finished = now();
+    const rateLimited = [...results.values()].some(answer => !answer.ok && answer.rateLimited);
+    const groups = selected.map(({ id, scope }) => {
+      const sources = SOURCES[id].map(path => results.get(path)!);
+      const first = sources[0];
       if (id === 'system.host') {
-        const host = await source('/api/host');
+        const host = first;
         const value = host.ok ? object(host.value) : null;
         return !host.ok
           ? group(id, scope, [], [host.message], compact)
           : !value
             ? group(id, scope, [], ['/api/host 的应答不是对象'], compact)
-            : group(id, scope, hostRows(value, now()), [], compact);
+            : group(id, scope, hostRows(value, finished), [], compact);
       }
       if (id === 'system.runtime') {
-        const [statusAns, hostAns] = await Promise.all([source('/api/status'), source('/api/host')]);
+        const [statusAns, hostAns] = sources;
         const list: SnapshotRow[] = [], missing: string[] = [];
         for (const [path, answer, build] of [
           ['/api/status', statusAns, statusRows],
@@ -453,71 +471,68 @@ export function createSnapshot(read: Read, now: () => number = Date.now) {
           const value = answer.ok ? object(answer.value) : null;
           if (!answer.ok) missing.push(answer.message);
           else if (!value) missing.push(`${path} 的应答不是对象`);
-          else list.push(...build(value, now()));
+          else list.push(...build(value, finished));
         }
         return group(id, scope, list, missing, compact);
       }
       if (id === 'system.crowdsec') {
-        const answer = await source('/api/crowdsec');
+        const answer = first;
         const value = answer.ok ? object(answer.value) : null;
         return !answer.ok
           ? group(id, scope, [], [answer.message], compact)
           : !value
             ? group(id, scope, [], ['/api/crowdsec 的应答不是对象'], compact)
-            : group(id, scope, crowdsecRows(value, now()), [], compact);
+            : group(id, scope, crowdsecRows(value, finished), [], compact);
       }
       if (id === 'market.funding_arb') {
-        const answer = await source(FUNDING_ARB_SNAPSHOT_PATH);
+        const answer = first;
         const value = answer.ok ? object(answer.value) : null;
         return !answer.ok
           ? group(id, scope, [], [answer.message], compact)
           : !value
             ? group(id, scope, [], ['/api/funding-arb/state 的应答不是对象'], compact)
-            : group(id, scope, fundingArbRows(value, now()), [], compact);
+            : group(id, scope, fundingArbRows(value, finished), [], compact);
       }
       if (id === 'market.token_regime') {
-        const answer = await source('/api/token-regime/state');
+        const answer = first;
         const value = answer.ok ? object(answer.value) : null;
         return !answer.ok
           ? group(id, scope, [], [answer.message], compact)
           : !value
             ? group(id, scope, [], ['/api/token-regime/state 的应答不是对象'], compact)
-            : group(id, scope, tokenRegimeRows(value, now()), [], compact);
+            : group(id, scope, tokenRegimeRows(value, finished), [], compact);
       }
       if (id === 'market.apyx') {
-        const answer = await source('/api/apyx');
+        const answer = first;
         const value = answer.ok ? object(answer.value) : null;
         return !answer.ok
           ? group(id, scope, [], [answer.message], compact)
           : !value
             ? group(id, scope, [], ['/api/apyx 的应答不是对象'], compact)
-            : group(id, scope, apyxRows(value, now()), [], compact);
+            : group(id, scope, apyxRows(value, finished), [], compact);
       }
       if (id === 'market.monitor') {
-        const answers = await Promise.all(QUOTE_MARKETS.map(async market => [market, await source(`/api/monitor/${market}/quote`)] as const));
+        const answers = QUOTE_MARKETS.map((market, index) => [market, sources[index]] as const);
         const list: SnapshotRow[] = [], missing: string[] = [];
         for (const [market, quote] of answers) {
           const value = quote.ok ? object(quote.value) : null;
           if (!quote.ok) missing.push(`${market}：${quote.message}`);
           else if (!value) missing.push(`${market}：应答不是对象`);
-          else list.push(...quoteRows(market, value, now()));
+          else list.push(...quoteRows(market, value, finished));
         }
         return group(id, scope, list, missing, compact);
       }
       if (id === 'market.var_screener') {
-        const answer = await source(VAR_SCREENER_SNAPSHOT_PATH);
+        const answer = first;
         const value = answer.ok ? object(answer.value) : null;
         return !answer.ok
           ? group(id, scope, [], [answer.message], compact)
           : !value
             ? group(id, scope, [], ['/api/var-screener/screen 的应答不是对象'], compact)
-            : group(id, scope, varScreenerRows(value, now()), [], compact);
+            : group(id, scope, varScreenerRows(value, finished), [], compact);
       }
       // market.perpetual
-      const [summaryAns, rankAns] = await Promise.all([
-        source('/api/monitor/perpetual/summary'),
-        source('/api/monitor/perpetual/funding-ranking'),
-      ]);
+      const [summaryAns, rankAns] = sources;
       const list: SnapshotRow[] = [], missing: string[] = [];
       for (const [label, answer, build] of [
         ['summary', summaryAns, perpetualSummaryRows],
@@ -526,10 +541,10 @@ export function createSnapshot(read: Read, now: () => number = Date.now) {
         const value = answer.ok ? object(answer.value) : null;
         if (!answer.ok) missing.push(`${label}：${answer.message}`);
         else if (!value) missing.push(`${label}：应答不是对象`);
-        else list.push(...build(value, now()));
+        else list.push(...build(value, finished));
       }
       return group(id, scope, list, missing, compact);
-    }));
-    return { schemaVersion: 1, generatedAt: new Date(now()).toISOString(), rateLimited, groups };
+    });
+    return { schemaVersion: 1, generatedAt: new Date(finished).toISOString(), rateLimited, groups };
   };
 }

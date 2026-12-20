@@ -73,7 +73,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   function setShort(short: ShortVenue) {
     if (short === draft.short) return;
     edit({
-      short,
+      short, pair: undefined,
       shortLeverage: short === 'BINANCE' ? '20' : '12',
       ...(draft.mode === 'rpi' ? { makerLeg: 'A' as const } : {}),
       ...(opening ? {} : toClose(state, short)),
@@ -208,7 +208,7 @@ function HistorySection({
   const unloaded = state.historyLoaded === false;
   return <details className="panel cx-history" open={open} onToggle={e => onToggle(e.currentTarget.open)}>
     <summary className="panel-heading">
-      <h2>账户记录 · KORU</h2>
+      <h2>账户记录</h2>
       <small className={state.historyError ? 'err' : 'muted'}>
         {state.historyError ? `当前挂单 ${openCount} · 委托 — · 成交 — · 历史读取失败`
           : unloaded ? `当前挂单 ${openCount} · ${open ? '正在加载近期记录…' : '展开后加载最近 100 条委托与成交'}`
@@ -303,7 +303,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
       </LazyBoundary>
     )}
     <div className={vm.marketOnly ? 'cx-market-only' : 'cx-grid'}>
-      <Quotes emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()} key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
+      <Quotes mainSymbol={vm.mainSymbol} marketOnly={vm.marketOnly} emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()} key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
         short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} />
       {!vm.marketOnly && <>
         <Ticket vm={vm} state={state} />

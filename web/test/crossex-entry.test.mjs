@@ -60,6 +60,7 @@ test('按原合约与结算币映射，Bybit USDC、HL 主盘与只读行情分�
   const hl = leg('hyperliquid', 'BTC', { settlementCurrency: 'USDC' });
   const selected = prepare({ long: usdc, short: hl });
   assert.equal(selected.href, '#/crossex/BYBIT_FUTURE_BTC_USDC/HYPERLIQUID_FUTURE_BTC_USDC');
+  assert.equal(selected.marketOnly, true);
   const legs = entrySymbols(parseRoute(selected.href).contracts);
   for (const tag of [undefined, 'xyz', 'io']) assert.throws(() => resolveEntry(legs, live([legs[0], { ...legs[1], tag }])));
   assert.equal(isTradingPair(resolveEntry(legs, live([legs[0], { ...legs[1], tag: '' }]))), true);
@@ -100,4 +101,21 @@ test('跨所地址禁止夹带参数，目录陈旧、缺失、重复或身份�
     live([legs[0], { ...legs[1], quote: 'USDC' }]), live([legs[0], { ...legs[1], venue: 'GATE' }])]) {
     assert.throws(() => resolveEntry(legs, catalog));
   }
+});
+
+test('监控行和直链一致拒绝同名异物、股票币种冲突、倍率和别名', () => {
+  for (const [exchange, base, symbol, quoteCurrency = 'USDT'] of [
+    ['gate', 'EDGE', 'EDGE_USDT'], ['lighter', 'AI', 'AI', 'USDC'], ['aster', 'AI', 'AIUSDT'],
+    ['aster', 'MEME', 'MEMEUSDT'], ['kraken', 'KORU', 'PF_KORUUSD', 'USD'],
+    ['bybit', '1000PEPE', '1000PEPEUSDT'], ['okx', 'LUNA', 'LUNA-USDT-SWAP'],
+  ]) {
+    const fields = { rawBase: base, base };
+    const input = { base, long: leg('binance', base + 'USDT', fields), short: leg(exchange, symbol, { ...fields, quoteCurrency }) };
+    assert.equal(prepare(input).href, null, symbol);
+    const a = 'BINANCE_FUTURE_' + base + '_USDT', b = exchange.toUpperCase() + '_FUTURE_' + base + '_' + quoteCurrency;
+    assert.equal(entrySymbols(a + '/' + b), null, symbol);
+    assert.equal(entrySymbols(b + '/' + a), null, symbol);
+  }
+  assert.ok(entrySymbols('BINANCE_FUTURE_EDGE_USDT/BYBIT_FUTURE_EDGE_USDT'));
+  assert.equal(entrySymbols('BINANCE_FUTURE_BTC_USD/BYBIT_FUTURE_BTC_USDT'), null);
 });

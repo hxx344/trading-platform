@@ -58,7 +58,7 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
           : !state.historyError && unloaded ? <TableEmpty>正在加载最近 100 条委托与成交…</TableEmpty>
             : tab === 'orders' ? <div className="cx-history-trades">
               {state.ordersTruncated && <Callout tone="warning">
-                历史委托已达单页 100 条上限，更早的 KORU 委托可能被截断或已被其他合约记录挤出当前窗口。
+                历史委托已达单页 100 条上限，更早的跟踪合约委托可能被截断或已被其他合约记录挤出当前窗口。
               </Callout>}
               <OrderRows rows={state.orders} fees={analysis?.orderFees} />
             </div>
@@ -141,7 +141,7 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
               </div> : state.historyError ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
                 : truncatedList ? <div className="cx-history-trades">
                   <Callout tone="warning">
-                    {truncatedList}已达单页 100 条上限，当前窗口内未筛出 KORU 成交记录，更早记录可能已被截断。
+                    {truncatedList}已达单页 100 条上限，当前窗口内未筛出跟踪合约的成交记录，更早记录可能已被截断。
                   </Callout>
                   <TableEmpty>暂无成交记录</TableEmpty>
                 </div> : <TableEmpty>暂无成交记录</TableEmpty>}

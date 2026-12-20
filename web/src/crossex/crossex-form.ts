@@ -462,7 +462,7 @@ export const DEFAULT_DRAFT: Draft = {
 
 export const shareUnit = (base: string) => base === 'KORU' || base === 'EWY';
 const quantityLabel = (base: string) => shareUnit(base) ? '股 ' + base : base;
-const sizeLabel = (base: string) => shareUnit(base) ? '股' : base;
+export const sizeLabel = (base: string) => shareUnit(base) ? '股' : base;
 
 export function entryDraft(pair?: PairConfig): Draft {
   if (!pair) return DEFAULT_DRAFT;

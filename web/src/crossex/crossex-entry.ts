@@ -1,14 +1,15 @@
-import { parseSymbolInfo, supportsQuote, type ParsedSymbol } from '../../../src/crossex/pair.ts';
+import { parseSymbolInfo, type ParsedSymbol } from '../../../src/crossex/pair.ts';
 import type { CatalogResponse, PairConfig } from '../../../src/crossex/types.ts';
+import { entryIdentity } from './entry-identity.ts';
 
 // URL 只是合约选择。只从在售目录恢复同标的两腿，方向和数量比例固定。
 export function entrySymbols(contracts: string): [ParsedSymbol, ParsedSymbol] | null {
   const [a, b, extra] = contracts.split('/');
   const long = parseSymbolInfo(a), short = parseSymbolInfo(b);
   if (extra !== undefined || !long || !short || long.venue === short.venue || long.base !== short.base) return null;
-  return [long, short].every(leg => supportsQuote(leg)
-    && (leg.venue !== 'OKX' || leg.quote === 'USDT')
-    && (leg.venue !== 'HYPERLIQUID' || leg.quote === 'USDC')) ? [long, short] : null;
+  const aId = entryIdentity(long.venue, long.base, long.quote);
+  const bId = entryIdentity(short.venue, short.base, short.quote);
+  return aId && bId && aId.equity === bId.equity ? [long, short] : null;
 }
 
 export function resolveEntry([long, short]: [ParsedSymbol, ParsedSymbol], catalog: CatalogResponse): PairConfig {

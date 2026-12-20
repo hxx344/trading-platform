@@ -72,3 +72,12 @@ export function knownEquityTickerOf(base: string): string | null {
 export function isKnownEquityTicker(base: string): boolean {
   return knownEquityTickerOf(base) !== null;
 }
+
+/** 与行情目录一致，拒绝已知同名异物。 */
+export function isVenueExcludedTicker(targetVenue: string, ticker: string): boolean {
+  if (targetVenue === 'aster' && (ticker === 'MEME' || ticker === 'AI')) return true;
+  if (targetVenue === 'gate' && ticker === 'EDGE') return true;
+  if (targetVenue === 'lighter' && ticker === 'AI') return true;
+  if (targetVenue === 'rh-lighter' && (ticker === 'OPENAI' || ticker === 'ANTHROPIC' || ticker === 'SHEIN')) return true;
+  return false;
+}

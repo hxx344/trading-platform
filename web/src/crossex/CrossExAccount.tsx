@@ -228,10 +228,10 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
     ]);
     // 只读合约不加入账户追踪。没有账户证据时不能把未读取的持仓显示成零。
     if (!isLegacyPair) for (const leg of [pair.legA, pair.legB]) {
-      if (isTradingVenue(leg.venue)) all.add(leg.symbol);
+      if (isTradingVenue(leg.venue) && leg.symbol !== vm.mainSymbol) all.add(leg.symbol);
     }
     return [...all].filter(s => !legacy.has(s)).sort();
-  }, [ownedMap, account?.positionsBySymbol, pair, isLegacyPair]);
+  }, [ownedMap, account?.positionsBySymbol, pair, isLegacyPair, vm.mainSymbol]);
   const showBalance = isLegacyPair && (residual.kind === 'residual' || accountResidual?.kind === 'residual');
 
   // UX-1：空仓且无在途任务/残腿/待核调仓/挂单/禁开仓时，默认收敛为单行紧凑状态条，把实时盘口与下单区拉入首屏。
@@ -353,28 +353,28 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
       </div>
     </div>
     <div className="panel-body">
-      {vm.marketOnly && <p className="muted">持仓仅列已跟踪合约，未查询只读腿仓位。配对、残腿和盈亏摘要仅统计 KORU 三腿。</p>}
+      {vm.marketOnly && <p className="muted">持仓仅列已跟踪合约，{vm.mainSymbol ? '不根据只读行情推断仓位。' : '未查询只读腿仓位。'}配对、残腿和盈亏摘要仅统计 KORU 三腿。</p>}
       {account ? <>
         <div className="cx-metrics cx-positions-metrics">
           <HistoryMetric
             name="账户净值 / 可用保证金"
-            value={num(account.equity, 2) + (vm.marketOnly ? ' USD' : ' USDT')}
-            note={'可用 ' + num(account.available, 2) + (vm.marketOnly ? ' USD' : ' USDT')}
+            value={num(account.equity, 2) + (isLegacyPair ? ' USDT' : ' USD')}
+            note={'可用 ' + num(account.available, 2) + (isLegacyPair ? ' USDT' : ' USD')}
           />
           <HistoryMetric
             name="初始 / 维持保证金"
-            value={num(account.initialMargin, 2) + ' / ' + num(account.maintenanceMargin, 2) + (vm.marketOnly ? ' USD' : ' USDT')}
+            value={num(account.initialMargin, 2) + ' / ' + num(account.maintenanceMargin, 2) + (isLegacyPair ? ' USDT' : ' USD')}
             tone={account.openBlocked ? 'warn' : undefined}
             note={'IMR ' + imrText + ' · MMR ' + mmrText}
           />
           <HistoryMetric
-            name="双腿配对与残腿"
+            name="KORU 三腿配对与残腿"
             value={pairTitle}
             tone={pairTone}
             note={pairNote}
           />
           <HistoryMetric
-            name="未实现盈亏"
+            name="KORU 三腿未实现盈亏"
             value={totalUnrealizedPnl !== null ? formatDecimal(totalUnrealizedPnl, 4, { signed: true }) + ' USDT' : '—'}
             tone={spreadTone(totalUnrealizedPnl)}
             note={'名义 ' + (totalNotional !== null ? num(totalNotional, 2) + ' USDT' : '—') + (notionalPartial ? '（部分腿缺名义）' : '') + (pnlPartial ? '（部分腿缺浮盈）' : '') + (hasMismatch ? ' · 实仓与本模块有差异' : '')}
@@ -396,7 +396,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
               ? (fund.nextFunding - vm.now >= 86_400_000 ? stamp(fund.nextFunding) : clock(fund.nextFunding)) + ' · ' + fund.countdown
               : fund.note;
             return <tr key={v}>
-              <td><b>{VENUE[v]}</b></td>
+              <td><b>{VENUE[v]}{!isLegacyPair && ' KORU'}</b></td>
               <td>{account.leverage[v]}×</td>
               <td className={mismatch ? 'cx-warn' : undefined}>
                 {posQty} / {ownedQty}
@@ -423,7 +423,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
             const mismatch = !new Decimal(posQty).eq(ownedQty);
             const detail = accountDetailFor(account, sym);
             const lev = accountLevFor(account, sym) ?? '—';
-            const quote = state.market.gate.symbol === sym ? state.market.gate : state.market.short.symbol === sym ? state.market.short : null;
+            const quote = sym === vm.mainSymbol ? null : state.market.gate.symbol === sym ? state.market.gate : state.market.short.symbol === sym ? state.market.short : null;
             const view = quote && quoteView(quote, vm.now);
             const mark = detail?.markPrice ?? (view && !view.expired ? quote?.mark : null);
             const notional = detail?.notional ?? (!new Decimal(posQty).isZero() && mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);

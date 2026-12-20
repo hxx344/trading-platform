@@ -1,9 +1,10 @@
 import Decimal from '../../../src/vendor/decimal.mjs';
 import type { ReactNode } from 'react';
 import type { Quote, Market } from '../../../src/crossex/market.ts';
-import { baseCoinOf, formatLegShort, isLegacyKoruPair, isTradingPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
+import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
 import type { PairConfig, Preview, ShortVenue, Venue } from '../../../src/crossex/types.ts';
+import { entrySymbols } from './crossex-entry.ts';
 import { displayBook, useCrossExBooks } from './use-crossex-books.ts';
 import { clock, stamp } from '../labels.ts';
 import { formatDecimal, num, quoteView, VENUE } from './crossex-form.ts';
@@ -46,12 +47,11 @@ function topSpread(sell?: string, buy?: string) {
   return sell && buy ? new Decimal(sell).minus(buy).times(10000).div(buy).toFixed(8) : undefined;
 }
 
-export function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount }: {
-  emptyAmount: boolean;
+export function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol }: {
+  emptyAmount: boolean; marketOnly: boolean; mainSymbol?: string;
   market: Market; pricing: Pricing | null; now: number; short: ShortVenue; feeBps?: string; retired: boolean; preview: Preview | null; pair?: PairConfig;
 }) {
   const isLegacy = !pair || isLegacyKoruPair(pair);
-  const marketOnly = pair && !isTradingPair(pair);
   const legAVenue: Venue = isLegacy || !pair ? 'GATE' : pair.legA.venue;
   const legBVenue: Venue = isLegacy || !pair ? short : pair.legB.venue;
   const bookPair = !isLegacy && pair ? { legASymbol: pair.legA.symbol, legBSymbol: pair.legB.symbol } : undefined;
@@ -64,6 +64,17 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
   const { frame, time, status, specs, restSpecs, withdrawn, changes } = useCrossExBooks(short, now, !retired, mismatched ? null : market, bookPair);
   const symA = bookPair?.legASymbol ?? legacyKoruSymbol('GATE');
   const symB = bookPair?.legBSymbol ?? legacyKoruSymbol(short);
+  if (mainSymbol) {
+    const first = symA === mainSymbol;
+    const quote = first ? market.gate : market.short;
+    const ws = first ? frame?.gate : frame?.hedge;
+    const spec = quote.bookSpec;
+    const base = baseCoinOf(mainSymbol);
+    if (mismatched || !spec || spec.native !== base || !(spec.at <= time + 1000 && time - spec.at < 30_000)
+      || (ws && ws.native !== base) || (specs[mainSymbol] && specs[mainSymbol].native !== base)) {
+      return <Callout tone="warning">暂时无法确认 Hyperliquid 主盘，已隐藏双腿盘口，等待行情刷新。</Callout>;
+    }
+  }
   const gate = displayBook(frame?.gate ?? null, mismatched ? null : market.gate, time, withdrawn.gate, specs[symA], restSpecs[symA], changes[symA]);
   const hedge = displayBook(frame?.hedge ?? null, mismatched ? null : market.short, time, withdrawn.hedge, specs[symB], restSpecs[symB], changes[symB]);
   const switching = mismatched || gate.source === '规格待确认' || hedge.source === '规格待确认';
@@ -97,7 +108,7 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
   const currency = isLegacy || !pair ? 'USDT' : quoteCoinOf(pair.legA.symbol);
   const mixed = Boolean(!isLegacy && pair && (!currency || currency !== quoteCoinOf(pair.legB.symbol)));
   const showSpreadRows = isLegacy || (!marketOnly && !mixed && Boolean(
-    pair && baseCoinOf(symA) === baseCoinOf(symB) && pair.ratioMode === 'qty' && Number(pair.ratio) === 1
+    pair && entrySymbols(symA + '/' + symB) && pair.ratioMode === 'qty' && Number(pair.ratio) === 1
     && pair.legA.side === 'LONG' && pair.legB.side === 'SHORT',
   ));
   const skew = showSpreadRows && (regular.skew || (showRpiA && inclusive.skew));

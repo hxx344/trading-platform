@@ -3,7 +3,7 @@ import { cmp } from '../../../src/decimal.ts';
 import { NATIVE_FUNDING_MAX_PAIRS, parseNativeTicket, type NativeLadder, type NativeLevel, type NativeOpenStrategyId, type NativePair, type NativeTicket } from '../../../src/native-contracts.ts';
 import type { NativePositionAssetClass } from '../../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../../src/dual-leg/native-portfolio.ts';
-import { isDynamicNativeSymbol, isNativeBase, isNativeSymbol, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol, verifiedEquityBase } from '../../../src/live/native-symbols.ts';
+import { isDynamicNativeSymbol, isNativeBase, isNativeSymbol, isVenueExcludedTicker, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol, verifiedEquityBase } from '../../../src/live/native-symbols.ts';
 import { canonicalBase } from '../../../src/vendor/asset-identity.mjs';
 import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualPriceMode, PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
@@ -30,13 +30,6 @@ function nativeSpreadTicker(base: string, assetClass?: string): string {
 function nativeTargetVenue(exchange: string, assetClass?: string): Venue | null {
   if (exchange === 'entropy') return assetClass === 'equity' ? 'hyperliquid' : null;
   return venue(exchange) ? exchange : null;
-}
-function isVenueExcludedTicker(targetVenue: Venue, ticker: string): boolean {
-  if (targetVenue === 'aster' && (ticker === 'MEME' || ticker === 'AI')) return true;
-  if (targetVenue === 'gate' && ticker === 'EDGE') return true;
-  if (targetVenue === 'lighter' && ticker === 'AI') return true;
-  if (targetVenue === 'rh-lighter' && (ticker === 'OPENAI' || ticker === 'ANTHROPIC' || ticker === 'SHEIN')) return true;
-  return false;
 }
 /** 除三大主 CEX 与 Variational 外，其余场所遇到与股票目录重名的标的禁止退回加密合约（与后端市场解析一致）。 */
 function isEquityCollidingCrypto(targetVenue: Venue, ticker: string): boolean {

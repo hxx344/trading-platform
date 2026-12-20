@@ -3,7 +3,7 @@ import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairCo
 import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
 import {
-  accountLevFor, accountPosFor, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  accountLevFor, accountPosFor, baseCoinOf, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
@@ -20,7 +20,7 @@ import {
   activePairOfDraft, availableToCloseForPair, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   confirmedRefusal, confirmMode, conflictResolveBarrier, entryDraft, type ConflictSlot, type Draft,
   leverageDraft, matchedBase, num, ownershipError, previewLimits, refusalHint, resolveConflictTarget,
-  resumeHedgeScope, resumeScope, STATE_PATH, summary, toPlan, VENUE,
+  resumeHedgeScope, resumeScope, sizeLabel, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
 import {
   confirmedStepUpRefusal, createWriteReadFence, handleCrossExSendError,
@@ -47,7 +47,10 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const [lastBusyOrReview, setLastBusyOrReview] = useState(false);
   const wantHistory = showHistory || lastBusyOrReview;
   const activePair = activePairOfDraft(draft);
-  const marketOnly = !isTradingPair(activePair);
+  const entryMain = initialPair && [initialPair.legA, initialPair.legB].find(leg => leg.venue === 'HYPERLIQUID');
+  const mainSymbol = entryMain && [activePair.legA, activePair.legB].some(leg => leg.symbol === entryMain.symbol)
+    ? entryMain.symbol : undefined;
+  const marketOnly = !isTradingPair(activePair) || !!mainSymbol;
   const isLegacyPair = isLegacyKoruPair(activePair);
   const isLegacyExec = isLegacyExecution({ pair: activePair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
   const path = STATE_PATH(draft.short, wantHistory, activePair);
@@ -296,10 +299,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const base = plan.action === 'open'
       ? new Decimal(isLegacyKoruPair(planPair) ? livePreview.account.positions.GATE : accountPosFor(livePreview.account, planPair.legA.symbol)).abs()
       : new Decimal(0);
+    const unit = sizeLabel(baseCoinOf(planPair.legA.symbol) ?? '标的单位');
     const message = [
       `CrossEx 账户 ${livePreview.account.uid} · ${isLegacyKoruPair(planPair) ? 'KORU/USDT' : formatPairLabel(planPair)}`,
       summary(plan),
-      ...(base.gt(0) ? ['当前持仓 ' + base.toFixed() + (isLegacyKoruPair(planPair) ? ' 股，完成后每腿合计 ' : ' 股，完成后主腿合计 ') + base.plus(plan.qty).toFixed() + ' 股。'] : []),
+      ...(base.gt(0) ? ['当前持仓 ' + base.toFixed() + ' ' + unit + (isLegacyKoruPair(planPair) ? '，完成后每腿合计 ' : '，完成后主腿合计 ') + base.plus(plan.qty).toFixed() + ' ' + unit + '。'] : []),
       previewLimits(livePreview),
       isMakerMode(plan.mode)
         ? (isLegacyExecution(plan)
@@ -559,7 +563,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const jobPair = resolvePair(job.plan);
     const { makerSpec: jobMakerSpec } = resolveRoleSpecs(jobPair, resolveMakerLeg(job.plan));
     const jobMakerLabel = isLegacyExecution(job.plan) ? 'Gate' : formatLegShort(jobMakerSpec);
-    const what = resume ? '账户 ' + resume.uid + (isLegacyExecution(job.plan) ? ' · 每腿剩余 ' : ' · 主腿剩余 ') + resume.remaining + ' 股。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan)
+    const what = resume ? '账户 ' + resume.uid + (isLegacyExecution(job.plan) ? ' · 每腿剩余 ' : ' · 主腿剩余 ') + resume.remaining + ' ' + sizeLabel(baseCoinOf(jobPair.legA.symbol) ?? '标的单位') + '。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan)
       : resumeHedge ? '账户 ' + resumeHedge.uid + ' · 未对冲残腿 ' + resumeHedge.residualQty + ' 股（参考 Gate 成交均价 ' + resumeHedge.gateAvgPrice + ' USDT）。\n恢复后将按每 2 秒自动巡检 ' + VENUE[job.plan.short] + ' 盘口，待价差与深度达标后用 FOK 自动补对冲，有效期重新计为 24 小时。' + (maker ? maker + ' 任务补齐残腿后会自动暂停，不会自动挂出下一笔 ' + maker + ' 委托。' : '在残腿完全配平前不会开启新批次。')
         : action === 'handoff' ? '仅在已人工平掉全部归属合约仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
           : action === 'reconcile' ? (maker ? '如本任务仍有 ' + jobMakerLabel + ' ' + maker + ' 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
@@ -660,7 +664,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   return {
-    draft, activePair, marketOnly, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    draft, activePair, marketOnly, mainSymbol, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, resolveConflict, handoffConflict, seal,

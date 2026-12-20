@@ -223,7 +223,9 @@ export function formatLogsCsv(
   let truncated = rows.length > maxRows;
   const target = rows.slice(0, maxRows);
   for (const row of target) {
-    const iso = Number.isFinite(row.at) ? new Date(row.at).toISOString() : '';
+    const iso = Number.isFinite(row.at) && Math.abs(row.at) <= 8_640_000_000_000_000
+      ? new Date(row.at).toISOString()
+      : '';
     const line = [
       sanitizeCsvCell(row.id),
       sanitizeCsvCell(iso),

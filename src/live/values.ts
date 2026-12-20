@@ -106,16 +106,27 @@ export function maskAccountId(id: string | null | undefined): string {
   return trimmed.length > 4 ? `***${trimmed.slice(-4)}` : '***';
 }
 
-/** Waits on a shared single-flight promise while respecting this caller's AbortSignal (never leaks DOMException, L206). */
+/** Waits on a shared single-flight promise while respecting this caller's AbortSignal (never leaks DOMException or unhandledRejection, L206). */
 export function untilAborted<T>(flight: Promise<T>, signal: AbortSignal, message = '读取已取消'): Promise<T> {
-  if (signal.aborted) return Promise.reject(new VenueError('read-failed', message));
-  let onAbort!: () => void;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(new VenueError('read-failed', message));
+  if (signal.aborted) {
+    flight.catch(() => undefined);
+    return Promise.reject(new VenueError('read-failed', message));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(new VenueError('read-failed', message));
+    };
     signal.addEventListener('abort', onAbort, { once: true });
-  });
-  return Promise.race([flight, aborted]).finally(() => {
-    signal.removeEventListener('abort', onAbort);
+    flight.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
   });
 }
 

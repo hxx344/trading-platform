@@ -187,7 +187,28 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
   }
   const aliases = new Map<string, string>(stored?.aliases ?? []);
   let redact: Redactor | null = null;
+  let cachedKeyStr: string | null = null;
+  let cachedKeyBuf: Buffer | null = null;
+  const digestBufByHex = new Map<string, Buffer>();
+  const getKeyBuf = (key: string): Buffer => {
+    if (cachedKeyStr !== key || !cachedKeyBuf) {
+      cachedKeyStr = key;
+      cachedKeyBuf = Buffer.from(key, 'base64url');
+    }
+    return cachedKeyBuf;
+  };
+  const getDigestBuf = (hex: string): Buffer => {
+    let buf = digestBufByHex.get(hex);
+    if (!buf) {
+      buf = Buffer.from(hex, 'hex');
+      if (digestBufByHex.size >= 32) digestBufByHex.clear();
+      digestBufByHex.set(hex, buf);
+    }
+    return buf;
+  };
   let dirty = false, flushedAt = 0;
+  let externallyRevoked = false;
+  const revokedIds = new Set<string>();
   const limits = new Map<string, { recent: number[]; bulk: number[]; running: number }>();
   let running = 0;
 
@@ -199,14 +220,27 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
       renameSync(temp, file);
     } catch (error) { rmSync(temp, { force: true }); throw error; }
   };
-  const forget = () => { stored = null; redact = null; dirty = false; aliases.clear(); limits.clear(); };
+  const forget = () => {
+    stored = null;
+    redact = null;
+    cachedKeyStr = null;
+    cachedKeyBuf = null;
+    digestBufByHex.clear();
+    dirty = false;
+    aliases.clear();
+    limits.clear();
+  };
   /**
    * Forget externally deleted credentials before using the cached records. A stats rename that already passed this
    * check can still finish, so the installer also clears the file after writer exit and before the next writer starts.
    */
   const vanished = () => {
-    if (awaitingCleanup()) { forget(); return true; }
-    if (stored && !existsSync(file)) { log('只读接口令牌文件已被删除，全部令牌已吊销'); forget(); }
+    if (awaitingCleanup()) { externallyRevoked = true; forget(); return true; }
+    if (stored && !existsSync(file)) {
+      log('只读接口令牌文件已被删除，全部令牌已吊销');
+      externallyRevoked = true;
+      forget();
+    }
     return false;
   };
   const flush = () => {
@@ -219,8 +253,8 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
   const makeRedactor = () => {
     if (!stored) return null;
     const key = stored.redactKey;
-    return createRedactor(Buffer.from(key, 'base64url'), (alias, original) => {
-      if (stored?.redactKey === key && rememberAlias(aliases, alias, original)) touch();
+    return createRedactor(getKeyBuf(key), (alias, original) => {
+      if (!vanished() && stored?.redactKey === key && rememberAlias(aliases, alias, original)) touch();
     });
   };
   redact = makeRedactor();
@@ -259,7 +293,7 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
       if (fresh) aliases.clear();
       const next: Stored = stored ? { ...stored, tokens: [...stored.tokens, entry] } : { version: 2, redactKey: randomBytes(32).toString('base64url'), aliases: [], tokens: [entry] };
       write(next);
-      stored = next; loadError = null; dirty = false;
+      stored = next; loadError = null; dirty = false; externallyRevoked = false; revokedIds.delete(id);
       if (fresh) redact = makeRedactor();
       log(`只读接口令牌已生成：编号 ${id}（${name}，范围 ${scopes.join('、')}），${new Date(entry.expiresAt).toISOString().slice(0, 10)} 到期`);
       return { token, id, view: view() };
@@ -273,8 +307,9 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
         const next: Stored = { ...stored!, tokens: left };
         write(next);
         stored = next; dirty = false;
-        for (const token of gone) limits.delete(token.id);
+        for (const token of gone) { limits.delete(token.id); revokedIds.add(token.id); }
       } else {
+        for (const token of gone) revokedIds.add(token.id);
         write(null);
         forget(); loadError = null;
       }
@@ -283,16 +318,16 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
     },
     check(token) {
       // Deleted from outside: refused from the next request on, not only after a restart.
-      vanished();
-      if (!stored) return { ok: false, reason: 'none' };
+      if (vanished() || !stored) return { ok: false, reason: 'none' };
       if (!READ_TOKEN_PATTERN.test(token)) return { ok: false, reason: 'invalid' };
       const digest = digestOf(token);
-      const match = stored.tokens.find(entry => timingSafeEqual(digest, Buffer.from(entry.digest, 'hex')));
+      const match = stored.tokens.find(entry => timingSafeEqual(digest, getDigestBuf(entry.digest)));
       if (!match) return { ok: false, reason: 'invalid' };
       if (now() >= match.expiresAt) return { ok: false, reason: 'expired' };
       return { ok: true, id: match.id, name: match.name, scopes: [...match.scopes] };
     },
     self(id) {
+      if (vanished() || !stored) return null;
       const token = find(id);
       return token
         ? {
@@ -305,6 +340,7 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
         : null;
     },
     admit(id, bulk = false) {
+      if (vanished() || externallyRevoked || revokedIds.has(id) || (stored !== null && !find(id))) return null;
       const at = now();
       let limit = limits.get(id);
       if (!limit) { limit = { recent: [], bulk: [], running: 0 }; limits.set(id, limit); }
@@ -318,6 +354,7 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
       return () => { if (!released) { released = true; held.running -= 1; running -= 1; } };
     },
     record(id) {
+      if (vanished() || !stored) return;
       const token = find(id);
       if (!token) return;
       const at = now(), hour = Math.floor(at / HOUR_MS) * HOUR_MS;
@@ -327,18 +364,19 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
       token.hours = token.hours.filter(([start]) => start > hour - 24 * HOUR_MS);
       touch();
     },
-    redactor: () => redact,
+    redactor: () => { vanished(); return redact; },
     replyRedactor(id, path) {
-      if (!stored || !find(id)) return null;
+      if (vanished() || !stored || !find(id)) return null;
       const key = stored.redactKey;
+      const keyBuf = getKeyBuf(key);
       return body => {
         // A rejected history can contain more references than the entire shared lookup table.
         const pending = new Map<string, string>();
-        const mask = createRedactor(Buffer.from(key, 'base64url'), (alias, original) => rememberAlias(pending, alias, original));
+        const mask = createRedactor(keyBuf, (alias, original) => rememberAlias(pending, alias, original));
         return {
           value: mask(body, path),
           commit() {
-            if (stored?.redactKey !== key || !find(id)) return;
+            if (vanished() || stored?.redactKey !== key || !find(id)) return;
             let changed = false;
             for (const [alias, original] of pending) if (rememberAlias(aliases, alias, original)) changed = true;
             if (changed) touch();
@@ -547,11 +585,24 @@ export function readTokenHostView(view: Record<string, unknown>): Record<string,
     : view;
 }
 
+interface IndexedTokenRoute {
+  readonly scope: ReadScope;
+  readonly query: ReadonlySet<string>;
+}
+const EXACT_TOKEN_ROUTES = new Map<string, IndexedTokenRoute>();
+const REGEX_TOKEN_ROUTES: { readonly pattern: RegExp; readonly route: IndexedTokenRoute }[] = [];
+for (const entry of READ_TOKEN_ROUTES) {
+  const indexed: IndexedTokenRoute = { scope: entry.scope, query: new Set(entry.query) };
+  if (typeof entry.path === 'string') EXACT_TOKEN_ROUTES.set(entry.path, indexed);
+  else REGEX_TOKEN_ROUTES.push({ pattern: entry.path, route: indexed });
+}
+
 /** The scope a read-only token needs to GET this URL, or null when no token may: the path in READ_TOKEN_ROUTES and only its query parameters. */
 export function readTokenScope(url: URL): ReadScope | null {
-  const route = READ_TOKEN_ROUTES.find(({ path }) => typeof path === 'string' ? path === url.pathname : path.test(url.pathname));
+  const route = EXACT_TOKEN_ROUTES.get(url.pathname)
+    ?? REGEX_TOKEN_ROUTES.find(item => item.pattern.test(url.pathname))?.route;
   if (!route) return null;
-  for (const name of url.searchParams.keys()) if (!route.query.includes(name)) return null;
+  for (const name of url.searchParams.keys()) if (!route.query.has(name)) return null;
   return route.scope;
 }
 /** The paged exports a local backtest pulls in bulk (docs/dexspread.md 33): counted against READ_TOKEN_BULK_PER_MINUTE. */

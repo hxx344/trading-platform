@@ -419,6 +419,12 @@ export function openManagedSqlite(
       pragmas.push(`PRAGMA cache_size = ${opts.cacheSize};`);
     }
     db.exec(pragmas.join('\n'));
+    if (filePath !== ':memory:') {
+      const mode = String(readPragmaValue(db, 'PRAGMA journal_mode', 'journal_mode') ?? '').toLowerCase();
+      if (mode !== 'wal') {
+        throw new Error(`SQLite 未能进入 WAL 模式：${mode || '未知'}`);
+      }
+    }
     if (opts.initSql) {
       db.exec(opts.initSql);
     }

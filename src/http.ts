@@ -16,7 +16,7 @@ import { openSessionStore, type SessionInfo, type SessionStore } from './session
 import { READ_SCOPE_NAMES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_MAX_BYTES, READ_TOKEN_PER_MINUTE, READ_TOKEN_TOTAL_CONCURRENT, ReadTokenError, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope, type ReadTokens, type ReplyRedactor } from './read-token.ts';
 import type { WebApp } from './web-assets.ts';
 import type { UpdateView } from './service/update-types.ts';
-import { isDisplayRead, READ_CACHE, ReadViewCache, versionLength } from './read-view.ts';
+import { isDisplayRead, READ_CACHE, READ_VERSION, ReadViewCache, versionLength } from './read-view.ts';
 import { readViewReply } from './read-view-server.ts';
 import type { ShellView } from './shell-view.ts';
 import { registerModuleHttp, type ModuleJsonReply, type ModuleRequest, type RegisteredModuleHttp, type RegisteredModuleRoute } from './module-routes.ts';
@@ -450,6 +450,20 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       return { status: 500, body: { code: 'internal', message: '执行器内部错误' } };
     }
   }
+  const tokenGzipByEtag = new Map<string, Buffer>();
+  let tokenGzipBytes = 0;
+  const rememberTokenGzip = (etag: string, zipped: Buffer): void => {
+    if (zipped.length > READ_TOKEN_MAX_BYTES) return;
+    const old = tokenGzipByEtag.get(etag);
+    if (old) { tokenGzipBytes -= old.length; tokenGzipByEtag.delete(etag); }
+    tokenGzipByEtag.set(etag, zipped);
+    tokenGzipBytes += zipped.length;
+    while (tokenGzipBytes > 2 * 1024 * 1024 || tokenGzipByEtag.size > 32) {
+      const oldest = tokenGzipByEtag.keys().next().value!;
+      tokenGzipBytes -= tokenGzipByEtag.get(oldest)!.length;
+      tokenGzipByEtag.delete(oldest);
+    }
+  };
   const send = (response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}, validate = true): void => {
     const refusal = validate ? checkReply(response, status) : undefined;
     if (refusal) ({ status, body } = refusal);
@@ -462,11 +476,17 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       let outStatus = status;
       let payload: string;
       let outHeaders: Record<string, string> = headers;
+      let cachedGzip: Buffer | undefined;
+      let rememberGzip: ((zipped: Buffer) => void) | undefined;
+      let replyVersion: string | undefined;
       if (read && status === 200) {
         const reply = readViewReply(readViews, read.key, read.known, body);
         outStatus = reply.status;
         payload = reply.text ?? '';
         outHeaders = { ...headers, ...reply.headers };
+        cachedGzip = reply.gzip;
+        rememberGzip = reply.rememberGzip;
+        replyVersion = reply.headers[READ_VERSION];
       } else {
         if (read && [401, 403, 404, 409, 423].includes(status)) readViews.delete(read.key);
         payload = JSON.stringify(body) ?? '';
@@ -475,6 +495,9 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         && headers[CONTROL_HEADER] !== '1'
         && outHeaders['content-encoding'] === undefined
         && sessionGzip.has(response);
+      if (canGzip && cachedGzip && Buffer.byteLength(payload) >= JSON_GZIP_MIN_BYTES) {
+        return sendJsonText(response, outStatus, cachedGzip, { ...outHeaders, vary: 'Accept-Encoding', 'content-encoding': 'gzip' });
+      }
       if (canGzip && activeSessionGzips < MAX_SESSION_GZIPS && Buffer.byteLength(payload) >= JSON_GZIP_MIN_BYTES) {
         const baseHeaders = { ...outHeaders, vary: 'Accept-Encoding' };
         activeSessionGzips++;
@@ -485,10 +508,13 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
             if (response.destroyed || response.headersSent) return;
             const lateRefusal = validate && !refusal ? checkReply(response, status) : undefined;
             if (lateRefusal) {
-              if (read) readViews.delete(read.key);
+              if (read && (!replyVersion || readViews.get(read.key)?.version === replyVersion)) {
+                readViews.delete(read.key);
+              }
               return sendJson(response, lateRefusal.status, lateRefusal.body, headers);
             }
             if (error) return sendJsonText(response, outStatus, payload, baseHeaders);
+            rememberGzip?.(zipped);
             sendJsonText(response, outStatus, zipped, { ...baseHeaders, 'content-encoding': 'gzip' });
           });
         } catch {
@@ -507,9 +533,9 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       answer.bytes = Buffer.byteLength(refusal);
       return sendJsonText(response, 413, refusal);
     }
-    masked.commit();
     // Control-plane handoff (e.g. split-mode legacy /api/update) is parsed directly by control/main.ts: never 304 or gzip it.
     if (headers[CONTROL_HEADER] === '1') {
+      masked.commit();
       answer.bytes = bytes;
       return sendJsonText(response, status, payload, headers);
     }
@@ -517,6 +543,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     // Weak ETag over the post-redaction, post-projection JSON payload (RFC 9110: encoding may vary with gzip; scope/key changes always miss).
     const etag = status === 200 ? `W/"tp-${createHash('sha256').update(payload).digest('base64url').slice(0, 22)}"` : undefined;
     if (etag && etagMatches(answer.ifNoneMatch, etag)) {
+      masked.commit();
       answer.bytes = 0;
       response.writeHead(304, { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...baseHeaders, etag });
       response.end();
@@ -524,13 +551,24 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     }
     const outHeaders = etag ? { ...baseHeaders, etag } : baseHeaders;
     answer.bytes = bytes;
-    if (!answer.gzip || bytes < JSON_GZIP_MIN_BYTES) return sendJsonText(response, status, payload, outHeaders);
+    if (!answer.gzip || bytes < JSON_GZIP_MIN_BYTES) {
+      masked.commit();
+      return sendJsonText(response, status, payload, outHeaders);
+    }
+    const cachedTokenGzip = etag ? tokenGzipByEtag.get(etag) : undefined;
+    if (cachedTokenGzip) {
+      masked.commit();
+      answer.zipped = cachedTokenGzip.length;
+      return sendJsonText(response, status, cachedTokenGzip, { ...outHeaders, 'content-encoding': 'gzip' });
+    }
     // On libuv's thread pool, not this thread; the answer goes out whole either way.
     gzip(payload, { level: 4 }, (error, zipped) => {
       if (response.destroyed || response.headersSent) return;
       const lateRefusal = validate && !refusal ? checkReply(response, status) : undefined;
       if (lateRefusal) return send(response, lateRefusal.status, lateRefusal.body, headers, false);
+      masked.commit();
       if (error) return sendJsonText(response, status, payload, outHeaders);
+      if (etag) rememberTokenGzip(etag, zipped);
       answer.zipped = zipped.length;
       sendJsonText(response, status, zipped, { ...outHeaders, 'content-encoding': 'gzip' });
     });
@@ -606,8 +644,14 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (!allowedHost(request.headers.host ?? '')) return send(response, 421, { code: 'host', message: '访问地址不在允许范围内' });
     if (privateSocket && request.headers[EXECUTION_HEADER] !== executionBuild) return send(response, 503, { code: 'execution_version', message: '页面与执行器版本尚未匹配，请稍后重试' }, { [EXECUTION_HEADER]: executionBuild });
-    const url = new URL(request.url ?? '/', 'http://localhost');
-    if (request.url?.startsWith(tradeWritePrefix) && !url.pathname.startsWith(tradeWritePrefix)) {
+    const rawUrl = request.url ?? '/';
+    if (!rawUrl.startsWith('/') || rawUrl.startsWith('//') || rawUrl.includes('\\')) {
+      return send(response, 400, { code: 'invalid_url', message: '请求路径无效' });
+    }
+    let url: URL;
+    try { url = new URL(rawUrl, 'http://localhost'); }
+    catch { return send(response, 400, { code: 'invalid_url', message: '请求路径无效' }); }
+    if (rawUrl.startsWith(tradeWritePrefix) && !url.pathname.startsWith(tradeWritePrefix)) {
       return send(response, 404, { code: 'not_found', message: '不存在' });
     }
     // Before the login and the cookie: a token never logs in, opens the page or acts as a session.
@@ -734,6 +778,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       if (all) security?.stepUp?.revokeAll();
       else security?.stepUp?.revokeSession(activeSession.id);
       const removed = all ? sessions.removeAll() : Number(sessions.remove(requestSessions.get(request)!.value));
+      if (all || sessions.count() === 0) readViews.clear();
       // The sessions are gone from this process either way, so the cookie is cleared either way. Only a removal on disk
       // is reported as done: otherwise a restart would bring them back (sessions.ts persisted()).
       if (!sessions.persisted()) {

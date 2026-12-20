@@ -117,14 +117,19 @@ export function createServiceLog({
   onLine?: (event: LogLineEvent) => void;
 }) {
   const db = new DatabaseSync(file);
-  db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 2000; PRAGMA cache_size = -256; PRAGMA temp_store = FILE;
-    CREATE TABLE IF NOT EXISTS lines (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, level TEXT NOT NULL, text TEXT NOT NULL, source TEXT, trace_id TEXT);
-    PRAGMA journal_size_limit=4194304;`);
-  ensureColumns(db);
-  db.exec(`CREATE INDEX IF NOT EXISTS lines_at ON lines (at);
-    CREATE INDEX IF NOT EXISTS lines_level ON lines (level, id);
-    CREATE INDEX IF NOT EXISTS lines_source ON lines (source, id);
-    CREATE INDEX IF NOT EXISTS lines_trace ON lines (trace_id, id);`);
+  try {
+    db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 2000; PRAGMA cache_size = -256; PRAGMA temp_store = FILE;
+      CREATE TABLE IF NOT EXISTS lines (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, level TEXT NOT NULL, text TEXT NOT NULL, source TEXT, trace_id TEXT);
+      PRAGMA journal_size_limit=4194304;`);
+    ensureColumns(db);
+    db.exec(`CREATE INDEX IF NOT EXISTS lines_at ON lines (at);
+      CREATE INDEX IF NOT EXISTS lines_level ON lines (level, id);
+      CREATE INDEX IF NOT EXISTS lines_source ON lines (source, id);
+      CREATE INDEX IF NOT EXISTS lines_trace ON lines (trace_id, id);`);
+  } catch (error) {
+    try { db.close(); } catch { /* preserve open/init error */ }
+    throw error;
+  }
 
   const insert = db.prepare('INSERT INTO lines (at, level, text, source, trace_id) VALUES (?, ?, ?, ?, ?)');
   let minute = Math.floor(now() / 60_000), dropped = 0, prunedAt = -Infinity;
@@ -148,10 +153,12 @@ export function createServiceLog({
     return stmt;
   };
   let timer: NodeJS.Timeout | undefined;
+  let closed = false;
 
   function flush(forcePrune = false): void {
     if (timer) clearTimeout(timer);
     timer = undefined;
+    if (closed || !db.isOpen) return;
     if (!pending.length && !forcePrune) return;
     const at = now(), prune = forcePrune || at < prunedAt || at - prunedAt >= PRUNE_EVERY_MS;
     db.exec('BEGIN IMMEDIATE');
@@ -166,7 +173,9 @@ export function createServiceLog({
       buffered.info = buffered.problem = buffered.alert = 0;
       if (prune) prunedAt = at;
     } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK');
+      if (db.isTransaction) {
+        try { db.exec('ROLLBACK'); } catch { /* preserve primary transaction failure */ }
+      }
       throw error;
     }
   }
@@ -176,6 +185,7 @@ export function createServiceLog({
   const partials = new Map<string, string>();
 
   function write(text: string, at: number, level: LogLevel = 'info', source: LogSource = 'executor', traceId: string | null = null) {
+    if (closed) return;
     if (buffered[level] < BUFFER_LIMIT[level]) {
       pending.push({ text, at, level, source, traceId });
       buffered[level]++;
@@ -186,6 +196,7 @@ export function createServiceLog({
   }
 
   function append(raw: string, meta?: LogAppendMeta): void {
+    if (closed) return;
     const clockNow = now();
     const at = typeof meta?.at === 'number' && Number.isFinite(meta.at) && meta.at >= 0 ? Math.trunc(meta.at) : clockNow;
     const current = Math.floor(clockNow / 60_000);
@@ -285,6 +296,7 @@ export function createServiceLog({
     append,
     /** Text written to a stream in pieces: whole lines are kept, the rest waits for its newline (bounded, per stream). */
     take(chunk: string, streamKey = '', logSource?: LogSource): void {
+      if (closed) return;
       const lines = ((partials.get(streamKey) ?? '') + chunk).split('\n');
       let rest = lines.pop() ?? '';
       if (rest.length > MAX_PARTIAL) { lines.push(rest); rest = ''; }
@@ -304,11 +316,20 @@ export function createServiceLog({
     query,
     prune: () => flush(true),
     close(): void {
+      if (closed) return;
       process.off('exit', onExit);
       listeners.clear();
-      stmtCache.clear();
-      try { for (const rest of partials.values()) append(rest); partials.clear(); flush(); }
-      finally { db.close(); }
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      try {
+        for (const rest of partials.values()) append(rest);
+        partials.clear();
+        flush();
+      } finally {
+        closed = true;
+        if (timer) { clearTimeout(timer); timer = undefined; }
+        stmtCache.clear();
+        if (db.isOpen) db.close();
+      }
     },
   };
 }

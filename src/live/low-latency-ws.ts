@@ -23,11 +23,23 @@ export interface LowLatencySocket extends SocketLike {
   readonly lowLatency?: boolean;
 }
 
+export interface LowLatencyWsCloseEvent {
+  code?: number;
+  reason?: string;
+  wasClean?: boolean;
+  message?: string;
+}
+
 export interface LowLatencyEventSocket extends LowLatencySocket {
   binaryType: string;
   addEventListener(
-    type: 'open' | 'error' | 'close',
+    type: 'open' | 'error',
     listener: (event: { message?: string }) => void,
+    options?: boolean | { once?: boolean },
+  ): void;
+  addEventListener(
+    type: 'close',
+    listener: (event: LowLatencyWsCloseEvent) => void,
     options?: boolean | { once?: boolean },
   ): void;
   addEventListener(
@@ -37,13 +49,14 @@ export interface LowLatencyEventSocket extends LowLatencySocket {
   ): void;
   addEventListener(
     type: LowLatencyWsEventType,
-    listener: (event: { data?: unknown; message?: string }) => void,
+    listener: (event: { data?: unknown; message?: string; code?: number; reason?: string; wasClean?: boolean }) => void,
     options?: boolean | { once?: boolean },
   ): void;
   removeEventListener(
     type: LowLatencyWsEventType,
     listener:
-      | ((event: { data?: unknown; message?: string }) => void)
+      | ((event: { data?: unknown; message?: string; code?: number; reason?: string; wasClean?: boolean }) => void)
+      | ((event: LowLatencyWsCloseEvent) => void)
       | ((event: { data: unknown }) => void)
       | ((event: { message?: string }) => void)
       | (() => void),
@@ -97,6 +110,12 @@ const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_FRAG_FRAMES = 4096;
 const MAX_EMPTY_CONTINUATIONS = 32;
 const CLOSE_DRAIN_MS = 300;
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+
+function isValidWireCloseCode(code: number): boolean {
+  return (code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006)
+    || (code >= 3000 && code <= 4999);
+}
 
 const nonEmptyEnv = (env: NodeJS.ProcessEnv, keys: readonly string[]): boolean =>
   keys.some(k => typeof env[k] === 'string' && env[k]!.trim() !== '');
@@ -374,6 +393,9 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
   let closedByCaller = false;
   let errorEmitted = false;
   let closeEmitted = false;
+  let closeCode = 1006;
+  let closeReason = '';
+  let closeWasClean = false;
   let handshakeDone = false;
   let handshakeSent = false;
   let handshakeBuf: Buffer = Buffer.alloc(0);
@@ -508,6 +530,9 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
       }
       if (state === 1) {
         state = 2;
+        closeCode = 1000;
+        closeReason = '';
+        closeWasClean = true;
         try {
           if (stream && !stream.destroyed && stream.writable) {
             stream.write(buildClientFrame(0x8, Buffer.alloc(0)));
@@ -560,7 +585,7 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
     fragCount = 0;
     emptyContinuations = 0;
     state = 3;
-    const ev = {};
+    const ev: LowLatencyWsCloseEvent = { code: closeCode, reason: closeReason, wasClean: closeWasClean };
     try { wrapper.onclose?.(ev); } catch { /* 隔离回调异常 */ }
     dispatchListeners('close', ev);
     listeners.open.length = 0;
@@ -723,8 +748,33 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
         continue;
       }
       if (opcode === 0x8) {
+        if (payload.length === 1) {
+          failAndClose(new Error('WebSocket Close 控制帧负载长度非法'));
+          return;
+        }
+        let closePayload: Buffer = Buffer.alloc(0);
+        if (payload.length >= 2) {
+          const code = payload.readUInt16BE(0);
+          if (!isValidWireCloseCode(code)) {
+            failAndClose(new Error(`WebSocket Close 状态码非法: ${code}`));
+            return;
+          }
+          const reasonBuf = payload.subarray(2);
+          const decodedReason = reasonBuf.toString('utf8');
+          if (Buffer.byteLength(decodedReason, 'utf8') !== reasonBuf.length) {
+            failAndClose(new Error('WebSocket Close 原因不是有效 UTF-8'));
+            return;
+          }
+          closeCode = code;
+          closeReason = decodedReason;
+          closeWasClean = true;
+          closePayload = Buffer.from(payload.subarray(0, 2));
+        } else {
+          closeCode = 1005;
+          closeReason = '';
+          closeWasClean = true;
+        }
         state = 2;
-        const closePayload = payload.length >= 2 ? Buffer.from(payload.subarray(0, 2)) : Buffer.alloc(0);
         writeControlFrame(0x8, closePayload);
         try { stream?.end(); } catch { /* ignore */ }
         if (!closeDrainTimer) {
@@ -877,12 +927,15 @@ export function createLowLatencyWs(url: string, options?: LowLatencyWsOptions): 
     processFrames(chunk);
   }
 
-  if (options?.connectTimeoutMs !== undefined && options.connectTimeoutMs > 0) {
+  const connectTimeoutMs = options?.connectTimeoutMs === undefined
+    ? DEFAULT_CONNECT_TIMEOUT_MS
+    : options.connectTimeoutMs;
+  if (Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0) {
     connectTimer = setTimeout(() => {
       if (!handshakeDone && state === 0) {
         failAndClose(new Error('WebSocket 建连超时'));
       }
-    }, options.connectTimeoutMs);
+    }, connectTimeoutMs);
     connectTimer.unref?.();
   }
 

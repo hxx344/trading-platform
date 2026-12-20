@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { ContractError } from '../contracts.ts';
 import { TRADE_REQUEST_CONFLICT_CODE } from '../trade-request.ts';
 import { domainRequestOwner, openDomainRequestJournal, type DomainRequest, type preflightRefusal } from './domain-request-journal.ts';
@@ -20,37 +20,60 @@ export function mevStopReceipts(file: string, now: () => number, report: (cause:
   const pending = new Map<string, Marker>();
   let db: DatabaseSync | undefined, journal: ReturnType<typeof openDomainRequestJournal> | undefined;
   let retryDb: DatabaseSync | undefined, loaded = !existsSync(retryFile);
+  let retryStmts: {
+    selectOne: StatementSync;
+    selectBatch: StatementSync;
+    insertStop: StatementSync;
+    deleteStop: StatementSync;
+  } | undefined;
   let cursor = '';
   let timer: NodeJS.Timeout | undefined;
+  let closed = false;
+  const unavailable = () => new ContractError(503, 'trade_request_unavailable', '暂时无法核对原停止编号，请使用原编号重试');
 
   function primary() {
+    if (closed) throw unavailable();
     if (journal) return journal;
-    db ??= new DatabaseSync(file);
-    db.exec('PRAGMA busy_timeout=0; PRAGMA synchronous=FULL');
-    return journal = openDomainRequestJournal(db);
+    const opened = new DatabaseSync(file);
+    try {
+      opened.exec('PRAGMA busy_timeout=0; PRAGMA synchronous=FULL');
+      db = opened;
+      return journal = openDomainRequestJournal(opened);
+    } catch (cause) {
+      try { opened.close(); } catch { /* preserve open error */ }
+      throw cause;
+    }
   }
   function retryStore() {
-    if (retryDb) return retryDb;
+    if (closed) throw unavailable();
+    if (retryDb && retryStmts) return retryStmts;
     const opened = new DatabaseSync(retryFile);
     try {
       opened.exec('PRAGMA busy_timeout=0; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS stops (id TEXT PRIMARY KEY, owner TEXT NOT NULL, session TEXT NOT NULL, at INTEGER NOT NULL)');
-      return retryDb = opened;
+      retryStmts = {
+        selectOne: opened.prepare('SELECT id,owner,session,at FROM stops WHERE id=?'),
+        selectBatch: opened.prepare('SELECT id,owner,session,at FROM stops WHERE id>? ORDER BY id LIMIT 8'),
+        insertStop: opened.prepare('INSERT INTO stops(id,owner,session,at) VALUES (?,?,?,?)'),
+        deleteStop: opened.prepare('DELETE FROM stops WHERE id=?'),
+      };
+      retryDb = opened;
+      return retryStmts;
     } catch (cause) { opened.close(); throw cause; }
   }
   function load(id?: string) {
-    if (loaded) return;
-    const store = retryStore();
+    if (loaded || closed) return;
+    const stmts = retryStore();
     if (id !== undefined) {
-      const row = store.prepare('SELECT id,owner,session,at FROM stops WHERE id=?').get(id) as StoredMarker | undefined;
+      const row = stmts.selectOne.get(id) as StoredMarker | undefined;
       if (row) pending.set(id, { ...row, saved: true });
       return;
     }
-    const rows = store.prepare('SELECT id,owner,session,at FROM stops WHERE id>? ORDER BY id LIMIT 8').all(cursor) as StoredMarker[];
+    const rows = stmts.selectBatch.all(cursor) as StoredMarker[];
     for (const row of rows) { pending.set(row.id, { ...row, saved: true }); cursor = row.id; }
     loaded = rows.length < 8;
   }
   function saveMarker(marker: Marker) {
-    const written = retryStore().prepare('INSERT INTO stops(id,owner,session,at) VALUES (?,?,?,?)').run(marker.id, marker.owner, marker.session, marker.at);
+    const written = retryStore().insertStop.run(marker.id, marker.owner, marker.session, marker.at);
     if (!written.changes) throw new Error('停止补记未能保存');
     marker.saved = true;
   }
@@ -70,7 +93,7 @@ export function mevStopReceipts(file: string, now: () => number, report: (cause:
       }
     }
     if (marker.saved) {
-      try { retryStore().prepare('DELETE FROM stops WHERE id=?').run(marker.id); }
+      try { retryStore().deleteStop.run(marker.id); }
       catch (cause) {
         if (!busy(cause)) report(cause);
         return false;
@@ -79,8 +102,10 @@ export function mevStopReceipts(file: string, now: () => number, report: (cause:
     return true;
   }
   function schedule(delay: number) {
+    if (closed) return;
     timer ??= setTimeout(() => {
       timer = undefined;
+      if (closed) return;
       try { load(); } catch (cause) { if (!busy(cause)) report(cause); }
       // Rotate even on a busy store so other IDs can use whichever database is already writable.
       let remaining = Math.min(8, pending.size);
@@ -89,12 +114,13 @@ export function mevStopReceipts(file: string, now: () => number, report: (cause:
         if (!advance(marker)) pending.set(marker.id, marker);
         if (--remaining === 0) break;
       }
-      if (!loaded || pending.size) schedule(Math.min(delay * 2, 5_000));
+      if (!closed && (!loaded || pending.size)) schedule(Math.min(delay * 2, 5_000));
     }, delay).unref();
   }
   if (!loaded) schedule(250);
 
   function remember(request: DomainRequest, session: string, at: number) {
+    if (closed) return;
     const marker = { id: request.requestId, owner: domainRequestOwner(request.subject), session, at };
     pending.set(marker.id, marker);
     try { saveMarker(marker); }
@@ -110,7 +136,6 @@ export function mevStopReceipts(file: string, now: () => number, report: (cause:
     }
     return true;
   }
-  const unavailable = () => new ContractError(503, 'trade_request_unavailable', '暂时无法核对原停止编号，请使用原编号重试');
   function primaryReplay(fast: ReturnType<typeof primary>, request: DomainRequest, session: string) {
     try {
       const receipt = fast.lookupReceipt(request, 'live-stop', [session]);
@@ -160,7 +185,15 @@ export function mevStopReceipts(file: string, now: () => number, report: (cause:
       }, { allowWithoutReceipt: true, onStorageError: failed, refusal });
     },
     close() {
-      clearTimeout(timer); retryDb?.close(); retryDb = undefined; db?.close(); db = undefined; journal = undefined;
+      closed = true;
+      clearTimeout(timer);
+      timer = undefined;
+      retryStmts = undefined;
+      if (retryDb?.isOpen) retryDb.close();
+      retryDb = undefined;
+      if (db?.isOpen) db.close();
+      db = undefined;
+      journal = undefined;
     },
   };
 }

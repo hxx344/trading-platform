@@ -42,9 +42,15 @@ export function versionLength(version: string | null): number {
   return length > 0 && length <= MAX_VIEW_LENGTH ? length : -1;
 }
 
+interface CachedViewSlot {
+  current: ReadView;
+  previous?: ReadView;
+  chars: number;
+}
+
 /** The browser retains only session memory. The executor uses the same bounds for its previous replies. */
 export class ReadViewCache {
-  private entries = new Map<string, ReadView>();
+  private entries = new Map<string, CachedViewSlot>();
   private size = 0;
 
   get(key: string): ReadView | undefined {
@@ -53,26 +59,50 @@ export class ReadViewCache {
       this.entries.delete(key);
       this.entries.set(key, hit);
     }
-    return hit;
+    return hit?.current;
+  }
+
+  /** Finds either the latest view or the single prior baseline retained for concurrent multi-tab delta patching. */
+  getVersion(key: string, version: string): ReadView | undefined {
+    const hit = this.entries.get(key);
+    if (!hit) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    if (hit.current.version === version) return hit.current;
+    if (hit.previous?.version === version) return hit.previous;
+    return undefined;
   }
 
   delete(key: string): void {
     const old = this.entries.get(key);
-    if (old) { this.size -= old.text.length + key.length; this.entries.delete(key); }
+    if (old) { this.size -= old.chars; this.entries.delete(key); }
   }
 
   set(key: string, view: ReadView): void {
+    if (view.text.length > MAX_VIEW_LENGTH || key.length > 32_768) {
+      this.delete(key);
+      return;
+    }
+    const old = this.entries.get(key);
+    if (old?.current.version === view.version) {
+      this.entries.delete(key);
+      this.entries.set(key, old);
+      return;
+    }
+    const previous = old && view.text.length + old.current.text.length <= 2 * MAX_VIEW_LENGTH
+      ? old.current
+      : undefined;
     this.delete(key);
-    if (view.text.length > MAX_VIEW_LENGTH || key.length > 32_768) return;
-    this.entries.set(key, view);
-    this.size += view.text.length + key.length;
+    const chars = key.length + view.text.length + (previous ? previous.text.length : 0);
+    this.entries.set(key, previous ? { current: view, previous, chars } : { current: view, chars });
+    this.size += chars;
     while (this.size > 4 * MAX_VIEW_LENGTH || this.entries.size > 64) this.delete(this.entries.keys().next().value!);
   }
 
   clear(): void { this.entries.clear(); this.size = 0; }
 
   deletePrefix(prefix: string): void {
-    for (const key of this.entries.keys()) if (key.startsWith(prefix)) this.delete(key);
+    for (const key of [...this.entries.keys()]) if (key.startsWith(prefix)) this.delete(key);
   }
 }
 

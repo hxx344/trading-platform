@@ -128,16 +128,24 @@ export function openStore(file: string, { busyTimeoutMs = 5000, walResetBytes = 
     catch (error) { if (isBusy(error)) stats.busy++; throw error; }
     const acquired = performance.now(), wait = acquired - requested;
     const slot = stats.transactions++ % SAMPLE_LIMIT;
-    const bucket = WAIT_BUCKETS_MS.findIndex(limit => wait < limit);
-    stats.waitBuckets[bucket < 0 ? WAIT_BUCKETS_MS.length : bucket]++;
+    let bucket: number = WAIT_BUCKETS_MS.length;
+    for (let i = 0; i < WAIT_BUCKETS_MS.length; i++) {
+      if (wait < WAIT_BUCKETS_MS[i]!) { bucket = i; break; }
+    }
+    stats.waitBuckets[bucket]++;
     stats.maxWaitMs = Math.max(stats.maxWaitMs, wait); waits[slot] = wait;
     try {
       const result = operation();
-      if (result && typeof (result as { then?: unknown }).then === 'function') throw new StoreError('async_transaction', '事务回调不能是异步函数');
+      if (result && typeof (result as { then?: unknown }).then === 'function') {
+        Promise.resolve(result).catch(() => undefined);
+        throw new StoreError('async_transaction', '事务回调不能是异步函数');
+      }
       db.exec('COMMIT');
       return result;
     } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK');
+      if (db.isTransaction) {
+        try { db.exec('ROLLBACK'); } catch { /* preserve original transaction failure */ }
+      }
       throw error;
     } finally {
       const hold = performance.now() - acquired;
@@ -147,7 +155,11 @@ export function openStore(file: string, { busyTimeoutMs = 5000, walResetBytes = 
 
   const walBytes = (): number => statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0;
   let walRetryAt = 0, walRetryMs = WAL_RESET_RETRY_MS;
+  try { migrate(db, tx); db.exec(READ_INDEXES); } catch (error) { db.close(); throw error; }
+  const walCheckpointStmt = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)');
+  const schemaVersionStmt = db.prepare('SELECT IFNULL(MAX(version), 0) AS version FROM schema_migrations');
   function maintainWal(now = performance.now()): WalMaintenance {
+    if (!db.isOpen) return { action: 'idle', walBytes: 0, ms: 0 };
     const size = walBytes();
     if (size <= walResetBytes) { walRetryAt = 0; walRetryMs = WAL_RESET_RETRY_MS; return { action: 'idle', walBytes: size, ms: 0 }; }
     if (db.isTransaction || now < walRetryAt) return { action: 'waiting', walBytes: size, ms: 0 };
@@ -155,10 +167,12 @@ export function openStore(file: string, { busyTimeoutMs = 5000, walResetBytes = 
     let busy = true;
     // TRUNCATE waits for readers on older snapshots while holding the write lock, so the wait is kept short and restored afterwards.
     db.exec(`PRAGMA busy_timeout=${Math.trunc(walResetWaitMs)}`);
-    try { busy = (db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number }).busy !== 0; }
+    try { busy = (walCheckpointStmt.get() as { busy: number }).busy !== 0; }
     catch (error) { if (!isBusy(error)) throw error; }
     finally {
-      db.exec(`PRAGMA busy_timeout=${Math.trunc(busyTimeoutMs)}`);
+      if (db.isOpen) {
+        try { db.exec(`PRAGMA busy_timeout=${Math.trunc(busyTimeoutMs)}`); } catch { /* best effort */ }
+      }
       // Any failure, not only a busy one, is retried with the growing delay.
       if (busy) { walRetryAt = now + walRetryMs; walRetryMs = Math.min(walRetryMs * 2, WAL_RESET_RETRY_MAX_MS); }
       else { walRetryAt = 0; walRetryMs = WAL_RESET_RETRY_MS; }
@@ -166,10 +180,9 @@ export function openStore(file: string, { busyTimeoutMs = 5000, walResetBytes = 
     return { action: busy ? 'busy' : 'reset', walBytes: walBytes(), ms: performance.now() - started };
   }
 
-  try { migrate(db, tx); db.exec(READ_INDEXES); } catch (error) { db.close(); throw error; }
   return {
     db, file,
-    schemaVersion: () => (db.prepare('SELECT IFNULL(MAX(version), 0) AS version FROM schema_migrations').get() as { version: number }).version,
+    schemaVersion: () => (schemaVersionStmt.get() as { version: number }).version,
     tx, walBytes, maintainWal,
     stats: (includeSamples = true) => ({ ...stats, waitBuckets: [...stats.waitBuckets], waits: includeSamples ? ordered(waits) : [], holds: includeSamples ? ordered(holds) : [] }),
     close: () => { if (db.isOpen) db.close(); },

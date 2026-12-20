@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ContractError, UUID, text } from '../contracts.ts';
+import { withImmediateTransaction } from '../core/sqlite-base.ts';
 import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestReceipt, type TradeRequestRejectionCode, type TradeRequestResolution } from '../trade-request.ts';
 
 export interface DomainRequest {
@@ -48,7 +49,7 @@ export function preflightRefusal(status: number, code: string, message: string):
   return undefined;
 }
 
-const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value) ?? 'undefined').digest('hex');
 export const domainRequestOwner = (subject: string): string => digest(subject);
 
 function assertScope(row: Stored, operation: string, owner: string, fingerprint: string): void {
@@ -176,8 +177,7 @@ export function openDomainRequestJournal(db: DatabaseSync) {
     recoverAcceptance(id: string, operation: string, owner: string, intent: unknown, receipt: TradeRequestReceipt, value: unknown): void {
       const statements = ledger ??= prepareJournal(db);
       const fingerprint = digest(intent);
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      withImmediateTransaction(db, () => {
         const row = statements.read(id);
         if (row) assertScope(row, operation, owner, fingerprint);
         const existing = decision(row);
@@ -189,8 +189,7 @@ export function openDomainRequestJournal(db: DatabaseSync) {
           if (!row && !statements.insert.run(id, operation, owner, fingerprint).changes) throw new Error('交易请求编号未能登记');
           if (!statements.save(id, { receipt, value }).changes) throw new Error('交易回执未能保存');
         }
-        db.exec('COMMIT');
-      } catch (cause) { db.exec('ROLLBACK'); throw cause; }
+      });
     },
     // A native transaction may provide its own binding when this ledger cannot record a reducing action.
     assertScopeIfKnown(request: DomainRequest, operation: string, intent: unknown): void {
@@ -204,12 +203,15 @@ export function openDomainRequestJournal(db: DatabaseSync) {
       return acceptedRow(operation, id)?.value;
     },
     reviseRequest(operation: string, id: string, project: (value: unknown) => unknown | undefined): boolean {
-      const accepted = acceptedRow(operation, id);
-      if (!accepted) return false;
-      const value = project(accepted.value);
-      if (value === undefined) return false;
-      ledger!.save(id, { ...accepted, value });
-      return true;
+      if (!ledger) throw new Error('交易回执库不可用');
+      return withImmediateTransaction(db, () => {
+        const accepted = acceptedRow(operation, id);
+        if (!accepted) return false;
+        const value = project(accepted.value);
+        if (value === undefined) return false;
+        ledger!.save(id, { ...accepted, value });
+        return true;
+      });
     },
     has(id: string): boolean {
       if (!ledger) throw new Error('交易回执库不可用');
@@ -226,17 +228,27 @@ export function openDomainRequestJournal(db: DatabaseSync) {
     },
     values(referenceIndex: string): unknown[] {
       if (!ledger) return [];
-      const records = ledger.related.all(referenceIndex) as { accepted: string }[];
-      return records.map(row => (JSON.parse(row.accepted) as Accepted).value);
+      const records = ledger.related.all(referenceIndex) as { accepted: string | null }[];
+      const out: unknown[] = [];
+      for (const row of records) {
+        if (!row.accepted) continue;
+        const recorded = decision({ operation: '', owner: '', fingerprint: '', accepted: row.accepted });
+        if (recorded && 'receipt' in recorded) out.push(recorded.value);
+      }
+      return out;
     },
     revise(referenceId: string, project: (operation: string, value: unknown) => unknown | undefined): void {
       const statements = ledger ??= prepareJournal(db);
-      const records = statements.related.all(referenceId) as { id: string; operation: string; accepted: string }[];
-      for (const row of records) {
-        const recorded = JSON.parse(row.accepted) as Accepted;
-        const value = project(row.operation, recorded.value);
-        if (value !== undefined) statements.save(row.id, { ...recorded, value });
-      }
+      withImmediateTransaction(db, () => {
+        const records = statements.related.all(referenceId) as { id: string; operation: string; accepted: string | null }[];
+        for (const row of records) {
+          if (!row.accepted) continue;
+          const recorded = decision({ operation: row.operation, owner: '', fingerprint: '', accepted: row.accepted });
+          if (!recorded || !('receipt' in recorded)) continue;
+          const value = project(row.operation, recorded.value);
+          if (value !== undefined) statements.save(row.id, { ...recorded, value });
+        }
+      });
     },
   };
 }

@@ -6,6 +6,7 @@
 import { dexStatus, type DexStatus } from '../dex/ipc.ts';
 import { marketHealth } from '../market/ipc.ts';
 import type { PerpetualStatusView } from '../monitor/perpetual.ts';
+import { redactDiagnostic } from '../redact-diagnostic.ts';
 import type { IncidentRecorder, NoticeKind } from './dependency-history.ts';
 import { lasted } from './feishu.ts';
 import type { WatchStatus } from './watch.ts';
@@ -136,7 +137,7 @@ export interface HealthWatchOptions {
 }
 
 const clip = (text: string, max = 160) => text.length > max ? `${text.slice(0, max)}…` : text;
-const reason = (error: unknown) => clip(error instanceof Error ? (error.cause instanceof Error ? `${error.message}（${error.cause.message}）` : error.message) : String(error));
+const reason = (error: unknown) => clip(redactDiagnostic(error instanceof Error ? (error.cause instanceof Error ? `${error.message}（${error.cause.message}）` : error.message) : String(error)));
 const FEED_STATUS: Record<string, string> = { connecting: '连接中', stale: '数据过期', error: '出错', disabled: '已停用', live: '正常' };
 
 /** Any HTTP answer from the control port means the control process is up; only a refused, reset or silent connection is not. */
@@ -187,7 +188,7 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
     // Outside the probe: a notifier that cannot queue is not a market that cannot be reached.
     if (restartPending) {
       try { notify('【行情服务已重启】公开行情进程（trading-platform-market）换了新实例，期间的行情订阅已重新建立；如非升级所致，请查看该服务日志'); restartPending = false; }
-      catch (error) { if (restartPending !== 'failing') log(`行情服务重启通知未能入队，之后每轮重试：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`); restartPending = 'failing'; }
+      catch (error) { if (restartPending !== 'failing') log(`行情服务重启通知未能入队，之后每轮重试：${reason(error)}`); restartPending = 'failing'; }
     }
     incidents.observe('market', '行情服务不可用', '公开行情进程（trading-platform-market）', market.ok ? null : `无法连接：${market.error}`, { afterMs: PROCESS_DOWN_AFTER_MS, repeatMs: HEALTH_REPEAT_MS });
   }
@@ -212,7 +213,7 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
     } catch (error) { record(dex, error); }
     if (dexRestartPending) {
       try { notify('【DEX 价差服务已重启】DEX 价差进程（trading-platform-dex）换了新实例，采集与模拟盘已重新开始；如非升级所致，请查看该服务日志（journalctl -u trading-platform-dex）'); dexRestartPending = false; }
-      catch (error) { if (dexRestartPending !== 'failing') log(`DEX 价差服务重启通知未能入队，之后每轮重试：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`); dexRestartPending = 'failing'; }
+      catch (error) { if (dexRestartPending !== 'failing') log(`DEX 价差服务重启通知未能入队，之后每轮重试：${reason(error)}`); dexRestartPending = 'failing'; }
     }
     incidents.observe('dex', 'DEX 价差服务不可用', 'DEX 价差进程（trading-platform-dex）', dex.ok ? null : `无法连接：${dex.error}；DEX 价差页面暂不可用，交易执行不受影响`, { afterMs: DEX_DOWN_AFTER_MS, repeatMs: HEALTH_REPEAT_MS });
   }
@@ -229,7 +230,7 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
     const at = now();
     for (const venue of view.venues) {
       const problem = venue.status === 'live' || venue.status === 'disabled' ? null
-        : `${FEED_STATUS[venue.status] ?? venue.status}${venue.lastMessageAt ? `，最后一条消息在 ${lasted(Math.max(0, at - venue.lastMessageAt))}前` : '，尚未收到消息'}${venue.error ? `：${clip(venue.error, 100)}` : ''}`;
+        : `${FEED_STATUS[venue.status] ?? venue.status}${venue.lastMessageAt ? `，最后一条消息在 ${lasted(Math.max(0, at - venue.lastMessageAt))}前` : '，尚未收到消息'}${venue.error ? `：${clip(redactDiagnostic(venue.error), 100)}` : ''}`;
       incidents.observe(`feed:${venue.id}`, '永续行情断流', `${venue.id}`, problem,
         { afterMs: FEED_DOWN_AFTER_MS, repeatMs: null, starting: venue.status === 'connecting' && venue.lastMessageAt === null && !venue.error });
     }

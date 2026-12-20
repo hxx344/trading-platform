@@ -430,11 +430,20 @@ export function createHttpGuard(options: HttpGuardOptions = {}) {
   }
 
   function pruneBucket(bucket: ScopeBucket, at: number): void {
-    // 墙钟回拨时清空未来时间戳，避免窗口假满锁死
-    if (bucket.head < bucket.timestamps.length && bucket.timestamps[bucket.timestamps.length - 1]! > at) {
-      bucket.timestamps.length = 0;
-      bucket.head = 0;
-      return;
+    if (bucket.head < bucket.timestamps.length) {
+      const last = bucket.timestamps[bucket.timestamps.length - 1]!;
+      if (last > at) {
+        // 大幅墙钟回拨（>= windowMs）时清空未来时间戳，避免窗口假满锁死；
+        // 窗口内并发乱序或毫秒级微调则钳制到当前时刻，避免整桶配额计数被清零绕过。
+        if (last - at >= windowMs) {
+          bucket.timestamps.length = 0;
+          bucket.head = 0;
+          return;
+        }
+        for (let i = bucket.timestamps.length - 1; i >= bucket.head && bucket.timestamps[i]! > at; i--) {
+          bucket.timestamps[i] = at;
+        }
+      }
     }
     while (bucket.head < bucket.timestamps.length && at - bucket.timestamps[bucket.head]! >= windowMs) {
       bucket.head += 1;

@@ -17,22 +17,41 @@ export function probeResponse(challenge: string, controlBuild: string, root: str
 
 function readyHeaders(options: RequestOptions): Promise<IncomingHttpHeaders> {
   return new Promise((resolve, reject) => {
-    const req = get({ ...options, path: '/api/ready', agent: false,
-      signal: AbortSignal.timeout(2500) }, res => {
+    let settled = false;
+    const finish = (err: Error | null, headers?: IncomingHttpHeaders) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(headers!);
+    };
+    const req = get({
+      ...options,
+      path: '/api/ready',
+      agent: false,
+      signal: AbortSignal.timeout(2500),
+    }, res => {
       let body = '';
       res.setEncoding('utf8');
-      res.on('error', reject);
+      res.on('error', err => finish(err instanceof Error ? err : new Error(String(err))));
       res.on('data', (chunk: string) => {
         body += chunk;
-        if (body.length > 128) res.destroy(new Error('就绪应答过大'));
+        if (body.length > 128) {
+          const err = new Error('就绪应答过大');
+          res.destroy(err);
+          finish(err);
+        }
       });
       res.on('end', () => {
         // The execution loops can still be warming up. Both answers must come through the expected components.
-        if ((res.statusCode === 200 && body === '{"ready":true}') || (res.statusCode === 503 && body === '{"ready":false}')) resolve(res.headers);
-        else reject(new Error('执行器没有返回目标版本的就绪状态'));
+        if ((res.statusCode === 200 && body === '{"ready":true}') || (res.statusCode === 503 && body === '{"ready":false}')) {
+          finish(null, res.headers);
+        } else {
+          res.destroy();
+          finish(new Error('执行器没有返回目标版本的就绪状态'));
+        }
       });
     });
-    req.on('error', reject);
+    req.on('error', err => finish(err instanceof Error ? err : new Error(String(err))));
   });
 }
 

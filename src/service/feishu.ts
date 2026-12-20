@@ -429,34 +429,48 @@ export async function sendFeishu(feishu: FeishuSecret, message: Record<string, u
 
 export function createNotifier({ file, events, latestSeq, job, feishu, alertEnabled, policy, fallback, minSendGapMs = 0, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now, fetchImpl = (url, init) => fetch(url, init), log = line => process.stderr.write(`${line}\n`), chainArbNotificationExpiry }: NotifierOptions) {
   const db = new DatabaseSync(file);
-  db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
-    CREATE TABLE IF NOT EXISTS cursor (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, text TEXT NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, sent_at INTEGER, last_error TEXT, repeat_key TEXT, guarded_due_at INTEGER, card_json TEXT);
-    CREATE INDEX IF NOT EXISTS outbox_due ON outbox(sent_at, next_at);
-    CREATE TABLE IF NOT EXISTS repeats (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS once (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS outbox_created ON outbox(created_at);
-    CREATE INDEX IF NOT EXISTS repeats_at ON repeats(at);
-    CREATE INDEX IF NOT EXISTS once_at ON once(at);`);
-  // A fresh outbox starts at the current end of the log: history from before the notifier existed is not replayed.
-  if (!db.prepare('SELECT 1 FROM cursor').get()) db.prepare('INSERT INTO cursor(id, seq) VALUES (1, ?)').run(latestSeq());
   const tx = <T>(operation: () => T): T => {
     db.exec('BEGIN IMMEDIATE');
-    try { const result = operation(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
+    try {
+      const result = operation();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      if (db.isTransaction) {
+        try { db.exec('ROLLBACK'); } catch { /* preserve primary transaction failure */ }
+      }
+      throw error;
+    }
   };
-  // Older outboxes retained only the rendered message. Those opportunities have no matching account proof.
-  tx(() => {
-    const existing = db.prepare("SELECT name FROM pragma_table_info('outbox')").all().map(row => row.name);
-    if (!existing.includes('repeat_key')) db.exec('ALTER TABLE outbox ADD COLUMN repeat_key TEXT');
-    if (!existing.includes('guarded_due_at')) db.exec('ALTER TABLE outbox ADD COLUMN guarded_due_at INTEGER');
-    if (!existing.includes('card_json')) db.exec('ALTER TABLE outbox ADD COLUMN card_json TEXT');
-    // Check on every open: a prior version may have run in between two starts of this one.
-    db.exec(`DELETE FROM outbox WHERE sent_at IS NULL AND (repeat_key GLOB 'chain-arb:*' OR
-      (repeat_key IS NULL AND text GLOB '【链上折价套利】*'))`);
-    db.prepare("UPDATE outbox SET guarded_due_at = next_at, next_at = ? WHERE sent_at IS NULL AND repeat_key GLOB 'chain-arb-deposit:*' AND guarded_due_at IS NULL").run(GUARDED_LEGACY_DUE);
-    db.exec('CREATE INDEX IF NOT EXISTS outbox_current_due ON outbox(COALESCE(guarded_due_at, next_at)) WHERE sent_at IS NULL');
-  });
+  try {
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
+      CREATE TABLE IF NOT EXISTS cursor (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, text TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, sent_at INTEGER, last_error TEXT, repeat_key TEXT, guarded_due_at INTEGER, card_json TEXT);
+      CREATE INDEX IF NOT EXISTS outbox_due ON outbox(sent_at, next_at);
+      CREATE TABLE IF NOT EXISTS repeats (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS once (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS outbox_created ON outbox(created_at);
+      CREATE INDEX IF NOT EXISTS repeats_at ON repeats(at);
+      CREATE INDEX IF NOT EXISTS once_at ON once(at);`);
+    // A fresh outbox starts at the current end of the log: history from before the notifier existed is not replayed.
+    if (!db.prepare('SELECT 1 FROM cursor').get()) db.prepare('INSERT INTO cursor(id, seq) VALUES (1, ?)').run(latestSeq());
+    // Older outboxes retained only the rendered message. Those opportunities have no matching account proof.
+    tx(() => {
+      const existing = db.prepare("SELECT name FROM pragma_table_info('outbox')").all().map(row => row.name);
+      if (!existing.includes('repeat_key')) db.exec('ALTER TABLE outbox ADD COLUMN repeat_key TEXT');
+      if (!existing.includes('guarded_due_at')) db.exec('ALTER TABLE outbox ADD COLUMN guarded_due_at INTEGER');
+      if (!existing.includes('card_json')) db.exec('ALTER TABLE outbox ADD COLUMN card_json TEXT');
+      // Check on every open: a prior version may have run in between two starts of this one.
+      db.exec(`DELETE FROM outbox WHERE sent_at IS NULL AND (repeat_key GLOB 'chain-arb:*' OR
+        (repeat_key IS NULL AND text GLOB '【链上折价套利】*'))`);
+      db.prepare("UPDATE outbox SET guarded_due_at = next_at, next_at = ? WHERE sent_at IS NULL AND repeat_key GLOB 'chain-arb-deposit:*' AND guarded_due_at IS NULL").run(GUARDED_LEGACY_DUE);
+      db.exec('CREATE INDEX IF NOT EXISTS outbox_current_due ON outbox(COALESCE(guarded_due_at, next_at)) WHERE sent_at IS NULL');
+    });
+  } catch (error) {
+    try { db.close(); } catch { /* preserve open/init error */ }
+    throw error;
+  }
   const stmtCache = new Map<string, StatementSync>();
   const stmt = (sql: string): StatementSync => {
     let prepared = stmtCache.get(sql);

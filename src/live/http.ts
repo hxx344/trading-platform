@@ -51,10 +51,16 @@ export interface ExchangeOptions {
  * whatever the abort listener sees, and every failure of a read is read-failed. HTTP status and venue codes are returned
  * to the caller, which alone can tell a definitive rejection from an unknown outcome.
  */
+const MAX_TIMER_MS = 2_147_483_647;
+
 export async function exchange(fetchImpl: FetchLike, timeoutMs: number, request: HttpRequest, { signal, beforeSend }: ExchangeOptions): Promise<HttpReply> {
   const mutation = beforeSend !== undefined;
   const failure = (message: string): VenueError => new VenueError(mutation ? 'uncertain' : 'read-failed', message);
   if (signal.aborted) throw new VenueError(mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送');
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new VenueError(mutation ? 'not-sent' : 'read-failed', '请求超时参数无效，未发送');
+  }
+  const effectiveTimeoutMs = Math.min(MAX_TIMER_MS, Math.max(1, Math.trunc(timeoutMs)));
   if (beforeSend) {
     try { beforeSend(); } catch (error) {
       const reasonCode = error instanceof VenueError ? error.reasonCode : undefined;
@@ -65,10 +71,10 @@ export async function exchange(fetchImpl: FetchLike, timeoutMs: number, request:
   let timedOut = false;
   const forward = (): void => controller.abort();
   signal.addEventListener('abort', forward, { once: true });
-  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, effectiveTimeoutMs);
   let interrupt!: () => void;
   const interrupted = new Promise<never>((_resolve, reject) => {
-    interrupt = () => reject(failure(timedOut ? `请求超过 ${timeoutMs} 毫秒` : '请求已取消'));
+    interrupt = () => reject(failure(timedOut ? `请求超过 ${effectiveTimeoutMs} 毫秒` : '请求已取消'));
     controller.signal.addEventListener('abort', interrupt, { once: true });
   });
   interrupted.catch(() => undefined);

@@ -5,7 +5,7 @@
 // skipped rather than sent in a burst, and a send that keeps failing gives up on its period after three tries. The
 // interval comes from config.json until it is set on the 设置 page, which then wins; the page can also ask for a card now.
 // A service with no module section sends nothing.
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { FeishuSecret } from './config.ts';
 import { FeishuSendError, sendFeishu } from './feishu.ts';
 import { MIN_SUMMARY_MINUTES } from './alert-policy.ts';
@@ -100,28 +100,38 @@ function clampSummaryIntervalMs(rawMs: number): number {
 
 export function createSummary({ file, intervalMinutes, robot, collect, now = Date.now, fetchImpl, log = line => process.stderr.write(`${line}\n`) }: SummaryOptions) {
   const db = new DatabaseSync(file);
-  db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
-    CREATE TABLE IF NOT EXISTS summary_schedule (id INTEGER PRIMARY KEY CHECK (id = 1), next_due_at INTEGER NOT NULL, interval_ms INTEGER NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER, last_sent_at INTEGER, last_error TEXT, last_error_at INTEGER);`);
-  // Added in v0.10.1, after the table: the page's interval (null: follow config.json), the robot the schedule was made
-  // for and the one the last card went to. v0.10.0 names its columns and ignores these.
-  const columns = new Set((db.prepare('PRAGMA table_info(summary_schedule)').all() as { name: string }[]).map(column => column.name));
-  for (const [name, type] of [['page_interval_ms', 'INTEGER'], ['robot', 'TEXT'], ['last_sent_robot', 'TEXT']] as const) {
-    if (!columns.has(name)) db.exec(`ALTER TABLE summary_schedule ADD COLUMN ${name} ${type}`);
-  }
   const configInterval = intervalMinutes * 60_000;
   type Row = { nextDueAt: number; intervalMs: number; pageIntervalMs: number | null; attempts: number; retryAt: number | null; lastSentAt: number | null; lastSentRobot: 'scheduled' | 'event' | null; robot: string | null; lastError: string | null; lastErrorAt: number | null };
-  const read = (): Row => db.prepare(`SELECT next_due_at AS nextDueAt, interval_ms AS intervalMs, page_interval_ms AS pageIntervalMs, attempts, retry_at AS retryAt,
-    last_sent_at AS lastSentAt, last_sent_robot AS lastSentRobot, robot, last_error AS lastError, last_error_at AS lastErrorAt FROM summary_schedule WHERE id = 1`).get() as Row;
-  const rawIntervalOf = (row: Row): number => row.pageIntervalMs ?? configInterval;
-  const intervalOf = (row: Row): number => clampSummaryIntervalMs(rawIntervalOf(row));
   const first = (interval: number): number => Math.min(FIRST_SUMMARY_MS, interval);
   const startedAt = now();
   // The first minutes after a start (a clock set back before the start does not stretch them).
   const warming = (at: number, interval: number): boolean => at >= startedAt && at < startedAt + first(interval);
-  // A fresh schedule sends its first card soon after start, and so does one whose robot changed (a card to the new group
-  // instead of waiting a whole period); a changed interval starts over one interval from now.
-  {
+  const rawIntervalOf = (row: Row): number => row.pageIntervalMs ?? configInterval;
+  const intervalOf = (row: Row): number => clampSummaryIntervalMs(rawIntervalOf(row));
+  let readStmt!: StatementSync;
+  const stmtCache = new Map<string, StatementSync>();
+  const prepareCached = (sql: string): StatementSync => {
+    let stmt = stmtCache.get(sql);
+    if (!stmt) {
+      stmt = db.prepare(sql);
+      if (stmtCache.size < 32) stmtCache.set(sql, stmt);
+    }
+    return stmt;
+  };
+  try {
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
+      CREATE TABLE IF NOT EXISTS summary_schedule (id INTEGER PRIMARY KEY CHECK (id = 1), next_due_at INTEGER NOT NULL, interval_ms INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER, last_sent_at INTEGER, last_error TEXT, last_error_at INTEGER);`);
+    // Added in v0.10.1, after the table: the page's interval (null: follow config.json), the robot the schedule was made
+    // for and the one the last card went to. v0.10.0 names its columns and ignores these.
+    const columns = new Set((db.prepare('PRAGMA table_info(summary_schedule)').all() as { name: string }[]).map(column => column.name));
+    for (const [name, type] of [['page_interval_ms', 'INTEGER'], ['robot', 'TEXT'], ['last_sent_robot', 'TEXT']] as const) {
+      if (!columns.has(name)) db.exec(`ALTER TABLE summary_schedule ADD COLUMN ${name} ${type}`);
+    }
+    readStmt = db.prepare(`SELECT next_due_at AS nextDueAt, interval_ms AS intervalMs, page_interval_ms AS pageIntervalMs, attempts, retry_at AS retryAt,
+      last_sent_at AS lastSentAt, last_sent_robot AS lastSentRobot, robot, last_error AS lastError, last_error_at AS lastErrorAt FROM summary_schedule WHERE id = 1`);
+    // A fresh schedule sends its first card soon after start, and so does one whose robot changed (a card to the new group
+    // instead of waiting a whole period); a changed interval starts over one interval from now.
     const existing = db.prepare('SELECT 1 FROM summary_schedule WHERE id = 1').get();
     const initialInterval = clampSummaryIntervalMs(configInterval);
     if (!existing) {
@@ -130,7 +140,7 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
       }
       db.prepare('INSERT INTO summary_schedule (id, next_due_at, interval_ms, robot) VALUES (1, ?, ?, ?)').run(startedAt + first(initialInterval), initialInterval, robot?.kind ?? null);
     } else {
-      const row = read(), raw = rawIntervalOf(row), interval = intervalOf(row);
+      const row = readStmt.get() as Row, raw = rawIntervalOf(row), interval = intervalOf(row);
       if (raw > 0 && raw < MIN_SUMMARY_MS) {
         log(`定时运行摘要已存间隔 ${Math.round(raw / 60_000)} 分钟低于安全下限 ${MIN_SUMMARY_MINUTES} 分钟，已按 ${MIN_SUMMARY_MINUTES} 分钟执行以防飞书限流`);
       }
@@ -139,7 +149,11 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
       if (fresh || row.intervalMs !== interval) db.prepare('UPDATE summary_schedule SET next_due_at = ?, interval_ms = ?, attempts = 0, retry_at = NULL WHERE id = 1').run(startedAt + (fresh ? first(interval) : interval), interval);
       db.prepare('UPDATE summary_schedule SET robot = ? WHERE id = 1').run(robot?.kind ?? null);
     }
+  } catch (error) {
+    try { db.close(); } catch { /* preserve open/init error */ }
+    throw error;
   }
+  const read = (): Row => readStmt.get() as Row;
   let sending = false;
   let rateLimitStreak = 0;
   let rateLimitedUntil: number | null = null;
@@ -151,7 +165,7 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
     const interval = intervalOf(row);
     if (interval <= 0) return;
     // A clock that ran ahead and came back would push the next card out by the jump; start the grid over from now.
-    if (row.nextDueAt - at > interval) { db.prepare('UPDATE summary_schedule SET next_due_at = ?, retry_at = NULL WHERE id = 1').run(at + interval); return; }
+    if (row.nextDueAt - at > interval) { prepareCached('UPDATE summary_schedule SET next_due_at = ?, retry_at = NULL WHERE id = 1').run(at + interval); return; }
     // Right after a start the positions and balances are still being read: a period that fell due while the service was
     // down waits as long as a fresh schedule would, so the card on the way back carries numbers rather than 待同步.
     if (warming(at, interval) || at < row.nextDueAt || (row.retryAt !== null && at < row.retryAt)) return;
@@ -160,7 +174,7 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
     const boundary = periodAt + interval;
     // The schedule moves on only if the page did not change it while the card was on its way.
     const advance = (sql: string, ...values: (number | string | null)[]) =>
-      db.prepare(`UPDATE summary_schedule SET ${sql} WHERE id = 1 AND next_due_at = ? AND interval_ms = ?`).run(...values, row.nextDueAt, row.intervalMs);
+      prepareCached(`UPDATE summary_schedule SET ${sql} WHERE id = 1 AND next_due_at = ? AND interval_ms = ?`).run(...values, row.nextDueAt, row.intervalMs);
     sending = true;
     try {
       const input = collect();
@@ -170,7 +184,7 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
       await sendFeishu(robot.secret, { msg_type: 'interactive', card: summaryCard({ ...input, intervalMinutes: interval / 60_000 }, at) }, { now, ...(fetchImpl ? { fetchImpl } : {}) });
       rateLimitStreak = 0;
       rateLimitedUntil = null;
-      db.prepare('UPDATE summary_schedule SET last_sent_at = ?, last_sent_robot = ? WHERE id = 1').run(now(), robot.kind);
+      prepareCached('UPDATE summary_schedule SET last_sent_at = ?, last_sent_robot = ? WHERE id = 1').run(now(), robot.kind);
       advance('next_due_at = ?, attempts = 0, retry_at = NULL', boundary);
       log(`定时运行摘要已发送（${modules.map(module => module.name).join('、')}，${ROBOT_NAME[robot.kind]}）`);
     } catch (error) {
@@ -179,7 +193,7 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
       const attempts = row.attempts + 1;
       const giveUp = attempts >= TRIES;
       const failNow = now();
-      db.prepare('UPDATE summary_schedule SET last_error = ?, last_error_at = ? WHERE id = 1').run(reason, failNow);
+      prepareCached('UPDATE summary_schedule SET last_error = ?, last_error_at = ? WHERE id = 1').run(reason, failNow);
       if (rateLimited) {
         const exp = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, RATE_LIMIT_BACKOFF_BASE_MS * (2 ** Math.min(rateLimitStreak, 3)));
         const backoffMs = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, Math.max(exp, error.retryAfterMs ?? 0));
@@ -220,7 +234,7 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
         reject('summary_interval', `间隔须为 0（关闭）或 ${MIN_SUMMARY_MINUTES}–${MAX_SUMMARY_MINUTES} 的整数分钟（不低于 ${MIN_SUMMARY_MINUTES} 分钟以防飞书限流）`);
       }
       const interval = minutes * 60_000;
-      db.prepare('UPDATE summary_schedule SET page_interval_ms = ?, interval_ms = ?, next_due_at = ?, attempts = 0, retry_at = NULL WHERE id = 1').run(interval, interval, now() + interval);
+      prepareCached('UPDATE summary_schedule SET page_interval_ms = ?, interval_ms = ?, next_due_at = ?, attempts = 0, retry_at = NULL WHERE id = 1').run(interval, interval, now() + interval);
       log(`定时运行摘要间隔已在页面改为${minutes ? ` ${minutes} 分钟` : '关闭'}`);
       return status();
     },
@@ -231,10 +245,13 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
       if (!robot) reject('summary_no_robot', '未配置飞书机器人，无法发送');
       if (intervalOf(row) <= 0) reject('summary_off', '定时运行摘要已关闭，先设置间隔');
       if (sending || (row.nextDueAt <= now() && row.retryAt === null)) return status();
-      db.prepare('UPDATE summary_schedule SET next_due_at = ?, attempts = 0, retry_at = NULL WHERE id = 1').run(now());
+      prepareCached('UPDATE summary_schedule SET next_due_at = ?, attempts = 0, retry_at = NULL WHERE id = 1').run(now());
       return status();
     },
-    close: (): void => db.close(),
+    close: (): void => {
+      stmtCache.clear();
+      if (db.isOpen) db.close();
+    },
   };
 }
 export type Summary = ReturnType<typeof createSummary>;

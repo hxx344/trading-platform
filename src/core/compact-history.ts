@@ -65,11 +65,20 @@ export abstract class FundingSeries {
   }
 
   at(index: number): number {
+    if (!Number.isInteger(index) || index < 0 || index >= this.length) {
+      throw new RangeError(`FundingSeries 索引越界：${String(index)}（长度 ${this.length}）`);
+    }
     const value = this.data[index * this.width]!;
     return this.data instanceof Int32Array ? value * this.stepMs : value;
   }
 
   rate(index: number, column: 1 | 2 | 3 = 1): number {
+    if (!Number.isInteger(index) || index < 0 || index >= this.length) {
+      throw new RangeError(`FundingSeries 索引越界：${String(index)}（长度 ${this.length}）`);
+    }
+    if (!Number.isInteger(column) || column < 1 || column >= this.width) {
+      throw new RangeError(`FundingSeries 列号越界：${String(column)}（宽度 ${this.width}）`);
+    }
     const value = this.data[index * this.width + column]!;
     return this.data instanceof Int32Array ? value / RATE_SCALE : value;
   }

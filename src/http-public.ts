@@ -106,8 +106,8 @@ export function openModuleSse(request: IncomingMessage, response: ServerResponse
   return {
     signal,
     get closed() { return response.destroyed || response.writableEnded; },
-    get pendingBytes() { return response.writableLength + output.writableLength; },
-    get needsDrain() { return response.writableNeedDrain || output.writableNeedDrain; },
+    get pendingBytes() { return compressed ? response.writableLength + output.writableLength : response.writableLength; },
+    get needsDrain() { return compressed ? (response.writableNeedDrain || output.writableNeedDrain) : response.writableNeedDrain; },
     write: frame => output.write(frame),
     end: () => output.end(),
     destroy: () => response.destroy(),
@@ -130,21 +130,65 @@ export function closeAfterResponse(response: ServerResponse): void {
 }
 
 export function readBody(request: IncomingMessage, maxBytes: number, tooLarge = '请求体过大'): Promise<Buffer> {
-  if (Number(request.headers['content-length']) > maxBytes) return Promise.reject(new ContractError(413, 'body_too_large', tooLarge));
+  const rawLength = request.headers['content-length'];
+  let declaredLength: number | undefined;
+  if (rawLength !== undefined) {
+    const trimmed = String(rawLength).trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return Promise.reject(new ContractError(400, 'invalid_content_length', 'Content-Length 请求头无效'));
+    }
+    declaredLength = Number(trimmed);
+    if (!Number.isSafeInteger(declaredLength)) {
+      return Promise.reject(new ContractError(400, 'invalid_content_length', 'Content-Length 请求头无效'));
+    }
+    if (declaredLength > maxBytes) {
+      return Promise.reject(new ContractError(413, 'body_too_large', tooLarge));
+    }
+  }
   return new Promise((resolve, reject) => {
     let count = 0;
+    let settled = false;
     const chunks: Buffer[] = [];
+    const cleanup = () => {
+      request.off('data', onData);
+      request.off('end', onEnd);
+      request.off('error', onError);
+      request.off('close', onClose);
+    };
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
     const onData = (chunk: Buffer) => {
       count += chunk.length;
-      if (count <= maxBytes) { chunks.push(chunk); return; }
-      request.off('data', onData);
+      if (count <= maxBytes && (declaredLength === undefined || count <= declaredLength)) {
+        chunks.push(chunk);
+        return;
+      }
       request.pause();
-      reject(new ContractError(413, 'body_too_large', tooLarge));
+      if (count > maxBytes) fail(new ContractError(413, 'body_too_large', tooLarge));
+      else fail(new ContractError(400, 'body_incomplete', '请求体长度与 Content-Length 不一致'));
+    };
+    const onEnd = () => {
+      if (settled) return;
+      if (declaredLength !== undefined && count !== declaredLength) {
+        fail(new ContractError(400, 'body_incomplete', '请求体长度与 Content-Length 不一致'));
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, count));
+    };
+    const onError = (err: Error) => fail(err);
+    const onClose = () => {
+      if (!settled && !request.complete) fail(new ContractError(400, 'body_incomplete', '请求未完成'));
     };
     request.on('data', onData);
-    request.once('end', () => resolve(Buffer.concat(chunks)));
-    request.once('error', reject);
-    request.once('close', () => { if (!request.complete) reject(new ContractError(400, 'body_incomplete', '请求未完成')); });
+    request.once('end', onEnd);
+    request.once('error', onError);
+    request.once('close', onClose);
   });
 }
 

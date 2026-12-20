@@ -3,7 +3,7 @@
 // - 落库前强制清洗密码、API Key、私钥、Webhook、Token、otpauth:// 与 URL 凭据；
 // - 支持多维筛选查询、游标分页与防公式注入的 CSV / JSON 导出。
 import { createHash } from 'node:crypto';
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import { sanitizeCsvCell } from '../core/log-ring.ts';
 import { withImmediateTransaction } from '../core/sqlite-base.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
@@ -22,7 +22,7 @@ export const AUDIT_DEFAULT_QUERY_LIMIT = 50;
 export const AUDIT_MAX_EXPORT_LIMIT = 2_000;
 export const AUDIT_DEFAULT_EXPORT_LIMIT = 1_000;
 
-const SENSITIVE_KEY_NAMES = 'password|passwd|secret(?:Base32)?|api[_-]?key|api[_-]?secret|passphrase|private[_-]?key|operatorPrivateKey|flashbotsIdentityKey|bot[_-]?token|control[_-]?token|access[_-]?token|step[_-]?up[_-]?token|webhook(?:Url)?|rpc[_-]?urls?|ws[_-]?rpc[_-]?url|send[_-]?rpc[_-]?url|totp(?:Secret|Code)?|recovery[_-]?codes?|mnemonic|cookie|authorization|x-pa-stepup-token';
+const SENSITIVE_KEY_NAMES = 'password|passwd|secret(?:Base32)?|api[_-]?key|api[_-]?secret|passphrase|private[_-]?key|operatorPrivateKey|flashbotsIdentityKey|bot[_-]?token|control[_-]?token|access[_-]?token|step[_-]?up[_-]?token|token|webhook(?:Url)?|rpc[_-]?urls?|ws[_-]?rpc[_-]?url|send[_-]?rpc[_-]?url|totp(?:Secret|Code)?|recovery[_-]?codes?|mnemonic|cookie|authorization|x-pa-stepup-token';
 const SENSITIVE_KV_RE = new RegExp(
   `(["']?)(${SENSITIVE_KEY_NAMES})\\1(\\s*[:=]\\s*)(?:\\[[^\\]]*\\]|"(?:\\\\.|[^"])*"|'(?:\\\\.|[^'])*'|[^\\s,;&}]+)`,
   'gi',
@@ -36,9 +36,10 @@ export function hashAuditSessionId(sessionId: string | null | undefined): string
 
 /** 强制清洗自由文本中的所有密钥、私钥、密码、Token、Webhook 与 URL 凭据。 */
 export function redactAuditText(raw: string, maxLen = 360): string {
-  let out = raw.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ');
+  let out = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ');
   out = out.replace(/otpauth:\/\/[^\s<>"'`]+/gi, '[REDACTED_OTPAUTH]');
   out = out.replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [REDACTED]');
+  out = out.replace(/\bBasic\s+[^\s,;]+/gi, 'Basic [REDACTED]');
   out = out.replace(/\btpr_[A-Za-z0-9_-]{12,}/g, '[REDACTED_TOKEN]');
   out = out.replace(/\btps_[A-Za-z0-9_-]{12,}/g, '[REDACTED_STEPUP]');
   out = out.replace(/\bbot\d{5,16}:[A-Za-z0-9_-]{8,}/gi, 'bot[REDACTED]');
@@ -253,7 +254,22 @@ export function createAuditLogStore(
     };
   }
 
-  let cachedVerify: { totalEntries: number; lastSeq: number | null; headHash: string | null; result: AuditChainVerification } | null = null;
+  const stmtCache = new Map<string, StatementSync>();
+  const prepareCached = (sql: string): StatementSync => {
+    let stmt = stmtCache.get(sql);
+    if (!stmt) {
+      stmt = db.prepare(sql);
+      if (stmtCache.size < 64) stmtCache.set(sql, stmt);
+    }
+    return stmt;
+  };
+
+  let cachedVerify: {
+    totalEntries: number;
+    lastSeq: number | null;
+    headHash: string | null;
+    result: AuditChainVerification;
+  } | null = null;
 
   function verifyChain(): AuditChainVerification {
     const verifiedAt = now();
@@ -359,7 +375,12 @@ export function createAuditLogStore(
       reason: null,
       verifiedAt,
     };
-    cachedVerify = { totalEntries: checkedCount, lastSeq, headHash, result };
+    cachedVerify = {
+      totalEntries: checkedCount,
+      lastSeq,
+      headHash,
+      result,
+    };
     return result;
   }
 
@@ -480,9 +501,9 @@ export function createAuditLogStore(
       const { whereSql, bindings } = buildWhere(params);
       const countWhere = buildWhere({ ...params, before: undefined });
       const totalMatched = Number(
-        (db.prepare(`SELECT COUNT(*) AS cnt FROM audit_log ${countWhere.whereSql}`).get(...countWhere.bindings)?.cnt) ?? 0,
+        (prepareCached(`SELECT COUNT(*) AS cnt FROM audit_log ${countWhere.whereSql}`).get(...countWhere.bindings)?.cnt) ?? 0,
       );
-      const rows = db.prepare(`
+      const rows = prepareCached(`
         SELECT seq, ts, session_id_hash, ip, method, path, action, target,
                summary_redacted, outcome, status_code, prev_hash, entry_hash
         FROM audit_log
@@ -504,7 +525,7 @@ export function createAuditLogStore(
     exportEntries(params: AuditQueryParams, format: 'json' | 'csv'): AuditExportResult {
       const limit = Math.max(1, Math.min(AUDIT_MAX_EXPORT_LIMIT, Math.floor(params.limit ?? AUDIT_DEFAULT_EXPORT_LIMIT)));
       const { whereSql, bindings } = buildWhere({ ...params, before: undefined });
-      const rows = db.prepare(`
+      const rows = prepareCached(`
         SELECT seq, ts, session_id_hash, ip, method, path, action, target,
                summary_redacted, outcome, status_code, prev_hash, entry_hash
         FROM audit_log

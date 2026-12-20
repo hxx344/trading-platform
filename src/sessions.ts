@@ -110,8 +110,13 @@ export function openSessionStore({ file, epoch = '', seed = [], now = Date.now, 
       const data = JSON.parse(text) as { version?: unknown; epoch?: unknown; sessions?: unknown };
       if (data.version !== FILE_VERSION || data.epoch !== epoch || !Array.isArray(data.sessions)) return true;
       for (const item of data.sessions.slice(0, MAX_SESSIONS) as Record<string, unknown>[]) {
-        if (typeof item?.key !== 'string' || typeof item.executorId !== 'string' || typeof item.createdAt !== 'number' || typeof item.seenAt !== 'number') continue;
-        sessions.set(item.key, { executorId: item.executorId, createdAt: item.createdAt, seenAt: item.seenAt, writtenSeenAt: item.seenAt });
+        if (
+          typeof item?.key !== 'string' || !item.key
+          || typeof item.executorId !== 'string' || !item.executorId
+          || typeof item.createdAt !== 'number' || !Number.isFinite(item.createdAt) || item.createdAt < 0 || item.createdAt > Number.MAX_SAFE_INTEGER
+          || typeof item.seenAt !== 'number' || !Number.isFinite(item.seenAt) || item.seenAt < 0 || item.seenAt > Number.MAX_SAFE_INTEGER
+        ) continue;
+        sessions.set(item.key, { executorId: item.executorId, createdAt: Math.trunc(item.createdAt), seenAt: Math.trunc(item.seenAt), writtenSeenAt: Math.trunc(item.seenAt) });
       }
       return false;
     } catch { return true; }

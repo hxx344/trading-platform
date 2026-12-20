@@ -3,6 +3,7 @@
 // files). Wrong passwords are throttled for the whole process: the tailnet is small, so a lockout that also delays the
 // owner for a while is cheaper than guesses at full speed.
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import { readPrivateFile } from './live/setup.ts';
 
 export const PASSWORD_FILE = 'login-password';
@@ -60,7 +61,30 @@ export function loadPasswordHash(path: string, read = readPrivateFile): Password
 // Kernel-reported IPv4-mapped addresses share the IPv4 bucket. Other IPv6 clients share a /64.
 export function throttleAddress(address: string): string {
   if (!address.includes(':')) return address;
-  const host = new URL(`http://[${address.split('%')[0]}]/`).hostname.slice(1, -1);
+  let candidate = address.trim();
+  if (candidate.startsWith('[')) {
+    const close = candidate.indexOf(']');
+    if (close <= 1) return address;
+    const rest = candidate.slice(close + 1);
+    if (rest !== '' && !/^:\d{1,5}$/.test(rest)) return address;
+    candidate = candidate.slice(1, close);
+  } else {
+    const firstColon = candidate.indexOf(':');
+    if (firstColon > 0 && candidate.indexOf(':', firstColon + 1) === -1) {
+      const maybeIpv4 = candidate.slice(0, firstColon);
+      const maybePort = candidate.slice(firstColon + 1);
+      if (/^\d{1,5}$/.test(maybePort) && isIP(maybeIpv4) === 4) return maybeIpv4;
+    }
+  }
+  const bare = candidate.split('%')[0] ?? '';
+  if (isIP(bare) === 4) return bare;
+  if (isIP(bare) !== 6) return address;
+  let host: string;
+  try {
+    host = new URL(`http://[${bare}]/`).hostname.slice(1, -1);
+  } catch {
+    return address;
+  }
   const mapped = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/.exec(host);
   if (mapped) {
     const high = parseInt(mapped[1]!, 16), low = parseInt(mapped[2]!, 16);
@@ -68,7 +92,8 @@ export function throttleAddress(address: string): string {
   }
   const [left, right] = host.split('::');
   const prefix = left ? left.split(':') : [], suffix = right ? right.split(':') : [];
-  const parts = [...prefix, ...Array(8 - prefix.length - suffix.length).fill('0'), ...suffix];
+  const fill = Math.max(0, 8 - prefix.length - suffix.length);
+  const parts = [...prefix, ...Array(fill).fill('0'), ...suffix];
   return parts.slice(0, 4).join(':') + '::/64';
 }
 

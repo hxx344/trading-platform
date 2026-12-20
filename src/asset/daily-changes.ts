@@ -16,7 +16,7 @@ const DAY_MS = 86_400_000;
 const CENT = 0.005;
 
 type DetailRow = { coin: string; account: string; value: number; price: number };
-type ChangeRow = Pick<Asset, 'id' | 'project' | 'kind' | 'value'> & Partial<Pick<Asset, 'updatedAt' | 'error'>> & { mode?: string; quantity?: number | null; details?: DetailRow[]; quote?: QuoteEvidence };
+type ChangeRow = Pick<Asset, 'id' | 'project' | 'kind' | 'value'> & Partial<Pick<Asset, 'updatedAt' | 'error'>> & { mode?: string; quantity?: number | null; evmSummaryOnly?: boolean; details?: DetailRow[]; quote?: QuoteEvidence };
 export type ChangeSnapshot = { id: string; date: string; total: number; withdrawn?: number; partial?: boolean; future?: boolean; archived?: boolean; rows: ChangeRow[]; positions?: PositionsCapture | null };
 /** Balance lines inside one exchange row, matched by account and coin. */
 export type DetailChange = { label: string; previous: number | null; current: number | null; change: number };
@@ -90,7 +90,8 @@ function sourceChanges(previous: ChangeRow[], current: ChangeRow[]): SourceChang
     if ((old && previousValue === null) || (next && currentValue === null)) continue;
     const change = cents((currentValue ?? 0) - (previousValue ?? 0));
     // A transfer between accounts of one exchange leaves the row total unchanged but is still a source of movement.
-    const details = detailChanges(old?.details, next?.details);
+    // A switch between token balances and chain totals is not a sale and repurchase.
+    const details = old?.evmSummaryOnly || next?.evmSummaryOnly ? [] : detailChanges(old?.details, next?.details);
     if (change || details.length) changes.push({ id, project: label.project, kind: label.kind, previous: previousValue, current: currentValue, change, details });
   }
   return changes.sort((a, b) => Math.abs(b.change) - Math.abs(a.change) || a.project.localeCompare(b.project));
@@ -145,6 +146,7 @@ const rowsOf = (rows: unknown, workbook = false): ChangeRow[] => Array.isArray(r
   id: row.id, project: row.project, kind: typeof row.kind === 'string' ? row.kind : '',
   value: workbook ? knownWorkbookValue(row) : knownAssetValue(row),
   ...(typeof row.mode === 'string' ? { mode: row.mode } : {}),
+  ...(row.mode === 'evm-wallet' && row.evmSummaryOnly === true ? { evmSummaryOnly: true } : {}),
   ...(typeof row.updatedAt === 'string' ? { updatedAt: row.updatedAt } : {}),
   ...(typeof row.error === 'string' ? { error: row.error } : {}),
   ...(row.quantity === null || finite(row.quantity) ? { quantity: row.quantity } : {}),

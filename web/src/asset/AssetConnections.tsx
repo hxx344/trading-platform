@@ -243,7 +243,8 @@ function EvmWallets({ view, now, writer }: { view: EvmWalletsView; now: number; 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const open = (next: EvmPanel) => { writer.clear(); setRefreshTarget(null); setPanel(next); };
   const close = () => setPanel(null);
-  const { key, wallets, limit, intervalMinutes } = view;
+  const { key, wallets, limit, intervalMinutes, rateLimitedUntil } = view;
+  const limited = !!rateLimitedUntil && Date.parse(rateLimitedUntil) > now;
   const refresh = (id?: string) => {
     if (writer.busy) return;
     const target = id ?? 'all';
@@ -282,13 +283,14 @@ function EvmWallets({ view, now, writer }: { view: EvmWalletsView; now: number; 
   return <section className="panel connection-card aster-accounts-panel evm-wallets-panel">
     <div className="aster-heading"><div className="connection-card-title"><div className="exchange-mark evm-wallet" aria-hidden="true">E</div><h2>EVM 钱包</h2><span className={'status ' + (key.configured && !key.error ? 'live' : 'amber')}>{wallets.length} 个地址</span></div>
       <div className="form-actions">
-        <button type="button" className="button" disabled={writer.busy || !key.configured || wallets.length === 0} onClick={() => refresh()}><RefreshCw size={15} className={refreshing === 'all' ? 'loading-spin' : undefined} aria-hidden="true" />{refreshing === 'all' ? '更新中…' : '立即更新'}</button>
+        <button type="button" className="button" disabled={writer.busy || limited || !key.configured || wallets.length === 0} onClick={() => refresh()}><RefreshCw size={15} className={refreshing === 'all' ? 'loading-spin' : undefined} aria-hidden="true" />{refreshing === 'all' ? '更新中…' : '立即更新'}</button>
         <button type="button" className="button" disabled={writer.busy} aria-expanded={panel?.kind === 'key'} onClick={() => open({ kind: 'key' })}>{key.configured ? '更换 Zerion Key' : '保存 Zerion Key'}</button>
-        <button type="button" className="button primary" disabled={writer.busy || !key.configured || wallets.length >= limit} aria-expanded={panel?.kind === 'add'} onClick={() => open({ kind: 'add', id: newRequestId() })}><Plus size={16} aria-hidden="true" />添加地址</button>
+        <button type="button" className="button primary" disabled={writer.busy || limited || !key.configured || wallets.length >= limit} aria-expanded={panel?.kind === 'add'} onClick={() => open({ kind: 'add', id: newRequestId() })}><Plus size={16} aria-hidden="true" />添加地址</button>
       </div></div>
     <p className="help">数据来自 Zerion：读取 Ethereum、Base、Arbitrum 与 BNB Chain 上的钱包代币和 DeFi 协议仓位，借款按负数计入，全部地址汇总为资产明细里的一行。每个地址约 {intervalMinutes} 分钟读取一次，可手动立即更新，最多 {limit} 个地址；地址会发送给 api.zerion.io，只读，不需要私钥。</p>
     <p className="help sync-time">Zerion API Key：{keyText}</p>
     {key.error ? <p className="error-text" role="status">{key.error}</p> : null}
+    {limited ? <p className="help" role="status">Zerion 限流中，所有地址暂停读取至 {stamp(rateLimitedUntil)}，到期后自动重试。</p> : null}
     {showHeaderRefreshError ? <p className="error-text" role="alert">{refreshError}</p> : null}
     {panel?.kind === 'key' ? <EvmKeyForm configured={key.configured} writer={writer} onClose={close} /> : null}
     {panel?.kind === 'add' ? <EvmWalletForm key={panel.id} id={panel.id} writer={writer} onClose={close} /> : null}
@@ -301,15 +303,16 @@ function EvmWallets({ view, now, writer }: { view: EvmWalletsView; now: number; 
     </section> : null}
     {wallets.length === 0 ? <p className="help section-note">{key.configured ? '尚未添加地址。' : '先保存 Zerion API Key（在 Zerion 开发者后台免费注册），再添加地址。'}</p> : <div className="aster-account-list">{wallets.map(wallet => {
       const unknown = wallet.value === null;
-      const state = !key.configured ? '已断开 · ' + (unknown ? '估值缺失' : '保留旧值') : unknown ? '待估值' : wallet.error ? '读取失败 · 保留旧值' : '已同步';
+      const state = !key.configured ? '已断开 · ' + (unknown ? '估值缺失' : '保留旧值') : unknown ? '待估值' : wallet.error ? '读取失败 · 保留旧值' : wallet.summaryOnly ? '已同步 · 按链汇总' : '已同步';
       const next = wallet.nextAttemptAt ? Date.parse(wallet.nextAttemptAt) : NaN;
       return <article className="aster-account" key={wallet.id}>
-        <div className="aster-heading"><h3>{wallet.name}</h3><span className={'status ' + (state === '已同步' ? 'live' : 'amber')}>{state}</span></div>
+        <div className="aster-heading"><h3>{wallet.name}</h3><span className={'status ' + (state.startsWith('已同步') ? 'live' : 'amber')}>{state}</span></div>
         <strong className="aster-account-value">{unknown ? '—' : '$ ' + money(wallet.value!)} <small>USD</small></strong>
         <p className="help">地址尾号 {wallet.label || '—'}<br />最近成功读取：{stamp(wallet.lastSync)}<br />下次读取：{!key.configured ? '保存 Key 后' : Number.isFinite(next) && next > now ? stamp(wallet.nextAttemptAt) : '下一轮同步'}</p>
         {wallet.error ? <p className="error-text" role="status">{wallet.error}</p> : null}
+        {key.configured && !wallet.error && wallet.summaryOnly ? <p className="help">明细受限，已按链更新净值，包含 DeFi 仓位。稍后自动恢复代币明细。</p> : null}
         {refreshError && refreshTarget === wallet.id ? <p className="error-text" role="alert">{refreshError}</p> : null}
-        <div className="form-actions"><button type="button" className="button" disabled={writer.busy || !key.configured} onClick={() => refresh(wallet.id)}><RefreshCw size={14} className={refreshing === wallet.id ? 'loading-spin' : undefined} aria-hidden="true" />{refreshing === wallet.id ? '更新中…' : '更新'}</button><button type="button" className="button" disabled={writer.busy} onClick={() => open({ kind: 'edit', wallet })}><Pencil size={14} aria-hidden="true" />改名</button><button type="button" className="button" disabled={writer.busy} onClick={() => open({ kind: 'remove', wallet })}><Trash2 size={14} aria-hidden="true" />删除地址</button></div>
+        <div className="form-actions"><button type="button" className="button" disabled={writer.busy || limited || !key.configured} onClick={() => refresh(wallet.id)}><RefreshCw size={14} className={refreshing === wallet.id ? 'loading-spin' : undefined} aria-hidden="true" />{refreshing === wallet.id ? '更新中…' : '更新'}</button><button type="button" className="button" disabled={writer.busy} onClick={() => open({ kind: 'edit', wallet })}><Pencil size={14} aria-hidden="true" />改名</button><button type="button" className="button" disabled={writer.busy} onClick={() => open({ kind: 'remove', wallet })}><Trash2 size={14} aria-hidden="true" />删除地址</button></div>
       </article>;
     })}</div>}
   </section>;

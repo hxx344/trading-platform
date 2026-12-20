@@ -64,7 +64,7 @@
 | 48 | **P2** | 逐笔录制的交易所时间（`dexspread.md` §63，v0.187.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-ticks.test.ts` + 周六 14m 实测） | 已有周六清淡 14m 样本，仍缺工作日美股活跃时段 `t − src` 重测与补行/关键帧核实 | **0 资金**：工作日美股盘中抽查 `/api/varlighter/ticks` 分位与日磁盘增量 |
 | 49 | **P2** | 逐笔录制交易所时间：仍待实测——未成交单上链时刻与交易所口径回测（§64/§65，v0.190.0/192.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-scalp-chain.test.ts`、`test/dex-ticks.test.ts`） | 需线上被拒 IOC 单验证 `coverage.miss` 查单留存期、补查停顿与按 `src` 重放成交率校准 | **0 新增资金**：产生新实盘单后查 `summary.chain` 并在页面对 NVDA 跑 2 种撮合取价回测 |
 | 50 | **P1** | Entropy 远价 ALO 挂撤测速与预测挂单即时撤单（`dexspread.md` §26.6/§66.11，v0.230.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-order-bench.test.ts`、`test/dex-maker-paper.test.ts` + 浏览器验收） | `far_alo_cancel` 需主网私有签名挂撤（300bp 零成交意向），顺核模拟盘撤单与 MCP `oid` 脱敏 | **零成交探针**：在 `#/varlighter/order-bench` 跑 3–5 笔 300bp/300ms ALO 挂撤并核对 MCP `acct-*` |
-| 51 | **P1** | EVM 钱包 Zerion 免费档（`asset.md`，v0.247.0） | 资产账本（`asset`） | 已覆盖（`test/asset-sources-zerion.test.ts`、`test/asset-evm-wallets.test.ts` + 浏览器验收） | 需真实免费 Key 验证每日 2000 次与高级请求 25% 限额、无效 Key 401 及多链 DeFi 估值 | **0 资金**：先测无效 Key 拒收，再配免费 Key 抽样 1 个含 DeFi 借贷的地址核对净值与响应头 |
+| 51 | **P1** | EVM 钱包 Zerion 免费档（`asset.md`，v0.247.0） | 资产账本（`asset`） | 已覆盖（`test/asset-sources-zerion.test.ts`、`test/asset-evm-wallets.test.ts` + 浏览器验收） | 需真实免费 Key 验证实际日、月与高级请求限额、无效 Key 401 及多链 DeFi 估值 | **0 资金**：先测无效 Key 拒收，再配免费 Key 抽样 1 个含 DeFi 借贷的地址核对净值与响应头 |
 | 52 | **P2** | 预测挂单利润放大优化（`dexspread.md` §66.12，v0.250.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-maker-signal.test.ts`、`test/dex-maker-paper.test.ts`） | 纯模拟盘策略，需在生产实时行情流连续观察 2–4h 核对锁归属、平仓留利与打穿率 | **0 资金**：升级后经 `varlighter(view="maker"\|"maker_telemetry")` 观察 2–4 小时并回填 |
 | 54 | **P0** | 原生跨所接入 Gate / Lighter / Lighter RH / Hyperliquid XYZ（`native-spread.md`，v0.268.0） | 原生跨所（`native-spread`） | 已覆盖（`test/live-gate.test.ts`、`test/live-lighter.test.ts`、`test/live-hyperliquid.test.ts`、`test/native-spread-venues.test.ts`） | 涉及四所真实账户保存核验、`quanto_multiplier`/WASM 签名、48-bit 查单、地址互斥与一键带入 | 先在 `#/native-accounts` 完成四所绑定与互斥拦截，再各用最小单量跑 1 笔开平与机会表带入 |
 
@@ -652,7 +652,7 @@ v0.271.0 的金额梯度已完成模拟验证。实盘仍待核实不同委托�
 
 目前只用官方文档、替身 Zerion、单元测试与 1280/390 浏览器验收核对，未使用真实 Zerion API Key。服务器配置免费 Key 后回填：
 
-- **配额与高级请求上限**：核对 `RateLimit-Org-Day-Limit`、`RateLimit-Org-Day-Remaining` 等响应头及 Dashboard 用量，确认免费档每日 2000 次与 `filter[positions]=no_filter` 仅可使用月配额 25% 的实际口径；10 个地址按 30 分钟周期运行时是否始终避开 429。
+- **配额与高级请求上限**：核对 `RateLimit-Org-Day-Limit`、`RateLimit-Org-Day-Remaining` 等响应头及 Dashboard 用量，确认具体套餐的日、月及高级明细限额。若遇 429，核对共享冷却及标准 Portfolio 可用性，比较四链净值、类型合计和借款口径。
 - **Key 验证行为**：确认 `GET /v1/chains/` 对无效、过期或撤销 Key 返回 401，有效 Key 的应答保持 `data` 数组结构；若行为不同，调整保存前的验证与固定报错。
 - **估值抽样**：选取同时有钱包代币、DeFi 存款与借款的地址，核对净值、借款负值、无价代币及四条链明细与 Zerion 页面一致；只记录结论，不把完整地址或 Key 写入本文件。
 

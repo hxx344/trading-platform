@@ -1,5 +1,5 @@
-// Zerion's wallet positions read (docs/asset.md《EVM 钱包地址资产扫描》): one GET per address with the four chains, every
-// position type and the default non-trash filter, and the key check against GET /v1/chains/. The API key goes only into
+// Zerion's wallet positions and standard portfolio reads (docs/asset.md《EVM 钱包地址资产扫描》)
+// and the key check against GET /v1/chains/. The API key goes only into
 // the Authorization header and the address only into the request path; neither, nor any body text of Zerion's, appears in
 // an error: every message that leaves this file is one of the fixed texts below.
 import type { Balance } from '../types.ts';
@@ -21,31 +21,35 @@ export const ZERION_DETAIL_LIMIT = 200;
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const POSITION_TYPES: Record<string, string> = { wallet: '余额', deposit: '存款', staked: '质押', reward: '待领奖励', locked: '锁仓', loan: '借款', investment: '投资' };
 
-export type ZerionErrorKind = 'unauthorized' | 'rejected' | 'rate-limited' | 'quota-exhausted' | 'preparing' | 'server' | 'network' | 'invalid';
+export type ZerionErrorKind = 'unauthorized' | 'rejected' | 'rate-limited' | 'quota-exhausted' | 'month-exhausted' | 'ip-limited' | 'preparing' | 'server' | 'network' | 'invalid';
 export const ZERION_ERRORS = {
   unauthorized: 'Zerion API Key 无效或已停用（HTTP 401），请更换 Key',
   rejected: 'Zerion 不接受该地址或请求参数（HTTP 400）',
   'rate-limited': 'Zerion 请求受到限流（HTTP 429），已推迟下次读取；已保留上次数据',
   'quota-exhausted': 'Zerion 当日请求额度已用完（HTTP 429，UTC 零点重置），已推迟下次读取；已保留上次数据',
+  'month-exhausted': 'Zerion 本月请求额度已用完（HTTP 429），已保留上次数据',
+  'ip-limited': 'Zerion 当前 IP 的免费组织数已达上限（HTTP 429），已保留上次数据',
   preparing: 'Zerion 正在准备该地址的数据（HTTP 503），稍后自动重读',
   server: 'Zerion 接口暂时不可用，稍后重试；已保留上次数据',
   network: 'Zerion 读取失败：请求未完成或超时，稍后重试；已保留上次数据',
   invalid: 'Zerion 返回的数据格式不符或过大；已保留上次数据',
 } as const satisfies Record<ZerionErrorKind, string>;
 
-/** A refused or failed Zerion read; `retryAfterMs` is the Retry-After header when Zerion sent one. */
+/** A refused or failed Zerion read. Only a known per-second limit warrants retrying the same advanced request. */
 export class ZerionError extends Error {
   readonly kind: ZerionErrorKind;
   readonly retryAfterMs: number | null;
-  constructor(kind: ZerionErrorKind, retryAfterMs: number | null = null) {
+  readonly perSecond: boolean;
+  constructor(kind: ZerionErrorKind, retryAfterMs: number | null = null, perSecond = false) {
     super(ZERION_ERRORS[kind]);
     this.name = 'ZerionError';
     this.kind = kind;
     this.retryAfterMs = retryAfterMs;
+    this.perSecond = perSecond;
   }
 }
 
-export type ZerionRead = { total: number; details: Balance[]; updatedAt: string };
+export type ZerionRead = { total: number; details: Balance[]; updatedAt: string; summaryOnly?: boolean };
 
 const object = (value: unknown): value is Json => value !== null && typeof value === 'object' && !Array.isArray(value);
 const finiteNumber = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -74,13 +78,31 @@ const headerInt = (response: Pick<Response, 'headers'>, name: string): number | 
   const raw = response.headers.get(name)?.trim();
   return raw && /^\d{1,12}$/.test(raw) ? Number(raw) : null;
 };
-/** Zerion's daily counter says nothing is left: the 429 is the day's quota, not a short burst. */
-export const zerionDayExhausted = (response: Pick<Response, 'headers'>) => headerInt(response, 'ratelimit-org-day-remaining') === 0;
-/** Time to Zerion's daily reset: seconds from now, or a Unix time in seconds when the value is that large; null when absent. */
-export function zerionDayResetMs(response: Pick<Response, 'headers'>, now = Date.now()): number | null {
-  const value = headerInt(response, 'ratelimit-org-day-reset');
+/** Zerion documents seconds remaining. Also accept a Unix timestamp in seconds. */
+function resetMs(response: Pick<Response, 'headers'>, name: string, now: number): number | null {
+  const value = headerInt(response, name);
   if (value === null) return null;
   return value > 1e9 ? Math.max(0, value * 1000 - now) : value * 1000;
+}
+export const zerionDayResetMs = (response: Pick<Response, 'headers'>, now = Date.now()) => resetMs(response, 'ratelimit-org-day-reset', now);
+
+function rateLimitError(response: Response, now = Date.now()): ZerionError {
+  const retry = retryAfterMs(response, now);
+  let wait = retry;
+  const respect = (ms: number | null) => { if (ms !== null) wait = Math.max(wait ?? 0, ms); };
+  const burst = headerInt(response, 'ratelimit-org-second-remaining') === 0;
+  if (burst) respect(resetMs(response, 'ratelimit-org-second-reset', now));
+  const day = headerInt(response, 'ratelimit-org-day-remaining') === 0;
+  const month = headerInt(response, 'ratelimit-org-month-remaining') === 0;
+  // An admitted organization may itself occupy the final IP slot. Only a rejection with the
+  // documented Retry-After to that reset is evidence that this request was blocked by the IP limit.
+  const ipReset = resetMs(response, 'ratelimit-freeorgip-reset', now);
+  const ip = headerInt(response, 'ratelimit-freeorgip-remaining') === 0 && ipReset !== null &&
+    retry !== null && Math.abs(retry - ipReset) <= 1000;
+  if (ip) respect(ipReset);
+  if (day) respect(zerionDayResetMs(response, now));
+  if (month) respect(resetMs(response, 'ratelimit-org-month-reset', now));
+  return new ZerionError(month ? 'month-exhausted' : day ? 'quota-exhausted' : ip ? 'ip-limited' : 'rate-limited', wait, burst);
 }
 
 const authorization = (apiKey: string) => 'Basic ' + Buffer.from(apiKey + ':', 'utf8').toString('base64');
@@ -99,10 +121,7 @@ async function request(url: string, apiKey: string, fetcher: Fetcher, signal: Ab
     const status = response.status;
     if (status === 401) throw new ZerionError('unauthorized');
     if (status === 400) throw new ZerionError('rejected');
-    if (status === 429) {
-      const retry = retryAfterMs(response);
-      throw zerionDayExhausted(response) ? new ZerionError('quota-exhausted', retry ?? zerionDayResetMs(response)) : new ZerionError('rate-limited', retry);
-    }
+    if (status === 429) throw rateLimitError(response);
     if (status === 503) throw new ZerionError('preparing', retryAfterMs(response));
     throw new ZerionError(status >= 500 ? 'server' : 'invalid');
   }
@@ -186,4 +205,36 @@ export async function readZerionPositions(apiKey: string, address: string, fetch
   const query = `currency=usd&filter[positions]=no_filter&filter[chain_ids]=${CHAIN_IDS}&filter[trash]=only_non_trash&sort=value`;
   const data = await request(`${BASE}/wallets/${address}/positions/?${query}`, apiKey, fetcher, signal, MAX_BYTES);
   return parseZerionPositions(data, now());
+}
+
+/** Portfolio with no_filter is a standard request. Its totals include DeFi and cover ALL chains.
+ * Reconcile the breakdown before selecting the same four chains; never substitute the unfiltered total. */
+export async function readZerionPortfolio(apiKey: string, address: string, fetcher: Fetcher = fetch, signal?: AbortSignal, now: () => number = Date.now): Promise<ZerionRead> {
+  if (!ADDRESS.test(address)) throw new ZerionError('rejected');
+  const data = await request(`${BASE}/wallets/${address}/portfolio?currency=usd&filter[positions]=no_filter`, apiKey, fetcher, signal, MAX_BYTES);
+  if (!object(data) || data.errors !== undefined || !object(data.data) || data.data.type !== 'portfolio' || typeof data.data.id !== 'string' ||
+      data.data.id.toLowerCase() !== address.toLowerCase() || !object(data.data.attributes)) throw new ZerionError('invalid');
+  const { positions_distribution_by_chain: chains, positions_distribution_by_type: types, total } = data.data.attributes;
+  const net = object(total) ? finiteNumber(total.positions) : null;
+  if (!object(chains) || !object(types) || net === null) throw new ZerionError('invalid');
+  const amount = (v: unknown) => {
+    const n = finiteNumber(v);
+    if (n === null) throw new ZerionError('invalid');
+    return n;
+  };
+  const allChains = Object.values(chains).reduce<number>((sum, value) => sum + amount(value), 0);
+  // A borrowed amount in the type breakdown can be unsigned. The chain values must already be net.
+  const borrowed = Math.abs(amount(types.borrowed));
+  const byType = amount(types.wallet) + amount(types.deposited) + amount(types.locked) + amount(types.staked) - borrowed;
+  if (!Number.isFinite(allChains) || !Number.isFinite(byType) || Math.abs(allChains - net) >= 0.005 ||
+      Math.abs(byType - net) >= 0.005 || (borrowed > 0 && !Object.keys(chains).length)) throw new ZerionError('invalid');
+  const details: Balance[] = [];
+  for (const [chain, name] of Object.entries(ZERION_CHAINS)) {
+    if (!Object.hasOwn(chains, chain)) continue;
+    const value = amount(chains[chain]);
+    details.push({ coin: 'USD', account: name + ' · 链上净值', quantity: value, price: 1, value });
+  }
+  const value = details.reduce((sum, line) => sum + line.value, 0);
+  if (!Number.isFinite(value)) throw new ZerionError('invalid');
+  return { total: value, details, updatedAt: new Date(now()).toISOString(), summaryOnly: true };
 }

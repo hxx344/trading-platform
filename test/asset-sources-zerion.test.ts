@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  nameText, parseZerionPositions, readZerionPositions, retryAfterMs, symbolText, verifyZerionKey, ZERION_DETAIL_LIMIT, zerionDayResetMs, ZerionError,
+  nameText, parseZerionPositions, readZerionPortfolio, readZerionPositions, retryAfterMs, symbolText, verifyZerionKey, ZERION_DETAIL_LIMIT, zerionDayResetMs, ZerionError,
 } from '../src/asset/sources/zerion.ts';
 
 const KEY = 'zk_dev_secret_key_0001';
@@ -54,6 +54,37 @@ test('读取请求：固定查询串、Basic 认证、不跟随重定向；估�
   assert.equal(check.calls[0]!.url, 'https://api.zerion.io/v1/chains/');
 });
 
+test('标准 Portfolio 包含 DeFi、限定四链、不重复扣借款，地址错误或明细合计不符时拒绝估值', async () => {
+  const chains = { ethereum: 120, base: 20, arbitrum: -30, 'binance-smart-chain': 2, polygon: 888 };
+  const types = { wallet: 1000, deposited: 20, locked: 2, staked: 8, borrowed: 30 };
+  const attributes = { positions_distribution_by_chain: chains, positions_distribution_by_type: types, total: { positions: 1000 } };
+  const data = { type: 'portfolio', id: ADDRESS.toUpperCase(), attributes };
+  const { calls, fetcher } = fake(() => Response.json({ data }));
+  const read = await readZerionPortfolio(KEY, ADDRESS, fetcher, undefined, () => AT);
+  assert.equal(calls[0].url, `https://api.zerion.io/v1/wallets/${ADDRESS}/portfolio?currency=usd&filter[positions]=no_filter`);
+  assert.equal(calls[0].init?.redirect, 'manual');
+  assert.equal(new Headers(calls[0].init?.headers).get('authorization'), 'Basic ' + Buffer.from(KEY + ':').toString('base64'));
+  assert.equal(read.total, 112);
+  assert.equal(read.summaryOnly, true);
+  assert.equal(read.updatedAt, new Date(AT).toISOString());
+  assert.deepEqual(read.details.map(d => [d.account, d.value]), [
+    ['Ethereum · 链上净值', 120], ['Base · 链上净值', 20], ['Arbitrum · 链上净值', -30], ['BNB Chain · 链上净值', 2],
+  ]);
+  const zero = { ...data, attributes: { positions_distribution_by_chain: {}, positions_distribution_by_type: { wallet: 0, deposited: 0, locked: 0, staked: 0, borrowed: 0 }, total: { positions: 0 } } };
+  assert.equal((await readZerionPortfolio(KEY, ADDRESS, fake(() => Response.json({ data: zero })).fetcher)).total, 0);
+  for (const invalid of [
+    { ...data, id: '0x' + '12'.repeat(20) }, { ...data, type: 'positions' }, { ...data, attributes: {} },
+    { ...data, attributes: { ...attributes, positions_distribution_by_chain: {} } },
+    { ...data, attributes: { ...attributes, positions_distribution_by_chain: { ...chains, polygon: null } } },
+    { ...data, attributes: { ...attributes, positions_distribution_by_type: { ...types, borrowed: 0 } } },
+    { ...data, attributes: { ...attributes, total: { positions: 1001 } } },
+  ]) {
+    await assert.rejects(readZerionPortfolio(KEY, ADDRESS, fake(() => Response.json({ data: invalid })).fetcher), { kind: 'invalid' });
+  }
+  await assert.rejects(readZerionPortfolio(KEY, 'bad', fetcher), { kind: 'rejected' });
+  assert.equal(calls.length, 1);
+});
+
 test('明细上限：超过 200 项合并为「其余 N 项」，超过 5000 项视为无效', () => {
   const many = Array.from({ length: ZERION_DETAIL_LIMIT + 5 }, (_, i) => position('ethereum', 'wallet', 'T' + i, 1, i + 1));
   const read = parseZerionPositions({ data: many }, AT);
@@ -81,7 +112,12 @@ test('拒绝与失败：固定文案，带 Retry-After；不回显 Key、地址�
     [401, {}, 'unauthorized', null], [400, {}, 'rejected', null], [429, { 'retry-after': '120' }, 'rate-limited', 120_000],
     [429, { 'ratelimit-org-day-remaining': '12' }, 'rate-limited', null],
     [429, { 'ratelimit-org-day-remaining': '0', 'ratelimit-org-day-reset': '3600' }, 'quota-exhausted', 3_600_000],
-    [429, { 'ratelimit-org-day-remaining': '0', 'retry-after': '60', 'ratelimit-org-day-reset': '3600' }, 'quota-exhausted', 60_000],
+    [429, { 'ratelimit-org-day-remaining': '0', 'retry-after': '60', 'ratelimit-org-day-reset': '3600' }, 'quota-exhausted', 3_600_000],
+    [429, { 'ratelimit-org-month-remaining': '0', 'ratelimit-org-month-reset': '200000', 'retry-after': '1' }, 'month-exhausted', 200_000_000],
+    [429, { 'ratelimit-org-month-remaining': '0', 'ratelimit-org-day-remaining': '0', 'ratelimit-org-day-reset': '800', 'retry-after': '900' }, 'month-exhausted', 900_000],
+    [429, { 'ratelimit-org-second-remaining': '0', 'ratelimit-org-second-reset': '5', 'retry-after': '1' }, 'rate-limited', 5000],
+    [429, { 'ratelimit-freeorgip-remaining': '0', 'ratelimit-freeorgip-reset': '20000', 'retry-after': '20000' }, 'ip-limited', 20_000_000],
+    [429, { 'ratelimit-freeorgip-remaining': '0', 'ratelimit-freeorgip-reset': '20000' }, 'rate-limited', null],
     [503, { 'retry-after': '3' }, 'preparing', 3000], [500, {}, 'server', null], [404, {}, 'invalid', null], [302, { location: 'https://evil.example/' }, 'invalid', null],
   ];
   for (const [status, headers, kind, retry] of cases) {
@@ -90,6 +126,7 @@ test('拒绝与失败：固定文案，带 Retry-After；不回显 Key、地址�
     assert.ok(error instanceof ZerionError, String(status));
     assert.equal(error.kind, kind);
     assert.equal(error.retryAfterMs, retry);
+    assert.equal(error.perSecond, headers['ratelimit-org-second-remaining'] === '0');
     assert.ok(!error.message.includes(KEY) && !error.message.toLowerCase().includes(ADDRESS.slice(2)));
   }
   const offline = (async () => { throw new TypeError(`fetch failed ${KEY}`); }) as typeof fetch;

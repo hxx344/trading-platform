@@ -15,6 +15,8 @@ export const EVM_INTERVAL_MS = EVM_INTERVAL_MINUTES * 60_000;
 /** Minimum interval between manual reads of the same EVM wallet, guarding Zerion's daily quota from double clicks. */
 export const EVM_MANUAL_COOLDOWN_MS = 10_000;
 export const EVM_RATE_LIMIT_MAX_MS = 24 * 3_600_000;
+const EVM_MONTH_LIMIT_MAX_MS = 31 * EVM_RATE_LIMIT_MAX_MS;
+export const EVM_PORTFOLIO_INTERVAL_MS = 6 * 3_600_000;
 /** Backoff after a short 429 (requests too close together, daily quota not spent) that the in-round retry did not clear. */
 export const EVM_RATE_LIMIT_BACKOFF_MS = 5 * 60_000;
 /** A short 429 is read again once in the same round when its Retry-After is at most this long. */
@@ -35,17 +37,20 @@ export type EvmWalletState = {
   id: string; name: string; label: string; value: number | null; details: Balance[];
   updatedAt: string; lastSync: string | null; nextAttemptAt: string | null; error: string | null;
   capReward?: EvmCapReward | null;
+  summaryOnly?: boolean;
 };
 /** One read of the Cap YT module: each wallet's accrued `$CAP` (null when unknown) and the CAP price. */
 export type EvmCapRewardsRead = { wallets: { id: string; accruedCap: number | null }[]; priceUsd: number | null; at: number };
 export const EVM_CAP_REWARD_ACCOUNT = 'Ethereum · Cap Pendle YT · 累计 $CAP 奖励';
 export type EvmKeyState = { label: string | null; error: string | null; lastSync: string | null };
 export type EvmWalletsState = { wallets: EvmWalletState[]; key: EvmKeyState };
-export type EvmCooldownState = { wallets: Record<string, number>; rateLimitedUntil: number | null };
+export type EvmLimits = { rateLimitedUntil: number | null; limitedRounds?: number; portfolioUntil?: number };
+export type EvmCooldownState = EvmLimits & { wallets: Record<string, number> };
 export type EvmWalletView = Omit<EvmWalletState, 'details' | 'capReward'>;
 export type EvmWalletsView = {
   key: { configured: boolean; label: string | null; error: string | null };
   wallets: EvmWalletView[]; limit: number; intervalMinutes: number;
+  rateLimitedUntil?: string;
 };
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -72,7 +77,11 @@ export function readEvmCooldown(raw: string | undefined): EvmCooldownState {
   }
   const rateLimitedUntil = typeof parsed.rateLimitedUntil === 'number' && Number.isFinite(parsed.rateLimitedUntil) && parsed.rateLimitedUntil > 0
     ? parsed.rateLimitedUntil : null;
-  return { wallets, rateLimitedUntil };
+  const { limitedRounds, portfolioUntil } = parsed;
+  return { wallets, rateLimitedUntil,
+    ...(typeof limitedRounds === 'number' && Number.isInteger(limitedRounds) && limitedRounds > 0 ? { limitedRounds: Math.min(5, limitedRounds) } : {}),
+    ...(typeof portfolioUntil === 'number' && Number.isFinite(portfolioUntil) && portfolioUntil > 0 ? { portfolioUntil } : {}),
+  };
 }
 
 /** Remaining manual-refresh cooldown for one wallet (0 when ready or right after saving a new Zerion key). */
@@ -86,19 +95,19 @@ export function evmWalletCooldownRemainingMs(wallet: Pick<EvmWalletState, 'id' |
 }
 
 /**
- * Remaining 429 backoff (clamped to 24 h). Once `evm-wallets-cooldown` is persisted, its `rateLimitedUntil` is the
+ * Remaining 429 backoff (up to one month). Once `evm-wallets-cooldown` is persisted, its `rateLimitedUntil` is the
  * single source of truth; `fallbackToWallets` only inspects legacy wallet errors before that setting ever existed.
  */
 export function evmRateLimitRemainingMs(state: EvmWalletsState, cooldown: EvmCooldownState, at: number, fallbackToWallets = false): number {
   let until = cooldown.rateLimitedUntil ?? 0;
   if (fallbackToWallets) {
     for (const wallet of state.wallets) {
-      if ((wallet.error !== ZERION_ERRORS['rate-limited'] && wallet.error !== ZERION_ERRORS['quota-exhausted']) || wallet.nextAttemptAt === null) continue;
+      if (!Object.values(limitErrors).some(error => error === wallet.error) || wallet.nextAttemptAt === null) continue;
       const next = Date.parse(wallet.nextAttemptAt);
       if (Number.isFinite(next) && next > until) until = next;
     }
   }
-  return until > at ? Math.min(EVM_RATE_LIMIT_MAX_MS, until - at) : 0;
+  return until > at ? Math.min(EVM_MONTH_LIMIT_MAX_MS, until - at) : 0;
 }
 
 export function evmCooldownMessage(single: boolean, remainingMs: number): string {
@@ -130,6 +139,7 @@ export function readEvmWallets(raw: string | undefined): EvmWalletsState {
       updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
       lastSync: optionalText(item.lastSync), nextAttemptAt: optionalText(item.nextAttemptAt), error: optionalText(item.error),
       capReward: readCapReward(item.capReward),
+      ...(item.summaryOnly === true ? { summaryOnly: true } : {}),
     });
   }
   return {
@@ -138,11 +148,15 @@ export function readEvmWallets(raw: string | undefined): EvmWalletsState {
   };
 }
 
-export function evmWalletsView(state: EvmWalletsState, connections: readonly string[]): EvmWalletsView {
+export function evmWalletsView(state: EvmWalletsState, connections: readonly string[], rawCooldown: string | undefined, at: number): EvmWalletsView {
   const configured = connections.includes(ZERION_CONNECTION);
+  const wait = configured ? evmRateLimitRemainingMs(state, readEvmCooldown(rawCooldown), at, rawCooldown === undefined) : 0;
+  const until = wait > 0 ? new Date(at + wait).toISOString() : null;
   return {
     key: { configured, label: state.key.label, error: configured ? state.key.error : null },
-    wallets: state.wallets.map(({ details: _details, capReward: _capReward, ...wallet }) => wallet),
+    ...(until ? { rateLimitedUntil: until } : {}),
+    wallets: state.wallets.map(({ details: _details, capReward: _capReward, ...wallet }) =>
+      until && evmWalletDue(wallet, at + wait) ? { ...wallet, nextAttemptAt: until } : wallet),
     limit: EVM_WALLET_LIMIT, intervalMinutes: EVM_INTERVAL_MINUTES,
   };
 }
@@ -193,11 +207,19 @@ const capRewardStale = (wallet: EvmWalletState, at: number) => {
 };
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+const limitErrors = {
+  'rate-limited': ZERION_ERRORS['rate-limited'], 'quota-exhausted': ZERION_ERRORS['quota-exhausted'],
+  'month-exhausted': ZERION_ERRORS['month-exhausted'], 'ip-limited': ZERION_ERRORS['ip-limited'],
+};
+export const isEvmRateLimit = (kind: ZerionErrorKind) => Object.hasOwn(limitErrors, kind);
 /** How long after a failed read the wallet is read again (docs/asset.md《失败与并发》). */
-export function evmRetryMs(failure: { kind: ZerionErrorKind; retryAfterMs: number | null }): number {
+export function evmRetryMs(failure: { kind: ZerionErrorKind; retryAfterMs: number | null }, previousRounds = 0): number {
+  const backoff = Math.min(3_600_000, EVM_RATE_LIMIT_BACKOFF_MS * 2 ** previousRounds);
   switch (failure.kind) {
     case 'preparing': return clamp(failure.retryAfterMs ?? 60_000, 10_000, 5 * 60_000);
-    case 'rate-limited': return Math.min(EVM_RATE_LIMIT_MAX_MS, Math.max(failure.retryAfterMs ?? 0, EVM_RATE_LIMIT_BACKOFF_MS));
+    case 'rate-limited': return Math.min(EVM_RATE_LIMIT_MAX_MS, Math.max(failure.retryAfterMs ?? 0, backoff));
+    case 'month-exhausted': return clamp(failure.retryAfterMs ?? 3_600_000, EVM_INTERVAL_MS, EVM_MONTH_LIMIT_MAX_MS);
+    case 'ip-limited':
     case 'quota-exhausted': return Math.min(EVM_RATE_LIMIT_MAX_MS, Math.max(failure.retryAfterMs ?? 0, EVM_INTERVAL_MS));
     case 'unauthorized':
     case 'rejected': return EVM_INTERVAL_MS;
@@ -229,15 +251,17 @@ export function aggregateEvmWallets(state: EvmWalletsState, keyConfigured: boole
     const t = Date.parse(wallet.updatedAt), o = Date.parse(oldest);
     return Number.isFinite(t) && (!Number.isFinite(o) || t < o) ? wallet.updatedAt : oldest;
   }, nowIso);
+  const summaryOnly = wallets.some(w => w.summaryOnly);
   const status = !keyConfigured ? '已断开 · 保留旧值'
     : values.partial ? '部分地址估值缺失'
       : errors.length ? '部分地址未更新 · 保留旧值'
-        : `只读同步 · ${wallets.length} 个地址`;
+        : `只读同步 · ${wallets.length} 个地址` + (summaryOnly ? ' · 含按链汇总' : '');
   const identity = existing ? { id: existing.id, cell: existing.cell } : allocate();
   return {
     id: identity.id, project: existing?.project ?? EVM_PROJECT, kind: existing?.kind ?? '资产',
     quantity: value, price: 1, value, cell: identity.cell, mode: 'evm-wallet', updatedAt, status,
     error: errors.join('；') || undefined,
+    ...(summaryOnly ? { evmSummaryOnly: true } : {}),
     details: wallets.flatMap(wallet => [
       ...(wallet.capReward ? [{
         coin: 'CAP', account: EVM_CAP_REWARD_ACCOUNT, quantity: wallet.capReward.quantity,

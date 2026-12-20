@@ -125,6 +125,19 @@ test('unknown existing asset values are not compared as zero or attributed as ga
   assert.equal(zero.sources[0].change, -100, 'a genuine zero remains a known loss');
 });
 
+test('EVM 地址在代币明细和按链汇总之间切换时，只比较总额，不制造币种变动', () => {
+  const item = (value: number, summary: boolean) => ({
+    ...row('evm', 'EVM 钱包', value), mode: 'evm-wallet', evmSummaryOnly: summary,
+    details: [{ coin: summary ? 'USD' : 'ETH', account: summary ? '链上净值' : '钱包', value, price: 1 }],
+  });
+  const { days } = calculateDailyChanges({ ...base, snapshots: [
+    snap('2026-10-21', [item(100, false)]), snap('2026-10-22', [item(110, true)]), snap('2026-10-23', [item(110, false)]),
+  ] });
+  assert.deepEqual(days[0].sources, []);
+  assert.equal(days[1].sources[0].change, 10);
+  assert.deepEqual(days[1].sources[0].details, []);
+});
+
 test('a normal 30-minute EVM sample keeps daily changes complete; a sample older than 45 minutes is partial', () => {
   const observedAt = Date.parse('2026-10-23T04:00:00Z');
   const evmSnapshot = (date: string, ageMs: number, value: number) => {

@@ -450,7 +450,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - 资产页「交易所连接」下新增「EVM 钱包」一节：先保存 Zerion API Key，再添加地址（最多 10 个，各自命名，可改名、删除）。全部地址汇总为资产明细里的一行（`mode: 'evm-wallet'`，项目名「EVM 钱包」），明细按「地址名 / 链 · 钱包或协议 · 类型」展开，计入资产总计、日快照、走势与每日波动。
 - 读取 `GET https://api.zerion.io/v1/wallets/<地址>/positions/?currency=usd&filter[positions]=no_filter&filter[chain_ids]=ethereum,base,arbitrum,binance-smart-chain&filter[trash]=only_non_trash&sort=value`，`Authorization: Basic base64(<key>:)`。该接口不分页，一次返回钱包代币与 DeFi 协议仓位（存款、质押、锁仓、待领奖励、投资、借款）。[接口文档](https://developers.zerion.io/api-reference/wallets/get-wallet-fungible-positions)
 - 估值口径：总额为各项 `value`（USD）之和，`position_type: 'loan'` 的借款按负数计入（Zerion 返回正值，文档要求自行扣减）。`value` 为 `null`（Zerion 没有可靠价格）的项只列数量、单价与估值记 0，不计入总额，也不把该地址标为估值缺失。`flags.displayable === false` 与四条链之外的项丢弃。垃圾代币由接口默认的 `only_non_trash` 过滤。每个地址的明细最多保留估值绝对值最大的 200 项，其余合并为一行「其余 N 项」。估值时间取收到应答的时间。
-- 刷新频率：`no_filter` 属于 Zerion 的高级请求，只能用套餐月配额的 25%。免费档 2000 次/天，折合约 500 次/天（注册得到的 Demo 套餐后台显示 300 次/天，UTC 零点重置）。每个地址成功读取后 30 分钟内不再自动读取，10 个地址每天最多 480 次。资产页每分钟的同步只读取已到期的地址，逐个串行，其余沿用旧值；右上角「刷新资产」按钮不绕过这个间隔。下次可读时间存在库里，服务重启不会多耗配额。[限频文档](https://developers.zerion.io/rate-limits)
+- 每个地址成功读取后约 30 分钟再自动读取。资产每分钟同步时按到期时间从早到晚串行读取，右上角「刷新资产」沿用这个间隔。10 个地址全天正常自动读取约 480 次，手动更新、添加和失败重读另计。各套餐的实际配额以响应头和后台为准。按 [Zerion 限频说明](https://developers.zerion.io/rate-limits)，仓位明细的 `no_filter` 属于高级请求，共享套餐月配额的 25% 子额度。即使日配额尚有剩余，明细也可能返回 429。
 - 手动更新（2026-12-10，R3，回滚版本 `v0.253.0`）：在「EVM 钱包」卡片右上角提供「立即更新」（刷新全部地址），每个地址卡片提供「更新」（只刷新该地址），调用 `POST /api/asset/evm-wallets/refresh`（`{generation}` 或 `{generation,id}`），跳过 30 分钟等待立即向 Zerion 读取并更新账本与当日快照，成功后重新按 30 分钟排下一次自动读取。为防连点与保护配额：单地址 10 秒内重复手动刷新返回 409 `cooldown`（全部刷新时自动跳过 10 秒内刚更新的地址，若全部地址都在 10 秒内则返回 409）；处于 429 限流退避期内拒绝手动刷新（409 `rate_limited`），更换 Zerion Key 后立即解除退避与冷却。冷却与 429 窗口独立存于 `settings['evm-wallets-cooldown']`，不改库结构与旧版 `evm-wallets` 视图字段。
 - 与其他连接不去重：同一地址在 Hyperliquid、Lighter、Aster 里的资金存在各自的合约或 L1 账本里，不在这四条链的钱包余额和协议仓位里重复出现。若 Zerion 把某个已单独连接的场所识别为协议仓位，会重复计入，届时按协议名排除（登记，未实现）。
 
@@ -466,12 +466,12 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 | --- | --- | --- |
 | `POST /api/asset/evm-wallets/key` | `{apiKey}`（8–256 位可见 ASCII） | 先用该 Key 请求一次 `GET /v1/chains/` 验证，401 时拒绝且不保存；保存后所有地址立即到期 |
 | `POST /api/asset/evm-wallets/key/delete` | `{}` | 删除 Key，地址与旧值保留，状态记「已断开，保留旧值」 |
-| `POST /api/asset/evm-wallets/add` | `{id:UUID,name:1–40,walletAddress}` | 须已有 Key；地址重复或已满 10 个时拒绝；保存前实读一次，成功则带回估值；Zerion 回 503（首次读取在准备数据）时按 `Retry-After` 最多再试两次，仍未就绪则保存为待估值并在 1 分钟后重读；401、400、429 时拒绝且不保存 |
+| `POST /api/asset/evm-wallets/add` | `{id:UUID,name:1–40,walletAddress}` | 已有 Key，地址不重复且未满 10 个。共享冷却中返回 409。保存前实读，503 按 `Retry-After` 最多再试两次，仍未就绪保存为待估值并在 1 分钟后重读。401、400 或限流后仍读不到时拒绝添加，共享限流窗口单独保存 |
 | `POST /api/asset/evm-wallets/edit` | `{id,name}` | 只改名 |
 | `POST /api/asset/evm-wallets/delete` | `{id}` | 删除地址及其估值；删完最后一个时删除汇总行 |
 | `POST /api/asset/evm-wallets/refresh` | `{}` 或 `{id}` | 跳过 30 分钟自动间隔手动读取全部或单个地址并更新当日快照；单地址 10 秒防连点（409 `cooldown`）、429 退避期内拒绝（409 `rate_limited`）；沿用 2 秒间隔、40 秒总预算与写回密文核对 |
 
-账本视图 `/api/asset/ledger` 增加 `evmWallets: {key:{configured,label,error}, wallets:[{id,name,label,value,updatedAt,lastSync,nextAttemptAt,error}], limit:10, intervalMinutes:30}`。
+账本视图 `/api/asset/ledger` 增加 `evmWallets: {key:{configured,label,error}, wallets:[{id,name,label,value,updatedAt,lastSync,nextAttemptAt,error,summaryOnly?}], limit:10, intervalMinutes:30, rateLimitedUntil?}`。
 
 **影响面**
 
@@ -482,7 +482,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 
 **失败与并发**
 
-- 单个地址读取失败时保留该地址旧值并记原因，汇总行标「部分地址未更新 · 保留旧值」；地址从未读到过值时汇总行估值为空并标「部分地址估值缺失」。失败后的重读时间：503 按 `Retry-After`（10 秒至 5 分钟）；429 分两种：应答头 `RateLimit-Org-Day-Remaining` 为 0 时记「当日额度已用完」，取 `Retry-After`（缺失时取 `RateLimit-Org-Day-Reset`）与 30 分钟中较大者；否则视为短时请求过密，`Retry-After` 不超过 30 秒（或缺失）时在本轮等 2–30 秒（缺失按 3 秒）补读一次，仍被拒才取 `Retry-After` 与 5 分钟中较大者；两种都最长 24 小时，并停止本轮。同一轮里两个地址之间间隔 2 秒（v0.260.1 前为 400ms，Demo 套餐下第二个地址会被 429，且因排序每轮都排在第二、长期读不到）。401 记到 Key 上并停止本轮其余读取，30 分钟后或换 Key 后重读；网络错误与其他 5xx 为 5 分钟。
+- 单个地址读取失败时保留该地址旧值并记原因，汇总行标「部分地址未更新 · 保留旧值」。地址从未读到过值时汇总行估值为空并标「部分地址估值缺失」。503 按 `Retry-After` 在 10 秒至 5 分钟后重读。401 记到 Key 上并停止本轮其余读取，30 分钟后或换 Key 后重读。网络错误与其他 5xx 为 5 分钟。429 处理见下文，地址间隔仍为 2 秒。
 - 读取在同步锁之外的等待期间，Key 或地址可能被换掉或删除。写入时在租约事务里重新读当前的 `connections` 与 `evm-wallets`，只合并密文未变的地址，且 Key 密文须与读取时相同，否则丢弃结果（同 Aster 多账号的 `mergeAsterRefresh`）。
 - 请求 15 秒超时、不跟随重定向、应答上限 8 MB；一轮同步里 EVM 读取总预算 40 秒，超出的地址留到下一轮。
 
@@ -502,6 +502,15 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - `SyncContext.evm` 可注入请求间隔、总预算与等待函数，测试用它缩短时间；生产取默认的 2 秒、40 秒。自动同步在 429 退避期（`rateLimitedUntil`）内不请求任何地址，被中止的一轮剩下的地址不会继续消耗请求。
 - 演示脚本 `scripts/asset-demo.ts` 带 Zerion 替身：Key 含 `fail` 时回 401；地址以 `503` 结尾时一直回 503（准备数据中）；其余地址返回一组固定仓位（含一笔借款与一个无价代币）。演示和测试都不访问 `api.zerion.io`。
 - 测试：`test/asset-sources-zerion.test.ts`（解析与报错文案）、`test/asset-evm-wallets.test.ts`（接口、到期与间隔、退避、原表导入保留、HTTP 登录与校验、不回显完整地址与 Key；用受控 Promise 暂停真实读取，覆盖同地址竞争添加、换 Key、删最后一个地址、删 Key、同编号密文替换，以及 Key 和地址解密失败），`test/asset-values.test.ts` 与 `test/asset-daily-changes.test.ts` 覆盖 45 分钟时效和日报完整性，`test/asset-format.test.ts` 补了该行的文案。
+
+### Zerion 限流时按链更新净值（2026-12-21，R2）
+
+- 只读明细首次收到 429 时，先检查组织日、月剩余额度，以及免费组织 IP 名额。日或月剩余为零，或 IP 名额已满且 `Retry-After` 与 IP 重置时间相符时停止本轮。取对应的重置等待与 `Retry-After` 的较大值，至少等 30 分钟，日与 IP 最多 24 小时，月最多 31 天。月额度用完但缺少等待信息时先等 1 小时。只凭 429 无法断定是哪项额度用尽。
+- 其余 429 仅在首轮、服务端等待不超过 30 秒且预算允许时再读一次。至少等 2 秒，未给时间时等 3 秒。每秒额度明确为零时遵守秒级重置时间并重试原明细。否则改读 [标准 Portfolio](https://developers.zerion.io/api-reference/wallets/get-wallet-portfolio) 的 `GET /v1/wallets/<地址>/portfolio?currency=usd&filter[positions]=no_filter`，仍包含 DeFi。沿用同一域名、密钥、超时、应答大小和不跟随重定向的限制。
+- 标准接口返回全链数据。核对地址、仓位总值、全链合计及类型合计（钱包、存款、锁仓、质押减借款绝对值），误差须小于半美分。只计入指定四链，链净值直接记入，不再扣第二次借款。无法核对时保留旧值和原时间。成功时标记 `summaryOnly` 并以链净值替换代币明细，保留另计的 Cap YT 奖励。任一地址按链汇总时资产行记 `evmSummaryOnly`，涉及该行的每日波动只比较行总额，避免把明细切换算成代币变动。
+- 进入按链汇总后同一 Key 的其余地址、手动更新和添加共用 6 小时窗口，成功读取不顺延。一般限流因等待过长、预算不足或重读仍受限而未能切换时，可在退避结束后先用标准接口。窗口结束后下次读取再试明细。标准汇总无效或被拒绝时退出该窗口。
+- 持续 429 停止整轮，共享退避按 5、10、20、40、60 分钟递增，服务端要求更久时延长到指定时间（一般限流最多 24 小时）。后续每次只探测一次，成功后重置计数。自动、手动、添加均遵守冷却。页面停用相应按钮，展示每个地址自己与共享冷却中更晚的时间，不改库内排序。换 Key 清空窗口。
+- 沿用 `evm-wallets-cooldown` 设置，增加可选 `limitedRounds` 和 `portfolioUntil`。回滚到 `v0.344.4` 无需迁移，旧版忽略新字段，保留最近估值和按链明细直至重读成功。真实配额和按链净值仍需[实测](live-results.md)。
 
 ### Cap YT 累计 `$CAP` 计入 EVM 钱包（R2，回滚版本 v0.265.2）
 

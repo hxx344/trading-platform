@@ -94,6 +94,7 @@ export class ExternalArbStore {
             account_ref TEXT NOT NULL,
             wallet_hash TEXT,
             cursor_ms INTEGER NOT NULL DEFAULT 0,
+            covered_from_ms INTEGER NOT NULL DEFAULT 0,
             cursor_block INTEGER NOT NULL DEFAULT 0,
             last_attempt_at INTEGER NOT NULL DEFAULT 0,
             last_success_at INTEGER,
@@ -179,12 +180,44 @@ export class ExternalArbStore {
             ccip_flagged INTEGER NOT NULL DEFAULT 0,
             automated_source TEXT,
             tx_status INTEGER NOT NULL DEFAULT 1,
+            lp_position_key TEXT,
             PRIMARY KEY (wallet_hash, tx_hash)
           );
           CREATE INDEX IF NOT EXISTS idx_ext_onchain_ts ON onchain_txs(ts_ms DESC);
           CREATE INDEX IF NOT EXISTS idx_ext_onchain_protocol_ts ON onchain_txs(protocol, ts_ms DESC);
+
+          CREATE TABLE IF NOT EXISTS wallet_lp_nfts (
+            wallet_hash TEXT NOT NULL,
+            nft_key TEXT NOT NULL,
+            protocol TEXT NOT NULL,
+            first_block INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (wallet_hash, nft_key)
+          );
         `);
         db.exec(`PRAGMA user_version = ${EXTERNAL_ARB_SCHEMA_VERSION};`);
+      } else {
+        // 兼容开发期早期 v1 隔离库的幂等增量列补齐
+        const cursorCols = new Set(
+          (db.prepare('PRAGMA table_info(sync_cursors)').all() as Array<{ name?: string }>).map(c => String(c.name ?? '')),
+        );
+        if (!cursorCols.has('covered_from_ms')) {
+          db.exec('ALTER TABLE sync_cursors ADD COLUMN covered_from_ms INTEGER NOT NULL DEFAULT 0;');
+        }
+        const onchainCols = new Set(
+          (db.prepare('PRAGMA table_info(onchain_txs)').all() as Array<{ name?: string }>).map(c => String(c.name ?? '')),
+        );
+        if (!onchainCols.has('lp_position_key')) {
+          db.exec('ALTER TABLE onchain_txs ADD COLUMN lp_position_key TEXT;');
+        }
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS wallet_lp_nfts (
+            wallet_hash TEXT NOT NULL,
+            nft_key TEXT NOT NULL,
+            protocol TEXT NOT NULL,
+            first_block INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (wallet_hash, nft_key)
+          );
+        `);
       }
       this.db = db;
     } catch (error) {
@@ -286,19 +319,50 @@ export class ExternalArbStore {
     });
   }
 
-  deleteWatchWallet(id: string, activeDiscoveredHashes: ReadonlySet<string> = new Set()): boolean {
+  getWatchWalletById(id: string): WatchWalletRecord | null {
+    const row = this.db.prepare(
+      'SELECT id, address, label, scopes_json, enabled, created_at, updated_at FROM watch_addresses WHERE id = ?',
+    ).get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      address: String(row.address),
+      label: String(row.label),
+      scopes: parseScopesJson(row.scopes_json),
+      enabled: Number(row.enabled) !== 0,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  deleteWatchWallet(
+    id: string,
+    activeDiscoveredScopeHashes: {
+      evm: ReadonlySet<string>;
+      hyperliquid: ReadonlySet<string>;
+      lighter: ReadonlySet<string>;
+    } = { evm: new Set(), hyperliquid: new Set(), lighter: new Set() },
+  ): boolean {
     const row = this.db.prepare('SELECT id, address FROM watch_addresses WHERE id = ?').get(id) as { id?: string; address?: string } | undefined;
     if (!row?.address) return false;
     const wHash = addressHash(String(row.address));
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare('DELETE FROM watch_addresses WHERE id = ?').run(id);
-      if (!activeDiscoveredHashes.has(wHash)) {
-        this.db.prepare('DELETE FROM sync_cursors WHERE wallet_hash = ?').run(wHash);
-        this.db.prepare('DELETE FROM venue_fills WHERE wallet_hash = ?').run(wHash);
-        this.db.prepare('DELETE FROM venue_funding WHERE wallet_hash = ?').run(wHash);
-        this.db.prepare('DELETE FROM venue_account_snapshots WHERE wallet_hash = ?').run(wHash);
+      if (!activeDiscoveredScopeHashes.evm.has(wHash)) {
+        this.db.prepare("DELETE FROM sync_cursors WHERE wallet_hash = ? AND venue = 'ethereum'").run(wHash);
         this.db.prepare('DELETE FROM onchain_txs WHERE wallet_hash = ?').run(wHash);
+        this.db.prepare('DELETE FROM wallet_lp_nfts WHERE wallet_hash = ?').run(wHash);
+      }
+      if (!activeDiscoveredScopeHashes.hyperliquid.has(wHash)) {
+        this.db.prepare("DELETE FROM sync_cursors WHERE wallet_hash = ? AND venue = 'hyperliquid'").run(wHash);
+        this.db.prepare("DELETE FROM venue_fills WHERE wallet_hash = ? AND venue = 'hyperliquid'").run(wHash);
+        this.db.prepare("DELETE FROM venue_funding WHERE wallet_hash = ? AND venue = 'hyperliquid'").run(wHash);
+        this.db.prepare("DELETE FROM venue_account_snapshots WHERE wallet_hash = ? AND venue = 'hyperliquid'").run(wHash);
+      }
+      if (!activeDiscoveredScopeHashes.lighter.has(wHash)) {
+        this.db.prepare("DELETE FROM sync_cursors WHERE wallet_hash = ? AND venue IN ('lighter', 'rh-lighter')").run(wHash);
+        this.db.prepare("DELETE FROM venue_account_snapshots WHERE wallet_hash = ? AND venue IN ('lighter', 'rh-lighter')").run(wHash);
       }
       this.db.exec('COMMIT');
       return true;
@@ -326,6 +390,7 @@ export class ExternalArbStore {
       accountRef: String(row.account_ref),
       walletHash: row.wallet_hash === null || row.wallet_hash === undefined ? null : String(row.wallet_hash),
       cursorMs: Number(row.cursor_ms ?? 0),
+      coveredFromMs: Number(row.covered_from_ms ?? 0),
       cursorBlock: Number(row.cursor_block ?? 0),
       lastAttemptAt: Number(row.last_attempt_at ?? 0),
       lastSuccessAt: row.last_success_at === null || row.last_success_at === undefined ? null : Number(row.last_success_at),
@@ -341,16 +406,17 @@ export class ExternalArbStore {
   upsertCursor(cursor: SyncCursorRecord): void {
     this.db.prepare(`
       INSERT INTO sync_cursors(
-        stream_key, strategy, venue, account_ref, wallet_hash, cursor_ms, cursor_block,
+        stream_key, strategy, venue, account_ref, wallet_hash, cursor_ms, covered_from_ms, cursor_block,
         last_attempt_at, last_success_at, cooldown_until, status, truncated, record_count,
         error_summary, credential_rev
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(stream_key) DO UPDATE SET
         strategy = excluded.strategy,
         venue = excluded.venue,
         account_ref = excluded.account_ref,
         wallet_hash = excluded.wallet_hash,
         cursor_ms = excluded.cursor_ms,
+        covered_from_ms = excluded.covered_from_ms,
         cursor_block = excluded.cursor_block,
         last_attempt_at = excluded.last_attempt_at,
         last_success_at = excluded.last_success_at,
@@ -367,6 +433,7 @@ export class ExternalArbStore {
       cursor.accountRef,
       cursor.walletHash,
       cursor.cursorMs,
+      cursor.coveredFromMs ?? 0,
       cursor.cursorBlock,
       cursor.lastAttemptAt,
       cursor.lastSuccessAt,
@@ -375,7 +442,7 @@ export class ExternalArbStore {
       cursor.truncated ? 1 : 0,
       cursor.recordCount,
       cursor.errorSummary ? sanitizeNote(cursor.errorSummary, 160) : null,
-      cursor.credentialRev,
+      cursor.credentialRev ?? null,
     );
   }
 
@@ -503,14 +570,58 @@ export class ExternalArbStore {
     }
   }
 
+  replaceVenueSnapshots(
+    venue: 'hyperliquid' | 'lighter' | 'rh-lighter',
+    walletHash: string,
+    rows: readonly VenueAccountSnapshotRow[],
+  ): number {
+    const stmt = this.db.prepare(`
+      INSERT INTO venue_account_snapshots(
+        snapshot_key, strategy, venue, account_ref, wallet_hash, symbol,
+        position_qty, realized_pnl_usd, unrealized_pnl_usd, note, observed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(snapshot_key) DO UPDATE SET
+        strategy = excluded.strategy,
+        position_qty = excluded.position_qty,
+        realized_pnl_usd = excluded.realized_pnl_usd,
+        unrealized_pnl_usd = excluded.unrealized_pnl_usd,
+        note = excluded.note,
+        observed_at = excluded.observed_at
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM venue_account_snapshots WHERE venue = ? AND wallet_hash = ?').run(venue, walletHash);
+      for (const r of rows) {
+        stmt.run(
+          r.snapshotKey,
+          r.strategy,
+          r.venue,
+          r.accountRef,
+          r.walletHash,
+          r.symbol,
+          r.positionQty,
+          r.realizedPnlUsd,
+          r.unrealizedPnlUsd,
+          r.note ? sanitizeNote(r.note, 180) : null,
+          r.observedAt,
+        );
+      }
+      this.db.exec('COMMIT');
+      return rows.length;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
   upsertOnchainTxs(rows: readonly OnchainTxRow[]): number {
     if (rows.length === 0) return 0;
     const stmt = this.db.prepare(`
       INSERT INTO onchain_txs(
         wallet_hash, tx_hash, wallet_ref, block_number, ts_ms, protocol, action,
         method_id, to_address, usdc_delta, apx_delta, apy_delta, other_token_flows_json,
-        eth_gas_eth, eth_price_usd, gas_usd, ccip_flagged, automated_source, tx_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        eth_gas_eth, eth_price_usd, gas_usd, ccip_flagged, automated_source, tx_status, lp_position_key
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(wallet_hash, tx_hash) DO UPDATE SET
         protocol = excluded.protocol,
         action = excluded.action,
@@ -525,7 +636,8 @@ export class ExternalArbStore {
         gas_usd = COALESCE(excluded.gas_usd, onchain_txs.gas_usd),
         ccip_flagged = excluded.ccip_flagged,
         automated_source = COALESCE(excluded.automated_source, onchain_txs.automated_source),
-        tx_status = excluded.tx_status
+        tx_status = excluded.tx_status,
+        lp_position_key = COALESCE(excluded.lp_position_key, onchain_txs.lp_position_key)
     `);
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -550,6 +662,7 @@ export class ExternalArbStore {
           r.ccipFlagged ? 1 : 0,
           r.automatedSource,
           r.txStatus,
+          r.lpPositionKey ?? null,
         );
       }
       this.db.exec('COMMIT');
@@ -560,12 +673,74 @@ export class ExternalArbStore {
     }
   }
 
-  /** L209：Binance 凭据被权限拒绝或更换修订后，立即清理失效修订的历史缓存，避免旧数据残留。 */
+  upsertWalletLpNfts(
+    walletHash: string,
+    entries: ReadonlyArray<{ nftKey: string; protocol: string; blockNumber: number }>,
+  ): void {
+    if (entries.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT INTO wallet_lp_nfts(wallet_hash, nft_key, protocol, first_block)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(wallet_hash, nft_key) DO UPDATE SET
+        protocol = excluded.protocol,
+        first_block = CASE
+          WHEN wallet_lp_nfts.first_block > 0 AND wallet_lp_nfts.first_block < excluded.first_block THEN wallet_lp_nfts.first_block
+          ELSE excluded.first_block
+        END
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const e of entries) {
+        stmt.run(walletHash, e.nftKey, e.protocol, e.blockNumber);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  listWalletLpNftKeys(walletHash: string): Set<string> {
+    const rows = this.db.prepare(
+      'SELECT nft_key FROM wallet_lp_nfts WHERE wallet_hash = ?',
+    ).all(walletHash) as Array<{ nft_key?: string }>;
+    return new Set(rows.map(r => String(r.nft_key ?? '')).filter(Boolean));
+  }
+
+  hasOnchainHistory(walletHash: string): boolean {
+    const row = this.db.prepare(
+      'SELECT EXISTS(SELECT 1 FROM onchain_txs WHERE wallet_hash = ? LIMIT 1) AS has_any',
+    ).get(walletHash) as { has_any?: number } | undefined;
+    return Number(row?.has_any ?? 0) !== 0;
+  }
+
+  /** L209：Binance 凭据被权限拒绝后，立即清理该修订的历史成交、资金费及游标，避免失效缓存残留。 */
   purgeBinanceByCredentialRev(rev: string): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare("DELETE FROM venue_fills WHERE venue = 'binance' AND (credential_rev = ? OR credential_rev IS NULL)").run(rev);
       this.db.prepare("DELETE FROM venue_funding WHERE venue = 'binance' AND (credential_rev = ? OR credential_rev IS NULL)").run(rev);
+      this.db.prepare("DELETE FROM sync_cursors WHERE venue = 'binance' AND stream_key != 'bn:permissions:asset' AND (credential_rev = ? OR credential_rev IS NULL)").run(rev);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  /** L209：Binance 凭据轮换或解绑时，清理其他/旧修订的成交、资金费与游标，防止跨账号串账。 */
+  purgeBinanceOtherCredentialRevs(activeRev: string | null): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (activeRev === null) {
+        this.db.prepare("DELETE FROM venue_fills WHERE venue = 'binance'").run();
+        this.db.prepare("DELETE FROM venue_funding WHERE venue = 'binance'").run();
+        this.db.prepare("DELETE FROM sync_cursors WHERE venue = 'binance'").run();
+      } else {
+        this.db.prepare("DELETE FROM venue_fills WHERE venue = 'binance' AND (credential_rev IS NULL OR credential_rev != ?)").run(activeRev);
+        this.db.prepare("DELETE FROM venue_funding WHERE venue = 'binance' AND (credential_rev IS NULL OR credential_rev != ?)").run(activeRev);
+        this.db.prepare("DELETE FROM sync_cursors WHERE venue = 'binance' AND (credential_rev IS NULL OR credential_rev != ?)").run(activeRev);
+      }
       this.db.exec('COMMIT');
     } catch (error) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -670,6 +845,7 @@ export class ExternalArbStore {
         ? r.automated_source
         : null,
       txStatus: Number(r.tx_status ?? 1),
+      lpPositionKey: r.lp_position_key === null || r.lp_position_key === undefined ? null : String(r.lp_position_key),
     }));
   }
 

@@ -102,6 +102,7 @@ export interface SyncCursorRecord {
   accountRef: string;
   walletHash: string | null;
   cursorMs: number;
+  coveredFromMs?: number;
   cursorBlock: number;
   lastAttemptAt: number;
   lastSuccessAt: number | null;
@@ -110,7 +111,7 @@ export interface SyncCursorRecord {
   truncated: boolean;
   recordCount: number;
   errorSummary: string | null;
-  credentialRev: string | null;
+  credentialRev?: string | null;
 }
 
 export interface VenueFillRow {
@@ -180,11 +181,14 @@ export interface OnchainTxRow {
   ccipFlagged: boolean;
   automatedSource: 'apyx-exec' | 'apyx-flash-loop' | null;
   txStatus: number;
+  lpPositionKey?: string | null;
 }
 
 export interface ExternalArbDedupKeys {
   walletAddresses: ReadonlySet<string>;
   txHashes: ReadonlySet<string>;
+  execTxHashes?: ReadonlySet<string>;
+  flashLoopTxHashes?: ReadonlySet<string>;
   binanceOrderIds: ReadonlySet<string>;
 }
 
@@ -195,6 +199,8 @@ export interface AssetExternalArbSources {
   binance: {
     credential: { apiKey: string; apiSecret: string };
     revision: string;
+    deniedAt?: () => number;
+    deny?: (error?: unknown) => void;
   } | null;
 }
 

@@ -224,9 +224,22 @@ function buildAnalyticsFixture() {
     return { id: idx + 1, date, time, total: adjusted, withdrawn: 0, held: adjusted, adjusted };
   });
 
+  const mockExternalArbFetcher = async url => {
+    const u = String(url);
+    if (u.includes('hyperliquid')) {
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.includes('lighter')) {
+      return new Response(JSON.stringify({ code: 21100, message: 'account not found' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ status: '0', message: 'No transactions found', result: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
   const analytics = openAnalytics({
     dataDir: dir,
     now: () => NOW_MS,
+    externalArbFetcher: mockExternalArbFetcher,
+    externalArbSpacingMs: 0,
     storeDb: store.db,
     asset: {
       history: async () => ({
@@ -401,9 +414,21 @@ describe('analytics page', { concurrency: 2 }, () => {
     await delDone;
     await page.locator('[data-ext-wallet-row]', { hasText: '0x2222…2222' }).waitFor({ state: 'detached' });
 
-    // 切回 Apyx 链上+对冲页签，继续整页零溢出与零内联 style 校验
+    // 切回 Apyx 链上+对冲页签，测试点击「立即同步」反馈与 429 冷却错误提示
     await page.locator('[data-ext-tab="apyx-onchain-arb"]').click();
     await page.locator('[data-ext-panel="apyx-onchain-arb"]').waitFor();
+
+    const syncResp = page.waitForResponse(r => r.url().includes('/api/analytics/external-arb/sync') && r.request().method() === 'POST');
+    await page.locator('[data-ext-sync-btn]').click();
+    assert.equal((await syncResp).status(), 202);
+    await page.locator('[data-ext-feedback]').waitFor();
+    assert.match(await page.locator('[data-ext-feedback]').innerText(), /已触发外部套利后台同步/);
+
+    // 紧接着再次点击触发 15s 冷却（429），验证错误反馈横幅正常呈现
+    const cooldownResp = page.waitForResponse(r => r.url().includes('/api/analytics/external-arb/sync') && r.request().method() === 'POST');
+    await page.locator('[data-ext-sync-btn]').click();
+    assert.equal((await cooldownResp).status(), 429);
+    assert.match(await page.locator('[data-ext-feedback]').innerText(), /冷却/);
 
     // 悬停 SVG 曲线验证联动读数且仍保持 0 内联 style=
     const equitySvg = page.locator('[data-chart="equity"] svg');
@@ -483,6 +508,16 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.equal(mobileCheck.inlineStyles, 0, '390 视口下不应存在内联 style=');
     assert.equal(mobileCheck.attrWrapScrollable, true, '归因宽表应在独立 .table-wrap 容器内横向滚动');
     assert.equal(mobileCheck.extProtoWrapScrollable, true, '外部套利宽表应在独立 .table-wrap 容器内横向滚动');
+
+    // 切到「观察地址与同步」页签，验证 390px 视口表单与流表同样 0 横向溢出、0 内联 style
+    await page.locator('[data-ext-tab="wallets"]').click();
+    await page.locator('[data-ext-wallet-form]').waitFor();
+    const mobileWalletsCheck = await page.evaluate(() => ({
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+      inlineStyles: document.querySelectorAll('[style]').length,
+    }));
+    assert.equal(mobileWalletsCheck.overflowX, 0, '390 视口下观察地址与同步页签不应横向溢出');
+    assert.equal(mobileWalletsCheck.inlineStyles, 0, '390 视口下观察地址与同步页签不应存在内联 style=');
     assert.deepEqual(cspViolations, []);
   });
 });

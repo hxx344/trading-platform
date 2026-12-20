@@ -10,7 +10,7 @@ import {
   type DataQualityLevel,
   type StrategyAttributionRow,
 } from '../types.ts';
-import type { ExternalArbStore } from './store.ts';
+import { addressHash, type ExternalArbStore } from './store.ts';
 import type {
   DiscoveredSourceView,
   ExternalArbDedupKeys,
@@ -89,6 +89,7 @@ function aggregateVenueLegs(
     twapFillCount: number;
     fundingCount: number;
     excludedAutomatedFillCount: number;
+    excludedAutomatedFundingCount: number;
     buyQty: number;
     sellQty: number;
     grossSum: number;
@@ -113,6 +114,7 @@ function aggregateVenueLegs(
         twapFillCount: 0,
         fundingCount: 0,
         excludedAutomatedFillCount: 0,
+        excludedAutomatedFundingCount: 0,
         buyQty: 0,
         sellQty: 0,
         grossSum: 0,
@@ -164,6 +166,11 @@ function aggregateVenueLegs(
 
   for (const f of fundings) {
     const b = getBucket(f.venue, f.symbol);
+    // L205：若共用 Binance 账户该标的仅有被剔除的自动化执行单、无任何手动成交，不把自动化持仓的资金费归入手动外部套利
+    if (f.venue === 'binance' && b.excludedAutomatedFillCount > 0 && !b.hasFills) {
+      b.excludedAutomatedFundingCount += 1;
+      continue;
+    }
     b.hasFunding = true;
     b.fundingCount += 1;
     if (f.amountUsd !== null && Number.isFinite(f.amountUsd)) {
@@ -207,6 +214,11 @@ function aggregateVenueLegs(
     const notes: string[] = [];
     if (b.twapFillCount > 0) notes.push(`含 ${b.twapFillCount} 笔 TWAP 切片`);
     if (b.excludedAutomatedFillCount > 0) notes.push(`已剔除 ${b.excludedAutomatedFillCount} 笔平台自动化对冲单`);
+    if (b.excludedAutomatedFundingCount > 0) {
+      notes.push(`共用账户仅有自动化对冲单，已跳过 ${b.excludedAutomatedFundingCount} 笔资金费`);
+    } else if (b.venue === 'binance' && b.excludedAutomatedFillCount > 0 && b.hasFunding) {
+      notes.push('含共用 Binance 账户该标的资金费，请留意与自动化持仓归属边界');
+    }
     if (active && !rowComplete) notes.push('部分成交缺少 USD 计价盈亏或非稳定币手续费');
 
     venues.push({
@@ -275,10 +287,32 @@ interface OnchainAgg {
     netSusdat: number;
   };
   unmatchedSellCount: number;
+  unmatchedLpExitCount: number;
+  unmatchedMorphoRepayCount: number;
   excludedAutomatedTxCount: number;
   totalGasEth: number;
   totalGasUsd: number | null;
   missingGasPrice: boolean;
+}
+
+function consumeCostPool(pool: CostPool, qty: number): {
+  matchedQty: number;
+  unmatchedQty: number;
+  costUsd: number;
+} {
+  const safeQty = Math.max(0, qty);
+  const matchedQty = Math.min(safeQty, Math.max(0, pool.qty));
+  let costUsd = 0;
+  if (matchedQty > 1e-6 && pool.qty > 1e-6) {
+    costUsd = (pool.costUsd / pool.qty) * matchedQty;
+    pool.qty -= matchedQty;
+    pool.costUsd = Math.max(0, pool.costUsd - costUsd);
+  }
+  return {
+    matchedQty,
+    unmatchedQty: Math.max(0, safeQty - matchedQty),
+    costUsd,
+  };
 }
 
 function aggregateOnchainLegs(
@@ -286,12 +320,30 @@ function aggregateOnchainLegs(
   windowStartMs: number | null,
   excludeTxHashes: ReadonlySet<string>,
 ): OnchainAgg {
-  // 按时间正序维护每个钱包的本链加权平均成本池（apxUSD / apyUSD / sUSDat）及 LP 跨交易本金池
+  interface LpPoolEntry {
+    protocol: OnchainProtocol;
+    costUsd: number;
+    hadDeposit: boolean;
+  }
+  interface PendingUnlockEntry {
+    costedApyQty: number;
+    uncostedApyQty: number;
+    costUsd: number;
+  }
+  interface MorphoWalletCycle {
+    cycleBorrowed: number;
+    cycleRepaid: number;
+    recognizedInterest: number;
+    hasTrackedBorrow: boolean;
+  }
+  // 按时间正序维护每个钱包的本链加权平均成本池、按仓位隔离的 LP 本金池、Unlock 待领队列与每钱包 Morpho 借还周期
   interface WalletPools {
     apxUSD: CostPool;
     apyUSD: CostPool;
     sUSDat: CostPool;
-    lpCapitalUsd: number;
+    lpPositions: Map<string, LpPoolEntry>;
+    pendingUnlocks: PendingUnlockEntry[];
+    morpho: MorphoWalletCycle;
   }
   const LP_PROTOCOLS = new Set<OnchainProtocol>(['uniswap_v4', 'uniswap_v3', 'pancake_v3', 'curve_apx']);
   const poolsByWallet = new Map<string, WalletPools>();
@@ -302,11 +354,32 @@ function aggregateOnchainLegs(
         apxUSD: { qty: 0, costUsd: 0 },
         apyUSD: { qty: 0, costUsd: 0 },
         sUSDat: { qty: 0, costUsd: 0 },
-        lpCapitalUsd: 0,
+        lpPositions: new Map(),
+        pendingUnlocks: [],
+        morpho: {
+          cycleBorrowed: 0,
+          cycleRepaid: 0,
+          recognizedInterest: 0,
+          hasTrackedBorrow: false,
+        },
       };
       poolsByWallet.set(walletHash, p);
     }
     return p;
+  };
+
+  const deductFromLpPools = (entries: readonly LpPoolEntry[], amount: number): number => {
+    let remaining = Math.max(0, amount);
+    let deducted = 0;
+    for (const entry of entries) {
+      if (remaining <= 1e-6) break;
+      if (entry.costUsd <= 1e-6) continue;
+      const take = Math.min(entry.costUsd, remaining);
+      entry.costUsd = Math.max(0, entry.costUsd - take);
+      remaining -= take;
+      deducted += take;
+    }
+    return deducted;
   };
 
   interface ProtoBucket {
@@ -351,19 +424,19 @@ function aggregateOnchainLegs(
   let merklRewardUsd = 0;
   let morphoBorrowed = 0;
   let morphoRepaid = 0;
+  let windowClosedMorphoInterest = 0;
+  let hasSettledMorphoInWindow = false;
   let ccipTxCount = 0;
   let ccipNetApx = 0;
   let ccipNetApy = 0;
   let ccipNetSusdat = 0;
   let unmatchedSellCount = 0;
+  let unmatchedLpExitCount = 0;
+  let unmatchedMorphoRepayCount = 0;
   let excludedAutomatedTxCount = 0;
   let totalGasEth = 0;
   let totalGasUsdSum = 0;
   let missingGasPrice = false;
-
-  // 维护每钱包 Morpho 全历史借还负债，判定债务是否已闭合
-  let allTimeMorphoBorrowed = 0;
-  let allTimeMorphoRepaid = 0;
 
   for (const tx of allTxsUpToEnd) {
     const inWin = windowStartMs === null || tx.tsMs >= windowStartMs;
@@ -412,29 +485,48 @@ function aggregateOnchainLegs(
       }
       // 跨出本链时按当前平均成本核销库存，避免剩余库存虚高
       for (const [sym, delta] of [['apxUSD', tx.apxDelta], ['apyUSD', tx.apyDelta], ['sUSDat', susdatDelta]] as const) {
-        if (delta < -1e-6 && pools[sym].qty > 1e-6) {
-          const outQty = Math.min(-delta, pools[sym].qty);
-          const avgCost = pools[sym].costUsd / pools[sym].qty;
-          pools[sym].qty -= outQty;
-          pools[sym].costUsd = Math.max(0, pools[sym].costUsd - outQty * avgCost);
+        if (delta < -1e-6) {
+          consumeCostPool(pools[sym], -delta);
         }
       }
       continue;
     }
 
-    // 2. Morpho Blue 循环贷：记录借入/偿还 USDC（绝不将借入 USDC 计作盈利）
+    // 2. Morpho Blue 循环贷：按每钱包独立债务周期追踪，跨窗口还款仅记周期净利息，绝不将本金或无借款流出算作利息/盈利
     if (tx.protocol === 'morpho_blue') {
-      if (tx.usdcDelta > 0) {
-        allTimeMorphoBorrowed += tx.usdcDelta;
+      if (tx.usdcDelta > 1e-4) {
+        if (pools.morpho.hasTrackedBorrow && pools.morpho.cycleRepaid >= pools.morpho.cycleBorrowed - 1) {
+          pools.morpho.cycleBorrowed = 0;
+          pools.morpho.cycleRepaid = 0;
+          pools.morpho.recognizedInterest = 0;
+        }
+        pools.morpho.cycleBorrowed += tx.usdcDelta;
+        pools.morpho.hasTrackedBorrow = true;
         if (inWin) morphoBorrowed += tx.usdcDelta;
-      } else if (tx.usdcDelta < 0) {
-        allTimeMorphoRepaid += -tx.usdcDelta;
-        if (inWin) morphoRepaid += -tx.usdcDelta;
+      } else if (tx.usdcDelta < -1e-4) {
+        const repayAmt = -tx.usdcDelta;
+        if (inWin) morphoRepaid += repayAmt;
+        if (!pools.morpho.hasTrackedBorrow || pools.morpho.cycleBorrowed <= 1e-4) {
+          if (inWin) unmatchedMorphoRepayCount += 1;
+        } else {
+          pools.morpho.cycleRepaid += repayAmt;
+          const totalExcess = Math.max(0, pools.morpho.cycleRepaid - pools.morpho.cycleBorrowed);
+          const deltaInterest = Math.max(0, totalExcess - pools.morpho.recognizedInterest);
+          if (deltaInterest > 1e-4) {
+            pools.morpho.recognizedInterest += deltaInterest;
+            if (inWin) {
+              windowClosedMorphoInterest += deltaInterest;
+              hasSettledMorphoInWindow = true;
+            }
+          } else if (pools.morpho.cycleRepaid >= pools.morpho.cycleBorrowed - 1 && inWin) {
+            hasSettledMorphoInWindow = true;
+          }
+        }
       }
       continue;
     }
 
-    // 3. Merkl 激励：USDC 稳定币直接计入已实现激励，核心生态代币按 0 成本入池或在未来核销
+    // 3. Merkl 激励：USDC 稳定币直接计入已实现激励，核心生态代币作为真实协议奖励按 0 成本入池
     if (tx.protocol === 'merkl_reward') {
       if (tx.usdcDelta > 0 && inWin) {
         merklRewardUsd += tx.usdcDelta;
@@ -444,30 +536,45 @@ function aggregateOnchainLegs(
         pb.matchedRealized += tx.usdcDelta;
         pb.hasMatched = true;
       }
-      // 领取的 apxUSD/apyUSD 激励转入库存（成本为 0，在后续卖出时按真实成交价体现激励兑现）
       if (tx.apxDelta > 0) pools.apxUSD.qty += tx.apxDelta;
       if (tx.apyDelta > 0) pools.apyUSD.qty += tx.apyDelta;
       if (susdatDelta > 0) pools.sUSDat.qty += susdatDelta;
       continue;
     }
 
-    // 4. Vault Unlock Receipt 赎回（apyUSD -> apxUSD）：成本结转，不伪造瞬时收益
+    // 4. Vault Unlock Receipt 赎回（apyUSD -> apxUSD）：按实际已核销比例结转成本；异步请求落独立待领 FIFO 队列，绝不污染现成 apxUSD 池或按 0 成本塞入无源代币
     if (tx.protocol === 'unlock_receipt') {
-      if (tx.apyDelta < -1e-6 && pools.apyUSD.qty > 1e-6) {
-        const burnQty = Math.min(-tx.apyDelta, pools.apyUSD.qty);
-        const carryCost = (pools.apyUSD.costUsd / pools.apyUSD.qty) * burnQty;
-        pools.apyUSD.qty -= burnQty;
-        pools.apyUSD.costUsd = Math.max(0, pools.apyUSD.costUsd - carryCost);
-        // 若同笔铸出 apxUSD 则直接结转，否则暂记到 apxUSD 成本池（claim 时补数量）
-        pools.apxUSD.costUsd += carryCost;
-      }
-      if (tx.apxDelta > 1e-6) {
-        pools.apxUSD.qty += tx.apxDelta;
+      if (tx.apyDelta < -1e-6 && tx.apxDelta > 1e-6) {
+        const outQty = -tx.apyDelta;
+        const consumed = consumeCostPool(pools.apyUSD, outQty);
+        const ratio = outQty > 1e-6 ? consumed.matchedQty / outQty : 0;
+        if (ratio > 1e-6) {
+          pools.apxUSD.qty += tx.apxDelta * ratio;
+          pools.apxUSD.costUsd += consumed.costUsd;
+        }
+      } else if (tx.apyDelta < -1e-6) {
+        const outQty = -tx.apyDelta;
+        const consumed = consumeCostPool(pools.apyUSD, outQty);
+        pools.pendingUnlocks.push({
+          costedApyQty: consumed.matchedQty,
+          uncostedApyQty: consumed.unmatchedQty,
+          costUsd: consumed.costUsd,
+        });
+      } else if (tx.apxDelta > 1e-6) {
+        const req = pools.pendingUnlocks.shift();
+        if (req) {
+          const totalApy = req.costedApyQty + req.uncostedApyQty;
+          const ratio = totalApy > 1e-6 ? req.costedApyQty / totalApy : 0;
+          if (ratio > 1e-6) {
+            pools.apxUSD.qty += tx.apxDelta * ratio;
+            pools.apxUSD.costUsd += req.costUsd;
+          }
+        }
       }
       continue;
     }
 
-    // 5. 核心代币内部互换（如 apxUSD <-> apyUSD / apxUSD <-> sUSDat，无 USDC 现金流）：成本结转
+    // 5. 核心代币内部互换（如 apxUSD <-> apyUSD / apxUSD <-> sUSDat，无 USDC 现金流）：仅按已核销比例结转成本，无源部分不按 0 成本入池
     const tokenDeltas: Array<{ sym: 'apxUSD' | 'apyUSD' | 'sUSDat'; delta: number }> = [
       { sym: 'apxUSD', delta: tx.apxDelta },
       { sym: 'apyUSD', delta: tx.apyDelta },
@@ -477,86 +584,124 @@ function aggregateOnchainLegs(
     const negatives = tokenDeltas.filter(d => d.delta < -1e-6);
 
     if (Math.abs(tx.usdcDelta) < 1e-4 && positives.length > 0 && negatives.length > 0) {
+      let totalOut = 0;
+      let totalMatchedOut = 0;
       let carriedCost = 0;
       for (const neg of negatives) {
-        const p = pools[neg.sym];
-        const qtyOut = Math.min(-neg.delta, p.qty);
-        if (qtyOut > 1e-6 && p.qty > 1e-6) {
-          const avg = p.costUsd / p.qty;
-          const c = qtyOut * avg;
-          p.qty -= qtyOut;
-          p.costUsd = Math.max(0, p.costUsd - c);
-          carriedCost += c;
-        }
+        const outQty = -neg.delta;
+        totalOut += outQty;
+        const consumed = consumeCostPool(pools[neg.sym], outQty);
+        totalMatchedOut += consumed.matchedQty;
+        carriedCost += consumed.costUsd;
       }
-      const totalIn = positives.reduce((s, d) => s + d.delta, 0);
-      for (const pos of positives) {
-        const share = totalIn > 0 ? pos.delta / totalIn : 0;
-        pools[pos.sym].qty += pos.delta;
-        pools[pos.sym].costUsd += carriedCost * share;
+      const ratio = totalOut > 1e-6 ? totalMatchedOut / totalOut : 0;
+      if (ratio > 1e-6) {
+        const totalIn = positives.reduce((s, d) => s + d.delta, 0);
+        for (const pos of positives) {
+          const share = totalIn > 0 ? pos.delta / totalIn : 0;
+          pools[pos.sym].qty += pos.delta * ratio;
+          pools[pos.sym].costUsd += carriedCost * share;
+        }
       }
       continue;
     }
 
-    // 5b. 链上 LP 跨交易本金池（UniV4/UniV3/PancakeV3/Curve 单边或双边建仓 -> 撤出/换仓/收手续费）
-    if (LP_PROTOCOLS.has(tx.protocol)) {
-      // 建仓/增资（流出 USDC 和/或核心代币，无核心代币流入）：把本金记入 LP 资金池
-      if (positives.length === 0 && (tx.usdcDelta < -1e-4 || negatives.length > 0)) {
+    // 5b. 链上 LP 跨交易本金池（仅限非 swap 的 LP 动作，按仓位/NFT tokenId 与协议隔离核算，严禁吞掉直接卖出或一把清零全部 LP 本金）
+    if (LP_PROTOCOLS.has(tx.protocol) && tx.action !== 'swap') {
+      // 建仓/增资（流出 USDC 和/或核心代币，无正向 USDC 卖款、无核心代币流入）：把本金记入对应 LP 仓位
+      if (positives.length === 0 && tx.usdcDelta <= 1e-4 && (tx.usdcDelta < -1e-4 || negatives.length > 0)) {
+        const lpKey = tx.lpPositionKey || tx.protocol;
+        let entry = pools.lpPositions.get(lpKey);
+        if (!entry) {
+          entry = { protocol: tx.protocol, costUsd: 0, hadDeposit: false };
+          pools.lpPositions.set(lpKey, entry);
+        }
+        let addedCost = 0;
         if (tx.usdcDelta < -1e-4) {
-          pools.lpCapitalUsd += -tx.usdcDelta;
+          addedCost += -tx.usdcDelta;
         }
         for (const neg of negatives) {
-          const p = pools[neg.sym];
-          const qtyOut = Math.min(-neg.delta, Math.max(0, p.qty));
-          if (qtyOut > 1e-6 && p.qty > 1e-6) {
-            const carried = (p.costUsd / p.qty) * qtyOut;
-            p.qty -= qtyOut;
-            p.costUsd = Math.max(0, p.costUsd - carried);
-            pools.lpCapitalUsd += carried;
-          }
+          const consumed = consumeCostPool(pools[neg.sym], -neg.delta);
+          addedCost += consumed.costUsd;
+        }
+        if (addedCost > 1e-4) {
+          entry.costUsd += addedCost;
+          entry.hadDeposit = true;
         }
         continue;
       }
 
-      // 撤出流动性拿到核心代币（可能同时拿回剩余 USDC / 手续费）：用 LP 本金池冲抵并把剩余成本结转给核心代币
+      const resolveLpTargets = (): LpPoolEntry[] => {
+        if (tx.lpPositionKey) {
+          const exact = pools.lpPositions.get(tx.lpPositionKey);
+          if (exact) return [exact];
+          const protoFallback = pools.lpPositions.get(tx.protocol);
+          return protoFallback ? [protoFallback] : [];
+        }
+        const matched: LpPoolEntry[] = [];
+        for (const entry of pools.lpPositions.values()) {
+          if (entry.protocol === tx.protocol) matched.push(entry);
+        }
+        return matched;
+      };
+      const isFullClose = tx.action === 'lp_remove' || tx.action === 'lp_close' || tx.action === 'lp_close_burn';
+
+      // 撤出流动性拿到核心代币（可能同时拿回剩余 USDC / 手续费）
       if (positives.length > 0 && negatives.length === 0 && tx.usdcDelta >= -1e-4) {
+        const targets = resolveLpTargets();
+        const hadTrackedDeposit = targets.some(t => t.hadDeposit);
+        const totalPoolCost = targets.reduce((s, t) => s + t.costUsd, 0);
         const returnedUsdc = Math.max(0, tx.usdcDelta);
-        let assignedCostUsd = 0;
-        if (pools.lpCapitalUsd > 1e-4) {
-          if (returnedUsdc >= pools.lpCapitalUsd) {
-            const surplusUsd = returnedUsdc - pools.lpCapitalUsd;
-            pools.lpCapitalUsd = 0;
-            if (surplusUsd > 1e-4 && inWin) {
-              matchedRealizedTotal += surplusUsd;
-              hasMatchedRealized = true;
-              const pb = getProto(tx.protocol);
-              pb.matchedRealized += surplusUsd;
-              pb.hasMatched = true;
-            }
-          } else {
-            assignedCostUsd = pools.lpCapitalUsd - returnedUsdc;
-            pools.lpCapitalUsd = 0;
+
+        if (!hadTrackedDeposit) {
+          if (returnedUsdc > 1e-4 && inWin) {
+            unmatchedLpExitCount += 1;
           }
+          // 无追踪 LP 本金基数时，绝不按 0 成本将核心代币注入成本池
+          continue;
         }
-        const totalIn = positives.reduce((s, d) => s + d.delta, 0);
-        for (const pos of positives) {
-          const share = totalIn > 0 ? pos.delta / totalIn : 0;
-          pools[pos.sym].qty += pos.delta;
-          pools[pos.sym].costUsd += assignedCostUsd * share;
+
+        const usdcPrincipal = deductFromLpPools(targets, returnedUsdc);
+        const usdcSurplus = returnedUsdc - usdcPrincipal;
+        if (usdcSurplus > 1e-4 && inWin) {
+          matchedRealizedTotal += usdcSurplus;
+          hasMatchedRealized = true;
+          const pb = getProto(tx.protocol);
+          pb.matchedRealized += usdcSurplus;
+          pb.hasMatched = true;
+        }
+
+        const remCost = Math.max(0, totalPoolCost - usdcPrincipal);
+        if (remCost > 1e-4) {
+          const exactNftClose = isFullClose && Boolean(tx.lpPositionKey && pools.lpPositions.has(tx.lpPositionKey));
+          const maxTokenTransferUsd = positives.reduce(
+            (s, d) => s + d.delta * (d.sym === 'apyUSD' ? 1.4 : 1.05),
+            0,
+          );
+          const targetTransfer = exactNftClose ? remCost : Math.min(remCost, maxTokenTransferUsd);
+          const assignedCostUsd = deductFromLpPools(targets, targetTransfer);
+          if (assignedCostUsd > 1e-4) {
+            const totalIn = positives.reduce((s, d) => s + d.delta, 0);
+            for (const pos of positives) {
+              const share = totalIn > 0 ? pos.delta / totalIn : 0;
+              pools[pos.sym].qty += pos.delta;
+              pools[pos.sym].costUsd += assignedCostUsd * share;
+            }
+          }
         }
         continue;
       }
 
-      // 纯 USDC 撤出或收手续费（无核心代币流）：先冲减 LP 本金，超出本金部分才计为已实现 LP 收益
+      // 纯 USDC 撤出或收手续费（无核心代币流）：先冲减本仓/本协议 LP 本金；无任何追踪建仓记录时绝不虚计为 100% 利润
       if (positives.length === 0 && negatives.length === 0 && tx.usdcDelta > 1e-4) {
-        let realizedGain = 0;
-        if (pools.lpCapitalUsd > 1e-4) {
-          const principalReturn = Math.min(pools.lpCapitalUsd, tx.usdcDelta);
-          pools.lpCapitalUsd -= principalReturn;
-          realizedGain = tx.usdcDelta - principalReturn;
-        } else if (tx.action === 'lp_collect') {
-          realizedGain = tx.usdcDelta;
+        const targets = resolveLpTargets();
+        const hadTrackedDeposit = targets.some(t => t.hadDeposit);
+        if (!hadTrackedDeposit) {
+          if (inWin) unmatchedLpExitCount += 1;
+          continue;
         }
+        const principalReturn = deductFromLpPools(targets, tx.usdcDelta);
+        const realizedGain = tx.usdcDelta - principalReturn;
         if (realizedGain > 1e-4 && inWin) {
           matchedRealizedTotal += realizedGain;
           hasMatchedRealized = true;
@@ -568,8 +713,67 @@ function aggregateOnchainLegs(
       }
     }
 
+    // 5c. 混合交易（同时含核心代币进出且含非零 USDC 现金流）：同时核销流出代币并按比例结转成本与已实现盈亏
+    if (positives.length > 0 && negatives.length > 0 && Math.abs(tx.usdcDelta) >= 1e-4) {
+      let totalOut = 0;
+      let totalMatchedOut = 0;
+      let carriedCost = 0;
+      let unmatchedOut = 0;
+      for (const neg of negatives) {
+        const outQty = -neg.delta;
+        totalOut += outQty;
+        const consumed = consumeCostPool(pools[neg.sym], outQty);
+        totalMatchedOut += consumed.matchedQty;
+        unmatchedOut += consumed.unmatchedQty;
+        carriedCost += consumed.costUsd;
+      }
+      const totalIn = positives.reduce((s, d) => s + d.delta, 0);
+      if (tx.usdcDelta < -1e-4) {
+        const knownCostUsd = carriedCost + (-tx.usdcDelta);
+        const estTotalInput = knownCostUsd + unmatchedOut;
+        const ratio = estTotalInput > 1e-6 ? Math.min(1, knownCostUsd / estTotalInput) : 0;
+        if (ratio > 1e-6 && totalIn > 0) {
+          for (const pos of positives) {
+            const share = pos.delta / totalIn;
+            pools[pos.sym].qty += pos.delta * ratio;
+            pools[pos.sym].costUsd += knownCostUsd * share;
+          }
+        }
+      } else {
+        const proceedsUsd = tx.usdcDelta;
+        const matchedRatio = totalOut > 1e-6 ? totalMatchedOut / totalOut : 0;
+        const denom = proceedsUsd + totalIn;
+        const usdcShare = denom > 1e-6 ? proceedsUsd / denom : 1;
+        const posShare = 1 - usdcShare;
+        if (matchedRatio > 1e-6) {
+          const matchedProceeds = proceedsUsd * matchedRatio;
+          const usdcCost = carriedCost * usdcShare;
+          const pnl = matchedProceeds - usdcCost;
+          if (inWin) {
+            matchedRealizedTotal += pnl;
+            hasMatchedRealized = true;
+            const pb = getProto(tx.protocol);
+            pb.matchedRealized += pnl;
+            pb.hasMatched = true;
+          }
+          const posCost = carriedCost * posShare;
+          if (posCost > 1e-4 && totalIn > 0) {
+            for (const pos of positives) {
+              const share = pos.delta / totalIn;
+              pools[pos.sym].qty += pos.delta * matchedRatio;
+              pools[pos.sym].costUsd += posCost * share;
+            }
+          }
+        }
+        if (unmatchedOut > 1e-3 && inWin) {
+          unmatchedSellCount += 1;
+        }
+      }
+      continue;
+    }
+
     // 6. 买入核心代币（流出 USDC、流入核心代币）：按实付 USDC 记入加权平均成本池
-    if (tx.usdcDelta < -1e-4 && positives.length > 0) {
+    if (tx.usdcDelta < -1e-4 && positives.length > 0 && negatives.length === 0) {
       const spendUsd = -tx.usdcDelta;
       const totalIn = positives.reduce((s, d) => s + d.delta, 0);
       for (const pos of positives) {
@@ -581,7 +785,7 @@ function aggregateOnchainLegs(
     }
 
     // 7. 卖出核心代币（流出核心代币、流入 USDC）：仅对有本链成本基础的已配对数量核销，超出部分记为未配对卖出（绝不按 0 成本虚增盈利）
-    if (tx.usdcDelta > 1e-4 && negatives.length > 0) {
+    if (tx.usdcDelta > 1e-4 && negatives.length > 0 && positives.length === 0) {
       const proceedsUsd = tx.usdcDelta;
       const totalOut = negatives.reduce((s, d) => s + (-d.delta), 0);
       let txMatchedPnl = 0;
@@ -590,19 +794,14 @@ function aggregateOnchainLegs(
 
       for (const neg of negatives) {
         const sellQty = -neg.delta;
-        const p = pools[neg.sym];
         const shareProceeds = totalOut > 0 ? proceedsUsd * (sellQty / totalOut) : 0;
-        const matchedQty = Math.min(sellQty, Math.max(0, p.qty));
-        if (matchedQty > 1e-6 && p.qty > 1e-6) {
-          const avgCost = p.costUsd / p.qty;
-          const matchedCost = matchedQty * avgCost;
-          const matchedProceeds = shareProceeds * (matchedQty / sellQty);
-          p.qty -= matchedQty;
-          p.costUsd = Math.max(0, p.costUsd - matchedCost);
-          txMatchedPnl += matchedProceeds - matchedCost;
+        const consumed = consumeCostPool(pools[neg.sym], sellQty);
+        if (consumed.matchedQty > 1e-6) {
+          const matchedProceeds = shareProceeds * (consumed.matchedQty / sellQty);
+          txMatchedPnl += matchedProceeds - consumed.costUsd;
           txHadMatched = true;
         }
-        if (sellQty - matchedQty > 1e-3) {
+        if (consumed.unmatchedQty > 1e-3) {
           txUnmatched = true;
         }
       }
@@ -623,10 +822,15 @@ function aggregateOnchainLegs(
     }
   }
 
-  // Morpho 债务闭合判定（全历史借还差额 <= $1 视为已结清，真实借贷净利息 = repaid - borrowed）
-  const openDebtUsdc = round2(Math.max(0, allTimeMorphoBorrowed - allTimeMorphoRepaid));
-  const closedInterestCostUsd = (allTimeMorphoBorrowed > 0 || allTimeMorphoRepaid > 0) && openDebtUsdc <= 1
-    ? round2(Math.max(0, morphoRepaid - morphoBorrowed))
+  // 每钱包独立汇总 Morpho 在途负债，互不串扰；窗口内已结清周期利息按真实周期净利息计入
+  let openDebtSum = 0;
+  for (const w of poolsByWallet.values()) {
+    const walletOpen = Math.max(0, w.morpho.cycleBorrowed - w.morpho.cycleRepaid);
+    if (walletOpen > 1) openDebtSum += walletOpen;
+  }
+  const openDebtUsdc = round2(openDebtSum);
+  const closedInterestCostUsd = hasSettledMorphoInWindow
+    ? round2(windowClosedMorphoInterest)
     : null;
 
   const protocols: OnchainProtocolBreakdown[] = [];
@@ -638,15 +842,21 @@ function aggregateOnchainLegs(
       matchedOut = null;
       note = '跨链净流动已单独隔离，不计入单链已实现利润';
     } else if (b.protocol === 'morpho_blue') {
+      const mNotes: string[] = [];
       if (closedInterestCostUsd !== null) {
         matchedOut = round2(-closedInterestCostUsd);
-        note = `负债已结清，借贷净利息成本 $${closedInterestCostUsd.toFixed(2)}`;
-      } else if (openDebtUsdc > 1) {
-        matchedOut = null;
-        note = `存在未结清借贷本金 $${openDebtUsdc.toFixed(2)}，已禁止将借入现金流算作盈利`;
+        mNotes.push(`窗口内已结清借贷净利息成本 $${closedInterestCostUsd.toFixed(2)}`);
       }
+      if (openDebtUsdc > 1) {
+        if (closedInterestCostUsd === null) matchedOut = null;
+        mNotes.push(`存在未结清借贷本金 $${openDebtUsdc.toFixed(2)}，已禁止将借入现金流算作盈利`);
+      }
+      if (unmatchedMorphoRepayCount > 0) {
+        mNotes.push(`${unmatchedMorphoRepayCount} 笔流出缺少历史借款基数，未计作利息`);
+      }
+      note = mNotes.length > 0 ? mNotes.join('；') : null;
     } else if (b.protocol === 'uniswap_v4') {
-      note = '含单边/区间 LP 建仓、撤出与手续费（单边存 USDC 已按 NFT/池子关联计入成本）';
+      note = '按仓位/NFT 关联核算单边及区间 LP 本金、撤出与手续费';
     }
 
     protocols.push({
@@ -679,7 +889,9 @@ function aggregateOnchainLegs(
       gasEth: round4(totalGasEth),
       gasUsd: totalGasUsd,
       isolated: false,
-      note: missingGasPrice ? '部分交易缺少 ETH 参考价，Gas 美元成本如实留空' : '仅统计由观察钱包发起交易的实际 Gas 消耗（含失败回滚交易）',
+      note: missingGasPrice
+        ? '部分交易缺少同步时 ETH 参考价，Gas 美元成本如实留空'
+        : '仅统计由观察钱包发起交易的实际 Gas 消耗（按同步时 ETH 参考价折算，含失败交易）',
     });
   }
 
@@ -702,6 +914,8 @@ function aggregateOnchainLegs(
       netSusdat: round2(ccipNetSusdat),
     },
     unmatchedSellCount,
+    unmatchedLpExitCount,
+    unmatchedMorphoRepayCount,
     excludedAutomatedTxCount,
     totalGasEth: round4(totalGasEth),
     totalGasUsd,
@@ -719,6 +933,12 @@ export interface BuildExternalArbReportInput {
   globalCooldownUntil: number;
   discoveredSources: DiscoveredSourceView[];
   dedupKeys: ExternalArbDedupKeys;
+  activeScopeHashes?: {
+    evm: ReadonlySet<string>;
+    hyperliquid: ReadonlySet<string>;
+    lighter: ReadonlySet<string>;
+  };
+  activeBinanceRev?: string | null;
 }
 
 export function buildExternalArbReport(input: BuildExternalArbReportInput): {
@@ -829,20 +1049,60 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   }
 
   const watchWallets: WatchWalletView[] = input.store.listWatchWallets();
-  const streams = input.store.listCursors();
+  const automatedWalletHashes = new Set<string>(
+    [...input.dedupKeys.walletAddresses].map(a => addressHash(a)),
+  );
+  const activeScopes = input.activeScopeHashes;
+  const activeBinanceRev = input.activeBinanceRev;
+
+  const isBinanceActive = (rev: string | null | undefined): boolean => {
+    if (activeBinanceRev === undefined) return true;
+    return activeBinanceRev !== null && rev === activeBinanceRev;
+  };
+  const isVenueWalletActive = (venue: string, walletHash: string | null): boolean => {
+    if (venue === 'binance') return true;
+    if (!walletHash || automatedWalletHashes.has(walletHash)) return false;
+    if (!activeScopes) return true;
+    if (venue === 'hyperliquid') return activeScopes.hyperliquid.has(walletHash);
+    if (venue === 'lighter' || venue === 'rh-lighter') return activeScopes.lighter.has(walletHash);
+    if (venue === 'ethereum') return activeScopes.evm.has(walletHash);
+    return true;
+  };
+
+  const allStreams = input.store.listCursors();
+  const activeStreams = allStreams.filter(s => {
+    if (s.venue === 'binance') {
+      if (activeBinanceRev === undefined) return true;
+      return activeBinanceRev !== null && s.credentialRev === activeBinanceRev;
+    }
+    return isVenueWalletActive(s.venue, s.walletHash);
+  });
+  const publicStreams = activeStreams.map(({ credentialRev: _rev, ...rest }) => rest);
+
   const hasAnyWatchOrDiscovered = watchWallets.some(w => w.enabled) || input.discoveredSources.length > 0;
-  const hasSyncedData = input.store.hasAnySyncedData();
 
   let lastSuccessAt: number | null = null;
   let hasTruncatedStreams = false;
   let hasPermissionDenied = false;
   let hasRateLimited = false;
-  for (const s of streams) {
+  let antTruncated = false;
+  let apyxTruncated = false;
+  let antPermDenied = false;
+  let apyxPermDenied = false;
+  for (const s of activeStreams) {
     if (s.lastSuccessAt !== null && (lastSuccessAt === null || s.lastSuccessAt > lastSuccessAt)) {
       lastSuccessAt = s.lastSuccessAt;
     }
-    if (s.truncated) hasTruncatedStreams = true;
-    if (s.status === 'permission_denied') hasPermissionDenied = true;
+    if (s.truncated) {
+      hasTruncatedStreams = true;
+      if (s.strategy === 'ant-arb' || s.strategy === 'shared') antTruncated = true;
+      if (s.strategy === 'apyx-onchain-arb' || s.strategy === 'shared') apyxTruncated = true;
+    }
+    if (s.status === 'permission_denied') {
+      hasPermissionDenied = true;
+      if (s.strategy === 'ant-arb' || s.strategy === 'shared') antPermDenied = true;
+      if (s.strategy === 'apyx-onchain-arb' || s.strategy === 'shared') apyxPermDenied = true;
+    }
     if (s.status === 'rate_limited' && s.cooldownUntil > input.nowMs) hasRateLimited = true;
   }
 
@@ -857,22 +1117,27 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     warnings.push('部分外部数据源处于限流冷却期，冷却结束后可重新同步');
   }
 
-  // 1. ANT 跨场所套利归因
-  const antFills = input.store.queryVenueFills('ant-arb', windowStartMs, windowEndMs);
-  const antFundings = input.store.queryVenueFunding('ant-arb', windowStartMs, windowEndMs);
-  const antSnapshots: ExternalArbSnapshotNote[] = input.store.queryAccountSnapshots('ant-arb').map(s => ({
-    venue: VENUE_LABELS[s.venue] ?? s.venue,
-    accountRef: s.accountRef,
-    symbol: s.symbol,
-    positionQty: s.positionQty,
-    realizedPnlUsd: s.realizedPnlUsd,
-    unrealizedPnlUsd: s.unrealizedPnlUsd,
-    observedAt: s.observedAt,
-    note: s.note,
-  }));
+  // 1. ANT 跨场所套利归因（严格过滤当前启用观察钱包、自动发现源、当前 Binance 凭据修订，并排除自动化钱包）
+  const antFills = input.store.queryVenueFills('ant-arb', windowStartMs, windowEndMs)
+    .filter(f => (f.venue === 'binance' ? isBinanceActive(f.credentialRev) : isVenueWalletActive(f.venue, f.walletHash)));
+  const antFundings = input.store.queryVenueFunding('ant-arb', windowStartMs, windowEndMs)
+    .filter(f => (f.venue === 'binance' ? isBinanceActive(f.credentialRev) : isVenueWalletActive(f.venue, f.walletHash)));
+  const antSnapshots: ExternalArbSnapshotNote[] = input.store.queryAccountSnapshots('ant-arb')
+    .filter(s => isVenueWalletActive(s.venue, s.walletHash))
+    .map(s => ({
+      venue: VENUE_LABELS[s.venue] ?? s.venue,
+      accountRef: s.accountRef,
+      symbol: s.symbol,
+      positionQty: s.positionQty,
+      realizedPnlUsd: s.realizedPnlUsd,
+      unrealizedPnlUsd: s.unrealizedPnlUsd,
+      observedAt: s.observedAt,
+      note: s.note,
+    }));
 
   const antAgg = aggregateVenueLegs(antFills, antFundings, new Set());
-  const antEnabled = hasSyncedData && (antAgg.venues.length > 0 || antSnapshots.some(s => s.symbol !== 'ALL_TIME'));
+  const antHasActivity = antAgg.venues.some(v => v.regularFillCount + v.twapFillCount + v.fundingCount > 0);
+  const antEnabled = antHasActivity;
   const antNotes: string[] = [];
   if (!antEnabled) {
     antNotes.push(hasAnyWatchOrDiscovered
@@ -881,13 +1146,13 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   } else {
     antNotes.push('聚合 Hyperliquid（含 userTwapSliceFills 切片去重）与 Binance 合约已实现盈亏、手续费及资金费；滑点与回合胜率未单列');
     if (antAgg.twapFillCount > 0) antNotes.push(`已合并 ${antAgg.twapFillCount} 笔 Hyperliquid TWAP 切片成交`);
-    if (hasTruncatedStreams) antNotes.push('存在分页截断流，数据质量降为 partial');
-    if (hasPermissionDenied) antNotes.push('Binance 只读权限受阻，CEX 腿暂未覆盖');
+    if (antTruncated) antNotes.push('存在分页截断流，数据质量降为 partial');
+    if (antPermDenied) antNotes.push('Binance 只读权限受阻，CEX 腿暂未覆盖');
   }
 
   const antQuality: DataQualityLevel = !antEnabled
     ? 'unavailable'
-    : (antAgg.incomplete || hasTruncatedStreams || hasPermissionDenied || antAgg.netPnlUsd === null)
+    : (antAgg.incomplete || antTruncated || antPermDenied || antAgg.netPnlUsd === null)
       ? 'partial'
       : 'complete';
 
@@ -903,19 +1168,24 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   };
 
   // 2. Apyx 链上 + STRC 对冲归因
-  const strcFills = input.store.queryVenueFills('apyx-onchain-arb', windowStartMs, windowEndMs);
-  const strcFundings = input.store.queryVenueFunding('apyx-onchain-arb', windowStartMs, windowEndMs);
-  const strcSnapshots: ExternalArbSnapshotNote[] = input.store.queryAccountSnapshots('apyx-onchain-arb').map(s => ({
-    venue: VENUE_LABELS[s.venue] ?? s.venue,
-    accountRef: s.accountRef,
-    symbol: s.symbol,
-    positionQty: s.positionQty,
-    realizedPnlUsd: s.realizedPnlUsd,
-    unrealizedPnlUsd: s.unrealizedPnlUsd,
-    observedAt: s.observedAt,
-    note: s.note,
-  }));
-  const allOnchainUpToEnd = input.store.queryOnchainTxsUpTo(windowEndMs);
+  const strcFills = input.store.queryVenueFills('apyx-onchain-arb', windowStartMs, windowEndMs)
+    .filter(f => (f.venue === 'binance' ? isBinanceActive(f.credentialRev) : isVenueWalletActive(f.venue, f.walletHash)));
+  const strcFundings = input.store.queryVenueFunding('apyx-onchain-arb', windowStartMs, windowEndMs)
+    .filter(f => (f.venue === 'binance' ? isBinanceActive(f.credentialRev) : isVenueWalletActive(f.venue, f.walletHash)));
+  const strcSnapshots: ExternalArbSnapshotNote[] = input.store.queryAccountSnapshots('apyx-onchain-arb')
+    .filter(s => isVenueWalletActive(s.venue, s.walletHash))
+    .map(s => ({
+      venue: VENUE_LABELS[s.venue] ?? s.venue,
+      accountRef: s.accountRef,
+      symbol: s.symbol,
+      positionQty: s.positionQty,
+      realizedPnlUsd: s.realizedPnlUsd,
+      unrealizedPnlUsd: s.unrealizedPnlUsd,
+      observedAt: s.observedAt,
+      note: s.note,
+    }));
+  const allOnchainUpToEnd = input.store.queryOnchainTxsUpTo(windowEndMs)
+    .filter(tx => isVenueWalletActive('ethereum', tx.walletHash));
 
   const strcAgg = aggregateVenueLegs(strcFills, strcFundings, input.dedupKeys.binanceOrderIds);
   const onchainAgg = aggregateOnchainLegs(allOnchainUpToEnd, windowStartMs, input.dedupKeys.txHashes);
@@ -928,6 +1198,12 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   if (onchainAgg.unmatchedSellCount > 0) {
     warnings.push(`链上有 ${onchainAgg.unmatchedSellCount} 笔卖出超出本链成本池（可能源自跨链转入或窗口前存量），未按 0 成本虚计利润`);
   }
+  if (onchainAgg.unmatchedLpExitCount > 0) {
+    warnings.push(`链上有 ${onchainAgg.unmatchedLpExitCount} 笔 LP 撤出/领费缺少对应建仓本金记录，未计作已实现利润`);
+  }
+  if (onchainAgg.unmatchedMorphoRepayCount > 0) {
+    warnings.push(`Morpho 有 ${onchainAgg.unmatchedMorphoRepayCount} 笔 USDC 流出缺少前置借款基数，未计作利息成本`);
+  }
   if (onchainAgg.morphoStatus.openDebtUsdc > 1) {
     warnings.push(`Morpho Blue 存在未闭合借贷负债 $${onchainAgg.morphoStatus.openDebtUsdc.toFixed(2)}，借入现金流不计入已实现盈利`);
   }
@@ -937,11 +1213,9 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     );
   }
 
-  const apyxEnabled = hasSyncedData && (
-    onchainAgg.txCount > 0
-    || strcAgg.venues.length > 0
-    || strcSnapshots.some(s => s.symbol !== 'ALL_TIME')
-  );
+  // 严格门控：仅当窗口内存在真实链上交易或有效外部 STRC 成交/资金费时才启用；纯只读快照或全被剔除的自动化单不触发 enabled=true
+  const hasStrcActivity = strcAgg.venues.some(v => v.regularFillCount + v.twapFillCount + v.fundingCount > 0);
+  const apyxEnabled = onchainAgg.txCount > 0 || hasStrcActivity;
 
   // 合并链上已配对盈利 + Morpho 结清利息 + ETH Gas + STRC 对冲腿
   let apyxGross: number | null = null;
@@ -950,10 +1224,9 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   let apyxNet: number | null = null;
 
   if (apyxEnabled) {
-    const hasStrc = strcAgg.venues.some(v => v.regularFillCount + v.twapFillCount + v.fundingCount > 0);
-    const strcGrossPart = hasStrc ? strcAgg.grossPnlUsd : 0;
-    const strcFeePart = hasStrc ? strcAgg.feesUsd : 0;
-    const strcFundPart = hasStrc ? strcAgg.fundingUsd : 0;
+    const strcGrossPart = hasStrcActivity ? strcAgg.grossPnlUsd : 0;
+    const strcFeePart = hasStrcActivity ? strcAgg.feesUsd : 0;
+    const strcFundPart = hasStrcActivity ? strcAgg.fundingUsd : 0;
 
     const onchainGrossPart = onchainAgg.hasMatchedRealized ? onchainAgg.matchedRealizedUsd : 0;
     const morphoCostPart = onchainAgg.morphoStatus.closedInterestCostUsd ?? 0;
@@ -975,10 +1248,12 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
 
   const apyxHasPartialFactor =
     strcAgg.incomplete
-    || hasTruncatedStreams
-    || hasPermissionDenied
+    || apyxTruncated
+    || apyxPermDenied
     || onchainAgg.ccipIsolation.txCount > 0
     || onchainAgg.unmatchedSellCount > 0
+    || onchainAgg.unmatchedLpExitCount > 0
+    || onchainAgg.unmatchedMorphoRepayCount > 0
     || onchainAgg.morphoStatus.openDebtUsdc > 1
     || onchainAgg.missingGasPrice
     || apyxNet === null;
@@ -989,10 +1264,12 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
       ? '尚未同步到窗口内链上 apxUSD/apyUSD/sUSDat 或 STRC 对冲记录，请点击「立即同步」'
       : '未配置观察地址或交易所数据源，Apyx 链上+STRC 对冲暂未启用');
   } else {
-    apyxNotes.push('合并 Ethereum 链上已配对盈利（UniV4/V3 LP、Pendle、Curve、CoW、Merkl）、Morpho 结清利息、Gas 与 STRC 对冲（HL 含 TWAP + Binance 已排重）');
+    apyxNotes.push('合并 Ethereum 链上已配对盈利（UniV4/V3 LP、Pendle、Curve、CoW、Merkl）、Morpho 结清利息、Gas（按同步时 ETH 价）与 STRC 对冲（HL 含 TWAP + Binance 已排重）');
     if (strcAgg.twapFillCount > 0) apyxNotes.push(`STRC 对冲已补齐 ${strcAgg.twapFillCount} 笔 Hyperliquid TWAP 切片`);
     if (onchainAgg.ccipIsolation.txCount > 0) apyxNotes.push(`已隔离 ${onchainAgg.ccipIsolation.txCount} 笔 CCIP 跨链腿`);
     if (onchainAgg.unmatchedSellCount > 0) apyxNotes.push(`${onchainAgg.unmatchedSellCount} 笔链上卖出缺少本链成本基础，未计入利润`);
+    if (onchainAgg.unmatchedLpExitCount > 0) apyxNotes.push(`${onchainAgg.unmatchedLpExitCount} 笔 LP 撤出缺少建仓本金记录，未计作利润`);
+    if (onchainAgg.unmatchedMorphoRepayCount > 0) apyxNotes.push(`${onchainAgg.unmatchedMorphoRepayCount} 笔 Morpho 流出缺少前置借款记录`);
     if (onchainAgg.missingGasPrice) apyxNotes.push('部分链上交易缺少 ETH 参考价，手续费与净盈亏如实留空');
     if (onchainAgg.excludedAutomatedTxCount > 0 || strcAgg.excludedAutomatedFillCount > 0) {
       apyxNotes.push(`已剔除自动化执行记录（链上 ${onchainAgg.excludedAutomatedTxCount} 笔 / 对冲 ${strcAgg.excludedAutomatedFillCount} 笔）`);
@@ -1026,7 +1303,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     hasTruncatedStreams,
     hasPermissionDenied,
     hasRateLimited,
-    streams,
+    streams: publicStreams,
   };
 
   const report: ExternalArbReport = {

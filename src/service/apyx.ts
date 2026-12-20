@@ -124,6 +124,8 @@ export interface ApyxManager {
   automatedArbDedupKeys?(): {
     walletAddresses: ReadonlySet<string>;
     txHashes: ReadonlySet<string>;
+    execTxHashes: ReadonlySet<string>;
+    flashLoopTxHashes: ReadonlySet<string>;
     binanceOrderIds: ReadonlySet<string>;
   };
   loop(context: ApyxLoopContext): Promise<void>;
@@ -379,22 +381,30 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
         [...execWalletList(), ...flashLoopWalletList()].map(a => a.toLowerCase()),
       );
       const txHashes = new Set<string>();
+      const execTxHashes = new Set<string>();
+      const flashLoopTxHashes = new Set<string>();
       const binanceOrderIds = new Set<string>();
       try {
         const k = exec?.automatedDedupKeys();
         if (k) {
-          for (const h of k.txHashes) txHashes.add(h);
+          for (const h of k.txHashes) {
+            txHashes.add(h);
+            execTxHashes.add(h);
+          }
           for (const id of k.binanceOrderIds) binanceOrderIds.add(id);
         }
       } catch { /* fail-soft */ }
       try {
         const k = flashLoop?.automatedDedupKeys();
         if (k) {
-          for (const h of k.txHashes) txHashes.add(h);
+          for (const h of k.txHashes) {
+            txHashes.add(h);
+            flashLoopTxHashes.add(h);
+          }
           for (const id of k.binanceOrderIds) binanceOrderIds.add(id);
         }
       } catch { /* fail-soft */ }
-      return { walletAddresses, txHashes, binanceOrderIds };
+      return { walletAddresses, txHashes, execTxHashes, flashLoopTxHashes, binanceOrderIds };
     },
     shutdown(): void {
       const steps: Array<[string, () => void]> = [

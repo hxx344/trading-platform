@@ -132,6 +132,9 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
     onExpired,
   });
   const { data, status, error, receivedAt, refresh } = res;
+  const handleOverviewRefresh = useCallback(() => {
+    void refresh();
+  }, [refresh]);
 
   const series = data?.portfolio.series ?? [];
   const xDomain = useMemo(() => computeXDomain(series), [series]);
@@ -547,7 +550,7 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
           activeTab={extTab}
           onTabChange={setExtTab}
           onExpired={onExpired}
-          onOverviewRefresh={() => void refresh()}
+          onOverviewRefresh={handleOverviewRefresh}
         />
       </div>
 

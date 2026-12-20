@@ -11,7 +11,7 @@
 .an-range-group{display:inline-flex;align-items:center;padding:2px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-2);gap:2px}
 .an-range-btn{padding:4px 10px;border:0;border-radius:calc(var(--radius-sm) - 2px);background:transparent;color:var(--text-secondary);font-size:.75rem;font-weight:500;cursor:pointer;line-height:1.4;white-space:nowrap}
 .an-range-btn:hover{color:var(--text-primary);background:var(--surface-3)}
-.an-range-btn.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.an-range-btn.active{background:var(--accent-subtle);color:var(--accent);font-weight:600}
 
 /* 徽章与语义色 */
 .an-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:var(--radius-pill);font-size:.6875rem;font-weight:600;line-height:1.5;border:1px solid var(--surface-5);background:var(--surface-3);color:var(--text-secondary);white-space:nowrap}
@@ -51,7 +51,7 @@
 .an-export-btn{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-secondary);font-size:.71875rem;font-weight:500;text-decoration:none;white-space:nowrap;cursor:pointer}
 .an-export-btn:hover{color:var(--text-primary);border-color:var(--surface-6);background:var(--surface-3)}
 .an-toggle-btn{padding:4px 9px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-secondary);font-size:.71875rem;font-weight:500;cursor:pointer;white-space:nowrap}
-.an-toggle-btn.active{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.an-toggle-btn.active{border-color:var(--accent);color:var(--accent);background:var(--accent-subtle)}
 
 /* 数据表格 */
 table.data.an-attr-table{min-width:1020px}

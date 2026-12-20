@@ -43,6 +43,7 @@ import { createBitgetDepositSource } from './bitget-deposit-proof.ts';
 import type { BitgetDepositSource } from '../chain-arb/bitget-deposit-proof.ts';
 import { createBinanceDepositSource } from './binance-deposit-proof.ts';
 import type { BinanceDepositSource } from '../chain-arb/binance-deposit-proof.ts';
+import { historyGeneration } from './history-cache.ts';
 import { PositionsPermissionError } from './positions-values.ts';
 import type { GateDepositSource } from '../chain-arb/gate-deposit-proof.ts';
 import { createFillsService, type FillsServiceOptions } from './fills-service.ts';
@@ -195,7 +196,12 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
     evmWallets: Array<{ label: string; address: string }>;
     hyperliquidAddresses: Array<{ label: string; address: string }>;
     lighterAddresses: Array<{ label: string; address: string }>;
-    binance: { credential: { apiKey: string; apiSecret: string }; revision: string } | null;
+    binance: {
+      credential: { apiKey: string; apiSecret: string };
+      revision: string;
+      deniedAt?: () => number;
+      deny?: (error?: unknown) => void;
+    } | null;
   }>;
   /** 仅查询 asset.sqlite 自身 connections 表是否已配置独立连接（不含复用态）。 */
   ownConnectionFlags?(): { gate: boolean; hyperliquid: boolean };
@@ -781,15 +787,30 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       }
       const hyperliquidAddresses: Array<{ label: string; address: string }> = [];
       const lighterAddresses: Array<{ label: string; address: string }> = [];
-      let binance: { credential: { apiKey: string; apiSecret: string }; revision: string } | null = null;
+      let binance: {
+        credential: { apiKey: string; apiSecret: string };
+        revision: string;
+        deniedAt?: () => number;
+        deny?: (error?: unknown) => void;
+      } | null = null;
       try {
         const savedBn = savedConnection('binance');
         if (savedBn) {
           const parsed = parseConnection(vault.unseal(savedBn.encrypted, 'binance'));
           if (parsed.exchange === 'binance' && parsed.apiKey && parsed.apiSecret) {
+            const revision = revisionOf(savedBn.encrypted);
+            const dbRef = savedBn.database;
+            const liveDb = () => (handle === dbRef ? dbRef : null);
             binance = {
               credential: { apiKey: parsed.apiKey, apiSecret: parsed.apiSecret },
-              revision: revisionOf(`${savedBn.keyFile}:${savedBn.encrypted}`),
+              revision,
+              deniedAt: () => historyGeneration(liveDb, 'binance', revision, now).deniedAt,
+              deny: (error?: unknown) => {
+                historyGeneration(liveDb, 'binance', revision, now).deny(
+                  error instanceof PositionsPermissionError ? error : undefined,
+                );
+                binanceDeposits.reset();
+              },
             };
           }
         }

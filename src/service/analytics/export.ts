@@ -95,6 +95,8 @@ function buildTable(
         });
       }
       for (const p of externalArb.apyxOnchainArb.onchainProtocols) {
+        // eth_gas 为界面聚合展示行，各协议行已分别携带自身 gas_eth / fees_or_gas_usd，导出时跳过避免汇总双计
+        if (p.protocol === 'eth_gas') continue;
         rows.push({
           strategy: 'apyx-onchain-arb',
           category: 'onchain_protocol',
@@ -138,7 +140,11 @@ function buildTable(
           note: v.note ?? '',
         });
       }
+      const seenSnapshots = new Set<string>();
       for (const s of [...externalArb.antArb.snapshots, ...externalArb.apyxOnchainArb.snapshots]) {
+        const snapKey = `${s.venue}:${s.accountRef}:${s.symbol}:${s.observedAt}`;
+        if (seenSnapshots.has(snapKey)) continue;
+        seenSnapshots.add(snapKey);
         rows.push({
           strategy: s.symbol === 'ALL_TIME' ? 'shared' : (s.symbol.includes('STRC') ? 'apyx-onchain-arb' : 'ant-arb'),
           category: 'readonly_snapshot',

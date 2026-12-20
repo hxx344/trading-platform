@@ -48,29 +48,68 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+async function withTimedSignal<T>(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  fn: (limit: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const done = new AbortController();
+  const limit = anySignal([signal, done.signal], timeoutMs);
+  try {
+    return await fn(limit);
+  } finally {
+    done.abort();
+  }
+}
+
+function computeHlWindows(
+  prev: SyncCursorRecord | null,
+  lookbackStartMs: number,
+  endTimeMs: number,
+): Array<{ start: number; end: number; isBackfill: boolean }> {
+  if (!prev || prev.cursorMs <= 0) {
+    return [{ start: lookbackStartMs, end: endTimeMs, isBackfill: false }];
+  }
+  const windows: Array<{ start: number; end: number; isBackfill: boolean }> = [];
+  const prevCoveredFrom = prev.coveredFromMs && prev.coveredFromMs > 0 ? prev.coveredFromMs : prev.cursorMs;
+  if (lookbackStartMs < prevCoveredFrom) {
+    windows.push({
+      start: lookbackStartMs,
+      end: Math.min(endTimeMs, prevCoveredFrom + OVERLAP_MS),
+      isBackfill: true,
+    });
+  }
+  const incStart = Math.max(lookbackStartMs, Math.max(0, prev.cursorMs - OVERLAP_MS));
+  if (incStart < endTimeMs) {
+    windows.push({ start: incStart, end: endTimeMs, isBackfill: false });
+  }
+  return windows;
+}
+
 async function postHl(
   body: Record<string, unknown>,
   fetcher: typeof fetch,
   signal?: AbortSignal,
 ): Promise<unknown> {
-  const limit = anySignal([signal], REQUEST_TIMEOUT_MS);
-  const response = await fetcher(HL_INFO_URL, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    redirect: 'manual',
-    cache: 'no-store',
-    signal: limit,
+  return withTimedSignal(signal, REQUEST_TIMEOUT_MS, async limit => {
+    const response = await fetcher(HL_INFO_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      redirect: 'manual',
+      cache: 'no-store',
+      signal: limit,
+    });
+    if (response.status === 429) {
+      void response.body?.cancel().catch(() => {});
+      throw new HyperliquidRateLimitError();
+    }
+    if (response.redirected || !response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error(`Hyperliquid 读取失败（HTTP ${response.status}）`);
+    }
+    return readJsonResponse(response, { maxBytes: MAX_BYTES, signal: limit });
   });
-  if (response.status === 429) {
-    void response.body?.cancel().catch(() => {});
-    throw new HyperliquidRateLimitError();
-  }
-  if (response.redirected || !response.ok) {
-    void response.body?.cancel().catch(() => {});
-    throw new Error(`Hyperliquid 读取失败（HTTP ${response.status}）`);
-  }
-  return readJsonResponse(response, { maxBytes: MAX_BYTES, signal: limit });
 }
 
 function parseHlFill(
@@ -204,6 +243,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
     runner: (cursor: SyncCursorRecord | null) => Promise<{
       recordCount: number;
       nextCursorMs: number;
+      nextCoveredFromMs: number;
       truncated: boolean;
     }>,
   ) => {
@@ -221,6 +261,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
         accountRef,
         walletHash: wHash,
         cursorMs: Math.max(prev?.cursorMs ?? 0, res.nextCursorMs),
+        coveredFromMs: res.nextCoveredFromMs,
         cursorBlock: 0,
         lastAttemptAt: attemptAt,
         lastSuccessAt: now(),
@@ -228,10 +269,11 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
         status: res.truncated ? 'partial' : 'ok',
         truncated: res.truncated,
         recordCount: res.recordCount,
-        errorSummary: res.truncated ? '达到单轮分页上限，历史记录可能截断（L093）' : null,
+        errorSummary: res.truncated ? '达到单轮分页上限或同毫秒满页，历史记录可能截断（L093）' : null,
         credentialRev: null,
       });
     } catch (error) {
+      if (signal?.aborted) return;
       const rateLimited = error instanceof HyperliquidRateLimitError;
       store.upsertCursor({
         streamKey,
@@ -240,6 +282,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
         accountRef,
         walletHash: wHash,
         cursorMs: prev?.cursorMs ?? 0,
+        coveredFromMs: prev?.coveredFromMs ?? 0,
         cursorBlock: 0,
         lastAttemptAt: attemptAt,
         lastSuccessAt: prev?.lastSuccessAt ?? null,
@@ -255,48 +298,71 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
   };
 
   try {
-    // 1. 常规成交（userFillsByTime，正向滑窗分页，上限 MAX_PAGES）
+    // 1. 常规成交（userFillsByTime，增量前进 + 宽回看补洞 + 同毫秒安全滑窗）
     await runStream(`hl:fills:${wHash}`, 'shared', async prev => {
-      const baseStart = prev && prev.cursorMs > 0
-        ? Math.min(lookbackStartMs, Math.max(0, prev.cursorMs - OVERLAP_MS))
-        : lookbackStartMs;
-      let startTime = baseStart;
-      const endTime = now() + 60_000;
+      const runNow = now();
+      const endTime = runNow + 60_000;
+      const windows = computeHlWindows(prev, lookbackStartMs, endTime);
       let truncated = false;
-      let totalMatched = 0;
+      const seenKeys = new Set<string>();
       let maxSeenTs = prev?.cursorMs ?? 0;
+      let pagesUsed = 0;
+      let backfillDone = !windows.some(w => w.isBackfill);
 
-      for (let page = 0; page < MAX_PAGES; page++) {
-        if (page > 0) await sleep(pacing, signal);
-        const raw = await postHl(
-          { type: 'userFillsByTime', user: address, startTime, endTime, aggregateByTime: false },
-          fetcher,
-          signal,
-        );
-        if (!Array.isArray(raw)) throw new Error('Hyperliquid userFillsByTime 返回格式异常');
-        const parsed: VenueFillRow[] = [];
-        let pageMaxTs = 0;
-        for (const item of raw) {
-          const t = isObj(item) ? finiteNum(item.time) : null;
-          if (t !== null && t > pageMaxTs) pageMaxTs = Math.trunc(t);
-          const row = parseHlFill(item, wHash, accountRef, 'fill');
-          if (row) parsed.push(row);
+      for (const win of windows) {
+        let startTime = win.start;
+        let winTruncated = false;
+        for (; pagesUsed < MAX_PAGES; pagesUsed++) {
+          if (pagesUsed > 0) await sleep(pacing, signal);
+          const raw = await postHl(
+            { type: 'userFillsByTime', user: address, startTime, endTime: win.end, aggregateByTime: false },
+            fetcher,
+            signal,
+          );
+          if (!Array.isArray(raw)) throw new Error('Hyperliquid userFillsByTime 返回格式异常');
+          const parsed: VenueFillRow[] = [];
+          let pageMaxTs = 0;
+          for (const item of raw) {
+            const t = isObj(item) ? finiteNum(item.time) : null;
+            if (t !== null && t > pageMaxTs) pageMaxTs = Math.trunc(t);
+            const row = parseHlFill(item, wHash, accountRef, 'fill');
+            if (row) {
+              parsed.push(row);
+              seenKeys.add(row.fillKey);
+            }
+          }
+          if (parsed.length > 0) store.upsertVenueFills(parsed);
+          if (pageMaxTs > maxSeenTs) maxSeenTs = pageMaxTs;
+          if (raw.length < FILLS_PAGE_CAP) {
+            pagesUsed += 1;
+            break;
+          }
+          if (pagesUsed === MAX_PAGES - 1 || pageMaxTs <= startTime) {
+            truncated = true;
+            winTruncated = true;
+            pagesUsed += 1;
+            break;
+          }
+          // 不加 +1，靠 fill_key 主键去重保留边界同毫秒其余成交；若整页停在同毫秒则下一轮 pageMaxTs <= startTime 触发 truncated
+          startTime = pageMaxTs;
         }
-        if (parsed.length > 0) {
-          store.upsertVenueFills(parsed);
-          totalMatched += parsed.length;
-        }
-        if (pageMaxTs > maxSeenTs) maxSeenTs = pageMaxTs;
-        if (raw.length < FILLS_PAGE_CAP) break;
-        if (page === MAX_PAGES - 1 || pageMaxTs <= startTime) {
-          truncated = true;
-          break;
-        }
-        startTime = pageMaxTs + 1;
+        if (win.isBackfill && !winTruncated) backfillDone = true;
+        if (truncated) break;
       }
-      return { recordCount: totalMatched, nextCursorMs: maxSeenTs, truncated };
+
+      const prevCovered = prev?.coveredFromMs ?? 0;
+      const nextCoveredFromMs = backfillDone
+        ? (prevCovered > 0 ? Math.min(prevCovered, lookbackStartMs) : lookbackStartMs)
+        : prevCovered;
+      return {
+        recordCount: seenKeys.size,
+        nextCursorMs: truncated ? maxSeenTs : Math.max(maxSeenTs, runNow),
+        nextCoveredFromMs,
+        truncated,
+      };
     });
 
+    if (signal?.aborted) return;
     await sleep(pacing, signal);
 
     // 2. TWAP 切片成交（userTwapSliceFills，必拉：补齐 userFillsByTime 遗漏的 TWAP 盈亏与持仓）
@@ -315,55 +381,80 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       if (parsed.length > 0) store.upsertVenueFills(parsed);
       return {
         recordCount: parsed.length,
-        nextCursorMs: maxTs,
+        nextCursorMs: Math.max(maxTs, now()),
+        nextCoveredFromMs: 0,
         truncated: raw.length >= FILLS_PAGE_CAP,
       };
     });
 
+    if (signal?.aborted) return;
     await sleep(pacing, signal);
 
-    // 3. 资金费率（userFunding，500/页滑窗）
+    // 3. 资金费率（userFunding，500/页同毫秒安全滑窗）
     await runStream(`hl:funding:${wHash}`, 'shared', async prev => {
-      const baseStart = prev && prev.cursorMs > 0
-        ? Math.min(lookbackStartMs, Math.max(0, prev.cursorMs - OVERLAP_MS))
-        : lookbackStartMs;
-      let startTime = baseStart;
-      const endTime = now() + 60_000;
+      const runNow = now();
+      const endTime = runNow + 60_000;
+      const windows = computeHlWindows(prev, lookbackStartMs, endTime);
       let truncated = false;
-      let totalMatched = 0;
+      const seenKeys = new Set<string>();
       let maxSeenTs = prev?.cursorMs ?? 0;
+      let pagesUsed = 0;
+      let backfillDone = !windows.some(w => w.isBackfill);
 
-      for (let page = 0; page < MAX_PAGES; page++) {
-        if (page > 0) await sleep(pacing, signal);
-        const raw = await postHl(
-          { type: 'userFunding', user: address, startTime, endTime },
-          fetcher,
-          signal,
-        );
-        if (!Array.isArray(raw)) throw new Error('Hyperliquid userFunding 返回格式异常');
-        const parsed: VenueFundingRow[] = [];
-        let pageMaxTs = 0;
-        for (const item of raw) {
-          const t = isObj(item) ? finiteNum(item.time) : null;
-          if (t !== null && t > pageMaxTs) pageMaxTs = Math.trunc(t);
-          const row = parseHlFunding(item, wHash, accountRef);
-          if (row) parsed.push(row);
+      for (const win of windows) {
+        let startTime = win.start;
+        let winTruncated = false;
+        for (; pagesUsed < MAX_PAGES; pagesUsed++) {
+          if (pagesUsed > 0) await sleep(pacing, signal);
+          const raw = await postHl(
+            { type: 'userFunding', user: address, startTime, endTime: win.end },
+            fetcher,
+            signal,
+          );
+          if (!Array.isArray(raw)) throw new Error('Hyperliquid userFunding 返回格式异常');
+          const parsed: VenueFundingRow[] = [];
+          let pageMaxTs = 0;
+          for (const item of raw) {
+            const t = isObj(item) ? finiteNum(item.time) : null;
+            if (t !== null && t > pageMaxTs) pageMaxTs = Math.trunc(t);
+            const row = parseHlFunding(item, wHash, accountRef);
+            if (row) {
+              parsed.push(row);
+              seenKeys.add(row.fundingKey);
+            }
+          }
+          if (parsed.length > 0) store.upsertVenueFunding(parsed);
+          if (pageMaxTs > maxSeenTs) maxSeenTs = pageMaxTs;
+          if (raw.length < FUNDING_PAGE_CAP) {
+            pagesUsed += 1;
+            break;
+          }
+          if (pagesUsed === MAX_PAGES - 1 || pageMaxTs <= startTime) {
+            truncated = true;
+            winTruncated = true;
+            pagesUsed += 1;
+            break;
+          }
+          // 同毫秒边界不跳 +1，靠 funding_key 去重，避免漏掉整点同毫秒多币种资金费
+          startTime = pageMaxTs;
         }
-        if (parsed.length > 0) {
-          store.upsertVenueFunding(parsed);
-          totalMatched += parsed.length;
-        }
-        if (pageMaxTs > maxSeenTs) maxSeenTs = pageMaxTs;
-        if (raw.length < FUNDING_PAGE_CAP) break;
-        if (page === MAX_PAGES - 1 || pageMaxTs <= startTime) {
-          truncated = true;
-          break;
-        }
-        startTime = pageMaxTs + 1;
+        if (win.isBackfill && !winTruncated) backfillDone = true;
+        if (truncated) break;
       }
-      return { recordCount: totalMatched, nextCursorMs: maxSeenTs, truncated };
+
+      const prevCovered = prev?.coveredFromMs ?? 0;
+      const nextCoveredFromMs = backfillDone
+        ? (prevCovered > 0 ? Math.min(prevCovered, lookbackStartMs) : lookbackStartMs)
+        : prevCovered;
+      return {
+        recordCount: seenKeys.size,
+        nextCursorMs: truncated ? maxSeenTs : Math.max(maxSeenTs, runNow),
+        nextCoveredFromMs,
+        truncated,
+      };
     });
 
+    if (signal?.aborted) return;
     await sleep(pacing, signal);
 
     // 4. 官方全账户对账锚点（portfolio）
@@ -371,10 +462,10 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       const raw = await postHl({ type: 'portfolio', user: address }, fetcher, signal);
       const snap = parseHlPortfolioSnapshot(raw, wHash, accountRef, now());
       if (snap) store.upsertAccountSnapshots([snap]);
-      return { recordCount: snap ? 1 : 0, nextCursorMs: now(), truncated: false };
+      return { recordCount: snap ? 1 : 0, nextCursorMs: now(), nextCoveredFromMs: 0, truncated: false };
     });
   } catch (error) {
-    if (error instanceof HyperliquidRateLimitError) {
+    if (signal?.aborted || error instanceof HyperliquidRateLimitError) {
       return;
     }
     throw error;

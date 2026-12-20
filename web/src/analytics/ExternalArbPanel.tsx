@@ -199,6 +199,9 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
 
   const actionLockRef = useRef(false);
   const prevInProgressRef = useRef(false);
+  const lastSuccessAtRef = useRef<number | null>(null);
+  const seenInitialSyncRef = useRef(false);
+  const pendingSyncRefreshRef = useRef(false);
   const overviewRefreshRef = useRef(onOverviewRefresh);
   overviewRefreshRef.current = onOverviewRefresh;
 
@@ -211,21 +214,47 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
   const { data, status, error, refresh } = res;
 
   const inProgress = Boolean(data?.syncState.inProgress);
+  const lastSuccessAt = data?.syncState.lastSuccessAt ?? null;
 
   useEffect(() => {
-    if (prevInProgressRef.current && !inProgress) {
+    if (!data) return;
+    const prevInProgress = prevInProgressRef.current;
+    const prevSuccessAt = lastSuccessAtRef.current;
+    prevInProgressRef.current = inProgress;
+    lastSuccessAtRef.current = lastSuccessAt;
+
+    if (!seenInitialSyncRef.current) {
+      seenInitialSyncRef.current = true;
+      return;
+    }
+
+    const finishedProgress = prevInProgress && !inProgress;
+    const fastSyncDone = pendingSyncRefreshRef.current && !inProgress;
+    const advancedSuccess = lastSuccessAt !== null && lastSuccessAt !== prevSuccessAt;
+    if (finishedProgress || fastSyncDone || advancedSuccess) {
+      pendingSyncRefreshRef.current = false;
       overviewRefreshRef.current();
     }
-    prevInProgressRef.current = inProgress;
-  }, [inProgress]);
+  }, [data, inProgress, lastSuccessAt]);
 
   useEffect(() => {
     if (!inProgress) return;
-    const timer = window.setTimeout(() => {
-      void refresh();
-    }, SYNC_POLL_MS);
-    return () => window.clearTimeout(timer);
-  }, [inProgress, data?.generatedAt, refresh]);
+    let cancelled = false;
+    let timer = 0;
+    const schedule = () => {
+      timer = window.setTimeout(() => {
+        if (cancelled) return;
+        void Promise.resolve(refresh()).finally(() => {
+          if (!cancelled) schedule();
+        });
+      }, SYNC_POLL_MS);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [inProgress, refresh]);
 
   const handleSync = async () => {
     if (actionLockRef.current || inProgress) return;
@@ -235,9 +264,11 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
     try {
       const payload = buildTriggerSyncPayload(lookbackDays, 'all');
       await api('/api/analytics/external-arb/sync', { body: payload });
+      pendingSyncRefreshRef.current = true;
       setFeedback({ kind: 'ok', text: `已触发外部套利后台同步（回看 ${LOOKBACK_LABELS[lookbackDays]}），完成后将自动刷新汇总。` });
       await refresh();
     } catch (err) {
+      pendingSyncRefreshRef.current = false;
       const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : '触发同步失败');
       setFeedback({ kind: 'err', text: msg });
     } finally {
@@ -346,7 +377,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
             id="an-ext-lookback"
             className="an-ext-select"
             value={lookbackDays}
-            disabled={inProgress || busyAction === 'sync'}
+            disabled={inProgress || busyAction !== null}
             onChange={e => setLookbackDays(parseLookbackDays(e.target.value))}
             data-ext-lookback=""
           >
@@ -357,7 +388,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
           <button
             type="button"
             className="button secondary"
-            disabled={!syncState?.available || inProgress || busyAction === 'sync'}
+            disabled={!syncState?.available || inProgress || busyAction !== null}
             onClick={() => void handleSync()}
             data-ext-sync-btn=""
           >
@@ -517,7 +548,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                       {formatQty(data.apyxOnchainArb.totalGasEth, 4)} ETH
                     </span>
                     <span className="an-ext-stat-sub">
-                      折合 {formatUsd(data.apyxOnchainArb.totalGasUsd)}
+                      折合 {formatUsd(data.apyxOnchainArb.totalGasUsd)}（按同步时 ETH 价）
                     </span>
                   </article>
                   <article className="an-ext-stat">

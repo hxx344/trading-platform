@@ -5,7 +5,7 @@
 import { join } from 'node:path';
 import { anySignal } from '../../../any-signal.mjs';
 import { ContractError } from '../../../contracts.ts';
-import { DAY_MS, errorSummary, type AnalyticsRange, type StrategyAttributionRow } from '../types.ts';
+import { DAY_MS, errorSummary, sanitizeNote, type AnalyticsRange, type StrategyAttributionRow } from '../types.ts';
 import { buildExternalArbReport } from './attribution.ts';
 import { syncBinanceExternalArb } from './binance-sync.ts';
 import { syncEthereumAddress } from './ethereum-sync.ts';
@@ -71,6 +71,7 @@ export interface ExternalArbCoordinator {
   addWatchWallet(body: unknown): WatchWalletView;
   updateWatchWallet(body: unknown): WatchWalletView;
   deleteWatchWallet(body: unknown): Promise<{ deleted: true; id: string }>;
+  drainClose(): Promise<void>;
   close(): void;
 }
 
@@ -109,6 +110,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
 
   let closed = false;
   let inFlight: Promise<void> | null = null;
+  let closingPromise: Promise<void> | null = null;
   let lastRunAt: number | null = null;
   let globalCooldownUntil = 0;
   let shutdownAbort = new AbortController();
@@ -121,11 +123,25 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     }
   };
 
-  const readAssetSourcesSafe = async (): Promise<AssetExternalArbSources> => {
+  const readAssetSourcesSafe = async (): Promise<{ sources: AssetExternalArbSources; ok: boolean }> => {
+    if (!opts.readAssetSources) return { sources: EMPTY_ASSET_SOURCES, ok: true };
     try {
-      return (await opts.readAssetSources?.()) ?? EMPTY_ASSET_SOURCES;
+      return { sources: await opts.readAssetSources(), ok: true };
     } catch {
-      return EMPTY_ASSET_SOURCES;
+      return { sources: EMPTY_ASSET_SOURCES, ok: false };
+    }
+  };
+
+  const readAssetSourcesStrict = async (): Promise<AssetExternalArbSources> => {
+    if (!opts.readAssetSources) return EMPTY_ASSET_SOURCES;
+    try {
+      return await opts.readAssetSources();
+    } catch (error) {
+      throw new ContractError(
+        503,
+        'asset_sources_unavailable',
+        `资产自动发现源当前不可用，无法安全核验共享缓存边界：${errorSummary(error)}`,
+      );
     }
   };
 
@@ -149,7 +165,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
       seen.add(key);
       out.push({
         kind,
-        label,
+        label: sanitizeNote(label, 40) || '资产源',
         maskedRef: maskEvmAddress(norm),
         scopes,
         ready: true,
@@ -235,7 +251,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     if (!db || closed) return;
 
     const dedupKeys = readDedupKeys();
-    const assetSources = await readAssetSourcesSafe();
+    const { sources: assetSources, ok: assetSourcesOk } = await readAssetSourcesSafe();
     if (signal.aborted || closed) return;
 
     const targets = collectTargetAddresses(assetSources, dedupKeys.walletAddresses);
@@ -262,7 +278,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
       }
     })());
 
-    // 2. Binance 只读合约（ANTUSDT / ANTHROPICUSDT / STRCUSDT）
+    // 2. Binance 只读合约（ANTUSDT / ANTHROPICUSDT / STRCUSDT）；若资产侧已解绑则清理旧缓存
     if (assetSources.binance) {
       const bn = assetSources.binance;
       tasks.push(syncBinanceExternalArb({
@@ -275,18 +291,24 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
         fetcher,
         spacingMs: opts.spacingMs,
         signal,
-        onPermissionDenied: opts.onBinancePermissionDenied,
+        deniedAt: bn.deniedAt,
+        onPermissionDenied: (rev, err) => {
+          bn.deny?.(err);
+          opts.onBinancePermissionDenied?.(rev, err);
+        },
       }));
+    } else if (assetSourcesOk && opts.readAssetSources) {
+      db.purgeBinanceOtherCredentialRevs(null);
     }
 
-    // 3. Lighter 公开只读快照
+    // 3. Lighter 主网与 RH 公开只读快照
     tasks.push((async () => {
       for (const addr of targets.lighter) {
         if (signal.aborted || closed) return;
         await syncLighterAddress({
           store: db,
           address: addr,
-          venues: ['lighter'],
+          venues: ['lighter', 'rh-lighter'],
           now,
           fetcher,
           signal,
@@ -323,8 +345,22 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
 
     async readReport(range: AnalyticsRange) {
       const dedupKeys = readDedupKeys();
-      const assetSources = await readAssetSourcesSafe();
+      const { sources: assetSources } = await readAssetSourcesSafe();
       const discoveredSources = buildDiscoveredViews(assetSources, dedupKeys.walletAddresses);
+      const targets = collectTargetAddresses(assetSources, dedupKeys.walletAddresses);
+      const toHashSet = (addrs: ReadonlySet<string>): Set<string> => {
+        const out = new Set<string>();
+        for (const a of addrs) out.add(addressHash(a));
+        return out;
+      };
+      const activeScopeHashes = {
+        evm: toHashSet(targets.evm),
+        hyperliquid: toHashSet(targets.hyperliquid),
+        lighter: toHashSet(targets.lighter),
+      };
+      const activeBinanceRev = opts.readAssetSources
+        ? (assetSources.binance ? assetSources.binance.revision : null)
+        : undefined;
       return buildExternalArbReport({
         store: closed ? null : store,
         storeError,
@@ -335,6 +371,8 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
         globalCooldownUntil,
         discoveredSources,
         dedupKeys,
+        activeScopeHashes,
+        activeBinanceRev,
       });
     },
 
@@ -359,11 +397,13 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
 
       lastRunAt = currentMs;
       globalCooldownUntil = currentMs + MANUAL_COOLDOWN_MS;
-      const runSignal = anySignal([shutdownAbort.signal], SYNC_DEADLINE_MS);
+      const jobDone = new AbortController();
+      const runSignal = anySignal([shutdownAbort.signal, jobDone.signal], SYNC_DEADLINE_MS);
 
       const job = runSyncJob(scope, lookbackDays, runSignal)
         .catch(() => undefined)
         .finally(() => {
+          jobDone.abort();
           if (inFlight === job) inFlight = null;
         });
       inFlight = job;
@@ -459,6 +499,16 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
         enabled = rec.enabled;
       }
 
+      const existing = db.getWatchWalletById(id);
+      if (!existing) throw new ContractError(404, 'wallet_not_found', '未找到指定的观察地址');
+      if (inFlight) {
+        const disabling = enabled === false;
+        const shrinkingScopes = Boolean(scopes && existing.scopes.some(s => !scopes.includes(s)));
+        if (disabling || shrinkingScopes) {
+          throw new ContractError(409, 'sync_in_progress', '外部套利同步任务正在进行中，请等待完成后再停用或缩减观察地址范围');
+        }
+      }
+
       const updated = db.updateWatchWallet({ id, label, scopes, enabled, nowMs: now() });
       if (!updated) throw new ContractError(404, 'wallet_not_found', '未找到指定的观察地址');
       return updated;
@@ -476,25 +526,47 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
       }
       const id = typeof rec.id === 'string' ? rec.id.trim() : '';
       if (!id || id.length > 80) throw new ContractError(400, 'invalid_id', '缺少有效的观察地址 id');
-
-      // 若该地址同时属于自动发现源，不误删自动发现共享缓存
-      const assetSources = await readAssetSourcesSafe();
-      const activeDiscoveredHashes = new Set<string>();
-      for (const w of [...assetSources.evmWallets, ...assetSources.hyperliquidAddresses, ...assetSources.lighterAddresses]) {
-        const norm = normalizeEvmAddress(w.address);
-        if (norm) activeDiscoveredHashes.add(addressHash(norm));
+      if (inFlight) {
+        throw new ContractError(409, 'sync_in_progress', '外部套利同步任务正在进行中，请等待完成后再删除观察地址');
       }
+
+      // 若该地址同时属于自动发现源，按作用域独立判定，仅保留仍被自动发现源覆盖的作用域缓存
+      const assetSources = await readAssetSourcesStrict();
+      const evm = new Set<string>();
+      const hyperliquid = new Set<string>();
+      const lighter = new Set<string>();
+      const addHash = (set: Set<string>, raw: string) => {
+        const norm = normalizeEvmAddress(raw);
+        if (norm) set.add(addressHash(norm));
+      };
+      for (const w of assetSources.evmWallets) addHash(evm, w.address);
+      for (const w of assetSources.hyperliquidAddresses) addHash(hyperliquid, w.address);
+      for (const w of assetSources.lighterAddresses) addHash(lighter, w.address);
       const configHlAddrs = typeof opts.configHyperliquidAddresses === 'function'
         ? opts.configHyperliquidAddresses()
         : (opts.configHyperliquidAddresses ?? []);
-      for (const addr of configHlAddrs) {
-        const norm = normalizeEvmAddress(addr);
-        if (norm) activeDiscoveredHashes.add(addressHash(norm));
-      }
+      for (const addr of configHlAddrs) addHash(hyperliquid, addr);
 
-      const ok = db.deleteWatchWallet(id, activeDiscoveredHashes);
+      const ok = db.deleteWatchWallet(id, { evm, hyperliquid, lighter });
       if (!ok) throw new ContractError(404, 'wallet_not_found', '未找到指定的观察地址');
       return { deleted: true, id };
+    },
+
+    async drainClose(): Promise<void> {
+      if (closingPromise) return closingPromise;
+      if (closed) return;
+      closed = true;
+      shutdownAbort.abort(new Error('analytics_closed'));
+      closingPromise = (async () => {
+        const pending = inFlight;
+        if (pending) {
+          try { await pending; } catch { /* ignore */ }
+        }
+        shutdownAbort = new AbortController();
+        store?.close();
+        store = null;
+      })();
+      return closingPromise;
     },
 
     close(): void {

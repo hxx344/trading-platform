@@ -69,6 +69,7 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
   const accountRef = maskEvmAddress(address);
 
   for (const venue of venues) {
+    if (signal?.aborted) return;
     const streamKey = `${venue}:account:${wHash}`;
     const prev = store.getCursor(streamKey);
     const attemptAt = now();
@@ -76,8 +77,9 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
       continue;
     }
 
+    const done = new AbortController();
+    const limit = anySignal([signal, done.signal], REQUEST_TIMEOUT_MS);
     try {
-      const limit = anySignal([signal], REQUEST_TIMEOUT_MS);
       const url = `${ENDPOINTS[venue]}?by=l1_address&value=${encodeURIComponent(address)}`;
       const response = await fetcher(url, {
         method: 'GET',
@@ -141,6 +143,7 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
       }
 
       if (code === ACCOUNT_NOT_FOUND_CODE) {
+        store.replaceVenueSnapshots(venue, wHash, []);
         store.upsertCursor({
           streamKey,
           strategy: 'shared',
@@ -196,9 +199,7 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
         }
       }
 
-      if (snapshots.length > 0) {
-        store.upsertAccountSnapshots(snapshots);
-      }
+      store.replaceVenueSnapshots(venue, wHash, snapshots);
 
       store.upsertCursor({
         streamKey,
@@ -218,6 +219,7 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
         credentialRev: null,
       });
     } catch (error) {
+      if (signal?.aborted) return;
       store.upsertCursor({
         streamKey,
         strategy: 'shared',
@@ -235,6 +237,8 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
         errorSummary: errorSummary(error),
         credentialRev: null,
       });
+    } finally {
+      done.abort();
     }
   }
 }

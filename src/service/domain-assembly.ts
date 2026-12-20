@@ -575,7 +575,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
         fundingbook,
         dexForward: dex?.forward ?? null,
       });
-      lifecycle.register('analytics.close', () => opened.close(), { phase: 'drain' });
+      lifecycle.register('analytics.close', () => opened.drainClose(), { phase: 'drain' });
       return opened;
     })()
     : undefined;

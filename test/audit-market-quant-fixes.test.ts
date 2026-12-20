@@ -1047,23 +1047,49 @@ test('Fix 14: Zerion follows valid multi-page links.next, stamps read-start time
 // -----------------------------------------------------------------------------
 // Fix 15: src/asset/store.ts
 // -----------------------------------------------------------------------------
-test('Fix 15: AssetStore savedConnection handles missing/revoked asset-credential.key (ENOENT) without crashing or leaking host paths', async () => {
+test('Fix 15: AssetStore savedConnection fails closed with sanitized KEY_MISSING (zero host path leak) when connections exist and asset-credential.key is missing', async () => {
   await withTempDir('tp-audit-asset-key-', async dir => {
     const dbFile = join(dir, 'asset.sqlite');
-    const rawDb = openAssetDb(dbFile);
-    rawDb.prepare('INSERT INTO settings VALUES(?,?)').bind('source-ledger', JSON.stringify({
+    const importMeta = JSON.stringify({
       importedAt: '2026-10-01T00:00:00.000Z',
-      baselineDate: '2026-10-01',
-      periods: [],
-    })).run();
-    rawDb.prepare('INSERT INTO connections VALUES(?,?,?)').bind('binance', 'v1:deadbeef', '2026-10-01T00:00:00.000Z').run();
+      file: 'ledger.sqlite',
+      owner: 'audit',
+      assets: 0,
+      snapshots: 0,
+      settings: [],
+    });
+    const rawDb = openAssetDb(dbFile);
+    rawDb.prepare('INSERT INTO settings VALUES(?,?)').bind('import-info', importMeta).run();
     rawDb.close();
 
-    // Note: asset-credential.key does NOT exist in `dir`!
+    // 15a) Unbound ledger with missing asset-credential.key cleanly resolves binance=null without touching lstatSync
+    const unboundStore = createAssetStore(dbFile);
+    try {
+      const extEmpty = await unboundStore.readExternalArbSources!();
+      assert.equal(extEmpty.binance, null);
+    } finally {
+      unboundStore.close();
+    }
+
+    // 15b) Bound connections with missing/revoked asset-credential.key must fail closed in readExternalArbSources
+    //      WITHOUT leaking the host directory path (while readGateCredentialForReuse cleanly returns null)
+    const boundDb = openAssetDb(dbFile);
+    boundDb.prepare('INSERT INTO connections VALUES(?,?,?)').bind('binance', 'v1:deadbeef', '2026-10-01T00:00:00.000Z').run();
+    boundDb.prepare('INSERT INTO connections VALUES(?,?,?)').bind('gate', 'v1:deadbeef', '2026-10-01T00:00:00.000Z').run();
+    boundDb.close();
+
     const store = createAssetStore(dbFile);
     try {
-      const ext = await store.readExternalArbSources!();
-      assert.equal(ext.binance, null, 'Missing credential key file must cleanly resolve binance=null instead of ENOENT throw');
+      assert.equal(store.readGateCredentialForReuse!(), null, 'readGateCredentialForReuse catches missing key and returns null');
+      await assert.rejects(
+        () => store.readExternalArbSources!(),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /decrypt failed/);
+          assert.equal(err.message.includes(dir), false, `Must not leak host directory path in error: ${err.message}`);
+          return true;
+        },
+      );
     } finally {
       store.close();
     }

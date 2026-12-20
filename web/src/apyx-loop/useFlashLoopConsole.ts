@@ -321,8 +321,9 @@ export function useFlashLoopConsole({
     indepCtrl.invalidate('应急恢复模式已切换，独立节点快照已作废', { onlyIfActive: true });
     if (effectiveOffline) {
       setConsoleOpen(true);
-      setEscapeDeadlineBlock('');
-      setAdvDraft(cur => (cur.deadlineBlock === '' ? cur : { ...cur, deadlineBlock: '' }));
+      const cleanDeadline = '';
+      setEscapeDeadlineBlock(cleanDeadline);
+      setAdvDraft(cur => (cur.deadlineBlock === cleanDeadline ? cur : { ...cur, deadlineBlock: cleanDeadline }));
     }
   }, [effectiveOffline, indepCtrl]);
 

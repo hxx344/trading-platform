@@ -29,7 +29,7 @@ import {
   parseAsterAccount, parseAsterAccountDelete, parseConnection, parseDisconnect, parseEdit, parseEvmKey, parseEvmKeyDelete,
   parseEvmWalletAdd, parseEvmWalletEdit, parseEvmWalletId, parseEvmWalletRefresh, parseFx, parseWithdrawal, parseWithdrawalId,
 } from './validation.ts';
-import { CREDENTIAL_KEY_FILE, dataDirVault } from './credentials.ts';
+import { CREDENTIAL_KEY_FILE, KEY_MISSING, UNSEALED_FAILED, dataDirVault } from './credentials.ts';
 import { readLedger } from './ledger-read.ts';
 export { currentLedger, readLedger } from './ledger-read.ts';
 import * as sync from './sync.ts';
@@ -273,12 +273,14 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     return database.snapshot(snapshot => {
       const info = importInfo(snapshot), row = info && connectionRow(snapshot, exchange);
       if (!info || !row) return null;
+      let key;
       try {
-        const key = lstatSync(keyFile, { bigint: true });
-        return key.isFile() ? { database, importedAt: info.importedAt, encrypted: row.encrypted, keyFile: `${key.dev}:${key.ino}:${key.ctimeNs}` } : null;
+        key = lstatSync(keyFile, { bigint: true });
       } catch {
-        return null;
+        throw new Error(KEY_MISSING);
       }
+      if (!key.isFile()) throw new Error(KEY_MISSING);
+      return { database, importedAt: info.importedAt, encrypted: row.encrypted, keyFile: `${key.dev}:${key.ino}:${key.ctimeNs}` };
     });
   }
   const okxDirectory = createOkxScanDirectory(() => savedConnection('okx'), vault.unseal, fetcher, now);
@@ -800,9 +802,19 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
         deniedAt?: () => number;
         deny?: (error?: unknown) => void;
       } | null = null;
+      const unsealSafe = (encrypted: string, name: string) => {
+        try {
+          return vault.unseal(encrypted, name);
+        } catch (error) {
+          if (error instanceof Error && (error.message === KEY_MISSING || error.message === UNSEALED_FAILED)) {
+            throw error;
+          }
+          throw new Error(UNSEALED_FAILED);
+        }
+      };
       const savedBn = savedConnection('binance');
       if (savedBn) {
-        const parsed = parseConnection(vault.unseal(savedBn.encrypted, 'binance'));
+        const parsed = parseConnection(unsealSafe(savedBn.encrypted, 'binance'));
         if (parsed.exchange === 'binance' && parsed.apiKey && parsed.apiSecret) {
           const revision = revisionOf(savedBn.encrypted);
           const dbRef = savedBn.database;
@@ -838,7 +850,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
           for (const ex of ['hyperliquid', 'rh-lighter'] as const) {
             const row = connectionRow(snap, ex);
             if (!row) continue;
-            const parsed = parseConnection(vault.unseal(row.encrypted, ex));
+            const parsed = parseConnection(unsealSafe(row.encrypted, ex));
             if (parsed.exchange === 'hyperliquid' && parsed.walletAddress) {
               hyperliquidAddresses.push({ label: '资产 Hyperliquid 账户', address: parsed.walletAddress.toLowerCase() });
             } else if (parsed.exchange === 'rh-lighter' && parsed.walletAddress) {

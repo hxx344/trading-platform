@@ -2,7 +2,7 @@
 import Decimal from '../vendor/decimal.mjs';
 import type { Book, Market, Quote, Rule, Tier } from './market.ts';
 import { isLegacyVenue } from './pair.ts';
-import { isFokMode, isMakerMode, usesMarketHedge, type Account, type BalanceStrategy, type LegacyVenue, type Plan, type Venue } from './types.ts';
+import { isFokMode, isMakerMode, usesMarketHedge, usesQueuePricing, type Account, type BalanceStrategy, type LegacyVenue, type Plan, type Venue } from './types.ts';
 
 export interface Trade {
   gateVwap: string; shortVwap: string; spreadBps: string; gross: string; fee: string;
@@ -203,15 +203,30 @@ function limits(result: Pricing, plan: Plan, buy: Fill, sell: Fill, buyTick: str
   return seller.lt(buyer.times(ratio));
 }
 
-// 按可对冲的最差档倒推，只用 Gate 对侧一档防穿价，避免普通挂单进入同侧盘口后追自己的价格。
+// 按可对冲的最差档倒推硬边界。挂单排位只影响报价，不能触发保护撤单或放宽此边界。
 const spreadRatio = (plan: Plan) => new D(1).plus(new D(plan.spreadBps).div(10000));
-function makerGatePrice(gate: Quote, plan: Plan, hedge: Decimal): Decimal {
+function makerGateBound(gate: Quote, plan: Plan, hedge: Decimal): Decimal {
   const tick = gate.rule!.tick, ratio = spreadRatio(plan);
   if (plan.action === 'open') {
     const passive = up(new D(gate.ask!), tick).minus(tick);
     return ratio.isZero() ? passive : D.min(passive, down(hedge.div(ratio), tick));
   }
   return D.max(down(new D(gate.bid!), tick).plus(tick), up(hedge.times(ratio), tick));
+}
+
+export type MakerPace = { catchUp: boolean; previousPrice?: string };
+
+function makerTarget(gate: Quote, plan: Plan, bound: Decimal, pace?: MakerPace, resting?: Decimal): Decimal {
+  if (!usesQueuePricing(plan) || pace?.catchUp) return bound;
+  const bid = new D(gate.bid!), tick = gate.rule!.tick;
+  // 买一可能包含活单或刚撤的上一单。并列时保留时间优先，只有严格更高的买价才算被抢。
+  if (resting && resting.gte(bid)) return resting;
+  if (pace?.previousPrice && bid.eq(pace.previousPrice)) return D.min(bound, down(bid, tick));
+  return D.min(bound, down(bid, tick).plus(tick));
+}
+
+function minMakerPrice(gate: Quote, plan: Plan, minSell: Decimal, pace?: MakerPace) {
+  return D.max(gate.rule!.tick, makerTarget(gate, plan, makerGateBound(gate, plan, minSell), pace));
 }
 
 // 挂单期间不得放宽预先配好的对冲界限。按当前一档和规则重新收紧，随后用 checkHedge 复核可吃深度和账户。
@@ -259,7 +274,7 @@ export function marketHedgeSize(q: Quote, plan: Plan, unhedged: string): string 
   return qty.toFixed();
 }
 
-function makerLimits(result: Pricing, market: Market, plan: Plan, depth: Fill | null, slipLimit: Decimal) {
+function makerLimits(result: Pricing, market: Market, plan: Plan, depth: Fill | null, slipLimit: Decimal, pace?: MakerPace) {
   if (!depth) {
     result.errors.push('对冲盘口深度不足以覆盖整批');
     return;
@@ -270,7 +285,7 @@ function makerLimits(result: Pricing, market: Market, plan: Plan, depth: Fill | 
     result.errors.push('对冲腿滑点上限内的深度不足');
     return;
   }
-  const maker = makerGatePrice(gate, plan, last);
+  const maker = makerTarget(gate, plan, makerGateBound(gate, plan, last), pace);
   if (!maker.gt(0)) {
     result.errors.push('无法按最小价位生成有效的 Gate 挂单价');
     return;
@@ -503,7 +518,7 @@ export function computePricing(market: Market, plan: Plan, account: Account | nu
   const maxBuy = down(new D(buy.ask!).times(slip.plus(1)), buy.rule!.tick);
   const minSell = up(new D(sell.bid!).times(new D(1).minus(slip)), sell.rule!.tick);
   // 挂单买价可能低于 Gate 卖一。按对冲滑点下限反推最低可能挂价，给每个后续批次预留起订量。
-  const minGate = maker && opening ? D.max(gate.rule.tick, makerGatePrice(gate, plan, minSell)) : new D(gate.ask);
+  const minGate = maker && opening ? minMakerPrice(gate, plan, minSell) : new D(gate.ask);
   const minShort = opening && usesMarketHedge(plan) && short.mark ? D.min(minSell, short.mark) : minSell;
   const qty = batchSize(result, plan, remaining, gate.rule, short.rule, minGate, minShort);
   if (!qty) return finish(false);
@@ -578,7 +593,7 @@ function classifyHedgeErrors(errors: string[]): MakerWithdrawReason {
 // 账户已核对归属且只移除了本张挂单。remaining 包括未对冲的增量，故 Gate 只需检查尚未成交部分。
 // 挂单 IM 已冻结，空腿按剩余全部敞口查可用额。区分不利/穿价/风控立即撤单与有利落后追价。
 export function evaluateMaker(market: Market, plan: Plan, now: number, account: Account,
-  makerPrice: string, originalLimit: string | null, remaining: string, base = '0'): MakerDecision {
+  makerPrice: string, originalLimit: string | null, remaining: string, base = '0', pace?: MakerPace): MakerDecision {
   const { gate, short } = market, opening = plan.action === 'open';
   const withdraw = (reason: MakerWithdrawReason, targetPrice: string | null = null, shortEstimate: string | null = null): MakerDecision =>
     ({ action: 'withdraw', reason, targetPrice, shortEstimate });
@@ -622,16 +637,16 @@ export function evaluateMaker(market: Market, plan: Plan, now: number, account: 
   if (!depth) return withdraw('spread-or-depth');
   const last = (opening ? down : up)(depth.last, short.rule.tick);
   const lastStr = last.toFixed();
-  const target = makerGatePrice(gate, plan, last);
-  const targetStr = target.gt(0) ? target.toFixed() : null;
-  if (!target.gt(0)) return withdraw('spread-or-depth', null, lastStr);
+  const bound = makerGateBound(gate, plan, last);
+  if (!bound.gt(0)) return withdraw('spread-or-depth', null, lastStr);
+  const targetStr = bound.toFixed();
 
   // 触及或越过 Gate 对侧一档时必须 0ms 立即撤单，避免成为吃单或被搓合穿透。
   if (opening ? currentPrice.gte(gate.ask!) : currentPrice.lte(gate.bid!)) {
     return withdraw('cross-book', targetStr, lastStr);
   }
   // 不利偏移（开仓挂价高于当前允许上限、平仓挂价低于当前允许下限）：0ms 立即撤单。
-  if (opening ? currentPrice.gt(target) : currentPrice.lt(target)) {
+  if (opening ? currentPrice.gt(bound) : currentPrice.lt(bound)) {
     return withdraw('adverse-price', targetStr, lastStr);
   }
 
@@ -651,6 +666,7 @@ export function evaluateMaker(market: Market, plan: Plan, now: number, account: 
     if (errors.length) return withdraw(classifyHedgeErrors(errors), targetStr, lastStr);
   }
 
+  const target = makerTarget(gate, plan, bound, pace, currentPrice);
   if (target.eq(currentPrice)) return { action: 'hold', targetPrice: target.toFixed(), shortEstimate: lastStr };
 
   // 有利/跟随追价：先确认新目标价在当前账户风控与保护价下可重挂，避免撤掉安全挂单后无法重挂。
@@ -697,7 +713,7 @@ export type MakerOrderPlan =
 
 // 批内续挂拆量与定价：按真实 plan.slice 校验尾部可分性，区分“本批余量并入下批”“盘口瞬时等待”与“硬风控暂停”。
 export function priceMakerOrder(market: Market, plan: Plan, now: number, account: Account,
-  done: string, base: string, batchLeft: string): MakerOrderPlan {
+  done: string, base: string, batchLeft: string, pace?: MakerPace): MakerOrderPlan {
   const { gate, short } = market, opening = plan.action === 'open';
   if (!isMakerMode(plan.mode)) return { kind: 'error', error: '执行模式无效' };
   if (gate.venue !== 'GATE' || short.venue !== plan.short) return { kind: 'error', error: '行情与委托组合不一致' };
@@ -744,7 +760,7 @@ export function priceMakerOrder(market: Market, plan: Plan, now: number, account
   const slip = new D(plan.slippageBps).div(10000);
   const maxBuy = down(new D(buy.ask!).times(slip.plus(1)), buy.rule!.tick);
   const minSell = up(new D(sell.bid!).times(new D(1).minus(slip)), sell.rule!.tick);
-  const minGate = opening ? D.max(gate.rule!.tick, makerGatePrice(gate, plan, minSell)) : new D(gate.ask!);
+  const minGate = opening ? minMakerPrice(gate, plan, minSell, pace) : new D(gate.ask!);
   const minShort = opening && usesMarketHedge(plan) && short.mark ? D.min(minSell, short.mark) : minSell;
   const minOrder = up(D.max(minimum(gate.rule!, minGate, opening), minimum(short.rule!, minShort, opening)), step);
   const maxSingle = usesMarketHedge(plan)
@@ -802,7 +818,7 @@ export function priceMakerOrder(market: Market, plan: Plan, now: number, account
     result.roundTripFee = new D(result.open.fee).plus(result.close.fee).toFixed();
     result.roundTripPnl = new D(result.open.gross).plus(result.close.gross).minus(result.roundTripFee).toFixed();
   }
-  makerLimits(result, market, plan, opening ? shortSell : shortBuy, opening ? minSell : maxBuy);
+  makerLimits(result, market, plan, opening ? shortSell : shortBuy, opening ? minSell : maxBuy, pace);
   const marketOnlyErrors = [...result.errors];
   const hadLimitError = marketOnlyErrors.length > 0;
   // 盘口深度或滑点暂不足时，仍以当前最优侧参考价复核硬风控（杠杆/风险档/容量），避免在账户已异常时盲等盘口。

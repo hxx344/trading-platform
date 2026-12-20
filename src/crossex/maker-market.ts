@@ -5,7 +5,7 @@ import { needsBookSpec } from './book-spec.ts';
 import { bookDepth, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
 import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair } from './pair.ts';
 import { freshHedgeQuote } from './pricing.ts';
-import { isTradingVenue, type LegacyVenue, type Plan, type Venue } from './types.ts';
+import { isTradingVenue, usesQueuePricing, type LegacyVenue, type Plan, type Venue } from './types.ts';
 
 const endpoint = 'wss://api.gateio.ws/ws/crossex/public';
 const DEFAULT_SYMBOLS = ['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT'];
@@ -176,11 +176,18 @@ export function executionPrices(
       connect();
       const opening = plan.action === 'open';
       const pair = resolvePair(plan);
+      // 下一批到期时若 WS 已无可用盘口，直接并行读取完整新快照（含规则和容量），
+      // 避免先串行等待 protection 再请求同一组数据。执行前 latest / guard 仍校验新帧。
+      const coldBatch = initial && protection && usesQueuePricing(plan) &&
+        [pair.legA.symbol, pair.legB.symbol].some(key => {
+          const depth = books.get(key), mark = marks.get(key), now = Date.now();
+          return !depth || !mark || now - depth.at >= 1000 || now - mark.markAt >= 12_000;
+        });
       if (initial) protection = undefined;
       const protectFn = isLegacyKoruPair(pair) && feed.protection
         ? () => feed.protection!(plan.short, opening)
         : feed.protectionPair ? () => feed.protectionPair!(pair, opening) : undefined;
-      if (protectFn) {
+      if (protectFn && !coldBatch) {
         if (forceProtection || !protection || keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol || [protection.gate, protection.short].some(q =>
           Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500))) {
           const next = await protectFn().catch(() => undefined);

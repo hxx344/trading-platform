@@ -26,7 +26,7 @@ async function fixture(t: TestContext) {
   const orders: Order[] = [], canceled: string[] = [];
   const flags = {
     now: Date.now(), locked: false, writer: true, connected: false, failWs: false, refuse: false, postLost: false,
-    ioc: '', iocUnknown: false, ackOnly: false, noDetail: false, bid: '10.01', stale: false,
+    ioc: '', iocUnknown: false, ackOnly: false, noDetail: false, bid: '10.01', gateBid: '9.99', stale: false,
     notify: (_data: unknown, _trade: boolean) => {}, lost: () => {},
     placing: (_o: Order) => {}, onCancel: () => {}, onAccount: (): void | Promise<void> => {}, onSleep: async () => {},
     beforeAck: null as ((o: Order) => Promise<void>) | null,
@@ -39,7 +39,7 @@ async function fixture(t: TestContext) {
     onPause: null as ((ms: number) => void | Promise<void>) | null,
   };
   const quote = (venue: Venue): Quote => {
-    const bid = venue === 'GATE' ? '9.99' : flags.bid, ask = venue === 'GATE' ? '10' : '10.02';
+    const bid = venue === 'GATE' ? flags.gateBid : flags.bid, ask = venue === 'GATE' ? '10' : '10.02';
     return {
       venue, at: flags.now - (flags.stale ? 8000 : 0), bid, ask, bids: [[bid, '10000']], asks: [[ask, '10000']],
       mark: '10', markAt: flags.now, capacity: null, capacityAt: flags.now, capacityError: null,
@@ -147,6 +147,27 @@ async function fixture(t: TestContext) {
     async tick(ms = 0) { flags.now += ms; await service.tick(); return state(); },
   };
 }
+
+for (const paired of ['0', '5']) test('普通 Maker 静盘按本批对冲进度回到积极价，已配对 ' + paired, async t => {
+  const f = await fixture(t);
+  await f.start({ mode: 'maker' });
+  const start = f.flags.now;
+  const places: [number, string, string][] = [];
+  f.flags.placing = o => {
+    if (o.venue !== 'GATE') return;
+    places.push([f.flags.now - start, o.price, o.qty]);
+    if (places.length === 1) {
+      if (paired !== '0') f.fill(o, paired);
+    } else f.fill(o, o.qty);
+  };
+  const result = await f.tick();
+  assert.equal(result.job?.status, 'completed', result.job?.message);
+  // 无常驻 WS 的替身每秒复核。配对一半可保留到 1.6s，零成交在 0.6s 后走积极报价。
+  assert.deepEqual(places, [[0, '9.991', '10'], [paired === '0' ? 1000 : 2000, '9.999', paired === '0' ? '10' : '5']]);
+  assert.deepEqual(f.canceled, ['1']);
+  assert.equal(result.job?.done, '10');
+  assert.deepEqual(result.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+});
 
 test('普通 Maker 无需 RPI 权限，预览、启动与继续显式确认模式，POC 拒绝不改发 FOK 或 RPI', async t => {
   const f = await fixture(t);
@@ -516,6 +537,7 @@ test('显式拒绝不会降级，未达到最小量超时撤余单且保留残�
 for (const action of ['pause', 'stop', 'disconnect', 'shutdown', 'reprice', 'timeout']) {
   for (const mode of ['maker', 'rpi'] as const) test(mode + ' 撤后核实末笔，不重复对冲或提前重挂 ' + action, async t => {
     const f = await fixture(t);
+    if (action === 'timeout') f.flags.gateBid = '9.998'; // 已在最高被动价，进度落后无需改挂。
     f.flags.supportRpi = mode === 'rpi';
     await f.start({ mode });
     let once = true, cancelAt = 0, secondPlaced = false;

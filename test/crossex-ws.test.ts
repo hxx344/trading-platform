@@ -75,8 +75,9 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const push = (channel: string, payload: object) => privateWs.push({ channel, event: 'subscribe', payload });
   function depth(v: Venue) {
     if (v === 'GATE') {
-      const bid = flags.gateBid || '9.99';
-      const ask = flags.gateAsk || (flags.gateBid ? new D(bid).plus('0.01').toFixed() : '10');
+      // 追价、核仓与超时基线默认只留一个可插入价位，防止主动让价改变被测事件的顺序。
+      const ask = flags.gateAsk || (flags.gateBid ? new D(flags.gateBid).plus('0.01').toFixed() : '10');
+      const bid = flags.gateBid || new D(ask).minus('0.002').toFixed();
       return { bids: [[bid, flags.depth]], asks: [[ask, flags.depth]] };
     }
     const bid = flags.shortBid || (flags.closing ? '9.97' : '10.01');
@@ -383,6 +384,41 @@ test('CrossEx WS same batch drains sequential increments and retains the origina
     assert.equal(l.job?.ioc?.qty, '1');
   }
   assert.deepEqual(f.reads.flat(), []);
+});
+
+if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS 700k paired opening replay', async t => {
+  // 同一条可成交卖流，不推断更高限价的卖单也能在低价成交。批间隔用虚拟时钟，发单延迟用真实时钟。
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  f.flags.gateBid = '9.997';
+  f.flags.gateAsk = '10.001';
+  f.flags.shortBid = '10';
+  f.flags.asset = f.flags.margin = '300000';
+  const start = Date.now();
+  f.flags.onMaker = o => {
+    assert.ok(new D(o.price).gte('9.998') && new D(o.price).lte('10'));
+    assert.equal(o.qty, '500');
+    f.fill(o, o.qty);
+  };
+  await f.start({ qty: '70000', slice: '500', intervalSec: 60, spreadBps: '0', capital: '300000' });
+  for (let i = 0; i < 140; i++) {
+    if (i) {
+      t.mock.timers.tick(60_000);
+      f.publish('BINANCE');
+      f.publish('GATE');
+    }
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job?.done, String(500 * (i + 1)), s.job?.message);
+    assert.equal(s.owned.BINANCE, String(-500 * (i + 1)));
+    assert.equal(s.job?.status, i === 139 ? 'completed' : 'running', s.job?.message);
+  }
+  assert.equal(f.elapsed.length, 140);
+  assert.equal(f.flags.cancels, 0);
+  const cost = f.orders.reduce((sum, o) => sum.plus(new D(o.executed_avg_price).times(o.executed_qty).times(o.side === 'BUY' ? 1 : -1)), new D(0));
+  const sorted = f.elapsed.toSorted((a, b) => a - b);
+  t.diagnostic(JSON.stringify({ batches: sorted.length, seconds: (Date.now() - start) / 1000, spreadCost: cost.toFixed(),
+    hedgeP95: sorted[Math.ceil(sorted.length * .95) - 1].toFixed(2) }));
 });
 
 if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS receive to Binance send latency', async t => {
@@ -1551,6 +1587,57 @@ for (const mode of ['maker', 'rpi'] as const) {
   });
 }
 
+test('CrossEx WS 普通 Maker 并列买一保排位，外部买价超过后只多报一档', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  f.flags.gateBid = '9.99';
+  f.flags.gateAsk = '10';
+  f.flags.onMaker = o => {
+    if (f.orders.length === 1) {
+      f.push('order', o);
+      f.flags.gateBid = o.price;
+      f.publish('GATE');
+      f.flags.shortBid = '10.05';
+      f.publish('BINANCE');
+      setTimeout(() => {
+        t.mock.timers.tick(320);
+        f.publish('BINANCE');
+        f.flags.gateBid = '9.994';
+        f.publish('GATE');
+        t.mock.timers.tick(160);
+        f.publish('GATE');
+      }, 30);
+    } else f.fill(o, o.qty);
+  };
+  await f.start();
+  const state = await f.tick();
+  assert.equal(state.job?.status, 'completed', state.job?.message);
+  assert.deepEqual(f.orders.map(o => [o.exchange_type, o.price, o.qty]), [
+    ['GATE', '9.991', '10'], ['GATE', '9.995', '10'], ['BINANCE', undefined, '10'],
+  ]);
+  assert.equal(f.flags.cancels, 1);
+});
+
+test('CrossEx WS 静盘零成交按进度重估，早于下一轮账户跟踪', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  f.flags.gateBid = '9.99';
+  f.flags.gateAsk = '10';
+  f.flags.onMaker = o => {
+    if (f.orders.length === 1) {
+      f.push('order', o);
+      setTimeout(() => t.mock.timers.tick(610), 30);
+      setTimeout(() => t.mock.timers.tick(200), 230);
+    } else f.fill(o, o.qty);
+  };
+  await f.start();
+  const state = await f.tick();
+  assert.equal(state.job?.status, 'completed', state.job?.message);
+  assert.deepEqual(f.orders.filter(o => o.exchange_type === 'GATE').map(o => o.price), ['9.991', '9.999']);
+  assert.equal(f.flags.cancels, 1);
+  assert.ok(Date.now() - state.job!.createdAt < 2000, '不得等待下一次账户轮询');
+});
+
 test('CrossEx WS favorable chase ignores sub-150ms flicker and chases sustained move after dwell+debounce', async t => {
   // 1. 瞬时 1-tick 抖动在 150ms 内回落 -> 0 撤单 0 重挂
   {
@@ -1617,6 +1704,16 @@ test('CrossEx WS partial fill + adverse chase reposts remainder in-batch, enforc
   f.flags.shortBid = '10.05';
   f.flags.shortAsk = '10.06';
   let gateCount = 0, restAccountsAfterFill = 0;
+  let parallelRefresh = false;
+  f.flags.onCancel = o => {
+    f.cancel(o);
+    const start = f.rest.length;
+    f.hooks.beforeAccount = async () => {
+      f.hooks.beforeAccount = async () => {};
+      await new Promise<void>(resolve => setImmediate(resolve));
+      parallelRefresh = f.rest.slice(start).includes('GET rule/open_capacity');
+    };
+  };
   f.flags.onMaker = o => {
     gateCount++;
     if (gateCount === 1) {
@@ -1644,6 +1741,7 @@ test('CrossEx WS partial fill + adverse chase reposts remainder in-batch, enforc
   assert.equal(s.job?.status, 'running', s.job?.message);
   assert.equal(s.job?.done, '10');
   assert.equal(gateCount, 2);
+  assert.ok(parallelRefresh, '核仓还在等待时应已开始强刷余量');
   assert.ok(s.job!.nextAt! - beforeTick >= 55_000, '满批后仍应遵守批间 60s intervalSec');
   assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
   const analysis = analyzeCrossExHistory(s.job!.lastOrders, []);
@@ -3018,6 +3116,23 @@ test('P1-4 & P2-2 CrossEx WS forces protection refresh after fill, deducts batch
     assert.equal(prices.snapshot(plan), undefined);
     await prices.read(feed, plan, false);
     assert.equal(readCalls, 1, '超过 6s 硬超时后必须回退 feed.read');
+
+    t.mock.timers.tick(1100);
+    const before = protectionCalls;
+    const cold = await prices.read(feed, plan, true);
+    assert.equal(protectionCalls, before, '下一批 WS 过期时整盘读取已含规则与容量，不串行重复读取');
+    assert.equal(readCalls, 2);
+    assert.equal(cold.short.capacityAt, Date.now());
+    assert.equal(cold.gate.at, Date.now());
+    failProtection = false;
+    pushPublic(Date.now());
+    await prices.read(feed, plan, true);
+    assert.equal(protectionCalls, before + 1, '新鲜 WS 仍只刷新保护信息');
+    assert.equal(readCalls, 2);
+    t.mock.timers.tick(1100);
+    await prices.read(feed, { ...plan, mode: 'rpi' }, true);
+    assert.equal(protectionCalls, before + 2, 'RPI 保持原读取顺序');
+    assert.equal(readCalls, 3);
   }
 });
 

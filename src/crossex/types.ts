@@ -220,6 +220,8 @@ export const usesMarketHedge = (plan: Pick<Plan, 'mode' | 'short' | 'pair' | 'ma
     && p.legB.venue === 'BINANCE' && p.legB.symbol === 'BINANCE_FUTURE_KORU_USDT' && p.legB.side === 'SHORT'
     && p.ratioMode === 'qty' && /^1(?:\.0+)?$/.test(p.ratio);
 };
+export const usesQueuePricing = (plan: Plan) =>
+  plan.mode === 'maker' && plan.action === 'open' && plan.short === 'BINANCE' && usesMarketHedge(plan);
 export const isIncrementalOrder = (intent?: Pick<Intent, 'tif' | 'orderType'> | null) =>
   incremental(intent?.tif) || isMarketOrder(intent);
 

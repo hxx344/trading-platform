@@ -10,14 +10,14 @@ import type { Market, Quote } from './market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol } from './pair.ts';
 import {
   checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, makerHedgeLimit,
-  marketHedgeDebit, marketHedgeSize, priceMakerOrder, type Pricing,
+  marketHedgeDebit, marketHedgeSize, priceMakerOrder, type MakerPace, type Pricing,
 } from './pricing.ts';
 import {
   iocBatch, isMakerMode, isMakerTif, isMarketOrder, makerBatch, MAKER_ACCOUNT_REFRESH_MS,
   MAKER_ACCOUNT_REUSE_MAX_AGE_MS, MAKER_BATCH_MAX_MS, MAKER_CHASE_COOLDOWN_MS, MAKER_CHASE_DEBOUNCE_MS,
   MAKER_DUST_MS, MAKER_MAX_ENTRY_BOUNCES, MAKER_MAX_ORDERS_PER_BATCH, MAKER_MODES,
   MAKER_PLACE_WINDOW_MAX, MAKER_PLACE_WINDOW_MS, MAKER_POST_ONLY_BOUNCE_WINDOW_MS,
-  MAKER_REPOST_MIN_GAP_MS, MAKER_TTL_MS, MAKER_WAIT_MARKET_MS, usesMarketHedge,
+  MAKER_REPOST_MIN_GAP_MS, MAKER_TTL_MS, MAKER_WAIT_MARKET_MS, usesMarketHedge, usesQueuePricing,
   type Account, type CrossExClient, type Intent, type Job, type Order,
 } from './types.ts';
 
@@ -590,6 +590,22 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   const linkVersion = link?.version;
   const batchTarget = new D(initialPrice.next);
   const batchStartDone = new D(job.done);
+  const queuePricing = usesQueuePricing(plan);
+  let firstPlacedAt: number | undefined, previousPrice: string | undefined;
+  let catchUp = false;
+  // 给初始报价两次追价冷却时间。只按已核实的双腿成交比例延长，最多延长一个核仓周期。
+  // 一旦落后，本批沿用原积极报价，撤挂、空成交和盘口等待均不重置起点。
+  function pace(at: number): MakerPace | undefined {
+    if (!queuePricing) return undefined;
+    if (!catchUp && firstPlacedAt !== undefined) {
+      const elapsed = at - firstPlacedAt - 2 * MAKER_CHASE_COOLDOWN_MS;
+      if (elapsed >= 0) {
+        const paired = new D(book.state.job!.done).minus(batchStartDone);
+        catchUp = batchTarget.times(elapsed).gte(paired.times(MAKER_ACCOUNT_REFRESH_MS));
+      }
+    }
+    return { catchUp, previousPrice };
+  }
   const batchStartOwned = { ...initialBase.positions };
   let lastPrevious = { ...initialBase.positions };
   const batchDeadline = Math.min(now() + MAKER_BATCH_MAX_MS, job.validUntil);
@@ -875,7 +891,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (!liveMarket) { clearChase(); return; }
       const trackAccount = fast?.trackingAccount(now());
       if (!trackAccount) { clearChase(); return; }
-      const decision = evaluateMaker(adjustMarketCapacity(liveMarket), plan, now(), trackAccount, maker.price, limit, rem.toFixed(), job.startOwned ?? '0');
+      const at = now();
+      const decision = evaluateMaker(adjustMarketCapacity(liveMarket), plan, at, trackAccount, maker.price, limit, rem.toFixed(), job.startOwned ?? '0', pace(at));
       if (decision.action === 'hold') {
         clearChase();
         return;
@@ -946,6 +963,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       else if (now() >= deadline) withdraw('ttl');
       else if (now() >= expires || now() < s.pendingAt!) withdraw('adverse');
       else if (exposedAt !== undefined && now() - exposedAt >= MAKER_DUST_MS) withdraw('dust');
+      else if (queuePricing && !catchUp && orderActive && !withdrawing && !hedging && !needsLookup() &&
+          !s.job.ioc && gap(s).isZero() && pace(now())?.catchUp) evaluateLiveMarket();
     };
     const watchdog = setInterval(monitor, 100);
 
@@ -1137,6 +1156,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         }
       }, continuingBatch);
       ordersPlaced++;
+      firstPlacedAt ??= placedAt;
       lastPlacedAt = placedAt;
       placeHistory.push(placedAt);
       if (!ack) fast?.invalidate();
@@ -1289,7 +1309,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           if (revision !== fast?.revision) withdraw('adverse');
           if (withdrawing) continue;
           const remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).plus(gap(book.state));
-          const decision = evaluateMaker(adjustMarketCapacity(m), plan, now(), fast?.restrict(a) ?? a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0');
+          const at = now();
+          const decision = evaluateMaker(adjustMarketCapacity(m), plan, at, fast?.restrict(a) ?? a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0', pace(at));
           if (decision.action === 'withdraw') {
             withdraw(decision.reason === 'risk' ? 'risk' : 'adverse');
             continue;
@@ -1456,18 +1477,6 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         }
         fast?.guard();
 
-        // 0 成交且私有 WS 健康无冲突且基线未满 3s 时复用账户基线（零 REST）；部分成交或风险撤单必做 REST 核仓。
-        let reusedBase = false;
-        let account: Account;
-        if (!lastHadFill && lastWithdrawReason !== 'risk' && fast?.canReuseBase(now(), MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
-          reusedBase = true;
-          account = fast.currentBase();
-        } else {
-          const fresh = await readIdleAccount(book.state.owned);
-          account = fast?.restrict(fresh.a) ?? fresh.a;
-        }
-        fast?.guard();
-
         let needPostFillProtection = !closing && lastHadFill;
         const readFreshMarket = async (allowRest = true): Promise<{ snapshot: Market | undefined; usedRest: boolean }> => {
           if (link) {
@@ -1485,11 +1494,44 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           return { snapshot: await market.read(plan.short, true), usedRest: true };
         };
 
-        let fetchedMarket = await readFreshMarket(true);
+        // 原单与对冲均已核清。部分成交后并行强刷容量和实仓，两者都结束才允许进入下一张。
+        let reusedBase = false;
+        let account: Account;
+        let fetchedMarket: Awaited<ReturnType<typeof readFreshMarket>>;
+        if (queuePricing && lastHadFill && link) {
+          const [fresh, prices] = await Promise.allSettled([readIdleAccount(book.state.owned), readFreshMarket()]);
+          if (fresh.status === 'rejected') throw fresh.reason;
+          if (prices.status === 'rejected') throw prices.reason;
+          fast?.guard();
+          account = fast?.restrict(fresh.value.a) ?? fresh.value.a;
+          fetchedMarket = prices.value;
+          try {
+            fetchedMarket.snapshot = link.prices.latest(fetchedMarket.snapshot!, plan);
+          } catch {
+            // 核仓期间推送可能失效，重新读盘，后续临发守卫仍须通过。
+            fetchedMarket = await readFreshMarket();
+          }
+        } else {
+          if (!lastHadFill && lastWithdrawReason !== 'risk' && fast?.canReuseBase(now(), MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
+            reusedBase = true;
+            account = fast.currentBase();
+          } else {
+            const fresh = await readIdleAccount(book.state.owned);
+            account = fast?.restrict(fresh.a) ?? fresh.a;
+          }
+          fast?.guard();
+          fetchedMarket = await readFreshMarket();
+        }
         let snapshot = fetchedMarket.snapshot!;
         let lastWaitMarketRestAt = fetchedMarket.usedRest ? now() : 0;
         let lastWaitAccountRestAt = reusedBase ? 0 : now();
-        let priced = priceMakerOrder(adjustMarketCapacity(snapshot), plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
+        let quotePace: MakerPace | undefined;
+        const reprice = () => {
+          const at = now();
+          quotePace = pace(at);
+          return priceMakerOrder(adjustMarketCapacity(snapshot), plan, at, account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed(), quotePace);
+        };
+        let priced = reprice();
         // 若复用的基线在有挂单冻结 IM 时采样导致假保证金不足，补 1 次 REST 核实无挂单可用额。
         if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase) {
           const fresh = await readIdleAccount(book.state.owned);
@@ -1499,7 +1541,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           fetchedMarket = await readFreshMarket(true);
           snapshot = fetchedMarket.snapshot!;
           if (fetchedMarket.usedRest) lastWaitMarketRestAt = now();
-          priced = priceMakerOrder(adjustMarketCapacity(snapshot), plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
+          priced = reprice();
         }
 
         if (priced.kind === 'wait-market') {
@@ -1530,13 +1572,13 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             if (!nextMarket.snapshot) continue;
             if (nextMarket.usedRest) lastWaitMarketRestAt = now();
             snapshot = nextMarket.snapshot;
-            priced = priceMakerOrder(adjustMarketCapacity(snapshot), plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
+            priced = reprice();
             if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase && (!link || now() - lastWaitAccountRestAt >= 500)) {
               const fresh = await readIdleAccount(book.state.owned);
               reusedBase = false;
               account = fast.restrict(fresh.a);
               lastWaitAccountRestAt = now();
-              priced = priceMakerOrder(adjustMarketCapacity(snapshot), plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
+              priced = reprice();
             }
           }
           if (disconnected || rt.stopping() || (link && !fast?.streamHealthy)) {
@@ -1635,7 +1677,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             throw new PauseMaker('挂单前盘口已更新，已暂停');
           }
           if (fast && readyRevision !== undefined && fast.revision !== readyRevision) {
-            const recheck = priceMakerOrder(adjustMarketCapacity(readySnapshot), plan, t, currentAccount, book.state.job!.done, job.startOwned ?? '0', readyBatchLeft);
+            const recheck = priceMakerOrder(adjustMarketCapacity(readySnapshot), plan, t, currentAccount, book.state.job!.done, job.startOwned ?? '0', readyBatchLeft, quotePace);
             if (recheck.kind === 'error') {
               guardState.cause = { kind: 'pause', message: recheck.error };
               throw new PauseMaker(recheck.error);
@@ -1685,6 +1727,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
       preSendRetries = 0;
       const { final, withdrawing, withdrawReason, placedAt, hadFill } = step;
+      previousPrice = final.price;
       lastHadFill = hadFill;
       lastWithdrawReason = withdrawReason;
       lastWasEntryBounce = false;

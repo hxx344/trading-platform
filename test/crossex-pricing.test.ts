@@ -219,7 +219,7 @@ test('普通 Maker 按整批末档与价差限价，买卖均不穿普通盘口�
   delete market.gate.rule!.supportRpi;
   const request: Plan = { ...maker, mode: 'maker', spreadBps: '0', qty: '1000' };
   const p = pricePlan(market, request, now, account);
-  assert.deepEqual([p.errors, p.gateLimit, p.shortLimit, p.shortEstimate], [[], '9.999', null, '10']);
+  assert.deepEqual([p.errors, p.gateLimit, p.shortLimit, p.shortEstimate], [[], '9.991', null, '10']);
   market.gate.bid = market.gate.bids[0][0] = p.gateLimit!;
   const track = () => trackMaker(market, request, now, account, p.gateLimit!, p.shortLimit, '1000');
   assert.ok(track());
@@ -228,12 +228,66 @@ test('普通 Maker 按整批末档与价差限价，买卖均不穿普通盘口�
   assert.equal(pricePlan(market, request, now, account).gateLimit, '9.99');
   assert.match(pricePlan(market, { ...request, slippageBps: '9' }, now, account).errors.join(), /滑点/);
   account.positions = { GATE: '1000', BINANCE: '-1000', OKX: '0' };
+  market.gate.bid = market.gate.bids[0][0] = '9.999';
   const close: Plan = { ...request, action: 'close', spreadBps: '-100' };
   const end = pricePlan(market, close, now, account);
   assert.deepEqual([end.errors, end.gateLimit, end.shortLimit, end.shortEstimate], [[], '10', null, '10.01']);
   assert.ok(trackMaker(market, close, now, account, end.gateLimit!, end.shortLimit, '1000'));
   account.positions.BINANCE = '-999.99';
   assert.match(checkMarketHedge(market.short, close, now, '1000', account).join(), /超出实际可平/);
+});
+
+test('KORU 普通 Maker 报价保排位，续挂不追撤单残影，落后回归原上限且不放宽保护', async () => {
+  const { feed, now, account } = source();
+  const m = await feed.read('BINANCE', true);
+  const p: Plan = { ...plan, mode: 'maker', qty: '770', slice: '770', slippageBps: '5' };
+  const bid = (price: string) => { m.gate.bid = m.gate.bids[0][0] = price; };
+  bid('6.490');
+  m.gate.ask = m.gate.asks[0][0] = '6.493';
+  m.short.bid = '6.493';
+  m.short.bids = [['6.493', '200'], ['6.492', '570']];
+  m.gate.mark = m.short.mark = '6.492';
+  const initial = pricePlan(m, p, now, account);
+  assert.deepEqual([initial.errors, initial.gateLimit, initial.shortEstimate], [[], '6.491', '6.492']);
+  const decision = (catchUp = false) => evaluateMaker(m, p, now, account, '6.491', null, '770', '0', { catchUp });
+  const repost = (catchUp: boolean) => {
+    const r = priceMakerOrder(m, p, now, account, '0', '0', '770', { catchUp, previousPrice: '6.491' });
+    assert.equal(r.kind, 'ready');
+    return r.pricing.gateLimit;
+  };
+  assert.equal(repost(false), initial.gateLimit);
+  bid('6.491');
+  assert.equal(decision().action, 'hold');
+  assert.equal(repost(false), '6.491');
+  assert.equal(repost(true), '6.492');
+  assert.equal(decision(true).action, 'chase');
+  bid('6.489');
+  assert.equal(decision().action, 'hold', '同侧回落不能撤掉仍安全的活单');
+  bid('6.492');
+  assert.deepEqual(decision(), { action: 'chase', targetPrice: '6.492', shortEstimate: '6.492' });
+  assert.equal(repost(false), '6.492', '一档点差不能穿价');
+  m.short.bids[1][0] = '6.490';
+  for (const catchUp of [false, true]) {
+    assert.deepEqual(decision(catchUp), { action: 'withdraw', reason: 'adverse-price', targetPrice: '6.49', shortEstimate: '6.49' });
+    assert.equal(repost(catchUp), '6.49');
+  }
+  m.short.bids[1][1] = '569';
+  assert.equal(decision(true).action, 'withdraw');
+  assert.equal(priceMakerOrder(m, p, now, account, '0', '0', '770', { catchUp: true }).kind, 'wait-market');
+});
+
+test('普通 Maker 降价后按实际挂价校验最低名义，RPI 和 OKX 不采用买一加一档', async () => {
+  const { feed, now, account } = source();
+  const m = await feed.read('BINANCE', true);
+  const p: Plan = { ...plan, mode: 'maker', qty: '1', slice: '1', slippageBps: '5' };
+  m.gate.rule!.minNotional = '9.995';
+  m.gate.rule!.supportRpi = true;
+  assert.match(pricePlan(m, p, now, account).errors.join(), /每批至少/);
+  assert.equal(priceMakerOrder(m, p, now, account, '0', '0', '1').kind, 'error');
+  assert.equal(pricePlan(m, { ...p, mode: 'rpi' }, now, account).gateLimit, '9.999');
+  const ok = await feed.read('OKX', true);
+  ok.short.bids = [['10', '1']];
+  assert.equal(pricePlan(ok, { ...p, short: 'OKX', shortLeverage: '12' }, now, account).gateLimit, '9.999');
 });
 
 test('RPI 建仓按空腿本批末档反推被动买价，Gate 仅防穿价，空腿不足、错腿、跨档或过期拒绝', async () => {
@@ -1292,12 +1346,14 @@ test('evaluateMaker 区分 hold / chase / withdraw 并在保证金不足以追�
   assert.equal(hold.action, 'hold');
   assert.equal(trackMaker(bn, openPlan, now, account, resting, null, '10'), true);
 
-  // 2. 空腿买价抬高（有利方向，目标买价上移且不跨卖一）-> chase，trackMaker 保持 false 兼容
+  // 2. 空腿单独上涨保排位。Gate 出现更高买价，才追到新买一上方一档。
   bn.short.bids = [['10.03', '1000']];
   bn.short.bid = '10.03';
+  assert.equal(evaluateMaker(bn, openPlan, now, account, resting, null, '10').action, 'hold');
+  bn.gate.bid = bn.gate.bids[0][0] = '10.01';
   const chase = evaluateMaker(bn, openPlan, now, account, resting, null, '10');
   assert.equal(chase.action, 'chase');
-  assert.ok(Number(chase.targetPrice) > Number(resting));
+  assert.equal(chase.targetPrice, '10.011');
   assert.equal(trackMaker(bn, openPlan, now, account, resting, null, '10'), false);
 
   // 3. 追价所需保证金超出现有可用额时（但现价仍可承受），安全降级为 hold 不盲撤
@@ -1307,11 +1363,13 @@ test('evaluateMaker 区分 hold / chase / withdraw 并在保证金不足以追�
   bn.short.bid = '10.08';
   bn.gate.asks = [['10.20', '1000']];
   bn.gate.ask = '10.20';
+  bn.gate.bid = bn.gate.bids[0][0] = '10.07';
   assert.equal(evaluateMaker(bn, openPlan, now, account, resting, null, '10').action, 'chase');
   const downgrade = evaluateMaker(bn, openPlan, now, tightAccount, resting, null, '10');
   assert.equal(downgrade.action, 'hold');
 
   // 4. 不利方向：空腿买价下跌 -> withdraw(adverse-price)
+  bn.gate.bid = bn.gate.bids[0][0] = '9.98';
   bn.short.bids = [['9.95', '1000']];
   bn.short.bid = '9.95';
   const adverse = evaluateMaker(bn, openPlan, now, account, resting, null, '10');

@@ -154,7 +154,7 @@
 - **文件**：`web/src/cap-yt/{cap-yt-hedge-plan.ts,CapYtHedgePlanPanel.tsx,cap-yt.css}`、`web/test/cap-yt-hedge-plan.test.mjs`、`web/browser/cap-yt.test.mjs`。
 - **已知局限**：日期节奏表的未来各行按所选全网 YT 规模与现价静态线性外推，不含随时间渐进稀释路径、资金费与领币交割时间差；前期低对冲阶段若 CAP 提前大跌，后期拉满锁住的仍是低价。
 
-### 建议对冲固定目标全网 YT 稀释情景（2026-12-20，R2，回滚版本 `v0.341.0`）
+### 建议对冲固定目标全网 YT 稀释情景（2026-12-20，R2，回滚版本 `v0.341.1`）
 
 「建议对冲」面板支持按与「到期稀释与收益情景矩阵」完全同口径的**固定目标全网 YT 稀释情景**重算预期总奖励与对冲节奏，解决未计入后续 YT 稀释时进度 `s` 偏低、建议空单偏少与日期节奏表后期偏高的问题。纯前端测算与交互增强（后端 `src/cap-yt/model.ts` 仅将既有私有常量 `SCENARIO_TARGETS` 导出为 `CAP_YT_DILUTION_SCENARIOS` 复用），不改 HTTP 接口、SQLite、配置、凭据或实盘下单。
 
@@ -165,7 +165,7 @@
   - 显式稀释目标小于当前本组持仓（`targetYtTotal < myYt`）时禁止静默抬高规模：`buildCapYtHedgePlan` 返回 `null`，面板展示红字提示并撤下建议方案与顶部徽标；目标介于本组持仓与当前全网规模之间时按流出情景正常测算并显式注明。
   - 严格维持 R3 时效不变量：即便选定固定稀释档位，当实时全网规模、`$CAP` 价格、自动持仓或本地手动记录不可用/过期时，仍保持等待态并撤下所有建议与徽标。
   - 非「当前规模」时在结论条上方显示醒目提示条（标注假设全网规模、对应奖励池与实时全网规模对照，并提供一键「恢复当前规模」按钮），并在建议空单标签、进度 `s` 副行、三张子表脚注及 KPI #4 动作徽标上显式标注当前所选稀释口径。
-- **草稿兼容、文件与回滚**：浏览器 `localStorage`（`tp-capyt-hedge-plan`）追加 `dilution` 与 `customYtM` 字段，旧草稿缺字段或非法值自动回落 `'current'` 与 `''`。改动 `src/cap-yt/model.ts`、`web/src/cap-yt/{cap-yt-hedge-plan.ts,CapYtHedgePlanPanel.tsx,CapYtPage.tsx,cap-yt.css}`、`web/test/cap-yt-hedge-plan.test.mjs`、`web/browser/cap-yt.test.mjs` 与本文。回滚至 **`v0.341.0`**（`aafa6472`）无需迁移，旧版自动忽略新增草稿字段。
+- **草稿兼容、文件与回滚**：浏览器 `localStorage`（`tp-capyt-hedge-plan`）追加 `dilution` 与 `customYtM` 字段，旧草稿缺字段或非法值自动回落 `'current'` 与 `''`。改动 `src/cap-yt/model.ts`、`web/src/cap-yt/{cap-yt-hedge-plan.ts,CapYtHedgePlanPanel.tsx,CapYtPage.tsx,cap-yt.css}`、`web/test/cap-yt-hedge-plan.test.mjs`、`web/browser/cap-yt.test.mjs` 与本文；独立审查记录见 [2026-12-20-cap-yt-dilution-hedge.md](reviews/2026-12-20-cap-yt-dilution-hedge.md)。回滚至 **`v0.341.1`**（`b646c399`）无需迁移，旧版自动忽略新增草稿字段。
 
 ## 多所 CAP 永续单边未平仓量（2026-12-16，R2，回滚版本 `v0.287.0`）
 
